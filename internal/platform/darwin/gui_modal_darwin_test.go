@@ -1054,6 +1054,8 @@ func TestGUINestedQueuedSheetDelayedRevealAndRender(t *testing.T) {
 	var visCountBefore int
 	onMain(t, func() {
 		sheetD.Activate()
+		sheetD.SetTitle("ambi nested D updated")
+		sheetD.Activate()
 		dPendingBefore = sheetD.pendingReveal
 		dNotAttachedBefore = sheetD.attach == attachNone && send(sheetC.nsWindow, "attachedSheet") == 0
 	})

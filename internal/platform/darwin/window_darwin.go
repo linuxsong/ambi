@@ -532,7 +532,6 @@ func (w *window) SetTitle(title string) {
 	if w.closed {
 		return
 	}
-	w.pendingReveal = false
 	withPool(func() { send(w.nsWindow, "setTitle:", nsString(title)) })
 	w.scheduleTitleBarUpdate()
 }
@@ -559,7 +558,6 @@ func (w *window) Activate() {
 	if w.closed {
 		return
 	}
-	w.pendingReveal = false
 	if w.pendingAction == pendingHide {
 		w.pendingAction = pendingNone
 	}
@@ -743,6 +741,8 @@ func (w *window) finishHide() {
 	if w.usesNativeSheet() {
 		if w.attach == attachSheetActive {
 			w.endSheet()
+		} else if w.attach == attachSheetQueued {
+			w.attach = attachNone
 		}
 	} else {
 		send(w.nsWindow, "orderOut:", objc.ID(0))
@@ -1170,7 +1170,6 @@ func (w *window) tick(info platform.FrameInfo) {
 	if w.closed {
 		return
 	}
-	w.pendingReveal = false
 	if w.frameRequested && w.ready {
 		w.deliverFrame(info)
 	}

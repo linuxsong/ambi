@@ -197,13 +197,20 @@ func (w *window) activeSheetFocusTarget() objc.ID {
 		return 0
 	}
 	var cur objc.ID
-	switch {
-	case w.attach == attachSheetActive:
+	if w.attach == attachSheetActive {
 		cur = w.nsWindow
-	case w.attach == attachSheetQueued && w.parent != nil && !w.parent.closed && w.parent.nsWindow != 0:
-		cur = send(w.parent.nsWindow, "attachedSheet")
-	default:
-		return 0
+	} else {
+		for p, steps := w.parent, 0; p != nil && steps < 64; p, steps = p.parent, steps+1 {
+			if !p.closed && p.nsWindow != 0 {
+				if attached := send(p.nsWindow, "attachedSheet"); attached != 0 {
+					cur = attached
+					break
+				}
+			}
+			if !p.usesNativeSheet() {
+				break
+			}
+		}
 	}
 	for range 64 {
 		if cur == 0 {

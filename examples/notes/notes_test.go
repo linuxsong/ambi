@@ -246,3 +246,33 @@ func TestNoteContextMenu(t *testing.T) {
 		t.Fatal(errs)
 	}
 }
+
+func TestNotesSplitterTouchAndCancel(t *testing.T) {
+	n, w := open(t, "")
+	w.Run(func(app *ui.App) {})
+	must(t, w.Click("notes/sidebar/new"))
+	before := w.Find("notes/sidebar").Bounds[2]
+
+	sp := w.Find("notes/splitter").Bounds
+	x, y := sp[0]+sp[2]/2, sp[1]+sp[3]/2
+	w.TouchDown(1, x, y)
+	w.TouchMove(1, x+80, y)
+	mid := w.Find("notes/sidebar").Bounds[2]
+	if mid != before+80 {
+		t.Fatalf("touch drag sidebar width = %v, want %v", mid, before+80)
+	}
+	w.TouchCancel(1)
+	if got := w.Find("notes/sidebar").Bounds[2]; got != mid || n.sidebar != mid {
+		t.Fatalf("touch cancel altered sidebar width: bounds=%v state=%v want=%v", got, n.sidebar, mid)
+	}
+	// Normal drag afterward still works cleanly.
+	sp = w.Find("notes/splitter").Bounds
+	x, y = sp[0]+sp[2]/2, sp[1]+sp[3]/2
+	w.Drag(x, y, x-40, y)
+	if got := w.Find("notes/sidebar").Bounds[2]; got != mid-40 {
+		t.Fatalf("mouse drag after cancel = %v, want %v", got, mid-40)
+	}
+	if errs := w.Errors(); len(errs) > 0 {
+		t.Fatal(errs)
+	}
+}

@@ -1,0 +1,1023 @@
+package ui
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func TestStage0PointerBubblingAndEnterLeave(t *testing.T) {
+	var trace []string
+	var consumeMove bool
+	var consumeDown bool
+	var clicks int
+
+	v := newView(func(cx *Cx) Element {
+		record := func(name string, phase PointerPhase) {
+			trace = append(trace, fmt.Sprintf("%s:%d", name, phase))
+		}
+		return Div().ID("root").SizeFull().Column().Padding(10).Child(
+			Div().ID("outer").Size(200).Padding(20).
+				OnPointerEnter(func(cx *Cx, e PointerEvent) { record("outer", e.Phase) }).
+				OnPointerLeave(func(cx *Cx, e PointerEvent) { record("outer", e.Phase) }).
+				OnPointerMove(func(cx *Cx, e PointerEvent) bool { record("outer", e.Phase); return false }).
+				OnPointerDown(func(cx *Cx, e PointerEvent) bool { record("outer", e.Phase); return false }).
+				OnPointerUp(func(cx *Cx, e PointerEvent) bool { record("outer", e.Phase); return false }).
+				Child(
+					Div().ID("mid").Size(140).Padding(20).
+						OnPointerEnter(func(cx *Cx, e PointerEvent) { record("mid", e.Phase) }).
+						OnPointerLeave(func(cx *Cx, e PointerEvent) { record("mid", e.Phase) }).
+						OnPointerMove(func(cx *Cx, e PointerEvent) bool { record("mid", e.Phase); return consumeMove }).
+						OnPointerDown(func(cx *Cx, e PointerEvent) bool { record("mid", e.Phase); return consumeDown }).
+						OnPointerUp(func(cx *Cx, e PointerEvent) bool { record("mid", e.Phase); return false }).
+						Child(
+							Div().ID("inner").Size(80).
+								OnPointerEnter(func(cx *Cx, e PointerEvent) { record("inner", e.Phase) }).
+								OnPointerLeave(func(cx *Cx, e PointerEvent) { record("inner", e.Phase) }).
+								OnPointerMove(func(cx *Cx, e PointerEvent) bool { record("inner", e.Phase); return false }).
+								OnPointerDown(func(cx *Cx, e PointerEvent) bool { record("inner", e.Phase); return false }).
+								OnPointerUp(func(cx *Cx, e PointerEvent) bool { record("inner", e.Phase); return false }).
+								OnClick(func(*Cx) { clicks++ }),
+						),
+				),
+		)
+	})
+
+	h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 320, verifyIncremental: true})
+	defer h.Close()
+
+	// Hover enters outermost-first; move returns false without triggering a render.
+	r0 := h.Renders()
+	trace = nil
+	h.HoverAt(70, 70) // inside inner (10+20+20+.. = 50..130)
+	wantEnterMove := []string{
+		fmt.Sprintf("outer:%d", PointerEnter),
+		fmt.Sprintf("mid:%d", PointerEnter),
+		fmt.Sprintf("inner:%d", PointerEnter),
+		fmt.Sprintf("inner:%d", PointerMove),
+		fmt.Sprintf("mid:%d", PointerMove),
+		fmt.Sprintf("outer:%d", PointerMove),
+	}
+	if !slices.Equal(trace, wantEnterMove) {
+		t.Fatalf("enter+move trace = %v, want %v", trace, wantEnterMove)
+	}
+	if got := h.Renders() - r0; got != 1 { // Enter/Leave handlers invalidate owning view once
+		t.Fatalf("enter renders = %d, want 1", got)
+	}
+
+	// Second move returning false triggers zero extra renders.
+	r1 := h.Renders()
+	trace = nil
+	h.HoverAt(72, 72)
+	wantMove := []string{
+		fmt.Sprintf("inner:%d", PointerMove),
+		fmt.Sprintf("mid:%d", PointerMove),
+		fmt.Sprintf("outer:%d", PointerMove),
+	}
+	if !slices.Equal(trace, wantMove) {
+		t.Fatalf("unconsumed move = %v, want %v", trace, wantMove)
+	}
+	if got := h.Renders(); got != r1 {
+		t.Fatalf("unconsumed move triggered %d renders, want 0", got-r1)
+	}
+
+	// Consuming OnPointerMove in mid stops outer and triggers one render.
+	consumeMove = true
+	trace = nil
+	h.HoverAt(74, 74)
+	wantConsumedMove := []string{
+		fmt.Sprintf("inner:%d", PointerMove),
+		fmt.Sprintf("mid:%d", PointerMove),
+	}
+	if !slices.Equal(trace, wantConsumedMove) {
+		t.Fatalf("consumed move = %v, want %v", trace, wantConsumedMove)
+	}
+	if got := h.Renders(); got != r1+1 {
+		t.Fatalf("consumed move renders = %d, want %d", got, r1+1)
+	}
+
+	// Consuming OnPointerDown in mid stops outer and suppresses OnClick on inner.
+	consumeDown = true
+	trace = nil
+	h.ClickAt(74, 74)
+	if clicks != 0 {
+		t.Fatalf("consumed down still triggered OnClick (%d)", clicks)
+	}
+	if slices.Contains(trace, fmt.Sprintf("outer:%d", PointerDown)) {
+		t.Fatalf("consumed down leaked to outer: %v", trace)
+	}
+
+	// Leaving window fires OnPointerLeave innermost-first.
+	trace = nil
+	h.LeaveWindow()
+	wantLeave := []string{
+		fmt.Sprintf("inner:%d", PointerLeave),
+		fmt.Sprintf("mid:%d", PointerLeave),
+		fmt.Sprintf("outer:%d", PointerLeave),
+	}
+	if !slices.Equal(trace, wantLeave) {
+		t.Fatalf("leave trace = %v, want %v", trace, wantLeave)
+	}
+	noErrors(t, h)
+}
+
+func TestStage0ExplicitCaptureInvariants(t *testing.T) {
+	var (
+		innerCaptured   bool
+		outerCaptured   bool
+		repeatCaptured  bool
+		idleCapture     bool
+		wrongIDCapture  bool
+		moveLog         []string
+		cancelLog       []string
+		unmountCaptured bool
+		showCaptured    = true
+		showModal       bool
+	)
+
+	v := newView(func(cx *Cx) Element {
+		col := Div().ID("root").SizeFull().Row().Gap(10).Child(
+			Div().ID("outer").Size(180).Padding(10).
+				OnPointerDown(func(cx *Cx, e PointerEvent) bool {
+					outerCaptured = cx.CapturePointer("root/outer", e.PointerID)
+					return false
+				}).
+				OnPointerMove(func(cx *Cx, e PointerEvent) bool {
+					moveLog = append(moveLog, "outer")
+					return false
+				}),
+			Div().ID("sibling").Size(100).
+				OnPointerMove(func(cx *Cx, e PointerEvent) bool {
+					moveLog = append(moveLog, "sibling")
+					return false
+				}),
+		)
+		if showCaptured {
+			inner := Div().ID("cap").Size(80).
+				OnPointerDown(func(cx *Cx, e PointerEvent) bool {
+					innerCaptured = cx.CapturePointer("root/outer/cap", e.PointerID)
+					repeatCaptured = cx.CapturePointer("root/outer/cap", e.PointerID)
+					wrongIDCapture = cx.CapturePointer("root/outer/cap", e.PointerID+99)
+					return false
+				}).
+				OnPointerMove(func(cx *Cx, e PointerEvent) bool {
+					idleCapture = cx.CapturePointer("root/outer", e.PointerID) // wrong owner while active
+					moveLog = append(moveLog, fmt.Sprintf("cap:%g,%g", e.LocalX, e.LocalY))
+					return true
+				}).
+				OnPointerCancel(func(cx *Cx, e PointerEvent) bool {
+					cancelLog = append(cancelLog, "cap")
+					return true // consumes cancel; must NOT block internal capture cleanup
+				})
+			// Put inside outer.
+			col = Div().ID("root").SizeFull().Row().Gap(10).Child(
+				Div().ID("outer").Size(180).Padding(10).
+					OnPointerDown(func(cx *Cx, e PointerEvent) bool {
+						outerCaptured = cx.CapturePointer("root/outer", e.PointerID)
+						return false
+					}).
+					OnPointerMove(func(cx *Cx, e PointerEvent) bool {
+						moveLog = append(moveLog, "outer")
+						return false
+					}).
+					Child(inner),
+				Div().ID("sibling").Size(100).
+					OnPointerMove(func(cx *Cx, e PointerEvent) bool {
+						moveLog = append(moveLog, "sibling")
+						return false
+					}),
+			)
+		}
+		if showModal {
+			col.Child(Dialog("dlg").Title("Block").Message("Stop"))
+		}
+		_ = unmountCaptured
+		return col
+	})
+
+	h := NewHeadless(v, HeadlessOptions{Width: 340, Height: 240, verifyIncremental: true})
+	defer h.Close()
+
+	// Capture outside active handler fails.
+	h.do(func() {
+		idleCapture = h.w.capturePointer("root/outer/cap", 0)
+	})
+	if idleCapture {
+		t.Fatal("capturePointer succeeded outside handler")
+	}
+
+	b, err := h.bounds("root/outer/cap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.PressAt(b.X+15, b.Y+15)
+	if !innerCaptured || !repeatCaptured || outerCaptured || wrongIDCapture {
+		t.Fatalf("capture flags inner=%v repeat=%v outer=%v wrongID=%v", innerCaptured, repeatCaptured, outerCaptured, wrongIDCapture)
+	}
+
+	// Move directly over sibling; explicit capture routes exclusively to cap.
+	sb, err := h.bounds("root/sibling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moveLog = nil
+	h.SendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, X: sb.X + 20, Y: sb.Y + 20, Buttons: PointerButtonsPrimary})
+	if idleCapture {
+		t.Fatal("another node stole capture or wrong ID capture succeeded")
+	}
+	if len(moveLog) != 1 || !hasPrefix(moveLog[0], "cap:") {
+		t.Fatalf("exclusive capture moveLog = %v, want only cap", moveLog)
+	}
+
+	// ReleasePointerCapture frees capture so sibling now gets move events.
+	h.do(func() { h.w.releasePointerCapture("root/outer/cap", 0) })
+	moveLog = nil
+	h.SendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, X: sb.X + 25, Y: sb.Y + 25, Buttons: PointerButtonsPrimary})
+	if !slices.Contains(moveLog, "sibling") || slices.Contains(moveLog, "cap:") {
+		t.Fatalf("after release moveLog = %v, want sibling", moveLog)
+	}
+	h.ReleaseAt(sb.X+25, sb.Y+25)
+
+	// Re-capture then open a modal Dialog: must cancel and clean up capture even if OnPointerCancel returns true.
+	cancelLog = nil
+	h.PressAt(b.X+15, b.Y+15)
+	update(h, v, func() { showModal = true })
+	if !slices.Equal(cancelLog, []string{"cap"}) {
+		t.Fatalf("modal open cancelLog = %v, want [cap]", cancelLog)
+	}
+	h.do(func() {
+		if h.w.hasAnyCapture() {
+			t.Fatalf("internal capture remained after consumed OnPointerCancel")
+		}
+	})
+	update(h, v, func() { showModal = false })
+
+	// Unmounting captured node must deliver OnPointerCancel and clear capture.
+	cancelLog = nil
+	h.PressAt(b.X+15, b.Y+15)
+	update(h, v, func() { showCaptured = false })
+	if !slices.Equal(cancelLog, []string{"cap"}) {
+		t.Fatalf("unmount cancelLog = %v, want [cap]", cancelLog)
+	}
+	h.do(func() {
+		if h.w.hasAnyCapture() {
+			t.Fatalf("capture leaked after element unmount")
+		}
+	})
+	noErrors(t, h)
+}
+
+func TestStage0TouchBatchAndMultiContact(t *testing.T) {
+	type evRec struct {
+		target  string
+		phase   PointerPhase
+		id      int
+		primary bool
+		btns    PointerButtons
+	}
+	var events []evRec
+	var hovered []string
+
+	record := func(target string) func(*Cx, PointerEvent) {
+		return func(_ *Cx, e PointerEvent) {
+			events = append(events, evRec{target, e.Phase, e.PointerID, e.Primary, e.Buttons})
+		}
+	}
+	recordRet := func(target string) func(*Cx, PointerEvent) bool {
+		return func(_ *Cx, e PointerEvent) bool {
+			events = append(events, evRec{target, e.Phase, e.PointerID, e.Primary, e.Buttons})
+			return false
+		}
+	}
+
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("root").SizeFull().Row().Gap(10).Padding(10).Child(
+			Div().ID("left").Size(120).
+				HoverStyle(func(s *Style) { s.Border(2, RGB(0xff0000)) }).
+				OnPointerEnter(record("left")).
+				OnPointerLeave(record("left")).
+				OnPointerDown(recordRet("left")).
+				OnPointerMove(recordRet("left")).
+				OnPointerUp(recordRet("left")).
+				OnPointerCancel(recordRet("left")),
+			Div().ID("right").Size(120).
+				OnPointerEnter(record("right")).
+				OnPointerLeave(record("right")).
+				OnPointerDown(recordRet("right")).
+				OnPointerMove(recordRet("right")).
+				OnPointerUp(recordRet("right")).
+				OnPointerCancel(recordRet("right")),
+		)
+	})
+
+	h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: true})
+	defer h.Close()
+
+	lb, _ := h.bounds("root/left")
+	rb, _ := h.bounds("root/right")
+
+	// First touch becomes primary; second touch does not.
+	h.TouchDown(1, lb.X+20, lb.Y+20)
+	h.TouchDown(2, rb.X+20, rb.Y+20)
+
+	// Touch must NOT populate hoverChain or hovered state.
+	h.do(func() { hovered = slices.Clone(h.w.hoverChain) })
+	if len(hovered) != 0 {
+		t.Fatalf("touch polluted hoverChain: %v", hovered)
+	}
+
+	// Finger 1 moves outside "left"; implicit touch capture continues routing to "left".
+	events = nil
+	h.TouchMove(1, 280, 180)
+	if len(events) != 1 || events[0] != (evRec{"left", PointerMove, 1, true, PointerButtonsPrimary}) {
+		t.Fatalf("finger 1 out-of-bounds move = %+v", events)
+	}
+
+	// Lift finger 1 (Primary); finger 2 stays Primary==false, and newly pressed finger 3 is also Primary==false.
+	events = nil
+	h.TouchUp(1, 280, 180)
+	wantLift1 := []evRec{
+		{"left", PointerUp, 1, true, 0},
+		{"left", PointerLeave, 1, true, 0},
+	}
+	if !slices.Equal(events, wantLift1) {
+		t.Fatalf("finger 1 lift = %+v, want %+v", events, wantLift1)
+	}
+
+	events = nil
+	h.TouchMove(2, rb.X+40, rb.Y+40)
+	if len(events) != 1 || events[0].primary || events[0].id != 2 {
+		t.Fatalf("finger 2 promoted or wrong id: %+v", events)
+	}
+
+	events = nil
+	h.TouchDown(3, lb.X+30, lb.Y+30)
+	if len(events) < 2 || events[0].primary || events[1].primary || events[0].id != 3 {
+		t.Fatalf("finger 3 in active batch must not become primary: %+v", events)
+	}
+
+	// Drain all remaining touches so batch resets.
+	h.TouchUp(2, rb.X+40, rb.Y+40)
+	h.TouchCancel(3)
+
+	// Touch batch must be reset; new finger 4 becomes Primary == true.
+	events = nil
+	h.TouchDown(4, lb.X+15, lb.Y+15)
+	if len(events) < 2 || !events[0].primary || !events[1].primary || events[0].id != 4 {
+		t.Fatalf("finger 4 after batch reset should be primary: %+v", events)
+	}
+	h.TouchUp(4, lb.X+15, lb.Y+15)
+	noErrors(t, h)
+}
+
+func TestStage0ChordedButtonsAndCaptureRetention(t *testing.T) {
+	type evRec struct {
+		phase PointerPhase
+		btn   PointerButton
+		btns  PointerButtons
+	}
+	var got []evRec
+	var clicks int
+	var hasCap bool
+
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("root").SizeFull().Child(
+			Div().ID("pad").Size(150).
+				OnClick(func(*Cx) { clicks++ }).
+				OnPointerDown(func(cx *Cx, e PointerEvent) bool {
+					if e.Button == PointerButtonPrimary {
+						cx.CapturePointer("root/pad", e.PointerID)
+					}
+					got = append(got, evRec{e.Phase, e.Button, e.Buttons})
+					return false
+				}).
+				OnPointerMove(func(cx *Cx, e PointerEvent) bool {
+					got = append(got, evRec{e.Phase, e.Button, e.Buttons})
+					return false
+				}).
+				OnPointerUp(func(cx *Cx, e PointerEvent) bool {
+					got = append(got, evRec{e.Phase, e.Button, e.Buttons})
+					return false
+				}).
+				OnPointerCancel(func(cx *Cx, e PointerEvent) bool {
+					got = append(got, evRec{e.Phase, e.Button, e.Buttons})
+					return false
+				}),
+		)
+	})
+
+	h := NewHeadless(v, HeadlessOptions{Width: 240, Height: 240, verifyIncremental: true})
+	defer h.Close()
+
+	// Primary down + capture, then chord Secondary + Back down & up while capture persists.
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: 30, Y: 30, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary})
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: 30, Y: 30, Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary})
+	h.SendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, X: 40, Y: 40, Buttons: PointerButtonsPrimary | PointerButtonsSecondary})
+	h.SendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, X: 40, Y: 40, Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary})
+	h.do(func() { hasCap = h.w.activeExplicitCapture(0) == "root/pad" })
+	if !hasCap {
+		t.Fatal("chorded secondary button up prematurely released primary capture")
+	}
+
+	// Releasing primary drops capture.
+	h.SendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, X: 40, Y: 40, Button: PointerButtonPrimary, Buttons: 0})
+	h.do(func() { hasCap = h.w.activeExplicitCapture(0) != "" })
+	if hasCap {
+		t.Fatal("primary up did not release capture")
+	}
+
+	wantChord := []evRec{
+		{PointerDown, PointerButtonPrimary, PointerButtonsPrimary},
+		{PointerDown, PointerButtonSecondary, PointerButtonsPrimary | PointerButtonsSecondary},
+		{PointerMove, PointerButtonNone, PointerButtonsPrimary | PointerButtonsSecondary},
+		{PointerUp, PointerButtonSecondary, PointerButtonsPrimary},
+		{PointerUp, PointerButtonPrimary, 0},
+	}
+	if !slices.Equal(got, wantChord) {
+		t.Fatalf("chord sequence = %+v, want %+v", got, wantChord)
+	}
+
+	// Hold multiple buttons and cancel -> emits ONE merged PointerCancel(None, 0) and zero clicks.
+	clicks = 0
+	got = nil
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: 30, Y: 30, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary})
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: 30, Y: 30, Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary})
+	h.SendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse})
+	wantMergedCancel := []evRec{
+		{PointerDown, PointerButtonPrimary, PointerButtonsPrimary},
+		{PointerDown, PointerButtonSecondary, PointerButtonsPrimary | PointerButtonsSecondary},
+		{PointerCancel, PointerButtonNone, 0},
+	}
+	if !slices.Equal(got, wantMergedCancel) || clicks != 0 {
+		t.Fatalf("merged cancel = %+v clicks=%d, want %+v clicks=0", got, clicks, wantMergedCancel)
+	}
+	noErrors(t, h)
+}
+
+func TestStage0DragSymmetryAndBuiltInControlsCancel(t *testing.T) {
+	// 1. Custom OnDrag 1:1 symmetry: DragStart<->DragEnd vs DragStart<->DragCancel, plus same-ID replacement without Start.
+	var dragPhases []DragPhase
+	var withDragHandler = true
+	dv := newView(func(cx *Cx) Element {
+		box := Div().ID("box").Size(120)
+		if withDragHandler {
+			box.OnDrag(func(_ *Cx, e DragEvent) {
+				dragPhases = append(dragPhases, e.Phase)
+			})
+		} else {
+			box.OnClick(func(*Cx) {})
+		}
+		return Div().ID("root").SizeFull().Child(box)
+	})
+	dh := NewHeadless(dv, HeadlessOptions{Width: 200, Height: 200, verifyIncremental: true})
+	defer dh.Close()
+
+	dh.Drag(20, 20, 60, 60)
+	if len(dragPhases) < 2 || dragPhases[0] != DragStart || dragPhases[len(dragPhases)-1] != DragEnd || slices.Contains(dragPhases, DragCancel) {
+		t.Fatalf("normal drag phases = %v, want Start..End", dragPhases)
+	}
+
+	dragPhases = nil
+	dh.PressAt(20, 20)
+	dh.MoveAt(50, 50)
+	dh.SendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse})
+	if len(dragPhases) < 2 || dragPhases[0] != DragStart || dragPhases[len(dragPhases)-1] != DragCancel || slices.Contains(dragPhases, DragEnd) {
+		t.Fatalf("cancelled drag phases = %v, want Start..Cancel", dragPhases)
+	}
+
+	// Never started drag: switching handler on same ID must NOT emit stray DragEnd or DragCancel.
+	dragPhases = nil
+	update(dh, dv, func() { withDragHandler = false })
+	dh.PressAt(20, 20)
+	update(dh, dv, func() { withDragHandler = true })
+	dh.SendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse})
+	if len(dragPhases) != 0 {
+		t.Fatalf("stray drag phases without DragStart: %v", dragPhases)
+	}
+	noErrors(t, dh)
+
+	// 2. Built-in Slider, RangeSlider, Split, Table, and ColorPicker cancel semantics.
+	var (
+		sliderVal   float32 = 20
+		sliderEnds  int
+		rangeLow    float32 = 20
+		rangeHigh   float32 = 80
+		rangeEnds   int
+		splitEnds   int
+		colResizes  int
+		pickerColor = RGB(0x4080c0)
+		pickerEnds  int
+	)
+	type rowItem struct{ a, b string }
+	rows := Slice([]rowItem{{"one", "two"}}, func(r rowItem) string { return r.a })
+
+	cv := newView(func(cx *Cx) Element {
+		return Div().ID("root").Column().Gap(8).Padding(8).SizeFull().Child(
+			Slider("sl", sliderVal, 0, 100).Width(180).
+				OnChange(func(_ *Cx, val float32) { sliderVal = val }).
+				OnChangeEnd(func(*Cx, float32) { sliderEnds++ }),
+			RangeSlider("rsl", rangeLow, rangeHigh, 0, 100).Width(180).
+				OnChange(func(_ *Cx, l, hi float32) { rangeLow, rangeHigh = l, hi }).
+				OnChangeEnd(func(*Cx, float32, float32) { rangeEnds++ }),
+			Split("sp",
+				Pane("left", Div().SizeFull()).Size(120).MinSize(40).
+					OnResizeEnd(func(*Cx, float32) { splitEnds++ }),
+				Pane("right", Div().SizeFull()).MinSize(40),
+			).Width(300).Height(40),
+			Table("tbl", rows,
+				TextCol("c1", "C1", func(r rowItem) string { return r.a }).Width(120),
+				TextCol("c2", "C2", func(r rowItem) string { return r.b }),
+			).Width(300).Height(80).OnColumnResize(func(*Cx, int, float32) { colResizes++ }),
+			ColorPicker("cp", pickerColor).
+				OnChange(func(_ *Cx, c Color) { pickerColor = c }).
+				OnChangeEnd(func(*Cx, Color) { pickerEnds++ }),
+		)
+	})
+	ch := NewHeadless(cv, HeadlessOptions{Width: 420, Height: 480, verifyIncremental: true})
+	defer ch.Close()
+
+	// Slider: live OnChange succeeds, cancel skips OnChangeEnd & keeps live value.
+	sb, _ := ch.bounds("root/sl")
+	ch.TouchDown(1, sb.X+30, sb.Y+sb.Height/2)
+	ch.TouchMove(1, sb.X+120, sb.Y+sb.Height/2)
+	liveSlider := sliderVal
+	ch.TouchCancel(1)
+	if sliderEnds != 0 || liveSlider == 20 || sliderVal != liveSlider {
+		t.Fatalf("slider cancel: ends=%d live=%v cur=%v", sliderEnds, liveSlider, sliderVal)
+	}
+
+	// RangeSlider: live OnChange succeeds, cancel skips OnChangeEnd.
+	rb, _ := ch.bounds("root/rsl/end")
+	ch.TouchDown(2, rb.X+rb.Width/2, rb.Y+rb.Height/2)
+	ch.TouchMove(2, rb.X-30, rb.Y+rb.Height/2)
+	liveHigh := rangeHigh
+	ch.TouchCancel(2)
+	if rangeEnds != 0 || rangeHigh != liveHigh || liveHigh >= 80 {
+		t.Fatalf("range slider cancel: ends=%d high=%v", rangeEnds, rangeHigh)
+	}
+
+	// Split: cancel triggers DragCancel without OnResizeEnd.
+	spb, _ := ch.bounds("root/sp/left-divider")
+	ch.TouchDown(3, spb.X+spb.Width/2, spb.Y+spb.Height/2)
+	ch.TouchMove(3, spb.X+30, spb.Y+spb.Height/2)
+	ch.TouchCancel(3)
+	if splitEnds != 0 {
+		t.Fatalf("split OnResizeEnd ran on cancel (%d)", splitEnds)
+	}
+
+	// Table column resize: drag then cancel leaves runtime clean.
+	trb, err := ch.bounds("root/tbl/header/c1/resize")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.PressAt(trb.X+trb.Width/2, trb.Y+trb.Height/2)
+	ch.MoveAt(trb.X+24, trb.Y+trb.Height/2)
+	if colResizes == 0 {
+		t.Fatal("table column resize never moved before cancel")
+	}
+	ch.SendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse})
+
+	// ColorPicker SV area: drag then cancel skips OnChangeEnd & clears capture.
+	ab, err := ch.bounds("root/cp/area")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.TouchDown(4, ab.X+10, ab.Y+10)
+	ch.TouchMove(4, ab.X+60, ab.Y+40)
+	ch.TouchCancel(4)
+	if pickerEnds != 0 {
+		t.Fatalf("color picker OnChangeEnd ran on cancel (%d)", pickerEnds)
+	}
+	ch.do(func() {
+		if ch.w.hasAnyCapture() {
+			t.Fatalf("stale capture remained after built-in control cancels")
+		}
+	})
+	noErrors(t, ch)
+}
+
+func TestStage0CrossModuleInvariants(t *testing.T) {
+	// 1. P0-3: synchronous dismiss/blur opening a modal during pointerDown blocks capture, DragStart, and Host forwarding;
+	// deferred OnBlur opening an in-window modal at commit emits symmetrical DragCancel and zero clicks.
+	t.Run("ModalInterruptBlocksCaptureDragAndHost", func(t *testing.T) {
+		cw := newHeadlessCompositedWindow()
+		var modal *Window
+		var dragStarts, clicks int
+		h := NewHeadless(newView(func(cx *Cx) Element {
+			root := Div().ID("root").Row().Gap(8).SizeFull().Child(
+				Div().ID("b").Focusable().Size(80).
+					OnDrag(func(*Cx, DragEvent) { dragStarts++ }).
+					OnClick(func(*Cx) { clicks++ }),
+				WebView("wv").Size(80),
+			)
+			if modal == nil {
+				root.Child(Anchored(Div().Size(30)).Position(260, 20).OnDismiss(func(cx *Cx) {
+					modal = cx.App().OpenWindow(WindowOptions{Parent: cx.Window(), Modal: WindowModalityWindow}, emptyView())
+				}))
+			}
+			return root
+		}), HeadlessOptions{Width: 320, Height: 160, compositedHost: cw})
+		defer h.Close()
+
+		// Pressing b dismisses Anchored synchronously, blocking b's press capture and drag.
+		bb, _ := h.bounds("root/b")
+		h.PressAt(bb.X+10, bb.Y+10)
+		h.MoveAt(bb.X+40, bb.Y+10)
+		if modal == nil || !h.Blocked() {
+			t.Fatal("dismiss did not open modal")
+		}
+		h.do(func() {
+			if cap := h.w.activeCaptureID(); cap != "" || h.w.activeHostCaptureID() != "" {
+				t.Fatalf("capture leaked after sync modal: cap=%q host=%q", cap, h.w.activeHostCaptureID())
+			}
+			modal.Close()
+		})
+		h.ReleaseAt(bb.X+40, bb.Y+10)
+		if dragStarts != 0 || clicks != 0 || len(cw.pointers) != 0 {
+			t.Fatalf("sync modal failed to block gesture: drags=%d clicks=%d hostPtrs=%d", dragStarts, clicks, len(cw.pointers))
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("DeferredBlurModalCancelsActiveDragAndClicks", func(t *testing.T) {
+		var showModal bool
+		var dragPhases []DragPhase
+		var clicks int
+		v := newView(func(cx *Cx) Element {
+			root := Div().ID("root").Row().Gap(8).SizeFull().Child(
+				withTextBlur(TextField("a", ""), func(cx *Cx) bool {
+					showModal = true
+					cx.Notify()
+					return false
+				}),
+				Div().ID("b").Focusable().Size(80).
+					OnDrag(func(_ *Cx, e DragEvent) { dragPhases = append(dragPhases, e.Phase) }).
+					OnClick(func(*Cx) { clicks++ }),
+			)
+			if showModal {
+				root.Child(Dialog("dlg").Title("Modal").Message("Blocked"))
+			}
+			return root
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 160})
+		defer h.Close()
+
+		h.Focus("root/a")
+		bb, _ := h.bounds("root/b")
+		h.PressAt(bb.X+10, bb.Y+10)
+		h.MoveAt(bb.X+40, bb.Y+10)
+		h.ReleaseAt(bb.X+40, bb.Y+10)
+		if clicks != 0 || len(dragPhases) < 2 || dragPhases[0] != DragStart || dragPhases[len(dragPhases)-1] != DragCancel || slices.Contains(dragPhases, DragEnd) {
+			t.Fatalf("deferred blur modal mismatch: clicks=%d phases=%v", clicks, dragPhases)
+		}
+		noErrors(t, h)
+	})
+
+	// 2. P0-4: draining boundary freezes old geometry/phase and preserves local theme for live occluded scopes
+	// while falling back safely to root theme (never leaking a replacement scope) on unmount/replacement.
+	t.Run("BoundaryFreezeAndSameIDReplacement", func(t *testing.T) {
+		var (
+			phase        = 0 // 0=capSlot(capTheme), 1=dragSlot(dragTheme), 2=empty, 3=replaced(same ID, thirdTheme)
+			showModal    = false
+			customAccent = RGB(0x123456)
+			dragAccent   = RGB(0x654321)
+			thirdAccent  = RGB(0xabcdef)
+			capThemes    []Color
+			capWidths    []float32
+			dragThemes   []Color
+			dragWidths   []float32
+			dragEvents   []DragPhase
+			newClicks    int
+		)
+		rootTheme := LightTheme()
+		capTheme := LightTheme()
+		capTheme.Accent = customAccent
+		dragTheme := DarkTheme()
+		dragTheme.Accent = dragAccent
+		thirdTheme := DarkTheme()
+		thirdTheme.Accent = thirdAccent
+
+		var slotView *viewFunc
+		slotView = newView(func(cx *Cx) Element {
+			return WithTheme(capTheme, func(*Cx) Element {
+				return Div().ID("slot").Size(120).
+					OnPointerDown(func(cx *Cx, e PointerEvent) bool {
+						cx.CapturePointer("root/slot", e.PointerID)
+						return false
+					}).
+					OnPointerCancel(func(cx *Cx, e PointerEvent) bool {
+						capThemes = append(capThemes, cx.Theme().Accent)
+						capWidths = append(capWidths, e.Width)
+						return false
+					})
+			})
+		})
+
+		var v *viewFunc
+		v = newView(func(cx *Cx) Element {
+			root := Div().ID("root").SizeFull()
+			switch phase {
+			case 0:
+				root.Child(Embed(slotView))
+			case 1:
+				root.Child(WithTheme(dragTheme, func(*Cx) Element {
+					return Div().ID("slot").Size(140).
+						OnDrag(func(cx *Cx, e DragEvent) {
+							dragEvents = append(dragEvents, e.Phase)
+							if e.Phase == DragCancel {
+								dragThemes = append(dragThemes, cx.Theme().Accent)
+								dragWidths = append(dragWidths, e.Width)
+							}
+						})
+				}))
+			case 3:
+				root.Child(WithTheme(thirdTheme, func(*Cx) Element {
+					return Div().ID("slot").Size(200).OnClick(func(*Cx) { newClicks++ })
+				}))
+			}
+			if showModal {
+				root.Child(Dialog("dlg").Title("Block").Message("Wait"))
+			}
+			return root
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		// Step A1: occluded live scope keeps local theme and frozen width 120 in postCommit PointerCancel.
+		h.PressAt(20, 20)
+		update(h, v, func() { showModal = true })
+		if !slices.Equal(capThemes, []Color{customAccent}) || !slices.Equal(capWidths, []float32{120}) {
+			t.Fatalf("occluded live cancel context mismatch: themes=%v widths=%v", capThemes, capWidths)
+		}
+		update(h, v, func() { showModal = false })
+		h.ReleaseAt(20, 20)
+
+		// Step A2: unmounting captured node uses frozen width 120 and safely falls back to root theme.
+		capThemes, capWidths = nil, nil
+		h.PressAt(20, 20)
+		update(h, v, func() { phase = 2 })
+		if !slices.Equal(capThemes, []Color{rootTheme.Accent}) || !slices.Equal(capWidths, []float32{120}) {
+			t.Fatalf("unmounted capture cancel context mismatch: themes=%v widths=%v", capThemes, capWidths)
+		}
+		h.ReleaseAt(20, 20)
+
+		// Step B: unmounting dragging node under dragTheme uses frozen width 140 and falls back to root theme cleanly.
+		update(h, v, func() { phase = 1 })
+		h.PressAt(20, 20)
+		h.MoveAt(50, 20)
+		update(h, v, func() { phase = 2 })
+		if !slices.Equal(dragThemes, []Color{rootTheme.Accent}) || !slices.Equal(dragWidths, []float32{140}) {
+			t.Fatalf("unmounted drag cancel context mismatch: themes=%v widths=%v", dragThemes, dragWidths)
+		}
+		if len(dragEvents) < 2 || dragEvents[len(dragEvents)-1] != DragCancel {
+			t.Fatalf("unmount dragEvents = %v, want ending in DragCancel", dragEvents)
+		}
+		h.ReleaseAt(50, 20)
+
+		// Step C: replace captured node in-place with same-ID node under thirdTheme -> cancel falls back to root (never leaks thirdTheme),
+		// and session-scoped cleanup never clobbers a fresh active session on the replacement node.
+		capThemes, capWidths = nil, nil
+		update(h, v, func() { phase = 0 })
+		h.TouchDown(1, 20, 20)
+		var oldSess uint64
+		h.do(func() {
+			if ptr := h.w.findPointer(1); ptr != nil {
+				oldSess = ptr.sessionID
+			}
+		})
+		update(h, v, func() { phase = 3 })
+		if !slices.Equal(capThemes, []Color{rootTheme.Accent}) || slices.Contains(capThemes, thirdAccent) {
+			t.Fatalf("replace cancel theme = %v, want root %v without thirdTheme leak", capThemes, rootTheme.Accent)
+		}
+		h.TouchUp(1, 20, 20)
+		h.TouchDown(2, 20, 20)
+		h.do(func() {
+			h.w.clearCaptureStateIfSession("root/slot", oldSess)
+			st := h.w.states["root/slot"]
+			if st == nil || !st.pressed || !h.w.hasCaptureOn("root/slot") {
+				t.Fatalf("stale session cleanup clobbered live session press on same ID")
+			}
+		})
+		h.TouchUp(2, 20, 20)
+		if newClicks != 1 {
+			t.Fatalf("new same-ID element click = %d, want 1", newClicks)
+		}
+		noErrors(t, h)
+	})
+
+	// 3. P0-6: Touch ActiveStyle toggles inside/outside without polluting hovered, Tooltip, or scrollbarHover.
+	t.Run("TouchActiveExcludesHoverAndTogglesBounds", func(t *testing.T) {
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("root").SizeFull().Padding(10).Column().Gap(10).Child(
+				Div().ID("btn").Size(100).
+					OnClick(func(*Cx) {}).
+					Tooltip("Btn Tip").
+					Background(RGB(0x111111)).
+					HoverStyle(func(s *Style) { s.Background(RGB(0x222222)) }).
+					ActiveStyle(func(s *Style) { s.Background(RGB(0x333333)) }),
+				Div().ID("scroller").Size(120).OverflowYScroll().Child(Div().Height(400)),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 280, verifyIncremental: true})
+		defer h.Close()
+
+		bb, _ := h.bounds("root/btn")
+		checkVisual := func(wantActive bool, msg string) {
+			t.Helper()
+			var touchActive, hovered bool
+			var hoverLen int
+			var tip, sbh string
+			h.do(func() {
+				touchActive = h.w.touchActive("root/btn")
+				if st := h.w.states["root/btn"]; st != nil {
+					hovered = st.hovered
+				}
+				hoverLen = len(h.w.hoverChain)
+				tip = h.w.tipCandidate
+				sbh = h.w.scrollbarHover(h.w.presented).id
+			})
+			if touchActive != wantActive || hovered || hoverLen != 0 || tip != "" || sbh != "" {
+				t.Fatalf("%s: touchActive=%v(want %v) hovered=%v hoverChain=%d tip=%q sbh=%q",
+					msg, touchActive, wantActive, hovered, hoverLen, tip, sbh)
+			}
+		}
+
+		h.TouchDown(1, bb.X+20, bb.Y+20)
+		checkVisual(true, "on press inside")
+		h.TouchMove(1, 230, 230)
+		checkVisual(false, "dragged outside")
+		h.TouchMove(1, bb.X+25, bb.Y+25)
+		checkVisual(true, "dragged back inside")
+		h.TouchUp(1, bb.X+25, bb.Y+25)
+		checkVisual(false, "released")
+		noErrors(t, h)
+	})
+}
+
+func TestStage0MultiTouchControlsIsolation(t *testing.T) {
+	var v1, v2 float32 = 20, 80
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("root").Column().Gap(16).Padding(16).SizeFull().Child(
+			Slider("s1", v1, 0, 100).Width(200).OnChange(func(_ *Cx, val float32) { v1 = val }),
+			Slider("s2", v2, 0, 100).Width(200).OnChange(func(_ *Cx, val float32) { v2 = val }),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: true})
+	defer h.Close()
+
+	b1, _ := h.bounds("root/s1")
+	b2, _ := h.bounds("root/s2")
+
+	// Two fingers drag two separate sliders concurrently.
+	h.TouchDown(1, b1.X+b1.Width*0.2, b1.Y+b1.Height/2)
+	h.TouchDown(2, b2.X+b2.Width*0.8, b2.Y+b2.Height/2)
+	h.TouchMove(2, b2.X+b2.Width*0.2, b2.Y+b2.Height/2)
+	h.TouchMove(1, b1.X+b1.Width*0.9, b1.Y+b1.Height/2)
+	if v1 < 75 || v2 > 35 {
+		t.Fatalf("independent concurrent sliders failed: v1=%v v2=%v", v1, v2)
+	}
+	h.TouchUp(2, b2.X+b2.Width*0.2, b2.Y+b2.Height/2)
+	h.TouchUp(1, b1.X+b1.Width*0.9, b1.Y+b1.Height/2)
+
+	// Second finger landing on s1 while finger 3 owns s1 cannot steal built-in slider drag.
+	prev1 := v1
+	h.TouchDown(3, b1.X+b1.Width*0.5, b1.Y+b1.Height/2)
+	afterDown3 := v1
+	h.TouchDown(4, b1.X+b1.Width*0.1, b1.Y+b1.Height/2)
+	if v1 != afterDown3 {
+		t.Fatalf("second touch stole slider s1 ownership: moved from %v to %v", afterDown3, v1)
+	}
+	h.TouchMove(4, b1.X+b1.Width*0.05, b1.Y+b1.Height/2)
+	if v1 != afterDown3 {
+		t.Fatalf("second touch move displaced locked slider s1: moved to %v (prev=%v)", v1, prev1)
+	}
+	h.TouchUp(4, b1.X+b1.Width*0.05, b1.Y+b1.Height/2)
+	h.TouchUp(3, b1.X+b1.Width*0.5, b1.Y+b1.Height/2)
+	noErrors(t, h)
+}
+
+func TestStage0PenSideButtonsHostAndWheelPinch(t *testing.T) {
+	cw := newHeadlessCompositedWindow()
+	var penEvents []PointerEvent
+	var sideButtons []PointerButton
+	var wheelEvents []WheelEvent
+	var listScrolled bool
+	var dragType PointerType
+
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("root").SizeFull().Column().Gap(8).Padding(8).
+			OnWheel(func(_ *Cx, e WheelEvent) bool {
+				wheelEvents = append(wheelEvents, e)
+				return true
+			}).
+			Child(
+				Div().ID("pad").Height(80).WidthFull().
+					HoverStyle(func(s *Style) { s.Background(RGB(0xeeeeee)) }).
+					OnPointerDown(func(_ *Cx, e PointerEvent) bool {
+						if e.Type == PointerPen {
+							penEvents = append(penEvents, e)
+						} else if e.Button == PointerButtonBack || e.Button == PointerButtonForward {
+							sideButtons = append(sideButtons, e.Button)
+						}
+						return false
+					}).
+					OnPointerMove(func(_ *Cx, e PointerEvent) bool {
+						if e.Type == PointerPen {
+							penEvents = append(penEvents, e)
+						}
+						return false
+					}).
+					OnPointerUp(func(_ *Cx, e PointerEvent) bool {
+						if e.Type == PointerPen {
+							penEvents = append(penEvents, e)
+						}
+						return false
+					}).
+					OnDrag(func(_ *Cx, e DragEvent) {
+						if e.Phase == DragStart {
+							dragType = e.Type
+						}
+					}),
+				Div().ID("list").Height(70).WidthFull().OverflowYScroll().Child(Div().Height(300)),
+				WebView("wv").Height(80).WidthFull(),
+			)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 300, verifyIncremental: true, compositedHost: cw})
+	defer h.Close()
+
+	// 1. Pen hover move (no buttons) triggers hover styling, then pen press + tilt/twist/eraser arrives faithfully.
+	pb, _ := h.bounds("root/pad")
+	h.PenMove(7, pb.X+20, pb.Y+20, 0)
+	var penHovered bool
+	h.do(func() {
+		if st := h.w.states["root/pad"]; st != nil {
+			penHovered = st.hovered
+		}
+	})
+	if !penHovered {
+		t.Fatal("pen hover move did not apply hover state")
+	}
+
+	h.SendPointer(PointerEvent{
+		Phase: PointerDown, Type: PointerPen, PointerID: 7, Primary: true,
+		X: pb.X + 20, Y: pb.Y + 20,
+		Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary,
+		Pressure: 0.75, TiltX: -12, TiltY: 18, Twist: 90,
+		ContactWidth: 2, ContactHeight: 3, Eraser: true,
+	})
+	h.SendPointer(PointerEvent{
+		Phase: PointerMove, Type: PointerPen, PointerID: 7, Primary: true,
+		X: pb.X + 60, Y: pb.Y + 30,
+		Buttons: PointerButtonsPrimary, Pressure: 0.85, TiltX: -10, TiltY: 16, Twist: 95,
+		ContactWidth: 2, ContactHeight: 3, Eraser: true,
+	})
+	h.PenUp(7, pb.X+60, pb.Y+30)
+
+	if dragType != PointerPen {
+		t.Fatalf("drag Type = %d, want PointerPen", dragType)
+	}
+	lastDown := penEvents[1] // [0] hover move, [1] down
+	if lastDown.Pressure != 0.75 || lastDown.TiltX != -12 || lastDown.TiltY != 18 || lastDown.Twist != 90 ||
+		lastDown.ContactWidth != 2 || lastDown.ContactHeight != 3 || !lastDown.Eraser {
+		t.Fatalf("stylus attributes lost or modified: %+v", lastDown)
+	}
+
+	// 2. Side mouse buttons (Back / Forward) deliver to UI and forward to WebView host.
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: pb.X + 10, Y: pb.Y + 10, Button: PointerButtonBack, Buttons: PointerButtonsBack})
+	h.SendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, X: pb.X + 10, Y: pb.Y + 10, Button: PointerButtonBack})
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: pb.X + 10, Y: pb.Y + 10, Button: PointerButtonForward, Buttons: PointerButtonsForward})
+	h.SendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, X: pb.X + 10, Y: pb.Y + 10, Button: PointerButtonForward})
+	if !slices.Equal(sideButtons, []PointerButton{PointerButtonBack, PointerButtonForward}) {
+		t.Fatalf("sideButtons = %v, want [Back Forward]", sideButtons)
+	}
+
+	wb, _ := h.bounds("root/wv")
+	cw.pointers = nil
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: wb.X + 10, Y: wb.Y + 10, Button: PointerButtonBack, Buttons: PointerButtonsBack})
+	h.SendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, X: wb.X + 10, Y: wb.Y + 10, Button: PointerButtonBack})
+	if len(cw.pointers) != 2 || cw.pointers[0].ev.Button != platform.PointerButtonBack || cw.pointers[1].ev.Phase != platform.PointerUp {
+		t.Fatalf("WebView Back forwarding = %+v", cw.pointers)
+	}
+
+	// 3. WheelAt with Pinch bypasses scrollable child "list" and latches to root OnWheel.
+	lb, _ := h.bounds("root/list")
+	h.WheelAt(lb.X+20, lb.Y+20, WheelEvent{Phase: WheelStart, Pinch: true, Zoom: 1, Precise: true})
+	h.WheelAt(lb.X+20, lb.Y+20, WheelEvent{Phase: WheelMove, Pinch: true, Zoom: 1.5, Precise: true})
+	h.WheelAt(1, 1, WheelEvent{Phase: WheelMove, Pinch: true, Zoom: 2.0, Precise: true}) // latched even outside
+	h.WheelAt(1, 1, WheelEvent{Phase: WheelEnd, Pinch: true, Zoom: 1, Precise: true})
+	h.do(func() {
+		if st := h.w.states["root/list"]; st != nil && st.scroll.Y != 0 {
+			listScrolled = true
+		}
+	})
+	if listScrolled || len(wheelEvents) != 4 || !wheelEvents[1].Pinch || wheelEvents[1].Zoom != 1.5 || wheelEvents[2].Zoom != 2.0 {
+		t.Fatalf("pinch WheelAt failed: listScrolled=%v wheelEvents=%+v", listScrolled, wheelEvents)
+	}
+	noErrors(t, h)
+}
+
+func hasPrefix(s, p string) bool {
+	return len(s) >= len(p) && s[:len(p)] == p
+}

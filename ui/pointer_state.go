@@ -814,7 +814,7 @@ func (w *windowRuntime) commitPointers(prev, f *frame, cancelStates map[string]*
 		explicitID := p.explicitCaptureID
 		explicitInvalid := false
 		if explicitID != "" {
-			if n := f.byID.get(explicitID); n == nil || n.disabled || n.isHidden() || n.isBusy() || f.blocked(n) {
+			if n := f.byID.get(explicitID); n == nil || n.disabled || n.isHidden() || n.isBusy() || f.blocked(n) || n.pointer == nil {
 				explicitInvalid = true
 			}
 		}

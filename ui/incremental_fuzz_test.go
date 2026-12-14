@@ -8362,3 +8362,235 @@ func testIncrementalRandomDocumentSemanticsWithSteps(t *testing.T, seed int64, s
 			seed, roleFlips, headingMut, listMut, sepMut, spanMut, liveMut, announceCalls, kept, paths, memos)
 	}
 }
+
+func TestStage0PointerFuzz(t *testing.T) {
+	for _, seed := range []int64{1, 2, 3} {
+		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
+			testStage0PointerFuzz(t, seed, 160)
+		})
+	}
+}
+
+func testStage0PointerFuzz(t *testing.T, seed int64, steps int) {
+	rng := rand.New(rand.NewSource(seed))
+	var (
+		showA       = true
+		showB       = true
+		showModal   = false
+		themeDark   = false
+		sliderVal   = float32(30)
+		dragStarts  int
+		dragEnds    int
+		dragCancels int
+		capAttempts int
+		touches     [4]bool
+		mouseBtns   PointerButtons
+	)
+
+	themeA := LightTheme()
+	themeB := DarkTheme()
+
+	var v *viewFunc
+	v = newView(func(cx *Cx) Element {
+		th := themeA
+		if themeDark {
+			th = themeB
+		}
+		root := Div().ID("root").SizeFull().Padding(10).Column().Gap(10)
+		row := Div().ID("row").Row().Gap(10)
+		if showA {
+			row.Child(WithTheme(th, func(*Cx) Element {
+				return Div().ID("padA").Size(120).
+					HoverStyle(func(s *Style) { s.Border(2, RGB(0x2563eb)) }).
+					ActiveStyle(func(s *Style) { s.Background(RGB(0xdbeafe)) }).
+					OnPointerDown(func(cx *Cx, e PointerEvent) bool {
+						if capAttempts%3 == 0 {
+							cx.CapturePointer("root/row/padA", e.PointerID)
+						}
+						capAttempts++
+						return false
+					}).
+					OnPointerMove(func(cx *Cx, e PointerEvent) bool { return false }).
+					OnPointerUp(func(cx *Cx, e PointerEvent) bool { return false }).
+					OnPointerCancel(func(cx *Cx, e PointerEvent) bool { return e.PointerID%2 == 0 }).
+					OnDrag(func(_ *Cx, e DragEvent) {
+						switch e.Phase {
+						case DragStart:
+							dragStarts++
+						case DragEnd:
+							dragEnds++
+						case DragCancel:
+							dragCancels++
+						}
+					})
+			}))
+		}
+		if showB {
+			row.Child(Div().ID("padB").Size(120).
+				HoverStyle(func(s *Style) { s.Border(2, RGB(0x16a34a)) }).
+				ActiveStyle(func(s *Style) { s.Background(RGB(0xdcfce7)) }).
+				OnPointerDown(func(cx *Cx, e PointerEvent) bool {
+					if e.PointerID > 0 && e.Type == PointerTouch {
+						cx.CapturePointer("root/row/padB", e.PointerID)
+					}
+					return false
+				}).
+				OnDrag(func(_ *Cx, e DragEvent) {
+					switch e.Phase {
+					case DragStart:
+						dragStarts++
+					case DragEnd:
+						dragEnds++
+					case DragCancel:
+						dragCancels++
+					}
+				}))
+		}
+		root.Child(row, Slider("sl", sliderVal, 0, 100).Width(240).OnChange(func(_ *Cx, val float32) { sliderVal = val }))
+		if showModal {
+			root.Child(Dialog("dlg").Title("Modal").Message("Hold"))
+		}
+		return root
+	})
+
+	h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 300, verifyIncremental: true})
+	defer h.Close()
+
+	randPos := func() (float32, float32) {
+		return float32(10 + rng.Intn(300)), float32(10 + rng.Intn(220))
+	}
+
+	for step := range steps {
+		switch rng.Intn(9) {
+		case 0, 1: // Touch press / move / up / cancel
+			idx := rng.Intn(len(touches))
+			tid := idx + 1
+			x, y := randPos()
+			if !touches[idx] {
+				touches[idx] = true
+				h.TouchDown(tid, x, y)
+			} else {
+				switch rng.Intn(3) {
+				case 0:
+					h.TouchMove(tid, x, y)
+				case 1:
+					touches[idx] = false
+					h.TouchUp(tid, x, y)
+				default:
+					touches[idx] = false
+					h.TouchCancel(tid)
+				}
+			}
+		case 2: // Mouse move / chorded button transition
+			x, y := randPos()
+			switch rng.Intn(4) {
+			case 0:
+				h.SendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, X: x, Y: y, Buttons: mouseBtns})
+			case 1:
+				btns := []PointerButton{PointerButtonPrimary, PointerButtonSecondary, PointerButtonBack}
+				btn := btns[rng.Intn(len(btns))]
+				mask := pointerButtonMask(btn)
+				if mouseBtns.Has(btn) {
+					mouseBtns &^= mask
+					h.SendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, X: x, Y: y, Button: btn, Buttons: mouseBtns})
+				} else {
+					mouseBtns |= mask
+					h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: x, Y: y, Button: btn, Buttons: mouseBtns})
+				}
+			case 2:
+				mouseBtns = 0
+				h.SendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse})
+			default:
+				if mouseBtns == 0 {
+					h.LeaveWindow()
+				}
+			}
+		case 3: // Pen hover / draw / cancel
+			x, y := randPos()
+			switch rng.Intn(3) {
+			case 0:
+				h.PenMove(9, x, y, 0)
+			case 1:
+				h.PenDown(9, x, y, 0.6)
+				h.PenMove(9, x+24, y+8, 0.8)
+				h.PenUp(9, x+24, y+8)
+			default:
+				h.PenDown(9, x, y, 0.5)
+				h.PenCancel(9)
+			}
+		case 4: // Mount / unmount targets mid-gesture
+			update(h, v, func() {
+				showA = !showA || rng.Intn(2) == 0
+				showB = !showB || rng.Intn(2) == 0
+				themeDark = !themeDark
+			})
+		case 5: // Modal toggle
+			update(h, v, func() {
+				showModal = !showModal
+			})
+		case 6: // Wheel / Pinch
+			x, y := randPos()
+			h.WheelAt(x, y, WheelEvent{Phase: WheelStart, Pinch: true, Zoom: 1, Precise: true})
+			h.WheelAt(x, y, WheelEvent{Phase: WheelMove, Pinch: true, Zoom: 1.1, Precise: true})
+			h.WheelAt(x, y, WheelEvent{Phase: WheelEnd, Pinch: true, Zoom: 1, Precise: true})
+		case 7, 8: // Explicit slider drag via Touch
+			sb, err := h.bounds("root/sl")
+			if err == nil {
+				tid := rng.Intn(len(touches)) + 1
+				touches[tid-1] = true
+				h.TouchDown(tid, sb.X+float32(rng.Intn(int(max(sb.Width, 1)))), sb.Y+sb.Height/2)
+				h.TouchMove(tid, sb.X+float32(rng.Intn(int(max(sb.Width, 1)))), sb.Y+sb.Height/2)
+				touches[tid-1] = false
+				h.TouchUp(tid, sb.X+sb.Width/2, sb.Y+sb.Height/2)
+			}
+		}
+
+		noErrors(t, h)
+		var slotErr error
+		h.do(func() {
+			slotErr = checkSlots(h.w)
+			for i := range h.w.pointers {
+				p := &h.w.pointers[i]
+				if p.typ == PointerMouse && (p.id != 0 || !p.primary) {
+					slotErr = fmt.Errorf("step %d: mouse invariant broken: %+v", step, *p)
+					break
+				}
+				if p.dragStarted && p.dragOwnerID == "" {
+					slotErr = fmt.Errorf("step %d: dragStarted with empty owner: %+v", step, *p)
+					break
+				}
+			}
+			for _, id := range h.w.hoverChain {
+				if p := h.w.findPointer(0); p != nil && p.typ == PointerTouch {
+					slotErr = fmt.Errorf("step %d: hoverChain populated by touch %q", step, id)
+					break
+				}
+			}
+		})
+		if slotErr != nil {
+			t.Fatalf("pointer fuzz seed %d step %d: %v", seed, step, slotErr)
+		}
+	}
+
+	// Drain all remaining active pointers & modal and confirm 1:1 drag lifecycle and empty runtime pointer state.
+	for i := range touches {
+		if touches[i] {
+			h.TouchUp(i+1, 20, 20)
+		}
+	}
+	if mouseBtns != 0 {
+		h.SendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse})
+	}
+	if showModal {
+		update(h, v, func() { showModal = false })
+	}
+	h.LeaveWindow()
+	h.do(func() {
+		if len(h.w.pointers) != 0 || h.w.touchBatch.active {
+			t.Fatalf("seed %d: leftover pointers=%+v touchBatch=%+v", seed, h.w.pointers, h.w.touchBatch)
+		}
+	})
+	if dragStarts != dragEnds+dragCancels {
+		t.Fatalf("seed %d: drag lifecycle mismatch starts=%d ends=%d cancels=%d", seed, dragStarts, dragEnds, dragCancels)
+	}
+}

@@ -24,7 +24,8 @@ First public pre-release of `ambi` targeting desktop applications on macOS (`dar
 ### Added
 
 - **Release Engineering & Native Dependency Tooling**:
-  - `cmd/ambi-dependencies` (`install`, `download`, `verify`, `path`, `list`) backed by `internal/nativedeps` with pinned per-archive and per-file SHA-256 verification, closed-range HTTP `Range` extraction with automatic full-archive fallback, cache (`AMBI_DEPENDENCIES_CACHE`), mirror (`AMBI_DEPENDENCIES_MIRROR`), proxy (`HTTPS_PROXY`/`NO_PROXY`), and offline (`-from` / `-offline`) support.
+  - `cmd/ambi-dependencies` (`install`, `download`, `verify`, `path`, `list`) backed by `internal/nativedeps` with pinned per-archive and per-file SHA-256 verification, closed-range HTTP `Range` extraction with automatic full-archive fallback, cache (`AMBI_DEPENDENCIES_CACHE`), mirror (`AMBI_DEPENDENCIES_MIRROR`), proxy (`HTTPS_PROXY`/`NO_PROXY`), and offline (`-from` / `-offline`) support, plus `scripts/fetch-*.sh` thin convenience wrappers.
+  - Default desktop native dependency pins covering `wgpu-native` and `AccessKit` across `darwin/arm64`, `linux/amd64`, `linux/arm64`, and `windows/amd64` (plus `WebView2` on `windows/amd64`), with actionable `go run github.com/linuxsong/ambi/cmd/ambi-dependencies install` diagnostics when a native library is absent.
   - `cmd/ambi-bundle` cross-platform packager for macOS `.app`, Linux `.tar.gz` / `.deb`, and Windows `.zip` with `-build-number`, Windows PE `VS_FF_PRERELEASE` flags, `-id` manifest `<assemblyIdentity>` and `install-aumid.ps1`, default AccessKit (`darwin/arm64`, `linux/*`, `windows/amd64`) and `-without-accesskit` / `-without-webview2` flags, and bundled `LICENSE` + `THIRD-PARTY-NOTICES.txt`.
   - Release documentation package: English primary `README.md` and `docs/GUIDE.md` with Simplified Chinese mirrors (`README.zh-CN.md`, `docs/GUIDE.zh-CN.md`), `CHANGELOG.md`, `SECURITY.md`, structured GitHub bug report template, and signing/notarization guidance.
 - **Platforms, Windowing & Desktop Integration**:
@@ -39,7 +40,7 @@ First public pre-release of `ambi` targeting desktop applications on macOS (`dar
   - Unified Canvas 2D `Painter` organized into five verb families (`Fill*`, `Stroke*`, `ClipRect`, `DrawText`/`DrawImage`, and `MeasureText`, plus a 2D affine transform stack), `Brush` gradient fill and stroke (`LinearGradient`, `RadialGradient`), `DrawImage` (`DrawImageOptions` with fractional source rects, anti-bleeding texel clamping, `FilterLinear`/`FilterNearest`, affine transforms, and automatic GPU same-texture batching), plus goroutine-safe `ImageData.Update` reactive canvas repaints across windows.
   - Frame-synchronized `(*Handle).OnNextFrame` callbacks running before derived stabilization, build, and paint on the UI thread.
   - Public CSS Grid layout API (`ui.Grid`, `GridColumns`, `GridRows`, `GridAutoFlow`, `TrackFraction`, `TrackMinMax`, `TrackFitContent`, `TrackRepeat*`, spanning, placement, RTL) and first-line text baseline alignment.
-  - Incremental frame pipeline, retained node trees, layout-transparent local theme scopes (`WithTheme`), semantic surface depth (`Elevation`), and reactive state primitives (`Value[T]`, `Derived[T]`, `SelectedKey[K]`, `KeySelector[K]`, `Memo`, `Observed`, paint-time bindings `BackgroundFrom`/`TextColorFrom`/`PaintStyle`, `TextFrom`/`TextFunc`/`Observe`, `Model[T]`, and `ForEach[T]`).
+  - Incremental frame pipeline with isolated layout query caching and baseline dependencies across CSS Grid tracks, Flex sizing/wrapping, and `Editor`/`TextElement` measurement signatures for deterministic layout commits; retained node trees; layout-transparent local theme scopes (`WithTheme`); semantic surface depth (`Elevation`); and reactive state primitives (`Value[T]`, `Derived[T]`, `SelectedKey[K]`, `KeySelector[K]`, `Memo`, `Observed`, paint-time bindings `BackgroundFrom`/`TextColorFrom`/`PaintStyle`, `TextFrom`/`TextFunc`/`Observe`, `Model[T]`, and `ForEach[T]`).
   - Motion and animation extensions: `Animated[T]`, timing curves, compositing layers and transforms, platform reduced-motion handling, smooth programmatic scrolling, and per-container scrollbar visibility/flash.
   - Unified vector icon system (`IconSource`, 126 built-in icons drawn from Lucide 1.87.0 + 4 directional aliases, `SVGIcon`, `PathIcon` with pure-Go static SVG subset and tiled mask cache) and asynchronous image loading (`ImageFile`, `ImageResource`, `ImageBytes`, `ImageURL`).
   - Document structure roles (`RoleDocument`, `RoleArticle`, `RoleParagraph`, `RoleBlockquote`, `RoleListItem`, `RoleCode`) and accessible live-region announcements (`Live`, `LiveAtomic`, `Announce`).
@@ -51,24 +52,9 @@ First public pre-release of `ambi` targeting desktop applications on macOS (`dar
 - **Agent Protocol v2**:
   - Read-only `windows` query method (`Client.Windows` / `ambi-agent windows`), concurrent-safe `Client.Close()` and `*Context` methods, capability-trimmed `hello` action lists, `agent.Node.InlineSemantics`, and `.Private()` / `Secure()` redaction.
 
-### Changed
-
-- Loader and bundler missing-dependency error messages now direct users to `go run github.com/linuxsong/ambi/cmd/ambi-dependencies install` (and `scripts/fetch-*.sh` scripts are retained as thin wrappers over `cmd/ambi-dependencies`).
-- Default desktop native dependencies now include AccessKit on `linux/amd64`, `linux/arm64`, and `windows/amd64` in addition to `darwin/arm64`.
-
-### Fixed
-
-- Isolated layout query caching and baseline dependencies across CSS Grid tracks, Flex sizing/wrapping, and `Editor` / `TextElement` measurement signatures for deterministic incremental layout commits.
-
-### Removed
-
-- Legacy `*El` element type aliases (`DivEl`, `ButtonEl`, `TextEl`, etc., 28 types in total) were removed after renaming all element types to `*Element` (`DivElement`, `ButtonElement`, `TextElement`, etc.).
-- Legacy macOS native text islands (`AMBI_DARWIN_TEXT_ISLANDS=1`, `AmbiPlatformFieldEditor`) after migrating all text fields and text areas to self-drawn rendering with `NSTextInputClient`.
-- Legacy macOS go-text system font loading path (`AMBI_TEXT_ENGINE=gotext`) in favor of CoreText font discovery and rasterization.
-
 ### Security
 
-- Enforced `App.SetAgentHiddenWindowCapability` on Agent `invoke` calls targeting hidden windows and collapsed tray panels, and trimmed `hello` action listings to the session's granted capability.
-- Enforced per-archive and per-file SHA-256 verification with atomic staging and zero partial installs in `cmd/ambi-dependencies`, plus full `wgpu_native.dll` static dependency and `linuxsong/accesskit-c` Apache-2.0 §4(b) third-party license disclosures.
-- Hardened release and supply-chain security in `cmd/ambi-dependencies` and `cmd/ambi-bundle`: pinned archive/member byte sizes, bounded download/ZIP directory/extraction resource limits and operation timeouts, strict HTTP 206 `Content-Range` validation, `os.Root` symlink-escape prevention and private-handle snapshot staging against TOCTOU, locked component-atomic publishing, mirror URL credential/query redaction, path-traversal guards with Freedesktop `Exec` escaping, Base64-encoded Windows AUMID PowerShell arguments with verified uninstall target ownership, full-text license and AccessKit `VERSION` verification inside staged snapshots, and a release gate disabling unpinned experimental `-wpe` bundling for `v0.1.0-alpha.1`.
-- Hardened external file drops in `v0.1.0-alpha.1` to copy-only semantics and non-destructive default drop operation priority (`Copy > Link > Move`).
+- Agent hidden-window capability enforcement (`App.SetAgentHiddenWindowCapability`) on `invoke` calls targeting hidden windows and collapsed tray panels, with `hello` action listings trimmed to the session's granted capability.
+- Per-archive and per-file SHA-256 verification with atomic staging and zero partial installs in `cmd/ambi-dependencies`, plus full `wgpu_native.dll` static dependency and `linuxsong/accesskit-c` Apache-2.0 §4(b) third-party license disclosures.
+- Release and supply-chain security controls in `cmd/ambi-dependencies` and `cmd/ambi-bundle`: pinned archive/member byte sizes, bounded download/ZIP directory/extraction resource limits and operation timeouts, strict HTTP 206 `Content-Range` validation, `os.Root` symlink-escape prevention and private-handle snapshot staging against TOCTOU, locked component-atomic publishing, mirror URL credential/query redaction, path-traversal guards with Freedesktop `Exec` escaping, Base64-encoded Windows AUMID PowerShell arguments with verified uninstall target ownership, full-text license and AccessKit `VERSION` verification inside staged snapshots, and a release gate disabling unpinned experimental `-wpe` bundling for `v0.1.0-alpha.1`.
+- Copy-only external file drop semantics with non-destructive default drop operation priority (`Copy > Link > Move`).

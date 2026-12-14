@@ -470,18 +470,21 @@ func hostLocalPoint(n *node, p Point) (float32, float32) {
 }
 
 type pendingHostPointer struct {
-	id string
-	ev platform.PointerEvent
+	id         string
+	host       *hostState
+	localReady bool
+	ev         platform.PointerEvent
 }
 
-func (w *windowRuntime) captureHostCancel(p *activePointer) (pendingHostPointer, bool) {
+func (w *windowRuntime) captureHostCancel(p *activePointer, freezeLocal bool) (pendingHostPointer, bool) {
 	id := p.hostCaptureID
 	if id == "" {
 		return pendingHostPointer{}, false
 	}
 	p.hostCaptureID = ""
 	p.hostButtons = 0
-	if w.hosts[id] == nil || !w.hostIsComposited(platform.HostWebView) {
+	st := w.hosts[id]
+	if st == nil || !w.hostIsComposited(platform.HostWebView) {
 		return pendingHostPointer{}, false
 	}
 	snap := p.snapshot()
@@ -490,9 +493,17 @@ func (w *windowRuntime) captureHostCancel(p *activePointer) (pendingHostPointer,
 	if p.hoverEligible() {
 		pos = w.pointerPos
 	}
+	ev := snap.toPlatform(platform.PointerCancel, platform.PointerButtonNone, pos)
+	if freezeLocal && w.presented != nil {
+		if hn := w.presented.byID.get(id); hn != nil && hn.wv != nil {
+			ev.X, ev.Y = hostLocalPoint(hn, Point{ev.X, ev.Y})
+		}
+	}
 	return pendingHostPointer{
-		id: id,
-		ev: snap.toPlatform(platform.PointerCancel, platform.PointerButtonNone, pos),
+		id:         id,
+		host:       st,
+		localReady: freezeLocal,
+		ev:         ev,
 	}, true
 }
 
@@ -508,24 +519,38 @@ func (w *windowRuntime) dispatchHostPointerCancels(cancels []pendingHostPointer,
 		if w.closed {
 			return
 		}
-		var hostNode *node
-		if w.presented != nil {
-			hostNode = w.presented.byID.get(r.id)
+		if r.host != nil && w.hosts[r.id] != r.host {
+			continue
 		}
-		if hostNode == nil && prev != nil {
-			hostNode = prev.byID.get(r.id)
-		}
-		if hostNode != nil && hostNode.wv != nil {
-			r.ev.X, r.ev.Y = hostLocalPoint(hostNode, Point{r.ev.X, r.ev.Y})
+		if !r.localReady {
+			var hostNode *node
+			if w.presented != nil {
+				hostNode = w.presented.byID.get(r.id)
+			}
+			if hostNode == nil && prev != nil {
+				hostNode = prev.byID.get(r.id)
+			}
+			if hostNode != nil && hostNode.wv != nil {
+				r.ev.X, r.ev.Y = hostLocalPoint(hostNode, Point{r.ev.X, r.ev.Y})
+			}
 		}
 		fwd.HostPointer(r.id, r.ev)
+	}
+}
+
+func (w *windowRuntime) invalidatePointerHostCapture(p *activePointer) {
+	if p == nil || p.hostCaptureID == "" {
+		return
+	}
+	if cancel, ok := w.captureHostCancel(p, true); ok {
+		w.dispatchHostPointerCancels([]pendingHostPointer{cancel}, nil)
 	}
 }
 
 func (w *windowRuntime) releaseHostCapture() {
 	var releases []pendingHostPointer
 	for i := range w.pointers {
-		if cancel, ok := w.captureHostCancel(&w.pointers[i]); ok {
+		if cancel, ok := w.captureHostCancel(&w.pointers[i], true); ok {
 			releases = append(releases, cancel)
 		}
 	}

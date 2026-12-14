@@ -184,6 +184,11 @@ type windowRuntime struct {
 	pointerDispatch        pointerDispatchState
 	hoverSnap              pointerSnapshot
 	nextPointerSession     uint64
+	preparingDiscreteInput bool
+	discretePendingUp      discretePendingRelease
+	pendingInterrupts      []*pointerInterruptBatch
+	drainingInterrupts     bool
+	deferredPointerInputs  []platform.PointerEvent
 	areaDrag               areaSelectionDrag
 	textClick              pendingTextClick
 	textClickGen           uint64
@@ -336,6 +341,7 @@ type windowRuntime struct {
 	// may lag behind (macOS leaves full screen first). Frames of a
 	// platHidden window are committed but not presented.
 	hidden, platHidden bool
+	hideGeneration     uint64
 	// detached marks App.appContext's runtime, which is no window.
 	detached bool
 
@@ -626,12 +632,35 @@ func (w *windowRuntime) markDiscreteInput(before discreteInputMarks) {
 	}
 }
 
+type discretePendingRelease struct {
+	active bool
+	rawID  int
+	typ    PointerType
+	btn    PointerButton
+}
+
 // prepareDiscreteInput flushes any stale logical state left by an earlier
 // discrete input and verifies the window remains open with a presented frame.
 func (w *windowRuntime) prepareDiscreteInput() (discreteInputMarks, bool) {
+	return w.prepareDiscreteInputFor(nil)
+}
+
+func (w *windowRuntime) prepareDiscreteInputFor(up *discretePendingRelease) (discreteInputMarks, bool) {
 	if w.presented == nil || w.closed {
 		return discreteInputMarks{}, false
 	}
+	prevPrep := w.preparingDiscreteInput
+	prevUp := w.discretePendingUp
+	w.preparingDiscreteInput = true
+	if up != nil {
+		w.discretePendingUp = *up
+	} else {
+		w.discretePendingUp = discretePendingRelease{}
+	}
+	defer func() {
+		w.preparingDiscreteInput = prevPrep
+		w.discretePendingUp = prevUp
+	}()
 	w.flushDiscreteInput()
 	if w.presented == nil || w.closed || w.hidden || w.frozenTrayPanel() {
 		return discreteInputMarks{}, false
@@ -697,6 +726,9 @@ func (w *windowRuntime) produceFrame(submit bool) {
 			if !w.closed && !w.frozenTrayPanel() && (w.needsFrame || w.visualStale || w.animating || len(w.animViews) > 0 || w.app.values.hasPendingDerived() || (!w.platHidden && !w.occluded() && w.frameCallbacks.hasAny())) {
 				w.requestPlatformFrame()
 			}
+		}
+		if w.canDeliverCancelCallbacks() {
+			w.drainPointerInterrupts()
 		}
 	}()
 	w.flushGeometryChange()
@@ -1161,9 +1193,7 @@ func (w *windowRuntime) commit(f *frame) {
 		// Nodes, layout and semantics are the previous frame's: nothing
 		// else to publish (and element states stay as they were seen),
 		// except the text input so IME/AX track any updated caret or state.
-		if w.pointerIn && !w.closed {
-			w.updateHover(f, w.pointerPos)
-		}
+		w.syncCommittedHover(f)
 		if !w.closed && w.plat != nil {
 			w.syncTextInput(f)
 		}
@@ -1275,9 +1305,12 @@ func (w *windowRuntime) commit(f *frame) {
 		var pendingHostCancels []pendingHostPointer
 		for i := range w.pointers {
 			p := &w.pointers[i]
-			if p.hostCaptureID != "" && w.compositedHostForwarder(f.byID.get(p.hostCaptureID)) == nil {
-				if cancel, ok := w.captureHostCancel(p); ok {
-					pendingHostCancels = append(pendingHostCancels, cancel)
+			if p.hostCaptureID != "" {
+				hn := f.byID.get(p.hostCaptureID)
+				if w.compositedHostForwarder(hn) == nil || w.webViewHost(hn) == nil {
+					if cancel, ok := w.captureHostCancel(p, false); ok {
+						pendingHostCancels = append(pendingHostCancels, cancel)
+					}
 				}
 			}
 		}
@@ -1386,7 +1419,9 @@ func (w *windowRuntime) commit(f *frame) {
 		}
 		w.pruneToolbarFocus(f)
 		var pendingHostLeaveID string
+		var pendingHostLeaveHost *hostState
 		if w.hostHover != "" && w.compositedHostForwarder(f.byID.get(w.hostHover)) == nil {
+			pendingHostLeaveHost = w.hosts[w.hostHover]
 			pendingHostLeaveID = w.takeHostHoverLeave()
 		}
 		hostPlan := w.prepareHostsInternal(f)
@@ -1456,7 +1491,7 @@ func (w *windowRuntime) commit(f *frame) {
 		if w.closed {
 			goto drain
 		}
-		if pendingHostLeaveID != "" && w.plat != nil {
+		if pendingHostLeaveID != "" && w.plat != nil && (pendingHostLeaveHost == nil || w.hosts[pendingHostLeaveID] == pendingHostLeaveHost) {
 			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
 				fwd.HostPointer(pendingHostLeaveID, platform.PointerEvent{Phase: platform.PointerLeave, Primary: true})
 				if w.closed {
@@ -1485,23 +1520,9 @@ func (w *windowRuntime) commit(f *frame) {
 		// refresh hover so styles, cursor and tooltips follow. A press keeps
 		// its hover but still updates the cursor, so an ActiveStyle cursor
 		// (CursorGrabbing) shows before the pointer moves.
-		if w.pointerIn && !w.hasScrollDrag() {
-			if !w.hasAnyCapture() {
-				w.updateHover(f, w.pointerPos)
-			} else if ec := w.activeHoverExplicitCaptureID(); ec != "" {
-				w.pinExplicitCaptureHoverByID(f, ec, w.pointerPos)
-			} else {
-				hit := f.hitTest(w.pointerPos)
-				if hc := w.activeHostCaptureID(); hc != "" {
-					if cn := f.byID.get(hc); cn != nil && w.compositedHostForwarder(cn) != nil {
-						hit = cn
-					}
-				}
-				w.updateCursor(f, hit)
-			}
-			if w.closed {
-				goto drain
-			}
+		w.syncCommittedHover(f)
+		if w.closed {
+			goto drain
 		}
 		w.commitSourceImages(f, prev)
 		w.commitVectorIcons(f, prev)
@@ -1522,7 +1543,31 @@ drain:
 	}
 	if prevPhase == phaseIdle {
 		w.resolveWaiters()
+		if w.canDeliverCancelCallbacks() {
+			w.drainPointerInterrupts()
+		}
 	}
+}
+
+func (w *windowRuntime) syncCommittedHover(f *frame) {
+	if !w.pointerIn || w.hasHoverScrollDrag() || w.closed {
+		return
+	}
+	if !w.hasHoverCapture() {
+		w.updateHover(f, w.pointerPos)
+		return
+	}
+	if ec := w.activeHoverExplicitCaptureID(); ec != "" {
+		w.pinExplicitCaptureHoverByID(f, ec, w.pointerPos)
+		return
+	}
+	hit := f.hitTest(w.pointerPos)
+	if hc := w.activeHoverHostCaptureID(); hc != "" {
+		if cn := f.byID.get(hc); cn != nil && w.compositedHostForwarder(cn) != nil {
+			hit = cn
+		}
+	}
+	w.updateCursor(f, hit)
 }
 
 type textInputSyncState struct {
@@ -1811,9 +1856,7 @@ func (w *Window) Hide() {
 	if rt.hidden {
 		return
 	}
-	rt.hideSelf()
-	rt.hideChildrenCascade()
-	rt.app.syncModalState()
+	rt.hideSelfWith(true)
 }
 
 // setActive updates the selection palette, WindowActive subscribers and
@@ -1823,26 +1866,23 @@ func (w *windowRuntime) setActive(active bool) {
 		return
 	}
 	w.tipSuspended = !active
-	var retired []retiredPointer
-	deliverCancel := false
+	var batch *pointerInterruptBatch
 	if !active {
 		w.scheduleTooltip("")
 		w.cancelTextClick()
 		w.areaDrag = areaSelectionDrag{}
 		if !w.hidden && !w.frozenTrayPanel() {
-			deliverCancel = w.canDeliverCancelCallbacks()
-			retired = w.beginPointerInterrupt()
+			batch = w.tearDownPointerInterrupt(false)
 		}
 	}
 	if w.winActive.value == active {
-		if deliverCancel && len(retired) > 0 {
-			w.dispatchRetiredPointers(retired, func() bool {
-				return !w.closed && !w.hidden && !w.frozenTrayPanel() && !w.winActive.value
-			}, false)
+		if batch != nil {
+			w.enqueueAndDrainInterrupt(batch)
 		}
 		return
 	}
 	w.winActive.setWithCause(active, causeWindowActive)
+	activationVersion := w.winActive.source.version
 	if active {
 		w.app.refreshCalendarZone()
 	} else {
@@ -1851,15 +1891,10 @@ func (w *windowRuntime) setActive(active bool) {
 	if w.selectionOwner != "" || w.hasDrawnWindowControls() {
 		w.markDirty()
 	}
-	if deliverCancel && len(retired) > 0 {
-		w.dispatchRetiredPointers(retired, func() bool {
-			return !w.closed && !w.hidden && !w.frozenTrayPanel() && !w.winActive.value
-		}, false)
-		if w.closed {
-			return
-		}
+	if batch != nil {
+		w.enqueueAndDrainInterrupt(batch)
 	}
-	if w.onActiveChange != nil {
+	if !w.isClosingOrClosed() && w.winActive.value == active && w.winActive.source.version == activationVersion && w.onActiveChange != nil {
 		w.onActiveChange(&Cx{w: w, view: w.root})
 		w.afterHandler(w.root, causeWindow, "active")
 	}
@@ -1994,10 +2029,12 @@ func (w *windowRuntime) closeRuntime() {
 	w.geometryDirty = false
 	w.headlessReqs = nil
 	deliverCancel := !w.hidden && w.canDeliverCancelCallbacks()
-	retired := w.beginPointerInterrupt()
-	if deliverCancel && len(retired) > 0 {
-		w.dispatchRetiredPointers(retired, func() bool { return !w.closed }, false)
+	batch := w.tearDownPointerInterrupt(true)
+	if deliverCancel {
+		w.dispatchInterruptBatch(batch)
 	}
+	w.pendingInterrupts = nil
+	w.deferredPointerInputs = nil
 	w.cancelTextClick()
 	if len(w.lastHosts) > 0 {
 		w.syncHosts(nil)

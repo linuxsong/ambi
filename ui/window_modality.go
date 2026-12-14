@@ -688,7 +688,78 @@ func (w *windowRuntime) closeTree() {
 	w.closeRuntime()
 }
 
+func (w *windowRuntime) stillHiding(gen uint64) bool {
+	return !w.isClosingOrClosed() && w.hidden && w.hideGeneration == gen
+}
+
+func (w *windowRuntime) hasFlushAbortPrimaryDnDRelease() bool {
+	d := w.dnd
+	if d == nil || d.external {
+		return false
+	}
+	if w.discretePendingUp.active && w.discretePendingUp.btn == PointerButtonPrimary {
+		pendingID := w.discretePendingUp.rawID
+		if w.discretePendingUp.typ == PointerMouse {
+			pendingID = 0
+		}
+		if pendingID == d.pointerID {
+			return true
+		}
+	}
+	p := w.findPointer(d.pointerID)
+	return p != nil && p.buttons.Has(PointerButtonPrimary)
+}
+
+func (w *windowRuntime) finishHideVisibility(gen uint64, cascadeKids bool) {
+	if !w.stillHiding(gen) {
+		return
+	}
+	w.pauseSurfaceRetry()
+	if !w.stillHiding(gen) {
+		return
+	}
+	w.cancelAllWebPopupsIf(func() bool { return w.stillHiding(gen) })
+	if !w.stillHiding(gen) {
+		return
+	}
+	if w.hasWebCards() {
+		w.markDirty() // built-in WebView dialogs close (ADR-014 section 3.2)
+		if !w.stillHiding(gen) {
+			return
+		}
+	}
+	if w.plat != nil {
+		w.plat.Hide()
+	} else {
+		w.headlessReqs = nil
+		if w.winState.value == WindowStateFullScreen {
+			w.applyWindowState(WindowStateNormal)
+		}
+		w.platHidden = true
+		w.pauseFrameCallbacks()
+		w.stopScrollbarTimer()
+		w.stopDelayWakeTimer()
+		w.stopOccludedAnimTimer()
+		w.animThrottledPending = false
+		w.app.reconcileAnimatedWakes()
+		if !w.stillHiding(gen) {
+			return
+		}
+		w.setActive(false)
+	}
+	if cascadeKids && w.stillHiding(gen) {
+		w.hideChildrenCascade()
+		if !w.isClosingOrClosed() {
+			w.app.syncModalState()
+		}
+	}
+}
+
 func (w *windowRuntime) hideSelf() {
+	w.hideSelfWith(false)
+}
+
+func (w *windowRuntime) hideSelfWith(cascadeKids bool) {
 	if w == nil || w.closed || w.hidden {
 		return
 	}
@@ -704,70 +775,41 @@ func (w *windowRuntime) hideSelf() {
 			return
 		}
 	}
-	deliverCancel := w.canDeliverCancelCallbacks()
 	w.hidden = true
-	w.externalDragLeave()
-	if w.closed {
-		return
-	}
-	if deliverCancel {
-		// Release internal DnD and composited host captures before retiring UI captures.
-		w.cancelDrag()
-		if w.closed {
-			return
+	w.hideGeneration++
+	gen := w.hideGeneration
+	if w.preparingDiscreteInput || w.frozenTrayPanel() {
+		// Flush-abort or frozen tray hide must silently strip UI captures without emitting
+		// user cancel/leave callbacks while leaving primary-held DnD/host captures for release.
+		if !w.hasFlushAbortPrimaryDnDRelease() {
+			w.endDrag(false)
 		}
-		w.releaseHostCapture()
-		if w.closed {
-			return
-		}
-		w.resetTitleBarPress()
-	}
-	retired := w.cancelPressCapturesForHide(deliverCancel)
-	w.pauseSurfaceRetry()
-	w.cancelAllWebPopups()
-	if w.hasWebCards() {
-		w.markDirty() // built-in WebView dialogs close (ADR-014 section 3.2)
-	}
-	if deliverCancel && len(retired) > 0 {
-		// Do not stop mid-batch if OnPointerCancel reentrantly calls Activate();
-		// remaining retired pointers still need DragCancel and touch Leave cleanup.
-		w.dispatchRetiredPointers(retired, func() bool { return !w.closed && !w.frozenTrayPanel() }, true)
-	}
-	if w.closed || !w.hidden {
+		w.cancelPressCapturesForHide()
+		w.finishHideVisibility(gen, false)
 		return
 	}
-	if w.plat != nil {
-		w.plat.Hide()
-		return
-	}
-	w.headlessReqs = nil
-	if w.winState.value == WindowStateFullScreen {
-		w.applyWindowState(WindowStateNormal)
-	}
-	w.platHidden = true
-	w.pauseFrameCallbacks()
-	w.stopScrollbarTimer()
-	w.stopDelayWakeTimer()
-	w.stopOccludedAnimTimer()
-	w.animThrottledPending = false
-	w.app.reconcileAnimatedWakes()
-	w.setActive(false)
+	batch := w.tearDownPointerInterrupt(false)
+	batch.hasHideFinish = true
+	batch.hideGeneration = gen
+	batch.hideCascadeKids = cascadeKids
+	w.enqueueAndDrainInterrupt(batch)
 }
 
 func (w *windowRuntime) hideChildrenCascade() {
 	if w.closed || !w.hidden {
 		return
 	}
+	gen := w.hideGeneration
 	for _, c := range slices.Clone(w.children) {
-		if w.closed || !w.hidden {
+		if !w.stillHiding(gen) {
 			return
 		}
 		if c == nil || c.closed || c.hidden {
 			continue
 		}
 		c.hiddenByParent = true
-		c.hideSelf()
-		if !c.closed && c.hidden {
+		c.hideSelfWith(true)
+		if !c.closed && c.hidden && !c.hasPendingHideFinish() && w.stillHiding(gen) {
 			c.hideChildrenCascade()
 		}
 	}
@@ -777,6 +819,8 @@ func (w *windowRuntime) showSelfWithoutFocus() {
 	if w == nil || w.closed || !w.hidden {
 		return
 	}
+	w.hideGeneration++
+	w.clearSilentStateBeforeShow()
 	w.hidden = false
 	if w.hasWebCards() {
 		w.markDirty() // show alerts of WebViews answered while hidden

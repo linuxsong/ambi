@@ -90,7 +90,8 @@ func (w *windowRuntime) moveFromTitleBar(pointerID int, p Point) bool {
 	if t == nil || !t.moveArmed {
 		return false
 	}
-	if ptr := w.findPointer(pointerID); ptr == nil || !ptr.titleBarMove {
+	ptr := w.findPointer(pointerID)
+	if ptr == nil || !ptr.titleBarMove {
 		return false
 	}
 	dx, dy := p.X-t.moveStart.X, p.Y-t.moveStart.Y
@@ -98,9 +99,11 @@ func (w *windowRuntime) moveFromTitleBar(pointerID int, p Point) bool {
 	if dx*dx+dy*dy < th*th {
 		return false
 	}
-	w.updateHover(w.presented, p)
+	if ptr.hoverEligible() {
+		w.updateHover(w.presented, p)
+		w.hideTooltip()
+	}
 	w.cancelTitleBarPressFor(pointerID)
-	w.hideTooltip()
 	t.window.BeginMove()
 	return true
 }
@@ -125,6 +128,7 @@ func (w *windowRuntime) cancelTitleBarPressFor(pointerID int) {
 		w.cancelDrag()
 	}
 	if p := w.findPointer(pointerID); p != nil {
+		did := p.dragOwnerID
 		p.titleBarMove = false
 		p.scrollDragID = ""
 		p.scrollDragX = false
@@ -139,6 +143,9 @@ func (w *windowRuntime) cancelTitleBarPressFor(pointerID int) {
 			w.endSelecting(id)
 			w.syncPressedState(id, false)
 			w.clearCaptureStateIfSession(id, p.sessionID)
+		}
+		if did != "" {
+			w.clearSplitDragFor(did)
 		}
 		if p.explicitCaptureID != "" {
 			id := p.explicitCaptureID

@@ -575,6 +575,10 @@ type sliderSpec struct {
 	// rangeThumb marks RangeSlider's synthesized thumb nodes so commit
 	// distinguishes RangeSlider from an ordinary RoleGroup with OnDrag.
 	rangeThumb bool
+	// splitState and splitDividerID link a Split divider back to its owning
+	// split state so silent interrupts or commit prunings unlock without OnResizeEnd.
+	splitState     *splitState
+	splitDividerID string
 }
 
 // snap keeps both endpoints reachable even when step does not divide the range.

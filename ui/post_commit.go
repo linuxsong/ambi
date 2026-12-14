@@ -373,6 +373,7 @@ type postCommitPointerTarget struct {
 	cancelState *elemState
 	pointerEv   PointerEvent
 	onCancel    func(*Cx, PointerEvent) bool
+	onLeave     func(*Cx, PointerEvent)
 }
 
 func (w *windowRuntime) dispatchPostCommitPointerCancel(ev postCommitEvent) {

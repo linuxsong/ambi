@@ -184,12 +184,13 @@ func (w *windowRuntime) hideWebCardWith(st *hostState, replySink *[]pendingHostR
 }
 
 func (w *windowRuntime) checkWebCardsWith(replySink *[]pendingHostReply) {
+	deferHidden := w.hasPendingHideFinish()
 	for _, id := range w.hostOrder {
 		st := w.hosts[id]
 		if st == nil {
 			continue
 		}
-		visible := w.webDialogVisible(st)
+		visible := st.phase == hostActive && !st.lastSpec.Clip.Empty() && (!w.hidden || deferHidden)
 		if !visible && st.card != nil {
 			w.hideWebCardWith(st, replySink)
 		}

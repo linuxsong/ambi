@@ -131,6 +131,12 @@ type splitState struct {
 	pendingZero string
 }
 
+func (s *splitState) resetDragFor(dividerID string) {
+	if s != nil && dividerID != "" && s.drag.dividerID == dividerID {
+		s.drag = splitAdjustment{}
+	}
+}
+
 // A gesture keeps its original pixels and weights across renders. Each pair
 // is ordered primary first, regardless of its order on screen.
 type splitSample struct{ pixels, value float32 }
@@ -704,7 +710,14 @@ func (h *splitHandle) reverseAxis(direction LayoutDirection) bool {
 
 func (h *splitHandle) divider(th *Theme, str *Strings, id string) *DivElement {
 	p, other := h.pair[0], h.pair[1]
-	spec := &sliderSpec{value: p.last.pixels, min: p.min, max: p.maximum(), layoutMax: true}
+	spec := &sliderSpec{
+		value:          p.last.pixels,
+		min:            p.min,
+		max:            p.maximum(),
+		layoutMax:      true,
+		splitState:     h.state,
+		splitDividerID: id,
+	}
 	if p.collapsible {
 		spec.min = 0
 	}
@@ -798,7 +811,7 @@ func (h *splitHandle) divider(th *Theme, str *Strings, id string) *DivElement {
 			return
 		}
 		if e.Phase == DragCancel {
-			*a = splitAdjustment{}
+			h.state.resetDragFor(id)
 			return
 		}
 		delta := e.DX

@@ -341,10 +341,33 @@ func (w *windowRuntime) hasHostCapture() bool {
 	return w.activeHostCaptureID() != ""
 }
 
+func (w *windowRuntime) hasHostCaptureOn(id string) bool {
+	if id == "" {
+		return false
+	}
+	for i := range w.pointers {
+		p := &w.pointers[i]
+		if p.hostCaptureID == id && p.hostButtons != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *windowRuntime) activeHostCaptureID() string {
 	for i := range w.pointers {
 		if id := w.pointers[i].hostCaptureID; id != "" {
 			return id
+		}
+	}
+	return ""
+}
+
+func (w *windowRuntime) activeHoverHostCaptureID() string {
+	for i := range w.pointers {
+		p := &w.pointers[i]
+		if p.hoverEligible() && p.hostCaptureID != "" {
+			return p.hostCaptureID
 		}
 	}
 	return ""
@@ -360,9 +383,29 @@ func (w *windowRuntime) hasAnyCapture() bool {
 	return false
 }
 
+func (w *windowRuntime) hasHoverCapture() bool {
+	for i := range w.pointers {
+		p := &w.pointers[i]
+		if p.hoverEligible() && (p.ownerID != "" || p.explicitCaptureID != "" || p.hostCaptureID != "" || p.scrollDragID != "") {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *windowRuntime) hasScrollDrag() bool {
 	id, _, _ := w.scrollDragTarget()
 	return id != ""
+}
+
+func (w *windowRuntime) hasHoverScrollDrag() bool {
+	for i := range w.pointers {
+		p := &w.pointers[i]
+		if p.hoverEligible() && p.scrollDragID != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func clonePointers(src []activePointer) []activePointer {
@@ -716,6 +759,41 @@ func (w *windowRuntime) capturePress(n *node) {
 	w.assignOwnerPress(ptr, n, PointerButtonPrimary)
 }
 
+func (w *windowRuntime) hasValidExplicitCapture(f *frame, p *activePointer) bool {
+	if f == nil || p == nil || p.explicitCaptureID == "" {
+		return false
+	}
+	n := f.byID.get(p.explicitCaptureID)
+	return n != nil && !n.disabled && !n.isHidden() && !f.blocked(n)
+}
+
+func (w *windowRuntime) clearSplitDragFor(dragID string, frames ...*frame) {
+	if dragID == "" {
+		return
+	}
+	for _, fr := range frames {
+		if fr == nil {
+			continue
+		}
+		if n := fr.byID.get(dragID); n != nil && n.slider != nil && n.slider.splitState != nil {
+			n.slider.splitState.resetDragFor(n.slider.splitDividerID)
+			return
+		}
+	}
+	if w.presented != nil {
+		if n := w.presented.byID.get(dragID); n != nil && n.slider != nil && n.slider.splitState != nil {
+			n.slider.splitState.resetDragFor(n.slider.splitDividerID)
+		}
+	}
+}
+
+func (w *windowRuntime) captureCancelElemState(id string) *elemState {
+	if id == "" {
+		return nil
+	}
+	return w.states[id]
+}
+
 func (w *windowRuntime) releasePress(endSelection bool) string {
 	for i := range w.pointers {
 		p := &w.pointers[i]
@@ -725,9 +803,10 @@ func (w *windowRuntime) releasePress(endSelection bool) string {
 		id := p.ownerID
 		p.ownerID = ""
 		p.ownerButton = PointerButtonNone
-		if p.dragOwnerID == id {
+		if did := p.dragOwnerID; did != "" {
 			p.dragStarted = false
 			p.dragOwnerID = ""
+			w.clearSplitDragFor(did)
 		}
 		p.buttons &^= PointerButtonsPrimary
 		if endSelection {
@@ -809,9 +888,13 @@ func (w *windowRuntime) commitPointers(prev, f *frame, cancelStates map[string]*
 			}
 		}
 		if p.hostCaptureID != "" {
-			if n := f.byID.get(p.hostCaptureID); n == nil || w.compositedHostForwarder(n) == nil {
-				p.hostCaptureID = ""
-				p.hostButtons = 0
+			hn := f.byID.get(p.hostCaptureID)
+			if hn == nil || w.compositedHostForwarder(hn) == nil || w.webViewHost(hn) == nil {
+				if cancel, ok := w.captureHostCancel(p, false); ok && canDeliver {
+					// If commit reaches here with an invalidated host capture (e.g. modified mid-commit),
+					// still clean fields without leaving a stale active capture.
+					_ = cancel
+				}
 			}
 		}
 
@@ -956,6 +1039,7 @@ func (w *windowRuntime) commitPointers(prev, f *frame, cancelStates map[string]*
 			dragID := p.dragOwnerID
 			p.dragStarted = false
 			p.dragOwnerID = ""
+			w.clearSplitDragFor(dragID, prev, f)
 			var old *node
 			if prev != nil {
 				old = prev.byID.get(dragID)
@@ -1106,34 +1190,311 @@ func (w *windowRuntime) dispatchRetiredPointerCallbacks(rp activePointer, canCon
 }
 
 func (w *windowRuntime) canDeliverCancelCallbacks() bool {
-	return !w.producingFrame && !w.building && w.commitPhase == phaseIdle && !w.frozenTrayPanel()
+	return !w.producingFrame && !w.building && w.commitPhase == phaseIdle && !w.drainingInterrupts && !w.frozenTrayPanel()
 }
 
-// beginPointerInterrupt tears down active drag/scrollbar/host captures and retires
-// all active pointers so callbacks run against clean internal state.
-func (w *windowRuntime) beginPointerInterrupt() []retiredPointer {
-	w.cancelDrag()
+func (w *windowRuntime) canContinueRetiredInterrupt() bool {
+	return !w.isClosingOrClosed() && !w.frozenTrayPanel()
+}
+
+func (w *windowRuntime) hasPendingHideFinish() bool {
+	for _, b := range w.pendingInterrupts {
+		if b.hasHideFinish && b.hideGeneration == w.hideGeneration {
+			return true
+		}
+	}
+	return false
+}
+
+type pointerInterruptBatch struct {
+	dragLeave       *postCommitEvent
+	hostCancels     []pendingHostPointer
+	retired         []retiredInterrupt
+	forClose        bool
+	hasHideFinish   bool
+	hideGeneration  uint64
+	hideCascadeKids bool
+}
+
+type retiredInterrupt struct {
+	sessionID         uint64
+	explicitCaptureID string
+	ownerID           string
+	dragOwnerID       string
+	cancelTargets     []postCommitPointerTarget
+	dragCancel        *postCommitEvent
+	touchLeaves       []postCommitPointerTarget
+}
+
+func (w *windowRuntime) freezeRetiredInterrupt(rp activePointer) (retiredInterrupt, bool) {
+	hasWork := rp.explicitCaptureID != "" || len(rp.downChain) > 0 || (rp.dragStarted && rp.dragOwnerID != "") || (rp.typ == PointerTouch && rp.touchEntered)
+	if !hasWork {
+		return retiredInterrupt{}, false
+	}
+	out := retiredInterrupt{
+		sessionID:         rp.sessionID,
+		explicitCaptureID: rp.explicitCaptureID,
+		ownerID:           rp.ownerID,
+		dragOwnerID:       rp.dragOwnerID,
+	}
+	f := w.presented
+	if f == nil {
+		return out, true
+	}
+	snap := rp.snapshot()
+	snap.buttons = 0
+	pos := rp.lastPos
+	addCancelTarget := func(cid string) {
+		n := f.byID.get(cid)
+		if n == nil || n.pointer == nil || n.pointer.onCancel == nil || n.disabled || n.isHidden() || f.blocked(n) {
+			return
+		}
+		out.cancelTargets = append(out.cancelTargets, postCommitPointerTarget{
+			id:          cid,
+			owner:       n.owner,
+			dir:         n.ts.layoutDirection,
+			th:          w.nodeTheme(n),
+			cancelState: w.captureCancelElemState(cid),
+			pointerEv:   snap.uiEvent(f, n, PointerCancel, PointerButtonNone, 0, pos),
+			onCancel:    n.pointer.onCancel,
+		})
+	}
+	if rp.explicitCaptureID != "" {
+		addCancelTarget(rp.explicitCaptureID)
+	} else {
+		for _, cid := range rp.downChain {
+			addCancelTarget(cid)
+		}
+	}
+	if rp.dragStarted && rp.dragOwnerID != "" {
+		if dn := f.byID.get(rp.dragOwnerID); dn != nil && dn.onDrag != nil && !dn.disabled {
+			local, size := f.local(dn, pos), dn.localSize(f.scale)
+			out.dragCancel = &postCommitEvent{
+				kind:        postCommitDragCancel,
+				id:          dn.id,
+				owner:       dn.owner,
+				dir:         dn.ts.layoutDirection,
+				th:          w.nodeTheme(dn),
+				cancelState: w.captureCancelElemState(dn.id),
+				pointerSess: rp.sessionID,
+				onDrag:      dn.onDrag,
+				drag: DragEvent{
+					Phase:  DragCancel,
+					Type:   rp.typ,
+					X:      pos.X,
+					Y:      pos.Y,
+					DX:     pos.X - rp.startPos.X,
+					DY:     pos.Y - rp.startPos.Y,
+					LocalX: local.X,
+					LocalY: local.Y,
+					Width:  size.Width,
+					Height: size.Height,
+				},
+			}
+		}
+	}
+	if rp.typ == PointerTouch && rp.touchEntered {
+		for _, cid := range rp.downChain {
+			n := f.byID.get(cid)
+			if n == nil || n.pointer == nil || n.pointer.onLeave == nil {
+				continue
+			}
+			out.touchLeaves = append(out.touchLeaves, postCommitPointerTarget{
+				id:          cid,
+				owner:       n.owner,
+				dir:         n.ts.layoutDirection,
+				th:          w.nodeTheme(n),
+				cancelState: w.captureCancelElemState(cid),
+				pointerEv:   snap.uiEvent(f, n, PointerLeave, PointerButtonNone, 0, pos),
+				onLeave:     n.pointer.onLeave,
+			})
+		}
+	}
+	return out, true
+}
+
+// tearDownPointerInterrupt atomically strips all active pointer, drag, scroll,
+// title-bar, and host captures before any reentrant user or host callback runs.
+func (w *windowRuntime) tearDownPointerInterrupt(forClose bool) *pointerInterruptBatch {
+	batch := &pointerInterruptBatch{forClose: forClose}
+	if w.dnd != nil && w.dnd.active {
+		batch.dragLeave = w.captureActiveDragLeave()
+	}
+	for i := range w.pointers {
+		if cancel, ok := w.captureHostCancel(&w.pointers[i], true); ok {
+			batch.hostCancels = append(batch.hostCancels, cancel)
+		}
+	}
 	w.clearScrollDragTarget()
 	w.resetTitleBarPress()
-	w.releaseHostCapture()
-	return w.retireAllPointers()
+	retired := w.retireAllPointers()
+	for i := range retired {
+		p := &retired[i].pointer
+		w.clearSplitDragFor(p.dragOwnerID)
+		if snap, ok := w.freezeRetiredInterrupt(*p); ok {
+			batch.retired = append(batch.retired, snap)
+		}
+	}
+	if w.clearDragInternalState(true) {
+		w.markDirty()
+	}
+	return batch
 }
 
-// cancelPressCapturesForHide clears UI press/explicit/drag captures when hiding a
-// window while preserving native host capture and DnD ownership for a queued or
-// aborted release on the same input flush. When deliver is true, UI cancel
-// snapshots are returned for dispatch after internal state cleanup.
-func (w *windowRuntime) cancelPressCapturesForHide(deliver bool) []retiredPointer {
-	var retired []retiredPointer
+func (w *windowRuntime) enqueueAndDrainInterrupt(batch *pointerInterruptBatch) {
+	if batch == nil {
+		return
+	}
+	w.pendingInterrupts = append(w.pendingInterrupts, batch)
+	if w.canDeliverCancelCallbacks() {
+		w.drainPointerInterrupts()
+	}
+}
+
+func (w *windowRuntime) drainPointerInterrupts() {
+	if !w.canDeliverCancelCallbacks() {
+		return
+	}
+	if len(w.pendingInterrupts) == 0 && len(w.deferredPointerInputs) == 0 {
+		return
+	}
+	w.drainingInterrupts = true
+	defer func() {
+		w.drainingInterrupts = false
+	}()
+	for len(w.pendingInterrupts) > 0 || len(w.deferredPointerInputs) > 0 {
+		if len(w.pendingInterrupts) > 0 {
+			batch := w.pendingInterrupts[0]
+			w.pendingInterrupts[0] = nil
+			w.pendingInterrupts = w.pendingInterrupts[1:]
+			if len(w.pendingInterrupts) == 0 {
+				w.pendingInterrupts = nil
+			}
+			w.dispatchInterruptBatch(batch)
+			continue
+		}
+		w.drainingInterrupts = false
+		queued := w.deferredPointerInputs
+		w.deferredPointerInputs = nil
+		for i, ev := range queued {
+			if w.closed || w.presented == nil {
+				break
+			}
+			if w.drainingInterrupts || len(w.pendingInterrupts) > 0 {
+				w.deferredPointerInputs = append(w.deferredPointerInputs, queued[i:]...)
+				break
+			}
+			if (w.hidden || w.frozenTrayPanel()) && ev.Phase != platform.PointerUp && ev.Phase != platform.PointerCancel {
+				continue
+			}
+			w.pointer(ev)
+		}
+		if len(w.pendingInterrupts) == 0 {
+			break
+		}
+		w.drainingInterrupts = true
+	}
+}
+
+func (w *windowRuntime) dispatchInterruptBatch(batch *pointerInterruptBatch) {
+	if batch == nil {
+		return
+	}
+	canContinue := w.canContinueRetiredInterrupt
+	if batch.forClose {
+		canContinue = func() bool { return !w.closed }
+	}
+	if batch.dragLeave != nil && canContinue() {
+		w.dispatchFrozenDragLeave(*batch.dragLeave)
+	}
+	if len(batch.hostCancels) > 0 && canContinue() {
+		w.dispatchHostPointerCancels(batch.hostCancels, nil)
+		if !w.pointerIn && w.hostHover != "" && !w.hasHostCapture() && canContinue() && !batch.hasHideFinish {
+			w.leaveHostHover(0)
+		}
+	}
+	for i := range batch.retired {
+		if !canContinue() {
+			break
+		}
+		w.dispatchRetiredInterrupt(batch.retired[i], canContinue)
+	}
+	if batch.hasHideFinish {
+		w.finishHideVisibility(batch.hideGeneration, batch.hideCascadeKids)
+	}
+}
+
+func (w *windowRuntime) dispatchRetiredInterrupt(r retiredInterrupt, canContinue func() bool) {
+	defer func() {
+		if w.closed {
+			return
+		}
+		w.clearCaptureStateIfSession(r.dragOwnerID, r.sessionID)
+		w.clearCaptureStateIfSession(r.ownerID, r.sessionID)
+		w.clearCaptureStateIfSession(r.explicitCaptureID, r.sessionID)
+	}()
+	for _, t := range r.cancelTargets {
+		if !canContinue() {
+			return
+		}
+		if t.onCancel == nil {
+			continue
+		}
+		if t.cancelState != nil && w.states[t.id] == nil {
+			t.cancelState.setPressed(false)
+			w.states[t.id] = t.cancelState
+		}
+		consumed := t.onCancel(w.targetContextDir(t.owner, t.dir, t.th), t.pointerEv)
+		if t.cancelState != nil && w.states[t.id] == t.cancelState {
+			delete(w.states, t.id)
+		}
+		if consumed {
+			w.afterHandler(t.owner, causeEvent, t.id)
+			break
+		}
+	}
+	if !canContinue() {
+		return
+	}
+	if ev := r.dragCancel; ev != nil && ev.onDrag != nil {
+		if ev.cancelState != nil && w.states[ev.id] == nil {
+			ev.cancelState.setPressed(false)
+			w.states[ev.id] = ev.cancelState
+		}
+		ev.onDrag(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.drag)
+		if ev.cancelState != nil && w.states[ev.id] == ev.cancelState {
+			delete(w.states, ev.id)
+		}
+		w.afterHandler(ev.owner, causeEvent, ev.id)
+		if !canContinue() {
+			return
+		}
+	}
+	for _, t := range r.touchLeaves {
+		if !canContinue() {
+			return
+		}
+		if t.onLeave == nil {
+			continue
+		}
+		if t.cancelState != nil && w.states[t.id] == nil {
+			t.cancelState.setPressed(false)
+			w.states[t.id] = t.cancelState
+		}
+		t.onLeave(w.targetContextDir(t.owner, t.dir, t.th), t.pointerEv)
+		if t.cancelState != nil && w.states[t.id] == t.cancelState {
+			delete(w.states, t.id)
+		}
+		w.afterHandler(t.owner, causeEvent, t.id)
+	}
+}
+
+// cancelPressCapturesForHide silently clears UI press/explicit/drag captures
+// when hiding during an aborted discrete-input flush while preserving native
+// host capture and primary-held DnD for the upcoming release.
+func (w *windowRuntime) cancelPressCapturesForHide() {
 	for i := range w.pointers {
 		p := &w.pointers[i]
-		if deliver && (p.explicitCaptureID != "" || len(p.downChain) > 0 || (p.dragStarted && p.dragOwnerID != "")) {
-			snap := p.clone()
-			snap.hostCaptureID = ""
-			snap.hostButtons = 0
-			snap.buttons = 0
-			retired = append(retired, retiredPointer{pointer: snap})
-		}
 		p.buttons &= p.hostButtons
 		p.scrollDragID = ""
 		p.scrollDragX = false
@@ -1150,6 +1511,7 @@ func (w *windowRuntime) cancelPressCapturesForHide(deliver bool) []retiredPointe
 			p.dragStarted = false
 			p.dragOwnerID = ""
 			w.syncPressedState(did, false)
+			w.clearSplitDragFor(did)
 			w.clearCaptureStateIfSession(did, p.sessionID)
 		}
 		if p.explicitCaptureID != "" {
@@ -1170,7 +1532,24 @@ func (w *windowRuntime) cancelPressCapturesForHide(deliver bool) []retiredPointe
 	}
 	w.pointerDispatch = pointerDispatchState{}
 	w.compactPointers()
-	return retired
+}
+
+// clearSilentStateBeforeShow silently removes any residual DnD or host capture
+// retained by an earlier flush-abort hide before the window becomes visible again.
+func (w *windowRuntime) clearSilentStateBeforeShow() {
+	if w.dnd != nil {
+		w.endDrag(false)
+	}
+	if len(w.pointers) == 0 {
+		return
+	}
+	for i := range w.pointers {
+		p := &w.pointers[i]
+		p.buttons = 0
+		p.hostCaptureID = ""
+		p.hostButtons = 0
+	}
+	w.compactPointers()
 }
 
 func (w *windowRuntime) retirePointer(id int) (retiredPointer, bool) {
@@ -1190,8 +1569,11 @@ func (w *windowRuntime) retirePointer(id int) (retiredPointer, bool) {
 		w.syncPressedState(rp.ownerID, false)
 		w.clearCaptureStateIfSession(rp.ownerID, rp.sessionID)
 	}
-	if rp.dragOwnerID != "" && rp.dragOwnerID != rp.ownerID {
-		w.syncPressedState(rp.dragOwnerID, false)
+	if rp.dragOwnerID != "" {
+		if rp.dragOwnerID != rp.ownerID {
+			w.syncPressedState(rp.dragOwnerID, false)
+		}
+		w.clearSplitDragFor(rp.dragOwnerID)
 		w.clearCaptureStateIfSession(rp.dragOwnerID, rp.sessionID)
 	}
 	if rp.explicitCaptureID != "" {
@@ -1252,6 +1634,7 @@ func (w *windowRuntime) cancelCapturesMatching(match func(string) bool) {
 		}
 		if p.ownerID != "" && match(p.ownerID) {
 			id := p.ownerID
+			did := p.dragOwnerID
 			p.ownerID = ""
 			p.ownerButton = PointerButtonNone
 			p.dragStarted = false
@@ -1259,6 +1642,7 @@ func (w *windowRuntime) cancelCapturesMatching(match func(string) bool) {
 			p.linkPressID = ""
 			w.endSelecting(id)
 			w.syncPressedState(id, false)
+			w.clearSplitDragFor(did)
 			w.clearCaptureStateIfSession(id, p.sessionID)
 		}
 		if p.middlePressID != "" && match(p.middlePressID) {

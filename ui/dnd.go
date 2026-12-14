@@ -212,24 +212,91 @@ func (w *windowRuntime) clearDragOverState(d *dndState) string {
 	return prev
 }
 
-func (w *windowRuntime) dispatchDragLeave(d *dndState, prev string) {
-	if d == nil || prev == "" || w.presented == nil {
-		return
+func (w *windowRuntime) captureDragLeaveFor(d *dndState, targetID string) *postCommitEvent {
+	if d == nil || targetID == "" || w.presented == nil {
+		return nil
 	}
-	t := w.presented.byID.get(prev)
+	t := w.presented.byID.get(targetID)
 	if t == nil {
-		return
+		return nil
 	}
+	th := w.nodeTheme(t)
 	if d.external {
 		if t.extDnd != nil && t.extDnd.onDragOver != nil {
-			t.extDnd.onDragOver(w.nodeContext(t), w.presented.externalDropEvent(t, w.pointerPos, d.extFormats, DataPackage{}, d.extAllowed, DropNone, true))
-			w.afterHandler(t.owner, causeEvent, t.id)
+			fn := t.extDnd.onDragOver
+			ev := w.presented.externalDropEvent(t, w.pointerPos, d.extFormats, DataPackage{}, d.extAllowed, DropNone, true)
+			return &postCommitEvent{
+				kind: postCommitPointerLeave, id: t.id, owner: t.owner, dir: t.ts.layoutDirection, th: th,
+				onSimple: func(cx *Cx) { fn(cx, ev) },
+			}
 		}
-		return
+		return nil
 	}
 	if t.onDragOver != nil {
-		t.onDragOver(w.nodeContext(t), w.presented.dropEventFor(d, t, d.last, true))
-		w.afterHandler(t.owner, causeEvent, t.id)
+		fn := t.onDragOver
+		ev := w.presented.dropEventFor(d, t, d.last, true)
+		return &postCommitEvent{
+			kind: postCommitPointerLeave, id: t.id, owner: t.owner, dir: t.ts.layoutDirection, th: th,
+			onSimple: func(cx *Cx) { fn(cx, ev) },
+		}
+	}
+	return nil
+}
+
+func (w *windowRuntime) captureActiveDragLeave() *postCommitEvent {
+	if w.dnd == nil || !w.dnd.active {
+		return nil
+	}
+	return w.captureDragLeaveFor(w.dnd, w.dnd.over)
+}
+
+func (w *windowRuntime) dispatchFrozenDragLeave(ev postCommitEvent) {
+	if ev.onSimple == nil || w.closed {
+		return
+	}
+	ev.onSimple(w.targetContextDir(ev.owner, ev.dir, ev.th))
+	if !w.closed {
+		w.afterHandler(ev.owner, causeEvent, ev.id)
+	}
+}
+
+func (w *windowRuntime) clearDragInternalState(withReleased bool) bool {
+	d := w.dnd
+	if d == nil {
+		return false
+	}
+	w.dnd = nil
+	if !d.active {
+		return false
+	}
+	w.clearDragOverState(d)
+	d.scroll, d.velocity = "", 0
+	if !d.external {
+		if st := w.states[d.src]; st != nil {
+			st.setDragging(false)
+			if st.anim != nil {
+				st.anim.opacity.init = false // no fade from DraggingStyle
+			}
+		}
+		if withReleased && w.presented != nil {
+			// An AnimateLayout source glides back from the preview.
+			if src := w.presented.byID.get(d.src); src != nil {
+				r := w.presented.windowBounds(src)
+				fx, _ := w.presented.motionOf(src)
+				pos := d.last
+				w.released = &releasedDrag{d.src, Point{
+					(pos.X - d.grab.X - r.X - fx.layout.X) / src.zoom,
+					(pos.Y - d.grab.Y - r.Y - fx.layout.Y) / src.zoom,
+				}}
+			}
+		}
+	}
+	return true
+}
+
+func (w *windowRuntime) dispatchDragLeave(d *dndState, prev string) {
+	if ev := w.captureDragLeaveFor(d, prev); ev != nil {
+		w.dispatchFrozenDragLeave(*ev)
 	}
 }
 
@@ -290,39 +357,15 @@ func (w *windowRuntime) cancelDrag() {
 }
 
 func (w *windowRuntime) endDrag(notify bool) {
-	d := w.dnd
-	if d == nil {
-		return
-	}
-	w.dnd = nil
-	if !d.active {
-		return
-	}
-	prev := w.clearDragOverState(d)
-	d.scroll, d.velocity = "", 0
-	if !d.external {
-		if st := w.states[d.src]; st != nil {
-			st.setDragging(false)
-			if st.anim != nil {
-				st.anim.opacity.init = false // no fade from DraggingStyle
-			}
-		}
-		if notify && w.presented != nil {
-			// An AnimateLayout source glides back from the preview.
-			if src := w.presented.byID.get(d.src); src != nil {
-				r := w.presented.windowBounds(src)
-				fx, _ := w.presented.motionOf(src)
-				pos := d.last
-				w.released = &releasedDrag{d.src, Point{
-					(pos.X - d.grab.X - r.X - fx.layout.X) / src.zoom,
-					(pos.Y - d.grab.Y - r.Y - fx.layout.Y) / src.zoom,
-				}}
-			}
-		}
-	}
-	w.markDirty()
+	var leave *postCommitEvent
 	if notify {
-		w.dispatchDragLeave(d, prev)
+		leave = w.captureActiveDragLeave()
+	}
+	if w.clearDragInternalState(notify) {
+		w.markDirty()
+	}
+	if leave != nil {
+		w.dispatchFrozenDragLeave(*leave)
 	}
 }
 

@@ -76,8 +76,19 @@ func target(f *frame, hit *node, ok func(*node) bool) *node {
 	return nil
 }
 
+func rawPointerID(e platform.PointerEvent) int {
+	if PointerType(e.Type) == PointerMouse {
+		return 0
+	}
+	return e.PointerID
+}
+
 func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	if w.presented == nil || w.closed {
+		return
+	}
+	if w.drainingInterrupts {
+		w.deferredPointerInputs = append(w.deferredPointerInputs, e)
 		return
 	}
 	if e.Phase == platform.PointerCancel {
@@ -86,7 +97,16 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		return
 	}
 	if e.Phase == platform.PointerDown || e.Phase == platform.PointerUp {
-		marks, ok := w.prepareDiscreteInput()
+		var up *discretePendingRelease
+		if e.Phase == platform.PointerUp {
+			up = &discretePendingRelease{
+				active: true,
+				rawID:  rawPointerID(e),
+				typ:    PointerType(e.Type),
+				btn:    PointerButton(e.Button),
+			}
+		}
+		marks, ok := w.prepareDiscreteInputFor(up)
 		if !ok {
 			if e.Phase == platform.PointerUp && !w.closed {
 				pid, typ, primary := w.normalizedPointerIdentity(e)
@@ -131,7 +151,9 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		w.pointerUp(f, p, pid, typ, primary, hoverEligible, snap, e, true)
 	case platform.PointerLeave:
 		if hoverEligible {
-			w.leaveHostHover(e.Mods)
+			if w.hostHover == "" || !w.hasHostCaptureOn(w.hostHover) {
+				w.leaveHostHover(e.Mods)
+			}
 			w.setHoverChain(nil)
 			w.scheduleTooltip("")
 		}
@@ -163,6 +185,12 @@ func (w *windowRuntime) pointerCancel(pid int, e platform.PointerEvent) {
 			fwd.HostPointer(rp.pointer.hostCaptureID, ev)
 			if w.closed {
 				return
+			}
+			if !w.pointerIn && w.hostHover == rp.pointer.hostCaptureID && !w.hasHostCapture() {
+				w.leaveHostHover(e.Mods)
+				if w.closed {
+					return
+				}
 			}
 		}
 	}
@@ -214,7 +242,7 @@ func (w *windowRuntime) pointerMove(f *frame, p Point, pid int, hoverEligible bo
 		return
 	}
 	if ptr != nil && ptr.hostCaptureID != "" {
-		if n := f.byID.get(ptr.hostCaptureID); n != nil {
+		if n := f.byID.get(ptr.hostCaptureID); n != nil && w.webViewHost(n) != nil {
 			if fwd := w.compositedHostForwarder(n); fwd != nil {
 				if hoverEligible {
 					w.updateCursor(f, n)
@@ -228,8 +256,11 @@ func (w *windowRuntime) pointerMove(f *frame, p Point, pid int, hoverEligible bo
 				return
 			}
 		}
-		ptr.hostCaptureID = ""
-		ptr.hostButtons = 0
+		w.invalidatePointerHostCapture(ptr)
+		if w.pointerInterrupted(f) || (sessID != 0 && w.findPointerBySession(sessID) == nil) {
+			return
+		}
+		ptr = w.findPointerBySession(sessID)
 	}
 	if ptr != nil && !hoverEligible {
 		w.updateTouchInside(f, ptr, p)
@@ -324,24 +355,68 @@ func (w *windowRuntime) updateActiveOwnerDrag(f *frame, ptr *activePointer, p Po
 	}
 }
 
+func (w *windowRuntime) forwardHostPointerDown(ptr *activePointer, host *node, p Point, btn PointerButton, e platform.PointerEvent, updateButtons bool) bool {
+	if ptr == nil || host == nil {
+		return false
+	}
+	fwd := w.compositedHostForwarder(host)
+	if fwd == nil || w.webViewHost(host) == nil {
+		return false
+	}
+	mask := pointerButtonMask(btn)
+	if mask == 0 {
+		return false
+	}
+	if updateButtons {
+		ptr.buttons |= mask | PointerButtons(e.Buttons)
+		ptr.snapshotFromPlatformAxes(e, p)
+	}
+	w.hostHover = host.id
+	ptr.hostCaptureID = host.id
+	if ptr.hostButtons.Has(btn) {
+		return true
+	}
+	ptr.hostButtons |= mask
+	local := e
+	local.X, local.Y = hostLocalPoint(host, p)
+	local.Buttons = platform.PointerButtons(ptr.buttons)
+	fwd.HostPointer(host.id, local)
+	return true
+}
+
 func (w *windowRuntime) pointerDown(f *frame, p Point, pid int, typ PointerType, primary, hoverEligible bool, snap pointerSnapshot, e platform.PointerEvent) {
 	w.cancelTextClick()
 	btn := PointerButton(e.Button)
 	primaryBtn := btn == PointerButtonPrimary
-	hit, region, regionNode := f.windowHit(p)
-	hasValidExplicitCapture := false
-	if existing := w.findPointer(pid); existing != nil && existing.explicitCaptureID != "" {
-		if cn := f.byID.get(existing.explicitCaptureID); cn != nil && !cn.disabled && !cn.isHidden() && !f.blocked(cn) {
-			hasValidExplicitCapture = true
+	existing := w.findPointer(pid)
+	hasValidExplicitCapture := w.hasValidExplicitCapture(f, existing)
+	if existing != nil && !hasValidExplicitCapture && existing.hostCaptureID != "" && existing.hostButtons != 0 {
+		host := f.byID.get(existing.hostCaptureID)
+		if host != nil && w.compositedHostForwarder(host) != nil && w.webViewHost(host) != nil {
+			if pointerButtonMask(btn) != 0 {
+				w.forwardHostPointerDown(existing, host, p, btn, e, true)
+			}
+			return
 		}
-	}
-	if hoverEligible && !hasValidExplicitCapture {
-		w.updateHoverHit(f, hit)
+		w.invalidatePointerHostCapture(existing)
 		if w.pointerInterrupted(f) {
 			return
 		}
-	} else {
-		w.hideTooltip()
+		f = w.presented
+		if f == nil {
+			return
+		}
+	}
+	hit, region, regionNode := f.windowHit(p)
+	if hoverEligible {
+		if hasValidExplicitCapture {
+			w.hideTooltip()
+		} else {
+			w.updateHoverHit(f, hit)
+			if w.pointerInterrupted(f) {
+				return
+			}
+		}
 	}
 	suppress := w.dismissLayers(hit, p, primaryBtn)
 	if w.closed || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() || (w.presented != f && w.presented.blocked(hit)) {
@@ -557,12 +632,7 @@ func (w *windowRuntime) pointerDown(f *frame, p Point, pid int, typ PointerType,
 			if ptr == nil || w.isModalBlocked() {
 				return
 			}
-			w.hostHover = hit.id
-			ptr.hostCaptureID = hit.id
-			ptr.hostButtons |= pointerButtonMask(btn)
-			local := e
-			local.X, local.Y = hostLocalPoint(hit, p)
-			fwd.HostPointer(hit.id, local)
+			w.forwardHostPointerDown(ptr, hit, p, btn, e, false)
 			return
 		}
 		if region == windowDrag {
@@ -576,13 +646,7 @@ func (w *windowRuntime) pointerDown(f *frame, p Point, pid int, typ PointerType,
 			return
 		}
 		if !suppress && !w.isModalBlocked() {
-			if fwd := w.compositedHostForwarder(hit); fwd != nil {
-				w.hostHover = hit.id
-				ptr.hostCaptureID = hit.id
-				ptr.hostButtons |= pointerButtonMask(btn)
-				local := e
-				local.X, local.Y = hostLocalPoint(hit, p)
-				fwd.HostPointer(hit.id, local)
+			if w.forwardHostPointerDown(ptr, hit, p, btn, e, false) {
 				return
 			}
 		}
@@ -593,14 +657,7 @@ func (w *windowRuntime) pointerDown(f *frame, p Point, pid int, typ PointerType,
 
 	case PointerButtonBack, PointerButtonForward:
 		if !suppress && !w.isModalBlocked() {
-			if fwd := w.compositedHostForwarder(hit); fwd != nil {
-				w.hostHover = hit.id
-				ptr.hostCaptureID = hit.id
-				ptr.hostButtons |= pointerButtonMask(btn)
-				local := e
-				local.X, local.Y = hostLocalPoint(hit, p)
-				fwd.HostPointer(hit.id, local)
-			}
+			w.forwardHostPointerDown(ptr, hit, p, btn, e, false)
 		}
 		return
 
@@ -616,14 +673,7 @@ func (w *windowRuntime) pointerDown(f *frame, p Point, pid int, typ PointerType,
 		w.armDrag(pid, hit, t, p)
 		if t == nil {
 			if !suppress && !w.isModalBlocked() {
-				if fwd := w.compositedHostForwarder(hit); fwd != nil {
-					w.hostHover = hit.id
-					ptr.hostCaptureID = hit.id
-					ptr.hostButtons |= pointerButtonMask(btn)
-					local := e
-					local.X, local.Y = hostLocalPoint(hit, p)
-					fwd.HostPointer(hit.id, local)
-				}
+				w.forwardHostPointerDown(ptr, hit, p, btn, e, false)
 			}
 			return
 		}
@@ -725,12 +775,14 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, pid int, typ PointerType, p
 		}
 		if btn == ptr.ownerButton || ptr.buttons == 0 {
 			if oid := ptr.ownerID; oid != "" {
+				did := ptr.dragOwnerID
 				ptr.ownerID = ""
 				ptr.ownerButton = PointerButtonNone
 				ptr.dragStarted = false
 				ptr.dragOwnerID = ""
 				w.endSelecting(oid)
 				w.syncPressedState(oid, false)
+				w.clearSplitDragFor(did)
 				w.clearCaptureStateIfSession(oid, sessID)
 				w.cancelTextClick()
 			}
@@ -759,7 +811,7 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, pid int, typ PointerType, p
 		if ptr.hostButtons == 0 {
 			ptr.hostCaptureID = ""
 		}
-		if n := f.byID.get(hostID); n != nil {
+		if n := f.byID.get(hostID); n != nil && w.webViewHost(n) != nil {
 			if fwd := w.compositedHostForwarder(n); fwd != nil {
 				local := e
 				local.X, local.Y = hostLocalPoint(n, p)
@@ -1563,6 +1615,9 @@ func (w *windowRuntime) setFocus(id string, keyboard bool) bool {
 	if len(w.waiters) != 0 {
 		w.resolveWaiters()
 	}
+	if w.canDeliverCancelCallbacks() {
+		w.drainPointerInterrupts()
+	}
 	return ok
 }
 
@@ -1869,6 +1924,9 @@ func (w *windowRuntime) moveFocusTo(target *node) {
 			w.drainPostCommit()
 			if len(w.waiters) != 0 && (w.closed || !w.focusTargetValid(target.id)) {
 				w.resolveWaiters()
+			}
+			if w.canDeliverCancelCallbacks() {
+				w.drainPointerInterrupts()
 			}
 		} else if dst := w.postCommitTarget(w.building); dst != nil {
 			w.enqueueDismissFromFocus(target, dst)

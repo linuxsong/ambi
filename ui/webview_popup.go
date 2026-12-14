@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strconv"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -140,10 +141,10 @@ func (w *windowRuntime) answerWebOptionPopupWith(st *hostState, op *webOptionPop
 			w.sendHostCommand(st.id, cmd)
 		}
 	}
-	if !w.closed && restoreFocus && onOrIn(w.focus, joinID(st.id, "options")) {
+	if !w.closed && restoreFocus && w.hosts[st.id] == st && onOrIn(w.focus, joinID(st.id, "options")) {
 		w.setFocus(st.id, false)
 	}
-	if !w.closed {
+	if !w.closed && w.hosts[st.id] == st {
 		w.markDirty()
 	}
 }
@@ -178,10 +179,10 @@ func (w *windowRuntime) answerWebContextPopupWith(st *hostState, cp *webContextP
 			w.sendHostCommand(st.id, cmd)
 		}
 	}
-	if !w.closed && restoreFocus && onOrIn(w.focus, joinID(st.id, "menu")) {
+	if !w.closed && restoreFocus && w.hosts[st.id] == st && onOrIn(w.focus, joinID(st.id, "menu")) {
 		w.setFocus(st.id, false)
 	}
-	if !w.closed {
+	if !w.closed && w.hosts[st.id] == st {
 		w.markDirty()
 	}
 }
@@ -192,11 +193,19 @@ func (w *windowRuntime) cancelWebPopups(st *hostState) {
 }
 
 func (w *windowRuntime) cancelWebPopupsWith(st *hostState, replySink *[]pendingHostReply) {
+	w.cancelWebPopupsGuarded(st, replySink, nil)
+}
+
+func (w *windowRuntime) cancelWebPopupsGuarded(st *hostState, replySink *[]pendingHostReply, keep func() bool) {
 	if st == nil {
 		return
 	}
+	id := st.id
 	if st.optMenu != nil {
 		w.answerWebOptionPopupWith(st, st.optMenu, false, -1, true, replySink)
+		if (keep != nil && !keep()) || w.closed || w.hosts[id] != st {
+			return
+		}
 	}
 	if st.ctxMenu != nil {
 		w.answerWebContextPopupWith(st, st.ctxMenu, false, 0, true, replySink)
@@ -204,8 +213,15 @@ func (w *windowRuntime) cancelWebPopupsWith(st *hostState, replySink *[]pendingH
 }
 
 func (w *windowRuntime) cancelAllWebPopups() {
-	for _, id := range w.hostOrder {
-		w.cancelWebPopups(w.hosts[id])
+	w.cancelAllWebPopupsIf(nil)
+}
+
+func (w *windowRuntime) cancelAllWebPopupsIf(keep func() bool) {
+	for _, id := range slices.Clone(w.hostOrder) {
+		if (keep != nil && !keep()) || w.closed {
+			return
+		}
+		w.cancelWebPopupsGuarded(w.hosts[id], nil, keep)
 	}
 }
 

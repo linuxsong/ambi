@@ -2,6 +2,11 @@
 # Run in a private D-Bus session in the pinned Wayland CI image.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# Containerized CI runs as root over a host-owned checkout, where `go build`
+# VCS stamping fails with git dubious-ownership (exit 128).
+if [[ ${GOFLAGS:-} != *-buildvcs=* ]]; then
+  export GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false"
+fi
 work=$(mktemp -d)
 weston_pid=
 stop_weston() {

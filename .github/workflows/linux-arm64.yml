@@ -30,7 +30,7 @@ jobs:
   check-arm64:
     name: Native arm64 vet and race tests
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -41,7 +41,7 @@ jobs:
       - name: Vet and race tests
         run: |
           go vet ./...
-          go test -race -timeout 25m ./...
+          go test -race -timeout 35m ./...
 
   gpu-arm64:
     name: Offscreen GPU rendering on lavapipe

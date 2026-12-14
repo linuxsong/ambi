@@ -15,9 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-<!-- Release date (YYYY-MM-DD) for 0.1.0-alpha.1 will be filled when freezing the release candidate. -->
-
-## [0.1.0-alpha.1] - Unreleased
+## [0.1.0-alpha.1] - 2026-12-14
 
 First public pre-release of `ambi` targeting desktop applications on macOS (`darwin/arm64`), Windows (`windows/amd64`), Linux (`linux/amd64`, X11 and native Wayland), and preview `linux/arm64`.
 

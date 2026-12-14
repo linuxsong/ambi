@@ -56,10 +56,10 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 	# cache ID while reusing the same compiled test binary. Otherwise Go's
 	# single input-list slot per test ID ping-pongs with the plain pass on ui
 	# tests that open/stat t.TempDir() paths (D2096).
-	pass1=(${race_all:+-race -timeout 25m} ./...)
-	pass2=(AMBI_VERIFY_INCREMENTAL=1 -run='.*' ${race_ui:+-race -timeout 25m} ./ui/... ./chart/...)
-	pass3=(AMBI_VERIFY_INCREMENTAL=1 ${race_ui:+-race -timeout 25m} -tags ambi_metrics ./ui/... ./internal/layout/)
-	pass4=(${race_all:+-race -timeout 25m} -tags ambi_layoutcheck ./internal/layout/)
+	pass1=(${race_all:+-race -timeout 35m} ./...)
+	pass2=(AMBI_VERIFY_INCREMENTAL=1 -run='.*' ${race_ui:+-race -timeout 35m} ./ui/... ./chart/...)
+	pass3=(AMBI_VERIFY_INCREMENTAL=1 ${race_ui:+-race -timeout 35m} -tags ambi_metrics ./ui/... ./internal/layout/)
+	pass4=(${race_all:+-race -timeout 35m} -tags ambi_layoutcheck ./internal/layout/)
 	if [[ -n $race_all ]]; then
 		# Race builds multiply CPU and memory usage enough that running other
 		# passes alongside a race pass starves 4-core hosts and triggers

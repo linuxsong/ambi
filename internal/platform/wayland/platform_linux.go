@@ -391,9 +391,9 @@ func (p *Platform) iterate() {
 	}
 	reading := p.prepareReadAll()
 	events := int16(unix.POLLIN)
-	if p.client.flush(p.display) < 0 {
-		if p.client.displayError(p.display) != 0 {
-			if reading {
+	if p.client.flush != nil && p.client.flush(p.display) < 0 {
+		if p.client.displayError != nil && p.client.displayError(p.display) != 0 {
+			if reading && p.client.cancelRead != nil {
 				p.client.cancelRead(p.display)
 			}
 			p.err = p.connectionError()

@@ -11,12 +11,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 )
 
 func TestREADMEGoExamplesCompile(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("go toolchain exec is unavailable under js/wasm")
+	}
 	readmeFiles := []string{
 		filepath.Join("..", "..", "README.md"),
 		filepath.Join("..", "..", "README.zh-CN.md"),

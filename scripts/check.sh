@@ -50,13 +50,14 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} ]]; then
 	# cache ID while reusing the same compiled test binary. Otherwise Go's
 	# single input-list slot per test ID ping-pongs with the plain pass on ui
 	# tests that open/stat t.TempDir() paths (D2096).
-	pass1=(${race_all:+-race -timeout 20m} ./...)
-	pass2=(AMBI_VERIFY_INCREMENTAL=1 -run='.*' ${race_ui:+-race -timeout 20m} ./ui/... ./chart/...)
-	pass3=(AMBI_VERIFY_INCREMENTAL=1 ${race_ui:+-race -timeout 20m} -tags ambi_metrics ./ui/... ./internal/layout/)
-	pass4=(${race_all:+-race -timeout 20m} -tags ambi_layoutcheck ./internal/layout/)
-	if [[ -n $race_ui ]]; then
-		# Full race scope: three race passes at once load the machine enough
-		# to fail wall-clock assertions, so they run one after another (D3409).
+	pass1=(${race_all:+-race -timeout 25m} ./...)
+	pass2=(AMBI_VERIFY_INCREMENTAL=1 -run='.*' ${race_ui:+-race -timeout 25m} ./ui/... ./chart/...)
+	pass3=(AMBI_VERIFY_INCREMENTAL=1 ${race_ui:+-race -timeout 25m} -tags ambi_metrics ./ui/... ./internal/layout/)
+	pass4=(${race_all:+-race -timeout 25m} -tags ambi_layoutcheck ./internal/layout/)
+	if [[ -n $race_all ]]; then
+		# Race builds multiply CPU and memory usage enough that running other
+		# passes alongside a race pass starves 4-core hosts and triggers
+		# wall-clock timeouts (D3409), so run passes sequentially when RACE=1.
 		run_gotest "${pass1[@]}"
 		run_gotest "${pass2[@]}"
 		run_gotest "${pass3[@]}"

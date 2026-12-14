@@ -217,7 +217,7 @@ func (c *outputClock) nextTarget(now time.Time) time.Time {
 		return time.Time{}
 	}
 	target := c.lastPresented.Add(c.interval)
-	if target.Before(now) {
+	if !target.After(now) {
 		steps := now.Sub(c.lastPresented)/c.interval + 1
 		target = c.lastPresented.Add(steps * c.interval)
 	}

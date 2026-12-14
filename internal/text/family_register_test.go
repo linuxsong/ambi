@@ -1751,6 +1751,9 @@ func TestConcurrentRegisterFontLRUEvictionAndGlyphRasterizer(t *testing.T) {
 				if id > 96 {
 					id = 1
 				}
+				// Yield so single-threaded cooperative runtimes (js/wasm) can
+				// run the mutator goroutines and wake the stop timer.
+				runtime.Gosched()
 			}
 		}
 	}()

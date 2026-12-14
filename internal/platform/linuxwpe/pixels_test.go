@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"image"
 	"math"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -292,6 +293,10 @@ func TestFrameBufferConcurrentImmutableOwnership(t *testing.T) {
 		if img, ver := fb.Front(); img != nil && ver != lastVer {
 			lastVer = ver
 			renderCh <- frameRef{img: img}
+		} else {
+			// Yield so single-threaded cooperative runtimes (such as js/wasm)
+			// schedule the producer goroutine instead of spinning forever.
+			runtime.Gosched()
 		}
 	}
 	if img, ver := fb.Front(); img != nil && ver != lastVer {

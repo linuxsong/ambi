@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -55,6 +56,16 @@ func TestClassifyWaylandOffer(t *testing.T) {
 }
 
 func TestReadLimitedPipeCapAndOverflow(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("os.Pipe is not implemented on js/wasm")
+	}
+	pipeDeadline := func(d time.Duration) time.Time {
+		if runtime.GOOS == "windows" {
+			// Windows anonymous pipes do not support SetReadDeadline.
+			return time.Time{}
+		}
+		return time.Now().Add(d)
+	}
 	writePipe := func(data []byte) ([]byte, error) {
 		r, w, err := os.Pipe()
 		if err != nil {
@@ -113,11 +124,11 @@ func TestReadLimitedPipeCapAndOverflow(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, err1 = readLimitedPipeBudget(r1, time.Now().Add(2*time.Second), platform.MaxDataPackageBytes, &budget, abort)
+		_, err1 = readLimitedPipeBudget(r1, pipeDeadline(2*time.Second), platform.MaxDataPackageBytes, &budget, abort)
 	}()
 	go func() {
 		defer wg.Done()
-		_, err2 = readLimitedPipeBudget(r2, time.Now().Add(2*time.Second), platform.MaxDataPackageBytes, &budget, abort)
+		_, err2 = readLimitedPipeBudget(r2, pipeDeadline(2*time.Second), platform.MaxDataPackageBytes, &budget, abort)
 	}()
 	wg.Wait()
 	if !errors.Is(err1, platform.ErrDataTooLarge) && !errors.Is(err2, platform.ErrDataTooLarge) {
@@ -136,7 +147,7 @@ func TestReadLimitedPipeCapAndOverflow(t *testing.T) {
 		_, _ = w3.Write(bytes.Repeat([]byte{'s'}, 32))
 		_ = w3.Close()
 	}()
-	if _, err := readLimitedPipeBudget(r3, time.Now().Add(time.Second), 16, &smallBudget, nil); !errors.Is(err, platform.ErrDataTooLarge) {
+	if _, err := readLimitedPipeBudget(r3, pipeDeadline(time.Second), 16, &smallBudget, nil); !errors.Is(err, platform.ErrDataTooLarge) {
 		t.Fatalf("perLimit exceeded err = %v, want ErrDataTooLarge", err)
 	}
 	if smallBudget.Load() != 32 {

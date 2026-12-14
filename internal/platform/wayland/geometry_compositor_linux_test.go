@@ -78,13 +78,14 @@ func TestWaylandCompositorGeometry(t *testing.T) {
 		os.Getenv("AMBI_WAYLAND_TEST_COMPOSITOR"), info[0], info[1])
 
 	if isSway {
+		// Sway sends the initial pre-map configure without tiled edges and
+		// assigns the window into the tiling tree after the first buffer commit.
+		// Wait for that post-map tiled configure before checking SetSize.
+		awaitClient(t, p, "sway tiled configure after initial map", func() bool {
+			return w.current.tiled == (xdgTiledLeft | xdgTiledRight | xdgTiledTop | xdgTiledBottom)
+		})
 		// In Sway tiling mode, SetSize is ignored without spurious Resized; FullScreen works.
 		protocolCall(t, p, func() bool {
-			tiledAll := w.current.tiled == (xdgTiledLeft | xdgTiledRight | xdgTiledTop | xdgTiledBottom)
-			if !tiledAll {
-				t.Errorf("sway initial configure tiled = %#x, want all 4 edges (%#x)",
-					w.current.tiled, xdgTiledLeft|xdgTiledRight|xdgTiledTop|xdgTiledBottom)
-			}
 			resizesBefore := h.resizes
 			wBefore, hBefore := w.width, w.height
 			w.SetSize(420, 280)

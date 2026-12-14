@@ -699,13 +699,15 @@ printf '%s\n' "$AMBI_TEST_BENCH_GROUP_quote"
 printf '%s\n' "$AMBI_TEST_POLICY"
 printf '%s\n' "$_AMBI_TEST_ENV_READY"
 `
-	cmd := exec.Command("bash", "-c", script)
+	cmd := exec.Command("bash", "-s")
+	cmd.Stdin = strings.NewReader(script)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "AMBI_VERIFY_INCREMENTAL=1"}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("bash eval failed: %v\n%s", err, out)
 	}
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	normalized := strings.ReplaceAll(string(out), "\r\n", "\n")
+	lines := strings.Split(strings.TrimSpace(normalized), "\n")
 	want := []string{"ui 30x ^Benchmark'Test'$", "dev", "1"}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("bash eval output = %v, want %v", lines, want)
@@ -1103,7 +1105,7 @@ func TestRunnerLoadsStep(t *testing.T) {
 	if !slices.Equal(gotArgv, []string{"scripts/load-matrix.sh", "linux"}) {
 		t.Errorf("argv = %q", gotArgv)
 	}
-	if len(gotEnv) != 2 || !strings.HasPrefix(gotEnv[0], "AMBI_LOAD_OUT="+stateDir) || !strings.HasSuffix(gotEnv[0], "/loads") || gotEnv[1] != "AMBI_LOAD_DURATION=7s" {
+	if len(gotEnv) != 2 || !strings.HasPrefix(gotEnv[0], "AMBI_LOAD_OUT="+stateDir) || !strings.HasSuffix(filepath.ToSlash(gotEnv[0]), "/loads") || gotEnv[1] != "AMBI_LOAD_DURATION=7s" {
 		t.Errorf("env = %q", gotEnv)
 	}
 	if !sawHeld {
@@ -1627,7 +1629,7 @@ func TestDefaultBenchGroupsValidation(t *testing.T) {
 func TestProbeHostReadOnlyAllPaths(t *testing.T) {
 	fakeStat := func(files map[string]int64) func(string) (os.FileInfo, error) {
 		return func(p string) (os.FileInfo, error) {
-			sz, ok := files[p]
+			sz, ok := files[filepath.ToSlash(p)]
 			if !ok {
 				return nil, os.ErrNotExist
 			}
@@ -1764,7 +1766,7 @@ func TestProbeLinuxContainerHost(t *testing.T) {
 		ok, why := probeHostWith(HostLinux, hostProbeDeps{
 			getenv: func(k string) string { return env[k] },
 			stat: func(p string) (os.FileInfo, error) {
-				if files[p] {
+				if files[filepath.ToSlash(p)] {
 					return fakeFileInfo{name: filepath.Base(p), size: 1}, nil
 				}
 				return nil, os.ErrNotExist
@@ -1790,7 +1792,7 @@ func TestProbeLinuxContainerHost(t *testing.T) {
 		t.Fatalf("default instance = (%v, %q, %+v), want ready via %s", ok, why, calls, ambiHost)
 	}
 	if got := resolveLinuxDocker(func(k string) string { return home[k] }, func(p string) (os.FileInfo, error) {
-		if p == profile {
+		if filepath.ToSlash(p) == profile {
 			return fakeFileInfo{name: "colima.yaml", size: 1}, nil
 		}
 		return nil, os.ErrNotExist
@@ -1849,7 +1851,13 @@ func TestProbeHostRespectsSanitizedConfigEnv(t *testing.T) {
 		}
 	}
 	for _, exe := range []string{"qemu-system-aarch64", "mformat"} {
-		if err := os.WriteFile(filepath.Join(binDir, exe), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		name := exe
+		body := "#!/bin/sh\nexit 0\n"
+		if runtime.GOOS == "windows" {
+			name += ".cmd"
+			body = "@echo off\r\nexit /b 0\r\n"
+		}
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -2275,6 +2283,8 @@ go() {
   return 0
 }
 out=$(ambi_verify_third_party wgpu darwin-arm64 wgpu/darwin-arm64/libwgpu_native.dylib "$WT" "$WT")
+want_dir=$(cd "$WT/third_party/wgpu/darwin-arm64" && pwd -P)
+printf 'WANT=%s/libwgpu_native.dylib\n' "$want_dir"
 printf 'STDOUT=%s\n' "$out"
 go() {
   echo "version mismatch" >&2
@@ -2297,10 +2307,17 @@ fi
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantNativeLines := []string{"STDOUT=" + realLibPath, "OUTER_TRAP_OK"}
-	gotNativeLines := strings.Split(strings.TrimSpace(outNative.String()), "\n")
-	if !slices.Equal(gotNativeLines, wantNativeLines) {
-		t.Fatalf("ambi_verify_third_party stdout/trap lines = %v, want %v", gotNativeLines, wantNativeLines)
+	gotNativeLines := strings.Split(strings.TrimSpace(strings.ReplaceAll(outNative.String(), "\r\n", "\n")), "\n")
+	if len(gotNativeLines) != 3 || !strings.HasPrefix(gotNativeLines[0], "WANT=") {
+		t.Fatalf("ambi_verify_third_party stdout/trap lines = %v, want [WANT=... STDOUT=... OUTER_TRAP_OK]", gotNativeLines)
+	}
+	wantBashPath := strings.TrimPrefix(gotNativeLines[0], "WANT=")
+	if runtime.GOOS != "windows" && wantBashPath != realLibPath {
+		t.Fatalf("bash canonical path = %q, want %q", wantBashPath, realLibPath)
+	}
+	wantNativeLines := []string{"STDOUT=" + wantBashPath, "OUTER_TRAP_OK"}
+	if !slices.Equal(gotNativeLines[1:], wantNativeLines) {
+		t.Fatalf("ambi_verify_third_party stdout/trap lines = %v, want %v", gotNativeLines[1:], wantNativeLines)
 	}
 	if !strings.Contains(errNative.String(), "writing stat cache") || !strings.Contains(errNative.String(), "version mismatch") {
 		t.Fatalf("expected stderr warnings preserved, got %q", errNative.String())

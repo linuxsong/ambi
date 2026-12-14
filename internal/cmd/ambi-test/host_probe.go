@@ -141,7 +141,7 @@ func resolveLinuxDocker(getenv func(string) string, stat func(string) (os.FileIn
 	if colimaHome != "" {
 		dir := filepath.Join(colimaHome, ambiColimaProfile)
 		if info, err := stat(filepath.Join(dir, "colima.yaml")); err == nil && !info.IsDir() {
-			host := "unix://" + filepath.Join(dir, "docker.sock")
+			host := "unix://" + filepath.ToSlash(filepath.Join(dir, "docker.sock"))
 			return linuxDockerTarget{
 				env:    []string{"DOCKER_HOST=" + host},
 				desc:   "colima instance " + ambiColimaProfile + " (DOCKER_HOST=" + host + ")",

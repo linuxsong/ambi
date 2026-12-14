@@ -44,7 +44,7 @@ jobs:
       - name: Tests
         run: |
           set -o pipefail
-          go test -count=1 -v ./... 2>&1 | tee test.log
+          go test -count=1 -timeout 30m -v ./... 2>&1 | tee test.log
           # The adapter and library must be present: no test may skip for lack
           # of them. Platform-specific and opt-in tests skip (as in ci.yml).
-          if grep -E 'no usable GPU adapter|library not found|no GPU renderer|real wgpu-native renderer unavailable' test.log; then exit 1; fi
+          scripts/check-no-gpu-skip.sh test.log

@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"image"
@@ -31,29 +30,31 @@ func solidTestRGBA(w, h int, c color.RGBA) *image.RGBA {
 func captureStderrDuring(t *testing.T, fn func()) string {
 	t.Helper()
 	orig := os.Stderr
-	r, w, err := os.Pipe()
+	f, err := os.CreateTemp(t.TempDir(), "stderr-*")
 	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
+		t.Fatalf("os.CreateTemp: %v", err)
 	}
-	os.Stderr = w
-	t.Cleanup(func() { os.Stderr = orig })
-
-	outCh := make(chan string, 1)
-	go func() {
-		var buf bytes.Buffer
-		_, _ = io.Copy(&buf, r)
-		_ = r.Close()
-		outCh <- buf.String()
-	}()
+	os.Stderr = f
+	t.Cleanup(func() {
+		os.Stderr = orig
+		_ = f.Close()
+	})
 
 	func() {
 		defer func() {
 			os.Stderr = orig
-			_ = w.Close()
 		}()
 		fn()
 	}()
-	return <-outCh
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("stderr seek: %v", err)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("stderr read: %v", err)
+	}
+	_ = f.Close()
+	return string(data)
 }
 
 func waitAppCond(app *App, plat *scriptedPlatform, timeout time.Duration, cond func() bool) bool {

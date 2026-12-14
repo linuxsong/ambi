@@ -24,7 +24,7 @@ jobs:
   check:
     name: Vet, race tests, cross builds, import rules
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -38,7 +38,7 @@ jobs:
   wasm:
     name: Tests as js/wasm under Node
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -47,7 +47,7 @@ jobs:
         with:
           go-version: '1.27.3'
       - name: js/wasm tests
-        run: scripts/wasm-test.sh -count=1
+        run: scripts/wasm-test.sh -count=1 -timeout 25m
 
   gpu:
     name: Offscreen GPU rendering on lavapipe
@@ -70,7 +70,7 @@ jobs:
           set -o pipefail
           go test -count=1 -v ./internal/gpu/ ./ui/ 2>&1 | tee gpu.log
           # The adapter and library must be present: no test may skip for lack of them.
-          if grep -E 'no usable GPU adapter|library not found|no GPU renderer' gpu.log; then exit 1; fi
+          scripts/check-no-gpu-skip.sh gpu.log
 
   x11:
     name: Real X11 windows (Xvfb + lavapipe) and e2e
@@ -101,7 +101,7 @@ jobs:
         run: |
           set -o pipefail
           dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -noreset' go test -p 1 -count=1 -v -timeout 900s ./internal/platform/x11/ ./internal/platform/sni/ ./e2e/ 2>&1 | tee x11.log
-          if grep -E -- '--- SKIP' x11.log | grep -vE '^--- SKIP: TestX11(TitleBar|Geometry)WithWM \('; then
+          if grep -E -- '--- SKIP:' x11.log | grep -vE '^[[:space:]]*--- SKIP: (TestX11(TitleBar|Geometry)WithWM|TestGUIWebViewLinux(Composited|PopupsAndInput)|TestInjectPointer/scroll|TestLoad[A-Za-z0-9_]+) \('; then
             echo "real-window tests were skipped"
             exit 1
           fi

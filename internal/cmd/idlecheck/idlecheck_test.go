@@ -187,7 +187,9 @@ func TestOSSleepWaitsWithoutAllocating(t *testing.T) {
 	start := time.Now()
 	// AllocsPerRun calls the function once more before counting.
 	allocs := testing.AllocsPerRun(3, func() { osSleep(d) })
-	if allocs != 0 {
+	// Only darwin, linux, and windows have zero-allocation OS sleep backends;
+	// sleep_other.go (e.g. js/wasm) falls back to time.Sleep.
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows") && allocs != 0 {
 		t.Errorf("osSleep allocated %.1f objects per call, want 0", allocs)
 	}
 	if elapsed := time.Since(start); elapsed < 4*d {

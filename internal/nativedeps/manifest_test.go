@@ -113,7 +113,7 @@ func TestVersionPinsMatchRuntimeLoaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pin := regexp.MustCompile(`(?m)^const pinnedVersion uint32 = (0x[0-9a-f]+)$`).FindSubmatch(wgpuLoader)
+	pin := regexp.MustCompile(`(?m)^const pinnedVersion uint32 = (0x[0-9a-f]+)\r?$`).FindSubmatch(wgpuLoader)
 	if len(pin) != 2 {
 		t.Fatal("wgpu loader pinnedVersion not found")
 	}

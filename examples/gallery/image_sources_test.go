@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/linuxsong/ambi/ui"
@@ -34,13 +35,16 @@ func TestGalleryImageSources(t *testing.T) {
 	checkImage("Custom fetched stripes")
 
 	// Tests run from this package rather than the repository root.
-	path, err := filepath.Abs(galleryTilesImage)
-	must(t, err)
-	must(t, w.Click(panel+"path"))
-	must(t, w.Press("mod-a"))
-	w.Type(path)
-	must(t, w.Click(panel+"file"))
-	checkImage("Local image")
+	// ImageFile is intentionally unsupported on js/wasm (returns ui.ErrUnsupported).
+	if runtime.GOOS != "js" {
+		path, err := filepath.Abs(galleryTilesImage)
+		must(t, err)
+		must(t, w.Click(panel+"path"))
+		must(t, w.Press("mod-a"))
+		w.Type(path)
+		must(t, w.Click(panel+"file"))
+		checkImage("Local image")
+	}
 
 	must(t, w.Click(panel+"fail"))
 	w.Settle()

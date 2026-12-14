@@ -515,10 +515,9 @@ func (h *Headless) do(fn func()) {
 	}
 }
 
-const headlessTimeout = 10 * time.Second
-
-// Settle waits up to 10s for updates, frames, Handle.Go and Cx.Task work,
-// image sources and clipboard images. A timeout is recorded in Errors.
+// Settle waits up to headlessTimeout (10s in default builds) for updates,
+// frames, Handle.Go and Cx.Task work, image sources and clipboard images.
+// A timeout is recorded in Errors.
 func (h *Headless) Settle() {
 	// Do not block in do: continuously posted work or new frames can
 	// prevent the pump from reaching its idle notification altogether.
@@ -532,7 +531,7 @@ func (h *Headless) Settle() {
 			return
 		case <-timeout.C:
 			h.mu.Lock()
-			h.errs = append(h.errs, errors.New("ui: Settle: frames or background work still pending after 10s"))
+			h.errs = append(h.errs, fmt.Errorf("ui: Settle: frames or background work still pending after %v", headlessTimeout))
 			h.mu.Unlock()
 			return
 		case settled := <-done:

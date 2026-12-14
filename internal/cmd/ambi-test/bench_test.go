@@ -1274,6 +1274,9 @@ func TestEffectiveAllocRounds(t *testing.T) {
 }
 
 func TestRunBenchNonJudgingHostAndAllocOnlyFastPath(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("shell mock benchstat requires unix")
+	}
 	tmp := t.TempDir()
 	repo := filepath.Join(tmp, "repo")
 	if err := os.MkdirAll(filepath.Join(repo, "pkg"), 0o755); err != nil {

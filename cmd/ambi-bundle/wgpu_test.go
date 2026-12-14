@@ -36,7 +36,7 @@ func TestPinsMatchFetchWrappersAndLoaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pin := regexp.MustCompile(`(?m)^const pinnedVersion uint32 = (0x[0-9a-f]+)$`).FindSubmatch(loader)
+	pin := regexp.MustCompile(`(?m)^const pinnedVersion uint32 = (0x[0-9a-f]+)\r?$`).FindSubmatch(loader)
 	if len(pin) != 2 {
 		t.Fatal("wgpu-native loader version pin not found")
 	}
@@ -67,7 +67,7 @@ func TestBundleRejectsWrongWGPU(t *testing.T) {
 		Out:              filepath.Join(dir, "dist"),
 	}
 	_, err := run(s, ".", "")
-	for _, want := range []string{pkg.Version, lib, pkg.PrimarySHA256, fmt.Sprintf("%x", sha256.Sum256(data)), "cmd/ambi-dependencies install -target linux-amd64 -components wgpu"} {
+	for _, want := range []string{pkg.Version, fmt.Sprintf("%q", lib), pkg.PrimarySHA256, fmt.Sprintf("%x", sha256.Sum256(data)), "cmd/ambi-dependencies install -target linux-amd64 -components wgpu"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("run returned %v, want error containing %q", err, want)
 		}

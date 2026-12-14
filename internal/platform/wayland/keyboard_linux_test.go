@@ -200,6 +200,7 @@ func TestBufferedKeyboardEventsCancelPostedRepeat(t *testing.T) {
 			defer s.stopRepeat()
 			p.client = &client{
 				dispatchPending: func(uintptr) int32 { s.keyboardEvent(tc.op, tc.args); return 1 },
+				flush:           func(uintptr) int32 { return 0 },
 				prepareRead:     func(uintptr) int32 { return -1 },
 			}
 			epoch := s.repeatEpoch

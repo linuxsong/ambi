@@ -97,8 +97,9 @@ func run() int {
 		}
 	})
 
-	// Warm CPU accounting before timing measurements.
+	// Warm CPU accounting and OS sleep lookup before timing/allocation measurements.
 	_, _, _ = readProcessCPU()
+	osSleep(time.Millisecond)
 
 	var (
 		errMu          sync.Mutex
@@ -171,7 +172,7 @@ func queryState(app *ui.App, timeout time.Duration) (uibridge.IdleProbeAppState,
 	return uibridge.IdleProbeQueryAppState(ctx, app)
 }
 
-func waitSettled(app *ui.App, timeout time.Duration, quiet time.Duration) (uibridge.IdleProbeAppState, bool, string, bool) {
+func waitSettled(app *ui.App, timeout time.Duration, quiet time.Duration, requireZeroCounters bool) (uibridge.IdleProbeAppState, bool, string, bool) {
 	deadline := time.Now().Add(timeout)
 	var last uibridge.IdleProbeAppState
 	for time.Now().Before(deadline) {
@@ -185,15 +186,29 @@ func waitSettled(app *ui.App, timeout time.Duration, quiet time.Duration) (uibri
 		}
 		if st.Settled && st.VisibleUnoccluded && !st.AnyHidden {
 			before, _ := uibridge.IdleProbeSnapshotNow()
-			time.Sleep(quiet)
-			after, _ := uibridge.IdleProbeSnapshotNow()
-			d := uibridge.DiffIdleProbeSnapshots(before, after)
-			if d.PlatformFrameCallbacks == 0 && d.FrameRequests == 0 && d.ProduceFrames == 0 &&
-				d.WSIPresents == 0 && d.TimerWakeups == 0 && d.PostWakeups == 0 {
-				return last, true, "", false
+			if requireZeroCounters {
+				osSleep(quiet)
+			} else {
+				time.Sleep(quiet)
 			}
-			if d.ExternalEvents > 0 {
-				continue
+			after, _ := uibridge.IdleProbeSnapshotNow()
+			if requireZeroCounters {
+				if after.CountersEqual(before) {
+					return last, true, "", false
+				}
+				d := uibridge.DiffIdleProbeSnapshots(before, after)
+				if d.ExternalEvents > 0 {
+					continue
+				}
+			} else {
+				d := uibridge.DiffIdleProbeSnapshots(before, after)
+				if d.PlatformFrameCallbacks == 0 && d.FrameRequests == 0 && d.ProduceFrames == 0 &&
+					d.WSIPresents == 0 && d.TimerWakeups == 0 && d.PostWakeups == 0 {
+					return last, true, "", false
+				}
+				if d.ExternalEvents > 0 {
+					continue
+				}
 			}
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -252,7 +267,7 @@ func measure(
 		return report{Attention: true, Stage: "first_present", Error: "first present timed out"}
 	}
 
-	st, ok, msg, attn := waitSettled(app, settleTimeout, 80*time.Millisecond)
+	st, ok, msg, attn := waitSettled(app, settleTimeout, 80*time.Millisecond, false)
 	if !ok {
 		quit()
 		return report{Attention: attn, Stage: "initial_settle", Error: msg, FinalState: st}
@@ -301,7 +316,7 @@ func measure(
 		ncPaints int64
 	)
 	if nocommitDur > 0 {
-		if stNC, okNC, msgNC, attnNC := waitSettled(app, settleTimeout, 60*time.Millisecond); !okNC {
+		if stNC, okNC, msgNC, attnNC := waitSettled(app, settleTimeout, 60*time.Millisecond, false); !okNC {
 			quit()
 			return report{Attention: attnNC, Stage: "nocommit_settle", Error: msgNC, FinalState: stNC, SingleDelta: singleDelta}
 		}
@@ -378,7 +393,7 @@ func measure(
 	}
 
 	// Stage 3: 10-tick renewal chain + tick 6 Canvas Value mutation -> immediate same-frame paint.
-	if st3, ok3, msg3, attn3 := waitSettled(app, settleTimeout, 60*time.Millisecond); !ok3 {
+	if st3, ok3, msg3, attn3 := waitSettled(app, settleTimeout, 60*time.Millisecond, false); !ok3 {
 		quit()
 		return report{Attention: attn3, Stage: "chain_settle", Error: msg3, FinalState: st3, SingleDelta: singleDelta}
 	}
@@ -428,7 +443,7 @@ func measure(
 		return report{Stage: "chain", Error: nonMonotonicErr, ChainTicks: chainTicks}
 	}
 
-	stChain, okChain, msgChain, attnChain := waitSettled(app, settleTimeout, 80*time.Millisecond)
+	stChain, okChain, msgChain, attnChain := waitSettled(app, settleTimeout, 100*time.Millisecond, true)
 	if !okChain {
 		quit()
 		return report{Attention: attnChain, Stage: "post_chain_settle", Error: msgChain, FinalState: stChain}
@@ -441,7 +456,7 @@ func measure(
 	// Stage 4: post-stop quiet idle verification.
 	beforeIdle, _ := uibridge.IdleProbeSnapshotNow()
 	paintsIdle0 := canvasPaints.Load()
-	time.Sleep(idleDur)
+	osSleep(idleDur)
 	afterIdle, _ := uibridge.IdleProbeSnapshotNow()
 	idleDelta := uibridge.DiffIdleProbeSnapshots(beforeIdle, afterIdle)
 	idlePaintsDelta := canvasPaints.Load() - paintsIdle0

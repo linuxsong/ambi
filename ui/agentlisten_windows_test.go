@@ -85,13 +85,26 @@ func TestWindowsAgentDirectoryDACL(t *testing.T) {
 	}
 }
 
+// shortWindowsTempDir creates a short temporary directory so AF_UNIX socket
+// paths stay well below Windows' 107-byte sun_path limit even when runner
+// temp directories and long subtest names are present.
+func shortWindowsTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "ag")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestWindowsAgentSocketFiles(t *testing.T) {
 	t.Run("reject Users grant", func(t *testing.T) {
 		user, err := windows.GetCurrentProcessToken().GetTokenUser()
 		if err != nil {
 			t.Fatal(err)
 		}
-		dir := filepath.Join(t.TempDir(), "open")
+		dir := filepath.Join(shortWindowsTempDir(t), "o")
 		agentProbeMakeDirectory(t, dir, fmt.Sprintf("D:P(A;OICI;FA;;;%s)(A;OICI;FA;;;SY)(A;OICI;FA;;;BU)", user.User.Sid))
 		path := filepath.Join(dir, "a.sock")
 		app := new(App)
@@ -106,7 +119,7 @@ func TestWindowsAgentSocketFiles(t *testing.T) {
 		}
 	})
 	t.Run("replace stale socket", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "a.sock")
+		path := filepath.Join(shortWindowsTempDir(t), "a.sock")
 		stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 		if err != nil {
 			t.Fatal(err)

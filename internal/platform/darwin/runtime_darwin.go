@@ -377,10 +377,13 @@ func sendBool(id objc.ID, name string, args ...any) bool {
 
 func class(name string) objc.ID { return objc.ID(objc.GetClass(name)) }
 
-// withPool runs fn inside a fresh autorelease pool. The goroutine must stay
-// on one thread for the pool's lifetime; callers run on the locked main
-// thread.
+// withPool runs fn inside a fresh autorelease pool. Locking the goroutine to
+// its OS thread guarantees that NSAutoreleasePool new and drain execute on the
+// same thread even when called from non-main goroutines (LockOSThread nests
+// safely on the already-locked main thread).
 func withPool(fn func()) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	pool := send(class("NSAutoreleasePool"), "new")
 	defer send(pool, "drain")
 	fn()

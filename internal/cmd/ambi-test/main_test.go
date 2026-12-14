@@ -2593,7 +2593,14 @@ func TestCheckShSerialModeErrexitPropagation(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("bash", filepath.Join(repoRoot, "scripts", "check.sh"))
-	cmd.Env = append(os.Environ(),
+	env := make([]string, 0, len(os.Environ())+3)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "AMBI_CHECK_SKIP_MATRIX=") || strings.HasPrefix(kv, "AMBI_CHECK_ONLY_MATRIX=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env,
 		"PATH="+mockBin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"AMBI_CHECK_DRYRUN=1",
 		"AMBI_CHECK_JOBS=1",

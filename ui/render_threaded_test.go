@@ -4161,17 +4161,13 @@ func TestThreadedRenderInitialConfigurePositiveAndNegativeControls(t *testing.T)
 				app.Post(func() {
 					exec := app.executor.(*threadedRenderExecutor)
 					exec.mu.Lock()
-					exec.afterReceiptPush = func() {
-						exec.mu.Lock()
-						for _, r := range exec.receipts {
-							if r.surfaceReady && !sawReady.Swap(true) {
-								cfgAtReady.Store(dev.cfgCount.Load())
-								slot := exec.slots[win.rt]
-								surfReady.Store(slot != nil && slot.surface != nil && !slot.configured)
-								close(readyCh)
-							}
+					exec.afterReceiptPushLocked = func(r renderReceipt) {
+						if r.surfaceReady && !sawReady.Swap(true) {
+							cfgAtReady.Store(dev.cfgCount.Load())
+							slot := exec.slots[win.rt]
+							surfReady.Store(slot != nil && slot.surface != nil && !slot.configured)
+							close(readyCh)
 						}
-						exec.mu.Unlock()
 					}
 					exec.mu.Unlock()
 
@@ -4264,17 +4260,13 @@ func TestThreadedRenderInitialConfigurePositiveAndNegativeControls(t *testing.T)
 							app.Post(func() {
 								exec := app.executor.(*threadedRenderExecutor)
 								exec.mu.Lock()
-								exec.afterReceiptPush = func() {
-									exec.mu.Lock()
-									for _, r := range exec.receipts {
-										if r.surfaceReady && !sawReady.Swap(true) {
-											cfgAtReady.Store(dev.cfgCount.Load())
-											slot := exec.slots[win.rt]
-											surfReady.Store(slot != nil && slot.surface != nil && !slot.configured)
-											close(readyCh)
-										}
+								exec.afterReceiptPushLocked = func(r renderReceipt) {
+									if r.surfaceReady && !sawReady.Swap(true) {
+										cfgAtReady.Store(dev.cfgCount.Load())
+										slot := exec.slots[win.rt]
+										surfReady.Store(slot != nil && slot.surface != nil && !slot.configured)
+										close(readyCh)
 									}
-									exec.mu.Unlock()
 								}
 								exec.mu.Unlock()
 								(*platformHandler)(win.rt).VisibilityChanged(false)

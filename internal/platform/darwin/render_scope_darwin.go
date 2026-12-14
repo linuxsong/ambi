@@ -3,6 +3,7 @@
 package darwin
 
 import (
+	"runtime"
 	"sync"
 
 	"github.com/ebitengine/purego"
@@ -40,6 +41,8 @@ func WithAutoreleasePool(fn func()) {
 		fn()
 		return
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	pool := objcPoolPush()
 	defer objcPoolPop(pool)
 	fn()

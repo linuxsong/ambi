@@ -26,7 +26,9 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 		(
 			# Keep offline unit tests hermetic and Go test cache reusable across
 			# changing host/sandbox proxy ports and ephemeral CA cert paths (D2096).
-			unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy SSL_CERT_FILE SSL_CERT_DIR
+			# Also strip check.sh matrix mode switches so unit tests invoking check.sh
+			# do not inherit CI split flags.
+			unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy SSL_CERT_FILE SSL_CERT_DIR AMBI_CHECK_SKIP_MATRIX AMBI_CHECK_ONLY_MATRIX
 			scripts/test.sh gotest "$@"
 		)
 	}

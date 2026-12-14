@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"strings"
@@ -145,13 +146,17 @@ func TestToolbarInWindow(t *testing.T) {
 			o.Tree.Find("root/tb/overflow/menu/export") != nil &&
 			o.Tree.Find("root/tb/overflow/menu/mode/grid") != nil
 	})
-	time.Sleep(180 * time.Millisecond)
-	obs = a.observe(t)
-	menuNode := obs.Tree.Find("root/tb/overflow/menu")
-	imgMenuLTR := a.decodeScreenshot(t, "toolbar-overflow-menu-ltr")
-	if diffs, total := countRectDiffs(imgMenuLTR, imgNarrowLTR, obs.Tree, menuNode.Bounds, 8); total == 0 || diffs*5 < total {
-		t.Fatalf("overflow menu interior pixel diff too small: %d/%d", diffs, total)
-	}
+	obs, _ = a.waitScreenshot(t, "toolbar-overflow-menu-ltr", 3*time.Second, func(o agent.ObserveResult, img image.Image) (bool, string) {
+		menuNode := o.Tree.Find("root/tb/overflow/menu")
+		if menuNode == nil {
+			return false, "overflow menu missing from tree"
+		}
+		diffs, total := countRectDiffs(img, imgNarrowLTR, o.Tree, menuNode.Bounds, 8)
+		if total == 0 || diffs*5 < total {
+			return false, fmt.Sprintf("overflow menu interior pixel diff too small: %d/%d", diffs, total)
+		}
+		return true, ""
+	})
 
 	if _, err := a.c.Act(agent.ActParams{Rev: obs.Rev, Target: "root/tb/overflow/menu/export", Op: agent.OpActivate}); err != nil {
 		t.Fatalf("activate hidden Export item: %v", err)

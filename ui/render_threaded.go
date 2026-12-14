@@ -210,9 +210,9 @@ type threadedRenderExecutor struct {
 	uiDrainScheduled       bool
 
 	// Optional hooks for tests; nil in normal operation.
-	onRenderThreadStart func()
-	afterReceiptPush    func()
-	nowFn               func() time.Time
+	onRenderThreadStart    func()
+	afterReceiptPushLocked func(renderReceipt)
+	nowFn                  func() time.Time
 }
 
 const renderThreadEnv = "AMBI_RENDER_THREAD"
@@ -338,6 +338,9 @@ func (e *threadedRenderExecutor) setSlotPermittedLocked(slot *renderWindowSlot, 
 
 func (e *threadedRenderExecutor) pushReceiptLocked(r renderReceipt) (needWake bool) {
 	e.receipts = append(e.receipts, r)
+	if e.afterReceiptPushLocked != nil {
+		e.afterReceiptPushLocked(r)
+	}
 	if !e.uiDrainScheduled && !e.stopping && e.app != nil {
 		e.uiDrainScheduled = true
 		needWake = true
@@ -351,9 +354,6 @@ func (e *threadedRenderExecutor) notifyUI(needWake bool) {
 	}
 	if needWake && e.app != nil {
 		e.app.post(e.postDrain)
-	}
-	if e.afterReceiptPush != nil {
-		e.afterReceiptPush()
 	}
 }
 

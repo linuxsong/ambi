@@ -59,6 +59,7 @@ jobs:
       - name: Metal, AppKit windows and e2e
         env:
           AMBI_E2E_SHOTS: ${{ runner.temp }}/shots
+          AMBI_E2E_IDLE_ALLOC_STACKS: '1'
         run: |
           set -o pipefail
           scripts/mac-gui-check.sh 2>&1 | tee mac.log

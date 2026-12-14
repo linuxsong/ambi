@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -297,6 +298,28 @@ func (a *app) decodeScreenshot(t *testing.T, name string) image.Image {
 		t.Fatalf("decode %s: %v", name, err)
 	}
 	return img
+}
+
+// waitScreenshot polls screenshots until check(obs, img) succeeds or timeout expires.
+// Agent Wait(Idle) intentionally does not block on running animations (such as Enter/Exit
+// Fade), so on slow software renderers (lavapipe) a fixed sleep can capture a mid-fade frame.
+func (a *app) waitScreenshot(t *testing.T, name string, timeout time.Duration, check func(agent.ObserveResult, image.Image) (bool, string)) (agent.ObserveResult, image.Image) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var lastMsg string
+	for {
+		obs := a.observe(t)
+		img := a.decodeScreenshot(t, name)
+		ok, msg := check(obs, img)
+		if ok {
+			return obs, img
+		}
+		lastMsg = msg
+		if time.Now().After(deadline) {
+			t.Fatalf("%s", lastMsg)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func rectInImage(img image.Image, root *agent.Node, b [4]float32) image.Rectangle {
@@ -687,7 +710,6 @@ func TestGalleryDisclosureRTLInWindow(t *testing.T) {
 		if _, err := a.c.Act(agent.ActParams{Rev: obs.Rev, Target: "gallery/page/controls/details/content/note", Op: agent.OpScrollTo}); err != nil {
 			t.Fatalf("%s scroll note: %v", suffix, err)
 		}
-		time.Sleep(250 * time.Millisecond)
 		obs = a.waitObs(t, func(o agent.ObserveResult) bool {
 			page := o.Tree.Find("gallery/page")
 			tNode := o.Tree.Find("gallery/page/controls/details/title")
@@ -705,25 +727,39 @@ func TestGalleryDisclosureRTLInWindow(t *testing.T) {
 			t.Fatalf("%s expanded note %v overflows page %v", suffix, noteExp.Bounds, pageExp.Bounds)
 		}
 
-		imgExpanded := a.decodeScreenshot(t, "disclosure-expanded-"+suffix)
-		titleExpBG := sampleRowEmptyBG(imgExpanded, obs.Tree, titleExp.Bounds, rtl)
-		expIconGrid, expIconHits := extractSubBoxInkGrid(imgExpanded, obs.Tree, iconRect(titleExp.Bounds, rtl), titleExpBG)
-		if expIconHits < 10 {
-			t.Fatalf("%s expanded icon hits=%d", suffix, expIconHits)
-		}
-		if diff := bestE2EInkShiftDiff(collapsedIcon[rtl], expIconGrid); diff < 0.25 {
-			t.Fatalf("%s expanded icon did not switch from chevron-forward to chevron-down (diff=%.3f)", suffix, diff)
-		}
-		expandedIcon[rtl] = expIconGrid
-
-		noteBG := sampleRowEmptyBG(imgExpanded, obs.Tree, noteExp.Bounds, !rtl)
 		stripRect := func(tBounds [4]float32) [4]float32 {
 			return [4]float32{tBounds[0], tBounds[1] + tBounds[3] + 5, tBounds[2], 10}
 		}
-		_, expStripHits := extractSubBoxInkGrid(imgExpanded, obs.Tree, stripRect(titleExp.Bounds), noteBG)
-		if expStripHits < 20 {
-			t.Fatalf("%s expanded strip below title had only %d ink pixels, want >= 20", suffix, expStripHits)
-		}
+		var (
+			expIconGrid  e2eInkGrid
+			noteBG       color.RGBA
+			expStripHits int
+		)
+		obs, _ = a.waitScreenshot(t, "disclosure-expanded-"+suffix, 3*time.Second, func(o agent.ObserveResult, img image.Image) (bool, string) {
+			tNode := o.Tree.Find("gallery/page/controls/details/title")
+			nNode := o.Tree.Find("gallery/page/controls/details/content/note")
+			if tNode == nil || nNode == nil {
+				return false, suffix + " missing disclosure nodes while waiting for expanded fade"
+			}
+			tBG := sampleRowEmptyBG(img, o.Tree, tNode.Bounds, rtl)
+			grid, hits := extractSubBoxInkGrid(img, o.Tree, iconRect(tNode.Bounds, rtl), tBG)
+			if hits < 10 {
+				return false, fmt.Sprintf("%s expanded icon hits=%d", suffix, hits)
+			}
+			if diff := bestE2EInkShiftDiff(collapsedIcon[rtl], grid); diff < 0.25 {
+				return false, fmt.Sprintf("%s expanded icon did not switch from chevron-forward to chevron-down (diff=%.3f)", suffix, diff)
+			}
+			nBG := sampleRowEmptyBG(img, o.Tree, nNode.Bounds, !rtl)
+			_, stripHits := extractSubBoxInkGrid(img, o.Tree, stripRect(tNode.Bounds), nBG)
+			if stripHits < 20 {
+				return false, fmt.Sprintf("%s expanded strip below title had only %d ink pixels, want >= 20", suffix, stripHits)
+			}
+			expIconGrid = grid
+			noteBG = nBG
+			expStripHits = stripHits
+			return true, ""
+		})
+		expandedIcon[rtl] = expIconGrid
 
 		// Collapse via Agent OpCollapse and wait for Exit(Fade) ghost to clear.
 		if _, err := a.c.Act(agent.ActParams{Rev: obs.Rev, Target: "gallery/page/controls/details/title", Op: agent.OpCollapse}); err != nil {
@@ -734,23 +770,25 @@ func TestGalleryDisclosureRTLInWindow(t *testing.T) {
 			nNode := o.Tree.Find("gallery/page/controls/details/content/note")
 			return tNode != nil && tNode.Expanded != nil && !*tNode.Expanded && nNode == nil
 		})
-		time.Sleep(250 * time.Millisecond)
-		obs = a.observe(t)
-
-		imgRecollapsed := a.decodeScreenshot(t, "disclosure-recollapsed-"+suffix)
-		titleAfter := obs.Tree.Find("gallery/page/controls/details/title")
-		titleAfterBG := sampleRowEmptyBG(imgRecollapsed, obs.Tree, titleAfter.Bounds, rtl)
-		afterIconGrid, afterIconHits := extractSubBoxInkGrid(imgRecollapsed, obs.Tree, iconRect(titleAfter.Bounds, rtl), titleAfterBG)
-		if afterIconHits < 10 {
-			t.Fatalf("%s recollapsed icon hits=%d", suffix, afterIconHits)
-		}
-		if diff := bestE2EInkShiftDiff(collapsedIcon[rtl], afterIconGrid); diff > 0.15 {
-			t.Fatalf("%s recollapsed icon did not match collapsed chevron (diff=%.3f)", suffix, diff)
-		}
-		_, afterStripHits := extractSubBoxInkGrid(imgRecollapsed, obs.Tree, stripRect(titleAfter.Bounds), noteBG)
-		if afterStripHits > expStripHits/5 {
-			t.Fatalf("%s collapsed strip below title retained ink: before=%d after=%d", suffix, expStripHits, afterStripHits)
-		}
+		obs, _ = a.waitScreenshot(t, "disclosure-recollapsed-"+suffix, 3*time.Second, func(o agent.ObserveResult, img image.Image) (bool, string) {
+			tAfter := o.Tree.Find("gallery/page/controls/details/title")
+			if tAfter == nil {
+				return false, suffix + " missing disclosure title after collapse"
+			}
+			tAfterBG := sampleRowEmptyBG(img, o.Tree, tAfter.Bounds, rtl)
+			afterGrid, afterHits := extractSubBoxInkGrid(img, o.Tree, iconRect(tAfter.Bounds, rtl), tAfterBG)
+			if afterHits < 10 {
+				return false, fmt.Sprintf("%s recollapsed icon hits=%d", suffix, afterHits)
+			}
+			if diff := bestE2EInkShiftDiff(collapsedIcon[rtl], afterGrid); diff > 0.15 {
+				return false, fmt.Sprintf("%s recollapsed icon did not match collapsed chevron (diff=%.3f)", suffix, diff)
+			}
+			_, afterStripHits := extractSubBoxInkGrid(img, o.Tree, stripRect(tAfter.Bounds), noteBG)
+			if afterStripHits > expStripHits/5 {
+				return false, fmt.Sprintf("%s collapsed strip below title retained ink: before=%d after=%d", suffix, expStripHits, afterStripHits)
+			}
+			return true, ""
+		})
 	}
 
 	checkDisclosure(false)
@@ -836,8 +874,6 @@ func TestGalleryPopoverRTLInWindow(t *testing.T) {
 			chk := o.Tree.Find("gallery/page/controls/filter/enabled")
 			return pop != nil && chk != nil && o.Focus == "gallery/page/controls/filter/enabled"
 		})
-		time.Sleep(250 * time.Millisecond)
-		obs = a.observe(t)
 
 		pop := obs.Tree.Find("gallery/page/controls/filter")
 		trig := obs.Tree.Find("gallery/page/controls/pop-trigger")
@@ -865,23 +901,29 @@ func TestGalleryPopoverRTLInWindow(t *testing.T) {
 			t.Fatalf("RTL popover right edge %v != trigger right edge %v", pop.Bounds[0]+pop.Bounds[2], trig.Bounds[0]+trig.Bounds[2])
 		}
 
-		imgOpen := a.decodeScreenshot(t, "popover-open-"+suffix)
 		popInterior := [4]float32{pop.Bounds[0] + 2, pop.Bounds[1] + 2, pop.Bounds[2] - 4, pop.Bounds[3] - 4}
-		if diffs, total := countRectPixelDiffs(imgOpen, imgClosed, obs.Tree, popInterior, 8); total == 0 || diffs*5 < total {
-			t.Fatalf("%s popover interior rendered diff too small: %d/%d", suffix, diffs, total)
-		}
 		// Shadow band directly below popover card (within Gap(6) or open space below).
 		shadowBand := [4]float32{pop.Bounds[0] + 12, pop.Bounds[1] + pop.Bounds[3] + 1, pop.Bounds[2] - 24, 4}
-		if sDiffs, _ := countRectPixelDiffs(imgOpen, imgClosed, obs.Tree, shadowBand, 3); sDiffs < 10 {
-			t.Fatalf("%s popover shadow band below card barely changed: %d", suffix, sDiffs)
-		}
-		left, right := countHorizontalInk(imgOpen, obs.Tree, chk.Bounds)
-		if !rtl && (left == 0 || left <= right*2) {
-			t.Fatalf("LTR popover checkbox ink left=%d right=%d, want left > right*2", left, right)
-		}
-		if rtl && (right == 0 || right <= left*2) {
-			t.Fatalf("RTL popover checkbox ink left=%d right=%d, want right > left*2", left, right)
-		}
+		obs, _ = a.waitScreenshot(t, "popover-open-"+suffix, 3*time.Second, func(o agent.ObserveResult, img image.Image) (bool, string) {
+			if diffs, total := countRectPixelDiffs(img, imgClosed, o.Tree, popInterior, 8); total == 0 || diffs*5 < total {
+				return false, fmt.Sprintf("%s popover interior rendered diff too small: %d/%d", suffix, diffs, total)
+			}
+			if sDiffs, _ := countRectPixelDiffs(img, imgClosed, o.Tree, shadowBand, 3); sDiffs < 10 {
+				return false, fmt.Sprintf("%s popover shadow band below card barely changed: %d", suffix, sDiffs)
+			}
+			cNode := o.Tree.Find("gallery/page/controls/filter/enabled")
+			if cNode == nil {
+				return false, suffix + " missing popover checkbox while waiting for open fade"
+			}
+			left, right := countHorizontalInk(img, o.Tree, cNode.Bounds)
+			if !rtl && (left == 0 || left <= right*2) {
+				return false, fmt.Sprintf("LTR popover checkbox ink left=%d right=%d, want left > right*2", left, right)
+			}
+			if rtl && (right == 0 || right <= left*2) {
+				return false, fmt.Sprintf("RTL popover checkbox ink left=%d right=%d, want right > left*2", left, right)
+			}
+			return true, ""
+		})
 
 		// Interact inside popover: toggle checkbox and type keyword.
 		if _, err := a.c.Act(agent.ActParams{Rev: obs.Rev, Target: "gallery/page/controls/filter/enabled", Op: agent.OpToggle}); err != nil {
@@ -928,13 +970,12 @@ func TestGalleryPopoverRTLInWindow(t *testing.T) {
 		obs = a.waitObs(t, func(o agent.ObserveResult) bool {
 			return o.Tree.Find("gallery/page/controls/filter") == nil
 		})
-		time.Sleep(250 * time.Millisecond)
-		obs = a.observe(t)
-
-		imgReclosed := a.decodeScreenshot(t, "popover-reclosed-"+suffix)
-		if diffs, total := countRectPixelDiffs(imgReclosed, imgClosed, obs.Tree, popInterior, 8); total == 0 || diffs > total/40 {
-			t.Fatalf("%s reclosed popover region retained pixels vs closed: %d/%d", suffix, diffs, total)
-		}
+		obs, _ = a.waitScreenshot(t, "popover-reclosed-"+suffix, 3*time.Second, func(o agent.ObserveResult, img image.Image) (bool, string) {
+			if diffs, total := countRectPixelDiffs(img, imgClosed, o.Tree, popInterior, 8); total == 0 || diffs > total/40 {
+				return false, fmt.Sprintf("%s reclosed popover region retained pixels vs closed: %d/%d", suffix, diffs, total)
+			}
+			return true, ""
+		})
 	}
 
 	checkPopover(false)

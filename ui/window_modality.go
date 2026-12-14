@@ -213,20 +213,23 @@ func (w *windowRuntime) isSelfOrDescendantOf(anc *windowRuntime) bool {
 	return w != nil && anc != nil && (w == anc || w.isDescendantOf(anc))
 }
 
-func (w *windowRuntime) isHiddenOrHasHiddenAncestor() bool {
+func (w *windowRuntime) selfOrModalAncestorHidden() bool {
 	for cur, steps := w, 0; cur != nil && steps < 1024; cur, steps = cur.parent, steps+1 {
 		if cur.hidden {
 			return true
+		}
+		if cur.modality != WindowModalityWindow {
+			return false
 		}
 	}
 	return false
 }
 
-func (w *windowRuntime) hasHiddenAncestor() bool {
-	if w == nil || w.parent == nil {
+func (w *windowRuntime) hasHiddenModalAncestor() bool {
+	if w == nil {
 		return false
 	}
-	return w.parent.isHiddenOrHasHiddenAncestor()
+	return w.parent.selfOrModalAncestorHidden()
 }
 
 // isClosingOrClosed reports whether w has closed or has already committed to
@@ -239,7 +242,7 @@ func (w *windowRuntime) isClosingOrClosed() bool {
 // window (and not already committed to closing).
 func (w *windowRuntime) isActiveModal() bool {
 	return !w.isClosingOrClosed() && !w.hidden && w.modality != WindowModalityNone &&
-		!(w.modality == WindowModalityWindow && w.hasHiddenAncestor())
+		!(w.modality == WindowModalityWindow && w.hasHiddenModalAncestor())
 }
 
 // canMaximize reports whether w is permitted to enter WindowStateMaximized.
@@ -278,8 +281,8 @@ func (w *windowRuntime) directModalBlocker() *windowRuntime {
 		if cand == w || cand.isClosingOrClosed() {
 			continue
 		}
-		isWindowModal := !cand.hidden && cand.modality == WindowModalityWindow && !cand.hasHiddenAncestor()
-		isFilePanel := !cand.hidden && cand.modalFilePanels > 0 && !cand.hasHiddenAncestor()
+		isWindowModal := !cand.hidden && cand.modality == WindowModalityWindow && !cand.hasHiddenModalAncestor()
+		isFilePanel := !cand.hidden && cand.modalFilePanels > 0 && !(cand.modality == WindowModalityWindow && cand.hasHiddenModalAncestor())
 		if !isWindowModal && !isFilePanel {
 			continue
 		}
@@ -377,7 +380,7 @@ func (a *App) syncModalState() {
 			if w.isClosingOrClosed() {
 				continue
 			}
-			if !w.hidden && w.modality != WindowModalityNone && !(w.modality == WindowModalityWindow && w.hasHiddenAncestor()) {
+			if !w.hidden && w.modality != WindowModalityNone && !(w.modality == WindowModalityWindow && w.hasHiddenModalAncestor()) {
 				modalCount++
 			}
 			if w.modalFilePanels > 0 {
@@ -835,6 +838,9 @@ func (w *windowRuntime) restoreChildrenHiddenByParent() bool {
 			if !c.hidden && c.restoreChildrenHiddenByParent() {
 				restored = true
 			}
+			continue
+		}
+		if c.modality == WindowModalityWindow && c.hasHiddenModalAncestor() {
 			continue
 		}
 		c.hiddenByParent = false

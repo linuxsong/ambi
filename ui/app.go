@@ -462,7 +462,7 @@ func (a *App) OpenWindow(opts WindowOptions, root View) *Window {
 		a.reportError(fmt.Errorf("ui: open window: %w", err))
 		return a.newClosedWindow(opts)
 	}
-	deferModalForHiddenParent := opts.Modal == WindowModalityWindow && !opts.Hidden && parentRT != nil && parentRT.isHiddenOrHasHiddenAncestor()
+	deferModalForHiddenParent := opts.Modal == WindowModalityWindow && !opts.Hidden && parentRT != nil && parentRT.selfOrModalAncestorHidden()
 	effectiveOpts := opts
 	if deferModalForHiddenParent {
 		effectiveOpts.Hidden = true

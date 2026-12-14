@@ -1773,7 +1773,7 @@ func (w *Window) Activate() {
 			return
 		}
 	}
-	if rt.modality == WindowModalityWindow && rt.hasHiddenAncestor() {
+	if rt.modality == WindowModalityWindow && rt.hasHiddenModalAncestor() {
 		if rt.hidden {
 			rt.hiddenByParent = true
 		}

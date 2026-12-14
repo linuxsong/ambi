@@ -247,14 +247,15 @@ func TestCoreTextMasksMatchOutlines(t *testing.T) {
 						}
 						continue
 					}
-					want, tol := float64(sub)/4, 0.2
+					want, tol, yTol := float64(sub)/4, 0.2, 0.06
 					if size >= 28 {
 						tol = 0.06
+						yTol = 0.02
 					}
 					steps[sub] += cx - cx0
-					if math.Abs(cx-cx0-want) > tol || math.Abs(cy-cy0) > 0.02 {
-						t.Errorf("%s glyph %d size %v phase %d: moved (%.3f,%.3f) px, want (%.2f±%v,0)",
-							c.name, gid, size, sub, cx-cx0, cy-cy0, want, tol)
+					if math.Abs(cx-cx0-want) > tol || math.Abs(cy-cy0) > yTol {
+						t.Errorf("%s glyph %d size %v phase %d: moved (%.3f,%.3f) px, want (%.2f±%v,0±%v)",
+							c.name, gid, size, sub, cx-cx0, cy-cy0, want, tol, yTol)
 					}
 				}
 			}

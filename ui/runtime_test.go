@@ -2057,13 +2057,13 @@ func TestSettleTimeoutDuringContinuousFrames(t *testing.T) {
 		h := NewHeadless(newView(func(cx *Cx) Element {
 			// Keep scheduling past the deadline, with a finite fallback
 			// so a regression fails without hanging the test.
-			if time.Since(start) < 20*time.Second {
+			if time.Since(start) < 2*headlessTimeout {
 				cx.Handle().Update(func(*Cx) { time.Sleep(time.Second) })
 			}
 			return Div()
 		}), HeadlessOptions{})
 		defer h.Close()
-		if elapsed, errs := time.Since(start), h.Errors(); elapsed != 10*time.Second || len(errs) != 1 || !strings.Contains(errs[0].Error(), "Settle") {
+		if elapsed, errs := time.Since(start), h.Errors(); elapsed != headlessTimeout || len(errs) != 1 || !strings.Contains(errs[0].Error(), "Settle") {
 			t.Fatalf("startup took %v, errors = %v", elapsed, errs)
 		}
 	})
@@ -2083,20 +2083,21 @@ func TestManualClockAdvanceMonotonicAndBounded(t *testing.T) {
 		if errs := h.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Error(), "negative duration") {
 			t.Fatalf("negative advance errors = %v", errs)
 		}
+		wantCalls := int(headlessTimeout / time.Second)
 		var calls int
 		h.Run(func(a *App) {
 			var again func()
 			again = func() {
 				calls++
 				time.Sleep(time.Second)
-				if calls < 20 {
+				if calls < 2*wantCalls {
 					a.after(0, again)
 				}
 			}
 			a.after(0, again)
 		})
 		h.Advance(0)
-		if errs := h.Errors(); calls != 10 || len(errs) != 2 || !strings.Contains(errs[1].Error(), "Advance") {
+		if errs := h.Errors(); calls != wantCalls || len(errs) != 2 || !strings.Contains(errs[1].Error(), "Advance") {
 			t.Fatalf("zero-delay callbacks = %d, errors = %v", calls, errs)
 		}
 	})

@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"math"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -375,6 +376,9 @@ func TestOutputDiffImageDataConcurrentNoRaceAndSubInvariant(t *testing.T) {
 				}
 				_ = outputDiff(Image(img1), Image(img2))
 				_ = sameOutput(Image(img1), Image(img2))
+				// Yield so single-threaded cooperative runtimes (js/wasm) can
+				// run the mutator goroutine that closes stop.
+				runtime.Gosched()
 			}
 		}
 	}()

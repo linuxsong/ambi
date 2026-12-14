@@ -2048,7 +2048,7 @@ func TestRunnerMultiHostGUIParallelNarrowAndSharedLock(t *testing.T) {
 	if len(calls1) != 1 || !slices.Equal(calls1[0], []string{"scripts/linux/container-test.sh", "x11"}) {
 		t.Fatalf("narrowed linux argv = %v, want [scripts/linux/container-test.sh x11]", calls1)
 	}
-	if wantEnv := []string{"DOCKER_HOST=unix://" + filepath.Join(colimaDir, "docker.sock")}; !slices.Equal(env1[0], wantEnv) {
+	if wantEnv := []string{"DOCKER_HOST=unix://" + filepath.ToSlash(filepath.Join(colimaDir, "docker.sock"))}; !slices.Equal(env1[0], wantEnv) {
 		t.Fatalf("linux container env = %q, want %q", env1[0], wantEnv)
 	}
 

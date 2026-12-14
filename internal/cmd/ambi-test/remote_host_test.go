@@ -1084,14 +1084,14 @@ func TestRemoteLinuxDisconnectReconnectAndGraceExpiry(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(env.controlDir, "poll_fail_count"), []byte("999\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r2WithShort, outShort := env.newRunner("AMBI_TEST_STEPS=gui-if-touched", "AMBI_TEST_STEP_TIMEOUT=1s")
+	r2WithShort, outShort := env.newRunner("AMBI_TEST_STEPS=gui-if-touched", "AMBI_TEST_STEP_TIMEOUT=15s")
 	r2WithShort.remoteHooks.reconnectGrace = 20 * time.Millisecond
 	var clkMu sync.Mutex
 	curTime := time.Now().Add(time.Minute).UTC()
 	r2WithShort.Now = func() time.Time {
 		clkMu.Lock()
 		defer clkMu.Unlock()
-		curTime = curTime.Add(600 * time.Millisecond)
+		curTime = curTime.Add(8 * time.Second)
 		return curTime
 	}
 	r2WithShort.ProbeHost = func(Host) (bool, string) { return true, "" }

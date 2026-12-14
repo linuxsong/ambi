@@ -257,6 +257,7 @@ func TestWaylandWPEWakePipeNoSpuriousPoll(t *testing.T) {
 	// Next iterate executes the posted callback and enters PrepareAndPoll with a short window.
 	// Wake pipe must already be drained so ppoll does not immediately wake spuriously.
 	w := &window{p: p, handler: &webViewTestHandler{}, scale: 1}
+	w.pacing.configured = true
 	w.pacing.callbackDue = time.Now().Add(20 * time.Millisecond)
 	p.windows[1] = w
 	beforeWakeups := p.wpe.Bridge().PpollWakeups

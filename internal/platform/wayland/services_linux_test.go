@@ -91,8 +91,8 @@ func TestPortalSnapshotAndRestart(t *testing.T) {
 	first, old := servePortal(t)
 	posted := make(chan func(), 32)
 	services := linuxdesktop.New("wayland", func(fn func()) { posted <- fn })
-	var got linuxdesktop.PortalSettings
-	services.StartPortal(func(v linuxdesktop.PortalSettings) { got = v })
+	updated := make(chan linuxdesktop.PortalSettings, 32)
+	services.StartPortal(func(v linuxdesktop.PortalSettings) { updated <- v })
 	t.Cleanup(services.Close)
 
 	waitRead := func(f *fakePortal) {
@@ -108,14 +108,21 @@ func TestPortalSnapshotAndRestart(t *testing.T) {
 	}
 	expect := func(want linuxdesktop.PortalSettings) {
 		t.Helper()
-		select {
-		case fn := <-posted:
-			fn()
-			if got != want {
-				t.Fatalf("settings = %+v, want %+v", got, want)
+		// StartPortal also posts unrelated AT-SPI observer callbacks onto the
+		// UI thread; pump posted closures until desktopChanged delivers a value.
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case got := <-updated:
+				if got != want {
+					t.Fatalf("settings = %+v, want %+v", got, want)
+				}
+				return
+			case fn := <-posted:
+				fn()
+			case <-deadline:
+				t.Fatalf("timed out waiting for %+v", want)
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for %+v", want)
 		}
 	}
 	// A signal sent while ReadAll is outstanding wins over its stale field.

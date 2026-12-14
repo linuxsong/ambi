@@ -204,9 +204,10 @@ func TestNumberPreferencesFromAppleLocaleAndPrefs(t *testing.T) {
 		p32 := platform.NumberGrouping{Kind: platform.NumberGroupingPattern, Sizes: [8]uint8{3, 2}, Count: 2, RepeatLast: true}
 
 		for _, tc := range []struct {
-			name  string
-			prefs map[string]objc.ID
-			want  platform.NumberPreferences
+			name         string
+			prefs        map[string]objc.ID
+			want         platform.NumberPreferences
+			altGroupSeps []string
 		}{
 			{
 				name:  "en_US",
@@ -221,7 +222,10 @@ func TestNumberPreferencesFromAppleLocaleAndPrefs(t *testing.T) {
 			{
 				name:  "de_CH",
 				prefs: map[string]objc.ID{"AppleLocale": nsString("de_CH")},
-				want:  platform.NumberPreferences{DecimalSeparator: ".", GroupingSeparator: "'", Grouping: p3},
+				// CLDR/ICU on macOS 15 reports U+2019 (’) for de_CH while newer
+				// macOS CLDR updates report ASCII apostrophe (').
+				want:         platform.NumberPreferences{DecimalSeparator: ".", GroupingSeparator: "'", Grouping: p3},
+				altGroupSeps: []string{"\u2019"},
 			},
 			{
 				name:  "fr_FR",
@@ -269,7 +273,18 @@ func TestNumberPreferencesFromAppleLocaleAndPrefs(t *testing.T) {
 				}
 				return cfRetain(uintptr(v))
 			})
-			if got != tc.want {
+			matched := got == tc.want
+			if !matched && len(tc.altGroupSeps) > 0 {
+				for _, alt := range tc.altGroupSeps {
+					cand := tc.want
+					cand.GroupingSeparator = alt
+					if got == cand {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
 				t.Errorf("%s: got %+v, want %+v", tc.name, got, tc.want)
 			}
 		}

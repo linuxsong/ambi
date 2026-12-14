@@ -83,10 +83,12 @@ func TestScreenshotWindowsCOLRForeground(t *testing.T) {
 		t.Fatal(err)
 	}
 	red, blue := RGB(0xff0000), RGB(0x0000ff)
+	// Use U+00A9 ('©') so emoji fallback allows the COLRv0 seguiemj.ttf face
+	// while non-emoji ASCII letters rightly skip color emoji fonts.
 	v := newView(func(cx *Cx) Element {
 		return Div().ID("target").Background(White).Padding(10).TextColor(red).
 			HoverStyle(func(s *Style) { s.TextColor(blue) }).
-			Child(Text("i").FontSize(48))
+			Child(Text("©").FontSize(48))
 	})
 	h := NewHeadless(v, HeadlessOptions{Width: 90, Height: 85, SystemFonts: true, verifyIncremental: true})
 	defer h.Close()
@@ -149,7 +151,7 @@ func foregroundCOLRFont(t *testing.T) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, _ := face.NominalGlyph('i')
+	base, _ := face.NominalGlyph('©')
 	fixed, _ := face.NominalGlyph('W')
 	var colr bytes.Buffer
 	if err := binary.Write(&colr, binary.BigEndian, [...]uint16{

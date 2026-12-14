@@ -870,6 +870,44 @@ type releasedDrag struct {
 	delta Point
 }
 
+type motionStage struct {
+	anims  map[*elemState]*transitions
+	shared map[string]*sharedLayout
+}
+
+func (s *motionStage) apply(w *windowRuntime) {
+	for st, anim := range s.anims {
+		st.anim = anim
+	}
+	for k, sh := range s.shared {
+		if w.shared == nil {
+			w.shared = make(map[string]*sharedLayout, len(s.shared))
+		}
+		w.shared[k] = sh
+	}
+}
+
+func (b *builder) motionAnimFor(st *elemState) *transitions {
+	if s := b.motionStage; s != nil {
+		if a := s.anims[st]; a != nil {
+			return a
+		}
+		a := &transitions{}
+		if st.anim != nil {
+			*a = *st.anim
+		}
+		if s.anims == nil {
+			s.anims = make(map[*elemState]*transitions)
+		}
+		s.anims[st] = a
+		return a
+	}
+	if st.anim == nil {
+		st.anim = &transitions{}
+	}
+	return st.anim
+}
+
 // sharedLayout returns the animation of n's AnimateLayoutAs key and the ID
 // that had the key in the last frame ("" if none), or nil if another
 // element of this frame already has the key.
@@ -882,13 +920,28 @@ func (b *builder) sharedLayout(n *node, scroll Point, space string) (*sharedLayo
 		b.keys = map[string]bool{}
 	}
 	b.keys[k] = true
-	sh := w.shared[k]
-	if sh == nil {
-		if w.shared == nil {
-			w.shared = map[string]*sharedLayout{}
+	var sh *sharedLayout
+	if s := b.motionStage; s != nil {
+		sh = s.shared[k]
+		if sh == nil {
+			sh = &sharedLayout{}
+			if orig := w.shared[k]; orig != nil {
+				*sh = *orig
+			}
+			if s.shared == nil {
+				s.shared = make(map[string]*sharedLayout)
+			}
+			s.shared[k] = sh
 		}
-		sh = &sharedLayout{}
-		w.shared[k] = sh
+	} else {
+		sh = w.shared[k]
+		if sh == nil {
+			if w.shared == nil {
+				w.shared = map[string]*sharedLayout{}
+			}
+			sh = &sharedLayout{}
+			w.shared[k] = sh
+		}
 	}
 	prev := sh.id
 	if sh.space != space {
@@ -968,10 +1021,7 @@ func (b *builder) sampleMotion(prev *frame, still bool) {
 			b.th = f.effectiveTheme(n, rootTh)
 		}
 		st := w.states[n.id]
-		if st.anim == nil {
-			st.anim = &transitions{}
-		}
-		a := st.anim
+		a := b.motionAnimFor(st)
 		if n.isHidden() {
 			// Shown again later: no stale glide, and the enter replays.
 			a.layout.init, a.enter.init = false, false
@@ -1630,7 +1680,7 @@ func (w *windowRuntime) stepAnimation() {
 	// repaint the presented frame instead of building a new one (D200,
 	// D1065). A drag that ended or goes on would move motion elements.
 	p := w.presented
-	repaint := (!pending || w.repaint) && len(views) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
+	repaint := (!pending || w.repaint) && len(views) == 0 && len(w.paintIDs) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
 		p != nil && (p.repaintable || w.scrollbarVisualPending && p.repaintSafe()) &&
 		(!p.motionAnimating || w.released == nil && (w.dnd == nil || !w.dnd.active))
 	for _, v := range views {
@@ -1722,7 +1772,7 @@ func (w *windowRuntime) requestDelayWakeFrame() {
 		w.canPaintFrame() && p.delayRepaintable && len(p.motion) == 0 && len(p.exitGhosts()) == 0 {
 		return
 	}
-	repaint := (!pending || w.repaint) && len(w.animViews) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
+	repaint := (!pending || w.repaint) && len(w.animViews) == 0 && len(w.paintIDs) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
 		p.delayRepaintable &&
 		(len(p.motion) == 0 || w.released == nil && (w.dnd == nil || !w.dnd.active))
 	if !pending {

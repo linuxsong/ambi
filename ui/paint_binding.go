@@ -721,9 +721,13 @@ func (b *builder) applyPaintBindings(n *node, baseStyle *Style, dst *Style) (pai
 	}, true
 }
 
-func (b *builder) commitBindingAnims() {
-	for st, anim := range b.bindingAnims {
+func commitBindingAnimsMap(anims map[*elemState]*transitions) {
+	for st, anim := range anims {
 		st.anim = anim
 	}
+}
+
+func (b *builder) commitBindingAnims() {
+	commitBindingAnimsMap(b.bindingAnims)
 	clear(b.bindingAnims)
 }

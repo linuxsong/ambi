@@ -40,6 +40,7 @@ func (b *builder) reusePaintStyle(id string, p *preparedPaintStyle, sameSource b
 	owner := b.w.views[p.source.owner]
 	if sameSource && p.base == *base && p.state == state && themesEqual(p.theme, b.th) &&
 		(owner == nil || owner.output <= p.outputs) && b.componentOutputID <= p.outputs &&
+		b.enclosingOutput <= p.outputs &&
 		(len(b.viewBuilds) == 0 || b.output() <= p.outputs) {
 		b.w.replayPreparedStyle(id)
 		return true

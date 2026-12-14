@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"maps"
 	"strings"
 )
 
@@ -402,10 +403,15 @@ func (w *windowRuntime) unionStyleDirty(p *frame, ids map[string]bool) map[strin
 	if len(w.styleDirty) == 0 || p == nil {
 		return ids
 	}
+	cloned := false
 	for id := range w.styleDirty {
 		if !ids[id] && p.byID.get(id) != nil {
 			if ids == nil {
 				ids = make(map[string]bool, len(w.styleDirty))
+				cloned = true
+			} else if !cloned {
+				ids = maps.Clone(ids)
+				cloned = true
 			}
 			ids[id] = true
 		}

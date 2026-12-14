@@ -751,6 +751,7 @@ func (w *windowRuntime) produceFrame(submit bool) {
 		}
 	}
 	w.needsFrame = false
+	wasDiscretePending := w.discreteInputPending
 	w.discreteInputPending = false
 	paintOnly, paintIDs := w.paintOnly, w.paintIDs
 	w.paintOnly, w.paintIDs = false, nil
@@ -819,10 +820,29 @@ func (w *windowRuntime) produceFrame(submit bool) {
 	if err != nil {
 		w.imageFrameFailed()
 		w.iconFrameFailed()
+		if !w.closed && len(paintIDs) > 0 && (!w.needsFrame || w.paintOnly || w.repaint) {
+			if w.paintIDs == nil {
+				w.paintIDs = paintIDs
+			} else {
+				for id := range paintIDs {
+					w.paintIDs[id] = true
+				}
+			}
+		}
 		w.app.reportError(err)
+		if !w.closed && wasDiscretePending && w.hasPendingDiscreteFlush() {
+			w.discreteInputPending = true
+		}
 		if w.presented != nil && w.visualStale && !w.closed && !w.platHidden && w.hasRenderSurface() {
 			w.requestVisualFrame()
 		}
+		w.resolveWaiters()
+		if frameMetricsEnabled {
+			w.metricFrameEnd()
+		}
+		return
+	}
+	if w.closed || f == nil {
 		w.resolveWaiters()
 		if frameMetricsEnabled {
 			w.metricFrameEnd()

@@ -611,6 +611,7 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 	b.viewBuilds = append(b.viewBuilds, feCache)
 	b.pushViewSeenAt()
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
+	prevEncOut := b.pushOutput(feOutput)
 	b.componentOwner, b.componentOutputID = owner, feOutput
 	b.compDepth++
 
@@ -674,6 +675,7 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 
 	feCache.views = newViews
 	b.compDepth--
+	b.restoreOutput(prevEncOut)
 	b.componentOwner, b.componentOutputID = prevOwner, prevOutput
 	b.popViewSeenAt()
 	b.viewBuilds = b.viewBuilds[:len(b.viewBuilds)-1]
@@ -858,6 +860,7 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 		}
 
 		prevOwner, prevOutput := b.componentOwner, b.componentOutputID
+		prevEncOut := b.pushOutput(rowOut)
 		prevPrefix := b.slotRowPrefix
 		prevDyn := b.dynamicLower()
 		if ranBuild {
@@ -870,6 +873,7 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 		b.setDynamicLower(prevDyn)
 		b.slotRowPrefix = prevPrefix
 		b.compDepth -= 2
+		b.restoreOutput(prevEncOut)
 		b.componentOwner, b.componentOutputID = prevOwner, prevOutput
 		if rn != nil {
 			parent.children = append(parent.children, rn)
@@ -952,6 +956,7 @@ func (b *builder) forEachPathStep(c *viewBuildCache, s *forEachSlot, d *viewBuil
 	b.skipThemeDeps = nil
 	b.toolbarNoShrink = d.input.toolbarNoShrink()
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
+	prevEncOut := b.pushOutput(r.output)
 	b.componentOwner, b.componentOutputID = e.view, r.output
 	prevLogicalParent, prevLogicalIndex, prevRowPrefix := b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix
 	b.slotLogicalParent = cp
@@ -964,6 +969,7 @@ func (b *builder) forEachPathStep(c *viewBuildCache, s *forEachSlot, d *viewBuil
 		b.ctx, b.th = prevCtx, prevTh
 		b.skipThemeDeps = prevSkipThemeDeps
 		b.toolbarNoShrink = prevNoShrink
+		b.restoreOutput(prevEncOut)
 		b.componentOwner, b.componentOutputID = prevOwner, prevOutput
 		b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix = prevLogicalParent, prevLogicalIndex, prevRowPrefix
 	}()
@@ -1465,6 +1471,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 
 	b.viewBuilds = append(b.viewBuilds, d)
 	b.pushViewSeenAt()
+	prevEncOut := b.pushOutput(feOutput)
 	b.componentOutputID = feOutput
 	b.compDepth++
 
@@ -1476,6 +1483,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 	abort := func() bool {
 		d.hasMountedActions, d.hasThemeScopes = wasMounted, wasThemed
 		b.compDepth--
+		b.restoreOutput(prevEncOut)
 		b.popViewSeenAt()
 		b.viewBuilds = b.viewBuilds[:len(b.viewBuilds)-1]
 		return false
@@ -1619,6 +1627,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 	}
 
 	b.compDepth--
+	b.restoreOutput(prevEncOut)
 	b.popViewSeenAt()
 	b.viewBuilds = b.viewBuilds[:len(b.viewBuilds)-1]
 

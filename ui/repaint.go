@@ -273,15 +273,35 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 	if len(b.errs) != 0 {
 		w.nextGen()
 		accepted = true
+		w.paintStyles, w.verifyPaintFallback = nil, nil
 		return nil, true, b.errs[0]
 	}
 	if b.paintNeedsRebuild {
 		b.rollbackRepaint(fallback)
 		return nil, false, nil
 	}
+	rf.gen = w.gen + 1
+	rf.paintAnimating = b.paintMoving
+	rf.animating = rf.animating || rf.paintAnimating
+	rf.hasBuildStyleAnim = len(rf.colorTargets) != 0
+	rf.repaintable = rf.animating && !rf.hasBuildStyleAnim && rf.motionRepaintable()
+	rf.delayRepaintable = !rf.delayWakeAt.IsZero() && !rf.hasBuildStyleAnim && rf.motionRepaintable()
+	if err := verification.finish(&rf); err != nil {
+		w.nextGen()
+		accepted = true
+		w.paintStyles, w.verifyPaintFallback = nil, nil
+		return nil, true, err
+	}
+	if w.closed {
+		w.nextGen()
+		accepted = true
+		w.paintStyles, w.verifyPaintFallback = nil, nil
+		return nil, true, nil
+	}
 	w.nextGen()
 	rf.gen = w.gen
 	accepted = true
+	w.paintStyles, w.verifyPaintFallback = nil, nil
 	for st, anim := range updates {
 		st.anim = anim
 	}
@@ -289,14 +309,6 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 	w.pruneStyleDirty(styleSeq)
 	w.keepReaderBuilds(p, &rf, targets)
 	w.invalidateRepaintBuilds(p, targets)
-	rf.paintAnimating = b.paintMoving
-	rf.animating = rf.animating || rf.paintAnimating
-	rf.hasBuildStyleAnim = len(rf.colorTargets) != 0
-	rf.repaintable = rf.animating && !rf.hasBuildStyleAnim && rf.motionRepaintable()
-	rf.delayRepaintable = !rf.delayWakeAt.IsZero() && !rf.hasBuildStyleAnim && rf.motionRepaintable()
-	if err := verification.finish(&rf); err != nil {
-		return nil, true, err
-	}
 	return &rf, true, nil
 }
 

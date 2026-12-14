@@ -181,11 +181,15 @@ func (b *builder) buildComponent(c componentElement, parent *node, owner View, s
 		defer b.popBoundary()
 	}
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
+	prevEncOut := b.pushOutput(output)
 	b.componentOwner, b.componentOutputID = nil, 0
 	if cache {
 		b.componentOwner, b.componentOutputID = owner, output
 	}
-	defer func() { b.componentOwner, b.componentOutputID = prevOwner, prevOutput }()
+	defer func() {
+		b.restoreOutput(prevEncOut)
+		b.componentOwner, b.componentOutputID = prevOwner, prevOutput
+	}()
 	b.compDepth++
 	defer func() { b.compDepth-- }()
 	if !cache || b.tree != w.tree || w.verifying() || (!isSkip && !isForEachRow && !w.componentReadsValue(owner, c)) {

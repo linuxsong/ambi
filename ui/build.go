@@ -474,6 +474,8 @@ type builder struct {
 	// Paint-phase reactive bindings (paint_binding.go).
 	bindClock          paintClock
 	bindingAnims       map[*elemState]*transitions
+	motionStage        *motionStage
+	enclosingOutput    uint64
 	dynTextColor       Color
 	hasDynTextColor    bool
 	paintNeedsRebuild  bool
@@ -769,6 +771,18 @@ func (e frameBuildError) Unwrap() error { return e.error }
 // buildFrame renders invalidated views and produces a new frame. The
 // presented frame's observable data does not change: the new versions bound
 // to slots are published only when the frame is committed.
+func (b *builder) pushOutput(out uint64) uint64 {
+	prev := b.enclosingOutput
+	if out > b.enclosingOutput {
+		b.enclosingOutput = out
+	}
+	return prev
+}
+
+func (b *builder) restoreOutput(prev uint64) {
+	b.enclosingOutput = prev
+}
+
 func (w *windowRuntime) buildFrame() (*frame, error) {
 	return w.buildFrameWithFallback(fallbackNone)
 }
@@ -779,13 +793,14 @@ func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (*frame
 	var f *frame
 	var err error
 	var buildPostCommit []postCommitEvent
+	var bindingAnims map[*elemState]*transitions
 	restarted, restoredScroll := false, false
 	styleEffectRestarted, noNodeReuse := false, fallback == fallbackStyle
 	for pass := 0; pass < maxBuildPasses; {
 		var res passResult
 		w.discardVersions()
 		w.syncFitPanelLayout()
-		f, res, err, buildPostCommit = w.buildPassWithPending(pass == maxBuildPasses-1, noNodeReuse, buildPostCommit)
+		f, res, err, buildPostCommit, bindingAnims = w.buildPassWithPending(pass == maxBuildPasses-1, noNodeReuse, buildPostCommit)
 		noNodeReuse = false
 		sized := w.sizeReports
 		w.sizeReports = nil
@@ -855,7 +870,8 @@ func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (*frame
 			f.buildPostCommit = buildPostCommit
 		}
 	}
-	if err == nil && f != nil {
+	if err == nil && f != nil && !w.closed {
+		commitBindingAnimsMap(bindingAnims)
 		w.pruneStyleDirty(w.styleFrameSeq)
 	}
 	if err == nil && f != nil && w.verifyIncremental {
@@ -870,11 +886,11 @@ func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (*frame
 // final is set. Even the final layout pass may need a restart for a
 // stale kept subtree or a newly discovered PaintStyle transform.
 func (w *windowRuntime) buildPass(final bool) (f *frame, res passResult, err error) {
-	f, res, err, _ = w.buildPassWithPending(final, false, nil)
+	f, res, err, _, _ = w.buildPassWithPending(final, false, nil)
 	return
 }
 
-func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent) {
+func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent, bindingAnims map[*elemState]*transitions) {
 	// Refresh before both the real build and its verification clone. A size
 	// callback between passes can also change the window direction.
 	if w.titleBar != nil && w.syncTitleBarDirection() {
@@ -889,7 +905,7 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 	shadow.builtinTextMenusSynced = true
 	w.verify = newVerifyPass()
 	defer func() { w.verify = nil }()
-	f, res, err, pending = w.buildPassUncheckedWithPending(final, noNodeReuse, buildPostCommit)
+	f, res, err, pending, bindingAnims = w.buildPassUncheckedWithPending(final, noNodeReuse, buildPostCommit)
 	if err != nil || res == passRestart || res == passStyleRestart {
 		return
 	}
@@ -900,29 +916,29 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 	shadow.verify = w.verify.replay()
 	rebuilt, again, rebuildErr := shadow.buildPassUnchecked(final)
 	if rebuildErr != nil {
-		return nil, passDone, fmt.Errorf("ui: incremental verification: full rebuild: %w", rebuildErr), nil
+		return nil, passDone, fmt.Errorf("ui: incremental verification: full rebuild: %w", rebuildErr), nil, nil
 	}
 	if again != res {
-		return nil, passDone, formatPassResultMismatch(res, again), nil
+		return nil, passDone, formatPassResultMismatch(res, again), nil, nil
 	}
 	if res == passFitResize && w.fitPanelWant != shadow.fitPanelWant {
 		return nil, passDone, fmt.Errorf("ui: incremental verification: tray fitHeight %v != %v",
-			w.fitPanelWant, shadow.fitPanelWant), nil
+			w.fitPanelWant, shadow.fitPanelWant), nil, nil
 	}
 	if err = compareFrames(f, rebuilt); err != nil {
-		return nil, passDone, err, nil
+		return nil, passDone, err, nil, nil
 	}
 	if f == nil {
 		return
 	}
 	if err = verifyScrollTrial(w.scrollBuild, shadow.scrollBuild); err != nil {
-		return nil, passDone, err, nil
+		return nil, passDone, err, nil, nil
 	}
 	if err = verifyFrameIndex(f); err != nil {
-		return nil, passDone, err, nil
+		return nil, passDone, err, nil, nil
 	}
 	if err = verifySummaries(f); err != nil {
-		return nil, passDone, err, nil
+		return nil, passDone, err, nil, nil
 	}
 	w.saveVerifyBuild(f)
 	return
@@ -931,11 +947,11 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 // buildPassUnchecked also serves as the oracle: a shadow runtime has fresh
 // layout trees and replays application callbacks without calling them again.
 func (w *windowRuntime) buildPassUnchecked(final bool) (f *frame, res passResult, err error) {
-	f, res, err, _ = w.buildPassUncheckedWithPending(final, false, nil)
+	f, res, err, _, _ = w.buildPassUncheckedWithPending(final, false, nil)
 	return
 }
 
-func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent) {
+func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent, bindingAnims map[*elemState]*transitions) {
 	domain := w.app.valueDomain()
 	defer domain.restore(domain.enter(valueAppFrame))
 	if w.verifyValueReaders != nil {
@@ -1040,17 +1056,17 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	}
 	// A pass to be built again reports no error: one built without keeping
 	// finds those that remain.
-	fail := func(err error) (*frame, passResult, error, []postCommitEvent) {
+	fail := func(err error) (*frame, passResult, error, []postCommitEvent, map[*elemState]*transitions) {
 		if b.restarting() {
-			return nil, passRestart, nil, b.buildPostCommit
+			return nil, passRestart, nil, b.buildPostCommit, nil
 		}
-		return nil, passDone, err, b.buildPostCommit
+		return nil, passDone, err, b.buildPostCommit, nil
 	}
 	if b.restarting() {
-		return nil, passRestart, nil, b.buildPostCommit
+		return nil, passRestart, nil, b.buildPostCommit, nil
 	}
 	if len(b.errs) > 0 {
-		return nil, passDone, b.errs[0], b.buildPostCommit
+		return nil, passDone, b.errs[0], b.buildPostCommit, nil
 	}
 	var kids []layout.NodeID
 	if child != nil {
@@ -1071,7 +1087,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		w.metricCount(metricComputes, 1)
 	}
 	if !b.checkKept() {
-		return nil, passRestart, nil, b.buildPostCommit
+		return nil, passRestart, nil, b.buildPostCommit, nil
 	}
 	if frameMetricsEnabled {
 		w.metricLap(phaseBuild)
@@ -1085,7 +1101,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		b.f.fitHeight = targetH
 		if !final && absDiff(targetH, w.height) > trayPanelFitHeightEpsilon {
 			w.fitPanelWant = targetH
-			return nil, passFitResize, nil, b.buildPostCommit
+			return nil, passFitResize, nil, b.buildPostCommit, nil
 		}
 	}
 	b.f.layoutGen = w.tree.Generation()
@@ -1124,7 +1140,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 			}
 		}
 		if !final && len(w.scrollCommands) == 0 && len(w.scrollMotions) == 0 {
-			return nil, passRelayout, nil, b.buildPostCommit
+			return nil, passRelayout, nil, b.buildPostCommit, nil
 		}
 		// Out of passes (for example lists nested in rows keep appearing):
 		// present this frame and build the remaining rows in the next one.
@@ -1153,19 +1169,19 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	}
 	b.applyRestyle()
 	if b.restarting() {
-		return nil, passRestart, nil, b.buildPostCommit
+		return nil, passRestart, nil, b.buildPostCommit, nil
 	}
 	if res := b.resolveScrolls(final); res != passDone {
-		return nil, res, nil, b.buildPostCommit
+		return nil, res, nil, b.buildPostCommit, nil
 	}
 	if !final && (b.relayout || b.focusMoved) {
-		return nil, passRelayout, nil, b.buildPostCommit
+		return nil, passRelayout, nil, b.buildPostCommit, nil
 	}
 	if !final && w.sizeChanged(b.f.sizeWatch) {
 		// Report the sizes before painting and build again (OnSizeChange).
 		// The last pass is shown as is and reports after its commit.
 		w.sizeReports = b.f.sizeWatch
-		return nil, passRelayout, nil, b.buildPostCommit
+		return nil, passRelayout, nil, b.buildPostCommit, nil
 	}
 	if frameMetricsEnabled {
 		w.metricLap(phaseBuild)
@@ -1202,7 +1218,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		w.metricLap(phasePaint)
 	}
 	if b.styleEffectRestart {
-		return nil, passStyleRestart, nil, b.buildPostCommit
+		return nil, passStyleRestart, nil, b.buildPostCommit, nil
 	}
 	if len(b.errs) > 0 { // reported while painting (Canvas, ContentTransform contents)
 		return fail(b.errs[0])
@@ -1216,10 +1232,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	b.f.repaintable = b.f.animating && !b.f.hasBuildStyleAnim && b.f.motionRepaintable()
 	b.f.delayRepaintable = !b.f.delayWakeAt.IsZero() && !b.f.hasBuildStyleAnim && b.f.motionRepaintable()
 	if b.restarting() {
-		return nil, passRestart, nil, b.buildPostCommit
-	}
-	if !b.w.verifying() {
-		b.commitBindingAnims()
+		return nil, passRestart, nil, b.buildPostCommit, nil
 	}
 	if len(b.f.hosts) > 0 && b.f.hasHostVisibilityOverrides() {
 		b.f.hostSpecs = computeHostSpecs(b.f, b.w.hostIsComposited(platform.HostWebView), b.w.isModalBlocked())
@@ -1232,7 +1245,12 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	if frameMetricsEnabled {
 		w.metricLap(phaseSemantics)
 	}
-	return b.f, passDone, nil, b.buildPostCommit
+	var pendingBindings map[*elemState]*transitions
+	if !b.w.verifying() && len(b.bindingAnims) != 0 {
+		pendingBindings = b.bindingAnims
+		b.bindingAnims = nil
+	}
+	return b.f, passDone, nil, b.buildPostCommit, pendingBindings
 }
 
 // restarting reports that the pass is to be built again without keeping
@@ -1329,6 +1347,8 @@ func (w *windowRuntime) repaintFrame(fallback *repaintFallback) (f *frame, accep
 	if len(p.motion) != 0 || len(p.exitGhosts()) != 0 {
 		// The presented frame's table is shared: sample into a new one.
 		// Its exits are still in byID, so no ghost starts.
+		var stage motionStage
+		b.motionStage = &stage
 		rf.motion, rf.motionAnimating = nil, false
 		b.sampleMotion(p, false)
 		b.updateGhosts(p, false)
@@ -1343,18 +1363,29 @@ func (w *windowRuntime) repaintFrame(fallback *repaintFallback) (f *frame, accep
 		b.rollbackRepaint(fallback)
 		return nil, false, nil
 	}
-	w.nextGen()
-	rf.gen = w.gen
-	accepted = true
-	b.commitBindingAnims()
+	rf.gen = w.gen + 1
 	// Recomputed every frame: a Canvas or paint-binding animation that ended stops frames.
 	rf.paintAnimating = b.paintMoving
 	rf.animating = p.indicatorAnimating || rf.motionAnimating || rf.paintAnimating
 	rf.repaintable = rf.animating && rf.motionRepaintable()
 	rf.delayRepaintable = !rf.delayWakeAt.IsZero() && rf.motionRepaintable()
 	if err := verification.finish(&rf); err != nil {
+		w.nextGen()
+		accepted = true
 		return nil, true, err
 	}
+	if w.closed {
+		w.nextGen()
+		accepted = true
+		return nil, true, nil
+	}
+	w.nextGen()
+	rf.gen = w.gen
+	accepted = true
+	if b.motionStage != nil {
+		b.motionStage.apply(w)
+	}
+	b.commitBindingAnims()
 	return &rf, true, nil
 }
 

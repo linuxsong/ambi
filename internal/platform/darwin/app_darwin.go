@@ -644,7 +644,13 @@ func (a *app) beginNativeFilePanel(
 	onCancel func(),
 	onErr func(error),
 ) {
-	if (ctx != nil && ctx.Err() != nil) || a.shuttingDown {
+	if a.shuttingDown || !a.running {
+		if onCancel != nil {
+			onCancel()
+		}
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
 		if onCancel != nil {
 			a.Post(onCancel)
 		}

@@ -834,12 +834,25 @@ func TestGUINativeSheetSiblingQueueing(t *testing.T) {
 		bRemainsAttached = send(parent.nsWindow, "attachedSheet") == sheetB.nsWindow
 		bRemainsKey = sendBool(sheetB.nsWindow, "isKeyWindow")
 		cAttach = sheetC.attach
-		cQueued = cAttach.isQueuedSheet() && !sendBool(sheetC.nsWindow, "isKeyWindow")
+		cQueued = cAttach == attachSheetQueued && !sendBool(sheetC.nsWindow, "isKeyWindow")
 	})
 	if !bRemainsAttached || !bRemainsKey || !cQueued {
 		t.Fatalf("sibling sheet stole presentation/focus while B active: bAttached=%v bKey=%v cAttach=%v cQueued=%v",
 			bRemainsAttached, bRemainsKey, cAttach, cQueued)
 	}
+
+	// P2-1: When an external independent top-level window steals key focus and the queued sibling
+	// sheet is activated (redirected from clicking parent), focus returns to the active sheet B.
+	extWin := openWindow(t, platform.WindowOptions{Title: "ambi sibling external focus", Width: 260, Height: 160}, &recorder{})
+	waitForKeyWindow(t, extWin)
+	onMain(t, sheetC.Activate)
+	waitFor(t, "activating queued sheet C restores key focus to active sheet B", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = sendBool(sheetB.nsWindow, "isKeyWindow") && !sendBool(extWin.nsWindow, "isKeyWindow") && sheetC.attach == attachSheetQueued
+		})
+		return ok
+	})
+	onMain(t, extWin.Close)
 
 	onMain(t, sheetB.Close)
 	waitFor(t, "queued sheet C promotes automatically after B closes", 3*time.Second, func() (ok bool) {
@@ -1005,6 +1018,128 @@ func TestGUIUtilityDeactivatesAndRestoresOnAppSwitch(t *testing.T) {
 		onMain(t, func() {
 			ok = sendBool(gui.nsApp, "isActive") && windowOnScreen(utilWin.nsWindow) && windowOnScreen(mainWin.nsWindow)
 		})
+		return ok
+	})
+}
+
+func TestGUINestedQueuedSheetDelayedRevealAndRender(t *testing.T) {
+	requireVisibleGUI(t)
+
+	// 1. Nested delayed reveal: A -> B(active), A -> C(queued), C -> D(initially hidden -> Activate while queued -> Close B).
+	parent := openWindow(t, platform.WindowOptions{Title: "ambi nested reveal parent", Width: 560, Height: 380}, &recorder{})
+	waitForKeyWindow(t, parent)
+
+	sheetB := openWindow(t, platform.WindowOptions{
+		Title: "ambi nested B", Width: 320, Height: 200,
+		Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+	}, &recorder{})
+	waitFor(t, "sheet B active", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = sheetB.attach == attachSheetActive && send(parent.nsWindow, "attachedSheet") == sheetB.nsWindow
+		})
+		return ok
+	})
+
+	sheetC := openWindow(t, platform.WindowOptions{
+		Title: "ambi nested C", Width: 300, Height: 180,
+		Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+	}, &recorder{})
+	dRec := &recorder{}
+	sheetD := openWindow(t, platform.WindowOptions{
+		Title: "ambi nested D", Width: 240, Height: 140,
+		Parent: sheetC, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow, Hidden: true,
+	}, dRec)
+
+	var dPendingBefore, dNotAttachedBefore bool
+	var visCountBefore int
+	onMain(t, func() {
+		sheetD.Activate()
+		dPendingBefore = sheetD.pendingReveal
+		dNotAttachedBefore = sheetD.attach == attachNone && send(sheetC.nsWindow, "attachedSheet") == 0
+	})
+	dRec.get(func() { visCountBefore = len(dRec.visibility) })
+	if !dPendingBefore || !dNotAttachedBefore || visCountBefore != 0 {
+		t.Fatalf("queued D.Activate state: pending=%v unattached=%v visBefore=%d, want true/true/0",
+			dPendingBefore, dNotAttachedBefore, visCountBefore)
+	}
+
+	// Closing B must cascade attach C onto parent, then D onto C, firing VisibilityChanged(true) once and unblocking D frames.
+	onMain(t, sheetB.Close)
+	waitFor(t, "queued C and nested D both attach with D revealed", 4*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = sheetB.destroyed &&
+				sheetC.attach == attachSheetActive && send(parent.nsWindow, "attachedSheet") == sheetC.nsWindow &&
+				sheetD.attach == attachSheetActive && send(sheetC.nsWindow, "attachedSheet") == sheetD.nsWindow &&
+				!sheetD.pendingReveal
+		})
+		return ok
+	})
+	if gotVis := visibilityOf(dRec); !slices.Equal(gotVis, []bool{true}) {
+		t.Fatalf("D VisibilityChanged history = %v, want [true]", gotVis)
+	}
+	waitFrame(t, sheetD, dRec)
+
+	onMain(t, func() {
+		sheetD.Close()
+		sheetC.Close()
+	})
+	waitFor(t, "nested queued sheets closed cleanly", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = sheetD.destroyed && sheetC.destroyed })
+		return ok
+	})
+
+	// 2. Non-modal visible anchor stops upward hidden check on Darwin too:
+	// rootHidden(Hidden) -> midVisible(non-modal) -> anchorSheet(Modal: Window) attaches immediately.
+	rootHidden := openWindow(t, platform.WindowOptions{Title: "ambi hidden root", Width: 360, Height: 240, Hidden: true}, &recorder{})
+	midVisible := openWindow(t, platform.WindowOptions{Title: "ambi visible mid", Width: 320, Height: 220, Parent: rootHidden}, &recorder{})
+	anchorSheet := openWindow(t, platform.WindowOptions{
+		Title: "ambi anchor sheet", Width: 240, Height: 140,
+		Parent: midVisible, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+	}, &recorder{})
+	waitFor(t, "sheet under visible non-modal child attaches despite hidden root", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = anchorSheet.attach == attachSheetActive && send(midVisible.nsWindow, "attachedSheet") == anchorSheet.nsWindow
+		})
+		return ok
+	})
+	onMain(t, func() {
+		anchorSheet.Close()
+		midVisible.Close()
+		rootHidden.Close()
+	})
+	waitFor(t, "non-modal anchor subtree closed", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = anchorSheet.destroyed && midVisible.destroyed && rootHidden.destroyed })
+		return ok
+	})
+}
+
+func TestGUIFullScreenExitAllowedWhenModalBlocked(t *testing.T) {
+	requireVisibleGUI(t)
+
+	win := openWindow(t, platform.WindowOptions{
+		Title: "ambi modal blocked fs exit", Width: 560, Height: 380, Resizable: true,
+	}, &recorder{})
+	waitForKeyWindow(t, win)
+	enterFullScreen(t, win)
+
+	// Application-modal blocker window marks win modalBlocked=true; SetFullScreen(false) must still exit cleanly.
+	appModal := openWindow(t, platform.WindowOptions{
+		Title: "ambi app modal over fs", Width: 280, Height: 160,
+		Kind: platform.WindowKindDialog, Modal: platform.WindowModalityApplication,
+	}, &recorder{})
+	onMain(t, func() {
+		win.SetModalBlocked(true)
+		win.SetFullScreen(false)
+	})
+	waitState(t, win, "exited full screen while modalBlocked", fullScreenTimeout, func(s windowState) bool {
+		return !s.fullScreen && !s.transition
+	})
+	onMain(t, func() {
+		win.SetModalBlocked(false)
+		appModal.Close()
+	})
+	waitFor(t, "app modal closed", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = appModal.destroyed })
 		return ok
 	})
 }

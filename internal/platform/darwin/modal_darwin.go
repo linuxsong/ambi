@@ -25,13 +25,8 @@ const (
 	attachChildWindow
 	attachSheetActive
 	attachSheetEnding
-	attachSheetQueued       // waiting for an active or ending sheet on the same parent
-	attachSheetQueuedReveal // queued from hidden Activate(); emits VisibilityChanged(true) on attach
+	attachSheetQueued // waiting for an active or ending sheet on the same parent
 )
-
-func (s windowAttachState) isQueuedSheet() bool {
-	return s == attachSheetQueued || s == attachSheetQueuedReveal
-}
 
 var _ platform.ModalWindow = (*window)(nil)
 
@@ -122,13 +117,20 @@ func (w *window) canAttachChildNow() bool {
 	return true
 }
 
-func (w *window) hasHiddenAncestor() bool {
+// hasHiddenModalAncestor mirrors ui.windowRuntime.hasHiddenModalAncestor: walks
+// upward from parent through any visible WindowModalityWindow sheet chain,
+// stopping cleanly at a hidden window (true) or a visible non-sheet anchor
+// (non-modal or WindowModalityApplication, false).
+func (w *window) hasHiddenModalAncestor() bool {
 	if w == nil {
 		return false
 	}
 	for p, steps := w.parent, 0; p != nil && steps < 1024; p, steps = p.parent, steps+1 {
 		if p.hidden {
 			return true
+		}
+		if p.modality != platform.WindowModalityWindow {
+			return false
 		}
 	}
 	return false
@@ -158,22 +160,62 @@ func (p *window) hasBusyNativeSheet(except *window) bool {
 	return p.hasBusyChildSheet(except)
 }
 
-func (w *window) canAttachSheetNow() bool {
-	if w == nil || w.panel != nil || !w.usesNativeSheet() || w.closed || w.destroyed || w.hidden || w.nsWindow == 0 ||
-		(w.attach != attachNone && !w.attach.isQueuedSheet()) || w.isFullScreenTransition() || w.hasHiddenAncestor() {
+// canAttachSheetState evaluates the pure-Go preconditions for attaching w as a
+// native sheet, separated from ObjC queries so unit tests can exercise both
+// blocking and unblocked branches without synthetic NSWindow pointers.
+func (w *window) canAttachSheetState(parentMiniaturized, parentAttached bool) bool {
+	if w == nil || w.panel != nil || !w.usesNativeSheet() || w.closed || w.destroyed || w.hidden ||
+		(w.attach != attachNone && w.attach != attachSheetQueued) || w.isFullScreenTransition() || w.hasHiddenModalAncestor() {
 		return false
 	}
 	p := w.parent
-	if p == nil || p.closed || p.destroyed || p.hidden || p.nsWindow == 0 || p.isFullScreenTransition() || sendBool(p.nsWindow, "isMiniaturized") {
+	if p == nil || p.closed || p.destroyed || p.hidden || p.isFullScreenTransition() || parentMiniaturized {
 		return false
 	}
 	if p.usesNativeSheet() && p.attach != attachSheetActive {
 		return false
 	}
-	if p.hasBusyNativeSheet(w) {
+	if parentAttached || p.hasBusyChildSheet(w) {
 		return false
 	}
 	return true
+}
+
+func (w *window) canAttachSheetNow() bool {
+	if w == nil || w.nsWindow == 0 || w.parent == nil || w.parent.nsWindow == 0 {
+		return false
+	}
+	if sendBool(w.parent.nsWindow, "isMiniaturized") {
+		return false
+	}
+	attached := send(w.parent.nsWindow, "attachedSheet")
+	return w.canAttachSheetState(false, attached != 0 && attached != w.nsWindow)
+}
+
+func (w *window) activeSheetFocusTarget() objc.ID {
+	if w == nil || w.nsWindow == 0 {
+		return 0
+	}
+	var cur objc.ID
+	switch {
+	case w.attach == attachSheetActive:
+		cur = w.nsWindow
+	case w.attach == attachSheetQueued && w.parent != nil && !w.parent.closed && w.parent.nsWindow != 0:
+		cur = send(w.parent.nsWindow, "attachedSheet")
+	default:
+		return 0
+	}
+	for range 64 {
+		if cur == 0 {
+			return 0
+		}
+		next := send(cur, "attachedSheet")
+		if next == 0 || next == cur {
+			return cur
+		}
+		cur = next
+	}
+	return cur
 }
 
 func (w *window) reconcileNativeAttachment() {
@@ -187,15 +229,15 @@ func (w *window) reconcileNativeAttachment() {
 		return
 	}
 	if w.usesNativeSheet() {
-		if w.closed || w.hidden || w.hasHiddenAncestor() || w.parent.closed || w.parent.hidden || w.parent.isFullScreenTransition() || sendBool(w.parent.nsWindow, "isMiniaturized") {
+		if w.closed || w.hidden || w.hasHiddenModalAncestor() || w.parent.closed || w.parent.hidden || w.parent.isFullScreenTransition() || sendBool(w.parent.nsWindow, "isMiniaturized") {
 			if w.attach == attachSheetActive {
 				w.endSheet()
-			} else if w.attach.isQueuedSheet() && (w.closed || w.hidden) {
+			} else if w.attach == attachSheetQueued && (w.closed || w.hidden) {
 				w.attach = attachNone
 			}
 			return
 		}
-		if w.attach == attachNone || w.attach.isQueuedSheet() {
+		if w.attach == attachNone || w.attach == attachSheetQueued {
 			if w.canAttachSheetNow() {
 				w.attachSheet()
 			} else if w.attach == attachNone && w.parent.hasBusyNativeSheet(w) {
@@ -250,14 +292,16 @@ func (w *window) detachTreeOnClose() {
 	if w == nil {
 		return
 	}
+	w.pendingReveal = false
 	for _, c := range slices.Clone(w.children) {
 		if c == nil {
 			continue
 		}
+		c.pendingReveal = false
 		c.detachChildWindowFromParent()
 		if c.attach == attachSheetActive {
 			c.endSheet()
-		} else if c.attach.isQueuedSheet() {
+		} else if c.attach == attachSheetQueued {
 			c.attach = attachNone
 		}
 		c.parent = nil
@@ -268,7 +312,7 @@ func (w *window) detachTreeOnClose() {
 		w.detachChildWindowFromParent()
 		if w.attach == attachSheetActive {
 			w.endSheet()
-		} else if w.attach.isQueuedSheet() {
+		} else if w.attach == attachSheetQueued {
 			w.attach = attachNone
 		}
 		for i, c := range p.children {
@@ -286,7 +330,8 @@ func (w *window) attachSheet() {
 		return
 	}
 	p := w.parent
-	revealNotify := w.attach == attachSheetQueuedReveal
+	revealNotify := w.pendingReveal
+	w.pendingReveal = false
 	if !w.sheetHeld {
 		w.destroyHolds.Add(1)
 		w.sheetHeld = true
@@ -306,7 +351,9 @@ func (w *window) attachSheet() {
 	if revealNotify && w.live() && !w.hidden {
 		w.h.VisibilityChanged(true)
 	}
-	w.reconcileChildAttachments()
+	if !w.closed && !w.hidden {
+		w.reconcileChildAttachments()
+	}
 }
 
 func (w *window) endSheet() {

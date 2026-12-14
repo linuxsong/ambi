@@ -45,6 +45,7 @@ type window struct {
 	modality                  platform.WindowModality
 	attach                    windowAttachState
 	sheetHeld                 bool
+	pendingReveal             bool
 	modalBlocked              bool
 	parent                    *window
 	children                  []*window
@@ -266,6 +267,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 	w.setupFrames()
 	if panel != nil || opts.Hidden {
 		w.hidden = true
+		w.pendingReveal = false
 		if panel == nil {
 			if _, ok := decodeMacPlacement(opts.Placement); ok {
 				w.pendingPlacement = opts.Placement
@@ -530,6 +532,7 @@ func (w *window) SetTitle(title string) {
 	if w.closed {
 		return
 	}
+	w.pendingReveal = false
 	withPool(func() { send(w.nsWindow, "setTitle:", nsString(title)) })
 	w.scheduleTitleBarUpdate()
 }
@@ -556,33 +559,32 @@ func (w *window) Activate() {
 	if w.closed {
 		return
 	}
+	w.pendingReveal = false
 	if w.pendingAction == pendingHide {
 		w.pendingAction = pendingNone
 	}
 	if w.usesNativeSheet() {
-		if w.hasHiddenAncestor() {
+		if w.hasHiddenModalAncestor() {
 			return
 		}
 		wasHidden := w.hidden
 		w.hidden = false
+		if wasHidden {
+			w.pendingReveal = true
+		}
 		if p := w.parent; p != nil && !p.closed && p.nsWindow != 0 && sendBool(p.nsWindow, "isMiniaturized") {
 			withPool(func() { send(p.nsWindow, "deminiaturize:", objc.ID(0)) })
 		}
 		withPool(func() {
 			w.applySizeLimits()
 			w.reconcileNativeAttachment()
-			if wasHidden && w.attach.isQueuedSheet() {
-				w.attach = attachSheetQueuedReveal
-			}
-			if w.attach == attachSheetActive {
-				send(w.nsWindow, "makeKeyAndOrderFront:", objc.ID(0))
+			if target := w.activeSheetFocusTarget(); target != 0 {
+				send(target, "makeKeyAndOrderFront:", objc.ID(0))
 				activateApp(w.app.nsApp)
 			}
 		})
 		w.syncOcclusion()
-		if wasHidden && w.live() && !w.hidden && w.attach == attachSheetActive {
-			w.h.VisibilityChanged(true)
-		} else if w.attach == attachSheetActive {
+		if w.attach == attachSheetActive {
 			w.reportStateIfChanged()
 		}
 		return
@@ -661,6 +663,7 @@ func (w *window) Close() {
 	if w.closed {
 		return
 	}
+	w.pendingReveal = false
 	if w.app != nil {
 		w.app.cancelFilePanelForWindow(w)
 	}
@@ -731,6 +734,7 @@ func (w *window) finishHide() {
 		w.phase = phaseIdle
 	}
 	w.hidden = true
+	w.pendingReveal = false
 	w.linkFiring = false
 	w.cancelFrameTimer()
 	w.saveTitleBarMouseDown(0)
@@ -911,6 +915,7 @@ func (w *window) teardown() {
 	if w.closed {
 		return
 	}
+	w.pendingReveal = false
 	if w.app != nil {
 		w.app.cancelFilePanelForWindow(w)
 	}
@@ -1165,6 +1170,7 @@ func (w *window) tick(info platform.FrameInfo) {
 	if w.closed {
 		return
 	}
+	w.pendingReveal = false
 	if w.frameRequested && w.ready {
 		w.deliverFrame(info)
 	}

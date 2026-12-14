@@ -313,7 +313,7 @@ func (w *window) SetMaximized(maximized bool) {
 // SetFullScreen implements platform.GeometryWindow.
 func (w *window) SetFullScreen(fullScreen bool) {
 	assertMain("Window.SetFullScreen")
-	if !w.live() || w.panel != nil || w.hidden || w.modalBlocked || w.usesNativeSheet() || sendBool(w.nsWindow, "isMiniaturized") {
+	if !w.live() || w.panel != nil || w.hidden || (fullScreen && w.modalBlocked) || w.usesNativeSheet() || sendBool(w.nsWindow, "isMiniaturized") {
 		if w.live() && w.panel == nil && !w.hidden && !w.isFullScreenTransition() {
 			if w.phase == phaseIdle && w.pendingAction == pendingEnterFullScreen {
 				w.pendingAction = pendingNone

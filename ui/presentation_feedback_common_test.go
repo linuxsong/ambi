@@ -73,6 +73,7 @@ func TestPresentationBinderInlineAndThreadedPropagation(t *testing.T) {
 		dev := &spyAcquireDevice{Device: webgputest.New(), binder: binder}
 		backend := newWebGPUTestBackend(dev)
 		w := newApp(nil, nil).openHeadless(WindowOptions{}, newView(func(*Cx) Element { return Div() }))
+		enableMetricsForPresentationTest(w)
 		pw := &fakeThreadedWindow{target: platform.SurfaceTarget{Binder: binder}}
 		w.plat = pw
 		var err error
@@ -124,6 +125,7 @@ func TestPresentationBinderInlineAndThreadedPropagation(t *testing.T) {
 		app.gpu = backend
 		pw := &fakeThreadedWindow{target: platform.SurfaceTarget{Binder: binder}}
 		w := newWindowRuntime(app, "w-sanitize", WindowOptions{Width: 320, Height: 240}, newView(func(*Cx) Element { return Div() }))
+		enableMetricsForPresentationTest(w)
 		app.windows = append(app.windows, w)
 		w.plat = pw
 		app.beginWindowSurfaceOpen(w, pw.Target())
@@ -173,6 +175,7 @@ func TestPresentationBinderInlineAndThreadedPropagation(t *testing.T) {
 		w := newWindowRuntime(app, "w1", WindowOptions{Width: 320, Height: 240}, newView(func(*Cx) Element {
 			return Div().ID("box").Size(40)
 		}))
+		enableMetricsForPresentationTest(w)
 		app.windows = append(app.windows, w)
 		w.plat = pw
 		exec.registerWindow(w, pw.Target())
@@ -211,6 +214,37 @@ func TestPresentationBinderInlineAndThreadedPropagation(t *testing.T) {
 			if len(binder.calls) != 0 || len(binder.cancels) != 0 {
 				t.Fatalf("default threaded touched binder: calls=%v cancels=%v", binder.calls, binder.cancels)
 			}
+		}
+	})
+
+	t.Run("metrics build skips binder when neither profiler nor present probe is active", func(t *testing.T) {
+		t.Setenv("AMBI_PRESENT_PROBE", "")
+		binder := &spyPresentationBinder{}
+		dev := &spyAcquireDevice{Device: webgputest.New(), binder: binder}
+		backend := newWebGPUTestBackend(dev)
+		w := newApp(nil, nil).openHeadless(WindowOptions{}, newView(func(*Cx) Element { return Div() }))
+		pw := &fakeThreadedWindow{target: platform.SurfaceTarget{Binder: binder}}
+		w.plat = pw
+		var err error
+		w.surface, err = backend.newSurface(pw.Target())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.surface.Configure(320, 240); err != nil {
+			t.Fatal(err)
+		}
+		defer w.surface.Close()
+
+		w.markDirty()
+		w.produceFrame(true)
+
+		binder.mu.Lock()
+		defer binder.mu.Unlock()
+		if acquired := dev.acquiredIDs(); !slices.Equal(acquired, []uint64{0}) {
+			t.Fatalf("unprofiled acquired frame IDs = %v, want [0]", acquired)
+		}
+		if len(binder.calls) != 0 || len(binder.cancels) != 0 {
+			t.Fatalf("unprofiled build touched binder: calls=%v cancels=%v", binder.calls, binder.cancels)
 		}
 	})
 }

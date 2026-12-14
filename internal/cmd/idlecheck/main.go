@@ -161,8 +161,9 @@ func probe(cfg config) report {
 	}
 	_ = os.Setenv("AMBI_RENDER_THREAD", renderThread)
 	_ = os.Setenv("AMBI_GPU_ERROR_DIALOG", "0")
-	// The profile sampler and the agent server would wake the app.
+	// The profile sampler, presentation probe, and agent server would wake the app.
 	_ = os.Unsetenv("AMBI_PROFILE")
+	_ = os.Unsetenv("AMBI_PRESENT_PROBE")
 	_ = os.Unsetenv("AMBI_AGENT")
 
 	_ = uibridge.IdleProbeSetActive(true)

@@ -23,6 +23,12 @@ type revokeOnConfigureSurface struct {
 
 func currentPresentationSubmitID() uint64 { return nextPresentationSubmitID.Load() }
 
+func enableMetricsForPresentationTest(w *windowRuntime) {
+	if w != nil && w.metricsState.recorder == nil {
+		w.metricsState.recorder = newMetricsRecorder(nil)
+	}
+}
+
 func (s *revokeOnConfigureSurface) Configure(int, int) error {
 	if s.onConfigure != nil {
 		s.onConfigure()

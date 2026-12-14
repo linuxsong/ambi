@@ -6,7 +6,9 @@
 [![CI](https://github.com/linuxsong/ambi/actions/workflows/ci.yml/badge.svg)](https://github.com/linuxsong/ambi/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A GPU-rendered UI framework for Go: GPUI-style retained views and fluent styling API, pure-Go Taffy flexbox and CSS Grid layout, `wgpu-native` rendering via `purego` (no cgo), and native windows, IME, and accessibility. Humans, agents, and headless tests share the same semantic tree and action model.
+**A GPU-accelerated UI framework for Go. Built for humans. Agent-native by design.**
+
+Cross-platform apps with native accessibility and a built-in agent protocol: GPUI-style retained views and fluent styling API, pure-Go Taffy flexbox and CSS Grid layout, `wgpu-native` rendering via `purego` (no cgo on desktop), and native windows, IME, and accessibility. Humans, AI agents, and headless tests share the same semantic tree and action model.
 
 > **Status:** v0 alpha (`v0.1.0-alpha.1`). APIs, minimum Go version, and pinned native library baselines may change between alpha releases; there is no `v1.0` stability commitment yet, and published tags are never moved. To track ongoing development on `main`, use `go get github.com/linuxsong/ambi@main`. See [CHANGELOG.md](CHANGELOG.md) for the full compatibility policy and migration notes.
 

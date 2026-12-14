@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"os"
 	"reflect"
 	"runtime/metrics"
 	"runtime/trace"
@@ -196,7 +197,10 @@ func (m *renderMetricsSubmit) applyAsyncPrepare(prepared renderMetricsSubmit) {
 	m.traceCtx = prepared.traceCtx
 }
 
-func (*windowRuntime) metricSubmissionInit() renderMetricsSubmit {
+func (w *windowRuntime) metricSubmissionInit() renderMetricsSubmit {
+	if w == nil || (w.metricsState.recorder == nil && os.Getenv("AMBI_PRESENT_PROBE") == "") {
+		return renderMetricsSubmit{}
+	}
 	return renderMetricsSubmit{submitID: nextPresentationSubmitID.Add(1)}
 }
 

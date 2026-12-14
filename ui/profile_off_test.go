@@ -19,6 +19,8 @@ func profileBenchmark(*testing.B, *Headless) func() { return func() {} }
 
 func currentPresentationSubmitID() uint64 { return 0 }
 
+func enableMetricsForPresentationTest(*windowRuntime) {}
+
 func TestProfileNeedsMetricsBuild(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv(profileEnv, dir)

@@ -447,6 +447,7 @@ func TestSortModelLogarithmicComplexityProof(t *testing.T) {
 	testexcl.Exclusive(t)
 	sizes := []int{300, 3000, 30000}
 	type metrics struct {
+		ops         int
 		steps       int
 		cmps        int
 		deltas      int
@@ -486,6 +487,10 @@ func TestSortModelLogarithmicComplexityProof(t *testing.T) {
 			var totalAllocs uint64
 			var elapsed time.Duration
 			var deltaCount int
+			ops := iters
+
+			const minWallSample = 20 * time.Millisecond
+			const maxAdaptiveOps = 50000
 
 			switch scenario {
 			case "RepositionEndpoints":
@@ -498,7 +503,8 @@ func TestSortModelLogarithmicComplexityProof(t *testing.T) {
 				var memBefore, memAfter runtime.MemStats
 				runtime.ReadMemStats(&memBefore)
 				t0 := time.Now()
-				for i := range iters {
+				ops = 0
+				for ops < maxAdaptiveOps {
 					key := sm.Key(0)
 					highScore += 10
 					m.SetByKey(key, dmItem{id: key, name: "moved", score: highScore})
@@ -506,7 +512,10 @@ func TestSortModelLogarithmicComplexityProof(t *testing.T) {
 					if sm.Key(n-1) != key {
 						t.Fatalf("repositioned key %s not at end", key)
 					}
-					_ = i
+					ops++
+					if ops >= iters && (ops%iters == 0) && time.Since(t0) >= minWallSample {
+						break
+					}
 				}
 				elapsed = time.Since(t0)
 				runtime.ReadMemStats(&memAfter)
@@ -577,9 +586,14 @@ func TestSortModelLogarithmicComplexityProof(t *testing.T) {
 				var memBefore, memAfter runtime.MemStats
 				runtime.ReadMemStats(&memBefore)
 				t0 := time.Now()
-				for i := range iters {
-					m.SetByKey(midKey, dmItem{id: midKey, name: fmt.Sprintf("v%d", i), score: midScore + (i%3 - 1)})
+				ops = 0
+				for ops < maxAdaptiveOps {
+					m.SetByKey(midKey, dmItem{id: midKey, name: fmt.Sprintf("v%d", ops), score: midScore + (ops%3 - 1)})
 					_ = sm.Len()
+					ops++
+					if ops >= iters && (ops%iters == 0) && time.Since(t0) >= minWallSample {
+						break
+					}
 				}
 				elapsed = time.Since(t0)
 				runtime.ReadMemStats(&memAfter)
@@ -590,18 +604,19 @@ func TestSortModelLogarithmicComplexityProof(t *testing.T) {
 			sm.core.stepCounter = nil
 			sm.core.cmpCounter = nil
 
-			avgSteps := totalSteps / iters
-			avgCmps := totalCmps / iters
+			avgSteps := totalSteps / ops
+			avgCmps := totalCmps / ops
 			results[scenario] = append(results[scenario], metrics{
+				ops:         ops,
 				steps:       avgSteps,
 				cmps:        avgCmps,
-				deltas:      deltaCount / iters,
-				nsPerOp:     float64(elapsed.Nanoseconds()) / float64(iters),
-				allocsPerOp: float64(totalAllocs) / float64(iters),
+				deltas:      deltaCount / ops,
+				nsPerOp:     float64(elapsed.Nanoseconds()) / float64(ops),
+				allocsPerOp: float64(totalAllocs) / float64(ops),
 			})
-			t.Logf("%s/%d: totalSteps/op=%d cmp/op=%d deltas/op=%d time/op=%.0fns allocs/op=%.2f",
-				scenario, n, avgSteps, avgCmps, deltaCount/iters,
-				float64(elapsed.Nanoseconds())/float64(iters), float64(totalAllocs)/float64(iters))
+			t.Logf("%s/%d: ops=%d totalSteps/op=%d cmp/op=%d deltas/op=%d time/op=%.0fns allocs/op=%.2f",
+				scenario, n, ops, avgSteps, avgCmps, deltaCount/ops,
+				float64(elapsed.Nanoseconds())/float64(ops), float64(totalAllocs)/float64(ops))
 		}
 	}
 
@@ -620,7 +635,10 @@ func TestSortModelLogarithmicComplexityProof(t *testing.T) {
 		if s30000.cmps > 2*int(math.Ceil(math.Log2(30000)))+6 {
 			t.Fatalf("%s compare calls/op=%d exceeded O(log n) bound", scenario, s30000.cmps)
 		}
-		if s30000.nsPerOp/max(s300.nsPerOp, 1) > 15.0 {
+		// Guard against coarse OS timer ticks (e.g. ~0.5 ms on Windows VMs) yielding
+		// elapsed=0ns for short fixed-size batches while still catching O(n) regressions.
+		floorNS := float64(time.Millisecond) / float64(max(s300.ops, 1))
+		if s30000.nsPerOp/max(s300.nsPerOp, floorNS) > 15.0 {
 			t.Fatalf("%s wall-time scaled excessively for 100x N: %.0fns -> %.0fns", scenario, s300.nsPerOp, s30000.nsPerOp)
 		}
 	}

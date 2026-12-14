@@ -101,9 +101,9 @@ func BenchmarkRadioGroupFrame(b *testing.B) {
 		for i := range b.N {
 			p := points[(i+1)%len(points)]
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Clicks: 1, Button: platform.PointerButtonPrimary})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Clicks: 1, Button: platform.PointerButtonPrimary})
 				h.w.produceFrame(true)
 			})
 		}

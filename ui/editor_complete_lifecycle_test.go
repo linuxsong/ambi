@@ -35,7 +35,7 @@ func TestEditorCompletionReplacementCancelsPress(t *testing.T) {
 	var oldClick func(*Cx)
 	h.do(func() {
 		oldClick = h.w.presentedNode(row).onClick
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Clicks: 1, Button: platform.PointerButtonPrimary})
 		if h.w.capture != row {
 			t.Errorf("captured %q, want %q", h.w.capture, row)
 		}
@@ -46,7 +46,7 @@ func TestEditorCompletionReplacementCancelsPress(t *testing.T) {
 		t.Fatalf("replacement rows = %v", rows)
 	}
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Clicks: 1, Button: platform.PointerButtonPrimary})
 		oldClick(nil) // a delayed activation must not target the replacement either
 	})
 	if value != "" || h.Find(row) == nil {

@@ -80,10 +80,10 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	if w.presented == nil || w.closed {
 		return
 	}
-	if e.Kind == platform.PointerDown || e.Kind == platform.PointerUp {
+	if e.Phase == platform.PointerDown || e.Phase == platform.PointerUp {
 		marks, ok := w.prepareDiscreteInput()
 		if !ok {
-			if e.Kind == platform.PointerUp && !w.closed {
+			if e.Phase == platform.PointerUp && !w.closed {
 				w.pointerUp(nil, Point{}, e, false)
 			}
 			return
@@ -92,20 +92,20 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	}
 	f := w.presented
 	if blocker, byFP := w.modalBlock(); blocker != nil || byFP {
-		if e.Kind == platform.PointerDown && e.Button == platform.ButtonLeft {
+		if e.Phase == platform.PointerDown && e.Button == platform.PointerButtonPrimary {
 			w.bounceModalBlock(blocker, byFP)
 		}
 		return
 	}
 	p := Point{e.X, e.Y}
-	w.pointerPos, w.pointerIn = p, e.Kind != platform.PointerLeave
+	w.pointerPos, w.pointerIn = p, e.Phase != platform.PointerLeave
 	w.clearMovedMenuKeyAt(f, p, !w.pointerIn)
 	w.pointerMods = Modifiers(e.Mods)
 	defer func() { w.pointerMods = 0 }()
 	if w.app.scrollbarPolicyKnown || f.autoHideScrollbars() {
 		defer w.scrollbarPointerChanged(f)
 	}
-	switch e.Kind {
+	switch e.Phase {
 	case platform.PointerMove:
 		if c := &w.textClick; c.id != "" && c.stop == nil && w.beyondDragThreshold(Point{c.event.X, c.event.Y}, p) {
 			w.cancelTextClick()
@@ -175,7 +175,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		}
 	case platform.PointerDown:
 		w.cancelTextClick()
-		primary := e.Button == platform.ButtonLeft
+		primary := e.Button == platform.PointerButtonPrimary
 		if primary {
 			w.suppressPress = false
 			w.linkPress.id = ""
@@ -192,21 +192,21 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			w.suppressPress = suppress
 		}
 		if w.titleBar != nil {
-			if e.Button == platform.ButtonLeft {
+			if e.Button == platform.PointerButtonPrimary {
 				w.titleBar.moveArmed = false
 			}
-			if region != windowDrag || w.suppressPress || e.Button != platform.ButtonLeft {
+			if region != windowDrag || w.suppressPress || e.Button != platform.PointerButtonPrimary {
 				w.titleBar.firstPress = time.Time{}
 			}
 		}
 		if region == windowControl {
-			if e.Button == platform.ButtonLeft {
+			if e.Button == platform.PointerButtonPrimary {
 				w.cancelDrag()
 				w.capturePress(regionNode)
 			}
 			return
 		}
-		if e.Button == platform.ButtonRight {
+		if e.Button == platform.PointerButtonSecondary {
 			var fallback *node
 			for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
 				if n.menuOpener == menuOpenerBlockedTab {
@@ -255,7 +255,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		if hit == nil {
 			return
 		}
-		if e.Button == platform.ButtonMiddle {
+		if e.Button == platform.PointerButtonMiddle {
 			w.middlePress = ""
 			if t := target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }); t != nil {
 				w.middlePress = t.id
@@ -272,7 +272,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			}
 			return
 		}
-		if e.Button != platform.ButtonLeft {
+		if e.Button != platform.PointerButtonPrimary {
 			return
 		}
 		if n, axis := f.scrollbarAt(hit, p, true); n != nil {
@@ -390,6 +390,24 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 }
 
 func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, deliver bool) {
+	if !deliver && e.Phase == platform.PointerCancel && e.Button == platform.PointerButtonNone {
+		w.hostCapture, w.hostCaptureBtn = "", 0
+		if w.titleBar != nil {
+			w.titleBar.moveArmed = false
+		}
+		w.middlePress = ""
+		w.suppressPress, w.linkPress.id = false, ""
+		w.scrollDrag, w.scrollDragX = "", false
+		if w.dnd != nil && !w.dnd.external {
+			w.endDrag(false)
+		}
+		if w.capture != "" {
+			id := w.releasePress(true)
+			w.clearCaptureState(id)
+			w.cancelTextClick()
+		}
+		return
+	}
 	if w.hostCapture != "" && e.Button == w.hostCaptureBtn {
 		id := w.hostCapture
 		w.hostCapture, w.hostCaptureBtn = "", 0
@@ -405,14 +423,14 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, de
 		}
 		return
 	}
-	if e.Button == platform.ButtonRight {
+	if e.Button == platform.PointerButtonSecondary {
 		return // Right presses open menus on down and do not own left capture.
 	}
-	if e.Button == platform.ButtonLeft && w.titleBar != nil && w.titleBar.moveArmed {
+	if e.Button == platform.PointerButtonPrimary && w.titleBar != nil && w.titleBar.moveArmed {
 		w.titleBar.moveArmed = false
 		return
 	}
-	if e.Button == platform.ButtonMiddle {
+	if e.Button == platform.PointerButtonMiddle {
 		id := w.middlePress
 		w.middlePress = ""
 		if deliver {
@@ -423,6 +441,9 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, de
 				}
 			}
 		}
+		return
+	}
+	if e.Button != platform.PointerButtonPrimary {
 		return
 	}
 	suppressed, linkPress := w.suppressPress, w.linkPress

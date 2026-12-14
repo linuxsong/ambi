@@ -19,9 +19,9 @@ func startEdge(r Rect, dir LayoutDirection) float32 {
 }
 
 func rightClickAt(h *Headless, p Point) {
-	for _, k := range []platform.PointerKind{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
+	for _, k := range []platform.PointerPhase{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: k, X: p.X, Y: p.Y, Clicks: 1, Button: platform.ButtonRight})
+			h.w.pointer(platform.PointerEvent{Phase: k, X: p.X, Y: p.Y, Clicks: 1, Button: platform.PointerButtonSecondary})
 		})
 	}
 }

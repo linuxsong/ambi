@@ -24,8 +24,10 @@ type seatDirectInput struct {
 // directPointer adapts one touch contact or tablet tool to the existing
 // pointer events. A seat keeps one drag owner across these devices.
 type directPointer struct {
-	window *window
-	x, y   float32
+	window    *window
+	typ       platform.PointerType
+	pointerID int
+	x, y      float32
 
 	lastWindow   *window // surface of the last press, retained across directLeave
 	lastX, lastY float32
@@ -48,6 +50,11 @@ func (s *inputSeat) touchCapabilities(enabled bool) {
 	}
 }
 
+func (s *inputSeat) allocPointerID() int {
+	s.nextPointerID++
+	return s.nextPointerID
+}
+
 func (s *inputSeat) touchEvent(op uint32, a []uintptr) {
 	switch op {
 	case 0: // down
@@ -58,6 +65,8 @@ func (s *inputSeat) touchEvent(op uint32, a []uintptr) {
 			}
 			s.primary = id
 			d := &s.touchPoint
+			d.typ = platform.PointerTouch
+			d.pointerID = s.allocPointerID()
 			d.window, d.x, d.y = s.p.windows[a[2]], inputFixed(a[4]), inputFixed(a[5])
 			d.at = inputTime(uint32(a[1]))
 			s.directDown(d, uint32(a[0]), uint32(a[1]))
@@ -156,8 +165,8 @@ func (s *inputSeat) directUp(d *directPointer, cancelled bool) {
 	w.pointerChrome(s.proxy, 0, e, platform.WindowRegionClient)
 	if !d.chromeOnly {
 		if cancelled {
-			e.Kind = platform.PointerCancel
 			d.clicks = 0
+			e = s.directEvent(d, platform.PointerCancel)
 		}
 		w.handler.Pointer(e)
 	}
@@ -172,8 +181,36 @@ func (s *inputSeat) directLeave(d *directPointer) {
 	}
 }
 
-func (s *inputSeat) directEvent(d *directPointer, kind platform.PointerKind) platform.PointerEvent {
-	return platform.PointerEvent{Kind: kind, X: d.x, Y: d.y, Button: platform.ButtonLeft, Clicks: d.clicks, Mods: s.mods, Time: d.at}
+func (s *inputSeat) directEvent(d *directPointer, phase platform.PointerPhase) platform.PointerEvent {
+	button := platform.PointerButtonNone
+	var held platform.PointerButtons
+	var clicks int
+	switch phase {
+	case platform.PointerDown:
+		button = platform.PointerButtonPrimary
+		held = platform.PointerButtonsPrimary
+		clicks = d.clicks
+	case platform.PointerUp:
+		button = platform.PointerButtonPrimary
+		clicks = d.clicks
+	case platform.PointerMove:
+		if s.directGrab == d {
+			held = platform.PointerButtonsPrimary
+		}
+	}
+	return platform.PointerEvent{
+		Phase:     phase,
+		Type:      d.typ,
+		Primary:   true,
+		PointerID: d.pointerID,
+		X:         d.x,
+		Y:         d.y,
+		Button:    button,
+		Buttons:   held,
+		Clicks:    clicks,
+		Mods:      s.mods,
+		Time:      d.at,
+	}
 }
 
 type tabletTool struct {
@@ -257,6 +294,8 @@ func (s *inputSeat) tabletToolEvent(t *tabletTool, op uint32, a []uintptr) {
 	d := &t.directPointer
 	switch op {
 	case 6: // proximity_in
+		d.typ = platform.PointerPen
+		d.pointerID = s.allocPointerID()
 		d.window = s.p.windows[a[2]]
 	case 7: // proximity_out
 		t.leaving = true

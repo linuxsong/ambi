@@ -220,7 +220,7 @@ func TestActiveCursorWithoutMove(t *testing.T) {
 	h.do(func() { h.w.plat = fw })
 	p, _ := h.center("pan")
 	for _, step := range []struct {
-		kind platform.PointerKind
+		kind platform.PointerPhase
 		want platform.Cursor
 	}{{pMove, platform.CursorGrab}, {pDown, platform.CursorGrabbing}, {pUp, platform.CursorGrab}} {
 		var got platform.Cursor
@@ -913,10 +913,10 @@ func TestTooltipAndContextMenu(t *testing.T) {
 	}
 	p, _ := h.center("root/area")
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonRight})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonSecondary})
 	})
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonRight})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonSecondary})
 	})
 	n := h.Find("root/area/copy")
 	if n == nil || n.Bounds[0] != p.X+1 || n.Bounds[1] != p.Y+1 { // inside the menu's 1px border

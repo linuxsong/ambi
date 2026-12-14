@@ -107,23 +107,23 @@ func TestTextHelpers(t *testing.T) {
 func TestClickCounter(t *testing.T) {
 	var c clickCounter
 	steps := []struct {
-		b    platform.MouseButton
+		b    platform.PointerButton
 		t    uint32
 		x, y float32
 		intv time.Duration
 		want int
 	}{
-		{platform.ButtonLeft, 1000, 10, 10, 0, 1},
-		{platform.ButtonLeft, 1450, 12, 9, 0, 2},   // within default 500ms fallback and slop
-		{platform.ButtonLeft, 1800, 13, 10, 0, 3},  // measured from the previous press
-		{platform.ButtonLeft, 2350, 13, 10, 0, 1},  // > 500ms default resets
-		{platform.ButtonLeft, 2450, 30, 10, 0, 1},  // moved too far
-		{platform.ButtonRight, 2500, 30, 10, 0, 1}, // other button
-		{platform.ButtonRight, 2600, 30, 10, 0, 2},
-		{platform.ButtonRight, 2900, 30, 10, 250 * time.Millisecond, 1}, // > custom 250ms resets
-		{platform.ButtonRight, 3450, 30, 10, 600 * time.Millisecond, 2}, // <= custom 600ms groups
-		{platform.ButtonRight, 0xfffffff0, 30, 10, 0, 1},                // time going backwards (wrap) resets
-		{platform.ButtonRight, 0x00000100, 30, 10, 0, 2},                // wrapped forward by 272 ms
+		{platform.PointerButtonPrimary, 1000, 10, 10, 0, 1},
+		{platform.PointerButtonPrimary, 1450, 12, 9, 0, 2},    // within default 500ms fallback and slop
+		{platform.PointerButtonPrimary, 1800, 13, 10, 0, 3},   // measured from the previous press
+		{platform.PointerButtonPrimary, 2350, 13, 10, 0, 1},   // > 500ms default resets
+		{platform.PointerButtonPrimary, 2450, 30, 10, 0, 1},   // moved too far
+		{platform.PointerButtonSecondary, 2500, 30, 10, 0, 1}, // other button
+		{platform.PointerButtonSecondary, 2600, 30, 10, 0, 2},
+		{platform.PointerButtonSecondary, 2900, 30, 10, 250 * time.Millisecond, 1}, // > custom 250ms resets
+		{platform.PointerButtonSecondary, 3450, 30, 10, 600 * time.Millisecond, 2}, // <= custom 600ms groups
+		{platform.PointerButtonSecondary, 0xfffffff0, 30, 10, 0, 1},                // time going backwards (wrap) resets
+		{platform.PointerButtonSecondary, 0x00000100, 30, 10, 0, 2},                // wrapped forward by 272 ms
 	}
 	for i, s := range steps {
 		if got := c.press(s.b, s.t, s.x, s.y, s.intv); got != s.want {
@@ -131,19 +131,28 @@ func TestClickCounter(t *testing.T) {
 		}
 	}
 	c.reset()
-	if got := c.press(platform.ButtonRight, 0x110, 30, 10, 0); got != 1 {
+	if got := c.press(platform.PointerButtonSecondary, 0x110, 30, 10, 0); got != 1 {
 		t.Fatalf("after reset clicks = %d", got)
 	}
 }
 
 func TestButtonsAndScroll(t *testing.T) {
-	for button, want := range map[uint32]platform.MouseButton{1: platform.ButtonLeft, 2: platform.ButtonMiddle, 3: platform.ButtonRight} {
+	for button, want := range map[uint32]platform.PointerButton{
+		1: platform.PointerButtonPrimary,
+		2: platform.PointerButtonMiddle,
+		3: platform.PointerButtonSecondary,
+		8: platform.PointerButtonBack,
+		9: platform.PointerButtonForward,
+	} {
 		if got, ok := pointerButton(button); !ok || got != want {
 			t.Errorf("pointerButton(%d) = %v, %v", button, got, ok)
 		}
 	}
 	if _, ok := pointerButton(4); ok {
 		t.Error("button 4 is a wheel")
+	}
+	if _, ok := pointerButton(10); ok {
+		t.Error("button 10 is unmapped")
 	}
 	for button, want := range map[uint32][2]float32{4: {0, -scrollLine}, 5: {0, scrollLine}, 6: {-scrollLine, 0}, 7: {scrollLine, 0}} {
 		dx, dy, ok := scrollDelta(button)

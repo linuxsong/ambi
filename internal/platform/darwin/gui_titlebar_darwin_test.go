@@ -210,7 +210,7 @@ func TestGUIOverlayTitleBarPointer(t *testing.T) {
 	rec.get(func() {
 		downs := []int{}
 		for _, event := range rec.pointers {
-			if event.Kind == platform.PointerDown {
+			if event.Phase == platform.PointerDown {
 				downs = append(downs, event.Clicks)
 			}
 		}

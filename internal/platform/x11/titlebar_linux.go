@@ -484,7 +484,16 @@ func (w *window) pointerMove(x, y int32, state uint32, at time.Time) {
 		w.setResizeCursor(w.resizeEdgeAt(lx, ly))
 	}
 	// As on Wayland, motion over the resize strip still updates content hover.
-	w.h.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: lx, Y: ly, Mods: modifiersFromState(state), Time: at})
+	w.h.Pointer(platform.PointerEvent{
+		Phase:   platform.PointerMove,
+		Type:    platform.PointerMouse,
+		Primary: true,
+		X:       lx,
+		Y:       ly,
+		Buttons: w.buttons,
+		Mods:    modifiersFromState(state),
+		Time:    at,
+	})
 }
 
 func (w *window) setResizeCursor(edge linuxdesktop.ResizeEdge) {

@@ -10,16 +10,22 @@ import (
 // Drag presses the left button at (x0, y0), moves to (x1, y1) in a few
 // steps and releases there, like a user dragging.
 func (h *Headless) Drag(x0, y0, x1, y1 float32) {
-	ev := func(kind platform.PointerKind, x, y float32) {
-		h.do(func() { h.w.pointer(platform.PointerEvent{Kind: kind, X: x, Y: y, Clicks: 1}) })
+	ev := func(phase platform.PointerPhase, held platform.PointerButtons, x, y float32) {
+		btn := platform.PointerButtonNone
+		if phase == platform.PointerDown || phase == platform.PointerUp {
+			btn = platform.PointerButtonPrimary
+		}
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Phase: phase, Primary: true, X: x, Y: y, Button: btn, Buttons: held, Clicks: 1})
+		})
 	}
-	ev(platform.PointerMove, x0, y0)
-	ev(platform.PointerDown, x0, y0)
+	ev(platform.PointerMove, 0, x0, y0)
+	ev(platform.PointerDown, platform.PointerButtonsPrimary, x0, y0)
 	for i := 1; i <= 4; i++ {
 		t := float32(i) / 4
-		ev(platform.PointerMove, x0+(x1-x0)*t, y0+(y1-y0)*t)
+		ev(platform.PointerMove, platform.PointerButtonsPrimary, x0+(x1-x0)*t, y0+(y1-y0)*t)
 	}
-	ev(platform.PointerUp, x1, y1)
+	ev(platform.PointerUp, 0, x1, y1)
 }
 
 // PressAt moves the pointer to (x, y) and presses the left button there,
@@ -45,9 +51,17 @@ func (h *Headless) ClickWith(id string, mods Modifiers) error {
 	if err != nil {
 		return err
 	}
-	for _, k := range []platform.PointerKind{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
+	for _, k := range []platform.PointerPhase{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
+		btn := platform.PointerButtonNone
+		var held platform.PointerButtons
+		if k == platform.PointerDown || k == platform.PointerUp {
+			btn = platform.PointerButtonPrimary
+		}
+		if k == platform.PointerDown {
+			held = platform.PointerButtonsPrimary
+		}
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: k, X: p.X, Y: p.Y, Clicks: 1, Mods: platform.Modifiers(mods)})
+			h.w.pointer(platform.PointerEvent{Phase: k, Primary: true, X: p.X, Y: p.Y, Button: btn, Buttons: held, Clicks: 1, Mods: platform.Modifiers(mods)})
 		})
 	}
 	return nil
@@ -115,8 +129,18 @@ func (h *Headless) DragTo(src, dst string) error {
 	return nil
 }
 
-func (h *Headless) pointerAt(kind platform.PointerKind, p Point) {
-	h.do(func() { h.w.pointer(platform.PointerEvent{Kind: kind, X: p.X, Y: p.Y, Clicks: 1}) })
+func (h *Headless) pointerAt(phase platform.PointerPhase, p Point) {
+	btn := platform.PointerButtonNone
+	var held platform.PointerButtons
+	if phase == platform.PointerDown || phase == platform.PointerUp {
+		btn = platform.PointerButtonPrimary
+	}
+	if phase == platform.PointerDown {
+		held = platform.PointerButtonsPrimary
+	}
+	h.do(func() {
+		h.w.pointer(platform.PointerEvent{Phase: phase, Primary: true, X: p.X, Y: p.Y, Button: btn, Buttons: held, Clicks: 1})
+	})
 }
 
 // bounds returns the visible part of an element (window coordinates).

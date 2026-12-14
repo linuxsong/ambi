@@ -259,7 +259,7 @@ func TestWin32OverlayPointer(t *testing.T) {
 			h.moveTo(h.screen(w, x, y))
 			h.waitFor(fmt.Sprintf("move to (%.0f, %.0f)", x, y), func() bool {
 				e := lastPointer(r)
-				return e.Kind == platform.PointerMove && near(e.X, x) && near(e.Y, y)
+				return e.Phase == platform.PointerMove && near(e.X, x) && near(e.Y, y)
 			}, dump)
 		}
 		h.moveTo(outside)
@@ -270,43 +270,43 @@ func TestWin32OverlayPointer(t *testing.T) {
 		move(300, 22) // client to a drawn button
 		h.do(func() {
 			for _, e := range r.pointers {
-				if e.Kind == platform.PointerLeave {
+				if e.Phase == platform.PointerLeave {
 					t.Errorf("leave while crossing the client and non-client boundary: %s", dump())
 					break
 				}
 			}
 		})
 
-		defer h.button(platform.ButtonLeft, false)
+		defer h.button(platform.PointerButtonPrimary, false)
 		for _, x := range []float32{300, 350, 395} {
 			move(x, 22)
 			h.do(func() { r.pointers = nil })
-			h.button(platform.ButtonLeft, true)
+			h.button(platform.PointerButtonPrimary, true)
 			h.waitFor(fmt.Sprintf("caption button down at x %.0f", x), func() bool {
-				return slices.Equal(buttonLog(r.pointers), []string{"down0x1"}) && call(procGetCapture) == w.hwnd
+				return slices.Equal(buttonLog(r.pointers), []string{"down1x1"}) && call(procGetCapture) == w.hwnd
 			}, dump)
 			if x == 300 {
 				h.moveTo(outside)
 				h.waitFor("move under caption button capture", func() bool {
 					e := lastPointer(r)
-					return e.Kind == platform.PointerMove && e.X < 0 && e.Y < 0
+					return e.Phase == platform.PointerMove && e.X < 0 && e.Y < 0
 				}, dump)
 			}
-			h.button(platform.ButtonLeft, false)
+			h.button(platform.PointerButtonPrimary, false)
 			h.waitFor("caption button up", func() bool {
 				return len(buttonLog(r.pointers)) >= 2 && call(procGetCapture) == 0
 			}, dump)
 			if x == 300 {
 				h.waitFor("leave after release outside the window", func() bool {
-					return lastPointer(r).Kind == platform.PointerLeave
+					return lastPointer(r).Phase == platform.PointerLeave
 				}, dump)
 			}
 			h.do(func() {
-				if got := buttonLog(r.pointers); !slices.Equal(got, []string{"down0x1", "up0x1"}) {
+				if got := buttonLog(r.pointers); !slices.Equal(got, []string{"down1x1", "up1x1"}) {
 					t.Errorf("button at x %.0f: events %v", x, got)
 				}
 				for _, e := range r.pointers {
-					switch e.Kind {
+					switch e.Phase {
 					case platform.PointerDown:
 						if !near(e.X, x) || !near(e.Y, 22) {
 							t.Errorf("button at x %.0f: down at (%v, %v)", x, e.X, e.Y)
@@ -325,15 +325,15 @@ func TestWin32OverlayPointer(t *testing.T) {
 
 		move(80, 22)
 		h.do(func() { r.pointers = nil })
-		h.click(platform.ButtonRight)
+		h.click(platform.PointerButtonSecondary)
 		h.waitFor("caption right click", func() bool { return len(buttonLog(r.pointers)) >= 2 }, dump)
 		h.do(func() {
-			if got := buttonLog(r.pointers); !slices.Equal(got, []string{"down1x1", "up1x1"}) || h.menuMode() {
+			if got := buttonLog(r.pointers); !slices.Equal(got, []string{"down2x1", "up2x1"}) || h.menuMode() {
 				t.Errorf("caption right click: events %v, native menu open %v", got, h.menuMode())
 			}
 		})
 		h.moveTo(outside)
-		h.waitFor("leave from caption", func() bool { return lastPointer(r).Kind == platform.PointerLeave }, dump)
+		h.waitFor("leave from caption", func() bool { return lastPointer(r).Phase == platform.PointerLeave }, dump)
 	})
 }
 
@@ -361,14 +361,14 @@ func TestWin32OverlayDragAndDoubleClick(t *testing.T) {
 			h.moveTo(pt)
 			h.waitFor("pointer over the caption", func() bool {
 				e := lastPointer(r)
-				return e.Kind == platform.PointerMove && near(e.X, x) && near(e.Y, 20)
+				return e.Phase == platform.PointerMove && near(e.X, x) && near(e.Y, 20)
 			}, h.threadState)
 			return pt
 		}
 		start := moveToCaption(90)
 		h.ensureForeground(w)
-		h.button(platform.ButtonLeft, true)
-		defer h.button(platform.ButtonLeft, false)
+		h.button(platform.PointerButtonPrimary, true)
+		defer h.button(platform.PointerButtonPrimary, false)
 		h.moveTo(point{start.x + 60, start.y + 30})
 		if !h.poll(5*time.Second, func() bool { return w.inSizeMove }) {
 			var held bool
@@ -381,17 +381,17 @@ func TestWin32OverlayDragAndDoubleClick(t *testing.T) {
 			// test is about the move loop, so press once more in front.
 			t.Logf("no caption move loop and the window lost the foreground; pressing again; %s", h.threadState())
 			keepTrace()
-			h.button(platform.ButtonLeft, false)
+			h.button(platform.PointerButtonPrimary, false)
 			h.activate(w)
 			start = moveToCaption(90)
-			h.button(platform.ButtonLeft, true)
+			h.button(platform.PointerButtonPrimary, true)
 			h.moveTo(point{start.x + 60, start.y + 30})
 			h.waitFor("caption move loop after pressing again", func() bool { return w.inSizeMove }, h.threadState)
 		}
 		h.do(w.RequestFrame)
 		h.waitFor("frame inside the caption move loop", func() bool { return w.inSizeMove && len(r.frames) > 0 })
 		h.moveTo(point{start.x + 90, start.y + 40})
-		h.button(platform.ButtonLeft, false)
+		h.button(platform.PointerButtonPrimary, false)
 		h.waitFor("moved window", func() bool { return !w.inSizeMove && windowRect(w.hwnd) != initial })
 
 		moveToCaption(140)
@@ -399,14 +399,14 @@ func TestWin32OverlayDragAndDoubleClick(t *testing.T) {
 		// it finish tracking that click before injecting the next press.
 		doubleClickTime := time.Duration(call(procGetDoubleClickTime)) * time.Millisecond
 		gap := min(35*time.Millisecond, doubleClickTime/5)
-		h.button(platform.ButtonLeft, true)
+		h.button(platform.PointerButtonPrimary, true)
 		time.Sleep(gap)
-		h.button(platform.ButtonLeft, false)
+		h.button(platform.PointerButtonPrimary, false)
 		if !h.poll(doubleClickTime/2, func() bool { return call(procGetCapture) == 0 }) {
 			h.fatalf("caption kept the capture after the first click")
 		}
 		time.Sleep(gap)
-		h.click(platform.ButtonLeft)
+		h.click(platform.PointerButtonPrimary)
 		h.waitFor("caption double-click maximized the window", w.Maximized, h.threadState)
 		h.do(func() {
 			if got := buttonLog(r.pointers); len(got) != 0 {
@@ -494,7 +494,7 @@ func TestWin32OverlaySystemMenu(t *testing.T) {
 			h.fatalf("system menu Close command has no clickable rectangle: %v", closeItem)
 		}
 		h.moveTo(point{(closeItem.left + closeItem.right) / 2, (closeItem.top + closeItem.bottom) / 2})
-		h.click(platform.ButtonLeft)
+		h.click(platform.PointerButtonPrimary)
 		h.waitFor("system Close command", func() bool { return r.closeRequests == 1 }, h.threadState)
 		h.do(func() {
 			r.onFrame = nil

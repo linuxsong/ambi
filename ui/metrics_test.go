@@ -43,7 +43,7 @@ func TestFrameMetricsInputAttribution(t *testing.T) {
 		})
 		h.do(func() {
 			p := points[0]
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
 			h.w.invalidate(root) // force an ordinary frame even after paint-only hover is optimized
 			h.w.produceFrame(true)
 		})

@@ -214,7 +214,7 @@ func TestWin32InputMethod(t *testing.T) {
 		if call(procGetForegroundWindow) != w.hwnd {
 			h.activate(w)
 		}
-		h.click(platform.ButtonLeft)
+		h.click(platform.PointerButtonPrimary)
 		h.waitLog(r, mark, "the press", logged("down"))
 		h.checkLog(r, mark, "click while composing", `preedit "" 0`, `text "nihao"`, "down")
 		if s := h.pendingComposition(w); s != "" {
@@ -452,7 +452,7 @@ func TestWin32Pinyin(t *testing.T) {
 		typeLetters("nihao")
 		settle()
 		h.moveTo(h.screen(w, clickX, clickY))
-		h.click(platform.ButtonLeft)
+		h.click(platform.PointerButtonPrimary)
 		h.waitLog(r, mark, "the press", logged("down"))
 		h.do(func() {
 			log := r.log[mark:]

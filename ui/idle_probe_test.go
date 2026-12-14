@@ -414,7 +414,7 @@ func TestIdleProbeExternalEventKinds(t *testing.T) {
 	ph := (*platformHandler)(h.w)
 	ae := (*appEvents)(h.app)
 
-	h.do(func() { ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 1, Y: 1}) })
+	h.do(func() { ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 1, Y: 1}) })
 	if s := idleProbeSnapshot(); s.ExternalEvents != 0 {
 		t.Fatalf("inactive probe recorded %d external events", s.ExternalEvents)
 	}
@@ -424,7 +424,7 @@ func TestIdleProbeExternalEventKinds(t *testing.T) {
 		kind uibridge.ExternalEventMask
 		fire func()
 	}{
-		{uibridge.ExtEventPointer, func() { ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 10, Y: 10}) }},
+		{uibridge.ExtEventPointer, func() { ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 10, Y: 10}) }},
 		{uibridge.ExtEventKey, func() { ph.Key(platform.KeyEvent{Down: true, Key: "a", Text: "a"}) }},
 		{uibridge.ExtEventKey, func() { ph.Text("a") }},
 		{uibridge.ExtEventScroll, func() { ph.Scroll(platform.ScrollEvent{DY: 1}) }},

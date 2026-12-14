@@ -131,7 +131,7 @@ func TestOcclusionWakeSignals(t *testing.T) {
 	}{
 		{"platform frame", func(h *platformHandler) { h.Frame(platform.FrameInfo{}) }, 0, 0}, // already a frame
 		{"focus", func(h *platformHandler) { h.FocusChanged(true) }, 0, 1},                   // WindowActive is fine-grained; static roots stay clean
-		{"pointer", func(h *platformHandler) { h.Pointer(platform.PointerEvent{Kind: platform.PointerMove}) }, 0, 1},
+		{"pointer", func(h *platformHandler) { h.Pointer(platform.PointerEvent{Phase: platform.PointerMove}) }, 0, 1},
 		{"key", func(h *platformHandler) { h.Key(platform.KeyEvent{Key: "F12", Down: true}) }, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -253,7 +253,7 @@ func TestOcclusionRetriesAfterShowingHiddenWindow(t *testing.T) {
 		w.markDirty()
 		ph.Frame(platform.FrameInfo{})
 		requests := p.requests
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove})
 		ph.Key(platform.KeyEvent{Key: "F12", Down: true})
 		ph.Frame(platform.FrameInfo{})
 		if p.requests != requests || p.renders != 0 || len(w.app.timers) != 0 {
@@ -333,7 +333,7 @@ func TestOcclusionStaleFrameIgnoresIndicatorSkip(t *testing.T) {
 		// with PointerMove: resumeThrottledAnimation must restore the request immediately
 		// and indicator skip must not drop the stale presentation.
 		p.covered = false
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: -10, Y: -10})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: -10, Y: -10})
 		if !w.needsFrame || !w.repaint || w.animThrottledPending {
 			t.Fatalf("uncovered wake did not resume throttled animation: needs=%v repaint=%v pending=%v",
 				w.needsFrame, w.repaint, w.animThrottledPending)

@@ -126,11 +126,11 @@ func TestForwardHoverPressStaticZeroFrames(t *testing.T) {
 				}
 				// Press and release on static node must also allocate nothing and emit zero frames.
 				p := h.w.presentedNode(id).bounds.Center()
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
 				if h.w.paintOnly || len(h.w.paintIDs) != 0 || h.w.needsFrame || len(h.w.styleDirty) != 0 {
 					t.Fatalf("pressing static %q marked paint/dirty state", id)
 				}
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: p.X, Y: p.Y})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y})
 				if h.w.paintOnly || len(h.w.paintIDs) != 0 || h.w.needsFrame || len(h.w.styleDirty) != 0 {
 					t.Fatalf("releasing static %q marked paint/dirty state", id)
 				}
@@ -260,7 +260,7 @@ func TestForwardHoverSubscriptionSpecialContexts(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: closeCenter.X, Y: closeCenter.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: closeCenter.X, Y: closeCenter.Y, Clicks: 1})
 			if !h.w.isPressed(closeID) {
 				t.Error("titlebar close button did not capture press")
 			}
@@ -626,11 +626,11 @@ func TestForwardHoverMenuWebViewAndRichConsumers(t *testing.T) {
 			}
 			firstCenter = h.w.presented.windowBounds(h.w.presentedNode("root/btn/menu/first")).Center()
 			disabledCenter = h.w.presented.windowBounds(h.w.presentedNode("root/btn/menu/disabled")).Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: disabledCenter.X, Y: disabledCenter.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: disabledCenter.X, Y: disabledCenter.Y, Clicks: 1})
 			if st := h.w.states["root/btn"]; st != nil && st.menu != nil && st.menu.keyAt != nil {
 				t.Errorf("PointerDown on disabled menu item left stale menu.keyAt=%v", *st.menu.keyAt)
 			}
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: disabledCenter.X, Y: disabledCenter.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: disabledCenter.X, Y: disabledCenter.Y, Clicks: 1})
 		})
 		movePointer(h, firstCenter)
 		h.do(func() {
@@ -824,12 +824,12 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 		h.do(func() {
 			n := h.w.presentedNode("root/sel")
 			p := Point{X: n.bounds.X + n.bounds.Width - 2, Y: n.bounds.Y + n.bounds.Height/2}
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
 			if h.w.paintOnly || len(h.w.paintIDs) != 0 || len(h.w.styleDirty) != 0 {
 				t.Errorf("static selectable PointerDown triggered markPaintState/styleDirty: paintOnly=%v paintIDs=%v styleDirty=%v",
 					h.w.paintOnly, h.w.paintIDs, h.w.styleDirty)
 			}
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: p.X, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y})
 			if h.w.paintOnly || len(h.w.paintIDs) != 0 || len(h.w.styleDirty) != 0 {
 				t.Errorf("static selectable PointerUp triggered markPaintState/styleDirty: paintOnly=%v paintIDs=%v styleDirty=%v",
 					h.w.paintOnly, h.w.paintIDs, h.w.styleDirty)
@@ -840,7 +840,7 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 		p := pressStatic()
 		h.do(func() {
 			beforeGen := h.w.gen
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: p.X, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y})
 			if h.w.capture != "" || h.w.states["root/sel"].pressed || h.w.paintOnly || len(h.w.paintIDs) != 0 || h.w.needsFrame || h.w.gen != beforeGen {
 				t.Error("static selectable PointerUp emitted paint/frame or kept pressed")
 			}
@@ -906,8 +906,8 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 				return
 			}
 			p := btn.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
 			if !h.w.paintOnly || !h.w.paintIDs["root/act"] {
 				t.Errorf("ActiveStyle PointerDown did not markPaintState: paintOnly=%v ids=%v", h.w.paintOnly, h.w.paintIDs)
 			}
@@ -925,7 +925,7 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 		})
 		h.do(func() {
 			p := h.w.presentedNode("root/act").bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
 		})
 		expectBg(t, h, "root/act", RGB(0x993355))
 		h.do(func() {
@@ -941,8 +941,8 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 		// Commit-time capture cancellation when becoming disabled clears pressed mirror without stale capture.
 		h.do(func() {
 			p := h.w.presentedNode("root/act").bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
 		})
 		update(h, v, func() { disableBtn = true })
 		h.do(func() {
@@ -955,8 +955,8 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 		h.Focus("root/act")
 		h.do(func() {
 			p := h.w.presentedNode("root/act").bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
 		})
 		expectBg(t, h, "root/act", RGB(0x993355))
 		h.do(func() {

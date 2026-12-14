@@ -107,10 +107,10 @@ func (w *windowRuntime) pointerLeft(old, now []string) {
 // HoverAt moves the pointer to a window position without pressing a
 // button, like a user moving the mouse (hover styles, OnPointerMove).
 func (h *Headless) HoverAt(x, y float32) {
-	h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: x, Y: y}) })
+	h.do(func() { h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, Primary: true, X: x, Y: y}) })
 }
 
 // LeaveWindow moves the pointer out of the window (OnPointerLeave).
 func (h *Headless) LeaveWindow() {
-	h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerLeave}) })
+	h.do(func() { h.w.pointer(platform.PointerEvent{Phase: platform.PointerLeave, Primary: true}) })
 }

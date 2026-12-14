@@ -576,7 +576,7 @@ func BenchmarkLargeTreeHover(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				h.do(func() {
 					p := points[i%len(points)]
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
 					h.w.produceFrame(true)
 				})
 			}
@@ -667,7 +667,7 @@ func BenchmarkListHover(b *testing.B) {
 			for i := range b.N {
 				h.do(func() {
 					p := points[i%len(points)]
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
 					h.w.produceFrame(true)
 				})
 			}
@@ -1133,7 +1133,7 @@ func BenchmarkTextUnderlineHover(b *testing.B) {
 	for i := range b.N {
 		h.do(func() {
 			p := points[i%len(points)]
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
 			h.w.produceFrame(true)
 		})
 	}

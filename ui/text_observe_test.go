@@ -365,8 +365,8 @@ func TestTextFromSelectableStyledAndLayoutResize(t *testing.T) {
 	pt := selectableTextPoint(h, "root/sel", 0, 1)
 	h.ClickAt(pt.X, pt.Y)
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Clicks: 2})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Clicks: 2})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: pt.X, Y: pt.Y, Clicks: 2, Button: platform.PointerButtonPrimary})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: pt.X, Y: pt.Y, Clicks: 2, Button: platform.PointerButtonPrimary})
 	})
 	_ = clicks
 	_ = h.App().WriteClipboard(DataPackage{})

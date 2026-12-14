@@ -40,7 +40,7 @@ func windowControlStyleForBuild(build uint32) platform.WindowControlStyle {
 // rectangle.
 type clickCounter struct {
 	valid  bool
-	button platform.MouseButton
+	button platform.PointerButton
 	time   uint32 // GetMessageTime milliseconds (wraps)
 	x, y   int32  // physical pixels
 	count  int
@@ -50,7 +50,7 @@ type clickCounter struct {
 // click count: 1 for a new sequence, n+1 when the same button is pressed
 // again within maxTime milliseconds and inside a slopX by slopY rectangle
 // centered on the previous press.
-func (c *clickCounter) press(b platform.MouseButton, t uint32, x, y int32, maxTime uint32, slopX, slopY int32) int {
+func (c *clickCounter) press(b platform.PointerButton, t uint32, x, y int32, maxTime uint32, slopX, slopY int32) int {
 	dx, dy := abs32(x-c.x), abs32(y-c.y)
 	if c.valid && c.button == b && t-c.time <= maxTime && 2*dx <= slopX && 2*dy <= slopY {
 		c.count++
@@ -64,26 +64,30 @@ func (c *clickCounter) press(b platform.MouseButton, t uint32, x, y int32, maxTi
 func (c *clickCounter) reset() { c.valid = false }
 
 type mouseCapture struct {
-	buttons    uint8 // bit per held MouseButton
-	downClicks [3]int
+	buttons    platform.PointerButtons
+	downClicks [platform.PointerButtonCount]int
 	clicks     clickCounter
 }
 
-// cancel releases outside the hit tree with no clicks. PointerLeave alone
-// would leave the UI's press active. Retire the whole chord first so nested
-// input can establish a new capture without losing its presses or clicks.
+// cancel retires the full held-button chord first so nested input can establish
+// a new capture cleanly, then emits a single whole-stream PointerCancel outside
+// the hit tree.
 func (c *mouseCapture) cancel(mods platform.Modifiers, send func(platform.PointerEvent) bool) {
-	held := c.buttons
-	c.buttons, c.downClicks = 0, [3]int{}
-	c.clicks.reset()
-	for b := platform.ButtonLeft; b <= platform.ButtonMiddle; b++ {
-		if held&(1<<b) == 0 || c.buttons&(1<<b) != 0 {
-			continue
-		}
-		if !send(platform.PointerEvent{Kind: platform.PointerUp, X: -1, Y: -1, Button: b, Mods: mods}) {
-			return
-		}
+	if c.buttons == 0 {
+		return
 	}
+	c.buttons, c.downClicks = 0, [platform.PointerButtonCount]int{}
+	c.clicks.reset()
+	send(platform.PointerEvent{
+		Phase:   platform.PointerCancel,
+		Type:    platform.PointerMouse,
+		Primary: true,
+		X:       -1,
+		Y:       -1,
+		Button:  platform.PointerButtonNone,
+		Buttons: 0,
+		Mods:    mods,
+	})
 }
 
 func abs32(v int32) int32 {

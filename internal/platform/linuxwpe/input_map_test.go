@@ -35,16 +35,25 @@ func TestMapCursorName(t *testing.T) {
 }
 
 func TestMapModifiersAndButtons(t *testing.T) {
-	if got := MapButton(platform.ButtonLeft); got != wpeButtonPrimary {
-		t.Fatalf("ButtonLeft = %d, want %d", got, wpeButtonPrimary)
+	if got := MapButton(platform.PointerButtonPrimary); got != wpeButtonPrimary {
+		t.Fatalf("PointerButtonPrimary = %d, want %d", got, wpeButtonPrimary)
 	}
-	if got := MapButton(platform.ButtonMiddle); got != wpeButtonMiddle {
-		t.Fatalf("ButtonMiddle = %d, want %d", got, wpeButtonMiddle)
+	if got := MapButton(platform.PointerButtonMiddle); got != wpeButtonMiddle {
+		t.Fatalf("PointerButtonMiddle = %d, want %d", got, wpeButtonMiddle)
 	}
-	if got := MapButton(platform.ButtonRight); got != wpeButtonSecondary {
-		t.Fatalf("ButtonRight = %d, want %d", got, wpeButtonSecondary)
+	if got := MapButton(platform.PointerButtonSecondary); got != wpeButtonSecondary {
+		t.Fatalf("PointerButtonSecondary = %d, want %d", got, wpeButtonSecondary)
 	}
-	mods := MapModifiers(platform.ModCtrl|platform.ModShift|platform.ModAlt|platform.ModCmd, ButtonModifierBit(platform.ButtonLeft))
+	if got := MapButton(platform.PointerButtonBack); got != wpeButtonBack {
+		t.Fatalf("PointerButtonBack = %d, want %d", got, wpeButtonBack)
+	}
+	if got := MapButton(platform.PointerButtonForward); got != wpeButtonForward {
+		t.Fatalf("PointerButtonForward = %d, want %d", got, wpeButtonForward)
+	}
+	if got := MapButton(platform.PointerButtonNone); got != 0 {
+		t.Fatalf("PointerButtonNone = %d, want 0", got)
+	}
+	mods := MapModifiers(platform.ModCtrl|platform.ModShift|platform.ModAlt|platform.ModCmd, ButtonModifierBit(platform.PointerButtonPrimary))
 	want := wpeModCtrl | wpeModShift | wpeModAlt | wpeModMeta | wpeModButton1
 	if mods != want {
 		t.Fatalf("MapModifiers = %#x, want %#x", mods, want)

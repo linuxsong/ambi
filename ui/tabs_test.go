@@ -562,14 +562,14 @@ func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
 		// 1. Middle press on tab A, revoke Closable(false) across frame, then release.
 		ptA := centerOf("tabs/a")
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ptA.X, Y: ptA.Y, Button: platform.ButtonMiddle, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: ptA.X, Y: ptA.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 		})
 		update(h, v, func() { closableA = false })
 		h.do(func() {
 			if h.w.middlePress != "" {
 				t.Fatalf("expected middlePress cleared on commit, got %q", h.w.middlePress)
 			}
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: ptA.X, Y: ptA.Y, Button: platform.ButtonMiddle, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: ptA.X, Y: ptA.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 		})
 		if len(closed) != 0 {
 			t.Fatalf("revoked Closable still closed: %v", closed)
@@ -579,12 +579,12 @@ func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
 		update(h, v, func() { closableA = true })
 		ptA = centerOf("tabs/a")
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ptA.X, Y: ptA.Y, Button: platform.ButtonMiddle, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: ptA.X, Y: ptA.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 		})
 		update(h, v, func() { closableA = false })
 		update(h, v, func() { closableA = true })
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: ptA.X, Y: ptA.Y, Button: platform.ButtonMiddle, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: ptA.X, Y: ptA.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 		})
 		if len(closed) != 0 {
 			t.Fatalf("restored Closable mid-press still closed: %v", closed)
@@ -593,14 +593,14 @@ func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
 		// 3. Middle press on tab B, revoke OnClose(nil) across frame, then release.
 		ptB := centerOf("tabs/b")
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ptB.X, Y: ptB.Y, Button: platform.ButtonMiddle, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: ptB.X, Y: ptB.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 		})
 		update(h, v, func() { hasOnClose = false })
 		h.do(func() {
 			if h.w.middlePress != "" {
 				t.Fatalf("expected middlePress cleared after OnClose removed, got %q", h.w.middlePress)
 			}
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: ptB.X, Y: ptB.Y, Button: platform.ButtonMiddle, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: ptB.X, Y: ptB.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 		})
 		if len(closed) != 0 {
 			t.Fatalf("revoked OnClose still closed: %v", closed)
@@ -610,14 +610,14 @@ func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
 		update(h, v, func() { hasOnClose = true })
 		ptB = centerOf("tabs/b")
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ptB.X, Y: ptB.Y, Button: platform.ButtonMiddle, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: ptB.X, Y: ptB.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 			if h.w.middlePress != "tabs/b" {
 				t.Fatalf("middlePress = %q, want tabs/b", h.w.middlePress)
 			}
 			// Simulate middlePress remaining armed while the node lost onMiddle.
 			n := h.w.presented.byID.get("tabs/b")
 			n.onMiddle = nil
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: ptB.X, Y: ptB.Y, Button: platform.ButtonMiddle, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: ptB.X, Y: ptB.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 			if h.w.middlePress != "" {
 				t.Fatalf("middlePress not cleared after guarded pointerUp: %q", h.w.middlePress)
 			}

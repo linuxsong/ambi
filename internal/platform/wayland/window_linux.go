@@ -1407,14 +1407,14 @@ func (w *window) pointerChrome(seat uintptr, serial uint32, e platform.PointerEv
 	if w.panel != nil || !w.current.csd {
 		return false
 	}
-	switch e.Kind {
-	case platform.PointerUp, platform.PointerLeave:
+	switch e.Phase {
+	case platform.PointerUp, platform.PointerLeave, platform.PointerCancel:
 		if seat == w.pressSeat {
 			w.pressSeat = 0
 		}
 	case platform.PointerDown:
 		w.pressSeat, w.pressSerial = seat, serial
-		if e.Button == platform.ButtonLeft && (region == platform.WindowRegionClient || region == platform.WindowRegionMove) {
+		if e.Button == platform.PointerButtonPrimary && (region == platform.WindowRegionClient || region == platform.WindowRegionMove) {
 			if edge := w.resizeEdgeAt(e.X, e.Y); edge != linuxdesktop.ResizeEdgeNone {
 				if w.top != 0 {
 					w.p.send(w.top, 6, seat, uintptr(serial), uintptr(edge))

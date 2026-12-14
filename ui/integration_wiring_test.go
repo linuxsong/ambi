@@ -72,16 +72,16 @@ func TestTitleBarFirstPressClearedOnBlurAndContentClick(t *testing.T) {
 	t0 := time.Now()
 	down := func(x, y float32, clicks int, at time.Time) {
 		(*platformHandler)(h.w).Pointer(platform.PointerEvent{
-			Kind:   platform.PointerDown,
-			Button: platform.ButtonLeft,
+			Phase:  platform.PointerDown,
+			Button: platform.PointerButtonPrimary,
 			X:      x,
 			Y:      y,
 			Clicks: clicks,
 			Time:   at,
 		})
 		(*platformHandler)(h.w).Pointer(platform.PointerEvent{
-			Kind:   platform.PointerUp,
-			Button: platform.ButtonLeft,
+			Phase:  platform.PointerUp,
+			Button: platform.PointerButtonPrimary,
 			X:      x,
 			Y:      y,
 			Clicks: clicks,

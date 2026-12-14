@@ -746,7 +746,7 @@ func TestRangeCalendarEdgeInteractionsAndEndpointHoverActive(t *testing.T) {
 		h.do(func() {
 			n := h.w.presented.byID.get("rc/grid/2026-05-12")
 			c := n.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: c.X, Y: c.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: c.X, Y: c.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		})
 		h.Settle()
 		if !cellHasBgQuad("rc/grid/2026-05-12", activeSC) {
@@ -755,7 +755,7 @@ func TestRangeCalendarEdgeInteractionsAndEndpointHoverActive(t *testing.T) {
 		h.do(func() {
 			n := h.w.presented.byID.get("rc/grid/2026-05-12")
 			c := n.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: c.X, Y: c.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: c.X, Y: c.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		})
 		h.Settle()
 

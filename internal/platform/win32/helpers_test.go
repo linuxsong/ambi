@@ -31,19 +31,21 @@ func TestClickCounter(t *testing.T) {
 	var c clickCounter
 	const maxTime, slop = 500, 4
 	steps := []struct {
-		b    platform.MouseButton
+		b    platform.PointerButton
 		t    uint32
 		x, y int32
 		want int
 	}{
-		{platform.ButtonLeft, 1000, 10, 10, 1},
-		{platform.ButtonLeft, 1200, 12, 8, 2},        // inside the 4x4 rectangle
-		{platform.ButtonLeft, 1600, 12, 8, 3},        // timed from the previous press
-		{platform.ButtonLeft, 2200, 12, 8, 1},        // too late
-		{platform.ButtonLeft, 2300, 15, 8, 1},        // 3 px away: outside
-		{platform.ButtonRight, 2400, 15, 8, 1},       // another button
-		{platform.ButtonRight, 0xffffffff, 15, 8, 1}, // far in the future
-		{platform.ButtonRight, 100, 15, 8, 2},        // the tick count wrapped
+		{platform.PointerButtonPrimary, 1000, 10, 10, 1},
+		{platform.PointerButtonPrimary, 1200, 12, 8, 2},         // inside the 4x4 rectangle
+		{platform.PointerButtonPrimary, 1600, 12, 8, 3},         // timed from the previous press
+		{platform.PointerButtonPrimary, 2200, 12, 8, 1},         // too late
+		{platform.PointerButtonPrimary, 2300, 15, 8, 1},         // 3 px away: outside
+		{platform.PointerButtonSecondary, 2400, 15, 8, 1},       // another button
+		{platform.PointerButtonSecondary, 0xffffffff, 15, 8, 1}, // far in the future
+		{platform.PointerButtonSecondary, 100, 15, 8, 2},        // the tick count wrapped
+		{platform.PointerButtonBack, 200, 15, 8, 1},
+		{platform.PointerButtonBack, 300, 15, 8, 2},
 	}
 	for i, s := range steps {
 		if got := c.press(s.b, s.t, s.x, s.y, maxTime, slop, slop); got != s.want {
@@ -51,16 +53,20 @@ func TestClickCounter(t *testing.T) {
 		}
 	}
 	c.reset()
-	if got := c.press(platform.ButtonRight, 150, 15, 8, maxTime, slop, slop); got != 1 {
+	if got := c.press(platform.PointerButtonSecondary, 150, 15, 8, maxTime, slop, slop); got != 1 {
 		t.Fatalf("after reset: clicks %d, want 1", got)
 	}
 }
 
 func TestMouseCaptureLostCancelsOutsideWindow(t *testing.T) {
-	c := mouseCapture{buttons: 7, downClicks: [3]int{2, 1, 1}, clicks: clickCounter{valid: true}}
+	c := mouseCapture{
+		buttons:    platform.PointerButtonsPrimary | platform.PointerButtonsSecondary | platform.PointerButtonsMiddle,
+		downClicks: [platform.PointerButtonCount]int{2, 1, 1, 1, 1},
+		clicks:     clickCounter{valid: true},
+	}
 	var got []platform.PointerEvent
 	c.cancel(platform.ModShift, func(e platform.PointerEvent) bool {
-		if c.buttons != 0 || c.downClicks != [3]int{} || c.clicks.valid {
+		if c.buttons != 0 || c.downClicks != ([platform.PointerButtonCount]int{}) || c.clicks.valid {
 			t.Fatal("capture state still live during cancellation")
 		}
 		got = append(got, e)
@@ -70,32 +76,34 @@ func TestMouseCaptureLostCancelsOutsideWindow(t *testing.T) {
 		t.Fatal("duplicate cancellation")
 		return false
 	})
-	if len(got) != 3 {
-		t.Fatalf("cancelled buttons = %v", got)
+	if len(got) != 1 {
+		t.Fatalf("cancelled events = %+v, want 1 whole-stream PointerCancel", got)
 	}
-	for i, e := range got {
-		if e.Kind != platform.PointerUp || e.Button != platform.MouseButton(i) || e.X >= 0 || e.Y >= 0 ||
-			e.Clicks != 0 || e.Mods != platform.ModShift || !e.Time.IsZero() {
-			t.Fatalf("unexpected cancellation: %+v", e)
-		}
+	e := got[0]
+	if e.Phase != platform.PointerCancel || !e.Primary || e.Button != platform.PointerButtonNone || e.Buttons != 0 ||
+		e.X >= 0 || e.Y >= 0 || e.Clicks != 0 || e.Mods != platform.ModShift || !e.Time.IsZero() {
+		t.Fatalf("unexpected cancellation: %+v", e)
 	}
 }
 
 func TestMouseCaptureLostReentry(t *testing.T) {
-	c := mouseCapture{buttons: 1<<platform.ButtonLeft | 1<<platform.ButtonMiddle}
+	c := mouseCapture{buttons: platform.PointerButtonsPrimary | platform.PointerButtonsMiddle}
+	idxMid, _ := platform.PointerButtonMiddle.Index()
+	calls := 0
 	c.cancel(0, func(e platform.PointerEvent) bool {
-		if e.Button != platform.ButtonLeft {
-			t.Fatal("cancelled a new press from a nested loop")
+		calls++
+		if e.Phase != platform.PointerCancel || e.Button != platform.PointerButtonNone || e.Buttons != 0 {
+			t.Fatalf("unexpected cancel event: %+v", e)
 		}
-		c.buttons = 1 << platform.ButtonMiddle
-		c.downClicks[platform.ButtonMiddle] = c.clicks.press(platform.ButtonMiddle, 10, 1, 1, 500, 4, 4)
+		c.buttons = platform.PointerButtonsMiddle
+		c.downClicks[idxMid] = c.clicks.press(platform.PointerButtonMiddle, 10, 1, 1, 500, 4, 4)
 		return true
 	})
-	if c.buttons != 1<<platform.ButtonMiddle || c.downClicks[platform.ButtonMiddle] != 1 || !c.clicks.valid {
-		t.Fatalf("new capture was lost: %+v", c)
+	if calls != 1 || c.buttons != platform.PointerButtonsMiddle || c.downClicks[idxMid] != 1 || !c.clicks.valid {
+		t.Fatalf("new capture was lost: calls=%d %+v", calls, c)
 	}
-	c.buttons = 7
-	calls := 0
+	c.buttons = platform.PointerButtonsPrimary | platform.PointerButtonsSecondary
+	calls = 0
 	c.cancel(0, func(platform.PointerEvent) bool {
 		calls++
 		return false // window closed
@@ -387,5 +395,35 @@ func TestTextSpot(t *testing.T) {
 	spot.caretHeight = 0
 	if got, want := spot.caretRect(2), (rect{20, 40, 220, 100}); got != want {
 		t.Errorf("unknown caret at 2: %+v, want the field %+v", got, want)
+	}
+}
+
+func TestWin32MouseCaptureChordAndSingleCancel(t *testing.T) {
+	var c mouseCapture
+	for _, btn := range []platform.PointerButton{
+		platform.PointerButtonPrimary,
+		platform.PointerButtonBack,
+		platform.PointerButtonForward,
+	} {
+		mask, ok := btn.Mask()
+		idx, okIdx := btn.Index()
+		if !ok || !okIdx {
+			t.Fatalf("button %d invalid", btn)
+		}
+		c.buttons |= mask
+		c.downClicks[idx] = c.clicks.press(btn, 100, 10, 10, 500, 4, 4)
+	}
+	if !c.buttons.Has(platform.PointerButtonBack) || !c.buttons.Has(platform.PointerButtonForward) {
+		t.Fatalf("buttons mask missing side buttons: %#x", c.buttons)
+	}
+	var cancelled []platform.PointerEvent
+	c.cancel(platform.ModCtrl, func(e platform.PointerEvent) bool {
+		cancelled = append(cancelled, e)
+		return true
+	})
+	if len(cancelled) != 1 || cancelled[0].Phase != platform.PointerCancel ||
+		cancelled[0].Button != platform.PointerButtonNone || cancelled[0].Buttons != 0 ||
+		cancelled[0].Mods != platform.ModCtrl {
+		t.Fatalf("cancelled chord = %+v, want single whole-stream PointerCancel", cancelled)
 	}
 }

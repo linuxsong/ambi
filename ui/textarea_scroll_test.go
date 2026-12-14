@@ -421,7 +421,7 @@ func TestMultiLineDragSelectionAutoScroll(t *testing.T) {
 	// A double-click drag keeps extending by words while the clock scrolls.
 	h.Focus(id)
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x, Y: top, Button: platform.ButtonLeft, Clicks: 2})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: x, Y: top, Button: platform.PointerButtonPrimary, Clicks: 2})
 	})
 	h.MoveAt(x, bottom+50)
 	h.Advance(40 * time.Millisecond)
@@ -665,9 +665,9 @@ func TestMultiLineCaretRevealTriggers(t *testing.T) {
 		{name: "composition", act: func(e env) { e.h.do(func() { e.h.w.preeditInput("ka", 2) }) }, reveal: true},
 		{name: "pointer", act: func(e env) { e.h.ClickAt(e.at.X, e.at.Y) }, reveal: true},
 		{name: "context menu focus", prep: func(e env) { e.h.Focus("other") }, act: func(e env) {
-			for _, k := range []platform.PointerKind{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
+			for _, k := range []platform.PointerPhase{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
 				e.h.do(func() {
-					e.h.w.pointer(platform.PointerEvent{Kind: k, X: e.at.X, Y: e.at.Y, Clicks: 1, Button: platform.ButtonRight})
+					e.h.w.pointer(platform.PointerEvent{Phase: k, X: e.at.X, Y: e.at.Y, Clicks: 1, Button: platform.PointerButtonSecondary})
 				})
 			}
 			if f := e.h.Focused(); f != "field/menu" {

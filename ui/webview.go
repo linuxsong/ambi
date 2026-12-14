@@ -480,7 +480,7 @@ func (w *windowRuntime) releaseHostCapture() {
 	if !ok {
 		return
 	}
-	ev := platform.PointerEvent{Kind: platform.PointerUp, Button: btn}
+	ev := platform.PointerEvent{Phase: platform.PointerUp, Primary: true, Button: btn}
 	if w.presented != nil {
 		if n := w.presented.byID.get(id); n != nil && n.wv != nil {
 			ev.X, ev.Y = hostLocalPoint(n, w.pointerPos)
@@ -495,7 +495,7 @@ func (w *windowRuntime) leaveHostHover(mods platform.Modifiers) {
 		return
 	}
 	if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
-		fwd.HostPointer(id, platform.PointerEvent{Kind: platform.PointerLeave, Mods: mods})
+		fwd.HostPointer(id, platform.PointerEvent{Phase: platform.PointerLeave, Primary: true, Mods: mods})
 	}
 }
 

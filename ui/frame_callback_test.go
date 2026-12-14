@@ -1213,9 +1213,9 @@ func TestOnNextFramePathIsolation(t *testing.T) {
 		f := w.presented
 		btn := f.byID.get("root/btn")
 		pt := f.windowBounds(btn).Center()
-		w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-		w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Clicks: 1})
-		w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Clicks: 1})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: pt.X, Y: pt.Y, Clicks: 1, Button: platform.PointerButtonPrimary})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: pt.X, Y: pt.Y, Clicks: 1, Button: platform.PointerButtonPrimary})
 		// Second discrete input flushes pending state via produceFrame(false).
 		w.key(platform.KeyEvent{Down: true, Key: "a", Text: "a", TextInputCandidate: true})
 		if calls != 0 {

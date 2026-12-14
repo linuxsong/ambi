@@ -394,7 +394,7 @@ func (h *harness) pointAt(w *window, r *chromeRecorder, x, y int32) {
 			return false
 		}
 		e := r.pointers[len(r.pointers)-1]
-		return e.Kind == platform.PointerMove && e.X == w.logical(x) && e.Y == w.logical(y)
+		return e.Phase == platform.PointerMove && e.X == w.logical(x) && e.Y == w.logical(y)
 	})
 }
 
@@ -426,18 +426,18 @@ func (r *chromeRecorder) WindowRegionAt(_ float32, y float32) platform.WindowReg
 
 func (r *chromeRecorder) Pointer(e platform.PointerEvent) {
 	r.recorder.Pointer(e)
-	switch e.Kind {
+	switch e.Phase {
 	case platform.PointerDown:
-		if e.Button == platform.ButtonLeft {
+		if e.Button == platform.PointerButtonPrimary {
 			r.primaryPresses++
 		}
 		if r.WindowRegionAt(e.X, e.Y) != platform.WindowRegionMove {
 			return
 		}
 		switch e.Button {
-		case platform.ButtonRight:
+		case platform.PointerButtonSecondary:
 			r.w.TitleBarGesture(platform.TitleBarSecondaryClick, e.X, e.Y)
-		case platform.ButtonLeft:
+		case platform.PointerButtonPrimary:
 			if e.Clicks == 2 {
 				r.moveArmed = false
 				r.doubleClicks++
@@ -454,7 +454,7 @@ func (r *chromeRecorder) Pointer(e platform.PointerEvent) {
 			r.w.BeginMove()
 		}
 	case platform.PointerUp:
-		if e.Button == platform.ButtonLeft {
+		if e.Button == platform.PointerButtonPrimary {
 			r.moveArmed = false
 		}
 	}

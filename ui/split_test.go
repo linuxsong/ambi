@@ -1772,9 +1772,9 @@ func TestSplitCollapsePredictsWholeRow(t *testing.T) {
 						return
 					}
 					x, y := n.bounds.X+n.bounds.Width/2, n.bounds.Y+50
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x, Y: y, Clicks: 1})
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: x + 85, Y: y, Clicks: 1})
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: x + 85, Y: y, Clicks: 1})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: x, Y: y, Clicks: 1, Button: platform.PointerButtonPrimary})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: x + 85, Y: y, Clicks: 1})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: x + 85, Y: y, Clicks: 1, Button: platform.PointerButtonPrimary})
 				},
 				bLarger,
 			},
@@ -1842,8 +1842,8 @@ func TestSplitDragSnapThenKeysBeforeRender(t *testing.T) {
 	}))
 	h.PressAt(103, 50)
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 20, Y: 50, Clicks: 1})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 20, Y: 50, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 50, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: 20, Y: 50, Clicks: 1, Button: platform.PointerButtonPrimary})
 		h.w.key(platform.KeyEvent{Down: true, Key: string(KeyEnter)})
 		h.w.key(platform.KeyEvent{Down: true, Key: string(KeyEnd)})
 	})

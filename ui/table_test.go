@@ -376,7 +376,7 @@ func TestTableResizeCancelRestoresUncontrolledWidth(t *testing.T) {
 				h.app.OpenWindow(WindowOptions{Parent: h.Window(), Kind: WindowKindDialog, Modal: WindowModalityWindow}, emptyView()).Close()
 			case "aborted release":
 				// The input flush can release capture without delivering DragEnd.
-				h.w.pointerUp(nil, Point{}, platform.PointerEvent{Button: platform.ButtonLeft}, false)
+				h.w.pointerUp(nil, Point{}, platform.PointerEvent{Button: platform.PointerButtonPrimary}, false)
 			}
 		})
 		h.ReleaseAt(p.X+20, p.Y)
@@ -863,8 +863,8 @@ func testTableSelectMutatesModelBeforeCellClickAndActivate(t *testing.T, headles
 					t.Fatal(err)
 				}
 				h.do(func() {
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
 				})
 			}
 

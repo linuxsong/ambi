@@ -33,8 +33,14 @@ func TestComboboxSuggestionRefresh(t *testing.T) {
 		old := first()
 		p, err := h.center(old.ID)
 		must(t, err)
-		pointer := func(kind platform.PointerKind) {
-			h.do(func() { h.w.pointer(platform.PointerEvent{Kind: kind, X: p.X, Y: p.Y, Clicks: 1}) })
+		pointer := func(phase platform.PointerPhase) {
+			var btn platform.PointerButton
+			if phase == platform.PointerDown || phase == platform.PointerUp {
+				btn = platform.PointerButtonPrimary
+			}
+			h.do(func() {
+				h.w.pointer(platform.PointerEvent{Phase: phase, Primary: true, X: p.X, Y: p.Y, Button: btn, Clicks: 1})
+			})
 		}
 		pointer(platform.PointerMove)
 		pointer(platform.PointerDown)

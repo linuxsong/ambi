@@ -22,9 +22,13 @@ func TestSelectableTextSelectByUnit(t *testing.T) {
 	next := selectableTextPoint(h, "multi", 0, 8)
 	last := selectableTextPoint(h, "multi", 1, len(first)+3)
 	single := selectableTextPoint(h, "single", 0, 1)
-	pointer := func(kind platform.PointerKind, p Point, clicks int) {
+	pointer := func(phase platform.PointerPhase, p Point, clicks int) {
+		var btn platform.PointerButton
+		if phase == platform.PointerDown || phase == platform.PointerUp {
+			btn = platform.PointerButtonPrimary
+		}
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: kind, X: p.X, Y: p.Y, Clicks: clicks})
+			h.w.pointer(platform.PointerEvent{Phase: phase, Primary: true, X: p.X, Y: p.Y, Button: btn, Clicks: clicks})
 		})
 	}
 	check := func(want string) {

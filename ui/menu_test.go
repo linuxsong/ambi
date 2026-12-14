@@ -776,9 +776,9 @@ func TestContextMenuNearBottomStaysInWindow(t *testing.T) {
 		return rs
 	}
 	rightClick := func(x, y float32) {
-		for _, k := range []platform.PointerKind{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
+		for _, k := range []platform.PointerPhase{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: k, X: x, Y: y, Clicks: 1, Button: platform.ButtonRight})
+				h.w.pointer(platform.PointerEvent{Phase: k, X: x, Y: y, Clicks: 1, Button: platform.PointerButtonSecondary})
 			})
 		}
 	}
@@ -846,9 +846,9 @@ func TestMenuPlacedInVisiblePartOfWindow(t *testing.T) {
 		h := NewHeadless(v, HeadlessOptions{Width: 900, Height: 600})
 		t.Cleanup(h.Close)
 		h.do(func() { h.w.visible = vis })
-		for _, k := range []platform.PointerKind{platform.PointerDown, platform.PointerUp} {
+		for _, k := range []platform.PointerPhase{platform.PointerDown, platform.PointerUp} {
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: k, X: x, Y: y, Clicks: 1, Button: platform.ButtonRight})
+				h.w.pointer(platform.PointerEvent{Phase: k, X: x, Y: y, Clicks: 1, Button: platform.PointerButtonSecondary})
 			})
 		}
 		m := h.Find("root/area/menu")

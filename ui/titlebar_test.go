@@ -335,7 +335,7 @@ func checkWindowRegionAndPress(t *testing.T, h *Headless, name string, p Point, 
 		if got := (*platformHandler)(w).WindowRegionAt(p.X, p.Y); got != want {
 			t.Errorf("%s at %+v: WindowRegionAt = %v, want %v", name, p, got, want)
 		}
-		w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 1})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		armed := w.titleBar != nil && w.titleBar.moveArmed
 		if armed != (want == platform.WindowRegionMove) {
 			t.Errorf("%s at %+v: press armed move = %v", name, p, armed)
@@ -348,7 +348,7 @@ func checkWindowRegionAndPress(t *testing.T, h *Headless, name string, p Point, 
 			t.Errorf("%s at %+v: press captured caption %q, want %q", name, p, caption, captionID)
 		}
 		// End the press outside the window to avoid activating any control.
-		w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: -1, Y: -1, Button: platform.ButtonLeft, Clicks: 1})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: -1, Y: -1, Button: platform.PointerButtonPrimary, Clicks: 1})
 	})
 }
 
@@ -443,7 +443,7 @@ func TestWindowRegionAtLetsPressDismissLayer(t *testing.T) {
 		if dismissals != 0 {
 			t.Error("the query dismissed the layer")
 		}
-		w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: blank.X, Y: blank.Y, Button: platform.ButtonLeft, Clicks: 1})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: blank.X, Y: blank.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		if dismissals != 1 {
 			t.Errorf("press dismissed %d layers, want 1", dismissals)
 		}
@@ -451,7 +451,7 @@ func TestWindowRegionAtLetsPressDismissLayer(t *testing.T) {
 		if got := hnd.WindowRegionAt(blank.X, blank.Y); got != platform.WindowRegionMove {
 			t.Errorf("after the dismissing press: WindowRegionAt = %v, want Move", got)
 		}
-		w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: blank.X, Y: blank.Y, Button: platform.ButtonLeft, Clicks: 1})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: blank.X, Y: blank.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 	})
 	h.do(func() {
 		if got := (*platformHandler)(h.w).WindowRegionAt(blank.X, blank.Y); got != platform.WindowRegionMove {
@@ -535,14 +535,14 @@ func TestTitleBarGestures(t *testing.T) {
 		t.Fatalf("move after release: %d", moves)
 	}
 
-	sendTitleBarPress := func(button platform.MouseButton, clicks int, x, y float32) {
+	sendTitleBarPress := func(button platform.PointerButton, clicks int, x, y float32) {
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x, Y: y, Button: button, Clicks: clicks})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: x, Y: y, Button: button, Clicks: clicks})
 		})
 	}
-	sendTitleBarPress(platform.ButtonLeft, 2, 480, 10)
-	sendTitleBarPress(platform.ButtonRight, 1, 50, 10)
-	sendTitleBarPress(platform.ButtonMiddle, 1, 480, 10)
+	sendTitleBarPress(platform.PointerButtonPrimary, 2, 480, 10)
+	sendTitleBarPress(platform.PointerButtonSecondary, 1, 50, 10)
+	sendTitleBarPress(platform.PointerButtonMiddle, 1, 480, 10)
 	var gestures []headlessTitleBarGesture
 	h.do(func() { gestures = slices.Clone(h.w.headlessTitleBar().gestures) })
 	want := []headlessTitleBarGesture{
@@ -598,9 +598,9 @@ func TestTitleBarDoubleClickNeedsDragPress(t *testing.T) {
 		TitleBar: TitleBarOverlay, TitleBarArea: TitleBarArea{Height: 40}, verifyIncremental: true})
 	defer h.Close()
 	second := func() {
-		for _, kind := range []platform.PointerKind{platform.PointerDown, platform.PointerUp} {
+		for _, phase := range []platform.PointerPhase{platform.PointerDown, platform.PointerUp} {
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: kind, X: 101, Y: 20, Clicks: 2})
+				h.w.pointer(platform.PointerEvent{Phase: phase, Primary: true, X: 101, Y: 20, Button: platform.PointerButtonPrimary, Clicks: 2})
 			})
 		}
 	}
@@ -812,7 +812,7 @@ func TestWindowControlsPointerAndAgent(t *testing.T) {
 			}
 			h.PressAt(p.X, p.Y)
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonRight})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonSecondary})
 				if h.w.capture != minID || sim.minimizes != 0 {
 					t.Error("right release ended the caption button's left press")
 				}

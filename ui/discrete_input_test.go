@@ -24,8 +24,8 @@ func sendDiscreteKey(w *windowRuntime, key string, mods platform.Modifiers, repe
 }
 
 func sendDiscreteClick(w *windowRuntime, p Point) {
-	w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 1})
-	w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 1})
+	w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+	w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 }
 
 func elementCenter(t *testing.T, w *windowRuntime, id string) Point {
@@ -394,8 +394,8 @@ func TestDiscreteInputFlushConditionsAndGuards(t *testing.T) {
 				genBeforeDown := h.w.presented.gen
 				// PointerDown moves focus to "root/go" -> markDirty (non-paintOnly);
 				// PointerUp at the same point must flush that focus build before OnClick runs.
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 				if h.w.presented.gen != genBeforeDown+1 {
 					t.Fatalf("PointerDown focus markDirty did not flush before PointerUp: gen %d -> %d", genBeforeDown, h.w.presented.gen)
 				}
@@ -466,7 +466,7 @@ func TestDiscreteInputFlushConditionsAndGuards(t *testing.T) {
 
 				// Non-discrete events must NOT flush the pending click!
 				w.key(platform.KeyEvent{Down: false, Key: "right"})
-				w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: paintPt.X, Y: paintPt.Y})
+				w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: paintPt.X, Y: paintPt.Y})
 				w.scrollEvent(platform.ScrollEvent{X: paintPt.X, Y: paintPt.Y, DY: 5})
 				w.textInput("abc")
 				w.preeditInput("", 0)
@@ -492,12 +492,12 @@ func TestDiscreteInputFlushConditionsAndGuards(t *testing.T) {
 				btnPt := elementCenter(t, w, "root/btn")
 				genBefore := w.presented.gen
 				// Button press when already focused only marks paintOnly (pressed highlight).
-				w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+				w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 				if !w.needsFrame || !w.paintOnly {
 					t.Fatalf("expected paintOnly after PointerDown on focused button: focus=%q needsFrame=%v paintOnly=%v", w.focus, w.needsFrame, w.paintOnly)
 				}
 				w.discreteInputPending = true // even if armed, paintOnly suppresses flush
-				w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+				w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 				if w.presented.gen != genBefore {
 					t.Fatalf("paintOnly state unexpectedly flushed: gen %d -> %d", genBefore, w.presented.gen)
 				}
@@ -537,7 +537,7 @@ func TestDiscreteInputFlushConditionsAndGuards(t *testing.T) {
 				genBefore := w.presented.gen
 				sendDiscreteClick(w, noopPt) // leaves no pending invalidation
 				// A move triggering full repaint after a no-op discrete input must not flush.
-				w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: paintPt.X, Y: paintPt.Y})
+				w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: paintPt.X, Y: paintPt.Y})
 				w.repaint = true
 				w.needsFrame = true
 				w.paintOnly = false
@@ -974,7 +974,7 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 
 			// 1. Discrete event queues cutoff Derived, then pointer hover marks paintOnly.
 			sendDiscreteKey(w, "enter", 0, false)
-			w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: hoverPt.X, Y: hoverPt.Y})
+			w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: hoverPt.X, Y: hoverPt.Y})
 			if !w.needsFrame || !w.paintOnly || !w.app.values.hasPendingDerived() || !w.discreteInputPending {
 				t.Fatalf("precondition failed: needs=%v paintOnly=%v derived=%v pending=%v",
 					w.needsFrame, w.paintOnly, w.app.values.hasPendingDerived(), w.discreteInputPending)
@@ -1547,7 +1547,7 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 					h.Window().Hide()
 				})
 
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Button: platform.ButtonLeft, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: pt.X, Y: pt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 				st := h.w.states["root/drag"]
 				if errs != 0 || h.w.hidden || !h.w.discreteInputPending || h.w.capture != "root/drag" ||
 					st == nil || !st.pressed || !slices.Equal(phases, []DragPhase{DragStart}) {
@@ -1556,7 +1556,7 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 				}
 
 				// Same-tick PointerUp triggers flush -> dup-ID error -> OnError -> Window.Hide().
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Button: platform.ButtonLeft, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: pt.X, Y: pt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 				if errs == 0 || !h.w.hidden || h.w.closed {
 					t.Fatalf("expected flush Hide() on PointerUp: errs=%d hidden=%v closed=%v", errs, h.w.hidden, h.w.closed)
 				}
@@ -1574,7 +1574,7 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 				if h.w.hidden {
 					t.Fatal("expected Window.Activate() to clear hidden")
 				}
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 24, Y: pt.Y + 12})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X + 24, Y: pt.Y + 12})
 				if clicks != 0 || !slices.Equal(phases, []DragPhase{DragStart}) {
 					t.Fatalf("moving pointer after re-activate triggered stale click/drag: clicks=%d phases=%v", clicks, phases)
 				}
@@ -1623,8 +1623,8 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 
 				// Left down on Draggable source arms w.dnd & w.capture; middle down arms w.middlePress;
 				// F5 dirties step=1 via a real discrete key so the next PointerUp runs prepareDiscreteInput.
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: srcPt.X, Y: srcPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: midPt.X, Y: midPt.Y, Button: platform.ButtonMiddle, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: srcPt.X, Y: srcPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: midPt.X, Y: midPt.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 				sendDiscreteKey(h.w, "f5", 0, false)
 				if errs != 0 || h.w.hidden || !h.w.discreteInputPending ||
 					h.w.dnd == nil || h.w.middlePress != "root/mid" || h.w.capture != "root/src" {
@@ -1633,13 +1633,13 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 				}
 
 				// Middle PointerUp aborts via flush Hide(): clears middlePress without firing onMiddle.
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: midPt.X, Y: midPt.Y, Button: platform.ButtonMiddle, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: midPt.X, Y: midPt.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 				if errs == 0 || !h.w.hidden || h.w.middlePress != "" || middles != 0 {
 					t.Fatalf("aborted middle PointerUp: errs=%d hidden=%v middle=%q middles=%d", errs, h.w.hidden, h.w.middlePress, middles)
 				}
 
 				// Left PointerUp clears dnd + capture without firing OnClick/OnDrop; move after reactivate stays idle.
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: srcPt.X, Y: srcPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: srcPt.X, Y: srcPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 				if h.w.dnd != nil || h.w.capture != "" || drops != 0 || dragOvers != 0 {
 					t.Fatalf("aborted left PointerUp leaked dnd/capture: dnd=%+v capture=%q drops=%d dragOvers=%d",
 						h.w.dnd, h.w.capture, drops, dragOvers)
@@ -1652,7 +1652,7 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 				if h.w.hidden {
 					t.Fatal("expected Window.Activate() to clear hidden")
 				}
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dstPt.X, Y: dstPt.Y})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dstPt.X, Y: dstPt.Y})
 				if dragOvers != 0 || drops != 0 || middles != 0 {
 					t.Fatalf("post-reactivate move fired stale dnd/middle callbacks: dragOvers=%d drops=%d middles=%d",
 						dragOvers, drops, middles)
@@ -1762,15 +1762,15 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 			})
 
 			// Establish ordinary left capture and composited-host right hostCapture simultaneously.
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: wvPt.X, Y: wvPt.Y, Button: platform.ButtonRight, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: wvPt.X, Y: wvPt.Y, Button: platform.PointerButtonSecondary, Clicks: 1})
 			// ModCmd bypasses HostKey so KeyF5 bubbles to root.OnKeyDown while keeping both captures intact.
 			sendDiscreteKey(h.w, "f5", platform.ModCmd, false)
 
 			st := h.w.states["root/btn"]
 			if errs != 0 || h.w.hidden || !h.w.discreteInputPending ||
 				h.w.capture != "root/btn" || st == nil || !st.pressed ||
-				h.w.hostCapture != "root/wv" || h.w.hostCaptureBtn != platform.ButtonRight {
+				h.w.hostCapture != "root/wv" || h.w.hostCaptureBtn != platform.PointerButtonSecondary {
 				t.Fatalf("unexpected coexisting capture state: errs=%d hidden=%v pending=%v capture=%q st=%+v host=%q btn=%v",
 					errs, h.w.hidden, h.w.discreteInputPending, h.w.capture, st, h.w.hostCapture, h.w.hostCaptureBtn)
 			}
@@ -1778,7 +1778,7 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 
 			// First lift left button: flush Hide() aborts PointerUp; must penetrate right hostCapture
 			// and clear left capture + pressed without firing OnClick or forwarding HostPointer.
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			if errs == 0 || !h.w.hidden || h.w.capture != "" || st.pressed || clicks != 0 ||
 				h.w.hostCapture != "root/wv" || len(cw.pointers) != hostPtrsBefore {
 				t.Fatalf("left PointerUp failed to clear left capture cleanly: errs=%d hidden=%v capture=%q pressed=%v clicks=%d host=%q ptrs=%d->%d",
@@ -1786,7 +1786,7 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 			}
 
 			// Then lift right button: clears right hostCapture without forwarding HostPointer.
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: wvPt.X, Y: wvPt.Y, Button: platform.ButtonRight, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: wvPt.X, Y: wvPt.Y, Button: platform.PointerButtonSecondary, Clicks: 1})
 			if h.w.hostCapture != "" || h.w.hostCaptureBtn != 0 || len(cw.pointers) != hostPtrsBefore {
 				t.Fatalf("right PointerUp did not clear hostCapture cleanly: host=%q btn=%v ptrs=%d->%d",
 					h.w.hostCapture, h.w.hostCaptureBtn, hostPtrsBefore, len(cw.pointers))
@@ -1828,8 +1828,8 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 			})
 
 			// Press and move beyond dragThreshold to activate internal drag with no drop target (d.over == "").
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: srcPt.X, Y: srcPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dragPt.X, Y: dragPt.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: srcPt.X, Y: srcPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dragPt.X, Y: dragPt.Y})
 			h.w.produceFrame(true)
 
 			st := h.w.states["root/src"]
@@ -1845,7 +1845,7 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 					errs, h.w.hidden, h.w.discreteInputPending)
 			}
 
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: dragPt.X, Y: dragPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: dragPt.X, Y: dragPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			if errs == 0 || needsFrameDuringOnError || !h.w.hidden || h.w.dnd != nil || h.w.released != nil ||
 				st.dragging || st.anim.opacity.init || !h.w.needsFrame {
 				t.Fatalf("active drag abort cleanup incomplete: errs=%d errNeeds=%v hidden=%v dnd=%+v released=%+v dragging=%v opacityInit=%v needsFrame=%v",
@@ -1899,8 +1899,8 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 				h.Window().Hide()
 			})
 
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: srcPt.X, Y: srcPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dstPt.X, Y: dstPt.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: srcPt.X, Y: srcPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dstPt.X, Y: dstPt.Y})
 			h.w.produceFrame(true)
 
 			st := h.w.states["root/src"]
@@ -1917,7 +1917,7 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 					errs, h.w.hidden, h.w.discreteInputPending)
 			}
 
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: dstPt.X, Y: dstPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: dstPt.X, Y: dstPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			if errs == 0 || needsFrameDuringOnError || !h.w.hidden || h.w.dnd != nil || h.w.released != nil ||
 				st.dragging || st.anim.opacity.init || dstSt.dragOver || dragLeaves != 0 || drops != 0 || !h.w.needsFrame {
 				t.Fatalf("active drag-over abort cleanup incomplete: errs=%d errNeeds=%v hidden=%v dnd=%+v released=%+v dragging=%v opacityInit=%v dragOver=%v leaves=%d drops=%d needsFrame=%v",
@@ -1963,7 +1963,7 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 						}
 					})
 
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Button: platform.ButtonLeft, Clicks: 1})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: pt.X, Y: pt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 					st := h.w.states["root/drag"]
 					if errs != 0 || h.w.hidden || !h.w.discreteInputPending || h.w.capture != "root/drag" ||
 						st == nil || !st.pressed || !slices.Equal(phases, []DragPhase{DragStart}) {
@@ -1972,7 +1972,7 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 					}
 
 					// PointerUp flushes into commit(): disabled element cancels capture.
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Button: platform.ButtonLeft, Clicks: 1})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: pt.X, Y: pt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 					if h.w.capture != "" || st.pressed {
 						t.Fatalf("commit capture cancellation left stale capture/pressed: capture=%q pressed=%v",
 							h.w.capture, st.pressed)
@@ -2437,14 +2437,14 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			h.do(func() {
 				y := bs.Y + bs.Height/2
 				xFor := func(val float32) float32 { return bs.X + sliderKnob/2 + val/100*200 }
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: xFor(70), Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(80), Y: y, Button: platform.ButtonLeft})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(70), Y: y, Button: platform.ButtonLeft})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(80), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: xFor(70), Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(80), Y: y, Button: platform.PointerButtonPrimary})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(70), Y: y, Button: platform.PointerButtonPrimary})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(80), Y: y, Button: platform.PointerButtonPrimary})
 				if d := dragOf(h.w.states["s"]); d == nil || d.values[0] != 80 {
 					t.Fatalf("active drag state = %+v, want 80", d)
 				}
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: xFor(80), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: xFor(80), Y: y, Button: platform.PointerButtonPrimary})
 				if d := dragOf(h.w.states["s"]); d != nil {
 					t.Fatalf("drag state not cleared on PointerUp: %+v", d)
 				}
@@ -2469,13 +2469,13 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			h.do(func() {
 				y := br.Y + br.Height/2
 				xFor := func(val float32) float32 { return br.X + sliderKnob/2 + val/100*200 }
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: xFor(50), Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(80), Y: y, Button: platform.ButtonLeft})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(70), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: xFor(50), Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(80), Y: y, Button: platform.PointerButtonPrimary})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(70), Y: y, Button: platform.PointerButtonPrimary})
 				if d := dragOf(h.w.states["rs"]); d == nil || d.values != [2]float32{50, 70} {
 					t.Fatalf("active range drag state = %+v, want [50 70]", d)
 				}
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: xFor(70), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: xFor(70), Y: y, Button: platform.PointerButtonPrimary})
 				if st := h.w.states["rs"]; st != nil && (dragOf(st) != nil || st.thumb != rangeThumbNone) {
 					t.Fatalf("range drag state not cleared on PointerUp: %+v", st)
 				}
@@ -2500,8 +2500,8 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			hd.do(func() {
 				x70 := bd.X + sliderKnob/2 + 0.7*200
 				y := bd.Y + bd.Height/2
-				hd.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x70, Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				hd.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: x70, Y: y, Button: platform.ButtonLeft})
+				hd.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: x70, Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				hd.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: x70, Y: y, Button: platform.PointerButtonPrimary})
 			})
 			hd.do(func() { dis.Set(true) })
 			hd.do(func() {
@@ -2531,8 +2531,8 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			hu.do(func() {
 				x70 := bu.X + sliderKnob/2 + 0.7*200
 				y := bu.Y + bu.Height/2
-				hu.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x70, Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				hu.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: x70, Y: y, Button: platform.ButtonLeft})
+				hu.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: x70, Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				hu.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: x70, Y: y, Button: platform.PointerButtonPrimary})
 			})
 			hu.do(func() { show.Set(false) })
 			hu.do(func() {
@@ -2556,7 +2556,7 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			brp := mustBounds(t, hr, "s")
 			hr.do(func() {
 				x70 := brp.X + sliderKnob/2 + 0.7*200
-				hr.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x70, Y: brp.Y + brp.Height/2, Button: platform.ButtonLeft, Clicks: 1})
+				hr.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: x70, Y: brp.Y + brp.Height/2, Button: platform.PointerButtonPrimary, Clicks: 1})
 			})
 			hr.do(func() { isSlider.Set(false) })
 			hr.do(func() {
@@ -2579,7 +2579,7 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			btp := mustBounds(t, ht, "s")
 			ht.do(func() {
 				x70 := btp.X + sliderKnob/2 + 0.7*200
-				ht.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x70, Y: btp.Y + btp.Height/2, Button: platform.ButtonLeft, Clicks: 1})
+				ht.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: x70, Y: btp.Y + btp.Height/2, Button: platform.PointerButtonPrimary, Clicks: 1})
 			})
 			ht.do(func() { tabMode.Set(true) })
 			ht.do(func() {
@@ -2606,7 +2606,7 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			bh := mustBounds(t, hh, "s")
 			hh.do(func() {
 				x70 := bh.X + sliderKnob/2 + 0.7*200
-				hh.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x70, Y: bh.Y + bh.Height/2, Button: platform.ButtonLeft, Clicks: 1})
+				hh.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: x70, Y: bh.Y + bh.Height/2, Button: platform.PointerButtonPrimary, Clicks: 1})
 				hh.Window().Hide()
 				if hh.w.capture != "" {
 					t.Fatalf("hide retained capture %q", hh.w.capture)
@@ -2646,8 +2646,8 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			xFor := func(val float32) float32 { return bs.X + sliderKnob/2 + val/100*200 }
 			y := bs.Y + bs.Height/2
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: xFor(70), Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(80), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: xFor(70), Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(80), Y: y, Button: platform.PointerButtonPrimary})
 			})
 			h.do(func() { mode.Set(1) })
 			h.do(func() {
@@ -2658,8 +2658,8 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 					t.Fatalf("Slider -> RangeSlider leaked drag state: %+v", d)
 				}
 				// Mid-air Move/Up must not deliver to newly mounted RangeSlider.
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(30), Y: y, Button: platform.ButtonLeft})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: xFor(30), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(30), Y: y, Button: platform.PointerButtonPrimary})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: xFor(30), Y: y, Button: platform.PointerButtonPrimary})
 			})
 			if !slices.Equal(slEnds, []float32{80}) || len(rsEnds) != 0 {
 				t.Fatalf("Slider -> RangeSlider: slEnds=%v rsEnds=%v", slEnds, rsEnds)
@@ -2669,8 +2669,8 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			br := mustBounds(t, h, "s")
 			y = br.Y + br.Height/2
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: xFor(20), Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(40), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: xFor(20), Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(40), Y: y, Button: platform.PointerButtonPrimary})
 			})
 			h.do(func() { mode.Set(0) })
 			h.do(func() {
@@ -2686,7 +2686,7 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			bs = mustBounds(t, h, "s")
 			y = bs.Y + bs.Height/2
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: xFor(60), Y: y, Button: platform.ButtonLeft, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: xFor(60), Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			})
 			h.do(func() { mode.Set(2) })
 			h.do(func() {
@@ -2699,8 +2699,8 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 				// Even if comp had a stale sliderDragState injected before Div.OnDrag PointerUp, release clears it.
 				st := h.w.state("s")
 				st.comp = &sliderDragState{values: [2]float32{55, 0}}
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: xFor(50), Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: xFor(50), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: xFor(50), Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: xFor(50), Y: y, Button: platform.PointerButtonPrimary})
 				if d := dragOf(h.w.states["s"]); d != nil {
 					t.Fatalf("Div.OnDrag PointerUp left stale sliderDragState: %+v", d)
 				}
@@ -2712,16 +2712,16 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			br = mustBounds(t, h, "s")
 			y = br.Y + br.Height/2
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: xFor(20), Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(40), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: xFor(20), Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(40), Y: y, Button: platform.PointerButtonPrimary})
 			})
 			h.do(func() { mode.Set(3) })
 			h.do(func() {
 				if st := h.w.states["s"]; h.w.capture != "" || (st != nil && (dragOf(st) != nil || st.thumb != rangeThumbNone)) {
 					t.Fatalf("RangeSlider -> RoleGroup+OnDrag+Slider leaked capture=%q st=%+v", h.w.capture, st)
 				}
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(60), Y: y, Button: platform.ButtonLeft})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: xFor(60), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(60), Y: y, Button: platform.PointerButtonPrimary})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: xFor(60), Y: y, Button: platform.PointerButtonPrimary})
 			})
 			if !slices.Equal(rsEnds, [][2]float32{{40, 80}}) || len(groupDivPhases) != 0 {
 				t.Fatalf("RangeSlider -> RoleGroup+OnDrag+Slider: rsEnds=%v groupDivPhases=%v", rsEnds, groupDivPhases)
@@ -2782,8 +2782,8 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			xFor := func(val float32) float32 { return br.X + sliderKnob/2 + val/100*200 }
 			y := br.Y + br.Height/2
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: xFor(20), Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(40), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: xFor(20), Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(40), Y: y, Button: platform.PointerButtonPrimary})
 			})
 			var modalChild *Window
 			h.Run(func(a *App) {
@@ -2824,14 +2824,14 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			xFor := func(val float32) float32 { return br.X + sliderKnob/2 + val/100*200 }
 			y := br.Y + br.Height/2
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: xFor(20), Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(30), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: xFor(20), Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(30), Y: y, Button: platform.PointerButtonPrimary})
 			})
 			// App concurrently moves the untouched end thumb down to 60 across frame, then drag continues to 40.
 			h.do(func() { rsEnd.Set(60) })
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: xFor(40), Y: y, Button: platform.ButtonLeft})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: xFor(40), Y: y, Button: platform.ButtonLeft})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: xFor(40), Y: y, Button: platform.PointerButtonPrimary})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: xFor(40), Y: y, Button: platform.PointerButtonPrimary})
 			})
 			if wantC := [][2]float32{{30, 80}, {40, 60}}; !slices.Equal(changes, wantC) {
 				t.Fatalf("RangeSlider across-frame changes = %v, want %v", changes, wantC)
@@ -2856,15 +2856,15 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			bz := mustBounds(t, hz, "rs")
 			hz.do(func() {
 				y := bz.Y + bz.Height/2
-				hz.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: bz.X + sliderKnob/2 + 0.4*200, Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				hz.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: bz.X + sliderKnob/2 + 0.7*200, Y: y, Button: platform.ButtonLeft})
+				hz.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: bz.X + sliderKnob/2 + 0.4*200, Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				hz.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: bz.X + sliderKnob/2 + 0.7*200, Y: y, Button: platform.PointerButtonPrimary})
 			})
 			hz.do(func() {
 				hzEnd.Set(50) // app moves end to 50 (< active dragged start 70)
 				zero.Set(true)
 			})
 			hz.do(func() {
-				hz.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: bz.X, Y: bz.Y + bz.Height/2, Button: platform.ButtonLeft})
+				hz.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: bz.X, Y: bz.Y + bz.Height/2, Button: platform.PointerButtonPrimary})
 			})
 			if !slices.Equal(ends, [][2]float32{{50, 50}}) {
 				t.Fatalf("zero-span RangeSlider clamp ends = %v, want [[50 50]]", ends)
@@ -2888,15 +2888,15 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			bm := mustBounds(t, hm, "rs")
 			hm.do(func() {
 				y := bm.Y + bm.Height/2
-				hm.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: bm.X + sliderKnob/2 + 0.2*200, Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				hm.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: bm.X + sliderKnob/2 + 0.1*200, Y: y, Button: platform.ButtonLeft})
+				hm.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: bm.X + sliderKnob/2 + 0.2*200, Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				hm.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: bm.X + sliderKnob/2 + 0.1*200, Y: y, Button: platform.PointerButtonPrimary})
 			})
 			hm.do(func() {
 				hmMin.Set(30) // raise min above dragged start (10)
 				hmZero.Set(true)
 			})
 			hm.do(func() {
-				hm.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: bm.X, Y: bm.Y + bm.Height/2, Button: platform.ButtonLeft})
+				hm.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: bm.X, Y: bm.Y + bm.Height/2, Button: platform.PointerButtonPrimary})
 			})
 			if !slices.Equal(ends, [][2]float32{{30, 80}}) {
 				t.Fatalf("zero-span raised min clamp ends = %v, want [[30 80]]", ends)
@@ -2910,15 +2910,15 @@ func TestDiscreteInputOnChangeEndAndDragLifecycle(t *testing.T) {
 			})
 			hm.do(func() {
 				y := bm.Y + bm.Height/2
-				hm.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: bm.X + sliderKnob/2 + 0.8*200, Y: y, Button: platform.ButtonLeft, Clicks: 1})
-				hm.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: bm.X + sliderKnob/2 + 0.9*200, Y: y, Button: platform.ButtonLeft})
+				hm.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: bm.X + sliderKnob/2 + 0.8*200, Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				hm.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: bm.X + sliderKnob/2 + 0.9*200, Y: y, Button: platform.PointerButtonPrimary})
 			})
 			hm.do(func() {
 				hmMax.Set(70) // lower max below dragged end (90)
 				hmZero.Set(true)
 			})
 			hm.do(func() {
-				hm.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: bm.X, Y: bm.Y + bm.Height/2, Button: platform.ButtonLeft})
+				hm.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: bm.X, Y: bm.Y + bm.Height/2, Button: platform.PointerButtonPrimary})
 			})
 			if !slices.Equal(ends, [][2]float32{{20, 70}}) {
 				t.Fatalf("zero-span lowered max clamp ends = %v, want [[20 70]]", ends)

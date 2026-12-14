@@ -21,13 +21,23 @@ func TestTouchPrimaryMapsToPointer(t *testing.T) {
 	s.touchEvent(2, []uintptr{105, 8, 40 * 256, 20 * 256})
 	s.touchEvent(1, []uintptr{46, 106, 8})
 
-	want := []platform.PointerKind{platform.PointerDown, platform.PointerMove, platform.PointerUp, platform.PointerLeave}
+	want := []struct {
+		phase   platform.PointerPhase
+		button  platform.PointerButton
+		buttons platform.PointerButtons
+	}{
+		{platform.PointerDown, platform.PointerButtonPrimary, platform.PointerButtonsPrimary},
+		{platform.PointerMove, platform.PointerButtonNone, platform.PointerButtonsPrimary},
+		{platform.PointerUp, platform.PointerButtonPrimary, 0},
+		{platform.PointerLeave, platform.PointerButtonNone, 0},
+	}
 	if len(h.pointers) != len(want) {
 		t.Fatalf("pointer sequence: %+v", h.pointers)
 	}
 	for i, e := range h.pointers {
-		if e.Kind != want[i] || e.Button != platform.ButtonLeft || e.Mods != platform.ModShift {
-			t.Fatalf("pointer[%d] = %+v", i, e)
+		if e.Phase != want[i].phase || e.Type != platform.PointerTouch || !e.Primary || e.PointerID <= 0 ||
+			e.Button != want[i].button || e.Buttons != want[i].buttons || e.Mods != platform.ModShift {
+			t.Fatalf("pointer[%d] = %+v, want %+v", i, e, want[i])
 		}
 	}
 	if h.pointers[0].X != 12 || h.pointers[1].X != 30 || s.serial.value != 43 {
@@ -35,10 +45,10 @@ func TestTouchPrimaryMapsToPointer(t *testing.T) {
 	}
 	s.touchEvent(0, []uintptr{47, 200, 5, 9, 12 * 256, 10 * 256})
 	s.touchEvent(4, nil)
-	if got := h.pointers[len(h.pointers)-2]; got.Kind != platform.PointerCancel || got.X != 12 || got.Y != 10 {
+	if got := h.pointers[len(h.pointers)-2]; got.Phase != platform.PointerCancel || got.Button != platform.PointerButtonNone || got.Buttons != 0 || got.X != 12 || got.Y != 10 {
 		t.Fatalf("cancelled release = %+v", got)
 	}
-	if s.directGrab != nil || len(s.contacts) != 0 || h.pointers[len(h.pointers)-1].Kind != platform.PointerLeave {
+	if s.directGrab != nil || len(s.contacts) != 0 || h.pointers[len(h.pointers)-1].Phase != platform.PointerLeave {
 		t.Fatal("cancel retained a contact")
 	}
 }
@@ -56,7 +66,7 @@ func TestTouchClicksStayOnOneSurface(t *testing.T) {
 		h.pointers = nil
 		s.touchEvent(0, []uintptr{ms, ms, tc.surface, 7, 12 * 256, 10 * 256})
 		s.touchEvent(1, []uintptr{ms + 1, ms + 1, 7})
-		if len(h.pointers) != 3 || h.pointers[0].Kind != platform.PointerDown ||
+		if len(h.pointers) != 3 || h.pointers[0].Phase != platform.PointerDown ||
 			h.pointers[0].Clicks != tc.clicks || h.pointers[1].Clicks != tc.clicks {
 			t.Fatalf("tap %d on surface %d: %+v, want %d clicks", i, tc.surface, h.pointers, tc.clicks)
 		}
@@ -82,8 +92,8 @@ func TestTabletTipMapsOnFrame(t *testing.T) {
 	s.tabletToolEvent(tool, 18, []uintptr{100})
 	s.tabletToolEvent(tool, 9, nil)
 	s.tabletToolEvent(tool, 18, []uintptr{101})
-	if len(h.pointers) != 3 || h.pointers[1].Kind != platform.PointerDown || h.pointers[1].X != 12 ||
-		h.pointers[2].Kind != platform.PointerUp || s.serial.value != 21 {
+	if len(h.pointers) != 3 || h.pointers[1].Phase != platform.PointerDown || h.pointers[1].Type != platform.PointerPen ||
+		h.pointers[1].X != 12 || h.pointers[2].Phase != platform.PointerUp || s.serial.value != 21 {
 		t.Fatalf("tablet events = %+v", h.pointers)
 	}
 }

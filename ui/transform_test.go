@@ -174,9 +174,9 @@ func TestPointerAndDragUsePresentedScale(t *testing.T) {
 		ph := (*platformHandler)(h.w)
 		ph.Resized(400, 300, 1.25)
 		// This point is inside the old 101×61 box but outside the new 100.8×60.8 one.
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 100.875, Y: 60.875})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 100.875, Y: 60.875})
 		ph.Frame(platform.FrameInfo{})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 100.75, Y: 60.75})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 100.75, Y: 60.75})
 	})
 	noErrors(t, h)
 	if len(p.moves) != 2 || len(p.drags) != 2 {

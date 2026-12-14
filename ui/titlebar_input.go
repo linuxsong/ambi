@@ -60,7 +60,7 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 	first := t.firstPress
 	t.firstPress = time.Time{}
 	switch e.Button {
-	case platform.ButtonLeft:
+	case platform.PointerButtonPrimary:
 		// Native click counts span the entire window. Only pair presses
 		// delivered to the drag region, excluding layer dismissals.
 		at := e.Time
@@ -77,9 +77,9 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 				t.firstPress = at
 			}
 		}
-	case platform.ButtonRight:
+	case platform.PointerButtonSecondary:
 		t.window.TitleBarGesture(platform.TitleBarSecondaryClick, p.X, p.Y)
-	case platform.ButtonMiddle:
+	case platform.PointerButtonMiddle:
 		w.middlePress = ""
 		t.window.TitleBarGesture(platform.TitleBarMiddleClick, p.X, p.Y)
 	}

@@ -361,7 +361,7 @@ type windowRuntime struct {
 	hostUnsupported bool
 	hostHover       string
 	hostCapture     string
-	hostCaptureBtn  platform.MouseButton
+	hostCaptureBtn  platform.PointerButton
 	hostScrollLatch [2]string
 	trayPanel       *trayPanel
 	fitPanel        fitPanelLayout
@@ -1488,7 +1488,7 @@ func (w *windowRuntime) commit(f *frame) {
 		}
 		if pendingHostLeaveID != "" && w.plat != nil {
 			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
-				fwd.HostPointer(pendingHostLeaveID, platform.PointerEvent{Kind: platform.PointerLeave})
+				fwd.HostPointer(pendingHostLeaveID, platform.PointerEvent{Phase: platform.PointerLeave, Primary: true})
 				if w.closed {
 					goto drain
 				}

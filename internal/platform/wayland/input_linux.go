@@ -40,10 +40,11 @@ type inputSeat struct {
 	trayLoss                 trayFocusLoss
 	xPos, yPos               float32
 	clicks                   int
-	ignoredButtons           uint8
-	pressedButtons           uint8 // downs delivered to the handler, excluding compositor grabs
-	clickButton              platform.MouseButton
+	ignoredButtons           platform.PointerButtons
+	pressedButtons           platform.PointerButtons // downs delivered to the handler, excluding compositor grabs
+	clickButton              platform.PointerButton
 	clickTime                uint32
+	nextPointerID            int
 	clickX, clickY           float32
 	scroll                   pointerScroll
 	keymap, state, compose   uintptr
@@ -237,18 +238,25 @@ func (s *inputSeat) pointerLeave() {
 		}
 		delete(s.captionGrabs, w)
 	}
-	e := platform.PointerEvent{Kind: platform.PointerLeave, X: s.xPos, Y: s.yPos, Mods: s.mods}
+	e := platform.PointerEvent{
+		Phase:   platform.PointerLeave,
+		Type:    platform.PointerMouse,
+		Primary: true,
+		X:       s.xPos,
+		Y:       s.yPos,
+		Mods:    s.mods,
+	}
 	w.pointerChrome(s.proxy, 0, e, platform.WindowRegionClient)
 	// Capability loss and compositor grabs can both end a pointer
 	// stream without a matching button release.
-	for button := platform.ButtonLeft; button <= platform.ButtonMiddle; button++ {
-		if pressed&(1<<button) != 0 {
-			cancel := e
-			cancel.Kind, cancel.Button = platform.PointerCancel, button
-			w.handler.Pointer(cancel)
-			if w.closed {
-				return
-			}
+	if pressed != 0 {
+		cancel := e
+		cancel.Phase = platform.PointerCancel
+		cancel.Button = platform.PointerButtonNone
+		cancel.Buttons = 0
+		w.handler.Pointer(cancel)
+		if w.closed {
+			return
 		}
 	}
 	w.handler.Pointer(e)
@@ -285,19 +293,18 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 		if s.pointed != nil {
 			s.recordSerial(uint32(a[0]), s.pointed)
 		}
-		buttonCode := uint32(a[2])
-		if buttonCode < 0x110 || buttonCode > 0x112 {
+		button, ok := waylandPointerButton(uint32(a[2]))
+		if !ok {
 			return
 		}
-		button := platform.MouseButton(buttonCode - 0x110) // BTN_LEFT, BTN_RIGHT, BTN_MIDDLE
-		if button == platform.ButtonLeft && s.directGrab == nil {
+		if button == platform.PointerButtonPrimary && s.directGrab == nil {
 			if uint32(a[3]) == 0 || (s.pointed != nil && !s.pointed.closed) {
 				s.mouseDown = uint32(a[3]) != 0
 			}
 		}
-		kind := platform.PointerUp
+		phase := platform.PointerUp
 		if uint32(a[3]) != 0 {
-			kind = platform.PointerDown
+			phase = platform.PointerDown
 			dx, dy := s.xPos-s.clickX, s.yPos-s.clickY
 			if s.clicks != 0 && button == s.clickButton && uint32(a[1])-s.clickTime <= s.doubleClickLimitMs() && dx >= -4 && dx <= 4 && dy >= -4 && dy <= 4 {
 				s.clicks++
@@ -306,7 +313,7 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 			}
 			s.clickButton, s.clickTime, s.clickX, s.clickY = button, uint32(a[1]), s.xPos, s.yPos
 		}
-		s.dispatchPointer(uint32(a[0]), platform.PointerEvent{Kind: kind, Button: button, Clicks: s.clicks, Time: inputTime(uint32(a[1]))})
+		s.dispatchPointer(uint32(a[0]), platform.PointerEvent{Phase: phase, Button: button, Clicks: s.clicks, Time: inputTime(uint32(a[1]))})
 	case 4: // axis
 		if axis := uint32(a[1]); axis < 2 {
 			s.scroll.noteTime(uint32(a[0]))
@@ -339,11 +346,27 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 	}
 }
 
+func waylandPointerButton(code uint32) (platform.PointerButton, bool) {
+	switch code {
+	case 0x110: // BTN_LEFT
+		return platform.PointerButtonPrimary, true
+	case 0x111: // BTN_RIGHT
+		return platform.PointerButtonSecondary, true
+	case 0x112: // BTN_MIDDLE
+		return platform.PointerButtonMiddle, true
+	case 0x113: // BTN_SIDE
+		return platform.PointerButtonBack, true
+	case 0x114: // BTN_EXTRA
+		return platform.PointerButtonForward, true
+	}
+	return platform.PointerButtonNone, false
+}
+
 func inputFixed(v uintptr) float32 { return float32(int32(v)) / 256 }
 
 func (s *inputSeat) motion(x, y uintptr, at time.Time) {
 	s.xPos, s.yPos = inputFixed(x), inputFixed(y)
-	s.dispatchPointer(0, platform.PointerEvent{Kind: platform.PointerMove, Time: at})
+	s.dispatchPointer(0, platform.PointerEvent{Phase: platform.PointerMove, Time: at})
 	s.applyCursor()
 }
 
@@ -352,28 +375,32 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 	if w == nil || w.closed || w.handler == nil || s.directGrab != nil {
 		return
 	}
+	e.Type, e.Primary = platform.PointerMouse, true
 	e.X, e.Y, e.Mods = s.xPos, s.yPos, s.mods
+	if e.Phase == platform.PointerMove {
+		e.Button = platform.PointerButtonNone
+	}
 	w.resumeInput()
 	// The UI represents one active caption drag per window. Keep that drag
 	// on its triggering seat until release, including the threshold motion.
 	owner := s.captionGrabs[w]
-	bit := uint8(1) << e.Button
-	if e.Kind == platform.PointerUp && s.ignoredButtons&bit != 0 {
+	bit, _ := e.Button.Mask()
+	if e.Phase == platform.PointerUp && s.ignoredButtons&bit != 0 {
 		s.ignoredButtons &^= bit
 		return
 	}
-	if e.Kind == platform.PointerDown {
+	if e.Phase == platform.PointerDown {
 		// A compositor grab may have consumed the previous release.
 		s.ignoredButtons &^= bit
 	}
-	if owner != nil && (owner != s || e.Kind == platform.PointerDown) {
-		if e.Kind == platform.PointerDown {
+	if owner != nil && (owner != s || e.Phase == platform.PointerDown) {
+		if e.Phase == platform.PointerDown {
 			s.ignoredButtons |= bit
 		}
 		return
 	}
 	region := platform.WindowRegionClient
-	if e.Kind == platform.PointerDown && e.Button == platform.ButtonLeft && w.current.csd {
+	if e.Phase == platform.PointerDown && e.Button == platform.PointerButtonPrimary && w.current.csd {
 		region = w.handler.WindowRegionAt(e.X, e.Y)
 	}
 	if w.pointerChrome(s.proxy, serial, e, region) {
@@ -386,16 +413,17 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 		}
 		s.captionGrabs[w] = s
 	}
-	if owner == s && e.Kind == platform.PointerUp && e.Button == platform.ButtonLeft {
+	if owner == s && e.Phase == platform.PointerUp && e.Button == platform.PointerButtonPrimary {
 		delete(s.captionGrabs, w)
 	}
 	if s.pointed == w {
-		switch e.Kind {
+		switch e.Phase {
 		case platform.PointerDown:
 			s.pressedButtons |= bit
 		case platform.PointerUp:
 			s.pressedButtons &^= bit
 		}
+		e.Buttons = s.pressedButtons
 		w.handler.Pointer(e)
 	}
 }

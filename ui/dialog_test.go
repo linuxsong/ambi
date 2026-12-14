@@ -881,10 +881,10 @@ func TestDialogAboveSheetPopover(t *testing.T) {
 }
 
 func TestDialogDismissOnBackdrop(t *testing.T) {
-	clickButtonAt := func(h *Headless, x, y float32, btn platform.MouseButton) {
+	clickButtonAt := func(h *Headless, x, y float32, btn platform.PointerButton) {
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x, Y: y, Button: btn, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: x, Y: y, Button: btn, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: x, Y: y, Button: btn, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: x, Y: y, Button: btn, Clicks: 1})
 		})
 	}
 
@@ -924,8 +924,8 @@ func TestDialogDismissOnBackdrop(t *testing.T) {
 		}
 
 		// Right-click and middle-click on scrim do not close.
-		clickButtonAt(h, 10, 10, platform.ButtonRight)
-		clickButtonAt(h, 10, 10, platform.ButtonMiddle)
+		clickButtonAt(h, 10, 10, platform.PointerButtonSecondary)
+		clickButtonAt(h, 10, 10, platform.PointerButtonMiddle)
 		if !open || len(log) != 0 {
 			t.Fatalf("non-primary scrim click closed dialog: open=%v log=%v", open, log)
 		}

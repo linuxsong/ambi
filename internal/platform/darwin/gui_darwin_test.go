@@ -350,7 +350,7 @@ func (r *recorder) WindowRegionAt(float32, float32) platform.WindowRegion {
 func (r *recorder) Pointer(e platform.PointerEvent) {
 	r.note(func() {
 		r.pointers = append(r.pointers, e)
-		if e.Kind == platform.PointerDown {
+		if e.Phase == platform.PointerDown {
 			r.log = append(r.log, "pointer-down")
 		}
 	})
@@ -608,15 +608,15 @@ func TestGUIPointerEvents(t *testing.T) {
 		send(w.view, "mouseExited:", mouseEvent(w, evMouseMoved, 400, 30, 0, 0))
 	})
 	want := []platform.PointerEvent{
-		{Kind: platform.PointerDown, X: 50, Y: 60, Button: platform.ButtonLeft, Clicks: 1, Mods: platform.ModShift},
-		{Kind: platform.PointerMove, X: 55, Y: 64, Button: platform.ButtonLeft},
-		{Kind: platform.PointerUp, X: 55, Y: 64, Button: platform.ButtonLeft, Clicks: 1},
-		{Kind: platform.PointerDown, X: 55, Y: 64, Button: platform.ButtonLeft, Clicks: 2},
-		{Kind: platform.PointerUp, X: 55, Y: 64, Button: platform.ButtonLeft, Clicks: 2},
-		{Kind: platform.PointerDown, X: 10, Y: 190, Button: platform.ButtonRight, Clicks: 1, Mods: platform.ModCmd},
-		{Kind: platform.PointerUp, X: 10, Y: 190, Button: platform.ButtonRight, Clicks: 1},
-		{Kind: platform.PointerMove, X: 120, Y: 30, Button: platform.ButtonLeft},
-		{Kind: platform.PointerLeave, X: 400, Y: 30, Button: platform.ButtonLeft},
+		{Phase: platform.PointerDown, Primary: true, X: 50, Y: 60, Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, Clicks: 1, Mods: platform.ModShift},
+		{Phase: platform.PointerMove, Primary: true, X: 55, Y: 64, Button: platform.PointerButtonNone, Buttons: platform.PointerButtonsPrimary},
+		{Phase: platform.PointerUp, Primary: true, X: 55, Y: 64, Button: platform.PointerButtonPrimary, Buttons: 0, Clicks: 1},
+		{Phase: platform.PointerDown, Primary: true, X: 55, Y: 64, Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, Clicks: 2},
+		{Phase: platform.PointerUp, Primary: true, X: 55, Y: 64, Button: platform.PointerButtonPrimary, Buttons: 0, Clicks: 2},
+		{Phase: platform.PointerDown, Primary: true, X: 10, Y: 190, Button: platform.PointerButtonSecondary, Buttons: platform.PointerButtonsSecondary, Clicks: 1, Mods: platform.ModCmd},
+		{Phase: platform.PointerUp, Primary: true, X: 10, Y: 190, Button: platform.PointerButtonSecondary, Buttons: 0, Clicks: 1},
+		{Phase: platform.PointerMove, Primary: true, X: 120, Y: 30, Button: platform.PointerButtonNone, Buttons: 0},
+		{Phase: platform.PointerLeave, Primary: true, X: 400, Y: 30, Button: platform.PointerButtonNone, Buttons: 0},
 	}
 	rec.get(func() {
 		if len(rec.pointers) != len(want) {
@@ -624,7 +624,7 @@ func TestGUIPointerEvents(t *testing.T) {
 		}
 		for i := range want {
 			g := rec.pointers[i]
-			if g.Kind != want[i].Kind || !approx(g.X, want[i].X) || !approx(g.Y, want[i].Y) || g.Button != want[i].Button || g.Clicks != want[i].Clicks || g.Mods != want[i].Mods {
+			if g.Phase != want[i].Phase || g.Primary != want[i].Primary || !approx(g.X, want[i].X) || !approx(g.Y, want[i].Y) || g.Button != want[i].Button || g.Buttons != want[i].Buttons || g.Clicks != want[i].Clicks || g.Mods != want[i].Mods {
 				t.Errorf("event %d = %+v, want %+v", i, g, want[i])
 			}
 		}

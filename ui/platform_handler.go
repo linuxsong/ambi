@@ -273,7 +273,7 @@ func (h *platformHandler) Pointer(e platform.PointerEvent) {
 	w := h.rt()
 	w.wakeVisual()
 	in := w.metricInputBegin(pointerInputDiscrete(e), e.Time)
-	if e.Kind == platform.PointerCancel {
+	if e.Phase == platform.PointerCancel {
 		if !w.closed && w.presented != nil {
 			w.pointerUp(nil, Point{}, e, false)
 		}

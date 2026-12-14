@@ -28,7 +28,7 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 			# changing host/sandbox proxy ports and ephemeral CA cert paths (D2096).
 			# Also strip check.sh matrix mode switches so unit tests invoking check.sh
 			# do not inherit CI split flags.
-			unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy SSL_CERT_FILE SSL_CERT_DIR AMBI_CHECK_SKIP_MATRIX AMBI_CHECK_ONLY_MATRIX
+			unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy SSL_CERT_FILE SSL_CERT_DIR AMBI_CHECK_SKIP_MATRIX AMBI_CHECK_ONLY_MATRIX AMBI_CHECK_TARGETS AMBI_CHECK_SKIP_UI_RACE AMBI_TEST_SHARD_SLICE
 			scripts/test.sh gotest "$@"
 		)
 	}
@@ -56,7 +56,22 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 	# cache ID while reusing the same compiled test binary. Otherwise Go's
 	# single input-list slot per test ID ping-pongs with the plain pass on ui
 	# tests that open/stat t.TempDir() paths (D2096).
-	pass1=(${race_all:+-race -timeout 35m} ./...)
+	pass1_pkgs=(./...)
+	if [[ -n ${AMBI_CHECK_SKIP_UI_RACE:-} ]]; then
+		if [[ -z $race_all ]]; then
+			echo "check.sh: AMBI_CHECK_SKIP_UI_RACE requires RACE=1" >&2
+			exit 1
+		fi
+		pass1_pkgs=()
+		while IFS= read -r pkg; do
+			[[ -n $pkg && $pkg != "github.com/linuxsong/ambi/ui" ]] && pass1_pkgs[${#pass1_pkgs[@]}]=$pkg
+		done < <(go list ./...)
+		if [[ ${#pass1_pkgs[@]} -eq 0 ]]; then
+			echo "check.sh: AMBI_CHECK_SKIP_UI_RACE left no packages for pass1" >&2
+			exit 1
+		fi
+	fi
+	pass1=(${race_all:+-race -timeout 35m} "${pass1_pkgs[@]}")
 	pass2=(AMBI_VERIFY_INCREMENTAL=1 -run='.*' ${race_ui:+-race -timeout 35m} ./ui/... ./chart/...)
 	pass3=(AMBI_VERIFY_INCREMENTAL=1 ${race_ui:+-race -timeout 35m} -tags ambi_metrics ./ui/... ./internal/layout/)
 	pass4=(${race_all:+-race -timeout 35m} -tags ambi_layoutcheck ./internal/layout/)
@@ -251,7 +266,7 @@ run_target() {
 	done
 }
 
-targets=(
+default_targets=(
 	"darwin/arm64"
 	"linux/amd64"
 	"linux/arm64"
@@ -260,6 +275,30 @@ targets=(
 	"android/arm64"
 	"ios/arm64"
 )
+targets=()
+if [[ -n ${AMBI_CHECK_TARGETS+x} ]]; then
+	raw_targets=${AMBI_CHECK_TARGETS//,/ }
+	for req_target in $raw_targets; do
+		found=0
+		for known_target in "${default_targets[@]}"; do
+			if [[ $req_target == "$known_target" ]]; then
+				found=1
+				break
+			fi
+		done
+		if [[ $found -eq 0 ]]; then
+			echo "check.sh: unknown target in AMBI_CHECK_TARGETS: $req_target" >&2
+			exit 1
+		fi
+		targets[${#targets[@]}]=$req_target
+	done
+	if [[ ${#targets[@]} -eq 0 ]]; then
+		echo "check.sh: AMBI_CHECK_TARGETS must not be empty" >&2
+		exit 1
+	fi
+else
+	targets=("${default_targets[@]}")
+fi
 tmp_root="${TMPDIR:-/tmp}"
 work=$(mktemp -d "${tmp_root%/}/ambi-check.XXXXXX")
 active_pids=()

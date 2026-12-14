@@ -613,3 +613,82 @@ func resolveShardCount(raw string, numCPU int, memBytes uint64, race bool) (int,
 	}
 	return k, nil
 }
+
+// shardSlice selects one deterministic cross-host partition ("index/total",
+// 1-based) of a sharded package's top-level tests and examples.
+type shardSlice struct {
+	index int
+	total int
+}
+
+func (s shardSlice) active() bool { return s.total > 0 }
+
+func (s shardSlice) String() string {
+	if !s.active() {
+		return ""
+	}
+	return fmt.Sprintf("%d/%d", s.index, s.total)
+}
+
+// parseShardSlice parses AMBI_TEST_SHARD_SLICE in "k/N" form (1 <= k <= N).
+func parseShardSlice(raw string) (shardSlice, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return shardSlice{}, nil
+	}
+	left, right, ok := strings.Cut(raw, "/")
+	if !ok {
+		return shardSlice{}, fmt.Errorf("AMBI_TEST_SHARD_SLICE=%q: want k/N with 1 <= k <= N", raw)
+	}
+	var idx, total int
+	if _, err := fmt.Sscan(left, &idx); err != nil || fmt.Sprint(idx) != left {
+		return shardSlice{}, fmt.Errorf("AMBI_TEST_SHARD_SLICE=%q: want k/N with 1 <= k <= N", raw)
+	}
+	if _, err := fmt.Sscan(right, &total); err != nil || fmt.Sprint(total) != right {
+		return shardSlice{}, fmt.Errorf("AMBI_TEST_SHARD_SLICE=%q: want k/N with 1 <= k <= N", raw)
+	}
+	if total < 1 || idx < 1 || idx > total {
+		return shardSlice{}, fmt.Errorf("AMBI_TEST_SHARD_SLICE=%q: want k/N with 1 <= k <= N", raw)
+	}
+	return shardSlice{index: idx, total: total}, nil
+}
+
+func shardSliceBucket(name string, total int) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	return int(h.Sum32()%uint32(total)) + 1
+}
+
+// sliceTestSet partitions set deterministically by name hash across sl.total
+// hosts, independent of local duration history, so every test and example runs
+// on exactly one host.
+func sliceTestSet(set shardTestSet, sl shardSlice) shardTestSet {
+	if !sl.active() || sl.total == 1 {
+		return set
+	}
+	out := shardTestSet{
+		Runnable:  map[string]bool{},
+		Parallel:  map[string]bool{},
+		Exclusive: map[string]bool{},
+	}
+	for _, n := range set.Tests {
+		if shardSliceBucket(n, sl.total) == sl.index {
+			out.Tests = append(out.Tests, n)
+			if set.Parallel[n] {
+				out.Parallel[n] = true
+			}
+			if set.Exclusive[n] {
+				out.Exclusive[n] = true
+			}
+		}
+	}
+	for _, e := range set.Examples {
+		if shardSliceBucket(e, sl.total) == sl.index {
+			out.Examples = append(out.Examples, e)
+			if set.Runnable[e] {
+				out.Runnable[e] = true
+			}
+		}
+	}
+	return out
+}

@@ -66,7 +66,7 @@ func (v *vpath) path() *ui.Path {
 }
 
 func (v *vpath) sealedPath() uibridge.SealedPath {
-	if !v.sealable {
+	if !v.sealable || len(v.cmds) < uibridge.PathDerivedMinCommands() {
 		return nil
 	}
 	if v.sealed == nil {

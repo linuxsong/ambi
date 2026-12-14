@@ -62,17 +62,18 @@ func allocSealedPathID() uint64 {
 }
 
 func newSealedPath(verbsCap, argsCap int, build func(uibridge.PathSink)) uibridge.SealedPath {
-	sp := &sealedPath{
-		path: paint.NewPathCap(verbsCap, argsCap),
-	}
+	sp := &sealedPath{}
+	tmp := paint.NewPathCap(verbsCap, argsCap)
 	if build != nil {
-		sink := sealedPathSink{p: &sp.path}
+		sink := sealedPathSink{p: &tmp}
 		build(&sink)
 		sink.p = nil
 	}
-	if sp.path.CommandCount() > 0 {
+	if tmp.CommandCount() > 0 {
 		sp.id = allocSealedPathID()
+		sp.path = tmp.Clone()
 	}
+	tmp = paint.Path{}
 	return sp
 }
 
@@ -114,6 +115,9 @@ func (p *Painter) strokeSealedColor(path uibridge.SealedPath, width float32, lin
 	p.strokeRawColor(&sp.path, sp.id, st, unpackSealedColor(c), 0, 0)
 }
 
+// resetPathDerivedCache clears transient path derived cache metadata on frame
+// failure and window teardown without disturbing committed w.paths pixels.
+// Standalone lifecycle cleanup entry; will be consolidated under resetBuildCaches().
 func (w *windowRuntime) resetPathDerivedCache() {
 	if w == nil || w.pathDerived == nil {
 		return
@@ -175,11 +179,16 @@ func init() {
 				}
 			})
 		},
+		DerivedMinCommands: paint.DefaultDerivedMinVerbs(),
 		WindowDerivedCacheStats: func(h any) uibridge.PathDerivedStats {
 			out := uibridge.PathDerivedStats{
 				IDExhausted: sealedPathNextID.Load() == math.MaxUint64,
 			}
 			withBridgeWindow(h, func(w *windowRuntime) {
+				if w.paths != nil {
+					out.PathOutlines = w.paths.outlines
+					out.PathRasters = w.paths.rasters
+				}
 				if w.pathDerived == nil {
 					return
 				}

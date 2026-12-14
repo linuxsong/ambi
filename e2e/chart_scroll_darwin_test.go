@@ -273,6 +273,10 @@ func runDarwinChartScrollChild() error {
 				return
 			}
 			fmt.Printf("darwin-gui: NSWindow backingScaleFactor=%.2f\n", backingScale)
+			if backingScale != 2 {
+				runErrCh <- fmt.Errorf("expected 2x Retina backingScaleFactor, got %.2f", backingScale)
+				return
+			}
 
 			type phaseSpec struct {
 				name           string
@@ -310,14 +314,35 @@ func runDarwinChartScrollChild() error {
 					expectHits: true,
 				},
 				{
+					name:       "partial_expose_clip",
+					preStep:    90,
+					steps:      []int32{6, 6, 6, -6, 6, -6, 4, 4},
+					expectHits: true,
+				},
+				{
 					name:           "rounded_clip_fallback",
-					preStep:        2,
+					preStep:        -130,
 					steps:          []int32{2, 2, 2, 2, 2, 2, 2, 2, 2, 2},
 					rounded:        true,
 					expectHits:     false,
 					expectFallback: true,
 				},
 			}
+
+			type phaseResult struct {
+				spec    phaseSpec
+				total   uint64
+				qualPct float64
+				hitPct  float64
+				bHits   uint64
+				bMiss   uint64
+				bFall   uint64
+				kHits   uint64
+				scans   uint64
+				p95     time.Duration
+			}
+			results := make([]phaseResult, 0, len(specs))
+			var refScansPerStep float64
 
 			for _, sp := range specs {
 				prep := make(chan struct{})
@@ -391,35 +416,58 @@ func runDarwinChartScrollChild() error {
 				kHits := after.KeyHits - before.KeyHits
 				scans := after.CommandScans - before.CommandScans
 				total := bHits + bMiss + bFall
+				if total == 0 {
+					runErrCh <- fmt.Errorf("%s observed total=0 bounds evaluations at 2x Retina", sp.name)
+					return
+				}
 				slices.Sort(frameDurs)
 				p95 := frameDurs[(95*(len(frameDurs)-1)+50)/100]
-				qualPct, hitPct, scanRedPct := 0.0, 0.0, 0.0
-				if total > 0 {
-					qualPct = float64(bHits+bMiss) / float64(total) * 100
-					hitPct = float64(bHits) / float64(total) * 100
-				}
-				if scans == 0 && bHits > 0 {
-					scanRedPct = 100.0
-				} else if bHits+bFall > 0 {
-					scanRedPct = float64(bHits) / float64(bHits+bFall) * 100
-				}
-				fmt.Printf("darwin-gui phase %-22s scale=%.1f total=%d qual=%.1f%% hit=%.1f%% scanRed=%.1f%% bHit=%d bFb=%d kHit=%d scans=%d p95=%v\n",
-					sp.name, backingScale, total, qualPct, hitPct, scanRedPct, bHits, bFall, kHits, scans, p95)
+				qualPct := float64(bHits+bMiss) / float64(total) * 100
+				hitPct := float64(bHits) / float64(total) * 100
 
-				if backingScale == 2 && total > 0 {
-					if sp.expectHits && bHits == 0 {
-						runErrCh <- fmt.Errorf("%s expected hits at 2x Retina, got bHits=%d", sp.name, bHits)
-						return
-					}
-					if sp.expectFallback && bFall == 0 {
-						runErrCh <- fmt.Errorf("%s expected fallbacks at 2x Retina, got 0", sp.name)
-						return
-					}
-					if !sp.expectHits && (bHits != 0 || kHits != 0) {
-						runErrCh <- fmt.Errorf("%s expected 0 hits, got bHit=%d kHit=%d", sp.name, bHits, kHits)
-						return
-					}
+				if sp.expectHits && (bHits == 0 || kHits == 0) {
+					runErrCh <- fmt.Errorf("%s expected hits at 2x Retina, got bHits=%d kHits=%d", sp.name, bHits, kHits)
+					return
 				}
+				if sp.expectFallback && (bFall == 0 || scans == 0) {
+					runErrCh <- fmt.Errorf("%s expected fallbacks & scans at 2x Retina, got bFall=%d scans=%d", sp.name, bFall, scans)
+					return
+				}
+				if !sp.expectHits && (bHits != 0 || kHits != 0) {
+					runErrCh <- fmt.Errorf("%s expected 0 hits, got bHit=%d kHit=%d", sp.name, bHits, kHits)
+					return
+				}
+				if !sp.expectFallback && (bFall != 0 || bMiss != 0) {
+					runErrCh <- fmt.Errorf("%s expected 0 misses/fallbacks in steady integer pan, got bMiss=%d bFall=%d", sp.name, bMiss, bFall)
+					return
+				}
+				if sp.rounded {
+					refScansPerStep = float64(scans) / float64(len(sp.steps))
+				}
+				results = append(results, phaseResult{
+					spec:    sp,
+					total:   total,
+					qualPct: qualPct,
+					hitPct:  hitPct,
+					bHits:   bHits,
+					bMiss:   bMiss,
+					bFall:   bFall,
+					kHits:   kHits,
+					scans:   scans,
+					p95:     p95,
+				})
+			}
+
+			if !(refScansPerStep > 0) {
+				runErrCh <- fmt.Errorf("rounded_clip_fallback produced invalid reference command scan rate: %v", refScansPerStep)
+				return
+			}
+			for _, res := range results {
+				baselineScans := refScansPerStep * float64(len(res.spec.steps))
+				scanRedPct := (1.0 - float64(res.scans)/baselineScans) * 100.0
+				fmt.Printf("darwin-gui phase %-22s scale=%.1f total=%d qual=%.1f%% hit=%.1f%% scanRed=%.1f%% bHit=%d bMiss=%d bFb=%d kHit=%d scans=%d refScans=%.0f p95=%v\n",
+					res.spec.name, backingScale, res.total, res.qualPct, res.hitPct, scanRedPct,
+					res.bHits, res.bMiss, res.bFall, res.kHits, res.scans, baselineScans, res.p95)
 			}
 			runErrCh <- nil
 		}()

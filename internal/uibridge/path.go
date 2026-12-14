@@ -1,5 +1,7 @@
 package uibridge
 
+import "sync/atomic"
+
 // PathSink receives path commands during construction of an immutable sealed path.
 type PathSink interface {
 	MoveTo(x, y float32)
@@ -31,6 +33,8 @@ type PathDerivedStats struct {
 	ActiveSlots     int
 	CapacitySlots   int
 	Bytes           int
+	PathOutlines    int
+	PathRasters     int
 	IDExhausted     bool
 }
 
@@ -44,15 +48,20 @@ type SealedPathOps struct {
 	SetWindowDerivedCacheEnabled func(h any, enabled bool)
 	WindowDerivedCacheStats      func(h any) PathDerivedStats
 	WindowResetDerivedCache      func(h any)
+	DerivedMinCommands           int
 }
 
-var sealedPathOps SealedPathOps
+var (
+	sealedPathOps      SealedPathOps
+	derivedMinCommands atomic.Int64
+)
 
 // RegisterSealedPath registers ui's sealed-path and derived-cache operations.
 func RegisterSealedPath(ops SealedPathOps) {
 	mu.Lock()
 	defer mu.Unlock()
 	sealedPathOps = ops
+	derivedMinCommands.Store(int64(ops.DerivedMinCommands))
 }
 
 func currentSealedPathOps() SealedPathOps {
@@ -121,4 +130,10 @@ func WindowResetDerivedCache(h any) {
 	if ops.WindowResetDerivedCache != nil {
 		ops.WindowResetDerivedCache(h)
 	}
+}
+
+// PathDerivedMinCommands returns the minimum path command count threshold
+// required before a sealed path enters the derived cache.
+func PathDerivedMinCommands() int {
+	return int(derivedMinCommands.Load())
 }

@@ -196,7 +196,8 @@ func makeDashGridSized(rows, cols, pts int, phase float64, gradient bool, chartH
 // partial viewport clipping, per-frame data replacement, short paths, and an
 // unsealed Canvas control.
 func BenchmarkChartPathScroll(b *testing.B) {
-	dashHost := func(scale float32, pts int, initScroll float32) *ui.Headless {
+	dashHost := func(b *testing.B, scale float32, pts int, initScroll float32) *ui.Headless {
+		b.Helper()
 		v := &host{mk: func() ui.Element {
 			// Keep all 3x3 charts completely inside the 800 px viewport when
 			// scrollY stays in [16, 48] so steady-state tests measure full visibility.
@@ -217,7 +218,7 @@ func BenchmarkChartPathScroll(b *testing.B) {
 
 	runOscillate := func(b *testing.B, scale float32, pts int, initScroll, step float32) {
 		b.Helper()
-		w := dashHost(scale, pts, initScroll)
+		w := dashHost(b, scale, pts, initScroll)
 		// Warm up both positive and negative directions cleanly inside [16, 48].
 		_ = w.Scroll("root/scroll", step)
 		_ = w.Scroll("root/scroll", -step)

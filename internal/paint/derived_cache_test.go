@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"math/rand/v2"
 	"sync"
 	"testing"
 	"unsafe"
@@ -165,23 +166,35 @@ func TestDerivedCacheExactNumericalDomainCounterexamples(t *testing.T) {
 	})
 
 	t.Run("coord_domain_2p18_and_scale2", func(t *testing.T) {
-		// Coord = 2^17 fits under both 1x (2^17) and 2x (2^18).
-		pOk := buildPolylinePath(8, 1<<17, 10, 1, 5)
+		// Max X is strictly <= 2^17 so 2*X <= 2^18 (exact 2x upper boundary).
+		pOk := buildPolylinePath(8, (1<<17)-7, 10, 1, 5)
 		op1 := Operation{Path: &pOk, Transform: Transform{Scale: 1, DX: 10, DY: 20}, Paint: colorPaint, Tolerance: 0.25, DerivedCache: c, PathID: 11}
 		op2 := Operation{Path: &pOk, Transform: Transform{Scale: 2, DX: 10, DY: 20}, Paint: colorPaint, Tolerance: 0.25, DerivedCache: c, PathID: 11}
 		assertOpMatchesUncached(t, "scale1_at_2p17_miss", op1, r)
+		st1Before := c.Stats()
 		assertOpMatchesUncached(t, "scale1_at_2p17_hit", op1, r)
+		if st := c.Stats(); st.BoundsHits <= st1Before.BoundsHits || st.KeyHits <= st1Before.KeyHits {
+			t.Fatalf("scale1 max=2^17 failed to hit cache: before=%+v after=%+v", st1Before, st)
+		}
 		assertOpMatchesUncached(t, "scale2_at_2p17_miss", op2, image.Rect(0, 0, 128, 128))
+		st2Before := c.Stats()
 		assertOpMatchesUncached(t, "scale2_at_2p17_hit", op2, image.Rect(0, 0, 128, 128))
+		if st := c.Stats(); st.BoundsHits <= st2Before.BoundsHits || st.KeyHits <= st2Before.KeyHits {
+			t.Fatalf("scale2 max=2^17 (scaled 2^18) failed to hit cache: before=%+v after=%+v", st2Before, st)
+		}
 
-		// Coord = 2^17 + 1: eligible at 1x, exceeds 2^18 after 2x scaling -> disqualifies 2x slot only.
-		pEdge := buildPolylinePath(8, (1<<17)+1, 10, 1, 5)
+		// Max X = 2^17 + 1: eligible at 1x, exceeds 2^18 after 2x scaling -> disqualifies 2x slot only.
+		pEdge := buildPolylinePath(8, (1<<17)-6, 10, 1, 5)
 		opE1 := Operation{Path: &pEdge, Transform: Transform{Scale: 1, DX: 0, DY: 0}, Paint: colorPaint, Tolerance: 0.25, DerivedCache: c, PathID: 12}
 		opE2 := Operation{Path: &pEdge, Transform: Transform{Scale: 2, DX: 0, DY: 0}, Paint: colorPaint, Tolerance: 0.25, DerivedCache: c, PathID: 12}
 		assertOpMatchesUncached(t, "edge_scale1_miss", opE1, r)
 		assertOpMatchesUncached(t, "edge_scale1_hit", opE1, r)
 		hitsBefore := c.Stats().BoundsHits
+		disqBefore := c.Stats().Disqualified
 		assertOpMatchesUncached(t, "edge_scale2_disq", opE2, r)
+		if c.Stats().Disqualified <= disqBefore {
+			t.Fatalf("expected scale2 at max=2^17+1 to disqualify")
+		}
 		assertOpMatchesUncached(t, "edge_scale1_still_hits", opE1, r)
 		if c.Stats().BoundsHits <= hitsBefore {
 			t.Fatalf("scale1 slot should remain cached after scale2 disqualification")
@@ -260,11 +273,18 @@ func TestDerivedCacheExactNumericalDomainCounterexamples(t *testing.T) {
 
 	t.Run("outset_boundaries_and_cap_square", func(t *testing.T) {
 		p := buildPolylinePath(8, 0, 0, 2, 5)
-		// Valid integer outset 2^18 -> eligible.
-		assertOpMatchesUncached(t, "outset_2p18", Operation{
+		// Valid integer outset 2^18 (CapRound, JoinRound => outset = width/2 = 2^18) -> eligible and hits on repeat.
+		opMaxOut := Operation{
 			Path: &p, Transform: Transform{Scale: 1},
-			Stroke: &StrokeStyle{Width: 2 * (1 << 18)}, Paint: colorPaint, Tolerance: 0.25, DerivedCache: c, PathID: 15,
-		}, r)
+			Stroke: &StrokeStyle{Width: 2 * (1 << 18), Cap: CapRound, Join: JoinRound},
+			Paint:  colorPaint, Tolerance: 0.25, DerivedCache: c, PathID: 15,
+		}
+		assertOpMatchesUncached(t, "outset_2p18_miss", opMaxOut, r)
+		outBefore := c.Stats()
+		assertOpMatchesUncached(t, "outset_2p18_hit", opMaxOut, r)
+		if outAfter := c.Stats(); outAfter.BoundsHits <= outBefore.BoundsHits || outAfter.KeyHits <= outBefore.KeyHits {
+			t.Fatalf("outset=2^18 (CapRound/JoinRound) failed to hit cache: before=%+v after=%+v", outBefore, outAfter)
+		}
 		// Outset exceeding 2^18 and irrational CapSquare outset -> fallback cleanly.
 		for name, st := range map[string]*StrokeStyle{
 			"outset_over_2p18": {Width: 2 * ((1 << 18) + 1), Cap: CapRound, Join: JoinRound},
@@ -346,9 +366,52 @@ func TestDerivedCacheSameFrameSwitchClipPolysAndDynamicFallbacks(t *testing.T) {
 		assertOpMatchesUncached(t, tc.name, op, rFull)
 	}
 
-	// Span 65535 / 65536 / 65537 relative regions must distinguish H0 widths.
-	for _, span := range []int{65535, 65536, 65537} {
-		assertOpMatchesUncached(t, fmt.Sprintf("span_%d", span), base2, image.Rect(45, 25, 45+span, 60))
+	// Span 65535 / 65536 / 65537 real paths through TileRegion (65536 is TileRegion limit).
+	visFallback := image.Rect(10, 0, 510, 60)
+	for i, span := range []int{65535, 65536, 65537} {
+		var ps Path
+		ps.MoveTo(0, 10)
+		ps.LineTo(float32(span)/2, 30)
+		ps.LineTo(float32(span), 10)
+		ps.LineTo(float32(span), 40)
+		ps.Close()
+		opSpan := Operation{
+			Path: &ps, Transform: Transform{Scale: 1, DX: 10, DY: 5},
+			FillRule: FillNonZero, Paint: solid, Tolerance: 0.25, DerivedCache: c, PathID: uint64(30 + i),
+		}
+		lo, hi, ok := opSpan.Bounds()
+		if !ok {
+			t.Fatalf("span=%d invalid bounds", span)
+		}
+		anchor, okTile := TileRegion(lo, hi)
+		if span <= 65536 && !okTile {
+			t.Fatalf("span=%d expected TileRegion ok=true", span)
+		}
+		if span > 65536 && okTile {
+			t.Fatalf("span=%d expected TileRegion ok=false (> 65536 fallback)", span)
+		}
+		if !okTile {
+			anchor = visFallback
+		}
+		assertOpMatchesUncached(t, fmt.Sprintf("tile_span_%d_cold", span), opSpan, anchor)
+
+		// Integer translation: 65535/65536 TileRegion moves with DX/DY -> hits Key; 65537 vis fallback keeps fixed clip -> rel changes cleanly.
+		opPan := opSpan
+		opPan.Transform = Transform{Scale: 1, DX: 25, DY: 15}
+		lo2, hi2, _ := opPan.Bounds()
+		anchor2, okTile2 := TileRegion(lo2, hi2)
+		if !okTile2 {
+			anchor2 = visFallback
+		}
+		beforeHits := c.Stats()
+		assertOpMatchesUncached(t, fmt.Sprintf("tile_span_%d_pan", span), opPan, anchor2)
+		afterHits := c.Stats()
+		if okTile2 && (afterHits.BoundsHits <= beforeHits.BoundsHits || afterHits.KeyHits <= beforeHits.KeyHits) {
+			t.Fatalf("span=%d TileRegion pan should hit both Bounds & Key: before=%+v after=%+v", span, beforeHits, afterHits)
+		}
+		if !okTile2 && afterHits.BoundsHits <= beforeHits.BoundsHits {
+			t.Fatalf("span=%d >65536 fallback should still hit Bounds: before=%+v after=%+v", span, beforeHits, afterHits)
+		}
 	}
 
 	// Arc disqualifies geometry permanently for that (id, scale), avoiding invalid fast paths.
@@ -380,6 +443,19 @@ func TestDerivedCacheAliasingGuards(t *testing.T) {
 	backing[6] = 250
 	backing[7] = -120
 	assertOpMatchesUncached(t, "unsealed_after_mutate", op0, image.Rect(0, 0, 100, 100))
+
+	// Shared spare-capacity append aliasing guard (pCopy appends into shared backing capacity).
+	verbsCap := make([]verb, 4, 16)
+	copy(verbsCap, []verb{vMove, vLine, vLine, vLine})
+	argsCap := make([]float32, 8, 32)
+	copy(argsCap, []float32{0, 0, 10, 0, 20, 10, 30, 20})
+	pOrig := Path{verbs: verbsCap, args: argsCap}
+	pAlias := pOrig
+	opOrig := Operation{Path: &pOrig, Transform: Transform{Scale: 1}, Paint: op0.Paint, Tolerance: 0.25, DerivedCache: c, PathID: 0}
+	assertOpMatchesUncached(t, "spare_cap_before_append", opOrig, image.Rect(0, 0, 200, 200))
+	pAlias.LineTo(900, 900)
+	opOrig.Path = &pAlias
+	assertOpMatchesUncached(t, "spare_cap_after_append", opOrig, image.Rect(0, 0, 200, 200))
 	if st := c.Stats(); st.ActiveSlots != 0 || st.BoundsHits != 0 || st.KeyHits != 0 {
 		t.Fatalf("PathID=0 should never populate DerivedCache: %+v", st)
 	}
@@ -389,25 +465,17 @@ func TestDerivedCachePCGMatrixEquivalence(t *testing.T) {
 	c := NewPathDerivedCache()
 	c.SetMinVerbs(8)
 
-	// Deterministic PCG32 sequence across curves, fills, strokes, regions, and transforms.
-	var state uint64 = (16 << 32) | 156
-	nextU32 := func() uint32 {
-		old := state
-		state = old*6364136223846793005 + 1442695040888963407
-		xorshifted := uint32(((old >> 18) ^ old) >> 27)
-		rot := uint32(old >> 59)
-		return (xorshifted >> rot) | (xorshifted << ((-rot) & 31))
-	}
+	rng := rand.New(rand.NewPCG(16, 156))
 	nextF := func(lo, hi float32) float32 {
-		return lo + float32(nextU32()>>8)/float32(1<<24)*(hi-lo)
+		return lo + rng.Float32()*(hi-lo)
 	}
 
-	paths := make([]Path, 12)
+	paths := make([]Path, 16)
 	for i := range paths {
 		p := NewPathCap(24, 96)
 		p.MoveTo(nextF(-200, 200), nextF(-200, 200))
 		for j := 0; j < 20; j++ {
-			switch nextU32() % 4 {
+			switch rng.Uint32() % 4 {
 			case 0:
 				p.LineTo(nextF(-400, 800), nextF(-400, 800))
 			case 1:
@@ -430,12 +498,13 @@ func TestDerivedCachePCGMatrixEquivalence(t *testing.T) {
 
 	scales := []float64{1, 2, 1.25, 1.5}
 	grad := &Gradient{X0: 0, Y0: 0, X1: 120, Y1: 240, Stops: []Stop{{Offset: 0, Color: scene.Color{R: 0.9, G: 0.2, B: 0.1, A: 1}}, {Offset: 1, Color: scene.Color{R: 0.1, G: 0.2, B: 0.9, A: 0}}}}
-	for step := range 240 {
+	poly := [][]Pt{{{X: -100, Y: -100}, {X: 400, Y: -100}, {X: 400, Y: 400}, {X: -100, Y: 400}}}
+	for step := range 4000 {
 		pid := step % len(paths)
-		sc := scales[int(nextU32())%len(scales)]
-		dx := float64(int(nextU32()%400) - 200)
-		dy := float64(int(nextU32()%400) - 200)
-		if nextU32()%5 == 0 {
+		sc := scales[rng.IntN(len(scales))]
+		dx := float64(rng.IntN(400) - 200)
+		dy := float64(rng.IntN(400) - 200)
+		if rng.IntN(5) == 0 {
 			dx += 0.25
 		}
 		op := Operation{
@@ -445,28 +514,51 @@ func TestDerivedCachePCGMatrixEquivalence(t *testing.T) {
 			DerivedCache: c,
 			PathID:       uint64(pid + 1),
 		}
-		switch nextU32() % 4 {
+		if rng.IntN(16) == 0 {
+			op.ClipPolys = poly
+		}
+		switch rng.IntN(6) {
 		case 0:
 			op.FillRule = FillNonZero
 			op.Paint = Paint{Color: scene.Color{R: 0.2, G: 0.3, B: 0.4, A: 1}}
 		case 1:
+			op.FillRule = FillEvenOdd
+			op.Paint = Paint{Color: scene.Color{R: 0.5, G: 0.4, B: 0.2, A: 1}}
+		case 2:
 			op.FillRule = FillNonZero
 			op.Paint = Paint{Gradient: grad}
-		case 2:
+		case 3:
 			op.Stroke = &StrokeStyle{Width: 2, Cap: CapRound, Join: JoinRound}
 			op.Paint = Paint{Color: scene.Color{R: 0.8, G: 0.2, B: 0.3, A: 1}}
-		case 3:
+		case 4:
 			op.Stroke = &StrokeStyle{Width: 1.5, Dash: []float64{4, 3}}
 			op.Paint = Paint{Color: scene.Color{R: 0.1, G: 0.8, B: 0.5, A: 1}}
+		case 5:
+			op.Stroke = &StrokeStyle{Width: 2, Cap: CapRound, Join: JoinRound}
+			op.StrokeInUserSpace = true
+			op.Paint = Paint{Color: scene.Color{R: 0.6, G: 0.6, B: 0.2, A: 1}}
 		}
-		rx := int(math.Floor(dx)) - 64 + int(nextU32()%32)
-		ry := int(math.Floor(dy)) - 64 + int(nextU32()%32)
-		r := image.Rect(rx, ry, rx+256, ry+256)
-		assertOpMatchesUncached(t, fmt.Sprintf("pcg_step_%d", step), op, r)
+		lo, hi, ok := op.Bounds()
+		if !ok {
+			continue
+		}
+		clip := scene.Rect{X: float32(dx) - 80, Y: float32(dy) - 80, W: 512, H: 512}
+		vis := BoxRegion(lo, hi, clip)
+		anchor, okTile := TileRegion(lo, hi)
+		if !okTile {
+			anchor = vis
+		}
+		if vis.Empty() {
+			anchor = image.Rect(int(math.Floor(dx)), int(math.Floor(dy)), int(math.Floor(dx))+256, int(math.Floor(dy))+256)
+		}
+		assertOpMatchesUncached(t, fmt.Sprintf("pcg_step_%d", step), op, anchor)
 	}
 }
 
 func TestDerivedCacheThresholdAndCapacityEviction(t *testing.T) {
+	if DefaultDerivedMinVerbs() != 48 {
+		t.Fatalf("DefaultDerivedMinVerbs() = %d, want 48", DefaultDerivedMinVerbs())
+	}
 	c := NewPathDerivedCache()
 	thresh := c.threshold()
 	solid := Paint{Color: scene.Color{R: 0.1, G: 0.2, B: 0.3, A: 1}}

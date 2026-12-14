@@ -2614,6 +2614,63 @@ func TestCheckShSerialModeErrexitPropagation(t *testing.T) {
 	}
 }
 
+func TestCheckShTargetsSelectionAndValidation(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mockBin := t.TempDir()
+	mockGo := filepath.Join(mockBin, "go")
+	if err := os.WriteFile(mockGo, []byte("#!/bin/sh\nif [ \"$1\" = \"env\" ]; then echo darwin/arm64/0; exit 0; fi\nif [ \"$1\" = \"list\" ]; then echo \"github.com/linuxsong/ambi/ui\tfoo.go|foo_test.go|\"; exit 0; fi\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseEnv := make([]string, 0, len(os.Environ())+4)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "AMBI_CHECK_") {
+			continue
+		}
+		baseEnv = append(baseEnv, kv)
+	}
+	baseEnv = append(baseEnv,
+		"PATH="+mockBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"AMBI_CHECK_DRYRUN=1",
+		"AMBI_CHECK_ONLY_MATRIX=1",
+		"AMBI_CHECK_JOBS=1",
+	)
+	cmd := exec.Command("bash", filepath.Join(repoRoot, "scripts", "check.sh"))
+	cmd.Env = append(slices.Clone(baseEnv), "AMBI_CHECK_TARGETS=windows/amd64,js/wasm")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("valid AMBI_CHECK_TARGETS failed: %v\n%s", err, string(out))
+	}
+	s := string(out)
+	if !strings.Contains(s, "=== dryrun: windows/amd64 ===") || !strings.Contains(s, "=== dryrun: js/wasm ===") {
+		t.Fatalf("missing requested targets in output:\n%s", s)
+	}
+	if strings.Contains(s, "=== dryrun: linux/amd64 ===") {
+		t.Fatalf("unexpected unselected target linux/amd64 in output:\n%s", s)
+	}
+
+	// Unknown target must fail fast.
+	bad := exec.Command("bash", filepath.Join(repoRoot, "scripts", "check.sh"))
+	bad.Env = append(slices.Clone(baseEnv), "AMBI_CHECK_TARGETS=linux/amd64,plan9/386")
+	badOut, badErr := bad.CombinedOutput()
+	if badErr == nil || !strings.Contains(string(badOut), "unknown target in AMBI_CHECK_TARGETS") {
+		t.Fatalf("expected unknown target error, err=%v out=%s", badErr, string(badOut))
+	}
+
+	// Empty target list must fail fast.
+	empty := exec.Command("bash", filepath.Join(repoRoot, "scripts", "check.sh"))
+	empty.Env = append(slices.Clone(baseEnv), "AMBI_CHECK_TARGETS=")
+	emptyOut, emptyErr := empty.CombinedOutput()
+	if emptyErr == nil || !strings.Contains(string(emptyOut), "AMBI_CHECK_TARGETS must not be empty") {
+		t.Fatalf("expected empty target error, err=%v out=%s", emptyErr, string(emptyOut))
+	}
+}
+
 // Results are recorded only when no signal interrupted the run, and a signal
 // that arrives while they are recorded waits for them.
 func TestSignalHandlerFinishGate(t *testing.T) {

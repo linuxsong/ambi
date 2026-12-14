@@ -124,6 +124,10 @@ func (w *windowRuntime) discardVersions() {
 	}
 	clear(w.changed)
 	w.changed = w.changed[:0]
+	if len(w.dropBuf) != 0 {
+		clear(w.dropBuf)
+		w.dropBuf = w.dropBuf[:0]
+	}
 	if len(w.pendingToolbarWarn) != 0 {
 		clear(w.pendingToolbarWarn)
 		w.pendingToolbarWarn = w.pendingToolbarWarn[:0]
@@ -153,6 +157,10 @@ func (w *windowRuntime) publishVersions(f *frame) {
 				continue
 			}
 			w.releaseSlot(s)
+		}
+		if len(w.dropBuf) != 0 {
+			clear(w.dropBuf)
+			w.dropBuf = w.dropBuf[:0]
 		}
 	} else {
 		if frameMetricsEnabled {

@@ -787,97 +787,112 @@ func (w *windowRuntime) buildFrame() (*frame, error) {
 	return w.buildFrameWithFallback(fallbackNone)
 }
 
-func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (*frame, error) {
+func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *frame, err error) {
 	w.nextGen() // consumed even if the build fails
 	w.restyleOff = false
-	var f *frame
-	var err error
 	var buildPostCommit []postCommitEvent
 	var bindingAnims map[*elemState]*transitions
-	restarted, restoredScroll := false, false
-	styleEffectRestarted, noNodeReuse := false, fallback == fallbackStyle
-	for pass := 0; pass < maxBuildPasses; {
-		var res passResult
-		w.discardVersions()
-		w.syncFitPanelLayout()
-		f, res, err, buildPostCommit, bindingAnims = w.buildPassWithPending(pass == maxBuildPasses-1, noNodeReuse, buildPostCommit)
-		noNodeReuse = false
-		sized := w.sizeReports
-		w.sizeReports = nil
-		if err != nil || res == passDone {
-			break
-		}
-		if res == passStyleRestart {
-			if styleEffectRestarted {
-				err = fmt.Errorf("ui: PaintStyle transform did not stabilize after rebuilding nodes")
+	var ip interPassRecord
+	defer func() {
+		w.interPass = nil
+	}()
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				w.interPass = nil
+				f, err = nil, fmt.Errorf("ui: panic while building frame: %v", r)
+			}
+		}()
+		restarted, restoredScroll := false, false
+		styleEffectRestarted, noNodeReuse := false, fallback == fallbackStyle
+		for pass := 0; pass < maxBuildPasses; {
+			var res passResult
+			w.discardVersions()
+			w.syncFitPanelLayout()
+			f, res, err, buildPostCommit, bindingAnims = w.buildPassWithPending(pass == maxBuildPasses-1, noNodeReuse, buildPostCommit)
+			noNodeReuse = false
+			sized := w.sizeReports
+			w.sizeReports = nil
+			if err != nil || res == passDone || w.closed {
 				break
 			}
-			if frameMetricsEnabled {
-				w.metricCount(metricRestarts, 1)
+			if res == passStyleRestart {
+				if styleEffectRestarted {
+					err = fmt.Errorf("ui: PaintStyle transform did not stabilize after rebuilding nodes")
+					break
+				}
+				if frameMetricsEnabled {
+					w.metricCount(metricRestarts, 1)
+				}
+				styleEffectRestarted, noNodeReuse = true, true
+				continue
 			}
-			styleEffectRestarted, noNodeReuse = true, true
-			continue
-		}
-		if res == passFitResize {
-			if w.trayPanel != nil {
-				w.trayPanel.handleFitResize(w.fitPanelWant)
+			if res == passFitResize {
+				if w.trayPanel != nil {
+					w.interPass = &ip
+					w.trayPanel.handleFitResize(w.fitPanelWant)
+					w.interPass = nil
+				}
+				if w.closed {
+					break
+				}
+				pass++
+				continue
+			}
+			if res == passScrollRestore {
+				if restoredScroll {
+					err = fmt.Errorf("ui: layout did not stabilize while resolving scroll requests")
+					break
+				}
+				restoredScroll = true
+				continue
+			}
+			if res == passRestart && !restarted {
+				// A restart does not use up a layout pass.
+				if frameMetricsEnabled {
+					w.metricCount(metricRestarts, 1)
+				}
+				restarted = true
+				continue
+			}
+			if sized != nil {
+				// The next pass renders the views the callbacks invalidate:
+				// they need no frame of their own.
+				needs := w.needsFrame
+				w.interPass = &ip
+				w.reportSizes(sized)
+				w.interPass = nil
+				w.needsFrame = needs
+				if w.closed {
+					break
+				}
 			}
 			pass++
-			continue
 		}
-		if res == passScrollRestore {
-			if restoredScroll {
-				err = fmt.Errorf("ui: layout did not stabilize while resolving scroll requests")
-				break
-			}
-			restoredScroll = true
-			continue
-		}
-		if res == passRestart && !restarted {
-			// A restart does not use up a layout pass.
-			if frameMetricsEnabled {
-				w.metricCount(metricRestarts, 1)
-			}
-			restarted = true
-			continue
-		}
-		if sized != nil {
-			// The next pass renders the views the callbacks invalidate:
-			// they need no frame of their own.
-			needs := w.needsFrame
-			w.reportSizes(sized)
-			w.needsFrame = needs
-		}
-		pass++
+	}()
+	if w.closed {
+		w.rollbackFailedFullBuild(&ip, true)
+		return nil, nil
 	}
 	if err == nil && f == nil {
 		err = fmt.Errorf("ui: build passes exhausted without producing a frame")
 	}
 	if err != nil {
 		err = frameBuildError{err}
-		buildPostCommit = nil
-		w.discardVersions()
-		// Only the presented versions remain usable. Release candidate
-		// measurements now, even if subsequent frames only repaint.
-		w.layoutStale = true
-		w.discardEditorMeasurements()
-		w.resetLayoutTrees()
-		w.nextGen()
+		w.rollbackFailedFullBuild(&ip, false)
+		return nil, err
 	}
-	if f != nil {
-		f.gen = w.gen
-		if err == nil && len(buildPostCommit) > 0 {
-			f.buildPostCommit = buildPostCommit
-		}
+	f.gen = w.gen
+	if len(buildPostCommit) > 0 {
+		f.buildPostCommit = buildPostCommit
 	}
-	if err == nil && f != nil && !w.closed {
-		commitBindingAnimsMap(bindingAnims)
-		w.pruneStyleDirty(w.styleFrameSeq)
-	}
-	if err == nil && f != nil && w.verifyIncremental {
+	commitBindingAnimsMap(bindingAnims)
+	w.pruneStyleDirty(w.styleFrameSeq)
+	w.finishSuccessInterPass(&ip)
+	if w.verifyIncremental {
 		w.warnAnonymousChanges(f)
 	}
-	return f, err
+	return f, nil
 }
 
 // buildPass builds the frame once. It reports relayout instead of a frame
@@ -954,15 +969,6 @@ func (w *windowRuntime) buildPassUnchecked(final bool) (f *frame, res passResult
 func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent, bindingAnims map[*elemState]*transitions) {
 	domain := w.app.valueDomain()
 	defer domain.restore(domain.enter(valueAppFrame))
-	if w.verifyValueReaders != nil {
-		for _, r := range w.verifyValueReaders.rows {
-			r.checkVersions()
-		}
-	}
-	w.beginValueGroup(w.values.rows)
-	if frameMetricsEnabled {
-		w.metricCount(metricBuildPasses, 1)
-	}
 	var b *builder
 	defer func() {
 		if r := recover(); r != nil {
@@ -980,7 +986,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 			}
 			f, res, err = nil, passDone, fmt.Errorf("ui: panic while building frame: %v", r)
 		}
-		if b != nil && (err != nil || res == passRestart || res == passStyleRestart || res == passFitResize) {
+		if b != nil && (err != nil || res != passDone) {
 			// The outputs of the builds rebuilt by paths are copies the
 			// frame never presents: no later pass can keep them.
 			for _, c := range b.pathBuilt {
@@ -988,6 +994,15 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 			}
 		}
 	}()
+	if w.verifyValueReaders != nil {
+		for _, r := range w.verifyValueReaders.rows {
+			r.checkVersions()
+		}
+	}
+	w.beginValueGroup(w.values.rows)
+	if frameMetricsEnabled {
+		w.metricCount(metricBuildPasses, 1)
+	}
 	// Views reached later in this pass render in it (see invalidate).
 	w.passSeq++
 	w.building = true

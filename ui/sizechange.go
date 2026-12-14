@@ -53,12 +53,24 @@ func (w *windowRuntime) reportSizes(watchers []*node) {
 	domain := w.app.values
 	before := domain.writes
 	w.reportSizesTo(watchers, false)
+	if w.closed {
+		return
+	}
+	if domain.hasPendingDerived() {
+		w.stabilizeDerived()
+		if w.closed {
+			return
+		}
+	}
 	if domain.writes == before {
 		return
 	}
 	// A reader's first subscriptions are not linked until commit. Recheck
 	// the candidate reads before the next layout pass can reuse its output.
 	for _, r := range w.values.pending {
+		if w.closed {
+			return
+		}
 		for _, read := range r.next {
 			cause := causeValueSet
 			if read.dep != nil {
@@ -82,11 +94,17 @@ func (w *windowRuntime) reportSizesTo(watchers []*node, deferNotify bool) {
 		scale = w.presented.scale
 	}
 	for _, n := range watchers {
+		if w.closed {
+			return
+		}
 		size := n.localSize(scale)
 		o := n.onSizeChange
 		if o.differs != nil {
 			if o.differs(size) {
 				o.report(w.nodeContext(n), size)
+				if w.closed {
+					return
+				}
 				w.markDirty()
 			}
 			continue
@@ -109,6 +127,12 @@ func (w *windowRuntime) reportSizesTo(watchers []*node, deferNotify bool) {
 			continue
 		}
 		o.report(w.nodeContext(n), size)
+		if w.closed {
+			return
+		}
 		w.afterHandler(n.owner, causeEvent, n.id)
+		if w.closed {
+			return
+		}
 	}
 }

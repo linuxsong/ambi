@@ -401,11 +401,14 @@ func (w *windowRuntime) rollbackSkipSlots() {
 		if !s.committedValid || s.stagedFresh {
 			delete(w.skipSlots, s.slotKey)
 			delete(w.notifyTwins, s)
-			if e != nil {
-				delete(e.comps, s)
-				w.unmanageComponent(e, s)
-				w.forgetKeyedUses(e.view, s)
-				w.dropComponentValues(e.view, s)
+			if e != nil && w.views[e.view] == e {
+				if r, ok := e.comps[s]; ok {
+					w.releaseComponent(componentUse{e, s}, r)
+				} else {
+					w.unmanageComponent(e, s)
+					w.forgetKeyedUses(e.view, s)
+					w.dropComponentValues(e.view, s)
+				}
 			}
 		} else {
 			s.active = s.committedEl
@@ -422,6 +425,7 @@ func (w *windowRuntime) rollbackSkipSlots() {
 						w.setTwin(s, notifyTwin{el: s.committedTwin, owner: e, gen: s.committedComp.seen})
 					}
 				}
+				w.restoreComponentOwnership(e, s, s.committedComp.parentOutput, s.committedComp.output)
 				e.comps[s] = s.committedComp
 				w.staleView(s.committedComp.build)
 			}

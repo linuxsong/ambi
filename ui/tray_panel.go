@@ -519,7 +519,12 @@ func (p *trayPanel) handleFitResize(targetH float32) bool {
 	w := p.rt
 	if p.fitBurstCount >= trayPanelFitMaxResizesPerBurst {
 		p.fitOscillationLocked = true
-		w.app.reportError(errors.New("ui: tray panel FitContent height did not stabilize; keeping current height"))
+		err := errors.New("ui: tray panel FitContent height did not stabilize; keeping current height")
+		if w.building || w.interPass != nil || w.producingFrame {
+			w.deferError(err)
+		} else {
+			w.app.reportError(err)
+		}
 		return false
 	}
 	p.fitBurstCount++

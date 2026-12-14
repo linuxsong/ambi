@@ -746,6 +746,13 @@ func (r *valueReader) invalidateFrom(source *valueSource, id string, cause rende
 				build = e.comps[r.target.(Element)].build
 			}
 			w.staleView(build)
+			if w.interPass != nil {
+				if r.target != nil {
+					w.interPass.noteDirtyRowComp(e, r.target.(Element))
+				} else {
+					w.interPass.noteDirtyRowView(e)
+				}
+			}
 		}
 		w.markDirty()
 	case valueDerived:
@@ -768,6 +775,9 @@ func (w *windowRuntime) invalidateCanvasRepaint() {
 		w.values.repaint = true
 		if !w.closed {
 			w.metricInvalidated()
+		}
+		if w.interPass != nil {
+			w.interPass.notePaintFrame()
 		}
 		if !w.needsFrame && !w.closed {
 			w.needsFrame = true

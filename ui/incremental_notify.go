@@ -318,12 +318,22 @@ func (w *windowRuntime) dirtyView(e *viewEntry) {
 	e.dirty = true
 	w.staleView(e.build)
 	w.metricDirty(e)
+	if w.interPass != nil {
+		w.interPass.noteDirtyView(e)
+	}
 }
 
 // dropViewBuild discards a view's build, which the builds containing it
 // include.
 func (w *windowRuntime) dropViewBuild(e *viewEntry) {
 	w.replaceBuild(e.build)
+	e.build = nil
+}
+
+// clearViewBuild drops a regenerable view build reference during failed-frame
+// cache reset without appending to liveLedger or altering view truth.
+func (w *windowRuntime) clearViewBuild(e *viewEntry) {
+	w.staleView(e.build)
 	e.build = nil
 }
 

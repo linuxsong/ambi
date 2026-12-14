@@ -376,23 +376,30 @@ func (w *windowRuntime) rollbackForEaches() {
 			}
 			for _, row := range s.stagedAdded {
 				if e != nil && w.views[e.view] == e {
-					delete(e.comps, row.comp)
-					w.unmanageComponent(e, row.comp)
-					w.forgetKeyedUses(e.view, row.comp)
-					w.dropComponentValues(e.view, row.comp)
+					if r, ok := e.comps[row.comp]; ok {
+						w.releaseComponent(componentUse{e, row.comp}, r)
+					} else {
+						w.unmanageComponent(e, row.comp)
+						w.forgetKeyedUses(e.view, row.comp)
+						w.dropComponentValues(e.view, row.comp)
+					}
 				}
 			}
 		} else {
 			for _, row := range s.stagedAdded {
 				if e != nil && w.views[e.view] == e {
-					delete(e.comps, row.comp)
-					w.unmanageComponent(e, row.comp)
-					w.forgetKeyedUses(e.view, row.comp)
-					w.dropComponentValues(e.view, row.comp)
+					if r, ok := e.comps[row.comp]; ok {
+						w.releaseComponent(componentUse{e, row.comp}, r)
+					} else {
+						w.unmanageComponent(e, row.comp)
+						w.forgetKeyedUses(e.view, row.comp)
+						w.dropComponentValues(e.view, row.comp)
+					}
 				}
 			}
 			for _, row := range s.committedRows {
-				if e != nil && w.views[e.view] == e && row.committedBuilt.build != nil {
+				if e != nil && w.views[e.view] == e && row.committedBuilt.output != 0 {
+					w.restoreComponentOwnership(e, row.comp, row.committedBuilt.parentOutput, row.committedBuilt.output)
 					e.comps[row.comp] = row.committedBuilt
 					w.staleView(row.committedBuilt.build)
 				}
@@ -402,8 +409,10 @@ func (w *windowRuntime) rollbackForEaches() {
 			}
 			if e != nil && w.views[e.view] == e {
 				if s.hasSavedBuilt {
+					w.restoreComponentOwnership(e, s, s.savedBuilt.parentOutput, s.savedBuilt.output)
 					e.comps[s] = s.savedBuilt
-				} else if s.committedBuilt.build != nil {
+				} else if s.committedBuilt.output != 0 {
+					w.restoreComponentOwnership(e, s, s.committedBuilt.parentOutput, s.committedBuilt.output)
 					e.comps[s] = s.committedBuilt
 				}
 				if bld := e.comps[s].build; bld != nil {

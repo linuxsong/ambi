@@ -381,6 +381,9 @@ func (t *Tree) Reset() {
 	t.nodes = t.nodes[:0]
 	t.free = t.free[:0]
 	t.pending = t.pending[:0]
+	for i := range t.byDepth {
+		t.byDepth[i] = t.byDepth[i][:0]
+	}
 	t.live, t.leafCount, t.childSeq = 0, 0, 0
 	t.err = nil
 	t.rounded, t.computed = false, false

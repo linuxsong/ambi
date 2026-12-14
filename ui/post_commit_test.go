@@ -972,7 +972,16 @@ func TestPostCommitPointerLeaveSkipsDeletedNodes(t *testing.T) {
 // OnSizeChange closes the window in boundary 3.
 func TestSplitSizeChangeCloseWindow(t *testing.T) {
 	var st *splitState
-	v := newView(func(cx *Cx) Element {
+	step := 0
+	var v *viewFunc
+	v = newView(func(cx *Cx) Element {
+		if step < maxBuildPasses-1 {
+			return Div().ID("warmup").Width(float32(50 + step)).Height(20).
+				OnSizeChange(func(cx *Cx, _ Size) {
+					step++
+					cx.w.invalidate(v)
+				})
+		}
 		return Div().ID("root").Width(300).Height(120).
 			OnSizeChange(func(cx *Cx, _ Size) {
 				cx.Window().Close()
@@ -980,17 +989,22 @@ func TestSplitSizeChangeCloseWindow(t *testing.T) {
 			Child(Split("sp", Pane("a", nil).Size(100), Pane("b", nil)))
 	})
 	h := headless(t, v)
+	var closed bool
 	h.do(func() {
+		closed = h.w.closed
 		for _, s := range h.w.states {
 			if ss, ok := s.comp.(*splitState); ok {
 				st = ss
 				break
 			}
 		}
-		if st == nil {
-			t.Fatal("missing splitState")
-		}
 	})
+	if st == nil {
+		t.Fatal("missing splitState")
+	}
+	if !closed {
+		t.Fatal("expected boundary 3 OnSizeChange to close window")
+	}
 	if pane := st.panes["a"]; pane.size.Width == 0 {
 		t.Fatalf("Split pane size was not written synchronously before OnSizeChange closed window: %+v", pane)
 	}

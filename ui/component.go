@@ -336,6 +336,9 @@ func (w *windowRuntime) dirtyComponentSource(owner View, component Element, id s
 			e.comps[component] = r
 			w.staleView(r.build)
 		}
+		if w.interPass != nil {
+			w.interPass.noteDirtyComponent(e, component)
+		}
 	}
 }
 
@@ -352,9 +355,12 @@ func (w *windowRuntime) abandonComponentPromotion(v View, c Element) {
 		r.build = nil
 		e.comps[c] = r
 	}
+	_, isSkip := c.(*skipSlot)
+	_, isForEach := c.(*forEachSlot)
+	_, isForEachRow := c.(*forEachRowComp)
 	_, alias := c.(*componentSite)
 	_, layer := w.layerComponents[componentUse{e, c}]
-	if !alias && !layer && len(w.keyedUses[keyedOwner{v, c}]) == 0 {
+	if !isSkip && !isForEach && !isForEachRow && !alias && !layer && len(w.keyedUses[keyedOwner{v, c}]) == 0 {
 		w.unmanageComponent(e, c)
 	}
 }
@@ -520,6 +526,48 @@ func (w *windowRuntime) retireComponentChildren(e *viewEntry, output uint64) {
 	if group := w.componentChildren[e][output]; len(group) != 0 {
 		w.retiredChildren = append(w.retiredChildren, componentChildren{e, output, group})
 		delete(w.componentChildren[e], output)
+	}
+}
+
+func (w *windowRuntime) forgetComponentChild(e *viewEntry, output uint64, child Element) {
+	if e == nil || output == 0 || child == nil {
+		return
+	}
+	if groups := w.componentChildren[e]; groups != nil {
+		if siblings := groups[output]; siblings != nil {
+			delete(siblings, child)
+			if len(siblings) == 0 {
+				delete(groups, output)
+			}
+		}
+	}
+}
+
+func (w *windowRuntime) undoRetireComponentChildren(e *viewEntry, output uint64) {
+	if e == nil || output == 0 || len(w.retiredChildren) == 0 {
+		return
+	}
+	kept := w.retiredChildren[:0]
+	for _, g := range w.retiredChildren {
+		if g.owner == e && g.output == output {
+			for child := range g.children {
+				w.rememberComponentChild(e, output, child)
+			}
+			continue
+		}
+		kept = append(kept, g)
+	}
+	clear(w.retiredChildren[len(kept):])
+	w.retiredChildren = kept
+}
+
+func (w *windowRuntime) restoreComponentOwnership(e *viewEntry, child Element, prevParentOutput, targetOutput uint64) {
+	if cur, ok := e.comps[child]; ok && cur.parentOutput != prevParentOutput {
+		w.forgetComponentChild(e, cur.parentOutput, child)
+		w.rememberComponentChild(e, prevParentOutput, child)
+	}
+	if targetOutput != 0 {
+		w.undoRetireComponentChildren(e, targetOutput)
 	}
 }
 

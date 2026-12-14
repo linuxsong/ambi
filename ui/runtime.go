@@ -129,6 +129,8 @@ type windowRuntime struct {
 	forEaches                                 map[forEachSlotKey]*forEachSlot
 	stagedForEaches                           []*forEachSlot
 	activeBuilder                             *builder
+	interPass                                 *interPassRecord
+	deferredErrs                              []error
 	keyedUses                                 map[keyedOwner]map[keyedKey]struct{}
 	retiredKeys                               []keyedKey
 	sizeReports                               []*node // OnSizeChange elements of a pass ended to report their sizes (buildFrame)
@@ -479,6 +481,9 @@ func (w *windowRuntime) state(id string) *elemState {
 		return w.addState(id, &elemState{hovered: w.isHovered(id), pressed: w.isPressed(id)})
 	}
 	w.seeState(id, st)
+	if w.interPass != nil {
+		w.interPass.noteState(id, st)
+	}
 	return st
 }
 
@@ -499,6 +504,9 @@ func (w *windowRuntime) addState(id string, st *elemState) *elemState {
 	st.seen = w.gen
 	w.states[id] = st
 	w.live.addState(w.gen, id, st)
+	if w.interPass != nil {
+		w.interPass.noteState(id, st)
+	}
 	return st
 }
 
@@ -595,6 +603,9 @@ func (w *windowRuntime) markDirty() {
 	}
 	w.fullDirtySeq++
 	w.metricInvalidated()
+	if w.interPass != nil {
+		w.interPass.noteMarkDirty()
+	}
 	if !w.needsFrame || w.animBackpressured {
 		w.animBackpressured = false
 		w.needsFrame = true
@@ -820,6 +831,7 @@ func (w *windowRuntime) produceFrame(submit bool) {
 	if err != nil {
 		w.imageFrameFailed()
 		w.iconFrameFailed()
+		w.rollbackValueReads()
 		if !w.closed && len(paintIDs) > 0 && (!w.needsFrame || w.paintOnly || w.repaint) {
 			if w.paintIDs == nil {
 				w.paintIDs = paintIDs
@@ -829,7 +841,16 @@ func (w *windowRuntime) produceFrame(submit bool) {
 				}
 			}
 		}
-		w.app.reportError(err)
+		deferred := w.takeDeferredErrs()
+		for _, derr := range deferred {
+			if w.closed {
+				break
+			}
+			w.app.reportError(derr)
+		}
+		if !w.closed {
+			w.app.reportError(err)
+		}
 		if !w.closed && wasDiscretePending && w.hasPendingDiscreteFlush() {
 			w.discreteInputPending = true
 		}
@@ -843,6 +864,7 @@ func (w *windowRuntime) produceFrame(submit bool) {
 		return
 	}
 	if w.closed || f == nil {
+		w.takeDeferredErrs()
 		w.resolveWaiters()
 		if frameMetricsEnabled {
 			w.metricFrameEnd()
@@ -1243,6 +1265,7 @@ func (w *windowRuntime) commit(f *frame) {
 		w.enqueuePostCommitErrors(f.reportErrs...)
 		w.enqueuePostCommitErrors(actionErrs...)
 		w.enqueuePostCommitErrors(f.radioErrors...)
+		w.enqueuePostCommitErrors(w.takeDeferredErrs()...)
 		w.commitPopoverWarnings(f)
 		w.commitToolbarWarnings()
 		if id := w.focusAsked; id != "" {
@@ -2067,6 +2090,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.skipSlots, w.stagedSkips = nil, nil
 	w.forEaches, w.stagedForEaches = nil, nil
 	w.managedComponents, w.componentChildren, w.retiredChildren, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil
+	w.interPass, w.deferredErrs = nil, nil
 	w.dropRefs()
 	if w.app == nil || w.app.allExecutorsStopped() {
 		if owner, ok := w.plat.(platform.OffThreadSurfaceOwner); ok {
@@ -2149,3 +2173,277 @@ func (w *windowRuntime) windowLogicalSize() Size {
 }
 
 func (w *windowRuntime) axMatches(f *frame) bool { return (f.ax != nil) == w.publishesAX() }
+
+type interPassRecord struct {
+	dirtyViews      map[*viewEntry]struct{}
+	dirtyComponents map[componentUse]struct{}
+	dirtyRowViews   map[*viewEntry]struct{}
+	dirtyRowComps   map[componentUse]struct{}
+	states          map[string]*elemState
+	needsFrame      bool
+	repaintOnly     bool
+}
+
+func (p *interPassRecord) noteDirtyView(e *viewEntry) {
+	if e == nil {
+		return
+	}
+	if p.dirtyViews == nil {
+		p.dirtyViews = make(map[*viewEntry]struct{})
+	}
+	p.dirtyViews[e] = struct{}{}
+	p.needsFrame = true
+}
+
+func (p *interPassRecord) noteDirtyComponent(e *viewEntry, comp Element) {
+	if e == nil || comp == nil {
+		return
+	}
+	if p.dirtyComponents == nil {
+		p.dirtyComponents = make(map[componentUse]struct{})
+	}
+	p.dirtyComponents[componentUse{e, comp}] = struct{}{}
+	p.needsFrame = true
+}
+
+func (p *interPassRecord) noteDirtyRowView(e *viewEntry) {
+	if e == nil {
+		return
+	}
+	if p.dirtyRowViews == nil {
+		p.dirtyRowViews = make(map[*viewEntry]struct{})
+	}
+	p.dirtyRowViews[e] = struct{}{}
+	p.needsFrame = true
+}
+
+func (p *interPassRecord) noteDirtyRowComp(e *viewEntry, comp Element) {
+	if e == nil || comp == nil {
+		return
+	}
+	if p.dirtyRowComps == nil {
+		p.dirtyRowComps = make(map[componentUse]struct{})
+	}
+	p.dirtyRowComps[componentUse{e, comp}] = struct{}{}
+	p.needsFrame = true
+}
+
+func (p *interPassRecord) noteState(id string, st *elemState) {
+	if st == nil {
+		return
+	}
+	if p.states == nil {
+		p.states = make(map[string]*elemState)
+	}
+	p.states[id] = st
+}
+
+func (p *interPassRecord) noteMarkDirty() {
+	p.needsFrame = true
+	p.repaintOnly = false
+}
+
+func (p *interPassRecord) notePaintFrame() {
+	if !p.needsFrame {
+		p.repaintOnly = true
+	}
+	p.needsFrame = true
+}
+
+func (w *windowRuntime) deferError(err error) {
+	if err != nil {
+		w.deferredErrs = append(w.deferredErrs, err)
+	}
+}
+
+func (w *windowRuntime) takeDeferredErrs() []error {
+	if len(w.deferredErrs) == 0 {
+		return nil
+	}
+	out := w.deferredErrs
+	w.deferredErrs = nil
+	return out
+}
+
+func (w *windowRuntime) resetBuildCaches() {
+	for _, group := range w.dynamicComponents {
+		for use := range group {
+			w.newComponents = append(w.newComponents, use)
+		}
+	}
+	if len(w.dynamicComponents) != 0 {
+		clear(w.dynamicComponents)
+	}
+	if len(w.newDynamicBuilds) != 0 {
+		clear(w.newDynamicBuilds)
+		w.newDynamicBuilds = w.newDynamicBuilds[:0]
+	}
+	w.live = liveLedger{gen: w.live.gen, overflow: true}
+
+	for _, e := range w.views {
+		w.clearViewBuild(e)
+		for c, r := range e.comps {
+			if r.build != nil {
+				w.staleView(r.build)
+				r.build = nil
+				e.comps[c] = r
+			}
+		}
+	}
+	for _, s := range w.forEaches {
+		if s.committedBuilt.build != nil {
+			w.staleView(s.committedBuilt.build)
+			s.committedBuilt.build = nil
+		}
+		for _, row := range s.committedRows {
+			if row.committedCache != nil {
+				w.staleView(row.committedCache)
+				row.committedCache = nil
+			}
+			if row.committedBuilt.build != nil {
+				w.staleView(row.committedBuilt.build)
+				row.committedBuilt.build = nil
+			}
+			row.committedNode = nil
+			row.stagedNode = nil
+			row.stagedCache = nil
+		}
+	}
+	for _, s := range w.skipSlots {
+		if s.committedComp.build != nil {
+			w.staleView(s.committedComp.build)
+			s.committedComp.build = nil
+		}
+	}
+	for _, st := range w.states {
+		st.scroller = nil
+		st.staleReaders()
+	}
+	for _, s := range w.fresh {
+		if s.cur == nil && s.alt == nil && w.slots[s.key] == s {
+			w.releaseSlot(s)
+		}
+	}
+	clear(w.fresh)
+	w.fresh = w.fresh[:0]
+	if cap(w.dropBuf) > 0 {
+		clear(w.dropBuf[:cap(w.dropBuf)])
+		w.dropBuf = w.dropBuf[:0]
+	}
+	if cap(w.memoDeps) > 0 {
+		clear(w.memoDeps[:cap(w.memoDeps)])
+		w.memoDeps = w.memoDeps[:0]
+	}
+	if cap(w.memoInner) > 0 {
+		clear(w.memoInner[:cap(w.memoInner)])
+		w.memoInner = w.memoInner[:0]
+	}
+}
+
+func (w *windowRuntime) replayInterPass(ip *interPassRecord) {
+	if ip == nil {
+		return
+	}
+	for id, st := range ip.states {
+		if w.states[id] == nil && st != nil {
+			w.states[id] = st
+		}
+	}
+	hadInvalidation := ip.needsFrame
+	for e := range ip.dirtyViews {
+		if w.views[e.view] == e {
+			w.dirtyView(e)
+			hadInvalidation = true
+		}
+	}
+	for use := range ip.dirtyComponents {
+		if e := use.owner; e != nil && w.views[e.view] == e {
+			w.dirtyComponentSource(e.view, use.component, "", causeEvent)
+			hadInvalidation = true
+		}
+	}
+	for e := range ip.dirtyRowViews {
+		if w.views[e.view] == e {
+			w.dirtyView(e)
+			hadInvalidation = true
+		}
+	}
+	for use := range ip.dirtyRowComps {
+		if e := use.owner; e != nil && w.views[e.view] == e {
+			w.dirtyComponentSource(e.view, use.component, "", causeValueSet)
+			hadInvalidation = true
+		}
+	}
+	if hadInvalidation {
+		w.markDirty()
+	}
+}
+
+func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs bool) {
+	w.discardVersions()
+	w.rollbackScrolls()
+	w.rollbackSkipSlots()
+	w.rollbackForEaches()
+	w.rollbackValueReads()
+	w.layoutStale = true
+	w.discardEditorMeasurements()
+	w.resetLayoutTrees()
+	w.nextGen()
+	w.resetBuildCaches()
+	if discardErrs {
+		w.takeDeferredErrs()
+		return
+	}
+	if !w.closed {
+		w.replayInterPass(ip)
+	}
+}
+
+func (w *windowRuntime) finishSuccessInterPass(ip *interPassRecord) {
+	if w.closed || ip == nil {
+		return
+	}
+	hasUnconsumedDirty := false
+	for e := range ip.dirtyViews {
+		if w.views[e.view] == e && e.dirty {
+			hasUnconsumedDirty = true
+			break
+		}
+	}
+	if !hasUnconsumedDirty {
+		for e := range ip.dirtyRowViews {
+			if w.views[e.view] == e && e.dirty {
+				hasUnconsumedDirty = true
+				break
+			}
+		}
+	}
+	if !hasUnconsumedDirty {
+		for use := range ip.dirtyComponents {
+			if e := use.owner; e != nil && w.views[e.view] == e && e.comps[use.component].dirty {
+				hasUnconsumedDirty = true
+				break
+			}
+		}
+	}
+	if !hasUnconsumedDirty {
+		for use := range ip.dirtyRowComps {
+			if e := use.owner; e != nil && w.views[e.view] == e && e.comps[use.component].dirty {
+				hasUnconsumedDirty = true
+				break
+			}
+		}
+	}
+	if hasUnconsumedDirty {
+		w.markDirty()
+		return
+	}
+	if w.app.values.hasPendingDerived() {
+		w.requestDerivedFrame()
+		return
+	}
+	if !w.needsFrame {
+		w.paintOnly, w.paintIDs = false, nil
+		w.repaint, w.values.repaint = false, false
+	}
+}

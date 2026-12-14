@@ -18,6 +18,9 @@ func (w *windowRuntime) markPaintState(id string) {
 		return
 	}
 	w.metricInvalidated()
+	if w.interPass != nil {
+		w.interPass.notePaintFrame()
+	}
 	if id != "" {
 		w.animOnly = false // input must be presented before idle waiters resolve
 	}

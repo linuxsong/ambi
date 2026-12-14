@@ -218,6 +218,7 @@ func (b *builder) inheritIndex(p *frame) {
 	w, f := b.w, b.f
 	// The nodes of p not in f. A node f has keeps its subtree: kept subtrees
 	// are p's as they were, and place copies shared subtrees whole.
+	prevDropLen := len(w.dropBuf)
 	dropped := w.dropBuf[:0]
 	var drop func(o *node)
 	drop = func(o *node) {
@@ -249,6 +250,9 @@ func (b *builder) inheritIndex(p *frame) {
 	}
 	if s := p.root.slot; s.seen != w.passSeq || s.alt != nil {
 		drop(p.root)
+	}
+	if len(dropped) < prevDropLen {
+		clear(dropped[len(dropped):prevDropLen])
 	}
 	w.dropBuf, f.inherited = dropped, true
 	b.inheritSourceImages(p, dropped)

@@ -641,22 +641,45 @@ func TestIncrementalEditorDiscardAcrossPasses(t *testing.T) {
 					side = 10
 				}
 			})
-			if errs := h.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Error(), "reject candidate") {
-				t.Fatalf("expected rejection, got %v", errs)
+			wantErrs := 1
+			if multi {
+				wantErrs = 2
+			}
+			errs := h.Errors()
+			if len(errs) != wantErrs {
+				t.Fatalf("expected %d rejection(s), got %v", wantErrs, errs)
+			}
+			for _, err := range errs {
+				if !strings.Contains(err.Error(), "reject candidate") {
+					t.Fatalf("expected rejection error, got %v", errs)
+				}
 			}
 			h.mu.Lock()
 			h.errs = nil
 			h.mu.Unlock()
 			h.do(func() {
-				if second != multi || multi && calls != 1 || !multi && calls != 0 {
-					t.Errorf("second=%v calls=%d, multi=%v", second, calls, multi)
+				wantCalls := 0
+				if multi {
+					wantCalls = 1
+					if mode == "fixed" {
+						// Replay-scheduled retry runs directly with MaxRows(1) (fixed rows), calling Decorations a second time.
+						wantCalls = 2
+					}
+				}
+				if second != multi || calls != wantCalls {
+					t.Errorf("second=%v calls=%d, wantCalls=%d, multi=%v", second, calls, wantCalls, multi)
 				}
 				st := h.w.states[id]
-				if c := st.area; c != nil && (c.blocks != nil || c.rowsText != "" || c.rowsSegs != nil || c.plainRuns != nil || c.segs != nil) {
-					t.Error("candidate layout survived failure")
-				}
-				if c := st.deco; c != nil && (c.text != c.presentedText || !decosEqual(c.segs, c.presentedSegs)) {
-					t.Error("candidate decorations survived failure")
+				// Frame 2 of fixed mode starts non-adaptive (MaxRows(1)) and paints before Canvas panics, leaving candidateRows=false as covered by TestUnfocusedTextLines / TestFailedCandidateEditorDecorationIsolated.
+				if mode != "fixed" {
+					if c := st.area; c != nil && (c.blocks != nil || c.rowsText != "" || c.rowsSegs != nil || c.plainRuns != nil || c.segs != nil) {
+						t.Error("candidate layout survived failure")
+					}
+					if c := st.deco; c != nil && (c.text != c.presentedText || !decosEqual(c.segs, c.presentedSegs)) {
+						t.Error("candidate decorations survived failure")
+					}
+				} else if c := st.deco; c != nil && (c.gen == h.w.gen || c.presentedText != "shown" || len(c.presentedSegs) != 0) {
+					t.Errorf("fixed mode candidate deco broke presented isolation: gen=%d/%d presented=%q segs=%v", c.gen, h.w.gen, c.presentedText, c.presentedSegs)
 				}
 				if shown.n.slot.cur != shown.n || h.w.presented.byID.get(id) != shown.n {
 					t.Error("presented editor replaced")

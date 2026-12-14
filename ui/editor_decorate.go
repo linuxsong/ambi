@@ -17,6 +17,7 @@ import (
 type decoCache struct {
 	gen           uint64
 	text          string
+	raw           []Decoration
 	segs          []Decoration
 	presentedText string
 	presentedSegs []Decoration
@@ -48,21 +49,30 @@ func (w *windowRuntime) decorationsFor(id, t string, fn func(string) []Decoratio
 	if !w.building && c.hasPresented && c.presentedText == t {
 		return c.presentedSegs
 	}
-	if c.gen == w.gen && c.text == t {
+	if !w.verifying() && c.gen == w.gen && c.text == t {
+		if p := w.verify; p != nil && !p.replaying {
+			_ = verifyPureValue(w, "decorations:"+id+":"+t, func() []Decoration { return c.raw })
+		}
 		return c.segs
 	}
-	ds, bad := validDecorations(t, verifyPureValue(w, "decorations:"+id+":"+t, func() []Decoration { return fn(t) }))
+	raw := verifyPureValue(w, "decorations:"+id+":"+t, func() []Decoration { return fn(t) })
+	ds, bad := validDecorations(t, raw)
 	if bad != "" && c.reported != t {
 		c.reported = t
 		if !w.verifying() {
-			w.app.reportError(fmt.Errorf("ui: Editor %q: %s", id, bad))
+			err := fmt.Errorf("ui: Editor %q: %s", id, bad)
+			if w.building || w.interPass != nil || w.producingFrame {
+				w.deferError(err)
+			} else {
+				w.app.reportError(err)
+			}
 		}
 	}
 	nextSegs := decorationSegments(ds)
 	if !slices.Equal(nextSegs, c.segs) {
 		c.segs = nextSegs
 	}
-	c.gen, c.text = w.gen, t
+	c.gen, c.text, c.raw = w.gen, t, raw
 	return c.segs
 }
 
@@ -394,14 +404,25 @@ func (w *windowRuntime) commitAreas(f *frame) {
 // Track writes across the entire build attempt, including passes that
 // measured an editor before it disappeared or became a fixed-row field.
 func (w *windowRuntime) discardEditorMeasurements() {
+	resetDeco := func(st *elemState) {
+		if c := st.deco; c != nil && c.gen == w.gen {
+			c.text, c.segs, c.raw = c.presentedText, c.presentedSegs, nil
+			if !c.hasPresented {
+				c.gen = 0
+			}
+		}
+	}
 	for _, id := range w.areaIDs {
 		st := w.states[id]
 		if st == nil || st.area == nil || !st.area.candidateRows {
 			continue
 		}
 		*st.area = areaLayoutCache{}
-		if c := st.deco; c != nil && c.gen == w.gen {
-			c.text, c.segs = c.presentedText, c.presentedSegs
+		resetDeco(st)
+	}
+	for _, id := range w.decoIDs {
+		if st := w.states[id]; st != nil && st.deco != nil && st.deco.gen == w.gen {
+			st.deco.raw = nil
 		}
 	}
 }

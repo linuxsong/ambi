@@ -471,6 +471,7 @@ func cloneVerifyState(v *elemState) *elemState {
 	}
 	if v.deco != nil {
 		d := *v.deco
+		d.raw = slices.Clone(d.raw)
 		d.segs = slices.Clone(d.segs)
 		x.deco = &d
 	}

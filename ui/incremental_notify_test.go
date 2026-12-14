@@ -48,6 +48,7 @@ var incrementalNotifyWrites = map[string]struct {
 	"incremental_notify.go:markStale:viewBuildCache.stale":          {1, "The notification itself."},
 	"incremental_notify.go:dirtyView:viewEntry.dirty":               {1, "Setter: marks the view's build stale."},
 	"incremental_notify.go:dropViewBuild:viewEntry.build":           {1, "Marks the dropped build stale first."},
+	"incremental_notify.go:clearViewBuild:viewEntry.build":          {1, "Clears regenerable build cache references after a failed frame without marking the view dirty."},
 	"incremental_notify.go:addInner:viewBuildCache.inner":           {1, "The notification itself: a build within is not current."},
 	"incremental_path.go:rebuildPath:viewBuildCache.inner":          {1, "Rebuilt by paths: every build within is current again."},
 	"foreach.go:forEachRowUpdates:viewBuildCache.inner":             {1, "Rebuilt dirty row caches in place; remaining rows stay unchanged."},

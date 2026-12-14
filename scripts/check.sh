@@ -4,7 +4,11 @@
 # Docs-only changes: run scripts/check-docs.sh instead.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ -z ${AMBI_CHECK_DRYRUN:-} ]]; then
+if [[ -n ${AMBI_CHECK_SKIP_MATRIX:-} && -n ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
+	echo "check.sh: AMBI_CHECK_SKIP_MATRIX and AMBI_CHECK_ONLY_MATRIX are mutually exclusive" >&2
+	exit 1
+fi
+if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 	# Tracked and untracked (not ignored) Go files: new files are checked
 	# before they are added.
 	unformatted=$(
@@ -70,6 +74,7 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} ]]; then
 	fi
 fi
 
+if [[ -z ${AMBI_CHECK_SKIP_MATRIX:-} ]]; then
 # Cross-platform vet + build matrix (bash 3.2 compatible: no wait -n or declare -A).
 ncpu=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 [[ $ncpu =~ ^[1-9][0-9]*$ ]] || ncpu=4
@@ -360,6 +365,7 @@ for i in "${!targets[@]}"; do
 done
 if [[ $matrix_fail -ne 0 ]]; then
 	exit 1
+fi
 fi
 if [[ -n ${AMBI_CHECK_DRYRUN:-} ]]; then
 	echo "check: dryrun ok"

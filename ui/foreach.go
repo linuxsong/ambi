@@ -447,6 +447,7 @@ func (w *windowRuntime) rollbackForEaches() {
 		return
 	}
 	var undo map[retiredChildGroupKey]struct{}
+	var liveParents map[*viewEntry]map[uint64]bool
 	for i := len(w.stagedForEaches) - 1; i >= 0; i-- {
 		s := w.stagedForEaches[i]
 		e := s.slotKey.owner
@@ -500,7 +501,7 @@ func (w *windowRuntime) rollbackForEaches() {
 			}
 			for _, row := range s.committedRows {
 				if e != nil && w.views[e.view] == e && row.committedBuilt.output != 0 {
-					w.restoreComponentOwnership(e, row.comp, row.committedBuilt.parentOutput, row.committedBuilt.output, undo)
+					w.restoreComponentOwnership(e, row.comp, row.committedBuilt.parentOutput, row.committedBuilt.output, undo, &liveParents)
 					restored := row.committedBuilt
 					if cur, ok := e.comps[row.comp]; ok && (cur.dirty || cur.output != row.committedBuilt.output) || row.stagedPreDirty {
 						restored.dirty = true
@@ -515,7 +516,7 @@ func (w *windowRuntime) rollbackForEaches() {
 			}
 			if e != nil && w.views[e.view] == e {
 				if s.hasSavedBuilt {
-					w.restoreComponentOwnership(e, s, s.savedBuilt.parentOutput, s.savedBuilt.output, undo)
+					w.restoreComponentOwnership(e, s, s.savedBuilt.parentOutput, s.savedBuilt.output, undo, &liveParents)
 					restored := s.savedBuilt
 					if cur, ok := e.comps[s]; ok && cur.dirty {
 						restored.dirty = true
@@ -523,7 +524,7 @@ func (w *windowRuntime) rollbackForEaches() {
 					e.comps[s] = restored
 					s.committedLocalGen = s.savedLocalGen
 				} else if s.committedBuilt.output != 0 {
-					w.restoreComponentOwnership(e, s, s.committedBuilt.parentOutput, s.committedBuilt.output, undo)
+					w.restoreComponentOwnership(e, s, s.committedBuilt.parentOutput, s.committedBuilt.output, undo, &liveParents)
 					restored := s.committedBuilt
 					if cur, ok := e.comps[s]; ok && cur.dirty {
 						restored.dirty = true
@@ -918,6 +919,14 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 		depth:     uint8(b.compDepth),
 	}
 	s := w.forEaches[slotKey]
+	origS := s
+	if w.verifySource != nil && s != nil {
+		origKey := slotKey
+		origKey.owner = w.verifySource.views[owner]
+		if orig := w.verifySource.forEaches[origKey]; orig != nil {
+			origS = orig
+		}
+	}
 	hasStagedRows := s != nil && (s.stagedRebuilt || s.stagedSpliced) && s.stagedByKey != nil
 	hasActive := s != nil && (s.committedValid || hasStagedRows)
 	if !hasActive {
@@ -933,18 +942,18 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 		activeSeq = s.stagedSeq
 	}
 	if w.verifyValueReaders != nil {
-		w.checkValueVersions(valueReaderKey{owner, s, valueBuild})
+		w.checkValueVersions(valueReaderKey{owner, origS, valueBuild})
 	}
 	ownerOutput := e.output
 	if b.componentOwner == owner && b.componentOutputID != 0 {
 		ownerOutput = b.componentOutputID
 	}
-	outerR, outerFound := e.comps[s]
+	outerR, outerFound := e.comps[origS]
 	km := adapter.keyedVersion()
 	outerChanged := !outerFound || outerR.output == 0 || outerR.parentOutput != ownerOutput || outerR.scope != feScope ||
 		(outerR.readDirection != LayoutDirectionAutomatic && outerR.readDirection != ts.layoutDirection) ||
 		(outerR.readTheme && !themesEqual(outerR.theme, b.th)) ||
-		(b.inLocalCallback && (e.build == nil || outerR.build == nil || w.verify.forEachFull[s]))
+		(b.inLocalCallback && (e.build == nil || outerR.build == nil || w.verify.forEachFull[origS]))
 	keys, full := forEachVerifyKeys(w, adapter)
 	n := len(keys)
 	if !full {
@@ -959,10 +968,10 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 		}
 	}
 	unprovableNotifier := km == nil && adapter.notifier() != nil && hasActive && !outerChanged && !usedDeltas
-	if w.verify != nil && !outerChanged && !(km == nil && adapter.notifier() == nil) && !unprovableNotifier && w.verify.forEachFull[s] {
+	if w.verify != nil && !outerChanged && !(km == nil && adapter.notifier() == nil) && !unprovableNotifier && w.verify.forEachFull[origS] {
 		b.errorf("AMBI_VERIFY_INCREMENTAL: ForEach %s ran full row rebuild while enclosing closure output was unchanged", atScope(feScope))
 	}
-	ranAll := outerChanged || unprovableNotifier || (km == nil && adapter.notifier() == nil && w.verify.forEachFull[s])
+	ranAll := outerChanged || unprovableNotifier || (km == nil && adapter.notifier() == nil && w.verify.forEachFull[origS])
 	seen := make(map[string]struct{}, n)
 	for i := range n {
 		var k string
@@ -1137,6 +1146,7 @@ func (b *builder) forEachPathStep(c *viewBuildCache, s *forEachSlot, d *viewBuil
 	if hasR && !s.hasSavedBuilt {
 		s.hasSavedBuilt = true
 		s.savedBuilt = r
+		s.savedLocalGen = s.committedLocalGen
 	}
 	r.seen, r.seenPass, r.dirty = w.gen, w.passSeq, false
 	e.comps[s] = r

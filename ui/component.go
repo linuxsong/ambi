@@ -577,11 +577,67 @@ func (w *windowRuntime) undoRetiredComponentGroups(targets map[retiredChildGroup
 	w.retiredChildren = kept
 }
 
-func (w *windowRuntime) restoreComponentOwnership(e *viewEntry, child Element, prevParentOutput, targetOutput uint64, undo map[retiredChildGroupKey]struct{}) {
+func (w *windowRuntime) liveRestoreOutputs(e *viewEntry, cache *map[*viewEntry]map[uint64]bool) map[uint64]bool {
+	if *cache != nil {
+		if live := (*cache)[e]; live != nil {
+			return live
+		}
+	} else {
+		*cache = make(map[*viewEntry]map[uint64]bool, 4)
+	}
+	live := make(map[uint64]bool, len(e.comps)+1)
+	if e.output != 0 {
+		live[e.output] = true
+	}
+	for _, r := range e.comps {
+		if r.output != 0 {
+			live[r.output] = true
+		}
+	}
+	for _, s := range w.stagedSkips {
+		if s.slotKey.owner == e && s.committedComp.output != 0 {
+			live[s.committedComp.output] = true
+		}
+	}
+	for _, s := range w.stagedForEaches {
+		if s.slotKey.owner != e {
+			continue
+		}
+		if s.hasSavedBuilt && s.savedBuilt.output != 0 {
+			live[s.savedBuilt.output] = true
+		} else if s.committedBuilt.output != 0 {
+			live[s.committedBuilt.output] = true
+		}
+		for _, row := range s.committedRows {
+			if row.committedBuilt.output != 0 {
+				live[row.committedBuilt.output] = true
+			}
+		}
+	}
+	(*cache)[e] = live
+	return live
+}
+
+func (w *windowRuntime) shouldRememberRestoredParent(e *viewEntry, prevParentOutput uint64, undo map[retiredChildGroupKey]struct{}, liveCache *map[*viewEntry]map[uint64]bool) bool {
+	if prevParentOutput == 0 {
+		return false
+	}
+	if prevParentOutput == e.output {
+		return true
+	}
+	if _, ok := undo[retiredChildGroupKey{e, prevParentOutput}]; ok {
+		return true
+	}
+	return w.liveRestoreOutputs(e, liveCache)[prevParentOutput]
+}
+
+func (w *windowRuntime) restoreComponentOwnership(e *viewEntry, child Element, prevParentOutput, targetOutput uint64, undo map[retiredChildGroupKey]struct{}, liveCache *map[*viewEntry]map[uint64]bool) {
 	if cur, ok := e.comps[child]; ok {
 		if cur.parentOutput != prevParentOutput {
 			w.forgetComponentChild(e, cur.parentOutput, child)
-			w.rememberComponentChild(e, prevParentOutput, child)
+			if w.shouldRememberRestoredParent(e, prevParentOutput, undo, liveCache) {
+				w.rememberComponentChild(e, prevParentOutput, child)
+			}
 		}
 		if cur.output != 0 && cur.output != targetOutput {
 			w.retireComponentChildren(e, cur.output)

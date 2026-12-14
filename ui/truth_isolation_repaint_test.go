@@ -327,19 +327,28 @@ func TestFullBuildBindingAnimsDelayedUntilAcceptedAndOpen(t *testing.T) {
 
 type testDelayedLayerComp struct {
 	ComponentBase
-	ver   *Value[int]
-	calls *[]int
+	ver     *Value[int]
+	lastVer int
+	pop     *DivElement
+	calls   *[]int
 }
 
 func (c *testDelayedLayerComp) Build(cx *Cx) Element {
-	v := c.ver.Get(cx)
-	popDiv := Div().ID("pop").Width(48).Height(24).Background(RGB(0x223344)).
-		HoverStyle(func(s *Style) {
-			*c.calls = append(*c.calls, v)
-			s.Width(96)
-		})
+	c.lastVer = c.ver.Get(cx)
+	if c.pop == nil {
+		c.pop = Div().ID("pop").Width(48).Height(24).Background(RGB(0x223344)).
+			HoverStyle(func(s *Style) {
+				*c.calls = append(*c.calls, c.lastVer)
+				s.Width(96)
+			}).
+			OnSizeChange(func(_ *Cx, sz Size) {
+				if sz.Width == 96 && c.ver.value == 10 {
+					c.ver.Set(20)
+				}
+			})
+	}
 	return Div().ID("host").Width(48).Height(24).Child(
-		Anchored(popDiv).Position(10, 10),
+		Anchored(c.pop).Position(10, 10),
 	)
 }
 
@@ -350,41 +359,30 @@ func TestDelayedLayerPaintStylesRejectsUpdatedComponentOutput(t *testing.T) {
 		var calls2 []int
 		var viewRenders2 int
 		comp2 := &testDelayedLayerComp{ver: &ver2, calls: &calls2}
-		triggerView := newView(func(cx *Cx) Element {
-			return Div().ID("trigger").Width(48).Height(20).HoverStyle(func(s *Style) {
-				s.Width(96)
-			}).OnSizeChange(func(_ *Cx, sz Size) {
-				if sz.Width == 96 {
-					ver2.Set(20)
-				}
-			})
-		})
-		root2 := newView(func(cx *Cx) Element {
+		root2 := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
 			viewRenders2++
-			return Div().ID("root").Column().AlignItems(Start).Child(
-				Embed(triggerView),
-				comp2,
-			)
-		})
+			return Div().ID("root").Column().AlignItems(Start).Child(comp2)
+		})}
 		h2 := NewHeadless(root2, HeadlessOptions{Width: 200, Height: 120, verifyIncremental: verify})
 		defer h2.Close()
 		noErrors(t, h2)
 		rendersBefore := viewRenders2
-		// Hover BOTH root/trigger (forcing width 96 fallback -> OnSizeChange bumps ver2=20 in Pass 0->Pass 1)
-		// AND root/host/pop (staged in w.paintStyles during tryPaintFrame).
-		// In Pass 1 only Component rebuilds while root2 View stays at output <= p.outputs.
+		// Hover ONLY root/host/pop so tryPaintFrame deterministically records w.paintStyles["root/host/pop"]
+		// with p.outputs == oldOutputs before falling back; Pass 0 OnSizeChange then bumps ver2=20, causing
+		// comp2 to rebuild in Pass 1 with the exact same DivElement (samePaintDiv == true) and higher output.
 		h2.do(func() {
-			h2.w.state("root/trigger").setHovered(true)
 			h2.w.state("root/host/pop").setHovered(true)
-			h2.w.markPaintState("root/trigger")
 			h2.w.markPaintState("root/host/pop")
 		})
 		noErrors(t, h2)
 		if !h2.w.verifyNotify && viewRenders2 != rendersBefore {
 			t.Fatalf("root2 View unexpectedly rerendered (%d -> %d), want component-only rebuild", rendersBefore, viewRenders2)
 		}
-		if len(calls2) == 0 || calls2[len(calls2)-1] != 20 {
-			t.Fatalf("deferredLayer paintStyles reused stale component closure: calls=%v, want trailing 20", calls2)
+		if len(calls2) < 2 || calls2[0] != 10 || calls2[len(calls2)-1] != 20 {
+			t.Fatalf("deferredLayer paintStyles reused stale component output or skipped tryPaintFrame record: calls=%v", calls2)
+		}
+		if !h2.w.verifyNotify && len(calls2) != 2 {
+			t.Fatalf("unexpected HoverStyle evaluation count: calls=%v, want [10 20]", calls2)
 		}
 	})
 }
@@ -485,9 +483,10 @@ func TestFullFrameAnimateLayoutAndPaintStyleDelayedCommitAndNoRestart(t *testing
 	tileW.Set(20)
 	tileCol.Set(RGB(0x223344))
 	failPaint := false
+	showShared := false
 
 	root := newView(func(cx *Cx) Element {
-		return Div().ID("root").Row().AlignItems(Start).Child(
+		col := Div().ID("root").Row().AlignItems(Start).Child(
 			Div().ID("tile").
 				Width(tileW.Get(cx)).Height(24).
 				AnimateLayout().
@@ -502,16 +501,22 @@ func TestFullFrameAnimateLayoutAndPaintStyleDelayedCommitAndNoRestart(t *testing
 				}
 			}).Size(10),
 		)
+		if showShared {
+			col.Child(Div().ID("shared-box").Width(16).Height(16).AnimateLayoutAs("shared-tile"))
+		}
+		return col
 	})
 
 	h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 160, ManualClock: true, verifyIncremental: true})
 	defer h.Close()
 	noErrors(t, h)
 
-	// Committed step 1: 20 -> 80 with active PaintStyle color transition.
+	// Committed step 1: 20 -> 80 with active PaintStyle color transition + shared layout key.
 	h.do(func() {
+		showShared = true
 		tileW.Set(80)
 		tileCol.Set(RGB(0x446688))
+		h.w.invalidate(root)
 	})
 	h.Settle()
 	noErrors(t, h)
@@ -524,6 +529,9 @@ func TestFullFrameAnimateLayoutAndPaintStyleDelayedCommitAndNoRestart(t *testing
 		if stPtr == nil || stPtr.anim == nil {
 			t.Fatalf("expected transitions after AnimateLayout + PaintStyle commit, got %+v", stPtr)
 		}
+		if h.w.shared["shared-tile"] == nil {
+			t.Fatal("expected shared-tile entry in w.shared after Step 1 commit")
+		}
 		animPtr80 = stPtr.anim
 		dst80 = stPtr.anim.layout.to
 		bgDst80 = stPtr.anim.bg.to
@@ -535,12 +543,15 @@ func TestFullFrameAnimateLayoutAndPaintStyleDelayedCommitAndNoRestart(t *testing
 		}
 	})
 
-	// Failed candidate frame: 80 -> 140 + new color, followed by Canvas panic.
-	// Neither st.anim pointer nor committed layout/color targets may be polluted.
+	// Failed candidate frame: 80 -> 140 + new color, drop shared-tile, set w.released, then Canvas panic.
+	// Neither st.anim nor w.shared pruning nor w.released consumption may be committed.
 	h.do(func() {
+		showShared = false
+		h.w.released = &releasedDrag{id: "root/tile", delta: Point{X: 10, Y: 5}}
 		tileW.Set(140)
 		tileCol.Set(RGB(0xaa2211))
 		failPaint = true
+		h.w.invalidate(root)
 	})
 	h.Settle()
 	if errs := h.Errors(); len(errs) == 0 {
@@ -558,17 +569,32 @@ func TestFullFrameAnimateLayoutAndPaintStyleDelayedCommitAndNoRestart(t *testing
 			t.Fatalf("failed full frame corrupted st.anim channels: layout=%v (want %v) bg=%v (want %v)",
 				stPtr.anim.layout.to, dst80, stPtr.anim.bg.to, bgDst80)
 		}
+		if h.w.shared["shared-tile"] == nil {
+			t.Fatal("failed full frame pruned w.shared[\"shared-tile\"] prematurely")
+		}
+		if h.w.released == nil {
+			t.Fatal("failed full frame consumed w.released prematurely")
+		}
 	})
 
-	// Revert pending value targets back to 80 / 0x446688 and advance clock past transition duration:
-	// merged channels must settle cleanly with animating == false and never restart due to channel overwrite.
+	// Revert pending value targets back to 80 / 0x446688 and commit:
+	// shared-tile must now be pruned, w.released consumed, and merged channels settle without restarting.
 	h.do(func() {
 		failPaint = false
 		tileW.Set(80)
 		tileCol.Set(RGB(0x446688))
+		h.w.invalidate(root)
 	})
 	h.Settle()
 	noErrors(t, h)
+	h.do(func() {
+		if h.w.shared["shared-tile"] != nil {
+			t.Fatal("committed frame did not prune dropped w.shared[\"shared-tile\"]")
+		}
+		if h.w.released != nil {
+			t.Fatal("committed frame did not consume w.released")
+		}
+	})
 	for range 4 {
 		h.Advance(100 * time.Millisecond)
 		noErrors(t, h)

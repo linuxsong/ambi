@@ -73,24 +73,30 @@ func (c *truthSkipToggleComp) Build(cx *Cx) Element {
 func TestSkipRollbackUndoesRetiredChildrenAndProtectsPromotion(t *testing.T) {
 	t.Run("SkipKeyChangeFailureRestoresOwnershipAndValueSub", func(t *testing.T) {
 		var val Value[int]
+		var showComp Value[bool]
+		var failVal Value[bool]
 		val.Set(1)
-		memoKey := "branch-a"
-		fail := false
+		showComp.Set(true)
+		failVal.Set(false)
 		childBuilds := 0
+		rootRenders := 0
 		comp := &truthTrackedComp{val: &val, builds: &childBuilds}
+		faultView := newView(func(cx *Cx) Element {
+			if failVal.Get(cx) {
+				return Canvas(func(*Painter) { panic("fail after skip replace") }).Size(10)
+			}
+			return Div().ID("fault-ok").Size(10)
+		})
 
 		root := newView(func(cx *Cx) Element {
-			branch := Memo(memoKey, func(cx *Cx) Element {
-				if memoKey == "branch-a" {
+			rootRenders++
+			branch := Memo("branch-a", func(cx *Cx) Element {
+				if showComp.Get(cx) {
 					return comp
 				}
 				return Div().ID("branch-b")
 			})
-			col := Div().ID("root").Column().Child(branch)
-			if fail {
-				col.Child(Canvas(func(*Painter) { panic("fail after skip replace") }).Size(10))
-			}
-			return col
+			return Div().ID("root").Column().Child(branch, Embed(faultView))
 		})
 
 		h := headless(t, root)
@@ -98,12 +104,14 @@ func TestSkipRollbackUndoesRetiredChildrenAndProtectsPromotion(t *testing.T) {
 		if (!h.w.verifyNotify && childBuilds != 1) || valueSubscriberCount(&val.source) != 1 {
 			t.Fatalf("initial builds=%d subs=%d, want 1/1", childBuilds, valueSubscriberCount(&val.source))
 		}
+		renders0 := rootRenders
 
-		// Candidate switches Memo key (retiring comp from the committed slot) and fails.
-		update(h, root, func() {
-			memoKey = "branch-b"
-			fail = true
+		// Candidate updates Memo via showComp without re-rendering root, retiring comp from the committed slot, and fails in faultView.
+		h.do(func() {
+			showComp.Set(false)
+			failVal.Set(true)
 		})
+		h.Settle()
 		if len(h.Errors()) == 0 {
 			t.Fatal("expected failed frame error")
 		}
@@ -111,21 +119,40 @@ func TestSkipRollbackUndoesRetiredChildrenAndProtectsPromotion(t *testing.T) {
 		h.errs = nil
 		h.mu.Unlock()
 
+		if !h.w.verifyNotify && rootRenders != renders0 {
+			t.Fatalf("root View unexpectedly re-rendered (%d -> %d)", renders0, rootRenders)
+		}
+		var undoErr string
 		h.do(func() {
+			e := h.w.views[root]
 			if len(h.w.retiredChildren) != 0 {
-				t.Fatalf("retiredChildren not undone on rollback: %+v", h.w.retiredChildren)
+				undoErr = fmt.Sprintf("retiredChildren not undone on rollback: %+v", h.w.retiredChildren)
+				return
+			}
+			var slotOut uint64
+			for _, slot := range h.w.skipSlots {
+				slotOut = slot.committedComp.output
+			}
+			if _, ok := h.w.componentChildren[e][slotOut][comp]; !ok {
+				undoErr = fmt.Sprintf("comp not restored into componentChildren[root][%d]: %+v", slotOut, h.w.componentChildren[e])
+				return
 			}
 			if valueSubscriberCount(&val.source) != 1 || !h.w.componentReadsValue(root, comp) {
-				t.Fatalf("lost committed child Value subscription: subs=%d reads=%v",
+				undoErr = fmt.Sprintf("lost committed child Value subscription: subs=%d reads=%v",
 					valueSubscriberCount(&val.source), h.w.componentReadsValue(root, comp))
+				return
 			}
 		})
+		if undoErr != "" {
+			t.Fatal(undoErr)
+		}
 
 		// Commit a clean frame keeping branch-a; verify later Value writes still reach comp.
-		update(h, root, func() {
-			memoKey = "branch-a"
-			fail = false
+		h.do(func() {
+			showComp.Set(true)
+			failVal.Set(false)
 		})
+		h.Settle()
 		noErrors(t, h)
 
 		h.do(func() { val.Set(2) })
@@ -182,8 +209,13 @@ func TestSkipRollbackUndoesRetiredChildrenAndProtectsPromotion(t *testing.T) {
 
 		var badComp string
 		h.do(func() {
+			e := h.w.views[root]
 			slotCount = len(h.w.skipSlots)
 			for _, slot := range h.w.skipSlots {
+				if !h.w.managedComponents[e][slot] {
+					badComp = "skipSlot missing from w.managedComponents after rollback"
+					return
+				}
 				if slot.committedComp.output == 0 || slot.committedComp.build != nil {
 					badComp = fmt.Sprintf("%+v", slot.committedComp)
 				}
@@ -434,7 +466,11 @@ func TestResetBuildCachesClearsAllRegenerableCachesPreservesTruthAndSubscription
 			checkErr = fmt.Sprintf("lost st.ver across resetBuildCaches: %+v (want %d)", stSib, sibVerBefore)
 			return
 		}
-		if sl := h.w.slots[layoutKey{id: "fresh-without-cur"}]; sl != nil {
+		if h.w.slots[layoutKey{id: "root/sib-txt"}] == nil {
+			checkErr = "expected scoped slot root/sib-txt to exist (layoutKey prefix mismatch?)"
+			return
+		}
+		if sl := h.w.slots[layoutKey{id: "root/fresh-without-cur"}]; sl != nil {
 			checkErr = fmt.Sprintf("cur-less fresh slot survived resetBuildCaches: %+v", sl)
 			return
 		}
@@ -565,9 +601,9 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 		})}
 		rowsView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
 			return Div().ID("ip-rows-host").Child(
-				ForEach(Slice([]string{"row0"}, func(s string) string { return s }), func(cx *Cx, s string) Element {
+				List("ip-rows", Slice([]string{"row0"}, func(s string) string { return s }), func(cx *Cx, s string, _ int) Element {
 					return Text(fmt.Sprintf("%s:%d", s, rowVal.Get(cx))).ID("ip-row0")
-				}),
+				}).RowHeight(20).Height(20),
 			)
 		})}
 		paintView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
@@ -632,6 +668,13 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 
 		h := headless(t, root)
 		noErrors(t, h)
+		var missingValueRows bool
+		h.do(func() {
+			missingValueRows = h.w.values.rows[valueReaderKey{view: rowsView, phase: valueRows}] == nil
+		})
+		if missingValueRows {
+			t.Fatal("expected rowsView List row to register valueRows subscription")
+		}
 		cleanBefore := cleanRenders
 		rootBefore := rootRenders
 		watchBefore := watchRenders

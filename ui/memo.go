@@ -397,6 +397,7 @@ func (w *windowRuntime) rollbackSkipSlots() {
 		return
 	}
 	var undo map[retiredChildGroupKey]struct{}
+	var liveParents map[*viewEntry]map[uint64]bool
 	for _, s := range w.stagedSkips {
 		e := s.slotKey.owner
 		if !s.committedValid || s.stagedFresh {
@@ -429,7 +430,7 @@ func (w *windowRuntime) rollbackSkipSlots() {
 				if undo == nil && s.committedComp.output != 0 {
 					undo = make(map[retiredChildGroupKey]struct{}, len(w.stagedSkips))
 				}
-				w.restoreComponentOwnership(e, s, s.committedComp.parentOutput, s.committedComp.output, undo)
+				w.restoreComponentOwnership(e, s, s.committedComp.parentOutput, s.committedComp.output, undo, &liveParents)
 				e.comps[s] = s.committedComp
 				w.staleView(s.committedComp.build)
 			}

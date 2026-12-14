@@ -567,9 +567,53 @@ func cloneVerifyForEaches(src map[forEachSlotKey]*forEachSlot, views map[View]*v
 		if k.owner != nil {
 			k.owner = views[k.owner.view]
 		}
-		out[k] = s
+		if s == nil {
+			out[k] = nil
+			continue
+		}
+		sc := *s
+		sc.slotKey = k
+		sc.stagedAdded = nil
+		sc.stagedRemoved = nil
+		sc.stagedDirtyRows = nil
+		sc.stagedBuiltNodes = nil
+		sc.stagedCachedViews = nil
+		clonedEntries := make(map[*forEachRowEntry]*forEachRowEntry, len(s.committedRows)+len(s.stagedRows))
+		sc.committedRows, sc.committedByKey = cloneVerifyForEachRows(s.committedRows, s.committedByKey, &sc, clonedEntries)
+		sc.stagedRows, sc.stagedByKey = cloneVerifyForEachRows(s.stagedRows, s.stagedByKey, &sc, clonedEntries)
+		out[k] = &sc
 	}
 	return out
+}
+
+func cloneVerifyForEachRows(rows []*forEachRowEntry, byKey map[string]*forEachRowEntry, slotCopy *forEachSlot, cloned map[*forEachRowEntry]*forEachRowEntry) ([]*forEachRowEntry, map[string]*forEachRowEntry) {
+	cloneEntry := func(orig *forEachRowEntry) *forEachRowEntry {
+		if orig == nil {
+			return nil
+		}
+		if cp := cloned[orig]; cp != nil {
+			return cp
+		}
+		x := *orig
+		x.slot = slotCopy
+		cloned[orig] = &x
+		return &x
+	}
+	var outRows []*forEachRowEntry
+	if rows != nil {
+		outRows = make([]*forEachRowEntry, len(rows))
+		for i, orig := range rows {
+			outRows[i] = cloneEntry(orig)
+		}
+	}
+	var outByKey map[string]*forEachRowEntry
+	if byKey != nil {
+		outByKey = make(map[string]*forEachRowEntry, len(byKey))
+		for k, orig := range byKey {
+			outByKey[k] = cloneEntry(orig)
+		}
+	}
+	return outRows, outByKey
 }
 
 func cloneVerifyKeyed(src map[keyedKey]*keyedEntry) map[keyedKey]*keyedEntry {

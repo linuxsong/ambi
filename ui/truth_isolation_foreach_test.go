@@ -1154,3 +1154,338 @@ func TestForEachRollbackRetiresCandidateChildGroupAndLinearBatchUndo(t *testing.
 		}
 	})
 }
+
+type fe3aHostComp struct {
+	ComponentBase
+	hostVer *Value[int]
+	memoVer *Value[int]
+	rowVal  *Value[string]
+	model   *Model[fe3aRowItem]
+	builds  *int
+}
+
+func (c *fe3aHostComp) Build(cx *Cx) Element {
+	*c.builds++
+	hv := c.hostVer.Get(cx)
+	return Div().ID("host-box").Column().Child(
+		Text(fmt.Sprintf("host:%d", hv)).ID("host-txt"),
+		Memo("host-memo", func(cx *Cx) Element {
+			return Text(fmt.Sprintf("hm:%d:%d", hv, c.memoVer.Get(cx))).ID("hm-txt")
+		}),
+		ForEach(c.model, func(cx *Cx, it fe3aRowItem) Element {
+			return Text(fmt.Sprintf("%s:%d:%s", it.key, hv, c.rowVal.Get(cx))).ID("fe-txt")
+		}).ID("host-fe"),
+	)
+}
+
+func TestNestedHostForEachAndSkipRollbackDoesNotResurrectRetiredParentGroup(t *testing.T) {
+	var hostVer, memoVer Value[int]
+	var rowVal Value[string]
+	var failVal Value[bool]
+	hostVer.Set(1)
+	memoVer.Set(10)
+	rowVal.Set("v1")
+	failVal.Set(false)
+
+	m := NewModel(func(it fe3aRowItem) string { return it.key }, fe3aRowItem{key: "r0", text: "zero"})
+	hostBuilds := 0
+	host := &fe3aHostComp{
+		hostVer: &hostVer,
+		memoVer: &memoVer,
+		rowVal:  &rowVal,
+		model:   m,
+		builds:  &hostBuilds,
+	}
+	rootRenders := 0
+	faultView := newView(func(cx *Cx) Element {
+		if failVal.Get(cx) {
+			return Canvas(func(*Painter) { panic("boom nested host rollback") }).Size(10)
+		}
+		return Div().ID("fault-ok").Size(10)
+	})
+	root := newView(func(cx *Cx) Element {
+		rootRenders++
+		return Div().ID("root").Column().Child(host, Embed(faultView))
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 200, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+	renders0 := rootRenders
+
+	// Repeatedly trigger Host rebuild (retiring H_k -> H_{k+1}) without re-rendering root,
+	// forcing nested ForEach & Skip to restore against retired H_k before sibling panic + recovery.
+	for iter := range 4 {
+		var retiredHostOut uint64
+		h.do(func() {
+			e := h.w.views[root]
+			retiredHostOut = e.comps[host].output
+			hostVer.Set(iter + 2)
+			failVal.Set(true)
+		})
+		h.Settle()
+		if len(h.Errors()) == 0 {
+			t.Fatalf("iter %d: expected faultView panic", iter)
+		}
+		h.mu.Lock()
+		h.errs = nil
+		h.mu.Unlock()
+
+		var leakErr string
+		h.do(func() {
+			if !h.w.verifyNotify && rootRenders != renders0 {
+				leakErr = fmt.Sprintf("iter %d: root View unexpectedly re-rendered (%d -> %d)", iter, renders0, rootRenders)
+				return
+			}
+			e := h.w.views[root]
+			if grp := h.w.componentChildren[e][retiredHostOut]; len(grp) != 0 {
+				leakErr = fmt.Sprintf("iter %d: rollback resurrected retired host group %d in componentChildren: %v", iter, retiredHostOut, grp)
+				return
+			}
+		})
+		if leakErr != "" {
+			t.Fatal(leakErr)
+		}
+
+		h.do(func() {
+			failVal.Set(false)
+			memoVer.Set(20 + iter)
+			rowVal.Set(fmt.Sprintf("v%d", iter+2))
+		})
+		h.Settle()
+		noErrors(t, h)
+
+		var postErr string
+		h.do(func() {
+			e := h.w.views[root]
+			if len(h.w.retiredChildren) != 0 {
+				postErr = fmt.Sprintf("iter %d: retiredChildren not drained on commit: len=%d", iter, len(h.w.retiredChildren))
+				return
+			}
+			if grp := h.w.componentChildren[e][retiredHostOut]; len(grp) != 0 {
+				postErr = fmt.Sprintf("iter %d: retired host group %d leaked after commit: %v", iter, retiredHostOut, grp)
+				return
+			}
+			// Only live groups should remain: root.output + host.output + forEachSlot.output + row.output + skipSlot(no children => 0).
+			liveOut := map[uint64]bool{e.output: true}
+			for _, r := range e.comps {
+				if r.output != 0 {
+					liveOut[r.output] = true
+				}
+			}
+			for out, grp := range h.w.componentChildren[e] {
+				if len(grp) != 0 && !liveOut[out] {
+					postErr = fmt.Sprintf("iter %d: stale dead group %d remained in componentChildren: %v", iter, out, grp)
+					return
+				}
+			}
+		})
+		if postErr != "" {
+			t.Fatal(postErr)
+		}
+	}
+
+	if got := truthFindNode(h, "host-txt").text; got != "host:5" {
+		t.Fatalf("host text = %q, want host:5", got)
+	}
+	if got := truthFindNode(h, "hm-txt").text; got != "hm:5:23" {
+		t.Fatalf("nested Memo text = %q, want hm:5:23", got)
+	}
+	if got := truthFindNode(h, "fe-txt").text; got != "r0:5:v5" {
+		t.Fatalf("nested ForEach text = %q, want r0:5:v5", got)
+	}
+}
+
+func TestForEachCustomNotifierResetAndOverflowRecoveryWithVerifyIncremental(t *testing.T) {
+	cm := &customTestModel{items: []customRingItem{
+		{id: "r0", text: "init0"},
+		{id: "r1", text: "init1"},
+	}}
+	fail := false
+	listRenders := 0
+	faultView := newView(func(cx *Cx) Element {
+		if fail {
+			return Canvas(func(*Painter) { panic("boom sibling before notifier recovery") }).Size(10)
+		}
+		return Div().ID("fault-ok").Size(10)
+	})
+	listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+		listRenders++
+		return Div().ID("list-col").Column().Child(
+			ForEach[customRingItem](cm, func(_ *Cx, it customRingItem) Element {
+				return Text(it.text).ID("lbl")
+			}).ID("fe"),
+		)
+	})}
+	root := newView(func(cx *Cx) Element {
+		return Div().ID("root").Column().Child(Embed(listView), Embed(faultView))
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+	renders0 := listRenders
+	var listOut0 uint64
+	h.do(func() { listOut0 = h.w.views[listView].output })
+
+	// 1) Sibling failure clears build caches; same recovery batch invokes NotifyReset() while listView Render stays unchanged.
+	h.do(func() {
+		fail = true
+		h.w.invalidate(faultView)
+	})
+	h.Settle()
+	if len(h.Errors()) == 0 {
+		t.Fatal("expected sibling failure before NotifyReset recovery")
+	}
+	h.mu.Lock()
+	h.errs = nil
+	h.mu.Unlock()
+
+	h.do(func() {
+		fail = false
+		cm.items[0] = customRingItem{id: "r0", text: "after-reset"}
+		cm.NotifyReset()
+		h.w.invalidate(faultView)
+	})
+	h.Settle()
+	noErrors(t, h)
+
+	if !h.w.verifyNotify && listRenders != renders0 {
+		t.Fatalf("listView unexpectedly re-rendered (%d -> %d)", renders0, listRenders)
+	}
+	h.do(func() {
+		if got := h.w.views[listView].output; got != listOut0 {
+			t.Fatalf("listView output changed: %d -> %d", listOut0, got)
+		}
+	})
+	if got := truthFindNode(h, "root/list-col/fe/r0/lbl").text; got != "after-reset" {
+		t.Fatalf("NotifyReset recovery text = %q, want after-reset", got)
+	}
+
+	// 2) Sibling failure clears build caches; same recovery batch emits >256 deltas (ring overflow) without outer Render.
+	h.do(func() {
+		fail = true
+		h.w.invalidate(faultView)
+	})
+	h.Settle()
+	if len(h.Errors()) == 0 {
+		t.Fatal("expected sibling failure before overflow recovery")
+	}
+	h.mu.Lock()
+	h.errs = nil
+	h.mu.Unlock()
+
+	h.do(func() {
+		fail = false
+		for i := range 270 {
+			cm.items = append(cm.items, customRingItem{id: fmt.Sprintf("x%d", i), text: "tmp"})
+			cm.NotifyInserted(len(cm.items)-1, 1)
+			cm.items = cm.items[:len(cm.items)-1]
+			cm.NotifyRemoved(len(cm.items), 1)
+		}
+		cm.items[0] = customRingItem{id: "r0", text: "after-overflow"}
+		cm.NotifyRemoved(0, 1)
+		cm.NotifyInserted(0, 1)
+		h.w.invalidate(faultView)
+	})
+	h.Settle()
+	noErrors(t, h)
+
+	if !h.w.verifyNotify && listRenders != renders0 {
+		t.Fatalf("listView unexpectedly re-rendered during overflow recovery (%d -> %d)", renders0, listRenders)
+	}
+	if got := truthFindNode(h, "root/list-col/fe/r0/lbl").text; got != "after-overflow" {
+		t.Fatalf("overflow recovery text = %q, want after-overflow", got)
+	}
+}
+
+func TestForEachPathStepRollbackPreservesWithThemeLocalGen(t *testing.T) {
+	m := NewModel(func(it fe3aRowItem) string { return it.key }, fe3aRowItem{key: "r0", text: "zero"})
+	var rowVal Value[int]
+	var failVal Value[bool]
+	rowVal.Set(1)
+	failVal.Set(false)
+	outerRenders := 0
+	themeCapture := 1
+
+	faultView := newView(func(cx *Cx) Element {
+		if failVal.Get(cx) {
+			return Canvas(func(*Painter) { panic("boom path step after WithTheme") }).Size(10)
+		}
+		return Div().ID("fault-ok").Size(10)
+	})
+	root := newView(func(cx *Cx) Element {
+		outerRenders++
+		_ = cx.Theme()
+		return Div().ID("root").Column().Child(
+			WithTheme(DarkTheme(), func(cx *Cx) Element {
+				capV := themeCapture
+				return Div().ID("theme-wrap").Child(
+					ForEach(m, func(cx *Cx, it fe3aRowItem) Element {
+						return Text(fmt.Sprintf("%s:%d:%d", it.key, capV, rowVal.Get(cx))).ID("lbl")
+					}).ID("fe"),
+				)
+			}),
+			Embed(faultView),
+		)
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 200, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	var gen0 uint64
+	var slot *forEachSlot
+	h.do(func() {
+		for _, s := range h.w.forEaches {
+			slot = s
+		}
+		if slot == nil || slot.committedLocalGen == 0 {
+			t.Fatalf("expected non-zero committedLocalGen inside WithTheme, got slot=%+v", slot)
+		}
+		gen0 = slot.committedLocalGen
+	})
+	renders0 := outerRenders
+
+	// Insert into m and fail via sibling faultView so root stays un-rendered and ForEach takes forEachPathStep.
+	h.do(func() {
+		m.Insert(1, fe3aRowItem{key: "r1", text: "one"})
+		rowVal.Set(2)
+		failVal.Set(true)
+	})
+	h.Settle()
+	if len(h.Errors()) == 0 {
+		t.Fatal("expected faultView failure on forEachPathStep frame")
+	}
+	h.mu.Lock()
+	h.errs = nil
+	h.mu.Unlock()
+
+	if !h.w.verifyNotify && outerRenders != renders0 {
+		t.Fatalf("root View unexpectedly re-rendered during forEachPathStep (%d -> %d)", renders0, outerRenders)
+	}
+	var genErr string
+	h.do(func() {
+		if slot.committedLocalGen != gen0 {
+			genErr = fmt.Sprintf("forEachPathStep rollback clobbered committedLocalGen: %d -> %d", gen0, slot.committedLocalGen)
+		}
+	})
+	if genErr != "" {
+		t.Fatal(genErr)
+	}
+
+	// Recover and confirm row reactivity remains intact.
+	h.do(func() { failVal.Set(false) })
+	h.Settle()
+	noErrors(t, h)
+	if got := truthFindNode(h, "root/theme-wrap/fe/r1/lbl").text; got != "r1:1:2" {
+		t.Fatalf("recovered ForEach row = %q, want r1:1:2", got)
+	}
+
+	// Re-running WithTheme with updated closure still detects closure change (committedLocalGen != newGen).
+	update(h, root, func() { themeCapture = 2 })
+	noErrors(t, h)
+	if got := truthFindNode(h, "root/theme-wrap/fe/r0/lbl").text; got != "r0:2:2" {
+		t.Fatalf("post-rollback WithTheme closure update lost: got %q, want r0:2:2", got)
+	}
+}

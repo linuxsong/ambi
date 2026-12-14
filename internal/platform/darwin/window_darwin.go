@@ -42,6 +42,12 @@ type window struct {
 	maxWidth, maxHeight       float64 // normalized logical; 0 = unset
 	resizable                 bool
 	kind                      platform.WindowKind
+	modality                  platform.WindowModality
+	attach                    windowAttachState
+	sheetHeld                 bool
+	modalBlocked              bool
+	parent                    *window
+	children                  []*window
 	normalWidth, normalHeight float64             // last normal user content size
 	restoreFrame              optionalRect        // valid iff Ambi-maximized; preserved across full screen/minimize/hide
 	beforeFullScreenFrame     optionalRect        // saved before entering native full screen; cleared on exit
@@ -125,27 +131,43 @@ const (
 )
 
 func newWindow(a *app, opts platform.WindowOptions, h platform.Handler) (*window, error) {
+	parent, err := validateWindowCreationOptions(a, opts)
+	if err != nil {
+		return nil, err
+	}
 	cw, ch, _, _, _, _ := macNormalizeInitialWindowGeometry(opts)
-	style := uint64(styleTitled | styleClosable | styleMiniaturizable)
+	winClass := class("NSWindow")
+	style := uint64(styleTitled | styleClosable)
+	switch opts.Kind {
+	case platform.WindowKindUtility:
+		winClass = class("NSPanel")
+		style |= styleUtilityWindow
+	case platform.WindowKindDialog:
+		// Dialog omits miniaturize by default.
+	default:
+		style |= styleMiniaturizable
+	}
 	if opts.Resizable {
 		style |= styleResizable
 	}
-	if opts.TitleBar == platform.TitleBarOverlay {
+	isSheet := parent != nil && opts.Modal == platform.WindowModalityWindow && opts.Kind != platform.WindowKindUtility
+	if opts.TitleBar == platform.TitleBarOverlay && !isSheet {
 		style |= styleFullSizeContentView
 	}
 	rect := nsRect{Size: nsSize{W: float64(cw), H: float64(ch)}}
-	nsWin := send(send(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:",
+	nsWin := send(send(winClass, "alloc"), "initWithContentRect:styleMask:backing:defer:",
 		rect, style, uint64(backingBuffered), false)
 	if nsWin == 0 {
 		return nil, errors.New("darwin: NSWindow creation failed")
 	}
 	send(nsWin, "setReleasedWhenClosed:", false)
 	send(nsWin, "setTabbingMode:", int64(2)) // NSWindowTabbingModeDisallowed
+	configureKindAndMenuExclusion(nsWin, opts, parent)
 	setWindowAppearance(nsWin, opts.Appearance)
-	return initWindow(a, nsWin, rect, opts, nil, h)
+	return initWindow(a, nsWin, rect, opts, parent, nil, h)
 }
 
-func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions, panel *trayPanel, h platform.Handler) (*window, error) {
+func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions, parent *window, panel *trayPanel, h platform.Handler) (*window, error) {
 	viewClass := clsView
 	accessKitLibrary := loadWindowAccessKit()
 	if accessKitLibrary != nil {
@@ -161,7 +183,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 		app: a, h: h, nsWindow: nsWin, view: view, panel: panel,
 		minWidth: float64(minW), minHeight: float64(minH),
 		maxWidth: float64(maxW), maxHeight: float64(maxH),
-		resizable: opts.Resizable, kind: opts.Kind,
+		resizable: opts.Resizable, kind: opts.Kind, modality: opts.Modal,
 		normalWidth: rect.Size.W, normalHeight: rect.Size.H,
 	}
 	w.occlusionArgs = [2]uintptr{uintptr(nsWin), uintptr(selOcclusionState)}
@@ -213,6 +235,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 
 	w.delegate = send(objc.ID(clsWindowDelegate), "new")
 	delegateWindows[w.delegate] = w
+	w.attachToParentModel(parent)
 	send(nsWin, "setContentView:", view)
 	w.registerExternalDragTypes()
 	send(nsWin, "setDelegate:", w.delegate)
@@ -221,10 +244,14 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 		beh := uint64(send(nsWin, "collectionBehavior"))
 		if w.canFullScreen() {
 			send(nsWin, "setCollectionBehavior:", beh|collectionFullScreenPrimary)
-		} else if opts.Kind == platform.WindowKindDialog || opts.Kind == platform.WindowKindUtility {
-			send(nsWin, "setCollectionBehavior:", beh|collectionFullScreenNone)
+		} else if opts.Kind == platform.WindowKindDialog || opts.Kind == platform.WindowKindUtility || w.usesNativeSheet() {
+			beh |= collectionFullScreenNone
+			if parent != nil || opts.Kind == platform.WindowKindUtility {
+				beh |= collectionFullScreenAuxiliary
+			}
+			send(nsWin, "setCollectionBehavior:", beh)
 		}
-		if opts.TitleBar == platform.TitleBarOverlay {
+		if opts.TitleBar == platform.TitleBarOverlay && !w.usesNativeSheet() {
 			w.configureOverlay(opts)
 		}
 		w.applySizeLimits()
@@ -264,8 +291,15 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 					msgSetFrame(nsWin, sel("setFrame:display:"), desired, false)
 				}
 			}
-			send(nsWin, "center")
-			pinDiagnosticScreen(nsWin)
+			if !w.usesNativeSheet() {
+				desired := msgRect(nsWin, sel("frame"))
+				if target, ok := w.parentCenterTargetFrame(desired.Size); ok {
+					msgSetFrame(nsWin, sel("setFrame:display:"), target, false)
+				} else {
+					send(nsWin, "center")
+				}
+				pinDiagnosticScreen(nsWin)
+			}
 			switch macNormalizeInitialState(opts) {
 			case platform.WindowStateMaximized:
 				w.pendingAction = pendingMaximize
@@ -273,12 +307,19 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 				w.pendingAction = pendingEnterFullScreen
 			}
 		}
+	} else if w.usesNativeSheet() {
+		w.applySizeLimits()
+		desired := msgRectToRect(nsWin, sel("frameRectForContentRect:"),
+			nsRect{Size: nsSize{W: w.normalWidth, H: w.normalHeight}})
+		msgSetFrame(nsWin, sel("setFrame:display:"), desired, false)
+		w.reconcileNativeAttachment()
 	} else {
 		if panel == nil {
 			w.applyRestorePlacementBeforeShow(opts.Placement, false)
 		}
 		send(nsWin, "makeKeyAndOrderFront:", objc.ID(0))
 		activateApp(a.nsApp)
+		w.reconcileNativeAttachment()
 		switch macNormalizeInitialState(opts) {
 		case platform.WindowStateMaximized:
 			w.applyDirectionalMaximized(true, optionalRect{})
@@ -295,7 +336,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 		w.normalWidth, w.normalHeight = w.width, w.height
 	}
 	w.reportedState = w.currentState()
-	if panel == nil && !w.hidden {
+	if panel == nil && !w.hidden && !w.usesNativeSheet() {
 		w.refreshPlacement()
 	}
 	w.syncLayer(w.width, w.height, w.scale)
@@ -518,6 +559,28 @@ func (w *window) Activate() {
 	if w.pendingAction == pendingHide {
 		w.pendingAction = pendingNone
 	}
+	if w.usesNativeSheet() {
+		wasHidden := w.hidden
+		w.hidden = false
+		if p := w.parent; p != nil && !p.closed && p.nsWindow != 0 && sendBool(p.nsWindow, "isMiniaturized") {
+			withPool(func() { send(p.nsWindow, "deminiaturize:", objc.ID(0)) })
+		}
+		withPool(func() {
+			w.applySizeLimits()
+			w.reconcileNativeAttachment()
+			if w.attach == attachSheetActive {
+				send(w.nsWindow, "makeKeyAndOrderFront:", objc.ID(0))
+				activateApp(w.app.nsApp)
+			}
+		})
+		w.syncOcclusion()
+		if wasHidden && w.live() && !w.hidden {
+			w.h.VisibilityChanged(true)
+		} else {
+			w.reportStateIfChanged()
+		}
+		return
+	}
 	wasHidden := w.hidden
 	firstShow := false
 	prevPhase := w.phase
@@ -528,7 +591,8 @@ func (w *window) Activate() {
 			if prevPhase == phaseIdle {
 				w.phase = phaseInitializing
 			}
-			w.applyRestorePlacementBeforeShow(w.pendingPlacement, w.pendingPlacement == "")
+			keepPos := w.pendingPlacement == "" && w.parent == nil
+			w.applyRestorePlacementBeforeShow(w.pendingPlacement, keepPos)
 			if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
 				if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
 					w.phase = phaseIdle
@@ -549,12 +613,16 @@ func (w *window) Activate() {
 			return
 		}
 		activateApp(w.app.nsApp)
+		w.reconcileNativeAttachment()
+		w.reconcileChildAttachments()
 	})
 	if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
 		w.phase = phaseIdle
 	}
 	if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
 		if w.hidden && !w.closed {
+			w.detachChildAttachmentsForHideOrTransition()
+			w.detachChildWindowFromParent()
 			withPool(func() { send(w.nsWindow, "orderOut:", objc.ID(0)) })
 			w.syncOcclusion()
 		}
@@ -587,6 +655,29 @@ func (w *window) Close() {
 	if w.closed {
 		return
 	}
+	if w.app != nil {
+		w.app.cancelFilePanelForWindow(w)
+	}
+	if w.usesNativeSheet() && (w.attach == attachSheetActive || w.attach == attachSheetEnding) {
+		if w.app == nil || !w.app.running || w.app.shuttingDown {
+			w.endSheet()
+			if w.nsWindow != 0 {
+				withPool(func() {
+					send(w.nsWindow, "orderOut:", objc.ID(0))
+					send(w.nsWindow, "close")
+				})
+			}
+			w.teardown()
+			w.releaseSheetHold()
+			return
+		}
+		if w.attach == attachSheetActive {
+			w.endSheet()
+		}
+		w.teardown()
+		return
+	}
+	w.detachTreeOnClose()
 	withPool(func() { send(w.nsWindow, "close") })
 	w.teardown() // no-op when windowWillClose already ran
 }
@@ -626,7 +717,9 @@ func (w *window) inFullScreen() bool {
 // frame requested while ordering out (resigning key reports a focus change)
 // must get the fallback timer, as the display link stops firing.
 func (w *window) finishHide() {
-	w.refreshPlacement()
+	if !w.usesNativeSheet() {
+		w.refreshPlacement()
+	}
 	w.draggingExited()
 	if w.pendingAction == pendingHide {
 		w.pendingAction = pendingNone
@@ -638,7 +731,15 @@ func (w *window) finishHide() {
 	w.linkFiring = false
 	w.cancelFrameTimer()
 	w.saveTitleBarMouseDown(0)
-	send(w.nsWindow, "orderOut:", objc.ID(0))
+	w.detachChildAttachmentsForHideOrTransition()
+	w.detachChildWindowFromParent()
+	if w.usesNativeSheet() {
+		if w.attach == attachSheetActive {
+			w.endSheet()
+		}
+	} else {
+		send(w.nsWindow, "orderOut:", objc.ID(0))
+	}
 	w.syncOcclusion()
 	if !w.live() {
 		return
@@ -662,6 +763,8 @@ func (w *window) fullScreenEntered() {
 	exitNow, nextPending := macShouldExitAfterDidEnter(w.pendingAction)
 	if !exitNow {
 		w.pendingAction = nextPending
+		w.reconcileNativeAttachment()
+		w.reconcileChildAttachments()
 		return
 	}
 	w.app.Post(func() {
@@ -712,6 +815,9 @@ func (w *window) finishFullScreenExit() {
 		w.applyDirectionalMaximized(true, restore)
 		if act == pendingEnterFullScreen {
 			w.postPendingFullScreenEnter()
+		} else {
+			w.reconcileNativeAttachment()
+			w.reconcileChildAttachments()
 		}
 		return
 	}
@@ -729,6 +835,9 @@ func (w *window) finishFullScreenExit() {
 		w.finishHide()
 	case pendingEnterFullScreen:
 		w.postPendingFullScreenEnter()
+	default:
+		w.reconcileNativeAttachment()
+		w.reconcileChildAttachments()
 	}
 }
 
@@ -771,6 +880,8 @@ func (w *window) fullScreenEnterFailed() {
 	if act == pendingMaximize || act == pendingUnmaximize {
 		w.applyDirectionalMaximized(act == pendingMaximize, optionalRect{})
 	}
+	w.reconcileNativeAttachment()
+	w.reconcileChildAttachments()
 }
 
 // fullScreenExitFailed runs when the window stays in full screen; a pending
@@ -780,6 +891,8 @@ func (w *window) fullScreenExitFailed() {
 	w.pendingAction = pendingNone
 	w.updateTitleBar()
 	w.reportStateIfChanged()
+	w.reconcileNativeAttachment()
+	w.reconcileChildAttachments()
 }
 
 // teardown ends the window's lifetime exactly once (windowWillClose).
@@ -787,9 +900,15 @@ func (w *window) teardown() {
 	if w.closed {
 		return
 	}
-	w.refreshPlacement()
+	if w.app != nil {
+		w.app.cancelFilePanelForWindow(w)
+	}
+	if !w.usesNativeSheet() {
+		w.refreshPlacement()
+	}
 	w.reportedState = w.currentState()
 	w.closed = true
+	w.detachTreeOnClose()
 	w.draggingExitedForClose()
 	w.app.cancelShareSessionsForWindow(w)
 	w.unregisterPresentation()

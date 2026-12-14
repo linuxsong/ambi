@@ -81,6 +81,7 @@ var (
 
 	nsAccessibilityPostNotification             func(element, name objc.ID)
 	nsAccessibilityPostNotificationWithUserInfo func(element, name, userInfo objc.ID)
+	nsBeep                                      func()
 	caCurrentMediaTime                          func() float64 // nil when QuartzCore lacks it
 
 	kCFRunLoopDefaultMode                            uintptr // CFStringRef
@@ -253,6 +254,7 @@ func doLoadRuntime() error {
 	}
 	purego.RegisterLibFunc(&nsAccessibilityPostNotification, appKit, "NSAccessibilityPostNotification")
 	purego.RegisterLibFunc(&nsAccessibilityPostNotificationWithUserInfo, appKit, "NSAccessibilityPostNotificationWithUserInfo")
+	purego.RegisterLibFunc(&nsBeep, appKit, "NSBeep")
 
 	if kCFRunLoopDefaultMode, err = loadPointer(cf, "kCFRunLoopDefaultMode"); err != nil {
 		return err

@@ -138,6 +138,11 @@ func (w *window) layoutTitleBar(bar *overlayTitleBar) {
 		// NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton.
 		view := send(w.nsWindow, "standardWindowButton:", uint64(i))
 		button := &bar.buttons[i]
+		if view == 0 || sendBool(view, "isHidden") {
+			w.watchTitleBarButton(button, 0)
+			button.parent = 0
+			continue
+		}
 		w.watchTitleBarButton(button, view)
 		parent := send(view, "superview")
 		if parent == 0 {
@@ -311,7 +316,7 @@ func (w *window) saveTitleBarMouseDown(event objc.ID) {
 func (w *window) BeginMove() {
 	assertMain("Window.BeginMove")
 	bar := w.titleBar
-	if bar == nil || bar.area.Height <= 0 || bar.mouseDown == 0 || w.hidden {
+	if bar == nil || bar.area.Height <= 0 || bar.mouseDown == 0 || w.hidden || w.modalBlocked || w.usesNativeSheet() {
 		return
 	}
 	event := bar.mouseDown
@@ -349,14 +354,14 @@ func (w *window) canChangeWindowState() bool {
 
 func (w *window) Minimize() {
 	assertMain("Window.Minimize")
-	if w.canChangeWindowState() {
+	if w.canChangeWindowState() && !w.modalBlocked && !w.usesNativeSheet() {
 		withPool(func() { send(w.nsWindow, "miniaturize:", objc.ID(0)) })
 	}
 }
 
 func (w *window) ToggleMaximize() {
 	assertMain("Window.ToggleMaximize")
-	if w.canChangeWindowState() && w.canMaximize() {
+	if w.canChangeWindowState() && w.canMaximize() && !w.modalBlocked {
 		w.SetMaximized(!w.restoreFrame.valid)
 	}
 }

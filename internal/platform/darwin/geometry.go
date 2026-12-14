@@ -130,6 +130,30 @@ func macClampedZoomFrame(curFrame, visibleFrame nsRect, targetSize nsSize) nsRec
 	return r
 }
 
+// macCenterFrameOverParent centers a child outer frame over parentFrame in
+// AppKit screen coordinates (bottom-left origin, Y upward) and clamps the
+// result within workArea when workArea is non-empty.
+func macCenterFrameOverParent(parentFrame nsRect, childSize nsSize, workArea nsRect) nsRect {
+	x := math.Round(parentFrame.Origin.X + (parentFrame.Size.W-childSize.W)/2)
+	y := math.Round(parentFrame.Origin.Y + (parentFrame.Size.H-childSize.H)/2)
+	if workArea.Size.W > 0 && workArea.Size.H > 0 {
+		if childSize.W <= workArea.Size.W {
+			x = max(workArea.Origin.X, min(x, workArea.Origin.X+workArea.Size.W-childSize.W))
+		} else {
+			x = workArea.Origin.X
+		}
+		if childSize.H <= workArea.Size.H {
+			y = max(workArea.Origin.Y, min(y, workArea.Origin.Y+workArea.Size.H-childSize.H))
+		} else {
+			y = workArea.Origin.Y
+		}
+	}
+	return nsRect{
+		Origin: nsPoint{X: x, Y: y},
+		Size:   childSize,
+	}
+}
+
 func macSizesApproxEqual(a, b nsSize) bool {
 	return math.Abs(a.W-b.W) <= 1 && math.Abs(a.H-b.H) <= 1
 }

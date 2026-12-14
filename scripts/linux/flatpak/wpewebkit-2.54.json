@@ -1,0 +1,38 @@
+{
+  "name": "wpewebkit",
+  "buildsystem": "cmake-ninja",
+  "config-opts": [
+    "-DPORT=WPE",
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DENABLE_WPE_PLATFORM=ON",
+    "-DENABLE_WPE_PLATFORM_HEADLESS=ON",
+    "-DENABLE_WPE_1_1_API=OFF",
+    "-DENABLE_MINIBROWSER=OFF",
+    "-DENABLE_INTROSPECTION=OFF",
+    "-DENABLE_DOCUMENTATION=OFF",
+    "-DENABLE_BUBBLEWRAP_SANDBOX=OFF",
+    "-DENABLE_VIDEO=OFF",
+    "-DENABLE_WEB_AUDIO=OFF",
+    "-DENABLE_GAMEPAD=OFF",
+    "-DENABLE_SPEECH_SYNTHESIS=OFF",
+    "-DENABLE_JOURNALD_LOG=OFF",
+    "-DENABLE_WAYLAND_TARGET=OFF",
+    "-DENABLE_GBM_RENDERER=OFF",
+    "-DUSE_GSTREAMER_GL=OFF",
+    "-DUSE_LCMS=OFF",
+    "-DUSE_AVIF=OFF",
+    "-DUSE_JPEGXL=OFF"
+  ],
+  "sources": [
+    {
+      "type": "archive",
+      "url": "https://wpewebkit.org/releases/wpewebkit-2.54.3.tar.xz",
+      "sha256": "REPLACE_WITH_VERIFIED_UPSTREAM_SHA256"
+    }
+  ],
+  "cleanup": [
+    "/include",
+    "/lib/pkgconfig",
+    "/share/gtk-doc"
+  ]
+}

@@ -1,0 +1,166 @@
+name: linux-arm64
+
+# Native Linux arm64 verification: vet, race tests, lavapipe GPU tests,
+# X11 + AT-SPI e2e, and headless Wayland (Weston + sway) checks.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  schedule:
+    - cron: '0 18 * * *' # 02:00 Asia/Shanghai
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+  GOFLAGS: -mod=readonly
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check-arm64:
+    name: Native arm64 vet and race tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.3'
+      - name: Vet and race tests
+        run: |
+          go vet ./...
+          go test -race ./...
+
+  gpu-arm64:
+    name: Offscreen GPU rendering on lavapipe
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.3'
+      - name: Install software Vulkan, fonts and wgpu-native
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 fonts-noto-cjk fonts-dejavu-core
+          scripts/fetch-wgpu.sh linux-arm64
+      - name: GPU and screenshot tests
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./internal/gpu/ ./ui/ ./chart/ 2>&1 | tee gpu.log
+          # The adapter and library must be present: no test may skip for lack of them.
+          if grep -E 'no usable GPU adapter|library not found|no GPU renderer' gpu.log; then exit 1; fi
+
+  x11-arm64:
+    name: Real X11 windows (Xvfb + lavapipe) and e2e
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.3'
+      - name: Install X server, D-Bus, AT-SPI, software Vulkan and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth x11-utils libxtst6 dbus-daemon dbus-session-bus-common at-spi2-core python3-gi gir1.2-atspi-2.0 mesa-vulkan-drivers libvulkan1 fonts-dejavu-core fonts-noto-cjk
+          scripts/fetch-wgpu.sh linux-arm64
+      - name: Fetch pinned Linux arm64 AccessKit
+        run: scripts/fetch-accesskit.sh linux-arm64
+      - name: External AT-SPI tree and actions
+        run: scripts/linux/atspi-test.sh
+      - name: X11 platform, tray (private session bus) and window e2e tests
+        env:
+          AMBI_WINDOW_BACKEND: x11
+          AMBI_X11_TESTS: '1'
+          AMBI_GUI_TESTS: '1'
+          AMBI_E2E_SHOTS: ${{ runner.temp }}/shots
+        run: |
+          set -o pipefail
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -noreset' go test -p 1 -count=1 -v -timeout 900s ./internal/platform/x11/ ./internal/platform/sni/ ./e2e/ 2>&1 | tee x11.log
+          if grep -E -- '--- SKIP' x11.log | grep -vE '^--- SKIP: TestX11(TitleBar|Geometry)WithWM \('; then
+            echo "real-window tests were skipped"
+            exit 1
+          fi
+      - name: Keep screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2e-screenshots-arm64
+          path: ${{ runner.temp }}/shots
+          retention-days: 7
+
+  wayland-arm64:
+    name: Native Wayland (Weston headless + lavapipe)
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ubuntu:26.10@sha256:1c2a84ae3f2a24aeb97cded5b41f0211b441662f1a188cbd2e139e7625f6f1d6
+    timeout-minutes: 25
+    steps:
+      - name: Install the verified Weston, Wayland tools, AT-SPI and software Vulkan driver
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git unzip python3 gcc libc6-dev \
+            weston=16.0.0-1 wayland-utils=1.3.0-1 wayland-protocols=1.49-1 libwayland-bin=1.26.0-1 \
+            libwayland-dev=1.26.0-1 libwayland-client0=1.26.0-1 libwayland-cursor0=1.26.0-1 libxkbcommon0=1.13.1-1 \
+            mesa-vulkan-drivers=26.2.4-1ubuntu1 libvulkan1=1.4.357.0-1 vulkan-tools=1.4.341.0+dfsg1-1 \
+            xkb-data libx11-data fonts-dejavu-core fonts-noto-cjk dbus-daemon dbus-session-bus-common \
+            at-spi2-core python3-gi gir1.2-atspi-2.0 zenity xvfb xauth adwaita-icon-theme
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.3'
+      - name: Fetch pinned Linux arm64 AccessKit and wgpu-native
+        run: |
+          scripts/fetch-wgpu.sh linux-arm64
+          scripts/fetch-accesskit.sh linux-arm64
+      - name: External native Wayland AT-SPI tree and actions
+        run: scripts/linux/wayland-atspi-test.sh
+      - name: Run strict Wayland platform, window, Agent and WSI checks
+        run: dbus-run-session -- scripts/linux/wayland-test.sh
+
+  wayland-sway-arm64:
+    name: Native Wayland client protocols (sway headless)
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ubuntu:26.10@sha256:1c2a84ae3f2a24aeb97cded5b41f0211b441662f1a188cbd2e139e7625f6f1d6
+    timeout-minutes: 10
+    steps:
+      - name: Install the verified sway and Wayland tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git gcc libc6-dev \
+            sway=1.12-1 libwlroots-0.20=0.20.2-1 wtype=0.4-3build1 \
+            wayland-utils=1.3.0-1 libwayland-client0=1.26.0-1 libxkbcommon0=1.13.1-1 \
+            libwayland-bin=1.26.0-1 libwayland-dev=1.26.0-1 xkb-data dbus-daemon dbus-session-bus-common
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.3'
+      - name: Verify client protocols and production FIFO gate
+        run: scripts/linux/wayland-sway-test.sh

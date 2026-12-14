@@ -1,0 +1,793 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseGoTestArgs(t *testing.T) {
+	a, err := parseGoTestArgs([]string{"-race", "-timeout", "20m", "-tags=ambi_metrics", "-run=.*", "./ui/...", "./chart/..."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.race || a.timeout != 20*time.Minute || a.tags != "ambi_metrics" || a.run != ".*" {
+		t.Errorf("parsed %+v", a)
+	}
+	if want := []string{"-race", "-timeout", "20m", "-tags=ambi_metrics", "-run=.*"}; !slices.Equal(a.flags, want) {
+		t.Errorf("flags = %q, want %q", a.flags, want)
+	}
+	if want := []string{"./ui/...", "./chart/..."}; !slices.Equal(a.patterns, want) {
+		t.Errorf("patterns = %q, want %q", a.patterns, want)
+	}
+
+	a, err = parseGoTestArgs([]string{"./..."})
+	if err != nil || a.timeout != defaultGoTestTimeout || len(a.flags) != 0 {
+		t.Errorf("defaults: %+v, %v", a, err)
+	}
+	if a, err := parseGoTestArgs([]string{"-count=1", "-run", "X", "./ui"}); err != nil || a.count != "1" || !slices.Equal(a.otherFlags, []string{"-count=1"}) {
+		t.Errorf("-count: %+v, %v", a, err)
+	}
+	for _, bad := range [][]string{{"-v", "./..."}, {"-count=0", "./..."}, {"-timeout"}, {"-race=1"}, {"-timeout", "soon"}} {
+		if _, err := parseGoTestArgs(bad); err == nil {
+			t.Errorf("parseGoTestArgs(%q) accepted", bad)
+		}
+	}
+}
+
+func TestResolveShardCount(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		raw    string
+		cpus   int
+		mem    uint64
+		race   bool
+		want   int
+		wantOK bool
+	}{
+		{"auto", 18, 64 * gib, true, 4, true},
+		{"", 18, 64 * gib, false, 4, true},
+		{"auto", 8, 64 * gib, true, 2, true},
+		{"auto", 18, 16 * gib, true, 1, true}, // 4 GiB for race processes: one process
+		{"auto", 18, 16 * gib, false, 3, true},
+		{"auto", 2, 0, false, 1, true},
+		{"1", 18, 64 * gib, true, 1, true},
+		{"6", 2, 0, true, 6, true},
+		{"0", 18, 0, false, 0, false},
+		{"-2", 18, 0, false, 0, false},
+		{"2x", 18, 0, false, 0, false},
+	} {
+		got, err := resolveShardCount(tc.raw, tc.cpus, tc.mem, tc.race)
+		if (err == nil) != tc.wantOK || got != tc.want {
+			t.Errorf("resolveShardCount(%q, %d, %d GiB, race=%v) = %d, %v; want %d (ok=%v)", tc.raw, tc.cpus, tc.mem/gib, tc.race, got, err, tc.want, tc.wantOK)
+		}
+	}
+}
+
+func TestPlanShardsLPTBalancesAndSeparatesParallelTests(t *testing.T) {
+	set := shardTestSet{
+		Tests:    []string{"TestA", "TestB", "TestC", "TestD", "TestE", "TestNew", "TestRandom"},
+		Examples: []string{"ExampleX"},
+		Parallel: map[string]bool{"TestRandom": true},
+	}
+	hist := &durationHistory{Tests: map[string]float64{
+		"TestA": 10, "TestB": 6, "TestC": 5, "TestD": 4, "TestE": 1, "ExampleX": 0.5, "TestRandom": 100,
+	}, Parallel: []string{"TestGone"}}
+	p := planShards("pkg", "ui-race", set, 2, hist)
+	if p.Method != "lpt" {
+		t.Errorf("method = %s, want lpt", p.Method)
+	}
+	if !slices.Equal(p.Lane, []string{"TestRandom"}) {
+		t.Errorf("lane = %q", p.Lane)
+	}
+	// LPT order A10 B6 C5 TestNew5 (the median) D4 E1 X0.5: {A, TestNew, E}=16, {B, C, D, X}=15.5.
+	want := [][]string{{"TestA", "TestE", "TestNew"}, {"ExampleX", "TestB", "TestC", "TestD"}}
+	if len(p.Shards) != 2 || !slices.Equal(p.Shards[0], want[0]) || !slices.Equal(p.Shards[1], want[1]) {
+		t.Errorf("shards = %q, want %q", p.Shards, want)
+	}
+	if !slices.Equal(p.Predicted, []float64{16, 15.5}) {
+		t.Errorf("predicted = %v", p.Predicted)
+	}
+	again := planShards("pkg", "ui-race", set, 2, hist)
+	if !slices.EqualFunc(p.Shards, again.Shards, slices.Equal) {
+		t.Errorf("plan is not deterministic: %q then %q", p.Shards, again.Shards)
+	}
+}
+
+func TestPlanShardsHashCoversEveryNameOnce(t *testing.T) {
+	var tests []string
+	for i := range 200 {
+		tests = append(tests, "Test"+strings.Repeat("x", i%7)+string(rune('A'+i%26))+strings.Repeat("y", i/26))
+	}
+	slices.Sort(tests)
+	tests = slices.Compact(tests)
+	set := shardTestSet{Tests: tests, Examples: []string{"ExampleA"}, Parallel: map[string]bool{tests[3]: true}}
+	p := planShards("pkg", "ui", set, 4, nil)
+	if p.Method != "hash" || len(p.Shards) != 4 || p.Predicted != nil {
+		t.Errorf("method %s, %d shards, predicted %v", p.Method, len(p.Shards), p.Predicted)
+	}
+	got := p.names()
+	slices.Sort(got)
+	want := append(slices.Clone(tests), "ExampleA")
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("plan covers %d names, want %d", len(got), len(want))
+	}
+	for i, s := range p.Shards {
+		if len(s) == 0 {
+			t.Errorf("shard %d is empty", i)
+		}
+	}
+}
+
+func TestMergeDurationHistoryKeepsPlanThroughNoise(t *testing.T) {
+	now := time.Date(2026, 12, 6, 21, 0, 0, 0, time.UTC)
+	old := &durationHistory{Version: shardPlanVersion, Package: "p", Variant: "v", Tests: map[string]float64{"TestA": 10, "TestB": 10}, Parallel: []string{"TestP"}}
+	if got, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 12, "TestB": 12}, []string{"TestP"}, 0, now); changed || got != old {
+		t.Errorf("20%% drift replaced the history")
+	}
+	if got, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 14, "TestB": 12}, []string{"TestP"}, 0, now); !changed || got.Tests["TestA"] != 14 {
+		t.Errorf("30%% drift kept the history")
+	}
+	if _, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 10, "TestC": 10}, []string{"TestP"}, 0, now); !changed {
+		t.Errorf("a changed test set kept the history")
+	}
+	if _, changed := mergeDurationHistory(old, "p", "v", map[string]float64{"TestA": 10, "TestB": 10}, nil, 0, now); !changed {
+		t.Errorf("a changed parallel set kept the history")
+	}
+	got, changed := mergeDurationHistory(nil, "p", "v", map[string]float64{"TestA": 1}, []string{"TestQ", "TestP"}, 2<<30, now)
+	if !changed || got.Version != shardPlanVersion || !slices.Equal(got.Parallel, []string{"TestP", "TestQ"}) || got.Updated != "2026-12-06T21:00:00Z" || got.PeakRSS != 2<<30 {
+		t.Errorf("first history = %+v", got)
+	}
+	withRSS := *old
+	withRSS.PeakRSS = 1 << 30
+	if _, changed := mergeDurationHistory(&withRSS, "p", "v", old.Tests, old.Parallel, 1<<30+1<<28, now); changed {
+		t.Errorf("a peak memory 25%% higher replaced the history")
+	}
+	if h, changed := mergeDurationHistory(&withRSS, "p", "v", old.Tests, old.Parallel, 2<<30, now); !changed || h.PeakRSS != 2<<30 {
+		t.Errorf("a doubled peak memory kept the history")
+	}
+
+	path := durationHistoryPath(t.TempDir(), "v")
+	if err := writeDurationHistory(path, got); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := loadDurationHistory(path, "p", "v"); err != nil || h == nil || h.Tests["TestA"] != 1 {
+		t.Errorf("load = %+v, %v", h, err)
+	}
+	if h, err := loadDurationHistory(path, "p", "other"); err != nil || h != nil {
+		t.Errorf("another variant loaded %+v, %v", h, err)
+	}
+}
+
+func TestReadShardPlanRejectsAPlanForAnotherBuild(t *testing.T) {
+	dir := t.TempDir()
+	set := shardTestSet{Tests: []string{"TestA", "TestB"}, Examples: []string{"ExampleA"}}
+	write := func(p shardPlan) string {
+		data, _ := json.Marshal(p)
+		path := filepath.Join(dir, "plan.json")
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	good := shardPlan{Version: shardPlanVersion, Package: "p", Variant: "v", Method: "lpt", Shards: [][]string{{"TestA"}, {"ExampleA"}}, Lane: []string{"TestB"}}
+	p, err := readShardPlan(write(good), "p", "v", set)
+	if err != nil || p.Method != "replay" {
+		t.Fatalf("good plan: %+v, %v", p, err)
+	}
+	missing := good
+	missing.Lane = nil
+	if _, err := readShardPlan(write(missing), "p", "v", set); err == nil || !strings.Contains(err.Error(), "TestB") {
+		t.Errorf("a plan without TestB: %v", err)
+	}
+	duplicate := good
+	duplicate.Exclusive = []string{"TestB"}
+	if _, err := readShardPlan(write(duplicate), "p", "v", set); err == nil || !strings.Contains(err.Error(), "TestB") {
+		t.Errorf("a plan assigning TestB twice: %v", err)
+	}
+	if _, err := readShardPlan(write(good), "p", "v-race", set); err == nil {
+		t.Errorf("a plan for another variant was accepted")
+	}
+}
+
+func TestParseTestListAndScanTestSources(t *testing.T) {
+	tests, examples := parseTestList("TestB\nBenchmarkX\nExampleY\nTestA\nFuzzZ\ninit: some log line\nok  \tpkg\t0.1s\n\n")
+	if !slices.Equal(tests, []string{"FuzzZ", "TestA", "TestB"}) || !slices.Equal(examples, []string{"ExampleY"}) {
+		t.Errorf("tests %q, examples %q", tests, examples)
+	}
+
+	parallel, runnable, err := scanTestSources(filepath.Join("testdata", "gotest", "big"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]bool{"TestParallelA": true, "TestParallelB": true}; !mapsEqual(parallel, want) {
+		t.Errorf("parallel = %v, want %v", parallel, want)
+	}
+	if want := map[string]bool{"ExampleAdd": true}; !mapsEqual(runnable, want) {
+		t.Errorf("runnable = %v, want %v", runnable, want)
+	}
+}
+
+func mapsEqual(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func TestEvaluateShard(t *testing.T) {
+	spec := shardSpec{label: "shard 1", names: []string{"TestA", "TestB", "ExampleQuiet"}, expected: []string{"TestA", "TestB"}}
+	newResult := func(exit int, status map[string]string) *shardResult {
+		return &shardResult{spec: spec, exitCode: exit, status: status}
+	}
+	for _, tc := range []struct {
+		name string
+		r    *shardResult
+		want shardVerdict
+	}{
+		{"pass", newResult(0, map[string]string{"TestA": "pass", "TestB": "skip"}), shardVerdict{}},
+		{"fail", newResult(1, map[string]string{"TestA": "fail", "TestB": "pass"}), shardVerdict{failed: []string{"TestA"}}},
+		{"crash", newResult(2, map[string]string{"TestA": "pass"}), shardVerdict{notRun: []string{"TestB"}, problem: "exit status 2"}},
+		{"empty match", newResult(0, map[string]string{}), shardVerdict{notRun: []string{"TestA", "TestB"}}},
+		{"race at exit", newResult(66, map[string]string{"TestA": "pass", "TestB": "pass"}), shardVerdict{problem: "exit status 66"}},
+		{"unexpected", newResult(0, map[string]string{"TestA": "pass", "TestB": "pass", "TestZ": "pass"}), shardVerdict{unexpected: []string{"TestZ"}}},
+		{"killed", &shardResult{spec: spec, killed: true, exitCode: -1, status: map[string]string{"TestA": "pass"}}, shardVerdict{notRun: []string{"TestB"}, problem: "still running after -test.timeout and the kill grace; stopped"}},
+	} {
+		got := evaluateShard(tc.r)
+		if !slices.Equal(got.failed, tc.want.failed) || !slices.Equal(got.notRun, tc.want.notRun) ||
+			!slices.Equal(got.unexpected, tc.want.unexpected) || got.problem != tc.want.problem {
+			t.Errorf("%s: verdict %+v, want %+v", tc.name, got, tc.want)
+		}
+		if got.ok() != (tc.name == "pass") {
+			t.Errorf("%s: ok() = %v", tc.name, got.ok())
+		}
+	}
+}
+
+func TestHeavyProcREMatchesShardProcesses(t *testing.T) {
+	for _, cmd := range []string{
+		"/var/folders/q/T/ambi-shard-123/ui.test -test.v=test2json -test.paniconexit0 -test.timeout=20m0s -test.run=^(TestA|TestB)$",
+		`C:\Temp\ambi-shard-1\ui.test.exe -test.v=test2json -test.run=^(TestA)$`,
+	} {
+		if !heavyProcRE.MatchString(cmd) {
+			t.Errorf("heavyProcRE should match %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"/usr/local/go/pkg/tool/darwin_arm64/test2json -t -p github.com/linuxsong/ambi/ui",
+		"vim notes.test",
+	} {
+		if heavyProcRE.MatchString(cmd) {
+			t.Errorf("heavyProcRE should not match %q", cmd)
+		}
+	}
+}
+
+// runFixture runs gotest on the fixture module with big sharded.
+func runFixture(t *testing.T, mode string, shards int, stateDir, logDir, planFile string, args ...string) (int, string) {
+	t.Helper()
+	return runFixtureEnv(t, []string{"GOTEST_FIXTURE=" + mode}, shards, stateDir, logDir, planFile, args...)
+}
+
+// runFixtureEnv is runFixture with more environment.
+func runFixtureEnv(t *testing.T, env []string, shards int, stateDir, logDir, planFile string, args ...string) (int, string) {
+	t.Helper()
+	repo, err := filepath.Abs(filepath.Join("testdata", "gotest"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, sharedPhaseEnv+"=") })
+	passes, err := parseGoTestPasses(args, append(append(base, env...), "GOWORK=off", "GOFLAGS="))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range passes {
+		p.shards = shards
+	}
+	var out bytes.Buffer
+	g := &goTester{
+		passes:     passes,
+		repoDir:    repo,
+		stateDir:   stateDir,
+		keepLogDir: logDir,
+		shardPkgs:  []string{"fixture/big"},
+		exclPkg:    "fixture/testexcl",
+		maxProcs:   4,
+		out:        &lockedWriter{w: &out},
+		now:        time.Now,
+	}
+	if planFile != "" {
+		if g.replay, err = loadShardPlanFile(planFile); err != nil {
+			t.Fatal(err)
+		}
+		g.replayPath = planFile
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	return g.run(ctx), out.String()
+}
+
+func TestGoTestShardsFixturePassesAndRecordsDurations(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the fixture")
+	}
+	stateDir, logDir := t.TempDir(), t.TempDir()
+	rc, out := runFixture(t, "", 2, stateDir, logDir, "", "-timeout", "60s", "./...")
+	if rc != 0 {
+		t.Fatalf("rc = %d\n%s", rc, out)
+	}
+	for _, want := range []string{"ok  \tfixture/big\t", "(shards=2)", "ok  \tfixture/small\t", "(hash plan)", "a lane of 2 parallel tests"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	h, err := loadDurationHistory(durationHistoryPath(stateDir, "big"), "fixture/big", "big")
+	if err != nil || h == nil {
+		t.Fatalf("history: %v, %v", h, err)
+	}
+	if _, ok := h.Tests["ExampleAdd"]; !ok || len(h.Tests) != 15 || !slices.Equal(h.Parallel, []string{"TestParallelA", "TestParallelB"}) {
+		t.Errorf("history = %+v", h)
+	}
+	planPath := filepath.Join(logDir, "big", "plan.json")
+	if _, err := os.Stat(planPath); err != nil {
+		t.Fatal(err)
+	}
+
+	rc, out = runFixture(t, "", 2, stateDir, logDir, "", "-timeout", "60s", "./big")
+	if rc != 0 || !strings.Contains(out, "(lpt plan)") || strings.Contains(out, "fixture/small") {
+		t.Errorf("second run rc = %d:\n%s", rc, out)
+	}
+	rc, out = runFixture(t, "", 2, stateDir, logDir, planPath, "-count=2", "-timeout", "60s", "./big")
+	if rc != 0 || !strings.Contains(out, "(replay plan)") {
+		t.Errorf("replay rc = %d:\n%s", rc, out)
+	}
+	rc, out = runFixture(t, "", 1, stateDir, logDir, "", "-timeout", "60s", "./...")
+	if rc != 0 || strings.Contains(out, "shards=") || !strings.Contains(out, "ok  \tfixture/big\t") {
+		t.Errorf("AMBI_TEST_GO_SHARDS=1 rc = %d:\n%s", rc, out)
+	}
+}
+
+func TestGoTestShardsFixtureRunsPassesTogether(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the fixture")
+	}
+	stateDir, logDir := t.TempDir(), t.TempDir()
+	rc, out := runFixture(t, "", 2, stateDir, logDir, "",
+		"-timeout", "60s", "./...", "---", "AMBI_VERIFY_INCREMENTAL=1", "-run=.*", "./big", "---", "-race", "-timeout", "60s", "./big")
+	if rc != 0 {
+		t.Fatalf("rc = %d\n%s", rc, out)
+	}
+	// Each pass prints its lines together, in pass order.
+	first := strings.Index(out, "gotest: big: ")
+	second := strings.Index(out, "gotest: big-verify: ")
+	third := strings.Index(out, "gotest: big-race: ")
+	if first < 0 || second < first || third < second || strings.Count(out, "ok  \tfixture/big\t") != 3 {
+		t.Errorf("passes out of order or missing:\n%s", out)
+	}
+	for _, v := range []string{"big", "big-verify", "big-race"} {
+		if _, err := os.Stat(durationHistoryPath(stateDir, v)); err != nil {
+			t.Errorf("no history for %s: %v", v, err)
+		}
+	}
+
+	rc, out = runFixture(t, "fail", 2, t.TempDir(), "", "", "-timeout", "60s", "./big", "---", "AMBI_VERIFY_INCREMENTAL=1", "-timeout", "60s", "./big")
+	if rc != 1 || !strings.Contains(out, "rerun: AMBI_VERIFY_INCREMENTAL=1 go test -run '^TestFail$' ./big") {
+		t.Errorf("fail rc = %d:\n%s", rc, out)
+	}
+
+	// AMBI_TEST_GO_SHARDS=1 runs the passes one after another and stops at
+	// the first failure, as check.sh did.
+	rc, out = runFixture(t, "fail", 1, t.TempDir(), "", "", "-timeout", "60s", "./big", "---", "-timeout", "60s", "./small")
+	if rc != 1 || strings.Contains(out, "fixture/small") {
+		t.Errorf("unsharded rc = %d:\n%s", rc, out)
+	}
+}
+
+func TestParseGoTestPasses(t *testing.T) {
+	passes, err := parseGoTestPasses([]string{"-race", "./...", "---", "AMBI_VERIFY_INCREMENTAL=1", "X=1", "-run=.*", "./ui/...", "---", "AMBI_VERIFY_INCREMENTAL=0", "-tags", "t", "./ui"},
+		[]string{"HOME=/h", "AMBI_VERIFY_INCREMENTAL=1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(passes) != 3 {
+		t.Fatalf("%d passes", len(passes))
+	}
+	if !passes[0].args.race || passes[0].assign != nil || !passes[0].verify {
+		t.Errorf("pass 1 = %+v", passes[0])
+	}
+	if !slices.Equal(passes[1].assign, []string{"AMBI_VERIFY_INCREMENTAL=1", "X=1"}) || passes[1].args.run != ".*" || !slices.Equal(passes[1].args.patterns, []string{"./ui/..."}) {
+		t.Errorf("pass 2 = %+v", passes[1])
+	}
+	if passes[2].verify || passes[2].args.tags != "t" || parseEnvSlice(passes[2].env)["HOME"] != "/h" {
+		t.Errorf("pass 3 = %+v", passes[2])
+	}
+	if _, err := parseGoTestPasses([]string{"./...", "---", "-shuffle=on"}, nil); err == nil || !strings.Contains(err.Error(), "pass 2") {
+		t.Errorf("bad second pass: %v", err)
+	}
+}
+
+func TestShardPoolRespectsLimitsAndPriority(t *testing.T) {
+	const gib = 1 << 30
+	// Job i has priority i. Each batch is the set of jobs that start while
+	// the batch before it is released; nothing else may start meanwhile.
+	for _, tc := range []struct {
+		name     string
+		budget   uint64
+		maxProcs int
+		weights  []uint64
+		batches  [][]int
+	}{
+		{"processes", 0, 2, []uint64{gib, gib, gib, gib, gib}, [][]int{{3, 4}, {1, 2}, {0}}},
+		{"memory", 3 * gib, 10, []uint64{2 * gib, 2 * gib, gib, gib, gib}, [][]int{{2, 3, 4}, {1}, {0}}},
+		{"oversized runs alone", gib, 10, []uint64{4 * gib, 4 * gib}, [][]int{{1}, {0}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newShardPool(tc.budget, tc.maxProcs)
+			started := make(chan int, len(tc.weights))
+			release := make([]chan struct{}, len(tc.weights))
+			for i, w := range tc.weights {
+				release[i] = make(chan struct{})
+				pool.submit(poolJob{priority: float64(i), weight: w, run: func() {
+					started <- i
+					<-release[i]
+				}})
+			}
+			pool.close()
+			done := make(chan struct{})
+			go func() {
+				pool.run()
+				close(done)
+			}()
+			for b, batch := range tc.batches {
+				var got []int
+				for range batch {
+					select {
+					case i := <-started:
+						got = append(got, i)
+					case <-time.After(5 * time.Second):
+						t.Fatalf("batch %d: started %v, want %v", b+1, got, batch)
+					}
+				}
+				select {
+				case i := <-started:
+					t.Fatalf("batch %d: job %d started beyond the limits with %v", b+1, i, got)
+				case <-time.After(50 * time.Millisecond):
+				}
+				slices.Sort(got)
+				if !slices.Equal(got, batch) {
+					t.Fatalf("batch %d = %v, want %v", b+1, got, batch)
+				}
+				for _, i := range batch {
+					close(release[i])
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("pool did not return after its jobs")
+			}
+		})
+	}
+}
+
+func TestGoTestShardsFixtureReportsEveryFailure(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the fixture")
+	}
+	for _, tc := range []struct {
+		mode string
+		args []string
+		want []string
+	}{
+		{"fail", []string{"-timeout", "60s", "./big"}, []string{"fixture failure", "rerun: go test -run '^TestFail$' ./big"}},
+		{"panic", []string{"-timeout", "60s", "./big"}, []string{"fixture panic", "TestPanic"}},
+		{"exit0", []string{"-timeout", "60s", "./big"}, []string{"TestExit0", "os.Exit(0)"}},
+		{"timeout", []string{"-timeout", "3s", "./big"}, []string{"TestHang", "test timed out"}},
+		{"race", []string{"-race", "-timeout", "60s", "./big"}, []string{"race detected", "rerun: go test -race -run '^TestRace$' ./big"}},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			rc, out := runFixture(t, tc.mode, 2, t.TempDir(), "", "", tc.args...)
+			if rc != 1 {
+				t.Errorf("rc = %d, want 1", rc)
+			}
+			for _, want := range append(tc.want, "FAIL\tfixture/big\t", "(shards=2)") {
+				if !strings.Contains(out, want) {
+					t.Errorf("output lacks %q:\n%s", want, out)
+				}
+			}
+		})
+	}
+}
+
+func TestScanTestFilesFindsExclusiveDeclarations(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, src string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a_test.go", `package p
+import (
+	"testing"
+	"x/testexcl"
+)
+func TestA(t *testing.T) { testexcl.Exclusive(t) }
+func TestNested(t *testing.T) {
+	if true {
+		testexcl.Exclusive(t)
+	}
+}
+func TestOtherArg(t *testing.T) { testexcl.Exclusive(nil) }
+func helper(t *testing.T) { testexcl.Exclusive(t) }
+`)
+	write("b_test.go", `package p
+import (
+	"testing"
+	tx "x/testexcl"
+)
+func TestB(tt *testing.T) {
+	tt.Helper()
+	tx.Exclusive(tt)
+}
+`)
+	write("c_test.go", `package p_test
+import (
+	"testing"
+	. "x/testexcl"
+)
+func TestC(t *testing.T) { Exclusive(t) }
+`)
+	write("d_test.go", `package p
+import (
+	"testing"
+	"y/testexcl"
+)
+func TestD(t *testing.T) { testexcl.Exclusive(t) }
+`)
+	write("e_test.go", `package p
+import (
+	"testing"
+	"x/testexcl"
+)
+func TestE(t *testing.T) { testexcl.Exclusive(t) }
+`)
+	sc, err := scanTestFiles(dir, []string{"a_test.go", "b_test.go", "c_test.go", "d_test.go"}, "x/testexcl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]bool{"TestA": true, "TestB": true, "TestC": true}; !mapsEqual(sc.Exclusive, want) {
+		t.Errorf("exclusive = %v, want %v (e_test.go is not in this build)", sc.Exclusive, want)
+	}
+	if !sc.Tests["TestNested"] || !sc.Tests["TestD"] || sc.Tests["TestE"] || len(sc.Tests) != 6 {
+		t.Errorf("tests = %v", sc.Tests)
+	}
+	if sc, err := scanTestFiles(dir, []string{}, "x/testexcl"); err != nil || len(sc.Tests) != 0 {
+		t.Errorf("no files: %v, %v", sc.Tests, err)
+	}
+
+	write("f_test.go", `package p
+import (
+	"testing"
+	"x/testexcl"
+)
+func TestBoth(t *testing.T) {
+	t.Parallel()
+	testexcl.Exclusive(t)
+}
+`)
+	if _, err := scanTestFiles(dir, []string{"f_test.go"}, "x/testexcl"); err == nil || !strings.Contains(err.Error(), "TestBoth") {
+		t.Errorf("parallel and exclusive: %v", err)
+	}
+}
+
+func TestSplitRunPattern(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want []string
+	}{
+		{"", []string{""}},
+		{"^TestA$", []string{"^TestA$"}},
+		{"^TestA$/^threaded$", []string{"^TestA$", "^threaded$"}},
+		{"A[/]B/C", []string{"A[/]B", "C"}},
+		{"(A/B)/C", []string{"(A/B)", "C"}},
+		{`A\/B/C`, []string{`A\/B`, "C"}},
+	} {
+		if got := splitRunPattern(tc.in); !slices.Equal(got, tc.want) {
+			t.Errorf("splitRunPattern(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestMoveExclusiveFromAReplayedPlan(t *testing.T) {
+	set := shardTestSet{Tests: []string{"TestA", "TestB", "TestX"}, Exclusive: map[string]bool{"TestX": true}}
+	path := filepath.Join(t.TempDir(), "plan.json")
+	old := shardPlan{Version: shardPlanVersion, Package: "p", Variant: "v", Shards: [][]string{{"TestA", "TestX"}, {"TestB"}}}
+	data, _ := json.Marshal(old)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := readShardPlan(path, "p", "v", set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p.Shards[0], []string{"TestA"}) || !slices.Equal(p.Exclusive, []string{"TestX"}) {
+		t.Errorf("replayed plan = %+v", p)
+	}
+
+	// After removing the declaration, TestX has no shared assignment.
+	data, _ = json.Marshal(p)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	set.Exclusive = nil
+	if _, err := readShardPlan(path, "p", "v", set); err == nil || !strings.Contains(err.Error(), "TestX") {
+		t.Errorf("replay lost a formerly exclusive test: %v", err)
+	}
+}
+
+func TestFinishShardedChecksDiscoveryAgainstAllResults(t *testing.T) {
+	result := func(name string, actions ...string) *shardResult {
+		r := &shardResult{
+			spec:   shardSpec{names: []string{name}, expected: []string{name}},
+			status: map[string]string{}, elapsed: map[string]float64{}, runs: map[string]shardCounts{},
+		}
+		for _, action := range actions {
+			r.record(testEvent{Test: name, Action: action})
+		}
+		return r
+	}
+	one := result("TestA", "run", "pass")
+	two := result("TestA", "run", "pass", "run", "skip")
+	example := result("ExampleA", "run", "pass")
+	for _, tc := range []struct {
+		name, count string
+		results     []*shardResult
+		wantOK      bool
+	}{
+		{"complete", "", []*shardResult{one, example}, true},
+		{"missing shard", "", []*shardResult{example}, false},
+		{"duplicate shards", "", []*shardResult{one, one, example}, false},
+		{"duplicate within shard", "", []*shardResult{two, example}, false},
+		{"count repeats tests only", "2", []*shardResult{two, example}, true},
+		{"missing repeat", "2", []*shardResult{one, example}, false},
+		{"unfinished repeat", "2", []*shardResult{result("TestA", "run", "pass", "run"), example}, false},
+		{"unexpected result", "", []*shardResult{one, example, result("TestExtra", "run", "pass")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			sr := &shardedRun{
+				pass: &goTestPass{args: goTestArgs{count: tc.count}, out: &out}, start: time.Now(),
+				expected: map[string]bool{"TestA": true, "ExampleA": true}, results: tc.results,
+				plan: &shardPlan{}, histPath: filepath.Join(t.TempDir(), "history.json"), keepLogs: true,
+			}
+			g := goTester{now: time.Now}
+			if ok := g.finishSharded(t.Context(), sr); ok != tc.wantOK {
+				t.Errorf("ok = %v, want %v:\n%s", ok, tc.wantOK, out.String())
+			}
+			if _, err := os.Stat(sr.histPath); (err == nil) != tc.wantOK {
+				t.Errorf("history after run: %v", err)
+			}
+		})
+	}
+}
+
+// fixtureStamps reads the stamps the fixture tests wrote: name to start and
+// end.
+func fixtureStamps(t *testing.T, dir string) map[string][2]int64 {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "stamps"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string][2]int64{}
+	for line := range strings.Lines(string(data)) {
+		var name string
+		var start, end int64
+		if _, err := fmt.Sscan(line, &name, &start, &end); err != nil {
+			t.Fatalf("stamp %q: %v", line, err)
+		}
+		if _, dup := out[name]; dup {
+			t.Errorf("%s ran twice", name)
+		}
+		out[name] = [2]int64{start, end}
+	}
+	return out
+}
+
+func TestGoTestExclusivePhaseRunsAlone(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the fixture")
+	}
+	stamps := t.TempDir()
+	rc, out := runFixtureEnv(t, []string{"GOTEST_FIXTURE_STAMPS=" + stamps}, 2, t.TempDir(), "", "",
+		"-timeout", "60s", "./big", "---", "-timeout", "60s", "./small", "./other")
+	if rc != 0 {
+		t.Fatalf("rc = %d\n%s", rc, out)
+	}
+	for _, want := range []string{"+ 1 exclusive tests", "big: exclusive phase: 1 tests", "gotest: exclusive phase: go test -p 1 -run '^(TestSame)$' fixture/small fixture/other", "gotest: exclusive phase "} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	got := fixtureStamps(t, stamps)
+	shared := []string{"big/TestSlowShared", "big/TestParallelA", "big/TestParallelB", "small/TestSlowPlain"}
+	exclusive := []string{"big/TestExclBig", "small/TestSame", "other/TestSame"}
+	var sharedEnd int64
+	for _, n := range shared {
+		s, ok := got[n]
+		if !ok {
+			t.Fatalf("%s did not run: %v", n, got)
+		}
+		sharedEnd = max(sharedEnd, s[1])
+	}
+	var spans [][2]int64
+	for _, n := range exclusive {
+		s, ok := got[n]
+		if !ok {
+			t.Fatalf("%s did not run (a -skip of the shared phase must not lose it): %v", n, got)
+		}
+		if s[0] < sharedEnd {
+			t.Errorf("%s started %v before the shared phase ended", n, time.Duration(sharedEnd-s[0]))
+		}
+		spans = append(spans, s)
+	}
+	slices.SortFunc(spans, func(a, b [2]int64) int { return cmp.Compare(a[0], b[0]) })
+	for i := 1; i < len(spans); i++ {
+		if spans[i][0] < spans[i-1][1] {
+			t.Errorf("exclusive tests overlap: %v", spans)
+		}
+	}
+}
+
+func TestGoTestExclusiveFailuresAndSelfCheck(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the fixture")
+	}
+	for _, tc := range []struct {
+		mode string
+		args []string
+		want []string
+	}{
+		{"hidden", []string{"-timeout", "60s", "./big"}, []string{"declares testexcl.Exclusive but ran in the shared phase", "rerun: go test -run '^TestHidden$' ./big"}},
+		{"exclfail", []string{"-timeout", "60s", "./big"}, []string{"exclusive fixture failure", "rerun: go test -run '^TestExclBig$' ./big", "FAIL\tfixture/big\t"}},
+		{"samefail", []string{"-timeout", "60s", "./small", "./other"}, []string{"plain exclusive fixture failure", "rerun: go test -run '^TestSame$' ./small"}},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			rc, out := runFixture(t, tc.mode, 2, t.TempDir(), "", "", tc.args...)
+			if rc != 1 {
+				t.Errorf("rc = %d, want 1", rc)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("output lacks %q:\n%s", want, out)
+				}
+			}
+		})
+	}
+
+	// A -run with a subtest part makes the pass a plain go test; the
+	// exclusive phase keeps the subtest part.
+	stamps := t.TempDir()
+	rc, out := runFixtureEnv(t, []string{"GOTEST_FIXTURE_STAMPS=" + stamps}, 2, t.TempDir(), "", "",
+		"-run", "Same|SlowPlain/none", "-timeout", "60s", "./small", "./other")
+	if rc != 0 || !strings.Contains(out, "-run '^(TestSame)$/none'") {
+		t.Fatalf("rc = %d:\n%s", rc, out)
+	}
+	if got := fixtureStamps(t, stamps); len(got) != 3 || got["small/TestSame"][0] < got["small/TestSlowPlain"][1] {
+		t.Errorf("stamps = %v", got)
+	}
+}

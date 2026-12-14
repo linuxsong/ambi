@@ -1,0 +1,7 @@
+# Git for Windows converts text files to CRLF on checkout by default; bash
+# then fails on the CR, so scripts keep LF everywhere (windows.yml runs them).
+*.sh text eol=lf
+# cmd.exe misparses labels in batch files with LF line endings.
+*.cmd text eol=crlf
+# The icon generator pins the SHA-256 of each Lucide input; keep the bytes.
+internal/gen/icongen/lucide/** -text

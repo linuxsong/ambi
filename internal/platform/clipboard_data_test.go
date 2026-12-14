@@ -1,0 +1,300 @@
+package platform
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+	"unicode/utf16"
+)
+
+func TestValidateCustomKeyAndSizeLimits(t *testing.T) {
+	validKeys := []string{
+		"application/x-ambi-node",
+		"com.example.myapp.item",
+		"x-custom",
+		"MY_APP_NODE",
+		"application/json",
+		"application/vnd.acme.doc+json;v=1",
+		strings.Repeat("k", MaxCustomFormatKeyBytes),
+	}
+	for _, k := range validKeys {
+		if err := ValidateCustomKey(k); err != nil {
+			t.Errorf("ValidateCustomKey(%q) unexpected error: %v", k, err)
+		}
+	}
+
+	invalidKeys := []string{
+		"",
+		" ",
+		"has space",
+		"has\ttab",
+		"has\nnewline",
+		"ctrl\x01char",
+		"del\x7fchar",
+		"非ASCII",
+		strings.Repeat("k", MaxCustomFormatKeyBytes+1),
+		"text/plain",
+		"Text/Plain",
+		"text/plain;charset=utf-8",
+		"text/html",
+		"TEXT/HTML;charset=UTF-8",
+		"text/uri-list",
+		"image/png",
+		"Image/PNG",
+		"image/jpeg",
+		"image/bmp",
+		"image/tiff",
+		"x-special/gnome-copied-files",
+		"application/vnd.portal.filetransfer",
+		"x-kde-passwordManagerHint",
+		"public.html",
+		"public.custom-item",
+		"com.apple.custom",
+		"dyn.age8",
+		"org.nspasteboard.custom",
+		"TARGETS",
+		"INCR",
+		"TIMESTAMP",
+		"MULTIPLE",
+		"SAVE_TARGETS",
+		"CLIPBOARD_MANAGER",
+		"UTF8_STRING",
+		"FileNameW",
+		"FileGroupDescriptorW",
+		"DragImageBits",
+		"InShellDragLoop",
+		"DropDescription",
+		"msSourceUrl",
+		"chromium/x-renderer-taint",
+		"NSStringPboardType",
+		"WebURLsWithTitlesPboardType",
+	}
+	for _, k := range invalidKeys {
+		if err := ValidateCustomKey(k); err == nil {
+			t.Errorf("ValidateCustomKey(%q) succeeded, want error", k)
+		}
+	}
+
+	// 16 MiB exact cap succeeds for HTML and combined Custom; cap+1 fails.
+	exactHTML := strings.Repeat("a", MaxDataPackageBytes)
+	if err := ValidateClipboardDataSize(exactHTML, nil); err != nil {
+		t.Fatalf("ValidateClipboardDataSize(exact 16MiB HTML) = %v", err)
+	}
+	if err := ValidateClipboardDataSize(exactHTML+"x", nil); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateClipboardDataSize(16MiB+1 HTML) = %v, want ErrDataTooLarge", err)
+	}
+
+	half := MaxDataPackageBytes / 2
+	exactCustom := map[string][]byte{
+		"application/x-a": make([]byte, half),
+		"application/x-b": make([]byte, MaxDataPackageBytes-half),
+	}
+	if err := ValidateClipboardDataSize("", exactCustom); err != nil {
+		t.Fatalf("ValidateClipboardDataSize(exact 16MiB Custom sum) = %v", err)
+	}
+	overCustom := map[string][]byte{
+		"application/x-a": make([]byte, half),
+		"application/x-b": make([]byte, MaxDataPackageBytes-half+1),
+	}
+	if err := ValidateClipboardDataSize("", overCustom); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateClipboardDataSize(16MiB+1 Custom sum) = %v, want ErrDataTooLarge", err)
+	}
+	singleOver := map[string][]byte{
+		"application/x-big": make([]byte, MaxDataPackageBytes+1),
+	}
+	if err := ValidateClipboardData(ClipboardData{Custom: singleOver}); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ValidateClipboardData(single >16MiB) = %v, want ErrDataTooLarge", err)
+	}
+	if err := ValidateClipboardData(ClipboardData{Custom: map[string][]byte{"application/x-empty": {}}}); err == nil {
+		t.Fatalf("ValidateClipboardData(empty custom) unexpectedly succeeded")
+	}
+	if err := ValidateReadableClipboardData(ClipboardData{
+		Text:   "keep-me",
+		Custom: map[string][]byte{"application/x-empty": {}},
+	}); err != nil {
+		t.Fatalf("ValidateReadableClipboardData(empty custom) = %v, want nil", err)
+	}
+}
+
+func TestClipboardCustomFormatCount(t *testing.T) {
+	d := ClipboardData{Custom: make(map[string][]byte)}
+	for i := range MaxCustomFormatsPerPackage {
+		d.Custom["x-"+strconv.Itoa(i)] = []byte{1}
+	}
+	for _, check := range []func(ClipboardData) error{
+		ValidateReadableClipboardData, ValidateClipboardData,
+		func(d ClipboardData) error { return ValidateReadableClipboardDataSize(d.HTML, d.Custom) },
+	} {
+		if err := check(d); err != nil {
+			t.Fatalf("at format limit: %v", err)
+		}
+		d.Custom["x-extra"] = []byte{1}
+		if err := check(d); !errors.Is(err, ErrDataTooLarge) {
+			t.Errorf("above format limit: %v", err)
+		}
+		delete(d.Custom, "x-extra")
+	}
+	d.Custom["bad key"] = nil
+	if err := ValidateReadableClipboardData(d); !errors.Is(err, ErrDataTooLarge) {
+		t.Errorf("format overflow with invalid key: %v", err)
+	}
+}
+
+type countReader struct {
+	rem  int
+	read int
+}
+
+func (r *countReader) Read(p []byte) (int, error) {
+	if r.rem <= 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), r.rem)
+	for i := range n {
+		p[i] = 'x'
+	}
+	r.rem -= n
+	r.read += n
+	return n, nil
+}
+
+func TestReadLimitedStreamingBoundaries(t *testing.T) {
+	// Exact cap succeeds.
+	exact, err := ReadLimited(&countReader{rem: MaxDataPackageBytes}, MaxDataPackageBytes)
+	if err != nil || len(exact) != MaxDataPackageBytes {
+		t.Fatalf("ReadLimited(exact 16MiB) = (%d, %v)", len(exact), err)
+	}
+
+	// Huge stream aborts immediately at limit+1 without draining the whole stream.
+	huge := &countReader{rem: 64 << 20}
+	got, err := ReadLimited(huge, MaxDataPackageBytes)
+	if !errors.Is(err, ErrDataTooLarge) || got != nil {
+		t.Fatalf("ReadLimited(huge) = (%v, %v), want (nil, ErrDataTooLarge)", len(got), err)
+	}
+	if huge.read != MaxDataPackageBytes+1 {
+		t.Fatalf("ReadLimited read %d bytes from stream, want early stop at %d", huge.read, MaxDataPackageBytes+1)
+	}
+
+	// Zero limit edge case.
+	if b, err := ReadLimited(bytes.NewReader(nil), 0); err != nil || len(b) != 0 {
+		t.Fatalf("ReadLimited(empty, 0) = (%d, %v)", len(b), err)
+	}
+	if _, err := ReadLimited(bytes.NewReader([]byte{'a'}), 0); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("ReadLimited(1 byte, 0) = %v, want ErrDataTooLarge", err)
+	}
+}
+
+func TestDecodeClipboardTextExpansion(t *testing.T) {
+	raw := bytes.Repeat([]byte{'a'}, MaxDataPackageBytes)
+	for _, tc := range []struct {
+		latin1 bool
+		first  byte
+		want   string
+	}{
+		{true, 0xe9, "é"},
+		{false, 0xff, "\uFFFD"},
+	} {
+		raw[0] = tc.first
+		n := MaxDataPackageBytes - len(tc.want) + 1
+		got, err := DecodeClipboardTextBytes(raw[:n], tc.latin1)
+		if err != nil || len(got) != MaxDataPackageBytes || !strings.HasPrefix(got, tc.want) {
+			t.Errorf("Latin-1=%v at cap: %d bytes, %v", tc.latin1, len(got), err)
+		}
+		if got, err := DecodeClipboardTextBytes(raw[:n+1], tc.latin1); got != "" || !errors.Is(err, ErrDataTooLarge) {
+			t.Errorf("Latin-1=%v above cap: %d bytes, %v", tc.latin1, len(got), err)
+		}
+	}
+}
+
+func TestClipboardHTMLUTF16Limits(t *testing.T) {
+	raw := make([]byte, 2*MaxDataPackageBytes+2+1)
+	raw[0], raw[1] = 0xff, 0xfe
+	for i := 2; i < len(raw)-1; i += 2 {
+		raw[i] = 'a'
+	}
+	exact := raw[:len(raw)-1]
+	if got, err := DecodeClipboardHTMLBytes(exact); err != nil || len(got) != MaxDataPackageBytes {
+		t.Fatalf("UTF-16 at cap: %d bytes, %v", len(got), err)
+	}
+	if _, err := DecodeClipboardHTMLBytes(raw); !errors.Is(err, ErrDataTooLarge) {
+		t.Errorf("UTF-16 raw cap+1: %v", err)
+	}
+	exact[2] = 0xe9 // One extra byte after conversion to UTF-8.
+	if _, err := DecodeClipboardHTMLBytes(exact); !errors.Is(err, ErrDataTooLarge) {
+		t.Errorf("UTF-16 decoded cap+1: %v", err)
+	}
+}
+
+func TestDecodeClipboardHTMLBytes(t *testing.T) {
+	// UTF-8 with NUL tail.
+	s, err := DecodeClipboardHTMLBytes([]byte("<b>你好</b>\x00ignored"))
+	if err != nil || s != "<b>你好</b>" {
+		t.Fatalf("DecodeClipboardHTMLBytes(UTF-8) = (%q, %v)", s, err)
+	}
+
+	// UTF-16LE BOM.
+	units := utf16.Encode([]rune("<i>hi 😀</i>\x00tail"))
+	le := []byte{0xff, 0xfe}
+	for _, u := range units {
+		le = binary.LittleEndian.AppendUint16(le, u)
+	}
+	s, err = DecodeClipboardHTMLBytes(le)
+	if err != nil || s != "<i>hi 😀</i>" {
+		t.Fatalf("DecodeClipboardHTMLBytes(UTF-16LE) = (%q, %v)", s, err)
+	}
+
+	// UTF-16BE BOM.
+	be := []byte{0xfe, 0xff}
+	for _, u := range units {
+		be = binary.BigEndian.AppendUint16(be, u)
+	}
+	s, err = DecodeClipboardHTMLBytes(be)
+	if err != nil || s != "<i>hi 😀</i>" {
+		t.Fatalf("DecodeClipboardHTMLBytes(UTF-16BE) = (%q, %v)", s, err)
+	}
+
+	raw := bytes.Repeat([]byte{'a'}, MaxDataPackageBytes+1)
+	if _, err := DecodeClipboardHTMLBytes(raw); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("DecodeClipboardHTMLBytes(>16MiB) = %v, want ErrDataTooLarge", err)
+	}
+	raw[0] = 0xff // Replacement expands this byte to three UTF-8 bytes.
+	if got, err := DecodeClipboardHTMLBytes(raw[:MaxDataPackageBytes-2]); err != nil || len(got) != MaxDataPackageBytes {
+		t.Errorf("HTML after replacement at cap: %d bytes, %v", len(got), err)
+	}
+	if _, err := DecodeClipboardHTMLBytes(raw[:MaxDataPackageBytes-1]); !errors.Is(err, ErrDataTooLarge) {
+		t.Errorf("HTML after replacement above cap: %v", err)
+	}
+}
+
+func TestFormatURIListAndGnomeCopiedFilesRoundTrip(t *testing.T) {
+	urls := []string{"https://example.com/a?q=1", "mailto:user@example.com"}
+	files := []string{"/tmp/hello world.txt", "/tmp/中文文档.md"}
+	uriList := FormatURIList(urls, files)
+	gotFiles, gotURLs, err := ParseURIList(uriList)
+	if err != nil {
+		t.Fatalf("ParseURIList error: %v", err)
+	}
+	if !reflect.DeepEqual(gotFiles, files) || !reflect.DeepEqual(gotURLs, urls) {
+		t.Fatalf("URIList roundtrip got files=%v urls=%v", gotFiles, gotURLs)
+	}
+
+	gnome := FormatGnomeCopiedFiles(files)
+	gotGnome, isMove, err := ParseGnomeCopiedFiles(gnome)
+	if err != nil || isMove || !reflect.DeepEqual(gotGnome, files) {
+		t.Fatalf("GnomeCopiedFiles roundtrip = (%v, move=%v, %v)", gotGnome, isMove, err)
+	}
+	if got := FormatFileURI(`C:\Users\demo\dir a\b.txt`); got != "file:///C:/Users/demo/dir%20a/b.txt" {
+		t.Fatalf("FormatFileURI Windows drive = %q", got)
+	}
+	if got := FormatFileURI(`\\fileserver\share\dir a\b.txt`); got != "file://fileserver/share/dir%20a/b.txt" {
+		t.Fatalf("FormatFileURI Windows UNC = %q", got)
+	}
+	if got := FormatFileURI("relative/path.txt"); got != "" {
+		t.Fatalf("FormatFileURI relative = %q, want empty", got)
+	}
+}

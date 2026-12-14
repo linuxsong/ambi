@@ -1,0 +1,41 @@
+//go:build windows
+
+package win32
+
+import "testing"
+
+func TestWindowDragThresholdUsesCurrentDPI(t *testing.T) {
+	metric := func(index int, dpi uint32) int32 {
+		switch dpi {
+		case 96:
+			if index == smCXDrag {
+				return 5
+			}
+			return 4
+		case 144:
+			if index == smCYDrag {
+				return 8
+			}
+			return 6
+		case 192:
+			return 10
+		}
+		return 0
+	}
+	a, b := &window{dpi: 96}, &window{dpi: 144}
+	if a.dragThreshold(metric) != 5 || b.dragThreshold(metric) != 8/float32(1.5) {
+		t.Fatal("windows did not use their own maximum drag metric")
+	}
+	a.dpi = 192
+	if a.dragThreshold(metric)*a.scale() != 10 || b.dragThreshold(metric)*b.scale() != 8 {
+		t.Fatal("monitor change did not preserve independent physical thresholds")
+	}
+	a.dpi = 0
+	if a.dragThreshold(metric) != 5 {
+		t.Fatal("missing DPI did not fall back to 96")
+	}
+	a.dpi = 120
+	if a.dragThreshold(metric) != 4 {
+		t.Fatal("missing metrics did not fall back to four logical pixels")
+	}
+}

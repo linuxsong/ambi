@@ -1,0 +1,1364 @@
+package paint
+
+import (
+	"cmp"
+	"image"
+	"math"
+	"slices"
+	"sync"
+
+	"github.com/linuxsong/ambi/internal/scene"
+)
+
+const (
+	// Fixed-point precision (2.30) for scanline coverage deltas keeps prefix-sum
+	// accumulation drift-free across wide raster regions and uniform across
+	// architectures (D1108).
+	unionFPShift = 30
+	unionFPOne   = int64(1) << unionFPShift
+	unionFPHalf  = unionFPOne >> 1
+
+	// Internal thresholds with boundary unit tests (AGENTS.md).
+	unionSortCutoff     = 24
+	unionGridThreshold  = 128
+	unionMaxGridTiles   = 16384
+	unionTileGridMinPts = 32
+	maxPooledGridEdges  = 65536
+	maxPooledGridLinks  = 262144
+)
+
+var unionGrids = sync.Pool{New: func() any { return new(unionGrid) }}
+
+func releaseUnionGrid(g *unionGrid) {
+	if g != nil && cap(g.edges) <= maxPooledGridEdges && cap(g.gridEdge) <= maxPooledGridLinks && cap(g.colEvs) <= maxPooledGridLinks {
+		unionGrids.Put(g)
+	}
+}
+
+type unionHybridEdge struct {
+	x0, y0, x1, y1, dxdy float64
+	dir                  int8
+	badSlope             bool
+}
+
+func (e *unionHybridEdge) xAt(y float64) float64 {
+	if y <= e.y0 {
+		return e.x0
+	}
+	if y >= e.y1 {
+		return e.x1
+	}
+	if e.badSlope {
+		return interpClamped(e.y0, e.x0, e.y1, e.x1, y)
+	}
+	return e.x0 + float64((y-e.y0)*e.dxdy)
+}
+
+func polyFinite(poly []Pt) bool {
+	for _, p := range poly {
+		if !finite(p.X) || !finite(p.Y) {
+			return false
+		}
+	}
+	return true
+}
+
+func clampInt(v float64, lo, hi int) int {
+	if !(v > float64(lo)) {
+		return lo
+	}
+	if v >= float64(hi) {
+		return hi
+	}
+	return int(v)
+}
+
+func interpClamped(p0, q0, p1, q1, p float64) float64 {
+	if q0 == q1 || (p0 <= p1 && !(p > p0)) || (p0 > p1 && !(p < p0)) {
+		return q0
+	}
+	if (p0 <= p1 && p >= p1) || (p0 > p1 && p <= p1) {
+		return q1
+	}
+	dp, halfP := p1-p0, false
+	if !finite(dp) {
+		dp, halfP = float64(0.5*p1)-float64(0.5*p0), true
+	}
+	dq, halfQ := q1-q0, false
+	if !finite(dq) {
+		dq, halfQ = float64(0.5*q1)-float64(0.5*q0), true
+	}
+	scaleRatio := func(dx float64) float64 {
+		if math.Abs(dq) <= math.Abs(dp) && math.Abs(dq) >= math.Abs(dx) {
+			return float64(float64(dq/dp) * dx)
+		}
+		return float64(float64(dx/dp) * dq)
+	}
+	addStep := func(base, dx float64) float64 {
+		if halfP == halfQ {
+			return base + scaleRatio(dx)
+		}
+		if halfP {
+			return base + scaleRatio(0.5*dx)
+		}
+		h := scaleRatio(dx)
+		return (base + h) + h
+	}
+	var v float64
+	if ((p0 < 0 && p1 > 0) || (p0 > 0 && p1 < 0)) && min(math.Abs(p0), math.Abs(p1))*1e-12 > max(1, math.Abs(p)) {
+		pNear, qNear := p0, q0
+		if math.Abs(p1) < math.Abs(p0) {
+			pNear, qNear = p1, q1
+		}
+		v = addStep(addStep(qNear, -pNear), p)
+	} else {
+		pa, qa := p0, q0
+		if math.Abs(p-p1) < math.Abs(p-p0) {
+			pa, qa = p1, q1
+		}
+		v = addStep(qa, p-pa)
+	}
+	if math.IsNaN(v) {
+		return q0
+	}
+	return max(min(q0, q1), min(max(q0, q1), v))
+}
+
+type unionActive struct {
+	idx         int32
+	hasInterior bool
+	dir         int8
+	xMin, xMax  float64
+	xTop, xBot  float64
+}
+
+type unionSlabEdge struct {
+	xTop, xBot float64
+	dir        int
+}
+
+type unionCrossing struct {
+	t     float64 // fraction of the slab height
+	delta int     // change in winding immediately to the left of this edge
+}
+
+type unionLeftEvent struct {
+	y     float64
+	delta int
+}
+
+// unionGrid partitions a region into TileSize×TileSize cells once so both
+// large Rasterize/Coverage fills and Tiles.rasterize scan only edges touching
+// each cell.
+type unionGrid struct {
+	iox, ioy, w, h int
+	cols, rows     int
+	edges          []unionHybridEdge
+	gridHeads      []int32
+	gridNext       []int32
+	gridEdge       []int32
+	colHeads       []int32
+	colNext        []int32
+	colEvs         []unionLeftEvent
+	tileBase       []int32
+}
+
+func (g *unionGrid) bytes() int {
+	return len(g.edges)*48 +
+		(len(g.gridHeads)+len(g.gridNext)+len(g.gridEdge)+len(g.colHeads)+len(g.colNext)+len(g.tileBase))*4 +
+		len(g.colEvs)*16
+}
+
+func (g *unionGrid) build(s *Shape, iox, ioy, w, h int) {
+	cols := (w + TileSize - 1) / TileSize
+	rows := (h + TileSize - 1) / TileSize
+	nTiles := cols * rows
+	g.iox, g.ioy, g.w, g.h = iox, ioy, w, h
+	g.cols, g.rows = cols, rows
+
+	if cap(g.gridHeads) < nTiles {
+		g.gridHeads = make([]int32, nTiles)
+	}
+	g.gridHeads = g.gridHeads[:nTiles]
+	gridHeads := g.gridHeads
+	for i := range gridHeads {
+		gridHeads[i] = -1
+	}
+	if cap(g.colHeads) < nTiles {
+		g.colHeads = make([]int32, nTiles)
+	}
+	g.colHeads = g.colHeads[:nTiles]
+	colHeads := g.colHeads
+	for i := range colHeads {
+		colHeads[i] = -1
+	}
+	if cap(g.tileBase) < nTiles {
+		g.tileBase = make([]int32, nTiles)
+	}
+	g.tileBase = g.tileBase[:nTiles]
+	tileBase := g.tileBase
+	clear(tileBase)
+
+	edges := g.edges[:0]
+	gridNext := g.gridNext[:0]
+	gridEdge := g.gridEdge[:0]
+	colEvs := g.colEvs[:0]
+	colNext := g.colNext[:0]
+
+	ox, oy := float64(iox), float64(ioy)
+	rMinY, rMaxY := oy, oy+float64(h)
+	rMaxX := ox + float64(w)
+
+	if s != nil {
+		for i := range s.Polygons() {
+			poly := s.Polygon(i)
+			if len(poly) < 3 || !polyFinite(poly) {
+				continue
+			}
+			prev := poly[len(poly)-1]
+			for _, cur := range poly {
+				a, b := prev, cur
+				origFromX := prev.X
+				prev = cur
+				// Orient upward edges cleanly before computing x-seam crossings so
+				// colEvs and cell-local edge clipping evaluate the exact same division.
+				dir := int8(1)
+				if a.Y > b.Y {
+					a, b, dir = b, a, -1
+				}
+				minX, maxX := a.X, b.X
+				if minX > maxX {
+					minX, maxX = maxX, minX
+				}
+				if maxX > ox && minX < rMaxX {
+					tc0 := clampInt(math.Ceil((minX-ox)/TileSize), 0, cols)
+					tc1 := clampInt(math.Floor((maxX-ox)/TileSize), -1, cols-1)
+					for tc := tc0; tc <= tc1; tc++ {
+						tx := float64(iox + tc*TileSize)
+						if (a.X <= tx) == (b.X <= tx) {
+							continue
+						}
+						delta := int32(1)
+						if origFromX <= tx {
+							delta = -1
+						}
+						yCross := interpClamped(a.X, a.Y, b.X, b.Y, tx)
+						if yCross <= rMinY {
+							for tr := range rows {
+								tileBase[tr*cols+tc] += delta
+							}
+						} else if yCross < rMaxY {
+							tr := clampInt(math.Floor((yCross-oy)/TileSize), 0, rows-1)
+							tidx := tr*cols + tc
+							evIdx := int32(len(colEvs))
+							colEvs = append(colEvs, unionLeftEvent{y: yCross, delta: int(delta)})
+							colNext = append(colNext, colHeads[tidx])
+							colHeads[tidx] = evIdx
+							for tr2 := tr + 1; tr2 < rows; tr2++ {
+								tileBase[tr2*cols+tc] += delta
+							}
+						}
+					}
+				}
+				if a.Y == b.Y || b.Y <= rMinY || a.Y >= rMaxY || minX >= rMaxX || maxX <= ox {
+					continue
+				}
+				dxdy := (b.X - a.X) / (b.Y - a.Y)
+				badSlope := !finite(dxdy) || !finite(b.Y-a.Y)
+				eIdx := int32(len(edges))
+				edges = append(edges, unionHybridEdge{x0: a.X, y0: a.Y, x1: b.X, y1: b.Y, dxdy: dxdy, dir: dir, badSlope: badSlope})
+
+				tr0 := clampInt(math.Floor((a.Y-oy)/TileSize), 0, rows-1)
+				tr1 := clampInt(math.Ceil((b.Y-oy)/TileSize)-1, 0, rows-1)
+				for tr := tr0; tr <= tr1; tr++ {
+					band0 := float64(ioy + tr*TileSize)
+					band1 := float64(ioy + min(h, (tr+1)*TileSize))
+					x0 := edges[eIdx].xAt(max(a.Y, band0))
+					x1 := edges[eIdx].xAt(min(b.Y, band1))
+					if x0 > x1 {
+						x0, x1 = x1, x0
+					}
+					if x1 <= ox || x0 >= rMaxX {
+						continue
+					}
+					tc0 := clampInt(math.Floor((x0-ox)/TileSize), 0, cols)
+					tc1 := clampInt(math.Ceil((x1-ox)/TileSize)-1, -1, cols-1)
+					if tc1 < tc0 && tc0 < cols && max(edges[eIdx].x0, edges[eIdx].x1) > ox+float64(tc0*TileSize) {
+						tc1 = tc0
+					}
+					for tc := tc0; tc <= tc1; tc++ {
+						tidx := tr*cols + tc
+						gIdx := int32(len(gridEdge))
+						gridEdge = append(gridEdge, eIdx)
+						gridNext = append(gridNext, gridHeads[tidx])
+						gridHeads[tidx] = gIdx
+					}
+				}
+			}
+		}
+	}
+	g.edges = edges
+	g.gridNext, g.gridEdge = gridNext, gridEdge
+	g.colEvs, g.colNext = colEvs, colNext
+}
+
+func sortUnionActive(a []unionActive) {
+	sorted := true
+	for i := 1; i < len(a); i++ {
+		if a[i-1].xMin > a[i].xMin {
+			sorted = false
+			break
+		}
+	}
+	if sorted {
+		return
+	}
+	if len(a) <= unionSortCutoff {
+		for i := 1; i < len(a); i++ {
+			v := a[i]
+			j := i - 1
+			for j >= 0 && a[j].xMin > v.xMin {
+				a[j+1] = a[j]
+				j--
+			}
+			a[j+1] = v
+		}
+		return
+	}
+	slices.SortFunc(a, func(x, y unionActive) int { return cmp.Compare(x.xMin, y.xMin) })
+}
+
+func sortUnionSlab(a []unionSlabEdge) {
+	if len(a) <= unionSortCutoff {
+		for i := 1; i < len(a); i++ {
+			v := a[i]
+			j := i - 1
+			for j >= 0 && (a[j].xTop > v.xTop || (a[j].xTop == v.xTop && a[j].xBot > v.xBot)) {
+				a[j+1] = a[j]
+				j--
+			}
+			a[j+1] = v
+		}
+		return
+	}
+	slices.SortFunc(a, func(a, b unionSlabEdge) int {
+		if a.xTop < b.xTop {
+			return -1
+		}
+		if a.xTop > b.xTop {
+			return 1
+		}
+		return cmp.Compare(a.xBot, b.xBot)
+	})
+}
+
+func sortUnionCross(a []unionCrossing) {
+	if len(a) <= unionSortCutoff {
+		for i := 1; i < len(a); i++ {
+			v := a[i]
+			j := i - 1
+			for j >= 0 && a[j].t > v.t {
+				a[j+1] = a[j]
+				j--
+			}
+			a[j+1] = v
+		}
+		return
+	}
+	slices.SortFunc(a, func(a, b unionCrossing) int { return cmp.Compare(a.t, b.t) })
+}
+
+func unionFPRound(v float64) int64 { return int64(math.Round(v)) }
+
+func addUnionAnalyticFP(rowDiff []int64, ox float64, w int, dy, x0, x1, dir float64) (int, int) {
+	signedDy := dir * dy
+	xLo, xHi := x0, x1
+	if xLo > xHi {
+		xLo, xHi = xHi, xLo
+	}
+	fw := ox + float64(w)
+	if xHi <= ox {
+		rowDiff[0] += unionFPRound(signedDy * float64(unionFPOne))
+		return 0, 1
+	}
+	if xLo >= fw {
+		return w + 1, -1
+	}
+	if xHi-xLo <= 1e-12 {
+		xm := float64(0.5 * (xLo + xHi))
+		if xm <= ox {
+			rowDiff[0] += unionFPRound(signedDy * float64(unionFPOne))
+			return 0, 1
+		}
+		if xm < fw {
+			c := int(xm - ox)
+			tot := unionFPRound(signedDy * float64(unionFPOne))
+			area := unionFPRound(signedDy * (ox + float64(c+1) - xm) * float64(unionFPOne))
+			rowDiff[c] += area
+			rowDiff[c+1] += tot - area
+			return c, min(w, c+1)
+		}
+		return w + 1, -1
+	}
+	if xLo >= ox && xHi <= fw {
+		c := int(xLo - ox)
+		if xHi <= ox+float64(c+1) {
+			tot := unionFPRound(signedDy * float64(unionFPOne))
+			mid := float64(0.5 * (xLo + xHi))
+			area := unionFPRound(signedDy * (ox + float64(c+1) - mid) * float64(unionFPOne))
+			rowDiff[c] += area
+			rowDiff[c+1] += tot - area
+			return c, min(w, c+1)
+		}
+	}
+	signedDydx := signedDy / (xHi - xLo)
+	cMin, cMax := w+1, -1
+	cx0 := xLo
+	if cx0 < ox {
+		rowDiff[0] += unionFPRound(signedDydx * (ox - cx0) * float64(unionFPOne))
+		cx0 = ox
+		cMin, cMax = 0, 1
+	}
+	cx1 := min(xHi, fw)
+	for c := int(cx0 - ox); ox+float64(c) < cx1 && c < w; c++ {
+		fx0 := ox + float64(c)
+		px0 := max(cx0, fx0)
+		px1 := min(cx1, fx0+1)
+		subDy := signedDydx * (px1 - px0)
+		tot := unionFPRound(subDy * float64(unionFPOne))
+		mid := float64(0.5 * (px0 + px1))
+		area := unionFPRound(subDy * (fx0 + 1 - mid) * float64(unionFPOne))
+		rowDiff[c] += area
+		rowDiff[c+1] += tot - area
+		if c < cMin {
+			cMin = c
+		}
+		if c1 := min(w, c+1); c1 > cMax {
+			cMax = c1
+		}
+	}
+	return cMin, cMax
+}
+
+// coverageNonZero dispatches to either direct single-region rasterization or
+// the 64×64 spatial grid according to unionGridThreshold.
+func (sc *scratch) coverageNonZero(s *Shape, boxes []box, iox, ioy, w, h int) *image.Alpha {
+	mask := &sc.mask
+	n := w * h
+	if cap(mask.Pix) < n {
+		mask.Pix = make([]byte, n)
+	}
+	mask.Pix, mask.Stride, mask.Rect = mask.Pix[:n], w, image.Rect(0, 0, w, h)
+	if w > unionGridThreshold || h > unionGridThreshold {
+		sc.fillUnionGrid(s, image.Rect(iox, ioy, iox+w, ioy+h), mask, nil, scene.Color{})
+	} else {
+		sc.fillUnionSingle(s, boxes, iox, ioy, w, h, mask.Pix, mask.Stride)
+	}
+	return mask
+}
+
+// rasterizeSolidUnion writes a non-clipped solid-color non-zero shape directly
+// to dst, skipping intermediate mask allocation for large regions.
+func (sc *scratch) rasterizeSolidUnion(s *Shape, r image.Rectangle, dst *image.RGBA, col scene.Color) bool {
+	w, h := r.Dx(), r.Dy()
+	if w <= unionGridThreshold && h <= unionGridThreshold {
+		return false
+	}
+	sc.fillUnionGrid(s, r, nil, dst, col)
+	return true
+}
+
+func (sc *scratch) fillUnionSingle(s *Shape, boxes []box, iox, ioy, w, h int, dstPix []byte, dstStride int) {
+	ox, oy := float64(iox), float64(ioy)
+	if cap(sc.uRowDiff) < w+2 {
+		sc.uRowDiff = make([]int64, w+2)
+	}
+	clear(sc.uRowDiff[:w+2])
+
+	if cap(sc.uBuckets) < h {
+		sc.uBuckets = make([]int32, h)
+	}
+	buckets := sc.uBuckets[:h]
+	for i := range buckets {
+		buckets[i] = -1
+	}
+	if cap(sc.uLeftBuckets) < h {
+		sc.uLeftBuckets = make([]int32, h)
+	}
+	leftBuckets := sc.uLeftBuckets[:h]
+	for i := range leftBuckets {
+		leftBuckets[i] = -1
+	}
+
+	edges := sc.uEdges[:0]
+	next := sc.uNext[:0]
+	leftEvents := sc.uLeftEvents[:0]
+	leftNext := sc.uLeftNext[:0]
+
+	rMinY, rMaxY := oy, oy+float64(h)
+	rMaxX := ox + float64(w)
+	leftWind := 0
+
+	if s != nil {
+		for i := range s.Polygons() {
+			if boxes != nil {
+				if b := boxes[i]; b.x0 > rMaxX+1 || b.y1 < rMinY-1 || b.y0 > rMaxY+1 {
+					continue
+				}
+			}
+			poly := s.Polygon(i)
+			if len(poly) < 3 || !polyFinite(poly) {
+				continue
+			}
+			prev := poly[len(poly)-1]
+			for _, cur := range poly {
+				a, b := prev, cur
+				origFromX := prev.X
+				prev = cur
+				dir := int8(1)
+				if a.Y > b.Y {
+					a, b, dir = b, a, -1
+				}
+				if b.Y <= rMinY {
+					if (a.X <= ox) != (b.X <= ox) {
+						if origFromX <= ox {
+							leftWind--
+						} else {
+							leftWind++
+						}
+					}
+					continue
+				}
+				if a.Y >= rMaxY {
+					continue
+				}
+				hasCrossX := (a.X <= ox) != (b.X <= ox)
+				var yCross float64
+				if hasCrossX {
+					delta := 1
+					if origFromX <= ox {
+						delta = -1
+					}
+					yCross = interpClamped(a.X, a.Y, b.X, b.Y, ox)
+					if yCross <= rMinY {
+						leftWind += delta
+					} else if yCross < rMaxY {
+						row := clampInt(math.Floor(yCross-oy), 0, h-1)
+						idx := int32(len(leftEvents))
+						leftEvents = append(leftEvents, unionLeftEvent{y: yCross, delta: delta})
+						leftNext = append(leftNext, leftBuckets[row])
+						leftBuckets[row] = idx
+					}
+				}
+				if a.Y == b.Y || max(a.X, b.X) <= ox || min(a.X, b.X) >= rMaxX {
+					continue
+				}
+				dxdy := (b.X - a.X) / (b.Y - a.Y)
+				badSlope := !finite(dxdy) || !finite(b.Y-a.Y)
+				if a.X < ox || b.X < ox {
+					if a.X < ox {
+						a = Pt{ox, yCross}
+					} else {
+						b = Pt{ox, yCross}
+					}
+					if !(a.Y < b.Y) {
+						continue
+					}
+				}
+				idx := int32(len(edges))
+				edges = append(edges, unionHybridEdge{x0: a.X, y0: a.Y, x1: b.X, y1: b.Y, dxdy: dxdy, dir: dir, badSlope: badSlope})
+				row0 := clampInt(math.Floor(a.Y-oy), 0, h-1)
+				next = append(next, buckets[row0])
+				buckets[row0] = idx
+			}
+		}
+	}
+	sc.uEdges, sc.uNext = edges, next
+	sc.uLeftEvents, sc.uLeftNext = leftEvents, leftNext
+
+	if len(edges) == 0 && len(leftEvents) == 0 {
+		for y := range h {
+			row := dstPix[y*dstStride : y*dstStride+w]
+			if leftWind != 0 {
+				for x := range row {
+					row[x] = 255
+				}
+			} else {
+				clear(row)
+			}
+		}
+		return
+	}
+	sc.rasterUnionRows(edges, next, buckets, leftEvents, leftNext, leftBuckets, leftWind, iox, ioy, w, h, dstPix, dstStride)
+}
+
+func (sc *scratch) fillUnionGrid(s *Shape, r image.Rectangle, mask *image.Alpha, solidDst *image.RGBA, col scene.Color) {
+	var pr, pg, pb, pa uint32
+	if solidDst != nil {
+		a := max(0, min(1, col.A))
+		pr, pg, pb, pa = to8(col.R*a), to8(col.G*a), to8(col.B*a), to8(a)
+		if pa == 0 {
+			return
+		}
+	}
+	w, h := r.Dx(), r.Dy()
+	sc.uGrid.build(s, r.Min.X, r.Min.Y, w, h)
+	if cap(sc.uRowDiff) < TileSize+2 {
+		sc.uRowDiff = make([]int64, TileSize+2)
+	}
+	clear(sc.uRowDiff[:TileSize+2])
+
+	var tileBuf [TileSize * TileSize]byte
+	for tr := range sc.uGrid.rows {
+		th := min(TileSize, h-tr*TileSize)
+		for tc := range sc.uGrid.cols {
+			tw := min(TileSize, w-tc*TileSize)
+			tidx := tr*sc.uGrid.cols + tc
+			baseWind := int(sc.uGrid.tileBase[tidx])
+			gh, ch := sc.uGrid.gridHeads[tidx], sc.uGrid.colHeads[tidx]
+			cellX0, cellY0 := tc*TileSize, tr*TileSize
+			if gh == -1 && ch == -1 {
+				if solidDst != nil {
+					if baseWind != 0 {
+						fillSolidTile(solidDst, cellX0, cellY0, tw, th, pr, pg, pb, pa)
+					}
+				} else {
+					fillConstMaskTile(mask.Pix, mask.Stride, cellX0, cellY0, tw, th, baseWind != 0)
+				}
+				continue
+			}
+			if solidDst != nil {
+				sc.rasterUnionGridCell(&sc.uGrid, tc, tr, tw, th, tileBuf[:], tw)
+				shadeSolidTile(solidDst, cellX0, cellY0, tw, th, tileBuf[:], tw, pr, pg, pb, pa)
+			} else {
+				sc.rasterUnionGridCell(&sc.uGrid, tc, tr, tw, th, mask.Pix[cellY0*mask.Stride+cellX0:], mask.Stride)
+			}
+		}
+	}
+}
+
+func fillConstMaskTile(pix []byte, stride, x0, y0, tw, th int, inside bool) {
+	off := y0*stride + x0
+	if !inside {
+		for y := range th {
+			clear(pix[off+y*stride : off+y*stride+tw])
+		}
+		return
+	}
+	for y := range th {
+		row := pix[off+y*stride : off+y*stride+tw]
+		for x := range row {
+			row[x] = 255
+		}
+	}
+}
+
+func fillSolidTile(dst *image.RGBA, x0, y0, tw, th int, pr, pg, pb, pa uint32) {
+	dp := dst.Pix
+	r, g, b, a := uint8(pr), uint8(pg), uint8(pb), uint8(pa)
+	for y := range th {
+		rowOff := (y0+y)*dst.Stride + x0*4
+		for x := range tw {
+			j := rowOff + x*4
+			dp[j], dp[j+1], dp[j+2], dp[j+3] = r, g, b, a
+		}
+	}
+}
+
+func shadeSolidTile(dst *image.RGBA, x0, y0, tw, th int, buf []byte, bufStride int, pr, pg, pb, pa uint32) {
+	dp := dst.Pix
+	r, g, b, a := uint8(pr), uint8(pg), uint8(pb), uint8(pa)
+	for y := range th {
+		mp := buf[y*bufStride : y*bufStride+tw]
+		rowOff := (y0+y)*dst.Stride + x0*4
+		for x := range tw {
+			switch m := mp[x]; m {
+			case 0:
+			case 255:
+				j := rowOff + x*4
+				dp[j], dp[j+1], dp[j+2], dp[j+3] = r, g, b, a
+			default:
+				j, mv := rowOff+x*4, uint32(m)
+				dp[j] = uint8((pr*mv + 127) / 255)
+				dp[j+1] = uint8((pg*mv + 127) / 255)
+				dp[j+2] = uint8((pb*mv + 127) / 255)
+				dp[j+3] = uint8((pa*mv + 127) / 255)
+			}
+		}
+	}
+}
+
+func (sc *scratch) rasterUnionGridCell(g *unionGrid, tc, tr, tw, th int, dstPix []byte, dstStride int) {
+	tidx := tr*g.cols + tc
+	baseWind := int(g.tileBase[tidx])
+	gh, ch := g.gridHeads[tidx], g.colHeads[tidx]
+	if gh == -1 && ch == -1 {
+		fillConstMaskTile(dstPix, dstStride, 0, 0, tw, th, baseWind != 0)
+		return
+	}
+	if cap(sc.uRowDiff) < tw+2 {
+		sc.uRowDiff = make([]int64, tw+2)
+	}
+	clear(sc.uRowDiff[:tw+2])
+
+	var localBuckets [TileSize]int32
+	var localLeftBuckets [TileSize]int32
+	for k := range th {
+		localBuckets[k] = -1
+		localLeftBuckets[k] = -1
+	}
+	localEdges := sc.uLocalEdges[:0]
+	localNext := sc.uLocalNext[:0]
+	localEvs := sc.uLocalEvs[:0]
+	localEvNext := sc.uLocalEvNext[:0]
+
+	tx, ty := g.iox+tc*TileSize, g.ioy+tr*TileSize
+	txf, tyf, tyMaxf := float64(tx), float64(ty), float64(ty+th)
+
+	for c := ch; c != -1; c = g.colNext[c] {
+		ev := g.colEvs[c]
+		row := clampInt(math.Floor(ev.y-tyf), 0, th-1)
+		idx := int32(len(localEvs))
+		localEvs = append(localEvs, ev)
+		localEvNext = append(localEvNext, localLeftBuckets[row])
+		localLeftBuckets[row] = idx
+	}
+	for gp := gh; gp != -1; gp = g.gridNext[gp] {
+		e := g.edges[g.gridEdge[gp]]
+		if e.y1 <= tyf || e.y0 >= tyMaxf || max(e.x0, e.x1) <= txf || min(e.x0, e.x1) >= txf+float64(tw) {
+			continue
+		}
+		if (e.x0 < txf && e.x1 > txf) || (e.x1 < txf && e.x0 > txf) {
+			yc := interpClamped(e.x0, e.y0, e.x1, e.y1, txf)
+			if e.x0 < txf {
+				e.x0, e.y0 = txf, yc
+			} else {
+				e.x1, e.y1 = txf, yc
+			}
+			if !(e.y0 < e.y1) || e.y1 <= tyf || e.y0 >= tyMaxf {
+				continue
+			}
+		}
+		idx := int32(len(localEdges))
+		localEdges = append(localEdges, e)
+		row0 := clampInt(math.Floor(e.y0-tyf), 0, th-1)
+		localNext = append(localNext, localBuckets[row0])
+		localBuckets[row0] = idx
+	}
+
+	sc.rasterUnionRows(localEdges, localNext, localBuckets[:th], localEvs, localEvNext, localLeftBuckets[:th], baseWind, tx, ty, tw, th, dstPix, dstStride)
+	sc.uLocalEdges = localEdges
+	sc.uLocalNext = localNext
+	sc.uLocalEvs = localEvs
+	sc.uLocalEvNext = localEvNext
+}
+
+func (sc *scratch) rasterUnionRows(
+	edges []unionHybridEdge, next []int32, buckets []int32,
+	leftEvents []unionLeftEvent, leftNext []int32, leftBuckets []int32,
+	leftWind, iox, ioy, w, h int,
+	dstPix []byte, dstStride int,
+) {
+	ox := float64(iox)
+	rMaxX := ox + float64(w)
+	rowDiff := sc.uRowDiff[:w+2]
+	active := sc.uActive[:0]
+	rowEvents := sc.uRowEvents[:0]
+
+	for y := range h {
+		fy := float64(ioy + y)
+		fy1 := fy + 1
+
+		keep := 0
+		for i := range active {
+			act := active[i]
+			e := &edges[act.idx]
+			if e.y1 <= fy {
+				continue
+			}
+			xt := act.xBot
+			var xb float64
+			hi := false
+			if e.y1 < fy1 {
+				xb = e.x1
+				hi = true
+			} else if e.badSlope {
+				xb = interpClamped(e.y0, e.x0, e.y1, e.x1, fy1)
+			} else {
+				xb = e.x0 + float64((fy1-e.y0)*e.dxdy)
+			}
+			xMin, xMax := xt, xb
+			if xMin > xMax {
+				xMin, xMax = xMax, xMin
+			}
+			act.xMin, act.xMax = xMin, xMax
+			act.xTop, act.xBot = xt, xb
+			act.hasInterior = hi
+			active[keep] = act
+			keep++
+		}
+		active = active[:keep]
+
+		for idx := buckets[y]; idx != -1; idx = next[idx] {
+			e := &edges[idx]
+			if e.y1 <= fy {
+				continue
+			}
+			var xt, xb float64
+			hi := false
+			if e.y0 > fy {
+				xt = e.x0
+				hi = true
+			} else {
+				xt = e.xAt(fy)
+			}
+			if e.y1 < fy1 {
+				xb = e.x1
+				hi = true
+			} else {
+				xb = e.xAt(fy1)
+			}
+			xMin, xMax := xt, xb
+			if xMin > xMax {
+				xMin, xMax = xMax, xMin
+			}
+			active = append(active, unionActive{
+				idx: idx, hasInterior: hi, dir: e.dir,
+				xMin: xMin, xMax: xMax, xTop: xt, xBot: xb,
+			})
+		}
+
+		rowEvents = rowEvents[:0]
+		for idx := leftBuckets[y]; idx != -1; idx = leftNext[idx] {
+			rowEvents = append(rowEvents, leftEvents[idx])
+		}
+
+		dst := dstPix[y*dstStride : y*dstStride+w]
+		if len(active) == 0 && len(rowEvents) == 0 {
+			if leftWind != 0 {
+				for x := range dst {
+					dst[x] = 255
+				}
+			} else {
+				clear(dst)
+			}
+			continue
+		}
+
+		leftEndWind := leftWind
+		for _, ev := range rowEvents {
+			leftEndWind += ev.delta
+		}
+
+		if len(active) == 0 {
+			sc.rasterUnionLeftOnlyRow(rowEvents, leftWind, fy, fy1, dst)
+			leftWind = leftEndWind
+			continue
+		}
+
+		sortUnionActive(active)
+		minDirty, maxDirty := w+1, -1
+		windIn := leftWind
+		leftHasInterior := len(rowEvents) > 0
+		if windIn != 0 && !leftHasInterior {
+			rowDiff[0] += unionFPOne
+			minDirty = 0
+			maxDirty = max(maxDirty, 0)
+		}
+
+		b0 := 0
+		prefixMaxX := active[0].xMax
+		bandHasInterior := active[0].hasInterior
+		for i := range active {
+			if active[i].xMax > prefixMaxX {
+				prefixMaxX = active[i].xMax
+			}
+			if active[i].hasInterior {
+				bandHasInterior = true
+			}
+			if i+1 < len(active) && prefixMaxX >= active[i+1].xMin-1e-12 {
+				continue
+			}
+			includeLeft := b0 == 0 && leftHasInterior
+			band := active[b0 : i+1]
+
+			if !bandHasInterior && !includeLeft {
+				windIn, minDirty, maxDirty = sc.rasterCleanUnionBand(band, rowDiff, ox, rMaxX, w, windIn, minDirty, maxDirty)
+			} else if !includeLeft {
+				var handled bool
+				handled, windIn, minDirty, maxDirty = sc.tryFastInteriorUnionBand(band, edges, rowDiff, ox, w, fy, fy1, windIn, minDirty, maxDirty)
+				if !handled {
+					nextW, closedOut, mnD, mxD := sc.rasterUnionBandSubSlabs(band, edges, rowEvents, includeLeft, i+1 < len(active), rowDiff, ox, rMaxX, w, fy, fy1, windIn, minDirty, maxDirty)
+					minDirty, maxDirty = mnD, mxD
+					if !closedOut && i+1 < len(active) {
+						continue
+					}
+					windIn = nextW
+				}
+			} else {
+				nextW, closedOut, mnD, mxD := sc.rasterUnionBandSubSlabs(band, edges, rowEvents, includeLeft, i+1 < len(active), rowDiff, ox, rMaxX, w, fy, fy1, windIn, minDirty, maxDirty)
+				minDirty, maxDirty = mnD, mxD
+				if !closedOut && i+1 < len(active) {
+					continue
+				}
+				windIn = nextW
+			}
+
+			b0 = i + 1
+			if b0 < len(active) {
+				prefixMaxX = active[b0].xMax
+				bandHasInterior = active[b0].hasInterior
+			}
+		}
+
+		leftWind = leftEndWind
+		flushUnionRow(dst, rowDiff, w, minDirty, maxDirty)
+	}
+
+	sc.uActive = active
+	sc.uRowEvents = rowEvents
+}
+
+func (sc *scratch) rasterUnionLeftOnlyRow(rowEvents []unionLeftEvent, leftWind int, fy, fy1 float64, dst []byte) {
+	ys := append(sc.uYs[:0], fy, fy1)
+	for _, ev := range rowEvents {
+		if ev.y > fy && ev.y < fy1 {
+			ys = append(ys, ev.y)
+		}
+	}
+	sortFloat64s(ys)
+	m := 0
+	for _, v := range ys {
+		if m == 0 || v != ys[m-1] {
+			ys[m] = v
+			m++
+		}
+	}
+	ys = ys[:m]
+	cov := 0.0
+	for k := 0; k+1 < len(ys); k++ {
+		sa, sb := ys[k], ys[k+1]
+		lw := leftWind
+		for _, ev := range rowEvents {
+			if ev.y <= sa {
+				lw += ev.delta
+			}
+		}
+		if lw != 0 {
+			cov += sb - sa
+		}
+	}
+	sc.uYs = ys
+	v := uint8(0)
+	if cov >= 1 {
+		v = 255
+	} else if cov > 0 {
+		v = uint8(float64(cov*255) + 0.5)
+	}
+	for x := range dst {
+		dst[x] = v
+	}
+}
+
+func (sc *scratch) rasterCleanUnionBand(
+	band []unionActive, rowDiff []int64,
+	ox, rMaxX float64, w, windIn, minDirty, maxDirty int,
+) (int, int, int) {
+	nb := len(band)
+	if nb == 2 && windIn == 0 &&
+		band[0].xTop <= band[1].xTop && band[0].xBot <= band[1].xBot+1e-12 &&
+		band[0].dir+band[1].dir == 0 {
+		e0, e1 := band[0], band[1]
+		if c0, c1 := addUnionAnalyticFP(rowDiff, ox, w, 1.0, e0.xTop, e0.xBot, 1.0); c0 < minDirty || c1 > maxDirty {
+			minDirty = min(minDirty, c0)
+			maxDirty = max(maxDirty, c1)
+		}
+		if c0, c1 := addUnionAnalyticFP(rowDiff, ox, w, 1.0, e1.xTop, e1.xBot, -1.0); c0 < minDirty || c1 > maxDirty {
+			minDirty = min(minDirty, c0)
+			maxDirty = max(maxDirty, c1)
+		}
+		return windIn, minDirty, maxDirty
+	}
+
+	slab := sc.uSlab[:0]
+	for j := range band {
+		act := &band[j]
+		if act.xMin >= rMaxX {
+			continue
+		}
+		slab = append(slab, unionSlabEdge{xTop: act.xTop, xBot: act.xBot, dir: int(act.dir)})
+	}
+	sc.uSlab = slab
+	return sc.rasterUnionSlab(slab, rowDiff, ox, w, 1, windIn, minDirty, maxDirty)
+}
+
+func (sc *scratch) rasterUnionSlab(slab []unionSlabEdge, rowDiff []int64, ox float64, w int, height float64, wind, minDirty, maxDirty int) (int, int, int) {
+	wind = sc.integrateSlab(slab, wind, FillNonZero, func(x0, x1, weight float64) {
+		c0, c1 := addUnionAnalyticFP(rowDiff, ox, w, height, x0, x1, weight)
+		minDirty = min(minDirty, c0)
+		maxDirty = max(maxDirty, c1)
+	})
+	return wind, minDirty, maxDirty
+}
+
+// integrateSlab emits the signed height of each boundary segment as a
+// fraction of the slab. Only edges that exchange order can affect each
+// other's winding. A distant crossing must not change how we integrate
+// the rest of the row, even when their horizontal extents overlap.
+func (sc *scratch) integrateSlab(slab []unionSlabEdge, wind int, rule FillRule, emit func(x0, x1, weight float64)) int {
+	sortUnionSlab(slab)
+	for i := 1; i < len(slab); i++ {
+		if slab[i-1].xBot > slab[i].xBot {
+			return sc.integrateCrossings(slab, wind, rule, emit)
+		}
+	}
+	for _, e := range slab {
+		if d := boundaryStep(rule, wind, e.dir); d != 0 {
+			emit(e.xTop, e.xBot, float64(d))
+		}
+		wind += e.dir
+	}
+	return wind
+}
+
+func boundaryStep(rule FillRule, wind, dir int) int {
+	if rule == FillEvenOdd {
+		return 1 - 2*(wind&1)
+	}
+	return nonzeroStep(wind, wind+dir)
+}
+
+func (sc *scratch) integrateCrossings(slab []unionSlabEdge, wind int, rule FillRule, emit func(x0, x1, weight float64)) int {
+	// Split the top-sorted edges wherever the bottom order also separates
+	// them. Reuse space for just one edge's crossings at a time.
+	n := len(slab)
+	if cap(sc.uMinBot) < n {
+		sc.uMinBot = make([]float64, n)
+	}
+	minBot := sc.uMinBot[:n]
+	minBot[n-1] = slab[n-1].xBot
+	for j := n - 2; j >= 0; j-- {
+		minBot[j] = min(slab[j].xBot, minBot[j+1])
+	}
+	events := sc.uCrossings[:0]
+	for start := 0; start < n; {
+		end := start + 1
+		maxBot := slab[start].xBot
+		for end < n && maxBot > minBot[end] {
+			maxBot = max(maxBot, slab[end].xBot)
+			end++
+		}
+		band := slab[start:end]
+		for i, e := range band {
+			events = events[:0]
+			for j, other := range band {
+				if j < i && other.xBot > e.xBot || j > i && other.xBot < e.xBot {
+					a, b := e.xTop-other.xTop, e.xBot-other.xBot
+					t := interpClamped(a, 0, b, 1, 0)
+					delta := other.dir
+					if j < i {
+						delta = -delta
+					}
+					events = append(events, unionCrossing{t, delta})
+				}
+			}
+			sortUnionCross(events)
+			left, t0, x0 := wind, 0.0, e.xTop
+			for _, ev := range events {
+				x := interpClamped(0, e.xTop, 1, e.xBot, ev.t)
+				if d := boundaryStep(rule, left, e.dir); d != 0 && ev.t > t0 {
+					emit(x0, x, float64(d)*(ev.t-t0))
+				}
+				left += ev.delta
+				t0, x0 = ev.t, x
+			}
+			if d := boundaryStep(rule, left, e.dir); d != 0 && t0 < 1 {
+				emit(x0, e.xBot, float64(d)*(1-t0))
+			}
+			wind += e.dir
+		}
+		start = end
+	}
+	sc.uCrossings = events
+	return wind
+}
+
+func (sc *scratch) tryFastInteriorUnionBand(
+	band []unionActive, edges []unionHybridEdge, rowDiff []int64,
+	ox float64, w int, fy, fy1 float64, windIn, minDirty, maxDirty int,
+) (bool, int, int, int) {
+	nPos, nNeg := 0, 0
+	var posMinY, posMaxY, negMinY, negMaxY float64
+	posXMin := math.MaxFloat64
+	posXMax := -math.MaxFloat64
+	negXMin := math.MaxFloat64
+	negXMax := -math.MaxFloat64
+	for j := range band {
+		act := &band[j]
+		e := &edges[act.idx]
+		sa, sb := max(fy, e.y0), min(fy1, e.y1)
+		if !(sa < sb) {
+			return false, windIn, minDirty, maxDirty
+		}
+		if e.dir > 0 {
+			if act.xMin < posXMin {
+				posXMin = act.xMin
+			}
+			if act.xMax > posXMax {
+				posXMax = act.xMax
+			}
+			if nPos == 0 {
+				posMinY, posMaxY = sa, sb
+			} else if sa == posMaxY {
+				posMaxY = sb
+			} else if sb == posMinY {
+				posMinY = sa
+			} else {
+				return false, windIn, minDirty, maxDirty
+			}
+			nPos++
+		} else {
+			if act.xMin < negXMin {
+				negXMin = act.xMin
+			}
+			if act.xMax > negXMax {
+				negXMax = act.xMax
+			}
+			if nNeg == 0 {
+				negMinY, negMaxY = sa, sb
+			} else if sa == negMaxY {
+				negMaxY = sb
+			} else if sb == negMinY {
+				negMinY = sa
+			} else {
+				return false, windIn, minDirty, maxDirty
+			}
+			nNeg++
+		}
+	}
+
+	if nNeg == 0 && posMinY == fy && posMaxY == fy1 {
+		nextW := windIn + 1
+		if d := nonzeroStep(windIn, nextW); d != 0 {
+			fd := float64(d)
+			for j := range band {
+				act := &band[j]
+				e := &edges[act.idx]
+				sa, sb := max(fy, e.y0), min(fy1, e.y1)
+				c0, c1 := addUnionAnalyticFP(rowDiff, ox, w, sb-sa, act.xTop, act.xBot, fd)
+				minDirty = min(minDirty, c0)
+				maxDirty = max(maxDirty, c1)
+			}
+		}
+		return true, nextW, minDirty, maxDirty
+	}
+	if nPos == 0 && negMinY == fy && negMaxY == fy1 {
+		nextW := windIn - 1
+		if d := nonzeroStep(windIn, nextW); d != 0 {
+			fd := float64(d)
+			for j := range band {
+				act := &band[j]
+				e := &edges[act.idx]
+				sa, sb := max(fy, e.y0), min(fy1, e.y1)
+				c0, c1 := addUnionAnalyticFP(rowDiff, ox, w, sb-sa, act.xTop, act.xBot, fd)
+				minDirty = min(minDirty, c0)
+				maxDirty = max(maxDirty, c1)
+			}
+		}
+		return true, nextW, minDirty, maxDirty
+	}
+	if windIn == 0 && nPos > 0 && nNeg > 0 && posMinY == negMinY && posMaxY == negMaxY {
+		sign := 0.0
+		if posXMax <= negXMin {
+			sign = 1.0
+		} else if negXMax <= posXMin {
+			sign = -1.0
+		} else if nPos == 1 && nNeg == 1 {
+			var pAct, nAct unionActive
+			for j := range band {
+				if band[j].dir > 0 {
+					pAct = band[j]
+				} else {
+					nAct = band[j]
+				}
+			}
+			if pAct.xTop <= nAct.xTop && pAct.xBot <= nAct.xBot {
+				sign = 1.0
+			} else if nAct.xTop <= pAct.xTop && nAct.xBot <= pAct.xBot {
+				sign = -1.0
+			}
+		}
+		if sign != 0 {
+			for j := range band {
+				act := &band[j]
+				e := &edges[act.idx]
+				sa, sb := max(fy, e.y0), min(fy1, e.y1)
+				c0, c1 := addUnionAnalyticFP(rowDiff, ox, w, sb-sa, act.xTop, act.xBot, sign*float64(e.dir))
+				minDirty = min(minDirty, c0)
+				maxDirty = max(maxDirty, c1)
+			}
+			return true, 0, minDirty, maxDirty
+		}
+	}
+	return false, windIn, minDirty, maxDirty
+}
+
+func nonzeroStep(was, now int) int {
+	wNZ, nNZ := 0, 0
+	if was != 0 {
+		wNZ = 1
+	}
+	if now != 0 {
+		nNZ = 1
+	}
+	return nNZ - wNZ
+}
+
+func (sc *scratch) rasterUnionBandSubSlabs(
+	band []unionActive, edges []unionHybridEdge, rowEvents []unionLeftEvent,
+	includeLeft, checkClosed bool, rowDiff []int64,
+	ox, rMaxX float64, w int, fy, fy1 float64, windIn, minDirty, maxDirty int,
+) (int, bool, int, int) {
+	ys := append(sc.uYs[:0], fy, fy1)
+	if includeLeft {
+		for _, ev := range rowEvents {
+			if ev.y > fy && ev.y < fy1 {
+				ys = append(ys, ev.y)
+			}
+		}
+	}
+	for j := range band {
+		act := &band[j]
+		if act.hasInterior {
+			e := &edges[act.idx]
+			if e.y0 > fy && e.y0 < fy1 {
+				ys = append(ys, e.y0)
+			}
+			if e.y1 > fy && e.y1 < fy1 {
+				ys = append(ys, e.y1)
+			}
+		}
+	}
+	sortFloat64s(ys)
+	m := 0
+	for _, v := range ys {
+		if m == 0 || v != ys[m-1] {
+			ys[m] = v
+			m++
+		}
+	}
+	ys = ys[:m]
+
+	nextWind := 0
+	if checkClosed {
+		firstOut := 0
+		allSame := true
+		for k := 0; k+1 < len(ys); k++ {
+			sa, sb := ys[k], ys[k+1]
+			d := windIn
+			if includeLeft {
+				for _, ev := range rowEvents {
+					if ev.y <= sa {
+						d += ev.delta
+					}
+				}
+			}
+			for j := range band {
+				e := &edges[band[j].idx]
+				if e.y0 <= sa && e.y1 >= sb {
+					d += int(e.dir)
+				}
+			}
+			if k == 0 {
+				firstOut = d
+			} else if d != firstOut {
+				allSame = false
+				break
+			}
+		}
+		if !allSame {
+			sc.uYs = ys
+			return 0, false, minDirty, maxDirty
+		}
+		nextWind = firstOut
+	}
+
+	slab := sc.uSlab[:0]
+
+	for k := 0; k+1 < len(ys); k++ {
+		sa, sb := ys[k], ys[k+1]
+		hs := sb - sa
+		if hs <= 0 {
+			continue
+		}
+		slabIn := windIn
+		if includeLeft {
+			for _, ev := range rowEvents {
+				if ev.y <= sa {
+					slabIn += ev.delta
+				}
+			}
+			if slabIn != 0 {
+				rowDiff[0] += unionFPRound(hs * float64(unionFPOne))
+				minDirty = 0
+				maxDirty = max(maxDirty, 0)
+			}
+		}
+		slab = slab[:0]
+		for j := range band {
+			e := &edges[band[j].idx]
+			if e.y0 <= sa && e.y1 >= sb {
+				xt, xb := e.xAt(sa), e.xAt(sb)
+				if xt >= rMaxX && xb >= rMaxX {
+					continue
+				}
+				slab = append(slab, unionSlabEdge{xTop: xt, xBot: xb, dir: int(e.dir)})
+			}
+		}
+		_, minDirty, maxDirty = sc.rasterUnionSlab(slab, rowDiff, ox, w, hs, slabIn, minDirty, maxDirty)
+	}
+
+	sc.uYs = ys
+	sc.uSlab = slab
+	return nextWind, true, minDirty, maxDirty
+}
+
+func flushUnionRow(dst []byte, rowDiff []int64, w, minDirty, maxDirty int) {
+	if maxDirty < 0 || minDirty >= w {
+		clear(dst)
+		return
+	}
+	loX := max(0, minDirty)
+	hiX := min(w, maxDirty+1)
+	if loX > 0 {
+		clear(dst[:loX])
+	}
+	var cov int64
+	for x := loX; x < hiX; x++ {
+		cov += rowDiff[x]
+		rowDiff[x] = 0
+		if cov <= 0 {
+			dst[x] = 0
+		} else if cov >= unionFPOne {
+			dst[x] = 255
+		} else {
+			dst[x] = uint8((uint64(cov)*255 + uint64(unionFPHalf)) >> unionFPShift)
+		}
+	}
+	for x := hiX; x <= min(w+1, maxDirty+1); x++ {
+		rowDiff[x] = 0
+	}
+	if hiX < w {
+		if cov <= 0 {
+			clear(dst[hiX:])
+		} else {
+			v := uint8(255)
+			if cov < unionFPOne {
+				v = uint8((uint64(cov)*255 + uint64(unionFPHalf)) >> unionFPShift)
+			}
+			for x := hiX; x < w; x++ {
+				dst[x] = v
+			}
+		}
+	}
+}

@@ -1,0 +1,741 @@
+package accesskit
+
+import (
+	"maps"
+	"math"
+	"slices"
+	"sort"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+const rootID = 1
+
+type treeUpdate struct {
+	root, focus uint64
+	nodes       []node
+}
+
+type node struct {
+	id               uint64
+	role             role
+	bounds           rect
+	activeDescendant uint64 // AccessKit projects focus to a table row or an editable field's suggestion
+	children         []uint64
+	actions          []action
+
+	label, description, value, placeholder             string
+	hasEditorValue                                     bool // publish even an empty editor value
+	disabled, busy, readOnly, modal, required, invalid bool
+	multiselectable, gridView                          bool
+	live                                               *live
+	liveAtomic                                         bool
+	orientation                                        *orientation
+	sortDirection                                      *sortDirection
+	selected, expanded                                 *bool
+	hasPopup                                           *popupKind
+	toggled                                            *uint8
+	numericValue, minNumericValue, maxNumericValue     *float64
+	level                                              int
+	positionInSet, setSize                             *int
+
+	table     *tableProperties
+	text      *textRun
+	selection *textSelection
+
+	// shift is a scroll container's transform: it maps the content space,
+	// which its descendants and its own bounds are in, to its parent's
+	// (ADR-096).
+	shift    [2]float64
+	scroller bool
+}
+
+// These properties describe positions and dimensions in tables and grids.
+type tableProperties struct {
+	rowCount, columnCount, rowIndex, columnIndex *int
+}
+
+type tablePosition struct {
+	row, column *int
+}
+
+func (p *tableProperties) samePosition(position tablePosition) bool {
+	if p == nil || p.columnIndex == nil {
+		return position.column == nil
+	}
+	return sameOptional(p.rowIndex, position.row) && sameOptional(p.columnIndex, position.column)
+}
+
+func sameTable(a, b *tableProperties) bool {
+	return a == b || a != nil && b != nil && sameOptional(a.rowCount, b.rowCount) &&
+		sameOptional(a.columnCount, b.columnCount) && sameOptional(a.rowIndex, b.rowIndex) &&
+		sameOptional(a.columnIndex, b.columnIndex)
+}
+
+func sameNode(a, b node) bool {
+	return a.role == b.role && a.bounds == b.bounds && sameTable(a.table, b.table) && a.activeDescendant == b.activeDescendant &&
+		sameSlice(a.children, b.children) && slices.Equal(a.actions, b.actions) &&
+		a.label == b.label && a.description == b.description && a.value == b.value && a.hasEditorValue == b.hasEditorValue &&
+		a.placeholder == b.placeholder && a.disabled == b.disabled && a.busy == b.busy &&
+		a.readOnly == b.readOnly && a.modal == b.modal && a.required == b.required && a.invalid == b.invalid &&
+		a.multiselectable == b.multiselectable && a.gridView == b.gridView &&
+		sameOptional(a.live, b.live) && a.liveAtomic == b.liveAtomic &&
+		sameOptional(a.orientation, b.orientation) && sameOptional(a.sortDirection, b.sortDirection) &&
+		sameOptional(a.selected, b.selected) && sameOptional(a.expanded, b.expanded) && sameOptional(a.hasPopup, b.hasPopup) &&
+		sameOptional(a.toggled, b.toggled) && sameOptional(a.numericValue, b.numericValue) &&
+		sameOptional(a.minNumericValue, b.minNumericValue) && sameOptional(a.maxNumericValue, b.maxNumericValue) &&
+		a.level == b.level && sameOptional(a.positionInSet, b.positionInSet) && sameOptional(a.setSize, b.setSize) &&
+		a.shift == b.shift && a.scroller == b.scroller
+}
+
+func sameOptional[T comparable](a, b *T) bool {
+	return a == b || a != nil && b != nil && *a == *b
+}
+
+type rect struct{ left, top, right, bottom float64 }
+
+func bounds(x, y, width, height float32) rect {
+	left, top := float64(x), float64(y)
+	right, bottom := left+max(0, float64(width)), top+max(0, float64(height))
+	for _, v := range [...]float64{left, top, right, bottom} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return rect{}
+		}
+	}
+	return rect{left, top, right, bottom}
+}
+
+func (r rect) overlaps(clip rect) bool {
+	return r.left < clip.right && r.right > clip.left && r.top < clip.bottom && r.bottom > clip.top
+}
+
+func (r rect) translated(dx, dy float64) rect {
+	return rect{r.left + dx, r.top + dy, r.right + dx, r.bottom + dy}
+}
+
+// edges returns r's start and end along axis: 0 is x, 1 is y.
+func (r rect) edges(axis int) (float64, float64) {
+	if axis == 0 {
+		return r.left, r.right
+	}
+	return r.top, r.bottom
+}
+
+func (r rect) clipped(clip rect) rect {
+	return rect{
+		min(clip.right, max(clip.left, r.left)),
+		min(clip.bottom, max(clip.top, r.top)),
+		min(clip.right, max(clip.left, r.right)),
+		min(clip.bottom, max(clip.top, r.bottom)),
+	}
+}
+
+// nodeKey identifies unkeyed labels by their parent's AccessKit ID and
+// child index, in a separate namespace from explicit semantic IDs.
+type nodeKey struct {
+	id     string
+	parent uint64
+	index  int
+}
+
+type collectionContext struct {
+	role     role
+	headers  *tableHeaders
+	gridView bool
+}
+
+type tableHeaders struct {
+	indices map[*platform.AXNode]int
+}
+
+func (h *tableHeaders) rowIndex(row *platform.AXNode) *int {
+	if h != nil {
+		if index, ok := h.indices[row]; ok {
+			return new(index)
+		}
+	}
+	if row.Index == nil || *row.Index < 0 {
+		return nil
+	}
+	if h != nil {
+		return new(len(h.indices) + *row.Index)
+	}
+	return row.Index
+}
+
+type entry struct {
+	key        nodeKey
+	source     *platform.AXNode
+	node       node
+	generation uint64
+	collection collectionContext
+	focus      uint64
+	scroll     *scrollEntry // a scroll container's; nil for other nodes
+}
+
+// scrollEntry is what a scroll container's edge-only visit needs (ADR-096):
+// the clip its children were last visited with, in its content space, the
+// focus they contain, and whether their bounds are sorted along each axis.
+type scrollEntry struct {
+	clip   rect
+	focus  uint64
+	sorted [2]bool
+}
+
+// mapper tracks the state of a single active tree. AXNode versions are
+// immutable, and the UI shares unchanged subtrees between frames (D117).
+type mapper struct {
+	byKey      map[nodeKey]*entry
+	byID       map[uint64]*entry
+	next       uint64
+	generation uint64
+	editor     editorState
+	textFields map[uint64]*mappedEditor // Unix only, tracked with the semantic entries
+	content    int                      // the scroll containers being visited
+	lastFocus  uint64
+	announce   announceSlot
+}
+
+type announceStep struct {
+	msg       string
+	assertive bool
+	clear     bool
+}
+
+type announceSlot struct {
+	id           uint64
+	attached     bool
+	publishedMsg string
+	queue        []announceStep
+}
+
+func (m *mapper) enqueueAnnouncement(message string, assertive bool) {
+	if message == "" {
+		return
+	}
+	var tail string
+	if n := len(m.announce.queue); n > 0 {
+		last := m.announce.queue[n-1]
+		if !last.clear {
+			tail = last.msg
+		}
+	} else if m.announce.attached {
+		tail = m.announce.publishedMsg
+	}
+	if tail == message {
+		m.announce.queue = append(m.announce.queue, announceStep{clear: true})
+	}
+	m.announce.queue = append(m.announce.queue, announceStep{msg: message, assertive: assertive})
+}
+
+func (m *mapper) hasPendingAnnouncement() bool {
+	return len(m.announce.queue) > 0
+}
+
+func (m *mapper) clearAnnouncements() {
+	clear(m.announce.queue)
+	m.announce.queue = nil
+}
+
+func (m *mapper) canUpdateAnnounceOnly() bool {
+	root := m.byID[rootID]
+	return root != nil && root.source != nil
+}
+
+func (m *mapper) popAnnouncementStep() (announceStep, bool) {
+	if len(m.announce.queue) == 0 {
+		return announceStep{}, false
+	}
+	step := m.announce.queue[0]
+	m.announce.queue[0] = announceStep{}
+	m.announce.queue = m.announce.queue[1:]
+	if len(m.announce.queue) == 0 {
+		m.announce.queue = nil
+	}
+	return step, true
+}
+
+func (s *announceSlot) node(step announceStep) node {
+	if step.clear {
+		return node{id: s.id, role: roleStatus, live: liveValues["off"]}
+	}
+	l := liveValues["polite"]
+	if step.assertive {
+		l = liveValues["assertive"]
+	}
+	return node{id: s.id, role: roleStatus, label: step.msg, live: l}
+}
+
+func (m *mapper) withAttachedSlot(n node) node {
+	if n.id == rootID && m.announce.attached && m.announce.id != 0 && !slices.Contains(n.children, m.announce.id) {
+		n.children = append(slices.Clone(n.children), m.announce.id)
+	}
+	return n
+}
+
+func (m *mapper) resetUnpublishedTree() {
+	next, queue := m.next, m.announce.queue
+	*m = mapper{next: next}
+	m.announce.queue = queue
+}
+
+func (m *mapper) applyAnnounceSlot(result *treeUpdate) {
+	if step, ok := m.popAnnouncementStep(); ok {
+		if m.announce.id == 0 {
+			m.announce.id = m.allocate()
+		}
+		if step.clear {
+			m.announce.publishedMsg = ""
+		} else {
+			m.announce.publishedMsg = step.msg
+		}
+		result.nodes = append(result.nodes, m.announce.node(step))
+	}
+	if m.announce.id == 0 {
+		return
+	}
+	rootIdx := -1
+	for i := range result.nodes {
+		if result.nodes[i].id == rootID {
+			rootIdx = i
+			break
+		}
+	}
+	if rootIdx >= 0 {
+		if !slices.Contains(result.nodes[rootIdx].children, m.announce.id) {
+			result.nodes[rootIdx].children = append(slices.Clone(result.nodes[rootIdx].children), m.announce.id)
+		}
+		m.announce.attached = true
+		return
+	}
+	if !m.announce.attached {
+		if rootEntry := m.byID[rootID]; rootEntry != nil {
+			rootNode := rootEntry.node
+			rootNode.children = append(slices.Clone(rootNode.children), m.announce.id)
+			result.nodes = append(result.nodes, rootNode)
+			m.announce.attached = true
+		}
+	}
+}
+
+func (m *mapper) slotOnlyUpdate() treeUpdate {
+	focus := m.lastFocus
+	if focus == 0 {
+		focus = rootID
+	}
+	result := treeUpdate{focus: focus}
+	m.applyAnnounceSlot(&result)
+	return result
+}
+
+var emptyRoot = platform.AXNode{Role: "window", Checked: -1}
+
+func (m *mapper) update(root *platform.AXNode, textLines func(string) (platform.AccessibleText, bool)) treeUpdate {
+	result := m.updateTree(root, false, true)
+	m.updateFocusedText(textLines, &result)
+	return result
+}
+
+// updateWindows maps the tree for Windows UIA, where Role::Label derives its
+// UIA Name from Node::value as on Unix AT-SPI (D1653, D2201).
+func (m *mapper) updateWindows(root *platform.AXNode, textLines func(string) (platform.AccessibleText, bool)) treeUpdate {
+	result := m.updateTree(root, true, true)
+	m.updateFocusedText(textLines, &result)
+	return result
+}
+
+func (m *mapper) updateFocusedText(textLines func(string) (platform.AccessibleText, bool), result *treeUpdate) {
+	field := m.byID[result.focus]
+	var snapshot platform.AccessibleText
+	if textLines != nil && isTextInput(field.source.Role) && field.source.ID != "" {
+		if text, ok := textLines(field.source.ID); ok {
+			snapshot = text
+		}
+	}
+	m.updateEditor(snapshot, field, result)
+}
+
+func (m *mapper) updateTree(root *platform.AXNode, labelAsValue, applyAnnounce bool) treeUpdate {
+	var result treeUpdate
+	if m.byID == nil {
+		m.byKey = make(map[nodeKey]*entry)
+		m.byID = map[uint64]*entry{rootID: {node: node{id: rootID}}}
+		m.next = max(m.next, rootID)
+		result.root = rootID
+	}
+	if root == nil {
+		root = &emptyRoot
+	}
+	m.generation++
+	var removed []uint64
+	e := m.byID[rootID]
+	m.visit(e, root, bounds(root.X, root.Y, root.W, root.H), collectionContext{}, tablePosition{}, labelAsValue, &result, &removed)
+	for _, id := range removed {
+		m.retire(id)
+	}
+	result.focus = e.focus
+	if result.focus == 0 {
+		result.focus = rootID
+	}
+	field := m.byID[result.focus]
+	// The field and its popup live in separate subtrees. Resolve the
+	// relation after visiting both and retiring any obsolete targets.
+	if id := field.source.ActiveDescendantID; id != "" {
+		var active uint64
+		if target := m.byKey[nodeKey{id: id}]; target != nil {
+			active = target.node.id
+		}
+		if field.node.activeDescendant != active {
+			field.node.activeDescendant = active
+			result.setMappedNode(field.node, len(result.nodes), true)
+		}
+	}
+	m.lastFocus = result.focus
+	// Hold queued announcements across the initial tree update (result.root != 0)
+	// so AccessKit sees an incremental update afterwards to fire live events.
+	if applyAnnounce && result.root == 0 {
+		m.applyAnnounceSlot(&result)
+	}
+	return result
+}
+
+func (m *mapper) child(parent uint64, index int, source *platform.AXNode) *entry {
+	key := nodeKey{id: source.ID}
+	if key.id == "" {
+		key.parent, key.index = parent, index
+	}
+	e := m.byKey[key]
+	if e == nil {
+		e = &entry{key: key, node: node{id: m.allocate()}}
+		m.byKey[key], m.byID[e.node.id] = e, e
+	}
+	return e
+}
+
+func (m *mapper) allocate() uint64 {
+	m.next++
+	return m.next
+}
+
+func explicitCoordinate(coordinate *int) *int {
+	if coordinate != nil && *coordinate >= 0 {
+		return coordinate
+	}
+	return nil
+}
+
+func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection collectionContext, position tablePosition, labelAsValue bool, result *treeUpdate, removed *[]uint64) {
+	e.generation = m.generation
+	b := bounds(source.X, source.Y, source.W, source.H)
+	if m.content > 0 && !b.overlaps(clip) {
+		// A clip in a content space moves with the scroll offset. A hidden
+		// node gets an empty rectangle, which does not, rather than one on
+		// the clip's edge (ADR-096).
+		b = rect{}
+	} else {
+		b = b.clipped(clip)
+	}
+	var shift [2]float64
+	if source.Scroller {
+		// The transform applies to the container's own bounds too. The
+		// children's clip is then in their content space.
+		shift = [2]float64{float64(source.ShiftX), float64(source.ShiftY)}
+		b = b.translated(-shift[0], -shift[1])
+	}
+	if index := explicitCoordinate(source.RowIndex); index != nil {
+		position.row = index
+	}
+	if index := explicitCoordinate(source.ColumnIndex); index != nil {
+		position.column = index
+	}
+	if e.node.role == roleTable && source.Role == "table" {
+		// A nested table has its own headers. Reuse the previous ones so
+		// pointer equality can keep unchanged parts of its tree.
+		collection.headers = e.collection.headers
+	}
+	if e.source == source && e.node.bounds == b && e.collection == collection &&
+		e.node.table.samePosition(position) {
+		return
+	}
+	n := describe(e.node.id, source, b, collection.role)
+	n.shift, n.scroller = shift, source.Scroller
+	if labelAsValue && n.role == roleLabel {
+		// AT-SPI and Windows UIA derive the accessible name of a Label from Value (D1653, D2201).
+		n.value = n.label
+	}
+	if m.textFields != nil && n.role == roleEditableComboBox {
+		n.readOnly = !hasAction(source, "set_value")
+		// Install text editing actions with the focused snapshot.
+		n.actions = slices.DeleteFunc(n.actions, func(a action) bool { return a == actionSetValue })
+	}
+	if source.Focused && source.ActiveDescendantID != "" {
+		// Keep the old relation until update resolves the new target.
+		n.activeDescendant = e.node.activeDescendant
+	}
+	tableRow := n.role == roleRow && collection.role == roleTable
+	n.gridView = source.GridView || n.role == roleRow && collection.gridView
+	rowCount, columnCount := explicitCoordinate(source.RowCount), explicitCoordinate(source.ColumnCount)
+	switch {
+	case n.role == roleTable:
+		var layout tableLayout
+		layout.scan(source.Children)
+		collection.headers = layout.headers.reuse(collection.headers)
+		rowCount, columnCount = layout.counts(rowCount, columnCount)
+	case tableRow && position.row == nil:
+		position.row = collection.headers.rowIndex(source)
+	}
+	if rowCount != nil || columnCount != nil || position.row != nil || position.column != nil {
+		n.table = &tableProperties{rowCount: rowCount, columnCount: columnCount, rowIndex: position.row, columnIndex: position.column}
+	}
+	sameContext := e.source != nil && e.collection == collection && e.node.role == n.role && e.node.gridView == n.gridView
+	e.collection = collection
+	switch n.role {
+	case roleTable:
+		collection.role = roleTable
+	case roleGrid:
+		collection = collectionContext{role: roleGrid, gridView: n.gridView}
+	case roleList, roleListBox:
+		collection = collectionContext{role: n.role}
+	case roleRow, roleCell, roleGridCell, roleColumnHeader, roleListItem, roleListBoxOption:
+		// A collection inside a cell or item has its own semantics.
+		collection = collectionContext{}
+	}
+	e.focus = 0
+	if source.Focused {
+		e.focus = n.id
+	}
+	trackSelection := source.Focused && source.ActiveDescendantID == "" && source.Role == "list" && e.collection.role == roleTable && !source.Multiselectable
+	if source.Scroller {
+		m.content++
+		if axis, ok := m.edgeAxis(e, source, b, sameContext && !tableRow && !trackSelection && n.role != roleTable); ok {
+			m.visitEdges(e, source, b, axis, collection, labelAsValue, result, removed)
+			m.content--
+			n.children = e.node.children
+			if e.focus == 0 {
+				e.focus = e.scroll.focus
+			}
+			m.commit(e, source, n, result)
+			return
+		}
+	}
+	var selectedRows, column int
+	var childFocus uint64
+	for i, c := range source.Children {
+		if c == nil || c.Role == "webview" {
+			continue
+		}
+		child := m.child(n.id, i, c)
+		var childPosition tablePosition
+		if tableRow && (c.Role == "cell" || c.Role == "columnheader") {
+			childPosition = tablePosition{row: position.row, column: new(column)}
+			column++
+		}
+		m.visit(child, c, b, collection, childPosition, labelAsValue, result, removed)
+		n.children = append(n.children, child.node.id)
+		if trackSelection && c.Role == "row" && c.Selected {
+			selectedRows++
+			n.activeDescendant = child.node.id
+		}
+		if childFocus == 0 {
+			childFocus = child.focus
+		}
+	}
+	if e.focus == 0 {
+		e.focus = childFocus
+	}
+	if selectedRows > 1 {
+		n.activeDescendant = 0
+	}
+	for _, id := range e.node.children {
+		if m.byID[id].generation != m.generation {
+			*removed = append(*removed, id)
+		}
+	}
+	e.scroll = nil
+	if source.Scroller {
+		m.content--
+		e.scroll = &scrollEntry{clip: b, focus: childFocus, sorted: [2]bool{sortedChildren(source.Children, 0), sortedChildren(source.Children, 1)}}
+	}
+	m.commit(e, source, n, result)
+}
+
+// commit publishes n when it changed and records the visit.
+func (m *mapper) commit(e *entry, source *platform.AXNode, n node, result *treeUpdate) {
+	if e.source == nil || !sameNode(n, e.node) {
+		result.nodes = append(result.nodes, n)
+	}
+	if m.textFields != nil {
+		if source.ID != "" && hasFieldText(source) {
+			if m.textFields[n.id] == nil {
+				m.textFields[n.id] = &mappedEditor{}
+			}
+		} else if e.source != nil && hasFieldText(e.source) {
+			delete(m.textFields, n.id)
+		}
+	}
+	// Cache the incoming role. A shared row can move between collections
+	// and need a different role even when its AXNode hasn't changed.
+	e.source, e.node = source, n
+}
+
+// edgeAxis reports whether a scroll container's visit can skip the children
+// that stay inside or outside its viewport, and the axis its content clip
+// moved along: eligible is false where a child's mapping depends on more
+// than its own subtree and the clip. The children must be the same, and
+// their bounds sorted along that axis (ADR-096). An edge-only visit keeps
+// the child list, so comparing either list rarely scans it.
+func (m *mapper) edgeAxis(e *entry, source *platform.AXNode, clip rect, eligible bool) (int, bool) {
+	s := e.scroll
+	if !eligible || s == nil || !sameSlice(e.source.Children, source.Children) {
+		return 0, false
+	}
+	axis := 1
+	if s.clip.left != clip.left || s.clip.right != clip.right {
+		if s.clip.top != clip.top || s.clip.bottom != clip.bottom {
+			return 0, false
+		}
+		axis = 0
+	}
+	return axis, s.sorted[axis]
+}
+
+// visitEdges visits the children of a scroll container that can have
+// entered or left its viewport: those meeting a band that an edge of its
+// content clip moved across along axis. A child outside both bands is on
+// the same side of each edge as before, so its clipped bounds, and with
+// them its subtree's, are unchanged; its entry and the container's child
+// list stay as they are.
+func (m *mapper) visitEdges(e *entry, source *platform.AXNode, clip rect, axis int, collection collectionContext, labelAsValue bool, result *treeUpdate, removed *[]uint64) {
+	was0, was1 := e.scroll.clip.edges(axis)
+	now0, now1 := clip.edges(axis)
+	e.scroll.clip = clip
+	bands := [][2]float64{{min(was0, now0), max(was0, now0)}, {min(was1, now1), max(was1, now1)}}
+	if bands[1][0] < bands[0][0] {
+		bands[0], bands[1] = bands[1], bands[0]
+	}
+	if bands[1][0] <= bands[0][1] {
+		bands = [][2]float64{{bands[0][0], max(bands[0][1], bands[1][1])}}
+	}
+	children := source.Children
+	for _, band := range bands {
+		i := sort.Search(len(children), func(i int) bool {
+			_, end := childBounds(children[i]).edges(axis)
+			return end >= band[0]
+		})
+		for ; i < len(children); i++ {
+			c := children[i]
+			if start, _ := childBounds(c).edges(axis); start > band[1] {
+				break
+			}
+			m.visit(m.child(e.node.id, i, c), c, clip, collection, tablePosition{}, labelAsValue, result, removed)
+		}
+	}
+}
+
+func childBounds(c *platform.AXNode) rect { return bounds(c.X, c.Y, c.W, c.H) }
+
+// sortedChildren reports whether the children's bounds start and end in
+// order along axis, so that a binary search finds those meeting a band.
+func sortedChildren(children []*platform.AXNode, axis int) bool {
+	var start, end float64
+	for i, c := range children {
+		if c == nil || c.Role == "webview" {
+			return false
+		}
+		s, e := childBounds(c).edges(axis)
+		if i > 0 && (s < start || e < end) {
+			return false
+		}
+		start, end = s, e
+	}
+	return true
+}
+
+// A table's logical size includes the leading header rows and the data list's
+// model count. Scan past layout wrappers, stopping at each row or independent
+// collection; cell descendants can contain their own unrelated tables.
+type tableLayout struct {
+	headers         tableHeaders
+	dataList        *platform.AXNode
+	headerColumns   int
+	realizedColumns int
+}
+
+func (l *tableLayout) scan(children []*platform.AXNode) {
+	for _, child := range children {
+		if child == nil {
+			continue
+		}
+		switch child.Role {
+		case "list":
+			if l.dataList == nil {
+				l.dataList = child
+				l.scan(child.Children)
+			}
+		case "group", "scrollarea":
+			l.scan(child.Children)
+		case "row":
+			var headings, cells int
+			for _, part := range child.Children {
+				if part == nil {
+					continue
+				}
+				switch part.Role {
+				case "columnheader":
+					headings++
+				case "cell":
+					cells++
+				}
+			}
+			if l.dataList == nil && headings != 0 {
+				if l.headers.indices == nil {
+					l.headers.indices = make(map[*platform.AXNode]int)
+				}
+				l.headers.indices[child] = len(l.headers.indices)
+				l.headerColumns = max(l.headerColumns, headings)
+			}
+			l.realizedColumns = max(l.realizedColumns, cells)
+		}
+	}
+}
+
+func (l *tableLayout) counts(rows, columns *int) (*int, *int) {
+	if columns == nil {
+		count := l.headerColumns
+		if count == 0 {
+			count = l.realizedColumns
+		}
+		columns = new(count)
+	}
+	if list := l.dataList; rows == nil && list != nil && list.Count != nil && *list.Count >= 0 {
+		rows = new(len(l.headers.indices) + *list.Count)
+	}
+	return rows, columns
+}
+
+// Keep the inherited layout stable when the table changes without changing
+// any header's position. This matters when scrolling reuses AXNode pointers.
+func (h *tableHeaders) reuse(previous *tableHeaders) *tableHeaders {
+	if len(h.indices) == 0 {
+		return nil
+	}
+	if previous != nil && maps.Equal(h.indices, previous.indices) {
+		return previous
+	}
+	return h
+}
+
+func (m *mapper) retire(id uint64) {
+	e := m.byID[id]
+	if e == nil || e.generation == m.generation {
+		return // a later visit found this node under another parent
+	}
+	for _, child := range e.node.children {
+		m.retire(child)
+	}
+	delete(m.byID, id)
+	delete(m.byKey, e.key)
+	if m.textFields != nil && hasFieldText(e.source) {
+		delete(m.textFields, id)
+	}
+}

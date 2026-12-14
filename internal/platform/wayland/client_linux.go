@@ -1,0 +1,267 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package wayland
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"golang.org/x/sys/unix"
+)
+
+// These three structures mirror wayland-util.h. Each wl_argument takes one
+// machine word on the supported ABI. The array entry point avoids C varargs.
+type wlInterface struct {
+	name                 *byte
+	version, methodCount int32
+	methods              *wlMessage
+	eventCount           int32
+	events               *wlMessage
+}
+type wlMessage struct {
+	name, signature *byte
+	types           **wlInterface
+}
+type interfaceSpec struct {
+	name             string
+	version          int32
+	requests, events []messageSpec
+}
+type messageSpec struct{ name, signature, types string }
+
+// libwayland borrows this graph for the lifetime of its proxies, including
+// proxies on Mesa's private event queues. Pin every backing array once.
+type tables struct {
+	interfaces map[string]*wlInterface
+	pins       runtime.Pinner
+}
+
+var descriptions = sync.OnceValue(func() *tables {
+	t := &tables{interfaces: make(map[string]*wlInterface)}
+	for _, spec := range protocolSpecs {
+		i := &wlInterface{name: t.text(spec.name), version: spec.version}
+		t.pins.Pin(i)
+		t.interfaces[spec.name] = i
+	}
+	for _, spec := range protocolSpecs {
+		i := t.interfaces[spec.name]
+		i.methods, i.methodCount = t.messages(spec.requests)
+		i.events, i.eventCount = t.messages(spec.events)
+	}
+	return t
+})
+
+func (t *tables) text(s string) *byte {
+	b := append([]byte(s), 0)
+	t.pins.Pin(&b[0])
+	return &b[0]
+}
+func (t *tables) messages(specs []messageSpec) (*wlMessage, int32) {
+	if len(specs) == 0 {
+		return nil, 0
+	}
+	msgs := make([]wlMessage, len(specs))
+	for i, s := range specs {
+		names := strings.Fields(s.types)
+		args := make([]*wlInterface, max(1, len(names)))
+		for a, name := range names {
+			if name != "-" {
+				args[a] = t.interfaces[name]
+				if args[a] == nil {
+					panic("wayland: unknown protocol interface " + name)
+				}
+			}
+		}
+		t.pins.Pin(&args[0])
+		msgs[i] = wlMessage{t.text(s.name), t.text(s.signature), &args[0]}
+	}
+	t.pins.Pin(&msgs[0])
+	return &msgs[0], int32(len(msgs))
+}
+
+type client struct {
+	connect                                             func(uintptr) uintptr
+	disconnect                                          func(uintptr)
+	fd                                                  func(uintptr) int32
+	roundtrip, dispatchPending, prepareRead, readEvents func(uintptr) int32
+	prepareReadQueue                                    func(uintptr, uintptr) int32
+	cancelRead                                          func(uintptr)
+	flush, displayError                                 func(uintptr) int32
+	version                                             func(uintptr) uint32
+	userData                                            func(uintptr) uintptr
+	marshal                                             func(uintptr, uint32, *wlInterface, uint32, uint32, *uintptr) uintptr
+	addDispatcher                                       func(uintptr, uintptr, uintptr, uintptr) int32
+	destroyProxy                                        func(uintptr)
+	createQueue                                         func(uintptr) uintptr
+	destroyQueue                                        func(uintptr)
+	dispatchQueuePending                                func(uintptr, uintptr) int32
+	createWrapper                                       func(uintptr) uintptr
+	destroyWrapper                                      func(uintptr)
+	setQueue                                            func(uintptr, uintptr)
+}
+
+var loadClient = sync.OnceValues(func() (*client, error) {
+	lib, err := purego.Dlopen("libwayland-client.so.0", purego.RTLD_NOW|purego.RTLD_LOCAL)
+	if err != nil {
+		return nil, err
+	}
+	c := new(client)
+	for name, target := range map[string]any{
+		"wl_display_connect": &c.connect, "wl_display_disconnect": &c.disconnect,
+		"wl_display_get_fd": &c.fd, "wl_display_roundtrip": &c.roundtrip, "wl_display_dispatch_pending": &c.dispatchPending,
+		"wl_display_prepare_read": &c.prepareRead, "wl_display_prepare_read_queue": &c.prepareReadQueue,
+		"wl_display_read_events": &c.readEvents, "wl_display_cancel_read": &c.cancelRead,
+		"wl_display_flush": &c.flush, "wl_display_get_error": &c.displayError,
+		"wl_proxy_get_version": &c.version, "wl_proxy_marshal_array_flags": &c.marshal,
+		"wl_proxy_add_dispatcher": &c.addDispatcher, "wl_proxy_get_user_data": &c.userData, "wl_proxy_destroy": &c.destroyProxy,
+		"wl_display_create_queue": &c.createQueue, "wl_event_queue_destroy": &c.destroyQueue,
+		"wl_display_dispatch_queue_pending": &c.dispatchQueuePending,
+		"wl_proxy_create_wrapper":           &c.createWrapper, "wl_proxy_wrapper_destroy": &c.destroyWrapper,
+		"wl_proxy_set_queue": &c.setQueue,
+	} {
+		addr, err := purego.Dlsym(lib, name)
+		if err != nil {
+			purego.Dlclose(lib)
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		purego.RegisterFunc(target, addr)
+	}
+	return c, nil
+})
+
+func ptrValue[T any](ptr *T) uintptr { return uintptr(unsafe.Pointer(ptr)) }
+
+// address is a pointer received from the native ABI, never a Go heap address.
+func address(v uintptr) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Pointer(&v)) }
+func nativeString(v uintptr) string    { return unix.BytePtrToString((*byte)(address(v))) }
+
+type listener func(op uint32, args []uintptr)
+
+var (
+	nextListener atomic.Uintptr
+	listeners    sync.Map
+	dispatcher   = sync.OnceValue(func() uintptr {
+		// The client library is already loaded before any proxy can listen.
+		c, _ := loadClient()
+		return purego.NewCallback(func(_, proxy uintptr, op uint32, msg *wlMessage, args *uintptr) int32 {
+			fn, ok := listeners.Load(c.userData(proxy))
+			if !ok {
+				return 0
+			}
+			n := 0
+			for s := msg.signature; *s != 0; s = (*byte)(unsafe.Add(unsafe.Pointer(s), 1)) {
+				if *s >= 'a' && *s <= 'z' {
+					n++
+				}
+			}
+			fn.(listener)(op, unsafe.Slice(args, n))
+			return 0
+		})
+	})
+)
+
+func (p *Platform) listen(proxy uintptr, fn func(uint32, []uintptr)) {
+	if proxy == 0 {
+		return
+	}
+	id := nextListener.Add(1)
+	listeners.Store(id, listener(fn))
+	if p.client.addDispatcher(proxy, dispatcher(), 0, id) < 0 {
+		listeners.Delete(id)
+		p.err = fmt.Errorf("wayland: cannot register event dispatcher")
+		return
+	}
+	p.tokens[proxy] = id
+}
+func (p *Platform) forget(proxy uintptr) {
+	delete(p.proxies, proxy)
+	if id := p.tokens[proxy]; id != 0 {
+		listeners.Delete(id)
+		delete(p.tokens, proxy)
+	}
+}
+func (p *Platform) destroy(proxy uintptr) {
+	if proxy != 0 {
+		p.forget(proxy)
+		p.client.destroyProxy(proxy)
+	}
+}
+func (p *Platform) release(proxy uintptr, opcode uint32) {
+	if proxy != 0 {
+		p.forget(proxy)
+		p.client.marshal(proxy, opcode, nil, p.client.version(proxy), 1, nil)
+	}
+}
+func (p *Platform) create(proxy uintptr, opcode uint32, name string, args ...uintptr) uintptr {
+	return p.construct(proxy, opcode, name, p.client.version(proxy), args)
+}
+func (p *Platform) construct(proxy uintptr, opcode uint32, name string, version uint32, args []uintptr) uintptr {
+	v := p.client.marshal(proxy, opcode, descriptions().interfaces[name], version, 0, unsafe.SliceData(args))
+	if v == 0 {
+		p.err = fmt.Errorf("wayland: creating %s failed", name)
+	} else {
+		p.proxies[v] = struct{}{}
+	}
+	return v
+}
+func (p *Platform) send(proxy uintptr, opcode uint32, args ...uintptr) {
+	p.client.marshal(proxy, opcode, nil, p.client.version(proxy), 0, unsafe.SliceData(args))
+}
+
+func (p *Platform) newWrapper(proxy uintptr) uintptr {
+	if proxy == 0 || p.feedbackQueue == 0 || p.client.createWrapper == nil || p.client.setQueue == nil {
+		return 0
+	}
+	w := p.client.createWrapper(proxy)
+	if w != 0 {
+		p.client.setQueue(w, p.feedbackQueue)
+	}
+	return w
+}
+
+func (p *Platform) destroyWrapper(wrapper uintptr) {
+	if wrapper != 0 && p.client.destroyWrapper != nil {
+		p.client.destroyWrapper(wrapper)
+	}
+}
+
+// createFeedback creates a feedback proxy off the UI thread without touching
+// p.proxies or p.err.
+func (p *Platform) createFeedback(proxy uintptr, opcode uint32, name string, args ...uintptr) uintptr {
+	return p.client.marshal(proxy, opcode, descriptions().interfaces[name], p.client.version(proxy), 0, unsafe.SliceData(args))
+}
+
+// listenFeedbackLocked registers a feedback listener; caller must hold p.feedbackMu.
+func (p *Platform) listenFeedbackLocked(proxy uintptr, fn func(uint32, []uintptr)) bool {
+	if proxy == 0 {
+		return false
+	}
+	id := nextListener.Add(1)
+	listeners.Store(id, listener(fn))
+	if p.client.addDispatcher(proxy, dispatcher(), 0, id) < 0 {
+		listeners.Delete(id)
+		return false
+	}
+	if p.feedbackTokens == nil {
+		p.feedbackTokens = make(map[uintptr]uintptr)
+	}
+	p.feedbackTokens[proxy] = id
+	return true
+}
+
+// destroyFeedbackLocked forgets and destroys a feedback proxy; caller must hold p.feedbackMu.
+func (p *Platform) destroyFeedbackLocked(proxy uintptr) {
+	if proxy == 0 {
+		return
+	}
+	if id := p.feedbackTokens[proxy]; id != 0 {
+		listeners.Delete(id)
+		delete(p.feedbackTokens, proxy)
+	}
+	p.client.destroyProxy(proxy)
+}

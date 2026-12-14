@@ -1,0 +1,41 @@
+# ui tests known to fail under AMBI_VERIFY_NOTIFY=1, checked by
+# scripts/verify-notify.sh (D2082) instead of running the base revision for
+# comparison. Most count Render or Build calls, which the check repeats
+# (ui/verify_notify.go); 23 top-level tests remain from those recorded since D1806,
+# plus 2 selectable-text build-count tests added in R3/R4-W2 (25 total).
+# A change that makes one pass removes it here; a new entry needs a reason
+# in the change's D-block.
+TestComponentBuildCachedWithView
+TestComponentBuildResultsReleasedWithRows
+TestComponentHostedView
+TestComponentNestedAndInteractive
+TestIncrementalNotifyDuringOwnRender
+TestIncrementalPathLiveHeap
+TestIncrementalPathNested
+TestIncrementalPathNested/verify=false
+TestIncrementalPathNested/verify=true
+TestIncrementalPathNotifyWithinNewOuter
+TestIncrementalPathNotifyWithinNewOuter/verify=false
+TestIncrementalPathNotifyWithinNewOuter/verify=true
+TestIncrementalViewsDoNotPinRebuiltPages
+TestIncrementalViewsKeepComponentAndKeyedState
+TestIncrementalViewsRenderAgainDuringListRelayout
+TestIncrementalViewsRenderAgainDuringListRelayout/normal
+TestIncrementalViewsRenderAgainDuringListRelayout/verified
+TestIncrementalViewsRespectInheritedInputs
+TestLayoutDirectionComponentCache
+TestMeasureTextRendersAgainOnScaleChange
+TestPopupDismissalOnNonPointerActivation
+TestSelectableTextLazyMenuReuseAndMemo
+TestSelectableTextLazyMenuReuseAndMemo/verify=false
+TestSelectableTextOverlayBuiltinMenu
+TestSelectableTextOverlayBuiltinMenu/focus_moved_on_open_no_leak_and_view_reuse
+TestSelectableTextOverlayBuiltinMenu/focus_moved_on_open_no_leak_and_view_reuse/verify=false
+TestSplitAdjustmentRenderCount
+TestSplitFlexResizeRenderCount
+TestViewCaching
+TestWindowSizeComponentBuildSubscribesOwner
+TestWindowSizeDependencyFollowsLatestRender
+TestWindowSizeHandlersDoNotSubscribe
+TestWindowSizeRendersOnlyReadingViews
+TestWindowSizeUsesEachWindow

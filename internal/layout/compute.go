@@ -1,0 +1,263 @@
+// Ported from Taffy (MIT), commit 0064bd5, src/compute/mod.rs and
+// src/compute/common/scrollable_overflow.rs.
+
+package layout
+
+// computeRootLayout lays out the root node of a layout run.
+//
+// The root's containing block is the initial containing block (ICB), which
+// has the size of the viewport (available) and is anchored at the origin:
+//
+//   - an absolute root is laid out by the out-of-flow positioning routine
+//     with its static position at the ICB origin, if available is definite
+//     in both axes (otherwise it is laid out as if it were in flow);
+//   - a relative root is laid out in flow and then offset by its insets.
+//
+// Taffy then lays out out-of-flow boxes with no positioned ancestor against
+// the ICB. In this port every node is positioned (there is no
+// `position: static`), so every node is the containing block of its own
+// absolute children and nothing is left for that final pass.
+func (t *Tree) computeRootLayout(root NodeID, available Size[AvailableSpace]) {
+	style := &t.nodes[root].style
+	direction := style.Direction
+	icbSize := availSizeIntoOptions(available)
+
+	if style.Position == PositionAbsolute && icbSize.Width.isSome() && icbSize.Height.isSome() {
+		areaSize := Size[float32]{Width: float32(icbSize.Width), Height: float32(icbSize.Height)}
+		// The static position of the root places its margin box at the ICB origin.
+		var start, end float32
+		edge := axisStaticEdgeStart
+		if direction.isRTL() {
+			start, end = areaSize.Width, areaSize.Width
+			edge = axisStaticEdgeEnd
+		}
+		candidate := oofCandidate{
+			node:  root,
+			order: 0,
+			staticPosition: Point[axisStaticPosition]{
+				X: axisStaticPosition{area: line[float32]{start: start, end: end}, align: alignFromKeyword(edge)},
+				Y: staticPositionFromEdge(0, axisStaticEdgeStart),
+			},
+		}
+		// The initial containing block is not a scroll container.
+		t.layoutOOFBox(candidate, areaSize, Point[float32]{}, direction, Point[Overflow]{}, nil)
+		return
+	}
+	t.computeInFlowRootLayout(root, available)
+}
+
+// computeInFlowRootLayout lays out an in-flow (or relative) root node against
+// the available space and stores its layout.
+func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[AvailableSpace]) {
+	style := &t.nodes[root].style
+	availableWidth := available.Width.intoOption()
+
+	// The available space passed to the root excludes the root's margins.
+	rootMargin := resolveRectOrZero(style.Margin, availableWidth)
+	rootAvailable := Size[AvailableSpace]{
+		Width:  available.Width.maybeSubF(horizontalAxisSum(rootMargin)).maybeMaxF(0),
+		Height: available.Height.maybeSubF(verticalAxisSum(rootMargin)).maybeMaxF(0),
+	}
+
+	inputs := layoutInput{
+		knownDimensions:            sizeNone,
+		knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
+		parentSize:                 availSizeIntoOptions(available),
+		availableSpace:             rootAvailable,
+		sizingMode:                 sizingModeInherentSize,
+		axis:                       requestedAxisBoth,
+		runMode:                    runModePerformLayout,
+	}
+	output := t.computeChildLayout(root, inputs)
+
+	style = &t.nodes[root].style
+	padding := resolveRectOrZero(style.Padding, availableWidth)
+	border := resolveRectOrZero(style.Border, availableWidth)
+	margin := resolveRectOrZero(style.Margin, availableWidth)
+	var scrollbarSize Size[float32]
+	if style.Overflow.Y == OverflowScroll {
+		scrollbarSize.Width = style.ScrollbarWidth
+	}
+	if style.Overflow.X == OverflowScroll {
+		scrollbarSize.Height = style.ScrollbarWidth
+	}
+	isRTL := style.Direction.isRTL()
+
+	// The root's margin box is placed at the origin of the ICB.
+	location := Point[float32]{X: margin.Left, Y: margin.Top}
+	if isRTL && availableWidth.isSome() {
+		location.X = float32(availableWidth) - output.size.Width - margin.Right
+	}
+
+	// A relatively positioned root is offset by its insets (resolved
+	// against the ICB).
+	if style.Position == PositionRelative {
+		icbSize := availSizeIntoOptions(available)
+		left := style.Inset.Left.maybeResolve(icbSize.Width)
+		right := style.Inset.Right.maybeResolve(icbSize.Width)
+		top := style.Inset.Top.maybeResolve(icbSize.Height)
+		bottom := style.Inset.Bottom.maybeResolve(icbSize.Height)
+		if isRTL {
+			location.X += (-right).or(left).unwrapOr(0)
+		} else {
+			location.X += left.or(-right).unwrapOr(0)
+		}
+		location.Y += top.or(-bottom).unwrapOr(0)
+	}
+
+	t.setUnroundedCollapsed(root, false)
+	t.setUnroundedLayout(root, nodeLayout{
+		order:                  0,
+		location:               location,
+		size:                   output.size,
+		scrollableOverflowRect: output.scrollableOverflowRect,
+		scrollbarSize:          scrollbarSize,
+		padding:                padding,
+		border:                 border,
+		margin:                 margin,
+	})
+}
+
+// computeHiddenLayout gives a node and its descendants a zero layout while
+// dropping any cached final layout and retaining valid size measurements.
+func (t *Tree) computeHiddenLayout(id NodeID) layoutOutput {
+	if n := &t.nodes[id]; n.cache.dropFinalLayout() && n.hasParent {
+		n.evictedGen = t.nodes[n.parent].cacheGen
+	}
+	t.setUnroundedLayout(id, layoutWithOrder(0))
+	for _, child := range t.childIDs(id) {
+		t.computeChildLayout(child, hiddenLayoutInput)
+	}
+	return hiddenLayoutOutput
+}
+
+// roundLayout snaps the computed layout to multiples of 1/scale.
+//
+// To avoid gaps, rounding is based on cumulative (viewport-relative)
+// coordinates rather than parent-relative ones, and widths/heights are the
+// difference of rounded edges. Unrounded layouts are kept separately so
+// already-rounded values are never rounded again.
+//
+// A node's rounded layout depends only on its unrounded layout and its
+// parent's cumulative position, so subtrees where neither changed since the
+// last pass are skipped (unless a full pass is due).
+func (t *Tree) roundLayout(root NodeID, scale float32, origin Point[float32]) {
+	t.roundLayoutInner(root, origin.X, origin.Y, scale, t.roundAll)
+	t.roundAll = false
+}
+
+// roundLayoutInner reports whether a rounded layout in id's subtree changed,
+// and marks the nodes whose subtree's did (see ChangedSince).
+func (t *Tree) roundLayoutInner(id NodeID, cumulativeX, cumulativeY, scale float32, all bool) bool {
+	n := &t.nodes[id]
+	origin := Point[float32]{X: cumulativeX, Y: cumulativeY}
+	self := all || n.layoutChanged || !pointBitEq(n.roundOrigin, origin)
+	if !self && !n.subtreeChanged {
+		return false
+	}
+	unroundedChanged := n.layoutChanged
+	n.layoutChanged, n.subtreeChanged = false, false
+	changed := false
+	if self {
+		n.roundOrigin = origin
+		old := n.final
+		oldCollapsed := n.collapsed
+		roundInto(&n.final, &n.unrounded, cumulativeX, cumulativeY, scale)
+		n.collapsed = n.unroundedCollapsed
+		changed = !nodeLayoutBitEq(n.final, old) || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
+	}
+	cumulativeX += n.unrounded.location.X
+	cumulativeY += n.unrounded.location.Y
+
+	// Taffy visits in-flow children here and out-of-flow boxes through their
+	// containing block's hoisted child list. Every absolute box's
+	// containing block is its parent in this port, so visiting all children
+	// is equivalent.
+	for _, child := range t.childIDs(id) {
+		if t.roundLayoutInner(child, cumulativeX, cumulativeY, scale, all) {
+			changed = true
+		}
+	}
+	if changed {
+		n.changed = t.generation + 1
+	}
+	return changed
+}
+
+// roundInto sets l to the unrounded layout u rounded given the parent's
+// cumulative position.
+func roundInto(l, u *nodeLayout, parentX, parentY, scale float32) {
+	*l = *u
+	r := func(v float32) float32 { return roundf(v*scale) / scale }
+
+	cumulativeX := parentX + u.location.X
+	cumulativeY := parentY + u.location.Y
+
+	l.location.X = r(cumulativeX) - r(parentX)
+	l.location.Y = r(cumulativeY) - r(parentY)
+	l.size.Width = r(cumulativeX+u.size.Width) - r(cumulativeX)
+	l.size.Height = r(cumulativeY+u.size.Height) - r(cumulativeY)
+	l.scrollbarSize.Width = r(u.scrollbarSize.Width)
+	l.scrollbarSize.Height = r(u.scrollbarSize.Height)
+	l.border.Left = r(cumulativeX+u.border.Left) - r(cumulativeX)
+	l.border.Right = r(cumulativeX+u.size.Width) - r(cumulativeX+u.size.Width-u.border.Right)
+	l.border.Top = r(cumulativeY+u.border.Top) - r(cumulativeY)
+	l.border.Bottom = r(cumulativeY+u.size.Height) - r(cumulativeY+u.size.Height-u.border.Bottom)
+	l.padding.Left = r(cumulativeX+u.padding.Left) - r(cumulativeX)
+	l.padding.Right = r(cumulativeX+u.size.Width) - r(cumulativeX+u.size.Width-u.padding.Right)
+	l.padding.Top = r(cumulativeY+u.padding.Top) - r(cumulativeY)
+	l.padding.Bottom = r(cumulativeY+u.size.Height) - r(cumulativeY+u.size.Height-u.padding.Bottom)
+	l.scrollableOverflowRect.Left = r(cumulativeX+u.scrollableOverflowRect.Left) - r(cumulativeX)
+	l.scrollableOverflowRect.Right = r(cumulativeX+u.scrollableOverflowRect.Right) - r(cumulativeX)
+	l.scrollableOverflowRect.Top = r(cumulativeY+u.scrollableOverflowRect.Top) - r(cumulativeY)
+	l.scrollableOverflowRect.Bottom = r(cumulativeY+u.scrollableOverflowRect.Bottom) - r(cumulativeY)
+}
+
+// computeScrollableOverflowContribution returns the rectangle a node
+// contributes to its parent's scrollable overflow rectangle.
+//
+// location is the node's border-box position measured from the parent's
+// scroll origin (mirrored for RTL). The node's own scrollable overflow
+// propagates only where its overflow is visible; a scroll container
+// contributes only its border box. Boxes wholly before the scroll origin add
+// no forward extent to a scroll container. (Taffy also
+// handles CSS containment, which is not supported here.)
+func computeScrollableOverflowContribution(location Point[float32], size Size[float32], scrollableOverflowRect Rect[float32], overflow Point[Overflow], parentIsScrollContainer, reverseInline bool) Rect[float32] {
+	// Each overflow rect is relative to its own inline start. Express the
+	// child's extent in its parent's axes before applying the child's origin.
+	if reverseInline {
+		scrollableOverflowRect.Left, scrollableOverflowRect.Right = size.Width-scrollableOverflowRect.Right, size.Width-scrollableOverflowRect.Left
+	}
+	isScrollContainer := overflow.X.isScrollContainer() || overflow.Y.isScrollContainer()
+	propagatesX := !isScrollContainer && overflow.X == OverflowVisible
+	propagatesY := !isScrollContainer && overflow.Y == OverflowVisible
+	endWidth, endHeight := size.Width, size.Height
+	if propagatesX {
+		endWidth = f32Max(size.Width, scrollableOverflowRect.Right)
+	}
+	if propagatesY {
+		endHeight = f32Max(size.Height, scrollableOverflowRect.Bottom)
+	}
+	if endWidth <= 0 || endHeight <= 0 {
+		return Rect[float32]{}
+	}
+	var startX, startY float32
+	if propagatesX {
+		startX = f32Min(0, scrollableOverflowRect.Left)
+	}
+	if propagatesY {
+		startY = f32Min(0, scrollableOverflowRect.Top)
+	}
+	contribution := Rect[float32]{
+		Left:   location.X + startX,
+		Right:  location.X + endWidth,
+		Top:    location.Y + startY,
+		Bottom: location.Y + endHeight,
+	}
+	if parentIsScrollContainer && (contribution.Right <= 0 || contribution.Bottom <= 0) {
+		// Taffy's forward extent excludes boxes wholly before the origin.
+		// Keep their inline-start edge for ambi's signed scroll range.
+		return Rect[float32]{Left: contribution.Left}
+	}
+	return contribution
+}

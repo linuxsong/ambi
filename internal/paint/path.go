@@ -1,0 +1,491 @@
+// Package paint turns vector paths into anti-aliased RGBA pixels. It
+// flattens curves and arcs into polylines, builds stroke outlines (caps,
+// joins, dashes), rasterizes shapes with the nonzero or even-odd fill rule and
+// colors the coverage with a solid color or a linear gradient. All of it is
+// pure computation in physical pixels; the ui package draws the results as
+// scene images (ADR-006).
+package paint
+
+import (
+	"math"
+	"slices"
+)
+
+// Pt is a point in physical pixels.
+type Pt struct{ X, Y float64 }
+
+type verb uint8
+
+const (
+	vMove verb = iota
+	vLine
+	vQuad
+	vCubic
+	vArc
+	vClose
+)
+
+// Path records drawing commands in user units. The zero value is an empty
+// path. Commands other than MoveTo without a current point start a new
+// subpath at their first point.
+type Path struct {
+	verbs []verb
+	args  []float32
+}
+
+// MoveTo starts a new subpath at (x, y).
+func (p *Path) MoveTo(x, y float32) {
+	p.verbs = append(p.verbs, vMove)
+	p.args = append(p.args, x, y)
+}
+
+// LineTo adds a straight segment to (x, y).
+func (p *Path) LineTo(x, y float32) {
+	p.verbs = append(p.verbs, vLine)
+	p.args = append(p.args, x, y)
+}
+
+// QuadTo adds a quadratic Bézier segment with control point (cx, cy).
+func (p *Path) QuadTo(cx, cy, x, y float32) {
+	p.verbs = append(p.verbs, vQuad)
+	p.args = append(p.args, cx, cy, x, y)
+}
+
+// CubicTo adds a cubic Bézier segment with control points (c1x, c1y) and
+// (c2x, c2y).
+func (p *Path) CubicTo(c1x, c1y, c2x, c2y, x, y float32) {
+	p.verbs = append(p.verbs, vCubic)
+	p.args = append(p.args, c1x, c1y, c2x, c2y, x, y)
+}
+
+// Arc adds a circular arc around (cx, cy) with radius r from angle start to
+// angle end (radians; 0 points right and angles grow clockwise on screen,
+// since y points down). It is joined to the current point with a straight
+// segment, or starts a new subpath when there is none. The sweep end-start
+// is limited to one full turn; a negative sweep runs counterclockwise. A
+// negative radius is treated as 0.
+func (p *Path) Arc(cx, cy, r, start, end float32) {
+	p.verbs = append(p.verbs, vArc)
+	p.args = append(p.args, cx, cy, r, start, end)
+}
+
+// Close closes the current subpath with a straight segment to its start.
+func (p *Path) Close() { p.verbs = append(p.verbs, vClose) }
+
+// Empty reports whether the path has no commands.
+func (p *Path) Empty() bool { return len(p.verbs) == 0 }
+
+// Clone returns an independent deep copy of p.
+func (p *Path) Clone() Path {
+	if p == nil {
+		return Path{}
+	}
+	return Path{
+		verbs: slices.Clone(p.verbs),
+		args:  slices.Clone(p.args),
+	}
+}
+
+// Transform maps user units to physical pixels.
+// When hasMatrix is false, it applies a uniform scale followed by a
+// translation: (x*Scale+DX, y*Scale+DY).
+// When hasMatrix is true, it applies the full 2D affine matrix:
+// (a*x + b*y + DX, c*x + d*y + DY).
+type Transform struct {
+	Scale, DX, DY float64
+	hasMatrix     bool
+	a, b, c, d    float64
+}
+
+// AffineTransform returns a 2D affine transform mapping (x, y) to
+// (a*x + b*y + tx, c*x + d*y + ty). Pure uniform positive scale + translation
+// is normalized to the fast Scale/DX/DY representation.
+func AffineTransform(a, b, c, d, tx, ty float64) Transform {
+	if b == 0 && c == 0 && a == d && a > 0 {
+		return Transform{Scale: a, DX: tx, DY: ty}
+	}
+	return Transform{
+		Scale:     max(math.Hypot(a, c), math.Hypot(b, d)),
+		DX:        tx,
+		DY:        ty,
+		hasMatrix: true,
+		a:         a,
+		b:         b,
+		c:         c,
+		d:         d,
+	}
+}
+
+// Matrix returns the full 2D affine coefficients [a b tx; c d ty].
+func (t Transform) Matrix() (a, b, c, d, tx, ty float64) {
+	if !t.hasMatrix {
+		return t.Scale, 0, 0, t.Scale, t.DX, t.DY
+	}
+	return t.a, t.b, t.c, t.d, t.DX, t.DY
+}
+
+// IsUniformScale reports whether t is a pure uniform positive scale plus
+// translation (no rotation, reflection, or skew).
+func (t Transform) IsUniformScale() (scale, dx, dy float64, ok bool) {
+	a, b, c, d, tx, ty := t.Matrix()
+	if b == 0 && c == 0 && a == d && a > 0 {
+		return a, tx, ty, true
+	}
+	return 0, 0, 0, false
+}
+
+// IsConformal reports whether t is a uniform positive/reflected similarity
+// transform (uniform scale plus rotation/reflection, without anisotropic
+// stretch or skew), returning the uniform scale factor.
+func (t Transform) IsConformal() (scale float64, ok bool) {
+	a, b, c, d, _, _ := t.Matrix()
+	scale = math.Hypot(a, c)
+	if !(scale > 0) || !finite(scale) {
+		return 0, false
+	}
+	// The second column must be a quarter turn of the first in either
+	// direction. Compare components to avoid underflow in dot products.
+	eps := 1e-12 * scale
+	if math.Abs(a-d) <= eps && math.Abs(b+c) <= eps ||
+		math.Abs(a+d) <= eps && math.Abs(b-c) <= eps {
+		return scale, true
+	}
+	return 0, false
+}
+
+// Apply maps user coordinates (x, y) to physical pixels.
+func (t Transform) Apply(x, y float64) Pt {
+	if !t.hasMatrix {
+		return Pt{x*t.Scale + t.DX, y*t.Scale + t.DY}
+	}
+	return Pt{t.a*x + t.b*y + t.DX, t.c*x + t.d*y + t.DY}
+}
+
+// LinearRadii returns the physical x and y half-extents of a unit circle
+// transformed by t's linear part: (hypot(a, b), hypot(c, d)).
+func (t Transform) LinearRadii() (rx, ry float64) {
+	if !t.hasMatrix {
+		s := math.Abs(t.Scale)
+		return s, s
+	}
+	return math.Hypot(t.a, t.b), math.Hypot(t.c, t.d)
+}
+
+// MaxScale returns the largest singular value of t's linear matrix.
+func (t Transform) MaxScale() float64 {
+	if !t.hasMatrix {
+		return math.Abs(t.Scale)
+	}
+	// Normalize before taking sums so even the intermediate values fit.
+	s := max(math.Abs(t.a), math.Abs(t.b), math.Abs(t.c), math.Abs(t.d))
+	if s == 0 {
+		return 0
+	}
+	a, b, c, d := t.a/s, t.b/s, t.c/s, t.d/s
+	return (math.Hypot(a+d, b-c) + math.Hypot(a-d, b+c)) * 0.5 * s
+}
+
+// Finite reports whether all matrix components of t are finite.
+func (t Transform) Finite() bool {
+	a, b, c, d, tx, ty := t.Matrix()
+	return finite(a) && finite(b) && finite(c) && finite(d) && finite(tx) && finite(ty)
+}
+
+// Contour is one flattened subpath. Pts has at least two points (possibly
+// equal: a zero-length subpath); a subpath that is only a MoveTo is
+// dropped.
+type Contour struct {
+	Pts    []Pt
+	Closed bool
+}
+
+// maxCurveSegments bounds the segments one curve or arc is flattened to, so
+// huge coordinates cannot make flattening slow.
+const maxCurveSegments = 1024
+
+func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+// Flatten converts p to polylines in physical pixels, with curves and arcs
+// approximated within tol pixels. ok is false, and nothing is returned,
+// when a coordinate, radius or angle is NaN or infinite.
+func Flatten(p *Path, t Transform, tol float64) (cs []Contour, ok bool) {
+	return flatten(p, t, tol, 0)
+}
+
+func flatten(p *Path, t Transform, tol, hw float64) (cs []Contour, ok bool) {
+	if p == nil || !t.Finite() {
+		return nil, false
+	}
+	if !(tol > 0) {
+		tol = 0.25
+	}
+	if !(hw > 0) || !finite(hw) {
+		hw = 0
+	}
+	var strokeCosHalf, strokeCosStep float64
+	if hw > 0 {
+		strokeCosHalf = arcHalfCosMax
+		if hw < math.MaxFloat64-tol {
+			strokeCosHalf = min(arcHalfCosMax, max(arcHalfCosMin, hw/(hw+tol)))
+		}
+		strokeCosStep = 2*strokeCosHalf*strokeCosHalf - 1
+	}
+	var cur []Pt
+	var start, pen Pt
+	have := false // pen is valid
+	flush := func(closed bool) {
+		if len(cur) >= 2 {
+			cs = append(cs, Contour{Pts: cur, Closed: closed})
+		}
+		cur = nil
+	}
+	xf := func(x, y float32) Pt {
+		return t.Apply(float64(x), float64(y))
+	}
+	bad := func(ps ...Pt) bool {
+		for _, q := range ps {
+			if !finite(q.X) || !finite(q.Y) {
+				return true
+			}
+		}
+		return false
+	}
+	// begin makes sure a subpath is open, starting it at q if there is no
+	// current point.
+	begin := func(q Pt) {
+		if !have {
+			start, pen, have = q, q, true
+		}
+		if cur == nil {
+			cur = []Pt{pen}
+		}
+	}
+	a := p.args
+	for _, v := range p.verbs {
+		switch v {
+		case vMove:
+			flush(false)
+			q := xf(a[0], a[1])
+			a = a[2:]
+			if bad(q) {
+				return nil, false
+			}
+			start, pen, have = q, q, true
+			cur = []Pt{q}
+		case vLine:
+			q := xf(a[0], a[1])
+			a = a[2:]
+			if bad(q) {
+				return nil, false
+			}
+			begin(q)
+			cur = append(cur, q)
+			pen = q
+		case vQuad:
+			c, q := xf(a[0], a[1]), xf(a[2], a[3])
+			a = a[4:]
+			if bad(c, q) {
+				return nil, false
+			}
+			begin(c)
+			cur = quad(cur, pen, c, q, tol, strokeCosStep, hw > 0)
+			pen = q
+		case vCubic:
+			c1, c2, q := xf(a[0], a[1]), xf(a[2], a[3]), xf(a[4], a[5])
+			a = a[6:]
+			if bad(c1, c2, q) {
+				return nil, false
+			}
+			begin(c1)
+			cur = cubic(cur, pen, c1, c2, q, tol, strokeCosHalf, hw > 0)
+			pen = q
+		case vArc:
+			cx, cy := float64(a[0]), float64(a[1])
+			r := float64(a[2])
+			a0, a1 := float64(a[3]), float64(a[4])
+			a = a[5:]
+			if !finite(cx) || !finite(cy) || !finite(r) || !finite(a0) || !finite(a1) {
+				return nil, false
+			}
+			c := t.Apply(cx, cy)
+			if bad(c) {
+				return nil, false
+			}
+			r = max(r, 0)
+			if !t.hasMatrix && t.Scale >= 0 {
+				pr := r * t.Scale
+				if !finite(pr) {
+					return nil, false
+				}
+				s := Pt{c.X + pr*math.Cos(a0), c.Y + pr*math.Sin(a0)}
+				begin(s)
+				cur = append(cur, s)
+				cur = arc(cur, c, pr, a0, a1, tol, hw)
+				pen = cur[len(cur)-1]
+				continue
+			}
+			ta, tb, tc, td, _, _ := t.Matrix()
+			ux, uy := ta*r, tc*r
+			vx, vy := tb*r, td*r
+			rEff := math.Hypot(math.Hypot(ux, uy), math.Hypot(vx, vy))
+			if !finite(ux) || !finite(uy) || !finite(vx) || !finite(vy) || !finite(rEff) {
+				return nil, false
+			}
+			s := Pt{c.X + ux*math.Cos(a0) + vx*math.Sin(a0), c.Y + uy*math.Cos(a0) + vy*math.Sin(a0)}
+			if bad(s) {
+				return nil, false
+			}
+			begin(s)
+			cur = append(cur, s)
+			cur = affineArc(cur, c, ux, uy, vx, vy, rEff, a0, a1, tol, hw)
+			pen = cur[len(cur)-1]
+		case vClose:
+			if cur != nil {
+				flush(true)
+			}
+			pen = start
+		}
+	}
+	flush(false)
+	return cs, true
+}
+
+func segments(n float64) int {
+	if !(n >= 1) {
+		return 1
+	}
+	return int(min(math.Ceil(n), maxCurveSegments))
+}
+
+// quad appends the flattened quadratic p0-c-p1 (without p0). Uniform steps
+// keep the chord error |p0-2c+p1|/(4n²) within tol.
+func quad(out []Pt, p0, c, p1 Pt, tol, cosStep float64, stroke bool) []Pt {
+	if stroke {
+		return quadStroke(out, p0, c, p1, tol, cosStep, 10)
+	}
+	dd := math.Hypot(p0.X-2*c.X+p1.X, p0.Y-2*c.Y+p1.Y)
+	n := segments(math.Sqrt(dd / (4 * tol)))
+	for i := 1; i < n; i++ {
+		t := float64(i) / float64(n)
+		u := 1 - t
+		out = append(out, Pt{u*u*p0.X + 2*u*t*c.X + t*t*p1.X, u*u*p0.Y + 2*u*t*c.Y + t*t*p1.Y})
+	}
+	return append(out, p1)
+}
+
+// cubic appends the flattened cubic (without p0). Its second derivative is
+// at most 6*max(|p0-2c1+c2|, |c1-2c2+p1|), so n uniform steps err by at
+// most that over 8n².
+func cubic(out []Pt, p0, c1, c2, p1 Pt, tol, cosHalf float64, stroke bool) []Pt {
+	if stroke {
+		return cubicStroke(out, p0, c1, c2, p1, tol, cosHalf, 10)
+	}
+	d1 := math.Hypot(p0.X-2*c1.X+c2.X, p0.Y-2*c1.Y+c2.Y)
+	d2 := math.Hypot(c1.X-2*c2.X+p1.X, c1.Y-2*c2.Y+p1.Y)
+	n := segments(math.Sqrt(0.75 * max(d1, d2) / tol))
+	for i := 1; i < n; i++ {
+		t := float64(i) / float64(n)
+		u := 1 - t
+		a, b, cc, d := u*u*u, 3*u*u*t, 3*u*t*t, t*t*t
+		out = append(out, Pt{a*p0.X + b*c1.X + cc*c2.X + d*p1.X, a*p0.Y + b*c1.Y + cc*c2.Y + d*p1.Y})
+	}
+	return append(out, p1)
+}
+
+func midPt(a, b Pt) Pt { return Pt{0.5*a.X + 0.5*b.X, 0.5*a.Y + 0.5*b.Y} }
+
+// polyTurnOK reports whether consecutive non-zero control edges turn within acos(cosLim).
+func polyTurnOK(cosLim float64, pts [4]Pt, n int) bool {
+	var prev Pt
+	have := false
+	for i := 1; i < n; i++ {
+		dx, dy := pts[i].X-pts[i-1].X, pts[i].Y-pts[i-1].Y
+		l := math.Hypot(dx, dy)
+		if !(l > 0) || math.IsInf(l, 0) {
+			continue
+		}
+		u := Pt{dx / l, dy / l}
+		if have && prev.X*u.X+prev.Y*u.Y < cosLim {
+			return false
+		}
+		prev, have = u, true
+	}
+	return true
+}
+
+func quadStroke(out []Pt, p0, c, p1 Pt, tol, cosStep float64, depth int) []Pt {
+	if depth == 0 || (math.Hypot(p0.X-2*c.X+p1.X, p0.Y-2*c.Y+p1.Y) <= 4*tol && polyTurnOK(cosStep, [4]Pt{p0, c, p1}, 3)) {
+		return append(out, p1)
+	}
+	m0, m1 := midPt(p0, c), midPt(c, p1)
+	mid := midPt(m0, m1)
+	out = quadStroke(out, p0, m0, mid, tol, cosStep, depth-1)
+	return quadStroke(out, mid, m1, p1, tol, cosStep, depth-1)
+}
+
+func cubicStroke(out []Pt, p0, c1, c2, p1 Pt, tol, cosHalf float64, depth int) []Pt {
+	d1 := math.Hypot(p0.X-2*c1.X+c2.X, p0.Y-2*c1.Y+c2.Y)
+	d2 := math.Hypot(c1.X-2*c2.X+p1.X, c1.Y-2*c2.Y+p1.Y)
+	if depth == 0 || (0.75*max(d1, d2) <= tol && polyTurnOK(cosHalf, [4]Pt{p0, c1, c2, p1}, 4)) {
+		return append(out, p1)
+	}
+	p01, p12, p23 := midPt(p0, c1), midPt(c1, c2), midPt(c2, p1)
+	p012, p123 := midPt(p01, p12), midPt(p12, p23)
+	mid := midPt(p012, p123)
+	out = cubicStroke(out, p0, p01, p012, mid, tol, cosHalf, depth-1)
+	return cubicStroke(out, mid, p123, p23, p1, tol, cosHalf, depth-1)
+}
+
+func arcSteps(r, sweep, tol, hw float64) int {
+	n := 1
+	if hw > 0 {
+		rStep := r + hw
+		if rStep < math.MaxFloat64-tol {
+			step := 2 * math.Acos(max(-1, rStep/(rStep+tol)))
+			n = segments(math.Abs(sweep) / step)
+		} else {
+			n = maxCurveSegments
+		}
+	} else if r > tol/2 {
+		// A chord spanning step radians sags r(1-cos(step/2)) <= tol.
+		step := 2 * math.Acos(max(-1, 1-tol/r))
+		n = segments(math.Abs(sweep) / step)
+	}
+	return max(n, int(math.Ceil(math.Abs(sweep)/(math.Pi/2)))) // at least 4 per turn
+}
+
+// arc appends the points of an arc after its start point.
+func arc(out []Pt, c Pt, r, a0, a1, tol, hw float64) []Pt {
+	sweep := max(-2*math.Pi, min(2*math.Pi, a1-a0))
+	if sweep == 0 || r == 0 {
+		return out
+	}
+	n := arcSteps(r, sweep, tol, hw)
+	for i := 1; i <= n; i++ {
+		a := a0 + sweep*float64(i)/float64(n)
+		out = append(out, Pt{c.X + r*math.Cos(a), c.Y + r*math.Sin(a)})
+	}
+	if math.Abs(sweep) == 2*math.Pi {
+		out[len(out)-1] = out[len(out)-1-n]
+	}
+	return out
+}
+
+// affineArc appends the points of an affine-transformed arc (elliptical arc)
+// after its start point.
+func affineArc(out []Pt, c Pt, ux, uy, vx, vy, rEff, a0, a1, tol, hw float64) []Pt {
+	sweep := max(-2*math.Pi, min(2*math.Pi, a1-a0))
+	if sweep == 0 || rEff == 0 {
+		return out
+	}
+	n := arcSteps(rEff, sweep, tol, hw)
+	for i := 1; i <= n; i++ {
+		a := a0 + sweep*float64(i)/float64(n)
+		cs, sn := math.Cos(a), math.Sin(a)
+		out = append(out, Pt{c.X + ux*cs + vx*sn, c.Y + uy*cs + vy*sn})
+	}
+	if math.Abs(sweep) == 2*math.Pi {
+		out[len(out)-1] = out[len(out)-1-n]
+	}
+	return out
+}

@@ -1,0 +1,407 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const defaultLockPollInterval = 5 * time.Second
+
+// LockMeta describes the active holder of the host-wide exclusive test lock
+// and is stored in the companion `<lockPath>.meta.json` file.
+type LockMeta struct {
+	PID       int    `json:"pid"`
+	Hostname  string `json:"hostname,omitempty"`
+	Step      string `json:"step,omitempty"`
+	Tier      string `json:"tier,omitempty"`
+	Worktree  string `json:"worktree,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	Rev       string `json:"rev,omitempty"`
+	StartedAt string `json:"started_at"`
+}
+
+// ExclusiveLock represents an active host-wide kernel exclusive (LOCK_EX) or
+// shared (LOCK_SH) lock. The underlying lock file itself is never removed so
+// all processes serialize on the same inode without delete/recreate races.
+type ExclusiveLock struct {
+	mu        sync.Mutex
+	path      string
+	file      *os.File
+	exclusive bool
+}
+
+// Release removes the companion metadata (for exclusive locks only) while still
+// holding the kernel lock, then releases the kernel lock and closes the file
+// descriptor. Safe for concurrent and repeated calls.
+func (l *ExclusiveLock) Release() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file == nil {
+		return
+	}
+	if l.exclusive {
+		_ = os.Remove(lockMetaPath(l.path))
+	}
+	_ = unlockFileOS(l.file)
+	_ = l.file.Close()
+	l.file = nil
+}
+
+// ResolveExclusiveLockPath returns the configured AMBI_TEST_LOCK_FILE or the
+// host-wide UID-private exclusive lock path.
+func ResolveExclusiveLockPath(cfg *Config) string {
+	if cfg != nil {
+		if v := strings.TrimSpace(cfg.Get("AMBI_TEST_LOCK_FILE")); v != "" {
+			return v
+		}
+	}
+	return defaultExclusiveLockPath()
+}
+
+// ResolveLockWait resolves AMBI_TEST_LOCK_WAIT. When unset or empty, it inherits
+// fallback (typically AMBI_TEST_BENCH_WAIT, default 10m). Explicit "0" returns 0.
+func ResolveLockWait(cfg *Config, fallback time.Duration) (time.Duration, error) {
+	if cfg == nil {
+		return fallback, nil
+	}
+	raw := strings.TrimSpace(cfg.Get("AMBI_TEST_LOCK_WAIT"))
+	if raw == "" {
+		return fallback, nil
+	}
+	return parseWaitDuration(raw)
+}
+
+func parseWaitDuration(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("negative duration %q", raw)
+	}
+	return d, nil
+}
+
+// BuildLockMeta populates metadata for the current process and worktree.
+func BuildLockMeta(workDir, step, tier, rev string, now time.Time) LockMeta {
+	absWork := workDir
+	if workDir != "" {
+		if a, err := filepath.Abs(workDir); err == nil {
+			absWork = a
+		}
+	}
+	host, _ := os.Hostname()
+	branch := ""
+	if workDir != "" {
+		cmd := exec.Command("git", "rev-parse", "--abbrev-ref", "HEAD")
+		cmd.Dir = workDir
+		if out, err := cmd.Output(); err == nil {
+			branch = strings.TrimSpace(string(out))
+		}
+		if rev == "" {
+			rCmd := exec.Command("git", "rev-parse", "HEAD")
+			rCmd.Dir = workDir
+			if out, err := rCmd.Output(); err == nil {
+				rev = strings.TrimSpace(string(out))
+			}
+		}
+	}
+	return LockMeta{
+		PID:       os.Getpid(),
+		Hostname:  host,
+		Step:      step,
+		Tier:      tier,
+		Worktree:  absWork,
+		Branch:    branch,
+		Rev:       rev,
+		StartedAt: now.UTC().Format(time.RFC3339),
+	}
+}
+
+// AcquireLock acquires a host-wide kernel lock at path: exclusive=true takes an
+// exclusive write lock (LOCK_EX) and writes companion metadata; exclusive=false
+// takes a shared read lock (LOCK_SH) without touching companion metadata.
+// When wait == 0, contention fails immediately with holder details.
+// When wait > 0, it polls every 5s until acquired or the wait budget expires.
+func AcquireLock(path string, exclusive bool, meta LockMeta, wait time.Duration, out io.Writer) (*ExclusiveLock, error) {
+	return acquireLockWith(path, exclusive, meta, wait, defaultLockPollInterval, out, time.Now, time.Sleep)
+}
+
+func acquireLockWith(
+	path string,
+	exclusive bool,
+	meta LockMeta,
+	wait time.Duration,
+	pollInterval time.Duration,
+	out io.Writer,
+	now func() time.Time,
+	sleepFn func(time.Duration),
+) (*ExclusiveLock, error) {
+	if path == "" {
+		return nil, errors.New("lock path is empty")
+	}
+	if pollInterval <= 0 {
+		pollInterval = defaultLockPollInterval
+	}
+	if now == nil {
+		now = time.Now
+	}
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
+	if err := ensureLockDirOS(filepath.Dir(path)); err != nil {
+		return nil, fmt.Errorf("create lock dir: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open lock file %s: %w", path, err)
+	}
+	setCloseOnExecOS(f)
+
+	var waited time.Duration
+	for {
+		locked, err := tryLockFileOS(f, exclusive)
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("lock %s: %w", path, err)
+		}
+		if locked {
+			if exclusive {
+				if meta.PID == 0 {
+					meta.PID = os.Getpid()
+				}
+				if meta.StartedAt == "" {
+					meta.StartedAt = now().UTC().Format(time.RFC3339)
+				}
+				data, err := json.MarshalIndent(meta, "", "  ")
+				if err != nil {
+					_ = unlockFileOS(f)
+					_ = f.Close()
+					return nil, fmt.Errorf("marshal lock metadata: %w", err)
+				}
+				data = append(data, '\n')
+				if err := writeFileAtomic(lockMetaPath(path), data); err != nil {
+					_ = unlockFileOS(f)
+					_ = f.Close()
+					return nil, fmt.Errorf("write lock metadata %s: %w", lockMetaPath(path), err)
+				}
+			}
+			return &ExclusiveLock{path: path, file: f, exclusive: exclusive}, nil
+		}
+
+		holder := formatLockMeta(conflictHolderMeta(f, path, exclusive), now())
+		if wait <= 0 {
+			_ = f.Close()
+			return nil, fmt.Errorf("exclusive lock %s is held (%s); wait or set AMBI_TEST_LOCK_WAIT (e.g. 15m)", path, holder)
+		}
+		remaining := wait - waited
+		if remaining <= 0 {
+			_ = f.Close()
+			return nil, fmt.Errorf("timed out after %s waiting for exclusive lock %s (%s)", waited.Round(time.Second), path, holder)
+		}
+		if out != nil {
+			fmt.Fprintf(out, "lock: waiting for %s (%s, remaining %s)\n", path, holder, remaining.Round(time.Second))
+		}
+		sleepFor := min(pollInterval, remaining)
+		before := now()
+		sleepFn(sleepFor)
+		step := now().Sub(before)
+		if step < sleepFor {
+			step = sleepFor
+		}
+		waited += step
+	}
+}
+
+// ProbeExclusiveLock checks without blocking whether an active exclusive lock
+// (LOCK_EX) currently blocks a shared lock probe at path, and returns any
+// companion metadata. It never creates the lock file when absent.
+func ProbeExclusiveLock(path string) (bool, LockMeta, error) {
+	return probeLockConflict(path, false)
+}
+
+// probeLockConflict checks without blocking whether acquiring a lock in the
+// requested mode (exclusive=true probes LOCK_EX and detects both LOCK_EX and
+// LOCK_SH holders; exclusive=false probes LOCK_SH and detects LOCK_EX holders)
+// would conflict. It never creates path when absent.
+func probeLockConflict(path string, wantExclusive bool) (bool, LockMeta, error) {
+	if !hasKernelProcessLock() || path == "" {
+		return false, LockMeta{}, nil
+	}
+	flags := os.O_RDONLY
+	if wantExclusive {
+		// Windows LockFileEx LOCKFILE_EXCLUSIVE_LOCK requires write access; Unix
+		// flock also accepts O_RDWR on mode 0600 lock files.
+		flags = os.O_RDWR
+	}
+	f, err := os.OpenFile(path, flags, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, LockMeta{}, nil
+		}
+		return false, LockMeta{}, err
+	}
+	locked, err := tryLockFileOS(f, wantExclusive)
+	if err != nil {
+		_ = f.Close()
+		return false, LockMeta{}, err
+	}
+	if locked {
+		_ = unlockFileOS(f)
+		_ = f.Close()
+		return false, LockMeta{}, nil
+	}
+	meta := conflictHolderMeta(f, path, wantExclusive)
+	_ = f.Close()
+	return true, meta, nil
+}
+
+// waitForLockProbeWith waits up to wait for any conflicting lock (LOCK_EX when
+// wantExclusive is false, or either LOCK_EX or LOCK_SH when wantExclusive is true)
+// to release before waitQuiet("startup") runs, returning the wait duration consumed.
+func waitForLockProbeWith(
+	path string,
+	wantExclusive bool,
+	wait time.Duration,
+	pollInterval time.Duration,
+	out io.Writer,
+	now func() time.Time,
+	sleepFn func(time.Duration),
+) (time.Duration, error) {
+	if pollInterval <= 0 {
+		pollInterval = defaultLockPollInterval
+	}
+	if now == nil {
+		now = time.Now
+	}
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
+	var waited time.Duration
+	for {
+		held, meta, err := probeLockConflict(path, wantExclusive)
+		if err != nil {
+			return waited, fmt.Errorf("probe lock %s: %w", path, err)
+		}
+		if !held {
+			return waited, nil
+		}
+		holder := formatLockMeta(meta, now())
+		if wait <= 0 {
+			return waited, fmt.Errorf("exclusive lock %s is held (%s); wait or set AMBI_TEST_LOCK_WAIT (e.g. 15m)", path, holder)
+		}
+		remaining := wait - waited
+		if remaining <= 0 {
+			return waited, fmt.Errorf("timed out after %s waiting for exclusive lock %s (%s)", waited.Round(time.Second), path, holder)
+		}
+		if out != nil {
+			fmt.Fprintf(out, "lock: waiting for active lock %s (%s, remaining %s)\n", path, holder, remaining.Round(time.Second))
+		}
+		sleepFor := min(pollInterval, remaining)
+		before := now()
+		sleepFn(sleepFor)
+		step := now().Sub(before)
+		if step < sleepFor {
+			step = sleepFor
+		}
+		waited += step
+	}
+}
+
+func lockMetaPath(lockPath string) string {
+	return lockPath + ".meta.json"
+}
+
+func readLockMeta(lockPath string) (LockMeta, bool) {
+	data, err := os.ReadFile(lockMetaPath(lockPath))
+	if err != nil {
+		return LockMeta{}, false
+	}
+	var meta LockMeta
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return LockMeta{}, false
+	}
+	return meta, true
+}
+
+func readLockMetaWithRetry(lockPath string) (LockMeta, bool) {
+	if meta, ok := readLockMeta(lockPath); ok {
+		return meta, true
+	}
+	for range 3 {
+		time.Sleep(15 * time.Millisecond)
+		if meta, ok := readLockMeta(lockPath); ok {
+			return meta, true
+		}
+	}
+	return LockMeta{}, false
+}
+
+// conflictHolderMeta returns companion metadata when an active LOCK_EX holder
+// causes the conflict, and returns LockMeta{} when wantExclusive failed only
+// because active LOCK_SH holder(s) hold the lock (ignoring any stale .meta.json
+// left behind by a previously SIGKILLed LOCK_EX holder).
+func conflictHolderMeta(f *os.File, path string, wantExclusive bool) LockMeta {
+	if wantExclusive {
+		if shOK, err := tryLockFileOS(f, false); err == nil && shOK {
+			_ = unlockFileOS(f)
+			return LockMeta{}
+		}
+	}
+	meta, _ := readLockMetaWithRetry(path)
+	return meta
+}
+
+func formatLockMeta(meta LockMeta, now time.Time) string {
+	if meta.PID == 0 && meta.Step == "" && meta.Worktree == "" {
+		return "active shared lock(s) or holder metadata unavailable"
+	}
+	var parts []string
+	if meta.PID > 0 {
+		parts = append(parts, fmt.Sprintf("pid=%d", meta.PID))
+	}
+	if meta.Step != "" {
+		parts = append(parts, "step="+meta.Step)
+	}
+	if meta.Tier != "" {
+		parts = append(parts, "tier="+meta.Tier)
+	}
+	if meta.Branch != "" {
+		parts = append(parts, "branch="+meta.Branch)
+	}
+	if meta.Rev != "" {
+		rev := meta.Rev
+		if len(rev) > 12 {
+			rev = rev[:12]
+		}
+		parts = append(parts, "rev="+rev)
+	}
+	if meta.Worktree != "" {
+		parts = append(parts, "worktree="+meta.Worktree)
+	}
+	if meta.Hostname != "" {
+		parts = append(parts, "host="+meta.Hostname)
+	}
+	if meta.StartedAt != "" {
+		if started, err := time.Parse(time.RFC3339, meta.StartedAt); err == nil {
+			elapsed := max(now.Sub(started), 0)
+			parts = append(parts, "running="+elapsed.Round(time.Second).String())
+		}
+	}
+	return strings.Join(parts, " ")
+}

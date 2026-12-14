@@ -1,0 +1,625 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package wayland
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
+	"github.com/linuxsong/ambi/internal/platform/linuxwpe"
+	"golang.org/x/sys/unix"
+)
+
+// Platform owns one connection and the default event queue. WSI uses its own
+// queue on the same connection. Only Post and Quit run off the UI thread.
+type Platform struct {
+	*linuxdesktop.Services
+	wpe                                               *linuxwpe.Manager
+	settings                                          linuxdesktop.PortalSettings
+	appearanceChanged, scrollbarChanged, prefsChanged func()
+	hasLastPref                                       bool
+	lastPrefSnap                                      platform.SystemPreferencesSnapshot
+
+	clipboardState
+	cursorState
+	activationState
+	pendingOutbound map[*pendingOutboundItem]struct{}
+	identity        platform.AppIdentity
+	client          *client
+	dispatchSingle  func(display, queue uintptr) int32
+	display         uintptr
+	registry        uintptr
+	err             error
+	running         bool
+
+	compositor, shell, viewporter                   uintptr
+	fractional, decorations, presentation           uintptr
+	textInputManager, gestureManager, tabletManager uintptr
+	fifo, imeTrace                                  bool
+
+	globals map[uint32]string
+	outputs map[uintptr]*output
+	windows map[uintptr]*window
+	input   *input
+
+	proxies map[uintptr]struct{}
+	tokens  map[uintptr]uintptr
+
+	feedbackQueue          uintptr // dedicated wl_event_queue for render-thread frame/presentation feedback
+	presentationWrapper    uintptr // wl_proxy wrapper of presentation bound to feedbackQueue
+	presentationClockID    int32   // POSIX clockid_t reported by wp_presentation.clock_id
+	hasPresentationClockID bool
+	clockNow               func(int32) (int64, error) // nil uses unix.ClockGettime; overridable in tests
+
+	feedbackMu     sync.Mutex
+	feedbackTokens map[uintptr]uintptr
+
+	wake               [2]int
+	mu                 sync.Mutex
+	posted             []func()
+	dead               bool
+	shuttingDown       bool
+	quit               atomic.Bool
+	renderAbandoned    atomic.Bool
+	activeDestroyHolds atomic.Int32
+}
+
+var _ platform.ShutdownSafety = (*Platform)(nil)
+var _ platform.FatalMessageBox = (*Platform)(nil)
+
+// MarkRenderThreadAbandoned implements platform.ShutdownSafety.
+func (p *Platform) MarkRenderThreadAbandoned() {
+	p.renderAbandoned.Store(true)
+}
+
+// New probes the registry and Vulkan WSI on the connection that Run will
+// dispatch. The probe surface has no role and is never shown or committed.
+func New(checkSurface func(platform.SurfaceTarget) error) (platform.Platform, error) {
+	p, err := newConnection()
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			p.shutdown()
+		}
+	}()
+	if !p.fifo {
+		return nil, errors.New("wp_fifo_manager_v1 is missing; no validated FIFO presentation path")
+	}
+	surface := p.create(p.compositor, 0, "wl_surface", 0)
+	if surface == 0 {
+		return nil, p.err
+	}
+	err = checkSurface(platform.SurfaceTarget{Kind: platform.SurfaceWayland, WaylandDisplay: p.display, WaylandSurface: surface})
+	p.release(surface, 0)
+	if err != nil {
+		return nil, fmt.Errorf("FIFO presentation: %w", err)
+	}
+	p.startDesktopServices()
+	ok = true
+	return p, nil
+}
+
+// newConnection initializes the event queue and core Wayland objects.
+func newConnection() (*Platform, error) {
+	client, err := loadClient()
+	if err != nil {
+		return nil, err
+	}
+	display := client.connect(0)
+	if display == 0 {
+		return nil, errors.New("cannot connect to Wayland display")
+	}
+	p := &Platform{
+		client: client, display: display, imeTrace: waylandIMETrace(), wake: [2]int{-1, -1},
+		dispatchSingle: loadSingleDispatch(),
+		globals:        make(map[uint32]string), outputs: make(map[uintptr]*output), windows: make(map[uintptr]*window),
+		proxies: make(map[uintptr]struct{}), tokens: make(map[uintptr]uintptr),
+		feedbackTokens: make(map[uintptr]uintptr),
+	}
+	if client.createQueue != nil {
+		p.feedbackQueue = client.createQueue(display)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			p.shutdown()
+		}
+	}()
+	if err := unix.Pipe2(p.wake[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+		return nil, err
+	}
+	p.input, err = newInput(p)
+	if err != nil {
+		return nil, err
+	}
+	p.registry = p.create(display, 1, "wl_registry", 0)
+	p.listen(p.registry, p.registryEvent)
+	if client.roundtrip(display) < 0 || client.roundtrip(display) < 0 {
+		return nil, p.connectionError()
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
+	if p.compositor == 0 || p.shell == 0 {
+		return nil, errors.New("wl_compositor and xdg_wm_base are required")
+	}
+	ok = true
+	return p, nil
+}
+
+func (p *Platform) bind(id uint32, name string, version uint32) uintptr {
+	i := descriptions().interfaces[name]
+	version = min(version, uint32(i.version))
+	return p.construct(p.registry, 0, name, version, []uintptr{uintptr(id), ptrValue(i.name), uintptr(version), 0})
+}
+func (p *Platform) registryEvent(op uint32, args []uintptr) {
+	id := uint32(args[0])
+	if op == 1 {
+		switch p.globals[id] {
+		case "wl_seat":
+			p.input.removeSeat(id)
+		case "wl_output":
+			for proxy, o := range p.outputs {
+				if o.id == id {
+					delete(p.outputs, proxy)
+					for _, w := range p.windows {
+						w.outputLeft(proxy)
+					}
+					if o.version >= 3 {
+						p.release(proxy, 0)
+					} else {
+						p.destroy(proxy)
+					}
+					break
+				}
+			}
+		case "wp_fifo_manager_v1":
+			p.err = errors.New("wayland: compositor withdrew FIFO presentation support")
+		}
+		delete(p.globals, id)
+		return
+	}
+	name := nativeString(args[1])
+	version := uint32(args[2])
+	p.globals[id] = name
+	switch name {
+	case "zwp_tablet_manager_v2":
+		p.tabletManager = p.bind(id, name, 1)
+		for _, seat := range p.input.seats {
+			seat.bindTablet()
+		}
+	case "zwp_pointer_gestures_v1":
+		p.gestureManager = p.bind(id, name, version)
+		for _, seat := range p.input.seats {
+			seat.bindPinch()
+		}
+	case "xdg_activation_v1":
+		p.activationManager = p.bind(id, name, 1)
+	case "zwp_text_input_manager_v3":
+		p.textInputManager = p.bind(id, name, 1)
+		for _, seat := range p.input.seats {
+			seat.bindTextInput()
+		}
+	case "wl_shm":
+		p.shm = p.bind(id, name, 1)
+	case "wp_cursor_shape_manager_v1":
+		p.shapeManager = p.bind(id, name, 1)
+		for _, seat := range p.input.seats {
+			seat.bindCursorShape()
+		}
+	case "wl_data_device_manager":
+		p.dataDeviceManager = p.bind(id, name, version)
+		for _, seat := range p.input.seats {
+			seat.bindDataDevice()
+		}
+	case "wl_compositor":
+		p.compositor = p.bind(id, name, version)
+	case "xdg_wm_base":
+		p.shell = p.bind(id, name, version)
+		p.listen(p.shell, func(op uint32, a []uintptr) {
+			if op == 0 {
+				p.send(p.shell, 3, a[0])
+			}
+		})
+	case "wp_fifo_manager_v1":
+		p.fifo = true // The WSI owns the per-surface FIFO object.
+	case "wp_viewporter":
+		p.viewporter = p.bind(id, name, version)
+	case "wp_fractional_scale_manager_v1":
+		if os.Getenv("AMBI_WAYLAND_DISABLE_FRACTIONAL_SCALE") != "1" {
+			p.fractional = p.bind(id, name, version)
+		}
+	case "zxdg_decoration_manager_v1":
+		p.decorations = p.bind(id, name, version)
+	case "wp_presentation":
+		p.presentation = p.bind(id, name, version)
+		if p.presentation != 0 {
+			p.listen(p.presentation, func(op uint32, a []uintptr) {
+				if op == 0 {
+					p.presentationClockID = int32(uint32(a[0]))
+					p.hasPresentationClockID = true
+				}
+			})
+			p.presentationWrapper = p.newWrapper(p.presentation)
+		}
+	case "wl_output":
+		p.addOutput(id, version)
+	case "wl_seat":
+		p.input.addSeat(id, p.bind(id, name, version), min(version, uint32(descriptions().interfaces[name].version)))
+	}
+}
+func (p *Platform) connectionError() error {
+	if n := p.client.displayError(p.display); n != 0 {
+		return fmt.Errorf("wayland display: %w", syscall.Errno(n))
+	}
+	return errors.New("Wayland display connection lost")
+}
+func (p *Platform) Run(ready func()) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if p.running || p.display == 0 {
+		return errors.New("wayland: Run called more than once")
+	}
+	p.running = true
+	defer p.shutdown()
+	sig := make(chan os.Signal, 1)
+	done := make(chan struct{})
+	signal.Notify(sig, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	defer close(done)
+	go func() {
+		select {
+		case <-done:
+		case <-sig:
+			signal.Stop(sig)
+			p.Post(func() {
+				if h := p.Services.AppHandler; h != nil {
+					h.Terminate()
+				}
+				p.Quit()
+			})
+		}
+	}()
+	if ready != nil {
+		ready()
+	}
+	for !p.quit.Load() && p.err == nil {
+		p.iterate()
+	}
+	return p.err
+}
+
+// libwayland 1.25 added nonblocking single-event dispatch. Older clients
+// only offer a bulk dispatch, which cannot be interrupted between events.
+func loadSingleDispatch() func(display, queue uintptr) int32 {
+	lib, err := purego.Dlopen("libwayland-client.so.0", purego.RTLD_NOW|purego.RTLD_LOCAL)
+	if err != nil {
+		return nil
+	}
+	defer purego.Dlclose(lib) // loadClient retains the original handle.
+	main, err := purego.Dlsym(lib, "wl_display_dispatch_pending_single")
+	if err != nil {
+		return nil
+	}
+	feedback, err := purego.Dlsym(lib, "wl_display_dispatch_queue_pending_single")
+	if err != nil {
+		return nil
+	}
+	var dispatch func(uintptr) int32
+	var dispatchQueue func(uintptr, uintptr) int32
+	purego.RegisterFunc(&dispatch, main)
+	purego.RegisterFunc(&dispatchQueue, feedback)
+	return func(display, queue uintptr) int32 {
+		if queue == 0 {
+			return dispatch(display)
+		}
+		return dispatchQueue(display, queue)
+	}
+}
+
+// Give each queue its own budget so input cannot crowd out frame feedback.
+const maxEventsPerQueue = 64
+
+func (p *Platform) dispatchBatch(queue uintptr) bool {
+	if p.dispatchSingle == nil {
+		if queue == 0 {
+			return p.client.dispatchPending(p.display) >= 0
+		}
+		return p.client.dispatchQueuePending(p.display, queue) >= 0
+	}
+	for range maxEventsPerQueue {
+		if n := p.dispatchSingle(p.display, queue); n <= 0 {
+			return n == 0
+		}
+	}
+	return true
+}
+
+func (p *Platform) iterate() {
+	p.mu.Lock()
+	if len(p.posted) > 0 && p.wake[0] >= 0 {
+		p.drainWakeLocked()
+	}
+	q := p.posted
+	p.posted = nil
+	p.mu.Unlock()
+	// A key release or focus loss read in the previous poll must cancel
+	// a repeat tick even when the timer woke the loop in the same poll.
+	if !p.dispatchBatch(0) {
+		p.err = p.connectionError()
+		return
+	}
+	for _, fn := range q {
+		fn()
+	}
+	// Never hold feedbackMu across dispatchQueuePending: feedback listeners
+	// lock feedbackMu briefly to remove finished proxies and unlock before
+	// updating UI pacing/clock state.
+	if p.feedbackQueue != 0 && (p.dispatchSingle != nil || p.client.dispatchQueuePending != nil) {
+		if !p.dispatchBatch(p.feedbackQueue) {
+			p.err = p.connectionError()
+			return
+		}
+	}
+	now := time.Now()
+	for _, w := range p.windows {
+		w.tick(now)
+	}
+	if p.quit.Load() || p.err != nil {
+		return
+	}
+	var next time.Time
+	for _, w := range p.windows {
+		due := w.nextFrame()
+		if !due.IsZero() && (next.IsZero() || due.Before(next)) {
+			next = due
+		}
+	}
+	reading := p.prepareReadAll()
+	events := int16(unix.POLLIN)
+	if p.client.flush(p.display) < 0 {
+		if p.client.displayError(p.display) != 0 {
+			if reading {
+				p.client.cancelRead(p.display)
+			}
+			p.err = p.connectionError()
+			return
+		}
+		events |= unix.POLLOUT
+	}
+	if !reading {
+		// Pending events force another turn. Service GLib timers without
+		// sleeping or touching the display fd until both queues are empty.
+		if p.wpe.Active() {
+			if _, err := p.wpe.PrepareAndPoll(nil, 0); err != nil && err != unix.EINTR {
+				p.err = err
+				return
+			}
+			p.wpe.CheckAndDispatch()
+		}
+		return
+	}
+	fds := [2]unix.PollFd{{Fd: p.client.fd(p.display), Events: events}, {Fd: int32(p.wake[0]), Events: unix.POLLIN}}
+	wpeActive := p.wpe != nil && p.wpe.Active()
+	var err error
+	if wpeActive {
+		maxWait := time.Duration(-1)
+		if !next.IsZero() {
+			maxWait = max(0, time.Until(next))
+		}
+		_, err = p.wpe.PrepareAndPoll(fds[:], maxWait)
+	} else {
+		var timeout *unix.Timespec
+		if !next.IsZero() {
+			t := unix.NsecToTimespec(int64(max(0, time.Until(next))))
+			timeout = &t
+		}
+		_, err = unix.Ppoll(fds[:], timeout, nil)
+	}
+	if err != nil || fds[0].Revents&unix.POLLIN == 0 {
+		p.client.cancelRead(p.display)
+	} else if p.client.readEvents(p.display) < 0 {
+		if wpeActive {
+			p.wpe.ReleasePoll()
+		}
+		p.err = p.connectionError()
+		return
+	}
+	if err != nil && err != unix.EINTR {
+		if wpeActive {
+			p.wpe.ReleasePoll()
+		}
+		p.err = err
+		return
+	}
+	if fds[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+		if wpeActive {
+			p.wpe.ReleasePoll()
+		}
+		p.err = p.connectionError()
+		return
+	}
+	if wpeActive {
+		p.wpe.CheckAndDispatch()
+	}
+	if fds[1].Revents != 0 || (p.wake[0] >= 0 && p.hasPosted()) {
+		p.mu.Lock()
+		p.drainWakeLocked()
+		p.mu.Unlock()
+	}
+}
+func (p *Platform) hasPosted() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.posted) > 0
+}
+func (p *Platform) drainWakeLocked() {
+	if p.wake[0] < 0 {
+		return
+	}
+	var buf [64]byte
+	for {
+		if n, err := unix.Read(p.wake[0], buf[:]); n <= 0 || err != nil {
+			break
+		}
+	}
+}
+func (p *Platform) Post(fn func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.dead || fn == nil {
+		return
+	}
+	p.posted = append(p.posted, fn)
+	if len(p.posted) == 1 {
+		p.wakeLoop()
+	}
+}
+func (p *Platform) wakeLoop() {
+	for {
+		_, err := unix.Write(p.wake[1], []byte{1})
+		if err != unix.EINTR {
+			return
+		}
+	}
+}
+func (p *Platform) prepareReadAll() bool {
+	if p.client.prepareRead(p.display) < 0 {
+		return false
+	}
+	if p.feedbackQueue != 0 && p.client.prepareReadQueue != nil {
+		if p.client.prepareReadQueue(p.display, p.feedbackQueue) < 0 {
+			p.client.cancelRead(p.display)
+			return false
+		}
+		// Keep a single read reservation across both queues; cancel the extra count.
+		p.client.cancelRead(p.display)
+	}
+	return true
+}
+
+func (p *Platform) Quit() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.quit.Store(true)
+	if !p.dead {
+		p.wakeLoop()
+	}
+}
+func (p *Platform) skipNativeCleanup() bool {
+	return p != nil && (p.renderAbandoned.Load() || (p.shuttingDown && p.activeDestroyHolds.Load() > 0))
+}
+
+func (p *Platform) shutdown() {
+	p.shuttingDown = true
+	if p.Services != nil {
+		p.Services.Close()
+	}
+	windows := make([]*window, 0, len(p.windows))
+	for _, w := range p.windows {
+		windows = append(windows, w)
+	}
+	for _, w := range windows {
+		w.Close()
+	}
+	p.cancelPendingExternalActivations()
+	p.flushPendingOutbound()
+	p.finishClipboard()
+	if p.wpe != nil {
+		p.wpe.Close()
+		p.wpe = nil
+	}
+	p.cancelPendingExternalActivations()
+	p.flushPendingOutbound()
+	skipNativeCleanup := p.skipNativeCleanup()
+	if p.input != nil {
+		p.input.close(skipNativeCleanup)
+	}
+	if !skipNativeCleanup {
+		p.closeCursorThemes()
+		for _, w := range windows {
+			p.destroyWrapper(w.surfaceWrapper)
+			w.surfaceWrapper = 0
+		}
+		p.feedbackMu.Lock()
+		for proxy := range p.feedbackTokens {
+			p.destroyFeedbackLocked(proxy)
+		}
+		p.feedbackMu.Unlock()
+		p.destroyWrapper(p.presentationWrapper)
+		p.presentationWrapper = 0
+		// wl_display_disconnect only destroys libwayland's own display and queue.
+		for proxy := range p.proxies {
+			p.destroy(proxy)
+		}
+		if p.feedbackQueue != 0 && p.client.destroyQueue != nil {
+			p.client.destroyQueue(p.feedbackQueue)
+			p.feedbackQueue = 0
+		}
+		if p.display != 0 {
+			p.client.disconnect(p.display)
+			p.display = 0
+		}
+	}
+	p.mu.Lock()
+	p.dead = true
+	p.posted = nil
+	for _, fd := range p.wake {
+		if fd >= 0 {
+			unix.Close(fd)
+		}
+	}
+	p.mu.Unlock()
+}
+func (*Platform) SetMenus([]platform.Menu, func(string)) {}
+
+// SetIdentity implements platform.IdentityPlatform by recording the
+// application identity and updating xdg_toplevel app_id on existing windows.
+func (p *Platform) SetIdentity(id platform.AppIdentity) {
+	p.identity = id
+	if p.Services != nil {
+		p.Services.SetIdentity(id)
+	}
+	for _, w := range p.windows {
+		w.setAppID()
+	}
+}
+
+var _ platform.IdentityPlatform = (*Platform)(nil)
+var _ platform.ActivationTokenConsumer = (*Platform)(nil)
+var _ platform.NotificationPlatform = (*Platform)(nil)
+var _ platform.PermissionPlatform = (*Platform)(nil)
+var _ platform.ActivationPlatform = (*Platform)(nil)
+var _ platform.Launcher = (*Platform)(nil)
+var _ platform.ShellFiles = (*Platform)(nil)
+var _ platform.ShareTarget = (*Platform)(nil)
+
+func (p *Platform) sendString(proxy uintptr, op uint32, text string, following ...uintptr) {
+	b := append([]byte(text), 0)
+	var pin runtime.Pinner
+	pin.Pin(&b[0])
+	p.send(proxy, op, append([]uintptr{uintptr(unsafe.Pointer(&b[0]))}, following...)...)
+	pin.Unpin()
+}
+
+// DoubleClickInterval returns the interval used by this platform's click counter.
+func (p *Platform) DoubleClickInterval() time.Duration {
+	if p == nil {
+		return platform.DefaultDoubleClickInterval
+	}
+	return platform.ClampDoubleClickInterval(p.settings.DoubleClickInterval)
+}

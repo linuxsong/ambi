@@ -1,0 +1,496 @@
+//go:build unix
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// writeScript writes an executable sh script into dir.
+func writeScript(t *testing.T, dir, rel, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// waitPID waits for a script to record a PID in path.
+func waitPID(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(path); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no PID in %s", path)
+	return 0
+}
+
+func groupGone(pgid int) bool {
+	return errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH)
+}
+
+// killGroupOnCleanup keeps a failing test from leaking the script's group.
+func killGroupOnCleanup(t *testing.T, pidFile string) {
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 && !groupGone(pid) {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
+		}
+	})
+}
+
+func newExecTestRunner(t *testing.T, env ...string) *Runner {
+	t.Helper()
+	home := t.TempDir()
+	cfg, err := LoadConfig(DefaultManifest(), append([]string{
+		"HOME=" + home,
+		"PATH=" + os.Getenv("PATH"),
+		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(home, "none"),
+		"AMBI_TEST_STATE_DIR=" + filepath.Join(home, "state"),
+	}, env...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	r, err := NewRunner(DefaultManifest(), cfg, home, &out, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// A timed-out step's whole process group goes: the leader gets SIGTERM, a
+// grandchild that ignores SIGTERM and holds the output pipe gets SIGKILL
+// after the grace, and Wait does not block on the pipe it holds.
+func TestExecCmdTimeoutStopsProcessGroup(t *testing.T) {
+	dir := t.TempDir()
+	leaderPID := filepath.Join(dir, "leader.pid")
+	grandPID := filepath.Join(dir, "grandchild.pid")
+	killGroupOnCleanup(t, leaderPID)
+	script := writeScript(t, dir, "step.sh", `echo $$ >"$1"
+sh -c 'trap "" TERM; echo $$ >"$1"; exec sleep 60' sh "$2" &
+echo started
+sleep 60
+`)
+	r := newExecTestRunner(t)
+	r.stopGrace = 300 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	var out bytes.Buffer
+	start := time.Now()
+	rc := r.execCmdContext(ctx, nil, "", dir, nil, &out, []string{"/bin/sh", script, leaderPID, grandPID})
+	elapsed := time.Since(start)
+
+	if rc != 1 {
+		t.Fatalf("rc = %d, want 1\n%s", rc, out.String())
+	}
+	if !strings.Contains(out.String(), "started") || !strings.Contains(out.String(), "test.sh: stopped") {
+		t.Fatalf("output lacks the step output or the stop note:\n%s", out.String())
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("stopping took %v; the grandchild's pipe must not block past the grace", elapsed)
+	}
+	pgid := waitPID(t, leaderPID)
+	grandchild := waitPID(t, grandPID)
+	if !groupGone(pgid) {
+		t.Fatalf("process group %d still has members after the step", pgid)
+	}
+	if err := syscall.Kill(grandchild, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("grandchild %d survived the step: kill(0) = %v", grandchild, err)
+	}
+}
+
+// A leader that exits leaving a background process on its output still
+// succeeds, but the leftover process is stopped and reported.
+func TestExecCmdStopsLeftoverBackgroundProcess(t *testing.T) {
+	dir := t.TempDir()
+	leaderPID := filepath.Join(dir, "leader.pid")
+	grandPID := filepath.Join(dir, "grandchild.pid")
+	killGroupOnCleanup(t, leaderPID)
+	script := writeScript(t, dir, "step.sh", `echo $$ >"$1"
+sh -c 'trap "" TERM; echo $$ >"$1"; exec sleep 60' sh "$2" &
+while [ ! -s "$2" ]; do sleep 0.01; done
+echo done
+`)
+	r := newExecTestRunner(t)
+	r.stopGrace = 300 * time.Millisecond
+
+	var out bytes.Buffer
+	start := time.Now()
+	rc := r.execCmdContext(context.Background(), nil, "", dir, nil, &out, []string{"/bin/sh", script, leaderPID, grandPID})
+	if rc != 0 {
+		t.Fatalf("rc = %d, want 0\n%s", rc, out.String())
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("took %v", elapsed)
+	}
+	if !strings.Contains(out.String(), "left processes behind") {
+		t.Fatalf("missing leftover note:\n%s", out.String())
+	}
+	if pgid := waitPID(t, leaderPID); !groupGone(pgid) {
+		t.Fatalf("process group %d still has members", pgid)
+	}
+	if grandchild := waitPID(t, grandPID); !errors.Is(syscall.Kill(grandchild, 0), syscall.ESRCH) {
+		t.Fatalf("background process %d survived", grandchild)
+	}
+}
+
+// A timed-out step fails with a note in the summary, its process group is
+// gone, and the following steps still run (D2089).
+func TestRunTierStepTimeoutContinuesWithOtherSteps(t *testing.T) {
+	repo := initTestGitRepo(t)
+	work := t.TempDir()
+	leaderPID := filepath.Join(work, "leader.pid")
+	grandPID := filepath.Join(work, "grandchild.pid")
+	killGroupOnCleanup(t, leaderPID)
+	writeScript(t, repo, "scripts/check.sh", `echo $$ >`+leaderPID+`
+sh -c 'trap "" TERM; echo $$ >`+grandPID+`; exec sleep 60' &
+sleep 60
+`)
+	writeScript(t, repo, "scripts/verify-notify.sh", "echo notify ran\n")
+	r := newExecTestRunner(t,
+		"AMBI_TEST_STEPS=check notify",
+		"AMBI_TEST_STEP_TIMEOUT=3s",
+	)
+	r.RepoDir = repo
+	r.stopGrace = 300 * time.Millisecond
+	var out bytes.Buffer
+	r.Stdout, r.Stderr = &out, &out
+
+	start := time.Now()
+	if rc := r.RunTier(""); rc != 1 {
+		t.Fatalf("RunTier rc = %d, want 1\n%s", rc, out.String())
+	}
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Fatalf("RunTier took %v", elapsed)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"test.sh: check timed out after 3s",
+		"notify ran",
+		"(timed out after 3s)",
+		"test: FAIL",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("output lacks %q:\n%s", want, text)
+		}
+	}
+	var checkLine, notifyLine string
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "check" {
+			checkLine = line
+		}
+		if len(fields) >= 2 && fields[0] == "notify" {
+			notifyLine = line
+		}
+	}
+	if !strings.Contains(checkLine, "fail") || !strings.Contains(notifyLine, "pass") {
+		t.Fatalf("summary lines check=%q notify=%q", checkLine, notifyLine)
+	}
+	if pgid := waitPID(t, leaderPID); !groupGone(pgid) {
+		t.Fatalf("timed-out step left process group %d", pgid)
+	}
+	if grandchild := waitPID(t, grandPID); !errors.Is(syscall.Kill(grandchild, 0), syscall.ESRCH) {
+		t.Fatalf("timed-out step left grandchild %d", grandchild)
+	}
+	if _, err := ParseStepTimeout("soon"); err == nil {
+		t.Fatal("ParseStepTimeout accepted an invalid duration")
+	}
+	if d, err := ParseStepTimeout("0"); err != nil || d != 0 {
+		t.Fatalf("ParseStepTimeout(0) = %v, %v; want no limit", d, err)
+	}
+}
+
+// TestHelperRunCLI runs the CLI in a child process for the signal tests:
+// AMBI_TEST_HELPER_ARGS holds its arguments.
+func TestHelperRunCLI(t *testing.T) {
+	if os.Getenv("AMBI_TEST_HELPER_REPO") == "" {
+		t.Skip("helper process only")
+	}
+	args := strings.Fields(os.Getenv("AMBI_TEST_HELPER_ARGS"))
+	os.Exit(runCLI(args, os.Environ(), os.Getenv("AMBI_TEST_HELPER_REPO"), os.Stdout, os.Stderr))
+}
+
+// runnerProcess is the CLI running in a child process.
+type runnerProcess struct {
+	cmd    *exec.Cmd
+	out    bytes.Buffer
+	waited chan error
+}
+
+var hupStartMu sync.Mutex
+
+// startRunner starts the CLI on repo, through wrapper (such as nohup) when
+// given.
+func startRunner(t *testing.T, repo string, wrapper []string, env ...string) *runnerProcess {
+	t.Helper()
+	argv := append(slices.Clone(wrapper), os.Args[0], "-test.run=^TestHelperRunCLI$")
+	p := &runnerProcess{cmd: exec.Command(argv[0], argv[1:]...), waited: make(chan error, 1)}
+	p.cmd.Env = append(append(environWithoutAmbi(), "AMBI_TEST_HELPER_REPO="+repo), env...)
+	p.cmd.Stdout, p.cmd.Stderr = &p.out, &p.out
+	p.cmd.WaitDelay = 5 * time.Second
+	start := func() error {
+		if len(wrapper) == 0 && hupIgnored {
+			// Under non-interactive runners that start with SIGHUP ignored,
+			// temporarily catch SIGHUP across Start so Go's clearSignalHandlers/execve
+			// resets the child's SIGHUP disposition to SIG_DFL, then restore the
+			// parent's original disposition with Stop. Check package-init hupIgnored
+			// rather than signal.Ignored(syscall.SIGHUP): Go's runtime clears
+			// sig.ignored on Notify and does not set it back on Stop even though
+			// Stop restores the OS SIG_IGN handler.
+			hupStartMu.Lock()
+			defer hupStartMu.Unlock()
+			ch := make(chan os.Signal, 1)
+			signal.Notify(ch, syscall.SIGHUP)
+			defer signal.Stop(ch)
+		}
+		return p.cmd.Start()
+	}
+	if err := start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { p.waited <- p.cmd.Wait() }()
+	t.Cleanup(func() {
+		_ = p.cmd.Process.Kill()
+		p.waited <- <-p.waited
+	})
+	return p
+}
+
+// environWithoutAmbi is the test's environment without the runner's own
+// settings: a stage run (for example with AMBI_TEST_REV) must not steer the
+// runner a test starts.
+func environWithoutAmbi() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "AMBI_") && !strings.HasPrefix(kv, "_AMBI_") {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
+// waitPID waits for the step to record its PID in path and fails at once if
+// the runner exits first.
+func (p *runnerProcess) waitPID(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(path); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		select {
+		case err := <-p.waited:
+			p.waited <- err
+			t.Fatalf("runner exited (%v) before the step started\n%s", err, p.out.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatalf("no PID in %s\n%s", path, p.out.String())
+	return 0
+}
+
+// signalAndWait sends sig and returns the exit status.
+func (p *runnerProcess) signalAndWait(t *testing.T, sig os.Signal) int {
+	t.Helper()
+	if err := p.cmd.Process.Signal(sig); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	select {
+	case err = <-p.waited:
+		p.waited <- err
+	case <-time.After(30 * time.Second):
+		t.Fatalf("runner did not exit after %v\n%s", sig, p.out.String())
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("runner exit = %v after %v\n%s", err, sig, p.out.String())
+	}
+	return exitErr.ExitCode()
+}
+
+// SIGINT, SIGTERM or SIGHUP during a container step stops the step's process
+// group, removes the containers labelled with the run's session, and exits
+// with 128 plus the signal number.
+func TestRunnerInterruptStopsStepAndRemovesContainers(t *testing.T) {
+	for _, tc := range []struct {
+		sig  syscall.Signal
+		code int
+	}{
+		{syscall.SIGINT, 130},
+		{syscall.SIGTERM, 143},
+		{syscall.SIGHUP, 129},
+	} {
+		t.Run(tc.sig.String(), func(t *testing.T) {
+			repo := initTestGitRepo(t)
+			work := t.TempDir()
+			leaderPID := filepath.Join(work, "leader.pid")
+			grandPID := filepath.Join(work, "grandchild.pid")
+			killGroupOnCleanup(t, leaderPID)
+			dockerLog := filepath.Join(work, "docker.log")
+			bin := filepath.Join(work, "bin")
+			// The fake docker answers the host probe, lists the containers the
+			// fake container script "started" for its session, and records
+			// removals.
+			writeScript(t, bin, "docker", `log=`+dockerLog+`
+echo "$*" >>"$log"
+case "$1" in
+info) echo 8589934592; exit 0 ;;
+ps) for f in `+work+`/containers-*; do [ -e "$f" ] || continue; case "$*" in *"label=ambi.test.session=${f##*/containers-}"*) cat "$f" ;; esac; done ;;
+rm) shift; [ "$1" = -f ] && rm -f `+work+`/containers-* ;;
+esac
+exit 0
+`)
+			containerScript := writeScript(t, work, "linux/container-test.sh", `echo $$ >`+leaderPID+`
+sh -c 'echo $$ >`+grandPID+`; exec sleep 60' &
+printf 'c1\nc2\n' >`+work+`/containers-"$AMBI_TEST_SESSION"
+echo container step started
+sleep 60
+`)
+			p := startRunner(t, repo, nil,
+				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"HOME="+work,
+				"AMBI_TEST_LOCAL_CONFIG="+filepath.Join(work, "none"),
+				"AMBI_TEST_STATE_DIR="+filepath.Join(work, "state"),
+				"AMBI_TEST_LOCK_FILE="+filepath.Join(work, "gui.lock"),
+				"AMBI_TEST_STEPS=gui",
+				"AMBI_TEST_GUI_DARWIN=",
+				"AMBI_TEST_GUI_WINDOWS=",
+				"AMBI_TEST_GUI_LINUX="+containerScript+" all",
+			)
+			pgid := p.waitPID(t, leaderPID)
+			grandchild := p.waitPID(t, grandPID)
+			if code := p.signalAndWait(t, tc.sig); code != tc.code {
+				t.Fatalf("runner exit = %d after %v, want %d\n%s", code, tc.sig, tc.code, p.out.String())
+			}
+			if !groupGone(pgid) || !errors.Is(syscall.Kill(grandchild, 0), syscall.ESRCH) {
+				t.Fatalf("container step's processes survived %v (group %d, grandchild %d)", tc.sig, pgid, grandchild)
+			}
+			logData, _ := os.ReadFile(dockerLog)
+			if !strings.Contains(string(logData), "ps -aq --filter label=ambi.test.session=ambi-test-") || !strings.Contains(string(logData), "rm -f c1 c2") {
+				t.Fatalf("session containers not removed; docker calls:\n%s\nrunner output:\n%s", logData, p.out.String())
+			}
+			if leftovers, _ := filepath.Glob(filepath.Join(work, "containers-*")); len(leftovers) != 0 {
+				t.Fatalf("containers left: %v", leftovers)
+			}
+		})
+	}
+}
+
+// writeHangingNotify commits a scripts/verify-notify.sh that records its PID
+// and hangs, for runs in a temporary worktree of repo.
+func writeHangingNotify(t *testing.T, repo, pidFile string) {
+	t.Helper()
+	writeScript(t, repo, "scripts/verify-notify.sh", "echo $$ >"+pidFile+"\nsleep 60\n")
+	for _, args := range [][]string{{"add", "scripts"}, {"commit", "-q", "-m", "notify"}} {
+		c := exec.Command("git", args...)
+		c.Dir = repo
+		c.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+}
+
+// An interrupted full daily run records nothing: no last-result, bench-base
+// or last-pass, so stage is not blocked and the daily run can be repeated.
+func TestRunnerInterruptedDailyLeavesNoState(t *testing.T) {
+	repo := initTestGitRepo(t)
+	work := t.TempDir()
+	leaderPID := filepath.Join(work, "leader.pid")
+	killGroupOnCleanup(t, leaderPID)
+	writeHangingNotify(t, repo, leaderPID)
+	stateDir := filepath.Join(work, "state")
+	p := startRunner(t, repo, nil,
+		"HOME="+work,
+		"AMBI_TEST_LOCAL_CONFIG="+filepath.Join(work, "none"),
+		"AMBI_TEST_STATE_DIR="+stateDir,
+		"AMBI_TEST_HELPER_ARGS=daily",
+		"AMBI_TEST_STEPS_DAILY=daily-status notify",
+		"AMBI_TEST_DAILY_REV=HEAD",
+		"AMBI_TEST_DAILY_FETCH=0",
+	)
+	pgid := p.waitPID(t, leaderPID)
+	if code := p.signalAndWait(t, syscall.SIGINT); code != 130 {
+		t.Fatalf("runner exit = %d, want 130\n%s", code, p.out.String())
+	}
+	if !groupGone(pgid) {
+		t.Fatalf("notify step's process group %d survived", pgid)
+	}
+	for _, name := range []string{"last-result", "bench-base", "last-pass"} {
+		if _, err := os.Stat(filepath.Join(stateDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("interrupted daily wrote %s (stat err %v)\n%s", name, err, p.out.String())
+		}
+	}
+	list, err := exec.Command("git", "-C", repo, "worktree", "list", "--porcelain").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(list), "worktree "); n != 1 {
+		t.Fatalf("temporary worktree left after the interrupt:\n%s", list)
+	}
+}
+
+// Under nohup, SIGHUP leaves the run alone.
+func TestRunnerKeepsRunningOnIgnoredSIGHUP(t *testing.T) {
+	nohup, err := exec.LookPath("nohup")
+	if err != nil {
+		t.Skip("nohup not available")
+	}
+	repo := initTestGitRepo(t)
+	work := t.TempDir()
+	leaderPID := filepath.Join(work, "leader.pid")
+	killGroupOnCleanup(t, leaderPID)
+	writeHangingNotify(t, repo, leaderPID)
+	p := startRunner(t, repo, []string{nohup},
+		"HOME="+work,
+		"AMBI_TEST_LOCAL_CONFIG="+filepath.Join(work, "none"),
+		"AMBI_TEST_STATE_DIR="+filepath.Join(work, "state"),
+		"AMBI_TEST_STEPS=notify",
+	)
+	pgid := p.waitPID(t, leaderPID)
+	if err := p.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-p.waited:
+		p.waited <- err
+		t.Fatalf("runner exited on an ignored SIGHUP: %v\n%s", err, p.out.String())
+	case <-time.After(500 * time.Millisecond):
+	}
+	if groupGone(pgid) {
+		t.Fatal("the step stopped on an ignored SIGHUP")
+	}
+	if code := p.signalAndWait(t, syscall.SIGINT); code != 130 {
+		t.Fatalf("runner exit = %d after SIGINT, want 130\n%s", code, p.out.String())
+	}
+}

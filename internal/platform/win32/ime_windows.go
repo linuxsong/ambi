@@ -1,0 +1,377 @@
+//go:build windows
+
+package win32
+
+import (
+	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+// imeState is a window's side of the input method (IMM32). The window has
+// its default input context only while a text field that is not a
+// password field is focused, so input methods take no keys elsewhere. The
+// input method keeps its candidate window, placed at the field's caret,
+// but not its composition window: the composition goes to
+// Handler.Preedit and the ui draws it in the field.
+type imeState struct {
+	focused    bool     // The framework HWND, rather than a native child, has keyboard focus.
+	enabled    bool     // the window has its input context
+	field      bool     // a text field is focused
+	id         string   // its ID
+	secure     bool     // it is a password field
+	generation uint64   // changes with the field or input context, including a switch back
+	spot       textSpot // where it is, as last told to the input method
+
+	started      bool   // between WM_IME_STARTCOMPOSITION and WM_IME_ENDCOMPOSITION
+	preedit      string // the composition last reported to Handler.Preedit
+	preeditCaret int
+	// stale drops the messages of a composition the window ended itself
+	// while the input method had not (it committed the shown text, or the
+	// canceled composition was still held: an input method working
+	// asynchronously) until the input method ends that composition or
+	// starts the next, so a late result cannot be committed again or into
+	// another field.
+	stale bool
+	caret bool // a hidden system caret marks the composition (Chinese input methods)
+}
+
+// imeMessage handles the WM_IME_* messages that the window takes part in.
+func (w *window) imeMessage(m uint32, wParam, lParam uintptr) uintptr {
+	switch m {
+	case wmIMESetContext:
+		if wParam != 0 {
+			lParam &^= iscShowUICompositionWindow
+		}
+		return w.def(m, wParam, lParam)
+	case wmIMEStartComposition:
+		// Not passed on: DefWindowProc would have the input method show
+		// its own composition window.
+		w.ime.started, w.ime.stale = true, false
+		w.createCaret()
+		w.placeIME()
+		return 0
+	case wmIMEComposition:
+		// Not passed on either: DefWindowProc would send the result again
+		// as WM_IME_CHAR.
+		if !w.ime.stale {
+			w.imeComposition(lParam)
+		}
+		return 0
+	case wmIMEEndComposition:
+		w.ime.started, w.ime.stale = false, false
+		w.destroyCaret()
+		w.setPreedit("", 0)
+		if w.closed {
+			return 0
+		}
+		return w.def(m, wParam, lParam)
+	case wmIMERequest:
+		if wParam == imrQueryCharPosition && lParam != 0 &&
+			w.queryCharPosition((*imeCharPosition)(addrPointer(lParam))) {
+			return 1
+		}
+	}
+	return w.def(m, wParam, lParam)
+}
+
+// imeComposition reports a WM_IME_COMPOSITION: a result is committed
+// text, then the composition that may follow it (a Japanese input method
+// starts the next one with the same message) is the preedit. Without
+// either the composition was canceled.
+func (w *window) imeComposition(lParam uintptr) {
+	himc := call(procImmGetContext, w.hwnd)
+	if himc == 0 {
+		return
+	}
+	defer call(procImmReleaseContext, w.hwnd, himc)
+	if lParam&gcsResultStr != 0 {
+		s, _ := compositionText(compositionString(himc, gcsResultStr), -1)
+		if !w.imeResult(sanitizeText(s)) {
+			return
+		}
+	}
+	switch {
+	case lParam&(gcsCompStr|gcsCompAttr|gcsCompClause|gcsCursorPos) != 0:
+		cursor := int(int32(call(procImmGetCompositionStringW, himc, gcsCursorPos, 0, 0)))
+		w.setPreedit(compositionText(compositionString(himc, gcsCompStr), cursor))
+	case lParam&gcsResultStr == 0:
+		w.setPreedit("", 0)
+	}
+}
+
+// imeResult returns whether the rest of this message still belongs to the
+// focused field. Both callbacks can move focus before the next frame.
+func (w *window) imeResult(text string) bool {
+	generation := w.ime.generation
+	current := func() bool {
+		if w.closed || !w.ime.enabled || w.ime.stale || w.ime.generation != generation {
+			return false // SetTextInput already dropped the old composition.
+		}
+		if h, ok := w.h.(platform.TextInputFocusHandler); ok && !h.TextInputFocused(w.ime.id) {
+			w.dropComposition()
+			return false
+		}
+		return true
+	}
+	w.setPreedit("", 0)
+	if !current() {
+		return false
+	}
+	if text != "" {
+		w.p.enterUI()
+		w.h.Text(text)
+		w.p.leaveUI()
+	}
+	return current()
+}
+
+// compositionString returns one of the strings of himc (GCS_COMPSTR,
+// GCS_RESULTSTR).
+func compositionString(himc, index uintptr) []uint16 {
+	size := int32(call(procImmGetCompositionStringW, himc, index, 0, 0)) // bytes
+	if size <= 0 {
+		return nil
+	}
+	buf := make([]uint16, size/2+1)
+	size = int32(call(procImmGetCompositionStringW, himc, index, uintptr(unsafe.Pointer(&buf[0])), uintptr(2*len(buf))))
+	if size <= 0 {
+		return nil
+	}
+	return buf[:min(int(size/2), len(buf))]
+}
+
+// setPreedit reports the composition if it changed.
+func (w *window) setPreedit(s string, caret int) {
+	if w.closed || s == w.ime.preedit && caret == w.ime.preeditCaret {
+		return
+	}
+	w.ime.preedit, w.ime.preeditCaret = s, caret
+	w.p.enterUI()
+	w.h.Preedit(s, caret)
+	w.p.leaveUI()
+}
+
+func (w *window) composing() bool { return w.ime.started || w.ime.preedit != "" }
+
+// CommitComposition completes any active native composition before hiding.
+func (w *window) CommitComposition() {
+	if !w.closed {
+		w.commitComposition()
+	}
+}
+
+// commitComposition ends the composition as committed text, when the user
+// clicks or the window loses focus. The input method commits it, as for
+// native edit controls: it decides what a composition commits as, which
+// may differ from what it shows (pinyin input methods show syllable
+// separators). One that does not at once has the shown text committed,
+// its composition canceled and what it reports about it ignored.
+func (w *window) commitComposition() {
+	if !w.composing() {
+		return
+	}
+	w.completeComposition()
+	if w.closed {
+		return
+	}
+	if pre := w.ime.preedit; pre != "" {
+		w.setPreedit("", 0)
+		if pre = sanitizeText(pre); pre != "" {
+			w.p.enterUI()
+			w.h.Text(pre)
+			w.p.leaveUI()
+		}
+		if !w.closed {
+			w.cancelComposition()
+			w.ime.stale = true
+		}
+		return
+	}
+	if w.ime.started {
+		w.cancelComposition()
+	}
+}
+
+// dropComposition ends the composition without committing it, when the
+// focused field changes: the ui has already committed or dropped what it
+// showed (CommitsCompositionOnBlur), so nothing may land in the next
+// field.
+func (w *window) dropComposition() {
+	if !w.composing() {
+		return
+	}
+	w.cancelComposition()
+	w.setPreedit("", 0)
+}
+
+// cancelComposition makes the input method drop its composition. Input
+// methods may not end it with WM_IME_ENDCOMPOSITION (Wine's closes
+// instead) and then continue without WM_IME_STARTCOMPOSITION, so only a
+// composition still held when ImmNotifyIME returns makes the window
+// ignore what follows.
+func (w *window) cancelComposition() {
+	w.ime.started, w.ime.stale = false, false
+	w.destroyCaret()
+	himc := call(procImmGetContext, w.hwnd)
+	if himc == 0 {
+		return
+	}
+	call(procImmNotifyIME, himc, niCompositionStr, cpsCancel, 0)
+	w.ime.stale = !w.closed && int32(call(procImmGetCompositionStringW, himc, gcsCompStr, 0, 0)) > 0
+	call(procImmReleaseContext, w.hwnd, himc)
+}
+
+// completeComposition asks the input method to commit its composition.
+func (w *window) completeComposition() {
+	if himc := call(procImmGetContext, w.hwnd); himc != 0 {
+		call(procImmNotifyIME, himc, niCompositionStr, cpsComplete, 0)
+		call(procImmReleaseContext, w.hwnd, himc)
+	}
+}
+
+// createCaret creates a hidden system caret for the composition when a
+// Chinese input method is active: without the Text Services Framework,
+// those place their candidate window at the system caret rather than
+// where ImmSetCandidateWindow says (as Chromium found).
+func (w *window) createCaret() {
+	lang := uint16(call(procGetKeyboardLayout, 0)) & 0x3ff
+	if !w.ime.caret && lang == langChinese && call(procCreateCaret, w.hwnd, 0, 1, 1) != 0 {
+		w.ime.caret = true
+	}
+}
+
+// releaseIME ends a composition without reporting it and gives up the
+// input context when the window is retired. Windows share their thread's
+// input context, and Close retires the window before hiding it, so the
+// WM_KILLFOCUS commit does not run: the composition would otherwise
+// carry over to the next window that focuses a text field.
+func (w *window) releaseIME() {
+	if w.composing() || w.ime.stale {
+		w.cancelComposition()
+	}
+	w.destroyCaret()
+	if w.ime.enabled {
+		w.ime.enabled = false
+		call(procImmAssociateContextEx, w.hwnd, 0, 0)
+	}
+}
+
+func (w *window) destroyCaret() {
+	if w.ime.caret {
+		w.ime.caret = false
+		call(procDestroyCaret)
+	}
+}
+
+// placeIME tells the input method where the caret of the focused field
+// is. Its candidate window goes below it: CFS_CANDIDATEPOS for Chinese
+// input methods, then CFS_EXCLUDE (which replaces it as the stored form)
+// with the caret's rectangle for the others; its composition window,
+// which input methods show when they draw the composition themselves,
+// starts there.
+func (w *window) placeIME() {
+	if !w.ime.enabled {
+		return
+	}
+	himc := call(procImmGetContext, w.hwnd)
+	if himc == 0 {
+		return
+	}
+	c := w.ime.spot.caretRect(w.scale())
+	at := point{c.left, c.top}
+	candidate := candidateForm{style: cfsCandidatePos, current: at}
+	call(procImmSetCandidateWindow, himc, uintptr(unsafe.Pointer(&candidate)))
+	candidate = candidateForm{style: cfsExclude, current: at, area: c}
+	call(procImmSetCandidateWindow, himc, uintptr(unsafe.Pointer(&candidate)))
+	composition := compositionForm{style: cfsPoint, current: at}
+	call(procImmSetCompositionWindow, himc, uintptr(unsafe.Pointer(&composition)))
+	call(procImmReleaseContext, w.hwnd, himc)
+	if w.ime.caret {
+		call(procSetCaretPos, uintptr(c.left), uintptr(c.top))
+	}
+}
+
+// queryCharPosition answers IMR_QUERYCHARPOSITION, which input methods
+// using the Text Services Framework ask to place their candidate window:
+// the box of a character of the composition in a multi-line editor
+// (TextState and TextRect), otherwise the caret.
+func (w *window) queryCharPosition(q *imeCharPosition) bool {
+	if !w.ime.enabled || q.size < uint32(unsafe.Sizeof(*q)) {
+		return false
+	}
+	s := w.scale()
+	c := w.ime.spot.caretRect(s)
+	w.p.enterUI()
+	if st, ok := w.h.TextState(); ok && !w.closed {
+		if at, ok := markedOffset(st, int(q.charPos)); ok {
+			if x, y, _, height, ok := w.h.TextRect(at, at); ok && height > 0 {
+				c = caretBox(x, y, height, s)
+			}
+		}
+	}
+	w.p.leaveUI()
+	if w.closed {
+		return false
+	}
+	var origin point
+	call(procClientToScreen, w.hwnd, uintptr(unsafe.Pointer(&origin)))
+	doc := w.ime.spot.fieldRect(s)
+	q.pt = point{origin.x + c.left, origin.y + c.top}
+	q.lineHeight = uint32(c.height())
+	q.document = rect{origin.x + doc.left, origin.y + doc.top, origin.x + doc.right, origin.y + doc.bottom}
+	return true
+}
+
+// SetTextInput implements platform.Window. The window has its input
+// context only for a focused text field that is not a password field;
+// the input method's windows follow the field's caret, and a composition
+// is dropped when the focused field changes.
+func (w *window) SetTextInput(ti *platform.TextInput) {
+	if w.closed {
+		return
+	}
+	field, id, secure := ti != nil, "", false
+	if field {
+		id, secure = ti.ID, ti.Secure
+	}
+	if field != w.ime.field || id != w.ime.id || secure != w.ime.secure {
+		w.ime.generation++
+		w.dropComposition()
+		if w.closed {
+			return
+		}
+	}
+	w.ime.field, w.ime.id, w.ime.secure = field, id, secure
+	changed := w.syncIMEContext()
+	if !w.closed && field && !secure {
+		if spot := spotOf(ti); changed || spot != w.ime.spot {
+			w.ime.spot = spot
+			w.placeIME()
+		}
+	}
+	if !w.closed && w.ax != nil && w.ax.adapter.Invalidate() {
+		w.scheduleAccessibilityFlush()
+	}
+}
+
+// syncIMEContext keeps the default context on the focused framework HWND.
+// A WebView2 child manages its own keyboard focus and input context.
+func (w *window) syncIMEContext() bool {
+	enabled := w.ime.focused && w.ime.field && !w.ime.secure
+	if enabled == w.ime.enabled {
+		return false
+	}
+	w.ime.enabled = enabled
+	w.ime.generation++
+	var flags uintptr
+	if enabled {
+		flags = iaceDefault
+	}
+	call(procImmAssociateContextEx, w.hwnd, 0, flags)
+	return true
+}
+
+// CommitsCompositionOnBlur implements platform.Window: a composition the
+// user leaves is committed, as native edit controls do.
+func (w *window) CommitsCompositionOnBlur() bool { return true }

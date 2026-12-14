@@ -1,0 +1,638 @@
+package ui
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/agent"
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/scene"
+)
+
+func TestTabsHeight(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		height, minimum float32
+		content, want   float32
+		closable        bool
+	}{
+		{name: "default", want: 32},
+		{name: "tall content", content: 48, want: 48},
+		{name: "fixed tall", height: 44, want: 44},
+		{name: "fixed compact", height: 20, content: 48, want: 20, closable: true},
+		{name: "minimum", minimum: 40, want: 40},
+		{name: "grow past minimum", minimum: 40, content: 48, want: 48},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newView(func(*Cx) Element {
+				bar := Tabs("tabs", "a").Tab("a", "Title")
+				tab := Tab("b", "Other")
+				if tc.content != 0 {
+					tab.Content(Div().Width(20).Height(tc.content).Background(red))
+				}
+				bar.Add(tab)
+				if tc.height != 0 {
+					bar.Height(tc.height)
+				}
+				if tc.minimum != 0 {
+					bar.MinHeight(tc.minimum)
+				}
+				if tc.closable {
+					bar.OnClose(func(*Cx, string) {})
+				}
+				return Div().Column().Child(bar)
+			})
+			h := headless(t, v)
+			for _, id := range []string{"tabs", "tabs/a", "tabs/b"} {
+				if got := presentedNode(h, id).bounds.Height; got != tc.want {
+					t.Errorf("%s height = %g, want %g", id, got, tc.want)
+				}
+			}
+			a := presentedNode(h, "tabs/a")
+			if a.children[0].kind != kindText || a.children[0].text != "Title" {
+				t.Fatal("plain title is no longer a direct text child")
+			}
+			if tc.closable {
+				close := presentedNode(h, "tabs/b/close")
+				if close.bounds.Height != 18 || close.bounds.Intersect(presentedNode(h, "tabs/b").bounds) != close.bounds {
+					t.Fatalf("compact close button = %v", close.bounds)
+				}
+			}
+			noErrors(t, h)
+		})
+	}
+}
+
+func TestTabsCloseInGridViewCell(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		unmount, neighbor bool
+		want              string
+	}{
+		{"empty", false, true, "grid/cell/next"},
+		{"removed", true, true, "grid/cell/next"},
+		{"empty alone", false, false, "grid"},
+		{"removed alone", true, false, "grid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := []string{"a", "b"}
+			v := newView(func(*Cx) Element {
+				grid := GridView("grid", gridTestModel([]string{"cell"}), func(*Cx, string, int) Element {
+					col := Div().Column()
+					if len(keys) != 0 || !tc.unmount {
+						var selected string
+						if len(keys) > 0 {
+							selected = keys[0]
+						}
+						bar := Tabs("tabs", selected).OnClose(func(_ *Cx, key string) {
+							keys = slices.DeleteFunc(keys, func(k string) bool { return k == key })
+						})
+						for _, k := range keys {
+							bar.Tab(k, k)
+						}
+						col.Child(bar)
+					}
+					if tc.neighbor {
+						col.Child(Button("next", "Next"))
+					}
+					return col
+				}).CellSize(200, 100).Width(200).Height(100)
+				return Div().Column().Child(grid, Button("outside", "Outside"))
+			})
+			h := headless(t, v)
+			h.Focus("grid")
+			must(t, h.Press("f2"))
+			must(t, h.Press("delete"))
+			if !slices.Equal(keys, []string{"b"}) || h.Focused() != "grid/cell/tabs" {
+				t.Fatalf("first close: keys %v, focus %q", keys, h.Focused())
+			}
+			must(t, h.Press("delete"))
+			if len(keys) != 0 || h.Focused() != tc.want {
+				t.Fatalf("last close: keys %v, focus %q, want %q", keys, h.Focused(), tc.want)
+			}
+			noErrors(t, h)
+		})
+	}
+}
+
+func TestTabContent(t *testing.T) {
+	selected := "first"
+	var input Element
+	var closed []string
+	v := newView(func(*Cx) Element {
+		first := Tab("first", "First title").Icon(IconFile).
+			Content(Row(Text("Custom text").ID("caption"), Div().ID("marker").Absolute().Top(0).Size(4).Background(red)).AlignSelf(Stretch))
+		second := Tab("second", "Second title").Content(Text("Unselected").ID("caption"))
+		if selected == "second" {
+			second = Tab("second", "Second title").Content(Text("Now selected").ID("caption"))
+		}
+		if input != nil {
+			first.Content(Div().Child(input))
+		}
+		return Div().Column().Child(Tabs("tabs", selected).Add(first).Tab("plain", "Plain").Add(second).
+			OnSelect(func(_ *Cx, key string) { selected = key }).
+			OnClose(func(_ *Cx, key string) { closed = append(closed, key) }).
+			TabSelectedStyle(func(s *Style) { s.TextColor(blue).FontSize(17) }))
+	})
+	h := headless(t, v)
+	bar := h.Find("tabs")
+	var ids []string
+	for _, tab := range bar.Children {
+		ids = append(ids, tab.ID)
+	}
+	if !slices.Equal(ids, []string{"tabs/first", "tabs/plain", "tabs/second"}) {
+		t.Fatalf("tab order = %v", ids)
+	}
+	first := h.Find("tabs/first")
+	if first.Role != "tab" || first.Label != "First title" || !first.Selected || len(first.Children) != 1 ||
+		first.Children[0].Role != "button" || first.Children[0].Label != "Close First title" {
+		t.Fatalf("first tab semantics = %+v, children = %+v", first, first.Children)
+	}
+	node := presentedNode(h, "tabs/first")
+	text := presentedNode(h, "tabs/first/caption")
+	marker := presentedNode(h, "tabs/first/marker")
+	if node.children[0].builtInIcon() != IconFile || !node.children[1].presentational || node.children[2].id != "tabs/first/close" ||
+		text.text != "Custom text" || text.ts.color != blue || text.ts.size != 17 || marker.bounds.Y != node.bounds.Y {
+		t.Fatalf("content layout: tab=%v, caption=%v (%q, %+v), marker=%v", node.bounds, text.bounds, text.text, text.ts, marker.bounds)
+	}
+	p := presentedNode(h, "tabs/second/caption").bounds.Center()
+	h.ClickAt(p.X, p.Y)
+	if got := presentedNode(h, "tabs/second/caption"); selected != "second" || !h.Find("tabs/second").Selected || got.text != "Now selected" || got.ts.color != blue {
+		t.Fatalf("selection = %q, caption = %q", selected, got.text)
+	}
+	must(t, h.Click("tabs/first/close"))
+	must(t, h.MiddleClick("tabs/second"))
+	if !slices.Equal(closed, []string{"first", "second"}) {
+		t.Fatalf("closed = %v", closed)
+	}
+	noErrors(t, h)
+
+	before := presentedNode(h, "tabs")
+	for _, tc := range []struct {
+		id string
+		el Element
+	}{
+		{"more", Button("more", "More")},
+		{"wheel", Div().ID("wheel").OnWheel(func(*Cx, WheelEvent) bool { return true })},
+		{"pointer", Div().ID("pointer").OnPointerMove(func(*Cx, PointerEvent) {})},
+		{"keys", Div().ID("keys").OnKeyDown(func(*Cx, KeyEvent) bool { return true })},
+	} {
+		update(h, v, func() { input = tc.el })
+		errs := h.Errors()
+		want := fmt.Sprintf(`contains "tabs/first/%s", which takes input`, tc.id)
+		if len(errs) == 0 || !strings.Contains(errs[len(errs)-1].Error(), want) || presentedNode(h, "tabs") != before {
+			t.Fatalf("invalid content did not preserve the frame: %v", errs)
+		}
+	}
+}
+
+func TestTabContentTruncation(t *testing.T) {
+	long := strings.Repeat("Long title ", 20)
+	v := newView(func(*Cx) Element {
+		return Div().Column().Child(Tabs("tabs", "a").Add(Tab("a", "Title").Content(
+			Row(Text(long).ID("caption").Truncate(), Div().ID("dot").Size(10).Shrink(0).Radius(5).Background(red)))))
+	})
+	h := headless(t, v)
+	noErrors(t, h)
+	tab := presentedNode(h, "tabs/a")
+	dot := presentedNode(h, "tabs/a/dot")
+	text := presentedNode(h, "tabs/a/caption")
+	if tab.bounds.Width != 220 || text.bounds.Width != 186 || dot.bounds.Width != 10 || dot.bounds.Height != 10 ||
+		dot.bounds.X+dot.bounds.Width != tab.bounds.X+tab.bounds.Width-12 {
+		t.Fatalf("tab = %v, caption = %v, dot = %v", tab.bounds, text.bounds, dot.bounds)
+	}
+	line := text.para.Lines[0]
+	for _, glyph := range line.Glyphs {
+		if glyph.Cluster >= line.End {
+			return
+		}
+	}
+	t.Fatal("the truncated title has no ellipsis")
+}
+
+func TestTabContentMarker(t *testing.T) {
+	stretch := false
+	v := newView(func(*Cx) Element {
+		content := Row(Text("Title"), Div().ID("marker").Absolute().Top(0).Size(4).Background(red))
+		if stretch {
+			content.AlignSelf(Stretch)
+		}
+		return Div().Column().Child(Tabs("tabs", "a").Add(Tab("a", "Title").Content(content)))
+	})
+	h := headless(t, v)
+	check := func(want float32) {
+		t.Helper()
+		tab := presentedNode(h, "tabs/a")
+		marker := presentedNode(h, "tabs/a/marker")
+		if got := marker.bounds.Y - tab.bounds.Y; got != want {
+			t.Fatalf("marker offset = %g, want %g (stretch = %v)", got, want, stretch)
+		}
+	}
+	check(8)
+	update(h, v, func() { stretch = true })
+	check(0)
+	noErrors(t, h)
+}
+
+func TestTabContentReplacement(t *testing.T) {
+	var content Element = Text("Replacement").ID("replacement")
+	v := newView(func(*Cx) Element {
+		return Div().Column().Child(Tabs("tabs", "a").Add(Tab("a", "Title").
+			Content(Text("Original").ID("original")).Content(content)))
+	})
+	h := headless(t, v)
+	if presentedNode(h, "tabs/a/original") != nil || presentedNode(h, "tabs/a/replacement") == nil {
+		t.Fatal("the second Content call did not replace the first")
+	}
+	var typedNil *TextElement
+	for _, cleared := range []Element{nil, typedNil} {
+		update(h, v, func() { content = cleared })
+		tab := presentedNode(h, "tabs/a")
+		if len(tab.children) != 1 || tab.children[0].kind != kindText || tab.children[0].text != "Title" {
+			t.Fatal("cleared content did not restore the direct title text")
+		}
+	}
+	noErrors(t, h)
+}
+
+func TestTabDisabledClosableTooltip(t *testing.T) {
+	selected, allDisabled, barDisabled, outerDisabled, closeHandler := "b", false, false, false, true
+	var closed []string
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", selected).Disabled(barDisabled).OnSelect(func(_ *Cx, key string) { selected = key }).
+			Add(Tab("a", "Disabled first").Disabled(true), Tab("b", "Pinned").Disabled(allDisabled).Closable(false).Tooltip("Pinned document"),
+				Tab("c", "Closable").Disabled(allDisabled).Closable(true), Tab("d", "Disabled last").Disabled(true))
+		if closeHandler {
+			bar.OnClose(func(_ *Cx, key string) { closed = append(closed, key) })
+		}
+		return Div().Column().Disabled(outerDisabled).Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 600, Height: 150, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+	must(t, h.Click("tabs/a"))
+	must(t, h.Click("tabs/a/close"))
+	must(t, h.MiddleClick("tabs/a"))
+	must(t, h.MiddleClick("tabs/b"))
+	if selected != "b" || len(closed) > 0 || h.Find("tabs/b/close") != nil || !h.Find("tabs/a/close").Disabled {
+		t.Fatalf("disabled or pinned action: selected %q, closed %v", selected, closed)
+	}
+	client, rev := agentHello(t, h, agent.CapInteract)
+	for _, id := range []string{"tabs/a", "tabs/a/close"} {
+		if _, err := client.Act(agent.ActParams{Rev: rev, Target: id, Op: agent.OpActivate}); agent.ErrorCode(err) != agent.ErrDisabled {
+			t.Fatalf("activate %s: %v", id, err)
+		}
+	}
+	h.Focus("tabs")
+	for _, step := range []struct{ key, want string }{
+		{"right", "c"}, {"right", "b"}, {"left", "c"}, {"home", "b"}, {"end", "c"},
+	} {
+		must(t, h.Press(step.key))
+		if selected != step.want {
+			t.Fatalf("%s = %q, want %q", step.key, selected, step.want)
+		}
+	}
+	update(h, v, func() { selected = "a" })
+	if tab := h.Find("tabs/a"); !tab.Selected || !tab.Disabled {
+		t.Fatalf("controlled selection of disabled tab = %+v", tab)
+	}
+	must(t, h.Press("right"))
+	if selected != "b" {
+		t.Fatalf("right from disabled selection = %q", selected)
+	}
+	update(h, v, func() { allDisabled = true })
+	pressKeys(t, h, "end", "right", "left", "home")
+	if selected != "b" {
+		t.Fatalf("all disabled: selected = %q", selected)
+	}
+	update(h, v, func() { allDisabled = false })
+	h.HoverAt(590, 100)
+	must(t, h.Hover("tabs/b"))
+	h.Advance(tooltipDelay)
+	h.do(func() {
+		if h.w.tooltip != "tabs/b" {
+			t.Errorf("tooltip anchor = %q", h.w.tooltip)
+		}
+	})
+	if got := h.Find("tabs/b").Description; got != "Pinned document" {
+		t.Errorf("tooltip description = %q", got)
+	}
+	// Only the bar fades, by itself or through an ancestor; no tab adds opacity.
+	for _, disable := range []func(){func() { barDisabled = true }, func() { barDisabled, outerDisabled = false, true }} {
+		update(h, v, disable)
+		bar := presentedNode(h, "tabs")
+		if bar.style.opacity != 0.5 {
+			t.Fatalf("disabled bar opacity = %g", bar.style.opacity)
+		}
+		for _, id := range []string{"tabs/a", "tabs/c"} {
+			if tab := presentedNode(h, id); !tab.disabled || tab.style.set[0]&sOpacity != 0 || tab.style.cursor != CursorDefault {
+				t.Fatalf("%s in a disabled bar: opacity set = %t, cursor = %v", id, tab.style.set[0]&sOpacity != 0, tab.style.cursor)
+			}
+		}
+	}
+	update(h, v, func() { outerDisabled, closeHandler = false, false })
+	if a := presentedNode(h, "tabs/a"); a.style.opacity != 0.5 {
+		t.Fatalf("disabled tab in an enabled bar: opacity = %g", a.style.opacity)
+	}
+	if h.Find("tabs/c/close") != nil {
+		t.Fatal("Closable(true) supplied a close button without OnClose")
+	}
+	must(t, h.MiddleClick("tabs/c"))
+	if len(closed) != 0 {
+		t.Fatalf("middle-click closed %v", closed)
+	}
+	noErrors(t, h)
+}
+
+func TestTabIndicatorAcrossHeights(t *testing.T) {
+	selected := "a"
+	v := newView(func(*Cx) Element {
+		return Div().Column().ContentTransform(Transform{Scale: 1.5}).Child(
+			Tabs("tabs", selected).Width(180).Height(44).
+				Tab("a", "Short").Tab("b", "Tall").
+				TabSelectedStyle(func(s *Style) {
+					if selected == "a" {
+						s.Height(20)
+					}
+				}).
+				IndicatorThickness(4).IndicatorColor(red))
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 100, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+	theme := LightTheme()
+	theme.EasingStandard, theme.DurationMedium = Linear, 160*time.Millisecond
+	h.Run(func(a *App) { a.SetTheme(theme) })
+	start := quadOf(t, h, red).Bounds
+	if start.H != 6 || start.Y != 24 {
+		t.Fatalf("zoomed compact indicator = %+v", start)
+	}
+	update(h, v, func() { selected = "b" })
+	h.Advance(80 * time.Millisecond)
+	if got := quadOf(t, h, red).Bounds; got.H != 6 || got.Y != 42 {
+		t.Fatalf("zoomed indicator midpoint = %+v", got)
+	}
+	h.Advance(time.Second)
+	if got := quadOf(t, h, red).Bounds; got.H != 6 || got.Y != 60 {
+		t.Fatalf("zoomed tall indicator = %+v", got)
+	}
+	noErrors(t, h)
+}
+
+func TestTabsAppearance(t *testing.T) {
+	for _, changeLayout := range []bool{false, true} {
+		t.Run(fmt.Sprintf("layout=%v", changeLayout), func(t *testing.T) {
+			selected, barDisabled := "a", false
+			v := newView(func(*Cx) Element {
+				return Div().Column().Child(Tabs("tabs", selected).Disabled(barDisabled).
+					Tab("a", "Selected").Tab("b", "Hover").Add(Tab("c", "Disabled").Disabled(true)).
+					TabStyle(func(s *Style) { s.Background(red).Width(90).Radius(3) }).
+					TabSelectedStyle(func(s *Style) { s.Background(blue).Width(245) }).
+					TabHoverStyle(func(s *Style) {
+						s.Background(White)
+						if changeLayout {
+							s.Width(245).MaxWidth(235)
+						}
+					}).
+					TabDisabledStyle(func(s *Style) { s.Background(Black).Opacity(0.3) }))
+			})
+			h := NewHeadless(v, HeadlessOptions{Width: 700, Height: 100, ManualClock: true, verifyIncremental: true})
+			defer h.Close()
+			a, b, c := presentedNode(h, "tabs/a"), presentedNode(h, "tabs/b"), presentedNode(h, "tabs/c")
+			if a.bounds.Width != 245 || a.style.bg != blue || b.style.bg != red || b.style.radii != scene.UniformRadii(3) ||
+				c.style.bg != Black || c.style.opacity != 0.3 || c.style.cursor != CursorDefault {
+				t.Fatalf("resolved styles: selected %v/%v, normal %v/%v, disabled %v/%v",
+					a.bounds, a.style.bg, b.style.bg, b.style.radii, c.style.bg, c.style.opacity)
+			}
+			must(t, h.Hover("tabs/a"))
+			if len(quads(h, blue)) != 1 {
+				t.Fatal("hover changed selected tab's background")
+			}
+			must(t, h.Hover("tabs/b"))
+			_, _, repainted := frameWork(h)
+			if repainted == changeLayout || len(quads(h, White)) == 0 {
+				t.Fatalf("hover repainted=%t, white quads=%v", repainted, quads(h, White))
+			}
+			if changeLayout && presentedNode(h, "tabs/b").bounds.Width != 235 {
+				t.Fatalf("hover width = %g, want 235", presentedNode(h, "tabs/b").bounds.Width)
+			}
+			if b.bounds.Width != 90 || b.style.bg != red {
+				t.Fatal("hover mutated the previous node")
+			}
+			update(h, v, func() { selected = "c" })
+			if c := presentedNode(h, "tabs/c"); !c.selected || c.bounds.Width != 245 || c.style.bg != Black || c.style.opacity != 0.3 {
+				t.Fatalf("selected and disabled: bounds=%v, background=%v, opacity=%g", c.bounds, c.style.bg, c.style.opacity)
+			}
+			update(h, v, func() { barDisabled = true })
+			if c := presentedNode(h, "tabs/c"); c.style.bg != Black || c.style.opacity != 0.3 {
+				t.Fatalf("TabDisabledStyle in a disabled bar: background=%v, opacity=%g", c.style.bg, c.style.opacity)
+			}
+			noErrors(t, h)
+		})
+	}
+}
+
+func TestTabIndicatorOptions(t *testing.T) {
+	selected, top, hidden := "a", true, false
+	thickness := float32(3)
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", selected).Width(145).
+			Add(Tab("a", "First").Icon(IconFile).Content(Div().Size(22).Background(blue)),
+				Tab("b", "Second").Icon(IconFolder).Content(Div().Width(54).Height(42).Background(blue))).
+			OnClose(func(*Cx, string) {}).
+			IndicatorWidth(TabIndicatorContentWidth).IndicatorThickness(thickness).IndicatorColor(red).
+			IndicatorRadius(1.5).IndicatorHidden(hidden)
+		if top {
+			bar.IndicatorPosition(TabIndicatorTop)
+		}
+		return Div().WidthFull().Column().Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 135, Scale: 2, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+	theme := LightTheme()
+	theme.EasingStandard, theme.DurationMedium = Linear, 160*time.Millisecond
+	h.Run(func(a *App) { a.SetTheme(theme) })
+	check := func(key string, atTop bool, height float32) scene.Quad {
+		t.Helper()
+		var tab, lead, content Rect
+		h.do(func() {
+			f := h.w.presented
+			n := f.byID.get("tabs/" + key)
+			tab, lead, content = f.windowBounds(n), f.windowBounds(n.children[0]), f.windowBounds(n.children[1])
+		})
+		x, end := min(lead.X, content.X), max(lead.X+lead.Width, content.X+content.Width)
+		y := tab.Y + tab.Height - height
+		if atTop {
+			y = tab.Y
+		}
+		want := scene.Rect{X: x * 2, Y: y * 2, W: (end - x) * 2, H: height * 2}
+		q := quadOf(t, h, red)
+		if q.Bounds != want || q.Radii != scene.UniformRadii(3) {
+			t.Fatalf("tab %s indicator = %+v, want bounds %+v and radius 3", key, q, want)
+		}
+		return q
+	}
+	start := check("a", true, 3)
+	update(h, v, func() { selected = "b" })
+	h.Advance(80 * time.Millisecond)
+	if q := quadOf(t, h, red); q.Bounds.W <= start.Bounds.W || !h.Animating() {
+		t.Fatalf("indicator did not slide between content widths: %+v", q)
+	}
+	if _, _, repainted := frameWork(h); !repainted {
+		t.Fatal("indicator animation rebuilt the frame")
+	}
+	h.Advance(time.Second)
+	check("b", true, 3)
+	update(h, v, func() { top, thickness = false, 100 })
+	check("b", false, presentedNode(h, "tabs/b").bounds.Height)
+	if h.Animating() {
+		t.Fatal("indicator parameter change scheduled animation")
+	}
+	update(h, v, func() { thickness = 3 })
+	h.Run(func(*App) { h.Window().SetLayoutDirection(LayoutDirectionRightToLeft) })
+	before := presentedNode(h, "tabs").scroll.X
+	must(t, h.Scroll("tabs", 32))
+	if after := presentedNode(h, "tabs").scroll.X; after == before {
+		t.Fatalf("RTL scroll did not move from %g", before)
+	}
+	check("b", false, 3)
+	update(h, v, func() { selected, hidden = "a", true })
+	if len(quads(h, red)) != 0 || h.Animating() || !h.Find("tabs/a").Selected {
+		t.Fatal("hidden indicator painted or animated, or selection did not update")
+	}
+	update(h, v, func() { hidden, thickness = false, 0 })
+	if len(quads(h, red)) != 0 || h.Animating() {
+		t.Fatal("zero-thickness indicator painted or animated")
+	}
+	noErrors(t, h)
+}
+
+func TestTabsScrollbarVisibility(t *testing.T) {
+	explicit := false
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", "first").Width(120).
+			Tab("first", "The first long title").Tab("second", "The second long title")
+		if explicit {
+			bar.ScrollbarVisibilityX(ScrollbarVisibilityAutomatic)
+		}
+		return Div().Column().Child(bar)
+	})
+	h := headless(t, v)
+	n := presentedNode(h, "tabs")
+	if _, ok := n.hScrollbar(n.clip); n.scrollSpanX() <= 0 || ok {
+		t.Fatal("overflowing Tabs should have no horizontal scrollbar by default")
+	}
+	plain := scrollbarThumbCount(h)
+	h.do(func() { explicit = true; h.w.invalidate(v) })
+	n = presentedNode(h, "tabs")
+	if _, ok := n.hScrollbar(n.clip); !ok || scrollbarThumbCount(h) != plain+1 {
+		t.Fatal("explicit Automatic did not restore the horizontal scrollbar")
+	}
+	noErrors(t, h)
+}
+
+func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
+	inModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+		closableA, closableB, hasOnClose := true, true, true
+		var closed []string
+		v := newView(func(*Cx) Element {
+			bar := Tabs("tabs", "a").
+				Add(Tab("a", "Alpha").Closable(closableA), Tab("b", "Beta").Closable(closableB))
+			if hasOnClose {
+				bar.OnClose(func(_ *Cx, key string) { closed = append(closed, key) })
+			}
+			return Div().Column().Child(bar)
+		})
+		h := headless(t, v)
+
+		centerOf := func(id string) Point {
+			t.Helper()
+			var pt Point
+			h.do(func() {
+				n := h.w.presented.byID.get(id)
+				if n == nil {
+					t.Fatalf("missing node %q", id)
+				}
+				pt = h.w.presented.windowBounds(n).Center()
+			})
+			return pt
+		}
+
+		// 1. Middle press on tab A, revoke Closable(false) across frame, then release.
+		ptA := centerOf("tabs/a")
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ptA.X, Y: ptA.Y, Button: platform.ButtonMiddle, Clicks: 1})
+		})
+		update(h, v, func() { closableA = false })
+		h.do(func() {
+			if h.w.middlePress != "" {
+				t.Fatalf("expected middlePress cleared on commit, got %q", h.w.middlePress)
+			}
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: ptA.X, Y: ptA.Y, Button: platform.ButtonMiddle, Clicks: 1})
+		})
+		if len(closed) != 0 {
+			t.Fatalf("revoked Closable still closed: %v", closed)
+		}
+
+		// 2. Revoke Closable(false) mid-press then restore Closable(true) before release: canceled press must stay canceled.
+		update(h, v, func() { closableA = true })
+		ptA = centerOf("tabs/a")
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ptA.X, Y: ptA.Y, Button: platform.ButtonMiddle, Clicks: 1})
+		})
+		update(h, v, func() { closableA = false })
+		update(h, v, func() { closableA = true })
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: ptA.X, Y: ptA.Y, Button: platform.ButtonMiddle, Clicks: 1})
+		})
+		if len(closed) != 0 {
+			t.Fatalf("restored Closable mid-press still closed: %v", closed)
+		}
+
+		// 3. Middle press on tab B, revoke OnClose(nil) across frame, then release.
+		ptB := centerOf("tabs/b")
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ptB.X, Y: ptB.Y, Button: platform.ButtonMiddle, Clicks: 1})
+		})
+		update(h, v, func() { hasOnClose = false })
+		h.do(func() {
+			if h.w.middlePress != "" {
+				t.Fatalf("expected middlePress cleared after OnClose removed, got %q", h.w.middlePress)
+			}
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: ptB.X, Y: ptB.Y, Button: platform.ButtonMiddle, Clicks: 1})
+		})
+		if len(closed) != 0 {
+			t.Fatalf("revoked OnClose still closed: %v", closed)
+		}
+
+		// 4. Direct pointerUp guard when onMiddle is nil on the presented node without an intervening commit.
+		update(h, v, func() { hasOnClose = true })
+		ptB = centerOf("tabs/b")
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ptB.X, Y: ptB.Y, Button: platform.ButtonMiddle, Clicks: 1})
+			if h.w.middlePress != "tabs/b" {
+				t.Fatalf("middlePress = %q, want tabs/b", h.w.middlePress)
+			}
+			// Simulate middlePress remaining armed while the node lost onMiddle.
+			n := h.w.presented.byID.get("tabs/b")
+			n.onMiddle = nil
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: ptB.X, Y: ptB.Y, Button: platform.ButtonMiddle, Clicks: 1})
+			if h.w.middlePress != "" {
+				t.Fatalf("middlePress not cleared after guarded pointerUp: %q", h.w.middlePress)
+			}
+		})
+		if len(closed) != 0 {
+			t.Fatalf("nil onMiddle guard still fired: %v", closed)
+		}
+
+		// 5. Rebuilding restores normal middle-click closing on tab B.
+		update(h, v, func() { closableB = false })
+		update(h, v, func() { closableB = true })
+		must(t, h.MiddleClick("tabs/b"))
+		if !slices.Equal(closed, []string{"b"}) {
+			t.Fatalf("subsequent normal middle-click closed = %v, want [b]", closed)
+		}
+		noErrors(t, h)
+	})
+}

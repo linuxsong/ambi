@@ -1,0 +1,639 @@
+//go:build darwin && !ios && arm64
+
+package darwin
+
+import (
+	"fmt"
+	"math"
+
+	"github.com/ebitengine/purego/objc"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+var _ platform.GeometryWindow = (*window)(nil)
+
+const (
+	collectionFullScreenPrimary = uint64(1 << 7) // NSWindowCollectionBehaviorFullScreenPrimary
+	collectionFullScreenNone    = uint64(1 << 9) // NSWindowCollectionBehaviorFullScreenNone
+)
+
+func (w *window) canMaximize() bool {
+	return w.resizable && w.kind != platform.WindowKindDialog && w.kind != platform.WindowKindUtility
+}
+
+func (w *window) canFullScreen() bool {
+	return w.resizable && w.kind != platform.WindowKindDialog && w.kind != platform.WindowKindUtility
+}
+
+func (w *window) isFullScreenTransition() bool {
+	return w.phase.isFullScreenTransition()
+}
+
+func (w *window) isHidePending() bool {
+	return w.pendingAction == pendingHide
+}
+
+// applySizeLimits configures NSWindow contentMinSize and coupled contentMaxSize.
+// When only one maximum axis is configured, the other uses macMaxContentExtent
+// (FLT_MAX) so AppKit does not lock the unconstrained axis to 0.
+func (w *window) applySizeLimits() {
+	w.applySizeLimitsOnScreen(-1)
+}
+
+func (w *window) applySizeLimitsOnScreen(screenIdx int) {
+	if w.closed || w.panel != nil || w.nsWindow == 0 {
+		return
+	}
+	if w.minWidth > 0 || w.minHeight > 0 {
+		minW, minH := float32(w.minWidth), float32(w.minHeight)
+		var winScreen objc.ID
+		if screenIdx < 0 {
+			winScreen = send(w.nsWindow, "screen")
+		}
+		displays, _, curIdx := queryMacDisplays(winScreen)
+		idx := screenIdx
+		if idx < 0 || idx >= len(displays) {
+			idx = curIdx
+		}
+		if idx < 0 {
+			idx = platform.PickDisplayForRect(platform.Rect{}, displays, true)
+		}
+		if idx >= 0 && idx < len(displays) {
+			minW, minH = platform.ClampMinToWorkArea(minW, minH, displays[idx].WorkArea, displays[idx].HasWorkArea, w.frameInsets())
+		}
+		send(w.nsWindow, "setContentMinSize:", nsSize{W: float64(minW), H: float64(minH)})
+	}
+	maxW, maxH, constrained := macContentMaxSize(w.maxWidth, w.maxHeight)
+	if constrained {
+		send(w.nsWindow, "setContentMaxSize:", nsSize{W: maxW, H: maxH})
+	} else if w.beforeFullScreenFrame.valid {
+		// Ensure unconstrained windows retain FLT_MAX bounds across full screen exit.
+		send(w.nsWindow, "setContentMaxSize:", nsSize{W: macMaxContentExtent, H: macMaxContentExtent})
+	}
+}
+
+// temporarilyRelaxMaxSize lifts contentMaxSize before entering native full
+// screen so MaxWidth/MaxHeight do not prevent filling the target display.
+func (w *window) temporarilyRelaxMaxSize() {
+	if w.closed || w.panel != nil || w.nsWindow == 0 {
+		return
+	}
+	if w.maxWidth > 0 || w.maxHeight > 0 {
+		send(w.nsWindow, "setContentMaxSize:", nsSize{W: macMaxContentExtent, H: macMaxContentExtent})
+	}
+}
+
+func (w *window) currentState() platform.WindowState {
+	if w.panel != nil {
+		return platform.WindowStateNormal
+	}
+	if w.closed {
+		return w.reportedState
+	}
+	return macStateFromPhase(
+		sendBool(w.nsWindow, "isMiniaturized"),
+		w.phase,
+		w.restoreFrame.valid,
+	)
+}
+
+func (w *window) captureNormalSize() {
+	if w.closed || w.panel != nil || w.phase != phaseIdle || w.restoreFrame.valid || sendBool(w.nsWindow, "isMiniaturized") {
+		return
+	}
+	width, height, _ := w.measure()
+	if width > 0 && height > 0 {
+		w.normalWidth, w.normalHeight = width, height
+	}
+}
+
+func (w *window) reportStateIfChanged() {
+	if !w.live() || w.panel != nil {
+		return
+	}
+	st := w.currentState()
+	if st == w.reportedState {
+		return
+	}
+	w.reportedState = st
+	w.h.StateChanged()
+}
+
+func (w *window) standardMaximizeFrame(curFrame nsRect) nsRect {
+	screen := send(w.nsWindow, "screen")
+	if screen == 0 {
+		screen = send(class("NSScreen"), "mainScreen")
+	}
+	visibleFrame := curFrame
+	if screen != 0 {
+		visibleFrame = msgRect(screen, sel("visibleFrame"))
+	}
+	maxContent := msgRectToRect(w.nsWindow, sel("contentRectForFrameRect:"), visibleFrame)
+	cw, ch := platform.ClampContentSize(
+		float32(maxContent.Size.W), float32(maxContent.Size.H),
+		float32(w.minWidth), float32(w.minHeight),
+		float32(w.maxWidth), float32(w.maxHeight),
+	)
+	outer := msgRectToRect(w.nsWindow, sel("frameRectForContentRect:"),
+		nsRect{Size: nsSize{W: float64(cw), H: float64(ch)}})
+	return macClampedZoomFrame(curFrame, visibleFrame, outer.Size)
+}
+
+func (w *window) syncAfterControlledGeometry(reportResize bool) {
+	if w.closed || w.view == 0 {
+		return
+	}
+	width, height, scale := w.measure()
+	w.syncLayer(width, height, scale)
+	if !w.ready {
+		return
+	}
+	if w.panel == nil && w.phase == phaseIdle && !w.restoreFrame.valid && !sendBool(w.nsWindow, "isMiniaturized") && width > 0 && height > 0 {
+		w.normalWidth, w.normalHeight = width, height
+	}
+	w.refreshPlacement()
+	w.reportStateIfChanged()
+	if w.closed {
+		return
+	}
+	w.notifyTitleBarAndResize(width, height, scale, reportResize)
+}
+
+func (w *window) notifyTitleBarAndResize(width, height, scale float64, reportResize bool) bool {
+	w.updateTitleBar()
+	w.scheduleTitleBarUpdate() // AppKit can lay out the title bar again after this callback.
+	if !reportResize || w.closed || (width == w.width && height == w.height && scale == w.scale) {
+		return false
+	}
+	w.width, w.height, w.scale = width, height, scale
+	w.h.Resized(float32(width), float32(height), float32(scale))
+	if w.closed {
+		return false
+	}
+	w.refreshAXFrames()
+	if w.accessKit != nil {
+		w.scheduleAccessKitUpdate()
+	}
+	return true
+}
+
+// applyDirectionalMaximized is the unified directional entry point for all
+// maximize/unmaximize transitions (SetMaximized, ToggleMaximize, initial
+// maximize before ready, overlay double-click, and delegated windowShouldZoom).
+func (w *window) applyDirectionalMaximized(wantMax bool, overrideRestore optionalRect) {
+	if w.closed || w.panel != nil || !w.canMaximize() {
+		return
+	}
+	curFrame := msgRect(w.nsWindow, sel("frame"))
+	stdFrame := w.standardMaximizeFrame(curFrame)
+	nativeZoomed := sendBool(w.nsWindow, "isZoomed")
+	mode, targetFrame, nextRestore := macPlanDirectionalMaximize(
+		wantMax, nativeZoomed, w.hidden, curFrame, stdFrame, w.restoreFrame,
+	)
+	if wantMax && overrideRestore.valid {
+		nextRestore = overrideRestore
+	}
+	if mode == zoomModeNone {
+		return
+	}
+	if wantMax && !overrideRestore.valid {
+		w.captureNormalSize()
+		w.refreshPlacement()
+	}
+
+	prevPhase := w.phase
+	w.phase = phaseApplyingZoom
+	w.applyingTarget = optionalRect{rect: targetFrame, valid: true}
+
+	switch mode {
+	case zoomModeNative:
+		withPool(func() { send(w.nsWindow, "zoom:", objc.ID(0)) })
+		if !w.closed {
+			after := msgRect(w.nsWindow, sel("frame"))
+			if (wantMax && !macSizesApproxEqual(after.Size, targetFrame.Size)) ||
+				(!wantMax && !macRectsApproxEqual(after, targetFrame)) {
+				msgSetFrame(w.nsWindow, sel("setFrame:display:"), targetFrame, !w.hidden)
+			}
+		}
+	case zoomModeDirectFrame:
+		msgSetFrame(w.nsWindow, sel("setFrame:display:"), targetFrame, !w.hidden)
+	case zoomModeInPlace:
+		// Establish or clear maximized semantics without altering the frame.
+	}
+
+	w.applyingTarget = optionalRect{}
+	if prevPhase == phaseApplyingZoom {
+		prevPhase = phaseIdle
+	}
+	w.phase = prevPhase
+	if !w.closed {
+		w.restoreFrame = nextRestore
+		w.syncAfterControlledGeometry(true)
+	}
+}
+
+// SetSize implements platform.GeometryWindow: resizes a Normal window in logical
+// content pixels, clamped to [Min, Max], keeping its visual top-left corner fixed.
+func (w *window) SetSize(width, height float32) {
+	assertMain("Window.SetSize")
+	if w.closed || w.panel != nil || w.phase != phaseIdle || w.currentState() != platform.WindowStateNormal {
+		return
+	}
+	if !isFinitePos32(width) || !isFinitePos32(height) {
+		return
+	}
+	cw, ch := platform.ClampContentSize(
+		width, height,
+		float32(w.minWidth), float32(w.minHeight),
+		float32(w.maxWidth), float32(w.maxHeight),
+	)
+	if cw <= 0 || ch <= 0 {
+		return
+	}
+	withPool(func() {
+		curFrame := msgRect(w.nsWindow, sel("frame"))
+		desiredFrame := msgRectToRect(w.nsWindow, sel("frameRectForContentRect:"),
+			nsRect{Size: nsSize{W: float64(cw), H: float64(ch)}})
+		target := macFrameKeepingTopLeft(curFrame, desiredFrame.Size)
+		if target != curFrame {
+			msgSetFrame(w.nsWindow, sel("setFrame:display:"), target, !w.hidden)
+		}
+	})
+	if !w.closed {
+		w.syncAfterControlledGeometry(true)
+	}
+}
+
+// NormalSize implements platform.GeometryWindow.
+func (w *window) NormalSize() (width, height float32) {
+	assertMain("Window.NormalSize")
+	if w.panel != nil {
+		return float32(w.width), float32(w.height)
+	}
+	return float32(w.normalWidth), float32(w.normalHeight)
+}
+
+// State implements platform.GeometryWindow.
+func (w *window) State() platform.WindowState {
+	assertMain("Window.State")
+	return w.currentState()
+}
+
+// SetMaximized implements platform.GeometryWindow.
+func (w *window) SetMaximized(maximized bool) {
+	assertMain("Window.SetMaximized")
+	if !w.live() || w.panel != nil || w.hidden || sendBool(w.nsWindow, "isMiniaturized") {
+		return
+	}
+	switch w.phase {
+	case phaseEnteringFullScreen, phaseExitingFullScreen, phaseRestoringAfterExit:
+		if maximized {
+			if w.canMaximize() {
+				w.pendingAction = pendingMaximize
+			}
+		} else {
+			w.pendingAction = pendingUnmaximize
+		}
+		return
+	case phaseFullScreen:
+		if !maximized || !w.canMaximize() {
+			return
+		}
+		w.pendingAction = pendingMaximize
+		withPool(func() { send(w.nsWindow, "toggleFullScreen:", objc.ID(0)) })
+		return
+	case phaseApplyingZoom:
+		return
+	}
+	w.pendingAction = pendingNone
+	w.applyDirectionalMaximized(maximized, optionalRect{})
+}
+
+// SetFullScreen implements platform.GeometryWindow.
+func (w *window) SetFullScreen(fullScreen bool) {
+	assertMain("Window.SetFullScreen")
+	if !w.live() || w.panel != nil || w.hidden || sendBool(w.nsWindow, "isMiniaturized") {
+		return
+	}
+	switch w.phase {
+	case phaseEnteringFullScreen, phaseExitingFullScreen, phaseRestoringAfterExit:
+		if fullScreen {
+			if w.canFullScreen() {
+				w.pendingAction = pendingEnterFullScreen
+			}
+		} else {
+			w.pendingAction = pendingExitFullScreen
+		}
+		return
+	case phaseFullScreen:
+		if fullScreen {
+			w.pendingAction = pendingNone
+			return
+		}
+		w.pendingAction = pendingNone
+		withPool(func() { send(w.nsWindow, "toggleFullScreen:", objc.ID(0)) })
+		return
+	case phaseApplyingZoom:
+		return
+	}
+	if !fullScreen || !w.canFullScreen() {
+		w.pendingAction = pendingNone
+		return
+	}
+	w.pendingAction = pendingNone
+	w.captureNormalSize()
+	w.refreshPlacement()
+	w.beforeFullScreenFrame = optionalRect{rect: msgRect(w.nsWindow, sel("frame")), valid: true}
+	w.temporarilyRelaxMaxSize()
+	withPool(func() { send(w.nsWindow, "toggleFullScreen:", objc.ID(0)) })
+	if !w.closed && w.phase == phaseIdle && !w.inFullScreen() {
+		w.applySizeLimits()
+		w.beforeFullScreenFrame = optionalRect{}
+	}
+}
+
+// Placement implements platform.GeometryWindow.
+func (w *window) Placement() string {
+	assertMain("Window.Placement")
+	if w.panel != nil {
+		return ""
+	}
+	return w.savedPlacement
+}
+
+func macScreenUUID(displayID uint32) string {
+	if displayID == 0 {
+		return ""
+	}
+	if cgDisplayCreateUUIDFromDisplayID != nil && cfUUIDCreateString != nil && cfReleaseDisplay != nil {
+		if uuid := cgDisplayCreateUUIDFromDisplayID(displayID); uuid != 0 {
+			defer cfReleaseDisplay(uuid)
+			if str := cfUUIDCreateString(0, uuid); str != 0 {
+				defer cfReleaseDisplay(str)
+				if s := goString(objc.ID(str)); s != "" {
+					return s
+				}
+			}
+		}
+	}
+	return fmt.Sprintf("cg:%d", displayID)
+}
+
+func queryMacDisplays(matchScreen objc.ID) (displays []platform.DisplayInfo, primaryH float64, matchedIdx int) {
+	matchedIdx = -1
+	withPool(func() {
+		nsScreens := send(class("NSScreen"), "screens")
+		count := int(send(nsScreens, "count"))
+		if count <= 0 {
+			return
+		}
+		first := send(nsScreens, "objectAtIndex:", uint64(0))
+		primaryH = msgRect(first, sel("frame")).Size.H
+		if primaryH <= 0 {
+			return
+		}
+		displays = make([]platform.DisplayInfo, 0, count)
+		for i := 0; i < count; i++ {
+			s := send(nsScreens, "objectAtIndex:", uint64(i))
+			if s == matchScreen && matchScreen != 0 {
+				matchedIdx = len(displays)
+			}
+			f := msgRect(s, sel("frame"))
+			v := msgRect(s, sel("visibleFrame"))
+			bounds := appKitRectToTopLeft(f, primaryH)
+			work := appKitRectToTopLeft(v, primaryH)
+			var dispID uint32
+			if desc := send(s, "deviceDescription"); desc != 0 {
+				if num := send(desc, "objectForKey:", nsString("NSScreenNumber")); num != 0 {
+					dispID = uint32(send(num, "unsignedIntValue"))
+				}
+			}
+			scale := float32(msgF64(s, sel("backingScaleFactor")))
+			if scale <= 0 {
+				scale = 1
+			}
+			var hz float32
+			if sendBool(s, "respondsToSelector:", sel("maximumFramesPerSecond")) {
+				if fps := int64(send(s, "maximumFramesPerSecond")); fps > 0 {
+					hz = float32(fps)
+				}
+			}
+			displays = append(displays, platform.DisplayInfo{
+				ID:            macScreenUUID(dispID),
+				Name:          goString(send(s, "localizedName")),
+				Primary:       i == 0,
+				Bounds:        bounds,
+				HasBounds:     !bounds.Empty(),
+				WorkArea:      work,
+				HasWorkArea:   !work.Empty(),
+				Scale:         scale,
+				RefreshRateHz: hz,
+			})
+		}
+	})
+	return displays, primaryH, matchedIdx
+}
+
+func (w *window) frameInsets() platform.FrameInsets {
+	if w.nsWindow == 0 {
+		return platform.FrameInsets{}
+	}
+	var insets platform.FrameInsets
+	withPool(func() {
+		sample := nsRect{Size: nsSize{W: 200, H: 200}}
+		outer := msgRectToRect(w.nsWindow, sel("frameRectForContentRect:"), sample)
+		insets = macFrameInsets(outer, sample)
+	})
+	return insets
+}
+
+func (w *window) applyRestorePlacementBeforeShow(placementStr string, keepExistingPosition bool) {
+	if w.closed || w.panel != nil || w.nsWindow == 0 {
+		return
+	}
+	displays, primaryH, _ := queryMacDisplays(0)
+	insets := w.frameInsets()
+	clamped := macResolveRestorePlacement(
+		placementStr,
+		float32(w.normalWidth), float32(w.normalHeight),
+		float32(w.minWidth), float32(w.minHeight),
+		float32(w.maxWidth), float32(w.maxHeight),
+		insets, displays,
+	)
+	prevW, prevH := w.normalWidth, w.normalHeight
+	if clamped.ContentWidth > 0 && clamped.ContentHeight > 0 {
+		w.normalWidth = float64(clamped.ContentWidth)
+		w.normalHeight = float64(clamped.ContentHeight)
+	}
+	withPool(func() {
+		w.applySizeLimitsOnScreen(clamped.DisplayIndex)
+		if clamped.HasPosition && primaryH > 0 {
+			outerTopLeft := platform.Rect{
+				X: clamped.X,
+				Y: clamped.Y,
+				W: clamped.ContentWidth + insets.Left + insets.Right,
+				H: clamped.ContentHeight + insets.Top + insets.Bottom,
+			}
+			target := topLeftRectToAppKit(outerTopLeft, primaryH)
+			msgSetFrame(w.nsWindow, sel("setFrame:display:"), target, false)
+			return
+		}
+		if keepExistingPosition {
+			if math.Abs(w.normalWidth-prevW) > 0.5 || math.Abs(w.normalHeight-prevH) > 0.5 {
+				curFrame := msgRect(w.nsWindow, sel("frame"))
+				desired := msgRectToRect(w.nsWindow, sel("frameRectForContentRect:"),
+					nsRect{Size: nsSize{W: w.normalWidth, H: w.normalHeight}})
+				msgSetFrame(w.nsWindow, sel("setFrame:display:"), macFrameKeepingTopLeft(curFrame, desired.Size), false)
+			}
+			return
+		}
+		desired := msgRectToRect(w.nsWindow, sel("frameRectForContentRect:"),
+			nsRect{Size: nsSize{W: w.normalWidth, H: w.normalHeight}})
+		msgSetFrame(w.nsWindow, sel("setFrame:display:"), desired, false)
+		send(w.nsWindow, "center")
+		pinDiagnosticScreen(w.nsWindow)
+	})
+}
+
+func (w *window) normalFrameForPlacement() (nsRect, bool) {
+	if w.closed || w.panel != nil || w.nsWindow == 0 {
+		return nsRect{}, false
+	}
+	if w.restoreFrame.valid {
+		return w.restoreFrame.rect, true
+	}
+	if w.beforeFullScreenFrame.valid {
+		return w.beforeFullScreenFrame.rect, true
+	}
+	if w.phase == phaseIdle && !w.hidden && !sendBool(w.nsWindow, "isMiniaturized") {
+		return msgRect(w.nsWindow, sel("frame")), true
+	}
+	return nsRect{}, false
+}
+
+func (w *window) refreshPlacement() {
+	if w.hidden || w.phase == phaseInitializing {
+		return
+	}
+	normFrame, ok := w.normalFrameForPlacement()
+	if !ok {
+		return
+	}
+	fromLiveNormal := w.phase == phaseIdle && !w.restoreFrame.valid && !w.beforeFullScreenFrame.valid &&
+		!w.hidden && !sendBool(w.nsWindow, "isMiniaturized")
+	var winScreen objc.ID
+	if fromLiveNormal {
+		winScreen = send(w.nsWindow, "screen")
+	}
+	displays, primaryH, idx := queryMacDisplays(winScreen)
+	if len(displays) == 0 || primaryH <= 0 {
+		return
+	}
+	outer := appKitRectToTopLeft(normFrame, primaryH)
+	if encoded := macResolveRefreshPlacement(outer, fromLiveNormal, w.savedPlacement, idx, displays); encoded != "" {
+		w.savedPlacement = encoded
+	}
+}
+
+func (w *window) applyPendingAction() {
+	if !w.live() || w.panel != nil || w.hidden || w.phase != phaseIdle {
+		return
+	}
+	act := w.pendingAction
+	w.pendingAction = pendingNone
+	switch act {
+	case pendingMaximize:
+		w.applyDirectionalMaximized(true, optionalRect{})
+	case pendingEnterFullScreen:
+		w.SetFullScreen(true)
+	}
+}
+
+func (w *window) shouldZoom(newFrame nsRect) bool {
+	if w.closed || w.panel != nil {
+		return true
+	}
+	switch w.phase {
+	case phaseApplyingZoom:
+		if !w.applyingTarget.valid {
+			return false
+		}
+		curFrame := msgRect(w.nsWindow, sel("frame"))
+		wantMax := !w.restoreFrame.valid
+		return macCheckNativeZoomDirection(wantMax, curFrame, newFrame, w.applyingTarget.rect)
+	case phaseIdle:
+		if !w.live() || w.hidden || !w.canMaximize() || sendBool(w.nsWindow, "isMiniaturized") || w.inFullScreen() {
+			return false
+		}
+		wantMax := !w.restoreFrame.valid
+		w.app.Post(func() {
+			if w.live() && !w.hidden && w.phase == phaseIdle && (!w.restoreFrame.valid) == wantMax {
+				w.SetMaximized(wantMax)
+			}
+		})
+		return false
+	default:
+		return false
+	}
+}
+
+func (w *window) didMiniaturize() {
+	w.syncOcclusion()
+	w.updateTitleBar()
+	w.reportStateIfChanged()
+}
+
+func (w *window) didDeminiaturize() {
+	w.wakeForOcclusion()
+	w.updateTitleBar()
+	w.reportStateIfChanged()
+}
+
+func (w *window) willUseFullScreenContentSize(proposed nsSize) nsSize {
+	if !w.closed && w.panel == nil {
+		w.temporarilyRelaxMaxSize()
+	}
+	return proposed
+}
+
+func (w *window) willEnterFullScreen() {
+	if !w.closed && w.panel == nil {
+		if !w.beforeFullScreenFrame.valid {
+			w.captureNormalSize()
+			w.refreshPlacement()
+			w.beforeFullScreenFrame = optionalRect{rect: msgRect(w.nsWindow, sel("frame")), valid: true}
+		}
+		w.temporarilyRelaxMaxSize()
+	}
+	w.phase = phaseEnteringFullScreen
+	w.saveTitleBarMouseDown(0)
+	w.updateTitleBar()
+}
+
+func (w *window) willExitFullScreen() {
+	w.phase = phaseExitingFullScreen
+	w.saveTitleBarMouseDown(0)
+	w.updateTitleBar()
+}
+
+func (w *window) scheduleFullScreenExitTail(attempts int) {
+	w.app.Post(func() { w.finishFullScreenExitTail(attempts) })
+}
+
+func (w *window) finishFullScreenExitTail(attempts int) {
+	if !w.live() || w.phase != phaseRestoringAfterExit {
+		return
+	}
+	if !w.inFullScreen() {
+		w.finishFullScreenExit()
+		return
+	}
+	if attempts > 0 {
+		w.scheduleFullScreenExitTail(attempts - 1)
+		return
+	}
+	w.phase = phaseFullScreen
+	w.pendingAction = pendingNone
+	w.syncAfterControlledGeometry(true)
+}

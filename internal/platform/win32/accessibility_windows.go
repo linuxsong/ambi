@@ -1,0 +1,315 @@
+//go:build windows
+
+package win32
+
+import (
+	"log"
+	"os"
+	"slices"
+	"sync"
+
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/accesskit"
+)
+
+// accessKitBridge abstracts *accesskit.WindowsAdapter for unit testing
+// flush timing (uiBusy == 0) and synchronous teardown in window.retire.
+type accessKitBridge interface {
+	Publishes() bool
+	Pending() bool
+	SetRoot(*platform.AXNode)
+	Invalidate() bool
+	SetScale(float64)
+	SetFocused(bool)
+	Announce(message string, assertive bool)
+	ClearAnnouncements()
+	Update()
+	HandleWMGetObject(wParam, lParam uintptr) (uintptr, bool)
+	Close()
+}
+
+var (
+	_ platform.Announcer = (*window)(nil)
+	_ accessKitBridge    = (*accesskit.WindowsAdapter)(nil)
+)
+
+var uiaClientsListening = defaultUiaClientsListening
+
+func defaultUiaClientsListening() bool {
+	if procUiaClientsAreListening.Find() != nil {
+		return false
+	}
+	return call(procUiaClientsAreListening) != 0
+}
+
+type accessKitWindow struct {
+	adapter      accessKitBridge
+	root         *platform.AXNode
+	rootChanged  bool
+	focusChanged bool
+	inMenuLoop   bool
+	updateNeeded bool
+	activated    bool
+}
+
+var accessKitUnavailableOnce sync.Once
+
+func loadWindowAccessKit() *accesskit.Library {
+	if os.Getenv("AMBI_ACCESSKIT") == "0" || accesskit.DisabledByBundle() {
+		return nil
+	}
+	lib, err := accesskit.Load()
+	if err != nil {
+		accessKitUnavailableOnce.Do(func() {
+			log.Printf("win32: AccessKit unavailable: %v", err)
+		})
+		return nil
+	}
+	return lib
+}
+
+func (w *window) initAccessibility() {
+	if w.closed || w.hwnd == 0 {
+		return
+	}
+	lib := loadWindowAccessKit()
+	if lib == nil {
+		return
+	}
+	w.ax = &accessKitWindow{}
+	w.ax.adapter = lib.NewWindowsAdapter(
+		w.hwnd,
+		w.axFocused(),
+		float64(w.scale()),
+		accesskit.WindowsAdapterOptions{RefuseNonClientSupport: w.overlay()},
+		w.h,
+		w.p.Post,
+		w.activateAccessibility,
+	)
+}
+
+// PublishesAccessibility implements platform.Window.
+// It remains false until a UIA/MSAA client sends WM_GETOBJECT and activates
+// the window's AccessKit adapter, keeping non-AT frames zero-overhead.
+func (w *window) PublishesAccessibility() bool {
+	return !w.closed && w.ax != nil && w.ax.adapter.Publishes()
+}
+
+// SetAccessibility implements platform.Window.
+// The tree root is staged and flushed asynchronously at a top-level UI safe
+// point (wmAmbiAX when uiBusy == 0) so UIA event raising never reenters a
+// running Handler, Frame, or Post callback.
+func (w *window) SetAccessibility(root *platform.AXNode) {
+	if w.closed || w.ax == nil {
+		return
+	}
+	w.ax.root, w.ax.rootChanged = root, true
+	w.scheduleAccessibilityFlush()
+}
+
+// Announce implements platform.Announcer, gating on UIA client listeners and
+// queueing through the AccessKit live slot flushed at the uiBusy == 0 safe point.
+func (w *window) Announce(message string, assertive bool) platform.AnnounceResult {
+	if message == "" || w.closed || w.hidden || !uiaClientsListening() {
+		return platform.AnnounceNoListener
+	}
+	if w.ax == nil {
+		return platform.AnnounceUnsupported
+	}
+	if !w.ax.adapter.Publishes() {
+		return platform.AnnounceNoListener
+	}
+	w.ax.adapter.Announce(message, assertive)
+	w.scheduleAccessibilityFlush()
+	return platform.AnnounceDelivered
+}
+
+func (w *window) axFocused() bool {
+	return !w.closed && w.ime.focused && !w.inSizeMove && !(w.ax != nil && w.ax.inMenuLoop)
+}
+
+func (w *window) syncAccessibilityFocus() {
+	if w.closed || w.ax == nil {
+		return
+	}
+	w.ax.focusChanged = true
+	w.scheduleAccessibilityFlush()
+}
+
+func (w *window) setAccessibilityMenuLoop(active bool) {
+	if w.closed || w.ax == nil || w.ax.inMenuLoop == active {
+		return
+	}
+	w.ax.inMenuLoop = active
+	w.syncAccessibilityFocus()
+}
+
+func (w *window) accessibilityScaleChanged() {
+	if w.closed || w.ax == nil {
+		return
+	}
+	w.scheduleAccessibilityFlush()
+}
+
+func (w *window) scheduleAccessibilityFlush() {
+	if w.closed || w.ax == nil {
+		return
+	}
+	w.ax.updateNeeded = true
+	if w.p.uiBusy == 0 && !w.p.axFlushing && !w.inFrame {
+		w.p.scheduleAccessibilityFlush()
+	}
+}
+
+func (p *plat) scheduleAccessibilityFlush() {
+	if p.axFlushPosted || p.axFlushing || p.shuttingDown || p.dead {
+		return
+	}
+	if p.postAX != nil {
+		p.axFlushPosted = p.postAX()
+		return
+	}
+	if p.helper == 0 {
+		return
+	}
+	p.axFlushPosted = postMessage(p.helper, wmAmbiAX, 0, 0)
+}
+
+func (p *plat) maybeScheduleAccessibilityFlush() {
+	if p.uiBusy != 0 || p.axFlushing || p.axFlushPosted || p.shuttingDown || p.dead || (p.helper == 0 && p.postAX == nil) {
+		return
+	}
+	for _, w := range p.order {
+		if !w.closed && !w.inFrame && w.ax != nil && w.ax.updateNeeded {
+			p.scheduleAccessibilityFlush()
+			return
+		}
+	}
+}
+
+func (p *plat) flushAccessibility() {
+	if p.uiBusy != 0 || p.axFlushing || p.shuttingDown || p.dead {
+		return
+	}
+	p.axFlushing = true
+	defer func() {
+		p.axFlushing = false
+		p.maybeScheduleAccessibilityFlush()
+	}()
+	for _, w := range slices.Clone(p.order) {
+		if w.closed || w.inFrame || w.ax == nil || !w.ax.updateNeeded {
+			continue
+		}
+		w.flushAccessibility()
+		if p.uiBusy != 0 || p.shuttingDown || p.dead {
+			return
+		}
+	}
+}
+
+func (w *window) syncAccessKitStagedState() {
+	kit := w.ax
+	if kit == nil {
+		return
+	}
+	if kit.rootChanged {
+		kit.adapter.SetRoot(kit.root)
+		kit.root, kit.rootChanged = nil, false
+	}
+	kit.adapter.SetScale(float64(w.scale()))
+	if kit.focusChanged {
+		kit.focusChanged = false
+		kit.adapter.SetFocused(w.axFocused())
+	}
+}
+
+func (w *window) clearAccessibilityAnnouncements() {
+	if w.ax != nil {
+		w.ax.adapter.ClearAnnouncements()
+	}
+}
+
+func (w *window) flushAccessibility() {
+	kit := w.ax
+	if kit == nil || w.closed || w.inFrame || w.p.uiBusy != 0 {
+		return
+	}
+	if w.hidden {
+		kit.adapter.ClearAnnouncements()
+	}
+	kit.updateNeeded = false
+	w.syncAccessKitStagedState()
+	kit.adapter.Update()
+	if !w.closed && w.ax == kit && (kit.rootChanged || kit.focusChanged || kit.adapter.Pending()) {
+		kit.updateNeeded = true
+	}
+}
+
+func (w *window) handleWMGetObject(wParam, lParam uintptr) (uintptr, bool) {
+	kit := w.ax
+	if w.closed || !w.ready || kit == nil {
+		return 0, false
+	}
+	if kit.focusChanged && !kit.adapter.Publishes() {
+		kit.focusChanged = false
+		kit.adapter.SetFocused(w.axFocused())
+	}
+	lres, ok := kit.adapter.HandleWMGetObject(wParam, lParam)
+	if w.closed || w.ax != kit {
+		// The window closed reentrantly inside onActivate/Frame. Now that the
+		// native HandleWMGetObject call has unwound and freed the adapter,
+		// disconnect UIA again if the HWND is still alive and never return a
+		// provider LRESULT for a closed window.
+		if (kit.activated || kit.adapter.Publishes()) && !w.destroyed && w.hwnd != 0 && procUiaReturnRawElementProvider.Find() == nil {
+			call(procUiaReturnRawElementProvider, w.hwnd, 0, 0, 0)
+		}
+		return 0, false
+	}
+	if kit.rootChanged || kit.focusChanged || kit.adapter.Pending() {
+		w.scheduleAccessibilityFlush()
+	}
+	return lres, ok
+}
+
+// activateAccessibility runs synchronously inside the first WM_GETOBJECT
+// activation callback on the UI thread. When safe (uiBusy == 0 and outside
+// Frame), it produces one frame synchronously so the very first UIA client
+// query receives the complete initial semantic tree immediately (D3181).
+func (w *window) activateAccessibility() {
+	if w.closed || w.ax == nil {
+		return
+	}
+	w.ax.activated = true
+	if notifier, ok := w.h.(interface{ AccessibilityPublicationChanged() }); ok {
+		w.p.enterUI()
+		notifier.AccessibilityPublicationChanged()
+		w.p.leaveUI()
+	} else {
+		w.RequestFrame()
+	}
+	if !w.closed && !w.inFrame && w.p.uiBusy == 0 && w.frameRequested && !(w.panel != nil && w.hidden) {
+		w.frameRequested = false
+		w.deliverFrame(platform.FrameInfo{})
+	}
+	if w.closed || w.ax == nil {
+		return
+	}
+	w.ax.focusChanged = true
+	w.syncAccessKitStagedState()
+}
+
+// closeAccessibility tears down the window's AccessKit adapter synchronously
+// during window.retire while hwnd is still valid, never waiting for the
+// potentially deferred DestroyWindow in finishDestroy (ADR-040 stage 2).
+func (w *window) closeAccessibility() {
+	kit := w.ax
+	if kit == nil {
+		return
+	}
+	w.ax = nil
+	activated := kit.activated || kit.adapter.Publishes()
+	kit.adapter.Close()
+	if activated && w.hwnd != 0 && procUiaReturnRawElementProvider.Find() == nil {
+		call(procUiaReturnRawElementProvider, w.hwnd, 0, 0, 0)
+	}
+}

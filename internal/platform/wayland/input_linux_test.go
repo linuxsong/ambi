@@ -1,0 +1,368 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package wayland
+
+import (
+	"slices"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
+)
+
+func TestWheelFrame(t *testing.T) {
+	for _, source := range []uintptr{0, 2, 3, 99} {
+		s := inputSeat{version: 9}
+		s.pointerEvent(6, []uintptr{source})
+		s.pointerEvent(4, []uintptr{1, 0, 2560})
+		s.pointerEvent(4, []uintptr{1, 1, 1280})
+		s.pointerEvent(8, []uintptr{0, 1})
+		s.pointerEvent(8, []uintptr{1, 2})
+		s.pointerEvent(9, []uintptr{0, 30})
+		e, end := s.scroll.finish()
+		if e.DY != 10 || e.DX != 80 || e.Precise || end || e.Phase != platform.ScrollNoPhase {
+			t.Errorf("source %d frame = %+v, end %v", source, e, end)
+		}
+	}
+	s := inputSeat{version: 5}
+	s.pointerEvent(4, []uintptr{1, 1, 128})
+	s.pointerEvent(4, []uintptr{2, 1, 320})
+	e, _ := s.scroll.finish()
+	if e.DX != 1.75 || e.Precise {
+		t.Fatalf("legacy axis = %+v", e)
+	}
+}
+
+func TestFingerFrame(t *testing.T) {
+	s := inputSeat{version: 9}
+	s.pointerEvent(4, []uintptr{1, 0, 512})
+	s.pointerEvent(6, []uintptr{1})
+	s.pointerEvent(4, []uintptr{1, 1, 128})
+	s.pointerEvent(9, []uintptr{0, 120})
+	e, end := s.scroll.finish()
+	if e.DY != 2 || e.DX != .5 || !e.Precise || e.Phase != platform.ScrollBegin || end {
+		t.Fatalf("begin = %+v, end %v", e, end)
+	}
+	s.pointerEvent(6, []uintptr{1})
+	s.pointerEvent(7, []uintptr{2, 1})
+	s.pointerEvent(4, []uintptr{2, 0, 768})
+	e, end = s.scroll.finish()
+	if e.DX != 0 || e.DY != 3 || e.Phase != platform.ScrollUpdate || end {
+		t.Fatalf("update = %+v, end %v", e, end)
+	}
+	s.pointerEvent(7, []uintptr{3, 0})
+	_, end = s.scroll.finish()
+	if !end {
+		t.Fatal("final stop did not end gesture")
+	}
+	if _, end = s.scroll.finish(); end {
+		t.Fatal("extra end event")
+	}
+	s.pointerEvent(6, []uintptr{1})
+	s.pointerEvent(4, []uintptr{5, 0, 256})
+	e, _ = s.scroll.finish()
+	if e.Phase != platform.ScrollBegin {
+		t.Fatalf("next phase = %v", e.Phase)
+	}
+}
+
+type inputRecorder struct {
+	platform.Handler
+	pointers []platform.PointerEvent
+	scrolls  []platform.ScrollEvent
+	keys     []platform.KeyEvent
+	text     []string
+	focus    []bool
+}
+
+func (r *inputRecorder) WindowRegionAt(x, y float32) platform.WindowRegion {
+	return platform.WindowRegionMove
+}
+func (r *inputRecorder) Pointer(e platform.PointerEvent) { r.pointers = append(r.pointers, e) }
+func (r *inputRecorder) Scroll(e platform.ScrollEvent)   { r.scrolls = append(r.scrolls, e) }
+func (r *inputRecorder) Key(e platform.KeyEvent) bool    { r.keys = append(r.keys, e); return false }
+func (r *inputRecorder) Text(s string)                   { r.text = append(r.text, s) }
+func (r *inputRecorder) FocusChanged(v bool)             { r.focus = append(r.focus, v) }
+
+func TestWheelAfterKeyboardWindowClosed(t *testing.T) {
+	old, next := &inputRecorder{}, &inputRecorder{}
+	a, b := &window{handler: old}, &window{handler: next}
+	i := &input{p: &Platform{windows: map[uintptr]*window{1: a, 2: b}}}
+	s := &inputSeat{input: i, version: 9, focused: a, mods: platform.ModCtrl | platform.ModShift}
+	other := &inputSeat{input: i, focused: b, mods: platform.ModAlt}
+	i.seats = map[uint32]*inputSeat{1: s, 2: other}
+	a.closed = true
+	i.windowClosed(a)
+	s.pointerEvent(0, []uintptr{1, 2, 0, 0})
+	s.pointerEvent(4, []uintptr{2, 0, 256})
+	s.pointerEvent(5, nil)
+	if len(next.scrolls) != 1 || next.scrolls[0].Mods != 0 {
+		t.Fatalf("wheel inherited closed window modifiers: %+v", next.scrolls)
+	}
+	if len(old.focus) != 0 || other.focused != b || other.mods != platform.ModAlt {
+		t.Fatalf("close notified the old window or disturbed another seat: focus=%v mods=%v", old.focus, other.mods)
+	}
+}
+
+func TestPointerSeatSerialAndFrames(t *testing.T) {
+	h := &inputRecorder{}
+	w := &window{handler: h, current: wlConfigureState{csd: true}}
+	p := &Platform{windows: map[uintptr]*window{5: w}}
+	s := inputSeat{input: &input{p: p}, version: 9, proxy: 7}
+	const high = uintptr(0xfeedbeef) << 32 // high bits of a 32-bit wl_argument are unspecified
+	s.pointerEvent(0, []uintptr{1, 5, 32 * 256, 8 * 256})
+	s.pointerEvent(3, []uintptr{12, 97, high | 0x110, high | 1})
+	s.pointerEvent(3, []uintptr{13, 98, 0x110, 0})
+	s.pointerEvent(3, []uintptr{14, 105, 0x110, 1})
+	if w.pressSeat != s.proxy || w.pressSerial != 14 {
+		t.Fatalf("caption press = seat %d, serial %d", w.pressSeat, w.pressSerial)
+	}
+	if len(h.pointers) != 4 || h.pointers[0].Kind != platform.PointerMove || h.pointers[0].X != 32 || h.pointers[0].Y != 8 || h.pointers[3].Clicks != 2 {
+		t.Fatalf("pointers = %+v", h.pointers)
+	}
+	other := inputSeat{input: s.input, version: 9, proxy: 8}
+	other.pointerEvent(0, []uintptr{16, 5, 128 * 256, 8 * 256})
+	other.pointerEvent(3, []uintptr{17, 106, 0x111, 1})
+	other.pointerEvent(1, []uintptr{18, 5})
+	if len(h.pointers) != 4 || w.pressSeat != s.proxy || w.pressSerial != 14 {
+		t.Fatal("another seat interrupted the caption gesture")
+	}
+	s.pointerEvent(6, []uintptr{high | 1})
+	s.pointerEvent(4, []uintptr{106, high, 256})
+	s.pointerEvent(5, nil)
+	if len(h.scrolls) != 1 || !h.scrolls[0].Precise || h.scrolls[0].Phase != platform.ScrollBegin || h.scrolls[0].DY != 1 {
+		t.Fatalf("scrolls = %+v", h.scrolls)
+	}
+	s.pointerEvent(1, []uintptr{15, 5})
+	if w.pressSeat != 0 || h.pointers[4].Kind != platform.PointerCancel || h.pointers[5].Kind != platform.PointerLeave || h.scrolls[1].Phase != platform.ScrollEnd {
+		t.Fatal("lost pointer did not end the caption grab and gesture")
+	}
+}
+
+func TestFingerScrollEndsOnceUnderGrab(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		otherSeat, stopFirst bool
+	}{
+		{name: "touch"},
+		{name: "axis stop before leave", stopFirst: true},
+		{name: "another seat's caption", otherSeat: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &inputRecorder{}
+			w := &window{handler: h}
+			touch := &window{handler: &inputRecorder{}}
+			p := &Platform{windows: map[uintptr]*window{5: w, 6: touch}}
+			s := &inputSeat{input: &input{p: p}, version: 9, pointed: w, xPos: 12, yPos: 34, mods: platform.ModShift}
+			s.pointerEvent(6, []uintptr{1}) // finger
+			s.pointerEvent(4, []uintptr{100, 0, 256})
+			s.pointerEvent(5, nil)
+			if tc.otherSeat {
+				s.captionGrabs = map[*window]*inputSeat{w: {input: s.input}}
+			} else {
+				s.touchEvent(0, []uintptr{43, 101, 6, 7, 0, 0})
+			}
+			stop := func() {
+				s.pointerEvent(7, []uintptr{102, 0})
+				s.pointerEvent(5, nil)
+			}
+			if tc.stopFirst {
+				stop()
+			}
+			s.pointerEvent(1, []uintptr{44, 5})
+			stop() // A late stop or a second leave must not send a second end.
+			s.pointerLeave()
+			if len(h.pointers) != 0 || (s.directGrab == nil && s.captionGrabs[w] == nil) {
+				t.Fatalf("pointer leave interfered with grab: %+v", h.pointers)
+			}
+			if len(h.scrolls) != 2 || h.scrolls[0].Phase != platform.ScrollBegin || h.scrolls[1].Phase != platform.ScrollEnd {
+				t.Fatalf("scrolls = %+v, want one begin and one end", h.scrolls)
+			}
+			if e := h.scrolls[1]; !e.Precise || e.X != 12 || e.Y != 34 || e.Mods != platform.ModShift || e.DX != 0 || e.DY != 0 {
+				t.Fatalf("end = %+v", e)
+			}
+		})
+	}
+}
+
+func TestPointerCapabilityRevocationCancelsPressedButtons(t *testing.T) {
+	h := &inputRecorder{}
+	w := &window{handler: h}
+	p := &Platform{client: &client{destroyProxy: func(uintptr) {}}}
+	s := &inputSeat{input: &input{p: p}, pointer: 1, pointed: w}
+	s.pointerEvent(3, []uintptr{1, 1, 0x110, 1})
+	s.pointerEvent(3, []uintptr{2, 2, 0x111, 1})
+	s.pointerEvent(3, []uintptr{3, 3, 0x111, 0})
+	s.pointerEvent(3, []uintptr{4, 4, 0x112, 1})
+	s.capabilities(0)
+	s.capabilities(0)
+	if s.mouseDown || s.pressedButtons != 0 || s.pointed != nil || s.pointer != 0 {
+		t.Fatal("lost pointer retained press or focus")
+	}
+	got := h.pointers[4:]
+	if len(got) != 3 || got[0].Kind != platform.PointerCancel || got[0].Button != platform.ButtonLeft ||
+		got[1].Kind != platform.PointerCancel || got[1].Button != platform.ButtonMiddle || got[2].Kind != platform.PointerLeave {
+		t.Fatalf("capability loss delivered %+v", got)
+	}
+}
+
+type windowRegionRecorder struct {
+	inputRecorder
+	region platform.WindowRegion
+}
+
+func (r *windowRegionRecorder) WindowRegionAt(_, _ float32) platform.WindowRegion { return r.region }
+
+func TestCaptionResizeUsesPressAndConsumesRelease(t *testing.T) {
+	h := &windowRegionRecorder{}
+	var requests [][3]uintptr
+	p := &Platform{client: &client{
+		version: func(uintptr) uint32 { return 6 },
+		marshal: func(proxy uintptr, op uint32, _ *wlInterface, _ uint32, _ uint32, args *uintptr) uintptr {
+			if proxy != 15 || op != 6 {
+				t.Fatalf("unexpected request %d on %d", op, proxy)
+			}
+			v := unsafe.Slice(args, 3)
+			requests = append(requests, [3]uintptr{v[0], v[1], v[2]})
+			return 0
+		},
+	}}
+	w := &window{p: p, top: 15, handler: h, width: 100, height: 80, current: wlConfigureState{csd: true}, options: platform.WindowOptions{Resizable: true}}
+	s := &inputSeat{input: &input{p: p}, pointed: w, proxy: 7}
+	for _, tc := range []struct {
+		x, y   float32
+		edge   uintptr
+		region platform.WindowRegion
+	}{
+		{50, 0, 1, platform.WindowRegionMove},
+		{0, 0, 5, platform.WindowRegionMove},
+		{99, 1, 9, platform.WindowRegionMove},
+		{0, 40, 4, platform.WindowRegionClient},
+		{99, 40, 8, platform.WindowRegionClient},
+		{0, 79, 6, platform.WindowRegionClient},
+		{99, 79, 10, platform.WindowRegionClient},
+		{50, 79, 2, platform.WindowRegionClient},
+	} {
+		h.region = tc.region
+		s.xPos, s.yPos = tc.x, tc.y
+		s.pointerEvent(3, []uintptr{123, 5, 0x110, 1})
+		s.pointerEvent(3, []uintptr{124, 6, 0x110, 0})
+		if len(requests) != 1 || requests[0] != [3]uintptr{7, 123, tc.edge} || len(h.pointers) != 0 || w.pressSeat != 0 {
+			t.Fatalf("edge %d: requests %v, pointers %+v, seat %d", tc.edge, requests, h.pointers, w.pressSeat)
+		}
+		requests = nil
+	}
+	// The close button still owns a click at the top-right corner.
+	h.region = platform.WindowRegionClose
+	s.xPos, s.yPos = 99, 1
+	s.pointerEvent(3, []uintptr{125, 7, 0x110, 1})
+	s.pointerEvent(3, []uintptr{126, 8, 0x110, 0})
+	if len(requests) != 0 || len(h.pointers) != 2 {
+		t.Fatalf("button: requests %v, pointers %+v", requests, h.pointers)
+	}
+	h.region = platform.WindowRegionClient
+	for _, tt := range []struct {
+		name                             string
+		resizable, maximized, fullscreen bool
+	}{
+		{"fixed size", false, false, false},
+		{"maximized", true, true, false},
+		{"fullscreen", true, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w.options.Resizable, w.current.maximized, w.current.fullscreen = tt.resizable, tt.maximized, tt.fullscreen
+			h.pointers = nil
+			s.pointerEvent(3, []uintptr{127, 9, 0x110, 1})
+			s.pointerEvent(3, []uintptr{128, 10, 0x110, 0})
+			if len(requests) != 0 || len(h.pointers) != 2 {
+				t.Fatalf("edge: requests %v, pointers %+v", requests, h.pointers)
+			}
+		})
+	}
+}
+
+func TestTitleBarGestureActions(t *testing.T) {
+	var requests []uint32
+	p := &Platform{client: &client{
+		version: func(uintptr) uint32 { return 6 },
+		marshal: func(proxy uintptr, op uint32, _ *wlInterface, _ uint32, _ uint32, args *uintptr) uintptr {
+			if proxy != 15 {
+				t.Fatalf("request %d on unexpected proxy %d", op, proxy)
+			}
+			if op == 4 && !slices.Equal(unsafe.Slice(args, 4), []uintptr{7, 123, 10, 15}) {
+				t.Fatalf("window menu arguments = %v", unsafe.Slice(args, 4))
+			}
+			requests = append(requests, op)
+			return 0
+		},
+	}}
+	w := &window{p: p, top: 15, initialSent: true, current: wlConfigureState{csd: true}, options: platform.WindowOptions{Resizable: true}, pressSeat: 7, pressSerial: 123}
+	for _, tt := range []struct {
+		name     string
+		settings linuxdesktop.TitleBarSettings
+		gesture  platform.TitleBarGesture
+		want     []uint32
+	}{
+		{"default double-click", linuxdesktop.TitleBarSettings{}, platform.TitleBarDoubleClick, []uint32{9}},
+		{"default middle-click", linuxdesktop.TitleBarSettings{}, platform.TitleBarMiddleClick, nil},
+		{"default right-click", linuxdesktop.TitleBarSettings{}, platform.TitleBarSecondaryClick, []uint32{4}},
+		{"minimize override", linuxdesktop.TitleBarSettings{DoubleClick: linuxdesktop.TitleBarActionMinimize}, platform.TitleBarDoubleClick, []uint32{13}},
+		{"none override", linuxdesktop.TitleBarSettings{DoubleClick: linuxdesktop.TitleBarActionNone}, platform.TitleBarDoubleClick, nil},
+		{"menu override", linuxdesktop.TitleBarSettings{MiddleClick: linuxdesktop.TitleBarActionMenu}, platform.TitleBarMiddleClick, []uint32{4}},
+		{"unsupported lower", linuxdesktop.TitleBarSettings{RightClick: linuxdesktop.TitleBarActionLower}, platform.TitleBarSecondaryClick, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p.settings.TitleBar = tt.settings
+			requests = nil
+			w.TitleBarGesture(tt.gesture, 10, 15)
+			if !slices.Equal(requests, tt.want) {
+				t.Fatalf("requests = %v, want %v", requests, tt.want)
+			}
+		})
+	}
+}
+
+func TestWaylandDynamicDoubleClickIntervalPointerAndDirectDevice(t *testing.T) {
+	h := &inputRecorder{}
+	w := &window{handler: h, current: wlConfigureState{csd: false}}
+	p := &Platform{windows: map[uintptr]*window{5: w}}
+	s := inputSeat{input: &input{p: p}, version: 9, proxy: 7}
+
+	// Default 500ms groups 450ms apart, resets > 500ms.
+	s.pointerEvent(0, []uintptr{1, 5, 20 * 256, 20 * 256})
+	s.pointerEvent(3, []uintptr{1, 1000, 0x110, 1})
+	s.pointerEvent(3, []uintptr{2, 1005, 0x110, 0})
+	s.pointerEvent(3, []uintptr{3, 1450, 0x110, 1})
+	s.pointerEvent(3, []uintptr{4, 1455, 0x110, 0})
+	// pointers[0] is PointerEnter, [1..2] are the first press/release, and [3] is the second press.
+	if len(h.pointers) < 4 || h.pointers[3].Clicks != 2 {
+		t.Fatalf("default 500ms pointer double click = %+v", h.pointers)
+	}
+
+	// Dynamic tightening to 200ms drops a 300ms second press back to 1 on both wl_pointer and direct device.
+	h.pointers = nil
+	p.settings.DoubleClickInterval = 200 * time.Millisecond
+	s.pointerEvent(3, []uintptr{5, 2000, 0x110, 1})
+	s.pointerEvent(3, []uintptr{6, 2005, 0x110, 0})
+	s.pointerEvent(3, []uintptr{7, 2300, 0x110, 1})
+	if len(h.pointers) < 3 || h.pointers[2].Clicks != 1 {
+		t.Fatalf("200ms dynamic pointer interval clicks = %+v, want 1", h.pointers)
+	}
+
+	dp := &directPointer{window: w, x: 20, y: 20}
+	s.mouseDown = false
+	s.directGrab = nil
+	s.directDown(dp, 10, 3000)
+	s.directGrab = nil
+	s.directDown(dp, 11, 3150) // <= 200ms -> click 2
+	if dp.clicks != 2 {
+		t.Fatalf("direct device fast interval clicks = %d, want 2", dp.clicks)
+	}
+	s.directGrab = nil
+	s.directDown(dp, 12, 3450) // > 200ms -> resets to 1
+	if dp.clicks != 1 {
+		t.Fatalf("direct device slow interval clicks = %d, want 1", dp.clicks)
+	}
+}

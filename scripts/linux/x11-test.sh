@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Run the real-X11 tests of internal/platform/x11 against a private Xorg
+# (dummy video driver, XTEST, authenticated, no TCP).
+# Debian/Ubuntu packages: xserver-xorg-core, xserver-xorg-video-dummy,
+# xauth, x11-utils, libxtst6. Install openbox for a second pass of the
+# title bar tests with a window manager. AMBI_X11_OPENBOX=0 skips that pass.
+#
+#   scripts/linux/x11-test.sh [go test flags...]        default: -v
+#
+# From macOS or Linux inside the unified GUI container:
+#   scripts/linux/container-test.sh x11
+# Set AMBI_X11_GPU=1 to also run the wgpu/lavapipe surface smoke test
+# (needs AMBI_WGPU_LIB or WGPU_NATIVE_LIB and a Vulkan ICD).
+set -euo pipefail
+export AMBI_GPU_ERROR_DIALOG="${AMBI_GPU_ERROR_DIALOG:-0}"
+cd "$(dirname "$0")/../.."
+for tool in Xorg xauth xdpyinfo; do
+  command -v "$tool" >/dev/null || { echo "x11-test: $tool not installed" >&2; exit 2; }
+done
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/ambi-x11.XXXXXX")
+xpid=
+wmpid=
+cleanup() {
+  if [[ -n $wmpid ]]; then kill "$wmpid" 2>/dev/null || true; wait "$wmpid" 2>/dev/null || true; fi
+  if [[ -n $xpid ]]; then kill "$xpid" 2>/dev/null || true; wait "$xpid" 2>/dev/null || true; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+cat >"$work/xorg.conf" <<'EOF'
+Section "ServerFlags"
+    Option "AutoAddDevices" "false"
+    Option "AutoEnableDevices" "false"
+    Option "AutoAddGPU" "false"
+    Option "DontVTSwitch" "true"
+EndSection
+Section "Device"
+    Identifier "dummy-device"
+    Driver "dummy"
+    VideoRam 256000
+EndSection
+Section "Monitor"
+    Identifier "dummy-monitor"
+    HorizSync 5.0-1000.0
+    VertRefresh 5.0-200.0
+    Modeline "1024x768" 65.00 1024 1048 1184 1344 768 771 777 806 -hsync -vsync
+EndSection
+Section "Screen"
+    Identifier "dummy-screen"
+    Device "dummy-device"
+    Monitor "dummy-monitor"
+    DefaultDepth 24
+    SubSection "Display"
+        Depth 24
+        Modes "1024x768"
+    EndSubSection
+EndSection
+Section "ServerLayout"
+    Identifier "dummy-layout"
+    Screen "dummy-screen"
+EndSection
+EOF
+mkdir "$work/empty"
+
+display=
+for i in $(seq 90 199); do
+  if [[ ! -e /tmp/.X$i-lock && ! -e /tmp/.X11-unix/X$i ]]; then display=:$i; break; fi
+done
+[[ -n $display ]] || { echo "x11-test: no free display number" >&2; exit 2; }
+auth="$work/Xauthority"
+touch "$auth"
+xauth -q -f "$auth" add "$display" . "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+
+Xorg "$display" -config "$work/xorg.conf" -configdir "$work/empty" -nolisten tcp -auth "$auth" \
+  -noreset -novtswitch -sharevts -logfile "$work/xorg.log" >"$work/xorg.out" 2>&1 &
+xpid=$!
+export DISPLAY=$display XAUTHORITY=$auth
+for _ in $(seq 1 200); do
+  xdpyinfo >/dev/null 2>&1 && break
+  kill -0 "$xpid" 2>/dev/null || break
+  sleep 0.05
+done
+if ! xdpyinfo >/dev/null 2>&1; then
+  echo "x11-test: private Xorg did not start" >&2
+  cat "$work/xorg.out" "$work/xorg.log" >&2 || true
+  exit 1
+fi
+
+export AMBI_X11_TESTS=1 CGO_ENABLED=0
+unset AMBI_X11_TEST_WM
+tags=()
+if [[ ${AMBI_X11_GPU:-} == 1 ]]; then
+  tags=(-tags ambigpu)
+  export AMBI_WGPU_LIB=${AMBI_WGPU_LIB:-${WGPU_NATIVE_LIB:-}}
+fi
+[[ $# -gt 0 ]] || set -- -v
+# AMBI_X11_PKGS selects other packages, e.g. ./e2e with AMBI_GUI_TESTS=1.
+pass1_log="$work/x11-pass1.log"
+# shellcheck disable=SC2086
+if ! go test -p 1 -count=1 "${tags[@]}" "$@" ${AMBI_X11_PKGS:-./internal/platform/x11/} 2>&1 | tee "$pass1_log"; then
+  exit 1
+fi
+if [[ -n ${AMBI_X11_PKGS:-} ]]; then
+  if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$pass1_log"; then
+    echo "x11-test: required tests skipped in $AMBI_X11_PKGS" >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [[ ${AMBI_X11_GPU:-0} == 1 && ${AMBI_GUI_TESTS:-0} == 1 ]]; then
+  onf_log="$work/x11-on-next-frame.log"
+  if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 "${tags[@]}" -v -run '^TestOnNextFrameInWindow$' ./e2e/ 2>&1 | tee "$onf_log"; then
+    exit 1
+  fi
+  if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$onf_log" ||
+    ! grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$onf_log"; then
+    echo "x11-test: TestOnNextFrameInWindow did not report non-skipped PASS" >&2
+    exit 1
+  fi
+fi
+if grep -qE 'warning: no tests to run|\[no tests to run\]' "$pass1_log"; then
+  echo "x11-test: no tests matched in ./internal/platform/x11/" >&2
+  exit 1
+fi
+if [[ ${AMBI_X11_STRICT:-0} == 1 ]]; then
+  if [[ ${AMBI_X11_GPU:-0} == 1 ]]; then
+    if grep -E '^--- SKIP' "$pass1_log" | grep -vE '^--- SKIP: TestX11(TitleBar|Geometry)WithWM \('; then
+      echo "x11-test: unexpected skipped tests in strict X11 pass" >&2
+      exit 1
+    fi
+  else
+    if grep -E '^--- SKIP' "$pass1_log" | grep -vE '^--- SKIP: (TestX11(TitleBar|Geometry)WithWM|TestX11.*GPU|TestX11WGPU) \('; then
+      echo "x11-test: unexpected skipped tests in strict X11 pass" >&2
+      exit 1
+    fi
+  fi
+fi
+
+if [[ ${AMBI_X11_OPENBOX:-1} == 0 ]]; then
+  if [[ ${AMBI_X11_STRICT:-0} == 1 ]]; then
+    echo "x11-test: Openbox disabled under strict mode (TestX11TitleBarWithWM and TestX11GeometryWithWM not run)" >&2
+    exit 2
+  fi
+  echo "x11-test: skipping window-manager tests (AMBI_X11_OPENBOX=0)"
+  exit 0
+fi
+if ! command -v openbox >/dev/null; then
+  echo "x11-test: openbox not installed; TestX11TitleBarWithWM and TestX11GeometryWithWM could not run" >&2
+  exit 2
+fi
+
+# The empty <mouse> section clears all of Openbox's default mouse bindings.
+# The default Client-context Press->Focus bindings install synchronous passive
+# button grabs on client windows, and with XTest input the second click of a
+# title-bar double click was lost in 34 of 210 runs (D3406). The tests
+# decorate client-side and do not rely on click-to-focus, so no binding is
+# needed. Only this Openbox pass (AMBI_X11_OPENBOX=1) uses this config.
+cat >"$work/openbox.xml" <<'EOF'
+<openbox_config xmlns="http://openbox.org/3.4/rc"><mouse></mouse></openbox_config>
+EOF
+openbox --config-file "$work/openbox.xml" >"$work/openbox.log" 2>&1 &
+wmpid=$!
+wm_ready() {
+  xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id # 0x[1-9a-f]'
+}
+for _ in $(seq 1 200); do
+  wm_ready && break
+  kill -0 "$wmpid" 2>/dev/null || break
+  sleep 0.05
+done
+if ! wm_ready; then
+  echo "x11-test: Openbox did not publish its supporting window" >&2
+  cat "$work/openbox.log" >&2
+  exit 1
+fi
+echo "x11-test: testing client-side decorations with $(openbox --version | head -n 1)"
+wm_log="$work/x11-wm.log"
+wm_args=("$@")
+has_v=0
+for a in "${wm_args[@]}"; do
+  if [[ $a == -v || $a == -test.v || $a == -test.v=true ]]; then
+    has_v=1
+    break
+  fi
+done
+if (( ! has_v )); then
+  wm_args=(-v "${wm_args[@]}")
+fi
+if ! AMBI_X11_TEST_WM=1 go test -p 1 -count=1 "${tags[@]}" "${wm_args[@]}" -run '^TestX11(TitleBar|Geometry)WithWM$' ./internal/platform/x11/ 2>&1 | tee "$wm_log"; then
+  exit 1
+fi
+if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$wm_log"; then
+  echo "x11-test: WM test skipped under Openbox" >&2
+  exit 1
+fi
+for wm_test in TestX11TitleBarWithWM TestX11GeometryWithWM; do
+  if ! grep -qE "^--- PASS: $wm_test \\(" "$wm_log"; then
+    echo "x11-test: $wm_test did not report PASS under Openbox" >&2
+    exit 1
+  fi
+done

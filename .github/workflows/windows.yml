@@ -1,0 +1,50 @@
+name: windows
+
+# Runs every package's tests on Windows: LoadLibraryEx native library loading,
+# Win64 struct ABI and callbacks, HWND surfaces, AccessKit, and ui/chart
+# screenshots rendered with D3D12 on the WARP software adapter.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+  GOFLAGS: -mod=readonly
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Tests with D3D12 (WARP)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.3'
+      - name: Fetch pinned Windows amd64 native dependencies
+        run: |
+          scripts/fetch-wgpu.sh windows-amd64
+          scripts/fetch-accesskit.sh windows-amd64
+      - name: Tests
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./... 2>&1 | tee test.log
+          # The adapter and library must be present: no test may skip for lack
+          # of them. Platform-specific and opt-in tests skip (as in ci.yml).
+          if grep -E 'no usable GPU adapter|library not found|no GPU renderer|real wgpu-native renderer unavailable' test.log; then exit 1; fi

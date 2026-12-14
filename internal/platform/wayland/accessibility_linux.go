@@ -1,0 +1,122 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package wayland
+
+import (
+	"log"
+	"os"
+	"sync"
+
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/accesskit"
+	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
+)
+
+type accessibilityAdapter interface {
+	Publishes() bool
+	SetRoot(*platform.AXNode)
+	SetFocused(bool)
+	Announce(message string, assertive bool)
+	ClearAnnouncements()
+	Update()
+	Close()
+}
+
+var (
+	_ platform.Announcer   = (*window)(nil)
+	_ accessibilityAdapter = (*accesskit.UnixAdapter)(nil)
+)
+
+type windowAccessibility struct {
+	adapter accessibilityAdapter
+	root    *platform.AXNode // Last semantic root staged while publishing.
+}
+
+var accessKitUnavailable sync.Once
+
+func (w *window) initAccessibility() {
+	if os.Getenv("AMBI_ACCESSKIT") == "0" || accesskit.DisabledByBundle() {
+		return
+	}
+	library, err := accesskit.Load()
+	if err != nil {
+		accessKitUnavailable.Do(func() { log.Printf("wayland: AccessKit unavailable: %v", err) })
+		return
+	}
+	// ADR-039 §6.4: Wayland exposes window- and parent-relative AT-SPI
+	// coordinates in logical surface pixels and omits root screen bounds.
+	w.accessibility = &windowAccessibility{
+		adapter: library.NewUnixAdapter(w.handler, 1, w.p.Post, w.accessibilityPublicationChanged, linuxdesktop.ObserveATSPIListeners),
+	}
+}
+
+// PublishesAccessibility implements platform.Window.
+func (w *window) PublishesAccessibility() bool {
+	return w.publishAccessibility
+}
+
+// SetAccessibility stages the committed tree for the end of the frame.
+func (w *window) SetAccessibility(root *platform.AXNode) {
+	if !w.publishAccessibility {
+		return
+	}
+	state := w.accessibility
+	state.root = root
+	if root != nil && root.Label != w.title {
+		// Keep the shared semantic tree immutable. The title belongs to the Wayland window.
+		titled := *root
+		titled.Label = w.title
+		root = &titled
+	}
+	state.adapter.SetRoot(root)
+}
+
+// Announce implements platform.Announcer via UnixAdapter's internal live-region
+// status slot when AT-SPI publication is active.
+func (w *window) Announce(message string, assertive bool) platform.AnnounceResult {
+	if message == "" || w.closed || w.hidden {
+		return platform.AnnounceNoListener
+	}
+	state := w.accessibility
+	if state == nil || state.adapter == nil {
+		return platform.AnnounceUnsupported
+	}
+	if !w.PublishesAccessibility() || !state.adapter.Publishes() {
+		return platform.AnnounceNoListener
+	}
+	state.adapter.Announce(message, assertive)
+	return platform.AnnounceDelivered
+}
+
+func (w *window) accessibilityPublicationChanged() {
+	if w.accessibility == nil || w.closed {
+		return
+	}
+	w.publishAccessibility = w.accessibility.adapter.Publishes()
+	if w.publishAccessibility {
+		w.syncAccessibilityFocus()
+	} else {
+		w.accessibility.root = nil
+	}
+	if h, ok := w.handler.(interface{ AccessibilityPublicationChanged() }); ok {
+		h.AccessibilityPublicationChanged()
+	} else {
+		w.RequestFrame()
+	}
+}
+
+func (w *window) syncAccessibilityFocus() {
+	if w.accessibility != nil {
+		w.accessibility.adapter.SetFocused(w.focused && !w.hidden && !w.closed)
+	}
+}
+
+func (w *window) closeAccessibility() {
+	w.publishAccessibility = false
+	w.focused = false
+	if state := w.accessibility; state != nil {
+		w.accessibility = nil
+		state.root = nil
+		state.adapter.Close()
+	}
+}

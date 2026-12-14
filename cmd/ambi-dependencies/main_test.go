@@ -1,0 +1,1632 @@
+package main
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/nativedeps"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func newTestHTTPClient(h http.Handler) *http.Client {
+	return &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			resp := rec.Result()
+			// Populate ContentLength as net/http client expects when Content-Length header is present.
+			if cl := resp.Header.Get("Content-Length"); cl != "" {
+				fmt.Sscanf(cl, "%d", &resp.ContentLength)
+			}
+			resp.Request = req
+			return resp, nil
+		}),
+		CheckRedirect: defaultHTTPClient().CheckRedirect,
+	}
+}
+
+func sha256Hex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func makeLargeDummyBytes(size int, seed byte) []byte {
+	out := make([]byte, size)
+	// Linear congruential pattern so deflate cannot collapse the payload.
+	x := uint32(seed)*1664525 + 1013904223
+	for i := range out {
+		x = x*1664525 + 1013904223
+		out[i] = byte(x >> 24)
+	}
+	return out
+}
+
+func buildTestZip(t *testing.T, entries map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, data := range entries {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func buildTestTarGz(t *testing.T, entries map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for name, data := range entries {
+		if err := tw.WriteHeader(&tar.Header{
+			Name: name,
+			Mode: 0o644,
+			Size: int64(len(data)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+type rangeServerSpy struct {
+	mu            sync.Mutex
+	data          []byte
+	etag          string
+	rejectHead    bool
+	rangeMode     string // "normal", "501", "200", "etag-flip"
+	requests      int
+	bytesSent     int64
+	rangeHeaders  []string
+	sawSuffixByte bool
+}
+
+func (s *rangeServerSpy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests++
+	if r.Method == http.MethodHead && s.rejectHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	rangeHdr := r.Header.Get("Range")
+	if rangeHdr != "" {
+		s.rangeHeaders = append(s.rangeHeaders, rangeHdr)
+		if strings.HasPrefix(rangeHdr, "bytes=-") {
+			s.sawSuffixByte = true
+			http.Error(w, "negative suffix range unsupported", http.StatusNotImplemented)
+			return
+		}
+		if s.rangeMode == "501" {
+			http.Error(w, "range disabled", http.StatusNotImplemented)
+			return
+		}
+		if s.rangeMode == "etag-flip" && s.requests >= 3 {
+			s.etag = `"v2"`
+		}
+		if s.rangeMode != "200" {
+			spec := strings.TrimPrefix(rangeHdr, "bytes=")
+			parts := strings.SplitN(spec, "-", 2)
+			var start, end int64
+			fmt.Sscanf(parts[0], "%d", &start)
+			fmt.Sscanf(parts[1], "%d", &end)
+			if start < 0 || end >= int64(len(s.data)) || end < start {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			if s.etag != "" {
+				w.Header().Set("ETag", s.etag)
+			}
+			chunk := s.data[start : end+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(s.data)))
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(chunk)))
+			w.WriteHeader(http.StatusPartialContent)
+			if r.Method != http.MethodHead {
+				w.Write(chunk)
+				s.bytesSent += int64(len(chunk))
+			}
+			return
+		}
+	}
+	if s.etag != "" {
+		w.Header().Set("ETag", s.etag)
+	}
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(s.data)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		w.Write(s.data)
+		s.bytesSent += int64(len(s.data))
+	}
+}
+
+func TestHTTPRangeZipOnDemandAndClosedRanges(t *testing.T) {
+	// Include a huge incompressible payload for another platform so we prove
+	// the selective Range reader fetches only a tiny fraction of the archive.
+	otherPlatformPayload := makeLargeDummyBytes(1600*1024, 7)
+	dylibBytes := []byte("macho-dylib-payload-for-accesskit")
+	mitBytes := []byte("MIT license text")
+	zipBytes := buildTestZip(t, map[string][]byte{
+		"pkg/lib/windows/x86_64/other.dll":  otherPlatformPayload,
+		"pkg/lib/macos/arm64/libtest.dylib": dylibBytes,
+		"pkg/LICENSE-MIT":                   mitBytes,
+	})
+
+	spy := &rangeServerSpy{data: zipBytes, etag: `"v1"`, rangeMode: "normal"}
+	client := newTestHTTPClient(spy)
+
+	root := t.TempDir()
+	pkg := nativedeps.Package{
+		Component:     "accesskit",
+		Target:        "darwin/arm64",
+		Version:       "0.23.2",
+		InstallSubdir: "accesskit/darwin-arm64",
+		PrimaryFile:   "libtest.dylib",
+		PrimarySHA256: sha256Hex(dylibBytes),
+		Archive: nativedeps.Source{
+			URL:    "https://range.test/accesskit.zip",
+			SHA256: sha256Hex(zipBytes),
+			Size:   int64(len(zipBytes)),
+			Format: nativedeps.FormatZip,
+		},
+		Files: []nativedeps.File{
+			{Path: "libtest.dylib", ArchivePath: "pkg/lib/macos/arm64/libtest.dylib", SHA256: sha256Hex(dylibBytes), Executable: true},
+			{Path: "LICENSE-MIT", ArchivePath: "pkg/LICENSE-MIT", SHA256: sha256Hex(mitBytes)},
+			{Path: "VERSION", Content: "0.23.2\n", SHA256: sha256Hex([]byte("0.23.2\n"))},
+		},
+	}
+
+	var stdout bytes.Buffer
+	cfg := managerConfig{RootDir: root, CacheDir: t.TempDir(), Stdout: &stdout, Stderr: io.Discard, HTTPClient: client}
+	if err := cfg.installPackage(context.Background(), pkg); err != nil {
+		t.Fatal(err)
+	}
+	if spy.sawSuffixByte {
+		t.Fatal("sent unsupported suffix byte range (bytes=-N)")
+	}
+	if len(spy.rangeHeaders) == 0 {
+		t.Fatal("expected HTTP Range requests, got none")
+	}
+	for _, hdr := range spy.rangeHeaders {
+		if !strings.HasPrefix(hdr, "bytes=") || strings.HasPrefix(hdr, "bytes=-") {
+			t.Errorf("unexpected Range header %q", hdr)
+		}
+	}
+	if spy.bytesSent >= int64(len(zipBytes))/4 {
+		t.Errorf("expected selective Range transfer << archive size: sent %d of %d bytes", spy.bytesSent, len(zipBytes))
+	}
+	if err := nativedeps.VerifyDirectory(pkg, nativedeps.InstallDir(root, pkg)); err != nil {
+		t.Fatalf("installed dir verification failed: %v", err)
+	}
+}
+
+func TestHTTPRangeCacheBoundaryAndSlowPath(t *testing.T) {
+	// Total size = (maxRangeChunks + 3) * rangeChunkSize so we verify:
+	// - exact cap chunk caching (0 evictions)
+	// - cap+1 eviction
+	// - read size == rangeChunkSize (fast path) vs rangeChunkSize+1 (slow path)
+	totalChunks := maxRangeChunks + 3
+	payload := makeLargeDummyBytes(totalChunks*rangeChunkSize+512, 13)
+	spy := &rangeServerSpy{data: payload, etag: `"v1"`, rangeMode: "normal"}
+	client := newTestHTTPClient(spy)
+
+	ra, err := newHTTPRangeReaderAt(context.Background(), client, "https://range.test/blob.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, rangeChunkSize)
+	// Fill cache to exact capacity (maxRangeChunks chunks): zero evictions.
+	for i := range maxRangeChunks {
+		n, err := ra.ReadAt(buf, int64(i)*rangeChunkSize)
+		if err != nil || n != rangeChunkSize {
+			t.Fatalf("chunk %d: n=%d err=%v", i, n, err)
+		}
+		if !bytes.Equal(buf, payload[i*rangeChunkSize:(i+1)*rangeChunkSize]) {
+			t.Fatalf("chunk %d content mismatch", i)
+		}
+	}
+	if ra.stats.CacheEvictions != 0 {
+		t.Fatalf("at cap (%d): evictions = %d, want 0", maxRangeChunks, ra.stats.CacheEvictions)
+	}
+	// Re-read cached chunks: must all hit without HTTP requests.
+	reqBefore := ra.stats.Requests
+	for i := range maxRangeChunks {
+		if _, err := ra.ReadAt(buf, int64(i)*rangeChunkSize); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ra.stats.Requests != reqBefore || ra.stats.CacheHits != maxRangeChunks {
+		t.Fatalf("expected %d cache hits with 0 extra requests, got hits=%d requests=%d",
+			maxRangeChunks, ra.stats.CacheHits, ra.stats.Requests-reqBefore)
+	}
+
+	// Read cap+1 chunk: must evict exactly one entry.
+	if _, err := ra.ReadAt(buf, int64(maxRangeChunks)*rangeChunkSize); err != nil {
+		t.Fatal(err)
+	}
+	if ra.stats.CacheEvictions != 1 {
+		t.Fatalf("at cap+1: evictions = %d, want 1", ra.stats.CacheEvictions)
+	}
+	if ra.stats.SlowPathReads != 0 {
+		t.Fatalf("chunk-sized reads triggered slow path unexpectedly: %d", ra.stats.SlowPathReads)
+	}
+
+	// Verify chunk 0 was evicted and re-fetches correctly.
+	if n, err := ra.ReadAt(buf, 0); err != nil || n != rangeChunkSize || !bytes.Equal(buf, payload[:rangeChunkSize]) {
+		t.Fatalf("re-read evicted chunk 0 failed: n=%d err=%v", n, err)
+	}
+
+	// Slow path: read rangeChunkSize + 1 bytes at once.
+	bigBuf := make([]byte, rangeChunkSize+1)
+	n, err := ra.ReadAt(bigBuf, 1234)
+	if err != nil || n != len(bigBuf) {
+		t.Fatalf("slow path ReadAt: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(bigBuf, payload[1234:1234+len(bigBuf)]) {
+		t.Fatal("slow path data mismatch")
+	}
+	if ra.stats.SlowPathReads != 1 {
+		t.Fatalf("slow path count = %d, want 1", ra.stats.SlowPathReads)
+	}
+
+	// Tail EOF check beyond archive end on both fast and slow paths.
+	tailBuf := make([]byte, 1024)
+	n, err = ra.ReadAt(tailBuf, int64(len(payload))-100)
+	if n != 100 || err != io.EOF {
+		t.Fatalf("tail ReadAt = (%d, %v), want (100, io.EOF)", n, err)
+	}
+	if !bytes.Equal(tailBuf[:100], payload[len(payload)-100:]) {
+		t.Fatal("tail data mismatch")
+	}
+	bigTail := make([]byte, rangeChunkSize+50)
+	n, err = ra.ReadAt(bigTail, int64(len(payload))-rangeChunkSize)
+	if n != rangeChunkSize || err != io.EOF {
+		t.Fatalf("slow path tail ReadAt = (%d, %v), want (%d, io.EOF)", n, err, rangeChunkSize)
+	}
+}
+
+func TestHTTPRangeFallbacks(t *testing.T) {
+	bin := []byte("library payload")
+	zipBytes := buildTestZip(t, map[string][]byte{"lib/demo.dll": bin})
+	pkg := nativedeps.Package{
+		Component:     "wgpu",
+		Target:        "windows/amd64",
+		Version:       "v29.0.1.1",
+		InstallSubdir: "wgpu/windows-amd64",
+		PrimaryFile:   "demo.dll",
+		PrimarySHA256: sha256Hex(bin),
+		Archive: nativedeps.Source{
+			URL:    "https://range.test/wgpu.zip",
+			SHA256: sha256Hex(zipBytes),
+			Format: nativedeps.FormatZip,
+		},
+		Files: []nativedeps.File{
+			{Path: "demo.dll", ArchivePath: "lib/demo.dll", SHA256: sha256Hex(bin), Executable: true},
+		},
+	}
+
+	for _, tc := range []struct {
+		name       string
+		rejectHead bool
+		rangeMode  string
+	}{
+		{"range-501-fallback", false, "501"},
+		{"range-200-ignored-fallback", false, "200"},
+		{"head-405-uses-get-0-0", true, "normal"},
+		{"etag-change-fallback", false, "etag-flip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := &rangeServerSpy{
+				data:       zipBytes,
+				etag:       `"v1"`,
+				rejectHead: tc.rejectHead,
+				rangeMode:  tc.rangeMode,
+			}
+			root := t.TempDir()
+			cache := t.TempDir()
+			cfg := managerConfig{
+				RootDir:    root,
+				CacheDir:   cache,
+				Stdout:     io.Discard,
+				Stderr:     io.Discard,
+				HTTPClient: newTestHTTPClient(spy),
+			}
+			if err := cfg.installPackage(context.Background(), pkg); err != nil {
+				t.Fatalf("%s: installPackage failed: %v", tc.name, err)
+			}
+			if err := nativedeps.VerifyDirectory(pkg, nativedeps.InstallDir(root, pkg)); err != nil {
+				t.Fatalf("%s: VerifyDirectory failed: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestDigestMismatchZeroResidue(t *testing.T) {
+	good := []byte("good payload")
+	bad := []byte("tampered payload")
+	badZip := buildTestZip(t, map[string][]byte{"lib/demo.so": bad})
+
+	spy := &rangeServerSpy{data: badZip, etag: `"bad"`, rangeMode: "normal"}
+	root := t.TempDir()
+	cache := t.TempDir()
+	pkg := nativedeps.Package{
+		Component:     "wgpu",
+		Target:        "linux/amd64",
+		Version:       "v29.0.1.1",
+		InstallSubdir: "wgpu/linux-amd64",
+		PrimaryFile:   "demo.so",
+		PrimarySHA256: sha256Hex(good),
+		Archive: nativedeps.Source{
+			URL:    "https://range.test/wgpu.zip",
+			SHA256: sha256Hex(badZip),
+			Format: nativedeps.FormatZip,
+		},
+		Files: []nativedeps.File{
+			{Path: "demo.so", ArchivePath: "lib/demo.so", SHA256: sha256Hex(good), Executable: true},
+		},
+	}
+
+	cfg := managerConfig{
+		RootDir:    root,
+		CacheDir:   cache,
+		Stdout:     io.Discard,
+		Stderr:     io.Discard,
+		HTTPClient: newTestHTTPClient(spy),
+	}
+	if err := cfg.installPackage(context.Background(), pkg); err == nil {
+		t.Fatal("expected SHA-256 mismatch error")
+	}
+	dest := filepath.Join(nativedeps.InstallDir(root, pkg), "demo.so")
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("tampered binary left behind at %s: %v", dest, err)
+	}
+}
+
+func TestInsecureHTTPRejectedAndRedirectChecked(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://insecure.example/payload.zip", http.StatusFound)
+	})
+	client := newTestHTTPClient(mux)
+	cfg := managerConfig{RootDir: t.TempDir(), Stdout: io.Discard, Stderr: io.Discard, HTTPClient: client}
+	if _, _, err := cfg.downloadToTempAndVerify(context.Background(), "https://mirror.test/redirect", sha256Hex([]byte("x"))); err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
+		t.Fatalf("expected non-HTTPS redirect rejection, got %v", err)
+	}
+}
+
+func TestCLIRejectsPositionalArgumentsBeforeResolvingPackages(t *testing.T) {
+	original := packageResolver
+	t.Cleanup(func() { packageResolver = original })
+	for _, args := range [][]string{
+		{"list", "-json", "junk"},
+		{"path", "-target", "linux/amd64", "accesskit"},
+		{"verify", "linux-arm64"},
+		{"download", "junk", "-offline"},
+		{"install", "-force", "--", "junk"},
+		{"help", "junk"},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			packageResolver = func(target, components string) ([]nativedeps.Package, error) {
+				t.Fatalf("resolved packages for invalid arguments %q", args)
+				return nil, nil
+			}
+			var out bytes.Buffer
+			err := runCLI(t.Context(), args, &out, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "unexpected positional arguments") || out.Len() != 0 {
+				t.Fatalf("runCLI(%q) = %v, stdout %q", args, err, out.String())
+			}
+		})
+	}
+}
+
+func TestCLIMirrorTarGzDownloadOfflineFromVerifyPathList(t *testing.T) {
+	soBytes := []byte("elf-so-payload")
+	licBytes := []byte("apache-license")
+	extraNotice := []byte("downloaded-notice")
+	tarBytes := buildTestTarGz(t, map[string][]byte{
+		"./libaccesskit.so": soBytes,
+		"LICENSE-APACHE":    licBytes,
+	})
+
+	mirrorMux := http.NewServeMux()
+	mirrorMux.HandleFunc("/accesskit/0.23.2+ambi.1/ak.tar.gz", func(w http.ResponseWriter, r *http.Request) {
+		w.Write(tarBytes)
+	})
+	mirrorMux.HandleFunc("/accesskit/0.23.2+ambi.1/NOTICE.txt", func(w http.ResponseWriter, r *http.Request) {
+		w.Write(extraNotice)
+	})
+
+	origClient := newHTTPClient
+	newHTTPClient = func() *http.Client { return newTestHTTPClient(mirrorMux) }
+	t.Cleanup(func() { newHTTPClient = origClient })
+
+	testPkg := nativedeps.Package{
+		Component:     "accesskit",
+		Target:        "linux/amd64",
+		Version:       "0.23.2+ambi.1",
+		InstallSubdir: "accesskit/linux-amd64",
+		PrimaryFile:   "libaccesskit.so",
+		PrimarySHA256: sha256Hex(soBytes),
+		Archive: nativedeps.Source{
+			URL:    "https://upstream.invalid/releases/ak.tar.gz",
+			SHA256: sha256Hex(tarBytes),
+			Format: nativedeps.FormatTarGz,
+		},
+		Files: []nativedeps.File{
+			{Path: "libaccesskit.so", ArchivePath: "libaccesskit.so", SHA256: sha256Hex(soBytes), Executable: true},
+			{Path: "LICENSE-APACHE", ArchivePath: "LICENSE-APACHE", SHA256: sha256Hex(licBytes)},
+			{Path: "NOTICE.txt", DownloadURL: "https://upstream.invalid/raw/NOTICE.txt", SHA256: sha256Hex(extraNotice)},
+			{Path: "VERSION", Content: "0.23.2+ambi.1\n", SHA256: sha256Hex([]byte("0.23.2+ambi.1\n"))},
+		},
+	}
+
+	origResolver := packageResolver
+	packageResolver = func(targetSpec, compSpec string) ([]nativedeps.Package, error) {
+		return []nativedeps.Package{testPkg}, nil
+	}
+	t.Cleanup(func() { packageResolver = origResolver })
+
+	cacheDir := t.TempDir()
+	t.Setenv("AMBI_DEPENDENCIES_CACHE", cacheDir)
+	t.Setenv("AMBI_DEPENDENCIES_MIRROR", "https://mirror.test")
+
+	// 1. Download offline bundle via mirror.
+	downloadOut := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	if err := runCLI(context.Background(), []string{"download", "-target", "linux-amd64", "-o", downloadOut}, &stdout, &stderr); err != nil {
+		t.Fatalf("download failed: %v (stderr=%s)", err, stderr.String())
+	}
+
+	// 2. Offline install using -from pointing to downloaded mirror dir, with network disabled.
+	t.Setenv("AMBI_DEPENDENCIES_MIRROR", "")
+	newHTTPClient = func() *http.Client {
+		return newTestHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "network disabled", http.StatusServiceUnavailable)
+		}))
+	}
+	rootDir := t.TempDir()
+	stdout.Reset()
+	if err := runCLI(context.Background(), []string{"install", "-offline", "-target", "linux-amd64", "-from", downloadOut, "-dir", rootDir}, &stdout, &stderr); err != nil {
+		t.Fatalf("offline install failed: %v", err)
+	}
+
+	// 3. verify, path, and list -json.
+	stdout.Reset()
+	if err := runCLI(context.Background(), []string{"verify", "-target", "linux-amd64", "-dir", rootDir}, &stdout, &stderr); err != nil {
+		t.Fatalf("verify failed: %v", err)
+	}
+	stdout.Reset()
+	if err := runCLI(context.Background(), []string{"path", "-target", "linux-amd64", "-components", "accesskit", "-dir", rootDir}, &stdout, &stderr); err != nil {
+		t.Fatalf("path failed: %v", err)
+	}
+	wantPath := filepath.Join(nativedeps.InstallDir(rootDir, testPkg), "libaccesskit.so")
+	if strings.TrimSpace(stdout.String()) != wantPath {
+		t.Fatalf("path output = %q, want %q", strings.TrimSpace(stdout.String()), wantPath)
+	}
+
+	stdout.Reset()
+	if err := runCLI(context.Background(), []string{"list", "-json", "-dir", rootDir}, &stdout, &stderr); err != nil {
+		t.Fatalf("list -json failed: %v", err)
+	}
+	var listed []struct {
+		Component string `json:"component"`
+		Installed bool   `json:"installed"`
+		Verified  bool   `json:"verified"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &listed); err != nil || len(listed) != 1 || !listed[0].Installed || !listed[0].Verified {
+		t.Fatalf("list -json unexpected: %s (err=%v)", stdout.String(), err)
+	}
+
+	// 3b. Missing or tampered non-primary manifest file (e.g. LICENSE-APACHE) must fail
+	// default path without printing a path to stdout, while path -verify=false still
+	// succeeds, and restoring the file recovers path.
+	licensePath := filepath.Join(nativedeps.InstallDir(rootDir, testPkg), "LICENSE-APACHE")
+	origLicense, err := os.ReadFile(licensePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(licensePath); err != nil {
+		t.Fatal(err)
+	}
+	var pathErrOut bytes.Buffer
+	if err := runCLI(context.Background(), []string{"path", "-target", "linux-amd64", "-components", "accesskit", "-dir", rootDir}, &pathErrOut, &stderr); err == nil || !strings.Contains(err.Error(), "LICENSE-APACHE") {
+		t.Fatalf("expected path failure mentioning LICENSE-APACHE when license missing, got err=%v", err)
+	}
+	if pathErrOut.Len() != 0 {
+		t.Fatalf("expected empty stdout on path failure, got %q", pathErrOut.String())
+	}
+	stdout.Reset()
+	if err := runCLI(context.Background(), []string{"path", "-verify=false", "-target", "linux-amd64", "-components", "accesskit", "-dir", rootDir}, &stdout, &stderr); err != nil {
+		t.Fatalf("path -verify=false failed when license missing: %v", err)
+	}
+	if strings.TrimSpace(stdout.String()) != wantPath {
+		t.Fatalf("path -verify=false output = %q, want %q", strings.TrimSpace(stdout.String()), wantPath)
+	}
+	if err := os.WriteFile(licensePath, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pathErrOut.Reset()
+	if err := runCLI(context.Background(), []string{"path", "-target", "linux-amd64", "-components", "accesskit", "-dir", rootDir}, &pathErrOut, &stderr); err == nil || !strings.Contains(err.Error(), "LICENSE-APACHE") {
+		t.Fatalf("expected path failure mentioning LICENSE-APACHE when license tampered, got err=%v", err)
+	}
+	if pathErrOut.Len() != 0 {
+		t.Fatalf("expected empty stdout on tampered path failure, got %q", pathErrOut.String())
+	}
+	if err := os.WriteFile(licensePath, origLicense, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := runCLI(context.Background(), []string{"path", "-target", "linux-amd64", "-components", "accesskit", "-dir", rootDir}, &stdout, &stderr); err != nil {
+		t.Fatalf("path failed after restoring license: %v", err)
+	}
+	if strings.TrimSpace(stdout.String()) != wantPath {
+		t.Fatalf("path output after restoring license = %q, want %q", strings.TrimSpace(stdout.String()), wantPath)
+	}
+
+	// 4. Tamper with installed file: verify and path must fail.
+	if err := os.WriteFile(wantPath, []byte("corrupted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCLI(context.Background(), []string{"verify", "-target", "linux-amd64", "-dir", rootDir}, &stdout, &stderr); err == nil {
+		t.Fatal("expected verify failure on corrupted file")
+	}
+	if err := runCLI(context.Background(), []string{"path", "-target", "linux-amd64", "-components", "accesskit", "-dir", rootDir}, &stdout, &stderr); err == nil {
+		t.Fatal("expected path verification failure on corrupted file")
+	}
+}
+
+func TestUnsupportedHostTarget(t *testing.T) {
+	original := hostTarget
+	t.Cleanup(func() { hostTarget = original })
+	t.Chdir(t.TempDir())
+	t.Setenv("AMBI_DEPENDENCIES_CACHE", t.TempDir())
+	for _, host := range []string{"freebsd/amd64", "linux/386"} {
+		hostTarget = host
+		for _, args := range [][]string{
+			{"install", "-dry-run", "-offline"}, {"download", "-dry-run", "-offline"},
+			{"verify"}, {"path"}, {"list"},
+		} {
+			var stdout bytes.Buffer
+			err := runCLI(t.Context(), args, &stdout, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "unsupported") || !strings.Contains(err.Error(), host) || stdout.Len() != 0 {
+				t.Errorf("%v on %s: output %q, error %v, want unsupported host and no output", args, host, stdout.String(), err)
+			}
+		}
+		var stdout bytes.Buffer
+		err := runCLI(t.Context(), []string{"list", "-target", "linux-arm64"}, &stdout, io.Discard)
+		if err != nil || !strings.Contains(stdout.String(), "linux/arm64") {
+			t.Errorf("explicit target on %s: output %q, error %v", host, stdout.String(), err)
+		}
+	}
+}
+
+func TestResolvePackagesAndRootDir(t *testing.T) {
+	allRequired, err := resolvePackages("all", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// darwin/arm64 (wgpu+accesskit), linux/amd64 (wgpu+accesskit), linux/arm64 (wgpu+accesskit), windows/amd64 (wgpu+accesskit+webview2) = 9
+	if len(allRequired) != 9 {
+		t.Fatalf("resolvePackages(all) returned %d packages, want 9", len(allRequired))
+	}
+	winAK, err := resolvePackages("windows-amd64", "accesskit")
+	if err != nil || len(winAK) != 1 || winAK[0].PrimaryFile != "accesskit.dll" {
+		t.Fatalf("explicit windows accesskit failed: %+v, err=%v", winAK, err)
+	}
+	if _, err := resolvePackages("linux-amd64", "webview2"); err == nil {
+		t.Fatal("expected error for webview2 on linux-amd64")
+	}
+	if _, err := resolvePackages("darwin-arm64", "unknown"); err == nil {
+		t.Fatal("expected error for unknown component")
+	}
+
+	root, err := resolveRootDir("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		t.Fatalf("resolveRootDir(%q) missing go.mod: %v", root, err)
+	}
+}
+
+func TestDownloadAndArchiveLimitsPreventExhaustion(t *testing.T) {
+	t.Run("rejects_oversized_full_download_and_content_length_mismatch", func(t *testing.T) {
+		good := []byte("exact-10-b")
+		zipBytes := buildTestZip(t, map[string][]byte{"lib/demo.so": good})
+		// Server ignores expected size and sends extra trailing payload without Content-Length.
+		oversized := append(append([]byte(nil), zipBytes...), bytes.Repeat([]byte("A"), 1024)...)
+
+		client := newTestHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			// Return 200 OK (no Range) with oversized streaming body.
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(oversized)
+		}))
+
+		pkg := nativedeps.Package{
+			Component:     "wgpu",
+			Target:        "linux/amd64",
+			Version:       "v29.0.1.1",
+			InstallSubdir: "wgpu/linux-amd64",
+			PrimaryFile:   "demo.so",
+			PrimarySHA256: sha256Hex(good),
+			Archive: nativedeps.Source{
+				URL:    "https://limit.test/wgpu.zip",
+				SHA256: sha256Hex(zipBytes),
+				Size:   int64(len(zipBytes)),
+				Format: nativedeps.FormatZip,
+			},
+			Files: []nativedeps.File{
+				{Path: "demo.so", ArchivePath: "lib/demo.so", SHA256: sha256Hex(good), Size: int64(len(good))},
+			},
+		}
+		cfg := managerConfig{RootDir: t.TempDir(), CacheDir: "", Stdout: io.Discard, Stderr: io.Discard, HTTPClient: client}
+		err := cfg.installPackage(context.Background(), pkg)
+		if err == nil || !errors.Is(err, errArchiveLimit) {
+			t.Fatalf("expected errArchiveLimit for oversized stream, got %v", err)
+		}
+
+		// Mismatched Content-Length must fail fast.
+		clClient := newTestHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+				w.WriteHeader(http.StatusNotImplemented)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(zipBytes)+500))
+			w.WriteHeader(http.StatusOK)
+		}))
+		cfg.HTTPClient = clClient
+		err = cfg.installPackage(context.Background(), pkg)
+		if err == nil || !errors.Is(err, errArchiveLimit) {
+			t.Fatalf("expected errArchiveLimit for Content-Length mismatch, got %v", err)
+		}
+	})
+
+	t.Run("rejects_zip_member_size_mismatch_and_bomb", func(t *testing.T) {
+		actualBomb := bytes.Repeat([]byte("Z"), 64*1024)
+		zipBytes := buildTestZip(t, map[string][]byte{"lib/demo.so": actualBomb})
+
+		pkg := nativedeps.Package{
+			Component:     "wgpu",
+			Target:        "linux/amd64",
+			Version:       "v29.0.1.1",
+			InstallSubdir: "wgpu/linux-amd64",
+			PrimaryFile:   "demo.so",
+			PrimarySHA256: sha256Hex(actualBomb),
+			Archive: nativedeps.Source{
+				URL:    "https://bomb.test/wgpu.zip",
+				SHA256: sha256Hex(zipBytes),
+				Size:   int64(len(zipBytes)),
+				Format: nativedeps.FormatZip,
+			},
+			Files: []nativedeps.File{
+				// Claimed pinned size is only 16 bytes, while member is 64 KiB.
+				{Path: "demo.so", ArchivePath: "lib/demo.so", SHA256: sha256Hex(actualBomb), Size: 16},
+			},
+		}
+		fromDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fromDir, "wgpu.zip"), zipBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg := managerConfig{RootDir: t.TempDir(), FromPath: fromDir, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+		err := cfg.installPackage(context.Background(), pkg)
+		if err == nil || !errors.Is(err, errArchiveLimit) {
+			t.Fatalf("expected errArchiveLimit for member size mismatch, got %v", err)
+		}
+	})
+
+	t.Run("rejects_zip_and_targz_entry_count_cap_and_cap_plus_one", func(t *testing.T) {
+		targetPayload := []byte("payload")
+		buildZipWithEntries := func(n int) []byte {
+			var buf bytes.Buffer
+			zw := zip.NewWriter(&buf)
+			w, _ := zw.Create("lib/demo.so")
+			_, _ = w.Write(targetPayload)
+			for i := 1; i < n; i++ {
+				_, _ = zw.Create(fmt.Sprintf("extra/%d.txt", i))
+			}
+			_ = zw.Close()
+			return buf.Bytes()
+		}
+
+		// Exact cap (maxArchiveEntries) succeeds.
+		capZip := buildZipWithEntries(maxArchiveEntries)
+		capRoot := t.TempDir()
+		snapDir := t.TempDir()
+		stageRoot, _ := os.OpenRoot(capRoot)
+		defer stageRoot.Close()
+		_ = snapDir
+		capFile := filepath.Join(t.TempDir(), "cap.zip")
+		_ = os.WriteFile(capFile, capZip, 0o644)
+		f, _ := os.Open(capFile)
+		files := []nativedeps.File{{Path: "demo.so", ArchivePath: "lib/demo.so", SHA256: sha256Hex(targetPayload), Size: int64(len(targetPayload))}}
+		if err := extractArchiveFromHandle(f, int64(len(capZip)), nativedeps.FormatZip, files, stageRoot); err != nil {
+			f.Close()
+			t.Fatalf("exact cap (%d) zip failed: %v", maxArchiveEntries, err)
+		}
+		f.Close()
+
+		// cap+1 must be rejected.
+		overZip := buildZipWithEntries(maxArchiveEntries + 1)
+		overFile := filepath.Join(t.TempDir(), "over.zip")
+		_ = os.WriteFile(overFile, overZip, 0o644)
+		f2, _ := os.Open(overFile)
+		defer f2.Close()
+		overRoot := t.TempDir()
+		overStage, _ := os.OpenRoot(overRoot)
+		defer overStage.Close()
+		if err := extractArchiveFromHandle(f2, int64(len(overZip)), nativedeps.FormatZip, files, overStage); err == nil || !errors.Is(err, errArchiveLimit) {
+			t.Fatalf("cap+1 (%d) zip err = %v, want errArchiveLimit", maxArchiveEntries+1, err)
+		}
+
+		// tar.gz with > maxArchiveEntries before target must also be rejected.
+		var tgBuf bytes.Buffer
+		gw := gzip.NewWriter(&tgBuf)
+		tw := tar.NewWriter(gw)
+		for i := range maxArchiveEntries + 1 {
+			_ = tw.WriteHeader(&tar.Header{Name: fmt.Sprintf("extra/%d", i), Mode: 0o644, Size: 0})
+		}
+		_ = tw.WriteHeader(&tar.Header{Name: "lib/demo.so", Mode: 0o644, Size: int64(len(targetPayload))})
+		_, _ = tw.Write(targetPayload)
+		_ = tw.Close()
+		_ = gw.Close()
+		tgStageDir := t.TempDir()
+		tgStage, _ := os.OpenRoot(tgStageDir)
+		defer tgStage.Close()
+		if err := extractTarGzMembers(bytes.NewReader(tgBuf.Bytes()), files, tgStage); err == nil || !errors.Is(err, errArchiveLimit) {
+			t.Fatalf("cap+1 tar.gz err = %v, want errArchiveLimit", err)
+		}
+	})
+
+	t.Run("operation_timeout_enforced", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				select {
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				case <-time.After(500 * time.Millisecond):
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("late")), Request: req}, nil
+				}
+			}),
+		}
+		cfg := managerConfig{
+			RootDir:    t.TempDir(),
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+			HTTPClient: client,
+			Timeout:    25 * time.Millisecond,
+		}
+		pkg := nativedeps.Package{
+			Component:     "wgpu",
+			Target:        "linux/amd64",
+			Version:       "v29.0.1.1",
+			InstallSubdir: "wgpu/linux-amd64",
+			PrimaryFile:   "demo.so",
+			PrimarySHA256: sha256Hex([]byte("x")),
+			Archive:       nativedeps.Source{URL: "https://slow.test/wgpu.tar.gz", SHA256: sha256Hex([]byte("x")), Size: 1, Format: nativedeps.FormatTarGz},
+			Files:         []nativedeps.File{{Path: "demo.so", ArchivePath: "demo.so", SHA256: sha256Hex([]byte("x")), Size: 1}},
+		}
+		if err := cfg.installPackage(context.Background(), pkg); err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected deadline exceeded, got %v", err)
+		}
+	})
+}
+
+func TestRangeProtocolAndDirectoryBudgetRejection(t *testing.T) {
+	payload := []byte("hello-range")
+	zipBytes := buildTestZip(t, map[string][]byte{"lib/demo.so": payload})
+
+	t.Run("missing_or_mismatched_content_range_on_206_hard_fails", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			contentRanges []string
+			extraBody     bool
+		}{
+			{"missing_content_range", nil, false},
+			{"duplicate_content_range", []string{fmt.Sprintf("bytes 0-%d/%d", len(zipBytes)-1, len(zipBytes)), fmt.Sprintf("bytes 0-0/%d", len(zipBytes))}, false},
+			{"extra_spaces_after_unit", []string{fmt.Sprintf("bytes  0-%d/%d", len(zipBytes)-1, len(zipBytes))}, false},
+			{"wrong_byte_span", []string{fmt.Sprintf("bytes 0-1/%d", len(zipBytes))}, false},
+			{"wrong_total", []string{"bytes 0-0/999999"}, false},
+			{"oversized_206_body", []string{fmt.Sprintf("bytes 0-%d/%d", len(zipBytes)-1, len(zipBytes))}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fullCalled := false
+				client := newTestHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodHead {
+						w.Header().Set("Content-Length", fmt.Sprintf("%d", len(zipBytes)))
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					if r.Header.Get("Range") == "" {
+						fullCalled = true
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write(zipBytes)
+						return
+					}
+					for _, cr := range tc.contentRanges {
+						w.Header().Add("Content-Range", cr)
+					}
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(zipBytes)
+					if tc.extraBody {
+						_, _ = w.Write([]byte("extra"))
+					}
+				}))
+				pkg := nativedeps.Package{
+					Component:     "wgpu",
+					Target:        "linux/amd64",
+					Version:       "v29.0.1.1",
+					InstallSubdir: "wgpu/linux-amd64",
+					PrimaryFile:   "demo.so",
+					PrimarySHA256: sha256Hex(payload),
+					Archive:       nativedeps.Source{URL: "https://range.test/wgpu.zip", SHA256: sha256Hex(zipBytes), Size: int64(len(zipBytes)), Format: nativedeps.FormatZip},
+					Files:         []nativedeps.File{{Path: "demo.so", ArchivePath: "lib/demo.so", SHA256: sha256Hex(payload), Size: int64(len(payload))}},
+				}
+				cfg := managerConfig{RootDir: t.TempDir(), Stdout: io.Discard, Stderr: io.Discard, HTTPClient: client}
+				err := cfg.installPackage(context.Background(), pkg)
+				if err == nil || !errors.Is(err, errRangeProtocol) {
+					t.Fatalf("%s: expected errRangeProtocol, got %v", tc.name, err)
+				}
+				if fullCalled {
+					t.Fatalf("%s: invalid 206 must hard-fail rather than falling back to full download", tc.name)
+				}
+			})
+		}
+
+		// Case-insensitive RFC 9110 "Bytes" unit must be accepted on HTTP 206.
+		clientCase := newTestHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			rng := strings.TrimPrefix(r.Header.Get("Range"), "bytes=")
+			sStr, eStr, _ := strings.Cut(rng, "-")
+			var start, end int
+			_, _ = fmt.Sscanf(sStr, "%d", &start)
+			_, _ = fmt.Sscanf(eStr, "%d", &end)
+			if end >= len(zipBytes) {
+				end = len(zipBytes) - 1
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("Bytes %d-%d/%d", start, end, len(zipBytes)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(zipBytes[start : end+1])
+		}))
+		pkgCase := nativedeps.Package{
+			Component:     "wgpu",
+			Target:        "linux/amd64",
+			Version:       "v29.0.1.1",
+			InstallSubdir: "wgpu/linux-amd64",
+			PrimaryFile:   "demo.so",
+			PrimarySHA256: sha256Hex(payload),
+			Archive:       nativedeps.Source{URL: "https://range.test/case.zip", SHA256: sha256Hex(zipBytes), Size: int64(len(zipBytes)), Format: nativedeps.FormatZip},
+			Files:         []nativedeps.File{{Path: "demo.so", ArchivePath: "lib/demo.so", SHA256: sha256Hex(payload), Size: int64(len(payload))}},
+		}
+		cfgCase := managerConfig{RootDir: t.TempDir(), Stdout: io.Discard, Stderr: io.Discard, HTTPClient: clientCase}
+		if err := cfgCase.installPackage(context.Background(), pkgCase); err != nil {
+			t.Fatalf("RFC 9110 uppercase Bytes Content-Range rejected: %v", err)
+		}
+
+		// Full-archive GET returning 206 Partial Content instead of 200 OK must be rejected.
+		client206Full := newTestHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(zipBytes)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(zipBytes[:1])
+		}))
+		cfg206 := managerConfig{RootDir: t.TempDir(), Stdout: io.Discard, Stderr: io.Discard, HTTPClient: client206Full}
+		if err := cfg206.downloadPackage(context.Background(), pkgCase, t.TempDir()); err == nil || !strings.Contains(err.Error(), "HTTP 206") {
+			t.Fatalf("expected full GET HTTP 206 rejection, got %v", err)
+		}
+	})
+
+	t.Run("range_directory_scan_exceeding_budget_hard_fails", func(t *testing.T) {
+		// Build a syntactically valid ZIP with a > 4 MiB Central Directory (8,500 entries
+		// with ~520-byte names => >4.4 MiB CD, still <= maxArchiveEntries) so zip.NewReader
+		// scans past maxZipDirectoryBytes and triggers errRangeBudgetExceeded.
+		var bigCDBuf bytes.Buffer
+		zw := zip.NewWriter(&bigCDBuf)
+		longPad := strings.Repeat("x", 500)
+		for i := range 8500 {
+			_, err := zw.Create(fmt.Sprintf("dir/%05d-%s.txt", i, longPad))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		bigCDZip := bigCDBuf.Bytes()
+		spy := &rangeServerSpy{data: bigCDZip, etag: `"cd"`, rangeMode: "normal"}
+		client := newTestHTTPClient(spy)
+
+		_, _, err := openRemoteZip(context.Background(), client, "https://range.test/hugecd.zip", int64(len(bigCDZip)))
+		if err == nil || !errors.Is(err, errRangeBudgetExceeded) {
+			t.Fatalf("expected errRangeBudgetExceeded for oversized ZIP directory scan, got %v", err)
+		}
+
+		// Also verify entry count cap+1 on a compact ZIP with 10,001 short entries.
+		var manyBuf bytes.Buffer
+		zw2 := zip.NewWriter(&manyBuf)
+		for i := range maxArchiveEntries + 1 {
+			_, _ = zw2.Create(fmt.Sprintf("f/%d", i))
+		}
+		_ = zw2.Close()
+		manyZip := manyBuf.Bytes()
+		spy2 := &rangeServerSpy{data: manyZip, etag: `"many"`, rangeMode: "normal"}
+		if _, _, err := openRemoteZip(context.Background(), newTestHTTPClient(spy2), "https://range.test/many.zip", int64(len(manyZip))); err == nil || !errors.Is(err, errRangeBudgetExceeded) {
+			t.Fatalf("expected errRangeBudgetExceeded for >maxArchiveEntries remote ZIP, got %v", err)
+		}
+	})
+}
+
+func TestThirdPartySymlinkEscapeAndTOCTOUAndAtomicPublish(t *testing.T) {
+	bin := []byte("native-lib-v2")
+	oldBin := []byte("native-lib-v1-good")
+	lic := []byte("MIT")
+
+	makeZipFor := func(lib []byte) []byte {
+		return buildTestZip(t, map[string][]byte{
+			"lib/demo.so": lib,
+			"LICENSE":     lic,
+		})
+	}
+	makePkg := func(lib []byte, zipBytes []byte) nativedeps.Package {
+		return nativedeps.Package{
+			Component:     "wgpu",
+			Target:        "linux/amd64",
+			Version:       "v29.0.1.1",
+			InstallSubdir: "wgpu/linux-amd64",
+			PrimaryFile:   "demo.so",
+			PrimarySHA256: sha256Hex(lib),
+			Archive:       nativedeps.Source{URL: "https://pkg.test/wgpu.zip", SHA256: sha256Hex(zipBytes), Size: int64(len(zipBytes)), Format: nativedeps.FormatZip},
+			Files: []nativedeps.File{
+				{Path: "demo.so", ArchivePath: "lib/demo.so", SHA256: sha256Hex(lib), Size: int64(len(lib)), Executable: true},
+				{Path: "include/LICENSE", ArchivePath: "LICENSE", SHA256: sha256Hex(lic), Size: int64(len(lic))},
+			},
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		t.Run("rejects_symlink_dirs_under_third_party", func(t *testing.T) {
+			zipBytes := makeZipFor(bin)
+			pkg := makePkg(bin, zipBytes)
+			fromDir := t.TempDir()
+			_ = os.WriteFile(filepath.Join(fromDir, "wgpu.zip"), zipBytes, 0o644)
+
+			// 1. third_party itself is a symlink pointing outside RootDir (even with valid files inside).
+			outside := t.TempDir()
+			outsideTarget := filepath.Join(outside, "wgpu", "linux-amd64")
+			_ = os.MkdirAll(filepath.Join(outsideTarget, "include"), 0o755)
+			_ = os.WriteFile(filepath.Join(outsideTarget, "demo.so"), bin, 0o755)
+			_ = os.WriteFile(filepath.Join(outsideTarget, "include", "LICENSE"), lic, 0o644)
+
+			root := t.TempDir()
+			if err := os.Symlink(outside, filepath.Join(root, "third_party")); err != nil {
+				t.Fatal(err)
+			}
+			cfg := managerConfig{RootDir: root, FromPath: fromDir, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+			if err := cfg.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("expected symlink rejection when third_party is symlink, got %v", err)
+			}
+
+			// 2. third_party/wgpu/linux-amd64 is a symlink to outside empty dir: must never write outside.
+			root2 := t.TempDir()
+			outsideEmpty := t.TempDir()
+			_ = os.MkdirAll(filepath.Join(root2, "third_party", "wgpu"), 0o755)
+			if err := os.Symlink(outsideEmpty, filepath.Join(root2, "third_party", "wgpu", "linux-amd64")); err != nil {
+				t.Fatal(err)
+			}
+			cfg2 := managerConfig{RootDir: root2, FromPath: fromDir, DisableNet: true, Force: true, Stdout: io.Discard, Stderr: io.Discard}
+			if err := cfg2.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("expected symlink rejection on component target dir, got %v", err)
+			}
+			entries, _ := os.ReadDir(outsideEmpty)
+			if len(entries) != 0 {
+				t.Fatalf("symlink escape wrote files outside install root: %v", entries)
+			}
+		})
+	}
+
+	t.Run("snapshot_eliminates_toctou_after_verification", func(t *testing.T) {
+		zipBytes := makeZipFor(bin)
+		src := nativedeps.Source{URL: "https://pkg.test/wgpu.zip", SHA256: sha256Hex(zipBytes), Size: int64(len(zipBytes)), Format: nativedeps.FormatZip}
+		fromDir := t.TempDir()
+		archivePath := filepath.Join(fromDir, "wgpu.zip")
+		_ = os.WriteFile(archivePath, zipBytes, 0o644)
+
+		snapDir := t.TempDir()
+		snapRoot, _ := os.OpenRoot(snapDir)
+		defer snapRoot.Close()
+		cfg := managerConfig{FromPath: fromDir}
+		pkg := makePkg(bin, zipBytes)
+		snapFile, snapSize, _, found, err := cfg.resolveLocalOrCachedSnapshot(pkg, src, snapRoot, "snap")
+		if err != nil || !found {
+			t.Fatalf("resolveLocalOrCachedSnapshot = (%v, %v)", found, err)
+		}
+		defer snapFile.Close()
+
+		// Tamper the original archive on disk AFTER verification/snapshotting.
+		if err := os.WriteFile(archivePath, []byte("evil-tampered-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Extraction consumes the verified private snapshot handle and still succeeds cleanly.
+		stageDir := t.TempDir()
+		stageRoot, _ := os.OpenRoot(stageDir)
+		defer stageRoot.Close()
+		if err := extractArchiveFromHandle(snapFile, snapSize, nativedeps.FormatZip, pkg.Files, stageRoot); err != nil {
+			t.Fatalf("snapshot extraction failed after source file was mutated: %v", err)
+		}
+		if err := nativedeps.VerifyRootDirectory(pkg, stageRoot); err != nil {
+			t.Fatalf("snapshot extracted files failed verification: %v", err)
+		}
+	})
+
+	t.Run("atomic_publish_preserves_previous_install_on_failure_and_cross_fs_verifies", func(t *testing.T) {
+		root := t.TempDir()
+		oldZip := makeZipFor(oldBin)
+		oldPkg := makePkg(oldBin, oldZip)
+		fromDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(fromDir, "wgpu.zip"), oldZip, 0o644)
+		cfg := managerConfig{RootDir: root, FromPath: fromDir, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+		if err := cfg.installPackage(context.Background(), oldPkg); err != nil {
+			t.Fatalf("initial install failed: %v", err)
+		}
+
+		// Simulate a second update whose staged directory fails verification before promotion.
+		wsRoot, _ := os.OpenRoot(root)
+		defer wsRoot.Close()
+		compRoot, _ := ensureNoSymlinkRoot(wsRoot, "third_party/wgpu")
+		defer compRoot.Close()
+		badStageDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(badStageDir, "demo.so"), []byte("corrupt-new"), 0o755)
+		_ = os.MkdirAll(filepath.Join(badStageDir, "include"), 0o755)
+		_ = os.WriteFile(filepath.Join(badStageDir, "include", "LICENSE"), lic, 0o644)
+		badStageRoot, _ := os.OpenRoot(badStageDir)
+		defer badStageRoot.Close()
+
+		newPkg := makePkg(bin, makeZipFor(bin))
+		if err := publishPackageAtomically(compRoot, "linux-amd64", badStageRoot, newPkg); err == nil {
+			t.Fatal("expected publishPackageAtomically to fail on corrupt staged artifact")
+		}
+		// Previous complete installation must remain completely intact.
+		if err := nativedeps.VerifyInstalled(root, oldPkg); err != nil {
+			t.Fatalf("previous valid install was corrupted after failed publish: %v", err)
+		}
+
+		// Verified streaming into target os.Root must reject mismatched digest with zero residue and honor valid handle streams.
+		dstDir := t.TempDir()
+		dstRoot, err := os.OpenRoot(dstDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dstRoot.Close()
+		if err := writeReaderToRootVerified(dstRoot, "dst.bin", bytes.NewReader(bin), sha256Hex(oldBin), int64(len(oldBin)), 0o644); err == nil {
+			t.Fatal("expected writeReaderToRootVerified to reject mismatched digest")
+		}
+		if entries, _ := os.ReadDir(dstDir); len(entries) != 0 {
+			t.Fatalf("mismatched stream left residue files in target root: %v", entries)
+		}
+		if err := writeReaderToRootVerified(dstRoot, "dst.bin", bytes.NewReader(bin), sha256Hex(bin), int64(len(bin)), 0o644); err != nil {
+			t.Fatalf("valid writeReaderToRootVerified failed: %v", err)
+		}
+
+		// Network downloadPackage must stage and publish through open os.Root handles.
+		dlZip := makeZipFor(bin)
+		dlPkg := makePkg(bin, dlZip)
+		dlClient := newTestHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(dlZip)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(dlZip)
+		}))
+		dlOut := t.TempDir()
+		dlCfg := managerConfig{MirrorURL: "", Stdout: io.Discard, Stderr: io.Discard, HTTPClient: dlClient}
+		if err := dlCfg.downloadPackage(context.Background(), dlPkg, dlOut); err != nil {
+			t.Fatalf("downloadPackage failed: %v", err)
+		}
+		gotOut, err := os.ReadFile(filepath.Join(dlOut, dlPkg.Component, dlPkg.Version, "wgpu.zip"))
+		if err != nil || !bytes.Equal(gotOut, dlZip) {
+			t.Fatalf("downloaded archive mismatch: (%d, %v)", len(gotOut), err)
+		}
+	})
+
+	t.Run("atomic_exchange_and_unsupported_fallback", func(t *testing.T) {
+		oldZip := makeZipFor(oldBin)
+		oldPkg := makePkg(oldBin, oldZip)
+		newZip := makeZipFor(bin)
+		newPkg := makePkg(bin, newZip)
+
+		fromOld := t.TempDir()
+		_ = os.WriteFile(filepath.Join(fromOld, "wgpu.zip"), oldZip, 0o644)
+		fromNew := t.TempDir()
+		_ = os.WriteFile(filepath.Join(fromNew, "wgpu.zip"), newZip, 0o644)
+
+		if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+			root := t.TempDir()
+			cfgOld := managerConfig{RootDir: root, FromPath: fromOld, DisableNet: true, Force: true, Stdout: io.Discard, Stderr: io.Discard}
+			if err := cfgOld.installPackage(context.Background(), oldPkg); err != nil {
+				t.Fatalf("seed install failed: %v", err)
+			}
+			stopRead := make(chan struct{})
+			readErrs := make(chan error, 1)
+			go func() {
+				installDir := nativedeps.InstallDir(root, oldPkg)
+				primaryPath := filepath.Join(installDir, oldPkg.PrimaryFile)
+				for {
+					select {
+					case <-stopRead:
+						readErrs <- nil
+						return
+					default:
+						data, rerr := os.ReadFile(primaryPath)
+						if rerr != nil {
+							readErrs <- fmt.Errorf("reader saw transient gap during atomic exchange: %w", rerr)
+							return
+						}
+						if !bytes.Equal(data, oldBin) && !bytes.Equal(data, bin) {
+							readErrs <- fmt.Errorf("reader observed torn content: %q", data)
+							return
+						}
+					}
+				}
+			}()
+
+			cfgNew := managerConfig{RootDir: root, FromPath: fromNew, DisableNet: true, Force: true, Stdout: io.Discard, Stderr: io.Discard}
+			for i := range 3 {
+				cur := cfgNew
+				curPkg := newPkg
+				if i%2 == 1 {
+					cur = cfgOld
+					curPkg = oldPkg
+				}
+				if err := cur.installPackage(context.Background(), curPkg); err != nil {
+					close(stopRead)
+					<-readErrs
+					t.Fatalf("round %d atomic install swap failed: %v", i, err)
+				}
+			}
+			close(stopRead)
+			if rerr := <-readErrs; rerr != nil {
+				t.Fatal(rerr)
+			}
+			if err := nativedeps.VerifyInstalled(root, newPkg); err != nil {
+				t.Fatalf("final swapped install invalid: %v", err)
+			}
+			// No leftover staging directories must remain under third_party/wgpu.
+			if entries, _ := os.ReadDir(filepath.Join(root, "third_party", "wgpu")); len(entries) != 1 || entries[0].Name() != "linux-amd64" {
+				t.Fatalf("unexpected residue under component root: %v", entries)
+			}
+		}
+
+		// Simulate unsupported atomic swap platform/filesystem: ensure old install is preserved on errors
+		// and rollback failure is reported explicitly instead of swallowed.
+		origSwap := swapDirsFn
+		swapDirsFn = func(_ *os.Root, _, _ string) (bool, error) {
+			return false, errAtomicSwapUnsupported
+		}
+		t.Cleanup(func() { swapDirsFn = origSwap })
+
+		rootFallback := t.TempDir()
+		cfgSeed := managerConfig{RootDir: rootFallback, FromPath: fromOld, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+		if err := cfgSeed.installPackage(context.Background(), oldPkg); err != nil {
+			t.Fatalf("seed fallback install failed: %v", err)
+		}
+
+		wsRoot, _ := os.OpenRoot(rootFallback)
+		defer wsRoot.Close()
+		compRoot, _ := ensureNoSymlinkRoot(wsRoot, "third_party/wgpu")
+		defer compRoot.Close()
+
+		newStageDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(newStageDir, "demo.so"), bin, 0o755)
+		_ = os.MkdirAll(filepath.Join(newStageDir, "include"), 0o755)
+		_ = os.WriteFile(filepath.Join(newStageDir, "include", "LICENSE"), lic, 0o644)
+		newStageRoot, _ := os.OpenRoot(newStageDir)
+		defer newStageRoot.Close()
+
+		// 1. Failing to move existing dir to backup preserves old dir intact.
+		origRename := renameWithinRootFn
+		renameWithinRootFn = func(r *os.Root, oldname, newname string) error {
+			if oldname == "linux-amd64" {
+				return errors.New("simulated locked target dir")
+			}
+			return r.Rename(oldname, newname)
+		}
+		if err := publishPackageAtomically(compRoot, "linux-amd64", newStageRoot, newPkg); err == nil || !strings.Contains(err.Error(), "existing directory preserved") {
+			renameWithinRootFn = origRename
+			t.Fatalf("expected backup failure error preserving target dir, got %v", err)
+		}
+		renameWithinRootFn = origRename
+		if err := nativedeps.VerifyInstalled(rootFallback, oldPkg); err != nil {
+			t.Fatalf("old installation damaged after backup failure: %v", err)
+		}
+
+		// 2. Promote failure with rollback failure reports both errors explicitly.
+		renameWithinRootFn = func(r *os.Root, oldname, newname string) error {
+			if strings.HasPrefix(oldname, ".staging-") {
+				return errors.New("simulated promote error")
+			}
+			if strings.HasPrefix(oldname, ".backup-") {
+				return errors.New("simulated rollback error")
+			}
+			return r.Rename(oldname, newname)
+		}
+		errBoth := publishPackageAtomically(compRoot, "linux-amd64", newStageRoot, newPkg)
+		renameWithinRootFn = origRename
+		if errBoth == nil || !strings.Contains(errBoth.Error(), "simulated promote error") || !strings.Contains(errBoth.Error(), "simulated rollback error") {
+			t.Fatalf("expected combined promote+rollback error, got %v", errBoth)
+		}
+
+		// Restore clean seed via .backup-* cleanup and verify fallback success path also works.
+		for _, ent := range func() []os.DirEntry { e, _ := os.ReadDir(filepath.Join(rootFallback, "third_party", "wgpu")); return e }() {
+			if strings.HasPrefix(ent.Name(), ".backup-") {
+				_ = compRoot.Rename(ent.Name(), "linux-amd64")
+			}
+		}
+		if err := publishPackageAtomically(compRoot, "linux-amd64", newStageRoot, newPkg); err != nil {
+			t.Fatalf("unsupported-swap fallback publish failed: %v", err)
+		}
+		if err := nativedeps.VerifyInstalled(rootFallback, newPkg); err != nil {
+			t.Fatalf("fallback published dir invalid: %v", err)
+		}
+
+		// 3. Interrupted fallback leaving missing target and one verified .backup-* dir must auto-recover on next lock acquisition.
+		recoverRootDir := t.TempDir()
+		cfgSeedRecover := managerConfig{RootDir: recoverRootDir, FromPath: fromOld, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+		if err := cfgSeedRecover.installPackage(context.Background(), oldPkg); err != nil {
+			t.Fatalf("seed recovery install failed: %v", err)
+		}
+		compDir := filepath.Join(recoverRootDir, "third_party", "wgpu")
+		if err := os.Rename(filepath.Join(compDir, "linux-amd64"), filepath.Join(compDir, ".backup-linux-amd64-interrupted")); err != nil {
+			t.Fatal(err)
+		}
+		var recOut bytes.Buffer
+		cfgRecover := managerConfig{RootDir: recoverRootDir, DisableNet: true, Stdout: &recOut, Stderr: io.Discard}
+		if err := cfgRecover.installPackage(context.Background(), oldPkg); err != nil {
+			t.Fatalf("installPackage interrupted backup recovery failed: %v", err)
+		}
+		if err := nativedeps.VerifyInstalled(recoverRootDir, oldPkg); err != nil {
+			t.Fatalf("recovered install invalid: %v", err)
+		}
+		if !strings.Contains(recOut.String(), "recovered interrupted") {
+			t.Fatalf("expected recovery log line, got: %q", recOut.String())
+		}
+
+		// Cross-version upgrade interruption: oldPkg backup must restore even when retrying offline with newPkg whose archive is missing.
+		if err := os.Rename(filepath.Join(compDir, "linux-amd64"), filepath.Join(compDir, ".backup-linux-amd64-upgrade")); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfgRecover.installPackage(context.Background(), newPkg); err == nil {
+			t.Fatal("expected offline error for missing newPkg archive")
+		}
+		if err := nativedeps.VerifyInstalled(recoverRootDir, oldPkg); err != nil {
+			t.Fatalf("cross-version interrupted upgrade did not preserve/restore oldPkg: %v", err)
+		}
+	})
+
+	t.Run("concurrent_component_installs_serialized", func(t *testing.T) {
+		zipBytes := makeZipFor(bin)
+		pkg := makePkg(bin, zipBytes)
+		fromDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(fromDir, "wgpu.zip"), zipBytes, 0o644)
+		root := t.TempDir()
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cfg := managerConfig{RootDir: root, FromPath: fromDir, DisableNet: true, Force: true, Stdout: io.Discard, Stderr: io.Discard}
+				errs <- cfg.installPackage(context.Background(), pkg)
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent install failed: %v", err)
+			}
+		}
+		if err := nativedeps.VerifyInstalled(root, pkg); err != nil {
+			t.Fatalf("installed dir invalid after concurrent installs: %v", err)
+		}
+	})
+
+	t.Run("component_lock_edges", func(t *testing.T) {
+		locksDir := t.TempDir()
+		locksRoot, err := os.OpenRoot(locksDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer locksRoot.Close()
+
+		// 0. Pre-canceled context must immediately return context.Canceled and must NOT acquire the lock.
+		canceledKey := t.TempDir() + "|pre-canceled"
+		preCanceledCtx, cancelPre := context.WithCancel(context.Background())
+		cancelPre()
+		if _, err := acquireComponentLock(preCanceledCtx, locksRoot, canceledKey, "precancel.lock"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled ctx = %v, want context.Canceled", err)
+		}
+		unlockAfterCancel, err := acquireComponentLock(context.Background(), locksRoot, canceledKey, "precancel.lock")
+		if err != nil {
+			t.Fatalf("expected lock to remain unheld after pre-canceled call, got: %v", err)
+		}
+		unlockAfterCancel()
+
+		// 1. In-process contention on the same key must strictly honor ctx deadline and keep lock file stable.
+		inProcKey := t.TempDir() + "|inproc-busy"
+		unlockA, err := acquireComponentLock(context.Background(), locksRoot, inProcKey, "inproc.lock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctxB, cancelB := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancelB()
+		if _, err := acquireComponentLock(ctxB, locksRoot, inProcKey, "inproc.lock"); err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			unlockA()
+			t.Fatalf("expected in-process lock contention to return deadline exceeded, got: %v", err)
+		}
+		unlockA()
+		// After unlock, lock file remains stably reusable without unlink inode races.
+		if _, statErr := os.Lstat(filepath.Join(locksDir, "inproc.lock")); statErr != nil {
+			t.Fatalf("stable lock file should not be unlinked after unlock: %v", statErr)
+		}
+		unlockA2, err := acquireComponentLock(context.Background(), locksRoot, inProcKey, "inproc.lock")
+		if err != nil {
+			t.Fatalf("re-acquire after release failed: %v", err)
+		}
+		unlockA2()
+
+		// 2. Real cross-process kernel lock test (flock on Unix, LockFileEx on Windows) + crash auto-release.
+		if runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows" {
+			readyFile := filepath.Join(t.TempDir(), "child.locked")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcessLock$")
+			cmd.Env = append(os.Environ(),
+				"AMBI_DEPS_LOCK_HELPER=1",
+				"AMBI_DEPS_LOCK_DIR="+locksDir,
+				"AMBI_DEPS_LOCK_NAME=process.lock",
+				"AMBI_DEPS_LOCK_READY="+readyFile,
+			)
+			stdinPipe, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = stdinPipe.Close()
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				_ = cmd.Wait()
+			})
+
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(readyFile); err == nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if _, err := os.Stat(readyFile); err != nil {
+				t.Fatalf("child helper never acquired OS lock: %v", err)
+			}
+
+			// Use a distinct in-process key so we prove OS-level flock/LockFileEx blocks across processes.
+			waitCtx, cancelWait := context.WithTimeout(context.Background(), 60*time.Millisecond)
+			defer cancelWait()
+			if _, err := acquireComponentLock(waitCtx, locksRoot, t.TempDir()+"|cross-proc-parent", "process.lock"); err == nil || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected OS kernel lock deadline exceeded while child holds lock, got: %v", err)
+			}
+
+			// Kill child abruptly (without clean unlock or unlinking): kernel must auto-release lock on process exit.
+			if err := cmd.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			_ = cmd.Wait()
+			unlockAfterKill, err := acquireComponentLock(context.Background(), locksRoot, t.TempDir()+"|cross-proc-parent-after-kill", "process.lock")
+			if err != nil {
+				t.Fatalf("kernel failed to release OS lock after child termination: %v", err)
+			}
+			unlockAfterKill()
+		}
+
+		// 3. Symlink lock file must be rejected cleanly.
+		if runtime.GOOS != "windows" {
+			target := filepath.Join(t.TempDir(), "escape.lock")
+			_ = os.WriteFile(target, []byte("x"), 0o600)
+			if err := os.Symlink(target, filepath.Join(locksDir, "sym.lock")); err == nil {
+				if _, err := acquireComponentLock(context.Background(), locksRoot, t.TempDir()+"|sym", "sym.lock"); err == nil || !strings.Contains(err.Error(), "symlink") {
+					t.Fatalf("expected symlink lock rejection, got: %v", err)
+				}
+			}
+		}
+	})
+}
+
+func TestHelperProcessLock(t *testing.T) {
+	if os.Getenv("AMBI_DEPS_LOCK_HELPER") != "1" {
+		return
+	}
+	locksRoot, err := os.OpenRoot(os.Getenv("AMBI_DEPS_LOCK_DIR"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locksRoot.Close()
+	unlock, err := acquireComponentLock(context.Background(), locksRoot, "helper-proc", os.Getenv("AMBI_DEPS_LOCK_NAME"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if err := os.WriteFile(os.Getenv("AMBI_DEPS_LOCK_READY"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(os.Stdin)
+}
+
+func TestMirrorCredentialRedactionAndDryRunHygiene(t *testing.T) {
+	payload := []byte("mirror-payload")
+	tarBytes := buildTestTarGz(t, map[string][]byte{"demo.so": payload})
+	pkg := nativedeps.Package{
+		Component:     "wgpu",
+		Target:        "linux/amd64",
+		Version:       "v29.0.1.1",
+		InstallSubdir: "wgpu/linux-amd64",
+		PrimaryFile:   "demo.so",
+		PrimarySHA256: sha256Hex(payload),
+		Archive:       nativedeps.Source{URL: "https://upstream.invalid/dl/demo.tar.gz", SHA256: sha256Hex(tarBytes), Size: int64(len(tarBytes)), Format: nativedeps.FormatTarGz},
+		Files:         []nativedeps.File{{Path: "demo.so", ArchivePath: "demo.so", SHA256: sha256Hex(payload), Size: int64(len(payload))}},
+	}
+
+	secrets := []string{"alice_user", "s3cr3t_pw", "tok_live_999", "key_live_888", "sig_live_777", "auth_live_666", "pw_live_555", "sec_live_444", "hdnts", "hmac_cdn_000"}
+	mirror := "https://alice_user:s3cr3t_pw@mirror.corp/deps?token=tok_live_999&api_key=key_live_888&sig=sig_live_777&auth=auth_live_666&password=pw_live_555&secret=sec_live_444&hdnts=exp=99~hmac=hmac_cdn_000"
+
+	assertNoSecrets := func(t *testing.T, label, text string) {
+		t.Helper()
+		for _, s := range secrets {
+			if strings.Contains(text, s) {
+				t.Fatalf("%s leaked credential %q in: %s", label, s, text)
+			}
+		}
+	}
+
+	// 1. download -dry-run must NOT create output or snapshot temp directories and must redact mirror URLs.
+	origResolver := packageResolver
+	packageResolver = func(targetSpec, compSpec string) ([]nativedeps.Package, error) {
+		return []nativedeps.Package{pkg}, nil
+	}
+	t.Cleanup(func() { packageResolver = origResolver })
+
+	var stdout, stderr bytes.Buffer
+	t.Run("dry_run_hygiene", func(t *testing.T) {
+		tmpScratch := t.TempDir()
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			if err := os.Chmod(tmpScratch, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(tmpScratch, 0o755) })
+		}
+		t.Setenv("TMPDIR", tmpScratch)
+		t.Setenv("TEMP", tmpScratch)
+		t.Setenv("TMP", tmpScratch)
+		t.Setenv("AMBI_DEPENDENCIES_CACHE", "")
+		t.Setenv("AMBI_DEPENDENCIES_MIRROR", mirror)
+		nonExistentOut := filepath.Join(t.TempDir(), "does-not-exist", "nested")
+		if err := runCLI(context.Background(), []string{"download", "-dry-run", "-target", "linux-amd64", "-o", nonExistentOut}, &stdout, &stderr); err != nil {
+			t.Fatalf("download -dry-run failed: %v (stderr=%s)", err, stderr.String())
+		}
+		if _, err := os.Stat(filepath.Dir(nonExistentOut)); !os.IsNotExist(err) {
+			t.Fatalf("download -dry-run unexpectedly created output directory: %v", err)
+		}
+		if entries, _ := os.ReadDir(tmpScratch); len(entries) != 0 {
+			t.Fatalf("download -dry-run unexpectedly created snapshot temp dirs in TMPDIR: %v", entries)
+		}
+		assertNoSecrets(t, "dry-run stdout", stdout.String())
+
+		// Also ensure download -dry-run with a local -from archive hits "would copy" without creating snapshot/output dirs.
+		dryFromDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dryFromDir, "demo.tar.gz"), tarBytes, 0o644)
+		stdout.Reset()
+		if err := runCLI(context.Background(), []string{"download", "-dry-run", "-offline", "-target", "linux-amd64", "-from", dryFromDir, "-o", nonExistentOut}, &stdout, &stderr); err != nil {
+			t.Fatalf("offline download -dry-run failed: %v", err)
+		}
+		if !strings.Contains(stdout.String(), "would copy") {
+			t.Fatalf("expected offline download -dry-run output to mention 'would copy', got: %q", stdout.String())
+		}
+		if _, err := os.Stat(filepath.Dir(nonExistentOut)); !os.IsNotExist(err) {
+			t.Fatalf("offline download -dry-run unexpectedly created output directory: %v", err)
+		}
+		if entries, _ := os.ReadDir(tmpScratch); len(entries) != 0 {
+			t.Fatalf("offline download -dry-run unexpectedly created snapshot temp dirs: %v", entries)
+		}
+	})
+
+	// 2. HTTP failure and *url.Error transport failure must redact URLs in logs and errors.
+	clientErr := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, &url.Error{Op: "Get", URL: req.URL.String(), Err: errors.New("connection refused")}
+		}),
+	}
+	stdout.Reset()
+	cfgErr := managerConfig{RootDir: t.TempDir(), MirrorURL: mirror, Stdout: &stdout, Stderr: &stderr, HTTPClient: clientErr}
+	err := cfgErr.installPackage(context.Background(), pkg)
+	if err == nil {
+		t.Fatal("expected transport error")
+	}
+	assertNoSecrets(t, "install transport stdout", stdout.String())
+	assertNoSecrets(t, "install transport error", err.Error())
+
+	client404 := newTestHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "missing", http.StatusNotFound)
+	}))
+	stdout.Reset()
+	cfg404 := managerConfig{RootDir: t.TempDir(), MirrorURL: mirror, Stdout: &stdout, Stderr: &stderr, HTTPClient: client404}
+	err = cfg404.downloadPackage(context.Background(), pkg, t.TempDir())
+	if err == nil {
+		t.Fatal("expected HTTP 404 error")
+	}
+	assertNoSecrets(t, "download 404 stdout", stdout.String())
+	assertNoSecrets(t, "download 404 error", err.Error())
+
+	// 3. Offline local path must defer mirror resolution (succeed even with invalid non-loopback HTTP mirror).
+	fromDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(fromDir, "demo.tar.gz"), tarBytes, 0o644)
+	t.Setenv("AMBI_DEPENDENCIES_MIRROR", "http://insecure.invalid/should-not-resolve-offline")
+	offlineOut := t.TempDir()
+	stdout.Reset()
+	if err := runCLI(context.Background(), []string{"download", "-offline", "-target", "linux-amd64", "-from", fromDir, "-o", offlineOut}, &stdout, &stderr); err != nil {
+		t.Fatalf("offline download failed despite local source when mirror was invalid: %v", err)
+	}
+	offlineRoot := t.TempDir()
+	if err := runCLI(context.Background(), []string{"install", "-offline", "-target", "linux-amd64", "-from", offlineOut, "-dir", offlineRoot}, &stdout, &stderr); err != nil {
+		t.Fatalf("offline install failed despite local source when mirror was invalid: %v", err)
+	}
+	if err := nativedeps.VerifyInstalled(offlineRoot, pkg); err != nil {
+		t.Fatalf("offline installed tree invalid: %v", err)
+	}
+}

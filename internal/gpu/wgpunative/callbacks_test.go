@@ -1,0 +1,123 @@
+//go:build !wasm && !android && !ios
+
+package wgpunative
+
+import (
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+)
+
+// The native callbacks are called through the C calling convention with the
+// signatures of webgpu.h, so a Go signature that does not match the platform
+// ABI (on Windows the message arrives by reference) misreads the arguments.
+func TestCallbacksDecodeArguments(t *testing.T) {
+	initCallbacks()
+	text := []byte("callback message")
+	msg := stringView{data: unsafe.SliceData(text), length: uintptr(len(text))}
+	defer runtime.KeepAlive(text)
+
+	result := func(call func(token uintptr)) *asyncResult {
+		r := &asyncResult{}
+		token := newToken()
+		receivers.Store(token, r)
+		defer receivers.Delete(token)
+		call(token)
+		return r
+	}
+	var requestAdapter, requestDevice func(status uint32, handle uintptr, msg stringView, userdata1, userdata2 uintptr)
+	var bufferMap func(status uint32, msg stringView, userdata1, userdata2 uintptr)
+	purego.RegisterFunc(&requestAdapter, callbacks.requestAdapter)
+	purego.RegisterFunc(&requestDevice, callbacks.requestDevice)
+	purego.RegisterFunc(&bufferMap, callbacks.bufferMap)
+	for _, c := range []struct {
+		name   string
+		call   func(token uintptr)
+		status uint32
+		handle uintptr
+	}{
+		{"requestAdapter", func(token uintptr) { requestAdapter(2, 0xada, msg, token, 7) }, 2, 0xada},
+		{"requestDevice", func(token uintptr) { requestDevice(3, 0xde1, msg, token, 7) }, 3, 0xde1},
+		{"bufferMap", func(token uintptr) { bufferMap(4, msg, token, 7) }, 4, 0},
+	} {
+		r := result(c.call)
+		if !r.done || r.status != c.status || r.handle != c.handle || r.msg != string(text) {
+			t.Errorf("%s: got %+v, want status %d handle %#x msg %q", c.name, *r, c.status, c.handle, text)
+		}
+	}
+
+	var deviceLost, uncapturedError func(device uintptr, kind uint32, msg stringView, userdata1, userdata2 uintptr)
+	purego.RegisterFunc(&deviceLost, callbacks.deviceLost)
+	purego.RegisterFunc(&uncapturedError, callbacks.uncapturedErrorEvent)
+	for _, c := range []struct {
+		name string
+		call func(token uintptr)
+		err  string
+		lost bool
+	}{
+		{"deviceLost", func(token uintptr) { deviceLost(0xde1, 2, msg, token, 7) }, "device lost (reason 2): callback message", true},
+		{"uncapturedError", func(token uintptr) { uncapturedError(0xde1, 2, msg, token, 7) }, "uncaptured validation error: callback message", false},
+	} {
+		s := &faultSink{}
+		token := newToken()
+		receivers.Store(token, s)
+		c.call(token)
+		receivers.Delete(token)
+		if err := s.get(); err == nil || !strings.HasSuffix(err.Error(), c.err) || s.deviceLost() != c.lost {
+			t.Errorf("%s: error %v lost %v, want %q lost %v", c.name, err, s.deviceLost(), c.err, c.lost)
+		}
+	}
+}
+
+// wgpu-native reports empty messages with a dangling non-nil data address
+// (Rust's empty slice is 0x1). A callback that types it as a Go pointer
+// throws "invalid pointer found on stack" when the runtime copies the stack
+// during the callback, here forced by concurrent collections and stack growth.
+func TestCallbacksAcceptDanglingEmptyMessage(t *testing.T) {
+	initCallbacks()
+	type cStringView struct{ data, length uintptr } // as the C caller passes it
+	var bufferMap func(status uint32, msg cStringView, userdata1, userdata2 uintptr)
+	purego.RegisterFunc(&bufferMap, callbacks.bufferMap)
+
+	stop := make(chan struct{})
+	collected := make(chan struct{})
+	go func() {
+		defer close(collected)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				runtime.GC()
+			}
+		}
+	}()
+	defer func() { close(stop); <-collected }()
+
+	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
+		growStack(32)
+		r := &asyncResult{}
+		token := newToken()
+		receivers.Store(token, r)
+		bufferMap(requestStatusSuccess, cStringView{data: 1}, token, 0)
+		receivers.Delete(token)
+		if !r.done || r.msg != "" {
+			t.Fatalf("got %+v, want done with an empty message", *r)
+		}
+	}
+}
+
+// growStack recurses through about depth KiB of stack so the next collection
+// can shrink it.
+func growStack(depth int) byte {
+	var pad [1024]byte
+	if depth == 0 {
+		return pad[0]
+	}
+	pad[depth%len(pad)] = byte(depth)
+	return growStack(depth-1) + pad[depth%len(pad)]
+}

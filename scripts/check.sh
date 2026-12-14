@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+# Local and CI gate: docs check, format, vet, tests, cross builds, import rules,
+# no profiling code in default builds.
+# Docs-only changes: run scripts/check-docs.sh instead.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ -z ${AMBI_CHECK_DRYRUN:-} ]]; then
+	# Tracked and untracked (not ignored) Go files: new files are checked
+	# before they are added.
+	unformatted=$(
+		if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+			git ls-files -z --cached --others --exclude-standard -- '*.go'
+		else
+			find . -name '*.go' -print0
+		fi | xargs -0 gofmt -l --
+	)
+	if [[ -n $unformatted ]]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
+	scripts/check-docs.sh
+	(cd ui && go run ../internal/gen/stylegen -check -out style_gen.go)
+	go vet ./...
+	run_gotest() {
+		(
+			# Keep offline unit tests hermetic and Go test cache reusable across
+			# changing host/sandbox proxy ports and ephemeral CA cert paths (D2096).
+			unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy SSL_CERT_FILE SSL_CERT_DIR
+			scripts/test.sh gotest "$@"
+		)
+	}
+	race_all=
+	race_ui=
+	if [[ -n ${RACE:-} ]]; then
+		race_scope=${RACE_SCOPE:-full}
+		case $race_scope in
+			full)
+				race_all=1
+				race_ui=1
+				;;
+			stage)
+				race_all=1
+				race_ui=
+				;;
+			*)
+				echo "check.sh: unknown RACE_SCOPE=$race_scope (expected full or stage)" >&2
+				exit 1
+				;;
+		esac
+	fi
+	# Three go test passes; gotest splits ./ui of each across processes
+	# (D3403). The second pass passes -run='.*' so it gets a distinct Go test
+	# cache ID while reusing the same compiled test binary. Otherwise Go's
+	# single input-list slot per test ID ping-pongs with the plain pass on ui
+	# tests that open/stat t.TempDir() paths (D2096).
+	pass1=(${race_all:+-race -timeout 20m} ./...)
+	pass2=(AMBI_VERIFY_INCREMENTAL=1 -run='.*' ${race_ui:+-race -timeout 20m} ./ui/... ./chart/...)
+	pass3=(AMBI_VERIFY_INCREMENTAL=1 ${race_ui:+-race -timeout 20m} -tags ambi_metrics ./ui/... ./internal/layout/)
+	pass4=(${race_all:+-race -timeout 20m} -tags ambi_layoutcheck ./internal/layout/)
+	if [[ -n $race_ui ]]; then
+		# Full race scope: three race passes at once load the machine enough
+		# to fail wall-clock assertions, so they run one after another (D3409).
+		run_gotest "${pass1[@]}"
+		run_gotest "${pass2[@]}"
+		run_gotest "${pass3[@]}"
+		run_gotest "${pass4[@]}"
+	else
+		# The passes run at the same time and share one pool of shard
+		# processes. AMBI_TEST_GO_SHARDS=1 runs them one after another as
+		# plain go test.
+		run_gotest "${pass1[@]}" --- "${pass2[@]}" --- "${pass3[@]}" --- "${pass4[@]}"
+	fi
+fi
+
+# Cross-platform vet + build matrix (bash 3.2 compatible: no wait -n or declare -A).
+ncpu=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+[[ $ncpu =~ ^[1-9][0-9]*$ ]] || ncpu=4
+if [[ -n ${AMBI_CHECK_JOBS:-} ]]; then
+	jobs=$AMBI_CHECK_JOBS
+else
+	if [[ $ncpu -le 2 ]]; then
+		jobs=1
+	elif [[ $ncpu -le 4 ]]; then
+		jobs=2
+	elif [[ $ncpu -le 8 ]]; then
+		jobs=3
+	else
+		jobs=4
+	fi
+fi
+if ! [[ $jobs =~ ^[1-9][0-9]*$ ]]; then
+	echo "check.sh: invalid AMBI_CHECK_JOBS=$jobs (expected positive integer)" >&2
+	exit 1
+fi
+per_job_p=$((ncpu / jobs))
+if [[ $per_job_p -lt 1 ]]; then
+	per_job_p=1
+fi
+host_triple="$(go env GOOS)/$(go env GOARCH)/$(go env CGO_ENABLED)"
+special_test_tags=(
+	"ambi_wayland_test"
+	"ambigpu"
+	"ambi_atspi_bench"
+	"ambi_metrics"
+	"ambi_layoutcheck"
+	"ambi_accesskit_bench"
+	"ambi_gpufault"
+)
+
+run_check_cmd() {
+	if [[ -n ${AMBI_CHECK_DRYRUN:-} ]]; then
+		echo "DRYRUN: GOOS=${GOOS:-} GOARCH=${GOARCH:-} CGO_ENABLED=${CGO_ENABLED:-} $*"
+		return 0
+	fi
+	"$@"
+}
+
+compile_test_batches() {
+	local p=$1
+	local out_prefix=$2
+	local pkgs_file=$3
+	shift 3
+
+	rm -f "$out_prefix".batch.* || return $?
+	awk -v prefix="$out_prefix.batch." '
+		NF == 0 { next }
+		{
+			n = split($0, parts, "/")
+			base = parts[n]
+			idx = ++seen[base]
+			print $0 > (prefix idx)
+		}
+	' "$pkgs_file" || return $?
+
+	local bf
+	for bf in "$out_prefix".batch.*; do
+		[[ -e $bf ]] || continue
+		local batch_pkgs=()
+		local pkg
+		while IFS= read -r pkg; do
+			[[ -n $pkg ]] && batch_pkgs[${#batch_pkgs[@]}]=$pkg
+		done <"$bf"
+		if [[ ${#batch_pkgs[@]} -eq 0 ]]; then
+			continue
+		fi
+		local suffix=${bf##*.}
+		local out_dir="${out_prefix}.bin.${suffix}"
+		if [[ -z ${AMBI_CHECK_DRYRUN:-} ]]; then
+			mkdir -p "$out_dir" || return $?
+		fi
+		run_check_cmd go test -c -p "$p" "$@" -o "$out_dir/" "${batch_pkgs[@]}" || return $?
+		if [[ -z ${AMBI_CHECK_DRYRUN:-} ]]; then
+			rm -rf "$out_dir" || return $?
+		fi
+	done
+}
+
+run_target() {
+	local target=$1 p=$2 host_triple=$3 twork=$4
+	local goos=${target%/*}
+	local goarch=${target#*/}
+	export GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 GOMAXPROCS="$p"
+	mkdir -p "$twork" || return $?
+
+	if [[ $goos == ios ]]; then
+		local ios_pkgs
+		# ios/arm64 requires external (cgo) linking even for go vet's synthesized test
+		# packages (cmd/go load.TestPackagesFor), which fails under CGO_ENABLED=0 across
+		# macOS/Linux CI. Keep empty-list guard and verify all library packages build;
+		# skip test binary linking for ios for the same external-linking reason.
+		ios_pkgs=$(go list -e -f '{{if and (ne .Name "main") (or (gt (len .GoFiles) 0) .Error)}}{{.ImportPath}}{{end}}' ./...) || return $?
+		if [[ -z $ios_pkgs ]]; then
+			echo "check.sh: ios/arm64 package list is empty" >&2
+			return 1
+		fi
+		run_check_cmd go build -p "$p" $ios_pkgs || return $?
+		return 0
+	fi
+	if [[ "$goos/$goarch/0" != "$host_triple" ]]; then
+		run_check_cmd go vet -p "$p" ./... || return $?
+	fi
+	run_check_cmd go build -p "$p" ./... || return $?
+
+	go list -f '{{.ImportPath}}	{{join .GoFiles ","}}|{{join .TestGoFiles ","}}|{{join .XTestGoFiles ","}}' ./... >"$twork/base.list" || return $?
+	awk -F'\t' '
+		{
+			if (NF < 2 || $1 == "") {
+				print "check.sh: malformed go list output row" > "/dev/stderr"
+				exit 1
+			}
+			split($2, f, "|")
+			if (f[2] != "" || f[3] != "") {
+				print $1
+			}
+		}
+	' "$twork/base.list" >"$twork/base.test_pkgs" || return $?
+	if [[ ! -s $twork/base.test_pkgs ]]; then
+		echo "check.sh: no default test packages discovered for $target" >&2
+		return 1
+	fi
+	compile_test_batches "$p" "$twork/t-base" "$twork/base.test_pkgs" || return $?
+
+	local tag
+	for tag in "${special_test_tags[@]}"; do
+		go list -tags "$tag" -f '{{.ImportPath}}	{{join .GoFiles ","}}|{{join .TestGoFiles ","}}|{{join .XTestGoFiles ","}}' ./... >"$twork/tag.$tag.list" || return $?
+		: >"$twork/diff.$tag.test_pkgs" || return $?
+		: >"$twork/diff.$tag.build_pkgs" || return $?
+		awk -F'\t' -v test_out="$twork/diff.$tag.test_pkgs" -v build_out="$twork/diff.$tag.build_pkgs" '
+			NR == FNR {
+				if (NF < 2 || $1 == "") {
+					print "check.sh: malformed base list row" > "/dev/stderr"
+					exit 1
+				}
+				base[$1] = $2
+				next
+			}
+			{
+				if (NF < 2 || $1 == "") {
+					print "check.sh: malformed tag list row" > "/dev/stderr"
+					exit 1
+				}
+				if (!($1 in base) || base[$1] != $2) {
+					split($2, f, "|")
+					if (f[2] != "" || f[3] != "") {
+						print $1 > test_out
+					} else {
+						print $1 > build_out
+					}
+				}
+			}
+		' "$twork/base.list" "$twork/tag.$tag.list" || return $?
+
+		if [[ -s $twork/diff.$tag.build_pkgs ]]; then
+			local build_pkgs=()
+			local pkg
+			while IFS= read -r pkg; do
+				[[ -n $pkg ]] && build_pkgs[${#build_pkgs[@]}]=$pkg
+			done <"$twork/diff.$tag.build_pkgs"
+			if [[ ${#build_pkgs[@]} -gt 0 ]]; then
+				run_check_cmd go build -tags "$tag" -p "$p" "${build_pkgs[@]}" || return $?
+			fi
+		fi
+		if [[ -s $twork/diff.$tag.test_pkgs ]]; then
+			compile_test_batches "$p" "$twork/t-$tag" "$twork/diff.$tag.test_pkgs" -tags "$tag" || return $?
+		fi
+	done
+}
+
+targets=(
+	"darwin/arm64"
+	"linux/amd64"
+	"linux/arm64"
+	"windows/amd64"
+	"js/wasm"
+	"android/arm64"
+	"ios/arm64"
+)
+tmp_root="${TMPDIR:-/tmp}"
+work=$(mktemp -d "${tmp_root%/}/ambi-check.XXXXXX")
+active_pids=()
+active_idxs=()
+logs=()
+rcs=()
+cleanup_check() {
+	if [[ ${#active_pids[@]} -gt 0 ]]; then
+		local p
+		for p in "${active_pids[@]}"; do
+			pkill -P "$p" 2>/dev/null || true
+			kill "$p" 2>/dev/null || true
+		done
+		wait "${active_pids[@]}" 2>/dev/null || true
+	fi
+	rm -rf "$work"
+}
+trap cleanup_check EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+reap_done_jobs() {
+	local next_pids=()
+	local next_idxs=()
+	local k
+	for k in "${!active_pids[@]}"; do
+		local p=${active_pids[$k]}
+		local idx=${active_idxs[$k]}
+		if [[ -f "$work/done.$idx" ]] || ! kill -0 "$p" 2>/dev/null; then
+			local rc=0
+			wait "$p" || rc=$?
+			rcs[$idx]=$rc
+		else
+			next_pids[${#next_pids[@]}]=$p
+			next_idxs[${#next_idxs[@]}]=$idx
+		fi
+	done
+	if [[ ${#next_pids[@]} -gt 0 ]]; then
+		active_pids=("${next_pids[@]}")
+		active_idxs=("${next_idxs[@]}")
+	else
+		active_pids=()
+		active_idxs=()
+	fi
+}
+
+for i in "${!targets[@]}"; do
+	target=${targets[$i]}
+	slug=${target//\//_}
+	log="$work/$slug.log"
+	twork="$work/$slug.work"
+	logs[$i]=$log
+	rcs[$i]=1
+	if [[ $jobs -eq 1 ]]; then
+		# Run inside a background subshell rather than "(...) || rc=$?" so set -e
+		# stays enabled throughout run_target (bash disables errexit inside || lists).
+		(
+			run_target "$target" "$per_job_p" "$host_triple" "$twork" >"$log" 2>&1
+		) &
+		p=$!
+		active_pids=("$p")
+		rc=0
+		wait "$p" || rc=$?
+		active_pids=()
+		rcs[$i]=$rc
+		continue
+	fi
+	while [[ ${#active_pids[@]} -ge $jobs ]]; do
+		reap_done_jobs
+		if [[ ${#active_pids[@]} -ge $jobs ]]; then
+			sleep 0.1
+		fi
+	done
+	done_file="$work/done.$i"
+	(
+		trap 'rc=$?; printf "%s\n" "$rc" >"$done_file"' EXIT
+		run_target "$target" "$per_job_p" "$host_triple" "$twork" >"$log" 2>&1
+	) &
+	active_pids[${#active_pids[@]}]=$!
+	active_idxs[${#active_idxs[@]}]=$i
+done
+
+if [[ ${#active_pids[@]} -gt 0 ]]; then
+	for k in "${!active_pids[@]}"; do
+		p=${active_pids[$k]}
+		idx=${active_idxs[$k]}
+		rc=0
+		wait "$p" || rc=$?
+		rcs[$idx]=$rc
+	done
+	active_pids=()
+	active_idxs=()
+fi
+
+matrix_fail=0
+for i in "${!targets[@]}"; do
+	if [[ ${rcs[$i]} -ne 0 ]]; then
+		echo "=== check failed: ${targets[$i]} (exit ${rcs[$i]}) ===" >&2
+		cat "${logs[$i]}" >&2
+		matrix_fail=1
+	elif [[ -n ${AMBI_CHECK_DRYRUN:-} ]]; then
+		echo "=== dryrun: ${targets[$i]} ==="
+		cat "${logs[$i]}"
+	fi
+done
+if [[ $matrix_fail -ne 0 ]]; then
+	exit 1
+fi
+if [[ -n ${AMBI_CHECK_DRYRUN:-} ]]; then
+	echo "check: dryrun ok"
+	exit 0
+fi
+scripts/check-imports.sh
+SYMBOLS_ONLY=1 scripts/profile-selfcheck.sh
+echo "check: ok"

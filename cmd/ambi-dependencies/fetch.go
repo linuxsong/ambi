@@ -1,0 +1,1507 @@
+package main
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/nativedeps"
+)
+
+const defaultOperationTimeout = 10 * time.Minute
+
+var (
+	errArchiveLimit          = errors.New("archive limit or integrity constraint violated")
+	errAtomicSwapUnsupported = errors.New("atomic directory exchange unsupported")
+)
+
+type managerConfig struct {
+	RootDir    string
+	CacheDir   string
+	MirrorURL  string
+	FromPath   string
+	Force      bool
+	DryRun     bool
+	DisableNet bool
+	Stdout     io.Writer
+	Stderr     io.Writer
+	HTTPClient *http.Client
+	Timeout    time.Duration
+}
+
+func defaultHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: defaultOperationTimeout,
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return validateFetchURL(req.URL)
+		},
+	}
+}
+
+func validateFetchURL(u *url.URL) error {
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		if host == "localhost" {
+			return nil
+		}
+		if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("refusing insecure non-HTTPS URL %q", nativedeps.RedactURL(u.String()))
+}
+
+var newHTTPClient = defaultHTTPClient
+
+func defaultCacheDir() string {
+	if val, set := os.LookupEnv("AMBI_DEPENDENCIES_CACHE"); set {
+		return strings.TrimSpace(val)
+	}
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		return ""
+	}
+	return filepath.Join(base, "ambi", "dependencies")
+}
+
+func (c *managerConfig) httpClient() *http.Client {
+	if c.HTTPClient != nil {
+		return c.HTTPClient
+	}
+	return newHTTPClient()
+}
+
+func (c *managerConfig) operationTimeout() time.Duration {
+	if c.Timeout > 0 {
+		return c.Timeout
+	}
+	return defaultOperationTimeout
+}
+
+func (c *managerConfig) withOperationTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := c.operationTimeout()
+	if deadline, ok := ctx.Deadline(); ok {
+		if time.Until(deadline) <= timeout {
+			return ctx, func() {}
+		}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func (c *managerConfig) logf(format string, args ...any) {
+	if c.Stdout != nil {
+		fmt.Fprintf(c.Stdout, format+"\n", args...)
+	}
+}
+
+func (c *managerConfig) resolvedURL(pkg nativedeps.Package, rawURL string) (string, error) {
+	targetURL, err := nativedeps.MirrorURL(rawURL, c.MirrorURL, pkg.Component, pkg.Version)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return "", nativedeps.SanitizeError(err, targetURL)
+	}
+	if err := validateFetchURL(u); err != nil {
+		return "", err
+	}
+	return targetURL, nil
+}
+
+func randomHexSuffix() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func validateRelativeSubpath(rel string) (string, []string, error) {
+	if rel == "" || strings.Contains(rel, "\\") || strings.HasPrefix(rel, "/") {
+		return "", nil, fmt.Errorf("invalid relative path %q", rel)
+	}
+	clean := path.Clean(rel)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", nil, fmt.Errorf("invalid relative path %q", rel)
+	}
+	parts := strings.Split(clean, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return "", nil, fmt.Errorf("invalid path segment %q in %q", part, rel)
+		}
+	}
+	return clean, parts, nil
+}
+
+// openExistingNoSymlinkSubdir walks relSlash below base without creating directories
+// or traversing symbolic links. Any symlink along the path returns a hard error.
+func openExistingNoSymlinkSubdir(base *os.Root, relSlash string) (*os.Root, bool, error) {
+	_, parts, err := validateRelativeSubpath(relSlash)
+	if err != nil {
+		return nil, false, err
+	}
+	cur := base
+	closeCur := func() {
+		if cur != nil && cur != base {
+			_ = cur.Close()
+		}
+	}
+	for _, seg := range parts {
+		fi, lerr := cur.Lstat(seg)
+		if errors.Is(lerr, os.ErrNotExist) {
+			closeCur()
+			return nil, false, nil
+		}
+		if lerr != nil {
+			closeCur()
+			return nil, false, lerr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			closeCur()
+			return nil, false, fmt.Errorf("refusing symlink directory %q under %q", seg, relSlash)
+		}
+		if !fi.IsDir() {
+			closeCur()
+			return nil, false, fmt.Errorf("expected directory %q under %q", seg, relSlash)
+		}
+		next, oerr := cur.OpenRoot(seg)
+		if oerr != nil {
+			closeCur()
+			return nil, false, oerr
+		}
+		if runtime.GOOS != "js" {
+			if dotFI, serr := next.Stat("."); serr != nil || !os.SameFile(fi, dotFI) {
+				_ = next.Close()
+				closeCur()
+				return nil, false, fmt.Errorf("directory %q changed unexpectedly during open", seg)
+			}
+		}
+		closeCur()
+		cur = next
+	}
+	return cur, true, nil
+}
+
+// ensureNoSymlinkRoot ensures relSlash exists beneath base and opens a handle
+// pinned to the final directory, rejecting any pre-existing or concurrently
+// injected symbolic links along the path.
+func ensureNoSymlinkRoot(base *os.Root, relSlash string) (*os.Root, error) {
+	if relSlash == "" || relSlash == "." {
+		return base.OpenRoot(".")
+	}
+	_, parts, err := validateRelativeSubpath(relSlash)
+	if err != nil {
+		return nil, err
+	}
+	cur := base
+	closeCur := func() {
+		if cur != nil && cur != base {
+			_ = cur.Close()
+		}
+	}
+	for _, seg := range parts {
+		fi, lerr := cur.Lstat(seg)
+		if errors.Is(lerr, os.ErrNotExist) {
+			if mkErr := cur.Mkdir(seg, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				closeCur()
+				return nil, mkErr
+			}
+			fi, lerr = cur.Lstat(seg)
+		}
+		if lerr != nil {
+			closeCur()
+			return nil, lerr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			closeCur()
+			return nil, fmt.Errorf("refusing symlink directory %q under %q", seg, relSlash)
+		}
+		if !fi.IsDir() {
+			closeCur()
+			return nil, fmt.Errorf("expected directory %q under %q", seg, relSlash)
+		}
+		next, oerr := cur.OpenRoot(seg)
+		if oerr != nil {
+			closeCur()
+			return nil, oerr
+		}
+		if runtime.GOOS != "js" {
+			if dotFI, serr := next.Stat("."); serr != nil || !os.SameFile(fi, dotFI) {
+				_ = next.Close()
+				closeCur()
+				return nil, fmt.Errorf("directory %q changed unexpectedly during open", seg)
+			}
+		}
+		closeCur()
+		cur = next
+	}
+	return cur, nil
+}
+
+func (c *managerConfig) installPackage(ctx context.Context, pkg nativedeps.Package) error {
+	ctx, cancel := c.withOperationTimeout(ctx)
+	defer cancel()
+
+	destDir := nativedeps.InstallDir(c.RootDir, pkg)
+	installSubdir := path.Join("third_party", path.Clean(filepath.ToSlash(pkg.InstallSubdir)))
+
+	// If RootDir already exists, pre-check for symlink tampering along third_party/<component>/<target>
+	// before honoring !Force fast path.
+	var wsRoot *os.Root
+	if info, err := os.Stat(c.RootDir); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("root directory %q is not a directory", c.RootDir)
+		}
+		wsRoot, err = os.OpenRoot(c.RootDir)
+		if err != nil {
+			return err
+		}
+		defer wsRoot.Close()
+
+		if existingRoot, found, checkErr := openExistingNoSymlinkSubdir(wsRoot, installSubdir); checkErr != nil {
+			return checkErr
+		} else if found {
+			verifyErr := nativedeps.VerifyRootDirectory(pkg, existingRoot)
+			_ = existingRoot.Close()
+			if !c.Force && verifyErr == nil {
+				c.logf("ambi-dependencies: %s (%s) %s verified at %s", pkg.Component, pkg.Target, pkg.Version, destDir)
+				return nil
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	if c.DryRun {
+		c.logf("ambi-dependencies: [dry-run] would install %s (%s) %s to %s", pkg.Component, pkg.Target, pkg.Version, destDir)
+		return nil
+	}
+
+	// Reject writes before creating even the lock directory on lock_other hosts.
+	switch runtime.GOOS {
+	case "darwin", "linux", "windows":
+	default:
+		return fmt.Errorf("install requires a kernel file lock on %s: %w", runtime.GOOS, errors.ErrUnsupported)
+	}
+
+	if wsRoot == nil {
+		if err := os.MkdirAll(c.RootDir, 0o755); err != nil {
+			return err
+		}
+		var err error
+		wsRoot, err = os.OpenRoot(c.RootDir)
+		if err != nil {
+			return err
+		}
+		defer wsRoot.Close()
+	}
+
+	locksRoot, err := ensureNoSymlinkRoot(wsRoot, "third_party/.locks")
+	if err != nil {
+		return err
+	}
+	defer locksRoot.Close()
+
+	targetSeg := strings.ReplaceAll(pkg.Target, "/", "-")
+	lockKey := filepath.Clean(c.RootDir) + "|" + pkg.Component + "|" + targetSeg
+	lockFileName := pkg.Component + "-" + targetSeg + ".lock"
+	unlock, err := acquireComponentLock(ctx, locksRoot, lockKey, lockFileName)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	if err := c.recoverInterruptedPackageBackup(wsRoot, installSubdir, pkg); err != nil {
+		return err
+	}
+
+	// Double-check after acquiring the component lock so concurrent installs
+	// do not duplicate work once the winner has published atomically.
+	if existingRoot, found, checkErr := openExistingNoSymlinkSubdir(wsRoot, installSubdir); checkErr != nil {
+		return checkErr
+	} else if found {
+		verifyErr := nativedeps.VerifyRootDirectory(pkg, existingRoot)
+		_ = existingRoot.Close()
+		if !c.Force && verifyErr == nil {
+			c.logf("ambi-dependencies: %s (%s) %s verified at %s", pkg.Component, pkg.Target, pkg.Version, destDir)
+			return nil
+		}
+	}
+
+	stageDir, err := os.MkdirTemp("", "ambi-deps-stage-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stageDir)
+	stageRoot, err := os.OpenRoot(stageDir)
+	if err != nil {
+		return err
+	}
+	defer stageRoot.Close()
+
+	snapDir, err := os.MkdirTemp("", "ambi-deps-snap-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(snapDir)
+	snapRoot, err := os.OpenRoot(snapDir)
+	if err != nil {
+		return err
+	}
+	defer snapRoot.Close()
+
+	archiveFiles, downloadFiles, contentFiles := splitFilesBySource(pkg.Files)
+
+	if len(archiveFiles) > 0 {
+		if err := c.stageArchiveFiles(ctx, pkg, archiveFiles, stageRoot, snapRoot); err != nil {
+			return err
+		}
+	}
+	for _, f := range downloadFiles {
+		if err := c.stageDownloadedFile(ctx, pkg, f, stageRoot, snapRoot); err != nil {
+			return err
+		}
+	}
+	for _, f := range contentFiles {
+		if _, err := writeStagedFileInRoot(stageRoot, f, strings.NewReader(f.Content)); err != nil {
+			return err
+		}
+	}
+
+	// Verify all staged files exist and match their pinned SHA-256 digests and sizes before publishing.
+	if err := nativedeps.VerifyRootDirectory(pkg, stageRoot); err != nil {
+		return fmt.Errorf("staged verification failed: %w", err)
+	}
+
+	compParentRel := path.Dir(installSubdir)
+	compTargetSeg := path.Base(installSubdir)
+	compRoot, err := ensureNoSymlinkRoot(wsRoot, compParentRel)
+	if err != nil {
+		return err
+	}
+	defer compRoot.Close()
+
+	return publishPackageAtomically(compRoot, compTargetSeg, stageRoot, pkg)
+}
+
+func splitFilesBySource(files []nativedeps.File) (archiveFiles, downloadFiles, contentFiles []nativedeps.File) {
+	for _, f := range files {
+		switch {
+		case f.ArchivePath != "":
+			archiveFiles = append(archiveFiles, f)
+		case f.DownloadURL != "":
+			downloadFiles = append(downloadFiles, f)
+		case f.Content != "":
+			contentFiles = append(contentFiles, f)
+		}
+	}
+	return archiveFiles, downloadFiles, contentFiles
+}
+
+func (c *managerConfig) stageArchiveFiles(ctx context.Context, pkg nativedeps.Package, files []nativedeps.File, stageRoot, snapRoot *os.Root) error {
+	// 1. Offline local source or verified cache hit, snapshotted once into snapRoot.
+	snapFile, snapSize, localLabel, found, err := c.resolveLocalOrCachedSnapshot(pkg, pkg.Archive, snapRoot, "archive-"+randomHexSuffix())
+	if err != nil {
+		return err
+	}
+	if found {
+		defer snapFile.Close()
+		c.logf("ambi-dependencies: %s (%s) using local archive %s", pkg.Component, pkg.Target, localLabel)
+		return extractArchiveFromHandle(snapFile, snapSize, pkg.Archive.Format, files, stageRoot)
+	}
+	if c.DisableNet {
+		return fmt.Errorf("offline mode: archive for %s (%s) not found in local sources or cache", pkg.Component, pkg.Target)
+	}
+
+	targetURL, err := c.resolvedURL(pkg, pkg.Archive.URL)
+	if err != nil {
+		return err
+	}
+	redactedURL := nativedeps.RedactURL(targetURL)
+
+	// 2. For ZIP archives, try HTTP Range selective member fetch before full download.
+	if pkg.Archive.Format == nativedeps.FormatZip {
+		zr, ra, rangeErr := openRemoteZip(ctx, c.httpClient(), targetURL, pkg.Archive.Size)
+		if rangeErr == nil {
+			extractErr := extractZipMembers(zr, files, stageRoot)
+			if extractErr == nil {
+				if verifyErr := verifyFileListInRoot(stageRoot, files); verifyErr == nil {
+					c.logf("ambi-dependencies: %s (%s) fetched %d bytes via HTTP Range (archive total %d bytes, %d requests, %d cache evictions, %d slow-path reads)",
+						pkg.Component, pkg.Target, ra.stats.BytesFetched, ra.Size(), ra.stats.Requests, ra.stats.CacheEvictions, ra.stats.SlowPathReads)
+					return nil
+				}
+			} else if !isRecoverableRangeExtractionError(extractErr, ra) {
+				return nativedeps.SanitizeError(extractErr, targetURL)
+			}
+			// Clear partial staged files before falling back to full download + archive digest verification.
+			removeStagedFilesInRoot(stageRoot, files)
+		} else if !errors.Is(rangeErr, errRangeFallback) {
+			return nativedeps.SanitizeError(rangeErr, targetURL)
+		}
+	}
+
+	// 3. Full archive fallback (mandatory for tar.gz and fallback for non-range ZIP servers).
+	c.logf("ambi-dependencies: %s (%s) downloading %s", pkg.Component, pkg.Target, redactedURL)
+	snapFile, snapSize, err = c.downloadAndVerifySnapshot(ctx, pkg, pkg.Archive, targetURL, snapRoot, "archive-dl-"+randomHexSuffix())
+	if err != nil {
+		return err
+	}
+	defer snapFile.Close()
+	return extractArchiveFromHandle(snapFile, snapSize, pkg.Archive.Format, files, stageRoot)
+}
+
+func isRecoverableRangeExtractionError(err error, ra *httpRangeReaderAt) bool {
+	if ra != nil && ra.fatalErr != nil {
+		return false
+	}
+	if errors.Is(err, errArchiveLimit) ||
+		errors.Is(err, errRangeProtocol) ||
+		errors.Is(err, errRangeBudgetExceeded) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
+		return false
+	}
+	return true
+}
+
+func (c *managerConfig) stageDownloadedFile(ctx context.Context, pkg nativedeps.Package, f nativedeps.File, stageRoot, snapRoot *os.Root) error {
+	src := nativedeps.Source{URL: f.DownloadURL, SHA256: f.SHA256, Size: f.Size}
+	snapFile, _, _, found, err := c.resolveLocalOrCachedSnapshot(pkg, src, snapRoot, "file-"+randomHexSuffix())
+	if err != nil {
+		return err
+	}
+	if found {
+		defer snapFile.Close()
+		_, err = writeStagedFileInRoot(stageRoot, f, snapFile)
+		return err
+	}
+	if c.DisableNet {
+		return fmt.Errorf("offline mode: file %s for %s (%s) not found in local sources or cache", f.Path, pkg.Component, pkg.Target)
+	}
+	targetURL, err := c.resolvedURL(pkg, f.DownloadURL)
+	if err != nil {
+		return err
+	}
+	snapFile, _, err = c.downloadAndVerifySnapshot(ctx, pkg, src, targetURL, snapRoot, "file-dl-"+randomHexSuffix())
+	if err != nil {
+		return err
+	}
+	defer snapFile.Close()
+	_, err = writeStagedFileInRoot(stageRoot, f, snapFile)
+	return err
+}
+
+func (c *managerConfig) downloadPackage(ctx context.Context, pkg nativedeps.Package, outDir string) error {
+	ctx, cancel := c.withOperationTimeout(ctx)
+	defer cancel()
+
+	sources := []nativedeps.Source{pkg.Archive}
+	for _, f := range pkg.Files {
+		if f.DownloadURL != "" {
+			sources = append(sources, nativedeps.Source{URL: f.DownloadURL, SHA256: f.SHA256, Size: f.Size})
+		}
+	}
+
+	var (
+		snapDir     string
+		snapRoot    *os.Root
+		outBaseRoot *os.Root
+	)
+	defer func() {
+		if snapRoot != nil {
+			_ = snapRoot.Close()
+		}
+		if snapDir != "" {
+			_ = os.RemoveAll(snapDir)
+		}
+		if outBaseRoot != nil {
+			_ = outBaseRoot.Close()
+		}
+	}()
+
+	ensureSnapRoot := func() (*os.Root, error) {
+		if snapRoot != nil {
+			return snapRoot, nil
+		}
+		var err error
+		snapDir, err = os.MkdirTemp("", "ambi-deps-dlsnap-*")
+		if err != nil {
+			return nil, err
+		}
+		snapRoot, err = os.OpenRoot(snapDir)
+		if err != nil {
+			return nil, err
+		}
+		return snapRoot, nil
+	}
+
+	ensureOutDirRoot := func() (*os.Root, error) {
+		if outBaseRoot == nil {
+			if err := os.MkdirAll(outDir, 0o755); err != nil {
+				return nil, err
+			}
+			var openErr error
+			outBaseRoot, openErr = os.OpenRoot(outDir)
+			if openErr != nil {
+				return nil, openErr
+			}
+		}
+		return ensureNoSymlinkRoot(outBaseRoot, pkg.Component+"/"+pkg.Version)
+	}
+
+	for _, src := range sources {
+		name, err := sourceFileName(src.URL)
+		if err != nil {
+			return err
+		}
+		destPath := filepath.Join(outDir, pkg.Component, pkg.Version, name)
+
+		// Read-only check against existing outDir without creating it prematurely.
+		if verified, checkErr := checkExistingOutputFile(outDir, pkg.Component+"/"+pkg.Version, name, src); checkErr != nil {
+			return checkErr
+		} else if verified {
+			c.logf("ambi-dependencies: cached %s", destPath)
+			continue
+		}
+
+		if c.DryRun {
+			if _, found, err := c.findVerifiedLocalOrCachedPath(pkg, src); err != nil {
+				return err
+			} else if found {
+				c.logf("ambi-dependencies: [dry-run] would copy %s", destPath)
+				continue
+			}
+			if c.DisableNet {
+				c.logf("ambi-dependencies: [dry-run] offline mode: missing local source for %s (%s)", pkg.Component, nativedeps.RedactURL(src.URL))
+				continue
+			}
+			targetURL, err := c.resolvedURL(pkg, src.URL)
+			if err != nil {
+				return err
+			}
+			c.logf("ambi-dependencies: [dry-run] would download %s to %s", nativedeps.RedactURL(targetURL), destPath)
+			continue
+		}
+
+		sr, err := ensureSnapRoot()
+		if err != nil {
+			return err
+		}
+		// Try local -from or cache before resolving mirror URLs so offline paths
+		// never depend on mirror resolution.
+		snapFile, snapSize, _, found, err := c.resolveLocalOrCachedSnapshot(pkg, src, sr, "dl-"+randomHexSuffix())
+		if err != nil {
+			return err
+		}
+		if found {
+			destSubRoot, err := ensureOutDirRoot()
+			if err != nil {
+				_ = snapFile.Close()
+				return err
+			}
+			err = writeReaderToRootVerified(destSubRoot, name, snapFile, src.SHA256, snapSize, 0o644)
+			_ = destSubRoot.Close()
+			_ = snapFile.Close()
+			if err != nil {
+				return err
+			}
+			c.logf("ambi-dependencies: copied %s", destPath)
+			continue
+		}
+
+		if c.DisableNet {
+			return fmt.Errorf("offline mode: cannot download %s", nativedeps.RedactURL(src.URL))
+		}
+
+		targetURL, err := c.resolvedURL(pkg, src.URL)
+		if err != nil {
+			return err
+		}
+		redactedURL := nativedeps.RedactURL(targetURL)
+		c.logf("ambi-dependencies: downloading %s -> %s", redactedURL, destPath)
+
+		dlFile, dlSize, err := c.downloadToSnapshot(ctx, targetURL, src, sr, "net-"+randomHexSuffix())
+		if err != nil {
+			return err
+		}
+		destSubRoot, err := ensureOutDirRoot()
+		if err != nil {
+			_ = dlFile.Close()
+			return err
+		}
+		err = writeReaderToRootVerified(destSubRoot, name, dlFile, src.SHA256, dlSize, 0o644)
+		_ = destSubRoot.Close()
+		_ = dlFile.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkExistingOutputFile(outDir, relSubdir, fileName string, src nativedeps.Source) (bool, error) {
+	info, err := os.Stat(outDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("output directory %q is not a directory", outDir)
+	}
+	baseRoot, err := os.OpenRoot(outDir)
+	if err != nil {
+		return false, err
+	}
+	defer baseRoot.Close()
+	subRoot, found, err := openExistingNoSymlinkSubdir(baseRoot, relSubdir)
+	if err != nil || !found {
+		return false, err
+	}
+	defer subRoot.Close()
+
+	fi, err := subRoot.Lstat(fileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing symlink output file %q", path.Join(relSubdir, fileName))
+	}
+	if !fi.Mode().IsRegular() {
+		return false, nil
+	}
+	if src.Size > 0 && fi.Size() != src.Size {
+		return false, nil
+	}
+	f, err := subRoot.Open(fileName)
+	if err != nil {
+		return false, nil
+	}
+	defer f.Close()
+	if _, err := nativedeps.VerifyReader(f, src.SHA256, src.Size); err != nil {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (c *managerConfig) localOrCachedCandidates(pkg nativedeps.Package, src nativedeps.Source) ([]string, error) {
+	name, err := sourceFileName(src.URL)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []string
+	if c.FromPath != "" {
+		info, statErr := os.Stat(c.FromPath)
+		if statErr != nil {
+			return nil, fmt.Errorf("-from %q: %w", c.FromPath, statErr)
+		}
+		if !info.IsDir() {
+			candidates = append(candidates, c.FromPath)
+		} else {
+			candidates = append(candidates,
+				filepath.Join(c.FromPath, pkg.Component, pkg.Version, name),
+				filepath.Join(c.FromPath, name),
+			)
+		}
+	}
+	if c.CacheDir != "" {
+		candidates = append(candidates, filepath.Join(c.CacheDir, pkg.Component, pkg.Version, name))
+	}
+	return candidates, nil
+}
+
+func (c *managerConfig) findVerifiedLocalOrCachedPath(pkg nativedeps.Package, src nativedeps.Source) (string, bool, error) {
+	candidates, err := c.localOrCachedCandidates(pkg, src)
+	if err != nil {
+		return "", false, err
+	}
+	for _, candidate := range candidates {
+		if err := nativedeps.VerifyFileExact(candidate, src.SHA256, src.Size); err == nil {
+			return candidate, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func (c *managerConfig) resolveLocalOrCachedSnapshot(pkg nativedeps.Package, src nativedeps.Source, snapRoot *os.Root, snapBase string) (*os.File, int64, string, bool, error) {
+	candidates, err := c.localOrCachedCandidates(pkg, src)
+	if err != nil {
+		return nil, 0, "", false, err
+	}
+	for i, candidate := range candidates {
+		if f, n, snapErr := copyToVerifiedSnapshot(candidate, src, snapRoot, fmt.Sprintf("%s-%d", snapBase, i)); snapErr == nil {
+			return f, n, candidate, true, nil
+		}
+	}
+	return nil, 0, "", false, nil
+}
+
+func copyToVerifiedSnapshot(srcPath string, src nativedeps.Source, snapRoot *os.Root, snapName string) (*os.File, int64, error) {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer in.Close()
+
+	fi, err := in.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("%q is not a regular file", srcPath)
+	}
+	if src.Size > 0 && fi.Size() != src.Size {
+		return nil, 0, fmt.Errorf("%q size mismatch: expected %d, got %d", srcPath, src.Size, fi.Size())
+	}
+	if fi.Size() > maxArchiveDownloadBytes {
+		return nil, 0, fmt.Errorf("%w: %q size %d exceeds max %d", errArchiveLimit, srcPath, fi.Size(), maxArchiveDownloadBytes)
+	}
+
+	out, err := snapRoot.OpenFile(snapName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, 0, err
+	}
+	cleanup := func() {
+		_ = out.Close()
+		_ = snapRoot.Remove(snapName)
+	}
+
+	limit := int64(maxArchiveDownloadBytes)
+	if src.Size > 0 {
+		limit = min(src.Size, int64(maxArchiveDownloadBytes))
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(in, limit+1))
+	if err != nil {
+		cleanup()
+		return nil, 0, err
+	}
+	if n > limit {
+		cleanup()
+		return nil, 0, fmt.Errorf("%w: %q exceeded size limit %d", errArchiveLimit, srcPath, limit)
+	}
+	if src.Size > 0 && n != src.Size {
+		cleanup()
+		return nil, 0, fmt.Errorf("%q size mismatch: expected %d, got %d", srcPath, src.Size, n)
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(got, src.SHA256) {
+		cleanup()
+		return nil, 0, fmt.Errorf("SHA-256 mismatch at %q: expected %s, got %s", srcPath, src.SHA256, got)
+	}
+	if _, err := out.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, 0, err
+	}
+	return out, n, nil
+}
+
+func (c *managerConfig) downloadAndVerifySnapshot(ctx context.Context, pkg nativedeps.Package, src nativedeps.Source, targetURL string, snapRoot *os.Root, snapName string) (*os.File, int64, error) {
+	snapFile, size, err := c.downloadToSnapshot(ctx, targetURL, src, snapRoot, snapName)
+	if err != nil {
+		return nil, 0, err
+	}
+	if c.CacheDir != "" {
+		if name, nameErr := sourceFileName(src.URL); nameErr == nil {
+			if err := os.MkdirAll(c.CacheDir, 0o755); err == nil {
+				if cacheBase, openErr := os.OpenRoot(c.CacheDir); openErr == nil {
+					if cacheDirRoot, subErr := ensureNoSymlinkRoot(cacheBase, pkg.Component+"/"+pkg.Version); subErr == nil {
+						_ = writeReaderToRootVerified(cacheDirRoot, name, snapFile, src.SHA256, size, 0o644)
+						_ = cacheDirRoot.Close()
+					}
+					_ = cacheBase.Close()
+				}
+			}
+			// Always rewind snapFile and keep reading from the private verified handle;
+			// never reopen from the shared cache directory.
+			if _, seekErr := snapFile.Seek(0, io.SeekStart); seekErr != nil {
+				_ = snapFile.Close()
+				return nil, 0, seekErr
+			}
+		}
+	}
+	return snapFile, size, nil
+}
+
+func (c *managerConfig) downloadToTempAndVerify(ctx context.Context, targetURL, wantSHA256 string) (string, func(), error) {
+	ctx, cancel := c.withOperationTimeout(ctx)
+	defer cancel()
+
+	dir, err := os.MkdirTemp("", "ambi-deps-dl-*")
+	if err != nil {
+		return "", func() {}, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", func() {}, err
+	}
+	f, _, err := c.downloadToSnapshot(ctx, targetURL, nativedeps.Source{URL: targetURL, SHA256: wantSHA256}, root, "payload")
+	_ = root.Close()
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", func() {}, err
+	}
+	name := f.Name()
+	_ = f.Close()
+	return name, func() { _ = os.RemoveAll(dir) }, nil
+}
+
+func (c *managerConfig) downloadToSnapshot(ctx context.Context, targetURL string, src nativedeps.Source, snapRoot *os.Root, snapName string) (*os.File, int64, error) {
+	redactedURL := nativedeps.RedactURL(targetURL)
+	if src.Size > maxArchiveDownloadBytes {
+		return nil, 0, fmt.Errorf("%w: pinned size %d exceeds limit %d for %s",
+			errArchiveLimit, src.Size, maxArchiveDownloadBytes, redactedURL)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, 0, nativedeps.SanitizeError(err, targetURL)
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("download %s: %w", redactedURL, nativedeps.SanitizeError(err, targetURL))
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		drainBounded(resp.Body, maxErrorBodyDrainBytes)
+		return nil, 0, fmt.Errorf("download %s: HTTP %d", redactedURL, resp.StatusCode)
+	}
+	if resp.ContentLength > maxArchiveDownloadBytes {
+		return nil, 0, fmt.Errorf("%w: download %s Content-Length %d exceeds limit %d",
+			errArchiveLimit, redactedURL, resp.ContentLength, maxArchiveDownloadBytes)
+	}
+	if src.Size > 0 && resp.ContentLength >= 0 && resp.ContentLength != src.Size {
+		return nil, 0, fmt.Errorf("%w: download %s Content-Length %d != expected %d",
+			errArchiveLimit, redactedURL, resp.ContentLength, src.Size)
+	}
+
+	out, err := snapRoot.OpenFile(snapName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, 0, err
+	}
+	cleanup := func() {
+		_ = out.Close()
+		_ = snapRoot.Remove(snapName)
+	}
+
+	limit := int64(maxArchiveDownloadBytes)
+	if src.Size > 0 {
+		limit = min(src.Size, int64(maxArchiveDownloadBytes))
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		cleanup()
+		return nil, 0, fmt.Errorf("read %s: %w", redactedURL, nativedeps.SanitizeError(err, targetURL))
+	}
+	if n > limit {
+		cleanup()
+		return nil, 0, fmt.Errorf("%w: download %s exceeded byte limit %d", errArchiveLimit, redactedURL, limit)
+	}
+	if src.Size > 0 && n != src.Size {
+		cleanup()
+		return nil, 0, fmt.Errorf("%w: download %s size mismatch: expected %d, got %d", errArchiveLimit, redactedURL, src.Size, n)
+	}
+	gotSHA256 := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(gotSHA256, src.SHA256) {
+		cleanup()
+		return nil, 0, fmt.Errorf("SHA-256 mismatch for %s: expected %s, got %s", redactedURL, src.SHA256, gotSHA256)
+	}
+	if _, err := out.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, 0, err
+	}
+	return out, n, nil
+}
+
+func sourceFileName(rawURL string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", nativedeps.SanitizeError(err, rawURL)
+	}
+	name := path.Base(u.Path)
+	if name == "" || name == "." || name == ".." || name == "/" || strings.Contains(name, "\\") {
+		return "", fmt.Errorf("cannot determine safe file name from %q", nativedeps.RedactURL(rawURL))
+	}
+	return name, nil
+}
+
+func extractArchiveFromHandle(f *os.File, size int64, format nativedeps.ArchiveFormat, files []nativedeps.File, stageRoot *os.Root) error {
+	switch format {
+	case nativedeps.FormatZip:
+		zr, err := zip.NewReader(f, size)
+		if err != nil {
+			return err
+		}
+		return extractZipMembers(zr, files, stageRoot)
+	case nativedeps.FormatTarGz:
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		return extractTarGzMembers(f, files, stageRoot)
+	default:
+		return fmt.Errorf("unsupported archive format %q", format)
+	}
+}
+
+func extractZipMembers(zr *zip.Reader, files []nativedeps.File, stageRoot *os.Root) error {
+	if len(zr.File) > maxArchiveEntries {
+		return fmt.Errorf("%w: ZIP entry count %d exceeds limit %d", errArchiveLimit, len(zr.File), maxArchiveEntries)
+	}
+	want := make(map[string]nativedeps.File, len(files))
+	for _, f := range files {
+		want[f.ArchivePath] = f
+	}
+	found := make(map[string]bool, len(files))
+	var totalExtracted int64
+	for _, zf := range zr.File {
+		f, ok := want[zf.Name]
+		if !ok {
+			continue
+		}
+		if found[zf.Name] {
+			return fmt.Errorf("%w: duplicate archive member %q", errArchiveLimit, zf.Name)
+		}
+		if zf.Mode().IsDir() || zf.Mode()&os.ModeType != 0 {
+			return fmt.Errorf("%w: archive member %q is not a regular file", errArchiveLimit, zf.Name)
+		}
+		if f.Size > maxMemberExtractBytes {
+			return fmt.Errorf("%w: pinned member %q size %d exceeds limit %d", errArchiveLimit, f.Path, f.Size, maxMemberExtractBytes)
+		}
+		if f.Size > 0 && zf.UncompressedSize64 != uint64(f.Size) {
+			return fmt.Errorf("%w: archive member %q uncompressed size %d != expected %d",
+				errArchiveLimit, zf.Name, zf.UncompressedSize64, f.Size)
+		}
+		if zf.UncompressedSize64 > maxMemberExtractBytes {
+			return fmt.Errorf("%w: archive member %q uncompressed size %d exceeds limit %d",
+				errArchiveLimit, zf.Name, zf.UncompressedSize64, maxMemberExtractBytes)
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return err
+		}
+		written, err := writeStagedFileInRoot(stageRoot, f, rc)
+		closeErr := rc.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		totalExtracted += written
+		if totalExtracted > maxTotalExtractBytes {
+			return fmt.Errorf("%w: cumulative extracted size %d exceeds limit %d", errArchiveLimit, totalExtracted, maxTotalExtractBytes)
+		}
+		found[zf.Name] = true
+	}
+	for _, f := range files {
+		if !found[f.ArchivePath] {
+			return fmt.Errorf("archive missing expected member %q", f.ArchivePath)
+		}
+	}
+	return nil
+}
+
+func extractTarGzMembers(r io.Reader, files []nativedeps.File, stageRoot *os.Root) error {
+	want := make(map[string]nativedeps.File, len(files))
+	for _, f := range files {
+		want[f.ArchivePath] = f
+	}
+	gz, err := gzip.NewReader(io.LimitReader(r, maxArchiveDownloadBytes+1))
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+
+	tr := tar.NewReader(io.LimitReader(gz, maxTarGzStreamBytes+1))
+	found := make(map[string]bool, len(files))
+	var entryCount int
+	var totalExtracted int64
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		entryCount++
+		if entryCount > maxArchiveEntries {
+			return fmt.Errorf("%w: tar.gz entry count exceeds limit %d", errArchiveLimit, maxArchiveEntries)
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			continue
+		}
+		clean := strings.TrimPrefix(path.Clean(hdr.Name), "./")
+		f, ok := want[clean]
+		if !ok {
+			continue
+		}
+		if found[clean] {
+			return fmt.Errorf("%w: duplicate tar.gz member %q", errArchiveLimit, clean)
+		}
+		if hdr.Size < 0 || hdr.Size > maxMemberExtractBytes {
+			return fmt.Errorf("%w: tar.gz member %q size %d out of bounds [0, %d]", errArchiveLimit, clean, hdr.Size, maxMemberExtractBytes)
+		}
+		if f.Size > 0 && hdr.Size != f.Size {
+			return fmt.Errorf("%w: tar.gz member %q size %d != expected %d", errArchiveLimit, clean, hdr.Size, f.Size)
+		}
+		written, err := writeStagedFileInRoot(stageRoot, f, tr)
+		if err != nil {
+			return err
+		}
+		totalExtracted += written
+		if totalExtracted > maxTotalExtractBytes {
+			return fmt.Errorf("%w: cumulative extracted size %d exceeds limit %d", errArchiveLimit, totalExtracted, maxTotalExtractBytes)
+		}
+		found[clean] = true
+		if len(found) == len(want) {
+			break
+		}
+	}
+	for _, f := range files {
+		if !found[f.ArchivePath] {
+			return fmt.Errorf("archive missing expected member %q", f.ArchivePath)
+		}
+	}
+	return nil
+}
+
+func writeStagedFileInRoot(stageRoot *os.Root, f nativedeps.File, src io.Reader) (int64, error) {
+	rel, _, err := validateRelativeSubpath(filepath.ToSlash(f.Path))
+	if err != nil {
+		return 0, err
+	}
+	if f.Size > maxMemberExtractBytes {
+		return 0, fmt.Errorf("%w: pinned member %q size %d exceeds limit %d", errArchiveLimit, f.Path, f.Size, maxMemberExtractBytes)
+	}
+	parentRel := path.Dir(rel)
+	baseName := path.Base(rel)
+
+	dirRoot, err := ensureNoSymlinkRoot(stageRoot, parentRel)
+	if err != nil {
+		return 0, err
+	}
+	defer dirRoot.Close()
+
+	mode := os.FileMode(0o644)
+	if f.Executable {
+		mode = 0o755
+	}
+	limit := int64(maxMemberExtractBytes)
+	if f.Size > 0 {
+		limit = f.Size
+	}
+
+	tmpName := ".tmp-" + randomHexSuffix()
+	tmp, err := dirRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = dirRoot.Remove(tmpName)
+	}
+
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(src, limit+1))
+	if err != nil {
+		cleanup()
+		return 0, err
+	}
+	if n > limit {
+		cleanup()
+		return 0, fmt.Errorf("%w: %q exceeded size limit %d bytes", errArchiveLimit, f.Path, limit)
+	}
+	if f.Size > 0 && n != f.Size {
+		cleanup()
+		return 0, fmt.Errorf("%w: %q size mismatch: expected %d, got %d", errArchiveLimit, f.Path, f.Size, n)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = dirRoot.Remove(tmpName)
+		return 0, err
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(got, f.SHA256) {
+		_ = dirRoot.Remove(tmpName)
+		return 0, fmt.Errorf("%q SHA-256 mismatch: expected %s, got %s", f.Path, f.SHA256, got)
+	}
+	if err := dirRoot.Rename(tmpName, baseName); err != nil {
+		_ = dirRoot.Remove(tmpName)
+		return 0, err
+	}
+	return n, nil
+}
+
+func verifyFileListInRoot(root *os.Root, files []nativedeps.File) error {
+	pkg := nativedeps.Package{Component: "staged", Target: "extract", Files: files}
+	return nativedeps.VerifyRootDirectory(pkg, root)
+}
+
+func removeStagedFilesInRoot(root *os.Root, files []nativedeps.File) {
+	for _, f := range files {
+		if rel, _, err := validateRelativeSubpath(filepath.ToSlash(f.Path)); err == nil {
+			_ = root.Remove(rel)
+		}
+	}
+}
+
+var (
+	swapDirsFn         = swapDirsAtomic
+	renameWithinRootFn = func(r *os.Root, oldname, newname string) error { return r.Rename(oldname, newname) }
+)
+
+func publishPackageAtomically(compRoot *os.Root, targetDirName string, stageRoot *os.Root, pkg nativedeps.Package) error {
+	if _, parts, err := validateRelativeSubpath(targetDirName); err != nil || len(parts) != 1 {
+		return fmt.Errorf("invalid target component directory %q", targetDirName)
+	}
+	if existingFI, lerr := compRoot.Lstat(targetDirName); lerr == nil {
+		if existingFI.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink target directory %q", targetDirName)
+		}
+		if !existingFI.IsDir() {
+			return fmt.Errorf("target path %q exists and is not a directory", targetDirName)
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return lerr
+	}
+
+	// Stage the complete new package on the destination filesystem before swapping.
+	stagingName := ".staging-" + targetDirName + "-" + randomHexSuffix()
+	if err := compRoot.Mkdir(stagingName, 0o755); err != nil {
+		return err
+	}
+	keepStaging := false
+	defer func() {
+		if !keepStaging {
+			_ = compRoot.RemoveAll(stagingName)
+		}
+	}()
+
+	targetStageRoot, err := compRoot.OpenRoot(stagingName)
+	if err != nil {
+		return err
+	}
+	for _, f := range pkg.Files {
+		mode := os.FileMode(0o644)
+		if f.Executable {
+			mode = 0o755
+		}
+		if err := copyFileBetweenRoots(stageRoot, targetStageRoot, f, mode); err != nil {
+			_ = targetStageRoot.Close()
+			return err
+		}
+	}
+	if err := nativedeps.VerifyRootDirectory(pkg, targetStageRoot); err != nil {
+		_ = targetStageRoot.Close()
+		return fmt.Errorf("destination staging verification failed: %w", err)
+	}
+	if err := targetStageRoot.Close(); err != nil {
+		return err
+	}
+
+	// Atomically promote stagingName into targetDirName with zero empty-window
+	// downtime via RENAME_SWAP / RENAME_EXCHANGE where supported, falling back
+	// to verified backup-and-rollback promotion on platforms/FS without exchange.
+	_, lerr := compRoot.Lstat(targetDirName)
+	if errors.Is(lerr, os.ErrNotExist) {
+		if err := renameWithinRootFn(compRoot, stagingName, targetDirName); err != nil {
+			return err
+		}
+		keepStaging = true
+		return nil
+	}
+	if lerr != nil {
+		return lerr
+	}
+
+	if swapped, swapErr := swapDirsFn(compRoot, stagingName, targetDirName); swapErr == nil && swapped {
+		// stagingName now points to the previous directory; defer removes it.
+		return compRoot.RemoveAll(stagingName)
+	} else if !errors.Is(swapErr, errAtomicSwapUnsupported) {
+		return fmt.Errorf("atomic directory exchange %q: %w", targetDirName, swapErr)
+	}
+
+	// Two-step fallback under the component lock for Windows / non-exchange FS:
+	// if aborted between rename steps, recoverInterruptedPackageBackup restores the unique backup.
+	backupName := ".backup-" + targetDirName + "-" + randomHexSuffix()
+	if err := renameWithinRootFn(compRoot, targetDirName, backupName); err != nil {
+		return fmt.Errorf("cannot safely replace %q (existing directory preserved): %w", targetDirName, err)
+	}
+	if err := renameWithinRootFn(compRoot, stagingName, targetDirName); err != nil {
+		if rbErr := renameWithinRootFn(compRoot, backupName, targetDirName); rbErr != nil {
+			return fmt.Errorf("promote %q failed (%w); rollback of %q also failed (%v)", targetDirName, err, backupName, rbErr)
+		}
+		return fmt.Errorf("promote %q failed (existing directory restored): %w", targetDirName, err)
+	}
+	keepStaging = true
+	if rmErr := compRoot.RemoveAll(backupName); rmErr != nil {
+		return fmt.Errorf("cleanup backup %q after publish: %w", backupName, rmErr)
+	}
+	return nil
+}
+
+func (c *managerConfig) recoverInterruptedPackageBackup(wsRoot *os.Root, installSubdir string, pkg nativedeps.Package) error {
+	compRoot, found, err := openExistingNoSymlinkSubdir(wsRoot, path.Dir(installSubdir))
+	if err != nil || !found {
+		return err
+	}
+	defer compRoot.Close()
+	targetSeg := path.Base(installSubdir)
+	if _, lerr := compRoot.Lstat(targetSeg); !errors.Is(lerr, os.ErrNotExist) {
+		return lerr
+	}
+	dirF, err := compRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	entries, err := dirF.ReadDir(-1)
+	_ = dirF.Close()
+	if err != nil {
+		return err
+	}
+	var backup string
+	prefix := ".backup-" + targetSeg + "-"
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), prefix) && e.Type()&os.ModeSymlink == 0 && e.IsDir() {
+			if backup != "" {
+				return nil // multiple backups: leave ambiguous state untouched
+			}
+			backup = e.Name()
+		}
+	}
+	if backup == "" {
+		return nil
+	}
+	if err := renameWithinRootFn(compRoot, backup, targetSeg); err != nil {
+		return err
+	}
+	c.logf("ambi-dependencies: recovered interrupted %s (%s) from %s", pkg.Component, pkg.Target, backup)
+	return nil
+}
+
+func copyFileBetweenRoots(srcRoot, dstRoot *os.Root, f nativedeps.File, mode os.FileMode) error {
+	rel, _, err := validateRelativeSubpath(filepath.ToSlash(f.Path))
+	if err != nil {
+		return err
+	}
+	in, err := srcRoot.Open(rel)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	dstParentRel := path.Dir(rel)
+	dstBaseName := path.Base(rel)
+	dstDirRoot, err := ensureNoSymlinkRoot(dstRoot, dstParentRel)
+	if err != nil {
+		return err
+	}
+	defer dstDirRoot.Close()
+
+	return writeReaderToRootVerified(dstDirRoot, dstBaseName, in, f.SHA256, f.Size, mode)
+}
+
+func writeReaderToRootVerified(dirRoot *os.Root, fileName string, src io.Reader, wantSHA256 string, wantSize int64, mode os.FileMode) error {
+	if wantSize > maxArchiveDownloadBytes {
+		return fmt.Errorf("%w: file %q size %d exceeds limit %d", errArchiveLimit, fileName, wantSize, maxArchiveDownloadBytes)
+	}
+	tmpName := ".tmp-install-" + randomHexSuffix()
+	tmp, err := dirRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = dirRoot.Remove(tmpName)
+	}
+
+	limit := int64(maxArchiveDownloadBytes)
+	if wantSize > 0 {
+		limit = wantSize
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(src, limit+1))
+	if err != nil {
+		cleanup()
+		return err
+	}
+	if n > limit {
+		cleanup()
+		return fmt.Errorf("%w: %q exceeded size limit %d", errArchiveLimit, fileName, limit)
+	}
+	if wantSize > 0 && n != wantSize {
+		cleanup()
+		return fmt.Errorf("%q size mismatch: expected %d, got %d", fileName, wantSize, n)
+	}
+	if wantSHA256 != "" {
+		got := hex.EncodeToString(h.Sum(nil))
+		if !strings.EqualFold(got, wantSHA256) {
+			cleanup()
+			return fmt.Errorf("%q SHA-256 mismatch: expected %s, got %s", fileName, wantSHA256, got)
+		}
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	// Re-verify the written bytes in the destination file before atomic rename.
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return err
+	}
+	if wantSHA256 != "" {
+		if _, err := nativedeps.VerifyReader(tmp, wantSHA256, wantSize); err != nil {
+			cleanup()
+			return fmt.Errorf("destination verify %q: %w", fileName, err)
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		_ = dirRoot.Remove(tmpName)
+		return err
+	}
+	if existingFI, lerr := dirRoot.Lstat(fileName); lerr == nil && existingFI.Mode()&os.ModeSymlink != 0 {
+		_ = dirRoot.Remove(tmpName)
+		return fmt.Errorf("refusing to overwrite symlink %q", fileName)
+	}
+	if err := dirRoot.Rename(tmpName, fileName); err != nil {
+		_ = dirRoot.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+const componentLockPollInterval = 15 * time.Millisecond
+
+var (
+	componentLockMapMu sync.Mutex
+	componentLockChans = make(map[string]chan struct{})
+)
+
+func acquireInProcessLock(ctx context.Context, key string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	componentLockMapMu.Lock()
+	ch, ok := componentLockChans[key]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		componentLockChans[key] = ch
+	}
+	componentLockMapMu.Unlock()
+
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// acquireComponentLock serializes component installations both in-process and
+// across concurrent processes using a kernel file lock (Unix flock / Windows
+// LockFileEx) on a stable, non-unlinked lock file inside locksRoot.
+func acquireComponentLock(ctx context.Context, locksRoot *os.Root, key, lockFileName string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	releaseInProc, err := acquireInProcessLock(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("wait component lock %q: %w", lockFileName, err)
+	}
+
+	if fi, lerr := locksRoot.Lstat(lockFileName); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		releaseInProc()
+		return nil, fmt.Errorf("refusing symlink lock file %q", lockFileName)
+	}
+	f, err := locksRoot.OpenFile(lockFileName, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		releaseInProc()
+		return nil, fmt.Errorf("acquire component lock %q: %w", lockFileName, err)
+	}
+	lfi, lerr := locksRoot.Lstat(lockFileName)
+	sfi, serr := f.Stat()
+	if lerr != nil || serr != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() || !os.SameFile(lfi, sfi) {
+		_ = f.Close()
+		releaseInProc()
+		return nil, fmt.Errorf("refusing unsafe lock file %q", lockFileName)
+	}
+
+	for {
+		locked, lockErr := tryLockFileOS(f)
+		if lockErr != nil {
+			_ = f.Close()
+			releaseInProc()
+			return nil, fmt.Errorf("lock component %q: %w", lockFileName, lockErr)
+		}
+		if locked {
+			if err := ctx.Err(); err != nil {
+				_ = unlockFileOS(f)
+				_ = f.Close()
+				releaseInProc()
+				return nil, fmt.Errorf("wait component lock %q: %w", lockFileName, err)
+			}
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					// Keep the stable lock file in place so waiting processes never
+					// suffer flock/LockFileEx inode-unlink races; closing releases cleanly.
+					_ = unlockFileOS(f)
+					_ = f.Close()
+					releaseInProc()
+				})
+			}, nil
+		}
+		if err := ctx.Err(); err != nil {
+			_ = f.Close()
+			releaseInProc()
+			return nil, fmt.Errorf("wait component lock %q: %w", lockFileName, err)
+		}
+
+		timer := time.NewTimer(componentLockPollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = f.Close()
+			releaseInProc()
+			return nil, fmt.Errorf("wait component lock %q: %w", lockFileName, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}

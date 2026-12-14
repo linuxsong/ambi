@@ -1,0 +1,106 @@
+name: Bug report
+description: Report a bug, rendering issue, or crash in ambi
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **ambi**.
+        Please **do not** report security vulnerabilities here — use [GitHub Private Vulnerability Reporting](https://github.com/linuxsong/ambi/security/advisories/new) instead (see `SECURITY.md`).
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Provide minimal steps or a small code snippet (a headless `ui.NewHeadless` test or minimal `main.go` helps a lot).
+    validations:
+      required: true
+
+  - type: input
+    id: ambi_version
+    attributes:
+      label: "`go list -m github.com/linuxsong/ambi` output"
+      description: Run `go list -m github.com/linuxsong/ambi` in your module directory and paste the exact output.
+      placeholder: "github.com/linuxsong/ambi v0.1.0-alpha.1"
+    validations:
+      required: true
+
+  - type: input
+    id: go_version
+    attributes:
+      label: "`go version` output"
+      description: Run `go version` and paste the exact output.
+      placeholder: "go version go1.27.0 darwin/arm64"
+    validations:
+      required: true
+
+  - type: input
+    id: os_version
+    attributes:
+      label: Operating system and version
+      description: Include OS name, version/build, and architecture.
+      placeholder: "macOS 15.4 (arm64) / Windows 11 24H2 (amd64) / Ubuntu 24.04.5 (amd64)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: linux_display_server
+    attributes:
+      label: Linux display server (X11 / Wayland)
+      description: Select the active display server on Linux, or "Not applicable" on macOS/Windows.
+      options:
+        - Not applicable (macOS / Windows)
+        - X11
+        - Wayland (native, AMBI_WINDOW_BACKEND=wayland)
+        - Wayland session via XWayland (default auto)
+        - Headless / CI (Xvfb / Weston)
+    validations:
+      required: true
+
+  - type: input
+    id: gpu_driver
+    attributes:
+      label: GPU and driver
+      description: Include GPU model and driver version (e.g. `vulkaninfo --summary` on Linux or dxdiag on Windows).
+      placeholder: "Apple M5 Pro (Metal) / Mesa RADV 25.x / NVIDIA 566.xx / Mesa llvmpipe / Microsoft WARP"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: software_adapter
+    attributes:
+      label: Are you using a software GPU adapter?
+      description: Indicate whether rendering runs on a CPU/software adapter such as lavapipe or WARP.
+      options:
+        - No (hardware GPU)
+        - Yes (lavapipe)
+        - Yes (WARP)
+        - Yes (other software adapter)
+        - Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: stderr_output
+    attributes:
+      label: stderr output
+      description: Paste the full stderr output from the application (write `None` if there was no output; redact any secrets or tokens).
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional_context
+    attributes:
+      label: Additional context
+      description: Optional details such as VM/remote desktop environment, display scaling factor, multi-monitor setup, or screenshots.
+    validations:
+      required: false

@@ -1,0 +1,156 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package x11
+
+import (
+	"image"
+	"log"
+	"os"
+	"sync"
+
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/accesskit"
+	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
+)
+
+type windowAccessibility struct {
+	adapter         *accesskit.UnixAdapter
+	root            *platform.AXNode // Last semantic root staged while publishing.
+	boundsDirty     bool
+	boundsScheduled bool
+}
+
+var (
+	_                    platform.Announcer = (*window)(nil)
+	accessKitUnavailable sync.Once
+)
+
+func (w *window) initAccessibility() {
+	if os.Getenv("AMBI_ACCESSKIT") == "0" || accesskit.DisabledByBundle() {
+		return
+	}
+	library, err := accesskit.Load()
+	if err != nil {
+		accessKitUnavailable.Do(func() { log.Printf("x11: AccessKit unavailable: %v", err) })
+		return
+	}
+	w.accessibility = &windowAccessibility{
+		adapter: library.NewUnixAdapter(w.h, float64(w.p.scale), w.p.Post, w.accessibilityPublicationChanged, linuxdesktop.ObserveATSPIListeners),
+	}
+}
+
+// PublishesAccessibility implements platform.Window.
+func (w *window) PublishesAccessibility() bool {
+	return w.publishAccessibility
+}
+
+// SetAccessibility stages the committed tree for the end of the frame.
+func (w *window) SetAccessibility(root *platform.AXNode) {
+	if !w.publishAccessibility {
+		return
+	}
+	state := w.accessibility
+	state.root = root
+	if root != nil && root.Label != w.title {
+		// Keep the shared semantic tree immutable. The title belongs to the X11 window.
+		titled := *root
+		titled.Label = w.title
+		root = &titled
+	}
+	state.adapter.SetRoot(root)
+}
+
+// Announce implements platform.Announcer via UnixAdapter's internal live-region
+// status slot when AT-SPI publication is active.
+func (w *window) Announce(message string, assertive bool) platform.AnnounceResult {
+	if message == "" || w.closed || w.hidden {
+		return platform.AnnounceNoListener
+	}
+	state := w.accessibility
+	if state == nil || state.adapter == nil {
+		return platform.AnnounceUnsupported
+	}
+	if !w.PublishesAccessibility() || !state.adapter.Publishes() {
+		return platform.AnnounceNoListener
+	}
+	state.adapter.Announce(message, assertive)
+	return platform.AnnounceDelivered
+}
+
+func (w *window) clearAccessibilityAnnouncements() {
+	if w.accessibility != nil {
+		w.accessibility.adapter.ClearAnnouncements()
+	}
+}
+
+func (w *window) accessibilityPublicationChanged() {
+	w.publishAccessibility = w.accessibility.adapter.Publishes()
+	if w.publishAccessibility {
+		w.accessibility.boundsDirty = true
+		w.syncAccessibilityFocus()
+	} else {
+		w.accessibility.root = nil
+	}
+	if h, ok := w.h.(interface{ AccessibilityPublicationChanged() }); ok {
+		h.AccessibilityPublicationChanged()
+	} else {
+		w.RequestFrame()
+	}
+}
+
+func (w *window) syncAccessibilityFocus() {
+	if w.accessibility != nil {
+		w.accessibility.adapter.SetFocused(w.focused && w.isMapped() && !w.hidden)
+	}
+}
+
+func (w *window) accessibilityGeometryChanged() {
+	state := w.accessibility
+	if state == nil {
+		return
+	}
+	state.boundsDirty = true
+	if state.boundsScheduled || !w.publishAccessibility {
+		return
+	}
+	state.boundsScheduled = true
+	w.p.Post(func() {
+		if w.accessibility == state {
+			state.boundsScheduled = false
+			w.syncAccessibilityBounds()
+		}
+	})
+}
+
+func (w *window) syncAccessibilityBounds() {
+	state := w.accessibility
+	if !w.publishAccessibility || !state.boundsDirty {
+		return
+	}
+	outer, inner, ok := w.accessibilityBounds()
+	if ok {
+		state.boundsDirty = false
+		state.adapter.SetWindowBounds(outer, inner)
+	}
+}
+
+func (w *window) accessibilityBounds() (outer, inner image.Rectangle, ok bool) {
+	p := w.p
+	var x, y int32
+	var child uint64
+	if p.x.translateCoordinates(p.dpy, w.id, p.root, 0, 0, &x, &y, &child) == 0 {
+		return image.Rectangle{}, image.Rectangle{}, false
+	}
+	inner = image.Rect(int(x), int(y), int(x)+int(w.currentSize.w), int(y)+int(w.currentSize.h))
+	outer = inner
+	if p.atoms.netFrameExtents == 0 {
+		p.atoms.netFrameExtents = p.x.internAtom(p.dpy, "_NET_FRAME_EXTENTS", 0)
+	}
+	if extents := p.property32(w.id, p.atoms.netFrameExtents, xaCardinal); len(extents) == 4 {
+		outer.Min.X -= int(uint32(extents[0]))
+		outer.Max.X += int(uint32(extents[1]))
+		outer.Min.Y -= int(uint32(extents[2]))
+		outer.Max.Y += int(uint32(extents[3]))
+	}
+	return outer, inner, true
+}

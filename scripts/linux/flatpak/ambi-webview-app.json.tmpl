@@ -1,0 +1,42 @@
+{
+  "app-id": "com.example.AmbiWebViewApp",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "24.08",
+  "sdk": "org.freedesktop.Sdk",
+  "command": "ambi-app",
+  "finish-args": [
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--share=ipc",
+    "--share=network",
+    "--device=dri",
+    "--talk-name=org.a11y.Bus",
+    "--talk-name=org.freedesktop.portal.Desktop",
+    "--talk-name=org.freedesktop.Notifications",
+    "--talk-name=org.kde.StatusNotifierWatcher",
+    "--env=AMBI_WGPU_LIB=/app/lib/libwgpu_native.so",
+    "--env=AMBI_ACCESSKIT_LIB=/app/lib/libaccesskit.so",
+    "--env=AMBI_WPE_LIB=/app/lib/libWPEWebKit-2.0.so.1"
+  ],
+  "modules": [
+    "wpewebkit-2.54.json",
+    {
+      "name": "ambi-app",
+      "buildsystem": "simple",
+      "build-commands": [
+        "install -Dm755 ambi-app /app/bin/ambi-app",
+        "install -Dm644 libwgpu_native.so /app/lib/libwgpu_native.so",
+        "install -Dm644 libaccesskit.so /app/lib/libaccesskit.so",
+        "install -Dm644 LICENSE /app/share/doc/ambi-app/LICENSE",
+        "install -Dm644 THIRD-PARTY-NOTICES.txt /app/share/doc/ambi-app/THIRD-PARTY-NOTICES.txt"
+      ],
+      "sources": [
+        { "type": "file", "path": "dist/ambi-app" },
+        { "type": "file", "path": "third_party/wgpu/linux-amd64/libwgpu_native.so" },
+        { "type": "file", "path": "third_party/accesskit/linux-amd64/libaccesskit.so" },
+        { "type": "file", "path": "LICENSE" },
+        { "type": "file", "path": "THIRD_PARTY_NOTICES.md", "dest-filename": "THIRD-PARTY-NOTICES.txt" }
+      ]
+    }
+  ]
+}

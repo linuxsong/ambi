@@ -1,0 +1,448 @@
+package text
+
+import (
+	"image"
+	"math"
+	"sync/atomic"
+
+	"github.com/go-text/typesetting/font"
+	ot "github.com/go-text/typesetting/font/opentype"
+	"golang.org/x/image/vector"
+
+	"github.com/linuxsong/ambi/internal/paint"
+	"github.com/linuxsong/ambi/internal/scene"
+)
+
+// maxMask bounds the mask size of one glyph.
+const maxMask = 4096
+
+var (
+	_ scene.GlyphRasterizer = (*FontSystem)(nil)
+	_ scene.GlyphRasterizer = (*GlyphRasterizer)(nil)
+)
+
+// obliqueSkew is the horizontal slant of synthetic obliques: x moves right
+// by this fraction of the height above the baseline (about 12 degrees, as
+// FreeType's FT_GlyphSlot_Oblique).
+const obliqueSkew = 0.2126
+
+const (
+	rasterPageShift = 6
+	rasterPageSize  = 1 << rasterPageShift
+)
+
+// rasterFaceSpec is the immutable descriptor published once when FontSystem.load
+// succeeds so lock-free GlyphRasterizer instances can rasterize without touching
+// FontSystem.mu or font files.
+type rasterFaceSpec struct {
+	ft            *font.Font
+	ct            *ctFace
+	colr          *colrTable
+	upem          float64
+	wght          float32
+	opsz          float32
+	variable      bool
+	oblique       bool
+	syntheticBold bool
+	color         ColorFormat
+}
+
+func (s *rasterFaceSpec) newFace() *font.Face {
+	face := font.NewFace(s.ft)
+	if s.variable {
+		vars := make([]font.Variation, 0, 2)
+		if s.wght > 0 {
+			vars = append(vars, font.Variation{Tag: tagWght, Value: s.wght})
+		}
+		vars = append(vars, font.Variation{Tag: tagOpsz, Value: s.opsz})
+		face.SetVariations(vars)
+	}
+	return face
+}
+
+type rasterSpecPage struct {
+	specs [rasterPageSize]atomic.Pointer[rasterFaceSpec]
+}
+
+// rasterSpecTable is an append-only, lock-free table indexed by Face ID - 1.
+// Writes occur only under FontSystem.mu; lock-free readers read pages atomically.
+type rasterSpecTable struct {
+	pages atomic.Pointer[[]*rasterSpecPage]
+}
+
+func (t *rasterSpecTable) publish(id uint32, spec *rasterFaceSpec) {
+	if id == 0 || spec == nil || uint64(id) > uint64(math.MaxInt) {
+		return
+	}
+	idx := uint64(id - 1)
+	pageIdx := idx >> rasterPageShift
+	slot := idx & (rasterPageSize - 1)
+	if pageIdx >= uint64(math.MaxInt-1) {
+		return
+	}
+
+	psPtr := t.pages.Load()
+	if psPtr == nil || pageIdx >= uint64(len(*psPtr)) {
+		var old []*rasterSpecPage
+		if psPtr != nil {
+			old = *psPtr
+		}
+		next := make([]*rasterSpecPage, int(pageIdx)+1)
+		copy(next, old)
+		for i := len(old); i < len(next); i++ {
+			next[i] = new(rasterSpecPage)
+		}
+		t.pages.Store(&next)
+		psPtr = &next
+	}
+	(*psPtr)[pageIdx].specs[slot].Store(spec)
+}
+
+func (t *rasterSpecTable) get(id uint32) *rasterFaceSpec {
+	if id == 0 {
+		return nil
+	}
+	psPtr := t.pages.Load()
+	if psPtr == nil {
+		return nil
+	}
+	idx := uint64(id - 1)
+	pageIdx := idx >> rasterPageShift
+	if pageIdx >= uint64(len(*psPtr)) {
+		return nil
+	}
+	return (*psPtr)[pageIdx].specs[idx&(rasterPageSize-1)].Load()
+}
+
+type rasterFaceState struct {
+	face *font.Face
+	ink  inkCache
+}
+
+// GlyphRasterizer renders 8-bit glyph coverage masks without acquiring
+// FontSystem.mu or opening font files. It is meant to be owned by a single
+// goroutine (such as a dedicated render thread) and keeps private per-face
+// font.Face and ink-extents caches backed by FontSystem's immutable face
+// descriptors.
+type GlyphRasterizer struct {
+	specs  *rasterSpecTable
+	states []rasterFaceState // indexed by Face ID - 1
+}
+
+// NewGlyphRasterizer returns an independent, lock-free GlyphRasterizer backed
+// by fs's published read-only face descriptors.
+func (fs *FontSystem) NewGlyphRasterizer() *GlyphRasterizer {
+	return &GlyphRasterizer{specs: &fs.rasterSpecs}
+}
+
+// RasterizeGlyph implements scene.GlyphRasterizer without locking FontSystem.mu.
+// Unknown or not-yet-loaded face IDs return ok=false rather than loading files.
+func (r *GlyphRasterizer) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool) {
+	if mask, offsetX, offsetY, ok, handled := rasterizeBuiltinIcon(key); handled {
+		return mask, offsetX, offsetY, ok
+	}
+	if r == nil || r.specs == nil {
+		return nil, 0, 0, false
+	}
+	spec := r.specs.get(key.Face)
+	if spec == nil {
+		return nil, 0, 0, false
+	}
+	idx := int(key.Face - 1)
+	if idx >= len(r.states) {
+		r.states = append(r.states, make([]rasterFaceState, idx+1-len(r.states))...)
+	}
+	st := &r.states[idx]
+	if spec.ct == nil && st.face == nil {
+		st.face = spec.newFace()
+	}
+	return rasterizeSpec(spec, st.face, &st.ink, key)
+}
+
+// box is the integer pixel rectangle of a glyph mask relative to the pen
+// position on the baseline (y down).
+type box struct{ x0, y0, x1, y1 int }
+
+func glyphBoxFromExtents(ext font.GlyphExtents, upem float64, oblique, bold bool, size, shift float64) (box, bool) {
+	if ext.Width == 0 || ext.Height == 0 || size <= 0 || upem <= 0 {
+		return box{}, false
+	}
+	s := size / upem
+	xa, xb := float64(ext.XBearing)*s+shift, float64(ext.XBearing+ext.Width)*s+shift
+	ya, yb := -float64(ext.YBearing)*s, -float64(ext.YBearing+ext.Height)*s
+	lo, hi := min(xa, xb), max(xa, xb)
+	if oblique {
+		// The slant moves x by obliqueSkew * height above the baseline
+		// (-y here): the extremes come from the bottom and top edges.
+		lo -= obliqueSkew * max(ya, yb)
+		hi -= obliqueSkew * min(ya, yb)
+	}
+	yLo, yHi := min(ya, yb), max(ya, yb)
+	if bold {
+		// Synthetic bold expands glyphs equally around the outline by size/24.
+		pad := size / 24
+		lo -= pad
+		hi += pad
+		yLo -= pad
+		yHi += pad
+	}
+	b := box{
+		x0: int(math.Floor(lo)), x1: int(math.Ceil(hi)),
+		y0: int(math.Floor(yLo)), y1: int(math.Ceil(yHi)),
+	}
+	return b, b.x1 > b.x0 && b.y1 > b.y0
+}
+
+// glyphBox computes the mask rectangle shared by measurement (ink extents)
+// and rasterization, with the outline moved right by shift pixels (the
+// subpixel phase; measurement uses 0). ok is false for glyphs without ink.
+func glyphBox(r *faceRec, gid font.GID, size, shift float64) (box, bool) {
+	ext, ok := r.extents(gid)
+	if !ok {
+		return box{}, false
+	}
+	return glyphBoxFromExtents(ext, r.upem, r.oblique, r.syntheticBold, size, shift)
+}
+
+// glyphInkBox measures a color glyph by its layers. A base glyph can have
+// no outline at all, or a monochrome outline with different extents.
+func glyphInkBox(r *faceRec, gid font.GID, size float64) (box, bool) {
+	if r.colr != nil {
+		if layers := r.colr.glyphLayers(uint32(gid)); len(layers) != 0 {
+			var ink box
+			found := false
+			for _, layer := range layers {
+				if b, ok := glyphBox(r, font.GID(layer.Glyph), size, 0); ok {
+					if found {
+						ink = box{min(ink.x0, b.x0), min(ink.y0, b.y0), max(ink.x1, b.x1), max(ink.y1, b.y1)}
+					} else {
+						ink, found = b, true
+					}
+				}
+			}
+			return ink, found
+		}
+	}
+	return glyphBox(r, gid, size, 0)
+}
+
+// extents returns the ink extents of an upright glyph in font units: from
+// CoreText for CoreText faces, else from the outline. go-text caches the
+// outline extents; CoreText measures on every call (about 0.3 µs, once per
+// shaped glyph), so its results are cached here.
+func (r *faceRec) extents(gid font.GID) (font.GlyphExtents, bool) {
+	if r.ct == nil {
+		return r.face.GlyphExtents(gid)
+	}
+	if e := r.ink.get(gid); e != nil {
+		return e.ext, e.ok
+	}
+	ext, ok := r.ct.extents(gid)
+	r.ink.set(gid, ext, ok)
+	return ext, ok
+}
+
+// inkCache holds glyph extents in pages of 256 glyphs, allocated as glyphs
+// are first measured: a face is used for few glyphs, and CJK faces have
+// tens of thousands.
+type inkCache struct{ pages []*[256]inkEntry }
+
+type inkEntry struct {
+	ext        font.GlyphExtents
+	ok, cached bool
+}
+
+// get returns the cached entry of gid, or nil.
+func (c *inkCache) get(gid font.GID) *inkEntry {
+	if p := gid >> 8; p < font.GID(len(c.pages)) && c.pages[p] != nil {
+		if e := &c.pages[p][gid&0xff]; e.cached {
+			return e
+		}
+	}
+	return nil
+}
+
+// set caches the extents of gid. Glyph IDs are 16 bits; larger ones are
+// not cached.
+func (c *inkCache) set(gid font.GID, ext font.GlyphExtents, ok bool) {
+	if gid > 0xffff {
+		return
+	}
+	p := int(gid >> 8)
+	if p >= len(c.pages) {
+		c.pages = append(c.pages, make([]*[256]inkEntry, p+1-len(c.pages))...)
+	}
+	if c.pages[p] == nil {
+		c.pages[p] = new([256]inkEntry)
+	}
+	c.pages[p][gid&0xff] = inkEntry{ext, ok, true}
+}
+
+func rasterizeBuiltinIcon(key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok, handled bool) {
+	switch key.Face {
+	case IconFace:
+		m, ox, oy, ok := rasterizeIcon(key)
+		return m, ox, oy, ok, true
+	case CaptionIconFace:
+		m, ox, oy, ok := rasterizeCaptionIcon(key)
+		return m, ox, oy, ok, true
+	case gnomeCaptionIconFace:
+		m, ox, oy, ok := rasterizeGNOMECaptionIcon(key)
+		return m, ox, oy, ok, true
+	default:
+		return nil, 0, 0, false, false
+	}
+}
+
+// RasterizeGlyph renders an 8-bit coverage mask for key. The mask origin
+// (offsetX, offsetY) is relative to the glyph's pen position on the
+// baseline, with the pen key.SubX/scene.SubpixelPhases px right of a whole
+// pixel: the outline is shifted by that phase before rasterization, so the
+// coverage moves by a quarter pixel per phase while the offsets stay whole
+// pixels. Phase 0 is the unshifted glyph. ok is false for glyphs without an
+// outline or ink (spaces); color bitmaps are rendered separately.
+func (fs *FontSystem) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool) {
+	if mask, offsetX, offsetY, ok, handled := rasterizeBuiltinIcon(key); handled {
+		return mask, offsetX, offsetY, ok
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if key.Face == 0 || uint64(key.Face) > uint64(len(fs.faces)) {
+		return nil, 0, 0, false
+	}
+	r := fs.faces[key.Face-1]
+	if r == nil {
+		// Face was evicted from the 32-slot LRU after its spec was published;
+		// rasterize directly from the immutable spec so in-flight frames never miss.
+		if spec := fs.rasterSpecs.get(key.Face); spec != nil {
+			face := spec.newFace()
+			var ink inkCache
+			return rasterizeSpec(spec, face, &ink, key)
+		}
+		return nil, 0, 0, false
+	}
+	face := fs.load(r)
+	if face == nil || r.spec == nil {
+		return nil, 0, 0, false
+	}
+	return rasterizeSpec(r.spec, face, &r.ink, key)
+}
+
+func rasterizeSpec(spec *rasterFaceSpec, face *font.Face, ink *inkCache, key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool) {
+	size := float64(Style{Size: key.Size}.normalize().Size)
+	gid := font.GID(key.Glyph)
+	sub := float32(key.SubX%scene.SubpixelPhases) / scene.SubpixelPhases
+
+	var ext font.GlyphExtents
+	if spec.ct == nil {
+		ext, ok = face.GlyphExtents(gid)
+	} else if e := ink.get(gid); e != nil {
+		ext, ok = e.ext, e.ok
+	} else {
+		ext, ok = spec.ct.extents(gid)
+		ink.set(gid, ext, ok)
+	}
+	if !ok {
+		return nil, 0, 0, false
+	}
+	b, ok := glyphBoxFromExtents(ext, spec.upem, spec.oblique, spec.syntheticBold, size, float64(sub))
+	w, h := b.x1-b.x0, b.y1-b.y0
+	if !ok || w > maxMask || h > maxMask {
+		return nil, 0, 0, false
+	}
+	if spec.ct != nil {
+		// CoreText draws upward from the mask's bottom edge, b.y1 below
+		// the baseline.
+		mask = spec.ct.rasterize(gid, size/spec.upem, float64(sub)-float64(b.x0), float64(b.y1), w, h, spec.syntheticBold)
+		return mask, b.x0, b.y0, mask != nil
+	}
+	// GlyphData prefers bitmaps and SVG even when a usable outline exists.
+	outline, ok := face.GlyphDataOutline(gid)
+	if !ok || len(outline.Segments) == 0 {
+		return nil, 0, 0, false
+	}
+	s := float32(size / spec.upem)
+	// sub and b.x0 are exact in float32, so ox is exactly -b.x0 at phase 0
+	// and that phase renders bit-identically to an unshifted glyph.
+	ox, dy := sub-float32(b.x0), float32(b.y0)
+	var skew float32
+	if spec.oblique {
+		skew = obliqueSkew
+	}
+	pt := func(p ot.SegmentPoint) (float32, float32) { return (p.X+skew*p.Y)*s + ox, -p.Y*s - dy }
+	z := vector.NewRasterizer(w, h)
+	open := false
+	for _, seg := range outline.Segments {
+		switch seg.Op {
+		case ot.SegmentOpMoveTo:
+			if open {
+				z.ClosePath()
+			}
+			z.MoveTo(pt(seg.Args[0]))
+			open = true
+		case ot.SegmentOpLineTo:
+			z.LineTo(pt(seg.Args[0]))
+		case ot.SegmentOpQuadTo:
+			x1, y1 := pt(seg.Args[0])
+			x2, y2 := pt(seg.Args[1])
+			z.QuadTo(x1, y1, x2, y2)
+		case ot.SegmentOpCubeTo:
+			x1, y1 := pt(seg.Args[0])
+			x2, y2 := pt(seg.Args[1])
+			x3, y3 := pt(seg.Args[2])
+			z.CubeTo(x1, y1, x2, y2, x3, y3)
+		}
+	}
+	if open {
+		z.ClosePath()
+	}
+	mask = image.NewAlpha(image.Rect(0, 0, w, h))
+	z.Draw(mask, mask.Bounds(), image.Opaque, image.Point{})
+	if spec.syntheticBold {
+		blendSyntheticBoldStroke(mask, outline.Segments, pt, size)
+	}
+	return mask, b.x0, b.y0, true
+}
+
+// blendSyntheticBoldStroke strokes the glyph outline with rounded joins and
+// unions it over the already-filled coverage mask using SrcOver (all stroke
+// convex primitives wind positively under nonzero fill, preventing self-
+// intersection winding cutouts at sharp corners like A/W/M).
+func blendSyntheticBoldStroke(mask *image.Alpha, segs []ot.Segment, pt func(ot.SegmentPoint) (float32, float32), size float64) {
+	var p paint.Path
+	open := false
+	for _, seg := range segs {
+		switch seg.Op {
+		case ot.SegmentOpMoveTo:
+			if open {
+				p.Close()
+			}
+			p.MoveTo(pt(seg.Args[0]))
+			open = true
+		case ot.SegmentOpLineTo:
+			p.LineTo(pt(seg.Args[0]))
+		case ot.SegmentOpQuadTo:
+			x1, y1 := pt(seg.Args[0])
+			x2, y2 := pt(seg.Args[1])
+			p.QuadTo(x1, y1, x2, y2)
+		case ot.SegmentOpCubeTo:
+			x1, y1 := pt(seg.Args[0])
+			x2, y2 := pt(seg.Args[1])
+			x3, y3 := pt(seg.Args[2])
+			p.CubicTo(x1, y1, x2, y2, x3, y3)
+		}
+	}
+	if open {
+		p.Close()
+	}
+	cs, ok := paint.Flatten(&p, paint.Transform{Scale: 1}, 0.15)
+	if !ok || len(cs) == 0 {
+		return
+	}
+	st := paint.Stroke(cs, paint.StrokeStyle{
+		Width: size / 24,
+		Cap:   paint.CapRound,
+		Join:  paint.JoinRound,
+	}, 0.15)
+	paint.BlendCoverage(mask, st, mask.Bounds(), 1)
+}

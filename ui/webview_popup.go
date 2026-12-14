@@ -1,0 +1,492 @@
+package ui
+
+import (
+	"strconv"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+// Composited WebView page popups (<select> option menus and context menus,
+// ADR-090 stage 3). Popups are mounted as Anchored layers so they can extend
+// beyond the WebView bounds, flip against window edges, and participate in
+// floating popup elevation (ADR-087).
+
+type webOptionPopup struct {
+	reqID        uint64
+	menu         *platform.WebViewOptionMenu
+	active       int
+	focusPending bool
+	answered     bool
+}
+
+type webContextPopup struct {
+	reqID        uint64
+	menu         *platform.WebViewContextMenu
+	ms           *menuState
+	focusPending bool
+	answered     bool
+}
+
+func (w *windowRuntime) webPopupAllowed(st *hostState) bool {
+	if st == nil || w.isModalBlocked() || w.hidden || st.declDisabled || st.stopped ||
+		st.lastSpec.Disabled || !w.webDialogVisible(st) {
+		return false
+	}
+	if f := w.presented; f != nil {
+		if n := f.byID.get(st.id); n != nil && f.blocked(n) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasWebContextLeaf(items []platform.WebViewContextMenuItem) bool {
+	for _, it := range items {
+		if it.Separator {
+			continue
+		}
+		if len(it.Submenu) > 0 {
+			if hasWebContextLeaf(it.Submenu) {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (w *windowRuntime) webOptionMenuEvent(st *hostState, ev platform.WebViewEvent) {
+	if !w.webPopupAllowed(st) || ev.OptionMenu == nil || len(ev.OptionMenu.Items) == 0 {
+		if st != nil {
+			w.sendHostCommand(st.id, platform.WebViewCommand{
+				Kind:  platform.WebViewCmdOptionSelect,
+				ReqID: ev.ReqID,
+				OK:    false,
+				Index: -1,
+			})
+		}
+		return
+	}
+	w.cancelAllWebPopups()
+	active := -1
+	for i, it := range ev.OptionMenu.Items {
+		if !it.Group && !it.Disabled && it.Selected {
+			active = i
+			break
+		}
+	}
+	if active < 0 {
+		active = webOptionStep(ev.OptionMenu.Items, -1, 1)
+	}
+	st.optMenu = &webOptionPopup{
+		reqID:        ev.ReqID,
+		menu:         ev.OptionMenu,
+		active:       active,
+		focusPending: true,
+	}
+	w.markDirty()
+}
+
+func (w *windowRuntime) webContextMenuEvent(st *hostState, ev platform.WebViewEvent) {
+	if !w.webPopupAllowed(st) || ev.ContextMenu == nil || !hasWebContextLeaf(ev.ContextMenu.Items) {
+		if st != nil {
+			w.sendHostCommand(st.id, platform.WebViewCommand{
+				Kind:  platform.WebViewCmdContextAction,
+				ReqID: ev.ReqID,
+				OK:    false,
+			})
+		}
+		return
+	}
+	w.cancelAllWebPopups()
+	st.ctxMenu = &webContextPopup{
+		reqID: ev.ReqID,
+		menu:  ev.ContextMenu,
+		ms: &menuState{
+			open:      true,
+			active:    -1,
+			sub:       -1,
+			subActive: -1,
+			returnTo:  st.id,
+		},
+		focusPending: true,
+	}
+	w.markDirty()
+}
+
+func (w *windowRuntime) answerWebOptionPopup(st *hostState, op *webOptionPopup, ok bool, index int, restoreFocus bool) {
+	w.answerWebOptionPopupWith(st, op, ok, index, restoreFocus, nil)
+}
+
+func (w *windowRuntime) answerWebOptionPopupWith(st *hostState, op *webOptionPopup, ok bool, index int, restoreFocus bool, replySink *[]pendingHostReply) {
+	if st == nil || op == nil || op.answered {
+		return
+	}
+	op.answered = true
+	if st.optMenu == op {
+		st.optMenu = nil
+	}
+	if !w.closed && w.hosts[st.id] == st {
+		cmd := platform.WebViewCommand{
+			Kind:  platform.WebViewCmdOptionSelect,
+			ReqID: op.reqID,
+			OK:    ok,
+			Index: index,
+		}
+		if replySink != nil {
+			*replySink = append(*replySink, pendingHostReply{st: st, cmd: cmd})
+		} else {
+			w.sendHostCommand(st.id, cmd)
+		}
+	}
+	if !w.closed && restoreFocus && onOrIn(w.focus, joinID(st.id, "options")) {
+		w.setFocus(st.id, false)
+	}
+	if !w.closed {
+		w.markDirty()
+	}
+}
+
+func (w *windowRuntime) answerWebContextPopup(st *hostState, cp *webContextPopup, ok bool, action uint32, restoreFocus bool) {
+	w.answerWebContextPopupWith(st, cp, ok, action, restoreFocus, nil)
+}
+
+func (w *windowRuntime) answerWebContextPopupWith(st *hostState, cp *webContextPopup, ok bool, action uint32, restoreFocus bool, replySink *[]pendingHostReply) {
+	if st == nil || cp == nil || cp.answered {
+		return
+	}
+	cp.answered = true
+	if cp.ms != nil {
+		cp.ms.open = false
+		cp.ms.sub = -1
+		cp.ms.inSub = false
+	}
+	if st.ctxMenu == cp {
+		st.ctxMenu = nil
+	}
+	if !w.closed && w.hosts[st.id] == st {
+		cmd := platform.WebViewCommand{
+			Kind:   platform.WebViewCmdContextAction,
+			ReqID:  cp.reqID,
+			OK:     ok,
+			Action: action,
+		}
+		if replySink != nil {
+			*replySink = append(*replySink, pendingHostReply{st: st, cmd: cmd})
+		} else {
+			w.sendHostCommand(st.id, cmd)
+		}
+	}
+	if !w.closed && restoreFocus && onOrIn(w.focus, joinID(st.id, "menu")) {
+		w.setFocus(st.id, false)
+	}
+	if !w.closed {
+		w.markDirty()
+	}
+}
+
+// cancelWebPopups cancels any open page option menu or context menu on st.
+func (w *windowRuntime) cancelWebPopups(st *hostState) {
+	w.cancelWebPopupsWith(st, nil)
+}
+
+func (w *windowRuntime) cancelWebPopupsWith(st *hostState, replySink *[]pendingHostReply) {
+	if st == nil {
+		return
+	}
+	if st.optMenu != nil {
+		w.answerWebOptionPopupWith(st, st.optMenu, false, -1, true, replySink)
+	}
+	if st.ctxMenu != nil {
+		w.answerWebContextPopupWith(st, st.ctxMenu, false, 0, true, replySink)
+	}
+}
+
+func (w *windowRuntime) cancelAllWebPopups() {
+	for _, id := range w.hostOrder {
+		w.cancelWebPopups(w.hosts[id])
+	}
+}
+
+// endWebPopups drops popup state when the web content process terminated
+// (the platform has already discarded its pending menu objects).
+func (w *windowRuntime) endWebPopups(st *hostState) {
+	if st == nil {
+		return
+	}
+	changed := false
+	if op := st.optMenu; op != nil {
+		op.answered = true
+		st.optMenu = nil
+		if onOrIn(w.focus, joinID(st.id, "options")) {
+			w.setFocus(st.id, false)
+		}
+		changed = true
+	}
+	if cp := st.ctxMenu; cp != nil {
+		cp.answered = true
+		if cp.ms != nil {
+			cp.ms.open = false
+		}
+		st.ctxMenu = nil
+		if onOrIn(w.focus, joinID(st.id, "menu")) {
+			w.setFocus(st.id, false)
+		}
+		changed = true
+	}
+	if changed {
+		w.markDirty()
+	}
+}
+
+func webOptionSelectable(it platform.WebViewOptionItem) bool {
+	return !it.Group && !it.Disabled
+}
+
+func webOptionStep(items []platform.WebViewOptionItem, from, dir int) int {
+	for i := from + dir; i >= 0 && i < len(items); i += dir {
+		if webOptionSelectable(items[i]) {
+			return i
+		}
+	}
+	return -1
+}
+
+// enqueueWebPopupLayers appends Anchored layers for any WebView hosts placed
+// since *hostCursor that currently have an open option menu or context menu.
+func (b *builder) enqueueWebPopupLayers(hostCursor *int) {
+	if *hostCursor >= len(b.f.hosts) {
+		return
+	}
+	w := b.w
+	if w.hidden {
+		*hostCursor = len(b.f.hosts)
+		return
+	}
+	for ; *hostCursor < len(b.f.hosts); *hostCursor++ {
+		n := b.f.hosts[*hostCursor]
+		st := w.webViewHost(n)
+		if st == nil || (st.optMenu == nil && st.ctxMenu == nil) || n.isHidden() || n.disabled || n.wv.stopped {
+			continue
+		}
+		g := b.f.window(n)
+		if !g.shows(n.contentBox()) {
+			continue
+		}
+		cb := g.rect(n.contentBox()) // the layers' anchor, in window coordinates
+		prevTh := b.th
+		b.th = b.f.effectiveTheme(n, prevTh)
+		if st.optMenu != nil {
+			b.addWebOptionMenuLayer(n, st, st.optMenu, cb)
+		}
+		if st.ctxMenu != nil {
+			b.addWebContextMenuLayer(n, st, st.ctxMenu, cb)
+		}
+		b.th = prevTh
+	}
+}
+
+func (b *builder) addWebOptionMenuLayer(n *node, st *hostState, op *webOptionPopup, cb Rect) {
+	th := b.th
+	items := op.menu.Items
+	menuFull := joinID(n.id, "options")
+
+	choose := func(cx *Cx, idx int) {
+		cx.w.answerWebOptionPopup(st, op, true, idx, true)
+	}
+	dismiss := func(cx *Cx) {
+		cx.w.answerWebOptionPopup(st, op, false, -1, true)
+	}
+
+	list := Div().ID("options").Role(RoleList).Column().PaddingY(4).MaxHeight(280).OverflowYScroll().
+		Background(th.Surface).Border(1, th.Border).Radius(th.Radius).Shadow(shadowMdPreset).
+		TextColor(th.Text).TextRole(TextRoleBody).Focusable()
+
+	moveTo := func(cx *Cx, next int) {
+		if next >= 0 && next < len(items) && next != op.active {
+			op.active = next
+			cx.ScrollIntoView(joinID(menuFull, "opt"+strconv.Itoa(next)), ScrollOptions{})
+			cx.w.markDirty()
+		}
+	}
+	list.onKeyDown = func(cx *Cx, e KeyEvent) bool {
+		if e.Mods != 0 {
+			return false
+		}
+		switch e.Key {
+		case KeyDown:
+			moveTo(cx, webOptionStep(items, op.active, 1))
+			return true
+		case KeyUp:
+			start := op.active
+			if start < 0 {
+				start = len(items)
+			}
+			moveTo(cx, webOptionStep(items, start, -1))
+			return true
+		case KeyHome:
+			moveTo(cx, webOptionStep(items, -1, 1))
+			return true
+		case KeyEnd:
+			moveTo(cx, webOptionStep(items, len(items), -1))
+			return true
+		case KeyEnter, KeySpace:
+			if op.active >= 0 && op.active < len(items) && webOptionSelectable(items[op.active]) {
+				choose(cx, op.active)
+			}
+			return true
+		case KeyTab:
+			dismiss(cx)
+			return true
+		}
+		return false
+	}
+
+	for i, it := range items {
+		i := i
+		id := "opt" + strconv.Itoa(i)
+		if it.Group {
+			list.Child(Div().ID(id).Row().AlignItems(Center).PaddingX(10).MinHeight(24).Shrink(0).
+				Child(Text(it.Label).TextRole(TextRoleCaption).FontWeight(Semibold).TextColor(th.TextMuted).Truncate()))
+			continue
+		}
+		row := Div().ID(id).Row().AlignItems(Center).PaddingX(10).MinHeight(28).Shrink(0).
+			Role(RoleButton).Selected(it.Selected).Disabled(it.Disabled)
+		if !it.Disabled {
+			row.Cursor(CursorPointer).
+				HoverStyle(func(s *Style) { s.Background(th.SurfaceHover) }).
+				OnClick(func(cx *Cx) { choose(cx, i) })
+		} else {
+			row.TextColor(th.TextMuted)
+		}
+		if it.Selected {
+			row.TextColor(th.Accent).Bold()
+		}
+		if i == op.active && !it.Disabled {
+			row.Background(th.SurfaceHover)
+		}
+		row.Child(Text(it.Label).Truncate())
+		list.Child(row)
+	}
+
+	popupMotion(list, th)
+	anchor := Rect{
+		X:      cb.X + op.menu.Anchor.X,
+		Y:      cb.Y + op.menu.Anchor.Y,
+		Width:  max(op.menu.Anchor.W, 1),
+		Height: max(op.menu.Anchor.H, 1),
+	}
+	a := Anchored(list).AnchorRect(anchor).MatchWidth().OnDismiss(dismiss)
+	a.popup = true
+	b.deferFrameworkLayer(deferredLayer{
+		el:       a,
+		anchor:   n,
+		owner:    n.owner,
+		scope:    n.id,
+		ts:       n.ts,
+		disabled: n.disabled,
+	})
+}
+
+func (b *builder) addWebContextMenuLayer(n *node, st *hostState, cp *webContextPopup, cb Rect) {
+	menuID := joinID(n.id, "menu")
+	items := b.webContextMenuItems(st, cp, cp.menu.Items)
+	items = expandMenuItems(items, menuID, menuExpandPopup, true, func(err error) {
+		b.f.reportErrs = append(b.f.reportErrs, err)
+	})
+	if len(items) == 0 {
+		return
+	}
+
+	list := b.menuList(cp.ms, menuID, items, false, false)
+	list.Focusable()
+	list.onKeyDown = func(cx *Cx, e KeyEvent) bool {
+		e.Key = cx.LayoutDirection().logicalHorizontalKey(e.Key)
+		handled := cx.w.menuKey(cp.ms, menuID, items, e, false)
+		if !cp.ms.open && !cp.answered {
+			cx.w.answerWebContextPopup(st, cp, false, 0, false)
+		}
+		return handled
+	}
+
+	at := Point{X: cb.X + cp.menu.X, Y: cb.Y + cp.menu.Y}
+	a := Anchored(list).OnDismiss(func(cx *Cx) {
+		cx.w.answerWebContextPopup(st, cp, false, 0, true)
+	})
+	a.popup = true
+	a.at, a.atContextMenu = &at, true
+	b.deferFrameworkLayer(deferredLayer{
+		el:       a,
+		anchor:   n,
+		owner:    n.owner,
+		scope:    n.id,
+		ts:       n.ts,
+		disabled: n.disabled,
+	})
+}
+
+func (b *builder) webContextMenuItems(st *hostState, cp *webContextPopup, src []platform.WebViewContextMenuItem) []MenuItem {
+	out := make([]MenuItem, 0, len(src))
+	for _, it := range src {
+		if it.Separator {
+			if len(out) > 0 && !out[len(out)-1].Separator {
+				out = append(out, MenuItem{Separator: true})
+			}
+			continue
+		}
+		if len(it.Submenu) > 0 {
+			sub := b.webContextMenuItems(st, cp, it.Submenu)
+			if len(sub) == 0 {
+				continue
+			}
+			out = append(out, MenuItem{
+				Title:    it.Label,
+				Items:    sub,
+				Disabled: it.Disabled,
+			})
+			continue
+		}
+		actID := it.Action
+		item := MenuItem{
+			Title:    it.Label,
+			Disabled: it.Disabled,
+			OnSelect: func(cx *Cx) {
+				cx.w.answerWebContextPopup(st, cp, true, actID, true)
+			},
+		}
+		if it.Checked {
+			item = MenuCheckboxItem(true, item)
+		}
+		out = append(out, item)
+	}
+	for len(out) > 0 && out[len(out)-1].Separator {
+		out = out[:len(out)-1]
+	}
+	return out
+}
+
+// focusWebPopups moves keyboard focus into newly opened WebView option menus
+// or context menus so keyboard navigation works immediately.
+func (w *windowRuntime) focusWebPopups(f *frame, hostIMEs *[]pendingHostIME) {
+	for _, n := range f.hosts {
+		st := w.hosts[n.id]
+		if st == nil {
+			continue
+		}
+		if op := st.optMenu; op != nil && op.focusPending {
+			if target := f.byID.get(joinID(n.id, "options")); target != nil && !f.blocked(target) {
+				op.focusPending = false
+				w.leavePreeditTo(target.id, hostIMEs)
+				w.setFocus(target.id, false)
+			}
+		}
+		if cp := st.ctxMenu; cp != nil && cp.focusPending {
+			if target := f.byID.get(joinID(n.id, "menu")); target != nil && !f.blocked(target) {
+				cp.focusPending = false
+				w.leavePreeditTo(target.id, hostIMEs)
+				w.setFocus(target.id, false)
+			}
+		}
+	}
+}

@@ -1,0 +1,429 @@
+package gpu
+
+import (
+	"errors"
+	"fmt"
+	"sync/atomic"
+
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
+
+	"github.com/linuxsong/ambi/internal/scene"
+)
+
+// ErrClosed is returned by operations on a closed Context or Surface.
+var ErrClosed = errors.New("gpu: closed")
+
+// ErrSceneContent marks deterministic scene content or capacity errors (such as
+// oversized images, exceeded layer/mask/glyph limits, or malformed scene
+// commands) when the GPU device itself is healthy.
+var ErrSceneContent = errors.New("gpu: scene content error")
+
+type sceneContentError struct {
+	err error
+}
+
+func (e sceneContentError) Error() string { return e.err.Error() }
+func (e sceneContentError) Unwrap() error { return e.err }
+func (e sceneContentError) Is(target error) bool {
+	return target == ErrSceneContent
+}
+
+func sceneContentErr(err error) error {
+	if err == nil || errors.Is(err, ErrSceneContent) {
+		return err
+	}
+	return sceneContentError{err: err}
+}
+
+// MaxAbandonedSurfaces is the upper bound on abandoned surfaces retained before
+// the runtime escalates to a full device reset/recovery to try a replacement
+// device or adapter (ADR-056 §4.5, D3146).
+const MaxAbandonedSurfaces = 8
+
+// MaxProcessAbandonedSurfaces is the process-wide upper bound on uncollected
+// abandoned surfaces (and any retained native textures) across all device
+// generations. Because abandoned WGPUSurface and WGPUTexture handles keep strong
+// native references alive across device/instance recreation, exceeding this
+// limit blocks further device reconstruction and triggers unrecoverable GPU
+// shutdown.
+const MaxProcessAbandonedSurfaces = MaxAbandonedSurfaces * 2
+
+// AbandonedQuota tracks uncollected abandoned surface handles across device
+// generations in a concurrency-safe manner.
+type AbandonedQuota struct {
+	count atomic.Int64
+}
+
+// NewAbandonedQuota creates an isolated AbandonedQuota starting at zero.
+func NewAbandonedQuota() *AbandonedQuota {
+	return &AbandonedQuota{}
+}
+
+// Count returns the cumulative number of abandoned surfaces recorded on q.
+func (q *AbandonedQuota) Count() int {
+	if q == nil {
+		return 0
+	}
+	return int(q.count.Load())
+}
+
+// Overflow reports whether q has exceeded MaxAbandonedSurfaces.
+func (q *AbandonedQuota) Overflow() bool {
+	return q != nil && q.count.Load() > MaxAbandonedSurfaces
+}
+
+// Exhausted reports whether q has exceeded MaxProcessAbandonedSurfaces.
+func (q *AbandonedQuota) Exhausted() bool {
+	return q != nil && q.count.Load() > MaxProcessAbandonedSurfaces
+}
+
+// Add increments q by delta and returns the updated count.
+func (q *AbandonedQuota) Add(delta int) int {
+	if q == nil {
+		return 0
+	}
+	if delta == 0 {
+		return q.Count()
+	}
+	return int(q.count.Add(int64(delta)))
+}
+
+var processAbandonedQuota AbandonedQuota
+
+// ProcessAbandonedSurfaces returns the cumulative count of uncollected
+// abandoned surfaces on the process-wide quota.
+func ProcessAbandonedSurfaces() int {
+	return processAbandonedQuota.Count()
+}
+
+// ProcessAbandonedOverflow reports whether the process-wide quota has
+// exceeded MaxAbandonedSurfaces.
+func ProcessAbandonedOverflow() bool {
+	return processAbandonedQuota.Overflow()
+}
+
+// ProcessAbandonedExhausted reports whether the process-wide quota has
+// exceeded MaxProcessAbandonedSurfaces.
+func ProcessAbandonedExhausted() bool {
+	return processAbandonedQuota.Exhausted()
+}
+
+// Context owns its device and the rendering resources shared by its surfaces.
+// A Context and its device objects must only be accessed by its single owning
+// thread (UI thread in inline mode, or the dedicated OS-locked render thread in
+// threaded mode).
+type Context struct {
+	device webgpu.Device
+
+	shader                 webgpu.ShaderModule
+	group0Layout           webgpu.BindGroupLayout
+	group1TexLayout        webgpu.BindGroupLayout
+	group1TexSamplerLayout webgpu.BindGroupLayout
+	layout0                webgpu.PipelineLayout
+	layout01Tex            webgpu.PipelineLayout
+	layout01TexSamp        webgpu.PipelineLayout
+	mainGroup              webgpu.BindGroup // shared @group(0) bind group for the main target
+	mainGen                uint64           // maskTexGen mainGroup was built for
+	glyphTex               webgpu.BindGroup // shared @group(1) bind group for the glyph atlas
+	glyphGen               uint64           // atlas generation glyphTex was built for
+	slots                  []slotGroup      // shared @group(0) bind groups of page passes, by page index
+	slotBuffer             webgpu.Buffer    // Context.layerViews buffer slots were built for
+	sets                   map[webgpu.TextureFormat]*pipelineSet
+	atlasCopy              webgpu.RenderPipeline // R8 pipeline that copies glyphs into a new atlas on eviction
+	viewport               webgpu.Buffer         // 16-byte uniform: target (or atlas, while evicting) size in pixels
+	viewportData           [4]float32            // reused for queue writes
+	quads                  growBuffer
+	glyphs                 growBuffer
+	shadows                growBuffer
+	images                 growBuffer
+	masks                  growBuffer
+	layers                 growBuffer // composite instances
+	atlas                  glyphAtlas
+	cache                  imageCache
+	maskCache              maskCache
+	maskTex                webgpu.Texture // 256-wide RGBA32Float clip mask data texture
+	maskTexView            webgpu.TextureView
+	maskTexHeight          int    // allocated rows in maskTex (64 masks/row)
+	maskTexGen             uint64 // bumped whenever maskTex/maskTexView are replaced
+
+	// Per-frame scratch, reused to avoid allocations.
+	quadData     []quadInstance
+	glyphData    []glyphInstance
+	shadowData   []shadowInstance
+	imageData    []imageInstance
+	imageRefs    []imageRef         // texture and filter of each imageData instance
+	imageGroups  []webgpu.BindGroup // @group(1) bind group of each imageData instance
+	maskData     []glyphInstance
+	maskRefs     []*maskPage              // page of each maskData instance
+	maskGroups   []webgpu.BindGroup       // @group(1) bind group of each maskData instance
+	clipMasks    []clipMaskGPU            // the frame's clip mask table; see clip.go
+	clipMaskData []float32                // staging floats uploaded into maskTex
+	clipElems    []clipElement            // clip chains selected in the open targets
+	clipNodes    map[clipNodeKey]int32    // clipMasks entry of each (target, mask, parent)
+	clipChains   map[clipChainKey]float32 // chain index of each (target, head, kept masks)
+	ranges       []cmdRange
+	batch        batcher
+
+	// Compositing layers; see layer.go.
+	layerPlans  []layerPlan // placement of each scene layer
+	layerOrder  []layerRef
+	pages       []layerPage
+	pageGroups  []webgpu.BindGroup // @group(0) bind group of each page pass
+	targets     []drawTarget       // targets enclosing the one buildCommands draws into
+	scissors    [][4]uint32        // page pass scissors
+	layerData   []layerInstance
+	layerRefs   []int32            // page of each layerData instance
+	layerGroups []webgpu.BindGroup // @group(1) bind group of each layerData instance
+	layerPool   []*layerTexture
+	layerViews  growBuffer // page viewports, one layerSlotSize slot per page
+	slotData    []float32
+
+	surfaces  map[*Surface]struct{}
+	abandoned *AbandonedQuota
+	watch     *RenderWatch
+	stats     Stats
+	closed    bool
+}
+
+// Stats are cumulative counters since the Context was created; subtract two
+// snapshots for per-frame values. They count native calls issued, not GPU
+// completion.
+type Stats struct {
+	Frames          uint64 // scenes encoded and submitted (surface and offscreen)
+	Draws           uint64 // draw calls issued across all render passes (after spatial batching and culling)
+	GlyphUploads    uint64 // glyph masks written to the atlas (one QueueWriteTexture each)
+	GlyphBytes      uint64 // mask bytes written to the atlas
+	ImageUploads    uint64 // image uploads (one QueueWriteTexture each)
+	ImageBytes      uint64 // texture bytes of uploaded images (width*height*4)
+	ImageEvictions  uint64 // cached image textures released by the budget or idle policy
+	MaskUploads     uint64 // masks written to mask pages (one QueueWriteTexture each)
+	MaskBytes       uint64 // coverage bytes of uploaded masks (width*height)
+	MaskEvictions   uint64 // cached masks dropped by the page budget or idle policy
+	InstanceBytes   uint64 // quad, glyph, shadow, image, mask and layer instance bytes written with QueueWriteBuffer
+	WriteFlushes    uint64 // empty submissions running the writes of surface frames prepared but not presented
+	AtlasGrowths    uint64 // atlas texture reallocations to a larger size
+	AtlasEvictions  uint64 // rebuilds of the full maximum-size atlas keeping only the frame's and recently used glyphs
+	AtlasResets     uint64 // atlas clears because a frame's glyphs did not fit even after an eviction
+	GlyphEvictions  uint64 // glyph masks dropped from the atlas by evictions and resets
+	AtlasSize       int    // current atlas edge length in texels (0 before the first glyph)
+	ImagesCached    int    // image textures currently cached
+	ImageCacheBytes uint64 // texture bytes of the images currently cached
+	MasksCached     int    // masks currently cached
+	MaskPages       int    // mask page textures, maskPageBytes each
+
+	Layers            uint64 // compositing layers composited
+	LayerPasses       uint64 // render passes drawing layer pages
+	LayerTextures     int    // pooled layer page textures
+	LayerTextureBytes uint64 // texture bytes of the pooled layer pages (width*height*4)
+}
+
+// NewContext takes ownership of device, closing it if initialization fails.
+// It attaches to the process-wide abandoned surface quota so uncollected native
+// handles remain accounted for across device generations.
+func NewContext(device webgpu.Device) (*Context, error) {
+	return NewContextWithQuota(device, nil)
+}
+
+// NewContextWithQuota is like NewContext, binding the Context to quota when
+// non-nil (or the process-wide quota otherwise).
+func NewContextWithQuota(device webgpu.Device, quota *AbandonedQuota) (*Context, error) {
+	if device == nil {
+		return nil, webgpu.WrapStage(webgpu.StageDevice, errors.New("gpu: nil device"))
+	}
+	if quota == nil {
+		quota = &processAbandonedQuota
+	}
+	if quota.Exhausted() {
+		device.Close()
+		return nil, webgpu.ForceStage(webgpu.StageDeviceLost, fmt.Errorf("gpu: abandoned surfaces (%d) exceeded process limit (%d)", quota.Count(), MaxProcessAbandonedSurfaces))
+	}
+	c := &Context{
+		device:    device,
+		sets:      map[webgpu.TextureFormat]*pipelineSet{},
+		surfaces:  map[*Surface]struct{}{},
+		abandoned: quota,
+	}
+	c.atlas.initial, c.atlas.max = atlasInitialSize, atlasMaxSize
+	c.atlas.entries = map[scene.GlyphKey]atlasEntry{}
+	c.cache.budget, c.cache.maxIdle = imageCacheBudget, imageMaxIdleFrames
+	c.cache.entries = map[uint64]*imageEntry{}
+	c.maskCache.budget, c.maskCache.max, c.maskCache.maxIdle = maskPageBudget, maskMaxPages, maskMaxIdleFrames
+	c.maskCache.entries = map[uint64]*maskEntry{}
+	ok := false
+	defer func() {
+		if !ok {
+			c.Close()
+		}
+	}()
+
+	c.viewport = c.device.CreateBuffer(webgpu.BufferDescriptor{
+		Label: "viewport", Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 16,
+	})
+	if c.viewport == 0 {
+		return nil, c.stageDeviceErr(c.faultOr("gpu: viewport buffer creation failed"))
+	}
+	c.quads = growBuffer{label: "quads", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+	c.glyphs = growBuffer{label: "glyphs", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+	c.shadows = growBuffer{label: "shadows", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+	c.images = growBuffer{label: "images", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+	c.masks = growBuffer{label: "masks", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+	c.layers = growBuffer{label: "layers", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+	c.layerViews = growBuffer{label: "layer viewports", usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination}
+	if err := c.fault(); err != nil {
+		return nil, c.stageDeviceErr(err)
+	}
+	ok = true
+	return c, nil
+}
+
+// Adapter describes the selected adapter.
+func (c *Context) Adapter() webgpu.AdapterInfo { return c.device.AdapterInfo() }
+
+// PresentMode returns the surface presentation mode used by this context.
+func (c *Context) PresentMode() string { return "FIFO" }
+
+// SetRenderWatch attaches an optional atomic watchdog tracker to record entry
+// and exit timestamps around blocking driver calls.
+func (c *Context) SetRenderWatch(w *RenderWatch) {
+	if c != nil {
+		c.watch = w
+	}
+}
+
+func (c *Context) enterWatch(stage CallStage) {
+	if c != nil && c.watch != nil {
+		c.watch.Enter(stage)
+	}
+}
+
+func (c *Context) leaveWatch() {
+	if c != nil && c.watch != nil {
+		c.watch.Leave()
+	}
+}
+
+// Stats returns cumulative renderer counters.
+func (c *Context) Stats() Stats {
+	s := c.stats
+	s.AtlasSize = c.atlas.size
+	s.ImagesCached, s.ImageCacheBytes = c.cache.lru.Len(), c.cache.bytes
+	s.MasksCached, s.MaskPages = c.maskCache.lru.Len(), len(c.maskCache.pages)
+	s.LayerTextures = len(c.layerPool)
+	for _, t := range c.layerPool {
+		s.LayerTextureBytes += uint64(t.width) * uint64(t.height) * 4
+	}
+	return s
+}
+
+// DeviceError returns the first uncaptured device error or device loss, if
+// any. Once set, the Context is unusable and should be recreated.
+func (c *Context) DeviceError() error { return c.device.Fault() }
+
+// AbandonedSurfaces returns the cumulative count of abandoned surfaces tracked
+// across device generations on this Context's quota.
+func (c *Context) AbandonedSurfaces() int {
+	if c == nil || c.abandoned == nil {
+		return 0
+	}
+	return c.abandoned.Count()
+}
+
+// AbandonedOverflow reports whether the tracked abandoned surface count has
+// exceeded MaxAbandonedSurfaces and requires a device recovery escalation.
+func (c *Context) AbandonedOverflow() bool {
+	return c != nil && c.abandoned != nil && c.abandoned.Overflow()
+}
+
+// AbandonedExhausted reports whether the tracked abandoned surface count has
+// exceeded MaxProcessAbandonedSurfaces and blocks further device creation.
+func (c *Context) AbandonedExhausted() bool {
+	return c != nil && c.abandoned != nil && c.abandoned.Exhausted()
+}
+
+func (c *Context) stageDeviceErr(err error) error {
+	if err == nil || errors.Is(err, ErrClosed) {
+		return err
+	}
+	if c != nil && c.device != nil {
+		if c.device.DeviceLost() {
+			return webgpu.ForceStage(webgpu.StageDeviceLost, err)
+		}
+		if c.device.Fault() != nil {
+			return webgpu.WrapStage(webgpu.StageDevice, err)
+		}
+	}
+	return webgpu.WrapStage(webgpu.StageDevice, err)
+}
+
+func (c *Context) stageSurfaceErr(err error) error {
+	if err == nil || errors.Is(err, ErrClosed) || errors.Is(err, ErrSkipped) || errors.Is(err, ErrOccluded) || errors.Is(err, ErrRevoked) {
+		return err
+	}
+	if c != nil && c.device != nil {
+		if c.device.DeviceLost() {
+			return webgpu.ForceStage(webgpu.StageDeviceLost, err)
+		}
+		if c.device.Fault() != nil {
+			return webgpu.WrapStage(webgpu.StageDevice, err)
+		}
+	}
+	if errors.Is(err, ErrSceneContent) {
+		return err
+	}
+	return webgpu.WrapStage(webgpu.StageSurface, err)
+}
+
+func (c *Context) fault() error {
+	if c.closed {
+		return ErrClosed
+	}
+	return c.device.Fault()
+}
+
+// Close releases every surface created from c and all GPU objects. It waits
+// for submitted work first. Close is idempotent.
+func (c *Context) Close() {
+	if c == nil || c.closed {
+		return
+	}
+	for s := range c.surfaces {
+		s.Close()
+	}
+	c.device.WaitIdle()
+	c.releaseLayers()
+	c.releaseImages()
+	c.releaseMasks()
+	c.releaseSlots()
+	if c.mainGroup != 0 {
+		c.device.ReleaseBindGroup(c.mainGroup)
+		c.mainGroup = 0
+	}
+	if c.glyphTex != 0 {
+		c.device.ReleaseBindGroup(c.glyphTex)
+		c.glyphTex = 0
+	}
+	for _, p := range c.sets {
+		c.releaseSet(p)
+	}
+	clear(c.sets)
+	if c.atlasCopy != 0 {
+		c.device.ReleaseRenderPipeline(c.atlasCopy)
+	}
+	c.releaseLayouts()
+	c.releaseAtlas()
+	c.quads.release(c)
+	c.glyphs.release(c)
+	c.shadows.release(c)
+	c.images.release(c)
+	c.masks.release(c)
+	c.layers.release(c)
+	c.releaseMaskTexture()
+	if c.viewport != 0 {
+		c.device.ReleaseBuffer(c.viewport)
+	}
+	if c.shader != 0 {
+		c.device.ReleaseShaderModule(c.shader)
+	}
+	c.device.Close()
+	*c = Context{closed: true, device: c.device, stats: c.stats, abandoned: c.abandoned}
+}

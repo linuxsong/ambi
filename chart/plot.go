@@ -1,0 +1,610 @@
+package chart
+
+import (
+	"math"
+	"time"
+
+	"github.com/linuxsong/ambi/chart/internal/scale"
+	"github.com/linuxsong/ambi/chart/internal/shape"
+	"github.com/linuxsong/ambi/ui"
+)
+
+// Scales converts between data values and canvas coordinates (logical
+// pixels, origin at the chart canvas' top-left corner) for Draw layers and
+// Hit functions.
+type Scales struct{ p *plot }
+
+// Left returns the x coordinate of the plot area's left edge.
+func (s Scales) Left() float32 { return s.p.left }
+
+// Right returns the x coordinate of the plot area's right edge.
+func (s Scales) Right() float32 { return s.p.right }
+
+// Top returns the y coordinate of the plot area's top edge.
+func (s Scales) Top() float32 { return s.p.top }
+
+// Bottom returns the y coordinate of the plot area's bottom edge.
+func (s Scales) Bottom() float32 { return s.p.bottom }
+
+// X returns the x coordinate of x value v: a number for XValues and charts
+// without X data (the point index), Unix milliseconds for XTime, and the
+// category index for XCategories (the center of its band).
+func (s Scales) X(v float64) float32 { return s.p.x(v) }
+
+// XTime returns the x coordinate of time t (XTime charts).
+func (s Scales) XTime(t time.Time) float32 { return float32(s.p.xl.Map(scale.UnixMs(t))) }
+
+// Y returns the y coordinate of y value v.
+func (s Scales) Y(v float64) float32 { return float32(s.p.y.Map(v)) }
+
+// InvertX returns the x value at coordinate px, in the units of X (the
+// nearest category index for XCategories).
+func (s Scales) InvertX(px float32) float64 { return s.p.invertX(px) }
+
+// InvertY returns the y value at coordinate py.
+func (s Scales) InvertY(py float32) float64 { return s.p.y.Invert(float64(py)) }
+
+// Band returns the left edge and width of category i's band (XCategories
+// charts); other charts have no bands and return X(i) and 0.
+func (s Scales) Band(i int) (x, w float32) {
+	if s.p.kind != xCategory {
+		return s.p.x(float64(i)), 0
+	}
+	return float32(s.p.band.Map(i)), float32(s.p.band.Bandwidth())
+}
+
+// plot is the layout of a chart on a canvas of one size: the plot area,
+// scales, ticks and the paths of the series (kept while the size and data
+// stay the same, so hover frames redraw identical geometry).
+type plot struct {
+	w, h                     float32
+	left, top, right, bottom float32
+	edge                     float32 // room strokes and dots need outside the plot area
+	kind                     xKind
+	xl                       scale.Linear // x values (numbers, Unix ms, indices) to px
+	band                     scale.Band
+	y                        scale.Linear
+	xt                       scale.Time
+	yTicks                   []float64
+	yLabels                  []string
+	xTicks                   []float32 // px
+	xLabels                  []string  // "" for a tick without label
+	labelH                   float32
+	px                       []float32 // x coordinate of every point
+	paths                    map[int][]*vpath
+}
+
+const (
+	labelSize  = 11  // axis label font size
+	labelGap   = 8   // between labels and the plot area
+	labelSpace = 6   // minimum space between adjacent X labels
+	yTickPx    = 40  // default Y tick spacing
+	xTickPx    = 90  // default X tick spacing
+	bandInner  = 0.2 // category band padding (fraction of the step)
+	bandOuter  = 0.1
+)
+
+// Bound both tick generation and the number of fitTicks retries.
+const maxTickCount = 1024
+
+var labelStyle = ui.TextStyle{Size: labelSize}
+
+func (p *plot) x(v float64) float32 {
+	if p.kind == xCategory {
+		i := int(math.Round(v))
+		return float32(p.band.Map(i) + p.band.Bandwidth()/2)
+	}
+	return float32(p.xl.Map(v))
+}
+
+func (p *plot) invertX(px float32) float64 {
+	if p.kind == xCategory {
+		best, bd := -1, math.Inf(1)
+		for i := 0; i < p.band.N; i++ {
+			if d := math.Abs(float64(p.x(float64(i)) - px)); d < bd {
+				best, bd = i, d
+			}
+		}
+		return float64(best)
+	}
+	return p.xl.Invert(float64(px))
+}
+
+func (m *model) has(k layerKind) bool {
+	for _, l := range m.layers {
+		if l.kind == k {
+			return true
+		}
+	}
+	return false
+}
+
+// axes returns the chart's first left and bottom axis layers.
+func (m *model) axes() (left, bottom *AxisLayer) {
+	for _, l := range m.layers {
+		if l.kind != kAxis {
+			continue
+		}
+		if l.axis.left && left == nil {
+			left = l.axis
+		} else if !l.axis.left && bottom == nil {
+			bottom = l.axis
+		}
+	}
+	return left, bottom
+}
+
+// edge is the space strokes and dots need beyond the plot area.
+func (m *model) edge() float32 {
+	e := float32(1)
+	for _, l := range m.layers {
+		switch l.kind {
+		case kLines:
+			e = max(e, l.width/2+1)
+			if l.points {
+				e = max(e, l.pointSize+1)
+			}
+			if l.isolated {
+				e = max(e, isolatedRadius(l.pointSize)+1.5)
+			}
+		case kPoints:
+			e = max(e, l.pointSize+1)
+		case kHighlight:
+			if m.band || m.buckets {
+				e = max(e, 6)
+			} else {
+				e = max(e, l.pointSize+2.5)
+			}
+		}
+	}
+	return e
+}
+
+// yExtent returns the Y domain before nice: the values of the points
+// inside the X domain, YInclude values and zero for YFromZero and bars.
+func (m *model) yExtent() (lo, hi float64) {
+	lo, hi = math.Inf(1), math.Inf(-1)
+	for _, s := range m.series {
+		for i, v := range s.values {
+			if math.IsNaN(v) || math.IsInf(v, 0) || !m.visible(i) {
+				continue
+			}
+			lo, hi = min(lo, v), max(hi, v)
+		}
+	}
+	for _, v := range m.yInclude {
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			lo, hi = min(lo, v), max(hi, v)
+		}
+	}
+	if m.yFromZero || m.barsZero {
+		lo, hi = min(lo, 0), max(hi, 0)
+	}
+	if m.yMin != nil {
+		lo = *m.yMin
+		if hi <= lo {
+			hi = lo + max(1, math.Abs(lo)*0.1)
+		}
+		return lo, hi
+	}
+	switch {
+	case lo > hi:
+		return 0, 1
+	case lo == hi:
+		d := math.Abs(lo) * 0.1
+		if d == 0 {
+			return 0, 1
+		}
+		return lo - d, hi + d
+	}
+	return lo, hi
+}
+
+// tickCount also bounds automatic counts for unusually large canvases.
+func (a *AxisLayer) tickCount(automatic int) int {
+	count := max(2, automatic)
+	if a != nil && a.ticks > 0 {
+		count = a.ticks
+	}
+	return min(count, maxTickCount)
+}
+
+// layout computes the plot for a canvas of size w×h, measuring labels with
+// s.
+func (m *model) layout(s surface, w, h float32) *plot {
+	p := &plot{w: w, h: h, kind: m.kind, paths: map[int][]*vpath{}}
+	left, bottom := m.axes()
+	edge := m.edge()
+	p.edge = edge
+	_, p.labelH = s.MeasureText("0", labelStyle)
+	pad := [4]float32{edge, edge, edge, edge} // top, right, bottom, left
+	if left != nil {
+		pad[0] = max(edge, p.labelH/2+1)
+	}
+	if bottom != nil {
+		pad[1] = max(edge, 12)
+		pad[2] = p.labelH + labelGap
+	}
+	if m.padding != nil {
+		pad = *m.padding
+	}
+	p.top, p.bottom = pad[0], max(pad[0], h-pad[2])
+
+	// Y scale and ticks.
+	count := left.tickCount(int((p.bottom - p.top) / yTickPx))
+	var y0, y1 float64
+	if m.yDomain != nil {
+		y0, y1 = m.yDomain[0], m.yDomain[1]
+	} else {
+		y0, y1 = m.yExtent()
+	}
+	p.y = scale.NewLinear(y0, y1, float64(p.bottom), float64(p.top))
+	// Round the domain to tick values when ticks show (an axis or grid);
+	// a sparkline uses the data's range.
+	if m.yDomain == nil && (left != nil || m.has(kGrid)) {
+		p.y = p.y.Nice(count)
+		if m.yMin != nil {
+			p.y.Domain[0] = *m.yMin
+		}
+	}
+	var yfmt func(float64) string
+	if left != nil && left.values != nil {
+		p.yTicks = left.values
+		yfmt = scale.FormatNumber
+	} else {
+		p.yTicks = p.y.Ticks(count)
+		yfmt = p.y.TickFormat(count)
+	}
+	if m.yFormat != nil {
+		yfmt = m.yFormat
+	}
+	if left != nil && left.format != nil {
+		yfmt = left.format
+	}
+	p.yLabels = make([]string, len(p.yTicks))
+	var labelW float32
+	lastY := float32(math.Inf(1))
+	for i, v := range p.yTicks {
+		py := float32(p.y.Map(v))
+		if left != nil && left.values != nil && lastY-py < p.labelH {
+			continue // would overlap the previous label
+		}
+		lastY = py
+		p.yLabels[i] = yfmt(v)
+		if left != nil {
+			lw, _ := s.MeasureText(p.yLabels[i], labelStyle)
+			labelW = max(labelW, lw)
+		}
+	}
+	if left != nil && m.padding == nil {
+		pad[3] = max(edge, float32(math.Ceil(float64(labelW)))+labelGap)
+	}
+	p.left, p.right = pad[3], max(pad[3], w-pad[1])
+
+	// X scale.
+	lo, hi := m.xExtent()
+	p.xl = scale.NewLinear(lo, hi, float64(p.left), float64(p.right))
+	if m.kind == xCategory {
+		p.band = scale.Band{N: m.n, Range: [2]float64{float64(p.left), float64(p.right)},
+			PaddingInner: bandInner, PaddingOuter: bandOuter, Align: 0.5}
+	}
+	if m.kind == xTime {
+		p.xt = scale.NewTime(scale.FromUnixMs(lo, time.Local), scale.FromUnixMs(hi, time.Local),
+			float64(p.left), float64(p.right), nil)
+	}
+	p.px = make([]float32, m.n)
+	for i, x := range m.xs {
+		p.px[i] = p.x(x)
+	}
+	m.xAxisTicks(p, s, bottom)
+	return p
+}
+
+// xAxisTicks chooses the X ticks and labels: about one per xTickPx pixels,
+// fewer while labels would overlap.
+func (m *model) xAxisTicks(p *plot, s surface, axis *AxisLayer) {
+	measure := func(l string) float32 {
+		if axis == nil {
+			return 0
+		}
+		lw, _ := s.MeasureText(l, labelStyle)
+		return lw
+	}
+	// fits reports whether the labels at xs leave labelSpace between them;
+	// with thin set, it blanks the labels that would overlap instead.
+	fits := func(xs []float32, labels []string, thin bool) bool {
+		lastR := float32(math.Inf(-1))
+		for i, x := range xs {
+			if labels[i] == "" {
+				continue
+			}
+			lw := measure(labels[i])
+			l := clampLabel(x-lw/2, lw, p.w)
+			if l < lastR+labelSpace {
+				if !thin {
+					return false
+				}
+				labels[i] = ""
+				continue
+			}
+			lastR = l + lw
+		}
+		return true
+	}
+	width := p.right - p.left
+	count := axis.tickCount(int(width / xTickPx))
+	if axis != nil && axis.ticks > 0 && axis.values == nil && axis.times == nil {
+		// Even zero-width labels need labelSpace. Allow a factor of
+		// two for rounding the requested spacing to a tick interval.
+		count = min(count, max(10, 2*(int(width/labelSpace)+1)))
+	}
+	switch m.kind {
+	case xCategory:
+		xs := make([]float32, m.n)
+		for i := range xs {
+			xs[i] = p.x(float64(i))
+		}
+		// Every k-th category, truncated with an ellipsis to the room it
+		// has: every category while that room fits two characters and an
+		// ellipsis (or the whole labels).
+		step := float32(p.band.Step())
+		minW := measure("00…")
+		for k := 1; ; k++ {
+			room := float32(k)*step - labelSpace
+			whole := true
+			for i := 0; i < m.n && whole; i += k {
+				whole = measure(m.cats[i]) <= room
+			}
+			if !whole && room < minW && k < m.n {
+				continue
+			}
+			labels := make([]string, m.n)
+			for i := 0; i < m.n; i += k {
+				labels[i] = truncateLabel(m.cats[i], room, measure)
+			}
+			p.xTicks, p.xLabels = xs, labels
+			fits(xs, labels, true)
+			return
+		}
+	case xTime:
+		f := p.xt.TickFormat()
+		if m.xTimeFormat != nil {
+			f = m.xTimeFormat
+		}
+		if axis != nil && axis.timeFormat != nil {
+			f = axis.timeFormat
+		}
+		gen := func(n int) ([]float32, []string) {
+			var ts []time.Time
+			if axis != nil && axis.times != nil {
+				ts = axis.times
+			} else {
+				ts = p.xt.Ticks(n)
+			}
+			xs, labels := make([]float32, len(ts)), make([]string, len(ts))
+			for i, t := range ts {
+				xs[i], labels[i] = float32(p.xl.Map(scale.UnixMs(t))), f(t)
+			}
+			return xs, labels
+		}
+		step := func(n int) scale.Interval {
+			iv, _ := p.xt.TickInterval(n)
+			return iv
+		}
+		p.xTicks, p.xLabels = fitTicks(count, axis != nil && axis.times != nil, step, gen, fits)
+	default:
+		gen := func(n int) ([]float32, []string) {
+			var vs []float64
+			f := p.xl.TickFormat(n)
+			if axis != nil && axis.values != nil {
+				vs, f = axis.values, scale.FormatNumber
+			} else {
+				for _, v := range p.xl.Ticks(n) {
+					if m.kind == xIndex && v != math.Trunc(v) {
+						continue
+					}
+					vs = append(vs, v)
+				}
+			}
+			if m.xFormat != nil {
+				f = m.xFormat
+			}
+			if axis != nil && axis.format != nil {
+				f = axis.format
+			}
+			xs, labels := make([]float32, len(vs)), make([]string, len(vs))
+			for i, v := range vs {
+				xs[i], labels[i] = float32(p.xl.Map(v)), f(v)
+			}
+			return xs, labels
+		}
+		step := func(n int) float64 {
+			return scale.TickStep(p.xl.Domain[0], p.xl.Domain[1], float64(n))
+		}
+		p.xTicks, p.xLabels = fitTicks(count, axis != nil && axis.values != nil, step, gen, fits)
+	}
+}
+
+// fitTicks tries each distinct interval once, from dense to sparse. Keep
+// explicit ticks and the last candidate, blanking overlapping labels.
+func fitTicks[T comparable](count int, explicit bool, step func(int) T, gen func(int) ([]float32, []string),
+	fits func([]float32, []string, bool) bool) ([]float32, []string) {
+	var xs []float32
+	var labels []string
+	var prev T
+	for n := count; n > 0; n-- {
+		if !explicit {
+			k := step(n)
+			if n < count && k == prev {
+				continue
+			}
+			prev = k
+		}
+		xs, labels = gen(n)
+		if explicit || n == 1 {
+			break
+		}
+		if fits(xs, labels, false) {
+			return xs, labels
+		}
+	}
+	fits(xs, labels, true)
+	return xs, labels
+}
+
+// truncateLabel shortens s with an ellipsis until it is at most room wide.
+func truncateLabel(s string, room float32, measure func(string) float32) string {
+	if measure(s) <= room {
+		return s
+	}
+	r := []rune(s)
+	for n := len(r) - 1; n > 0; n-- {
+		if t := string(r[:n]) + "…"; measure(t) <= room {
+			return t
+		}
+	}
+	return string(r[:1]) + "…"
+}
+
+// clampLabel keeps a label of width lw starting at l inside [0, w].
+func clampLabel(l, lw, w float32) float32 { return max(0, min(l, w-lw)) }
+
+// index returns the point at canvas position (x, y), if any.
+func (p *plot) index(m *model, x, y float32) (int, bool) {
+	if p == nil || m.n == 0 || len(p.px) != m.n || x < p.left-0.5 || x > p.right+0.5 || y < p.top-0.5 || y > p.bottom+0.5 {
+		return -1, false
+	}
+	if m.hit != nil {
+		i, ok := m.hit(Scales{p}, x, y)
+		return i, ok && i >= 0 && i < m.n
+	}
+	switch {
+	case m.kind == xCategory:
+		i, ok := p.band.Index(float64(x))
+		if !ok || !m.barsZero {
+			return i, ok
+		}
+		x0, x1, ok := p.barX(i, nil)
+		return i, ok && x0 <= x && x < x1
+	case m.buckets:
+		for i := range m.xs {
+			if p.px[i] <= x && p.bucketAt(m, i, x) != nil {
+				return i, true
+			}
+		}
+		return -1, false
+	}
+	v := p.xl.Invert(float64(x))
+	var i int
+	switch {
+	case m.sorted:
+		// Only the points inside the X domain.
+		i = scale.Nearest(m.xs[m.vis0:m.vis1], v)
+		if i >= 0 {
+			i += m.vis0
+		}
+	case m.scanXs != nil:
+		i = scale.NearestScan(m.scanXs, v)
+	default:
+		i = scale.NearestScan(m.xs, v)
+	}
+	return i, i >= 0
+}
+
+// bucketAt picks the narrowest visible bucket containing x at index i,
+// so overlapping layers give the same result in either drawing order.
+func (p *plot) bucketAt(m *model, i int, x float32) []time.Time {
+	if p == nil || i < 0 || i >= m.n || i >= len(p.px) {
+		return nil
+	}
+	var best []time.Time
+	for j := range m.layers {
+		l := &m.layers[j]
+		if len(l.series) == 0 || i >= len(l.ends) {
+			continue
+		}
+		if x0, x1, ok := p.barX(i, l.ends); ok && x0 <= x && x < x1 &&
+			(best == nil || l.ends[i].Before(best[i])) {
+			best = l.ends
+		}
+	}
+	return best
+}
+
+// hasIsolated reports whether a series has a value with no value on either
+// side: a line through it draws nothing visible.
+func hasIsolated(series []*rseries) bool {
+	for _, s := range series {
+		for i := range s.values {
+			if isolatedAt(s.values, i) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isolatedAt(v []float64, i int) bool {
+	ok := func(j int) bool { return j >= 0 && j < len(v) && !math.IsNaN(v[j]) && !math.IsInf(v[j], 0) }
+	return ok(i) && !ok(i-1) && !ok(i+1)
+}
+
+// isolatedRadius is the radius of an isolated point's marker (Welog's
+// AnalysisChart: one more than the point size, at least 4).
+func isolatedRadius(pointSize float32) float32 { return max(pointSize+1, 4) }
+
+// linePath omits isolated values when their marks are disabled or clipped.
+// Otherwise a one-point subpath's round cap would leave a visible dot.
+func (m *model) linePath(p *plot, s *rseries, l rlayer) *vpath {
+	xs, ys := p.coords(s)
+	for i, v := range s.values {
+		if (l.noMarks || m.belowYMin(v)) && isolatedAt(s.values, i) {
+			ys[i] = math.NaN()
+		}
+	}
+	return &vpath{cmds: shape.Line(xs, ys, shapeCurve(l.curve))}
+}
+
+// areaPath returns the area between series s and the baseline.
+func (p *plot) areaPath(s *rseries, c Curve, bottom bool) *vpath {
+	xs, ys := p.coords(s)
+	base := p.baseline()
+	if bottom {
+		base = float64(p.bottom)
+	}
+	lo, hi := base, base
+	for i, y := range ys {
+		if !math.IsNaN(xs[i]) && !math.IsInf(xs[i], 0) && !math.IsNaN(y) && !math.IsInf(y, 0) {
+			lo, hi = min(lo, y), max(hi, y)
+		}
+	}
+	return &vpath{cmds: shape.AreaBase(xs, ys, base, shapeCurve(c)), yBounds: [2]float32{float32(lo), float32(hi)}}
+}
+
+// baseline is the y coordinate of zero, clamped to the plot area.
+func (p *plot) baseline() float64 {
+	b := p.y.Map(0)
+	lo, hi := float64(p.top), float64(p.bottom)
+	if math.IsNaN(b) {
+		return hi
+	}
+	return max(lo, min(hi, b))
+}
+
+func (p *plot) coords(s *rseries) (xs, ys []float64) {
+	xs, ys = make([]float64, len(s.values)), make([]float64, len(s.values))
+	for i, v := range s.values {
+		xs[i], ys[i] = float64(p.px[i]), p.y.Map(v)
+	}
+	return xs, ys
+}
+
+func shapeCurve(c Curve) shape.Curve {
+	switch c {
+	case Monotone:
+		return shape.MonotoneX
+	case Step:
+		return shape.StepAfter
+	}
+	return shape.Linear
+}

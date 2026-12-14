@@ -1,0 +1,10 @@
+/out/
+/.cache/
+*.test
+*.out
+/third_party/wgpu
+/third_party/accesskit
+/third_party/webview2/windows-amd64
+/dist/
+/.codex-attachments/
+.DS_Store

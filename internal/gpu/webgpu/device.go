@@ -1,0 +1,135 @@
+// Package webgpu defines the WebGPU operations used by ambi's renderer.
+package webgpu
+
+import (
+	"errors"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+// Handles identify objects of one device. Zero is the absent handle.
+type (
+	Buffer            uint64
+	Texture           uint64
+	TextureView       uint64
+	Sampler           uint64
+	ShaderModule      uint64
+	RenderPipeline    uint64
+	BindGroupLayout   uint64
+	PipelineLayout    uint64
+	BindGroup         uint64
+	CommandEncoder    uint64
+	RenderPassEncoder uint64
+	CommandBuffer     uint64
+	Surface           uint64
+)
+
+// ErrNoAdapter indicates that no compatible adapter is available on the platform backend.
+var ErrNoAdapter = errors.New("gpu: no usable GPU adapter")
+
+// AdapterType classifies an adapter's hardware or emulation kind.
+type AdapterType uint8
+
+const (
+	AdapterTypeOther AdapterType = iota
+	AdapterTypeDiscrete
+	AdapterTypeIntegrated
+	AdapterTypeVirtual
+	AdapterTypeSoftware
+)
+
+// String returns the canonical lowercase adapter type name.
+func (t AdapterType) String() string {
+	switch t {
+	case AdapterTypeDiscrete:
+		return "discrete"
+	case AdapterTypeIntegrated:
+		return "integrated"
+	case AdapterTypeVirtual:
+		return "virtual"
+	case AdapterTypeSoftware:
+		return "software"
+	default:
+		return "other"
+	}
+}
+
+// AdapterInfo describes the selected adapter.
+type AdapterInfo struct {
+	Name, Driver, Description string
+	Backend                   Backend
+	Type                      AdapterType
+	Software                  bool
+	Virtual                   bool
+	VendorID, DeviceID        uint32
+	MaxTextureDimension2D     uint32
+	WGPUVersion               string
+}
+
+// Device is ambi's subset of WebGPU. All calls run on the UI thread.
+// Creation returns a zero handle on immediate failure. Fault reports the
+// first uncaptured error or device loss. Uploads consume their data before
+// returning. Close releases the device after the caller releases its objects.
+//
+// Submitting or configuring a surface after a fault can abort wgpu-native.
+// An acquired texture that cannot be presented or discarded after device
+// loss or failed presentation must be abandoned together with its surface.
+type Device interface {
+	AdapterInfo() AdapterInfo
+	Fault() error
+	DeviceLost() bool
+	WaitIdle()
+	Close()
+
+	CreateBuffer(BufferDescriptor) Buffer
+	CreateTexture(TextureDescriptor) Texture
+	CreateTextureView(Texture) TextureView
+	CreateSampler(SamplerDescriptor) Sampler
+	CreateShaderModule(ShaderModuleDescriptor) ShaderModule
+	CreateRenderPipeline(RenderPipelineDescriptor) RenderPipeline
+	CreateBindGroupLayout(BindGroupLayoutDescriptor) BindGroupLayout
+	CreatePipelineLayout(PipelineLayoutDescriptor) PipelineLayout
+	BindGroupLayout(pipeline RenderPipeline, index uint32) BindGroupLayout
+	CreateBindGroup(BindGroupDescriptor) BindGroup
+	ReleaseBuffer(Buffer)
+	ReleaseTexture(Texture)
+	ReleaseTextureView(TextureView)
+	ReleaseSampler(Sampler)
+	ReleaseShaderModule(ShaderModule)
+	ReleaseRenderPipeline(RenderPipeline)
+	ReleaseBindGroupLayout(BindGroupLayout)
+	ReleasePipelineLayout(PipelineLayout)
+	ReleaseBindGroup(BindGroup)
+	ReleaseCommandEncoder(CommandEncoder)
+	ReleaseCommandBuffer(CommandBuffer)
+
+	WriteBuffer(buffer Buffer, offset uint64, data []byte)
+	WriteTexture(destination TextureCopy, data []byte, layout TextureDataLayout, size Extent3D)
+	// A zero command buffer flushes earlier queue writes (D313).
+	Submit(CommandBuffer)
+	CreateCommandEncoder() CommandEncoder
+	CopyTextureToTexture(encoder CommandEncoder, source, destination TextureCopy, size Extent3D)
+	CopyTextureToBuffer(encoder CommandEncoder, source TextureCopy, destination BufferCopy, size Extent3D)
+	BeginRenderPass(CommandEncoder, RenderPassDescriptor) RenderPassEncoder
+	Finish(CommandEncoder) CommandBuffer
+	SetPipeline(RenderPassEncoder, RenderPipeline)
+	SetBindGroup(pass RenderPassEncoder, index uint32, group BindGroup)
+	SetVertexBuffer(pass RenderPassEncoder, slot uint32, buffer Buffer, offset, size uint64)
+	SetScissorRect(pass RenderPassEncoder, x, y, width, height uint32)
+	Draw(pass RenderPassEncoder, vertexCount, instanceCount, firstVertex, firstInstance uint32)
+	EndRenderPass(RenderPassEncoder) // ends and releases the pass
+
+	// MapRead holds the buffer until done returns, even if the caller releases
+	// it earlier. It calls done exactly once on the UI thread, with borrowed
+	// bytes on success or an error on device loss or close. Desktop devices
+	// complete the callback before MapRead returns.
+	MapRead(buffer Buffer, offset, size uint64, done func([]byte, error))
+
+	CreateSurface(platform.SurfaceTarget) (Surface, error)
+	SurfaceCapabilities(Surface) SurfaceCapabilities
+	ConfigureSurface(Surface, SurfaceConfiguration)
+	UnconfigureSurface(Surface)
+	CurrentTexture(Surface) (Texture, SurfaceStatus)
+	Present(Surface) SurfaceStatus
+	ReleaseSurface(Surface)
+}

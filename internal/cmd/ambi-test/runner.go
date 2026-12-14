@@ -1,0 +1,2150 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// StepResult holds the normalized outcome of a single step.
+type StepResult struct {
+	Name    string
+	Code    int
+	Label   string
+	Elapsed time.Duration
+}
+
+// NormalizeExitCode maps arbitrary process exit codes into the D2082 0/1/2
+// contract.
+func NormalizeExitCode(rc int) (code int, label string) {
+	switch rc {
+	case 0:
+		return 0, "pass"
+	case 2:
+		return 2, "attention"
+	default:
+		return 1, "fail"
+	}
+}
+
+// SummarizeExitCodes computes the overall 0/1/2 exit code from step results.
+func SummarizeExitCodes(results []StepResult) int {
+	overall := 0
+	for _, r := range results {
+		if r.Code == 1 {
+			return 1
+		}
+		if r.Code == 2 && overall == 0 {
+			overall = 2
+		}
+	}
+	return overall
+}
+
+// ShouldAdvanceLastPass mirrors D2082's rule: the next daily run compares
+// against the last revision whose full daily step list all ran without a
+// non-benchmark failure.
+func ShouldAdvanceLastPass(planned []string, results []StepResult) bool {
+	if len(results) != len(planned) {
+		return false
+	}
+	for _, r := range results {
+		if r.Name == "bench" {
+			continue
+		}
+		if r.Code == 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// Runner executes tiers, steps, status, and accept-bench operations.
+type Runner struct {
+	Manifest Manifest
+	Config   *Config
+	RepoDir  string
+	StateDir string
+	OS       string
+	Stdout   io.Writer
+	Stderr   io.Writer
+	Now      func() time.Time
+
+	// ExecStep optionally overrides external command execution in tests.
+	ExecStep func(workDir string, extraEnv []string, out io.Writer, argv []string) int
+
+	// RunBenchFunc optionally overrides benchmark execution in tests.
+	RunBenchFunc func(workDir, base string, groups []string, outDir string, out io.Writer) int
+
+	// BenchProbe optionally overrides host power/load/process probes in tests.
+	BenchProbe BenchHostProbe
+
+	// ProbeHost optionally overrides host capability probing in tests.
+	ProbeHost func(host Host) (bool, string)
+
+	// lockPollInterval optionally overrides the 5s exclusive-lock poll interval in tests.
+	lockPollInterval time.Duration
+
+	// stopGrace optionally overrides the grace between SIGTERM and SIGKILL
+	// for a stopped step's process group in tests.
+	stopGrace time.Duration
+
+	// docker optionally overrides the docker CLI used to remove a session's
+	// containers in tests.
+	docker func(ctx context.Context, args ...string) ([]byte, error)
+
+	// remoteHooks optionally overrides remote Linux runner settings in tests.
+	remoteHooks *remoteLinuxHooks
+}
+
+func NewRunner(manifest Manifest, cfg *Config, repoDir string, stdout, stderr io.Writer) (*Runner, error) {
+	stateDir := cfg.Get("AMBI_TEST_STATE_DIR")
+	if stateDir == "" {
+		return nil, errors.New("AMBI_TEST_STATE_DIR is empty")
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create state dir %s: %w", stateDir, err)
+	}
+	absState, err := filepath.Abs(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	absRepo, err := filepath.Abs(repoDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Runner{
+		Manifest: manifest,
+		Config:   cfg,
+		RepoDir:  absRepo,
+		StateDir: absState,
+		OS:       runtime.GOOS,
+		Stdout:   stdout,
+		Stderr:   stderr,
+		Now:      time.Now,
+	}, nil
+}
+
+// ResolveSteps returns the ordered steps to execute, the run name for logs,
+// and whether the run counts as a complete daily run for state updates.
+func (r *Runner) ResolveSteps(explicitTier string) (tier Tier, steps []string, runName string, fullDaily bool, err error) {
+	if explicitTier == "" {
+		tier = TierCommit
+	} else {
+		tier = Tier(explicitTier)
+	}
+	var tierKey string
+	switch tier {
+	case TierCommit:
+		tierKey = "AMBI_TEST_STEPS_COMMIT"
+	case TierStage:
+		tierKey = "AMBI_TEST_STEPS_STAGE"
+	case TierDaily:
+		tierKey = "AMBI_TEST_STEPS_DAILY"
+	default:
+		return "", nil, "", false, fmt.Errorf("unknown tier or command %q; see scripts/test.sh -h", explicitTier)
+	}
+
+	if custom := r.Config.Fields("AMBI_TEST_STEPS"); len(custom) > 0 {
+		steps = custom
+		if explicitTier != "" {
+			runName = explicitTier + "-custom"
+		} else {
+			runName = "custom"
+		}
+	} else {
+		steps = r.Config.Fields(tierKey)
+		runName = string(tier)
+	}
+
+	for _, step := range steps {
+		if _, ok := findStep(r.Manifest, step); !ok {
+			return "", nil, "", false, fmt.Errorf("unknown step %q; see scripts/test.sh -h", step)
+		}
+	}
+	steps = orderExclusiveBeforeGUI(r.Manifest, steps)
+
+	dailySteps := orderExclusiveBeforeGUI(r.Manifest, r.Config.Fields("AMBI_TEST_STEPS_DAILY"))
+	fullDaily = tier == TierDaily && slices.Equal(steps, dailySteps)
+	return tier, steps, runName, fullDaily, nil
+}
+
+// RunTier executes commit, stage, or daily (or a custom AMBI_TEST_STEPS run).
+func (r *Runner) RunTier(explicitTier string) int {
+	tier, steps, runName, fullDaily, err := r.ResolveSteps(explicitTier)
+	if err != nil {
+		fmt.Fprintf(r.Stderr, "test.sh: %v\n", err)
+		return 1
+	}
+
+	revSpec := r.Config.Get("AMBI_TEST_REV")
+	if tier == TierDaily && revSpec == "" {
+		revSpec = r.Config.Get("AMBI_TEST_DAILY_REV")
+		if r.Config.Get("AMBI_TEST_DAILY_FETCH") == "1" && strings.HasPrefix(revSpec, "origin/") {
+			branch := strings.TrimPrefix(revSpec, "origin/")
+			refspec := fmt.Sprintf("+refs/heads/%s:refs/remotes/origin/%s", branch, branch)
+			if err := r.gitRun(r.RepoDir, "fetch", "-q", "origin", refspec); err != nil {
+				fmt.Fprintf(r.Stderr, "test.sh: git fetch %s: %v\n", revSpec, err)
+				return 1
+			}
+		}
+	}
+
+	stepTimeout, err := ParseStepTimeout(r.Config.Get("AMBI_TEST_STEP_TIMEOUT"))
+	if err != nil {
+		fmt.Fprintf(r.Stderr, "test.sh: %v\n", err)
+		return 1
+	}
+
+	workDir := r.RepoDir
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
+	defer cancelRoot()
+	var cleanups cleanupStack
+	signals := installCleanupSignalHandler(cancelRoot, &cleanups)
+	defer signals.stop()
+
+	if revSpec != "" {
+		rev, err := r.gitOutput(r.RepoDir, "rev-parse", "--verify", revSpec+"^{commit}")
+		if err != nil {
+			fmt.Fprintf(r.Stderr, "test.sh: invalid revision %q: %v\n", revSpec, err)
+			return 1
+		}
+		if fullDaily && r.Config.Get("AMBI_TEST_FORCE") != "1" {
+			if last, ok, err := ReadLastResult(r.StateDir); err == nil && ok && last.Rev == rev && last.matches(r.dailyPlan()) {
+				fmt.Fprintf(r.Stdout, "daily: %s already tested; AMBI_TEST_FORCE=1 runs it again\n", rev)
+				return r.dailyStatus(r.Stdout, last)
+			}
+		}
+
+		tmpDir, err := os.MkdirTemp("", "ambi-test.*")
+		if err != nil {
+			fmt.Fprintf(r.Stderr, "test.sh: create temp dir: %v\n", err)
+			return 1
+		}
+		treeDir := filepath.Join(tmpDir, "tree")
+		if err := r.gitRun(r.RepoDir, "worktree", "add", "--detach", "-q", treeDir, rev); err != nil {
+			os.RemoveAll(tmpDir)
+			fmt.Fprintf(r.Stderr, "test.sh: git worktree add %s: %v\n", rev, err)
+			return 1
+		}
+		var worktreeOnce sync.Once
+		cleanupWorktree := func() {
+			worktreeOnce.Do(func() {
+				_ = r.gitRun(r.RepoDir, "worktree", "remove", "--force", treeDir)
+				_ = os.RemoveAll(tmpDir)
+			})
+		}
+		unregWorktree := cleanups.push(cleanupWorktree)
+		defer func() {
+			cleanupWorktree()
+			unregWorktree()
+		}()
+
+		// Link untracked native libraries (falling back to the main repo via
+		// --git-common-dir when invoked from a linked worktree after verifying
+		// pinned dependency versions) so real-window tests do not skip.
+		linkThirdParty(r.RepoDir, treeDir, r.Stderr)
+		workDir = treeDir
+	}
+
+	// Keep macOS awake during long test runs.
+	if r.OS == "darwin" {
+		if path, err := exec.LookPath("caffeinate"); err == nil {
+			cmd := exec.Command(path, "-i", "-w", strconv.Itoa(os.Getpid()))
+			_ = cmd.Start()
+		}
+	}
+
+	// Determine base revision and changed files since merge base.
+	var base string
+	if tier == TierDaily {
+		if lp, ok, err := ReadStateLine(r.StateDir, "last-pass"); err == nil && ok {
+			base = lp
+		}
+	} else {
+		base = r.Config.Get("AMBI_TEST_BASE")
+	}
+
+	var mergeBase string
+	hasBase := false
+	if base != "" {
+		if mb, err := r.gitOutput(workDir, "merge-base", base, "HEAD"); err == nil && mb != "" {
+			mergeBase = mb
+			hasBase = true
+		}
+	}
+
+	var changed []string
+	if hasBase {
+		var err error
+		changed, err = ChangedFiles(workDir, mergeBase)
+		if err != nil {
+			fmt.Fprintf(r.Stderr, "test.sh: list changed files: %v\n", err)
+			return 1
+		}
+	}
+
+	headRev, _ := r.gitOutput(workDir, "rev-parse", "HEAD")
+	shortHead, _ := r.gitOutput(workDir, "rev-parse", "--short", "HEAD")
+	if shortHead == "" {
+		shortHead = "unknown"
+	}
+
+	logDir := filepath.Join(r.StateDir, "logs", fmt.Sprintf("%s-%s-%s", runName, r.Now().UTC().Format("20060102T150405Z"), shortHead))
+	if _, err := os.Stat(logDir); err == nil {
+		logDir = fmt.Sprintf("%s-%d", logDir, os.Getpid())
+	}
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		fmt.Fprintf(r.Stderr, "test.sh: create log dir %s: %v\n", logDir, err)
+		return 1
+	}
+
+	envText := r.buildEnvReport(workDir, runName, steps, headRev, base, mergeBase, changed)
+	_ = os.WriteFile(filepath.Join(logDir, "env.txt"), []byte(envText), 0o644)
+	changedText := ""
+	if len(changed) > 0 {
+		changedText = strings.Join(changed, "\n") + "\n"
+	}
+	_ = os.WriteFile(filepath.Join(logDir, "changed.txt"), []byte(changedText), 0o644)
+
+	// Print the header lines of env.txt (first 9 lines, matching test.sh).
+	envLines := strings.Split(strings.TrimSuffix(envText, "\n"), "\n")
+	headerCount := min(9, len(envLines))
+	for _, line := range envLines[:headerCount] {
+		fmt.Fprintln(r.Stdout, line)
+	}
+
+	keepGoing := r.Config.Get("AMBI_TEST_KEEP_GOING") == "1"
+	ctx := &stepContext{
+		session:   newSessionID(),
+		tier:      tier,
+		workDir:   workDir,
+		logDir:    logDir,
+		hasBase:   hasBase,
+		mergeBase: mergeBase,
+		changed:   changed,
+		headRev:   headRev,
+		cleanups:  &cleanups,
+	}
+	r.maybeStartRemoteLinuxPrestart(rootCtx, stepTimeout, steps, ctx)
+	defer func() {
+		if rem := ctx.consumeRemote(); rem != nil {
+			rem.stopAndWait()
+		}
+	}()
+
+	var results []StepResult
+	var summaryBuf bytes.Buffer
+	for _, stepName := range steps {
+		fmt.Fprintf(r.Stdout, "=== %s\n", stepName)
+		start := r.Now()
+		rawRC, note := r.runStepWithLog(rootCtx, stepTimeout, stepName, ctx, logDir, &cleanups)
+		elapsed := r.Now().Sub(start)
+		code, label := NormalizeExitCode(rawRC)
+		results = append(results, StepResult{
+			Name:    stepName,
+			Code:    code,
+			Label:   label,
+			Elapsed: elapsed,
+		})
+		if note != "" {
+			note = "  (" + note + ")"
+		}
+		fmt.Fprintf(&summaryBuf, "%-17s %-9s %6ds%s\n", stepName, label, int64(elapsed.Seconds()), note)
+		_ = os.WriteFile(filepath.Join(logDir, "summary"), summaryBuf.Bytes(), 0o644)
+
+		if rootCtx.Err() != nil {
+			break
+		}
+		if code == 1 && !keepGoing {
+			break
+		}
+	}
+
+	if rem := ctx.consumeRemote(); rem != nil {
+		rem.stopAndWait()
+		appendRemoteEnvReport(logDir, "", rem, rem.wait())
+	}
+
+	overall := SummarizeExitCodes(results)
+	// An interrupted run records nothing: its stopped steps did not fail.
+	recorded := signals.finish(func() {
+		if fullDaily {
+			r.recordDaily(overall, steps, results, headRev, logDir)
+		}
+	})
+	if !recorded {
+		fmt.Fprintf(r.Stdout, "=== interrupted (%s, logs in %s); no results recorded\n", runName, logDir)
+		return overall
+	}
+
+	fmt.Fprintf(r.Stdout, "=== summary (%s, logs in %s)\n", runName, logDir)
+	_, _ = r.Stdout.Write(summaryBuf.Bytes())
+	switch overall {
+	case 0:
+		fmt.Fprintln(r.Stdout, "test: pass")
+	case 2:
+		fmt.Fprintln(r.Stdout, "test: pass, with items for a person (see above)")
+	default:
+		fmt.Fprintln(r.Stdout, "test: FAIL")
+	}
+	return overall
+}
+
+// recordDaily writes a full daily run's last-result, bench-base and
+// last-pass state.
+func (r *Runner) recordDaily(overall int, steps []string, results []StepResult, headRev, logDir string) {
+	var resultLabel string
+	switch overall {
+	case 0:
+		resultLabel = "pass"
+	case 2:
+		resultLabel = "attention"
+	default:
+		resultLabel = "fail"
+	}
+	parts := make([]string, len(steps))
+	benchPassed := false
+	for i, name := range steps {
+		if i >= len(results) {
+			parts[i] = name + "=not-run"
+			continue
+		}
+		res := results[i]
+		parts[i] = fmt.Sprintf("%s=%d", res.Name, res.Code)
+		if res.Name == "bench" && res.Code == 0 {
+			benchPassed = true
+		}
+	}
+	_ = WriteLastResult(r.StateDir, LastResult{
+		Result: resultLabel,
+		Rev:    headRev,
+		Time:   r.Now().Unix(),
+		Plan:   r.dailyPlan(),
+		Steps:  strings.Join(parts, " "),
+		Log:    logDir,
+	})
+	if benchPassed {
+		_ = WriteStateLine(r.StateDir, "bench-base", headRev)
+	}
+	if ShouldAdvanceLastPass(steps, results) {
+		_ = WriteStateLine(r.StateDir, "last-pass", headRev)
+	}
+}
+
+type stepContext struct {
+	// ctx bounds the current step: it ends at the step timeout or on a
+	// shutdown signal.
+	ctx context.Context
+	// session labels the Docker containers the step starts
+	// (AMBI_TEST_SESSION), so they can be removed after the step.
+	session       string
+	tier          Tier
+	workDir       string
+	logDir        string
+	hasBase       bool
+	mergeBase     string
+	changed       []string
+	headRev       string
+	raceTriggered bool
+	// step is the name of the running step.
+	step     string
+	cleanups *cleanupStack
+	// notes collects what the current step reports in the summary line, such
+	// as a host the step skipped.
+	notes []string
+	// remote holds an optional pre-started remote Linux GUI task for this tier.
+	remote *remoteTask
+}
+
+func (c *stepContext) consumeRemote() *remoteTask {
+	if c == nil {
+		return nil
+	}
+	t := c.remote
+	c.remote = nil
+	return t
+}
+
+type cleanupEntry struct {
+	id uint64
+	fn func()
+}
+
+// cleanupStack maintains LIFO cleanup handlers shared with a single tier or
+// standalone benchmark signal handler so step cleanups run before worktree
+// teardown without signal-handler data races or preemption.
+type cleanupStack struct {
+	mu      sync.Mutex
+	nextID  uint64
+	entries []cleanupEntry
+}
+
+func (s *cleanupStack) push(fn func()) (unregister func()) {
+	if s == nil || fn == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	s.nextID++
+	id := s.nextID
+	s.entries = append(s.entries, cleanupEntry{id: id, fn: fn})
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		for i := len(s.entries) - 1; i >= 0; i-- {
+			if s.entries[i].id == id {
+				s.entries = append(s.entries[:i], s.entries[i+1:]...)
+				break
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *cleanupStack) runAll() {
+	if s == nil {
+		return
+	}
+	for {
+		s.mu.Lock()
+		n := len(s.entries)
+		if n == 0 {
+			s.mu.Unlock()
+			return
+		}
+		fn := s.entries[n-1].fn
+		s.entries = s.entries[:n-1]
+		s.mu.Unlock()
+		fn()
+	}
+}
+
+// signalHandler runs the cleanups on SIGINT, SIGTERM or SIGHUP (see
+// shutdownSignals): it cancels the run, which stops the running step's
+// process group, runs the cleanup stack, and exits with 128 plus the signal
+// number. A second signal exits at once.
+type signalHandler struct {
+	sigCh  chan os.Signal
+	doneCh chan struct{}
+
+	mu           sync.Mutex
+	stopped      bool
+	shuttingDown bool
+}
+
+func installCleanupSignalHandler(cancel context.CancelFunc, stack *cleanupStack) *signalHandler {
+	h := &signalHandler{sigCh: make(chan os.Signal, 2), doneCh: make(chan struct{})}
+	signal.Notify(h.sigCh, shutdownSignals()...)
+	go func() {
+		var sig os.Signal
+		select {
+		case <-h.doneCh:
+			return
+		case sig = <-h.sigCh:
+		}
+		if !h.beginShutdown() {
+			return
+		}
+		code := signalExitCode(sig)
+		go func() {
+			<-h.sigCh
+			os.Exit(code)
+		}()
+		if cancel != nil {
+			cancel()
+		}
+		stack.runAll()
+		os.Exit(code)
+	}()
+	return h
+}
+
+// beginShutdown marks the run as interrupted unless it already finished.
+func (h *signalHandler) beginShutdown() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopped {
+		return false
+	}
+	h.shuttingDown = true
+	return true
+}
+
+// finish runs fn, which records the run's results, unless a signal
+// interrupted the run; a signal arriving meanwhile waits for fn. It reports
+// whether fn ran.
+func (h *signalHandler) finish(fn func()) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.shuttingDown {
+		return false
+	}
+	fn()
+	return true
+}
+
+// stop uninstalls the handler. While a signal shutdown is in progress it does
+// not return: the handler exits the process once the cleanups are done, so
+// the run cannot exit with a step's status first.
+func (h *signalHandler) stop() {
+	h.mu.Lock()
+	h.stopped = true
+	down := h.shuttingDown
+	h.mu.Unlock()
+	if down {
+		select {}
+	}
+	signal.Stop(h.sigCh)
+	close(h.doneCh)
+}
+
+func raceScopeForTier(tier Tier) string {
+	if tier == TierStage {
+		return "stage"
+	}
+	return "full"
+}
+
+func (r *Runner) runStep(name string, ctx *stepContext, out io.Writer) int {
+	switch name {
+	case "check":
+		return r.execStepCmd(ctx, []string{"AMBI_REQUIRE_SOCKETS=1"}, out, []string{"scripts/check.sh"})
+
+	case "race":
+		ctx.raceTriggered = true
+		return r.execStepCmd(ctx, []string{"RACE=1", "RACE_SCOPE=" + raceScopeForTier(ctx.tier), "AMBI_REQUIRE_SOCKETS=1"}, out, []string{"scripts/check.sh"})
+
+	case "race-if-touched":
+		patStr := r.Config.Get("AMBI_TEST_RACE_PATTERN")
+		re, err := regexp.Compile(patStr)
+		if err != nil {
+			fmt.Fprintf(out, "race: invalid AMBI_TEST_RACE_PATTERN %q: %v\n", patStr, err)
+			return 1
+		}
+		needed, why := EvalConcurrency(
+			ctx.hasBase,
+			ctx.changed,
+			r.Config.Fields("AMBI_TEST_RACE_PATHS"),
+			re,
+			func(f string) ([]byte, error) { return readRepoFile(ctx.workDir, f) },
+			func(f string) ([]byte, error) { return readGitShowFile(ctx.workDir, ctx.mergeBase, f) },
+		)
+		if needed {
+			ctx.raceTriggered = true
+			fmt.Fprintf(out, "race: %s\n", why)
+			return r.execStepCmd(ctx, []string{"RACE=1", "RACE_SCOPE=" + raceScopeForTier(ctx.tier), "AMBI_REQUIRE_SOCKETS=1"}, out, []string{"scripts/check.sh"})
+		}
+		fmt.Fprintln(out, "race: no concurrency code changed, plain check (the daily run races everything)")
+		return r.execStepCmd(ctx, []string{"AMBI_REQUIRE_SOCKETS=1"}, out, []string{"scripts/check.sh"})
+
+	case "metrics":
+		return r.runMetrics(ctx, out)
+
+	case "layoutcheck":
+		return r.runLayoutCheck(ctx, true, out)
+
+	case "layoutcheck-if-touched":
+		patterns := r.Config.Fields("AMBI_TEST_LAYOUTCHECK_PATHS")
+		needed, why, err := EvalLayoutCheck(ctx.hasBase, ctx.changed, patterns)
+		if err != nil {
+			fmt.Fprintf(out, "layoutcheck: %v\n", err)
+			return 1
+		}
+		if !needed {
+			fmt.Fprintln(out, "layoutcheck: no layout or ui leaf code changed, skipped (daily runs it unconditionally)")
+			return 0
+		}
+		fmt.Fprintf(out, "layoutcheck: %s\n", why)
+		includeUI := !ctx.hasBase
+		if !includeUI {
+			uiMatched, _, err := EvalLayoutCheck(true, filterPrefix(ctx.changed, "ui/"), patterns)
+			if err != nil {
+				fmt.Fprintf(out, "layoutcheck: %v\n", err)
+				return 1
+			}
+			includeUI = uiMatched
+		}
+		return r.runLayoutCheck(ctx, includeUI, out)
+
+	case "notify":
+		return r.execStepCmd(ctx, nil, out, []string{"scripts/verify-notify.sh"})
+
+	case "fuzz":
+		return r.runFuzz(ctx, "", out)
+
+	case "fuzz-explore":
+		n, err := r.Config.Int("AMBI_TEST_FUZZ_RANDOM_SEEDS", 1)
+		if err != nil {
+			fmt.Fprintf(out, "fuzz: %v\n", err)
+			return 1
+		}
+		seeds, err := generateSeeds(n)
+		if err != nil {
+			fmt.Fprintf(out, "fuzz: generate seeds: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(out, "fuzz: extra seeds %s; a failure reruns with AMBI_INCREMENTAL_SEEDS=%s\n", seeds, seeds)
+		return r.runFuzz(ctx, seeds, out)
+
+	case "bench":
+		base := r.Config.Get("AMBI_TEST_BASE")
+		if ctx.tier == TierDaily {
+			bb, ok, err := ReadStateLine(r.StateDir, "bench-base")
+			if err != nil {
+				fmt.Fprintf(out, "bench: read bench-base: %v\n", err)
+				return 1
+			}
+			if !ok {
+				if err := WriteStateLine(r.StateDir, "bench-base", ctx.headRev); err != nil {
+					fmt.Fprintf(out, "bench: write bench-base: %v\n", err)
+					return 1
+				}
+				fmt.Fprintf(out, "bench: first daily run, baseline is now %s\n", ctx.headRev)
+				return 0
+			}
+			base = bb
+		}
+		benchOut := filepath.Join(ctx.logDir, "bench")
+		if r.RunBenchFunc != nil {
+			return r.RunBenchFunc(ctx.workDir, base, nil, benchOut, out)
+		}
+		return r.runBench(ctx.ctx, ctx.workDir, base, nil, benchOut, string(ctx.tier), ctx.cleanups, out)
+
+	case "gui":
+		return r.runGUI(ctx, out)
+
+	case "gui-if-touched":
+		return r.runGUIIfTouched(ctx, out)
+
+	case "daily-status":
+		return r.CheckDailyStatus(out)
+
+	case "profile-overhead":
+		release, ok := r.holdExclusiveLock(ctx, name, out)
+		if !ok {
+			return 1
+		}
+		defer release()
+		return r.execStepCmd(ctx, nil, out, []string{"scripts/profile-selfcheck.sh", r.Config.Get("AMBI_TEST_PROFILE_ROUNDS")})
+
+	case "loads":
+		argv := r.Config.Fields("AMBI_TEST_LOADS")
+		if len(argv) == 0 {
+			fmt.Fprintln(out, "loads: AMBI_TEST_LOADS is empty")
+			return 1
+		}
+		release, ok := r.holdExclusiveLock(ctx, name, out)
+		if !ok {
+			return 1
+		}
+		defer release()
+		loadOut := filepath.Join(ctx.logDir, "loads")
+		fmt.Fprintf(out, "loads: run directories and matrix.md in %s\n", loadOut)
+		env := []string{"AMBI_LOAD_OUT=" + loadOut, "AMBI_LOAD_DURATION=" + r.Config.Get("AMBI_TEST_LOAD_DURATION")}
+		return r.execStepCmd(ctx, env, out, argv)
+
+	default:
+		fmt.Fprintf(out, "test.sh: unknown step %q\n", name)
+		return 1
+	}
+}
+
+// holdExclusiveLock takes the machine-wide exclusive lock for a
+// noise-sensitive step. The returned release is idempotent with the cleanup
+// that a shutdown runs.
+func (r *Runner) holdExclusiveLock(ctx *stepContext, step string, out io.Writer) (release func(), ok bool) {
+	benchWait, err := parseBenchWait(r.Config.Get("AMBI_TEST_BENCH_WAIT"))
+	if err != nil {
+		fmt.Fprintf(out, "%s: AMBI_TEST_BENCH_WAIT=%q: %v\n", step, r.Config.Get("AMBI_TEST_BENCH_WAIT"), err)
+		return nil, false
+	}
+	lockWait, err := ResolveLockWait(r.Config, benchWait)
+	if err != nil {
+		fmt.Fprintf(out, "%s: AMBI_TEST_LOCK_WAIT=%q: %v\n", step, r.Config.Get("AMBI_TEST_LOCK_WAIT"), err)
+		return nil, false
+	}
+	lockPath := ResolveExclusiveLockPath(r.Config)
+	meta := BuildLockMeta(ctx.workDir, step, string(ctx.tier), ctx.headRev, r.Now())
+	lock, err := acquireLockWith(lockPath, true, meta, lockWait, r.lockPollInterval, out, r.Now, time.Sleep)
+	if err != nil {
+		fmt.Fprintf(out, "%s: %v\n", step, err)
+		return nil, false
+	}
+	unregLock := ctx.cleanups.push(func() { lock.Release() })
+	return func() {
+		lock.Release()
+		unregLock()
+	}, true
+}
+
+// metricsPass is one go test run of the metrics step: NAME=VALUE
+// environment words, then go test flags and packages.
+type metricsPass struct {
+	env  []string
+	args []string
+}
+
+func (r *Runner) runMetrics(ctx *stepContext, out io.Writer) int {
+	baseArgs := []string{}
+	if ctx.raceTriggered {
+		baseArgs = append(baseArgs, "-race")
+	}
+	baseArgs = append(baseArgs, "-count=1", "-tags", "ambi_metrics")
+	withArgs := func(env []string, more ...string) metricsPass {
+		return metricsPass{env: env, args: append(slices.Clone(baseArgs), more...)}
+	}
+
+	targetOS := r.OS
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+
+	var passes []metricsPass
+	if r.Config.Get("AMBI_TEST_METRICS_ALL") == "1" {
+		passes = append(passes, withArgs(nil, "./ui", "./internal/gpu", "./internal/cmd/profile-summary"))
+	} else {
+		for _, pkg := range []string{"./ui", "./internal/gpu"} {
+			pkgDir := filepath.Join(ctx.workDir, filepath.FromSlash(strings.TrimPrefix(pkg, "./")))
+			tests, err := DiscoverMetricsTestsForPlatform(pkgDir, targetOS, runtime.GOARCH)
+			if err != nil {
+				fmt.Fprintf(out, "metrics: discover %s: %v\n", pkg, err)
+				return 1
+			}
+			if len(tests) == 0 {
+				fmt.Fprintf(out, "metrics: discovered 0 ambi_metrics tests in %s\n", pkg)
+				return 1
+			}
+			passes = append(passes, withArgs(nil, "-run", FormatTestRunRegex(tests), pkg))
+		}
+		passes = append(passes, withArgs(nil, "./internal/cmd/profile-summary"))
+	}
+	platform, err := platformMetricsPasses(ctx.workDir, targetOS)
+	if err != nil {
+		fmt.Fprintf(out, "metrics: %v\n", err)
+		return 1
+	}
+	for _, pp := range platform {
+		passes = append(passes, withArgs(nil, pp...))
+	}
+	if ctx.raceTriggered {
+		// Cover the cross-cutting concurrency intersection under -race +
+		// -tags ambi_metrics + AMBI_VERIFY_INCREMENTAL=1 without re-running the
+		// entire non-concurrent ui suite under -race.
+		incEnv := []string{"AMBI_VERIFY_INCREMENTAL=1"}
+		concRegex := "^(TestThreadedRender|TestShutdownSkipsFontSystemClose|TestFallbackToInline|TestAgent|TestHeadlessClose|TestImageSource|TestImageURL|TestDerivedApplicationOwnership)"
+		passes = append(passes,
+			withArgs(incEnv, "-run", concRegex, "./ui"),
+			withArgs(incEnv, "-run", "^TestIncrementalRandomChanges$/^threaded$", "./ui"))
+	}
+
+	if treeHasGoTest(ctx.workDir) {
+		// One gotest call: the runs share the shard pool and the exclusive
+		// phase (D3403 stage 3, D3411).
+		argv := []string{"scripts/test.sh", "gotest"}
+		for i, mp := range passes {
+			if i > 0 {
+				argv = append(argv, "---")
+			}
+			argv = append(append(argv, mp.env...), mp.args...)
+		}
+		return r.execStepCmd(ctx, nil, out, argv)
+	}
+	// A tree from before gotest (AMBI_TEST_REV): one go test after another.
+	for _, mp := range passes {
+		if rc := r.execStepCmd(ctx, mp.env, out, append([]string{"go", "test"}, mp.args...)); rc != 0 {
+			return rc
+		}
+	}
+	return 0
+}
+
+// treeHasGoTest reports whether the tree under test has the gotest
+// subcommand of scripts/test.sh.
+func treeHasGoTest(workDir string) bool {
+	_, err := os.Stat(filepath.Join(workDir, "internal", "cmd", "ambi-test", "gotest.go"))
+	return err == nil
+}
+
+// platformMetricsPasses returns the go test flags and package of the
+// platform frame-signal metrics runs for goos.
+func platformMetricsPasses(workDir, goos string) ([][]string, error) {
+	var pkgs [][2]string
+	switch goos {
+	case "darwin":
+		pkgs = [][2]string{{"./internal/platform/darwin", "TestLinkFrameSignal"}}
+	case "linux":
+		pkgs = [][2]string{{"./internal/platform/wayland", "TestFrameSignal"}, {"./internal/platform/x11", "TestX11FrameSignal"}}
+	}
+	var out [][]string
+	for _, p := range pkgs {
+		run, err := platformMetricsRun(workDir, p[0], goos, p[1])
+		if err != nil {
+			return nil, fmt.Errorf("discover %s: %w", p[0], err)
+		}
+		out = append(out, []string{"-run", run, p[0]})
+	}
+	return out, nil
+}
+
+// platformMetricsRun returns the -run pattern for a platform package: its
+// frame-signal test plus the tests compiled only with ambi_metrics there
+// (the ADR-080 presentation feedback tests).
+func platformMetricsRun(workDir, pkg, goos, frameSignalTest string) (string, error) {
+	tests, err := DiscoverMetricsTestsForPlatform(filepath.Join(workDir, filepath.FromSlash(strings.TrimPrefix(pkg, "./"))), goos, runtime.GOARCH)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if len(tests) == 0 {
+		return "^" + frameSignalTest + "$", nil
+	}
+	return FormatTestRunRegex(append(tests, frameSignalTest)), nil
+}
+
+func (r *Runner) runLayoutCheck(ctx *stepContext, includeUI bool, out io.Writer) int {
+	extra := []string{"AMBI_LAYOUT_SEEDS=" + r.Config.Get("AMBI_TEST_LAYOUTCHECK_SEEDS")}
+	timeout := r.Config.Get("AMBI_TEST_LAYOUTCHECK_TIMEOUT")
+	if rc := r.execStepCmd(ctx, extra, out, []string{
+		"go", "test",
+		"-tags", "ambi_layoutcheck",
+		"-count=1",
+		"-timeout", timeout,
+		"./internal/layout",
+	}); rc != 0 {
+		return rc
+	}
+	if !includeUI {
+		return 0
+	}
+	return r.execStepCmd(ctx, extra, out, []string{
+		"go", "test",
+		"-tags", "ambi_layoutcheck",
+		"-count=1",
+		"-timeout", timeout,
+		"./ui",
+	})
+}
+
+func filterPrefix(files []string, prefix string) []string {
+	var out []string
+	for _, f := range files {
+		if strings.HasPrefix(f, prefix) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func (r *Runner) runFuzz(ctx *stepContext, seeds string, out io.Writer) int {
+	extra := []string{"AMBI_INCREMENTAL_STEPS=" + r.Config.Get("AMBI_TEST_FUZZ_STEPS")}
+	if seeds != "" {
+		extra = append(extra, "AMBI_INCREMENTAL_SEEDS="+seeds)
+	}
+	return r.execStepCmd(ctx, extra, out, []string{
+		"go", "test", "./ui",
+		"-run", r.Config.Get("AMBI_TEST_FUZZ_TESTS"),
+		"-count=1",
+		"-timeout", r.Config.Get("AMBI_TEST_FUZZ_TIMEOUT"),
+		"-v",
+	})
+}
+
+type guiTarget struct {
+	osName string
+	host   Host
+	cmd    []string
+	// env is added to the command's environment (the Docker daemon of a
+	// Linux container target).
+	env           []string
+	isRemoteLinux bool
+	remoteTask    *remoteTask
+	remotePlan    linuxGUIPlan
+}
+
+func (r *Runner) probeHost(host Host) (bool, string) {
+	if r.ProbeHost != nil {
+		return r.ProbeHost(host)
+	}
+	return ProbeHost(host, r.Config)
+}
+
+func (r *Runner) localOS() string {
+	if r.OS != "" {
+		return r.OS
+	}
+	return runtime.GOOS
+}
+
+func (r *Runner) runGUI(ctx *stepContext, out io.Writer) int {
+	return r.runGUITargets(ctx, "gui", guiTargetOSes, false, GUIPlan{}, out)
+}
+
+func (r *Runner) runGUIIfTouched(ctx *stepContext, out io.Writer) int {
+	plan, err := EvalGUI(
+		ctx.hasBase,
+		ctx.changed,
+		r.localOS(),
+		r.Config.Fields("AMBI_TEST_GUI_PATHS"),
+		map[string][]string{
+			"darwin":  r.Config.Fields("AMBI_TEST_GUI_PATHS_DARWIN"),
+			"linux":   r.Config.Fields("AMBI_TEST_GUI_PATHS_LINUX"),
+			"windows": r.Config.Fields("AMBI_TEST_GUI_PATHS_WINDOWS"),
+		},
+	)
+	if err != nil {
+		fmt.Fprintf(out, "gui: %v\n", err)
+		return 1
+	}
+	for _, h := range plan.Hits {
+		if h.Target == "all" {
+			fmt.Fprintf(out, "gui: real windows on every OS (%s)\n", h.Reason)
+		} else {
+			fmt.Fprintf(out, "gui: real windows on %s (%s)\n", h.Target, h.Reason)
+		}
+	}
+	if !plan.RunLocal && len(plan.ManualOSes) == 0 {
+		fmt.Fprintln(out, "gui: no platform or window code changed; the Headless tests cover the rest")
+		return 0
+	}
+
+	need := make(map[string]bool, len(guiTargetOSes))
+	if plan.RunLocal {
+		need[r.localOS()] = true
+	}
+	for _, m := range plan.ManualOSes {
+		need[m] = true
+	}
+	var ordered []string
+	for _, osName := range guiTargetOSes {
+		if need[osName] {
+			ordered = append(ordered, osName)
+		}
+	}
+	return r.runGUITargets(ctx, "gui-if-touched", ordered, true, plan, out)
+}
+
+func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string, narrowLinux bool, plan GUIPlan, out io.Writer) int {
+	localOS := r.localOS()
+
+	var targets []guiTarget
+	var manualOSes []string
+	arm64Skipped := false
+	arm64SkipReason := ""
+	addLocalTarget := func(targetOS string, targetHost Host, cmdFields, extraEnv []string) bool {
+		if targetHost != HostLocal {
+			if ok, reason := r.probeHost(targetHost); !ok {
+				fmt.Fprintf(out, "gui: skipping %s (%s)\n", targetOS, reason)
+				ctx.notes = append(ctx.notes, fmt.Sprintf("%s skipped: %s", targetOS, reason))
+				manualOSes = append(manualOSes, targetOS)
+				if targetOS == "linux-arm64" {
+					arm64Skipped = true
+					arm64SkipReason = reason
+				}
+				return false
+			}
+		}
+		targets = append(targets, guiTarget{
+			osName: targetOS,
+			host:   targetHost,
+			cmd:    cmdFields,
+			env:    extraEnv,
+		})
+		return true
+	}
+
+	for _, osName := range oses {
+		if osName == "linux" {
+			linuxPlan := r.resolveLinuxGUIPlan(ctx.workDir, ctx.hasBase, ctx.changed, narrowLinux, plan)
+			if !linuxPlan.enabled {
+				manualOSes = append(manualOSes, osName)
+				continue
+			}
+			if linuxPlan.useRemote {
+				targets = append(targets, guiTarget{
+					osName:        "linux",
+					host:          HostLinux,
+					isRemoteLinux: true,
+					remotePlan:    linuxPlan,
+				})
+				if linuxPlan.addLocalArm64 {
+					fmt.Fprintf(out, "gui: linux native layer touched (%s); running local arm64 alongside remote amd64\n", linuxPlan.nativeHitReason)
+					addLocalTarget("linux-arm64", HostLinux, linuxPlan.localArm64Cmd, r.linuxDockerEnv())
+				}
+				continue
+			}
+
+			cmdFields := linuxPlan.localDirectCmd
+			targetHost := HostLinux
+			if localOS == "linux" && filepath.Base(cmdFields[0]) != "container-test.sh" {
+				targetHost = HostLocal
+			}
+			var env []string
+			if targetHost == HostLinux {
+				env = r.linuxDockerEnv()
+			}
+			addLocalTarget(osName, targetHost, cmdFields, env)
+			continue
+		}
+
+		envKey := "AMBI_TEST_GUI_" + strings.ToUpper(osName)
+		cmdFields := r.Config.Fields(envKey)
+		if len(cmdFields) == 0 {
+			manualOSes = append(manualOSes, osName)
+			continue
+		}
+
+		var targetHost Host
+		canRun := true
+		switch osName {
+		case "darwin":
+			if localOS != "darwin" {
+				canRun = false
+			} else {
+				targetHost = HostLocal
+			}
+		case "windows":
+			if localOS == "windows" && filepath.Base(cmdFields[0]) != "vm-test.sh" {
+				targetHost = HostLocal
+			} else {
+				targetHost = HostWindows
+			}
+		default:
+			if localOS != osName {
+				canRun = false
+			} else {
+				targetHost = HostLocal
+			}
+		}
+		if !canRun {
+			manualOSes = append(manualOSes, osName)
+			continue
+		}
+		addLocalTarget(osName, targetHost, cmdFields, nil)
+	}
+
+	overall := 0
+	if len(targets) > 0 {
+		remoteAttached := false
+		if slices.ContainsFunc(targets, func(t guiTarget) bool { return t.isRemoteLinux }) {
+			defer func() {
+				if !remoteAttached {
+					if rem := ctx.consumeRemote(); rem != nil {
+						rem.stopAndWait()
+						appendRemoteEnvReport(ctx.logDir, stepName, rem, rem.wait())
+					}
+				}
+			}()
+		}
+		benchWait, waitErr := parseBenchWait(r.Config.Get("AMBI_TEST_BENCH_WAIT"))
+		if waitErr != nil {
+			fmt.Fprintf(out, "gui: AMBI_TEST_BENCH_WAIT=%q: %v\n", r.Config.Get("AMBI_TEST_BENCH_WAIT"), waitErr)
+			return 1
+		}
+		lockWait, waitErr := ResolveLockWait(r.Config, benchWait)
+		if waitErr != nil {
+			fmt.Fprintf(out, "gui: AMBI_TEST_LOCK_WAIT=%q: %v\n", r.Config.Get("AMBI_TEST_LOCK_WAIT"), waitErr)
+			return 1
+		}
+		if ctx.ctx != nil {
+			if dl, ok := ctx.ctx.Deadline(); ok {
+				rem := time.Until(dl)
+				if rem <= 0 {
+					return 1
+				}
+				lockWait = min(lockWait, rem)
+			}
+		}
+		lockPath := ResolveExclusiveLockPath(r.Config)
+		meta := BuildLockMeta(ctx.workDir, stepName, string(ctx.tier), ctx.headRev, r.Now())
+		lock, lockErr := acquireLockWith(lockPath, false, meta, lockWait, r.lockPollInterval, out, r.Now, time.Sleep)
+		if lockErr != nil {
+			fmt.Fprintf(out, "gui: %v\n", lockErr)
+			return 1
+		}
+		unregLock := ctx.cleanups.push(func() { lock.Release() })
+		defer func() {
+			lock.Release()
+			unregLock()
+		}()
+
+		for i := range targets {
+			if !targets[i].isRemoteLinux {
+				continue
+			}
+			rem := ctx.consumeRemote()
+			prevSess := ""
+			if rem != nil && !slices.Equal(rem.groups, targets[i].remotePlan.groups) {
+				prevSess = rem.session
+				rem.stopAndWait()
+				appendRemoteEnvReport(ctx.logDir, stepName+"-prestarted", rem, rem.wait())
+				rem = nil
+			}
+			if rem == nil {
+				sess := newSessionID()
+				for sess == prevSess {
+					sess = newSessionID()
+				}
+				workDir := ctx.workDir
+				if workDir == "" {
+					workDir = r.RepoDir
+				}
+				var taskErr error
+				rem, taskErr = r.newRemoteTask(sess, workDir, r.RepoDir, r.Config.Get("AMBI_TEST_REV"), ctx.logDir, r.remoteStepTimeout(), targets[i].remotePlan.groups)
+				if taskErr != nil {
+					fmt.Fprintf(out, "gui: remote linux setup error: %v\n", taskErr)
+					return 1
+				}
+				rem.start(ctx.ctx, ctx.cleanups)
+			}
+			targets[i].remoteTask = rem
+			remoteAttached = true
+		}
+
+		outcomes := make([]guiOutcome, len(targets))
+		var wg sync.WaitGroup
+		for i, tgt := range targets {
+			outcomes[i].osName = tgt.osName
+			wg.Add(1)
+			go func(o *guiOutcome, t guiTarget) {
+				defer wg.Done()
+				if t.isRemoteLinux {
+					o.code = r.runRemoteGUITarget(ctx, stepName, t, o)
+					return
+				}
+				o.code = r.runGUITarget(ctx, stepName, t, o)
+			}(&outcomes[i], tgt)
+		}
+		wg.Wait()
+
+		var arm64Outcome *guiOutcome
+		for i := range outcomes {
+			if outcomes[i].osName == "linux-arm64" {
+				arm64Outcome = &outcomes[i]
+				break
+			}
+		}
+		for i := range outcomes {
+			o := &outcomes[i]
+			if o.needsDeferredFallback {
+				r.applyDeferredArm64Fallback(o, arm64Outcome, arm64Skipped, arm64SkipReason)
+			}
+			if o.skipManual != "" {
+				manualOSes = append(manualOSes, o.skipManual)
+			}
+			if len(o.notes) > 0 {
+				ctx.notes = append(ctx.notes, o.notes...)
+			}
+			if o.remoteTask != nil {
+				appendRemoteEnvReport(ctx.logDir, stepName, o.remoteTask, o.remoteOut)
+			}
+		}
+
+		for i := range outcomes {
+			o := &outcomes[i]
+			fmt.Fprintf(out, "=== gui (%s)\n", o.osName)
+			_, _ = out.Write(o.log.Bytes())
+			if o.logPath != "" {
+				if data, err := os.ReadFile(o.logPath); err != nil {
+					fmt.Fprintf(out, "gui: read %s: %v\n", o.logPath, err)
+					o.code = 1
+				} else {
+					_, _ = out.Write(data)
+				}
+			}
+			if o.code == 1 {
+				overall = 1
+			} else if o.code == 2 && overall == 0 {
+				overall = 2
+			}
+		}
+	}
+
+	if len(manualOSes) > 0 {
+		fmt.Fprintf(out, "gui: also run the real-window tests on: %s\n", strings.Join(manualOSes, " "))
+		if overall != 1 {
+			overall = 2
+		}
+	}
+	return overall
+}
+
+type guiOutcome struct {
+	osName                string
+	code                  int
+	logPath               string
+	log                   bytes.Buffer
+	notes                 []string
+	skipManual            string
+	remoteTask            *remoteTask
+	remoteOut             remoteOutcome
+	needsDeferredFallback bool
+}
+
+func (r *Runner) runRemoteGUITarget(ctx *stepContext, stepName string, t guiTarget, o *guiOutcome) int {
+	remOut := t.remoteTask.waitContext(ctx.ctx)
+	o.remoteTask = t.remoteTask
+	o.remoteOut = remOut
+
+	treeHash, snapCommit, leftovers, fallback, prepared, _, _ := t.remoteTask.snapshotInfo()
+	fmt.Fprintf(&o.log, "remote linux host=%s arch=amd64 groups=%s\n", t.remoteTask.cfg.Host, strings.Join(t.remoteTask.groups, " "))
+	if treeHash != "" {
+		fmt.Fprintf(&o.log, "remote tree=%s snapshot=%s\n", treeHash, snapCommit)
+	}
+	if prepared {
+		fmt.Fprintln(&o.log, "remote image prepared (non-unattended prepare completed)")
+	}
+	if leftovers != "" {
+		safeLeft := sanitizeRemoteError(leftovers)
+		fmt.Fprintf(&o.log, "gui: 预清扫发现遗留: %s\n", safeLeft)
+		o.notes = append(o.notes, "linux 遗留: "+safeLeft)
+	}
+	for _, line := range remOut.summaryLines {
+		fmt.Fprintln(&o.log, line)
+	}
+	if remOut.logFetchErr != nil {
+		safeFetch := sanitizeRemoteError(remOut.logFetchErr.Error())
+		fmt.Fprintf(&o.log, "gui: WARN fetch remote full log failed (preserving outcome %s): %s\n", remOut.class, safeFetch)
+		o.notes = append(o.notes, "linux full log fetch failed: "+safeFetch)
+	}
+	if remOut.logSaveErr != nil {
+		fmt.Fprintf(&o.log, "gui: write remote linux-gui.log failed: %v\n", remOut.logSaveErr)
+		return 1
+	}
+	if remOut.logSavedPath != "" {
+		fmt.Fprintf(&o.log, "remote full log saved: %s\n", remOut.logSavedPath)
+	}
+
+	safeNote := sanitizeRemoteError(remOut.note)
+	switch remOut.class {
+	case remoteOutcomePass:
+		if remOut.logFetchErr != nil {
+			o.skipManual = "linux"
+			return 2
+		}
+		return 0
+	case remoteOutcomeAttention:
+		if safeNote != "" {
+			fmt.Fprintf(&o.log, "gui: linux (remote) %s\n", safeNote)
+			o.notes = append(o.notes, "linux: "+safeNote)
+		}
+		return 2
+	case remoteOutcomeCancelled:
+		return 1
+	case remoteOutcomeTestFail, remoteOutcomeTimeout, remoteOutcomeOOM:
+		fmt.Fprintf(&o.log, "gui: linux (remote %s) failed [%s]: %s\n", t.remoteTask.cfg.Host, remOut.class, safeNote)
+		_, _ = io.WriteString(&o.log, formatRemoteReproduceLines(t.remoteTask))
+		if remOut.class == remoteOutcomeTimeout {
+			o.notes = append(o.notes, "linux: 超时")
+		} else if remOut.class == remoteOutcomeOOM {
+			o.notes = append(o.notes, "linux: OOM")
+		} else {
+			o.notes = append(o.notes, "linux: "+safeNote)
+		}
+		return 1
+	case remoteOutcomeInfraFail:
+		fmt.Fprintf(&o.log, "gui: remote linux infrastructure failure: %s\n", safeNote)
+		if fallback == "fail" {
+			fmt.Fprintln(&o.log, "gui: skipping linux (remote infrastructure failure; AMBI_TEST_REMOTE_LINUX_FALLBACK=fail)")
+			o.notes = append(o.notes, "linux skipped: "+safeNote)
+			o.skipManual = "linux"
+			return 2
+		}
+
+		if t.remotePlan.addLocalArm64 {
+			o.needsDeferredFallback = true
+			return 2
+		}
+
+		// Verify local colima availability before claiming fallback was executed.
+		if ok, probeReason := r.probeHost(HostLinux); !ok {
+			fbMsg := sanitizeRemoteError(fmt.Sprintf("local colima unavailable (%s)", probeReason))
+			t.remoteTask.setFallbackNote(fbMsg)
+			o.remoteOut.fallbackNote = fbMsg
+			fmt.Fprintf(&o.log, "gui: skipping linux fallback (%s) after remote failure (%s)\n", sanitizeRemoteError(probeReason), safeNote)
+			o.notes = append(o.notes, "linux fallback skipped: "+sanitizeRemoteError(probeReason))
+			o.skipManual = "linux"
+			return 2
+		}
+
+		reason := fmt.Sprintf("已回退 (%s)", safeNote)
+		t.remoteTask.markFallbackUsed(safeNote)
+		o.remoteOut.fallbackUsed = true
+		o.remoteOut.fallbackNote = safeNote
+		fmt.Fprintf(&o.log, "gui: linux %s -> running on local colima\n", reason)
+		o.notes = append(o.notes, "linux "+reason)
+
+		fbTarget := guiTarget{
+			osName: "linux",
+			host:   HostLinux,
+			cmd:    t.remotePlan.localFallbackCmd,
+			env:    r.linuxDockerEnv(),
+		}
+		return r.runGUITarget(ctx, stepName, fbTarget, o)
+	default:
+		return 1
+	}
+}
+
+func (r *Runner) applyDeferredArm64Fallback(o *guiOutcome, arm64Outcome *guiOutcome, arm64Skipped bool, arm64SkipReason string) {
+	safeNote := sanitizeRemoteError(o.remoteOut.note)
+	if arm64Skipped || arm64Outcome == nil {
+		fbMsg := sanitizeRemoteError(fmt.Sprintf("local colima unavailable (%s)", arm64SkipReason))
+		if !arm64Skipped && arm64Outcome == nil {
+			fbMsg = "local colima arm64 did not run"
+		}
+		o.remoteTask.setFallbackNote(fbMsg)
+		o.remoteOut.fallbackNote = fbMsg
+		fmt.Fprintf(&o.log, "gui: skipping linux fallback; %s (remote: %s)\n", fbMsg, safeNote)
+		o.notes = append(o.notes, "linux fallback skipped: "+fbMsg)
+		o.skipManual = "linux"
+		o.code = 2
+		return
+	}
+
+	reason := fmt.Sprintf("已回退 (%s)", safeNote)
+	o.remoteTask.markFallbackUsed(safeNote)
+	o.remoteOut.fallbackUsed = true
+	o.remoteOut.fallbackNote = safeNote
+	o.notes = append(o.notes, "linux "+reason)
+	fmt.Fprintf(&o.log, "gui: linux %s; covered by concurrent local colima arm64 run (exit %d)\n", reason, arm64Outcome.code)
+	o.code = arm64Outcome.code
+}
+
+// runGUITarget runs one host's real-window command with its output in
+// <logDir>/<step>-<os>.log (or o.log without a log directory). After a Linux
+// container run, timed out or interrupted too, the containers labelled with
+// the run's session are removed.
+func (r *Runner) runGUITarget(ctx *stepContext, stepName string, t guiTarget, o *guiOutcome) int {
+	var w io.Writer = &o.log
+	var f *os.File
+	if ctx.logDir != "" {
+		o.logPath = filepath.Join(ctx.logDir, fmt.Sprintf("%s-%s.log", stepName, t.osName))
+		var err error
+		if f, err = os.Create(o.logPath); err != nil {
+			fmt.Fprintf(&o.log, "gui: create %s: %v\n", o.logPath, err)
+			o.logPath = ""
+			return 1
+		}
+		w = f
+	}
+	removeContainers, unregRemove := func() {}, func() {}
+	if t.host == HostLinux {
+		var once sync.Once
+		removeContainers = func() { once.Do(func() { r.removeSessionContainers(ctx.session, t.env, w) }) }
+		unregRemove = ctx.cleanups.push(removeContainers)
+	}
+	rc := r.execStepCmd(ctx, t.env, w, t.cmd)
+	removeContainers()
+	unregRemove()
+	code, _ := NormalizeExitCode(rc)
+	if f != nil {
+		if err := errors.Join(f.Sync(), f.Close()); err != nil {
+			fmt.Fprintf(&o.log, "gui: write %s: %v\n", o.logPath, err)
+			code = 1
+		}
+	}
+	return code
+}
+
+func isLinuxWPEOnlyFile(f string) bool {
+	return strings.HasPrefix(f, "internal/platform/linuxwpe/") ||
+		strings.HasPrefix(f, "scripts/linux/wpe-") ||
+		f == "scripts/linux/build-wpe-runtime.sh" ||
+		strings.HasPrefix(f, "e2e/gui_webview_linux") ||
+		f == "internal/platform/wayland/webview_linux.go" ||
+		f == "internal/platform/wayland/webview_linux_test.go" ||
+		f == "internal/platform/x11/webview_linux.go" ||
+		f == "internal/platform/x11/webview_linux_test.go" ||
+		strings.HasPrefix(f, "ui/webview")
+}
+
+// The platform loops poll and dispatch WPE alongside native events. Changes
+// to those loops or the AT-SPI bridge need both native and WPE coverage.
+func isSharedLinuxWPEFile(f string) bool {
+	switch f {
+	case "internal/platform/wayland/platform_linux.go", "internal/platform/x11/platform_linux.go",
+		"internal/platform/wayland/accessibility_linux.go", "internal/platform/x11/accessibility_linux.go",
+		"internal/platform/wayland/services_linux.go", "internal/platform/x11/xsettings_linux.go",
+		"internal/platform/linuxdesktop/atspi_linux.go", "internal/platform/linuxdesktop/settings_linux.go",
+		"internal/platform/linuxdesktop/services_linux.go":
+		return true
+	}
+	return false
+}
+
+func narrowLinuxGUICmd(cmd []string, plan GUIPlan, hasBase bool, changed []string, linuxPatterns []string) []string {
+	out := slices.Clone(cmd)
+	if len(out) < 2 || filepath.Base(out[0]) != "container-test.sh" || out[len(out)-1] != "all" {
+		return out
+	}
+	if !hasBase {
+		return append(out, "wpe")
+	}
+
+	hasWPE := false
+	for _, f := range changed {
+		if isLinuxWPEOnlyFile(f) || isSharedLinuxWPEFile(f) {
+			hasWPE = true
+			break
+		}
+	}
+
+	for _, h := range plan.Hits {
+		if h.Target == "all" {
+			if hasWPE {
+				return append(out, "wpe")
+			}
+			return out
+		}
+	}
+
+	var linuxRegexes []*regexp.Regexp
+	for _, p := range linuxPatterns {
+		if re, err := regexp.Compile("^" + p); err == nil {
+			linuxRegexes = append(linuxRegexes, re)
+		}
+	}
+	isLinuxFile := func(f string) bool {
+		for _, re := range linuxRegexes {
+			if re.MatchString(f) {
+				return true
+			}
+		}
+		return false
+	}
+
+	nonWPEGroup := ""
+	expandNonWPEAll := false
+	for _, f := range changed {
+		if !isLinuxFile(f) {
+			continue
+		}
+		if isLinuxWPEOnlyFile(f) {
+			continue
+		}
+		var mapped string
+		switch {
+		case f == "internal/platform/x11/titlebar_linux.go",
+			f == "internal/platform/x11/titlebar_linux_test.go",
+			f == "scripts/linux/x11-test.sh":
+			mapped = "x11-wm"
+		case f == "internal/platform/x11/im_linux.go",
+			f == "internal/platform/x11/preedit_linux.go",
+			f == "internal/platform/x11/xim_linux_test.go",
+			f == "scripts/linux/ime-test.sh",
+			f == "scripts/linux/ime.Dockerfile",
+			strings.HasPrefix(f, "e2e/ime/"):
+			mapped = "ime"
+		case strings.HasPrefix(f, "internal/platform/x11/"),
+			strings.HasPrefix(f, "scripts/linux/atspi-"):
+			mapped = "x11"
+		case f == "scripts/linux/wayland-ime-test.sh":
+			mapped = "wayland-ime"
+		case f == "scripts/linux/wayland-sway-test.sh":
+			mapped = "sway"
+		case f == "scripts/linux/wayland-test.sh",
+			f == "scripts/linux/wayland-atspi-test.sh":
+			mapped = "wayland"
+		default:
+			// Core wayland/linuxdesktop/sni/gui.Dockerfile/container-test changes
+			// exercise the entire container matrix (including x11-wm and ime).
+			expandNonWPEAll = true
+		}
+		if expandNonWPEAll {
+			break
+		}
+		if nonWPEGroup == "" {
+			nonWPEGroup = mapped
+		} else if nonWPEGroup != mapped {
+			expandNonWPEAll = true
+			break
+		}
+	}
+
+	prefix := slices.Clone(out[:len(out)-1])
+	var groups []string
+	if expandNonWPEAll {
+		groups = append(groups, "all")
+	} else if nonWPEGroup != "" {
+		groups = append(groups, nonWPEGroup)
+	}
+	if hasWPE {
+		groups = append(groups, "wpe")
+	}
+	if len(groups) == 0 {
+		return out
+	}
+	return append(prefix, groups...)
+}
+
+// defaultStopGrace is how long a stopped step's process group has between
+// SIGTERM and SIGKILL, and how long its output pipes may stay open after the
+// leader exits.
+const defaultStopGrace = 15 * time.Second
+
+// sessionLabel is the Docker label that identifies the containers a run
+// starts; container scripts read the value from AMBI_TEST_SESSION.
+const sessionLabel = "ambi.test.session"
+
+// dockerCleanupTimeout bounds the removal of a session's containers.
+const dockerCleanupTimeout = 60 * time.Second
+
+// ParseStepTimeout parses AMBI_TEST_STEP_TIMEOUT; 0 disables the limit.
+func ParseStepTimeout(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("AMBI_TEST_STEP_TIMEOUT=%q: want a duration such as 4h or 90m, or 0 for no limit", raw)
+	}
+	return d, nil
+}
+
+func newSessionID() string {
+	var buf [4]byte
+	_, _ = rand.Read(buf[:])
+	return fmt.Sprintf("ambi-test-%d-%x", os.Getpid(), buf)
+}
+
+func withStepTimeout(root context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout > 0 {
+		return context.WithTimeout(root, timeout)
+	}
+	return context.WithCancel(root)
+}
+
+// runStepWithLog runs one step under its own deadline with the output in
+// <logDir>/<step>.log and on stdout. The returned note explains a failure the
+// step's own output does not show.
+func (r *Runner) runStepWithLog(root context.Context, timeout time.Duration, name string, ctx *stepContext, logDir string, cleanups *cleanupStack) (int, string) {
+	logPath := filepath.Join(logDir, name+".log")
+	f, err := os.Create(logPath)
+	if err != nil {
+		fmt.Fprintf(r.Stdout, "test.sh: create %s: %v\n", logPath, err)
+		return 1, fmt.Sprintf("create log failed: %v", err)
+	}
+	stepLog := &syncSafeFile{f: f}
+	unregLog := cleanups.push(func() { _ = stepLog.closeSync() })
+	defer unregLog()
+	out := &teeWriter{primary: stepLog, mirror: r.Stdout}
+
+	stepCtx, cancel := withStepTimeout(root, timeout)
+	ctx.ctx = stepCtx
+	ctx.step = name
+	ctx.notes = nil
+	rc := r.runStep(name, ctx, out)
+	cancel()
+	timedOut := root.Err() == nil && errors.Is(stepCtx.Err(), context.DeadlineExceeded)
+	ctx.ctx = root
+
+	notes := ctx.notes
+	ctx.notes = nil
+	if timedOut {
+		fmt.Fprintf(out, "test.sh: %s timed out after %s (AMBI_TEST_STEP_TIMEOUT); its processes were stopped\n", name, timeout)
+		rc = 1
+		notes = append([]string{"timed out after " + timeout.String()}, notes...)
+	}
+	note := strings.Join(notes, "; ")
+	if err := stepLog.closeSync(); err != nil {
+		fmt.Fprintf(r.Stdout, "test.sh: write %s: %v\n", logPath, err)
+		if rc == 0 || rc == 2 {
+			rc = 1
+		}
+		note = fmt.Sprintf("log write failed: %v", err)
+	}
+	return rc, note
+}
+
+// teeWriter writes to the step log, whose errors fail the step, and mirrors
+// the output to the terminal on a best-effort basis.
+type teeWriter struct {
+	primary io.Writer
+	mirror  io.Writer
+}
+
+func (w *teeWriter) Write(p []byte) (int, error) {
+	n, err := w.primary.Write(p)
+	if w.mirror != nil {
+		_, _ = w.mirror.Write(p)
+	}
+	return n, err
+}
+
+// syncSafeFile is a step log: it remembers the first write error and rejects
+// writes after close, so lost log output fails the step.
+type syncSafeFile struct {
+	mu     sync.Mutex
+	f      *os.File
+	err    error
+	closed bool
+}
+
+func (w *syncSafeFile) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		if w.err == nil {
+			w.err = fs.ErrClosed
+		}
+		return 0, fs.ErrClosed
+	}
+	n, err := w.f.Write(p)
+	if err != nil && w.err == nil {
+		w.err = err
+	}
+	return n, err
+}
+
+// closeSync flushes and closes the file once and returns the first error.
+func (w *syncSafeFile) closeSync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.closed {
+		w.closed = true
+		syncErr := w.f.Sync()
+		closeErr := w.f.Close()
+		if w.err == nil {
+			w.err = errors.Join(syncErr, closeErr)
+		}
+	}
+	return w.err
+}
+
+type errTrackingWriter struct {
+	mu  sync.Mutex
+	w   io.Writer
+	err error
+}
+
+func (w *errTrackingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.w.Write(p)
+	if err != nil && w.err == nil {
+		w.err = err
+	}
+	return n, err
+}
+
+func (w *errTrackingWriter) firstErr() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.err
+}
+
+func (r *Runner) execStepCmd(ctx *stepContext, extraEnv []string, out io.Writer, argv []string) int {
+	if r.ExecStep == nil && ctx.logDir != "" && ctx.step != "" {
+		// gotest keeps its shard logs with the step's log (D3403).
+		extraEnv = append(slices.Clone(extraEnv), gotestLogDirEnv+"="+filepath.Join(ctx.logDir, ctx.step+"-gotest"))
+	}
+	return r.execCmdContext(ctx.ctx, ctx.cleanups, ctx.session, ctx.workDir, extraEnv, out, argv)
+}
+
+// execCmdContext runs argv as the leader of a new process group. When ctx
+// ends (step timeout or shutdown signal) the group gets SIGTERM and, after
+// the stop grace, SIGKILL. The output pipes are closed at most one grace
+// after the leader exits, and any process left in the group afterwards is
+// stopped the same way, so a step never leaves processes behind. A shutdown
+// waits for all of this through the cleanup stack.
+func (r *Runner) execCmdContext(ctx context.Context, cleanups *cleanupStack, session, workDir string, extraEnv []string, out io.Writer, argv []string) int {
+	if r.ExecStep != nil {
+		return r.ExecStep(workDir, extraEnv, out, argv)
+	}
+	if out == nil {
+		out = io.Discard
+	}
+	if len(argv) == 0 {
+		fmt.Fprintln(out, "test.sh: empty command")
+		return 1
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bin := argv[0]
+	if strings.Contains(bin, "/") && !filepath.IsAbs(bin) {
+		bin = filepath.Join(workDir, filepath.FromSlash(bin))
+	}
+	env := extraEnv
+	if session != "" {
+		env = append(slices.Clone(extraEnv), "AMBI_TEST_SESSION="+session)
+	}
+	tw := &errTrackingWriter{w: out}
+	cmds := stepCommands{ctx: ctx, cleanups: cleanups, grace: r.stopGrace, log: out}
+	waitErr := cmds.run(workDir, r.Config.ChildEnv(env...), tw, tw, bin, argv[1:]...)
+	if ctx.Err() != nil {
+		fmt.Fprintf(out, "test.sh: stopped %s: %v\n", argv[0], ctx.Err())
+		return 1
+	}
+	if wErr := tw.firstErr(); wErr != nil {
+		fmt.Fprintf(out, "test.sh: write %s output: %v\n", argv[0], wErr)
+		return 1
+	}
+	if waitErr != nil {
+		if errors.Is(waitErr, exec.ErrWaitDelay) {
+			return 0
+		}
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			return exitErr.ExitCode()
+		}
+		fmt.Fprintf(out, "test.sh: run %s: %v\n", argv[0], waitErr)
+		return 1
+	}
+	return 0
+}
+
+// stepCommands supervises both ordinary steps and benchmark subprocesses.
+// Benchmarks need separate streams so diagnostics never enter sample data.
+type stepCommands struct {
+	ctx      context.Context
+	cleanups *cleanupStack
+	grace    time.Duration
+	log      io.Writer
+}
+
+func (c stepCommands) run(dir string, env []string, stdout, stderr io.Writer, name string, args ...string) error {
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	grace := c.grace
+	if grace <= 0 {
+		grace = defaultStopGrace
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir, cmd.Env = dir, env
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	setProcessGroup(cmd)
+	var group processGroup
+	cmd.Cancel = func() error {
+		group.terminate(cmd.Process)
+		return nil
+	}
+	cmd.WaitDelay = grace
+
+	done := make(chan struct{})
+	unreg := c.cleanups.push(func() { <-done })
+	defer unreg()
+	defer close(done)
+
+	err := cmd.Run()
+	if group.stopRest(cmd.Process, grace) && ctx.Err() == nil && c.log != nil {
+		fmt.Fprintf(c.log, "test.sh: %s left processes behind; they were stopped\n", name)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+func (c stepCommands) output(dir string, env []string, name string, args ...string) ([]byte, error) {
+	var buf bytes.Buffer
+	err := c.run(dir, env, &buf, nil, name, args...)
+	return buf.Bytes(), err
+}
+
+// processGroup tracks when a step's process group was sent SIGTERM.
+type processGroup struct {
+	mu     sync.Mutex
+	termAt time.Time
+}
+
+func (g *processGroup) terminate(p *os.Process) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.termAt.IsZero() {
+		g.termAt = time.Now()
+		_ = terminateProcessGroup(p)
+	}
+}
+
+// stopRest stops what is left of the group after its leader was reaped:
+// SIGTERM unless already sent, SIGKILL once the grace since SIGTERM ends. It
+// reports whether any process was left.
+func (g *processGroup) stopRest(p *os.Process, grace time.Duration) bool {
+	if !processGroupAlive(p) {
+		return false
+	}
+	g.terminate(p)
+	g.mu.Lock()
+	deadline := g.termAt.Add(grace)
+	g.mu.Unlock()
+	for time.Now().Before(deadline) {
+		if !processGroupAlive(p) {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	killProcessGroup(p)
+	for range 250 {
+		if !processGroupAlive(p) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return true
+}
+
+// removeSessionContainers removes every container labelled with the run's
+// session, also after an interrupted or timed-out container step. env selects
+// the Docker daemon the step used.
+func (r *Runner) removeSessionContainers(session string, env []string, out io.Writer) {
+	if session == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dockerCleanupTimeout)
+	defer cancel()
+	docker := r.docker
+	if docker == nil {
+		docker = func(ctx context.Context, args ...string) ([]byte, error) {
+			cmd := exec.CommandContext(ctx, "docker", args...)
+			cmd.Env = r.Config.ChildEnv(env...)
+			return cmd.Output()
+		}
+	}
+	listed, err := docker(ctx, sessionContainersArgs(session)...)
+	if err != nil {
+		fmt.Fprintf(out, "test.sh: list containers of session %s: %v\n", session, err)
+		return
+	}
+	ids := strings.Fields(string(listed))
+	if len(ids) == 0 {
+		return
+	}
+	if _, err := docker(ctx, append([]string{"rm", "-f"}, ids...)...); err != nil {
+		fmt.Fprintf(out, "test.sh: remove containers of session %s (%s): %v\n", session, strings.Join(ids, " "), err)
+		return
+	}
+	fmt.Fprintf(out, "test.sh: removed %d leftover container(s) of session %s\n", len(ids), session)
+}
+
+func sessionContainersArgs(session string) []string {
+	return []string{"ps", "-aq", "--filter", "label=" + sessionLabel + "=" + session}
+}
+
+// AcceptBench updates bench-base to revArg (or the last daily revision when
+// empty) and updates last-result if it matches that revision.
+func (r *Runner) AcceptBench(revArg string) int {
+	target := revArg
+	if target == "" {
+		last, ok, err := ReadLastResult(r.StateDir)
+		if err != nil || !ok || last.Rev == "" {
+			fmt.Fprintf(r.Stderr, "accept-bench: no revision given and no daily run recorded in %s\n", r.StateDir)
+			return 1
+		}
+		target = last.Rev
+	}
+	rev, err := r.gitOutput(r.RepoDir, "rev-parse", "--verify", target+"^{commit}")
+	if err != nil {
+		fmt.Fprintf(r.Stderr, "accept-bench: invalid revision %q: %v\n", target, err)
+		return 1
+	}
+	if err := WriteStateLine(r.StateDir, "bench-base", rev); err != nil {
+		fmt.Fprintf(r.Stderr, "accept-bench: write bench-base: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(r.Stdout, "daily benchmark baseline: %s\n", rev)
+
+	if last, ok, err := ReadLastResult(r.StateDir); err == nil && ok && last.Rev == rev {
+		last.AcceptBenchSteps()
+		if err := WriteLastResult(r.StateDir, last); err != nil {
+			fmt.Fprintf(r.Stderr, "accept-bench: update last-result: %v\n", err)
+			return 1
+		}
+		r.dailyStatus(r.Stdout, last)
+	}
+	fmt.Fprintln(r.Stdout, "A regression accepted here needs its reason in docs/DECISIONS.md (D1484).")
+	return 0
+}
+
+func (r *Runner) buildEnvReport(workDir, runName string, steps []string, headRev, base, mergeBase string, changed []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "tier %s: %s\n", runName, strings.Join(steps, " "))
+
+	dirtySuffix := ""
+	if err := r.gitRun(workDir, "diff", "--quiet", "HEAD"); err != nil {
+		dirtySuffix = " with uncommitted changes"
+	}
+	fmt.Fprintf(&b, "rev %s%s\n", headRev, dirtySuffix)
+
+	baseLabel := base
+	if baseLabel == "" {
+		baseLabel = "none"
+	}
+	mbLabel := mergeBase
+	if mbLabel == "" {
+		mbLabel = "none"
+	}
+	fmt.Fprintf(&b, "base %s (merge base %s); %d changed files\n", baseLabel, mbLabel, len(changed))
+
+	if len(r.Config.Cleared) > 0 {
+		fmt.Fprintf(&b, "cleared from the environment: %s\n", strings.Join(r.Config.Cleared, " "))
+	}
+
+	appendCmdLine(&b, workDir, "go", "version")
+	if out := captureCmd(workDir, "uname", "-a"); out != "" {
+		b.WriteString(out)
+		b.WriteByte('\n')
+	} else {
+		fmt.Fprintf(&b, "%s/%s\n", runtime.GOOS, runtime.GOARCH)
+	}
+	if r.OS == "darwin" {
+		if hw := captureCmd(workDir, "sysctl", "-n", "machdep.cpu.brand_string", "hw.ncpu", "hw.memsize"); hw != "" {
+			b.WriteString(strings.Join(strings.Split(hw, "\n"), " "))
+			b.WriteByte('\n')
+		}
+		if batt := captureCmd(workDir, "pmset", "-g", "batt"); batt != "" {
+			first, _, _ := strings.Cut(batt, "\n")
+			b.WriteString(first)
+			b.WriteByte('\n')
+		}
+	}
+	appendCmdLine(&b, workDir, "uptime")
+
+	for _, line := range r.Config.SortedSettings() {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func (r *Runner) gitOutput(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (r *Runner) gitRun(dir string, args ...string) error {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	return cmd.Run()
+}
+
+func appendCmdLine(b *strings.Builder, dir, name string, args ...string) {
+	if out := captureCmd(dir, name, args...); out != "" {
+		b.WriteString(out)
+		b.WriteByte('\n')
+	}
+}
+
+func captureCmd(dir, name string, args ...string) string {
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func generateSeeds(n int) (string, error) {
+	if n <= 0 {
+		return "", nil
+	}
+	parts := make([]string, 0, n)
+	var buf [4]byte
+	for range n {
+		if _, err := rand.Read(buf[:]); err != nil {
+			return "", err
+		}
+		parts = append(parts, strconv.FormatUint(uint64(binary.LittleEndian.Uint32(buf[:])), 10))
+	}
+	return strings.Join(parts, ","), nil
+}
+
+func mainRepoRoot(repoDir string) string {
+	cmd := exec.Command("git", "rev-parse", "--git-common-dir")
+	cmd.Dir = repoDir
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	common := strings.TrimSpace(string(out))
+	if common == "" {
+		return ""
+	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(repoDir, common)
+	}
+	common = filepath.Clean(common)
+	if filepath.Base(common) == ".git" {
+		return filepath.Dir(common)
+	}
+	return common
+}
+
+func linkThirdParty(repoDir, treeDir string, errOut io.Writer) {
+	if absRepo, err := filepath.Abs(repoDir); err == nil {
+		repoDir = absRepo
+	}
+	mainRoot := mainRepoRoot(repoDir)
+	hasDepsTool := false
+	if _, err := os.Stat(filepath.Join(treeDir, "cmd", "ambi-dependencies", "main.go")); err == nil {
+		hasDepsTool = true
+	}
+	for _, dep := range []struct {
+		component string
+		target    string
+		rel       string
+	}{
+		{"wgpu", "", "third_party/wgpu"},
+		{"accesskit", "", "third_party/accesskit"},
+		{"webview2", "windows-amd64", "third_party/webview2/windows-amd64"},
+	} {
+		relOS := filepath.FromSlash(dep.rel)
+		src := filepath.Join(repoDir, relOS)
+		if info, err := os.Stat(src); err != nil || !info.IsDir() {
+			src = ""
+			if mainRoot != "" && mainRoot != repoDir {
+				cand := filepath.Join(mainRoot, relOS)
+				if info, err := os.Stat(cand); err == nil && info.IsDir() {
+					if hasDepsTool {
+						args := []string{"run", "./cmd/ambi-dependencies", "verify", "-components", dep.component, "-dir", mainRoot}
+						if dep.target != "" {
+							args = append(args, "-target", dep.target)
+						}
+						cmd := exec.Command("go", args...)
+						cmd.Dir = treeDir
+						if out, vErr := cmd.CombinedOutput(); vErr != nil {
+							if errOut != nil {
+								fmt.Fprintf(errOut, "test.sh: skipping main repo %s (%s): %v (%s)\n", dep.rel, mainRoot, vErr, strings.TrimSpace(string(out)))
+							}
+							continue
+						}
+					}
+					src = cand
+				}
+			}
+		}
+		if src == "" {
+			continue
+		}
+		dst := filepath.Join(treeDir, relOS)
+		if _, err := os.Lstat(dst); errors.Is(err, os.ErrNotExist) {
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err == nil {
+				_ = os.Symlink(src, dst)
+			}
+		}
+	}
+}

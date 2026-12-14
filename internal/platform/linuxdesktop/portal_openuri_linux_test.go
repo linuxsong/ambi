@@ -1,0 +1,369 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package linuxdesktop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+	"github.com/godbus/dbus/v5/prop"
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/testexcl"
+	"golang.org/x/sys/unix"
+)
+
+type fakeOpenURIRequest struct {
+	closed atomic.Bool
+}
+
+func (r *fakeOpenURIRequest) Close() *dbus.Error {
+	r.closed.Store(true)
+	return nil
+}
+
+type fakeOpenURIPortal struct {
+	mu           sync.Mutex
+	conn         *dbus.Conn
+	senderUnique string
+	responseCode uint32
+	holdReply    chan struct{}
+
+	lastMethod  string
+	lastParent  string
+	lastURI     string
+	lastFDBytes string
+	lastToken   string
+	lastRequest *fakeOpenURIRequest
+	called      chan struct{}
+}
+
+func (f *fakeOpenURIPortal) respond(sender dbus.Sender, options map[string]dbus.Variant, req *fakeOpenURIRequest) (dbus.ObjectPath, *dbus.Error) {
+	token := ""
+	if v, ok := options["handle_token"]; ok {
+		if s, ok := v.Value().(string); ok {
+			token = s
+		}
+	}
+	reqPath := dbus.ObjectPath(portalRequestPath(string(sender), sanitizeToken(token)))
+	_ = f.conn.Export(req, reqPath, portalRequestInterface)
+
+	f.mu.Lock()
+	f.lastRequest = req
+	hold := f.holdReply
+	code := f.responseCode
+	called := f.called
+	f.mu.Unlock()
+
+	if called != nil {
+		select {
+		case called <- struct{}{}:
+		default:
+		}
+	}
+
+	go func() {
+		if hold != nil {
+			<-hold
+		}
+		_ = f.conn.Emit(reqPath, portalRequestInterface+".Response", code, map[string]dbus.Variant{})
+	}()
+	return reqPath, nil
+}
+
+func (f *fakeOpenURIPortal) OpenURI(sender dbus.Sender, parentWindow, uri string, options map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
+	f.mu.Lock()
+	f.lastMethod = "OpenURI"
+	f.lastParent = parentWindow
+	f.lastURI = uri
+	f.lastFDBytes = ""
+	f.lastToken, _ = options["activation_token"].Value().(string)
+	f.mu.Unlock()
+	return f.respond(sender, options, &fakeOpenURIRequest{})
+}
+
+func (f *fakeOpenURIPortal) OpenFile(sender dbus.Sender, parentWindow string, fd dbus.UnixFD, options map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
+	rawFD := int(fd)
+	file := os.NewFile(uintptr(rawFD), "portal-fd")
+	data, _ := io.ReadAll(file)
+	_ = file.Close()
+
+	f.mu.Lock()
+	f.lastMethod = "OpenFile"
+	f.lastParent = parentWindow
+	f.lastURI = ""
+	f.lastFDBytes = string(data)
+	f.lastToken, _ = options["activation_token"].Value().(string)
+	f.mu.Unlock()
+	return f.respond(sender, options, &fakeOpenURIRequest{})
+}
+
+func TestOpenURIFallbackAndValidation(t *testing.T) {
+	testexcl.Exclusive(t)
+	posted := make(chan func(), 16)
+	svc := New("x11", func(fn func()) { posted <- fn })
+	drainOne := func() {
+		select {
+		case fn := <-posted:
+			fn()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for posted callback")
+		}
+	}
+
+	// Empty or NUL targets fail before touching Portal or xdg-open.
+	var gotErr error
+	svc.OpenExternalURL(context.Background(), "   ", "", "", func(err error) { gotErr = err })
+	drainOne()
+	if gotErr == nil {
+		t.Fatal("OpenExternalURL accepted empty string")
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	gotErr = nil
+	svc.OpenExternalFile(canceled, "/tmp/x", "", "", func(err error) { gotErr = err })
+	drainOne()
+	if !errors.Is(gotErr, platform.ErrCanceled) {
+		t.Fatalf("pre-canceled OpenExternalFile = %v, want ErrCanceled", gotErr)
+	}
+
+	// Point DBUS_SESSION_BUS_ADDRESS at an unavailable socket to exercise xdg-open fallback.
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent-ambi-portal-bus")
+	sleepBin, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatalf("locate sleep: %v", err)
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+
+	// No xdg-open on PATH -> ErrUnsupported.
+	gotErr = errors.New("unset")
+	svc.OpenExternalURL(context.Background(), "https://example.com", "", "", func(err error) { gotErr = err })
+	drainOne()
+	if !errors.Is(gotErr, platform.ErrUnsupported) {
+		t.Fatalf("missing xdg-open = %v, want ErrUnsupported", gotErr)
+	}
+
+	// Installed fake xdg-open captures target and XDG_ACTIVATION_TOKEN.
+	logFile := filepath.Join(dir, "args.log")
+	script := filepath.Join(dir, "xdg-open")
+	body := fmt.Sprintf("#!/bin/sh\necho \"$1|$XDG_ACTIVATION_TOKEN\" > %q\n", logFile)
+	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gotErr = errors.New("unset")
+	svc.OpenExternalURL(context.Background(), "https://example.com/a?b=1", "x11:2a", "tok-99", func(err error) { gotErr = err })
+	drainOne()
+	if gotErr != nil {
+		t.Fatalf("xdg-open success err = %v", gotErr)
+	}
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(raw)) != "https://example.com/a?b=1|tok-99" {
+		t.Fatalf("xdg-open log = %q", string(raw))
+	}
+
+	// A relative file name must not be interpreted as an xdg-open option.
+	t.Chdir(dir)
+	writeTestFile(t, "-report.pdf", "report")
+	svc.OpenExternalFile(context.Background(), "-report.pdf", "", "tok-file", func(err error) { gotErr = err })
+	drainOne()
+	if gotErr != nil {
+		t.Fatal(gotErr)
+	}
+	raw, err = os.ReadFile(logFile)
+	if err != nil || strings.TrimSpace(string(raw)) != filepath.Join(dir, "-report.pdf")+"|tok-file" {
+		t.Fatalf("xdg-open file log = %q, %v", raw, err)
+	}
+
+	// Non-zero exit from xdg-open reports an error.
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 3\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gotErr = nil
+	svc.OpenExternalURL(context.Background(), "https://example.com/fail", "", "", func(err error) { gotErr = err })
+	drainOne()
+	if gotErr == nil {
+		t.Fatal("xdg-open exit 3 unexpectedly succeeded")
+	}
+
+	// Long-lived xdg-open returns cleanly after confirmation window without blocking.
+	if err := os.WriteFile(script, []byte(fmt.Sprintf("#!/bin/sh\nexec %q 0.4\n", sleepBin)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	gotErr = errors.New("unset")
+	svc.OpenExternalURL(context.Background(), "https://example.com/stay", "", "", func(err error) { gotErr = err })
+	drainOne()
+	if gotErr != nil || time.Since(start) > 350*time.Millisecond {
+		t.Fatalf("long-lived xdg-open = (%v, elapsed=%v)", gotErr, time.Since(start))
+	}
+}
+
+func TestOpenPortalFileDescriptorFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pipe")
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		fd, err := openPortalFileDescriptor(path)
+		if err == nil {
+			_ = unix.Close(fd)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("opening a Portal descriptor blocked on a FIFO without a writer")
+	}
+}
+
+func TestOpenURIPortalDBus(t *testing.T) {
+	startTestSessionBus(t)
+	conn, err := dbus.SessionBusPrivateNoAutoStartup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := conn.Auth(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Hello(); err != nil {
+		t.Fatal(err)
+	}
+
+	portal := &fakeOpenURIPortal{conn: conn, called: make(chan struct{}, 4)}
+	if err := conn.Export(portal, portalPath, openURIInterface); err != nil {
+		t.Fatal(err)
+	}
+	props, err := prop.Export(conn, portalPath, prop.Map{
+		openURIInterface: {
+			"version": {Value: uint32(4), Writable: false, Emit: prop.EmitTrue},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = props
+	reply, err := conn.RequestName(portalName, dbus.NameFlagAllowReplacement|dbus.NameFlagReplaceExisting|dbus.NameFlagDoNotQueue)
+	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("RequestName(%s) = (%v, %v)", portalName, reply, err)
+	}
+
+	// Ensure PATH contains no xdg-open so any unintentional fallback fails immediately.
+	t.Setenv("PATH", t.TempDir())
+	posted := make(chan func(), 16)
+	svc := New("wayland", func(fn func()) { posted <- fn })
+	waitDone := func() {
+		select {
+		case fn := <-posted:
+			fn()
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for portal callback")
+		}
+	}
+
+	snapshotPortal := func() (method, parent, uri, fdBytes, token string) {
+		portal.mu.Lock()
+		defer portal.mu.Unlock()
+		return portal.lastMethod, portal.lastParent, portal.lastURI, portal.lastFDBytes, portal.lastToken
+	}
+
+	var gotErr error
+	svc.OpenExternalURL(context.Background(), "https://example.com/docs", "x11:1f", "act-tok-1", func(err error) { gotErr = err })
+	waitDone()
+	if method, parent, uri, _, token := snapshotPortal(); gotErr != nil || method != "OpenURI" || uri != "https://example.com/docs" ||
+		parent != "x11:1f" || token != "act-tok-1" {
+		t.Fatalf("OpenURI result=(%v) method=%q parent=%q uri=%q token=%q", gotErr, method, parent, uri, token)
+	}
+
+	sample := filepath.Join(t.TempDir(), "sample.txt")
+	if err := os.WriteFile(sample, []byte("hello portal fd"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	svc.OpenExternalFile(context.Background(), sample, "", "act-tok-2", func(err error) { gotErr = err })
+	waitDone()
+	if method, _, _, fdBytes, token := snapshotPortal(); gotErr != nil || method != "OpenFile" || fdBytes != "hello portal fd" || token != "act-tok-2" {
+		t.Fatalf("OpenFile result=(%v) method=%q fdBytes=%q token=%q", gotErr, method, fdBytes, token)
+	}
+
+	link := sample + ".link"
+	if err := os.Symlink(sample, link); err != nil {
+		t.Fatal(err)
+	}
+	svc.OpenExternalFile(context.Background(), link, "", "link", func(err error) { gotErr = err })
+	waitDone()
+	if _, _, _, data, token := snapshotPortal(); gotErr != nil || data != "hello portal fd" || token != "link" {
+		t.Fatalf("OpenFile symlink: data=%q token=%q err=%v", data, token, gotErr)
+	}
+
+	// Non-existent file must return an open error without falling back.
+	svc.OpenExternalFile(context.Background(), filepath.Join(t.TempDir(), "missing.txt"), "", "", func(err error) { gotErr = err })
+	waitDone()
+	if !errors.Is(gotErr, unix.ENOENT) {
+		t.Fatalf("missing OpenFile err = %v, want ENOENT", gotErr)
+	}
+
+	// Response code 1 maps to ErrCanceled.
+	portal.mu.Lock()
+	portal.responseCode = 1
+	portal.mu.Unlock()
+	svc.OpenExternalURL(context.Background(), "https://example.com/cancel", "", "", func(err error) { gotErr = err })
+	waitDone()
+	if !errors.Is(gotErr, platform.ErrCanceled) {
+		t.Fatalf("portal response 1 = %v, want ErrCanceled", gotErr)
+	}
+
+	// In-flight ctx cancel invokes Request.Close() and delivers ErrCanceled.
+	hold := make(chan struct{})
+	portal.mu.Lock()
+	portal.responseCode = 0
+	portal.holdReply = hold
+	portal.called = make(chan struct{}, 2)
+	portal.mu.Unlock()
+
+	ctx, cancelReq := context.WithCancel(context.Background())
+	svc.OpenExternalURL(ctx, "https://example.com/inflight", "", "", func(err error) { gotErr = err })
+	<-portal.called
+	cancelReq()
+	waitDone()
+	if !errors.Is(gotErr, platform.ErrCanceled) {
+		t.Fatalf("in-flight cancel = %v, want ErrCanceled", gotErr)
+	}
+	// Allow Request.Close RPC to arrive cleanly before releasing holdReply.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		portal.mu.Lock()
+		req := portal.lastRequest
+		portal.mu.Unlock()
+		if req != nil && req.closed.Load() {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(hold)
+	portal.mu.Lock()
+	req := portal.lastRequest
+	portal.mu.Unlock()
+	if req == nil || !req.closed.Load() {
+		t.Fatal("in-flight cancel did not invoke portal Request.Close")
+	}
+}

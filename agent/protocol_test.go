@@ -1,0 +1,208 @@
+package agent
+
+import (
+	"encoding/json"
+	"reflect"
+	"testing"
+)
+
+func TestPrune(t *testing.T) {
+	tree := &Node{ID: "a", Children: []*Node{{ID: "b", Children: []*Node{{ID: "c"}}}}}
+	if p := tree.Prune(1); len(p.Children) != 1 || p.Children[0].Children != nil {
+		t.Fatalf("Prune(1) = %+v", p)
+	}
+	if p := tree.Prune(2); p.Children[0].Children[0].ID != "c" {
+		t.Fatalf("Prune(2) lost c")
+	}
+	if tree.Prune(0) != tree || len(tree.Children[0].Children) != 1 {
+		t.Fatal("Prune(0) must return the tree unchanged")
+	}
+}
+
+func TestGridCoordinatesJSON(t *testing.T) {
+	for _, v := range []*int{nil, new(0), new(7)} {
+		n := Node{Role: "grid", RowCount: v, ColumnCount: v, RowIndex: v, ColumnIndex: v}
+		data, err := json.Marshal(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var members map[string]json.RawMessage
+		if err := json.Unmarshal(data, &members); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"row_count", "column_count", "row_index", "column_index"} {
+			if _, ok := members[key]; ok != (v != nil) {
+				t.Fatalf("%s presence in %s", key, data)
+			}
+		}
+		var got Node
+		if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, n) {
+			t.Fatalf("round trip of %s: %+v, %v", data, got, err)
+		}
+	}
+}
+
+func TestValueTextJSON(t *testing.T) {
+	for _, text := range []string{"", "十一月"} {
+		want := Node{Role: "spinbutton", Value: "11", ValueText: text}
+		data, err := json.Marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var members map[string]json.RawMessage
+		if err := json.Unmarshal(data, &members); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := members["value_text"]; ok != (text != "") {
+			t.Fatalf("wrong value_text presence in %s", data)
+		}
+		var got Node
+		if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("round trip of %s: %+v, %v", data, got, err)
+		}
+	}
+}
+
+func TestSnakeCaseProtocolFieldsJSON(t *testing.T) {
+	if WindowKindTrayPanel != "tray_panel" {
+		t.Fatalf("WindowKindTrayPanel = %q, want tray_panel", WindowKindTrayPanel)
+	}
+	n := Node{
+		Role:     "button",
+		HasPopup: "menu",
+		Options:  []string{},
+	}
+	data, err := json.Marshal(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := members["has_popup"]; !ok {
+		t.Fatalf("missing snake_case has_popup in %s", data)
+	}
+	if _, ok := members["hasPopup"]; ok {
+		t.Fatalf("unexpected camelCase hasPopup in %s", data)
+	}
+	if raw, ok := members["options"]; !ok || string(raw) != "[]" {
+		t.Fatalf("expected non-nil empty options=[], got %q in %s", raw, data)
+	}
+	var got Node
+	if err := json.Unmarshal(data, &got); err != nil || got.HasPopup != "menu" || got.Options == nil || len(got.Options) != 0 {
+		t.Fatalf("node round trip: %+v, err=%v", got, err)
+	}
+
+	omitted, err := json.Marshal(Node{Role: "textfield"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var omittedMembers map[string]json.RawMessage
+	if err := json.Unmarshal(omitted, &omittedMembers); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := omittedMembers["options"]; ok {
+		t.Fatalf("nil options should be omitted: %s", omitted)
+	}
+
+	winRes := WindowsResult{
+		Windows: []WindowInfo{
+			{ID: "w1", Title: "Main"},
+			{ID: "w2", Title: "Export", Kind: WindowKindDialog, Parent: "w1", Modal: WindowModalWindow},
+			{ID: "w3", Title: "Inspector", Kind: WindowKindUtility, Parent: "w1"},
+			{ID: "w4", Title: "License", Kind: WindowKindDialog, Modal: WindowModalApplication},
+			{ID: "tp1", Title: "Tray", Kind: WindowKindTrayPanel, Hidden: true},
+		},
+	}
+	if WindowKindDialog != "dialog" || WindowKindUtility != "utility" ||
+		WindowModalWindow != "window" || WindowModalApplication != "application" {
+		t.Fatalf("unexpected window constants: dialog=%q utility=%q window=%q app=%q",
+			WindowKindDialog, WindowKindUtility, WindowModalWindow, WindowModalApplication)
+	}
+	wData, err := json.Marshal(winRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawWin struct {
+		Windows []map[string]json.RawMessage `json:"windows"`
+	}
+	if err := json.Unmarshal(wData, &rawWin); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rawWin.Windows[0]["kind"]; ok {
+		t.Fatalf("regular window should omit kind: %s", wData)
+	}
+	if _, ok := rawWin.Windows[0]["parent"]; ok {
+		t.Fatalf("top-level window should omit parent: %s", wData)
+	}
+	if _, ok := rawWin.Windows[0]["modal"]; ok {
+		t.Fatalf("non-modal window should omit modal: %s", wData)
+	}
+	var gotWin WindowsResult
+	if err := json.Unmarshal(wData, &gotWin); err != nil || !reflect.DeepEqual(gotWin, winRes) {
+		t.Fatalf("WindowsResult round trip of %s: %+v, %v", wData, gotWin, err)
+	}
+}
+
+func TestSortDirectionJSON(t *testing.T) {
+	for _, dir := range []string{"", "ascending", "descending"} {
+		want := Node{Role: "columnheader", Label: "Size", SortDirection: dir}
+		data, err := json.Marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var members map[string]json.RawMessage
+		if err := json.Unmarshal(data, &members); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := members["sort_direction"]; ok != (dir != "") {
+			t.Fatalf("sort_direction presence mismatch for %q in %s", dir, data)
+		}
+		if _, ok := members["sortDirection"]; ok {
+			t.Fatalf("unexpected camelCase sortDirection in %s", data)
+		}
+		var got Node
+		if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("round trip of %s: %+v, %v", data, got, err)
+		}
+	}
+}
+
+func TestInlineSemanticsJSON(t *testing.T) {
+	emptyData, err := json.Marshal(Node{Role: "statictext", Label: "plain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var emptyMembers map[string]json.RawMessage
+	if err := json.Unmarshal(emptyData, &emptyMembers); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := emptyMembers["inline_semantics"]; ok {
+		t.Fatalf("nil InlineSemantics should be omitted: %s", emptyData)
+	}
+
+	want := Node{
+		Role:  "statictext",
+		Label: "run go test now",
+		InlineSemantics: []InlineSemanticSpan{
+			{Start: 4, End: 11, Role: "code"},
+			{Start: 12, End: 15, Role: "emphasis"},
+		},
+	}
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := members["inline_semantics"]; !ok {
+		t.Fatalf("missing inline_semantics in %s", data)
+	}
+	var got Node
+	if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("round trip of %s: %+v, err=%v", data, got, err)
+	}
+}

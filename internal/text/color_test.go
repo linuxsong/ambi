@@ -1,0 +1,178 @@
+package text
+
+import (
+	"bytes"
+	"encoding/binary"
+	"image"
+	"image/png"
+	"io"
+	"math"
+	"runtime"
+	"testing"
+
+	"golang.org/x/image/font/gofont/goregular"
+)
+
+func glyphPNG(t *testing.T, width, height int) []byte {
+	t.Helper()
+	var data bytes.Buffer
+	if err := png.Encode(&data, image.NewGray(image.Rect(0, 0, width, height))); err != nil {
+		t.Fatal(err)
+	}
+	return data.Bytes()
+}
+
+func TestDecodePNGLimits(t *testing.T) {
+	for _, size := range []image.Point{{maxMask, 1}, {1, maxMask}, {2048, 2048}} {
+		got := decodePNG(glyphPNG(t, size.X, size.Y))
+		if got == nil || got.Bounds().Size() != size {
+			t.Errorf("did not decode glyph at limit %v", size)
+		}
+	}
+	for _, size := range []image.Point{
+		{maxMask + 1, 1}, {1, maxMask + 1},
+		{1985, 2113}, // 4,194,305 pixels, exactly one above the area limit.
+	} {
+		got := decodePNGWith(glyphPNG(t, size.X, size.Y), func(io.Reader) (image.Image, error) {
+			t.Fatalf("full decode reached for oversized glyph %v", size)
+			return nil, nil
+		})
+		if got != nil {
+			t.Errorf("accepted oversized glyph %v", size)
+		}
+	}
+}
+
+func TestDecodePNGFailures(t *testing.T) {
+	data := glyphPNG(t, 1, 1)
+	if decodePNG(nil) != nil || decodePNG(data[:len(data)-1]) != nil {
+		t.Fatal("accepted invalid or truncated glyph PNG")
+	}
+	if got := decodePNGWith(data, func(io.Reader) (image.Image, error) {
+		return image.NewGray(image.Rect(0, 0, 2, 1)), nil
+	}); got != nil {
+		t.Fatal("accepted decoded bounds different from the PNG header")
+	}
+	if got := decodePNGWith(data, func(io.Reader) (image.Image, error) {
+		panic("decoder failure")
+	}); got != nil {
+		t.Fatal("got a glyph after decoder panic")
+	}
+}
+
+func TestSBIXShapeAndColorGlyphUseSameStrike(t *testing.T) {
+	// Place the same 24px bitmap at x=-4 in two strikes. Its ink spans
+	// twice as many ems in the smaller strike.
+	const gid = 36
+	const sun = '☀' // Color faces are skipped for non-emoji text.
+	const sample = string(sun)
+	tabs := unpackSFNTTables(t, goregular.TTF)
+	tabs["name"] = buildNameTable("BitmapTest", "BitmapTest", "Regular")
+	tabs["cmap"] = buildFormat4CmapNoSpace(sun, gid)
+	be := binary.BigEndian
+	n := int(be.Uint16(tabs["maxp"][4:]))
+	var data bytes.Buffer
+	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 24, 8))); err != nil {
+		t.Fatal(err)
+	}
+	sbix := []byte{0, 1, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0}
+	for i, ppem := range []uint16{16, 32} {
+		be.PutUint32(sbix[8+i*4:], uint32(len(sbix)))
+		strike := make([]byte, 4+4*(n+1))
+		be.PutUint16(strike, ppem)
+		be.PutUint16(strike[2:], 72)
+		start := len(strike)
+		strike = append(strike, 0xff, 0xfc, 0, 0, 'p', 'n', 'g', ' ')
+		strike = append(strike, data.Bytes()...)
+		for j := 0; j <= n; j++ {
+			if j > gid {
+				start = len(strike)
+			}
+			be.PutUint32(strike[4+4*j:], uint32(start))
+		}
+		sbix = append(sbix, strike...)
+	}
+	tabs["sbix"] = sbix
+	fs := newGoFS(t)
+	defer fs.Close()
+	if _, err := fs.RegisterFont(buildTestSFNT(tabs)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ size, strike float32 }{{16, 16}, {16.25, 32}, {12.5, 16}} {
+		p := fs.LayoutRuns(sample, []Run{{End: len(sample), Size: tc.size}}, Style{Family: "BitmapTest", Size: 32}, LayoutOptions{})
+		line := p.Lines[0]
+		g := line.Glyphs[0]
+		rec := fs.faces[g.Face-1]
+		if rec.family != "BitmapTest" || fs.ColorFormat(g.Face) != ColorBitmap || g.ID != gid {
+			t.Fatalf("size %v: expected BitmapTest glyph %d, got %q glyph %d (format %v)", tc.size, gid, rec.family, g.ID, fs.ColorFormat(g.Face))
+		}
+		if x, y := rec.face.Ppem(); x != 0 || y != 0 {
+			t.Fatalf("shape left the face at ppem (%d, %d)", x, y)
+		}
+		cg, ok := fs.ColorGlyph(g.Face, g.ID, tc.size)
+		if !ok || cg.X != -4*tc.size/tc.strike || cg.W != 24*tc.size/tc.strike {
+			t.Fatalf("size %v: wrong bitmap placement %+v (ok=%v)", tc.size, cg, ok)
+		}
+		left := g.X + float32(math.Floor(float64(cg.X))) - 0.5
+		right := g.X + float32(math.Ceil(float64(cg.X+cg.W))) + 0.5
+		if line.InkLeft != left || line.InkRight != right {
+			t.Errorf("size %v: ink [%v,%v], want [%v,%v]", tc.size, line.InkLeft, line.InkRight, left, right)
+		}
+	}
+}
+
+func TestColorEmoji(t *testing.T) {
+	fs := newSystemFS(t)
+	if len(fs.emoji) == 0 {
+		if runtime.GOOS == "windows" {
+			if _, ok := dirFinder(windowsFontDirs())("seguiemj.ttf"); ok {
+				t.Fatal("installed Segoe UI Emoji was not discovered")
+			}
+		}
+		t.Skip("no color emoji font on this system")
+	}
+	p := fs.Layout("a😀", Style{Size: 32}, LayoutOptions{})
+	if len(p.Lines) != 1 || len(p.Lines[0].Glyphs) != 2 {
+		t.Fatalf("lines %+v", p.Lines)
+	}
+	a, e := p.Lines[0].Glyphs[0], p.Lines[0].Glyphs[1]
+	if fs.IsColorFace(a.Face) || !fs.IsColorFace(e.Face) {
+		t.Fatalf("faces: a %d color %v, emoji %d color %v", a.Face, fs.IsColorFace(a.Face), e.Face, fs.IsColorFace(e.Face))
+	}
+	if fs.ColorFormat(e.Face) == ColorLayers {
+		layers := fs.GlyphLayers(e.Face, e.ID)
+		if len(layers) < 2 {
+			t.Fatalf("emoji has %d layers", len(layers))
+		}
+		for _, layer := range layers {
+			key := sceneKey(e, 32)
+			key.Glyph = uint32(layer.Glyph)
+			if _, _, _, ok := fs.RasterizeGlyph(key); !ok {
+				t.Errorf("emoji layer %d did not rasterize", layer.Glyph)
+			}
+		}
+		return
+	}
+	cg, ok := fs.ColorGlyph(e.Face, e.ID, 32)
+	if !ok || cg.Image == nil {
+		t.Fatal("no color bitmap for 😀")
+	}
+	// About one em square, above the baseline.
+	if cg.W < 24 || cg.W > 44 || cg.H < 24 || cg.H > 44 || cg.Y > -16 || cg.Y+cg.H < 0 {
+		t.Fatalf("placement %+v", cg)
+	}
+	colored := 0
+	for i := 0; i+3 < len(cg.Image.Pix); i += 4 {
+		px := cg.Image.Pix[i : i+4]
+		if px[3] > 200 && px[0] > 180 && px[2] < 120 { // yellow-ish
+			colored++
+		}
+	}
+	if colored < 50 {
+		t.Fatalf("bitmap has %d yellow pixels", colored)
+	}
+	if _, ok := fs.ColorGlyph(a.Face, a.ID, 32); ok {
+		t.Fatal("outline glyph reported as color")
+	}
+	t.Logf("emoji %+v image %v", cg, cg.Image.Bounds())
+}

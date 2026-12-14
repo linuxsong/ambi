@@ -2714,3 +2714,105 @@ func TestWindowModalHeadlessBlockedOpenAndBlockedBlockerActive(t *testing.T) {
 		extWinModal.Close()
 	})
 }
+
+func TestWindowModalHiddenParentDeferredActivate(t *testing.T) {
+	// 1. Headless: hidden parent + default-visible WindowModalityWindow child
+	// must defer modal blocking via hiddenByParent until the parent is activated.
+	h := NewHeadless(emptyView(), HeadlessOptions{Title: "HiddenParent", Hidden: true})
+	defer h.Close()
+
+	var modalB *Window
+	h.Run(func(a *App) {
+		modalB = a.OpenWindow(WindowOptions{
+			Title: "DeferredModal", Parent: h.Window(), Kind: WindowKindDialog, Modal: WindowModalityWindow,
+		}, emptyView())
+	})
+	if h.Visible() || modalB.Visible() || h.Blocked() || !modalB.rt.hiddenByParent {
+		t.Fatalf("created under hidden parent: pVis=%v bVis=%v blocked=%v hiddenByParent=%v, want false/false/false/true",
+			h.Visible(), modalB.Visible(), h.Blocked(), modalB.rt.hiddenByParent)
+	}
+
+	// Activating modalB while parent is still hidden keeps it deferred without deadlocking parent.Activate().
+	h.Run(func(*App) { modalB.Activate() })
+	if h.Visible() || modalB.Visible() || h.Blocked() || !modalB.rt.hiddenByParent {
+		t.Fatalf("B.Activate while parent hidden: pVis=%v bVis=%v blocked=%v hiddenByParent=%v",
+			h.Visible(), modalB.Visible(), h.Blocked(), modalB.rt.hiddenByParent)
+	}
+
+	h.Run(func(*App) { h.Window().Activate() })
+	if !h.Visible() || !modalB.Visible() || !h.Blocked() || !modalB.Active() {
+		t.Fatalf("after A.Activate: pVis=%v bVis=%v blocked=%v bActive=%v, want all true",
+			h.Visible(), modalB.Visible(), h.Blocked(), modalB.Active())
+	}
+
+	// 2. Runtime Hide -> B.Activate -> A.Activate must not deadlock.
+	h.Run(func(*App) { h.Window().Hide() })
+	if h.Visible() || modalB.Visible() || h.Blocked() || !modalB.rt.hiddenByParent {
+		t.Fatalf("after A.Hide: pVis=%v bVis=%v blocked=%v hiddenByParent=%v",
+			h.Visible(), modalB.Visible(), h.Blocked(), modalB.rt.hiddenByParent)
+	}
+	h.Run(func(*App) { modalB.Activate() })
+	if modalB.Visible() || h.Blocked() || !modalB.rt.hiddenByParent {
+		t.Fatalf("A.Hide -> B.Activate broke deferral: bVis=%v blocked=%v hiddenByParent=%v",
+			modalB.Visible(), h.Blocked(), modalB.rt.hiddenByParent)
+	}
+	h.Run(func(*App) { h.Window().Activate() })
+	if !h.Visible() || !modalB.Visible() || !h.Blocked() || !modalB.Active() {
+		t.Fatalf("A.Hide -> B.Activate -> A.Activate failed: pVis=%v bVis=%v blocked=%v bActive=%v",
+			h.Visible(), modalB.Visible(), h.Blocked(), modalB.Active())
+	}
+
+	// Explicit modalB.Hide while parent is hidden cancels the deferred restore.
+	h.Run(func(*App) {
+		h.Window().Hide()
+		modalB.Hide()
+		h.Window().Activate()
+	})
+	if !h.Visible() || modalB.Visible() || h.Blocked() {
+		t.Fatalf("explicit B.Hide while parent hidden should stay hidden: pVis=%v bVis=%v blocked=%v",
+			h.Visible(), modalB.Visible(), h.Blocked())
+	}
+
+	// 3. Three-level ancestor chain: hidden root -> visible non-modal C -> modal D.
+	var midC, leafD *Window
+	h.Run(func(a *App) {
+		h.Window().Hide()
+		midC = a.OpenWindow(WindowOptions{Title: "MidC", Parent: h.Window()}, emptyView())
+		leafD = a.OpenWindow(WindowOptions{
+			Title: "LeafD", Parent: midC, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+		}, emptyView())
+	})
+	if leafD.Visible() || !leafD.rt.hiddenByParent || h.Blocked() || midC.rt.isModalBlocked() {
+		t.Fatalf("three-level hidden root did not defer leafD: dVis=%v dHBP=%v hBlk=%v cBlk=%v",
+			leafD.Visible(), leafD.rt.hiddenByParent, h.Blocked(), midC.rt.isModalBlocked())
+	}
+	h.Run(func(*App) { h.Window().Activate() })
+	if !h.Visible() || !midC.Visible() || !leafD.Visible() || !h.Blocked() || !midC.rt.isModalBlocked() || !leafD.Active() {
+		t.Fatalf("three-level root Activate did not restore & focus leafD: p=%v c=%v d=%v hBlk=%v cBlk=%v dAct=%v",
+			h.Visible(), midC.Visible(), leafD.Visible(), h.Blocked(), midC.rt.isModalBlocked(), leafD.Active())
+	}
+
+	// 4. Platform-backed app receives Hidden: true at NewWindow and only calls B.plat.Activate once A shows.
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+	p := app.OpenWindow(WindowOptions{Title: "PlatA", Hidden: true}, emptyView())
+	b := app.OpenWindow(WindowOptions{
+		Title: "PlatB", Parent: p, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	pPlat := p.rt.plat.(*modalTestWindow)
+	bPlat := b.rt.plat.(*modalTestWindow)
+	if !bPlat.opts.Hidden || bPlat.activates != 0 {
+		t.Fatalf("NewWindow under hidden parent passed Hidden=%v activates=%d, want true / 0",
+			bPlat.opts.Hidden, bPlat.activates)
+	}
+	b.Activate()
+	if bPlat.activates != 0 {
+		t.Fatalf("B.Activate under hidden parent called plat.Activate %d times, want 0", bPlat.activates)
+	}
+	p.Activate()
+	if pPlat.hidden || bPlat.hidden || bPlat.activates == 0 {
+		t.Fatalf("after p.Activate: pHidden=%v bHidden=%v bActivates=%d", pPlat.hidden, bPlat.hidden, bPlat.activates)
+	}
+	p.Close()
+}

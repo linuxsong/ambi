@@ -462,8 +462,16 @@ func (a *App) OpenWindow(opts WindowOptions, root View) *Window {
 		a.reportError(fmt.Errorf("ui: open window: %w", err))
 		return a.newClosedWindow(opts)
 	}
+	deferModalForHiddenParent := opts.Modal == WindowModalityWindow && !opts.Hidden && parentRT != nil && parentRT.isHiddenOrHasHiddenAncestor()
+	effectiveOpts := opts
+	if deferModalForHiddenParent {
+		effectiveOpts.Hidden = true
+	}
 	a.nextWin++
-	w := newWindowRuntime(a, "w"+strconv.Itoa(a.nextWin), opts, root)
+	w := newWindowRuntime(a, "w"+strconv.Itoa(a.nextWin), effectiveOpts, root)
+	if deferModalForHiddenParent {
+		w.hiddenByParent = true
+	}
 	a.windows = append(a.windows, w)
 	if frameMetricsEnabled {
 		a.profileWindow(w)
@@ -482,7 +490,7 @@ func (a *App) OpenWindow(opts WindowOptions, root View) *Window {
 			MinWidth: w.minWidth, MinHeight: w.minHeight,
 			MaxWidth: w.maxWidth, MaxHeight: w.maxHeight,
 			Resizable: !opts.FixedSize,
-			Hidden:    opts.Hidden, NoMenuBar: opts.NoMenuBar,
+			Hidden:    effectiveOpts.Hidden, NoMenuBar: opts.NoMenuBar,
 			State: platform.WindowState(initState), Placement: opts.Geometry.placement,
 			Parent: parentPlat, Kind: platform.WindowKind(opts.Kind), Modal: platform.WindowModality(opts.Modal),
 			TitleBar: platform.TitleBarStyle(opts.TitleBar), TitleBarHeight: platform.TitleBarHeightOption(opts.TitleBarHeight),

@@ -108,7 +108,10 @@ type viewBuildCache struct {
 	check []viewState
 	// used is the last build pass that built the view or visited it in a
 	// reuse; a kept build's views are not visited (see cacheValid).
-	used uint64
+	// stagedMotionPass is the pass that last wrote an uncommitted style
+	// transition update while building this cache.
+	used             uint64
+	stagedMotionPass uint64
 	// private reports a Private node in the subtree; hasImages reports a
 	// direct ImageData node in the subtree; images are the slots of the view's
 	// own images, last laid out at imageEpoch (see keepView).
@@ -614,7 +617,7 @@ func (c *viewBuildCache) outputStale(e *viewEntry) bool {
 func (b *builder) reuse(e *viewEntry, c *viewBuildCache, in viewBuildInput) reuseKind {
 	w := b.w
 	if b.noNodeReuse || w.verifying() || b.tree != w.tree || c == nil || !c.safe || c.stale || e.dirty ||
-		c.outputStale(e) || !c.input.equal(in) || !b.radioDepMatches(c) ||
+		c.stagedMotionPass > w.committedPass || c.outputStale(e) || !c.input.equal(in) || !b.radioDepMatches(c) ||
 		w.verify != nil && c.verify == nil || w.refAsk.pending() || !w.cacheValid(c) {
 		return reuseNone
 	}

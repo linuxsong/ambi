@@ -786,7 +786,7 @@ func (w *windowRuntime) invalidateCanvasRepaint() {
 		return
 	}
 	canRepaint := !w.needsFrame || w.repaint
-	if canRepaint && w.presented != nil && len(w.presented.colorTargets) != 0 {
+	if canRepaint && w.presented != nil && (len(w.presented.colorTargets) != 0 || len(w.paintIDs) != 0) {
 		if w.canPaintFrame() {
 			w.markPaintState("")
 			w.animOnly = false

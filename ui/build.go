@@ -471,9 +471,8 @@ type builder struct {
 	// Borrowed per-window scratch stacks for RadioGroup contexts (controls.go).
 	radio *radioBuildScratch
 
-	// Paint-phase reactive bindings (paint_binding.go).
+	// Paint-phase reactive bindings and motion staging (animation.go, paint_binding.go).
 	bindClock          paintClock
-	bindingAnims       map[*elemState]*transitions
 	motionStage        *motionStage
 	enclosingOutput    uint64
 	localCallbackGen   uint64
@@ -823,8 +822,8 @@ func (w *windowRuntime) buildFrame() (*frame, error) {
 func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *frame, err error) {
 	w.nextGen() // consumed even if the build fails
 	w.restyleOff = false
+	var pendingMotion *motionStage
 	var buildPostCommit []postCommitEvent
-	var bindingAnims map[*elemState]*transitions
 	var ip interPassRecord
 	defer func() {
 		w.interPass = nil
@@ -842,7 +841,7 @@ func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 			var res passResult
 			w.discardVersions()
 			w.syncFitPanelLayout()
-			f, res, err, buildPostCommit, bindingAnims = w.buildPassWithPending(pass == maxBuildPasses-1, noNodeReuse, buildPostCommit)
+			f, res, err, buildPostCommit, pendingMotion = w.buildPassWithPending(pass == maxBuildPasses-1, noNodeReuse, buildPostCommit)
 			noNodeReuse = false
 			sized := w.sizeReports
 			w.sizeReports = nil
@@ -919,7 +918,9 @@ func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 	if len(buildPostCommit) > 0 {
 		f.buildPostCommit = buildPostCommit
 	}
-	commitBindingAnimsMap(bindingAnims)
+	if pendingMotion != nil {
+		pendingMotion.apply(w)
+	}
 	w.pruneStyleDirty(w.styleFrameSeq)
 	w.finishSuccessInterPass(&ip)
 	if w.verifyIncremental {
@@ -938,7 +939,7 @@ func (w *windowRuntime) buildPass(final bool) (f *frame, res passResult, err err
 	return
 }
 
-func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent, bindingAnims map[*elemState]*transitions) {
+func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent, pendingMotion *motionStage) {
 	// Refresh before both the real build and its verification clone. A size
 	// callback between passes can also change the window direction.
 	if w.titleBar != nil && w.syncTitleBarDirection() {
@@ -953,7 +954,7 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 	shadow.builtinTextMenusSynced = true
 	w.verify = newVerifyPass()
 	defer func() { w.verify = nil }()
-	f, res, err, pending, bindingAnims = w.buildPassUncheckedWithPending(final, noNodeReuse, buildPostCommit)
+	f, res, err, pending, pendingMotion = w.buildPassUncheckedWithPending(final, noNodeReuse, buildPostCommit)
 	if err != nil || res == passRestart || res == passStyleRestart {
 		return
 	}
@@ -999,7 +1000,7 @@ func (w *windowRuntime) buildPassUnchecked(final bool) (f *frame, res passResult
 	return
 }
 
-func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent, bindingAnims map[*elemState]*transitions) {
+func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent, pendingMotion *motionStage) {
 	domain := w.app.valueDomain()
 	defer domain.restore(domain.enter(valueAppFrame))
 	var b *builder
@@ -1067,6 +1068,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	textScale := w.app.effectiveLayoutTextScale()
 	ids := map[string]*node{}
 	rootCtx := w.buildContextSet().root
+	stage := motionStage{pruneShared: true, consumeRelease: true}
 	b = &builder{
 		w: w, tree: w.tree,
 		strings: verifyPureValue(w, "builder strings", func() *Strings { return w.app.resolvedStrings() }),
@@ -1078,6 +1080,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		now: verifyPureValue(w, "frame clock", w.now), motionMode: verifyPureValue(w, "motion mode", w.app.animationMode),
 		nodes:           newNodeArena(w.frameNodes),
 		toolbars:        w.toolbarBuf[:0],
+		motionStage:     &stage,
 		buildPostCommit: buildPostCommit,
 		noNodeReuse:     noNodeReuse,
 	}
@@ -1104,7 +1107,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	}
 	// A pass to be built again reports no error: one built without keeping
 	// finds those that remain.
-	fail := func(err error) (*frame, passResult, error, []postCommitEvent, map[*elemState]*transitions) {
+	fail := func(err error) (*frame, passResult, error, []postCommitEvent, *motionStage) {
 		if b.restarting() {
 			return nil, passRestart, nil, b.buildPostCommit, nil
 		}
@@ -1293,12 +1296,11 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	if frameMetricsEnabled {
 		w.metricLap(phaseSemantics)
 	}
-	var pendingBindings map[*elemState]*transitions
-	if !b.w.verifying() && len(b.bindingAnims) != 0 {
-		pendingBindings = b.bindingAnims
-		b.bindingAnims = nil
+	pendingMotion = nil
+	if !b.w.verifying() {
+		pendingMotion = b.motionStage
 	}
-	return b.f, passDone, nil, b.buildPostCommit, pendingBindings
+	return b.f, passDone, nil, b.buildPostCommit, pendingMotion
 }
 
 // restarting reports that the pass is to be built again without keeping
@@ -1392,11 +1394,11 @@ func (w *windowRuntime) repaintFrame(fallback *repaintFallback) (f *frame, accep
 		now:     verifyPureValue(w, "frame clock", w.now), motionMode: verifyPureValue(w, "motion mode", w.app.animationMode),
 	}
 	verifyPureValue(w, "root theme", func() *Theme { return p.effectiveRootTheme(w.app.theme) })
+	var stage motionStage
+	b.motionStage = &stage
 	if len(p.motion) != 0 || len(p.exitGhosts()) != 0 {
 		// The presented frame's table is shared: sample into a new one.
 		// Its exits are still in byID, so no ghost starts.
-		var stage motionStage
-		b.motionStage = &stage
 		rf.motion, rf.motionAnimating = nil, false
 		b.sampleMotion(p, false)
 		b.updateGhosts(p, false)
@@ -1430,10 +1432,7 @@ func (w *windowRuntime) repaintFrame(fallback *repaintFallback) (f *frame, accep
 	w.nextGen()
 	rf.gen = w.gen
 	accepted = true
-	if b.motionStage != nil {
-		b.motionStage.apply(w)
-	}
-	b.commitBindingAnims()
+	b.motionStage.apply(w)
 	return &rf, true, nil
 }
 
@@ -1995,7 +1994,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 		n.copyAttrsWithPaintStateMask(stateMask)
 	}
 	if n.hidden {
-		resetStyleTransitions(st)
+		b.resetStyleTransitions(st)
 		b.prepareBuildStyle(n, &s, st, false)
 		n.style = s
 		n.ts = ts.inherit(&n.style, b.th)

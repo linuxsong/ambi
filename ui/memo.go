@@ -396,6 +396,7 @@ func (w *windowRuntime) rollbackSkipSlots() {
 	if len(w.stagedSkips) == 0 {
 		return
 	}
+	var undo map[retiredChildGroupKey]struct{}
 	for _, s := range w.stagedSkips {
 		e := s.slotKey.owner
 		if !s.committedValid || s.stagedFresh {
@@ -425,7 +426,10 @@ func (w *windowRuntime) rollbackSkipSlots() {
 						w.setTwin(s, notifyTwin{el: s.committedTwin, owner: e, gen: s.committedComp.seen})
 					}
 				}
-				w.restoreComponentOwnership(e, s, s.committedComp.parentOutput, s.committedComp.output)
+				if undo == nil && s.committedComp.output != 0 {
+					undo = make(map[retiredChildGroupKey]struct{}, len(w.stagedSkips))
+				}
+				w.restoreComponentOwnership(e, s, s.committedComp.parentOutput, s.committedComp.output, undo)
 				e.comps[s] = s.committedComp
 				w.staleView(s.committedComp.build)
 			}
@@ -442,6 +446,7 @@ func (w *windowRuntime) rollbackSkipSlots() {
 		s.stagedEl = nil
 		s.stagedTwin = nil
 	}
+	w.undoRetiredComponentGroups(undo)
 	clear(w.stagedSkips)
 	w.stagedSkips = w.stagedSkips[:0]
 }

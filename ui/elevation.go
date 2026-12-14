@@ -244,7 +244,7 @@ func (b *builder) prepareBuildStyle(n *node, s *Style, st *elemState, allowAnima
 		elev := resolveElevation(s, b.th, b.f.dynamicElevationBackground(n))
 		targetBg, targetBgSet = elev.bg, elev.bgSet
 	}
-	animOpacity, moving, effectMoving, wakeAt = b.animateWithTargetBg(s, st, targetBg, targetBgSet)
+	animOpacity, moving, effectMoving, wakeAt = b.stageStyleTransition(s, st, targetBg, targetBgSet)
 	if moving || !wakeAt.IsZero() {
 		target = *s
 		target.set, target.bg, target.borderC, target.textColor = targetSet, targetBG, targetBorder, targetText

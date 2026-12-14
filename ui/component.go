@@ -189,7 +189,12 @@ func (b *builder) buildComponent(c componentElement, parent *node, owner View, s
 		prevLG, prevLI = b.resetLocalCallback()
 		b.componentOwner, b.componentOutputID = owner, output
 	} else {
-		prevLG, prevLI = b.pushLocalCallback(output)
+		var localGen uint64
+		if !w.verifying() {
+			w.outputs++
+			localGen = w.outputs
+		}
+		prevLG, prevLI = b.pushLocalCallback(localGen)
 	}
 	defer func() {
 		b.restoreLocalCallback(prevLG, prevLI)
@@ -549,15 +554,20 @@ func (w *windowRuntime) forgetComponentChild(e *viewEntry, output uint64, child 
 	}
 }
 
-func (w *windowRuntime) undoRetireComponentChildren(e *viewEntry, output uint64) {
-	if e == nil || output == 0 || len(w.retiredChildren) == 0 {
+type retiredChildGroupKey struct {
+	owner  *viewEntry
+	output uint64
+}
+
+func (w *windowRuntime) undoRetiredComponentGroups(targets map[retiredChildGroupKey]struct{}) {
+	if len(targets) == 0 || len(w.retiredChildren) == 0 {
 		return
 	}
 	kept := w.retiredChildren[:0]
 	for _, g := range w.retiredChildren {
-		if g.owner == e && g.output == output {
+		if _, ok := targets[retiredChildGroupKey{g.owner, g.output}]; ok {
 			for child := range g.children {
-				w.rememberComponentChild(e, output, child)
+				w.rememberComponentChild(g.owner, g.output, child)
 			}
 			continue
 		}
@@ -567,13 +577,22 @@ func (w *windowRuntime) undoRetireComponentChildren(e *viewEntry, output uint64)
 	w.retiredChildren = kept
 }
 
-func (w *windowRuntime) restoreComponentOwnership(e *viewEntry, child Element, prevParentOutput, targetOutput uint64) {
-	if cur, ok := e.comps[child]; ok && cur.parentOutput != prevParentOutput {
-		w.forgetComponentChild(e, cur.parentOutput, child)
-		w.rememberComponentChild(e, prevParentOutput, child)
+func (w *windowRuntime) restoreComponentOwnership(e *viewEntry, child Element, prevParentOutput, targetOutput uint64, undo map[retiredChildGroupKey]struct{}) {
+	if cur, ok := e.comps[child]; ok {
+		if cur.parentOutput != prevParentOutput {
+			w.forgetComponentChild(e, cur.parentOutput, child)
+			w.rememberComponentChild(e, prevParentOutput, child)
+		}
+		if cur.output != 0 && cur.output != targetOutput {
+			w.retireComponentChildren(e, cur.output)
+		}
 	}
 	if targetOutput != 0 {
-		w.undoRetireComponentChildren(e, targetOutput)
+		if undo != nil {
+			undo[retiredChildGroupKey{e, targetOutput}] = struct{}{}
+		} else {
+			w.undoRetiredComponentGroups(map[retiredChildGroupKey]struct{}{{e, targetOutput}: {}})
+		}
 	}
 }
 

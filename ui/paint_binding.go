@@ -596,13 +596,6 @@ func (b *builder) evalPaintBindings(n *node, baseStyle *Style, dst *Style) (res 
 			dst.setMotion(m)
 		}
 		if st := b.w.states[n.id]; st != nil {
-			local := *st
-			if staged, exists := b.bindingAnims[st]; exists {
-				local.anim = staged
-			} else if st.anim != nil {
-				anim := *st.anim
-				local.anim = &anim
-			}
 			targetSet0, targetBG, targetBorder, targetText := dst.set[0], dst.bg, dst.borderC, dst.textColor
 			targetScale, targetRot := res.scale, res.rotation
 			targetBg, targetBgSet := dst.bg, dst.set[0]&(sBg|sDefaultBg) != 0
@@ -610,11 +603,7 @@ func (b *builder) evalPaintBindings(n *node, baseStyle *Style, dst *Style) (res 
 				elev := resolveElevation(dst, b.th, res.elevDynBg)
 				targetBg, targetBgSet = elev.bg, elev.bgSet
 			}
-			animOpacity, moving, effectMoving, wakeAt := b.animateWithTargetBg(dst, &local, targetBg, targetBgSet)
-			if b.bindingAnims == nil {
-				b.bindingAnims = make(map[*elemState]*transitions)
-			}
-			b.bindingAnims[st] = local.anim
+			animOpacity, moving, effectMoving, wakeAt := b.stageStyleTransition(dst, st, targetBg, targetBgSet)
 			if animOpacity >= 0 {
 				res.animOpacity = animOpacity
 			}
@@ -719,15 +708,4 @@ func (b *builder) applyPaintBindings(n *node, baseStyle *Style, dst *Style) (pai
 		hasElev:      dynRes.hasElev,
 		elevDynBg:    dynRes.elevDynBg,
 	}, true
-}
-
-func commitBindingAnimsMap(anims map[*elemState]*transitions) {
-	for st, anim := range anims {
-		st.anim = anim
-	}
-}
-
-func (b *builder) commitBindingAnims() {
-	commitBindingAnimsMap(b.bindingAnims)
-	clear(b.bindingAnims)
 }

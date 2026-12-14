@@ -183,7 +183,7 @@ func (w *windowRuntime) verifying() bool { return w.verify != nil && w.verify.re
 func (b *builder) verifyCulledChild(sc *scene.Scene, child *node, opacity float32) {
 	q, f := *b, *b.f
 	q.f, q.uncull, f.repainted = &f, true, true
-	q.errs, q.bindingAnims, q.lifted = nil, nil, nil
+	q.errs, q.motionStage, q.lifted = nil, &motionStage{}, nil
 	f.exits, f.indParts, f.indNodes = nil, nil, nil
 	if d := f.paintDyn; d != nil {
 		f.paintDyn = &framePaintDyn{stateMasks: d.stateMasks, textColors: maps.Clone(d.textColors)}

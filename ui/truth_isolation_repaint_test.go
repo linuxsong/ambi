@@ -1,7 +1,7 @@
 package ui
 
 import (
-	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -252,14 +252,24 @@ func TestFullBuildBindingAnimsDelayedUntilAcceptedAndOpen(t *testing.T) {
 				return Div().ID("drift").Width(10).Height(10).Background(RGB(0x102030)).
 					HoverStyle(func(s *Style) { s.Background(RGB(0xa0b0c0)) })
 			})
+			targetColor := RGB(0x224466)
+			bindCalls := 0
+			closeDuringPaint := false
+			var winRef *windowRuntime
 			root := newView(func(cx *Cx) Element {
 				return Div().ID("root").Column().Child(
 					Div().ID("bind").Width(40).Height(20).Background(RGB(0x112233)).Transition(200*time.Millisecond).
 						PaintStyle(func(at FrameClock, s *Style) {
-							if !at.frameTime().IsZero() {
-								s.Background(RGB(0x334455))
-							}
+							_ = at.frameTime()
+							bindCalls++
+							s.Background(targetColor)
 						}),
+					Canvas(func(*Painter) {
+						if closeDuringPaint {
+							closeDuringPaint = false
+							winRef.closed = true
+						}
+					}).Size(4),
 					Embed(child),
 				)
 			})
@@ -269,39 +279,47 @@ func TestFullBuildBindingAnimsDelayedUntilAcceptedAndOpen(t *testing.T) {
 			h.app.OnError(func(err error) { appErrs = append(appErrs, err) })
 
 			h.do(func() {
-				var beforeAnim transitions
-				hasAnim := false
-				if st := h.w.states["root/bind"]; st != nil && st.anim != nil {
-					beforeAnim = *st.anim
-					hasAnim = true
+				winRef = h.w
+				st := h.w.states["root/bind"]
+				if st == nil || st.anim == nil || !st.anim.bg.init {
+					t.Fatalf("expected committed bg transition state on Frame 0, got %+v", st)
 				}
+				beforeAnimPtr := st.anim
+				beforeAnimVal := *st.anim
 				beforeFrame := h.w.presented
+				callsBefore := bindCalls
+
+				// Force a genuinely new target color during the aborted candidate frame.
+				targetColor = RGB(0x88aa22)
 				*h.app.clock = h.app.clock.Add(20 * time.Millisecond)
 				h.w.invalidate(root)
 				if tc.closeLate {
-					h.w.closed = true
+					closeDuringPaint = true
 				} else {
 					// Child stays reused cleanly while shadow pass rebuilds everything,
 					// triggering compareFrames mismatch inside buildPassWithPending.
 					h.w.state("root/drift").hovered = true
 				}
 				h.w.produceFrame(true)
+
+				if bindCalls <= callsBefore {
+					t.Fatalf("expected candidate PaintStyle evaluation before abort (%d -> %d)", callsBefore, bindCalls)
+				}
 				if tc.closeLate {
 					if h.w.presented != beforeFrame {
 						t.Fatal("closed window committed candidate frame")
 					}
 					h.w.closed = false
 				}
-				if st := h.w.states["root/bind"]; st != nil {
-					if hasAnim && (st.anim == nil || *st.anim != beforeAnim) {
-						t.Fatalf("aborted build mutated bindingAnim: got %+v, want %+v", st.anim, beforeAnim)
-					} else if !hasAnim && st.anim != nil {
-						t.Fatalf("aborted build committed bindingAnim: %+v", *st.anim)
-					}
+				if got := h.w.states["root/bind"]; got == nil || got.anim != beforeAnimPtr || *got.anim != beforeAnimVal {
+					t.Fatalf("aborted build mutated bindingAnim: ptr=%p (want %p) val=%+v (want %+v)",
+						got.anim, beforeAnimPtr, got.anim, beforeAnimVal)
 				}
 			})
-			if !tc.closeLate && len(appErrs) != 1 {
-				t.Fatalf("expected 1 verification failure, got %v", appErrs)
+			if !tc.closeLate {
+				if len(appErrs) != 1 || !strings.Contains(appErrs[0].Error(), "incremental verification") {
+					t.Fatalf("expected 1 incremental verification failure, got %v", appErrs)
+				}
 			}
 		})
 	}
@@ -311,23 +329,15 @@ type testDelayedLayerComp struct {
 	ComponentBase
 	ver   *Value[int]
 	calls *[]int
-	hover []func(*Style)
 }
 
 func (c *testDelayedLayerComp) Build(cx *Cx) Element {
 	v := c.ver.Get(cx)
-	hover := []func(*Style){
-		func(s *Style) {
+	popDiv := Div().ID("pop").Width(48).Height(24).Background(RGB(0x223344)).
+		HoverStyle(func(s *Style) {
 			*c.calls = append(*c.calls, v)
 			s.Width(96)
-		},
-	}
-	popDiv := Div().ID("pop").Width(48).Height(24).Background(RGB(0x223344))
-	if c.hover != nil {
-		popDiv.st.hover = c.hover
-	} else {
-		popDiv.st.hover = hover
-	}
+		})
 	return Div().ID("host").Width(48).Height(24).Child(
 		Anchored(popDiv).Position(10, 10),
 	)
@@ -336,24 +346,15 @@ func (c *testDelayedLayerComp) Build(cx *Cx) Element {
 func TestDelayedLayerPaintStylesRejectsUpdatedComponentOutput(t *testing.T) {
 	eachVerifyMode(t, func(t *testing.T, verify bool) {
 		var ver2 Value[int]
-		var latestVer atomic.Int32
 		ver2.Set(10)
-		latestVer.Store(10)
 		var calls2 []int
 		var viewRenders2 int
-		hover2 := []func(*Style){
-			func(s *Style) {
-				calls2 = append(calls2, int(latestVer.Load()))
-				s.Width(96)
-			},
-		}
-		comp2 := &testDelayedLayerComp{ver: &ver2, calls: &calls2, hover: hover2}
+		comp2 := &testDelayedLayerComp{ver: &ver2, calls: &calls2}
 		triggerView := newView(func(cx *Cx) Element {
 			return Div().ID("trigger").Width(48).Height(20).HoverStyle(func(s *Style) {
 				s.Width(96)
 			}).OnSizeChange(func(_ *Cx, sz Size) {
 				if sz.Width == 96 {
-					latestVer.Store(20)
 					ver2.Set(20)
 				}
 			})
@@ -382,8 +383,8 @@ func TestDelayedLayerPaintStylesRejectsUpdatedComponentOutput(t *testing.T) {
 		if !h2.w.verifyNotify && viewRenders2 != rendersBefore {
 			t.Fatalf("root2 View unexpectedly rerendered (%d -> %d), want component-only rebuild", rendersBefore, viewRenders2)
 		}
-		if !slices.Contains(calls2, 20) {
-			t.Fatalf("deferredLayer paintStyles reused stale component output: calls=%v, want 20 present", calls2)
+		if len(calls2) == 0 || calls2[len(calls2)-1] != 20 {
+			t.Fatalf("deferredLayer paintStyles reused stale component closure: calls=%v, want trailing 20", calls2)
 		}
 	})
 }
@@ -476,4 +477,178 @@ func TestDiscreteInputFlushAfterProduceFrameFailure(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestFullFrameAnimateLayoutAndPaintStyleDelayedCommitAndNoRestart(t *testing.T) {
+	var tileW Value[float32]
+	var tileCol Value[Color]
+	tileW.Set(20)
+	tileCol.Set(RGB(0x223344))
+	failPaint := false
+
+	root := newView(func(cx *Cx) Element {
+		return Div().ID("root").Row().AlignItems(Start).Child(
+			Div().ID("tile").
+				Width(tileW.Get(cx)).Height(24).
+				AnimateLayout().
+				Transition(200*time.Millisecond).
+				Background(RGB(0x111111)).
+				PaintStyle(func(at FrameClock, s *Style) {
+					s.Background(tileCol.Get(at))
+				}),
+			Canvas(func(*Painter) {
+				if failPaint {
+					panic("boom motion after stage")
+				}
+			}).Size(10),
+		)
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 160, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	// Committed step 1: 20 -> 80 with active PaintStyle color transition.
+	h.do(func() {
+		tileW.Set(80)
+		tileCol.Set(RGB(0x446688))
+	})
+	h.Settle()
+	noErrors(t, h)
+
+	var stPtr *elemState
+	var animPtr80 *transitions
+	var dst80, bgDst80 vec4
+	h.do(func() {
+		stPtr = h.w.states["root/tile"]
+		if stPtr == nil || stPtr.anim == nil {
+			t.Fatalf("expected transitions after AnimateLayout + PaintStyle commit, got %+v", stPtr)
+		}
+		animPtr80 = stPtr.anim
+		dst80 = stPtr.anim.layout.to
+		bgDst80 = stPtr.anim.bg.to
+		if dst80[2] != 80 {
+			t.Fatalf("committed layout dst width = %v, want 80 (must not be overwritten by PaintStyle)", dst80[2])
+		}
+		if bgDst80 != colorVec(RGB(0x446688)) {
+			t.Fatalf("committed bg dst = %v, want %v (must not be overwritten by motionPass)", bgDst80, colorVec(RGB(0x446688)))
+		}
+	})
+
+	// Failed candidate frame: 80 -> 140 + new color, followed by Canvas panic.
+	// Neither st.anim pointer nor committed layout/color targets may be polluted.
+	h.do(func() {
+		tileW.Set(140)
+		tileCol.Set(RGB(0xaa2211))
+		failPaint = true
+	})
+	h.Settle()
+	if errs := h.Errors(); len(errs) == 0 {
+		t.Fatal("expected Canvas panic on candidate 140")
+	}
+	h.mu.Lock()
+	h.errs = nil
+	h.mu.Unlock()
+
+	h.do(func() {
+		if stPtr.anim != animPtr80 {
+			t.Fatalf("failed full frame replaced st.anim pointer: %p -> %p", animPtr80, stPtr.anim)
+		}
+		if stPtr.anim.layout.to != dst80 || stPtr.anim.bg.to != bgDst80 {
+			t.Fatalf("failed full frame corrupted st.anim channels: layout=%v (want %v) bg=%v (want %v)",
+				stPtr.anim.layout.to, dst80, stPtr.anim.bg.to, bgDst80)
+		}
+	})
+
+	// Revert pending value targets back to 80 / 0x446688 and advance clock past transition duration:
+	// merged channels must settle cleanly with animating == false and never restart due to channel overwrite.
+	h.do(func() {
+		failPaint = false
+		tileW.Set(80)
+		tileCol.Set(RGB(0x446688))
+	})
+	h.Settle()
+	noErrors(t, h)
+	for range 4 {
+		h.Advance(100 * time.Millisecond)
+		noErrors(t, h)
+	}
+	h.do(func() {
+		if h.w.animating || (h.w.presented != nil && h.w.presented.animating) {
+			t.Fatalf("merged AnimateLayout + PaintStyle kept animating after completion: w.animating=%v frame=%v layout.to=%v",
+				h.w.animating, h.w.presented.animating, stPtr.anim.layout.to)
+		}
+	})
+}
+
+func TestInvalidateCanvasRepaintPreservesReturnedPaintIDs(t *testing.T) {
+	var bFail Value[bool]
+	var bCol Value[Color]
+	bFail.Set(false)
+	bCol.Set(RGB(0x334455))
+	rootRenders := 0
+
+	root := newView(func(cx *Cx) Element {
+		rootRenders++
+		return Div().ID("root").Column().Child(
+			Button("a", "A").Transition(0).HoverStyle(func(s *Style) {
+				s.Background(RGB(0x11aa22))
+			}),
+			Div().ID("b").Width(30).Height(20).Background(RGB(0x111111)).
+				PaintStyle(func(at FrameClock, s *Style) {
+					if bFail.Get(at) {
+						panic("boom paint B")
+					}
+					s.Background(bCol.Get(at))
+				}),
+		)
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 160, verifyIncremental: false})
+	defer h.Close()
+	noErrors(t, h)
+	renders0 := rootRenders
+
+	var sawErr bool
+	h.app.OnError(func(err error) {
+		sawErr = true
+		bFail.Set(false)
+		bCol.Set(RGB(0x778899))
+	})
+
+	// Hover button A (queued into w.paintIDs with Transition(0), so not in styleWatch) while
+	// node B's PaintStyle panics. On failure, A returns into w.paintIDs; OnError writes bFail/bCol
+	// via invalidateCanvasRepaint() without touching root Render.
+	h.do(func() {
+		h.w.state("root/a").setHovered(true)
+		h.w.markPaintState("root/a")
+		bFail.Set(true)
+	})
+	h.Settle()
+	if !sawErr {
+		t.Fatal("expected OnError from PaintStyle B failure")
+	}
+
+	if !h.w.verifyNotify && rootRenders != renders0 {
+		t.Fatalf("root View unexpectedly re-rendered (%d -> %d)", renders0, rootRenders)
+	}
+	var hasAHover, hasBCol bool
+	h.do(func() {
+		wantA := toSceneColor(RGB(0x11aa22), 1)
+		wantB := toSceneColor(RGB(0x778899), 1)
+		for _, q := range h.w.presented.scene.Quads {
+			if q.Fill == wantA {
+				hasAHover = true
+			}
+			if q.Fill == wantB {
+				hasBCol = true
+			}
+		}
+	})
+	if !hasAHover {
+		t.Fatal("node A lost returned paintIDs hover color after invalidateCanvasRepaint")
+	}
+	if !hasBCol {
+		t.Fatal("node B did not paint repaired PaintStyle color RGB(0x778899)")
+	}
 }

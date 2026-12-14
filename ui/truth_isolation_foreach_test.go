@@ -492,8 +492,14 @@ func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 		fail := false
 		rowBuilds := map[string]int{}
 
-		// Without Value reads inside WithTheme closure, Frame 2 rebuilding e.el after failure
-		// re-executes WithTheme's callback; effective local gen detects closure swap.
+		// Without Value reads inside WithTheme closure or root invalidation, Frame 2 rebuilding
+		// root e.el after faultView failure keeps root e.output unchanged while localCallbackGen detects closure swap.
+		faultView := newView(func(cx *Cx) Element {
+			if fail {
+				return Canvas(func(*Painter) { panic("boom themed fe3a") }).Size(10)
+			}
+			return Div().ID("fault-ok").Size(10)
+		})
 		root := newView(func(cx *Cx) Element {
 			themed := WithTheme(dark, func(*Cx) Element {
 				ver := captureVer
@@ -504,11 +510,7 @@ func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 					}).ID("fe"),
 				)
 			})
-			col := Div().ID("root").Column().Child(themed)
-			if fail {
-				col.Child(Canvas(func(*Painter) { panic("boom themed fe3a") }).Size(10))
-			}
-			return col
+			return Div().ID("root").Column().Child(themed, Embed(faultView))
 		})
 
 		h := headless(t, root)
@@ -516,6 +518,8 @@ func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 		if got := truthFindNode(h, "lbl").text; got != "zero:v1" {
 			t.Fatalf("initial text = %q, want zero:v1", got)
 		}
+		var rootOut0 uint64
+		h.do(func() { rootOut0 = h.w.views[root].output })
 
 		// Clean Model.Insert WITHOUT outer WithTheme re-run must keep r0 builds at 0.
 		r0BeforeInsert := rowBuilds["r0"]
@@ -526,12 +530,15 @@ func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 			t.Fatalf("Model.Insert inside WithTheme rebuilt untouched r0: %d -> %d", r0BeforeInsert, rowBuilds["r0"])
 		}
 
-		// Now abort a frame (clears e.build), bump captureVer without dirtying root, then recover:
-		// rebuilding e.el re-evaluates WithTheme callback, so ForEach detects closure swap and updates to v2.
-		update(h, root, func() {
+		// Abort via faultView WITHOUT dirtying root (root output stays rootOut0), bump captureVer,
+		// then recover via faultView: rebuilding root's cleared e.build re-runs WithTheme closure,
+		// so effective localCallbackGen detects the swap and updates to v2.
+		h.do(func() {
 			fail = true
 			captureVer = 2
+			h.w.invalidate(faultView)
 		})
+		h.Settle()
 		if len(h.Errors()) == 0 {
 			t.Fatal("expected failure")
 		}
@@ -539,11 +546,20 @@ func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 		h.errs = nil
 		h.mu.Unlock()
 
-		update(h, root, func() {
+		h.do(func() {
+			if got := h.w.views[root].output; got != rootOut0 {
+				t.Fatalf("root output changed on faultView abort: %d -> %d", rootOut0, got)
+			}
 			fail = false
-			captureVer = 2
+			h.w.invalidate(faultView)
 		})
+		h.Settle()
 		noErrors(t, h)
+		h.do(func() {
+			if got := h.w.views[root].output; got != rootOut0 {
+				t.Fatalf("root output changed across faultView recovery: %d -> %d", rootOut0, got)
+			}
+		})
 		if got := truthFindNode(h, "lbl").text; got != "zero:v2" {
 			t.Fatalf("WithTheme closure swap after failure kept stale row: %q, want zero:v2", got)
 		}
@@ -614,6 +630,527 @@ func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 		}
 		if !h.w.verifyNotify && rowBuilds["r1"] != r1BeforeRecover {
 			t.Fatalf("clean sibling row r1 rebuilt unexpectedly: %d -> %d", r1BeforeRecover, rowBuilds["r1"])
+		}
+	})
+}
+
+type fe3aValueComp struct {
+	ver        *Value[int]
+	captured   *int
+	m          *Model[fe3aRowItem]
+	rowCounter *int
+}
+
+func (fe3aValueComp) isElement() {}
+func (fe3aValueComp) component() {}
+
+func (c fe3aValueComp) Build(cx *Cx) Element {
+	v := c.ver.Get(cx)
+	capV := *c.captured
+	return Div().ID("val-comp-box").Child(
+		ForEach(c.m, func(_ *Cx, it fe3aRowItem) Element {
+			*c.rowCounter++
+			return Text(fmt.Sprintf("%s:v%d:c%d", it.text, v, capV)).ID("vc-lbl")
+		}).ID("fe"),
+	)
+}
+
+func TestForEachClosureDetectionUnderNonPointerComponentAndGridView(t *testing.T) {
+	t.Run("NonPointerValueComponentWithForEach", func(t *testing.T) {
+		var ver Value[int]
+		ver.Set(1)
+		captured := 1
+		fail := false
+		m := NewModel(func(it fe3aRowItem) string { return it.key },
+			fe3aRowItem{key: "r0", text: "zero"},
+		)
+		rootRenders := 0
+		rowBuilds := 0
+
+		faultView := newView(func(cx *Cx) Element {
+			if fail {
+				return Canvas(func(*Painter) { panic("boom val comp") }).Size(10)
+			}
+			return Div().ID("fault-ok").Size(10)
+		})
+		root := newView(func(cx *Cx) Element {
+			rootRenders++
+			return Div().ID("root").Column().Child(
+				fe3aValueComp{ver: &ver, captured: &captured, m: m, rowCounter: &rowBuilds},
+				Embed(faultView),
+			)
+		})
+
+		h := headless(t, root)
+		noErrors(t, h)
+		if got := truthFindNode(h, "vc-lbl").text; got != "zero:v1:c1" {
+			t.Fatalf("initial text = %q, want zero:v1:c1", got)
+		}
+		var rootOut0 uint64
+		h.do(func() { rootOut0 = h.w.views[root].output })
+		renders0 := rootRenders
+
+		// Abort via faultView (clears root's build cache while keeping root e.output == rootOut0),
+		// update captured & Value, then recover without invalidating root:
+		// non-pointer component re-runs Build -> pushes new localCallbackGen -> ForEach updates row!
+		h.do(func() {
+			fail = true
+			h.w.invalidate(faultView)
+		})
+		h.Settle()
+		if len(h.Errors()) == 0 {
+			t.Fatal("expected faultView failure")
+		}
+		h.mu.Lock()
+		h.errs = nil
+		h.mu.Unlock()
+
+		h.do(func() {
+			fail = false
+			captured = 2
+			ver.Set(2)
+			h.w.invalidate(faultView)
+		})
+		h.Settle()
+		noErrors(t, h)
+
+		if !h.w.verifyNotify && rootRenders != renders0 {
+			t.Fatalf("root View re-rendered unexpectedly: %d -> %d", renders0, rootRenders)
+		}
+		h.do(func() {
+			if got := h.w.views[root].output; got != rootOut0 {
+				t.Fatalf("root output changed: %d -> %d", rootOut0, got)
+			}
+		})
+		if got := truthFindNode(h, "vc-lbl").text; got != "zero:v2:c2" {
+			t.Fatalf("non-pointer component ForEach kept stale closure: got %q, want zero:v2:c2", got)
+		}
+	})
+
+	t.Run("GridViewCellWithForEach", func(t *testing.T) {
+		gridItems := NewModel(func(s string) string { return s }, "c0")
+		innerModel := NewModel(func(it fe3aRowItem) string { return it.key },
+			fe3aRowItem{key: "i0", text: "item"},
+		)
+		cellCapture := 1
+		fail := false
+		rootRenders := 0
+
+		faultView := newView(func(cx *Cx) Element {
+			if fail {
+				return Canvas(func(*Painter) { panic("boom grid") }).Size(10)
+			}
+			return Div().ID("fault-ok").Size(10)
+		})
+		root := newView(func(cx *Cx) Element {
+			rootRenders++
+			return Div().ID("root").Column().Child(
+				GridView("grid", gridItems, func(_ *Cx, _ string, _ int) Element {
+					capV := cellCapture
+					return Div().ID("cell").Child(
+						ForEach(innerModel, func(_ *Cx, it fe3aRowItem) Element {
+							return Text(fmt.Sprintf("%s:%d", it.text, capV)).ID("gc-lbl")
+						}).ID("fe"),
+					)
+				}).Height(100).CellSize(160, 60),
+				Embed(faultView),
+			)
+		})
+
+		h := headless(t, root)
+		noErrors(t, h)
+		if got := truthFindNode(h, "gc-lbl").text; got != "item:1" {
+			t.Fatalf("initial grid cell ForEach text = %q, want item:1", got)
+		}
+		var rootOut0 uint64
+		h.do(func() { rootOut0 = h.w.views[root].output })
+		renders0 := rootRenders
+
+		// Abort via faultView so root build cache clears while root e.el & e.output stay unchanged,
+		// advance cellCapture, then recover: gridRow re-runs cell callback -> localCallbackGen detects change.
+		h.do(func() {
+			fail = true
+			h.w.invalidate(faultView)
+		})
+		h.Settle()
+		if len(h.Errors()) == 0 {
+			t.Fatal("expected faultView failure")
+		}
+		h.mu.Lock()
+		h.errs = nil
+		h.mu.Unlock()
+
+		h.do(func() {
+			fail = false
+			cellCapture = 2
+			h.w.invalidate(faultView)
+		})
+		h.Settle()
+		noErrors(t, h)
+
+		if !h.w.verifyNotify && rootRenders != renders0 {
+			t.Fatalf("root View re-rendered unexpectedly: %d -> %d", renders0, rootRenders)
+		}
+		h.do(func() {
+			if got := h.w.views[root].output; got != rootOut0 {
+				t.Fatalf("root output changed: %d -> %d", rootOut0, got)
+			}
+		})
+		if got := truthFindNode(h, "gc-lbl").text; got != "item:2" {
+			t.Fatalf("GridView cell ForEach kept stale closure: got %q, want item:2", got)
+		}
+	})
+}
+
+func TestForEachCustomNotifierRemoveThenSameKeyInsertRebuildsAndVerifies(t *testing.T) {
+	cm := &customTestModel{items: []customRingItem{
+		{id: "r0", text: "old"},
+		{id: "r1", text: "stay"},
+	}}
+	fail := false
+	builds := map[string]int{}
+	faultComp := &fe3aFaultComp{fail: &fail}
+	faultView := newView(func(cx *Cx) Element {
+		return Div().ID("fault-wrap").Child(faultComp)
+	})
+	listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+		return Div().ID("list-col").Column().Child(
+			ForEach[customRingItem](cm, func(_ *Cx, it customRingItem) Element {
+				builds[it.id]++
+				return Text(it.text).ID("lbl")
+			}).ID("fe"),
+		)
+	})}
+	root := newView(func(cx *Cx) Element {
+		return Div().ID("root").Column().Child(Embed(listView), Embed(faultView))
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 200, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	// 1. Same-frame Remove(0, 1) + Insert(0, 1) with same key "r0" via splice path.
+	stayBefore := builds["r1"]
+	h.do(func() {
+		cm.items[0] = customRingItem{id: "r0", text: "new-same-frame"}
+		cm.NotifyRemoved(0, 1)
+		cm.NotifyInserted(0, 1)
+	})
+	h.Settle()
+	noErrors(t, h)
+	if got := truthFindNode(h, "root/list-col/fe/r0/lbl").text; got != "new-same-frame" {
+		t.Fatalf("same-frame remove+reinsert kept stale text: %q, want new-same-frame", got)
+	}
+	if !h.w.verifyNotify && builds["r1"] != stayBefore {
+		t.Fatalf("surviving row r1 rebuilt on r0 remove+insert: %d -> %d", stayBefore, builds["r1"])
+	}
+
+	// 2. After a failed frame clears build caches (forcing buildForEachChild instead of splice path),
+	// Remove(0, 1) + Insert(0, 1) with same key "r0" still rebuilds r0 while sparing r1.
+	h.do(func() {
+		fail = true
+		h.w.invalidate(faultView)
+	})
+	h.Settle()
+	if len(h.Errors()) == 0 {
+		t.Fatal("expected faultView failure")
+	}
+	h.mu.Lock()
+	h.errs = nil
+	h.mu.Unlock()
+
+	stayBeforePostFail := builds["r1"]
+	h.do(func() {
+		fail = false
+		cm.items[0] = customRingItem{id: "r0", text: "new-after-fail"}
+		cm.NotifyRemoved(0, 1)
+		cm.NotifyInserted(0, 1)
+		h.w.invalidate(faultView)
+	})
+	h.Settle()
+	noErrors(t, h)
+	if got := truthFindNode(h, "root/list-col/fe/r0/lbl").text; got != "new-after-fail" {
+		t.Fatalf("post-failure buildForEachChild remove+reinsert kept stale text: %q, want new-after-fail", got)
+	}
+	if !h.w.verifyNotify && builds["r1"] != stayBeforePostFail {
+		t.Fatalf("surviving row r1 rebuilt on post-failure remove+insert: %d -> %d", stayBeforePostFail, builds["r1"])
+	}
+
+	// 3. NotifyReset() replaces content of same key "r0" -> unprovable continuity rebuilds it cleanly.
+	h.do(func() {
+		cm.items[0] = customRingItem{id: "r0", text: "after-reset"}
+		cm.NotifyReset()
+	})
+	h.Settle()
+	noErrors(t, h)
+	if got := truthFindNode(h, "root/list-col/fe/r0/lbl").text; got != "after-reset" {
+		t.Fatalf("NotifyReset with same key kept stale text: %q, want after-reset", got)
+	}
+}
+
+type fe3aStaticTrackedComp struct {
+	ComponentBase
+	id     string
+	val    *Value[string]
+	suffix string
+}
+
+func (c *fe3aStaticTrackedComp) Build(cx *Cx) Element {
+	v := c.val.Get(cx)
+	return Text(c.id + ":" + v + c.suffix).ID("st-" + c.id)
+}
+
+func TestForEachRollbackRetiresCandidateChildGroupAndLinearBatchUndo(t *testing.T) {
+	t.Run("FailureRecoveryLoopDoesNotLeakComponentChildrenOrComps", func(t *testing.T) {
+		var rowVer Value[int]
+		var vKeep, vDead Value[string]
+		rowVer.Set(1)
+		vKeep.Set("k1")
+		vDead.Set("dead")
+
+		m := NewModel(func(it fe3aRowItem) string { return it.key },
+			fe3aRowItem{key: "r0", text: "zero"},
+		)
+		keepBuilds := 0
+		keepComp := &fe3aTrackedComp{id: "keep", val: &vKeep, builds: &keepBuilds}
+		attachDead := false
+		fail := false
+		var deadComp *fe3aTrackedComp
+
+		root := newView(func(cx *Cx) Element {
+			col := Div().ID("root").Column().Child(
+				ForEach(m, func(cx *Cx, it fe3aRowItem) Element {
+					ver := rowVer.Get(cx)
+					row := Div().ID("row").Child(
+						keepComp,
+						Text(fmt.Sprintf("%s:%d", it.text, ver)).ID("lbl"),
+					)
+					if attachDead && deadComp != nil {
+						row.Child(deadComp)
+					}
+					return row
+				}).ID("fe"),
+			)
+			if fail {
+				col.Child(Canvas(func(*Painter) { panic("boom leak loop") }).Size(10))
+			}
+			return col
+		})
+
+		h := headless(t, root)
+		noErrors(t, h)
+
+		var baselineComps int
+		h.do(func() {
+			baselineComps = len(h.w.views[root].comps)
+		})
+
+		// Repeated fail -> recover loop attaching transient pointer child components inside row R1.
+		for iter := range 4 {
+			deadBuilds := 0
+			deadComp = &fe3aTrackedComp{id: fmt.Sprintf("dead-%d", iter), val: &vDead, builds: &deadBuilds}
+			update(h, root, func() {
+				rowVer.Set(iter + 2)
+				attachDead = true
+				fail = true
+			})
+			if len(h.Errors()) == 0 {
+				t.Fatalf("iter %d: expected panic", iter)
+			}
+			h.mu.Lock()
+			h.errs = nil
+			h.mu.Unlock()
+
+			// Immediately after rollback, discarded candidate output groups and deadComp must not remain in componentChildren[root].
+			var childLeakErr string
+			h.do(func() {
+				e := h.w.views[root]
+				liveOut := make(map[uint64]bool)
+				for _, r := range e.comps {
+					if r.output != 0 {
+						liveOut[r.output] = true
+					}
+					if r.parentOutput != 0 {
+						liveOut[r.parentOutput] = true
+					}
+				}
+				liveOut[e.output] = true
+				for out, grp := range h.w.componentChildren[e] {
+					if _, deadInGrp := grp[deadComp]; deadInGrp {
+						childLeakErr = fmt.Sprintf("iter %d: deadComp leaked into componentChildren output %d", iter, out)
+						return
+					}
+					if !liveOut[out] && len(grp) != 0 {
+						childLeakErr = fmt.Sprintf("iter %d: componentChildren retained dropped candidate output %d: %v", iter, out, grp)
+						return
+					}
+				}
+			})
+			if childLeakErr != "" {
+				t.Fatal(childLeakErr)
+			}
+
+			// Recover cleanly without deadComp.
+			update(h, root, func() {
+				attachDead = false
+				fail = false
+			})
+			noErrors(t, h)
+
+			var recoverErr string
+			h.do(func() {
+				e := h.w.views[root]
+				if len(e.comps) != baselineComps {
+					recoverErr = fmt.Sprintf("iter %d: e.comps leaked (%d != baseline %d)", iter, len(e.comps), baselineComps)
+					return
+				}
+				if _, leaked := e.comps[deadComp]; leaked {
+					recoverErr = fmt.Sprintf("iter %d: deadComp remained in e.comps", iter)
+					return
+				}
+				if len(h.w.retiredChildren) != 0 {
+					recoverErr = fmt.Sprintf("iter %d: retiredChildren not drained on commit: %d", iter, len(h.w.retiredChildren))
+					return
+				}
+			})
+			if recoverErr != "" {
+				t.Fatal(recoverErr)
+			}
+			if subs := valueSubscriberCount(&vDead.source); subs != 0 {
+				t.Fatalf("iter %d: deadComp leaked Value subscription: %d", iter, subs)
+			}
+		}
+
+		// Committed keepComp remains live and reactive.
+		h.do(func() { vKeep.Set("k2") })
+		h.Settle()
+		noErrors(t, h)
+		if got := truthFindNode(h, "fe3a-comp-keep").text; got != "keep:k2:1" {
+			t.Fatalf("keepComp lost subscription after loop: got %q", got)
+		}
+	})
+
+	t.Run("LargeBatchRollbackRestoresAllRowsWithoutQuadraticScan", func(t *testing.T) {
+		const nRows = 1000
+		items := make([]fe3aRowItem, nRows)
+		for i := range nRows {
+			items[i] = fe3aRowItem{key: fmt.Sprintf("k%04d", i), text: "row"}
+		}
+		m := NewModel(func(it fe3aRowItem) string { return it.key }, items...)
+		var rowVal, childVal Value[string]
+		var failVal Value[bool]
+		rowVal.Set("v0")
+		childVal.Set("c0")
+		failVal.Set(false)
+
+		children := make([]*fe3aStaticTrackedComp, nRows)
+		for i := range nRows {
+			children[i] = &fe3aStaticTrackedComp{id: items[i].key, val: &childVal}
+		}
+
+		faultView := newView(func(cx *Cx) Element {
+			if failVal.Get(cx) {
+				return Canvas(func(*Painter) { panic("boom 1000 rows") }).Size(10)
+			}
+			return Div().ID("fault-ok").Size(10)
+		})
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				Embed(faultView),
+				ForEach(m, func(cx *Cx, it fe3aRowItem) Element {
+					idx := 0
+					fmt.Sscanf(it.key, "k%04d", &idx)
+					return Div().ID("box").Child(
+						children[idx],
+						Text(rowVal.Get(cx)).ID("lbl"),
+					)
+				}).ID("fe"),
+			)
+		})
+
+		h := headless(t, root)
+		noErrors(t, h)
+
+		// Rebuild all 1000 rows via forEachRowUpdates (retiring 1000 committed groups into retiredChildren
+		// while staging 1000 candidate groups), then fail in sibling faultView so root keeps its cache and undo runs O(N).
+		h.do(func() {
+			rowVal.Set("v1")
+			failVal.Set(true)
+		})
+		h.Settle()
+		if len(h.Errors()) == 0 {
+			t.Fatal("expected failure")
+		}
+		h.mu.Lock()
+		h.errs = nil
+		h.mu.Unlock()
+
+		var batchErr string
+		h.do(func() {
+			e := h.w.views[root]
+			committedOut := map[uint64]bool{e.output: true}
+			for _, s := range h.w.forEaches {
+				if s.committedBuilt.output != 0 {
+					committedOut[s.committedBuilt.output] = true
+				}
+				if s.committedBuilt.parentOutput != 0 {
+					committedOut[s.committedBuilt.parentOutput] = true
+				}
+				for _, row := range s.committedRows {
+					if row.committedBuilt.output != 0 {
+						committedOut[row.committedBuilt.output] = true
+					}
+					if row.committedBuilt.parentOutput != 0 {
+						committedOut[row.committedBuilt.parentOutput] = true
+					}
+					grp := h.w.componentChildren[e][row.committedBuilt.output]
+					if len(grp) == 0 {
+						batchErr = fmt.Sprintf("row %s lost restored componentChildren group", row.key)
+						return
+					}
+				}
+			}
+			for out, grp := range h.w.componentChildren[e] {
+				if !committedOut[out] && len(grp) != 0 {
+					batchErr = fmt.Sprintf("componentChildren retained dropped candidate group %d: %v", out, grp)
+					return
+				}
+			}
+			for _, rc := range h.w.retiredChildren {
+				if committedOut[rc.output] {
+					batchErr = fmt.Sprintf("committed group %d remained retired after batch undo", rc.output)
+					return
+				}
+			}
+		})
+		if batchErr != "" {
+			t.Fatal(batchErr)
+		}
+		if subs := valueSubscriberCount(&childVal.source); subs != nRows {
+			t.Fatalf("childVal subscriber count after rollback = %d, want %d", subs, nRows)
+		}
+
+		// Clean commit drains the retired discarded candidate groups and keeps all 1000 child components reactive.
+		h.do(func() {
+			failVal.Set(false)
+			childVal.Set("c1")
+		})
+		h.Settle()
+		noErrors(t, h)
+		var drainedErr string
+		h.do(func() {
+			if len(h.w.retiredChildren) != 0 {
+				drainedErr = fmt.Sprintf("retiredChildren not drained after recovery commit: len=%d", len(h.w.retiredChildren))
+			}
+		})
+		if drainedErr != "" {
+			t.Fatal(drainedErr)
+		}
+		if subs := valueSubscriberCount(&childVal.source); subs != nRows {
+			t.Fatalf("childVal subscriber count after recovery = %d, want %d", subs, nRows)
+		}
+		if got := truthFindNode(h, "root/fe/k0000/box/st-k0000").text; got != "k0000:c1" {
+			t.Fatalf("first row child lost reactivity after 1000-row batch undo: %q", got)
 		}
 	})
 }

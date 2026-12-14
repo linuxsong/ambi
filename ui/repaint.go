@@ -131,12 +131,14 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 	}
 	rootCtx := w.buildContextSet().root
 	_ = verifyPureValue(w, "builder theme", func() *Theme { return w.app.theme })
+	var stage motionStage
 	b := &builder{
 		w: w, tree: w.tree, f: &rf, fonts: w.app.fonts, scale: w.scale, textScale: p.textScale,
 		th:      p.effectiveRootTheme(w.app.theme),
 		strings: verifyPureValue(w, "builder strings", func() *Strings { return w.app.resolvedStrings() }),
 		ctx:     rootCtx,
 		now:     verifyPureValue(w, "frame clock", w.now), motionMode: verifyPureValue(w, "motion mode", w.app.animationMode),
+		motionStage: &stage,
 	}
 	verifyPureValue(w, "root theme", func() *Theme { return p.effectiveRootTheme(w.app.theme) })
 	for id := range ids {
@@ -192,7 +194,6 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 		return nil, false, nil
 	}
 	rf.colorTargets = make(map[*node]Style)
-	updates := make(map[*elemState]*transitions, len(targets))
 	rf.animating = p.indicatorAnimating
 	for n, target := range targets {
 		if !paintCompatible(n.style, target) {
@@ -216,11 +217,6 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 			}
 			return nil, false, nil
 		}
-		local := *st
-		if st.anim != nil {
-			anim := *st.anim
-			local.anim = &anim
-		}
 		s := target
 		opacity, moving, wakeAt := float32(-1), false, time.Time{}
 		if n.kind != kindText && s.set[0]&sTransition != 0 && s.transition > 0 {
@@ -234,7 +230,7 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 				elev := resolveElevation(&s, p.effectiveTheme(n, b.th), hasDynBg)
 				targetBg, targetBgSet = elev.bg, elev.bgSet
 			}
-			opacity, moving, _, wakeAt = b.animateWithTargetBg(&s, &local, targetBg, targetBgSet)
+			opacity, moving, _, wakeAt = b.stageStyleTransition(&s, st, targetBg, targetBgSet)
 		}
 		pending := !moving && !wakeAt.IsZero()
 		if n.fading || opacity >= 0 || !paintCompatible(n.style, s) {
@@ -243,7 +239,6 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 			}
 			return nil, false, nil
 		}
-		updates[st] = local.anim
 		if s == n.style {
 			delete(rf.paintOverrides, n)
 			if !moving && !pending {
@@ -305,10 +300,7 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 	rf.gen = w.gen
 	accepted = true
 	w.paintStyles, w.verifyPaintFallback = nil, nil
-	for st, anim := range updates {
-		st.anim = anim
-	}
-	b.commitBindingAnims()
+	stage.apply(w)
 	w.pruneStyleDirty(styleSeq)
 	w.keepReaderBuilds(p, &rf, targets)
 	w.invalidateRepaintBuilds(p, targets)

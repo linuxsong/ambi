@@ -540,6 +540,8 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 		triggerInterPass := false
 		failPass1 := false
 		cleanRenders := 0
+		rootRenders := 0
+		watchRenders := 0
 		compValSeen := 0
 		ipNeedsFrameHook := false
 
@@ -557,73 +559,92 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 		valView := newView(func(cx *Cx) Element {
 			return Text(fmt.Sprintf("vv:%d", viewVal.Get(cx))).ID("ip-vv-txt")
 		})
-		paintView := newView(func(cx *Cx) Element {
-			return Div().ID("ip-paint-box").Size(20).PaintStyle(func(at FrameClock, s *Style) {
+		compProbe := &truthInterPassPaintProbe{val: &compVal, seen: &compValSeen}
+		compHostView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("ip-comp-host").Child(compProbe)
+		})}
+		rowsView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("ip-rows-host").Child(
+				ForEach(Slice([]string{"row0"}, func(s string) string { return s }), func(cx *Cx, s string) Element {
+					return Text(fmt.Sprintf("%s:%d", s, rowVal.Get(cx))).ID("ip-row0")
+				}),
+			)
+		})}
+		paintView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("ip-paint-box").Size(20).Background(RGB(0x112233)).PaintStyle(func(at FrameClock, s *Style) {
 				s.Background(paintColor.Get(at))
 				_ = paintDirty.Get(at)
 			})
+		})}
+		watchNotifyLabel := "watch-init"
+		var watchView *observedTestView
+		watchView = &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			watchRenders++
+			return Div().ID("ip-watch").Size(side).Child(Text(watchNotifyLabel).ID("ip-watch-txt")).
+				OnSizeChange(func(cx *Cx, _ Size) {
+					if triggerInterPass {
+						triggerInterPass = false
+						// 1) Notify / dirtyView on notifyView
+						notifyState = "post-notify"
+						cx.w.invalidate(notifyView)
+						// 2) Value.Set read by View
+						viewVal.Set(2)
+						// 3) Value.Set read by Component (inside Observed host)
+						compVal.Set(2)
+						// 4) Value.Set read by ForEach valueRows (inside Observed host)
+						rowVal.Set(2)
+						// 5) Derived upstream read by Observed view
+						derivedSrc.Set(2)
+						// 6) valuePaint fast-path update (verified in scene.Quads)
+						paintColor.Set(RGB(0xabcdef))
+						paintDirty.Set(2)
+						// 7) explicit Notify on watchView itself without touching root
+						ipNeedsFrameHook = true
+						watchNotifyLabel = "watch-notified"
+						cx.Notify()
+					}
+				})
+		})}
+		faultView := newView(func(cx *Cx) Element {
+			return Canvas(func(*Painter) {
+				if failPass1 {
+					failPass1 = false // auto-scheduled retry succeeds cleanly
+					panic("reject pass 1 after reportSizes")
+				}
+			}).Size(10)
 		})
 
-		compProbe := &truthInterPassPaintProbe{val: &compVal, seen: &compValSeen}
-		var root *viewFunc
-		root = newView(func(cx *Cx) Element {
+		root := newView(func(cx *Cx) Element {
+			rootRenders++
 			_ = cx.Theme()
-			rows := ForEach(Slice([]string{"row0"}, func(s string) string { return s }), func(cx *Cx, s string) Element {
-				return Text(fmt.Sprintf("%s:%d", s, rowVal.Get(cx))).ID("ip-row0")
-			})
-			watch := Div().ID("ip-watch").Size(side).OnSizeChange(func(cx *Cx, _ Size) {
-				if triggerInterPass {
-					triggerInterPass = false
-					// 1) Notify / dirtyView
-					notifyState = "post-notify"
-					cx.w.invalidate(notifyView)
-					// 2) Value.Set read by View
-					viewVal.Set(2)
-					// 3) Value.Set read by Component
-					compVal.Set(2)
-					// 4) Value.Set read by ForEach valueRows
-					rowVal.Set(2)
-					// 5) Derived upstream read by Observed view
-					derivedSrc.Set(2)
-					// 6) valuePaint fast-path update
-					paintColor.Set(RGB(0xabcdef))
-					paintDirty.Set(2)
-					// 7) explicit markDirty / Notify
-					ipNeedsFrameHook = true
-					cx.Notify()
-				}
-			})
-			col := Div().ID("root").Column().Child(
+			return Div().ID("root").Column().Child(
 				Embed(cleanSib),
 				Embed(notifyView),
 				Embed(valView),
-				compProbe,
-				rows,
+				Embed(compHostView),
+				Embed(rowsView),
 				Embed(obsDerivedView),
 				Embed(paintView),
-				watch,
+				Embed(watchView),
+				Embed(faultView),
 			)
-			if failPass1 {
-				col.Child(Canvas(func(*Painter) {
-					if failPass1 {
-						failPass1 = false // auto-scheduled retry succeeds cleanly
-						panic("reject pass 1 after reportSizes")
-					}
-				}).Size(10))
-			}
-			return col
 		})
 
 		h := headless(t, root)
 		noErrors(t, h)
 		cleanBefore := cleanRenders
+		rootBefore := rootRenders
+		watchBefore := watchRenders
 
-		// Change watch size while failPass1 is armed: Pass 0 -> reportSizes fires 7 mutations -> Pass 1 fails -> replayInterPass schedules Frame 2 -> succeeds.
-		update(h, root, func() {
+		// Change watch size while failPass1 is armed (invalidating only watchView, not root):
+		// Pass 0 -> reportSizes fires 7 isolated mutations -> Pass 1 fails -> replayInterPass schedules Frame 2 -> succeeds.
+		h.do(func() {
 			side = 25
 			triggerInterPass = true
 			failPass1 = true
+			h.w.invalidate(watchView)
 		})
+		h.Settle()
 
 		if errs := h.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Error(), "reject pass 1") {
 			t.Fatalf("expected single Pass 1 panic error before clean auto-retry, got %v", errs)
@@ -634,20 +655,42 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 		if !h.w.verifyNotify && cleanRenders != cleanBefore {
 			t.Fatalf("un-dirtied sibling view re-rendered across failure + retry: %d -> %d", cleanBefore, cleanRenders)
 		}
+		if !h.w.verifyNotify && rootRenders != rootBefore {
+			t.Fatalf("root View re-rendered unexpectedly across isolated inter-pass recovery: %d -> %d", rootBefore, rootRenders)
+		}
+		if watchRenders <= watchBefore {
+			t.Fatalf("watchView Notify did not replay render after failure: %d -> %d", watchBefore, watchRenders)
+		}
+		if got := truthFindNode(h, "ip-watch-txt").text; got != "watch-notified" {
+			t.Fatalf("inter-pass watchView cx.Notify lost: got %q", got)
+		}
 		if got := truthFindNode(h, "ip-notify-txt").text; got != "post-notify" {
 			t.Fatalf("inter-pass Notify lost: got %q", got)
 		}
 		if got := truthFindNode(h, "ip-vv-txt").text; got != "vv:2" {
 			t.Fatalf("inter-pass View Value.Set lost: got %q", got)
 		}
-		if compValSeen != 2 {
-			t.Fatalf("inter-pass Component Value.Set lost: compValSeen=%d", compValSeen)
+		if compValSeen != 2 || truthFindNode(h, "ip-comp-txt").text != "comp:2" {
+			t.Fatalf("inter-pass Component Value.Set lost: compValSeen=%d text=%q", compValSeen, truthFindNode(h, "ip-comp-txt").text)
 		}
 		if got := truthFindNode(h, "ip-row0").text; got != "row0:2" {
 			t.Fatalf("inter-pass ForEach valueRows lost: got %q", got)
 		}
 		if got := truthFindNode(h, "ip-drv-txt").text; got != "drv:20" {
 			t.Fatalf("inter-pass Derived Observed update lost: got %q", got)
+		}
+		var hasPaintColor bool
+		h.do(func() {
+			wantPaint := toSceneColor(RGB(0xabcdef), 1)
+			for _, q := range h.w.presented.scene.Quads {
+				if q.Fill == wantPaint {
+					hasPaintColor = true
+					break
+				}
+			}
+		})
+		if !hasPaintColor {
+			t.Fatal("inter-pass valuePaint RGB(0xabcdef) fill missing in presented scene.Quads")
 		}
 	})
 

@@ -663,12 +663,70 @@ func (b *builder) animateWithTargetBg(s *Style, st *elemState, targetBg Color, t
 // resetStyleTransitions clears style transition channels for a hidden node
 // (display: none semantics, matching sampleMotion's layout/enter reset), so
 // hidden subtrees neither run transitions nor flash stale values when shown.
-func resetStyleTransitions(st *elemState) {
-	if st == nil || st.anim == nil {
+func (b *builder) resetStyleTransitions(st *elemState) {
+	if st == nil || (b.stagedAnim(st) == nil && st.anim == nil) {
 		return
 	}
-	a := st.anim
-	a.bg.init, a.border.init, a.text.init, a.opacity.init, a.effect.init = false, false, false, false, false
+	a := b.motionAnimFor(st)
+	if a.bg.init || a.border.init || a.text.init || a.opacity.init || a.effect.init {
+		a.bg.init, a.border.init, a.text.init, a.opacity.init, a.effect.init = false, false, false, false, false
+		// Require commit before reusing caches whose style transitions reset in motionStage.
+		if b.motionStage != nil {
+			b.markStagedMotionPass()
+		}
+	}
+}
+
+func (b *builder) markStagedMotionPass() {
+	for _, c := range b.viewBuilds {
+		if c.stagedMotionPass < b.w.passSeq {
+			c.stagedMotionPass = b.w.passSeq
+		}
+	}
+}
+
+// stageStyleTransition runs animateWithTargetBg against a candidate transition
+// copy stored in b.motionStage (falling back to st.anim without a stage) while
+// preserving fresh == (st.anim == nil) when no channel existed yet.
+func (b *builder) stageStyleTransition(s *Style, st *elemState, targetBg Color, targetBgSet bool) (opacity float32, moving, effectMoving bool, wakeAt time.Time) {
+	if st == nil || s.set[0]&sTransition == 0 || s.transition <= 0 {
+		return -1, false, false, time.Time{}
+	}
+	if b.motionStage == nil {
+		return b.animateWithTargetBg(s, st, targetBg, targetBgSet)
+	}
+	local := *st
+	if staged := b.stagedAnim(st); staged != nil {
+		local.anim = staged
+	} else if st.anim != nil {
+		anim := *st.anim
+		local.anim = &anim
+	}
+	opacity, moving, effectMoving, wakeAt = b.animateWithTargetBg(s, &local, targetBg, targetBgSet)
+	if local.anim != nil {
+		b.setStagedAnim(st, local.anim)
+		// Require commit before reusing caches that hold uncommitted motionStage
+		// channel changes, so an intra-frame passRelayout rebuilds instead of dropping them.
+		if styleChannelsChanged(st.anim, local.anim) {
+			b.markStagedMotionPass()
+		}
+	}
+	return opacity, moving, effectMoving, wakeAt
+}
+
+func styleChannelsChanged(a, b *transitions) bool {
+	if a == nil || b == nil {
+		return a != b
+	}
+	return channelSemanticallyChanged(a.bg, b.bg) ||
+		channelSemanticallyChanged(a.border, b.border) ||
+		channelSemanticallyChanged(a.text, b.text) ||
+		channelSemanticallyChanged(a.opacity, b.opacity) ||
+		channelSemanticallyChanged(a.effect, b.effect)
+}
+
+func channelSemanticallyChanged(a, b channel) bool {
+	return a.init != b.init || a.to != b.to || a.from != b.from
 }
 
 // animateEffect moves s's ScaleEffect and RotationEffect along c, writing
@@ -871,8 +929,11 @@ type releasedDrag struct {
 }
 
 type motionStage struct {
-	anims  map[*elemState]*transitions
-	shared map[string]*sharedLayout
+	anims          map[*elemState]*transitions
+	shared         map[string]*sharedLayout
+	keepShared     map[string]bool
+	pruneShared    bool
+	consumeRelease bool
 }
 
 func (s *motionStage) apply(w *windowRuntime) {
@@ -885,6 +946,37 @@ func (s *motionStage) apply(w *windowRuntime) {
 		}
 		w.shared[k] = sh
 	}
+	if s.pruneShared {
+		for k := range w.shared {
+			if !s.keepShared[k] {
+				delete(w.shared, k)
+			}
+		}
+	}
+	if s.consumeRelease {
+		w.released = nil
+	}
+}
+
+func (b *builder) stagedAnim(st *elemState) *transitions {
+	if st == nil || b.motionStage == nil {
+		return nil
+	}
+	return b.motionStage.anims[st]
+}
+
+func (b *builder) setStagedAnim(st *elemState, anim *transitions) {
+	if st == nil || anim == nil {
+		return
+	}
+	if s := b.motionStage; s != nil {
+		if s.anims == nil {
+			s.anims = make(map[*elemState]*transitions)
+		}
+		s.anims[st] = anim
+		return
+	}
+	st.anim = anim
 }
 
 func (b *builder) motionAnimFor(st *elemState) *transitions {
@@ -979,12 +1071,16 @@ func (b *builder) motionPass() {
 			f.delayWakeAt = pc.wakeAt
 		}
 	}
-	for k := range w.shared {
-		if !b.keys[k] {
-			delete(w.shared, k)
+	if s := b.motionStage; s != nil {
+		s.keepShared = b.keys
+	} else {
+		for k := range w.shared {
+			if !b.keys[k] {
+				delete(w.shared, k)
+			}
 		}
+		w.released = nil
 	}
-	w.released = nil
 	b.updateGhosts(prev, still)
 	f.animating = f.animating || colors || f.motionAnimating
 }

@@ -242,6 +242,8 @@ func (b *builder) buildGridRows(n, content *node, st *elemState, owner View, ts 
 	}
 	cx := b.buildNodeContext(n)
 	add := func(row int) {
+		prevLG, prevLI := b.enterLocalCallback()
+		defer b.restoreLocalCallback(prevLG, prevLI)
 		group := b.gridRow(cx, s, row, stride, gapX)
 		// The anonymous group uses the grid's scope: cell IDs never contain
 		// a row coordinate and survive width changes.

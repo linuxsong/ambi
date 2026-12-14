@@ -32,10 +32,12 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// TestDarwinChartScrollTrackpadPhases opens a real macOS 2x Retina window with
-// a 9-chart 1000-point dashboard and dispatches AppKit scrollWheel: trackpad
-// events directly to its NSView across slow, medium, fast, momentum, and
-// rounded-clip fallback scenarios without moving the OS cursor.
+// TestDarwinChartScrollTrackpadPhases opens a real macOS window (1x on CI
+// virtual displays, 2x on Retina hardware) with a 9-chart 1000-point dashboard
+// and dispatches AppKit scrollWheel: trackpad events directly to its NSView
+// across slow, medium, fast, momentum, partial-clip, and rounded-clip fallback
+// scenarios without moving the OS cursor. Set AMBI_REQUIRE_RETINA=1 to require
+// a 2x Retina backingScaleFactor.
 func TestDarwinChartScrollTrackpadPhases(t *testing.T) {
 	if os.Getenv("AMBI_GUI_TESTS") != "1" {
 		t.Skip("set AMBI_GUI_TESTS=1 to run real macOS GUI trackpad scroll verification")
@@ -45,7 +47,7 @@ func TestDarwinChartScrollTrackpadPhases(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	t.Logf("%s", out)
 	if err != nil {
-		t.Fatalf("macOS Retina chart scroll child failed: %v", err)
+		t.Fatalf("macOS chart scroll child failed: %v", err)
 	}
 }
 
@@ -322,7 +324,11 @@ func runDarwinChartScrollChild() error {
 				return
 			}
 			fmt.Printf("darwin-gui: NSWindow backingScaleFactor=%.2f\n", backingScale)
-			if backingScale != 2 {
+			if backingScale < 1 || math.Trunc(backingScale) != backingScale {
+				runErrCh <- fmt.Errorf("expected integer NSWindow backingScaleFactor >= 1, got %.2f", backingScale)
+				return
+			}
+			if os.Getenv("AMBI_REQUIRE_RETINA") == "1" && backingScale != 2 {
 				runErrCh <- fmt.Errorf("expected 2x Retina backingScaleFactor, got %.2f", backingScale)
 				return
 			}

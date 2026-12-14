@@ -21,7 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Explicit exclusive pointer capture via `(*Cx).CapturePointer` and `(*Cx).ReleasePointerCapture`, multi-touch primary batch invariance (only the first contact in an active batch is `Primary` until all contacts lift), and isolated touch active press styling (`ActiveStyle` clears cleanly when sliding outside bounds without populating `HoverStyle`, `Hovered`, or tooltips).
 - `DragCancel` phase and `DragEvent.Type` on `DivElement.OnDrag`, ensuring 1:1 `DragStart` -> `DragEnd` / `DragCancel` lifecycle symmetry across interruptions, modal blocking, and element unmount/replacement.
 - `WheelEvent.Pinch` boolean explicitly distinguishing trackpad pinch gestures from scroll deltas across platform backends.
-- Cross-platform pointer event mapping (macOS mouse/stylus/side buttons, Windows Win32 mouse/touch/pen, Linux X11 XInput2/XI 2.4 touch/stylus/pinch, Wayland touch/tablet-v2) and native WebView side-button and touch forwarding.
+- Cross-platform unified pointer contract and mouse/side-button normalization across desktop backends (macOS, Windows, X11, Wayland), Wayland touch and stylus event forwarding, and native WebView side-button and cancellation forwarding.
 - `Headless` unified input helpers: `TouchDown`, `TouchMove`, `TouchUp`, `TouchCancel`, `PenDown`, `PenMove`, `PenUp`, `PenCancel`, `SendPointer`, and `WheelAt`.
 
 ### Changed

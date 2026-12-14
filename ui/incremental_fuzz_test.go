@@ -8374,17 +8374,19 @@ func TestStage0PointerFuzz(t *testing.T) {
 func testStage0PointerFuzz(t *testing.T, seed int64, steps int) {
 	rng := rand.New(rand.NewSource(seed))
 	var (
-		showA       = true
-		showB       = true
-		showModal   = false
-		themeDark   = false
-		sliderVal   = float32(30)
-		dragStarts  int
-		dragEnds    int
-		dragCancels int
-		capAttempts int
-		touches     [4]bool
-		mouseBtns   PointerButtons
+		showA         = true
+		showB         = true
+		showModal     = false
+		themeDark     = false
+		sliderVal     = float32(30)
+		dragStarts    int
+		dragEnds      int
+		dragCancels   int
+		capAttempts   int
+		mouseEnterCnt int
+		mouseLeaveCnt int
+		touches       [4]bool
+		mouseBtns     PointerButtons
 	)
 
 	themeA := LightTheme()
@@ -8413,6 +8415,16 @@ func testStage0PointerFuzz(t *testing.T, seed int64, steps int) {
 					OnPointerMove(func(cx *Cx, e PointerEvent) bool { return false }).
 					OnPointerUp(func(cx *Cx, e PointerEvent) bool { return false }).
 					OnPointerCancel(func(cx *Cx, e PointerEvent) bool { return e.PointerID%2 == 0 }).
+					OnPointerEnter(func(_ *Cx, e PointerEvent) {
+						if e.Type == PointerMouse {
+							mouseEnterCnt++
+						}
+					}).
+					OnPointerLeave(func(_ *Cx, e PointerEvent) {
+						if e.Type == PointerMouse {
+							mouseLeaveCnt++
+						}
+					}).
 					OnDrag(func(_ *Cx, e DragEvent) {
 						switch e.Phase {
 						case DragStart:
@@ -8461,14 +8473,36 @@ func testStage0PointerFuzz(t *testing.T, seed int64, steps int) {
 	}
 
 	for step := range steps {
-		switch rng.Intn(9) {
-		case 0, 1: // Touch press / move / up / cancel
+		var (
+			touchOnlyStep  bool
+			prePointerPos  Point
+			preHover       []string
+			preTip         string
+			preMouseEnters = mouseEnterCnt
+			preMouseLeaves = mouseLeaveCnt
+		)
+		kind := rng.Intn(9)
+		if kind == 0 || kind == 1 || kind == 7 || kind == 8 {
+			touchOnlyStep = true
+			h.do(func() {
+				prePointerPos = h.w.pointerPos
+				preHover = slices.Clone(h.w.hoverChain)
+				preTip = h.w.tipCandidate
+			})
+		}
+		switch kind {
+		case 0, 1: // Touch press / move / up / cancel / orphan move
 			idx := rng.Intn(len(touches))
 			tid := idx + 1
 			x, y := randPos()
 			if !touches[idx] {
-				touches[idx] = true
-				h.TouchDown(tid, x, y)
+				if rng.Intn(4) == 0 {
+					// Orphan TouchMove after session release/cancel must not enter hover.
+					h.TouchMove(tid, x, y)
+				} else {
+					touches[idx] = true
+					h.TouchDown(tid, x, y)
+				}
 			} else {
 				switch rng.Intn(3) {
 				case 0:
@@ -8560,10 +8594,18 @@ func testStage0PointerFuzz(t *testing.T, seed int64, steps int) {
 					break
 				}
 			}
-			for _, id := range h.w.hoverChain {
-				if p := h.w.findPointer(0); p != nil && p.typ == PointerTouch {
-					slotErr = fmt.Errorf("step %d: hoverChain populated by touch %q", step, id)
-					break
+			if touchOnlyStep {
+				if !slices.Equal(h.w.hoverChain, preHover) {
+					slotErr = fmt.Errorf("step %d: touch step mutated hoverChain %v -> %v", step, preHover, h.w.hoverChain)
+				} else if h.w.pointerPos != prePointerPos {
+					slotErr = fmt.Errorf("step %d: touch step mutated mouse pointerPos %v -> %v", step, prePointerPos, h.w.pointerPos)
+				} else if h.w.tipCandidate != "" && h.w.tipCandidate != preTip {
+					slotErr = fmt.Errorf("step %d: touch step set tooltip candidate %q -> %q", step, preTip, h.w.tipCandidate)
+				} else if sb := h.w.scrollbarHover(h.w.presented); sb.id != "" {
+					slotErr = fmt.Errorf("step %d: touch step mutated scrollbar hover %+v", step, sb)
+				} else if mouseEnterCnt != preMouseEnters || mouseLeaveCnt != preMouseLeaves {
+					slotErr = fmt.Errorf("step %d: touch step fired mouse boundary enter=%d->%d leave=%d->%d",
+						step, preMouseEnters, mouseEnterCnt, preMouseLeaves, mouseLeaveCnt)
 				}
 			}
 		})

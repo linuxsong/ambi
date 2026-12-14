@@ -232,7 +232,7 @@ func (w *windowRuntime) normalizedPointerIdentity(e platform.PointerEvent) (id i
 				w.touchBatch = touchBatchState{active: true, primaryID: id}
 				return id, typ, true
 			}
-			return id, typ, w.touchBatch.primaryID == id
+			return id, typ, false
 		}
 		return id, typ, w.touchBatch.active && w.touchBatch.primaryID == id
 	}
@@ -783,7 +783,7 @@ func (w *windowRuntime) pinExplicitCaptureHoverByID(f *frame, ec string, p Point
 	if n == nil {
 		return
 	}
-	w.setHoverChain([]string{ec})
+	w.setHoverChain(collectChainIDs(f, n))
 	w.updateCursor(f, n)
 }
 
@@ -895,7 +895,7 @@ func (w *windowRuntime) commitPointers(prev, f *frame, cancelStates map[string]*
 			w.clearCaptureStateIfSession(explicitID, p.sessionID)
 		}
 
-		if ownerInvalid || touchChainInvalid || (explicitInvalid && p.ownerID != "") {
+		if ownerInvalid || dragInvalid || touchChainInvalid || (explicitInvalid && p.ownerID != "") {
 			oldOwnerID := p.ownerID
 			p.ownerID = ""
 			p.ownerButton = PointerButtonNone
@@ -985,7 +985,7 @@ func (w *windowRuntime) commitPointers(prev, f *frame, cancelStates map[string]*
 			}
 		}
 
-		if p.typ == PointerTouch && p.touchEntered && (explicitInvalid || ownerInvalid || touchChainInvalid) {
+		if p.typ == PointerTouch && p.touchEntered && (explicitInvalid || ownerInvalid || dragInvalid || touchChainInvalid) {
 			p.touchEntered = false
 			if canDeliver {
 				for _, cid := range p.downChain {
@@ -1099,16 +1099,46 @@ func (w *windowRuntime) dispatchRetiredPointerCallbacks(rp activePointer, canCon
 	}
 }
 
+func (w *windowRuntime) canDeliverCancelCallbacks() bool {
+	return !w.producingFrame && !w.building && w.commitPhase == phaseIdle && !w.frozenTrayPanel()
+}
+
+// beginPointerInterrupt tears down active drag/scrollbar/host captures and retires
+// all active pointers so callbacks run against clean internal state.
+func (w *windowRuntime) beginPointerInterrupt() []retiredPointer {
+	w.cancelDrag()
+	w.clearScrollDragTarget()
+	if w.titleBar != nil {
+		w.titleBar.moveArmed = false
+		w.titleBar.firstPress = time.Time{}
+	}
+	w.releaseHostCapture()
+	return w.retireAllPointers()
+}
+
 // cancelPressCapturesForHide clears UI press/explicit/drag captures when hiding a
 // window while preserving native host capture and DnD ownership for a queued or
-// aborted release on the same input flush.
-func (w *windowRuntime) cancelPressCapturesForHide() {
+// aborted release on the same input flush. When deliver is true, UI cancel
+// snapshots are returned for dispatch after internal state cleanup.
+func (w *windowRuntime) cancelPressCapturesForHide(deliver bool) []retiredPointer {
+	var retired []retiredPointer
 	for i := range w.pointers {
 		p := &w.pointers[i]
-		p.buttons &^= pointerButtonMask(p.ownerButton)
-		p.buttons &^= pointerButtonMask(p.explicitButton)
+		if deliver && (p.explicitCaptureID != "" || len(p.downChain) > 0 || (p.dragStarted && p.dragOwnerID != "")) {
+			snap := p.clone()
+			snap.hostCaptureID = ""
+			snap.hostButtons = 0
+			snap.buttons = 0
+			retired = append(retired, retiredPointer{pointer: snap})
+		}
+		p.buttons &= p.hostButtons
 		p.scrollDragID = ""
 		p.scrollDragX = false
+		p.scrollGrab = 0
+		p.linkPressID = ""
+		p.suppressPress = false
+		p.middlePressID = ""
+		p.titleBarMove = false
 		p.touchEntered = false
 		p.touchInside = false
 		p.downChain = nil
@@ -1137,6 +1167,7 @@ func (w *windowRuntime) cancelPressCapturesForHide() {
 	}
 	w.pointerDispatch = pointerDispatchState{}
 	w.compactPointers()
+	return retired
 }
 
 func (w *windowRuntime) retirePointer(id int) (retiredPointer, bool) {

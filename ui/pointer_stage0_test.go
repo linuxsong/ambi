@@ -125,16 +125,18 @@ func TestStage0PointerBubblingAndEnterLeave(t *testing.T) {
 
 func TestStage0ExplicitCaptureInvariants(t *testing.T) {
 	var (
-		innerCaptured   bool
-		outerCaptured   bool
-		repeatCaptured  bool
-		idleCapture     bool
-		wrongIDCapture  bool
-		moveLog         []string
-		cancelLog       []string
-		unmountCaptured bool
-		showCaptured    = true
-		showModal       bool
+		innerCaptured     bool
+		outerCaptured     bool
+		repeatCaptured    bool
+		idleCapture       bool
+		wrongIDCapture    bool
+		releaseOnNextMove bool
+		moveLog           []string
+		capBoundaryLog    []string
+		cancelLog         []string
+		unmountCaptured   bool
+		showCaptured      = true
+		showModal         bool
 	)
 
 	v := newView(func(cx *Cx) Element {
@@ -156,6 +158,12 @@ func TestStage0ExplicitCaptureInvariants(t *testing.T) {
 		)
 		if showCaptured {
 			inner := Div().ID("cap").Size(80).
+				OnPointerEnter(func(_ *Cx, e PointerEvent) {
+					capBoundaryLog = append(capBoundaryLog, fmt.Sprintf("enter:%d", e.Phase))
+				}).
+				OnPointerLeave(func(_ *Cx, e PointerEvent) {
+					capBoundaryLog = append(capBoundaryLog, fmt.Sprintf("leave:%d", e.Phase))
+				}).
 				OnPointerDown(func(cx *Cx, e PointerEvent) bool {
 					innerCaptured = cx.CapturePointer("root/outer/cap", e.PointerID)
 					repeatCaptured = cx.CapturePointer("root/outer/cap", e.PointerID)
@@ -165,6 +173,10 @@ func TestStage0ExplicitCaptureInvariants(t *testing.T) {
 				OnPointerMove(func(cx *Cx, e PointerEvent) bool {
 					idleCapture = cx.CapturePointer("root/outer", e.PointerID) // wrong owner while active
 					moveLog = append(moveLog, fmt.Sprintf("cap:%g,%g", e.LocalX, e.LocalY))
+					if releaseOnNextMove {
+						releaseOnNextMove = false
+						cx.ReleasePointerCapture("root/outer/cap", e.PointerID)
+					}
 					return true
 				}).
 				OnPointerCancel(func(cx *Cx, e PointerEvent) bool {
@@ -218,11 +230,13 @@ func TestStage0ExplicitCaptureInvariants(t *testing.T) {
 	}
 
 	// Move directly over sibling; explicit capture routes exclusively to cap.
+	// P2-1: nested node capturing and releasing must not emit spurious Leave->Enter on self/ancestors.
 	sb, err := h.bounds("root/sibling")
 	if err != nil {
 		t.Fatal(err)
 	}
 	moveLog = nil
+	capBoundaryLog = nil
 	h.SendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, X: sb.X + 20, Y: sb.Y + 20, Buttons: PointerButtonsPrimary})
 	if idleCapture {
 		t.Fatal("another node stole capture or wrong ID capture succeeded")
@@ -230,13 +244,21 @@ func TestStage0ExplicitCaptureInvariants(t *testing.T) {
 	if len(moveLog) != 1 || !hasPrefix(moveLog[0], "cap:") {
 		t.Fatalf("exclusive capture moveLog = %v, want only cap", moveLog)
 	}
+	if len(capBoundaryLog) != 0 {
+		t.Fatalf("nested capture emitted spurious enter/leave on self: %v", capBoundaryLog)
+	}
 
-	// ReleasePointerCapture frees capture so sibling now gets move events.
-	h.do(func() { h.w.releasePointerCapture("root/outer/cap", 0) })
+	// Release via public Cx.ReleasePointerCapture during OnPointerMove, then verify sibling receives move while cap no longer does.
+	releaseOnNextMove = true
+	moveLog = nil
+	h.SendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, X: sb.X + 22, Y: sb.Y + 22, Buttons: PointerButtonsPrimary})
+	if len(moveLog) != 1 || !hasPrefix(moveLog[0], "cap:") {
+		t.Fatalf("release move step moveLog = %v, want cap once", moveLog)
+	}
 	moveLog = nil
 	h.SendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, X: sb.X + 25, Y: sb.Y + 25, Buttons: PointerButtonsPrimary})
-	if !slices.Contains(moveLog, "sibling") || slices.Contains(moveLog, "cap:") {
-		t.Fatalf("after release moveLog = %v, want sibling", moveLog)
+	if !slices.Contains(moveLog, "sibling") || slices.ContainsFunc(moveLog, func(s string) bool { return hasPrefix(s, "cap:") }) {
+		t.Fatalf("after release moveLog = %v, want only sibling without cap:*", moveLog)
 	}
 	h.ReleaseAt(sb.X+25, sb.Y+25)
 
@@ -558,10 +580,24 @@ func TestStage0DragSymmetryAndBuiltInControlsCancel(t *testing.T) {
 		t.Fatalf("range slider cancel: ends=%d high=%v", rangeEnds, rangeHigh)
 	}
 
-	// Split: cancel triggers DragCancel without OnResizeEnd.
-	spb, _ := ch.bounds("root/sp/left-divider")
+	// Split: verify bounds lookup, real live drag resize, then cancel triggers DragCancel without OnResizeEnd.
+	spb, err := ch.bounds("root/sp/left-divider")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leftBefore, err := ch.bounds("root/sp/left")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ch.TouchDown(3, spb.X+spb.Width/2, spb.Y+spb.Height/2)
-	ch.TouchMove(3, spb.X+30, spb.Y+spb.Height/2)
+	ch.TouchMove(3, spb.X+spb.Width/2+30, spb.Y+spb.Height/2)
+	leftDuring, err := ch.bounds("root/sp/left")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leftDuring.Width <= leftBefore.Width+20 {
+		t.Fatalf("split divider touch drag did not resize left pane before cancel: %v -> %v", leftBefore.Width, leftDuring.Width)
+	}
 	ch.TouchCancel(3)
 	if splitEnds != 0 {
 		t.Fatalf("split OnResizeEnd ran on cancel (%d)", splitEnds)
@@ -903,6 +939,7 @@ func TestStage0PenSideButtonsHostAndWheelPinch(t *testing.T) {
 	var penEvents []PointerEvent
 	var sideButtons []PointerButton
 	var wheelEvents []WheelEvent
+	var siblingWheels int
 	var listScrolled bool
 	var dragType PointerType
 
@@ -941,10 +978,14 @@ func TestStage0PenSideButtonsHostAndWheelPinch(t *testing.T) {
 						}
 					}),
 				Div().ID("list").Height(70).WidthFull().OverflowYScroll().Child(Div().Height(300)),
+				Div().ID("otherWheel").Height(30).WidthFull().OnWheel(func(*Cx, WheelEvent) bool {
+					siblingWheels++
+					return true
+				}),
 				WebView("wv").Height(80).WidthFull(),
 			)
 	})
-	h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 300, verifyIncremental: true, compositedHost: cw})
+	h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 340, verifyIncremental: true, compositedHost: cw})
 	defer h.Close()
 
 	// 1. Pen hover move (no buttons) triggers hover styling, then pen press + tilt/twist/eraser arrives faithfully.
@@ -993,7 +1034,10 @@ func TestStage0PenSideButtonsHostAndWheelPinch(t *testing.T) {
 		t.Fatalf("sideButtons = %v, want [Back Forward]", sideButtons)
 	}
 
-	wb, _ := h.bounds("root/wv")
+	wb, err := h.bounds("root/wv")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cw.pointers = nil
 	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: wb.X + 10, Y: wb.Y + 10, Button: PointerButtonBack, Buttons: PointerButtonsBack})
 	h.SendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, X: wb.X + 10, Y: wb.Y + 10, Button: PointerButtonBack})
@@ -1001,19 +1045,367 @@ func TestStage0PenSideButtonsHostAndWheelPinch(t *testing.T) {
 		t.Fatalf("WebView Back forwarding = %+v", cw.pointers)
 	}
 
-	// 3. WheelAt with Pinch bypasses scrollable child "list" and latches to root OnWheel.
-	lb, _ := h.bounds("root/list")
+	// P1-4.1: WebView touch release must drain touchEntered/downChain, clear w.pointers and touchBatch,
+	// allowing subsequent touch contact to obtain Primary == true cleanly.
+	cw.pointers = nil
+	h.TouchDown(5, wb.X+15, wb.Y+15)
+	h.TouchMove(5, wb.X+25, wb.Y+20)
+	h.TouchUp(5, wb.X+25, wb.Y+20)
+	if len(cw.pointers) != 3 || cw.pointers[0].ev.Type != platform.PointerTouch ||
+		cw.pointers[2].ev.Phase != platform.PointerUp || cw.pointers[2].ev.Buttons != 0 {
+		t.Fatalf("WebView touch forwarding = %+v", cw.pointers)
+	}
+	h.do(func() {
+		if len(h.w.pointers) != 0 || h.w.touchBatch.active {
+			t.Fatalf("WebView touch release leaked pointer/touchBatch: ptrs=%+v batch=%+v", h.w.pointers, h.w.touchBatch)
+		}
+	})
+	var nextTouchPrimary bool
+	h.TouchDown(6, pb.X+10, pb.Y+10)
+	h.do(func() {
+		if p6 := h.w.findPointer(6); p6 != nil {
+			nextTouchPrimary = p6.primary
+		}
+	})
+	h.TouchUp(6, pb.X+10, pb.Y+10)
+	if !nextTouchPrimary {
+		t.Fatal("subsequent touch after WebView touch release did not become Primary")
+	}
+
+	// P1-4.2: Chorded buttons on WebView cancel as single PointerCancel(None, 0) via setActive(false) / window interrupt.
+	cw.pointers = nil
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: wb.X + 12, Y: wb.Y + 12, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary})
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: wb.X + 12, Y: wb.Y + 12, Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary})
+	h.SetWindowActive(false)
+	h.SetWindowActive(true)
+	if got := cw.pointers[2:]; len(got) != 1 || got[0].ev.Phase != platform.PointerCancel || got[0].ev.Button != platform.PointerButtonNone || got[0].ev.Buttons != 0 {
+		t.Fatalf("chorded WebView cancel on deactivate = %+v, want single PointerCancel(None,0)", got)
+	}
+
+	// P2-1: Orphan TouchMove without an active session must not populate hoverChain or mouse position.
+	h.LeaveWindow()
+	h.TouchMove(77, pb.X+20, pb.Y+20)
+	h.do(func() {
+		if len(h.w.hoverChain) != 0 {
+			t.Fatalf("orphan TouchMove populated hoverChain: %v", h.w.hoverChain)
+		}
+	})
+
+	// 3. WheelAt with Pinch bypasses scrollable child "list" and latches to root OnWheel even over another OnWheel sibling.
+	lb, err := h.bounds("root/list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owb, err := h.bounds("root/otherWheel")
+	if err != nil {
+		t.Fatal(err)
+	}
 	h.WheelAt(lb.X+20, lb.Y+20, WheelEvent{Phase: WheelStart, Pinch: true, Zoom: 1, Precise: true})
 	h.WheelAt(lb.X+20, lb.Y+20, WheelEvent{Phase: WheelMove, Pinch: true, Zoom: 1.5, Precise: true})
-	h.WheelAt(1, 1, WheelEvent{Phase: WheelMove, Pinch: true, Zoom: 2.0, Precise: true}) // latched even outside
-	h.WheelAt(1, 1, WheelEvent{Phase: WheelEnd, Pinch: true, Zoom: 1, Precise: true})
+	h.WheelAt(owb.X+20, owb.Y+10, WheelEvent{Phase: WheelMove, Pinch: true, Zoom: 2.0, Precise: true}) // must stay latched to root, not hit sibling
+	h.WheelAt(owb.X+20, owb.Y+10, WheelEvent{Phase: WheelEnd, Pinch: true, Zoom: 1, Precise: true})
 	h.do(func() {
 		if st := h.w.states["root/list"]; st != nil && st.scroll.Y != 0 {
 			listScrolled = true
 		}
 	})
-	if listScrolled || len(wheelEvents) != 4 || !wheelEvents[1].Pinch || wheelEvents[1].Zoom != 1.5 || wheelEvents[2].Zoom != 2.0 {
-		t.Fatalf("pinch WheelAt failed: listScrolled=%v wheelEvents=%+v", listScrolled, wheelEvents)
+	if listScrolled || siblingWheels != 0 || len(wheelEvents) != 4 || !wheelEvents[1].Pinch || wheelEvents[1].Zoom != 1.5 || wheelEvents[2].Zoom != 2.0 {
+		t.Fatalf("pinch WheelAt latch failed: listScrolled=%v siblingWheels=%d wheelEvents=%+v", listScrolled, siblingWheels, wheelEvents)
+	}
+	// Starting a new pinch gesture unlocks the previous latch, so sibling now receives it directly.
+	h.WheelAt(owb.X+20, owb.Y+10, WheelEvent{Phase: WheelStart, Pinch: true, Zoom: 1, Precise: true})
+	h.WheelAt(owb.X+20, owb.Y+10, WheelEvent{Phase: WheelMove, Pinch: true, Zoom: 1.25, Precise: true})
+	h.WheelAt(owb.X+20, owb.Y+10, WheelEvent{Phase: WheelEnd, Pinch: true, Zoom: 1, Precise: true})
+	if siblingWheels != 3 {
+		t.Fatalf("after next gesture start siblingWheels = %d, want 3", siblingWheels)
+	}
+	noErrors(t, h)
+}
+
+// P1-1: replacing an actively dragged OnDrag node with an OnClick-only node at the same ID
+// must fire DragCancel and clear press ownership/touch chain so lifting does not click the new node.
+func TestStage0DragReplacedByClickCancelsPressAndPreventsClick(t *testing.T) {
+	for _, useTouch := range []bool{false, true} {
+		name := "Mouse"
+		if useTouch {
+			name = "Touch"
+		}
+		t.Run(name, func(t *testing.T) {
+			var asClick bool
+			var dragPhases []DragPhase
+			var cancels, leaves, clicks int
+
+			v := newView(func(cx *Cx) Element {
+				slot := Div().ID("slot").Size(120)
+				if !asClick {
+					slot.OnDrag(func(_ *Cx, e DragEvent) {
+						dragPhases = append(dragPhases, e.Phase)
+					}).OnPointerCancel(func(*Cx, PointerEvent) bool {
+						cancels++
+						return false
+					}).OnPointerLeave(func(*Cx, PointerEvent) {
+						leaves++
+					})
+				} else {
+					slot.OnClick(func(*Cx) {
+						clicks++
+					})
+				}
+				return Div().ID("root").SizeFull().Child(slot)
+			})
+			h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 200, verifyIncremental: true})
+			defer h.Close()
+
+			if useTouch {
+				h.TouchDown(1, 30, 30)
+				h.TouchMove(1, 60, 30)
+			} else {
+				h.PressAt(30, 30)
+				h.MoveAt(60, 30)
+			}
+			update(h, v, func() { asClick = true })
+			if useTouch {
+				h.TouchUp(1, 60, 30)
+			} else {
+				h.ReleaseAt(60, 30)
+			}
+			if !slices.Equal(dragPhases, []DragPhase{DragStart, DragMove, DragCancel}) {
+				t.Fatalf("dragPhases = %v, want [Start Move Cancel]", dragPhases)
+			}
+			if cancels != 1 || clicks != 0 {
+				t.Fatalf("cancels=%d clicks=%d, want 1 and 0", cancels, clicks)
+			}
+			if useTouch && leaves != 1 {
+				t.Fatalf("touch leaves = %d, want 1", leaves)
+			}
+			h.do(func() {
+				if h.w.hasAnyCapture() || len(h.w.pointers) != 0 {
+					t.Fatalf("stale captures/pointers remained: ptrs=%+v", h.w.pointers)
+				}
+			})
+			noErrors(t, h)
+		})
+	}
+}
+
+// P1-2.1, P1-2.2, P1-2.3: window deactivation, Hide(), Close() terminate active pointers cleanly
+// without calling Split.OnResizeEnd; single-pointer title-bar grab isolates concurrent fingers.
+func TestStage0WindowFocusHideCloseCancelActivePointers(t *testing.T) {
+	runInterrupt := func(t *testing.T, mode string) {
+		var splitEnds, dragCancels, ptrCancels, touchLeaves, clicks int
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("root").SizeFull().Column().Gap(8).Padding(8).Child(
+				Div().ID("box").Size(100).
+					OnClick(func(*Cx) { clicks++ }).
+					OnPointerCancel(func(*Cx, PointerEvent) bool { ptrCancels++; return false }).
+					OnPointerLeave(func(*Cx, PointerEvent) { touchLeaves++ }).
+					OnDrag(func(_ *Cx, e DragEvent) {
+						if e.Phase == DragCancel {
+							dragCancels++
+						}
+					}),
+				Split("sp",
+					Pane("left", Div().SizeFull()).Size(100).MinSize(40).
+						OnResizeEnd(func(*Cx, float32) { splitEnds++ }),
+					Pane("right", Div().SizeFull()).MinSize(40),
+				).Width(240).Height(40),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		bb, _ := h.bounds("root/box")
+		spb, err := h.bounds("root/sp/left-divider")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.TouchDown(1, bb.X+10, bb.Y+10)
+		h.TouchMove(1, bb.X+40, bb.Y+10)
+		h.TouchDown(2, spb.X+spb.Width/2, spb.Y+spb.Height/2)
+		h.TouchMove(2, spb.X+spb.Width/2+25, spb.Y+spb.Height/2)
+
+		switch mode {
+		case "deactivate":
+			h.SetWindowActive(false)
+			h.TouchUp(1, bb.X+40, bb.Y+10)
+			h.TouchUp(2, spb.X+spb.Width/2+25, spb.Y+spb.Height/2)
+		case "hide":
+			h.Run(func(*App) { h.Window().Hide() })
+			h.TouchUp(1, bb.X+40, bb.Y+10)
+			h.TouchUp(2, spb.X+spb.Width/2+25, spb.Y+spb.Height/2)
+		case "close":
+			h.Run(func(*App) { h.Window().Close() })
+		}
+
+		if ptrCancels != 1 || dragCancels != 1 || touchLeaves != 1 || splitEnds != 0 || clicks != 0 {
+			t.Fatalf("%s: ptrCancels=%d dragCancels=%d leaves=%d splitEnds=%d clicks=%d",
+				mode, ptrCancels, dragCancels, touchLeaves, splitEnds, clicks)
+		}
+		if mode != "close" {
+			h.do(func() {
+				if len(h.w.pointers) != 0 || h.w.touchBatch.active {
+					t.Fatalf("%s leaked pointers=%+v batch=%+v", mode, h.w.pointers, h.w.touchBatch)
+				}
+			})
+			noErrors(t, h)
+		}
+	}
+
+	t.Run("Deactivate", func(t *testing.T) { runInterrupt(t, "deactivate") })
+	t.Run("Hide", func(t *testing.T) { runInterrupt(t, "hide") })
+	t.Run("Close", func(t *testing.T) { runInterrupt(t, "close") })
+
+	// P1-2.3: title-bar move initiated by pointer 1 must not cancel pointer 2 dragging a control.
+	t.Run("TitleBarMoveIsolatesOtherPointers", func(t *testing.T) {
+		tb := &headlessTitleBar{}
+		var dragPhases []DragPhase
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Column().SizeFull().Child(
+				Div().ID("bar").Height(32).MovesWindow(),
+				Div().ID("pad").Height(100).OnDrag(func(_ *Cx, e DragEvent) { dragPhases = append(dragPhases, e.Phase) }),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{
+			Width: 300, Height: 200,
+			TitleBar: TitleBarOverlay, TitleBarArea: TitleBarArea{Height: 32}, titleBar: tb,
+		})
+		defer h.Close()
+
+		h.TouchDown(2, 50, 60)
+		h.TouchMove(2, 70, 60)
+		h.TouchDown(1, 50, 10)
+		h.TouchMove(1, 90, 10) // triggers BeginMove for pointer 1 only
+		if tb.moves != 1 {
+			t.Fatalf("BeginMove not triggered (%d)", tb.moves)
+		}
+		h.TouchUp(2, 70, 60)
+		if !slices.Equal(dragPhases, []DragPhase{DragStart, DragMove, DragEnd}) {
+			t.Fatalf("other pointer drag disrupted by titleBar move: %v", dragPhases)
+		}
+		h.do(func() {
+			if p1 := h.w.findPointer(1); p1 != nil {
+				t.Fatalf("handed-off title-bar pointer 1 leaked: %+v", *p1)
+			}
+		})
+		noErrors(t, h)
+	})
+}
+
+// P1-3.1: concurrent touches on two dividers of the same Split isolate ownership and never cross-commit OnResizeEnd.
+func TestStage0SplitMultiTouchLocksSingleDivider(t *testing.T) {
+	var leftEnds, midEnds []float32
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").SizeFull().Padding(10).Child(
+			Split("sp",
+				Pane("a", Div().SizeFull()).Size(100).MinSize(40).OnResizeEnd(func(_ *Cx, px float32) { leftEnds = append(leftEnds, px) }),
+				Pane("b", Div().SizeFull()).Size(100).MinSize(40).OnResizeEnd(func(_ *Cx, px float32) { midEnds = append(midEnds, px) }),
+				Pane("c", Div().SizeFull()).MinSize(40),
+			).Width(360).Height(60),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 120, verifyIncremental: true})
+	defer h.Close()
+
+	da, err := h.bounds("root/sp/a-divider")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := h.bounds("root/sp/b-divider")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pointer 1 starts dragging divider a; pointer 2 tries to hijack divider b on same Split.
+	h.TouchDown(1, da.X+da.Width/2, da.Y+da.Height/2)
+	h.TouchDown(2, db.X+db.Width/2, db.Y+db.Height/2)
+	h.TouchMove(2, db.X+db.Width/2+40, db.Y+db.Height/2)
+	h.TouchMove(1, da.X+da.Width/2+20, da.Y+da.Height/2)
+	// Lift pointer 2 first: divider b never owned h.state.drag so it must NOT commit OnResizeEnd.
+	h.TouchUp(2, db.X+db.Width/2+40, db.Y+db.Height/2)
+	if len(leftEnds) != 0 || len(midEnds) != 0 {
+		t.Fatalf("second divider prematurely committed OnResizeEnd: left=%v mid=%v", leftEnds, midEnds)
+	}
+	h.TouchUp(1, da.X+da.Width/2+20, da.Y+da.Height/2)
+	if len(leftEnds) != 1 || leftEnds[0] != 120 || len(midEnds) != 1 || midEnds[0] != 80 {
+		t.Fatalf("divider a release committed left=%v mid=%v, want [120] [80]", leftEnds, midEnds)
+	}
+	noErrors(t, h)
+}
+
+// P1-3.2: lifting primary contact ID 1 and re-pressing ID 1 while contact 2 stays active must NOT re-promote ID 1 to Primary.
+func TestStage0TouchBatchReusePrimaryIDAfterLift(t *testing.T) {
+	var primaries []string
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").SizeFull().Child(
+			Div().ID("pad").SizeFull().
+				OnPointerDown(func(_ *Cx, e PointerEvent) bool {
+					primaries = append(primaries, fmt.Sprintf("%d:%v", e.PointerID, e.Primary))
+					return false
+				}),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 200})
+	defer h.Close()
+
+	h.TouchDown(1, 20, 20)
+	h.TouchDown(2, 60, 20)
+	h.TouchUp(1, 20, 20)
+	h.TouchDown(1, 30, 30) // Reused ID 1 within same active batch!
+	h.TouchUp(1, 30, 30)
+	h.TouchUp(2, 60, 20)
+	h.TouchDown(1, 40, 40) // Batch reset; now ID 1 becomes Primary again.
+	h.TouchUp(1, 40, 40)
+
+	want := []string{"1:true", "2:false", "1:false", "1:true"}
+	if !slices.Equal(primaries, want) {
+		t.Fatalf("primary sequence = %v, want %v", primaries, want)
+	}
+	noErrors(t, h)
+}
+
+// P1-3.3: touch DnD preview and Leave events track touch coordinates (not stale mouse pointerPos)
+// and emit OnDragOver(Leave=true) without OnDrop when interrupted by TouchCancel.
+func TestStage0TouchDnDPreviewDropPositionAndCancelDragLeave(t *testing.T) {
+	var overPts []Point
+	var leavePts []Point
+	var drops int
+
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").SizeFull().Column().Gap(10).Padding(10).Child(
+			Div().ID("src").Size(80).Draggable("payload"),
+			Div().ID("dst").Size(120).OnDragOver(func(_ *Cx, e DropEvent) {
+				if e.Leave {
+					leavePts = append(leavePts, Point{e.X, e.Y})
+				} else {
+					overPts = append(overPts, Point{e.X, e.Y})
+				}
+			}).OnDrop(func(*Cx, DropEvent) { drops++ }),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 300, verifyIncremental: true})
+	defer h.Close()
+
+	// Park mouse far away at (5, 5).
+	h.HoverAt(5, 5)
+	sb, _ := h.bounds("root/src")
+	db, _ := h.bounds("root/dst")
+	tx, ty := db.X+40, db.Y+50
+
+	h.TouchDown(1, sb.X+20, sb.Y+20)
+	h.TouchMove(1, tx, ty)
+	var previewOrigin Point
+	h.do(func() {
+		previewOrigin = Point{h.w.presented.dragPreview.X, h.w.presented.dragPreview.Y}
+	})
+	// Expected preview origin = touch point (tx, ty) minus initial grab offset (20, 20), NOT mouse (5, 5).
+	if previewOrigin.X != tx-20 || previewOrigin.Y != ty-20 {
+		t.Fatalf("touch DnD preview origin = %v, want (%v, %v)", previewOrigin, tx-20, ty-20)
+	}
+	h.TouchCancel(1)
+
+	wantLocal := Point{tx - db.X, ty - db.Y}
+	if drops != 0 || len(overPts) == 0 || len(leavePts) != 1 || leavePts[0] != wantLocal {
+		t.Fatalf("touch DnD cancel: drops=%d over=%v leave=%v want leave at %v",
+			drops, overPts, leavePts, wantLocal)
 	}
 	noErrors(t, h)
 }

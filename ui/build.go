@@ -1187,7 +1187,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	w.frameNodes = b.nodes.hint()
 	if d := w.dnd; d != nil && d.active && !d.external {
 		if src := b.f.byID.get(d.src); src != nil && !src.isHidden() {
-			b.f.dragPreview = Rect{w.pointerPos.X - d.grab.X, w.pointerPos.Y - d.grab.Y, src.bounds.Width, src.bounds.Height}
+			b.f.dragPreview = Rect{d.last.X - d.grab.X, d.last.Y - d.grab.Y, src.bounds.Width, src.bounds.Height}
 		}
 	}
 	if len(b.f.hosts) > 0 {

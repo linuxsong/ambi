@@ -704,16 +704,23 @@ func (w *windowRuntime) hideSelf() {
 			return
 		}
 	}
+	deliverCancel := w.canDeliverCancelCallbacks()
 	w.hidden = true
 	w.externalDragLeave()
 	if w.closed {
 		return
 	}
-	w.cancelPressCapturesForHide()
+	retired := w.cancelPressCapturesForHide(deliverCancel)
 	w.pauseSurfaceRetry()
 	w.cancelAllWebPopups()
 	if w.hasWebCards() {
 		w.markDirty() // built-in WebView dialogs close (ADR-014 section 3.2)
+	}
+	if deliverCancel && len(retired) > 0 {
+		w.dispatchRetiredPointers(retired, func() bool { return !w.closed && w.hidden && !w.frozenTrayPanel() }, true)
+		if w.closed || !w.hidden {
+			return
+		}
 	}
 	if w.plat != nil {
 		w.plat.Hide()

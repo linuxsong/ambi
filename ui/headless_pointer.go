@@ -228,8 +228,10 @@ func (h *Headless) PenCancel(pointerID int) {
 }
 
 // WheelAt delivers a scroll or trackpad pinch event at window position (x, y).
-// Phase (WheelStart/WheelMove/WheelEnd), Momentum, Precise, Pinch, Zoom, and
-// Mods are preserved verbatim so tests can verify gesture latching cleanly.
+// Non-zero, non-unit Zoom values normalize Magnify = Zoom - 1 with Pinch set,
+// while ScrollNoPhase/ScrollUpdate/ScrollMomentum/ScrollBegin/ScrollEnd/
+// ScrollMomentumEnd are mapped from Phase, Momentum, Precise, and Pinch so
+// tests can verify gesture latching cleanly.
 func (h *Headless) WheelAt(x, y float32, e WheelEvent) {
 	magnify := float32(0)
 	if e.Zoom != 0 && e.Zoom != 1 {

@@ -141,7 +141,7 @@ func (w *windowRuntime) pointerCancel(pid int, e platform.PointerEvent) {
 		w.titleBar.moveArmed = false
 	}
 	if w.dnd != nil && !w.dnd.external && w.dnd.pointerID == pid {
-		w.endDrag(false)
+		w.endDrag(!w.closed && !w.hidden && !w.frozenTrayPanel())
 	}
 	rp, ok := w.retirePointer(pid)
 	if !ok {
@@ -236,6 +236,9 @@ func (w *windowRuntime) pointerMove(f *frame, p Point, pid int, hoverEligible bo
 			return
 		}
 		w.updateActiveOwnerDrag(f, w.findPointerBySession(sessID), p)
+		return
+	}
+	if !hoverEligible {
 		return
 	}
 	hit := w.updateHover(f, p)
@@ -752,8 +755,17 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, pid int, typ PointerType, p
 				fwd.HostPointer(n.id, local)
 			}
 		}
-		if w.pointerSessionAlive(f, sessID) && hoverEligible && w.findPointerBySession(sessID).hostCaptureID == "" {
-			w.updateHover(f, p)
+		if ptr = w.findPointerBySession(sessID); ptr != nil {
+			if hoverEligible && ptr.hostCaptureID == "" && w.pointerSessionAlive(f, sessID) {
+				w.updateHover(f, p)
+			} else if ptr.typ == PointerTouch && ptr.touchEntered && ptr.buttons == 0 && ptr.hostButtons == 0 {
+				chain := ptr.downChain
+				ptr.touchEntered = false
+				ptr.downChain = nil
+				if w.pointerSessionAlive(f, sessID) {
+					w.touchLeftChain(f, sessID, snap, chain, p)
+				}
+			}
 		}
 		w.compactPointers()
 		return

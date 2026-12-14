@@ -73,11 +73,13 @@ func (p *PaneElement) OnResize(fn func(cx *Cx, value float32)) *PaneElement {
 	return p
 }
 
-// OnResizeEnd runs once for this pane on release or cancellation and after
+// OnResizeEnd runs once for this pane on normal pointer release and after
 // each sizing key, Agent set_value or accessibility adjustment, even at a
-// limit. It receives the pane's last value in the same units as OnResize.
-// Use it to save controlled or uncontrolled sizes. A snap closed preserves
-// the starting value. Window resizing and collapse commands do not call it.
+// limit. Cancelled drags clear transient divider state without calling it,
+// leaving any live updates already delivered intact. It receives the pane's
+// last value in the same units as OnResize. Use it to save controlled or
+// uncontrolled sizes. A snap closed preserves the starting value. Window
+// resizing and collapse commands do not call it.
 func (p *PaneElement) OnResizeEnd(fn func(cx *Cx, value float32)) *PaneElement {
 	p.onResizeEnd = fn
 	return p
@@ -784,9 +786,15 @@ func (h *splitHandle) divider(th *Theme, str *Strings, id string) *DivElement {
 		a := &h.state.drag
 		reverse := h.reverseAxis(cx.LayoutDirection())
 		if e.Phase == DragStart {
+			if a.dividerID != "" && a.dividerID != id {
+				return
+			}
 			*a = h.begin(cx)
 			a.dividerID = id
 			a.reverseAxis = reverse
+			return
+		}
+		if a.dividerID != id {
 			return
 		}
 		if e.Phase == DragCancel {

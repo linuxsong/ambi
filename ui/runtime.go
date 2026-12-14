@@ -1817,12 +1817,23 @@ func (w *windowRuntime) setActive(active bool) {
 		return
 	}
 	w.tipSuspended = !active
+	var retired []retiredPointer
+	deliverCancel := false
 	if !active {
 		w.scheduleTooltip("")
 		w.cancelTextClick()
 		w.areaDrag = areaSelectionDrag{}
+		if !w.hidden && !w.frozenTrayPanel() {
+			deliverCancel = w.canDeliverCancelCallbacks()
+			retired = w.beginPointerInterrupt()
+		}
 	}
 	if w.winActive.value == active {
+		if deliverCancel && len(retired) > 0 {
+			w.dispatchRetiredPointers(retired, func() bool {
+				return !w.closed && !w.hidden && !w.frozenTrayPanel() && !w.winActive.value
+			}, false)
+		}
 		return
 	}
 	w.winActive.setWithCause(active, causeWindowActive)
@@ -1833,6 +1844,14 @@ func (w *windowRuntime) setActive(active bool) {
 	}
 	if w.selectionOwner != "" || w.hasDrawnWindowControls() {
 		w.markDirty()
+	}
+	if deliverCancel && len(retired) > 0 {
+		w.dispatchRetiredPointers(retired, func() bool {
+			return !w.closed && !w.hidden && !w.frozenTrayPanel() && !w.winActive.value
+		}, false)
+		if w.closed {
+			return
+		}
 	}
 	if w.onActiveChange != nil {
 		w.onActiveChange(&Cx{w: w, view: w.root})
@@ -1946,6 +1965,7 @@ func (w *windowRuntime) closeRuntime() {
 	parent := w.parent
 	wasModal := w.modality != WindowModalityNone && !w.hidden
 	parentClosing := parent != nil && parent.isClosingOrClosed()
+	w.closing = true
 	w.unblockingForClose = true
 	// If closed directly by the platform (e.g. external destruction), ensure
 	// descendants are still torn down in post-order before this parent finishes.
@@ -1967,7 +1987,11 @@ func (w *windowRuntime) closeRuntime() {
 	}
 	w.geometryDirty = false
 	w.headlessReqs = nil
-	w.cancelDrag()
+	deliverCancel := !w.hidden && w.canDeliverCancelCallbacks()
+	retired := w.beginPointerInterrupt()
+	if deliverCancel && len(retired) > 0 {
+		w.dispatchRetiredPointers(retired, func() bool { return !w.closed }, false)
+	}
 	w.cancelTextClick()
 	if len(w.lastHosts) > 0 {
 		w.syncHosts(nil)

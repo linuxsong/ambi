@@ -69,7 +69,7 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point, pointerI
 		}
 		dismissed := w.dismissedIn == w.presented && len(w.dismissed) > 0
 		if e.Clicks == 2 && !dismissed && !first.IsZero() && !at.Before(first) && at.Sub(first) <= w.app.doubleClickInterval() {
-			w.cancelTitleBarPress()
+			w.cancelTitleBarPressFor(pointerID)
 			t.window.TitleBarGesture(platform.TitleBarDoubleClick, p.X, p.Y)
 		} else {
 			t.moveStart, t.moveArmed = p, true
@@ -99,22 +99,33 @@ func (w *windowRuntime) moveFromTitleBar(pointerID int, p Point) bool {
 		return false
 	}
 	w.updateHover(w.presented, p)
-	w.cancelTitleBarPress()
+	w.cancelTitleBarPressFor(pointerID)
 	w.hideTooltip()
 	t.window.BeginMove()
 	return true
 }
 
-// cancelTitleBarPress releases UI capture before the system takes over. A
-// native drag or zoom can consume the matching mouse-up event.
 func (w *windowRuntime) cancelTitleBarPress() {
-	w.titleBar.moveArmed = false
-	w.titleBar.firstPress = time.Time{}
-	w.clearScrollDragTarget()
-	w.cancelDrag()
-	for i := range w.pointers {
-		p := &w.pointers[i]
+	w.cancelTitleBarPressFor(0)
+}
+
+// cancelTitleBarPressFor releases UI capture owned by pointerID before the
+// system takes over a title-bar move or double click, leaving any other active
+// pointer sessions untouched.
+func (w *windowRuntime) cancelTitleBarPressFor(pointerID int) {
+	if w.titleBar != nil {
+		w.titleBar.moveArmed = false
+		w.titleBar.firstPress = time.Time{}
+	}
+	if w.dnd != nil && !w.dnd.external && w.dnd.pointerID == pointerID {
+		w.cancelDrag()
+	}
+	if p := w.findPointer(pointerID); p != nil {
 		p.titleBarMove = false
+		p.scrollDragID = ""
+		p.scrollDragX = false
+		p.scrollGrab = 0
+		p.buttons &^= PointerButtonsPrimary
 		if p.ownerID != "" {
 			id := p.ownerID
 			p.ownerID = ""
@@ -123,14 +134,19 @@ func (w *windowRuntime) cancelTitleBarPress() {
 			p.dragOwnerID = ""
 			w.endSelecting(id)
 			w.syncPressedState(id, false)
-			w.clearCaptureState(id)
+			w.clearCaptureStateIfSession(id, p.sessionID)
 		}
 		if p.explicitCaptureID != "" {
 			id := p.explicitCaptureID
 			p.explicitCaptureID = ""
 			p.explicitButton = PointerButtonNone
 			w.syncPressedState(id, false)
-			w.clearCaptureState(id)
+			w.clearCaptureStateIfSession(id, p.sessionID)
+		}
+		if p.buttons == 0 {
+			p.touchEntered = false
+			p.touchInside = false
+			p.downChain = nil
 		}
 	}
 	w.compactPointers()

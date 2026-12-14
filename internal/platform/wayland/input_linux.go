@@ -229,7 +229,21 @@ func (s *inputSeat) pointerLeave() {
 	if wasScrolling {
 		w.handler.Scroll(platform.ScrollEvent{X: s.xPos, Y: s.yPos, Mods: s.mods, Precise: true, Phase: platform.ScrollEnd})
 	}
-	if w.closed || s.directGrab != nil {
+	if w.closed || (s.directGrab != nil && pressed == 0) {
+		return
+	}
+	if s.directGrab != nil {
+		if pressed != 0 {
+			cancel := platform.PointerEvent{
+				Phase:   platform.PointerCancel,
+				Type:    platform.PointerMouse,
+				Primary: true,
+				X:       s.xPos,
+				Y:       s.yPos,
+				Mods:    s.mods,
+			}
+			w.handler.Pointer(cancel)
+		}
 		return
 	}
 	if owner := s.captionGrabs[w]; owner != nil {
@@ -296,11 +310,6 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 		button, ok := waylandPointerButton(uint32(a[2]))
 		if !ok {
 			return
-		}
-		if button == platform.PointerButtonPrimary && s.directGrab == nil {
-			if uint32(a[3]) == 0 || (s.pointed != nil && !s.pointed.closed) {
-				s.mouseDown = uint32(a[3]) != 0
-			}
 		}
 		phase := platform.PointerUp
 		if uint32(a[3]) != 0 {
@@ -372,7 +381,12 @@ func (s *inputSeat) motion(x, y uintptr, at time.Time) {
 
 func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 	w := s.pointed
-	if w == nil || w.closed || w.handler == nil || s.directGrab != nil {
+	if w == nil || w.closed || w.handler == nil {
+		return
+	}
+	bit, _ := e.Button.Mask()
+	releaseOrCancelHeld := (e.Phase == platform.PointerUp || e.Phase == platform.PointerCancel) && bit != 0 && s.pressedButtons&bit != 0
+	if s.directGrab != nil && !releaseOrCancelHeld {
 		return
 	}
 	e.Type, e.Primary = platform.PointerMouse, true
@@ -381,10 +395,16 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 		e.Button = platform.PointerButtonNone
 	}
 	w.resumeInput()
+	if releaseOrCancelHeld && s.directGrab != nil {
+		s.pressedButtons &^= bit
+		s.mouseDown = s.pressedButtons != 0
+		e.Buttons = s.pressedButtons
+		w.handler.Pointer(e)
+		return
+	}
 	// The UI represents one active caption drag per window. Keep that drag
 	// on its triggering seat until release, including the threshold motion.
 	owner := s.captionGrabs[w]
-	bit, _ := e.Button.Mask()
 	if e.Phase == platform.PointerUp && s.ignoredButtons&bit != 0 {
 		s.ignoredButtons &^= bit
 		return
@@ -422,7 +442,14 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 			s.pressedButtons |= bit
 		case platform.PointerUp:
 			s.pressedButtons &^= bit
+		case platform.PointerCancel:
+			if bit == 0 {
+				s.pressedButtons = 0
+			} else {
+				s.pressedButtons &^= bit
+			}
 		}
+		s.mouseDown = s.pressedButtons != 0
 		e.Buttons = s.pressedButtons
 		w.handler.Pointer(e)
 	}

@@ -2359,7 +2359,7 @@ func TestWindowModalInterruptDragHostCaptureAndScrollDrag(t *testing.T) {
 	}
 	h.Run(func(*App) { modal.Close() })
 
-	// 2. Composited WebView with active hostCapture (right button) receives matching synthetic PointerUp + PointerLeave.
+	// 2. Composited WebView with active hostCapture (right button) receives PointerCancel(None, 0) + PointerLeave.
 	comp := newHeadlessCompositedWindow()
 	hc := NewHeadless(newView(func(*Cx) Element {
 		return WebView("cwv").Width(240).Height(160)
@@ -2382,10 +2382,10 @@ func TestWindowModalInterruptDragHostCaptureAndScrollDrag(t *testing.T) {
 	})
 	got := comp.pointers[beforePtr:]
 	if len(got) != 2 ||
-		got[0].ev.Phase != platform.PointerUp || got[0].ev.Button != platform.PointerButtonSecondary ||
+		got[0].ev.Phase != platform.PointerCancel || got[0].ev.Button != platform.PointerButtonNone || got[0].ev.Buttons != 0 ||
 		got[0].ev.X != 45 || got[0].ev.Y != 35 ||
 		got[1].ev.Phase != platform.PointerLeave {
-		t.Fatalf("interruptForModalBlock composited events = %+v, want [PointerUp(Right,45,35), PointerLeave]", got)
+		t.Fatalf("interruptForModalBlock composited events = %+v, want [PointerCancel(None,0,45,35), PointerLeave]", got)
 	}
 	hc.Run(func(*App) { cModal.Close() })
 

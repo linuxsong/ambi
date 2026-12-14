@@ -481,29 +481,17 @@ func (w *windowRuntime) releaseHostCapture() {
 			continue
 		}
 		id := p.hostCaptureID
-		btns := p.hostButtons
 		p.hostCaptureID = ""
 		p.hostButtons = 0
 		if w.hosts[id] != nil && w.hostIsComposited(platform.HostWebView) {
 			snap := p.snapshot()
+			snap.buttons = 0
 			pos := p.lastPos
 			if p.hoverEligible() {
 				pos = w.pointerPos
 			}
-			for _, btn := range [...]platform.PointerButton{
-				platform.PointerButtonPrimary,
-				platform.PointerButtonSecondary,
-				platform.PointerButtonMiddle,
-				platform.PointerButtonBack,
-				platform.PointerButtonForward,
-			} {
-				if btns.Has(PointerButton(btn)) {
-					btns &^= pointerButtonMask(PointerButton(btn))
-					snap.buttons = btns
-					ev := snap.toPlatform(platform.PointerUp, btn, pos)
-					releases = append(releases, hostRelease{id: id, ev: ev})
-				}
-			}
+			ev := snap.toPlatform(platform.PointerCancel, platform.PointerButtonNone, pos)
+			releases = append(releases, hostRelease{id: id, ev: ev})
 		}
 	}
 	w.compactPointers()

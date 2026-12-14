@@ -499,3 +499,36 @@ func (tx *testX) titleBarSettings(p *plat, layout, doubleClick string) (uint64, 
 	tx.sync()
 	return owner, write
 }
+
+func TestBeginMoveClearsPrimaryButtonMask(t *testing.T) {
+	h := &recorder{}
+	ungrabbed := 0
+	sent := 0
+	p := &plat{
+		dpy:  1,
+		root: 2,
+		x: &xlibAPI{
+			ungrabPointer: func(uintptr, uint64) int32 { ungrabbed++; return 1 },
+			sendEvent:     func(uintptr, uint64, int32, int64, *xEvent) int32 { sent++; return 1 },
+			flush:         func(uintptr) int32 { return 1 },
+		},
+	}
+	w := &window{
+		p:          p,
+		h:          h,
+		id:         10,
+		buttons:    platform.PointerButtonsPrimary | platform.PointerButtonsSecondary,
+		decoration: &windowDecoration{primaryHeld: true},
+	}
+	w.BeginMove()
+	if ungrabbed != 1 || sent != 1 || !w.decoration.moveResize {
+		t.Fatalf("BeginMove state: ungrab=%d sent=%d moveResize=%v", ungrabbed, sent, w.decoration.moveResize)
+	}
+	if w.buttons != platform.PointerButtonsSecondary {
+		t.Fatalf("w.buttons after BeginMove = %v, want only Secondary", w.buttons)
+	}
+	w.pointerMove(30, 40, 0, time.Unix(1, 0))
+	if len(h.pointers) != 1 || h.pointers[0].Buttons != platform.PointerButtonsSecondary {
+		t.Fatalf("post-BeginMove motion carried stale primary mask: %+v", h.pointers)
+	}
+}

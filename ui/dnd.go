@@ -228,7 +228,7 @@ func (w *windowRuntime) dispatchDragLeave(d *dndState, prev string) {
 		return
 	}
 	if t.onDragOver != nil {
-		t.onDragOver(w.nodeContext(t), w.presented.dropEventFor(d, t, w.pointerPos, true))
+		t.onDragOver(w.nodeContext(t), w.presented.dropEventFor(d, t, d.last, true))
 		w.afterHandler(t.owner, causeEvent, t.id)
 	}
 }

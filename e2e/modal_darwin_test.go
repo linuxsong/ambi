@@ -167,6 +167,9 @@ func TestGUIModalMultiWindowAndRenderThreads(t *testing.T) {
 			observeWin(t, a, doc2.ID)
 			assertScreenshotPNG(t, a, doc1.ID)
 			assertScreenshotPNG(t, a, doc2.ID)
+			if s := stderr.String(); strings.Contains(s, "fallback") || !strings.Contains(s, "mode="+tc.name) {
+				t.Fatalf("unexpected render executor log for %s:\n%s", tc.name, s)
+			}
 
 			// 1. Open window-modal Sheet on Doc 1: Doc 1 is blocked, Doc 2 stays interactive.
 			actWin(t, a, doc1.ID, "w1/open-sheet", agent.OpActivate, nil)
@@ -248,17 +251,33 @@ func TestGUIModalMultiWindowAndRenderThreads(t *testing.T) {
 			deadline = time.Now().Add(5 * time.Second)
 			for {
 				st := observeWin(t, a, util.ID).Tree.Find("util/status")
-				if st != nil && strings.Contains(st.Label, "open1:err:") && strings.Contains(st.Label, "save2:err:") &&
-					!strings.Contains(st.Label, "already shown") {
+				if st != nil && st.Label == "open1:err:canceled save2:err:canceled" {
 					break
 				}
 				if time.Now().After(deadline) {
-					t.Fatalf("file panels cancel status = %+v", st)
+					t.Fatalf("file panels cancel status = %+v, want \"open1:err:canceled save2:err:canceled\"", st)
 				}
 				time.Sleep(40 * time.Millisecond)
 			}
 			actWin(t, a, doc1.ID, "w1/bump", agent.OpActivate, nil)
 			actWin(t, a, doc2.ID, "w2/bump", agent.OpActivate, nil)
+
+			// 3b. Hidden parent + default-visible WindowModalityWindow sheet does not deadlock Activate.
+			actWin(t, a, util.ID, "util/open-hidden-pair", agent.OpActivate, nil)
+			hDoc := waitWindowByTitle(t, a, "Hidden Doc", true)
+			hSheet := waitWindowByTitle(t, a, "Hidden Doc Sheet", true)
+			if !hDoc.Hidden || !hSheet.Hidden {
+				t.Fatalf("expected hidden parent and deferred modal sheet initially hidden: doc=%+v sheet=%+v", hDoc, hSheet)
+			}
+			actWin(t, a, util.ID, "util/activate-hidden-sheet", agent.OpActivate, nil)
+			waitWindowHidden(t, a, "Hidden Doc Sheet", true)
+			actWin(t, a, util.ID, "util/activate-hidden-doc", agent.OpActivate, nil)
+			waitWindowHidden(t, a, "Hidden Doc", false)
+			waitWindowHidden(t, a, "Hidden Doc Sheet", false)
+			expectActDisabled(t, a, hDoc.ID, "hdoc/bump")
+			actWin(t, a, util.ID, "util/close-hidden-doc", agent.OpActivate, nil)
+			waitWindowByTitle(t, a, "Hidden Doc Sheet", false)
+			waitWindowByTitle(t, a, "Hidden Doc", false)
 
 			// 4. Close Doc 1 cascades to Doc 1 Child (child before parent), then closing Doc 2
 			// quits the application even while Floating Utility stays open.
@@ -267,15 +286,26 @@ func TestGUIModalMultiWindowAndRenderThreads(t *testing.T) {
 			waitWindowByTitle(t, a, "Doc 1", false)
 
 			// Send close-w2 via utility; after Doc 2 closes, utility alone must not hold the process.
-			obs := observeWin(t, a, util.ID)
-			if _, err := a.c.Act(agent.ActParams{
-				Window: util.ID,
-				Rev:    obs.Rev,
-				Target: "util/close-w2",
-				Op:     agent.OpActivate,
-			}); err != nil {
-				// Process shutdown can drop stdio while Ack returns; only fatal if it fails to exit cleanly below.
-				t.Logf("close-w2 returned: %v", err)
+			for attempt := 0; ; attempt++ {
+				obs := observeWin(t, a, util.ID)
+				_, err := a.c.Act(agent.ActParams{
+					Window: util.ID,
+					Rev:    obs.Rev,
+					Target: "util/close-w2",
+					Op:     agent.OpActivate,
+				})
+				if err == nil {
+					break
+				}
+				var ae *agent.Error
+				if errors.As(err, &ae) && ae.Code == agent.ErrStale && attempt < 5 {
+					time.Sleep(30 * time.Millisecond)
+					continue
+				}
+				if !errors.As(err, &ae) && (errors.Is(err, io.EOF) || strings.Contains(err.Error(), "closed")) {
+					break
+				}
+				t.Fatalf("util/close-w2 unexpected error: %v", err)
 			}
 
 			waitErr, exited := a.wait(10 * time.Second)
@@ -285,8 +315,10 @@ func TestGUIModalMultiWindowAndRenderThreads(t *testing.T) {
 			if waitErr != nil {
 				t.Fatalf("application exited with %v\nstderr:\n%s", waitErr, stderr.String())
 			}
-			if s := stderr.String(); strings.Contains(s, "ambi:") {
-				t.Fatalf("runtime errors reported on stderr:\n%s", s)
+			s := stderr.String()
+			if strings.Contains(s, "ambi:") || strings.Contains(s, "ERROR ") || strings.Contains(s, "panic:") ||
+				strings.Contains(s, "fallback") || !strings.Contains(s, "mode="+tc.name) {
+				t.Fatalf("unexpected stderr/mode for %s:\n%s", tc.name, s)
 			}
 
 			raw, readErr := os.ReadFile(marker)

@@ -14,6 +14,7 @@ import (
 const (
 	styleUtilityWindow            = 1 << 4
 	collectionFullScreenAuxiliary = uint64(1 << 8)
+	collectionFullScreenMask      = collectionFullScreenPrimary | collectionFullScreenAuxiliary | collectionFullScreenNone
 	windowOrderingAbove           = int64(1)
 )
 
@@ -24,7 +25,13 @@ const (
 	attachChildWindow
 	attachSheetActive
 	attachSheetEnding
+	attachSheetQueued       // waiting for an active or ending sheet on the same parent
+	attachSheetQueuedReveal // queued from hidden Activate(); emits VisibilityChanged(true) on attach
 )
+
+func (s windowAttachState) isQueuedSheet() bool {
+	return s == attachSheetQueued || s == attachSheetQueuedReveal
+}
 
 var _ platform.ModalWindow = (*window)(nil)
 
@@ -115,8 +122,45 @@ func (w *window) canAttachChildNow() bool {
 	return true
 }
 
+func (w *window) hasHiddenAncestor() bool {
+	if w == nil {
+		return false
+	}
+	for p, steps := w.parent, 0; p != nil && steps < 1024; p, steps = p.parent, steps+1 {
+		if p.hidden {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *window) hasBusyChildSheet(except *window) bool {
+	if p == nil {
+		return false
+	}
+	for _, c := range p.children {
+		if c != nil && c != except && (c.attach == attachSheetActive || c.attach == attachSheetEnding) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *window) hasBusyNativeSheet(except *window) bool {
+	if p == nil {
+		return false
+	}
+	if p.nsWindow != 0 {
+		if attached := send(p.nsWindow, "attachedSheet"); attached != 0 && (except == nil || attached != except.nsWindow) {
+			return true
+		}
+	}
+	return p.hasBusyChildSheet(except)
+}
+
 func (w *window) canAttachSheetNow() bool {
-	if w == nil || w.panel != nil || !w.usesNativeSheet() || w.closed || w.destroyed || w.hidden || w.nsWindow == 0 || w.attach != attachNone || w.isFullScreenTransition() {
+	if w == nil || w.panel != nil || !w.usesNativeSheet() || w.closed || w.destroyed || w.hidden || w.nsWindow == 0 ||
+		(w.attach != attachNone && !w.attach.isQueuedSheet()) || w.isFullScreenTransition() || w.hasHiddenAncestor() {
 		return false
 	}
 	p := w.parent
@@ -124,6 +168,9 @@ func (w *window) canAttachSheetNow() bool {
 		return false
 	}
 	if p.usesNativeSheet() && p.attach != attachSheetActive {
+		return false
+	}
+	if p.hasBusyNativeSheet(w) {
 		return false
 	}
 	return true
@@ -140,14 +187,20 @@ func (w *window) reconcileNativeAttachment() {
 		return
 	}
 	if w.usesNativeSheet() {
-		if w.closed || w.hidden || w.parent.closed || w.parent.hidden || w.parent.isFullScreenTransition() || sendBool(w.parent.nsWindow, "isMiniaturized") {
+		if w.closed || w.hidden || w.hasHiddenAncestor() || w.parent.closed || w.parent.hidden || w.parent.isFullScreenTransition() || sendBool(w.parent.nsWindow, "isMiniaturized") {
 			if w.attach == attachSheetActive {
 				w.endSheet()
+			} else if w.attach.isQueuedSheet() && (w.closed || w.hidden) {
+				w.attach = attachNone
 			}
 			return
 		}
-		if w.attach == attachNone && w.canAttachSheetNow() {
-			w.attachSheet()
+		if w.attach == attachNone || w.attach.isQueuedSheet() {
+			if w.canAttachSheetNow() {
+				w.attachSheet()
+			} else if w.attach == attachNone && w.parent.hasBusyNativeSheet(w) {
+				w.attach = attachSheetQueued
+			}
 		}
 		return
 	}
@@ -204,6 +257,8 @@ func (w *window) detachTreeOnClose() {
 		c.detachChildWindowFromParent()
 		if c.attach == attachSheetActive {
 			c.endSheet()
+		} else if c.attach.isQueuedSheet() {
+			c.attach = attachNone
 		}
 		c.parent = nil
 	}
@@ -213,6 +268,8 @@ func (w *window) detachTreeOnClose() {
 		w.detachChildWindowFromParent()
 		if w.attach == attachSheetActive {
 			w.endSheet()
+		} else if w.attach.isQueuedSheet() {
+			w.attach = attachNone
 		}
 		for i, c := range p.children {
 			if c == w {
@@ -229,6 +286,7 @@ func (w *window) attachSheet() {
 		return
 	}
 	p := w.parent
+	revealNotify := w.attach == attachSheetQueuedReveal
 	if !w.sheetHeld {
 		w.destroyHolds.Add(1)
 		w.sheetHeld = true
@@ -240,11 +298,14 @@ func (w *window) attachSheet() {
 			w.app.enterCallback()
 			defer w.app.leaveCallback()
 		}
-		w.onSheetEnded()
+		w.onSheetEnded(p)
 	})
 	send(p.nsWindow, "beginSheet:completionHandler:", w.nsWindow, block)
 	block.Release()
 	w.syncOcclusion()
+	if revealNotify && w.live() && !w.hidden {
+		w.h.VisibilityChanged(true)
+	}
 	w.reconcileChildAttachments()
 }
 
@@ -258,7 +319,7 @@ func (w *window) endSheet() {
 	}
 }
 
-func (w *window) onSheetEnded() {
+func (w *window) onSheetEnded(p *window) {
 	if w.attach == attachSheetActive || w.attach == attachSheetEnding {
 		w.attach = attachNone
 	}
@@ -267,11 +328,18 @@ func (w *window) onSheetEnded() {
 			withPool(func() { send(w.nsWindow, "close") })
 		}
 		w.releaseSheetHold()
-		return
+	} else {
+		w.releaseSheetHold()
+		if !w.hidden && w.canAttachSheetNow() {
+			w.attachSheet()
+		}
 	}
-	w.releaseSheetHold()
-	if !w.hidden && w.canAttachSheetNow() {
-		w.attachSheet()
+	if p != nil && !p.closed && !p.destroyed && !p.hidden && p.app != nil && p.app.running && !p.app.shuttingDown {
+		p.app.Post(func() {
+			if !p.closed && !p.destroyed && !p.hidden && !p.isFullScreenTransition() {
+				p.reconcileChildAttachments()
+			}
+		})
 	}
 }
 

@@ -314,6 +314,13 @@ func (w *window) SetMaximized(maximized bool) {
 func (w *window) SetFullScreen(fullScreen bool) {
 	assertMain("Window.SetFullScreen")
 	if !w.live() || w.panel != nil || w.hidden || w.modalBlocked || w.usesNativeSheet() || sendBool(w.nsWindow, "isMiniaturized") {
+		if w.live() && w.panel == nil && !w.hidden && !w.isFullScreenTransition() {
+			if w.phase == phaseIdle && w.pendingAction == pendingEnterFullScreen {
+				w.pendingAction = pendingNone
+			}
+			w.reconcileNativeAttachment()
+			w.reconcileChildAttachments()
+		}
 		return
 	}
 	switch w.phase {
@@ -651,4 +658,6 @@ func (w *window) finishFullScreenExitTail(attempts int) {
 	w.phase = phaseFullScreen
 	w.pendingAction = pendingNone
 	w.syncAfterControlledGeometry(true)
+	w.reconcileNativeAttachment()
+	w.reconcileChildAttachments()
 }

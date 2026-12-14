@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -62,14 +63,18 @@ func (v *dialogView) Render(*ui.Cx) ui.Element {
 }
 
 type utilityView struct {
-	open1          ui.Value[string]
-	save2          ui.Value[string]
-	onOpenPanels   func()
-	onCancelPanels func()
-	onHideW1       func()
-	onShowW1       func()
-	onCloseW1      func()
-	onCloseW2      func()
+	open1               ui.Value[string]
+	save2               ui.Value[string]
+	onOpenPanels        func()
+	onCancelPanels      func()
+	onHideW1            func()
+	onShowW1            func()
+	onCloseW1           func()
+	onCloseW2           func()
+	onOpenHiddenPair    func()
+	onActivateHiddenSht func()
+	onActivateHiddenDoc func()
+	onCloseHiddenDoc    func()
 }
 
 func (v *utilityView) Render(cx *ui.Cx) ui.Element {
@@ -79,6 +84,10 @@ func (v *utilityView) Render(cx *ui.Cx) ui.Element {
 		Child(ui.Button("cancel-panels", "Cancel Panels").OnClick(func(*ui.Cx) { v.onCancelPanels() })).
 		Child(ui.Button("hide-w1", "Hide W1").OnClick(func(*ui.Cx) { v.onHideW1() })).
 		Child(ui.Button("show-w1", "Show W1").OnClick(func(*ui.Cx) { v.onShowW1() })).
+		Child(ui.Button("open-hidden-pair", "Open Hidden Pair").OnClick(func(*ui.Cx) { v.onOpenHiddenPair() })).
+		Child(ui.Button("activate-hidden-sheet", "Activate Hidden Sheet").OnClick(func(*ui.Cx) { v.onActivateHiddenSht() })).
+		Child(ui.Button("activate-hidden-doc", "Activate Hidden Doc").OnClick(func(*ui.Cx) { v.onActivateHiddenDoc() })).
+		Child(ui.Button("close-hidden-doc", "Close Hidden Doc").OnClick(func(*ui.Cx) { v.onCloseHiddenDoc() })).
 		Child(ui.Button("close-w1", "Close W1").OnClick(func(*ui.Cx) { v.onCloseW1() })).
 		Child(ui.Button("close-w2", "Close W2").OnClick(func(*ui.Cx) { v.onCloseW2() }))
 }
@@ -174,16 +183,22 @@ func main() {
 			c2, cancel2 = context.WithCancel(context.Background())
 			utilV.open1.Set("open")
 			utilV.save2.Set("open")
+			formatErr := func(err error) string {
+				if errors.Is(err, ui.ErrCanceled) {
+					return "err:canceled"
+				}
+				return "err:" + err.Error()
+			}
 			app.OpenFiles(c1, ui.OpenFileOptions{Parent: w1, Title: "W1 Open"}, func(_ []ui.FileHandle, err error) {
 				if err != nil {
-					utilV.open1.Set("err:" + err.Error())
+					utilV.open1.Set(formatErr(err))
 				} else {
 					utilV.open1.Set("done")
 				}
 			})
 			app.SaveFile(c2, ui.SaveFileOptions{Parent: w2, Title: "W2 Save", Name: "doc2.txt"}, func(_ ui.FileHandle, err error) {
 				if err != nil {
-					utilV.save2.Set("err:" + err.Error())
+					utilV.save2.Set(formatErr(err))
 				} else {
 					utilV.save2.Set("done")
 				}
@@ -203,6 +218,43 @@ func main() {
 		utilV.onShowW1 = func() { w1.Activate() }
 		utilV.onCloseW1 = func() { w1.Close() }
 		utilV.onCloseW2 = func() { w2.Close() }
+
+		var hiddenDoc, hiddenSheet *ui.Window
+		utilV.onOpenHiddenPair = func() {
+			hv := &docView{prefix: "hdoc"}
+			hiddenDoc = app.OpenWindow(ui.WindowOptions{
+				Title:  "Hidden Doc",
+				Width:  360,
+				Height: 240,
+				Hidden: true,
+			}, hv)
+			sv := &dialogView{prefix: "hsheet", label: "Deferred Sheet"}
+			hiddenSheet = app.OpenWindow(ui.WindowOptions{
+				Title:  "Hidden Doc Sheet",
+				Width:  260,
+				Height: 150,
+				Parent: hiddenDoc,
+				Kind:   ui.WindowKindDialog,
+				Modal:  ui.WindowModalityWindow,
+			}, sv)
+		}
+		utilV.onActivateHiddenSht = func() {
+			if hiddenSheet != nil {
+				hiddenSheet.Activate()
+			}
+		}
+		utilV.onActivateHiddenDoc = func() {
+			if hiddenDoc != nil {
+				hiddenDoc.Activate()
+			}
+		}
+		utilV.onCloseHiddenDoc = func() {
+			if hiddenDoc != nil {
+				hiddenDoc.Close()
+				hiddenDoc = nil
+				hiddenSheet = nil
+			}
+		}
 
 		w1 = app.OpenWindow(ui.WindowOptions{
 			Title:    "Doc 1",

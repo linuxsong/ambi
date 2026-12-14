@@ -4,7 +4,10 @@ package darwin
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,7 +43,8 @@ func TestGUIWindowKindStylesAndOverlayInsets(t *testing.T) {
 	}, &recorder{})
 
 	var dlgIsPanel, utilIsPanel bool
-	var utilStyle uint64
+	var dlgStyle, utilStyle uint64
+	var dlgBeh, utilBeh uint64
 	var utilFloating, utilHides, utilExcluded bool
 	var dlgCloseHidden, dlgMinHidden, dlgZoomHidden bool
 	var utilCloseHidden, utilMinHidden, utilZoomHidden bool
@@ -52,7 +56,10 @@ func TestGUIWindowKindStylesAndOverlayInsets(t *testing.T) {
 		panelCls := class("NSPanel")
 		dlgIsPanel = sendBool(dlg.nsWindow, "isKindOfClass:", panelCls)
 		utilIsPanel = sendBool(util.nsWindow, "isKindOfClass:", panelCls)
+		dlgStyle = uint64(send(dlg.nsWindow, "styleMask"))
 		utilStyle = uint64(send(util.nsWindow, "styleMask"))
+		dlgBeh = uint64(send(dlg.nsWindow, "collectionBehavior"))
+		utilBeh = uint64(send(util.nsWindow, "collectionBehavior"))
 		utilFloating = sendBool(util.nsWindow, "isFloatingPanel")
 		utilHides = sendBool(util.nsWindow, "hidesOnDeactivate")
 		utilExcluded = sendBool(util.nsWindow, "isExcludedFromWindowsMenu")
@@ -84,12 +91,20 @@ func TestGUIWindowKindStylesAndOverlayInsets(t *testing.T) {
 		utilCloseEdge, utilRTL = visibleEdge(util)
 	})
 
-	if dlgIsPanel {
-		t.Error("WindowKindDialog should use NSWindow rather than NSPanel")
+	if dlgIsPanel || dlgStyle&styleUtilityWindow != 0 {
+		t.Errorf("WindowKindDialog should use NSWindow without utility style: isPanel=%v style=%#x", dlgIsPanel, dlgStyle)
+	}
+	if dlgBeh&collectionFullScreenMask != collectionFullScreenNone {
+		t.Errorf("top-level dialog full-screen behavior = %#x, want exclusive %#x",
+			dlgBeh&collectionFullScreenMask, collectionFullScreenNone)
 	}
 	if !utilIsPanel || utilStyle&styleUtilityWindow == 0 || !utilFloating || !utilHides || !utilExcluded {
 		t.Errorf("utility panel traits = isPanel:%v style:%#x floating:%v hidesOnDeact:%v excluded:%v",
 			utilIsPanel, utilStyle, utilFloating, utilHides, utilExcluded)
+	}
+	if utilBeh&collectionFullScreenMask != collectionFullScreenAuxiliary {
+		t.Errorf("utility full-screen behavior = %#x, want exclusive %#x",
+			utilBeh&collectionFullScreenMask, collectionFullScreenAuxiliary)
 	}
 	if dlgCloseHidden || !dlgMinHidden || !dlgZoomHidden {
 		t.Errorf("dialog buttons hidden = close:%v min:%v zoom:%v, want false/true/true",
@@ -301,19 +316,13 @@ func TestGUINativeSheetLifecycleAndNesting(t *testing.T) {
 		return ok
 	})
 
-	// Native sheet hold keeps sheet2 alive until AppKit's sheet completion handler fires.
-	var heldDestroyedEarly, heldReleasedAfterEnd bool
-	onMain(t, func() {
-		sheet2.Close()
-		heldDestroyedEarly = sheet2.destroyed
-	})
-	if heldDestroyedEarly {
-		t.Fatal("DeferredDestroy window must not be destroyed before sheet dismissal completes")
-	}
+	// Nested sheet hold checks on top-level async sheet (sheet1) + nested sheet2 focus restore:
+	// First check sheet2 releases cleanly and restores key focus to sheet1.
+	onMain(t, sheet2.Close)
 	waitFor(t, "sheet2 destroyed after completion handler and focus returns to sheet1", 3*time.Second, func() (ok bool) {
 		onMain(t, func() {
-			heldReleasedAfterEnd = sheet2.destroyed
-			ok = heldReleasedAfterEnd && send(sheet1.nsWindow, "attachedSheet") == 0 && sendBool(sheet1.nsWindow, "isKeyWindow")
+			ok = sheet2.destroyed && !sheet2.sheetHeld && sheet2.destroyHolds.Load() == 0 &&
+				send(sheet1.nsWindow, "attachedSheet") == 0 && sendBool(sheet1.nsWindow, "isKeyWindow")
 		})
 		return ok
 	})
@@ -334,13 +343,51 @@ func TestGUINativeSheetLifecycleAndNesting(t *testing.T) {
 		return ok
 	})
 
-	// Rapidly closing sheet1 then parent immediately during sheet end animation must not crash or strand attachedSheet.
+	// DeferredDestroy + native sheet hold keep sheet1 alive across Close() until both
+	// AppKit's sheet completion handler and explicit destroy holds release.
+	var heldBefore, heldDestroyedEarly, pendingBeforeEnd, heldAfterEnd bool
+	var holdsBefore, holdsWithHold, holdsMid, holdsAfter int32
+	var releaseExplicit func()
 	onMain(t, func() {
+		heldBefore = sheet1.sheetHeld
+		holdsBefore = sheet1.destroyHolds.Load()
+		releaseExplicit = sheet1.HoldDestroy()
+		holdsWithHold = sheet1.destroyHolds.Load()
 		sheet1.Close()
+		heldDestroyedEarly = sheet1.destroyed
+		pendingBeforeEnd = sheet1.destroyPending
+		holdsMid = sheet1.destroyHolds.Load()
+	})
+	if !heldBefore || holdsBefore != 1 || holdsWithHold != 2 || heldDestroyedEarly || !pendingBeforeEnd || holdsMid < 1 {
+		t.Fatalf("sheet1 hold state before/during Close = heldBefore:%v holdsBefore:%d holdsWithHold:%d destroyed:%v pending:%v holdsMid:%d",
+			heldBefore, holdsBefore, holdsWithHold, heldDestroyedEarly, pendingBeforeEnd, holdsMid)
+	}
+	onMain(t, releaseExplicit)
+	waitFor(t, "sheet1 destroyed after completion handler and explicit hold release", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			heldAfterEnd = sheet1.sheetHeld
+			holdsAfter = sheet1.destroyHolds.Load()
+			ok = sheet1.destroyed && !heldAfterEnd && holdsAfter == 0 &&
+				send(parent.nsWindow, "attachedSheet") == 0 && sendBool(parent.nsWindow, "isKeyWindow")
+		})
+		return ok
+	})
+
+	// Rapidly closing an active sheet then parent immediately during sheet end animation must not crash or strand attachedSheet.
+	rapidSheet := openWindow(t, platform.WindowOptions{
+		Title: "ambi rapid sheet", Width: 260, Height: 140,
+		Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+	}, &recorder{})
+	waitFor(t, "rapidSheet attached", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = send(parent.nsWindow, "attachedSheet") == rapidSheet.nsWindow })
+		return ok
+	})
+	onMain(t, func() {
+		rapidSheet.Close()
 		parent.Close()
 	})
-	waitFor(t, "rapid sheet1+parent close finishes cleanly", 3*time.Second, func() (ok bool) {
-		onMain(t, func() { ok = sheet1.destroyed && parent.destroyed })
+	waitFor(t, "rapid sheet+parent close finishes cleanly", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = rapidSheet.destroyed && parent.destroyed })
 		return ok
 	})
 }
@@ -356,6 +403,7 @@ func TestGUIOverlayTitleBarParentAndSheet(t *testing.T) {
 
 	var left, beforeAreaRight float32
 	var areaBefore, areaDuring, areaAfter platform.TitleBarArea
+	var placedGroupBefore, placedGroupDuring, placedGroupAfter nsRect
 	onMain(t, func() {
 		l, r := parent.NativeControlBounds()
 		if !l.Empty() {
@@ -366,6 +414,7 @@ func TestGUIOverlayTitleBarParentAndSheet(t *testing.T) {
 		areaBefore = parent.TitleBarArea()
 		left = areaBefore.LeftInset
 		beforeAreaRight = areaBefore.RightInset
+		placedGroupBefore = currentTitleBarButtons(parent)
 	})
 
 	sheet := openWindow(t, platform.WindowOptions{
@@ -377,8 +426,6 @@ func TestGUIOverlayTitleBarParentAndSheet(t *testing.T) {
 	var sheetAttached, sheetToolbarZero, parentCloseBlockedDuring, parentCloseRestoredAfter bool
 	var sheetArea platform.TitleBarArea
 	var sheetW, sheetH float32
-	var placedGroupBefore, placedGroupDuring, placedGroupAfter nsRect
-	onMain(t, func() { placedGroupBefore = currentTitleBarButtons(parent) })
 
 	waitFor(t, "overlay sheet shown", 3*time.Second, func() (ok bool) {
 		onMain(t, func() {
@@ -440,8 +487,17 @@ func TestGUIFullScreenParentWithSheetAndUtility(t *testing.T) {
 
 	sheet := openWindow(t, platform.WindowOptions{
 		Title: "ambi fs sheet", Width: 340, Height: 200,
-		Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+		Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow, Hidden: true,
 	}, &recorder{})
+	var preAttachSheetBeh uint64
+	onMain(t, func() {
+		preAttachSheetBeh = uint64(send(sheet.nsWindow, "collectionBehavior"))
+		sheet.Activate()
+	})
+	if preAttachSheetBeh&collectionFullScreenMask != collectionFullScreenAuxiliary {
+		t.Errorf("sheet pre-attach full-screen behavior = %#x, want exclusive %#x",
+			preAttachSheetBeh&collectionFullScreenMask, collectionFullScreenAuxiliary)
+	}
 	waitFor(t, "sheet on full-screen parent", 3*time.Second, func() (ok bool) {
 		onMain(t, func() {
 			ok = send(parent.nsWindow, "attachedSheet") == sheet.nsWindow && sendBool(sheet.nsWindow, "isKeyWindow")
@@ -471,8 +527,9 @@ func TestGUIFullScreenParentWithSheetAndUtility(t *testing.T) {
 		})
 		return ok
 	})
-	if utilBehavior&collectionFullScreenAuxiliary == 0 {
-		t.Errorf("utility over parent missing NSWindowCollectionBehaviorFullScreenAuxiliary: %#x", utilBehavior)
+	if utilBehavior&collectionFullScreenMask != collectionFullScreenAuxiliary {
+		t.Errorf("utility over parent full-screen behavior = %#x, want exclusive %#x",
+			utilBehavior&collectionFullScreenMask, collectionFullScreenAuxiliary)
 	}
 	onMain(t, util.Close)
 	if st := stateOf(t, parent); !st.fullScreen || st.transition {
@@ -600,7 +657,7 @@ func TestGUIWindowScopedFilePanels(t *testing.T) {
 		t.Fatal("canceling w2 file panel unexpectedly affected w1 file panel")
 	}
 
-	// Closing w1 cancels w1's attached file panel cleanly once without crash.
+	// Closing w1 cancels w1's attached file panel cleanly once without crash and empties all slots.
 	onMain(t, w1.Close)
 	select {
 	case r := <-open1Ch:
@@ -614,4 +671,340 @@ func TestGUIWindowScopedFilePanels(t *testing.T) {
 	if n := dupCallbacks.Load(); n != 1 {
 		t.Errorf("open1 completion called %d times, want 1", n)
 	}
+
+	var w1Slot, w2Slot objc.ID
+	var slotCount int
+	onMain(t, func() {
+		w1Slot = gui.activeFilePanel(w1.nsWindow)
+		w2Slot = gui.activeFilePanel(w2.nsWindow)
+		slotCount = len(gui.filePanels)
+	})
+	if w1Slot != 0 || w2Slot != 0 || slotCount != 0 {
+		t.Fatalf("expected all file panel slots cleared: w1=%d w2=%d count=%d", w1Slot, w2Slot, slotCount)
+	}
+
+	// Re-opening a file panel on the same parent w2 after cancellation succeeds without errFilePanelShown.
+	ctxReopen, cancelReopen := context.WithCancel(context.Background())
+	defer cancelReopen()
+	reopenCh := make(chan openRes, 1)
+	onMain(t, func() {
+		gui.OpenFiles(ctxReopen, platform.OpenOptions{Parent: w2, Title: "reopen w2"}, func(paths []string, err error) {
+			reopenCh <- openRes{paths, err, isMainThread()}
+		})
+	})
+	waitFor(t, "reopened file panel attached on w2", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			p := gui.activeFilePanel(w2.nsWindow)
+			ok = p != 0 && send(p, "sheetParent") == w2.nsWindow
+		})
+		return ok
+	})
+	cancelReopen()
+	select {
+	case r := <-reopenCh:
+		if r.paths != nil || r.err != platform.ErrCanceled || !r.main {
+			t.Fatalf("reopen cancel result = %+v, want ErrCanceled on main", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reopened w2 file panel did not report cancellation")
+	}
+	onMain(t, func() { slotCount = len(gui.filePanels) })
+	if slotCount != 0 {
+		t.Fatalf("expected 0 active file panels after reopen cancel, got %d", slotCount)
+	}
+}
+
+type orderRecorder struct {
+	recorder
+	mu    *sync.Mutex
+	name  string
+	order *[]string
+}
+
+func (r *orderRecorder) Closed() {
+	r.recorder.Closed()
+	r.mu.Lock()
+	*r.order = append(*r.order, r.name)
+	r.mu.Unlock()
+}
+
+func TestGUIFilePanelCloseCallbackOrder(t *testing.T) {
+	requireVisibleGUI(t)
+
+	var orderMu sync.Mutex
+	var closedOrder []string
+	openOrderWin := func(opts platform.WindowOptions, name string) *window {
+		t.Helper()
+		var w *window
+		onMain(t, func() {
+			pw, err := gui.NewWindow(opts, &orderRecorder{mu: &orderMu, name: name, order: &closedOrder})
+			if err != nil {
+				panic(err)
+			}
+			w = pw.(*window)
+		})
+		t.Cleanup(func() { onMain(t, w.Close) })
+		return w
+	}
+
+	parent := openOrderWin(platform.WindowOptions{Title: "ambi fp order parent", Width: 420, Height: 300}, "A")
+	child := openOrderWin(platform.WindowOptions{
+		Title: "ambi fp order child", Width: 300, Height: 200,
+		Parent: parent, Kind: platform.WindowKindDialog,
+	}, "B")
+	other := openWindow(t, platform.WindowOptions{Title: "ambi fp order other", Width: 300, Height: 200}, &recorder{})
+
+	panelDone := make(chan error, 1)
+	onMain(t, func() {
+		gui.OpenFiles(nil, platform.OpenOptions{Parent: child, Title: "B panel"}, func(_ []string, err error) {
+			if !isMainThread() {
+				panelDone <- context.DeadlineExceeded
+				return
+			}
+			// Reentrantly close parent inside B's cancel handler; B.Closed must still precede A.Closed.
+			parent.Close()
+			panelDone <- err
+		})
+	})
+	waitFor(t, "B file panel attached", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			p := gui.activeFilePanel(child.nsWindow)
+			ok = p != 0 && send(p, "sheetParent") == child.nsWindow
+		})
+		return ok
+	})
+
+	onMain(t, child.Close)
+	select {
+	case err := <-panelDone:
+		if err != platform.ErrCanceled {
+			t.Fatalf("panel cancel err = %v, want ErrCanceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("B file panel callback did not run after B.Close")
+	}
+	waitFor(t, "both B and A destroyed in child-before-parent order", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = child.destroyed && parent.destroyed })
+		return ok
+	})
+	orderMu.Lock()
+	gotOrder := slices.Clone(closedOrder)
+	orderMu.Unlock()
+	if !slices.Equal(gotOrder, []string{"B", "A"}) {
+		t.Fatalf("OnClosed order = %v, want [B A]", gotOrder)
+	}
+	var otherClosed bool
+	var slots int
+	onMain(t, func() {
+		otherClosed = other.closed
+		slots = len(gui.filePanels)
+	})
+	if otherClosed || slots != 0 {
+		t.Fatalf("unexpected side effect: otherClosed=%v slots=%d", otherClosed, slots)
+	}
+}
+
+func TestGUINativeSheetSiblingQueueing(t *testing.T) {
+	requireVisibleGUI(t)
+
+	parent := openWindow(t, platform.WindowOptions{Title: "ambi sibling parent", Width: 520, Height: 360}, &recorder{})
+	waitForKeyWindow(t, parent)
+
+	sheetB := openWindow(t, platform.WindowOptions{
+		Title: "ambi sibling sheet B", Width: 300, Height: 180,
+		Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+	}, &recorder{})
+	waitFor(t, "sheet B active", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = sheetB.attach == attachSheetActive &&
+				send(parent.nsWindow, "attachedSheet") == sheetB.nsWindow &&
+				sendBool(sheetB.nsWindow, "isKeyWindow")
+		})
+		return ok
+	})
+
+	sheetC := openWindow(t, platform.WindowOptions{
+		Title: "ambi sibling sheet C", Width: 280, Height: 160,
+		Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+	}, &recorder{})
+
+	var bRemainsAttached, bRemainsKey, cQueued bool
+	var cAttach windowAttachState
+	onMain(t, func() {
+		bRemainsAttached = send(parent.nsWindow, "attachedSheet") == sheetB.nsWindow
+		bRemainsKey = sendBool(sheetB.nsWindow, "isKeyWindow")
+		cAttach = sheetC.attach
+		cQueued = cAttach.isQueuedSheet() && !sendBool(sheetC.nsWindow, "isKeyWindow")
+	})
+	if !bRemainsAttached || !bRemainsKey || !cQueued {
+		t.Fatalf("sibling sheet stole presentation/focus while B active: bAttached=%v bKey=%v cAttach=%v cQueued=%v",
+			bRemainsAttached, bRemainsKey, cAttach, cQueued)
+	}
+
+	onMain(t, sheetB.Close)
+	waitFor(t, "queued sheet C promotes automatically after B closes", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = sheetB.destroyed && sheetC.attach == attachSheetActive &&
+				send(parent.nsWindow, "attachedSheet") == sheetC.nsWindow &&
+				sendBool(sheetC.nsWindow, "isKeyWindow")
+		})
+		return ok
+	})
+
+	onMain(t, sheetC.Close)
+	waitFor(t, "parent regains key window after C closes", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = sheetC.destroyed && send(parent.nsWindow, "attachedSheet") == 0 && sendBool(parent.nsWindow, "isKeyWindow")
+		})
+		return ok
+	})
+}
+
+func TestGUIFullScreenTransitionSheetAndModalRetry(t *testing.T) {
+	requireVisibleGUI(t)
+
+	parent := openWindow(t, platform.WindowOptions{
+		Title: "ambi fs transition parent", Width: 560, Height: 380, Resizable: true,
+	}, &recorder{})
+	waitForKeyWindow(t, parent)
+
+	// Start entering full screen and immediately create a visible Sheet during the transition.
+	var sheet *window
+	var detachedDuringTransition bool
+	onMain(t, func() {
+		send(parent.nsWindow, "toggleFullScreen:", objc.ID(0))
+	})
+	sheet = openWindow(t, platform.WindowOptions{
+		Title: "ambi transition sheet", Width: 300, Height: 180,
+		Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+	}, &recorder{})
+	onMain(t, func() {
+		detachedDuringTransition = sheet.attach == attachNone && send(parent.nsWindow, "attachedSheet") == 0
+	})
+	if !detachedDuringTransition {
+		t.Fatal("sheet must not beginSheet during full-screen enter transition")
+	}
+
+	waitState(t, parent, "entered full screen", fullScreenTimeout, func(s windowState) bool { return s.fullScreen && !s.transition })
+	t.Cleanup(func() { leaveFullScreen(t, parent) })
+	waitFor(t, "sheet attaches once full-screen enter completes", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = sheet.attach == attachSheetActive && send(parent.nsWindow, "attachedSheet") == sheet.nsWindow
+		})
+		return ok
+	})
+	onMain(t, sheet.Close)
+	waitFor(t, "sheet closed before starting full-screen exit", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = sheet.destroyed && send(parent.nsWindow, "attachedSheet") == 0 })
+		return ok
+	})
+
+	// While exiting full screen with queued pendingEnterFullScreen later rejected by modalBlocked,
+	// a non-modal child and a deferred exit-transition Sheet both attach once parent settles to idle.
+	childDlg := openWindow(t, platform.WindowOptions{
+		Title: "ambi transition child", Width: 220, Height: 140,
+		Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityNone,
+	}, &recorder{})
+	waitFor(t, "childDlg attached in full screen", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = slices.Contains(childNSWindowsOf(parent), childDlg.nsWindow) })
+		return ok
+	})
+
+	onMain(t, func() {
+		send(parent.nsWindow, "toggleFullScreen:", objc.ID(0))
+		parent.pendingAction = pendingEnterFullScreen
+		parent.SetModalBlocked(true)
+	})
+	sheet2 := openWindow(t, platform.WindowOptions{
+		Title: "ambi exit transition sheet", Width: 280, Height: 160,
+		Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+	}, &recorder{})
+	waitState(t, parent, "exited full screen with blocked re-enter", fullScreenTimeout, func(s windowState) bool {
+		return !s.fullScreen && !s.transition
+	})
+	waitFor(t, "childDlg and sheet2 attach cleanly after pendingEnterFullScreen rejected by modalBlocked", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = childDlg.attach == attachChildWindow && slices.Contains(childNSWindowsOf(parent), childDlg.nsWindow) &&
+				sheet2.attach == attachSheetActive && send(parent.nsWindow, "attachedSheet") == sheet2.nsWindow
+		})
+		return ok
+	})
+	onMain(t, func() {
+		parent.SetModalBlocked(false)
+		sheet2.Close()
+		childDlg.Close()
+	})
+	waitFor(t, "transition test windows closed", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = sheet2.destroyed && childDlg.destroyed })
+		return ok
+	})
+}
+
+func TestGUIUtilityDeactivatesAndRestoresOnAppSwitch(t *testing.T) {
+	requireVisibleGUI(t)
+	if os.Getenv("AMBI_UTILITY_STEAL_HELPER") == "1" {
+		w := openWindow(t, platform.WindowOptions{Title: "ambi steal focus", Width: 200, Height: 120}, &recorder{})
+		waitForKeyWindow(t, w)
+		time.Sleep(1500 * time.Millisecond)
+		return
+	}
+
+	mainWin := openWindow(t, platform.WindowOptions{Title: "ambi main for util", Width: 420, Height: 300}, &recorder{})
+	utilWin := openWindow(t, platform.WindowOptions{
+		Title: "ambi util deactivate", Width: 240, Height: 160,
+		Kind: platform.WindowKindUtility,
+	}, &recorder{})
+	waitFor(t, "app active and utility visible", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = sendBool(gui.nsApp, "isActive") && sendBool(mainWin.nsWindow, "isVisible") && sendBool(utilWin.nsWindow, "isVisible")
+		})
+		return ok
+	})
+	t.Cleanup(func() { onMain(t, func() { activateApp(gui.nsApp) }) })
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestGUIUtilityDeactivatesAndRestoresOnAppSwitch$")
+	cmd.Env = append(os.Environ(), "AMBI_GUI_TESTS=1", "AMBI_ACCESSKIT=0", "AMBI_UTILITY_STEAL_HELPER=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start focus-steal helper: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil && cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+
+	windowOnScreen := func(nsWin objc.ID) bool {
+		if uint64(send(nsWin, "occlusionState"))&occlusionVisible == 0 {
+			return false
+		}
+		winNums := send(class("NSWindow"), "windowNumbersWithOptions:", uint64(0))
+		num := send(class("NSNumber"), "numberWithInteger:", int64(send(nsWin, "windowNumber")))
+		return winNums != 0 && sendBool(winNums, "containsObject:", num)
+	}
+
+	// Cooperatively yield activation to the helper GUI process once registered by LaunchServices.
+	waitFor(t, "utility hides off screen on app deactivate while main window remains visible", 4*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			if cmd.Process != nil {
+				if ra := send(class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:", int32(cmd.Process.Pid)); ra != 0 {
+					send(gui.nsApp, "yieldActivationToApplication:", ra)
+					sendBool(ra, "activateWithOptions:", uint64(0))
+				}
+			}
+			ok = !sendBool(gui.nsApp, "isActive") && !windowOnScreen(utilWin.nsWindow) && windowOnScreen(mainWin.nsWindow)
+		})
+		return ok
+	})
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("focus-steal helper failed: %v", err)
+	}
+
+	onMain(t, func() { activateApp(gui.nsApp) })
+	waitFor(t, "utility restores automatically on screen after app reactivate", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = sendBool(gui.nsApp, "isActive") && windowOnScreen(utilWin.nsWindow) && windowOnScreen(mainWin.nsWindow)
+		})
+		return ok
+	})
 }

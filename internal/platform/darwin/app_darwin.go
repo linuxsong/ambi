@@ -590,7 +590,7 @@ func (a *app) MotionMode(forceReduction bool) platform.MotionMode {
 
 type filePanelSlot struct {
 	panel  objc.ID
-	cancel func()
+	cancel func(deferCallback bool)
 }
 
 func (a *app) activeFilePanel(parentID objc.ID) objc.ID {
@@ -619,7 +619,7 @@ func (a *app) cancelFilePanelForWindow(w *window) {
 		return
 	}
 	if slot := a.filePanels[w.nsWindow]; slot != nil && slot.cancel != nil {
-		slot.cancel()
+		slot.cancel(true)
 	}
 }
 
@@ -629,7 +629,7 @@ func (a *app) cancelAllFilePanels() {
 	}
 	for _, slot := range maps.Clone(a.filePanels) {
 		if slot != nil && slot.cancel != nil {
-			slot.cancel()
+			slot.cancel(false)
 		}
 	}
 }
@@ -679,8 +679,16 @@ func (a *app) beginNativeFilePanel(
 		a.filePanels[parentID] = slot
 
 		var state atomic.Int32 // 0=open, 1=done, 2=canceled
+		var cancelOnce sync.Once
+		deliverCancel := func() {
+			cancelOnce.Do(func() {
+				if onCancel != nil {
+					onCancel()
+				}
+			})
+		}
 		var stopAfter func() bool
-		cancelNow := func() {
+		cancelNow := func(deferCallback bool) {
 			if state.CompareAndSwap(0, 2) {
 				if stopAfter != nil {
 					stopAfter()
@@ -692,15 +700,18 @@ func (a *app) beginNativeFilePanel(
 						send(parentID, "endSheet:", panel)
 					}
 				}
-				if onCancel != nil {
-					onCancel()
+				// Defer business callbacks when closing a window so OnClosed runs before any reentrant handler.
+				if deferCallback && a.running && !a.shuttingDown {
+					a.Post(deliverCancel)
+				} else {
+					deliverCancel()
 				}
 			}
 		}
 		slot.cancel = cancelNow
 		if ctx != nil && ctx.Done() != nil {
 			stopAfter = context.AfterFunc(ctx, func() {
-				a.Post(cancelNow)
+				a.Post(func() { cancelNow(false) })
 			})
 		}
 
@@ -715,11 +726,23 @@ func (a *app) beginNativeFilePanel(
 			if a.filePanels != nil && a.filePanels[parentID] == slot {
 				delete(a.filePanels, parentID)
 			}
-			wasCanceled := !state.CompareAndSwap(0, 1) && state.Load() == 2
 			// AppKit may still use the panel after the handler returns;
 			// drop our reference when the current pool drains.
 			send(panel, "autorelease")
-			if wasCanceled {
+			if parentID != 0 && a.running && !a.shuttingDown {
+				a.Post(func() {
+					for _, w := range a.windows {
+						if w != nil && w.nsWindow == parentID && !w.closed && !w.destroyed && !w.hidden && !w.isFullScreenTransition() {
+							w.reconcileChildAttachments()
+							break
+						}
+					}
+				})
+			}
+			if runCancel, runOK := resolveFilePanelCompletionState(ctx, &state); runCancel {
+				deliverCancel()
+				return
+			} else if !runOK {
 				return
 			}
 			if onOK != nil {
@@ -734,6 +757,16 @@ func (a *app) beginNativeFilePanel(
 		}
 		block.Release()
 	})
+}
+
+func resolveFilePanelCompletionState(ctx context.Context, state *atomic.Int32) (runCancel, runOK bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return state.CompareAndSwap(0, 2), false
+	}
+	if state.CompareAndSwap(0, 1) {
+		return false, true
+	}
+	return false, false
 }
 
 // OpenFiles shows a non-blocking NSOpenPanel; done runs on the UI thread.

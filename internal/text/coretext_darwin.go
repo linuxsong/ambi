@@ -71,6 +71,7 @@ var (
 	cfNumberGetValue                         func(n uintptr, typ int, value unsafe.Pointer) bool
 	cfDictionaryCreate                       func(alloc uintptr, keys, values *uintptr, n int, keyCB, valueCB uintptr) uintptr
 	cfDictionaryGetValue                     func(d, key uintptr) uintptr
+	cfSetCreate                              func(alloc uintptr, values *uintptr, n int, callBacks uintptr) uintptr
 	cfURLCreateFromFileSystemRepresentation  func(alloc uintptr, path *byte, n int, dir bool) uintptr
 	cfURLGetFileSystemRepresentation         func(url uintptr, resolve bool, buf *byte, n int) bool
 	cfStringCreateWithCharacters             func(alloc uintptr, chars *uint16, n int) uintptr
@@ -83,6 +84,7 @@ var (
 	cfStringGetTypeID                        func() uintptr
 	cfPreferencesCurrentApplication          uintptr // kCFPreferencesCurrentApplication
 	cfDictKeyCallBacks, cfDictValueCallBacks uintptr // addresses of the kCFType callback structs
+	cfSetCallBacks                           uintptr // address of kCFTypeSetCallBacks
 
 	ctFontManagerCreateFontDescriptorsFromURL     func(url uintptr) uintptr
 	ctFontManagerCreateFontDescriptorsFromData    func(data uintptr) uintptr
@@ -115,6 +117,7 @@ var (
 	// CFString constants.
 	ctFontVariationAttribute, ctFontURLAttribute, ctFontNameAttribute uintptr
 	ctFontFamilyNameAttribute                                         uintptr
+	ctFamilyNameMandatorySet                                          uintptr // immutable CFSet{kCTFontFamilyNameAttribute}
 	ctFontTraitsAttribute, ctFontWeightTrait                          uintptr
 	ctAxisIdentifierKey, ctAxisDefaultValueKey                        uintptr
 	ctAxisMinimumValueKey, ctAxisMaximumValueKey                      uintptr
@@ -193,6 +196,7 @@ func loadCoreText() error {
 	purego.RegisterLibFunc(&cfNumberGetValue, cf, "CFNumberGetValue")
 	purego.RegisterLibFunc(&cfDictionaryCreate, cf, "CFDictionaryCreate")
 	purego.RegisterLibFunc(&cfDictionaryGetValue, cf, "CFDictionaryGetValue")
+	purego.RegisterLibFunc(&cfSetCreate, cf, "CFSetCreate")
 	purego.RegisterLibFunc(&cfURLCreateFromFileSystemRepresentation, cf, "CFURLCreateFromFileSystemRepresentation")
 	purego.RegisterLibFunc(&cfURLGetFileSystemRepresentation, cf, "CFURLGetFileSystemRepresentation")
 	purego.RegisterLibFunc(&cfStringCreateWithCharacters, cf, "CFStringCreateWithCharacters")
@@ -207,6 +211,9 @@ func loadCoreText() error {
 		return err
 	}
 	if cfDictValueCallBacks, err = purego.Dlsym(cf, "kCFTypeDictionaryValueCallBacks"); err != nil {
+		return err
+	}
+	if cfSetCallBacks, err = purego.Dlsym(cf, "kCFTypeSetCallBacks"); err != nil {
 		return err
 	}
 
@@ -264,6 +271,9 @@ func loadCoreText() error {
 		if *c.dst == 0 {
 			return errors.New("text: " + c.name + " is nil")
 		}
+	}
+	if ctFamilyNameMandatorySet = cfSetCreate(0, &ctFontFamilyNameAttribute, 1, cfSetCallBacks); ctFamilyNameMandatorySet == 0 {
+		return errors.New("text: CFSetCreate failed for kCTFontFamilyNameAttribute")
 	}
 
 	purego.RegisterLibFunc(&cgBitmapContextCreate, cg, "CGBitmapContextCreate")

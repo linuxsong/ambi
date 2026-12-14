@@ -1685,14 +1685,37 @@ func TestSystemFamilyIndexAndBoundedFallback(t *testing.T) {
 		if !strings.EqualFold(fam, "Helvetica") {
 			t.Errorf("macOS lookup(\"Helvetica\") picked %q", fam)
 		}
-		// Ensure unknown family query returns fast miss.
-		t0 := time.Now()
-		cands, avail := lookupSystemFamily("NonExistentAmbiFontXYZ_99999")
-		if !avail || len(cands) != 0 {
-			t.Errorf("macOS unknown family query: avail=%v len=%d", avail, len(cands))
+		// Ensure unknown family queries stay on CoreText (no directory fallback scan)
+		// and return fast misses. Take the best of three distinct uncached names so a
+		// single cross-process fontd XPC scheduling hiccup on busy CI runners does not
+		// cause a false failure, while any regression to full-library enumeration still
+		// fails every sample.
+		fsReal.Layout("missing", Style{Size: 16, Family: "NonExistentAmbiFontXYZ_99999"}, LayoutOptions{})
+		fsReal.mu.Lock()
+		fallbackTriggered := fsReal.sysFallbackDone
+		negCached, hasNeg := fsReal.sysFamilies["nonexistentambifontxyz_99999"]
+		fsReal.mu.Unlock()
+		if fallbackTriggered {
+			t.Error("macOS unknown family query unexpectedly triggered fallback directory scan")
 		}
-		if dt := time.Since(t0); dt > 50*time.Millisecond {
-			t.Errorf("macOS unknown family query too slow: %v", dt)
+		if !hasNeg || len(negCached.faces) != 0 {
+			t.Errorf("macOS unknown family negative cache missing or non-empty: ok=%v faces=%d", hasNeg, len(negCached.faces))
+		}
+		var bestMiss time.Duration
+		for i := range 3 {
+			name := fmt.Sprintf("NonExistentAmbiFontXYZ_99999_%d", i)
+			t0 := time.Now()
+			cands, avail := lookupSystemFamily(name)
+			dt := time.Since(t0)
+			if !avail || len(cands) != 0 {
+				t.Errorf("macOS unknown family query %q: avail=%v len=%d", name, avail, len(cands))
+			}
+			if i == 0 || dt < bestMiss {
+				bestMiss = dt
+			}
+		}
+		if bestMiss > 50*time.Millisecond {
+			t.Errorf("macOS unknown family query too slow (best of 3): %v", bestMiss)
 		}
 	case "linux":
 		if _, avail := lookupSystemFamily(""); avail {

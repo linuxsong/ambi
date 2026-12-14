@@ -34,7 +34,7 @@ func lookupSystemFamily(family string) ([]sysFontCandidate, bool) {
 	}
 	defer cfRelease(desc)
 
-	matches := ctFontDescriptorCreateMatchingFontDescriptors(desc, 0)
+	matches := ctFontDescriptorCreateMatchingFontDescriptors(desc, ctFamilyNameMandatorySet)
 	if matches == 0 {
 		return nil, true
 	}

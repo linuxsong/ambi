@@ -6,9 +6,9 @@
 [![CI](https://github.com/linuxsong/ambi/actions/workflows/ci.yml/badge.svg)](https://github.com/linuxsong/ambi/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Go 的 GPU 加速 UI 框架。为人类而建，生而面向 AI Agent。**
+**一款面向 Go 的 GPU 加速 UI 框架。开发者友好，原生支持 AI Agent。**
 
-支持跨平台原生无障碍与内置 Agent 协议：GPUI 风格的保留式视图与链式样式 API，Taffy flexbox 与 CSS Grid 布局（纯 Go 移植），桌面端基于 `purego` 接入 `wgpu-native` 渲染（无需 cgo），原生窗口 / 输入法 / 无障碍；人类、AI Agent 与无头测试共用同一套语义树与动作模型。
+构建跨平台应用，支持系统原生无障碍与内置 Agent 协议：GPUI 风格的保留式视图与链式样式 API，Taffy flexbox 与 CSS Grid 布局（纯 Go 移植），桌面端基于 `purego` 接入 `wgpu-native` 渲染（无需 cgo），原生窗口 / 输入法 / 无障碍；人类、AI Agent 与无头测试共用同一套语义树与动作模型。
 
 > **状态：** v0 alpha（`v0.1.0-alpha.1`）。alpha 版本之间 API、最低 Go 版本与锁定的原生库基线均可变更，暂不做 `v1.0` 稳定承诺，已发布 tag 不可移动。日常追主干开发可使用 `go get github.com/linuxsong/ambi@main`。完整兼容规则与迁移说明见 [CHANGELOG.md](CHANGELOG.md)。
 

@@ -6,7 +6,7 @@
 [![CI](https://github.com/linuxsong/ambi/actions/workflows/ci.yml/badge.svg)](https://github.com/linuxsong/ambi/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**A GPU-accelerated UI framework for Go. Built for humans. Agent-native by design.**
+**A GPU-accelerated UI framework for Go. Developer-friendly. Agent-native by design.**
 
 Cross-platform apps with native accessibility and a built-in agent protocol: GPUI-style retained views and fluent styling API, pure-Go Taffy flexbox and CSS Grid layout, `wgpu-native` rendering via `purego` (no cgo on desktop), and native windows, IME, and accessibility. Humans, AI agents, and headless tests share the same semantic tree and action model.
 

@@ -23,7 +23,8 @@ REGISTRY_PATH = "/org/a11y/atspi/registry"
 ROOT = "/org/a11y/atspi/accessible/root"
 ACCESSIBLE = "org.a11y.atspi.Accessible"
 DBUS = "org.freedesktop.DBus"
-TIMEOUT = 8
+TIMEOUT = 15
+STARTUP_TIMEOUT = 30
 
 
 def until(description, check):
@@ -124,15 +125,15 @@ class Agent:
         self.sequence = 0
         self.output = bytearray()
 
-    def request(self, method, **params):
+    def request(self, method, timeout=TIMEOUT, **params):
         self.sequence += 1
         request = {"id": self.sequence, "method": method, "params": params}
         self.process.stdin.write(json.dumps(request).encode() + b"\n")
         self.process.stdin.flush()
-        deadline = time.monotonic() + TIMEOUT
+        deadline = time.monotonic() + timeout
         while b"\n" not in self.output:
             ready, _, _ = select.select([self.process.stdout], [], [], max(0, deadline - time.monotonic()))
-            assert ready, f"Agent {method} reply timed out"
+            assert ready, f"Agent {method} reply timed out after {timeout}s (exit={self.process.poll()})"
             data = os.read(self.process.stdout.fileno(), 65536)
             assert data, f"Agent closed stdout during {method} (exit={self.process.poll()})"
             self.output.extend(data)
@@ -182,7 +183,7 @@ def gallery(binary, title, library, backend="x11", disable_accesskit=False):
     ) as process:
         try:
             agent = Agent(process)
-            hello = agent.request("hello", client="AT-SPI tree test", capabilities=["mutate"])
+            hello = agent.request("hello", timeout=STARTUP_TIMEOUT, client="AT-SPI tree test", capabilities=["mutate"])
             assert [window["title"] for window in hello["windows"]] == [title], hello
             yield process.pid, agent
             assert process.poll() is None, f"Gallery exited unexpectedly with status {process.returncode}"

@@ -881,9 +881,23 @@ func TestBeta1Pkg3_R19_02_R30_03_ThreadedGlobalRecoveryFailureSurvivesFirstWindo
 
 	t.Run("stale_duplicate_epoch_and_inSyncWait_deferral_for_app_receipts", func(t *testing.T) {
 		plat := newScriptedPlatform()
+		var (
+			blockRecovery     atomic.Bool
+			releaseRecovery   = make(chan struct{})
+			releaseRecoveryDo sync.Once
+			unblockRecovery   = func() { releaseRecoveryDo.Do(func() { close(releaseRecovery) }) }
+		)
+		defer unblockRecovery()
 		var backend *scriptedGPUBackend
 		backend = &scriptedGPUBackend{
 			newSurfaceFn: func(target platform.SurfaceTarget, _ gpuOpenOptions, _ int) (gpuSurface, error) {
+				if blockRecovery.Load() {
+					// Hold cmdRecoverGPU on the render thread until the test asserts
+					// app.gpuRecoveries == 1, preventing a fast recovery completion
+					// receipt from racing back into the same drainReceiptsMode loop
+					// and resetting app.gpuRecoveries to 0 before the assertion runs.
+					<-releaseRecovery
+				}
 				return &scriptedSurface{}, nil
 			},
 		}
@@ -893,6 +907,7 @@ func TestBeta1Pkg3_R19_02_R30_03_ThreadedGlobalRecoveryFailureSurvivesFirstWindo
 			v := newView(func(*Cx) Element { return Div() })
 			w := app.OpenWindow(WindowOptions{Title: "EpochFilter", Width: 200, Height: 120}, v)
 			app.Post(func() {
+				defer unblockRecovery()
 				te := app.executor.(*threadedRenderExecutor)
 				app.deviceEpoch = 5
 				te.mu.Lock()
@@ -928,11 +943,13 @@ func TestBeta1Pkg3_R19_02_R30_03_ThreadedGlobalRecoveryFailureSurvivesFirstWindo
 				}
 
 				// Top-level drain executes first receipt (advancing epoch 5 -> 6) and drops duplicate epoch 5.
+				blockRecovery.Store(true)
 				te.drainReceiptsMode(false)
 				if app.deviceEpoch != 6 || onErrCalls != 1 || app.gpuRecoveries != 1 {
 					t.Fatalf("duplicate epoch handling: epoch=%d onErr=%d recoveries=%d, want 6/1/1",
 						app.deviceEpoch, onErrCalls, app.gpuRecoveries)
 				}
+				unblockRecovery()
 				app.Post(func() { app.Quit() })
 			})
 		})

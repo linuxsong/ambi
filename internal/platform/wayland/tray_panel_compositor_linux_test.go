@@ -295,7 +295,7 @@ func TestWaylandTrayPanel(t *testing.T) {
 			return lost
 		})
 		awaitClient(t, app, "unmapSync completed after HidePanel", func() bool {
-			return panel.hidden && !panel.hasBuffer && panel.unmapSync == 0 && panel.xdg == 0 && panel.top == 0
+			return panel.hidden && !panel.hasBuffer && !panel.unmapPending() && panel.xdg == 0 && panel.top == 0
 		})
 		ch := make(chan time.Duration, 1)
 		protocolCall(t, app, func() bool {
@@ -312,8 +312,8 @@ func TestWaylandTrayPanel(t *testing.T) {
 			})
 		case <-time.After(5 * time.Second):
 			state := protocolCall(t, app, func() string {
-				return fmt.Sprintf("hidden=%v initialSent=%v unmapSync=%v hasBuffer=%v configured=%v suspended=%v stalled=%v pending=%v repaint=%v callback=%v cbDue=%v frames=%d",
-					panel.hidden, panel.initialSent, panel.unmapSync, panel.hasBuffer,
+				return fmt.Sprintf("hidden=%v initialSent=%v unmapSync=%v unmapFeedback=%v hasBuffer=%v configured=%v suspended=%v stalled=%v pending=%v repaint=%v callback=%v cbDue=%v frames=%d",
+					panel.hidden, panel.initialSent, panel.unmapSync, panel.unmapFeedback, panel.hasBuffer,
 					panel.pacing.configured, panel.pacing.suspended, panel.pacing.stalled,
 					panel.pacing.pending, panel.pacing.repaint, panel.callback, panel.pacing.callbackDue, panelRec.frames)
 			})
@@ -331,7 +331,7 @@ func TestWaylandTrayPanel(t *testing.T) {
 		return panelRec.frames
 	})
 	awaitClient(t, app, "unmapSync after HidePanel", func() bool {
-		return panel.hidden && panel.unmapSync == 0
+		return panel.hidden && !panel.unmapPending()
 	})
 	time.Sleep(200 * time.Millisecond)
 	if delta := protocolCall(t, app, func() int { return panelRec.frames - framesBeforeHidden }); delta != 0 {
@@ -399,7 +399,7 @@ func TestWaylandTrayPanel(t *testing.T) {
 		t.Fatalf("token during MenuSelected = %q, want %q", menuClickToken, "menu-keep-tok")
 	}
 	awaitClient(t, app, "unmapSync before focus/toggle test", func() bool {
-		return panel.unmapSync == 0
+		return !panel.unmapPending()
 	})
 
 	// 6. Seat external leave anti-race suppression vs mainWin switch, plus 6x toggle alternation.
@@ -445,7 +445,7 @@ func TestWaylandTrayPanel(t *testing.T) {
 	})
 	// Clear any unmapSync from the above before firing suppressed Activate.
 	awaitClient(t, app, "unmapSync ready after blur hide", func() bool {
-		return panel.hidden && panel.unmapSync == 0
+		return panel.hidden && !panel.unmapPending()
 	})
 	if err := w.Conn().Object(itemName, "/StatusNotifierItem").Call("org.kde.StatusNotifierItem.Activate", 0, int32(300), int32(20)).Err; err != nil {
 		t.Fatalf("suppressed Activate: %v", err)

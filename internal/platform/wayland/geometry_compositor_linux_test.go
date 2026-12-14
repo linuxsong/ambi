@@ -131,7 +131,7 @@ func TestWaylandCompositorGeometry(t *testing.T) {
 			t.Fatalf("Weston Hide from Maximized State() = %v, want Maximized", st)
 		}
 		// Wait briefly for unmap round-trip before Activate.
-		awaitClient(t, p, "Weston unmapSync", func() bool { return w.unmapSync == 0 })
+		awaitClient(t, p, "Weston unmapSync", func() bool { return !w.unmapPending() })
 		protocolCall(t, p, func() bool {
 			w.Activate()
 			return true
@@ -187,7 +187,7 @@ func TestWaylandCompositorGeometry(t *testing.T) {
 		}
 		return true
 	})
-	awaitClient(t, p, "unmapSync finished after FullScreen Hide", func() bool { return w.unmapSync == 0 })
+	awaitClient(t, p, "unmapSync finished after FullScreen Hide", func() bool { return !w.unmapPending() })
 	protocolCall(t, p, func() bool {
 		w.Activate()
 		return true

@@ -960,3 +960,111 @@ func TestWaylandShutdownSkipsWindowTeardownProtocolCalls(t *testing.T) {
 		}
 	})
 }
+
+func TestWaylandUnmapFeedbackDelaysRemapUntilNullAttachApplied(t *testing.T) {
+	mc := newMockWaylandClient()
+	p, w, _ := newTestWaylandWindow(mc)
+	p.shell = 12
+	w.initialSent = true
+	w.hasBuffer = true
+	w.top = 33
+	mc.mu.Lock()
+	mc.calls = nil
+	mc.mu.Unlock()
+
+	emitDefault := func(proxy uintptr, op uint32, args ...uintptr) {
+		mc.mu.Lock()
+		id := mc.listenerIDs[proxy]
+		mc.mu.Unlock()
+		if id == 0 {
+			t.Fatalf("no listener registered on proxy %d", proxy)
+		}
+		fn, ok := listeners.Load(id)
+		if !ok {
+			t.Fatalf("listener %d missing for proxy %d", id, proxy)
+		}
+		fn.(listener)(op, args)
+	}
+
+	w.Hide()
+	if w.hasBuffer || w.xdg != 0 || w.top != 0 {
+		t.Fatalf("Hide did not unmap/destroy role: hasBuffer=%v xdg=%d top=%d", w.hasBuffer, w.xdg, w.top)
+	}
+	if w.unmapSync == 0 || w.unmapFeedback == 0 || !w.unmapPending() {
+		t.Fatalf("Hide must arm both unmapSync and unmapFeedback: sync=%d fb=%d", w.unmapSync, w.unmapFeedback)
+	}
+
+	// Verify wire order: attach(nil) -> wp_presentation.feedback(surface) -> commit ->
+	// destroy role -> bare superseding commit -> wl_display.sync.
+	mc.mu.Lock()
+	calls := slices.Clone(mc.calls)
+	mc.mu.Unlock()
+	idxAttach, idxFB, idxCommit1, idxXdgDestroy, idxCommit2, idxSync := -1, -1, -1, -1, -1, -1
+	for i, c := range calls {
+		switch {
+		case c.proxy == w.surface && c.op == 1 && len(c.args) == 3 && c.args[0] == 0:
+			idxAttach = i
+		case c.proxy == p.presentation && c.op == 1 && c.ret == w.unmapFeedback && len(c.args) == 2 && c.args[0] == w.surface:
+			idxFB = i
+		case c.proxy == w.surface && c.op == 6:
+			if idxCommit1 == -1 {
+				idxCommit1 = i
+			} else if idxCommit2 == -1 {
+				idxCommit2 = i
+			}
+		case c.proxy == 31 && c.iface == "destroy":
+			idxXdgDestroy = i
+		case c.proxy == p.display && c.op == 0 && c.ret == w.unmapSync:
+			idxSync = i
+		}
+	}
+	if !(0 <= idxAttach && idxAttach < idxFB && idxFB < idxCommit1 && idxCommit1 < idxXdgDestroy && idxXdgDestroy < idxCommit2 && idxCommit2 < idxSync) {
+		t.Fatalf("unexpected unmap wire order: attach=%d fb=%d commit1=%d xdgDestroy=%d commit2=%d sync=%d calls=%+v",
+			idxAttach, idxFB, idxCommit1, idxXdgDestroy, idxCommit2, idxSync, calls)
+	}
+
+	// Completing wl_display.sync while a queued wp_fifo_v1 wait_barrier still holds
+	// the NULL attach must NOT allow Activate to emit xdg_wm_base.get_xdg_surface yet.
+	syncProxy := w.unmapSync
+	fbProxy := w.unmapFeedback
+	emitDefault(syncProxy, 0)
+	if w.unmapSync != 0 || !w.unmapPending() {
+		t.Fatalf("after sync done: unmapSync=%d unmapFeedback=%d", w.unmapSync, w.unmapFeedback)
+	}
+	w.Activate()
+	if w.hidden || w.xdg != 0 || w.initialSent {
+		t.Fatalf("Activate recreated xdg_surface before NULL attach applied: hidden=%v xdg=%d initialSent=%v",
+			w.hidden, w.xdg, w.initialSent)
+	}
+
+	// sync_output (op 0) is non-terminal and must not trigger remap.
+	emitDefault(fbProxy, 0, 99)
+	if w.xdg != 0 || w.unmapFeedback != fbProxy {
+		t.Fatalf("sync_output prematurely finished unmapFeedback: xdg=%d fb=%d", w.xdg, w.unmapFeedback)
+	}
+
+	// discarded (op 2) proves the NULL attach was applied and superseded; remap now runs.
+	emitDefault(fbProxy, 2)
+	if w.unmapFeedback != 0 || w.unmapPending() || w.xdg == 0 || w.top == 0 || !w.initialSent {
+		t.Fatalf("discarded did not complete remap: fb=%d xdg=%d top=%d initialSent=%v",
+			w.unmapFeedback, w.xdg, w.top, w.initialSent)
+	}
+
+	// Closing while unmapFeedback is still pending must destroy the feedback proxy cleanly.
+	w.hasBuffer = true
+	w.Hide()
+	pendingFB := w.unmapFeedback
+	if pendingFB == 0 {
+		t.Fatal("second Hide did not arm unmapFeedback")
+	}
+	w.Close()
+	if w.unmapFeedback != 0 {
+		t.Fatalf("Close left unmapFeedback=%d", w.unmapFeedback)
+	}
+	mc.mu.Lock()
+	destroyed := mc.destroyed[pendingFB]
+	mc.mu.Unlock()
+	if destroyed == 0 {
+		t.Fatalf("Close did not destroy pending unmapFeedback proxy %d", pendingFB)
+	}
+}

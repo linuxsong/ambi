@@ -113,7 +113,7 @@ type window struct {
 
 	surface, surfaceWrapper, xdg, top, decoration, viewport, fractional uintptr
 	initialSent, hasBuffer, contentLost                                 bool
-	unmapSync                                                           uintptr
+	unmapSync, unmapFeedback                                            uintptr
 	closed, hidden                                                      bool
 	destroyPending, destroyed                                           bool
 	destroyHolds                                                        atomic.Int32
@@ -472,8 +472,18 @@ func (w *window) reconcile() {
 	}
 }
 
+func (w *window) unmapPending() bool {
+	return w.unmapSync != 0 || w.unmapFeedback != 0
+}
+
+func (w *window) maybeFinishUnmap() {
+	if !w.unmapPending() && !w.hidden && !w.closed && !w.initialSent {
+		w.initialCommit()
+	}
+}
+
 func (w *window) ignoringRoleEvents() bool {
-	return w.unmapSync != 0 || (w.hidden && w.initialSent && !w.unmapDeferred)
+	return w.unmapPending() || (w.hidden && w.initialSent && !w.unmapDeferred)
 }
 
 func (w *window) initialCommit() {
@@ -1009,13 +1019,43 @@ func (w *window) performUnmap() {
 	// a fresh xdg_surface.configure when the surface is remapped.
 	if w.hasBuffer || w.initialSent {
 		keepMax := !w.closed && (w.current.maximized || w.maxIntent == wlMaxSentEnter || w.maxIntent == wlMaxQueuedEnter)
+		var trackFeedback bool
 		if w.hasBuffer {
+			if w.unmapFeedback != 0 {
+				w.p.destroy(w.unmapFeedback)
+				w.unmapFeedback = 0
+			}
 			w.p.send(w.surface, 1, 0, 0, 0)
+			// Under wp_fifo_v1 + wp_commit_timing_v1 (e.g. Mesa 26.2 + Weston 16),
+			// a trailing WSI wait_barrier commit can hold this NULL-buffer attach
+			// in the compositor's per-surface transaction queue beyond wl_display.sync.
+			// Attaching a wp_presentation_feedback to the NULL commit and immediately
+			// superseding it with a bare commit after destroyRole ensures we receive
+			// a terminal discarded/presented event only after the NULL attach applies.
+			if w.p.presentation != 0 {
+				if fb := w.p.create(w.p.presentation, 1, "wp_presentation_feedback", w.surface, 0); fb != 0 {
+					w.unmapFeedback = fb
+					trackFeedback = true
+					w.p.listen(fb, func(op uint32, _ []uintptr) {
+						if op != 1 && op != 2 {
+							return
+						}
+						if w.unmapFeedback == fb {
+							w.unmapFeedback = 0
+						}
+						w.p.destroy(fb)
+						w.maybeFinishUnmap()
+					})
+				}
+			}
 			w.p.send(w.surface, 6)
 			w.hasBuffer = false
 			w.contentLost = true
 		}
 		w.destroyRole()
+		if trackFeedback {
+			w.p.send(w.surface, 6)
+		}
 		if keepMax {
 			w.current.maximized = true
 			w.maxIntent = wlMaxQueuedEnter
@@ -1027,14 +1067,16 @@ func (w *window) performUnmap() {
 			w.unmapSync = 0
 		}
 		// All configures queued before the unmap belong to the old mapping.
-		// Wait for the server to process it before creating the new role.
-		w.unmapSync = w.p.create(w.p.display, 0, "wl_callback", 0)
-		w.p.listen(w.unmapSync, func(_ uint32, _ []uintptr) {
-			w.p.destroy(w.unmapSync)
-			w.unmapSync = 0
-			if !w.hidden && !w.closed {
-				w.initialCommit()
+		// Wait for the server to process it (and drain any queued NULL attach)
+		// before creating the new role.
+		sync := w.p.create(w.p.display, 0, "wl_callback", 0)
+		w.unmapSync = sync
+		w.p.listen(sync, func(_ uint32, _ []uintptr) {
+			if w.unmapSync == sync {
+				w.unmapSync = 0
 			}
+			w.p.destroy(sync)
+			w.maybeFinishUnmap()
 		})
 	}
 	if w.fs.phase == wlFSExitQueued || w.fs.phase == wlFSReenterQueued || w.fs.phase == wlFSExitSent {
@@ -1058,10 +1100,10 @@ func (w *window) activateSurface() {
 		w.hidden = false
 		w.unmapDeferred = false
 		w.syncAccessibilityFocus()
-		if !w.initialSent && w.unmapSync == 0 {
+		if !w.initialSent && !w.unmapPending() {
 			w.deferred = wlConfigureState{}
 			w.initialCommit()
-		} else if w.deferred.hasSerial && w.unmapSync == 0 {
+		} else if w.deferred.hasSerial && !w.unmapPending() {
 			snap := w.deferred
 			w.deferred = wlConfigureState{}
 			w.applyConfigure(snap)
@@ -1302,6 +1344,10 @@ func (w *window) destroyObjects() {
 	if w.unmapSync != 0 {
 		w.p.destroy(w.unmapSync)
 		w.unmapSync = 0
+	}
+	if w.unmapFeedback != 0 {
+		w.p.destroy(w.unmapFeedback)
+		w.unmapFeedback = 0
 	}
 	w.cancelFeedback()
 	w.p.destroyWrapper(w.surfaceWrapper)

@@ -175,24 +175,19 @@ type windowRuntime struct {
 	composing    bool
 	// preedit is the input method's composition in the focused self-drawn
 	// field (shown while composing), with its caret as a byte offset.
-	preedit       string
-	preeditCaret  int
-	compRevision  uint64
-	editEpochSeq  uint64
-	capture       string
-	dragStart     Point
-	areaDrag      areaSelectionDrag
-	textClick     pendingTextClick
-	textClickGen  uint64
-	suppressPress bool // the current primary press dismissed a layer from its trigger
-	linkPress     struct {
-		id string // Rich link eligible for activation on release
-		at Point
-	}
-	scrollDrag             string  // ID of a scroll container whose thumb is dragged
-	scrollGrab             float32 // pointer offset inside the thumb
-	scrollDragX            bool    // the horizontal scrollbar of scrollDrag is dragged
-	scrollbarTimer         func()  // one wake-up for the earliest idle cutoff
+	preedit                string
+	preeditCaret           int
+	compRevision           uint64
+	editEpochSeq           uint64
+	pointers               []activePointer
+	touchBatch             touchBatchState
+	pointerDispatch        pointerDispatchState
+	hoverSnap              pointerSnapshot
+	nextPointerSession     uint64
+	areaDrag               areaSelectionDrag
+	textClick              pendingTextClick
+	textClickGen           uint64
+	scrollbarTimer         func() // one wake-up for the earliest idle cutoff
 	scrollbarAt            time.Time
 	scrollbarVisualPending bool // a visual request that has not been presented
 	scrollbarVisualEpoch   uint64
@@ -288,9 +283,8 @@ type windowRuntime struct {
 	shared               map[string]*sharedLayout // AnimateLayoutAs animations by key
 	released             *releasedDrag            // drag let go since the last frame
 
-	toasts      []*toastEntry // shown toasts, oldest first
-	toastSeq    int
-	middlePress string // ID of the element a middle button press started on
+	toasts   []*toastEntry // shown toasts, oldest first
+	toastSeq int
 
 	tooltip      string // ID whose tooltip is shown
 	tipCandidate string // ID under the pointer that has a tooltip
@@ -360,8 +354,6 @@ type windowRuntime struct {
 	syncCalls       int
 	hostUnsupported bool
 	hostHover       string
-	hostCapture     string
-	hostCaptureBtn  platform.PointerButton
 	hostScrollLatch [2]string
 	trayPanel       *trayPanel
 	fitPanel        fitPanelLayout
@@ -463,7 +455,7 @@ func (w *windowRuntime) isHovered(id string) bool {
 }
 
 func (w *windowRuntime) isPressed(id string) bool {
-	return id != "" && w.capture == id
+	return id != "" && w.hasCaptureOn(id)
 }
 
 func (w *windowRuntime) state(id string) *elemState {
@@ -485,7 +477,7 @@ func (w *windowRuntime) state(id string) *elemState {
 // newHoverState creates missing state for an ID entering the hover chain.
 // It was not hovered, so only the single captured ID needs a full lookup.
 func (w *windowRuntime) newHoverState(id string) *elemState {
-	if w.capture == id {
+	if w.hasCaptureOn(id) {
 		return w.state(id)
 	}
 	if w.rechecking {
@@ -1189,10 +1181,14 @@ func (w *windowRuntime) commit(f *frame) {
 		f.buildPostCommit = nil
 	}
 	// A thumb grab is relative to the old physical track.
-	if w.scrollDrag != "" {
-		old, next := prev.byID.get(w.scrollDrag), f.byID.get(w.scrollDrag)
-		if next == nil || next.isHidden() || old.ts.layoutDirection != next.ts.layoutDirection {
-			w.scrollDrag = ""
+	for i := range w.pointers {
+		p := &w.pointers[i]
+		if p.scrollDragID != "" {
+			old, next := prev.byID.get(p.scrollDragID), f.byID.get(p.scrollDragID)
+			if next == nil || next.isHidden() || old.ts.layoutDirection != next.ts.layoutDirection {
+				p.scrollDragID = ""
+				p.scrollDragX = false
+			}
 		}
 	}
 	if prev == nil || prev.semHash != f.semHash {
@@ -1203,10 +1199,26 @@ func (w *windowRuntime) commit(f *frame) {
 		startFocus := focusState{w.focus, w.focusBefore, w.focusVisible}
 		w.commitForEaches()
 		// Snapshot transient capture state before commitLiveness prunes unloaded
-		// nodes so a cancelled DragEnd still sees the last requested drag values.
-		var cancelState *elemState
-		if w.capture != "" && f.byID.get(w.capture) == nil {
-			cancelState = w.states[w.capture]
+		// nodes so a cancelled PointerCancel/DragCancel still sees the last requested drag values.
+		var cancelStates map[string]*elemState
+		recordCancelState := func(id string) {
+			if id != "" && f.byID.get(id) == nil {
+				if st := w.states[id]; st != nil {
+					if cancelStates == nil {
+						cancelStates = make(map[string]*elemState)
+					}
+					cancelStates[id] = st
+				}
+			}
+		}
+		for i := range w.pointers {
+			p := &w.pointers[i]
+			recordCancelState(p.explicitCaptureID)
+			recordCancelState(p.ownerID)
+			recordCancelState(p.dragOwnerID)
+			for _, cid := range p.downChain {
+				recordCancelState(cid)
+			}
 		}
 		w.commitLiveness(f)
 		w.commitAreas(f)
@@ -1260,8 +1272,12 @@ func (w *windowRuntime) commit(f *frame) {
 		}
 
 		var pendingHostIMEs []pendingHostIME
-		if w.hostCapture != "" && w.compositedHostForwarder(f.byID.get(w.hostCapture)) == nil {
-			w.hostCapture = ""
+		for i := range w.pointers {
+			p := &w.pointers[i]
+			if p.hostCaptureID != "" && w.compositedHostForwarder(f.byID.get(p.hostCaptureID)) == nil {
+				p.hostCaptureID = ""
+				p.hostButtons = 0
+			}
 		}
 		for i, id := range w.hostScrollLatch {
 			if id == "" {
@@ -1375,59 +1391,7 @@ func (w *windowRuntime) commit(f *frame) {
 		f.hostSpecs = hostPlan.specs
 
 		// [Boundary 1.2: Read-only captures relying on prev parent chains (before publishVersions)]
-		if w.middlePress != "" {
-			if n := f.byID.get(w.middlePress); n == nil || n.disabled || n.isHidden() || n.isBusy() || n.onMiddle == nil {
-				w.middlePress = ""
-			}
-		}
-		if w.capture != "" {
-			var old *node
-			if prev != nil {
-				old = prev.byID.get(w.capture)
-			}
-			if n := f.byID.get(w.capture); n == nil || n.disabled || n.isHidden() || n.isBusy() || f.blocked(n) || (old != nil && sliderDragKind(old) != sliderDragKind(n)) {
-				// The press is cancelled: no release will reach the element.
-				id := w.capture
-				w.capture = ""
-				if st := w.states[id]; st != nil {
-					st.setPressed(false)
-				}
-				if old != nil && old.onDrag != nil && !w.closed && !w.hidden && !w.frozenTrayPanel() {
-					var local Point
-					var size Size
-					if prev != nil {
-						local = prev.local(old, w.pointerPos)
-						size = old.localSize(prev.scale)
-					}
-					w.postCommit = append(w.postCommit, postCommitEvent{
-						kind:        postCommitDragEnd,
-						id:          id,
-						owner:       old.owner,
-						dir:         old.ts.layoutDirection,
-						th:          w.nodeTheme(old),
-						cancelState: cancelState,
-						onDrag:      old.onDrag,
-						drag: DragEvent{
-							Phase:  DragEnd,
-							X:      w.pointerPos.X,
-							Y:      w.pointerPos.Y,
-							DX:     w.pointerPos.X - w.dragStart.X,
-							DY:     w.pointerPos.Y - w.dragStart.Y,
-							LocalX: local.X,
-							LocalY: local.Y,
-							Width:  size.Width,
-							Height: size.Height,
-						},
-					})
-				} else {
-					w.clearCaptureState(id)
-				}
-			} else if n.onDrag == nil {
-				if st := w.states[w.capture]; st != nil {
-					st.clearSliderDrag()
-				}
-			}
-		}
+		w.commitPointers(prev, f, cancelStates)
 		w.notifyScroll(prev, f)
 		// Sizes the last build pass could not report before painting.
 		w.reportSizesTo(f.sizeWatch, true)
@@ -1515,13 +1479,15 @@ func (w *windowRuntime) commit(f *frame) {
 		// refresh hover so styles, cursor and tooltips follow. A press keeps
 		// its hover but still updates the cursor, so an ActiveStyle cursor
 		// (CursorGrabbing) shows before the pointer moves.
-		if w.pointerIn && w.scrollDrag == "" {
-			if w.capture == "" && w.hostCapture == "" {
+		if w.pointerIn && !w.hasScrollDrag() {
+			if !w.hasAnyCapture() {
 				w.updateHover(f, w.pointerPos)
+			} else if ec := w.activeHoverExplicitCaptureID(); ec != "" {
+				w.pinExplicitCaptureHoverByID(f, ec, w.pointerPos)
 			} else {
 				hit := f.hitTest(w.pointerPos)
-				if w.hostCapture != "" {
-					if cn := f.byID.get(w.hostCapture); cn != nil && w.compositedHostForwarder(cn) != nil {
+				if hc := w.activeHostCaptureID(); hc != "" {
+					if cn := f.byID.get(hc); cn != nil && w.compositedHostForwarder(cn) != nil {
 						hit = cn
 					}
 				}
@@ -1677,7 +1643,7 @@ func (w *windowRuntime) syncTextInput(f *frame) {
 
 // selectingCharacters reports a held press extending the selection by character.
 func (w *windowRuntime) selectingCharacters(id string) bool {
-	return w.capture == id && w.selectUnit.id != id
+	return w.hasOwnerCapture(id) && w.selectUnit.id != id
 }
 
 // endSelecting follows the pointer letting go of id: if the platform was

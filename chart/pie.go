@@ -360,8 +360,8 @@ func (v *pieView) render(cx *ui.Cx, ref *ui.Ref) ui.Element {
 		w, h := p.Size()
 		m.draw(painterSurface{p}, v.geomFor(w, h))
 	}).ID("plot").Ref(ref).Width(side).Shrink(1).MinWidth(0).MinHeight(0).
-		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) { v.pointer(e.LocalX, e.LocalY) }).
-		OnPointerLeave(func(cx *ui.Cx) { v.hovering = false })
+		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) bool { v.pointer(e.LocalX, e.LocalY); return true }).
+		OnPointerLeave(func(cx *ui.Cx, _ ui.PointerEvent) { v.hovering = false })
 	if m.onClick != nil {
 		canvas.OnClick(func(cx *ui.Cx) {
 			if v.hovering && ref.ID() != "" {

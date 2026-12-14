@@ -115,7 +115,7 @@ func TestGridViewAutoHideScrollbarHit(t *testing.T) {
 			}
 			h.do(func() {
 				w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Clicks: 1, Button: platform.PointerButtonPrimary})
-				if w.scrollDrag != "grid" || w.scrollDragX != (tc.pressedAxis == scrollbarHorizontal) {
+				if sd, sdX, _ := w.scrollDragTarget(); sd != "grid" || sdX != (tc.pressedAxis == scrollbarHorizontal) {
 					t.Error("visible scrollbar did not capture on its own axis")
 				}
 				w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Clicks: 1, Button: platform.PointerButtonPrimary})

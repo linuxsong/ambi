@@ -14,11 +14,11 @@ func TestForwardHoverPressNodeSizesAndZeroGrowth(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("size guard targets 64-bit builds")
 	}
-	if got := unsafe.Sizeof(nodeBuild{}); got != 872 {
-		t.Fatalf("unsafe.Sizeof(nodeBuild{}) = %d, want 872", got)
+	if got := unsafe.Sizeof(nodeBuild{}); got != 864 {
+		t.Fatalf("unsafe.Sizeof(nodeBuild{}) = %d, want 864", got)
 	}
-	if got := unsafe.Sizeof(DivElement{}); got != 992 {
-		t.Fatalf("unsafe.Sizeof(DivElement{}) = %d, want 992", got)
+	if got := unsafe.Sizeof(DivElement{}); got != 984 {
+		t.Fatalf("unsafe.Sizeof(DivElement{}) = %d, want 984", got)
 	}
 	if frameMetricsEnabled {
 		return
@@ -806,8 +806,8 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 				}
 				p = Point{X: n.bounds.X + 4, Y: n.bounds.Y + n.bounds.Height/2}
 				h.w.capturePress(n)
-				if h.w.capture != "root/sel" {
-					t.Errorf("capture = %q, want root/sel", h.w.capture)
+				if h.w.activeCaptureID() != "root/sel" {
+					t.Errorf("capture = %q, want root/sel", h.w.activeCaptureID())
 				}
 				if st := h.w.states["root/sel"]; st == nil || !st.pressed {
 					t.Errorf("selectable state did not mirror pressed=true: %+v", st)
@@ -841,7 +841,7 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 		h.do(func() {
 			beforeGen := h.w.gen
 			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y})
-			if h.w.capture != "" || h.w.states["root/sel"].pressed || h.w.paintOnly || len(h.w.paintIDs) != 0 || h.w.needsFrame || h.w.gen != beforeGen {
+			if h.w.activeCaptureID() != "" || h.w.states["root/sel"].pressed || h.w.paintOnly || len(h.w.paintIDs) != 0 || h.w.needsFrame || h.w.gen != beforeGen {
 				t.Error("static selectable PointerUp emitted paint/frame or kept pressed")
 			}
 		})
@@ -851,7 +851,7 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 		h.do(func() {
 			h.w.titleBar = &titleBarState{}
 			h.w.cancelTitleBarPress()
-			if h.w.capture != "" || h.w.states["root/sel"].pressed || h.w.paintOnly || len(h.w.paintIDs) != 0 || h.w.needsFrame {
+			if h.w.activeCaptureID() != "" || h.w.states["root/sel"].pressed || h.w.paintOnly || len(h.w.paintIDs) != 0 || h.w.needsFrame {
 				t.Error("cancelTitleBarPress on static selectable emitted paint/frame or kept pressed")
 			}
 			h.w.titleBar = nil
@@ -862,10 +862,10 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 		h.do(func() {
 			beforeGen := h.w.gen
 			h.w.resetForTrayPanelClose(0)
-			if h.w.gen != beforeGen || h.w.capture != "" || h.w.states["root/sel"].pressed ||
+			if h.w.gen != beforeGen || h.w.activeCaptureID() != "" || h.w.states["root/sel"].pressed ||
 				h.w.paintOnly || len(h.w.paintIDs) != 0 || h.w.needsFrame || len(h.w.styleDirty) != 0 {
 				t.Errorf("resetForTrayPanelClose on static selectable emitted paint/frame or kept pressed: gen=%d->%d capture=%q paintOnly=%v ids=%v needsFrame=%v styleDirty=%v",
-					beforeGen, h.w.gen, h.w.capture, h.w.paintOnly, h.w.paintIDs, h.w.needsFrame, h.w.styleDirty)
+					beforeGen, h.w.gen, h.w.activeCaptureID(), h.w.paintOnly, h.w.paintIDs, h.w.needsFrame, h.w.styleDirty)
 			}
 		})
 
@@ -876,7 +876,7 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 			modal = h.app.OpenWindow(WindowOptions{
 				Title: "Modal", Parent: h.Window(), Kind: WindowKindDialog, Modal: WindowModalityWindow,
 			}, emptyView())
-			if h.w.capture != "" || h.w.states["root/sel"].pressed || h.w.paintOnly || len(h.w.paintIDs) != 0 || h.w.needsFrame {
+			if h.w.activeCaptureID() != "" || h.w.states["root/sel"].pressed || h.w.paintOnly || len(h.w.paintIDs) != 0 || h.w.needsFrame {
 				t.Error("interruptForModalBlock on static selectable emitted paint/frame or kept pressed")
 			}
 		})
@@ -918,8 +918,8 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 		h.do(func() {
 			h.w.titleBar = &titleBarState{}
 			h.w.cancelTitleBarPress()
-			if h.w.capture != "" || h.w.states["root/act"].pressed || !h.w.paintIDs["root/act"] {
-				t.Errorf("cancelTitleBarPress failed symmetric ActiveStyle release: capture=%q ids=%v", h.w.capture, h.w.paintIDs)
+			if h.w.activeCaptureID() != "" || h.w.states["root/act"].pressed || !h.w.paintIDs["root/act"] {
+				t.Errorf("cancelTitleBarPress failed symmetric ActiveStyle release: capture=%q ids=%v", h.w.activeCaptureID(), h.w.paintIDs)
 			}
 			h.w.titleBar = nil
 		})
@@ -931,9 +931,9 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 		h.do(func() {
 			beforeGen := h.w.gen
 			h.w.resetForTrayPanelClose(0)
-			if h.w.capture != "" || h.w.states["root/act"].pressed || h.w.gen != beforeGen+1 || !h.w.presented.repainted {
+			if h.w.activeCaptureID() != "" || h.w.states["root/act"].pressed || h.w.gen != beforeGen+1 || !h.w.presented.repainted {
 				t.Errorf("resetForTrayPanelClose failed symmetric ActiveStyle release: capture=%q gen=%d->%d repainted=%v",
-					h.w.capture, beforeGen, h.w.gen, h.w.presented.repainted)
+					h.w.activeCaptureID(), beforeGen, h.w.gen, h.w.presented.repainted)
 			}
 		})
 		expectBg(t, h, "root/act", h.w.app.theme.Surface)
@@ -946,8 +946,8 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 		})
 		update(h, v, func() { disableBtn = true })
 		h.do(func() {
-			if h.w.capture != "" || h.w.states["root/act"].pressed {
-				t.Errorf("commit cancel left pressed=%v capture=%q", h.w.states["root/act"].pressed, h.w.capture)
+			if h.w.activeCaptureID() != "" || h.w.states["root/act"].pressed {
+				t.Errorf("commit cancel left pressed=%v capture=%q", h.w.states["root/act"].pressed, h.w.activeCaptureID())
 			}
 		})
 
@@ -963,7 +963,7 @@ func TestForwardPressSymmetryAndSelectableTextZeroPaint(t *testing.T) {
 			modal = h.app.OpenWindow(WindowOptions{
 				Title: "Modal", Parent: h.Window(), Kind: WindowKindDialog, Modal: WindowModalityWindow,
 			}, emptyView())
-			if h.w.capture != "" || h.w.states["root/act"].pressed || !h.w.paintIDs["root/act"] {
+			if h.w.activeCaptureID() != "" || h.w.states["root/act"].pressed || !h.w.paintIDs["root/act"] {
 				t.Error("modal block did not symmetrically markPaintState & release ActiveStyle button")
 			}
 		})

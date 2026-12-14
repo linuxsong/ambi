@@ -956,23 +956,23 @@ func testColorPickerDragCancelAndInterruptedPopover(t *testing.T, headless func(
 		t.Fatalf("during hue drag before Escape: fEnds=%d, want 0", fEnds)
 	}
 
-	// Under current main (pre-ADR-085 DragCancel), windowRuntime.commit clears
-	// capture and delivers DragEnd once when the captured node unmounts.
+	// Escape closes cf/popover during hue drag, cancelling capture and emitting DragCancel
+	// without triggering OnChangeEnd while preserving the already-delivered color.
 	must(t, fh.Press("escape"))
 	if fh.Find("cf/popover") != nil {
 		t.Fatal("Escape did not close cf/popover during active drag")
 	}
 	var captureAfterEscape string
-	fh.do(func() { captureAfterEscape = fh.w.capture })
-	if captureAfterEscape != "" || fEnds != 1 {
-		t.Fatalf("after Escape close mid-drag: capture=%q fEnds=%d, want empty capture and 1 DragEnd", captureAfterEscape, fEnds)
+	fh.do(func() { captureAfterEscape = fh.w.activeCaptureID() })
+	if captureAfterEscape != "" || fEnds != 0 {
+		t.Fatalf("after Escape close mid-drag: capture=%q fEnds=%d, want empty capture and 0 DragEnd/commit", captureAfterEscape, fEnds)
 	}
 	colAfterEscape := fCol
 	changesAfterEscape := fChanges
 
 	// The delayed physical pointer release must now be a no-op on the closed popover.
 	fh.ReleaseAt(mPt.X, mPt.Y)
-	if fCol != colAfterEscape || fChanges != changesAfterEscape || fEnds != 1 {
+	if fCol != colAfterEscape || fChanges != changesAfterEscape || fEnds != 0 {
 		t.Fatalf("post-escape release mutated closed popover state: col=%+v->%+v changes=%d->%d ends=%d",
 			colAfterEscape, fCol, changesAfterEscape, fChanges, fEnds)
 	}
@@ -986,7 +986,7 @@ func testColorPickerDragCancelAndInterruptedPopover(t *testing.T, headless func(
 	r1 := colorBarPoint(t, fh, "cf/popover/picker/hue", 0.8, false)
 	fh.Drag(r0.X, r0.Y, r1.X, r1.Y)
 	reHue, _, _ := fCol.HSV()
-	if math.Abs(float64(reHue-288)) > 6 || fEnds != 2 {
+	if math.Abs(float64(reHue-288)) > 6 || fEnds != 1 {
 		t.Fatalf("drag after reopened popover failed: hue=%v ends=%d", reHue, fEnds)
 	}
 }

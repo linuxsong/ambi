@@ -190,10 +190,18 @@ func (w *windowRuntime) scrollbarHover(f *frame) scrollbarTarget {
 }
 
 func (w *windowRuntime) scrollbarDrag(f *frame) scrollbarTarget {
-	if w.scrollDrag == "" {
+	id, horiz, _ := w.scrollDragTarget()
+	if id == "" {
 		return scrollbarTarget{}
 	}
-	n := f.byID.get(w.scrollDrag)
+	return w.scrollbarTargetFor(f, id, horiz)
+}
+
+func (w *windowRuntime) scrollbarTargetFor(f *frame, id string, horiz bool) scrollbarTarget {
+	if id == "" {
+		return scrollbarTarget{}
+	}
+	n := f.byID.get(id)
 	if n == nil || n.isHidden() || n.multilineField() && n.disabled || f.blocked(n) {
 		return scrollbarTarget{}
 	}
@@ -201,7 +209,7 @@ func (w *windowRuntime) scrollbarDrag(f *frame) scrollbarTarget {
 		return scrollbarTarget{} // the grab belonged to the old physical track
 	}
 	axis := scrollbarVertical
-	if w.scrollDragX {
+	if horiz {
 		axis = scrollbarHorizontal
 	}
 	g := f.window(n)
@@ -216,7 +224,7 @@ func (b *builder) prepareScrollbars() {
 	w := b.w
 	auto := w.app.scrollbarPreference == platform.ScrollbarAutoHide
 	count := len(w.scrollbarFlashes)
-	if count == 0 && !auto && (!w.app.scrollbarPolicyKnown || !w.pointerIn && w.scrollDrag == "") {
+	if count == 0 && !auto && (!w.app.scrollbarPolicyKnown || !w.pointerIn && !w.hasScrollDrag()) {
 		return
 	}
 	var hover, drag scrollbarTarget
@@ -424,8 +432,8 @@ func (w *windowRuntime) scrollbarPointerChanged(f *frame) {
 }
 
 func (w *windowRuntime) commitScrollbars(f *frame) {
-	if w.scrollDrag != "" && w.scrollbarDrag(f).id == "" {
-		w.scrollDrag = ""
+	if w.hasScrollDrag() && w.scrollbarDrag(f).id == "" {
+		w.clearScrollDragTarget()
 	}
 	if f.autoHideScrollbars() || w.scrollbarTimer != nil {
 		w.armScrollbarTimer()

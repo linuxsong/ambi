@@ -325,12 +325,11 @@ type DivElement struct {
 	presentational bool
 	checkState     int8 // 0 not checkable, 1 unchecked, 2 checked, 3 mixed
 
-	transform      Transform        // ContentTransform; the zero value sets none
-	canvas         func(p *Painter) // Canvas: draws the element (canvas.go)
-	onPointerMove  func(cx *Cx, e PointerEvent)
-	onPointerLeave func(cx *Cx)
-	onWheel        func(cx *Cx, e WheelEvent) bool
-	ind            *indicator // Spinner or indeterminate bar (progress.go)
+	transform Transform        // ContentTransform; the zero value sets none
+	canvas    func(p *Painter) // Canvas: draws the element (canvas.go)
+	pointer   *pointerSpec     // raw pointer handlers, lazily allocated
+	onWheel   func(cx *Cx, e WheelEvent) bool
+	ind       *indicator // Spinner or indeterminate bar (progress.go)
 }
 
 func (*DivElement) isElement() {}
@@ -414,11 +413,13 @@ func (d *DivElement) RecordKeys(fn func(cx *Cx, k Keystroke)) *DivElement {
 type DragPhase uint8
 
 // Drag phases: one DragStart on pointer down, DragMove for each move while
-// held, and one DragEnd on release (or when the drag is cancelled).
+// held, and either one DragEnd on normal release or one DragCancel when the
+// drag is interrupted or cancelled.
 const (
 	DragStart DragPhase = iota
 	DragMove
 	DragEnd
+	DragCancel
 )
 
 // DragEvent reports pointer dragging that started on an element. X/Y are
@@ -429,6 +430,7 @@ const (
 // their scale to move content with the pointer).
 type DragEvent struct {
 	Phase          DragPhase
+	Type           PointerType
 	X, Y           float32
 	DX, DY         float32
 	LocalX, LocalY float32

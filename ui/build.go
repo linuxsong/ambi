@@ -1968,7 +1968,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 	n.focusesRow = d.focusesRow
 	n.onScroll, n.onSizeChange, n.stickBottom = d.onScroll, d.onSizeChange, d.stickBottom
 	n.onMiddle, n.fillChild = d.onMiddle, d.fillChild
-	n.canvas, n.onPointerMove, n.onPointerLeave, n.onWheel = d.canvas, d.onPointerMove, d.onPointerLeave, d.onWheel
+	n.canvas, n.pointer, n.onWheel = d.canvas, d.pointer, d.onWheel
 	n.ind = d.ind
 	if n.transform = d.transform; n.transform != (Transform{}) && !n.transform.valid() {
 		b.errorf("%s has ContentTransform %+v: Scale must be > 0 and all fields finite", where(scope, d), n.transform)
@@ -2022,7 +2022,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 		}
 	}
 	if (n.activatable() || n.onDrag != nil || n.onDrop != nil || n.draggable || n.extDnd != nil || n.onDoubleClick != nil || d.tf != nil ||
-		n.onPointerMove != nil || n.onPointerLeave != nil || n.onWheel != nil || n.onSizeChange != nil) && n.id == "" {
+		!n.pointer.isZero() || n.onWheel != nil || n.onSizeChange != nil) && n.id == "" {
 		b.errorf("interactive element %s needs an ID (use .ID(...))", where(scope, d))
 		return nil
 	}
@@ -2214,7 +2214,7 @@ func inputDescendant(n *node) *node {
 	for _, c := range n.children {
 		if c.interactive() || c.draggable || c.onDrop != nil || c.onDragOver != nil || c.extDnd != nil ||
 			c.onDoubleClick != nil || c.onContextMenu != nil || c.onMiddle != nil ||
-			c.onWheel != nil || c.onPointerMove != nil || c.onPointerLeave != nil || c.onKeyDown != nil {
+			c.onWheel != nil || !c.pointer.isZero() || c.onKeyDown != nil {
 			return c
 		}
 		if d := inputDescendant(c); d != nil {

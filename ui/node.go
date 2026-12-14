@@ -138,13 +138,12 @@ type nodeBuild struct {
 	onMiddle      func(cx *Cx)
 	fillChild     bool
 
-	transform      Transform // ContentTransform (zero: none)
-	canvas         func(p *Painter)
-	onPointerMove  func(cx *Cx, e PointerEvent)
-	onPointerLeave func(cx *Cx)
-	onWheel        func(cx *Cx, e WheelEvent) bool
-	ind            *indicator   // animated indicator drawn by paint (progress.go)
-	wv             *webViewNode // native WebView host state (webview.go)
+	transform Transform // ContentTransform (zero: none)
+	canvas    func(p *Painter)
+	pointer   *pointerSpec
+	onWheel   func(cx *Cx, e WheelEvent) bool
+	ind       *indicator   // animated indicator drawn by paint (progress.go)
+	wv        *webViewNode // native WebView host state (webview.go)
 }
 
 // nodeFrame contains results computed for one frame. A node shared with a

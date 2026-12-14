@@ -2074,7 +2074,7 @@ func TestWithThemeR3Regressions(t *testing.T) {
 
 		var endTheme *Theme
 		for i, ph := range dragPhases {
-			if ph == DragEnd {
+			if ph == DragCancel {
 				endTheme = dragThemes[i]
 				break
 			}
@@ -2271,7 +2271,7 @@ func TestWithThemeR4Regressions(t *testing.T) {
 
 		var endTheme *Theme
 		for i, ph := range dragPhases {
-			if ph == DragEnd {
+			if ph == DragCancel {
 				endTheme = dragThemes[i]
 				break
 			}

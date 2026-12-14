@@ -22,14 +22,14 @@ func TestStyleSizesAndBands(t *testing.T) {
 		}{
 			{"Style", unsafe.Sizeof(Style{}), 312},
 			{"textStyle", unsafe.Sizeof(textStyle{}), 48},
-			{"DivElement", unsafe.Sizeof(DivElement{}), 992},       // ADR-057 (+16B radii); 992+8=1000B <= 1024B class
+			{"DivElement", unsafe.Sizeof(DivElement{}), 984},       // pointerSpec cold ptr (-8 B); 984+8=992 B <= 1024 B class
 			{"TextElement", unsafe.Sizeof(TextElement{}), 600},     // 600+8=608B <= 640B class
 			{"SelectElement", unsafe.Sizeof(SelectElement{}), 600}, // 600+8=608B <= 640B class
 			{"CheckboxElement", unsafe.Sizeof(CheckboxElement{}), 592},
 			{"ButtonElement", unsafe.Sizeof(ButtonElement{}), 632}, // 632+8=640B exact fit in 640B class
 			{"ImageElement", unsafe.Sizeof(ImageElement{}), 560},
 			{"IconElement", unsafe.Sizeof(IconElement{}), 568}, // 568+8=576B exact fit in 576B class
-			{"nodeBuild", unsafe.Sizeof(nodeBuild{}), 872},     // 872+8=880B <= 896B class
+			{"nodeBuild", unsafe.Sizeof(nodeBuild{}), 864},     // pointerSpec cold ptr (-8 B); 864+8=872 B <= 896 B class
 			{"node", unsafe.Sizeof(node{}), 232},
 			{"motionStyle", unsafe.Sizeof(motionStyle{}), 120},
 			{"layoutRareStyle", unsafe.Sizeof(layoutRareStyle{}), 88}, // ADR-052 (40) + ADR-058 grid fields (48)

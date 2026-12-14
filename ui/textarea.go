@@ -473,10 +473,10 @@ func (w *windowRuntime) trackAreaSelection(n *node, p Point) (Point, bool) {
 // the range.
 func (w *windowRuntime) areaSelectionTarget() (*node, Point, float32) {
 	d := &w.areaDrag
-	if d.lastStep.IsZero() || w.capture == "" || w.capture != w.focus || w.presented == nil {
+	if d.lastStep.IsZero() || w.focus == "" || !w.hasOwnerCapture(w.focus) || w.presented == nil {
 		return nil, Point{}, 0
 	}
-	n := w.presented.byID.get(w.capture)
+	n := w.presented.byID.get(w.focus)
 	if n == nil || n.isHidden() || n.disabled || !n.multilineField() || w.presented.blocked(n) {
 		return nil, Point{}, 0
 	}

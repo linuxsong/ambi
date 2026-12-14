@@ -153,11 +153,13 @@ func (st *elemState) setHovered(v bool) {
 	}
 }
 
-func (st *elemState) setPressed(v bool) {
+func (st *elemState) setPressed(v bool) bool {
 	if st.pressed != v {
 		st.pressed = v
 		st.changed(statePress)
+		return true
 	}
+	return false
 }
 
 func (st *elemState) setDragging(v bool) {

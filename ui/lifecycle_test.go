@@ -188,8 +188,8 @@ func TestHeadlessHiddenInputAndLogicalFrames(t *testing.T) {
 	label := "before"
 	v := newView(func(*Cx) Element {
 		return Div().ID("pad").Size(120).Role(RoleButton).Label(label).
-			OnPointerMove(func(*Cx, PointerEvent) { moves++ }).
-			OnPointerLeave(func(*Cx) { leaves++ }).
+			OnPointerMove(func(*Cx, PointerEvent) bool { moves++; return false }).
+			OnPointerLeave(func(*Cx, PointerEvent) { leaves++ }).
 			OnWheel(func(*Cx, WheelEvent) bool { wheels++; return true }).
 			OnClick(func(*Cx) { clicks++ })
 	})

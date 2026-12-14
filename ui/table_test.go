@@ -376,7 +376,7 @@ func TestTableResizeCancelRestoresUncontrolledWidth(t *testing.T) {
 				h.app.OpenWindow(WindowOptions{Parent: h.Window(), Kind: WindowKindDialog, Modal: WindowModalityWindow}, emptyView()).Close()
 			case "aborted release":
 				// The input flush can release capture without delivering DragEnd.
-				h.w.pointerUp(nil, Point{}, platform.PointerEvent{Button: platform.PointerButtonPrimary}, false)
+				h.w.pointerUp(nil, Point{}, 0, PointerMouse, true, true, pointerSnapshot{}, platform.PointerEvent{Button: platform.PointerButtonPrimary}, false)
 			}
 		})
 		h.ReleaseAt(p.X+20, p.Y)

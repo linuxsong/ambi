@@ -181,6 +181,9 @@ func (n *Notes) Render(cx *ui.Cx) ui.Element {
 		Child(n.sidebarView(cx)).
 		Child(ui.Div().ID("splitter").Width(5).Shrink(0).Background(th.Border).Cursor(ui.CursorResizeEW).
 			OnDrag(func(cx *ui.Cx, e ui.DragEvent) {
+				if e.Phase == ui.DragCancel {
+					return
+				}
 				if e.Phase == ui.DragStart {
 					n.dragFrom = n.sidebar
 				}

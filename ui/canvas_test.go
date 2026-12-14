@@ -235,8 +235,8 @@ func TestCanvasHoverDoesNotRasterize(t *testing.T) {
 				p.StrokeLine(cross, 0, cross, h, Stroke{}, Black)
 			}
 		}).ID("chart").Width(300).Height(100).
-			OnPointerMove(func(cx *Cx, e PointerEvent) { cross = e.LocalX }).
-			OnPointerLeave(func(cx *Cx) { cross = -1 })
+			OnPointerMove(func(cx *Cx, e PointerEvent) bool { cross = e.LocalX; return true }).
+			OnPointerLeave(func(cx *Cx, _ PointerEvent) { cross = -1 })
 	})
 	h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 200, Scale: 2})
 	defer h.Close()
@@ -424,11 +424,11 @@ func TestPointerMoveAndLeave(t *testing.T) {
 	v := newView(func(cx *Cx) Element {
 		return Div().Column().Child(
 			Div().ID("outer").Padding(20).Width(200).Height(100).
-				OnPointerMove(func(cx *Cx, e PointerEvent) { log = append(log, "outer") }).
-				OnPointerLeave(func(cx *Cx) { log = append(log, "outer-leave") }).
+				OnPointerMove(func(cx *Cx, e PointerEvent) bool { log = append(log, "outer"); return false }).
+				OnPointerLeave(func(cx *Cx, _ PointerEvent) { log = append(log, "outer-leave") }).
 				Child(Div().ID("inner").Size(50).Disabled(disabled).
-					OnPointerMove(func(cx *Cx, e PointerEvent) { log = append(log, "inner"); last = e }).
-					OnPointerLeave(func(cx *Cx) { log = append(log, "inner-leave") }).
+					OnPointerMove(func(cx *Cx, e PointerEvent) bool { log = append(log, "inner"); last = e; return false }).
+					OnPointerLeave(func(cx *Cx, _ PointerEvent) { log = append(log, "inner-leave") }).
 					OnDrag(func(cx *Cx, e DragEvent) {})),
 			Slider("s", 50, 0, 100).Width(200))
 	})
@@ -487,7 +487,7 @@ func TestPointerMoveAndLeave(t *testing.T) {
 
 func TestPointerMoveNeedsID(t *testing.T) {
 	v := newView(func(cx *Cx) Element {
-		return Div().Child(Div().Size(10).OnPointerMove(func(cx *Cx, e PointerEvent) {}))
+		return Div().Child(Div().Size(10).OnPointerMove(func(cx *Cx, e PointerEvent) bool { return false }))
 	})
 	h := NewHeadless(v, HeadlessOptions{Width: 100, Height: 100})
 	defer h.Close()
@@ -503,8 +503,8 @@ func TestPassThroughKeepsHover(t *testing.T) {
 	tip := false
 	v := newView(func(cx *Cx) Element {
 		c := Canvas(func(p *Painter) {}).ID("cv").Width(200).Height(100).
-			OnPointerMove(func(cx *Cx, e PointerEvent) { moves++; tip = true }).
-			OnPointerLeave(func(cx *Cx) { leaves++ })
+			OnPointerMove(func(cx *Cx, e PointerEvent) bool { moves++; tip = true; return true }).
+			OnPointerLeave(func(cx *Cx, _ PointerEvent) { leaves++ })
 		if tip {
 			c.Child(Anchored(Div().ID("tip").Size(80).Background(Black)).Position(40, 40).PassThrough())
 		}
@@ -2833,7 +2833,7 @@ func TestCanvasR5FinalConvergenceHeadless(t *testing.T) {
 			return Canvas(func(p *Painter) {
 				p.StrokeEllipse(20+off, 20, 12, 8, Stroke{Width: 4}, blue)
 			}).ID("tile").Width(100).Height(60).
-				OnPointerMove(func(*Cx, PointerEvent) { off = 15 })
+				OnPointerMove(func(*Cx, PointerEvent) bool { off = 15; return true })
 		})
 		hTile := NewHeadless(vTile, HeadlessOptions{Width: 100, Height: 60, Scale: 1})
 		defer hTile.Close()

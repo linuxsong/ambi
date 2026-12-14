@@ -177,7 +177,7 @@ func TestTabContent(t *testing.T) {
 	}{
 		{"more", Button("more", "More")},
 		{"wheel", Div().ID("wheel").OnWheel(func(*Cx, WheelEvent) bool { return true })},
-		{"pointer", Div().ID("pointer").OnPointerMove(func(*Cx, PointerEvent) {})},
+		{"pointer", Div().ID("pointer").OnPointerMove(func(*Cx, PointerEvent) bool { return false })},
 		{"keys", Div().ID("keys").OnKeyDown(func(*Cx, KeyEvent) bool { return true })},
 	} {
 		update(h, v, func() { input = tc.el })
@@ -566,8 +566,8 @@ func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
 		})
 		update(h, v, func() { closableA = false })
 		h.do(func() {
-			if h.w.middlePress != "" {
-				t.Fatalf("expected middlePress cleared on commit, got %q", h.w.middlePress)
+			if h.w.findPointer(0) != nil && h.w.findPointer(0).middlePressID != "" {
+				t.Fatalf("expected middlePress cleared on commit, got %q", h.w.findPointer(0).middlePressID)
 			}
 			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: ptA.X, Y: ptA.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 		})
@@ -597,8 +597,8 @@ func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
 		})
 		update(h, v, func() { hasOnClose = false })
 		h.do(func() {
-			if h.w.middlePress != "" {
-				t.Fatalf("expected middlePress cleared after OnClose removed, got %q", h.w.middlePress)
+			if h.w.findPointer(0) != nil && h.w.findPointer(0).middlePressID != "" {
+				t.Fatalf("expected middlePress cleared after OnClose removed, got %q", h.w.findPointer(0).middlePressID)
 			}
 			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: ptB.X, Y: ptB.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 		})
@@ -611,15 +611,15 @@ func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
 		ptB = centerOf("tabs/b")
 		h.do(func() {
 			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: ptB.X, Y: ptB.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
-			if h.w.middlePress != "tabs/b" {
-				t.Fatalf("middlePress = %q, want tabs/b", h.w.middlePress)
+			if p0 := h.w.findPointer(0); p0 == nil || p0.middlePressID != "tabs/b" {
+				t.Fatalf("middlePress = %v, want tabs/b", p0)
 			}
 			// Simulate middlePress remaining armed while the node lost onMiddle.
 			n := h.w.presented.byID.get("tabs/b")
 			n.onMiddle = nil
 			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: ptB.X, Y: ptB.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
-			if h.w.middlePress != "" {
-				t.Fatalf("middlePress not cleared after guarded pointerUp: %q", h.w.middlePress)
+			if p0 := h.w.findPointer(0); p0 != nil && p0.middlePressID != "" {
+				t.Fatalf("middlePress not cleared after guarded pointerUp: %q", p0.middlePressID)
 			}
 		})
 		if len(closed) != 0 {

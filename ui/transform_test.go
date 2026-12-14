@@ -78,7 +78,7 @@ type zoomProbe struct {
 
 func (p *zoomProbe) Render(cx *Cx) Element {
 	item := Div().ID("item").Width(20).Height(10).Shrink(0).
-		OnPointerMove(func(cx *Cx, e PointerEvent) { p.moves = append(p.moves, e) }).
+		OnPointerMove(func(cx *Cx, e PointerEvent) bool { p.moves = append(p.moves, e); return false }).
 		OnDrag(func(cx *Cx, e DragEvent) { p.drags = append(p.drags, e) }).
 		OnClick(func(cx *Cx) { p.clicks++ }).
 		OnSizeChange(func(cx *Cx, s Size) { p.sizes = append(p.sizes, s) })
@@ -121,7 +121,7 @@ func TestContentTransformMapsBoundsAndPointer(t *testing.T) {
 	h.HoverAt(25, 20)
 	var last PointerEvent
 	h.do(func() { last = p.moves[len(p.moves)-1] })
-	if want := (PointerEvent{X: 25, Y: 20, LocalX: 10, LocalY: 2.5, Width: 20, Height: 10}); last != want {
+	if want := (PointerEvent{Phase: PointerMove, Primary: true, X: 25, Y: 20, LocalX: 10, LocalY: 2.5, Width: 20, Height: 10}); last != want {
 		t.Fatalf("pointer event = %+v, want %+v", last, want)
 	}
 	var inside, outside string

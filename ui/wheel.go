@@ -23,6 +23,9 @@ type WheelEvent struct {
 	DeltaX, DeltaY float32
 	// Zoom is the scale step of a pinch (> 1 zooms in); 1 otherwise.
 	Zoom float32
+	// Pinch reports a pinch-zoom sequence (true on WheelStart, WheelMove,
+	// and WheelEnd for pinches, false for scroll gestures).
+	Pinch bool
 	// Precise reports a trackpad-like device (a trackpad or Magic Mouse;
 	// pinches too), not merely smooth deltas: a high-resolution mouse
 	// wheel reports fractions of a notch with Precise false. It tells a
@@ -100,6 +103,7 @@ func (w *windowRuntime) scrollEvent(e platform.ScrollEvent) {
 	kind := gestureScroll
 	if e.Pinch {
 		kind = gesturePinch
+		ev.Pinch = true
 		ev.DeltaX, ev.DeltaY, ev.Precise = 0, 0, true
 		if ev.Zoom = 1 + e.Magnify; !(ev.Zoom > 0) || math.IsInf(float64(ev.Zoom), 0) {
 			return

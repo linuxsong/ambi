@@ -58,7 +58,9 @@ const (
 	postCommitDateChange
 	postCommitFocusBlur
 	postCommitEditorComplete
-	postCommitDragEnd
+	postCommitDragCancel
+	postCommitPointerCancel
+	postCommitPointerEnter
 	postCommitPointerLeave
 	postCommitScroll
 	postCommitSizeChange
@@ -85,6 +87,10 @@ type postCommitEvent struct {
 	onNumber    func(*Cx, float64)
 	onText      func(*Cx, string)
 	onDrag      func(*Cx, DragEvent)
+	onPointer   func(*Cx, PointerEvent)
+	pointerEv   PointerEvent
+	pointerSess uint64
+	pointerList []postCommitPointerTarget
 	onScroll    func(*Cx, ScrollInfo)
 	onSize      func(*Cx, Size)
 	onImageLoad func(*Cx, ImageLoad)
@@ -271,11 +277,32 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		}
 		w.dispatchFocusCompletion(n, ed)
 
-	case postCommitDragEnd:
-		w.dispatchPostCommitDragEnd(ev)
+	case postCommitDragCancel:
+		w.dispatchPostCommitDragCancel(ev)
+
+	case postCommitPointerCancel:
+		w.dispatchPostCommitPointerCancel(ev)
+
+	case postCommitPointerEnter:
+		if ev.onPointer != nil {
+			ev.onPointer(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.pointerEv)
+			w.afterHandler(ev.owner, causeEvent, ev.id)
+		}
 
 	case postCommitPointerLeave:
-		if ev.onSimple != nil {
+		if ev.cancelState != nil && w.states[ev.id] == nil {
+			ev.cancelState.setPressed(false)
+			w.states[ev.id] = ev.cancelState
+			defer func() {
+				if w.states[ev.id] == ev.cancelState {
+					delete(w.states, ev.id)
+				}
+			}()
+		}
+		if ev.onPointer != nil {
+			ev.onPointer(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.pointerEv)
+			w.afterHandler(ev.owner, causeEvent, ev.id)
+		} else if ev.onSimple != nil {
 			ev.onSimple(w.targetContextDir(ev.owner, ev.dir, ev.th))
 			w.afterHandler(ev.owner, causeEvent, ev.id)
 		}
@@ -338,8 +365,50 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 	}
 }
 
-func (w *windowRuntime) dispatchPostCommitDragEnd(ev postCommitEvent) {
-	defer w.clearCaptureState(ev.id)
+type postCommitPointerTarget struct {
+	id          string
+	owner       View
+	dir         LayoutDirection
+	th          *Theme
+	cancelState *elemState
+	pointerEv   PointerEvent
+	onCancel    func(*Cx, PointerEvent) bool
+}
+
+func (w *windowRuntime) dispatchPostCommitPointerCancel(ev postCommitEvent) {
+	defer func() {
+		for _, t := range ev.pointerList {
+			w.clearCaptureStateIfSession(t.id, ev.pointerSess)
+		}
+		w.clearCaptureStateIfSession(ev.id, ev.pointerSess)
+	}()
+	if w.closed || w.hidden || w.frozenTrayPanel() {
+		return
+	}
+	for _, t := range ev.pointerList {
+		if w.closed || w.hidden || w.frozenTrayPanel() {
+			return
+		}
+		if t.onCancel == nil {
+			continue
+		}
+		if t.cancelState != nil && w.states[t.id] == nil {
+			t.cancelState.setPressed(false)
+			w.states[t.id] = t.cancelState
+		}
+		consumed := t.onCancel(w.targetContextDir(t.owner, t.dir, t.th), t.pointerEv)
+		if t.cancelState != nil && w.states[t.id] == t.cancelState {
+			delete(w.states, t.id)
+		}
+		if consumed {
+			w.afterHandler(t.owner, causeEvent, t.id)
+			return
+		}
+	}
+}
+
+func (w *windowRuntime) dispatchPostCommitDragCancel(ev postCommitEvent) {
+	defer w.clearCaptureStateIfSession(ev.id, ev.pointerSess)
 	if w.closed || w.hidden || w.frozenTrayPanel() {
 		return
 	}

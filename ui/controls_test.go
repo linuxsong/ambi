@@ -231,8 +231,8 @@ func TestSliderDragReplacementKeepsLastRequest(t *testing.T) {
 			x, y := b.X+sliderKnob/2+2*want[0][0], b.Y+b.Height/2
 			h.PressAt(x, y)
 			h.ReleaseAt(x, y)
-			if !slices.Equal(changes, want) || !slices.Equal(ends, want) {
-				t.Fatalf("changes %v, ends %v, want each %v", changes, ends, want)
+			if !slices.Equal(changes, want) || len(ends) != 0 {
+				t.Fatalf("changes %v, ends %v, want changes=%v and ends=[]", changes, ends, want)
 			}
 			h.Focus("s")
 			pressKeys(t, h, "up")
@@ -270,8 +270,8 @@ func TestSliderDragAcrossRebuildAndKindChange(t *testing.T) {
 		update(h, v, func() { dual, width = !dual, 216 })
 		h.ReleaseAt(x, y)
 	}
-	if !slices.Equal(changes, want) || !slices.Equal(ends, want) {
-		t.Fatalf("changes %v, ends %v, want each %v", changes, ends, want)
+	if !slices.Equal(changes, want) || len(ends) != 0 {
+		t.Fatalf("changes %v, ends %v, want changes=%v and ends=[]", changes, ends, want)
 	}
 	noErrors(t, h)
 }

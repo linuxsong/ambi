@@ -121,11 +121,11 @@ func TestDialogStopsHoverTooltipAndCursorAtModalBoundary(t *testing.T) {
 	var moves, leaves, inside int
 	v := newView(func(*Cx) Element {
 		root := Div().ID("bg").SizeFull().Cursor(CursorGrab).Tooltip("Background").
-			OnPointerMove(func(*Cx, PointerEvent) { moves++ }).
-			OnPointerLeave(func(*Cx) { leaves++ })
+			OnPointerMove(func(*Cx, PointerEvent) bool { moves++; return false }).
+			OnPointerLeave(func(*Cx, PointerEvent) { leaves++ })
 		if open {
 			root.Child(Dialog("dlg").Content(Div().ID("panel").Height(120).
-				OnPointerMove(func(*Cx, PointerEvent) { inside++ })))
+				OnPointerMove(func(*Cx, PointerEvent) bool { inside++; return false })))
 		}
 		return root
 	})

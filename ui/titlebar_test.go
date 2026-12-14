@@ -341,7 +341,7 @@ func checkWindowRegionAndPress(t *testing.T, h *Headless, name string, p Point, 
 			t.Errorf("%s at %+v: press armed move = %v", name, p, armed)
 		}
 		var caption string
-		if n := w.presented.byID.get(w.capture); n != nil && n.windowControl != 0 {
+		if n := w.presented.byID.get(w.activeCaptureID()); n != nil && n.windowControl != 0 {
 			caption = n.id
 		}
 		if caption != captionID {
@@ -510,8 +510,7 @@ func TestTitleBarGestures(t *testing.T) {
 	h.do(func() {
 		moves = h.w.headlessTitleBar().moves
 		// Simulate a stale capture whose mouse-up the platform might eat.
-		h.w.capture = "root/button"
-		h.w.state(h.w.capture).setPressed(true)
+		h.w.capturePress(&node{nodeBuild: &nodeBuild{id: "root/button"}})
 	})
 	if moves != 0 {
 		t.Fatalf("BeginMove before threshold: %d", moves)
@@ -521,7 +520,7 @@ func TestTitleBarGestures(t *testing.T) {
 	var captured bool
 	h.do(func() {
 		moves = h.w.headlessTitleBar().moves
-		captured = h.w.capture != "" || h.w.states["root/button"].pressed || h.w.titleBar.moveArmed
+		captured = h.w.activeCaptureID() != "" || h.w.states["root/button"].pressed || h.w.titleBar.moveArmed
 	})
 	if moves != 1 || captured {
 		t.Fatalf("BeginMove calls=%d, UI capture=%v", moves, captured)
@@ -745,8 +744,8 @@ func TestTitleBarElementSizes(t *testing.T) {
 	if style, text, rare, paintRare := unsafe.Sizeof(Style{}), unsafe.Sizeof(textStyle{}), unsafe.Sizeof(layoutRareStyle{}), unsafe.Sizeof(paintRareStyle{}); style != 312 || text != 48 || rare != 88 || paintRare != 52 {
 		t.Fatalf("Style/textStyle/layoutRareStyle/paintRareStyle sizes = %d/%d/%d/%d, want 312/48/88/52", style, text, rare, paintRare)
 	}
-	if div, n, build := unsafe.Sizeof(DivElement{}), unsafe.Sizeof(node{}), unsafe.Sizeof(nodeBuild{}); div != 992 || n != 232 || build != 872 {
-		t.Fatalf("DivElement/node/nodeBuild sizes = %d/%d/%d, want 992/232/872", div, n, build)
+	if div, n, build := unsafe.Sizeof(DivElement{}), unsafe.Sizeof(node{}), unsafe.Sizeof(nodeBuild{}); div != 984 || n != 232 || build != 864 {
+		t.Fatalf("DivElement/node/nodeBuild sizes = %d/%d/%d, want 984/232/864", div, n, build)
 	}
 	if text, anchored, menu := unsafe.Sizeof(TextElement{}), unsafe.Sizeof(AnchoredElement{}), unsafe.Sizeof(menuState{}); text != 600 || anchored > 160 || menu > 160 {
 		t.Fatalf("TextElement/AnchoredElement/menuState sizes = %d/%d/%d, want 600/<=160/<=160", text, anchored, menu)
@@ -813,7 +812,7 @@ func TestWindowControlsPointerAndAgent(t *testing.T) {
 			h.PressAt(p.X, p.Y)
 			h.do(func() {
 				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonSecondary})
-				if h.w.capture != minID || sim.minimizes != 0 {
+				if h.w.activeCaptureID() != minID || sim.minimizes != 0 {
 					t.Error("right release ended the caption button's left press")
 				}
 			})

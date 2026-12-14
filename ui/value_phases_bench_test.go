@@ -168,8 +168,8 @@ func recordObservableClickFrameWork(t testing.TB, count int, fixture observableC
 				}
 			}
 			pressed := step.name == "Down"
-			if w.states[observableButtonID].pressed != pressed || (w.capture == observableButtonID) != pressed {
-				t.Errorf("%s: pressed=%t capture=%q, want pressed=%t", step.name, w.states[observableButtonID].pressed, w.capture, pressed)
+			if w.states[observableButtonID].pressed != pressed || w.hasCaptureOn(observableButtonID) != pressed {
+				t.Errorf("%s: pressed=%t capture=%q, want pressed=%t", step.name, w.states[observableButtonID].pressed, w.activeCaptureID(), pressed)
 			}
 		})
 		t.Logf("cycle=%d frame=%s Built=%d Placed=%d Summarized=%d SemanticNodes=%d Repainted=%t", cycle, step.name, m.Built, m.Placed, m.Summarized, m.SemanticNodes, m.Repainted)

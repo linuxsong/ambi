@@ -55,8 +55,8 @@
 //     Canvas (custom drawing with a Painter: Fill*/Stroke*/ClipRect/DrawText/DrawImage
 //     shapes, paths, strokes, gradients, text, and images).
 //   - Behaviour on Div: OnClick, Action, On (action handlers), OnKeyDown,
-//     Focusable, Draggable/OnDrop, OnDrag, OnPointerMove/OnPointerLeave
-//     (hover), OnScroll, ContextMenu (popup
+//     Focusable, Draggable/OnDrop, OnDrag, OnPointerDown/Move/Up/Cancel/Enter/Leave,
+//     OnScroll, ContextMenu (popup
 //     menu; ButtonElement.Menu for menu buttons), OnContextMenu, Tooltip, Modal,
 //     Role and Label (semantics).
 //   - Context in Render, Build and handlers: Cx (Focus, Dispatch,

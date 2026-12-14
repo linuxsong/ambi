@@ -718,8 +718,8 @@ func TestCancelledDragGetsEnd(t *testing.T) {
 	p, _ := h.center("root/h")
 	h.do(func() { h.w.pointer(pe(pDown, p)) })
 	h.do(func() { h.w.pointer(pe(pMove, Point{p.X + 5, p.Y})) })
-	if len(phases) != 3 || phases[2] != DragEnd {
-		t.Fatalf("phases = %v", phases)
+	if len(phases) != 3 || phases[2] != DragCancel {
+		t.Fatalf("phases = %v, want [DragStart DragMove DragCancel]", phases)
 	}
 }
 

@@ -1385,8 +1385,10 @@ func TestAgentHiddenWindowAndFrozenTrayPanelFlush(t *testing.T) {
 					return errors.New("boom")
 				})).Child(
 					Text(fmt.Sprintf("d=%d:c=%d", drv.Get(cx), panelCount)).ID("txt"),
-					Slider("ps", 10, 0, 100).Step(10).Width(120).OnChangeEnd(func(_ *Cx, _ float32) {
-						src.Set(20) // marks Derived dirty without setting needsFrame
+					Div().ID("ps").Width(120).Height(20).OnDrag(func(_ *Cx, e DragEvent) {
+						if e.Phase == DragCancel {
+							src.Set(20) // marks Derived dirty without setting needsFrame
+						}
 					}),
 					Button("pb", "P").OnClick(func(*Cx) { panelCount++ }),
 				)
@@ -1400,8 +1402,8 @@ func TestAgentHiddenWindowAndFrozenTrayPanelFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Start dragging Slider inside panel without releasing, then deactivate so
-	// resetForTrayPanelClose triggers OnChangeEnd -> pending Derived, and settles it cleanly.
+	// Start dragging inside panel without releasing, then close so
+	// resetForTrayPanelClose triggers DragCancel -> pending Derived, and settles it cleanly.
 	b := mustBounds(t, pw, "panelRoot/ps")
 	pw.do(func() {
 		x := b.X + sliderKnob/2 + 0.7*(b.Width-sliderKnob)

@@ -762,7 +762,7 @@ func (e *ColorPickerElement) buildColorArea(
 		area.Opacity(0.5).Cursor(CursorDefault)
 	}
 	if !e.readOnly && !disabled {
-		// 2D SV area keeps default TouchNone when ADR-085 lands; guard against unexpected phases (e.g., future DragCancel rollback).
+		// DragCancel leaves the already-delivered color intact without committing.
 		area.OnDrag(func(cx *Cx, ev DragEvent) {
 			if ev.Phase != DragStart && ev.Phase != DragMove && ev.Phase != DragEnd {
 				return
@@ -889,7 +889,7 @@ func buildColorBarSlider(th *Theme, cfg colorBarSliderConfig) *DivElement {
 			v = max(cfg.minVal, min(cfg.maxVal, v))
 			cfg.onValue(cx, v, true)
 		}
-		// Horizontal slider bars should opt into TouchPanY when ADR-085 lands; guard unexpected phases (e.g., future DragCancel).
+		// DragCancel leaves the already-delivered bar value intact without committing.
 		bar.OnDrag(func(cx *Cx, ev DragEvent) {
 			if ev.Phase != DragStart && ev.Phase != DragMove && ev.Phase != DragEnd {
 				return

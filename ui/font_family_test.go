@@ -32,14 +32,14 @@ func TestStyleAndTextStyleExactLayout(t *testing.T) {
 	}{
 		{"Style", unsafe.Sizeof(Style{}), 312},
 		{"textStyle", unsafe.Sizeof(textStyle{}), 48},
-		{"DivElement", unsafe.Sizeof(DivElement{}), 992},
+		{"DivElement", unsafe.Sizeof(DivElement{}), 984},
 		{"TextElement", unsafe.Sizeof(TextElement{}), 600},
 		{"SelectElement", unsafe.Sizeof(SelectElement{}), 600},
 		{"CheckboxElement", unsafe.Sizeof(CheckboxElement{}), 592},
 		{"ButtonElement", unsafe.Sizeof(ButtonElement{}), 632},
 		{"ImageElement", unsafe.Sizeof(ImageElement{}), 560},
 		{"IconElement", unsafe.Sizeof(IconElement{}), 568},
-		{"nodeBuild", unsafe.Sizeof(nodeBuild{}), 872},
+		{"nodeBuild", unsafe.Sizeof(nodeBuild{}), 864},
 		{"node", unsafe.Sizeof(node{}), 232},
 	}
 	for _, c := range checks {

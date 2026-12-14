@@ -439,7 +439,7 @@ func TestWebViewCompositedRecreationEndsInputSessions(t *testing.T) {
 	h.nextFrame()
 	h.do(func() {
 		w := h.w
-		if w.hosts[id] != old || w.hostCapture != id || w.hostHover != id || w.hostScrollLatch[gestureScroll] != id ||
+		if w.hosts[id] != old || w.activeHostCaptureID() != id || w.hostHover != id || w.hostScrollLatch[gestureScroll] != id ||
 			!w.composing || w.preedit != "你好" || cw.lastTextInput() == nil {
 			t.Error("same-config relayout lost the WebView or its input sessions")
 		}
@@ -449,7 +449,7 @@ func TestWebViewCompositedRecreationEndsInputSessions(t *testing.T) {
 	h.nextFrame()
 	h.do(func() {
 		w := h.w
-		if w.hosts[id] == nil || w.hosts[id] == old || w.focus != id || w.hostCapture != "" || w.hostHover != "" ||
+		if w.hosts[id] == nil || w.hosts[id] == old || w.focus != id || w.activeHostCaptureID() != "" || w.hostHover != "" ||
 			w.hostScrollLatch[gestureScroll] != "" || w.composing || w.preedit != "" || cw.lastTextInput() != nil {
 			t.Error("recreated WebView lost logical focus or retained old input state")
 		}

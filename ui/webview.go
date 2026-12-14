@@ -293,9 +293,13 @@ func (w *windowRuntime) clearHostInteraction(id string) {
 	if w.hostHover == id {
 		w.hostHover = ""
 	}
-	if w.hostCapture == id {
-		w.hostCapture, w.hostCaptureBtn = "", 0
+	for i := range w.pointers {
+		if w.pointers[i].hostCaptureID == id {
+			w.pointers[i].hostCaptureID = ""
+			w.pointers[i].hostButtons = 0
+		}
 	}
+	w.compactPointers()
 	for i := range w.hostScrollLatch {
 		if w.hostScrollLatch[i] == id {
 			w.hostScrollLatch[i] = ""
@@ -466,27 +470,61 @@ func hostLocalPoint(n *node, p Point) (float32, float32) {
 }
 
 func (w *windowRuntime) releaseHostCapture() {
-	id := w.hostCapture
-	btn := w.hostCaptureBtn
-	if id == "" {
-		return
+	type hostRelease struct {
+		id string
+		ev platform.PointerEvent
 	}
-	w.hostCapture = ""
-	w.hostCaptureBtn = 0
-	if w.hosts[id] == nil || !w.hostIsComposited(platform.HostWebView) {
+	var releases []hostRelease
+	for i := range w.pointers {
+		p := &w.pointers[i]
+		if p.hostCaptureID == "" {
+			continue
+		}
+		id := p.hostCaptureID
+		btns := p.hostButtons
+		p.hostCaptureID = ""
+		p.hostButtons = 0
+		if w.hosts[id] != nil && w.hostIsComposited(platform.HostWebView) {
+			snap := p.snapshot()
+			pos := p.lastPos
+			if p.hoverEligible() {
+				pos = w.pointerPos
+			}
+			for _, btn := range [...]platform.PointerButton{
+				platform.PointerButtonPrimary,
+				platform.PointerButtonSecondary,
+				platform.PointerButtonMiddle,
+				platform.PointerButtonBack,
+				platform.PointerButtonForward,
+			} {
+				if btns.Has(PointerButton(btn)) {
+					btns &^= pointerButtonMask(PointerButton(btn))
+					snap.buttons = btns
+					ev := snap.toPlatform(platform.PointerUp, btn, pos)
+					releases = append(releases, hostRelease{id: id, ev: ev})
+				}
+			}
+		}
+	}
+	w.compactPointers()
+	if len(releases) == 0 {
 		return
 	}
 	fwd, ok := w.plat.(platform.HostInputForwarder)
 	if !ok {
 		return
 	}
-	ev := platform.PointerEvent{Phase: platform.PointerUp, Primary: true, Button: btn}
-	if w.presented != nil {
-		if n := w.presented.byID.get(id); n != nil && n.wv != nil {
-			ev.X, ev.Y = hostLocalPoint(n, w.pointerPos)
+	for _, r := range releases {
+		if w.closed {
+			return
 		}
+		if w.presented != nil {
+			if n := w.presented.byID.get(r.id); n != nil && n.wv != nil {
+				r.ev.X, r.ev.Y = hostLocalPoint(n, Point{r.ev.X, r.ev.Y})
+			}
+		}
+		fwd.HostPointer(r.id, r.ev)
 	}
-	fwd.HostPointer(id, ev)
 }
 
 func (w *windowRuntime) leaveHostHover(mods platform.Modifiers) {
@@ -625,7 +663,7 @@ func (b *builder) buildWebView(e *WebViewElement, parent *node, owner View, scop
 	interactive := !n.disabled
 	refine(interactive && st.hovered, e.st.hover)
 	refine(focused, e.st.focus)
-	refine(interactive && st.pressed && st.hovered, e.st.active)
+	refine(interactive && st.pressed && (st.hovered || b.w.touchActive(n.id)), e.st.active)
 	refine(n.disabled, e.st.disabled)
 	n.hidden = s.hidden || (parent != nil && parent.hidden)
 	if n.hasPaintBindings() {
@@ -1628,10 +1666,10 @@ func (w *windowRuntime) hostEvent(id string, raw any) {
 	case platform.WebViewEventCursor:
 		if st.cursor != ev.Cursor || !st.hasCursor {
 			st.cursor, st.hasCursor = ev.Cursor, true
-			if w.plat != nil && w.presented != nil && w.pointerIn && w.scrollDrag == "" && !w.isModalBlocked() {
+			if w.plat != nil && w.presented != nil && w.pointerIn && !w.hasScrollDrag() && !w.isModalBlocked() {
 				hit := w.presented.hitTest(w.pointerPos)
-				if w.hostCapture != "" {
-					if cn := w.presented.byID.get(w.hostCapture); cn != nil && w.compositedHostForwarder(cn) != nil {
+				if hc := w.activeHostCaptureID(); hc != "" {
+					if cn := w.presented.byID.get(hc); cn != nil && w.compositedHostForwarder(cn) != nil {
 						hit = cn
 					}
 				}

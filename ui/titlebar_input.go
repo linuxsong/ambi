@@ -39,7 +39,7 @@ func (f *frame) windowRegion(hit *node, p Point) (windowRegion, *node) {
 		if n.windowControl != 0 {
 			return windowControl, n
 		}
-		if pointerPressTarget(n) || dragSourceTarget(n) || n.kind == kindWebView {
+		if pointerPressTarget(n) || dragSourceTarget(n) || n.kind == kindWebView || (n.pointer != nil && n.pointer.onDown != nil) {
 			return windowContent, nil
 		}
 		if n.movesWindow {
@@ -55,7 +55,7 @@ func (f *frame) windowRegion(hit *node, p Point) (windowRegion, *node) {
 	return windowContent, nil
 }
 
-func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
+func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point, pointerID int) {
 	t := w.titleBar
 	first := t.firstPress
 	t.firstPress = time.Time{}
@@ -80,14 +80,17 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 	case platform.PointerButtonSecondary:
 		t.window.TitleBarGesture(platform.TitleBarSecondaryClick, p.X, p.Y)
 	case platform.PointerButtonMiddle:
-		w.middlePress = ""
+		w.clearMiddlePress(pointerID)
 		t.window.TitleBarGesture(platform.TitleBarMiddleClick, p.X, p.Y)
 	}
 }
 
-func (w *windowRuntime) moveFromTitleBar(p Point) bool {
+func (w *windowRuntime) moveFromTitleBar(pointerID int, p Point) bool {
 	t := w.titleBar
 	if t == nil || !t.moveArmed {
+		return false
+	}
+	if ptr := w.findPointer(pointerID); ptr == nil || !ptr.titleBarMove {
 		return false
 	}
 	dx, dy := p.X-t.moveStart.X, p.Y-t.moveStart.Y
@@ -107,9 +110,28 @@ func (w *windowRuntime) moveFromTitleBar(p Point) bool {
 func (w *windowRuntime) cancelTitleBarPress() {
 	w.titleBar.moveArmed = false
 	w.titleBar.firstPress = time.Time{}
-	w.scrollDrag = ""
+	w.clearScrollDragTarget()
 	w.cancelDrag()
-	if id := w.releasePress(false); id != "" {
-		w.clearCaptureState(id)
+	for i := range w.pointers {
+		p := &w.pointers[i]
+		p.titleBarMove = false
+		if p.ownerID != "" {
+			id := p.ownerID
+			p.ownerID = ""
+			p.ownerButton = PointerButtonNone
+			p.dragStarted = false
+			p.dragOwnerID = ""
+			w.endSelecting(id)
+			w.syncPressedState(id, false)
+			w.clearCaptureState(id)
+		}
+		if p.explicitCaptureID != "" {
+			id := p.explicitCaptureID
+			p.explicitCaptureID = ""
+			p.explicitButton = PointerButtonNone
+			w.syncPressedState(id, false)
+			w.clearCaptureState(id)
+		}
 	}
+	w.compactPointers()
 }

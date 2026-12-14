@@ -544,7 +544,7 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	root.defaults = def
 
 	if !e.readOnly && !disabled {
-		root.OnPointerLeave(func(cx *Cx) {
+		root.OnPointerLeave(func(cx *Cx, _ PointerEvent) {
 			st, ok := storage.comp.(rangeCalendarState)
 			if ok && !st.hovered.IsZero() {
 				st.hovered = Date{}
@@ -894,7 +894,7 @@ func (e *RangeCalendarElement) dayCell(
 	}
 
 	if !dayState.Disabled && !e.readOnly {
-		cell.OnPointerMove(func(cx *Cx, _ PointerEvent) {
+		cell.OnPointerMove(func(cx *Cx, _ PointerEvent) bool {
 			st := storage.comp.(rangeCalendarState)
 			if st.hovered != day {
 				st.hovered = day
@@ -903,6 +903,7 @@ func (e *RangeCalendarElement) dayCell(
 					cx.w.markDirty()
 				}
 			}
+			return false
 		})
 	}
 	if !dayState.Disabled && (dayState.Unavailable || !e.readOnly) {

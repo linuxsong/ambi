@@ -57,6 +57,9 @@ func (w *windowRuntime) verifyStyleState(n *node) divStyleState {
 	state := divStyleState{Disabled: n.disabled, Focused: w.focus == n.id}
 	if st := w.states[n.id]; st != nil {
 		state.Hovered, state.Pressed = st.hovered, st.pressed
+		if !n.disabled && w.touchActive(n.id) {
+			state.TouchActive = true
+		}
 		state.Dragging, state.DragOver = st.dragging, st.dragOver
 	}
 	return state

@@ -87,10 +87,11 @@ func (p *probe) Render(cx *ui.Cx) ui.Element {
 	}
 	w := p.wheel
 	return ui.Div().ID("probe").Column().Gap(8).PaddingX(16).PaddingY(16).Background(th.Background).
-		OnPointerMove(func(_ *ui.Cx, e ui.PointerEvent) {
+		OnPointerMove(func(_ *ui.Cx, e ui.PointerEvent) bool {
 			p.moves++
 			p.moveX, p.moveY = e.X, e.Y
 			fmt.Fprintf(os.Stderr, "inputprobe: move %.1f,%.1f\n", e.X, e.Y)
+			return true
 		}).
 		OnWheel(func(cx *ui.Cx, e ui.WheelEvent) bool {
 			p.recordWheel(e)

@@ -932,7 +932,7 @@ func TestButtonLoadingPressTimingNoCaptureOrSubmit(t *testing.T) {
 		must(t, err)
 		h.PressAt(pt.X, pt.Y)
 		var capID string
-		h.do(func() { capID = h.w.capture })
+		h.do(func() { capID = h.w.activeCaptureID() })
 		if capID != "" {
 			t.Fatalf("pressing busy %s established capture %q, want empty", id, capID)
 		}
@@ -960,13 +960,13 @@ func TestButtonLoadingPressTimingNoCaptureOrSubmit(t *testing.T) {
 		must(t, err)
 		h.PressAt(pt.X, pt.Y)
 		var capID string
-		h.do(func() { capID = h.w.capture })
+		h.do(func() { capID = h.w.activeCaptureID() })
 		if capID != id {
 			t.Fatalf("pressing idle %s captured %q, want %q", id, capID, id)
 		}
 		loading = true
 		rerenderView(h, v)
-		h.do(func() { capID = h.w.capture })
+		h.do(func() { capID = h.w.activeCaptureID() })
 		if capID != "" {
 			t.Fatalf("entering busy on captured %s retained capture %q", id, capID)
 		}

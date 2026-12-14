@@ -1078,9 +1078,9 @@ func TestWindowModalInterruptAndWebViewEscape(t *testing.T) {
 		if h.w.composing || h.w.preedit != "" {
 			t.Errorf("IME composition not cleared: composing=%v preedit=%q", h.w.composing, h.w.preedit)
 		}
-		if h.w.capture != "" || h.w.dnd != nil || len(h.w.hoverChain) != 0 || h.w.tooltip != "" {
+		if cap := h.w.activeCaptureID(); cap != "" || h.w.dnd != nil || len(h.w.hoverChain) != 0 || h.w.tooltip != "" {
 			t.Errorf("transients not cleared: capture=%q dnd=%v hover=%v tip=%q",
-				h.w.capture, h.w.dnd, h.w.hoverChain, h.w.tooltip)
+				cap, h.w.dnd, h.w.hoverChain, h.w.tooltip)
 		}
 		if popoverOpen {
 			t.Error("dismissible popover not dismissed by interruptForModalBlock")
@@ -2339,21 +2339,23 @@ func TestWindowModalInterruptDragHostCaptureAndScrollDrag(t *testing.T) {
 	h.do(func() {
 		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 20, Y: 20, Clicks: 1})
 		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 40, Y: 20})
-		h.w.scrollDrag = "fake-scroll"
-		h.w.scrollDragX = true
+		sptr := h.w.ensureDownPointer(99, PointerMouse, true, Point{}, platform.PointerEvent{Button: platform.PointerButtonPrimary}, nil)
+		sptr.scrollDragID = "fake-scroll"
+		sptr.scrollDragX = true
 		modal = h.app.OpenWindow(WindowOptions{
 			Title: "Modal", Parent: h.Window(), Kind: WindowKindDialog, Modal: WindowModalityWindow,
 		}, emptyView())
-		if h.w.capture != "" || h.w.scrollDrag != "" || h.w.scrollDragX {
+		if cap := h.w.activeCaptureID(); cap != "" || h.w.hasScrollDrag() {
+			sd, sdX, _ := h.w.scrollDragTarget()
 			t.Errorf("interruptForModalBlock left capture=%q scrollDrag=%q scrollDragX=%v",
-				h.w.capture, h.w.scrollDrag, h.w.scrollDragX)
+				cap, sd, sdX)
 		}
 		if st := h.w.states["root/drag-el"]; st != nil && st.pressed {
 			t.Errorf("drag-el stayed pressed after interruptForModalBlock")
 		}
 	})
-	if len(dragPhases) == 0 || dragPhases[len(dragPhases)-1] != DragEnd {
-		t.Fatalf("OnDrag did not receive DragEnd on modal block: phases=%v", dragPhases)
+	if len(dragPhases) == 0 || dragPhases[len(dragPhases)-1] != DragCancel {
+		t.Fatalf("OnDrag did not receive DragCancel on modal block: phases=%v", dragPhases)
 	}
 	h.Run(func(*App) { modal.Close() })
 
@@ -2368,8 +2370,8 @@ func TestWindowModalInterruptDragHostCaptureAndScrollDrag(t *testing.T) {
 	hc.do(func() {
 		hc.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 45, Y: 35})
 		hc.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonSecondary, X: 45, Y: 35, Clicks: 1})
-		if hc.w.hostCapture != "cwv" || hc.w.hostCaptureBtn != platform.PointerButtonSecondary {
-			t.Fatalf("composited WebView did not capture right button: capture=%q btn=%v", hc.w.hostCapture, hc.w.hostCaptureBtn)
+		if p0 := hc.w.findPointer(0); p0 == nil || p0.hostCaptureID != "cwv" || !p0.hostButtons.Has(PointerButtonSecondary) {
+			t.Fatalf("composited WebView did not capture right button: ptr=%+v", p0)
 		}
 	})
 	beforePtr := len(comp.pointers)
@@ -2504,12 +2506,12 @@ func TestWindowModalInterruptReentrantCloseGuards(t *testing.T) {
 		popOpen := false
 		docView := newView(func(*Cx) Element {
 			col := Div().ID("root").Width(300).Height(200).
-				OnPointerLeave(func(*Cx) { leaves++ }).
+				OnPointerLeave(func(*Cx, PointerEvent) { leaves++ }).
 				Child(
 					Div().ID("drag").Width(120).Height(40).
-						OnPointerLeave(func(*Cx) { leaves++ }).
+						OnPointerLeave(func(*Cx, PointerEvent) { leaves++ }).
 						OnDrag(func(_ *Cx, ev DragEvent) {
-							if ev.Phase == DragEnd {
+							if ev.Phase == DragCancel {
 								dragEnds++
 								doc.Close()
 							}
@@ -2539,8 +2541,8 @@ func TestWindowModalInterruptReentrantCloseGuards(t *testing.T) {
 		popOpen = true
 		doc.rt.invalidate(docView)
 		doc.rt.produceFrame(true)
-		if doc.rt.capture != "root/drag" || len(doc.rt.presented.root.children) < 2 {
-			t.Fatalf("precondition failed: capture=%q layers=%d", doc.rt.capture, len(doc.rt.presented.root.children))
+		if doc.rt.activeCaptureID() != "root/drag" || len(doc.rt.presented.root.children) < 2 {
+			t.Fatalf("precondition failed: capture=%q layers=%d", doc.rt.activeCaptureID(), len(doc.rt.presented.root.children))
 		}
 		syncsBefore := len(docPlat.syncedHosts)
 
@@ -2576,10 +2578,10 @@ func TestWindowModalInterruptReentrantCloseGuards(t *testing.T) {
 		h.do(func() {
 			doc = h.app.OpenWindow(WindowOptions{Title: "Doc", Width: 300, Height: 200}, newView(func(*Cx) Element {
 				col := Div().ID("outer").Width(300).Height(200).
-					OnPointerLeave(func(*Cx) { outerLeaves++ }).
+					OnPointerLeave(func(*Cx, PointerEvent) { outerLeaves++ }).
 					Child(
 						Div().ID("inner").Width(120).Height(40).
-							OnPointerLeave(func(*Cx) {
+							OnPointerLeave(func(*Cx, PointerEvent) {
 								innerLeaves++
 								doc.Close()
 							}),

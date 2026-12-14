@@ -151,7 +151,7 @@ func TestScrollbarRenderFailurePublishesHitSnapshot(t *testing.T) {
 		}
 		w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: point.X, Y: point.Y})
 		w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: point.X, Y: point.Y, Clicks: 1, Button: platform.PointerButtonPrimary})
-		if w.scrollDrag != "" {
+		if sd, _, _ := w.scrollDragTarget(); sd != "" {
 			t.Error("uncommitted reveal intercepted a click")
 		}
 		w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: point.X, Y: point.Y, Clicks: 1, Button: platform.PointerButtonPrimary})
@@ -165,7 +165,7 @@ func TestScrollbarRenderFailurePublishesHitSnapshot(t *testing.T) {
 			t.Error("committed reveal did not restore the track")
 		}
 		w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: point.X, Y: point.Y, Clicks: 1, Button: platform.PointerButtonPrimary})
-		if w.scrollDrag != "scroll" {
+		if sd, _, _ := w.scrollDragTarget(); sd != "scroll" {
 			t.Error("visible track did not capture the pointer")
 		}
 		w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: point.X, Y: point.Y, Clicks: 1, Button: platform.PointerButtonPrimary})
@@ -348,7 +348,7 @@ func TestScrollbarPolicySwitchKeepsZoomedDrag(t *testing.T) {
 	h.do(func() {
 		w := h.w
 		f := w.presented
-		if w.scrollDrag != "scroll" || w.scrollbarTimer != nil || f.byID.get("scroll").viewport(f.scale) != viewport {
+		if sd, _, _ := w.scrollDragTarget(); sd != "scroll" || w.scrollbarTimer != nil || f.byID.get("scroll").viewport(f.scale) != viewport {
 			t.Error("auto policy interrupted drag or changed its viewport")
 		}
 		w.app.setScrollbarPreference(platform.ScrollbarAlways)
@@ -577,7 +577,7 @@ func TestScrollbarVisibilityTracks(t *testing.T) {
 					}
 					h.w.pointer(platform.PointerEvent{Phase: phase, Primary: true, X: point.X, Y: point.Y, Button: btn, Clicks: 1})
 				}
-				if h.w.scrollDrag != "" || h.w.scrollbarHover(f).id != "" {
+				if sd, _, _ := h.w.scrollDragTarget(); sd != "" || h.w.scrollbarHover(f).id != "" {
 					t.Error("hidden track captured a press or proximity")
 				}
 			})
@@ -615,7 +615,7 @@ func TestScrollbarVisibilityStateAndDrag(t *testing.T) {
 		n := h.w.presented.byID.get("probe")
 		p := h.w.presented.windowThumb(n).Center()
 		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary})
-		if h.w.scrollDrag != n.id {
+		if sd, _, _ := h.w.scrollDragTarget(); sd != n.id {
 			t.Error("forced-visible axis could not start a drag")
 		}
 		hide = true
@@ -624,7 +624,7 @@ func TestScrollbarVisibilityStateAndDrag(t *testing.T) {
 	h.do(func() {
 		f := h.w.presented
 		n := f.byID.get("probe")
-		if h.w.scrollDrag != "" || f.scrollbars.held(n.id, scrollbarVertical) || f.scrollbars.axes[n.id] != (scrollbarPair{}) {
+		if sd, _, _ := h.w.scrollDragTarget(); sd != "" || f.scrollbars.held(n.id, scrollbarVertical) || f.scrollbars.axes[n.id] != (scrollbarPair{}) {
 			t.Error("switching to Hidden did not discard the drag, hover and fade")
 		}
 		if _, ok := f.windowHScrollbar(n); ok {

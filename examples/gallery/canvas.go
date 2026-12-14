@@ -279,10 +279,11 @@ func (p *canvasPage) chart(th *ui.Theme) *ui.DivElement {
 			pt.FillCircle(x, y, 3.5, th.Accent)
 		}
 	}).ID("chart").Height(180).WidthFull().
-		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) {
+		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) bool {
 			p.hover, p.hx, p.hy, p.wx, p.wy, p.width = true, e.LocalX, e.LocalY, e.X, e.Y, e.Width
+			return true
 		}).
-		OnPointerLeave(func(cx *ui.Cx) { p.hover = false })
+		OnPointerLeave(func(cx *ui.Cx, _ ui.PointerEvent) { p.hover = false })
 	if p.hover {
 		i, v := p.sample(p.hx)
 		tip := ui.Div().ID("tip").Column().PaddingX(8).PaddingY(4).Radius(6).Background(th.Text).TextColor(th.Background).TextRole(ui.TextRoleCaption).

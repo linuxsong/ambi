@@ -173,6 +173,13 @@ func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
 	drag := sliderDragFor(b, full, true)
 	d.onDrag = func(cx *Cx, e DragEvent) {
 		st := cx.w.state(full)
+		if e.Phase == DragCancel {
+			st.thumb = rangeThumbNone
+			if st.comp == drag {
+				st.clearSliderDrag()
+			}
+			return
+		}
 		at, span, delta := sliderAxis(e, s.vertical, cx.LayoutDirection())
 		if e.Phase == DragStart {
 			st.thumb = rangeThumbNone

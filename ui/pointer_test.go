@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func deepHoverBranches(depth int) ([]string, []string) {
@@ -29,18 +31,18 @@ func TestHoverDeepChainChanges(t *testing.T) {
 	w.nextGen()
 	for _, id := range old {
 		w.state(id)
-		f.byID.base[id] = &node{nodeBuild: &nodeBuild{id: id, onPointerLeave: func(*Cx) {}}}
+		f.byID.base[id] = &node{nodeBuild: &nodeBuild{id: id, pointer: &pointerSpec{onLeave: func(*Cx, PointerEvent) {}}}}
 	}
 	for _, id := range entered {
 		f.byID.base[id] = &node{nodeBuild: &nodeBuild{id: id, buildFlags: nodeHoverStyle}}
 	}
 	w.setHoverChain(old)
-	w.capture = entered[1]
+	w.ensureDownPointer(0, PointerMouse, true, Point{}, platform.PointerEvent{Button: platform.PointerButtonPrimary}, nil).ownerID = entered[1]
 	w.setHoverChain(next)
 	w.setHoverChain(next)
 	for _, id := range entered {
 		st := w.states[id]
-		if st == nil || st.seen != w.gen || st.pressed != (id == w.capture) || st.ver != 1 {
+		if st == nil || st.seen != w.gen || st.pressed != (id == entered[1]) || st.ver != 1 {
 			t.Fatalf("incorrect initial state for %s", id)
 		}
 	}

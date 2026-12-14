@@ -831,8 +831,8 @@ func TestSplitResizeEndEvents(t *testing.T) {
 	}
 	update(h, v, func() { show = false })
 	h.ReleaseAt(108, 20)
-	if !slices.Equal(ends, []float32{105}) {
-		t.Errorf("cancelled drag ends = %v", ends)
+	if len(ends) != 0 {
+		t.Errorf("cancelled drag ends = %v, want empty", ends)
 	}
 	noErrors(t, h)
 }
@@ -918,8 +918,8 @@ func TestSplitDividerCancelledDragFeedback(t *testing.T) {
 
 	update(h, v, func() { show = false }) // Remove the captured divider while keeping the Split mounted.
 	update(h, v, func() { show = true })
-	if !slices.Equal(ends, []float32{115}) {
-		t.Errorf("cancelled drag ends = %v, want [115]", ends)
+	if len(ends) != 0 {
+		t.Errorf("cancelled drag ends = %v, want empty", ends)
 	}
 	checkSplitWidth(t, h, "w/a", 115)
 	checkSplitDividerBackground(t, h, id, "restored with pointer over divider", h.w.app.theme.SurfaceHover)

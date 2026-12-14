@@ -276,12 +276,12 @@ func (v *xyView) render(cx *ui.Cx, ref *ui.Ref) ui.Element {
 			v.plot, v.plotGen = p, gen
 		}
 	}).ID("plot").Ref(ref).Grow(1).MinWidth(0).MinHeight(0).
-		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) { v.pointer(m, measured, e.LocalX, e.LocalY) }).
-		OnPointerLeave(func(cx *ui.Cx) { v.hovering = false })
+		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) bool { v.pointer(m, measured, e.LocalX, e.LocalY); return true }).
+		OnPointerLeave(func(cx *ui.Cx, _ ui.PointerEvent) { v.hovering = false })
 	if m.onBrush != nil || m.onClick != nil {
 		canvas.OnDrag(func(cx *ui.Cx, e ui.DragEvent) {
-			// Unmounting queues a final DragEnd even if the owner stays mounted.
-			if e.Phase == ui.DragEnd && ref.ID() == "" {
+			// Cancelling or unmounting drops active brush state cleanly.
+			if e.Phase == ui.DragCancel || (e.Phase == ui.DragEnd && ref.ID() == "") {
 				v.drag = dragNone
 				return
 			}
@@ -393,6 +393,8 @@ func (v *xyView) dragged(cx *ui.Cx, m *model, p *plot, e ui.DragEvent) {
 		if v.drag == dragActive {
 			v.bx1 = p.clampX(e.LocalX)
 		}
+	case ui.DragCancel:
+		v.drag = dragNone
 	case ui.DragEnd:
 		was := v.drag
 		v.drag = dragNone

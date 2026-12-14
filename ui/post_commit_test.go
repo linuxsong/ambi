@@ -305,7 +305,7 @@ func TestPostCommitRepaintDoesNotPublishSlotsAndDrains(t *testing.T) {
 				PaintStyle(func(at FrameClock, s *Style) {
 					s.Background(valueReadDuringRepaint.Get(at))
 				}).
-				OnPointerLeave(func(cx *Cx) {
+				OnPointerLeave(func(cx *Cx, _ PointerEvent) {
 					log = append(log, "OnPointerLeave")
 					if win.rt.commitPhase != phaseDraining {
 						t.Errorf("OnPointerLeave commitPhase = %d, want phaseDraining", win.rt.commitPhase)
@@ -379,9 +379,9 @@ func TestPostCommitRepaintDoesNotPublishSlotsAndDrains(t *testing.T) {
 	}
 
 	// Mutate box node leave callback to also attach an inner idle:false waiter during drain.
-	origLeave := boxNode.onPointerLeave
-	boxNode.onPointerLeave = func(cx *Cx) {
-		origLeave(cx)
+	origLeave := boxNode.pointer.onLeave
+	boxNode.pointer.onLeave = func(cx *Cx, ev PointerEvent) {
+		origLeave(cx, ev)
 		win.rt.addWaiter(&waiter{
 			afterRev: win.rt.semRev - 1,
 			idle:     false,
@@ -864,9 +864,9 @@ func TestPostCommitSameFrameOrderingAndDragEndCoords(t *testing.T) {
 			// Offset child so LocalX/LocalY differ from window X/Y.
 			root.Child(Div().ID("pad").Height(40))
 			root.Child(Div().ID("drag").Width(120).Height(40).OnDrag(func(_ *Cx, e DragEvent) {
-				if e.Phase == DragEnd {
+				if e.Phase == DragCancel {
 					dragEv = e
-					order = append(order, "DragEnd")
+					order = append(order, "DragCancel")
 				}
 			}))
 		}
@@ -876,7 +876,7 @@ func TestPostCommitSameFrameOrderingAndDragEndCoords(t *testing.T) {
 			}).
 			Child(Div().Height(scrollContentH).Shrink(0)))
 		root.Child(Div().ID("hover").Width(80).Height(30).
-			OnPointerLeave(func(*Cx) {
+			OnPointerLeave(func(*Cx, PointerEvent) {
 				order = append(order, "OnPointerLeave")
 			}))
 		return root
@@ -905,13 +905,17 @@ func TestPostCommitSameFrameOrderingAndDragEndCoords(t *testing.T) {
 		if !slices.Contains(h.w.hoverChain, "root/hover") {
 			t.Fatalf("precondition: hoverChain = %v, want root/hover", h.w.hoverChain)
 		}
-		h.w.capture = "root/drag"
-		h.w.dragStart = Point{X: 10, Y: 45}
-		h.w.pointerPos = Point{X: 30, Y: dragBounds.Y + 15}
+		ptr := h.w.ensureDownPointer(0, PointerMouse, true, Point{X: 10, Y: 45}, platform.PointerEvent{Button: platform.PointerButtonPrimary}, nil)
+		ptr.ownerID = "root/drag"
+		ptr.ownerButton = PointerButtonPrimary
+		ptr.dragOwnerID = "root/drag"
+		ptr.dragStarted = true
+		ptr.lastPos = Point{X: 30, Y: dragBounds.Y + 15}
+		h.w.pointerPos = ptr.lastPos
 		h.w.pointerIn = true
 
 		// Next frame: boundary 1 triggers OnError (focusAsked missing), then onBlur (focusWant=root/other),
-		// DragEnd (uses prev@scale=2), OnScroll (scrollMax grew 300->400), OnSizeChange (pass 3 final),
+		// DragCancel (uses prev@scale=2), OnScroll (scrollMax grew 300->400), OnSizeChange (pass 3 final),
 		// and OnPointerLeave (pointer moved outside root/hover)!
 		step = 1
 		sizerW = 110
@@ -921,12 +925,13 @@ func TestPostCommitSameFrameOrderingAndDragEndCoords(t *testing.T) {
 		h.w.scale = 1
 		h.w.focusAsked = "missing-err"
 		h.w.focusWant = "root/other"
-		h.w.pointerPos = Point{X: 280, Y: dragBounds.Y + 15}
+		ptr.lastPos = Point{X: 280, Y: dragBounds.Y + 15}
+		h.w.pointerPos = ptr.lastPos
 		order = nil
 		h.w.invalidate(v)
 		h.w.produceFrame(true)
 
-		wantOrder := []string{"OnError", "onBlur", "DragEnd", "OnScroll", "OnSizeChange:130x20", "OnPointerLeave"}
+		wantOrder := []string{"OnError", "onBlur", "DragCancel", "OnScroll", "OnSizeChange:130x20", "OnPointerLeave"}
 		if !slices.Equal(order, wantOrder) {
 			t.Fatalf("same-frame callback order = %v, want %v", order, wantOrder)
 		}
@@ -946,9 +951,9 @@ func TestPostCommitPointerLeaveSkipsDeletedNodes(t *testing.T) {
 	showChild := true
 	var left []string
 	v := newView(func(cx *Cx) Element {
-		parent := Div().ID("parent").Width(120).Height(80).OnPointerLeave(func(*Cx) { left = append(left, "parent") })
+		parent := Div().ID("parent").Width(120).Height(80).OnPointerLeave(func(*Cx, PointerEvent) { left = append(left, "parent") })
 		if showChild {
-			parent.Child(Div().ID("child").Width(60).Height(40).OnPointerLeave(func(*Cx) { left = append(left, "child") }))
+			parent.Child(Div().ID("child").Width(60).Height(40).OnPointerLeave(func(*Cx, PointerEvent) { left = append(left, "child") }))
 		}
 		return Div().ID("root").Width(200).Height(200).Child(parent)
 	})
@@ -3381,7 +3386,7 @@ func TestPostCommitDrainingReentrantProduceFrameIsolation(t *testing.T) {
 
 		v := newView(func(*Cx) Element {
 			return Div().ID("root").Column().Width(200).Height(120).Child(
-				Div().ID("box").Width(80).Height(30).OnPointerLeave(func(*Cx) {
+				Div().ID("box").Width(80).Height(30).OnPointerLeave(func(*Cx, PointerEvent) {
 					leftGot = append(leftGot, "left")
 				}),
 				TextField("tf", "").Height(30).OnChange(func(_ *Cx, s string) {
@@ -3400,7 +3405,7 @@ func TestPostCommitDrainingReentrantProduceFrameIsolation(t *testing.T) {
 		win.rt.preedit = "abc"
 		win.rt.commitPhase = phaseDraining
 		win.rt.reportCommitErrors(errors.New("sync-in-draining"))
-		win.rt.pointerLeft([]string{"root/box"}, nil)
+		win.rt.pointerLeftAndEntered([]string{"root/box"}, nil, pointerSnapshot{typ: PointerMouse, primary: true}, Point{})
 		win.rt.hostEvent("root/wv", platform.WebViewEvent{Kind: platform.WebViewEventLoad, URL: "https://sync.example"})
 		win.rt.leavePreeditTo("root", nil)
 		win.rt.commitPhase = phaseIdle
@@ -3805,7 +3810,7 @@ func TestPostCommitNestedCommitDrainPanicRestoresOuterState(t *testing.T) {
 			return Div().ID("root").Column().Width(200).Height(120).Child(
 				Div().ID("box").Width(80).Height(40).Background(White).
 					HoverStyle(func(s *Style) { s.Background(Black) }).
-					OnPointerLeave(func(*Cx) {
+					OnPointerLeave(func(*Cx, PointerEvent) {
 						if triggerLeavePanic {
 							panic("inner drain panic")
 						}
@@ -4045,7 +4050,7 @@ func TestPostCommitPreservesWithThemeLocalScope(t *testing.T) {
 						col.Child(
 							Div().ID("hoverbox").Width(80).Height(32).Background(White).
 								HoverStyle(func(s *Style) { s.Background(Black) }).
-								OnPointerLeave(func(cx *Cx) {
+								OnPointerLeave(func(cx *Cx, _ PointerEvent) {
 									leaveTh = cx.Theme()
 									leavePhase = cx.w.commitPhaseKind()
 								}),
@@ -4177,7 +4182,7 @@ func TestPostCommitPreservesWithThemeLocalScope(t *testing.T) {
 			}
 			child := Div().ID("drag-child").Width(120).Height(50).Background(White).
 				OnDrag(func(cx *Cx, ev DragEvent) {
-					if ev.Phase == DragEnd {
+					if ev.Phase == DragCancel {
 						dragEndTh = cx.Theme()
 						dragPhase = cx.w.commitPhaseKind()
 					}
@@ -4639,7 +4644,7 @@ func TestPostCommitDragEndPanicCleansCancelState(t *testing.T) {
 			d.Child(Div().ID("drag").Width(80).Height(40).
 				HoverStyle(func(s *Style) { s.Background(Black) }).
 				OnDrag(func(_ *Cx, ev DragEvent) {
-					if ev.Phase == DragEnd {
+					if ev.Phase == DragCancel {
 						sawRestoredState = win.rt.states["root/drag"] != nil
 						panic("drag-end-boom")
 					}
@@ -4657,8 +4662,8 @@ func TestPostCommitDragEndPanicCleansCancelState(t *testing.T) {
 	win.rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10})
 	win.rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10, Button: platform.PointerButtonPrimary})
 	win.rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dragNode.bounds.X + 20, Y: dragNode.bounds.Y + 15})
-	if win.rt.capture != "root/drag" || win.rt.states["root/drag"] == nil {
-		t.Fatalf("capture=%q state=%v before cancel, want root/drag and non-nil", win.rt.capture, win.rt.states["root/drag"])
+	if win.rt.activeCaptureID() != "root/drag" || win.rt.states["root/drag"] == nil {
+		t.Fatalf("capture=%q state=%v before cancel, want root/drag and non-nil", win.rt.activeCaptureID(), win.rt.states["root/drag"])
 	}
 
 	showDrag = false
@@ -4677,8 +4682,8 @@ func TestPostCommitDragEndPanicCleansCancelState(t *testing.T) {
 	if win.rt.states["root/drag"] != nil {
 		t.Fatalf("cancelState leaked into w.states after DragEnd panic: %+v", win.rt.states["root/drag"])
 	}
-	if win.rt.capture != "" || win.rt.commitPhase != phaseIdle {
-		t.Fatalf("post-panic capture=%q phase=%#x, want empty/phaseIdle", win.rt.capture, win.rt.commitPhase)
+	if cap := win.rt.activeCaptureID(); cap != "" || win.rt.commitPhase != phaseIdle {
+		t.Fatalf("post-panic capture=%q phase=%#x, want empty/phaseIdle", cap, win.rt.commitPhase)
 	}
 }
 

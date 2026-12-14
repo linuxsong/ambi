@@ -443,14 +443,7 @@ func (w *windowRuntime) interruptForModalBlock() {
 	w.cancelComposition()
 	w.cancelTextClick()
 	w.cancelDrag()
-	if w.scrollDrag != "" {
-		w.scrollDrag = ""
-		w.scrollDragX = false
-		w.markDirty()
-	}
-	w.middlePress = ""
-	w.linkPress.id = ""
-	w.suppressPress = false
+	w.clearScrollDragTarget()
 	w.typed = typeahead{}
 	w.wheelLatch = [2]string{}
 	w.wheelScrolled = false
@@ -460,7 +453,7 @@ func (w *windowRuntime) interruptForModalBlock() {
 	if w.titleBar != nil {
 		w.titleBar.moveArmed = false
 	}
-	captureID := w.releasePress(true)
+	retired := w.retireAllPointers()
 	w.pointerIn = false
 	w.scheduleTooltip("")
 	if w.plat != nil {
@@ -477,16 +470,9 @@ func (w *windowRuntime) interruptForModalBlock() {
 	// Run user-visible teardown callbacks with re-entrant close guards after
 	// every step so a callback closing w never delivers later callbacks or
 	// calls into a closed platform window.
-	if captureID != "" {
-		if w.presented != nil {
-			if old := w.presented.byID.get(captureID); old != nil && old.onDrag != nil {
-				w.drag(old, DragEnd, w.pointerPos)
-				if w.closed {
-					return
-				}
-			}
-		}
-		w.clearCaptureState(captureID)
+	w.dispatchRetiredPointers(retired, nil, false)
+	if w.closed {
+		return
 	}
 	w.setHoverChain(nil)
 	if w.closed {
@@ -723,9 +709,7 @@ func (w *windowRuntime) hideSelf() {
 	if w.closed {
 		return
 	}
-	if captureID := w.releasePress(true); captureID != "" {
-		w.clearCaptureState(captureID)
-	}
+	w.cancelPressCapturesForHide()
 	w.pauseSurfaceRetry()
 	w.cancelAllWebPopups()
 	if w.hasWebCards() {

@@ -288,8 +288,7 @@ func TestTrayPanelStatePreservationAndCleanReset(t *testing.T) {
 	pw.do(func() {
 		scrollBefore = pw.rt().states["root/list"].scroll.Y
 		pw.rt().preeditInput("nihao", 5)
-		pw.rt().capture = "root/hold"
-		pw.rt().state("root/hold").setPressed(true)
+		pw.rt().capturePress(&node{nodeBuild: &nodeBuild{id: "root/hold"}})
 		pw.rt().dnd = &dndState{src: "root/hold", active: true}
 	})
 	if scrollBefore <= 0 {
@@ -304,8 +303,8 @@ func TestTrayPanelStatePreservationAndCleanReset(t *testing.T) {
 		if rt.composing || rt.preedit != "" {
 			t.Errorf("preedit not cleared on close: composing=%v preedit=%q", rt.composing, rt.preedit)
 		}
-		if rt.capture != "" || rt.states["root/hold"].pressed {
-			t.Errorf("capture/pressed not cleared on close: capture=%q", rt.capture)
+		if cap := rt.activeCaptureID(); cap != "" || rt.states["root/hold"].pressed {
+			t.Errorf("capture/pressed not cleared on close: capture=%q", cap)
 		}
 		if rt.dnd != nil {
 			t.Errorf("dnd not cleared on close: %+v", rt.dnd)
@@ -3160,7 +3159,7 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 				Div().ID("dragger").Height(30).OnDrag(func(_ *Cx, e DragEvent) {
 					dragPhases = append(dragPhases, e.Phase)
 				}),
-				Div().ID("hoverer").Height(30).Tooltip("Tip").OnPointerLeave(func(*Cx) {
+				Div().ID("hoverer").Height(30).Tooltip("Tip").OnPointerLeave(func(*Cx, PointerEvent) {
 					leaveCalls++
 				}),
 				TextField("search", query).OnChange(func(_ *Cx, s string) { query = s }),
@@ -3210,9 +3209,10 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 				rt.states["root/hoverer"].hovered, rt.tipCandidate)
 		}
 		// Start drag capture on dragger.
-		rt.capturePress(dragNode)
-		rt.dragStart = dragNode.bounds.Center()
-		rt.drag(dragNode, DragStart, dragNode.bounds.Center())
+		ptr := rt.ensureDownPointer(0, PointerMouse, true, dragNode.bounds.Center(), platform.PointerEvent{Button: platform.PointerButtonPrimary}, nil)
+		rt.assignOwnerPress(ptr, dragNode, PointerButtonPrimary)
+		ptr.dragStarted, ptr.dragOwnerID = true, dragNode.id
+		rt.dragPtr(ptr, dragNode, DragStart, dragNode.bounds.Center())
 		// Scroll to arm auto-hide scrollbar timer.
 		listNode := rt.presented.byID.get("root/list")
 		if listNode == nil {
@@ -3234,15 +3234,15 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 			t.Fatalf("panel not hidden/inactive: hidden=%v platHidden=%v active=%v",
 				rt.hidden, rt.platHidden, rt.winActive.value)
 		}
-		if !slices.Equal(dragPhases, []DragPhase{DragStart, DragEnd}) {
-			t.Fatalf("onDrag phases = %v, want [DragStart DragEnd]", dragPhases)
+		if !slices.Equal(dragPhases, []DragPhase{DragStart, DragCancel}) {
+			t.Fatalf("onDrag phases = %v, want [DragStart DragCancel]", dragPhases)
 		}
 		if leaveCalls != 1 || rt.states["root/hoverer"].hovered || len(rt.hoverChain) != 0 || rt.tipCandidate != "" {
 			t.Fatalf("hover/tooltip not cleanly reset: leaveCalls=%d hovered=%v chain=%v tipCandidate=%q",
 				leaveCalls, rt.states["root/hoverer"].hovered, rt.hoverChain, rt.tipCandidate)
 		}
-		if rt.capture != "" || rt.states["root/dragger"].pressed {
-			t.Fatalf("capture not cleared: capture=%q pressed=%v", rt.capture, rt.states["root/dragger"].pressed)
+		if cap := rt.activeCaptureID(); cap != "" || rt.states["root/dragger"].pressed {
+			t.Fatalf("capture not cleared: capture=%q pressed=%v", cap, rt.states["root/dragger"].pressed)
 		}
 		if popOpen {
 			t.Fatal("popover not dismissed during close")
@@ -3291,7 +3291,7 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 			panelView := newView(func(cx *Cx) Element {
 				root := Div().ID("root").Column().Child(
 					Div().ID("dragger").Height(30).OnDrag(func(_ *Cx, e DragEvent) {
-						if via == "OnDragEnd" && e.Phase == DragEnd && !reentered {
+						if via == "OnDragEnd" && e.Phase == DragCancel && !reentered {
 							reentered = true
 							tr.OpenPanel()
 						}
@@ -3338,9 +3338,10 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 				}
 			case "OnDragEnd":
 				dn := rt.presented.byID.get("root/dragger")
-				rt.capturePress(dn)
-				rt.dragStart = dn.bounds.Center()
-				rt.drag(dn, DragStart, dn.bounds.Center())
+				ptr := rt.ensureDownPointer(0, PointerMouse, true, dn.bounds.Center(), platform.PointerEvent{Button: platform.PointerButtonPrimary}, nil)
+				rt.assignOwnerPress(ptr, dn, PointerButtonPrimary)
+				ptr.dragStarted, ptr.dragOwnerID = true, dn.id
+				rt.dragPtr(ptr, dn, DragStart, dn.bounds.Center())
 			}
 
 			tr.ClosePanel()

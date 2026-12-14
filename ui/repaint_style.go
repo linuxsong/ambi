@@ -3,7 +3,7 @@ package ui
 // divStyleState contains the element state read while resolving a Div's target
 // style. Animation is applied separately, after the target has been resolved.
 type divStyleState struct {
-	Disabled, Focused, Hovered, Pressed, Dragging, DragOver bool
+	Disabled, Focused, Hovered, Pressed, TouchActive, Dragging, DragOver bool
 }
 
 type preparedPaintStyle struct {
@@ -151,7 +151,7 @@ func resolveDivStyleFull(d *DivElement, parentStyle *Style, sizing rootSizing, t
 	}
 	refine(!state.Disabled && state.Hovered, d.defStates.hover, d.st.hover)
 	refine(state.Focused, d.defStates.focus, d.st.focus)
-	refine(!state.Disabled && state.Pressed && state.Hovered, d.defStates.active, d.st.active)
+	refine(!state.Disabled && state.Pressed && (state.Hovered || state.TouchActive), d.defStates.active, d.st.active)
 	refine(state.Disabled, d.defStates.disabled, d.st.disabled)
 	refine(state.Dragging, nil, d.st.dragging)
 	refine(state.DragOver, nil, d.st.dragOver)
@@ -244,12 +244,19 @@ func (b *builder) divStyleWithMaskFor(d *DivElement, parent *node, id string, di
 		state.Focused = b.w.focus == source
 		st = b.readState(source, d.buildStateFields(false))
 	}
+	activeID := id
+	if source != "" {
+		activeID = source
+	}
 	if st != nil {
 		state.Hovered, state.Pressed = st.hovered, st.pressed
+		if !disabled && b.w.touchActive(activeID) {
+			state.TouchActive = true
+		}
 		state.Dragging, state.DragOver = st.dragging, st.dragOver
 		// Press/release targets the field ID. A paint-only frame cannot
 		// update its anonymous row while the pointer can activate it.
-		if source != "" && state.Hovered && len(d.st.active) != 0 {
+		if source != "" && (state.Hovered || state.TouchActive) && len(d.st.active) != 0 {
 			b.f.colorUnsafe = true
 		}
 	}
@@ -354,7 +361,7 @@ func (b *builder) resolveTextStyleWithMask(e *TextElement, n *node, st *elemStat
 	if st != nil && b.w.focus == n.id {
 		refine(e.st.focus)
 	}
-	if st != nil && st.pressed && st.hovered && !n.disabled {
+	if st != nil && st.pressed && (st.hovered || b.w.touchActive(n.id)) && !n.disabled {
 		refine(e.st.active)
 	}
 	if n.disabled {

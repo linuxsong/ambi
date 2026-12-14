@@ -789,6 +789,10 @@ func (h *splitHandle) divider(th *Theme, str *Strings, id string) *DivElement {
 			a.reverseAxis = reverse
 			return
 		}
+		if e.Phase == DragCancel {
+			*a = splitAdjustment{}
+			return
+		}
 		delta := e.DX
 		if h.vertical {
 			delta = e.DY

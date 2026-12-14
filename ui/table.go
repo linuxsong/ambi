@@ -271,7 +271,7 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 			r, ok := ts.widths[c.id]
 			// Capture can be released without a DragEnd. Only preview a
 			// pending width while the same handle still owns the pointer.
-			if d := ts.drag; d.column == c.id && d.handle != "" && b.w.capture == d.handle {
+			if d := ts.drag; d.column == c.id && d.handle != "" && b.w.hasCaptureOn(d.handle) {
 				r, ok = d.preview, true
 			}
 			if ok {
@@ -488,6 +488,10 @@ func (t *TableElement[T]) headerCell(b *builder, tableID string, i int, c *Table
 		OnDrag(func(cx *Cx, e DragEvent) {
 			d := ts.drag
 			if e.Phase != DragStart && d.handle != handleID {
+				return
+			}
+			if e.Phase == DragCancel {
+				ts.drag = tableResize{}
 				return
 			}
 			if e.Phase == DragEnd {

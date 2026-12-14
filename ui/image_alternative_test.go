@@ -148,8 +148,8 @@ func TestImageSourceAlternatives(t *testing.T) {
 			must(t, err)
 			h.PressAt(point.X, point.Y)
 			h.do(func() {
-				if h.w.capture != retry {
-					t.Errorf("retry button did not capture the press: %q", h.w.capture)
+				if cap := h.w.activeCaptureID(); cap != retry {
+					t.Errorf("retry button did not capture the press: %q", cap)
 				}
 			})
 			client := hello(t, h, agent.CapMutate)
@@ -160,8 +160,8 @@ func TestImageSourceAlternatives(t *testing.T) {
 				t.Fatalf("departed fallback: ref %q, focus %q", retryRef.ID(), h.Focused())
 			}
 			h.do(func() {
-				if h.w.capture != "" || retries != 1 {
-					t.Errorf("capture %q, retry handler count %d", h.w.capture, retries)
+				if cap := h.w.activeCaptureID(); cap != "" || retries != 1 {
+					t.Errorf("capture %q, retry handler count %d", cap, retries)
 				}
 				// 120x72 minus padding and border is 108x60. FitContain
 				// centers the 2:1 decoded image in that content box.

@@ -865,12 +865,8 @@ func (p *trayPanel) destroy() {
 func (w *windowRuntime) resetForTrayPanelClose(closeGen uint64) {
 	w.cancelComposition()
 	w.cancelTextClick()
-	w.scrollDrag = ""
-	w.middlePress = ""
-	w.linkPress.id = ""
-	w.suppressPress = false
+	w.clearScrollDragTarget()
 	w.pointerIn = false
-	w.hostCapture = ""
 	for i := range w.hostScrollLatch {
 		w.hostScrollLatch[i] = ""
 	}
@@ -879,22 +875,16 @@ func (w *windowRuntime) resetForTrayPanelClose(closeGen uint64) {
 	if !w.trayPanelClosingGen(closeGen) {
 		return
 	}
+	retired := w.retireAllPointers()
 	w.setHoverChain(nil)
 	if !w.trayPanelClosingGen(closeGen) {
 		return
 	}
-	if id := w.releasePress(true); id != "" {
-		if w.presented != nil {
-			if n := w.presented.byID.get(id); n != nil && n.onDrag != nil && !n.disabled {
-				w.drag(n, DragEnd, w.pointerPos)
-			}
-		}
-		if !w.trayPanelClosingGen(closeGen) {
-			return
-		}
-		if !w.closed && w.capture != id {
-			w.clearCaptureState(id)
-		}
+	w.dispatchRetiredPointers(retired, func() bool {
+		return w.trayPanelClosingGen(closeGen)
+	}, true)
+	if !w.trayPanelClosingGen(closeGen) {
+		return
 	}
 	w.leaveMenuBar()
 	if !w.trayPanelClosingGen(closeGen) {

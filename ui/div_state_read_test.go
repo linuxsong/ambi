@@ -21,7 +21,7 @@ func TestDivBuildStateFields(t *testing.T) {
 		{"disabled", Div().DisabledStyle(style).HoverStyle(style).ActiveStyle(style).FocusStyle(style), true, stateFocus},
 		{"drag states", Div().DraggingStyle(style).DragOverStyle(style), false, stateDragging | stateDragOver},
 		{"tooltip", &DivElement{tooltip: "detail"}, false, stateTooltip},
-		{"event handlers", Div().OnClick(func(*Cx) {}).OnPointerMove(func(*Cx, PointerEvent) {}).OnScroll(func(*Cx, ScrollInfo) {}), false, 0},
+		{"event handlers", Div().OnClick(func(*Cx) {}).OnPointerMove(func(*Cx, PointerEvent) bool { return false }).OnScroll(func(*Cx, ScrollInfo) {}), false, 0},
 		{"list", &DivElement{list: &listSpec{}}, false, stateAll},
 		{"editor", &DivElement{tf: &textFieldSpec{}}, false, stateAll},
 		{"popup menu", &DivElement{menu: &menuSpec{}}, false, stateAll},

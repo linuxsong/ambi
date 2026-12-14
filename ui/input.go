@@ -80,17 +80,25 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	if w.presented == nil || w.closed {
 		return
 	}
+	pid, typ, primary := w.normalizedPointerIdentity(e)
+	if e.Phase == platform.PointerCancel {
+		w.pointerCancel(pid, e)
+		return
+	}
 	if e.Phase == platform.PointerDown || e.Phase == platform.PointerUp {
 		marks, ok := w.prepareDiscreteInput()
 		if !ok {
 			if e.Phase == platform.PointerUp && !w.closed {
-				w.pointerUp(nil, Point{}, e, false)
+				w.pointerUp(nil, Point{}, pid, typ, primary, typ != PointerTouch, pointerSnapshot{}, e, false)
 			}
 			return
 		}
 		defer w.markDiscreteInput(marks)
 	}
 	f := w.presented
+	if f == nil || w.closed {
+		return
+	}
 	if blocker, byFP := w.modalBlock(); blocker != nil || byFP {
 		if e.Phase == platform.PointerDown && e.Button == platform.PointerButtonPrimary {
 			w.bounceModalBlock(blocker, byFP)
@@ -98,8 +106,15 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		return
 	}
 	p := Point{e.X, e.Y}
-	w.pointerPos, w.pointerIn = p, e.Phase != platform.PointerLeave
-	w.clearMovedMenuKeyAt(f, p, !w.pointerIn)
+	hoverEligible := typ != PointerTouch
+	var snap pointerSnapshot
+	if hoverEligible {
+		w.pointerPos, w.pointerIn = p, e.Phase != platform.PointerLeave
+		w.clearMovedMenuKeyAt(f, p, !w.pointerIn)
+		snap = w.updateHoverSnap(pid, typ, primary, e)
+	} else {
+		snap = w.currentPointerSnap(pid, typ, primary, e)
+	}
 	w.pointerMods = Modifiers(e.Mods)
 	defer func() { w.pointerMods = 0 }()
 	if w.app.scrollbarPolicyKnown || f.autoHideScrollbars() {
@@ -107,195 +122,304 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	}
 	switch e.Phase {
 	case platform.PointerMove:
-		if c := &w.textClick; c.id != "" && c.stop == nil && w.beyondDragThreshold(Point{c.event.X, c.event.Y}, p) {
-			w.cancelTextClick()
-		}
-		if w.linkPress.id != "" && w.beyondDragThreshold(w.linkPress.at, p) {
-			w.linkPress.id = ""
-		}
-		if w.moveFromTitleBar(p) {
-			return
-		}
-		if w.scrollDrag != "" {
-			if n := f.byID.get(w.scrollDrag); n != nil {
-				w.dragScrollbar(f, n, p)
-			}
-			return
-		}
-		if w.dragMove(p) {
-			return
-		}
-		if w.hostCapture != "" {
-			if n := f.byID.get(w.hostCapture); n != nil {
-				if fwd := w.compositedHostForwarder(n); fwd != nil {
-					w.updateCursor(f, n)
-					local := e
-					local.X, local.Y = hostLocalPoint(n, p)
-					fwd.HostPointer(n.id, local)
-					return
-				}
-			}
-			w.hostCapture = ""
-		}
-		hit := w.updateHover(f, p)
-		if w.menuBarFocus != nil && w.capture == "" {
-			w.hoverMenuBar(f, hit)
-		}
-		w.pointerMoved(f, p, Modifiers(e.Mods))
-		if w.capture == "" {
-			if fwd := w.compositedHostForwarder(hit); fwd != nil {
-				w.hostHover = hit.id
-				local := e
-				local.X, local.Y = hostLocalPoint(hit, p)
-				fwd.HostPointer(hit.id, local)
-			}
-		}
-		if n := f.byID.get(w.capture); n != nil {
-			if n.kind == kindTextField {
-				// Beyond a multi-line field's top or bottom the frame
-				// clock scrolls it (autoScroll) and the selection ends on
-				// the edge line, which the scroll keeps in view.
-				at, auto := w.trackAreaSelection(n, p)
-				w.fieldPointer(n, at, true)
-				if ed := w.fieldEdit(n); ed != nil {
-					if w.selectUnit.id == n.id {
-						ed.extendUnit(w.selectUnit, ed.caret)
-					}
-					if !auto {
-						w.requestAreaCaret(n, ed, 0)
-					}
-				}
-			}
-			if n.selectable && (w.textClick.id != n.id || w.textClick.stop != nil) {
-				w.textPointer(n, p, true)
-			}
-			if n.onDrag != nil {
-				w.drag(n, DragMove, p)
-			}
-		}
+		w.pointerMove(f, p, pid, hoverEligible, snap, e)
 	case platform.PointerDown:
-		w.cancelTextClick()
-		primary := e.Button == platform.PointerButtonPrimary
-		if primary {
-			w.suppressPress = false
-			w.linkPress.id = ""
+		w.pointerDown(f, p, pid, typ, primary, hoverEligible, snap, e)
+	case platform.PointerUp:
+		w.pointerUp(f, p, pid, typ, primary, hoverEligible, snap, e, true)
+	case platform.PointerLeave:
+		if hoverEligible {
+			w.leaveHostHover(e.Mods)
+			w.setHoverChain(nil)
+			w.scheduleTooltip("")
 		}
-		hit, region, regionNode := f.windowHit(p)
-		w.updateHoverHit(f, hit)
-		w.hideTooltip()
-		suppress := w.dismissLayers(hit, p, primary)
-		// OnDismiss can open a modal and cancel the press on this stack.
-		if w.closed || w.hidden || w.isModalBlocked() || w.presented != f && w.presented.blocked(hit) {
-			return
-		}
-		if primary {
-			w.suppressPress = suppress
-		}
-		if w.titleBar != nil {
-			if e.Button == platform.PointerButtonPrimary {
-				w.titleBar.moveArmed = false
-			}
-			if region != windowDrag || w.suppressPress || e.Button != platform.PointerButtonPrimary {
-				w.titleBar.firstPress = time.Time{}
-			}
-		}
-		if region == windowControl {
-			if e.Button == platform.PointerButtonPrimary {
-				w.cancelDrag()
-				w.capturePress(regionNode)
-			}
-			return
-		}
-		if e.Button == platform.PointerButtonSecondary {
-			var fallback *node
-			for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
-				if n.menuOpener == menuOpenerBlockedTab {
-					return
-				}
-				if n.hasContextMenu() {
-					n.onContextMenu(w.nodeContext(n), p.X, p.Y)
-					w.afterHandler(n.owner, causeEvent, n.id)
-					return
-				}
-				if fallback == nil && n.hasBuiltinSelectableMenu() {
-					fallback = n
-				}
-				if n.kind == kindWebView && w.compositedHostForwarder(n) != nil {
-					break
-				}
-				if region == windowDrag && (n == regionNode || n.layer != nil || n.kind == kindWebView) {
-					break
+	}
+}
+
+func (w *windowRuntime) pointerCancel(pid int, e platform.PointerEvent) {
+	if pid == 0 && w.titleBar != nil {
+		w.titleBar.moveArmed = false
+	}
+	if w.dnd != nil && !w.dnd.external && w.dnd.pointerID == pid {
+		w.endDrag(false)
+	}
+	rp, ok := w.retirePointer(pid)
+	if !ok {
+		return
+	}
+	w.cancelTextClick()
+	if rp.pointer.hostCaptureID != "" && !w.closed && w.hosts[rp.pointer.hostCaptureID] != nil && w.hostIsComposited(platform.HostWebView) {
+		if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
+			snap := rp.pointer.snapshot()
+			snap.buttons = 0
+			ev := snap.toPlatform(platform.PointerCancel, platform.PointerButtonNone, rp.pointer.lastPos)
+			if w.presented != nil {
+				if hn := w.presented.byID.get(rp.pointer.hostCaptureID); hn != nil && hn.wv != nil {
+					ev.X, ev.Y = hostLocalPoint(hn, rp.pointer.lastPos)
 				}
 			}
-			if fallback != nil {
-				w.openSelectableTextMenu(fallback, p, false)
+			fwd.HostPointer(rp.pointer.hostCaptureID, ev)
+			if w.closed {
 				return
 			}
-			if fwd := w.compositedHostForwarder(hit); fwd != nil {
-				if hit.focusable && hit.id != "" {
-					w.leavePreedit(hit.id)
-					w.setFocus(hit.id, false)
+		}
+	}
+	w.dispatchRetiredPointerCallbacks(rp.pointer, nil, false)
+}
+
+func (w *windowRuntime) pointerMove(f *frame, p Point, pid int, hoverEligible bool, snap pointerSnapshot, e platform.PointerEvent) {
+	ptr := w.findPointer(pid)
+	var sessID uint64
+	if ptr != nil {
+		ptr.snapshotFromPlatformAxes(e, p)
+		if e.Buttons != 0 {
+			ptr.buttons |= PointerButtons(e.Buttons)
+		}
+		snap = ptr.snapshot()
+		sessID = ptr.sessionID
+	}
+	if c := &w.textClick; c.id != "" && c.stop == nil && w.beyondDragThreshold(Point{c.event.X, c.event.Y}, p) {
+		w.cancelTextClick()
+	}
+	if ptr != nil && ptr.linkPressID != "" && w.beyondDragThreshold(ptr.linkPressAt, p) {
+		ptr.linkPressID = ""
+	}
+	if w.moveFromTitleBar(pid, p) {
+		return
+	}
+	if ptr != nil && ptr.scrollDragID != "" {
+		if n := f.byID.get(ptr.scrollDragID); n != nil {
+			w.dragScrollbarPtr(f, ptr, n, p)
+		}
+		return
+	}
+	if w.dragMove(pid, p) {
+		return
+	}
+	if ptr != nil && ptr.explicitCaptureID != "" {
+		w.updateTouchInside(f, ptr, p)
+		if hoverEligible {
+			w.pinExplicitCaptureHoverByID(f, ptr.explicitCaptureID, p)
+			if !w.pointerSessionAlive(f, sessID) {
+				return
+			}
+		}
+		w.pointerMoved(f, snap, p)
+		if !w.pointerSessionAlive(f, sessID) {
+			return
+		}
+		w.updateActiveOwnerDrag(f, w.findPointerBySession(sessID), p)
+		return
+	}
+	if ptr != nil && ptr.hostCaptureID != "" {
+		if n := f.byID.get(ptr.hostCaptureID); n != nil {
+			if fwd := w.compositedHostForwarder(n); fwd != nil {
+				if hoverEligible {
+					w.updateCursor(f, n)
 				}
+				if w.pointerInterrupted(f) || w.isModalBlocked() {
+					return
+				}
+				local := e
+				local.X, local.Y = hostLocalPoint(n, p)
+				fwd.HostPointer(n.id, local)
+				return
+			}
+		}
+		ptr.hostCaptureID = ""
+		ptr.hostButtons = 0
+	}
+	if ptr != nil && !hoverEligible {
+		w.updateTouchInside(f, ptr, p)
+		w.touchMoved(f, ptr, snap, p)
+		if !w.pointerSessionAlive(f, sessID) {
+			return
+		}
+		w.updateActiveOwnerDrag(f, w.findPointerBySession(sessID), p)
+		return
+	}
+	hit := w.updateHover(f, p)
+	if w.pointerInterrupted(f) || (sessID != 0 && w.findPointerBySession(sessID) == nil) {
+		return
+	}
+	if w.menuBarFocus != nil && (ptr == nil || ptr.ownerID == "") {
+		w.hoverMenuBar(f, hit)
+		if !w.pointerSessionAlive(f, sessID) {
+			return
+		}
+	}
+	consumed := w.pointerMoved(f, snap, p)
+	if !w.pointerSessionAlive(f, sessID) {
+		return
+	}
+	ptr = w.findPointerBySession(sessID)
+	if ptr == nil || (ptr.ownerID == "" && ptr.explicitCaptureID == "") {
+		if !consumed {
+			if fwd := w.compositedHostForwarder(hit); fwd != nil && !w.isModalBlocked() {
 				w.hostHover = hit.id
-				w.hostCapture, w.hostCaptureBtn = hit.id, e.Button
 				local := e
 				local.X, local.Y = hostLocalPoint(hit, p)
 				fwd.HostPointer(hit.id, local)
-				return
 			}
-			if region == windowDrag {
-				w.titleBarPress(e, p)
+		}
+		return
+	}
+	w.updateActiveOwnerDrag(f, ptr, p)
+}
+
+func (w *windowRuntime) touchMoved(f *frame, ptr *activePointer, snap pointerSnapshot, p Point) {
+	sessID := ptr.sessionID
+	for _, id := range ptr.downChain {
+		if !w.pointerSessionAlive(f, sessID) {
+			return
+		}
+		n := f.byID.get(id)
+		if n == nil || n.pointer == nil || n.pointer.onMove == nil || n.disabled || n.isHidden() || f.blocked(n) {
+			continue
+		}
+		ev := snap.uiEvent(f, n, PointerMove, PointerButtonNone, ptr.buttons, p)
+		w.pointerDispatch = pointerDispatchState{
+			active: true, window: w, pointerID: ptr.id, sessionID: sessID,
+			phase: PointerMove, targetID: n.id, triggerButton: ptr.primaryActiveButton(),
+		}
+		consumed := n.pointer.onMove(w.nodeContext(n), ev)
+		w.pointerDispatch = pointerDispatchState{}
+		if consumed {
+			w.afterHandler(n.owner, causeEvent, n.id)
+			return
+		}
+	}
+}
+
+func (w *windowRuntime) updateActiveOwnerDrag(f *frame, ptr *activePointer, p Point) {
+	if ptr == nil || ptr.ownerID == "" {
+		return
+	}
+	n := f.byID.get(ptr.ownerID)
+	if n == nil {
+		return
+	}
+	if n.kind == kindTextField {
+		at, auto := w.trackAreaSelection(n, p)
+		w.fieldPointer(n, at, true)
+		if ed := w.fieldEdit(n); ed != nil {
+			if w.selectUnit.id == n.id {
+				ed.extendUnit(w.selectUnit, ed.caret)
 			}
-			return
-		}
-		if region == windowDrag && !w.suppressPress {
-			w.titleBarPress(e, p)
-			return
-		}
-		if hit == nil {
-			return
-		}
-		if e.Button == platform.PointerButtonMiddle {
-			w.middlePress = ""
-			if t := target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }); t != nil {
-				w.middlePress = t.id
-				return
+			if !auto {
+				w.requestAreaCaret(n, ed, 0)
 			}
-			if !w.suppressPress {
-				if fwd := w.compositedHostForwarder(hit); fwd != nil {
-					w.hostHover = hit.id
-					w.hostCapture, w.hostCaptureBtn = hit.id, e.Button
-					local := e
-					local.X, local.Y = hostLocalPoint(hit, p)
-					fwd.HostPointer(hit.id, local)
-				}
+		}
+	}
+	if n.selectable && (w.textClick.id != n.id || w.textClick.stop != nil) {
+		w.textPointer(n, p, true)
+	}
+	if ptr.dragStarted && ptr.dragOwnerID == n.id && n.onDrag != nil && !n.disabled {
+		w.dragPtr(ptr, n, DragMove, p)
+	}
+}
+
+func (w *windowRuntime) pointerDown(f *frame, p Point, pid int, typ PointerType, primary, hoverEligible bool, snap pointerSnapshot, e platform.PointerEvent) {
+	w.cancelTextClick()
+	btn := PointerButton(e.Button)
+	primaryBtn := btn == PointerButtonPrimary
+	hit, region, regionNode := f.windowHit(p)
+	if hoverEligible {
+		w.updateHoverHit(f, hit)
+		if w.pointerInterrupted(f) {
+			return
+		}
+	} else {
+		w.hideTooltip()
+	}
+	suppress := w.dismissLayers(hit, p, primaryBtn)
+	if w.closed || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() || (w.presented != f && w.presented.blocked(hit)) {
+		return
+	}
+	if w.presented != f {
+		f = w.presented
+		if f == nil {
+			return
+		}
+		hit, region, regionNode = f.windowHit(p)
+	}
+	if w.titleBar != nil {
+		if primaryBtn {
+			w.titleBar.moveArmed = false
+		}
+		if region != windowDrag || suppress || !primaryBtn {
+			w.titleBar.firstPress = time.Time{}
+		}
+	}
+	// If this active pointer already holds an explicit capture (chorded secondary button press),
+	// deliver Down directly to the capture holder without falling through to other elements.
+	if existing := w.findPointer(pid); existing != nil && existing.explicitCaptureID != "" {
+		existing.buttons |= pointerButtonMask(btn) | PointerButtons(e.Buttons)
+		existing.snapshotFromPlatformAxes(e, p)
+		sessID := existing.sessionID
+		if n := f.byID.get(existing.explicitCaptureID); n != nil && !n.disabled && !n.isHidden() && !f.blocked(n) && n.pointer != nil && n.pointer.onDown != nil {
+			ev := existing.snapshot().uiEvent(f, n, PointerDown, btn, existing.buttons, p)
+			w.pointerDispatch = pointerDispatchState{
+				active: true, window: w, pointerID: pid, sessionID: sessID,
+				phase: PointerDown, targetID: n.id, triggerButton: btn,
 			}
-			return
+			consumed := n.pointer.onDown(w.nodeContext(n), ev)
+			w.pointerDispatch = pointerDispatchState{}
+			if consumed {
+				w.afterHandler(n.owner, causeEvent, n.id)
+			}
 		}
-		if e.Button != platform.PointerButtonPrimary {
-			return
+		return
+	}
+
+	if region == windowControl {
+		if primaryBtn && regionNode != nil && !w.hasBuiltInOwner(regionNode.id, pid) {
+			w.cancelDrag()
+			ptr := w.ensureDownPointer(pid, typ, primary, p, e, nil)
+			w.assignOwnerPress(ptr, regionNode, btn)
 		}
-		if n, axis := f.scrollbarAt(hit, p, true); n != nil {
+		return
+	}
+	if region == windowDrag && !suppress && primaryBtn {
+		w.ensureDownPointer(pid, typ, primary, p, e, nil).titleBarMove = true
+		w.titleBarPress(e, p, pid)
+		return
+	}
+	if hit == nil {
+		w.ensureDownPointer(pid, typ, primary, p, e, nil)
+		if region == windowDrag && (btn == PointerButtonSecondary || btn == PointerButtonMiddle) {
+			w.titleBarPress(e, p, pid)
+		}
+		return
+	}
+	if primaryBtn {
+		if n, axis := f.scrollbarAt(hit, p, true); n != nil && !w.scrollbarDragOwnedByOther(n.id, pid) {
 			g := f.window(n)
-			q, vis := g.unmap(p), g.visible() // in n's space
+			q, vis := g.unmap(p), g.visible()
+			var grab float32
 			if axis == scrollbarVertical {
 				th := n.thumb(vis)
-				w.scrollGrab = th.Height / 2
+				grab = th.Height / 2
 				if th.Contains(q) {
-					w.scrollGrab = q.Y - th.Y
+					grab = q.Y - th.Y
 				}
 			} else {
 				th := n.hThumb(vis)
-				w.scrollGrab = th.Width / 2
+				grab = th.Width / 2
 				if th.Contains(q) {
-					w.scrollGrab = q.X - th.X
+					grab = q.X - th.X
 				}
 			}
-			w.scrollDrag, w.scrollDragX = n.id, axis == scrollbarHorizontal
-			w.dragScrollbar(f, n, p)
+			ptr := w.ensureDownPointer(pid, typ, primary, p, e, nil)
+			ptr.scrollDragID, ptr.scrollDragX, ptr.scrollGrab = n.id, axis == scrollbarHorizontal, grab
+			w.dragScrollbarPtr(f, ptr, n, p)
 			return
 		}
-		linkText := f.richLinkParent(hit)
+	}
+
+	var linkText *node
+	if primaryBtn {
+		linkText = f.richLinkParent(hit)
 		wasFocused := w.focus
 		fn := target(f, hit, func(n *node) bool { return n.focusable && n.id != "" })
 		if fn == hit && linkText != nil && linkText.selectable && e.Clicks >= 2 {
@@ -303,7 +427,6 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		}
 		if fn != nil {
 			w.leavePreedit(fn.id)
-			// The title's activation moves focus after saving where it was.
 			if fn.menuOpener != menuOpenerBarTitle {
 				w.setFocus(fn.id, false)
 			}
@@ -311,8 +434,6 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			w.leavePreedit(c.id)
 			w.setFocus(c.id, false)
 		} else if card := webDialogOf(f, hit); card != nil {
-			// A press on a WebView's built-in dialog or the page under it
-			// moves focus into the dialog.
 			if fo := f.byID.get(w.focus); fo == nil || !f.contains(card, fo) {
 				if t := webDialogFocus(f, card); t != nil {
 					w.leavePreedit(t.id)
@@ -320,27 +441,174 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 				}
 			}
 		} else if fo := f.byID.get(w.focus); fo != nil && !f.contains(fo, hit) && !f.inToast(hit) {
-			// Toasts do not take focus, and clicking them keeps it.
 			w.leavePreedit("")
 			w.setFocus("", false)
 		}
 		if w.focus != wasFocused {
 			w.refAsk.userMovedFocus()
 		}
+		// Focus/blur synchronous callbacks may close/hide/modal-block the window or mutate frames.
+		if w.pointerInterrupted(f) {
+			return
+		}
+	}
+
+	chain := collectChainIDs(f, hit)
+	ptr := w.ensureDownPointer(pid, typ, primary, p, e, chain)
+	sessID := ptr.sessionID
+	if primaryBtn {
+		ptr.suppressPress = suppress
+	}
+	if ptr.typ == PointerTouch && !ptr.touchEntered {
+		ptr.touchEntered = true
+		if !w.setTouchEnteredChain(f, sessID, ptr.snapshot(), ptr.downChain, p) {
+			return
+		}
+		ptr = w.findPointerBySession(sessID)
+		if ptr == nil {
+			return
+		}
+	}
+
+	consumed := false
+	for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
+		if !n.disabled && !n.isHidden() && !n.isBusy() && n.pointer != nil && n.pointer.onDown != nil && n.id != "" {
+			ev := ptr.snapshot().uiEvent(f, n, PointerDown, btn, ptr.buttons, p)
+			w.pointerDispatch = pointerDispatchState{
+				active: true, window: w, pointerID: pid, sessionID: sessID,
+				phase: PointerDown, targetID: n.id, triggerButton: btn,
+			}
+			hitConsumed := n.pointer.onDown(w.nodeContext(n), ev)
+			w.pointerDispatch = pointerDispatchState{}
+			if hitConsumed {
+				consumed = true
+				w.afterHandler(n.owner, causeEvent, n.id)
+			}
+			if !w.pointerSessionAlive(f, sessID) {
+				return
+			}
+			if consumed {
+				break
+			}
+		}
+		if n.layer != nil || n.kind == kindWebView {
+			break
+		}
+	}
+
+	ptr = w.findPointerBySession(sessID)
+	if ptr == nil {
+		return
+	}
+	if consumed || ptr.explicitCaptureID != "" {
+		w.updateTouchInside(f, ptr, p)
+		return
+	}
+
+	switch btn {
+	case PointerButtonSecondary:
+		var fallback *node
+		for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
+			if n.menuOpener == menuOpenerBlockedTab {
+				return
+			}
+			if n.hasContextMenu() {
+				n.onContextMenu(w.nodeContext(n), p.X, p.Y)
+				w.afterHandler(n.owner, causeEvent, n.id)
+				return
+			}
+			if fallback == nil && n.hasBuiltinSelectableMenu() {
+				fallback = n
+			}
+			if n.kind == kindWebView && w.compositedHostForwarder(n) != nil {
+				break
+			}
+			if region == windowDrag && (n == regionNode || n.layer != nil || n.kind == kindWebView) {
+				break
+			}
+		}
+		if fallback != nil {
+			w.openSelectableTextMenu(fallback, p, false)
+			return
+		}
+		if !w.pointerSessionAlive(f, sessID) {
+			return
+		}
+		if fwd := w.compositedHostForwarder(hit); fwd != nil {
+			if hit.focusable && hit.id != "" {
+				w.leavePreedit(hit.id)
+				w.setFocus(hit.id, false)
+				if !w.pointerSessionAlive(f, sessID) {
+					return
+				}
+			}
+			ptr = w.findPointerBySession(sessID)
+			if ptr == nil || w.isModalBlocked() {
+				return
+			}
+			w.hostHover = hit.id
+			ptr.hostCaptureID = hit.id
+			ptr.hostButtons |= pointerButtonMask(btn)
+			local := e
+			local.X, local.Y = hostLocalPoint(hit, p)
+			fwd.HostPointer(hit.id, local)
+			return
+		}
+		if region == windowDrag {
+			w.titleBarPress(e, p, pid)
+		}
+		return
+
+	case PointerButtonMiddle:
+		if t := target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }); t != nil && !t.isBusy() {
+			ptr.middlePressID = t.id
+			return
+		}
+		if !suppress && !w.isModalBlocked() {
+			if fwd := w.compositedHostForwarder(hit); fwd != nil {
+				w.hostHover = hit.id
+				ptr.hostCaptureID = hit.id
+				ptr.hostButtons |= pointerButtonMask(btn)
+				local := e
+				local.X, local.Y = hostLocalPoint(hit, p)
+				fwd.HostPointer(hit.id, local)
+				return
+			}
+		}
+		if region == windowDrag {
+			w.titleBarPress(e, p, pid)
+		}
+		return
+
+	case PointerButtonBack, PointerButtonForward:
+		if !suppress && !w.isModalBlocked() {
+			if fwd := w.compositedHostForwarder(hit); fwd != nil {
+				w.hostHover = hit.id
+				ptr.hostCaptureID = hit.id
+				ptr.hostButtons |= pointerButtonMask(btn)
+				local := e
+				local.X, local.Y = hostLocalPoint(hit, p)
+				fwd.HostPointer(hit.id, local)
+			}
+		}
+		return
+
+	case PointerButtonPrimary:
 		t := target(f, hit, pointerPressTarget)
 		if t == hit && linkText != nil {
 			if linkText.selectable && e.Clicks >= 2 {
 				t = linkText
-			} else if e.Clicks == 1 && !w.suppressPress {
-				w.linkPress.id, w.linkPress.at = t.id, p
+			} else if e.Clicks == 1 && !suppress {
+				ptr.linkPressID, ptr.linkPressAt = t.id, p
 			}
 		}
-		w.armDrag(hit, t, p)
+		w.armDrag(pid, hit, t, p)
 		if t == nil {
-			if !w.suppressPress {
+			if !suppress && !w.isModalBlocked() {
 				if fwd := w.compositedHostForwarder(hit); fwd != nil {
 					w.hostHover = hit.id
-					w.hostCapture, w.hostCaptureBtn = hit.id, e.Button
+					ptr.hostCaptureID = hit.id
+					ptr.hostButtons |= pointerButtonMask(btn)
 					local := e
 					local.X, local.Y = hostLocalPoint(hit, p)
 					fwd.HostPointer(hit.id, local)
@@ -348,13 +616,22 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			}
 			return
 		}
-		if t.isBusy() {
+		if t.isBusy() || w.hasBuiltInOwner(t.id, pid) {
 			return
 		}
-		w.capturePress(t)
+		ptr.startPos = p
+		w.assignOwnerPress(ptr, t, btn)
 		if t.onDrag != nil {
-			w.dragStart = p
-			w.drag(t, DragStart, p)
+			ptr.dragStarted = true
+			ptr.dragOwnerID = t.id
+			w.dragPtr(ptr, t, DragStart, p)
+			if !w.pointerSessionAlive(f, sessID) {
+				return
+			}
+			ptr = w.findPointerBySession(sessID)
+			if ptr == nil {
+				return
+			}
 		}
 		if t.selectable {
 			w.setSelectionOwner(t.id)
@@ -364,7 +641,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 				w.selectUnit = w.textSelection(t).selectClicks(e.Clicks, true, false)
 				w.selectUnit.id = t.id
 			}
-			if t.hasTextClick() && t == hit && !w.suppressPress && e.Clicks == 1 && e.Mods == 0 {
+			if t.hasTextClick() && t == hit && !suppress && e.Clicks == 1 && e.Mods == 0 {
 				w.beginTextClick(t, p)
 			}
 		}
@@ -380,114 +657,355 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 				w.requestAreaCaret(t, ed, 0)
 			}
 		}
-	case platform.PointerUp:
-		w.pointerUp(f, p, e, true)
-	case platform.PointerLeave:
-		w.leaveHostHover(e.Mods)
-		w.setHoverChain(nil)
-		w.scheduleTooltip("")
 	}
 }
 
-func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, deliver bool) {
-	if !deliver && e.Phase == platform.PointerCancel && e.Button == platform.PointerButtonNone {
-		w.hostCapture, w.hostCaptureBtn = "", 0
-		if w.titleBar != nil {
-			w.titleBar.moveArmed = false
-		}
-		w.middlePress = ""
-		w.suppressPress, w.linkPress.id = false, ""
-		w.scrollDrag, w.scrollDragX = "", false
-		if w.dnd != nil && !w.dnd.external {
+func (w *windowRuntime) pointerUp(f *frame, p Point, pid int, typ PointerType, primary, hoverEligible bool, snap pointerSnapshot, e platform.PointerEvent, deliver bool) {
+	btn := PointerButton(e.Button)
+	if !deliver && e.Phase == platform.PointerCancel && btn == PointerButtonNone {
+		w.pointerCancel(pid, e)
+		return
+	}
+	ptr := w.findPointer(pid)
+	if ptr == nil {
+		if !deliver && btn == PointerButtonPrimary && w.dnd != nil && !w.dnd.external && w.dnd.pointerID == pid {
 			w.endDrag(false)
 		}
-		if w.capture != "" {
-			id := w.releasePress(true)
-			w.clearCaptureState(id)
-			w.cancelTextClick()
-		}
 		return
 	}
-	if w.hostCapture != "" && e.Button == w.hostCaptureBtn {
-		id := w.hostCapture
-		w.hostCapture, w.hostCaptureBtn = "", 0
-		if deliver {
-			if n := f.byID.get(id); n != nil {
-				if fwd := w.compositedHostForwarder(n); fwd != nil {
-					local := e
-					local.X, local.Y = hostLocalPoint(n, p)
-					fwd.HostPointer(n.id, local)
-				}
+	sessID := ptr.sessionID
+	ptr.buttons &^= pointerButtonMask(btn)
+	if deliver {
+		ptr.snapshotFromPlatformAxes(e, p)
+	}
+	snap = ptr.snapshot()
+	if !deliver {
+		if btn == PointerButtonPrimary && ptr.titleBarMove && w.titleBar != nil {
+			w.titleBar.moveArmed = false
+			ptr.titleBarMove = false
+		}
+		if ptr.hostCaptureID != "" && ptr.hostButtons.Has(btn) {
+			ptr.hostButtons &^= pointerButtonMask(btn)
+			if ptr.hostButtons == 0 {
+				ptr.hostCaptureID = ""
 			}
+		}
+		if btn == PointerButtonMiddle {
+			ptr.middlePressID = ""
+		}
+		if btn == ptr.explicitButton || ptr.buttons == 0 {
+			if eid := ptr.explicitCaptureID; eid != "" {
+				ptr.explicitCaptureID = ""
+				ptr.explicitButton = PointerButtonNone
+				w.syncPressedState(eid, false)
+				w.clearCaptureStateIfSession(eid, sessID)
+			}
+		}
+		if btn == PointerButtonPrimary {
+			ptr.suppressPress = false
+			ptr.linkPressID = ""
+			ptr.scrollDragID = ""
+			ptr.scrollDragX = false
+			if w.dnd != nil && !w.dnd.external && w.dnd.pointerID == pid {
+				w.endDrag(false)
+			}
+		}
+		if btn == ptr.ownerButton || ptr.buttons == 0 {
+			if oid := ptr.ownerID; oid != "" {
+				ptr.ownerID = ""
+				ptr.ownerButton = PointerButtonNone
+				ptr.dragStarted = false
+				ptr.dragOwnerID = ""
+				w.endSelecting(oid)
+				w.syncPressedState(oid, false)
+				w.clearCaptureStateIfSession(oid, sessID)
+				w.cancelTextClick()
+			}
+		}
+		if ptr.buttons == 0 {
+			ptr.touchEntered = false
+			ptr.downChain = nil
+		}
+		w.compactPointers()
+		return
+	}
+
+	if btn == PointerButtonPrimary && ptr.titleBarMove && w.titleBar != nil && w.titleBar.moveArmed {
+		w.titleBar.moveArmed = false
+		ptr.titleBarMove = false
+		w.compactPointers()
+		return
+	}
+
+	wasHostBtn := ptr.hostCaptureID != "" && ptr.hostButtons.Has(btn)
+	if wasHostBtn {
+		hostID := ptr.hostCaptureID
+		ptr.hostButtons &^= pointerButtonMask(btn)
+		if ptr.hostButtons == 0 {
+			ptr.hostCaptureID = ""
+		}
+		if n := f.byID.get(hostID); n != nil {
+			if fwd := w.compositedHostForwarder(n); fwd != nil {
+				local := e
+				local.X, local.Y = hostLocalPoint(n, p)
+				local.Buttons = platform.PointerButtons(snap.buttons)
+				fwd.HostPointer(n.id, local)
+			}
+		}
+		if w.pointerSessionAlive(f, sessID) && hoverEligible && w.findPointerBySession(sessID).hostCaptureID == "" {
 			w.updateHover(f, p)
 		}
+		w.compactPointers()
 		return
 	}
-	if e.Button == platform.PointerButtonSecondary {
-		return // Right presses open menus on down and do not own left capture.
+
+	// Deliver OnPointerUp along explicit capture target or implicit/hit chain.
+	consumedUp := false
+	explicitID := ptr.explicitCaptureID
+	releaseExplicit := explicitID != "" && (btn == ptr.explicitButton || ptr.buttons == 0)
+	if explicitID != "" {
+		if n := f.byID.get(explicitID); n != nil && !n.disabled && !n.isHidden() && !f.blocked(n) && n.pointer != nil && n.pointer.onUp != nil {
+			ev := snap.uiEvent(f, n, PointerUp, btn, snap.buttons, p)
+			if n.pointer.onUp(w.nodeContext(n), ev) {
+				consumedUp = true
+				w.afterHandler(n.owner, causeEvent, n.id)
+			}
+		}
+		if !w.pointerSessionAlive(f, sessID) {
+			// Still ensure explicit capture cleared if alive; modal already retired.
+			if ptr = w.findPointerBySession(sessID); ptr != nil && releaseExplicit {
+				ptr.explicitCaptureID = ""
+				ptr.explicitButton = PointerButtonNone
+				w.syncPressedState(explicitID, false)
+				w.clearCaptureStateIfSession(explicitID, sessID)
+				w.compactPointers()
+			}
+			return
+		}
+		ptr = w.findPointerBySession(sessID)
+		if releaseExplicit {
+			ptr.explicitCaptureID = ""
+			ptr.explicitButton = PointerButtonNone
+			w.syncPressedState(explicitID, false)
+			if ptr.ownerID != explicitID {
+				w.clearCaptureStateIfSession(explicitID, sessID)
+			}
+		}
+		if explicitID != "" && ptr.ownerID == "" && (!hoverEligible || ptr.buttons == 0) {
+			if hoverEligible && ptr.buttons == 0 && ptr.typ != PointerTouch {
+				w.updateHover(f, p)
+			}
+			if ptr.typ == PointerTouch && ptr.touchEntered && ptr.buttons == 0 {
+				w.touchLeftChain(f, sessID, snap, ptr.downChain, p)
+			}
+			if ptr = w.findPointerBySession(sessID); ptr != nil && ptr.buttons == 0 {
+				ptr.touchEntered = false
+				ptr.downChain = nil
+			}
+			w.compactPointers()
+			return
+		}
+	} else {
+		var hit *node
+		if ptr.typ != PointerTouch {
+			hit = f.hitTest(p)
+			for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
+				if !n.disabled && !n.isHidden() && !n.isBusy() && n.pointer != nil && n.pointer.onUp != nil && n.id != "" {
+					ev := snap.uiEvent(f, n, PointerUp, btn, snap.buttons, p)
+					if n.pointer.onUp(w.nodeContext(n), ev) {
+						consumedUp = true
+						w.afterHandler(n.owner, causeEvent, n.id)
+					}
+					if !w.pointerSessionAlive(f, sessID) {
+						return
+					}
+					if consumedUp {
+						break
+					}
+				}
+				if n.layer != nil || n.kind == kindWebView {
+					break
+				}
+			}
+		} else {
+			for _, id := range ptr.downChain {
+				n := f.byID.get(id)
+				if n == nil || n.disabled || n.isHidden() || n.isBusy() || f.blocked(n) || n.pointer == nil || n.pointer.onUp == nil {
+					continue
+				}
+				ev := snap.uiEvent(f, n, PointerUp, btn, snap.buttons, p)
+				if n.pointer.onUp(w.nodeContext(n), ev) {
+					consumedUp = true
+					w.afterHandler(n.owner, causeEvent, n.id)
+				}
+				if !w.pointerSessionAlive(f, sessID) {
+					return
+				}
+				if consumedUp {
+					break
+				}
+			}
+		}
 	}
-	if e.Button == platform.PointerButtonPrimary && w.titleBar != nil && w.titleBar.moveArmed {
-		w.titleBar.moveArmed = false
+
+	ptr = w.findPointerBySession(sessID)
+	if ptr == nil {
 		return
 	}
-	if e.Button == platform.PointerButtonMiddle {
-		id := w.middlePress
-		w.middlePress = ""
-		if deliver {
+
+	if btn == PointerButtonMiddle {
+		id := ptr.middlePressID
+		ptr.middlePressID = ""
+		if id != "" && !consumedUp {
 			if n := f.byID.get(id); n != nil && !n.disabled && !n.isBusy() && n.onMiddle != nil {
 				if hit := f.hitTest(p); hit != nil && f.contains(n, hit) {
 					n.onMiddle(w.nodeContext(n))
 					w.afterHandler(n.owner, causeEvent, n.id)
+					if !w.pointerSessionAlive(f, sessID) {
+						return
+					}
 				}
 			}
 		}
+		w.compactPointers()
 		return
 	}
-	if e.Button != platform.PointerButtonPrimary {
+
+	if btn == PointerButtonPrimary {
+		if ptr.scrollDragID != "" {
+			ptr.scrollDragID, ptr.scrollDragX = "", false
+			if ptr.typ == PointerTouch && ptr.touchEntered && ptr.buttons == 0 {
+				w.touchLeftChain(f, sessID, snap, ptr.downChain, p)
+				ptr = w.findPointerBySession(sessID)
+			}
+			if ptr != nil && ptr.buttons == 0 {
+				ptr.touchEntered = false
+				ptr.downChain = nil
+			}
+			w.compactPointers()
+			return
+		}
+		if w.dragRelease(pid, p) {
+			if !w.pointerSessionAlive(f, sessID) {
+				return
+			}
+			ptr = w.findPointerBySession(sessID)
+			if ptr != nil && ptr.typ == PointerTouch && ptr.touchEntered && ptr.buttons == 0 {
+				w.touchLeftChain(f, sessID, snap, ptr.downChain, p)
+				ptr = w.findPointerBySession(sessID)
+			}
+			if ptr != nil && ptr.buttons == 0 {
+				ptr.touchEntered = false
+				ptr.downChain = nil
+			}
+			w.compactPointers()
+			return
+		}
+	}
+
+	if btn != ptr.ownerButton || btn == PointerButtonNone {
+		if ptr.typ == PointerTouch && ptr.touchEntered && ptr.buttons == 0 {
+			w.touchLeftChain(f, sessID, snap, ptr.downChain, p)
+		}
+		if ptr = w.findPointerBySession(sessID); ptr != nil && ptr.buttons == 0 {
+			ptr.touchEntered = false
+			ptr.downChain = nil
+		}
+		w.compactPointers()
 		return
 	}
-	suppressed, linkPress := w.suppressPress, w.linkPress
-	w.suppressPress, w.linkPress.id = false, ""
-	if w.scrollDrag != "" {
-		w.scrollDrag, w.scrollDragX = "", false
-		return
+
+	suppressed, linkPressID, linkPressAt := ptr.suppressPress, ptr.linkPressID, ptr.linkPressAt
+	ptr.suppressPress, ptr.linkPressID = false, ""
+
+	ownerID := ptr.ownerID
+	dragStarted := ptr.dragStarted
+	dragOwnerID := ptr.dragOwnerID
+	dragStartPos := ptr.startPos
+	dragTyp := ptr.typ
+	ptr.ownerID = ""
+	ptr.ownerButton = PointerButtonNone
+	ptr.dragStarted = false
+	ptr.dragOwnerID = ""
+	if ownerID != "" {
+		w.endSelecting(ownerID)
+		w.syncPressedState(ownerID, false)
 	}
-	if deliver && w.dragRelease(p) {
-		return
-	}
-	if !deliver && w.dnd != nil && !w.dnd.external {
-		w.endDrag(false)
-	}
-	if w.capture == "" {
-		return
-	}
-	id := w.releasePress(true)
-	if !deliver {
-		w.clearCaptureState(id)
-		w.cancelTextClick()
-		return
-	}
-	n := f.byID.get(id)
-	if n != nil && n.onDrag != nil && !n.disabled {
-		w.drag(n, DragEnd, p)
-	}
-	if w.capture == "" {
-		w.clearCaptureState(id)
-	}
-	if suppressed {
-		return
-	}
-	hit := f.hitTest(p)
-	w.releaseTextClick(f, id, hit, p)
-	if n != nil && !n.disabled && !n.isBusy() && hit != nil && f.contains(n, hit) {
-		if n.activatable() {
-			if f.richLinkParent(n) == nil || linkPress.id == id && !w.beyondDragThreshold(linkPress.at, p) {
-				w.activate(n)
+
+	if dragStarted && dragOwnerID != "" {
+		if dn := f.byID.get(dragOwnerID); dn != nil && dn.onDrag != nil && !dn.disabled {
+			w.dragWithStart(dn, DragEnd, p, dragStartPos, dragTyp)
+			if !w.pointerSessionAlive(f, sessID) {
+				w.clearCaptureStateIfSession(dragOwnerID, sessID)
+				w.clearCaptureStateIfSession(ownerID, sessID)
+				return
 			}
 		}
-		if e.Clicks == 2 && n.onDoubleClick != nil {
-			n.onDoubleClick(w.nodeContext(n))
+	}
+
+	if ownerID != "" && !w.hasCaptureOn(ownerID) {
+		w.clearCaptureState(ownerID)
+	}
+	if dragOwnerID != "" && dragOwnerID != ownerID && !w.hasCaptureOn(dragOwnerID) {
+		w.clearCaptureState(dragOwnerID)
+	}
+
+	if ownerID != "" && !suppressed && !consumedUp {
+		n := f.byID.get(ownerID)
+		hit := f.hitTest(p)
+		w.releaseTextClick(f, ownerID, hit, p)
+		if n != nil && !n.disabled && !n.isBusy() && hit != nil && f.contains(n, hit) {
+			if n.activatable() {
+				if f.richLinkParent(n) == nil || linkPressID == ownerID && !w.beyondDragThreshold(linkPressAt, p) {
+					w.activate(n)
+					if !w.pointerSessionAlive(f, sessID) {
+						return
+					}
+				}
+			}
+			if e.Clicks == 2 && n.onDoubleClick != nil {
+				n.onDoubleClick(w.nodeContext(n))
+				w.afterHandler(n.owner, causeEvent, n.id)
+				if !w.pointerSessionAlive(f, sessID) {
+					return
+				}
+			}
+		}
+	}
+
+	ptr = w.findPointerBySession(sessID)
+	if ptr != nil && ptr.typ == PointerTouch && ptr.touchEntered && ptr.buttons == 0 {
+		ptr.touchEntered = false
+		w.touchLeftChain(f, sessID, snap, ptr.downChain, p)
+		if ptr = w.findPointerBySession(sessID); ptr != nil {
+			ptr.downChain = nil
+		}
+	}
+	if hoverEligible && w.findPointerBySession(sessID) != nil && w.findPointerBySession(sessID).explicitCaptureID == "" && !w.pointerInterrupted(f) {
+		w.updateHover(f, p)
+	}
+	w.compactPointers()
+}
+
+func (w *windowRuntime) touchLeftChain(f *frame, sessID uint64, snap pointerSnapshot, chain []string, p Point) {
+	if w.closed {
+		return
+	}
+	snap.buttons = 0
+	for _, id := range chain {
+		if w.closed {
+			return
+		}
+		if cur := w.presented; cur != nil {
+			f = cur
+		}
+		if n := f.byID.get(id); n != nil && n.pointer != nil && n.pointer.onLeave != nil {
+			ev := snap.uiEvent(f, n, PointerLeave, PointerButtonNone, 0, p)
+			n.pointer.onLeave(w.nodeContext(n), ev)
 			w.afterHandler(n.owner, causeEvent, n.id)
+			if w.closed {
+				return
+			}
 		}
 	}
 }
@@ -523,40 +1041,6 @@ func (w *windowRuntime) beyondDragThreshold(from, to Point) bool {
 	return dx*dx+dy*dy > th*th
 }
 
-func (w *windowRuntime) capturePress(n *node) {
-	w.areaDrag = areaSelectionDrag{}
-	press := n.pressStyle()
-	st := w.states[n.id]
-	if st == nil && press {
-		st = w.state(n.id)
-	}
-	if st != nil {
-		st.setPressed(true)
-	}
-	w.capture = n.id
-	if press {
-		w.markPaintState(n.id)
-	}
-}
-
-func (w *windowRuntime) releasePress(endSelection bool) string {
-	id := w.capture
-	if id == "" {
-		return ""
-	}
-	w.capture = ""
-	if endSelection {
-		w.endSelecting(id)
-	}
-	if st := w.states[id]; st != nil {
-		st.setPressed(false)
-	}
-	if n := w.presentedNode(id); n.pressStyle() {
-		w.markPaintState(id)
-	}
-	return id
-}
-
 func (w *windowRuntime) updateHover(f *frame, p Point) *node {
 	hit := f.hitTest(p)
 	w.updateHoverHit(f, hit)
@@ -564,7 +1048,7 @@ func (w *windowRuntime) updateHover(f *frame, p Point) *node {
 }
 
 func (w *windowRuntime) updateHoverHit(f *frame, hit *node) {
-	if w.hostHover != "" && w.hostCapture == "" && (hit == nil || hit.id != w.hostHover) {
+	if w.hostHover != "" && !w.hasHostCapture() && (hit == nil || hit.id != w.hostHover) {
 		w.leaveHostHover(platform.Modifiers(w.pointerMods))
 	}
 	var chain []string
@@ -677,8 +1161,12 @@ func (w *windowRuntime) setHoverChain(chain []string) {
 		w.scheduleHoverInvalidation(id)
 	}
 	w.hoverChain = chain
-	if len(left) != 0 {
-		w.pointerLeft(old, chain)
+	if len(left) != 0 || len(entered) != 0 {
+		snap := w.hoverSnap
+		if snap.typ == PointerMouse && !snap.primary {
+			snap.primary = true
+		}
+		w.pointerLeftAndEntered(old, chain, snap, w.pointerPos)
 	}
 }
 
@@ -692,30 +1180,27 @@ func (w *windowRuntime) scheduleHoverInvalidation(id string) {
 	}
 }
 
-func (w *windowRuntime) drag(n *node, phase DragPhase, p Point) {
-	f := w.presented
-	l, s := f.local(n, p), n.localSize(f.scale)
-	n.onDrag(w.nodeContext(n), DragEvent{Phase: phase, X: p.X, Y: p.Y, DX: p.X - w.dragStart.X, DY: p.Y - w.dragStart.Y,
-		LocalX: l.X, LocalY: l.Y, Width: s.Width, Height: s.Height})
-	w.afterHandler(n.owner, causeEvent, n.id)
+func (w *windowRuntime) dragPtr(ptr *activePointer, n *node, phase DragPhase, p Point) {
+	w.dragWithStart(n, phase, p, ptr.startPos, ptr.typ)
 }
 
-// dragScrollbar scrolls n so the thumb follows the pointer at p, in window
+// dragScrollbarPtr scrolls n so the thumb follows the pointer at p, in window
 // coordinates (f: the presented frame).
-func (w *windowRuntime) dragScrollbar(f *frame, n *node, p Point) {
+func (w *windowRuntime) dragScrollbarPtr(f *frame, ptr *activePointer, n *node, p Point) {
 	g := f.window(n)
 	p, vis := g.unmap(p), g.visible()
 	if n.multilineField() && n.disabled {
-		w.scrollDrag = "" // disabled while dragging
+		ptr.scrollDragID = "" // disabled while dragging
+		ptr.scrollDragX = false
 		return
 	}
 	st := w.state(n.id)
 	w.interruptScroll(n, st)
-	if w.scrollDragX {
+	if ptr.scrollDragX {
 		track, ok := n.hScrollbar(vis)
 		th := n.hThumb(vis)
 		if span := track.Width - th.Width; ok && span > 0 {
-			st.setScrollX(clampf(n.scrollMin.X+(p.X-w.scrollGrab-track.X)/span*n.scrollSpanX(), n.scrollMin.X, n.scrollMax.X))
+			st.setScrollX(clampf(n.scrollMin.X+(p.X-ptr.scrollGrab-track.X)/span*n.scrollSpanX(), n.scrollMin.X, n.scrollMax.X))
 			w.markDirty()
 		}
 		return
@@ -723,7 +1208,7 @@ func (w *windowRuntime) dragScrollbar(f *frame, n *node, p Point) {
 	track, ok := n.scrollbar(vis)
 	th := n.thumb(vis)
 	if span := track.Height - th.Height; ok && span > 0 {
-		st.setScrollY(clampf(n.scrollMin.Y+(p.Y-w.scrollGrab-track.Y)/span*n.scrollSpanY(), n.scrollMin.Y, n.scrollMax.Y))
+		st.setScrollY(clampf(n.scrollMin.Y+(p.Y-ptr.scrollGrab-track.Y)/span*n.scrollSpanY(), n.scrollMin.Y, n.scrollMax.Y))
 		w.markDirty()
 	}
 }

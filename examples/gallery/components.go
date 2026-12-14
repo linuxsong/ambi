@@ -70,10 +70,11 @@ func (v *ratingView) Render(cx *ui.Cx) ui.Element {
 			}
 		}
 	}).ID("stars").Width(float32(r.Max) * starSize).Height(starSize).Cursor(ui.CursorPointer).
-		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) {
+		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) bool {
 			v.hover = min(r.Max, max(1, int(e.LocalX/starSize)+1))
+			return true
 		}).
-		OnPointerLeave(func(cx *ui.Cx) { v.hover = 0 }).
+		OnPointerLeave(func(cx *ui.Cx, _ ui.PointerEvent) { v.hover = 0 }).
 		OnClick(func(cx *ui.Cx) { v.set(v.hover) })
 	return ui.Div().ID(r.ID).Row().Gap(10).AlignItems(ui.Center).
 		Role(ui.RoleSlider).Label(r.Label).Value(fmt.Sprintf("%d of %d", r.Value, r.Max)).

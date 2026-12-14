@@ -1057,15 +1057,23 @@ func (p *Painter) StrokePath(path *Path, stroke Stroke, brush Brush) {
 }
 
 func (p *Painter) fillColor(path *Path, c Color, rule paint.FillRule, ox, oy float64) {
-	if !p.ready() || path == nil || !(c.A > 0) {
+	if path == nil {
+		return
+	}
+	p.fillRawColor(&path.p, 0, c, rule, ox, oy)
+}
+
+func (p *Painter) fillRawColor(raw *paint.Path, pathID uint64, c Color, rule paint.FillRule, ox, oy float64) {
+	if !p.ready() || raw == nil || !(c.A > 0) {
 		return
 	}
 	p.draw(&paint.Operation{
-		Path:      &path.p,
+		Path:      raw,
 		Transform: p.transformAt(ox, oy),
 		FillRule:  rule,
 		Paint:     paint.Paint{Color: toSceneColor(c, 1)},
 		Tolerance: flattenTolerance,
+		PathID:    pathID,
 	})
 }
 
@@ -1109,7 +1117,14 @@ func (p *Painter) makePaintGradient(g Gradient, t paint.Transform) (*paint.Gradi
 }
 
 func (p *Painter) fillGradient(path *Path, g Gradient, rule paint.FillRule, ox, oy float64) {
-	if !p.ready() || path == nil {
+	if path == nil {
+		return
+	}
+	p.fillRawGradient(&path.p, 0, g, rule, ox, oy)
+}
+
+func (p *Painter) fillRawGradient(raw *paint.Path, pathID uint64, g Gradient, rule paint.FillRule, ox, oy float64) {
+	if !p.ready() || raw == nil {
 		return
 	}
 	t := p.transform()
@@ -1118,11 +1133,12 @@ func (p *Painter) fillGradient(path *Path, g Gradient, rule paint.FillRule, ox, 
 		return
 	}
 	p.draw(&paint.Operation{
-		Path:      &path.p,
+		Path:      raw,
 		Transform: p.transformAt(ox, oy),
 		FillRule:  rule,
 		Paint:     paint.Paint{Gradient: pg},
 		Tolerance: flattenTolerance,
+		PathID:    pathID,
 	})
 }
 
@@ -1157,7 +1173,14 @@ func (p *Painter) makePaintStroke(s Stroke, t paint.Transform) (paint.StrokeStyl
 }
 
 func (p *Painter) strokePathColor(path *Path, s Stroke, c Color, ox, oy float64) {
-	if !p.ready() || path == nil || !(c.A > 0) {
+	if path == nil {
+		return
+	}
+	p.strokeRawColor(&path.p, 0, s, c, ox, oy)
+}
+
+func (p *Painter) strokeRawColor(raw *paint.Path, pathID uint64, s Stroke, c Color, ox, oy float64) {
+	if !p.ready() || raw == nil || !(c.A > 0) {
 		return
 	}
 	t := p.transform()
@@ -1166,12 +1189,13 @@ func (p *Painter) strokePathColor(path *Path, s Stroke, c Color, ox, oy float64)
 		return
 	}
 	p.draw(&paint.Operation{
-		Path:              &path.p,
+		Path:              raw,
 		Transform:         p.transformAt(ox, oy),
 		Stroke:            &st,
 		StrokeInUserSpace: inUser,
 		Paint:             paint.Paint{Color: toSceneColor(c, 1)},
 		Tolerance:         flattenTolerance,
+		PathID:            pathID,
 	})
 }
 
@@ -1234,6 +1258,19 @@ func (p *Painter) transformAt(ox, oy float64) paint.Transform {
 func (p *Painter) draw(o *paint.Operation) {
 	if len(p.clipPolys) > 0 {
 		o.ClipPolys = slices.Clone(p.clipPolys)
+	}
+	if o.PathID != 0 && p.b.w != nil && o.Path != nil {
+		c := p.b.w.pathDerived
+		if c == nil && o.Path.CommandCount() >= paint.DefaultDerivedMinVerbs() {
+			c = paint.NewPathDerivedCache()
+			p.b.w.pathDerived = c
+		}
+		if c != nil && !c.Disabled() {
+			o.DerivedCache = c
+			if p.sc.ActiveMaskDepth() > 0 || len(o.ClipPolys) > 0 {
+				o.ForceUncached = true
+			}
+		}
 	}
 	lo, hi, ok := o.Bounds()
 	if !ok {

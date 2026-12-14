@@ -848,8 +848,12 @@ func (p *trayPanel) destroy() {
 	if plat != nil {
 		plat.Close()
 	}
-	if rt != nil && !rt.closed {
-		rt.closeRuntime()
+	if rt != nil {
+		if !rt.closed {
+			rt.closeRuntime()
+		} else {
+			rt.resetPathDerivedCache()
+		}
 	}
 	if wasOpen && p.opts.OnOpenChange != nil {
 		p.opts.OnOpenChange(false)

@@ -15,6 +15,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Unified mouse, touch, and stylus pointer contract in `ui` (`PointerEvent`, `PointerPhase` with `PointerEnter` and `PointerCancel`, `PointerType`, `PointerButton` including side `PointerButtonBack`/`PointerButtonForward`, `PointerButtons`, and stylus attributes `Pressure`, `TiltX`, `TiltY`, `Twist`, `ContactWidth`, `ContactHeight`, `Eraser`), plus `DivElement.OnPointerDown`, `OnPointerMove`, `OnPointerUp`, `OnPointerCancel`, `OnPointerEnter`, and `OnPointerLeave`.
+- Explicit exclusive pointer capture via `(*Cx).CapturePointer` and `(*Cx).ReleasePointerCapture`, multi-touch primary batch invariance (only the first contact in an active batch is `Primary` until all contacts lift), and isolated touch active press styling (`ActiveStyle` clears cleanly when sliding outside bounds without populating `HoverStyle`, `Hovered`, or tooltips).
+- `DragCancel` phase and `DragEvent.Type` on `DivElement.OnDrag`, ensuring 1:1 `DragStart` -> `DragEnd` / `DragCancel` lifecycle symmetry across interruptions, modal blocking, and element unmount/replacement.
+- `WheelEvent.Pinch` boolean explicitly distinguishing trackpad pinch gestures from scroll deltas across platform backends.
+- Cross-platform pointer event mapping (macOS mouse/stylus/side buttons, Windows Win32 mouse/touch/pen, Linux X11 XInput2/XI 2.4 touch/stylus/pinch, Wayland touch/tablet-v2) and native WebView side-button and touch forwarding.
+- `Headless` unified input helpers: `TouchDown`, `TouchMove`, `TouchUp`, `TouchCancel`, `PenDown`, `PenMove`, `PenUp`, `PenCancel`, `SendPointer`, and `WheelAt`.
+
+### Changed
+
+- **Breaking:** `DivElement.OnPointerMove` handler signature changed from `func(cx *Cx, e PointerEvent)` to `func(cx *Cx, e PointerEvent) bool`. Return `true` to consume the event, stop propagation to ancestors, and schedule an owning view re-render; return `false` to bubble without scheduling a render. Migration: append `bool` to `OnPointerMove` callbacks and return `true` where handling updates rendered state or `false` to pass through.
+- **Breaking:** `DivElement.OnPointerLeave` handler signature changed from `func(cx *Cx)` to `func(cx *Cx, e PointerEvent)`. Migration: accept the `PointerEvent` argument in existing callbacks.
+- **Breaking:** Cancelled drags and interrupted pointer sessions now emit `DragCancel` instead of a terminal `DragEnd`, and built-in controls (`Slider`, `RangeSlider`, `Split.Pane`, `ColorPicker`) clear transient drag state on cancellation without invoking `OnChangeEnd` / `OnResizeEnd` while preserving live values already emitted. Migration: handle `e.Phase == ui.DragCancel` in custom `OnDrag` handlers so interrupted gestures roll back or leave state clean without committing finalization logic.
+
 ## [0.1.0-alpha.1] - 2026-12-14
 
 First public pre-release of `ambi` targeting desktop applications on macOS (`darwin/arm64`), Windows (`windows/amd64`), Linux (`linux/amd64`, X11 and native Wayland), and preview `linux/arm64`.

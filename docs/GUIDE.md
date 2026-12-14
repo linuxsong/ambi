@@ -1062,7 +1062,7 @@ ui.RadioGroup("theme", v.theme).Label("Theme").Row().Gap(12).
 	Child(ui.Radio("light", Light).Label("Light").Padding(12).Radius(10).Border(1, border).
 		Content(ui.Column(preview, ui.Text("Light")).Gap(6)))
 // ↑ Card-style radio: Content takes one element replacing circle and text; nil restores default. Screen readers see one radio; content must not contain input-accepting elements like buttons or fields,
-//   nor attach OnWheel, OnPointerMove, OnPointerLeave, OnDragOver, or OnKeyDown
+//   nor attach OnWheel, OnPointerDown/Move/Up/Cancel/Enter/Leave, OnDragOver, or OnKeyDown
 ui.Disclosure("details", "More details", v.open).
 	OnToggle(func(cx *ui.Cx, open bool) { v.open = open }).
 	Content(ui.Text("Hidden until expanded").ID("note"))
@@ -1466,7 +1466,12 @@ ui.Select("country", countries, v.country).Searchable().OnChange(...) // Long li
 // Tab closes and advances focus; focus returns to the select afterward. Typing letters while closed still jumps directly without opening search
 ui.Button("help", "?").Tooltip("Shows help")                // Tooltip acts as semantic description when labeled, or name for icon-only controls
 ui.Div().ID("swatch").Child(ui.Anchored(card).OnDismiss(func(cx *ui.Cx) { v.open = false })) // Custom overlay (use Menu components below for menus)
-ui.Div().ID("split").Width(6).Cursor(ui.CursorResizeEW).OnDrag(func(cx *ui.Cx, e ui.DragEvent) { ... })
+ui.Div().ID("split").Width(6).Cursor(ui.CursorResizeEW).OnDrag(func(cx *ui.Cx, e ui.DragEvent) {
+	if e.Phase == ui.DragCancel {
+		return // Interrupted drag clears transient state without committing completion callbacks
+	}
+	// e.Type distinguishes PointerMouse, PointerTouch, and PointerPen
+})
 ```
 
 #### Built-in Vector Icons (126 Glyphs + 4 Directional Aliases)
@@ -1660,8 +1665,8 @@ ui.Canvas(func(p *ui.Painter) {
     p.DrawText(w/2, h-4, "15:00", ui.TextStyle{Size: 11, Color: th.TextMuted, Align: ui.Center, Baseline: ui.BaselineBottom})
     p.ClipRect(0, 0, w/2, h, func() { /* Visible only in the left half */ })
 }).ID("spark").Height(80).WidthFull().
-    OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) { v.hoverX = e.LocalX }). // Hover: LocalX/LocalY are element coordinates
-    OnPointerLeave(func(cx *ui.Cx) { v.hoverX = -1 })
+    OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) bool { v.hoverX = e.LocalX; return true }). // Hover/move: return true to consume and re-render
+    OnPointerLeave(func(cx *ui.Cx, _ ui.PointerEvent) { v.hoverX = -1 })
 ```
 
 - Verb families: `Painter` organizes drawing around five verb families—fill (`FillRect`, `FillRoundedRect`, `FillCircle`, `FillEllipse`, `FillPath`, `FillPathEvenOdd`), stroke (`StrokeRect`, `StrokeRoundedRect`, `StrokeCircle`, `StrokeEllipse`, `StrokeLine`, `StrokePath`), clip (`ClipRect`), draw (`DrawText`, `DrawImage`), and measure (`MeasureText`).
@@ -1677,12 +1682,14 @@ ui.Canvas(func(p *ui.Painter) {
   (`StrokeCircle`, `StrokeRoundedRect`, `JoinMiter`/`JoinRound` `StrokeRect`), and axis-aligned solid `StrokeLine`
   emit GPU `Quad`s directly under positive uniform scaling with no rotation or rotated clip (falling back to `StrokePath` for extreme sub-pixel gaps) without CPU rasterization; frames whose geometry stays constant (like moving a crosshair on hover) reuse cached path rasters.
   Paths, gradients, dashes, `JoinBevel` rect strokes, and anisotropic ellipses rasterize on CPU and cache by content; a 1,000-point polyline at 1200×400 takes ~3 ms.
-- Hover: `OnPointerMove` fires when the pointer enters or moves over the element (or descendants) and while dragging with a button held on it,
-  but not while another element holds drag capture (sliders, dividers). `OnPointerLeave` fires when leaving the element, leaving the window, or occluded by another element/modal.
-  Both require an element ID. In tests, use `w.HoverAt(x, y)` and `w.LeaveWindow()`.
+- Unified pointers & hover (`OnPointerDown` / `OnPointerMove` / `OnPointerUp` / `OnPointerCancel` / `OnPointerEnter` / `OnPointerLeave`):
+  `PointerEvent` carries `PointerID` (`0` for `PointerMouse`, positive ID per `PointerTouch`/`PointerPen` contact), `Type`, `Primary` (in multi-touch, only the first active contact in a batch is `Primary` until all contacts lift), `Button`, `Buttons` (post-transition bitmask including side `PointerButtonBack`/`PointerButtonForward`), and stylus axes (`Pressure`, `TiltX`, `TiltY`, `Twist`, `ContactWidth`, `ContactHeight`, `Eraser`).
+  - Propagation & consumption: `OnPointerEnter` runs outermost-first; `OnPointerLeave`, `Down`, `Move`, `Up`, and `Cancel` run innermost-first. Returning `true` from `Down`/`Move`/`Up`/`Cancel` stops bubbling and invalidates the owning view (note `OnPointerMove` returning `false` lets ancestors handle it without scheduling a re-render). Disabling or losing pointer handlers hides/cancels cleanly.
+  - Explicit capture: call `cx.CapturePointer(id, e.PointerID)` inside `OnPointerDown` or `OnPointerMove` to route moves, releases, and cancels exclusively to `id` while its primary button stays held; `cx.ReleasePointerCapture(id, e.PointerID)` drops capture early. Touch presses keep implicit capture along their initial ancestor chain and isolate `ActiveStyle` touch feedback from hover styling (`HoverStyle` / `Hovered` / `Tooltip`).
+  - `OnPointerMove` fires when the pointer enters or moves over the element (or descendants) and while dragging or captured by it, but not while another element holds built-in drag capture (sliders, dividers). `OnPointerLeave` fires when leaving the element, leaving the window, occluded by a modal, or ending/cancelling a touch contact. All `OnPointer*` handlers require an element ID. In tests, use `w.HoverAt(x, y)`, `w.LeaveWindow()`, `w.TouchDown`/`TouchMove`/`TouchUp`/`TouchCancel`, `w.PenDown`/`PenMove`/`PenUp`/`PenCancel`, and `w.SendPointer`.
 - Wheel, trackpad scroll, and pinch: `OnWheel(func(cx, e ui.WheelEvent) bool)` pans or zooms canvases. Events bubble outward from the element under the pointer:
   intermediate scroll containers consume what they can first, passing remaining `DeltaX`, `DeltaY` (logical pixels; positive `DeltaY` is downward; one mouse notch is 40 on Windows/Linux and system-accelerated on macOS, ~4 slow and larger fast); if fully consumed, the handler is not called.
-  Pinch `Zoom` is this step's multiplier (`> 1` zooms in) and bypasses scroll containers (`Zoom` is `1` otherwise). Returning `true` consumes the event and re-renders the owning view;
+  Pinch events have `Pinch: true` and `Zoom` as this step's multiplier (`> 1` zooms in), bypassing scroll containers (`Zoom` is `1` and `Pinch` is `false` otherwise). Returning `true` consumes the event and re-renders the owning view;
   returning `false` lets it bubble (call `cx.Notify()` if state changed).
   - Trackpad gestures have phases: `WheelStart`, one or more `WheelMove`s, `WheelEnd`, followed by inertia as `WheelMove` with `Momentum: true`
     and a final `WheelEnd` with `Momentum: true`. Start and end carry zero deltas and always reach handlers (bypassing scroll containers) for post-gesture snap or redraw.
@@ -2039,7 +2046,7 @@ ui.Split("workbench",
 
 When controlled, write back both reported panes to keep other panes steady; accepting only one side or hitting compressed fixed bounds can cause neighboring panes to adjust.
 
-To persist layout across launches without making panes controlled, load initial values from config and save in `OnResizeEnd`. Each reporting pane receives one `OnResizeEnd` on pointer release or drag cancel (even if unchanged), as well as after keyboard, Agent `set_value`, or accessibility adjustments (Enter toggles collapse; End or accessibility increment from collapsed only requests expand). Window resizing does not trigger it.
+To persist layout across launches without making panes controlled, load initial values from config and save in `OnResizeEnd`. Each reporting pane receives one `OnResizeEnd` on normal pointer release (even if unchanged), as well as after keyboard, Agent `set_value`, or accessibility adjustments (Enter toggles collapse; End or accessibility increment from collapsed only requests expand). On drag cancellation (`DragCancel`, e.g. system/window interruption or modal blocking), transient divider state clears without calling `OnResizeEnd`, leaving any live updates already delivered intact. Window resizing does not trigger it.
 
 ```go
 ui.Pane("sessions", sessions).Size(cfg.Sessions).MinSize(180).
@@ -2281,9 +2288,13 @@ w.Click("inc")                    // Runs real hit-testing; returns an error if 
 w.Type("Buy milk"); w.Press("enter"); w.Press("mod-a")
 n := w.Find("todo/items/1/done")  // Semantic node: Role, Label, Value, Checked, Disabled…
 w.DoubleClick(id); w.RightClick(id); w.Clipboard()
-w.HoverAt(x, y); w.LeaveWindow()   // Move pointer without pressing (hover styles, OnPointerMove); leave window
+w.HoverAt(x, y); w.LeaveWindow()   // Move mouse without pressing (hover styles, OnPointerMove); leave window
 w.Drag(x0, y0, x1, y1)            // Press, step across points, release
 w.PressAt(x, y); w.MoveAt(x, y); w.ReleaseAt(x, y) // Stepped drag (e.g., send w.Press("escape") mid-drag)
+w.TouchDown(id, x, y); w.TouchMove(id, x, y); w.TouchUp(id, x, y); w.TouchCancel(id) // Multi-touch lifecycle
+w.PenDown(id, x, y, pressure); w.PenMove(id, x, y, pressure); w.PenUp(id, x, y); w.PenCancel(id) // Stylus input
+w.SendPointer(e)                  // Raw PointerEvent injection (Mouse chorded/side buttons, Stylus tilt/twist/eraser, Cancel)
+w.WheelAt(x, y, ui.WheelEvent{Phase: ui.WheelMove, Pinch: true, Zoom: 1.25}) // Phased trackpad scroll & pinch zoom
 w.ClickWith(id, ui.ModCmd)        // Click while holding modifiers; handler reads cx.Modifiers()
 img, err := w.Screenshot()        // Offscreen GPU render (requires wgpu-native and a GPU/software renderer)
 c := w.Agent()                    // In-process Agent v2 client
@@ -2349,7 +2360,7 @@ See full test examples in `e2e/e2e_test.go` and `examples/todo/todo_test.go`.
 
 | Symptom | Cause / Fix |
 | --- | --- |
-| `interactive element needs an ID` | Add `.ID()` to any `Div` with `OnClick`/`Action`/`OnDrag`/`OnPointerMove`/`OnWheel`/`OnSizeChange`, etc. |
+| `interactive element needs an ID` | Add `.ID()` to any `Div` with `OnClick`/`Action`/`OnDrag`/`OnPointer*`/`OnWheel`/`OnSizeChange`, etc. |
 | `scroll container needs an ID` | Scroll containers require an ID to persist scroll position |
 | `duplicate element ID` | Sibling ID collision in the same scope; scope list rows by item key instead of building flat global IDs |
 | List pushes following elements off-screen | Give the list `.Grow(1)` (sets basis 0 automatically) or a fixed `.Height()` |

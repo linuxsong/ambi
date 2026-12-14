@@ -1073,7 +1073,7 @@ ui.RadioGroup("theme", v.theme).Label("主题").Row().Gap(12).
 	Child(ui.Radio("light", Light).Label("浅色").Padding(12).Radius(10).Border(1, border).
 		Content(ui.Column(preview, ui.Text("浅色")).Gap(6)))
 // ↑ 卡片式选项：Content 接收一个元素，替换圆点和文字；nil 恢复默认。读屏只看到一个 radio；内容里不能有按钮、输入框等接收输入的元素，
-//   也不能挂 OnWheel、OnPointerMove、OnPointerLeave、OnDragOver、OnKeyDown
+//   也不能挂 OnWheel、OnPointerDown/Move/Up/Cancel/Enter/Leave、OnDragOver、OnKeyDown
 ui.Disclosure("details", "More details", v.open).
 	OnToggle(func(cx *ui.Cx, open bool) { v.open = open }).
 	Content(ui.Text("Hidden until expanded").ID("note"))
@@ -1487,7 +1487,12 @@ ui.Select("country", countries, v.country).Searchable().OnChange(…) // 长列�
 // Tab 关闭并移到下一个元素；之后焦点回到下拉框。关闭时按字母仍直接选择（不打开搜索）
 ui.Button("help", "?").Tooltip("Shows help")                // 有名称时提示是语义 description；没有名称（只有图标）时是名称
 ui.Div().ID("swatch").Child(ui.Anchored(card).OnDismiss(func(cx *ui.Cx) { v.open = false })) // 自己画的浮层（菜单用下面的组件）
-ui.Div().ID("split").Width(6).Cursor(ui.CursorResizeEW).OnDrag(func(cx *ui.Cx, e ui.DragEvent) { … })
+ui.Div().ID("split").Width(6).Cursor(ui.CursorResizeEW).OnDrag(func(cx *ui.Cx, e ui.DragEvent) {
+	if e.Phase == ui.DragCancel {
+		return // 拖动被中断时清理瞬态而不当作正常完成提交
+	}
+	// e.Type 区分 PointerMouse、PointerTouch 与 PointerPen
+})
 ```
 
 #### 内置矢量图标（126 图形 + 4 方向别名）
@@ -1687,8 +1692,8 @@ ui.Canvas(func(p *ui.Painter) {
     p.DrawText(w/2, h-4, "15:00", ui.TextStyle{Size: 11, Color: th.TextMuted, Align: ui.Center, Baseline: ui.BaselineBottom})
     p.ClipRect(0, 0, w/2, h, func() { /* 只在左半边可见 */ })
 }).ID("spark").Height(80).WidthFull().
-    OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) { v.hoverX = e.LocalX }). // 悬停：LocalX/LocalY 是元素坐标
-    OnPointerLeave(func(cx *ui.Cx) { v.hoverX = -1 })
+    OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) bool { v.hoverX = e.LocalX; return true }). // 悬停/移动：返回 true 消费并重绘
+    OnPointerLeave(func(cx *ui.Cx, _ ui.PointerEvent) { v.hoverX = -1 })
 ```
 
 - 绘图动词族：`Painter` 按五个动词族组织——填充（`FillRect`、`FillRoundedRect`、`FillCircle`、`FillEllipse`、`FillPath`、`FillPathEvenOdd`）、描边（`StrokeRect`、`StrokeRoundedRect`、`StrokeCircle`、`StrokeEllipse`、`StrokeLine`、`StrokePath`）、裁剪（`ClipRect`）、绘制（`DrawText`、`DrawImage`）与测量（`MeasureText`）。
@@ -1704,12 +1709,14 @@ ui.Canvas(func(p *ui.Painter) {
   （`StrokeCircle`、`StrokeRoundedRect`、`StrokeRect` 的 `JoinMiter`/`JoinRound` 等）以及轴对齐实线 `StrokeLine`
   在正向等比缩放、无旋转且无旋转裁剪时直出 GPU `Quad`（极端亚像素窄缝自动回退 `StrokePath`），不经过 CPU 光栅化；几何不变的帧（如悬停只移动十字线与高亮点）也不会重新光栅化底图路径。
   路径、渐变、虚线、`JoinBevel` 矩形描边与非等轴椭圆在 CPU 上光栅化并按内容缓存；1000 个点、1200×400 的折线约 3 ms。
-- 悬停：`OnPointerMove` 在指针移到元素（或其子元素）上方、在上方移动时调用，按住按钮在本元素上拖动时也调用；
-  另一个元素在拖动（滑块、分割条）时不调用。`OnPointerLeave` 在指针离开、离开窗口、被别的元素或模态遮住时调用。
-  两者都要求元素有 ID。测试里用 `w.HoverAt(x, y)` 和 `w.LeaveWindow()`。
+- 统一指针与悬停（`OnPointerDown` / `OnPointerMove` / `OnPointerUp` / `OnPointerCancel` / `OnPointerEnter` / `OnPointerLeave`）：
+  `PointerEvent` 携带 `PointerID`（鼠标固定为 `0`，触摸与触控笔为正整数 ID）、`Type`（`PointerMouse`/`PointerTouch`/`PointerPen`）、`Primary`（多指触摸同批次仅首个落指为 `Primary`，直至全部触点离屏归零后才重新选主）、`Button` 与按下/抬起后所有按住按键的位掩码 `Buttons`（含侧键 `PointerButtonBack`/`PointerButtonForward`），以及压感、倾角（`TiltX`/`TiltY`）、旋转角（`Twist`）、接触尺寸和橡皮擦标识。
+  - 冒泡与消费：`OnPointerEnter` 外→内触发；`OnPointerLeave`、`Down`、`Move`、`Up`、`Cancel` 内→外冒泡。`Down`/`Move`/`Up`/`Cancel` 返回 `true` 截断外传并使所属视图失效重绘；`OnPointerMove` 返回 `false` 时不触发额外重绘。
+  - 显式指针捕获：在 `OnPointerDown` 或 `OnPointerMove` 内调用 `cx.CapturePointer(id, e.PointerID)`，即可把该指针后续的移动、抬起与取消独占路由到 `id`（直到主捕获键释放、中断取消或调用 `cx.ReleasePointerCapture(id, e.PointerID)`）。触摸按下沿着初始命中祖先链保有隐式捕获，且其 `ActiveStyle` 按下反馈与鼠标悬停状态完全隔离（不污染 `HoverStyle`、`Hovered` 或 `Tooltip`）。
+  - `OnPointerMove` 在指针进入或移过元素（或其子元素）、按住按钮在元素上拖动及持显式捕获移动时调用，另一个内置控件（滑块、分隔条）独占拖动时不调用。`OnPointerLeave` 在离开元素、离开窗口、被模态遮住或触摸接触结束/取消时调用。所有 `OnPointer*` 处理器均需给元素设置 ID。测试里可用 `w.HoverAt`、`w.LeaveWindow`、`w.TouchDown`/`TouchMove`/`TouchUp`/`TouchCancel`、`w.PenDown`/`PenMove`/`PenUp`/`PenCancel` 与 `w.SendPointer`。
 - 滚轮、触控板滚动与捏合：`OnWheel(func(cx, e ui.WheelEvent) bool)`，用于缩放、平移画布。事件从指针下的元素向外传：
   途中的滚动容器先滚，处理器收到剩下的 `DeltaX`、`DeltaY`（逻辑像素，正 `DeltaY` 向下；鼠标一格在 Windows、Linux 上是 40，macOS 带系统加速，慢拨约 4，拨得快更大）；滚动全被用掉就不再调用。
-  捏合的 `Zoom` 是本步比例（大于 1 放大），不经过滚动容器；其他事件 `Zoom` 为 1。返回 true 表示处理了，事件不再外传，所在视图重新渲染；
+  捏合手势的 `Pinch` 为 `true` 且 `Zoom` 是本步比例（大于 1 放大），不经过滚动容器；非捏合事件 `Pinch` 为 `false`、`Zoom` 为 `1`。返回 true 表示处理了，事件不再外传，所在视图重新渲染；
   返回 false 原样外传（改了状态请 `cx.Notify()`）。
   - 触控板手势有阶段：`WheelStart`、若干 `WheelMove`、`WheelEnd`，抬手后的惯性是 `Momentum` 为 true 的 `WheelMove`，
     最后一个 `WheelEnd` 也带 `Momentum`。开始和结束不带增量，总会传给处理器（滚动容器不拦），用来在手势结束后补画或吸附。
@@ -2175,7 +2182,7 @@ ui.Split("workbench",
 受控时应将两侧报出的值都写回，使其余面板保持原宽。应用只接受一侧或固定面板已被窗口压缩时，其他面板也可能变宽或变窄。
 
 只想跨启动保存布局时，可从配置读取初始值，在 `OnResizeEnd` 里写回配置。面板仍然可以非受控。
-每个参与报值的面板会在指针松开或拖动取消时收到一次结束回调，即使值没变。用按键、Agent 设值和无障碍增减调整尺寸后也会收到结束回调。Enter 切换折叠状态；从折叠状态按 End 或执行“增加”只请求展开。
+每个参与报值的面板会在正常松开指针后收到一次结束回调，即使值没变。用按键、Agent 设值和无障碍增减调整尺寸后也会收到结束回调；拖动被取消（`DragCancel`，如窗口中断、失焦或被模态遮挡）时仅清除瞬态拖动状态，不再调用 `OnResizeEnd`（已实时交付的尺寸改动保留）。Enter 切换折叠状态；从折叠状态按 End 或执行“增加”只请求展开。
 调整窗口大小不会触发回调。
 
 ```go
@@ -2462,9 +2469,13 @@ w.Click("inc")                    // 走真实命中测试；被遮挡或不可�
 w.Type("Buy milk"); w.Press("enter"); w.Press("mod-a")
 n := w.Find("todo/items/1/done")  // 语义节点：Role、Label、Value、Checked、Disabled…
 w.DoubleClick(id); w.RightClick(id); w.Clipboard()
-w.HoverAt(x, y); w.LeaveWindow()   // 不按键移动指针（悬停样式、OnPointerMove）；移出窗口
+w.HoverAt(x, y); w.LeaveWindow()   // 不按键移动鼠标（悬停样式、OnPointerMove）；移出窗口
 w.Drag(x0, y0, x1, y1)            // 按下、分几步移动、松开
 w.PressAt(x, y); w.MoveAt(x, y); w.ReleaseAt(x, y) // 分步拖动（例如中途 w.Press("escape")）
+w.TouchDown(id, x, y); w.TouchMove(id, x, y); w.TouchUp(id, x, y); w.TouchCancel(id) // 多指触摸仿真
+w.PenDown(id, x, y, pressure); w.PenMove(id, x, y, pressure); w.PenUp(id, x, y); w.PenCancel(id) // 触控笔与压感仿真
+w.SendPointer(e)                  // 注入原始 PointerEvent（多键和弦/鼠标侧键、触控笔倾角/橡皮擦、Cancel）
+w.WheelAt(x, y, ui.WheelEvent{Phase: ui.WheelMove, Pinch: true, Zoom: 1.25}) // 带手势阶段的滚轮与触控板捏合仿真
 w.ClickWith(id, ui.ModCmd)        // 按住修饰键点击；处理器里 cx.Modifiers() 读到
 img, err := w.Screenshot()        // 离屏 GPU 渲染（需要 wgpu-native 和 GPU/软件渲染器）
 c := w.Agent()                    // 进程内 Agent v2 客户端
@@ -2563,7 +2574,7 @@ set_value / toggle / scroll_to / context_menu / select / deselect / expand / col
 
 | 现象 | 原因 / 做法 |
 | --- | --- |
-| `interactive element needs an ID` | 给有 OnClick/Action/OnDrag/OnPointerMove/OnWheel/OnSizeChange 等处理器的 Div 加 `.ID()` |
+| `interactive element needs an ID` | 给有 OnClick/Action/OnDrag/OnPointer*/OnWheel/OnSizeChange 等处理器的 Div 加 `.ID()` |
 | `scroll container needs an ID` | 滚动容器要 ID（保存滚动位置） |
 | `duplicate element ID` | 同一作用域下 ID 重复；列表里用行 key 作用域，不要拼全局 ID |
 | 列表把下面的元素挤没了 | 给列表 `.Grow(1)`（自动 basis 0），或固定 `.Height()` |

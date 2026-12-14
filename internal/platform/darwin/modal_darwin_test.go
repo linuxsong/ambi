@@ -161,6 +161,48 @@ func TestSheetQueueingAndHiddenAncestorGuards(t *testing.T) {
 	}
 }
 
+func TestFindModalChainAncestorBoundaries(t *testing.T) {
+	a := &app{}
+	grandOuter := &window{app: a, nsWindow: 101}
+	host := &window{app: a, parent: grandOuter, nsWindow: 102, kind: platform.WindowKindRegular}
+	midClosedSheet := &window{app: a, parent: host, nsWindow: 103, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow, closed: true}
+	midHandlelessSheet := &window{app: a, parent: midClosedSheet, nsWindow: 0, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow}
+	leafSheet := &window{app: a, parent: midHandlelessSheet, nsWindow: 105, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow}
+
+	// Skips closed and handleless intermediate sheets along the modal chain to locate host.
+	got := leafSheet.findModalChainAncestor(func(p *window) bool {
+		return p == host || p == grandOuter || p == midClosedSheet || p == midHandlelessSheet
+	})
+	if got != host {
+		t.Fatalf("findModalChainAncestor with closed/handleless sheets = %v, want host", got)
+	}
+
+	// Stops right after inspecting the first non-sheet host anchor even when an outer ancestor matches.
+	got = leafSheet.findModalChainAncestor(func(p *window) bool {
+		return p == grandOuter
+	})
+	if got != nil {
+		t.Fatalf("findModalChainAncestor crossed non-sheet host anchor into %v, want nil", got)
+	}
+
+	// Stops cleanly without invoking match on a closed non-sheet host anchor instead of crossing outside.
+	host.closed = true
+	got = leafSheet.findModalChainAncestor(func(p *window) bool {
+		return true
+	})
+	if got != nil {
+		t.Fatalf("findModalChainAncestor crossed closed non-sheet host anchor into %v, want nil", got)
+	}
+
+	// Guard against malformed parent cycles within the step cap.
+	cyclicA := &window{app: a, nsWindow: 201, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow}
+	cyclicB := &window{app: a, parent: cyclicA, nsWindow: 202, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow}
+	cyclicA.parent = cyclicB
+	if got := cyclicB.findModalChainAncestor(func(*window) bool { return false }); got != nil {
+		t.Fatalf("cyclic sheet walk returned %v, want nil", got)
+	}
+}
+
 func TestBeginNativeFilePanelShuttingDownSyncCancel(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -179,21 +221,30 @@ func TestBeginNativeFilePanelShuttingDownSyncCancel(t *testing.T) {
 		t.Fatalf("draining Post queue delivered %d callbacks, want 1", runningCalls)
 	}
 
-	// During shutdown (shuttingDown or !running): delivers cancel synchronously so queue clear cannot drop it.
+	// During shutdown (shuttingDown or !running), both active and already-canceled contexts
+	// must deliver cancel synchronously once without relying on Post queue draining.
 	for _, tc := range []struct {
-		name string
-		app  *app
+		name   string
+		newApp func() *app
+		ctx    context.Context
 	}{
-		{name: "shuttingDown", app: &app{running: false, shuttingDown: true}},
-		{name: "stopped", app: &app{running: false, shuttingDown: false}},
+		{name: "shuttingDown/background", newApp: func() *app { return &app{running: false, shuttingDown: true} }, ctx: context.Background()},
+		{name: "shuttingDown/canceled", newApp: func() *app { return &app{running: false, shuttingDown: true} }, ctx: canceledCtx},
+		{name: "stopped/background", newApp: func() *app { return &app{running: false, shuttingDown: false} }, ctx: context.Background()},
+		{name: "stopped/canceled", newApp: func() *app { return &app{running: false, shuttingDown: false} }, ctx: canceledCtx},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			a := tc.newApp()
 			var calls int
-			tc.app.beginNativeFilePanel(context.Background(), nil, 0, func() objc.ID { return 0 }, nil, nil, func() {
+			a.beginNativeFilePanel(tc.ctx, nil, 0, func() objc.ID { return 0 }, nil, nil, func() {
 				calls++
 			}, nil)
 			if calls != 1 {
-				t.Fatalf("%s delivered %d synchronous callbacks, want 1", tc.name, calls)
+				t.Fatalf("%s delivered %d synchronous callbacks, want 1 without Post queue drain", tc.name, calls)
+			}
+			a.drainPostedBatch(func() {})
+			if calls != 1 {
+				t.Fatalf("%s scheduled duplicate queued callback (%d total after drain), want 1", tc.name, calls)
 			}
 		})
 	}

@@ -570,17 +570,32 @@ func (w *window) Activate() {
 		if wasHidden {
 			w.pendingReveal = true
 		}
-		if p := w.parent; p != nil && !p.closed && p.nsWindow != 0 && sendBool(p.nsWindow, "isMiniaturized") {
-			withPool(func() { send(p.nsWindow, "deminiaturize:", objc.ID(0)) })
+		if host := w.miniaturizedSheetHostAncestor(); host != nil {
+			withPool(func() { send(host.nsWindow, "deminiaturize:", objc.ID(0)) })
+			if !w.live() || w.hidden {
+				return
+			}
+			if !host.closed && !host.destroyed && host.nsWindow != 0 && !sendBool(host.nsWindow, "isMiniaturized") {
+				withPool(func() { host.reconcileChildAttachments() })
+				if !w.live() || w.hidden {
+					return
+				}
+			}
 		}
 		withPool(func() {
 			w.applySizeLimits()
 			w.reconcileNativeAttachment()
+			if !w.live() || w.hidden {
+				return
+			}
 			if target := w.activeSheetFocusTarget(); target != 0 {
 				send(target, "makeKeyAndOrderFront:", objc.ID(0))
-				activateApp(w.app.nsApp)
 			}
+			activateApp(w.app.nsApp)
 		})
+		if !w.live() || w.hidden {
+			return
+		}
 		w.syncOcclusion()
 		if w.attach == attachSheetActive {
 			w.reportStateIfChanged()
@@ -621,6 +636,11 @@ func (w *window) Activate() {
 		activateApp(w.app.nsApp)
 		w.reconcileNativeAttachment()
 		w.reconcileChildAttachments()
+		if !w.closed && !w.hidden && w.nsWindow != 0 {
+			if target := deepestAttachedSheet(send(w.nsWindow, "attachedSheet")); target != 0 {
+				send(target, "makeKeyAndOrderFront:", objc.ID(0))
+			}
+		}
 	})
 	if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
 		w.phase = phaseIdle
@@ -781,6 +801,12 @@ func (w *window) fullScreenEntered() {
 		if shouldExit, kept := macShouldExitAfterDidEnter(w.pendingAction); shouldExit {
 			w.pendingAction = kept
 			withPool(func() { send(w.nsWindow, "toggleFullScreen:", objc.ID(0)) })
+		} else {
+			w.pendingAction = kept
+			if !w.hidden {
+				w.reconcileNativeAttachment()
+				w.reconcileChildAttachments()
+			}
 		}
 	})
 }

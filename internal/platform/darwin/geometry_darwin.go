@@ -603,6 +603,11 @@ func (w *window) didMiniaturize() {
 func (w *window) didDeminiaturize() {
 	w.reconcileNativeAttachment()
 	w.reconcileChildAttachments()
+	if !w.closed && !w.hidden && w.nsWindow != 0 {
+		if target := deepestAttachedSheet(send(w.nsWindow, "attachedSheet")); target != 0 {
+			send(target, "makeKeyAndOrderFront:", objc.ID(0))
+		}
+	}
 	w.wakeForOcclusion()
 	w.updateTitleBar()
 	w.reportStateIfChanged()

@@ -841,7 +841,7 @@ func TestGUINativeSheetSiblingQueueing(t *testing.T) {
 			bRemainsAttached, bRemainsKey, cAttach, cQueued)
 	}
 
-	// P2-1: When an external independent top-level window steals key focus and the queued sibling
+	// When an external independent top-level window steals key focus and the queued sibling
 	// sheet is activated (redirected from clicking parent), focus returns to the active sheet B.
 	extWin := openWindow(t, platform.WindowOptions{Title: "ambi sibling external focus", Width: 260, Height: 160}, &recorder{})
 	waitForKeyWindow(t, extWin)
@@ -1050,14 +1050,33 @@ func TestGUINestedQueuedSheetDelayedRevealAndRender(t *testing.T) {
 		Parent: sheetC, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow, Hidden: true,
 	}, dRec)
 
+	extWin := openWindow(t, platform.WindowOptions{Title: "ambi nested external focus", Width: 260, Height: 160}, &recorder{})
+	waitForKeyWindow(t, extWin)
+
 	var dPendingBefore, dNotAttachedBefore bool
 	var visCountBefore int
 	onMain(t, func() {
 		sheetD.Activate()
 		sheetD.SetTitle("ambi nested D updated")
 		sheetD.Activate()
+		sheetD.tick(platform.FrameInfo{})
 		dPendingBefore = sheetD.pendingReveal
 		dNotAttachedBefore = sheetD.attach == attachNone && send(sheetC.nsWindow, "attachedSheet") == 0
+	})
+	waitFor(t, "activating queued nested D restores key focus to blocking sheet B", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = sendBool(sheetB.nsWindow, "isKeyWindow") && !sendBool(extWin.nsWindow, "isKeyWindow")
+		})
+		return ok
+	})
+	onMain(t, extWin.Close)
+	waitFor(t, "external focus-stealing window closed", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = extWin.destroyed })
+		return ok
+	})
+	onMain(t, func() {
+		sheetD.tick(platform.FrameInfo{})
+		dPendingBefore = dPendingBefore && sheetD.pendingReveal
 	})
 	dRec.get(func() { visCountBefore = len(dRec.visibility) })
 	if !dPendingBefore || !dNotAttachedBefore || visCountBefore != 0 {
@@ -1142,6 +1161,164 @@ func TestGUIFullScreenExitAllowedWhenModalBlocked(t *testing.T) {
 	})
 	waitFor(t, "app modal closed", 3*time.Second, func() (ok bool) {
 		onMain(t, func() { ok = appModal.destroyed })
+		return ok
+	})
+}
+
+func TestGUINestedSheetRestoreFromMiniaturizedHost(t *testing.T) {
+	requireVisibleGUI(t)
+
+	root := openWindow(t, platform.WindowOptions{
+		Title: "ambi miniaturized root", Width: 520, Height: 340,
+	}, &recorder{})
+	waitForKeyWindow(t, root)
+
+	for _, activateVia := range []string{"nested-sheet-C", "middle-sheet-B", "root-host-A"} {
+		t.Run(activateVia, func(t *testing.T) {
+			onMain(t, func() { send(root.nsWindow, "miniaturize:", objc.ID(0)) })
+			waitFor(t, "root miniaturized before creating nested sheets", 3*time.Second, func() (ok bool) {
+				onMain(t, func() { ok = sendBool(root.nsWindow, "isMiniaturized") })
+				return ok
+			})
+
+			sheetB := openWindow(t, platform.WindowOptions{
+				Title: "ambi mini sheet B", Width: 320, Height: 200,
+				Parent: root, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+			}, &recorder{})
+			sheetC := openWindow(t, platform.WindowOptions{
+				Title: "ambi mini sheet C", Width: 240, Height: 140,
+				Parent: sheetB, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+			}, &recorder{})
+
+			var detachedWhileMini bool
+			onMain(t, func() {
+				detachedWhileMini = sheetB.attach == attachNone && sheetC.attach == attachNone &&
+					send(root.nsWindow, "attachedSheet") == 0 && send(sheetB.nsWindow, "attachedSheet") == 0
+			})
+			if !detachedWhileMini {
+				t.Fatal("nested sheets must remain unattached while root host is miniaturized")
+			}
+
+			switch activateVia {
+			case "nested-sheet-C":
+				onMain(t, sheetC.Activate)
+			case "middle-sheet-B":
+				onMain(t, sheetB.Activate)
+			case "root-host-A":
+				onMain(t, root.Activate)
+			}
+
+			waitFor(t, "root deminiaturized and B/C attached in order with C key", 4*time.Second, func() (ok bool) {
+				onMain(t, func() {
+					ok = !sendBool(root.nsWindow, "isMiniaturized") &&
+						sheetB.attach == attachSheetActive && sheetC.attach == attachSheetActive &&
+						send(root.nsWindow, "attachedSheet") == sheetB.nsWindow &&
+						send(sheetB.nsWindow, "attachedSheet") == sheetC.nsWindow &&
+						send(sheetC.nsWindow, "attachedSheet") == 0 &&
+						sendBool(sheetC.nsWindow, "isKeyWindow")
+				})
+				return ok
+			})
+
+			onMain(t, sheetC.Close)
+			waitFor(t, "closing C leaves B attached and focused", 3*time.Second, func() (ok bool) {
+				onMain(t, func() {
+					ok = sheetC.destroyed && sheetB.attach == attachSheetActive &&
+						send(root.nsWindow, "attachedSheet") == sheetB.nsWindow &&
+						send(sheetB.nsWindow, "attachedSheet") == 0 &&
+						sendBool(sheetB.nsWindow, "isKeyWindow")
+				})
+				return ok
+			})
+			onMain(t, sheetB.Close)
+			waitFor(t, "closing B leaves root clean", 3*time.Second, func() (ok bool) {
+				onMain(t, func() {
+					ok = sheetB.destroyed && send(root.nsWindow, "attachedSheet") == 0 && sendBool(root.nsWindow, "isKeyWindow")
+				})
+				return ok
+			})
+		})
+	}
+}
+
+type fullScreenStateOverrideRecorder struct {
+	*recorder
+	onStateChanged func()
+}
+
+func (r *fullScreenStateOverrideRecorder) StateChanged() {
+	r.recorder.StateChanged()
+	if r.onStateChanged != nil {
+		r.onStateChanged()
+	}
+}
+
+func TestGUIFullScreenExitSupersededReattachesChildWindow(t *testing.T) {
+	requireVisibleGUI(t)
+
+	rec := &fullScreenStateOverrideRecorder{recorder: &recorder{}}
+	var parent *window
+	onMain(t, func() {
+		pw, err := gui.NewWindow(platform.WindowOptions{
+			Title: "ambi fs override parent", Width: 560, Height: 380, Resizable: true,
+		}, rec)
+		if err != nil {
+			panic(err)
+		}
+		parent = pw.(*window)
+	})
+	t.Cleanup(func() { onMain(t, parent.Close) })
+	waitForKeyWindow(t, parent)
+
+	child := openWindow(t, platform.WindowOptions{
+		Title: "ambi fs override child", Width: 240, Height: 150,
+		Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityNone,
+	}, &recorder{})
+	waitFor(t, "non-modal child attached before full screen", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = child.attach == attachChildWindow && slices.Contains(childNSWindowsOf(parent), child.nsWindow)
+		})
+		return ok
+	})
+
+	var overrideQueued atomic.Bool
+	rec.onStateChanged = func() {
+		if parent.phase == phaseFullScreen && overrideQueued.CompareAndSwap(false, true) {
+			parent.app.Post(func() {
+				if !parent.closed {
+					parent.SetFullScreen(true)
+				}
+			})
+		}
+	}
+
+	onMain(t, func() { parent.SetFullScreen(true) })
+	waitFor(t, "parent entered phaseEnteringFullScreen and detached child", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = parent.phase == phaseEnteringFullScreen && child.attach == attachNone })
+		return ok
+	})
+	onMain(t, func() { parent.SetFullScreen(false) })
+
+	waitState(t, parent, "stayed in full screen after queued override", fullScreenTimeout, func(s windowState) bool {
+		return s.fullScreen && !s.transition
+	})
+	t.Cleanup(func() { leaveFullScreen(t, parent) })
+
+	if !overrideQueued.Load() {
+		t.Fatal("expected fullScreenEntered state callback to queue SetFullScreen(true) override")
+	}
+	waitFor(t, "superseded fullScreenEntered exit closure reattaches non-modal child", 3*time.Second, func() (ok bool) {
+		onMain(t, func() {
+			ok = parent.pendingAction == pendingNone &&
+				child.attach == attachChildWindow &&
+				slices.Contains(childNSWindowsOf(parent), child.nsWindow)
+		})
+		return ok
+	})
+
+	onMain(t, child.Close)
+	waitFor(t, "child closed before leaving full screen", 3*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = child.destroyed })
 		return ok
 	})
 }

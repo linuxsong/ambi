@@ -192,27 +192,34 @@ func (w *window) canAttachSheetNow() bool {
 	return w.canAttachSheetState(false, attached != 0 && attached != w.nsWindow)
 }
 
-func (w *window) activeSheetFocusTarget() objc.ID {
-	if w == nil || w.nsWindow == 0 {
-		return 0
+// findModalChainAncestor walks upward along w.parent (bounded against cycles)
+// and stops immediately after inspecting the first non-sheet host anchor so
+// lookups never cross outside w's current window-modal sheet chain. Closed or
+// handleless windows are skipped cleanly.
+func (w *window) findModalChainAncestor(match func(*window) bool) *window {
+	if w == nil || match == nil {
+		return nil
 	}
-	var cur objc.ID
-	if w.attach == attachSheetActive {
-		cur = w.nsWindow
-	} else {
-		for p, steps := w.parent, 0; p != nil && steps < 64; p, steps = p.parent, steps+1 {
-			if !p.closed && p.nsWindow != 0 {
-				if attached := send(p.nsWindow, "attachedSheet"); attached != 0 {
-					cur = attached
-					break
-				}
-			}
-			if !p.usesNativeSheet() {
-				break
-			}
+	for p, steps := w.parent, 0; p != nil && steps < 1024; p, steps = p.parent, steps+1 {
+		if !p.closed && !p.destroyed && p.nsWindow != 0 && match(p) {
+			return p
+		}
+		if !p.usesNativeSheet() {
+			return nil
 		}
 	}
-	for range 64 {
+	return nil
+}
+
+func (w *window) miniaturizedSheetHostAncestor() *window {
+	return w.findModalChainAncestor(func(p *window) bool {
+		return sendBool(p.nsWindow, "isMiniaturized")
+	})
+}
+
+func deepestAttachedSheet(root objc.ID) objc.ID {
+	cur := root
+	for range 1024 {
 		if cur == 0 {
 			return 0
 		}
@@ -223,6 +230,27 @@ func (w *window) activeSheetFocusTarget() objc.ID {
 		cur = next
 	}
 	return cur
+}
+
+func (w *window) activeSheetFocusTarget() objc.ID {
+	if w == nil || w.nsWindow == 0 {
+		return 0
+	}
+	var root objc.ID
+	if w.attach == attachSheetActive {
+		root = w.nsWindow
+	} else {
+		var attached objc.ID
+		w.findModalChainAncestor(func(p *window) bool {
+			if s := send(p.nsWindow, "attachedSheet"); s != 0 {
+				attached = s
+				return true
+			}
+			return false
+		})
+		root = attached
+	}
+	return deepestAttachedSheet(root)
 }
 
 func (w *window) reconcileNativeAttachment() {

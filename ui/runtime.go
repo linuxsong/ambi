@@ -11,6 +11,7 @@ import (
 
 	"github.com/linuxsong/ambi/internal/gpu"
 	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/paint"
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
@@ -225,6 +226,9 @@ type windowRuntime struct {
 	refAsk refRequests
 	// paths caches rasterized Canvas paths (see canvas.go).
 	paths *pathCache
+	// pathDerived caches unexpanded bounds and command hashes for immutable
+	// paths on this window (see path_cache.go).
+	pathDerived *paint.PathDerivedCache
 
 	width, height, scale      float32
 	bufferWidth, bufferHeight int // exact protocol dimensions when supplied by the platform
@@ -819,6 +823,7 @@ func (w *windowRuntime) produceFrame(submit bool) {
 	if err != nil {
 		w.imageFrameFailed()
 		w.iconFrameFailed()
+		w.resetPathDerivedCache()
 		w.app.reportError(err)
 		if w.presented != nil && w.visualStale && !w.closed && !w.platHidden && w.hasRenderSurface() {
 			w.requestVisualFrame()
@@ -957,6 +962,7 @@ func (a *App) shutdown() {
 			w.cancelTasks(nil)
 			w.cancelContext()
 			w.closed = true
+			w.resetPathDerivedCache()
 			w.clearFrameCallbacks()
 			w.dropRefs()
 			w.app.removeWindowActions(w)
@@ -2018,6 +2024,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.cancelTasks(nil)
 	w.cancelContext()
 	w.closed = true
+	w.resetPathDerivedCache()
 	w.clearFrameCallbacks()
 	w.detachFromParent()
 	clear(w.children)

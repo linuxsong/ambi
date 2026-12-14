@@ -562,7 +562,7 @@ func (m *model) linePath(p *plot, s *rseries, l rlayer) *vpath {
 			ys[i] = math.NaN()
 		}
 	}
-	return &vpath{cmds: shape.Line(xs, ys, shapeCurve(l.curve))}
+	return &vpath{cmds: shape.Line(xs, ys, shapeCurve(l.curve)), sealable: true}
 }
 
 // areaPath returns the area between series s and the baseline.
@@ -578,7 +578,7 @@ func (p *plot) areaPath(s *rseries, c Curve, bottom bool) *vpath {
 			lo, hi = min(lo, y), max(hi, y)
 		}
 	}
-	return &vpath{cmds: shape.AreaBase(xs, ys, base, shapeCurve(c)), yBounds: [2]float32{float32(lo), float32(hi)}}
+	return &vpath{cmds: shape.AreaBase(xs, ys, base, shapeCurve(c)), yBounds: [2]float32{float32(lo), float32(hi)}, sealable: true}
 }
 
 // baseline is the y coordinate of zero, clamped to the plot area.

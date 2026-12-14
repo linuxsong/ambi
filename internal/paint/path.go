@@ -75,6 +75,26 @@ func (p *Path) Close() { p.verbs = append(p.verbs, vClose) }
 // Empty reports whether the path has no commands.
 func (p *Path) Empty() bool { return len(p.verbs) == 0 }
 
+// NewPathCap returns an empty Path with preallocated backing capacity.
+func NewPathCap(verbsCap, argsCap int) Path {
+	var p Path
+	if verbsCap > 0 {
+		p.verbs = make([]verb, 0, verbsCap)
+	}
+	if argsCap > 0 {
+		p.args = make([]float32, 0, argsCap)
+	}
+	return p
+}
+
+// CommandCount returns the number of commands recorded in p.
+func (p *Path) CommandCount() int {
+	if p == nil {
+		return 0
+	}
+	return len(p.verbs)
+}
+
 // Clone returns an independent deep copy of p.
 func (p *Path) Clone() Path {
 	if p == nil {

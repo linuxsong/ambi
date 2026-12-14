@@ -1410,6 +1410,356 @@ func TestStage0TouchDnDPreviewDropPositionAndCancelDragLeave(t *testing.T) {
 	noErrors(t, h)
 }
 
+func TestStage0HideCancelsInternalTouchDnDAndHostCapture(t *testing.T) {
+	t.Run("InternalTouchDnD", func(t *testing.T) {
+		var overs, leaves, drops int
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").SizeFull().Column().Gap(10).Padding(10).Child(
+				Div().ID("src").Size(80).Draggable("payload"),
+				Div().ID("dst").Size(120).
+					OnDragOver(func(_ *Cx, e DropEvent) {
+						if e.Leave {
+							leaves++
+						} else {
+							overs++
+						}
+					}).
+					OnDrop(func(*Cx, DropEvent) { drops++ }),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 300, verifyIncremental: true})
+		defer h.Close()
+
+		sb, _ := h.bounds("root/src")
+		db, _ := h.bounds("root/dst")
+		h.TouchDown(1, sb.X+20, sb.Y+20)
+		h.TouchMove(1, db.X+40, db.Y+40)
+		h.do(func() {
+			if h.w.dnd == nil || !h.w.dnd.active || h.w.dnd.over != "root/dst" {
+				t.Fatalf("expected active touch DnD over dst, dnd=%+v", h.w.dnd)
+			}
+		})
+
+		h.Run(func(*App) { h.Window().Hide() })
+		h.do(func() {
+			st := h.w.states["root/src"]
+			dstSt := h.w.states["root/dst"]
+			if h.w.dnd != nil || len(h.w.pointers) != 0 || h.w.touchBatch.active ||
+				(st != nil && st.dragging) || (dstSt != nil && dstSt.dragOver) {
+				t.Fatalf("hide leaked DnD/pointer state: dnd=%+v ptrs=%+v batch=%+v src=%+v dst=%+v",
+					h.w.dnd, h.w.pointers, h.w.touchBatch, st, dstSt)
+			}
+		})
+		if overs == 0 || leaves != 1 || drops != 0 {
+			t.Fatalf("hide DnD callbacks: overs=%d leaves=%d drops=%d, want >0, 1, 0", overs, leaves, drops)
+		}
+
+		// Re-show and ensure a new touch DnD gesture completes cleanly.
+		h.TouchUp(1, db.X+40, db.Y+40)
+		h.Run(func(*App) { h.Window().Activate() })
+		h.TouchDown(2, sb.X+20, sb.Y+20)
+		h.TouchMove(2, db.X+40, db.Y+40)
+		h.TouchUp(2, db.X+40, db.Y+40)
+		if drops != 1 {
+			t.Fatalf("fresh touch DnD after Hide+Activate drops=%d, want 1", drops)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("CompositedHostCapture", func(t *testing.T) {
+		cw := newHeadlessCompositedWindow()
+		var padPrimary bool
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").SizeFull().Column().Gap(8).Padding(8).Child(
+				WebView("wv").WidthFull().Height(100),
+				Div().ID("pad").WidthFull().Height(80).OnPointerDown(func(_ *Cx, e PointerEvent) bool {
+					padPrimary = e.Primary
+					return false
+				}),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 240, verifyIncremental: true, compositedHost: cw})
+		defer h.Close()
+
+		wb, _ := h.bounds("root/wv")
+		pb, _ := h.bounds("root/pad")
+		h.TouchDown(1, wb.X+20, wb.Y+20)
+		cw.pointers = nil
+
+		h.Run(func(*App) { h.Window().Hide() })
+		if len(cw.pointers) != 1 || cw.pointers[0].id != "root/wv" ||
+			cw.pointers[0].ev.Phase != platform.PointerCancel ||
+			cw.pointers[0].ev.Button != platform.PointerButtonNone ||
+			cw.pointers[0].ev.Buttons != 0 {
+			t.Fatalf("hide host cancel = %+v", cw.pointers)
+		}
+		h.do(func() {
+			if len(h.w.pointers) != 0 || h.w.touchBatch.active {
+				t.Fatalf("hide leaked host pointer/batch: ptrs=%+v batch=%+v", h.w.pointers, h.w.touchBatch)
+			}
+		})
+
+		h.TouchUp(1, wb.X+20, wb.Y+20)
+		h.Run(func(*App) { h.Window().Activate() })
+		h.TouchDown(2, pb.X+15, pb.Y+15)
+		h.TouchUp(2, pb.X+15, pb.Y+15)
+		if !padPrimary {
+			t.Fatal("next touch after Hide+Activate did not become Primary")
+		}
+		noErrors(t, h)
+	})
+}
+
+func TestStage0HideOnPointerCancelReactivateStillDeliversSplitDragCancel(t *testing.T) {
+	var ptrCancels int
+	var aEnds, bEnds []float32
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").SizeFull().Column().Gap(10).Padding(10).Child(
+			Div().ID("box").Width(100).Height(40).
+				OnPointerDown(func(_ *Cx, e PointerEvent) bool { return e.Button == PointerButtonPrimary }).
+				OnPointerCancel(func(cx *Cx, _ PointerEvent) bool {
+					ptrCancels++
+					cx.Window().Activate()
+					return true
+				}),
+			Split("sp",
+				Pane("a", Div().SizeFull()).Size(80).MinSize(40).OnResizeEnd(func(_ *Cx, px float32) { aEnds = append(aEnds, px) }),
+				Pane("b", Div().SizeFull()).Size(80).MinSize(40).OnResizeEnd(func(_ *Cx, px float32) { bEnds = append(bEnds, px) }),
+				Pane("c", Div().SizeFull()).MinSize(40),
+			).Width(300).Height(60),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 200, verifyIncremental: true})
+	defer h.Close()
+
+	bb, _ := h.bounds("root/box")
+	divA, err := h.bounds("root/sp/a-divider")
+	if err != nil {
+		t.Fatal(err)
+	}
+	divB, err := h.bounds("root/sp/b-divider")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.TouchDown(1, bb.X+10, bb.Y+10)
+	h.TouchDown(2, divA.X+divA.Width/2, divA.Y+divA.Height/2)
+	h.TouchMove(2, divA.X+divA.Width/2+25, divA.Y+divA.Height/2)
+
+	h.Run(func(*App) { h.Window().Hide() })
+	var stillHidden bool
+	h.do(func() {
+		stillHidden = h.w.hidden
+		if len(h.w.pointers) != 0 || h.w.touchBatch.active {
+			t.Fatalf("hide leaked pointers=%+v batch=%+v", h.w.pointers, h.w.touchBatch)
+		}
+	})
+	if ptrCancels != 1 || stillHidden || len(aEnds) != 0 {
+		t.Fatalf("ptrCancels=%d hidden=%v aEnds=%v", ptrCancels, stillHidden, aEnds)
+	}
+
+	h.TouchUp(1, bb.X+10, bb.Y+10)
+	h.TouchUp(2, divA.X+divA.Width/2+25, divA.Y+divA.Height/2)
+
+	// Re-read divider B bounds and verify dragging B is NOT locked by divider A.
+	divB, _ = h.bounds("root/sp/b-divider")
+	h.TouchDown(3, divB.X+divB.Width/2, divB.Y+divB.Height/2)
+	h.TouchMove(3, divB.X+divB.Width/2-20, divB.Y+divB.Height/2)
+	h.TouchUp(3, divB.X+divB.Width/2-20, divB.Y+divB.Height/2)
+	if len(bEnds) != 1 {
+		t.Fatalf("second split divider locked after Hide+Activate: bEnds=%v", bEnds)
+	}
+	noErrors(t, h)
+}
+
+func TestStage0TitleBarMultiTouchReleaseResetsTouchBatch(t *testing.T) {
+	tb := &headlessTitleBar{}
+	var primaries []string
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Column().SizeFull().Child(
+			Div().ID("bar").Height(32).MovesWindow(),
+			Div().ID("pad").SizeFull().OnPointerDown(func(_ *Cx, e PointerEvent) bool {
+				primaries = append(primaries, fmt.Sprintf("%d:%v", e.PointerID, e.Primary))
+				return false
+			}),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{
+		Width: 300, Height: 200, verifyIncremental: true,
+		TitleBar: TitleBarOverlay, TitleBarArea: TitleBarArea{Height: 32}, titleBar: tb,
+	})
+	defer h.Close()
+
+	h.TouchDown(1, 50, 10) // titlebar
+	h.TouchDown(2, 50, 80) // content -> clears moveArmed
+	h.TouchMove(1, 55, 10) // move slightly within threshold
+	h.TouchUp(1, 55, 10)   // lift titlebar contact 1
+	h.TouchUp(2, 50, 80)   // lift content contact 2
+	h.do(func() {
+		if len(h.w.pointers) != 0 || h.w.touchBatch.active {
+			t.Fatalf("titlebar multi-touch release leaked pointer/batch: ptrs=%+v batch=%+v", h.w.pointers, h.w.touchBatch)
+		}
+	})
+	h.TouchDown(3, 50, 80)
+	h.TouchUp(3, 50, 80)
+
+	want := []string{"2:false", "3:true"}
+	if !slices.Equal(primaries, want) {
+		t.Fatalf("primaries = %v, want %v", primaries, want)
+	}
+	noErrors(t, h)
+}
+
+func TestStage0PendingFullFrameFlushPreservesFirstTouchPrimary(t *testing.T) {
+	step := 0
+	builds := 0
+	builtStep := 0
+	var seen []string
+	v := newView(func(*Cx) Element {
+		builds++
+		builtStep = step
+		return Div().ID("root").SizeFull().
+			Child(
+				Div().ID("pad").Focusable().SizeFull().
+					OnKeyDown(func(_ *Cx, e KeyEvent) bool {
+						if e.Key == KeyF5 {
+							step = 1
+							return true
+						}
+						return false
+					}).
+					OnPointerDown(func(_ *Cx, e PointerEvent) bool {
+						seen = append(seen, fmt.Sprintf("builds=%d:built=%d:%d:%v", builds, builtStep, e.PointerID, e.Primary))
+						return false
+					}),
+			)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 200, verifyIncremental: true})
+	defer h.Close()
+
+	h.Focus("root/pad")
+	var pendingReady bool
+	h.do(func() {
+		h.w.key(platform.KeyEvent{Down: true, Key: "f5"})
+		h.w.invalidate(h.w.root)
+		pendingReady = h.w.discreteInputPending && h.w.hasPendingDiscreteFlush()
+	})
+	if !pendingReady {
+		t.Fatal("precondition failed: expected armed pending full-frame flush")
+	}
+
+	h.TouchDown(1, 30, 30)
+	h.TouchDown(2, 60, 30)
+	h.TouchUp(1, 30, 30)
+	h.TouchUp(2, 60, 30)
+
+	want := []string{"builds=2:built=1:1:true", "builds=2:built=1:2:false"}
+	if !slices.Equal(seen, want) {
+		t.Fatalf("touch sequence after pending flush = %v, want %v", seen, want)
+	}
+	noErrors(t, h)
+}
+
+func TestStage0ModalDialogOverlayCancelsCompositedWebViewCapture(t *testing.T) {
+	cw := newHeadlessCompositedWindow()
+	showDialog := false
+	v := newView(func(*Cx) Element {
+		root := Div().ID("root").SizeFull().Padding(10).Child(
+			WebView("wv").Width(240).Height(140),
+		)
+		if showDialog {
+			root.Child(Dialog("dlg").Title("Modal").Confirm("OK", func(*Cx) { showDialog = false }))
+		}
+		return root
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 260, verifyIncremental: true, compositedHost: cw})
+	defer h.Close()
+
+	wb, _ := h.bounds("root/wv")
+	h.HoverAt(wb.X+20, wb.Y+20)
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: wb.X + 20, Y: wb.Y + 20, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary})
+	cw.pointers = nil
+
+	showDialog = true
+	h.nextFrame()
+
+	var gotCancel, gotLeave bool
+	cancelIdx, leaveIdx := -1, -1
+	for i, p := range cw.pointers {
+		if p.id != "root/wv" {
+			continue
+		}
+		if p.ev.Phase == platform.PointerCancel && p.ev.Button == platform.PointerButtonNone && p.ev.Buttons == 0 && !gotCancel {
+			gotCancel, cancelIdx = true, i
+		}
+		if p.ev.Phase == platform.PointerLeave && !gotLeave {
+			gotLeave, leaveIdx = true, i
+		}
+	}
+	if !gotCancel || !gotLeave || cancelIdx > leaveIdx {
+		t.Fatalf("modal overlay composited WebView events = %+v, want PointerCancel(None,0) before PointerLeave", cw.pointers)
+	}
+	h.do(func() {
+		if ptr := h.w.findPointer(0); ptr != nil && (ptr.hostCaptureID != "" || ptr.hostButtons != 0) {
+			t.Fatalf("modal overlay left stale host capture: %+v", *ptr)
+		}
+	})
+	h.SendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, X: wb.X + 20, Y: wb.Y + 20, Button: PointerButtonPrimary})
+	noErrors(t, h)
+}
+
+func TestStage0ExplicitCaptureChordedDownSkipsHoverHitAndTooltip(t *testing.T) {
+	var aEnters, aLeaves, aDowns, bEnters, bLeaves, bDowns int
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").SizeFull().Row().Gap(10).Padding(10).Child(
+			Div().ID("a").Size(90).
+				OnPointerEnter(func(*Cx, PointerEvent) { aEnters++ }).
+				OnPointerLeave(func(*Cx, PointerEvent) { aLeaves++ }).
+				OnPointerDown(func(cx *Cx, e PointerEvent) bool {
+					aDowns++
+					if e.Button == PointerButtonPrimary {
+						cx.CapturePointer("root/a", e.PointerID)
+					}
+					return true
+				}),
+			Div().ID("b").Size(90).Tooltip("b tip").
+				OnPointerEnter(func(*Cx, PointerEvent) { bEnters++ }).
+				OnPointerLeave(func(*Cx, PointerEvent) { bLeaves++ }).
+				OnPointerDown(func(*Cx, PointerEvent) bool { bDowns++; return true }),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+	defer h.Close()
+
+	ab, _ := h.bounds("root/a")
+	bb, _ := h.bounds("root/b")
+
+	h.HoverAt(ab.X+20, ab.Y+20)
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: ab.X + 20, Y: ab.Y + 20, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary})
+	h.SendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, X: bb.X + 20, Y: bb.Y + 20, Buttons: PointerButtonsPrimary})
+	h.SendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, X: bb.X + 20, Y: bb.Y + 20, Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary})
+
+	var tipCandidate, tooltip string
+	var hoverChain []string
+	h.do(func() {
+		tipCandidate = h.w.tipCandidate
+		tooltip = h.w.tooltip
+		hoverChain = slices.Clone(h.w.hoverChain)
+	})
+	if aEnters != 1 || aLeaves != 0 || aDowns != 2 || bEnters != 0 || bLeaves != 0 || bDowns != 0 {
+		t.Fatalf("unexpected hover/down counts: a=(%d,%d,%d) b=(%d,%d,%d)",
+			aEnters, aLeaves, aDowns, bEnters, bLeaves, bDowns)
+	}
+	if tipCandidate == "root/b" || tooltip == "root/b" || len(hoverChain) == 0 || hoverChain[0] != "root/a" {
+		t.Fatalf("chorded down shifted hover/tooltip: tipCandidate=%q tooltip=%q hoverChain=%v",
+			tipCandidate, tooltip, hoverChain)
+	}
+
+	h.SendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, X: bb.X + 20, Y: bb.Y + 20, Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary})
+	h.SendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, X: bb.X + 20, Y: bb.Y + 20, Button: PointerButtonPrimary})
+	noErrors(t, h)
+}
+
 func hasPrefix(s, p string) bool {
 	return len(s) >= len(p) && s[:len(p)] == p
 }

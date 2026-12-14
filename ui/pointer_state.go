@@ -626,6 +626,9 @@ func (w *windowRuntime) ensureDownPointer(id int, typ PointerType, primary bool,
 		if p.startPos == (Point{}) && p.ownerID == "" && !p.dragStarted {
 			p.startPos = pos
 		}
+		if p.typ == PointerTouch && !w.touchBatch.active {
+			w.touchBatch = touchBatchState{active: true, primaryID: id}
+		}
 		return p
 	}
 	w.nextPointerSession++
@@ -640,6 +643,9 @@ func (w *windowRuntime) ensureDownPointer(id int, typ PointerType, primary bool,
 	}
 	ap.snapshotFromPlatformAxes(e, pos)
 	w.pointers = append(w.pointers, ap)
+	if typ == PointerTouch && !w.touchBatch.active {
+		w.touchBatch = touchBatchState{active: true, primaryID: id}
+	}
 	return &w.pointers[len(w.pointers)-1]
 }
 
@@ -1108,10 +1114,7 @@ func (w *windowRuntime) canDeliverCancelCallbacks() bool {
 func (w *windowRuntime) beginPointerInterrupt() []retiredPointer {
 	w.cancelDrag()
 	w.clearScrollDragTarget()
-	if w.titleBar != nil {
-		w.titleBar.moveArmed = false
-		w.titleBar.firstPress = time.Time{}
-	}
+	w.resetTitleBarPress()
 	w.releaseHostCapture()
 	return w.retireAllPointers()
 }

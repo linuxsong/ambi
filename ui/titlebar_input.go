@@ -112,11 +112,15 @@ func (w *windowRuntime) cancelTitleBarPress() {
 // cancelTitleBarPressFor releases UI capture owned by pointerID before the
 // system takes over a title-bar move or double click, leaving any other active
 // pointer sessions untouched.
-func (w *windowRuntime) cancelTitleBarPressFor(pointerID int) {
+func (w *windowRuntime) resetTitleBarPress() {
 	if w.titleBar != nil {
 		w.titleBar.moveArmed = false
 		w.titleBar.firstPress = time.Time{}
 	}
+}
+
+func (w *windowRuntime) cancelTitleBarPressFor(pointerID int) {
+	w.resetTitleBarPress()
 	if w.dnd != nil && !w.dnd.external && w.dnd.pointerID == pointerID {
 		w.cancelDrag()
 	}

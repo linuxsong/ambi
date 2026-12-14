@@ -80,8 +80,8 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	if w.presented == nil || w.closed {
 		return
 	}
-	pid, typ, primary := w.normalizedPointerIdentity(e)
 	if e.Phase == platform.PointerCancel {
+		pid, _, _ := w.normalizedPointerIdentity(e)
 		w.pointerCancel(pid, e)
 		return
 	}
@@ -89,6 +89,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		marks, ok := w.prepareDiscreteInput()
 		if !ok {
 			if e.Phase == platform.PointerUp && !w.closed {
+				pid, typ, primary := w.normalizedPointerIdentity(e)
 				w.pointerUp(nil, Point{}, pid, typ, primary, typ != PointerTouch, pointerSnapshot{}, e, false)
 			}
 			return
@@ -105,6 +106,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		}
 		return
 	}
+	pid, typ, primary := w.normalizedPointerIdentity(e)
 	p := Point{e.X, e.Y}
 	hoverEligible := typ != PointerTouch
 	var snap pointerSnapshot
@@ -327,7 +329,13 @@ func (w *windowRuntime) pointerDown(f *frame, p Point, pid int, typ PointerType,
 	btn := PointerButton(e.Button)
 	primaryBtn := btn == PointerButtonPrimary
 	hit, region, regionNode := f.windowHit(p)
-	if hoverEligible {
+	hasValidExplicitCapture := false
+	if existing := w.findPointer(pid); existing != nil && existing.explicitCaptureID != "" {
+		if cn := f.byID.get(existing.explicitCaptureID); cn != nil && !cn.disabled && !cn.isHidden() && !f.blocked(cn) {
+			hasValidExplicitCapture = true
+		}
+	}
+	if hoverEligible && !hasValidExplicitCapture {
 		w.updateHoverHit(f, hit)
 		if w.pointerInterrupted(f) {
 			return
@@ -683,9 +691,11 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, pid int, typ PointerType, p
 	}
 	snap = ptr.snapshot()
 	if !deliver {
-		if btn == PointerButtonPrimary && ptr.titleBarMove && w.titleBar != nil {
-			w.titleBar.moveArmed = false
+		if btn == PointerButtonPrimary && ptr.titleBarMove {
 			ptr.titleBarMove = false
+			if w.titleBar != nil {
+				w.titleBar.moveArmed = false
+			}
 		}
 		if ptr.hostCaptureID != "" && ptr.hostButtons.Has(btn) {
 			ptr.hostButtons &^= pointerButtonMask(btn)
@@ -733,9 +743,11 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, pid int, typ PointerType, p
 		return
 	}
 
-	if btn == PointerButtonPrimary && ptr.titleBarMove && w.titleBar != nil && w.titleBar.moveArmed {
-		w.titleBar.moveArmed = false
+	if btn == PointerButtonPrimary && ptr.titleBarMove {
 		ptr.titleBarMove = false
+		if w.titleBar != nil {
+			w.titleBar.moveArmed = false
+		}
 		w.compactPointers()
 		return
 	}

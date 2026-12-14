@@ -710,6 +710,18 @@ func (w *windowRuntime) hideSelf() {
 	if w.closed {
 		return
 	}
+	if deliverCancel {
+		// Release internal DnD and composited host captures before retiring UI captures.
+		w.cancelDrag()
+		if w.closed {
+			return
+		}
+		w.releaseHostCapture()
+		if w.closed {
+			return
+		}
+		w.resetTitleBarPress()
+	}
 	retired := w.cancelPressCapturesForHide(deliverCancel)
 	w.pauseSurfaceRetry()
 	w.cancelAllWebPopups()
@@ -717,10 +729,12 @@ func (w *windowRuntime) hideSelf() {
 		w.markDirty() // built-in WebView dialogs close (ADR-014 section 3.2)
 	}
 	if deliverCancel && len(retired) > 0 {
-		w.dispatchRetiredPointers(retired, func() bool { return !w.closed && w.hidden && !w.frozenTrayPanel() }, true)
-		if w.closed || !w.hidden {
-			return
-		}
+		// Do not stop mid-batch if OnPointerCancel reentrantly calls Activate();
+		// remaining retired pointers still need DragCancel and touch Leave cleanup.
+		w.dispatchRetiredPointers(retired, func() bool { return !w.closed && !w.frozenTrayPanel() }, true)
+	}
+	if w.closed || !w.hidden {
+		return
 	}
 	if w.plat != nil {
 		w.plat.Hide()

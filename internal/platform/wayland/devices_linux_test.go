@@ -134,17 +134,18 @@ func TestMouseSideButtonPreventsTouchGrabAndReleasesCleanly(t *testing.T) {
 		t.Fatalf("BackDown state: pressed=%v mouseDown=%v", s.pressedButtons, s.mouseDown)
 	}
 	s.touchEvent(0, []uintptr{11, 11, 5, 7, 12 * 256, 10 * 256})
-	if s.directGrab != nil {
-		t.Fatalf("TouchDown established directGrab while Back button held: %+v", s.directGrab)
+	if s.directGrab != nil || s.touchPoint.window != nil {
+		t.Fatalf("TouchDown established directGrab or retained window while Back button held: grab=%+v win=%v", s.directGrab, s.touchPoint.window)
 	}
 	s.pointerEvent(3, []uintptr{12, 12, 0x113, 0}) // BTN_SIDE Up
-	s.touchEvent(1, []uintptr{13, 13, 7})
+	s.touchEvent(2, []uintptr{13, 7, 20 * 256, 20 * 256})
+	s.touchEvent(1, []uintptr{14, 14, 7})
 	if s.pressedButtons != 0 || s.mouseDown {
 		t.Fatalf("BackUp left stale pressed state: pressed=%v mouseDown=%v", s.pressedButtons, s.mouseDown)
 	}
 	if len(h.pointers) != 2 || h.pointers[0].Phase != platform.PointerDown || h.pointers[0].Button != platform.PointerButtonBack ||
 		h.pointers[1].Phase != platform.PointerUp || h.pointers[1].Button != platform.PointerButtonBack || h.pointers[1].Buttons != 0 {
-		t.Fatalf("BackDown/TouchDown/BackUp sequence = %+v", h.pointers)
+		t.Fatalf("BackDown/TouchDown/BackUp/TouchUp sequence = %+v", h.pointers)
 	}
 
 	// 2. Even if a directGrab is present concurrently, releasing a previously delivered mouse button still clears pressedButtons and delivers Up.

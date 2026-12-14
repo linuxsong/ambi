@@ -70,6 +70,10 @@ func (s *inputSeat) touchEvent(op uint32, a []uintptr) {
 			d.window, d.x, d.y = s.p.windows[a[2]], inputFixed(a[4]), inputFixed(a[5])
 			d.at = inputTime(uint32(a[1]))
 			s.directDown(d, uint32(a[0]), uint32(a[1]))
+			if s.directGrab != d {
+				// Rejected touch never entered the UI; clear window so later up/cancel does not emit an orphan leave.
+				d.window = nil
+			}
 			d.at = time.Time{}
 		}
 		s.contacts[id] = true

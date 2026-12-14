@@ -1272,11 +1272,13 @@ func (w *windowRuntime) commit(f *frame) {
 		}
 
 		var pendingHostIMEs []pendingHostIME
+		var pendingHostCancels []pendingHostPointer
 		for i := range w.pointers {
 			p := &w.pointers[i]
 			if p.hostCaptureID != "" && w.compositedHostForwarder(f.byID.get(p.hostCaptureID)) == nil {
-				p.hostCaptureID = ""
-				p.hostButtons = 0
+				if cancel, ok := w.captureHostCancel(p); ok {
+					pendingHostCancels = append(pendingHostCancels, cancel)
+				}
 			}
 		}
 		for i, id := range w.hostScrollLatch {
@@ -1447,6 +1449,10 @@ func (w *windowRuntime) commit(f *frame) {
 			}
 		}
 		w.scheduleAnimation(f)
+		if w.closed {
+			goto drain
+		}
+		w.dispatchHostPointerCancels(pendingHostCancels, prev)
 		if w.closed {
 			goto drain
 		}

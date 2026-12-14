@@ -15,6 +15,49 @@ import (
 	"github.com/linuxsong/ambi/ui"
 )
 
+func hasChartNoRendererSentinel(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == ui.ErrNoRenderer {
+		return true
+	}
+	type multiUnwrapper interface{ Unwrap() []error }
+	if mu, ok := err.(multiUnwrapper); ok {
+		for _, sub := range mu.Unwrap() {
+			if hasChartNoRendererSentinel(sub) {
+				return true
+			}
+		}
+		return false
+	}
+	return hasChartNoRendererSentinel(errors.Unwrap(err))
+}
+
+func isChartGPUUnavailable(err error) bool {
+	if !hasChartNoRendererSentinel(err) {
+		return false
+	}
+	var ge *ui.GPUError
+	return !errors.As(err, &ge) ||
+		ge.Stage == ui.GPUStageLibrary || ge.Stage == ui.GPUStageAdapter || ge.Stage == ui.GPUStageDevice
+}
+
+func probeChartGPU(t *testing.T, w *ui.Headless) (bool, error) {
+	t.Helper()
+	_, err := w.Screenshot()
+	if err == nil {
+		return true, nil
+	}
+	if os.Getenv("AMBI_WGPU_LIB") != "" || os.Getenv("AMBI_REQUIRE_GPU") != "" {
+		t.Fatalf("GPU renderer configured but Screenshot probe failed: %v", err)
+	}
+	if !isChartGPUUnavailable(err) {
+		t.Fatalf("unexpected runtime GPU error during Screenshot probe: %v", err)
+	}
+	return false, err
+}
+
 func assertChartScreenshotsEqual(t *testing.T, label string, wEn, wDis *ui.Headless) {
 	t.Helper()
 	imgEn, errEn := wEn.Screenshot()
@@ -80,7 +123,7 @@ func TestChartPathCacheFiveCountersHardAssertions(t *testing.T) {
 	if err := wEn.Scroll("root/scroll", -2); err != nil {
 		t.Fatal(err)
 	}
-	checkGPU := os.Getenv("AMBI_WGPU_LIB") != ""
+	checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
 	if checkGPU {
 		assertChartScreenshotsEqual(t, "dash_warmup", wEn, wDis)
 	}
@@ -143,9 +186,7 @@ func TestChartPathCacheFiveCountersHardAssertions(t *testing.T) {
 	}
 	t.Run("gpu_rgba", func(t *testing.T) {
 		if !checkGPU {
-			if _, err := wEn.Screenshot(); errors.Is(err, ui.ErrNoRenderer) {
-				t.Skipf("GPU offscreen RGBA check skipped (AMBI_WGPU_LIB unset): %v", err)
-			}
+			t.Skipf("GPU offscreen RGBA check skipped (no renderer available): %v", gpuSkipErr)
 		}
 		assertChartScreenshotsEqual(t, "dash_net_shift_6_gpu_rgba", wEn, wDis)
 	})
@@ -192,15 +233,13 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 		if st.BoundsHits == 0 || st.KeyHits == 0 {
 			t.Fatalf("expected hits after discarded build outputs: %+v", st)
 		}
-		checkGPU := os.Getenv("AMBI_WGPU_LIB") != ""
+		checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
 		if checkGPU {
 			assertChartScreenshotsEqual(t, "discarded_outputs", wEn, wDis)
 		}
 		t.Run("gpu_rgba", func(t *testing.T) {
 			if !checkGPU {
-				if _, err := wEn.Screenshot(); errors.Is(err, ui.ErrNoRenderer) {
-					t.Skipf("GPU offscreen RGBA check skipped (AMBI_WGPU_LIB unset): %v", err)
-				}
+				t.Skipf("GPU offscreen RGBA check skipped (no renderer available): %v", gpuSkipErr)
 			}
 			assertChartScreenshotsEqual(t, "discarded_outputs_gpu_rgba", wEn, wDis)
 		})
@@ -243,62 +282,75 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 		if err := wDis.Scroll("root/scroll", 12); err != nil {
 			t.Fatal(err)
 		}
-		checkGPU := os.Getenv("AMBI_WGPU_LIB") != ""
+		checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
 		if checkGPU {
 			assertChartScreenshotsEqual(t, "before_fail", wEn, wDis)
 		}
 
 		// 1. Sibling build failure clears transient derived cache cleanly and recovers.
+		errBuildBefore := len(wEn.Errors())
 		reject = true
 		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		if errs := wEn.Errors(); len(errs) != errBuildBefore+1 {
+			t.Fatalf("expected build failure error count %d -> %d, got %v", errBuildBefore, errBuildBefore+1, errs)
+		}
 		if st := uibridge.WindowDerivedCacheStats(wEn); st.ActiveSlots != 0 {
 			t.Fatalf("failed build should reset derived cache slots: %+v", st)
 		}
 		reject = false
 		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		hitsBeforeBuildRec := uibridge.WindowDerivedCacheStats(wEn)
 		if err := wEn.Scroll("root/scroll", 10); err != nil {
 			t.Fatal(err)
 		}
 		if err := wDis.Scroll("root/scroll", 10); err != nil {
 			t.Fatal(err)
 		}
-		if st := uibridge.WindowDerivedCacheStats(wEn); st.BoundsHits == 0 || st.KeyHits == 0 {
-			t.Fatalf("expected cache recovery after failed build: %+v", st)
+		if st := uibridge.WindowDerivedCacheStats(wEn); st.BoundsHits <= hitsBeforeBuildRec.BoundsHits || st.KeyHits <= hitsBeforeBuildRec.KeyHits {
+			t.Fatalf("expected cache recovery hits relative to pre-recovery baseline: before=%+v after=%+v", hitsBeforeBuildRec, st)
 		}
 		if checkGPU {
 			assertChartScreenshotsEqual(t, "after_failed_build", wEn, wDis)
 		}
 
 		// 2. Draw failure resets derived cache without poisoning shown frame; next scroll hits cleanly.
+		errDrawBefore := len(wEn.Errors())
 		failDraw = true
 		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
-		if len(wEn.Errors()) == 0 {
-			t.Fatal("expected draw failure error")
+		errsAfterDraw := wEn.Errors()
+		if len(errsAfterDraw) != errDrawBefore+1 {
+			t.Fatalf("expected draw failure error count %d -> %d, got %v", errDrawBefore, errDrawBefore+1, errsAfterDraw)
+		}
+		if gotErr := errsAfterDraw[len(errsAfterDraw)-1]; !bytes.Contains([]byte(fmt.Sprint(gotErr)), []byte("draw fail")) {
+			t.Fatalf("expected draw fail panic message in latest error, got %v", gotErr)
+		}
+		if st := uibridge.WindowDerivedCacheStats(wEn); st.ActiveSlots != 0 {
+			t.Fatalf("draw failure must clear derived cache active slots, got %+v", st)
 		}
 		failDraw = false
+		// Recovery frame re-populates slots first; record baseline right before subsequent steady hit scroll.
 		if err := wEn.Scroll("root/scroll", 8); err != nil {
 			t.Fatal(err)
 		}
 		if err := wDis.Scroll("root/scroll", 8); err != nil {
 			t.Fatal(err)
 		}
+		hitsBeforeDrawRec := uibridge.WindowDerivedCacheStats(wEn)
 		if err := wEn.Scroll("root/scroll", 8); err != nil {
 			t.Fatal(err)
 		}
 		if err := wDis.Scroll("root/scroll", 8); err != nil {
 			t.Fatal(err)
 		}
-		if st := uibridge.WindowDerivedCacheStats(wEn); st.BoundsHits == 0 || st.KeyHits == 0 {
-			t.Fatalf("expected hits after draw failure recovery: %+v", st)
+		if st := uibridge.WindowDerivedCacheStats(wEn); st.BoundsHits <= hitsBeforeDrawRec.BoundsHits || st.KeyHits <= hitsBeforeDrawRec.KeyHits {
+			t.Fatalf("expected hits after draw failure recovery relative to recovery baseline: before=%+v after=%+v", hitsBeforeDrawRec, st)
 		}
 		if checkGPU {
 			assertChartScreenshotsEqual(t, "after_failed_draw", wEn, wDis)
 		}
 		t.Run("gpu_rgba", func(t *testing.T) {
 			if !checkGPU {
-				if _, err := wEn.Screenshot(); errors.Is(err, ui.ErrNoRenderer) {
-					t.Skipf("GPU offscreen RGBA check skipped (AMBI_WGPU_LIB unset): %v", err)
-				}
+				t.Skipf("GPU offscreen RGBA check skipped (no renderer available): %v", gpuSkipErr)
 			}
 			assertChartScreenshotsEqual(t, "after_failed_draw_gpu_rgba", wEn, wDis)
 		})
@@ -308,19 +360,21 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 		ts := times(t0, time.Second, pts)
 		type state struct {
 			phase   float64
-			rounded bool
+			rounded ui.Value[bool]
 		}
 		runCase := func(disabled bool) (*ui.Headless, *state) {
 			st := &state{phase: 0}
 			v := &host{mk: func() ui.Element {
-				ch := Area("xy", S("a", wave(pts, st.phase)), S("b", wave(pts, st.phase+2))).
-					XTime(ts).Gradient().Legend(Bottom).Height(220)
-				sc := ui.Div().ID("scroll").Column().Width(540).Height(260).OverflowYScroll().
-					Child(ch).Child(ui.Div().Height(500).Shrink(0))
-				if st.rounded {
-					return ui.Div().Width(540).Height(260).Radius(16).OverflowHidden().Child(sc)
-				}
-				return sc
+				return ui.Observe(func(cx *ui.Cx) ui.Element {
+					ch := Area("xy", S("a", wave(pts, st.phase)), S("b", wave(pts, st.phase+2))).
+						XTime(ts).Gradient().Legend(Bottom).Height(220)
+					sc := ui.Div().ID("scroll").Column().Width(540).Height(260).OverflowYScroll().
+						Child(ch).Child(ui.Div().Height(500).Shrink(0))
+					if st.rounded.Get(cx) {
+						return ui.Div().Width(540).Height(260).Radius(16).OverflowHidden().Child(sc)
+					}
+					return sc
+				})
 			}}
 			w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 580, Height: 300, Scale: 2})
 			t.Cleanup(w.Close)
@@ -334,7 +388,7 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 		wDis, stDis := runCase(true)
 		acEn := chartAgent(t, wEn)
 		acDis := chartAgent(t, wDis)
-		checkGPU := os.Getenv("AMBI_WGPU_LIB") != ""
+		checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
 
 		// Legend click hides series "b", rebuilds eff & sealed paths cleanly.
 		if _, err := acEn.Invoke(agent.InvokeParams{Action: "chart.legend", Target: "root/scroll/xy", Arg: json.RawMessage("0")}); err != nil {
@@ -381,9 +435,8 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 
 		// Active Scene rounded clip mask forces dynamic fallback cleanly.
 		fbBefore := uibridge.WindowDerivedCacheStats(wEn)
-		stEn.rounded, stDis.rounded = true, true
-		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
-		wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		wEn.Run(func(app *ui.App) { stEn.rounded.Set(true) })
+		wDis.Run(func(app *ui.App) { stDis.rounded.Set(true) })
 		if checkGPU {
 			assertChartScreenshotsEqual(t, "rounded_container_fallback", wEn, wDis)
 		}
@@ -391,23 +444,64 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 			t.Fatalf("rounded container did not trigger dynamic fallback: before=%+v after=%+v", fbBefore, fbAfter)
 		}
 
-		// Scale transition 2 -> 1 -> 2 maintains separate (id, scale) slots and exact pixels.
-		stEn.rounded, stDis.rounded = false, false
+		// Restore unrounded layout first so 2 -> 1 -> 2 scale transition exercises distinct (id, scale) cache slots.
+		wEn.Run(func(app *ui.App) { stEn.rounded.Set(false) })
+		wDis.Run(func(app *ui.App) { stDis.rounded.Set(false) })
+		for _, w := range []*ui.Headless{wEn, wDis} {
+			if err := w.Scroll("root/scroll", 4); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st2Warm := uibridge.WindowDerivedCacheStats(wEn)
+		if checkGPU {
+			assertChartScreenshotsEqual(t, "unrounded_2x_warm", wEn, wDis)
+		}
+
+		// Scale transition 2 -> 1 creates independent (id, 1) slots without fallback, and hits on 1x pan.
 		wEn.Resize(580, 300, 1)
 		wDis.Resize(580, 300, 1)
+		st1Cold := uibridge.WindowDerivedCacheStats(wEn)
+		if st1Cold.BoundsFallbacks != st2Warm.BoundsFallbacks {
+			t.Fatalf("2->1 scale transition fell back instead of using derived cache: before=%+v after=%+v", st2Warm, st1Cold)
+		}
+		if st1Cold.ActiveSlots <= st2Warm.ActiveSlots {
+			t.Fatalf("expected independent scale=1 slots: before=%d after=%d", st2Warm.ActiveSlots, st1Cold.ActiveSlots)
+		}
+		for _, w := range []*ui.Headless{wEn, wDis} {
+			if err := w.Scroll("root/scroll", 2); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st1Pan := uibridge.WindowDerivedCacheStats(wEn)
+		if st1Pan.BoundsHits <= st1Cold.BoundsHits || st1Pan.KeyHits <= st1Cold.KeyHits || st1Pan.BoundsFallbacks != st1Cold.BoundsFallbacks {
+			t.Fatalf("expected scale=1 pan hits with zero fallbacks: before=%+v after=%+v", st1Cold, st1Pan)
+		}
 		if checkGPU {
 			assertChartScreenshotsEqual(t, "resize_scale_1", wEn, wDis)
 		}
+
+		// Transition 1 -> 2 reuses previously warmed (id, 2) slots cleanly with zero new fallbacks or misses.
 		wEn.Resize(580, 300, 2)
 		wDis.Resize(580, 300, 2)
+		st2Back := uibridge.WindowDerivedCacheStats(wEn)
+		if st2Back.BoundsFallbacks != st1Pan.BoundsFallbacks || st2Back.BoundsMisses != st1Pan.BoundsMisses {
+			t.Fatalf("expected scale=2 slot reuse without fallback/miss on Resize: before=%+v after=%+v", st1Pan, st2Back)
+		}
+		for _, w := range []*ui.Headless{wEn, wDis} {
+			if err := w.Scroll("root/scroll", -2); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st2BackPan := uibridge.WindowDerivedCacheStats(wEn)
+		if st2BackPan.BoundsHits <= st2Back.BoundsHits || st2BackPan.KeyHits <= st2Back.KeyHits || st2BackPan.BoundsFallbacks != st2Back.BoundsFallbacks {
+			t.Fatalf("expected scale=2 pan hits after return from 1x: before=%+v after=%+v", st2Back, st2BackPan)
+		}
 		if checkGPU {
 			assertChartScreenshotsEqual(t, "resize_scale_2_back", wEn, wDis)
 		}
 		t.Run("gpu_rgba", func(t *testing.T) {
 			if !checkGPU {
-				if _, err := wEn.Screenshot(); errors.Is(err, ui.ErrNoRenderer) {
-					t.Skipf("GPU offscreen RGBA check skipped (AMBI_WGPU_LIB unset): %v", err)
-				}
+				t.Skipf("GPU offscreen RGBA check skipped (no renderer available): %v", gpuSkipErr)
 			}
 			assertChartScreenshotsEqual(t, "resize_scale_2_back_gpu_rgba", wEn, wDis)
 		})

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -168,6 +169,49 @@ func assertScenesEqual(t *testing.T, label string, hEn, hDis *Headless, wantNonE
 	if !wantNonEmpty && (enMasks != 0 || enImages != 0 || disMasks != 0 || disImages != 0) {
 		t.Fatalf("%s: expected fully culled offscreen path (0,0), got en=(%d,%d) dis=(%d,%d)", label, enMasks, enImages, disMasks, disImages)
 	}
+}
+
+func hasNoRendererSentinel(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == ErrNoRenderer {
+		return true
+	}
+	type multiUnwrapper interface{ Unwrap() []error }
+	if mu, ok := err.(multiUnwrapper); ok {
+		for _, sub := range mu.Unwrap() {
+			if hasNoRendererSentinel(sub) {
+				return true
+			}
+		}
+		return false
+	}
+	return hasNoRendererSentinel(errors.Unwrap(err))
+}
+
+func isDerivedGPUUnavailable(err error) bool {
+	if !hasNoRendererSentinel(err) {
+		return false
+	}
+	var ge *GPUError
+	return !errors.As(err, &ge) ||
+		ge.Stage == GPUStageLibrary || ge.Stage == GPUStageAdapter || ge.Stage == GPUStageDevice
+}
+
+func probeHeadlessGPU(t *testing.T, h *Headless) (bool, error) {
+	t.Helper()
+	_, err := h.Screenshot()
+	if err == nil {
+		return true, nil
+	}
+	if os.Getenv("AMBI_WGPU_LIB") != "" || os.Getenv("AMBI_REQUIRE_GPU") != "" {
+		t.Fatalf("GPU renderer configured but Screenshot probe failed: %v", err)
+	}
+	if !isDerivedGPUUnavailable(err) {
+		t.Fatalf("unexpected runtime GPU error during Screenshot probe: %v", err)
+	}
+	return false, err
 }
 
 func assertScreenshotsEqual(t *testing.T, label string, hEn, hDis *Headless) {
@@ -354,7 +398,7 @@ func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 			hDis.Run(func(a *App) { a.SetTheme(LightTheme()) })
 			hEn.Run(func(a *App) { a.SetTheme(LightTheme()) })
 
-			checkGPU := os.Getenv("AMBI_WGPU_LIB") != ""
+			checkGPU, gpuSkipErr := probeHeadlessGPU(t, hEn)
 			assertScenesEqual(t, "initial", hEn, hDis, true)
 			if checkGPU {
 				assertScreenshotsEqual(t, "initial", hEn, hDis)
@@ -453,9 +497,7 @@ func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 
 			t.Run("gpu_rgba", func(t *testing.T) {
 				if !checkGPU {
-					if _, err := hEn.Screenshot(); errors.Is(err, ErrNoRenderer) {
-						t.Skipf("GPU offscreen RGBA check skipped (AMBI_WGPU_LIB unset): %v", err)
-					}
+					t.Skipf("GPU offscreen RGBA check skipped (no renderer available): %v", gpuSkipErr)
 				}
 				assertScreenshotsEqual(t, "gpu_rgba", hEn, hDis)
 			})
@@ -783,5 +825,84 @@ func TestPathDerivedCacheThreadedRenderAndMultiWindowRace(t *testing.T) {
 			}(wIdx)
 		}
 		wg.Wait()
+	})
+}
+
+func TestClosedWindowBuildPassNoPathDerivedRealloc(t *testing.T) {
+	sp := buildTestSealedPoly(72, false, 20)
+	var triggerClose Value[bool]
+	closedCh := make(chan struct{}, 1)
+	var draws atomic.Int32
+
+	v := newView(func(cx *Cx) Element {
+		drawLarge := triggerClose.Get(cx)
+		w := float32(20)
+		if drawLarge {
+			w = 48
+		}
+		return Column(
+			Div().ID("sizer").Width(w).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+				if sz.Width == 48 {
+					cx.Window().Close()
+					select {
+					case closedCh <- struct{}{}:
+					default:
+					}
+				}
+			}),
+			Canvas(func(p *Painter) {
+				draws.Add(1)
+				if drawLarge {
+					uibridge.StrokeSealedColor(p, sp, 2, uint8(CapRound), uint8(JoinRound), uibridge.SealedColor{R: 0.1, G: 0.4, B: 0.8, A: 1})
+				}
+			}).Size(120),
+		)
+	})
+
+	h := NewHeadless(v, HeadlessOptions{Width: 160, Height: 160, Scale: 2})
+	defer h.Close()
+
+	h.do(func() {
+		if h.w.pathDerived != nil {
+			t.Fatal("initial pass without >=threshold sealed path must not allocate pathDerived")
+		}
+		triggerClose.Set(true)
+	})
+	h.Settle()
+
+	select {
+	case <-closedCh:
+	default:
+		t.Fatal("OnSizeChange never ran to close window")
+	}
+
+	h.do(func() {
+		if !h.w.closed {
+			t.Fatal("expected runtime to be closed after OnSizeChange Window.Close()")
+		}
+		if h.w.pathDerived != nil {
+			t.Fatal("closed window must not have pathDerived allocated during closing pass")
+		}
+		// Direct re-entrant draw attempt onto Painter backed by closed runtime must stay a no-op.
+		p := &Painter{
+			b:       &builder{w: h.w, scale: 2},
+			sc:      &scene.Scene{Width: 160, Height: 160},
+			n:       &node{zoom: 1, bounds: Rect{Width: 120, Height: 120}},
+			opacity: 1,
+			ctm:     affine2D{a: 1, d: 1},
+		}
+		uibridge.StrokeSealedColor(p, sp, 2, uint8(CapRound), uint8(JoinRound), uibridge.SealedColor{R: 0.1, G: 0.4, B: 0.8, A: 1})
+		if h.w.pathDerived != nil {
+			t.Fatal("Painter.draw on closed runtime reallocated w.pathDerived")
+		}
+	})
+
+	// SetWindowDerivedCacheEnabled on closed window must also avoid reallocating pathDerived.
+	uibridge.SetWindowDerivedCacheEnabled(h, false)
+	uibridge.SetWindowDerivedCacheEnabled(h, true)
+	h.do(func() {
+		if h.w.pathDerived != nil {
+			t.Fatal("SetWindowDerivedCacheEnabled on closed runtime reallocated w.pathDerived")
+		}
 	})
 }

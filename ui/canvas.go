@@ -1259,7 +1259,7 @@ func (p *Painter) draw(o *paint.Operation) {
 	if len(p.clipPolys) > 0 {
 		o.ClipPolys = slices.Clone(p.clipPolys)
 	}
-	if o.PathID != 0 && p.b.w != nil && o.Path != nil {
+	if o.PathID != 0 && p.b.w != nil && !p.b.w.closed && o.Path != nil {
 		c := p.b.w.pathDerived
 		if c == nil && o.Path.CommandCount() >= paint.DefaultDerivedMinVerbs() {
 			c = paint.NewPathDerivedCache()

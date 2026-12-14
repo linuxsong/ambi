@@ -166,6 +166,9 @@ func init() {
 		},
 		SetWindowDerivedCacheEnabled: func(h any, enabled bool) {
 			withBridgeWindow(h, func(w *windowRuntime) {
+				if w.closed {
+					return
+				}
 				if !enabled {
 					if w.pathDerived == nil {
 						w.pathDerived = paint.NewPathDerivedCache()

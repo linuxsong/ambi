@@ -398,19 +398,41 @@ func TestDerivedCacheSameFrameSwitchClipPolysAndDynamicFallbacks(t *testing.T) {
 		// Integer translation: 65535/65536 TileRegion moves with DX/DY -> hits Key; 65537 vis fallback keeps fixed clip -> rel changes cleanly.
 		opPan := opSpan
 		opPan.Transform = Transform{Scale: 1, DX: 25, DY: 15}
-		lo2, hi2, _ := opPan.Bounds()
+		beforeBounds := c.Stats()
+		lo2, hi2, ok2 := opPan.Bounds()
+		if !ok2 {
+			t.Fatalf("span=%d translated Bounds failed", span)
+		}
+		afterBounds := c.Stats()
+		if afterBounds.BoundsHits != beforeBounds.BoundsHits+1 || afterBounds.BoundsMisses != beforeBounds.BoundsMisses {
+			t.Fatalf("span=%d first translated Bounds mismatch: before=%+v after=%+v", span, beforeBounds, afterBounds)
+		}
 		anchor2, okTile2 := TileRegion(lo2, hi2)
 		if !okTile2 {
 			anchor2 = visFallback
 		}
-		beforeHits := c.Stats()
-		assertOpMatchesUncached(t, fmt.Sprintf("tile_span_%d_pan", span), opPan, anchor2)
-		afterHits := c.Stats()
-		if okTile2 && (afterHits.BoundsHits <= beforeHits.BoundsHits || afterHits.KeyHits <= beforeHits.KeyHits) {
-			t.Fatalf("span=%d TileRegion pan should hit both Bounds & Key: before=%+v after=%+v", span, beforeHits, afterHits)
+		beforeKey := c.Stats()
+		gotKey := opPan.Key(anchor2)
+		afterKey := c.Stats()
+		if okTile2 {
+			if afterKey.KeyHits != beforeKey.KeyHits+1 || afterKey.KeyMisses != beforeKey.KeyMisses {
+				t.Fatalf("span=%d first TileRegion Key should hit once with zero misses: before=%+v after=%+v", span, beforeKey, afterKey)
+			}
+		} else {
+			if afterKey.KeyMisses != beforeKey.KeyMisses+1 || afterKey.KeyHits != beforeKey.KeyHits {
+				t.Fatalf("span=%d >65536 first fixed-vis Key should miss once with zero hits: before=%+v after=%+v", span, beforeKey, afterKey)
+			}
 		}
-		if !okTile2 && afterHits.BoundsHits <= beforeHits.BoundsHits {
-			t.Fatalf("span=%d >65536 fallback should still hit Bounds: before=%+v after=%+v", span, beforeHits, afterHits)
+		uncached := opPan
+		uncached.DerivedCache = nil
+		if uLo, uHi, uOK := uncached.Bounds(); !uOK || uLo != lo2 || uHi != hi2 {
+			t.Fatalf("span=%d Bounds=(%v,%v,%v) != uncached (%v,%v,%v)", span, lo2, hi2, ok2, uLo, uHi, uOK)
+		}
+		if gotKey != uncached.Key(anchor2) {
+			t.Fatalf("span=%d Key mismatch: got=%#x want=%#x", span, gotKey, uncached.Key(anchor2))
+		}
+		if gotCov, wantCov := opPan.CoverageKey(anchor2), uncached.CoverageKey(anchor2); gotCov != wantCov {
+			t.Fatalf("span=%d CoverageKey mismatch: got=%#x want=%#x", span, gotCov, wantCov)
 		}
 	}
 

@@ -55,7 +55,6 @@ First public pre-release of `ambi` targeting desktop applications on macOS (`dar
 
 - Loader and bundler missing-dependency error messages now direct users to `go run github.com/linuxsong/ambi/cmd/ambi-dependencies install` (and `scripts/fetch-*.sh` scripts are retained as thin wrappers over `cmd/ambi-dependencies`).
 - Default desktop native dependencies now include AccessKit on `linux/amd64`, `linux/arm64`, and `windows/amd64` in addition to `darwin/arm64`.
-- See [Changes since v0.1.0 (660d4c9)](#changes-since-v010-660d4c9) below for all incompatible API and protocol changes made before `v0.1.0-alpha.1`.
 
 ### Fixed
 
@@ -73,38 +72,3 @@ First public pre-release of `ambi` targeting desktop applications on macOS (`dar
 - Enforced per-archive and per-file SHA-256 verification with atomic staging and zero partial installs in `cmd/ambi-dependencies`, plus full `wgpu_native.dll` static dependency and `linuxsong/accesskit-c` Apache-2.0 §4(b) third-party license disclosures.
 - Hardened release and supply-chain security in `cmd/ambi-dependencies` and `cmd/ambi-bundle`: pinned archive/member byte sizes, bounded download/ZIP directory/extraction resource limits and operation timeouts, strict HTTP 206 `Content-Range` validation, `os.Root` symlink-escape prevention and private-handle snapshot staging against TOCTOU, locked component-atomic publishing, mirror URL credential/query redaction, path-traversal guards with Freedesktop `Exec` escaping, Base64-encoded Windows AUMID PowerShell arguments with verified uninstall target ownership, full-text license and AccessKit `VERSION` verification inside staged snapshots, and a release gate disabling unpinned experimental `-wpe` bundling for `v0.1.0-alpha.1`.
 - Hardened external file drops in `v0.1.0-alpha.1` to copy-only semantics and non-destructive default drop operation priority (`Copy > Link > Move`).
-
-### Changes since v0.1.0 (660d4c9)
-
-The internal `v0.1.0` tag (`660d4c9`, created during private development and never published publicly) is retired when publishing `v0.1.0-alpha.1`. The breaking changes below summarize migration steps for internal applications moving from `660d4c9` to `v0.1.0-alpha.1`:
-
-- **Breaking:** `Style.Bg` and `BgFrom` (along with all generated element background helpers) were renamed to `Background` and `BackgroundFrom`.
-  Migration: update all `Bg` and `BgFrom` method calls to `Background` and `BackgroundFrom`, and adjust any `PaintStyle` error assertions that list `Background`.
-- **Breaking:** `ui.Run` changed to `ui.Run(opts ui.AppOptions, setup func(app *ui.App)) error`, and `App.OnReopen` was removed in favor of `App.OnActivation`.
-  Migration: pass `ui.AppOptions{}` (optionally configuring `Identity` and `SingleInstance`) as the first argument to `ui.Run`, and handle `ui.ActivationReopen` in `app.OnActivation`.
-- **Breaking:** Clipboard and file-panel APIs moved to context-aware asynchronous `FileHandle` and `DataPackage` signatures; `ClipboardContent`, `ClipboardFormat`, `WriteClipboardContent`, `ReadClipboardContent`, and synchronous `ReadClipboard() string` were removed.
-  Migration: pass `cx.WindowContext()` (or `context.Background()`) as the first argument to `OpenFiles`, `SaveFile`, and `ReadClipboard`; write clipboard payloads with `ui.TextPackage` / `ui.ImagePackage` / `ui.DataPackage`; read or write chosen files through `FileHandle`.
-- **Breaking:** `KeyEvent.Key` changed from `string` to `ui.KeyName`; `BindKeys` and `SetMenus` now return `error`; unknown key names return an error instead of being silently ignored.
-  Migration: convert `e.Key` with `string(e.Key)` where a raw string is needed, check errors returned by `BindKeys`/`SetMenus`, and replace legacy aliases (`esc` → `escape`, `return` → `enter`, `pgup` → `pageup`).
-- **Breaking:** `Keystroke.Label()` was removed in favor of `App.KeystrokeLabel(k ui.Keystroke) string`.
-  Migration: call `cx.App().KeystrokeLabel(k)` so formatted key labels follow `App.Strings()`.
-- **Breaking:** `Menu.Role` and `MenuItem.Role` were split into strongly typed `ui.MenuRole` and `ui.MenuItemRole` enums.
-  Migration: replace legacy role values with `ui.MenuRole*` (`MenuRoleEdit`, `MenuRoleWindow`, `MenuRoleHelp`) and `ui.MenuItemRole*` (`MenuItemRoleAbout`, `MenuItemRoleSettings`, `MenuItemRoleQuit`, etc.).
-- **Breaking:** `ui.Split` changed to `ui.Split(id string, panes ...*ui.PaneElement)` and removed `SplitElement.Position`, `MinSizes`, `OnResize`, and `Label`.
-  Migration: wrap each child in `ui.Pane(...)` and configure sizing constraints on the `PaneElement`.
-- **Breaking:** `Cx` and `Ref` scroll methods (`ScrollTo`, `ScrollIntoView`, `ScrollToIndex`) now require a `ui.ScrollOptions` parameter.
-  Migration: pass `ui.ScrollOptions{}` for immediate scrolling or `ui.ScrollOptions{Smooth: true}` for animated scrolling.
-- **Breaking:** `RadioGroup` and `Radio` changed to a generic controlled value model (`ui.RadioGroup[T comparable](id, selected)` and `ui.Radio[T comparable](id, value)`); `MenuItem.Checked` was removed in favor of `ui.MenuCheckboxItem` and `ui.MenuRadioGroup`.
-  Migration: move `OnSelect`/`Action` onto `RadioGroup[T]`, pass option values to `Radio[T]`, and build checkable/radio menu entries with `MenuCheckboxItem` and `MenuRadioGroup`.
-- **Breaking:** Table column types were renamed to `ui.TableColumn[T]`, and single-element content slots (`Tab`, `Radio`, `Dialog`) replace multi-child helpers such as `Dialog.Child`.
-  Migration: update column declarations to `ui.TableColumn[T]` and pass a single root element (such as `ui.Row(...)` or `ui.Column(...)`) to content slots.
-- **Breaking:** Icon APIs unified on the `ui.IconSource` interface (`ui.Icon(IconSource)`, `ButtonElement.Icon(IconSource)`, `TabElement.Icon(IconSource)`).
-  Migration: `ui.IconName` constants implement `IconSource` directly; update helper signatures accepting or storing icon sources from `ui.IconName` to `ui.IconSource`.
-- **Breaking:** `TextSpan.Href(url)` now opens external URLs via `cx.App().OpenURL` by default when neither `Link` nor `LinkAction` is set.
-  Migration: attach an explicit `Link` or `LinkAction` handler if custom handling is required instead of launching the system browser.
-- **Breaking:** `ActionOf[T]` now rejects missing, empty, or non-nullable `null` JSON arguments with `ErrInvalidInput` (`agent.ErrBadRequest`) instead of executing with the zero value of `T`.
-  Migration: pass an explicit valid argument when invoking `ActionOf[T]`, or define an argument-free `ui.Action`.
-- **Breaking:** Agent protocol v2 wire names were standardized to `snake_case`: `agent.Node.HasPopup` JSON key changed from `hasPopup` to `has_popup`, and `agent.WindowKindTrayPanel` changed from `"trayPanel"` to `"tray_panel"`; hidden-window `invoke` now enforces `App.SetAgentHiddenWindowCapability`.
-  Migration: update external JSON consumers to use `has_popup` and `"tray_panel"`, and call `App.SetAgentHiddenWindowCapability` explicitly if hidden windows require `Interact` or `Mutate` actions.
-- **Breaking:** 28 element types were renamed from `*El` to `*Element` (e.g., `DivEl` → `DivElement`), and the legacy `*El` type aliases were removed.
-  Migration: replace `ui.XxxEl` references with `ui.XxxElement`.

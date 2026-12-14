@@ -6,35 +6,73 @@ import (
 
 	"github.com/linuxsong/ambi/chart/internal/scale"
 	"github.com/linuxsong/ambi/chart/internal/shape"
+	"github.com/linuxsong/ambi/internal/uibridge"
 	"github.com/linuxsong/ambi/ui"
 )
 
-// vpath is a path in canvas coordinates; the ui.Path is built once and
-// reused, so hover frames stroke the same geometry.
+// vpath is a path in canvas coordinates; the ui.Path or sealed credential is
+// built once and reused, so hover and scroll frames reuse the same geometry.
 type vpath struct {
-	cmds    []shape.Cmd
-	up      *ui.Path
-	yBounds [2]float32 // area bounds, including the baseline, before clipping
+	cmds     []shape.Cmd
+	up       *ui.Path
+	sealed   uibridge.SealedPath
+	yBounds  [2]float32 // area bounds, including the baseline, before clipping
+	sealable bool
+}
+
+type uiPathSink struct{ p *ui.Path }
+
+func (s uiPathSink) MoveTo(x, y float32)                      { s.p.MoveTo(x, y) }
+func (s uiPathSink) LineTo(x, y float32)                      { s.p.LineTo(x, y) }
+func (s uiPathSink) QuadTo(cx, cy, x, y float32)              { s.p.QuadTo(cx, cy, x, y) }
+func (s uiPathSink) CubicTo(c1x, c1y, c2x, c2y, x, y float32) { s.p.CubicTo(c1x, c1y, c2x, c2y, x, y) }
+func (s uiPathSink) Close()                                   { s.p.Close() }
+
+func (v *vpath) writeCommands(s uibridge.PathSink) {
+	for _, c := range v.cmds {
+		switch c.Op {
+		case shape.MoveTo:
+			s.MoveTo(float32(c.P.X), float32(c.P.Y))
+		case shape.LineTo:
+			s.LineTo(float32(c.P.X), float32(c.P.Y))
+		case shape.CubicTo:
+			s.CubicTo(float32(c.C1.X), float32(c.C1.Y), float32(c.C2.X), float32(c.C2.Y), float32(c.P.X), float32(c.P.Y))
+		case shape.Close:
+			s.Close()
+		}
+	}
+}
+
+func (v *vpath) argsCap() int {
+	n := 0
+	for _, c := range v.cmds {
+		switch c.Op {
+		case shape.MoveTo, shape.LineTo:
+			n += 2
+		case shape.CubicTo:
+			n += 6
+		}
+	}
+	return n
 }
 
 func (v *vpath) path() *ui.Path {
 	if v.up == nil {
 		p := ui.NewPath()
-		for _, c := range v.cmds {
-			switch c.Op {
-			case shape.MoveTo:
-				p.MoveTo(float32(c.P.X), float32(c.P.Y))
-			case shape.LineTo:
-				p.LineTo(float32(c.P.X), float32(c.P.Y))
-			case shape.CubicTo:
-				p.CubicTo(float32(c.C1.X), float32(c.C1.Y), float32(c.C2.X), float32(c.C2.Y), float32(c.P.X), float32(c.P.Y))
-			case shape.Close:
-				p.Close()
-			}
-		}
+		v.writeCommands(uiPathSink{p})
 		v.up = p
 	}
 	return v.up
+}
+
+func (v *vpath) sealedPath() uibridge.SealedPath {
+	if !v.sealable {
+		return nil
+	}
+	if v.sealed == nil {
+		v.sealed = uibridge.NewSealedPath(len(v.cmds), v.argsCap(), v.writeCommands)
+	}
+	return v.sealed
 }
 
 // gradient is a vertical two-stop gradient for area fills.
@@ -52,13 +90,18 @@ type surface interface {
 	fillCircle(cx, cy, r float32, c ui.Color)
 	strokeLine(x0, y0, x1, y1 float32, stroke ui.Stroke, c ui.Color)
 	fill(p *vpath, c ui.Color)
-	fillGradient(p *vpath, g gradient)
-	stroke(p *vpath, s ui.Stroke, c ui.Color)
+	fillSeries(p *vpath, c ui.Color)
+	fillSeriesGradient(p *vpath, g gradient)
+	strokeSeries(p *vpath, s ui.Stroke, c ui.Color)
 	ClipRect(x, y, w, h float32, draw func())
 	painter() *ui.Painter
 }
 
 type painterSurface struct{ *ui.Painter }
+
+func sealedColor(c ui.Color) uibridge.SealedColor {
+	return uibridge.SealedColor{R: c.R, G: c.G, B: c.B, A: c.A}
+}
 
 func (s painterSurface) fillRect(x, y, w, h float32, c ui.Color) { s.FillRect(x, y, w, h, c) }
 func (s painterSurface) fillRoundedRect(x, y, w, h, r float32, c ui.Color) {
@@ -69,11 +112,30 @@ func (s painterSurface) strokeLine(x0, y0, x1, y1 float32, st ui.Stroke, c ui.Co
 	s.StrokeLine(x0, y0, x1, y1, st, c)
 }
 func (s painterSurface) fill(p *vpath, c ui.Color) { s.FillPath(p.path(), c) }
-func (s painterSurface) fillGradient(p *vpath, g gradient) {
+func (s painterSurface) fillSeries(p *vpath, c ui.Color) {
+	if sp := p.sealedPath(); sp != nil {
+		uibridge.FillSealedColor(s.Painter, sp, sealedColor(c))
+		return
+	}
+	s.fill(p, c)
+}
+func (s painterSurface) fillSeriesGradient(p *vpath, g gradient) {
+	if sp := p.sealedPath(); sp != nil {
+		uibridge.FillSealedLinearGradient(s.Painter, sp, 0, g.y0, 0, g.y1, sealedColor(g.c0), sealedColor(g.c1))
+		return
+	}
 	s.FillPath(p.path(), ui.LinearGradient(0, g.y0, 0, g.y1, ui.Stop(0, g.c0), ui.Stop(1, g.c1)))
 }
-func (s painterSurface) stroke(p *vpath, st ui.Stroke, c ui.Color) { s.StrokePath(p.path(), st, c) }
-func (s painterSurface) painter() *ui.Painter                      { return s.Painter }
+func (s painterSurface) strokeSeries(p *vpath, st ui.Stroke, c ui.Color) {
+	if len(st.Dash) == 0 {
+		if sp := p.sealedPath(); sp != nil {
+			uibridge.StrokeSealedColor(s.Painter, sp, st.Width, uint8(st.Cap), uint8(st.Join), sealedColor(c))
+			return
+		}
+	}
+	s.StrokePath(p.path(), st, c)
+}
+func (s painterSurface) painter() *ui.Painter { return s.Painter }
 
 // drawState is the interaction state a frame draws: the highlighted point
 // and the brushed range.
@@ -157,13 +219,13 @@ func (m *model) drawSeries(s surface, p *plot, l rlayer, paths []*vpath) {
 				if l.areaGradient {
 					y0, y1 = paths[i].yBounds[0], paths[i].yBounds[1]
 				}
-				s.fillGradient(paths[i], gradient{y0, y1, c, c.WithAlpha(0)})
+				s.fillSeriesGradient(paths[i], gradient{y0, y1, c, c.WithAlpha(0)})
 			} else {
-				s.fill(paths[i], c)
+				s.fillSeries(paths[i], c)
 			}
 			continue
 		}
-		s.stroke(paths[i], ui.Stroke{Width: l.width, Join: ui.JoinRound, Cap: ui.CapRound}, sr.color)
+		s.strokeSeries(paths[i], ui.Stroke{Width: l.width, Join: ui.JoinRound, Cap: ui.CapRound}, sr.color)
 		if l.points {
 			m.drawDots(s, p, sr, l.pointSize)
 		} else if l.isolated {

@@ -1,0 +1,521 @@
+package chart
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/agent"
+	"github.com/linuxsong/ambi/internal/uibridge"
+	"github.com/linuxsong/ambi/ui"
+)
+
+func assertChartScreenshotsEqual(t *testing.T, label string, wEn, wDis *ui.Headless) {
+	t.Helper()
+	imgEn, errEn := wEn.Screenshot()
+	if errors.Is(errEn, ui.ErrNoRenderer) {
+		return
+	}
+	if errEn != nil {
+		t.Fatalf("%s enabled screenshot failed: %v", label, errEn)
+	}
+	imgDis, errDis := wDis.Screenshot()
+	if errDis != nil {
+		t.Fatalf("%s disabled screenshot failed: %v", label, errDis)
+	}
+	nonUniform := false
+	if len(imgEn.Pix) >= 4 {
+		r0, g0, b0, a0 := imgEn.Pix[0], imgEn.Pix[1], imgEn.Pix[2], imgEn.Pix[3]
+		for i := 4; i+3 < len(imgEn.Pix); i += 4 {
+			if imgEn.Pix[i] != r0 || imgEn.Pix[i+1] != g0 || imgEn.Pix[i+2] != b0 || imgEn.Pix[i+3] != a0 {
+				nonUniform = true
+				break
+			}
+		}
+	}
+	if !nonUniform {
+		t.Fatalf("%s: rendered chart screenshot is uniformly blank", label)
+	}
+	if imgEn.Rect != imgDis.Rect || !bytes.Equal(imgEn.Pix, imgDis.Pix) {
+		for y := imgEn.Rect.Min.Y; y < imgEn.Rect.Max.Y; y++ {
+			for x := imgEn.Rect.Min.X; x < imgEn.Rect.Max.X; x++ {
+				if c1, c2 := imgEn.RGBAAt(x, y), imgDis.RGBAAt(x, y); c1 != c2 {
+					t.Fatalf("%s: RGBA mismatch at (%d,%d): enabled=%v disabled=%v", label, x, y, c1, c2)
+				}
+			}
+		}
+		t.Fatalf("%s: RGBA buffers differ", label)
+	}
+}
+
+func TestChartPathCacheFiveCountersHardAssertions(t *testing.T) {
+	newDash := func() (*ui.Headless, *host) {
+		v := &host{mk: func() ui.Element {
+			return ui.Div().ID("scroll").Column().Width(740).Height(420).OverflowYScroll().
+				Child(ui.Div().Height(24).Shrink(0)).
+				Child(makeDashGridSized(3, 3, 1000, 0, true, 120)).
+				Child(ui.Div().Height(120).Shrink(0))
+		}}
+		w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 780, Height: 460, Scale: 2})
+		t.Cleanup(w.Close)
+		return w, v
+	}
+
+	wEn, vEn := newDash()
+	wDis, _ := newDash()
+	uibridge.SetWindowDerivedCacheEnabled(wDis, false)
+	wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+
+	// Scroll to an interior offset + warm up both positive and negative directions.
+	for _, w := range []*ui.Headless{wEn, wDis} {
+		if err := w.Scroll("root/scroll", 12); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := wEn.Scroll("root/scroll", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := wEn.Scroll("root/scroll", -2); err != nil {
+		t.Fatal(err)
+	}
+	assertChartScreenshotsEqual(t, "dash_warmup", wEn, wDis)
+
+	st0 := uibridge.WindowDerivedCacheStats(wEn)
+	renders0 := wEn.Renders()
+	hostRenders0 := vEn.renders
+	rasters0 := wEn.PathRasterizations()
+
+	const steps = 10
+	for i := range steps {
+		dy := float32(2)
+		if i&1 == 1 {
+			dy = -2
+		}
+		if err := wEn.Scroll("root/scroll", dy); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st1 := uibridge.WindowDerivedCacheStats(wEn)
+	if st1.CommandScans != st0.CommandScans {
+		t.Fatalf("steady scroll scanned commands: %d -> %d", st0.CommandScans, st1.CommandScans)
+	}
+	wantHits := uint64(steps * 54) // 9 charts x 3 series x (area + line)
+	if st1.BoundsHits-st0.BoundsHits != wantHits {
+		t.Fatalf("BoundsHits delta = %d, want %d (before=%+v after=%+v)", st1.BoundsHits-st0.BoundsHits, wantHits, st0, st1)
+	}
+	if st1.KeyHits-st0.KeyHits < wantHits {
+		t.Fatalf("KeyHits delta = %d, want >= %d", st1.KeyHits-st0.KeyHits, wantHits)
+	}
+	if st1.BoundsMisses != st0.BoundsMisses || st1.KeyMisses != st0.KeyMisses ||
+		st1.BoundsFallbacks != st0.BoundsFallbacks || st1.KeyFallbacks != st0.KeyFallbacks {
+		t.Fatalf("steady integer pan suffered misses/fallbacks: before=%+v after=%+v", st0, st1)
+	}
+	if wEn.Renders() != renders0 || vEn.renders != hostRenders0 {
+		t.Fatalf("steady scroll triggered view renders: window %d->%d, host %d->%d", renders0, wEn.Renders(), hostRenders0, vEn.renders)
+	}
+	if wEn.PathRasterizations() != rasters0 {
+		t.Fatalf("steady scroll rasterized %d new paths", wEn.PathRasterizations()-rasters0)
+	}
+	assertChartScreenshotsEqual(t, "dash_after_steps", wEn, wDis)
+	// Also compare after a non-zero net scroll displacement.
+	if err := wEn.Scroll("root/scroll", 6); err != nil {
+		t.Fatal(err)
+	}
+	if err := wDis.Scroll("root/scroll", 6); err != nil {
+		t.Fatal(err)
+	}
+	assertChartScreenshotsEqual(t, "dash_net_shift_6", wEn, wDis)
+}
+
+func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
+	const pts = 120
+
+	t.Run("discarded_outputs_and_reentrancy", func(t *testing.T) {
+		ts := times(t0, time.Second, pts)
+		mkChart := func(phase float64) *XYChart {
+			return Area("xy", S("a", wave(pts, phase)), S("b", wave(pts, phase+1))).XTime(ts).Gradient().Height(240)
+		}
+		newWin := func(disabled bool) *ui.Headless {
+			c := mkChart(0)
+			w, _ := headless(t, func() ui.Element {
+				return ui.Div().ID("scroll").Column().Width(540).Height(260).OverflowYScroll().
+					Child(c).
+					Child(ui.Observe(func(cx *ui.Cx) ui.Element {
+						child := ui.KeyedState[chartView[*xyView]](cx, c.id)
+						for range 3 {
+							c.Build(cx)
+							child.Render(cx)
+						}
+						return nil
+					})).
+					Child(ui.Div().Height(300).Shrink(0))
+			}, 560, 280)
+			if disabled {
+				uibridge.SetWindowDerivedCacheEnabled(w, false)
+				w.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+			}
+			return w
+		}
+		wEn := newWin(false)
+		wDis := newWin(true)
+
+		for _, w := range []*ui.Headless{wEn, wDis} {
+			if err := w.Scroll("root/scroll", 10); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st := uibridge.WindowDerivedCacheStats(wEn)
+		if st.BoundsHits == 0 || st.KeyHits == 0 {
+			t.Fatalf("expected hits after discarded build outputs: %+v", st)
+		}
+		assertChartScreenshotsEqual(t, "discarded_outputs", wEn, wDis)
+	})
+
+	t.Run("failed_build_and_failed_draw_recovery", func(t *testing.T) {
+		ts := times(t0, time.Second, pts)
+		reject := false
+		var failDraw bool
+		mkWin := func(disabled bool) *ui.Headless {
+			v := &host{mk: func() ui.Element {
+				if reject {
+					return ui.Div().Column().
+						Child(Area("xy", S("bad", wave(pts, 4))).XTime(ts).Height(220)).
+						Child(ui.Fail(errors.New("build fail")))
+				}
+				xy := Area("xy", S("a", wave(pts, 0)), S("b", wave(pts, 1))).XTime(ts).
+					Add(Draw(func(*ui.Painter, Scales) {
+						if failDraw {
+							panic("draw fail")
+						}
+					})).Height(220)
+				return ui.Div().ID("scroll").Column().Width(540).Height(240).OverflowYScroll().
+					Child(xy).Child(ui.Div().Height(300).Shrink(0))
+			}}
+			w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 560, Height: 260, Scale: 2})
+			t.Cleanup(w.Close)
+			if disabled {
+				uibridge.SetWindowDerivedCacheEnabled(w, false)
+				w.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+			}
+			return w
+		}
+
+		wEn := mkWin(false)
+		wDis := mkWin(true)
+		if err := wEn.Scroll("root/scroll", 12); err != nil {
+			t.Fatal(err)
+		}
+		if err := wDis.Scroll("root/scroll", 12); err != nil {
+			t.Fatal(err)
+		}
+		assertChartScreenshotsEqual(t, "before_fail", wEn, wDis)
+
+		// 1. Sibling build failure clears transient derived cache cleanly and recovers.
+		reject = true
+		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		if st := uibridge.WindowDerivedCacheStats(wEn); st.ActiveSlots != 0 {
+			t.Fatalf("failed build should reset derived cache slots: %+v", st)
+		}
+		reject = false
+		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		if err := wEn.Scroll("root/scroll", 10); err != nil {
+			t.Fatal(err)
+		}
+		if err := wDis.Scroll("root/scroll", 10); err != nil {
+			t.Fatal(err)
+		}
+		if st := uibridge.WindowDerivedCacheStats(wEn); st.BoundsHits == 0 || st.KeyHits == 0 {
+			t.Fatalf("expected cache recovery after failed build: %+v", st)
+		}
+		assertChartScreenshotsEqual(t, "after_failed_build", wEn, wDis)
+
+		// 2. Draw failure resets derived cache without poisoning shown frame; next scroll hits cleanly.
+		failDraw = true
+		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		if len(wEn.Errors()) == 0 {
+			t.Fatal("expected draw failure error")
+		}
+		failDraw = false
+		if err := wEn.Scroll("root/scroll", 8); err != nil {
+			t.Fatal(err)
+		}
+		if err := wDis.Scroll("root/scroll", 8); err != nil {
+			t.Fatal(err)
+		}
+		if err := wEn.Scroll("root/scroll", 8); err != nil {
+			t.Fatal(err)
+		}
+		if err := wDis.Scroll("root/scroll", 8); err != nil {
+			t.Fatal(err)
+		}
+		if st := uibridge.WindowDerivedCacheStats(wEn); st.BoundsHits == 0 || st.KeyHits == 0 {
+			t.Fatalf("expected hits after draw failure recovery: %+v", st)
+		}
+		assertChartScreenshotsEqual(t, "after_failed_draw", wEn, wDis)
+	})
+
+	t.Run("legend_toggle_data_replace_offscreen_scroll_rounded_and_scale_switch", func(t *testing.T) {
+		ts := times(t0, time.Second, pts)
+		type state struct {
+			phase   float64
+			rounded bool
+		}
+		runCase := func(disabled bool) (*ui.Headless, *state) {
+			st := &state{phase: 0}
+			v := &host{mk: func() ui.Element {
+				ch := Area("xy", S("a", wave(pts, st.phase)), S("b", wave(pts, st.phase+2))).
+					XTime(ts).Gradient().Legend(Bottom).Height(220)
+				sc := ui.Div().ID("scroll").Column().Width(540).Height(260).OverflowYScroll().
+					Child(ch).Child(ui.Div().Height(500).Shrink(0))
+				if st.rounded {
+					return ui.Div().Width(540).Height(260).Radius(16).OverflowHidden().Child(sc)
+				}
+				return sc
+			}}
+			w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 580, Height: 300, Scale: 2})
+			t.Cleanup(w.Close)
+			if disabled {
+				uibridge.SetWindowDerivedCacheEnabled(w, false)
+				w.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+			}
+			return w, st
+		}
+		wEn, stEn := runCase(false)
+		wDis, stDis := runCase(true)
+		acEn := chartAgent(t, wEn)
+		acDis := chartAgent(t, wDis)
+
+		// Legend click hides series "b", rebuilds eff & sealed paths cleanly.
+		if _, err := acEn.Invoke(agent.InvokeParams{Action: "chart.legend", Target: "root/scroll/xy", Arg: json.RawMessage("0")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := acDis.Invoke(agent.InvokeParams{Action: "chart.legend", Target: "root/scroll/xy", Arg: json.RawMessage("0")}); err != nil {
+			t.Fatal(err)
+		}
+		assertChartScreenshotsEqual(t, "legend_toggle_hide", wEn, wDis)
+
+		// Restore both series, then replace data on same chart.
+		if _, err := acEn.Invoke(agent.InvokeParams{Action: "chart.legend", Target: "root/scroll/xy", Arg: json.RawMessage("0")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := acDis.Invoke(agent.InvokeParams{Action: "chart.legend", Target: "root/scroll/xy", Arg: json.RawMessage("0")}); err != nil {
+			t.Fatal(err)
+		}
+		stEn.phase, stDis.phase = 3.5, 3.5
+		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		assertChartScreenshotsEqual(t, "same_chart_data_replace", wEn, wDis)
+
+		// Scroll completely offscreen -> update data -> scroll back onscreen.
+		for _, w := range []*ui.Headless{wEn, wDis} {
+			if err := w.Scroll("root/scroll", 340); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stEn.phase, stDis.phase = 7.25, 7.25
+		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		for _, w := range []*ui.Headless{wEn, wDis} {
+			if err := w.Scroll("root/scroll", -310); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertChartScreenshotsEqual(t, "offscreen_update_scroll_back", wEn, wDis)
+
+		// Active Scene rounded clip mask forces dynamic fallback cleanly.
+		fbBefore := uibridge.WindowDerivedCacheStats(wEn)
+		stEn.rounded, stDis.rounded = true, true
+		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		assertChartScreenshotsEqual(t, "rounded_container_fallback", wEn, wDis)
+		if fbAfter := uibridge.WindowDerivedCacheStats(wEn); fbAfter.BoundsFallbacks <= fbBefore.BoundsFallbacks {
+			t.Fatalf("rounded container did not trigger dynamic fallback: before=%+v after=%+v", fbBefore, fbAfter)
+		}
+
+		// Scale transition 2 -> 1 -> 2 maintains separate (id, scale) slots and exact pixels.
+		stEn.rounded, stDis.rounded = false, false
+		wEn.Resize(580, 300, 1)
+		wDis.Resize(580, 300, 1)
+		assertChartScreenshotsEqual(t, "resize_scale_1", wEn, wDis)
+		wEn.Resize(580, 300, 2)
+		wDis.Resize(580, 300, 2)
+		assertChartScreenshotsEqual(t, "resize_scale_2_back", wEn, wDis)
+	})
+}
+
+func TestChartPieCustomDrawAndShortPathExclusion(t *testing.T) {
+	t.Run("pie_chart_never_caches", func(t *testing.T) {
+		slices := make([]*PieSlice, 18)
+		for i := range slices {
+			slices[i] = Slice(fmt.Sprintf("s%d", i), float64(i+1))
+		}
+		w, _ := headless(t, func() ui.Element {
+			return ui.Div().ID("scroll").Column().Width(400).Height(220).OverflowYScroll().
+				Child(Pie("pie", slices...).Donut(0.4).PadAngle(0.02).Height(200)).Child(ui.Div().Height(200).Shrink(0))
+		}, 420, 240)
+		for range 3 {
+			if err := w.Scroll("root/scroll", 8); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st := uibridge.WindowDerivedCacheStats(w)
+		if st.Bytes != 0 || st.ActiveSlots != 0 || st.BoundsHits != 0 || st.KeyHits != 0 {
+			t.Fatalf("PieChart must never populate derived cache: %+v", st)
+		}
+	})
+
+	t.Run("custom_draw_layer_never_caches", func(t *testing.T) {
+		longUser := ui.NewPath()
+		for i := range 150 {
+			x := float32(i) * 3
+			y := 60 + 25*float32(math.Sin(float64(i)*0.2))
+			if i == 0 {
+				longUser.MoveTo(x, y)
+			} else {
+				longUser.LineTo(x, y)
+			}
+		}
+		w, _ := headless(t, func() ui.Element {
+			c := XY("custom").Height(200).Add(Draw(func(p *ui.Painter, s Scales) {
+				p.StrokePath(longUser, ui.Stroke{Width: 2, Cap: ui.CapRound, Join: ui.JoinRound}, ui.RGB(0xef4444))
+			}))
+			return ui.Div().ID("scroll").Column().Width(480).Height(220).OverflowYScroll().
+				Child(c).Child(ui.Div().Height(200).Shrink(0))
+		}, 500, 240)
+		for range 3 {
+			if err := w.Scroll("root/scroll", 10); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st := uibridge.WindowDerivedCacheStats(w)
+		if st.Bytes != 0 || st.ActiveSlots != 0 || st.BoundsHits != 0 || st.KeyHits != 0 {
+			t.Fatalf("custom DrawLayer must never populate derived cache: %+v", st)
+		}
+	})
+
+	t.Run("short_chart_below_threshold_excluded_and_sparkline_60_cached", func(t *testing.T) {
+		shortLineVals := wave(47, 0)
+		wShort, _ := headless(t, func() ui.Element {
+			c := Line("short", S("a", shortLineVals)).Height(180)
+			return ui.Div().ID("scroll").Column().Width(420).Height(220).OverflowYScroll().
+				Child(c).Child(ui.Div().Height(200).Shrink(0))
+		}, 440, 240)
+		for range 3 {
+			if err := wShort.Scroll("root/scroll", 10); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if st := uibridge.WindowDerivedCacheStats(wShort); st.Bytes != 0 || st.ActiveSlots != 0 || st.BoundsHits != 0 || st.KeyHits != 0 {
+			t.Fatalf("47-cmd Line chart (< threshold) should stay excluded: %+v", st)
+		}
+
+		// 60-point Sparkline (>= calibrated 48-command threshold) gets cached cleanly.
+		wSpark, _ := headless(t, func() ui.Element {
+			sp := Sparkline("spark", wave(60, 0))
+			return ui.Div().ID("scroll").Column().Width(420).Height(220).OverflowYScroll().
+				Child(sp).Child(ui.Div().Height(200).Shrink(0))
+		}, 440, 240)
+		for range 3 {
+			if err := wSpark.Scroll("root/scroll", 10); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if st := uibridge.WindowDerivedCacheStats(wSpark); st.ActiveSlots != 1 || st.BoundsHits == 0 || st.KeyHits == 0 {
+			t.Fatalf("60-pt Sparkline should hit derived cache: %+v", st)
+		}
+	})
+}
+
+func TestChartTrackpadPhasesStatsAndP95(t *testing.T) {
+	newDash := func(initOffset float32) *ui.Headless {
+		v := &host{mk: func() ui.Element {
+			return ui.Div().ID("scroll").Column().Width(740).Height(420).OverflowYScroll().
+				Child(ui.Div().Height(24).Shrink(0)).
+				Child(makeDashGridSized(3, 3, 1000, 0, true, 120)).
+				Child(ui.Div().Height(120).Shrink(0))
+		}}
+		w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 780, Height: 460, Scale: 2})
+		t.Cleanup(w.Close)
+		if initOffset != 0 {
+			if err := w.Scroll("root/scroll", initOffset); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return w
+	}
+
+	cases := []struct {
+		name           string
+		initOffset     float32
+		steps          []float32
+		expectHits     bool
+		expectFallback bool
+	}{
+		{"slow_0.5pt_2x_integer", 10, []float32{0.5, 0.5, 0.5, 0.5, 0.5, 0.5}, true, false},
+		{"medium_2pt_2x_integer", 10, []float32{2, 2, 2, 2, 2, 2}, true, false},
+		{"fast_12pt_2x_integer", 10, []float32{12, -12, 12, -12, 12, -12}, true, false},
+		{"inertia_decay_with_subgrid_tail", 10, []float32{4, 2, 1.5, 0.25, 0.125, 0.625}, true, true},
+		{"frac_initial_0.125_phase", 10.125, []float32{2, 2, 2, 2, 2, 2}, false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newDash(tc.initOffset)
+			// Warmup once so initial cold build doesn't skew steady-state phase telemetry.
+			if err := w.Scroll("root/scroll", 1); err != nil {
+				t.Fatal(err)
+			}
+			before := uibridge.WindowDerivedCacheStats(w)
+			durs := make([]time.Duration, len(tc.steps))
+			for i, dy := range tc.steps {
+				t0 := time.Now()
+				if err := w.Scroll("root/scroll", dy); err != nil {
+					t.Fatal(err)
+				}
+				durs[i] = time.Since(t0)
+			}
+			after := uibridge.WindowDerivedCacheStats(w)
+			bHits := after.BoundsHits - before.BoundsHits
+			bMiss := after.BoundsMisses - before.BoundsMisses
+			bFall := after.BoundsFallbacks - before.BoundsFallbacks
+			kHits := after.KeyHits - before.KeyHits
+			scans := after.CommandScans - before.CommandScans
+			totalBounds := bHits + bMiss + bFall
+			if totalBounds == 0 {
+				t.Fatal("zero bounds evaluations observed")
+			}
+			qualRate := float64(bHits+bMiss) / float64(totalBounds) * 100
+			hitRate := float64(bHits) / float64(totalBounds) * 100
+			p95 := durs[0]
+			// Sort copy for P95.
+			sorted := append([]time.Duration(nil), durs...)
+			for i := 1; i < len(sorted); i++ {
+				for j := i; j > 0 && sorted[j] < sorted[j-1]; j-- {
+					sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
+				}
+			}
+			idx95 := (95*(len(sorted)-1) + 50) / 100
+			p95 = sorted[idx95]
+			t.Logf("%s: qual=%.1f%% hit=%.1f%% bounds(hit=%d,miss=%d,fb=%d) keyHits=%d scans=%d p95=%v",
+				tc.name, qualRate, hitRate, bHits, bMiss, bFall, kHits, scans, p95)
+
+			if tc.expectHits && (bHits == 0 || kHits == 0) {
+				t.Fatalf("expected hits on %s, got bHits=%d kHits=%d", tc.name, bHits, kHits)
+			}
+			if !tc.expectHits && (bHits != 0 || kHits != 0) {
+				t.Fatalf("expected 0 hits on fractional phase %s, got bHits=%d kHits=%d", tc.name, bHits, kHits)
+			}
+			if !tc.expectFallback && (bFall != 0 || scans != 0) {
+				t.Fatalf("expected 0 fallbacks and 0 scans on %s, got bFall=%d scans=%d", tc.name, bFall, scans)
+			}
+			if tc.expectFallback && bFall == 0 {
+				t.Fatalf("expected fallbacks on %s, got 0", tc.name)
+			}
+		})
+	}
+}

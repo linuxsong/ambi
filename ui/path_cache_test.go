@@ -153,6 +153,19 @@ func assertScreenshotsEqual(t *testing.T, label string, hEn, hDis *Headless) {
 	if errDis != nil {
 		t.Fatalf("%s disabled screenshot failed: %v", label, errDis)
 	}
+	nonUniform := false
+	if len(imgEn.Pix) >= 4 {
+		r0, g0, b0, a0 := imgEn.Pix[0], imgEn.Pix[1], imgEn.Pix[2], imgEn.Pix[3]
+		for i := 4; i+3 < len(imgEn.Pix); i += 4 {
+			if imgEn.Pix[i] != r0 || imgEn.Pix[i+1] != g0 || imgEn.Pix[i+2] != b0 || imgEn.Pix[i+3] != a0 {
+				nonUniform = true
+				break
+			}
+		}
+	}
+	if !nonUniform {
+		t.Fatalf("%s: rendered screenshot is uniformly blank", label)
+	}
 	if imgEn.Rect != imgDis.Rect || !bytes.Equal(imgEn.Pix, imgDis.Pix) {
 		for y := imgEn.Rect.Min.Y; y < imgEn.Rect.Max.Y; y++ {
 			for x := imgEn.Rect.Min.X; x < imgEn.Rect.Max.X; x++ {

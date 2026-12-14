@@ -391,6 +391,12 @@ func (b *builder) evalThemeScope(e *themeScopeEl, owner View, scope string, dir 
 }
 
 func (b *builder) buildThemeScope(e *themeScopeEl, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
+	prevLG, prevLI := b.enterLocalCallback()
+	defer b.restoreLocalCallback(prevLG, prevLI)
+	if !b.w.verifying() && b.localCallbackGen != 0 {
+		prevEncOut := b.pushOutput(b.localCallbackGen)
+		defer b.restoreOutput(prevEncOut)
+	}
 	if e.theme == nil {
 		return b.build(b.evalThemeScope(e, owner, scope, ts.layoutDirection, b.th), parent, owner, scope, ts, disabled)
 	}

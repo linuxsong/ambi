@@ -262,7 +262,7 @@ var (
 			Name:       "frame",
 			Package:    "ui",
 			BenchTime:  "30x",
-			BenchRegex: `^Benchmark(Frame|HoverFrame|MotionFrame200|MotionFrame200Still|SpinnerFrame|BusyWindowRebuild|LargeTreeLabel|LargeTreeRowViews|LargeTreeRowViewsAX|LargeTreeRestart|LargeTreeHover|ListHover|LargeTreeHoverTransition|ImageFrame|LargeTreeComponents|LargeTreeClickRowViews|LargeTreeClickRowViewsSameFrame)$`,
+			BenchRegex: `^Benchmark(Frame|HoverFrame|MotionFrame200|MotionFrame200Still|SpinnerFrame|BusyWindowRebuild|LargeTreeLabel|LargeTreeRowViews|LargeTreeRowViewsAX|LargeTreeRestart|LargeTreeHover|ListHover|LargeTreeHoverTransition|ImageFrame|LargeTreeComponents|LargeTreeClickRowViews|LargeTreeClickRowViewsSameFrame|ForEachRowUpdate|ForEachSpliceInsert|ForEachSpliceRemove)$`,
 		},
 		{
 			Name:       "value",

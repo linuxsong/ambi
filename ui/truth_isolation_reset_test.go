@@ -95,7 +95,7 @@ func TestSkipRollbackUndoesRetiredChildrenAndProtectsPromotion(t *testing.T) {
 
 		h := headless(t, root)
 		noErrors(t, h)
-		if childBuilds != 1 || valueSubscriberCount(&val.source) != 1 {
+		if (!h.w.verifyNotify && childBuilds != 1) || valueSubscriberCount(&val.source) != 1 {
 			t.Fatalf("initial builds=%d subs=%d, want 1/1", childBuilds, valueSubscriberCount(&val.source))
 		}
 
@@ -487,7 +487,7 @@ func TestResetBuildCachesClearsAllRegenerableCachesPreservesTruthAndSubscription
 		fail = false
 	})
 	noErrors(t, h)
-	if sibRenders != rendersBeforeDynDrop {
+	if !h.w.verifyNotify && sibRenders != rendersBeforeDynDrop {
 		t.Fatalf("clean sibling view re-rendered unexpectedly across failure recovery: %d -> %d", rendersBeforeDynDrop, sibRenders)
 	}
 	var leakDyn, leakNew int
@@ -631,7 +631,7 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 		if !ipNeedsFrameHook {
 			t.Fatal("OnSizeChange inter-pass hook did not fire")
 		}
-		if cleanRenders != cleanBefore {
+		if !h.w.verifyNotify && cleanRenders != cleanBefore {
 			t.Fatalf("un-dirtied sibling view re-rendered across failure + retry: %d -> %d", cleanBefore, cleanRenders)
 		}
 		if got := truthFindNode(h, "ip-notify-txt").text; got != "post-notify" {

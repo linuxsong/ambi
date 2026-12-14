@@ -182,11 +182,17 @@ func (b *builder) buildComponent(c componentElement, parent *node, owner View, s
 	}
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
 	prevEncOut := b.pushOutput(output)
+	var prevLG uint64
+	var prevLI bool
 	b.componentOwner, b.componentOutputID = nil, 0
 	if cache {
+		prevLG, prevLI = b.resetLocalCallback()
 		b.componentOwner, b.componentOutputID = owner, output
+	} else {
+		prevLG, prevLI = b.pushLocalCallback(output)
 	}
 	defer func() {
+		b.restoreLocalCallback(prevLG, prevLI)
 		b.restoreOutput(prevEncOut)
 		b.componentOwner, b.componentOutputID = prevOwner, prevOutput
 	}()

@@ -274,8 +274,10 @@ func (b *builder) rebuildPathComponentStep(d *viewBuildCache, e *viewEntry, p *n
 	el, output, _ := b.componentOutput(component, component.(componentBuilder), e, in.scope, in.text.layoutDirection, true, r.parentOutput, true)
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
 	prevEncOut := b.pushOutput(output)
+	prevLG, prevLI := b.resetLocalCallback()
 	b.componentOwner, b.componentOutputID = d.view, output
 	nd, root := b.buildViewNew(e, component, output, d, el, in, p)
+	b.restoreLocalCallback(prevLG, prevLI)
 	b.restoreOutput(prevEncOut)
 	b.componentOwner, b.componentOutputID = prevOwner, prevOutput
 	return nd, root
@@ -337,7 +339,9 @@ func (b *builder) pathStep(c *viewBuildCache, j int, parent, top *node) (*node, 
 	}
 	if path {
 		prevEncOut := b.pushOutput(d.output)
+		prevLG, prevLI := b.resetLocalCallback()
 		root = b.rebuildPath(d, p, todo)
+		b.restoreLocalCallback(prevLG, prevLI)
 		b.restoreOutput(prevEncOut)
 		if p != nil && p.toolbarOverflow != 0 && d.toolbarWrapper != nil && root != nil {
 			d.toolbarItem = b.applyToolbarWrapper(root, d.toolbarWrapper)
@@ -349,7 +353,9 @@ func (b *builder) pathStep(c *viewBuildCache, j int, parent, top *node) (*node, 
 		} else {
 			el := w.renderView(d.view, in.scope, in.text.layoutDirection, b.th)
 			prevEncOut := b.pushOutput(e.output)
+			prevLG, prevLI := b.resetLocalCallback()
 			nd, root = b.buildViewNew(e, nil, e.output, e.build, el, in, p)
+			b.restoreLocalCallback(prevLG, prevLI)
 			b.restoreOutput(prevEncOut)
 		}
 		if d.toolbarWrapper != nil {

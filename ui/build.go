@@ -476,6 +476,8 @@ type builder struct {
 	bindingAnims       map[*elemState]*transitions
 	motionStage        *motionStage
 	enclosingOutput    uint64
+	localCallbackGen   uint64
+	inLocalCallback    bool
 	dynTextColor       Color
 	hasDynTextColor    bool
 	paintNeedsRebuild  bool
@@ -781,6 +783,37 @@ func (b *builder) pushOutput(out uint64) uint64 {
 
 func (b *builder) restoreOutput(prev uint64) {
 	b.enclosingOutput = prev
+}
+
+func (b *builder) pushLocalCallback(gen uint64) (uint64, bool) {
+	prevGen, prevIn := b.localCallbackGen, b.inLocalCallback
+	if gen != 0 {
+		b.localCallbackGen = gen
+	}
+	b.inLocalCallback = true
+	return prevGen, prevIn
+}
+
+func (b *builder) enterLocalCallback() (uint64, bool) {
+	if b.w != nil && b.w.verifying() {
+		return b.pushLocalCallback(0)
+	}
+	var gen uint64
+	if b.w != nil {
+		b.w.outputs++
+		gen = b.w.outputs
+	}
+	return b.pushLocalCallback(gen)
+}
+
+func (b *builder) resetLocalCallback() (uint64, bool) {
+	prevGen, prevIn := b.localCallbackGen, b.inLocalCallback
+	b.localCallbackGen, b.inLocalCallback = 0, false
+	return prevGen, prevIn
+}
+
+func (b *builder) restoreLocalCallback(prevGen uint64, prevIn bool) {
+	b.localCallbackGen, b.inLocalCallback = prevGen, prevIn
 }
 
 func (w *windowRuntime) buildFrame() (*frame, error) {
@@ -2423,6 +2456,8 @@ func (b *builder) focusedCollectionRow(n *node, spec *listSpec) int {
 }
 
 func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx int, pinned bool) {
+	prevLG, prevLI := b.enterLocalCallback()
+	defer b.restoreLocalCallback(prevLG, prevLI)
 	key := spec.key(i)
 	el := verifyValue(b.w, "List row:"+n.id+":"+key, func() Element { return spec.row(cx, i) })
 	header := spec.isHeader != nil && spec.isHeader(i)

@@ -275,6 +275,14 @@ func (b *builder) buildToolbarItemNode(el Element, parent *node, owner View, sco
 			if !ok || tsEl.theme != nil {
 				break
 			}
+			if !unwrapped {
+				prevLG, prevLI := b.enterLocalCallback()
+				defer b.restoreLocalCallback(prevLG, prevLI)
+				if !b.w.verifying() && b.localCallbackGen != 0 {
+					prevEncOut := b.pushOutput(b.localCallbackGen)
+					defer b.restoreOutput(prevEncOut)
+				}
+			}
 			ch = b.evalThemeScope(tsEl, owner, scope, ts.layoutDirection, b.th)
 			unwrapped = true
 		}

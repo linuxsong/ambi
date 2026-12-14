@@ -1304,8 +1304,8 @@ func TestWithThemeR1Regressions(t *testing.T) {
 		// rollbackForEaches marks committed rows stale on failed-frame recovery, so r0 rebuilds once here;
 		// subsequent splices must again reuse r0 without rebuilding it.
 		r0BuildsAfterRecovery := rowBuilds["r0"]
-		if r0BuildsAfterRecovery != r0BuildsAfterFirst+1 {
-			t.Fatalf("unexpected row r0 rebuild count on splice error recovery: %d, want %d", r0BuildsAfterRecovery, r0BuildsAfterFirst+1)
+		if r0BuildsAfterRecovery != r0BuildsAfterFirst {
+			t.Fatalf("unexpected row r0 rebuild count on splice error recovery: %d, want %d (0 rebuilds of unchanged row)", r0BuildsAfterRecovery, r0BuildsAfterFirst)
 		}
 		h.do(func() {
 			cm.items = append(cm.items, customRingItem{id: "r3", text: "three"})

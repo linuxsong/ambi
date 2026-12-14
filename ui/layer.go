@@ -156,6 +156,8 @@ type deferredLayer struct {
 	inDynamicLower bool
 	boundaries     []fieldBoundary
 	declOutput     uint64
+	declLocalGen   uint64
+	declInLocal    bool
 }
 
 // layerBounds returns the window area layers are placed in: the part of
@@ -258,6 +260,8 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			prevCtx, prevTh := b.ctx, b.th
 			prevNoShrink := b.toolbarNoShrink
 			prevEncOut := b.pushOutput(L.declOutput)
+			prevLG, prevLI := b.localCallbackGen, b.inLocalCallback
+			b.localCallbackGen, b.inLocalCallback = L.declLocalGen, L.declInLocal
 			layerBounds := b.enterLayerBoundaries(L)
 			tbStart := len(b.toolbars)
 			rcStart := len(b.rangeCalendars)
@@ -271,6 +275,7 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			root := b.build(child, L.anchor, L.owner, L.scope, L.ts, L.disabled)
 			b.ctx, b.th = prevCtx, prevTh
 			b.toolbarNoShrink = prevNoShrink
+			b.restoreLocalCallback(prevLG, prevLI)
 			b.restoreOutput(prevEncOut)
 			b.leaveLayerBoundaries(layerBounds)
 			b.layoutAnchor = nil

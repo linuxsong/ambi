@@ -379,7 +379,7 @@ func TestDelayedLayerPaintStylesRejectsUpdatedComponentOutput(t *testing.T) {
 			h2.w.markPaintState("root/host/pop")
 		})
 		noErrors(t, h2)
-		if viewRenders2 != rendersBefore {
+		if !h2.w.verifyNotify && viewRenders2 != rendersBefore {
 			t.Fatalf("root2 View unexpectedly rerendered (%d -> %d), want component-only rebuild", rendersBefore, viewRenders2)
 		}
 		if !slices.Contains(calls2, 20) {

@@ -431,6 +431,8 @@ func (b *builder) buildViewOutput(v View, el Element, parent *node, scope string
 	w := b.w
 	e := w.views[v]
 	defer b.restoreOutput(b.pushOutput(e.output))
+	prevLG, prevLI := b.resetLocalCallback()
+	defer b.restoreLocalCallback(prevLG, prevLI)
 	in := b.viewInput(parent, scope, ts, disabled)
 	start := w.verifyStart()
 	c := e.build

@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"image/color"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -829,67 +830,135 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 	})
 
 	t.Run("ThreeCloseExitsAbortWithoutRevivingSnapshots", func(t *testing.T) {
-		for _, mode := range []string{"closeInFirstObserver", "closeDuringReport"} {
-			t.Run(mode, func(t *testing.T) {
-				var obsVal Value[int]
-				obsVal.Set(0)
-				armed := false
-				secondObserverRan := false
-				var h *Headless
-				obsChild := newView(func(cx *Cx) Element {
-					_ = obsVal.Get(cx)
-					return Div().ID("obs1").Size(20).OnSizeChange(func(cx *Cx, _ Size) {
-						obsVal.Set(1)
-						h.Window().Close()
-					})
+		t.Run("closeInFirstObserver", func(t *testing.T) {
+			var obsVal Value[int]
+			obsVal.Set(0)
+			armed := false
+			var events []string
+			var interPassDuringClose bool
+			var h *Headless
+			obsChild := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				_ = obsVal.Get(cx)
+				return Div().ID("obs1").Size(20).OnSizeChange(func(cx *Cx, _ Size) {
+					events = append(events, "obs1")
+					interPassDuringClose = h.w.interPass != nil
+					obsVal.Set(1)
+					h.Window().Close()
 				})
-				root := newView(func(cx *Cx) Element {
-					col := Div().ID("root").Column()
-					if armed {
-						col.Child(
-							Embed(obsChild),
-							Div().ID("obs2").Size(25).OnSizeChange(func(cx *Cx, _ Size) {
-								secondObserverRan = true
-							}),
-						)
-					}
-					return col
-				})
-				h = headless(t, root)
-				noErrors(t, h)
-				var presBefore *frame
-				h.do(func() { presBefore = h.w.presented })
-				h.do(func() {
-					armed = true
-					h.w.invalidate(root)
-					h.w.produceFrame(true)
-				})
-				if secondObserverRan {
-					t.Fatal("second observer ran after Window.Close in first observer")
+			})}
+			root := newView(func(cx *Cx) Element {
+				col := Div().ID("root").Column()
+				if armed {
+					col.Child(
+						Embed(obsChild),
+						Div().ID("obs2").Size(25).OnSizeChange(func(cx *Cx, _ Size) {
+							events = append(events, "obs2")
+						}),
+					)
 				}
-				if len(h.Errors()) != 0 {
-					t.Fatalf("unexpected error when window closed mid-reportSizes: %v", h.Errors())
-				}
-				var closed, childDirty, needsFrame bool
-				var readerCount int
-				var pres *frame
-				var ip *interPassRecord
-				h.do(func() {
-					closed = h.w.closed
-					needsFrame = h.w.needsFrame
-					readerCount = len(h.w.values.readers)
-					pres = h.w.presented
-					ip = h.w.interPass
-					if e := h.w.views[obsChild]; e != nil {
-						childDirty = e.dirty
-					}
-				})
-				if !closed || childDirty || needsFrame || readerCount != 0 || pres != presBefore || ip != nil {
-					t.Fatalf("closed window revived state/snapshots: closed=%v childDirty=%v needsFrame=%v readers=%d presSame=%v ip=%v",
-						closed, childDirty, needsFrame, readerCount, pres == presBefore, ip)
+				return col
+			})
+			h = headless(t, root)
+			noErrors(t, h)
+			var presBefore *frame
+			var closed, childDirty, needsFrame bool
+			var readerCount int
+			var pres *frame
+			var ip *interPassRecord
+			h.do(func() {
+				presBefore = h.w.presented
+				armed = true
+				h.w.invalidate(root)
+				h.w.produceFrame(true)
+				closed = h.w.closed
+				needsFrame = h.w.needsFrame
+				readerCount = len(h.w.values.readers)
+				pres = h.w.presented
+				ip = h.w.interPass
+				if e := h.w.views[obsChild]; e != nil {
+					childDirty = e.dirty
 				}
 			})
-		}
+			if !slices.Equal(events, []string{"obs1"}) || !interPassDuringClose {
+				t.Fatalf("unexpected closeInFirstObserver trace: events=%v interPass=%v", events, interPassDuringClose)
+			}
+			if len(h.Errors()) != 0 {
+				t.Fatalf("unexpected error when closing in first observer: %v", h.Errors())
+			}
+			if !closed || childDirty || needsFrame || readerCount != 0 || pres != presBefore || ip != nil {
+				t.Fatalf("closed window revived state/snapshots: closed=%v childDirty=%v needsFrame=%v readers=%d presSame=%v ip=%v",
+					closed, childDirty, needsFrame, readerCount, pres == presBefore, ip)
+			}
+		})
+
+		t.Run("closeDuringReport", func(t *testing.T) {
+			var obsVal Value[int]
+			obsVal.Set(0)
+			armed := false
+			var events []string
+			var interPassDuringClose bool
+			var h *Headless
+			obsChild := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				_ = obsVal.Get(cx)
+				return Div().ID("obs1").Size(20).OnSizeChange(func(cx *Cx, _ Size) {
+					events = append(events, "obs1")
+					obsVal.Set(1)
+				})
+			})}
+			root := newView(func(cx *Cx) Element {
+				col := Div().ID("root").Column()
+				if armed {
+					obs2 := Div().ID("obs2").Size(25)
+					obs2.onSizeChange = &sizeObserver{
+						differs: func(sz Size) bool { return sz.Width == 25 },
+						report: func(cx *Cx, _ Size) {
+							events = append(events, "obs2-differs")
+							interPassDuringClose = h.w.interPass != nil
+							h.Window().Close()
+						},
+					}
+					col.Child(
+						Embed(obsChild),
+						obs2,
+						Div().ID("obs3").Size(30).OnSizeChange(func(cx *Cx, _ Size) {
+							events = append(events, "obs3")
+						}),
+					)
+				}
+				return col
+			})
+			h = headless(t, root)
+			noErrors(t, h)
+			var presBefore *frame
+			var closed, childDirty, needsFrame bool
+			var readerCount int
+			var pres *frame
+			var ip *interPassRecord
+			h.do(func() {
+				presBefore = h.w.presented
+				armed = true
+				h.w.invalidate(root)
+				h.w.produceFrame(true)
+				closed = h.w.closed
+				needsFrame = h.w.needsFrame
+				readerCount = len(h.w.values.readers)
+				pres = h.w.presented
+				ip = h.w.interPass
+				if e := h.w.views[obsChild]; e != nil {
+					childDirty = e.dirty
+				}
+			})
+			if !slices.Equal(events, []string{"obs1", "obs2-differs"}) || !interPassDuringClose {
+				t.Fatalf("unexpected closeDuringReport trace: events=%v interPass=%v", events, interPassDuringClose)
+			}
+			if len(h.Errors()) != 0 {
+				t.Fatalf("unexpected error when closing inside differs observer: %v", h.Errors())
+			}
+			if !closed || childDirty || needsFrame || readerCount != 0 || pres != presBefore || ip != nil {
+				t.Fatalf("closed window revived state/snapshots: closed=%v childDirty=%v needsFrame=%v readers=%d presSame=%v ip=%v",
+					closed, childDirty, needsFrame, readerCount, pres == presBefore, ip)
+			}
+		})
 
 		t.Run("closeDuringPassFitResize", func(t *testing.T) {
 			p := &fakeTrayPanelPlatform{}
@@ -913,10 +982,17 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 				t.Fatal("ensureRuntime failed")
 			}
 			rt := tr.panel.rt
+			var events []string
+			var interPassDuringClose bool
 			p.panels[0].onResize = func(float32, float32) {
+				events = append(events, "fitResize")
+				interPassDuringClose = rt.interPass != nil
 				rt.closeRuntime()
 			}
 			tr.OpenPanel()
+			if !slices.Equal(events, []string{"fitResize"}) || !interPassDuringClose {
+				t.Fatalf("unexpected closeDuringPassFitResize trace: events=%v interPass=%v", events, interPassDuringClose)
+			}
 			if len(panelErrors) != 0 {
 				t.Fatalf("unexpected errors when closing panel inside passFitResize: %v", panelErrors)
 			}

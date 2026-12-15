@@ -193,6 +193,11 @@ func runGoTestCommand(args, rawEnv []string, repoDir string, cfg *Config, stdout
 			return 2
 		}
 	}
+	slice, err := parseShardSlice(cfg.Get("AMBI_TEST_SHARD_SLICE"))
+	if err != nil {
+		fmt.Fprintf(stderr, "gotest: %v\n", err)
+		return 2
+	}
 	absRepo, err := filepath.Abs(repoDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "gotest: %v\n", err)
@@ -203,6 +208,7 @@ func runGoTestCommand(args, rawEnv []string, repoDir string, cfg *Config, stdout
 		repoDir:    absRepo,
 		stateDir:   cfg.Get("AMBI_TEST_STATE_DIR"),
 		keepLogDir: parseEnvSlice(rawEnv)[gotestLogDirEnv],
+		slice:      slice,
 		shardPkgs:  defaultShardPackages,
 		exclPkg:    defaultExclusivePkg,
 		memBudget:  mem / 4,
@@ -211,6 +217,10 @@ func runGoTestCommand(args, rawEnv []string, repoDir string, cfg *Config, stdout
 		now:        time.Now,
 	}
 	if path := cfg.Get("AMBI_TEST_SHARD_PLAN"); path != "" {
+		if g.slice.active() {
+			fmt.Fprintf(stderr, "gotest: AMBI_TEST_SHARD_SLICE and AMBI_TEST_SHARD_PLAN are mutually exclusive\n")
+			return 2
+		}
 		if g.replay, err = loadShardPlanFile(path); err != nil {
 			fmt.Fprintf(stderr, "gotest: %v\n", err)
 			return 2
@@ -253,6 +263,7 @@ type goTester struct {
 	repoDir    string
 	stateDir   string
 	keepLogDir string
+	slice      shardSlice
 	replay     *shardPlan
 	replayPath string
 	shardPkgs  []string
@@ -285,7 +296,7 @@ func (lp listedPackage) testFiles() []string {
 }
 
 func (g *goTester) run(ctx context.Context) int {
-	if !slices.ContainsFunc(g.passes, func(p *goTestPass) bool { return p.shards > 1 }) {
+	if !g.slice.active() && !slices.ContainsFunc(g.passes, func(p *goTestPass) bool { return p.shards > 1 }) {
 		for _, p := range g.passes {
 			if rc := g.goTest(ctx, p.env, p.all(), g.out); rc != 0 {
 				return rc
@@ -373,8 +384,14 @@ type plainExclusive struct {
 func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool, submitted func()) *passRun {
 	defer submitted()
 	pr := &passRun{p: p}
-	plainOnly := p.shards <= 1
-	if p.shards > 1 && strings.Contains(p.args.run, "/") {
+	plainOnly := p.shards <= 1 && !g.slice.active()
+	if (p.shards > 1 || g.slice.active()) && strings.Contains(p.args.run, "/") {
+		if g.slice.active() {
+			fmt.Fprintf(p.out, "gotest: AMBI_TEST_SHARD_SLICE=%s cannot be combined with subtest -run %q\n", g.slice, p.args.run)
+			submitted()
+			pr.rc = 1
+			return pr
+		}
 		fmt.Fprintf(p.out, "gotest: -run %q selects subtests; running go test unsharded\n", p.args.run)
 		plainOnly = true
 	}
@@ -392,6 +409,10 @@ func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool
 		} else {
 			plain = append(plain, lp)
 		}
+	}
+	if g.slice.active() && g.slice.index > 1 && len(plain) > 0 {
+		fmt.Fprintf(p.out, "gotest: slice %s: skipping %d unsharded packages (covered by slice 1/%d)\n", g.slice, len(plain), g.slice.total)
+		plain = nil
 	}
 	if pr.plain, err = g.plainExclusives(p, plain); err != nil {
 		fmt.Fprintf(p.out, "gotest: %v\n", err)
@@ -832,12 +853,22 @@ func (g *goTester) prepareSharded(ctx context.Context, p *goTestPass, lp listedP
 		fmt.Fprintf(p.out, "ok  \t%s\t%.3fs [no tests to run]\n", lp.ImportPath, g.now().Sub(start).Seconds())
 		return nil, true
 	}
+	if g.slice.active() {
+		set = sliceTestSet(set, g.slice)
+		if len(set.Tests)+len(set.Examples) == 0 {
+			fmt.Fprintf(p.out, "ok  \t%s\t%.3fs [no tests in slice %s]\n", lp.ImportPath, g.now().Sub(start).Seconds(), g.slice)
+			return nil, true
+		}
+	}
 
 	histPath := durationHistoryPath(g.stateDir, variant)
-	hist, err := loadDurationHistory(histPath, lp.ImportPath, variant)
-	if err != nil {
-		fmt.Fprintf(p.out, "gotest: ignoring %v\n", err)
-		hist = nil
+	var hist *durationHistory
+	if !g.slice.active() {
+		hist, err = loadDurationHistory(histPath, lp.ImportPath, variant)
+		if err != nil {
+			fmt.Fprintf(p.out, "gotest: ignoring %v\n", err)
+			hist = nil
+		}
 	}
 	var plan *shardPlan
 	if g.replay != nil && g.replay.Package == lp.ImportPath && g.replay.Variant == variant {
@@ -897,8 +928,12 @@ func (g *goTester) prepareSharded(ctx context.Context, p *goTestPass, lp listedP
 	if len(plan.Exclusive) > 0 {
 		lane += fmt.Sprintf(" + %d exclusive tests", len(plan.Exclusive))
 	}
-	fmt.Fprintf(p.out, "gotest: %s: %d serial tests and examples in %d shards%s (%s plan), logs in %s\n",
-		variant, len(plan.names())-len(plan.Lane)-len(plan.Exclusive), len(plan.Shards), lane, plan.Method, logDir)
+	sliceTag := ""
+	if g.slice.active() {
+		sliceTag = fmt.Sprintf(" [slice %s]", g.slice)
+	}
+	fmt.Fprintf(p.out, "gotest: %s%s: %d serial tests and examples in %d shards%s (%s plan), logs in %s\n",
+		variant, sliceTag, len(plan.names())-len(plan.Lane)-len(plan.Exclusive), len(plan.Shards), lane, plan.Method, logDir)
 	keepBin = true
 	return sr, true
 }
@@ -993,9 +1028,11 @@ func (g *goTester) finishSharded(ctx context.Context, sr *shardedRun) bool {
 		return false
 	}
 	fmt.Fprintf(&report, "ok  \t%s\t%.3fs (shards=%d)\n", sr.pkg.ImportPath, elapsed, len(sr.plan.Shards))
-	if next, changed := mergeDurationHistory(sr.hist, sr.pkg.ImportPath, sr.variant, measured, paused, peakRSS, g.now()); changed {
-		if err := writeDurationHistory(sr.histPath, next); err != nil {
-			fmt.Fprintf(&report, "gotest: write %s: %v\n", sr.histPath, err)
+	if !g.slice.active() {
+		if next, changed := mergeDurationHistory(sr.hist, sr.pkg.ImportPath, sr.variant, measured, paused, peakRSS, g.now()); changed {
+			if err := writeDurationHistory(sr.histPath, next); err != nil {
+				fmt.Fprintf(&report, "gotest: write %s: %v\n", sr.histPath, err)
+			}
 		}
 	}
 	_, _ = sr.pass.out.Write(report.Bytes())

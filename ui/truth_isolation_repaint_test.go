@@ -177,47 +177,70 @@ func TestRepaintFrameVerifyFailureKeepsMotionChannelsAndShared(t *testing.T) {
 	}
 
 	var (
-		beforeFrame *frame
-		beforeA     transitions
-		beforeB     transitions
-		beforeSh    sharedLayout
+		beforeFrame   *frame
+		beforePassSeq uint64
+		beforeAPtr    *transitions
+		beforeA       transitions
+		beforeBPtr    *transitions
+		beforeB       transitions
+		beforeShPtr   *sharedLayout
+		beforeSh      sharedLayout
+		wantTarget    vec4
 	)
 	h.do(func() {
 		beforeFrame = h.w.presented
+		beforePassSeq = h.w.passSeq
+		n := h.w.presented.byID.get("root/wrap/a")
+		if n == nil {
+			t.Fatal("missing presented node root/wrap/a")
+		}
+		wantTarget, _, _ = h.w.presented.layoutTarget(n)
 		if st := h.w.states["root/wrap/a"]; st == nil || st.anim == nil {
 			t.Fatal("missing anim state for root/wrap/a")
 		} else {
+			beforeAPtr = st.anim
 			beforeA = *st.anim
 		}
 		if st := h.w.states["root/b"]; st == nil || st.anim == nil {
 			t.Fatal("missing anim state for root/b")
 		} else {
+			beforeBPtr = st.anim
 			beforeB = *st.anim
 		}
-		if sh := h.w.shared["card"]; sh == nil {
+		sh := h.w.shared["card"]
+		if sh == nil {
 			t.Fatal("missing sharedLayout entry")
-		} else {
-			beforeSh = *sh
 		}
+		// Perturb the shared layout target before snapshots so a failing repaint that
+		// writes in place cannot accidentally appear clean due to unchanged coordinates.
+		sh.ch.to[0] = wantTarget[0] + 37
+		if !sh.ch.init || sh.ch.to == wantTarget {
+			t.Fatalf("expected non-zero shared drift precondition: init=%v to=%v target=%v", sh.ch.init, sh.ch.to, wantTarget)
+		}
+		beforeShPtr = sh
+		beforeSh = *sh
 		h.w.state("root/drift").hovered = true
 	})
 
 	h.Advance(16 * time.Millisecond)
-	if len(appErrs) != 1 {
+	if len(appErrs) != 1 || !strings.Contains(appErrs[0].Error(), "incremental verification") {
 		t.Fatalf("expected 1 repaint verification failure, got %v", appErrs)
 	}
 	h.do(func() {
 		if h.w.presented != beforeFrame {
 			t.Fatal("failed repaintFrame replaced presented frame")
 		}
-		if got := *h.w.states["root/wrap/a"].anim; got != beforeA {
-			t.Fatalf("failed repaintFrame mutated root/wrap/a st.anim:\ngot:  %+v\nwant: %+v", got, beforeA)
+		if h.w.passSeq != beforePassSeq {
+			t.Fatalf("expected repaint verification failure without full-build fallback: passSeq %d -> %d", beforePassSeq, h.w.passSeq)
 		}
-		if got := *h.w.states["root/b"].anim; got != beforeB {
-			t.Fatalf("failed repaintFrame mutated root/b st.anim:\ngot:  %+v\nwant: %+v", got, beforeB)
+		if st := h.w.states["root/wrap/a"]; st == nil || st.anim != beforeAPtr || *st.anim != beforeA {
+			t.Fatalf("failed repaintFrame mutated root/wrap/a st.anim:\ngot:  %p %+v\nwant: %p %+v", st.anim, st.anim, beforeAPtr, beforeA)
 		}
-		if got := *h.w.shared["card"]; got != beforeSh {
-			t.Fatalf("failed repaintFrame mutated sharedLayout:\ngot:  %+v\nwant: %+v", got, beforeSh)
+		if st := h.w.states["root/b"]; st == nil || st.anim != beforeBPtr || *st.anim != beforeB {
+			t.Fatalf("failed repaintFrame mutated root/b st.anim:\ngot:  %p %+v\nwant: %p %+v", st.anim, st.anim, beforeBPtr, beforeB)
+		}
+		if curSh := h.w.shared["card"]; curSh != beforeShPtr || *curSh != beforeSh {
+			t.Fatalf("failed repaintFrame mutated sharedLayout:\ngot:  %p %+v\nwant: %p %+v", curSh, curSh, beforeShPtr, beforeSh)
 		}
 	})
 
@@ -230,8 +253,12 @@ func TestRepaintFrameVerifyFailureKeepsMotionChannelsAndShared(t *testing.T) {
 		t.Fatalf("unexpected recovery errors: %v", appErrs)
 	}
 	h.do(func() {
-		if h.w.presented == beforeFrame {
-			t.Fatal("motion repaint failed to recover after verification failure")
+		if h.w.presented == beforeFrame || !h.w.presented.repainted {
+			t.Fatalf("motion repaint failed to recover cleanly: sameFrame=%v repainted=%v",
+				h.w.presented == beforeFrame, h.w.presented.repainted)
+		}
+		if curSh := h.w.shared["card"]; curSh == nil || curSh.ch.to != wantTarget {
+			t.Fatalf("successful repaint did not correct shared layout target: got %v, want %v", curSh.ch.to, wantTarget)
 		}
 	})
 }

@@ -1,6 +1,7 @@
 package chart
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -156,4 +157,188 @@ func TestChartPointColorZeroAllocs(t *testing.T) {
 			t.Fatalf("%s per-item Color boxing allocation regression: 1=%.1f, 1000=%.1f", kind, a1, a1000)
 		}
 	}
+}
+
+func makeDashGrid(rows, cols, pts int, phase float64, gradient bool) ui.Element {
+	return makeDashGridSized(rows, cols, pts, phase, gradient, 220)
+}
+
+func makeDashGridSized(rows, cols, pts int, phase float64, gradient bool, chartH float32) ui.Element {
+	ts := times(t0, time.Second, pts)
+	grid := ui.Div().Column().Gap(8).WidthFull().Shrink(0)
+	for r := range rows {
+		row := ui.Div().Row().Gap(8).WidthFull().Shrink(0)
+		for c := range cols {
+			idx := r*cols + c
+			p := phase + float64(idx)*0.4
+			s := []*Series{
+				S("a", wave(pts, p)),
+				S("b", wave(pts, p+1)),
+				S("c", wave(pts, p+2)),
+			}
+			var ch *XYChart
+			if pts < 48 {
+				ch = Line(fmt.Sprintf("c%d", idx), s...).XTime(ts)
+			} else if gradient && idx%2 == 0 {
+				ch = Area(fmt.Sprintf("c%d", idx), s...).XTime(ts).Gradient()
+			} else {
+				ch = Area(fmt.Sprintf("c%d", idx), s...).XTime(ts)
+			}
+			row.Child(ui.Div().Grow(1).MinWidth(0).Child(ch.Height(chartH)))
+		}
+		grid.Child(row)
+	}
+	return grid
+}
+
+// BenchmarkChartPathScroll measures scroll-frame CPU and allocations across a
+// nine-chart dashboard, subpixel step sizes, fractional initial phase,
+// partial viewport clipping, per-frame data replacement, short paths, and an
+// unsealed Canvas control.
+func BenchmarkChartPathScroll(b *testing.B) {
+	dashHost := func(b *testing.B, scale float32, pts int, initScroll float32) *ui.Headless {
+		b.Helper()
+		v := &host{mk: func() ui.Element {
+			// Keep all 3x3 charts completely inside the 800 px viewport when
+			// scrollY stays in [16, 48] so steady-state tests measure full visibility.
+			return ui.Div().ID("scroll").Column().Width(1160).Height(800).OverflowYScroll().
+				Child(ui.Div().Height(56).Shrink(0)).
+				Child(makeDashGrid(3, 3, pts, 0, true)).
+				Child(ui.Div().Height(260).Shrink(0))
+		}}
+		w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 1200, Height: 840, Scale: scale})
+		b.Cleanup(w.Close)
+		if initScroll != 0 {
+			if err := w.Scroll("root/scroll", initScroll); err != nil {
+				b.Fatal(err)
+			}
+		}
+		return w
+	}
+
+	runOscillate := func(b *testing.B, scale float32, pts int, initScroll, step float32) {
+		b.Helper()
+		w := dashHost(b, scale, pts, initScroll)
+		// Warm up both positive and negative directions cleanly inside [16, 48].
+		_ = w.Scroll("root/scroll", step)
+		_ = w.Scroll("root/scroll", -step)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			dy := step
+			if i&1 == 1 {
+				dy = -step
+			}
+			if err := w.Scroll("root/scroll", dy); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+
+	b.Run("Dashboard/Scale=2/Step=2", func(b *testing.B) { runOscillate(b, 2, 1000, 32, 2) })
+	b.Run("Dashboard/Scale=1/Step=2", func(b *testing.B) { runOscillate(b, 1, 1000, 32, 2) })
+	b.Run("Dashboard/Scale=1.25/Step=2", func(b *testing.B) { runOscillate(b, 1.25, 1000, 32, 2) })
+	b.Run("Subpixel/Scale=2/Step=0.5", func(b *testing.B) { runOscillate(b, 2, 1000, 32, 0.5) })
+	b.Run("Subpixel/Scale=2/Step=0.25", func(b *testing.B) { runOscillate(b, 2, 1000, 32, 0.25) })
+	b.Run("Subpixel/Scale=2/Step=0.125", func(b *testing.B) { runOscillate(b, 2, 1000, 32, 0.125) })
+	b.Run("FracInitialPhase/Scale=2/Step=2", func(b *testing.B) { runOscillate(b, 2, 1000, 32.125, 2) })
+	b.Run("Short24Pts/Scale=2/Step=2", func(b *testing.B) { runOscillate(b, 2, 24, 32, 2) })
+
+	b.Run("PartialExpose/Scale=2/Step=12", func(b *testing.B) {
+		v := &host{mk: func() ui.Element {
+			return ui.Div().ID("scroll").Column().Width(1160).Height(520).OverflowYScroll().
+				Child(makeDashGrid(3, 3, 1000, 0, true)).
+				Child(ui.Div().Height(260).Shrink(0))
+		}}
+		w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 1200, Height: 560, Scale: 2})
+		b.Cleanup(w.Close)
+		_ = w.Scroll("root/scroll", 120)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			dy := float32(12)
+			if i&1 == 1 {
+				dy = -12
+			}
+			if err := w.Scroll("root/scroll", dy); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("NewDataEveryFrame/Scale=2", func(b *testing.B) {
+		ts := times(t0, time.Second, 1000)
+		phase := 0.0
+		v := &host{mk: func() ui.Element {
+			s := []*Series{
+				S("a", wave(1000, phase)),
+				S("b", wave(1000, phase+1)),
+				S("c", wave(1000, phase+2)),
+			}
+			return ui.Div().ID("scroll").Column().Width(1160).Height(420).OverflowYScroll().
+				Child(Area("fresh", s...).XTime(ts).Gradient().Height(360)).
+				Child(ui.Div().Height(200).Shrink(0))
+		}}
+		w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 1200, Height: 460, Scale: 2})
+		b.Cleanup(w.Close)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			phase += 0.01
+			w.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		}
+	})
+
+	b.Run("OrdinaryCanvas/Scale=2/Step=2", func(b *testing.B) {
+		paths := make([]*ui.Path, 27)
+		for idx := range paths {
+			p := ui.NewPath()
+			vals := wave(1000, float64(idx)*0.4)
+			for i, val := range vals {
+				x := float32(i) * 350 / 999
+				y := 20 + float32(val)*1.6
+				if i == 0 {
+					p.MoveTo(x, y)
+				} else {
+					p.LineTo(x, y)
+				}
+			}
+			paths[idx] = p
+		}
+		v := &host{mk: func() ui.Element {
+			grid := ui.Div().Column().Gap(8).WidthFull().Shrink(0)
+			for r := range 3 {
+				row := ui.Div().Row().Gap(8).WidthFull().Shrink(0)
+				for c := range 3 {
+					idx := r*3 + c
+					row.Child(ui.Div().Grow(1).MinWidth(0).Child(ui.Canvas(func(p *ui.Painter) {
+						for s := range 3 {
+							p.StrokePath(paths[idx*3+s], ui.Stroke{Width: 2, Cap: ui.CapRound, Join: ui.JoinRound}, ui.RGB(0x2563eb))
+						}
+					}).WidthFull().Height(220)))
+				}
+				grid.Child(row)
+			}
+			return ui.Div().ID("scroll").Column().Width(1160).Height(800).OverflowYScroll().
+				Child(ui.Div().Height(56).Shrink(0)).
+				Child(grid).
+				Child(ui.Div().Height(260).Shrink(0))
+		}}
+		w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 1200, Height: 840, Scale: 2})
+		b.Cleanup(w.Close)
+		_ = w.Scroll("root/scroll", 32)
+		_ = w.Scroll("root/scroll", 2)
+		_ = w.Scroll("root/scroll", -2)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			dy := float32(2)
+			if i&1 == 1 {
+				dy = -2
+			}
+			if err := w.Scroll("root/scroll", dy); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

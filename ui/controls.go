@@ -679,9 +679,6 @@ func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
 	d.role = RoleSlider
 	d.ownAttrs().orientation = sliderOrient(s.vertical)
 	drag := sliderDragFor(b, full, false)
-	if drag.token != 0 && !b.w.rechecking {
-		drag.onEndSingle = s.onChangeEnd
-	}
 	d.onDrag = func(cx *Cx, e DragEvent) {
 		st := cx.w.state(full)
 		var dragState *sliderDragState

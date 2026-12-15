@@ -81,11 +81,6 @@ const (
 	gestureTable
 	gestureSlider
 	gestureRangeSlider
-	gestureDragSource
-	gestureTextSelect
-	gestureScrollbar
-	gestureHost
-	gestureTitleBar
 )
 
 type gestureUnlockKind uint8
@@ -160,12 +155,13 @@ type hostSession struct {
 // discreteInputCtx carries the stack-scoped trigger context while a discrete
 // input event is flushing pending logical state.
 type discreteInputCtx struct {
-	active     bool
-	inFlush    bool
-	hasTrigger bool
-	triggerBtn platform.MouseButton
-	kind       platform.PointerKind
-	slotID     pointerID
+	active       bool
+	inFlush      bool
+	hasTrigger   bool
+	triggerBtn   platform.MouseButton
+	kind         platform.PointerKind
+	slotID       pointerID
+	gestureToken gestureToken
 }
 
 // normalUpState holds the pre-unlocked control snapshot for a normal PointerUp
@@ -244,9 +240,7 @@ type teardownPlan struct {
 }
 
 type trayClosePayload struct {
-	active bool
-	gen    uint64
-	plan   teardownPlan
+	plan teardownPlan
 }
 
 type retireReason uint8
@@ -257,8 +251,6 @@ const (
 	retireModalBlock
 	retireTrayFreeze
 	retireClose
-	retireCommitInvalidation
-	retireCaptureLost
 	retireTitleBarTakeover
 	retireCompletionReplace
 )
@@ -347,9 +339,10 @@ func (l *interactionLedger) recordPointerEdge(e platform.PointerEvent) {
 func (l *interactionLedger) pushDiscreteInputCtx(e platform.PointerEvent) discreteInputCtx {
 	prev := l.inputCtx
 	ctx := discreteInputCtx{
-		active: true,
-		kind:   e.Kind,
-		slotID: primaryPointerID,
+		active:       true,
+		kind:         e.Kind,
+		slotID:       primaryPointerID,
+		gestureToken: l.primary.gesture.token,
 	}
 	if e.Kind == platform.PointerDown || e.Kind == platform.PointerUp || e.Kind == platform.PointerCancel {
 		ctx.hasTrigger = true
@@ -847,6 +840,85 @@ func (l *interactionLedger) normalUpSlider(id string) (*sliderDragState, uint8, 
 	return l.normalUp.slider, l.normalUp.sliderThumb, l.normalUp.token, true
 }
 
+func (w *windowRuntime) clearTitleBarGesture() {
+	if w != nil && w.titleBar != nil {
+		w.titleBar.moveArmed = false
+		w.titleBar.firstPress = time.Time{}
+	}
+}
+
+// isHostForwardCandidate reports without querying the platform whether n is an
+// eligible live composited host candidate for Stage 1 retirement bookkeeping.
+func (w *windowRuntime) isHostForwardCandidate(n *node) bool {
+	if n == nil || n.kind != kindWebView || n.disabled || n.isHidden() || n.wv == nil || n.wv.stopped {
+		return false
+	}
+	if n.wv.spec.Mode != platform.HostLive || webDialogCard(n) != nil {
+		return false
+	}
+	if w.presented != nil && w.presented.blocked(n) {
+		return false
+	}
+	return w.hosts[n.id] != nil
+}
+
+func (w *windowRuntime) retirePrimaryGestureInternal(plan *teardownPlan, freeze, reqDisabled, trackPaint bool) {
+	gs := w.interact.primary.gesture
+	if gs.id == "" {
+		return
+	}
+	if freeze {
+		if frozen, ok := w.freezeDragEndForUnlock(gs.id, gs, w.presented, nil, reqDisabled); ok {
+			plan.dragEnd = frozen
+			plan.hasDragEnd = true
+		}
+	}
+	if w.endSelectingInternal(gs.id) {
+		plan.needDirty = true
+	}
+	if w.unlockGestureMemory(gs.id, nil, gs.unlock, gs.token) {
+		plan.needDirty = true
+	}
+	if trackPaint {
+		if n := w.presentedNode(gs.id); n.pressStyle() {
+			plan.pressPaintID = gs.id
+		}
+	}
+	w.interact.primary.gesture = gestureState{}
+}
+
+func (w *windowRuntime) retireCompositionInternal(plan *teardownPlan) {
+	if w.composing {
+		fn := w.focusedNode()
+		if w.isHostForwardCandidate(fn) {
+			plan.hostCompositionID = fn.id
+			plan.hostCompositionSt = w.hosts[fn.id]
+		} else {
+			plan.needDirty = true
+		}
+		w.clearComposition()
+	}
+	if w.lastTextInput.active {
+		plan.clearTextInput = true
+	}
+}
+
+func (w *windowRuntime) retireHostHoverInternal(plan *teardownPlan) {
+	if w.interact.host.hoverID == "" {
+		return
+	}
+	id, st := w.interact.host.hoverID, w.interact.host.hoverSt
+	w.interact.host.hoverID = ""
+	w.interact.host.hoverSt = nil
+	if st == nil {
+		st = w.hosts[id]
+	}
+	if st != nil && w.hosts[id] == st {
+		plan.hostLeaveID = id
+		plan.hostLeaveSt = st
+	}
+}
+
 // retireAllInternal executes strictly callback-free, outbound-free, and
 // frame-schedule-free Stage 1 retirement for teardown boundaries.
 func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
@@ -856,26 +928,11 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 	switch reason {
 	case retireCompletionReplace:
 		// Clear only pressed capture owned by the replaced completion list.
-		gs := w.interact.primary.gesture
-		if gs.id != "" {
-			if w.endSelectingInternal(gs.id) {
-				plan.needDirty = true
-			}
-			if w.unlockGestureMemory(gs.id, nil, gs.unlock, gs.token) {
-				plan.needDirty = true
-			}
-			if n := w.presentedNode(gs.id); n.pressStyle() {
-				plan.pressPaintID = gs.id
-			}
-			w.interact.primary.gesture = gestureState{}
-		}
+		w.retirePrimaryGestureInternal(&plan, false, false, true)
 		return plan
 
 	case retireTitleBarTakeover:
-		if w.titleBar != nil {
-			w.titleBar.moveArmed = false
-			w.titleBar.firstPress = time.Time{}
-		}
+		w.clearTitleBarGesture()
 		if w.interact.scroll.id != "" {
 			w.interact.scroll = scrollbarDragState{}
 		}
@@ -884,29 +941,14 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		if dragDirty {
 			plan.needDirty = true
 		}
-		gs := w.interact.primary.gesture
-		if gs.id != "" {
-			if w.endSelectingInternal(gs.id) {
-				plan.needDirty = true
-			}
-			if w.unlockGestureMemory(gs.id, nil, gs.unlock, gs.token) {
-				plan.needDirty = true
-			}
-			if n := w.presentedNode(gs.id); n.pressStyle() {
-				plan.pressPaintID = gs.id
-			}
-			w.interact.primary.gesture = gestureState{}
-		}
+		w.retirePrimaryGestureInternal(&plan, false, false, true)
 		w.interact.normalUp = normalUpState{}
 		return plan
 
 	case retireDeactivate:
 		w.interact.areaDrag = areaSelectionDrag{}
 		w.interact.wheelScrolled = false
-		if w.titleBar != nil {
-			w.titleBar.moveArmed = false
-			w.titleBar.firstPress = time.Time{}
-		}
+		w.clearTitleBarGesture()
 		return plan
 	}
 
@@ -923,23 +965,13 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 	w.interact.host.scrollLatch = [2]string{}
 	w.interact.normalUp = normalUpState{}
 
-	if w.titleBar != nil && (reason == retireModalBlock || reason == retireClose || reason == retireHide || reason == retireDeactivate) {
-		w.titleBar.moveArmed = false
-		w.titleBar.firstPress = time.Time{}
+	if reason == retireModalBlock || reason == retireClose || reason == retireHide {
+		w.clearTitleBarGesture()
 	}
 
 	switch reason {
 	case retireModalBlock:
-		if w.composing {
-			fn := w.focusedNode()
-			if fwd := w.compositedHostForwarder(fn); fwd != nil && fn != nil {
-				plan.hostCompositionID = fn.id
-				plan.hostCompositionSt = w.hosts[fn.id]
-			} else {
-				plan.needDirty = true
-			}
-			w.clearComposition()
-		}
+		w.retireCompositionInternal(&plan)
 		w.interact.pointerIn = false
 		leave, dragDirty := w.retireDragInternal(true)
 		plan.dragLeave = leave
@@ -953,106 +985,44 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 			if st == nil {
 				st = w.hosts[id]
 			}
-			if st != nil && w.hosts[id] == st && w.hostIsComposited(platform.HostWebView) {
+			if st != nil && w.hosts[id] == st {
 				plan.hostRelease = hostReleasePlan{id: id, st: st, btn: btn, active: true}
 			}
 		} else {
 			w.interact.clearHostRetained()
 		}
-		if w.interact.host.hoverID != "" {
-			id, st := w.interact.host.hoverID, w.interact.host.hoverSt
-			w.interact.host.hoverID = ""
-			w.interact.host.hoverSt = nil
-			if st == nil {
-				st = w.hosts[id]
-			}
-			if st != nil && w.hosts[id] == st && w.hostIsComposited(platform.HostWebView) {
-				plan.hostLeaveID = id
-				plan.hostLeaveSt = st
-			}
-		}
-		gs := w.interact.primary.gesture
-		if gs.id != "" {
-			frozen, ok := w.freezeDragEndForUnlock(gs.id, gs, w.presented, nil, false)
-			if ok {
-				plan.dragEnd = frozen
-				plan.hasDragEnd = true
-			}
-			if w.endSelectingInternal(gs.id) {
-				plan.needDirty = true
-			}
-			if w.unlockGestureMemory(gs.id, nil, gs.unlock, gs.token) {
-				plan.needDirty = true
-			}
-			if n := w.presentedNode(gs.id); n.pressStyle() {
-				plan.pressPaintID = gs.id
-			}
-			w.interact.primary.gesture = gestureState{}
-		}
+		w.retireHostHoverInternal(&plan)
+		w.retirePrimaryGestureInternal(&plan, true, false, true)
 		plan.hoverLeft = w.retireHoverInternal()
 
 	case retireTrayFreeze:
-		if w.composing {
-			if fn := w.focusedNode(); fn != nil && w.compositedHostForwarder(fn) != nil {
-				plan.hostCompositionID = fn.id
-				plan.hostCompositionSt = w.hosts[fn.id]
-			} else {
-				plan.needDirty = true
-			}
-			w.clearComposition()
-		}
-		if w.lastTextInput.active {
-			plan.clearTextInput = true
-		}
+		w.retireCompositionInternal(&plan)
 		w.interact.pointerIn = false
 		w.interact.clearHostCapture()
 		w.interact.clearHostRetained()
-		if w.interact.host.hoverID != "" {
-			id, st := w.interact.host.hoverID, w.interact.host.hoverSt
-			w.interact.host.hoverID = ""
-			w.interact.host.hoverSt = nil
-			if st == nil {
-				st = w.hosts[id]
-			}
-			if st != nil && w.hosts[id] == st && w.hostIsComposited(platform.HostWebView) {
-				plan.hostLeaveID = id
-				plan.hostLeaveSt = st
-			}
-		}
+		w.retireHostHoverInternal(&plan)
 		leave, dragDirty := w.retireDragInternal(true)
 		plan.dragLeave = leave
 		if dragDirty {
 			plan.needDirty = true
 		}
-		gs := w.interact.primary.gesture
-		if gs.id != "" {
-			frozen, ok := w.freezeDragEndForUnlock(gs.id, gs, w.presented, nil, true)
-			if ok {
-				plan.dragEnd = frozen
-				plan.hasDragEnd = true
-			}
-			if w.endSelectingInternal(gs.id) {
-				plan.needDirty = true
-			}
-			if w.unlockGestureMemory(gs.id, nil, gs.unlock, gs.token) {
-				plan.needDirty = true
-			}
-			if n := w.presentedNode(gs.id); n.pressStyle() {
-				plan.pressPaintID = gs.id
-			}
-			w.interact.primary.gesture = gestureState{}
-		}
+		w.retirePrimaryGestureInternal(&plan, true, true, true)
 		plan.hoverLeft = w.retireHoverInternal()
 
 	case retireHide:
 		inFlushAbort := w.interact.inputCtx.inFlush && w.interact.inputCtx.hasTrigger
 		triggerBtn := w.interact.inputCtx.triggerBtn
-		// Internal DnD settles silently on Hide (preserve existing external DnD behavior).
-		if d := w.interact.dnd; d != nil && !d.external {
-			_, dragDirty := w.retireDragInternal(false)
-			if dragDirty {
-				plan.needDirty = true
-			}
+		w.interact.pointerIn = false
+		w.interact.host.hoverID = ""
+		w.interact.host.hoverSt = nil
+		leave, dragDirty := w.retireDragInternal(false)
+		if leave.dnd != nil && leave.dnd.external {
+			// External DnD delivers its Leave notification in Stage 2 after unlocks settle;
+			// internal DnD settles silently on Hide.
+			plan.dragLeave = leave
+		}
+		if dragDirty {
+			plan.needDirty = true
 		}
 		// Host capture: retain only non-trigger physically held keys during flush-abort.
 		if w.interact.host.captureID != "" {
@@ -1071,38 +1041,19 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		} else if !inFlushAbort {
 			w.interact.clearHostRetained()
 		}
-		if inFlushAbort {
-			w.interact.host.hoverID = ""
-			w.interact.host.hoverSt = nil
-		}
-		gs := w.interact.primary.gesture
-		if gs.id != "" {
-			if w.endSelectingInternal(gs.id) {
-				plan.needDirty = true
-			}
-			if w.unlockGestureMemory(gs.id, nil, gs.unlock, gs.token) {
-				plan.needDirty = true
-			}
-			if n := w.presentedNode(gs.id); n.pressStyle() {
-				plan.pressPaintID = gs.id
-			}
-			w.interact.primary.gesture = gestureState{}
-		}
+		w.retirePrimaryGestureInternal(&plan, false, false, true)
+		plan.hoverLeft = w.retireHoverInternal()
 
 	case retireClose:
 		w.clearComposition()
 		w.interact.pointerIn = false
 		w.interact.clearAllHostSessions()
-		_, dragDirty := w.retireDragInternal(false)
+		leave, dragDirty := w.retireDragInternal(false)
+		plan.dragLeave = leave
 		if dragDirty {
 			plan.needDirty = true
 		}
-		gs := w.interact.primary.gesture
-		if gs.id != "" {
-			w.endSelectingInternal(gs.id)
-			w.unlockGestureMemory(gs.id, nil, gs.unlock, gs.token)
-			w.interact.primary.gesture = gestureState{}
-		}
+		w.retirePrimaryGestureInternal(&plan, false, false, false)
 		w.retireHoverInternal()
 		w.interact.primary.downButtons = 0
 		w.interact.normalUp = normalUpState{}

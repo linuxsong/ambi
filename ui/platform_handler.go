@@ -406,10 +406,7 @@ func (h *platformHandler) FocusChanged(focused bool) {
 	}
 	w.setActive(focused)
 	if !focused {
-		if w.titleBar != nil {
-			w.titleBar.moveArmed = false
-			w.titleBar.firstPress = time.Time{}
-		}
+		w.clearTitleBarGesture()
 		w.closeFocusedCompletion() // like a browser blur
 	}
 	if focused {

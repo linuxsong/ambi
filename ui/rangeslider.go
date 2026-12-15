@@ -171,9 +171,6 @@ func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
 		disabled: []func(*Style){func(s *Style) { s.Opacity(0.5).Cursor(CursorDefault) }},
 	}
 	drag := sliderDragFor(b, full, true)
-	if drag.token != 0 && !b.w.rechecking {
-		drag.onEndRange = s.onChangeEnd
-	}
 	d.onDrag = func(cx *Cx, e DragEvent) {
 		st := cx.w.state(full)
 		at, span, delta := sliderAxis(e, s.vertical, cx.LayoutDirection())

@@ -72,6 +72,7 @@ type postCommitEvent struct {
 	dir         LayoutDirection
 	clearBusy   bool
 	afterEvent  bool
+	drag        DragEvent
 	id          string
 	text        string
 	owner       View
@@ -92,7 +93,6 @@ type postCommitEvent struct {
 	onErr       func(*Cx, error)
 	onWebLoad   func(*Context, WebLoad)
 	numberVal   float64
-	drag        DragEvent
 	scroll      ScrollInfo
 	size        Size
 	imageLoad   ImageLoad

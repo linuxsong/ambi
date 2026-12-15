@@ -106,6 +106,9 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		}
 		return
 	}
+	if e.Kind == platform.PointerMove && (w.hidden || w.frozenTrayPanel() || w.interact.host.retainedID != "") {
+		return
+	}
 	p := Point{e.X, e.Y}
 	w.interact.pointerPos, w.interact.pointerIn = p, e.Kind != platform.PointerLeave
 	w.clearMovedMenuKeyAt(f, p, !w.interact.pointerIn)
@@ -152,7 +155,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			w.hoverMenuBar(f, hit)
 		}
 		w.pointerMoved(f, p, Modifiers(e.Mods))
-		if w.interact.captureID() == "" {
+		if w.interact.captureID() == "" && w.interact.host.retainedID == "" {
 			if fwd := w.compositedHostForwarder(hit); fwd != nil {
 				w.interact.setHostHover(hit.id, w.hosts[hit.id])
 				local := e
@@ -574,18 +577,25 @@ func (w *windowRuntime) updateHover(f *frame, p Point) *node {
 }
 
 func (w *windowRuntime) updateHoverHit(f *frame, hit *node) {
+	if w.hidden || w.frozenTrayPanel() || w.interact.host.retainedID != "" {
+		return
+	}
 	if hh := w.interact.host.hoverID; hh != "" && !w.interact.hasActiveHostCapture() && (hit == nil || hit.id != hh) {
 		w.leaveHostHover(platform.Modifiers(w.interact.pointerMods))
 	}
 	chain := w.interact.hover.scratch[:0]
+	w.interact.hover.scratch = nil
 	for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
 		if n.id != "" {
 			chain = append(chain, n.id)
 		}
 	}
-	w.interact.hover.scratch = chain[:0]
 	w.interact.hover.scratchOwned = true
 	w.setHoverChain(chain)
+	clear(chain)
+	if cap(chain) >= cap(w.interact.hover.scratch) {
+		w.interact.hover.scratch = chain[:0]
+	}
 	tip := ""
 	for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
 		if n.tooltip != "" && n.id != "" {
@@ -1873,7 +1883,7 @@ func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 			ev = platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: pre}
 		}
 		if hostIMEs != nil {
-			*hostIMEs = append(*hostIMEs, pendingHostIME{id: fn.id, ev: ev})
+			*hostIMEs = append(*hostIMEs, pendingHostIME{id: fn.id, st: w.hosts[fn.id], ev: ev})
 		} else {
 			fwd.HostIME(fn.id, ev)
 		}

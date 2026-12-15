@@ -806,9 +806,7 @@ func (p *trayPanel) close() {
 			// Stage 1: pure-memory internal unlock and single frozen payload
 			// capture before the first reentrant platform HidePanel call.
 			payload = trayClosePayload{
-				active: true,
-				gen:    gen,
-				plan:   w.retireAllInternal(retireTrayFreeze),
+				plan: w.retireAllInternal(retireTrayFreeze),
 			}
 		}
 	}
@@ -889,9 +887,7 @@ func (p *trayPanel) destroy() {
 // view and element states.
 func (w *windowRuntime) resetForTrayPanelClose(closeGen uint64) {
 	payload := trayClosePayload{
-		active: true,
-		gen:    closeGen,
-		plan:   w.retireAllInternal(retireTrayFreeze),
+		plan: w.retireAllInternal(retireTrayFreeze),
 	}
 	w.resetForTrayPanelCloseWith(closeGen, payload)
 }
@@ -902,18 +898,26 @@ func (w *windowRuntime) resetForTrayPanelCloseWith(closeGen uint64, payload tray
 	}
 	plan := payload.plan
 	if w.plat != nil && plan.hostCompositionID != "" {
-		if (plan.hostCompositionSt == nil || w.hosts[plan.hostCompositionID] == plan.hostCompositionSt) && w.hostIsComposited(platform.HostWebView) {
+		sentHostIME := false
+		if plan.hostCompositionSt != nil && w.hosts[plan.hostCompositionID] == plan.hostCompositionSt && w.hostIsComposited(platform.HostWebView) {
 			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
 				fwd.HostIME(plan.hostCompositionID, platform.HostIMEEvent{Kind: platform.HostIMEPreedit})
+				sentHostIME = true
 			}
+		}
+		if !sentHostIME && w.trayPanelClosingGen(closeGen) {
+			w.markDirty()
 		}
 	}
 	if !w.trayPanelClosingGen(closeGen) {
 		return
 	}
 	if w.plat != nil && plan.clearTextInput && w.lastTextInput.active {
-		w.plat.SetTextInput(nil)
 		w.lastTextInput = textInputSyncState{}
+		w.plat.SetTextInput(nil)
+		if !w.trayPanelClosingGen(closeGen) {
+			return
+		}
 	}
 	if w.plat != nil && plan.hostLeaveID != "" {
 		if (plan.hostLeaveSt == nil || w.hosts[plan.hostLeaveID] == plan.hostLeaveSt) && w.hostIsComposited(platform.HostWebView) {

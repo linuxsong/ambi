@@ -493,13 +493,25 @@ func (w *windowRuntime) interruptForModalBlock() {
 		}
 	}
 	if w.plat != nil && plan.hostCompositionID != "" {
-		if (plan.hostCompositionSt == nil || w.hosts[plan.hostCompositionID] == plan.hostCompositionSt) && w.hostIsComposited(platform.HostWebView) {
+		sentHostIME := false
+		if plan.hostCompositionSt != nil && w.hosts[plan.hostCompositionID] == plan.hostCompositionSt && w.hostIsComposited(platform.HostWebView) {
 			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
 				fwd.HostIME(plan.hostCompositionID, platform.HostIMEEvent{Kind: platform.HostIMEPreedit})
+				sentHostIME = true
 				if w.closed {
 					return
 				}
 			}
+		}
+		if !sentHostIME && !w.closed {
+			w.markDirty()
+		}
+	}
+	if w.plat != nil && plan.clearTextInput && w.lastTextInput.active {
+		w.lastTextInput = textInputSyncState{}
+		w.plat.SetTextInput(nil)
+		if w.closed {
+			return
 		}
 	}
 	w.scheduleTooltip("")
@@ -769,19 +781,22 @@ func (w *windowRuntime) hideSelf() {
 		}
 	}
 	w.hidden = true
-	w.externalDragLeave()
+	plan := w.retireAllInternal(retireHide)
+	w.applyTeardownPaintAndDirty(&plan)
 	if w.closed {
 		return
 	}
-	plan := w.retireAllInternal(retireHide)
-	if plan.needDirty {
-		w.markDirty()
-	}
-	if plan.pressPaintID != "" {
-		w.markPaintState(plan.pressPaintID)
+	if len(plan.hoverLeft) != 0 {
+		w.pointerLeft(plan.hoverLeft, nil)
+		if w.closed {
+			return
+		}
 	}
 	w.pauseSurfaceRetry()
 	w.cancelAllWebPopups()
+	if w.closed || !w.hidden {
+		return
+	}
 	if w.hasWebCards() {
 		w.markDirty() // built-in WebView dialogs close (ADR-014 section 3.2)
 	}

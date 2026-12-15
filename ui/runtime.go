@@ -653,8 +653,16 @@ func (w *windowRuntime) produceFrame(submit bool) {
 		return
 	}
 	w.producingFrame = true
+	normalReturn := false
 	defer func() {
 		w.producingFrame = false
+		if !normalReturn {
+			w.pendingTrayClose = false
+			w.pendingTrayCloseGen = 0
+			w.pendingTrayClosePayload = trayClosePayload{}
+			w.reentrantFrameAsked = false
+			return
+		}
 		for range 8 {
 			if !w.pendingTrayClose {
 				break
@@ -681,6 +689,11 @@ func (w *windowRuntime) produceFrame(submit bool) {
 			}
 		}
 	}()
+	w.produceFrameCore(submit)
+	normalReturn = true
+}
+
+func (w *windowRuntime) produceFrameCore(submit bool) {
 	w.flushGeometryChange()
 	var signal time.Time
 	if frameMetricsEnabled && submit {
@@ -1493,7 +1506,7 @@ func (w *windowRuntime) commit(f *frame) {
 			if w.plat == nil {
 				break
 			}
-			if ime.st != nil && (w.hosts == nil || w.hosts[ime.id] != ime.st) {
+			if ime.st == nil || w.hosts == nil || w.hosts[ime.id] != ime.st || !w.hostIsComposited(platform.HostWebView) {
 				continue
 			}
 			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
@@ -1854,8 +1867,8 @@ func (w *windowRuntime) setActive(active bool) {
 	}
 	w.tipSuspended = !active
 	if !active {
-		w.scheduleTooltip("")
 		w.retireAllInternal(retireDeactivate)
+		w.scheduleTooltip("")
 	}
 	if w.winActive.value == active {
 		return
@@ -2005,6 +2018,9 @@ func (w *windowRuntime) closeRuntime() {
 	closePlan := w.retireAllInternal(retireClose)
 	if closePlan.dragLeave.dnd != nil && closePlan.dragLeave.targetID != "" {
 		w.dispatchDragLeave(closePlan.dragLeave.dnd, closePlan.dragLeave.targetID)
+		if w.closed {
+			return
+		}
 	}
 	if len(w.lastHosts) > 0 {
 		w.syncHosts(nil)

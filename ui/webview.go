@@ -260,15 +260,21 @@ func (h *WebViewHandle) Close() {
 	if st == nil {
 		return
 	}
-	h.w.cancelWebPopups(st)
-	delete(h.w.hosts, h.id)
-	if h.w.presented != nil {
-		h.w.presented.hostSpecs = h.w.liveHostSpecs(h.w.presented.hostSpecs)
-	}
 	h.w.clearHostInteraction(h.id)
 	if h.w.plat != nil && h.w.lastTextInput.active && h.w.lastTextInput.id == h.id {
 		h.w.lastTextInput = textInputSyncState{}
 		h.w.plat.SetTextInput(nil)
+		if h.w.closed || h.w.hosts[h.id] != st {
+			return
+		}
+	}
+	h.w.cancelWebPopups(st)
+	if h.w.closed || h.w.hosts[h.id] != st {
+		return
+	}
+	delete(h.w.hosts, h.id)
+	if h.w.presented != nil {
+		h.w.presented.hostSpecs = h.w.liveHostSpecs(h.w.presented.hostSpecs)
 	}
 	h.w.hostOrder = slices.DeleteFunc(h.w.hostOrder, func(s string) bool { return s == h.id })
 	if h.w.closedHosts == nil {

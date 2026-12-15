@@ -217,12 +217,12 @@ func (v *darwinDashView) Render(cx *ui.Cx) ui.Element {
 			} else {
 				ch = chart.Area(fmt.Sprintf("c%d", idx), s...).XTime(ts)
 			}
-			row.Child(ui.Div().Grow(1).MinWidth(0).Child(ch.Height(220)))
+			row.Child(ui.Div().Grow(1).MinWidth(0).Child(ch.Height(150)))
 		}
 		grid.Child(row)
 	}
 
-	sc := ui.Div().ID("scroll").Column().Width(1160).Height(800).OverflowYScroll().
+	sc := ui.Div().ID("scroll").Column().Width(920).Height(560).OverflowYScroll().
 		OnScroll(func(_ *ui.Cx, info ui.ScrollInfo) {
 			v.scrollMu.Lock()
 			v.scrollY = info.Y
@@ -240,8 +240,8 @@ func (v *darwinDashView) Render(cx *ui.Cx) ui.Element {
 		}).
 		Child(ui.Div().Height(56).Shrink(0)).
 		Child(grid).
-		Child(ui.Div().Height(500).Shrink(0))
-	outer := ui.Div().Width(1160).Height(800)
+		Child(ui.Div().Height(400).Shrink(0))
+	outer := ui.Div().Width(920).Height(560)
 	if v.rounded.Get(cx) {
 		outer.Radius(20).OverflowHidden()
 	}
@@ -263,7 +263,7 @@ func runDarwinChartScrollChild() error {
 	runErrCh := make(chan error, 1)
 
 	err := ui.Run(ui.AppOptions{}, func(app *ui.App) {
-		win = app.OpenWindow(ui.WindowOptions{Title: title, Width: 1200, Height: 840}, dash)
+		win = app.OpenWindow(ui.WindowOptions{Title: title, Width: 960, Height: 600}, dash)
 		go func() {
 			defer func() {
 				app.Post(app.Quit)
@@ -305,11 +305,15 @@ func runDarwinChartScrollChild() error {
 
 			var nsWin, nsView objc.ID
 			var backingScale float64
+			var contentBounds nsRect
 			scaleCh := make(chan struct{})
 			app.Post(func() {
 				nsWin, backingScale = findNSWindowByTitle(title)
 				if nsWin != 0 {
 					nsView = nsWin.Send(objc.RegisterName("contentView"))
+					if nsView != 0 {
+						contentBounds = objc.Send[nsRect](nsView, objc.RegisterName("bounds"))
+					}
 				}
 				close(scaleCh)
 			})
@@ -323,7 +327,11 @@ func runDarwinChartScrollChild() error {
 				runErrCh <- fmt.Errorf("failed to find NSWindow %q", title)
 				return
 			}
-			fmt.Printf("darwin-gui: NSWindow backingScaleFactor=%.2f\n", backingScale)
+			fmt.Printf("darwin-gui: NSWindow backingScaleFactor=%.2f content=%.0fx%.0f\n", backingScale, contentBounds.W, contentBounds.H)
+			if contentBounds.H < 560 {
+				runErrCh <- fmt.Errorf("NSWindow content height %.0f too small to expose all 9 charts cleanly (need >= 560)", contentBounds.H)
+				return
+			}
 			if backingScale < 1 || math.Trunc(backingScale) != backingScale {
 				runErrCh <- fmt.Errorf("expected integer NSWindow backingScaleFactor >= 1, got %.2f", backingScale)
 				return
@@ -378,7 +386,7 @@ func runDarwinChartScrollChild() error {
 				},
 				{
 					name:              "partial_expose_clip",
-					preStep:           100,
+					preStep:           70,
 					steps:             []int32{6, 6, 6, -6, 6, -6, 4, 4},
 					expectHits:        true,
 					expectPartialClip: true,
@@ -386,7 +394,7 @@ func runDarwinChartScrollChild() error {
 				},
 				{
 					name:           "rounded_clip_fallback",
-					preStep:        -135,
+					preStep:        -105,
 					steps:          []int32{2, 2, 2, 2, 2, 2, 2, 2, 2, 2},
 					rounded:        true,
 					expectHits:     false,
@@ -572,8 +580,8 @@ func runDarwinChartScrollChild() error {
 					}
 				}
 				if sp.expectPartialClip {
-					if yStart <= 80 || minY <= 80 || maxY >= 260 {
-						runErrCh <- fmt.Errorf("%s did not hold ScrollInfo.Y inside Row 0 partial clip band (80, 260): start=%.2f range=[%.2f..%.2f]",
+					if yStart <= 70 || minY <= 70 || maxY >= 190 {
+						runErrCh <- fmt.Errorf("%s did not hold ScrollInfo.Y inside Row 0 partial clip band (70, 190): start=%.2f range=[%.2f..%.2f]",
 							sp.name, yStart, minY, maxY)
 						return
 					}

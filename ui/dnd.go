@@ -88,8 +88,9 @@ type dndState struct {
 // armDrag remembers a press on (or inside) a Draggable element.
 func (w *windowRuntime) armDrag(hit, pressed *node, p Point) {
 	f := w.presented
+	seq := w.interact.primary.pressSeq
 	w.cancelDrag()
-	if !w.aliveInFrame(f) || (pressed != nil && (pressed.kind == kindTextField || pressed.onDrag != nil || pressed.selectable)) {
+	if w.interact.dnd != nil || !w.aliveInFrameLeftPress(f, seq) || (pressed != nil && (pressed.kind == kindTextField || pressed.onDrag != nil || pressed.selectable)) {
 		return
 	}
 	src := target(f, hit, dragSourceTarget)
@@ -264,17 +265,17 @@ func (w *windowRuntime) dragRelease(p Point) bool {
 	if w.interact.dnd != d || w.closed || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() || w.presented == nil {
 		return true
 	}
+	dropFrame := w.presented
 	var target *node
-	if d.over != "" {
-		target = w.presented.byID.get(d.over)
+	if d.over != "" && dropFrame != nil {
+		target = dropFrame.byID.get(d.over)
 	}
 	w.cancelDragInstance(d)
-	f := w.presented
-	if target != nil && !w.closed && !w.hidden && !w.frozenTrayPanel() && !w.isModalBlocked() && f != nil {
-		if cur := f.byID.get(target.id); cur != nil && !cur.disabled && !f.blocked(cur) && cur.onDrop != nil {
-			e := f.dropEventFor(d, cur, p, false)
-			cur.onDrop(w.nodeContext(cur), e)
-			w.afterHandler(cur.owner, causeEvent, cur.id)
+	if target != nil && w.interact.dnd == nil && w.aliveInFrame(dropFrame) {
+		if !target.disabled && !dropFrame.blocked(target) && target.onDrop != nil {
+			e := dropFrame.dropEventFor(d, target, p, false)
+			target.onDrop(w.nodeContext(target), e)
+			w.afterHandler(target.owner, causeEvent, target.id)
 		}
 	}
 	return true

@@ -135,6 +135,7 @@ type pointerSlot struct {
 	id          pointerID
 	kind        pointerDeviceKind
 	downButtons buttonMask
+	pressSeq    uint64
 	gesture     gestureState
 }
 
@@ -244,6 +245,8 @@ type hostReleasePlan struct {
 	id      string
 	st      *hostState
 	buttons buttonMask
+	x       float32
+	y       float32
 }
 
 type frozenPointerLeave struct {
@@ -293,6 +296,7 @@ const (
 // text-click, scroll-drag, hover, and composited host session state.
 type interactionLedger struct {
 	nextToken     gestureToken
+	nextPressSeq  uint64
 	primary       pointerSlot
 	pointerPos    Point
 	pointerIn     bool
@@ -371,9 +375,30 @@ func (l *interactionLedger) recordPointerEdge(e platform.PointerEvent) {
 	switch e.Kind {
 	case platform.PointerDown:
 		slot.downButtons.set(e.Button)
+		if e.Button == platform.ButtonLeft {
+			l.nextPressSeq++
+			slot.pressSeq = l.nextPressSeq
+		}
 	case platform.PointerUp, platform.PointerCancel:
 		slot.downButtons.clear(e.Button)
+		if e.Button == platform.ButtonLeft {
+			slot.pressSeq = 0
+		}
 	}
+}
+
+func (l *interactionLedger) pressMatches(btn platform.MouseButton, seq uint64) bool {
+	if !l.primary.downButtons.has(btn) {
+		return false
+	}
+	if btn == platform.ButtonLeft {
+		return seq != 0 && l.primary.pressSeq == seq
+	}
+	return true
+}
+
+func (l *interactionLedger) leftPressMatches(seq uint64) bool {
+	return l.pressMatches(platform.ButtonLeft, seq)
 }
 
 func (l *interactionLedger) pushDiscreteInputCtx(e platform.PointerEvent) discreteInputCtx {
@@ -432,6 +457,14 @@ func (l *interactionLedger) clearDragStarted(tok gestureToken) {
 
 func (w *windowRuntime) aliveInFrame(f *frame) bool {
 	return w != nil && !w.closed && !w.hidden && !w.frozenTrayPanel() && !w.isModalBlocked() && w.presented == f
+}
+
+func (w *windowRuntime) aliveInFramePress(f *frame, btn platform.MouseButton, seq uint64) bool {
+	return w.aliveInFrame(f) && w.interact.pressMatches(btn, seq)
+}
+
+func (w *windowRuntime) aliveInFrameLeftPress(f *frame, seq uint64) bool {
+	return w.aliveInFrame(f) && w.interact.leftPressMatches(seq)
 }
 
 func (l *interactionLedger) bindSplitUnlock(tok gestureToken, st *splitState) {
@@ -810,11 +843,23 @@ func (w *windowRuntime) freezeHoverLeaves(chain []string) []frozenPointerLeave {
 }
 
 func (w *windowRuntime) dispatchFrozenHoverLeaves(leaves []frozenPointerLeave, trayCloseGen uint64) {
+	deferLeave := trayCloseGen == 0 && w.commitPhaseKind() == phaseInternal
 	for _, lv := range leaves {
 		if w.closed || (trayCloseGen != 0 && !w.trayPanelClosingGen(trayCloseGen)) {
 			return
 		}
 		if lv.onLeave == nil {
+			continue
+		}
+		if deferLeave {
+			w.postCommit = append(w.postCommit, postCommitEvent{
+				kind:     postCommitPointerLeave,
+				id:       lv.id,
+				owner:    lv.owner,
+				dir:      lv.dir,
+				th:       lv.th,
+				onSimple: lv.onLeave,
+			})
 			continue
 		}
 		lv.onLeave(w.targetContextDir(lv.owner, lv.dir, lv.th))
@@ -1036,6 +1081,7 @@ func (l *interactionLedger) normalUpDragStarted(tok gestureToken) bool {
 func (w *windowRuntime) clearTitleBarGesture() {
 	if w != nil && w.titleBar != nil {
 		w.titleBar.moveArmed = false
+		w.titleBar.movePressSeq = 0
 		w.titleBar.firstPress = time.Time{}
 	}
 }
@@ -1182,14 +1228,23 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 				st = w.hosts[id]
 			}
 			if st != nil && w.hosts[id] == st {
-				plan.hostRelease = hostReleasePlan{id: id, st: st, buttons: btns}
+				var x, y float32
+				if w.presented != nil {
+					if n := w.presented.byID.get(id); n != nil && n.wv != nil {
+						x, y = hostLocalPoint(n, w.interact.pointerPos)
+					}
+				}
+				plan.hostRelease = hostReleasePlan{id: id, st: st, buttons: btns, x: x, y: y}
 			}
 		} else {
 			w.interact.clearHostRetained()
 		}
 		w.retireHostHoverInternal(&plan)
 		w.retirePrimaryGestureInternal(&plan, true, false, true)
-		plan.hoverLeft = w.retireHoverInternal()
+		hoverLeft := w.retireHoverInternal()
+		plan.hoverLeft = hoverLeft
+		plan.frozenHoverLeaves = w.freezeHoverLeaves(hoverLeft)
+		w.interact.primary.pressSeq = 0
 
 	case retireTrayFreeze:
 		w.retireCompositionInternal(&plan)
@@ -1206,6 +1261,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		hoverLeft := w.retireHoverInternal()
 		plan.hoverLeft = hoverLeft
 		plan.frozenHoverLeaves = w.freezeHoverLeaves(hoverLeft)
+		w.interact.primary.pressSeq = 0
 
 	case retireHide:
 		inFlush := w.interact.inputCtx.inFlush
@@ -1246,6 +1302,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		}
 		w.retirePrimaryGestureInternal(&plan, false, false, true)
 		plan.hoverLeft = w.retireHoverInternal()
+		w.interact.primary.pressSeq = 0
 
 	case retireClose:
 		w.clearComposition()
@@ -1260,6 +1317,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		w.retirePrimaryGestureInternal(&plan, false, false, false)
 		w.retireHoverInternal()
 		w.interact.primary.downButtons = 0
+		w.interact.primary.pressSeq = 0
 		w.interact.normalUp = normalUpState{}
 	}
 	return plan

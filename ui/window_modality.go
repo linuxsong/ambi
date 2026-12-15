@@ -491,19 +491,14 @@ func (w *windowRuntime) finishModalBlock(plan teardownPlan, wasHidden bool) {
 			if !hr.buttons.has(btn) {
 				continue
 			}
-			if w.closed || hr.st == nil || w.hosts[hr.id] != hr.st || !w.hostIsComposited(platform.HostWebView) {
+			if w.closed || hr.st == nil || w.closedHosts[hr.id] || w.hosts[hr.id] != hr.st || !w.hostIsComposited(platform.HostWebView) {
 				break
 			}
 			fwd, ok := w.plat.(platform.HostInputForwarder)
 			if !ok {
 				break
 			}
-			ev := platform.PointerEvent{Kind: platform.PointerUp, Button: btn}
-			if w.presented != nil {
-				if n := w.presented.byID.get(hr.id); n != nil && n.wv != nil {
-					ev.X, ev.Y = hostLocalPoint(n, w.interact.pointerPos)
-				}
-			}
+			ev := platform.PointerEvent{Kind: platform.PointerUp, Button: btn, X: hr.x, Y: hr.y}
 			fwd.HostPointer(hr.id, ev)
 			if w.closed {
 				return
@@ -511,7 +506,7 @@ func (w *windowRuntime) finishModalBlock(plan teardownPlan, wasHidden bool) {
 		}
 	}
 	if w.plat != nil && plan.hostLeaveID != "" {
-		if (plan.hostLeaveSt == nil || w.hosts[plan.hostLeaveID] == plan.hostLeaveSt) && w.hostIsComposited(platform.HostWebView) {
+		if !w.closedHosts[plan.hostLeaveID] && (plan.hostLeaveSt == nil || w.hosts[plan.hostLeaveID] == plan.hostLeaveSt) && w.hostIsComposited(platform.HostWebView) {
 			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
 				fwd.HostPointer(plan.hostLeaveID, platform.PointerEvent{Kind: platform.PointerLeave})
 				if w.closed {
@@ -576,8 +571,8 @@ func (w *windowRuntime) finishModalBlock(plan teardownPlan, wasHidden bool) {
 			return
 		}
 	}
-	if len(plan.hoverLeft) != 0 {
-		w.pointerLeft(plan.hoverLeft, nil)
+	if len(plan.frozenHoverLeaves) != 0 {
+		w.dispatchFrozenHoverLeaves(plan.frozenHoverLeaves, 0)
 		if w.closed {
 			return
 		}

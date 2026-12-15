@@ -217,22 +217,24 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	case platform.PointerDown:
 		w.cancelTextClick()
 		primary := e.Button == platform.ButtonLeft
+		var pressSeq uint64
 		if primary {
+			pressSeq = w.interact.primary.pressSeq
 			w.interact.primary.gesture.suppressPress = false
 			w.interact.primary.gesture.linkPressID = ""
 		}
 		hit, region, regionNode := f.windowHit(p)
 		w.updateHoverHit(f, hit)
-		if !w.aliveInFrame(f) {
+		if !w.aliveInFramePress(f, e.Button, pressSeq) {
 			return
 		}
 		w.hideTooltip()
-		if !w.aliveInFrame(f) {
+		if !w.aliveInFramePress(f, e.Button, pressSeq) {
 			return
 		}
 		suppress := w.dismissLayers(hit, p, primary)
 		// OnDismiss can open a modal and cancel the press on this stack.
-		if w.closed || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() || w.presented != f && w.presented.blocked(hit) {
+		if w.closed || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() || w.presented != f && w.presented.blocked(hit) || !w.interact.pressMatches(e.Button, pressSeq) {
 			return
 		}
 		if primary {
@@ -241,6 +243,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		if w.titleBar != nil {
 			if e.Button == platform.ButtonLeft {
 				w.titleBar.moveArmed = false
+				w.titleBar.movePressSeq = 0
 			}
 			if region != windowDrag || w.interact.primary.gesture.suppressPress || e.Button != platform.ButtonLeft {
 				w.titleBar.firstPress = time.Time{}
@@ -249,7 +252,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		if region == windowControl {
 			if e.Button == platform.ButtonLeft {
 				w.cancelDrag()
-				if !w.aliveInFrame(f) || regionNode == nil || f.byID.get(regionNode.id) != regionNode {
+				if !w.aliveInFramePress(f, e.Button, pressSeq) || regionNode == nil || f.byID.get(regionNode.id) != regionNode {
 					return
 				}
 				w.capturePress(regionNode)
@@ -340,7 +343,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		}
 		if fn != nil {
 			w.leavePreedit(fn.id)
-			if !w.aliveInFrame(f) {
+			if !w.aliveInFramePress(f, e.Button, pressSeq) {
 				return
 			}
 			// The title's activation moves focus after saving where it was.
@@ -349,7 +352,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			}
 		} else if c := labelTarget(f, hit); c != nil {
 			w.leavePreedit(c.id)
-			if !w.aliveInFrame(f) {
+			if !w.aliveInFramePress(f, e.Button, pressSeq) {
 				return
 			}
 			w.setFocus(c.id, false)
@@ -359,7 +362,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			if fo := f.byID.get(w.focus); fo == nil || !f.contains(card, fo) {
 				if t := webDialogFocus(f, card); t != nil {
 					w.leavePreedit(t.id)
-					if !w.aliveInFrame(f) {
+					if !w.aliveInFramePress(f, e.Button, pressSeq) {
 						return
 					}
 					w.setFocus(t.id, false)
@@ -368,7 +371,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		} else if fo := f.byID.get(w.focus); fo != nil && !f.contains(fo, hit) && !f.inToast(hit) {
 			// Toasts do not take focus, and clicking them keeps it.
 			w.leavePreedit("")
-			if !w.aliveInFrame(f) {
+			if !w.aliveInFramePress(f, e.Button, pressSeq) {
 				return
 			}
 			w.setFocus("", false)
@@ -376,7 +379,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		if w.focus != wasFocused {
 			w.refAsk.userMovedFocus()
 		}
-		if !w.aliveInFrame(f) {
+		if !w.aliveInFramePress(f, e.Button, pressSeq) {
 			return
 		}
 		t := target(f, hit, pointerPressTarget)
@@ -388,7 +391,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			}
 		}
 		w.armDrag(hit, t, p)
-		if !w.aliveInFrame(f) {
+		if !w.aliveInFramePress(f, e.Button, pressSeq) {
 			return
 		}
 		if t == nil {
@@ -419,7 +422,6 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			w.interact.selectUnit = selectUnit{}
 			w.textPointer(t, p, e.Mods&platform.ModShift != 0)
 			if !w.canContinueGesture(tok) || w.presented != f {
-				w.interact.selectUnit = selectUnit{}
 				return
 			}
 			if e.Clicks >= 2 {
@@ -437,7 +439,6 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			}
 			w.fieldPointer(t, p, e.Mods&platform.ModShift != 0)
 			if !w.canContinueGesture(tok) || w.presented != f {
-				w.interact.selectUnit = selectUnit{}
 				return
 			}
 			w.interact.selectUnit = selectUnit{}
@@ -479,6 +480,7 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, de
 	}
 	if e.Button == platform.ButtonLeft && w.titleBar != nil && w.titleBar.moveArmed {
 		w.titleBar.moveArmed = false
+		w.titleBar.movePressSeq = 0
 		return
 	}
 	if e.Button == platform.ButtonMiddle {

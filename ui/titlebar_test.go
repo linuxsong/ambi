@@ -649,6 +649,144 @@ func TestTitleBarGestures(t *testing.T) {
 		}
 	})
 
+	t.Run("PointerCancelAndRePressGenerationPreventsBeginMoveAndDoubleClick", func(t *testing.T) {
+		type titleBarPCWindow struct {
+			*pcTestWindow
+			*headlessTitleBar
+		}
+		// 1. hideTooltip RequestFrame -> PointerCancel(Left), and Cancel -> new Down generation change.
+		for _, rePress := range []bool{false, true} {
+			armCancel := false
+			var pcWin *Window
+			tb := &headlessTitleBar{area: platform.TitleBarArea{Height: 40}}
+			plat := &pcTestPlatform{
+				onRequestFrame: func() {
+					if armCancel {
+						armCancel = false
+						pcWin.rt.pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+						if rePress {
+							pcWin.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 250, Y: 10, Clicks: 1})
+						}
+					}
+				},
+			}
+			app := newApp(plat, pcTestFonts(t))
+			now := time.Unix(9500, 0)
+			app.clock = &now
+			app.SetQuitOnLastWindowClosed(false)
+			defer app.shutdown()
+			pcWin = app.OpenWindow(WindowOptions{Width: 300, Height: 200, TitleBar: TitleBarOverlay}, newView(func(*Cx) Element {
+				return Div().ID("root").Column().Size(300).Child(
+					Div().ID("header").Row().Height(40).MovesWindow().Child(
+						Div().ID("pad").Width(262).Height(40),
+						Div().ID("sub").Width(38).Height(40).Tooltip("Header"),
+					),
+				)
+			}))
+			pcWin.rt.plat = &titleBarPCWindow{pcTestWindow: pcWin.rt.plat.(*pcTestWindow), headlessTitleBar: tb}
+			pcWin.rt.setTitleBar(tb)
+			pcWin.rt.produceFrame(true)
+
+			pcWin.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 260, Y: 10, Clicks: 1})
+			pcWin.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 263, Y: 10})
+			now = now.Add(tooltipDelay)
+			app.runTimers()
+			for range 4 {
+				pcWin.rt.produceFrame(true)
+				if !pcWin.rt.needsFrame {
+					break
+				}
+				now = now.Add(time.Second)
+			}
+			if pcWin.rt.tooltip == "" || pcWin.rt.needsFrame || !pcWin.rt.titleBar.moveArmed {
+				t.Fatalf("tooltip setup failed (rePress=%v): tooltip=%q needsFrame=%v armed=%v",
+					rePress, pcWin.rt.tooltip, pcWin.rt.needsFrame, pcWin.rt.titleBar.moveArmed)
+			}
+			armCancel = true
+			pcWin.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 280, Y: 10})
+			if tb.moves != 0 || pcWin.rt.hidden {
+				t.Fatalf("TitleBar BeginMove fired after hideTooltip PointerCancel(rePress=%v): moves=%d hidden=%v",
+					rePress, tb.moves, pcWin.rt.hidden)
+			}
+		}
+
+		// 2. updateHover OnPointerLeave -> PointerCancel(Left) prevents BeginMove.
+		var hHover *Headless
+		armHoverCancel := false
+		leaves := 0
+		hHover = NewHeadless(newView(func(*Cx) Element {
+			return Div().ID("root").Column().Size(300).Child(
+				Div().ID("headerWrap").Width(270).Height(40).
+					OnPointerLeave(func(*Cx) {
+						leaves++
+						if armHoverCancel {
+							armHoverCancel = false
+							hHover.w.pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+						}
+					}).
+					Child(Div().ID("header").Height(40).MovesWindow()),
+			)
+		}), HeadlessOptions{Width: 300, Height: 200, TitleBar: TitleBarOverlay, TitleBarArea: TitleBarArea{Height: 40}})
+		defer hHover.Close()
+		hHover.HoverAt(260, 10)
+		hHover.PressAt(260, 10)
+		hHover.do(func() { armHoverCancel = true })
+		hHover.MoveAt(280, 10)
+		hHover.do(func() {
+			if leaves != 1 || hHover.w.headlessTitleBar().moves != 0 || hHover.w.titleBar.moveArmed || hHover.w.hidden {
+				t.Fatalf("BeginMove fired after OnPointerLeave PointerCancel: leaves=%d moves=%d armed=%v hidden=%v",
+					leaves, hHover.w.headlessTitleBar().moves, hHover.w.titleBar.moveArmed, hHover.w.hidden)
+			}
+		})
+
+		// 3. cancelTitleBarPress DnD Leave -> PointerCancel(Left) prevents BeginMove and DoubleClick.
+		for _, doubleClick := range []bool{false, true} {
+			var hDnD *Headless
+			armDndCancel := false
+			hDnD = NewHeadless(newView(func(*Cx) Element {
+				return Div().ID("root").Column().Size(300).Child(
+					Div().ID("header").Height(40).MovesWindow(),
+					Div().ID("dst").Width(120).Height(60).
+						OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+							if e.Leave && armDndCancel {
+								armDndCancel = false
+								hDnD.w.pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+								return DropNone
+							}
+							return DropCopy
+						}).
+						OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }),
+				)
+			}), HeadlessOptions{Width: 300, Height: 200, TitleBar: TitleBarOverlay, TitleBarArea: TitleBarArea{Height: 40}})
+			defer hDnD.Close()
+			dp := mustBounds(t, hDnD, "root/dst").Center()
+			if doubleClick {
+				hDnD.PressAt(260, 10)
+				hDnD.ReleaseAt(260, 10)
+				hDnD.DragExternalAt(dp.X, dp.Y, DataFormatText, DropCopy)
+				hDnD.do(func() {
+					armDndCancel = true
+					hDnD.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 260, Y: 10, Clicks: 2, Time: hDnD.w.now().Add(10 * time.Millisecond)})
+					if hDnD.w.headlessTitleBar().moves != 0 || len(hDnD.w.headlessTitleBar().gestures) != 0 {
+						t.Fatalf("TitleBarDoubleClick fired after cancelTitleBarPress PointerCancel: moves=%d gestures=%+v",
+							hDnD.w.headlessTitleBar().moves, hDnD.w.headlessTitleBar().gestures)
+					}
+				})
+			} else {
+				hDnD.PressAt(260, 10)
+				hDnD.DragExternalAt(dp.X, dp.Y, DataFormatText, DropCopy)
+				hDnD.do(func() { armDndCancel = true })
+				hDnD.MoveAt(280, 10)
+				hDnD.do(func() {
+					if hDnD.w.headlessTitleBar().moves != 0 || len(hDnD.w.headlessTitleBar().gestures) != 0 || hDnD.w.hidden {
+						t.Fatalf("BeginMove fired after cancelTitleBarPress PointerCancel: moves=%d gestures=%+v",
+							hDnD.w.headlessTitleBar().moves, hDnD.w.headlessTitleBar().gestures)
+					}
+				})
+			}
+		}
+	})
+
 	sendTitleBarPress := func(button platform.MouseButton, clicks int, x, y float32) {
 		h.do(func() {
 			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x, Y: y, Button: button, Clicks: clicks})

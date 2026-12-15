@@ -2721,6 +2721,116 @@ func TestInteractionStage1PointerCancelAndDnDTakeoverOrder(t *testing.T) {
 			}
 		})
 
+		t.Run("ArmDragAndWindowControlCancelDragPointerCancelPreventsRearmCaptureAndDrag", func(t *testing.T) {
+			for _, tc := range []struct {
+				name         string
+				clickControl bool
+				rePress      bool
+			}{
+				{name: "ArmDragCancel", clickControl: false, rePress: false},
+				{name: "ArmDragCancelRePress", clickControl: false, rePress: true},
+				{name: "WindowControlCancel", clickControl: true, rePress: false},
+				{name: "WindowControlCancelRePress", clickControl: true, rePress: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var h *Headless
+					src2Drags, dstLeaves := 0, 0
+					armCancel := false
+					var otherPt Point
+					h = NewHeadless(newView(func(*Cx) Element {
+						return Div().ID("root").Column().Size(280).Child(
+							Div().ID("bar").Row().Height(40).Child(WindowControlsRight()),
+							Div().ID("row").Row().Height(80).Child(
+								Div().ID("src1").Width(80).Height(60).Draggable("d1"),
+								Div().ID("dst").Width(80).Height(60).
+									OnDragOver(func(_ *Cx, e DropEvent) {
+										if e.Leave {
+											dstLeaves++
+											if armCancel {
+												armCancel = false
+												h.w.pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+												if tc.rePress {
+													h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: otherPt.X, Y: otherPt.Y, Clicks: 1})
+												}
+											}
+										}
+									}).
+									OnDrop(func(*Cx, DropEvent) {}),
+								Div().ID("src2").Width(80).Height(60).Draggable("d2").
+									ActiveStyle(func(s *Style) { s.Background(RGB(0x123456)) }).
+									OnDrag(func(*Cx, DragEvent) { src2Drags++ }),
+								Div().ID("other").Width(20).Height(20).Draggable("d3").OnClick(func(*Cx) {}),
+							),
+						)
+					}), HeadlessOptions{Width: 280, Height: 160, TitleBar: TitleBarOverlay, PlaceWindowControls: true, TitleBarArea: TitleBarArea{Height: 40}})
+					defer h.Close()
+					if tc.clickControl {
+						h.do(func() {
+							h.w.setTitleBar(&headlessTitleBar{
+								area:         platform.TitleBarArea{Height: 40},
+								controlStyle: platform.WindowControlStyleGNOME,
+								right:        []platform.WindowControl{platform.WindowControlMinimize},
+							})
+							h.w.invalidate(h.w.root)
+						})
+						h.nextFrame()
+					}
+
+					src1 := mustBounds(t, h, "root/row/src1").Center()
+					dst := mustBounds(t, h, "root/row/dst").Center()
+					otherPt = mustBounds(t, h, "root/row/other").Center()
+					h.PressAt(src1.X, src1.Y)
+					h.MoveAt(dst.X, dst.Y)
+
+					h.do(func() {
+						var targetPt Point
+						if tc.clickControl {
+							var ctrl *node
+							var walk func(*node)
+							walk = func(cur *node) {
+								if cur == nil || ctrl != nil {
+									return
+								}
+								if cur.windowControl != 0 {
+									ctrl = cur
+									return
+								}
+								for _, c := range cur.children {
+									walk(c)
+								}
+							}
+							walk(h.w.presentedNode("root/bar"))
+							if ctrl == nil {
+								t.Fatal("missing window control button")
+							}
+							targetPt = h.w.presented.windowBounds(ctrl).Center()
+						} else {
+							targetPt = h.w.presentedNode("root/row/src2").bounds.Center()
+						}
+						armCancel = true
+						h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: targetPt.X, Y: targetPt.Y, Clicks: 1})
+						if !tc.rePress && (h.w.interact.dnd != nil || h.w.interact.captureID() != "") {
+							t.Fatalf("%s retained stale dnd=%+v or cap=%q", tc.name, h.w.interact.dnd, h.w.interact.captureID())
+						}
+						if tc.rePress && (h.w.interact.dnd == nil || h.w.interact.dnd.src != "root/row/other" || h.w.interact.captureID() != "root/row/other") {
+							t.Fatalf("%s clobbered replacement press before move: dnd=%+v cap=%q", tc.name, h.w.interact.dnd, h.w.interact.captureID())
+						}
+						h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: targetPt.X + 20, Y: targetPt.Y})
+						if h.w.hidden || dstLeaves != 1 || src2Drags != 0 {
+							t.Fatalf("%s leaked drag after cancelDrag PointerCancel: hidden=%v leaves=%d src2Drags=%d dnd=%+v cap=%q",
+								tc.name, h.w.hidden, dstLeaves, src2Drags, h.w.interact.dnd, h.w.interact.captureID())
+						}
+						if !tc.rePress && (h.w.interact.dnd != nil || h.w.interact.captureID() != "") {
+							t.Fatalf("%s retained stale dnd=%+v or cap=%q after move", tc.name, h.w.interact.dnd, h.w.interact.captureID())
+						}
+						if tc.rePress && (h.w.interact.dnd == nil || h.w.interact.dnd.src != "root/row/other" || !h.w.interact.dnd.active) {
+							t.Fatalf("%s failed to keep replacement drag on other after move: dnd=%+v", tc.name, h.w.interact.dnd)
+						}
+					})
+				})
+			}
+		})
+
 		t.Run("PointerDownFieldPointerAndSelectionOwnerRequestFrameHideZeroSelectUnit", func(t *testing.T) {
 			for _, kind := range []string{"TextAreaFieldPointer", "SelectableSetSelectionOwner"} {
 				t.Run(kind, func(t *testing.T) {
@@ -2765,6 +2875,115 @@ func TestInteractionStage1PointerCancelAndDnDTakeoverOrder(t *testing.T) {
 						win.rt.interact.areaDrag != (areaSelectionDrag{}) || win.rt.interact.captureID() != "" || len(win.rt.scrollCommands) != 0 {
 						t.Fatalf("%s leaked selectUnit or caret scroll after Hide: hidden=%v unit=%+v drag=%+v cap=%q scrolls=%d",
 							kind, win.rt.hidden, win.rt.interact.selectUnit, win.rt.interact.areaDrag, win.rt.interact.captureID(), len(win.rt.scrollCommands))
+					}
+				})
+			}
+		})
+
+		t.Run("PointerDownTextPointerAndFieldPointerCancelReclickKeepsReplacementSelectUnit", func(t *testing.T) {
+			for _, kind := range []string{"TextAreaFieldPointer", "SelectableTextPointer"} {
+				t.Run(kind, func(t *testing.T) {
+					const sampleText = "alpha beta gamma"
+					armReenter := false
+					reentered := false
+					var win *Window
+					var betaPt, gammaPt Point
+					plat := &pcTestPlatform{
+						onRequestFrame: func() {
+							if armReenter {
+								armReenter = false
+								reentered = true
+								win.rt.pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+								win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: betaPt.X, Y: betaPt.Y, Clicks: 2})
+							}
+						},
+					}
+					app := newApp(plat, pcTestFonts(t))
+					app.SetQuitOnLastWindowClosed(false)
+					defer app.shutdown()
+
+					win = app.OpenWindow(WindowOptions{Width: 300, Height: 160}, newView(func(*Cx) Element {
+						if kind == "TextAreaFieldPointer" {
+							return Div().ID("root").Size(300).Child(
+								TextArea("area", sampleText).Width(260).Height(90),
+							)
+						}
+						return Div().ID("root").Size(300).Child(
+							Text(sampleText).ID("txt").Selectable().Width(260),
+						)
+					}))
+					win.rt.produceFrame(true)
+
+					targetID := "root/area"
+					if kind != "TextAreaFieldPointer" {
+						targetID = "root/txt"
+					}
+					n := win.rt.presentedNode(targetID)
+					var alphaPt Point
+					betaIdx := strings.Index(sampleText, "beta") + 1
+					gammaIdx := strings.Index(sampleText, "gamma") + 1
+					if kind == "TextAreaFieldPointer" {
+						// Click once to initialize edit state so exact caret coordinates can be computed.
+						initPt := Point{X: n.bounds.X + 12, Y: n.bounds.Y + 14}
+						win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: initPt.X, Y: initPt.Y, Clicks: 1})
+						win.rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: initPt.X, Y: initPt.Y})
+						win.rt.produceFrame(true)
+						n = win.rt.presentedNode(targetID)
+						ed := win.rt.fieldEdit(n)
+						blk := win.rt.editBlocks(n, ed)
+						cb := n.fieldBox()
+						s := win.rt.scale / n.zoom
+						ax, ay := blk.Caret(1, text.AffinityStrong, nil)
+						bx, _ := blk.Caret(betaIdx, text.AffinityStrong, nil)
+						gx, _ := blk.Caret(gammaIdx, text.AffinityStrong, nil)
+						alphaPt = Point{X: cb.X + ax/s, Y: cb.Y + ay/s + 4}
+						betaPt = Point{X: cb.X + bx/s, Y: alphaPt.Y}
+						gammaPt = Point{X: cb.X + gx/s, Y: alphaPt.Y}
+					} else {
+						cb := n.contentBox()
+						s := win.rt.scale / n.zoom
+						l := &n.para.Lines[0]
+						y := cb.Y + (l.Top()+l.Height/2)/s
+						alphaPt = Point{X: cb.X + l.CaretXAffinity(1, text.AffinityStrong)/s, Y: y}
+						betaPt = Point{X: cb.X + l.CaretXAffinity(betaIdx, text.AffinityStrong)/s, Y: y}
+						gammaPt = Point{X: cb.X + l.CaretXAffinity(gammaIdx, text.AffinityStrong)/s, Y: y}
+						// Establish selectionOwner ahead of the tested PointerDown so RequestFrame
+						// fires from textPointer itself rather than setSelectionOwner.
+						win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: alphaPt.X, Y: alphaPt.Y, Clicks: 1})
+						win.rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: alphaPt.X, Y: alphaPt.Y})
+						win.rt.produceFrame(true)
+					}
+
+					win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: alphaPt.X, Y: alphaPt.Y})
+					win.rt.produceFrame(true)
+
+					armReenter = true
+					win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: alphaPt.X, Y: alphaPt.Y, Clicks: 1})
+
+					if !reentered {
+						t.Fatalf("%s did not trigger RequestFrame reentry", kind)
+					}
+					if win.rt.interact.captureID() != targetID || win.rt.interact.selectUnit.id != targetID || win.rt.interact.primary.gesture.token == 0 {
+						t.Fatalf("%s outer return cleared replacement selectUnit or capture: unit=%+v cap=%q tok=%d",
+							kind, win.rt.interact.selectUnit, win.rt.interact.captureID(), win.rt.interact.primary.gesture.token)
+					}
+
+					// Extending selection from replacement word "beta" into "gamma" must preserve word-unit expansion.
+					win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: gammaPt.X, Y: gammaPt.Y})
+					var selText string
+					curNode := win.rt.presentedNode(targetID)
+					var ed *editState
+					if kind == "TextAreaFieldPointer" {
+						ed = win.rt.fieldEdit(curNode)
+					} else {
+						ed = win.rt.textSelection(curNode)
+					}
+					if ed != nil {
+						a, b := ed.selRange()
+						selText = sampleText[a:b]
+					}
+					if selText != "beta gamma" {
+						t.Fatalf("%s extended selection = %q, want %q (unit=%+v)", kind, selText, "beta gamma", win.rt.interact.selectUnit)
 					}
 				})
 			}

@@ -399,6 +399,7 @@ func cloneVerifyTitleBar(src *titleBarState) *titleBarState {
 // runtime without sharing live control unlock pointers or timer stop hooks.
 func cloneVerifyInteract(dst, src *interactionLedger, hosts map[string]*hostState) {
 	dst.nextToken = src.nextToken
+	dst.nextPressSeq = src.nextPressSeq
 	dst.primary = src.primary
 	dst.primary.gesture.unlock = gestureUnlock{}
 	dst.pointerPos = src.pointerPos

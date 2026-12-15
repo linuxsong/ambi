@@ -61,6 +61,7 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 	t.firstPress = time.Time{}
 	switch e.Button {
 	case platform.ButtonLeft:
+		seq := w.interact.primary.pressSeq
 		// Native click counts span the entire window. Only pair presses
 		// delivered to the drag region, excluding layer dismissals.
 		at := e.Time
@@ -71,12 +72,12 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 		if e.Clicks == 2 && !dismissed && !first.IsZero() && !at.Before(first) && at.Sub(first) <= w.app.doubleClickInterval() {
 			f := w.presented
 			w.cancelTitleBarPress()
-			if !w.aliveInFrame(f) || w.titleBar != t {
+			if !w.aliveInFrameLeftPress(f, seq) || w.titleBar != t {
 				return
 			}
 			t.window.TitleBarGesture(platform.TitleBarDoubleClick, p.X, p.Y)
 		} else {
-			t.moveStart, t.moveArmed = p, true
+			t.moveStart, t.moveArmed, t.movePressSeq = p, true, seq
 			if e.Clicks == 1 && !dismissed {
 				t.firstPress = at
 			}
@@ -94,6 +95,12 @@ func (w *windowRuntime) moveFromTitleBar(p Point) bool {
 	if t == nil || !t.moveArmed {
 		return false
 	}
+	seq := t.movePressSeq
+	if !w.interact.leftPressMatches(seq) {
+		t.moveArmed = false
+		t.movePressSeq = 0
+		return false
+	}
 	dx, dy := p.X-t.moveStart.X, p.Y-t.moveStart.Y
 	th := w.dragThreshold()
 	if dx*dx+dy*dy < th*th {
@@ -102,15 +109,27 @@ func (w *windowRuntime) moveFromTitleBar(p Point) bool {
 	f := w.presented
 	wasActive := w.winActive.value
 	w.updateHover(f, p)
-	if !w.aliveInFrame(f) || w.titleBar != t || !t.moveArmed || (wasActive && !w.winActive.value) {
+	if !w.aliveInFrameLeftPress(f, seq) || w.titleBar != t || !t.moveArmed || (wasActive && !w.winActive.value) {
+		if w.titleBar == t {
+			t.moveArmed = false
+			t.movePressSeq = 0
+		}
 		return true
 	}
 	w.cancelTitleBarPress()
-	if !w.aliveInFrame(f) || w.titleBar != t || (wasActive && !w.winActive.value) {
+	if !w.aliveInFrameLeftPress(f, seq) || w.titleBar != t || (wasActive && !w.winActive.value) {
+		if w.titleBar == t {
+			t.moveArmed = false
+			t.movePressSeq = 0
+		}
 		return true
 	}
 	w.hideTooltip()
-	if !w.aliveInFrame(f) || w.titleBar != t || (wasActive && !w.winActive.value) {
+	if !w.aliveInFrameLeftPress(f, seq) || w.titleBar != t || (wasActive && !w.winActive.value) {
+		if w.titleBar == t {
+			t.moveArmed = false
+			t.movePressSeq = 0
+		}
 		return true
 	}
 	t.window.BeginMove()

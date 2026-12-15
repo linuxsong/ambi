@@ -2925,10 +2925,12 @@ func (p *modalHostPlatform) NewWindow(opts platform.WindowOptions, h platform.Ha
 
 func TestSyncModalStateRetiresStage1BeforeSetModalBlocked(t *testing.T) {
 	var hostSeq []string
+	var hostEvs []platform.PointerEvent
 	plat := &modalHostPlatform{
 		modalTestPlatform: &modalTestPlatform{},
 		onHostPointer: func(id string, ev platform.PointerEvent) {
 			hostSeq = append(hostSeq, fmt.Sprintf("%s:%d:%d", id, ev.Kind, ev.Button))
+			hostEvs = append(hostEvs, ev)
 		},
 	}
 	app := newApp(plat, pcTestFonts(t))
@@ -2938,28 +2940,43 @@ func TestSyncModalStateRetiresStage1BeforeSetModalBlocked(t *testing.T) {
 	var parent *Window
 	var sawCaptureEmptyInHook, sawTableUnlockedInHook, sawHostClearedInHook bool
 	var hostEventsAtHook, resizesAtHook int
+	var shiftHostAndReplaceLeave bool
+	var oldAncestorLeaves, newAncestorLeaves int
 
 	parent = app.OpenWindow(WindowOptions{Title: "Parent", Width: 320, Height: 260}, newView(func(*Cx) Element {
+		wrap := Div().ID("hostWrap").Column().Width(220)
+		if shiftHostAndReplaceLeave {
+			wrap.OnPointerLeave(func(*Cx) { newAncestorLeaves++ })
+			wrap.Child(Div().ID("spacer").Width(200).Height(20))
+		} else {
+			wrap.OnPointerLeave(func(*Cx) { oldAncestorLeaves++ })
+		}
+		wrap.Child(WebView("wv").Width(200).Height(100))
 		return Div().ID("root").Column().Size(320).Child(
 			Table("t", Slice(tableRows(2), tableKey),
 				TextCol("a", "A", tableKey).Width(100),
 				TextCol("b", "B", tableKey).Width(100),
 			).Height(90),
-			WebView("wv").Width(200).Height(100),
+			wrap,
 		)
 	}))
 	parent.rt.produceFrame(true)
 
 	mw := parent.rt.plat.(*modalHostWindow)
 	resizePt := parent.rt.presentedNode("root/t/header/a/resize").bounds.Center()
-	wvPt := parent.rt.presentedNode("root/wv").bounds.Center()
+	wvNode := parent.rt.presentedNode("root/hostWrap/wv")
+	wvPt := wvNode.bounds.Center()
+	wantLocalX, wantLocalY := hostLocalPoint(wvNode, wvPt)
 
-	// Coexisting Table resize capture (Left) + WebView host capture (Right).
+	// Coexisting Table resize capture (Left) + ancestor hover chain + WebView host capture (Right).
 	parent.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: resizePt.X, Y: resizePt.Y})
 	parent.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: resizePt.X, Y: resizePt.Y, Clicks: 1})
 	parent.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: resizePt.X + 15, Y: resizePt.Y})
+	// Hover and capture right button on WebView (under hostWrap).
+	parent.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvPt.X, Y: wvPt.Y})
 	parent.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, X: wvPt.X, Y: wvPt.Y, Clicks: 1})
 	hostSeq = nil
+	hostEvs = nil
 
 	mw.onSetModalBlocked = func(blocked bool) {
 		if !blocked {
@@ -2971,6 +2988,12 @@ func TestSyncModalStateRetiresStage1BeforeSetModalBlocked(t *testing.T) {
 		sawHostClearedInHook = !parent.rt.interact.hasActiveHostCapture()
 		hostEventsAtHook = len(hostSeq)
 		resizesAtHook = len(parent.rt.states)
+
+		// Rebuild parent frame while inside SetModalBlocked(true), shifting the WebView down 20px
+		// and replacing the same-ID ancestor's OnPointerLeave callback.
+		shiftHostAndReplaceLeave = true
+		parent.rt.invalidate(parent.rt.root)
+		parent.rt.produceFrame(true)
 	}
 
 	dlg := app.OpenWindow(WindowOptions{
@@ -2989,10 +3012,17 @@ func TestSyncModalStateRetiresStage1BeforeSetModalBlocked(t *testing.T) {
 		t.Fatalf("expected 0 outbound host events inside SetModalBlocked(true), got %d", hostEventsAtHook)
 	}
 	wantHostSeq := []string{
-		fmt.Sprintf("root/wv:%d:%d", platform.PointerUp, platform.ButtonRight),
-		fmt.Sprintf("root/wv:%d:%d", platform.PointerLeave, 0),
+		fmt.Sprintf("root/hostWrap/wv:%d:%d", platform.PointerUp, platform.ButtonRight),
+		fmt.Sprintf("root/hostWrap/wv:%d:%d", platform.PointerLeave, 0),
 	}
 	if !slices.Equal(hostSeq, wantHostSeq) {
 		t.Fatalf("post-SetModalBlocked host release sequence = %v, want %v", hostSeq, wantHostSeq)
+	}
+	if len(hostEvs) != 2 || hostEvs[0].X != wantLocalX || hostEvs[0].Y != wantLocalY {
+		t.Fatalf("host PointerUp used shifted coordinates = (%v,%v), want frozen (%v,%v)",
+			hostEvs[0].X, hostEvs[0].Y, wantLocalX, wantLocalY)
+	}
+	if oldAncestorLeaves != 1 || newAncestorLeaves != 0 {
+		t.Fatalf("ancestor hover leave delivered to wrong generation: old=%d new=%d", oldAncestorLeaves, newAncestorLeaves)
 	}
 }

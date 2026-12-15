@@ -536,14 +536,14 @@ func TestDragOverSwitchRequestFrameCloseBeforeNewTarget(t *testing.T) {
 
 func TestDragReleaseDoesNotCancelReentrantReplacementSession(t *testing.T) {
 	var aDrops, bLeaves, bOverCount int
-	var injected bool
+	var armSwap, injected bool
 	var h *Headless
 	v := newView(func(*Cx) Element {
 		return Div().ID("root").Column().Size(240).Child(
 			Div().ID("src").Width(200).Height(50).Draggable("item"),
 			Div().ID("a").Width(200).Height(60).
 				OnDragOver(func(_ *Cx, e DropEvent) {
-					if !e.Leave && !injected {
+					if !e.Leave && armSwap && !injected {
 						injected = true
 						bPt := h.w.presentedNode("root/b").bounds.Center()
 						h.w.externalDragMove(bPt, DataFormatText, DropCopy)
@@ -569,6 +569,10 @@ func TestDragReleaseDoesNotCancelReentrantReplacementSession(t *testing.T) {
 		aPt := h.w.presentedNode("root/a").bounds.Center()
 		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: srcPt.X, Y: srcPt.Y, Clicks: 1})
 		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: aPt.X, Y: aPt.Y})
+		if h.w.interact.dnd == nil || h.w.interact.dnd.external || !h.w.interact.dnd.active || h.w.interact.dnd.over != "root/a" {
+			t.Fatalf("expected active internal drag over root/a before release: %+v", h.w.interact.dnd)
+		}
+		armSwap = true
 		// Release triggers dragMove -> OnDragOver on a -> swaps to external drag on b.
 		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: aPt.X + 4, Y: aPt.Y})
 
@@ -583,5 +587,44 @@ func TestDragReleaseDoesNotCancelReentrantReplacementSession(t *testing.T) {
 				aDrops, bLeaves, bOverCount, h.w.states["root/b"])
 		}
 	})
+	noErrors(t, h)
+}
+
+func TestDragReleaseFrameSwapRejectsStaleDrop(t *testing.T) {
+	var swapped bool
+	var oldLeaves, oldDrops, newDrops int
+	var h *Headless
+	v := newView(func(cx *Cx) Element {
+		dropFn := func(*Cx, DropEvent) { oldDrops++ }
+		if swapped {
+			dropFn = func(*Cx, DropEvent) { newDrops++ }
+		}
+		return Div().ID("root").Column().Size(240).Child(
+			Div().ID("src").Width(200).Height(50).Draggable("item"),
+			Div().ID("a").Width(200).Height(80).
+				OnDragOver(func(cx *Cx, e DropEvent) {
+					if e.Leave && !swapped {
+						oldLeaves++
+						swapped = true
+						cx.Notify()
+						h.w.produceFrame(true)
+					}
+				}).
+				OnDrop(dropFn),
+		)
+	})
+	h = headless(t, v)
+
+	h.do(func() {
+		srcPt := h.w.presentedNode("root/src").bounds.Center()
+		aPt := h.w.presentedNode("root/a").bounds.Center()
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: srcPt.X, Y: srcPt.Y, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: aPt.X, Y: aPt.Y})
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: aPt.X, Y: aPt.Y})
+	})
+	if oldLeaves != 1 || oldDrops != 0 || newDrops != 0 {
+		t.Fatalf("frame swap during dragRelease Leave delivered stale drop: leaves=%d oldDrops=%d newDrops=%d",
+			oldLeaves, oldDrops, newDrops)
+	}
 	noErrors(t, h)
 }

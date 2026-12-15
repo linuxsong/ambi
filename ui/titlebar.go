@@ -119,9 +119,10 @@ type titleBarState struct {
 	native          [2]Size
 	zoomed          bool
 
-	moveStart  Point
-	moveArmed  bool
-	firstPress time.Time
+	moveStart    Point
+	moveArmed    bool
+	movePressSeq uint64
+	firstPress   time.Time
 
 	placed [2]platform.Rect
 }

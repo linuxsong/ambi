@@ -127,7 +127,7 @@ func (w *windowRuntime) externalDragMoveSession(p Point, formats DataFormat, all
 	}
 	if old := w.interact.dnd; old != nil && !old.external {
 		w.cancelDragInstance(old)
-		if w.externalDragBlocked() || (w.interact.dnd != nil && !w.interact.dnd.external) {
+		if w.externalDragBlocked() || w.interact.dnd != nil {
 			return DropNone, nil
 		}
 	}
@@ -193,7 +193,10 @@ func (w *windowRuntime) externalDragHover(d *dndState, changed bool) (DropOperat
 		w.cancelDragInstance(d)
 		return DropNone, nil
 	}
-	f = w.presented
+	if !w.aliveInFrame(f) || d.over != over {
+		d.extOp = DropNone
+		return DropNone, nil
+	}
 
 	op := DropNone
 	if t := f.byID.get(over); t != nil && t.extDnd != nil && t.extDnd.onDrop != nil {
@@ -215,6 +218,9 @@ func (w *windowRuntime) externalDragHover(d *dndState, changed bool) (DropOperat
 				if w.externalDragBlocked() {
 					w.cancelDragInstance(d)
 					return DropNone, nil
+				}
+				if !w.aliveInFrame(f) {
+					scroll = nil
 				}
 			} else {
 				op = d.extOp
@@ -272,7 +278,8 @@ func (w *windowRuntime) externalDragDrop(p Point, formats DataFormat, allowed Dr
 		_ = pkg.Close()
 		return DropNone
 	}
-	target := w.presented.byID.get(d.over)
+	dropFrame := w.presented
+	target := dropFrame.byID.get(d.over)
 	if op == DropNone || target == nil || target.extDnd == nil || target.extDnd.onDrop == nil {
 		w.cancelDragInstance(d)
 		_ = pkg.Close()
@@ -291,18 +298,16 @@ func (w *windowRuntime) externalDragDrop(p Point, formats DataFormat, allowed Dr
 		_ = pkg.Close()
 	}
 	w.cancelDragInstance(d)
-	f := w.presented
-	if w.externalDragBlocked() || f == nil {
+	if w.interact.dnd != nil || w.externalDragBlocked() || w.presented != dropFrame {
 		_ = filtered.Close()
 		return DropNone
 	}
-	cur := f.byID.get(target.id)
-	if cur == nil || cur.disabled || f.blocked(cur) || cur.extDnd == nil || cur.extDnd.onDrop == nil {
+	if target.disabled || dropFrame.blocked(target) {
 		_ = filtered.Close()
 		return DropNone
 	}
-	accepted := cur.extDnd.onDrop(w.nodeContext(cur), f.externalDropEvent(cur, p, actualFormats, filtered, allowed, op, false))
-	w.afterHandler(cur.owner, causeEvent, cur.id)
+	accepted := target.extDnd.onDrop(w.nodeContext(target), dropFrame.externalDropEvent(target, p, actualFormats, filtered, allowed, op, false))
+	w.afterHandler(target.owner, causeEvent, target.id)
 	if !accepted {
 		return DropNone
 	}

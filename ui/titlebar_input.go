@@ -80,7 +80,7 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 	case platform.ButtonRight:
 		t.window.TitleBarGesture(platform.TitleBarSecondaryClick, p.X, p.Y)
 	case platform.ButtonMiddle:
-		w.middlePress = ""
+		w.interact.middlePress = ""
 		t.window.TitleBarGesture(platform.TitleBarMiddleClick, p.X, p.Y)
 	}
 }
@@ -105,11 +105,6 @@ func (w *windowRuntime) moveFromTitleBar(p Point) bool {
 // cancelTitleBarPress releases UI capture before the system takes over. A
 // native drag or zoom can consume the matching mouse-up event.
 func (w *windowRuntime) cancelTitleBarPress() {
-	w.titleBar.moveArmed = false
-	w.titleBar.firstPress = time.Time{}
-	w.scrollDrag = ""
-	w.cancelDrag()
-	if id := w.releasePress(false); id != "" {
-		w.clearCaptureState(id)
-	}
+	plan := w.retireAllInternal(retireTitleBarTakeover)
+	w.applyTeardownPaintAndDirty(&plan)
 }

@@ -493,6 +493,9 @@ type elemState struct {
 type sliderDragState struct {
 	values      [2]float32
 	rangeSlider bool
+	token       gestureToken
+	onEndSingle func(*Cx, float32)
+	onEndRange  func(*Cx, float32, float32)
 }
 
 // clearSliderDrag clears any active slider drag state stored in comp without

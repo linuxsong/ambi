@@ -134,6 +134,7 @@ type splitState struct {
 type splitSample struct{ pixels, value float32 }
 type splitAdjustment struct {
 	dividerID   string // divider that owns the pointer gesture
+	token       gestureToken
 	ids         [2]string
 	fixed       [2]bool
 	vertical    bool
@@ -223,7 +224,7 @@ func (s *SplitElement) lowerFrame(b *builder, scope string) (*DivElement, bool) 
 			}
 			primary = primary || !handle.reversed
 			previousControlsPane = handle.reversed
-			d.Child(handle.divider(b.th, b.appStrings(), p.id+"-divider"))
+			d.Child(handle.divider(b.th, b.appStrings(), p.id+"-divider", joinID(full, p.id+"-divider")))
 		}
 		if primary {
 			p.observeSize(container, st, s.vertical)
@@ -536,10 +537,17 @@ func (h *splitHandle) setCollapse(cx *Cx, closed bool) {
 }
 
 func (h *splitHandle) change(cx *Cx, a *splitAdjustment, target float32, allowSnap bool) {
+	tok := a.token
 	total := a.start[0].pixels + a.start[1].pixels
 	lo, hi := h.bounds(total)
-	if allowSnap && h.snapCollapse(cx, a, target, lo <= hi) {
-		return
+	if allowSnap {
+		snapped := h.snapCollapse(cx, a, target, lo <= hi)
+		if tok != 0 && !cx.w.canContinueGesture(tok) {
+			return
+		}
+		if snapped {
+			return
+		}
 	}
 	if a.collapsed || lo > hi {
 		return
@@ -548,12 +556,16 @@ func (h *splitHandle) change(cx *Cx, a *splitAdjustment, target float32, allowSn
 	next := a.nextSamples(pixels, exact, total, exactTotal, h.flexCount > 1)
 	h.keepLastPositiveWeight(a, &next)
 	for i, sample := range next {
+		if tok != 0 && !cx.w.canContinueGesture(tok) {
+			return
+		}
 		h.report(cx, a, i, sample)
 	}
 }
 
 // snapCollapse reports whether the gesture snapped closed at this target.
 func (h *splitHandle) snapCollapse(cx *Cx, a *splitAdjustment, target float32, canExpand bool) bool {
+	tok := a.token
 	p := h.pair[0]
 	if !p.collapsible {
 		return false
@@ -562,13 +574,25 @@ func (h *splitHandle) snapCollapse(cx *Cx, a *splitAdjustment, target float32, c
 	switch {
 	case !a.collapsed && target < threshold:
 		for i, start := range a.start {
+			if tok != 0 && !cx.w.canContinueGesture(tok) {
+				return false
+			}
 			h.report(cx, a, i, start)
 		}
+		if tok != 0 && !cx.w.canContinueGesture(tok) {
+			return false
+		}
 		h.setCollapse(cx, true)
+		if tok != 0 && !cx.w.canContinueGesture(tok) {
+			return true
+		}
 		a.collapsed = true
 		return true
 	case a.collapsed && target > threshold && canExpand:
 		h.setCollapse(cx, false)
+		if tok != 0 && !cx.w.canContinueGesture(tok) {
+			return true
+		}
 		a.collapsed = false
 	}
 	return false
@@ -676,8 +700,12 @@ func (h *splitHandle) report(cx *Cx, a *splitAdjustment, i int, next splitSample
 }
 
 func (a *splitAdjustment) end(cx *Cx) {
+	tok := a.token
 	for i, p := range a.endPanes {
 		if p != nil {
+			if tok != 0 && !cx.w.canContinueGesture(tok) {
+				return
+			}
 			p.onResizeEnd(cx, a.last[i].value)
 		}
 	}
@@ -700,14 +728,14 @@ func (h *splitHandle) reverseAxis(direction LayoutDirection) bool {
 	return h.reversed != (!h.vertical && direction == LayoutDirectionRightToLeft)
 }
 
-func (h *splitHandle) divider(th *Theme, str *Strings, id string) *DivElement {
+func (h *splitHandle) divider(th *Theme, str *Strings, id, fullID string) *DivElement {
 	p, other := h.pair[0], h.pair[1]
 	spec := &sliderSpec{value: p.last.pixels, min: p.min, max: p.maximum(), layoutMax: true}
 	if p.collapsible {
 		spec.min = 0
 	}
 	div := Div().ID(id).Role(RoleSeparator).Focusable().Background(Transparent)
-	if h.state.drag.dividerID == id {
+	if h.state.drag.dividerID == fullID {
 		div.Background(th.Selection)
 	} else {
 		div.HoverStyle(func(x *Style) { x.Background(th.SurfaceHover) })
@@ -781,13 +809,37 @@ func (h *splitHandle) divider(th *Theme, str *Strings, id string) *DivElement {
 		return true
 	}
 	div.onDrag = func(cx *Cx, e DragEvent) {
-		a := &h.state.drag
 		reverse := h.reverseAxis(cx.LayoutDirection())
 		if e.Phase == DragStart {
+			a := &h.state.drag
+			tok := cx.w.interact.activeTokenFor(fullID)
 			*a = h.begin(cx)
-			a.dividerID = id
+			a.dividerID = fullID
 			a.reverseAxis = reverse
+			a.token = tok
+			cx.w.interact.bindSplitUnlock(tok, h.state)
 			return
+		}
+		var a *splitAdjustment
+		var local splitAdjustment
+		if e.Phase == DragEnd {
+			if up, ok := cx.w.interact.normalUpSplit(fullID); ok {
+				local = up
+				a = &local
+			} else {
+				if cx.w.commitPhaseKind() == phaseDraining {
+					return
+				}
+				a = &h.state.drag
+			}
+			if a.token != 0 && !cx.w.canContinueGesture(a.token) {
+				return
+			}
+		} else {
+			a = &h.state.drag
+			if a.dividerID != fullID || (a.token != 0 && !cx.w.canContinueGesture(a.token)) {
+				return
+			}
 		}
 		delta := e.DX
 		if h.vertical {
@@ -802,8 +854,12 @@ func (h *splitHandle) divider(th *Theme, str *Strings, id string) *DivElement {
 			h.change(cx, a, a.start[0].pixels+delta, true)
 		}
 		if e.Phase == DragEnd {
-			a.end(cx)
-			*a = splitAdjustment{}
+			if a.token == 0 || cx.w.canContinueGesture(a.token) {
+				a.end(cx)
+			}
+			if h.state.drag.dividerID == fullID && (a.token == 0 || h.state.drag.token == a.token) {
+				h.state.drag = splitAdjustment{}
+			}
 		}
 	}
 	return div.Child(line)

@@ -77,17 +77,17 @@ func TestCaptureLeftReleaseWhileWebViewOwnsRight(t *testing.T) {
 		w := h.w
 		right := platform.PointerEvent{Kind: platform.PointerDown, X: 120, Y: 20, Button: platform.ButtonRight}
 		w.pointer(right)
-		if w.capture != "button" || w.hostCapture != "web" {
-			t.Errorf("captures = %q, %q", w.capture, w.hostCapture)
+		if w.interact.captureID() != "button" || w.interact.host.captureID != "web" {
+			t.Errorf("captures = %q, %q", w.interact.captureID(), w.interact.host.captureID)
 		}
 		w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 20, Y: 20, Button: platform.ButtonLeft})
-		if w.capture != "" || w.hostCapture != "web" || clicks != 1 || len(cw.pointers) != 1 {
-			t.Errorf("left up: captures %q, %q, clicks %d, host %v", w.capture, w.hostCapture, clicks, cw.pointers)
+		if w.interact.captureID() != "" || w.interact.host.captureID != "web" || clicks != 1 || len(cw.pointers) != 1 {
+			t.Errorf("left up: captures %q, %q, clicks %d, host %v", w.interact.captureID(), w.interact.host.captureID, clicks, cw.pointers)
 		}
 		right.Kind = platform.PointerUp
 		w.pointer(right)
-		if w.hostCapture != "" || len(cw.pointers) != 2 || cw.pointers[1].ev.Button != platform.ButtonRight || cw.pointers[1].ev.Kind != platform.PointerUp {
-			t.Errorf("right up: capture %q, host %v", w.hostCapture, cw.pointers)
+		if w.interact.host.captureID != "" || len(cw.pointers) != 2 || cw.pointers[1].ev.Button != platform.ButtonRight || cw.pointers[1].ev.Kind != platform.PointerUp {
+			t.Errorf("right up: capture %q, host %v", w.interact.host.captureID, cw.pointers)
 		}
 	})
 	noErrors(t, h)
@@ -116,8 +116,8 @@ func TestDismissOpeningWindowModalCancelsPress(t *testing.T) {
 		t.Fatal("dismissal did not block the parent")
 	}
 	h.do(func() {
-		if h.w.capture != "" || starts != 0 {
-			t.Errorf("blocked press: capture %q, drag starts %d", h.w.capture, starts)
+		if h.w.interact.captureID() != "" || starts != 0 {
+			t.Errorf("blocked press: capture %q, drag starts %d", h.w.interact.captureID(), starts)
 		}
 		modal.Close()
 	})

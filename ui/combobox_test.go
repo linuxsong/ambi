@@ -39,8 +39,8 @@ func TestComboboxSuggestionRefresh(t *testing.T) {
 		pointer(platform.PointerMove)
 		pointer(platform.PointerDown)
 		h.do(func() {
-			if h.w.capture != old.ID {
-				t.Errorf("captured %q, want %q", h.w.capture, old.ID)
+			if h.w.interact.captureID() != old.ID {
+				t.Errorf("captured %q, want %q", h.w.interact.captureID(), old.ID)
 			}
 		})
 		update(h, v, func() { options[0] = "Gamma" })

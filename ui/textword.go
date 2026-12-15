@@ -104,7 +104,7 @@ func (u selectUnit) matches(e *editState) bool {
 // Keep the stale press until release so a later move cannot fall back to
 // character selection in the new document.
 func (w *windowRuntime) staleUnit(n *node, ed *editState) bool {
-	return w.selectUnit.id == n.id && !w.selectUnit.matches(ed)
+	return w.interact.selectUnit.id == n.id && !w.interact.selectUnit.matches(ed)
 }
 
 // extendUnit extends the selection u made to the word or paragraph of the

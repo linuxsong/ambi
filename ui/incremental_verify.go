@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
@@ -302,14 +303,10 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		selectionOwner:   w.selectionOwner,
 		preedit:          w.preedit, preeditCaret: w.preeditCaret,
 		compRevision: w.compRevision, editEpochSeq: w.editEpochSeq,
-		capture: w.capture, dragStart: w.dragStart, scrollDrag: w.scrollDrag,
-		scrollGrab: w.scrollGrab, scrollDragX: w.scrollDragX,
 		scrollbarVisualEpoch:   w.scrollbarVisualEpoch,
 		scrollbarVisualPending: w.scrollbarVisualPending,
 		scrollbarFlashes:       slices.Clone(w.scrollbarFlashes),
-		hoverChain:             slices.Clone(w.hoverChain), pointerPos: w.pointerPos,
-		pointerIn: w.pointerIn, pointerMods: w.pointerMods,
-		lastTextInput: w.lastTextInput, keyCapture: w.keyCapture,
+		lastTextInput:          w.lastTextInput, keyCapture: w.keyCapture,
 		focusAsked: w.focusAsked, scrollAsk: slices.Clone(w.scrollAsk),
 		scrollCommands: slices.Clone(w.scrollCommands), scrollMotions: maps.Clone(w.scrollMotions),
 		scrollBuild: cloneScrollTrial(w.scrollBuild), scrollAdvancing: w.scrollAdvancing,
@@ -321,14 +318,15 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		winState:     Value[WindowState]{value: w.winState.value},
 		winActive:    Value[bool]{value: w.winActive.value},
 		restoreState: w.restoreState, preFullScreenState: w.preFullScreenState,
-		placement: w.placement,
-		titleBar:  w.titleBar, placeWindowControls: w.placeWindowControls,
-		plat: w.plat, closed: w.closed, visible: w.visible, hidden: w.hidden,
+		placement:           w.placement,
+		titleBar:            cloneVerifyTitleBar(w.titleBar),
+		placeWindowControls: w.placeWindowControls,
+		plat:                w.plat, closed: w.closed, visible: w.visible, hidden: w.hidden,
 		animating: w.animating, animOnly: w.animOnly, repaint: w.repaint,
 		paintOnly: w.paintOnly, paintIDs: maps.Clone(w.paintIDs),
 		animViews: slices.Clone(w.animViews), toasts: slices.Clone(w.toasts),
-		toastSeq: w.toastSeq, middlePress: w.middlePress,
-		tooltip: w.tooltip, tipCandidate: w.tipCandidate, tipGen: w.tipGen,
+		toastSeq: w.toastSeq,
+		tooltip:  w.tooltip, tipCandidate: w.tipCandidate, tipGen: w.tipGen,
 		dismissed: maps.Clone(w.dismissed), dismissedIn: w.dismissedIn,
 		menuByKey: w.menuByKey, menuBarFocus: w.menuBarFocus, hostUnsupported: w.hostUnsupported,
 		fitPanel:        w.fitPanel,
@@ -349,9 +347,9 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 	c.skipSlots = cloneVerifySkipSlots(w.skipSlots, c.views)
 	c.forEaches = cloneVerifyForEaches(w.forEaches, c.views)
 	c.keyed = cloneVerifyKeyed(w.keyed)
-	if w.dnd != nil {
-		d := *w.dnd
-		c.dnd = &d
+	if w.interact.dnd != nil {
+		d := *w.interact.dnd
+		c.interact.dnd = &d
 	}
 	if w.released != nil {
 		r := *w.released
@@ -381,7 +379,45 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		}
 		c.hosts[k] = &x
 	}
+	cloneVerifyInteract(&c.interact, &w.interact, c.hosts)
 	return c
+}
+
+func cloneVerifyTitleBar(src *titleBarState) *titleBarState {
+	if src == nil {
+		return nil
+	}
+	tb := *src
+	tb.drawn = [2][]platform.WindowControl{
+		slices.Clone(src.drawn[0]),
+		slices.Clone(src.drawn[1]),
+	}
+	return &tb
+}
+
+// cloneVerifyInteract copies observable input state onto the verification
+// runtime without sharing live control unlock pointers or timer stop hooks.
+func cloneVerifyInteract(dst, src *interactionLedger, hosts map[string]*hostState) {
+	dst.nextToken = src.nextToken
+	dst.primary = src.primary
+	dst.primary.gesture.unlock = gestureUnlock{}
+	dst.pointerPos = src.pointerPos
+	dst.pointerIn = src.pointerIn
+	dst.pointerMods = src.pointerMods
+	dst.middlePress = src.middlePress
+	dst.hover = hoverOwnership{chain: slices.Clone(src.hover.chain)}
+	dst.scroll = src.scroll
+	dst.wheelLatch = src.wheelLatch
+	dst.wheelScrolled = src.wheelScrolled
+	dst.areaDrag = src.areaDrag
+	dst.selectUnit = src.selectUnit
+	dst.textClick = src.textClick
+	dst.textClick.stop = nil
+	dst.textClickGen = src.textClickGen
+	dst.host = src.host
+	dst.host.hoverSt = hosts[src.host.hoverID]
+	dst.host.captureSt = hosts[src.host.captureID]
+	dst.host.retainedSt = hosts[src.host.retainedID]
 }
 
 func cloneVerifyStates(src map[string]*elemState) map[string]*elemState {
@@ -745,7 +781,27 @@ func verifyStatesEqual(a, b *elemState) bool {
 	return verifyEditsEqual(a.edit, b.edit) && reflect.DeepEqual(a.deco, b.deco) &&
 		reflect.DeepEqual(a.anim, b.anim) && reflect.DeepEqual(a.menu, b.menu) &&
 		reflect.DeepEqual(a.table, b.table) && reflect.DeepEqual(a.rows, b.rows) &&
-		reflect.DeepEqual(a.comp, b.comp)
+		verifyCompsEqual(a.comp, b.comp)
+}
+
+func verifyCompsEqual(a, b any) bool {
+	if sa, ok := a.(*sliderDragState); ok {
+		sb, ok := b.(*sliderDragState)
+		if !ok || sa == nil || sb == nil {
+			return sa == sb
+		}
+		return sa.values == sb.values && sa.rangeSlider == sb.rangeSlider && sa.token == sb.token
+	}
+	if sa, ok := a.(*splitState); ok {
+		sb, ok := b.(*splitState)
+		if !ok || sa == nil || sb == nil {
+			return sa == sb
+		}
+		return maps.Equal(sa.panes, sb.panes) &&
+			sa.pendingZero == sb.pendingZero &&
+			sa.drag == sb.drag
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 func verifyEditsEqual(a, b *editState) bool {
@@ -804,7 +860,11 @@ func applyVerifyState(dst, before, after *elemState) {
 	}
 	if !reflect.DeepEqual(before.table, after.table) {
 		if dst.table != nil && x.table != nil {
+			liveDrag := dst.table.drag
 			*dst.table = *x.table
+			if liveDrag.token != 0 {
+				dst.table.drag = liveDrag
+			}
 		} else {
 			dst.table = x.table
 		}
@@ -816,7 +876,31 @@ func applyVerifyState(dst, before, after *elemState) {
 			dst.rows = x.rows
 		}
 	}
-	if !reflect.DeepEqual(before.comp, after.comp) {
-		dst.comp = x.comp
+	if !verifyCompsEqual(before.comp, after.comp) {
+		switch cur := dst.comp.(type) {
+		case *sliderDragState:
+			if cur.token != 0 {
+				if xs, ok := x.comp.(*sliderDragState); ok && xs != nil && xs.token == cur.token {
+					cur.values = xs.values
+					break
+				}
+				if _, ok := x.comp.(*sliderDragState); ok {
+					break
+				}
+			}
+			dst.comp = x.comp
+		case *splitState:
+			if cur.drag.token != 0 {
+				if xs, ok := x.comp.(*splitState); ok && xs != nil {
+					liveDrag := cur.drag
+					*cur = *xs
+					cur.drag = liveDrag
+					break
+				}
+			}
+			dst.comp = x.comp
+		default:
+			dst.comp = x.comp
+		}
 	}
 }

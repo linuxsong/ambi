@@ -79,6 +79,7 @@ type postCommitEvent struct {
 	err         error
 	layer       *node
 	cancelState *elemState
+	frozen      *frozenDragEnd
 	ed          *editState
 	onSimple    func(*Cx)
 	onBlur      func(*Cx) bool
@@ -338,22 +339,54 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 	}
 }
 
+// withTempCancelState temporarily exposes an unloaded element's prior state in
+// w.states for the duration of a cancellation callback, removing it on return
+// or panic unless a nested committed frame re-adopted that state.
+func (w *windowRuntime) withTempCancelState(id string, st *elemState, fn func()) {
+	if fn == nil {
+		return
+	}
+	if id == "" || st == nil || w.states == nil || w.states[id] != nil {
+		fn()
+		return
+	}
+	st.setPressed(false)
+	var installedPresentedGen uint64
+	if w.presented != nil {
+		installedPresentedGen = w.presented.gen
+	}
+	w.states[id] = st
+	defer func() {
+		adopted := w.presented != nil &&
+			w.presented.gen > installedPresentedGen &&
+			st.seen == w.presented.gen &&
+			w.presented.byID.get(id) != nil
+		if !adopted && w.states != nil && w.states[id] == st {
+			delete(w.states, id)
+		}
+	}()
+	fn()
+}
+
 func (w *windowRuntime) dispatchPostCommitDragEnd(ev postCommitEvent) {
-	defer w.clearCaptureState(ev.id)
+	defer func() {
+		if !w.interact.isCapturedID(ev.id) {
+			w.clearCaptureState(ev.id)
+		}
+	}()
 	if w.closed || w.hidden || w.frozenTrayPanel() {
 		return
 	}
-	if ev.cancelState != nil && w.states[ev.id] == nil {
-		ev.cancelState.setPressed(false)
-		w.states[ev.id] = ev.cancelState
-		defer func() {
-			if w.states[ev.id] == ev.cancelState {
-				delete(w.states, ev.id)
+	if ev.frozen != nil {
+		w.dispatchFrozenDragEnd(*ev.frozen, 0, true)
+		return
+	}
+	w.withTempCancelState(ev.id, ev.cancelState, func() {
+		if ev.onDrag != nil {
+			ev.onDrag(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.drag)
+			if !w.closed {
+				w.afterHandler(ev.owner, causeEvent, ev.id)
 			}
-		}()
-	}
-	if ev.onDrag != nil {
-		ev.onDrag(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.drag)
-		w.afterHandler(ev.owner, causeEvent, ev.id)
-	}
+		}
+	})
 }

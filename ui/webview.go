@@ -290,17 +290,7 @@ func (h *WebViewHandle) Close() {
 // clearHostInteraction drops sessions owned by the outgoing instance.
 // During commit, syncTextInput updates the platform after publication.
 func (w *windowRuntime) clearHostInteraction(id string) {
-	if w.hostHover == id {
-		w.hostHover = ""
-	}
-	if w.hostCapture == id {
-		w.hostCapture, w.hostCaptureBtn = "", 0
-	}
-	for i := range w.hostScrollLatch {
-		if w.hostScrollLatch[i] == id {
-			w.hostScrollLatch[i] = ""
-		}
-	}
+	w.interact.clearHostSessionForID(id)
 	if w.focus == id {
 		w.clearComposition()
 	}
@@ -466,14 +456,14 @@ func hostLocalPoint(n *node, p Point) (float32, float32) {
 }
 
 func (w *windowRuntime) releaseHostCapture() {
-	id := w.hostCapture
-	btn := w.hostCaptureBtn
+	id := w.interact.host.captureID
+	st := w.interact.host.captureSt
+	btn := w.interact.host.captureBtn
 	if id == "" {
 		return
 	}
-	w.hostCapture = ""
-	w.hostCaptureBtn = 0
-	if w.hosts[id] == nil || !w.hostIsComposited(platform.HostWebView) {
+	w.interact.clearHostCapture()
+	if (st != nil && w.hosts[id] != st) || w.hosts[id] == nil || !w.hostIsComposited(platform.HostWebView) {
 		return
 	}
 	fwd, ok := w.plat.(platform.HostInputForwarder)
@@ -483,15 +473,15 @@ func (w *windowRuntime) releaseHostCapture() {
 	ev := platform.PointerEvent{Kind: platform.PointerUp, Button: btn}
 	if w.presented != nil {
 		if n := w.presented.byID.get(id); n != nil && n.wv != nil {
-			ev.X, ev.Y = hostLocalPoint(n, w.pointerPos)
+			ev.X, ev.Y = hostLocalPoint(n, w.interact.pointerPos)
 		}
 	}
 	fwd.HostPointer(id, ev)
 }
 
 func (w *windowRuntime) leaveHostHover(mods platform.Modifiers) {
-	id := w.takeHostHoverLeave()
-	if id == "" {
+	id, st := w.takeHostHoverLeave()
+	if id == "" || (st != nil && w.hosts[id] != st) {
 		return
 	}
 	if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
@@ -499,20 +489,25 @@ func (w *windowRuntime) leaveHostHover(mods platform.Modifiers) {
 	}
 }
 
-func (w *windowRuntime) takeHostHoverLeave() string {
-	id := w.hostHover
+func (w *windowRuntime) takeHostHoverLeave() (string, *hostState) {
+	id, st := w.interact.host.hoverID, w.interact.host.hoverSt
 	if id == "" {
-		return ""
+		return "", nil
 	}
-	w.hostHover = ""
-	if w.hosts[id] == nil || !w.hostIsComposited(platform.HostWebView) {
-		return ""
+	w.interact.host.hoverID = ""
+	w.interact.host.hoverSt = nil
+	if st == nil {
+		st = w.hosts[id]
 	}
-	return id
+	if st == nil || w.hosts[id] != st || !w.hostIsComposited(platform.HostWebView) {
+		return "", nil
+	}
+	return id, st
 }
 
 type pendingHostIME struct {
 	id string
+	st *hostState
 	ev platform.HostIMEEvent
 }
 
@@ -521,12 +516,13 @@ func (w *windowRuntime) endHostComposition(id string) {
 }
 
 func (w *windowRuntime) endHostCompositionTo(id string, hostIMEs *[]pendingHostIME) {
-	if id == "" || !w.composing || w.hosts[id] == nil || !w.hostIsComposited(platform.HostWebView) {
+	st := w.hosts[id]
+	if id == "" || !w.composing || st == nil || !w.hostIsComposited(platform.HostWebView) {
 		return
 	}
 	ev := platform.HostIMEEvent{Kind: platform.HostIMEPreedit}
 	if hostIMEs != nil {
-		*hostIMEs = append(*hostIMEs, pendingHostIME{id: id, ev: ev})
+		*hostIMEs = append(*hostIMEs, pendingHostIME{id: id, st: st, ev: ev})
 		return
 	}
 	if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
@@ -1628,10 +1624,10 @@ func (w *windowRuntime) hostEvent(id string, raw any) {
 	case platform.WebViewEventCursor:
 		if st.cursor != ev.Cursor || !st.hasCursor {
 			st.cursor, st.hasCursor = ev.Cursor, true
-			if w.plat != nil && w.presented != nil && w.pointerIn && w.scrollDrag == "" && !w.isModalBlocked() {
-				hit := w.presented.hitTest(w.pointerPos)
-				if w.hostCapture != "" {
-					if cn := w.presented.byID.get(w.hostCapture); cn != nil && w.compositedHostForwarder(cn) != nil {
+			if w.plat != nil && w.presented != nil && w.interact.pointerIn && w.interact.scroll.id == "" && !w.isModalBlocked() {
+				hit := w.presented.hitTest(w.interact.pointerPos)
+				if w.interact.hasActiveHostCapture() {
+					if cn := w.presented.byID.get(w.interact.host.captureID); cn != nil && w.compositedHostForwarder(cn) != nil {
 						hit = cn
 					}
 				}

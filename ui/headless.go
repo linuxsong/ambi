@@ -382,7 +382,7 @@ func (h *Headless) pump() {
 	defer func() {
 		h.eachLiveRuntime(func(w *windowRuntime) {
 			w.cancelOwnedFilePanels()
-			w.cancelTextClick()
+			w.retireAllInternal(retireClose)
 			w.clearToasts()
 			w.cancelTasks(nil)
 			w.cancelContext()

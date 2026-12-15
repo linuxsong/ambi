@@ -719,6 +719,9 @@ func (p *trayPanel) openAt(anchor *platform.TrayAnchor) {
 	openGen := p.openGen
 	w.hidden = false
 	w.platHidden = false
+	w.pendingTrayClose = false
+	w.pendingTrayCloseGen = 0
+	w.pendingTrayClosePayload = trayClosePayload{}
 	if p.plat != nil {
 		p.plat.ShowAtTray(anchor)
 	} else {
@@ -781,6 +784,7 @@ func (p *trayPanel) close() {
 	gen := p.closeGen
 	p.fitPendingHeights = nil
 	w := p.rt
+	var payload trayClosePayload
 	if w != nil && !w.closed {
 		// Mark hidden and stop background timers before HidePanel/callbacks so
 		// frozenTrayPanel() is immediately true and teardown cannot schedule
@@ -798,6 +802,15 @@ func (p *trayPanel) close() {
 		if w.app != nil && w.app.executor != nil {
 			w.app.executor.revokeWindow(w)
 		}
+		if w.trayPanelClosingGen(gen) {
+			// Stage 1: pure-memory internal unlock and single frozen payload
+			// capture before the first reentrant platform HidePanel call.
+			payload = trayClosePayload{
+				active: true,
+				gen:    gen,
+				plan:   w.retireAllInternal(retireTrayFreeze),
+			}
+		}
 	}
 	if p.plat != nil {
 		p.plat.HidePanel()
@@ -807,17 +820,20 @@ func (p *trayPanel) close() {
 	}
 	if w != nil && w.trayPanelClosingGen(gen) {
 		if w.producingFrame {
-			// Defer synchronous reset/flush and freeze until the outer
-			// produceFrame() exits so resetForTrayPanelClose() can flush
-			// dismissed layers and pending state changes cleanly.
+			// Defer Stage 2 callback/layer reset and freeze until the outer
+			// produceFrame() exits, carrying the single frozen payload.
 			w.pendingTrayClose = true
 			w.pendingTrayCloseGen = gen
+			w.pendingTrayClosePayload = payload
 		} else {
-			w.resetForTrayPanelClose(gen)
+			w.resetForTrayPanelCloseWith(gen, payload)
+			payload = trayClosePayload{}
 			if w.trayPanelClosingGen(gen) {
 				w.freezeTrayPanelScheduling()
 			}
 		}
+	} else {
+		payload = trayClosePayload{}
 	}
 	if !p.open && p.closeGen == gen && p.opts.OnOpenChange != nil {
 		p.opts.OnOpenChange(false)
@@ -841,6 +857,11 @@ func (p *trayPanel) destroy() {
 	p.fitPendingHeights = nil
 	rt, plat := p.rt, p.plat
 	p.rt, p.plat = nil, nil
+	if rt != nil {
+		rt.pendingTrayClose = false
+		rt.pendingTrayCloseGen = 0
+		rt.pendingTrayClosePayload = trayClosePayload{}
+	}
 	if rt != nil && p.tray != nil && p.tray.app != nil {
 		p.tray.app.trackClosingTrayPanel(rt)
 		defer p.tray.app.untrackClosingTrayPanel(rt)
@@ -867,37 +888,57 @@ func (p *trayPanel) destroy() {
 // overlay layers when hiding a tray popup panel while preserving persistent
 // view and element states.
 func (w *windowRuntime) resetForTrayPanelClose(closeGen uint64) {
-	w.cancelComposition()
-	w.cancelTextClick()
-	w.scrollDrag = ""
-	w.middlePress = ""
-	w.linkPress.id = ""
-	w.suppressPress = false
-	w.pointerIn = false
-	w.hostCapture = ""
-	for i := range w.hostScrollLatch {
-		w.hostScrollLatch[i] = ""
+	payload := trayClosePayload{
+		active: true,
+		gen:    closeGen,
+		plan:   w.retireAllInternal(retireTrayFreeze),
 	}
-	w.leaveHostHover(0)
-	w.cancelDrag()
+	w.resetForTrayPanelCloseWith(closeGen, payload)
+}
+
+func (w *windowRuntime) resetForTrayPanelCloseWith(closeGen uint64, payload trayClosePayload) {
 	if !w.trayPanelClosingGen(closeGen) {
 		return
 	}
-	w.setHoverChain(nil)
-	if !w.trayPanelClosingGen(closeGen) {
-		return
-	}
-	if id := w.releasePress(true); id != "" {
-		if w.presented != nil {
-			if n := w.presented.byID.get(id); n != nil && n.onDrag != nil && !n.disabled {
-				w.drag(n, DragEnd, w.pointerPos)
+	plan := payload.plan
+	if w.plat != nil && plan.hostCompositionID != "" {
+		if (plan.hostCompositionSt == nil || w.hosts[plan.hostCompositionID] == plan.hostCompositionSt) && w.hostIsComposited(platform.HostWebView) {
+			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
+				fwd.HostIME(plan.hostCompositionID, platform.HostIMEEvent{Kind: platform.HostIMEPreedit})
 			}
 		}
+	}
+	if !w.trayPanelClosingGen(closeGen) {
+		return
+	}
+	if w.plat != nil && plan.clearTextInput && w.lastTextInput.active {
+		w.plat.SetTextInput(nil)
+		w.lastTextInput = textInputSyncState{}
+	}
+	if w.plat != nil && plan.hostLeaveID != "" {
+		if (plan.hostLeaveSt == nil || w.hosts[plan.hostLeaveID] == plan.hostLeaveSt) && w.hostIsComposited(platform.HostWebView) {
+			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
+				fwd.HostPointer(plan.hostLeaveID, platform.PointerEvent{Kind: platform.PointerLeave})
+			}
+		}
+	}
+	if !w.trayPanelClosingGen(closeGen) {
+		return
+	}
+	w.applyTeardownPaintAndDirty(&plan)
+	if !w.trayPanelClosingGen(closeGen) {
+		return
+	}
+	if len(plan.hoverLeft) != 0 {
+		w.pointerLeft(plan.hoverLeft, nil)
 		if !w.trayPanelClosingGen(closeGen) {
 			return
 		}
-		if !w.closed && w.capture != id {
-			w.clearCaptureState(id)
+	}
+	if plan.hasDragEnd {
+		w.dispatchFrozenDragEnd(plan.dragEnd, closeGen, false)
+		if !w.trayPanelClosingGen(closeGen) {
+			return
 		}
 	}
 	w.leaveMenuBar()

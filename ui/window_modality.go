@@ -457,60 +457,90 @@ func (w *windowRuntime) interruptForModalBlock() {
 	if w == nil || w.closed {
 		return
 	}
-	// Perform callback-free internal resets first so subsequent user callbacks
-	// see clean transient state and can safely close w without leaving stale
-	// captures or platform hooks behind.
-	w.cancelComposition()
-	w.cancelTextClick()
-	w.cancelDrag()
-	if w.scrollDrag != "" {
-		w.scrollDrag = ""
-		w.scrollDragX = false
-		w.markDirty()
-	}
-	w.middlePress = ""
-	w.linkPress.id = ""
-	w.suppressPress = false
+	wasHidden := w.hidden
+	// Stage 1: callback-free, outbound-free, and frame-schedule-free internal
+	// teardown and payload freeze before any user/platform effects run.
+	plan := w.retireAllInternal(retireModalBlock)
 	w.typed = typeahead{}
-	w.wheelLatch = [2]string{}
-	w.wheelScrolled = false
-	w.hostScrollLatch = [2]string{}
-	w.releaseHostCapture()
-	w.leaveHostHover(0)
-	if w.titleBar != nil {
-		w.titleBar.moveArmed = false
-	}
-	captureID := w.releasePress(true)
-	w.pointerIn = false
-	w.scheduleTooltip("")
-	if w.plat != nil {
-		w.plat.SetCursor(platform.CursorDefault)
-	}
-	w.leaveMenuBar()
-	w.closeFocusedCompletion()
-	w.cancelAllWebPopups()
-	if w.plat != nil && w.keyCapture {
-		w.keyCapture = false
-		w.plat.SetKeyCapture(false)
-	}
 
-	// Run user-visible teardown callbacks with re-entrant close guards after
-	// every step so a callback closing w never delivers later callbacks or
-	// calls into a closed platform window.
-	if captureID != "" {
-		if w.presented != nil {
-			if old := w.presented.byID.get(captureID); old != nil && old.onDrag != nil {
-				w.drag(old, DragEnd, w.pointerPos)
+	// Stage 2: outbound platform resets, host releases (PointerUp -> PointerLeave),
+	// deferred scheduling, and user cancellation callbacks.
+	if w.plat != nil && plan.hostRelease.active {
+		hr := plan.hostRelease
+		if (hr.st == nil || w.hosts[hr.id] == hr.st) && w.hostIsComposited(platform.HostWebView) {
+			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
+				ev := platform.PointerEvent{Kind: platform.PointerUp, Button: hr.btn}
+				if w.presented != nil {
+					if n := w.presented.byID.get(hr.id); n != nil && n.wv != nil {
+						ev.X, ev.Y = hostLocalPoint(n, w.interact.pointerPos)
+					}
+				}
+				fwd.HostPointer(hr.id, ev)
 				if w.closed {
 					return
 				}
 			}
 		}
-		w.clearCaptureState(captureID)
 	}
-	w.setHoverChain(nil)
+	if w.plat != nil && plan.hostLeaveID != "" {
+		if (plan.hostLeaveSt == nil || w.hosts[plan.hostLeaveID] == plan.hostLeaveSt) && w.hostIsComposited(platform.HostWebView) {
+			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
+				fwd.HostPointer(plan.hostLeaveID, platform.PointerEvent{Kind: platform.PointerLeave})
+				if w.closed {
+					return
+				}
+			}
+		}
+	}
+	if w.plat != nil && plan.hostCompositionID != "" {
+		if (plan.hostCompositionSt == nil || w.hosts[plan.hostCompositionID] == plan.hostCompositionSt) && w.hostIsComposited(platform.HostWebView) {
+			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
+				fwd.HostIME(plan.hostCompositionID, platform.HostIMEEvent{Kind: platform.HostIMEPreedit})
+				if w.closed {
+					return
+				}
+			}
+		}
+	}
+	w.scheduleTooltip("")
+	if w.plat != nil {
+		w.plat.SetCursor(platform.CursorDefault)
+	}
+	w.leaveMenuBar()
 	if w.closed {
 		return
+	}
+	w.closeFocusedCompletion()
+	w.cancelAllWebPopups()
+	if w.closed {
+		return
+	}
+	if w.plat != nil && w.keyCapture {
+		w.keyCapture = false
+		w.plat.SetKeyCapture(false)
+		if w.closed {
+			return
+		}
+	}
+	w.applyTeardownPaintAndDirty(&plan)
+	if w.closed {
+		return
+	}
+
+	// Run user-visible teardown callbacks with re-entrant close guards after
+	// every step so a callback closing w never delivers later callbacks or
+	// calls into a closed platform window.
+	if plan.hasDragEnd {
+		w.dispatchFrozenDragEnd(plan.dragEnd, 0, !wasHidden)
+		if w.closed {
+			return
+		}
+	}
+	if len(plan.hoverLeft) != 0 {
+		w.pointerLeft(plan.hoverLeft, nil)
+		if w.closed {
+			return
+		}
 	}
 	w.leaveDateSegment(w.focusedNode(), "")
 	if w.closed {
@@ -743,8 +773,12 @@ func (w *windowRuntime) hideSelf() {
 	if w.closed {
 		return
 	}
-	if captureID := w.releasePress(true); captureID != "" {
-		w.clearCaptureState(captureID)
+	plan := w.retireAllInternal(retireHide)
+	if plan.needDirty {
+		w.markDirty()
+	}
+	if plan.pressPaintID != "" {
+		w.markPaintState(plan.pressPaintID)
 	}
 	w.pauseSurfaceRetry()
 	w.cancelAllWebPopups()
@@ -793,6 +827,8 @@ func (w *windowRuntime) showSelfWithoutFocus() {
 		return
 	}
 	w.hidden = false
+	w.interact.clearHostRetained()
+	w.interact.primary.downButtons = 0
 	if w.hasWebCards() {
 		w.markDirty() // show alerts of WebViews answered while hidden
 	}

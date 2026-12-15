@@ -80,6 +80,15 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	if w.presented == nil || w.closed {
 		return
 	}
+	prevCtx := w.interact.pushDiscreteInputCtx(e)
+	defer w.interact.popDiscreteInputCtx(prevCtx)
+	if e.Kind == platform.PointerDown || e.Kind == platform.PointerUp || e.Kind == platform.PointerCancel {
+		w.interact.recordPointerEdge(e)
+	}
+	if e.Kind == platform.PointerCancel {
+		w.pointerUp(nil, Point{}, e, false)
+		return
+	}
 	if e.Kind == platform.PointerDown || e.Kind == platform.PointerUp {
 		marks, ok := w.prepareDiscreteInput()
 		if !ok {
@@ -98,26 +107,26 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		return
 	}
 	p := Point{e.X, e.Y}
-	w.pointerPos, w.pointerIn = p, e.Kind != platform.PointerLeave
-	w.clearMovedMenuKeyAt(f, p, !w.pointerIn)
-	w.pointerMods = Modifiers(e.Mods)
-	defer func() { w.pointerMods = 0 }()
+	w.interact.pointerPos, w.interact.pointerIn = p, e.Kind != platform.PointerLeave
+	w.clearMovedMenuKeyAt(f, p, !w.interact.pointerIn)
+	w.interact.pointerMods = Modifiers(e.Mods)
+	defer func() { w.interact.pointerMods = 0 }()
 	if w.app.scrollbarPolicyKnown || f.autoHideScrollbars() {
 		defer w.scrollbarPointerChanged(f)
 	}
 	switch e.Kind {
 	case platform.PointerMove:
-		if c := &w.textClick; c.id != "" && c.stop == nil && w.beyondDragThreshold(Point{c.event.X, c.event.Y}, p) {
+		if c := &w.interact.textClick; c.id != "" && c.stop == nil && w.beyondDragThreshold(Point{c.event.X, c.event.Y}, p) {
 			w.cancelTextClick()
 		}
-		if w.linkPress.id != "" && w.beyondDragThreshold(w.linkPress.at, p) {
-			w.linkPress.id = ""
+		if g := &w.interact.primary.gesture; g.linkPressID != "" && w.beyondDragThreshold(g.linkPressAt, p) {
+			g.linkPressID = ""
 		}
 		if w.moveFromTitleBar(p) {
 			return
 		}
-		if w.scrollDrag != "" {
-			if n := f.byID.get(w.scrollDrag); n != nil {
+		if w.interact.scroll.id != "" {
+			if n := f.byID.get(w.interact.scroll.id); n != nil {
 				w.dragScrollbar(f, n, p)
 			}
 			return
@@ -125,8 +134,8 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		if w.dragMove(p) {
 			return
 		}
-		if w.hostCapture != "" {
-			if n := f.byID.get(w.hostCapture); n != nil {
+		if hc := w.interact.host.captureID; hc != "" {
+			if n := f.byID.get(hc); n != nil {
 				if fwd := w.compositedHostForwarder(n); fwd != nil {
 					w.updateCursor(f, n)
 					local := e
@@ -135,22 +144,23 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 					return
 				}
 			}
-			w.hostCapture = ""
+			w.interact.clearHostCapture()
 		}
 		hit := w.updateHover(f, p)
-		if w.menuBarFocus != nil && w.capture == "" {
+		cid := w.interact.captureID()
+		if w.menuBarFocus != nil && cid == "" {
 			w.hoverMenuBar(f, hit)
 		}
 		w.pointerMoved(f, p, Modifiers(e.Mods))
-		if w.capture == "" {
+		if w.interact.captureID() == "" {
 			if fwd := w.compositedHostForwarder(hit); fwd != nil {
-				w.hostHover = hit.id
+				w.interact.setHostHover(hit.id, w.hosts[hit.id])
 				local := e
 				local.X, local.Y = hostLocalPoint(hit, p)
 				fwd.HostPointer(hit.id, local)
 			}
 		}
-		if n := f.byID.get(w.capture); n != nil {
+		if n := f.byID.get(w.interact.captureID()); n != nil {
 			if n.kind == kindTextField {
 				// Beyond a multi-line field's top or bottom the frame
 				// clock scrolls it (autoScroll) and the selection ends on
@@ -158,15 +168,15 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 				at, auto := w.trackAreaSelection(n, p)
 				w.fieldPointer(n, at, true)
 				if ed := w.fieldEdit(n); ed != nil {
-					if w.selectUnit.id == n.id {
-						ed.extendUnit(w.selectUnit, ed.caret)
+					if w.interact.selectUnit.id == n.id {
+						ed.extendUnit(w.interact.selectUnit, ed.caret)
 					}
 					if !auto {
 						w.requestAreaCaret(n, ed, 0)
 					}
 				}
 			}
-			if n.selectable && (w.textClick.id != n.id || w.textClick.stop != nil) {
+			if n.selectable && (w.interact.textClick.id != n.id || w.interact.textClick.stop != nil) {
 				w.textPointer(n, p, true)
 			}
 			if n.onDrag != nil {
@@ -177,8 +187,8 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		w.cancelTextClick()
 		primary := e.Button == platform.ButtonLeft
 		if primary {
-			w.suppressPress = false
-			w.linkPress.id = ""
+			w.interact.primary.gesture.suppressPress = false
+			w.interact.primary.gesture.linkPressID = ""
 		}
 		hit, region, regionNode := f.windowHit(p)
 		w.updateHoverHit(f, hit)
@@ -189,13 +199,13 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			return
 		}
 		if primary {
-			w.suppressPress = suppress
+			w.interact.primary.gesture.suppressPress = suppress
 		}
 		if w.titleBar != nil {
 			if e.Button == platform.ButtonLeft {
 				w.titleBar.moveArmed = false
 			}
-			if region != windowDrag || w.suppressPress || e.Button != platform.ButtonLeft {
+			if region != windowDrag || w.interact.primary.gesture.suppressPress || e.Button != platform.ButtonLeft {
 				w.titleBar.firstPress = time.Time{}
 			}
 		}
@@ -236,8 +246,8 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 					w.leavePreedit(hit.id)
 					w.setFocus(hit.id, false)
 				}
-				w.hostHover = hit.id
-				w.hostCapture, w.hostCaptureBtn = hit.id, e.Button
+				w.interact.setHostHover(hit.id, w.hosts[hit.id])
+				w.interact.setHostCapture(hit.id, w.hosts[hit.id], e.Button)
 				local := e
 				local.X, local.Y = hostLocalPoint(hit, p)
 				fwd.HostPointer(hit.id, local)
@@ -248,7 +258,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			}
 			return
 		}
-		if region == windowDrag && !w.suppressPress {
+		if region == windowDrag && !w.interact.primary.gesture.suppressPress {
 			w.titleBarPress(e, p)
 			return
 		}
@@ -256,15 +266,15 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			return
 		}
 		if e.Button == platform.ButtonMiddle {
-			w.middlePress = ""
+			w.interact.middlePress = ""
 			if t := target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }); t != nil {
-				w.middlePress = t.id
+				w.interact.middlePress = t.id
 				return
 			}
-			if !w.suppressPress {
+			if !w.interact.primary.gesture.suppressPress {
 				if fwd := w.compositedHostForwarder(hit); fwd != nil {
-					w.hostHover = hit.id
-					w.hostCapture, w.hostCaptureBtn = hit.id, e.Button
+					w.interact.setHostHover(hit.id, w.hosts[hit.id])
+					w.interact.setHostCapture(hit.id, w.hosts[hit.id], e.Button)
 					local := e
 					local.X, local.Y = hostLocalPoint(hit, p)
 					fwd.HostPointer(hit.id, local)
@@ -278,20 +288,21 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		if n, axis := f.scrollbarAt(hit, p, true); n != nil {
 			g := f.window(n)
 			q, vis := g.unmap(p), g.visible() // in n's space
+			var grab float32
 			if axis == scrollbarVertical {
 				th := n.thumb(vis)
-				w.scrollGrab = th.Height / 2
+				grab = th.Height / 2
 				if th.Contains(q) {
-					w.scrollGrab = q.Y - th.Y
+					grab = q.Y - th.Y
 				}
 			} else {
 				th := n.hThumb(vis)
-				w.scrollGrab = th.Width / 2
+				grab = th.Width / 2
 				if th.Contains(q) {
-					w.scrollGrab = q.X - th.X
+					grab = q.X - th.X
 				}
 			}
-			w.scrollDrag, w.scrollDragX = n.id, axis == scrollbarHorizontal
+			w.interact.scroll = scrollbarDragState{id: n.id, grab: grab, horizontal: axis == scrollbarHorizontal}
 			w.dragScrollbar(f, n, p)
 			return
 		}
@@ -331,16 +342,16 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		if t == hit && linkText != nil {
 			if linkText.selectable && e.Clicks >= 2 {
 				t = linkText
-			} else if e.Clicks == 1 && !w.suppressPress {
-				w.linkPress.id, w.linkPress.at = t.id, p
+			} else if e.Clicks == 1 && !w.interact.primary.gesture.suppressPress {
+				w.interact.primary.gesture.linkPressID, w.interact.primary.gesture.linkPressAt = t.id, p
 			}
 		}
 		w.armDrag(hit, t, p)
 		if t == nil {
-			if !w.suppressPress {
+			if !w.interact.primary.gesture.suppressPress {
 				if fwd := w.compositedHostForwarder(hit); fwd != nil {
-					w.hostHover = hit.id
-					w.hostCapture, w.hostCaptureBtn = hit.id, e.Button
+					w.interact.setHostHover(hit.id, w.hosts[hit.id])
+					w.interact.setHostCapture(hit.id, w.hosts[hit.id], e.Button)
 					local := e
 					local.X, local.Y = hostLocalPoint(hit, p)
 					fwd.HostPointer(hit.id, local)
@@ -353,29 +364,29 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		}
 		w.capturePress(t)
 		if t.onDrag != nil {
-			w.dragStart = p
+			w.interact.primary.gesture.dragStart = p
 			w.drag(t, DragStart, p)
 		}
 		if t.selectable {
 			w.setSelectionOwner(t.id)
-			w.selectUnit = selectUnit{}
+			w.interact.selectUnit = selectUnit{}
 			w.textPointer(t, p, e.Mods&platform.ModShift != 0)
 			if e.Clicks >= 2 {
-				w.selectUnit = w.textSelection(t).selectClicks(e.Clicks, true, false)
-				w.selectUnit.id = t.id
+				w.interact.selectUnit = w.textSelection(t).selectClicks(e.Clicks, true, false)
+				w.interact.selectUnit.id = t.id
 			}
-			if t.hasTextClick() && t == hit && !w.suppressPress && e.Clicks == 1 && e.Mods == 0 {
+			if t.hasTextClick() && t == hit && !w.interact.primary.gesture.suppressPress && e.Clicks == 1 && e.Mods == 0 {
 				w.beginTextClick(t, p)
 			}
 		}
 		if t.kind == kindTextField {
 			w.setSelectionOwner("")
 			w.fieldPointer(t, p, e.Mods&platform.ModShift != 0)
-			w.selectUnit = selectUnit{}
+			w.interact.selectUnit = selectUnit{}
 			if ed := w.fieldEdit(t); ed != nil {
 				if e.Clicks >= 2 && t.tf != nil {
-					w.selectUnit = ed.selectClicks(e.Clicks, t.tf.multiline, t.tf.secure)
-					w.selectUnit.id = t.id
+					w.interact.selectUnit = ed.selectClicks(e.Clicks, t.tf.multiline, t.tf.secure)
+					w.interact.selectUnit.id = t.id
 				}
 				w.requestAreaCaret(t, ed, 0)
 			}
@@ -390,10 +401,8 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 }
 
 func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, deliver bool) {
-	if w.hostCapture != "" && e.Button == w.hostCaptureBtn {
-		id := w.hostCapture
-		w.hostCapture, w.hostCaptureBtn = "", 0
-		if deliver {
+	if id, hostSt, shouldForward, matched := w.interact.matchHostUp(e.Button); matched {
+		if shouldForward && deliver && f != nil && (hostSt == nil || w.hosts[id] == hostSt) {
 			if n := f.byID.get(id); n != nil {
 				if fwd := w.compositedHostForwarder(n); fwd != nil {
 					local := e
@@ -413,9 +422,9 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, de
 		return
 	}
 	if e.Button == platform.ButtonMiddle {
-		id := w.middlePress
-		w.middlePress = ""
-		if deliver {
+		id := w.interact.middlePress
+		w.interact.middlePress = ""
+		if deliver && f != nil {
 			if n := f.byID.get(id); n != nil && !n.disabled && !n.isBusy() && n.onMiddle != nil {
 				if hit := f.hitTest(p); hit != nil && f.contains(n, hit) {
 					n.onMiddle(w.nodeContext(n))
@@ -425,42 +434,64 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, de
 		}
 		return
 	}
-	suppressed, linkPress := w.suppressPress, w.linkPress
-	w.suppressPress, w.linkPress.id = false, ""
-	if w.scrollDrag != "" {
-		w.scrollDrag, w.scrollDragX = "", false
+	if w.interact.scroll.id != "" {
+		w.interact.primary.gesture.suppressPress = false
+		w.interact.primary.gesture.linkPressID = ""
+		w.interact.scroll = scrollbarDragState{}
 		return
 	}
 	if deliver && w.dragRelease(p) {
+		w.interact.primary.gesture.suppressPress = false
+		w.interact.primary.gesture.linkPressID = ""
 		return
 	}
-	if !deliver && w.dnd != nil && !w.dnd.external {
+	if !deliver && w.interact.dnd != nil && !w.interact.dnd.external {
 		w.endDrag(false)
 	}
-	if w.capture == "" {
+	if w.interact.captureID() == "" {
+		w.interact.primary.gesture.suppressPress = false
+		w.interact.primary.gesture.linkPressID = ""
 		return
 	}
-	id := w.releasePress(true)
 	if !deliver {
-		w.clearCaptureState(id)
-		w.cancelTextClick()
+		id := w.interact.captureID()
+		gs := w.interact.primary.gesture
+		if w.endSelectingInternal(id) {
+			w.markDirty()
+		}
+		if w.unlockGestureMemory(id, nil, gs.unlock, gs.token) {
+			w.markDirty()
+		}
+		if n := w.presentedNode(id); n.pressStyle() {
+			w.markPaintState(id)
+		}
+		w.interact.primary.gesture = gestureState{}
+		w.cancelTextClickInternal()
 		return
 	}
+	id, gs, selDirty := w.beginNormalUp()
+	if selDirty {
+		w.markDirty()
+	}
+	if n := w.presentedNode(id); n.pressStyle() {
+		w.markPaintState(id)
+	}
+	defer w.finishNormalUp(gs.token)
 	n := f.byID.get(id)
 	if n != nil && n.onDrag != nil && !n.disabled {
 		w.drag(n, DragEnd, p)
+		if !w.canContinueGesture(gs.token) {
+			return
+		}
 	}
-	if w.capture == "" {
-		w.clearCaptureState(id)
-	}
-	if suppressed {
+	if gs.suppressPress {
 		return
 	}
 	hit := f.hitTest(p)
 	w.releaseTextClick(f, id, hit, p)
 	if n != nil && !n.disabled && !n.isBusy() && hit != nil && f.contains(n, hit) {
 		if n.activatable() {
-			if f.richLinkParent(n) == nil || linkPress.id == id && !w.beyondDragThreshold(linkPress.at, p) {
+			if f.richLinkParent(n) == nil || gs.linkPressID == id && !w.beyondDragThreshold(gs.linkPressAt, p) {
 				w.activate(n)
 			}
 		}
@@ -503,7 +534,7 @@ func (w *windowRuntime) beyondDragThreshold(from, to Point) bool {
 }
 
 func (w *windowRuntime) capturePress(n *node) {
-	w.areaDrag = areaSelectionDrag{}
+	w.interact.areaDrag = areaSelectionDrag{}
 	press := n.pressStyle()
 	st := w.states[n.id]
 	if st == nil && press {
@@ -512,24 +543,24 @@ func (w *windowRuntime) capturePress(n *node) {
 	if st != nil {
 		st.setPressed(true)
 	}
-	w.capture = n.id
+	hasTrigger := w.interact.inputCtx.active && w.interact.inputCtx.kind == platform.PointerDown
+	w.interact.armCapture(n.id, w.interact.inputCtx.triggerBtn, hasTrigger, w.interact.pointerPos)
 	if press {
 		w.markPaintState(n.id)
 	}
 }
 
 func (w *windowRuntime) releasePress(endSelection bool) string {
-	id := w.capture
+	id := w.interact.captureID()
 	if id == "" {
 		return ""
 	}
-	w.capture = ""
+	gs := w.interact.primary.gesture
 	if endSelection {
 		w.endSelecting(id)
 	}
-	if st := w.states[id]; st != nil {
-		st.setPressed(false)
-	}
+	w.unlockGestureMemory(id, nil, gs.unlock, gs.token)
+	w.interact.primary.gesture = gestureState{}
 	if n := w.presentedNode(id); n.pressStyle() {
 		w.markPaintState(id)
 	}
@@ -543,15 +574,17 @@ func (w *windowRuntime) updateHover(f *frame, p Point) *node {
 }
 
 func (w *windowRuntime) updateHoverHit(f *frame, hit *node) {
-	if w.hostHover != "" && w.hostCapture == "" && (hit == nil || hit.id != w.hostHover) {
-		w.leaveHostHover(platform.Modifiers(w.pointerMods))
+	if hh := w.interact.host.hoverID; hh != "" && !w.interact.hasActiveHostCapture() && (hit == nil || hit.id != hh) {
+		w.leaveHostHover(platform.Modifiers(w.interact.pointerMods))
 	}
-	var chain []string
+	chain := w.interact.hover.scratch[:0]
 	for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
 		if n.id != "" {
 			chain = append(chain, n.id)
 		}
 	}
+	w.interact.hover.scratch = chain[:0]
+	w.interact.hover.scratchOwned = true
 	w.setHoverChain(chain)
 	tip := ""
 	for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
@@ -570,7 +603,7 @@ func (w *windowRuntime) updateCursor(f *frame, hit *node) {
 	if w.plat == nil {
 		return
 	}
-	if n, _ := f.scrollbarAt(hit, w.pointerPos, true); n != nil && n.multilineField() {
+	if n, _ := f.scrollbarAt(hit, w.interact.pointerPos, true); n != nil && n.multilineField() {
 		// Over its scrollbar a text field shows the arrow, not the I-beam.
 		w.plat.SetCursor(platform.Cursor(CursorDefault))
 		return
@@ -633,10 +666,15 @@ func (w *windowRuntime) hideTooltip() {
 }
 
 func (w *windowRuntime) setHoverChain(chain []string) {
-	if slices.Equal(chain, w.hoverChain) {
+	owned := w.interact.hover.scratchOwned
+	w.interact.hover.scratchOwned = false
+	if slices.Equal(chain, w.interact.hover.chain) {
 		return
 	}
-	old := w.hoverChain
+	if owned {
+		chain = slices.Clone(chain)
+	}
+	old := w.interact.hover.chain
 	left, entered := hoverChanges(old, chain)
 	for _, id := range left {
 		if st := w.states[id]; st != nil {
@@ -655,7 +693,7 @@ func (w *windowRuntime) setHoverChain(chain []string) {
 		}
 		w.scheduleHoverInvalidation(id)
 	}
-	w.hoverChain = chain
+	w.interact.hover.chain = chain
 	if len(left) != 0 {
 		w.pointerLeft(old, chain)
 	}
@@ -673,8 +711,12 @@ func (w *windowRuntime) scheduleHoverInvalidation(id string) {
 
 func (w *windowRuntime) drag(n *node, phase DragPhase, p Point) {
 	f := w.presented
+	start := w.interact.primary.gesture.dragStart
+	if phase == DragEnd && w.interact.normalUp.active && w.interact.normalUp.id == n.id {
+		start = w.interact.normalUp.dragStart
+	}
 	l, s := f.local(n, p), n.localSize(f.scale)
-	n.onDrag(w.nodeContext(n), DragEvent{Phase: phase, X: p.X, Y: p.Y, DX: p.X - w.dragStart.X, DY: p.Y - w.dragStart.Y,
+	n.onDrag(w.nodeContext(n), DragEvent{Phase: phase, X: p.X, Y: p.Y, DX: p.X - start.X, DY: p.Y - start.Y,
 		LocalX: l.X, LocalY: l.Y, Width: s.Width, Height: s.Height})
 	w.afterHandler(n.owner, causeEvent, n.id)
 }
@@ -685,16 +727,16 @@ func (w *windowRuntime) dragScrollbar(f *frame, n *node, p Point) {
 	g := f.window(n)
 	p, vis := g.unmap(p), g.visible()
 	if n.multilineField() && n.disabled {
-		w.scrollDrag = "" // disabled while dragging
+		w.interact.scroll = scrollbarDragState{} // disabled while dragging
 		return
 	}
 	st := w.state(n.id)
 	w.interruptScroll(n, st)
-	if w.scrollDragX {
+	if w.interact.scroll.horizontal {
 		track, ok := n.hScrollbar(vis)
 		th := n.hThumb(vis)
 		if span := track.Width - th.Width; ok && span > 0 {
-			st.setScrollX(clampf(n.scrollMin.X+(p.X-w.scrollGrab-track.X)/span*n.scrollSpanX(), n.scrollMin.X, n.scrollMax.X))
+			st.setScrollX(clampf(n.scrollMin.X+(p.X-w.interact.scroll.grab-track.X)/span*n.scrollSpanX(), n.scrollMin.X, n.scrollMax.X))
 			w.markDirty()
 		}
 		return
@@ -702,7 +744,7 @@ func (w *windowRuntime) dragScrollbar(f *frame, n *node, p Point) {
 	track, ok := n.scrollbar(vis)
 	th := n.thumb(vis)
 	if span := track.Height - th.Height; ok && span > 0 {
-		st.setScrollY(clampf(n.scrollMin.Y+(p.Y-w.scrollGrab-track.Y)/span*n.scrollSpanY(), n.scrollMin.Y, n.scrollMax.Y))
+		st.setScrollY(clampf(n.scrollMin.Y+(p.Y-w.interact.scroll.grab-track.Y)/span*n.scrollSpanY(), n.scrollMin.Y, n.scrollMax.Y))
 		w.markDirty()
 	}
 }
@@ -1481,7 +1523,7 @@ func (w *windowRuntime) key(pe platform.KeyEvent) bool {
 		if e.Mods&(ModCmd|ModCtrl) == 0 {
 			if fwd := w.compositedHostForwarder(fn); fwd != nil {
 				if e.Key == KeyEscape && e.Mods == 0 {
-					if w.dnd != nil && w.dnd.active {
+					if d := w.interact.dnd; d != nil && d.active {
 						w.cancelDrag()
 						return true
 					}
@@ -1494,9 +1536,11 @@ func (w *windowRuntime) key(pe platform.KeyEvent) bool {
 			return false
 		}
 	}
-	if e.Key == "escape" && e.Mods == 0 && w.dnd != nil && !w.dnd.external && w.dnd.active {
-		w.cancelDrag()
-		return true
+	if e.Key == "escape" && e.Mods == 0 {
+		if d := w.interact.dnd; d != nil && !d.external && d.active {
+			w.cancelDrag()
+			return true
+		}
 	}
 	if e.Key == "escape" && e.Mods == 0 && (w.escapeSearch(fn) || w.escapeRangeCalendar(fn) || w.escapeMenuBar() || w.dismissTopLayer()) {
 		return true

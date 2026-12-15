@@ -1,0 +1,1396 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+func testSliderDragOf(st *elemState) *sliderDragState {
+	if st == nil {
+		return nil
+	}
+	d, _ := st.comp.(*sliderDragState)
+	return d
+}
+
+func TestInteractionStage1StructSizes(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("struct size guard targets 64-bit platforms")
+	}
+	wantNode := uintptr(232)
+	if frameMetricsEnabled {
+		wantNode = 248
+	}
+	checks := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"node", unsafe.Sizeof(node{}), wantNode},
+		{"elemState", unsafe.Sizeof(elemState{}), 160},
+		{"nodeBuild", unsafe.Sizeof(nodeBuild{}), 872},
+		{"DivElement", unsafe.Sizeof(DivElement{}), 992},
+		{"Style", unsafe.Sizeof(Style{}), 312},
+	}
+	for _, tc := range checks {
+		if tc.got != tc.want {
+			t.Errorf("sizeof(%s) = %d, want %d", tc.name, tc.got, tc.want)
+		}
+	}
+}
+
+func TestInteractionStage1SinglePointerControlTokens(t *testing.T) {
+	t.Run("Split_reentrant_teardown_in_change_and_snapCollapse", func(t *testing.T) {
+		size, weight := float32(100), float32(1)
+		collapsed := false
+		modalOpened := false
+		var modalWin *Window
+		var paneAEnds, paneBEnds []float32
+		var paneBChanges []float32
+
+		var h *Headless
+		v := newView(func(cx *Cx) Element {
+			return Split("w",
+				Pane("a", nil).Size(size).MinSize(60).Collapsible().Collapsed(collapsed).
+					OnCollapse(func(cx *Cx, closed bool) {
+						collapsed = closed
+						cx.Window().Hide()
+					}).
+					OnResize(func(cx *Cx, px float32) {
+						size = px
+						if !modalOpened && px <= 85 {
+							modalOpened = true
+							modalWin = h.app.OpenWindow(WindowOptions{
+								Title:  "Modal",
+								Parent: h.Window(),
+								Kind:   WindowKindDialog,
+								Modal:  WindowModalityWindow,
+							}, emptyView())
+						}
+					}).
+					OnResizeEnd(func(cx *Cx, px float32) {
+						paneAEnds = append(paneAEnds, px)
+					}),
+				Pane("b", nil).Flex(weight).
+					OnResize(func(cx *Cx, w float32) {
+						paneBChanges = append(paneBChanges, w)
+						weight = w
+					}).
+					OnResizeEnd(func(cx *Cx, w float32) {
+						paneBEnds = append(paneBEnds, w)
+					}),
+				Pane("c", nil),
+			)
+		})
+		h = headless(t, v)
+
+		// Opening a modal inside Pane("a") OnResize stops h.change before Pane("b") OnResize runs.
+		h.PressAt(103, 50)
+		h.MoveAt(83, 50)
+		if !modalOpened || len(paneBChanges) != 0 {
+			t.Fatalf("expected modal interrupt before peer report: modalOpened=%v paneBChanges=%v", modalOpened, paneBChanges)
+		}
+		if len(paneAEnds) != 1 || paneAEnds[0] != 80 || len(paneBEnds) != 1 || paneBEnds[0] != 1 {
+			t.Fatalf("frozen split end mismatch after modal interrupt: paneAEnds=%v paneBEnds=%v", paneAEnds, paneBEnds)
+		}
+		h.do(func() {
+			if got := h.w.interact.captureID(); got != "" {
+				t.Fatalf("capture leaked after modal interrupt: %q", got)
+			}
+			st := h.w.states["w"].comp.(*splitState)
+			if st.drag.dividerID != "" || st.drag.token != 0 {
+				t.Fatalf("split drag lock not cleared on modal interrupt: %+v", st.drag)
+			}
+		})
+		h.MoveAt(70, 50)
+		h.ReleaseAt(70, 50)
+		if len(paneAEnds) != 1 || len(paneBEnds) != 1 {
+			t.Fatalf("extra split end events after modal interrupt: a=%v b=%v", paneAEnds, paneBEnds)
+		}
+
+		// Closing modal and starting a snap-close that calls Window.Hide in OnCollapse stops cleanly.
+		h.do(func() { modalWin.Close() })
+		h.Settle()
+		paneAEnds, paneBEnds, paneBChanges = nil, nil, nil
+		size = 100
+		weight = 1
+		h.do(func() {
+			st := h.w.states["w"].comp.(*splitState)
+			st.panes = make(map[string]splitPaneMemory)
+			h.w.invalidate(v)
+		})
+		p := mustBounds(t, h, "w/a-divider").Center()
+		h.PressAt(p.X, p.Y)
+		h.MoveAt(20, p.Y) // below min/2 (30): triggers snapCollapse -> OnCollapse -> Hide()
+		if !collapsed || h.Window().Visible() {
+			t.Fatalf("snapCollapse OnCollapse did not hide window: collapsed=%v visible=%v", collapsed, h.Window().Visible())
+		}
+		h.do(func() {
+			if got := h.w.interact.captureID(); got != "" {
+				t.Fatalf("capture leaked after Hide in OnCollapse: %q", got)
+			}
+			st := h.w.states["w"].comp.(*splitState)
+			if st.drag.dividerID != "" {
+				t.Fatalf("split drag lock survived Hide in OnCollapse: %+v", st.drag)
+			}
+		})
+		if len(paneAEnds) != 0 || len(paneBEnds) != 0 {
+			t.Fatalf("unexpected OnResizeEnd on hidden window: a=%v b=%v", paneAEnds, paneBEnds)
+		}
+
+		// Normal PointerUp where endPanes[0].onResizeEnd opens a modal stops before endPanes[1].onResizeEnd.
+		h.do(func() { h.Window().Activate() })
+		h.Settle()
+		collapsed = false
+		size = 100
+		weight = 1
+		paneAEnds, paneBEnds = nil, nil
+		h.do(func() {
+			st := h.w.states["w"].comp.(*splitState)
+			st.panes = make(map[string]splitPaneMemory)
+			h.w.invalidate(v)
+		})
+		h2EndModal := false
+		var h2 *Headless
+		v2 := newView(func(cx *Cx) Element {
+			return Split("w2",
+				Pane("a", nil).Size(100).MinSize(60).
+					OnResizeEnd(func(cx *Cx, px float32) {
+						paneAEnds = append(paneAEnds, px)
+						if !h2EndModal {
+							h2EndModal = true
+							h2.app.OpenWindow(WindowOptions{
+								Title:  "EndModal",
+								Parent: h2.Window(),
+								Kind:   WindowKindDialog,
+								Modal:  WindowModalityWindow,
+							}, emptyView()).Close()
+						}
+					}),
+				Pane("b", nil).Flex(1).
+					OnResizeEnd(func(cx *Cx, w float32) {
+						paneBEnds = append(paneBEnds, w)
+					}),
+				Pane("c", nil),
+			)
+		})
+		h2 = headless(t, v2)
+		p2 := mustBounds(t, h2, "w2/a-divider").Center()
+		h2.PressAt(p2.X, p2.Y)
+		h2.MoveAt(p2.X+12, p2.Y)
+		h2.ReleaseAt(p2.X+12, p2.Y)
+		if !h2EndModal || len(paneAEnds) != 1 {
+			t.Fatalf("expected pane A end to run and trigger modal: modal=%v a=%v", h2EndModal, paneAEnds)
+		}
+		if len(paneBEnds) != 0 {
+			t.Fatalf("pane B OnResizeEnd ran despite modal interrupt in pane A OnResizeEnd: %v", paneBEnds)
+		}
+		noErrors(t, h)
+		noErrors(t, h2)
+	})
+
+	t.Run("Table_resize_normal_up_and_cancel", func(t *testing.T) {
+		var resizes []float32
+		var dragUnlockedInCallback bool
+		var captureEmptyInCallback bool
+		var h *Headless
+		v := newView(func(cx *Cx) Element {
+			return Table("t", Slice(tableRows(2), tableKey),
+				TextCol("a", "A", tableKey).Width(100),
+				TextCol("b", "B", tableKey).Width(100),
+			).OnColumnResize(func(cx *Cx, col int, width float32) {
+				resizes = append(resizes, width)
+				captureEmptyInCallback = h.w.interact.captureID() == ""
+				dragUnlockedInCallback = h.w.states["t"].table.drag == (tableResize{})
+			}).Grow(1)
+		})
+		h = headless(t, v)
+		p := mustBounds(t, h, "t/header/a/resize").Center()
+		h.PressAt(p.X, p.Y)
+		h.MoveAt(p.X+20, p.Y)
+		// Final coordinate sample at PointerUp adds another +10 -> 130.
+		h.ReleaseAt(p.X+30, p.Y)
+		if len(resizes) == 0 || !near(resizes[len(resizes)-1], 130) {
+			t.Fatalf("table normal Up did not sample final coordinate: resizes=%v", resizes)
+		}
+		if !captureEmptyInCallback || !dragUnlockedInCallback {
+			t.Fatalf("table OnResize saw locked state: captureEmpty=%v dragUnlocked=%v",
+				captureEmptyInCallback, dragUnlockedInCallback)
+		}
+
+		// Uncontrolled table cancelled via PointerCancel preserves prior width with zero recalculation.
+		hu := headless(t, newView(func(cx *Cx) Element {
+			return Table("tu", Slice(tableRows(2), tableKey),
+				TextCol("a", "A", tableKey).Width(100),
+				TextCol("b", "B", tableKey).Width(100),
+			).Grow(1)
+		}))
+		pu := mustBounds(t, hu, "tu/header/a/resize").Center()
+		hu.Drag(pu.X, pu.Y, pu.X+15, pu.Y)
+		pu = mustBounds(t, hu, "tu/header/a/resize").Center()
+		hu.PressAt(pu.X, pu.Y)
+		hu.MoveAt(pu.X+25, pu.Y)
+		hu.do(func() {
+			hu.w.pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+			if hu.w.interact.captureID() != "" {
+				t.Fatalf("PointerCancel retained table capture %q", hu.w.interact.captureID())
+			}
+			if d := hu.w.states["tu"].table.drag; d != (tableResize{}) {
+				t.Fatalf("PointerCancel retained table drag %+v", d)
+			}
+		})
+		hu.Settle()
+		if w := mustBounds(t, hu, "tu/header/a").Width; !near(w, 115) {
+			t.Fatalf("cancelled uncontrolled table width = %v, want 115", w)
+		}
+		noErrors(t, h)
+		noErrors(t, hu)
+	})
+
+	t.Run("Slider_and_RangeSlider_reentrant_normalUp_and_frozen_cancel", func(t *testing.T) {
+		val := float32(10)
+		var ends []float32
+		var clearedBeforeEnd bool
+		var h *Headless
+		v := newView(func(cx *Cx) Element {
+			return Slider("s", val, 0, 100).Step(10).Width(216).
+				OnChange(func(_ *Cx, v float32) { val = v }).
+				OnChangeEnd(func(_ *Cx, v float32) {
+					ends = append(ends, v)
+					clearedBeforeEnd = h.w.interact.captureID() == "" && testSliderDragOf(h.w.states["s"]) == nil
+				})
+		})
+		h = headless(t, v)
+		b := mustBounds(t, h, "s")
+		xFor := func(v float32) float32 { return b.X + sliderKnob/2 + v/100*200 }
+		y := b.Y + b.Height/2
+		h.PressAt(xFor(50), y)
+		h.MoveAt(xFor(70), y)
+		// Final sample at PointerUp jumps to 90 before OnChangeEnd.
+		h.ReleaseAt(xFor(90), y)
+		if !slices.Equal(ends, []float32{90}) || !clearedBeforeEnd {
+			t.Fatalf("slider normal Up ends=%v want [90], clearedBeforeEnd=%v", ends, clearedBeforeEnd)
+		}
+
+		// Modal opened inside RangeSlider OnChange during PointerMove stops and delivers frozen range without recalculation.
+		rsStart, rsEnd := float32(20), float32(80)
+		var rsEnds [][2]float32
+		var rsModal *Window
+		var hrs *Headless
+		vrs := newView(func(cx *Cx) Element {
+			return RangeSlider("rs", rsStart, rsEnd, 0, 100).Step(10).Width(216).
+				OnChange(func(_ *Cx, a, b float32) {
+					rsStart, rsEnd = a, b
+					if a == 40 && rsModal == nil {
+						rsModal = hrs.app.OpenWindow(WindowOptions{
+							Title:  "RSModal",
+							Parent: hrs.Window(),
+							Kind:   WindowKindDialog,
+							Modal:  WindowModalityWindow,
+						}, emptyView())
+					}
+				}).
+				OnChangeEnd(func(_ *Cx, a, b float32) {
+					rsEnds = append(rsEnds, [2]float32{a, b})
+				})
+		})
+		hrs = headless(t, vrs)
+		br := mustBounds(t, hrs, "rs")
+		y = br.Y + br.Height/2
+		xForR := func(v float32) float32 { return br.X + sliderKnob/2 + v/100*200 }
+		hrs.PressAt(xForR(20), y)
+		hrs.MoveAt(xForR(40), y)
+		// Mutate props after freeze; modal block must have frozen [40 80].
+		rsStart, rsEnd = 5, 95
+		hrs.MoveAt(xForR(60), y)
+		hrs.ReleaseAt(xForR(60), y)
+		if !slices.Equal(rsEnds, [][2]float32{{40, 80}}) {
+			t.Fatalf("RangeSlider frozen end = %v, want [[40 80]]", rsEnds)
+		}
+		hrs.do(func() {
+			if hrs.w.interact.captureID() != "" || testSliderDragOf(hrs.w.states["rs"]) != nil {
+				t.Fatalf("RangeSlider left capture=%q drag=%+v", hrs.w.interact.captureID(), testSliderDragOf(hrs.w.states["rs"]))
+			}
+			rsModal.Close()
+		})
+		noErrors(t, h)
+		noErrors(t, hrs)
+	})
+}
+
+func TestInteractionStage1SameIDHotReplacement(t *testing.T) {
+	// 1. Slider -> Tabs, Slider -> NumberField, RangeSlider -> Split with identical IDs.
+	t.Run("Slider_to_Tabs_and_NumberField_and_RangeSlider_to_Split", func(t *testing.T) {
+		mode := 0 // 0=Slider, 1=Tabs, 2=NumberField, 3=RangeSlider, 4=Split
+		var slEnds []float32
+		var rsEnds [][2]float32
+		var numVal float64 = 42
+		v := newView(func(cx *Cx) Element {
+			switch mode {
+			case 0:
+				return Slider("ctrl", 20, 0, 100).Step(10).Width(216).
+					OnChangeEnd(func(_ *Cx, val float32) { slEnds = append(slEnds, val) })
+			case 1:
+				return Tabs("ctrl", "a").Tab("a", "A").Tab("b", "B")
+			case 2:
+				return NumberField("ctrl", numVal).OnChange(func(_ *Cx, n float64) { numVal = n })
+			case 3:
+				return RangeSlider("ctrl", 20, 80, 0, 100).Step(10).Width(216).
+					OnChangeEnd(func(_ *Cx, a, b float32) { rsEnds = append(rsEnds, [2]float32{a, b}) })
+			default:
+				return Split("ctrl", Pane("a", nil).Size(100), Pane("b", nil))
+			}
+		})
+		h := headless(t, v)
+		b := mustBounds(t, h, "ctrl")
+		xFor := func(val float32) float32 { return b.X + sliderKnob/2 + val/100*200 }
+		y := b.Y + b.Height/2
+
+		// Slider -> Tabs preserves *tabsState in w.states["ctrl"].comp.
+		h.PressAt(xFor(50), y)
+		h.MoveAt(xFor(70), y)
+		update(h, v, func() { mode = 1 })
+		if !slices.Equal(slEnds, []float32{70}) {
+			t.Fatalf("Slider -> Tabs ends = %v, want [70]", slEnds)
+		}
+		h.do(func() {
+			if h.w.interact.captureID() != "" {
+				t.Fatalf("Slider -> Tabs kept capture %q", h.w.interact.captureID())
+			}
+			if _, ok := h.w.states["ctrl"].comp.(*tabsState); !ok {
+				t.Fatalf("Slider -> Tabs clobbered tabsState: %T", h.w.states["ctrl"].comp)
+			}
+		})
+
+		// Reset to Slider -> NumberField.
+		slEnds = nil
+		update(h, v, func() { mode = 0 })
+		b = mustBounds(t, h, "ctrl")
+		y = b.Y + b.Height/2
+		h.PressAt(xFor(30), y)
+		h.MoveAt(xFor(60), y)
+		update(h, v, func() { mode = 2 })
+		if !slices.Equal(slEnds, []float32{60}) {
+			t.Fatalf("Slider -> NumberField ends = %v, want [60]", slEnds)
+		}
+		h.do(func() {
+			if testSliderDragOf(h.w.states["ctrl"]) != nil {
+				t.Fatalf("Slider -> NumberField leaked sliderDragState")
+			}
+		})
+
+		// RangeSlider -> Split preserves *splitState while retiring RangeSlider.
+		update(h, v, func() { mode = 3 })
+		b = mustBounds(t, h, "ctrl")
+		y = b.Y + b.Height/2
+		h.PressAt(xFor(20), y)
+		h.MoveAt(xFor(30), y)
+		update(h, v, func() { mode = 4 })
+		if !slices.Equal(rsEnds, [][2]float32{{30, 80}}) {
+			t.Fatalf("RangeSlider -> Split ends = %v, want [[30 80]]", rsEnds)
+		}
+		h.do(func() {
+			if _, ok := h.w.states["ctrl"].comp.(*splitState); !ok {
+				t.Fatalf("RangeSlider -> Split clobbered splitState: %T", h.w.states["ctrl"].comp)
+			}
+		})
+		noErrors(t, h)
+	})
+
+	// 2. Editor completion list replacement retires pressed row capture without losing editor state.
+	t.Run("Editor_completion_replacement_retires_row_capture", func(t *testing.T) {
+		release := make(chan struct{})
+		value := "init"
+		h := headless(t, newView(func(*Cx) Element {
+			return Div().Padding(10).Child(Editor("q", value).Width(300).
+				OnChange(func(_ *Cx, s string) { value = s }).
+				Complete(func(_ *Cx, r *CompletionRequest) {
+					r.Show([]Completion{{Label: "first"}})
+					r.Go(func(ctx context.Context) []Completion {
+						select {
+						case <-release:
+							return []Completion{{Label: "second"}}
+						case <-ctx.Done():
+							return nil
+						}
+					})
+				}))
+		}))
+		h.Focus("q")
+		const row = "q/completions/0"
+		p, err := h.center(row)
+		must(t, err)
+		var oldClick func(*Cx)
+		h.do(func() {
+			oldClick = h.w.presentedNode(row).onClick
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+			if h.w.interact.captureID() != row {
+				t.Fatalf("capture = %q, want %q", h.w.interact.captureID(), row)
+			}
+		})
+		close(release)
+		h.Settle()
+		if rows := rowsOf(h, "q"); !slices.Equal(rows, []string{"second"}) {
+			t.Fatalf("completion rows = %v, want [second]", rows)
+		}
+		h.do(func() {
+			if h.w.interact.captureID() != "" {
+				t.Fatalf("replacement did not retire completion row capture: %q", h.w.interact.captureID())
+			}
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+			oldClick(nil)
+		})
+		if value != "init" || h.Focused() != "q" {
+			t.Fatalf("stale completion accepted or focus lost: value=%q focus=%q", value, h.Focused())
+		}
+		noErrors(t, h)
+	})
+}
+
+func TestInteractionStage1ModalCascadeAndIMEFlushBaseline(t *testing.T) {
+	// Verify flush-abort Hide preserves parent-child cascade hiding, modal clearing,
+	// and IME preedit settlement with zero leaked capture.
+	value := ""
+	needHideOnFlush := false
+	var h *Headless
+	var child *Window
+	v := newView(func(cx *Cx) Element {
+		b := Div().ID("b").Focusable().Width(100).Height(32).
+			FocusStyle(func(s *Style) { s.Height(40) }).
+			OnSizeChange(func(cx *Cx, _ Size) {
+				if needHideOnFlush {
+					needHideOnFlush = false
+					h.Window().Hide()
+				}
+			})
+		return Div().ID("root").Column().Child(
+			TextField("tf", value).Width(200).OnChange(func(_ *Cx, s string) { value = s }),
+			b,
+		)
+	})
+	h = headless(t, v)
+	h.do(func() {
+		child = h.app.OpenWindow(WindowOptions{
+			Title:  "Child",
+			Parent: h.Window(),
+			Kind:   WindowKindUtility,
+		}, emptyView())
+	})
+	h.Focus("root/tf")
+	var preeditActive bool
+	h.do(func() {
+		h.w.preeditInput("测试", 6)
+		preeditActive = h.w.composing
+	})
+	if !preeditActive {
+		t.Fatal("expected composing=true before discrete click away")
+	}
+	bPt := mustBounds(t, h, "root/b").Center()
+	h.do(func() {
+		// PointerDown settles preedit and dirties focus layout (discreteInputPending).
+		// PointerUp flushes that pending state and triggers Hide inside flushDiscreteInput.
+		needHideOnFlush = true
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: bPt.X, Y: bPt.Y, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: bPt.X, Y: bPt.Y, Clicks: 1})
+	})
+	if h.Window().Visible() {
+		t.Fatal("parent window stayed visible after flush-abort Hide")
+	}
+	var childHidden, childCascade, composing bool
+	var capID string
+	h.do(func() {
+		childHidden = child.rt.hidden
+		childCascade = child.rt.hiddenByParent
+		composing = h.w.composing
+		capID = h.w.interact.captureID()
+	})
+	if !childHidden || !childCascade {
+		t.Fatalf("child cascade hide lost under flush-abort Hide: hidden=%v hiddenByParent=%v",
+			childHidden, childCascade)
+	}
+	if composing || capID != "" {
+		t.Fatalf("IME/capture leaked after flush-abort Hide: composing=%v capture=%q", composing, capID)
+	}
+	h.do(func() {
+		h.Window().Activate()
+	})
+	if !child.Visible() {
+		t.Fatal("child window did not restore after parent Activate")
+	}
+	noErrors(t, h)
+}
+
+func TestInteractionStage1TrayClosePayloadReentrancy(t *testing.T) {
+	fonts, err := text.NewFontSystem(text.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("InFrameCloseDeliversSingleFrozenPayloadOnExit", func(t *testing.T) {
+		p := &fakeTrayPanelPlatform{}
+		app := newApp(p, fonts)
+		var tr *Tray
+		armClose := false
+		closedDuringFrame := false
+		var dragEnds []DragEvent
+		panelView := newView(func(cx *Cx) Element {
+			list := Div().ID("list").Column().OverflowYScroll().Height(80).OnScroll(func(cx *Cx, _ ScrollInfo) {
+				if armClose && !closedDuringFrame {
+					armClose = false
+					closedDuringFrame = true
+					tr.ClosePanel()
+				}
+			})
+			for i := range 10 {
+				list.Child(Div().ID(fmt.Sprintf("r-%d", i)).Height(30).Shrink(0))
+			}
+			return Div().ID("root").Column().Child(
+				Div().ID("dragger").Height(30).OnDrag(func(_ *Cx, e DragEvent) {
+					if e.Phase == DragEnd {
+						dragEnds = append(dragEnds, e)
+					}
+				}),
+				list,
+			)
+		})
+		tr, err := app.NewTray(TrayOptions{
+			Icon:  trayIcon(),
+			Panel: &TrayPanelOptions{Width: 300, Height: 240, Root: panelView},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tr.Close()
+		tr.OpenPanel()
+		rt := tr.panel.rt
+		fp := p.panels[0]
+		rt.produceFrame(true)
+
+		dn := rt.presentedNode("root/dragger")
+		startPt := dn.bounds.Center()
+		movePt := Point{startPt.X + 14, startPt.Y + 4}
+		(*platformHandler)(rt).Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: startPt.X, Y: startPt.Y, Clicks: 1})
+		(*platformHandler)(rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: movePt.X, Y: movePt.Y})
+
+		// Verify HidePanel fires BEFORE frozen DragEnd is delivered on produceFrame exit.
+		hideSawZeroDragEnds := false
+		fp.onHide = func() {
+			hideSawZeroDragEnds = len(dragEnds) == 0
+		}
+		listNode := rt.presentedNode("root/list")
+		armClose = true
+		(*platformHandler)(rt).Scroll(platform.ScrollEvent{
+			X: listNode.bounds.X + 10, Y: listNode.bounds.Y + 10, DY: 60,
+		})
+		rt.produceFrame(true)
+
+		if !closedDuringFrame || !hideSawZeroDragEnds {
+			t.Fatalf("unexpected order: closedDuringFrame=%v hideSawZeroDragEnds=%v", closedDuringFrame, hideSawZeroDragEnds)
+		}
+		if len(dragEnds) != 1 || dragEnds[0].X != movePt.X || dragEnds[0].DX != 14 {
+			t.Fatalf("in-frame frozen dragEnds = %+v, want 1 event at (%v, DX=14)", dragEnds, movePt)
+		}
+		if rt.pendingTrayClose || rt.pendingTrayCloseGen != 0 || rt.pendingTrayClosePayload.active {
+			t.Fatalf("pending tray close payload leaked after frame exit: pending=%v gen=%d active=%v",
+				rt.pendingTrayClose, rt.pendingTrayCloseGen, rt.pendingTrayClosePayload.active)
+		}
+	})
+
+	t.Run("InFrameReentrantOpenPanelTruncatesFrozenPayload", func(t *testing.T) {
+		p := &fakeTrayPanelPlatform{}
+		app := newApp(p, fonts)
+		var tr *Tray
+		armClose := false
+		reopened := false
+		dragEndCount := 0
+		panelView := newView(func(cx *Cx) Element {
+			list := Div().ID("list").Column().OverflowYScroll().Height(80).OnScroll(func(cx *Cx, _ ScrollInfo) {
+				if armClose {
+					armClose = false
+					tr.ClosePanel()
+				}
+			})
+			for i := range 10 {
+				list.Child(Div().ID(fmt.Sprintf("r-%d", i)).Height(30).Shrink(0))
+			}
+			return Div().ID("root").Column().Child(
+				Div().ID("dragger").Height(30).OnDrag(func(_ *Cx, e DragEvent) {
+					if e.Phase == DragEnd {
+						dragEndCount++
+					}
+				}),
+				list,
+			)
+		})
+		tr, err := app.NewTray(TrayOptions{
+			Icon: trayIcon(),
+			Panel: &TrayPanelOptions{
+				Width: 300, Height: 240, Root: panelView,
+				OnOpenChange: func(open bool) {
+					if !open && !reopened && tr.panel.closeGen > 0 {
+						// Re-open inside close OnOpenChange after HidePanel/closeGen advance.
+						reopened = true
+						tr.OpenPanel()
+					}
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tr.Close()
+		tr.OpenPanel()
+		rt := tr.panel.rt
+		rt.produceFrame(true)
+
+		dn := rt.presentedNode("root/dragger")
+		(*platformHandler)(rt).Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: dn.bounds.Center().X, Y: dn.bounds.Center().Y, Clicks: 1})
+		listNode := rt.presentedNode("root/list")
+		armClose = true
+		(*platformHandler)(rt).Scroll(platform.ScrollEvent{
+			X: listNode.bounds.X + 10, Y: listNode.bounds.Y + 10, DY: 60,
+		})
+		rt.produceFrame(true)
+
+		if !reopened || !tr.PanelOpen() || rt.hidden {
+			t.Fatalf("reentrant OpenPanel failed: reopened=%v open=%v hidden=%v", reopened, tr.PanelOpen(), rt.hidden)
+		}
+		if rt.pendingTrayClose || rt.pendingTrayCloseGen != 0 || rt.pendingTrayClosePayload.active {
+			t.Fatalf("reopened tray panel retained stale pending payload: %+v", rt.pendingTrayClosePayload)
+		}
+		if dragEndCount != 0 {
+			t.Fatalf("stale frozen DragEnd fired after reentrant reopen: count=%d", dragEndCount)
+		}
+	})
+
+	t.Run("ProduceFramePanicClearsPendingTrayClosePayload", func(t *testing.T) {
+		p := &fakeTrayPanelPlatform{}
+		app := newApp(p, fonts)
+		var tr *Tray
+		armPanic := false
+		panelView := newView(func(cx *Cx) Element {
+			list := Div().ID("list").Column().OverflowYScroll().Height(80).OnScroll(func(cx *Cx, _ ScrollInfo) {
+				if armPanic {
+					armPanic = false
+					tr.ClosePanel()
+					panic("synthetic produceFrame panic")
+				}
+			})
+			for i := range 10 {
+				list.Child(Div().ID(fmt.Sprintf("r-%d", i)).Height(30).Shrink(0))
+			}
+			return Div().ID("root").Column().Child(
+				Div().ID("dragger").Height(30).OnDrag(func(*Cx, DragEvent) {}),
+				list,
+			)
+		})
+		tr, err := app.NewTray(TrayOptions{
+			Icon:  trayIcon(),
+			Panel: &TrayPanelOptions{Width: 300, Height: 240, Root: panelView},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tr.Close()
+		tr.OpenPanel()
+		rt := tr.panel.rt
+		rt.produceFrame(true)
+		dn := rt.presentedNode("root/dragger")
+		(*platformHandler)(rt).Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: dn.bounds.Center().X, Y: dn.bounds.Center().Y, Clicks: 1})
+		listNode := rt.presentedNode("root/list")
+		armPanic = true
+		(*platformHandler)(rt).Scroll(platform.ScrollEvent{
+			X: listNode.bounds.X + 10, Y: listNode.bounds.Y + 10, DY: 60,
+		})
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			rt.produceFrame(true)
+		}()
+		if recovered == nil {
+			t.Fatal("expected panic from OnScroll during produceFrame")
+		}
+		if rt.producingFrame || rt.pendingTrayClose || rt.pendingTrayCloseGen != 0 || rt.pendingTrayClosePayload.active {
+			t.Fatalf("panic unwind leaked frame/tray close state: producing=%v pending=%v gen=%d payloadActive=%v",
+				rt.producingFrame, rt.pendingTrayClose, rt.pendingTrayCloseGen, rt.pendingTrayClosePayload.active)
+		}
+	})
+}
+
+type axHookCompositedWindow struct {
+	*headlessCompositedWindow
+	onAX func()
+}
+
+func (w *axHookCompositedWindow) PublishesAccessibility() bool { return true }
+func (w *axHookCompositedWindow) SetAccessibility(n *platform.AXNode) {
+	if w.onAX != nil {
+		w.onAX()
+	}
+	w.headlessCompositedWindow.SetAccessibility(n)
+}
+
+func TestInteractionStage1HostDeliveryMatrix(t *testing.T) {
+	t.Run("ModalBlockDeliversPointerUpBeforePointerLeave", func(t *testing.T) {
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("root").Size(300).Child(WebView("wv").Width(200).Height(140))
+		})
+		cw := newHeadlessCompositedWindow()
+		h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 300, compositedHost: cw})
+		defer h.Close()
+
+		p := mustBounds(t, h, "root/wv").Center()
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+			cw.resetForwarded()
+			h.app.OpenWindow(WindowOptions{
+				Title:  "Modal",
+				Parent: h.Window(),
+				Kind:   WindowKindDialog,
+				Modal:  WindowModalityWindow,
+			}, emptyView()).Close()
+		})
+		if len(cw.pointers) != 2 ||
+			cw.pointers[0].ev.Kind != platform.PointerUp || cw.pointers[0].ev.Button != platform.ButtonLeft ||
+			cw.pointers[1].ev.Kind != platform.PointerLeave {
+			t.Fatalf("modal block host order = %+v, want [PointerUp(Left), PointerLeave]", cw.pointers)
+		}
+		h.do(func() {
+			if h.w.interact.hostHoverID() != "" || h.w.interact.hostMatchedCaptureID() != "" || h.w.interact.hasActiveHostCapture() {
+				t.Fatalf("host session leaked after modal block: hover=%q matched=%q active=%v",
+					h.w.interact.hostHoverID(), h.w.interact.hostMatchedCaptureID(), h.w.interact.hasActiveHostCapture())
+			}
+		})
+		noErrors(t, h)
+	})
+
+	t.Run("SameIDConfigReplacementZeroForwarding", func(t *testing.T) {
+		ephemeral := false
+		v := newView(func(cx *Cx) Element {
+			wv := WebView("wv").Width(200).Height(140)
+			if ephemeral {
+				wv.Ephemeral()
+			}
+			return Div().ID("root").Size(300).Child(wv)
+		})
+		cw := newHeadlessCompositedWindow()
+		h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 300, compositedHost: cw})
+		defer h.Close()
+
+		p := mustBounds(t, h, "root/wv").Center()
+		var oldHost *hostState
+		h.do(func() {
+			oldHost = h.w.hosts["root/wv"]
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+		})
+		update(h, v, func() { ephemeral = true })
+		h.do(func() {
+			newHost := h.w.hosts["root/wv"]
+			if newHost == nil || newHost == oldHost {
+				t.Fatalf("expected config change to allocate fresh hostState")
+			}
+			cw.resetForwarded()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X + 10, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: p.X + 10, Y: p.Y})
+			// Hover move after capture clearance can update hover, so release move/up must not target stale capture.
+			for _, ev := range cw.pointers {
+				if ev.ev.Kind == platform.PointerUp {
+					t.Fatalf("stale PointerUp forwarded to replaced host instance: %+v", cw.pointers)
+				}
+			}
+			if h.w.interact.hasActiveHostCapture() || h.w.interact.hostMatchedCaptureID() != "" {
+				t.Fatalf("stale capture survived config replacement: matched=%q active=%v",
+					h.w.interact.hostMatchedCaptureID(), h.w.interact.hasActiveHostCapture())
+			}
+		})
+		noErrors(t, h)
+	})
+
+	t.Run("RightHostFlushAbortRetainsMinimalMatchUntilSilentUpOrActivate", func(t *testing.T) {
+		hideOnFlush := false
+		var h *Headless
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Size(300).Child(
+				WebView("wv").Width(200).Height(120).
+					FocusStyle(func(s *Style) { s.Height(110) }),
+				Div().ID("btn").Focusable().Width(100).Grow(1).OnSizeChange(func(cx *Cx, _ Size) {
+					if hideOnFlush {
+						hideOnFlush = false
+						h.Window().Hide()
+					}
+				}),
+			)
+		})
+		cw := newHeadlessCompositedWindow()
+		h = NewHeadless(v, HeadlessOptions{Width: 300, Height: 300, compositedHost: cw})
+		defer h.Close()
+
+		wp := mustBounds(t, h, "root/wv").Center()
+		bp := mustBounds(t, h, "root/btn").Center()
+		// 1. Right press focuses and captures WebView host (FocusStyle invalidates layout ->
+		// discreteInputPending = true); Left PointerDown enters flushDiscreteInput -> Hide().
+		var activeAfterHide bool
+		var matchedAfterHide string
+		var silentPointers []headlessHostPointer
+		var matchedAfterUp string
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wp.X, Y: wp.Y})
+			hideOnFlush = true
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, X: wp.X, Y: wp.Y, Clicks: 1})
+			cw.resetForwarded()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: bp.X, Y: bp.Y, Clicks: 1})
+
+			activeAfterHide = h.w.interact.hasActiveHostCapture()
+			matchedAfterHide = h.w.interact.hostMatchedCaptureID()
+
+			// Right PointerUp matches retained entry silently without forwarding to platform host.
+			cw.resetForwarded()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonRight, X: wp.X, Y: wp.Y})
+			silentPointers = slices.Clone(cw.pointers)
+			matchedAfterUp = h.w.interact.hostMatchedCaptureID()
+		})
+		if activeAfterHide {
+			t.Fatal("flush-abort Hide did not clear active host capture")
+		}
+		if matchedAfterHide != "root/wv" {
+			t.Fatalf("hostMatchedCaptureID = %q, want root/wv", matchedAfterHide)
+		}
+		if len(silentPointers) != 0 {
+			t.Fatalf("silent flush-abort release forwarded events: %+v", silentPointers)
+		}
+		if matchedAfterUp != "" {
+			t.Fatalf("hostMatchedCaptureID leaked after silent Right Up: %q", matchedAfterUp)
+		}
+
+		// 2. Activate clears retained host match even before Right PointerUp arrives.
+		h.do(func() { h.Window().Activate() })
+		h.Settle()
+		h.do(func() { h.w.setFocus("", false) })
+		h.Settle()
+		wp = mustBounds(t, h, "root/wv").Center()
+		bp = mustBounds(t, h, "root/btn").Center()
+		var retainedBeforeActivate, matchedAfterActivate string
+		var activeAfterActivate bool
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wp.X, Y: wp.Y})
+			hideOnFlush = true
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, X: wp.X, Y: wp.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: bp.X, Y: bp.Y, Clicks: 1})
+			retainedBeforeActivate = h.w.interact.hostMatchedCaptureID()
+			h.Window().Activate()
+			matchedAfterActivate = h.w.interact.hostMatchedCaptureID()
+			activeAfterActivate = h.w.interact.hasActiveHostCapture()
+		})
+		if retainedBeforeActivate != "root/wv" {
+			t.Fatalf("expected retained host capture before Activate, got %q", retainedBeforeActivate)
+		}
+		if matchedAfterActivate != "" || activeAfterActivate {
+			t.Fatalf("Activate did not clear retained host match: matched=%q active=%v",
+				matchedAfterActivate, activeAfterActivate)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("SetAccessibilityReentrancyWebViewCloseGuardsStaleLeave", func(t *testing.T) {
+		showWV := true
+		baseCW := newHeadlessCompositedWindow()
+		cw := &axHookCompositedWindow{headlessCompositedWindow: baseCW}
+		var h *Headless
+		v := newView(func(cx *Cx) Element {
+			root := Div().ID("root").Column().Size(300)
+			if showWV {
+				root.Child(WebView("wv").KeepAlive().Width(200).Height(120))
+			} else {
+				root.Child(Text("gone"))
+			}
+			return root
+		})
+		h = NewHeadless(v, HeadlessOptions{Width: 300, Height: 300, compositedHost: baseCW})
+		defer h.Close()
+
+		wp := mustBounds(t, h, "root/wv").Center()
+		h.do(func() {
+			h.w.plat = cw
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wp.X, Y: wp.Y})
+			if h.w.interact.hostHoverID() != "root/wv" {
+				t.Fatalf("expected host hover root/wv, got %q", h.w.interact.hostHoverID())
+			}
+		})
+		closedInAX := false
+		cw.onAX = func() {
+			if !closedInAX && showWV == false {
+				closedInAX = true
+				(&Cx{w: h.w, view: v}).WebView("wv").Close()
+			}
+		}
+		cw.resetForwarded()
+		update(h, v, func() { showWV = false })
+		if !closedInAX {
+			t.Fatal("SetAccessibility hook did not trigger")
+		}
+		h.do(func() {
+			for _, ev := range cw.pointers {
+				if ev.id == "root/wv" {
+					t.Fatalf("forwarded %+v to closed WebView host after SetAccessibility Close()", ev)
+				}
+			}
+			if h.w.interact.hostHoverID() != "" || h.w.interact.hostMatchedCaptureID() != "" {
+				t.Fatalf("closed host left interaction state: hover=%q matched=%q",
+					h.w.interact.hostHoverID(), h.w.interact.hostMatchedCaptureID())
+			}
+		})
+		noErrors(t, h)
+	})
+}
+
+func TestInteractionStage1IsolationAndReCaptureLeaks(t *testing.T) {
+	t.Run("VerificationCloneIsolatesInteractAndTitleBar", func(t *testing.T) {
+		stopCalls := 0
+		w := &windowRuntime{
+			app:      newApp(nil, nil),
+			states:   map[string]*elemState{"a": {hovered: true, pressed: true}},
+			hosts:    map[string]*hostState{"wv": {}},
+			titleBar: &titleBarState{moveArmed: true, firstPress: time.Now()},
+		}
+		sp := &splitState{drag: splitAdjustment{dividerID: "a", token: 1}}
+		w.interact = interactionLedger{
+			nextToken: 2,
+			primary: pointerSlot{
+				active: true,
+				id:     primaryPointerID,
+				gesture: gestureState{
+					token: 1,
+					id:    "a",
+					kind:  gestureSplit,
+					unlock: gestureUnlock{
+						kind:  unlockSplit,
+						split: sp,
+					},
+				},
+			},
+			hover: hoverOwnership{chain: []string{"a", "root"}},
+			host: hostSession{
+				hoverID:    "wv",
+				hoverSt:    w.hosts["wv"],
+				captureID:  "wv",
+				captureSt:  w.hosts["wv"],
+				captureBtn: platform.ButtonLeft,
+				buttons:    buttonLeftMask,
+			},
+			textClick: pendingTextClick{
+				id:   "txt",
+				stop: func() { stopCalls++ },
+			},
+		}
+
+		cl := w.verificationClone()
+		if cl.interact.textClick.stop != nil {
+			t.Fatal("verificationClone copied production textClick.stop timer cancel hook")
+		}
+		if cl.interact.primary.gesture.unlock != (gestureUnlock{}) {
+			t.Fatalf("verificationClone kept production unlock pointer: %+v", cl.interact.primary.gesture.unlock)
+		}
+		if cl.interact.host.captureSt == w.hosts["wv"] || cl.interact.host.captureSt != cl.hosts["wv"] {
+			t.Fatal("verificationClone did not remap host session pointers to cloned hosts")
+		}
+		if cl.titleBar == w.titleBar || !cl.titleBar.moveArmed {
+			t.Fatal("verificationClone shared titleBar pointer or lost moveArmed snapshot")
+		}
+		// Mutating clone interact and titleBar leaves original untouched.
+		cl.cancelTextClickInternal()
+		cl.interact.hover.chain[0] = "mutated"
+		cl.titleBar.moveArmed = false
+		cl.interact.clearAllHostSessions()
+		if stopCalls != 0 || w.interact.textClick.stop == nil {
+			t.Fatal("clone cancel invoked or cleared production textClick.stop")
+		}
+		if w.interact.hover.chain[0] != "a" || !w.titleBar.moveArmed || w.interact.host.captureID != "wv" {
+			t.Fatal("clone mutation leaked into production interact or titleBar")
+		}
+	})
+
+	t.Run("WithTempCancelStateNestedReadoptionAndPanic", func(t *testing.T) {
+		w := &windowRuntime{
+			states:    make(map[string]*elemState),
+			presented: &frame{gen: 1, byID: nodeIndex{base: map[string]*node{}}},
+		}
+		st := &elemState{pressed: true, ver: 1}
+		// 1. Standard cancellation removes temporary state on return and on panic.
+		w.withTempCancelState("gone", st, func() {
+			if w.states["gone"] != st || st.pressed {
+				t.Fatal("withTempCancelState did not expose unpressed temp state")
+			}
+		})
+		if w.states["gone"] != nil {
+			t.Fatal("withTempCancelState did not delete uninstalled temp state")
+		}
+		func() {
+			defer func() { _ = recover() }()
+			w.withTempCancelState("gone", st, func() {
+				if w.states["gone"] != st {
+					t.Fatal("missing temp state before panic")
+				}
+				panic("boom")
+			})
+		}()
+		if w.states["gone"] != nil {
+			t.Fatal("withTempCancelState leaked temp state on panic")
+		}
+
+		// 2. Nested commit that re-adopts the same element state preserves w.states[id].
+		w.withTempCancelState("reborn", st, func() {
+			nextFrame := &frame{
+				gen:  2,
+				byID: nodeIndex{base: map[string]*node{"reborn": {nodeBuild: &nodeBuild{id: "reborn"}}}},
+			}
+			st.seen = 2
+			w.presented = nextFrame
+		})
+		if w.states["reborn"] != st {
+			t.Fatalf("withTempCancelState deleted nested re-adopted state: got %v", w.states["reborn"])
+		}
+	})
+
+	t.Run("ReCapture_100_cycles_zero_leaks", func(t *testing.T) {
+		show := true
+		mode := 0
+		v := newView(func(cx *Cx) Element {
+			if !show {
+				return Div().ID("empty").Size(200)
+			}
+			if mode%2 == 0 {
+				return Slider("ctrl", 20, 0, 100).Width(216).OnChangeEnd(func(*Cx, float32) {})
+			}
+			return Split("split", Pane("a", nil).Size(100).OnResizeEnd(func(*Cx, float32) {}), Pane("b", nil))
+		})
+		h := headless(t, v)
+		for i := range 100 {
+			mode = i
+			show = true
+			h.do(func() { h.w.invalidate(v) })
+			var id string
+			if i%2 == 0 {
+				id = "ctrl"
+			} else {
+				id = "split/a-divider"
+			}
+			p := mustBounds(t, h, id).Center()
+			h.PressAt(p.X, p.Y)
+			h.MoveAt(p.X+15, p.Y)
+			update(h, v, func() { show = false })
+			h.ReleaseAt(p.X+15, p.Y)
+		}
+		h.do(func() {
+			if len(h.w.postCommit) != 0 {
+				t.Fatalf("postCommit leaked entries: %d", len(h.w.postCommit))
+			}
+			if h.w.interact.captureID() != "" || h.w.interact.normalUp.active {
+				t.Fatalf("interact leaked state after 100 cycles: capture=%q normalUp=%+v",
+					h.w.interact.captureID(), h.w.interact.normalUp)
+			}
+			if len(h.w.interact.hover.chain) > 2 {
+				t.Fatalf("hover chain grew unexpectedly: %v", h.w.interact.hover.chain)
+			}
+		})
+		noErrors(t, h)
+	})
+}
+
+func TestInteractionStage1AllocBaselines(t *testing.T) {
+	if frameMetricsEnabled || verifyBuildMode() {
+		t.Skip("alloc guard targets standard non-metric non-verification builds")
+	}
+
+	// 1 & 2: Pointer move & hover transitions inside a warmed window.
+	t.Run("PointerMoveAndHoverSwitch", func(t *testing.T) {
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("root").Row().Gap(10).Padding(10).Child(
+				Div().ID("a").Size(60).HoverStyle(func(s *Style) { s.Background(RGB(0xeeeeee)) }),
+				Div().ID("b").Size(60).HoverStyle(func(s *Style) { s.Background(RGB(0xdddddd)) }),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 120})
+		defer h.Close()
+		if h.w.verifyIncremental || h.w.verifyNotify {
+			t.Skip("alloc guard targets non-verification runs")
+		}
+		pa := mustBounds(t, h, "root/a").Center()
+		pb := mustBounds(t, h, "root/b").Center()
+
+		var sameMoveAllocs, hoverSwitchAllocs float64
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pa.X, Y: pa.Y})
+			sameMoveAllocs = testing.AllocsPerRun(50, func() {
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pa.X + 1, Y: pa.Y})
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pa.X, Y: pa.Y})
+			})
+			hoverSwitchAllocs = testing.AllocsPerRun(20, func() {
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pb.X, Y: pb.Y})
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pa.X, Y: pa.Y})
+			})
+		})
+		if sameMoveAllocs != 0 {
+			t.Fatalf("steady pointer move allocs = %v, want 0", sameMoveAllocs)
+		}
+		if hoverSwitchAllocs > 8 {
+			t.Fatalf("hover switch allocs = %v, exceeds baseline cap", hoverSwitchAllocs)
+		}
+	})
+
+	// 3: Scrollbar thumb continuous drag move must allocate 0 per event.
+	t.Run("ScrollbarDragMove", func(t *testing.T) {
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("scroll").Column().Width(140).Height(100).Shrink(0).OverflowYScroll().
+				Child(Div().Width(120).Height(500).Shrink(0))
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 140})
+		defer h.Close()
+		if h.w.verifyIncremental || h.w.verifyNotify {
+			t.Skip("alloc guard targets non-verification runs")
+		}
+		var allocs float64
+		var barFound bool
+		h.do(func() {
+			n := h.w.presentedNode("scroll")
+			bar, ok := n.scrollbar(h.w.presented.window(n).visible())
+			if !ok {
+				return
+			}
+			barFound = true
+			sx := bar.X + bar.Width/2
+			sy := bar.Y + 12
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: sx, Y: sy})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: sx, Y: sy, Clicks: 1})
+			allocs = testing.AllocsPerRun(40, func() {
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: sx, Y: sy + 18})
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: sx, Y: sy + 8})
+			})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: sx, Y: sy + 8})
+		})
+		if !barFound {
+			t.Fatal("missing scrollbar track")
+		}
+		if allocs > 1 {
+			t.Fatalf("scrollbar drag move allocs = %v, want <= 1", allocs)
+		}
+	})
+
+	// 4 & 5 & 6: Split continuous drag, steady commit, and cold unlock registration.
+	t.Run("SplitDragSteadyCommitAndUnlock", func(t *testing.T) {
+		size := float32(100)
+		v := newView(func(cx *Cx) Element {
+			return Split("w",
+				Pane("a", nil).Size(size).MinSize(40).MaxSize(180).
+					OnResize(func(_ *Cx, val float32) { size = val }).
+					OnResizeEnd(func(*Cx, float32) {}),
+				Pane("b", nil),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 120})
+		defer h.Close()
+		if h.w.verifyIncremental || h.w.verifyNotify {
+			t.Skip("alloc guard targets non-verification runs")
+		}
+		p := mustBounds(t, h, "w/a-divider").Center()
+		var moveAllocs, unlockAllocs, commitAllocs float64
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+			moveAllocs = testing.AllocsPerRun(20, func() {
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X + 10, Y: p.Y})
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X + 20, Y: p.Y})
+			})
+			// Cold unlock registration helper alone allocates 0 on value ledger.
+			splitSt := h.w.states["w"].comp.(*splitState)
+			tok := h.w.interact.activeTokenFor("w/a-divider")
+			unlockAllocs = testing.AllocsPerRun(20, func() {
+				h.w.interact.bindSplitUnlock(tok, splitSt)
+			})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: p.X + 20, Y: p.Y})
+		})
+		h.Settle()
+		h.do(func() {
+			h.w.repaint = true
+			h.w.needsFrame = true
+			h.w.produceFrame(true)
+			f := h.w.presented
+			commitAllocs = testing.AllocsPerRun(20, func() {
+				f.repainted = true
+				h.w.commit(f)
+			})
+		})
+		if moveAllocs > 8 {
+			t.Fatalf("split continuous drag move allocs = %v, exceeds baseline cap", moveAllocs)
+		}
+		if unlockAllocs != 0 {
+			t.Fatalf("bindSplitUnlock allocs = %v, want 0", unlockAllocs)
+		}
+		if commitAllocs != 0 {
+			t.Fatalf("no-interrupt commit allocs = %v, want 0", commitAllocs)
+		}
+	})
+
+	// 7: Repeated mount/drag/unmount settle reaches clean bounded state with 0 steady postCommit.
+	t.Run("ColdInterruptAndDrainReuse", func(t *testing.T) {
+		show := true
+		v := newView(func(cx *Cx) Element {
+			if !show {
+				return Div().ID("empty").Size(200)
+			}
+			return Div().ID("dragger").Size(100).OnDrag(func(*Cx, DragEvent) {})
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 120})
+		defer h.Close()
+		if h.w.verifyIncremental || h.w.verifyNotify {
+			t.Skip("alloc guard targets non-verification runs")
+		}
+		for range 5 {
+			show = true
+			h.do(func() { h.w.invalidate(v) })
+			p := mustBounds(t, h, "dragger").Center()
+			h.PressAt(p.X, p.Y)
+			update(h, v, func() { show = false })
+			h.ReleaseAt(p.X, p.Y)
+		}
+		h.do(func() {
+			if cap(h.w.postCommit) > postQueueShrinkCap || len(h.w.postCommit) != 0 {
+				t.Fatalf("postCommit capacity/len abnormal after cancel drains: len=%d cap=%d",
+					len(h.w.postCommit), cap(h.w.postCommit))
+			}
+		})
+	})
+}
+
+func BenchmarkInteractionStage1MoveAndHover(b *testing.B) {
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("root").Row().Gap(10).Padding(10).Child(
+			Div().ID("a").Size(60).HoverStyle(func(s *Style) { s.Background(RGB(0xeeeeee)) }),
+			Div().ID("b").Size(60).HoverStyle(func(s *Style) { s.Background(RGB(0xdddddd)) }),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 120})
+	defer h.Close()
+	pa := Point{40, 40}
+	pb := Point{110, 40}
+	b.Run("SteadyMove", func(b *testing.B) {
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pa.X, Y: pa.Y})
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				x := pa.X
+				if i&1 == 1 {
+					x++
+				}
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: x, Y: pa.Y})
+			}
+		})
+	})
+	b.Run("HoverSwitch", func(b *testing.B) {
+		h.do(func() {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				p := pa
+				if i&1 == 1 {
+					p = pb
+				}
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+			}
+		})
+	})
+}
+
+func BenchmarkInteractionStage1DragAndCommit(b *testing.B) {
+	b.Run("ScrollbarDragMove", func(b *testing.B) {
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("scroll").Column().Width(140).Height(100).Shrink(0).OverflowYScroll().
+				Child(Div().Width(120).Height(500).Shrink(0))
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 140})
+		defer h.Close()
+		h.do(func() {
+			n := h.w.presentedNode("scroll")
+			bar, ok := n.scrollbar(h.w.presented.window(n).visible())
+			if !ok {
+				b.Fatal("missing scrollbar")
+			}
+			sx, sy := bar.X+bar.Width/2, bar.Y+12
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: sx, Y: sy})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: sx, Y: sy, Clicks: 1})
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				y := sy + float32((i%20)+2)
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: sx, Y: y})
+			}
+			b.StopTimer()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: sx, Y: sy})
+		})
+	})
+	b.Run("SplitDragMove", func(b *testing.B) {
+		size := float32(100)
+		v := newView(func(cx *Cx) Element {
+			return Split("w",
+				Pane("a", nil).Size(size).MinSize(40).MaxSize(180).
+					OnResize(func(_ *Cx, val float32) { size = val }),
+				Pane("b", nil),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 120})
+		defer h.Close()
+		h.do(func() {
+			p := h.w.presentedNode("w/a-divider").bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X + float32(i%15), Y: p.Y})
+			}
+			b.StopTimer()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: p.X, Y: p.Y})
+		})
+	})
+	b.Run("NoInterruptCommit", func(b *testing.B) {
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("root").Width(200).Height(120).Child(Text("steady"))
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 120})
+		defer h.Close()
+		h.do(func() {
+			f := h.w.presented
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				f.repainted = true
+				h.w.commit(f)
+			}
+		})
+	})
+	b.Run("ColdRetireModalUnlock", func(b *testing.B) {
+		v := newView(func(cx *Cx) Element {
+			return Slider("s", 10, 0, 100).Width(216)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 240, Height: 120})
+		defer h.Close()
+		h.do(func() {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				tok := h.w.interact.armCapture("s", platform.ButtonLeft, true, Point{})
+				h.w.interact.bindSliderUnlock(tok, &sliderDragState{token: tok}, false)
+				_ = h.w.retireAllInternal(retireModalBlock)
+			}
+		})
+	})
+}

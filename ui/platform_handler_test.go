@@ -16,14 +16,14 @@ func TestPointerCancelReleasesSliderWithoutCommit(t *testing.T) {
 		handler := (*platformHandler)(h.w)
 		e := platform.PointerEvent{Kind: platform.PointerDown, X: b.X + b.Width/2, Y: b.Y + b.Height/2, Clicks: 1}
 		handler.Pointer(e)
-		if h.w.capture != "s" {
+		if h.w.interact.captureID() != "s" {
 			t.Fatal("slider did not capture press")
 		}
 		e.Kind = platform.PointerCancel
 		handler.Pointer(e)
 		_, dragging := h.w.states["s"].comp.(*sliderDragState)
-		if h.w.capture != "" || dragging || ends != 0 {
-			t.Fatalf("cancel retained capture %q, dragging=%v, commits=%d", h.w.capture, dragging, ends)
+		if h.w.interact.captureID() != "" || dragging || ends != 0 {
+			t.Fatalf("cancel retained capture %q, dragging=%v, commits=%d", h.w.interact.captureID(), dragging, ends)
 		}
 	})
 }

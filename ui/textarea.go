@@ -450,20 +450,20 @@ func (w *windowRuntime) trackAreaSelection(n *node, p Point) (Point, bool) {
 	if !n.multilineField() || w.focus != n.id {
 		return p, false
 	}
-	if w.selectUnit.id == n.id && !w.selectUnit.matches(w.fieldEdit(n)) {
-		w.areaDrag = areaSelectionDrag{}
+	if w.interact.selectUnit.id == n.id && !w.interact.selectUnit.matches(w.fieldEdit(n)) {
+		w.interact.areaDrag = areaSelectionDrag{}
 		return p, true
 	}
 	g := w.presented.window(n)
 	edge, distance := w.areaSelectionEdge(n, g.unmap(p))
 	if distance == 0 || n.scrollSpanY() <= 0 {
-		w.areaDrag = areaSelectionDrag{}
+		w.interact.areaDrag = areaSelectionDrag{}
 		return p, false
 	}
-	if w.areaDrag.lastStep.IsZero() {
-		w.areaDrag.lastStep = w.now()
+	if w.interact.areaDrag.lastStep.IsZero() {
+		w.interact.areaDrag.lastStep = w.now()
 	}
-	w.areaDrag.pointer = p
+	w.interact.areaDrag.pointer = p
 	return g.point(edge), true
 }
 
@@ -472,11 +472,12 @@ func (w *windowRuntime) trackAreaSelection(n *node, p Point) (Point, bool) {
 // (layout px per second); nil when nothing scrolls, including at the end of
 // the range.
 func (w *windowRuntime) areaSelectionTarget() (*node, Point, float32) {
-	d := &w.areaDrag
-	if d.lastStep.IsZero() || w.capture == "" || w.capture != w.focus || w.presented == nil {
+	d := &w.interact.areaDrag
+	cid := w.interact.captureID()
+	if d.lastStep.IsZero() || cid == "" || cid != w.focus || w.presented == nil {
 		return nil, Point{}, 0
 	}
-	n := w.presented.byID.get(w.capture)
+	n := w.presented.byID.get(cid)
 	if n == nil || n.isHidden() || n.disabled || !n.multilineField() || w.presented.blocked(n) {
 		return nil, Point{}, 0
 	}
@@ -500,12 +501,12 @@ func (w *windowRuntime) scrollAreaSelection() {
 	// Reading a live binding can change the document between frames.
 	ed := w.fieldEdit(n)
 	if ed == nil || w.staleUnit(n, ed) {
-		w.areaDrag = areaSelectionDrag{}
+		w.interact.areaDrag = areaSelectionDrag{}
 		return
 	}
 	now := w.now()
-	dt := clampf(float32(now.Sub(w.areaDrag.lastStep).Seconds()), 0, 0.05)
-	w.areaDrag.lastStep = now
+	dt := clampf(float32(now.Sub(w.interact.areaDrag.lastStep).Seconds()), 0, 0.05)
+	w.interact.areaDrag.lastStep = now
 	if dt == 0 {
 		return
 	}
@@ -513,8 +514,8 @@ func (w *windowRuntime) scrollAreaSelection() {
 	w.interruptScroll(n, st)
 	st.setScrollY(clampf(st.scroll.Y+velocity*dt, n.scrollMin.Y, n.scrollMax.Y))
 	w.moveAreaPointer(n, ed, edge, true, st.scroll.Y)
-	if w.selectUnit.id == n.id {
-		ed.extendUnit(w.selectUnit, ed.caret)
+	if w.interact.selectUnit.id == n.id {
+		ed.extendUnit(w.interact.selectUnit, ed.caret)
 	}
 	w.markDirty()
 }
@@ -644,8 +645,8 @@ func (w *windowRuntime) textSelection(n *node) *editState {
 			epoch:        w.nextEditEpoch(),
 			textRevision: 1,
 		}
-		if w.selectUnit.id == n.id {
-			w.selectUnit = selectUnit{}
+		if w.interact.selectUnit.id == n.id {
+			w.interact.selectUnit = selectUnit{}
 		}
 	}
 	return st.edit
@@ -708,8 +709,8 @@ func (w *windowRuntime) textPointer(n *node, p Point, extend bool) {
 	i, _ := paragraphIndexAt(n.para, n.text, x, y, func(l *text.Line) float32 {
 		return lineOffset(n, width, l.Width, l.RightToLeft)
 	})
-	if extend && w.selectUnit.id == n.id {
-		sel.extendUnit(w.selectUnit, i)
+	if extend && w.interact.selectUnit.id == n.id {
+		sel.extendUnit(w.interact.selectUnit, i)
 	} else {
 		sel.move(i, extend)
 	}

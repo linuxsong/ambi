@@ -93,18 +93,11 @@ func (n *node) hasTextMenu() bool {
 }
 
 func (w *windowRuntime) cancelTextClick() {
-	if w.textClick.id == "" {
-		return
-	}
-	if w.textClick.stop != nil {
-		w.textClick.stop()
-	}
-	w.textClick = pendingTextClick{}
-	w.textClickGen++
+	w.cancelTextClickInternal()
 }
 
 func (w *windowRuntime) textClickTarget(f *frame) *node {
-	click := w.textClick
+	click := w.interact.textClick
 	n := f.byID.get(click.id)
 	if n == nil || n.isHidden() || n.disabled || w.focus != n.id || f.blocked(n) ||
 		n.owner != click.owner || n.text != click.text || !n.hasTextClick() {
@@ -114,14 +107,14 @@ func (w *windowRuntime) textClickTarget(f *frame) *node {
 }
 
 func (w *windowRuntime) beginTextClick(n *node, p Point) {
-	w.textClick = pendingTextClick{
+	w.interact.textClick = pendingTextClick{
 		id: n.id, text: n.text, owner: n.owner,
 		event: TextClickEvent{Pointer: true, X: p.X, Y: p.Y, Anchor: w.textClickAnchor(n, &p)},
 	}
 }
 
 func (w *windowRuntime) releaseTextClick(f *frame, id string, hit *node, p Point) {
-	click := w.textClick
+	click := w.interact.textClick
 	if click.id != id || click.stop != nil {
 		return
 	}
@@ -132,9 +125,9 @@ func (w *windowRuntime) releaseTextClick(f *frame, id string, hit *node, p Point
 		return
 	}
 	delay := w.app.doubleClickInterval()
-	gen := w.textClickGen
-	w.textClick.stop = w.app.after(delay, func() {
-		if w.closed || gen != w.textClickGen {
+	gen := w.interact.textClickGen
+	w.interact.textClick.stop = w.app.after(delay, func() {
+		if w.closed || gen != w.interact.textClickGen {
 			return
 		}
 		n := w.textClickTarget(w.presented)

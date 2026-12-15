@@ -288,9 +288,9 @@ func TestTrayPanelStatePreservationAndCleanReset(t *testing.T) {
 	pw.do(func() {
 		scrollBefore = pw.rt().states["root/list"].scroll.Y
 		pw.rt().preeditInput("nihao", 5)
-		pw.rt().capture = "root/hold"
+		pw.rt().interact.armCapture("root/hold", platform.ButtonLeft, true, Point{})
 		pw.rt().state("root/hold").setPressed(true)
-		pw.rt().dnd = &dndState{src: "root/hold", active: true}
+		pw.rt().interact.dnd = &dndState{src: "root/hold", active: true}
 	})
 	if scrollBefore <= 0 {
 		t.Fatalf("expected non-zero scrollY, got %v", scrollBefore)
@@ -304,11 +304,11 @@ func TestTrayPanelStatePreservationAndCleanReset(t *testing.T) {
 		if rt.composing || rt.preedit != "" {
 			t.Errorf("preedit not cleared on close: composing=%v preedit=%q", rt.composing, rt.preedit)
 		}
-		if rt.capture != "" || rt.states["root/hold"].pressed {
-			t.Errorf("capture/pressed not cleared on close: capture=%q", rt.capture)
+		if rt.interact.captureID() != "" || rt.states["root/hold"].pressed {
+			t.Errorf("capture/pressed not cleared on close: capture=%q", rt.interact.captureID())
 		}
-		if rt.dnd != nil {
-			t.Errorf("dnd not cleared on close: %+v", rt.dnd)
+		if rt.interact.dnd != nil {
+			t.Errorf("dnd not cleared on close: %+v", rt.interact.dnd)
 		}
 	})
 	if popOpen || popDismisses != 1 || pw.Find("root/details") != nil {
@@ -3211,7 +3211,7 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 		}
 		// Start drag capture on dragger.
 		rt.capturePress(dragNode)
-		rt.dragStart = dragNode.bounds.Center()
+		rt.interact.primary.gesture.dragStart = dragNode.bounds.Center()
 		rt.drag(dragNode, DragStart, dragNode.bounds.Center())
 		// Scroll to arm auto-hide scrollbar timer.
 		listNode := rt.presented.byID.get("root/list")
@@ -3237,12 +3237,12 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 		if !slices.Equal(dragPhases, []DragPhase{DragStart, DragEnd}) {
 			t.Fatalf("onDrag phases = %v, want [DragStart DragEnd]", dragPhases)
 		}
-		if leaveCalls != 1 || rt.states["root/hoverer"].hovered || len(rt.hoverChain) != 0 || rt.tipCandidate != "" {
+		if leaveCalls != 1 || rt.states["root/hoverer"].hovered || len(rt.interact.hover.chain) != 0 || rt.tipCandidate != "" {
 			t.Fatalf("hover/tooltip not cleanly reset: leaveCalls=%d hovered=%v chain=%v tipCandidate=%q",
-				leaveCalls, rt.states["root/hoverer"].hovered, rt.hoverChain, rt.tipCandidate)
+				leaveCalls, rt.states["root/hoverer"].hovered, rt.interact.hover.chain, rt.tipCandidate)
 		}
-		if rt.capture != "" || rt.states["root/dragger"].pressed {
-			t.Fatalf("capture not cleared: capture=%q pressed=%v", rt.capture, rt.states["root/dragger"].pressed)
+		if rt.interact.captureID() != "" || rt.states["root/dragger"].pressed {
+			t.Fatalf("capture not cleared: capture=%q pressed=%v", rt.interact.captureID(), rt.states["root/dragger"].pressed)
 		}
 		if popOpen {
 			t.Fatal("popover not dismissed during close")
@@ -3339,7 +3339,7 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 			case "OnDragEnd":
 				dn := rt.presented.byID.get("root/dragger")
 				rt.capturePress(dn)
-				rt.dragStart = dn.bounds.Center()
+				rt.interact.primary.gesture.dragStart = dn.bounds.Center()
 				rt.drag(dn, DragStart, dn.bounds.Center())
 			}
 

@@ -816,7 +816,7 @@ func TestExternalDropVisibilityGPUFatalAndReentrancy(t *testing.T) {
 		t.Fatalf("hide inside onDragOver(Leave:false) = %v, want DropNone", op)
 	}
 	var dndCleared bool
-	hs2.do(func() { dndCleared = hs2.w.dnd == nil })
+	hs2.do(func() { dndCleared = hs2.w.interact.dnd == nil })
 	if !dndCleared || aLeaves != 2 {
 		t.Fatalf("after DragExternalAt Hide() reentry: dndCleared=%v aLeaves=%d, want (true, 2)", dndCleared, aLeaves)
 	}

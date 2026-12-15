@@ -275,7 +275,7 @@ func (h *platformHandler) Pointer(e platform.PointerEvent) {
 	in := w.metricInputBegin(pointerInputDiscrete(e), e.Time)
 	if e.Kind == platform.PointerCancel {
 		if !w.closed && w.presented != nil {
-			w.pointerUp(nil, Point{}, e, false)
+			w.pointer(e)
 		}
 	} else {
 		w.pointer(e)

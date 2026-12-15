@@ -341,7 +341,7 @@ func checkWindowRegionAndPress(t *testing.T, h *Headless, name string, p Point, 
 			t.Errorf("%s at %+v: press armed move = %v", name, p, armed)
 		}
 		var caption string
-		if n := w.presented.byID.get(w.capture); n != nil && n.windowControl != 0 {
+		if n := w.presented.byID.get(w.interact.captureID()); n != nil && n.windowControl != 0 {
 			caption = n.id
 		}
 		if caption != captionID {
@@ -400,7 +400,7 @@ func TestWindowRegionAtUsesPresentedFrame(t *testing.T) {
 		renders, layouts := w.renders, w.layouts
 		check(platform.WindowRegionClient)
 		if w.presented != previous || w.renders != renders || w.layouts != layouts || w.needsFrame ||
-			w.pointerIn || len(w.hoverChain) != 0 || w.tipCandidate != "" {
+			w.interact.pointerIn || len(w.interact.hover.chain) != 0 || w.tipCandidate != "" {
 			t.Error("query changed the frame, invalidated it, or updated hover")
 		}
 		w.headlessTitleBar().area.Height = 80
@@ -510,8 +510,8 @@ func TestTitleBarGestures(t *testing.T) {
 	h.do(func() {
 		moves = h.w.headlessTitleBar().moves
 		// Simulate a stale capture whose mouse-up the platform might eat.
-		h.w.capture = "root/button"
-		h.w.state(h.w.capture).setPressed(true)
+		h.w.interact.armCapture("root/button", platform.ButtonLeft, true, Point{})
+		h.w.state(h.w.interact.captureID()).setPressed(true)
 	})
 	if moves != 0 {
 		t.Fatalf("BeginMove before threshold: %d", moves)
@@ -521,7 +521,7 @@ func TestTitleBarGestures(t *testing.T) {
 	var captured bool
 	h.do(func() {
 		moves = h.w.headlessTitleBar().moves
-		captured = h.w.capture != "" || h.w.states["root/button"].pressed || h.w.titleBar.moveArmed
+		captured = h.w.interact.captureID() != "" || h.w.states["root/button"].pressed || h.w.titleBar.moveArmed
 	})
 	if moves != 1 || captured {
 		t.Fatalf("BeginMove calls=%d, UI capture=%v", moves, captured)
@@ -813,7 +813,7 @@ func TestWindowControlsPointerAndAgent(t *testing.T) {
 			h.PressAt(p.X, p.Y)
 			h.do(func() {
 				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonRight})
-				if h.w.capture != minID || sim.minimizes != 0 {
+				if h.w.interact.captureID() != minID || sim.minimizes != 0 {
 					t.Error("right release ended the caption button's left press")
 				}
 			})

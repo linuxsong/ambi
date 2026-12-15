@@ -15,6 +15,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-alpha.3] - 2026-12-15
+
+macOS native windowing and modality alpha pre-release with zero breaking API changes relative to `v0.1.0-alpha.2`.
+
+### Added
+
+- **macOS (`darwin/arm64`) Native Parent-Child Windows, Sheets, Utility Panels & Scoped File Panels**:
+  - Added native macOS parent-child window stacking, floating utility panels, and window-modal native sheets with deterministic per-parent sheet queueing, focus handoff, and fullscreen/minimized host restoration.
+  - Scoped macOS native open/save file panels to their parent windows as native sheets with deterministic cancellation ordering.
+  - Aligned hidden modal ancestor blocking across nested windows (deferring modal blocking while hidden by a parent ancestor and preserving pending reveals across `SetTitle`, `Activate`, and ticks), backed by macOS real-window tests and an end-to-end modal test suite.
+
+### Fixed
+
+- Fixed a Linux Wayland `xdg-open` test log race and resolved `mv` before restricting `PATH` in the test helper.
+- Fixed macOS real-window GUI window-switch and titlebar timing flakiness.
+
 ## [0.1.0-alpha.2] - 2026-12-15
 
 Performance-focused alpha pre-release with zero breaking API changes relative to `v0.1.0-alpha.1`.

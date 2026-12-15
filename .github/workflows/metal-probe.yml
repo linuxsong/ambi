@@ -27,6 +27,7 @@ jobs:
         run: |
           test "$(go env GOARCH)" = arm64
           go test -count=1 -timeout=90s -v ./internal/gpu/metalprobe
+          AMBI_METAL_WINDOW=1 go test -count=1 -timeout=90s -v -run "^TestMetalWindow$" ./internal/gpu/metalprobe
       - name: Compare with the pinned wgpu renderer
         run: |
           scripts/fetch-wgpu.sh darwin-arm64

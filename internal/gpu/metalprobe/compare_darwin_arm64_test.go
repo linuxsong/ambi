@@ -8,7 +8,7 @@ func TestMetalAgainstWGPU(t *testing.T) {
 	withMetal(t, func(m metal) {
 		c := baseline(t)
 		defer c.Close()
-		for name, sc := range fixtures() {
+		for name, sc := range scenes() {
 			compare(t, name+"/metal-wgpu", m.render(t, sc), renderBaseline(t, c, sc))
 		}
 	})

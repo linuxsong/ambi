@@ -34,7 +34,7 @@ func baseline(t *testing.T) *gpu.Context {
 
 func renderBaseline(t *testing.T, c *gpu.Context, s *scene.Scene) *image.RGBA {
 	t.Helper()
-	img, err := c.RenderImage(s, nil)
+	img, err := c.RenderImage(s, ink{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,5 +51,18 @@ func TestWGPUReference(t *testing.T) {
 	defer c.Close()
 	for name, sc := range fixtures() {
 		compare(t, name+"/wgpu-cpu", renderBaseline(t, c, sc), reference(sc))
+	}
+}
+
+func TestWGPUProductionScenes(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	c := baseline(t)
+	defer c.Close()
+	simple := fixtures()
+	for name, sc := range scenes() {
+		if simple[name] == nil {
+			checkCoverage(t, name, renderBaseline(t, c, sc))
+		}
 	}
 }

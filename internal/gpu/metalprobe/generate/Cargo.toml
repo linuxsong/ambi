@@ -1,0 +1,8 @@
+[package]
+name = "ambi-metal-probe-shader"
+edition = "2021"
+version = "0.0.0"
+publish = false
+
+[dependencies]
+naga = { version = "=29.0.3", default-features = false, features = ["wgsl-in", "msl-out"] }

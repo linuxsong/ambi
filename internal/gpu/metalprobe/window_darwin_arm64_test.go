@@ -59,57 +59,94 @@ func TestMain(m *testing.M) {
 	}
 }
 
+type probeWindow struct{ win, layer objc.ID }
+
+func openWindow(t *testing.T, m metal, x float64) *probeWindow {
+	t.Helper()
+	type rect struct{ X, Y, W, H float64 }
+	w := new(probeWindow)
+	onMain(func() {
+		w.win = send(send(objc.ID(objc.GetClass("NSWindow")), "alloc"), "initWithContentRect:styleMask:backing:defer:", rect{x, 100, 320, 180}, uint64(1), uint64(2), false)
+		send(w.win, "setReleasedWhenClosed:", false)
+		send(w.win, "setTitle:", text("Ambi Metal probe"))
+		view := send(w.win, "contentView")
+		send(view, "setWantsLayer:", true)
+		w.layer = send(objc.ID(objc.GetClass("CAMetalLayer")), "layer")
+		send(w.layer, "setDevice:", m.device)
+		send(w.layer, "setPixelFormat:", bgra8Unorm)
+		send(w.layer, "setFramebufferOnly:", true)
+		send(w.layer, "setFrame:", rect{W: 320, H: 180})
+		send(send(view, "layer"), "addSublayer:", w.layer)
+		send(w.win, "orderFrontRegardless")
+		send(objc.ID(objc.GetClass("CATransaction")), "flush")
+	})
+	require(t, w.win, "NSWindow")
+	require(t, w.layer, "CAMetalLayer")
+	return w
+}
+
+func (w *probeWindow) close() {
+	onMain(func() {
+		send(w.win, "close")
+		send(w.win, "release")
+	})
+}
+
+func (w *probeWindow) present(t *testing.T, m metal, name string) {
+	t.Helper()
+	sc := scenes()[name]
+	type size struct{ W, H float64 }
+	var visible, occlusion objc.ID
+	onMain(func() {
+		send(w.layer, "setDrawableSize:", size{float64(sc.Width), float64(sc.Height)})
+		send(objc.ID(objc.GetClass("CATransaction")), "flush")
+		visible = send(w.win, "isVisible")
+		occlusion = send(w.win, "occlusionState")
+	})
+	t.Logf("%s visible=%d occlusionState=%d", name, visible, occlusion)
+	pool := send(objc.ID(objc.GetClass("NSAutoreleasePool")), "new")
+	defer send(pool, "drain")
+	drawable := require(t, send(w.layer, "nextDrawable"), "nextDrawable")
+	if send(drawable, "layer") != w.layer {
+		t.Fatalf("%s: drawable belongs to a different layer", name)
+	}
+	// Register before submission, as in the production presentation metrics.
+	feedback := make(chan float64, 1)
+	handler := objc.NewBlock(func(_ objc.Block, d objc.ID) {
+		feedback <- objc.Send[float64](d, objc.RegisterName("presentedTime"))
+	})
+	defer handler.Release()
+	send(drawable, "addPresentedHandler:", handler)
+	m.replay(t, sc, drawable)
+	select {
+	case at := <-feedback:
+		if !(at > 0) {
+			t.Fatalf("%s: drawable dropped, presentedTime=%v", name, at)
+		}
+		t.Logf("%s %dx%d presentedTime=%.6f", name, sc.Width, sc.Height, at)
+	case <-time.After(4 * time.Second):
+		t.Fatalf("%s: no presentation feedback", name)
+	}
+}
+
 func TestMetalWindow(t *testing.T) {
 	if os.Getenv("AMBI_METAL_WINDOW") != "1" {
 		t.Skip("set AMBI_METAL_WINDOW=1 in a graphical macOS session")
 	}
 	withMetal(t, func(m metal) {
-		type rect struct{ X, Y, W, H float64 }
-		type size struct{ W, H float64 }
-		var win, layer objc.ID
-		onMain(func() {
-			win = send(send(objc.ID(objc.GetClass("NSWindow")), "alloc"), "initWithContentRect:styleMask:backing:defer:", rect{W: 320, H: 180}, uint64(1), uint64(2), false)
-			send(win, "setReleasedWhenClosed:", false)
-			send(win, "setTitle:", text("Ambi Metal probe"))
-			view := send(win, "contentView")
-			send(view, "setWantsLayer:", true)
-			layer = send(objc.ID(objc.GetClass("CAMetalLayer")), "layer")
-			send(layer, "setDevice:", m.device)
-			send(layer, "setPixelFormat:", bgra8Unorm)
-			send(layer, "setFramebufferOnly:", true)
-			send(layer, "setFrame:", rect{W: 320, H: 180})
-			send(send(view, "layer"), "addSublayer:", layer)
-			send(win, "center")
-			send(win, "orderFrontRegardless")
-		})
-		defer onMain(func() { send(win, "close"); send(win, "release") })
-		require(t, win, "NSWindow")
-		require(t, layer, "CAMetalLayer")
-		cases := scenes()
-		for _, name := range []string{"border", "grid", "nested"} {
-			sc := cases[name]
-			onMain(func() {
-				send(layer, "setDrawableSize:", size{float64(sc.Width), float64(sc.Height)})
-				send(objc.ID(objc.GetClass("CATransaction")), "flush")
-			})
-			func() {
-				pool := send(objc.ID(objc.GetClass("NSAutoreleasePool")), "new")
-				defer send(pool, "drain")
-				drawable := require(t, send(layer, "nextDrawable"), "nextDrawable")
-				m.replay(t, sc, drawable)
-				deadline := time.Now().Add(4 * time.Second)
-				for {
-					at := objc.Send[float64](drawable, objc.RegisterName("presentedTime"))
-					if at > 0 {
-						t.Logf("%s %dx%d presentedTime=%.6f", name, sc.Width, sc.Height, at)
-						break
-					}
-					if time.Now().After(deadline) {
-						t.Fatalf("%s: no presentation feedback", name)
-					}
-					time.Sleep(10 * time.Millisecond)
-				}
-			}()
-		}
+		first := openWindow(t, m, 40)
+		defer first.close()
+		first.present(t, m, "border")
+		func() {
+			second := openWindow(t, m, 400)
+			defer second.close()
+			if first.layer == second.layer {
+				t.Fatal("windows share a presentation layer")
+			}
+			second.present(t, m, "grid")
+			first.present(t, m, "grid")
+			second.present(t, m, "border")
+		}()
+		first.present(t, m, "nested")
 	})
 }

@@ -26,8 +26,9 @@ go test -count=1 -timeout=90s -v -tags ambimetalcompare ./internal/gpu/metalprob
   Rounded borders, nested masks, shadows, glyphs, sampled images and layers
   also have coverage checks. Glyphs use a deterministic coverage mask and
   the production atlas. This does not exercise shaping or font selection.
-- `TestMetalWindow` requests BGRA drawables at three successive sizes and
-  waits for positive presentation timestamps. It uses a small AppKit host,
+- `TestMetalWindow` alternates BGRA drawables on two AppKit windows, resizes
+  each drawable and presents again after closing the second window. It
+  requires positive Metal presentation timestamps. The AppKit host is
   independent of the production event loop.
 - `TestMetalAgainstWGPU` compares every premultiplied RGBA8 channel against
   the pinned renderer with a tolerance of one quantization step. The

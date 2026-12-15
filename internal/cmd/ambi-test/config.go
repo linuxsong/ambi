@@ -78,6 +78,7 @@ var knownEnvKeys = map[string]bool{
 	"AMBI_TEST_LOAD_DURATION":         true,
 	"AMBI_TEST_GO_SHARDS":             true,
 	"AMBI_TEST_SHARD_PLAN":            true,
+	"AMBI_TEST_SHARD_SLICE":           true,
 	"AMBI_TEST_REMOTE_LINUX":          true,
 	"AMBI_TEST_REMOTE_LINUX_ROOT":     true,
 	"AMBI_TEST_REMOTE_LINUX_FALLBACK": true,
@@ -93,6 +94,7 @@ var perRunEnvKeys = map[string]bool{
 	"AMBI_TEST_BENCH_OUT":    true,
 	"AMBI_TEST_LOCAL_CONFIG": true,
 	"AMBI_TEST_SHARD_PLAN":   true,
+	"AMBI_TEST_SHARD_SLICE":  true,
 }
 
 // emptyAllowedKeys may be explicitly overridden to "" in the environment or

@@ -1,0 +1,654 @@
+//go:build darwin && !ios && arm64
+
+package e2e
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ebitengine/purego"
+	"github.com/ebitengine/purego/objc"
+	"github.com/linuxsong/ambi/chart"
+	"github.com/linuxsong/ambi/internal/uibridge"
+	"github.com/linuxsong/ambi/ui"
+)
+
+const darwinChartScrollChildEnv = "AMBI_DARWIN_CHART_SCROLL_CHILD"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(darwinChartScrollChildEnv) == "1" {
+		if err := runDarwinChartScrollChild(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// TestDarwinChartScrollTrackpadPhases opens a real macOS window (1x on CI
+// virtual displays, 2x on Retina hardware) with a 9-chart 1000-point dashboard
+// and dispatches AppKit scrollWheel: trackpad events directly to its NSView
+// across slow, medium, fast, momentum, partial-clip, and rounded-clip fallback
+// scenarios without moving the OS cursor. Set AMBI_REQUIRE_RETINA=1 to require
+// a 2x Retina backingScaleFactor.
+func TestDarwinChartScrollTrackpadPhases(t *testing.T) {
+	if os.Getenv("AMBI_GUI_TESTS") != "1" {
+		t.Skip("set AMBI_GUI_TESTS=1 to run real macOS GUI trackpad scroll verification")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), darwinChartScrollChildEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Fatalf("macOS chart scroll child failed: %v", err)
+	}
+}
+
+type nsPoint struct{ X, Y float64 }
+type nsRect struct{ X, Y, W, H float64 }
+
+var (
+	cgScrollInitOnce sync.Once
+	cgCreateScrollEv func(source uintptr, units uint32, count uint32, w1, w2, w3 int32) uintptr
+	cgSetIntField    func(event uintptr, field uint32, value int64)
+	cgSetLocation    func(event uintptr, loc nsPoint)
+	cgEventCFRelease func(uintptr)
+)
+
+func ensureDarwinScrollFuncs() {
+	cgScrollInitOnce.Do(func() {
+		cg, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		if err != nil {
+			panic(err)
+		}
+		purego.RegisterLibFunc(&cgCreateScrollEv, cg, "CGEventCreateScrollWheelEvent2")
+		purego.RegisterLibFunc(&cgSetIntField, cg, "CGEventSetIntegerValueField")
+		purego.RegisterLibFunc(&cgSetLocation, cg, "CGEventSetLocation")
+
+		cf, err := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		if err != nil {
+			panic(err)
+		}
+		purego.RegisterLibFunc(&cgEventCFRelease, cf, "CFRelease")
+	})
+}
+
+func primaryScreenHeight() float64 {
+	screens := objc.ID(objc.GetClass("NSScreen")).Send(objc.RegisterName("screens"))
+	if screens == 0 || uint64(screens.Send(objc.RegisterName("count"))) == 0 {
+		return 0
+	}
+	s0 := screens.Send(objc.RegisterName("objectAtIndex:"), uint64(0))
+	frame := objc.Send[nsRect](s0, objc.RegisterName("frame"))
+	return frame.H
+}
+
+func dispatchWindowScrollWheel(nsWin, nsView objc.ID, dyLogical int32, scrollPhase, momentumPhase int64) {
+	ensureDarwinScrollFuncs()
+	const (
+		kCGScrollEventUnitPixel          = 0
+		kCGScrollWheelEventIsContinuous  = 88
+		kCGScrollWheelEventScrollPhase   = 99
+		kCGScrollWheelEventMomentumPhase = 123
+	)
+	cgEv := cgCreateScrollEv(0, kCGScrollEventUnitPixel, 2, -dyLogical, 0, 0)
+	if cgEv == 0 {
+		panic("CGEventCreateScrollWheelEvent2 failed")
+	}
+	cgSetIntField(cgEv, kCGScrollWheelEventIsContinuous, 1)
+	if scrollPhase != 0 {
+		cgSetIntField(cgEv, kCGScrollWheelEventScrollPhase, scrollPhase)
+	}
+	if momentumPhase != 0 {
+		cgSetIntField(cgEv, kCGScrollWheelEventMomentumPhase, momentumPhase)
+	}
+
+	bounds := objc.Send[nsRect](nsView, objc.RegisterName("bounds"))
+	winRect := objc.Send[nsRect](nsWin, objc.RegisterName("convertRectToScreen:"), nsRect{X: bounds.W / 2, Y: bounds.H / 2, W: 0, H: 0})
+	if h := primaryScreenHeight(); h > 0 {
+		cgSetLocation(cgEv, nsPoint{X: winRect.X, Y: h - winRect.Y})
+	}
+	nsEv := objc.ID(objc.GetClass("NSEvent")).Send(objc.RegisterName("eventWithCGEvent:"), cgEv)
+	cgEventCFRelease(cgEv)
+	if nsEv == 0 {
+		panic("NSEvent eventWithCGEvent: failed")
+	}
+	nsView.Send(objc.RegisterName("scrollWheel:"), nsEv)
+}
+
+func findNSWindowByTitle(title string) (objc.ID, float64) {
+	nsApp := objc.ID(objc.GetClass("NSApplication")).Send(objc.RegisterName("sharedApplication"))
+	windows := nsApp.Send(objc.RegisterName("windows"))
+	count := uint64(windows.Send(objc.RegisterName("count")))
+	selObjAt := objc.RegisterName("objectAtIndex:")
+	selTitle := objc.RegisterName("title")
+	selUTF8 := objc.RegisterName("UTF8String")
+	selScale := objc.RegisterName("backingScaleFactor")
+	for i := range count {
+		nw := windows.Send(selObjAt, i)
+		if nw == 0 {
+			continue
+		}
+		tObj := nw.Send(selTitle)
+		if tObj == 0 {
+			continue
+		}
+		cstr := objc.Send[string](tObj, selUTF8)
+		if cstr == title {
+			scale := objc.Send[float64](nw, selScale)
+			return nw, scale
+		}
+	}
+	return 0, 0
+}
+
+type darwinDashView struct {
+	ui.ComponentBase
+	ui.Observed
+	handleMu sync.Mutex
+	handle   *ui.Handle
+	rounded  ui.Value[bool]
+
+	scrollMu     sync.Mutex
+	scrollY      float32
+	scrollMaxY   float32
+	scrollEvents int
+	phaseMinY    float32
+	phaseMaxY    float32
+	tracking     bool
+}
+
+func (v *darwinDashView) beginScrollPhase() (y, maxY float32, events int) {
+	v.scrollMu.Lock()
+	defer v.scrollMu.Unlock()
+	v.phaseMinY = v.scrollY
+	v.phaseMaxY = v.scrollY
+	v.tracking = true
+	return v.scrollY, v.scrollMaxY, v.scrollEvents
+}
+
+func (v *darwinDashView) scrollSnapshot() (y, maxY, minY, maxPhaseY float32, events int) {
+	v.scrollMu.Lock()
+	defer v.scrollMu.Unlock()
+	return v.scrollY, v.scrollMaxY, v.phaseMinY, v.phaseMaxY, v.scrollEvents
+}
+
+func (v *darwinDashView) Render(cx *ui.Cx) ui.Element {
+	v.handleMu.Lock()
+	if v.handle == nil {
+		v.handle = cx.Handle()
+	}
+	v.handleMu.Unlock()
+
+	ts := make([]time.Time, 1000)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range ts {
+		ts[i] = base.Add(time.Duration(i) * time.Second)
+	}
+	mkWave := func(phase float64) []float64 {
+		out := make([]float64, 1000)
+		for i := range out {
+			out[i] = 50 + 30*math.Sin(float64(i)/1000*9+phase) + 10*math.Sin(float64(i)*0.37+phase)
+		}
+		return out
+	}
+
+	grid := ui.Div().Column().Gap(8).WidthFull().Shrink(0)
+	for r := range 3 {
+		row := ui.Div().Row().Gap(8).WidthFull().Shrink(0)
+		for c := range 3 {
+			idx := r*3 + c
+			p := float64(idx) * 0.4
+			s := []*chart.Series{
+				chart.S("a", mkWave(p)),
+				chart.S("b", mkWave(p+1)),
+				chart.S("c", mkWave(p+2)),
+			}
+			var ch *chart.XYChart
+			if idx%2 == 0 {
+				ch = chart.Area(fmt.Sprintf("c%d", idx), s...).XTime(ts).Gradient()
+			} else {
+				ch = chart.Area(fmt.Sprintf("c%d", idx), s...).XTime(ts)
+			}
+			row.Child(ui.Div().Grow(1).MinWidth(0).Child(ch.Height(150)))
+		}
+		grid.Child(row)
+	}
+
+	sc := ui.Div().ID("scroll").Column().Width(920).Height(560).OverflowYScroll().
+		OnScroll(func(_ *ui.Cx, info ui.ScrollInfo) {
+			v.scrollMu.Lock()
+			v.scrollY = info.Y
+			v.scrollMaxY = info.MaxY
+			v.scrollEvents++
+			if v.tracking {
+				if info.Y < v.phaseMinY {
+					v.phaseMinY = info.Y
+				}
+				if info.Y > v.phaseMaxY {
+					v.phaseMaxY = info.Y
+				}
+			}
+			v.scrollMu.Unlock()
+		}).
+		Child(ui.Div().Height(56).Shrink(0)).
+		Child(grid).
+		Child(ui.Div().Height(400).Shrink(0))
+	outer := ui.Div().Width(920).Height(560)
+	if v.rounded.Get(cx) {
+		outer.Radius(20).OverflowHidden()
+	}
+	return outer.Child(sc)
+}
+
+func runDarwinChartScrollChild() error {
+	const (
+		title           = "ambi-chart-scroll-darwin"
+		cgScrollBegan   = 1
+		cgScrollChanged = 2
+		cgScrollEnded   = 4
+		cgMomBegin      = 1
+		cgMomContinue   = 2
+		cgMomEnd        = 3
+	)
+	dash := &darwinDashView{}
+	var win *ui.Window
+	runErrCh := make(chan error, 1)
+
+	err := ui.Run(ui.AppOptions{}, func(app *ui.App) {
+		win = app.OpenWindow(ui.WindowOptions{Title: title, Width: 960, Height: 600}, dash)
+		go func() {
+			defer func() {
+				app.Post(app.Quit)
+			}()
+
+			var handle *ui.Handle
+			deadline := time.Now().Add(8 * time.Second)
+			for time.Now().Before(deadline) {
+				dash.handleMu.Lock()
+				handle = dash.handle
+				dash.handleMu.Unlock()
+				if handle != nil && win != nil {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			if handle == nil || win == nil {
+				runErrCh <- fmt.Errorf("timed out waiting for window handle")
+				return
+			}
+
+			waitFrames := func(n int) error {
+				for i := range n {
+					ch := make(chan struct{})
+					handle.OnNextFrame(func(time.Time) { close(ch) })
+					select {
+					case <-ch:
+					case <-time.After(3 * time.Second):
+						return fmt.Errorf("waitFrames timed out on frame %d/%d", i+1, n)
+					}
+				}
+				return nil
+			}
+
+			if err := waitFrames(3); err != nil {
+				runErrCh <- err
+				return
+			}
+
+			var nsWin, nsView objc.ID
+			var backingScale float64
+			var contentBounds nsRect
+			scaleCh := make(chan struct{})
+			app.Post(func() {
+				nsWin, backingScale = findNSWindowByTitle(title)
+				if nsWin != 0 {
+					nsView = nsWin.Send(objc.RegisterName("contentView"))
+					if nsView != 0 {
+						contentBounds = objc.Send[nsRect](nsView, objc.RegisterName("bounds"))
+					}
+				}
+				close(scaleCh)
+			})
+			select {
+			case <-scaleCh:
+			case <-time.After(3 * time.Second):
+				runErrCh <- fmt.Errorf("timed out inspecting NSWindow")
+				return
+			}
+			if nsWin == 0 || nsView == 0 {
+				runErrCh <- fmt.Errorf("failed to find NSWindow %q", title)
+				return
+			}
+			fmt.Printf("darwin-gui: NSWindow backingScaleFactor=%.2f content=%.0fx%.0f\n", backingScale, contentBounds.W, contentBounds.H)
+			if contentBounds.H < 560 {
+				runErrCh <- fmt.Errorf("NSWindow content height %.0f too small to expose all 9 charts cleanly (need >= 560)", contentBounds.H)
+				return
+			}
+			if backingScale < 1 || math.Trunc(backingScale) != backingScale {
+				runErrCh <- fmt.Errorf("expected integer NSWindow backingScaleFactor >= 1, got %.2f", backingScale)
+				return
+			}
+			if os.Getenv("AMBI_REQUIRE_RETINA") == "1" && backingScale != 2 {
+				runErrCh <- fmt.Errorf("expected 2x Retina backingScaleFactor, got %.2f", backingScale)
+				return
+			}
+
+			type phaseSpec struct {
+				name              string
+				preStep           int32
+				steps             []int32
+				momentum          bool
+				rounded           bool
+				expectHits        bool
+				expectFallback    bool
+				expectCleanWhole  bool
+				expectPartialClip bool
+				minSweep          float32
+			}
+			specs := []phaseSpec{
+				{
+					name:             "slow_1pt",
+					preStep:          2,
+					steps:            []int32{1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+					expectHits:       true,
+					expectCleanWhole: true,
+				},
+				{
+					name:             "medium_2pt",
+					preStep:          2,
+					steps:            []int32{2, 2, 2, 2, 2, 2, 2, 2, 2, 2},
+					expectHits:       true,
+					expectCleanWhole: true,
+				},
+				{
+					name:             "fast_12pt",
+					preStep:          2,
+					steps:            []int32{12, -12, 12, -12, 12, -12, 12, -12, 12, -12},
+					expectHits:       true,
+					expectCleanWhole: true,
+					minSweep:         10,
+				},
+				{
+					name:             "momentum_decay",
+					preStep:          -10,
+					steps:            []int32{5, 4, 3, 2, 2, 1, 1, 1, 1, 1},
+					momentum:         true,
+					expectHits:       true,
+					expectCleanWhole: true,
+				},
+				{
+					name:              "partial_expose_clip",
+					preStep:           70,
+					steps:             []int32{6, 6, 6, -6, 6, -6, 4, 4},
+					expectHits:        true,
+					expectPartialClip: true,
+					minSweep:          10,
+				},
+				{
+					name:           "rounded_clip_fallback",
+					preStep:        -105,
+					steps:          []int32{2, 2, 2, 2, 2, 2, 2, 2, 2, 2},
+					rounded:        true,
+					expectHits:     false,
+					expectFallback: true,
+				},
+			}
+
+			type phaseResult struct {
+				spec       phaseSpec
+				total      uint64
+				qualPct    float64
+				hitPct     float64
+				bHits      uint64
+				bMiss      uint64
+				bFall      uint64
+				kHits      uint64
+				scans      uint64
+				yStart     float32
+				yEnd       float32
+				minY       float32
+				maxY       float32
+				maxScrollY float32
+				events     int
+				p95        time.Duration
+			}
+			results := make([]phaseResult, 0, len(specs))
+			var refScansPerStep float64
+
+			for _, sp := range specs {
+				yBeforePre, _, _, _, evBeforePre := dash.scrollSnapshot()
+				prep := make(chan struct{})
+				app.Post(func() {
+					dash.rounded.Set(sp.rounded)
+					dispatchWindowScrollWheel(nsWin, nsView, sp.preStep, cgScrollBegan, 0)
+					dispatchWindowScrollWheel(nsWin, nsView, 0, cgScrollEnded, 0)
+					close(prep)
+				})
+				select {
+				case <-prep:
+				case <-time.After(3 * time.Second):
+					runErrCh <- fmt.Errorf("%s preStep post timed out", sp.name)
+					return
+				}
+				if err := waitFrames(2); err != nil {
+					runErrCh <- fmt.Errorf("%s preStep waitFrames: %w", sp.name, err)
+					return
+				}
+
+				yStart, maxScrollY, evStart := dash.beginScrollPhase()
+				if sp.preStep > 0 && yStart <= yBeforePre+0.5 {
+					runErrCh <- fmt.Errorf("%s preStep(+%d) did not advance ScrollInfo.Y: before=%.2f start=%.2f", sp.name, sp.preStep, yBeforePre, yStart)
+					return
+				}
+				if sp.preStep < 0 && yStart >= yBeforePre-0.5 {
+					runErrCh <- fmt.Errorf("%s preStep(%d) did not move ScrollInfo.Y back: before=%.2f start=%.2f (ev=%d->%d)", sp.name, sp.preStep, yBeforePre, yStart, evBeforePre, evStart)
+					return
+				}
+
+				var before uibridge.PathDerivedStats
+				bCh := make(chan struct{})
+				app.Post(func() {
+					before = uibridge.WindowDerivedCacheStats(win)
+					close(bCh)
+				})
+				select {
+				case <-bCh:
+				case <-time.After(3 * time.Second):
+					runErrCh <- fmt.Errorf("%s stats-before timed out", sp.name)
+					return
+				}
+
+				frameDurs := make([]time.Duration, 0, len(sp.steps))
+				var sumSteps int32
+				for i, dy := range sp.steps {
+					sumSteps += dy
+					t0 := time.Now()
+					doneStep := make(chan struct{})
+					var sPhase, mPhase int64 = cgScrollChanged, 0
+					if i == 0 {
+						sPhase = cgScrollBegan
+					}
+					if sp.momentum {
+						sPhase = 0
+						mPhase = cgMomContinue
+						if i == 0 {
+							mPhase = cgMomBegin
+						}
+					}
+					app.Post(func() {
+						dispatchWindowScrollWheel(nsWin, nsView, dy, sPhase, mPhase)
+						handle.OnNextFrame(func(time.Time) {
+							handle.OnNextFrame(func(time.Time) {
+								close(doneStep)
+							})
+						})
+					})
+					select {
+					case <-doneStep:
+					case <-time.After(5 * time.Second):
+						runErrCh <- fmt.Errorf("%s step %d (dy=%d) timed out waiting for frame", sp.name, i, dy)
+						return
+					}
+					frameDurs = append(frameDurs, time.Since(t0))
+				}
+
+				endCh := make(chan struct{})
+				app.Post(func() {
+					if sp.momentum {
+						dispatchWindowScrollWheel(nsWin, nsView, 0, 0, cgMomEnd)
+					} else {
+						dispatchWindowScrollWheel(nsWin, nsView, 0, cgScrollEnded, 0)
+					}
+					close(endCh)
+				})
+				select {
+				case <-endCh:
+				case <-time.After(3 * time.Second):
+					runErrCh <- fmt.Errorf("%s end gesture timed out", sp.name)
+					return
+				}
+				if err := waitFrames(1); err != nil {
+					runErrCh <- fmt.Errorf("%s post-end waitFrames: %w", sp.name, err)
+					return
+				}
+
+				yEnd, _, minY, maxY, evEnd := dash.scrollSnapshot()
+				scrollEvDelta := evEnd - evStart
+				if scrollEvDelta < len(sp.steps) {
+					runErrCh <- fmt.Errorf("%s missed OnScroll deliveries: got=%d want>=%d (y=%.2f->%.2f maxY=%.2f)",
+						sp.name, scrollEvDelta, len(sp.steps), yStart, yEnd, maxScrollY)
+					return
+				}
+				if sumSteps > 0 && yEnd-yStart < float32(sumSteps)*0.5 {
+					runErrCh <- fmt.Errorf("%s ScrollInfo.Y advancement too small: y=%.2f->%.2f (sumSteps=%d, maxY=%.2f)",
+						sp.name, yStart, yEnd, sumSteps, maxScrollY)
+					return
+				}
+				if sp.minSweep > 0 && maxY-minY < sp.minSweep {
+					runErrCh <- fmt.Errorf("%s ScrollInfo.Y sweep too small: range=[%.2f..%.2f] want>=%.2f",
+						sp.name, minY, maxY, sp.minSweep)
+					return
+				}
+
+				var after uibridge.PathDerivedStats
+				aCh := make(chan struct{})
+				app.Post(func() {
+					after = uibridge.WindowDerivedCacheStats(win)
+					close(aCh)
+				})
+				select {
+				case <-aCh:
+				case <-time.After(3 * time.Second):
+					runErrCh <- fmt.Errorf("%s stats-after timed out", sp.name)
+					return
+				}
+
+				bHits := after.BoundsHits - before.BoundsHits
+				bMiss := after.BoundsMisses - before.BoundsMisses
+				bFall := after.BoundsFallbacks - before.BoundsFallbacks
+				kHits := after.KeyHits - before.KeyHits
+				scans := after.CommandScans - before.CommandScans
+				total := bHits + bMiss + bFall
+				wantTotal := uint64(len(sp.steps) * 54)
+				if total != wantTotal {
+					runErrCh <- fmt.Errorf("%s expected total=%d bounds evals across %d steps, got %d (y=%.2f->%.2f)",
+						sp.name, wantTotal, len(sp.steps), total, yStart, yEnd)
+					return
+				}
+				slices.Sort(frameDurs)
+				p95 := frameDurs[(95*(len(frameDurs)-1)+50)/100]
+				qualPct := float64(bHits+bMiss) / float64(total) * 100
+				hitPct := float64(bHits) / float64(total) * 100
+
+				if sp.expectCleanWhole {
+					if yEnd >= 56 || maxY >= 56 {
+						runErrCh <- fmt.Errorf("%s exceeded full-exposure padding [0,56): yEnd=%.2f maxY=%.2f", sp.name, yEnd, maxY)
+						return
+					}
+					if bHits != total || kHits != total || bMiss != 0 || bFall != 0 || scans != 0 {
+						runErrCh <- fmt.Errorf("%s expected 100%% clean hits & 0 scans, got bHit=%d kHit=%d bMiss=%d bFb=%d scans=%d",
+							sp.name, bHits, kHits, bMiss, bFall, scans)
+						return
+					}
+				}
+				if sp.expectPartialClip {
+					if yStart <= 70 || minY <= 70 || maxY >= 190 {
+						runErrCh <- fmt.Errorf("%s did not hold ScrollInfo.Y inside Row 0 partial clip band (70, 190): start=%.2f range=[%.2f..%.2f]",
+							sp.name, yStart, minY, maxY)
+						return
+					}
+					if bHits != total || bMiss != 0 || bFall != 0 || kHits == 0 || kHits >= total || scans == 0 {
+						runErrCh <- fmt.Errorf("%s partial clip expected full bounds hits, partial gradient key misses & non-zero scans, got total=%d bHit=%d kHit=%d scans=%d",
+							sp.name, total, bHits, kHits, scans)
+						return
+					}
+				}
+				if sp.expectFallback {
+					if yStart >= 56 || yEnd >= 56 {
+						runErrCh <- fmt.Errorf("%s fallback reference must stay within [0,56) for full 9-chart exposure: y=%.2f->%.2f",
+							sp.name, yStart, yEnd)
+						return
+					}
+					if bFall != total || bHits != 0 || kHits != 0 || scans == 0 {
+						runErrCh <- fmt.Errorf("%s expected full fallback & non-zero scans, got bFb=%d bHit=%d kHit=%d scans=%d",
+							sp.name, bFall, bHits, kHits, scans)
+						return
+					}
+					refScansPerStep = float64(scans) / float64(len(sp.steps))
+				}
+				results = append(results, phaseResult{
+					spec:       sp,
+					total:      total,
+					qualPct:    qualPct,
+					hitPct:     hitPct,
+					bHits:      bHits,
+					bMiss:      bMiss,
+					bFall:      bFall,
+					kHits:      kHits,
+					scans:      scans,
+					yStart:     yStart,
+					yEnd:       yEnd,
+					minY:       minY,
+					maxY:       maxY,
+					maxScrollY: maxScrollY,
+					events:     scrollEvDelta,
+					p95:        p95,
+				})
+			}
+
+			if !(refScansPerStep > 0) {
+				runErrCh <- fmt.Errorf("rounded_clip_fallback produced invalid reference command scan rate: %v", refScansPerStep)
+				return
+			}
+			for _, res := range results {
+				baselineScans := refScansPerStep * float64(len(res.spec.steps))
+				scanRedPct := (1.0 - float64(res.scans)/baselineScans) * 100.0
+				fmt.Printf("darwin-gui phase %-22s scale=%.1f scrollY=%.1f->%.1f[%.1f..%.1f]/%.0f ev=%d total=%d qual=%.1f%% hit=%.1f%% scanRed=%.1f%% bHit=%d bMiss=%d bFb=%d kHit=%d scans=%d refScans=%.0f p95=%v\n",
+					res.spec.name, backingScale, res.yStart, res.yEnd, res.minY, res.maxY, res.maxScrollY, res.events,
+					res.total, res.qualPct, res.hitPct, scanRedPct,
+					res.bHits, res.bMiss, res.bFall, res.kHits, res.scans, baselineScans, res.p95)
+				if res.spec.expectCleanWhole && scanRedPct < 99.9 {
+					runErrCh <- fmt.Errorf("%s expected ~100%% scan reduction, got %.2f%%", res.spec.name, scanRedPct)
+					return
+				}
+				if res.spec.expectPartialClip && scanRedPct < 80.0 {
+					runErrCh <- fmt.Errorf("%s expected >=80%% scan reduction, got %.2f%%", res.spec.name, scanRedPct)
+					return
+				}
+			}
+			runErrCh <- nil
+		}()
+	})
+	if err != nil {
+		return err
+	}
+	return <-runErrCh
+}

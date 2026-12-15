@@ -45,10 +45,11 @@ func (r *recorder) strokeLine(x0, y0, x1, y1 float32, stroke ui.Stroke, c ui.Col
 func (r *recorder) fill(p *vpath, c ui.Color) {
 	r.ops = append(r.ops, op{kind: "fill", cmds: p.cmds, color: c})
 }
-func (r *recorder) fillGradient(p *vpath, g gradient) {
+func (r *recorder) fillSeries(p *vpath, c ui.Color) { r.fill(p, c) }
+func (r *recorder) fillSeriesGradient(p *vpath, g gradient) {
 	r.ops = append(r.ops, op{kind: "gradient", cmds: p.cmds, color: g.c0, y: g.y0, h: g.y1})
 }
-func (r *recorder) stroke(p *vpath, s ui.Stroke, c ui.Color) {
+func (r *recorder) strokeSeries(p *vpath, s ui.Stroke, c ui.Color) {
 	r.ops = append(r.ops, op{kind: "stroke", cmds: p.cmds, color: c, width: s.Width})
 }
 func (r *recorder) ClipRect(x, y, w, h float32, draw func()) {

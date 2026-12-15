@@ -26,6 +26,14 @@ type Operation struct {
 	// ClipPolys optionally restricts rasterization to the intersection of
 	// convex polygons in physical pixels.
 	ClipPolys [][]Pt
+
+	// DerivedCache optionally caches unexpanded local control-point bounds and
+	// command-loop intermediate hashes for immutable paths identified by PathID.
+	DerivedCache *PathDerivedCache
+	PathID       uint64
+	// ForceUncached bypasses cache lookup/storage while still recording fallback
+	// and command scan statistics on DerivedCache when PathID != 0.
+	ForceUncached bool
 }
 
 // Bounds returns a box, in physical pixels, containing every pixel the
@@ -51,6 +59,59 @@ func (o *Operation) Bounds() (lo, hi Pt, ok bool) {
 			growX, growY = outset, outset
 		}
 	}
+	c := o.DerivedCache
+	id := o.PathID
+	if c != nil && !c.disabled && id != 0 && len(o.Path.verbs) >= c.threshold() {
+		if scale, tx, ty, ok := o.derivedBoundsDynamicEligible(); ok {
+			scaleTag := uint8(scale)
+			slot, hit := c.lookup(id, scaleTag)
+			if hit && slot.qual == derivedQualDisqualified {
+				c.stats.BoundsFallbacks++
+				return o.boundsUncached(growX, growY, c)
+			}
+			if hit && slot.qual == derivedQualOK && slot.hasBounds {
+				c.stats.BoundsHits++
+				// Strict P0-1 equivalence order: local -> translate -> outset -> clip.
+				lo = Pt{slot.rawLoX + tx, slot.rawLoY + ty}
+				hi = Pt{slot.rawHiX + tx, slot.rawHiY + ty}
+				lo = Pt{lo.X - growX, lo.Y - growY}
+				hi = Pt{hi.X + growX, hi.Y + growY}
+				return ClipBounds(o.ClipPolys, lo, hi)
+			}
+			return o.boundsColdAndCache(c, id, scaleTag, scale, tx, ty, growX, growY, slot)
+		}
+		c.stats.BoundsFallbacks++
+		return o.boundsUncached(growX, growY, c)
+	}
+	return o.boundsUncached(growX, growY, nil)
+}
+
+func (o *Operation) derivedBoundsDynamicEligible() (scale, tx, ty float64, ok bool) {
+	if o.ForceUncached || o.StrokeInUserSpace || len(o.ClipPolys) > 0 {
+		return 0, 0, 0, false
+	}
+	if o.Stroke != nil {
+		if len(o.Stroke.Dash) > 0 {
+			return 0, 0, 0, false
+		}
+		outset, ok := o.Stroke.Outset()
+		if !ok || math.Abs(outset) > derivedCacheMaxCoord || !onGrid2Neg32(outset) {
+			return 0, 0, 0, false
+		}
+	} else if o.FillRule != FillNonZero {
+		return 0, 0, 0, false
+	}
+	scale, tx, ty, ok = o.Transform.IsUniformScale()
+	if !ok || (scale != 1 && scale != 2) || !isSafeIntCoord(tx) || !isSafeIntCoord(ty) {
+		return 0, 0, 0, false
+	}
+	return scale, tx, ty, true
+}
+
+func (o *Operation) boundsUncached(growX, growY float64, c *PathDerivedCache) (lo, hi Pt, ok bool) {
+	if c != nil && !c.disabled && o.PathID != 0 {
+		c.stats.CommandScans += uint64(len(o.Path.verbs))
+	}
 	t := o.Transform
 	rx, ry := t.LinearRadii()
 	lo = Pt{math.Inf(1), math.Inf(1)}
@@ -70,9 +131,9 @@ func (o *Operation) Bounds() (lo, hi Pt, ok bool) {
 		case vCubic:
 			n = 6
 		case vArc:
-			c := t.Apply(float64(a[0]), float64(a[1]))
+			cPt := t.Apply(float64(a[0]), float64(a[1]))
 			r := max(float64(a[2]), 0)
-			add(c.X, c.Y, r*rx, r*ry)
+			add(cPt.X, cPt.Y, r*rx, r*ry)
 			if !finite(float64(a[3])) || !finite(float64(a[4])) {
 				return Pt{}, Pt{}, false
 			}
@@ -87,6 +148,72 @@ func (o *Operation) Bounds() (lo, hi Pt, ok bool) {
 	}
 	if !(hi.X >= lo.X && hi.Y >= lo.Y) || !finite(lo.X) || !finite(lo.Y) || !finite(hi.X) || !finite(hi.Y) {
 		return Pt{}, Pt{}, false
+	}
+	lo = Pt{lo.X - growX, lo.Y - growY}
+	hi = Pt{hi.X + growX, hi.Y + growY}
+	return ClipBounds(o.ClipPolys, lo, hi)
+}
+
+func (o *Operation) boundsColdAndCache(c *PathDerivedCache, id uint64, scaleTag uint8, scale, tx, ty, growX, growY float64, existingSlot *derivedPathSlot) (lo, hi Pt, ok bool) {
+	c.stats.BoundsMisses++
+	c.stats.CommandScans += uint64(len(o.Path.verbs))
+	t := o.Transform
+	rx, ry := t.LinearRadii()
+	rawLo := Pt{math.Inf(1), math.Inf(1)}
+	rawHi := Pt{math.Inf(-1), math.Inf(-1)}
+	lo = Pt{math.Inf(1), math.Inf(1)}
+	hi = Pt{math.Inf(-1), math.Inf(-1)}
+	eligible := true
+	a := o.Path.args
+	for _, v := range o.Path.verbs {
+		n := 0
+		switch v {
+		case vMove, vLine:
+			n = 2
+		case vQuad:
+			n = 4
+		case vCubic:
+			n = 6
+		case vArc:
+			eligible = false
+			cPt := t.Apply(float64(a[0]), float64(a[1]))
+			r := max(float64(a[2]), 0)
+			lo.X, lo.Y = min(lo.X, cPt.X-r*rx), min(lo.Y, cPt.Y-r*ry)
+			hi.X, hi.Y = max(hi.X, cPt.X+r*rx), max(hi.Y, cPt.Y+r*ry)
+			if !finite(float64(a[3])) || !finite(float64(a[4])) {
+				c.recordBounds(existingSlot, id, scaleTag, derivedQualDisqualified, Pt{}, Pt{})
+				return Pt{}, Pt{}, false
+			}
+			a = a[5:]
+			continue
+		}
+		for i := 0; i < n; i += 2 {
+			fx, fy := float64(a[i]), float64(a[i+1])
+			if eligible {
+				lx, ly := fx*scale, fy*scale
+				if !coordInSafeGrid(fx, lx) || !coordInSafeGrid(fy, ly) {
+					eligible = false
+				} else {
+					rawLo.X, rawLo.Y = min(rawLo.X, lx), min(rawLo.Y, ly)
+					rawHi.X, rawHi.Y = max(rawHi.X, lx), max(rawHi.Y, ly)
+				}
+			}
+			p := t.Apply(fx, fy)
+			lo.X, lo.Y = min(lo.X, p.X), min(lo.Y, p.Y)
+			hi.X, hi.Y = max(hi.X, p.X), max(hi.Y, p.Y)
+		}
+		a = a[n:]
+	}
+	if !(hi.X >= lo.X && hi.Y >= lo.Y) || !finite(lo.X) || !finite(lo.Y) || !finite(hi.X) || !finite(hi.Y) {
+		c.recordBounds(existingSlot, id, scaleTag, derivedQualDisqualified, Pt{}, Pt{})
+		return Pt{}, Pt{}, false
+	}
+	if eligible {
+		c.recordBounds(existingSlot, id, scaleTag, derivedQualOK, rawLo, rawHi)
+		lo = Pt{rawLo.X + tx, rawLo.Y + ty}
+		hi = Pt{rawHi.X + tx, rawHi.Y + ty}
+	} else {
+		c.recordBounds(existingSlot, id, scaleTag, derivedQualDisqualified, Pt{}, Pt{})
 	}
 	lo = Pt{lo.X - growX, lo.Y - growY}
 	hi = Pt{hi.X + growX, hi.Y + growY}
@@ -276,6 +403,7 @@ func (o *Operation) Key(r image.Rectangle) uint64 { return o.key(r, true) }
 func (o *Operation) CoverageKey(r image.Rectangle) uint64 { return o.key(r, false) }
 
 func (o *Operation) key(r image.Rectangle, withPaint bool) uint64 {
+	// H0 prefix: region size, tolerance, stroke/fill rules, 2x2 linear matrix, verb count.
 	h := hasher(0x3c6ef372fe94f82b)
 	ox, oy := float64(r.Min.X), float64(r.Min.Y)
 	h.word(uint64(r.Dx())<<32 | uint64(uint32(r.Dy())))
@@ -305,6 +433,88 @@ func (o *Operation) key(r image.Rectangle, withPaint bool) uint64 {
 	h.word(math.Float64bits(mc))
 	h.word(math.Float64bits(md))
 	h.word(uint64(len(o.Path.verbs)))
+	h0 := uint64(h)
+
+	c := o.DerivedCache
+	id := o.PathID
+	if c != nil && !c.disabled && id != 0 && len(o.Path.verbs) >= c.threshold() {
+		if rel, scaleTag, scale, ok := o.derivedHashDynamicEligible(r); ok {
+			slot, hit := c.lookup(id, scaleTag)
+			if hit && slot.qual == derivedQualDisqualified {
+				c.stats.KeyFallbacks++
+				c.stats.CommandScans += uint64(len(o.Path.verbs))
+				h = o.keyH1Uncached(h, t, ox, oy)
+				return o.keyFinishH2(h, ox, oy, withPaint)
+			}
+			if hit && slot.qual == derivedQualOK && slot.hasHash && slot.h0 == h0 && slot.matchesRel(rel) {
+				c.stats.KeyHits++
+				h = hasher(slot.h1)
+				return o.keyFinishH2(h, ox, oy, withPaint)
+			}
+			return o.keyColdAndCache(h, h0, rel, ox, oy, withPaint, c, id, scaleTag, scale, slot, hit)
+		}
+		c.stats.KeyFallbacks++
+		c.stats.CommandScans += uint64(len(o.Path.verbs))
+	}
+
+	h = o.keyH1Uncached(h, t, ox, oy)
+	return o.keyFinishH2(h, ox, oy, withPaint)
+}
+
+func (o *Operation) derivedHashDynamicEligible(r image.Rectangle) (rel image.Rectangle, scaleTag uint8, scale float64, ok bool) {
+	if o.ForceUncached || o.StrokeInUserSpace || len(o.ClipPolys) > 0 || !o.Transform.Finite() {
+		return image.Rectangle{}, 0, 0, false
+	}
+	if o.Stroke != nil {
+		if len(o.Stroke.Dash) > 0 {
+			return image.Rectangle{}, 0, 0, false
+		}
+		outset, ok := o.Stroke.Outset()
+		if !ok || math.Abs(outset) > derivedCacheMaxCoord || !onGrid2Neg32(outset) {
+			return image.Rectangle{}, 0, 0, false
+		}
+	} else if o.FillRule != FillNonZero {
+		return image.Rectangle{}, 0, 0, false
+	}
+	scale, tx, ty, ok := o.Transform.IsUniformScale()
+	if !ok || (scale != 1 && scale != 2) || !isSafeIntCoord(tx) || !isSafeIntCoord(ty) {
+		return image.Rectangle{}, 0, 0, false
+	}
+	if !isSafeIntCoord(float64(r.Min.X)) || !isSafeIntCoord(float64(r.Min.Y)) ||
+		!fitsInt32(r.Max.X) || !fitsInt32(r.Max.Y) {
+		return image.Rectangle{}, 0, 0, false
+	}
+	rel = r.Sub(image.Pt(int(tx), int(ty)))
+	if !isSafeIntCoord(float64(rel.Min.X)) || !isSafeIntCoord(float64(rel.Min.Y)) ||
+		!fitsInt32(rel.Min.X) || !fitsInt32(rel.Min.Y) || !fitsInt32(rel.Dx()) || !fitsInt32(rel.Dy()) {
+		return image.Rectangle{}, 0, 0, false
+	}
+	return rel, uint8(scale), scale, true
+}
+
+func (o *Operation) keyColdAndCache(
+	h hasher, h0 uint64, rel image.Rectangle, ox, oy float64, withPaint bool,
+	c *PathDerivedCache, id uint64, scaleTag uint8, scale float64,
+	existing *derivedPathSlot, hit bool,
+) uint64 {
+	c.stats.KeyMisses++
+	c.stats.CommandScans += uint64(len(o.Path.verbs))
+	if hit && existing.qual == derivedQualOK {
+		h = o.keyH1Uncached(h, o.Transform, ox, oy)
+		c.recordHash(existing, id, scaleTag, derivedQualOK, h0, uint64(h), rel)
+		return o.keyFinishH2(h, ox, oy, withPaint)
+	}
+	var eligible bool
+	h, eligible = o.keyH1Validated(h, o.Transform, ox, oy, scale)
+	if eligible {
+		c.recordHash(existing, id, scaleTag, derivedQualOK, h0, uint64(h), rel)
+	} else {
+		c.recordHash(existing, id, scaleTag, derivedQualDisqualified, 0, 0, image.Rectangle{})
+	}
+	return o.keyFinishH2(h, ox, oy, withPaint)
+}
+
+func (o *Operation) keyH1Uncached(h hasher, t Transform, ox, oy float64) hasher {
 	a := o.Path.args
 	var lastX, lastY float32
 	havePoint := false
@@ -350,6 +560,69 @@ func (o *Operation) key(r image.Rectangle, withPaint bool) uint64 {
 			a = a[3:]
 		}
 	}
+	return h
+}
+
+func (o *Operation) keyH1Validated(h hasher, t Transform, ox, oy, scale float64) (hasher, bool) {
+	a := o.Path.args
+	var lastX, lastY float32
+	havePoint := false
+	anyPoint := false
+	eligible := true
+	for _, v := range o.Path.verbs {
+		h.word(uint64(v))
+		n := 0
+		switch v {
+		case vMove, vLine:
+			n = 2
+		case vQuad:
+			n = 4
+		case vCubic:
+			n = 6
+		case vArc:
+			n = 2
+			eligible = false
+		}
+		if v == vMove {
+			havePoint = false
+		}
+		for i := 0; i < n; i += 2 {
+			x, y := a[i], a[i+1]
+			anyPoint = true
+			if eligible {
+				fx, fy := float64(x), float64(y)
+				if !coordInSafeGrid(fx, fx*scale) || !coordInSafeGrid(fy, fy*scale) {
+					eligible = false
+				}
+			}
+			p := t.Apply(float64(x), float64(y))
+			h.q(p.X, ox)
+			h.q(p.Y, oy)
+			if havePoint {
+				dx, dy := x-lastX, y-lastY
+				if dx == 0 {
+					dx = 0
+				}
+				if dy == 0 {
+					dy = 0
+				}
+				h.word(uint64(math.Float32bits(dx))<<32 | uint64(math.Float32bits(dy)))
+			}
+			lastX, lastY, havePoint = x, y, true
+		}
+		a = a[n:]
+		if v == vArc {
+			h.f32(a[0])
+			h.f32(a[1])
+			h.f32(a[2])
+			a = a[3:]
+		}
+	}
+	return h, eligible && anyPoint
+}
+
+func (o *Operation) keyFinishH2(h hasher, ox, oy float64, withPaint bool) uint64 {
+	// H2 suffix: ClipPolys and Paint/coverage tag.
 	h.word(uint64(len(o.ClipPolys)))
 	for _, poly := range o.ClipPolys {
 		h.word(uint64(len(poly)))

@@ -28,9 +28,9 @@ defaults:
 
 jobs:
   check-arm64:
-    name: Native arm64 vet and race tests
+    name: Native arm64 vet and non-ui race tests
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -38,10 +38,31 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.27.3'
-      - name: Vet and race tests
+      - name: Vet and non-ui race tests
         run: |
           go vet ./...
-          go test -race -timeout 35m ./...
+          mapfile -t pkgs < <(go list ./... | grep -v '^github\.com/linuxsong/ambi/ui$')
+          go test -race -timeout 20m "${pkgs[@]}"
+
+  check-arm64-ui:
+    name: Native arm64 UI race tests (${{ matrix.slice }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: ['1/3', '2/3', '3/3']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.3'
+      - name: UI race slice ${{ matrix.slice }}
+        env:
+          AMBI_TEST_SHARD_SLICE: ${{ matrix.slice }}
+        run: scripts/test.sh gotest -race -timeout 20m ./ui
 
   gpu-arm64:
     name: Offscreen GPU rendering on lavapipe

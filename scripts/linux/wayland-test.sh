@@ -25,6 +25,26 @@ export AMBI_WINDOW_BACKEND=wayland AMBI_GUI_TESTS=1 AMBI_WAYLAND_TESTS=1 AMBI_GP
 icds=(/usr/share/vulkan/icd.d/lvp*json)
 [[ -f ${icds[0]} ]]
 export VK_DRIVER_FILES=${icds[0]}
+# Mesa Vulkan Wayland WSI computes wp_commit_timer_v1 timestamps from
+# CLOCK_MONOTONIC while Weston advertises CLOCK_MONOTONIC_RAW. When a VM host
+# has a large offset (>50 ms) between those clocks, frames are scheduled far
+# in the future and stall backpressure windows. Auto-disable WSI commit
+# timestamping only when significant drift is measured; wp_fifo_v1 checks
+# (get_fifo/set_barrier/wait_barrier) remain strictly enforced.
+if [[ -z ${MESA_VK_WSI_DEBUG:-} ]]; then
+  clock_drift_ms=$(python3 - <<'PY'
+import time
+mono = time.clock_gettime(time.CLOCK_MONOTONIC)
+raw = time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+print(f"{abs(mono - raw) * 1000.0:.2f}")
+PY
+)
+  echo "wayland-test: |CLOCK_MONOTONIC - CLOCK_MONOTONIC_RAW| = ${clock_drift_ms} ms"
+  if awk -v d="$clock_drift_ms" 'BEGIN { exit !(d > 50.0) }'; then
+    echo "wayland-test: large VM clock drift (${clock_drift_ms} ms > 50 ms); setting MESA_VK_WSI_DEBUG=nowlts (wp_fifo_v1 remains strictly enforced)"
+    export MESA_VK_WSI_DEBUG=nowlts
+  fi
+fi
 dpkg-query -W weston mesa-vulkan-drivers libvulkan1 libwayland-client0 libwayland-bin wayland-protocols wayland-utils libxkbcommon0 vulkan-tools
 uname -m
 weston --version

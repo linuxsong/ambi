@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -417,6 +418,185 @@ func TestParseGoTestPasses(t *testing.T) {
 	}
 	if _, err := parseGoTestPasses([]string{"./...", "---", "-shuffle=on"}, nil); err == nil || !strings.Contains(err.Error(), "pass 2") {
 		t.Errorf("bad second pass: %v", err)
+	}
+}
+
+func TestParseShardSlice(t *testing.T) {
+	for _, tc := range []struct {
+		raw       string
+		wantIdx   int
+		wantTotal int
+		wantOK    bool
+	}{
+		{"", 0, 0, true},
+		{"  ", 0, 0, true},
+		{"1/1", 1, 1, true},
+		{"1/4", 1, 4, true},
+		{"4/4", 4, 4, true},
+		{"0/4", 0, 0, false},
+		{"5/4", 0, 0, false},
+		{"1/0", 0, 0, false},
+		{"-1/4", 0, 0, false},
+		{"1/4/2", 0, 0, false},
+		{"a/b", 0, 0, false},
+		{"1", 0, 0, false},
+		{"01/4", 0, 0, false},
+	} {
+		got, err := parseShardSlice(tc.raw)
+		if (err == nil) != tc.wantOK || got.index != tc.wantIdx || got.total != tc.wantTotal {
+			t.Errorf("parseShardSlice(%q) = (%+v, %v), want (%d/%d, ok=%v)", tc.raw, got, err, tc.wantIdx, tc.wantTotal, tc.wantOK)
+		}
+	}
+}
+
+func TestSliceTestSetPartitionCompleteAndDisjoint(t *testing.T) {
+	tests := make([]string, 37)
+	for i := range tests {
+		tests[i] = fmt.Sprintf("TestCase%02d", i)
+	}
+	examples := []string{"ExampleAlpha", "ExampleBeta", "ExampleGamma", "ExampleDelta"}
+	set := shardTestSet{
+		Tests:     tests,
+		Examples:  examples,
+		Runnable:  map[string]bool{"ExampleAlpha": true, "ExampleGamma": true},
+		Parallel:  map[string]bool{"TestCase03": true, "TestCase17": true, "TestCase29": true},
+		Exclusive: map[string]bool{"TestCase05": true, "TestCase31": true},
+	}
+	for _, total := range []int{1, 2, 3, 4, 7} {
+		seenTests := map[string]int{}
+		seenExamples := map[string]int{}
+		seenRunnable := map[string]int{}
+		seenParallel := map[string]int{}
+		seenExclusive := map[string]int{}
+		for idx := 1; idx <= total; idx++ {
+			part := sliceTestSet(set, shardSlice{index: idx, total: total})
+			for _, n := range part.Tests {
+				seenTests[n]++
+			}
+			for _, e := range part.Examples {
+				seenExamples[e]++
+			}
+			for n := range part.Runnable {
+				seenRunnable[n]++
+			}
+			for n := range part.Parallel {
+				seenParallel[n]++
+			}
+			for n := range part.Exclusive {
+				seenExclusive[n]++
+			}
+		}
+		if len(seenTests) != len(set.Tests) {
+			t.Fatalf("total=%d: covered %d tests, want %d", total, len(seenTests), len(set.Tests))
+		}
+		for _, n := range set.Tests {
+			if seenTests[n] != 1 {
+				t.Errorf("total=%d: test %s seen %d times, want 1", total, n, seenTests[n])
+			}
+		}
+		if len(seenExamples) != len(set.Examples) {
+			t.Fatalf("total=%d: covered %d examples, want %d", total, len(seenExamples), len(set.Examples))
+		}
+		for _, e := range set.Examples {
+			if seenExamples[e] != 1 {
+				t.Errorf("total=%d: example %s seen %d times, want 1", total, e, seenExamples[e])
+			}
+		}
+		for name, wantMap := range map[string]map[string]bool{
+			"runnable":  set.Runnable,
+			"parallel":  set.Parallel,
+			"exclusive": set.Exclusive,
+		} {
+			gotMap := map[string]map[string]int{"runnable": seenRunnable, "parallel": seenParallel, "exclusive": seenExclusive}[name]
+			if len(gotMap) != len(wantMap) {
+				t.Errorf("total=%d: %s covered %d, want %d", total, name, len(gotMap), len(wantMap))
+			}
+			for k := range wantMap {
+				if gotMap[k] != 1 {
+					t.Errorf("total=%d: %s %s seen %d times, want 1", total, name, k, gotMap[k])
+				}
+			}
+		}
+	}
+}
+
+func TestGoTestShardSliceEndToEnd(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the fixture")
+	}
+	repo, err := filepath.Abs(filepath.Join("testdata", "gotest"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, sharedPhaseEnv+"=") })
+	stateDir := t.TempDir()
+	// Run all 3 slices of the fixture with shards=1 (simulating a 4-core CI host)
+	// and verify every slice passes, does not write partial duration history,
+	// and unsharded packages run only in slice 1/3.
+	for idx := 1; idx <= 3; idx++ {
+		sl := fmt.Sprintf("%d/3", idx)
+		logDir := t.TempDir()
+		rawEnv := append(slices.Clone(base),
+			"GOWORK=off",
+			"GOFLAGS=",
+			"AMBI_TEST_GO_SHARDS=1",
+			"AMBI_TEST_STATE_DIR="+stateDir,
+			"AMBI_TEST_SHARD_SLICE="+sl,
+			gotestLogDirEnv+"="+logDir,
+		)
+		passes, err := parseGoTestPasses([]string{"-timeout", "60s", "./..."}, rawEnv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		passes[0].shards = 1
+		var out bytes.Buffer
+		g := &goTester{
+			passes:     passes,
+			repoDir:    repo,
+			stateDir:   stateDir,
+			keepLogDir: logDir,
+			slice:      shardSlice{index: idx, total: 3},
+			shardPkgs:  []string{"fixture/big"},
+			exclPkg:    "fixture/testexcl",
+			memBudget:  0,
+			maxProcs:   2,
+			out:        &lockedWriter{w: &out},
+			now:        time.Now,
+		}
+		if rc := g.run(t.Context()); rc != 0 {
+			t.Fatalf("slice %s rc = %d:\n%s", sl, rc, out.String())
+		}
+		if !strings.Contains(out.String(), "[slice "+sl+"]") && !strings.Contains(out.String(), "[no tests in slice "+sl+"]") {
+			t.Errorf("slice %s output missing slice marker:\n%s", sl, out.String())
+		}
+		hasSmall := strings.Contains(out.String(), "fixture/small")
+		if idx == 1 && !hasSmall {
+			t.Errorf("slice 1/3 should run unsharded fixture/small:\n%s", out.String())
+		}
+		if idx > 1 && hasSmall {
+			t.Errorf("slice %s should skip unsharded fixture/small:\n%s", sl, out.String())
+		}
+	}
+	if _, err := os.Stat(durationHistoryPath(stateDir, "big")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("sliced runs must not write partial duration history, stat err = %v", err)
+	}
+	// Reject invalid slice and slice + replay plan combination.
+	cfg, err := LoadConfig(DefaultManifest(), []string{"AMBI_TEST_SHARD_SLICE=5/4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if rc := runGoTestCommand([]string{"./big"}, []string{"AMBI_TEST_SHARD_SLICE=5/4"}, repo, cfg, &stdout, &stderr); rc != 2 {
+		t.Errorf("invalid slice rc = %d, want 2 (stderr=%q)", rc, stderr.String())
+	}
+	cfgBoth, err := LoadConfig(DefaultManifest(), []string{"AMBI_TEST_SHARD_SLICE=1/2", "AMBI_TEST_SHARD_PLAN=/tmp/nonexistent.json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := runGoTestCommand([]string{"./big"}, []string{"AMBI_TEST_SHARD_SLICE=1/2"}, repo, cfgBoth, &stdout, &stderr); rc != 2 || !strings.Contains(stderr.String(), "mutually exclusive") {
+		t.Errorf("slice+plan rc = %d, want 2 (stderr=%q)", rc, stderr.String())
 	}
 }
 

@@ -91,6 +91,7 @@ func (d *Device) CreateBindGroupLayout(desc webgpu.BindGroupLayoutDescriptor) we
 	id := d.create("CreateBindGroupLayout", "BindGroupLayout", desc)
 	if id != 0 {
 		if r := d.live[id]; r != nil {
+			r.bglKnown = true
 			r.bglCount = desc.EntryCount
 			r.bglEntries = desc.Entries
 		}
@@ -183,7 +184,7 @@ func (d *Device) CreateBindGroup(g webgpu.BindGroupDescriptor) webgpu.BindGroup 
 			}
 		}
 	}
-	if layoutRes != nil {
+	if layoutRes != nil && layoutRes.bglKnown {
 		if g.EntryCount != layoutRes.bglCount {
 			d.violation("bind group has %d entries, layout expects %d", g.EntryCount, layoutRes.bglCount)
 			return 0

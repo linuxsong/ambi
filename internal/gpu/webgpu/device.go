@@ -121,9 +121,9 @@ type RenderDevice interface {
 	// owning thread (the UI thread in inline mode, or the locked render thread in
 	// threaded mode), with borrowed bytes on success or an error on device loss
 	// or close. Callers must copy out of the borrowed slice inside done on that
-	// owning thread; higher layers deliver any user result asynchronously and must
-	// not block the render thread waiting for UI callbacks. Desktop devices
-	// complete the callback before MapRead returns.
+	// owning thread; in threaded mode, higher layers deliver the copied result
+	// asynchronously to the UI thread and must not block the render thread waiting
+	// for UI callbacks. Desktop devices complete the callback before MapRead returns.
 	MapRead(buffer Buffer, offset, size uint64, done func([]byte, error))
 }
 

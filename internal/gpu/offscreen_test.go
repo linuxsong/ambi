@@ -189,6 +189,12 @@ func TestRenderDeviceOnlyRenderImageAndRejectsNewSurface(t *testing.T) {
 	} else if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageSurface {
 		t.Fatalf("NewSurface without SurfaceDevice = %v (stage %v, ok=%v), want StageSurface", err, st, ok)
 	}
+	d.InjectFault(errors.New("ordinary device fault"))
+	if _, err := c.NewSurface(target); err == nil {
+		t.Fatal("NewSurface succeeded without SurfaceDevice after fault")
+	} else if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageSurface {
+		t.Fatalf("NewSurface without SurfaceDevice after fault = %v (stage %v, ok=%v), want StageSurface", err, st, ok)
+	}
 
 	for _, call := range d.Calls {
 		if call.Method == "CreateSurface" || call.Method == "BindGroupLayout" {

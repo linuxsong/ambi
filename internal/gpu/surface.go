@@ -76,7 +76,7 @@ func (c *Context) NewSurface(t platform.SurfaceTarget) (*Surface, error) {
 		return nil, webgpu.ForceStage(webgpu.StageDeviceLost, fmt.Errorf("gpu: abandoned surfaces (%d) exceeded process limit (%d)", c.AbandonedSurfaces(), MaxProcessAbandonedSurfaces))
 	}
 	if c.surface == nil {
-		return nil, c.stageSurfaceErr(errors.New("gpu: device does not support surfaces"))
+		return nil, webgpu.WrapStage(webgpu.StageSurface, errors.New("gpu: device does not support surfaces"))
 	}
 	if webgpu.ConsumeFault(webgpu.FaultSurface) {
 		return nil, webgpu.WrapStage(webgpu.StageSurface, errors.New("gpu: surface creation failed (injected fault)"))

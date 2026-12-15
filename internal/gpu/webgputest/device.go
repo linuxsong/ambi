@@ -31,6 +31,7 @@ type resource struct {
 	surface               webgpu.Surface // source of an acquired texture
 	current               webgpu.Texture // outstanding acquired image
 	configured, abandoned bool
+	bglKnown              bool
 	bglCount              uint32
 	bglEntries            [4]webgpu.BindGroupLayoutEntry
 	bindGroupLayout       webgpu.BindGroupLayout

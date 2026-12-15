@@ -83,6 +83,37 @@ type viewState struct {
 // more link back. A build is in the frame while a chain of containers leads
 // to a view the frame reached (see held), so keeping a subtree needs no visit
 // of the views within it.
+type viewBuildFlags uint8
+
+const (
+	viewBuildPrivate viewBuildFlags = 1 << iota
+	viewBuildHasImages
+	viewBuildHasSourceImages
+	viewBuildHasVectorIcons
+	viewBuildHasRadioTargets
+	viewBuildHasToolbars
+	viewBuildHasMountedActions
+	viewBuildHasThemeScopes
+)
+
+func (c *viewBuildCache) hasFlag(f viewBuildFlags) bool {
+	return c.flags&f != 0
+}
+
+func (c *viewBuildCache) setFlag(f viewBuildFlags, on bool) {
+	if on {
+		c.flags |= f
+	} else {
+		c.flags &^= f
+	}
+}
+
+func (b *builder) markBuildFlag(f viewBuildFlags) {
+	for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasFlag(f); i-- {
+		b.viewBuilds[i].flags |= f
+	}
+}
+
 type viewBuildCache struct {
 	root            *node
 	view            View
@@ -93,6 +124,7 @@ type viewBuildCache struct {
 	safe            bool
 	stale           bool
 	hasForEachBelow bool
+	flags           viewBuildFlags
 	// reads are the states the view's own elements read; the views within
 	// record theirs.
 	reads           []stateRead
@@ -113,26 +145,15 @@ type viewBuildCache struct {
 	// transition update while building this cache.
 	used             uint64
 	stagedMotionPass uint64
-	// private reports a Private node in the subtree; hasImages reports a
-	// direct ImageData node in the subtree; images are the slots of the view's
-	// own images, last laid out at imageEpoch (see keepView).
-	private           bool
-	hasImages         bool
-	hasSourceImages   bool
-	hasVectorIcons    bool
-	hasRadioTargets   bool
-	hasToolbars       bool
-	hasMountedActions bool
-	hasThemeScopes    bool
-	toolbars          []*toolbarMeta
-	toolbarItem       *toolbarItemMeta    // item metadata when this cache builds a direct Toolbar child
-	toolbarWrapper    *toolbarWrapperSpec // wrapping ToolbarItem() metadata around a child View
-	images            []*nodeSlot
-	imageEpoch        uint64
-	sourceImages      []imageBinding
-	vectorIcons       []vectorIconBinding
-	mountedActions    []*actionMeta
-	themeBoundaries   []themeScopeBoundary
+	toolbars         []*toolbarMeta
+	toolbarItem      *toolbarItemMeta    // item metadata when this cache builds a direct Toolbar child
+	toolbarWrapper   *toolbarWrapperSpec // wrapping ToolbarItem() metadata around a child View
+	images           []*nodeSlot
+	imageEpoch       uint64
+	sourceImages     []imageBinding
+	vectorIcons      []vectorIconBinding
+	mountedActions   []*actionMeta
+	themeBoundaries  []themeScopeBoundary
 	// RadioGroup OnSelect target for the common single-group view (inline, no
 	// extra allocation); radio holds outer-group dependencies, replay values,
 	// build errors, and overflow targets only when needed (ADR-060 stage 8).
@@ -255,10 +276,10 @@ func (b *builder) radioDepMatches(c *viewBuildCache) bool {
 
 func (b *builder) replayViewEffects(c *viewBuildCache) {
 	b.replayRadioReuse(c)
-	if c.hasMountedActions {
+	if c.hasFlag(viewBuildHasMountedActions) {
 		b.restoreMountedActions(c, nil)
 	}
-	if c.hasThemeScopes {
+	if c.hasFlag(viewBuildHasThemeScopes) {
 		b.restoreThemeScopes(c, nil)
 	}
 }
@@ -288,7 +309,7 @@ func (b *builder) replayRadioReuse(c *viewBuildCache) {
 			b.addRadioError(err)
 		}
 	}
-	if c.hasRadioTargets {
+	if c.hasFlag(viewBuildHasRadioTargets) {
 		b.restoreRadioTargets(c, nil)
 	}
 }
@@ -713,7 +734,17 @@ func (b *builder) forEachSourceMatches(s *forEachSlot) bool {
 	if !base.valid || a == nil {
 		return false
 	}
-	return a.notifier() == base.notifier
+	if a.notifier() == base.notifier {
+		return true
+	}
+	if s.committedValid && !b.w.verifying() {
+		if e := s.slotKey.owner; e != nil && b.w.views[e.view] == e {
+			if r, ok := e.comps[s]; ok && !r.dirty {
+				b.w.markComponentDirty(e.view, s, "", causeEvent, false)
+			}
+		}
+	}
+	return false
 }
 
 // cachedForEachSourcesMatch checks top-down that kept ForEach boundaries in
@@ -818,21 +849,21 @@ func (b *builder) shareView(c *viewBuildCache, parent *node) *node {
 	if root != old {
 		c.moveRoot(old, root)
 	}
-	if c.hasImages {
+	if c.hasFlag(viewBuildHasImages) {
 		b.markImages()
 	}
-	if c.hasSourceImages {
+	if c.hasFlag(viewBuildHasSourceImages) {
 		b.markSourceImages()
 		b.shareSourceImages(c)
 	}
-	if c.hasVectorIcons {
+	if c.hasFlag(viewBuildHasVectorIcons) {
 		b.markVectorIcons()
 		b.shareVectorIcons(c)
 	}
-	if c.hasToolbars {
+	if c.hasFlag(viewBuildHasToolbars) {
 		b.collectViewToolbars(c, nil)
 	}
-	if c.hasThemeScopes {
+	if c.hasFlag(viewBuildHasThemeScopes) {
 		b.restoreThemeScopes(c, nil)
 	}
 	b.shared = append(b.shared, c)

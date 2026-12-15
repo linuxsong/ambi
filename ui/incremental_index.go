@@ -43,22 +43,22 @@ func (b *builder) keepView(c *viewBuildCache) *node {
 	b.kept = append(b.kept, c)
 	b.shared = append(b.shared, c) // place may copy the subtree
 	w.keptViews++
-	if c.private {
+	if c.hasFlag(viewBuildPrivate) {
 		b.markPrivate()
 	}
-	if c.hasSourceImages {
+	if c.hasFlag(viewBuildHasSourceImages) {
 		b.markSourceImages()
 	}
-	if c.hasVectorIcons {
+	if c.hasFlag(viewBuildHasVectorIcons) {
 		b.markVectorIcons()
 	}
-	if c.hasToolbars {
+	if c.hasFlag(viewBuildHasToolbars) {
 		b.collectViewToolbars(c, nil)
 	}
-	if c.hasThemeScopes {
+	if c.hasFlag(viewBuildHasThemeScopes) {
 		b.restoreThemeScopes(c, nil)
 	}
-	if c.hasImages {
+	if c.hasFlag(viewBuildHasImages) {
 		b.markImages()
 		if e := imageResizes.Load(); c.imageEpoch != e {
 			b.refreshViewImages(c)
@@ -77,7 +77,7 @@ func (b *builder) keepView(c *viewBuildCache) *node {
 // The views within have their own epochs, which stay behind: they are
 // refreshed again when reused on their own, which is harmless.
 func (b *builder) refreshViewImages(c *viewBuildCache) {
-	if !c.hasImages {
+	if !c.hasFlag(viewBuildHasImages) {
 		return
 	}
 	b.refreshImages(c.images)
@@ -87,7 +87,7 @@ func (b *builder) refreshViewImages(c *viewBuildCache) {
 }
 
 func (b *builder) recordVerifyKeptImages(c *viewBuildCache) {
-	if c == nil || !c.hasImages || b.w.verify == nil || b.w.verify.replaying {
+	if c == nil || !c.hasFlag(viewBuildHasImages) || b.w.verify == nil || b.w.verify.replaying {
 		return
 	}
 	b.recordVerifyImageSlots(c.images)
@@ -126,18 +126,14 @@ func (b *builder) refreshImages(images []*nodeSlot) {
 // kept subtrees and path rebuilds ignore imageResizes when a subtree has no
 // direct ImageData nodes.
 func (b *builder) markImages() {
-	for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasImages; i-- {
-		b.viewBuilds[i].hasImages = true
-	}
+	b.markBuildFlag(viewBuildHasImages)
 }
 
 // markPrivate records a Private node in the frame and in the view builds
 // containing it, so that keeping their subtrees records it too.
 func (b *builder) markPrivate() {
 	b.f.private = true
-	for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].private; i-- {
-		b.viewBuilds[i].private = true
-	}
+	b.markBuildFlag(viewBuildPrivate)
 }
 
 // collision handles a node of the presented frame that the new frame has
@@ -353,7 +349,7 @@ func (b *builder) verifyKeptNode(c *viewBuildCache, n, parent, root *node) bool 
 		b.errorf("internal: kept node %s has no slot", describeNode(n))
 		return false
 	}
-	if n.private && !c.private {
+	if n.private && !c.hasFlag(viewBuildPrivate) {
 		b.errorf("internal: kept node %s is Private, its view build is not", describeNode(n))
 		return false
 	}

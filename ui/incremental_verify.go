@@ -13,15 +13,39 @@ import (
 // verifyPass records application callback results for one build pass. The
 // reference build replays those results, never invoking application code a
 // second time. Calls are keyed so map iteration order is immaterial.
+type verifyCompKey struct {
+	owner View
+	comp  Element
+}
+
+type verifySharedCompPos struct {
+	parentOutput uint64
+	el           Element
+	output       uint64
+}
+
+type verifySharedCompKey struct {
+	owner        View
+	comp         Element
+	parentOutput uint64
+}
+
+type verifySharedCompValue struct {
+	el     Element
+	output uint64
+}
+
 type verifyPass struct {
-	replaying   bool
-	repaint     bool
-	calls       map[string][]verifyCall
-	next        map[string]int
-	memo        map[string]any
-	active      []*verifyCall
-	events      []verifyEvent
-	forEachFull map[*forEachSlot]bool
+	replaying    bool
+	repaint      bool
+	calls        map[string][]verifyCall
+	next         map[string]int
+	memo         map[string]any
+	active       []*verifyCall
+	events       []verifyEvent
+	forEachFull  map[*forEachSlot]bool
+	firstCompPos map[verifyCompKey]verifySharedCompPos
+	sharedComps  map[verifySharedCompKey]verifySharedCompValue
 	// styleSources maps the key of each style reader in an imported tape to
 	// the build holding the tape (patchStyleTapes).
 	styleSources map[string]*viewBuildCache

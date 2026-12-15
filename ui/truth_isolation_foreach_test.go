@@ -202,9 +202,8 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 				blockCheckErr = "expected repaintBlocked=true after real structural Model splice + failure"
 				return
 			}
-			if feSlot == nil || rootEntry == nil || !rootEntry.comps[feSlot].dirty ||
-				h.w.hasValidVerifyRetryCredential(rootEntry, feSlot, rootEntry.comps[feSlot]) {
-				blockCheckErr = "expected real dirty ForEach slot without retry credential"
+			if feSlot == nil || rootEntry == nil || !rootEntry.comps[feSlot].dirty {
+				blockCheckErr = "expected dirty ForEach slot after real structural Model splice + failure"
 				return
 			}
 			if hn := h.w.presented.byID.get("root/hover"); hn != nil {
@@ -334,7 +333,7 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 		defer h.Close()
 		noErrors(t, h)
 
-		// Without pending Value/Model version change across failure -> repaint -> recovery, verify mode stays clean.
+		// Consecutive failures in verifyIncremental mode with zero pending Model/Value version changes.
 		for range 2 {
 			h.do(func() {
 				fail = true
@@ -349,29 +348,70 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 			h.mu.Unlock()
 		}
 
-		r0BeforeHover := rowBuilds["r0"]
+		// Under conservative 3A rollback, staging ForEach across F2 marks the committed slot dirty ->
+		// repaintBlocked=true until full convergence; Hover while blocked degrades to full build (never
+		// tripping verifyIncremental's dirty-ForEach repaint oracle), and natural convergence rebuilds
+		// cleanly with 0 rebuilds of unchanged KeyedModel rows.
+		var preCheckErr string
+		var hoverOff Point
+		h.do(func() {
+			if !h.w.repaintBlocked {
+				preCheckErr = "expected repaintBlocked=true after staged ForEach rollback in F2"
+				return
+			}
+			if hn := h.w.presented.byID.get("root/hover"); hn != nil {
+				hoverOff = Point{X: hn.bounds.X + hn.bounds.Width + 24, Y: hn.bounds.Y + 4}
+			}
+		})
+		if preCheckErr != "" {
+			t.Fatal(preCheckErr)
+		}
+
 		if err := h.Hover("root/hover"); err != nil {
 			t.Fatal(err)
 		}
-		assertStateRepaint(t, h, true)
-		if !h.w.verifyNotify && rowBuilds["r0"] != r0BeforeHover {
-			t.Fatalf("verify-mode hover rebuilt row: %d -> %d", r0BeforeHover, rowBuilds["r0"])
+		if len(h.Errors()) == 0 {
+			t.Fatal("expected blocked hover to degrade to full build and hit faultView panic")
+		}
+		h.mu.Lock()
+		h.errs = nil
+		h.mu.Unlock()
+		var stillBlocked bool
+		h.do(func() { stillBlocked = h.w.repaintBlocked })
+		if !stillBlocked {
+			t.Fatal("expected repaintBlocked=true to stay armed across failed convergence build")
 		}
 
 		r0BeforeRecover := rowBuilds["r0"]
 		r1BeforeRecover := rowBuilds["r1"]
+		fail = false
 		h.do(func() {
-			fail = false
 			includeDyn = false
 			h.w.invalidate(dynHostView)
-			h.w.invalidate(faultView)
+			if !h.w.hidden {
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: hoverOff.X, Y: hoverOff.Y})
+			}
 		})
 		h.Settle()
 		noErrors(t, h)
+		var convErr string
+		h.do(func() {
+			if h.w.presented.repainted || h.w.repaintBlocked {
+				convErr = fmt.Sprintf("expected unhover auto-convergence reset block, got repainted=%v blocked=%v",
+					h.w.presented.repainted, h.w.repaintBlocked)
+			}
+		})
+		if convErr != "" {
+			t.Fatal(convErr)
+		}
 		if !h.w.verifyNotify && (rowBuilds["r0"] != r0BeforeRecover || rowBuilds["r1"] != r1BeforeRecover) {
 			t.Fatalf("verify-mode recovery rebuilt unchanged rows: r0 %d->%d r1 %d->%d",
 				r0BeforeRecover, rowBuilds["r0"], r1BeforeRecover, rowBuilds["r1"])
 		}
+		if err := h.Hover("root/hover"); err != nil {
+			t.Fatal(err)
+		}
+		assertStateRepaint(t, h, true)
 	})
 }
 
@@ -2705,7 +2745,10 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 		})
 
 		t.Run("N12_OuterRowUpdateDetectsUnmarkedSiblingRowInnerSwitch", func(t *testing.T) {
-			outerM := NewModel(func(it string) string { return it }, "r0", "r1")
+			outerM := NewModel(func(it customRingItem) string { return it.id },
+				customRingItem{id: "r0", text: "r0-init"},
+				customRingItem{id: "r1", text: "r1-init"},
+			)
 			innerA := newSyncedModel("InA", "a0")
 			innerB := newSyncedModel("InB", "b0", "b1")
 			innerProxy := &proxyRingModel{target: innerA}
@@ -2713,18 +2756,18 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 
 			root := newView(func(*Cx) Element {
 				return Div().ID("root").Column().Child(
-					ForEach(outerM, func(cx *Cx, k string) Element {
-						if k == "r1" {
+					ForEach(outerM, func(cx *Cx, it customRingItem) Element {
+						if it.id == "r1" {
 							if !cx.w.verifying() && !cx.w.rechecking {
 								r1OuterBuilds++
 							}
 							return Div().ID("r1-wrap").Child(
-								ForEach[customRingItem](innerProxy, func(_ *Cx, it customRingItem) Element {
-									return Text(it.text).ID("sub-lbl")
+								ForEach[customRingItem](innerProxy, func(_ *Cx, sub customRingItem) Element {
+									return Text(sub.text).ID("sub-lbl")
 								}).ID("inner-fe"),
 							)
 						}
-						return Text("r0:" + k).ID("lbl")
+						return Text(it.text).ID("lbl")
 					}).ID("outer-fe"),
 				)
 			})
@@ -2737,8 +2780,9 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 
 			r1Before := r1OuterBuilds
 			h.do(func() {
-				// Mark only r0 dirty (row update path); keep r1 un-dirtied while silently switching innerProxy.
-				outerM.Set(0, "r0-upd")
+				// Keep key "r0" stable and mutate text payload to hit forEachRowUpdates;
+				// keep sibling r1 un-dirtied while silently switching innerProxy.
+				outerM.Set(0, customRingItem{id: "r0", text: "r0-upd"})
 				innerProxy.target = innerB
 			})
 			h.Settle()
@@ -2746,6 +2790,9 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 
 			if !h.w.verifyNotify && r1OuterBuilds != r1Before {
 				t.Fatalf("kept outer row r1 Build re-ran unexpectedly (%d -> %d)", r1Before, r1OuterBuilds)
+			}
+			if got := truthFindNode(h, "root/outer-fe/r0/lbl").text; got != "r0-upd" {
+				t.Fatalf("N12 updated row text = %q, want r0-upd", got)
 			}
 			if got := truthFindNode(h, "root/outer-fe/r1/r1-wrap/inner-fe/b1/sub-lbl").text; got != "InB:b1" {
 				t.Fatalf("N12 inner switch text = %q, want InB:b1", got)
@@ -2828,6 +2875,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			innerDropProxy := &guardedProxyModel{target: innerDropM}
 			var watchW Value[float32]
 			watchW.Set(10)
+			switched := false
 
 			listView := newView(func(*Cx) Element {
 				return Div().ID("list-host").Column().Child(
@@ -2853,12 +2901,14 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			})
 			watchView := newView(func(cx *Cx) Element {
 				return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
-					if sz.Width == 25 {
+					if sz.Width == 25 && !switched {
+						switched = true
 						innerDropProxy.detached = true
 						innerDropProxy.notifierCalls = 0
 						innerDropProxy.lenCalls = 0
 						outerProxy.target = outerB
 						innerKeepProxy.target = innerKeepB
+						cx.w.invalidate(listView)
 					}
 				})
 			})
@@ -2870,12 +2920,18 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			noErrors(t, h)
 
 			h.do(func() {
-				// Use structural delta in Pass 1 + switch on Pass 2 to hit outer reusePath/splice + switch.
+				// Pass 1 exercises real NotifyInserted (making outer slot stagedSpliced=true),
+				// then watchView.OnSizeChange switches both outerProxy and innerKeepProxy for Pass 2.
+				outerA.items = append(outerA.items, customRingItem{id: "ins", text: "OutA:ins"})
+				outerA.NotifyInserted(len(outerA.items)-1, 1)
 				watchW.Set(25)
 			})
 			h.Settle()
 			noErrors(t, h)
 
+			if !switched {
+				t.Fatal("expected Pass 1 OnSizeChange switch to execute")
+			}
 			if calls := innerDropProxy.notifierCalls + innerDropProxy.lenCalls; calls != 0 {
 				t.Fatalf("N14 deleted row inner proxy accessed: calls=%d", calls)
 			}
@@ -3064,6 +3120,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			// 1) Notifier panic during pathTodo kept-sibling check must surface cleanly.
 			errCursor := len(h.Errors())
 			h.do(func() {
+				proxy.notifierCalls = 0
 				proxy.panicMsg = "boom broken notifier path"
 				sibVal.Set(1)
 			})
@@ -3072,10 +3129,33 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			if len(errs) != 1 || errs[0].Error() != "ui: panic while building frame: boom broken notifier path" {
 				t.Fatalf("N18 path check swallowed or altered panic: %v", errs)
 			}
+			if proxy.notifierCalls == 0 {
+				t.Fatal("N18 step 1 did not probe notifier along path check")
+			}
 			errCursor += len(errs)
 
-			// 2) Notifier panic during reuseView check must also surface cleanly.
+			// 2) Disarm and restore clean committed caches so reuseView (listView.build != nil) is live again.
 			h.do(func() {
+				proxy.panicMsg = ""
+				h.w.markDirty()
+			})
+			h.Settle()
+			if rec1Errs := h.Errors()[errCursor:]; len(rec1Errs) != 0 {
+				t.Fatalf("N18 cache restore failed: %v", rec1Errs)
+			}
+			var buildReady bool
+			h.do(func() {
+				le := h.w.views[listView]
+				re := h.w.views[root]
+				buildReady = le != nil && le.build != nil && re != nil && re.build != nil
+			})
+			if !buildReady {
+				t.Fatal("N18 expected warm listView/root build caches before reuseView check")
+			}
+
+			// 3) Trigger root rebuild while listView cache is warm -> reuseView checks notifier and panics cleanly.
+			h.do(func() {
+				proxy.notifierCalls = 0
 				proxy.panicMsg = "boom broken notifier whole"
 				rootBump.Set(1)
 			})
@@ -3084,9 +3164,12 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			if len(errs) != 1 || errs[0].Error() != "ui: panic while building frame: boom broken notifier whole" {
 				t.Fatalf("N18 whole check swallowed or altered panic: %v", errs)
 			}
+			if proxy.notifierCalls == 0 {
+				t.Fatal("N18 step 3 did not probe notifier during reuseView")
+			}
 			errCursor += len(errs)
 
-			// 3) Disarm panic and verify clean recovery.
+			// 4) Disarm panic and verify clean recovery (including subsequent incremental frame convergence).
 			h.do(func() {
 				proxy.panicMsg = ""
 				h.w.markDirty()
@@ -3097,6 +3180,9 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "A:k0" {
 				t.Fatalf("N18 recovered text = %q, want A:k0", got)
+			}
+			if got := truthFindNode(h, "root/sib").text; got != "1" {
+				t.Fatalf("N18 recovered sib = %q, want 1", got)
 			}
 		})
 	})

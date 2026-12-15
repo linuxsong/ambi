@@ -130,7 +130,6 @@ type builtComponent struct {
 	parentOutput  uint64 // output that supplied this component's properties
 	output        uint64 // identifies its own Build output to nested components
 	dirty         bool   // a Value read by Build has changed
-	committed     bool   // committed in a published frame
 	readTheme     bool   // true when Build read Cx.Theme
 	el            Element
 	scope         string
@@ -261,7 +260,19 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 			}
 			r.seen, r.seenPass = w.gen, w.passSeq
 			e.comps[c] = r
+			w.recordVerifyComponentPos(e.view, c, parentOutput, r.el, r.output)
 			return r.el, r.output, r.build
+		}
+		if w.verifying() && w.verify.repaint && found && !r.dirty && r.scope == scope &&
+			(r.readDirection == LayoutDirectionAutomatic || r.readDirection == direction) &&
+			(!r.readTheme || themesEqual(r.theme, b.th)) &&
+			r.parentOutput != parentOutput {
+			if entry, ok := w.verifySharedComponent(e.view, c, parentOutput); ok {
+				if r.readTheme && b.skipThemeDeps != nil {
+					*b.skipThemeDeps |= skipDepTheme
+				}
+				return entry.el, entry.output, nil
+			}
 		}
 		if w.verifying() && w.verify.repaint && found && (r.dirty || r.parentOutput != parentOutput || r.scope != scope ||
 			(r.readDirection != LayoutDirectionAutomatic && r.readDirection != direction) ||
@@ -320,10 +331,14 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 		}
 		w.staleView(r.build)
 		w.outputs++
+		if !w.verifying() && found && !r.dirty && r.output != 0 && r.parentOutput != parentOutput {
+			w.recordVerifyComponentCollision(e.view, c, r.parentOutput, r.el, r.output, parentOutput, el, w.outputs)
+		}
 		r = builtComponent{el: el, scope: scope, readDirection: readDirection, direction: direction,
 			readTheme: readTheme, theme: b.th,
 			build: r.build, parentOutput: parentOutput, output: w.outputs, seen: w.gen, seenPass: w.passSeq}
 		e.comps[c] = r
+		w.recordVerifyComponentPos(e.view, c, parentOutput, r.el, r.output)
 		if slot, isSkip := c.(*skipSlot); isSkip && (w.twins || w.verifyIncremental) {
 			var failed string
 			slot.stagedTwin, failed = w.rerunBuild(e, c, r)
@@ -344,8 +359,7 @@ func (w *windowRuntime) dirtyComponentValue(owner View, component Element, id st
 	w.dirtyComponentSource(owner, component, id, causeValueSet)
 }
 
-func (w *windowRuntime) dirtyComponentSource(owner View, component Element, id string, cause renderCause) {
-	w.noteRealComponentInvalidation(owner, component)
+func (w *windowRuntime) markComponentDirty(owner View, component Element, id string, cause renderCause, recordInterPass bool) {
 	if e := w.views[owner]; e != nil {
 		if r, ok := e.comps[component]; ok {
 			r.dirty = true
@@ -355,25 +369,14 @@ func (w *windowRuntime) dirtyComponentSource(owner View, component Element, id s
 			e.comps[component] = r
 			w.staleView(r.build)
 		}
-		if w.interPass != nil {
+		if recordInterPass && w.interPass != nil {
 			w.interPass.noteDirtyComponent(e, component)
 		}
 	}
 }
 
-// rollbackDirtyComponent marks component dirty for a retry after rollback without
-// revoking verification retry credentials recorded for restored committed output.
-func (w *windowRuntime) rollbackDirtyComponent(owner View, component Element) {
-	if e := w.views[owner]; e != nil {
-		if r, ok := e.comps[component]; ok {
-			r.dirty = true
-			e.comps[component] = r
-			w.staleView(r.build)
-			if out, eligible := w.verifyRetryCommittedOutput(component, r); eligible {
-				w.recordVerifyRetryRollback(owner, component, out)
-			}
-		}
-	}
+func (w *windowRuntime) dirtyComponentSource(owner View, component Element, id string, cause renderCause) {
+	w.markComponentDirty(owner, component, id, cause, true)
 }
 
 // A first Value read can finish allocating its boundary before a later
@@ -785,10 +788,6 @@ func (w *windowRuntime) considerComponent(use componentUse, gen uint64) {
 		return
 	}
 	if r.seenPass == w.passSeq || w.held(r.build, gen) {
-		if !r.committed {
-			r.committed = true
-			use.owner.comps[use.component] = r
-		}
 		return
 	}
 	w.releaseComponent(use, r)
@@ -806,7 +805,6 @@ func (w *windowRuntime) unmanageComponent(e *viewEntry, c Element) {
 }
 
 func (w *windowRuntime) releaseComponent(use componentUse, r builtComponent) {
-	w.deleteVerifyRetry(use.owner.view, use.component)
 	delete(use.owner.comps, use.component)
 	if groups := w.componentChildren[use.owner]; groups != nil {
 		if siblings := groups[r.parentOutput]; siblings != nil {

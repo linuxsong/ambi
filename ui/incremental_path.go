@@ -15,7 +15,7 @@ import "slices"
 // order, when reusing c can rebuild the paths to them (see pathTo): c's
 // subtree is the presented frame's, under the same parent (see canKeepView).
 func (b *builder) pathTodo(c *viewBuildCache, parent *node) ([]int, bool) {
-	if c.root == nil || (c.radio != nil && (c.radio.dep.used || len(c.radio.errs) != 0)) || !b.canKeepView(c, parent) || (c.hasImages && c.imageEpoch != imageResizes.Load()) {
+	if c.root == nil || (c.radio != nil && (c.radio.dep.used || len(c.radio.errs) != 0)) || !b.canKeepView(c, parent) || (c.hasFlag(viewBuildHasImages) && c.imageEpoch != imageResizes.Load()) {
 		return nil, false
 	}
 	var todo []int
@@ -91,7 +91,7 @@ func (b *builder) pathToTopology(c, d *viewBuildCache) bool {
 		return false
 	}
 	// A Private node would leave c private when d no longer has it.
-	if d.outer != c || len(d.more) != 0 || d.private || !d.stale && len(d.inner) == 0 {
+	if d.outer != c || len(d.more) != 0 || d.hasFlag(viewBuildPrivate) || !d.stale && len(d.inner) == 0 {
 		return false
 	}
 	r := d.root
@@ -163,34 +163,34 @@ func (b *builder) rebuildPath(c *viewBuildCache, parent *node, todo []int) *node
 	}
 	b.pathBuilt = append(b.pathBuilt, c)
 	b.shared = append(b.shared, c) // place may copy the nodes kept
-	if c.private {
+	if c.hasFlag(viewBuildPrivate) {
 		b.markPrivate()
 	}
-	if c.hasImages {
+	if c.hasFlag(viewBuildHasImages) {
 		b.markImages()
 		if w.verify != nil && !w.verify.replaying && len(c.images) > 0 {
 			b.recordVerifyImageSlots(c.images)
 		}
 	}
-	if c.hasSourceImages {
+	if c.hasFlag(viewBuildHasSourceImages) {
 		b.markSourceImages()
 	}
-	if c.hasVectorIcons {
+	if c.hasFlag(viewBuildHasVectorIcons) {
 		b.markVectorIcons()
 	}
-	if c.hasRadioTargets {
+	if c.hasFlag(viewBuildHasRadioTargets) {
 		b.restoreRadioTargets(c, todo)
 	}
-	if c.hasToolbars {
+	if c.hasFlag(viewBuildHasToolbars) {
 		b.collectViewToolbars(c, todo)
 	}
-	if c.hasMountedActions {
-		c.hasMountedActions = b.restoreMountedActions(c, todo)
+	if c.hasFlag(viewBuildHasMountedActions) {
+		c.setFlag(viewBuildHasMountedActions, b.restoreMountedActions(c, todo))
 	}
 	staticThemed := false
-	if c.hasThemeScopes {
+	if c.hasFlag(viewBuildHasThemeScopes) {
 		staticThemed = b.restoreStaticThemeScopes(c, todo)
-		c.hasThemeScopes = false
+		c.setFlag(viewBuildHasThemeScopes, false)
 	}
 	clear(c.inner)
 	c.inner = c.inner[:0]
@@ -208,12 +208,10 @@ func (b *builder) rebuildPath(c *viewBuildCache, parent *node, todo []int) *node
 	b.popViewSeenAt()
 	b.viewBuilds = b.viewBuilds[:n]
 	if b.applyViewThemeBoundaries(c) || staticThemed {
-		c.hasThemeScopes = true
+		c.setFlag(viewBuildHasThemeScopes, true)
 	}
-	if c.hasThemeScopes {
-		for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasThemeScopes; i-- {
-			b.viewBuilds[i].hasThemeScopes = true
-		}
+	if c.hasFlag(viewBuildHasThemeScopes) {
+		b.markBuildFlag(viewBuildHasThemeScopes)
 	}
 	if !ok {
 		return nil
@@ -300,11 +298,6 @@ func (b *builder) rebuildPathComponentStep(d *viewBuildCache, e *viewEntry, p *n
 		defer b.endSkipScope(slot, prev, in.text.layoutDirection)
 	}
 	r := e.comps[component]
-	if slot, isSkip := component.(*skipSlot); isSkip && !b.w.verifying() && r.dirty &&
-		!b.w.hasVerifyRetry(valueReaderKey{e.view, slot, valueBuild}, r.output) {
-		slot.stagedPreDirty = true
-		b.w.noteCandidatePreDirty(e.view, component, true, r.output)
-	}
 	el, output, _ := b.componentOutput(component, component.(componentBuilder), e, in.scope, in.text.layoutDirection, true, r.parentOutput, true)
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
 	prevEncOut := b.pushOutput(output)
@@ -553,7 +546,7 @@ func (b *builder) verifyPath(c *viewBuildCache, todo []int) bool {
 			b.errorf("internal: path copy %s is not its slot's laid out version", describeNode(n))
 			return false
 		}
-		if n.private && !c.private {
+		if n.private && !c.hasFlag(viewBuildPrivate) {
 			b.errorf("internal: path copy %s is Private, its view build is not", describeNode(n))
 			return false
 		}

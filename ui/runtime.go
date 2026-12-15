@@ -65,12 +65,11 @@ type scrollRequest struct {
 // on the UI thread.
 type windowRuntime struct {
 	metricsState
-	app       *App
-	handle    *Window
-	id        string
-	title     string
-	direction LayoutDirection
-	root      View
+	app    *App
+	handle *Window
+	id     string
+	title  string
+	root   View
 
 	values             windowValues
 	verifyValueReaders *windowValues // working subscriptions, read-only in the full oracle
@@ -80,13 +79,14 @@ type windowRuntime struct {
 	layerTree          *layout.Tree
 
 	verify                               *verifyPass
-	verifyRetry                          *verifyRetryLedger
 	verifyIncremental                    bool
 	verifyNotify                         bool                    // AMBI_VERIFY_NOTIFY (verify_notify.go)
 	twins                                bool                    // Render and Build outputs get twins: verifyNotify or AMBI_PROFILE_WASTED
 	rechecking                           bool                    // runtime mutations are suppressed (verify_notify.go)
 	recheckingDerivedReuse               bool                    // report stale derived caches during the Notify audit
-	verifyCandidate                      bool                    // a candidate full build frame is currently executing
+	direction                            LayoutDirection         // window-level layout direction
+	restyleOff                           bool                    // invalidate style readers instead of restyling
+	building                             bool                    // a frame is being built
 	reruns                               uint64                  // Render and Build runs again so far
 	rerunning                            atomic.Uint64           // the one in progress, 0 for none: read by Handle on any goroutine
 	notifyTwins                          map[any]notifyTwin      // second outputs, never built (verify_notify.go)
@@ -158,11 +158,9 @@ type windowRuntime struct {
 	styleDirty              map[string]uint64
 	styleSeq, styleFrameSeq uint64
 	restyle                 map[string]restyleEntry
-	restyleOff              bool
 	dropStyleWatch          string // tests: an ID whose style read is never registered
 	renders                 int
 	layouts                 int    // layout computations (tests and benchmarks)
-	building                bool   // a frame is being built
 	passSeq                 uint64 // build passes, counted across frames
 
 	keyed map[keyedKey]*keyedEntry // see KeyedState
@@ -1261,7 +1259,6 @@ func (w *windowRuntime) commit(f *frame) {
 		settlements := w.commitScrolls()
 		startFocus := focusState{w.focus, w.focusBefore, w.focusVisible}
 		w.commitForEaches()
-		w.clearVerifyRetryOnFullCommit()
 		// Snapshot transient capture state before commitLiveness prunes unloaded
 		// nodes so a cancelled DragEnd still sees the last requested drag values.
 		var cancelState *elemState
@@ -2111,9 +2108,6 @@ func (w *windowRuntime) closeRuntime() {
 	w.forEaches, w.stagedForEaches = nil, nil
 	w.managedComponents, w.componentChildren, w.retiredChildren, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil
 	w.interPass, w.deferredErrs = nil, nil
-	w.verifyCandidate = false
-	w.repaintBlocked = false
-	w.verifyRetry = nil
 	w.dropRefs()
 	if w.app == nil || w.app.allExecutorsStopped() {
 		if owner, ok := w.plat.(platform.OffThreadSurfaceOwner); ok {
@@ -2409,7 +2403,6 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 	w.rollbackSkipSlots()
 	w.rollbackForEaches()
 	w.rollbackValueReads()
-	w.endVerifyCandidate()
 	w.layoutStale = true
 	w.discardEditorMeasurements()
 	w.resetLayoutTrees()
@@ -2419,11 +2412,11 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 		w.takeDeferredErrs()
 		return
 	}
+	if !w.closed && w.presented != nil {
+		w.repaintBlocked = w.repaintBlocked || w.hasBlockingDirty()
+	}
 	if !w.closed {
 		w.replayInterPass(ip)
-		if !w.closed && w.presented != nil {
-			w.repaintBlocked = w.hasBlockingDirty()
-		}
 	}
 }
 

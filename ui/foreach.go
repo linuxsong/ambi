@@ -160,13 +160,11 @@ type forEachRowEntry struct {
 	committedCache *viewBuildCache
 	committedBuilt builtComponent
 
-	stagedValid       bool
-	stagedPreDirty    bool
-	stagedRealInvalid bool
-	stagedPos         int
-	stagedVer         uint64
-	stagedNode        *node
-	stagedCache       *viewBuildCache
+	stagedValid bool
+	stagedPos   int
+	stagedVer   uint64
+	stagedNode  *node
+	stagedCache *viewBuildCache
 }
 
 func (e *forEachRowEntry) currentNode() *node {
@@ -257,8 +255,6 @@ type forEachSlot struct {
 	stagedRebuilt     bool
 	stagedSpliced     bool
 	stagedHasRange    bool
-	stagedPreDirty    bool
-	stagedRealInvalid bool
 	stagedAdapter     forEachModelAdapter
 	stagedNotifier    *ModelNotifier
 	stagedSeq         uint64
@@ -371,8 +367,6 @@ func (w *windowRuntime) commitForEaches() {
 		e := w.views[s.slotKey.owner.view]
 		if e == s.slotKey.owner {
 			if r, ok := e.comps[s]; ok {
-				r.committed = true
-				e.comps[s] = r
 				s.committedBuilt = r
 			}
 		}
@@ -395,14 +389,10 @@ func (w *windowRuntime) commitForEaches() {
 				}
 				if e == s.slotKey.owner {
 					if rr, ok := e.comps[row.comp]; ok {
-						rr.committed = true
-						e.comps[row.comp] = rr
 						row.committedBuilt = rr
 					}
 				}
 				row.stagedValid = false
-				row.stagedPreDirty = false
-				row.stagedRealInvalid = false
 				row.stagedPos = 0
 				row.stagedVer = 0
 				row.stagedNode = nil
@@ -415,14 +405,10 @@ func (w *windowRuntime) commitForEaches() {
 				row.committedNode = row.currentNode()
 				if e == s.slotKey.owner {
 					if rr, ok := e.comps[row.comp]; ok {
-						rr.committed = true
-						e.comps[row.comp] = rr
 						row.committedBuilt = rr
 					}
 				}
 				row.stagedValid = false
-				row.stagedPreDirty = false
-				row.stagedRealInvalid = false
 				row.stagedPos = 0
 				row.stagedVer = 0
 				row.stagedNode = nil
@@ -448,8 +434,6 @@ func (w *windowRuntime) commitForEaches() {
 				}
 			}
 			rem.stagedValid = false
-			rem.stagedPreDirty = false
-			rem.stagedRealInvalid = false
 			rem.committedCache = nil
 			rem.committedNode = nil
 			rem.stagedCache = nil
@@ -610,8 +594,6 @@ func (w *windowRuntime) rollbackForEaches() {
 					}
 				}
 				row.stagedValid = false
-				row.stagedPreDirty = false
-				row.stagedRealInvalid = false
 				row.stagedPos = 0
 				row.stagedVer = 0
 				row.stagedNode = nil
@@ -632,8 +614,6 @@ func (w *windowRuntime) rollbackForEaches() {
 					}
 				}
 				row.stagedValid = false
-				row.stagedPreDirty = false
-				row.stagedRealInvalid = false
 				row.stagedPos = 0
 				row.stagedVer = 0
 				row.stagedNode = nil
@@ -646,56 +626,28 @@ func (w *windowRuntime) rollbackForEaches() {
 				if e != nil && w.views[e.view] == e && row.committedBuilt.output != 0 {
 					w.restoreComponentOwnership(e, row.comp, row.committedBuilt.parentOutput, row.committedBuilt.output, undo, &liveParents)
 					restored := row.committedBuilt
-					rowReal := row.stagedPreDirty || row.stagedRealInvalid ||
-						(row.stagedValid && row.stagedVer != row.committedVer) ||
-						s.stagedNotifier != s.committedNotifier || s.stagedSpliced
-					if cur, ok := e.comps[row.comp]; ok && (cur.dirty || cur.output != row.committedBuilt.output) || row.stagedPreDirty {
-						restored.dirty = true
-						if rowReal {
-							w.noteRealComponentInvalidation(e.view, row.comp)
-						} else if s.committedValid && s.committedByKey[row.key] == row {
-							w.recordVerifyRetryRollback(e.view, row.comp, restored.output)
-						}
-					}
+					cur, ok := e.comps[row.comp]
+					restored.dirty = restored.dirty || !ok || cur.dirty || cur.output != restored.output
 					e.comps[row.comp] = restored
 					w.staleView(row.committedBuilt.build)
 				}
 				row.stagedValid = false
-				row.stagedPreDirty = false
-				row.stagedRealInvalid = false
 				row.stagedPos = 0
 				row.stagedVer = 0
 				row.stagedNode = nil
 				row.stagedCache = nil
 			}
 			if e != nil && w.views[e.view] == e {
-				sReal := s.stagedPreDirty || s.stagedRealInvalid ||
-					s.stagedNotifier != s.committedNotifier ||
-					s.stagedSeq != s.committedSeq || s.stagedSpliced
 				if s.hasSavedBuilt {
 					w.restoreComponentOwnership(e, s, s.savedBuilt.parentOutput, s.savedBuilt.output, undo, &liveParents)
 					restored := s.savedBuilt
-					if cur, ok := e.comps[s]; ok && cur.dirty || s.stagedPreDirty {
-						restored.dirty = true
-						if sReal {
-							w.noteRealComponentInvalidation(e.view, s)
-						} else if s.committedValid && restored.output != 0 {
-							w.recordVerifyRetryRollback(e.view, s, restored.output)
-						}
-					}
+					restored.dirty = true
 					e.comps[s] = restored
 					s.committedLocalGen = s.savedLocalGen
 				} else if s.committedBuilt.output != 0 {
 					w.restoreComponentOwnership(e, s, s.committedBuilt.parentOutput, s.committedBuilt.output, undo, &liveParents)
 					restored := s.committedBuilt
-					if cur, ok := e.comps[s]; ok && cur.dirty || s.stagedPreDirty {
-						restored.dirty = true
-						if sReal {
-							w.noteRealComponentInvalidation(e.view, s)
-						} else if s.committedValid {
-							w.recordVerifyRetryRollback(e.view, s, restored.output)
-						}
-					}
+					restored.dirty = true
 					e.comps[s] = restored
 				}
 				w.staleView(e.comps[s].build)
@@ -714,8 +666,6 @@ func (s *forEachSlot) clearStaged() {
 	s.stagedRebuilt = false
 	s.stagedSpliced = false
 	s.stagedHasRange = false
-	s.stagedPreDirty = false
-	s.stagedRealInvalid = false
 	s.stagedAdapter = nil
 	s.stagedNotifier = nil
 	s.stagedSeq = 0
@@ -787,10 +737,6 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 		ownerOutput = b.componentOutputID
 	}
 	r, found := e.comps[s]
-	if found && r.dirty && !w.hasVerifyRetry(valueReaderKey{e.view, s, valueBuild}, r.output) {
-		s.stagedPreDirty = true
-		w.noteCandidatePreDirty(e.view, s, true, r.output)
-	}
 	rememberChild := b.componentOwner == e.view && (!found || r.parentOutput != ownerOutput)
 	if found && !s.hasSavedBuilt {
 		s.hasSavedBuilt = true
@@ -829,12 +775,6 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 		notifier.trackSource(feCx, &notifier.structSrc, nil)
 	}
 	plan := base.plan(notifier, km, n, outerChanged)
-	if plan.notifierSwitched {
-		s.stagedRealInvalid = true
-		if w.verifyRetry != nil {
-			w.noteRealComponentInvalidation(e.view, s)
-		}
-	}
 	if w.verify != nil && !w.verify.replaying && plan.rebuildAllRows {
 		if w.verify.forEachFull == nil {
 			w.verify.forEachFull = make(map[*forEachSlot]bool)
@@ -948,16 +888,6 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 			entry.comp = &forEachRowComp{entry: entry}
 			s.stagedAdded = append(s.stagedAdded, entry)
 		} else if rr, ok := e.comps[entry.comp]; ok {
-			if rr.dirty && !w.hasVerifyRetry(valueReaderKey{e.view, entry.comp, valueBuild}, rr.output) {
-				entry.stagedPreDirty = true
-				w.noteCandidatePreDirty(e.view, entry.comp, true, rr.output)
-			}
-			if forceRowDirty || (km != nil && curVer != prevVer) {
-				entry.stagedRealInvalid = true
-				if w.verifyRetry != nil {
-					w.noteRealComponentInvalidation(e.view, entry.comp)
-				}
-			}
 			if plan.rebuildAllRows || forceRowDirty || (km != nil && curVer != prevVer) {
 				rr.dirty = true
 				e.comps[entry.comp] = rr
@@ -1254,7 +1184,7 @@ func (b *builder) forEachPathToTopology(c, d *viewBuildCache) bool {
 	if _, ok := d.component.(*forEachSlot); !ok {
 		return false
 	}
-	if d.outer != c || len(d.more) != 0 || d.private || !d.stale && len(d.inner) == 0 {
+	if d.outer != c || len(d.more) != 0 || d.hasFlag(viewBuildPrivate) || !d.stale && len(d.inner) == 0 {
 		return false
 	}
 	pSlot := b.w.slots[d.input.parentKey]
@@ -1306,10 +1236,6 @@ func (b *builder) forEachPathStep(c *viewBuildCache, s *forEachSlot, d *viewBuil
 	}
 	w.stageForEachSlot(s)
 	r, hasR := e.comps[s]
-	if hasR && r.dirty && !w.hasVerifyRetry(valueReaderKey{e.view, s, valueBuild}, r.output) {
-		s.stagedPreDirty = true
-		w.noteCandidatePreDirty(e.view, s, true, r.output)
-	}
 	if hasR && !s.hasSavedBuilt {
 		s.hasSavedBuilt = true
 		s.savedBuilt = r
@@ -1437,13 +1363,13 @@ func (b *builder) shiftForEachSiblings(c *viewBuildCache, s *forEachSlot, feCach
 }
 
 func (b *builder) restoreForEachRow(rc *viewBuildCache) {
-	if rc.hasMountedActions {
+	if rc.hasFlag(viewBuildHasMountedActions) {
 		b.restoreMountedActions(rc, nil)
 	}
-	if rc.hasThemeScopes {
+	if rc.hasFlag(viewBuildHasThemeScopes) {
 		b.restoreThemeScopes(rc, nil)
 	}
-	if rc.hasRadioTargets {
+	if rc.hasFlag(viewBuildHasRadioTargets) {
 		b.restoreRadioTargets(rc, nil)
 	}
 }
@@ -1457,10 +1383,11 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 		return false
 	}
 	if d.hasForEachBelow {
+		initialInnerSlice := d.inner
 		var initialInner map[*viewBuildCache]bool
-		if len(d.inner) > 4 {
-			initialInner = make(map[*viewBuildCache]bool, len(d.inner))
-			for _, x := range d.inner {
+		if len(initialInnerSlice) > 4 {
+			initialInner = make(map[*viewBuildCache]bool, len(initialInnerSlice))
+			for _, x := range initialInnerSlice {
 				initialInner[x] = true
 			}
 		}
@@ -1472,7 +1399,7 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 			if initialInner != nil {
 				alreadyDirty = initialInner[rc]
 			} else {
-				alreadyDirty = slices.Contains(d.inner, rc)
+				alreadyDirty = slices.Contains(initialInnerSlice, rc)
 			}
 			if alreadyDirty {
 				continue
@@ -1494,9 +1421,9 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 	d.inner = d.inner[:0]
 	d.used = w.passSeq
 
-	wasMounted := d.hasMountedActions
-	wasThemed := d.hasThemeScopes
-	restoreRows := wasMounted || wasThemed || d.hasRadioTargets
+	wasMounted := d.hasFlag(viewBuildHasMountedActions)
+	wasThemed := d.hasFlag(viewBuildHasThemeScopes)
+	restoreRows := wasMounted || wasThemed || d.hasFlag(viewBuildHasRadioTargets)
 	var rebuiltSet map[*viewBuildCache]bool
 	if restoreRows || (w.verify != nil && !w.verify.replaying) {
 		rebuiltSet = make(map[*viewBuildCache]bool, len(dirtyList))
@@ -1536,20 +1463,21 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 	b.viewBuilds = append(b.viewBuilds, d)
 	b.pushViewSeenAt()
 	prevValBoundaries := d.valueBoundaries
-	d.hasMountedActions = false
-	d.hasThemeScopes = false
+	d.setFlag(viewBuildHasMountedActions, false)
+	d.setFlag(viewBuildHasThemeScopes, false)
 	d.mountedActions = d.mountedActions[:0]
 	layoutDirty := false
 	needNilSplice := false
 	var builtRowCaches []*viewBuildCache
-	if d.hasToolbars {
+	if d.hasFlag(viewBuildHasToolbars) {
 		builtRowCaches = make([]*viewBuildCache, 0, len(dirtyList))
 	}
 
 	for _, rc := range dirtyList {
 		comp, ok := rc.component.(*forEachRowComp)
 		if !ok || comp.entry == nil || comp.entry.slot != s {
-			d.hasMountedActions, d.hasThemeScopes = wasMounted, wasThemed
+			d.setFlag(viewBuildHasMountedActions, wasMounted)
+			d.setFlag(viewBuildHasThemeScopes, wasThemed)
 			b.popViewSeenAt()
 			b.viewBuilds = b.viewBuilds[:len(b.viewBuilds)-1]
 			b.collision()
@@ -1596,24 +1524,13 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 				b.applyToolbarItemLayout(newNode, &spec)
 			}
 		} else {
-			if rr, ok := e.comps[comp]; ok && rr.dirty &&
-				!w.hasVerifyRetry(valueReaderKey{e.view, comp, valueBuild}, rr.output) {
-				entry.stagedPreDirty = true
-				w.noteCandidatePreDirty(e.view, comp, true, rr.output)
-			}
-			if km := adapter.keyedVersion(); km != nil && entry.stagedVer != prevVer {
-				entry.stagedRealInvalid = true
-				if w.verifyRetry != nil {
-					w.noteRealComponentInvalidation(e.view, comp)
-				}
-			}
 			b.compDepth += 2
 			newCache, newNode = b.rebuildPathComponentStep(rc, e, cp, inRow)
 			b.compDepth -= 2
 			newCache.outer = d
 			d.views[rowIdx] = newCache
 		}
-		if d.hasToolbars {
+		if d.hasFlag(viewBuildHasToolbars) {
 			builtRowCaches = append(builtRowCaches, newCache)
 		}
 		b.slotRowPrefix = ""
@@ -1712,13 +1629,13 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 		if vc.containsForEach() {
 			hasFE = true
 		}
-		if vc.hasToolbars {
+		if vc.hasFlag(viewBuildHasToolbars) {
 			hasTB = true
-			if d.hasToolbars && !slices.Contains(builtRowCaches, vc) {
+			if d.hasFlag(viewBuildHasToolbars) && !slices.Contains(builtRowCaches, vc) {
 				b.collectViewToolbars(vc, nil)
 			}
 		}
-		if vc.hasThemeScopes {
+		if vc.hasFlag(viewBuildHasThemeScopes) {
 			hasTheme = true
 		}
 	}
@@ -1726,15 +1643,13 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 	if hasFE {
 		b.markHasForEachAbove(len(b.viewBuilds) - 1)
 	}
-	d.hasToolbars = hasTB
+	d.setFlag(viewBuildHasToolbars, hasTB)
 	if hasTB {
 		b.markToolbars()
 	}
-	d.hasThemeScopes = hasTheme
+	d.setFlag(viewBuildHasThemeScopes, hasTheme)
 	if hasTheme {
-		for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasThemeScopes; i-- {
-			b.viewBuilds[i].hasThemeScopes = true
-		}
+		b.markBuildFlag(viewBuildHasThemeScopes)
 	}
 	c.valueBoundaries += d.valueBoundaries - prevValBoundaries
 
@@ -1850,12 +1765,13 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 	b.compDepth++
 
 	prevValBoundaries := d.valueBoundaries
-	wasMounted, wasThemed := d.hasMountedActions, d.hasThemeScopes
-	d.hasMountedActions = false
-	d.hasThemeScopes = false
+	wasMounted, wasThemed := d.hasFlag(viewBuildHasMountedActions), d.hasFlag(viewBuildHasThemeScopes)
+	d.setFlag(viewBuildHasMountedActions, false)
+	d.setFlag(viewBuildHasThemeScopes, false)
 	d.mountedActions = d.mountedActions[:0]
 	abort := func() bool {
-		d.hasMountedActions, d.hasThemeScopes = wasMounted, wasThemed
+		d.setFlag(viewBuildHasMountedActions, wasMounted)
+		d.setFlag(viewBuildHasThemeScopes, wasThemed)
 		b.compDepth--
 		b.restoreOutput(prevEncOut)
 		b.popViewSeenAt()
@@ -1932,7 +1848,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 		needsRebuild := !sameNotifier || rc == nil || rc.stale || len(rc.inner) != 0 || curVer != prevVer || (!usedDeltas && km == nil) || nestedSwitched
 
 		if !needsRebuild {
-			if rc.hasToolbars {
+			if rc.hasFlag(viewBuildHasToolbars) {
 				b.collectViewToolbars(rc, nil)
 			}
 			b.restoreForEachRow(rc)
@@ -1955,15 +1871,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 		entry.stagedPos = i
 		entry.stagedVer = curVer
 		if rr, ok := e.comps[entry.comp]; ok {
-			if rr.dirty && !w.hasVerifyRetry(valueReaderKey{e.view, entry.comp, valueBuild}, rr.output) {
-				entry.stagedPreDirty = true
-				w.noteCandidatePreDirty(e.view, entry.comp, true, rr.output)
-			}
 			if !sameNotifier || curVer != prevVer || (!usedDeltas && km == nil) {
-				entry.stagedRealInvalid = true
-				if w.verifyRetry != nil {
-					w.noteRealComponentInvalidation(e.view, entry.comp)
-				}
 				rr.dirty = true
 				e.comps[entry.comp] = rr
 				w.staleView(rr.build)
@@ -2028,10 +1936,10 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 		if vc.containsForEach() {
 			hasFE = true
 		}
-		if vc.hasToolbars {
+		if vc.hasFlag(viewBuildHasToolbars) {
 			hasTB = true
 		}
-		if vc.hasThemeScopes {
+		if vc.hasFlag(viewBuildHasThemeScopes) {
 			hasTheme = true
 		}
 	}
@@ -2039,15 +1947,13 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 	if hasFE {
 		b.markHasForEachAbove(len(b.viewBuilds) - 1)
 	}
-	d.hasToolbars = hasTB
+	d.setFlag(viewBuildHasToolbars, hasTB)
 	if hasTB {
 		b.markToolbars()
 	}
-	d.hasThemeScopes = hasTheme
+	d.setFlag(viewBuildHasThemeScopes, hasTheme)
 	if hasTheme {
-		for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasThemeScopes; i-- {
-			b.viewBuilds[i].hasThemeScopes = true
-		}
+		b.markBuildFlag(viewBuildHasThemeScopes)
 	}
 	d.valueBoundaries = valBoundaries
 	c.valueBoundaries += d.valueBoundaries - prevValBoundaries

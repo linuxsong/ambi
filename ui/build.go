@@ -560,9 +560,7 @@ func (b *builder) recordRadioTarget(nb *nodeBuild, t radioSelectTarget) {
 			r := c.ensureRadio()
 			r.targetsExtra = append(r.targetsExtra, entry)
 		}
-		for i := n - 1; i >= 0 && !b.viewBuilds[i].hasRadioTargets; i-- {
-			b.viewBuilds[i].hasRadioTargets = true
-		}
+		b.markBuildFlag(viewBuildHasRadioTargets)
 	}
 }
 
@@ -605,9 +603,7 @@ func (b *builder) mountActionMeta(meta *actionMeta) {
 		if !slices.Contains(c.mountedActions, meta) {
 			c.mountedActions = append(c.mountedActions, meta)
 		}
-		for i := n - 1; i >= 0 && !b.viewBuilds[i].hasMountedActions; i-- {
-			b.viewBuilds[i].hasMountedActions = true
-		}
+		b.markBuildFlag(viewBuildHasMountedActions)
 	}
 }
 
@@ -634,14 +630,12 @@ func (b *builder) mountMenuItems(items []MenuItem) {
 }
 
 func (b *builder) restoreMountedActions(c *viewBuildCache, skip []int) bool {
-	if !c.hasMountedActions {
+	if !c.hasFlag(viewBuildHasMountedActions) {
 		return false
 	}
 	restored := b.collectRestoredMountedActions(c, skip)
 	if restored {
-		for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasMountedActions; i-- {
-			b.viewBuilds[i].hasMountedActions = true
-		}
+		b.markBuildFlag(viewBuildHasMountedActions)
 	}
 	return restored
 }
@@ -655,7 +649,7 @@ func (b *builder) collectRestoredMountedActions(c *viewBuildCache, skip []int) b
 		restored = true
 	}
 	for j, d := range c.views {
-		if d.hasMountedActions && !slices.Contains(skip, j) {
+		if d.hasFlag(viewBuildHasMountedActions) && !slices.Contains(skip, j) {
 			if b.collectRestoredMountedActions(d, nil) {
 				restored = true
 			}
@@ -665,7 +659,7 @@ func (b *builder) collectRestoredMountedActions(c *viewBuildCache, skip []int) b
 }
 
 func (b *builder) restoreRadioTargets(c *viewBuildCache, skip []int) {
-	if !c.hasRadioTargets {
+	if !c.hasFlag(viewBuildHasRadioTargets) {
 		return
 	}
 	if c.radioTarget.build != nil {
@@ -677,13 +671,11 @@ func (b *builder) restoreRadioTargets(c *viewBuildCache, skip []int) {
 		}
 	}
 	for j, d := range c.views {
-		if d.hasRadioTargets && !slices.Contains(skip, j) {
+		if d.hasFlag(viewBuildHasRadioTargets) && !slices.Contains(skip, j) {
 			b.restoreRadioTargets(d, nil)
 		}
 	}
-	for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasRadioTargets; i-- {
-		b.viewBuilds[i].hasRadioTargets = true
-	}
+	b.markBuildFlag(viewBuildHasRadioTargets)
 }
 
 // liftedNode is a node painted after the whole tree, with the opacity of
@@ -819,9 +811,9 @@ func (w *windowRuntime) buildFrame() (*frame, error) {
 	return w.buildFrameWithFallback(fallbackNone)
 }
 
-func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *frame, err error) {
+func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *frame, err error) {
+	w := b
 	w.nextGen() // consumed even if the build fails
-	w.beginVerifyCandidate()
 	w.restyleOff = false
 	var pendingMotion *motionStage
 	var buildPostCommit []postCommitEvent
@@ -927,7 +919,6 @@ func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 	if w.verifyIncremental {
 		w.warnAnonymousChanges(f)
 	}
-	w.endVerifyCandidate()
 	return f, nil
 }
 

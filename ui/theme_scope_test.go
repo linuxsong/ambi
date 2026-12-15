@@ -1301,8 +1301,8 @@ func TestWithThemeR1Regressions(t *testing.T) {
 		if len(h.Errors()) != errCount {
 			t.Fatalf("unexpected errors recovering ForEach: %v", h.Errors()[errCount:])
 		}
-		// rollbackForEaches marks committed rows stale on failed-frame recovery, so r0 rebuilds once here;
-		// subsequent splices must again reuse r0 without rebuilding it.
+		// Unchanged row r0 keeps its committed KeyedModel version across failed-frame recovery, so
+		// recovery does 0 row rebuilds and subsequent splices continue reusing r0.
 		r0BuildsAfterRecovery := rowBuilds["r0"]
 		if r0BuildsAfterRecovery != r0BuildsAfterFirst {
 			t.Fatalf("unexpected row r0 rebuild count on splice error recovery: %d, want %d (0 rebuilds of unchanged row)", r0BuildsAfterRecovery, r0BuildsAfterFirst)

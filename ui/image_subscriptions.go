@@ -118,9 +118,7 @@ func (b *builder) recordImage(n *node, binding imageBinding) {
 }
 
 func (b *builder) markSourceImages() {
-	for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasSourceImages; i-- {
-		b.viewBuilds[i].hasSourceImages = true
-	}
+	b.markBuildFlag(viewBuildHasSourceImages)
 }
 
 func (f *frame) addImageBinding(binding imageBinding) {
@@ -137,7 +135,7 @@ func (f *frame) addImageBinding(binding imageBinding) {
 // shareSourceImages is for a view shared without inheriting the presented
 // index (for example after a pass had to repeat).
 func (b *builder) shareSourceImages(c *viewBuildCache) {
-	if !c.hasSourceImages {
+	if !c.hasFlag(viewBuildHasSourceImages) {
 		return
 	}
 	for _, binding := range c.sourceImages {

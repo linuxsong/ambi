@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -494,11 +495,15 @@ func TestWaylandDataDeviceExternalDropV3AndV2(t *testing.T) {
 
 func TestWaylandOpenURLActivationTokenAndTimeout(t *testing.T) {
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent-wl-portal")
+	mvBin, err := exec.LookPath("mv")
+	if err != nil {
+		t.Fatalf("locate mv: %v", err)
+	}
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "xdg.log")
 	tmpLog := logFile + ".tmp"
 	script := filepath.Join(dir, "xdg-open")
-	scriptBody := fmt.Sprintf("#!/bin/sh\nprintf '%%s|%%s\\n' \"$1\" \"$XDG_ACTIVATION_TOKEN\" > %q && mv -f %q %q\n", tmpLog, tmpLog, logFile)
+	scriptBody := fmt.Sprintf("#!/bin/sh\nprintf '%%s|%%s\\n' \"$1\" \"$XDG_ACTIVATION_TOKEN\" > %q && %q -f %q %q\n", tmpLog, mvBin, tmpLog, logFile)
 	if err := os.WriteFile(script, []byte(scriptBody), 0700); err != nil {
 		t.Fatal(err)
 	}

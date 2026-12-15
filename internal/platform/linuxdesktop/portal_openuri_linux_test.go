@@ -144,6 +144,10 @@ func TestOpenURIFallbackAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("locate sleep: %v", err)
 	}
+	mvBin, err := exec.LookPath("mv")
+	if err != nil {
+		t.Fatalf("locate mv: %v", err)
+	}
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
 
@@ -159,7 +163,7 @@ func TestOpenURIFallbackAndValidation(t *testing.T) {
 	logFile := filepath.Join(dir, "args.log")
 	tmpLog := logFile + ".tmp"
 	script := filepath.Join(dir, "xdg-open")
-	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s|%%s\\n' \"$1\" \"$XDG_ACTIVATION_TOKEN\" > %q && mv -f %q %q\n", tmpLog, tmpLog, logFile)
+	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s|%%s\\n' \"$1\" \"$XDG_ACTIVATION_TOKEN\" > %q && %q -f %q %q\n", tmpLog, mvBin, tmpLog, logFile)
 	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
 		t.Fatal(err)
 	}

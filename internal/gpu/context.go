@@ -113,7 +113,8 @@ func ProcessAbandonedExhausted() bool {
 // thread (UI thread in inline mode, or the dedicated OS-locked render thread in
 // threaded mode).
 type Context struct {
-	device webgpu.Device
+	draw    webgpu.RenderDevice
+	surface webgpu.SurfaceDevice
 
 	shader                 webgpu.ShaderModule
 	group0Layout           webgpu.BindGroupLayout
@@ -232,15 +233,23 @@ func NewContextWithQuota(device webgpu.Device, quota *AbandonedQuota) (*Context,
 	if device == nil {
 		return nil, webgpu.WrapStage(webgpu.StageDevice, errors.New("gpu: nil device"))
 	}
+	return newContext(device, device, quota)
+}
+
+func newContext(draw webgpu.RenderDevice, surface webgpu.SurfaceDevice, quota *AbandonedQuota) (*Context, error) {
+	if draw == nil {
+		return nil, webgpu.WrapStage(webgpu.StageDevice, errors.New("gpu: nil device"))
+	}
 	if quota == nil {
 		quota = &processAbandonedQuota
 	}
 	if quota.Exhausted() {
-		device.Close()
+		draw.Close()
 		return nil, webgpu.ForceStage(webgpu.StageDeviceLost, fmt.Errorf("gpu: abandoned surfaces (%d) exceeded process limit (%d)", quota.Count(), MaxProcessAbandonedSurfaces))
 	}
 	c := &Context{
-		device:    device,
+		draw:      draw,
+		surface:   surface,
 		sets:      map[webgpu.TextureFormat]*pipelineSet{},
 		surfaces:  map[*Surface]struct{}{},
 		abandoned: quota,
@@ -258,7 +267,7 @@ func NewContextWithQuota(device webgpu.Device, quota *AbandonedQuota) (*Context,
 		}
 	}()
 
-	c.viewport = c.device.CreateBuffer(webgpu.BufferDescriptor{
+	c.viewport = c.draw.CreateBuffer(webgpu.BufferDescriptor{
 		Label: "viewport", Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 16,
 	})
 	if c.viewport == 0 {
@@ -279,7 +288,7 @@ func NewContextWithQuota(device webgpu.Device, quota *AbandonedQuota) (*Context,
 }
 
 // Adapter describes the selected adapter.
-func (c *Context) Adapter() webgpu.AdapterInfo { return c.device.AdapterInfo() }
+func (c *Context) Adapter() webgpu.AdapterInfo { return c.draw.AdapterInfo() }
 
 // PresentMode returns the surface presentation mode used by this context.
 func (c *Context) PresentMode() string { return "FIFO" }
@@ -319,7 +328,7 @@ func (c *Context) Stats() Stats {
 
 // DeviceError returns the first uncaptured device error or device loss, if
 // any. Once set, the Context is unusable and should be recreated.
-func (c *Context) DeviceError() error { return c.device.Fault() }
+func (c *Context) DeviceError() error { return c.draw.Fault() }
 
 // AbandonedSurfaces returns the cumulative count of abandoned surfaces tracked
 // across device generations on this Context's quota.
@@ -346,11 +355,11 @@ func (c *Context) stageDeviceErr(err error) error {
 	if err == nil || errors.Is(err, ErrClosed) {
 		return err
 	}
-	if c != nil && c.device != nil {
-		if c.device.DeviceLost() {
+	if c != nil && c.draw != nil {
+		if c.draw.DeviceLost() {
 			return webgpu.ForceStage(webgpu.StageDeviceLost, err)
 		}
-		if c.device.Fault() != nil {
+		if c.draw.Fault() != nil {
 			return webgpu.WrapStage(webgpu.StageDevice, err)
 		}
 	}
@@ -361,11 +370,11 @@ func (c *Context) stageSurfaceErr(err error) error {
 	if err == nil || errors.Is(err, ErrClosed) || errors.Is(err, ErrSkipped) || errors.Is(err, ErrOccluded) || errors.Is(err, ErrRevoked) {
 		return err
 	}
-	if c != nil && c.device != nil {
-		if c.device.DeviceLost() {
+	if c != nil && c.draw != nil {
+		if c.draw.DeviceLost() {
 			return webgpu.ForceStage(webgpu.StageDeviceLost, err)
 		}
-		if c.device.Fault() != nil {
+		if c.draw.Fault() != nil {
 			return webgpu.WrapStage(webgpu.StageDevice, err)
 		}
 	}
@@ -379,7 +388,7 @@ func (c *Context) fault() error {
 	if c.closed {
 		return ErrClosed
 	}
-	return c.device.Fault()
+	return c.draw.Fault()
 }
 
 // Close releases every surface created from c and all GPU objects. It waits
@@ -391,17 +400,17 @@ func (c *Context) Close() {
 	for s := range c.surfaces {
 		s.Close()
 	}
-	c.device.WaitIdle()
+	c.draw.WaitIdle()
 	c.releaseLayers()
 	c.releaseImages()
 	c.releaseMasks()
 	c.releaseSlots()
 	if c.mainGroup != 0 {
-		c.device.ReleaseBindGroup(c.mainGroup)
+		c.draw.ReleaseBindGroup(c.mainGroup)
 		c.mainGroup = 0
 	}
 	if c.glyphTex != 0 {
-		c.device.ReleaseBindGroup(c.glyphTex)
+		c.draw.ReleaseBindGroup(c.glyphTex)
 		c.glyphTex = 0
 	}
 	for _, p := range c.sets {
@@ -409,7 +418,7 @@ func (c *Context) Close() {
 	}
 	clear(c.sets)
 	if c.atlasCopy != 0 {
-		c.device.ReleaseRenderPipeline(c.atlasCopy)
+		c.draw.ReleaseRenderPipeline(c.atlasCopy)
 	}
 	c.releaseLayouts()
 	c.releaseAtlas()
@@ -421,11 +430,11 @@ func (c *Context) Close() {
 	c.layers.release(c)
 	c.releaseMaskTexture()
 	if c.viewport != 0 {
-		c.device.ReleaseBuffer(c.viewport)
+		c.draw.ReleaseBuffer(c.viewport)
 	}
 	if c.shader != 0 {
-		c.device.ReleaseShaderModule(c.shader)
+		c.draw.ReleaseShaderModule(c.shader)
 	}
-	c.device.Close()
-	*c = Context{closed: true, device: c.device, stats: c.stats, abandoned: c.abandoned}
+	c.draw.Close()
+	*c = Context{closed: true, draw: c.draw, surface: c.surface, stats: c.stats, abandoned: c.abandoned}
 }

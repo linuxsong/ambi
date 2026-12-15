@@ -50,7 +50,7 @@ func newFaultSurfaceWithQuota(t *testing.T, sc *scene.Scene, quota *AbandonedQuo
 // destroyDevice loses the native device of c.
 func destroyDevice(t *testing.T, c *Context) {
 	t.Helper()
-	if err := c.device.(*wgpunative.Device).DestroyForTest(); err != nil {
+	if err := c.draw.(*wgpunative.Device).DestroyForTest(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -67,7 +67,7 @@ func TestConfigureAfterDeviceLoss(t *testing.T) {
 	}
 	// wgpu-native reports this loss as a validation error of the queue
 	// write; DeviceLost classifies it.
-	if !c.device.DeviceLost() {
+	if !c.draw.DeviceLost() {
 		t.Fatalf("device loss not detected (device error %v)", c.DeviceError())
 	}
 	if err := s.Configure(40, 40); err == nil {
@@ -87,12 +87,12 @@ func TestConfigureAfterDeviceLoss(t *testing.T) {
 func acquire(t *testing.T, s *Surface) webgpu.Texture {
 	t.Helper()
 	for range 10 {
-		texture, status := s.c.device.CurrentTexture(s.nativeHandle())
+		texture, status := s.c.surface.CurrentTexture(s.nativeHandle())
 		if status == webgpu.SurfaceStatusOptimal || status == webgpu.SurfaceStatusSuboptimal {
 			return texture
 		}
 		if texture != 0 {
-			s.c.device.ReleaseTexture(texture)
+			s.c.draw.ReleaseTexture(texture)
 		}
 	}
 	t.Skip("no surface texture acquired")
@@ -115,7 +115,7 @@ func TestPresentAfterDeviceLoss(t *testing.T) {
 		destroyDevice(t, c)
 		if reported {
 			// A queue write reports the loss as a validation error.
-			c.device.WriteBuffer(c.viewport, 0, make([]byte, 16))
+			c.draw.WriteBuffer(c.viewport, 0, make([]byte, 16))
 			if c.DeviceError() == nil {
 				t.Fatal("queue write on a lost device reported nothing")
 			}
@@ -171,12 +171,12 @@ func TestPresentAfterValidationError(t *testing.T) {
 	}
 	texture := acquire(t, s)
 	// MapRead may only be combined with CopyDst.
-	buffer := c.device.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageVertex, Size: 16})
+	buffer := c.draw.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageVertex, Size: 16})
 	if buffer != 0 {
-		c.device.ReleaseBuffer(buffer)
+		c.draw.ReleaseBuffer(buffer)
 	}
-	if c.DeviceError() == nil || c.device.DeviceLost() {
-		t.Fatalf("want a validation error, got %v (lost %v)", c.DeviceError(), c.device.DeviceLost())
+	if c.DeviceError() == nil || c.draw.DeviceLost() {
+		t.Fatalf("want a validation error, got %v (lost %v)", c.DeviceError(), c.draw.DeviceLost())
 	}
 	if err := s.present(texture, &sc, nil); err == nil {
 		t.Fatal("present after a device error succeeded")
@@ -243,7 +243,7 @@ func TestSurfaceCurrentTextureDeviceLostBeforeNativeAcquire(t *testing.T) {
 
 	s.SetNextValidator(func() bool {
 		destroyDevice(t, c)
-		c.device.WriteBuffer(c.viewport, 0, make([]byte, 16))
+		c.draw.WriteBuffer(c.viewport, 0, make([]byte, 16))
 		return true
 	})
 
@@ -257,7 +257,7 @@ func TestSurfaceCurrentTextureDeviceLostBeforeNativeAcquire(t *testing.T) {
 
 	// Direct wgpunative.Device.CurrentTexture must also refuse to enter C once
 	// DeviceLost() is known, avoiding upstream handle_error_fatal.
-	tex, status := c.device.CurrentTexture(s.nativeHandle())
+	tex, status := c.surface.CurrentTexture(s.nativeHandle())
 	if tex != 0 || status != webgpu.SurfaceStatusError {
 		t.Fatalf("wgpunative CurrentTexture after DeviceLost = (%d, %v), want (0, SurfaceStatusError)", tex, status)
 	}

@@ -88,18 +88,18 @@ func (b *growBuffer) ensure(c *Context, need uint64) error {
 }
 
 func (b *growBuffer) resize(c *Context, size uint64) error {
-	buf := c.device.CreateBuffer(webgpu.BufferDescriptor{Label: b.label, Usage: b.usage, Size: size})
+	buf := c.draw.CreateBuffer(webgpu.BufferDescriptor{Label: b.label, Usage: b.usage, Size: size})
 	if buf == 0 {
 		return c.faultOr("gpu: instance buffer creation failed")
 	}
 	// A handle returned while the device faulted is released, keeping the
 	// old buffer.
 	if err := c.fault(); err != nil {
-		c.device.ReleaseBuffer(buf)
+		c.draw.ReleaseBuffer(buf)
 		return err
 	}
 	if b.buffer != 0 {
-		c.device.ReleaseBuffer(b.buffer)
+		c.draw.ReleaseBuffer(b.buffer)
 	}
 	b.buffer, b.size = buf, size
 	return nil
@@ -107,7 +107,7 @@ func (b *growBuffer) resize(c *Context, size uint64) error {
 
 func (b *growBuffer) release(c *Context) {
 	if b.buffer != 0 {
-		c.device.ReleaseBuffer(b.buffer)
+		c.draw.ReleaseBuffer(b.buffer)
 	}
 	b.buffer, b.size = 0, 0
 }
@@ -357,7 +357,7 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	c.uploadMaskTexture()
 	for _, u := range uploads {
 		if len(u.data) > 0 {
-			c.device.WriteBuffer(u.buf.buffer, 0, u.data)
+			c.draw.WriteBuffer(u.buf.buffer, 0, u.data)
 			c.stats.InstanceBytes += uint64(len(u.data))
 		}
 	}
@@ -885,7 +885,7 @@ func (c *Context) encode(enc webgpu.CommandEncoder, view webgpu.TextureView, for
 // writeViewport writes the shared 16-byte uniform from persistent storage.
 func (c *Context) writeViewport(width, height int) {
 	c.viewportData[0], c.viewportData[1] = float32(width), float32(height)
-	c.device.WriteBuffer(c.viewport, 0, bytesOf(c.viewportData[:]))
+	c.draw.WriteBuffer(c.viewport, 0, bytesOf(c.viewportData[:]))
 }
 
 // resolveBatchGroups resolves the shared @group(1) material bind group of
@@ -960,7 +960,7 @@ func (c *Context) instanceGroups() error {
 // view, a width×height texture attachment cleared to clear.
 func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView, clear scene.Color, pass uint16, group0 webgpu.BindGroup, p *pipelineSet, width, height int, sc *scene.Scene) error {
 	// Targets hold premultiplied color; see the package documentation.
-	rp := c.device.BeginRenderPass(enc, webgpu.RenderPassDescriptor{ColorAttachment: webgpu.RenderPassColorAttachment{
+	rp := c.draw.BeginRenderPass(enc, webgpu.RenderPassDescriptor{ColorAttachment: webgpu.RenderPassColorAttachment{
 		View: view, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore,
 		ClearValue: webgpu.Color{Red: float64(clear.R * clear.A), Green: float64(clear.G * clear.A), Blue: float64(clear.B * clear.A), Alpha: float64(clear.A)},
 	}})
@@ -969,7 +969,7 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 	}
 	if c.batch.active {
 		c.renderPassBatches(rp, pass, group0, p, width, height)
-		c.device.EndRenderPass(rp)
+		c.draw.EndRenderPass(rp)
 		return nil
 	}
 	const (
@@ -997,7 +997,7 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 			if !clipped {
 				next := [4]uint32{x, y, w, h}
 				if next != curScissor {
-					c.device.SetScissorRect(rp, x, y, w, h)
+					c.draw.SetScissorRect(rp, x, y, w, h)
 					curScissor = next
 				}
 			}
@@ -1006,7 +1006,7 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 			s := c.scissors[r.start]
 			clipped = s[2] == 0 || s[3] == 0
 			if !clipped && s != curScissor {
-				c.device.SetScissorRect(rp, s[0], s[1], s[2], s[3])
+				c.draw.SetScissorRect(rp, s[0], s[1], s[2], s[3])
 				curScissor = s
 			}
 			continue
@@ -1015,7 +1015,7 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 			continue
 		}
 		if !group0Bound {
-			c.device.SetBindGroup(rp, 0, group0)
+			c.draw.SetBindGroup(rp, 0, group0)
 			group0Bound = true
 		}
 		var (
@@ -1038,7 +1038,7 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 			targetPipeline, targetVBuf, targetLayout1 = p.layer, c.layers.buffer, layoutGroup01TexSampler
 		}
 		if targetPipeline != curPipeline {
-			c.device.SetPipeline(rp, targetPipeline)
+			c.draw.SetPipeline(rp, targetPipeline)
 			curPipeline = targetPipeline
 			if targetLayout1 != curLayout1 {
 				curGroup1 = 0
@@ -1046,17 +1046,17 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 			}
 		}
 		if targetVBuf != curVBuf {
-			c.device.SetVertexBuffer(rp, 0, targetVBuf, 0, webgpu.WholeSize)
+			c.draw.SetVertexBuffer(rp, 0, targetVBuf, 0, webgpu.WholeSize)
 			curVBuf = targetVBuf
 		}
 		var groups []webgpu.BindGroup
 		switch r.kind {
 		case scene.CmdGlyphs:
 			if c.glyphTex != curGroup1 {
-				c.device.SetBindGroup(rp, 1, c.glyphTex)
+				c.draw.SetBindGroup(rp, 1, c.glyphTex)
 				curGroup1 = c.glyphTex
 			}
-			c.device.Draw(rp, 6, r.end-r.start, 0, r.start)
+			c.draw.Draw(rp, 6, r.end-r.start, 0, r.start)
 			c.stats.Draws++
 			continue
 		case scene.CmdImages:
@@ -1067,7 +1067,7 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 			groups = c.layerGroups
 			c.stats.Layers += uint64(r.end - r.start)
 		default:
-			c.device.Draw(rp, 6, r.end-r.start, 0, r.start)
+			c.draw.Draw(rp, 6, r.end-r.start, 0, r.start)
 			c.stats.Draws++
 			continue
 		}
@@ -1079,15 +1079,15 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 				j++
 			}
 			if g != curGroup1 {
-				c.device.SetBindGroup(rp, 1, g)
+				c.draw.SetBindGroup(rp, 1, g)
 				curGroup1 = g
 			}
-			c.device.Draw(rp, 6, j-i, 0, i)
+			c.draw.Draw(rp, 6, j-i, 0, i)
 			c.stats.Draws++
 			i = j
 		}
 	}
-	c.device.EndRenderPass(rp)
+	c.draw.EndRenderPass(rp)
 	return nil
 }
 
@@ -1119,11 +1119,11 @@ func (c *Context) renderPassBatches(rp webgpu.RenderPassEncoder, pass uint16, gr
 			continue
 		}
 		if db.scissor != curScissor {
-			c.device.SetScissorRect(rp, db.scissor[0], db.scissor[1], db.scissor[2], db.scissor[3])
+			c.draw.SetScissorRect(rp, db.scissor[0], db.scissor[1], db.scissor[2], db.scissor[3])
 			curScissor = db.scissor
 		}
 		if !group0Bound {
-			c.device.SetBindGroup(rp, 0, group0)
+			c.draw.SetBindGroup(rp, 0, group0)
 			group0Bound = true
 		}
 		var (
@@ -1148,7 +1148,7 @@ func (c *Context) renderPassBatches(rp webgpu.RenderPassEncoder, pass uint16, gr
 			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.layer, c.layers.buffer, layoutGroup01TexSampler, b.batchGroups[batchIdx], true
 		}
 		if targetPipeline != curPipeline {
-			c.device.SetPipeline(rp, targetPipeline)
+			c.draw.SetPipeline(rp, targetPipeline)
 			curPipeline = targetPipeline
 			if targetLayout1 != curLayout1 {
 				curGroup1 = 0
@@ -1156,14 +1156,14 @@ func (c *Context) renderPassBatches(rp webgpu.RenderPassEncoder, pass uint16, gr
 			}
 		}
 		if targetVBuf != curVBuf {
-			c.device.SetVertexBuffer(rp, 0, targetVBuf, 0, webgpu.WholeSize)
+			c.draw.SetVertexBuffer(rp, 0, targetVBuf, 0, webgpu.WholeSize)
 			curVBuf = targetVBuf
 		}
 		if hasGroup1 && targetGroup1 != curGroup1 {
-			c.device.SetBindGroup(rp, 1, targetGroup1)
+			c.draw.SetBindGroup(rp, 1, targetGroup1)
 			curGroup1 = targetGroup1
 		}
-		c.device.Draw(rp, 6, db.end-db.start, 0, db.start)
+		c.draw.Draw(rp, 6, db.end-db.start, 0, db.start)
 		c.stats.Draws++
 		if db.kind == batchLayer {
 			c.stats.Layers += uint64(db.end - db.start)
@@ -1194,7 +1194,7 @@ func scissorRect(r scene.Rect, width, height int) (x, y, w, h uint32) {
 
 // submit finishes enc and submits it.
 func (c *Context) submit(enc webgpu.CommandEncoder) error {
-	cmd := c.device.Finish(enc)
+	cmd := c.draw.Finish(enc)
 	if cmd == 0 {
 		return c.faultOr("gpu: command encoding failed")
 	}
@@ -1211,7 +1211,7 @@ func (c *Context) submit(enc webgpu.CommandEncoder) error {
 // a lost device, is submitted. Encoding errors are reported (through the
 // uncaptured error callback) by wgpuCommandEncoderFinish, before this check.
 func (c *Context) submitCommands(cmd webgpu.CommandBuffer) error {
-	defer c.device.ReleaseCommandBuffer(cmd)
+	defer c.draw.ReleaseCommandBuffer(cmd)
 	if err := c.fault(); err != nil {
 		return err
 	}
@@ -1226,7 +1226,7 @@ func (c *Context) queueSubmit(cmd webgpu.CommandBuffer) {
 		w.Enter(CallSubmit)
 		defer w.Leave()
 	}
-	c.device.Submit(cmd)
+	c.draw.Submit(cmd)
 }
 
 // flushWrites submits no commands, which makes wgpu run the buffer and

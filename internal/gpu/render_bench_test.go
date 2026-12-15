@@ -111,14 +111,14 @@ func BenchmarkRenderBatchedGrid(b *testing.B) {
 
 			for range 4 {
 				draw(&frame, f)
-				c.device.WaitIdle()
+				c.draw.WaitIdle()
 			}
 			before := c.Stats()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
 				draw(&frame, f)
-				c.device.WaitIdle()
+				c.draw.WaitIdle()
 			}
 			b.StopTimer()
 			after := c.Stats()
@@ -166,14 +166,14 @@ func BenchmarkRenderBatchedGridWebGPUTest(b *testing.B) {
 				if err := c.prepare(sc, f, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
 					b.Fatal(err)
 				}
-				enc := c.device.CreateCommandEncoder()
+				enc := c.draw.CreateCommandEncoder()
 				if err := c.encode(enc, view, webgpu.TextureFormatRGBA8Unorm, sc.Width, sc.Height, sc); err != nil {
 					b.Fatal(err)
 				}
 				if err := c.submit(enc); err != nil {
 					b.Fatal(err)
 				}
-				c.device.ReleaseCommandEncoder(enc)
+				c.draw.ReleaseCommandEncoder(enc)
 			}
 			for range 4 {
 				draw()
@@ -232,13 +232,13 @@ func BenchmarkRenderNestedRoundedClips(b *testing.B) {
 				}
 				for range 4 {
 					draw(&frame, raster)
-					c.device.WaitIdle()
+					c.draw.WaitIdle()
 				}
 				b.ReportAllocs()
 				b.ResetTimer()
 				for range b.N {
 					draw(&frame, raster)
-					c.device.WaitIdle()
+					c.draw.WaitIdle()
 				}
 				b.StopTimer()
 			})

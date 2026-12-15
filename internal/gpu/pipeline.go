@@ -659,12 +659,12 @@ func (c *Context) shaderModule() error {
 	if c.shader != 0 {
 		return nil
 	}
-	m := c.device.CreateShaderModule(webgpu.ShaderModuleDescriptor{Label: "ambi", Code: shaderSource})
+	m := c.draw.CreateShaderModule(webgpu.ShaderModuleDescriptor{Label: "ambi", Code: shaderSource})
 	if m == 0 {
 		return c.faultOr("gpu: shader module creation failed")
 	}
 	if err := c.fault(); err != nil {
-		c.device.ReleaseShaderModule(m)
+		c.draw.ReleaseShaderModule(m)
 		return err
 	}
 	c.shader = m
@@ -689,33 +689,33 @@ func (c *Context) ensureLayouts() error {
 		}
 		for _, pl := range []webgpu.PipelineLayout{lAtlasCopy, l01Samp, l01Tex, l0} {
 			if pl != 0 {
-				c.device.ReleasePipelineLayout(pl)
+				c.draw.ReleasePipelineLayout(pl)
 			}
 		}
 		for _, bgl := range []webgpu.BindGroupLayout{g1TexSamp, g1Tex, g0Viewport, g0} {
 			if bgl != 0 {
-				c.device.ReleaseBindGroupLayout(bgl)
+				c.draw.ReleaseBindGroupLayout(bgl)
 			}
 		}
 	}()
 	createBGL := func(desc webgpu.BindGroupLayoutDescriptor) (webgpu.BindGroupLayout, error) {
-		h := c.device.CreateBindGroupLayout(desc)
+		h := c.draw.CreateBindGroupLayout(desc)
 		if h == 0 {
 			return 0, c.faultOr("gpu: bind group layout creation failed")
 		}
 		if err := c.fault(); err != nil {
-			c.device.ReleaseBindGroupLayout(h)
+			c.draw.ReleaseBindGroupLayout(h)
 			return 0, err
 		}
 		return h, nil
 	}
 	createPL := func(desc webgpu.PipelineLayoutDescriptor) (webgpu.PipelineLayout, error) {
-		h := c.device.CreatePipelineLayout(desc)
+		h := c.draw.CreatePipelineLayout(desc)
 		if h == 0 {
 			return 0, c.faultOr("gpu: pipeline layout creation failed")
 		}
 		if err := c.fault(); err != nil {
-			c.device.ReleasePipelineLayout(h)
+			c.draw.ReleasePipelineLayout(h)
 			return 0, err
 		}
 		return h, nil
@@ -804,13 +804,13 @@ func (c *Context) ensureLayouts() error {
 func (c *Context) releaseLayouts() {
 	for _, pl := range []webgpu.PipelineLayout{c.layoutAtlasCopy, c.layout01TexSamp, c.layout01Tex, c.layout0} {
 		if pl != 0 {
-			c.device.ReleasePipelineLayout(pl)
+			c.draw.ReleasePipelineLayout(pl)
 		}
 	}
 	c.layout0, c.layout01Tex, c.layout01TexSamp, c.layoutAtlasCopy = 0, 0, 0, 0
 	for _, bgl := range []webgpu.BindGroupLayout{c.group1TexSamplerLayout, c.group1TexLayout, c.group0ViewportLayout, c.group0Layout} {
 		if bgl != 0 {
-			c.device.ReleaseBindGroupLayout(bgl)
+			c.draw.ReleaseBindGroupLayout(bgl)
 		}
 	}
 	c.group0Layout, c.group0ViewportLayout, c.group1TexLayout, c.group1TexSamplerLayout = 0, 0, 0, 0
@@ -833,7 +833,7 @@ func (c *Context) atlasPipeline() (webgpu.RenderPipeline, error) {
 		return 0, c.faultOr("gpu: atlas pipeline creation failed")
 	}
 	if err := c.fault(); err != nil {
-		c.device.ReleaseRenderPipeline(pipe)
+		c.draw.ReleaseRenderPipeline(pipe)
 		return 0, err
 	}
 	c.atlasCopy = pipe
@@ -887,7 +887,7 @@ func (c *Context) createPipeline(format webgpu.TextureFormat, vertex, fragment s
 	if premultiplied {
 		source = webgpu.BlendFactorOne
 	}
-	return c.device.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{Label: vertex, Layout: layout, Module: c.shader,
+	return c.draw.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{Label: vertex, Layout: layout, Module: c.shader,
 		VertexEntry: vertex, FragmentEntry: fragment, ArrayStride: stride, Attributes: attributes,
 		Format: format, SourceFactor: source, WriteMask: webgpu.ColorWriteAll})
 }
@@ -898,12 +898,12 @@ func (c *Context) sharedViewportBindGroup0() (webgpu.BindGroup, error) {
 	}
 	group := webgpu.BindGroupDescriptor{Layout: c.group0ViewportLayout, EntryCount: 1}
 	group.Entries[0] = webgpu.BindGroupEntry{Binding: 0, Buffer: c.viewport, Offset: 0, Size: 16}
-	g := c.device.CreateBindGroup(group)
+	g := c.draw.CreateBindGroup(group)
 	if g == 0 {
 		return 0, c.faultOr("gpu: atlas bind group creation failed")
 	}
 	if err := c.fault(); err != nil {
-		c.device.ReleaseBindGroup(g)
+		c.draw.ReleaseBindGroup(g)
 		return 0, err
 	}
 	return g, nil
@@ -916,12 +916,12 @@ func (c *Context) sharedBindGroup0(buffer webgpu.Buffer, offset uint64) (webgpu.
 	group := webgpu.BindGroupDescriptor{Layout: c.group0Layout, EntryCount: 2}
 	group.Entries[0] = webgpu.BindGroupEntry{Binding: 0, Buffer: buffer, Offset: offset, Size: 16}
 	group.Entries[1] = webgpu.BindGroupEntry{Binding: 1, TextureView: c.maskTexView}
-	g := c.device.CreateBindGroup(group)
+	g := c.draw.CreateBindGroup(group)
 	if g == 0 {
 		return 0, c.faultOr("gpu: viewport bind group creation failed")
 	}
 	if err := c.fault(); err != nil {
-		c.device.ReleaseBindGroup(g)
+		c.draw.ReleaseBindGroup(g)
 		return 0, err
 	}
 	return g, nil
@@ -937,12 +937,12 @@ func (c *Context) sharedBindGroup1(layout webgpu.BindGroupLayout, view webgpu.Te
 		group.Entries[group.EntryCount] = webgpu.BindGroupEntry{Binding: 1, Sampler: sampler}
 		group.EntryCount++
 	}
-	g := c.device.CreateBindGroup(group)
+	g := c.draw.CreateBindGroup(group)
 	if g == 0 {
 		return 0, c.faultOr(failMsg)
 	}
 	if err := c.fault(); err != nil {
-		c.device.ReleaseBindGroup(g)
+		c.draw.ReleaseBindGroup(g)
 		return 0, err
 	}
 	return g, nil
@@ -957,7 +957,7 @@ func (c *Context) mainGroup0() (webgpu.BindGroup, error) {
 		return 0, err
 	}
 	if c.mainGroup != 0 {
-		c.device.ReleaseBindGroup(c.mainGroup)
+		c.draw.ReleaseBindGroup(c.mainGroup)
 	}
 	c.mainGroup, c.mainGen = g, c.maskTexGen
 	return c.mainGroup, nil
@@ -977,7 +977,7 @@ func (c *Context) glyphBindGroup() (webgpu.BindGroup, error) {
 		return 0, err
 	}
 	if c.glyphTex != 0 {
-		c.device.ReleaseBindGroup(c.glyphTex)
+		c.draw.ReleaseBindGroup(c.glyphTex)
 	}
 	c.glyphTex, c.glyphGen = g, c.atlas.gen
 	return c.glyphTex, nil
@@ -985,7 +985,7 @@ func (c *Context) glyphBindGroup() (webgpu.BindGroup, error) {
 
 func (c *Context) releaseGlyphBindGroup() {
 	if c.glyphTex != 0 {
-		c.device.ReleaseBindGroup(c.glyphTex)
+		c.draw.ReleaseBindGroup(c.glyphTex)
 		c.glyphTex = 0
 	}
 	c.glyphGen = 0
@@ -994,7 +994,7 @@ func (c *Context) releaseGlyphBindGroup() {
 func (c *Context) releaseSet(p *pipelineSet) {
 	for _, pl := range []webgpu.RenderPipeline{p.quad, p.glyph, p.shadow, p.image, p.layer} {
 		if pl != 0 {
-			c.device.ReleaseRenderPipeline(pl)
+			c.draw.ReleaseRenderPipeline(pl)
 		}
 	}
 	*p = pipelineSet{}

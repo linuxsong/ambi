@@ -52,7 +52,7 @@ const (
 // shaderSource holds every pipeline. All rendering pipelines bind the viewport
 // uniform at @group(0) @binding(0) and the clip mask chain RGBA32Float data
 // texture at @group(0) @binding(1); fs_atlas does not evaluate clip masks and
-// therefore only uses @group(0) @binding(0) under WebGPU auto-layout. Texture
+// therefore uses an explicit @group(0) layout binding only @binding(0). Texture
 // pipelines bind the sampled/loaded texture at @group(1) @binding(0) and, for
 // image/layer pipelines, the linear sampler at @group(1) @binding(1). Splitting
 // per-pass @group(0) from texture @group(1) allows material bind groups to be
@@ -659,35 +659,40 @@ func (c *Context) shaderModule() error {
 	if c.shader != 0 {
 		return nil
 	}
-	c.shader = c.device.CreateShaderModule(webgpu.ShaderModuleDescriptor{Label: "ambi", Code: shaderSource})
-	if c.shader == 0 {
+	m := c.device.CreateShaderModule(webgpu.ShaderModuleDescriptor{Label: "ambi", Code: shaderSource})
+	if m == 0 {
 		return c.faultOr("gpu: shader module creation failed")
 	}
+	if err := c.fault(); err != nil {
+		c.device.ReleaseShaderModule(m)
+		return err
+	}
+	c.shader = m
 	return nil
 }
 
 func (c *Context) ensureLayouts() error {
-	if c.layout01TexSamp != 0 {
+	if c.layoutAtlasCopy != 0 {
 		return nil
 	}
 	if err := c.fault(); err != nil {
 		return err
 	}
 	var (
-		g0, g1Tex, g1TexSamp webgpu.BindGroupLayout
-		l0, l01Tex, l01Samp  webgpu.PipelineLayout
+		g0, g0Viewport, g1Tex, g1TexSamp webgpu.BindGroupLayout
+		l0, l01Tex, l01Samp, lAtlasCopy  webgpu.PipelineLayout
 	)
 	ok := false
 	defer func() {
 		if ok {
 			return
 		}
-		for _, pl := range []webgpu.PipelineLayout{l01Samp, l01Tex, l0} {
+		for _, pl := range []webgpu.PipelineLayout{lAtlasCopy, l01Samp, l01Tex, l0} {
 			if pl != 0 {
 				c.device.ReleasePipelineLayout(pl)
 			}
 		}
-		for _, bgl := range []webgpu.BindGroupLayout{g1TexSamp, g1Tex, g0} {
+		for _, bgl := range []webgpu.BindGroupLayout{g1TexSamp, g1Tex, g0Viewport, g0} {
 			if bgl != 0 {
 				c.device.ReleaseBindGroupLayout(bgl)
 			}
@@ -722,6 +727,16 @@ func (c *Context) ensureLayouts() error {
 		Entries: [2]webgpu.BindGroupLayoutEntry{
 			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
 			{Binding: 1, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	g0Viewport, err = createBGL(webgpu.BindGroupLayoutDescriptor{
+		Label:      "group0Viewport",
+		EntryCount: 1,
+		Entries: [2]webgpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
 		},
 	})
 	if err != nil {
@@ -772,25 +787,33 @@ func (c *Context) ensureLayouts() error {
 	if err != nil {
 		return err
 	}
-	c.group0Layout, c.group1TexLayout, c.group1TexSamplerLayout = g0, g1Tex, g1TexSamp
-	c.layout0, c.layout01Tex, c.layout01TexSamp = l0, l01Tex, l01Samp
+	lAtlasCopy, err = createPL(webgpu.PipelineLayoutDescriptor{
+		Label:                "layoutAtlasCopy",
+		BindGroupLayoutCount: 2,
+		BindGroupLayouts:     [2]webgpu.BindGroupLayout{g0Viewport, g1Tex},
+	})
+	if err != nil {
+		return err
+	}
+	c.group0Layout, c.group0ViewportLayout, c.group1TexLayout, c.group1TexSamplerLayout = g0, g0Viewport, g1Tex, g1TexSamp
+	c.layout0, c.layout01Tex, c.layout01TexSamp, c.layoutAtlasCopy = l0, l01Tex, l01Samp, lAtlasCopy
 	ok = true
 	return nil
 }
 
 func (c *Context) releaseLayouts() {
-	for _, pl := range []webgpu.PipelineLayout{c.layout01TexSamp, c.layout01Tex, c.layout0} {
+	for _, pl := range []webgpu.PipelineLayout{c.layoutAtlasCopy, c.layout01TexSamp, c.layout01Tex, c.layout0} {
 		if pl != 0 {
 			c.device.ReleasePipelineLayout(pl)
 		}
 	}
-	c.layout0, c.layout01Tex, c.layout01TexSamp = 0, 0, 0
-	for _, bgl := range []webgpu.BindGroupLayout{c.group1TexSamplerLayout, c.group1TexLayout, c.group0Layout} {
+	c.layout0, c.layout01Tex, c.layout01TexSamp, c.layoutAtlasCopy = 0, 0, 0, 0
+	for _, bgl := range []webgpu.BindGroupLayout{c.group1TexSamplerLayout, c.group1TexLayout, c.group0ViewportLayout, c.group0Layout} {
 		if bgl != 0 {
 			c.device.ReleaseBindGroupLayout(bgl)
 		}
 	}
-	c.group0Layout, c.group1TexLayout, c.group1TexSamplerLayout = 0, 0, 0
+	c.group0Layout, c.group0ViewportLayout, c.group1TexLayout, c.group1TexSamplerLayout = 0, 0, 0, 0
 }
 
 // atlasPipeline returns the pipeline that copies glyphs between atlas
@@ -802,10 +825,18 @@ func (c *Context) atlasPipeline() (webgpu.RenderPipeline, error) {
 	if err := c.shaderModule(); err != nil {
 		return 0, err
 	}
-	c.atlasCopy = c.createPipeline(webgpu.TextureFormatR8Unorm, "vs_glyph", "fs_atlas", glyphStride, false, 0)
-	if c.atlasCopy == 0 {
+	if err := c.ensureLayouts(); err != nil {
+		return 0, err
+	}
+	pipe := c.createPipeline(webgpu.TextureFormatR8Unorm, "vs_glyph", "fs_atlas", glyphStride, false, c.layoutAtlasCopy)
+	if pipe == 0 {
 		return 0, c.faultOr("gpu: atlas pipeline creation failed")
 	}
+	if err := c.fault(); err != nil {
+		c.device.ReleaseRenderPipeline(pipe)
+		return 0, err
+	}
+	c.atlasCopy = pipe
 	return c.atlasCopy, nil
 }
 
@@ -861,39 +892,21 @@ func (c *Context) createPipeline(format webgpu.TextureFormat, vertex, fragment s
 		Format: format, SourceFactor: source, WriteMask: webgpu.ColorWriteAll})
 }
 
-// bindGroup0 creates @group(0) using pipeline's inferred layout (used by atlasCopy).
-func (c *Context) bindGroup0(pipeline webgpu.RenderPipeline, buffer webgpu.Buffer, offset uint64, withMasks bool) webgpu.BindGroup {
-	layout := c.device.BindGroupLayout(pipeline, 0)
-	if layout == 0 {
-		return 0
+func (c *Context) sharedViewportBindGroup0() (webgpu.BindGroup, error) {
+	if err := c.ensureLayouts(); err != nil {
+		return 0, err
 	}
-	defer c.device.ReleaseBindGroupLayout(layout)
-	group := webgpu.BindGroupDescriptor{Layout: layout, EntryCount: 1}
-	group.Entries[0] = webgpu.BindGroupEntry{Binding: 0, Buffer: buffer, Offset: offset, Size: 16}
-	if withMasks {
-		group.Entries[1] = webgpu.BindGroupEntry{Binding: 1, TextureView: c.maskTexView}
-		group.EntryCount = 2
+	group := webgpu.BindGroupDescriptor{Layout: c.group0ViewportLayout, EntryCount: 1}
+	group.Entries[0] = webgpu.BindGroupEntry{Binding: 0, Buffer: c.viewport, Offset: 0, Size: 16}
+	g := c.device.CreateBindGroup(group)
+	if g == 0 {
+		return 0, c.faultOr("gpu: atlas bind group creation failed")
 	}
-	return c.device.CreateBindGroup(group)
-}
-
-// bindGroup1 creates @group(1) using pipeline's inferred layout (used by atlasCopy).
-func (c *Context) bindGroup1(pipeline webgpu.RenderPipeline, view webgpu.TextureView, sampler webgpu.Sampler) webgpu.BindGroup {
-	layout := c.device.BindGroupLayout(pipeline, 1)
-	if layout == 0 {
-		return 0
+	if err := c.fault(); err != nil {
+		c.device.ReleaseBindGroup(g)
+		return 0, err
 	}
-	defer c.device.ReleaseBindGroupLayout(layout)
-	group := webgpu.BindGroupDescriptor{Layout: layout}
-	if view != 0 {
-		group.Entries[group.EntryCount] = webgpu.BindGroupEntry{Binding: 0, TextureView: view}
-		group.EntryCount++
-	}
-	if sampler != 0 {
-		group.Entries[group.EntryCount] = webgpu.BindGroupEntry{Binding: 1, Sampler: sampler}
-		group.EntryCount++
-	}
-	return c.device.CreateBindGroup(group)
+	return g, nil
 }
 
 func (c *Context) sharedBindGroup0(buffer webgpu.Buffer, offset uint64) (webgpu.BindGroup, error) {

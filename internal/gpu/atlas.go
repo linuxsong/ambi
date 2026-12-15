@@ -194,10 +194,19 @@ func (c *Context) newAtlasTexture(size int) (tex webgpu.Texture, view webgpu.Tex
 	if tex == 0 {
 		return 0, 0, c.faultOr("gpu: atlas texture creation failed")
 	}
+	if err := c.fault(); err != nil {
+		c.device.ReleaseTexture(tex)
+		return 0, 0, err
+	}
 	view = c.device.CreateTextureView(tex)
 	if view == 0 {
 		c.device.ReleaseTexture(tex)
 		return 0, 0, c.faultOr("gpu: atlas view creation failed")
+	}
+	if err := c.fault(); err != nil {
+		c.device.ReleaseTextureView(view)
+		c.device.ReleaseTexture(tex)
+		return 0, 0, err
 	}
 	return tex, view, nil
 }
@@ -365,27 +374,31 @@ func (c *Context) redrawAtlas() error {
 	if err != nil {
 		return err
 	}
-	fail := func(msg string) error {
+	releaseTarget := func() {
 		c.device.ReleaseTextureView(view)
 		c.device.ReleaseTexture(tex)
+	}
+	fail := func(msg string) error {
+		releaseTarget()
 		return c.faultOr(msg)
 	}
-	group0 := c.bindGroup0(pipe, c.viewport, 0, false)
-	if group0 == 0 {
-		return fail("gpu: atlas bind group creation failed")
+	group0, err := c.sharedViewportBindGroup0()
+	if err != nil {
+		releaseTarget()
+		return err
 	}
 	defer c.device.ReleaseBindGroup(group0)
-	group1 := c.bindGroup1(pipe, a.view, 0)
-	if group1 == 0 {
-		return fail("gpu: atlas bind group creation failed")
+	group1, err := c.sharedBindGroup1(c.group1TexLayout, a.view, 0, "gpu: atlas bind group creation failed")
+	if err != nil {
+		releaseTarget()
+		return err
 	}
 	defer c.device.ReleaseBindGroup(group1)
 	// The glyph buffer and viewport are rewritten for the frame later; queue
 	// order keeps this pass on the values written here.
 	n := uint64(len(c.glyphData))
 	if err := c.glyphs.ensure(c, n*glyphStride); err != nil {
-		c.device.ReleaseTextureView(view)
-		c.device.ReleaseTexture(tex)
+		releaseTarget()
 		return err
 	}
 	wroteQueue := false
@@ -402,10 +415,21 @@ func (c *Context) redrawAtlas() error {
 	if enc == 0 {
 		return fail("gpu: command encoder creation failed")
 	}
+	if err := c.fault(); err != nil {
+		c.device.ReleaseCommandEncoder(enc)
+		releaseTarget()
+		return err
+	}
 	pass := c.device.BeginRenderPass(enc, webgpu.RenderPassDescriptor{ColorAttachment: webgpu.RenderPassColorAttachment{View: view, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore}})
 	if pass == 0 {
 		c.device.ReleaseCommandEncoder(enc)
 		return fail("gpu: begin render pass failed")
+	}
+	if err := c.fault(); err != nil {
+		c.device.EndRenderPass(pass)
+		c.device.ReleaseCommandEncoder(enc)
+		releaseTarget()
+		return err
 	}
 	c.device.SetPipeline(pass, pipe)
 	c.device.SetBindGroup(pass, 0, group0)
@@ -420,8 +444,7 @@ func (c *Context) redrawAtlas() error {
 	}
 	wroteQueue = false
 	if err := c.submitCommands(cmd); err != nil {
-		c.device.ReleaseTextureView(view)
-		c.device.ReleaseTexture(tex)
+		releaseTarget()
 		return err
 	}
 	c.releaseGlyphBindGroup()

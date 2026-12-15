@@ -117,11 +117,13 @@ type Context struct {
 
 	shader                 webgpu.ShaderModule
 	group0Layout           webgpu.BindGroupLayout
+	group0ViewportLayout   webgpu.BindGroupLayout
 	group1TexLayout        webgpu.BindGroupLayout
 	group1TexSamplerLayout webgpu.BindGroupLayout
 	layout0                webgpu.PipelineLayout
 	layout01Tex            webgpu.PipelineLayout
 	layout01TexSamp        webgpu.PipelineLayout
+	layoutAtlasCopy        webgpu.PipelineLayout
 	mainGroup              webgpu.BindGroup // shared @group(0) bind group for the main target
 	mainGen                uint64           // maskTexGen mainGroup was built for
 	glyphTex               webgpu.BindGroup // shared @group(1) bind group for the glyph atlas

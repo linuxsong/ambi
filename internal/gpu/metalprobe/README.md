@@ -29,11 +29,14 @@ go test -count=1 -timeout=90s -v -tags ambimetalcompare ./internal/gpu/metalprob
 - `TestMetalWindow` alternates BGRA drawables on two AppKit windows, resizes
   each drawable and presents again after closing the second window. It
   configures the layer in explicit transactions on the main thread. Every
-  scene needs a positive Metal presentation timestamp. A discarded drawable
-  (timestamp zero) is logged and retried up to twice. A distinct marker for
-  each frame is checked against the composited contents of that window using
-  CoreGraphics. Images stay in memory. The AppKit host is independent of
+  frame must show a distinct marker in the correct composited window
+  (CoreGraphics, sampled in memory). The AppKit host is independent of
   the production event loop.
+- `TestMetalWindow/PresentationTiming` requires positive timestamps for all
+  five submissions. Only the hosted VM workflow sets
+  `AMBI_METAL_VIRTUAL_DISPLAY=1`. On the Apple Paravirtual device this
+  reports missing or discarded feedback as a skipped timing check after
+  logging each frame. A green window check alone cannot establish timing.
 - `TestMetalAgainstWGPU` compares every premultiplied RGBA8 channel against
   the pinned renderer with a tolerance of one quantization step. The
   `ambimetalcompare` tag is required for this test. On Linux it enables

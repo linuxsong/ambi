@@ -104,7 +104,7 @@ func layerTransaction(fn func()) {
 	send(ca, "flush")
 }
 
-func (w *probeWindow) present(t *testing.T, m metal, name string, marker scene.Color) {
+func (w *probeWindow) present(t *testing.T, m metal, name string, marker scene.Color) <-chan float64 {
 	t.Helper()
 	sc := scenes()[name]
 	width, height := float32(sc.Width), float32(sc.Height)
@@ -128,25 +128,12 @@ func (w *probeWindow) present(t *testing.T, m metal, name string, marker scene.C
 	t.Logf("%s occlusionState=%#x", name, occlusion)
 	// Let WindowServer observe the new layer size before timing the frame.
 	time.Sleep(30 * time.Millisecond)
-	for i := 1; i <= 3; i++ {
-		at := w.submit(t, m, sc)
-		t.Logf("%s %dx%d attempt=%d presentedTime=%.6f", name, sc.Width, sc.Height, i, at)
-		if at > 0 {
-			w.checkMarker(t, name, marker)
-			return
-		}
-		// Metal may discard the first drawable around a resize. A zero
-		// timestamp is never counted as a presentation.
-		if at != 0 {
-			t.Fatalf("%s: invalid timestamp %v", name, at)
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	t.Errorf("%s: no positive presentation timestamp in three submissions", name)
+	feedback := w.submit(t, m, sc)
 	w.checkMarker(t, name, marker)
+	return feedback
 }
 
-func (w *probeWindow) submit(t *testing.T, m metal, sc *scene.Scene) float64 {
+func (w *probeWindow) submit(t *testing.T, m metal, sc *scene.Scene) <-chan float64 {
 	t.Helper()
 	feedback := make(chan float64, 1)
 	handler := objc.NewBlock(func(_ objc.Block, d objc.ID) {
@@ -165,13 +152,33 @@ func (w *probeWindow) submit(t *testing.T, m metal, sc *scene.Scene) float64 {
 		m.replay(t, sc, drawable)
 		send(objc.ID(objc.GetClass("CATransaction")), "flush")
 	}()
-	select {
-	case at := <-feedback:
-		return at
-	case <-time.After(4 * time.Second):
-		t.Fatal("no presentation feedback")
-		return 0
+	return feedback
+}
+
+// Wait after all submissions, so a missing callback cannot prevent checking
+// the next frame or the other window. A marker never counts as a timestamp.
+func checkTiming(t *testing.T, device string, frames []<-chan float64) {
+	positive := 0
+	for i, ch := range frames {
+		select {
+		case at := <-ch:
+			t.Logf("frame %d presentedTime=%.6f", i+1, at)
+			if at > 0 {
+				positive++
+			}
+		case <-time.After(4 * time.Second):
+			t.Logf("frame %d no presentation feedback", i+1)
+		}
 	}
+	if positive == len(frames) {
+		return
+	}
+	// Hosted macOS can validate WindowServer contents without a hardware
+	// presentation clock. Only this explicit VM run may leave timing open.
+	if os.Getenv("AMBI_METAL_VIRTUAL_DISPLAY") == "1" && device == "Apple Paravirtual device" {
+		t.Skipf("virtual display: timing unverified (%d/%d positive timestamps)", positive, len(frames))
+	}
+	t.Fatalf("only %d/%d positive presentation timestamps", positive, len(frames))
 }
 
 func TestMetalWindow(t *testing.T) {
@@ -179,19 +186,26 @@ func TestMetalWindow(t *testing.T) {
 		t.Skip("set AMBI_METAL_WINDOW=1 in a graphical macOS session")
 	}
 	withMetal(t, func(m metal) {
+		var frames []<-chan float64
+		present := func(w *probeWindow, name string, marker scene.Color) {
+			t.Helper()
+			frames = append(frames, w.present(t, m, name, marker))
+		}
 		first := openWindow(t, m, 40)
 		defer first.close()
-		first.present(t, m, "border", scene.Color{R: 1, A: 1})
+		present(first, "border", scene.Color{R: 1, A: 1})
 		func() {
 			second := openWindow(t, m, 400)
 			defer second.close()
 			if first.layer == second.layer {
 				t.Fatal("windows share a presentation layer")
 			}
-			second.present(t, m, "grid", scene.Color{G: 1, A: 1})
-			first.present(t, m, "grid", scene.Color{B: 1, A: 1})
-			second.present(t, m, "border", scene.Color{R: 1, G: 1, A: 1})
+			present(second, "grid", scene.Color{G: 1, A: 1})
+			present(first, "grid", scene.Color{B: 1, A: 1})
+			present(second, "border", scene.Color{R: 1, G: 1, A: 1})
 		}()
-		first.present(t, m, "nested", scene.Color{B: 1, G: 1, A: 1})
+		present(first, "nested", scene.Color{B: 1, G: 1, A: 1})
+		device := description(send(m.device, "name"))
+		t.Run("PresentationTiming", func(t *testing.T) { checkTiming(t, device, frames) })
 	})
 }

@@ -417,6 +417,32 @@ func TestDenseRowAndTwoLayerBaselineSHA256(t *testing.T) {
 	if got := baselineHex(hTransExt); got != wantTransExtendedSHA256 {
 		t.Errorf("two_layer_translation_extended SHA-256 = %s, want %s", got, wantTransExtendedSHA256)
 	}
+
+	// In-viewport H counterexample (>= 32 edges, >= 8 slabs inside [0, 64]) keeping
+	// auxiliary breakpoints strictly below dy+hEdge so winBand executes directly and preserves 127 -> 128.
+	const wantHWinSHA256 = "53a84c6bb85df20cd79233377166feb3d446357295721b98ec6e7b5cc00ccfa6"
+	mkHWin := func(dy float64) *Shape {
+		sh := &Shape{}
+		sh.add(Pt{2, dy}, Pt{62, dy}, Pt{62, dy + hEdge}, Pt{2, dy + hEdge})
+		for k := range 16 {
+			y0 := dy + 0.55 + 0.02*float64(k)
+			y1 := y0 + 0.01
+			x0 := 34.0 + float64(k)*1.5
+			sh.add(Pt{x0, y0}, Pt{x0 + 0.8, y0}, Pt{x0 + 0.8, y1}, Pt{x0, y1})
+		}
+		return sh
+	}
+	cHW0, cHW1 := Coverage(mkHWin(0), rH0), Coverage(mkHWin(1), rH1)
+	if cHW0.AlphaAt(10, 0).A != 127 || cHW1.AlphaAt(10, 0).A != 128 {
+		t.Fatalf("in-viewport H-winBand counterexample unexpected alpha: H0=%d H1=%d",
+			cHW0.AlphaAt(10, 0).A, cHW1.AlphaAt(10, 0).A)
+	}
+	hWinSum := sha256.New()
+	hWinSum.Write(cHW0.Pix)
+	hWinSum.Write(cHW1.Pix)
+	if got := baselineHex(hWinSum); got != wantHWinSHA256 {
+		t.Errorf("in-viewport H-winBand SHA-256 = %s, want %s", got, wantHWinSHA256)
+	}
 }
 
 func TestDenseCorpus6049MasksBaselineSHA256(t *testing.T) {
@@ -699,10 +725,10 @@ func TestDenseManifest6049FixedBaselineSHA256(t *testing.T) {
 		wantPart2Pixels   = 434_176
 		wantTotalMasks    = 6049
 		wantTotalPixels   = 4_471_376
-		wantManifestInSHA = "82bbd6d1b74d608bfe75ec9ff66850dbc56e3a3ba76f7b96f520b44cd066bd3f"
-		wantPart1OutSHA   = "89273b7ce1095df8ba15ce2c667a7a7514a535e256c915399a64766ebbd9aaba"
+		wantManifestInSHA = "d539fd4fd11cff8ad33ccbfab71f7e4b7087fbae681c6c5e000f5273ef15b174"
+		wantPart1OutSHA   = "b4b5ad8c3ef886f5b108bc1c7f2ca37a4cf4d9b1349956d2d0adc0567b9fac04"
 		wantPart2OutSHA   = "1e256f807894f5ce2efcc9cc6bcc56e2149d6e5e68e628fa730d2828e8e64d9f"
-		wantTotalOutSHA   = "227903280a93f0b781e40da27be359a081328c38d49ce7709abd739765e8a8ae"
+		wantTotalOutSHA   = "62ca87d54403e1b4b9bdad167a32beb7ee4439d3eea6dbd9db594445f9c1a0ac"
 	)
 
 	inHash := sha256.New()
@@ -715,6 +741,11 @@ func TestDenseManifest6049FixedBaselineSHA256(t *testing.T) {
 
 	emitCov := func(part int, tag string, s *Shape, r image.Rectangle, useTiles bool) {
 		baselineHashFeedShape(inHash, tag, r, nil, s)
+		entry := byte(0)
+		if useTiles {
+			entry = 1
+		}
+		inHash.Write([]byte{entry})
 		var out *image.Alpha
 		if useTiles {
 			tl := NewTiles(s, r)
@@ -744,13 +775,14 @@ func TestDenseManifest6049FixedBaselineSHA256(t *testing.T) {
 		}
 	}
 
-	// Part 1a: 2 analytic counterexample families x 9 fixed viewports = 18 masks, 5,280 pixels.
+	// Part 1a: 2 analytic counterexample families x 9 fixed viewports = 18 masks, 5,280 pixels
+	// (distinct viewports + FillEvenOdd parity controls at indices 3 and 12).
 	analyticRects := []image.Rectangle{
 		image.Rect(0, 0, 64, 8), image.Rect(-4, 0, 60, 8), image.Rect(8, -2, 72, 6),
-		image.Rect(0, 0, 64, 8), image.Rect(-8, 0, 56, 8), image.Rect(4, 0, 68, 8),
+		image.Rect(-2, 0, 62, 8), image.Rect(-8, 0, 56, 8), image.Rect(4, 0, 68, 8),
 		image.Rect(0, 0, 32, 6), image.Rect(16, 0, 48, 6), image.Rect(32, 0, 64, 6),
 		image.Rect(0, 0, 32, 6), image.Rect(-6, 0, 26, 6), image.Rect(30, 0, 62, 6),
-		image.Rect(0, 0, 32, 6), image.Rect(12, 0, 44, 6), image.Rect(24, 0, 56, 6),
+		image.Rect(-3, 0, 29, 6), image.Rect(12, 0, 44, 6), image.Rect(24, 0, 56, 6),
 		image.Rect(4, 0, 36, 6), image.Rect(0, 0, 16, 9), image.Rect(16, 0, 32, 9),
 	}
 	sAna0 := &Shape{}
@@ -759,18 +791,24 @@ func TestDenseManifest6049FixedBaselineSHA256(t *testing.T) {
 		sAna0.add(Pt{2, yc - 0.002}, Pt{62, yc - 0.001}, Pt{62, yc + 0.004}, Pt{2, yc + 0.003})
 	}
 	sAna0.add(Pt{10, 0}, Pt{40, 8}, Pt{40, 0}, Pt{10, 8})
+	sAna0EO := &Shape{Pts: sAna0.Pts, Ends: sAna0.Ends, FillRule: FillEvenOdd}
 	sAna1 := &Shape{}
 	for k := range 32 {
 		y0 := 0.25 * float64(k)
 		sAna1.add(Pt{4, y0}, Pt{60, y0}, Pt{60, y0 + 0.1}, Pt{4, y0 + 0.1})
 		sAna1.add(Pt{-2, y0 + 0.05}, Pt{66, y0 + 0.2}, Pt{-2, y0 + 0.2})
 	}
+	sAna1EO := &Shape{Pts: sAna1.Pts, Ends: sAna1.Ends, FillRule: FillEvenOdd}
 	for i, rr := range analyticRects {
 		sh := sAna0
-		if i >= 9 {
+		if i == 3 {
+			sh = sAna0EO
+		} else if i == 12 {
+			sh = sAna1EO
+		} else if i >= 9 {
 			sh = sAna1
 		}
-		emitCov(1, "P1A", sh, rr, i%3 == 1)
+		emitCov(1, "P1A", sh, rr, i%3 == 1 || i == 12)
 	}
 
 	// Part 1b: 256 dense contours from PCG(93, 1217) x 9 fixed viewports = 2,304 masks, 1,177,600 pixels.
@@ -855,6 +893,7 @@ func TestDenseManifest6049FixedBaselineSHA256(t *testing.T) {
 		s := baselineStressRowShape(mode)
 		emitCov(1, "P1R", s, rowRect, false)
 		baselineHashFeedShape(inHash, "P1RT", rowRect, nil, s)
+		inHash.Write([]byte{2})
 		tl := NewTiles(s, rowRect)
 		tiled := image.NewAlpha(rowRect)
 		copyFn := func(_ int, at image.Point, m *image.Alpha) {

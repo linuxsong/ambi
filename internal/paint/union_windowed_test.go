@@ -490,22 +490,26 @@ func TestWinBandTransactionalFallback(t *testing.T) {
 	}
 
 	// 2. End-to-end rasterUnionBandSubSlabs falls back cleanly and matches exact.
-	diffEnd := make([]int64, w+2)
-	diffExact := make([]int64, w+2)
-	var scA, scB scratch
-	nwA, clA, mnA, mxA := scA.rasterUnionBandSubSlabs(bandClosed, edgesClosed, evs, true, true, diffEnd, ox, rMaxX, w, fy, fy1, 0, w+1, -1)
-	ys := collectBandTestYs(bandClosed, edgesClosed, evs, true, fy, fy1)
-	nwB, clB, mnB, mxB := scB.rasterUnionBandSubSlabsExact(bandClosed, edgesClosed, evs, ys, true, true, diffExact, ox, rMaxX, w, fy, fy1, 0, w+1, -1)
-	if !clA {
-		t.Fatal("expected end-to-end closed coincident fallback to return closedOut=true")
+	assertEndToEndMatchesExact := func(label string, b []unionActive, ed []unionHybridEdge, ev []unionLeftEvent, incLeft, chkClosed bool, requireClosed bool) {
+		t.Helper()
+		diffEnd := make([]int64, w+2)
+		diffExact := make([]int64, w+2)
+		var scA, scB scratch
+		nwA, clA, mnA, mxA := scA.rasterUnionBandSubSlabs(b, ed, ev, incLeft, chkClosed, diffEnd, ox, rMaxX, w, fy, fy1, 0, w+1, -1)
+		ys := collectBandTestYs(b, ed, ev, incLeft, fy, fy1)
+		nwB, clB, mnB, mxB := scB.rasterUnionBandSubSlabsExact(b, ed, ev, ys, incLeft, chkClosed, diffExact, ox, rMaxX, w, fy, fy1, 0, w+1, -1)
+		if requireClosed && !clA {
+			t.Fatalf("%s: expected closedOut=true", label)
+		}
+		if mnA > mxA {
+			t.Fatalf("%s: expected non-empty dirty coverage", label)
+		}
+		if nwA != nwB || clA != clB || mnA != mnB || mxA != mxB || !slices.Equal(diffEnd, diffExact) {
+			t.Fatalf("%s: end-to-end fallback mismatch: (%d,%v,%d,%d) vs (%d,%v,%d,%d)",
+				label, nwA, clA, mnA, mxA, nwB, clB, mnB, mxB)
+		}
 	}
-	if mnA > mxA {
-		t.Fatal("expected end-to-end fallback to produce non-empty dirty coverage")
-	}
-	if nwA != nwB || clA != clB || mnA != mnB || mxA != mxB || !slices.Equal(diffEnd, diffExact) {
-		t.Fatalf("end-to-end fallback mismatch: (%d,%v,%d,%d) vs (%d,%v,%d,%d)",
-			nwA, clA, mnA, mxA, nwB, clB, mnB, mxB)
-	}
+	assertEndToEndMatchesExact("coincident_closed", bandClosed, edgesClosed, evs, true, true, true)
 
 	// 3. Derived xAt coordinate overflow inside the last window (with raw edge endpoints still
 	// strictly within [-1e12, 1e12]) passes winAdmit, writes earlier windows, and rolls back
@@ -553,6 +557,7 @@ func TestWinBandTransactionalFallback(t *testing.T) {
 		t.Fatalf("expected 0.85 (%d), ySplit (%d), and y1OOB (%d) in same last window %d (slabs=%d)",
 			kWinStart, kSplit, kEnd, lastWin, len(ysOOB)-1)
 	}
+	var scA scratch
 	if _, _, _, _, _, okAdmit := scA.winAdmit(bandOOB, edgesOOB, evsOOB, ysOOB, true, false, ox, rMaxX, w, fy, fy1, 0); !okAdmit {
 		t.Fatal("expected in-range endpoints OOB-derived test case to pass winAdmit")
 	}
@@ -562,6 +567,7 @@ func TestWinBandTransactionalFallback(t *testing.T) {
 	if handledOOB {
 		t.Fatal("expected out-of-range derived xAt in last window to roll back")
 	}
+	assertEndToEndMatchesExact("bandOOB", bandOOB, edgesOOB, evsOOB, true, false, false)
 }
 
 func TestWinBandLimitsAndScratchReuse(t *testing.T) {
@@ -698,11 +704,12 @@ func TestWinBandLimitsAndScratchReuse(t *testing.T) {
 		wCompRemap:  make([]int32, 0, maxPooledWinBuckets),
 		wComps:      make([]winComp, 0, maxPooledWinBuckets),
 	}
-	putScratch(atCap)
+	trimScratchForPool(atCap)
 	if cap(atCap.wSlabIn) != maxPooledWinSlabs || cap(atCap.wEdgeK0) != maxPooledWinEdges ||
 		cap(atCap.wWinHead) != maxPooledWinWindows || cap(atCap.wComps) != maxPooledWinBuckets {
 		t.Fatal("at-cap windowed scratch buffers unexpectedly dropped")
 	}
+	putScratch(atCap)
 
 	overCap := &scratch{
 		wSlabIn:     make([]int, 0, maxPooledWinSlabs+1),
@@ -724,7 +731,7 @@ func TestWinBandLimitsAndScratchReuse(t *testing.T) {
 		wCompRemap:  make([]int32, 0, maxPooledWinBuckets+1),
 		wComps:      make([]winComp, 0, maxPooledWinBuckets+1),
 	}
-	putScratch(overCap)
+	trimScratchForPool(overCap)
 	if overCap.wSlabIn != nil || overCap.wEdgeK0 != nil || overCap.wEdgeLo != nil ||
 		overCap.wWinHead != nil || overCap.wComps != nil || overCap.wSnapDiff != nil {
 		t.Fatal("over-cap windowed scratch buffers were not nilled")
@@ -733,6 +740,7 @@ func TestWinBandLimitsAndScratchReuse(t *testing.T) {
 	if !reusedOK {
 		t.Fatal("released windowed scratch failed subsequent winBand reuse")
 	}
+	putScratch(overCap)
 }
 
 func FuzzWinBandVsOriginal(f *testing.F) {
@@ -942,6 +950,71 @@ func TestWinBandPeriodicThinLayerAndTwoLayerTranslation(t *testing.T) {
 	sc.fillUnionSingle(sH1, nil, rH1.Min.X, rH1.Min.Y, rH1.Dx(), rH1.Dy(), singleH1.Pix, singleH1.Stride)
 	if !bytes.Equal(covH0.Pix, singleH0.Pix) || !bytes.Equal(covH1.Pix, singleH1.Pix) {
 		t.Fatal("1px boundary H counterexample Coverage mismatch vs fillUnionSingle")
+	}
+
+	// 2d. In-viewport H counterexample (>= 32 edges, >= 8 slabs inside [0, 64]) keeping
+	// auxiliary breakpoints strictly below dy+hEdge so the critical first slab preserves H:
+	// winBand itself must return handled && closedOut with exact w+2 slots and 127 -> 128.
+	buildHWinShape := func(dy float64) (*Shape, []unionHybridEdge, []unionActive) {
+		sh := &Shape{}
+		sh.add(Pt{2, dy}, Pt{62, dy}, Pt{62, dy + hEdge}, Pt{2, dy + hEdge})
+		for k := range 16 {
+			y0 := dy + 0.55 + 0.02*float64(k)
+			y1 := y0 + 0.01
+			x0 := 34.0 + float64(k)*1.5
+			sh.add(Pt{x0, y0}, Pt{x0 + 0.8, y0}, Pt{x0 + 0.8, y1}, Pt{x0, y1})
+		}
+		var ed []unionHybridEdge
+		var bd []unionActive
+		for pi := range sh.Polygons() {
+			poly := sh.Polygon(pi)
+			prev := poly[len(poly)-1]
+			for _, cur := range poly {
+				a, b, dir := prev, cur, int8(1)
+				prev = cur
+				if a.Y == b.Y {
+					continue
+				}
+				if a.Y > b.Y {
+					a, b, dir = b, a, -1
+				}
+				idx := int32(len(ed))
+				ed = append(ed, makeUnionEdge(a.X, a.Y, b.X, b.Y, dir))
+				bd = appendBandActive(bd, ed, idx, dy, dy+1.0)
+			}
+		}
+		return sh, ed, bd
+	}
+	for tcIdx, dy := range []float64{0, 1} {
+		shH, edH, bdH := buildHWinShape(dy)
+		if len(bdH) != 34 {
+			t.Fatalf("dy=%v expected 34 edges inside viewport, got %d", dy, len(bdH))
+		}
+		ysH := collectBandTestYs(bdH, edH, nil, false, dy, dy+1.0)
+		if len(ysH)-1 < 8 {
+			t.Fatalf("dy=%v expected >= 8 slabs, got %d", dy, len(ysH)-1)
+		}
+		nw, closedOut, _, _, _, handled := dualCompareWinBand(
+			t, bdH, edH, nil, false, true, 0, 64, 64, dy, dy+1.0, 0, 65, -1, true,
+		)
+		if !handled || !closedOut || nw != 0 {
+			t.Fatalf("dy=%v H-winBand expected handled=true closedOut=true nw=0, got handled=%v closed=%v nw=%d",
+				dy, handled, closedOut, nw)
+		}
+		rr := image.Rect(0, int(dy), 64, int(dy)+1)
+		covHW := Coverage(shH, rr)
+		wantA := uint8(127)
+		if tcIdx == 1 {
+			wantA = 128
+		}
+		if got10, got30 := covHW.AlphaAt(10, 0).A, covHW.AlphaAt(30, 0).A; got10 != wantA || got30 != wantA {
+			t.Fatalf("dy=%v H-winBand pixel alpha (x=10:%d, x=30:%d), want %d", dy, got10, got30, wantA)
+		}
+		singleHW := image.NewAlpha(rr)
+		sc.fillUnionSingle(shH, nil, rr.Min.X, rr.Min.Y, rr.Dx(), rr.Dy(), singleHW.Pix, singleHW.Stride)
+		if !bytes.Equal(covHW.Pix, singleHW.Pix) {
+			t.Fatalf("dy=%v H-winBand Coverage differs from fillUnionSingle", dy)
+		}
 	}
 }
 

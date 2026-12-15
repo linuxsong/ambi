@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -27,34 +28,127 @@ func (h *bareChartHost) Render(cx *ui.Cx) ui.Element {
 	}))
 }
 
+const (
+	denseGridPts        = 2016
+	denseGridWinW       = 1200
+	denseGridWinH       = 680
+	denseGridScale      = 2
+	denseGridScrollH    = 634
+	denseGridScrollStep = 4
+	denseGridScrollCnt  = 32
+)
+
+var denseMonotoneUTCTicks = []time.Time{
+	time.Date(2025, 6, 17, 0, 0, 0, 0, time.UTC),
+	time.Date(2025, 6, 19, 0, 0, 0, 0, time.UTC),
+	time.Date(2025, 6, 21, 0, 0, 0, 0, time.UTC),
+}
+
+func formatDenseMonotoneUTCTick(t time.Time) string {
+	u := t.In(time.UTC)
+	if u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 {
+		return u.Format("01-02")
+	}
+	return u.Format("15:04")
+}
+
+func buildDenseMonotoneSeries2016() ([]time.Time, [9][3][]float64) {
+	ts := times(time.UnixMilli(1750000000000).UTC(), 5*time.Minute, denseGridPts)
+	var data [9][3][]float64
+	for p := range 9 {
+		for s := range 3 {
+			vals := make([]float64, denseGridPts)
+			for i := range denseGridPts {
+				k := i + 17*p + 79*s
+				if k%173 == 0 {
+					vals[i] = float64(100 + k%29)
+				} else if k%5 == 0 {
+					vals[i] = float64((43*k+7*(k/11))%13) / 4.0
+				}
+			}
+			data[p][s] = vals
+		}
+	}
+	return ts, data
+}
+
+func denseMonotoneInputSHA256() string {
+	ts, data := buildDenseMonotoneSeries2016()
+	h := sha256.New()
+	var buf [32]byte
+	binary.LittleEndian.PutUint32(buf[0:4], denseGridPts)
+	binary.LittleEndian.PutUint32(buf[4:8], denseGridWinW)
+	binary.LittleEndian.PutUint32(buf[8:12], denseGridWinH)
+	binary.LittleEndian.PutUint32(buf[12:16], denseGridScale)
+	binary.LittleEndian.PutUint32(buf[16:20], denseGridScrollH)
+	binary.LittleEndian.PutUint32(buf[20:24], denseGridScrollCnt)
+	binary.LittleEndian.PutUint64(buf[24:32], math.Float64bits(denseGridScrollStep))
+	h.Write(buf[:])
+	for _, t := range ts {
+		var tb [8]byte
+		binary.LittleEndian.PutUint64(tb[:], uint64(t.UnixMilli()))
+		h.Write(tb[:])
+	}
+	for _, tk := range denseMonotoneUTCTicks {
+		var tb [8]byte
+		binary.LittleEndian.PutUint64(tb[:], uint64(tk.UnixMilli()))
+		h.Write(tb[:])
+		lbl := formatDenseMonotoneUTCTick(tk)
+		binary.LittleEndian.PutUint32(tb[0:4], uint32(len(lbl)))
+		h.Write(tb[0:4])
+		h.Write([]byte(lbl))
+	}
+	for p := range 9 {
+		for s := range 3 {
+			for _, v := range data[p][s] {
+				var fb [8]byte
+				binary.LittleEndian.PutUint64(fb[:], math.Float64bits(v))
+				h.Write(fb[:])
+			}
+		}
+	}
+	for step := range denseGridScrollCnt {
+		var sb [8]byte
+		binary.LittleEndian.PutUint32(sb[0:4], uint32(step))
+		binary.LittleEndian.PutUint32(sb[4:8], math.Float32bits(denseGridScrollStep))
+		h.Write(sb[:])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func makeDenseMonotoneGrid2016() ui.Element {
-	const n = 2016
-	ts := times(time.UnixMilli(1750000000000), 5*time.Minute, n)
-	grid := ui.Div().Column().Width(1200).Shrink(0)
+	ts, data := buildDenseMonotoneSeries2016()
+	grid := ui.Div().Column().Width(denseGridWinW).Shrink(0)
 	for row := range 3 {
-		lineRow := ui.Div().Row().Width(1200).Height(270).Shrink(0)
+		lineRow := ui.Div().Row().Width(denseGridWinW).Height(270).Shrink(0)
 		for col := range 3 {
 			p := row*3 + col
 			var series [3]*Series
 			for s := range 3 {
-				vals := make([]float64, n)
-				for i := range n {
-					k := i + 17*p + 79*s
-					if k%173 == 0 {
-						vals[i] = float64(100 + k%29)
-					} else if k%5 == 0 {
-						vals[i] = float64((43*k+7*(k/11))%13) / 4.0
-					}
-				}
-				series[s] = S(fmt.Sprintf("s%d", s), vals)
+				series[s] = S(fmt.Sprintf("s%d", s), data[p][s])
 			}
-			ch := Line(fmt.Sprintf("m%d", p), series[0], series[1], series[2]).
-				XTime(ts).Curve(Monotone).YFromZero().Height(208)
+			// Pin UTC ticks and formatter explicitly so GPU RGBA output is identical across host timezones.
+			ch := XY(fmt.Sprintf("m%d", p)).
+				XTime(ts).XTimeFormat(formatDenseMonotoneUTCTick).Curve(Monotone).YFromZero().Height(208).
+				Layers(
+					Grid().Y(),
+					AxisLeft(),
+					AxisBottom().TickTimes(denseMonotoneUTCTicks...).TimeFormat(formatDenseMonotoneUTCTick).Rule(),
+					Lines(series[0], series[1], series[2]),
+					Highlight(),
+					Tooltip(),
+				)
 			lineRow.Child(ui.Div().Width(400).Height(270).Padding(12).Shrink(0).Child(ch))
 		}
 		grid.Child(lineRow)
 	}
 	return grid
+}
+
+func makeDenseMonotoneRoot2016() ui.Element {
+	return ui.Div().Column().Width(denseGridWinW).Height(denseGridWinH).
+		Child(ui.Div().ID("scroll").Column().Width(denseGridWinW).Height(denseGridScrollH).OverflowYScroll().
+			Child(makeDenseMonotoneGrid2016()))
 }
 
 func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
@@ -142,25 +236,32 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 	t.Run("monotone_2016_33frames", func(t *testing.T) {
 		// 3x3 2,016-point 27 Monotone-series dashboard (208px chart height inside 400x270 cells,
 		// 1200x680 Scale=2 window, 634px scroll viewport, 32 steps x 4px = 33 frames / 107,712,000 RGBA px).
+		//
+		// Note on tile exposure step numbers: both tracks share the 8-step = 64 physical px (1 TileSize)
+		// vertical tile period at 2x Scale (4 logical px/step = 8 physical px/step). Here the bare
+		// scroll container places row-2 charts at logical Y [552, 760) inside the 634px viewport,
+		// shifting the first exposed row-2 tile boundary by ~24 physical px (3 steps) vs the ADR §7.2/§7.9
+		// prototype (steps 1/9 -> steps 4/12/20); step 20 exposes the 99 dense bottom-band tiles
+		// (3 bottom panels x 3 series x 11 horizontal tiles).
 		const (
 			wantFrames       = 33
 			wantTotalRGBAPx  = 33 * 2400 * 1360
 			wantBoundsHits   = uint64(32 * 27)
 			wantKeyHits      = uint64(32 * 27)
 			wantInitRasters  = 1157
-			want33RGBASHA256 = "ff3591b25654c0ab32b6efc6ea90a4a728ff8f4816c3b7676c38987c767f2806"
+			wantInputSHA256  = "0b64ad995370815cab4e8adecf8a60fe9b172c16224d5c938d2efbb171eab69e"
+			want33RGBASHA256 = "945ac6a318476bff71424f6bb86ed376939609a64cd52a458fac0a6fe4952ee0"
 		)
+		if gotIn := denseMonotoneInputSHA256(); gotIn != wantInputSHA256 {
+			t.Fatalf("monotone input SHA-256 = %s, want %s", gotIn, wantInputSHA256)
+		}
 		wantStepDeltas := []int{
 			0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0, 96, 0, 0, 0, 0,
 			0, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		}
 
-		v := &bareChartHost{mk: func() ui.Element {
-			return ui.Div().Column().Width(1200).Height(680).
-				Child(ui.Div().ID("scroll").Column().Width(1200).Height(634).OverflowYScroll().
-					Child(makeDenseMonotoneGrid2016()))
-		}}
-		w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 1200, Height: 680, Scale: 2})
+		v := &bareChartHost{mk: makeDenseMonotoneRoot2016}
+		w := ui.NewHeadless(v, ui.HeadlessOptions{Width: denseGridWinW, Height: denseGridWinH, Scale: denseGridScale})
 		t.Cleanup(w.Close)
 
 		checkGPU, gpuSkipErr := probeChartGPU(t, w)
@@ -198,10 +299,10 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 		captureFrame(0)
 
 		stBefore := uibridge.WindowDerivedCacheStats(w)
-		stepDeltas := make([]int, 32)
+		stepDeltas := make([]int, denseGridScrollCnt)
 		prevRasters := initRasters
-		for step := range 32 {
-			if err := w.Scroll("root/scroll", 4); err != nil {
+		for step := range denseGridScrollCnt {
+			if err := w.Scroll("root/scroll", denseGridScrollStep); err != nil {
 				t.Fatalf("step %d scroll failed: %v", step+1, err)
 			}
 			cur := w.PathRasterizations()

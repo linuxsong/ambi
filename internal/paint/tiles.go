@@ -227,9 +227,12 @@ const (
 	parClipVertWorkspaceBytes = 384      // nested applyClipPolys scratch bytes per clip polygon vertex
 )
 
-// testTilesWorkerHook is used by white-box tests to inject deterministic tile
-// worker failures; nil in production.
-var testTilesWorkerHook func(tileIdx int32)
+// testTilesWorkerHook and testTilesScratchHook are used by white-box tests to
+// inject deterministic failures and observe active per-worker workspaces; nil in production.
+var (
+	testTilesWorkerHook  func(tileIdx int32)
+	testTilesScratchHook func(tileIdx int32, sc *scratch, isClip bool)
+)
 
 // Draw calls fn with the index, top-left pixel and coverage of each tile
 // with coverage that meets r, rasterizing the touched tiles drawn for the
@@ -258,7 +261,7 @@ func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.
 						sc = scratches.Get().(*scratch)
 						defer putScratch(sc)
 					}
-					m := t.rasterizeTileMask(sc, i, k, c)
+					m := t.rasterizeTileMask(sc, i, k, c, 0)
 					if t.commitTileMask(i, m) {
 						rasterized++
 					}
@@ -492,6 +495,8 @@ func (t *Tiles) runTileBatch(jobs []tileJob) (failIdx int, failVal any, failed b
 	if workers < 1 {
 		workers = 1
 	}
+	clipBytes := t.clipWorkspaceBytes()
+	mainBudget := max(parWorkerBaseBytes, maxParWorkspaceBytes/workers-clipBytes)
 	var next atomic.Int32
 	var failMu sync.Mutex
 	failIdx = len(jobs)
@@ -517,14 +522,24 @@ func (t *Tiles) runTileBatch(jobs []tileJob) (failIdx int, failVal any, failed b
 		for {
 			idx := int(next.Add(1) - 1)
 			if idx >= len(jobs) {
+				if testTilesScratchHook != nil && sc != nil {
+					testTilesScratchHook(-2, sc, false)
+				}
 				return
 			}
 			curIdx = idx
 			if sc == nil {
 				sc = scratches.Get().(*scratch)
+				trimScratchForParallel(sc, mainBudget, false)
+				if testTilesScratchHook != nil {
+					testTilesScratchHook(jobs[idx].i, sc, false)
+				}
 			}
-			jobs[idx].mask = t.rasterizeTileMask(sc, jobs[idx].i, jobs[idx].k, jobs[idx].c)
+			jobs[idx].mask = t.rasterizeTileMask(sc, jobs[idx].i, jobs[idx].k, jobs[idx].c, clipBytes)
 			jobs[idx].ok = true
+			if testTilesScratchHook != nil {
+				testTilesScratchHook(jobs[idx].i, sc, false)
+			}
 		}
 	}
 	if workers == 1 {
@@ -546,7 +561,7 @@ func (t *Tiles) runTileBatch(jobs []tileJob) (failIdx int, failVal any, failed b
 
 // rasterizeTileMask computes an independent coverage mask for tile i at (c, k),
 // returning nil for blank tiles. It reads only immutable state on t and scratch sc.
-func (t *Tiles) rasterizeTileMask(sc *scratch, i int32, k int, c int32) *image.Alpha {
+func (t *Tiles) rasterizeTileMask(sc *scratch, i int32, k int, c int32, clipBudget int) *image.Alpha {
 	if testTilesWorkerHook != nil {
 		testTilesWorkerHook(i)
 	}
@@ -565,7 +580,7 @@ func (t *Tiles) rasterizeTileMask(sc *scratch, i int32, k int, c int32) *image.A
 		mask = sc.coverage(t.shape, t.boxes, t.region.Min.X+x0, t.region.Min.Y+y0, w, h)
 	}
 	if len(t.clips) > 0 {
-		applyClipPolys(mask, t.clips, t.region.Min.X+x0, t.region.Min.Y+y0, w, h)
+		applyClipPolysWithBudget(mask, t.clips, t.region.Min.X+x0, t.region.Min.Y+y0, w, h, clipBudget)
 	}
 	if blank(mask.Pix) {
 		return nil

@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/scene"
 )
@@ -256,6 +257,76 @@ const (
 	maxPooledWinBuckets    = 1024
 )
 
+func sliceCapBytes[T any](s []T) int {
+	var zero T
+	return cap(s) * int(unsafe.Sizeof(zero))
+}
+
+func scratchCapBytes(sc *scratch) int {
+	if sc == nil {
+		return 0
+	}
+	return sliceCapBytes(sc.buf) + sliceCapBytes(sc.tmp) + cap(sc.mask.Pix) +
+		sliceCapBytes(sc.rowDiff) + sliceCapBytes(sc.eoEdges) + sliceCapBytes(sc.eoBuckets) +
+		sliceCapBytes(sc.eoNext) + sliceCapBytes(sc.eoActive) + sliceCapBytes(sc.eoYs) +
+		sliceCapBytes(sc.uGrid.edges) + sliceCapBytes(sc.uGrid.gridHeads) +
+		sliceCapBytes(sc.uGrid.colHeads) + sliceCapBytes(sc.uGrid.tileBase) +
+		sliceCapBytes(sc.uGrid.gridNext) + sliceCapBytes(sc.uGrid.gridEdge) +
+		sliceCapBytes(sc.uGrid.colEvs) + sliceCapBytes(sc.uGrid.colNext) +
+		sliceCapBytes(sc.uBuckets) + sliceCapBytes(sc.uLeftBuckets) +
+		sliceCapBytes(sc.uEdges) + sliceCapBytes(sc.uNext) +
+		sliceCapBytes(sc.uLeftEvents) + sliceCapBytes(sc.uLeftNext) +
+		sliceCapBytes(sc.uActive) + sliceCapBytes(sc.uRowEvents) + sliceCapBytes(sc.uYs) +
+		sliceCapBytes(sc.uSlab) + sliceCapBytes(sc.uMinBot) + sliceCapBytes(sc.uCrossings) +
+		sliceCapBytes(sc.uRowDiff) + sliceCapBytes(sc.uLocalEdges) + sliceCapBytes(sc.uLocalNext) +
+		sliceCapBytes(sc.uLocalEvs) + sliceCapBytes(sc.uLocalEvNext) +
+		sliceCapBytes(sc.wSlabIn) + sliceCapBytes(sc.wLeftDelta) + sliceCapBytes(sc.wEdgeDelta) +
+		sliceCapBytes(sc.wSnapDiff) + sliceCapBytes(sc.wEdgeK0) + sliceCapBytes(sc.wEdgeK1) +
+		sliceCapBytes(sc.wEdgeNext) + sliceCapBytes(sc.wWinHead) + sliceCapBytes(sc.wWinActive) +
+		sliceCapBytes(sc.wCandEdges) + sliceCapBytes(sc.wCompEdges) + sliceCapBytes(sc.wEdgeB0) +
+		sliceCapBytes(sc.wEdgeLo) + sliceCapBytes(sc.wEdgeHi) + sliceCapBytes(sc.wMaxRight) +
+		sliceCapBytes(sc.wBucketComp) + sliceCapBytes(sc.wCompRemap) + sliceCapBytes(sc.wComps)
+}
+
+// trimScratchForParallel releases pooled slices unused by parallel tile workers
+// (or nested clip workers) and bounds retained workspace capacity within budget.
+func trimScratchForParallel(sc *scratch, perWorkerBudget int, isClip bool) {
+	if sc == nil {
+		return
+	}
+	sc.buf, sc.tmp, sc.rowDiff = nil, nil, nil
+	sc.eoEdges, sc.eoBuckets, sc.eoNext, sc.eoActive, sc.eoYs = nil, nil, nil, nil, nil
+	sc.uGrid = unionGrid{}
+	if cap(sc.mask.Pix) > TileSize*TileSize {
+		sc.mask = image.Alpha{}
+	}
+	if cap(sc.uRowDiff) > TileSize+2 {
+		sc.uRowDiff = nil
+	}
+	if isClip {
+		sc.uLocalEdges, sc.uLocalNext = nil, nil
+		sc.uLocalEvs, sc.uLocalEvNext = nil, nil
+	} else {
+		sc.uBuckets, sc.uLeftBuckets = nil, nil
+		sc.uEdges, sc.uNext = nil, nil
+		sc.uLeftEvents, sc.uLeftNext = nil, nil
+	}
+	if perWorkerBudget > 0 && scratchCapBytes(sc) > perWorkerBudget/2 {
+		sc.uSlab, sc.uMinBot, sc.uCrossings = nil, nil, nil
+		sc.uYs, sc.uRowEvents = nil, nil
+		sc.wSlabIn, sc.wLeftDelta, sc.wEdgeDelta = nil, nil, nil
+		sc.wSnapDiff, sc.wEdgeK0, sc.wEdgeK1, sc.wEdgeNext = nil, nil, nil, nil
+		sc.wWinHead, sc.wWinActive, sc.wCandEdges, sc.wCompEdges = nil, nil, nil, nil
+		sc.wEdgeB0, sc.wEdgeLo, sc.wEdgeHi = nil, nil, nil
+		sc.wMaxRight, sc.wBucketComp, sc.wCompRemap, sc.wComps = nil, nil, nil, nil
+	}
+	if perWorkerBudget > 0 && scratchCapBytes(sc) > perWorkerBudget/2 {
+		sc.uActive = nil
+		sc.uLocalEdges, sc.uLocalNext, sc.uLocalEvs, sc.uLocalEvNext = nil, nil, nil, nil
+		sc.uBuckets, sc.uLeftBuckets, sc.uEdges, sc.uNext, sc.uLeftEvents, sc.uLeftNext = nil, nil, nil, nil, nil, nil
+	}
+}
+
 func capScratchSlice[T any](s []T, maxCap int) []T {
 	if cap(s) > maxCap {
 		return nil
@@ -263,7 +334,7 @@ func capScratchSlice[T any](s []T, maxCap int) []T {
 	return s
 }
 
-func putScratch(sc *scratch) {
+func trimScratchForPool(sc *scratch) {
 	if sc == nil {
 		return
 	}
@@ -324,7 +395,13 @@ func putScratch(sc *scratch) {
 	sc.wBucketComp = capScratchSlice(sc.wBucketComp, maxPooledWinBuckets)
 	sc.wCompRemap = capScratchSlice(sc.wCompRemap, maxPooledWinBuckets)
 	sc.wComps = capScratchSlice(sc.wComps, maxPooledWinBuckets)
+}
 
+func putScratch(sc *scratch) {
+	if sc == nil {
+		return
+	}
+	trimScratchForPool(sc)
 	scratches.Put(sc)
 }
 
@@ -366,8 +443,20 @@ func RasterizeClipped(s *Shape, r image.Rectangle, p Paint, clipPolys [][]Pt) *i
 
 // applyClipPolys multiplies mask coverage in place by each polygon's anti-aliased coverage.
 func applyClipPolys(mask *image.Alpha, clipPolys [][]Pt, iox, ioy, w, h int) {
+	applyClipPolysWithBudget(mask, clipPolys, iox, ioy, w, h, 0)
+}
+
+func applyClipPolysWithBudget(mask *image.Alpha, clipPolys [][]Pt, iox, ioy, w, h, parBudget int) {
 	sc2 := scratches.Get().(*scratch)
-	defer putScratch(sc2)
+	defer func() {
+		if parBudget > 0 && testTilesScratchHook != nil {
+			testTilesScratchHook(-1, sc2, true)
+		}
+		putScratch(sc2)
+	}()
+	if parBudget > 0 {
+		trimScratchForParallel(sc2, parBudget, true)
+	}
 	var cs Shape
 	for _, poly := range clipPolys {
 		if len(poly) < 3 {

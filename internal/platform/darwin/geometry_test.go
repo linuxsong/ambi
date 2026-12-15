@@ -85,6 +85,35 @@ func TestWindowMaxSizeDarwinHelpers(t *testing.T) {
 			t.Fatalf("clamped zoom = %+v, want origin (750,40) size (500,400)", part)
 		}
 	})
+
+	t.Run("macCenterFrameOverParent centers over parent and clamps to work area", func(t *testing.T) {
+		work := nsRect{Origin: nsPoint{X: 0, Y: 40}, Size: nsSize{W: 1440, H: 860}}
+		parent := nsRect{Origin: nsPoint{X: 300, Y: 200}, Size: nsSize{W: 800, H: 500}}
+		centered := macCenterFrameOverParent(parent, nsSize{W: 300, H: 200}, work)
+		if centered.Origin.X != 550 || centered.Origin.Y != 350 || centered.Size != (nsSize{W: 300, H: 200}) {
+			t.Fatalf("centered = %+v, want origin (550,350) size (300,200)", centered)
+		}
+
+		// Parent partially off bottom-left edge of work area: child clamps inside work area.
+		edgeParent := nsRect{Origin: nsPoint{X: -120, Y: -60}, Size: nsSize{W: 200, H: 200}}
+		clampedBL := macCenterFrameOverParent(edgeParent, nsSize{W: 320, H: 220}, work)
+		if clampedBL.Origin.X != 0 || clampedBL.Origin.Y != 40 {
+			t.Fatalf("bottom-left clamp = %+v, want origin (0,40)", clampedBL)
+		}
+
+		// Parent near top-right edge of work area: child clamps against maxX/maxY.
+		trParent := nsRect{Origin: nsPoint{X: 1300, Y: 780}, Size: nsSize{W: 400, H: 300}}
+		clampedTR := macCenterFrameOverParent(trParent, nsSize{W: 300, H: 200}, work)
+		if clampedTR.Origin.X != 1140 || clampedTR.Origin.Y != 700 {
+			t.Fatalf("top-right clamp = %+v, want origin (1140,700)", clampedTR)
+		}
+
+		// Child larger than work area anchors to work area origin without negative wrap.
+		oversized := macCenterFrameOverParent(trParent, nsSize{W: 1800, H: 1000}, work)
+		if oversized.Origin.X != 0 || oversized.Origin.Y != 40 || oversized.Size != (nsSize{W: 1800, H: 1000}) {
+			t.Fatalf("oversized clamp = %+v, want origin (0,40) size (1800,1000)", oversized)
+		}
+	})
 }
 
 func TestWindowStateDarwinHelpers(t *testing.T) {

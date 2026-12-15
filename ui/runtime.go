@@ -1779,6 +1779,12 @@ func (w *Window) Activate() {
 			return
 		}
 	}
+	if rt.modality == WindowModalityWindow && rt.hasHiddenModalAncestor() {
+		if rt.hidden {
+			rt.hiddenByParent = true
+		}
+		return
+	}
 	wasHidden := rt.hidden
 	rt.hiddenByParent = false
 	var restoredChildren bool

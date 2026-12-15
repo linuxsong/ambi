@@ -50,9 +50,9 @@ type app struct {
 	// pasteboardReads counts the content reads in progress; posted
 	// functions and frames wait while it is nonzero (readPasteboard).
 	pasteboardReads int
-	// filePanel is the panel currently shown by OpenFiles or SaveFile, if
-	// any; one is shown at a time.
-	filePanel objc.ID
+	// filePanels tracks the currently open NSOpenPanel / NSSavePanel keyed
+	// by owning NSWindow ID (0 for application-wide unowned panels).
+	filePanels map[objc.ID]*filePanelSlot
 
 	// appearanceChanged is the WatchAppearance function.
 	appearanceChanged   func()
@@ -365,6 +365,7 @@ func (a *app) FlushPendingDestroys() {
 
 func (a *app) shutdown() {
 	a.shuttingDown = true
+	a.cancelAllFilePanels()
 	for _, t := range slices.Clone(a.trays) {
 		if t != nil {
 			t.Close()
@@ -382,6 +383,11 @@ func (a *app) shutdown() {
 		}
 		if !progressed {
 			break
+		}
+	}
+	for _, w := range slices.Clone(a.windows) {
+		if w != nil {
+			w.releaseSheetHold()
 		}
 	}
 	a.FlushPendingDestroys()
@@ -582,53 +588,220 @@ func (a *app) MotionMode(forceReduction bool) platform.MotionMode {
 	return platform.MotionFull
 }
 
-// OpenFiles shows a non-blocking NSOpenPanel; done runs on the UI thread.
-func (a *app) OpenFiles(ctx context.Context, opts platform.OpenOptions, done func(paths []string, err error)) {
-	assertMain("OpenFiles")
-	if (ctx != nil && ctx.Err() != nil) || a.shuttingDown {
-		if done != nil {
-			a.Post(func() { done(nil, platform.ErrCanceled) })
+type filePanelSlot struct {
+	panel  objc.ID
+	cancel func(deferCallback bool)
+}
+
+func (a *app) activeFilePanel(parentID objc.ID) objc.ID {
+	if a == nil || a.filePanels == nil {
+		return 0
+	}
+	if slot := a.filePanels[parentID]; slot != nil {
+		return slot.panel
+	}
+	return 0
+}
+
+func (a *app) resolveFilePanelParent(parent platform.Window) (objc.ID, error) {
+	if parent == nil {
+		return 0, nil
+	}
+	pw, ok := parent.(*window)
+	if !ok || pw == nil || pw.app != a || pw.closed || pw.destroyed || pw.nsWindow == 0 || pw.panel != nil {
+		return 0, errors.New("darwin: invalid or closed parent window")
+	}
+	return pw.nsWindow, nil
+}
+
+func (a *app) cancelFilePanelForWindow(w *window) {
+	if a == nil || w == nil || w.nsWindow == 0 || len(a.filePanels) == 0 {
+		return
+	}
+	if slot := a.filePanels[w.nsWindow]; slot != nil && slot.cancel != nil {
+		slot.cancel(true)
+	}
+}
+
+func (a *app) cancelAllFilePanels() {
+	if a == nil || len(a.filePanels) == 0 {
+		return
+	}
+	for _, slot := range maps.Clone(a.filePanels) {
+		if slot != nil && slot.cancel != nil {
+			slot.cancel(false)
+		}
+	}
+}
+
+func (a *app) beginNativeFilePanel(
+	ctx context.Context,
+	parent platform.Window,
+	appearance platform.WindowAppearance,
+	createPanel func() objc.ID,
+	unavailableErr error,
+	onOK func(panel objc.ID, response int64),
+	onCancel func(),
+	onErr func(error),
+) {
+	if a.shuttingDown || !a.running {
+		if onCancel != nil {
+			onCancel()
 		}
 		return
 	}
-	if a.filePanel != 0 {
-		if done != nil {
-			a.Post(func() { done(nil, errFilePanelShown) })
+	if ctx != nil && ctx.Err() != nil {
+		if onCancel != nil {
+			a.Post(onCancel)
+		}
+		return
+	}
+	parentID, err := a.resolveFilePanelParent(parent)
+	if err != nil {
+		if onErr != nil {
+			a.Post(func() { onErr(err) })
+		}
+		return
+	}
+	if a.activeFilePanel(parentID) != 0 {
+		if onErr != nil {
+			a.Post(func() { onErr(errFilePanelShown) })
 		}
 		return
 	}
 	withPool(func() {
-		panel := send(class("NSOpenPanel"), "openPanel")
+		panel := createPanel()
 		if panel == 0 {
-			if done != nil {
-				a.Post(func() { done(nil, errors.New("darwin: NSOpenPanel unavailable")) })
+			if onErr != nil {
+				a.Post(func() { onErr(unavailableErr) })
 			}
 			return
 		}
 		send(panel, "retain")
-		a.filePanel = panel
-		send(panel, "setCanChooseFiles:", !opts.Directories)
-		send(panel, "setCanChooseDirectories:", opts.Directories)
-		send(panel, "setAllowsMultipleSelection:", opts.Multiple)
-		send(panel, "setResolvesAliases:", true)
-		if opts.Title != "" {
-			send(panel, "setTitle:", nsString(opts.Title))
-			send(panel, "setMessage:", nsString(opts.Title))
+		if a.filePanels == nil {
+			a.filePanels = make(map[objc.ID]*filePanelSlot)
 		}
-		if len(opts.AllowedSuffixes) > 0 && !opts.Directories {
-			setAllowedSuffixes(panel, opts.AllowedSuffixes)
+		slot := &filePanelSlot{panel: panel}
+		a.filePanels[parentID] = slot
+
+		var state atomic.Int32 // 0=open, 1=done, 2=canceled
+		var cancelOnce sync.Once
+		deliverCancel := func() {
+			cancelOnce.Do(func() {
+				if onCancel != nil {
+					onCancel()
+				}
+			})
 		}
-		stopWatch, canceled := a.watchFilePanelCancel(ctx, panel, func() {
-			if done != nil {
-				done(nil, platform.ErrCanceled)
+		var stopAfter func() bool
+		cancelNow := func(deferCallback bool) {
+			if state.CompareAndSwap(0, 2) {
+				if stopAfter != nil {
+					stopAfter()
+				}
+				if a.filePanels != nil && a.filePanels[parentID] == slot {
+					delete(a.filePanels, parentID)
+					send(panel, "cancel:", objc.ID(0))
+					if parentID != 0 && send(panel, "sheetParent") == parentID {
+						send(parentID, "endSheet:", panel)
+					}
+				}
+				// Defer business callbacks when closing a window so OnClosed runs before any reentrant handler.
+				if deferCallback && a.running && !a.shuttingDown {
+					a.Post(deliverCancel)
+				} else {
+					deliverCancel()
+				}
 			}
-		})
+		}
+		slot.cancel = cancelNow
+		if ctx != nil && ctx.Done() != nil {
+			stopAfter = context.AfterFunc(ctx, func() {
+				a.Post(func() { cancelNow(false) })
+			})
+		}
+
 		// The panel copies the block; the Go closure lives in purego's block
 		// table until AppKit releases it.
 		block := objc.NewBlock(func(_ objc.Block, response int64) {
 			a.enterCallback()
 			defer a.leaveCallback()
-			stopWatch()
+			if stopAfter != nil {
+				stopAfter()
+			}
+			if a.filePanels != nil && a.filePanels[parentID] == slot {
+				delete(a.filePanels, parentID)
+			}
+			// AppKit may still use the panel after the handler returns;
+			// drop our reference when the current pool drains.
+			send(panel, "autorelease")
+			if parentID != 0 && a.running && !a.shuttingDown {
+				a.Post(func() {
+					for _, w := range a.windows {
+						if w != nil && w.nsWindow == parentID && !w.closed && !w.destroyed && !w.hidden && !w.isFullScreenTransition() {
+							w.reconcileChildAttachments()
+							break
+						}
+					}
+				})
+			}
+			if runCancel, runOK := resolveFilePanelCompletionState(ctx, &state); runCancel {
+				deliverCancel()
+				return
+			} else if !runOK {
+				return
+			}
+			if onOK != nil {
+				onOK(panel, response)
+			}
+		})
+		setWindowAppearance(panel, appearance)
+		if parentID != 0 {
+			send(panel, "beginSheetModalForWindow:completionHandler:", parentID, block)
+		} else {
+			send(panel, "beginWithCompletionHandler:", block)
+		}
+		block.Release()
+	})
+}
+
+func resolveFilePanelCompletionState(ctx context.Context, state *atomic.Int32) (runCancel, runOK bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return state.CompareAndSwap(0, 2), false
+	}
+	if state.CompareAndSwap(0, 1) {
+		return false, true
+	}
+	return false, false
+}
+
+// OpenFiles shows a non-blocking NSOpenPanel; done runs on the UI thread.
+func (a *app) OpenFiles(ctx context.Context, opts platform.OpenOptions, done func(paths []string, err error)) {
+	assertMain("OpenFiles")
+	a.beginNativeFilePanel(
+		ctx,
+		opts.Parent,
+		opts.Appearance,
+		func() objc.ID {
+			panel := send(class("NSOpenPanel"), "openPanel")
+			if panel == 0 {
+				return 0
+			}
+			send(panel, "setCanChooseFiles:", !opts.Directories)
+			send(panel, "setCanChooseDirectories:", opts.Directories)
+			send(panel, "setAllowsMultipleSelection:", opts.Multiple)
+			send(panel, "setResolvesAliases:", true)
+			if opts.Title != "" {
+				send(panel, "setTitle:", nsString(opts.Title))
+				send(panel, "setMessage:", nsString(opts.Title))
+			}
+			if len(opts.AllowedSuffixes) > 0 && !opts.Directories {
+				setAllowedSuffixes(panel, opts.AllowedSuffixes)
+			}
+			return panel
+		},
+		errors.New("darwin: NSOpenPanel unavailable"),
+		func(panel objc.ID, response int64) {
 			var paths []string
 			if response == 1 { // NSModalResponseOK
 				urls := send(panel, "URLs")
@@ -639,58 +812,21 @@ func (a *app) OpenFiles(ctx context.Context, opts platform.OpenOptions, done fun
 					}
 				}
 			}
-			if a.filePanel == panel {
-				a.filePanel = 0
-			}
-			// AppKit may still use the panel after the handler returns;
-			// drop our reference when the current pool drains.
-			send(panel, "autorelease")
-			if canceled() {
-				return
-			}
 			if done != nil {
 				done(paths, nil)
 			}
-		})
-		setWindowAppearance(panel, opts.Appearance)
-		send(panel, "beginWithCompletionHandler:", block)
-		block.Release()
-	})
-}
-
-func (a *app) watchFilePanelCancel(ctx context.Context, panel objc.ID, onCancel func()) (stop func(), canceled func() bool) {
-	var state atomic.Int32 // 0=open, 1=done, 2=canceled
-	panelDone := make(chan struct{})
-	var closeOnce sync.Once
-	stop = func() {
-		state.CompareAndSwap(0, 1)
-		closeOnce.Do(func() { close(panelDone) })
-	}
-	canceled = func() bool {
-		if state.CompareAndSwap(0, 1) {
-			closeOnce.Do(func() { close(panelDone) })
-			return false
-		}
-		return state.Load() == 2
-	}
-	if ctx != nil && ctx.Done() != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
-				if state.CompareAndSwap(0, 2) {
-					a.Post(func() {
-						if a.filePanel == panel {
-							a.filePanel = 0
-							send(panel, "cancel:", objc.ID(0))
-						}
-						onCancel()
-					})
-				}
-			case <-panelDone:
+		},
+		func() {
+			if done != nil {
+				done(nil, platform.ErrCanceled)
 			}
-		}()
-	}
-	return stop, canceled
+		},
+		func(err error) {
+			if done != nil {
+				done(nil, err)
+			}
+		},
+	)
 }
 
 var errFilePanelShown = errors.New("darwin: a file panel is already shown")
@@ -700,71 +836,53 @@ var errFilePanelShown = errors.New("darwin: a file panel is already shown")
 // a name without one.
 func (a *app) SaveFile(ctx context.Context, opts platform.SaveOptions, done func(path string, err error)) {
 	assertMain("SaveFile")
-	if (ctx != nil && ctx.Err() != nil) || a.shuttingDown {
-		if done != nil {
-			a.Post(func() { done("", platform.ErrCanceled) })
-		}
-		return
-	}
-	if a.filePanel != 0 {
-		if done != nil {
-			a.Post(func() { done("", errFilePanelShown) })
-		}
-		return
-	}
-	withPool(func() {
-		panel := send(class("NSSavePanel"), "savePanel")
-		if panel == 0 {
-			if done != nil {
-				a.Post(func() { done("", errors.New("darwin: NSSavePanel unavailable")) })
+	a.beginNativeFilePanel(
+		ctx,
+		opts.Parent,
+		opts.Appearance,
+		func() objc.ID {
+			panel := send(class("NSSavePanel"), "savePanel")
+			if panel == 0 {
+				return 0
 			}
-			return
-		}
-		send(panel, "retain")
-		a.filePanel = panel
-		send(panel, "setCanCreateDirectories:", true)
-		if opts.Title != "" {
-			send(panel, "setTitle:", nsString(opts.Title))
-			send(panel, "setMessage:", nsString(opts.Title))
-		}
-		if opts.Directory != "" {
-			send(panel, "setDirectoryURL:", send(class("NSURL"), "fileURLWithPath:isDirectory:", nsString(opts.Directory), true))
-		}
-		if len(opts.AllowedSuffixes) > 0 {
-			setAllowedSuffixes(panel, opts.AllowedSuffixes)
-		}
-		// After the allowed types, which may change the name's extension.
-		if opts.Name != "" {
-			send(panel, "setNameFieldStringValue:", nsString(opts.Name))
-		}
-		stopWatch, canceled := a.watchFilePanelCancel(ctx, panel, func() {
-			if done != nil {
-				done("", platform.ErrCanceled)
+			send(panel, "setCanCreateDirectories:", true)
+			if opts.Title != "" {
+				send(panel, "setTitle:", nsString(opts.Title))
+				send(panel, "setMessage:", nsString(opts.Title))
 			}
-		})
-		block := objc.NewBlock(func(_ objc.Block, response int64) {
-			a.enterCallback()
-			defer a.leaveCallback()
-			stopWatch()
+			if opts.Directory != "" {
+				send(panel, "setDirectoryURL:", send(class("NSURL"), "fileURLWithPath:isDirectory:", nsString(opts.Directory), true))
+			}
+			if len(opts.AllowedSuffixes) > 0 {
+				setAllowedSuffixes(panel, opts.AllowedSuffixes)
+			}
+			// After the allowed types, which may change the name's extension.
+			if opts.Name != "" {
+				send(panel, "setNameFieldStringValue:", nsString(opts.Name))
+			}
+			return panel
+		},
+		errors.New("darwin: NSSavePanel unavailable"),
+		func(panel objc.ID, response int64) {
 			path := ""
 			if response == 1 { // NSModalResponseOK
 				path = goString(send(send(panel, "URL"), "path"))
 			}
-			if a.filePanel == panel {
-				a.filePanel = 0
-			}
-			send(panel, "autorelease") // as in OpenFiles
-			if canceled() {
-				return
-			}
 			if done != nil {
 				done(path, nil)
 			}
-		})
-		setWindowAppearance(panel, opts.Appearance)
-		send(panel, "beginWithCompletionHandler:", block)
-		block.Release()
-	})
+		},
+		func() {
+			if done != nil {
+				done("", platform.ErrCanceled)
+			}
+		},
+		func(err error) {
+			if done != nil {
+				done("", err)
+			}
+		},
+	)
 }
 
 func setAllowedSuffixes(panel objc.ID, suffixes []string) {

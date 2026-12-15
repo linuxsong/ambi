@@ -1267,7 +1267,7 @@ func (p *Painter) draw(o *paint.Operation) {
 		}
 		if c != nil && !c.Disabled() {
 			o.DerivedCache = c
-			if p.sc.ActiveMaskDepth() > 0 || len(o.ClipPolys) > 0 {
+			if len(o.ClipPolys) > 0 {
 				o.ForceUncached = true
 			}
 		}

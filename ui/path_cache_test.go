@@ -784,22 +784,30 @@ func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 				}
 			})
 
-			// 4d. Scroll partially out, completely offscreen, back onscreen, and continue integer hits under rounded clip.
+			// 4d. Scroll partially out (shortening gradient clip), completely offscreen, back onscreen, and continue integer hits.
 			resetScrollInt(0)
 			clearViewModes(vEn)
 			clearViewModes(vDis)
 			vEn.rounded, vDis.rounded = true, true
 			hEn.Run(func(a *App) { a.SetTheme(LightTheme()) })
 			hDis.Run(func(a *App) { a.SetTheme(LightTheme()) })
+			var fullGradH float32
+			hEn.do(func() {
+				if len(hEn.w.presented.scene.Images) != 1 {
+					t.Fatalf("expected 1 gradient image before partial clip, got %d", len(hEn.w.presented.scene.Images))
+				}
+				fullGradH = hEn.w.presented.scene.Images[0].Bounds.H
+			})
 			for _, step := range []struct {
 				name     string
 				dy       float32
 				nonEmpty bool
 			}{
-				{"rounded_partial_clip", 90, true},
-				{"rounded_offscreen_culled", 350, false},
+				{"rounded_partial_clip", 170, true},
+				{"rounded_offscreen_culled", 270, false},
 				{"rounded_scroll_back_in", -420, true},
 			} {
+				partBefore := uibridge.WindowDerivedCacheStats(hEn)
 				if err := hEn.Scroll("scroll", step.dy); err != nil {
 					t.Fatal(err)
 				}
@@ -810,6 +818,46 @@ func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 				if checkGPU {
 					assertScreenshotsEqual(t, step.name, hEn, hDis)
 				}
+				if step.name == "rounded_partial_clip" {
+					var partGradH float32
+					hEn.do(func() {
+						if len(hEn.w.presented.scene.Images) != 1 {
+							t.Fatalf("rounded_partial_clip expected 1 shortened gradient image, got %d", len(hEn.w.presented.scene.Images))
+						}
+						partGradH = hEn.w.presented.scene.Images[0].Bounds.H
+					})
+					if !(partGradH > 0 && partGradH < fullGradH) {
+						t.Fatalf("rounded_partial_clip expected shortened gradient height < %v, got %v", fullGradH, partGradH)
+					}
+					partAfter := uibridge.WindowDerivedCacheStats(hEn)
+					if partAfter.BoundsHits <= partBefore.BoundsHits ||
+						partAfter.BoundsMisses != partBefore.BoundsMisses ||
+						partAfter.BoundsFallbacks != partBefore.BoundsFallbacks ||
+						partAfter.KeyMisses <= partBefore.KeyMisses ||
+						partAfter.KeyFallbacks != partBefore.KeyFallbacks {
+						t.Fatalf("rounded_partial_clip expected Bounds hits + gradient Key miss with 0 fallbacks: before=%+v after=%+v",
+							partBefore, partAfter)
+					}
+				}
+			}
+
+			// Cold double-eval mount directly inside an active rounded mask.
+			cEn := &sealedHarnessView{line: line, area: area, gradArea: gradArea, unmounted: true, rounded: true}
+			cDis := &sealedHarnessView{line: line, area: area, gradArea: gradArea, unmounted: true, rounded: true}
+			chEn := NewHeadless(cEn, opts)
+			defer chEn.Close()
+			chDis := NewHeadless(cDis, opts)
+			defer chDis.Close()
+			uibridge.SetWindowDerivedCacheEnabled(chDis, false)
+			cEn.unmounted, cDis.unmounted = false, false
+			chEn.Run(func(a *App) { a.SetTheme(LightTheme()) })
+			chDis.Run(func(a *App) { a.SetTheme(LightTheme()) })
+			assertScenesEqual(t, "rounded_cold_mount", chEn, chDis, true)
+			if checkGPU {
+				assertScreenshotsEqual(t, "rounded_cold_mount", chEn, chDis)
+			}
+			if st := uibridge.WindowDerivedCacheStats(chEn); st.BoundsMisses == 0 || st.KeyMisses == 0 || st.BoundsFallbacks != 0 || st.KeyFallbacks != 0 {
+				t.Fatalf("rounded cold mount expected cold misses with 0 fallbacks: %+v", st)
 			}
 			resetScrollInt(0)
 			// Re-verify steady hits after returning from offscreen under rounded mask.

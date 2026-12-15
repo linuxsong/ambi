@@ -93,37 +93,85 @@ func assertChartScreenshotsEqual(t *testing.T, label string, wEn, wDis *ui.Headl
 	}
 }
 
-func TestChartPathCacheFiveCountersHardAssertions(t *testing.T) {
-	newDash := func() (*ui.Headless, *host) {
-		v := &host{mk: func() ui.Element {
-			return ui.Div().ID("scroll").Column().Width(740).Height(420).OverflowYScroll().
-				Child(ui.Div().Height(24).Shrink(0)).
-				Child(makeDashGridSized(3, 3, 1000, 0, true, 120)).
-				Child(ui.Div().Height(120).Shrink(0))
+func newCleanChartPair(t *testing.T, w, h float32, scale float32, mk func(mounted bool) ui.Element) (wEn, wDis *ui.Headless, vEn, vDis *host, mount func()) {
+	t.Helper()
+	var mounted bool
+	mkView := func() *host {
+		return &host{mk: func() ui.Element {
+			if !mounted {
+				return ui.Div().Size(10)
+			}
+			return mk(true)
 		}}
-		w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 780, Height: 460, Scale: 2})
-		t.Cleanup(w.Close)
-		return w, v
 	}
+	vEn = mkView()
+	vDis = mkView()
+	opts := ui.HeadlessOptions{Width: w, Height: h, Scale: scale}
+	wEn = ui.NewHeadless(vEn, opts)
+	t.Cleanup(wEn.Close)
+	wDis = ui.NewHeadless(vDis, opts)
+	t.Cleanup(wDis.Close)
 
-	wEn, vEn := newDash()
-	wDis, _ := newDash()
+	// Disable derived caching on wDis while both windows still hold only the
+	// empty initial view so NewHeadless's initial Settle() never warms w.paths.
 	uibridge.SetWindowDerivedCacheEnabled(wDis, false)
-	wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
 
-	// Scroll to an interior offset + warm up both positive and negative directions.
-	for _, w := range []*ui.Headless{wEn, wDis} {
-		if err := w.Scroll("root/scroll", 12); err != nil {
-			t.Fatal(err)
+	mount = func() {
+		mounted = true
+		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		if errs := wEn.Errors(); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+		if errs := wDis.Errors(); len(errs) > 0 {
+			t.Fatal(errs)
 		}
 	}
-	if err := wEn.Scroll("root/scroll", 2); err != nil {
+	return wEn, wDis, vEn, vDis, mount
+}
+
+func TestChartPathCacheFiveCountersHardAssertions(t *testing.T) {
+	// Verify the exact 1000-pt linear command counts used as the independent e2e scan baseline.
+	ts1000 := times(t0, time.Second, 1000)
+	sampleArea := Area("cmd_check", S("a", wave(1000, 0))).XTime(ts1000)
+	if m, err := sampleArea.resolve(ui.LightTheme()); err != nil {
 		t.Fatal(err)
+	} else {
+		p := m.layout(&recorder{}, 300, 150)
+		var areaCmds, lineCmds int
+		for _, l := range m.layers {
+			if l.kind == kAreas {
+				areaCmds = len(p.areaPath(l.series[0], l.curve, l.bottomBase).cmds)
+			} else if l.kind == kLines {
+				lineCmds = len(m.linePath(p, l.series[0], l).cmds)
+			}
+		}
+		if lineCmds != 1000 || areaCmds != 2001 {
+			t.Fatalf("unexpected 1000-pt linear command counts: line=%d area=%d (want 1000, 2001)", lineCmds, areaCmds)
+		}
 	}
-	if err := wEn.Scroll("root/scroll", -2); err != nil {
-		t.Fatal(err)
-	}
+
+	wEn, wDis, vEn, _, mount := newCleanChartPair(t, 780, 460, 2, func(bool) ui.Element {
+		return ui.Div().ID("scroll").Column().Width(740).Height(420).OverflowYScroll().
+			Child(ui.Div().Height(24).Shrink(0)).
+			Child(makeDashGridSized(3, 3, 1000, 0, true, 120)).
+			Child(ui.Div().Height(120).Shrink(0))
+	})
+	mount()
+
 	checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
+	if checkGPU {
+		assertChartScreenshotsEqual(t, "dash_cold_first_frame", wEn, wDis)
+	}
+
+	// Scroll to an interior offset + warm up both positive and negative directions identically on both windows.
+	for _, dy := range []float32{12, 2, -2} {
+		for _, w := range []*ui.Headless{wEn, wDis} {
+			if err := w.Scroll("root/scroll", dy); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	if checkGPU {
 		assertChartScreenshotsEqual(t, "dash_warmup", wEn, wDis)
 	}
@@ -200,29 +248,26 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 		mkChart := func(phase float64) *XYChart {
 			return Area("xy", S("a", wave(pts, phase)), S("b", wave(pts, phase+1))).XTime(ts).Gradient().Height(240)
 		}
-		newWin := func(disabled bool) *ui.Headless {
+		wEn, wDis, _, _, mount := newCleanChartPair(t, 560, 280, 1, func(bool) ui.Element {
 			c := mkChart(0)
-			w, _ := headless(t, func() ui.Element {
-				return ui.Div().ID("scroll").Column().Width(540).Height(260).OverflowYScroll().
-					Child(c).
-					Child(ui.Observe(func(cx *ui.Cx) ui.Element {
-						child := ui.KeyedState[chartView[*xyView]](cx, c.id)
-						for range 3 {
-							c.Build(cx)
-							child.Render(cx)
-						}
-						return nil
-					})).
-					Child(ui.Div().Height(300).Shrink(0))
-			}, 560, 280)
-			if disabled {
-				uibridge.SetWindowDerivedCacheEnabled(w, false)
-				w.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
-			}
-			return w
+			return ui.Div().ID("scroll").Column().Width(540).Height(260).OverflowYScroll().
+				Child(c).
+				Child(ui.Observe(func(cx *ui.Cx) ui.Element {
+					child := ui.KeyedState[chartView[*xyView]](cx, c.id)
+					for range 3 {
+						c.Build(cx)
+						child.Render(cx)
+					}
+					return nil
+				})).
+				Child(ui.Div().Height(300).Shrink(0))
+		})
+		mount()
+
+		checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
+		if checkGPU {
+			assertChartScreenshotsEqual(t, "discarded_outputs_cold", wEn, wDis)
 		}
-		wEn := newWin(false)
-		wDis := newWin(true)
 
 		for _, w := range []*ui.Headless{wEn, wDis} {
 			if err := w.Scroll("root/scroll", 10); err != nil {
@@ -233,7 +278,6 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 		if st.BoundsHits == 0 || st.KeyHits == 0 {
 			t.Fatalf("expected hits after discarded build outputs: %+v", st)
 		}
-		checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
 		if checkGPU {
 			assertChartScreenshotsEqual(t, "discarded_outputs", wEn, wDis)
 		}
@@ -249,40 +293,33 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 		ts := times(t0, time.Second, pts)
 		reject := false
 		var failDraw bool
-		mkWin := func(disabled bool) *ui.Headless {
-			v := &host{mk: func() ui.Element {
-				if reject {
-					return ui.Div().Column().
-						Child(Area("xy", S("bad", wave(pts, 4))).XTime(ts).Height(220)).
-						Child(ui.Fail(errors.New("build fail")))
-				}
-				xy := Area("xy", S("a", wave(pts, 0)), S("b", wave(pts, 1))).XTime(ts).
-					Add(Draw(func(*ui.Painter, Scales) {
-						if failDraw {
-							panic("draw fail")
-						}
-					})).Height(220)
-				return ui.Div().ID("scroll").Column().Width(540).Height(240).OverflowYScroll().
-					Child(xy).Child(ui.Div().Height(300).Shrink(0))
-			}}
-			w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 560, Height: 260, Scale: 2})
-			t.Cleanup(w.Close)
-			if disabled {
-				uibridge.SetWindowDerivedCacheEnabled(w, false)
-				w.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		wEn, wDis, _, _, mount := newCleanChartPair(t, 560, 260, 2, func(bool) ui.Element {
+			if reject {
+				return ui.Div().Column().
+					Child(Area("xy", S("bad", wave(pts, 4))).XTime(ts).Height(220)).
+					Child(ui.Fail(errors.New("build fail")))
 			}
-			return w
+			xy := Area("xy", S("a", wave(pts, 0)), S("b", wave(pts, 1))).XTime(ts).
+				Add(Draw(func(*ui.Painter, Scales) {
+					if failDraw {
+						panic("draw fail")
+					}
+				})).Height(220)
+			return ui.Div().ID("scroll").Column().Width(540).Height(240).OverflowYScroll().
+				Child(xy).Child(ui.Div().Height(300).Shrink(0))
+		})
+		mount()
+		checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
+		if checkGPU {
+			assertChartScreenshotsEqual(t, "failed_recovery_cold", wEn, wDis)
 		}
 
-		wEn := mkWin(false)
-		wDis := mkWin(true)
 		if err := wEn.Scroll("root/scroll", 12); err != nil {
 			t.Fatal(err)
 		}
 		if err := wDis.Scroll("root/scroll", 12); err != nil {
 			t.Fatal(err)
 		}
-		checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
 		if checkGPU {
 			assertChartScreenshotsEqual(t, "before_fail", wEn, wDis)
 		}
@@ -358,37 +395,56 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 
 	t.Run("legend_toggle_data_replace_offscreen_scroll_rounded_and_scale_switch", func(t *testing.T) {
 		ts := times(t0, time.Second, pts)
+		const (
+			clipNone    = 0
+			clipRounded = 1
+			clipInset   = 2
+		)
 		type state struct {
-			phase   float64
-			rounded ui.Value[bool]
+			phase    float64
+			clipMode ui.Value[int]
 		}
-		runCase := func(disabled bool) (*ui.Headless, *state) {
-			st := &state{phase: 0}
+		stEn := &state{phase: 0}
+		stDis := &state{phase: 0}
+		var mounted bool
+		mkStateWin := func(st *state) (*ui.Headless, *host) {
 			v := &host{mk: func() ui.Element {
+				if !mounted {
+					return ui.Div().Size(10)
+				}
 				return ui.Observe(func(cx *ui.Cx) ui.Element {
 					ch := Area("xy", S("a", wave(pts, st.phase)), S("b", wave(pts, st.phase+2))).
-						XTime(ts).Gradient().Legend(Bottom).Height(220)
+						XTime(ts).Gradient().Legend(Bottom).Height(200)
 					sc := ui.Div().ID("scroll").Column().Width(540).Height(260).OverflowYScroll().
+						Child(ui.Div().Height(24).Shrink(0)).
 						Child(ch).Child(ui.Div().Height(500).Shrink(0))
-					if st.rounded.Get(cx) {
+					switch st.clipMode.Get(cx) {
+					case clipRounded:
 						return ui.Div().Width(540).Height(260).Radius(16).OverflowHidden().Child(sc)
+					case clipInset:
+						return ui.Div().Width(540).Height(260).Radius(16).Border(3, ui.RGB(0x334155)).Padding(4).OverflowHidden().Child(sc)
+					default:
+						return sc
 					}
-					return sc
 				})
 			}}
 			w := ui.NewHeadless(v, ui.HeadlessOptions{Width: 580, Height: 300, Scale: 2})
 			t.Cleanup(w.Close)
-			if disabled {
-				uibridge.SetWindowDerivedCacheEnabled(w, false)
-				w.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
-			}
-			return w, st
+			return w, v
 		}
-		wEn, stEn := runCase(false)
-		wDis, stDis := runCase(true)
+		wEn, _ := mkStateWin(stEn)
+		wDis, _ := mkStateWin(stDis)
+		uibridge.SetWindowDerivedCacheEnabled(wDis, false)
+		mounted = true
+		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+
 		acEn := chartAgent(t, wEn)
 		acDis := chartAgent(t, wDis)
 		checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
+		if checkGPU {
+			assertChartScreenshotsEqual(t, "lifecycle_cold_first_frame", wEn, wDis)
+		}
 
 		// Legend click hides series "b", rebuilds eff & sealed paths cleanly.
 		if _, err := acEn.Invoke(agent.InvokeParams{Action: "chart.legend", Target: "root/scroll/xy", Arg: json.RawMessage("0")}); err != nil {
@@ -417,7 +473,7 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 
 		// Scroll completely offscreen -> update data -> scroll back onscreen.
 		for _, w := range []*ui.Headless{wEn, wDis} {
-			if err := w.Scroll("root/scroll", 340); err != nil {
+			if err := w.Scroll("root/scroll", 360); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -425,7 +481,7 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 		wEn.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
 		wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
 		for _, w := range []*ui.Headless{wEn, wDis} {
-			if err := w.Scroll("root/scroll", -310); err != nil {
+			if err := w.Scroll("root/scroll", -360); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -433,20 +489,82 @@ func TestChartPathCacheLifecycleAndIsolation(t *testing.T) {
 			assertChartScreenshotsEqual(t, "offscreen_update_scroll_back", wEn, wDis)
 		}
 
-		// Active Scene rounded clip mask forces dynamic fallback cleanly.
-		fbBefore := uibridge.WindowDerivedCacheStats(wEn)
-		wEn.Run(func(app *ui.App) { stEn.rounded.Set(true) })
-		wDis.Run(func(app *ui.App) { stDis.rounded.Set(true) })
-		if checkGPU {
-			assertChartScreenshotsEqual(t, "rounded_container_fallback", wEn, wDis)
+		// Explicitly reset to physical integer offset before verifying rounded & inset clip hits.
+		resetToTop := func() {
+			for _, w := range []*ui.Headless{wEn, wDis} {
+				if err := w.Scroll("root/scroll", -1000); err != nil {
+					t.Fatal(err)
+				}
+			}
 		}
-		if fbAfter := uibridge.WindowDerivedCacheStats(wEn); fbAfter.BoundsFallbacks <= fbBefore.BoundsFallbacks {
-			t.Fatalf("rounded container did not trigger dynamic fallback: before=%+v after=%+v", fbBefore, fbAfter)
+		resetToTop()
+
+		for _, tc := range []struct {
+			name string
+			mode int
+		}{
+			{"rounded_borderless", clipRounded},
+			{"rounded_inset_border", clipInset},
+		} {
+			resetToTop()
+			st0 := uibridge.WindowDerivedCacheStats(wEn)
+			wEn.Run(func(app *ui.App) { stEn.clipMode.Set(tc.mode) })
+			wDis.Run(func(app *ui.App) { stDis.clipMode.Set(tc.mode) })
+			if checkGPU {
+				assertChartScreenshotsEqual(t, tc.name+"_warmup", wEn, wDis)
+			}
+			stWarm := uibridge.WindowDerivedCacheStats(wEn)
+			if stWarm.BoundsFallbacks != st0.BoundsFallbacks || stWarm.KeyFallbacks != st0.KeyFallbacks {
+				t.Fatalf("%s unexpectedly triggered fallback on warmup: before=%+v after=%+v", tc.name, st0, stWarm)
+			}
+			// Warm scroll then measure continuous integer scrolling inside the active rounded mask.
+			for _, dy := range []float32{2, -2} {
+				for _, w := range []*ui.Headless{wEn, wDis} {
+					if err := w.Scroll("root/scroll", dy); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			pan0 := uibridge.WindowDerivedCacheStats(wEn)
+			for i, dy := range []float32{4, 4, -4} {
+				for _, w := range []*ui.Headless{wEn, wDis} {
+					if err := w.Scroll("root/scroll", dy); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if checkGPU {
+					assertChartScreenshotsEqual(t, fmt.Sprintf("%s_pan_%d", tc.name, i), wEn, wDis)
+				}
+			}
+			pan1 := uibridge.WindowDerivedCacheStats(wEn)
+			if pan1.BoundsHits <= pan0.BoundsHits || pan1.KeyHits <= pan0.KeyHits ||
+				pan1.BoundsMisses != pan0.BoundsMisses || pan1.KeyMisses != pan0.KeyMisses ||
+				pan1.BoundsFallbacks != pan0.BoundsFallbacks || pan1.KeyFallbacks != pan0.KeyFallbacks ||
+				pan1.CommandScans != pan0.CommandScans {
+				t.Fatalf("%s integer scroll inside rounded mask expected clean hits: before=%+v after=%+v", tc.name, pan0, pan1)
+			}
 		}
 
+		// Standalone fractional scroll check under rounded mask -> falls back cleanly without polluting subsequent scale switch.
+		frac0 := uibridge.WindowDerivedCacheStats(wEn)
+		for _, w := range []*ui.Headless{wEn, wDis} {
+			if err := w.Scroll("root/scroll", 0.25); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if checkGPU {
+			assertChartScreenshotsEqual(t, "rounded_frac_fallback", wEn, wDis)
+		}
+		frac1 := uibridge.WindowDerivedCacheStats(wEn)
+		if frac1.BoundsFallbacks <= frac0.BoundsFallbacks || frac1.KeyFallbacks <= frac0.KeyFallbacks ||
+			frac1.BoundsHits != frac0.BoundsHits || frac1.KeyHits != frac0.KeyHits {
+			t.Fatalf("rounded fractional scroll expected dynamic fallback: before=%+v after=%+v", frac0, frac1)
+		}
+		resetToTop()
+
 		// Restore unrounded layout first so 2 -> 1 -> 2 scale transition exercises distinct (id, scale) cache slots.
-		wEn.Run(func(app *ui.App) { stEn.rounded.Set(false) })
-		wDis.Run(func(app *ui.App) { stDis.rounded.Set(false) })
+		wEn.Run(func(app *ui.App) { stEn.clipMode.Set(clipNone) })
+		wDis.Run(func(app *ui.App) { stDis.clipMode.Set(clipNone) })
 		for _, w := range []*ui.Headless{wEn, wDis} {
 			if err := w.Scroll("root/scroll", 4); err != nil {
 				t.Fatal(err)

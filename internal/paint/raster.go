@@ -221,6 +221,70 @@ type scratch struct {
 
 var scratches = sync.Pool{New: func() any { return new(scratch) }}
 
+// Pool retention caps for scratch buffers (sized to keep typical tile/path
+// workspaces hot while releasing unusually large allocations back to GC).
+const (
+	maxPooledMaskPix       = 256 * 1024
+	maxPooledScratchPts    = 8192
+	maxPooledScratchFloat  = 16384
+	maxPooledScratchSmall  = 4096
+	maxPooledScratchMedium = 8192
+	maxPooledScratchLarge  = 16384
+)
+
+func capScratchSlice[T any](s []T, maxCap int) []T {
+	if cap(s) > maxCap {
+		return nil
+	}
+	return s
+}
+
+func putScratch(sc *scratch) {
+	if sc == nil {
+		return
+	}
+	sc.buf = capScratchSlice(sc.buf, maxPooledScratchPts)
+	sc.tmp = capScratchSlice(sc.tmp, maxPooledScratchPts)
+	if cap(sc.mask.Pix) > maxPooledMaskPix {
+		sc.mask = image.Alpha{}
+	}
+	sc.rowDiff = capScratchSlice(sc.rowDiff, maxPooledScratchSmall)
+	sc.eoEdges = capScratchSlice(sc.eoEdges, maxPooledScratchLarge)
+	sc.eoBuckets = capScratchSlice(sc.eoBuckets, maxPooledScratchSmall)
+	sc.eoNext = capScratchSlice(sc.eoNext, maxPooledScratchLarge)
+	sc.eoActive = capScratchSlice(sc.eoActive, maxPooledScratchLarge)
+	sc.eoYs = capScratchSlice(sc.eoYs, maxPooledScratchFloat)
+
+	sc.uGrid.edges = capScratchSlice(sc.uGrid.edges, maxPooledGridEdges)
+	sc.uGrid.gridHeads = capScratchSlice(sc.uGrid.gridHeads, unionMaxGridTiles)
+	sc.uGrid.colHeads = capScratchSlice(sc.uGrid.colHeads, unionMaxGridTiles)
+	sc.uGrid.tileBase = capScratchSlice(sc.uGrid.tileBase, unionMaxGridTiles)
+	sc.uGrid.gridNext = capScratchSlice(sc.uGrid.gridNext, maxPooledGridLinks)
+	sc.uGrid.gridEdge = capScratchSlice(sc.uGrid.gridEdge, maxPooledGridLinks)
+	sc.uGrid.colEvs = capScratchSlice(sc.uGrid.colEvs, maxPooledGridLinks)
+	sc.uGrid.colNext = capScratchSlice(sc.uGrid.colNext, maxPooledGridLinks)
+
+	sc.uBuckets = capScratchSlice(sc.uBuckets, maxPooledScratchSmall)
+	sc.uLeftBuckets = capScratchSlice(sc.uLeftBuckets, maxPooledScratchSmall)
+	sc.uEdges = capScratchSlice(sc.uEdges, maxPooledScratchLarge)
+	sc.uNext = capScratchSlice(sc.uNext, maxPooledScratchLarge)
+	sc.uLeftEvents = capScratchSlice(sc.uLeftEvents, maxPooledScratchMedium)
+	sc.uLeftNext = capScratchSlice(sc.uLeftNext, maxPooledScratchMedium)
+	sc.uActive = capScratchSlice(sc.uActive, maxPooledScratchMedium)
+	sc.uRowEvents = capScratchSlice(sc.uRowEvents, maxPooledScratchMedium)
+	sc.uYs = capScratchSlice(sc.uYs, maxPooledScratchFloat)
+	sc.uSlab = capScratchSlice(sc.uSlab, maxPooledScratchLarge)
+	sc.uMinBot = capScratchSlice(sc.uMinBot, maxPooledScratchFloat)
+	sc.uCrossings = capScratchSlice(sc.uCrossings, maxPooledScratchLarge)
+	sc.uRowDiff = capScratchSlice(sc.uRowDiff, maxPooledScratchSmall)
+	sc.uLocalEdges = capScratchSlice(sc.uLocalEdges, maxPooledScratchLarge)
+	sc.uLocalNext = capScratchSlice(sc.uLocalNext, maxPooledScratchLarge)
+	sc.uLocalEvs = capScratchSlice(sc.uLocalEvs, maxPooledScratchMedium)
+	sc.uLocalEvNext = capScratchSlice(sc.uLocalEvNext, maxPooledScratchMedium)
+
+	scratches.Put(sc)
+}
+
 // Rasterize fills s according to s.FillRule (nonzero by default) within region
 // r (physical pixels) and colors the coverage with p. The result is
 // alpha-premultiplied with bounds (0, 0)-(r.Dx(), r.Dy()); pixel (0, 0) is
@@ -237,7 +301,7 @@ func RasterizeClipped(s *Shape, r image.Rectangle, p Paint, clipPolys [][]Pt) *i
 		return nil
 	}
 	sc := scratches.Get().(*scratch)
-	defer scratches.Put(sc)
+	defer putScratch(sc)
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	if (s == nil || s.FillRule != FillEvenOdd) && len(clipPolys) == 0 && p.Gradient == nil {
 		if sc.rasterizeSolidUnion(s, r, dst, p.Color) {
@@ -260,7 +324,7 @@ func RasterizeClipped(s *Shape, r image.Rectangle, p Paint, clipPolys [][]Pt) *i
 // applyClipPolys multiplies mask coverage in place by each polygon's anti-aliased coverage.
 func applyClipPolys(mask *image.Alpha, clipPolys [][]Pt, iox, ioy, w, h int) {
 	sc2 := scratches.Get().(*scratch)
-	defer scratches.Put(sc2)
+	defer putScratch(sc2)
 	var cs Shape
 	for _, poly := range clipPolys {
 		if len(poly) < 3 {
@@ -301,7 +365,7 @@ func Coverage(s *Shape, r image.Rectangle) *image.Alpha {
 		return nil
 	}
 	sc := scratches.Get().(*scratch)
-	defer scratches.Put(sc)
+	defer putScratch(sc)
 	mask := sc.coverage(s, nil, r.Min.X, r.Min.Y, w, h)
 	out := image.NewAlpha(image.Rect(0, 0, w, h))
 	copy(out.Pix, mask.Pix)
@@ -324,7 +388,7 @@ func BlendCoverage(dst *image.Alpha, s *Shape, r image.Rectangle, opacity float6
 		return
 	}
 	sc := scratches.Get().(*scratch)
-	defer scratches.Put(sc)
+	defer putScratch(sc)
 	mask := sc.coverage(s, nil, r.Min.X, r.Min.Y, w, h)
 	blendAlphaOver(dst, mask.Pix, w, h, op255)
 }

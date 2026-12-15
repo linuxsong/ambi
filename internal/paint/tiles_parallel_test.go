@@ -1,0 +1,1036 @@
+package paint
+
+import (
+	"bytes"
+	"image"
+	"math"
+	"math/rand/v2"
+	"runtime"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+type tileTraceEvent struct {
+	i     int
+	at    image.Point
+	pix   []byte
+	todo  int
+	bytes int
+	fixed int
+}
+
+func makeDenseGridTestShape(nWave int, x0, y0, width, height float64) *Shape {
+	p := new(Path)
+	for i := range nWave {
+		x := float32(x0 + width*float64(i)/float64(max(1, nWave-1)))
+		y := float32(y0 + height*0.5 + math.Sin(float64(i)*0.7)*(height*0.42))
+		if i == 0 {
+			p.MoveTo(x, y)
+		} else {
+			p.LineTo(x, y)
+		}
+	}
+	op := Operation{
+		Path:      p,
+		Transform: Transform{Scale: 1},
+		Tolerance: 0.25,
+		Stroke:    &StrokeStyle{Width: 3.5, Join: JoinRound, Cap: CapRound},
+	}
+	s, ok := op.Shape()
+	if !ok {
+		panic("failed to build dense test shape")
+	}
+	return s
+}
+
+// makeExactEdgeGridShape builds a non-zero shape whose unionGrid has exactly
+// targetEdges active edges across multiple tiles in rect (0,0)-(256,256).
+func makeExactEdgeGridShape(targetEdges int) (*Shape, image.Rectangle) {
+	// Each narrow triangle contributes 2 vertical/slanted edges spanning [10, 246].
+	// Add a tiny closing horizontal base so each polygon gives exactly 2 non-horizontal edges.
+	// If targetEdges is odd, one polygon has 1 horizontal edge and 3 non-horizontal edges.
+	r := image.Rect(0, 0, 256, 256)
+	s := &Shape{}
+	if targetEdges <= 0 {
+		return s, r
+	}
+	pairCount := targetEdges / 2
+	if targetEdges%2 == 1 && pairCount > 0 {
+		pairCount--
+	}
+	for k := range pairCount {
+		x := 8.0 + 230.0*float64(k)/float64(max(1, pairCount))
+		s.add(Pt{x, 10}, Pt{x + 0.4, 10}, Pt{x + 0.2, 246})
+	}
+	if targetEdges%2 == 1 {
+		// 3 non-horizontal edges (quad with horizontal top edge)
+		s.add(Pt{4, 12}, Pt{8, 12}, Pt{9, 120}, Pt{5, 240})
+	}
+	return s, r
+}
+
+func recordTilesTrace(t *testing.T, s *Shape, r, drawRect image.Rectangle, clips [][]Pt) (int, []tileTraceEvent, int, int) {
+	t.Helper()
+	tl := NewTilesClipped(s, r, clips)
+	var trace []tileTraceEvent
+	n := tl.Draw(drawRect, func(i int, at image.Point, m *image.Alpha) {
+		trace = append(trace, tileTraceEvent{
+			i:     i,
+			at:    at,
+			pix:   slices.Clone(m.Pix),
+			todo:  tl.todo,
+			bytes: tl.Bytes(),
+			fixed: tl.fixed,
+		})
+	})
+	return n, trace, tl.Bytes(), tl.fixed
+}
+
+func TestTilesParallelMatchesSerialTrace(t *testing.T) {
+	s := makeDenseGridTestShape(400, -17, -11, 310, 220)
+	r := image.Rect(-20, -15, 297, 213) // negative origin & partial edge tiles
+
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+
+	tlProbe := NewTiles(s, r)
+	if tlProbe.grid == nil || len(tlProbe.grid.edges) < minParallelEdges {
+		t.Fatalf("expected grid with >= %d edges, got grid=%v", minParallelEdges, tlProbe.grid != nil)
+	}
+	tlProbe.Discard()
+
+	serialN, serialTrace, serialBytes, serialFixed := recordTilesTrace(t, s, r, r, nil)
+	if serialN < 10 {
+		t.Fatalf("expected many rasterized tiles, got %d", serialN)
+	}
+
+	for _, procs := range []int{2, 4, 8} {
+		runtime.GOMAXPROCS(procs)
+		parN, parTrace, parBytes, parFixed := recordTilesTrace(t, s, r, r, nil)
+		if parN != serialN || parBytes != serialBytes || parFixed != serialFixed || len(parTrace) != len(serialTrace) {
+			t.Fatalf("procs=%d summary mismatch: n=%d/%d bytes=%d/%d fixed=%d/%d callbacks=%d/%d",
+				procs, parN, serialN, parBytes, serialBytes, parFixed, serialFixed, len(parTrace), len(serialTrace))
+		}
+		for k := range serialTrace {
+			a, b := serialTrace[k], parTrace[k]
+			if a.i != b.i || a.at != b.at || a.todo != b.todo || a.bytes != b.bytes || a.fixed != b.fixed || !bytes.Equal(a.pix, b.pix) {
+				t.Fatalf("procs=%d callback %d mismatch: serial=(i=%d at=%v todo=%d bytes=%d fixed=%d) par=(i=%d at=%v todo=%d bytes=%d fixed=%d)",
+					procs, k, a.i, a.at, a.todo, a.bytes, a.fixed, b.i, b.at, b.todo, b.bytes, b.fixed)
+			}
+		}
+	}
+
+	// Verify blank touched tiles (sub-pixel thin slit / cancelling edges) do not increment
+	// alphaHeader or invoke fn while still marking done and decrementing todo.
+	blankShape := &Shape{}
+	for k := range 700 {
+		x := 8.0 + float64(k%40)
+		blankShape.add(Pt{x, 8}, Pt{x + 0.5, 8}, Pt{x + 0.2, 56})
+	}
+	// Sub-pixel slit inside tile (col=1, row=0) touches the tile grid but produces all-zero alpha.
+	blankShape.add(Pt{80.1, 20.1}, Pt{80.101, 20.1}, Pt{80.101, 20.101}, Pt{80.1, 20.101})
+	blankRect := image.Rect(0, 0, 256, 128)
+	runtime.GOMAXPROCS(1)
+	snB, stB, sbB, sfB := recordTilesTrace(t, blankShape, blankRect, blankRect, nil)
+	runtime.GOMAXPROCS(8)
+	pnB, ptB, pbB, pfB := recordTilesTrace(t, blankShape, blankRect, blankRect, nil)
+	if pnB != snB || pbB != sbB || pfB != sfB || len(ptB) != len(stB) {
+		t.Fatalf("blank-tile parallel mismatch: n=%d/%d bytes=%d/%d len=%d/%d", pnB, snB, pbB, sbB, len(ptB), len(stB))
+	}
+	if len(ptB) >= pnB {
+		t.Fatalf("expected at least one blank touched tile (callbacks=%d < rasterized=%d)", len(ptB), pnB)
+	}
+	for k := range stB {
+		if stB[k].i != ptB[k].i || stB[k].at != ptB[k].at || stB[k].todo != ptB[k].todo ||
+			stB[k].bytes != ptB[k].bytes || !bytes.Equal(stB[k].pix, ptB[k].pix) {
+			t.Fatalf("blank-tile cb %d mismatch", k)
+		}
+	}
+}
+
+func TestTilesParallelBatchBoundary(t *testing.T) {
+	// 16 x 9 grid = 144 tiles; construct a dense wave covering all 144 tiles so
+	// arbitrary sub-rectangles expose exact cold tile counts 63, 64, 65, 127, 128, 129.
+	p := new(Path)
+	for row := range 9 {
+		yBase := float64(row*TileSize + 32)
+		for col := range 16 {
+			x0 := float64(col*TileSize + 4)
+			x1 := float64(col*TileSize + 60)
+			for seg := range 8 {
+				x := float32(x0 + (x1-x0)*float64(seg)/7.0)
+				y := float32(yBase + 18*math.Sin(float64(seg)*1.3+float64(col)))
+				if row == 0 && col == 0 && seg == 0 {
+					p.MoveTo(x, y)
+				} else {
+					p.LineTo(x, y)
+				}
+			}
+		}
+	}
+	op := Operation{
+		Path:      p,
+		Transform: Transform{Scale: 1},
+		Tolerance: 0.25,
+		Stroke:    &StrokeStyle{Width: 3, Join: JoinRound, Cap: CapRound},
+	}
+	s, ok := op.Shape()
+	if !ok {
+		t.Fatal("shape failed")
+	}
+	full := image.Rect(0, 0, 16*TileSize, 9*TileSize)
+
+	prev := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prev)
+
+	for _, coldTarget := range []int{63, 64, 65, 127, 128, 129} {
+		// Pre-warm exact number of tiles in the grid so remaining cold tiles == coldTarget,
+		// interleaved with hot tiles across rows.
+		drawSet := func(procs int, interleaved bool) (int, []tileTraceEvent, int) {
+			runtime.GOMAXPROCS(procs)
+			tl := NewTiles(s, full)
+			if tl.grid == nil || len(tl.grid.edges) < minParallelEdges || tl.Touched() != 144 {
+				t.Fatalf("expected 144-tile dense grid, got touched=%d grid=%v", tl.Touched(), tl.grid != nil)
+			}
+			hotTarget := tl.Touched() - coldTarget
+			warmed := 0
+			for idx := 0; idx < tl.Touched() && warmed < hotTarget; idx++ {
+				if interleaved && idx%2 == 1 && (tl.Touched()-idx) > (hotTarget-warmed) {
+					continue
+				}
+				k := idx / 16
+				c := idx % 16
+				tl.Draw(image.Rect(c*TileSize, k*TileSize, (c+1)*TileSize, (k+1)*TileSize), func(int, image.Point, *image.Alpha) {})
+				warmed++
+			}
+			var trace []tileTraceEvent
+			n := tl.Draw(full, func(i int, at image.Point, m *image.Alpha) {
+				trace = append(trace, tileTraceEvent{
+					i:     i,
+					at:    at,
+					pix:   slices.Clone(m.Pix),
+					todo:  tl.todo,
+					bytes: tl.Bytes(),
+					fixed: tl.fixed,
+				})
+			})
+			bytesAfter := tl.Bytes()
+			tl.Discard()
+			return n, trace, bytesAfter
+		}
+
+		for _, interleaved := range []bool{false, true} {
+			sn, st, sb := drawSet(1, interleaved)
+			pn, pt, pb := drawSet(8, interleaved)
+			if sn != coldTarget || pn != coldTarget || sb != pb || len(st) != len(pt) {
+				t.Fatalf("target=%d interleaved=%v mismatch: sn=%d pn=%d sb=%d pb=%d len=%d/%d",
+					coldTarget, interleaved, sn, pn, sb, pb, len(st), len(pt))
+			}
+			for k := range st {
+				if st[k].i != pt[k].i || st[k].at != pt[k].at || st[k].todo != pt[k].todo ||
+					st[k].bytes != pt[k].bytes || !bytes.Equal(st[k].pix, pt[k].pix) {
+					t.Fatalf("target=%d interleaved=%v cb %d mismatch", coldTarget, interleaved, k)
+				}
+			}
+		}
+		if coldTarget == 64 {
+			runTailHot := func(procs int) (int, []tileTraceEvent, int) {
+				runtime.GOMAXPROCS(procs)
+				tl := NewTiles(s, full)
+				for idx := 64; idx < tl.Touched(); idx++ {
+					k, c := idx/16, idx%16
+					tl.Draw(image.Rect(c*TileSize, k*TileSize, (c+1)*TileSize, (k+1)*TileSize), func(int, image.Point, *image.Alpha) {})
+				}
+				var tr []tileTraceEvent
+				n := tl.Draw(full, func(i int, at image.Point, m *image.Alpha) {
+					tr = append(tr, tileTraceEvent{i: i, at: at, pix: slices.Clone(m.Pix), todo: tl.todo, bytes: tl.Bytes(), fixed: tl.fixed})
+				})
+				b := tl.Bytes()
+				tl.Discard()
+				return n, tr, b
+			}
+			n1, tr1, b1 := runTailHot(1)
+			n8, tr8, b8 := runTailHot(8)
+			if n1 != 64 || n8 != 64 || b1 != b8 || len(tr1) != 144 || len(tr8) != 144 {
+				t.Fatalf("tail-hot batch mismatch: n=%d/%d b=%d/%d len=%d/%d", n1, n8, b1, b8, len(tr1), len(tr8))
+			}
+			for k := range tr1 {
+				if tr1[k].i != tr8[k].i || tr1[k].at != tr8[k].at || tr1[k].todo != tr8[k].todo ||
+					tr1[k].bytes != tr8[k].bytes || !bytes.Equal(tr1[k].pix, tr8[k].pix) {
+					t.Fatalf("tail-hot cb %d mismatch", k)
+				}
+			}
+		}
+	}
+}
+
+func isCallerWorkerFrame() bool {
+	var pcs [32]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		fr, more := frames.Next()
+		if strings.Contains(fr.Function, "drawParallel") {
+			return true
+		}
+		if !more {
+			break
+		}
+	}
+	return false
+}
+
+func TestTilesParallelPanicPrefix(t *testing.T) {
+	s, r := makeExactEdgeGridShape(1400)
+	// Ensure 16 touched tiles in 4x4 grid.
+	probe := NewTiles(s, r)
+	if probe.grid == nil || len(probe.grid.edges) < minParallelEdges || probe.Touched() < 8 {
+		t.Fatalf("unexpected test grid: touched=%d", probe.Touched())
+	}
+	probe.Discard()
+
+	runPanicCase := func(t *testing.T, procs int, fn func(tl *Tiles, seen *[]int) any) {
+		t.Helper()
+		prev := runtime.GOMAXPROCS(procs)
+		defer runtime.GOMAXPROCS(prev)
+		defer func() { testTilesWorkerHook = nil }()
+
+		tl := NewTiles(s, r)
+		var seen []int
+		gotPanic := fn(tl, &seen)
+		if gotPanic == nil {
+			t.Fatal("expected panic, got nil")
+		}
+		// Ensure no worker leaked and pool remains healthy.
+		tl.Discard()
+		checkTl := NewTiles(s, r)
+		n := checkTl.Draw(r, func(int, image.Point, *image.Alpha) {})
+		if n != checkTl.Touched() {
+			t.Fatalf("post-panic recovery draw mismatch: %d vs %d", n, checkTl.Touched())
+		}
+		checkTl.Discard()
+	}
+
+	t.Run("subworker_panic_prefix", func(t *testing.T) {
+		runPanicCase(t, 4, func(tl *Tiles, seen *[]int) (caught any) {
+			var once sync.Once
+			var mu sync.Mutex
+			chosenFail := int32(-1)
+			testTilesWorkerHook = func(tileIdx int32) {
+				if tileIdx >= 3 && !isCallerWorkerFrame() {
+					once.Do(func() {
+						mu.Lock()
+						chosenFail = tileIdx
+						mu.Unlock()
+						panic("subworker-boom")
+					})
+				}
+			}
+			defer func() {
+				caught = recover()
+				if caught != nil && chosenFail >= 0 {
+					for _, i := range *seen {
+						if int32(i) >= chosenFail {
+							t.Errorf("published tile %d >= failed tile %d", i, chosenFail)
+						}
+					}
+				}
+			}()
+			tl.Draw(r, func(i int, _ image.Point, _ *image.Alpha) {
+				*seen = append(*seen, i)
+			})
+			return nil
+		})
+	})
+
+	t.Run("caller_worker_panic_prefix", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+		defer func() { testTilesWorkerHook = nil }()
+
+		tl := NewTiles(s, r)
+		var mu sync.Mutex
+		callerFailTile := int32(-1)
+		subArrived := make(chan struct{})
+		releaseSub := make(chan struct{})
+		var subOnce, callerOnce sync.Once
+		testTilesWorkerHook = func(tileIdx int32) {
+			if isCallerWorkerFrame() {
+				<-subArrived
+				callerOnce.Do(func() {
+					mu.Lock()
+					callerFailTile = tileIdx
+					mu.Unlock()
+					close(releaseSub)
+					panic("caller-boom")
+				})
+				return
+			}
+			subOnce.Do(func() {
+				close(subArrived)
+				<-releaseSub
+			})
+		}
+		var seen []int
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			tl.Draw(r, func(i int, _ image.Point, _ *image.Alpha) {
+				seen = append(seen, i)
+			})
+		}()
+		if caught != "caller-boom" {
+			t.Fatalf("expected caller-boom, got %v", caught)
+		}
+		if callerFailTile < 0 {
+			t.Fatal("caller did not hit hook")
+		}
+		for _, i := range seen {
+			if int32(i) >= callerFailTile {
+				t.Fatalf("published tile %d >= failed tile %d", i, callerFailTile)
+			}
+		}
+		for i := int32(0); i < callerFailTile; i++ {
+			if !tl.tiles[i].done {
+				t.Fatalf("tile %d before failure not committed", i)
+			}
+		}
+		for i := callerFailTile; i < int32(tl.Touched()); i++ {
+			if tl.tiles[i].done {
+				t.Fatalf("tile %d at/after failure committed prematurely", i)
+			}
+		}
+		if tl.grid == nil {
+			t.Fatal("grid released prematurely on panic")
+		}
+		tl.Discard()
+	})
+
+	t.Run("dual_panic_preserves_earliest", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+		defer func() { testTilesWorkerHook = nil }()
+
+		tl := NewTiles(s, r)
+		// Synchronize so the later tile (idx >= 1) panics BEFORE the earlier tile (idx == 0).
+		laterPanicked := make(chan struct{})
+		var mu sync.Mutex
+		var earlierTile int32 = -1
+		var laterTile int32 = -1
+		var saw [2]int32
+		var count int
+		bothIn := make(chan struct{})
+		testTilesWorkerHook = func(tileIdx int32) {
+			mu.Lock()
+			if count < 2 {
+				saw[count] = tileIdx
+				count++
+				if count == 2 {
+					if saw[0] < saw[1] {
+						earlierTile, laterTile = saw[0], saw[1]
+					} else {
+						earlierTile, laterTile = saw[1], saw[0]
+					}
+					close(bothIn)
+				}
+			}
+			mu.Unlock()
+			<-bothIn
+			if tileIdx == laterTile {
+				close(laterPanicked)
+				panic("later-boom")
+			}
+			if tileIdx == earlierTile {
+				<-laterPanicked
+				panic("earlier-boom")
+			}
+		}
+		var seen []int
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			tl.Draw(r, func(i int, _ image.Point, _ *image.Alpha) {
+				seen = append(seen, i)
+			})
+		}()
+		if caught != "earlier-boom" {
+			t.Fatalf("expected earliest slot panic (earlier-boom), got %v", caught)
+		}
+		if len(seen) != int(earlierTile) {
+			t.Fatalf("expected %d callbacks before earliest fail (%d), got %v", earlierTile, earlierTile, seen)
+		}
+		for i := int(earlierTile); i < tl.Touched(); i++ {
+			if tl.tiles[i].done {
+				t.Fatalf("tile %d >= earlierTile %d committed", i, earlierTile)
+			}
+		}
+		tl.Discard()
+	})
+
+	t.Run("second_batch_panic", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(4)
+		defer runtime.GOMAXPROCS(prev)
+		defer func() { testTilesWorkerHook = nil }()
+
+		// 16 x 5 = 80 tiles -> batch 1 has 64 tiles (0..63), batch 2 has 16 tiles (64..79).
+		p := new(Path)
+		for row := range 5 {
+			for col := range 16 {
+				x0 := float64(col*TileSize + 8)
+				y0 := float64(row*TileSize + 32)
+				for seg := range 6 {
+					x := float32(x0 + float64(seg)*8)
+					y := float32(y0 + 16*math.Sin(float64(seg)))
+					if row == 0 && col == 0 && seg == 0 {
+						p.MoveTo(x, y)
+					} else {
+						p.LineTo(x, y)
+					}
+				}
+			}
+		}
+		op := Operation{Path: p, Transform: Transform{Scale: 1}, Tolerance: 0.25, Stroke: &StrokeStyle{Width: 3, Join: JoinRound}}
+		sh, _ := op.Shape()
+		rect80 := image.Rect(0, 0, 16*TileSize, 5*TileSize)
+		tl := NewTiles(sh, rect80)
+		if tl.Touched() != 80 {
+			t.Fatalf("expected 80 tiles, got %d", tl.Touched())
+		}
+		testTilesWorkerHook = func(tileIdx int32) {
+			if tileIdx == 67 {
+				panic("batch2-boom")
+			}
+		}
+		var seen []int
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			tl.Draw(rect80, func(i int, _ image.Point, _ *image.Alpha) {
+				seen = append(seen, i)
+			})
+		}()
+		if caught != "batch2-boom" {
+			t.Fatalf("expected batch2-boom, got %v", caught)
+		}
+		if len(seen) != 67 {
+			t.Fatalf("expected 67 published tiles (batch 1 + prefix of batch 2), got %d", len(seen))
+		}
+		for i := range 67 {
+			if !tl.tiles[i].done {
+				t.Fatalf("tile %d should be done", i)
+			}
+		}
+		for i := 67; i < 80; i++ {
+			if tl.tiles[i].done {
+				t.Fatalf("tile %d should not be done", i)
+			}
+		}
+		if tl.todo != 80-67 || tl.grid == nil {
+			t.Fatalf("unexpected post-panic todo=%d grid=%v", tl.todo, tl.grid != nil)
+		}
+		tl.Discard()
+	})
+
+	t.Run("prior_fn_panic_beats_later_worker_panic", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(4)
+		defer runtime.GOMAXPROCS(prev)
+		defer func() { testTilesWorkerHook = nil }()
+
+		tl := NewTiles(s, r)
+		testTilesWorkerHook = func(tileIdx int32) {
+			if tileIdx == 6 {
+				panic("later-worker-boom")
+			}
+		}
+		var seen []int
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			tl.Draw(r, func(i int, _ image.Point, _ *image.Alpha) {
+				seen = append(seen, i)
+				if i == 1 {
+					panic("fn-tile1-boom")
+				}
+			})
+		}()
+		if caught != "fn-tile1-boom" {
+			t.Fatalf("expected prior fn panic fn-tile1-boom, got %v", caught)
+		}
+		if !slices.Equal(seen, []int{0, 1}) {
+			t.Fatalf("expected callbacks [0, 1], got %v", seen)
+		}
+		if !tl.tiles[0].done || !tl.tiles[1].done || tl.tiles[2].done {
+			t.Fatalf("unexpected committed flags around fn panic: 0=%v 1=%v 2=%v",
+				tl.tiles[0].done, tl.tiles[1].done, tl.tiles[2].done)
+		}
+		if tl.grid == nil {
+			t.Fatal("grid prematurely released")
+		}
+		tl.Discard()
+	})
+}
+
+func TestTilesParallelClipped(t *testing.T) {
+	s := makeDenseGridTestShape(360, 0, 0, 256, 192)
+	r := image.Rect(0, 0, 256, 192)
+	clips := [][]Pt{
+		{{10, 10}, {240, 20}, {230, 180}, {20, 170}},
+		{{50, 0}, {210, 0}, {210, 192}, {50, 192}},
+	}
+
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+
+	sn, st, sb, sf := recordTilesTrace(t, s, r, r, clips)
+	if sn < 6 {
+		t.Fatalf("expected multiple clipped tiles, got %d", sn)
+	}
+	for _, procs := range []int{2, 8} {
+		runtime.GOMAXPROCS(procs)
+		pn, pt, pb, pf := recordTilesTrace(t, s, r, r, clips)
+		if pn != sn || pb != sb || pf != sf || len(pt) != len(st) {
+			t.Fatalf("clipped procs=%d mismatch: n=%d/%d bytes=%d/%d len=%d/%d",
+				procs, pn, sn, pb, sb, len(pt), len(st))
+		}
+		for k := range st {
+			if st[k].i != pt[k].i || st[k].at != pt[k].at || st[k].todo != pt[k].todo ||
+				st[k].bytes != pt[k].bytes || !bytes.Equal(st[k].pix, pt[k].pix) {
+				t.Fatalf("clipped procs=%d cb %d mismatch", procs, k)
+			}
+		}
+	}
+}
+
+func makeEllipseShape129() (*Shape, image.Rectangle) {
+	// 129-point closed ellipse spanning 11 tiles in a 4x4 grid.
+	pts := make([]Pt, 129)
+	cx, cy, rx, ry := 128.0, 128.0, 108.0, 86.0
+	for i := range pts {
+		ang := 2 * math.Pi * float64(i) / 129.0
+		pts[i] = Pt{cx + rx*math.Cos(ang), cy + ry*math.Sin(ang)}
+	}
+	s := &Shape{}
+	s.add(pts...)
+	lo, hi, _ := s.Bounds()
+	r, _ := TileRegion(lo, hi)
+	return s, r
+}
+
+func warmPoolsAcrossProcs(procs int, sample *Shape, sampleRect image.Rectangle) {
+	var wg sync.WaitGroup
+	gate := make(chan struct{})
+	wg.Add(procs)
+	for range procs {
+		go func() {
+			defer wg.Done()
+			<-gate
+			tl := NewTiles(sample, sampleRect)
+			tl.Draw(sampleRect, func(int, image.Point, *image.Alpha) {})
+			tl.Discard()
+		}()
+	}
+	close(gate)
+	wg.Wait()
+}
+
+func measureStableMallocs(procs, runs int, sample *Shape, sampleRect image.Rectangle, fn func()) float64 {
+	runtime.GOMAXPROCS(procs)
+	oldGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(oldGC)
+	if sample != nil {
+		warmPoolsAcrossProcs(procs, sample, sampleRect)
+	}
+	for range 4 {
+		fn()
+	}
+	best := math.MaxFloat64
+	for attempt := 0; attempt < 5; attempt++ {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range runs {
+			fn()
+		}
+		runtime.ReadMemStats(&after)
+		avg := float64(after.Mallocs-before.Mallocs) / float64(runs)
+		if after.NumGC == before.NumGC && avg < best {
+			best = avg
+		}
+	}
+	return best
+}
+
+func TestTilesParallelAdmission(t *testing.T) {
+	prev := runtime.GOMAXPROCS(8)
+	defer runtime.GOMAXPROCS(prev)
+	noop := func(int, image.Point, *image.Alpha) {}
+	race := paintRaceDetector()
+
+	// 1. Edge threshold boundaries: 511, 512, 513, 1023, 1024, 1025.
+	for _, targetEdges := range []int{511, 512, 513, 1023, 1024, 1025} {
+		s, r := makeExactEdgeGridShape(targetEdges)
+		probe := NewTiles(s, r)
+		if probe.grid == nil || len(probe.grid.edges) != targetEdges {
+			t.Fatalf("targetEdges=%d: got grid=%v edges=%d", targetEdges, probe.grid != nil, len(probe.grid.edges))
+		}
+		c0, c1 := int32(0), int32((r.Dx()-1)/TileSize)
+		k0, k1 := 0, (r.Dy()-1)/TileSize
+		runtime.GOMAXPROCS(1)
+		if probe.shouldParallelDraw(k0, k1, c0, c1) {
+			t.Fatalf("targetEdges=%d: shouldParallelDraw true at GOMAXPROCS=1", targetEdges)
+		}
+		runtime.GOMAXPROCS(8)
+		wantPar := targetEdges >= minParallelEdges
+		if gotPar := probe.shouldParallelDraw(k0, k1, c0, c1); gotPar != wantPar {
+			t.Fatalf("targetEdges=%d: shouldParallelDraw=%v want %v", targetEdges, gotPar, wantPar)
+		}
+		probe.Discard()
+
+		if !race {
+			serialAllocs := measureStableMallocs(1, 20, s, r, func() {
+				tl := NewTiles(s, r)
+				tl.Draw(r, noop)
+				tl.Discard()
+			})
+			parAllocs := measureStableMallocs(8, 20, s, r, func() {
+				tl := NewTiles(s, r)
+				tl.Draw(r, noop)
+				tl.Discard()
+			})
+			t.Logf("edges=%d serialAllocs=%.2f parAllocs=%.2f", targetEdges, serialAllocs, parAllocs)
+			if targetEdges < minParallelEdges && parAllocs > serialAllocs {
+				t.Fatalf("edges=%d (< %d) added allocations: par=%.2f vs serial=%.2f",
+					targetEdges, minParallelEdges, parAllocs, serialAllocs)
+			}
+		}
+
+		// All-hot Draw must allocate 0 regardless of edge count.
+		tlHot := NewTiles(s, r)
+		tlHot.Draw(image.Rect(0, 0, TileSize, TileSize), noop) // 1 cold tile
+		tlHot.Draw(r, noop)
+		if !race {
+			if n := measureStableMallocs(8, 50, nil, image.Rectangle{}, func() { tlHot.Draw(r, noop) }); n != 0 {
+				t.Fatalf("edges=%d all-hot Draw allocated %.2f", targetEdges, n)
+			}
+		}
+		tlHot.Discard()
+	}
+
+	// 2. 129-point ellipse (filled and stroked) must incur 0 added allocations vs serial.
+	elFill, elRect := makeEllipseShape129()
+	tlEl := NewTiles(elFill, elRect)
+	elTouched := tlEl.Touched()
+	tlEl.Draw(elRect, noop)
+	tlEl.Discard()
+	if !race {
+		elSerial := measureStableMallocs(1, 30, elFill, elRect, func() {
+			tl := NewTiles(elFill, elRect)
+			tl.Draw(elRect, noop)
+			tl.Discard()
+		})
+		elPar := measureStableMallocs(8, 30, elFill, elRect, func() {
+			tl := NewTiles(elFill, elRect)
+			tl.Draw(elRect, noop)
+			tl.Discard()
+		})
+		t.Logf("129-pt filled ellipse (touched=%d): serialAllocs=%.2f parAllocs=%.2f", elTouched, elSerial, elPar)
+		if elPar > elSerial {
+			t.Fatalf("129-pt filled ellipse added allocs: par=%.2f vs serial=%.2f", elPar, elSerial)
+		}
+	}
+
+	elStroke := Stroke([]Contour{{Pts: elFill.Polygon(0), Closed: true}}, StrokeStyle{Width: 3, Join: JoinRound}, 0.25)
+	lo, hi, _ := elStroke.Bounds()
+	elSRect, _ := TileRegion(lo, hi)
+	tlS := NewTiles(elStroke, elSRect)
+	elStrokeEdges := len(tlS.grid.edges)
+	tlS.Draw(elSRect, noop)
+	tlS.Discard()
+	if !race {
+		elSSerial := measureStableMallocs(1, 30, elStroke, elSRect, func() {
+			tl := NewTiles(elStroke, elSRect)
+			tl.Draw(elSRect, noop)
+			tl.Discard()
+		})
+		elSPar := measureStableMallocs(8, 30, elStroke, elSRect, func() {
+			tl := NewTiles(elStroke, elSRect)
+			tl.Draw(elSRect, noop)
+			tl.Discard()
+		})
+		t.Logf("129-pt stroked ellipse (edges=%d): serialAllocs=%.2f parAllocs=%.2f", elStrokeEdges, elSSerial, elSPar)
+		if elSPar > elSSerial {
+			t.Fatalf("129-pt stroked ellipse added allocs: par=%.2f vs serial=%.2f", elSPar, elSSerial)
+		}
+	}
+
+	// 3. Single cold tile and nil-grid / todo < 2 guards must stay serial with 0 extra allocs.
+	bigS, bigR := makeExactEdgeGridShape(1400)
+	singleRect := image.Rect(0, 0, TileSize, TileSize)
+	probeBig := NewTiles(bigS, bigR)
+	if probeBig.shouldParallelDraw(0, 0, 0, 0) {
+		t.Fatal("single cold tile must not enter parallel draw")
+	}
+	probeBig.Discard()
+
+	eoShape := &Shape{FillRule: FillEvenOdd}
+	eoShape.add(elFill.Polygon(0)...)
+	probeEO := NewTiles(eoShape, elRect)
+	if probeEO.grid != nil || probeEO.shouldParallelDraw(0, 1, 0, 1) {
+		t.Fatal("nil grid (EvenOdd) must not enter parallel draw")
+	}
+	probeEO.Draw(elRect, noop)
+	probeEO.Discard()
+
+	if !race {
+		s1 := measureStableMallocs(1, 20, bigS, bigR, func() {
+			tl := NewTiles(bigS, bigR)
+			tl.Draw(singleRect, noop)
+			tl.Discard()
+		})
+		p1 := measureStableMallocs(8, 20, bigS, bigR, func() {
+			tl := NewTiles(bigS, bigR)
+			tl.Draw(singleRect, noop)
+			tl.Discard()
+		})
+		if p1 > s1 {
+			t.Fatalf("single-cold-tile Draw added allocs: par=%.2f vs serial=%.2f", p1, s1)
+		}
+	}
+
+	// 4. t.todo < 2 and duplicate commit protection.
+	tlTodo1 := NewTiles(bigS, bigR)
+	for idx := 1; idx < tlTodo1.Touched(); idx++ {
+		k, c := idx/4, idx%4
+		tlTodo1.Draw(image.Rect(c*TileSize, k*TileSize, (c+1)*TileSize, (k+1)*TileSize), noop)
+	}
+	if tlTodo1.todo != 1 || tlTodo1.shouldParallelDraw(0, 3, 0, 3) {
+		t.Fatalf("expected todo=1 serial fallback, got todo=%d", tlTodo1.todo)
+	}
+	if tlTodo1.commitTileMask(1, &image.Alpha{Pix: []byte{1}}) {
+		t.Fatal("commitTileMask must return false when tile is already done")
+	}
+	tlTodo1.Draw(bigR, noop)
+	tlTodo1.Discard()
+}
+
+func TestPutScratchPoolCaps(t *testing.T) {
+	putScratch(nil) // safe no-op
+
+	// 1. At exact cap: all slices must be retained after putScratch.
+	atCap := &scratch{
+		buf:          make([]Pt, 0, maxPooledScratchPts),
+		tmp:          make([]Pt, 0, maxPooledScratchPts),
+		mask:         image.Alpha{Pix: make([]byte, maxPooledMaskPix), Stride: 512, Rect: image.Rect(0, 0, 512, 512)},
+		rowDiff:      make([]float64, 0, maxPooledScratchSmall),
+		eoEdges:      make([]eoEdge, 0, maxPooledScratchLarge),
+		eoBuckets:    make([]int, 0, maxPooledScratchSmall),
+		eoNext:       make([]int, 0, maxPooledScratchLarge),
+		eoActive:     make([]int, 0, maxPooledScratchLarge),
+		eoYs:         make([]float64, 0, maxPooledScratchFloat),
+		uBuckets:     make([]int32, 0, maxPooledScratchSmall),
+		uLeftBuckets: make([]int32, 0, maxPooledScratchSmall),
+		uEdges:       make([]unionHybridEdge, 0, maxPooledScratchLarge),
+		uNext:        make([]int32, 0, maxPooledScratchLarge),
+		uLeftEvents:  make([]unionLeftEvent, 0, maxPooledScratchMedium),
+		uLeftNext:    make([]int32, 0, maxPooledScratchMedium),
+		uActive:      make([]unionActive, 0, maxPooledScratchMedium),
+		uRowEvents:   make([]unionLeftEvent, 0, maxPooledScratchMedium),
+		uYs:          make([]float64, 0, maxPooledScratchFloat),
+		uSlab:        make([]unionSlabEdge, 0, maxPooledScratchLarge),
+		uMinBot:      make([]float64, 0, maxPooledScratchFloat),
+		uCrossings:   make([]unionCrossing, 0, maxPooledScratchLarge),
+		uRowDiff:     make([]int64, 0, maxPooledScratchSmall),
+		uLocalEdges:  make([]unionHybridEdge, 0, maxPooledScratchLarge),
+		uLocalNext:   make([]int32, 0, maxPooledScratchLarge),
+		uLocalEvs:    make([]unionLeftEvent, 0, maxPooledScratchMedium),
+		uLocalEvNext: make([]int32, 0, maxPooledScratchMedium),
+		uGrid: unionGrid{
+			edges:     make([]unionHybridEdge, 0, maxPooledGridEdges),
+			gridHeads: make([]int32, 0, unionMaxGridTiles),
+			colHeads:  make([]int32, 0, unionMaxGridTiles),
+			tileBase:  make([]int32, 0, unionMaxGridTiles),
+			gridNext:  make([]int32, 0, maxPooledGridLinks),
+			gridEdge:  make([]int32, 0, maxPooledGridLinks),
+			colEvs:    make([]unionLeftEvent, 0, maxPooledGridLinks),
+			colNext:   make([]int32, 0, maxPooledGridLinks),
+		},
+	}
+	putScratch(atCap)
+	if cap(atCap.mask.Pix) != maxPooledMaskPix || cap(atCap.uGrid.edges) != maxPooledGridEdges ||
+		cap(atCap.uLocalEdges) != maxPooledScratchLarge || cap(atCap.uActive) != maxPooledScratchMedium ||
+		cap(atCap.uYs) != maxPooledScratchFloat || cap(atCap.uSlab) != maxPooledScratchLarge ||
+		cap(atCap.uCrossings) != maxPooledScratchLarge {
+		t.Fatal("at-cap buffers unexpectedly dropped")
+	}
+
+	// 2. At cap+1: oversized backing arrays must be released (set to nil).
+	overCap := &scratch{
+		buf:          make([]Pt, 0, maxPooledScratchPts+1),
+		tmp:          make([]Pt, 0, maxPooledScratchPts+1),
+		mask:         image.Alpha{Pix: make([]byte, maxPooledMaskPix+1), Stride: 513, Rect: image.Rect(0, 0, 513, 512)},
+		rowDiff:      make([]float64, 0, maxPooledScratchSmall+1),
+		eoEdges:      make([]eoEdge, 0, maxPooledScratchLarge+1),
+		eoBuckets:    make([]int, 0, maxPooledScratchSmall+1),
+		eoNext:       make([]int, 0, maxPooledScratchLarge+1),
+		eoActive:     make([]int, 0, maxPooledScratchLarge+1),
+		eoYs:         make([]float64, 0, maxPooledScratchFloat+1),
+		uBuckets:     make([]int32, 0, maxPooledScratchSmall+1),
+		uLeftBuckets: make([]int32, 0, maxPooledScratchSmall+1),
+		uEdges:       make([]unionHybridEdge, 0, maxPooledScratchLarge+1),
+		uNext:        make([]int32, 0, maxPooledScratchLarge+1),
+		uLeftEvents:  make([]unionLeftEvent, 0, maxPooledScratchMedium+1),
+		uLeftNext:    make([]int32, 0, maxPooledScratchMedium+1),
+		uActive:      make([]unionActive, 0, maxPooledScratchMedium+1),
+		uRowEvents:   make([]unionLeftEvent, 0, maxPooledScratchMedium+1),
+		uYs:          make([]float64, 0, maxPooledScratchFloat+1),
+		uSlab:        make([]unionSlabEdge, 0, maxPooledScratchLarge+1),
+		uMinBot:      make([]float64, 0, maxPooledScratchFloat+1),
+		uCrossings:   make([]unionCrossing, 0, maxPooledScratchLarge+1),
+		uRowDiff:     make([]int64, 0, maxPooledScratchSmall+1),
+		uLocalEdges:  make([]unionHybridEdge, 0, maxPooledScratchLarge+1),
+		uLocalNext:   make([]int32, 0, maxPooledScratchLarge+1),
+		uLocalEvs:    make([]unionLeftEvent, 0, maxPooledScratchMedium+1),
+		uLocalEvNext: make([]int32, 0, maxPooledScratchMedium+1),
+		uGrid: unionGrid{
+			edges:     make([]unionHybridEdge, 0, maxPooledGridEdges+1),
+			gridHeads: make([]int32, 0, unionMaxGridTiles+1),
+			colHeads:  make([]int32, 0, unionMaxGridTiles+1),
+			tileBase:  make([]int32, 0, unionMaxGridTiles+1),
+			gridNext:  make([]int32, 0, maxPooledGridLinks+1),
+			gridEdge:  make([]int32, 0, maxPooledGridLinks+1),
+			colEvs:    make([]unionLeftEvent, 0, maxPooledGridLinks+1),
+			colNext:   make([]int32, 0, maxPooledGridLinks+1),
+		},
+	}
+	putScratch(overCap)
+	if overCap.buf != nil || overCap.tmp != nil || overCap.mask.Pix != nil || overCap.mask.Stride != 0 ||
+		overCap.uGrid.edges != nil || overCap.uGrid.gridHeads != nil || overCap.uGrid.gridEdge != nil ||
+		overCap.uLocalEdges != nil || overCap.uActive != nil || overCap.uYs != nil ||
+		overCap.uSlab != nil || overCap.uCrossings != nil || overCap.uRowDiff != nil {
+		t.Fatal("over-cap scratch backing arrays were not nilled")
+	}
+
+	// Verify released scratch remains safe for subsequent rasterization.
+	sq := &Shape{}
+	sq.add(Pt{1, 1}, Pt{10, 1}, Pt{10, 10}, Pt{1, 10})
+	cov := overCap.coverage(sq, nil, 0, 0, 12, 12)
+	if cov.AlphaAt(5, 5).A != 255 || cov.AlphaAt(0, 0).A != 0 {
+		t.Fatal("released scratch failed subsequent coverage")
+	}
+}
+
+func FuzzTilesDrawOrder(f *testing.F) {
+	f.Add(uint64(1), uint64(2), int16(-15), int16(-9), uint8(3), true)
+	f.Add(uint64(93), uint64(1217), int16(0), int16(0), uint8(5), false)
+	f.Add(uint64(2026), uint64(1215), int16(-64), int16(13), uint8(4), true)
+	f.Add(uint64(7), uint64(99), int16(33), int16(-41), uint8(2), false)
+
+	f.Fuzz(func(t *testing.T, seedA, seedB uint64, oxRaw, oyRaw int16, stepsRaw uint8, withClip bool) {
+		rng := rand.New(rand.NewPCG(seedA, seedB))
+		ox := int(oxRaw)%128 - 32
+		oy := int(oyRaw)%128 - 32
+		w := 192 + rng.IntN(200)
+		h := 192 + rng.IntN(200)
+		r := image.Rect(ox, oy, ox+w, oy+h)
+
+		// Build a dense shape exceeding minParallelEdges.
+		nPts := 350 + rng.IntN(250)
+		p := new(Path)
+		for i := range nPts {
+			x := float32(float64(ox) + 4 + float64(w-8)*float64(i)/float64(nPts-1))
+			y := float32(float64(oy) + 4 + rng.Float64()*float64(h-8))
+			if i == 0 {
+				p.MoveTo(x, y)
+			} else {
+				p.LineTo(x, y)
+			}
+		}
+		op := Operation{
+			Path:      p,
+			Transform: Transform{Scale: 1},
+			Tolerance: 0.25,
+			Stroke:    &StrokeStyle{Width: 2.5, Join: JoinRound, Cap: CapRound},
+		}
+		s, ok := op.Shape()
+		if !ok {
+			return
+		}
+		var clips [][]Pt
+		if withClip {
+			clips = [][]Pt{{
+				{float64(ox + 10), float64(oy + 10)},
+				{float64(ox + w - 10), float64(oy + 20)},
+				{float64(ox + w - 20), float64(oy + h - 10)},
+				{float64(ox + 15), float64(oy + h - 25)},
+			}}
+		}
+
+		// Collect a sequence of sub-rectangles to expose tiles incrementally.
+		nSteps := 2 + int(stepsRaw%6)
+		rects := make([]image.Rectangle, nSteps+1)
+		for k := range nSteps {
+			x0 := ox + rng.IntN(max(1, w-1))
+			y0 := oy + rng.IntN(max(1, h-1))
+			x1 := x0 + 1 + rng.IntN(max(1, ox+w-x0))
+			y1 := y0 + 1 + rng.IntN(max(1, oy+h-y0))
+			rects[k] = image.Rect(x0, y0, x1, y1)
+		}
+		rects[nSteps] = r
+
+		runSeq := func(procs int) ([][]tileTraceEvent, []int, int) {
+			prev := runtime.GOMAXPROCS(procs)
+			defer runtime.GOMAXPROCS(prev)
+			tl := NewTilesClipped(s, r, clips)
+			traces := make([][]tileTraceEvent, len(rects))
+			counts := make([]int, len(rects))
+			for step, sr := range rects {
+				counts[step] = tl.Draw(sr, func(i int, at image.Point, m *image.Alpha) {
+					traces[step] = append(traces[step], tileTraceEvent{
+						i:     i,
+						at:    at,
+						pix:   slices.Clone(m.Pix),
+						todo:  tl.todo,
+						bytes: tl.Bytes(),
+						fixed: tl.fixed,
+					})
+				})
+				// Repeat draw on the same rect must rasterize 0 new tiles.
+				if again := tl.Draw(sr, func(int, image.Point, *image.Alpha) {}); again != 0 {
+					t.Fatalf("repeat draw rasterized %d tiles", again)
+				}
+			}
+			b := tl.Bytes()
+			tl.Discard()
+			return traces, counts, b
+		}
+
+		sTraces, sCounts, sBytes := runSeq(1)
+		pTraces, pCounts, pBytes := runSeq(8)
+		if pBytes != sBytes || !slices.Equal(pCounts, sCounts) {
+			t.Fatalf("bytes/counts mismatch: bytes=%d/%d counts=%v/%v", pBytes, sBytes, pCounts, sCounts)
+		}
+		for step := range sTraces {
+			if len(pTraces[step]) != len(sTraces[step]) {
+				t.Fatalf("step %d len mismatch: %d vs %d", step, len(pTraces[step]), len(sTraces[step]))
+			}
+			for k := range sTraces[step] {
+				a, b := sTraces[step][k], pTraces[step][k]
+				if a.i != b.i || a.at != b.at || a.todo != b.todo || a.bytes != b.bytes || !bytes.Equal(a.pix, b.pix) {
+					t.Fatalf("step %d cb %d mismatch", step, k)
+				}
+			}
+		}
+
+		// Also verify partial Draw + Discard drops grid cleanly.
+		prev := runtime.GOMAXPROCS(4)
+		defer runtime.GOMAXPROCS(prev)
+		tlPart := NewTilesClipped(s, r, clips)
+		tlPart.Draw(rects[0], func(int, image.Point, *image.Alpha) {})
+		tlPart.Discard()
+		if tlPart.grid != nil {
+			t.Fatal("Discard left non-nil grid")
+		}
+	})
+}

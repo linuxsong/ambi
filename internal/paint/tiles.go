@@ -4,7 +4,10 @@ import (
 	"encoding/binary"
 	"image"
 	"math"
+	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 )
 
 // TileSize is the side of a coverage tile in pixels.
@@ -213,6 +216,15 @@ func (t *Tiles) Touched() int { return len(t.tiles) }
 // and the tiling and the shape until every touched tile is rasterized.
 func (t *Tiles) Bytes() int { return t.fixed + t.pixels }
 
+const (
+	maxParTileBatch  = 64
+	minParallelEdges = 1024
+)
+
+// testTilesWorkerHook is used by white-box tests to inject deterministic tile
+// worker failures; nil in production.
+var testTilesWorkerHook func(tileIdx int32)
+
 // Draw calls fn with the index, top-left pixel and coverage of each tile
 // with coverage that meets r, rasterizing the touched tiles drawn for the
 // first time. Indices are below Touched. It returns how many tiles it
@@ -223,18 +235,24 @@ func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.
 		return 0
 	}
 	c0, c1 := int32(r.Min.X/TileSize), int32((r.Max.X-1)/TileSize)
+	k0, k1 := r.Min.Y/TileSize, (r.Max.Y-1)/TileSize
+	if t.shouldParallelDraw(k0, k1, c0, c1) {
+		return t.drawParallel(k0, k1, c0, c1, fn)
+	}
 	var sc *scratch
-	for k := r.Min.Y / TileSize; k <= (r.Max.Y-1)/TileSize; k++ {
+	for k := k0; k <= k1; k++ {
 		for _, sp := range t.spans[t.rows[k]:t.rows[k+1]] {
 			for c := max(sp.c0, c0); c <= min(sp.c1, c1); c++ {
 				i := sp.first + c - sp.c0
 				if !t.tiles[i].done {
 					if sc == nil {
 						sc = scratches.Get().(*scratch)
-						defer scratches.Put(sc)
+						defer putScratch(sc)
 					}
-					t.rasterize(sc, i, k, c)
-					rasterized++
+					m := t.rasterizeTileMask(sc, i, k, c)
+					if t.commitTileMask(i, m) {
+						rasterized++
+					}
 				}
 				if m := t.tiles[i].mask; m != nil {
 					fn(int(i), t.region.Min.Add(image.Pt(int(c)*TileSize, k*TileSize)), m)
@@ -245,11 +263,178 @@ func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.
 	return rasterized
 }
 
-// rasterize rasterizes tile i, at column c of row k, on its own: a tile
-// depends only on the shape and its origin, never on which tiles were
-// rasterized with it (wider rasters would also switch the rasterizer from
-// fixed to floating point math).
-func (t *Tiles) rasterize(sc *scratch, i int32, k int, c int32) {
+func (t *Tiles) shouldParallelDraw(k0, k1 int, c0, c1 int32) bool {
+	if t.grid == nil || t.todo < 2 || runtime.GOOS == "js" ||
+		len(t.grid.edges) < minParallelEdges || runtime.GOMAXPROCS(0) <= 1 {
+		return false
+	}
+	cold := 0
+	for k := k0; k <= k1; k++ {
+		for _, sp := range t.spans[t.rows[k]:t.rows[k+1]] {
+			for c := max(sp.c0, c0); c <= min(sp.c1, c1); c++ {
+				if !t.tiles[sp.first+c-sp.c0].done {
+					cold++
+					if cold >= 2 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+type tileCursor struct {
+	k, spIdx int
+	c        int32
+	c0, c1   int32
+	k1       int
+}
+
+func newTileCursor(k0, k1 int, c0, c1 int32) tileCursor {
+	return tileCursor{k: k0, spIdx: 0, c: c0, c0: c0, c1: c1, k1: k1}
+}
+
+func (cur *tileCursor) next(t *Tiles) (int32, int, int32, bool) {
+	for cur.k <= cur.k1 {
+		spans := t.spans[t.rows[cur.k]:t.rows[cur.k+1]]
+		for cur.spIdx < len(spans) {
+			sp := spans[cur.spIdx]
+			c := max(cur.c, max(sp.c0, cur.c0))
+			if c <= min(sp.c1, cur.c1) {
+				cur.c = c + 1
+				return sp.first + c - sp.c0, cur.k, c, true
+			}
+			cur.spIdx++
+			cur.c = cur.c0
+		}
+		cur.k++
+		cur.spIdx = 0
+		cur.c = cur.c0
+	}
+	return 0, 0, 0, false
+}
+
+type tileJob struct {
+	i    int32
+	k    int
+	c    int32
+	mask *image.Alpha
+	ok   bool
+}
+
+func (t *Tiles) drawParallel(k0, k1 int, c0, c1 int32, fn func(i int, at image.Point, m *image.Alpha)) (rasterized int) {
+	scanCur := newTileCursor(k0, k1, c0, c1)
+	pubCur := scanCur
+	jobs := make([]tileJob, 0, maxParTileBatch)
+	for {
+		jobs = jobs[:0]
+		for len(jobs) < maxParTileBatch {
+			i, k, c, ok := scanCur.next(t)
+			if !ok {
+				break
+			}
+			if !t.tiles[i].done {
+				jobs = append(jobs, tileJob{i: i, k: k, c: c})
+			}
+		}
+		if len(jobs) == 0 {
+			for {
+				i, k, c, ok := pubCur.next(t)
+				if !ok {
+					return rasterized
+				}
+				if m := t.tiles[i].mask; m != nil {
+					fn(int(i), t.region.Min.Add(image.Pt(int(c)*TileSize, k*TileSize)), m)
+				}
+			}
+		}
+		failIdx, failVal, failed := t.runTileBatch(jobs)
+		jobIdx := 0
+		for jobIdx < len(jobs) {
+			i, k, c, ok := pubCur.next(t)
+			if !ok {
+				break
+			}
+			if jobs[jobIdx].i == i {
+				if (failed && jobIdx >= failIdx) || !jobs[jobIdx].ok {
+					panic(failVal)
+				}
+				if t.commitTileMask(i, jobs[jobIdx].mask) {
+					rasterized++
+				}
+				jobIdx++
+			}
+			if m := t.tiles[i].mask; m != nil {
+				fn(int(i), t.region.Min.Add(image.Pt(int(c)*TileSize, k*TileSize)), m)
+			}
+		}
+	}
+}
+
+func (t *Tiles) runTileBatch(jobs []tileJob) (failIdx int, failVal any, failed bool) {
+	workers := min(len(jobs), runtime.GOMAXPROCS(0))
+	if workers < 1 {
+		workers = 1
+	}
+	var next atomic.Int32
+	var failMu sync.Mutex
+	failIdx = len(jobs)
+	runWorker := func() {
+		var sc *scratch
+		defer func() {
+			if sc != nil {
+				putScratch(sc)
+			}
+		}()
+		curIdx := -1
+		defer func() {
+			if r := recover(); r != nil {
+				failMu.Lock()
+				if curIdx >= 0 && curIdx < failIdx {
+					failIdx = curIdx
+					failVal = r
+					failed = true
+				}
+				failMu.Unlock()
+			}
+		}()
+		for {
+			idx := int(next.Add(1) - 1)
+			if idx >= len(jobs) {
+				return
+			}
+			curIdx = idx
+			if sc == nil {
+				sc = scratches.Get().(*scratch)
+			}
+			jobs[idx].mask = t.rasterizeTileMask(sc, jobs[idx].i, jobs[idx].k, jobs[idx].c)
+			jobs[idx].ok = true
+		}
+	}
+	if workers == 1 {
+		runWorker()
+		return failIdx, failVal, failed
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	for range workers - 1 {
+		go func() {
+			defer wg.Done()
+			runWorker()
+		}()
+	}
+	runWorker()
+	wg.Wait()
+	return failIdx, failVal, failed
+}
+
+// rasterizeTileMask computes an independent coverage mask for tile i at (c, k),
+// returning nil for blank tiles. It reads only immutable state on t and scratch sc.
+func (t *Tiles) rasterizeTileMask(sc *scratch, i int32, k int, c int32) *image.Alpha {
+	if testTilesWorkerHook != nil {
+		testTilesWorkerHook(i)
+	}
 	x0, y0 := int(c)*TileSize, k*TileSize
 	w, h := min(TileSize, t.region.Dx()-x0), min(TileSize, t.region.Dy()-y0)
 	var mask *image.Alpha
@@ -267,16 +452,28 @@ func (t *Tiles) rasterize(sc *scratch, i int32, k int, c int32) {
 	if len(t.clips) > 0 {
 		applyClipPolys(mask, t.clips, t.region.Min.X+x0, t.region.Min.Y+y0, w, h)
 	}
-	tl := &t.tiles[i]
-	tl.done = true
-	if t.todo--; t.todo == 0 {
-		defer t.release()
-	}
 	if blank(mask.Pix) {
-		return
+		return nil
 	}
-	tl.mask = &image.Alpha{Pix: slices.Clone(mask.Pix), Stride: w, Rect: mask.Rect}
-	t.pixels += len(mask.Pix) + alphaHeader
+	return &image.Alpha{Pix: slices.Clone(mask.Pix), Stride: w, Rect: mask.Rect}
+}
+
+// commitTileMask publishes a tile mask under caller ownership in original order,
+// returning false if the tile was already completed.
+func (t *Tiles) commitTileMask(i int32, m *image.Alpha) bool {
+	tl := &t.tiles[i]
+	if tl.done {
+		return false
+	}
+	tl.done = true
+	if m != nil {
+		tl.mask = m
+		t.pixels += len(m.Pix) + alphaHeader
+	}
+	if t.todo--; t.todo == 0 {
+		t.release()
+	}
+	return true
 }
 
 // Discard releases any cached shape or pooled grid once t will no longer

@@ -278,9 +278,8 @@ func (m metal) replay(t *testing.T, sc *scene.Scene, drawable objc.ID) *image.RG
 	if cmd == 0 || target == 0 || enc != 0 {
 		t.Fatal("incomplete offscreen recording")
 	}
-	if drawable != 0 {
-		send(cmd, "presentDrawable:", drawable)
-	}
+	// The AppKit host presents a completed drawable on the main thread
+	// in an explicit transaction, outside the command buffer.
 	send(cmd, "commit")
 	send(cmd, "waitUntilCompleted")
 	if status := send(cmd, "status"); status != 4 {

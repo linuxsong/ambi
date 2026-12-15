@@ -75,6 +75,7 @@ func openWindow(t *testing.T, m metal, x float64) *probeWindow {
 		send(w.layer, "setDevice:", m.device)
 		send(w.layer, "setPixelFormat:", bgra8Unorm)
 		send(w.layer, "setFramebufferOnly:", true)
+		send(w.layer, "setPresentsWithTransaction:", true)
 		send(w.layer, "setFrame:", rect{W: 320, H: 180})
 		send(send(view, "layer"), "addSublayer:", w.layer)
 		send(w.win, "orderFrontRegardless")
@@ -92,32 +93,48 @@ func (w *probeWindow) close() {
 	})
 }
 
+func layerTransaction(fn func()) {
+	ca := objc.ID(objc.GetClass("CATransaction"))
+	send(ca, "begin")
+	send(ca, "setDisableActions:", true)
+	fn()
+	send(ca, "commit")
+	send(ca, "flush")
+}
+
 func (w *probeWindow) present(t *testing.T, m metal, name string) {
 	t.Helper()
 	sc := scenes()[name]
 	type size struct{ W, H float64 }
 	var visible, occlusion objc.ID
 	onMain(func() {
-		send(w.layer, "setDrawableSize:", size{float64(sc.Width), float64(sc.Height)})
-		send(objc.ID(objc.GetClass("CATransaction")), "flush")
+		layerTransaction(func() {
+			send(w.layer, "setDrawableSize:", size{float64(sc.Width), float64(sc.Height)})
+		})
 		visible = send(w.win, "isVisible")
 		occlusion = send(w.win, "occlusionState")
 	})
 	t.Logf("%s visible=%d occlusionState=%d", name, visible, occlusion)
-	pool := send(objc.ID(objc.GetClass("NSAutoreleasePool")), "new")
-	defer send(pool, "drain")
-	drawable := require(t, send(w.layer, "nextDrawable"), "nextDrawable")
-	if send(drawable, "layer") != w.layer {
-		t.Fatalf("%s: drawable belongs to a different layer", name)
-	}
-	// Register before submission, as in the production presentation metrics.
 	feedback := make(chan float64, 1)
 	handler := objc.NewBlock(func(_ objc.Block, d objc.ID) {
 		feedback <- objc.Send[float64](d, objc.RegisterName("presentedTime"))
 	})
 	defer handler.Release()
-	send(drawable, "addPresentedHandler:", handler)
-	m.replay(t, sc, drawable)
+	// Release all frame-local references before waiting for Core Animation.
+	func() {
+		pool := send(objc.ID(objc.GetClass("NSAutoreleasePool")), "new")
+		defer send(pool, "drain")
+		drawable := require(t, send(w.layer, "nextDrawable"), "nextDrawable")
+		if send(drawable, "layer") != w.layer {
+			t.Fatalf("%s: drawable belongs to a different layer", name)
+		}
+		send(drawable, "addPresentedHandler:", handler)
+		m.replay(t, sc, drawable)
+		send(objc.ID(objc.GetClass("CATransaction")), "flush")
+		onMain(func() {
+			layerTransaction(func() { send(drawable, "present") })
+		})
+	}()
 	select {
 	case at := <-feedback:
 		if !(at > 0) {
@@ -125,7 +142,7 @@ func (w *probeWindow) present(t *testing.T, m metal, name string) {
 		}
 		t.Logf("%s %dx%d presentedTime=%.6f", name, sc.Width, sc.Height, at)
 	case <-time.After(4 * time.Second):
-		t.Fatalf("%s: no presentation feedback", name)
+		t.Errorf("%s: no presentation feedback", name)
 	}
 }
 

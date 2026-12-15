@@ -9,7 +9,7 @@ on Metal through purego. The recorder's dummy readback is discarded.
 ## Run
 
 On a clean checkout in a logged-in macOS arm64 session, run the native tests
-before downloading wgpu. The window check opens a small temporary window.
+before downloading wgpu. The window check opens two small temporary windows.
 
 ```sh
 export CGO_ENABLED=0
@@ -28,7 +28,8 @@ go test -count=1 -timeout=90s -v -tags ambimetalcompare ./internal/gpu/metalprob
   the production atlas. This does not exercise shaping or font selection.
 - `TestMetalWindow` alternates BGRA drawables on two AppKit windows, resizes
   each drawable and presents again after closing the second window. It
-  requires positive Metal presentation timestamps. The AppKit host is
+  uses explicit Core Animation transactions on the main thread and requires
+  positive Metal presentation timestamps. The AppKit host is
   independent of the production event loop.
 - `TestMetalAgainstWGPU` compares every premultiplied RGBA8 channel against
   the pinned renderer with a tolerance of one quantization step. The

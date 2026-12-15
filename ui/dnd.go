@@ -125,26 +125,23 @@ func (w *windowRuntime) dragMove(p Point) bool {
 			return false
 		}
 		d.active, d.data = true, src.dragData
-		// The press turns into a drag: nothing gets clicked.
-		if cid := w.interact.captureID(); cid != "" {
-			gs := w.interact.primary.gesture
-			if w.endSelectingInternal(cid) {
-				w.markDirty()
-			}
-			w.unlockGestureMemory(cid, nil, gs.unlock, gs.token)
-			if n := w.presentedNode(cid); n.pressStyle() {
-				w.markPaintState(cid)
-			}
-			w.interact.primary.gesture = gestureState{}
-		}
+		// The press turns into a drag: complete all pure-memory retirement and
+		// state transitions before triggering paint/dirty or tooltip outbound calls.
+		var plan teardownPlan
+		w.retirePrimaryGestureInternal(&plan, false, false, true)
 		w.cancelTextClickInternal()
-		w.hideTooltip()
 		w.state(d.src).setDragging(true)
+		w.applyTeardownPaintOnly(&plan)
+		w.hideTooltip()
+		if w.interact.dnd != d || w.closed || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() || w.presented == nil {
+			return true
+		}
+		src = w.presented.byID.get(d.src)
 	}
 	moved := p != d.last
 	d.last = p
 	scroll := w.dragHover(d, src, moved)
-	if w.interact.dnd == d && !w.closed {
+	if w.interact.dnd == d && !w.closed && !w.hidden && !w.frozenTrayPanel() {
 		w.updateAutoScroll(d, scroll, p)
 		w.markDirty()
 	}
@@ -291,12 +288,12 @@ func (w *windowRuntime) cancelDrag() {
 }
 
 func (w *windowRuntime) endDrag(notify bool) {
-	leave, needDirty := w.retireDragInternal(notify)
+	leave, needDirty := w.retireDragInternal(notify, notify)
 	if needDirty {
 		w.markDirty()
 	}
-	if notify && leave.targetID != "" && !w.closed {
-		w.dispatchDragLeave(leave.dnd, leave.targetID)
+	if leave != nil && !w.closed {
+		w.dispatchFrozenDragLeave(leave)
 	}
 }
 

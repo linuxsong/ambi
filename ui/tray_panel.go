@@ -808,6 +808,10 @@ func (p *trayPanel) close() {
 			payload = trayClosePayload{
 				plan: w.retireAllInternal(retireTrayFreeze),
 			}
+			// Commit irreversible in-memory dirty/paint invalidations onto w
+			// before HidePanel so synchronous OpenPanel() cannot drop them,
+			// while frozenTrayPanel() ensures zero platform RequestFrame calls.
+			w.applyTeardownPaintOnly(&payload.plan)
 		}
 	}
 	if p.plat != nil {

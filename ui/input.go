@@ -443,33 +443,32 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, de
 		w.interact.scroll = scrollbarDragState{}
 		return
 	}
-	if deliver && w.dragRelease(p) {
+	if !deliver {
+		var plan teardownPlan
+		if w.interact.dnd != nil && !w.interact.dnd.external {
+			_, dragDirty := w.retireDragInternal(false, false)
+			if dragDirty {
+				plan.needDirty = true
+			}
+		}
+		hasCap := w.interact.captureID() != ""
+		w.retirePrimaryGestureInternal(&plan, false, false, true)
+		w.interact.primary.gesture.suppressPress = false
+		w.interact.primary.gesture.linkPressID = ""
+		if hasCap {
+			w.cancelTextClickInternal()
+		}
+		w.applyTeardownPaintAndDirty(&plan)
+		return
+	}
+	if w.dragRelease(p) {
 		w.interact.primary.gesture.suppressPress = false
 		w.interact.primary.gesture.linkPressID = ""
 		return
-	}
-	if !deliver && w.interact.dnd != nil && !w.interact.dnd.external {
-		w.endDrag(false)
 	}
 	if w.interact.captureID() == "" {
 		w.interact.primary.gesture.suppressPress = false
 		w.interact.primary.gesture.linkPressID = ""
-		return
-	}
-	if !deliver {
-		id := w.interact.captureID()
-		gs := w.interact.primary.gesture
-		if w.endSelectingInternal(id) {
-			w.markDirty()
-		}
-		if w.unlockGestureMemory(id, nil, gs.unlock, gs.token) {
-			w.markDirty()
-		}
-		if n := w.presentedNode(id); n.pressStyle() {
-			w.markPaintState(id)
-		}
-		w.interact.primary.gesture = gestureState{}
-		w.cancelTextClickInternal()
 		return
 	}
 	id, gs, selDirty := w.beginNormalUp()

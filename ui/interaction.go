@@ -210,9 +210,19 @@ type frozenDragEnd struct {
 	onRangeEnd   func(*Cx, float32, float32)
 }
 
-type dragLeavePlan struct {
-	dnd      *dndState
-	targetID string
+// frozenDragLeave preserves the original drop-over target's callback, owner,
+// theme context, and old-frame geometry across Stage 1 retirement so deferred
+// Stage 2 delivery neither reads a rebuilt frame nor retains *frame / *node.
+type frozenDragLeave struct {
+	id            string
+	owner         View
+	dir           LayoutDirection
+	th            *Theme
+	external      bool
+	onDragOver    func(*Cx, DropEvent)
+	dropEvent     DropEvent
+	onExtDragOver func(*Cx, ExternalDropEvent) DropOperation
+	extDropEvent  ExternalDropEvent
 }
 
 type hostReleasePlan struct {
@@ -229,7 +239,7 @@ type teardownPlan struct {
 	needDirty         bool
 	hasDragEnd        bool
 	dragEnd           frozenDragEnd
-	dragLeave         dragLeavePlan
+	dragLeave         *frozenDragLeave
 	hostRelease       hostReleasePlan
 	hostLeaveID       string
 	hostLeaveSt       *hostState
@@ -587,18 +597,84 @@ func (l *interactionLedger) lastSelectingDirty(w *windowRuntime, id string) bool
 	return w.lastTextInput.active && w.lastTextInput.selecting && w.lastTextInput.id == id
 }
 
-func (w *windowRuntime) retireDragInternal(preserveReleaseAnim bool) (leave dragLeavePlan, needDirty bool) {
+func (w *windowRuntime) freezeDragLeave(d *dndState, prev string) *frozenDragLeave {
+	if d == nil || prev == "" || w.presented == nil {
+		return nil
+	}
+	t := w.presented.byID.get(prev)
+	if t == nil {
+		return nil
+	}
+	var baseTheme *Theme
+	if w.app != nil {
+		baseTheme = w.app.theme
+	}
+	if d.external {
+		if t.extDnd == nil || t.extDnd.onDragOver == nil {
+			return nil
+		}
+		return &frozenDragLeave{
+			id:            t.id,
+			owner:         t.owner,
+			dir:           t.ts.layoutDirection,
+			th:            w.presented.effectiveTheme(t, baseTheme),
+			external:      true,
+			onExtDragOver: t.extDnd.onDragOver,
+			extDropEvent:  w.presented.externalDropEvent(t, w.interact.pointerPos, d.extFormats, DataPackage{}, d.extAllowed, DropNone, true),
+		}
+	}
+	if t.onDragOver == nil {
+		return nil
+	}
+	return &frozenDragLeave{
+		id:         t.id,
+		owner:      t.owner,
+		dir:        t.ts.layoutDirection,
+		th:         w.presented.effectiveTheme(t, baseTheme),
+		onDragOver: t.onDragOver,
+		dropEvent:  w.presented.dropEventFor(d, t, w.interact.pointerPos, true),
+	}
+}
+
+func (w *windowRuntime) dispatchFrozenDragLeave(leave *frozenDragLeave) {
+	if leave == nil || w.closed {
+		return
+	}
+	cx := w.targetContextDir(leave.owner, leave.dir, leave.th)
+	if leave.external {
+		if leave.onExtDragOver != nil {
+			leave.onExtDragOver(cx, leave.extDropEvent)
+			if !w.closed {
+				w.afterHandler(leave.owner, causeEvent, leave.id)
+			}
+		}
+		return
+	}
+	if leave.onDragOver != nil {
+		leave.onDragOver(cx, leave.dropEvent)
+		if !w.closed {
+			w.afterHandler(leave.owner, causeEvent, leave.id)
+		}
+	}
+}
+
+func (w *windowRuntime) retireDragInternal(preserveReleaseAnim, freezeLeave bool) (leave *frozenDragLeave, needDirty bool) {
 	d := w.interact.dnd
 	if d == nil {
-		return dragLeavePlan{}, false
+		return nil, false
+	}
+	var prev string
+	if d.active && d.over != "" {
+		prev = d.over
+		if freezeLeave {
+			leave = w.freezeDragLeave(d, prev)
+		}
 	}
 	w.interact.dnd = nil
 	if !d.active {
-		return dragLeavePlan{}, false
+		return nil, false
 	}
-	var prev string
-	if d.over != "" {
-		prev = d.over
+	if prev != "" {
 		d.over = ""
 		if st := w.states[prev]; st != nil {
 			st.setDragOver(false)
@@ -623,7 +699,7 @@ func (w *windowRuntime) retireDragInternal(preserveReleaseAnim bool) (leave drag
 			}
 		}
 	}
-	return dragLeavePlan{dnd: d, targetID: prev}, true
+	return leave, true
 }
 
 func (w *windowRuntime) retireHoverInternal() []string {
@@ -936,7 +1012,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		if w.interact.scroll.id != "" {
 			w.interact.scroll = scrollbarDragState{}
 		}
-		leave, dragDirty := w.retireDragInternal(true)
+		leave, dragDirty := w.retireDragInternal(true, true)
 		plan.dragLeave = leave
 		if dragDirty {
 			plan.needDirty = true
@@ -973,7 +1049,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 	case retireModalBlock:
 		w.retireCompositionInternal(&plan)
 		w.interact.pointerIn = false
-		leave, dragDirty := w.retireDragInternal(true)
+		leave, dragDirty := w.retireDragInternal(true, true)
 		plan.dragLeave = leave
 		if dragDirty {
 			plan.needDirty = true
@@ -1001,7 +1077,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		w.interact.clearHostCapture()
 		w.interact.clearHostRetained()
 		w.retireHostHoverInternal(&plan)
-		leave, dragDirty := w.retireDragInternal(true)
+		leave, dragDirty := w.retireDragInternal(true, true)
 		plan.dragLeave = leave
 		if dragDirty {
 			plan.needDirty = true
@@ -1015,12 +1091,10 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		w.interact.pointerIn = false
 		w.interact.host.hoverID = ""
 		w.interact.host.hoverSt = nil
-		leave, dragDirty := w.retireDragInternal(false)
-		if leave.dnd != nil && leave.dnd.external {
-			// External DnD delivers its Leave notification in Stage 2 after unlocks settle;
-			// internal DnD settles silently on Hide.
-			plan.dragLeave = leave
-		}
+		d := w.interact.dnd
+		freezeLeave := d != nil && (d.external || !inFlushAbort)
+		leave, dragDirty := w.retireDragInternal(false, freezeLeave)
+		plan.dragLeave = leave
 		if dragDirty {
 			plan.needDirty = true
 		}
@@ -1048,7 +1122,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		w.clearComposition()
 		w.interact.pointerIn = false
 		w.interact.clearAllHostSessions()
-		leave, dragDirty := w.retireDragInternal(false)
+		leave, dragDirty := w.retireDragInternal(false, true)
 		plan.dragLeave = leave
 		if dragDirty {
 			plan.needDirty = true
@@ -1061,23 +1135,37 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 	return plan
 }
 
-// applyTeardownPaintAndDirty executes Stage 2 deferred pure-paint / dirty scheduling
-// accumulated during a Stage 1 internal retirement.
-func (w *windowRuntime) applyTeardownPaintAndDirty(plan *teardownPlan) {
+// applyTeardownPaintOnly commits irreversible in-memory dirty/paint
+// invalidations from plan and clears the consumed fields without running
+// callbacks or dispatching DnD Leave.
+func (w *windowRuntime) applyTeardownPaintOnly(plan *teardownPlan) {
 	if w.closed {
 		return
 	}
 	if plan.needDirty {
 		w.markDirty()
+		plan.needDirty = false
 	}
 	if plan.pressPaintID != "" {
 		w.markPaintState(plan.pressPaintID)
+		plan.pressPaintID = ""
 	}
 	for _, id := range plan.hoverLeft {
 		w.scheduleHoverInvalidation(id)
 	}
-	if plan.dragLeave.dnd != nil && plan.dragLeave.targetID != "" && !w.closed {
-		w.dispatchDragLeave(plan.dragLeave.dnd, plan.dragLeave.targetID)
+}
+
+// applyTeardownPaintAndDirty executes Stage 2 deferred pure-paint / dirty scheduling
+// and frozen DnD Leave accumulated during a Stage 1 internal retirement.
+func (w *windowRuntime) applyTeardownPaintAndDirty(plan *teardownPlan) {
+	if w.closed {
+		return
+	}
+	w.applyTeardownPaintOnly(plan)
+	if plan.dragLeave != nil && !w.closed {
+		leave := plan.dragLeave
+		plan.dragLeave = nil
+		w.dispatchFrozenDragLeave(leave)
 	}
 }
 

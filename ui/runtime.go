@@ -2016,8 +2016,8 @@ func (w *windowRuntime) closeRuntime() {
 	w.geometryDirty = false
 	w.headlessReqs = nil
 	closePlan := w.retireAllInternal(retireClose)
-	if closePlan.dragLeave.dnd != nil && closePlan.dragLeave.targetID != "" {
-		w.dispatchDragLeave(closePlan.dragLeave.dnd, closePlan.dragLeave.targetID)
+	if closePlan.dragLeave != nil {
+		w.dispatchFrozenDragLeave(closePlan.dragLeave)
 		if w.closed {
 			return
 		}

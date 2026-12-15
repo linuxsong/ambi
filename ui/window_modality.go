@@ -783,12 +783,12 @@ func (w *windowRuntime) hideSelf() {
 	w.hidden = true
 	plan := w.retireAllInternal(retireHide)
 	w.applyTeardownPaintAndDirty(&plan)
-	if w.closed {
+	if w.closed || !w.hidden {
 		return
 	}
 	if len(plan.hoverLeft) != 0 {
 		w.pointerLeft(plan.hoverLeft, nil)
-		if w.closed {
+		if w.closed || !w.hidden {
 			return
 		}
 	}

@@ -724,7 +724,7 @@ func (c *Context) ensureLayouts() error {
 	g0, err = createBGL(webgpu.BindGroupLayoutDescriptor{
 		Label:      "group0",
 		EntryCount: 2,
-		Entries: [2]webgpu.BindGroupLayoutEntry{
+		Entries: [4]webgpu.BindGroupLayoutEntry{
 			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
 			{Binding: 1, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
 		},
@@ -735,7 +735,7 @@ func (c *Context) ensureLayouts() error {
 	g0Viewport, err = createBGL(webgpu.BindGroupLayoutDescriptor{
 		Label:      "group0Viewport",
 		EntryCount: 1,
-		Entries: [2]webgpu.BindGroupLayoutEntry{
+		Entries: [4]webgpu.BindGroupLayoutEntry{
 			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
 		},
 	})
@@ -745,7 +745,7 @@ func (c *Context) ensureLayouts() error {
 	g1Tex, err = createBGL(webgpu.BindGroupLayoutDescriptor{
 		Label:      "group1Tex",
 		EntryCount: 1,
-		Entries: [2]webgpu.BindGroupLayoutEntry{
+		Entries: [4]webgpu.BindGroupLayoutEntry{
 			{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
 		},
 	})
@@ -755,7 +755,7 @@ func (c *Context) ensureLayouts() error {
 	g1TexSamp, err = createBGL(webgpu.BindGroupLayoutDescriptor{
 		Label:      "group1TexSampler",
 		EntryCount: 2,
-		Entries: [2]webgpu.BindGroupLayoutEntry{
+		Entries: [4]webgpu.BindGroupLayoutEntry{
 			{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleFloat},
 			{Binding: 1, Visibility: webgpu.ShaderStageFragment, Sampler: webgpu.SamplerBindingFiltering},
 		},

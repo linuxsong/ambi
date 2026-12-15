@@ -25,11 +25,14 @@ type Call struct {
 type resource struct {
 	kind                  string
 	size                  uint64
+	bufferUsage           webgpu.BufferUsage
 	readData              []byte
 	mapped                bool
 	surface               webgpu.Surface // source of an acquired texture
 	current               webgpu.Texture // outstanding acquired image
 	configured, abandoned bool
+	bglCount              uint32
+	bglEntries            [4]webgpu.BindGroupLayoutEntry
 	bindGroupLayout       webgpu.BindGroupLayout
 	layoutCount           uint32
 	layouts               [2]webgpu.BindGroupLayout

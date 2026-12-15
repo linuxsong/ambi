@@ -84,14 +84,15 @@ type viewState struct {
 // to a view the frame reached (see held), so keeping a subtree needs no visit
 // of the views within it.
 type viewBuildCache struct {
-	root      *node
-	view      View
-	component Element // nil for a view; otherwise view owns the component
-	input     viewBuildInput
-	rendered  uint64
-	output    uint64 // the output built (viewEntry.output)
-	safe      bool
-	stale     bool
+	root            *node
+	view            View
+	component       Element // nil for a view; otherwise view owns the component
+	input           viewBuildInput
+	rendered        uint64
+	output          uint64 // the output built (viewEntry.output)
+	safe            bool
+	stale           bool
+	hasForEachBelow bool
 	// reads are the states the view's own elements read; the views within
 	// record theirs.
 	reads           []stateRead
@@ -476,6 +477,9 @@ func (b *builder) reuseView(c *viewBuildCache, parent *node) (*node, bool) {
 	if !keep && !b.canShareView(c) {
 		return nil, false
 	}
+	if c.containsForEach() && !b.cachedForEachSourcesMatch(c) {
+		return nil, false
+	}
 	w.reusedViews++
 	w.verifyViewReuse(c)
 	switch {
@@ -685,6 +689,59 @@ func (b *builder) verifyNotified(c *viewBuildCache) bool {
 	return true
 }
 
+// containsForEach reports whether c itself is a ForEach boundary or strictly
+// contains at least one ForEach boundary in its cached descendants.
+func (c *viewBuildCache) containsForEach() bool {
+	if c == nil {
+		return false
+	}
+	if _, isFE := c.component.(*forEachSlot); isFE {
+		return true
+	}
+	return c.hasForEachBelow
+}
+
+func (b *builder) markHasForEachAbove(start int) {
+	for i := start; i >= 0 && !b.viewBuilds[i].hasForEachBelow; i-- {
+		b.viewBuilds[i].hasForEachBelow = true
+	}
+}
+
+func (b *builder) forEachSourceMatches(s *forEachSlot) bool {
+	base := s.replayBase()
+	a := s.activeAdapter()
+	if !base.valid || a == nil {
+		return false
+	}
+	return a.notifier() == base.notifier
+}
+
+// cachedForEachSourcesMatch checks top-down that kept ForEach boundaries in
+// c's subtree still bind to the same ModelNotifier instance as their baseline.
+// It stops at outer mismatches without touching inner proxies under detached
+// outer rows and uses hasForEachBelow to skip flat subtrees in O(1).
+func (b *builder) cachedForEachSourcesMatch(c *viewBuildCache) bool {
+	if c == nil {
+		return true
+	}
+	if s, ok := c.component.(*forEachSlot); ok {
+		if !b.forEachSourceMatches(s) {
+			return false
+		}
+		if !c.hasForEachBelow {
+			return true
+		}
+	} else if !c.hasForEachBelow {
+		return true
+	}
+	for _, child := range c.views {
+		if child != nil && child.containsForEach() && !b.cachedForEachSourcesMatch(child) {
+			return false
+		}
+	}
+	return true
+}
+
 // recordView adds c to the views of the build containing it. The builds
 // containing an unsafe one are unsafe.
 func (b *builder) recordView(c *viewBuildCache) {
@@ -692,6 +749,9 @@ func (b *builder) recordView(c *viewBuildCache) {
 		o := b.viewBuilds[n-1]
 		o.views = append(o.views, c)
 		o.valueBoundaries += c.valueBoundaries
+		if c.containsForEach() {
+			b.markHasForEachAbove(n - 1)
+		}
 		if !c.safe {
 			for _, o := range b.viewBuilds {
 				o.safe = false

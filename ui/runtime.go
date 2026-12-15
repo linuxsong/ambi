@@ -38,6 +38,7 @@ type viewEntry struct {
 	// current output (cleared before Render, replayed by skipped Memo/Observed).
 	windowDeps viewWindowDeps
 	dirty      bool
+	committed  bool
 	// calendarReading deduplicates pending today reads within one build pass.
 	calendarReading bool
 	readTheme       bool // true when Render read Cx.Theme
@@ -78,12 +79,14 @@ type windowRuntime struct {
 	tree               *layout.Tree
 	layerTree          *layout.Tree
 
-	verifyIncremental                    bool
 	verify                               *verifyPass
+	verifyRetry                          *verifyRetryLedger
+	verifyIncremental                    bool
 	verifyNotify                         bool                    // AMBI_VERIFY_NOTIFY (verify_notify.go)
 	twins                                bool                    // Render and Build outputs get twins: verifyNotify or AMBI_PROFILE_WASTED
 	rechecking                           bool                    // runtime mutations are suppressed (verify_notify.go)
 	recheckingDerivedReuse               bool                    // report stale derived caches during the Notify audit
+	verifyCandidate                      bool                    // a candidate full build frame is currently executing
 	reruns                               uint64                  // Render and Build runs again so far
 	rerunning                            atomic.Uint64           // the one in progress, 0 for none: read by Handle on any goroutine
 	notifyTwins                          map[any]notifyTwin      // second outputs, never built (verify_notify.go)
@@ -98,6 +101,7 @@ type windowRuntime struct {
 	committedPass                        uint64                  // final build pass of the last committed frame
 	layoutEnv                            layoutEnvironment
 	layoutStale                          bool // a failed build may have left the layout trees inconsistent
+	repaintBlocked                       bool // committed view/component holds un-reconciled dirty state after failed build
 	layoutVersion                        uint64
 	frameNodes                           nodeHint // nodes allocated outside views last pass
 	reusedViews, rebuiltViews, keptViews int
@@ -782,6 +786,11 @@ func (w *windowRuntime) produceFrame(submit bool) {
 	delayWake := w.delayWakePending
 	w.delayWakePending = false
 	var fallback repaintFallback
+	if w.repaintBlocked {
+		paintOnly = false
+		paintIDs = nil
+		w.repaint = false
+	}
 	if paintOnly {
 		f, accepted, err = w.tryPaintFrame(paintIDs, &fallback)
 	}
@@ -839,7 +848,7 @@ func (w *windowRuntime) produceFrame(submit bool) {
 			w.resetPathDerivedCache()
 		}
 		w.rollbackValueReads()
-		if !w.closed && len(paintIDs) > 0 && (!w.needsFrame || w.paintOnly || w.repaint) {
+		if !w.closed && !w.repaintBlocked && len(paintIDs) > 0 && (!w.needsFrame || w.paintOnly || w.repaint) {
 			if w.paintIDs == nil {
 				w.paintIDs = paintIDs
 			} else {
@@ -1252,6 +1261,7 @@ func (w *windowRuntime) commit(f *frame) {
 		settlements := w.commitScrolls()
 		startFocus := focusState{w.focus, w.focusBefore, w.focusVisible}
 		w.commitForEaches()
+		w.clearVerifyRetryOnFullCommit()
 		// Snapshot transient capture state before commitLiveness prunes unloaded
 		// nodes so a cancelled DragEnd still sees the last requested drag values.
 		var cancelState *elemState
@@ -1486,6 +1496,7 @@ func (w *windowRuntime) commit(f *frame) {
 		// [Boundary 2: Observable logical publication point]
 		// Until here f and prev each resolve their own parents.
 		w.publishVersions(f)
+		w.repaintBlocked = false
 		w.publishRefIDs(prev, f)
 		deferred := w.commitPhase&phaseDeferredFrame != 0
 		w.commitPhase &^= phasePrePublish | phaseDeferredFrame
@@ -2100,6 +2111,9 @@ func (w *windowRuntime) closeRuntime() {
 	w.forEaches, w.stagedForEaches = nil, nil
 	w.managedComponents, w.componentChildren, w.retiredChildren, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil
 	w.interPass, w.deferredErrs = nil, nil
+	w.verifyCandidate = false
+	w.repaintBlocked = false
+	w.verifyRetry = nil
 	w.dropRefs()
 	if w.app == nil || w.app.allExecutorsStopped() {
 		if owner, ok := w.plat.(platform.OffThreadSurfaceOwner); ok {
@@ -2395,6 +2409,7 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 	w.rollbackSkipSlots()
 	w.rollbackForEaches()
 	w.rollbackValueReads()
+	w.endVerifyCandidate()
 	w.layoutStale = true
 	w.discardEditorMeasurements()
 	w.resetLayoutTrees()
@@ -2406,6 +2421,9 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 	}
 	if !w.closed {
 		w.replayInterPass(ip)
+		if !w.closed && w.presented != nil {
+			w.repaintBlocked = w.hasBlockingDirty()
+		}
 	}
 }
 

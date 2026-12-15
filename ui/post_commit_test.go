@@ -292,11 +292,17 @@ func TestPostCommitRepaintDoesNotPublishSlotsAndDrains(t *testing.T) {
 
 	a := newApp(plat, pcTestFonts(t))
 	a.SetQuitOnLastWindowClosed(false)
+	var appErrs []error
+	a.OnError(func(err error) { appErrs = append(appErrs, err) })
+	failHit := false
 	sub := newView(func(cx *Cx) Element {
-		if failBuild {
-			panic("injected build error after prefix slots")
-		}
-		return Div().ID("sub")
+		return &boundaryCallback{build: func(*Cx) Element {
+			if failBuild {
+				failHit = true
+				panic("injected build error after prefix slots")
+			}
+			return Div().ID("sub")
+		}}
 	})
 	v := newView(func(cx *Cx) Element {
 		return Div().ID("root").Column().Width(200).Height(100).Child(
@@ -329,6 +335,9 @@ func TestPostCommitRepaintDoesNotPublishSlotsAndDrains(t *testing.T) {
 	if err := checkSlots(win.rt); err != nil {
 		t.Fatalf("initial checkSlots: %v", err)
 	}
+	if win.rt.verifyIncremental && len(win.rt.presented.verifyBuild.calls["Component:root"]) == 0 {
+		t.Fatal("missing Component:root in baseline verifyBuild tape")
+	}
 
 	// Simulate a failed full build that advances prefix slot.seen without overwriting
 	// valid rendered trees on v/sub, then IMMEDIATELY run a repaint frame (no recovery build).
@@ -336,6 +345,9 @@ func TestPostCommitRepaintDoesNotPublishSlotsAndDrains(t *testing.T) {
 	win.rt.invalidate(v)
 	win.rt.invalidate(sub)
 	win.rt.produceFrame(true)
+	if !failHit || len(appErrs) != 1 {
+		t.Fatalf("expected single injected build panic: failHit=%v errs=%v", failHit, appErrs)
+	}
 	if win.rt.committedPass != committedPass1 {
 		t.Fatalf("failed build changed committedPass: %d -> %d", committedPass1, win.rt.committedPass)
 	}
@@ -346,7 +358,10 @@ func TestPostCommitRepaintDoesNotPublishSlotsAndDrains(t *testing.T) {
 		t.Fatalf("checkSlots after failed build: %v", err)
 	}
 	failBuild = false
-	win.rt.needsFrame = false
+	if win.rt.needsFrame || win.rt.repaintBlocked || win.rt.views[sub].dirty {
+		t.Fatalf("unexpected dirty/block state after failed build: needsFrame=%v repaintBlocked=%v subDirty=%v",
+			win.rt.needsFrame, win.rt.repaintBlocked, win.rt.views[sub].dirty)
+	}
 
 	// Hover inside box so hoverChain contains "root/box", arm focus on "root/tf" so
 	// syncTextInput emits SetTextInput on repaint, then move pointer off box via repaint.
@@ -397,6 +412,12 @@ func TestPostCommitRepaintDoesNotPublishSlotsAndDrains(t *testing.T) {
 
 	if win.rt.committedPass != committedPass1 {
 		t.Fatalf("repaint unexpectedly called publishVersions (committedPass %d -> %d)", committedPass1, win.rt.committedPass)
+	}
+	if win.rt.presented == nil || !win.rt.presented.repainted {
+		t.Fatalf("expected repaint frame to present with repainted=true (errs=%v)", appErrs)
+	}
+	if len(appErrs) != 1 {
+		t.Fatalf("unexpected error during repaint: %v", appErrs)
 	}
 	if err := checkSlots(win.rt); err != nil {
 		t.Fatalf("checkSlots after failed build + repaint: %v", err)

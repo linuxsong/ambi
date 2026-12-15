@@ -1,12 +1,17 @@
 package ui
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
+	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/paint"
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
@@ -730,7 +735,7 @@ func TestWithThemeForEachAfterFullBuildFailureAllowsRepaintVerify(t *testing.T) 
 			WithTheme(DarkTheme(), func(cx *Cx) Element {
 				return Div().ID("theme-wrap").Child(
 					ForEach(m, func(cx *Cx, k string) Element {
-						if k == "r0" && !cx.w.verifying() {
+						if k == "r0" && !cx.w.verifying() && !cx.w.rechecking {
 							r0Builds++
 						}
 						return Text(fmt.Sprintf("%s-ok", k)).ID("lbl")
@@ -757,8 +762,15 @@ func TestWithThemeForEachAfterFullBuildFailureAllowsRepaintVerify(t *testing.T) 
 	if !h.w.verifyNotify && r0Builds != r0BeforeInsert {
 		t.Fatalf("r0 rebuilt during incremental insert (%d -> %d)", r0BeforeInsert, r0Builds)
 	}
-	var verifyTapeMissingR0 bool
-	var slot *forEachSlot
+
+	var (
+		slot                       *forEachSlot
+		r0Comp                     Element
+		r0CommittedOutput          uint64
+		r0CommittedParentOutput    uint64
+		presentedBeforeFailures    *frame
+		r0BuildCountBeforeFailure1 = r0Builds
+	)
 	h.do(func() {
 		for _, s := range h.w.forEaches {
 			slot = s
@@ -766,98 +778,2468 @@ func TestWithThemeForEachAfterFullBuildFailureAllowsRepaintVerify(t *testing.T) 
 		if h.w.presented == nil || h.w.presented.verifyBuild == nil {
 			t.Fatal("missing presented verifyBuild tape")
 		}
-		_, verifyTapeMissingR0 = h.w.presented.verifyBuild.calls["Component:root/theme-wrap/fe/r0"]
+		if _, present := h.w.presented.verifyBuild.calls["Component:root/theme-wrap/fe/r0"]; present {
+			t.Fatal("expected reused r0 callback to be excluded from verifyBuild tape")
+		}
+		presentedBeforeFailures = h.w.presented
+		row0 := slot.committedByKey["r0"]
+		if row0 == nil {
+			t.Fatal("missing committed r0 entry")
+		}
+		r0Comp = row0.comp
+		r0CommittedOutput = row0.committedBuilt.output
+		r0CommittedParentOutput = row0.committedBuilt.parentOutput
+		if r0CommittedOutput == 0 || r0CommittedParentOutput != slot.committedBuilt.output {
+			t.Fatalf("unexpected initial r0 outputs: out=%d parent=%d slotOut=%d",
+				r0CommittedOutput, r0CommittedParentOutput, slot.committedBuilt.output)
+		}
 	})
-	if verifyTapeMissingR0 {
-		t.Fatal("expected reused r0 callback to be excluded from verifyBuild tape")
-	}
 
-	// Trigger a one-shot Canvas panic in full-build path (clearing e.build & outerR.build).
+	// Failure 1: trigger full-build Canvas panic (clearing e.build & outerR.build).
 	failCanvas.Store(true)
+	errCursor := 0
 	h.do(func() {
 		h.w.invalidate(canvasView)
 	})
 	h.Settle()
-	if errs := h.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Error(), "boom once canvas full build") {
-		t.Fatalf("expected one-shot full build Canvas panic, got %v", errs)
+	errs := h.Errors()
+	if len(errs) != 1 || errs[0].Error() != "ui: panic while building frame: boom once canvas full build" {
+		t.Fatalf("failure 1 errors = %v, want exact single boom", errs)
 	}
-	failCanvas.Store(false)
-	h.mu.Lock()
-	h.errs = nil
-	h.mu.Unlock()
+	errCursor = len(errs)
 
+	// Failure 2: invalidate ONLY canvasView again. Because failure 1 cleared
+	// root e.build, the candidate pass re-walks root.el and re-runs WithTheme's
+	// closure with a fresh localCallbackGen, rebuilding r0 before Canvas panics.
+	r0BuildCountBeforeFailure2 := r0Builds
+	if r0BuildCountBeforeFailure2 != r0BuildCountBeforeFailure1 {
+		t.Fatalf("unexpected r0 build during failure 1 (%d -> %d)", r0BuildCountBeforeFailure1, r0BuildCountBeforeFailure2)
+	}
+	h.do(func() {
+		h.w.invalidate(canvasView)
+	})
+	h.Settle()
+	errs = h.Errors()[errCursor:]
+	if len(errs) != 1 || errs[0].Error() != "ui: panic while building frame: boom once canvas full build" {
+		t.Fatalf("failure 2 errors = %v, want exact single boom", errs)
+	}
+	errCursor += len(errs)
+	r0BuildCountAfterFailure2 := r0Builds
+	if r0BuildCountAfterFailure2 <= r0BuildCountBeforeFailure2 {
+		t.Fatalf("expected failure 2 WithTheme candidate to rebuild r0 (before=%d after=%d)",
+			r0BuildCountBeforeFailure2, r0BuildCountAfterFailure2)
+	}
+
+	failCanvas.Store(false)
+	var passSeqBeforeRepaint uint64
 	var preRepaintErr string
 	h.do(func() {
+		if h.w.presented != presentedBeforeFailures {
+			preRepaintErr = fmt.Sprintf("failures replaced presented frame: %p -> %p", presentedBeforeFailures, h.w.presented)
+			return
+		}
 		e := h.w.views[root]
 		if e == nil || e.build != nil {
 			preRepaintErr = fmt.Sprintf("expected root e.build cleared on failed full build, got %v", e)
-			return
-		}
-		if slot == nil {
-			preRepaintErr = "missing forEachSlot"
 			return
 		}
 		if r := e.comps[slot]; r.build != nil {
 			preRepaintErr = fmt.Sprintf("expected slot outerR.build cleared on failed full build, got %v", r.build)
 			return
 		}
-		if h.w.needsFrame {
-			preRepaintErr = "expected idle needsFrame=false after clearing one-shot failure"
+		r0DirtyAfterFailure2 := e.comps[r0Comp]
+		if r0DirtyAfterFailure2.output != r0CommittedOutput || r0DirtyAfterFailure2.parentOutput != r0CommittedParentOutput || !r0DirtyAfterFailure2.dirty {
+			preRepaintErr = fmt.Sprintf("post-failure2 r0 state = %+v, want out=%d parent=%d dirty=true",
+				r0DirtyAfterFailure2, r0CommittedOutput, r0CommittedParentOutput)
 			return
 		}
+		if h.w.needsFrame {
+			preRepaintErr = "expected idle needsFrame=false after failure 2 rollback"
+			return
+		}
+		passSeqBeforeRepaint = h.w.passSeq
 	})
 	if preRepaintErr != "" {
 		t.Fatal(preRepaintErr)
 	}
 
-	// Disarm failure and update ONLY the paint-phase Canvas Value -> must take repaintFrame
-	// and pass incremental verification without falsely inferring local callback re-execution.
-	beforePassSeq := uint64(0)
-	h.do(func() {
-		beforePassSeq = h.w.passSeq
-		paintColor.Set(RGB(0x22cc44))
-	})
-	h.Settle()
-	noErrors(t, h)
-
-	if !h.w.verifyNotify && rootRenders != renders0 {
-		t.Fatalf("root View unexpectedly re-rendered (%d -> %d)", renders0, rootRenders)
-	}
-	var repaintErr string
-	h.do(func() {
-		if h.w.presented == nil || !h.w.presented.repainted {
-			repaintErr = fmt.Sprintf("expected repaintFrame after paint-only Value update, got repainted=%v",
-				h.w.presented != nil && h.w.presented.repainted)
-			return
-		}
-		if h.w.passSeq != beforePassSeq {
-			repaintErr = fmt.Sprintf("unexpected full build pass during paint-only update: passSeq %d -> %d",
-				beforePassSeq, h.w.passSeq)
-			return
-		}
-		want := toSceneColor(RGB(0x22cc44), 1)
-		foundColor := false
-		for _, q := range h.w.presented.scene.Quads {
-			if q.Fill == want {
-				foundColor = true
-				break
+	// Disarm failure and perform consecutive paint-only updates -> all take repaintFrame,
+	// keep passSeq unchanged, preserve production r0.dirty == true, and pass verify.
+	rendersBeforeRepaint := rootRenders
+	assertPaintQuad := func(wantColor Color) {
+		t.Helper()
+		var checkErr string
+		h.do(func() {
+			if h.w.presented == nil || !h.w.presented.repainted {
+				checkErr = fmt.Sprintf("expected repaintFrame after paint-only Value update, got repainted=%v",
+					h.w.presented != nil && h.w.presented.repainted)
+				return
 			}
+			if h.w.passSeq != passSeqBeforeRepaint {
+				checkErr = fmt.Sprintf("unexpected full build pass during paint-only update: passSeq %d -> %d",
+					passSeqBeforeRepaint, h.w.passSeq)
+				return
+			}
+			want := toSceneColor(wantColor, 1)
+			foundColor := false
+			for _, q := range h.w.presented.scene.Quads {
+				if q.Fill == want {
+					foundColor = true
+					break
+				}
+			}
+			if !foundColor {
+				checkErr = fmt.Sprintf("repainted scene missing updated Canvas quad fill %v", wantColor)
+				return
+			}
+			if r := h.w.views[root].comps[r0Comp]; !r.dirty || r.output != r0CommittedOutput {
+				checkErr = fmt.Sprintf("repaint clobbered production retry state on r0: %+v", r)
+			}
+		})
+		if checkErr != "" {
+			t.Fatal(checkErr)
 		}
-		if !foundColor {
-			repaintErr = "repainted scene missing updated Canvas quad fill RGB(0x22cc44)"
-		}
-	})
-	if repaintErr != "" {
-		t.Fatal(repaintErr)
 	}
 
-	// Follow-up incremental ForEach update after full-build failure + repaint still succeeds.
+	for _, col := range []Color{RGB(0x22cc44), RGB(0x33aa55), RGB(0x448866)} {
+		h.do(func() {
+			paintColor.Set(col)
+		})
+		h.Settle()
+		if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+			t.Fatalf("unexpected errors during repaint (%v): %v", col, newErrs)
+		}
+		if !h.w.verifyNotify && rootRenders != rendersBeforeRepaint {
+			t.Fatalf("root View unexpectedly re-rendered (%d -> %d)", rendersBeforeRepaint, rootRenders)
+		}
+		assertPaintQuad(col)
+	}
+	if rootRenders < renders0 {
+		t.Fatalf("invalid rootRenders=%d < %d", rootRenders, renders0)
+	}
+
+	// Full recovery after consecutive repaints: WithTheme runs new localGen, inserts r2,
+	// clears retry ledger on commit, and leaves subsequent row updates working.
 	h.do(func() {
 		m.Insert(2, "r2")
 	})
 	h.Settle()
-	noErrors(t, h)
+	if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+		t.Fatalf("unexpected errors on full recovery: %v", newErrs)
+	}
 	if got := truthFindNode(h, "root/theme-wrap/fe/r2/lbl").text; got != "r2-ok" {
-		t.Fatalf("post-repaint incremental insert text = %q, want r2-ok", got)
+		t.Fatalf("post-repaint full recovery text = %q, want r2-ok", got)
+	}
+	var ledgerRemaining int
+	h.do(func() {
+		if h.w.verifyRetry != nil {
+			ledgerRemaining = len(h.w.verifyRetry.retry)
+		}
+	})
+	if ledgerRemaining != 0 {
+		t.Fatalf("verifyRetry.retry not cleared after full commit: %d entries", ledgerRemaining)
+	}
+
+	h.do(func() {
+		m.Set(0, "r0-next")
+	})
+	h.Settle()
+	if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+		t.Fatalf("unexpected errors after subsequent r0 update: %v", newErrs)
+	}
+	if got := truthFindNode(h, "root/theme-wrap/fe/r0-next/lbl").text; got != "r0-next-ok" {
+		t.Fatalf("post-recovery r0 update = %q, want r0-next-ok", got)
+	}
+}
+
+type v07PlainValueComp struct {
+	ComponentBase
+	val  *Value[string]
+	ext  *string
+	hits *int
+}
+
+func (c *v07PlainValueComp) Build(cx *Cx) Element {
+	*c.hits++
+	return Text(c.val.Get(cx) + ":" + *c.ext).ID("plain-lbl")
+}
+
+type v11SwapKeyedModel struct {
+	ModelNotifier
+	items []string
+	vers  []uint64
+}
+
+func (m *v11SwapKeyedModel) Len() int                  { return len(m.items) }
+func (m *v11SwapKeyedModel) Key(i int) string          { return m.items[i] }
+func (m *v11SwapKeyedModel) Item(i int) string         { return m.items[i] }
+func (m *v11SwapKeyedModel) rowVersionAt(i int) uint64 { return m.vers[i] }
+func (m *v11SwapKeyedModel) indexByRowKey(k string, hint int) int {
+	if hint >= 0 && hint < len(m.items) && m.items[hint] == k {
+		return hint
+	}
+	for i, it := range m.items {
+		if it == k {
+			return i
+		}
+	}
+	return -1
+}
+
+type v11NotifierProxyModel struct {
+	target ListModel[string]
+}
+
+func (p *v11NotifierProxyModel) Len() int          { return p.target.Len() }
+func (p *v11NotifierProxyModel) Key(i int) string  { return p.target.Key(i) }
+func (p *v11NotifierProxyModel) Item(i int) string { return p.target.Item(i) }
+func (p *v11NotifierProxyModel) modelNotifier() *ModelNotifier {
+	if om, ok := p.target.(observableListModel); ok {
+		return om.modelNotifier()
+	}
+	return nil
+}
+
+func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
+	t.Run("V05_PlainForEachDoubleFailZeroUnchangedRowRebuildOnRecover", func(t *testing.T) {
+		m := NewModel(func(it string) string { return it }, "r0")
+		var paintColor Value[Color]
+		paintColor.Set(RGB(0x112233))
+		var failCanvas atomic.Bool
+		r0Builds := 0
+
+		canvasView := newView(func(*Cx) Element {
+			return Canvas(func(p *Painter) {
+				if failCanvas.Load() {
+					panic("boom v05 canvas")
+				}
+				p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+			}).ID("cv").Size(16)
+		})
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				ForEach(m, func(cx *Cx, k string) Element {
+					if k == "r0" && !cx.w.verifying() && !cx.w.rechecking {
+						r0Builds++
+					}
+					return Text(k).ID("lbl")
+				}).ID("fe"),
+				Embed(canvasView),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 280, Height: 180, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		// Exclude r0 from verifyBuild tape.
+		h.do(func() { m.Insert(1, "r1") })
+		h.Settle()
+		noErrors(t, h)
+		r0Count0 := r0Builds
+		errCursor := len(h.Errors())
+
+		failCanvas.Store(true)
+		for range 2 {
+			h.do(func() { h.w.invalidate(canvasView) })
+			h.Settle()
+			newErrs := h.Errors()[errCursor:]
+			if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom v05 canvas" {
+				t.Fatalf("unexpected failure errors: %v", newErrs)
+			}
+			errCursor += len(newErrs)
+		}
+		if !h.w.verifyNotify && r0Builds != r0Count0 {
+			t.Fatalf("plain ForEach double fail rebuilt r0 (%d -> %d)", r0Count0, r0Builds)
+		}
+
+		failCanvas.Store(false)
+		h.do(func() { paintColor.Set(RGB(0x228833)) })
+		h.Settle()
+		if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+			t.Fatalf("repaint after plain double fail errored: %v", newErrs)
+		}
+		if !h.w.verifyNotify && r0Builds != r0Count0 {
+			t.Fatalf("repaint rebuilt r0 (%d -> %d)", r0Count0, r0Builds)
+		}
+
+		// Recover cleanly: unchanged r0 must still do zero row builds.
+		h.do(func() { h.w.invalidate(canvasView) })
+		h.Settle()
+		if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+			t.Fatalf("recovery errored: %v", newErrs)
+		}
+		if !h.w.verifyNotify && r0Builds != r0Count0 {
+			t.Fatalf("recovery rebuilt unchanged r0 (%d -> %d)", r0Count0, r0Builds)
+		}
+	})
+
+	t.Run("V06_WithThemeForEachNestedSkipMemo", func(t *testing.T) {
+		for _, dynamicMemoKey := range []bool{false, true} {
+			name := "StableKeyMemoSkippedInF2"
+			if dynamicMemoKey {
+				name = "RebuildMemoWithValueReadInF2"
+			}
+			t.Run(name, func(t *testing.T) {
+				m := NewModel(func(it string) string { return it }, "r0")
+				var memoVal Value[string]
+				memoVal.Set("m-init")
+				var paintColor Value[Color]
+				paintColor.Set(RGB(0x112233))
+				var failCanvas atomic.Bool
+				memoKeySuffix := 0
+
+				canvasView := newView(func(*Cx) Element {
+					return Canvas(func(p *Painter) {
+						if failCanvas.Load() {
+							panic("boom v06 memo")
+						}
+						p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+					}).ID("cv").Size(16)
+				})
+				root := newView(func(cx *Cx) Element {
+					_ = cx.Theme()
+					return Div().ID("root").Column().Child(
+						WithTheme(DarkTheme(), func(*Cx) Element {
+							return Div().ID("wrap").Child(
+								ForEach(m, func(_ *Cx, k string) Element {
+									if k == "r0" {
+										return Div().ID("row-box").Child(
+											Memo(fmt.Sprintf("m-%d", memoKeySuffix), func(cx *Cx) Element {
+												return Text(memoVal.Get(cx)).ID("memo-lbl")
+											}),
+										)
+									}
+									return Text(k).ID("lbl")
+								}).ID("fe"),
+							)
+						}),
+						Embed(canvasView),
+					)
+				})
+
+				h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: true})
+				defer h.Close()
+				noErrors(t, h)
+
+				// Incremental insert excludes r0 and its nested Memo from presented.verifyBuild.
+				h.do(func() { m.Insert(1, "r1") })
+				h.Settle()
+				noErrors(t, h)
+
+				var (
+					memoSlot    *skipSlot
+					r0Out0      uint64
+					memoOut0    uint64
+					memoParent0 uint64
+					preErr      string
+				)
+				h.do(func() {
+					for _, sk := range h.w.skipSlots {
+						memoSlot = sk
+					}
+					for _, fe := range h.w.forEaches {
+						r0Out0 = fe.committedByKey["r0"].committedBuilt.output
+					}
+					if memoSlot == nil {
+						preErr = "missing skipSlot"
+						return
+					}
+					memoOut0 = memoSlot.committedComp.output
+					memoParent0 = memoSlot.committedComp.parentOutput
+					if memoParent0 != r0Out0 || memoOut0 == 0 {
+						preErr = fmt.Sprintf("unexpected initial Memo parent=%d r0Out=%d memoOut=%d", memoParent0, r0Out0, memoOut0)
+						return
+					}
+					if _, ok := h.w.presented.verifyBuild.calls["Component:root/wrap/fe/r0"]; ok {
+						preErr = "expected r0 excluded from tape"
+					}
+				})
+				if preErr != "" {
+					t.Fatal(preErr)
+				}
+
+				// Double failure: F1 clears root e.build; F2 re-runs WithTheme -> r0 rebuild.
+				errCursor := len(h.Errors())
+				failCanvas.Store(true)
+				for i := range 2 {
+					if i == 1 && dynamicMemoKey {
+						memoKeySuffix = 1
+					}
+					h.do(func() {
+						h.w.invalidate(canvasView)
+					})
+					h.Settle()
+					newErrs := h.Errors()[errCursor:]
+					if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom v06 memo" {
+						t.Fatalf("expected single boom v06 memo, got %v", newErrs)
+					}
+					errCursor += len(newErrs)
+				}
+				memoKeySuffix = 0
+
+				var postF2Err string
+				h.do(func() {
+					e := h.w.views[root]
+					mr := e.comps[memoSlot]
+					if mr.output != memoOut0 || mr.parentOutput != r0Out0 || mr.dirty != dynamicMemoKey {
+						postF2Err = fmt.Sprintf("unexpected post-F2 Memo state: %+v (want out=%d parent=%d dirty=%v)",
+							mr, memoOut0, r0Out0, dynamicMemoKey)
+					}
+				})
+				if postF2Err != "" {
+					t.Fatal(postF2Err)
+				}
+
+				failCanvas.Store(false)
+				var passSeqBefore uint64
+				h.do(func() {
+					passSeqBefore = h.w.passSeq
+					paintColor.Set(RGB(0x557799))
+				})
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+					t.Fatalf("unexpected errors on repaint with nested Memo: %v", newErrs)
+				}
+				var repaintErr string
+				h.do(func() {
+					if !h.w.presented.repainted || h.w.passSeq != passSeqBefore {
+						repaintErr = fmt.Sprintf("expected repaintFrame without pass advance (%d -> %d)", passSeqBefore, h.w.passSeq)
+					}
+				})
+				if repaintErr != "" {
+					t.Fatal(repaintErr)
+				}
+
+				// Recover and verify Memo Value subscription stays intact.
+				h.do(func() { m.Insert(2, "r2") })
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+					t.Fatalf("recovery error: %v", newErrs)
+				}
+				h.do(func() { memoVal.Set("m-updated") })
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+					t.Fatalf("memo update error: %v", newErrs)
+				}
+				if got := truthFindNode(h, "root/wrap/fe/r0/row-box/memo-lbl").text; got != "m-updated" {
+					t.Fatalf("post-recovery Memo text = %q, want m-updated", got)
+				}
+			})
+		}
+	})
+
+	t.Run("V07_WithThemeForEachNestedPlainValueComponentDoesNotMisuseCandidate", func(t *testing.T) {
+		setupV07DoubleFail := func(t *testing.T) (
+			h *Headless,
+			root View,
+			paintColor *Value[Color],
+			failCanvas *atomic.Bool,
+			presented0 *frame,
+			errCursor int,
+		) {
+			t.Helper()
+			m := NewModel(func(it string) string { return it }, "r0")
+			var paintCol Value[Color]
+			var pv Value[string]
+			pv.Set("INIT")
+			paintCol.Set(RGB(0x112233))
+			extText := "A"
+			compHits := 0
+			plainComp := &v07PlainValueComp{val: &pv, ext: &extText, hits: &compHits}
+			var failCv atomic.Bool
+
+			canvasView := newView(func(*Cx) Element {
+				return Canvas(func(p *Painter) {
+					if failCv.Load() {
+						panic("boom v07 plain")
+					}
+					p.FillRect(0, 0, 16, 16, paintCol.Get(p))
+				}).ID("cv").Size(16)
+			})
+			rootView := newView(func(cx *Cx) Element {
+				_ = cx.Theme()
+				return Div().ID("root").Column().Child(
+					WithTheme(DarkTheme(), func(*Cx) Element {
+						return Div().ID("wrap").Child(
+							ForEach(m, func(_ *Cx, k string) Element {
+								if k == "r0" {
+									return Div().ID("row-box").Child(plainComp)
+								}
+								return Text(k).ID("lbl")
+							}).ID("fe"),
+						)
+					}),
+					Embed(canvasView),
+				)
+			})
+
+			hh := NewHeadless(rootView, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: true})
+			noErrors(t, hh)
+
+			// Exclude r0 & plainComp from verifyBuild tape.
+			hh.do(func() { m.Insert(1, "r1") })
+			hh.Settle()
+			noErrors(t, hh)
+			if got := truthFindNode(hh, "root/wrap/fe/r0/row-box/plain-lbl").text; got != "INIT:A" {
+				t.Fatalf("initial text = %q, want INIT:A", got)
+			}
+			var pres0 *frame
+			hh.do(func() { pres0 = hh.w.presented })
+
+			cursor := len(hh.Errors())
+			failCv.Store(true)
+			hh.do(func() {
+				extText = "CAND"
+				hh.w.invalidate(canvasView)
+			})
+			hh.Settle()
+			newErrs := hh.Errors()[cursor:]
+			if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom v07 plain" {
+				t.Fatalf("expected failure 1 error, got %v", newErrs)
+			}
+			cursor += len(newErrs)
+
+			// Failure 2: plainComp builds with candidate output "INIT:CAND" overwriting e.comps[plainComp]
+			// under candidate row output, then panics; it lacks committedBuilt so must never get retry exemption.
+			hh.do(func() {
+				hh.w.invalidate(canvasView)
+			})
+			hh.Settle()
+			newErrs = hh.Errors()[cursor:]
+			if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom v07 plain" {
+				t.Fatalf("expected failure 2 error, got %v", newErrs)
+			}
+			cursor += len(newErrs)
+			var blocked bool
+			hh.do(func() { blocked = hh.w.repaintBlocked })
+			if !blocked {
+				t.Fatal("expected repaintBlocked=true after candidate overwrite on plain Value component")
+			}
+			return hh, rootView, &paintCol, &failCv, pres0, cursor
+		}
+
+		t.Run("AutoConvergesViaBlockedRepaint", func(t *testing.T) {
+			h, _, paintColor, failCanvas, _, errCursor := setupV07DoubleFail(t)
+			defer h.Close()
+
+			// Natural paintColor update degrades via repaintBlocked to full build,
+			// committing "INIT:CAND" cleanly with zero verification errors.
+			failCanvas.Store(false)
+			h.do(func() {
+				paintColor.Set(RGB(0x44cc88))
+			})
+			h.Settle()
+			if errs := h.Errors()[errCursor:]; len(errs) != 0 {
+				t.Fatalf("unexpected errors on blocked auto-convergence: %v", errs)
+			}
+			var checkErr string
+			h.do(func() {
+				if h.w.presented.repainted {
+					checkErr = "expected full build auto-convergence, got repainted=true"
+				} else if h.w.repaintBlocked {
+					checkErr = "expected repaintBlocked=false after successful full commit"
+				}
+			})
+			if checkErr != "" {
+				t.Fatal(checkErr)
+			}
+			if got := truthFindNode(h, "root/wrap/fe/r0/row-box/plain-lbl").text; got != "INIT:CAND" {
+				t.Fatalf("auto-converged text = %q, want INIT:CAND", got)
+			}
+		})
+
+		t.Run("VerifierRejectsBypassedRepaint", func(t *testing.T) {
+			h, root, paintColor, failCanvas, presented0, errCursor := setupV07DoubleFail(t)
+			defer h.Close()
+
+			// Whitebox bypass of repaintBlocked: verifier must still reject candidate "INIT:CAND"
+			// and keep presented frame intact at "INIT:A".
+			failCanvas.Store(false)
+			h.do(func() {
+				h.w.repaintBlocked = false
+				paintColor.Set(RGB(0x44cc88))
+			})
+			h.Settle()
+			repaintErrs := h.Errors()[errCursor:]
+			if len(repaintErrs) == 0 || !strings.Contains(repaintErrs[0].Error(), "repaint full rebuild") {
+				t.Fatalf("expected repaint verification rejection for overwritten plain Value component, got %v", repaintErrs)
+			}
+			errCursor += len(repaintErrs)
+			h.do(func() {
+				if h.w.presented != presented0 {
+					t.Fatal("rejected repaint altered presented frame")
+				}
+			})
+			if got := truthFindNode(h, "root/wrap/fe/r0/row-box/plain-lbl").text; got != "INIT:A" {
+				t.Fatalf("presented frame leaked candidate text: %q", got)
+			}
+
+			// Clean full build commits latest valid state.
+			h.do(func() { h.w.invalidate(root) })
+			h.Settle()
+			if recErrs := h.Errors()[errCursor:]; len(recErrs) != 0 {
+				t.Fatalf("recovery error: %v", recErrs)
+			}
+			if got := truthFindNode(h, "root/wrap/fe/r0/row-box/plain-lbl").text; got != "INIT:CAND" {
+				t.Fatalf("recovered text = %q, want INIT:CAND", got)
+			}
+		})
+	})
+
+	t.Run("V08_NonValueViewExplicitInvalidateRejectsErroneousRepaint", func(t *testing.T) {
+		runSubcase := func(t *testing.T, targetRenderInTape bool, useTryPaint bool) {
+			extText := "old"
+			var sibVal Value[int]
+			var paintColor Value[Color]
+			paintColor.Set(RGB(0x112233))
+
+			targetView := newView(func(*Cx) Element {
+				return Text(extText).ID("tgt-txt")
+			})
+			sibView := newView(func(cx *Cx) Element {
+				return Text(fmt.Sprint(sibVal.Get(cx))).ID("sib-txt")
+			})
+			var extra Element
+			if useTryPaint {
+				extra = Div().ID("btn").Size(24).Background(RGB(0x333333)).HoverStyle(func(s *Style) { s.Background(RGB(0xaaaaaa)) })
+			} else {
+				canvasView := newView(func(*Cx) Element {
+					return Canvas(func(p *Painter) {
+						p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+					}).ID("cv").Size(16)
+				})
+				extra = Embed(canvasView)
+			}
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					Div().ID("target-host").Child(Embed(targetView)),
+					Embed(sibView),
+					extra,
+				)
+			})
+
+			h := NewHeadless(root, HeadlessOptions{Width: 280, Height: 180, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+
+			if !targetRenderInTape {
+				// Re-build sibling incrementally so targetView is kept and omitted from verifyBuild.calls.
+				h.do(func() { sibVal.Set(1) })
+				h.Settle()
+				noErrors(t, h)
+			}
+
+			var errMsg string
+			h.do(func() {
+				_, inTape := h.w.presented.verifyBuild.calls["Render:root/target-host"]
+				if inTape != targetRenderInTape {
+					errMsg = fmt.Sprintf("precondition tape Render presence=%v, want %v", inTape, targetRenderInTape)
+					return
+				}
+				if useTryPaint && h.w.presented.colorUnsafe {
+					errMsg = "expected !colorUnsafe for tryPaintFrame fixture"
+				}
+			})
+			if errMsg != "" {
+				t.Fatal(errMsg)
+			}
+
+			// Mutate external non-Value state, explicitly invalidate targetView, and simulate
+			// erroneous repaint admission via the selected channel.
+			errCursor := len(h.Errors())
+			var presentedBefore *frame
+			h.do(func() {
+				presentedBefore = h.w.presented
+				extText = "new-unrendered"
+				h.w.invalidate(targetView)
+				if useTryPaint {
+					h.w.state("root/btn").setHovered(true)
+					h.w.paintIDs = map[string]bool{"root/btn": true}
+					h.w.paintOnly = true
+					h.w.repaint = false
+				} else {
+					paintColor.Set(RGB(0x445566))
+					h.w.values.repaint = true
+					h.w.paintOnly = false
+					h.w.repaint = true
+				}
+				h.w.needsFrame = true
+				h.w.produceFrame(true)
+			})
+			errs := h.Errors()[errCursor:]
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "repaint full rebuild") ||
+				!strings.Contains(errs[0].Error(), "repaint skipped invalidated view") {
+				t.Fatalf("expected reference oracle to reject dirty non-Value view (tryPaint=%v, inTape=%v), got %v",
+					useTryPaint, targetRenderInTape, errs)
+			}
+			var presentedErr string
+			h.do(func() {
+				if h.w.presented != presentedBefore {
+					presentedErr = "erroneous repaint replaced presented frame"
+				}
+			})
+			if presentedErr != "" {
+				t.Fatal(presentedErr)
+			}
+			if got := truthFindNode(h, "root/target-host/tgt-txt").text; got != "old" {
+				t.Fatalf("erroneous repaint leaked updated text %q", got)
+			}
+		}
+
+		t.Run("TryPaintFrame_NoTargetRenderInVerifyTape", func(t *testing.T) { runSubcase(t, false, true) })
+		t.Run("TryPaintFrame_TargetRenderPresentInVerifyTape", func(t *testing.T) { runSubcase(t, true, true) })
+		t.Run("RepaintFrame_NoTargetRenderInVerifyTape", func(t *testing.T) { runSubcase(t, false, false) })
+		t.Run("RepaintFrame_TargetRenderPresentInVerifyTape", func(t *testing.T) { runSubcase(t, true, false) })
+	})
+
+	t.Run("V09_RealInvalidationRevokesVerifyRetry", func(t *testing.T) {
+		m := NewModel(func(it string) string { return it }, "r0")
+		var rowVal Value[string]
+		rowVal.Set("v0")
+		var paintColor Value[Color]
+		paintColor.Set(RGB(0x112233))
+		var failCanvas atomic.Bool
+
+		canvasView := newView(func(*Cx) Element {
+			return Canvas(func(p *Painter) {
+				if failCanvas.Load() {
+					panic("boom v09")
+				}
+				p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+			}).ID("cv").Size(16)
+		})
+		root := newView(func(cx *Cx) Element {
+			_ = cx.Theme()
+			return Div().ID("root").Column().Child(
+				WithTheme(DarkTheme(), func(*Cx) Element {
+					return Div().ID("wrap").Child(
+						ForEach(m, func(cx *Cx, k string) Element {
+							if k == "r0" {
+								return Text(rowVal.Get(cx)).ID("lbl")
+							}
+							return Text(k).ID("lbl")
+						}).ID("fe"),
+					)
+				}),
+				Embed(canvasView),
+			)
+		})
+
+		h := NewHeadless(root, HeadlessOptions{Width: 280, Height: 180, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		h.do(func() { m.Insert(1, "r1") })
+		h.Settle()
+		noErrors(t, h)
+
+		errCursor := len(h.Errors())
+		failCanvas.Store(true)
+		for range 2 {
+			h.do(func() {
+				h.w.invalidate(canvasView)
+			})
+			h.Settle()
+			newErrs := h.Errors()[errCursor:]
+			if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom v09" {
+				t.Fatalf("unexpected failure errors: %v", newErrs)
+			}
+			errCursor += len(newErrs)
+		}
+
+		// Real invalidation arrives AFTER r0 already holds dirty+retry credential -> must revoke retry!
+		var revokedErr string
+		h.do(func() {
+			var r0Comp Element
+			for _, fe := range h.w.forEaches {
+				r0Comp = fe.committedByKey["r0"].comp
+			}
+			key := valueReaderKey{root, r0Comp, valueBuild}
+			if h.w.verifyRetry == nil || h.w.verifyRetry.retry[key].output == 0 {
+				revokedErr = "precondition failed: missing verifyRetry credential after F2"
+				return
+			}
+			rowVal.Set("v1-real")
+			if _, still := h.w.verifyRetry.retry[key]; still {
+				revokedErr = "real Value.Set did not revoke verifyRetry credential"
+				return
+			}
+			// Simulate bogus repaint admission after real invalidation.
+			failCanvas.Store(false)
+			paintColor.Set(RGB(0x2266aa))
+			h.w.values.repaint = true
+			h.w.paintOnly = false
+			h.w.repaint = true
+			h.w.needsFrame = true
+			h.w.produceFrame(true)
+		})
+		if revokedErr != "" {
+			t.Fatal(revokedErr)
+		}
+		errs := h.Errors()[errCursor:]
+		if len(errs) == 0 || !strings.Contains(errs[0].Error(), "repaint full rebuild") {
+			t.Fatalf("expected repaint after real invalidation to be rejected, got %v", errs)
+		}
+		errCursor += len(errs)
+
+		// Recovery full build commits v1-real cleanly.
+		h.do(func() { h.w.invalidate(canvasView) })
+		h.Settle()
+		if recErrs := h.Errors()[errCursor:]; len(recErrs) != 0 {
+			t.Fatalf("recovery error: %v", recErrs)
+		}
+		if got := truthFindNode(h, "root/wrap/fe/r0/lbl").text; got != "v1-real" {
+			t.Fatalf("recovered text = %q, want v1-real", got)
+		}
+	})
+
+	t.Run("V10_UnnotifiedValueVersionBumpReportsObsoleteValueVersion", func(t *testing.T) {
+		var txt Value[string]
+		txt.Set("v0")
+		var paintColor Value[Color]
+		paintColor.Set(RGB(0x112233))
+
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				Text(txt.Get(cx)).ID("lbl"),
+				Canvas(func(p *Painter) {
+					p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+				}).ID("cv").Size(16),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		errCursor := len(h.Errors())
+		h.do(func() {
+			// Bypass invalidation: directly mutate underlying value + bump version.
+			txt.value = "sneaky"
+			txt.source.version++
+			paintColor.Set(RGB(0x445566))
+		})
+		h.Settle()
+		errs := h.Errors()[errCursor:]
+		if len(errs) == 0 || !strings.Contains(errs[0].Error(), "obsolete Value version") {
+			t.Fatalf("expected obsolete Value version error, got %v", errs)
+		}
+	})
+
+	t.Run("V11_UnnotifiedModelNotifierKeysRowVersionRejectedOnRepaint", func(t *testing.T) {
+		t.Run("UnnotifiedNotifierSwitch", func(t *testing.T) {
+			mA := NewModel(func(it string) string { return it }, "r0")
+			mB := NewModel(func(it string) string { return it }, "r0")
+			proxy := &v11NotifierProxyModel{target: mA}
+			var paintColor Value[Color]
+			paintColor.Set(RGB(0x112233))
+
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					ForEach[string](proxy, func(_ *Cx, k string) Element {
+						return Text(k).ID("lbl")
+					}).ID("fe"),
+					Canvas(func(p *Painter) {
+						p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+					}).ID("cv").Size(16),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+
+			errCursor := len(h.Errors())
+			h.do(func() {
+				proxy.target = mB
+				paintColor.Set(RGB(0x334455))
+			})
+			h.Settle()
+			errs := h.Errors()[errCursor:]
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "incremental verification") {
+				t.Fatalf("expected unnotified notifier switch on repaint to be rejected, got %v", errs)
+			}
+		})
+
+		t.Run("UnnotifiedKeyOrderChange", func(t *testing.T) {
+			km := &v11SwapKeyedModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
+			var paintColor Value[Color]
+			paintColor.Set(RGB(0x112233))
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					ForEach[string](km, func(_ *Cx, k string) Element {
+						return Text(k).ID("lbl")
+					}).ID("fe"),
+					Canvas(func(p *Painter) {
+						p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+					}).ID("cv").Size(16),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+
+			errCursor := len(h.Errors())
+			h.do(func() {
+				km.items[0], km.items[1] = km.items[1], km.items[0]
+				paintColor.Set(RGB(0x334455))
+			})
+			h.Settle()
+			errs := h.Errors()[errCursor:]
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "incremental verification") {
+				t.Fatalf("expected unnotified key swap on repaint to be rejected, got %v", errs)
+			}
+		})
+
+		t.Run("UnnotifiedRowVersionChange", func(t *testing.T) {
+			km := &v11SwapKeyedModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
+			var paintColor Value[Color]
+			paintColor.Set(RGB(0x112233))
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					ForEach[string](km, func(_ *Cx, k string) Element {
+						return Text(k).ID("lbl")
+					}).ID("fe"),
+					Canvas(func(p *Painter) {
+						p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+					}).ID("cv").Size(16),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+
+			errCursor := len(h.Errors())
+			h.do(func() {
+				km.vers[0]++
+				paintColor.Set(RGB(0x334455))
+			})
+			h.Settle()
+			errs := h.Errors()[errCursor:]
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "incremental verification") {
+				t.Fatalf("expected unnotified rowVersion bump on repaint to be rejected, got %v", errs)
+			}
+		})
+	})
+
+	t.Run("V12_AnomalousForEachFullRebuildDetected", func(t *testing.T) {
+		m := NewModel(func(it string) string { return it }, "r0", "r1")
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				ForEach(m, func(_ *Cx, k string) Element {
+					return Text(k).ID("lbl")
+				}).ID("fe"),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		errCursor := len(h.Errors())
+		h.do(func() {
+			for _, s := range h.w.forEaches {
+				s.committedLocalGen = 99
+			}
+			h.w.dropViewBuild(h.w.views[root])
+			h.w.markDirty()
+		})
+		h.Settle()
+		errs := h.Errors()[errCursor:]
+		if len(errs) == 0 || !strings.Contains(errs[0].Error(), "ran full row rebuild while enclosing closure output was unchanged") {
+			t.Fatalf("expected forEachFull anomaly error, got %v", errs)
+		}
+	})
+
+	t.Run("V13_SuccessfulFullCommitClearsPriorRetryLedger", func(t *testing.T) {
+		m := NewModel(func(it string) string { return it }, "r0")
+		var paintColor Value[Color]
+		paintColor.Set(RGB(0x112233))
+		var failCanvas atomic.Bool
+
+		canvasView := newView(func(*Cx) Element {
+			return Canvas(func(p *Painter) {
+				if failCanvas.Load() {
+					panic("boom v13")
+				}
+				p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+			}).ID("cv").Size(16)
+		})
+		root := newView(func(cx *Cx) Element {
+			_ = cx.Theme()
+			return Div().ID("root").Column().Child(
+				WithTheme(DarkTheme(), func(*Cx) Element {
+					return Div().ID("wrap").Child(
+						ForEach(m, func(_ *Cx, k string) Element {
+							return Text(k).ID("lbl")
+						}).ID("fe"),
+					)
+				}),
+				Embed(canvasView),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 280, Height: 180, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		h.do(func() { m.Insert(1, "r1") })
+		h.Settle()
+		noErrors(t, h)
+
+		errCursor := len(h.Errors())
+		failCanvas.Store(true)
+		for range 2 {
+			h.do(func() {
+				h.w.invalidate(canvasView)
+			})
+			h.Settle()
+			errCursor += len(h.Errors()[errCursor:])
+		}
+		failCanvas.Store(false)
+
+		// Recover via full build -> clears previous retry ledger.
+		h.do(func() { m.Insert(2, "r2") })
+		h.Settle()
+		if recErrs := h.Errors()[errCursor:]; len(recErrs) != 0 {
+			t.Fatalf("recovery errored: %v", recErrs)
+		}
+
+		// Artificially set r0.dirty = true after clean commit and force repaint:
+		// must reject because old retry ledger entries were cleared at full commit.
+		var ledgerErr string
+		h.do(func() {
+			if h.w.verifyRetry != nil && len(h.w.verifyRetry.retry) != 0 {
+				ledgerErr = fmt.Sprintf("expected empty verifyRetry after full commit, got %d", len(h.w.verifyRetry.retry))
+				return
+			}
+			var r0Comp Element
+			for _, fe := range h.w.forEaches {
+				r0Comp = fe.committedByKey["r0"].comp
+			}
+			e := h.w.views[root]
+			r := e.comps[r0Comp]
+			r.dirty = true
+			e.comps[r0Comp] = r
+			paintColor.Set(RGB(0x778899))
+			h.w.paintOnly = false
+			h.w.repaint = true
+			h.w.needsFrame = true
+			h.w.produceFrame(true)
+		})
+		if ledgerErr != "" {
+			t.Fatal(ledgerErr)
+		}
+		errs := h.Errors()[errCursor:]
+		if len(errs) == 0 || !strings.Contains(errs[0].Error(), "repaint full rebuild") {
+			t.Fatalf("expected bogus dirty row after clean commit to fail repaint verify, got %v", errs)
+		}
+	})
+
+	t.Run("V14_TryPaintFrameAndRepaintFramePassValidAndRejectInvalidAfterDoubleFailure", func(t *testing.T) {
+		t.Run("TryPaintFrameChannel", func(t *testing.T) {
+			m := NewModel(func(it string) string { return it }, "r0")
+			failStyle := false
+			faultView := newView(func(*Cx) Element {
+				return Div().ID("fault-box").Size(16).PaintStyle(func(_ FrameClock, _ *Style) {
+					if failStyle {
+						panic("boom v14a paintstyle")
+					}
+				})
+			})
+			root := newView(func(cx *Cx) Element {
+				_ = cx.Theme()
+				return Div().ID("root").Column().Child(
+					Div().ID("btn").Size(24).Background(RGB(0x333333)).HoverStyle(func(s *Style) { s.Background(RGB(0xaabbcc)) }),
+					WithTheme(DarkTheme(), func(*Cx) Element {
+						return Div().ID("wrap").Child(
+							ForEach(m, func(_ *Cx, k string) Element {
+								return Text(k).ID("lbl")
+							}).ID("fe"),
+						)
+					}),
+					Embed(faultView),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 220, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+			h.do(func() { m.Insert(1, "r1") })
+			h.Settle()
+			noErrors(t, h)
+
+			errCursor := len(h.Errors())
+			failStyle = true
+			for range 2 {
+				h.do(func() { h.w.invalidate(faultView) })
+				h.Settle()
+				newErrs := h.Errors()[errCursor:]
+				if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom v14a paintstyle" {
+					t.Fatalf("unexpected v14a failure errors: %v", newErrs)
+				}
+				errCursor += len(newErrs)
+			}
+			failStyle = false
+
+			var pass0 uint64
+			h.do(func() { pass0 = h.w.passSeq })
+			if err := h.Hover("root/btn"); err != nil {
+				t.Fatal(err)
+			}
+			if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+				t.Fatalf("valid tryPaintFrame after double failure errored: %v", newErrs)
+			}
+			var ch1Err string
+			h.do(func() {
+				if !h.w.presented.repainted || h.w.passSeq != pass0 {
+					ch1Err = fmt.Sprintf("expected tryPaintFrame without passSeq change (%d -> %d)", pass0, h.w.passSeq)
+				}
+			})
+			if ch1Err != "" {
+				t.Fatal(ch1Err)
+			}
+
+			// Real invalidation on r0 -> bogus tryPaintFrame must be rejected.
+			h.do(func() {
+				m.Set(0, "r0-changed")
+				h.w.state("root/btn").setHovered(false)
+				h.w.paintIDs = map[string]bool{"root/btn": true}
+				h.w.paintOnly = true
+				h.w.repaint = false
+				h.w.needsFrame = true
+				h.w.produceFrame(true)
+			})
+			errs := h.Errors()[errCursor:]
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "repaint full rebuild") {
+				t.Fatalf("invalid tryPaintFrame after real invalidation was not rejected: %v", errs)
+			}
+		})
+
+		t.Run("RepaintFrameChannel", func(t *testing.T) {
+			m := NewModel(func(it string) string { return it }, "r0")
+			var paintColor Value[Color]
+			paintColor.Set(RGB(0x112233))
+			var failCanvas atomic.Bool
+
+			canvasView := newView(func(*Cx) Element {
+				return Canvas(func(p *Painter) {
+					if failCanvas.Load() {
+						panic("boom v14b")
+					}
+					p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+				}).ID("cv").Size(16)
+			})
+			root := newView(func(cx *Cx) Element {
+				_ = cx.Theme()
+				return Div().ID("root").Column().Child(
+					WithTheme(DarkTheme(), func(*Cx) Element {
+						return Div().ID("wrap").Child(
+							ForEach(m, func(_ *Cx, k string) Element {
+								return Text(k).ID("lbl")
+							}).ID("fe"),
+						)
+					}),
+					Embed(canvasView),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 220, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+			h.do(func() { m.Insert(1, "r1") })
+			h.Settle()
+			noErrors(t, h)
+
+			errCursor := len(h.Errors())
+			failCanvas.Store(true)
+			for range 2 {
+				h.do(func() { h.w.invalidate(canvasView) })
+				h.Settle()
+				newErrs := h.Errors()[errCursor:]
+				if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom v14b" {
+					t.Fatalf("unexpected v14b failure errors: %v", newErrs)
+				}
+				errCursor += len(newErrs)
+			}
+			failCanvas.Store(false)
+
+			var pass0 uint64
+			h.do(func() {
+				pass0 = h.w.passSeq
+				paintColor.Set(RGB(0x22cc88))
+			})
+			h.Settle()
+			if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+				t.Fatalf("valid repaintFrame after double failure errored: %v", newErrs)
+			}
+			var ch2Err string
+			h.do(func() {
+				if !h.w.presented.repainted || h.w.passSeq != pass0 {
+					ch2Err = fmt.Sprintf("expected repaintFrame without passSeq change (%d -> %d)", pass0, h.w.passSeq)
+				}
+			})
+			if ch2Err != "" {
+				t.Fatal(ch2Err)
+			}
+
+			// Real invalidation on r0 -> bogus repaintFrame must be rejected.
+			h.do(func() {
+				m.Set(0, "r0-changed")
+				paintColor.Set(RGB(0x554433))
+				h.w.values.repaint = true
+				h.w.paintOnly = false
+				h.w.repaint = true
+				h.w.needsFrame = true
+				h.w.produceFrame(true)
+			})
+			errs := h.Errors()[errCursor:]
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "repaint full rebuild") {
+				t.Fatalf("invalid repaintFrame after real invalidation was not rejected: %v", errs)
+			}
+		})
+	})
+}
+
+func TestTruthIsolationHotStructSizesZeroBloat(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 || frameMetricsEnabled {
+		t.Skip("64-bit non-metrics struct layout check")
+	}
+	// Pre-R6 baseline sizes: every padding-resident flag and verifyRetry group
+	// must add 0 bytes across viewBuildCache, viewEntry, builtComponent,
+	// windowRuntime, forEachRowEntry, and forEachSlot.
+	type preR6ViewBuildCacheLayout struct {
+		root              *node
+		view              View
+		component         Element
+		input             viewBuildInput
+		rendered          uint64
+		output            uint64
+		safe              bool
+		stale             bool
+		reads             []stateRead
+		valueBoundaries   int
+		outer             *viewBuildCache
+		more              []*viewBuildCache
+		views             []*viewBuildCache
+		inner             []*viewBuildCache
+		verify            *verifyViewTape
+		check             []viewState
+		used              uint64
+		stagedMotionPass  uint64
+		private           bool
+		hasImages         bool
+		hasSourceImages   bool
+		hasVectorIcons    bool
+		hasRadioTargets   bool
+		hasToolbars       bool
+		hasMountedActions bool
+		hasThemeScopes    bool
+		toolbars          []*toolbarMeta
+		toolbarItem       *toolbarItemMeta
+		toolbarWrapper    *toolbarWrapperSpec
+		images            []*nodeSlot
+		imageEpoch        uint64
+		sourceImages      []imageBinding
+		vectorIcons       []vectorIconBinding
+		mountedActions    []*actionMeta
+		themeBoundaries   []themeScopeBoundary
+		radioTarget       frameRadioTarget
+		radio             *viewRadioCache
+	}
+	type preR6ViewEntryLayout struct {
+		viewMetrics
+		view            View
+		build           *viewBuildCache
+		el              Element
+		seen            uint64
+		scope           string
+		readDirection   LayoutDirection
+		direction       LayoutDirection
+		windowDeps      viewWindowDeps
+		dirty           bool
+		calendarReading bool
+		readTheme       bool
+		themeSnapshot   *Theme
+		pass            uint64
+		rendered        uint64
+		output          uint64
+		comps           map[Element]builtComponent
+		nodes           nodeHint
+	}
+	type preR6BuiltComponentLayout struct {
+		componentMetrics
+		build         *viewBuildCache
+		parentOutput  uint64
+		output        uint64
+		dirty         bool
+		readTheme     bool
+		el            Element
+		scope         string
+		readDirection LayoutDirection
+		direction     LayoutDirection
+		theme         *Theme
+		seenPass      uint64
+		seen          uint64
+	}
+	type preR6WindowRuntimeLayout struct {
+		metricsState
+		app       *App
+		handle    *Window
+		id        string
+		title     string
+		direction LayoutDirection
+		root      View
+
+		values             windowValues
+		verifyValueReaders *windowValues
+		views              map[View]*viewEntry
+		states             map[string]*elemState
+		tree               *layout.Tree
+		layerTree          *layout.Tree
+
+		verifyIncremental                    bool
+		verify                               *verifyPass
+		verifyNotify                         bool
+		twins                                bool
+		rechecking                           bool
+		recheckingDerivedReuse               bool
+		reruns                               uint64
+		rerunning                            atomic.Uint64
+		notifyTwins                          map[any]notifyTwin
+		notifyReported                       map[any]uint64
+		notifyUnstable                       map[string]bool
+		compTwins                            map[compSlot]Element
+		compOrders                           map[compOrder]int
+		slots                                map[layoutKey]*nodeSlot
+		changed                              []*nodeSlot
+		fresh                                []*nodeSlot
+		dropBuf                              []*node
+		committedPass                        uint64
+		layoutEnv                            layoutEnvironment
+		layoutStale                          bool
+		layoutVersion                        uint64
+		frameNodes                           nodeHint
+		reusedViews, rebuiltViews, keptViews int
+		componentPaths, componentFallbacks   int
+		pathViews                            int
+		restyledReaders, keptReaders         int
+		reusedElems                          int
+		keptGroups                           int
+		memoDeps                             []stateRead
+		memoInner                            []*elemMemo
+		radioScratch                         radioBuildScratch
+		fieldScratch                         fieldBuildScratch
+		outputs                              uint64
+		sem                                  semBuilder
+		anonymousWarnings                    *anonymousWarnings
+
+		gen                                       uint64
+		live                                      liveLedger
+		componentSites                            map[componentSite]*componentSite
+		managedComponents                         map[*viewEntry]map[Element]bool
+		componentChildren                         map[*viewEntry]map[uint64]map[Element]struct{}
+		retiredChildren                           []componentChildren
+		dynamicComponents                         map[*viewBuildCache]map[componentUse]struct{}
+		newDynamicBuilds                          []*viewBuildCache
+		componentCacheVisits, componentLifeVisits int
+		newComponents                             []componentUse
+		layerComponents                           map[componentUse]struct{}
+		skipSlots                                 map[skipSlotKey]*skipSlot
+		stagedSkips                               []*skipSlot
+		forEaches                                 map[forEachSlotKey]*forEachSlot
+		stagedForEaches                           []*forEachSlot
+		activeBuilder                             *builder
+		interPass                                 *interPassRecord
+		deferredErrs                              []error
+		keyedUses                                 map[keyedOwner]map[keyedKey]struct{}
+		retiredKeys                               []keyedKey
+		sizeReports                               []*node
+		areaIDs                                   []string
+		decoIDs                                   []string
+		presented                                 *frame
+		mountedActions                            map[string]windowAction
+		calendar                                  *windowCalendar
+		semRev                                    uint64
+		needsFrame                                bool
+		republishAX                               bool
+		paintOnly                                 bool
+		paintIDs                                  map[string]bool
+		paintStyles                               map[string]preparedPaintStyle
+		verifyPaintFallback                       map[string][]verifyCall
+
+		styleDirty              map[string]uint64
+		styleSeq, styleFrameSeq uint64
+		restyle                 map[string]restyleEntry
+		restyleOff              bool
+		dropStyleWatch          string
+		renders                 int
+		layouts                 int
+		building                bool
+		passSeq                 uint64
+
+		keyed map[keyedKey]*keyedEntry
+
+		focus         string
+		focusBefore   string
+		focusWant     string
+		toolbarFocus  map[string]string
+		tabClose      tabCloseRecord
+		modalFocus    []modalReturn
+		revealFocus   bool
+		focusVisible  bool
+		composing     bool
+		preedit       string
+		preeditCaret  int
+		compRevision  uint64
+		editEpochSeq  uint64
+		capture       string
+		dragStart     Point
+		areaDrag      areaSelectionDrag
+		textClick     pendingTextClick
+		textClickGen  uint64
+		suppressPress bool
+		linkPress     struct {
+			id string
+			at Point
+		}
+		scrollDrag             string
+		scrollGrab             float32
+		scrollDragX            bool
+		scrollbarTimer         func()
+		scrollbarAt            time.Time
+		scrollbarVisualPending bool
+		scrollbarVisualEpoch   uint64
+		scrollbarFlashes       []scrollbarFlash
+		scrollbarFlashesGen    uint64
+		hoverChain             []string
+		pointerPos             Point
+		pointerIn              bool
+		pointerMods            Modifiers
+		accessibleText         *fieldTextCache
+		lastTextInput          textInputSyncState
+		keyCapture             bool
+		typed                  typeahead
+		dnd                    *dndState
+		wheelLatch             [2]string
+		wheelScrolled          bool
+		onCloseRequest         func(cx *Cx) bool
+		onClosed               func()
+		focusAsked             string
+		scrollAsk              []scrollRequest
+		scrollCommands         []scrollCommand
+		scrollMotions          map[string]scrollMotion
+		scrollBuild            *scrollTrial
+		scrollAdvancing        bool
+		selectUnit             selectUnit
+		selectionOwner         string
+		refAsk                 refRequests
+		paths                  *pathCache
+		pathDerived            *paint.PathDerivedCache
+
+		width, height, scale      float32
+		bufferWidth, bufferHeight int
+		minWidth, minHeight       float32
+		maxWidth, maxHeight       float32
+		fixedSize                 bool
+		normalWidth, normalHeight float32
+		winState                  Value[WindowState]
+		winActive                 Value[bool]
+		restoreState              WindowState
+		preFullScreenState        WindowState
+		pendingInitialState       WindowState
+		placement                 string
+		onGeometryChange          func(*Cx)
+		onActiveChange            func(*Cx)
+		geometryDirty             bool
+		geometryFlushQueued       bool
+		headlessReqs              []headlessStateReq
+		headlessReqQueued         bool
+
+		plat                 platform.Window
+		surface              gpuSurface
+		surfaceConfigPending bool
+		closed               bool
+		pending              atomic.Int32
+		imageBusy            atomic.Int32
+		sourceSubscriptions  *imageSubscriptions
+		iconBusy             atomic.Int32
+		iconSubscriptions    *vectorIconSubscriptions
+		canvasImages         canvasImageTracker
+		tasks                map[taskKey]*task
+
+		titleBar            *titleBarState
+		placeWindowControls bool
+
+		visible platform.VisibleArea
+
+		display        platform.FrameInfo
+		frameTime      time.Time
+		frameFixed     bool
+		frameCallbacks frameCallbackQueue
+
+		waiters              []*waiter
+		commitPhase          uint8
+		postCommitFocusDepth uint8
+		postCommit           []postCommitEvent
+		animating            bool
+		animOnly             bool
+		animBackpressured    bool
+		repaint              bool
+		animViews            []View
+		delayWakeTimer       func()
+		delayWakeAt          time.Time
+		delayWakePending     bool
+		animThrottleTimer    func()
+		animThrottleAt       time.Time
+		lastAnimThrottleAt   time.Time
+		animThrottledPending bool
+		shared               map[string]*sharedLayout
+		released             *releasedDrag
+
+		toasts      []*toastEntry
+		toastSeq    int
+		middlePress string
+
+		tooltip      string
+		tipCandidate string
+		tipGen       uint64
+		tipCancel    func()
+		tipSuspended bool
+
+		dismissed              map[*node]bool
+		dismissedIn            *frame
+		popoverWarned          []popoverWarnEntry
+		popoverFocus           []popoverFocusEntry
+		toolbarWarned          []toolbarWarnEntry
+		pendingToolbarWarn     []toolbarWarnEntry
+		toolbarBuf             []builtToolbar
+		openToolbarMenus       []string
+		lentBuf                map[*node]struct{}
+		menuByKey              bool
+		menuAfterIME           string
+		menuBarFocus           *menuBarFocus
+		builtinTextMenus       []string
+		builtinTextMenusSynced bool
+
+		visualGen               uint64
+		lastReceiptGen          uint64
+		visualStale             bool
+		offThreadSurface        bool
+		surfaceState            windowSurfaceState
+		surfaceGen              uint64
+		surfaceRetries          int
+		cancelSurfaceRetry      func()
+		awaitingRecoveryPresent bool
+		lastSurfaceErr          *GPUError
+		syncResizePending       bool
+		producingFrame          bool
+		reentrantFrameAsked     bool
+		pendingTrayClose        bool
+		pendingTrayCloseGen     uint64
+		retryPending            bool
+		ownFrameAsked           bool
+		discreteInputPending    bool
+		fullDirtySeq            uint64
+		cancelOcclusionRetry    func()
+
+		hidden, platHidden bool
+		detached           bool
+
+		hosts           map[string]*hostState
+		hostOrder       []string
+		lastHosts       []platform.HostSpec
+		hostImages      []uint64
+		nextHostImages  []uint64
+		hostFrames      [2]pendingHostFrame
+		hostLatestGen   uint64
+		hostSyncEpoch   uint64
+		closedHosts     map[string]bool
+		failedHosts     map[string]bool
+		hostSpecHistory [][]platform.HostSpec
+		syncCalls       int
+		hostUnsupported bool
+		hostHover       string
+		hostCapture     string
+		hostCaptureBtn  platform.MouseButton
+		hostScrollLatch [2]string
+		trayPanel       *trayPanel
+		fitPanel        fitPanelLayout
+		fitPanelWant    float32
+		ctx             context.Context
+		cancel          context.CancelFunc
+
+		parent             *windowRuntime
+		children           []*windowRuntime
+		verifySource       *windowRuntime
+		kind               WindowKind
+		modality           WindowModality
+		modalFilePanels    int
+		filePanelSeq       int
+		filePanelCancels   map[int]func()
+		modalBlocked       bool
+		hiddenByParent     bool
+		closing            bool
+		unblockingForClose bool
+	}
+
+	if got, want := unsafe.Sizeof(viewBuildCache{}), unsafe.Sizeof(preR6ViewBuildCacheLayout{}); got != want {
+		t.Fatalf("unsafe.Sizeof(viewBuildCache{}) = %d, want baseline %d (0 B bloat)", got, want)
+	}
+	if got, want := unsafe.Sizeof(viewEntry{}), unsafe.Sizeof(preR6ViewEntryLayout{}); got != want {
+		t.Fatalf("unsafe.Sizeof(viewEntry{}) = %d, want baseline %d (0 B bloat)", got, want)
+	}
+	if got, want := unsafe.Sizeof(builtComponent{}), unsafe.Sizeof(preR6BuiltComponentLayout{}); got != want {
+		t.Fatalf("unsafe.Sizeof(builtComponent{}) = %d, want baseline %d (0 B bloat)", got, want)
+	}
+	if got, want := unsafe.Sizeof(windowRuntime{}), unsafe.Sizeof(preR6WindowRuntimeLayout{}); got != want {
+		t.Fatalf("unsafe.Sizeof(windowRuntime{}) = %d, want baseline %d (0 B bloat)", got, want)
+	}
+	t.Logf("hot structs (B): viewBuildCache=%d viewEntry=%d builtComponent=%d windowRuntime=%d forEachRowEntry=%d forEachSlot=%d",
+		unsafe.Sizeof(viewBuildCache{}), unsafe.Sizeof(viewEntry{}),
+		unsafe.Sizeof(builtComponent{}), unsafe.Sizeof(windowRuntime{}),
+		unsafe.Sizeof(forEachRowEntry{}), unsafe.Sizeof(forEachSlot{}))
+	_ = slices.Equal([]int{1}, []int{1})
+}
+
+func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T) {
+	modes := []struct {
+		name   string
+		verify bool
+	}{
+		{"prod", false},
+		{"verify", true},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			if !mode.verify {
+				t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+			}
+
+			t.Run("R1_NotifyViewRenderPanicThenPaintValueAutoRebuilds", func(t *testing.T) {
+				plat := &pcTestPlatform{}
+				a := newApp(plat, pcTestFonts(t))
+				a.SetQuitOnLastWindowClosed(false)
+				var errs []error
+				a.OnError(func(err error) { errs = append(errs, err) })
+
+				extText := "v1"
+				failRender := false
+				var paintColor Value[Color]
+				paintColor.Set(RGB(0x112233))
+
+				targetView := newView(func(cx *Cx) Element {
+					if failRender {
+						panic("boom r1 render panic")
+					}
+					return Text(extText).ID("tgt")
+				})
+				root := newView(func(cx *Cx) Element {
+					return Div().ID("root").Column().Child(
+						Div().ID("paint-box").Size(24).PaintStyle(func(at FrameClock, s *Style) {
+							s.Background(paintColor.Get(at))
+						}),
+						Embed(targetView),
+					)
+				})
+				win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, root)
+				win.rt.verifyIncremental = mode.verify
+				defer a.shutdown()
+				pw := plat.windows[len(plat.windows)-1]
+
+				pw.handler.Frame(platform.FrameInfo{})
+				if len(errs) != 0 {
+					t.Fatalf("unexpected initial errors: %v", errs)
+				}
+				if got := win.rt.presented.byID.get("root/tgt").text; got != "v1" {
+					t.Fatalf("initial text = %q, want v1", got)
+				}
+
+				// NotifyView + Render panic on frame 2 -> targetView stays dirty and repaintBlocked=true.
+				extText = "v2"
+				failRender = true
+				win.rt.invalidate(targetView)
+				pw.handler.Frame(platform.FrameInfo{})
+				if len(errs) != 1 {
+					t.Fatalf("expected 1 render panic error, got %v", errs)
+				}
+				if !win.rt.repaintBlocked || !win.rt.views[targetView].dirty {
+					t.Fatalf("expected repaintBlocked=true targetView.dirty=true, got blocked=%v dirty=%v",
+						win.rt.repaintBlocked, win.rt.views[targetView].dirty)
+				}
+				if got := win.rt.presented.byID.get("root/tgt").text; got != "v1" {
+					t.Fatalf("failed render altered presented text: %q", got)
+				}
+
+				// Disarm panic and perform pure PaintStyle Value update -> automatic full build recovers targetView.
+				failRender = false
+				paintColor.Set(RGB(0x2266aa))
+				pw.handler.Frame(platform.FrameInfo{})
+				if len(errs) != 1 {
+					t.Fatalf("unexpected errors on recovery frame: %v", errs)
+				}
+				if win.rt.presented.repainted {
+					t.Fatal("expected full build convergence, got repainted=true")
+				}
+				if win.rt.repaintBlocked {
+					t.Fatal("expected repaintBlocked cleared after full build commit")
+				}
+				if got := win.rt.presented.byID.get("root/tgt").text; got != "v2" {
+					t.Fatalf("recovered text = %q, want v2", got)
+				}
+			})
+
+			t.Run("R2_DirtyViewAFailsBeforeDirtyViewB_NextNaturalFrameRebuildsB", func(t *testing.T) {
+				extB := "b1"
+				failA := false
+				var paintColor Value[Color]
+				paintColor.Set(RGB(0x112233))
+
+				viewB := newView(func(cx *Cx) Element {
+					return Text(extB).ID("b-lbl")
+				})
+				viewA := newView(func(cx *Cx) Element {
+					return &boundaryCallback{build: func(*Cx) Element {
+						if failA {
+							panic("boom r2 viewA build")
+						}
+						return Div().ID("a-ok").Size(10)
+					}}
+				})
+				root := newView(func(cx *Cx) Element {
+					return Div().ID("root").Column().Child(
+						Button("trigger", "Trigger").OnClick(func(cx *Cx) {
+							extB = "b2"
+							failA = true
+							cx.NotifyView(viewB)
+							cx.NotifyView(viewA)
+						}),
+						Div().ID("paint-box").Size(24).PaintStyle(func(at FrameClock, s *Style) {
+							s.Background(paintColor.Get(at))
+						}),
+						Embed(viewA),
+						Embed(viewB),
+					)
+				})
+				h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: mode.verify})
+				defer h.Close()
+				noErrors(t, h)
+
+				errCursor := len(h.Errors())
+				if err := h.Click("root/trigger"); err != nil {
+					t.Fatal(err)
+				}
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
+					t.Fatalf("expected 1 failure from viewA, got %v", newErrs)
+				}
+				errCursor = len(h.Errors())
+				var postErr string
+				h.do(func() {
+					if !h.w.repaintBlocked {
+						postErr = "expected repaintBlocked=true when dirty viewB went unvisited"
+					} else if !h.w.views[viewB].dirty {
+						postErr = "expected viewB.dirty=true preserved across viewA failure"
+					} else if h.w.needsFrame {
+						postErr = "expected idle needsFrame=false after Build panic"
+					}
+				})
+				if postErr != "" {
+					t.Fatal(postErr)
+				}
+
+				failA = false
+				h.do(func() { paintColor.Set(RGB(0x11aa44)) })
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+					t.Fatalf("unexpected recovery errors: %v", newErrs)
+				}
+				var checkErr string
+				h.do(func() {
+					if h.w.presented.repainted || h.w.repaintBlocked {
+						checkErr = fmt.Sprintf("expected full convergence reset block, got repainted=%v blocked=%v",
+							h.w.presented.repainted, h.w.repaintBlocked)
+					}
+				})
+				if checkErr != "" {
+					t.Fatal(checkErr)
+				}
+				if got := truthFindNode(h, "root/b-lbl").text; got != "b2" {
+					t.Fatalf("viewB text = %q, want b2", got)
+				}
+			})
+
+			t.Run("R3_OrdinaryValueComponentInvalidatedBeforeFailureAutoRebuilds", func(t *testing.T) {
+				var compVal Value[string]
+				compVal.Set("c1")
+				extText := "init"
+				compHits := 0
+				plainComp := &v07PlainValueComp{val: &compVal, ext: &extText, hits: &compHits}
+				failA := false
+				var paintColor Value[Color]
+				paintColor.Set(RGB(0x112233))
+
+				viewA := newView(func(cx *Cx) Element {
+					return &boundaryCallback{build: func(*Cx) Element {
+						if failA {
+							panic("boom r3 viewA build")
+						}
+						return Div().ID("a-ok").Size(10)
+					}}
+				})
+				compHost := newView(func(cx *Cx) Element {
+					return Div().ID("comp-host").Child(plainComp)
+				})
+				root := newView(func(cx *Cx) Element {
+					return Div().ID("root").Column().Child(
+						Button("trigger", "Trigger").OnClick(func(cx *Cx) {
+							failA = true
+							compVal.Set("c2")
+							cx.NotifyView(viewA)
+						}),
+						Div().ID("paint-box").Size(24).PaintStyle(func(at FrameClock, s *Style) {
+							s.Background(paintColor.Get(at))
+						}),
+						Embed(viewA),
+						Embed(compHost),
+					)
+				})
+				h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: mode.verify})
+				defer h.Close()
+				noErrors(t, h)
+
+				errCursor := len(h.Errors())
+				if err := h.Click("root/trigger"); err != nil {
+					t.Fatal(err)
+				}
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
+					t.Fatalf("expected 1 failure from viewA, got %v", newErrs)
+				}
+				errCursor = len(h.Errors())
+				var postErr string
+				h.do(func() {
+					hc := h.w.views[compHost]
+					r := hc.comps[plainComp]
+					if !h.w.repaintBlocked || !r.dirty || !r.committed {
+						postErr = fmt.Sprintf("expected blocked dirty committed component: blocked=%v r=%+v", h.w.repaintBlocked, r)
+					}
+				})
+				if postErr != "" {
+					t.Fatal(postErr)
+				}
+				if got := truthFindNode(h, "root/comp-host/plain-lbl").text; got != "c1:init" {
+					t.Fatalf("failed frame leaked component text: %q", got)
+				}
+
+				failA = false
+				h.do(func() { paintColor.Set(RGB(0x3377bb)) })
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+					t.Fatalf("unexpected recovery error: %v", newErrs)
+				}
+				var convErr string
+				h.do(func() {
+					if h.w.presented.repainted || h.w.repaintBlocked {
+						convErr = fmt.Sprintf("expected full build reset block, got repainted=%v blocked=%v",
+							h.w.presented.repainted, h.w.repaintBlocked)
+					}
+				})
+				if convErr != "" {
+					t.Fatal(convErr)
+				}
+				if got := truthFindNode(h, "root/comp-host/plain-lbl").text; got != "c2:init" {
+					t.Fatalf("rebuilt component text = %q, want c2:init", got)
+				}
+			})
+
+			t.Run("R4_HoverAnimationTickDelayWakeCannotBypassRepaintBlocked", func(t *testing.T) {
+				for _, source := range []string{"hover", "animation_tick", "delay_wake"} {
+					t.Run(source, func(t *testing.T) {
+						extB := "before"
+						failA := false
+						var animCol Value[Color]
+						var delayCol Value[Color]
+						animCol.Set(RGB(0x111111))
+						delayCol.Set(RGB(0x111111))
+
+						viewA := newView(func(cx *Cx) Element {
+							return &boundaryCallback{build: func(*Cx) Element {
+								if failA {
+									panic("boom r4")
+								}
+								return Div().ID("a-ok").Size(10)
+							}}
+						})
+						viewB := newView(func(cx *Cx) Element {
+							return Text(extB).ID("b-lbl")
+						})
+						root := newView(func(cx *Cx) Element {
+							return Div().ID("root").Column().Child(
+								Div().ID("hover-box").Size(28).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
+									s.Background(RGB(0x999999))
+								}),
+								Div().ID("anim-box").Size(20).Background(animCol.Get(cx)).Transition(200*time.Millisecond),
+								Div().ID("delay-box").Size(20).Background(delayCol.Get(cx)).Transition(100*time.Millisecond).Delay(100*time.Millisecond),
+								Button("arm", "Arm").OnClick(func(cx *Cx) {
+									extB = "after-" + source
+									failA = true
+									cx.NotifyView(viewB)
+									cx.NotifyView(viewA)
+								}),
+								Embed(viewA),
+								Embed(viewB),
+							)
+						})
+
+						h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 240, ManualClock: true, verifyIncremental: mode.verify})
+						defer h.Close()
+						noErrors(t, h)
+
+						switch source {
+						case "animation_tick":
+							h.do(func() { animCol.Set(RGB(0x22cc44)) })
+							h.Settle()
+							noErrors(t, h)
+						case "delay_wake":
+							h.do(func() { delayCol.Set(RGB(0x2288ff)) })
+							h.Settle()
+							noErrors(t, h)
+						}
+
+						errCursor := len(h.Errors())
+						if err := h.Click("root/arm"); err != nil {
+							t.Fatal(err)
+						}
+						h.Settle()
+						if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
+							t.Fatalf("expected 1 armed failure, got %v", newErrs)
+						}
+						errCursor = len(h.Errors())
+						var blocked bool
+						h.do(func() { blocked = h.w.repaintBlocked })
+						if !blocked {
+							t.Fatal("expected repaintBlocked=true")
+						}
+						if got := truthFindNode(h, "root/b-lbl").text; got != "before" {
+							t.Fatalf("expected stale presented text before trigger, got %q", got)
+						}
+
+						failA = false
+						switch source {
+						case "hover":
+							if err := h.Hover("root/hover-box"); err != nil {
+								t.Fatal(err)
+							}
+						case "animation_tick":
+							h.Advance(16 * time.Millisecond)
+						case "delay_wake":
+							h.Advance(120 * time.Millisecond)
+						}
+						h.Settle()
+						if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+							t.Fatalf("trigger %s errored: %v", source, newErrs)
+						}
+						var resErr string
+						h.do(func() {
+							if h.w.presented.repainted || h.w.repaintBlocked {
+								resErr = fmt.Sprintf("source %s bypassed block or retained flag: repainted=%v blocked=%v",
+									source, h.w.presented.repainted, h.w.repaintBlocked)
+							}
+						})
+						if resErr != "" {
+							t.Fatal(resErr)
+						}
+						if got := truthFindNode(h, "root/b-lbl").text; got != "after-"+source {
+							t.Fatalf("after %s trigger text = %q, want after-%s", source, got, source)
+						}
+					})
+				}
+			})
+
+			t.Run("R5_ConsecutiveFailuresNeverSelfScheduleAndBlockPersistsUntilFullCommit", func(t *testing.T) {
+				m := NewModel(func(it string) string { return it }, "r0")
+				failStyle := false
+				builds := 0
+				var paintColor Value[Color]
+				paintColor.Set(RGB(0x112233))
+
+				faultView := newView(func(cx *Cx) Element {
+					return Div().ID("fault-style").Size(16).PaintStyle(func(_ FrameClock, _ *Style) {
+						if failStyle {
+							panic("boom r5 style")
+						}
+					})
+				})
+				root := newView(func(cx *Cx) Element {
+					if !cx.w.verifying() && !cx.w.rechecking {
+						builds++
+					}
+					return Div().ID("root").Column().Child(
+						Div().ID("hover-box").Size(24).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
+							s.Background(RGB(0xcccccc))
+						}),
+						Div().ID("paint-box").Size(24).PaintStyle(func(at FrameClock, s *Style) {
+							s.Background(paintColor.Get(at))
+						}),
+						ForEach(m, func(_ *Cx, k string) Element {
+							return Text(k).ID("lbl")
+						}).ID("fe"),
+						Embed(faultView),
+					)
+				})
+				h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: mode.verify})
+				defer h.Close()
+				noErrors(t, h)
+
+				errCursor := len(h.Errors())
+				failStyle = true
+				h.do(func() {
+					m.Insert(0, "ins1")
+					h.w.invalidate(faultView)
+				})
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
+					t.Fatalf("expected 1 failure, got %v", newErrs)
+				}
+				errCursor = len(h.Errors())
+
+				buildsAfterF1 := builds
+				var f1Err string
+				h.do(func() {
+					if !h.w.repaintBlocked || h.w.needsFrame {
+						f1Err = fmt.Sprintf("after F1 expected blocked=true needsFrame=false, got blocked=%v needs=%v",
+							h.w.repaintBlocked, h.w.needsFrame)
+					}
+				})
+				if f1Err != "" {
+					t.Fatal(f1Err)
+				}
+				h.Settle()
+				if builds != buildsAfterF1 {
+					t.Fatalf("unexpected self-scheduled builds after failure: %d -> %d", buildsAfterF1, builds)
+				}
+
+				// Consecutive failure keeps repaintBlocked=true and still schedules no extra idle frames.
+				h.do(func() {
+					m.Insert(0, "ins2")
+				})
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
+					t.Fatalf("expected 1 error on F2, got %v", newErrs)
+				}
+				errCursor = len(h.Errors())
+				h.do(func() {
+					if !h.w.repaintBlocked || h.w.needsFrame {
+						f1Err = fmt.Sprintf("after F2 expected blocked=true needsFrame=false, got blocked=%v needs=%v",
+							h.w.repaintBlocked, h.w.needsFrame)
+					}
+				})
+				if f1Err != "" {
+					t.Fatal(f1Err)
+				}
+
+				// Clear fault and commit via natural paintColor update -> full commit clears repaintBlocked.
+				failStyle = false
+				h.do(func() { paintColor.Set(RGB(0x558899)) })
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+					t.Fatalf("unexpected recovery error: %v", newErrs)
+				}
+				var recErr string
+				h.do(func() {
+					if h.w.presented.repainted || h.w.repaintBlocked {
+						recErr = fmt.Sprintf("expected full build commit reset block, got repainted=%v blocked=%v",
+							h.w.presented.repainted, h.w.repaintBlocked)
+					}
+				})
+				if recErr != "" {
+					t.Fatal(recErr)
+				}
+
+				// Subsequent hover must take normal repaint cleanly.
+				h.mu.Lock()
+				h.errs = nil
+				h.mu.Unlock()
+				if err := h.Hover("root/hover-box"); err != nil {
+					t.Fatal(err)
+				}
+				assertStateRepaint(t, h, true)
+			})
+
+			t.Run("R6_CandidateOrphanViewAndUnmountedViewDirtyNeverBlockRepaint", func(t *testing.T) {
+				showChild := false
+				failStyle := false
+				var orphanVal Value[string]
+				orphanVal.Set("o0")
+				var mountedVal Value[string]
+				mountedVal.Set("m0")
+
+				orphanView := newView(func(cx *Cx) Element {
+					return Text(orphanVal.Get(cx)).ID("orphan-txt")
+				})
+				mountedView := newView(func(cx *Cx) Element {
+					return Text(mountedVal.Get(cx)).ID("mounted-txt")
+				})
+				faultView := newView(func(cx *Cx) Element {
+					return Div().ID("fault-style").Size(16).PaintStyle(func(_ FrameClock, _ *Style) {
+						if failStyle {
+							panic("boom r6 style")
+						}
+					})
+				})
+				var showMounted bool
+				root := newView(func(cx *Cx) Element {
+					col := Div().ID("root").Column().Child(
+						Div().ID("hover-box").Size(24).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
+							s.Background(RGB(0xaaaaaa))
+						}),
+						WithTheme(DarkTheme(), func(*Cx) Element {
+							return Memo(showChild, func(*Cx) Element {
+								if showChild {
+									return Embed(orphanView)
+								}
+								return Div().ID("no-orphan").Size(10)
+							})
+						}),
+						Embed(faultView),
+					)
+					if showMounted {
+						col.Child(Embed(mountedView))
+					}
+					return col
+				})
+
+				h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: mode.verify})
+				defer h.Close()
+				noErrors(t, h)
+
+				// A) Candidate orphan view built inside rolled-back Memo candidate and marked dirty on rollback ->
+				// never committed, must not block repaint in production or verify modes.
+				errCursor := len(h.Errors())
+				h.do(func() {
+					showChild = true
+					failStyle = true
+					h.w.invalidate(root)
+					h.w.invalidate(faultView)
+				})
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
+					t.Fatalf("expected 1 orphan failure, got %v", newErrs)
+				}
+				errCursor = len(h.Errors())
+				showChild = false
+				failStyle = false
+				var aErr string
+				h.do(func() {
+					e := h.w.views[orphanView]
+					if e == nil || e.committed || !e.dirty {
+						aErr = fmt.Sprintf("expected uncommitted dirty orphanView, got %+v", e)
+					} else if h.w.repaintBlocked {
+						aErr = "uncommitted orphan candidate view triggered false repaintBlocked"
+					}
+				})
+				if aErr != "" {
+					t.Fatal(aErr)
+				}
+				h.mu.Lock()
+				h.errs = nil
+				h.mu.Unlock()
+				errCursor = 0
+				if err := h.Hover("root/hover-box"); err != nil {
+					t.Fatal(err)
+				}
+				assertStateRepaint(t, h, true)
+
+				// B) Mount and commit mountedView, unmount it cleanly, mutate its old Value & fail sibling -> must not block repaint.
+				h.do(func() {
+					showMounted = true
+					h.w.invalidate(root)
+				})
+				h.Settle()
+				noErrors(t, h)
+				h.do(func() {
+					showMounted = false
+					h.w.invalidate(root)
+				})
+				h.Settle()
+				noErrors(t, h)
+
+				h.do(func() {
+					mountedVal.Set("after-unmount")
+					h.w.invalidate(mountedView)
+					failStyle = true
+					h.w.invalidate(faultView)
+				})
+				h.Settle()
+				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
+					t.Fatalf("expected 1 unmount sibling failure, got %v", newErrs)
+				}
+				errCursor = len(h.Errors())
+				failStyle = false
+				var bErr string
+				h.do(func() {
+					if h.w.repaintBlocked {
+						bErr = "unmounted view triggered false repaintBlocked"
+					}
+				})
+				if bErr != "" {
+					t.Fatal(bErr)
+				}
+				h.mu.Lock()
+				h.errs = nil
+				h.mu.Unlock()
+				h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 200, Y: 150}) })
+				h.Settle()
+				assertStateRepaint(t, h, true)
+			})
+
+			t.Run("R7_PureRollbackV01V04AndV06KeepBothRepaintChannelsZeroPassSeqAndDirty", func(t *testing.T) {
+				t.Run("TryPaintChannelWithThemeForEach", func(t *testing.T) {
+					m := NewModel(func(it string) string { return it }, "r0")
+					failStyle := false
+
+					styleView := newView(func(*Cx) Element {
+						return Div().ID("fault-style").Size(12).PaintStyle(func(_ FrameClock, _ *Style) {
+							if failStyle {
+								panic("boom r7 style")
+							}
+						})
+					})
+					root := newView(func(cx *Cx) Element {
+						_ = cx.Theme()
+						return Div().ID("root").Column().Child(
+							Div().ID("hover-box").Size(24).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
+								s.Background(RGB(0x99ccff))
+							}),
+							WithTheme(DarkTheme(), func(*Cx) Element {
+								return Div().ID("wrap").Child(
+									ForEach(m, func(_ *Cx, k string) Element {
+										return Text(k).ID("lbl")
+									}).ID("fe"),
+								)
+							}),
+							Embed(styleView),
+						)
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 280, Height: 200, verifyIncremental: mode.verify})
+					defer h.Close()
+					noErrors(t, h)
+					h.do(func() { m.Insert(1, "r1") })
+					h.Settle()
+					noErrors(t, h)
+
+					var r0Comp Element
+					h.do(func() {
+						for _, s := range h.w.forEaches {
+							r0Comp = s.committedByKey["r0"].comp
+						}
+					})
+					errCursor := len(h.Errors())
+					failStyle = true
+					for range 2 {
+						h.do(func() { h.w.invalidate(styleView) })
+						h.Settle()
+						if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
+							t.Fatalf("expected 1 style failure, got %v", newErrs)
+						}
+						errCursor = len(h.Errors())
+					}
+					failStyle = false
+
+					var pass0 uint64
+					var preErr string
+					h.do(func() {
+						pass0 = h.w.passSeq
+						if h.w.repaintBlocked {
+							preErr = "expected repaintBlocked=false on pure ForEach tryPaint rollback"
+						}
+					})
+					if preErr != "" {
+						t.Fatal(preErr)
+					}
+					if err := h.Hover("root/hover-box"); err != nil {
+						t.Fatal(err)
+					}
+					if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+						t.Fatalf("tryPaintFrame errored: %v", newErrs)
+					}
+					var ch1Err string
+					h.do(func() {
+						r0 := h.w.views[root].comps[r0Comp]
+						if !h.w.presented.repainted || h.w.passSeq != pass0 || !r0.dirty {
+							ch1Err = fmt.Sprintf("tryPaintFrame mismatch: repainted=%v pass %d->%d r0.dirty=%v",
+								h.w.presented.repainted, pass0, h.w.passSeq, r0.dirty)
+						}
+					})
+					if ch1Err != "" {
+						t.Fatal(ch1Err)
+					}
+				})
+
+				t.Run("RepaintChannelWithThemeForEach", func(t *testing.T) {
+					m := NewModel(func(it string) string { return it }, "r0")
+					var paintColor Value[Color]
+					paintColor.Set(RGB(0x112233))
+					failCanvas := false
+
+					canvasView := newView(func(*Cx) Element {
+						return Canvas(func(p *Painter) {
+							if failCanvas {
+								panic("boom r7 canvas")
+							}
+							p.FillRect(0, 0, 12, 12, paintColor.Get(p))
+						}).ID("cv").Size(12)
+					})
+					root := newView(func(cx *Cx) Element {
+						_ = cx.Theme()
+						return Div().ID("root").Column().Child(
+							WithTheme(DarkTheme(), func(*Cx) Element {
+								return Div().ID("wrap").Child(
+									ForEach(m, func(_ *Cx, k string) Element {
+										return Text(k).ID("lbl")
+									}).ID("fe"),
+								)
+							}),
+							Embed(canvasView),
+						)
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 280, Height: 200, verifyIncremental: mode.verify})
+					defer h.Close()
+					noErrors(t, h)
+					h.do(func() { m.Insert(1, "r1") })
+					h.Settle()
+					noErrors(t, h)
+
+					var r0Comp Element
+					h.do(func() {
+						for _, s := range h.w.forEaches {
+							r0Comp = s.committedByKey["r0"].comp
+						}
+					})
+					errCursor := len(h.Errors())
+					failCanvas = true
+					for range 2 {
+						h.do(func() { h.w.invalidate(canvasView) })
+						h.Settle()
+						if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
+							t.Fatalf("expected 1 canvas failure, got %v", newErrs)
+						}
+						errCursor = len(h.Errors())
+					}
+					failCanvas = false
+					var pass0 uint64
+					var preErr string
+					h.do(func() {
+						pass0 = h.w.passSeq
+						if h.w.repaintBlocked {
+							preErr = "expected repaintBlocked=false on pure ForEach repaint rollback"
+						}
+						paintColor.Set(RGB(0x33aa66))
+					})
+					if preErr != "" {
+						t.Fatal(preErr)
+					}
+					h.Settle()
+					if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+						t.Fatalf("repaintFrame errored: %v", newErrs)
+					}
+					var ch2Err string
+					h.do(func() {
+						r0 := h.w.views[root].comps[r0Comp]
+						if !h.w.presented.repainted || h.w.passSeq != pass0 || !r0.dirty {
+							ch2Err = fmt.Sprintf("repaintFrame mismatch: repainted=%v pass %d->%d r0.dirty=%v",
+								h.w.presented.repainted, pass0, h.w.passSeq, r0.dirty)
+						}
+					})
+					if ch2Err != "" {
+						t.Fatal(ch2Err)
+					}
+				})
+
+				t.Run("PureRollbackMemoV06", func(t *testing.T) {
+					m := NewModel(func(it string) string { return it }, "r0")
+					var paintColor Value[Color]
+					paintColor.Set(RGB(0x112233))
+					var memoVal Value[string]
+					memoVal.Set("m0")
+					failCanvas := false
+					suffix := 0
+
+					canvasView := newView(func(*Cx) Element {
+						return Canvas(func(p *Painter) {
+							if failCanvas {
+								panic("boom r7 v06")
+							}
+							p.FillRect(0, 0, 12, 12, paintColor.Get(p))
+						}).ID("cv").Size(12)
+					})
+					root := newView(func(cx *Cx) Element {
+						_ = cx.Theme()
+						return Div().ID("root").Column().Child(
+							WithTheme(DarkTheme(), func(*Cx) Element {
+								return Div().ID("wrap").Child(
+									ForEach(m, func(_ *Cx, k string) Element {
+										if k == "r0" {
+											return Memo(fmt.Sprintf("memo-%d", suffix), func(cx *Cx) Element {
+												return Text(memoVal.Get(cx)).ID("memo-lbl")
+											})
+										}
+										return Text(k).ID("lbl")
+									}).ID("fe"),
+								)
+							}),
+							Embed(canvasView),
+						)
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 280, Height: 200, verifyIncremental: mode.verify})
+					defer h.Close()
+					noErrors(t, h)
+					h.do(func() { m.Insert(1, "r1") })
+					h.Settle()
+					noErrors(t, h)
+
+					var memoSlot *skipSlot
+					h.do(func() {
+						for _, sk := range h.w.skipSlots {
+							memoSlot = sk
+						}
+					})
+					errCursor := len(h.Errors())
+					failCanvas = true
+					for i := range 2 {
+						if i == 1 {
+							suffix = 1
+						}
+						h.do(func() { h.w.invalidate(canvasView) })
+						h.Settle()
+						errCursor += len(h.Errors()[errCursor:])
+					}
+					suffix = 0
+					failCanvas = false
+
+					var pass0 uint64
+					var preErr string
+					h.do(func() {
+						pass0 = h.w.passSeq
+						if h.w.repaintBlocked {
+							preErr = "expected repaintBlocked=false on pure V06 Memo rollback"
+						}
+						paintColor.Set(RGB(0x557799))
+					})
+					if preErr != "" {
+						t.Fatal(preErr)
+					}
+					h.Settle()
+					if newErrs := h.Errors()[errCursor:]; len(newErrs) != 0 {
+						t.Fatalf("v06 repaint errored: %v", newErrs)
+					}
+					var v06Err string
+					h.do(func() {
+						mr := h.w.views[root].comps[memoSlot]
+						if !h.w.presented.repainted || h.w.passSeq != pass0 || !mr.dirty {
+							v06Err = fmt.Sprintf("v06 pure rollback repaint mismatch: repainted=%v pass %d->%d dirty=%v",
+								h.w.presented.repainted, pass0, h.w.passSeq, mr.dirty)
+						}
+					})
+					if v06Err != "" {
+						t.Fatal(v06Err)
+					}
+				})
+			})
+		})
 	}
 }

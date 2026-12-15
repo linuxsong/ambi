@@ -121,6 +121,7 @@ type skipSlot struct {
 	stagedPathMerge        bool
 	stagedPathMutableKeyed bool
 	stagedPathDeps         skipDepFlags
+	stagedPreDirty         bool
 	stagedInput            any
 	stagedEnv              skipEnvSnapshot
 	stagedEl               Element
@@ -350,6 +351,8 @@ func (w *windowRuntime) commitSkipSlots() {
 	for _, s := range w.stagedSkips {
 		if e := w.views[s.slotKey.owner.view]; e == s.slotKey.owner {
 			if r, ok := e.comps[s]; ok {
+				r.committed = true
+				e.comps[s] = r
 				// A new Build replaces the owner's key set without mutating
 				// the old one. Its twin may legitimately be nil.
 				if r.output != s.committedComp.output {
@@ -383,6 +386,7 @@ func (w *windowRuntime) commitSkipSlots() {
 		s.stagedPathMerge = false
 		s.stagedPathMutableKeyed = false
 		s.stagedPathDeps = 0
+		s.stagedPreDirty = false
 		s.stagedInput = nil
 		s.stagedEnv = skipEnvSnapshot{}
 		s.stagedEl = nil
@@ -431,7 +435,12 @@ func (w *windowRuntime) rollbackSkipSlots() {
 					undo = make(map[retiredChildGroupKey]struct{}, len(w.stagedSkips))
 				}
 				w.restoreComponentOwnership(e, s, s.committedComp.parentOutput, s.committedComp.output, undo, &liveParents)
-				e.comps[s] = s.committedComp
+				restored := s.committedComp
+				if s.stagedPreDirty {
+					restored.dirty = true
+					w.noteRealComponentInvalidation(e.view, s)
+				}
+				e.comps[s] = restored
 				w.staleView(s.committedComp.build)
 			}
 		}
@@ -442,6 +451,7 @@ func (w *windowRuntime) rollbackSkipSlots() {
 		s.stagedPathMerge = false
 		s.stagedPathMutableKeyed = false
 		s.stagedPathDeps = 0
+		s.stagedPreDirty = false
 		s.stagedInput = nil
 		s.stagedEnv = skipEnvSnapshot{}
 		s.stagedEl = nil
@@ -623,6 +633,10 @@ func (b *builder) runSkipSlot(slot *skipSlot, key skipSlotKey, el Element, plan 
 	slot.stagedEl = el
 	slot.stagedTwin = nil
 	w.stageSkipSlot(slot)
+	if found && r.dirty && !w.hasVerifyRetry(valueReaderKey{e.view, slot, valueBuild}, r.output) {
+		slot.stagedPreDirty = true
+		w.noteCandidatePreDirty(e.view, slot, true, r.output)
+	}
 	if found && !r.dirty {
 		r.dirty = true
 		e.comps[slot] = r

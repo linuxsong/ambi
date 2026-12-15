@@ -821,6 +821,7 @@ func (w *windowRuntime) buildFrame() (*frame, error) {
 
 func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *frame, err error) {
 	w.nextGen() // consumed even if the build fails
+	w.beginVerifyCandidate()
 	w.restyleOff = false
 	var pendingMotion *motionStage
 	var buildPostCommit []postCommitEvent
@@ -926,6 +927,7 @@ func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 	if w.verifyIncremental {
 		w.warnAnonymousChanges(f)
 	}
+	w.endVerifyCandidate()
 	return f, nil
 }
 
@@ -944,9 +946,6 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 	// callback between passes can also change the window direction.
 	if w.titleBar != nil && w.syncTitleBarDirection() {
 		w.refreshTitleBar()
-	}
-	if !w.verifying() {
-		w.invalidateSwitchedForEaches()
 	}
 	w.classifyRestyle(final)
 	if !w.verifyIncremental || w.verify != nil {
@@ -1466,6 +1465,9 @@ func (w *windowRuntime) renderView(v View, scope string, direction LayoutDirecti
 		w.dirtyViewBy(e, causeTheme)
 	}
 	if e.dirty || e.el == nil {
+		if w.verifying() && w.verify.repaint && e.dirty {
+			panic(fmt.Sprintf("incremental verification: repaint skipped invalidated view %q", scope))
+		}
 		var run metricsRun
 		if frameMetricsEnabled {
 			run = w.metricRenderStart(e)

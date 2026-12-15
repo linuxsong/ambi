@@ -404,3 +404,105 @@ func BenchmarkForEachSpliceRemove(b *testing.B) {
 		})
 	}
 }
+
+type benchCountedProxyModel struct {
+	target        *Model[modelBenchItem]
+	notifierCalls *int
+}
+
+func (p *benchCountedProxyModel) Len() int                  { return p.target.Len() }
+func (p *benchCountedProxyModel) Key(i int) string          { return p.target.Key(i) }
+func (p *benchCountedProxyModel) Item(i int) modelBenchItem { return p.target.Item(i) }
+func (p *benchCountedProxyModel) modelNotifier() *ModelNotifier {
+	*p.notifierCalls++
+	return p.target.modelNotifier()
+}
+
+func BenchmarkForEachSparseNestedProxy(b *testing.B) {
+	for _, tc := range []struct {
+		name   string
+		count  int
+		nested bool
+	}{
+		{name: "Flat/3000", count: 3000, nested: false},
+		{name: "Flat/10000", count: 10000, nested: false},
+		{name: "SparseNested/3000", count: 3000, nested: true},
+		{name: "SparseNested/10000", count: 10000, nested: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			m := NewModel(func(it modelBenchItem) string { return it.id }, makeModelBenchItems(tc.count)...)
+			innerM := NewModel(func(it modelBenchItem) string { return it.id },
+				modelBenchItem{id: "i0", label: "in0", right: "0"},
+				modelBenchItem{id: "i1", label: "in1", right: "1"},
+			)
+			outerProbes, innerProbes, rowBuilds := 0, 0, 0
+			outerProxy := &benchCountedProxyModel{target: m, notifierCalls: &outerProbes}
+			innerProxy := &benchCountedProxyModel{target: innerM, notifierCalls: &innerProbes}
+			v := newView(func(*Cx) Element {
+				col := observableColumn().Child(ForEach[modelBenchItem](outerProxy, func(_ *Cx, it modelBenchItem) Element {
+					rowBuilds++
+					if tc.nested && it.id == "r0" {
+						return Div().ID("row").Column().Child(
+							Text(it.label),
+							ForEach[modelBenchItem](innerProxy, func(_ *Cx, sub modelBenchItem) Element {
+								return Div().ID("sub").Row().Child(Text(sub.label))
+							}).ID("inner"),
+						)
+					}
+					return Div().ID("row").Row().Gap(8).
+						Child(Text(it.label).Grow(1)).
+						Child(Text(it.right))
+				}))
+				return observableTreeElement(col, false)
+			})
+			h := NewHeadless(v, HeadlessOptions{Width: 800, Height: 600})
+			defer h.Close()
+			if errs := h.Errors(); len(errs) != 0 {
+				b.Fatal(errs)
+			}
+			var renders0, visits0 int
+			h.do(func() {
+				renders0 = h.w.renders
+				visits0 = h.w.componentCacheVisits
+				outerProbes = 0
+				innerProbes = 0
+				rowBuilds = 0
+			})
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				h.do(func() {
+					m.Set(5, modelBenchItem{id: "r5", label: fmt.Sprint("tick ", i+1), right: "35"})
+					h.w.produceFrame(true)
+				})
+			}
+			b.StopTimer()
+			if errs := h.Errors(); len(errs) != 0 {
+				b.Fatal(errs)
+			}
+			var renders1, visitsDelta int
+			h.do(func() {
+				renders1 = h.w.renders
+				visitsDelta = h.w.componentCacheVisits - visits0
+			})
+			if renders1 != renders0 {
+				b.Fatalf("expected 0 root View renders, got %d -> %d", renders0, renders1)
+			}
+			if rowBuilds != b.N {
+				b.Fatalf("rowBuilds = %d, want %d", rowBuilds, b.N)
+			}
+			totalProbes := outerProbes + innerProbes
+			wantMaxProbesPerOp := 8.0
+			if !tc.nested {
+				wantMaxProbesPerOp = 6.0
+			}
+			if float64(totalProbes)/float64(b.N) > wantMaxProbesPerOp {
+				b.Fatalf("unexpected per-op notifier probes: %.2f (outer=%d inner=%d b.N=%d)",
+					float64(totalProbes)/float64(b.N), outerProbes, innerProbes, b.N)
+			}
+			b.ReportMetric(float64(rowBuilds)/float64(b.N), "rowbuilds/op")
+			b.ReportMetric(float64(visitsDelta)/float64(b.N), "visits/op")
+			b.ReportMetric(float64(totalProbes)/float64(b.N), "probes/op")
+		})
+	}
+}

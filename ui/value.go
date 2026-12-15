@@ -740,6 +740,9 @@ func (r *valueReader) invalidateFrom(source *valueSource, id string, cause rende
 		w.dirtyComponentSource(r.view, r.target.(Element), id, cause)
 		w.markDirty()
 	case valueRows:
+		if r.target != nil {
+			w.noteRealComponentInvalidation(r.view, r.target.(Element))
+		}
 		if e := w.views[r.view]; e != nil {
 			build := e.build
 			if r.target != nil {
@@ -963,6 +966,14 @@ func (w *windowRuntime) commitValueReads() {
 		}
 		if r.phase == valueBuild {
 			r.observed = true
+			if e := w.views[r.view]; e != nil {
+				if c, ok := r.target.(Element); ok {
+					if bc, exists := e.comps[c]; exists && !bc.committed {
+						bc.committed = true
+						e.comps[c] = bc
+					}
+				}
+			}
 		}
 		if len(r.reads) == 0 && !r.observed {
 			delete(*w.values.table(r.phase), r.valueReaderKey)
@@ -996,7 +1007,7 @@ func (w *windowRuntime) rollbackValueReads() {
 			}
 		case valueBuild:
 			component := r.target.(Element)
-			w.dirtyComponentValue(r.view, component, "")
+			w.rollbackDirtyComponent(r.view, component)
 			if !r.observed {
 				w.abandonComponentPromotion(r.view, component)
 			}
@@ -1037,6 +1048,7 @@ func (w *windowRuntime) dropValueReads(key valueReaderKey) {
 }
 
 func (w *windowRuntime) dropComponentValues(v View, c Element) {
+	w.deleteVerifyRetry(v, c)
 	w.dropValueReads(valueReaderKey{v, c, valueBuild})
 }
 

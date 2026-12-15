@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"reflect"
 )
 
@@ -129,6 +130,7 @@ type builtComponent struct {
 	parentOutput  uint64 // output that supplied this component's properties
 	output        uint64 // identifies its own Build output to nested components
 	dirty         bool   // a Value read by Build has changed
+	committed     bool   // committed in a published frame
 	readTheme     bool   // true when Build read Cx.Theme
 	el            Element
 	scope         string
@@ -261,6 +263,11 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 			e.comps[c] = r
 			return r.el, r.output, r.build
 		}
+		if w.verifying() && w.verify.repaint && found && (r.dirty || r.parentOutput != parentOutput || r.scope != scope ||
+			(r.readDirection != LayoutDirectionAutomatic && r.readDirection != direction) ||
+			(r.readTheme && !themesEqual(r.theme, b.th))) {
+			panic(fmt.Sprintf("incremental verification: repaint skipped invalidated component %q", scope))
+		}
 	}
 	var run metricsRun
 	if frameMetricsEnabled {
@@ -338,6 +345,7 @@ func (w *windowRuntime) dirtyComponentValue(owner View, component Element, id st
 }
 
 func (w *windowRuntime) dirtyComponentSource(owner View, component Element, id string, cause renderCause) {
+	w.noteRealComponentInvalidation(owner, component)
 	if e := w.views[owner]; e != nil {
 		if r, ok := e.comps[component]; ok {
 			r.dirty = true
@@ -349,6 +357,21 @@ func (w *windowRuntime) dirtyComponentSource(owner View, component Element, id s
 		}
 		if w.interPass != nil {
 			w.interPass.noteDirtyComponent(e, component)
+		}
+	}
+}
+
+// rollbackDirtyComponent marks component dirty for a retry after rollback without
+// revoking verification retry credentials recorded for restored committed output.
+func (w *windowRuntime) rollbackDirtyComponent(owner View, component Element) {
+	if e := w.views[owner]; e != nil {
+		if r, ok := e.comps[component]; ok {
+			r.dirty = true
+			e.comps[component] = r
+			w.staleView(r.build)
+			if out, eligible := w.verifyRetryCommittedOutput(component, r); eligible {
+				w.recordVerifyRetryRollback(owner, component, out)
+			}
 		}
 	}
 }
@@ -758,7 +781,14 @@ func (w *windowRuntime) considerComponent(use componentUse, gen uint64) {
 		return
 	}
 	r, ok := use.owner.comps[use.component]
-	if !ok || r.seenPass == w.passSeq || w.held(r.build, gen) {
+	if !ok {
+		return
+	}
+	if r.seenPass == w.passSeq || w.held(r.build, gen) {
+		if !r.committed {
+			r.committed = true
+			use.owner.comps[use.component] = r
+		}
 		return
 	}
 	w.releaseComponent(use, r)
@@ -776,6 +806,7 @@ func (w *windowRuntime) unmanageComponent(e *viewEntry, c Element) {
 }
 
 func (w *windowRuntime) releaseComponent(use componentUse, r builtComponent) {
+	w.deleteVerifyRetry(use.owner.view, use.component)
 	delete(use.owner.comps, use.component)
 	if groups := w.componentChildren[use.owner]; groups != nil {
 		if siblings := groups[r.parentOutput]; siblings != nil {

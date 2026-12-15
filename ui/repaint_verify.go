@@ -76,8 +76,10 @@ func (w *windowRuntime) beginVerifyRepaint() *repaintVerification {
 	if !w.verifyIncremental {
 		return nil
 	}
+	shadow := w.verificationClone()
+	w.restoreShadowVerifyRetries(shadow)
 	s := &repaintVerification{
-		w: w, shadow: w.verificationClone(), previous: w.verify,
+		w: w, shadow: shadow, previous: w.verify,
 		current: newVerifyPass(), changed: make(map[string]bool),
 	}
 	w.verify = s.current
@@ -182,4 +184,282 @@ func (s *repaintVerification) finish(f *frame) error {
 	}
 	f.verifyBuild, f.verifyStyles = base, styles
 	return nil
+}
+
+type verifyRetryEntry struct {
+	output uint64
+}
+
+// verifyRetryLedger records component boundaries whose current dirty flag arose
+// solely from rolling back failed candidate overrides or Value-read retries
+// back to committed outputs, rather than any intervening real invalidation.
+type verifyRetryLedger struct {
+	retry               map[valueReaderKey]verifyRetryEntry
+	realDuringCandidate map[valueReaderKey]struct{}
+}
+
+func (w *windowRuntime) ensureVerifyRetry() *verifyRetryLedger {
+	if w.verifyRetry == nil {
+		w.verifyRetry = &verifyRetryLedger{}
+	}
+	return w.verifyRetry
+}
+
+func (w *windowRuntime) beginVerifyCandidate() {
+	w.verifyCandidate = true
+	if l := w.verifyRetry; l != nil && l.realDuringCandidate != nil {
+		clear(l.realDuringCandidate)
+	}
+}
+
+func (w *windowRuntime) endVerifyCandidate() {
+	w.verifyCandidate = false
+	if l := w.verifyRetry; l != nil && l.realDuringCandidate != nil {
+		clear(l.realDuringCandidate)
+	}
+}
+
+func (w *windowRuntime) clearVerifyRetryOnFullCommit() {
+	w.verifyCandidate = false
+	if l := w.verifyRetry; l != nil {
+		if l.retry != nil {
+			clear(l.retry)
+		}
+		if l.realDuringCandidate != nil {
+			clear(l.realDuringCandidate)
+		}
+	}
+}
+
+func (w *windowRuntime) deleteVerifyRetry(owner View, comp Element) {
+	if l := w.verifyRetry; l != nil && l.retry != nil && comp != nil {
+		delete(l.retry, valueReaderKey{owner, comp, valueBuild})
+	}
+}
+
+func (w *windowRuntime) noteRealComponentInvalidation(owner View, comp Element) {
+	if comp == nil {
+		return
+	}
+	l := w.verifyRetry
+	if l == nil && !w.verifyCandidate {
+		return
+	}
+	key := valueReaderKey{owner, comp, valueBuild}
+	if l != nil && l.retry != nil {
+		delete(l.retry, key)
+	}
+	if w.verifyCandidate {
+		if l == nil {
+			l = w.ensureVerifyRetry()
+		}
+		if l.realDuringCandidate == nil {
+			l.realDuringCandidate = make(map[valueReaderKey]struct{})
+		}
+		l.realDuringCandidate[key] = struct{}{}
+	}
+}
+
+func (w *windowRuntime) hasVerifyRetry(key valueReaderKey, out uint64) bool {
+	l := w.verifyRetry
+	if l == nil || out == 0 {
+		return false
+	}
+	if _, blocked := l.realDuringCandidate[key]; blocked {
+		return false
+	}
+	entry, ok := l.retry[key]
+	return ok && entry.output != 0 && entry.output == out
+}
+
+func (w *windowRuntime) noteCandidatePreDirty(owner View, comp Element, curDirty bool, out uint64) {
+	if !curDirty || comp == nil || !w.verifyCandidate {
+		return
+	}
+	l := w.verifyRetry
+	if l == nil {
+		return
+	}
+	key := valueReaderKey{owner, comp, valueBuild}
+	if w.hasVerifyRetry(key, out) {
+		return
+	}
+	if l.retry != nil {
+		delete(l.retry, key)
+	}
+	if l.realDuringCandidate == nil {
+		l.realDuringCandidate = make(map[valueReaderKey]struct{})
+	}
+	l.realDuringCandidate[key] = struct{}{}
+}
+
+func (w *windowRuntime) recordVerifyRetryRollback(owner View, comp Element, out uint64) {
+	if comp == nil || out == 0 {
+		return
+	}
+	key := valueReaderKey{owner, comp, valueBuild}
+	l := w.ensureVerifyRetry()
+	if _, blocked := l.realDuringCandidate[key]; blocked {
+		if l.retry != nil {
+			delete(l.retry, key)
+		}
+		return
+	}
+	if l.retry == nil {
+		l.retry = make(map[valueReaderKey]verifyRetryEntry)
+	}
+	l.retry[key] = verifyRetryEntry{output: out}
+}
+
+func (w *windowRuntime) verifyRetryCommittedOutput(component Element, r builtComponent) (uint64, bool) {
+	switch c := component.(type) {
+	case *forEachRowComp:
+		if c.entry != nil && c.entry.slot != nil && c.entry.slot.committedValid &&
+			c.entry.slot.committedByKey[c.entry.key] == c.entry &&
+			c.entry.committedBuilt.output != 0 && r.output == c.entry.committedBuilt.output {
+			return c.entry.committedBuilt.output, true
+		}
+	case *forEachSlot:
+		if c.committedValid && c.committedBuilt.output != 0 && r.output == c.committedBuilt.output {
+			return c.committedBuilt.output, true
+		}
+	case *skipSlot:
+		if c.committedValid && c.committedComp.output != 0 && r.output == c.committedComp.output {
+			return c.committedComp.output, true
+		}
+	}
+	return 0, false
+}
+
+func matchesVerifyRetryCredential(target *windowRuntime, se *viewEntry, targetEl Element, r builtComponent, wantOutput uint64) bool {
+	if se == nil || wantOutput == 0 || !r.dirty {
+		return false
+	}
+	switch c := targetEl.(type) {
+	case *forEachRowComp:
+		origRow := c.entry
+		if origRow == nil || origRow.slot == nil {
+			return false
+		}
+		feKey := origRow.slot.slotKey
+		feKey.owner = se
+		targetSlot := target.forEaches[feKey]
+		if targetSlot == nil || !targetSlot.committedValid || targetSlot.committedBuilt.output == 0 {
+			return false
+		}
+		targetRow := targetSlot.committedByKey[origRow.key]
+		if targetRow == nil || targetRow.comp != c {
+			return false
+		}
+		committed := targetRow.committedBuilt
+		if committed.output == 0 || committed.output != wantOutput || r.output != committed.output {
+			return false
+		}
+		return r.parentOutput == targetSlot.committedBuilt.output &&
+			committed.parentOutput == targetSlot.committedBuilt.output &&
+			r.scope == committed.scope && targetRow.scope == committed.scope
+	case *forEachSlot:
+		feKey := c.slotKey
+		feKey.owner = se
+		targetSlot := target.forEaches[feKey]
+		if targetSlot == nil || !targetSlot.committedValid {
+			return false
+		}
+		committed := targetSlot.committedBuilt
+		if committed.output == 0 || committed.output != wantOutput || r.output != committed.output {
+			return false
+		}
+		return r.parentOutput == committed.parentOutput && r.scope == committed.scope
+	case *skipSlot:
+		sk := c.slotKey
+		sk.owner = se
+		if target.skipSlots[sk] != c || !c.committedValid {
+			return false
+		}
+		committed := c.committedComp
+		if committed.output == 0 || committed.output != wantOutput || r.output != committed.output {
+			return false
+		}
+		return r.parentOutput == committed.parentOutput && r.scope == committed.scope
+	}
+	return false
+}
+
+func (w *windowRuntime) hasValidVerifyRetryCredential(e *viewEntry, comp Element, r builtComponent) bool {
+	if e == nil || comp == nil || w.verifyRetry == nil || w.verifyCandidate || len(w.verifyRetry.retry) == 0 || !r.dirty {
+		return false
+	}
+	key := valueReaderKey{e.view, comp, valueBuild}
+	if _, blocked := w.verifyRetry.realDuringCandidate[key]; blocked {
+		return false
+	}
+	entry, ok := w.verifyRetry.retry[key]
+	if !ok {
+		return false
+	}
+	return matchesVerifyRetryCredential(w, e, comp, r, entry.output)
+}
+
+func (w *windowRuntime) hasBlockingDirty() bool {
+	valueBuilds := w.values.readers
+	for _, e := range w.views {
+		if e == nil || !e.committed {
+			continue
+		}
+		if e.dirty {
+			return true
+		}
+		for comp, r := range e.comps {
+			if !r.dirty {
+				continue
+			}
+			isCommitted := r.committed
+			if !isCommitted && valueBuilds != nil {
+				if vr := valueBuilds[valueReaderKey{e.view, comp, valueBuild}]; vr != nil && vr.observed {
+					isCommitted = true
+				}
+			}
+			if !isCommitted {
+				continue
+			}
+			if w.hasValidVerifyRetryCredential(e, comp, r) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// restoreShadowVerifyRetries clears retry-only dirty flags on the verification
+// shadow clone (never mutating the real window runtime) when every proof for
+// reusing the committed output during repaint holds.
+func (w *windowRuntime) restoreShadowVerifyRetries(shadow *windowRuntime) {
+	if !w.verifyIncremental || w.verifyRetry == nil || w.verifyCandidate || len(w.verifyRetry.retry) == 0 {
+		return
+	}
+	for key, entry := range w.verifyRetry.retry {
+		if key.phase != valueBuild || entry.output == 0 || key.target == nil || key.view == nil {
+			continue
+		}
+		if _, blocked := w.verifyRetry.realDuringCandidate[key]; blocked {
+			continue
+		}
+		se := shadow.views[key.view]
+		if se == nil {
+			continue
+		}
+		targetEl, ok := key.target.(Element)
+		if !ok {
+			continue
+		}
+		r, ok := se.comps[targetEl]
+		if !ok || !r.dirty {
+			continue
+		}
+		if matchesVerifyRetryCredential(shadow, se, targetEl, r, entry.output) {
+			r.dirty = false
+			se.comps[targetEl] = r
+		}
+	}
 }

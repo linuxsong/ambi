@@ -43,8 +43,27 @@ func (b *builder) pathTodo(c *viewBuildCache, parent *node) ([]int, bool) {
 		}
 	}
 	for _, j := range todo {
-		if !b.pathTo(c, c.views[j]) {
+		if !b.pathToTopology(c, c.views[j]) {
 			return nil, false
+		}
+	}
+	for _, j := range todo {
+		if s, ok := c.views[j].component.(*forEachSlot); ok {
+			if !b.forEachSourceMatches(s) {
+				return nil, false
+			}
+		}
+	}
+	if c.hasForEachBelow && len(todo) < len(c.views) {
+		k := 0
+		for j, d := range c.views {
+			if k < len(todo) && todo[k] == j {
+				k++
+				continue
+			}
+			if d != nil && d.containsForEach() && !b.cachedForEachSourcesMatch(d) {
+				return nil, false
+			}
 		}
 	}
 	return todo, true
@@ -55,8 +74,18 @@ func (b *builder) pathTodo(c *viewBuildCache, parent *node) ([]int, bool) {
 // root is the presented frame's, at its recorded index under a parent from
 // which the path up to c's root has pathNodes only.
 func (b *builder) pathTo(c, d *viewBuildCache) bool {
+	if !b.pathToTopology(c, d) {
+		return false
+	}
+	if s, ok := d.component.(*forEachSlot); ok {
+		return b.forEachSourceMatches(s)
+	}
+	return true
+}
+
+func (b *builder) pathToTopology(c, d *viewBuildCache) bool {
 	if _, ok := d.component.(*forEachSlot); ok {
-		return b.forEachPathTo(c, d)
+		return b.forEachPathToTopology(c, d)
 	}
 	if e := b.w.views[d.view]; e == nil || !d.current(b.w) && (d.component != nil || e.build != nil) {
 		return false
@@ -271,6 +300,11 @@ func (b *builder) rebuildPathComponentStep(d *viewBuildCache, e *viewEntry, p *n
 		defer b.endSkipScope(slot, prev, in.text.layoutDirection)
 	}
 	r := e.comps[component]
+	if slot, isSkip := component.(*skipSlot); isSkip && !b.w.verifying() && r.dirty &&
+		!b.w.hasVerifyRetry(valueReaderKey{e.view, slot, valueBuild}, r.output) {
+		slot.stagedPreDirty = true
+		b.w.noteCandidatePreDirty(e.view, component, true, r.output)
+	}
 	el, output, _ := b.componentOutput(component, component.(componentBuilder), e, in.scope, in.text.layoutDirection, true, r.parentOutput, true)
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
 	prevEncOut := b.pushOutput(output)
@@ -365,6 +399,9 @@ func (b *builder) pathStep(c *viewBuildCache, j int, parent, top *node) (*node, 
 			}
 		}
 		c.views[j] = nd
+		if nd.containsForEach() {
+			b.markHasForEachAbove(len(b.viewBuilds) - 1)
+		}
 		if !nd.safe {
 			for _, o := range b.viewBuilds {
 				o.safe = false

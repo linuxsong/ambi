@@ -30,8 +30,9 @@ func isObserved(v View) bool {
 // Built-in changes that require a new frame request it at the mutation.
 func (w *windowRuntime) afterHandler(v View, cause renderCause, id string) {
 	if isObserved(v) {
-		if w.verifyNotify {
-			// Check even when this handler was the only source of changes.
+		if w.verifyNotify && w.interPass == nil {
+			// Skip during inter-pass callbacks: the next pass already runs in this
+			// frame, and markDirty would taint interPass.needsFrame if the build fails.
 			w.markDirty()
 		}
 		return

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 type fe3aRowItem struct {
@@ -187,14 +189,58 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 			t.Fatalf("stagedAdded rows leaked Value subscription: %d", subs)
 		}
 
-		// Immediate Hover repaint must succeed using presented [r0, r1, r2] with zero row rebuilds.
+		// Real structural splice dirty must set repaintBlocked=true and reject retry credential.
+		var blockCheckErr string
+		var hoverOff Point
+		h.do(func() {
+			rootEntry := h.w.views[root]
+			var feSlot *forEachSlot
+			for _, s := range h.w.forEaches {
+				feSlot = s
+			}
+			if !h.w.repaintBlocked {
+				blockCheckErr = "expected repaintBlocked=true after real structural Model splice + failure"
+				return
+			}
+			if feSlot == nil || rootEntry == nil || !rootEntry.comps[feSlot].dirty ||
+				h.w.hasValidVerifyRetryCredential(rootEntry, feSlot, rootEntry.comps[feSlot]) {
+				blockCheckErr = "expected real dirty ForEach slot without retry credential"
+				return
+			}
+			if hn := h.w.presented.byID.get("root/hover"); hn != nil {
+				hoverOff = Point{X: hn.bounds.X + hn.bounds.Width + 24, Y: hn.bounds.Y + 4}
+			}
+		})
+		if blockCheckErr != "" {
+			t.Fatal(blockCheckErr)
+		}
+
+		// Independently verify old presented [r0, r1, r2] tree remains repaint-capable via whitebox bypass.
 		r0BeforeHover := rowBuilds["r0"]
+		h.do(func() { h.w.repaintBlocked = false })
 		if err := h.Hover("root/hover"); err != nil {
 			t.Fatal(err)
 		}
 		assertStateRepaint(t, h, true)
 		if !h.w.verifyNotify && rowBuilds["r0"] != r0BeforeHover {
-			t.Fatalf("hover repaint rebuilt ForEach row r0: %d -> %d", r0BeforeHover, rowBuilds["r0"])
+			t.Fatalf("whitebox old-tree hover repaint rebuilt ForEach row r0: %d -> %d", r0BeforeHover, rowBuilds["r0"])
+		}
+		h.do(func() { h.w.repaintBlocked = true })
+
+		// With repaintBlocked restored, natural pointer move out of hover must degrade to full build
+		// rather than repainting a stale structural splice.
+		h.sendPointer(platform.PointerEvent{Kind: platform.PointerMove, X: hoverOff.X, Y: hoverOff.Y})
+		h.Settle()
+		if len(h.Errors()) == 0 {
+			t.Fatal("expected blocked unhover full build to encounter faultView failure")
+		}
+		h.mu.Lock()
+		h.errs = nil
+		h.mu.Unlock()
+		var stillBlocked bool
+		h.do(func() { stillBlocked = h.w.repaintBlocked })
+		if !stillBlocked {
+			t.Fatal("expected repaintBlocked=true to stay armed across failed convergence build")
 		}
 
 		// Frame 3 recovery: revert pending transient model items and recover cleanly, dropping dynamic comp.
@@ -228,12 +274,14 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 			t.Fatalf("unchanged child comp inside r0 rebuilt on recovery: %d -> %d", compR0BeforeRecover, compR0Builds)
 		}
 		var dynLeft, newLeft int
+		var stillBlockedAfterRecover bool
 		h.do(func() {
 			dynLeft = len(h.w.dynamicComponents)
 			newLeft = len(h.w.newComponents)
+			stillBlockedAfterRecover = h.w.repaintBlocked
 		})
-		if dynLeft != 0 || newLeft != 0 {
-			t.Fatalf("dynamicComponents leaked after recovery: dyn=%d new=%d", dynLeft, newLeft)
+		if dynLeft != 0 || newLeft != 0 || stillBlockedAfterRecover {
+			t.Fatalf("post-recovery leak/block: dyn=%d new=%d repaintBlocked=%v", dynLeft, newLeft, stillBlockedAfterRecover)
 		}
 
 		// Row r0's Value subscription & KeyedState must continue to work cleanly.
@@ -1501,182 +1549,275 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 			return cm
 		}
 
+		// Exact reuseWhole proof (N02): invalidate root so Pass 1 enters Embed(listView),
+		// keeping listView clean, and sample all reuseWhole/keepView invariants inside OnSizeChange
+		// before switching proxy.target to modelB.
+		t.Run("N02_ExactReuseWholePass1_Pass2SwitchesToB", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			modelB := newSyncedModel("B")
+			if modelA.logSeq != modelB.logSeq {
+				t.Fatalf("precondition failed: A.logSeq=%d B.logSeq=%d", modelA.logSeq, modelB.logSeq)
+			}
+			proxy := &proxyRingModel{target: modelA}
+			var watchW Value[float32]
+			var rootBump Value[int]
+			watchW.Set(10)
+			rootBump.Set(0)
+			watchCalls := 0
+			listRenders := 0
+			rowBuilds := map[string]int{}
+			rowPassSeqs := map[string][]uint64{}
+
+			listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				if !cx.w.verifying() && !cx.w.rechecking {
+					listRenders++
+				}
+				return Div().ID("list-host").Column().Child(
+					ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							rowBuilds[it.id]++
+							rowPassSeqs[it.id] = append(rowPassSeqs[it.id], cx.w.passSeq)
+						}
+						return Text(it.text).ID("lbl")
+					}).ID("fe"),
+				)
+			})}
+			var (
+				h              *Headless
+				targetPass1    uint64
+				pass0          uint64
+				listOut0       uint64
+				listBuild0     *viewBuildCache
+				feCache0       *viewBuildCache
+				renders0       int
+				r0Builds0      int
+				r1Builds0      int
+				samplePass1Err string
+			)
+			watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+					if sz.Width == 25 {
+						watchCalls++
+						// Sample exact Pass 1 keepView/reuseWhole state BEFORE switching source.
+						w := h.w
+						e := w.views[listView]
+						if w.passSeq != targetPass1 {
+							samplePass1Err = fmt.Sprintf("passSeq = %d, want targetPass1 %d", w.passSeq, targetPass1)
+						} else if e.build != listBuild0 {
+							samplePass1Err = fmt.Sprintf("listView build cache replaced before switch: %p -> %p", listBuild0, e.build)
+						} else if listBuild0.used != targetPass1 {
+							samplePass1Err = fmt.Sprintf("listBuild0.used = %d, want targetPass1 %d (reuseView keepView)", listBuild0.used, targetPass1)
+						} else if listBuild0.stale {
+							samplePass1Err = "listBuild0.stale = true on reuseWhole"
+						} else if len(listBuild0.inner) != 0 {
+							samplePass1Err = fmt.Sprintf("len(listBuild0.inner) = %d, want 0", len(listBuild0.inner))
+						} else if e.output != listOut0 {
+							samplePass1Err = fmt.Sprintf("listView output = %d, want %d", e.output, listOut0)
+						} else if e.pass != 0 {
+							samplePass1Err = fmt.Sprintf("e.pass = %d, want 0 on keepView reuseWhole", e.pass)
+						} else if !w.verifyNotify && listRenders != renders0 {
+							samplePass1Err = fmt.Sprintf("listView Render ran in Pass 1: %d -> %d", renders0, listRenders)
+						} else if !w.verifyNotify && (rowBuilds["k0"] != r0Builds0 || rowBuilds["k1"] != r1Builds0) {
+							samplePass1Err = fmt.Sprintf("rows rebuilt in Pass 1 reuseWhole: k0 %d->%d k1 %d->%d",
+								r0Builds0, rowBuilds["k0"], r1Builds0, rowBuilds["k1"])
+						} else if len(feCache0.views) < 2 || feCache0.views[0].used != pass0 || feCache0.views[1].used != pass0 {
+							samplePass1Err = fmt.Sprintf("expected keepView not to visit row caches (pass0=%d): v0=%d v1=%d",
+								pass0, feCache0.views[0].used, feCache0.views[1].used)
+						}
+						proxy.target = modelB
+					}
+				})
+			})}
+			root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				_ = rootBump.Get(cx)
+				return Div().ID("root").Column().Child(Embed(listView), Embed(watchView))
+			})}
+
+			h = NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "A0" {
+				t.Fatalf("initial k0 = %q, want A0", got)
+			}
+
+			var slot *forEachSlot
+			h.do(func() {
+				pass0 = h.w.passSeq
+				targetPass1 = pass0 + 1
+				renders0 = listRenders
+				r0Builds0 = rowBuilds["k0"]
+				r1Builds0 = rowBuilds["k1"]
+				listOut0 = h.w.views[listView].output
+				listBuild0 = h.w.views[listView].build
+				if listBuild0 == nil || !listBuild0.safe || !listBuild0.hasForEachBelow || len(listBuild0.views) != 1 {
+					t.Fatalf("unexpected listBuild0 summary: %+v", listBuild0)
+				}
+				feCache0 = listBuild0.views[0]
+				for _, s := range h.w.forEaches {
+					slot = s
+				}
+				clear(rowPassSeqs)
+				// Force root re-render so Pass 1 directly enters Embed(listView) -> reuseWhole(keepView).
+				rootBump.Set(1)
+				watchW.Set(25)
+			})
+			h.Settle()
+			noErrors(t, h)
+			if samplePass1Err != "" {
+				t.Fatalf("Pass 1 reuseWhole sampling assertion failed: %s", samplePass1Err)
+			}
+			if watchCalls != 1 {
+				t.Fatalf("OnSizeChange watchCalls = %d, want 1", watchCalls)
+			}
+			if !h.w.verifyNotify && listRenders != renders0 {
+				t.Fatalf("listView unexpectedly re-rendered (%d -> %d)", renders0, listRenders)
+			}
+			for _, k := range []string{"k0", "k1"} {
+				seqs := rowPassSeqs[k]
+				if !h.w.verifyNotify && (len(seqs) != 1 || seqs[0] <= targetPass1) {
+					t.Fatalf("row %s passSeqs=%v, expected pass1(<=%d) skipped and pass2 rebuilt", k, seqs, targetPass1)
+				}
+			}
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
+				t.Fatalf("switched k0 = %q, want B0", got)
+			}
+			if got := truthFindNode(h, "root/list-host/fe/k1/lbl").text; got != "B1" {
+				t.Fatalf("switched k1 = %q, want B1", got)
+			}
+
+			var subErr string
+			h.do(func() {
+				if got := h.w.views[listView].output; got != listOut0 {
+					subErr = fmt.Sprintf("listView output changed across notifier switch: %d -> %d", listOut0, got)
+					return
+				}
+				if slot.committedNotifier != &modelB.ModelNotifier {
+					subErr = fmt.Sprintf("committedNotifier = %p, want modelB (%p)", slot.committedNotifier, &modelB.ModelNotifier)
+					return
+				}
+				if valueSubscriberCount(&modelA.structSrc) != 0 || testModelRowSubs(modelA, "k0") != 0 || testModelRowSubs(modelA, "k1") != 0 {
+					subErr = fmt.Sprintf("stale modelA subs retained: struct=%d k0=%d k1=%d",
+						valueSubscriberCount(&modelA.structSrc), testModelRowSubs(modelA, "k0"), testModelRowSubs(modelA, "k1"))
+					return
+				}
+				if valueSubscriberCount(&modelB.structSrc) != 1 || testModelRowSubs(modelB, "k0") != 1 || testModelRowSubs(modelB, "k1") != 1 {
+					subErr = fmt.Sprintf("missing modelB subs: struct=%d k0=%d k1=%d",
+						valueSubscriberCount(&modelB.structSrc), testModelRowSubs(modelB, "k0"), testModelRowSubs(modelB, "k1"))
+				}
+			})
+			if subErr != "" {
+				t.Fatal(subErr)
+			}
+
+			b0Before := rowBuilds["k0"]
+			h.do(func() {
+				modelA.items[0].text = "A0-ignored"
+				modelA.NotifyChanged("k0")
+			})
+			h.Settle()
+			noErrors(t, h)
+			if !h.w.verifyNotify && rowBuilds["k0"] != b0Before {
+				t.Fatalf("stale modelA.NotifyChanged rebuilt row k0 (%d -> %d)", b0Before, rowBuilds["k0"])
+			}
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
+				t.Fatalf("stale modelA.NotifyChanged altered text to %q", got)
+			}
+
+			h.do(func() {
+				modelB.items[0].text = "B0-live"
+				modelB.NotifyChanged("k0")
+			})
+			h.Settle()
+			noErrors(t, h)
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0-live" {
+				t.Fatalf("modelB.NotifyChanged failed to update row k0: got %q", got)
+			}
+		})
+
+		// Parent reusePath fixture (N11): root never dirties, ChildA invalidates
+		// forcing root.pathTodo while ChildB (listView) is kept without visit in Pass 1 and
+		// silently switches proxy -> modelB for Pass 2 (where ChildA again invalidates -> pathTodo rejects).
+		t.Run("N11_ParentReusePathSkippedChildBSwitchesToB", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			modelB := newSyncedModel("B")
+			proxy := &proxyRingModel{target: modelA}
+			var watchW Value[float32]
+			var pass2Tag Value[string]
+			watchW.Set(10)
+			pass2Tag.Set("p1")
+			rootRenders := 0
+			listRenders := 0
+
+			listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				if !cx.w.verifying() && !cx.w.rechecking {
+					listRenders++
+				}
+				return Div().ID("list-host").Column().Child(
+					ForEach[customRingItem](proxy, func(_ *Cx, it customRingItem) Element {
+						return Text(it.text).ID("lbl")
+					}).ID("fe"),
+				)
+			})}
+			watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				_ = pass2Tag.Get(cx)
+				return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+					if sz.Width == 25 {
+						proxy.target = modelB
+						// Keep root dirty=false while forcing watchView into root.inner in Pass 2 too.
+						pass2Tag.Set("p2")
+					}
+				})
+			})}
+			root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				if !cx.w.verifying() && !cx.w.rechecking {
+					rootRenders++
+				}
+				return Div().ID("root").Column().Child(Embed(watchView), Embed(listView))
+			})}
+
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+			root0, list0 := rootRenders, listRenders
+			h.do(func() { watchW.Set(25) })
+			h.Settle()
+			noErrors(t, h)
+			if !h.w.verifyNotify && (rootRenders != root0 || listRenders != list0) {
+				t.Fatalf("unexpected renders on parent reusePath sibling switch: root %d->%d list %d->%d",
+					root0, rootRenders, list0, listRenders)
+			}
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
+				t.Fatalf("N11 switched k0 = %q, want B0", got)
+			}
+			if got := truthFindNode(h, "root/list-host/fe/k1/lbl").text; got != "B1" {
+				t.Fatalf("N11 switched k1 = %q, want B1", got)
+			}
+		})
+
+		// N05 A -> B -> A across 3 passes, verified under both reuseWhole Pass 1 and row-update Pass 1.
 		for _, reuseWholePass1 := range []bool{false, true} {
 			suffix := "with_pass1_row_update"
 			if reuseWholePass1 {
-				suffix = "with_pass1_reuse_whole"
+				suffix = "with_pass1_exact_reuse_whole"
 			}
-			t.Run("switch_A_to_B_across_passes/"+suffix, func(t *testing.T) {
-				modelA := newSyncedModel("A")
-				modelB := newSyncedModel("B")
-				if modelA.logSeq != modelB.logSeq {
-					t.Fatalf("precondition failed: A.logSeq=%d B.logSeq=%d", modelA.logSeq, modelB.logSeq)
-				}
-				proxy := &proxyRingModel{target: modelA}
-				var watchW Value[float32]
-				watchW.Set(10)
-				watchCalls := 0
-				listRenders := 0
-				rowBuilds := map[string]int{}
-				rowPassSeqs := map[string][]uint64{}
-
-				listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-					listRenders++
-					return Div().ID("list-host").Column().Child(
-						ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
-							if !cx.w.verifying() {
-								rowBuilds[it.id]++
-								rowPassSeqs[it.id] = append(rowPassSeqs[it.id], cx.w.passSeq)
-							}
-							return Text(it.text).ID("lbl")
-						}).ID("fe"),
-					)
-				})}
-				watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-					return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
-						if sz.Width == 25 {
-							watchCalls++
-							proxy.target = modelB
-						}
-					})
-				})}
-				root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-					return Div().ID("root").Column().Child(Embed(listView), Embed(watchView))
-				})}
-
-				h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
-				defer h.Close()
-				noErrors(t, h)
-				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "A0" {
-					t.Fatalf("initial k0 = %q, want A0", got)
-				}
-
-				var renders0 int
-				var reused0 int
-				var listOut0 uint64
-				var listBuild0 *viewBuildCache
-				var slot *forEachSlot
-				h.do(func() {
-					renders0 = listRenders
-					reused0 = h.w.reusedViews
-					listOut0 = h.w.views[listView].output
-					listBuild0 = h.w.views[listView].build
-					if listBuild0 == nil || !listBuild0.safe {
-						t.Fatalf("expected reusable listView build cache, got %+v", listBuild0)
-					}
-					for _, s := range h.w.forEaches {
-						slot = s
-					}
-					if slot == nil || slot.committedNotifier != &modelA.ModelNotifier {
-						t.Fatalf("initial committedNotifier = %v, want modelA", slot)
-					}
-					clear(rowPassSeqs)
-					if !reuseWholePass1 {
-						modelA.NotifyChanged("k0")
-						modelA.NotifyChanged("k1")
-					}
-					watchW.Set(25)
-				})
-				h.Settle()
-				noErrors(t, h)
-
-				if watchCalls != 1 {
-					t.Fatalf("OnSizeChange watchCalls = %d, want 1", watchCalls)
-				}
-				for _, k := range []string{"k0", "k1"} {
-					seqs := rowPassSeqs[k]
-					if reuseWholePass1 {
-						if !h.w.verifyNotify && len(seqs) != 1 {
-							t.Fatalf("row %s passSeqs=%v, expected pass1 reuseWhole skip and exact pass2 rebuild", k, seqs)
-						}
-					} else {
-						if !h.w.verifyNotify && len(seqs) != 2 {
-							t.Fatalf("row %s passSeqs=%v, expected exact pass1 and pass2 rebuilds", k, seqs)
-						}
-						if len(seqs) == 2 && seqs[0] == seqs[1] {
-							t.Fatalf("row %s did not experience two distinct passSeqs: %v", k, seqs)
-						}
-					}
-				}
-				if reuseWholePass1 && h.w.reusedViews == reused0 {
-					t.Fatalf("expected pass1 reuseWhole to reuse listView without Sheet guard (reusedViews %d -> %d)", reused0, h.w.reusedViews)
-				}
-				if !h.w.verifyNotify && listRenders != renders0 {
-					t.Fatalf("listView unexpectedly re-rendered (%d -> %d)", renders0, listRenders)
-				}
-				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
-					t.Fatalf("switched k0 = %q, want B0", got)
-				}
-				if got := truthFindNode(h, "root/list-host/fe/k1/lbl").text; got != "B1" {
-					t.Fatalf("switched k1 = %q, want B1", got)
-				}
-
-				var subErr string
-				h.do(func() {
-					if got := h.w.views[listView].output; got != listOut0 {
-						subErr = fmt.Sprintf("listView output changed across notifier switch: %d -> %d", listOut0, got)
-						return
-					}
-					if slot.committedNotifier != &modelB.ModelNotifier {
-						subErr = fmt.Sprintf("committedNotifier = %p, want modelB (%p)", slot.committedNotifier, &modelB.ModelNotifier)
-						return
-					}
-					if valueSubscriberCount(&modelA.structSrc) != 0 || testModelRowSubs(modelA, "k0") != 0 || testModelRowSubs(modelA, "k1") != 0 {
-						subErr = fmt.Sprintf("stale modelA subs retained: struct=%d k0=%d k1=%d",
-							valueSubscriberCount(&modelA.structSrc), testModelRowSubs(modelA, "k0"), testModelRowSubs(modelA, "k1"))
-						return
-					}
-					if valueSubscriberCount(&modelB.structSrc) != 1 || testModelRowSubs(modelB, "k0") != 1 || testModelRowSubs(modelB, "k1") != 1 {
-						subErr = fmt.Sprintf("missing modelB subs: struct=%d k0=%d k1=%d",
-							valueSubscriberCount(&modelB.structSrc), testModelRowSubs(modelB, "k0"), testModelRowSubs(modelB, "k1"))
-						return
-					}
-				})
-				if subErr != "" {
-					t.Fatal(subErr)
-				}
-
-				// Old modelA notifications must not drive the list; new modelB notifications must update the row.
-				b0Before := rowBuilds["k0"]
-				h.do(func() {
-					modelA.items[0].text = "A0-ignored"
-					modelA.NotifyChanged("k0")
-				})
-				h.Settle()
-				noErrors(t, h)
-				if !h.w.verifyNotify && rowBuilds["k0"] != b0Before {
-					t.Fatalf("stale modelA.NotifyChanged rebuilt row k0 (%d -> %d)", b0Before, rowBuilds["k0"])
-				}
-				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
-					t.Fatalf("stale modelA.NotifyChanged altered text to %q", got)
-				}
-
-				h.do(func() {
-					modelB.items[0].text = "B0-live"
-					modelB.NotifyChanged("k0")
-				})
-				h.Settle()
-				noErrors(t, h)
-				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0-live" {
-					t.Fatalf("modelB.NotifyChanged failed to update row k0: got %q", got)
-				}
-			})
-
-			t.Run("switch_A_to_B_then_A_within_passes/"+suffix, func(t *testing.T) {
+			t.Run("N05_Switch_A_to_B_then_A_within_passes/"+suffix, func(t *testing.T) {
 				modelA := newSyncedModel("A")
 				modelB := newSyncedModel("B")
 				proxy := &proxyRingModel{target: modelA}
-				var watchW Value[float32]
+				var watchW, rootBump Value[float32]
 				watchW.Set(10)
+				rootBump.Set(0)
 				listRenders := 0
 				var seenPasses []uint64
 				var stepOrder []string
 
 				listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-					listRenders++
+					if !cx.w.verifying() && !cx.w.rechecking {
+						listRenders++
+					}
 					return Div().ID("list-host").Column().Child(
 						ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
-							if !cx.w.verifying() && it.id == "k0" {
+							if !cx.w.verifying() && !cx.w.rechecking && it.id == "k0" {
 								seenPasses = append(seenPasses, cx.w.passSeq)
 							}
 							return Text(it.text).ID("lbl")
@@ -1697,6 +1838,7 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 					})
 				})}
 				root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					_ = rootBump.Get(cx)
 					return Div().ID("root").Column().Child(Embed(listView), Embed(watchView))
 				})}
 
@@ -1707,7 +1849,9 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 				renders0 := listRenders
 
 				h.do(func() {
-					if !reuseWholePass1 {
+					if reuseWholePass1 {
+						rootBump.Set(1)
+					} else {
 						modelA.NotifyChanged("k0")
 					}
 					watchW.Set(25)
@@ -1723,7 +1867,7 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 				}
 				wantPasses := 3
 				if reuseWholePass1 {
-					wantPasses = 2 // pass1 reused whole listView; pass2(B) and pass3(A) rebuilt rows
+					wantPasses = 2
 				}
 				if !h.w.verifyNotify {
 					if len(seenPasses) != wantPasses {
@@ -1740,180 +1884,1301 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "A0" {
 					t.Fatalf("A->B->A final text = %q, want A0", got)
 				}
+				var subErr string
 				h.do(func() {
 					var slot *forEachSlot
 					for _, s := range h.w.forEaches {
 						slot = s
 					}
 					if slot.committedNotifier != &modelA.ModelNotifier {
-						t.Fatalf("committedNotifier = %p, want modelA (%p)", slot.committedNotifier, &modelA.ModelNotifier)
+						subErr = fmt.Sprintf("committedNotifier = %p, want modelA (%p)", slot.committedNotifier, &modelA.ModelNotifier)
+						return
 					}
 					if valueSubscriberCount(&modelB.structSrc) != 0 || testModelRowSubs(modelB, "k0") != 0 {
-						t.Fatalf("modelB retained stale subs after A->B->A: struct=%d k0=%d",
+						subErr = fmt.Sprintf("modelB retained stale subs after A->B->A: struct=%d k0=%d",
 							valueSubscriberCount(&modelB.structSrc), testModelRowSubs(modelB, "k0"))
+						return
 					}
 					if valueSubscriberCount(&modelA.structSrc) != 1 || testModelRowSubs(modelA, "k0") != 1 {
-						t.Fatalf("modelA missing subs after A->B->A: struct=%d k0=%d",
+						subErr = fmt.Sprintf("modelA missing subs after A->B->A: struct=%d k0=%d",
 							valueSubscriberCount(&modelA.structSrc), testModelRowSubs(modelA, "k0"))
 					}
 				})
-			})
-
-			t.Run("switch_A_to_B_pass2_panic_rolls_back_and_recovers/"+suffix, func(t *testing.T) {
-				modelA := newSyncedModel("A")
-				modelB := newSyncedModel("B")
-				proxy := &proxyRingModel{target: modelA}
-				var watchW Value[float32]
-				var failInPass2 Value[bool]
-				watchW.Set(10)
-				failInPass2.Set(false)
-				armFail := false
-				pass2SawB := false
-
-				listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-					return Div().ID("list-host").Column().Child(
-						ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
-							if armFail && !cx.w.verifying() && it.id == "k0" && it.text == "B0" {
-								pass2SawB = true
-							}
-							return Text(it.text).ID("lbl")
-						}).ID("fe"),
-					)
-				})}
-				watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-					return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
-						if sz.Width == 25 {
-							proxy.target = modelB
-							if armFail {
-								failInPass2.Set(true)
-							}
-						}
-					})
-				})}
-				faultView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-					if failInPass2.Get(cx) {
-						return Canvas(func(*Painter) { panic("boom pass2 notifier switch") }).Size(10)
-					}
-					return Div().ID("fault-ok").Size(10)
-				})}
-				root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-					return Div().ID("root").Column().Child(Embed(listView), Embed(watchView), Embed(faultView))
-				})}
-
-				h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
-				defer h.Close()
-				noErrors(t, h)
-
-				var (
-					slot       *forEachSlot
-					rows0      []*forEachRowEntry
-					byKey0     map[string]*forEachRowEntry
-					seq0       uint64
-					built0     builtComponent
-					rowPos0    []int
-					rowVer0    []uint64
-					rowOut0    []uint64
-					rowParOut0 []uint64
-				)
-				h.do(func() {
-					e := h.w.views[listView]
-					for _, s := range h.w.forEaches {
-						slot = s
-					}
-					rows0 = slices.Clone(slot.committedRows)
-					byKey0 = maps.Clone(slot.committedByKey)
-					seq0 = slot.committedSeq
-					if adp, ok := slot.committedAdapter.(forEachTypedAdapter[customRingItem]); !ok || adp.model != proxy {
-						t.Fatalf("unexpected initial committedAdapter: %+v", slot.committedAdapter)
-					}
-					built0 = slot.committedBuilt
-					for _, r := range rows0 {
-						rowPos0 = append(rowPos0, r.committedPos)
-						rowVer0 = append(rowVer0, r.committedVer)
-						rowOut0 = append(rowOut0, r.committedBuilt.output)
-						rowParOut0 = append(rowParOut0, r.committedBuilt.parentOutput)
-					}
-					if len(e.comps) == 0 {
-						t.Fatal("missing e.comps")
-					}
-					armFail = true
-					if !reuseWholePass1 {
-						modelA.NotifyChanged("k0")
-					}
-					watchW.Set(25)
-				})
-				h.Settle()
-				if errs := h.Errors(); len(errs) == 0 || !strings.Contains(errs[0].Error(), "boom pass2 notifier switch") {
-					t.Fatalf("expected boom pass2 notifier switch panic, got %v", errs)
+				if subErr != "" {
+					t.Fatal(subErr)
 				}
-				if !pass2SawB {
-					t.Fatal("expected pass2 to rebuild ForEach from modelB before faultView panic")
-				}
-				h.mu.Lock()
-				h.errs = nil
-				h.mu.Unlock()
-
-				var rbErr string
-				h.do(func() {
-					adp, ok := slot.committedAdapter.(forEachTypedAdapter[customRingItem])
-					if slot.committedNotifier != &modelA.ModelNotifier || slot.committedSeq != seq0 || !ok || adp.model != proxy {
-						rbErr = fmt.Sprintf("committed notifier/seq/adapter altered: not=%p seq=%d ok=%v", slot.committedNotifier, slot.committedSeq, ok)
-						return
-					}
-					if slot.committedBuilt.output != built0.output || slot.committedBuilt.parentOutput != built0.parentOutput {
-						rbErr = fmt.Sprintf("committedBuilt outputs altered: %+v vs %+v", slot.committedBuilt, built0)
-						return
-					}
-					if !slices.Equal(slot.committedRows, rows0) || len(slot.committedByKey) != len(byKey0) {
-						rbErr = "committedRows or committedByKey altered on rollback"
-						return
-					}
-					for i, r := range slot.committedRows {
-						if byKey0[r.key] != r || r.committedPos != rowPos0[i] || r.committedVer != rowVer0[i] ||
-							r.committedBuilt.output != rowOut0[i] || r.committedBuilt.parentOutput != rowParOut0[i] {
-							rbErr = fmt.Sprintf("row %d committed fields altered", i)
-							return
-						}
-					}
-					if slot.stagedNotifier != nil || slot.stagedRows != nil || slot.stagedByKey != nil || len(slot.stagedAdded) != 0 || slot.stagedSeq != 0 || slot.stagedRebuilt || slot.stagedSpliced {
-						rbErr = fmt.Sprintf("staged fields not cleared on rollback: not=%p rows=%v byKey=%v added=%d seq=%d",
-							slot.stagedNotifier, slot.stagedRows, slot.stagedByKey, len(slot.stagedAdded), slot.stagedSeq)
-						return
-					}
-					if valueSubscriberCount(&modelA.structSrc) != 1 || testModelRowSubs(modelA, "k0") != 1 || testModelRowSubs(modelA, "k1") != 1 {
-						rbErr = "modelA committed subscriptions lost on rollback"
-						return
-					}
-					if valueSubscriberCount(&modelB.structSrc) != 0 || testModelRowSubs(modelB, "k0") != 0 || testModelRowSubs(modelB, "k1") != 0 {
-						rbErr = "modelB candidate subscriptions leaked after rollback"
-						return
-					}
-				})
-				if rbErr != "" {
-					t.Fatal(rbErr)
-				}
-
-				// Recover with proxy still pointing to modelB -> commits B cleanly.
-				h.do(func() {
-					armFail = false
-					failInPass2.Set(false)
-				})
-				h.Settle()
-				noErrors(t, h)
-				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
-					t.Fatalf("recovered text = %q, want B0", got)
-				}
-				h.do(func() {
-					if slot.committedNotifier != &modelB.ModelNotifier {
-						t.Fatalf("recovered committedNotifier = %p, want modelB", slot.committedNotifier)
-					}
-					if testModelRowSubs(modelA, "k0") != 0 || testModelRowSubs(modelB, "k0") != 1 {
-						t.Fatalf("unexpected post-recovery subs: A=%d B=%d", testModelRowSubs(modelA, "k0"), testModelRowSubs(modelB, "k0"))
-					}
-				})
 			})
 		}
+
+		// Failure Fixture A (exact single failure, no Value.Set inter-pass retry):
+		t.Run("N15_ExactSingleFailure_SwitchAtoB_Pass2CanvasPanic", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			modelB := newSyncedModel("B")
+			proxy := &proxyRingModel{target: modelA}
+			var watchW Value[float32]
+			var rootBump Value[int]
+			watchW.Set(10)
+			rootBump.Set(0)
+			panicPass2 := false
+			armFail := false
+			pass2SawB := false
+			canvasExecs := 0
+
+			listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				return Div().ID("list-host").Column().Child(
+					ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
+						if armFail && !cx.w.verifying() && !cx.w.rechecking && it.id == "k0" && it.text == "B0" {
+							pass2SawB = true
+						}
+						return Text(it.text).ID("lbl")
+					}).ID("fe"),
+				)
+			})}
+			watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+					if sz.Width == 25 {
+						proxy.target = modelB
+						if armFail {
+							panicPass2 = true
+						}
+					}
+				})
+			})}
+			faultView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				return Canvas(func(*Painter) {
+					if !cx.w.verifying() && !cx.w.rechecking && panicPass2 {
+						canvasExecs++
+						panic("boom pass2 notifier switch")
+					}
+				}).ID("fault-canvas").Size(10)
+			})}
+			root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				_ = rootBump.Get(cx)
+				return Div().ID("root").Column().Child(Embed(listView), Embed(watchView), Embed(faultView))
+			})}
+
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			var (
+				slot       *forEachSlot
+				rows0      []*forEachRowEntry
+				byKey0     map[string]*forEachRowEntry
+				seq0       uint64
+				built0     builtComponent
+				rowPos0    []int
+				rowVer0    []uint64
+				rowOut0    []uint64
+				rowParOut0 []uint64
+			)
+			h.do(func() {
+				for _, s := range h.w.forEaches {
+					slot = s
+				}
+				rows0 = slices.Clone(slot.committedRows)
+				byKey0 = maps.Clone(slot.committedByKey)
+				seq0 = slot.committedSeq
+				built0 = slot.committedBuilt
+				for _, r := range rows0 {
+					rowPos0 = append(rowPos0, r.committedPos)
+					rowVer0 = append(rowVer0, r.committedVer)
+					rowOut0 = append(rowOut0, r.committedBuilt.output)
+					rowParOut0 = append(rowParOut0, r.committedBuilt.parentOutput)
+				}
+			})
+
+			errCursor := len(h.Errors())
+			h.do(func() {
+				armFail = true
+				rootBump.Set(1)
+				watchW.Set(25)
+			})
+			h.Settle()
+
+			newErrs := h.Errors()[errCursor:]
+			errCursor += len(newErrs)
+			const wantErr = "ui: panic while building frame: boom pass2 notifier switch"
+			if len(newErrs) != 1 || newErrs[0].Error() != wantErr {
+				t.Fatalf("expected exact single error %q (no auto-retry), got %v", wantErr, newErrs)
+			}
+			if canvasExecs != 1 {
+				t.Fatalf("fault Canvas executions = %d, want 1", canvasExecs)
+			}
+			if !pass2SawB {
+				t.Fatal("expected pass2 to rebuild ForEach from modelB before Canvas panic")
+			}
+
+			var rbErr string
+			h.do(func() {
+				adp, ok := slot.committedAdapter.(forEachTypedAdapter[customRingItem])
+				if slot.committedNotifier != &modelA.ModelNotifier || slot.committedSeq != seq0 || !ok || adp.model != proxy {
+					rbErr = fmt.Sprintf("committed notifier/seq/adapter altered: not=%p seq=%d ok=%v", slot.committedNotifier, slot.committedSeq, ok)
+					return
+				}
+				if slot.committedBuilt.output != built0.output || slot.committedBuilt.parentOutput != built0.parentOutput {
+					rbErr = "committedBuilt outputs altered"
+					return
+				}
+				if !slices.Equal(slot.committedRows, rows0) || len(slot.committedByKey) != len(byKey0) {
+					rbErr = "committedRows or committedByKey altered on rollback"
+					return
+				}
+				for i, r := range slot.committedRows {
+					if byKey0[r.key] != r || r.committedPos != rowPos0[i] || r.committedVer != rowVer0[i] ||
+						r.committedBuilt.output != rowOut0[i] || r.committedBuilt.parentOutput != rowParOut0[i] {
+						rbErr = fmt.Sprintf("row %d committed fields altered", i)
+						return
+					}
+				}
+				if slot.stagedNotifier != nil || slot.stagedRows != nil || slot.stagedByKey != nil || len(slot.stagedAdded) != 0 || slot.stagedSeq != 0 || slot.stagedRebuilt || slot.stagedSpliced {
+					rbErr = "staged fields not cleared on rollback"
+					return
+				}
+				if valueSubscriberCount(&modelA.structSrc) != 1 || testModelRowSubs(modelA, "k0") != 1 || testModelRowSubs(modelA, "k1") != 1 {
+					rbErr = "modelA committed subscriptions lost on rollback"
+					return
+				}
+				if valueSubscriberCount(&modelB.structSrc) != 0 || testModelRowSubs(modelB, "k0") != 0 || testModelRowSubs(modelB, "k1") != 0 {
+					rbErr = "modelB candidate subscriptions leaked after rollback"
+				}
+			})
+			if rbErr != "" {
+				t.Fatal(rbErr)
+			}
+
+			// Explicit recovery after clearing panic flag.
+			h.do(func() {
+				armFail = false
+				panicPass2 = false
+				h.w.invalidate(faultView)
+			})
+			h.Settle()
+			if recErrs := h.Errors()[errCursor:]; len(recErrs) != 0 {
+				t.Fatalf("unexpected recovery errors: %v", recErrs)
+			}
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
+				t.Fatalf("recovered text = %q, want B0", got)
+			}
+			var postErr string
+			h.do(func() {
+				if slot.committedNotifier != &modelB.ModelNotifier {
+					postErr = fmt.Sprintf("recovered committedNotifier = %p, want modelB", slot.committedNotifier)
+					return
+				}
+				if testModelRowSubs(modelA, "k0") != 0 || testModelRowSubs(modelB, "k0") != 1 {
+					postErr = fmt.Sprintf("unexpected post-recovery subs: A=%d B=%d", testModelRowSubs(modelA, "k0"), testModelRowSubs(modelB, "k0"))
+				}
+			})
+			if postErr != "" {
+				t.Fatal(postErr)
+			}
+		})
+
+		// Failure Fixture B (real inter-pass Value.Set invalidation triggering controlled auto-retry):
+		t.Run("N15_InterPassAutoRetryFailure_SwitchAtoB_AllErrorsCheckedInOrder", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			modelB := newSyncedModel("B")
+			proxy := &proxyRingModel{target: modelA}
+			var watchW, rootBump Value[float32]
+			var failInPass2 Value[bool]
+			watchW.Set(10)
+			rootBump.Set(0)
+			failInPass2.Set(false)
+			armFail := false
+			type failTrace struct {
+				seq               int
+				passSeq           uint64
+				curNotifier       *ModelNotifier
+				committedNotifier *ModelNotifier
+			}
+			var traces []failTrace
+			var h *Headless
+			var slot *forEachSlot
+
+			listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				return Div().ID("list-host").Column().Child(
+					ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
+						return Text(it.text).ID("lbl")
+					}).ID("fe"),
+				)
+			})}
+			watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+					if sz.Width == 25 {
+						proxy.target = modelB
+						if armFail {
+							failInPass2.Set(true)
+						}
+					}
+				})
+			})}
+			faultView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				if failInPass2.Get(cx) {
+					return Canvas(func(*Painter) {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							traces = append(traces, failTrace{
+								seq:               len(traces) + 1,
+								passSeq:           cx.w.passSeq,
+								curNotifier:       proxy.modelNotifier(),
+								committedNotifier: slot.committedNotifier,
+							})
+							// Stop after auto-retry (exec #2) so Settle stabilizes deterministically.
+							if len(traces) >= 2 {
+								armFail = false
+							}
+							panic("boom pass2 notifier switch")
+						}
+					}).Size(10)
+				}
+				return Div().ID("fault-ok").Size(10)
+			})}
+			root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				_ = rootBump.Get(cx)
+				return Div().ID("root").Column().Child(Embed(listView), Embed(watchView), Embed(faultView))
+			})}
+
+			h = NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			h.do(func() {
+				for _, s := range h.w.forEaches {
+					slot = s
+				}
+			})
+
+			errCursor := len(h.Errors())
+			h.do(func() {
+				armFail = true
+				rootBump.Set(1)
+				watchW.Set(25)
+			})
+			h.Settle()
+
+			// OnSizeChange did failInPass2.Set(true) in interPass -> Pass 2 fails -> replayInterPass
+			// schedules automatic retry frame while failInPass2 is still true -> fails again -> stops when we wait or reset:
+			// Note: since failInPass2 stayed true until we disarm below, check exact error count and sequence.
+			newErrs := h.Errors()[errCursor:]
+			errCursor += len(newErrs)
+			const wantErr = "ui: panic while building frame: boom pass2 notifier switch"
+			if len(newErrs) != 2 {
+				t.Fatalf("expected exactly 2 sequential errors (pass2 + inter-pass retry), got %d: %v", len(newErrs), newErrs)
+			}
+			for i, err := range newErrs {
+				if err.Error() != wantErr {
+					t.Fatalf("error[%d] = %q, want exact %q", i, err.Error(), wantErr)
+				}
+			}
+			if len(traces) != 2 || traces[0].curNotifier != &modelB.ModelNotifier || traces[1].curNotifier != &modelB.ModelNotifier ||
+				traces[0].committedNotifier != &modelA.ModelNotifier || traces[1].committedNotifier != &modelA.ModelNotifier ||
+				traces[0].passSeq >= traces[1].passSeq {
+				t.Fatalf("unexpected failure traces: %+v", traces)
+			}
+
+			var rbErr string
+			h.do(func() {
+				if slot.committedNotifier != &modelA.ModelNotifier {
+					rbErr = fmt.Sprintf("committedNotifier altered: %p", slot.committedNotifier)
+					return
+				}
+				if valueSubscriberCount(&modelB.structSrc) != 0 || testModelRowSubs(modelB, "k0") != 0 {
+					rbErr = "modelB leaked subscriptions after sequential rollbacks"
+					return
+				}
+				if valueSubscriberCount(&modelA.structSrc) != 1 || testModelRowSubs(modelA, "k0") != 1 {
+					rbErr = "modelA lost committed subscriptions after sequential rollbacks"
+				}
+			})
+			if rbErr != "" {
+				t.Fatal(rbErr)
+			}
+
+			h.do(func() { failInPass2.Set(false) })
+			h.Settle()
+			if recErrs := h.Errors()[errCursor:]; len(recErrs) != 0 {
+				t.Fatalf("unexpected recovery errors: %v", recErrs)
+			}
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
+				t.Fatalf("recovered text = %q, want B0", got)
+			}
+		})
 	})
+}
+
+type guardedProxyModel struct {
+	target        ListModel[customRingItem]
+	notifierCalls int
+	lenCalls      int
+	detached      bool
+	panicMsg      string
+}
+
+func (p *guardedProxyModel) Len() int {
+	p.lenCalls++
+	if p.target == nil {
+		return 0
+	}
+	return p.target.Len()
+}
+
+func (p *guardedProxyModel) Key(i int) string {
+	return p.target.Key(i)
+}
+
+func (p *guardedProxyModel) Item(i int) customRingItem {
+	return p.target.Item(i)
+}
+
+func (p *guardedProxyModel) modelNotifier() *ModelNotifier {
+	p.notifierCalls++
+	if p.panicMsg != "" {
+		panic(p.panicMsg)
+	}
+	if p.detached || p.target == nil {
+		return nil
+	}
+	if om, ok := p.target.(observableListModel); ok {
+		return om.modelNotifier()
+	}
+	return nil
+}
+
+type plainRingSliceModel []customRingItem
+
+func (m plainRingSliceModel) Len() int                  { return len(m) }
+func (m plainRingSliceModel) Key(i int) string          { return m[i].id }
+func (m plainRingSliceModel) Item(i int) customRingItem { return m[i] }
+
+func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
+	eachVerifyMode(t, func(t *testing.T, verify bool) {
+		newSyncedModel := func(prefix string, keys ...string) *customTestModel {
+			if len(keys) == 0 {
+				keys = []string{"k0", "k1"}
+			}
+			items := make([]customRingItem, len(keys))
+			for i, k := range keys {
+				items[i] = customRingItem{id: k, text: prefix + ":" + k}
+			}
+			return &customTestModel{items: items}
+		}
+
+		t.Run("N01_InitialBuildPass1ToPass2SwitchesBeforeFirstCommit", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			modelB := newSyncedModel("B")
+			proxy := &proxyRingModel{target: modelA}
+			switched := false
+
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					ForEach[customRingItem](proxy, func(_ *Cx, it customRingItem) Element {
+						return Text(it.text).ID("lbl")
+					}).ID("fe"),
+					Div().ID("watch").Width(25).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+						if !switched && sz.Width == 25 {
+							switched = true
+							proxy.target = modelB
+						}
+					}),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 200, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+			if !switched {
+				t.Fatal("OnSizeChange did not fire during initial frame layout")
+			}
+			if got := truthFindNode(h, "root/fe/k0/lbl").text; got != "B:k0" {
+				t.Fatalf("N01 text = %q, want B:k0", got)
+			}
+			var subErr string
+			h.do(func() {
+				if valueSubscriberCount(&modelA.structSrc) != 0 || testModelRowSubs(modelA, "k0") != 0 {
+					subErr = "modelA leaked subscriptions before first commit"
+					return
+				}
+				if valueSubscriberCount(&modelB.structSrc) != 1 || testModelRowSubs(modelB, "k0") != 1 {
+					subErr = "modelB missing subscriptions after initial pass1->pass2 switch"
+				}
+			})
+			if subErr != "" {
+				t.Fatal(subErr)
+			}
+		})
+
+		t.Run("N03_Pass1RowUpdatePass2NotifierSwitch", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			modelB := newSyncedModel("B")
+			proxy := &proxyRingModel{target: modelA}
+			var watchW Value[float32]
+			watchW.Set(10)
+			rowBuilds := map[string]int{}
+
+			listView := newView(func(*Cx) Element {
+				return Div().ID("list-host").Child(
+					ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							rowBuilds[it.id]++
+						}
+						return Text(it.text).ID("lbl")
+					}).ID("fe"),
+				)
+			})
+			watchView := newView(func(cx *Cx) Element {
+				return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+					if sz.Width == 25 {
+						proxy.target = modelB
+					}
+				})
+			})
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(Embed(listView), Embed(watchView))
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 200, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			h.do(func() {
+				modelA.items[0].text = "A-row-upd"
+				modelA.NotifyChanged("k0")
+				watchW.Set(25)
+			})
+			h.Settle()
+			noErrors(t, h)
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B:k0" {
+				t.Fatalf("N03 switched k0 = %q, want B:k0", got)
+			}
+			if got := truthFindNode(h, "root/list-host/fe/k1/lbl").text; got != "B:k1" {
+				t.Fatalf("N03 switched k1 = %q, want B:k1", got)
+			}
+		})
+
+		t.Run("N04_Pass1SplicePass2NotifierSwitch", func(t *testing.T) {
+			for _, directBuildPass1 := range []bool{false, true} {
+				name := "ForEachSplicePathInPass1"
+				if directBuildPass1 {
+					name = "DirectBuildForEachChildSpliceInPass1ThenReuseWholePass2"
+				}
+				t.Run(name, func(t *testing.T) {
+					modelA := newSyncedModel("A")
+					modelB := newSyncedModel("B", "b0", "b1", "b2")
+					proxy := &proxyRingModel{target: modelA}
+					var watchW Value[float32]
+					var rootBump Value[int]
+					watchW.Set(10)
+					rootBump.Set(0)
+
+					listView := newView(func(*Cx) Element {
+						return Div().ID("list-host").Child(
+							ForEach[customRingItem](proxy, func(_ *Cx, it customRingItem) Element {
+								return Text(it.text).ID("lbl")
+							}).ID("fe"),
+						)
+					})
+					watchView := newView(func(cx *Cx) Element {
+						return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+							if sz.Width == 25 {
+								proxy.target = modelB
+							}
+						})
+					})
+					root := newView(func(cx *Cx) Element {
+						_ = rootBump.Get(cx)
+						return Div().ID("root").Column().Child(Embed(listView), Embed(watchView))
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 220, verifyIncremental: verify})
+					defer h.Close()
+					noErrors(t, h)
+
+					h.do(func() {
+						modelA.items = append(modelA.items, customRingItem{id: "k2", text: "A:k2"})
+						modelA.NotifyInserted(2, 1)
+						if directBuildPass1 {
+							rootBump.Set(1)
+						}
+						watchW.Set(25)
+					})
+					h.Settle()
+					noErrors(t, h)
+					if got := truthFindNode(h, "root/list-host/fe/b0/lbl").text; got != "B:b0" {
+						t.Fatalf("N04 switched b0 = %q, want B:b0", got)
+					}
+					if got := truthFindNode(h, "root/list-host/fe/b2/lbl").text; got != "B:b2" {
+						t.Fatalf("N04 switched b2 = %q, want B:b2", got)
+					}
+					if n := truthFindNode(h, "root/list-host/fe/k0/lbl"); n != nil {
+						t.Fatalf("stale k0 node retained after N04 switch: %+v", n)
+					}
+				})
+			}
+		})
+
+		t.Run("N06_NilToNonNilAndNonNilToNilNotifier", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			plainB := plainRingSliceModel{
+				{id: "k0", text: "Plain:k0"},
+				{id: "k1", text: "Plain:k1"},
+			}
+			proxy := &guardedProxyModel{target: modelA}
+			var watchW Value[float32]
+			var rootBump Value[int]
+			watchW.Set(10)
+			rootBump.Set(0)
+			phase := 0
+
+			listView := newView(func(*Cx) Element {
+				return Div().ID("list-host").Child(
+					ForEach[customRingItem](proxy, func(_ *Cx, it customRingItem) Element {
+						return Text(it.text).ID("lbl")
+					}).ID("fe"),
+				)
+			})
+			watchView := newView(func(cx *Cx) Element {
+				return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+					switch {
+					case phase == 1 && sz.Width == 25:
+						proxy.target = plainB
+					case phase == 2 && sz.Width == 40:
+						proxy.target = modelA
+					}
+				})
+			})
+			root := newView(func(cx *Cx) Element {
+				_ = rootBump.Get(cx)
+				return Div().ID("root").Column().Child(Embed(listView), Embed(watchView))
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 220, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			// Non-nil (modelA) -> nil (plainB)
+			h.do(func() {
+				phase = 1
+				rootBump.Set(1)
+				watchW.Set(25)
+			})
+			h.Settle()
+			noErrors(t, h)
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "Plain:k0" {
+				t.Fatalf("non-nil->nil k0 = %q, want Plain:k0", got)
+			}
+			var subErr string
+			h.do(func() {
+				if valueSubscriberCount(&modelA.structSrc) != 0 || testModelRowSubs(modelA, "k0") != 0 {
+					subErr = "modelA retained subscriptions after switch to nil notifier"
+				}
+			})
+			if subErr != "" {
+				t.Fatal(subErr)
+			}
+
+			// nil (plainB) -> non-nil (modelA)
+			h.do(func() {
+				modelA.items[0].text = "A2:k0"
+				phase = 2
+				rootBump.Set(2)
+				watchW.Set(40)
+			})
+			h.Settle()
+			noErrors(t, h)
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "A2:k0" {
+				t.Fatalf("nil->non-nil k0 = %q, want A2:k0", got)
+			}
+			h.do(func() {
+				if valueSubscriberCount(&modelA.structSrc) != 1 || testModelRowSubs(modelA, "k0") != 1 {
+					subErr = "modelA missing subscriptions after nil->non-nil switch"
+				}
+			})
+			if subErr != "" {
+				t.Fatal(subErr)
+			}
+		})
+
+		t.Run("N07_DetachedProxyUnmountedByOwnerNotifyZeroAdapterCalls", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			proxy := &guardedProxyModel{target: modelA}
+			showList := true
+
+			listOwner := newView(func(*Cx) Element {
+				if !showList {
+					return Div().ID("empty").Child(Text("removed").ID("lbl"))
+				}
+				return Div().ID("list-host").Child(
+					ForEach[customRingItem](proxy, func(_ *Cx, it customRingItem) Element {
+						return Text(it.text).ID("lbl")
+					}).ID("fe"),
+				)
+			})
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Child(Embed(listOwner))
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 200, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			h.do(func() {
+				showList = false
+				proxy.detached = true
+				proxy.notifierCalls = 0
+				proxy.lenCalls = 0
+				h.w.invalidate(listOwner)
+			})
+			h.Settle()
+			noErrors(t, h)
+			if proxy.notifierCalls != 0 || proxy.lenCalls != 0 {
+				t.Fatalf("detached proxy accessed on unmount: notifierCalls=%d lenCalls=%d", proxy.notifierCalls, proxy.lenCalls)
+			}
+			var subErr string
+			h.do(func() {
+				if len(h.w.forEaches) != 0 || valueSubscriberCount(&modelA.structSrc) != 0 {
+					subErr = fmt.Sprintf("forEaches=%d subs=%d after unmount", len(h.w.forEaches), valueSubscriberCount(&modelA.structSrc))
+				}
+			})
+			if subErr != "" {
+				t.Fatal(subErr)
+			}
+		})
+
+		t.Run("N08_DetachedProxyUnmountedBySetLayoutDirectionZeroAdapterCalls", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			proxy := &guardedProxyModel{target: modelA}
+			root := newView(func(cx *Cx) Element {
+				// Root starts clean on LTR and conditionally drops ForEach when switched to RTL.
+				if cx.LayoutDirection() == LayoutDirectionRightToLeft {
+					return Div().ID("root").Child(Text("rtl-unmounted").ID("rtl"))
+				}
+				return Div().ID("root").Child(
+					ForEach[customRingItem](proxy, func(_ *Cx, it customRingItem) Element {
+						return Text(it.text).ID("lbl")
+					}).ID("fe"),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 200, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			var preDirty bool
+			h.do(func() {
+				preDirty = h.w.views[root].dirty
+				proxy.detached = true
+				proxy.notifierCalls = 0
+				proxy.lenCalls = 0
+				h.w.handle.SetLayoutDirection(LayoutDirectionRightToLeft)
+			})
+			if preDirty {
+				t.Fatal("precondition failed: root was already dirty before SetLayoutDirection")
+			}
+			h.Settle()
+			noErrors(t, h)
+			if proxy.notifierCalls != 0 || proxy.lenCalls != 0 {
+				t.Fatalf("detached proxy called under SetLayoutDirection unmount: notifierCalls=%d lenCalls=%d",
+					proxy.notifierCalls, proxy.lenCalls)
+			}
+			if got := truthFindNode(h, "root/rtl").text; got != "rtl-unmounted" {
+				t.Fatalf("expected rtl-unmounted, got %q", got)
+			}
+			var remErr string
+			h.do(func() {
+				if len(h.w.forEaches) != 0 {
+					remErr = fmt.Sprintf("forEaches retained after SetLayoutDirection unmount: %d", len(h.w.forEaches))
+				}
+			})
+			if remErr != "" {
+				t.Fatal(remErr)
+			}
+		})
+
+		t.Run("N09_DetachedInnerProxyUnderRemovedOuterSwitchRowZeroAdapterCalls", func(t *testing.T) {
+			for _, passSwitch := range []bool{false, true} {
+				name := "SamePassSwitch"
+				if passSwitch {
+					name = "CrossPassReuseWholeSwitch"
+				}
+				t.Run(name, func(t *testing.T) {
+					outerA := newSyncedModel("OutA", "drop", "keep")
+					outerB := newSyncedModel("OutB", "keep")
+					innerDropModel := newSyncedModel("InDrop", "d0")
+					outerProxy := &proxyRingModel{target: outerA}
+					innerProxy := &guardedProxyModel{target: innerDropModel}
+					var watchW Value[float32]
+					var triggerVal Value[int]
+					watchW.Set(10)
+					triggerVal.Set(0)
+
+					listView := newView(func(*Cx) Element {
+						return Div().ID("list-host").Column().Child(
+							ForEach[customRingItem](outerProxy, func(_ *Cx, it customRingItem) Element {
+								if it.id == "drop" {
+									return Div().ID("drop-box").Child(
+										ForEach[customRingItem](innerProxy, func(_ *Cx, sub customRingItem) Element {
+											return Text(sub.text).ID("sub-lbl")
+										}).ID("inner-fe"),
+									)
+								}
+								return Text(it.text).ID("lbl")
+							}).ID("outer-fe"),
+						)
+					})
+					watchView := newView(func(cx *Cx) Element {
+						return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+							if passSwitch && sz.Width == 25 {
+								innerProxy.detached = true
+								innerProxy.notifierCalls = 0
+								innerProxy.lenCalls = 0
+								outerProxy.target = outerB
+							}
+						})
+					})
+					sibView := newView(func(cx *Cx) Element {
+						return Text(fmt.Sprint(triggerVal.Get(cx))).ID("sib")
+					})
+					root := newView(func(cx *Cx) Element {
+						return Div().ID("root").Column().Child(Embed(listView), Embed(watchView), Embed(sibView))
+					})
+
+					h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+					defer h.Close()
+					noErrors(t, h)
+
+					h.do(func() {
+						if passSwitch {
+							watchW.Set(25)
+						} else {
+							innerProxy.detached = true
+							innerProxy.notifierCalls = 0
+							innerProxy.lenCalls = 0
+							outerProxy.target = outerB
+							triggerVal.Set(1)
+						}
+					})
+					h.Settle()
+					noErrors(t, h)
+					if calls := innerProxy.notifierCalls + innerProxy.lenCalls; calls != 0 {
+						t.Fatalf("innerAdapterCallsAfterDetach = %d (notifier=%d len=%d), want 0",
+							calls, innerProxy.notifierCalls, innerProxy.lenCalls)
+					}
+					if got := truthFindNode(h, "root/list-host/outer-fe/keep/lbl").text; got != "OutB:keep" {
+						t.Fatalf("N09 surviving row text = %q, want OutB:keep", got)
+					}
+				})
+			}
+		})
+
+		t.Run("N10_DetachedInnerProxyUnderOuterModelRemoveZeroAdapterCalls", func(t *testing.T) {
+			outerM := newSyncedModel("Out", "drop", "keep")
+			innerModel := newSyncedModel("InDrop", "d0")
+			innerProxy := &guardedProxyModel{target: innerModel}
+
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					ForEach[customRingItem](outerM, func(_ *Cx, it customRingItem) Element {
+						if it.id == "drop" {
+							return Div().ID("drop-box").Child(
+								ForEach[customRingItem](innerProxy, func(_ *Cx, sub customRingItem) Element {
+									return Text(sub.text).ID("sub-lbl")
+								}).ID("inner-fe"),
+							)
+						}
+						return Text(it.text).ID("lbl")
+					}).ID("outer-fe"),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 220, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			h.do(func() {
+				innerProxy.detached = true
+				innerProxy.notifierCalls = 0
+				innerProxy.lenCalls = 0
+				outerM.items = outerM.items[1:]
+				outerM.NotifyRemoved(0, 1)
+			})
+			h.Settle()
+			noErrors(t, h)
+			if calls := innerProxy.notifierCalls + innerProxy.lenCalls; calls != 0 {
+				t.Fatalf("innerAdapterCallsAfterDetach = %d, want 0", calls)
+			}
+			if got := truthFindNode(h, "root/outer-fe/keep/lbl").text; got != "Out:keep" {
+				t.Fatalf("N10 surviving row = %q, want Out:keep", got)
+			}
+		})
+
+		t.Run("N12_OuterRowUpdateDetectsUnmarkedSiblingRowInnerSwitch", func(t *testing.T) {
+			outerM := NewModel(func(it string) string { return it }, "r0", "r1")
+			innerA := newSyncedModel("InA", "a0")
+			innerB := newSyncedModel("InB", "b0", "b1")
+			innerProxy := &proxyRingModel{target: innerA}
+			r1OuterBuilds := 0
+
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					ForEach(outerM, func(cx *Cx, k string) Element {
+						if k == "r1" {
+							if !cx.w.verifying() && !cx.w.rechecking {
+								r1OuterBuilds++
+							}
+							return Div().ID("r1-wrap").Child(
+								ForEach[customRingItem](innerProxy, func(_ *Cx, it customRingItem) Element {
+									return Text(it.text).ID("sub-lbl")
+								}).ID("inner-fe"),
+							)
+						}
+						return Text("r0:" + k).ID("lbl")
+					}).ID("outer-fe"),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+			if got := truthFindNode(h, "root/outer-fe/r1/r1-wrap/inner-fe/a0/sub-lbl").text; got != "InA:a0" {
+				t.Fatalf("initial inner text = %q, want InA:a0", got)
+			}
+
+			r1Before := r1OuterBuilds
+			h.do(func() {
+				// Mark only r0 dirty (row update path); keep r1 un-dirtied while silently switching innerProxy.
+				outerM.Set(0, "r0-upd")
+				innerProxy.target = innerB
+			})
+			h.Settle()
+			noErrors(t, h)
+
+			if !h.w.verifyNotify && r1OuterBuilds != r1Before {
+				t.Fatalf("kept outer row r1 Build re-ran unexpectedly (%d -> %d)", r1Before, r1OuterBuilds)
+			}
+			if got := truthFindNode(h, "root/outer-fe/r1/r1-wrap/inner-fe/b1/sub-lbl").text; got != "InB:b1" {
+				t.Fatalf("N12 inner switch text = %q, want InB:b1", got)
+			}
+		})
+
+		t.Run("N13_OuterSpliceDetectsKeptRowInnerSwitchAndSkipsRemovedRow", func(t *testing.T) {
+			outerM := NewModel(func(it string) string { return it }, "r0", "drop")
+			innerKeepA := newSyncedModel("KeepA", "k0")
+			innerKeepB := newSyncedModel("KeepB", "k0", "k1")
+			innerKeepProxy := &proxyRingModel{target: innerKeepA}
+			innerDropM := newSyncedModel("Drop", "d0")
+			innerDropProxy := &guardedProxyModel{target: innerDropM}
+			r0OuterBuilds := 0
+
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					ForEach(outerM, func(cx *Cx, k string) Element {
+						switch k {
+						case "r0":
+							if !cx.w.verifying() && !cx.w.rechecking {
+								r0OuterBuilds++
+							}
+							return Div().ID("keep-box").Child(
+								ForEach[customRingItem](innerKeepProxy, func(_ *Cx, it customRingItem) Element {
+									return Text(it.text).ID("sub-lbl")
+								}).ID("inner-fe"),
+							)
+						case "drop":
+							return Div().ID("drop-box").Child(
+								ForEach[customRingItem](innerDropProxy, func(_ *Cx, it customRingItem) Element {
+									return Text(it.text).ID("sub-lbl")
+								}).ID("inner-fe"),
+							)
+						default:
+							return Text("new:" + k).ID("lbl")
+						}
+					}).ID("outer-fe"),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			r0Before := r0OuterBuilds
+			h.do(func() {
+				innerKeepProxy.target = innerKeepB
+				innerDropProxy.detached = true
+				innerDropProxy.notifierCalls = 0
+				innerDropProxy.lenCalls = 0
+				outerM.Remove(1, 1)
+				outerM.Insert(1, "added")
+			})
+			h.Settle()
+			noErrors(t, h)
+
+			if calls := innerDropProxy.notifierCalls + innerDropProxy.lenCalls; calls != 0 {
+				t.Fatalf("removed row inner proxy accessed on splice: calls=%d", calls)
+			}
+			if !h.w.verifyNotify && r0OuterBuilds != r0Before {
+				t.Fatalf("kept outer row r0 Build re-ran unexpectedly on splice (%d -> %d)", r0Before, r0OuterBuilds)
+			}
+			if got := truthFindNode(h, "root/outer-fe/r0/keep-box/inner-fe/k1/sub-lbl").text; got != "KeepB:k1" {
+				t.Fatalf("N13 kept row inner switch text = %q, want KeepB:k1", got)
+			}
+			if got := truthFindNode(h, "root/outer-fe/added/lbl").text; got != "new:added" {
+				t.Fatalf("N13 added row = %q, want new:added", got)
+			}
+		})
+
+		t.Run("N14_OuterAndInnerSimultaneousSwitchPartialKeyOverlapSkipsRemovedAndRebuildsKept", func(t *testing.T) {
+			outerA := newSyncedModel("OutA", "k0", "k1")
+			outerB := newSyncedModel("OutB", "k0", "k2")
+			innerKeepA := newSyncedModel("IK_A", "i0")
+			innerKeepB := newSyncedModel("IK_B", "i0", "i1")
+			innerDropM := newSyncedModel("IDrop", "d0")
+
+			outerProxy := &proxyRingModel{target: outerA}
+			innerKeepProxy := &proxyRingModel{target: innerKeepA}
+			innerDropProxy := &guardedProxyModel{target: innerDropM}
+			var watchW Value[float32]
+			watchW.Set(10)
+
+			listView := newView(func(*Cx) Element {
+				return Div().ID("list-host").Column().Child(
+					ForEach[customRingItem](outerProxy, func(_ *Cx, it customRingItem) Element {
+						switch it.id {
+						case "k0":
+							return Div().ID("k0-box").Child(
+								ForEach[customRingItem](innerKeepProxy, func(_ *Cx, sub customRingItem) Element {
+									return Text(sub.text).ID("sub-lbl")
+								}).ID("inner-fe"),
+							)
+						case "k1":
+							return Div().ID("k1-box").Child(
+								ForEach[customRingItem](innerDropProxy, func(_ *Cx, sub customRingItem) Element {
+									return Text(sub.text).ID("sub-lbl")
+								}).ID("inner-fe"),
+							)
+						default:
+							return Text(it.text).ID("lbl")
+						}
+					}).ID("outer-fe"),
+				)
+			})
+			watchView := newView(func(cx *Cx) Element {
+				return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+					if sz.Width == 25 {
+						innerDropProxy.detached = true
+						innerDropProxy.notifierCalls = 0
+						innerDropProxy.lenCalls = 0
+						outerProxy.target = outerB
+						innerKeepProxy.target = innerKeepB
+					}
+				})
+			})
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(Embed(listView), Embed(watchView))
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			h.do(func() {
+				// Use structural delta in Pass 1 + switch on Pass 2 to hit outer reusePath/splice + switch.
+				watchW.Set(25)
+			})
+			h.Settle()
+			noErrors(t, h)
+
+			if calls := innerDropProxy.notifierCalls + innerDropProxy.lenCalls; calls != 0 {
+				t.Fatalf("N14 deleted row inner proxy accessed: calls=%d", calls)
+			}
+			if got := truthFindNode(h, "root/list-host/outer-fe/k0/k0-box/inner-fe/i1/sub-lbl").text; got != "IK_B:i1" {
+				t.Fatalf("N14 kept overlap k0 inner = %q, want IK_B:i1", got)
+			}
+			if got := truthFindNode(h, "root/list-host/outer-fe/k2/lbl").text; got != "OutB:k2" {
+				t.Fatalf("N14 new key k2 = %q, want OutB:k2", got)
+			}
+		})
+
+		t.Run("N16_NoCacheRecoveryWithSiblingForEachZeroOwnerRenderAndSiblingBuilds", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			modelB := newSyncedModel("B")
+			sibM := NewModel(func(it string) string { return it }, "s0", "s1")
+			proxy := &proxyRingModel{target: modelA}
+			ownerRenders := 0
+			sibRowBuilds := 0
+			failComp := false
+			faultComp := &fe3aFaultComp{fail: &failComp}
+
+			ownerView := newView(func(cx *Cx) Element {
+				if !cx.w.verifying() && !cx.w.rechecking {
+					ownerRenders++
+				}
+				return Div().ID("owner-host").Column().Child(
+					ForEach[customRingItem](proxy, func(_ *Cx, it customRingItem) Element {
+						return Text(it.text).ID("lbl")
+					}).ID("fe-a"),
+					ForEach(sibM, func(cx *Cx, k string) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							sibRowBuilds++
+						}
+						return Text("sib:" + k).ID("lbl")
+					}).ID("fe-b"),
+				)
+			})
+			faultView := newView(func(*Cx) Element {
+				return Div().ID("fault-wrap").Child(faultComp)
+			})
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(Embed(ownerView), Embed(faultView))
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			var (
+				ownerOut0     uint64
+				ownerRenders0 int
+				sibBuilds0    int
+			)
+			h.do(func() {
+				ownerOut0 = h.w.views[ownerView].output
+				ownerRenders0 = ownerRenders
+				sibBuilds0 = sibRowBuilds
+			})
+
+			// Failed frame clears ownerView.build (and component builds).
+			errCursor := len(h.Errors())
+			failComp = true
+			h.do(func() { h.w.invalidate(faultView) })
+			h.Settle()
+			if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom verify fe3a" {
+				t.Fatalf("expected fault panic, got %v", newErrs)
+			}
+			errCursor += 1
+
+			var buildErr string
+			h.do(func() {
+				if h.w.views[ownerView].build != nil {
+					buildErr = "expected resetBuildCaches to clear ownerView.build"
+				}
+			})
+			if buildErr != "" {
+				t.Fatal(buildErr)
+			}
+
+			// Switch fe-a proxy to modelB while recovering faultView ONLY (ownerView cache is nil):
+			// Must NOT mark ownerView dirty, must keep ownerOut0 & zero extra ownerRender / sibling row builds!
+			h.do(func() {
+				failComp = false
+				proxy.target = modelB
+				h.w.invalidate(faultView)
+			})
+			h.Settle()
+			if recErrs := h.Errors()[errCursor:]; len(recErrs) != 0 {
+				t.Fatalf("N16 recovery error: %v", recErrs)
+			}
+			if !h.w.verifyNotify && ownerRenders != ownerRenders0 {
+				t.Fatalf("N16 ownerView re-rendered unexpectedly (%d -> %d)", ownerRenders0, ownerRenders)
+			}
+			if !h.w.verifyNotify && sibRowBuilds != sibBuilds0 {
+				t.Fatalf("N16 sibling ForEach rows rebuilt unexpectedly (%d -> %d)", sibBuilds0, sibRowBuilds)
+			}
+			var outErr string
+			h.do(func() {
+				if got := h.w.views[ownerView].output; got != ownerOut0 {
+					outErr = fmt.Sprintf("ownerView output changed: %d -> %d", ownerOut0, got)
+				}
+			})
+			if outErr != "" {
+				t.Fatal(outErr)
+			}
+			if got := truthFindNode(h, "root/owner-host/fe-a/k0/lbl").text; got != "B:k0" {
+				t.Fatalf("N16 fe-a text = %q, want B:k0", got)
+			}
+			if got := truthFindNode(h, "root/owner-host/fe-b/s0/lbl").text; got != "sib:s0" {
+				t.Fatalf("N16 sibling fe-b text = %q, want sib:s0", got)
+			}
+		})
+
+		t.Run("N17_SilentSwitchBetweenFramesTriggeredByUnrelatedUpdate", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			modelB := newSyncedModel("B")
+			proxy := &proxyRingModel{target: modelA}
+			var sibVal Value[int]
+			sibVal.Set(0)
+			listRenders := 0
+
+			sibView := newView(func(cx *Cx) Element {
+				return Text(fmt.Sprint(sibVal.Get(cx))).ID("sib")
+			})
+			listView := newView(func(cx *Cx) Element {
+				if !cx.w.verifying() && !cx.w.rechecking {
+					listRenders++
+				}
+				return Div().ID("list-host").Child(
+					ForEach[customRingItem](proxy, func(_ *Cx, it customRingItem) Element {
+						return Text(it.text).ID("lbl")
+					}).ID("fe"),
+				)
+			})
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(Embed(sibView), Embed(listView))
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+			renders0 := listRenders
+
+			// Silently switch proxy between frames while unrelated sibView triggers a new frame
+			// via root's rebuildPath -> pathTodo must detect listView's switch and update to B.
+			h.do(func() {
+				proxy.target = modelB
+				sibVal.Set(1)
+			})
+			h.Settle()
+			noErrors(t, h)
+			if !h.w.verifyNotify && listRenders != renders0 {
+				t.Fatalf("N17 listView unexpectedly re-rendered (%d -> %d)", renders0, listRenders)
+			}
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B:k0" {
+				t.Fatalf("N17 switched k0 = %q, want B:k0", got)
+			}
+			if got := truthFindNode(h, "root/sib").text; got != "1" {
+				t.Fatalf("N17 sib text = %q, want 1", got)
+			}
+		})
+
+		t.Run("N18_LiveModelNotifierPanicNotSwallowedAndRecovers", func(t *testing.T) {
+			modelA := newSyncedModel("A")
+			proxy := &guardedProxyModel{target: modelA}
+			var sibVal, rootBump Value[int]
+			sibVal.Set(0)
+			rootBump.Set(0)
+
+			listView := newView(func(*Cx) Element {
+				return Div().ID("list-host").Child(
+					ForEach[customRingItem](proxy, func(_ *Cx, it customRingItem) Element {
+						return Text(it.text).ID("lbl")
+					}).ID("fe"),
+				)
+			})
+			sibView := newView(func(cx *Cx) Element {
+				return Text(fmt.Sprint(sibVal.Get(cx))).ID("sib")
+			})
+			root := newView(func(cx *Cx) Element {
+				_ = rootBump.Get(cx)
+				return Div().ID("root").Column().Child(Embed(sibView), Embed(listView))
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			// 1) Notifier panic during pathTodo kept-sibling check must surface cleanly.
+			errCursor := len(h.Errors())
+			h.do(func() {
+				proxy.panicMsg = "boom broken notifier path"
+				sibVal.Set(1)
+			})
+			h.Settle()
+			errs := h.Errors()[errCursor:]
+			if len(errs) != 1 || errs[0].Error() != "ui: panic while building frame: boom broken notifier path" {
+				t.Fatalf("N18 path check swallowed or altered panic: %v", errs)
+			}
+			errCursor += len(errs)
+
+			// 2) Notifier panic during reuseView check must also surface cleanly.
+			h.do(func() {
+				proxy.panicMsg = "boom broken notifier whole"
+				rootBump.Set(1)
+			})
+			h.Settle()
+			errs = h.Errors()[errCursor:]
+			if len(errs) != 1 || errs[0].Error() != "ui: panic while building frame: boom broken notifier whole" {
+				t.Fatalf("N18 whole check swallowed or altered panic: %v", errs)
+			}
+			errCursor += len(errs)
+
+			// 3) Disarm panic and verify clean recovery.
+			h.do(func() {
+				proxy.panicMsg = ""
+				h.w.markDirty()
+			})
+			h.Settle()
+			if recErrs := h.Errors()[errCursor:]; len(recErrs) != 0 {
+				t.Fatalf("N18 recovery failed: %v", recErrs)
+			}
+			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "A:k0" {
+				t.Fatalf("N18 recovered text = %q, want A:k0", got)
+			}
+		})
+	})
+}
+
+func TestForEachR6TenThousandFlatListZeroPerRowNotifierProbes(t *testing.T) {
+	const count = 10000
+	items := make([]customRingItem, count)
+	for i := range count {
+		items[i] = customRingItem{id: fmt.Sprint("r", i), text: fmt.Sprint("row ", i)}
+	}
+	m := NewModel(func(it customRingItem) string { return it.id }, items...)
+	proxy := &guardedProxyModel{target: m}
+	rowBuilds := 0
+	var sibVal Value[int]
+	sibVal.Set(0)
+
+	sibView := newView(func(cx *Cx) Element {
+		return Text(fmt.Sprint(sibVal.Get(cx))).ID("sib")
+	})
+	root := newView(func(cx *Cx) Element {
+		return Div().ID("root").Column().Child(
+			Div().ID("btn").Size(24).Background(RGB(0x222222)).HoverStyle(func(s *Style) { s.Background(RGB(0xaaaaaa)) }),
+			Embed(sibView),
+			ForEach[customRingItem](proxy, func(_ *Cx, it customRingItem) Element {
+				rowBuilds++
+				return Text(it.text).ID("lbl")
+			}).ID("fe"),
+		)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 400, Height: 300})
+	defer h.Close()
+	noErrors(t, h)
+
+	// 1) Kept sibling check during parent pathTodo must skip flat 10k ForEach rows in O(1).
+	proxy.notifierCalls = 0
+	rowBuilds = 0
+	h.do(func() { sibVal.Set(1) })
+	h.Settle()
+	noErrors(t, h)
+	if !h.w.verifyNotify && (proxy.notifierCalls > 4 || rowBuilds != 0) {
+		t.Fatalf("pathTodo kept flat 10k ForEach probed too often or rebuilt rows: probes=%d builds=%d",
+			proxy.notifierCalls, rowBuilds)
+	}
+
+	// 2) Single row update must build only 1 row with O(1) notifier probes.
+	proxy.notifierCalls = 0
+	rowBuilds = 0
+	h.do(func() { m.Set(5, customRingItem{id: "r5", text: "row 5 updated"}) })
+	h.Settle()
+	noErrors(t, h)
+	if !h.w.verifyNotify && (proxy.notifierCalls > 8 || rowBuilds != 1) {
+		t.Fatalf("single row update on 10k flat ForEach: probes=%d builds=%d (want <=8, 1)",
+			proxy.notifierCalls, rowBuilds)
+	}
+
+	// 3) Splice insert must build only 1 inserted row with O(1) notifier probes.
+	proxy.notifierCalls = 0
+	rowBuilds = 0
+	h.do(func() { m.Insert(0, customRingItem{id: "ins0", text: "inserted"}) })
+	h.Settle()
+	noErrors(t, h)
+	if !h.w.verifyNotify && (proxy.notifierCalls > 8 || rowBuilds != 1) {
+		t.Fatalf("splice insert on 10k flat ForEach: probes=%d builds=%d (want <=8, 1)",
+			proxy.notifierCalls, rowBuilds)
+	}
+
+	// 4) Hover repaint must incur zero production model probes (and 1 outer check under verifyIncremental), with zero row builds.
+	proxy.notifierCalls = 0
+	rowBuilds = 0
+	if err := h.Hover("root/btn"); err != nil {
+		t.Fatal(err)
+	}
+	assertStateRepaint(t, h, true)
+	wantRepaintProbes := 0
+	if h.w.verifyIncremental {
+		wantRepaintProbes = 1
+	}
+	if proxy.notifierCalls != wantRepaintProbes || rowBuilds != 0 {
+		t.Fatalf("repaint touched ForEach model or rows: probes=%d (want %d) builds=%d",
+			proxy.notifierCalls, wantRepaintProbes, rowBuilds)
+	}
 }
 
 type freshLenPanicModel struct {

@@ -15,6 +15,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2] - 2026-12-15
+
+Performance-focused alpha pre-release with zero breaking API changes relative to `v0.1.0-alpha.1`.
+
+### Performance
+
+- **Window-Scoped Painter Path Derived Cache & `chart` Integration**:
+  - Added a bounded, window-scoped derived metadata cache (unexpanded path bounds and command hashes) for immutable long vector paths under uniform integer/dyadic physical-pixel translation, with automatic exact-equivalence fallback for fractional scales, subpixel phases, non-uniform transforms, dashes, and complex/rounded clips.
+  - Integrated `github.com/linuxsong/ambi/chart` line and area series geometry with sealed immutable paths, eliminating redundant O(N) command rescans when scrolling cached chart dashboards (`0` command rescans in steady-state 9-chart Retina scrolling, ~8.5× faster on 9-chart 1,000-point dashboards at 2× scale, `-41.5%` on `HoverArea`, `-18.0%` on `HoverLine`, and `-5.5%` / `-2.9%` initial-draw allocations with zero steady-state allocation regression).
+
+### Fixed & Tooling
+
+- Improved Linux Wayland headless test stability on virtualized runners with adaptive compositor clock-drift detection while preserving strict `wp_fifo_v1` backpressure validation.
+- Added deterministic LPT-balanced Go test sharding for Linux amd64/arm64 CI workflows, cutting full CI runtimes by over 50%, and made the macOS real-window chart scroll test adapt cleanly to 1× virtualized CI displays as well as 2× Retina hardware.
+
 ## [0.1.0-alpha.1] - 2026-12-14
 
 First public pre-release of `ambi` targeting desktop applications on macOS (`darwin/arm64`), Windows (`windows/amd64`), Linux (`linux/amd64`, X11 and native Wayland), and preview `linux/arm64`.

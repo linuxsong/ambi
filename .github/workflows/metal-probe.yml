@@ -4,6 +4,7 @@ on:
     branches: [research/go-metal-probe]
     paths:
       - internal/gpu/metalprobe/**
+      - internal/gpu/metalprobe_bench.go
       - .github/workflows/metal-probe.yml
 permissions:
   contents: read
@@ -26,7 +27,7 @@ jobs:
       - name: Run direct Metal before installing any native dependencies
         run: |
           test "$(go env GOARCH)" = arm64
-          go test -count=1 -timeout=90s -v ./internal/gpu/metalprobe
+          go test -count=1 -timeout=90s -v -tags ambimetalbench ./internal/gpu/metalprobe
       - name: Verify composited AppKit windows and report virtual display timing
         env:
           AMBI_METAL_VIRTUAL_DISPLAY: '1'
@@ -35,4 +36,4 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           scripts/fetch-wgpu.sh darwin-arm64
-          go test -count=1 -timeout=90s -v -tags ambimetalcompare ./internal/gpu/metalprobe
+          internal/gpu/metalprobe/run-headless.sh smoke "$RUNNER_TEMP/probe.json"

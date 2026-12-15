@@ -28,7 +28,7 @@ func description(id objc.ID) string {
 	return objc.Send[string](send(id, "description"), objc.RegisterName("UTF8String"))
 }
 
-func require(t *testing.T, id objc.ID, op string) objc.ID {
+func require(t testing.TB, id objc.ID, op string) objc.ID {
 	t.Helper()
 	if id == 0 {
 		t.Fatalf("%s returned nil", op)
@@ -78,7 +78,7 @@ func withMetal(t *testing.T, run func(m metal)) {
 	run(metal{device, queue, shader})
 }
 
-func (m metal) newPipeline(t *testing.T, p webgpu.RenderPipelineDescriptor, targetFormat uint64) objc.ID {
+func (m metal) newPipeline(t testing.TB, p webgpu.RenderPipelineDescriptor, targetFormat uint64) objc.ID {
 	var err objc.ID
 	if p.Format != webgpu.TextureFormatRGBA8Unorm || p.WriteMask != webgpu.ColorWriteAll {
 		t.Fatalf("unsupported pipeline %v", p)
@@ -128,7 +128,7 @@ func (m metal) newPipeline(t *testing.T, p webgpu.RenderPipelineDescriptor, targ
 // MTLRegion is a pair of three-NSUInteger structs on arm64.
 type region struct{ X, Y, Z, Width, Height, Depth uint64 }
 
-func (m metal) newTexture(t *testing.T, d webgpu.TextureDescriptor) objc.ID {
+func (m metal) newTexture(t testing.TB, d webgpu.TextureDescriptor) objc.ID {
 	format := map[webgpu.TextureFormat]uint64{webgpu.TextureFormatRGBA8Unorm: rgba8Unorm, webgpu.TextureFormatR8Unorm: 10, webgpu.TextureFormatRGBA32Float: 125}[d.Format]
 	if format == 0 || d.Size.DepthOrArrayLayers != 1 {
 		t.Fatalf("unsupported texture %v", d)
@@ -146,7 +146,7 @@ func (m metal) newTexture(t *testing.T, d webgpu.TextureDescriptor) objc.ID {
 	return require(t, send(m.device, "newTextureWithDescriptor:", td), d.Label)
 }
 
-func (m metal) newSampler(t *testing.T, d webgpu.SamplerDescriptor) objc.ID {
+func (m metal) newSampler(t testing.TB, d webgpu.SamplerDescriptor) objc.ID {
 	sd := require(t, send(objc.ID(objc.GetClass("MTLSamplerDescriptor")), "new"), "sampler descriptor")
 	defer send(sd, "release")
 	if !d.Nearest {

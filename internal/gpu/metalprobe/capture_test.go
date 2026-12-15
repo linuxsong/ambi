@@ -33,7 +33,7 @@ func (r *recorder) WriteTexture(dst webgpu.TextureCopy, data []byte, layout webg
 	r.Calls[len(r.Calls)-1].Descriptor = layout
 }
 
-func capture(t *testing.T, sc *scene.Scene) []webgputest.Call {
+func capture(t testing.TB, sc *scene.Scene) []webgputest.Call {
 	t.Helper()
 	r := &recorder{webgputest.New()}
 	r.Strict = true
@@ -154,7 +154,7 @@ func TestProductionCapture(t *testing.T) {
 }
 
 // Reject empty or uniformly filled targets even on a native-only machine.
-func checkCoverage(t *testing.T, name string, img *image.RGBA) {
+func checkCoverage(t testing.TB, name string, img *image.RGBA) {
 	t.Helper()
 	var covered, partial int
 	for i := 3; i < len(img.Pix); i += 4 {

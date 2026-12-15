@@ -14,7 +14,7 @@ import (
 
 // The caller holds an OS thread until Close. A requested comparison must
 // fail rather than silently skip if the pinned library or GPU is missing.
-func baseline(t *testing.T) *gpu.Context {
+func baseline(t testing.TB) *gpu.Context {
 	t.Helper()
 	lib, err := wgpunative.Load()
 	if err != nil {
@@ -32,7 +32,7 @@ func baseline(t *testing.T) *gpu.Context {
 	return ctx
 }
 
-func renderBaseline(t *testing.T, c *gpu.Context, s *scene.Scene) *image.RGBA {
+func renderBaseline(t testing.TB, c *gpu.Context, s *scene.Scene) *image.RGBA {
 	t.Helper()
 	img, err := c.RenderImage(s, ink{})
 	if err != nil {

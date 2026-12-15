@@ -51,7 +51,7 @@ func reference(sc *scene.Scene) *image.RGBA {
 	return img
 }
 
-func compare(t *testing.T, label string, got, want *image.RGBA) {
+func compare(t testing.TB, label string, got, want *image.RGBA) {
 	t.Helper()
 	if got.Bounds() != want.Bounds() {
 		t.Fatalf("%s bounds %v, want %v", label, got.Bounds(), want.Bounds())

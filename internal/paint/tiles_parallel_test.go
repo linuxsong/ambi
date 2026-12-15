@@ -306,6 +306,7 @@ func TestTilesParallelPanicPrefix(t *testing.T) {
 		}
 		// Ensure no worker leaked and pool remains healthy.
 		tl.Discard()
+		testTilesWorkerHook = nil
 		checkTl := NewTiles(s, r)
 		n := checkTl.Draw(r, func(int, image.Point, *image.Alpha) {})
 		if n != checkTl.Touched() {
@@ -315,27 +316,57 @@ func TestTilesParallelPanicPrefix(t *testing.T) {
 	}
 
 	t.Run("subworker_panic_prefix", func(t *testing.T) {
-		runPanicCase(t, 4, func(tl *Tiles, seen *[]int) (caught any) {
-			var once sync.Once
-			var mu sync.Mutex
+		runPanicCase(t, 2, func(tl *Tiles, seen *[]int) (caught any) {
+			if runtime.GOOS == "js" || runtime.GOMAXPROCS(0) < 2 {
+				t.Skip("requires >= 2 concurrent workers")
+			}
+			var callerOnce, subOnce sync.Once
+			callerPicked := make(chan struct{})
+			subDone := make(chan struct{})
+			callerTile := int32(-1)
 			chosenFail := int32(-1)
 			testTilesWorkerHook = func(tileIdx int32) {
-				if tileIdx >= 3 && !isCallerWorkerFrame() {
-					once.Do(func() {
-						mu.Lock()
+				if isCallerWorkerFrame() {
+					callerOnce.Do(func() {
+						callerTile = tileIdx
+						close(callerPicked)
+						<-subDone
+					})
+					return
+				}
+				<-callerPicked
+				if tileIdx > callerTile {
+					subOnce.Do(func() {
 						chosenFail = tileIdx
-						mu.Unlock()
+						close(subDone)
 						panic("subworker-boom")
 					})
 				}
 			}
 			defer func() {
 				caught = recover()
-				if caught != nil && chosenFail >= 0 {
-					for _, i := range *seen {
-						if int32(i) >= chosenFail {
-							t.Errorf("published tile %d >= failed tile %d", i, chosenFail)
-						}
+				if caught != "subworker-boom" {
+					t.Errorf("expected subworker-boom, got %v", caught)
+				}
+				if chosenFail <= 0 {
+					t.Errorf("subworker did not panic on a later tile: chosenFail=%d", chosenFail)
+				}
+				if len(*seen) != int(chosenFail) {
+					t.Errorf("published len=%d want %d (seen=%v)", len(*seen), chosenFail, *seen)
+				}
+				for idx, i := range *seen {
+					if i != idx || int32(i) >= chosenFail {
+						t.Errorf("unexpected published tile %d at %d (fail=%d)", i, idx, chosenFail)
+					}
+				}
+				for i := int32(0); i < chosenFail; i++ {
+					if !tl.tiles[i].done {
+						t.Errorf("prefix tile %d < %d not committed", i, chosenFail)
+					}
+				}
+				for i := chosenFail; i < int32(tl.Touched()); i++ {
+					if tl.tiles[i].done {
+						t.Errorf("tile %d >= %d committed prematurely", i, chosenFail)
 					}
 				}
 			}()
@@ -350,6 +381,9 @@ func TestTilesParallelPanicPrefix(t *testing.T) {
 		prev := runtime.GOMAXPROCS(2)
 		defer runtime.GOMAXPROCS(prev)
 		defer func() { testTilesWorkerHook = nil }()
+		if runtime.GOOS == "js" || runtime.GOMAXPROCS(0) < 2 {
+			t.Skip("requires >= 2 concurrent workers")
+		}
 
 		tl := NewTiles(s, r)
 		var mu sync.Mutex
@@ -413,6 +447,9 @@ func TestTilesParallelPanicPrefix(t *testing.T) {
 		prev := runtime.GOMAXPROCS(2)
 		defer runtime.GOMAXPROCS(prev)
 		defer func() { testTilesWorkerHook = nil }()
+		if runtime.GOOS == "js" || runtime.GOMAXPROCS(0) < 2 {
+			t.Skip("requires >= 2 concurrent workers")
+		}
 
 		tl := NewTiles(s, r)
 		// Synchronize so the later tile (idx >= 1) panics BEFORE the earlier tile (idx == 0).
@@ -666,7 +703,7 @@ func TestTilesParallelAdmission(t *testing.T) {
 	prev := runtime.GOMAXPROCS(8)
 	defer runtime.GOMAXPROCS(prev)
 	noop := func(int, image.Point, *image.Alpha) {}
-	race := paintRaceDetector()
+	skipAllocs := paintRaceDetector() || runtime.GOOS == "js"
 
 	// 1. Edge threshold boundaries: 511, 512, 513, 1023, 1024, 1025.
 	for _, targetEdges := range []int{511, 512, 513, 1023, 1024, 1025} {
@@ -682,13 +719,13 @@ func TestTilesParallelAdmission(t *testing.T) {
 			t.Fatalf("targetEdges=%d: shouldParallelDraw true at GOMAXPROCS=1", targetEdges)
 		}
 		runtime.GOMAXPROCS(8)
-		wantPar := targetEdges >= minParallelEdges
+		wantPar := targetEdges >= minParallelEdges && runtime.GOOS != "js" && runtime.GOMAXPROCS(0) > 1
 		if gotPar := probe.shouldParallelDraw(k0, k1, c0, c1); gotPar != wantPar {
 			t.Fatalf("targetEdges=%d: shouldParallelDraw=%v want %v", targetEdges, gotPar, wantPar)
 		}
 		probe.Discard()
 
-		if !race {
+		if !skipAllocs {
 			serialAllocs := measureStableMallocs(1, 20, s, r, func() {
 				tl := NewTiles(s, r)
 				tl.Draw(r, noop)
@@ -710,7 +747,7 @@ func TestTilesParallelAdmission(t *testing.T) {
 		tlHot := NewTiles(s, r)
 		tlHot.Draw(image.Rect(0, 0, TileSize, TileSize), noop) // 1 cold tile
 		tlHot.Draw(r, noop)
-		if !race {
+		if !skipAllocs {
 			if n := measureStableMallocs(8, 50, nil, image.Rectangle{}, func() { tlHot.Draw(r, noop) }); n != 0 {
 				t.Fatalf("edges=%d all-hot Draw allocated %.2f", targetEdges, n)
 			}
@@ -724,7 +761,7 @@ func TestTilesParallelAdmission(t *testing.T) {
 	elTouched := tlEl.Touched()
 	tlEl.Draw(elRect, noop)
 	tlEl.Discard()
-	if !race {
+	if !skipAllocs {
 		elSerial := measureStableMallocs(1, 30, elFill, elRect, func() {
 			tl := NewTiles(elFill, elRect)
 			tl.Draw(elRect, noop)
@@ -748,7 +785,7 @@ func TestTilesParallelAdmission(t *testing.T) {
 	elStrokeEdges := len(tlS.grid.edges)
 	tlS.Draw(elSRect, noop)
 	tlS.Discard()
-	if !race {
+	if !skipAllocs {
 		elSSerial := measureStableMallocs(1, 30, elStroke, elSRect, func() {
 			tl := NewTiles(elStroke, elSRect)
 			tl.Draw(elSRect, noop)
@@ -783,7 +820,7 @@ func TestTilesParallelAdmission(t *testing.T) {
 	probeEO.Draw(elRect, noop)
 	probeEO.Discard()
 
-	if !race {
+	if !skipAllocs {
 		s1 := measureStableMallocs(1, 20, bigS, bigR, func() {
 			tl := NewTiles(bigS, bigR)
 			tl.Draw(singleRect, noop)
@@ -813,6 +850,103 @@ func TestTilesParallelAdmission(t *testing.T) {
 	}
 	tlTodo1.Draw(bigR, noop)
 	tlTodo1.Discard()
+
+	// 5. Active workspace budget: 100k repeated rectangles across 8 tiles (200k edges/tile),
+	// mid-density throttling, huge clipPolys, and 9-chart-scale distributed density.
+	runtime.GOMAXPROCS(8)
+	// 5a. 100k repeated rects spanning 8 tiles vertically (64x512, x in [8,56], y in [8.2, 504.2]).
+	rect100k := &Shape{}
+	for range 100_000 {
+		rect100k.add(Pt{8.2, 8.2}, Pt{56.2, 8.2}, Pt{56.2, 504.2}, Pt{8.2, 504.2})
+	}
+	rect8Tiles := image.Rect(0, 0, TileSize, 8*TileSize)
+	tl100k := NewTiles(rect100k, rect8Tiles)
+	if tl100k.grid == nil || len(tl100k.grid.edges) != 200_000 {
+		t.Fatalf("expected 200k edges in 8-tile grid, got grid=%v edges=%d", tl100k.grid != nil, len(tl100k.grid.edges))
+	}
+	if tl100k.shouldParallelDraw(0, 7, 0, 0) {
+		t.Fatal("200k-edge/tile workspace exceeds 32 MiB budget and must fall back to serial")
+	}
+	// Draw a narrow horizontal band across two tiles to confirm byte-identical serial fallback.
+	bandRect := image.Rect(0, 63, TileSize, 65)
+	gotBand := make([]byte, 2*TileSize*TileSize)
+	tl100k.Draw(bandRect, func(_ int, at image.Point, m *image.Alpha) {
+		copy(gotBand[(at.Y/TileSize)*TileSize*TileSize:], m.Pix)
+	})
+	tl100k.Discard()
+	if covCheck := Coverage(rect100k, bandRect); covCheck == nil || covCheck.AlphaAt(20, 0).A != 255 || covCheck.AlphaAt(2, 0).A != 0 {
+		t.Fatal("100k repeated rects reference coverage mismatch")
+	}
+
+	// 5b. Mid-density (~45k edges/tile across 8 tiles -> ~8.7 MiB/worker) dynamically throttles workers (< 8, > 1).
+	if runtime.GOOS != "js" && runtime.GOMAXPROCS(0) > 1 {
+		rect22k := &Shape{}
+		for range 22_500 {
+			rect22k.add(Pt{8.2, 8.2}, Pt{56.2, 8.2}, Pt{56.2, 504.2}, Pt{8.2, 504.2})
+		}
+		tl22k := NewTiles(rect22k, rect8Tiles)
+		if !tl22k.shouldParallelDraw(0, 7, 0, 0) {
+			t.Fatal("45k-edge/tile grid should admit throttled parallel draw")
+		}
+		jobs8 := make([]tileJob, 8)
+		for k := range 8 {
+			jobs8[k] = tileJob{i: int32(k), k: k, c: 0}
+		}
+		if limit := tl22k.batchWorkerLimit(jobs8); limit <= 1 || limit >= 8 {
+			t.Fatalf("expected dynamically throttled worker limit in (1, 8), got %d", limit)
+		}
+		tl22k.Discard()
+	}
+
+	// 5c. Huge clipPolys exceeding per-worker / 2-worker budget throttles or falls back to serial.
+	hugeClip := make([][]Pt, 1)
+	hugeClip[0] = make([]Pt, 210_000)
+	for i := range hugeClip[0] {
+		ang := 2 * math.Pi * float64(i) / float64(len(hugeClip[0]))
+		hugeClip[0][i] = Pt{128 + 110*math.Cos(ang), 128 + 110*math.Sin(ang)}
+	}
+	tlHugeClip := NewTilesClipped(bigS, bigR, hugeClip)
+	if tlHugeClip.shouldParallelDraw(0, 3, 0, 3) {
+		t.Fatal("210k-vertex clipPolys must exceed 32 MiB parallel budget and fall back to serial")
+	}
+	tlHugeClip.Discard()
+
+	if runtime.GOOS != "js" && runtime.GOMAXPROCS(0) > 1 {
+		midClip := [][]Pt{hugeClip[0][:65_000]}
+		tlMidClip := NewTilesClipped(bigS, bigR, midClip)
+		if !tlMidClip.shouldParallelDraw(0, 3, 0, 3) {
+			t.Fatal("65k-vertex clipPolys should remain parallel with throttled workers")
+		}
+		jobs4 := []tileJob{{k: 0, c: 0}, {k: 0, c: 1}, {k: 1, c: 0}, {k: 1, c: 1}}
+		if limit := tlMidClip.batchWorkerLimit(jobs4); limit <= 1 || limit > 3 {
+			t.Fatalf("expected 65k-vertex clipPolys worker limit in [2,3], got %d", limit)
+		}
+		tlMidClip.Discard()
+
+		// 5d. Representative 9-chart-scale distributed shape (~120k total edges across 32 tiles,
+		// < 4k edges/tile) must keep full 8-way parallelism.
+		chartScale := makeDenseGridTestShape(20_000, 8, 8, 1000, 240)
+		chartRect := image.Rect(0, 0, 1024, 256)
+		tlChart := NewTiles(chartScale, chartRect)
+		if tlChart.grid == nil || len(tlChart.grid.edges) < 53_000 {
+			t.Fatalf("expected >= 53k chart-scale edges, got %d", len(tlChart.grid.edges))
+		}
+		if !tlChart.shouldParallelDraw(0, 3, 0, 15) {
+			t.Fatal("distributed chart-scale shape must stay parallel")
+		}
+		var chartJobs []tileJob
+		for k := 0; k < 4 && len(chartJobs) < 16; k++ {
+			for _, sp := range tlChart.spans[tlChart.rows[k]:tlChart.rows[k+1]] {
+				for c := sp.c0; c <= sp.c1 && len(chartJobs) < 16; c++ {
+					chartJobs = append(chartJobs, tileJob{i: sp.first + c - sp.c0, k: k, c: c})
+				}
+			}
+		}
+		if limit := tlChart.batchWorkerLimit(chartJobs); limit != runtime.GOMAXPROCS(0) {
+			t.Fatalf("distributed chart-scale shape expected full worker limit %d, got %d", runtime.GOMAXPROCS(0), limit)
+		}
+		tlChart.Discard()
+	}
 }
 
 func TestPutScratchPoolCaps(t *testing.T) {

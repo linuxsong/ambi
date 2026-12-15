@@ -69,7 +69,8 @@ func NewTiles(s *Shape, r image.Rectangle) *Tiles {
 }
 
 // NewTilesClipped is like NewTiles, further intersecting rasterized tile
-// coverage with clipPolys (in physical pixels).
+// coverage with clipPolys (in physical pixels). The outer and inner slices of
+// clipPolys must remain unmodified for the lifetime of the returned Tiles.
 func NewTilesClipped(s *Shape, r image.Rectangle, clipPolys [][]Pt) *Tiles {
 	t := &Tiles{region: r, shape: s, clips: clipPolys}
 	cols, rows := ceilDiv(r.Dx()), ceilDiv(r.Dy())
@@ -217,8 +218,13 @@ func (t *Tiles) Touched() int { return len(t.tiles) }
 func (t *Tiles) Bytes() int { return t.fixed + t.pixels }
 
 const (
-	maxParTileBatch  = 64
-	minParallelEdges = 1024
+	maxParTileBatch           = 64
+	minParallelEdges          = 1024
+	maxParWorkspaceBytes      = 32 << 20 // 32 MiB concurrent active scratch budget
+	parWorkerBaseBytes        = 64 << 10 // base tile mask + rowDiff + scratch overhead per worker
+	parEdgeWorkspaceBytes     = 192      // uLocalEdges(48) + uLocalNext(4) + uActive(40) + uSlab(24) + growth headroom
+	parEventWorkspaceBytes    = 64       // uLocalEvs(16) + uLocalEvNext(4) + uRowEvents(16) + growth headroom
+	parClipVertWorkspaceBytes = 160      // nested applyClipPolys scratch bytes per clip polygon vertex
 )
 
 // testTilesWorkerHook is used by white-box tests to inject deterministic tile
@@ -229,6 +235,9 @@ var testTilesWorkerHook func(tileIdx int32)
 // with coverage that meets r, rasterizing the touched tiles drawn for the
 // first time. Indices are below Touched. It returns how many tiles it
 // rasterized.
+//
+// Draw and Discard must not be called concurrently on the same *Tiles, and fn
+// must not re-enter Draw or Discard on the receiver.
 func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.Alpha)) (rasterized int) {
 	r = r.Intersect(t.region).Sub(t.region.Min)
 	if r.Empty() || len(t.tiles) == 0 {
@@ -263,25 +272,131 @@ func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.
 	return rasterized
 }
 
+func (t *Tiles) clipWorkspaceBytes() int {
+	if len(t.clips) == 0 {
+		return 0
+	}
+	maxVerts := (maxParWorkspaceBytes - parWorkerBaseBytes) / parClipVertWorkspaceBytes
+	verts := 0
+	for _, poly := range t.clips {
+		if len(poly) > maxVerts-verts {
+			return maxParWorkspaceBytes + 1
+		}
+		verts += len(poly)
+	}
+	return parWorkerBaseBytes + verts*parClipVertWorkspaceBytes
+}
+
+func tileWorkspaceBytes(cellEdges, cellEvs, clipBytes int) int {
+	if clipBytes > maxParWorkspaceBytes-parWorkerBaseBytes {
+		return maxParWorkspaceBytes + 1
+	}
+	est := parWorkerBaseBytes + clipBytes
+	if cellEdges > (maxParWorkspaceBytes-est)/parEdgeWorkspaceBytes {
+		return maxParWorkspaceBytes + 1
+	}
+	est += cellEdges * parEdgeWorkspaceBytes
+	if cellEvs > (maxParWorkspaceBytes-est)/parEventWorkspaceBytes {
+		return maxParWorkspaceBytes + 1
+	}
+	return est + cellEvs*parEventWorkspaceBytes
+}
+
+func countGridCellWorkspace(g *unionGrid, c, k, maxEdges, maxEvs int) (nEdges, nEvs int) {
+	tidx := k*g.cols + c
+	for gp := g.gridHeads[tidx]; gp != -1; gp = g.gridNext[gp] {
+		nEdges++
+		if nEdges >= maxEdges {
+			return nEdges, nEvs
+		}
+	}
+	for cp := g.colHeads[tidx]; cp != -1; cp = g.colNext[cp] {
+		nEvs++
+		if nEvs >= maxEvs {
+			return nEdges, nEvs
+		}
+	}
+	return nEdges, nEvs
+}
+
+func (t *Tiles) allowedParallelWorkers(procs, maxCellEdges, maxCellEvs, clipBytes int) int {
+	est := tileWorkspaceBytes(maxCellEdges, maxCellEvs, clipBytes)
+	if est <= 0 {
+		return 1
+	}
+	return min(procs, maxParWorkspaceBytes/est)
+}
+
+func (t *Tiles) batchWorkerLimit(jobs []tileJob) int {
+	procs := min(len(jobs), runtime.GOMAXPROCS(0))
+	if procs <= 1 {
+		return 1
+	}
+	clipBytes := t.clipWorkspaceBytes()
+	if globalEst := tileWorkspaceBytes(len(t.grid.edges), len(t.grid.colEvs), clipBytes); globalEst <= maxParWorkspaceBytes/procs {
+		return procs
+	}
+	if maxParWorkspaceBytes/(parWorkerBaseBytes+clipBytes) <= 1 {
+		return 1
+	}
+	stopEdges := max((maxParWorkspaceBytes-parWorkerBaseBytes-clipBytes)/parEdgeWorkspaceBytes+1, 1)
+	stopEvs := max((maxParWorkspaceBytes-parWorkerBaseBytes-clipBytes)/parEventWorkspaceBytes+1, 1)
+	maxCellEdges, maxCellEvs := 0, 0
+	for _, job := range jobs {
+		ce, cv := countGridCellWorkspace(t.grid, int(job.c), job.k, stopEdges, stopEvs)
+		maxCellEdges = max(maxCellEdges, ce)
+		maxCellEvs = max(maxCellEvs, cv)
+		if t.allowedParallelWorkers(procs, maxCellEdges, maxCellEvs, clipBytes) <= 1 {
+			return 1
+		}
+	}
+	return max(1, t.allowedParallelWorkers(procs, maxCellEdges, maxCellEvs, clipBytes))
+}
+
 func (t *Tiles) shouldParallelDraw(k0, k1 int, c0, c1 int32) bool {
 	if t.grid == nil || t.todo < 2 || runtime.GOOS == "js" ||
-		len(t.grid.edges) < minParallelEdges || runtime.GOMAXPROCS(0) <= 1 {
+		len(t.grid.edges) < minParallelEdges {
 		return false
 	}
+	procs := runtime.GOMAXPROCS(0)
+	if procs <= 1 {
+		return false
+	}
+	clipBytes := t.clipWorkspaceBytes()
+	if maxParWorkspaceBytes/(parWorkerBaseBytes+clipBytes) <= 1 {
+		return false
+	}
+	fastGlobal := tileWorkspaceBytes(len(t.grid.edges), len(t.grid.colEvs), clipBytes) <= maxParWorkspaceBytes/procs
+	stopEdges := max((maxParWorkspaceBytes-parWorkerBaseBytes-clipBytes)/parEdgeWorkspaceBytes+1, 1)
+	stopEvs := max((maxParWorkspaceBytes-parWorkerBaseBytes-clipBytes)/parEventWorkspaceBytes+1, 1)
 	cold := 0
+	maxCellEdges, maxCellEvs := 0, 0
 	for k := k0; k <= k1; k++ {
 		for _, sp := range t.spans[t.rows[k]:t.rows[k+1]] {
 			for c := max(sp.c0, c0); c <= min(sp.c1, c1); c++ {
 				if !t.tiles[sp.first+c-sp.c0].done {
 					cold++
-					if cold >= 2 {
+					if fastGlobal {
+						if cold >= 2 {
+							return true
+						}
+						continue
+					}
+					if cold <= maxParTileBatch {
+						ce, cv := countGridCellWorkspace(t.grid, int(c), k, stopEdges, stopEvs)
+						maxCellEdges = max(maxCellEdges, ce)
+						maxCellEvs = max(maxCellEvs, cv)
+						if t.allowedParallelWorkers(procs, maxCellEdges, maxCellEvs, clipBytes) <= 1 {
+							return false
+						}
+					} else {
 						return true
 					}
 				}
 			}
 		}
 	}
-	return false
+	return cold >= 2 && (fastGlobal || t.allowedParallelWorkers(procs, maxCellEdges, maxCellEvs, clipBytes) > 1)
 }
 
 type tileCursor struct {
@@ -373,7 +488,7 @@ func (t *Tiles) drawParallel(k0, k1 int, c0, c1 int32, fn func(i int, at image.P
 }
 
 func (t *Tiles) runTileBatch(jobs []tileJob) (failIdx int, failVal any, failed bool) {
-	workers := min(len(jobs), runtime.GOMAXPROCS(0))
+	workers := t.batchWorkerLimit(jobs)
 	if workers < 1 {
 		workers = 1
 	}
@@ -477,7 +592,8 @@ func (t *Tiles) commitTileMask(i int32, m *image.Alpha) bool {
 }
 
 // Discard releases any cached shape or pooled grid once t will no longer
-// rasterize unseen tiles (e.g. evicted from an LRU path cache).
+// rasterize unseen tiles (e.g. evicted from an LRU path cache). Discard must
+// not be called concurrently with Draw or from inside a Draw callback.
 func (t *Tiles) Discard() { t.release() }
 
 // release drops what only rasterization needs.

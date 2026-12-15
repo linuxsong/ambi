@@ -167,8 +167,6 @@ func TestWinBandClosedPrefixEquivalent(t *testing.T) {
 		}
 		evs := []unionLeftEvent{
 			{y: 0.0, delta: 1},
-			{y: 0.2, delta: -1},
-			{y: 0.7, delta: 1},
 		}
 		return edges, band, evs
 	}
@@ -180,6 +178,45 @@ func TestWinBandClosedPrefixEquivalent(t *testing.T) {
 	)
 	if closedUnc {
 		t.Fatal("expected closedOut=false when unclosed edge exists at >= rMaxX")
+	}
+
+	// Paired comparison with includeLeft=false, evs=nil, windIn=2 isolates right-side edges:
+	// balanced full-height right-side edges close (closedOut=true), while adding one unclosed
+	// right-side short edge fails closure preflight (closedOut=false) without dirty writes.
+	buildRightPair := func(unclosedRight bool) ([]unionHybridEdge, []unionActive) {
+		var es []unionHybridEdge
+		for i := range 16 {
+			x := 4.0 + float64(i)*3.0
+			yLo := fy + float64(i)*0.04
+			yHi := yLo + 0.12
+			es = append(es, makeUnionEdge(x, yLo, x+0.2, yHi, 1))
+			es = append(es, makeUnionEdge(x+0.8, yLo, x+0.6, yHi, -1))
+		}
+		if unclosedRight {
+			es = append(es, makeUnionEdge(70.0, 0.25, 72.0, 0.75, 1))
+		} else {
+			es = append(es, makeUnionEdge(70.0, 0.0, 72.0, 1.0, 1))
+			es = append(es, makeUnionEdge(73.0, 0.0, 75.0, 1.0, -1))
+		}
+		var bd []unionActive
+		for idx := range es {
+			bd = appendBandActive(bd, es, int32(idx), fy, fy1)
+		}
+		return es, bd
+	}
+	esRightBal, bdRightBal := buildRightPair(false)
+	_, closedRightBal, _, _, _, handledRightBal := dualCompareWinBand(
+		t, bdRightBal, esRightBal, nil, false, true, ox, rMaxX, w, fy, fy1, 2, w+1, -1, true,
+	)
+	if !handledRightBal || !closedRightBal {
+		t.Fatalf("balanced right-clipped pair should close: handled=%v closed=%v", handledRightBal, closedRightBal)
+	}
+	esRightShort, bdRightShort := buildRightPair(true)
+	_, closedRightShort, _, _, _, handledRightShort := dualCompareWinBand(
+		t, bdRightShort, esRightShort, nil, false, true, ox, rMaxX, w, fy, fy1, 2, 12, 20, true,
+	)
+	if !handledRightShort || closedRightShort {
+		t.Fatalf("unclosed right-clipped short edge must fail closure preflight: handled=%v closed=%v", handledRightShort, closedRightShort)
 	}
 
 	// Case 2: balanced edges including >= rMaxX and coincident edges under non-zero winding (Case A) -> closedOut=true.
@@ -372,7 +409,14 @@ func TestWinBandConservativeXBuckets(t *testing.T) {
 	for idx := range edges {
 		band = appendBandActive(band, edges, int32(idx), fy, fy1)
 	}
-	dualCompareWinBand(t, band, edges, nil, false, true, ox, rMaxX, w, fy, fy1, 0, w+1, -1, true)
+	// checkClosed=false exercises conservative X bucketing and integration through the final sub-slabs
+	// instead of exiting early in closure preflight due to intentionally unequal edge y1 spans.
+	_, closedBuckets, _, _, _, handledBuckets := dualCompareWinBand(
+		t, band, edges, nil, false, false, ox, rMaxX, w, fy, fy1, 0, w+1, -1, true,
+	)
+	if !handledBuckets || !closedBuckets {
+		t.Fatalf("expected conservative X buckets test to run to completion: handled=%v closed=%v", handledBuckets, closedBuckets)
+	}
 
 	// 5. Verify winGroupComponents merges components whose float64 envelopes overlap
 	// even if bucket ordering sees adjacent bounds.
@@ -449,26 +493,65 @@ func TestWinBandTransactionalFallback(t *testing.T) {
 	diffEnd := make([]int64, w+2)
 	diffExact := make([]int64, w+2)
 	var scA, scB scratch
-	nwA, clA, mnA, mxA := scA.rasterUnionBandSubSlabs(band, edges, evs, true, true, diffEnd, ox, rMaxX, w, fy, fy1, 0, w+1, -1)
-	ys := collectBandTestYs(band, edges, evs, true, fy, fy1)
-	nwB, clB, mnB, mxB := scB.rasterUnionBandSubSlabsExact(band, edges, evs, ys, true, true, diffExact, ox, rMaxX, w, fy, fy1, 0, w+1, -1)
+	nwA, clA, mnA, mxA := scA.rasterUnionBandSubSlabs(bandClosed, edgesClosed, evs, true, true, diffEnd, ox, rMaxX, w, fy, fy1, 0, w+1, -1)
+	ys := collectBandTestYs(bandClosed, edgesClosed, evs, true, fy, fy1)
+	nwB, clB, mnB, mxB := scB.rasterUnionBandSubSlabsExact(bandClosed, edgesClosed, evs, ys, true, true, diffExact, ox, rMaxX, w, fy, fy1, 0, w+1, -1)
+	if !clA {
+		t.Fatal("expected end-to-end closed coincident fallback to return closedOut=true")
+	}
+	if mnA > mxA {
+		t.Fatal("expected end-to-end fallback to produce non-empty dirty coverage")
+	}
 	if nwA != nwB || clA != clB || mnA != mnB || mxA != mxB || !slices.Equal(diffEnd, diffExact) {
 		t.Fatalf("end-to-end fallback mismatch: (%d,%v,%d,%d) vs (%d,%v,%d,%d)",
 			nwA, clA, mnA, mxA, nwB, clB, mnB, mxB)
 	}
 
-	// 3. Coordinate extent overflow inside window loop also rolls back cleanly without dirty writes.
+	// 3. Derived xAt coordinate overflow inside the last window (with raw edge endpoints still
+	// strictly within [-1e12, 1e12]) passes winAdmit, writes earlier windows, and rolls back
+	// without leaving dirty writes in rowDiff[:w+2].
 	edgesOOB := slices.Clone(edges[:len(edges)-2])
-	edgesOOB = append(edgesOOB, unionHybridEdge{x0: 10.0, y0: 0.8, x1: 2e12, y1: 1.0, dxdy: (2e12 - 10) / 0.2, dir: 1})
+	const maxCoord = 1e12
+	y1OOB := 0.95
+	ySplit := math.Nextafter(y1OOB, 0)
+	var x0OOB, y0OOB float64
+	foundOOB := false
+	for ky := range 128 {
+		candY0 := -2.0 - float64(ky)*0.03125
+		if ySplit-candY0 < y1OOB-candY0 {
+			continue
+		}
+		for kx := range 64 {
+			candX0 := -maxCoord + float64(kx)*128.0
+			candEdge := makeUnionEdge(candX0, candY0, maxCoord, y1OOB, 1)
+			if math.Abs(candEdge.xAt(0.85)) <= maxCoord && math.Abs(candEdge.xAt(ySplit)) > maxCoord {
+				x0OOB, y0OOB = candX0, candY0
+				foundOOB = true
+				break
+			}
+		}
+		if foundOOB {
+			break
+		}
+	}
+	if !foundOOB {
+		t.Fatal("failed to construct in-bounds edge with out-of-range xAt(ySplit)")
+	}
+	edgesOOB = append(edgesOOB, makeUnionEdge(x0OOB, y0OOB, maxCoord, y1OOB, 1))
+	edgesOOB = append(edgesOOB, makeUnionEdge(2.0, 0.85, 3.0, ySplit, 1))
 	bandOOB := make([]unionActive, 0, len(edgesOOB))
 	for idx := range edgesOOB {
 		bandOOB = appendBandActive(bandOOB, edgesOOB, int32(idx), fy, fy1)
+	}
+	ysOOB := collectBandTestYs(bandOOB, edgesOOB, evs, true, fy, fy1)
+	if _, _, _, _, _, okAdmit := scA.winAdmit(bandOOB, edgesOOB, evs, ysOOB, true, false, ox, rMaxX, w, fy, fy1, 0); !okAdmit {
+		t.Fatal("expected in-range endpoints OOB-derived test case to pass winAdmit")
 	}
 	_, _, _, _, _, handledOOB := dualCompareWinBand(
 		t, bandOOB, edgesOOB, evs, true, false, ox, rMaxX, w, fy, fy1, 0, 5, 11, false,
 	)
 	if handledOOB {
-		t.Fatal("expected out-of-range x1=2e12 in last window to roll back")
+		t.Fatal("expected out-of-range derived xAt in last window to roll back")
 	}
 }
 
@@ -552,13 +635,27 @@ func TestWinBandLimitsAndScratchReuse(t *testing.T) {
 		t.Fatal("2n+l+2 == 65537 must be rejected")
 	}
 
-	// Edge-window pairs workload cap (> maxWinEdgeWindowPairs).
-	bBig, eBig, ysBig := makeDummyBand(maxWinEdges, 640)
-	for i := range eBig {
-		eBig[i].y0, eBig[i].y1 = 0.0, 1.0
+	// Edge-window pairs workload cap (> maxWinEdgeWindowPairs):
+	// 25,000 full-height edges across 640 sub-slabs (80 windows) hit exact 2,000,000 limit and pass;
+	// adding one short first-window edge pushes estPairs to 2,000,001 > maxWinEdgeWindowPairs and rejects.
+	b25k, e25k, ys640 := makeDummyBand(25000, 640)
+	for i := range e25k {
+		e25k[i].y0, e25k[i].y1 = 0.0, 1.0
 	}
-	if callWin(bBig, eBig, nil, ysBig, ox, w, fy, fy1) {
-		t.Fatal("excessive edge*window workload must be rejected")
+	if len(ys640)-1 != 640 || 2*len(e25k)+2 > maxWinBreakpoints {
+		t.Fatalf("unexpected dummy workload geometry: slabs=%d edges=%d", len(ys640)-1, len(e25k))
+	}
+	if _, _, _, _, _, okLimit := sc.winAdmit(b25k, e25k, nil, ys640, false, false, ox, rMaxX, w, fy, fy1, 1); !okLimit {
+		t.Fatal("expected exact maxWinEdgeWindowPairs=2,000,000 workload to pass winAdmit")
+	}
+	diffLimit := make([]int64, w+2)
+	if _, _, _, _, okAtLimit := sc.rasterUnionBandWindowed(b25k, e25k, nil, ys640, false, false, diffLimit, ox, rMaxX, w, fy, fy1, 1, w+1, -1); !okAtLimit {
+		t.Fatal("expected exact maxWinEdgeWindowPairs workload with windIn=1 to complete")
+	}
+	eOverPairs := append(slices.Clone(e25k), makeUnionEdge(1.0, fy, 1.2, ys640[1], 1))
+	bOverPairs := appendBandActive(slices.Clone(b25k), eOverPairs, int32(len(e25k)), fy, fy1)
+	if callWin(bOverPairs, eOverPairs, nil, ys640, ox, w, fy, fy1) {
+		t.Fatal("excessive edge*window workload (2,000,001 > 2,000,000) must be rejected")
 	}
 
 	// Non-finite breakpoint and event guards.
@@ -709,6 +806,12 @@ func TestWinBandPeriodicThinLayerAndTwoLayerTranslation(t *testing.T) {
 	if !bytes.Equal(covP.Pix, covPSingle.Pix) {
 		t.Fatal("periodic 1/17 strips Coverage mismatch vs fillUnionSingle")
 	}
+	refP := exactNonzeroYSlab(sPeriodic, image.Rect(0, 0, 64, 1))
+	for x := range 64 {
+		if d := math.Abs(float64(covP.AlphaAt(x, 0).A) - refP(x, 0)); d > 1.5 {
+			t.Fatalf("periodic 1/17 pixel (%d,0) analytic mismatch: got=%d ref=%.2f", x, covP.AlphaAt(x, 0).A, refP(x, 0))
+		}
+	}
 
 	sThinBars := &Shape{}
 	for k := range 17 {
@@ -716,8 +819,20 @@ func TestWinBandPeriodicThinLayerAndTwoLayerTranslation(t *testing.T) {
 		sThinBars.add(Pt{4, yc - 0.002}, Pt{58, yc - 0.002}, Pt{58, yc + 0.002}, Pt{4, yc + 0.002})
 	}
 	covBars := Coverage(sThinBars, image.Rect(0, 0, 64, 1))
-	if covBars.AlphaAt(30, 0).A > 30 {
-		t.Fatalf("17 thin bars over-sampled to alpha %d (exact ~17)", covBars.AlphaAt(30, 0).A)
+	covBarsSingle := image.NewAlpha(image.Rect(0, 0, 64, 1))
+	sc.fillUnionSingle(sThinBars, nil, 0, 0, 64, 1, covBarsSingle.Pix, covBarsSingle.Stride)
+	if !bytes.Equal(covBars.Pix, covBarsSingle.Pix) {
+		t.Fatal("17 thin bars Coverage mismatch vs fillUnionSingle")
+	}
+	refBars := exactNonzeroYSlab(sThinBars, image.Rect(0, 0, 64, 1))
+	if got := covBars.AlphaAt(30, 0).A; got != 17 {
+		t.Fatalf("17 thin bars center pixel alpha = %d, want exact 17 (analytic=%.4f)", got, refBars(30, 0))
+	}
+	for x := range 64 {
+		want := uint8(math.Round(refBars(x, 0)))
+		if got := covBars.AlphaAt(x, 0).A; got != want {
+			t.Fatalf("17 thin bars pixel (%d,0) = %d, want exact %d (analytic=%.4f)", x, got, want, refBars(x, 0))
+		}
 	}
 
 	// 2. Two-layer translation acceptance:

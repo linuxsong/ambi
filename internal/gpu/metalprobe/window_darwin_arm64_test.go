@@ -78,7 +78,6 @@ func openWindow(t *testing.T, m metal, x float64) *probeWindow {
 		send(w.layer, "setDevice:", m.device)
 		send(w.layer, "setPixelFormat:", bgra8Unorm)
 		send(w.layer, "setFramebufferOnly:", true)
-		send(w.layer, "setPresentsWithTransaction:", true)
 		send(w.layer, "setFrame:", rect{W: 320, H: 180})
 		send(send(view, "layer"), "addSublayer:", w.layer)
 		send(w.win, "makeKeyAndOrderFront:", objc.ID(0))
@@ -127,6 +126,28 @@ func (w *probeWindow) present(t *testing.T, m metal, name string, marker scene.C
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Logf("%s occlusionState=%#x", name, occlusion)
+	// Let WindowServer observe the new layer size before timing the frame.
+	time.Sleep(30 * time.Millisecond)
+	for i := 1; i <= 3; i++ {
+		at := w.submit(t, m, sc)
+		t.Logf("%s %dx%d attempt=%d presentedTime=%.6f", name, sc.Width, sc.Height, i, at)
+		if at > 0 {
+			w.checkMarker(t, name, marker)
+			return
+		}
+		// Metal may discard the first drawable around a resize. A zero
+		// timestamp is never counted as a presentation.
+		if at != 0 {
+			t.Fatalf("%s: invalid timestamp %v", name, at)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Errorf("%s: no positive presentation timestamp in three submissions", name)
+	w.checkMarker(t, name, marker)
+}
+
+func (w *probeWindow) submit(t *testing.T, m metal, sc *scene.Scene) float64 {
+	t.Helper()
 	feedback := make(chan float64, 1)
 	handler := objc.NewBlock(func(_ objc.Block, d objc.ID) {
 		feedback <- objc.Send[float64](d, objc.RegisterName("presentedTime"))
@@ -138,24 +159,18 @@ func (w *probeWindow) present(t *testing.T, m metal, name string, marker scene.C
 		defer send(pool, "drain")
 		drawable := require(t, send(w.layer, "nextDrawable"), "nextDrawable")
 		if send(drawable, "layer") != w.layer {
-			t.Fatalf("%s: drawable belongs to a different layer", name)
+			t.Fatal("drawable belongs to a different layer")
 		}
 		send(drawable, "addPresentedHandler:", handler)
 		m.replay(t, sc, drawable)
 		send(objc.ID(objc.GetClass("CATransaction")), "flush")
-		onMain(func() {
-			layerTransaction(func() { send(drawable, "present") })
-		})
 	}()
-	w.checkMarker(t, name, marker)
 	select {
 	case at := <-feedback:
-		if !(at > 0) {
-			t.Fatalf("%s: drawable dropped, presentedTime=%v", name, at)
-		}
-		t.Logf("%s %dx%d presentedTime=%.6f", name, sc.Width, sc.Height, at)
+		return at
 	case <-time.After(4 * time.Second):
-		t.Errorf("%s: no presentation feedback", name)
+		t.Fatal("no presentation feedback")
+		return 0
 	}
 }
 

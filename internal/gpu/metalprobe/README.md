@@ -28,9 +28,10 @@ go test -count=1 -timeout=90s -v -tags ambimetalcompare ./internal/gpu/metalprob
   the production atlas. This does not exercise shaping or font selection.
 - `TestMetalWindow` alternates BGRA drawables on two AppKit windows, resizes
   each drawable and presents again after closing the second window. It
-  uses explicit Core Animation transactions on the main thread and requires
-  positive Metal presentation timestamps. A different center marker for each
-  frame is checked against the composited contents of that window using
+  configures the layer in explicit transactions on the main thread. Every
+  scene needs a positive Metal presentation timestamp. A discarded drawable
+  (timestamp zero) is logged and retried up to twice. A distinct marker for
+  each frame is checked against the composited contents of that window using
   CoreGraphics. Images stay in memory. The AppKit host is independent of
   the production event loop.
 - `TestMetalAgainstWGPU` compares every premultiplied RGBA8 channel against

@@ -937,8 +937,8 @@ func (w *windowRuntime) resetForTrayPanelCloseWith(closeGen uint64, payload tray
 	if !w.trayPanelClosingGen(closeGen) {
 		return
 	}
-	if len(plan.hoverLeft) != 0 {
-		w.pointerLeft(plan.hoverLeft, nil)
+	if len(plan.frozenHoverLeaves) != 0 {
+		w.dispatchFrozenHoverLeaves(plan.frozenHoverLeaves, closeGen)
 		if !w.trayPanelClosingGen(closeGen) {
 			return
 		}

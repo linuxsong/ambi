@@ -1926,6 +1926,87 @@ func TestDiscreteInputP1Regressions(t *testing.T) {
 		})
 	})
 
+	t.Run("Active_internal_drag_with_drop_target_clears_without_drag_leave_on_keydown_flush_hide", func(t *testing.T) {
+		for _, flushByKey := range []bool{true, false} {
+			name := "ordinary_hide_delivers_DragLeave"
+			if flushByKey {
+				name = "keydown_flush_hide_suppresses_DragLeave"
+			}
+			t.Run(name, func(t *testing.T) {
+				step := 0
+				errs := 0
+				dragLeaves := 0
+				drops := 0
+				v := newView(func(*Cx) Element {
+					col := Div().ID("root").Row().OnKeyDown(func(_ *Cx, e KeyEvent) bool {
+						if e.Key == KeyF5 {
+							step = 1
+							return true
+						}
+						return false
+					})
+					if step == 0 {
+						return col.Child(
+							Div().ID("src").Width(80).Height(40).
+								Opacity(1).Transition(100*time.Millisecond).
+								Draggable("item").
+								DraggingStyle(func(s *Style) { s.Opacity(0.5) }),
+							Div().ID("dst").Width(80).Height(40).
+								DragOverStyle(func(s *Style) { s.Background(RGB(0xff0000)) }).
+								OnDragOver(func(_ *Cx, e DropEvent) {
+									if e.Leave {
+										dragLeaves++
+									}
+								}).
+								OnDrop(func(*Cx, DropEvent) { drops++ }),
+						)
+					}
+					return col.Child(Div().ID("dup"), Div().ID("dup"))
+				})
+				h := headless(t, v)
+
+				h.do(func() {
+					srcPt := elementCenter(t, h.w, "root/src")
+					dstPt := elementCenter(t, h.w, "root/dst")
+					h.app.OnError(func(error) {
+						errs++
+						h.Window().Hide()
+					})
+
+					h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: srcPt.X, Y: srcPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+					h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dstPt.X, Y: dstPt.Y})
+					h.w.produceFrame(true)
+
+					st := h.w.states["root/src"]
+					dstSt := h.w.states["root/dst"]
+					if h.w.interact.dnd == nil || !h.w.interact.dnd.active || h.w.interact.dnd.over != "root/dst" ||
+						st == nil || !st.dragging || dstSt == nil || !dstSt.dragOver {
+						t.Fatalf("expected active drag over dst: dnd=%+v st=%+v dstSt=%+v", h.w.interact.dnd, st, dstSt)
+					}
+
+					if flushByKey {
+						sendDiscreteKey(h.w, "f5", 0, false)
+						if errs != 0 || h.w.hidden || !h.w.discreteInputPending {
+							t.Fatalf("expected armed visible window before KeyDown flush: errs=%d hidden=%v pending=%v",
+								errs, h.w.hidden, h.w.discreteInputPending)
+						}
+						sendDiscreteKey(h.w, "f6", 0, false)
+						if errs == 0 || !h.w.hidden || h.w.interact.dnd != nil || st.dragging || dstSt.dragOver || dragLeaves != 0 || drops != 0 {
+							t.Fatalf("keydown flush-abort hide leaked DragLeave or state: errs=%d hidden=%v dnd=%+v dragging=%v dragOver=%v leaves=%d drops=%d",
+								errs, h.w.hidden, h.w.interact.dnd, st.dragging, dstSt.dragOver, dragLeaves, drops)
+						}
+					} else {
+						h.Window().Hide()
+						if !h.w.hidden || h.w.interact.dnd != nil || st.dragging || dstSt.dragOver || dragLeaves != 1 || drops != 0 {
+							t.Fatalf("ordinary hide expected 1 DragLeave and clean teardown: hidden=%v dnd=%+v dragging=%v dragOver=%v leaves=%d drops=%d",
+								h.w.hidden, h.w.interact.dnd, st.dragging, dstSt.dragOver, dragLeaves, drops)
+						}
+					}
+				})
+			})
+		}
+	})
+
 	t.Run("Commit_capture_cancel_suppresses_DragEnd_when_OnError_hides_window", func(t *testing.T) {
 		for _, hideOnError := range []bool{true, false} {
 			name := "visible_window_dispatches_DragEnd"

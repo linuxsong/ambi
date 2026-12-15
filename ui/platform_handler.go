@@ -271,13 +271,14 @@ func (h *platformHandler) Pointer(e platform.PointerEvent) {
 		idleProbeRecordExternal(idleExtPointer)
 	}
 	w := h.rt()
-	w.wakeVisual()
 	in := w.metricInputBegin(pointerInputDiscrete(e), e.Time)
 	if e.Kind == platform.PointerCancel {
 		if !w.closed && w.presented != nil {
 			w.pointer(e)
 		}
+		w.wakeVisual()
 	} else {
+		w.wakeVisual()
 		w.pointer(e)
 	}
 	w.metricInputEnd(in)

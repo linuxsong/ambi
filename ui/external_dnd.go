@@ -122,13 +122,17 @@ func (w *windowRuntime) externalDragMove(p Point, formats DataFormat, allowed Dr
 	}
 	if w.interact.dnd != nil && !w.interact.dnd.external {
 		w.cancelDrag()
-		if w.externalDragBlocked() {
+		if w.externalDragBlocked() || (w.interact.dnd != nil && !w.interact.dnd.external) {
 			return DropNone
 		}
 	}
 	if w.interact.dnd == nil {
-		w.interact.dnd = &dndState{external: true, active: true, last: Point{X: -1e9, Y: -1e9}}
+		d := &dndState{external: true, active: true, last: Point{X: -1e9, Y: -1e9}}
+		w.interact.dnd = d
 		w.hideTooltip()
+		if w.interact.dnd != d || w.externalDragBlocked() {
+			return DropNone
+		}
 	}
 	d := w.interact.dnd
 	w.interact.pointerPos = p

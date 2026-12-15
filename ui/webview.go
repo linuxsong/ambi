@@ -464,25 +464,33 @@ func hostLocalPoint(n *node, p Point) (float32, float32) {
 func (w *windowRuntime) releaseHostCapture() {
 	id := w.interact.host.captureID
 	st := w.interact.host.captureSt
-	btn := w.interact.host.captureBtn
+	btns := w.interact.host.buttons
+	if btns == 0 {
+		btns = buttonBit(w.interact.host.captureBtn)
+	}
 	if id == "" {
 		return
 	}
 	w.interact.clearHostCapture()
-	if (st != nil && w.hosts[id] != st) || w.hosts[id] == nil || !w.hostIsComposited(platform.HostWebView) {
-		return
-	}
 	fwd, ok := w.plat.(platform.HostInputForwarder)
 	if !ok {
 		return
 	}
-	ev := platform.PointerEvent{Kind: platform.PointerUp, Button: btn}
-	if w.presented != nil {
-		if n := w.presented.byID.get(id); n != nil && n.wv != nil {
-			ev.X, ev.Y = hostLocalPoint(n, w.interact.pointerPos)
+	for _, btn := range [...]platform.MouseButton{platform.ButtonLeft, platform.ButtonRight, platform.ButtonMiddle} {
+		if !btns.has(btn) {
+			continue
 		}
+		if w.closed || (st != nil && w.hosts[id] != st) || w.hosts[id] == nil || !w.hostIsComposited(platform.HostWebView) {
+			break
+		}
+		ev := platform.PointerEvent{Kind: platform.PointerUp, Button: btn}
+		if w.presented != nil {
+			if n := w.presented.byID.get(id); n != nil && n.wv != nil {
+				ev.X, ev.Y = hostLocalPoint(n, w.interact.pointerPos)
+			}
+		}
+		fwd.HostPointer(id, ev)
 	}
-	fwd.HostPointer(id, ev)
 }
 
 func (w *windowRuntime) leaveHostHover(mods platform.Modifiers) {

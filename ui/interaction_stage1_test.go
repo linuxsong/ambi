@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,7 +22,8 @@ func isZeroTrayClosePayload(p trayClosePayload) bool {
 		pl.dragLeave == nil && pl.hostRelease == (hostReleasePlan{}) &&
 		pl.hostLeaveID == "" && pl.hostLeaveSt == nil &&
 		pl.hostCompositionID == "" && pl.hostCompositionSt == nil &&
-		!pl.clearTextInput && len(pl.hoverLeft) == 0
+		!pl.clearTextInput && len(pl.hoverLeft) == 0 &&
+		!pl.hoverInvalidated && len(pl.frozenHoverLeaves) == 0
 }
 
 func testSliderDragOf(st *elemState) *sliderDragState {
@@ -989,6 +991,139 @@ func TestInteractionStage1TrayClosePayloadReentrancy(t *testing.T) {
 			t.Fatalf("reopened table column width = %v, want restored 100", w)
 		}
 	})
+
+	t.Run("TrayHoverLeaveParentChildChildReopenSkipsParent", func(t *testing.T) {
+		p := &fakeTrayPanelPlatform{}
+		app := newApp(p, fonts)
+		var tr *Tray
+		var parentLeaves, childLeaves int
+		panelView := newView(func(cx *Cx) Element {
+			return Div().ID("root").Width(300).Height(240).
+				OnPointerLeave(func(*Cx) { parentLeaves++ }).
+				Child(
+					Div().ID("child").Width(160).Height(120).
+						OnPointerLeave(func(*Cx) {
+							childLeaves++
+							if childLeaves == 1 {
+								tr.OpenPanel()
+							}
+						}),
+				)
+		})
+		tr, err := app.NewTray(TrayOptions{
+			Icon:  trayIcon(),
+			Panel: &TrayPanelOptions{Width: 300, Height: 240, Root: panelView},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tr.Close()
+		tr.OpenPanel()
+		rt := tr.panel.rt
+		rt.produceFrame(true)
+
+		childPt := rt.presentedNode("root/child").bounds.Center()
+		(*platformHandler)(rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: childPt.X, Y: childPt.Y})
+		tr.ClosePanel()
+
+		if childLeaves != 1 || parentLeaves != 0 {
+			t.Fatalf("expected child reopen to truncate parent OnPointerLeave: child=%d parent=%d", childLeaves, parentLeaves)
+		}
+		if !tr.PanelOpen() || rt.hidden {
+			t.Fatalf("tray panel did not remain reopened: open=%v hidden=%v", tr.PanelOpen(), rt.hidden)
+		}
+	})
+
+	t.Run("TrayHoverLeaveSameIDReplacedAcrossCloseClosesOldTargetOnly", func(t *testing.T) {
+		p := &fakeTrayPanelPlatform{}
+		app := newApp(p, fonts)
+		var tr *Tray
+		boxH := float32(60)
+		mode := "A"
+		armSizeClose := false
+		var leavesA, leavesB int
+
+		panelView := newView(func(cx *Cx) Element {
+			col := Div().ID("root").Column().Size(300).Child(
+				Div().ID("sizer").Width(200).Height(boxH).OnSizeChange(func(cx *Cx, _ Size) {
+					if armSizeClose {
+						armSizeClose = false
+						tr.ClosePanel()
+						mode = "B"
+						cx.Notify()
+					}
+				}),
+			)
+			if mode == "A" {
+				col.Child(Div().ID("target").Width(160).Height(80).OnPointerLeave(func(*Cx) { leavesA++ }))
+			} else {
+				col.Child(Div().ID("target").Width(160).Height(80).OnPointerLeave(func(*Cx) { leavesB++ }))
+			}
+			return col
+		})
+		tr, err := app.NewTray(TrayOptions{
+			Icon:  trayIcon(),
+			Panel: &TrayPanelOptions{Width: 300, Height: 240, Root: panelView},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tr.Close()
+		tr.OpenPanel()
+		rt := tr.panel.rt
+		rt.produceFrame(true)
+
+		tp := rt.presentedNode("root/target").bounds.Center()
+		(*platformHandler)(rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: tp.X, Y: tp.Y})
+
+		boxH = 90
+		armSizeClose = true
+		rt.invalidate(panelView)
+		rt.produceFrame(true)
+
+		if leavesA != 1 || leavesB != 0 {
+			t.Fatalf("frozen hover leave recipient mismatch: leavesA=%d leavesB=%d", leavesA, leavesB)
+		}
+	})
+
+	t.Run("TrayHoverFullFrameInvalidatesDirtyOnceAcrossClose", func(t *testing.T) {
+		p := &fakeTrayPanelPlatform{}
+		app := newApp(p, fonts)
+		panelView := newView(func(cx *Cx) Element {
+			return Div().ID("root").Width(300).Height(200).Child(
+				Rich(Span("Read "), Span("guide").Link(func(*Cx) {})).ID("live"),
+			)
+		})
+		tr, err := app.NewTray(TrayOptions{
+			Icon:  trayIcon(),
+			Panel: &TrayPanelOptions{Width: 300, Height: 200, Root: panelView},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tr.Close()
+		tr.OpenPanel()
+		rt := tr.panel.rt
+		fp := p.panels[0]
+		rt.produceFrame(true)
+
+		linkPt := rt.presentedNode("root/live/link0").bounds.Center()
+		(*platformHandler)(rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: linkPt.X, Y: linkPt.Y})
+		rt.produceFrame(true)
+
+		seqBeforeClose := rt.fullDirtySeq
+		seqAtHide := ^uint64(0)
+		fp.onHide = func() {
+			seqAtHide = rt.fullDirtySeq
+		}
+		tr.ClosePanel()
+		seqAfterClose := rt.fullDirtySeq
+
+		if seqAtHide != seqBeforeClose+1 || seqAfterClose != seqAtHide {
+			t.Fatalf("hoverFullFrame fullDirtySeq incremented more than once: before=%d atHide=%d after=%d",
+				seqBeforeClose, seqAtHide, seqAfterClose)
+		}
+	})
 }
 
 type axHookCompositedWindow struct {
@@ -1261,7 +1396,7 @@ func TestInteractionStage1HostDeliveryMatrix(t *testing.T) {
 			if cw.supportQueries != 0 || cw.compositedQueries != 0 {
 				t.Fatalf("retireModalBlock queried platform: support=%d composited=%d", cw.supportQueries, cw.compositedQueries)
 			}
-			if plan.hostCompositionID != "root/wv" || plan.hostCompositionSt == nil || !plan.clearTextInput || !plan.hostRelease.active || plan.hostLeaveID != "root/wv" {
+			if plan.hostCompositionID != "root/wv" || plan.hostCompositionSt == nil || !plan.clearTextInput || plan.hostRelease.buttons != buttonLeftMask || plan.hostLeaveID != "root/wv" {
 				t.Fatalf("retireModalBlock froze incomplete plan: %+v", plan)
 			}
 
@@ -1351,6 +1486,107 @@ func TestInteractionStage1HostDeliveryMatrix(t *testing.T) {
 		h.do(func() {
 			if len(cw.imes) != 0 {
 				t.Fatalf("stale HostIME delivered to closed WebView after SetAccessibility Close(): %+v", cw.imes)
+			}
+		})
+		noErrors(t, h)
+	})
+
+	t.Run("SinglePointerMultiButtonHostCaptureCrossReleaseModalBlockAndCrossHostGuard", func(t *testing.T) {
+		cw := newHeadlessCompositedWindow()
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("root").Row().Size(320).Child(
+				WebView("wv1").Width(150).Height(140),
+				WebView("wv2").Width(150).Height(140),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 320, compositedHost: cw})
+		defer h.Close()
+
+		p1 := mustBounds(t, h, "root/wv1").Center()
+		p2 := mustBounds(t, h, "root/wv2").Center()
+
+		// 1. Cross-release on the same live WebView: Right Down -> Middle Down -> Right Up -> Middle Up.
+		h.do(func() {
+			cw.resetForwarded()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p1.X, Y: p1.Y})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, X: p1.X, Y: p1.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonMiddle, X: p1.X, Y: p1.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonRight, X: p1.X, Y: p1.Y})
+			if !h.w.interact.hasActiveHostCapture() || h.w.interact.hostMatchedCaptureBtn() != platform.ButtonMiddle {
+				t.Fatalf("expected Middle host capture retained after Right Up: active=%v btn=%v",
+					h.w.interact.hasActiveHostCapture(), h.w.interact.hostMatchedCaptureBtn())
+			}
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonMiddle, X: p1.X, Y: p1.Y})
+			if h.w.interact.hasActiveHostCapture() || h.w.interact.hostMatchedCaptureID() != "" {
+				t.Fatalf("host capture leaked after Middle Up: active=%v id=%q",
+					h.w.interact.hasActiveHostCapture(), h.w.interact.hostMatchedCaptureID())
+			}
+			var gotKinds []string
+			for _, ev := range cw.pointers {
+				if ev.id == "root/wv1" && (ev.ev.Kind == platform.PointerDown || ev.ev.Kind == platform.PointerUp) {
+					gotKinds = append(gotKinds, fmt.Sprintf("%d:%d", ev.ev.Kind, ev.ev.Button))
+				}
+			}
+			wantKinds := []string{
+				fmt.Sprintf("%d:%d", platform.PointerDown, platform.ButtonRight),
+				fmt.Sprintf("%d:%d", platform.PointerDown, platform.ButtonMiddle),
+				fmt.Sprintf("%d:%d", platform.PointerUp, platform.ButtonRight),
+				fmt.Sprintf("%d:%d", platform.PointerUp, platform.ButtonMiddle),
+			}
+			if !slices.Equal(gotKinds, wantKinds) {
+				t.Fatalf("cross-release host pointer sequence = %v, want %v", gotKinds, wantKinds)
+			}
+		})
+
+		// 2. Right + Middle held while modal opens: both synthetic PointerUp precede PointerLeave.
+		h.do(func() {
+			cw.resetForwarded()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p1.X, Y: p1.Y})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, X: p1.X, Y: p1.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonMiddle, X: p1.X, Y: p1.Y, Clicks: 1})
+			cw.resetForwarded()
+
+			dlg := h.app.OpenWindow(WindowOptions{
+				Title: "HostModalMultiButton",
+				Kind:  WindowKindDialog,
+				Modal: WindowModalityApplication,
+			}, emptyView())
+			dlg.Close()
+
+			var seq []string
+			for _, ev := range cw.pointers {
+				if ev.id == "root/wv1" {
+					seq = append(seq, fmt.Sprintf("%d:%d", ev.ev.Kind, ev.ev.Button))
+				}
+			}
+			wantModal := []string{
+				fmt.Sprintf("%d:%d", platform.PointerUp, platform.ButtonRight),
+				fmt.Sprintf("%d:%d", platform.PointerUp, platform.ButtonMiddle),
+				fmt.Sprintf("%d:%d", platform.PointerLeave, 0),
+			}
+			if !slices.Equal(seq, wantModal) {
+				t.Fatalf("modal block host release sequence = %v, want %v", seq, wantModal)
+			}
+		})
+
+		// 3. Cross-host guard: pressing Right over live wv2 while Left is held on live wv1 does not overwrite wv1.
+		h.do(func() {
+			cw.resetForwarded()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p1.X, Y: p1.Y})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p1.X, Y: p1.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, X: p2.X, Y: p2.Y, Clicks: 1})
+			for _, ev := range cw.pointers {
+				if ev.id == "root/wv2" && ev.ev.Kind == platform.PointerDown {
+					t.Fatalf("cross-host Right Down overwrote live capture on wv1: %+v", cw.pointers)
+				}
+			}
+			if h.w.interact.hostMatchedCaptureID() != "root/wv1" || h.w.interact.hostMatchedCaptureBtn() != platform.ButtonLeft {
+				t.Fatalf("wv1 capture corrupted after cross-host press: id=%q btn=%v",
+					h.w.interact.hostMatchedCaptureID(), h.w.interact.hostMatchedCaptureBtn())
+			}
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: p1.X, Y: p1.Y})
+			if h.w.interact.hasActiveHostCapture() || h.w.interact.hostMatchedCaptureID() != "" {
+				t.Fatalf("wv1 host capture remained after Left Up: id=%q", h.w.interact.hostMatchedCaptureID())
 			}
 		})
 		noErrors(t, h)
@@ -1482,6 +1718,47 @@ func TestInteractionStage1TeardownDnDAndOrder(t *testing.T) {
 		shutdownApp.shutdown()
 		if shutdownLeaves != 0 {
 			t.Fatalf("App.shutdown() leftover fallback emitted %d DnD Leaves, want 0", shutdownLeaves)
+		}
+
+		// Sync-Closed pcTestPlatform windows with active internal or external DnD must also emit 0 Leaves on App.shutdown().
+		var platIntLeaves, platExtLeaves int
+		syncPlat := &pcTestPlatform{}
+		syncApp := newApp(syncPlat, pcTestFonts(t))
+		syncApp.SetQuitOnLastWindowClosed(false)
+		wInt := syncApp.OpenWindow(WindowOptions{Title: "SyncInt", Width: 240, Height: 240}, newView(func(*Cx) Element {
+			return Div().ID("root").Row().Size(240).Child(
+				Div().ID("src").Width(80).Height(80).Draggable("payload"),
+				Div().ID("dst").Width(80).Height(80).
+					OnDragOver(func(_ *Cx, e DropEvent) {
+						if e.Leave {
+							platIntLeaves++
+						}
+					}).
+					OnDrop(func(*Cx, DropEvent) {}),
+			)
+		}))
+		wExt := syncApp.OpenWindow(WindowOptions{Title: "SyncExt", Width: 240, Height: 240}, newView(func(*Cx) Element {
+			return Div().ID("root").Size(240).Child(
+				Div().ID("ext").Size(120).
+					OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+						if e.Leave {
+							platExtLeaves++
+						}
+						return DropCopy
+					}).
+					OnExternalDrop(DataFormatFiles, func(*Cx, ExternalDropEvent) bool { return true }),
+			)
+		}))
+		wInt.rt.produceFrame(true)
+		wExt.rt.produceFrame(true)
+		src := wInt.rt.presentedNode("root/src").bounds.Center()
+		dst := wInt.rt.presentedNode("root/dst").bounds.Center()
+		wInt.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: src.X, Y: src.Y, Clicks: 1})
+		wInt.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dst.X, Y: dst.Y})
+		wExt.rt.externalDragMove(wExt.rt.presentedNode("root/ext").bounds.Center(), DataFormatFiles, DropCopy)
+		syncApp.shutdown()
+		if platIntLeaves != 0 || platExtLeaves != 0 {
+			t.Fatalf("sync-Closed App.shutdown() emitted DnD Leaves: int=%d ext=%d, want 0/0", platIntLeaves, platExtLeaves)
 		}
 		noErrors(t, base)
 	})
@@ -1833,6 +2110,408 @@ func TestInteractionStage1PointerCancelAndDnDTakeoverOrder(t *testing.T) {
 		}
 		if createCalls.Load() < 2 {
 			t.Fatalf("surface did not recover after retry timer advance: createCalls=%d", createCalls.Load())
+		}
+	})
+
+	t.Run("ExternalDragMoveHideTooltipReentrantHideAndCloseZeroPanic", func(t *testing.T) {
+		for _, closeWin := range []bool{false, true} {
+			name := "Hide"
+			if closeWin {
+				name = "Close"
+			}
+			t.Run(name, func(t *testing.T) {
+				reqFired := false
+				armReq := false
+				extLeaves := 0
+				var win *Window
+				plat := &pcTestPlatform{
+					onRequestFrame: func() {
+						if armReq {
+							armReq = false
+							reqFired = true
+							if closeWin {
+								win.Close()
+							} else {
+								win.Hide()
+							}
+						}
+					},
+				}
+				now := time.Unix(9000, 0)
+				app := newApp(plat, pcTestFonts(t))
+				app.clock = &now
+				app.SetQuitOnLastWindowClosed(false)
+				defer app.shutdown()
+
+				win = app.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+					return Div().ID("root").Size(240).Child(
+						Div().ID("ext").Size(120).Tooltip("Hint").
+							OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+								if e.Leave {
+									extLeaves++
+									return DropNone
+								}
+								return DropCopy
+							}).
+							OnExternalDrop(DataFormatFiles, func(*Cx, ExternalDropEvent) bool { return true }),
+					)
+				}))
+				win.rt.produceFrame(true)
+
+				ep := win.rt.presentedNode("root/ext").bounds.Center()
+				win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: ep.X, Y: ep.Y})
+				now = now.Add(tooltipDelay)
+				app.runTimers()
+				for range 4 {
+					win.rt.produceFrame(true)
+					if !win.rt.needsFrame {
+						break
+					}
+					now = now.Add(time.Second)
+				}
+				if win.rt.tooltip == "" || win.rt.needsFrame {
+					t.Fatalf("tooltip setup failed: tooltip=%q needsFrame=%v", win.rt.tooltip, win.rt.needsFrame)
+				}
+
+				armReq = true
+				op := win.rt.externalDragMove(ep, DataFormatFiles, DropCopy)
+				if !reqFired {
+					t.Fatal("hideTooltip RequestFrame did not fire")
+				}
+				if op != DropNone || win.rt.interact.dnd != nil || extLeaves != 0 {
+					t.Fatalf("externalDragMove after %s: op=%v dnd=%+v leaves=%d", name, op, win.rt.interact.dnd, extLeaves)
+				}
+			})
+		}
+	})
+
+	t.Run("PlatformPointerCancelWithVisualStaleZeroDragEnd", func(t *testing.T) {
+		reqFired := false
+		armModalOnReq := false
+		dragEndCount := 0
+		var app *App
+		plat := &pcTestPlatform{
+			onRequestFrame: func() {
+				if armModalOnReq {
+					armModalOnReq = false
+					reqFired = true
+					app.OpenWindow(WindowOptions{
+						Title: "VisualStaleModal",
+						Kind:  WindowKindDialog,
+						Modal: WindowModalityApplication,
+					}, emptyView()).Close()
+				}
+			},
+		}
+		app = newApp(plat, pcTestFonts(t))
+		app.SetQuitOnLastWindowClosed(false)
+		defer app.shutdown()
+
+		win := app.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(240).Height(160).Child(
+				Div().ID("dragger").Size(100).
+					OnDrag(func(_ *Cx, e DragEvent) {
+						if e.Phase == DragEnd {
+							dragEndCount++
+						}
+					}),
+			)
+		}))
+		win.rt.produceFrame(true)
+
+		dp := win.rt.presentedNode("root/dragger").bounds.Center()
+		win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dp.X, Y: dp.Y})
+		win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: dp.X, Y: dp.Y, Clicks: 1})
+		win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dp.X + 12, Y: dp.Y})
+		win.rt.produceFrame(true)
+
+		win.rt.visualStale = true
+		win.rt.ownFrameAsked = false
+		win.rt.needsFrame = false
+		win.rt.platHidden = false
+		armModalOnReq = true
+		(*platformHandler)(win.rt).Pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+
+		if !reqFired {
+			t.Fatal("expected wakeVisual on visualStale PointerCancel to fire RequestFrame")
+		}
+		if dragEndCount != 0 {
+			t.Fatalf("platform PointerCancel delivered DragEnd=%d, want 0", dragEndCount)
+		}
+		if win.rt.interact.captureID() != "" {
+			t.Fatalf("platform PointerCancel left capture=%q", win.rt.interact.captureID())
+		}
+	})
+
+	t.Run("PointerDownFocusChangeOrCapturePressHidePreventsControlLocks", func(t *testing.T) {
+		t.Run("NumberFieldOnChangeHideStopsTableAndSliderCapture", func(t *testing.T) {
+			app := newApp(&pcTestPlatform{}, pcTestFonts(t))
+			app.SetQuitOnLastWindowClosed(false)
+			defer app.shutdown()
+
+			var win *Window
+			slVal := float32(20.0)
+			slChanges := 0
+			nfVal := 10.0
+			nfChanges := 0
+			win = app.OpenWindow(WindowOptions{Width: 320, Height: 260}, newView(func(*Cx) Element {
+				return Div().ID("root").Column().Size(320).Gap(8).Child(
+					NumberField("nf", nfVal).Step(1).OnChange(func(_ *Cx, v float64) {
+						nfChanges++
+						nfVal = v
+						win.Hide()
+					}),
+					Table("t", Slice(tableRows(2), tableKey),
+						TextCol("a", "A", tableKey).Width(100),
+						TextCol("b", "B", tableKey).Width(100),
+					).Height(90),
+					Slider("sl", slVal, 0, 100).Width(200).OnChange(func(_ *Cx, v float32) {
+						slChanges++
+						slVal = v
+					}),
+				)
+			}))
+			win.rt.produceFrame(true)
+
+			// 1. Focus NumberField with uncommitted edit -> click Table resize handle.
+			win.rt.setFocus("root/nf", false)
+			win.rt.produceFrame(true)
+			for range 4 {
+				win.rt.key(platform.KeyEvent{Down: true, Key: "backspace"})
+			}
+			win.rt.textInput("42")
+			resizePt := win.rt.presentedNode("root/t/header/a/resize").bounds.Center()
+			win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: resizePt.X, Y: resizePt.Y, Clicks: 1})
+			if nfChanges != 1 || !win.rt.hidden || win.rt.interact.captureID() != "" {
+				t.Fatalf("Table resize click after focus-loss Hide: nfChanges=%d hidden=%v capture=%q",
+					nfChanges, win.rt.hidden, win.rt.interact.captureID())
+			}
+			win.Activate()
+			win.rt.produceFrame(true)
+			win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: resizePt.X + 40, Y: resizePt.Y})
+			if w := win.rt.presentedNode("root/t/header/a").bounds.Width; !near(w, 100) {
+				t.Fatalf("table column resized after focus-loss Hide + Activate: width=%v, want 100", w)
+			}
+
+			// 2. Focus NumberField again -> edit -> click Slider.
+			win.rt.setFocus("root/nf", false)
+			win.rt.produceFrame(true)
+			for range 4 {
+				win.rt.key(platform.KeyEvent{Down: true, Key: "backspace"})
+			}
+			win.rt.textInput("77")
+			slPt := win.rt.presentedNode("root/sl").bounds.Center()
+			win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: slPt.X, Y: slPt.Y, Clicks: 1})
+			if nfChanges != 2 || slChanges != 0 || !win.rt.hidden || win.rt.interact.captureID() != "" {
+				t.Fatalf("Slider click after focus-loss Hide: nfChanges=%d slChanges=%d hidden=%v capture=%q",
+					nfChanges, slChanges, win.rt.hidden, win.rt.interact.captureID())
+			}
+			win.Activate()
+			win.rt.produceFrame(true)
+			win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X + 50, Y: slPt.Y})
+			if slChanges != 0 || !near(float32(slVal), 20) {
+				t.Fatalf("slider moved after focus-loss Hide + Activate: changes=%d val=%v", slChanges, slVal)
+			}
+		})
+
+		t.Run("CapturePressRequestFrameHideSuppressesDragStart", func(t *testing.T) {
+			reqFired := false
+			armHide := false
+			dragStarts, dragEnds := 0, 0
+			var win *Window
+			plat := &pcTestPlatform{
+				onRequestFrame: func() {
+					if armHide {
+						armHide = false
+						reqFired = true
+						win.Hide()
+					}
+				},
+			}
+			app := newApp(plat, pcTestFonts(t))
+			app.SetQuitOnLastWindowClosed(false)
+			defer app.shutdown()
+
+			win = app.OpenWindow(WindowOptions{Width: 220, Height: 140}, newView(func(*Cx) Element {
+				return Div().ID("root").Size(220).Child(
+					Div().ID("dragger").Size(100).
+						ActiveStyle(func(s *Style) { s.Background(RGB(0x224466)) }).
+						OnDrag(func(_ *Cx, e DragEvent) {
+							if e.Phase == DragStart {
+								dragStarts++
+							} else if e.Phase == DragEnd {
+								dragEnds++
+							}
+						}),
+				)
+			}))
+			win.rt.produceFrame(true)
+
+			dp := win.rt.presentedNode("root/dragger").bounds.Center()
+			win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dp.X, Y: dp.Y})
+			win.rt.produceFrame(true)
+			armHide = true
+			win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: dp.X, Y: dp.Y, Clicks: 1})
+
+			if !reqFired || !win.rt.hidden {
+				t.Fatalf("expected capturePress markPaintState RequestFrame Hide: req=%v hidden=%v", reqFired, win.rt.hidden)
+			}
+			if dragStarts != 0 || dragEnds != 0 || win.rt.interact.captureID() != "" || win.rt.states["root/dragger"].pressed {
+				t.Fatalf("capturePress Hide leaked drag or capture: starts=%d ends=%d capture=%q pressed=%v",
+					dragStarts, dragEnds, win.rt.interact.captureID(), win.rt.states["root/dragger"].pressed)
+			}
+		})
+	})
+
+	t.Run("NormalUpRequestFrameReentryGuardsCallbacksAndClearsNormalUp", func(t *testing.T) {
+		for _, mode := range []string{"Hide", "Close", "Panic"} {
+			t.Run(mode, func(t *testing.T) {
+				reqFired := false
+				armReq := false
+				clicks, dragEnds := 0, 0
+				var win *Window
+				plat := &pcTestPlatform{
+					onRequestFrame: func() {
+						if armReq {
+							armReq = false
+							reqFired = true
+							switch mode {
+							case "Hide":
+								win.Hide()
+							case "Close":
+								win.Close()
+							case "Panic":
+								panic("normal up RequestFrame panic")
+							}
+						}
+					},
+				}
+				app := newApp(plat, pcTestFonts(t))
+				app.SetQuitOnLastWindowClosed(false)
+				defer app.shutdown()
+
+				win = app.OpenWindow(WindowOptions{Width: 220, Height: 140}, newView(func(*Cx) Element {
+					return Div().ID("root").Size(220).Child(
+						Div().ID("btn").Size(100).
+							ActiveStyle(func(s *Style) { s.Background(RGB(0x224466)) }).
+							OnClick(func(*Cx) { clicks++ }).
+							OnDrag(func(_ *Cx, e DragEvent) {
+								if e.Phase == DragEnd {
+									dragEnds++
+								}
+							}),
+					)
+				}))
+				win.rt.produceFrame(true)
+
+				bp := win.rt.presentedNode("root/btn").bounds.Center()
+				win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: bp.X, Y: bp.Y})
+				win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: bp.X, Y: bp.Y, Clicks: 1})
+				win.rt.produceFrame(true)
+
+				armReq = true
+				var recovered any
+				func() {
+					defer func() { recovered = recover() }()
+					win.rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: bp.X, Y: bp.Y})
+				}()
+				if mode == "Panic" {
+					if recovered != "normal up RequestFrame panic" {
+						t.Fatalf("recovered panic = %v, want normal up RequestFrame panic", recovered)
+					}
+				} else if recovered != nil {
+					t.Fatalf("unexpected panic = %v", recovered)
+				}
+				if !reqFired {
+					t.Fatal("expected PointerUp markPaintState to fire RequestFrame")
+				}
+				if clicks != 0 || dragEnds != 0 || win.rt.interact.normalUp != (normalUpState{}) || win.rt.interact.captureID() != "" {
+					t.Fatalf("normalUp reentrant %s leaked callbacks or state: clicks=%d dragEnds=%d normalUp=%+v capture=%q",
+						mode, clicks, dragEnds, win.rt.interact.normalUp, win.rt.interact.captureID())
+				}
+			})
+		}
+
+		// Hide during DragEnd must suppress subsequent OnClick and clear normalUp.
+		var h *Headless
+		clicks, dragEnds := 0, 0
+		h = NewHeadless(newView(func(*Cx) Element {
+			return Div().ID("root").Size(220).Child(
+				Div().ID("btn").Size(100).
+					OnClick(func(*Cx) { clicks++ }).
+					OnDrag(func(_ *Cx, e DragEvent) {
+						if e.Phase == DragEnd {
+							dragEnds++
+							h.Window().Hide()
+						}
+					}),
+			)
+		}), HeadlessOptions{Width: 220, Height: 140})
+		defer h.Close()
+		bp := mustBounds(t, h, "root/btn").Center()
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: bp.X, Y: bp.Y})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: bp.X, Y: bp.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: bp.X, Y: bp.Y})
+			if dragEnds != 1 || clicks != 0 || h.w.interact.normalUp != (normalUpState{}) {
+				t.Fatalf("DragEnd Hide leaked OnClick or normalUp: dragEnds=%d clicks=%d normalUp=%+v",
+					dragEnds, clicks, h.w.interact.normalUp)
+			}
+		})
+	})
+
+	t.Run("CommitInvalidationClearsTextSelectUnitAndAreaDrag", func(t *testing.T) {
+		for _, mode := range []string{"Unmount", "Disable", "SameIDTypeReplacement"} {
+			t.Run(mode, func(t *testing.T) {
+				textVal := strings.Repeat("word one two\n", 40)
+				vMode := "active"
+				v := newView(func(*Cx) Element {
+					root := Div().ID("root").Column().Width(220).Height(160)
+					switch vMode {
+					case "active":
+						root.Child(TextArea("area", textVal).Width(180).Height(80))
+					case "disabled":
+						root.Child(TextArea("area", textVal).Width(180).Height(80).Disabled(true))
+					case "replaced":
+						root.Child(Div().ID("area").Width(180).Height(80))
+					}
+					return root
+				})
+				h := NewHeadless(v, HeadlessOptions{Width: 240, Height: 180, ManualClock: true})
+				defer h.Close()
+
+				h.do(func() {
+					box := h.w.presentedNode("root/area").bounds
+					startPt := Point{X: box.X + 20, Y: box.Y + 12}
+					outPt := Point{X: box.X + 20, Y: box.Y + box.Height + 24}
+					h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: startPt.X, Y: startPt.Y})
+					h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: startPt.X, Y: startPt.Y, Clicks: 2})
+					h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: outPt.X, Y: outPt.Y})
+					if h.w.interact.selectUnit.id != "root/area" || h.w.interact.areaDrag.lastStep.IsZero() || h.w.interact.captureID() != "root/area" {
+						t.Fatalf("expected active selectUnit + areaDrag + capture: unit=%+v drag=%+v capture=%q",
+							h.w.interact.selectUnit, h.w.interact.areaDrag, h.w.interact.captureID())
+					}
+				})
+
+				update(h, v, func() {
+					switch mode {
+					case "Unmount":
+						vMode = "unmounted"
+					case "Disable":
+						vMode = "disabled"
+					case "SameIDTypeReplacement":
+						vMode = "replaced"
+					}
+				})
+
+				h.do(func() {
+					if h.w.interact.selectUnit != (selectUnit{}) || h.w.interact.areaDrag != (areaSelectionDrag{}) || h.w.interact.captureID() != "" {
+						t.Fatalf("commit %s did not clear text selection drag state: unit=%+v drag=%+v capture=%q",
+							mode, h.w.interact.selectUnit, h.w.interact.areaDrag, h.w.interact.captureID())
+					}
+				})
+				noErrors(t, h)
+			})
 		}
 	})
 }

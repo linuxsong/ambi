@@ -1397,7 +1397,10 @@ func (w *windowRuntime) commit(f *frame) {
 			}
 			n := f.byID.get(id)
 			if n == nil || n.disabled || n.isHidden() || n.isBusy() || f.blocked(n) ||
-				(old != nil && sliderDragKind(old) != sliderDragKind(n)) || !w.commitControlMatches(f, n) {
+				(old != nil && (sliderDragKind(old) != sliderDragKind(n) ||
+					(old.kind == kindTextField && n.kind != kindTextField) ||
+					(old.tf != nil && n.tf != nil && old.tf.multiline != n.tf.multiline) ||
+					(old.selectable && !n.selectable))) || !w.commitControlMatches(f, n) {
 				// The press is cancelled: no release will reach the element.
 				gs := w.interact.primary.gesture
 				var frozen frozenDragEnd
@@ -1405,9 +1408,10 @@ func (w *windowRuntime) commit(f *frame) {
 				if !w.closed && !w.hidden && !w.frozenTrayPanel() {
 					frozen, hasFrozen = w.freezeDragEndForUnlock(id, gs, prev, cancelState, false)
 				}
+				selDirty := w.endSelectingInternal(id)
 				relayout := w.unlockGestureMemory(id, cancelState, gs.unlock, gs.token)
 				w.interact.primary.gesture = gestureState{}
-				if (gs.unlock.kind == unlockSplit && n != nil) || (gs.unlock.kind == unlockTable && relayout) {
+				if selDirty || (gs.unlock.kind == unlockSplit && n != nil) || (gs.unlock.kind == unlockTable && relayout) {
 					w.markDirty()
 				}
 				if hasFrozen {
@@ -2016,7 +2020,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.geometryDirty = false
 	w.headlessReqs = nil
 	closePlan := w.retireAllInternal(retireClose)
-	if closePlan.dragLeave != nil {
+	if closePlan.dragLeave != nil && (w.app == nil || !w.app.inShutdown) {
 		w.dispatchFrozenDragLeave(closePlan.dragLeave)
 		if w.closed {
 			return

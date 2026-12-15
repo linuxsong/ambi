@@ -39,6 +39,19 @@ func buttonBit(b platform.MouseButton) buttonMask {
 	}
 }
 
+func firstButtonInMask(m buttonMask) platform.MouseButton {
+	switch {
+	case m&buttonLeftMask != 0:
+		return platform.ButtonLeft
+	case m&buttonRightMask != 0:
+		return platform.ButtonRight
+	case m&buttonMiddleMask != 0:
+		return platform.ButtonMiddle
+	default:
+		return 0
+	}
+}
+
 func (m buttonMask) has(b platform.MouseButton) bool { return m&buttonBit(b) != 0 }
 func (m *buttonMask) set(b platform.MouseButton)     { *m |= buttonBit(b) }
 func (m *buttonMask) clear(b platform.MouseButton)   { *m &^= buttonBit(b) }
@@ -226,10 +239,17 @@ type frozenDragLeave struct {
 }
 
 type hostReleasePlan struct {
-	id     string
-	st     *hostState
-	btn    platform.MouseButton
-	active bool
+	id      string
+	st      *hostState
+	buttons buttonMask
+}
+
+type frozenPointerLeave struct {
+	id      string
+	owner   View
+	dir     LayoutDirection
+	th      *Theme
+	onLeave func(*Cx)
 }
 
 // teardownPlan returns all post-retirement scheduling, host notifications, and
@@ -237,6 +257,7 @@ type hostReleasePlan struct {
 type teardownPlan struct {
 	pressPaintID      string
 	needDirty         bool
+	hoverInvalidated  bool
 	hasDragEnd        bool
 	dragEnd           frozenDragEnd
 	dragLeave         *frozenDragLeave
@@ -247,6 +268,7 @@ type teardownPlan struct {
 	hostCompositionSt *hostState
 	clearTextInput    bool
 	hoverLeft         []string
+	frozenHoverLeaves []frozenPointerLeave
 }
 
 type trayClosePayload struct {
@@ -327,7 +349,13 @@ func (l *interactionLedger) hostMatchedCaptureID() string {
 
 func (l *interactionLedger) hostMatchedCaptureBtn() platform.MouseButton {
 	if l.host.captureID != "" {
+		if l.host.buttons != 0 {
+			return firstButtonInMask(l.host.buttons)
+		}
 		return l.host.captureBtn
+	}
+	if l.host.retainedMask != 0 {
+		return firstButtonInMask(l.host.retainedMask)
 	}
 	return l.host.retainedBtn
 }
@@ -433,11 +461,33 @@ func (l *interactionLedger) setHostHover(id string, st *hostState) {
 	l.host.hoverSt = st
 }
 
+func (w *windowRuntime) canAcquireHostCapture(id string, st *hostState) bool {
+	if id == "" || st == nil {
+		return false
+	}
+	l := &w.interact
+	if l.host.captureID == "" {
+		return true
+	}
+	if l.host.captureID == id && l.host.captureSt == st {
+		return true
+	}
+	if l.host.captureSt != nil && w.hosts != nil && w.hosts[l.host.captureID] == l.host.captureSt {
+		return false
+	}
+	l.clearHostCapture()
+	return true
+}
+
 func (l *interactionLedger) setHostCapture(id string, st *hostState, btn platform.MouseButton) {
-	l.host.captureID = id
-	l.host.captureSt = st
-	l.host.captureBtn = btn
-	l.host.buttons = buttonBit(btn)
+	if l.host.captureID == id && l.host.captureSt == st && id != "" {
+		l.host.buttons.set(btn)
+	} else {
+		l.host.captureID = id
+		l.host.captureSt = st
+		l.host.captureBtn = btn
+		l.host.buttons = buttonBit(btn)
+	}
 	l.host.retainedID = ""
 	l.host.retainedSt = nil
 	l.host.retainedBtn = 0
@@ -491,9 +541,14 @@ func (l *interactionLedger) clearAllHostSessions() {
 // matchHostUp checks whether an incoming PointerUp/Cancel closes either an
 // active forwarded host capture or a flush-abort retained release match.
 func (l *interactionLedger) matchHostUp(btn platform.MouseButton) (id string, st *hostState, shouldForward bool, matched bool) {
-	if l.host.captureID != "" && l.host.captureBtn == btn {
+	if l.host.captureID != "" && (l.host.buttons.has(btn) || (l.host.buttons == 0 && l.host.captureBtn == btn)) {
 		id, st = l.host.captureID, l.host.captureSt
-		l.clearHostCapture()
+		l.host.buttons.clear(btn)
+		if l.host.buttons == 0 {
+			l.clearHostCapture()
+		} else if l.host.captureBtn == btn {
+			l.host.captureBtn = firstButtonInMask(l.host.buttons)
+		}
 		return id, st, true, true
 	}
 	if l.host.retainedID != "" && l.host.retainedMask.has(btn) {
@@ -501,6 +556,8 @@ func (l *interactionLedger) matchHostUp(btn platform.MouseButton) (id string, st
 		l.host.retainedMask.clear(btn)
 		if l.host.retainedMask == 0 {
 			l.clearHostRetained()
+		} else if l.host.retainedBtn == btn {
+			l.host.retainedBtn = firstButtonInMask(l.host.retainedMask)
 		}
 		return id, st, false, true
 	}
@@ -714,6 +771,48 @@ func (w *windowRuntime) retireHoverInternal() []string {
 	}
 	w.interact.hover.chain = nil
 	return chain
+}
+
+func (w *windowRuntime) freezeHoverLeaves(chain []string) []frozenPointerLeave {
+	if len(chain) == 0 || w.presented == nil {
+		return nil
+	}
+	var baseTheme *Theme
+	if w.app != nil {
+		baseTheme = w.app.theme
+	}
+	var out []frozenPointerLeave
+	for _, id := range chain {
+		if n := w.presented.byID.get(id); n != nil && n.onPointerLeave != nil {
+			out = append(out, frozenPointerLeave{
+				id:      n.id,
+				owner:   n.owner,
+				dir:     n.ts.layoutDirection,
+				th:      w.presented.effectiveTheme(n, baseTheme),
+				onLeave: n.onPointerLeave,
+			})
+		}
+	}
+	return out
+}
+
+func (w *windowRuntime) dispatchFrozenHoverLeaves(leaves []frozenPointerLeave, trayCloseGen uint64) {
+	for _, lv := range leaves {
+		if w.closed || (trayCloseGen != 0 && !w.trayPanelClosingGen(trayCloseGen)) {
+			return
+		}
+		if lv.onLeave == nil {
+			continue
+		}
+		lv.onLeave(w.targetContextDir(lv.owner, lv.dir, lv.th))
+		if w.closed {
+			return
+		}
+		w.afterHandler(lv.owner, causeEvent, lv.id)
+		if w.closed || (trayCloseGen != 0 && !w.trayPanelClosingGen(trayCloseGen)) {
+			return
+		}
+	}
 }
 
 func (w *windowRuntime) freezeDragEndForUnlock(id string, gs gestureState, prevFrame *frame, cancelState *elemState, reqDisabled bool) (frozenDragEnd, bool) {
@@ -1055,14 +1154,17 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 			plan.needDirty = true
 		}
 		if w.interact.host.captureID != "" {
-			id, st, btn := w.interact.host.captureID, w.interact.host.captureSt, w.interact.host.captureBtn
+			id, st, btns, btn := w.interact.host.captureID, w.interact.host.captureSt, w.interact.host.buttons, w.interact.host.captureBtn
 			w.interact.clearHostCapture()
 			w.interact.clearHostRetained()
+			if btns == 0 {
+				btns = buttonBit(btn)
+			}
 			if st == nil {
 				st = w.hosts[id]
 			}
 			if st != nil && w.hosts[id] == st {
-				plan.hostRelease = hostReleasePlan{id: id, st: st, btn: btn, active: true}
+				plan.hostRelease = hostReleasePlan{id: id, st: st, buttons: btns}
 			}
 		} else {
 			w.interact.clearHostRetained()
@@ -1083,16 +1185,17 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 			plan.needDirty = true
 		}
 		w.retirePrimaryGestureInternal(&plan, true, true, true)
-		plan.hoverLeft = w.retireHoverInternal()
+		hoverLeft := w.retireHoverInternal()
+		plan.hoverLeft = hoverLeft
+		plan.frozenHoverLeaves = w.freezeHoverLeaves(hoverLeft)
 
 	case retireHide:
-		inFlushAbort := w.interact.inputCtx.inFlush && w.interact.inputCtx.hasTrigger
-		triggerBtn := w.interact.inputCtx.triggerBtn
+		inFlush := w.interact.inputCtx.inFlush
 		w.interact.pointerIn = false
 		w.interact.host.hoverID = ""
 		w.interact.host.hoverSt = nil
 		d := w.interact.dnd
-		freezeLeave := d != nil && (d.external || !inFlushAbort)
+		freezeLeave := d != nil && (d.external || !inFlush)
 		leave, dragDirty := w.retireDragInternal(false, freezeLeave)
 		plan.dragLeave = leave
 		if dragDirty {
@@ -1101,18 +1204,26 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		// Host capture: retain only non-trigger physically held keys during flush-abort.
 		if w.interact.host.captureID != "" {
 			slot := &w.interact.primary
-			hostBtn := w.interact.host.captureBtn
-			if inFlushAbort && hostBtn != triggerBtn && slot.downButtons.has(hostBtn) && w.interact.host.buttons.has(hostBtn) {
+			var triggerMask buttonMask
+			if w.interact.inputCtx.hasTrigger {
+				triggerMask = buttonBit(w.interact.inputCtx.triggerBtn)
+			}
+			btns := w.interact.host.buttons
+			if btns == 0 {
+				btns = buttonBit(w.interact.host.captureBtn)
+			}
+			keepMask := btns & slot.downButtons &^ triggerMask
+			if inFlush && keepMask != 0 {
 				w.interact.host.retainedID = w.interact.host.captureID
 				w.interact.host.retainedSt = w.interact.host.captureSt
-				w.interact.host.retainedBtn = hostBtn
-				w.interact.host.retainedMask = w.interact.host.buttons &^ buttonBit(triggerBtn)
+				w.interact.host.retainedBtn = firstButtonInMask(keepMask)
+				w.interact.host.retainedMask = keepMask
 				w.interact.clearHostCapture()
 			} else {
 				w.interact.clearHostCapture()
 				w.interact.clearHostRetained()
 			}
-		} else if !inFlushAbort {
+		} else if !inFlush {
 			w.interact.clearHostRetained()
 		}
 		w.retirePrimaryGestureInternal(&plan, false, false, true)
@@ -1122,7 +1233,8 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		w.clearComposition()
 		w.interact.pointerIn = false
 		w.interact.clearAllHostSessions()
-		leave, dragDirty := w.retireDragInternal(false, true)
+		freezeLeave := w.app == nil || !w.app.inShutdown
+		leave, dragDirty := w.retireDragInternal(false, freezeLeave)
 		plan.dragLeave = leave
 		if dragDirty {
 			plan.needDirty = true
@@ -1150,8 +1262,11 @@ func (w *windowRuntime) applyTeardownPaintOnly(plan *teardownPlan) {
 		w.markPaintState(plan.pressPaintID)
 		plan.pressPaintID = ""
 	}
-	for _, id := range plan.hoverLeft {
-		w.scheduleHoverInvalidation(id)
+	if !plan.hoverInvalidated {
+		plan.hoverInvalidated = true
+		for _, id := range plan.hoverLeft {
+			w.scheduleHoverInvalidation(id)
+		}
 	}
 }
 

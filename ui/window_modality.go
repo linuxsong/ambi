@@ -465,20 +465,28 @@ func (w *windowRuntime) interruptForModalBlock() {
 
 	// Stage 2: outbound platform resets, host releases (PointerUp -> PointerLeave),
 	// deferred scheduling, and user cancellation callbacks.
-	if w.plat != nil && plan.hostRelease.active {
+	if w.plat != nil && plan.hostRelease.buttons != 0 {
 		hr := plan.hostRelease
-		if (hr.st == nil || w.hosts[hr.id] == hr.st) && w.hostIsComposited(platform.HostWebView) {
-			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
-				ev := platform.PointerEvent{Kind: platform.PointerUp, Button: hr.btn}
-				if w.presented != nil {
-					if n := w.presented.byID.get(hr.id); n != nil && n.wv != nil {
-						ev.X, ev.Y = hostLocalPoint(n, w.interact.pointerPos)
-					}
+		for _, btn := range [...]platform.MouseButton{platform.ButtonLeft, platform.ButtonRight, platform.ButtonMiddle} {
+			if !hr.buttons.has(btn) {
+				continue
+			}
+			if w.closed || hr.st == nil || w.hosts[hr.id] != hr.st || !w.hostIsComposited(platform.HostWebView) {
+				break
+			}
+			fwd, ok := w.plat.(platform.HostInputForwarder)
+			if !ok {
+				break
+			}
+			ev := platform.PointerEvent{Kind: platform.PointerUp, Button: btn}
+			if w.presented != nil {
+				if n := w.presented.byID.get(hr.id); n != nil && n.wv != nil {
+					ev.X, ev.Y = hostLocalPoint(n, w.interact.pointerPos)
 				}
-				fwd.HostPointer(hr.id, ev)
-				if w.closed {
-					return
-				}
+			}
+			fwd.HostPointer(hr.id, ev)
+			if w.closed {
+				return
 			}
 		}
 	}

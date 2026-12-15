@@ -144,6 +144,10 @@ func TestOpenURIFallbackAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("locate sleep: %v", err)
 	}
+	mvBin, err := exec.LookPath("mv")
+	if err != nil {
+		t.Fatalf("locate mv: %v", err)
+	}
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
 
@@ -157,36 +161,48 @@ func TestOpenURIFallbackAndValidation(t *testing.T) {
 
 	// Installed fake xdg-open captures target and XDG_ACTIVATION_TOKEN.
 	logFile := filepath.Join(dir, "args.log")
+	tmpLog := logFile + ".tmp"
 	script := filepath.Join(dir, "xdg-open")
-	body := fmt.Sprintf("#!/bin/sh\necho \"$1|$XDG_ACTIVATION_TOKEN\" > %q\n", logFile)
+	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s|%%s\\n' \"$1\" \"$XDG_ACTIVATION_TOKEN\" > %q && %q -f %q %q\n", tmpLog, mvBin, tmpLog, logFile)
 	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
 		t.Fatal(err)
 	}
+	waitLog := func(label string) string {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			raw, err := os.ReadFile(logFile)
+			if err == nil {
+				return strings.TrimSpace(string(raw))
+			}
+			if !os.IsNotExist(err) || time.Now().After(deadline) {
+				t.Fatalf("%s xdg-open log = (%q, %v)", label, string(raw), err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	_ = os.Remove(logFile)
 	gotErr = errors.New("unset")
 	svc.OpenExternalURL(context.Background(), "https://example.com/a?b=1", "x11:2a", "tok-99", func(err error) { gotErr = err })
 	drainOne()
 	if gotErr != nil {
 		t.Fatalf("xdg-open success err = %v", gotErr)
 	}
-	raw, err := os.ReadFile(logFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.TrimSpace(string(raw)) != "https://example.com/a?b=1|tok-99" {
-		t.Fatalf("xdg-open log = %q", string(raw))
+	if got := waitLog("OpenExternalURL"); got != "https://example.com/a?b=1|tok-99" {
+		t.Fatalf("xdg-open log = %q", got)
 	}
 
 	// A relative file name must not be interpreted as an xdg-open option.
 	t.Chdir(dir)
 	writeTestFile(t, "-report.pdf", "report")
+	_ = os.Remove(logFile)
 	svc.OpenExternalFile(context.Background(), "-report.pdf", "", "tok-file", func(err error) { gotErr = err })
 	drainOne()
 	if gotErr != nil {
 		t.Fatal(gotErr)
 	}
-	raw, err = os.ReadFile(logFile)
-	if err != nil || strings.TrimSpace(string(raw)) != filepath.Join(dir, "-report.pdf")+"|tok-file" {
-		t.Fatalf("xdg-open file log = %q, %v", raw, err)
+	if got := waitLog("OpenExternalFile"); got != filepath.Join(dir, "-report.pdf")+"|tok-file" {
+		t.Fatalf("xdg-open file log = %q", got)
 	}
 
 	// Non-zero exit from xdg-open reports an error.

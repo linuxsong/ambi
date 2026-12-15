@@ -3,10 +3,15 @@
 package darwin
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +21,35 @@ import (
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
+
+type lockedBuffer struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	token   string
+	onToken func()
+	fired   bool
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	n, err := b.buf.Write(p)
+	var fire func()
+	if !b.fired && b.token != "" && strings.Contains(b.buf.String(), b.token) {
+		b.fired = true
+		fire = b.onToken
+	}
+	b.mu.Unlock()
+	if fire != nil {
+		fire()
+	}
+	return n, err
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func childNSWindowsOf(parent *window) []objc.ID {
 	arr := send(parent.nsWindow, "childWindows")
@@ -957,11 +991,40 @@ func TestGUIUtilityDeactivatesAndRestoresOnAppSwitch(t *testing.T) {
 	requireVisibleGUI(t)
 	if os.Getenv("AMBI_UTILITY_STEAL_HELPER") == "1" {
 		w := openWindow(t, platform.WindowOptions{Title: "ambi steal focus", Width: 200, Height: 120}, &recorder{})
-		waitForKeyWindow(t, w)
-		time.Sleep(1500 * time.Millisecond)
+		waitFor(t, "utility peer frontmost", 5*time.Second, func() (ok bool) {
+			onMain(t, func() {
+				w.Activate()
+				activateApp(gui.nsApp)
+				ok = frontmostPID() == os.Getpid() && sendBool(gui.nsApp, "isActive") && sendBool(w.nsWindow, "isKeyWindow")
+			})
+			return ok
+		})
+		fmt.Println("UTILITY_PEER_READY")
+		done := make(chan struct{})
+		go func() {
+			sc := bufio.NewScanner(os.Stdin)
+			for sc.Scan() {
+			}
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+		}
+		if parentPID, err := strconv.Atoi(os.Getenv("AMBI_UTILITY_PARENT_PID")); err == nil && parentPID > 0 {
+			onMain(t, func() {
+				if ra := send(class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:", int32(parentPID)); ra != 0 {
+					send(gui.nsApp, "yieldActivationToApplication:", ra)
+				}
+			})
+		}
 		return
 	}
 
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	mainWin := openWindow(t, platform.WindowOptions{Title: "ambi main for util", Width: 420, Height: 300}, &recorder{})
 	utilWin := openWindow(t, platform.WindowOptions{
 		Title: "ambi util deactivate", Width: 240, Height: 160,
@@ -973,19 +1036,96 @@ func TestGUIUtilityDeactivatesAndRestoresOnAppSwitch(t *testing.T) {
 		})
 		return ok
 	})
-	t.Cleanup(func() { onMain(t, func() { activateApp(gui.nsApp) }) })
+	t.Cleanup(func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			var active bool
+			onMain(t, func() {
+				if !mainWin.closed {
+					mainWin.Activate()
+				}
+				activateApp(gui.nsApp)
+				active = sendBool(gui.nsApp, "isActive")
+			})
+			if active {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestGUIUtilityDeactivatesAndRestoresOnAppSwitch$")
-	cmd.Env = append(os.Environ(), "AMBI_GUI_TESTS=1", "AMBI_ACCESSKIT=0", "AMBI_UTILITY_STEAL_HELPER=1")
+	cmd := exec.Command(exe, "-test.run=^TestGUIUtilityDeactivatesAndRestoresOnAppSwitch$", "-test.v")
+	cmd.Env = append(os.Environ(),
+		"AMBI_GUI_TESTS=1",
+		"AMBI_ACCESSKIT=0",
+		"AMBI_UTILITY_STEAL_HELPER=1",
+		"AMBI_UTILITY_PARENT_PID="+strconv.Itoa(os.Getpid()),
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyCh := make(chan struct{}, 1)
+	stdoutBuf := &lockedBuffer{
+		token:   "UTILITY_PEER_READY\n",
+		onToken: func() { readyCh <- struct{}{} },
+	}
+	stderrBuf := &lockedBuffer{}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start focus-steal helper: %v", err)
 	}
-	t.Cleanup(func() {
-		if cmd.Process != nil && cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+
+	peerLogs := func() string {
+		return fmt.Sprintf("stdout=%q stderr=%q", stdoutBuf.String(), stderrBuf.String())
+	}
+
+	var stopOnce sync.Once
+	var waitErr error
+	stopPeer := func() error {
+		stopOnce.Do(func() {
+			_ = stdin.Close()
+			select {
+			case waitErr = <-waitCh:
+			case <-time.After(3 * time.Second):
+				_ = cmd.Process.Kill()
+				waitErr = <-waitCh
+			}
+		})
+		return waitErr
+	}
+	t.Cleanup(func() { _ = stopPeer() })
+
+	// Cooperatively yield activation while the peer takes foreground.
+	yieldTicker := time.NewTicker(50 * time.Millisecond)
+	defer yieldTicker.Stop()
+	readyDeadline := time.NewTimer(10 * time.Second)
+	defer readyDeadline.Stop()
+waitPeerReady:
+	for {
+		select {
+		case <-readyCh:
+			break waitPeerReady
+		case err := <-waitCh:
+			stopOnce.Do(func() {
+				_ = stdin.Close()
+				waitErr = err
+			})
+			t.Fatalf("focus-steal helper exited before UTILITY_PEER_READY (err=%v): %s", err, peerLogs())
+		case <-yieldTicker.C:
+			onMain(t, func() {
+				if ra := send(class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:", int32(cmd.Process.Pid)); ra != 0 {
+					send(gui.nsApp, "yieldActivationToApplication:", ra)
+				}
+			})
+		case <-readyDeadline.C:
+			err := stopPeer()
+			t.Fatalf("timed out waiting for focus-steal helper UTILITY_PEER_READY (err=%v): %s", err, peerLogs())
 		}
-	})
+	}
 
 	windowOnScreen := func(nsWin objc.ID) bool {
 		if uint64(send(nsWin, "occlusionState"))&occlusionVisible == 0 {
@@ -996,30 +1136,60 @@ func TestGUIUtilityDeactivatesAndRestoresOnAppSwitch(t *testing.T) {
 		return winNums != 0 && sendBool(winNums, "containsObject:", num)
 	}
 
-	// Cooperatively yield activation to the helper GUI process once registered by LaunchServices.
-	waitFor(t, "utility hides off screen on app deactivate while main window remains visible", 4*time.Second, func() (ok bool) {
+	var diag string
+	deactDeadline := time.Now().Add(5 * time.Second)
+	for {
+		var ok bool
 		onMain(t, func() {
-			if cmd.Process != nil {
-				if ra := send(class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:", int32(cmd.Process.Pid)); ra != 0 {
-					send(gui.nsApp, "yieldActivationToApplication:", ra)
-					sendBool(ra, "activateWithOptions:", uint64(0))
-				}
+			active := sendBool(gui.nsApp, "isActive")
+			utilOn := windowOnScreen(utilWin.nsWindow)
+			mainOn := windowOnScreen(mainWin.nsWindow)
+			ok = !active && !utilOn && mainOn
+			if !ok {
+				diag = fmt.Sprintf("frontmost=%d self=%d peer=%d isActive=%v util(visible=%v occ=%#x onScreen=%v) main(visible=%v occ=%#x onScreen=%v)",
+					frontmostPID(), os.Getpid(), cmd.Process.Pid, active,
+					sendBool(utilWin.nsWindow, "isVisible"), uint64(send(utilWin.nsWindow, "occlusionState")), utilOn,
+					sendBool(mainWin.nsWindow, "isVisible"), uint64(send(mainWin.nsWindow, "occlusionState")), mainOn)
 			}
-			ok = !sendBool(gui.nsApp, "isActive") && !windowOnScreen(utilWin.nsWindow) && windowOnScreen(mainWin.nsWindow)
 		})
-		return ok
-	})
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("focus-steal helper failed: %v", err)
+		if ok {
+			break
+		}
+		if time.Now().After(deactDeadline) {
+			t.Fatalf("timed out waiting for utility hides off screen on app deactivate while main window remains visible: %s (%s)", diag, peerLogs())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 
-	onMain(t, func() { activateApp(gui.nsApp) })
-	waitFor(t, "utility restores automatically on screen after app reactivate", 3*time.Second, func() (ok bool) {
+	if err := stopPeer(); err != nil {
+		t.Fatalf("focus-steal helper failed: %v (%s)", err, peerLogs())
+	}
+
+	restoreDeadline := time.Now().Add(5 * time.Second)
+	for {
+		var ok bool
 		onMain(t, func() {
-			ok = sendBool(gui.nsApp, "isActive") && windowOnScreen(utilWin.nsWindow) && windowOnScreen(mainWin.nsWindow)
+			mainWin.Activate()
+			activateApp(gui.nsApp)
+			active := sendBool(gui.nsApp, "isActive")
+			utilOn := windowOnScreen(utilWin.nsWindow)
+			mainOn := windowOnScreen(mainWin.nsWindow)
+			ok = active && utilOn && mainOn
+			if !ok {
+				diag = fmt.Sprintf("frontmost=%d self=%d isActive=%v util(visible=%v occ=%#x onScreen=%v) main(visible=%v occ=%#x onScreen=%v)",
+					frontmostPID(), os.Getpid(), active,
+					sendBool(utilWin.nsWindow, "isVisible"), uint64(send(utilWin.nsWindow, "occlusionState")), utilOn,
+					sendBool(mainWin.nsWindow, "isVisible"), uint64(send(mainWin.nsWindow, "occlusionState")), mainOn)
+			}
 		})
-		return ok
-	})
+		if ok {
+			break
+		}
+		if time.Now().After(restoreDeadline) {
+			t.Fatalf("timed out waiting for utility restores automatically on screen after app reactivate: %s", diag)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func TestGUINestedQueuedSheetDelayedRevealAndRender(t *testing.T) {

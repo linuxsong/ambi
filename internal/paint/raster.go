@@ -217,6 +217,26 @@ type scratch struct {
 	uLocalNext   []int32
 	uLocalEvs    []unionLeftEvent
 	uLocalEvNext []int32
+
+	// Windowed nonzero band screening scratch buffers.
+	wSlabIn     []int
+	wLeftDelta  []int
+	wEdgeDelta  []int
+	wSnapDiff   []int64
+	wEdgeK0     []int32
+	wEdgeK1     []int32
+	wEdgeNext   []int32
+	wWinHead    []int32
+	wWinActive  []int32
+	wCandEdges  []int32
+	wCompEdges  []int32
+	wEdgeB0     []int32
+	wEdgeLo     []float64
+	wEdgeHi     []float64
+	wMaxRight   []int32
+	wBucketComp []int32
+	wCompRemap  []int32
+	wComps      []winComp
 }
 
 var scratches = sync.Pool{New: func() any { return new(scratch) }}
@@ -230,6 +250,10 @@ const (
 	maxPooledScratchSmall  = 4096
 	maxPooledScratchMedium = 8192
 	maxPooledScratchLarge  = 16384
+	maxPooledWinEdges      = 8192
+	maxPooledWinSlabs      = 8192
+	maxPooledWinWindows    = 1024
+	maxPooledWinBuckets    = 1024
 )
 
 func capScratchSlice[T any](s []T, maxCap int) []T {
@@ -281,6 +305,25 @@ func putScratch(sc *scratch) {
 	sc.uLocalNext = capScratchSlice(sc.uLocalNext, maxPooledScratchLarge)
 	sc.uLocalEvs = capScratchSlice(sc.uLocalEvs, maxPooledScratchMedium)
 	sc.uLocalEvNext = capScratchSlice(sc.uLocalEvNext, maxPooledScratchMedium)
+
+	sc.wSlabIn = capScratchSlice(sc.wSlabIn, maxPooledWinSlabs)
+	sc.wLeftDelta = capScratchSlice(sc.wLeftDelta, maxPooledWinSlabs)
+	sc.wEdgeDelta = capScratchSlice(sc.wEdgeDelta, maxPooledWinSlabs)
+	sc.wSnapDiff = capScratchSlice(sc.wSnapDiff, maxPooledScratchSmall)
+	sc.wEdgeK0 = capScratchSlice(sc.wEdgeK0, maxPooledWinEdges)
+	sc.wEdgeK1 = capScratchSlice(sc.wEdgeK1, maxPooledWinEdges)
+	sc.wEdgeNext = capScratchSlice(sc.wEdgeNext, maxPooledWinEdges)
+	sc.wWinHead = capScratchSlice(sc.wWinHead, maxPooledWinWindows)
+	sc.wWinActive = capScratchSlice(sc.wWinActive, maxPooledWinEdges)
+	sc.wCandEdges = capScratchSlice(sc.wCandEdges, maxPooledWinEdges)
+	sc.wCompEdges = capScratchSlice(sc.wCompEdges, maxPooledWinEdges)
+	sc.wEdgeB0 = capScratchSlice(sc.wEdgeB0, maxPooledWinEdges)
+	sc.wEdgeLo = capScratchSlice(sc.wEdgeLo, maxPooledWinEdges)
+	sc.wEdgeHi = capScratchSlice(sc.wEdgeHi, maxPooledWinEdges)
+	sc.wMaxRight = capScratchSlice(sc.wMaxRight, maxPooledWinBuckets)
+	sc.wBucketComp = capScratchSlice(sc.wBucketComp, maxPooledWinBuckets)
+	sc.wCompRemap = capScratchSlice(sc.wCompRemap, maxPooledWinBuckets)
+	sc.wComps = capScratchSlice(sc.wComps, maxPooledWinBuckets)
 
 	scratches.Put(sc)
 }

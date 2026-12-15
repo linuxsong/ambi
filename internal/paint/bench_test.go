@@ -144,3 +144,67 @@ func BenchmarkFillEvenOdd(b *testing.B) {
 		}
 	})
 }
+
+func denseRowShape(cubic bool) *Shape {
+	p := new(Path)
+	var u, v float32
+	for i := 0; i < 2016; i++ {
+		x, y := 8+654*float32(i)/2015, float32(300)
+		if i%5 == 0 {
+			y -= float32((43*i+7*(i/11))%13) / 2
+		}
+		if i%173 == 0 {
+			y = 300 - 2*float32(100+i%29)
+		}
+		if i == 0 {
+			p.MoveTo(x, y)
+		} else if cubic {
+			d := (x - u) / 3
+			p.CubicTo(u+d, v, x-d, y, x, y)
+		} else {
+			p.LineTo(x, y)
+		}
+		u, v = x, y
+	}
+	op := Operation{
+		Path:      p,
+		Transform: Transform{Scale: 1},
+		Tolerance: 0.25,
+		Stroke:    &StrokeStyle{Width: 4, Join: JoinRound, Cap: CapRound},
+	}
+	s, ok := op.Shape()
+	if !ok {
+		panic("denseRowShape failed")
+	}
+	return s
+}
+
+func benchDenseTileRow(b *testing.B, cubic bool) {
+	s := denseRowShape(cubic)
+	r := image.Rect(0, 0, 672, 320)
+	top := image.Rect(0, 0, 672, 256)
+	bottom := image.Rect(0, 256, 672, 320)
+	draw := func(int, image.Point, *image.Alpha) {}
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		tl := NewTiles(s, r)
+		tl.Draw(top, draw)
+		b.StartTimer()
+		n := tl.Draw(bottom, draw)
+		b.StopTimer()
+		if n != 11 {
+			b.Fatalf("rasterized %d tiles, want 11", n)
+		}
+		tl.Discard()
+		b.StartTimer()
+	}
+}
+
+// BenchmarkDenseTileRowPolyline benchmarks first-time bottom-row tiling on a
+// 2,016-point stroked polyline across a 672x320 region.
+func BenchmarkDenseTileRowPolyline(b *testing.B) { benchDenseTileRow(b, false) }
+
+// BenchmarkDenseTileRowCubic benchmarks first-time bottom-row tiling on a
+// 2,016-point stroked piecewise-cubic wave across a 672x320 region.
+func BenchmarkDenseTileRowCubic(b *testing.B) { benchDenseTileRow(b, true) }

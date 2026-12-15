@@ -360,6 +360,27 @@ func (w *windowRuntime) stageForEachSlot(s *forEachSlot) {
 	}
 }
 
+func (w *windowRuntime) invalidateSwitchedForEaches() {
+	for _, s := range w.forEaches {
+		e := s.slotKey.owner
+		if e == nil || w.views[e.view] != e {
+			continue
+		}
+		base := s.replayBase()
+		a := s.activeAdapter()
+		if !base.valid || a == nil || a.notifier() == base.notifier {
+			continue
+		}
+		if r, ok := e.comps[s]; ok && r.build != nil {
+			r.dirty = true
+			e.comps[s] = r
+			w.staleView(r.build)
+		} else {
+			w.dirtyView(e)
+		}
+	}
+}
+
 func (w *windowRuntime) commitForEaches() {
 	if len(w.stagedForEaches) == 0 {
 		return
@@ -1064,7 +1085,7 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 	outerChanged := !outerFound || outerR.output == 0 || outerR.parentOutput != ownerOutput || outerR.scope != feScope ||
 		(outerR.readDirection != LayoutDirectionAutomatic && outerR.readDirection != ts.layoutDirection) ||
 		(outerR.readTheme && !themesEqual(outerR.theme, b.th)) ||
-		(b.inLocalCallback && (e.build == nil || outerR.build == nil || w.verify.forEachFull[origS]))
+		(b.inLocalCallback && ((!w.verify.repaint && (e.build == nil || outerR.build == nil)) || w.verify.forEachFull[origS]))
 	keys, full := forEachVerifyKeys(w, adapter)
 	n := len(keys)
 	if !full {
@@ -1463,7 +1484,10 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 		entry := comp.entry
 		rowIdx := entry.activePos()
 		oldNode := entry.activeNode()
-		childIdxInCP := childOffsetOf(rowIdx)
+		var childIdxInCP int
+		if !needNilSplice && oldNode != nil {
+			childIdxInCP = childOffsetOf(rowIdx)
+		}
 
 		prevVer := entry.activeVersion()
 		entry.stagedValid = true
@@ -1538,7 +1562,9 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 				}
 				b.pathOut[oldNode] = struct{}{}
 			}
-			cp.children[childIdxInCP] = newNode
+			if !needNilSplice {
+				cp.children[childIdxInCP] = newNode
+			}
 			s.stagedBuiltNodes = append(s.stagedBuiltNodes, newNode)
 			if newNode.lid != oldNode.lid {
 				layoutDirty = true

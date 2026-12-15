@@ -945,6 +945,9 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 	if w.titleBar != nil && w.syncTitleBarDirection() {
 		w.refreshTitleBar()
 	}
+	if !w.verifying() {
+		w.invalidateSwitchedForEaches()
+	}
 	w.classifyRestyle(final)
 	if !w.verifyIncremental || w.verify != nil {
 		return w.buildPassUncheckedWithPending(final, noNodeReuse, buildPostCommit)

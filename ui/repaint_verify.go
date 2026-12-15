@@ -148,7 +148,7 @@ func (s *repaintVerification) finish(f *frame) error {
 			styles[id] = verifyCallValues(s.current.calls["state style:"+id])
 		}
 	}
-	merged := &verifyPass{calls: maps.Clone(base.calls), memo: maps.Clone(base.memo)}
+	merged := &verifyPass{repaint: true, calls: maps.Clone(base.calls), memo: maps.Clone(base.memo)}
 	if len(base.imageSizes) > 0 {
 		merged.imageSizes = make(map[*ImageData]*verifyImageSizeQueue, len(base.imageSizes))
 		for img, sizes := range base.imageSizes {

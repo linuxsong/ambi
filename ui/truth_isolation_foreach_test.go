@@ -1241,6 +1241,29 @@ func TestNestedHostForEachAndSkipRollbackDoesNotResurrectRetiredParentGroup(t *t
 	noErrors(t, h)
 	renders0 := rootRenders
 
+	const wantPanicErr = "ui: panic while building frame: boom nested host rollback"
+	checkRolledBackState := func(label string, e *viewEntry, retiredOut uint64, candOuts []uint64) string {
+		if !h.w.verifyNotify && rootRenders != renders0 {
+			return fmt.Sprintf("%s: root View unexpectedly re-rendered (%d -> %d)", label, renders0, rootRenders)
+		}
+		if hr := e.comps[host]; !hr.dirty || hr.build != nil {
+			return fmt.Sprintf("%s: host component cache not dirty/reset on rollback: %+v", label, hr)
+		}
+		if grp := h.w.componentChildren[e][retiredOut]; len(grp) != 0 {
+			return fmt.Sprintf("%s: rollback resurrected retired host group %d in componentChildren: %v", label, retiredOut, grp)
+		}
+		for _, candOut := range candOuts {
+			if grp := h.w.componentChildren[e][candOut]; len(grp) != 0 {
+				return fmt.Sprintf("%s: candidate host group %d retained children after rollback: %v", label, candOut, grp)
+			}
+		}
+		if valueSubscriberCount(&memoVer.source) != 1 || valueSubscriberCount(&rowVal.source) != 1 || valueSubscriberCount(&hostVer.source) != 1 {
+			return fmt.Sprintf("%s: lost value subscription after rollback (host=%d memo=%d row=%d)",
+				label, valueSubscriberCount(&hostVer.source), valueSubscriberCount(&memoVer.source), valueSubscriberCount(&rowVal.source))
+		}
+		return ""
+	}
+
 	// Repeatedly trigger Host rebuild (retiring H_k -> H_{k+1}) without re-rendering root,
 	// forcing nested ForEach & Skip to restore against retired H_k before sibling panic + recovery.
 	for iter := range 4 {
@@ -1257,8 +1280,8 @@ func TestNestedHostForEachAndSkipRollbackDoesNotResurrectRetiredParentGroup(t *t
 		})
 		h.Settle()
 		errs := h.Errors()
-		if len(errs) != 1 || !strings.Contains(errs[0].Error(), "boom nested host rollback") {
-			t.Fatalf("iter %d: expected single boom nested host rollback error, got %v", iter, errs)
+		if len(errs) != 1 || errs[0].Error() != wantPanicErr {
+			t.Fatalf("iter %d: expected exact error %q, got %v", iter, wantPanicErr, errs)
 		}
 		for _, err := range errs {
 			if strings.Contains(err.Error(), "Memo") {
@@ -1280,28 +1303,7 @@ func TestNestedHostForEachAndSkipRollbackDoesNotResurrectRetiredParentGroup(t *t
 
 		var leakErr string
 		h.do(func() {
-			if !h.w.verifyNotify && rootRenders != renders0 {
-				leakErr = fmt.Sprintf("iter %d: root View unexpectedly re-rendered (%d -> %d)", iter, renders0, rootRenders)
-				return
-			}
-			e := h.w.views[root]
-			if hr := e.comps[host]; !hr.dirty || hr.build != nil {
-				leakErr = fmt.Sprintf("iter %d: host component cache not dirty/reset on rollback: %+v", iter, hr)
-				return
-			}
-			if grp := h.w.componentChildren[e][retiredHostOut]; len(grp) != 0 {
-				leakErr = fmt.Sprintf("iter %d: rollback resurrected retired host group %d in componentChildren: %v", iter, retiredHostOut, grp)
-				return
-			}
-			if grp := h.w.componentChildren[e][candHostOut]; len(grp) != 0 {
-				leakErr = fmt.Sprintf("iter %d: candidate host group %d retained children after rollback: %v", iter, candHostOut, grp)
-				return
-			}
-			if valueSubscriberCount(&memoVer.source) != 1 || valueSubscriberCount(&rowVal.source) != 1 || valueSubscriberCount(&hostVer.source) != 1 {
-				leakErr = fmt.Sprintf("iter %d: lost value subscription after rollback (host=%d memo=%d row=%d)",
-					iter, valueSubscriberCount(&hostVer.source), valueSubscriberCount(&memoVer.source), valueSubscriberCount(&rowVal.source))
-				return
-			}
+			leakErr = checkRolledBackState(fmt.Sprintf("iter %d", iter), h.w.views[root], retiredHostOut, []uint64{candHostOut})
 		})
 		if leakErr != "" {
 			t.Fatal(leakErr)
@@ -1357,6 +1359,97 @@ func TestNestedHostForEachAndSkipRollbackDoesNotResurrectRetiredParentGroup(t *t
 		}
 	}
 
+	// Two consecutive failures with no intermediate commit must also leave zero retired/candidate residue before recovery.
+	var retiredHostOut, candHostOut1, candHostOut2 uint64
+	candHostOut = 0
+	sawStagedMemo, sawStagedForEach = false, false
+	runsBeforeConsec1 := panicCanvasRuns
+	h.do(func() {
+		e := h.w.views[root]
+		retiredHostOut = e.comps[host].output
+		hostVer.Set(10)
+		memoVer.Set(100)
+		rowVal.Set("consec1")
+		failVal.Set(true)
+	})
+	h.Settle()
+	if errs := h.Errors(); len(errs) != 1 || errs[0].Error() != wantPanicErr {
+		t.Fatalf("consecutive fail 1: expected exact error %q, got %v", wantPanicErr, errs)
+	}
+	if panicCanvasRuns != runsBeforeConsec1+1 || candHostOut == 0 || candHostOut == retiredHostOut || !sawStagedMemo || !sawStagedForEach {
+		t.Fatalf("consecutive fail 1 preconditions mismatch: runs=%d->%d cand=%d retired=%d memo=%v fe=%v",
+			runsBeforeConsec1, panicCanvasRuns, candHostOut, retiredHostOut, sawStagedMemo, sawStagedForEach)
+	}
+	candHostOut1 = candHostOut
+	h.mu.Lock()
+	h.errs = nil
+	h.mu.Unlock()
+	var consecErr1 string
+	h.do(func() {
+		consecErr1 = checkRolledBackState("consecutive fail 1", h.w.views[root], retiredHostOut, []uint64{candHostOut1})
+	})
+	if consecErr1 != "" {
+		t.Fatal(consecErr1)
+	}
+
+	// Second failure immediately after first failure (no success commit in between), advancing hostVer/memoVer/rowVal.
+	candHostOut = 0
+	sawStagedMemo, sawStagedForEach = false, false
+	runsBeforeConsec2 := panicCanvasRuns
+	h.do(func() {
+		hostVer.Set(11)
+		memoVer.Set(101)
+		rowVal.Set("consec2")
+	})
+	h.Settle()
+	if errs := h.Errors(); len(errs) != 1 || errs[0].Error() != wantPanicErr {
+		t.Fatalf("consecutive fail 2: expected exact error %q, got %v", wantPanicErr, errs)
+	}
+	if panicCanvasRuns != runsBeforeConsec2+1 || candHostOut == 0 || candHostOut == retiredHostOut || candHostOut == candHostOut1 || !sawStagedMemo || !sawStagedForEach {
+		t.Fatalf("consecutive fail 2 preconditions mismatch: runs=%d->%d cand=%d (prev %d retired %d) memo=%v fe=%v",
+			runsBeforeConsec2, panicCanvasRuns, candHostOut, candHostOut1, retiredHostOut, sawStagedMemo, sawStagedForEach)
+	}
+	candHostOut2 = candHostOut
+	h.mu.Lock()
+	h.errs = nil
+	h.mu.Unlock()
+	var consecErr2 string
+	h.do(func() {
+		consecErr2 = checkRolledBackState("consecutive fail 2", h.w.views[root], retiredHostOut, []uint64{candHostOut1, candHostOut2})
+	})
+	if consecErr2 != "" {
+		t.Fatal(consecErr2)
+	}
+
+	// Now recover once after consecutive failures and confirm clean commit of latest state.
+	h.do(func() { failVal.Set(false) })
+	h.Settle()
+	noErrors(t, h)
+	if got := truthFindNode(h, "host-txt").text; got != "host:11" {
+		t.Fatalf("post-consecutive-fail host text = %q, want host:11", got)
+	}
+	if got := truthFindNode(h, "hm-txt").text; got != "hm:11:101" {
+		t.Fatalf("post-consecutive-fail nested Memo text = %q, want hm:11:101", got)
+	}
+	if got := truthFindNode(h, "fe-txt").text; got != "r0:11:consec2" {
+		t.Fatalf("post-consecutive-fail nested ForEach text = %q, want r0:11:consec2", got)
+	}
+	var consecPostErr string
+	h.do(func() {
+		e := h.w.views[root]
+		if len(h.w.retiredChildren) != 0 {
+			consecPostErr = fmt.Sprintf("post-consecutive-fail retiredChildren leaked: %d", len(h.w.retiredChildren))
+			return
+		}
+		if grp := h.w.componentChildren[e][retiredHostOut]; len(grp) != 0 {
+			consecPostErr = fmt.Sprintf("post-consecutive-fail retired group %d leaked: %v", retiredHostOut, grp)
+			return
+		}
+	})
+	if consecPostErr != "" {
+		t.Fatal(consecPostErr)
+	}
+
 	// Independent updates to nested Memo and ForEach children must succeed without re-running Host.Build.
 	buildsBeforeSubUpdates := hostBuilds
 	h.do(func() {
@@ -1368,11 +1461,11 @@ func TestNestedHostForEachAndSkipRollbackDoesNotResurrectRetiredParentGroup(t *t
 	if !h.w.verifyNotify && hostBuilds != buildsBeforeSubUpdates {
 		t.Fatalf("Host.Build re-ran on independent child Value update: %d -> %d", buildsBeforeSubUpdates, hostBuilds)
 	}
-	if got := truthFindNode(h, "hm-txt").text; got != "hm:5:99" {
-		t.Fatalf("independent Memo update text = %q, want hm:5:99", got)
+	if got := truthFindNode(h, "hm-txt").text; got != "hm:11:99" {
+		t.Fatalf("independent Memo update text = %q, want hm:11:99", got)
 	}
-	if got := truthFindNode(h, "fe-txt").text; got != "r0:5:v-sub" {
-		t.Fatalf("independent ForEach row update text = %q, want r0:5:v-sub", got)
+	if got := truthFindNode(h, "fe-txt").text; got != "r0:11:v-sub" {
+		t.Fatalf("independent ForEach row update text = %q, want r0:11:v-sub", got)
 	}
 }
 
@@ -1408,372 +1501,418 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 			return cm
 		}
 
-		t.Run("switch_A_to_B_across_passes", func(t *testing.T) {
-			modelA := newSyncedModel("A")
-			modelB := newSyncedModel("B")
-			if modelA.logSeq != modelB.logSeq {
-				t.Fatalf("precondition failed: A.logSeq=%d B.logSeq=%d", modelA.logSeq, modelB.logSeq)
+		for _, reuseWholePass1 := range []bool{false, true} {
+			suffix := "with_pass1_row_update"
+			if reuseWholePass1 {
+				suffix = "with_pass1_reuse_whole"
 			}
-			proxy := &proxyRingModel{target: modelA}
-			var watchW Value[float32]
-			watchW.Set(10)
-			watchCalls := 0
-			listRenders := 0
-			rowBuilds := map[string]int{}
-			rowPassSeqs := map[string][]uint64{}
+			t.Run("switch_A_to_B_across_passes/"+suffix, func(t *testing.T) {
+				modelA := newSyncedModel("A")
+				modelB := newSyncedModel("B")
+				if modelA.logSeq != modelB.logSeq {
+					t.Fatalf("precondition failed: A.logSeq=%d B.logSeq=%d", modelA.logSeq, modelB.logSeq)
+				}
+				proxy := &proxyRingModel{target: modelA}
+				var watchW Value[float32]
+				watchW.Set(10)
+				watchCalls := 0
+				listRenders := 0
+				rowBuilds := map[string]int{}
+				rowPassSeqs := map[string][]uint64{}
 
-			listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-				listRenders++
-				return Div().ID("list-host").Column().Child(
-					Sheet("guard-sheet").Open(false),
-					ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
-						if !cx.w.verifying() {
-							rowBuilds[it.id]++
-							rowPassSeqs[it.id] = append(rowPassSeqs[it.id], cx.w.passSeq)
+				listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					listRenders++
+					return Div().ID("list-host").Column().Child(
+						ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
+							if !cx.w.verifying() {
+								rowBuilds[it.id]++
+								rowPassSeqs[it.id] = append(rowPassSeqs[it.id], cx.w.passSeq)
+							}
+							return Text(it.text).ID("lbl")
+						}).ID("fe"),
+					)
+				})}
+				watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+						if sz.Width == 25 {
+							watchCalls++
+							proxy.target = modelB
 						}
-						return Text(it.text).ID("lbl")
-					}).ID("fe"),
-				)
-			})}
-			watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-				return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
-					if sz.Width == 25 {
-						watchCalls++
-						proxy.target = modelB
-					}
-				})
-			})}
-			root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-				return Div().ID("root").Column().Child(Embed(listView), Embed(watchView))
-			})}
+					})
+				})}
+				root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					return Div().ID("root").Column().Child(Embed(listView), Embed(watchView))
+				})}
 
-			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
-			defer h.Close()
-			noErrors(t, h)
-			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "A0" {
-				t.Fatalf("initial k0 = %q, want A0", got)
-			}
-
-			var renders0 int
-			var listOut0 uint64
-			var slot *forEachSlot
-			h.do(func() {
-				renders0 = listRenders
-				listOut0 = h.w.views[listView].output
-				for _, s := range h.w.forEaches {
-					slot = s
+				h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+				defer h.Close()
+				noErrors(t, h)
+				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "A0" {
+					t.Fatalf("initial k0 = %q, want A0", got)
 				}
-				if slot == nil || slot.committedNotifier != &modelA.ModelNotifier {
-					t.Fatalf("initial committedNotifier = %v, want modelA", slot)
-				}
-				clear(rowPassSeqs)
-				modelA.NotifyChanged("k0")
-				modelA.NotifyChanged("k1")
-				watchW.Set(25)
-			})
-			h.Settle()
-			noErrors(t, h)
 
-			if watchCalls != 1 {
-				t.Fatalf("OnSizeChange watchCalls = %d, want 1", watchCalls)
-			}
-			for _, k := range []string{"k0", "k1"} {
-				seqs := rowPassSeqs[k]
-				if !h.w.verifyNotify && len(seqs) != 2 {
-					t.Fatalf("row %s passSeqs=%v, expected exact pass1 and pass2 rebuilds", k, seqs)
-				}
-				if len(seqs) == 2 && seqs[0] == seqs[1] {
-					t.Fatalf("row %s did not experience two distinct passSeqs: %v", k, seqs)
-				}
-			}
-			if !h.w.verifyNotify && listRenders != renders0 {
-				t.Fatalf("listView unexpectedly re-rendered (%d -> %d)", renders0, listRenders)
-			}
-			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
-				t.Fatalf("switched k0 = %q, want B0", got)
-			}
-			if got := truthFindNode(h, "root/list-host/fe/k1/lbl").text; got != "B1" {
-				t.Fatalf("switched k1 = %q, want B1", got)
-			}
-
-			var subErr string
-			h.do(func() {
-				if got := h.w.views[listView].output; got != listOut0 {
-					subErr = fmt.Sprintf("listView output changed across notifier switch: %d -> %d", listOut0, got)
-					return
-				}
-				if slot.committedNotifier != &modelB.ModelNotifier {
-					subErr = fmt.Sprintf("committedNotifier = %p, want modelB (%p)", slot.committedNotifier, &modelB.ModelNotifier)
-					return
-				}
-				if valueSubscriberCount(&modelA.structSrc) != 0 || testModelRowSubs(modelA, "k0") != 0 || testModelRowSubs(modelA, "k1") != 0 {
-					subErr = fmt.Sprintf("stale modelA subs retained: struct=%d k0=%d k1=%d",
-						valueSubscriberCount(&modelA.structSrc), testModelRowSubs(modelA, "k0"), testModelRowSubs(modelA, "k1"))
-					return
-				}
-				if valueSubscriberCount(&modelB.structSrc) != 1 || testModelRowSubs(modelB, "k0") != 1 || testModelRowSubs(modelB, "k1") != 1 {
-					subErr = fmt.Sprintf("missing modelB subs: struct=%d k0=%d k1=%d",
-						valueSubscriberCount(&modelB.structSrc), testModelRowSubs(modelB, "k0"), testModelRowSubs(modelB, "k1"))
-					return
-				}
-			})
-			if subErr != "" {
-				t.Fatal(subErr)
-			}
-
-			// Old modelA notifications must not drive the list; new modelB notifications must update the row.
-			b0Before := rowBuilds["k0"]
-			h.do(func() {
-				modelA.items[0].text = "A0-ignored"
-				modelA.NotifyChanged("k0")
-			})
-			h.Settle()
-			noErrors(t, h)
-			if !h.w.verifyNotify && rowBuilds["k0"] != b0Before {
-				t.Fatalf("stale modelA.NotifyChanged rebuilt row k0 (%d -> %d)", b0Before, rowBuilds["k0"])
-			}
-			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
-				t.Fatalf("stale modelA.NotifyChanged altered text to %q", got)
-			}
-
-			h.do(func() {
-				modelB.items[0].text = "B0-live"
-				modelB.NotifyChanged("k0")
-			})
-			h.Settle()
-			noErrors(t, h)
-			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0-live" {
-				t.Fatalf("modelB.NotifyChanged failed to update row k0: got %q", got)
-			}
-		})
-
-		t.Run("switch_A_to_B_then_A_within_passes", func(t *testing.T) {
-			modelA := newSyncedModel("A")
-			modelB := newSyncedModel("B")
-			proxy := &proxyRingModel{target: modelA}
-			var watchW Value[float32]
-			watchW.Set(10)
-			listRenders := 0
-			var seenPasses []uint64
-			var stepOrder []string
-
-			listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-				listRenders++
-				return Div().ID("list-host").Column().Child(
-					Sheet("guard-sheet").Open(false),
-					ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
-						if !cx.w.verifying() && it.id == "k0" {
-							seenPasses = append(seenPasses, cx.w.passSeq)
-						}
-						return Text(it.text).ID("lbl")
-					}).ID("fe"),
-				)
-			})}
-			watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-				return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
-					switch sz.Width {
-					case 25:
-						stepOrder = append(stepOrder, "pass1->2:B")
-						proxy.target = modelB
-						watchW.Set(40)
-					case 40:
-						stepOrder = append(stepOrder, "pass2->3:A")
-						proxy.target = modelA
-					}
-				})
-			})}
-			root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-				return Div().ID("root").Column().Child(Embed(listView), Embed(watchView))
-			})}
-
-			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
-			defer h.Close()
-			noErrors(t, h)
-			seenPasses = nil
-			renders0 := listRenders
-
-			h.do(func() {
-				modelA.NotifyChanged("k0")
-				watchW.Set(25)
-			})
-			h.Settle()
-			noErrors(t, h)
-
-			if len(stepOrder) != 2 || stepOrder[0] != "pass1->2:B" || stepOrder[1] != "pass2->3:A" {
-				t.Fatalf("unexpected pass transition sequence: %v", stepOrder)
-			}
-			if !h.w.verifyNotify && listRenders != renders0 {
-				t.Fatalf("listView unexpectedly re-rendered (%d -> %d)", renders0, listRenders)
-			}
-			if !h.w.verifyNotify && (len(seenPasses) != 3 || seenPasses[0] == seenPasses[1] || seenPasses[1] == seenPasses[2]) {
-				t.Fatalf("expected 3 distinct passes on A->B->A transition, got %v", seenPasses)
-			}
-			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "A0" {
-				t.Fatalf("A->B->A final text = %q, want A0", got)
-			}
-			h.do(func() {
+				var renders0 int
+				var reused0 int
+				var listOut0 uint64
+				var listBuild0 *viewBuildCache
 				var slot *forEachSlot
-				for _, s := range h.w.forEaches {
-					slot = s
-				}
-				if slot.committedNotifier != &modelA.ModelNotifier {
-					t.Fatalf("committedNotifier = %p, want modelA (%p)", slot.committedNotifier, &modelA.ModelNotifier)
-				}
-				if valueSubscriberCount(&modelB.structSrc) != 0 || testModelRowSubs(modelB, "k0") != 0 {
-					t.Fatalf("modelB retained stale subs after A->B->A: struct=%d k0=%d",
-						valueSubscriberCount(&modelB.structSrc), testModelRowSubs(modelB, "k0"))
-				}
-				if valueSubscriberCount(&modelA.structSrc) != 1 || testModelRowSubs(modelA, "k0") != 1 {
-					t.Fatalf("modelA missing subs after A->B->A: struct=%d k0=%d",
-						valueSubscriberCount(&modelA.structSrc), testModelRowSubs(modelA, "k0"))
-				}
-			})
-		})
+				h.do(func() {
+					renders0 = listRenders
+					reused0 = h.w.reusedViews
+					listOut0 = h.w.views[listView].output
+					listBuild0 = h.w.views[listView].build
+					if listBuild0 == nil || !listBuild0.safe {
+						t.Fatalf("expected reusable listView build cache, got %+v", listBuild0)
+					}
+					for _, s := range h.w.forEaches {
+						slot = s
+					}
+					if slot == nil || slot.committedNotifier != &modelA.ModelNotifier {
+						t.Fatalf("initial committedNotifier = %v, want modelA", slot)
+					}
+					clear(rowPassSeqs)
+					if !reuseWholePass1 {
+						modelA.NotifyChanged("k0")
+						modelA.NotifyChanged("k1")
+					}
+					watchW.Set(25)
+				})
+				h.Settle()
+				noErrors(t, h)
 
-		t.Run("switch_A_to_B_pass2_panic_rolls_back_and_recovers", func(t *testing.T) {
-			modelA := newSyncedModel("A")
-			modelB := newSyncedModel("B")
-			proxy := &proxyRingModel{target: modelA}
-			var watchW Value[float32]
-			var failInPass2 Value[bool]
-			watchW.Set(10)
-			failInPass2.Set(false)
-			armFail := false
-
-			listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-				return Div().ID("list-host").Column().Child(
-					Sheet("guard-sheet").Open(false),
-					ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
-						return Text(it.text).ID("lbl")
-					}).ID("fe"),
-				)
-			})}
-			watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-				return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
-					if sz.Width == 25 {
-						proxy.target = modelB
-						if armFail {
-							failInPass2.Set(true)
+				if watchCalls != 1 {
+					t.Fatalf("OnSizeChange watchCalls = %d, want 1", watchCalls)
+				}
+				for _, k := range []string{"k0", "k1"} {
+					seqs := rowPassSeqs[k]
+					if reuseWholePass1 {
+						if !h.w.verifyNotify && len(seqs) != 1 {
+							t.Fatalf("row %s passSeqs=%v, expected pass1 reuseWhole skip and exact pass2 rebuild", k, seqs)
+						}
+					} else {
+						if !h.w.verifyNotify && len(seqs) != 2 {
+							t.Fatalf("row %s passSeqs=%v, expected exact pass1 and pass2 rebuilds", k, seqs)
+						}
+						if len(seqs) == 2 && seqs[0] == seqs[1] {
+							t.Fatalf("row %s did not experience two distinct passSeqs: %v", k, seqs)
 						}
 					}
-				})
-			})}
-			faultView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-				if failInPass2.Get(cx) {
-					return Canvas(func(*Painter) { panic("boom pass2 notifier switch") }).Size(10)
 				}
-				return Div().ID("fault-ok").Size(10)
-			})}
-			root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-				return Div().ID("root").Column().Child(Embed(listView), Embed(watchView), Embed(faultView))
-			})}
+				if reuseWholePass1 && h.w.reusedViews == reused0 {
+					t.Fatalf("expected pass1 reuseWhole to reuse listView without Sheet guard (reusedViews %d -> %d)", reused0, h.w.reusedViews)
+				}
+				if !h.w.verifyNotify && listRenders != renders0 {
+					t.Fatalf("listView unexpectedly re-rendered (%d -> %d)", renders0, listRenders)
+				}
+				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
+					t.Fatalf("switched k0 = %q, want B0", got)
+				}
+				if got := truthFindNode(h, "root/list-host/fe/k1/lbl").text; got != "B1" {
+					t.Fatalf("switched k1 = %q, want B1", got)
+				}
 
-			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
-			defer h.Close()
-			noErrors(t, h)
-
-			var (
-				slot       *forEachSlot
-				rows0      []*forEachRowEntry
-				byKey0     map[string]*forEachRowEntry
-				seq0       uint64
-				built0     builtComponent
-				rowPos0    []int
-				rowVer0    []uint64
-				rowOut0    []uint64
-				rowParOut0 []uint64
-			)
-			h.do(func() {
-				e := h.w.views[listView]
-				for _, s := range h.w.forEaches {
-					slot = s
-				}
-				rows0 = slices.Clone(slot.committedRows)
-				byKey0 = maps.Clone(slot.committedByKey)
-				seq0 = slot.committedSeq
-				if adp, ok := slot.committedAdapter.(forEachTypedAdapter[customRingItem]); !ok || adp.model != proxy {
-					t.Fatalf("unexpected initial committedAdapter: %+v", slot.committedAdapter)
-				}
-				built0 = slot.committedBuilt
-				for _, r := range rows0 {
-					rowPos0 = append(rowPos0, r.committedPos)
-					rowVer0 = append(rowVer0, r.committedVer)
-					rowOut0 = append(rowOut0, r.committedBuilt.output)
-					rowParOut0 = append(rowParOut0, r.committedBuilt.parentOutput)
-				}
-				if len(e.comps) == 0 {
-					t.Fatal("missing e.comps")
-				}
-				armFail = true
-				watchW.Set(25)
-			})
-			h.Settle()
-			if errs := h.Errors(); len(errs) == 0 || !strings.Contains(errs[0].Error(), "boom pass2 notifier switch") {
-				t.Fatalf("expected boom pass2 notifier switch panic, got %v", errs)
-			}
-			h.mu.Lock()
-			h.errs = nil
-			h.mu.Unlock()
-
-			var rbErr string
-			h.do(func() {
-				adp, ok := slot.committedAdapter.(forEachTypedAdapter[customRingItem])
-				if slot.committedNotifier != &modelA.ModelNotifier || slot.committedSeq != seq0 || !ok || adp.model != proxy {
-					rbErr = fmt.Sprintf("committed notifier/seq/adapter altered: not=%p seq=%d ok=%v", slot.committedNotifier, slot.committedSeq, ok)
-					return
-				}
-				if slot.committedBuilt.output != built0.output || slot.committedBuilt.parentOutput != built0.parentOutput {
-					rbErr = fmt.Sprintf("committedBuilt outputs altered: %+v vs %+v", slot.committedBuilt, built0)
-					return
-				}
-				if !slices.Equal(slot.committedRows, rows0) || len(slot.committedByKey) != len(byKey0) {
-					rbErr = "committedRows or committedByKey altered on rollback"
-					return
-				}
-				for i, r := range slot.committedRows {
-					if byKey0[r.key] != r || r.committedPos != rowPos0[i] || r.committedVer != rowVer0[i] ||
-						r.committedBuilt.output != rowOut0[i] || r.committedBuilt.parentOutput != rowParOut0[i] {
-						rbErr = fmt.Sprintf("row %d committed fields altered", i)
+				var subErr string
+				h.do(func() {
+					if got := h.w.views[listView].output; got != listOut0 {
+						subErr = fmt.Sprintf("listView output changed across notifier switch: %d -> %d", listOut0, got)
 						return
 					}
+					if slot.committedNotifier != &modelB.ModelNotifier {
+						subErr = fmt.Sprintf("committedNotifier = %p, want modelB (%p)", slot.committedNotifier, &modelB.ModelNotifier)
+						return
+					}
+					if valueSubscriberCount(&modelA.structSrc) != 0 || testModelRowSubs(modelA, "k0") != 0 || testModelRowSubs(modelA, "k1") != 0 {
+						subErr = fmt.Sprintf("stale modelA subs retained: struct=%d k0=%d k1=%d",
+							valueSubscriberCount(&modelA.structSrc), testModelRowSubs(modelA, "k0"), testModelRowSubs(modelA, "k1"))
+						return
+					}
+					if valueSubscriberCount(&modelB.structSrc) != 1 || testModelRowSubs(modelB, "k0") != 1 || testModelRowSubs(modelB, "k1") != 1 {
+						subErr = fmt.Sprintf("missing modelB subs: struct=%d k0=%d k1=%d",
+							valueSubscriberCount(&modelB.structSrc), testModelRowSubs(modelB, "k0"), testModelRowSubs(modelB, "k1"))
+						return
+					}
+				})
+				if subErr != "" {
+					t.Fatal(subErr)
 				}
-				if slot.stagedNotifier != nil || slot.stagedRows != nil || slot.stagedByKey != nil || len(slot.stagedAdded) != 0 || slot.stagedSeq != 0 || slot.stagedRebuilt || slot.stagedSpliced {
-					rbErr = fmt.Sprintf("staged fields not cleared on rollback: not=%p rows=%v byKey=%v added=%d seq=%d",
-						slot.stagedNotifier, slot.stagedRows, slot.stagedByKey, len(slot.stagedAdded), slot.stagedSeq)
-					return
-				}
-				if valueSubscriberCount(&modelA.structSrc) != 1 || testModelRowSubs(modelA, "k0") != 1 || testModelRowSubs(modelA, "k1") != 1 {
-					rbErr = "modelA committed subscriptions lost on rollback"
-					return
-				}
-				if valueSubscriberCount(&modelB.structSrc) != 0 || testModelRowSubs(modelB, "k0") != 0 || testModelRowSubs(modelB, "k1") != 0 {
-					rbErr = "modelB candidate subscriptions leaked after rollback"
-					return
-				}
-			})
-			if rbErr != "" {
-				t.Fatal(rbErr)
-			}
 
-			// Recover with proxy still pointing to modelB -> commits B cleanly.
-			h.do(func() {
-				armFail = false
+				// Old modelA notifications must not drive the list; new modelB notifications must update the row.
+				b0Before := rowBuilds["k0"]
+				h.do(func() {
+					modelA.items[0].text = "A0-ignored"
+					modelA.NotifyChanged("k0")
+				})
+				h.Settle()
+				noErrors(t, h)
+				if !h.w.verifyNotify && rowBuilds["k0"] != b0Before {
+					t.Fatalf("stale modelA.NotifyChanged rebuilt row k0 (%d -> %d)", b0Before, rowBuilds["k0"])
+				}
+				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
+					t.Fatalf("stale modelA.NotifyChanged altered text to %q", got)
+				}
+
+				h.do(func() {
+					modelB.items[0].text = "B0-live"
+					modelB.NotifyChanged("k0")
+				})
+				h.Settle()
+				noErrors(t, h)
+				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0-live" {
+					t.Fatalf("modelB.NotifyChanged failed to update row k0: got %q", got)
+				}
+			})
+
+			t.Run("switch_A_to_B_then_A_within_passes/"+suffix, func(t *testing.T) {
+				modelA := newSyncedModel("A")
+				modelB := newSyncedModel("B")
+				proxy := &proxyRingModel{target: modelA}
+				var watchW Value[float32]
+				watchW.Set(10)
+				listRenders := 0
+				var seenPasses []uint64
+				var stepOrder []string
+
+				listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					listRenders++
+					return Div().ID("list-host").Column().Child(
+						ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
+							if !cx.w.verifying() && it.id == "k0" {
+								seenPasses = append(seenPasses, cx.w.passSeq)
+							}
+							return Text(it.text).ID("lbl")
+						}).ID("fe"),
+					)
+				})}
+				watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+						switch sz.Width {
+						case 25:
+							stepOrder = append(stepOrder, "pass1->2:B")
+							proxy.target = modelB
+							watchW.Set(40)
+						case 40:
+							stepOrder = append(stepOrder, "pass2->3:A")
+							proxy.target = modelA
+						}
+					})
+				})}
+				root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					return Div().ID("root").Column().Child(Embed(listView), Embed(watchView))
+				})}
+
+				h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+				defer h.Close()
+				noErrors(t, h)
+				seenPasses = nil
+				renders0 := listRenders
+
+				h.do(func() {
+					if !reuseWholePass1 {
+						modelA.NotifyChanged("k0")
+					}
+					watchW.Set(25)
+				})
+				h.Settle()
+				noErrors(t, h)
+
+				if len(stepOrder) != 2 || stepOrder[0] != "pass1->2:B" || stepOrder[1] != "pass2->3:A" {
+					t.Fatalf("unexpected pass transition sequence: %v", stepOrder)
+				}
+				if !h.w.verifyNotify && listRenders != renders0 {
+					t.Fatalf("listView unexpectedly re-rendered (%d -> %d)", renders0, listRenders)
+				}
+				wantPasses := 3
+				if reuseWholePass1 {
+					wantPasses = 2 // pass1 reused whole listView; pass2(B) and pass3(A) rebuilt rows
+				}
+				if !h.w.verifyNotify {
+					if len(seenPasses) != wantPasses {
+						t.Fatalf("expected %d distinct row passes on A->B->A transition, got %v", wantPasses, seenPasses)
+					}
+					for i := 1; i < len(seenPasses); i++ {
+						if seenPasses[i] == seenPasses[i-1] {
+							t.Fatalf("expected strictly distinct passSeqs, got %v", seenPasses)
+						}
+					}
+				} else if uniquePasses := slices.Compact(slices.Clone(seenPasses)); len(uniquePasses) != wantPasses {
+					t.Fatalf("expected %d distinct row passes under verifyNotify on A->B->A transition, got %v (raw %v)", wantPasses, uniquePasses, seenPasses)
+				}
+				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "A0" {
+					t.Fatalf("A->B->A final text = %q, want A0", got)
+				}
+				h.do(func() {
+					var slot *forEachSlot
+					for _, s := range h.w.forEaches {
+						slot = s
+					}
+					if slot.committedNotifier != &modelA.ModelNotifier {
+						t.Fatalf("committedNotifier = %p, want modelA (%p)", slot.committedNotifier, &modelA.ModelNotifier)
+					}
+					if valueSubscriberCount(&modelB.structSrc) != 0 || testModelRowSubs(modelB, "k0") != 0 {
+						t.Fatalf("modelB retained stale subs after A->B->A: struct=%d k0=%d",
+							valueSubscriberCount(&modelB.structSrc), testModelRowSubs(modelB, "k0"))
+					}
+					if valueSubscriberCount(&modelA.structSrc) != 1 || testModelRowSubs(modelA, "k0") != 1 {
+						t.Fatalf("modelA missing subs after A->B->A: struct=%d k0=%d",
+							valueSubscriberCount(&modelA.structSrc), testModelRowSubs(modelA, "k0"))
+					}
+				})
+			})
+
+			t.Run("switch_A_to_B_pass2_panic_rolls_back_and_recovers/"+suffix, func(t *testing.T) {
+				modelA := newSyncedModel("A")
+				modelB := newSyncedModel("B")
+				proxy := &proxyRingModel{target: modelA}
+				var watchW Value[float32]
+				var failInPass2 Value[bool]
+				watchW.Set(10)
 				failInPass2.Set(false)
-			})
-			h.Settle()
-			noErrors(t, h)
-			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
-				t.Fatalf("recovered text = %q, want B0", got)
-			}
-			h.do(func() {
-				if slot.committedNotifier != &modelB.ModelNotifier {
-					t.Fatalf("recovered committedNotifier = %p, want modelB", slot.committedNotifier)
+				armFail := false
+				pass2SawB := false
+
+				listView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					return Div().ID("list-host").Column().Child(
+						ForEach[customRingItem](proxy, func(cx *Cx, it customRingItem) Element {
+							if armFail && !cx.w.verifying() && it.id == "k0" && it.text == "B0" {
+								pass2SawB = true
+							}
+							return Text(it.text).ID("lbl")
+						}).ID("fe"),
+					)
+				})}
+				watchView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					return Div().ID("watch").Width(watchW.Get(cx)).Height(10).OnSizeChange(func(cx *Cx, sz Size) {
+						if sz.Width == 25 {
+							proxy.target = modelB
+							if armFail {
+								failInPass2.Set(true)
+							}
+						}
+					})
+				})}
+				faultView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					if failInPass2.Get(cx) {
+						return Canvas(func(*Painter) { panic("boom pass2 notifier switch") }).Size(10)
+					}
+					return Div().ID("fault-ok").Size(10)
+				})}
+				root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					return Div().ID("root").Column().Child(Embed(listView), Embed(watchView), Embed(faultView))
+				})}
+
+				h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+				defer h.Close()
+				noErrors(t, h)
+
+				var (
+					slot       *forEachSlot
+					rows0      []*forEachRowEntry
+					byKey0     map[string]*forEachRowEntry
+					seq0       uint64
+					built0     builtComponent
+					rowPos0    []int
+					rowVer0    []uint64
+					rowOut0    []uint64
+					rowParOut0 []uint64
+				)
+				h.do(func() {
+					e := h.w.views[listView]
+					for _, s := range h.w.forEaches {
+						slot = s
+					}
+					rows0 = slices.Clone(slot.committedRows)
+					byKey0 = maps.Clone(slot.committedByKey)
+					seq0 = slot.committedSeq
+					if adp, ok := slot.committedAdapter.(forEachTypedAdapter[customRingItem]); !ok || adp.model != proxy {
+						t.Fatalf("unexpected initial committedAdapter: %+v", slot.committedAdapter)
+					}
+					built0 = slot.committedBuilt
+					for _, r := range rows0 {
+						rowPos0 = append(rowPos0, r.committedPos)
+						rowVer0 = append(rowVer0, r.committedVer)
+						rowOut0 = append(rowOut0, r.committedBuilt.output)
+						rowParOut0 = append(rowParOut0, r.committedBuilt.parentOutput)
+					}
+					if len(e.comps) == 0 {
+						t.Fatal("missing e.comps")
+					}
+					armFail = true
+					if !reuseWholePass1 {
+						modelA.NotifyChanged("k0")
+					}
+					watchW.Set(25)
+				})
+				h.Settle()
+				if errs := h.Errors(); len(errs) == 0 || !strings.Contains(errs[0].Error(), "boom pass2 notifier switch") {
+					t.Fatalf("expected boom pass2 notifier switch panic, got %v", errs)
 				}
-				if testModelRowSubs(modelA, "k0") != 0 || testModelRowSubs(modelB, "k0") != 1 {
-					t.Fatalf("unexpected post-recovery subs: A=%d B=%d", testModelRowSubs(modelA, "k0"), testModelRowSubs(modelB, "k0"))
+				if !pass2SawB {
+					t.Fatal("expected pass2 to rebuild ForEach from modelB before faultView panic")
 				}
+				h.mu.Lock()
+				h.errs = nil
+				h.mu.Unlock()
+
+				var rbErr string
+				h.do(func() {
+					adp, ok := slot.committedAdapter.(forEachTypedAdapter[customRingItem])
+					if slot.committedNotifier != &modelA.ModelNotifier || slot.committedSeq != seq0 || !ok || adp.model != proxy {
+						rbErr = fmt.Sprintf("committed notifier/seq/adapter altered: not=%p seq=%d ok=%v", slot.committedNotifier, slot.committedSeq, ok)
+						return
+					}
+					if slot.committedBuilt.output != built0.output || slot.committedBuilt.parentOutput != built0.parentOutput {
+						rbErr = fmt.Sprintf("committedBuilt outputs altered: %+v vs %+v", slot.committedBuilt, built0)
+						return
+					}
+					if !slices.Equal(slot.committedRows, rows0) || len(slot.committedByKey) != len(byKey0) {
+						rbErr = "committedRows or committedByKey altered on rollback"
+						return
+					}
+					for i, r := range slot.committedRows {
+						if byKey0[r.key] != r || r.committedPos != rowPos0[i] || r.committedVer != rowVer0[i] ||
+							r.committedBuilt.output != rowOut0[i] || r.committedBuilt.parentOutput != rowParOut0[i] {
+							rbErr = fmt.Sprintf("row %d committed fields altered", i)
+							return
+						}
+					}
+					if slot.stagedNotifier != nil || slot.stagedRows != nil || slot.stagedByKey != nil || len(slot.stagedAdded) != 0 || slot.stagedSeq != 0 || slot.stagedRebuilt || slot.stagedSpliced {
+						rbErr = fmt.Sprintf("staged fields not cleared on rollback: not=%p rows=%v byKey=%v added=%d seq=%d",
+							slot.stagedNotifier, slot.stagedRows, slot.stagedByKey, len(slot.stagedAdded), slot.stagedSeq)
+						return
+					}
+					if valueSubscriberCount(&modelA.structSrc) != 1 || testModelRowSubs(modelA, "k0") != 1 || testModelRowSubs(modelA, "k1") != 1 {
+						rbErr = "modelA committed subscriptions lost on rollback"
+						return
+					}
+					if valueSubscriberCount(&modelB.structSrc) != 0 || testModelRowSubs(modelB, "k0") != 0 || testModelRowSubs(modelB, "k1") != 0 {
+						rbErr = "modelB candidate subscriptions leaked after rollback"
+						return
+					}
+				})
+				if rbErr != "" {
+					t.Fatal(rbErr)
+				}
+
+				// Recover with proxy still pointing to modelB -> commits B cleanly.
+				h.do(func() {
+					armFail = false
+					failInPass2.Set(false)
+				})
+				h.Settle()
+				noErrors(t, h)
+				if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
+					t.Fatalf("recovered text = %q, want B0", got)
+				}
+				h.do(func() {
+					if slot.committedNotifier != &modelB.ModelNotifier {
+						t.Fatalf("recovered committedNotifier = %p, want modelB", slot.committedNotifier)
+					}
+					if testModelRowSubs(modelA, "k0") != 0 || testModelRowSubs(modelB, "k0") != 1 {
+						t.Fatalf("unexpected post-recovery subs: A=%d B=%d", testModelRowSubs(modelA, "k0"), testModelRowSubs(modelB, "k0"))
+					}
+				})
 			})
-		})
+		}
 	})
 }
 
@@ -2386,4 +2525,91 @@ func TestForEachPathStepRollbackPreservesWithThemeLocalGen(t *testing.T) {
 	if got := truthFindNode(h, "root/theme-wrap/fe/r0/lbl").text; got != "r0:2:2" {
 		t.Fatalf("post-rollback WithTheme closure update lost: got %q, want r0:2:2", got)
 	}
+}
+
+func TestForEachRowUpdateNilToVisibleFollowedBySiblingUpdateNoBoundsPanic(t *testing.T) {
+	eachVerifyMode(t, func(t *testing.T, verify bool) {
+		type optRow struct {
+			key  string
+			text string
+			hide bool
+		}
+		m := NewModel(func(it optRow) string { return it.key },
+			optRow{key: "a", text: "A-0", hide: false},
+			optRow{key: "b", text: "B-0", hide: false},
+		)
+		rootRenders := 0
+		root := newView(func(cx *Cx) Element {
+			rootRenders++
+			return Div().ID("root").Column().Child(
+				ForEach(m, func(cx *Cx, it optRow) Element {
+					if it.hide {
+						return nil
+					}
+					return Text(it.text).ID("lbl")
+				}).ID("fe"),
+			)
+		})
+
+		h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 200, verifyIncremental: verify})
+		defer h.Close()
+		noErrors(t, h)
+		renders0 := rootRenders
+
+		childTexts := func() []string {
+			var texts []string
+			h.do(func() {
+				div := h.w.presented.byID.get("root")
+				for _, ch := range div.children {
+					texts = append(texts, ch.text)
+				}
+			})
+			return texts
+		}
+		if got := childTexts(); !slices.Equal(got, []string{"A-0", "B-0"}) {
+			t.Fatalf("initial children = %v, want [A-0 B-0]", got)
+		}
+
+		// Same-key hide of row "a" leaves cp.children = [B-0].
+		h.do(func() {
+			m.Set(0, optRow{key: "a", text: "A-hidden", hide: true})
+		})
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && rootRenders != renders0 {
+			t.Fatalf("hide a triggered root render (%d -> %d)", renders0, rootRenders)
+		}
+		if got := childTexts(); !slices.Equal(got, []string{"B-0"}) {
+			t.Fatalf("after hiding a, children = %v, want [B-0]", got)
+		}
+
+		// Restore row "a" to visible BEFORE updating row "b" in the same callback (2 dirty rows <= 4):
+		// forEachRowUpdates must not count staged A against cp.children len(1) when indexing B.
+		h.do(func() {
+			m.Set(0, optRow{key: "a", text: "A-back", hide: false})
+			m.Set(1, optRow{key: "b", text: "B-2", hide: false})
+		})
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && rootRenders != renders0 {
+			t.Fatalf("restore a + update b triggered root render (%d -> %d)", renders0, rootRenders)
+		}
+		if got := childTexts(); !slices.Equal(got, []string{"A-back", "B-2"}) {
+			t.Fatalf("after restore a + update b, children = %v, want [A-back B-2]", got)
+		}
+
+		// Cover visible->nil followed by sibling update in the same callback as well.
+		h.do(func() {
+			m.Set(0, optRow{key: "a", text: "A-hide2", hide: true})
+			m.Set(1, optRow{key: "b", text: "B-3", hide: false})
+		})
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && rootRenders != renders0 {
+			t.Fatalf("hide a + update b triggered root render (%d -> %d)", renders0, rootRenders)
+		}
+		if got := childTexts(); !slices.Equal(got, []string{"B-3"}) {
+			t.Fatalf("after hide a + update b, children = %v, want [B-3]", got)
+		}
+	})
 }

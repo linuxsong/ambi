@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -703,5 +704,160 @@ func TestInvalidateCanvasRepaintPreservesReturnedPaintIDs(t *testing.T) {
 	}
 	if !hasBCol {
 		t.Fatal("node B did not paint repaired PaintStyle color RGB(0x778899)")
+	}
+}
+
+func TestWithThemeForEachAfterFullBuildFailureAllowsRepaintVerify(t *testing.T) {
+	m := NewModel(func(it string) string { return it }, "r0")
+	var paintColor Value[Color]
+	paintColor.Set(RGB(0x112233))
+	var failCanvas atomic.Bool
+	rootRenders := 0
+	r0Builds := 0
+
+	canvasView := newView(func(*Cx) Element {
+		return Canvas(func(p *Painter) {
+			if failCanvas.Load() {
+				panic("boom once canvas full build")
+			}
+			p.FillRect(0, 0, 20, 20, paintColor.Get(p))
+		}).ID("cv").Size(20)
+	})
+	root := newView(func(cx *Cx) Element {
+		rootRenders++
+		_ = cx.Theme()
+		return Div().ID("root").Column().Child(
+			WithTheme(DarkTheme(), func(cx *Cx) Element {
+				return Div().ID("theme-wrap").Child(
+					ForEach(m, func(cx *Cx, k string) Element {
+						if k == "r0" && !cx.w.verifying() {
+							r0Builds++
+						}
+						return Text(fmt.Sprintf("%s-ok", k)).ID("lbl")
+					}).ID("fe"),
+				)
+			}),
+			Embed(canvasView),
+		)
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 220, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+	renders0 := rootRenders
+
+	// Insert r1 incrementally so r0 stays reused and its Component:.../r0 callback
+	// is excluded from the committed verifyBuild tape.
+	r0BeforeInsert := r0Builds
+	h.do(func() {
+		m.Insert(1, "r1")
+	})
+	h.Settle()
+	noErrors(t, h)
+	if !h.w.verifyNotify && r0Builds != r0BeforeInsert {
+		t.Fatalf("r0 rebuilt during incremental insert (%d -> %d)", r0BeforeInsert, r0Builds)
+	}
+	var verifyTapeMissingR0 bool
+	var slot *forEachSlot
+	h.do(func() {
+		for _, s := range h.w.forEaches {
+			slot = s
+		}
+		if h.w.presented == nil || h.w.presented.verifyBuild == nil {
+			t.Fatal("missing presented verifyBuild tape")
+		}
+		_, verifyTapeMissingR0 = h.w.presented.verifyBuild.calls["Component:root/theme-wrap/fe/r0"]
+	})
+	if verifyTapeMissingR0 {
+		t.Fatal("expected reused r0 callback to be excluded from verifyBuild tape")
+	}
+
+	// Trigger a one-shot Canvas panic in full-build path (clearing e.build & outerR.build).
+	failCanvas.Store(true)
+	h.do(func() {
+		h.w.invalidate(canvasView)
+	})
+	h.Settle()
+	if errs := h.Errors(); len(errs) != 1 || !strings.Contains(errs[0].Error(), "boom once canvas full build") {
+		t.Fatalf("expected one-shot full build Canvas panic, got %v", errs)
+	}
+	failCanvas.Store(false)
+	h.mu.Lock()
+	h.errs = nil
+	h.mu.Unlock()
+
+	var preRepaintErr string
+	h.do(func() {
+		e := h.w.views[root]
+		if e == nil || e.build != nil {
+			preRepaintErr = fmt.Sprintf("expected root e.build cleared on failed full build, got %v", e)
+			return
+		}
+		if slot == nil {
+			preRepaintErr = "missing forEachSlot"
+			return
+		}
+		if r := e.comps[slot]; r.build != nil {
+			preRepaintErr = fmt.Sprintf("expected slot outerR.build cleared on failed full build, got %v", r.build)
+			return
+		}
+		if h.w.needsFrame {
+			preRepaintErr = "expected idle needsFrame=false after clearing one-shot failure"
+			return
+		}
+	})
+	if preRepaintErr != "" {
+		t.Fatal(preRepaintErr)
+	}
+
+	// Disarm failure and update ONLY the paint-phase Canvas Value -> must take repaintFrame
+	// and pass incremental verification without falsely inferring local callback re-execution.
+	beforePassSeq := uint64(0)
+	h.do(func() {
+		beforePassSeq = h.w.passSeq
+		paintColor.Set(RGB(0x22cc44))
+	})
+	h.Settle()
+	noErrors(t, h)
+
+	if !h.w.verifyNotify && rootRenders != renders0 {
+		t.Fatalf("root View unexpectedly re-rendered (%d -> %d)", renders0, rootRenders)
+	}
+	var repaintErr string
+	h.do(func() {
+		if h.w.presented == nil || !h.w.presented.repainted {
+			repaintErr = fmt.Sprintf("expected repaintFrame after paint-only Value update, got repainted=%v",
+				h.w.presented != nil && h.w.presented.repainted)
+			return
+		}
+		if h.w.passSeq != beforePassSeq {
+			repaintErr = fmt.Sprintf("unexpected full build pass during paint-only update: passSeq %d -> %d",
+				beforePassSeq, h.w.passSeq)
+			return
+		}
+		want := toSceneColor(RGB(0x22cc44), 1)
+		foundColor := false
+		for _, q := range h.w.presented.scene.Quads {
+			if q.Fill == want {
+				foundColor = true
+				break
+			}
+		}
+		if !foundColor {
+			repaintErr = "repainted scene missing updated Canvas quad fill RGB(0x22cc44)"
+		}
+	})
+	if repaintErr != "" {
+		t.Fatal(repaintErr)
+	}
+
+	// Follow-up incremental ForEach update after full-build failure + repaint still succeeds.
+	h.do(func() {
+		m.Insert(2, "r2")
+	})
+	h.Settle()
+	noErrors(t, h)
+	if got := truthFindNode(h, "root/theme-wrap/fe/r2/lbl").text; got != "r2-ok" {
+		t.Fatalf("post-repaint incremental insert text = %q, want r2-ok", got)
 	}
 }

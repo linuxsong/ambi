@@ -15,6 +15,7 @@ import (
 // second time. Calls are keyed so map iteration order is immaterial.
 type verifyPass struct {
 	replaying   bool
+	repaint     bool
 	calls       map[string][]verifyCall
 	next        map[string]int
 	memo        map[string]any
@@ -142,7 +143,7 @@ func (p *verifyPass) replay() *verifyPass {
 		}
 	}
 	return &verifyPass{
-		replaying: true, calls: p.calls, next: make(map[string]int), memo: p.memo,
+		replaying: true, repaint: p.repaint, calls: p.calls, next: make(map[string]int), memo: p.memo,
 		forEachFull: p.forEachFull, imageSizes: imageSizes,
 	}
 }

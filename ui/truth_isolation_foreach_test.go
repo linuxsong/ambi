@@ -2708,16 +2708,26 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			outerM := newSyncedModel("Out", "drop", "keep")
 			innerModel := newSyncedModel("InDrop", "d0")
 			innerProxy := &guardedProxyModel{target: innerModel}
+			var sibVal Value[int]
+			sibVal.Set(0)
+			keepBuilds := 0
 
+			sibView := newView(func(cx *Cx) Element {
+				return Text(fmt.Sprint(sibVal.Get(cx))).ID("sib")
+			})
 			root := newView(func(*Cx) Element {
 				return Div().ID("root").Column().Child(
-					ForEach[customRingItem](outerM, func(_ *Cx, it customRingItem) Element {
+					Embed(sibView),
+					ForEach[customRingItem](outerM, func(cx *Cx, it customRingItem) Element {
 						if it.id == "drop" {
 							return Div().ID("drop-box").Child(
 								ForEach[customRingItem](innerProxy, func(_ *Cx, sub customRingItem) Element {
 									return Text(sub.text).ID("sub-lbl")
 								}).ID("inner-fe"),
 							)
+						}
+						if it.id == "keep" && !cx.w.verifying() && !cx.w.rechecking {
+							keepBuilds++
 						}
 						return Text(it.text).ID("lbl")
 					}).ID("outer-fe"),
@@ -2727,6 +2737,27 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			defer h.Close()
 			noErrors(t, h)
 
+			var dropCache, feCache *viewBuildCache
+			var grabErr string
+			h.do(func() {
+				for _, s := range h.w.forEaches {
+					if s.slotKey.scope == "root/outer-fe" {
+						if dropEntry := s.committedByKey["drop"]; dropEntry != nil {
+							dropCache = dropEntry.committedCache
+						}
+						feCache = s.committedBuilt.build
+						break
+					}
+				}
+				if dropCache == nil || feCache == nil {
+					grabErr = "missing initial dropCache/feCache"
+				}
+			})
+			if grabErr != "" {
+				t.Fatal(grabErr)
+			}
+
+			keepBeforeRemove := keepBuilds
 			h.do(func() {
 				innerProxy.detached = true
 				innerProxy.notifierCalls = 0
@@ -2741,6 +2772,46 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 			if got := truthFindNode(h, "root/outer-fe/keep/lbl").text; got != "Out:keep" {
 				t.Fatalf("N10 surviving row = %q, want Out:keep", got)
+			}
+			var innerErr string
+			h.do(func() {
+				if !dropCache.stale {
+					innerErr = "expected removed dropCache marked stale on splice commit"
+					return
+				}
+				if slices.Contains(feCache.inner, dropCache) || len(feCache.inner) != 0 {
+					innerErr = fmt.Sprintf("expected clean winning feCache.inner without retired dropCache, got %v", feCache.inner)
+					return
+				}
+				if rc := h.w.views[root].build; rc == nil || len(rc.inner) != 0 {
+					innerErr = "expected root build cache inner retracted clean after remove"
+				}
+			})
+			if innerErr != "" {
+				t.Fatal(innerErr)
+			}
+			if !h.w.verifyNotify && keepBuilds != keepBeforeRemove {
+				t.Fatalf("N10 kept row rebuilt unexpectedly on remove: %d -> %d", keepBeforeRemove, keepBuilds)
+			}
+
+			// Subsequent unrelated & structural updates must not re-consume dropCache or duplicate keep builds.
+			h.do(func() { sibVal.Set(1) })
+			h.Settle()
+			noErrors(t, h)
+			if got := truthFindNode(h, "root/sib").text; got != "1" {
+				t.Fatalf("N10 sib update = %q, want 1", got)
+			}
+			h.do(func() {
+				outerM.items = append(outerM.items, customRingItem{id: "n2", text: "Out:n2"})
+				outerM.NotifyInserted(len(outerM.items)-1, 1)
+			})
+			h.Settle()
+			noErrors(t, h)
+			if !h.w.verifyNotify && keepBuilds != keepBeforeRemove {
+				t.Fatalf("N10 kept row had unexpected/duplicate builds after subsequent updates: %d -> %d", keepBeforeRemove, keepBuilds)
+			}
+			if got := truthFindNode(h, "root/outer-fe/n2/lbl").text; got != "Out:n2" {
+				t.Fatalf("N10 inserted n2 = %q, want Out:n2", got)
 			}
 		})
 
@@ -2860,6 +2931,368 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 			if got := truthFindNode(h, "root/outer-fe/added/lbl").text; got != "new:added" {
 				t.Fatalf("N13 added row = %q, want new:added", got)
+			}
+		})
+
+		t.Run("N13b_OuterSpliceInnerSwitchThenSameRowValueUpdate", func(t *testing.T) {
+			outerM := NewModel(func(it string) string { return it }, "r0", "drop")
+			innerKeepA := newSyncedModel("KeepA", "k0")
+			innerKeepB := newSyncedModel("KeepB", "k0", "k1")
+			innerKeepProxy := &proxyRingModel{target: innerKeepA}
+			innerDropM := newSyncedModel("Drop", "d0")
+			innerDropProxy := &guardedProxyModel{target: innerDropM}
+			var rowVal, innerBVal Value[string]
+			rowVal.Set("rv0")
+			innerBVal.Set("iv0")
+			var sibVal Value[int]
+			sibVal.Set(0)
+			r0OuterBuilds := 0
+
+			sibView := newView(func(cx *Cx) Element {
+				return Text(fmt.Sprint(sibVal.Get(cx))).ID("sib")
+			})
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					Embed(sibView),
+					ForEach(outerM, func(cx *Cx, k string) Element {
+						switch k {
+						case "r0":
+							if !cx.w.verifying() && !cx.w.rechecking {
+								r0OuterBuilds++
+							}
+							return Div().ID("keep-box").Column().Child(
+								Text(rowVal.Get(cx)).ID("row-lbl"),
+								ForEach[customRingItem](innerKeepProxy, func(icx *Cx, it customRingItem) Element {
+									return Text(it.text + ":" + innerBVal.Get(icx)).ID("sub-lbl")
+								}).ID("inner-fe"),
+							)
+						case "drop":
+							return Div().ID("drop-box").Child(
+								ForEach[customRingItem](innerDropProxy, func(_ *Cx, it customRingItem) Element {
+									return Text(it.text).ID("sub-lbl")
+								}).ID("inner-fe"),
+							)
+						default:
+							return Text("new:" + k).ID("lbl")
+						}
+					}).ID("outer-fe"),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 260, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			var oldR0Cache, dropCache, feCache *viewBuildCache
+			h.do(func() {
+				for _, s := range h.w.forEaches {
+					if s.slotKey.scope == "root/outer-fe" {
+						if r0 := s.committedByKey["r0"]; r0 != nil {
+							oldR0Cache = r0.committedCache
+						}
+						if dr := s.committedByKey["drop"]; dr != nil {
+							dropCache = dr.committedCache
+						}
+						feCache = s.committedBuilt.build
+						break
+					}
+				}
+			})
+			if oldR0Cache == nil || dropCache == nil || feCache == nil {
+				t.Fatal("missing initial row/ForEach caches")
+			}
+
+			// 1) Outer splice removes "drop", inserts "added", and detects kept row r0 inner source switch.
+			r0BeforeSplice := r0OuterBuilds
+			h.do(func() {
+				innerKeepProxy.target = innerKeepB
+				innerDropProxy.detached = true
+				innerDropProxy.notifierCalls = 0
+				innerDropProxy.lenCalls = 0
+				outerM.Remove(1, 1)
+				outerM.Insert(1, "added")
+			})
+			h.Settle()
+			noErrors(t, h)
+
+			if calls := innerDropProxy.notifierCalls + innerDropProxy.lenCalls; calls != 0 {
+				t.Fatalf("removed row inner proxy accessed on splice: calls=%d", calls)
+			}
+			if !h.w.verifyNotify && r0OuterBuilds != r0BeforeSplice {
+				t.Fatalf("kept outer row r0 Build re-ran unexpectedly on splice (%d -> %d)", r0BeforeSplice, r0OuterBuilds)
+			}
+			if got := truthFindNode(h, "root/outer-fe/r0/keep-box/inner-fe/k1/sub-lbl").text; got != "KeepB:k1:iv0" {
+				t.Fatalf("N13b kept row inner switch text = %q, want KeepB:k1:iv0", got)
+			}
+			var postSpliceErr string
+			h.do(func() {
+				if !oldR0Cache.stale || !dropCache.stale {
+					postSpliceErr = fmt.Sprintf("expected superseded/removed row caches stale (oldR0=%v drop=%v)", oldR0Cache.stale, dropCache.stale)
+					return
+				}
+				if feCache.stale || len(feCache.inner) != 0 {
+					postSpliceErr = fmt.Sprintf("expected clean outer feCache after splice, got stale=%v inner=%v", feCache.stale, feCache.inner)
+					return
+				}
+				if rc := h.w.views[root].build; rc == nil || len(rc.inner) != 0 {
+					postSpliceErr = "expected root build cache inner retracted after splice"
+				}
+			})
+			if postSpliceErr != "" {
+				t.Fatal(postSpliceErr)
+			}
+
+			// 2) Immediately update business Value read by kept row r0: zero duplicate ID errors, single rebuild, intact inner B.
+			r0BeforeVal := r0OuterBuilds
+			h.do(func() { rowVal.Set("rv1") })
+			h.Settle()
+			noErrors(t, h)
+			if !h.w.verifyNotify && r0OuterBuilds != r0BeforeVal+1 {
+				t.Fatalf("kept row r0 Value.Set rebuild count = %d, want %d (single rebuild)", r0OuterBuilds, r0BeforeVal+1)
+			}
+			if got := truthFindNode(h, "root/outer-fe/r0/keep-box/row-lbl").text; got != "rv1" {
+				t.Fatalf("N13b updated row-lbl = %q, want rv1", got)
+			}
+			if got := truthFindNode(h, "root/outer-fe/r0/keep-box/inner-fe/k1/sub-lbl").text; got != "KeepB:k1:iv0" {
+				t.Fatalf("N13b inner B lost content after row Value.Set: %q", got)
+			}
+
+			// Inner source B Value subscription remains active and isolated from outer row closure.
+			r0BeforeInnerVal := r0OuterBuilds
+			h.do(func() { innerBVal.Set("iv1") })
+			h.Settle()
+			noErrors(t, h)
+			if !h.w.verifyNotify && r0OuterBuilds != r0BeforeInnerVal {
+				t.Fatalf("inner Value.Set rebuilt outer row r0 (%d -> %d)", r0BeforeInnerVal, r0OuterBuilds)
+			}
+			if got := truthFindNode(h, "root/outer-fe/r0/keep-box/inner-fe/k1/sub-lbl").text; got != "KeepB:k1:iv1" {
+				t.Fatalf("N13b inner Value.Set text = %q, want KeepB:k1:iv1", got)
+			}
+
+			// 3) Unrelated sibling update must never re-consume old caches or rebuild kept row r0.
+			r0BeforeSib := r0OuterBuilds
+			h.do(func() { sibVal.Set(42) })
+			h.Settle()
+			noErrors(t, h)
+			if !h.w.verifyNotify && r0OuterBuilds != r0BeforeSib {
+				t.Fatalf("unrelated sibling update rebuilt kept row r0 (%d -> %d)", r0BeforeSib, r0OuterBuilds)
+			}
+			if got := truthFindNode(h, "root/sib").text; got != "42" {
+				t.Fatalf("N13b sib update = %q, want 42", got)
+			}
+			if len(feCache.inner) != 0 {
+				t.Fatalf("expected feCache.inner to stay empty after unrelated update, got %v", feCache.inner)
+			}
+		})
+
+		t.Run("N13c_AncestorRetractionPreservesSiblingInvalidation", func(t *testing.T) {
+			// Direct exit-invariant & ancestor-retraction verification:
+			// duplicate refs in outer/more, sibling preservation, and stale ancestor stop.
+			winDirty := &viewBuildCache{stale: true}
+			winClean := &viewBuildCache{}
+			retired := &viewBuildCache{stale: true}
+			sibDirty := &viewBuildCache{stale: true}
+			grandParent := &viewBuildCache{stale: true}
+			moreOuter := &viewBuildCache{outer: grandParent}
+			parent := &viewBuildCache{outer: &viewBuildCache{}}
+			fe := &viewBuildCache{
+				views: []*viewBuildCache{winDirty, winClean},
+				outer: parent,
+				more:  []*viewBuildCache{moreOuter},
+			}
+			// Simulate duplicate notifications from addInner plus mixed stale/retired/clean items.
+			fe.inner = []*viewBuildCache{retired, winDirty, winClean, winDirty}
+			parent.inner = []*viewBuildCache{sibDirty, fe, fe}
+			moreOuter.inner = []*viewBuildCache{fe, fe}
+			grandParent.inner = []*viewBuildCache{moreOuter}
+			parent.outer.inner = []*viewBuildCache{parent}
+
+			fe.reconcileInner()
+			if len(fe.inner) != 1 || fe.inner[0] != winDirty {
+				t.Fatalf("reconcileInner with live dirty winning row = %v, want [%v]", fe.inner, winDirty)
+			}
+			if !slices.Contains(parent.inner, fe) || !slices.Contains(moreOuter.inner, fe) {
+				t.Fatal("dirty ForEach retracted prematurely from parent/more")
+			}
+
+			winDirty.stale = false
+			fe.reconcileInner()
+			if len(fe.inner) != 0 {
+				t.Fatalf("expected fe.inner empty after winning row cleaned, got %v", fe.inner)
+			}
+			if len(parent.inner) != 1 || parent.inner[0] != sibDirty {
+				t.Fatalf("expected parent.inner to drop all fe refs and keep [sibDirty], got %v", parent.inner)
+			}
+			if len(parent.outer.inner) != 1 || parent.outer.inner[0] != parent {
+				t.Fatalf("expected parent.outer to preserve [parent] when sibling dirty kept parent non-empty, got %v", parent.outer.inner)
+			}
+			if len(moreOuter.inner) != 0 {
+				t.Fatalf("expected moreOuter.inner empty after duplicate fe removal, got %v", moreOuter.inner)
+			}
+			if !grandParent.stale || len(grandParent.inner) != 0 {
+				t.Fatalf("expected stale ancestor grandParent to stay stale and drop empty child ref, got stale=%v inner=%v",
+					grandParent.stale, grandParent.inner)
+			}
+
+			// End-to-end headless scenario: sibling Value update + ForEach splice/inner switch in shared view.
+			outerM := NewModel(func(it string) string { return it }, "r0", "drop")
+			innerKeepA := newSyncedModel("KA", "k0")
+			innerKeepB := newSyncedModel("KB", "k0", "k1")
+			innerKeepProxy := &proxyRingModel{target: innerKeepA}
+			var sibVal Value[int]
+			sibVal.Set(0)
+
+			sibView := newView(func(cx *Cx) Element {
+				return Text(fmt.Sprint(sibVal.Get(cx))).ID("sib-b")
+			})
+			sharedView := newView(func(*Cx) Element {
+				return Div().ID("shared").Child(
+					ForEach(outerM, func(_ *Cx, k string) Element {
+						if k == "r0" {
+							return Div().ID("keep-box").Child(
+								ForEach[customRingItem](innerKeepProxy, func(_ *Cx, it customRingItem) Element {
+									return Text(it.text).ID("sub-lbl")
+								}).ID("inner-fe"),
+							)
+						}
+						return Text(k).ID("lbl")
+					}).ID("outer-fe"),
+				)
+			})
+			wrapA := newView(func(*Cx) Element {
+				return Div().ID("wrap-a").Child(Embed(sharedView))
+			})
+			wrapB := newView(func(*Cx) Element {
+				return Div().ID("wrap-b").Column().Child(Embed(sibView), Embed(sharedView))
+			})
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(Embed(wrapA), Embed(wrapB))
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 260, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			h.do(func() {
+				sibVal.Set(77)
+				innerKeepProxy.target = innerKeepB
+				outerM.Remove(1, 1)
+				outerM.Insert(1, "added")
+			})
+			h.Settle()
+			noErrors(t, h)
+			if got := truthFindNode(h, "root/wrap-b/sib-b").text; got != "77" {
+				t.Fatalf("N13c sibling view text = %q, want 77 (sibling invalidation lost)", got)
+			}
+			if got := truthFindNode(h, "root/wrap-a/shared/outer-fe/r0/keep-box/inner-fe/k1/sub-lbl").text; got != "KB:k1" {
+				t.Fatalf("N13c shared outer splice/inner switch text = %q, want KB:k1", got)
+			}
+		})
+
+		t.Run("N13d_RowUpdateIdentityGuardSkipsRetiredAndCollidesOnMismatch", func(t *testing.T) {
+			m := NewModel(func(it string) string { return it }, "r0", "r1")
+			var r0Val, r1Val Value[string]
+			r0Val.Set("v0")
+			r1Val.Set("keep1")
+			r0Builds := 0
+
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					ForEach(m, func(cx *Cx, k string) Element {
+						if k == "r0" {
+							if !cx.w.verifying() && !cx.w.rechecking {
+								r0Builds++
+							}
+							return Text(r0Val.Get(cx)).ID("lbl")
+						}
+						return Text(r1Val.Get(cx)).ID("lbl")
+					}).ID("fe"),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+
+			var dropCache, oldR0Cache *viewBuildCache
+			var feSlot *forEachSlot
+			h.do(func() {
+				for _, s := range h.w.forEaches {
+					if s.slotKey.scope == "root/fe" {
+						feSlot = s
+						dropCache = s.committedByKey["r1"].committedCache
+						oldR0Cache = s.committedByKey["r0"].committedCache
+						break
+					}
+				}
+			})
+			if feSlot == nil || dropCache == nil || oldR0Cache == nil {
+				t.Fatal("missing initial ForEach caches")
+			}
+
+			// Retire r1 via splice removal and supersede oldR0Cache via a normal update.
+			h.do(func() { m.Remove(1, 1) })
+			h.Settle()
+			noErrors(t, h)
+			h.do(func() { r0Val.Set("v1") })
+			h.Settle()
+			noErrors(t, h)
+
+			// Inject both retired (removed + superseded) caches into d.inner alongside a real update to r0.
+			r0BeforeSkip := r0Builds
+			h.do(func() {
+				feCache := feSlot.committedBuilt.build
+				r0Val.Set("v2")
+				feCache.inner = append([]*viewBuildCache{dropCache, oldR0Cache}, feCache.inner...)
+			})
+			h.Settle()
+			noErrors(t, h)
+			if got := truthFindNode(h, "root/fe/r0/lbl").text; got != "v2" {
+				t.Fatalf("after retired-cache skip, r0 = %q, want v2", got)
+			}
+			if !h.w.verifyNotify && r0Builds != r0BeforeSkip+1 {
+				t.Fatalf("retired caches caused extra/missing build on r0: %d -> %d", r0BeforeSkip, r0Builds)
+			}
+			var cleanAfterSkip bool
+			h.do(func() {
+				cleanAfterSkip = len(feSlot.committedBuilt.build.inner) == 0
+			})
+			if !cleanAfterSkip {
+				t.Fatal("expected feCache.inner clean after skipping retired entries")
+			}
+
+			// Winning cache contradiction (e.comps[comp].build != rc) must fall back via collision(), never drop dirty update.
+			if !verify {
+				var mismatchErr string
+				var oldRootBuild *viewBuildCache
+				h.do(func() {
+					re := h.w.views[root]
+					oldRootBuild = re.build
+					r0Entry := feSlot.committedByKey["r0"]
+					r0Val.Set("v3")
+					cur := re.comps[r0Entry.comp]
+					cur.build = &viewBuildCache{}
+					re.comps[r0Entry.comp] = cur
+					feCache := feSlot.committedBuilt.build
+					if !slices.Contains(feCache.inner, r0Entry.committedCache) {
+						mismatchErr = "missing active r0 cache in feCache.inner before collision check"
+					}
+				})
+				if mismatchErr != "" {
+					t.Fatal(mismatchErr)
+				}
+				h.Settle()
+				noErrors(t, h)
+				if got := truthFindNode(h, "root/fe/r0/lbl").text; got != "v3" {
+					t.Fatalf("collision fallback lost dirty row update: got %q, want v3", got)
+				}
+				var healed, rootFallback bool
+				h.do(func() {
+					re := h.w.views[root]
+					r0Entry := feSlot.committedByKey["r0"]
+					healed = re.comps[r0Entry.comp].build == r0Entry.committedCache
+					rootFallback = re.build != nil && re.build != oldRootBuild
+				})
+				if !healed || !rootFallback {
+					t.Fatalf("expected collision fallback to rebuild root and heal mapping (healed=%v rootFallback=%v)", healed, rootFallback)
+				}
 			}
 		})
 

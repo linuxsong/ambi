@@ -1473,18 +1473,45 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 		builtRowCaches = make([]*viewBuildCache, 0, len(dirtyList))
 	}
 
+	abortCollision := func() bool {
+		d.setFlag(viewBuildHasMountedActions, wasMounted)
+		d.setFlag(viewBuildHasThemeScopes, wasThemed)
+		b.popViewSeenAt()
+		b.viewBuilds = b.viewBuilds[:len(b.viewBuilds)-1]
+		b.collision()
+		return false
+	}
 	for _, rc := range dirtyList {
+		if rc == nil {
+			continue
+		}
 		comp, ok := rc.component.(*forEachRowComp)
-		if !ok || comp.entry == nil || comp.entry.slot != s {
-			d.setFlag(viewBuildHasMountedActions, wasMounted)
-			d.setFlag(viewBuildHasThemeScopes, wasThemed)
-			b.popViewSeenAt()
-			b.viewBuilds = b.viewBuilds[:len(b.viewBuilds)-1]
-			b.collision()
-			return false
+		if !ok || comp.entry == nil || comp.entry.slot != s || comp.entry.comp != comp {
+			return abortCollision()
 		}
 		entry := comp.entry
 		rowIdx := entry.activePos()
+		inBounds := rowIdx >= 0 && rowIdx < len(base.rows) && rowIdx < len(d.views)
+		activeMatch := inBounds &&
+			base.rows[rowIdx] == entry &&
+			d.views[rowIdx] == rc &&
+			entry.activeCache() == rc
+		rr, hasComp := e.comps[comp]
+		if !activeMatch {
+			retiredRemoved := base.byKey[entry.key] != entry && !(inBounds && d.views[rowIdx] == rc)
+			superseded := inBounds &&
+				base.rows[rowIdx] == entry &&
+				entry.activeCache() != rc &&
+				d.views[rowIdx] != rc &&
+				(!hasComp || rr.build != rc)
+			if retiredRemoved || superseded {
+				continue
+			}
+			return abortCollision()
+		}
+		if !hasComp || rr.build != rc {
+			return abortCollision()
+		}
 		oldNode := entry.activeNode()
 		var childIdxInCP int
 		if !needNilSplice && oldNode != nil {
@@ -1657,6 +1684,7 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 		b.detachNodeBuild(cp, pOld.nodeBuild)
 		b.refreshLayout(cp, true)
 	}
+	d.reconcileInner()
 	return true
 }
 
@@ -1742,6 +1770,11 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 	}
 	if len(removed) != 0 {
 		s.stagedRemoved = append(s.stagedRemoved, removed...)
+		// Mark removed rows stale before clearing d.inner so later release at commit
+		// is an idempotent no-op and never writes retired caches into winning d.inner.
+		for _, rem := range removed {
+			w.staleView(rem.activeCache())
+		}
 	}
 
 	clear(d.inner)
@@ -1926,6 +1959,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 	b.viewBuilds = b.viewBuilds[:len(b.viewBuilds)-1]
 
 	d.views = newViews
+	d.reconcileInner()
 	hasFE := false
 	hasTB := false
 	hasTheme := false

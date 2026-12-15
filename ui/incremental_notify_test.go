@@ -50,6 +50,8 @@ var incrementalNotifyWrites = map[string]struct {
 	"incremental_notify.go:dropViewBuild:viewEntry.build":           {1, "Marks the dropped build stale first."},
 	"incremental_notify.go:clearViewBuild:viewEntry.build":          {1, "Clears regenerable build cache references after a failed frame without marking the view dirty."},
 	"incremental_notify.go:addInner:viewBuildCache.inner":           {1, "The notification itself: a build within is not current."},
+	"incremental_notify.go:reconcileInner:viewBuildCache.inner":     {1, "Filters out retired or clean inner caches in place at boundary exit while preserving live invalidations."},
+	"incremental_notify.go:removeInner:viewBuildCache.inner":        {1, "Retracts clean boundary references from containing builds while preserving real sibling invalidations."},
 	"incremental_path.go:rebuildPath:viewBuildCache.inner":          {1, "Rebuilt by paths: every build within is current again."},
 	"foreach.go:forEachRowUpdates:viewBuildCache.inner":             {1, "Rebuilt dirty row caches in place; remaining rows stay unchanged."},
 	"foreach.go:forEachSplicePath:viewBuildCache.inner":             {1, "Spliced ForEach boundary in place; inner row builds are rebuilt or reconciled."},

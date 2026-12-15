@@ -2800,6 +2800,41 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 					h.Settle()
 					assertStateRepaint(t, h, true)
 				})
+
+				t.Run("SingleParentHundredLocalUpdatesThenHoverRepaint", func(t *testing.T) {
+					var val Value[int]
+					val.Set(0)
+					singleComp := &boundaryCallback{build: func(cx *Cx) Element {
+						return Text(fmt.Sprint(val.Get(cx))).ID("single-val")
+					}}
+					root := newView(func(*Cx) Element {
+						return Div().ID("root").Column().Child(
+							Div().ID("hover-box").Size(24).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
+								s.Background(RGB(0x66cc99))
+							}),
+							singleComp,
+						)
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 220, verifyIncremental: mode.verify})
+					defer h.Close()
+					noErrors(t, h)
+
+					for i := 1; i <= 100; i++ {
+						h.do(func() { val.Set(i) })
+						h.Settle()
+						noErrors(t, h)
+					}
+					if got := truthFindNode(h, "root/single-val").text; got != "100" {
+						t.Fatalf("after 100 local updates text = %q, want 100", got)
+					}
+					if err := h.Hover("root/hover-box"); err != nil {
+						t.Fatal(err)
+					}
+					assertStateRepaint(t, h, true)
+					h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 260, Y: 190}) })
+					h.Settle()
+					assertStateRepaint(t, h, true)
+				})
 			})
 
 			t.Run("A08_ConsecutiveFailuresRecoverOnFullCommitAndRestoreRepaint", func(t *testing.T) {

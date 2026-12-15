@@ -260,21 +260,9 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 			}
 			r.seen, r.seenPass = w.gen, w.passSeq
 			e.comps[c] = r
-			w.recordVerifyComponentPos(e.view, c, parentOutput, r.el, r.output)
 			return r.el, r.output, r.build
 		}
-		if w.verifying() && w.verify.repaint && found && !r.dirty && r.scope == scope &&
-			(r.readDirection == LayoutDirectionAutomatic || r.readDirection == direction) &&
-			(!r.readTheme || themesEqual(r.theme, b.th)) &&
-			r.parentOutput != parentOutput {
-			if entry, ok := w.verifySharedComponent(e.view, c, parentOutput); ok {
-				if r.readTheme && b.skipThemeDeps != nil {
-					*b.skipThemeDeps |= skipDepTheme
-				}
-				return entry.el, entry.output, nil
-			}
-		}
-		if w.verifying() && w.verify.repaint && found && (r.dirty || r.parentOutput != parentOutput || r.scope != scope ||
+		if w.verifying() && w.verify.repaint && found && (r.dirty || r.scope != scope ||
 			(r.readDirection != LayoutDirectionAutomatic && r.readDirection != direction) ||
 			(r.readTheme && !themesEqual(r.theme, b.th))) {
 			panic(fmt.Sprintf("incremental verification: repaint skipped invalidated component %q", scope))
@@ -331,14 +319,10 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 		}
 		w.staleView(r.build)
 		w.outputs++
-		if !w.verifying() && found && !r.dirty && r.output != 0 && r.parentOutput != parentOutput {
-			w.recordVerifyComponentCollision(e.view, c, r.parentOutput, r.el, r.output, parentOutput, el, w.outputs)
-		}
 		r = builtComponent{el: el, scope: scope, readDirection: readDirection, direction: direction,
 			readTheme: readTheme, theme: b.th,
 			build: r.build, parentOutput: parentOutput, output: w.outputs, seen: w.gen, seenPass: w.passSeq}
 		e.comps[c] = r
-		w.recordVerifyComponentPos(e.view, c, parentOutput, r.el, r.output)
 		if slot, isSkip := c.(*skipSlot); isSkip && (w.twins || w.verifyIncremental) {
 			var failed string
 			slot.stagedTwin, failed = w.rerunBuild(e, c, r)

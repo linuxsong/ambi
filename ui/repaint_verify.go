@@ -9,11 +9,10 @@ import (
 // verification reuses values, never effects from an earlier frame. In particular,
 // replaying a List row must not repeat an old Notify, focus or scroll request.
 type verifyBuildTape struct {
-	calls       map[string][]verifyCall
-	memo        map[string]any
-	states      map[string]divStyleState
-	imageSizes  map[*ImageData][][2]int
-	sharedComps map[verifySharedCompKey]verifySharedCompValue
+	calls      map[string][]verifyCall
+	memo       map[string]any
+	states     map[string]divStyleState
+	imageSizes map[*ImageData][][2]int
 }
 
 func (w *windowRuntime) saveVerifyBuild(f *frame) {
@@ -21,37 +20,9 @@ func (w *windowRuntime) saveVerifyBuild(f *frame) {
 	if f == nil || p == nil || p.replaying {
 		return
 	}
-	var sharedComps map[verifySharedCompKey]verifySharedCompValue
-	if w.presented != nil && w.presented.verifyBuild != nil && len(w.presented.verifyBuild.sharedComps) > 0 {
-		for k, v := range w.presented.verifyBuild.sharedComps {
-			if e := w.views[k.owner]; e != nil {
-				if _, ok := e.comps[k.comp]; ok {
-					if sharedComps == nil {
-						sharedComps = make(map[verifySharedCompKey]verifySharedCompValue, len(w.presented.verifyBuild.sharedComps))
-					}
-					sharedComps[k] = v
-				}
-			}
-		}
-	}
-	if len(sharedComps) > 0 && len(p.firstCompPos) > 0 {
-		for ck, pos := range p.firstCompPos {
-			k := verifySharedCompKey{owner: ck.owner, comp: ck.comp, parentOutput: pos.parentOutput}
-			if _, exists := sharedComps[k]; exists {
-				sharedComps[k] = verifySharedCompValue{el: pos.el, output: pos.output}
-			}
-		}
-	}
-	if len(p.sharedComps) > 0 {
-		if sharedComps == nil {
-			sharedComps = maps.Clone(p.sharedComps)
-		} else {
-			maps.Copy(sharedComps, p.sharedComps)
-		}
-	}
 	tape := &verifyBuildTape{
 		calls: make(map[string][]verifyCall, len(p.calls)), memo: maps.Clone(p.memo),
-		states: make(map[string]divStyleState, f.byID.len()), sharedComps: sharedComps,
+		states: make(map[string]divStyleState, f.byID.len()),
 	}
 	if len(p.imageSizes) > 0 {
 		tape.imageSizes = make(map[*ImageData][][2]int, len(p.imageSizes))
@@ -212,57 +183,6 @@ func (s *repaintVerification) finish(f *frame) error {
 	}
 	f.verifyBuild, f.verifyStyles = base, styles
 	return nil
-}
-
-func (w *windowRuntime) recordVerifyComponentPos(owner View, comp Element, parentOutput uint64, el Element, output uint64) {
-	p := w.verify
-	if p == nil || p.replaying || owner == nil || comp == nil || parentOutput == 0 {
-		return
-	}
-	ck := verifyCompKey{owner: owner, comp: comp}
-	if p.firstCompPos == nil {
-		p.firstCompPos = make(map[verifyCompKey]verifySharedCompPos)
-	}
-	prev, seen := p.firstCompPos[ck]
-	if !seen {
-		p.firstCompPos[ck] = verifySharedCompPos{parentOutput: parentOutput, el: el, output: output}
-		return
-	}
-	if prev.parentOutput == parentOutput {
-		p.firstCompPos[ck] = verifySharedCompPos{parentOutput: parentOutput, el: el, output: output}
-		if p.sharedComps != nil {
-			k := verifySharedCompKey{owner: owner, comp: comp, parentOutput: parentOutput}
-			if _, exists := p.sharedComps[k]; exists {
-				p.sharedComps[k] = verifySharedCompValue{el: el, output: output}
-			}
-		}
-		return
-	}
-	if p.sharedComps == nil {
-		p.sharedComps = make(map[verifySharedCompKey]verifySharedCompValue)
-	}
-	p.sharedComps[verifySharedCompKey{owner: owner, comp: comp, parentOutput: prev.parentOutput}] = verifySharedCompValue{el: prev.el, output: prev.output}
-	p.sharedComps[verifySharedCompKey{owner: owner, comp: comp, parentOutput: parentOutput}] = verifySharedCompValue{el: el, output: output}
-}
-
-func (w *windowRuntime) recordVerifyComponentCollision(owner View, comp Element, prevParent uint64, prevEl Element, prevOutput uint64, nextParent uint64, nextEl Element, nextOutput uint64) {
-	p := w.verify
-	if p == nil || p.replaying || owner == nil || comp == nil || prevParent == 0 || nextParent == 0 || prevParent == nextParent {
-		return
-	}
-	if p.sharedComps == nil {
-		p.sharedComps = make(map[verifySharedCompKey]verifySharedCompValue)
-	}
-	p.sharedComps[verifySharedCompKey{owner: owner, comp: comp, parentOutput: prevParent}] = verifySharedCompValue{el: prevEl, output: prevOutput}
-	p.sharedComps[verifySharedCompKey{owner: owner, comp: comp, parentOutput: nextParent}] = verifySharedCompValue{el: nextEl, output: nextOutput}
-}
-
-func (w *windowRuntime) verifySharedComponent(owner View, comp Element, parentOutput uint64) (verifySharedCompValue, bool) {
-	if w.presented == nil || w.presented.verifyBuild == nil || len(w.presented.verifyBuild.sharedComps) == 0 {
-		return verifySharedCompValue{}, false
-	}
-	val, ok := w.presented.verifyBuild.sharedComps[verifySharedCompKey{owner: owner, comp: comp, parentOutput: parentOutput}]
-	return val, ok
 }
 
 func (w *windowRuntime) hasBlockingDirty() bool {

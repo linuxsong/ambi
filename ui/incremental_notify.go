@@ -288,6 +288,85 @@ func (o *viewBuildCache) addInner(c *viewBuildCache) {
 	}
 }
 
+// reconcileInner preserves only unique winning entries in o.views whose
+// subtrees remain stale or dirty, keeping the original notification order. When
+// o itself is clean and no dirty children remain, it retracts o from its
+// containing builds so transient or superseded invalidations do not linger.
+func (o *viewBuildCache) reconcileInner() {
+	if len(o.inner) != 0 {
+		var winning map[*viewBuildCache]struct{}
+		if len(o.inner) > 2 && len(o.views) > 16 {
+			winning = make(map[*viewBuildCache]struct{}, len(o.views))
+			for _, vc := range o.views {
+				if vc != nil {
+					winning[vc] = struct{}{}
+				}
+			}
+		}
+		var seen map[*viewBuildCache]struct{}
+		if len(o.inner) > 8 {
+			seen = make(map[*viewBuildCache]struct{}, len(o.inner))
+		}
+		kept := o.inner[:0]
+		for _, c := range o.inner {
+			if c == nil || (!c.stale && len(c.inner) == 0) {
+				continue
+			}
+			if winning != nil {
+				if _, ok := winning[c]; !ok {
+					continue
+				}
+			} else if !slices.Contains(o.views, c) {
+				continue
+			}
+			if seen != nil {
+				if _, dup := seen[c]; dup {
+					continue
+				}
+				seen[c] = struct{}{}
+			} else if slices.Contains(kept, c) {
+				continue
+			}
+			kept = append(kept, c)
+		}
+		clear(o.inner[len(kept):])
+		o.inner = kept
+	}
+	if !o.stale && len(o.inner) == 0 {
+		o.retractCleanFromOuters()
+	}
+}
+
+func (c *viewBuildCache) retractCleanFromOuters() {
+	c.outer.removeInner(c)
+	for _, o := range c.more {
+		o.removeInner(c)
+	}
+}
+
+func (o *viewBuildCache) removeInner(c *viewBuildCache) {
+	if o == nil || len(o.inner) == 0 {
+		return
+	}
+	kept := o.inner[:0]
+	removed := false
+	for _, x := range o.inner {
+		if x == c {
+			removed = true
+			continue
+		}
+		kept = append(kept, x)
+	}
+	if !removed {
+		return
+	}
+	clear(o.inner[len(kept):])
+	o.inner = kept
+	if !o.stale && len(o.inner) == 0 {
+		o.retractCleanFromOuters()
+	}
+}
+
 // unsubscribe removes a stale build from its states' readers, so states
 // retain no build that cannot be reused.
 func (c *viewBuildCache) unsubscribe() {

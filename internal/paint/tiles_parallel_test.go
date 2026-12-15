@@ -773,8 +773,8 @@ func TestTilesParallelAdmission(t *testing.T) {
 			tl.Discard()
 		})
 		t.Logf("129-pt filled ellipse (touched=%d): serialAllocs=%.2f parAllocs=%.2f", elTouched, elSerial, elPar)
-		if elPar > elSerial {
-			t.Fatalf("129-pt filled ellipse added allocs: par=%.2f vs serial=%.2f", elPar, elSerial)
+		if elPar > elSerial || elPar > 31.0 {
+			t.Fatalf("129-pt filled ellipse exceeded zero-added/baseline alloc budget: par=%.2f serial=%.2f", elPar, elSerial)
 		}
 	}
 
@@ -797,8 +797,8 @@ func TestTilesParallelAdmission(t *testing.T) {
 			tl.Discard()
 		})
 		t.Logf("129-pt stroked ellipse (edges=%d): serialAllocs=%.2f parAllocs=%.2f", elStrokeEdges, elSSerial, elSPar)
-		if elSPar > elSSerial {
-			t.Fatalf("129-pt stroked ellipse added allocs: par=%.2f vs serial=%.2f", elSPar, elSSerial)
+		if elSPar > elSSerial || elSPar > 28.0 {
+			t.Fatalf("129-pt stroked ellipse exceeded zero-added/baseline alloc budget: par=%.2f serial=%.2f", elSPar, elSSerial)
 		}
 	}
 
@@ -867,35 +867,103 @@ func TestTilesParallelAdmission(t *testing.T) {
 	if tl100k.shouldParallelDraw(0, 7, 0, 0) {
 		t.Fatal("200k-edge/tile workspace exceeds 32 MiB budget and must fall back to serial")
 	}
-	// Draw a narrow horizontal band across two tiles to confirm byte-identical serial fallback.
+	// Draw a narrow horizontal band across two tiles and compare byte-for-byte against Coverage.
 	bandRect := image.Rect(0, 63, TileSize, 65)
 	gotBand := make([]byte, 2*TileSize*TileSize)
-	tl100k.Draw(bandRect, func(_ int, at image.Point, m *image.Alpha) {
-		copy(gotBand[(at.Y/TileSize)*TileSize*TileSize:], m.Pix)
+	nBand := tl100k.Draw(bandRect, func(_ int, at image.Point, m *image.Alpha) {
+		copy(gotBand[at.Y*TileSize:], m.Pix)
 	})
+	if nBand != 2 {
+		t.Fatalf("100k repeated rects band expected 2 settled tiles, got %d", nBand)
+	}
 	tl100k.Discard()
-	if covCheck := Coverage(rect100k, bandRect); covCheck == nil || covCheck.AlphaAt(20, 0).A != 255 || covCheck.AlphaAt(2, 0).A != 0 {
+	covCheck := Coverage(rect100k, bandRect)
+	if covCheck == nil || covCheck.AlphaAt(20, 0).A != 255 || covCheck.AlphaAt(2, 0).A != 0 {
 		t.Fatal("100k repeated rects reference coverage mismatch")
 	}
+	if !bytes.Equal(gotBand[63*TileSize:65*TileSize], covCheck.Pix) {
+		t.Fatal("100k repeated rects serial fallback band output differs from Coverage")
+	}
 
-	// 5b. Mid-density (~45k edges/tile across 8 tiles -> ~8.7 MiB/worker) dynamically throttles workers (< 8, > 1).
+	// 5b. Overlapping 10,698 rects + 1 spanning self-intersecting bowtie quad (21,400 edges/tile):
+	// windowed screening + coexisting exact fallback must throttle workers strictly within 32 MiB.
 	if runtime.GOOS != "js" && runtime.GOMAXPROCS(0) > 1 {
-		rect22k := &Shape{}
-		for range 22_500 {
-			rect22k.add(Pt{8.2, 8.2}, Pt{56.2, 8.2}, Pt{56.2, 504.2}, Pt{8.2, 504.2})
+		bowtieShape := &Shape{}
+		for range 10_698 {
+			bowtieShape.add(Pt{8.2, 8.2}, Pt{56.2, 8.2}, Pt{56.2, 504.2}, Pt{8.2, 504.2})
 		}
-		tl22k := NewTiles(rect22k, rect8Tiles)
-		if !tl22k.shouldParallelDraw(0, 7, 0, 0) {
-			t.Fatal("45k-edge/tile grid should admit throttled parallel draw")
+		// All 4 edges cross between top row [8,64) and bottom rows [64,504], yielding +4 edges per tile.
+		bowtieShape.add(Pt{10.0, 8.2}, Pt{50.0, 504.2}, Pt{48.0, 8.6}, Pt{12.0, 503.8})
+		tlBowtie := NewTiles(bowtieShape, rect8Tiles)
+		if tlBowtie.grid == nil || len(tlBowtie.grid.edges) != 21_400 {
+			t.Fatalf("expected 21,400 edges in 10,698+bowtie grid, got %d", len(tlBowtie.grid.edges))
+		}
+		if !tlBowtie.shouldParallelDraw(0, 7, 0, 0) {
+			t.Fatal("21,400-edge/tile grid should stay parallel with throttled worker budget")
 		}
 		jobs8 := make([]tileJob, 8)
 		for k := range 8 {
 			jobs8[k] = tileJob{i: int32(k), k: k, c: 0}
 		}
-		if limit := tl22k.batchWorkerLimit(jobs8); limit <= 1 || limit >= 8 {
-			t.Fatalf("expected dynamically throttled worker limit in (1, 8), got %d", limit)
+		limitBowtie := tlBowtie.batchWorkerLimit(jobs8)
+		perWorkerEst := tileWorkspaceBytes(21_400, 0, 0)
+		if limitBowtie != 4 || limitBowtie*perWorkerEst > maxParWorkspaceBytes {
+			t.Fatalf("21,400-edge/tile expected worker limit 4 within 32 MiB (%d * %d), got %d",
+				limitBowtie, perWorkerEst, limitBowtie)
 		}
-		tl22k.Discard()
+		bandBowtie := image.Rect(0, 63, TileSize, 65)
+		gotBowtie := make([]byte, 2*TileSize*TileSize)
+		if n := tlBowtie.Draw(bandBowtie, func(_ int, at image.Point, m *image.Alpha) {
+			copy(gotBowtie[at.Y*TileSize:], m.Pix)
+		}); n != 2 {
+			t.Fatalf("21,400-edge bowtie band expected 2 tiles, got %d", n)
+		}
+		tlBowtie.Discard()
+		if wantBowtie := Coverage(bowtieShape, bandBowtie); wantBowtie == nil || !bytes.Equal(gotBowtie[63*TileSize:65*TileSize], wantBowtie.Pix) {
+			t.Fatal("21,400-edge bowtie Draw output mismatch vs Coverage")
+		}
+
+		// 5b-2. Exact 8-way (10751/10752/10753) and 2-way (43519/43520/43521) cell edge boundaries
+		// confirming worker transitions (8->8->7 and 2->2->1 serial fallback).
+		makeCellEdgeStack := func(n int) *Tiles {
+			sh := &Shape{}
+			pairs := n / 2
+			if n%2 == 1 {
+				pairs = (n - 3) / 2
+			}
+			for range pairs {
+				sh.add(Pt{8.2, 8.2}, Pt{56.2, 8.2}, Pt{56.2, 504.2}, Pt{8.2, 504.2})
+			}
+			if n%2 == 1 {
+				// Horizontal top edge ignored; remaining 3 non-horizontal edges all enter tile 0 ([0,64)).
+				sh.add(Pt{8.2, 8.2}, Pt{48.2, 8.2}, Pt{38.2, 504.2}, Pt{18.2, 32.0})
+			}
+			return NewTiles(sh, rect8Tiles)
+		}
+		for _, tc := range []struct {
+			edges     int
+			wantPar   bool
+			wantLimit int
+		}{
+			{10751, true, 8},
+			{10752, true, 8},
+			{10753, true, 7},
+			{43519, true, 2},
+			{43520, true, 2},
+			{43521, false, 1},
+		} {
+			tlB := makeCellEdgeStack(tc.edges)
+			if len(tlB.grid.edges) != tc.edges {
+				t.Fatalf("cell edge stack %d built %d edges", tc.edges, len(tlB.grid.edges))
+			}
+			if gotPar := tlB.shouldParallelDraw(0, 7, 0, 0); gotPar != tc.wantPar {
+				t.Fatalf("edges=%d shouldParallelDraw=%v, want %v", tc.edges, gotPar, tc.wantPar)
+			}
+			if gotLim := tlB.batchWorkerLimit(jobs8); gotLim != tc.wantLimit {
+				t.Fatalf("edges=%d batchWorkerLimit=%d, want %d", tc.edges, gotLim, tc.wantLimit)
+			}
+			tlB.Discard()
+		}
 	}
 
 	// 5c. Huge clipPolys exceeding per-worker / 2-worker budget throttles or falls back to serial.
@@ -912,19 +980,19 @@ func TestTilesParallelAdmission(t *testing.T) {
 	tlHugeClip.Discard()
 
 	if runtime.GOOS != "js" && runtime.GOMAXPROCS(0) > 1 {
-		midClip := [][]Pt{hugeClip[0][:65_000]}
+		midClip := [][]Pt{hugeClip[0][:28_000]}
 		tlMidClip := NewTilesClipped(bigS, bigR, midClip)
 		if !tlMidClip.shouldParallelDraw(0, 3, 0, 3) {
-			t.Fatal("65k-vertex clipPolys should remain parallel with throttled workers")
+			t.Fatal("28k-vertex clipPolys should remain parallel with throttled workers")
 		}
 		jobs4 := []tileJob{{k: 0, c: 0}, {k: 0, c: 1}, {k: 1, c: 0}, {k: 1, c: 1}}
 		if limit := tlMidClip.batchWorkerLimit(jobs4); limit <= 1 || limit > 3 {
-			t.Fatalf("expected 65k-vertex clipPolys worker limit in [2,3], got %d", limit)
+			t.Fatalf("expected 28k-vertex clipPolys worker limit in [2,3], got %d", limit)
 		}
 		tlMidClip.Discard()
 
 		// 5d. Representative 9-chart-scale distributed shape (~120k total edges across 32 tiles,
-		// < 4k edges/tile) must keep full 8-way parallelism.
+		// <= 2k edges/tile) must stay at full 8-way parallelism (~5.6 MiB total << 32 MiB).
 		chartScale := makeDenseGridTestShape(20_000, 8, 8, 1000, 240)
 		chartRect := image.Rect(0, 0, 1024, 256)
 		tlChart := NewTiles(chartScale, chartRect)

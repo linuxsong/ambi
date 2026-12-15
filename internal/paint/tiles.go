@@ -222,9 +222,9 @@ const (
 	minParallelEdges          = 1024
 	maxParWorkspaceBytes      = 32 << 20 // 32 MiB concurrent active scratch budget
 	parWorkerBaseBytes        = 64 << 10 // base tile mask + rowDiff + scratch overhead per worker
-	parEdgeWorkspaceBytes     = 192      // uLocalEdges(48) + uLocalNext(4) + uActive(40) + uSlab(24) + growth headroom
-	parEventWorkspaceBytes    = 64       // uLocalEvs(16) + uLocalEvNext(4) + uRowEvents(16) + growth headroom
-	parClipVertWorkspaceBytes = 160      // nested applyClipPolys scratch bytes per clip polygon vertex
+	parEdgeWorkspaceBytes     = 384      // windowed screening + coexisting exact fallback buffers + slice growth headroom
+	parEventWorkspaceBytes    = 128      // local left-event buffers + sub-slab event arrays + growth headroom
+	parClipVertWorkspaceBytes = 384      // nested applyClipPolys scratch bytes per clip polygon vertex
 )
 
 // testTilesWorkerHook is used by white-box tests to inject deterministic tile

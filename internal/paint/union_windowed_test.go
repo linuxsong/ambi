@@ -537,18 +537,27 @@ func TestWinBandTransactionalFallback(t *testing.T) {
 	if !foundOOB {
 		t.Fatal("failed to construct in-bounds edge with out-of-range xAt(ySplit)")
 	}
+	evsOOB := append(slices.Clone(evs), unionLeftEvent{y: 0.7, delta: 0})
 	edgesOOB = append(edgesOOB, makeUnionEdge(x0OOB, y0OOB, maxCoord, y1OOB, 1))
 	edgesOOB = append(edgesOOB, makeUnionEdge(2.0, 0.85, 3.0, ySplit, 1))
 	bandOOB := make([]unionActive, 0, len(edgesOOB))
 	for idx := range edgesOOB {
 		bandOOB = appendBandActive(bandOOB, edgesOOB, int32(idx), fy, fy1)
 	}
-	ysOOB := collectBandTestYs(bandOOB, edgesOOB, evs, true, fy, fy1)
-	if _, _, _, _, _, okAdmit := scA.winAdmit(bandOOB, edgesOOB, evs, ysOOB, true, false, ox, rMaxX, w, fy, fy1, 0); !okAdmit {
+	ysOOB := collectBandTestYs(bandOOB, edgesOOB, evsOOB, true, fy, fy1)
+	kWinStart := slices.Index(ysOOB, 0.85)
+	kSplit := slices.Index(ysOOB, ySplit)
+	kEnd := slices.Index(ysOOB, y1OOB)
+	lastWin := (len(ysOOB) - 2) / winStrideY
+	if kWinStart < lastWin*winStrideY || kSplit/winStrideY != lastWin || kEnd/winStrideY != lastWin || kEnd-kSplit != 1 || kWinStart+1 >= kEnd {
+		t.Fatalf("expected 0.85 (%d), ySplit (%d), and y1OOB (%d) in same last window %d (slabs=%d)",
+			kWinStart, kSplit, kEnd, lastWin, len(ysOOB)-1)
+	}
+	if _, _, _, _, _, okAdmit := scA.winAdmit(bandOOB, edgesOOB, evsOOB, ysOOB, true, false, ox, rMaxX, w, fy, fy1, 0); !okAdmit {
 		t.Fatal("expected in-range endpoints OOB-derived test case to pass winAdmit")
 	}
 	_, _, _, _, _, handledOOB := dualCompareWinBand(
-		t, bandOOB, edgesOOB, evs, true, false, ox, rMaxX, w, fy, fy1, 0, 5, 11, false,
+		t, bandOOB, edgesOOB, evsOOB, true, false, ox, rMaxX, w, fy, fy1, 0, 5, 11, false,
 	)
 	if handledOOB {
 		t.Fatal("expected out-of-range derived xAt in last window to roll back")
@@ -668,7 +677,7 @@ func TestWinBandLimitsAndScratchReuse(t *testing.T) {
 		t.Fatal("Inf left event must be rejected")
 	}
 
-	// Pool retention cap & cap+1 tests for all Stage 2 windowed scratch slices.
+	// Pool retention cap & cap+1 tests for all windowed scratch slices.
 	atCap := &scratch{
 		wSlabIn:     make([]int, 0, maxPooledWinSlabs),
 		wLeftDelta:  make([]int, 0, maxPooledWinSlabs),
@@ -692,7 +701,7 @@ func TestWinBandLimitsAndScratchReuse(t *testing.T) {
 	putScratch(atCap)
 	if cap(atCap.wSlabIn) != maxPooledWinSlabs || cap(atCap.wEdgeK0) != maxPooledWinEdges ||
 		cap(atCap.wWinHead) != maxPooledWinWindows || cap(atCap.wComps) != maxPooledWinBuckets {
-		t.Fatal("at-cap Stage 2 scratch buffers unexpectedly dropped")
+		t.Fatal("at-cap windowed scratch buffers unexpectedly dropped")
 	}
 
 	overCap := &scratch{
@@ -718,11 +727,11 @@ func TestWinBandLimitsAndScratchReuse(t *testing.T) {
 	putScratch(overCap)
 	if overCap.wSlabIn != nil || overCap.wEdgeK0 != nil || overCap.wEdgeLo != nil ||
 		overCap.wWinHead != nil || overCap.wComps != nil || overCap.wSnapDiff != nil {
-		t.Fatal("over-cap Stage 2 scratch buffers were not nilled")
+		t.Fatal("over-cap windowed scratch buffers were not nilled")
 	}
 	_, _, _, _, reusedOK := overCap.rasterUnionBandWindowed(b32, e32, nil, ys8, false, false, diff[:w+2], ox, rMaxX, w, fy, fy1, 0, w+1, -1)
 	if !reusedOK {
-		t.Fatal("released Stage 2 scratch failed subsequent winBand reuse")
+		t.Fatal("released windowed scratch failed subsequent winBand reuse")
 	}
 }
 
@@ -874,15 +883,65 @@ func TestWinBandPeriodicThinLayerAndTwoLayerTranslation(t *testing.T) {
 	if !bytes.Equal(covA.Pix, covB.Pix) {
 		t.Fatal("whole-pixel translated cold coverage diverged")
 	}
+	covASingle := image.NewAlpha(rA)
+	sc.fillUnionSingle(sA, nil, rA.Min.X, rA.Min.Y, rA.Dx(), rA.Dy(), covASingle.Pix, covASingle.Stride)
+	if !bytes.Equal(covA.Pix, covASingle.Pix) {
+		t.Fatal("origin A Coverage differs from fillUnionSingle")
+	}
+	covBSingle := image.NewAlpha(rB)
+	sc.fillUnionSingle(sB, nil, rB.Min.X, rB.Min.Y, rB.Dx(), rB.Dy(), covBSingle.Pix, covBSingle.Stride)
+	if !bytes.Equal(covB.Pix, covBSingle.Pix) {
+		t.Fatal("origin B Coverage differs from fillUnionSingle")
+	}
 	tlA := NewTiles(sA, rA)
 	tiledA := image.NewAlpha(rA)
 	tlA.Draw(rA, func(_ int, at image.Point, m *image.Alpha) {
 		for y := range m.Rect.Dy() {
-			copy(tiledA.Pix[(at.Y+y)*tiledA.Stride+at.X:], m.Pix[y*m.Stride:y*m.Stride+m.Rect.Dx()])
+			copy(tiledA.Pix[(at.Y-rA.Min.Y+y)*tiledA.Stride+(at.X-rA.Min.X):], m.Pix[y*m.Stride:y*m.Stride+m.Rect.Dx()])
 		}
 	})
+	tlA.Discard()
 	if !bytes.Equal(covA.Pix, tiledA.Pix) {
-		t.Fatal("tiled coverage diverged from Coverage on dense translation check")
+		t.Fatal("tiled A coverage diverged from Coverage on dense translation check")
+	}
+	tlB := NewTiles(sB, rB)
+	tiledB := image.NewAlpha(rB)
+	tlB.Draw(rB, func(_ int, at image.Point, m *image.Alpha) {
+		for y := range m.Rect.Dy() {
+			copy(tiledB.Pix[(at.Y-rB.Min.Y+y)*tiledB.Stride+(at.X-rB.Min.X):], m.Pix[y*m.Stride:y*m.Stride+m.Rect.Dx()])
+		}
+	})
+	tlB.Discard()
+	if !bytes.Equal(covB.Pix, tiledB.Pix) {
+		t.Fatal("tiled B coverage diverged from Coverage on dense translation check")
+	}
+
+	// 2c. Baseline 1px translation rounding boundary H = 0.5 - 2^-31 - 2^-54 (127 -> 128)
+	// preserved identically through winBand without introducing new divergence.
+	hEdge := 0.5 - math.Exp2(-31) - math.Exp2(-54)
+	buildHShape := func(dy float64) *Shape {
+		sh := &Shape{}
+		sh.add(Pt{2, dy}, Pt{62, dy}, Pt{62, dy + hEdge}, Pt{2, dy + hEdge})
+		for k := range 16 {
+			y0 := dy + 0.02*float64(k+1)
+			y1 := y0 + 0.01
+			sh.add(Pt{64.2 + float64(k)*0.02, y0}, Pt{64.2 + float64(k)*0.02 + 0.01, y0},
+				Pt{64.2 + float64(k)*0.02 + 0.01, y1}, Pt{64.2 + float64(k)*0.02, y1})
+		}
+		return sh
+	}
+	sH0, sH1 := buildHShape(0), buildHShape(1)
+	rH0, rH1 := image.Rect(0, 0, 64, 1), image.Rect(0, 1, 64, 2)
+	covH0, covH1 := Coverage(sH0, rH0), Coverage(sH1, rH1)
+	if covH0.AlphaAt(30, 0).A != 127 || covH1.AlphaAt(30, 0).A != 128 {
+		t.Fatalf("1px boundary H counterexample unexpected alpha: H0=%d (want 127), H1=%d (want 128)",
+			covH0.AlphaAt(30, 0).A, covH1.AlphaAt(30, 0).A)
+	}
+	singleH0, singleH1 := image.NewAlpha(rH0), image.NewAlpha(rH1)
+	sc.fillUnionSingle(sH0, nil, rH0.Min.X, rH0.Min.Y, rH0.Dx(), rH0.Dy(), singleH0.Pix, singleH0.Stride)
+	sc.fillUnionSingle(sH1, nil, rH1.Min.X, rH1.Min.Y, rH1.Dx(), rH1.Dy(), singleH1.Pix, singleH1.Stride)
+	if !bytes.Equal(covH0.Pix, singleH0.Pix) || !bytes.Equal(covH1.Pix, singleH1.Pix) {
+		t.Fatal("1px boundary H counterexample Coverage mismatch vs fillUnionSingle")
 	}
 }
 

@@ -108,11 +108,13 @@ func baselineHex(h hash.Hash) string {
 func TestPeriodicAndThinLayerExactReference(t *testing.T) {
 	// Independent analytic reference + v0.1.0-alpha.3 (1c15c5f) frozen byte digests.
 	const (
-		wantThinBars17SHA256   = "ed9bb8b996093ec001bc952512d0ceb1577a11b348e9d6abcfa3f18e7ec297eb"
-		wantPeriodic17SHA256   = "bc41adbecbaec6bb61273fe53e906a6830d84355ab5737ae48dd92fa6c5e0fd9"
-		wantPeriodic64SHA256   = "0dd3b854ab83b736447c55d7926865636d10d3ac10450a53f7cbf0a2030152e5"
-		wantPeriodic64XSHA256  = "9da1b1269a7183db126a57c9e7222291041e360df8b98ecb15957759225d1ea7"
-		wantPeriodicZeroSHA256 = "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"
+		wantThinBars17SHA256     = "ed9bb8b996093ec001bc952512d0ceb1577a11b348e9d6abcfa3f18e7ec297eb"
+		wantPeriodic17SHA256     = "bc41adbecbaec6bb61273fe53e906a6830d84355ab5737ae48dd92fa6c5e0fd9"
+		wantPeriodic64SHA256     = "0dd3b854ab83b736447c55d7926865636d10d3ac10450a53f7cbf0a2030152e5"
+		wantPeriodic64XSHA256    = "9da1b1269a7183db126a57c9e7222291041e360df8b98ecb15957759225d1ea7"
+		wantPeriodicZeroSHA256   = "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"
+		wantPer17Slanted64SHA256 = "5b7806672bf5ded12172f0a5955730e78a615fb65a1ea1bbba31483a521d107f"
+		wantThinCenters0SHA256   = "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"
 	)
 
 	r := image.Rect(0, 0, 64, 1)
@@ -226,15 +228,72 @@ func TestPeriodicAndThinLayerExactReference(t *testing.T) {
 	if gotHex := hex.EncodeToString(hZero[:]); gotHex != wantPeriodicZeroSHA256 {
 		t.Errorf("periodic_zero SHA-256 = %s, want %s", gotHex, wantPeriodicZeroSHA256)
 	}
+
+	// 5. 51 slanted 1/17-periodic parallel strips (each 3k+1 band centered exactly on (k+0.5)/17)
+	// plus independent diagonal bowtie crossings outside x=30: exact coverage at (30,0) is 64
+	// (while fixed 17-subline sampling hits all 17 centers and spuriously produces 255).
+	sSlant := &Shape{}
+	hSlant := 0.251 / 51.0
+	for i := range 51 {
+		yc := (float64(i) + 0.5) / 51.0
+		// Slight +0.001 total tilt across [2,62] preserves centeredness on all 17 sample lines inside [30,31].
+		yL := yc - 0.0005 - 0.5*hSlant
+		yR := yc + 0.0005 - 0.5*hSlant
+		sSlant.add(Pt{2, yL}, Pt{62, yR}, Pt{62, yR + hSlant}, Pt{2, yL + hSlant})
+	}
+	// Independent crossings at left [4,18] and right [44,58], leaving (30,0) strictly isolated.
+	sSlant.add(Pt{4, 0}, Pt{18, 1}, Pt{18, 0}, Pt{4, 1})
+	sSlant.add(Pt{44, 0}, Pt{58, 1}, Pt{58, 0}, Pt{44, 1})
+	covSlant := Coverage(sSlant, r)
+	refSlant := exactNonzeroYSlab(sSlant, r)
+	if got := covSlant.AlphaAt(30, 0).A; got != 64 {
+		t.Fatalf("periodic_17_slanted_64 pixel (30,0) = %d, want exact 64 (analytic=%.6f)", got, refSlant(30, 0))
+	}
+	for x := range 64 {
+		tol := 1.5
+		if x >= 22 && x <= 40 {
+			tol = 0.51
+		}
+		if d := math.Abs(float64(covSlant.AlphaAt(x, 0).A) - refSlant(x, 0)); d > tol {
+			t.Fatalf("periodic_17_slanted_64 (%d,0) = %d, analytic=%.4f (diff=%.4f > %.2f)",
+				x, covSlant.AlphaAt(x, 0).A, refSlant(x, 0), d, tol)
+		}
+	}
+	hSlantSum := sha256.Sum256(covSlant.Pix)
+	if gotHex := hex.EncodeToString(hSlantSum[:]); gotHex != wantPer17Slanted64SHA256 {
+		t.Errorf("periodic_17_slanted_64 SHA-256 = %s, want %s", gotHex, wantPer17Slanted64SHA256)
+	}
+
+	// 6. 17 positive ultra-thin bars (height 1e-4 centered strictly on y=(k+0.5)/17):
+	// total area = 17*1e-4 = 0.0017 -> exact analytic Alpha8 = 0 (without winding cancellation),
+	// whereas fixed 17-subline sampling hits all 17 sample lines and outputs 255.
+	sThinZero := &Shape{}
+	for k := range 17 {
+		yc := (float64(k) + 0.5) / 17.0
+		sThinZero.add(Pt{4, yc - 5e-5}, Pt{58, yc - 5e-5}, Pt{58, yc + 5e-5}, Pt{4, yc + 5e-5})
+	}
+	covThinZero := Coverage(sThinZero, r)
+	refThinZero := exactNonzeroYSlab(sThinZero, r)
+	for x := range 64 {
+		if want := uint8(math.Round(refThinZero(x, 0))); want != 0 || covThinZero.AlphaAt(x, 0).A != 0 {
+			t.Fatalf("thin_centers_17_zero (%d,0) = %d, analytic=%.6f, want 0",
+				x, covThinZero.AlphaAt(x, 0).A, refThinZero(x, 0))
+		}
+	}
+	hThinZero := sha256.Sum256(covThinZero.Pix)
+	if gotHex := hex.EncodeToString(hThinZero[:]); gotHex != wantThinCenters0SHA256 {
+		t.Errorf("thin_centers_17_zero SHA-256 = %s, want %s", gotHex, wantThinCenters0SHA256)
+	}
 }
 
 func TestDenseRowAndTwoLayerBaselineSHA256(t *testing.T) {
 	const (
-		wantPolyCovSHA256    = "128453c85335638c280c26b2925cea00af7bae0a38fd261903f04860d690d416"
-		wantPolyTilesSHA256  = "7d106f77aa41620dc43f8c1714d5424105d7105f16a23d61e8d9628d9d759b43"
-		wantCubicCovSHA256   = "ce65393aff637e6a9db0f855f3e82a7fc9e7aae2a87b2c2dd83004933509d273"
-		wantCubicTilesSHA256 = "179958e3cc225f695c45cf96d94281724916e6b7b453a3b2eac46e483026dece"
-		wantTransSHA256      = "0e963728928a7380ec36f541294c7898443182e7c12b24216eb729ca9abc403c"
+		wantPolyCovSHA256       = "128453c85335638c280c26b2925cea00af7bae0a38fd261903f04860d690d416"
+		wantPolyTilesSHA256     = "7d106f77aa41620dc43f8c1714d5424105d7105f16a23d61e8d9628d9d759b43"
+		wantCubicCovSHA256      = "ce65393aff637e6a9db0f855f3e82a7fc9e7aae2a87b2c2dd83004933509d273"
+		wantCubicTilesSHA256    = "179958e3cc225f695c45cf96d94281724916e6b7b453a3b2eac46e483026dece"
+		wantTransSHA256         = "0e963728928a7380ec36f541294c7898443182e7c12b24216eb729ca9abc403c"
+		wantTransExtendedSHA256 = "a3d00f0eff5355ef95301f8c52e2b475efa42e8175f5984585956815a72395be"
 	)
 
 	r := image.Rect(0, 0, 672, 320)
@@ -320,6 +379,43 @@ func TestDenseRowAndTwoLayerBaselineSHA256(t *testing.T) {
 	tlA.Discard()
 	if got := baselineHex(hTrans); got != wantTransSHA256 {
 		t.Errorf("two_layer_translation SHA-256 = %s, want %s", got, wantTransSHA256)
+	}
+
+	// Verify B-side Tiles.Draw cold render and baseline 1px rounding counterexample H = 0.5 - 2^-31 - 2^-54.
+	hTransExt := sha256.New()
+	tlB := NewTiles(sB, rB)
+	tiledB := image.NewAlpha(rB)
+	tlB.Draw(rB, func(idx int, at image.Point, m *image.Alpha) {
+		baselineHashFeedAlpha(hTransExt, "trB", idx, at, m)
+		for y := range m.Rect.Dy() {
+			copy(tiledB.Pix[(at.Y-rB.Min.Y+y)*tiledB.Stride+(at.X-rB.Min.X):], m.Pix[y*m.Stride:y*m.Stride+m.Rect.Dx()])
+		}
+	})
+	tlB.Discard()
+	if !bytes.Equal(covB.Pix, tiledB.Pix) {
+		t.Fatal("translated tiled B mismatch vs Coverage")
+	}
+	hEdge := 0.5 - math.Exp2(-31) - math.Exp2(-54)
+	mkH := func(dy float64) *Shape {
+		sh := &Shape{}
+		sh.add(Pt{2, dy}, Pt{62, dy}, Pt{62, dy + hEdge}, Pt{2, dy + hEdge})
+		for k := range 16 {
+			y0 := dy + 0.02*float64(k+1)
+			y1 := y0 + 0.01
+			sh.add(Pt{64.2 + float64(k)*0.02, y0}, Pt{64.2 + float64(k)*0.02 + 0.01, y0},
+				Pt{64.2 + float64(k)*0.02 + 0.01, y1}, Pt{64.2 + float64(k)*0.02, y1})
+		}
+		return sh
+	}
+	rH0, rH1 := image.Rect(0, 0, 64, 1), image.Rect(0, 1, 64, 2)
+	covH0, covH1 := Coverage(mkH(0), rH0), Coverage(mkH(1), rH1)
+	if covH0.AlphaAt(30, 0).A != 127 || covH1.AlphaAt(30, 0).A != 128 {
+		t.Fatalf("1px boundary H counterexample unexpected alpha: H0=%d H1=%d", covH0.AlphaAt(30, 0).A, covH1.AlphaAt(30, 0).A)
+	}
+	hTransExt.Write(covH0.Pix)
+	hTransExt.Write(covH1.Pix)
+	if got := baselineHex(hTransExt); got != wantTransExtendedSHA256 {
+		t.Errorf("two_layer_translation_extended SHA-256 = %s, want %s", got, wantTransExtendedSHA256)
 	}
 }
 
@@ -490,12 +586,16 @@ func TestDenseCorpus6049MasksBaselineSHA256(t *testing.T) {
 		emitShape("B", s, r, r, clips)
 	}
 
-	// Group C: fill remaining masks to hit exact wantCorpusMasks (6,049) cleanly without
-	// breaking complete Tiles.Draw settlements.
+	// Group C: fill remaining masks with a fixed iteration bound so an empty-tile
+	// regression fails fast rather than spinning indefinitely.
 	if maskCount > wantCorpusMasks {
 		t.Fatalf("pre-tail corpus already produced %d masks > %d", maskCount, wantCorpusMasks)
 	}
-	for remIdx := 0; maskCount < wantCorpusMasks; remIdx++ {
+	const maxTailIters = 16
+	for remIdx := range maxTailIters {
+		if maskCount >= wantCorpusMasks {
+			break
+		}
 		need := wantCorpusMasks - maskCount
 		cols := min(need, 64)
 		wTail := cols * TileSize
@@ -540,5 +640,301 @@ func TestDenseCorpus6049MasksBaselineSHA256(t *testing.T) {
 	}
 	if gotOut != wantCorpusOutputSHA {
 		t.Errorf("corpus output SHA-256 = %s, want %s", gotOut, wantCorpusOutputSHA)
+	}
+}
+
+func baselineStressRowShape(mode int) *Shape {
+	p := new(Path)
+	var u, v float32
+	for i := range 2016 {
+		x, y := 8+654*float32(i)/2015, float32(300)
+		switch mode {
+		case 0, 1:
+			if i%5 == 0 {
+				y -= float32((43*i+7*(i/11))%13) / 2
+			}
+		case 2:
+			y -= float32((43*i+7*(i/11))%13) / 2
+		case 3:
+			// spikes only
+		}
+		if i%173 == 0 {
+			y = 300 - 2*float32(100+i%29)
+		}
+		if i == 0 {
+			p.MoveTo(x, y)
+		} else if mode == 0 {
+			p.LineTo(x, y)
+		} else {
+			d := (x - u) / 3
+			p.CubicTo(u+d, v, x-d, y, x, y)
+		}
+		u, v = x, y
+	}
+	op := Operation{
+		Path:      p,
+		Transform: Transform{Scale: 1},
+		Tolerance: 0.25,
+		Stroke:    &StrokeStyle{Width: 4, Join: JoinRound, Cap: CapRound},
+	}
+	s, ok := op.Shape()
+	if !ok {
+		panic("baselineStressRowShape failed")
+	}
+	return s
+}
+
+func TestDenseManifest6049FixedBaselineSHA256(t *testing.T) {
+	// Fixed 6,049-mask / 4,471,376-pixel deterministic manifest matching exact seed and
+	// shape-family counts without callback-driven loops:
+	//   Part 1: PCG(93,1217) (18 analytic + 2,304 union contours + 2,430 scaled strokes)
+	//           + 8 single-row stress full masks = 4,760 masks (4,037,200 pixels).
+	//   Part 2: PCG(1217,20261215) (1,288 near-coincident/partial/large-coord masks)
+	//           + 1 same-slope parallel strips mask = 1,289 masks (434,176 pixels).
+	//   Total : 6,049 complete Alpha8 masks (4,471,376 pixels).
+	const (
+		wantPart1Masks    = 4760
+		wantPart1Pixels   = 4_037_200
+		wantPart2Masks    = 1289
+		wantPart2Pixels   = 434_176
+		wantTotalMasks    = 6049
+		wantTotalPixels   = 4_471_376
+		wantManifestInSHA = "82bbd6d1b74d608bfe75ec9ff66850dbc56e3a3ba76f7b96f520b44cd066bd3f"
+		wantPart1OutSHA   = "89273b7ce1095df8ba15ce2c667a7a7514a535e256c915399a64766ebbd9aaba"
+		wantPart2OutSHA   = "1e256f807894f5ce2efcc9cc6bcc56e2149d6e5e68e628fa730d2828e8e64d9f"
+		wantTotalOutSHA   = "227903280a93f0b781e40da27be359a081328c38d49ce7709abd739765e8a8ae"
+	)
+
+	inHash := sha256.New()
+	p1Hash := sha256.New()
+	p2Hash := sha256.New()
+	totHash := sha256.New()
+
+	p1Masks, p1Pixels := 0, 0
+	p2Masks, p2Pixels := 0, 0
+
+	emitCov := func(part int, tag string, s *Shape, r image.Rectangle, useTiles bool) {
+		baselineHashFeedShape(inHash, tag, r, nil, s)
+		var out *image.Alpha
+		if useTiles {
+			tl := NewTiles(s, r)
+			out = image.NewAlpha(r)
+			tl.Draw(r, func(_ int, at image.Point, m *image.Alpha) {
+				for y := range m.Rect.Dy() {
+					copy(out.Pix[(at.Y-r.Min.Y+y)*out.Stride+(at.X-r.Min.X):], m.Pix[y*m.Stride:y*m.Stride+m.Rect.Dx()])
+				}
+			})
+			tl.Discard()
+		} else {
+			out = Coverage(s, r)
+		}
+		if out == nil || out.Rect.Dx() != r.Dx() || out.Rect.Dy() != r.Dy() {
+			t.Fatalf("%s failed to produce complete %v mask", tag, r)
+		}
+		if part == 1 {
+			px := baselineHashFeedAlpha(p1Hash, tag, p1Masks, r.Min, out)
+			baselineHashFeedAlpha(totHash, tag, p1Masks, r.Min, out)
+			p1Masks++
+			p1Pixels += px
+		} else {
+			px := baselineHashFeedAlpha(p2Hash, tag, p2Masks, r.Min, out)
+			baselineHashFeedAlpha(totHash, tag, wantPart1Masks+p2Masks, r.Min, out)
+			p2Masks++
+			p2Pixels += px
+		}
+	}
+
+	// Part 1a: 2 analytic counterexample families x 9 fixed viewports = 18 masks, 5,280 pixels.
+	analyticRects := []image.Rectangle{
+		image.Rect(0, 0, 64, 8), image.Rect(-4, 0, 60, 8), image.Rect(8, -2, 72, 6),
+		image.Rect(0, 0, 64, 8), image.Rect(-8, 0, 56, 8), image.Rect(4, 0, 68, 8),
+		image.Rect(0, 0, 32, 6), image.Rect(16, 0, 48, 6), image.Rect(32, 0, 64, 6),
+		image.Rect(0, 0, 32, 6), image.Rect(-6, 0, 26, 6), image.Rect(30, 0, 62, 6),
+		image.Rect(0, 0, 32, 6), image.Rect(12, 0, 44, 6), image.Rect(24, 0, 56, 6),
+		image.Rect(4, 0, 36, 6), image.Rect(0, 0, 16, 9), image.Rect(16, 0, 32, 9),
+	}
+	sAna0 := &Shape{}
+	for k := range 51 {
+		yc := (float64(k) + 0.5) / 51.0
+		sAna0.add(Pt{2, yc - 0.002}, Pt{62, yc - 0.001}, Pt{62, yc + 0.004}, Pt{2, yc + 0.003})
+	}
+	sAna0.add(Pt{10, 0}, Pt{40, 8}, Pt{40, 0}, Pt{10, 8})
+	sAna1 := &Shape{}
+	for k := range 32 {
+		y0 := 0.25 * float64(k)
+		sAna1.add(Pt{4, y0}, Pt{60, y0}, Pt{60, y0 + 0.1}, Pt{4, y0 + 0.1})
+		sAna1.add(Pt{-2, y0 + 0.05}, Pt{66, y0 + 0.2}, Pt{-2, y0 + 0.2})
+	}
+	for i, rr := range analyticRects {
+		sh := sAna0
+		if i >= 9 {
+			sh = sAna1
+		}
+		emitCov(1, "P1A", sh, rr, i%3 == 1)
+	}
+
+	// Part 1b: 256 dense contours from PCG(93, 1217) x 9 fixed viewports = 2,304 masks, 1,177,600 pixels.
+	rng1 := rand.New(rand.NewPCG(93, 1217))
+	contourRects := []image.Rectangle{
+		image.Rect(0, 0, 20, 20),
+		image.Rect(-4, -4, 20, 20),
+		image.Rect(8, 4, 40, 20),
+		image.Rect(12, -2, 28, 30),
+		image.Rect(-6, 8, 34, 20),
+		image.Rect(4, 6, 32, 26),
+		image.Rect(0, 12, 44, 22),
+		image.Rect(-2, 0, 34, 20),
+		image.Rect(16, 16, 36, 36),
+	}
+	for gi := range 256 {
+		s := unionScene(rng1)
+		// Mix simultaneous crossings, reversed twins, and boundary-spanning chords.
+		s.add(Pt{-8, 2}, Pt{48, 18}, Pt{-8, 18})
+		if gi%4 == 0 {
+			s.add(Pt{10, 4}, Pt{26, 20}, Pt{10, 20})
+			s.add(Pt{10, 4}, Pt{10, 20}, Pt{26, 20})
+		}
+		for ri, rr := range contourRects {
+			emitCov(1, "P1C", s, rr, ri == 8)
+		}
+	}
+
+	// Part 1c: 162 strokes (3 scales x 3 widths x 3 fractional phases x 6 shapes) x 15 fixed viewports
+	// = 2,430 masks, 1,134,000 pixels.
+	scales := []float64{1, 1.25, 2}
+	widths := []float64{0.25, 1, 4}
+	phases := []float64{0, 0.25, 0.625}
+	strokeRects := []image.Rectangle{
+		image.Rect(0, 0, 20, 20), image.Rect(10, 0, 30, 20), image.Rect(20, 10, 40, 30),
+		image.Rect(-4, 4, 16, 24), image.Rect(4, -4, 24, 16), image.Rect(12, 12, 32, 32),
+		image.Rect(0, 0, 30, 20), image.Rect(-5, 5, 25, 25), image.Rect(15, 0, 45, 20), image.Rect(0, 15, 30, 35),
+		image.Rect(0, 0, 25, 20), image.Rect(10, 5, 35, 25), image.Rect(-3, 8, 22, 28),
+		image.Rect(0, 0, 35, 10), image.Rect(8, 14, 43, 24),
+	}
+	for _, scVal := range scales {
+		for _, wVal := range widths {
+			for _, ph := range phases {
+				for shapeIdx := range 6 {
+					p := new(Path)
+					nVerts := 10 + shapeIdx*4
+					for vi := range nVerts {
+						x := float32(ph + 2 + float64(vi)*(42.0/float64(nVerts-1)) + (rng1.Float64()-0.5)*3.0)
+						y := float32(ph + 12 + 10*math.Sin(float64(vi)*0.8+float64(shapeIdx)))
+						if vi == 0 {
+							p.MoveTo(x, y)
+						} else if vi%3 == 0 {
+							p.CubicTo(x-2, y-3, x+2, y+3, x, y)
+						} else {
+							p.LineTo(x, y)
+						}
+					}
+					op := Operation{
+						Path:      p,
+						Transform: Transform{Scale: scVal, DX: ph, DY: ph},
+						Tolerance: 0.25,
+						Stroke:    &StrokeStyle{Width: wVal, Join: JoinRound, Cap: CapRound},
+					}
+					s, ok := op.Shape()
+					if !ok {
+						t.Fatal("P1S shape failed")
+					}
+					for ri, rr := range strokeRects {
+						emitCov(1, "P1S", s, rr, ri%5 == 0)
+					}
+				}
+			}
+		}
+	}
+
+	// Part 1d: 4 dense single-row stress inputs x (Coverage + two-stage Tiles.Draw)
+	// = 8 full 672x320 masks, 1,720,320 pixels.
+	rowRect := image.Rect(0, 0, 672, 320)
+	rowTop := image.Rect(0, 0, 672, 256)
+	rowBot := image.Rect(0, 256, 672, 320)
+	for mode := range 4 {
+		s := baselineStressRowShape(mode)
+		emitCov(1, "P1R", s, rowRect, false)
+		baselineHashFeedShape(inHash, "P1RT", rowRect, nil, s)
+		tl := NewTiles(s, rowRect)
+		tiled := image.NewAlpha(rowRect)
+		copyFn := func(_ int, at image.Point, m *image.Alpha) {
+			for y := range m.Rect.Dy() {
+				copy(tiled.Pix[(at.Y+y)*tiled.Stride+at.X:], m.Pix[y*m.Stride:y*m.Stride+m.Rect.Dx()])
+			}
+		}
+		tl.Draw(rowTop, copyFn)
+		tl.Draw(rowBot, copyFn)
+		tl.Discard()
+		px := baselineHashFeedAlpha(p1Hash, "P1RT", p1Masks, rowRect.Min, tiled)
+		baselineHashFeedAlpha(totHash, "P1RT", p1Masks, rowRect.Min, tiled)
+		p1Masks++
+		p1Pixels += px
+	}
+
+	// Part 2a: 184 near-coincident/partial/large-coord shapes from PCG(1217, 20261215) x 7 rects = 1,288 masks.
+	rng2 := rand.New(rand.NewPCG(1217, 20261215))
+	p2RectsMain := []image.Rectangle{
+		image.Rect(0, 0, 32, 16), image.Rect(-4, -4, 20, 20), image.Rect(4, 2, 24, 22),
+		image.Rect(8, 8, 24, 24), image.Rect(0, 12, 20, 24), image.Rect(6, 4, 24, 16),
+		image.Rect(10, 6, 26, 16),
+	}
+	p2RectsLast := []image.Rectangle{
+		image.Rect(0, 0, 32, 16), image.Rect(-4, -4, 20, 20), image.Rect(4, 2, 24, 22),
+		image.Rect(8, 8, 24, 24), image.Rect(0, 12, 20, 24), image.Rect(6, 4, 22, 12),
+		image.Rect(10, 6, 25, 14),
+	}
+	for gi := range 184 {
+		s := unionScene(rng2)
+		baseX := 4.0 + rng2.Float64()*20.0
+		// Near-coincident twin (1e-6 offset) and wide-coordinate sentinel segment.
+		s.add(Pt{baseX, 0.25}, Pt{baseX + 6.0, 18.0}, Pt{baseX + 1.0, 18.0})
+		s.add(Pt{baseX + 1e-6, 0.25}, Pt{baseX + 1.0, 18.0}, Pt{baseX + 6.0 + 1e-6, 18.0})
+		if gi%8 == 0 {
+			s.add(Pt{-50000, 1}, Pt{50000, 1}, Pt{50000, 9}, Pt{-50000, 9})
+		}
+		rects := p2RectsMain
+		if gi == 183 {
+			rects = p2RectsLast
+		}
+		for ri, rr := range rects {
+			emitCov(2, "P2N", s, rr, ri%3 == 0)
+		}
+	}
+
+	// Part 2b: 1 parallel same-slope dense strips mask (512 strips, 9 staggered start heights, 64x1 = 64 pixels).
+	sPar512 := &Shape{}
+	for i := range 512 {
+		yStart := float64(i%9) / 16.0
+		yEnd := min(1.0, yStart+0.35)
+		x0 := 1.0 + float64(i%37)*1.5
+		sPar512.add(Pt{x0, yStart}, Pt{x0 + 12.0, yStart}, Pt{x0 + 14.0, yEnd}, Pt{x0 + 2.0, yEnd})
+	}
+	emitCov(2, "P2P", sPar512, image.Rect(0, 0, 64, 1), false)
+
+	gotIn := baselineHex(inHash)
+	gotP1 := baselineHex(p1Hash)
+	gotP2 := baselineHex(p2Hash)
+	gotTot := baselineHex(totHash)
+	if p1Masks != wantPart1Masks || p1Pixels != wantPart1Pixels {
+		t.Fatalf("Part 1 counts = (%d masks, %d px), want (%d, %d)", p1Masks, p1Pixels, wantPart1Masks, wantPart1Pixels)
+	}
+	if p2Masks != wantPart2Masks || p2Pixels != wantPart2Pixels {
+		t.Fatalf("Part 2 counts = (%d masks, %d px), want (%d, %d)", p2Masks, p2Pixels, wantPart2Masks, wantPart2Pixels)
+	}
+	if p1Masks+p2Masks != wantTotalMasks || p1Pixels+p2Pixels != wantTotalPixels {
+		t.Fatalf("Total counts = (%d masks, %d px), want (%d, %d)",
+			p1Masks+p2Masks, p1Pixels+p2Pixels, wantTotalMasks, wantTotalPixels)
+	}
+	if gotIn != wantManifestInSHA {
+		t.Errorf("manifest input SHA-256 = %s, want %s", gotIn, wantManifestInSHA)
+	}
+	if gotP1 != wantPart1OutSHA {
+		t.Errorf("manifest part1 (4760) SHA-256 = %s, want %s", gotP1, wantPart1OutSHA)
+	}
+	if gotP2 != wantPart2OutSHA {
+		t.Errorf("manifest part2 (1289) SHA-256 = %s, want %s", gotP2, wantPart2OutSHA)
+	}
+	if gotTot != wantTotalOutSHA {
+		t.Errorf("manifest total (6049) SHA-256 = %s, want %s", gotTot, wantTotalOutSHA)
 	}
 }

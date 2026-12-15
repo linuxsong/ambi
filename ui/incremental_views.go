@@ -547,8 +547,9 @@ func (b *builder) buildViewNew(e *viewEntry, component Element, output uint64, o
 	// The builds containing the old one cannot be reused with it.
 	w.replaceBuild(old)
 	w.rebuiltViews++
-	// A view without output renders again whenever it is built.
-	c := &viewBuildCache{view: e.view, component: component, input: in, rendered: e.rendered, output: output, safe: b.tree == w.tree && el != nil, used: w.passSeq,
+	// A view without output renders again whenever it is built; cached component
+	// boundaries (including nil-output ForEach rows) retain their empty output.
+	c := &viewBuildCache{view: e.view, component: component, input: in, rendered: e.rendered, output: output, safe: b.tree == w.tree && (el != nil || component != nil), used: w.passSeq,
 		imageEpoch: imageResizes.Load()}
 	if component != nil {
 		c.valueBoundaries = 1

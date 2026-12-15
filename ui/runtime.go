@@ -2382,14 +2382,14 @@ func (w *windowRuntime) replayInterPass(ip *interPassRecord) {
 	}
 	for e := range ip.dirtyRowViews {
 		if w.views[e.view] == e {
-			w.dirtyView(e)
 			hadInvalidation = true
 		}
 	}
 	for use := range ip.dirtyRowComps {
 		if e := use.owner; e != nil && w.views[e.view] == e {
-			w.dirtyComponentSource(e.view, use.component, "", causeValueSet)
-			hadInvalidation = true
+			if _, ok := e.comps[use.component]; ok {
+				hadInvalidation = true
+			}
 		}
 	}
 	if hadInvalidation {
@@ -2433,7 +2433,7 @@ func (w *windowRuntime) finishSuccessInterPass(ip *interPassRecord) {
 	}
 	if !hasUnconsumedDirty {
 		for e := range ip.dirtyRowViews {
-			if w.views[e.view] == e && e.dirty {
+			if w.views[e.view] == e && (e.dirty || (e.build != nil && e.build.stale)) {
 				hasUnconsumedDirty = true
 				break
 			}
@@ -2449,9 +2449,11 @@ func (w *windowRuntime) finishSuccessInterPass(ip *interPassRecord) {
 	}
 	if !hasUnconsumedDirty {
 		for use := range ip.dirtyRowComps {
-			if e := use.owner; e != nil && w.views[e.view] == e && e.comps[use.component].dirty {
-				hasUnconsumedDirty = true
-				break
+			if e := use.owner; e != nil && w.views[e.view] == e {
+				if r, ok := e.comps[use.component]; ok && (r.dirty || (r.build != nil && r.build.stale)) {
+					hasUnconsumedDirty = true
+					break
+				}
 			}
 		}
 	}

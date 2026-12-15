@@ -1069,9 +1069,14 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 		b.errorf("incremental verification: repaint attempted while ForEach %s inputs changed", atScope(feScope))
 		return
 	}
+	rowKeys := keys
+	if !full {
+		rowKeys = make([]string, n)
+	}
 	seen := make(map[string]struct{}, n)
+	invalidKey := false
 	for i := range n {
-		var k string
+		k := ""
 		if full {
 			k = keys[i]
 		} else {
@@ -1079,17 +1084,62 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 		}
 		if k == "" {
 			b.errorf("ForEach key at index %d %s must not be empty", i, atScope(feScope))
+			invalidKey = true
 			continue
 		}
 		if strings.Contains(k, "/") {
 			b.errorf("ForEach key %q %s must not contain '/'", k, atScope(feScope))
+			invalidKey = true
 			continue
 		}
 		if _, dup := seen[k]; dup {
 			b.errorf("duplicate ForEach key %q %s", k, atScope(feScope))
+			invalidKey = true
 			continue
 		}
 		seen[k] = struct{}{}
+		if !full {
+			rowKeys[i] = k
+		}
+	}
+	if invalidKey {
+		return
+	}
+	checkRowKeys := func(want []*forEachRowEntry, countFmt, keyFmt string) bool {
+		if len(want) != n {
+			b.errorf(countFmt, atScope(feScope), len(want), n)
+			return false
+		}
+		for i := range n {
+			if want[i].key != rowKeys[i] {
+				b.errorf(keyFmt, atScope(feScope), i, want[i].key, rowKeys[i])
+				return false
+			}
+		}
+		return true
+	}
+	if w.verify != nil && w.verify.repaint {
+		if !checkRowKeys(
+			base.rows,
+			"incremental verification: repaint attempted while ForEach %s row count changed (%d -> %d)",
+			"incremental verification: repaint attempted while ForEach %s key at index %d changed (%q -> %q)",
+		) {
+			return
+		}
+	} else if w.verify != nil && !outerChanged {
+		if origBase := origS.replayBase(); origBase.valid {
+			if !checkRowKeys(
+				origBase.rows,
+				"incremental verification: ForEach %s row count changed (%d -> %d) without incremental update",
+				"incremental verification: ForEach %s key at index %d changed (%q -> %q) without incremental update",
+			) {
+				return
+			}
+		}
+	}
+
+	for i := range n {
+		k := rowKeys[i]
 		rowScope := joinID(feScope, k)
 
 		entry, mismatchDirty := base.selectRow(i, k, plan, outerChanged)

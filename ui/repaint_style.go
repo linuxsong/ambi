@@ -35,12 +35,13 @@ func samePaintDiv(a, b *DivElement) bool {
 }
 
 func (b *builder) reusePaintStyle(id string, p *preparedPaintStyle, sameSource bool, base *Style, state divStyleState) bool {
-	// Render and component outputs advance independently within a frame.
-	// An unrelated view rendering again must not invalidate this callback.
+	// Render, component, and local callback outputs advance independently
+	// within a frame. An unrelated view rendering again must not invalidate
+	// this callback.
 	owner := b.w.views[p.source.owner]
 	if sameSource && p.base == *base && p.state == state && themesEqual(p.theme, b.th) &&
 		(owner == nil || owner.output <= p.outputs) && b.componentOutputID <= p.outputs &&
-		b.enclosingOutput <= p.outputs &&
+		b.enclosingOutput <= p.outputs && (!b.inLocalCallback || b.localCallbackGen <= p.outputs) &&
 		(len(b.viewBuilds) == 0 || b.output() <= p.outputs) {
 		b.w.replayPreparedStyle(id)
 		return true

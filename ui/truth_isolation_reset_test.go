@@ -561,13 +561,36 @@ func (p *truthInterPassPaintProbe) Build(cx *Cx) Element {
 	return Text(fmt.Sprintf("comp:%d", *p.seen)).ID("ip-comp-txt")
 }
 
+type truthInterPassRowsComp struct {
+	ComponentBase
+	hostVal *Value[int]
+	val     *Value[int]
+	builds  *int
+}
+
+func (c *truthInterPassRowsComp) Build(cx *Cx) Element {
+	if c.hostVal != nil {
+		_ = c.hostVal.Get(cx)
+	}
+	if !cx.w.verifying() && !cx.w.rechecking {
+		*c.builds++
+	}
+	return Div().ID("ip-comp-rows").Child(
+		List("ip-crows", Slice([]string{"crow0"}, func(s string) string { return s }), func(rcx *Cx, s string, _ int) Element {
+			return Text(fmt.Sprintf("%s:%d", s, c.val.Get(rcx))).ID("ip-crow0")
+		}).RowHeight(20).Height(20),
+	)
+}
+
 func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 	t.Run("SevenInterPassMutationsSurvivePassFailureAndAutoSchedule", func(t *testing.T) {
-		var viewVal, compVal, rowVal, derivedSrc, paintDirty Value[int]
+		var viewVal, compVal, hostRowVal, rowVal, compRowVal, derivedSrc, paintDirty Value[int]
 		var paintColor Value[Color]
 		viewVal.Set(1)
 		compVal.Set(1)
+		hostRowVal.Set(1)
 		rowVal.Set(1)
+		compRowVal.Set(1)
 		derivedSrc.Set(1)
 		paintColor.Set(RGB(0x112233))
 		paintDirty.Set(1)
@@ -578,6 +601,9 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 		failPass1 := false
 		cleanRenders := 0
 		rootRenders := 0
+		rowsRenders := 0
+		rowsCompViewRenders := 0
+		rowsCompBuilds := 0
 		watchRenders := 0
 		compValSeen := 0
 		ipNeedsFrameHook := false
@@ -601,11 +627,21 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 			return Div().ID("ip-comp-host").Child(compProbe)
 		})}
 		rowsView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			if !cx.w.verifying() && !cx.w.rechecking {
+				rowsRenders++
+			}
 			return Div().ID("ip-rows-host").Child(
 				List("ip-rows", Slice([]string{"row0"}, func(s string) string { return s }), func(cx *Cx, s string, _ int) Element {
 					return Text(fmt.Sprintf("%s:%d", s, rowVal.Get(cx))).ID("ip-row0")
 				}).RowHeight(20).Height(20),
 			)
+		})}
+		rowsComp := &truthInterPassRowsComp{hostVal: &hostRowVal, val: &compRowVal, builds: &rowsCompBuilds}
+		rowsCompView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			if !cx.w.verifying() && !cx.w.rechecking {
+				rowsCompViewRenders++
+			}
+			return Div().ID("ip-crows-host").Child(rowsComp)
 		})}
 		paintView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
 			return Div().ID("ip-paint-box").Size(20).Background(RGB(0x112233)).PaintStyle(func(at FrameClock, s *Style) {
@@ -628,8 +664,9 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 						viewVal.Set(2)
 						// 3) Value.Set read by Component (inside Observed host)
 						compVal.Set(2)
-						// 4) Value.Set read by ForEach valueRows (inside Observed host)
+						// 4) Value.Set read by ForEach/List valueRows (inside Observed host view and component)
 						rowVal.Set(2)
+						compRowVal.Set(2)
 						// 5) Derived upstream read by Observed view
 						derivedSrc.Set(2)
 						// 6) valuePaint fast-path update (verified in scene.Quads)
@@ -660,6 +697,7 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 				Embed(valView),
 				Embed(compHostView),
 				Embed(rowsView),
+				Embed(rowsCompView),
 				Embed(obsDerivedView),
 				Embed(paintView),
 				Embed(watchView),
@@ -671,13 +709,17 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 		noErrors(t, h)
 		var missingValueRows bool
 		h.do(func() {
-			missingValueRows = h.w.values.rows[valueReaderKey{view: rowsView, phase: valueRows}] == nil
+			missingValueRows = h.w.values.rows[valueReaderKey{view: rowsView, phase: valueRows}] == nil ||
+				h.w.values.rows[valueReaderKey{view: rowsCompView, target: rowsComp, phase: valueRows}] == nil
 		})
 		if missingValueRows {
-			t.Fatal("expected rowsView List row to register valueRows subscription")
+			t.Fatal("expected rowsView and rowsComp List rows to register valueRows subscriptions")
 		}
 		cleanBefore := cleanRenders
 		rootBefore := rootRenders
+		rowsBefore := rowsRenders
+		rowsCompViewBefore := rowsCompViewRenders
+		rowsCompBefore := rowsCompBuilds
 		watchBefore := watchRenders
 
 		// Change watch size while failPass1 is armed (invalidating only watchView, not root):
@@ -719,6 +761,29 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 		}
 		if got := truthFindNode(h, "ip-row0").text; got != "row0:2" {
 			t.Fatalf("inter-pass ForEach valueRows lost: got %q", got)
+		}
+		if got := truthFindNode(h, "ip-crow0").text; got != "crow0:2" {
+			t.Fatalf("inter-pass component valueRows lost: got %q", got)
+		}
+		if !h.w.verifyNotify && rowsRenders != rowsBefore {
+			t.Fatalf("rowsView re-rendered unexpectedly across valueRows recovery: %d -> %d", rowsBefore, rowsRenders)
+		}
+		if !h.w.verifyNotify && (rowsCompViewRenders != rowsCompViewBefore || rowsCompBuilds != rowsCompBefore) {
+			t.Fatalf("component host re-rendered/rebuilt unexpectedly across valueRows recovery: view %d->%d comp %d->%d",
+				rowsCompViewBefore, rowsCompViewRenders, rowsCompBefore, rowsCompBuilds)
+		}
+		var dirtyHostErr string
+		h.do(func() {
+			if re := h.w.views[rowsView]; re == nil || re.dirty {
+				dirtyHostErr = "expected rowsView e.dirty=false after valueRows recovery"
+				return
+			}
+			if ce := h.w.views[rowsCompView]; ce == nil || ce.dirty || ce.comps[rowsComp].dirty {
+				dirtyHostErr = "expected rowsCompView/rowsComp dirty=false after valueRows recovery"
+			}
+		})
+		if dirtyHostErr != "" {
+			t.Fatal(dirtyHostErr)
 		}
 		if got := truthFindNode(h, "ip-drv-txt").text; got != "drv:20" {
 			t.Fatalf("inter-pass Derived Observed update lost: got %q", got)

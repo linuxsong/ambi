@@ -383,36 +383,159 @@ func (c *testDelayedLayerComp) Build(cx *Cx) Element {
 
 func TestDelayedLayerPaintStylesRejectsUpdatedComponentOutput(t *testing.T) {
 	eachVerifyMode(t, func(t *testing.T, verify bool) {
-		var ver2 Value[int]
-		ver2.Set(10)
-		var calls2 []int
-		var viewRenders2 int
-		comp2 := &testDelayedLayerComp{ver: &ver2, calls: &calls2}
-		root2 := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-			viewRenders2++
-			return Div().ID("root").Column().AlignItems(Start).Child(comp2)
-		})}
-		h2 := NewHeadless(root2, HeadlessOptions{Width: 200, Height: 120, verifyIncremental: verify})
-		defer h2.Close()
-		noErrors(t, h2)
-		rendersBefore := viewRenders2
-		// Hover ONLY root/host/pop so tryPaintFrame deterministically records w.paintStyles["root/host/pop"]
-		// with p.outputs == oldOutputs before falling back; Pass 0 OnSizeChange then bumps ver2=20, causing
-		// comp2 to rebuild in Pass 1 with the exact same DivElement (samePaintDiv == true) and higher output.
-		h2.do(func() {
-			h2.w.state("root/host/pop").setHovered(true)
-			h2.w.markPaintState("root/host/pop")
+		t.Run("ComponentDelayedLayer", func(t *testing.T) {
+			var ver2 Value[int]
+			ver2.Set(10)
+			var calls2 []int
+			var viewRenders2 int
+			comp2 := &testDelayedLayerComp{ver: &ver2, calls: &calls2}
+			root2 := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				viewRenders2++
+				return Div().ID("root").Column().AlignItems(Start).Child(comp2)
+			})}
+			h2 := NewHeadless(root2, HeadlessOptions{Width: 200, Height: 120, verifyIncremental: verify})
+			defer h2.Close()
+			noErrors(t, h2)
+			rendersBefore := viewRenders2
+			// Hover ONLY root/host/pop so tryPaintFrame deterministically records w.paintStyles["root/host/pop"]
+			// with p.outputs == oldOutputs before falling back; Pass 0 OnSizeChange then bumps ver2=20, causing
+			// comp2 to rebuild in Pass 1 with the exact same DivElement (samePaintDiv == true) and higher output.
+			h2.do(func() {
+				h2.w.state("root/host/pop").setHovered(true)
+				h2.w.markPaintState("root/host/pop")
+			})
+			noErrors(t, h2)
+			if !h2.w.verifyNotify && viewRenders2 != rendersBefore {
+				t.Fatalf("root2 View unexpectedly rerendered (%d -> %d), want component-only rebuild", rendersBefore, viewRenders2)
+			}
+			if len(calls2) < 2 || calls2[0] != 10 || calls2[len(calls2)-1] != 20 {
+				t.Fatalf("deferredLayer paintStyles reused stale component output or skipped tryPaintFrame record: calls=%v", calls2)
+			}
+			if !h2.w.verifyNotify && len(calls2) != 2 {
+				t.Fatalf("unexpected HoverStyle evaluation count: calls=%v, want [10 20]", calls2)
+			}
 		})
-		noErrors(t, h2)
-		if !h2.w.verifyNotify && viewRenders2 != rendersBefore {
-			t.Fatalf("root2 View unexpectedly rerendered (%d -> %d), want component-only rebuild", rendersBefore, viewRenders2)
+
+		colorForVer := func(v int) Color {
+			if v == 20 {
+				return RGB(0x202020)
+			}
+			return RGB(0x101010)
 		}
-		if len(calls2) < 2 || calls2[0] != 10 || calls2[len(calls2)-1] != 20 {
-			t.Fatalf("deferredLayer paintStyles reused stale component output or skipped tryPaintFrame record: calls=%v", calls2)
-		}
-		if !h2.w.verifyNotify && len(calls2) != 2 {
-			t.Fatalf("unexpected HoverStyle evaluation count: calls=%v, want [10 20]", calls2)
-		}
+
+		t.Run("ListRowDirectDeclaration", func(t *testing.T) {
+			var ver Value[int]
+			ver.Set(10)
+			var calls []int
+			var viewRenders int
+			var lastVer int
+			itemDiv := Div().ID("item").Width(48).Height(24).Background(RGB(0x223344)).
+				HoverStyle(func(s *Style) {
+					calls = append(calls, lastVer)
+					s.Width(96).Background(colorForVer(lastVer))
+				}).
+				OnSizeChange(func(_ *Cx, sz Size) {
+					if sz.Width == 96 && ver.value == 10 {
+						ver.Set(20)
+					}
+				})
+			root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				if !cx.w.verifying() && !cx.w.rechecking {
+					viewRenders++
+				}
+				return Div().ID("root").Column().AlignItems(Start).Child(
+					List("lst", Slice([]string{"r0"}, func(s string) string { return s }), func(cx *Cx, _ string, _ int) Element {
+						lastVer = ver.Get(cx)
+						return Div().Row().AlignItems(Start).Child(itemDiv)
+					}).RowHeight(32).Width(200).Height(80),
+				)
+			})}
+			h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+			rendersBefore := viewRenders
+
+			const targetID = "root/lst/r0/item"
+			h.do(func() {
+				h.w.state(targetID).setHovered(true)
+				h.w.markPaintState(targetID)
+			})
+			noErrors(t, h)
+			if !h.w.verifyNotify && viewRenders != rendersBefore {
+				t.Fatalf("Observed List host unexpectedly rerendered (%d -> %d)", rendersBefore, viewRenders)
+			}
+			if len(calls) == 0 || calls[len(calls)-1] != 20 {
+				t.Fatalf("List direct row reused stale paintStyle across localCallbackGen advance: calls=%v", calls)
+			}
+			var bgErr string
+			h.do(func() {
+				n := h.w.presented.byID.get(targetID)
+				if n == nil || n.style.bg != RGB(0x202020) {
+					bgErr = fmt.Sprintf("List row background = %+v, want %+v", n, RGB(0x202020))
+				}
+			})
+			if bgErr != "" {
+				t.Fatal(bgErr)
+			}
+		})
+
+		t.Run("ListRowDelayedLayer", func(t *testing.T) {
+			var ver Value[int]
+			ver.Set(10)
+			var calls []int
+			var viewRenders int
+			var lastVer int
+			pop := Div().ID("pop").Width(48).Height(24).Background(RGB(0x223344)).
+				HoverStyle(func(s *Style) {
+					calls = append(calls, lastVer)
+					s.Width(96).Background(colorForVer(lastVer))
+				}).
+				OnSizeChange(func(_ *Cx, sz Size) {
+					if sz.Width == 96 && ver.value == 10 {
+						ver.Set(20)
+					}
+				})
+			root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				if !cx.w.verifying() && !cx.w.rechecking {
+					viewRenders++
+				}
+				return Div().ID("root").Column().AlignItems(Start).Child(
+					List("lst", Slice([]string{"r0"}, func(s string) string { return s }), func(cx *Cx, _ string, _ int) Element {
+						lastVer = ver.Get(cx)
+						return Div().ID("anchor").Width(48).Height(24).Child(
+							Anchored(pop).Position(10, 10),
+						)
+					}).RowHeight(32).Width(200).Height(80),
+				)
+			})}
+			h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 140, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+			rendersBefore := viewRenders
+
+			const targetID = "root/lst/r0/anchor/pop"
+			h.do(func() {
+				h.w.state(targetID).setHovered(true)
+				h.w.markPaintState(targetID)
+			})
+			noErrors(t, h)
+			if !h.w.verifyNotify && viewRenders != rendersBefore {
+				t.Fatalf("Observed List host unexpectedly rerendered (%d -> %d)", rendersBefore, viewRenders)
+			}
+			if len(calls) == 0 || calls[len(calls)-1] != 20 {
+				t.Fatalf("List delayed layer reused stale paintStyle across localCallbackGen advance: calls=%v", calls)
+			}
+			var bgErr string
+			h.do(func() {
+				n := h.w.presented.byID.get(targetID)
+				if n == nil || n.style.bg != RGB(0x202020) {
+					bgErr = fmt.Sprintf("List delayed layer background = %+v, want %+v", n, RGB(0x202020))
+				}
+			})
+			if bgErr != "" {
+				t.Fatal(bgErr)
+			}
+		})
 	})
 }
 
@@ -1435,6 +1558,127 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 			errs := h.Errors()[errCursor:]
 			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "incremental verification") {
 				t.Fatalf("expected unnotified rowVersion bump on repaint to be rejected, got %v", errs)
+			}
+		})
+
+		t.Run("NilRowsUnnotifiedSwapOnRepaint", func(t *testing.T) {
+			km := &v11SwapKeyedModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
+			var paintColor Value[Color]
+			paintColor.Set(RGB(0x112233))
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					ForEach[string](km, func(*Cx, string) Element { return nil }).ID("fe"),
+					Canvas(func(p *Painter) {
+						p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+					}).ID("cv").Size(16),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+
+			errCursor := len(h.Errors())
+			h.do(func() {
+				km.items[0], km.items[1] = km.items[1], km.items[0]
+				paintColor.Set(RGB(0x334455))
+			})
+			h.Settle()
+			errs := h.Errors()[errCursor:]
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "incremental verification") {
+				t.Fatalf("expected nil-row unnotified swap on repaint to be rejected, got %v", errs)
+			}
+		})
+
+		t.Run("NilRowsUnnotifiedRemoveOnRepaint", func(t *testing.T) {
+			km := &v11SwapKeyedModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
+			var paintColor Value[Color]
+			paintColor.Set(RGB(0x112233))
+			root := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					ForEach[string](km, func(*Cx, string) Element { return nil }).ID("fe"),
+					Canvas(func(p *Painter) {
+						p.FillRect(0, 0, 16, 16, paintColor.Get(p))
+					}).ID("cv").Size(16),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+
+			errCursor := len(h.Errors())
+			h.do(func() {
+				km.items = km.items[:1]
+				paintColor.Set(RGB(0x334455))
+			})
+			h.Settle()
+			errs := h.Errors()[errCursor:]
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "incremental verification") {
+				t.Fatalf("expected nil-row unnotified remove on repaint to be rejected, got %v", errs)
+			}
+		})
+
+		t.Run("NilRowsUnnotifiedMutationDuringFullBuild", func(t *testing.T) {
+			for _, op := range []string{"swap", "remove"} {
+				t.Run(op, func(t *testing.T) {
+					km := &v11SwapKeyedModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
+					var sibVal Value[int]
+					sibVal.Set(0)
+					sibView := newView(func(cx *Cx) Element {
+						return Text(fmt.Sprint(sibVal.Get(cx))).ID("sib")
+					})
+					feView := newView(func(*Cx) Element {
+						return Div().ID("fe-host").Child(
+							ForEach[string](km, func(*Cx, string) Element { return nil }).ID("fe"),
+						)
+					})
+					root := newView(func(*Cx) Element {
+						return Div().ID("root").Column().Child(Embed(sibView), Embed(feView))
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+					defer h.Close()
+					noErrors(t, h)
+
+					errCursor := len(h.Errors())
+					h.do(func() {
+						if op == "swap" {
+							km.items[0], km.items[1] = km.items[1], km.items[0]
+						} else {
+							km.items = km.items[:1]
+						}
+						sibVal.Set(1)
+					})
+					h.Settle()
+					errs := h.Errors()[errCursor:]
+					if len(errs) == 0 || !strings.Contains(errs[0].Error(), "incremental verification") {
+						t.Fatalf("expected nil-row unnotified %s during incremental build to be rejected, got %v", op, errs)
+					}
+				})
+			}
+		})
+
+		t.Run("NilRowsNotifiedSwapSucceeds", func(t *testing.T) {
+			m := NewModel(func(it string) string { return it }, "k0", "k1")
+			var sibVal Value[int]
+			sibVal.Set(0)
+			root := newView(func(cx *Cx) Element {
+				return Div().ID("root").Column().Child(
+					Text(fmt.Sprint(sibVal.Get(cx))).ID("sib"),
+					ForEach(m, func(*Cx, string) Element { return nil }).ID("fe"),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+
+			h.do(func() { m.Swap(0, 1) })
+			h.Settle()
+			noErrors(t, h)
+
+			h.do(func() { sibVal.Set(1) })
+			h.Settle()
+			noErrors(t, h)
+			if got := truthFindNode(h, "root/sib").text; got != "1" {
+				t.Fatalf("sib text = %q, want 1", got)
 			}
 		})
 	})
@@ -2804,28 +3048,64 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				t.Run("SingleParentHundredLocalUpdatesThenHoverRepaint", func(t *testing.T) {
 					var val Value[int]
 					val.Set(0)
-					singleComp := &boundaryCallback{build: func(cx *Cx) Element {
-						return Text(fmt.Sprint(val.Get(cx))).ID("single-val")
+					childComp := &boundaryCallback{build: func(*Cx) Element {
+						return Text("child-ok").ID("child-ok")
+					}}
+					parentComp := &boundaryCallback{build: func(cx *Cx) Element {
+						return Div().ID("p-box").Child(
+							Text(fmt.Sprint(val.Get(cx))).ID("single-val"),
+							childComp,
+						)
 					}}
 					root := newView(func(*Cx) Element {
 						return Div().ID("root").Column().Child(
 							Div().ID("hover-box").Size(24).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
 								s.Background(RGB(0x66cc99))
 							}),
-							singleComp,
+							parentComp,
 						)
 					})
 					h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 220, verifyIncremental: mode.verify})
 					defer h.Close()
 					noErrors(t, h)
 
+					var prevParentOut uint64
+					h.do(func() {
+						re := h.w.views[root]
+						prevParentOut = re.comps[parentComp].output
+					})
 					for i := 1; i <= 100; i++ {
 						h.do(func() { val.Set(i) })
 						h.Settle()
 						noErrors(t, h)
+						var stepErr string
+						h.do(func() {
+							re := h.w.views[root]
+							rp := re.comps[parentComp]
+							rc := re.comps[childComp]
+							if rp.output <= prevParentOut {
+								stepErr = fmt.Sprintf("step %d parentOutput did not advance (%d -> %d)", i, prevParentOut, rp.output)
+								return
+							}
+							if rc.parentOutput != rp.output {
+								stepErr = fmt.Sprintf("step %d child parentOutput = %d, want %d", i, rc.parentOutput, rp.output)
+								return
+							}
+							if len(h.w.componentSites) != 0 {
+								stepErr = fmt.Sprintf("step %d allocated unexpected componentSites: %d", i, len(h.w.componentSites))
+								return
+							}
+							prevParentOut = rp.output
+						})
+						if stepErr != "" {
+							t.Fatal(stepErr)
+						}
 					}
-					if got := truthFindNode(h, "root/single-val").text; got != "100" {
+					if got := truthFindNode(h, "root/p-box/single-val").text; got != "100" {
 						t.Fatalf("after 100 local updates text = %q, want 100", got)
+					}
+					if got := truthFindNode(h, "root/p-box/child-ok").text; got != "child-ok" {
+						t.Fatalf("child component text = %q, want child-ok", got)
 					}
 					if err := h.Hover("root/hover-box"); err != nil {
 						t.Fatal(err)

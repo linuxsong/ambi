@@ -3188,81 +3188,194 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 		})
 
 		t.Run("N13d_RowUpdateIdentityGuardSkipsRetiredAndCollidesOnMismatch", func(t *testing.T) {
-			m := NewModel(func(it string) string { return it }, "r0", "r1")
-			var r0Val, r1Val Value[string]
-			r0Val.Set("v0")
-			r1Val.Set("keep1")
-			r0Builds := 0
+			t.Run("RetiredRemovedSkippedWithoutFallback", func(t *testing.T) {
+				m := NewModel(func(it string) string { return it }, "r0", "r1")
+				var r0Val, r1Val Value[string]
+				r0Val.Set("v0")
+				r1Val.Set("keep1")
+				r0Builds := 0
 
-			root := newView(func(*Cx) Element {
-				return Div().ID("root").Column().Child(
-					ForEach(m, func(cx *Cx, k string) Element {
-						if k == "r0" {
+				root := newView(func(*Cx) Element {
+					return Div().ID("root").Column().Child(
+						ForEach(m, func(cx *Cx, k string) Element {
+							if k == "r0" {
+								if !cx.w.verifying() && !cx.w.rechecking {
+									r0Builds++
+								}
+								return Text(r0Val.Get(cx)).ID("lbl")
+							}
+							return Text(r1Val.Get(cx)).ID("lbl")
+						}).ID("fe"),
+					)
+				})
+				h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: verify})
+				defer h.Close()
+				noErrors(t, h)
+
+				var dropCache *viewBuildCache
+				var feSlot *forEachSlot
+				h.do(func() {
+					for _, s := range h.w.forEaches {
+						if s.slotKey.scope == "root/fe" {
+							feSlot = s
+							dropCache = s.committedByKey["r1"].committedCache
+							break
+						}
+					}
+				})
+				if feSlot == nil || dropCache == nil {
+					t.Fatal("missing initial ForEach/r1 caches")
+				}
+
+				h.do(func() { m.Remove(1, 1) })
+				h.Settle()
+				noErrors(t, h)
+
+				var rootBefore, feBefore *viewBuildCache
+				var passBefore uint64
+				h.do(func() {
+					rootBefore = h.w.views[root].build
+					feBefore = feSlot.committedBuilt.build
+					passBefore = h.w.passSeq
+				})
+				r0BeforeSkip := r0Builds
+				h.do(func() {
+					r0Val.Set("v2")
+					feBefore.inner = append([]*viewBuildCache{dropCache}, feBefore.inner...)
+				})
+				h.Settle()
+				noErrors(t, h)
+				if got := truthFindNode(h, "root/fe/r0/lbl").text; got != "v2" {
+					t.Fatalf("after retired removed skip, r0 = %q, want v2", got)
+				}
+				if !h.w.verifyNotify && r0Builds != r0BeforeSkip+1 {
+					t.Fatalf("retired removed cache caused extra/missing build on r0: %d -> %d", r0BeforeSkip, r0Builds)
+				}
+				var identityErr string
+				h.do(func() {
+					if h.w.views[root].build != rootBefore || feSlot.committedBuilt.build != feBefore {
+						identityErr = "retired removed cache triggered unintended fallback cache replacement"
+						return
+					}
+					if !h.w.verifyNotify && h.w.passSeq != passBefore+1 {
+						identityErr = fmt.Sprintf("expected passSeq advance by 1, got %d -> %d", passBefore, h.w.passSeq)
+						return
+					}
+					if len(feBefore.inner) != 0 {
+						identityErr = fmt.Sprintf("expected feCache.inner clean, got %v", feBefore.inner)
+					}
+				})
+				if identityErr != "" {
+					t.Fatal(identityErr)
+				}
+			})
+
+			t.Run("SupersededCacheSkippedWithoutFallback", func(t *testing.T) {
+				m := NewModel(func(it string) string { return it }, "r0")
+				var r0Val Value[string]
+				r0Val.Set("v0")
+				r0Builds := 0
+
+				root := newView(func(*Cx) Element {
+					return Div().ID("root").Column().Child(
+						ForEach(m, func(cx *Cx, _ string) Element {
 							if !cx.w.verifying() && !cx.w.rechecking {
 								r0Builds++
 							}
 							return Text(r0Val.Get(cx)).ID("lbl")
-						}
-						return Text(r1Val.Get(cx)).ID("lbl")
-					}).ID("fe"),
-				)
-			})
-			h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: verify})
-			defer h.Close()
-			noErrors(t, h)
+						}).ID("fe"),
+					)
+				})
+				h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: verify})
+				defer h.Close()
+				noErrors(t, h)
 
-			var dropCache, oldR0Cache *viewBuildCache
-			var feSlot *forEachSlot
-			h.do(func() {
-				for _, s := range h.w.forEaches {
-					if s.slotKey.scope == "root/fe" {
-						feSlot = s
-						dropCache = s.committedByKey["r1"].committedCache
-						oldR0Cache = s.committedByKey["r0"].committedCache
-						break
+				var oldR0Cache *viewBuildCache
+				var feSlot *forEachSlot
+				h.do(func() {
+					for _, s := range h.w.forEaches {
+						if s.slotKey.scope == "root/fe" {
+							feSlot = s
+							oldR0Cache = s.committedByKey["r0"].committedCache
+							break
+						}
 					}
+				})
+				if feSlot == nil || oldR0Cache == nil {
+					t.Fatal("missing initial r0 cache")
+				}
+
+				h.do(func() { r0Val.Set("v1") })
+				h.Settle()
+				noErrors(t, h)
+
+				var rootBefore, feBefore *viewBuildCache
+				var passBefore uint64
+				h.do(func() {
+					rootBefore = h.w.views[root].build
+					feBefore = feSlot.committedBuilt.build
+					passBefore = h.w.passSeq
+				})
+				r0BeforeSkip := r0Builds
+				h.do(func() {
+					r0Val.Set("v2")
+					feBefore.inner = append([]*viewBuildCache{oldR0Cache}, feBefore.inner...)
+				})
+				h.Settle()
+				noErrors(t, h)
+				if got := truthFindNode(h, "root/fe/r0/lbl").text; got != "v2" {
+					t.Fatalf("after superseded skip, r0 = %q, want v2", got)
+				}
+				if !h.w.verifyNotify && r0Builds != r0BeforeSkip+1 {
+					t.Fatalf("superseded cache caused extra/missing build on r0: %d -> %d", r0BeforeSkip, r0Builds)
+				}
+				var identityErr string
+				h.do(func() {
+					if h.w.views[root].build != rootBefore || feSlot.committedBuilt.build != feBefore {
+						identityErr = "superseded cache triggered unintended fallback cache replacement"
+						return
+					}
+					if !h.w.verifyNotify && h.w.passSeq != passBefore+1 {
+						identityErr = fmt.Sprintf("expected passSeq advance by 1, got %d -> %d", passBefore, h.w.passSeq)
+						return
+					}
+					if len(feBefore.inner) != 0 {
+						identityErr = fmt.Sprintf("expected feCache.inner clean, got %v", feBefore.inner)
+					}
+				})
+				if identityErr != "" {
+					t.Fatal(identityErr)
 				}
 			})
-			if feSlot == nil || dropCache == nil || oldR0Cache == nil {
-				t.Fatal("missing initial ForEach caches")
-			}
 
-			// Retire r1 via splice removal and supersede oldR0Cache via a normal update.
-			h.do(func() { m.Remove(1, 1) })
-			h.Settle()
-			noErrors(t, h)
-			h.do(func() { r0Val.Set("v1") })
-			h.Settle()
-			noErrors(t, h)
+			t.Run("WinningMappingContradictionFallsBackViaCollision", func(t *testing.T) {
+				if verify {
+					t.Skip("whitebox cache contradiction bypasses pre-pass verify check")
+				}
+				m := NewModel(func(it string) string { return it }, "r0")
+				var r0Val Value[string]
+				r0Val.Set("v0")
+				root := newView(func(*Cx) Element {
+					return Div().ID("root").Column().Child(
+						ForEach(m, func(cx *Cx, _ string) Element {
+							return Text(r0Val.Get(cx)).ID("lbl")
+						}).ID("fe"),
+					)
+				})
+				h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: false})
+				defer h.Close()
+				noErrors(t, h)
 
-			// Inject both retired (removed + superseded) caches into d.inner alongside a real update to r0.
-			r0BeforeSkip := r0Builds
-			h.do(func() {
-				feCache := feSlot.committedBuilt.build
-				r0Val.Set("v2")
-				feCache.inner = append([]*viewBuildCache{dropCache, oldR0Cache}, feCache.inner...)
-			})
-			h.Settle()
-			noErrors(t, h)
-			if got := truthFindNode(h, "root/fe/r0/lbl").text; got != "v2" {
-				t.Fatalf("after retired-cache skip, r0 = %q, want v2", got)
-			}
-			if !h.w.verifyNotify && r0Builds != r0BeforeSkip+1 {
-				t.Fatalf("retired caches caused extra/missing build on r0: %d -> %d", r0BeforeSkip, r0Builds)
-			}
-			var cleanAfterSkip bool
-			h.do(func() {
-				cleanAfterSkip = len(feSlot.committedBuilt.build.inner) == 0
-			})
-			if !cleanAfterSkip {
-				t.Fatal("expected feCache.inner clean after skipping retired entries")
-			}
-
-			// Winning cache contradiction (e.comps[comp].build != rc) must fall back via collision(), never drop dirty update.
-			if !verify {
-				var mismatchErr string
+				var feSlot *forEachSlot
 				var oldRootBuild *viewBuildCache
+				var mismatchErr string
 				h.do(func() {
+					for _, s := range h.w.forEaches {
+						if s.slotKey.scope == "root/fe" {
+							feSlot = s
+							break
+						}
+					}
 					re := h.w.views[root]
 					oldRootBuild = re.build
 					r0Entry := feSlot.committedByKey["r0"]
@@ -3270,8 +3383,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 					cur := re.comps[r0Entry.comp]
 					cur.build = &viewBuildCache{}
 					re.comps[r0Entry.comp] = cur
-					feCache := feSlot.committedBuilt.build
-					if !slices.Contains(feCache.inner, r0Entry.committedCache) {
+					if !slices.Contains(feSlot.committedBuilt.build.inner, r0Entry.committedCache) {
 						mismatchErr = "missing active r0 cache in feCache.inner before collision check"
 					}
 				})
@@ -3293,7 +3405,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				if !healed || !rootFallback {
 					t.Fatalf("expected collision fallback to rebuild root and heal mapping (healed=%v rootFallback=%v)", healed, rootFallback)
 				}
-			}
+			})
 		})
 
 		t.Run("N14_OuterAndInnerSimultaneousSwitchPartialKeyOverlapSkipsRemovedAndRebuildsKept", func(t *testing.T) {

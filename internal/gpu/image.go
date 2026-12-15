@@ -106,7 +106,7 @@ func (c *Context) image(img *scene.Image) (*imageEntry, error) {
 	// need no 256-byte alignment); wgpu copies pixels before returning.
 	dst := webgpu.TextureCopy{Texture: e.texture}
 	layout := webgpu.TextureDataLayout{BytesPerRow: uint32(src.Stride), RowsPerImage: uint32(h)}
-	c.device.WriteTexture(dst, src.Pix[start:start+size], layout, extent)
+	c.draw.WriteTexture(dst, src.Pix[start:start+size], layout, extent)
 
 	e.version, e.lastUsed = img.Version, ic.frame
 	ic.lru.MoveToFront(e.elem)
@@ -120,7 +120,7 @@ func (c *Context) makeImage(key uint64, extent webgpu.Extent3D) (*imageEntry, er
 	if _, err := c.sampler(); err != nil {
 		return nil, err
 	}
-	tex := c.device.CreateTexture(webgpu.TextureDescriptor{
+	tex := c.draw.CreateTexture(webgpu.TextureDescriptor{
 		Label:  "image",
 		Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding,
 		Size:   extent,
@@ -129,9 +129,9 @@ func (c *Context) makeImage(key uint64, extent webgpu.Extent3D) (*imageEntry, er
 	if tex == 0 {
 		return nil, c.faultOr("gpu: image texture creation failed")
 	}
-	view := c.device.CreateTextureView(tex)
+	view := c.draw.CreateTextureView(tex)
 	if view == 0 {
-		c.device.ReleaseTexture(tex)
+		c.draw.ReleaseTexture(tex)
 		return nil, c.faultOr("gpu: image view creation failed")
 	}
 	e := &imageEntry{
@@ -165,15 +165,15 @@ func (c *Context) trimImages() {
 func (c *Context) evictImage(e *imageEntry) {
 	ic := &c.cache
 	if e.group != 0 {
-		c.device.ReleaseBindGroup(e.group)
+		c.draw.ReleaseBindGroup(e.group)
 		e.group = 0
 	}
 	if e.nearestGroup != 0 {
-		c.device.ReleaseBindGroup(e.nearestGroup)
+		c.draw.ReleaseBindGroup(e.nearestGroup)
 		e.nearestGroup = 0
 	}
-	c.device.ReleaseTextureView(e.view)
-	c.device.ReleaseTexture(e.texture)
+	c.draw.ReleaseTextureView(e.view)
+	c.draw.ReleaseTexture(e.texture)
 	ic.lru.Remove(e.elem)
 	head := ic.entries[e.key]
 	if head == e {
@@ -239,11 +239,11 @@ func (c *Context) releaseImages() {
 		c.evictImage(el.Value.(*imageEntry))
 	}
 	if ic.sampler != 0 {
-		c.device.ReleaseSampler(ic.sampler)
+		c.draw.ReleaseSampler(ic.sampler)
 		ic.sampler = 0
 	}
 	if ic.nearestSampler != 0 {
-		c.device.ReleaseSampler(ic.nearestSampler)
+		c.draw.ReleaseSampler(ic.nearestSampler)
 		ic.nearestSampler = 0
 	}
 }

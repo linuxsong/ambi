@@ -411,7 +411,7 @@ func (c *Context) layerTexture(format webgpu.TextureFormat, width, height int) (
 		}
 	}
 	if best == nil {
-		tex := c.device.CreateTexture(webgpu.TextureDescriptor{
+		tex := c.draw.CreateTexture(webgpu.TextureDescriptor{
 			Label:  "layer",
 			Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageTextureBinding,
 			Size:   webgpu.Extent3D{Width: uint32(width), Height: uint32(height), DepthOrArrayLayers: 1},
@@ -420,9 +420,9 @@ func (c *Context) layerTexture(format webgpu.TextureFormat, width, height int) (
 		if tex == 0 {
 			return nil, c.faultOr("gpu: layer texture creation failed")
 		}
-		view := c.device.CreateTextureView(tex)
+		view := c.draw.CreateTextureView(tex)
 		if view == 0 {
-			c.device.ReleaseTexture(tex)
+			c.draw.ReleaseTexture(tex)
 			return nil, c.faultOr("gpu: layer view creation failed")
 		}
 		best = &layerTexture{texture: tex, view: view, format: format, width: width, height: height}
@@ -475,11 +475,11 @@ func (c *Context) trimLayerBudget() {
 
 func (c *Context) releaseLayerTexture(t *layerTexture) {
 	if t.group != 0 {
-		c.device.ReleaseBindGroup(t.group)
+		c.draw.ReleaseBindGroup(t.group)
 		t.group = 0
 	}
-	c.device.ReleaseTextureView(t.view)
-	c.device.ReleaseTexture(t.texture)
+	c.draw.ReleaseTextureView(t.view)
+	c.draw.ReleaseTexture(t.texture)
 }
 
 // sampler returns the shared linear, clamp-to-edge sampler.
@@ -491,7 +491,7 @@ func (c *Context) samplerFor(nearest bool) (webgpu.Sampler, error) {
 	ic := &c.cache
 	if nearest {
 		if ic.nearestSampler == 0 {
-			ic.nearestSampler = c.device.CreateSampler(webgpu.SamplerDescriptor{Label: "nearest", Nearest: true})
+			ic.nearestSampler = c.draw.CreateSampler(webgpu.SamplerDescriptor{Label: "nearest", Nearest: true})
 			if ic.nearestSampler == 0 {
 				return 0, c.faultOr("gpu: sampler creation failed")
 			}
@@ -499,7 +499,7 @@ func (c *Context) samplerFor(nearest bool) (webgpu.Sampler, error) {
 		return ic.nearestSampler, nil
 	}
 	if ic.sampler == 0 {
-		ic.sampler = c.device.CreateSampler(webgpu.SamplerDescriptor{Label: "linear"})
+		ic.sampler = c.draw.CreateSampler(webgpu.SamplerDescriptor{Label: "linear"})
 		if ic.sampler == 0 {
 			return 0, c.faultOr("gpu: sampler creation failed")
 		}
@@ -526,7 +526,7 @@ func (c *Context) slotGroup0(pass uint16) (webgpu.BindGroup, error) {
 			return 0, err
 		}
 		if s.group != 0 {
-			c.device.ReleaseBindGroup(s.group)
+			c.draw.ReleaseBindGroup(s.group)
 		}
 		s.group, s.maskGen = g, c.maskTexGen
 	}
@@ -536,7 +536,7 @@ func (c *Context) slotGroup0(pass uint16) (webgpu.BindGroup, error) {
 func (c *Context) releaseSlots() {
 	for _, s := range c.slots {
 		if s.group != 0 {
-			c.device.ReleaseBindGroup(s.group)
+			c.draw.ReleaseBindGroup(s.group)
 		}
 	}
 	c.slots = c.slots[:0]
@@ -576,7 +576,7 @@ func (c *Context) prepareLayers(format webgpu.TextureFormat) error {
 }
 
 func (c *Context) uploadLayerViews() {
-	c.device.WriteBuffer(c.layerViews.buffer, 0, bytesOf(c.slotData))
+	c.draw.WriteBuffer(c.layerViews.buffer, 0, bytesOf(c.slotData))
 }
 
 // compositeGroup returns the shared @group(1) bind group compositing page texture t.

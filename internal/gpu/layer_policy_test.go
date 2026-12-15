@@ -865,7 +865,7 @@ func (f *failLayoutZeroDevice) CreatePipelineLayout(desc webgpu.PipelineLayoutDe
 
 func TestDeviceEnsureLayoutsPartialFailureRollback(t *testing.T) {
 	for _, zeroReturn := range []bool{false, true} {
-		for failStep := 1; failStep <= 6; failStep++ {
+		for failStep := 1; failStep <= 8; failStep++ {
 			base := webgputest.New()
 			base.Strict = true
 			var dev webgpu.Device = base
@@ -883,8 +883,8 @@ func TestDeviceEnsureLayoutsPartialFailureRollback(t *testing.T) {
 			if err := c.ensureLayouts(); err == nil {
 				t.Fatalf("zeroReturn=%v failStep=%d: expected ensureLayouts error", zeroReturn, failStep)
 			}
-			if c.group0Layout != 0 || c.group1TexLayout != 0 || c.group1TexSamplerLayout != 0 ||
-				c.layout0 != 0 || c.layout01Tex != 0 || c.layout01TexSamp != 0 {
+			if c.group0Layout != 0 || c.group0ViewportLayout != 0 || c.group1TexLayout != 0 || c.group1TexSamplerLayout != 0 ||
+				c.layout0 != 0 || c.layout01Tex != 0 || c.layout01TexSamp != 0 || c.layoutAtlasCopy != 0 {
 				t.Fatalf("zeroReturn=%v failStep=%d: partial layout handles published on Context", zeroReturn, failStep)
 			}
 			c.Close()

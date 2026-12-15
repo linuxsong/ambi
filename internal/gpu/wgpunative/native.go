@@ -541,6 +541,7 @@ const (
 	bufferUsageCopyDst  = 0x08
 	bufferUsageVertex   = 0x20
 	bufferUsageUniform  = 0x40
+	bufferUsageStorage  = 0x80
 	mapModeRead         = 0x01
 	textureDimension2D  = 0x02
 	textureAspectAll    = 0x01
@@ -569,6 +570,7 @@ const (
 	shaderStageVertex                  = 0x01
 	shaderStageFragment                = 0x02
 	bufferBindingTypeUniform           = 0x02
+	bufferBindingTypeReadOnlyStorage   = 0x04
 	textureSampleTypeFloat             = 0x02
 	textureSampleTypeUnfilterableFloat = 0x03
 	textureViewDimension2D             = 0x02

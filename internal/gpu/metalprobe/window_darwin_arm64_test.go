@@ -10,6 +10,8 @@ import (
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
+
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 // TestMain owns AppKit. The test goroutine only acquires and presents Metal
@@ -35,8 +37,9 @@ func TestMain(m *testing.M) {
 	}
 	pool := send(objc.ID(objc.GetClass("NSAutoreleasePool")), "new")
 	app := send(objc.ID(objc.GetClass("NSApplication")), "sharedApplication")
-	send(app, "setActivationPolicy:", int64(1)) // accessory
+	send(app, "setActivationPolicy:", int64(0)) // regular
 	send(app, "finishLaunching")
+	send(app, "activateIgnoringOtherApps:", true)
 	done := make(chan int, 1)
 	go func() { done <- m.Run() }()
 	for {
@@ -78,7 +81,7 @@ func openWindow(t *testing.T, m metal, x float64) *probeWindow {
 		send(w.layer, "setPresentsWithTransaction:", true)
 		send(w.layer, "setFrame:", rect{W: 320, H: 180})
 		send(send(view, "layer"), "addSublayer:", w.layer)
-		send(w.win, "orderFrontRegardless")
+		send(w.win, "makeKeyAndOrderFront:", objc.ID(0))
 		send(objc.ID(objc.GetClass("CATransaction")), "flush")
 	})
 	require(t, w.win, "NSWindow")
@@ -102,19 +105,28 @@ func layerTransaction(fn func()) {
 	send(ca, "flush")
 }
 
-func (w *probeWindow) present(t *testing.T, m metal, name string) {
+func (w *probeWindow) present(t *testing.T, m metal, name string, marker scene.Color) {
 	t.Helper()
 	sc := scenes()[name]
+	width, height := float32(sc.Width), float32(sc.Height)
+	sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: width * .3, Y: height * .3, W: width * .4, H: height * .4}, Fill: marker})
 	type size struct{ W, H float64 }
-	var visible, occlusion objc.ID
+	var occlusion objc.ID
 	onMain(func() {
 		layerTransaction(func() {
 			send(w.layer, "setDrawableSize:", size{float64(sc.Width), float64(sc.Height)})
 		})
-		visible = send(w.win, "isVisible")
-		occlusion = send(w.win, "occlusionState")
 	})
-	t.Logf("%s visible=%d occlusionState=%d", name, visible, occlusion)
+	const visible = 1 << 1 // NSWindowOcclusionStateVisible
+	deadline := time.Now().Add(time.Second)
+	for {
+		onMain(func() { occlusion = send(w.win, "occlusionState") })
+		if occlusion&visible != 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Logf("%s occlusionState=%#x", name, occlusion)
 	feedback := make(chan float64, 1)
 	handler := objc.NewBlock(func(_ objc.Block, d objc.ID) {
 		feedback <- objc.Send[float64](d, objc.RegisterName("presentedTime"))
@@ -135,6 +147,7 @@ func (w *probeWindow) present(t *testing.T, m metal, name string) {
 			layerTransaction(func() { send(drawable, "present") })
 		})
 	}()
+	w.checkMarker(t, name, marker)
 	select {
 	case at := <-feedback:
 		if !(at > 0) {
@@ -153,17 +166,17 @@ func TestMetalWindow(t *testing.T) {
 	withMetal(t, func(m metal) {
 		first := openWindow(t, m, 40)
 		defer first.close()
-		first.present(t, m, "border")
+		first.present(t, m, "border", scene.Color{R: 1, A: 1})
 		func() {
 			second := openWindow(t, m, 400)
 			defer second.close()
 			if first.layer == second.layer {
 				t.Fatal("windows share a presentation layer")
 			}
-			second.present(t, m, "grid")
-			first.present(t, m, "grid")
-			second.present(t, m, "border")
+			second.present(t, m, "grid", scene.Color{G: 1, A: 1})
+			first.present(t, m, "grid", scene.Color{B: 1, A: 1})
+			second.present(t, m, "border", scene.Color{R: 1, G: 1, A: 1})
 		}()
-		first.present(t, m, "nested")
+		first.present(t, m, "nested", scene.Color{B: 1, G: 1, A: 1})
 	})
 }

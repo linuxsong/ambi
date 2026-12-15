@@ -28,7 +28,7 @@ jobs:
           test "$(go env GOARCH)" = arm64
           go test -count=1 -timeout=90s -v ./internal/gpu/metalprobe
       - name: Present to AppKit windows
-        run: AMBI_METAL_WINDOW=1 go test -count=1 -timeout=90s -v -run "^TestMetalWindow$" ./internal/gpu/metalprobe
+        run: AMBI_METAL_WINDOW=1 caffeinate -du go test -count=1 -timeout=90s -v -run "^TestMetalWindow$" ./internal/gpu/metalprobe
       - name: Compare with the pinned wgpu renderer
         if: ${{ !cancelled() }}
         run: |

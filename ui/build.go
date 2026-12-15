@@ -1892,6 +1892,9 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 	} else {
 		res = b.resolveContainerStyle(d, b.f.parent(n), n.id, n.disabled, true)
 	}
+	if d.flags&divTableResizeHandle != 0 {
+		n.buildFlags |= nodeTableResizeHandle
+	}
 	if n.id != "" && !n.disabled {
 		if d.flags&divHoverFullFrame != 0 {
 			n.buildFlags |= nodeHoverFullFrame

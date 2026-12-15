@@ -213,6 +213,8 @@ const (
 	nodeHoverFullFrame
 	// nodePressStyle marks a presented node whose press state repaints or styles it.
 	nodePressStyle
+	// nodeTableResizeHandle marks a built-in table column resize handle.
+	nodeTableResizeHandle nodeBuildFlags = nodeStyleEffect << 1
 )
 
 func (n *node) memoBuilt() bool {
@@ -226,6 +228,9 @@ func (n *node) hoverFullFrame() bool {
 }
 func (n *node) pressStyle() bool {
 	return n != nil && n.nodeBuild != nil && n.buildFlags&nodePressStyle != 0
+}
+func (n *node) tableResizeHandle() bool {
+	return n != nil && n.nodeBuild != nil && n.buildFlags&nodeTableResizeHandle != 0
 }
 
 // activatable reports whether a click or Enter activates the node. A text

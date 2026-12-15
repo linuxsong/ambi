@@ -1942,3 +1942,89 @@ func TestWebViewCompositedSnapshotOwnership(t *testing.T) {
 	}
 	noErrors(t, h)
 }
+
+func TestWebViewExplicitCloseStopsPendingAndSetCursorMoves(t *testing.T) {
+	// 1. Ancestor OnPointerMove closing child WebView suppresses subsequent HostPointer(Move) and hostHoverID.
+	cw := newHeadlessCompositedWindow()
+	closeInMove := false
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Size(300).Child(
+			Div().ID("parent").Size(240).
+				OnPointerMove(func(cx *Cx, _ PointerEvent) {
+					if closeInMove {
+						closeInMove = false
+						cx.WebView("wv").Close()
+					}
+				}).
+				Child(WebView("wv").KeepAlive().Width(200).Height(140)),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 300, compositedHost: cw})
+	defer h.Close()
+
+	wp := mustBounds(t, h, "root/parent/wv").Center()
+	h.HoverAt(wp.X, wp.Y)
+	h.do(func() {
+		cw.resetForwarded()
+		closeInMove = true
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wp.X + 4, Y: wp.Y})
+		for _, ev := range cw.pointers {
+			if ev.id == "root/parent/wv" && ev.ev.Kind == platform.PointerMove {
+				t.Fatalf("forwarded HostPointer(Move) after ancestor OnPointerMove closed WebView: %+v", cw.pointers)
+			}
+		}
+		if h.w.interact.hostHoverID() != "" {
+			t.Fatalf("leaked hostHoverID=%q after WebView.Close()", h.w.interact.hostHoverID())
+		}
+	})
+	noErrors(t, h)
+
+	// 2. Active host capture: SetCursor outbound closing WebView suppresses subsequent HostPointer(Move).
+	var forwarded []*platform.PointerEvent
+	closeInSetCursor := false
+	var win *Window
+	var view2 View
+	plat := &pcTestPlatform{
+		supportsHost:   true,
+		compositedHost: true,
+		onSetCursor: func(platform.Cursor) {
+			if closeInSetCursor {
+				closeInSetCursor = false
+				(&Cx{w: win.rt, view: view2}).WebView("wv").Close()
+			}
+		},
+		onHostPointer: func(id string, ev platform.PointerEvent) {
+			if id == "root/wv" {
+				cp := ev
+				forwarded = append(forwarded, &cp)
+			}
+		},
+	}
+	app := newApp(plat, pcTestFonts(t))
+	app.SetQuitOnLastWindowClosed(false)
+	defer app.shutdown()
+
+	view2 = newView(func(*Cx) Element {
+		return Div().ID("root").Size(300).Child(
+			WebView("wv").KeepAlive().Cursor(CursorPointer).Width(200).Height(140),
+		)
+	})
+	win = app.OpenWindow(WindowOptions{Width: 300, Height: 300}, view2)
+	win.rt.produceFrame(true)
+
+	p2 := win.rt.presentedNode("root/wv").bounds.Center()
+	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p2.X, Y: p2.Y})
+	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p2.X, Y: p2.Y, Clicks: 1})
+	forwarded = nil
+	closeInSetCursor = true
+	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p2.X + 5, Y: p2.Y})
+	for _, ev := range forwarded {
+		if ev.Kind == platform.PointerMove {
+			t.Fatalf("forwarded HostPointer(Move) after SetCursor closed WebView: %+v", ev)
+		}
+	}
+	if win.rt.interact.host.captureID != "" || win.rt.interact.host.hoverID != "" {
+		t.Fatalf("leaked host session after SetCursor WebView.Close(): capture=%q hover=%q",
+			win.rt.interact.host.captureID, win.rt.interact.host.hoverID)
+	}
+}

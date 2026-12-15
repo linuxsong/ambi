@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/linuxsong/ambi/agent"
@@ -534,6 +535,119 @@ func TestTitleBarGestures(t *testing.T) {
 	if moves != 1 {
 		t.Fatalf("move after release: %d", moves)
 	}
+
+	// Check hover-leave Hide(), cancelTitleBarPress() Hide(), and hideTooltip() Hide()
+	// before BeginMove() runs.
+	t.Run("HoverLeaveOrTakeoverOrHideTooltipRetirePreventsBeginMove", func(t *testing.T) {
+		type titleBarPCWindow struct {
+			*pcTestWindow
+			*headlessTitleBar
+		}
+		// 1. updateHover OnPointerLeave -> Hide().
+		var hHover *Headless
+		leaves := 0
+		hHover = NewHeadless(newView(func(*Cx) Element {
+			return Div().ID("root").Column().Size(300).Child(
+				Div().ID("header").Height(40).MovesWindow(),
+				Div().ID("a").Width(120).Height(60).OnPointerLeave(func(cx *Cx) {
+					leaves++
+					cx.Window().Hide()
+				}),
+			)
+		}), HeadlessOptions{Width: 300, Height: 200, TitleBar: TitleBarOverlay, TitleBarArea: TitleBarArea{Height: 40}})
+		defer hHover.Close()
+		ap := mustBounds(t, hHover, "root/a").Center()
+		hHover.HoverAt(ap.X, ap.Y)
+		hHover.PressAt(260, 10)
+		hHover.MoveAt(280, 10)
+		hHover.do(func() {
+			if leaves != 1 || hHover.w.headlessTitleBar().moves != 0 || hHover.w.titleBar.moveArmed || !hHover.w.hidden {
+				t.Fatalf("TitleBar BeginMove fired after OnPointerLeave Hide: leaves=%d moves=%d armed=%v hidden=%v",
+					leaves, hHover.w.headlessTitleBar().moves, hHover.w.titleBar.moveArmed, hHover.w.hidden)
+			}
+		})
+
+		// 2. cancelTitleBarPress DnD Leave -> Hide().
+		var hDnD *Headless
+		hDnD = NewHeadless(newView(func(*Cx) Element {
+			return Div().ID("root").Column().Size(300).Child(
+				Div().ID("header").Height(40).MovesWindow(),
+				Div().ID("dst").Width(120).Height(60).
+					OnExternalDragOver(func(cx *Cx, e ExternalDropEvent) DropOperation {
+						if e.Leave {
+							cx.Window().Hide()
+							return DropNone
+						}
+						return DropCopy
+					}).
+					OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }),
+			)
+		}), HeadlessOptions{Width: 300, Height: 200, TitleBar: TitleBarOverlay, TitleBarArea: TitleBarArea{Height: 40}})
+		defer hDnD.Close()
+		dp := mustBounds(t, hDnD, "root/dst").Center()
+		hDnD.PressAt(260, 10)
+		hDnD.DragExternalAt(dp.X, dp.Y, DataFormatText, DropCopy)
+		hDnD.MoveAt(280, 10)
+		hDnD.do(func() {
+			if hDnD.w.headlessTitleBar().moves != 0 || !hDnD.w.hidden {
+				t.Fatalf("TitleBar BeginMove fired after cancelTitleBarPress Hide: moves=%d hidden=%v",
+					hDnD.w.headlessTitleBar().moves, hDnD.w.hidden)
+			}
+		})
+
+		// 3. hideTooltip RequestFrame -> Hide().
+		armReqHide := false
+		var pcWin *Window
+		tb := &headlessTitleBar{area: platform.TitleBarArea{Height: 40}}
+		plat := &pcTestPlatform{
+			onRequestFrame: func() {
+				if armReqHide {
+					armReqHide = false
+					pcWin.Hide()
+				}
+			},
+		}
+		app := newApp(plat, pcTestFonts(t))
+		now := time.Unix(9000, 0)
+		app.clock = &now
+		app.SetQuitOnLastWindowClosed(false)
+		defer app.shutdown()
+		pcWin = app.OpenWindow(WindowOptions{Width: 300, Height: 200, TitleBar: TitleBarOverlay}, newView(func(*Cx) Element {
+			return Div().ID("root").Column().Size(300).Child(
+				Div().ID("header").Row().Height(40).MovesWindow().Child(
+					Div().ID("pad").Width(262).Height(40),
+					Div().ID("sub").Width(38).Height(40).Tooltip("Header"),
+				),
+			)
+		}))
+		pcWin.rt.plat = &titleBarPCWindow{pcTestWindow: pcWin.rt.plat.(*pcTestWindow), headlessTitleBar: tb}
+		pcWin.rt.setTitleBar(tb)
+		pcWin.rt.produceFrame(true)
+
+		// Press on pad (no tooltip), move 3px (< threshold) into sub to arm tooltip
+		// while moveArmed stays true, then drag past threshold so hideTooltip -> Hide runs.
+		pcWin.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 260, Y: 10, Clicks: 1})
+		pcWin.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 263, Y: 10})
+		now = now.Add(tooltipDelay)
+		app.runTimers()
+		for range 4 {
+			pcWin.rt.produceFrame(true)
+			if !pcWin.rt.needsFrame {
+				break
+			}
+			now = now.Add(time.Second)
+		}
+		if pcWin.rt.tooltip == "" || pcWin.rt.needsFrame || !pcWin.rt.titleBar.moveArmed {
+			t.Fatalf("tooltip setup failed: tooltip=%q needsFrame=%v armed=%v",
+				pcWin.rt.tooltip, pcWin.rt.needsFrame, pcWin.rt.titleBar.moveArmed)
+		}
+		armReqHide = true
+		pcWin.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 280, Y: 10})
+		if tb.moves != 0 || !pcWin.rt.hidden {
+			t.Fatalf("TitleBar BeginMove fired after hideTooltip RequestFrame Hide: moves=%d hidden=%v",
+				tb.moves, pcWin.rt.hidden)
+		}
+	})
 
 	sendTitleBarPress := func(button platform.MouseButton, clicks int, x, y float32) {
 		h.do(func() {

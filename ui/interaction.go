@@ -122,6 +122,7 @@ type gestureState struct {
 	kind          gestureKind
 	triggerBtn    platform.MouseButton
 	hasTrigger    bool
+	dragStarted   bool
 	dragStart     Point
 	suppressPress bool
 	linkPressID   string
@@ -181,6 +182,7 @@ type discreteInputCtx struct {
 // while its final coordinate sampling and End callbacks execute.
 type normalUpState struct {
 	active      bool
+	dragStarted bool
 	token       gestureToken
 	id          string
 	kind        gestureKind
@@ -413,12 +415,23 @@ func (l *interactionLedger) armCapture(id string, btn platform.MouseButton, hasB
 		kind:          gestureUIControl,
 		triggerBtn:    btn,
 		hasTrigger:    hasBtn,
+		dragStarted:   true,
 		dragStart:     start,
 		suppressPress: suppress,
 		linkPressID:   linkID,
 		linkPressAt:   linkAt,
 	}
 	return tok
+}
+
+func (l *interactionLedger) clearDragStarted(tok gestureToken) {
+	if tok != 0 && l.primary.gesture.token == tok {
+		l.primary.gesture.dragStarted = false
+	}
+}
+
+func (w *windowRuntime) aliveInFrame(f *frame) bool {
+	return w != nil && !w.closed && !w.hidden && !w.frozenTrayPanel() && !w.isModalBlocked() && w.presented == f
 }
 
 func (l *interactionLedger) bindSplitUnlock(tok gestureToken, st *splitState) {
@@ -816,7 +829,7 @@ func (w *windowRuntime) dispatchFrozenHoverLeaves(leaves []frozenPointerLeave, t
 }
 
 func (w *windowRuntime) freezeDragEndForUnlock(id string, gs gestureState, prevFrame *frame, cancelState *elemState, reqDisabled bool) (frozenDragEnd, bool) {
-	if id == "" {
+	if id == "" || !gs.dragStarted {
 		return frozenDragEnd{}, false
 	}
 	switch gs.unlock.kind {
@@ -947,11 +960,12 @@ func (w *windowRuntime) beginNormalUp() (id string, gs gestureState, needDirty b
 	}
 	// Snapshot control session state before clearing live capture/locks.
 	up := normalUpState{
-		active:    true,
-		token:     gs.token,
-		id:        id,
-		kind:      gs.kind,
-		dragStart: gs.dragStart,
+		active:      true,
+		dragStarted: gs.dragStarted,
+		token:       gs.token,
+		id:          id,
+		kind:        gs.kind,
+		dragStart:   gs.dragStart,
 	}
 	switch gs.unlock.kind {
 	case unlockSplit:
@@ -1013,6 +1027,10 @@ func (l *interactionLedger) normalUpSlider(id string) (*sliderDragState, uint8, 
 		return nil, rangeThumbNone, 0, false
 	}
 	return l.normalUp.slider, l.normalUp.sliderThumb, l.normalUp.token, true
+}
+
+func (l *interactionLedger) normalUpDragStarted(tok gestureToken) bool {
+	return l.normalUp.active && (tok == 0 || l.normalUp.token == tok) && l.normalUp.dragStarted
 }
 
 func (w *windowRuntime) clearTitleBarGesture() {

@@ -22,24 +22,25 @@ import (
 )
 
 type pcTestPlatform struct {
-	mu              sync.Mutex
-	queue           []func()
-	singleItem      bool
-	commitsOnBlur   bool
-	publishesAX     bool
-	compositedHost  bool
-	supportsHost    bool
-	onOutbound      func(op string)
-	onRequestFrame  func()
-	onHostCommand   func(id string, cmd platform.WebViewCommand)
-	onHostPointer   func(id string, ev platform.PointerEvent)
-	onHostIME       func(id string, ev platform.HostIMEEvent)
-	onSyncHosts     func(specs []platform.HostSpec)
-	onSetAX         func(ax *platform.AXNode)
-	onSetTextInput  func(ti *platform.TextInput)
-	onSetCursor     func(c platform.Cursor)
-	onSetKeyCapture func(on bool)
-	windows         []*pcTestWindow
+	mu                  sync.Mutex
+	queue               []func()
+	singleItem          bool
+	commitsOnBlur       bool
+	publishesAX         bool
+	compositedHost      bool
+	supportsHost        bool
+	onOutbound          func(op string)
+	onRequestFrame      func()
+	onHostCommand       func(id string, cmd platform.WebViewCommand)
+	onHostPointer       func(id string, ev platform.PointerEvent)
+	onHostIME           func(id string, ev platform.HostIMEEvent)
+	onSyncHosts         func(specs []platform.HostSpec)
+	onSetAX             func(ax *platform.AXNode)
+	onSetTextInput      func(ti *platform.TextInput)
+	onSetCursor         func(c platform.Cursor)
+	onSetKeyCapture     func(on bool)
+	onBeforeWindowClose func(w *pcTestWindow)
+	windows             []*pcTestWindow
 }
 
 func (p *pcTestPlatform) Run(ready func()) error { return nil }
@@ -251,6 +252,9 @@ func (w *pcTestWindow) Close() {
 		return
 	}
 	w.closed = true
+	if w.plat.onBeforeWindowClose != nil {
+		w.plat.onBeforeWindowClose(w)
+	}
 	if w.handler != nil {
 		w.handler.Closed()
 	}

@@ -55,6 +55,9 @@ func (w *windowRuntime) pointerMoved(f *frame, p Point, mods Modifiers) {
 		n.onPointerMove(w.nodeContext(n), PointerEvent{X: p.X, Y: p.Y, LocalX: l.X, LocalY: l.Y,
 			Width: s.Width, Height: s.Height, Mods: mods})
 		w.afterHandler(n.owner, causeEvent, n.id)
+		if !w.aliveInFrame(f) {
+			return
+		}
 	}
 }
 

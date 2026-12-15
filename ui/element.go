@@ -273,6 +273,7 @@ const (
 	divHoverFullFrame
 	divSingleLineTextControl
 	divSingleLineInnerBorder
+	divTableResizeHandle
 )
 
 // DivElement is the general-purpose container element. Create it with Div().

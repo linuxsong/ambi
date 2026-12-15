@@ -484,7 +484,9 @@ func (t *TableElement[T]) headerCell(b *builder, tableID string, i int, c *Table
 	handleID := joinID(tableID, "header/"+c.id+"/resize")
 	minW, onResize := max(c.minW, 0), t.onResize
 	handle := Div().ID("resize").Role(RoleSeparator).Label(b.appStrings().ResizeColumn(c.title)).Absolute().Top(0).Bottom(0).InsetEnd(0).Width(6).
-		Cursor(CursorResizeEW).
+		Cursor(CursorResizeEW)
+	handle.flags |= divTableResizeHandle
+	handle.
 		Child(Div().Absolute().Top(6).Bottom(6).InsetEnd(0).Width(1).Background(th.Border)).
 		OnDrag(func(cx *Cx, e DragEvent) {
 			var d tableResize

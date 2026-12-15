@@ -219,6 +219,61 @@ func TestInteractionStage1SinglePointerControlTokens(t *testing.T) {
 		noErrors(t, h2)
 	})
 
+	t.Run("Split_uncontrolled_pane_RequestFrame_reentrant_teardown_no_stale_writeback", func(t *testing.T) {
+		armReq := false
+		var sawWidthAtReq float32
+		var win *Window
+		plat := &pcTestPlatform{
+			onRequestFrame: func() {
+				if armReq {
+					armReq = false
+					sp := testSplitStateOf(win.rt.states["w"])
+					if sp != nil {
+						sawWidthAtReq = sp.panes["a"].size.Width
+						win.Hide()
+						m := sp.panes["a"]
+						m.size.Width = 77
+						sp.panes["a"] = m
+					}
+				}
+			},
+		}
+		app := newApp(plat, pcTestFonts(t))
+		app.SetQuitOnLastWindowClosed(false)
+		defer app.shutdown()
+
+		win = app.OpenWindow(WindowOptions{Width: 300, Height: 140}, newView(func(*Cx) Element {
+			return Split("w",
+				Pane("a", nil).Size(100).MinSize(40).MaxSize(220),
+				Pane("b", nil),
+			)
+		}))
+		win.rt.produceFrame(true)
+
+		dp := win.rt.presentedNode("w/a-divider").bounds.Center()
+		win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dp.X, Y: dp.Y})
+		win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: dp.X, Y: dp.Y, Clicks: 1})
+		win.rt.produceFrame(true)
+		if win.rt.needsFrame {
+			t.Fatal("expected steady needsFrame=false before Split Move")
+		}
+
+		armReq = true
+		win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dp.X + 20, Y: dp.Y})
+
+		sp := testSplitStateOf(win.rt.states["w"])
+		if !near(sawWidthAtReq, 120) {
+			t.Fatalf("Split uncontrolled pane width before RequestFrame = %v, want 120", sawWidthAtReq)
+		}
+		if !win.rt.hidden || sp == nil || sp.drag != (splitAdjustment{}) || win.rt.interact.captureID() != "" {
+			t.Fatalf("expected retired hidden split state: hidden=%v drag=%+v capture=%q",
+				win.rt.hidden, sp.drag, win.rt.interact.captureID())
+		}
+		if !near(sp.panes["a"].size.Width, 77) {
+			t.Fatalf("Split report overwrote reentrant pane writeback: width=%v, want 77", sp.panes["a"].size.Width)
+		}
+	})
+
 	t.Run("Table_resize_normal_up_and_cancel", func(t *testing.T) {
 		var resizes []float32
 		var dragUnlockedInCallback bool
@@ -1760,6 +1815,83 @@ func TestInteractionStage1TeardownDnDAndOrder(t *testing.T) {
 		if platIntLeaves != 0 || platExtLeaves != 0 {
 			t.Fatalf("sync-Closed App.shutdown() emitted DnD Leaves: int=%d ext=%d, want 0/0", platIntLeaves, platExtLeaves)
 		}
+
+		// Darwin/X11-ordered Close() (ExternalDragLeave -> Closed):
+		// 1) App.shutdown emits 0 Leaves; 2) Ordinary Window.Close emits 1 Leave after controls unlock and before OnClosed.
+		platOrderShutdownLeaves := 0
+		platOrderCloseLeaves := 0
+		var seqClose []string
+		tableUnlockedInExtLeave := false
+		extPlat := &pcTestPlatform{
+			onBeforeWindowClose: func(pw *pcTestWindow) {
+				if pw.handler != nil {
+					pw.handler.(*platformHandler).ExternalDrag(pw, platform.ExternalDragEvent{Kind: platform.ExternalDragLeave})
+				}
+			},
+		}
+		extShutdownApp := newApp(extPlat, pcTestFonts(t))
+		extShutdownApp.SetQuitOnLastWindowClosed(false)
+		wExtS := extShutdownApp.OpenWindow(WindowOptions{Title: "PlatOrderShutdown", Width: 240, Height: 240}, newView(func(*Cx) Element {
+			return Div().ID("root").Size(240).Child(
+				Div().ID("ext").Size(120).
+					OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+						if e.Leave {
+							platOrderShutdownLeaves++
+						}
+						return DropCopy
+					}).
+					OnExternalDrop(DataFormatFiles, func(*Cx, ExternalDropEvent) bool { return true }),
+			)
+		}))
+		wExtS.rt.produceFrame(true)
+		wExtS.rt.externalDragMove(wExtS.rt.presentedNode("root/ext").bounds.Center(), DataFormatFiles, DropCopy)
+		extShutdownApp.shutdown()
+		if platOrderShutdownLeaves != 0 {
+			t.Fatalf("ExternalDragLeave->Closed during App.shutdown emitted %d Leaves, want 0", platOrderShutdownLeaves)
+		}
+
+		extCloseApp := newApp(extPlat, pcTestFonts(t))
+		extCloseApp.SetQuitOnLastWindowClosed(false)
+		defer extCloseApp.shutdown()
+		var wExtN *Window
+		wExtN = extCloseApp.OpenWindow(WindowOptions{
+			Title:    "PlatOrderNormalClose",
+			Width:    300,
+			Height:   240,
+			OnClosed: func() { seqClose = append(seqClose, "onClosed") },
+		}, newView(func(*Cx) Element {
+			return Div().ID("root").Column().Size(300).Child(
+				Table("t", Slice(tableRows(2), tableKey),
+					TextCol("a", "A", tableKey).Width(100),
+					TextCol("b", "B", tableKey).Width(100),
+				).Height(90),
+				Div().ID("ext").Width(200).Height(100).
+					OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+						if e.Leave {
+							platOrderCloseLeaves++
+							ts := wExtN.rt.states["root/t"].table
+							tableUnlockedInExtLeave = ts != nil && ts.drag == (tableResize{}) && wExtN.rt.interact.captureID() == ""
+							seqClose = append(seqClose, "extLeave")
+							return DropNone
+						}
+						return DropCopy
+					}).
+					OnExternalDrop(DataFormatFiles, func(*Cx, ExternalDropEvent) bool { return true }),
+			)
+		}))
+		wExtN.rt.produceFrame(true)
+		tResPt := wExtN.rt.presentedNode("root/t/header/a/resize").bounds.Center()
+		extPt := wExtN.rt.presentedNode("root/ext").bounds.Center()
+		wExtN.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: tResPt.X, Y: tResPt.Y, Clicks: 1})
+		wExtN.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: tResPt.X + 12, Y: tResPt.Y})
+		wExtN.rt.externalDragMove(extPt, DataFormatFiles, DropCopy)
+		seqClose = nil
+		wExtN.Close()
+		wantSeq := []string{"extLeave", "onClosed"}
+		if platOrderCloseLeaves != 1 || !tableUnlockedInExtLeave || !slices.Equal(seqClose, wantSeq) {
+			t.Fatalf("ExternalDragLeave->Closed ordinary close: leaves=%d tableUnlocked=%v seq=%v, want 1/true/%v",
+				platOrderCloseLeaves, tableUnlockedInExtLeave, seqClose, wantSeq)
+		}
 		noErrors(t, base)
 	})
 
@@ -2361,6 +2493,282 @@ func TestInteractionStage1PointerCancelAndDnDTakeoverOrder(t *testing.T) {
 					dragStarts, dragEnds, win.rt.interact.captureID(), win.rt.states["root/dragger"].pressed)
 			}
 		})
+
+		t.Run("DragStartObligationBeforeDragEndAndModalReentrancy", func(t *testing.T) {
+			// 1. Modal during capturePress markPaintState before DragStart -> 0 callbacks.
+			armModal := false
+			var phases1 []DragPhase
+			var app1 *App
+			plat1 := &pcTestPlatform{
+				onRequestFrame: func() {
+					if armModal {
+						armModal = false
+						app1.OpenWindow(WindowOptions{
+							Title: "PreStartModal",
+							Kind:  WindowKindDialog,
+							Modal: WindowModalityApplication,
+						}, emptyView()).Close()
+					}
+				},
+			}
+			app1 = newApp(plat1, pcTestFonts(t))
+			app1.SetQuitOnLastWindowClosed(false)
+			defer app1.shutdown()
+			win1 := app1.OpenWindow(WindowOptions{Width: 220, Height: 140}, newView(func(*Cx) Element {
+				return Div().ID("root").Size(220).Child(
+					Div().ID("dragger").Size(100).
+						ActiveStyle(func(s *Style) { s.Background(RGB(0x224466)) }).
+						OnDrag(func(_ *Cx, e DragEvent) { phases1 = append(phases1, e.Phase) }),
+				)
+			}))
+			win1.rt.produceFrame(true)
+			dp1 := win1.rt.presentedNode("root/dragger").bounds.Center()
+			win1.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dp1.X, Y: dp1.Y})
+			win1.rt.produceFrame(true)
+			armModal = true
+			win1.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: dp1.X, Y: dp1.Y, Clicks: 1})
+			if len(phases1) != 0 || win1.rt.interact.captureID() != "" {
+				t.Fatalf("modal before DragStart delivered orphan callbacks or kept capture: phases=%v capture=%q",
+					phases1, win1.rt.interact.captureID())
+			}
+
+			// 2. Modal opened inside DragStart callback -> strictly [DragStart, DragEnd].
+			var phases2 []DragPhase
+			h2 := headless(t, newView(func(*Cx) Element {
+				return Div().ID("root").Size(220).Child(
+					Div().ID("dragger").Size(100).OnDrag(func(cx *Cx, e DragEvent) {
+						phases2 = append(phases2, e.Phase)
+						if e.Phase == DragStart {
+							cx.App().OpenWindow(WindowOptions{
+								Title:  "InStartModal",
+								Parent: cx.Window(),
+								Kind:   WindowKindDialog,
+								Modal:  WindowModalityWindow,
+							}, emptyView()).Close()
+						}
+					}),
+				)
+			}))
+			defer h2.Close()
+			dp2 := mustBounds(t, h2, "root/dragger").Center()
+			h2.PressAt(dp2.X, dp2.Y)
+			if !slices.Equal(phases2, []DragPhase{DragStart, DragEnd}) {
+				t.Fatalf("modal inside DragStart phases = %v, want [DragStart DragEnd]", phases2)
+			}
+
+			// 3. Click target gains OnDrag between PointerDown and PointerUp -> 0 DragEnd on Up.
+			withDrag := false
+			var phases3 []DragPhase
+			v3 := newView(func(*Cx) Element {
+				d := Div().ID("btn").Size(100).OnClick(func(*Cx) {})
+				if withDrag {
+					d.OnDrag(func(_ *Cx, e DragEvent) { phases3 = append(phases3, e.Phase) })
+				}
+				return Div().ID("root").Size(220).Child(d)
+			})
+			h3 := headless(t, v3)
+			defer h3.Close()
+			bp3 := mustBounds(t, h3, "root/btn").Center()
+			h3.PressAt(bp3.X, bp3.Y)
+			update(h3, v3, func() { withDrag = true })
+			h3.ReleaseAt(bp3.X, bp3.Y)
+			if len(phases3) != 0 {
+				t.Fatalf("gaining OnDrag mid-press emitted DragEnd without DragStart: %v", phases3)
+			}
+		})
+
+		t.Run("HoverSwitchAndPointerLeaveRequestFrameHideDeliverSingleLeaveZeroHoverResurrection", func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				leaveToWin bool
+			}{
+				{name: "SwitchAtoB", leaveToWin: false},
+				{name: "DirectPointerLeave", leaveToWin: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					armHide := false
+					leavesA, leavesB, movesB := 0, 0, 0
+					var win *Window
+					plat := &pcTestPlatform{
+						onRequestFrame: func() {
+							if armHide {
+								armHide = false
+								win.Hide()
+							}
+						},
+					}
+					app := newApp(plat, pcTestFonts(t))
+					app.SetQuitOnLastWindowClosed(false)
+					defer app.shutdown()
+
+					win = app.OpenWindow(WindowOptions{Width: 260, Height: 140}, newView(func(*Cx) Element {
+						return Div().ID("root").Row().Size(260).Child(
+							Div().ID("a").Width(100).Height(80).
+								HoverStyle(func(s *Style) { s.Background(RGB(0x223344)) }).
+								OnPointerLeave(func(*Cx) { leavesA++ }),
+							Div().ID("b").Width(100).Height(80).
+								HoverStyle(func(s *Style) { s.Background(RGB(0x556677)) }).
+								OnPointerMove(func(*Cx, PointerEvent) { movesB++ }).
+								OnPointerLeave(func(*Cx) { leavesB++ }),
+						)
+					}))
+					win.rt.produceFrame(true)
+
+					ap := win.rt.presentedNode("root/a").bounds.Center()
+					bp := win.rt.presentedNode("root/b").bounds.Center()
+					win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: ap.X, Y: ap.Y})
+					win.rt.produceFrame(true)
+
+					armHide = true
+					if tc.leaveToWin {
+						win.rt.pointer(platform.PointerEvent{Kind: platform.PointerLeave})
+					} else {
+						win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: bp.X, Y: bp.Y})
+					}
+
+					if !win.rt.hidden || leavesA != 1 || movesB != 0 || len(win.rt.interact.hover.chain) != 0 {
+						t.Fatalf("reentrant hover %s failed: hidden=%v leavesA=%d movesB=%d chain=%v",
+							tc.name, win.rt.hidden, leavesA, movesB, win.rt.interact.hover.chain)
+					}
+					if stA := win.rt.states["root/a"]; stA != nil && stA.hovered {
+						t.Fatal("element a remained hovered=true after reentrant Hide")
+					}
+					if stB := win.rt.states["root/b"]; stB != nil && stB.hovered {
+						t.Fatal("element b resurrected hovered=true after reentrant Hide")
+					}
+				})
+			}
+		})
+
+		t.Run("ArmDragAndWindowControlCancelDragHidePreventsRearmAndCapture", func(t *testing.T) {
+			for _, clickControl := range []bool{false, true} {
+				name := "ArmDragTarget"
+				if clickControl {
+					name = "WindowControlTarget"
+				}
+				t.Run(name, func(t *testing.T) {
+					var h *Headless
+					src2Drags, dstLeaves := 0, 0
+					h = NewHeadless(newView(func(*Cx) Element {
+						return Div().ID("root").Column().Size(280).Child(
+							Div().ID("bar").Row().Height(40).Child(WindowControlsRight()),
+							Div().ID("row").Row().Height(80).Child(
+								Div().ID("src1").Width(80).Height(60).Draggable("d1"),
+								Div().ID("dst").Width(80).Height(60).
+									OnDragOver(func(cx *Cx, e DropEvent) {
+										if e.Leave {
+											dstLeaves++
+											cx.Window().Hide()
+										}
+									}).
+									OnDrop(func(*Cx, DropEvent) {}),
+								Div().ID("src2").Width(80).Height(60).Draggable("d2").
+									ActiveStyle(func(s *Style) { s.Background(RGB(0x123456)) }).
+									OnDrag(func(*Cx, DragEvent) { src2Drags++ }),
+							),
+						)
+					}), HeadlessOptions{Width: 280, Height: 160, TitleBar: TitleBarOverlay, PlaceWindowControls: true, TitleBarArea: TitleBarArea{Height: 40}})
+					defer h.Close()
+					if clickControl {
+						h.do(func() {
+							h.w.setTitleBar(&headlessTitleBar{
+								area:         platform.TitleBarArea{Height: 40},
+								controlStyle: platform.WindowControlStyleGNOME,
+								right:        []platform.WindowControl{platform.WindowControlMinimize},
+							})
+							h.w.invalidate(h.w.root)
+						})
+						h.nextFrame()
+					}
+
+					src1 := mustBounds(t, h, "root/row/src1").Center()
+					dst := mustBounds(t, h, "root/row/dst").Center()
+					h.PressAt(src1.X, src1.Y)
+					h.MoveAt(dst.X, dst.Y)
+
+					h.do(func() {
+						var targetPt Point
+						if clickControl {
+							var ctrl *node
+							var walk func(*node)
+							walk = func(cur *node) {
+								if cur == nil || ctrl != nil {
+									return
+								}
+								if cur.windowControl != 0 {
+									ctrl = cur
+									return
+								}
+								for _, c := range cur.children {
+									walk(c)
+								}
+							}
+							walk(h.w.presentedNode("root/bar"))
+							if ctrl == nil {
+								t.Fatal("missing window control button")
+							}
+							targetPt = h.w.presented.windowBounds(ctrl).Center()
+						} else {
+							targetPt = h.w.presentedNode("root/row/src2").bounds.Center()
+						}
+						h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: targetPt.X, Y: targetPt.Y, Clicks: 1})
+						if !h.w.hidden || dstLeaves != 1 || h.w.interact.dnd != nil || h.w.interact.captureID() != "" || src2Drags != 0 {
+							t.Fatalf("%s leaked drag or capture after cancelDrag Hide: hidden=%v leaves=%d dnd=%+v cap=%q drags=%d",
+								name, h.w.hidden, dstLeaves, h.w.interact.dnd, h.w.interact.captureID(), src2Drags)
+						}
+					})
+				})
+			}
+		})
+
+		t.Run("PointerDownFieldPointerAndSelectionOwnerRequestFrameHideZeroSelectUnit", func(t *testing.T) {
+			for _, kind := range []string{"TextAreaFieldPointer", "SelectableSetSelectionOwner"} {
+				t.Run(kind, func(t *testing.T) {
+					armHide := false
+					var win *Window
+					plat := &pcTestPlatform{
+						onRequestFrame: func() {
+							if armHide {
+								armHide = false
+								win.Hide()
+							}
+						},
+					}
+					app := newApp(plat, pcTestFonts(t))
+					app.SetQuitOnLastWindowClosed(false)
+					defer app.shutdown()
+
+					win = app.OpenWindow(WindowOptions{Width: 260, Height: 160}, newView(func(*Cx) Element {
+						if kind == "TextAreaFieldPointer" {
+							return Div().ID("root").Size(260).Child(
+								TextArea("area", "hello world\nsecond line").Width(200).Height(90),
+							)
+						}
+						return Div().ID("root").Size(260).Child(
+							Text("selectable text here").ID("txt").Selectable(),
+						)
+					}))
+					win.rt.produceFrame(true)
+
+					targetID := "root/area"
+					if kind != "TextAreaFieldPointer" {
+						targetID = "root/txt"
+					}
+					pt := win.rt.presentedNode(targetID).bounds.Center()
+					win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+					win.rt.produceFrame(true)
+					win.rt.scrollCommands = nil
+
+					armHide = true
+					win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 2})
+					if !win.rt.hidden || win.rt.interact.selectUnit != (selectUnit{}) ||
+						win.rt.interact.areaDrag != (areaSelectionDrag{}) || win.rt.interact.captureID() != "" || len(win.rt.scrollCommands) != 0 {
+						t.Fatalf("%s leaked selectUnit or caret scroll after Hide: hidden=%v unit=%+v drag=%+v cap=%q scrolls=%d",
+							kind, win.rt.hidden, win.rt.interact.selectUnit, win.rt.interact.areaDrag, win.rt.interact.captureID(), len(win.rt.scrollCommands))
+					}
+				})
+			}
+		})
 	})
 
 	t.Run("NormalUpRequestFrameReentryGuardsCallbacksAndClearsNormalUp", func(t *testing.T) {
@@ -2461,15 +2869,20 @@ func TestInteractionStage1PointerCancelAndDnDTakeoverOrder(t *testing.T) {
 	})
 
 	t.Run("CommitInvalidationClearsTextSelectUnitAndAreaDrag", func(t *testing.T) {
-		for _, mode := range []string{"Unmount", "Disable", "SameIDTypeReplacement"} {
+		for _, mode := range []string{"Unmount", "Disable", "SameIDTypeReplacement", "TextAreaToEditor", "EditorToTextArea"} {
 			t.Run(mode, func(t *testing.T) {
 				textVal := strings.Repeat("word one two\n", 40)
 				vMode := "active"
+				if mode == "EditorToTextArea" {
+					vMode = "editor"
+				}
 				v := newView(func(*Cx) Element {
 					root := Div().ID("root").Column().Width(220).Height(160)
 					switch vMode {
 					case "active":
 						root.Child(TextArea("area", textVal).Width(180).Height(80))
+					case "editor":
+						root.Child(Editor("area", textVal).Width(180).Height(80))
 					case "disabled":
 						root.Child(TextArea("area", textVal).Width(180).Height(80).Disabled(true))
 					case "replaced":
@@ -2501,6 +2914,10 @@ func TestInteractionStage1PointerCancelAndDnDTakeoverOrder(t *testing.T) {
 						vMode = "disabled"
 					case "SameIDTypeReplacement":
 						vMode = "replaced"
+					case "TextAreaToEditor":
+						vMode = "editor"
+					case "EditorToTextArea":
+						vMode = "active"
 					}
 				})
 

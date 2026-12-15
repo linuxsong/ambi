@@ -2,9 +2,12 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 type dndList struct {
@@ -461,5 +464,124 @@ func TestDragPreviewKeepsGrabPointAcrossReflowAndScroll(t *testing.T) {
 	if q := quadOf(t, h, red); q.Bounds.X != 88 || q.Bounds.Y != 70 {
 		t.Errorf("return glide started at %v, want the preview's origin", q.Bounds)
 	}
+	noErrors(t, h)
+}
+
+func TestDragOverSwitchRequestFrameCloseBeforeNewTarget(t *testing.T) {
+	var seq []string
+	var bOverCount int
+	armClose := false
+	var win *Window
+	plat := &pcTestPlatform{
+		onRequestFrame: func() {
+			if armClose {
+				armClose = false
+				win.Close()
+			}
+		},
+	}
+	app := newApp(plat, pcTestFonts(t))
+	app.SetQuitOnLastWindowClosed(false)
+	defer app.shutdown()
+
+	win = app.OpenWindow(WindowOptions{
+		Width:    240,
+		Height:   200,
+		OnClosed: func() { seq = append(seq, "onClosed") },
+	}, newView(func(*Cx) Element {
+		return Div().ID("root").Column().Size(240).Child(
+			Div().ID("src").Width(200).Height(50).Draggable("item"),
+			Div().ID("a").Width(200).Height(60).
+				DragOverStyle(func(s *Style) { s.Background(RGB(0x112233)) }).
+				OnDragOver(func(_ *Cx, e DropEvent) {
+					if e.Leave {
+						seq = append(seq, "leave:a")
+					} else {
+						seq = append(seq, "over:a")
+					}
+				}).
+				OnDrop(func(*Cx, DropEvent) {}),
+			Div().ID("b").Width(200).Height(60).
+				DragOverStyle(func(s *Style) { s.Background(RGB(0x445566)) }).
+				OnDragOver(func(*Cx, DropEvent) {
+					bOverCount++
+					seq = append(seq, "over:b")
+				}).
+				OnDrop(func(*Cx, DropEvent) {}),
+		)
+	}))
+	win.rt.produceFrame(true)
+
+	srcPt := win.rt.presentedNode("root/src").bounds.Center()
+	aPt := win.rt.presentedNode("root/a").bounds.Center()
+	bPt := win.rt.presentedNode("root/b").bounds.Center()
+
+	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: srcPt.X, Y: srcPt.Y})
+	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: srcPt.X, Y: srcPt.Y, Clicks: 1})
+	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: aPt.X, Y: aPt.Y})
+	win.rt.produceFrame(true)
+
+	seq = nil
+	armClose = true
+	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: bPt.X, Y: bPt.Y})
+
+	want := []string{"leave:a", "onClosed"}
+	if !slices.Equal(seq, want) || bOverCount != 0 {
+		t.Fatalf("switch close order = %v bOver=%d, want %v / 0", seq, bOverCount, want)
+	}
+	if bSt := win.rt.states["root/b"]; bSt != nil && bSt.dragOver {
+		t.Fatal("target b left dragOver=true after switch close")
+	}
+}
+
+func TestDragReleaseDoesNotCancelReentrantReplacementSession(t *testing.T) {
+	var aDrops, bLeaves, bOverCount int
+	var injected bool
+	var h *Headless
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Column().Size(240).Child(
+			Div().ID("src").Width(200).Height(50).Draggable("item"),
+			Div().ID("a").Width(200).Height(60).
+				OnDragOver(func(_ *Cx, e DropEvent) {
+					if !e.Leave && !injected {
+						injected = true
+						bPt := h.w.presentedNode("root/b").bounds.Center()
+						h.w.externalDragMove(bPt, DataFormatText, DropCopy)
+					}
+				}).
+				OnDrop(func(*Cx, DropEvent) { aDrops++ }),
+			Div().ID("b").Width(200).Height(60).
+				OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+					if e.Leave {
+						bLeaves++
+						return DropNone
+					}
+					bOverCount++
+					return DropCopy
+				}).
+				OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }),
+		)
+	})
+	h = headless(t, v)
+
+	h.do(func() {
+		srcPt := h.w.presentedNode("root/src").bounds.Center()
+		aPt := h.w.presentedNode("root/a").bounds.Center()
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: srcPt.X, Y: srcPt.Y, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: aPt.X, Y: aPt.Y})
+		// Release triggers dragMove -> OnDragOver on a -> swaps to external drag on b.
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: aPt.X + 4, Y: aPt.Y})
+
+		if !injected {
+			t.Fatal("expected OnDragOver during dragRelease to inject external drag")
+		}
+		if h.w.interact.dnd == nil || !h.w.interact.dnd.external || h.w.interact.dnd.over != "root/b" {
+			t.Fatalf("old dragRelease canceled replacement external session: %+v", h.w.interact.dnd)
+		}
+		if aDrops != 0 || bLeaves != 0 || bOverCount != 1 || !h.w.states["root/b"].dragOver {
+			t.Fatalf("unexpected drop/leave on replacement: aDrops=%d bLeaves=%d bOver=%d bSt=%+v",
+				aDrops, bLeaves, bOverCount, h.w.states["root/b"])
+		}
+	})
 	noErrors(t, h)
 }

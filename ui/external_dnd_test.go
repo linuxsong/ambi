@@ -6,6 +6,7 @@ import (
 	"image/png"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -850,5 +851,146 @@ func TestExternalDndStationaryDropAfterPolicyUpdate(t *testing.T) {
 	if got != DropNone || drops != 0 || over != 2 || leaves != 1 {
 		t.Fatalf("drop = %v, drops = %d, over = %d, leaves = %d", got, drops, over, leaves)
 	}
+	noErrors(t, h)
+}
+
+func TestExternalDndSwitchTargetRequestFrameCloseBeforeNewTarget(t *testing.T) {
+	var seq []string
+	var bOvers int
+	armClose := false
+	var win *Window
+	plat := &pcTestPlatform{
+		onRequestFrame: func() {
+			if armClose {
+				armClose = false
+				win.Close()
+			}
+		},
+	}
+	app := newApp(plat, pcTestFonts(t))
+	app.SetQuitOnLastWindowClosed(false)
+	defer app.shutdown()
+
+	win = app.OpenWindow(WindowOptions{
+		Width:    220,
+		Height:   200,
+		OnClosed: func() { seq = append(seq, "onClosed") },
+	}, newView(func(*Cx) Element {
+		return Div().ID("root").Column().Size(220).Child(
+			Div().ID("a").Width(200).Height(90).
+				DragOverStyle(func(s *Style) { s.Background(RGB(0x112233)) }).
+				OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+					if e.Leave {
+						seq = append(seq, "leave:a")
+						return DropNone
+					}
+					seq = append(seq, "over:a")
+					return DropCopy
+				}).
+				OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }),
+			Div().ID("b").Width(200).Height(90).
+				DragOverStyle(func(s *Style) { s.Background(RGB(0x445566)) }).
+				OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+					bOvers++
+					seq = append(seq, "over:b")
+					return DropCopy
+				}).
+				OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }),
+		)
+	}))
+	win.rt.produceFrame(true)
+
+	aPt := win.rt.presentedNode("root/a").bounds.Center()
+	bPt := win.rt.presentedNode("root/b").bounds.Center()
+	if op := win.rt.externalDragMove(aPt, DataFormatText, DropCopy); op != DropCopy {
+		t.Fatalf("initial external drag move over a = %v, want DropCopy", op)
+	}
+	win.rt.produceFrame(true)
+
+	seq = nil
+	armClose = true
+	op := win.rt.externalDragMove(bPt, DataFormatText, DropCopy)
+	want := []string{"leave:a", "onClosed"}
+	if op != DropNone || !slices.Equal(seq, want) || bOvers != 0 {
+		t.Fatalf("external switch close = (op=%v seq=%v bOvers=%d), want (DropNone %v 0)", op, seq, bOvers, want)
+	}
+	if bSt := win.rt.states["root/b"]; bSt != nil && bSt.dragOver {
+		t.Fatal("target b marked dragOver=true after switch close")
+	}
+}
+
+func TestExternalDndReentrantSessionSwapNotCanceled(t *testing.T) {
+	var h *Headless
+	var bLeaves, bOvers int
+	swapOnALeave := false
+	swapOnAOver := false
+
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Column().Size(220).Child(
+			Div().ID("a").Width(200).Height(90).
+				OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+					if e.Leave && swapOnALeave {
+						swapOnALeave = false
+						h.w.interact.dnd = &dndState{external: true, active: true, over: "root/c"}
+						h.w.state("root/c").setDragOver(true)
+						return DropNone
+					}
+					if !e.Leave && swapOnAOver {
+						swapOnAOver = false
+						h.w.interact.dnd = &dndState{external: true, active: true, over: "root/c"}
+						h.w.state("root/c").setDragOver(true)
+						return DropCopy
+					}
+					return DropCopy
+				}).
+				OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }),
+			Div().ID("b").Width(200).Height(90).
+				OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+					if e.Leave {
+						bLeaves++
+						return DropNone
+					}
+					bOvers++
+					return DropCopy
+				}).
+				OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }),
+			Div().ID("c").Width(200).Height(40).
+				OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+					if e.Leave {
+						bLeaves++
+						return DropNone
+					}
+					return DropCopy
+				}).
+				OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }),
+		)
+	})
+	h = headless(t, v)
+	ap, _ := h.center("root/a")
+	bp, _ := h.center("root/b")
+
+	// 1. Swapping dnd session inside target-switch Leave must not cancel replacement session.
+	if op := h.DragExternalAt(ap.X, ap.Y, DataFormatText, DropCopy); op != DropCopy {
+		t.Fatalf("hover a = %v", op)
+	}
+	swapOnALeave = true
+	op1 := h.DragExternalAt(bp.X, bp.Y, DataFormatText, DropCopy)
+	h.do(func() {
+		if op1 != DropNone || h.w.interact.dnd == nil || h.w.interact.dnd.over != "root/c" || bLeaves != 0 || bOvers != 0 {
+			t.Fatalf("Leave session swap clobbered replacement: op=%v dnd=%+v leaves=%d overs=%d",
+				op1, h.w.interact.dnd, bLeaves, bOvers)
+		}
+		h.w.interact.dnd = nil
+	})
+
+	// 2. Swapping dnd session inside OnExternalDragOver(Leave:false) during Drop must not cancel replacement session.
+	swapOnAOver = true
+	op2 := h.DropExternalAt(ap.X, ap.Y, TextPackage("hello"))
+	h.do(func() {
+		if op2 != DropNone || h.w.interact.dnd == nil || h.w.interact.dnd.over != "root/c" || bLeaves != 0 {
+			t.Fatalf("Drop hover swap clobbered replacement: op=%v dnd=%+v leaves=%d",
+				op2, h.w.interact.dnd, bLeaves)
+		}
+	})
 	noErrors(t, h)
 }

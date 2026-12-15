@@ -261,6 +261,10 @@ func (h *WebViewHandle) Close() {
 		return
 	}
 	h.w.clearHostInteraction(h.id)
+	if h.w.closedHosts == nil {
+		h.w.closedHosts = make(map[string]bool)
+	}
+	h.w.closedHosts[h.id] = true
 	if h.w.plat != nil && h.w.lastTextInput.active && h.w.lastTextInput.id == h.id {
 		h.w.lastTextInput = textInputSyncState{}
 		h.w.plat.SetTextInput(nil)
@@ -277,10 +281,6 @@ func (h *WebViewHandle) Close() {
 		h.w.presented.hostSpecs = h.w.liveHostSpecs(h.w.presented.hostSpecs)
 	}
 	h.w.hostOrder = slices.DeleteFunc(h.w.hostOrder, func(s string) bool { return s == h.id })
-	if h.w.closedHosts == nil {
-		h.w.closedHosts = make(map[string]bool)
-	}
-	h.w.closedHosts[h.id] = true
 	// Immediately sync without this host so the platform destroys it.
 	filtered := make([]platform.HostSpec, 0, len(h.w.lastHosts))
 	for _, s := range h.w.lastHosts {
@@ -440,6 +440,9 @@ func (w *windowRuntime) compositedHostForwarder(n *node) platform.HostInputForwa
 	if n == nil || n.kind != kindWebView || n.disabled || n.isHidden() || n.wv == nil || n.wv.stopped {
 		return nil
 	}
+	if w.closedHosts[n.id] || w.hosts[n.id] == nil {
+		return nil
+	}
 	if w.isModalBlocked() {
 		return nil
 	}
@@ -480,7 +483,7 @@ func (w *windowRuntime) releaseHostCapture() {
 		if !btns.has(btn) {
 			continue
 		}
-		if w.closed || (st != nil && w.hosts[id] != st) || w.hosts[id] == nil || !w.hostIsComposited(platform.HostWebView) {
+		if w.closed || w.closedHosts[id] || (st != nil && w.hosts[id] != st) || w.hosts[id] == nil || !w.hostIsComposited(platform.HostWebView) {
 			break
 		}
 		ev := platform.PointerEvent{Kind: platform.PointerUp, Button: btn}
@@ -495,7 +498,7 @@ func (w *windowRuntime) releaseHostCapture() {
 
 func (w *windowRuntime) leaveHostHover(mods platform.Modifiers) {
 	id, st := w.takeHostHoverLeave()
-	if id == "" || (st != nil && w.hosts[id] != st) {
+	if id == "" || st == nil || w.closedHosts[id] || w.hosts[id] != st || !w.hostIsComposited(platform.HostWebView) {
 		return
 	}
 	if fwd, ok := w.plat.(platform.HostInputForwarder); ok {

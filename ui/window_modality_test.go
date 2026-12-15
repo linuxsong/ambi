@@ -41,26 +41,27 @@ type modalSaveCall struct {
 }
 
 type modalTestWindow struct {
-	plat         *modalTestPlatform
-	name         string
-	opts         platform.WindowOptions
-	handler      platform.Handler
-	width        float32
-	height       float32
-	closed       bool
-	hidden       bool
-	blockedCalls []bool
-	attentions   int
-	activates    int
-	minimizes    int
-	toggles      int
-	maxCalls     []bool
-	fullScreens  []bool
-	winState     platform.WindowState
-	syncedHosts  [][]platform.HostSpec
-	hostCmds     []platform.WebViewCommand
-	releaseLog   *[]string
-	holdDestroy  bool
+	plat              *modalTestPlatform
+	name              string
+	opts              platform.WindowOptions
+	handler           platform.Handler
+	width             float32
+	height            float32
+	closed            bool
+	hidden            bool
+	blockedCalls      []bool
+	onSetModalBlocked func(blocked bool)
+	attentions        int
+	activates         int
+	minimizes         int
+	toggles           int
+	maxCalls          []bool
+	fullScreens       []bool
+	winState          platform.WindowState
+	syncedHosts       [][]platform.HostSpec
+	hostCmds          []platform.WebViewCommand
+	releaseLog        *[]string
+	holdDestroy       bool
 }
 
 func (p *modalTestPlatform) Run(ready func()) error { return nil }
@@ -199,6 +200,9 @@ func (w *modalTestWindow) SetModalBlocked(blocked bool) {
 	w.plat.mu.Lock()
 	w.plat.events = append(w.plat.events, fmt.Sprintf("blocked:%s=%v", w.name, blocked))
 	w.plat.mu.Unlock()
+	if w.onSetModalBlocked != nil {
+		w.onSetModalBlocked(blocked)
+	}
 }
 func (w *modalTestWindow) ModalAttention() {
 	w.attentions++
@@ -2884,4 +2888,111 @@ func TestWindowModalHiddenParentDeferredActivate(t *testing.T) {
 			pbPlat.hidden, pcPlat.hidden, pdPlat.hidden, pdPlat.activates)
 	}
 	p.Close()
+}
+
+type modalHostWindow struct {
+	*modalTestWindow
+	onHostPointer func(id string, ev platform.PointerEvent)
+}
+
+func (w *modalHostWindow) HostIsComposited(kind platform.HostKind) bool {
+	return kind == platform.HostWebView
+}
+
+func (w *modalHostWindow) HostPointer(id string, ev platform.PointerEvent) bool {
+	if w.onHostPointer != nil {
+		w.onHostPointer(id, ev)
+	}
+	return true
+}
+
+func (w *modalHostWindow) HostScroll(string, platform.ScrollEvent) bool { return false }
+func (w *modalHostWindow) HostKey(string, platform.KeyEvent) bool       { return false }
+func (w *modalHostWindow) HostIME(string, platform.HostIMEEvent) bool   { return true }
+
+type modalHostPlatform struct {
+	*modalTestPlatform
+	onHostPointer func(id string, ev platform.PointerEvent)
+}
+
+func (p *modalHostPlatform) NewWindow(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+	w, err := p.modalTestPlatform.NewWindow(opts, h)
+	if err != nil {
+		return nil, err
+	}
+	return &modalHostWindow{modalTestWindow: w.(*modalTestWindow), onHostPointer: p.onHostPointer}, nil
+}
+
+func TestSyncModalStateRetiresStage1BeforeSetModalBlocked(t *testing.T) {
+	var hostSeq []string
+	plat := &modalHostPlatform{
+		modalTestPlatform: &modalTestPlatform{},
+		onHostPointer: func(id string, ev platform.PointerEvent) {
+			hostSeq = append(hostSeq, fmt.Sprintf("%s:%d:%d", id, ev.Kind, ev.Button))
+		},
+	}
+	app := newApp(plat, pcTestFonts(t))
+	app.SetQuitOnLastWindowClosed(false)
+	defer app.shutdown()
+
+	var parent *Window
+	var sawCaptureEmptyInHook, sawTableUnlockedInHook, sawHostClearedInHook bool
+	var hostEventsAtHook, resizesAtHook int
+
+	parent = app.OpenWindow(WindowOptions{Title: "Parent", Width: 320, Height: 260}, newView(func(*Cx) Element {
+		return Div().ID("root").Column().Size(320).Child(
+			Table("t", Slice(tableRows(2), tableKey),
+				TextCol("a", "A", tableKey).Width(100),
+				TextCol("b", "B", tableKey).Width(100),
+			).Height(90),
+			WebView("wv").Width(200).Height(100),
+		)
+	}))
+	parent.rt.produceFrame(true)
+
+	mw := parent.rt.plat.(*modalHostWindow)
+	resizePt := parent.rt.presentedNode("root/t/header/a/resize").bounds.Center()
+	wvPt := parent.rt.presentedNode("root/wv").bounds.Center()
+
+	// Coexisting Table resize capture (Left) + WebView host capture (Right).
+	parent.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: resizePt.X, Y: resizePt.Y})
+	parent.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: resizePt.X, Y: resizePt.Y, Clicks: 1})
+	parent.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: resizePt.X + 15, Y: resizePt.Y})
+	parent.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, X: wvPt.X, Y: wvPt.Y, Clicks: 1})
+	hostSeq = nil
+
+	mw.onSetModalBlocked = func(blocked bool) {
+		if !blocked {
+			return
+		}
+		ts := parent.rt.states["root/t"].table
+		sawCaptureEmptyInHook = parent.rt.interact.captureID() == ""
+		sawTableUnlockedInHook = ts != nil && ts.drag == (tableResize{})
+		sawHostClearedInHook = !parent.rt.interact.hasActiveHostCapture()
+		hostEventsAtHook = len(hostSeq)
+		resizesAtHook = len(parent.rt.states)
+	}
+
+	dlg := app.OpenWindow(WindowOptions{
+		Title:  "Modal",
+		Parent: parent,
+		Kind:   WindowKindDialog,
+		Modal:  WindowModalityWindow,
+	}, emptyView())
+	dlg.Close()
+
+	if !sawCaptureEmptyInHook || !sawTableUnlockedInHook || !sawHostClearedInHook {
+		t.Fatalf("Stage 1 state not cleared before SetModalBlocked(true): capture=%v table=%v host=%v",
+			sawCaptureEmptyInHook, sawTableUnlockedInHook, sawHostClearedInHook)
+	}
+	if hostEventsAtHook != 0 || resizesAtHook == 0 {
+		t.Fatalf("expected 0 outbound host events inside SetModalBlocked(true), got %d", hostEventsAtHook)
+	}
+	wantHostSeq := []string{
+		fmt.Sprintf("root/wv:%d:%d", platform.PointerUp, platform.ButtonRight),
+		fmt.Sprintf("root/wv:%d:%d", platform.PointerLeave, 0),
+	}
+	if !slices.Equal(hostSeq, wantHostSeq) {
+		t.Fatalf("post-SetModalBlocked host release sequence = %v, want %v", hostSeq, wantHostSeq)
+	}
 }

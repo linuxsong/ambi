@@ -536,13 +536,20 @@ func (h *splitHandle) setCollapse(cx *Cx, closed bool) {
 	cx.w.markDirty()
 }
 
+func canContinueSplit(cx *Cx, tok gestureToken) bool {
+	if tok != 0 {
+		return cx.w.canContinueGesture(tok)
+	}
+	return cx != nil && cx.w != nil && !cx.w.closed && !cx.w.hidden && !cx.w.frozenTrayPanel() && !cx.w.isModalBlocked()
+}
+
 func (h *splitHandle) change(cx *Cx, a *splitAdjustment, target float32, allowSnap bool) {
 	tok := a.token
 	total := a.start[0].pixels + a.start[1].pixels
 	lo, hi := h.bounds(total)
 	if allowSnap {
 		snapped := h.snapCollapse(cx, a, target, lo <= hi)
-		if tok != 0 && !cx.w.canContinueGesture(tok) {
+		if !canContinueSplit(cx, tok) {
 			return
 		}
 		if snapped {
@@ -556,7 +563,7 @@ func (h *splitHandle) change(cx *Cx, a *splitAdjustment, target float32, allowSn
 	next := a.nextSamples(pixels, exact, total, exactTotal, h.flexCount > 1)
 	h.keepLastPositiveWeight(a, &next)
 	for i, sample := range next {
-		if tok != 0 && !cx.w.canContinueGesture(tok) {
+		if !canContinueSplit(cx, tok) {
 			return
 		}
 		h.report(cx, a, i, sample)
@@ -574,23 +581,23 @@ func (h *splitHandle) snapCollapse(cx *Cx, a *splitAdjustment, target float32, c
 	switch {
 	case !a.collapsed && target < threshold:
 		for i, start := range a.start {
-			if tok != 0 && !cx.w.canContinueGesture(tok) {
+			if !canContinueSplit(cx, tok) {
 				return false
 			}
 			h.report(cx, a, i, start)
 		}
-		if tok != 0 && !cx.w.canContinueGesture(tok) {
+		if !canContinueSplit(cx, tok) {
 			return false
 		}
 		h.setCollapse(cx, true)
-		if tok != 0 && !cx.w.canContinueGesture(tok) {
+		if !canContinueSplit(cx, tok) {
 			return true
 		}
 		a.collapsed = true
 		return true
 	case a.collapsed && target > threshold && canExpand:
 		h.setCollapse(cx, false)
-		if tok != 0 && !cx.w.canContinueGesture(tok) {
+		if !canContinueSplit(cx, tok) {
 			return true
 		}
 		a.collapsed = false
@@ -691,7 +698,9 @@ func (h *splitHandle) report(cx *Cx, a *splitAdjustment, i int, next splitSample
 			h.state.pendingZero = ""
 			m.value, m.hasValue = next.value, true
 		}
+		h.state.panes[p.id] = m
 		cx.w.markDirty()
+		return
 	}
 	h.state.panes[p.id] = m
 	if report && p.onResize != nil {
@@ -703,7 +712,7 @@ func (a *splitAdjustment) end(cx *Cx) {
 	tok := a.token
 	for i, p := range a.endPanes {
 		if p != nil {
-			if tok != 0 && !cx.w.canContinueGesture(tok) {
+			if !canContinueSplit(cx, tok) {
 				return
 			}
 			p.onResizeEnd(cx, a.last[i].value)

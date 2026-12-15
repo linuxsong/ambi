@@ -941,3 +941,51 @@ func testTableSelectMutatesModelBeforeCellClickAndActivate(t *testing.T, headles
 		})
 	}
 }
+
+func TestTableColumnResizeSameIDSeparatorReplacementClearsTableDrag(t *testing.T) {
+	replaced := false
+	customDrags := 0
+	v := newView(func(*Cx) Element {
+		root := Div().ID("root").Size(300)
+		if !replaced {
+			return root.Child(
+				Table("t", Slice(tableRows(2), tableKey),
+					TextCol("a", "A", tableKey).Width(100),
+					TextCol("b", "B", tableKey).Width(100),
+				).Height(120),
+			)
+		}
+		return root.Child(
+			Div().ID("t").Size(240).Child(
+				Div().ID("header").Size(240).Child(
+					Div().ID("a").Size(120).Child(
+						Div().ID("resize").Size(120).Role(RoleSeparator).
+							OnDrag(func(*Cx, DragEvent) { customDrags++ }),
+					),
+				),
+			),
+		)
+	})
+	h := headless(t, v)
+	p := mustBounds(t, h, "root/t/header/a/resize").Center()
+	h.PressAt(p.X, p.Y)
+	h.MoveAt(p.X+20, p.Y)
+
+	update(h, v, func() { replaced = true })
+	h.do(func() {
+		st := h.w.states["root/t"]
+		if st == nil || st.table == nil || st.table.drag != (tableResize{}) {
+			t.Fatalf("same-ID non-table separator replacement did not clear table drag lock: st=%+v", st)
+		}
+		if h.w.interact.captureID() != "" {
+			t.Fatalf("same-ID non-table separator replacement retained capture=%q", h.w.interact.captureID())
+		}
+	})
+
+	h.MoveAt(p.X+35, p.Y)
+	h.ReleaseAt(p.X+35, p.Y)
+	if customDrags != 0 {
+		t.Fatalf("custom separator inherited cancelled table drag: customDrags=%d", customDrags)
+	}
+	noErrors(t, h)
+}

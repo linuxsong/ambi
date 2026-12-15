@@ -460,19 +460,6 @@ func (w *windowRuntime) state(id string) *elemState {
 	return st
 }
 
-// newHoverState creates missing state for an ID entering the hover chain.
-// It was not hovered, so only the single captured ID needs a full lookup.
-func (w *windowRuntime) newHoverState(id string) *elemState {
-	if w.interact.isCapturedID(id) {
-		return w.state(id)
-	}
-	if w.rechecking {
-		return &elemState{}
-	}
-	w.verifyMutation()
-	return w.addState(id, &elemState{})
-}
-
 func (w *windowRuntime) addState(id string, st *elemState) *elemState {
 	st.seen = w.gen
 	w.states[id] = st
@@ -1068,7 +1055,7 @@ func (w *windowRuntime) commitControlMatches(f *frame, n *node) bool {
 			w.states[p.id].comp == gs.unlock.split &&
 			gs.unlock.split.drag.token == gs.token
 	case unlockTable:
-		if n.role != RoleSeparator || gs.unlock.table == nil ||
+		if !n.tableResizeHandle() || n.role != RoleSeparator || gs.unlock.table == nil ||
 			gs.unlock.table.drag.token != gs.token || gs.unlock.table.drag.handle != gs.id {
 			return false
 		}
@@ -1398,8 +1385,8 @@ func (w *windowRuntime) commit(f *frame) {
 			n := f.byID.get(id)
 			if n == nil || n.disabled || n.isHidden() || n.isBusy() || f.blocked(n) ||
 				(old != nil && (sliderDragKind(old) != sliderDragKind(n) ||
-					(old.kind == kindTextField && n.kind != kindTextField) ||
-					(old.tf != nil && n.tf != nil && old.tf.multiline != n.tf.multiline) ||
+					(old.kind == kindTextField) != (n.kind == kindTextField) ||
+					(old.tf != nil && n.tf != nil && (old.tf.multiline != n.tf.multiline || isEditor(old) != isEditor(n))) ||
 					(old.selectable && !n.selectable))) || !w.commitControlMatches(f, n) {
 				// The press is cancelled: no release will reach the element.
 				gs := w.interact.primary.gesture

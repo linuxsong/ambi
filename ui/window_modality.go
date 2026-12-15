@@ -413,6 +413,12 @@ func (a *App) syncModalState() {
 				continue
 			}
 			w.modalBlocked = nowBlocked
+			var plan teardownPlan
+			var wasHidden, prepared bool
+			if nowBlocked && !w.isClosingOrClosed() && a.gpuState != gpuStateFatal {
+				wasHidden, plan = w.prepareModalBlock()
+				prepared = true
+			}
 			if mw, ok := w.plat.(platform.ModalWindow); ok {
 				mw.SetModalBlocked(nowBlocked)
 			}
@@ -420,7 +426,9 @@ func (a *App) syncModalState() {
 				continue
 			}
 			if nowBlocked {
-				w.interruptForModalBlock()
+				if prepared {
+					w.finishModalBlock(plan, wasHidden)
+				}
 			} else {
 				w.restoreAfterModalUnblock()
 			}
@@ -457,11 +465,23 @@ func (w *windowRuntime) interruptForModalBlock() {
 	if w == nil || w.closed {
 		return
 	}
-	wasHidden := w.hidden
+	wasHidden, plan := w.prepareModalBlock()
+	w.finishModalBlock(plan, wasHidden)
+}
+
+func (w *windowRuntime) prepareModalBlock() (wasHidden bool, plan teardownPlan) {
+	wasHidden = w.hidden
 	// Stage 1: callback-free, outbound-free, and frame-schedule-free internal
-	// teardown and payload freeze before any user/platform effects run.
-	plan := w.retireAllInternal(retireModalBlock)
+	// teardown and payload freeze before SetModalBlocked / user effects run.
+	plan = w.retireAllInternal(retireModalBlock)
 	w.typed = typeahead{}
+	return wasHidden, plan
+}
+
+func (w *windowRuntime) finishModalBlock(plan teardownPlan, wasHidden bool) {
+	if w == nil || w.closed {
+		return
+	}
 
 	// Stage 2: outbound platform resets, host releases (PointerUp -> PointerLeave),
 	// deferred scheduling, and user cancellation callbacks.

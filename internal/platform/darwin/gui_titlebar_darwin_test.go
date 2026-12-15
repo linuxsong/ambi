@@ -3,6 +3,8 @@
 package darwin
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,7 +127,13 @@ func testGUIOverlayTitleBarPlacement(t *testing.T, height platform.TitleBarHeigh
 		var group nsRect
 		var area platform.TitleBarArea
 		var closeHit bool
-		waitFor(t, label, 2*time.Second, func() bool {
+		var hitDesc string
+		var firstMiss string
+		start := time.Now()
+		deadline := start.Add(2 * time.Second)
+		attempts := 0
+		for {
+			attempts++
 			onMain(t, func() {
 				group, area = currentTitleBarButtons(w), w.TitleBarArea()
 				closeButton := send(w.nsWindow, "standardWindowButton:", uint64(0))
@@ -133,12 +141,41 @@ func testGUIOverlayTitleBarPlacement(t *testing.T, height platform.TitleBarHeigh
 				center := nsPoint{X: closeFrame.Origin.X + closeFrame.Size.W/2, Y: closeFrame.Origin.Y + closeFrame.Size.H/2}
 				root := send(w.view, "superview")
 				point := msgConvPoint(send(closeButton, "superview"), sel("convertPoint:toView:"), center, send(root, "superview"))
-				closeHit = send(root, "hitTest:", point) == closeButton
+				hit := send(root, "hitTest:", point)
+				closeHit = hit == closeButton
+				if !closeHit {
+					hitCls := "<nil>"
+					if hit != 0 {
+						hitCls = goString(send(hit, "className"))
+					}
+					var chain []string
+					for v := closeButton; v != 0; v = send(v, "superview") {
+						vf := msgRect(v, sel("frame"))
+						chain = append(chain, fmt.Sprintf("%s(%.0f,%.0f %.0fx%.0f hidden=%v)",
+							goString(send(v, "className")), vf.Origin.X, vf.Origin.Y, vf.Size.W, vf.Size.H, sendBool(v, "isHidden")))
+						if v == root {
+							break
+						}
+					}
+					hitDesc = fmt.Sprintf("hit=%s point=(%.1f,%.1f) chain=[%s]", hitCls, point.X, point.Y, strings.Join(chain, " -> "))
+					if firstMiss == "" {
+						firstMiss = hitDesc
+					}
+				}
 			})
-			return approx(float32(group.Origin.X), placedX) && approx(float32(group.Origin.Y), float32(placedY))
-		})
-		if area.LeftInset != 0 || area.RightInset != 0 || !closeHit {
-			t.Errorf("%s: area %+v and native group %+v, close hit test=%v", label, area, group, closeHit)
+			if approx(float32(group.Origin.X), placedX) &&
+				approx(float32(group.Origin.Y), float32(placedY)) &&
+				area.LeftInset == 0 && area.RightInset == 0 &&
+				closeHit {
+				if firstMiss != "" {
+					t.Logf("%s: close hit test settled after %d attempts (%v); first miss: %s", label, attempts, time.Since(start), firstMiss)
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: area %+v and native group %+v, close hit test=%v (%s)", label, area, group, closeHit, hitDesc)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
 	checkPlaced("AppKit controls at the placed and clamped rect")

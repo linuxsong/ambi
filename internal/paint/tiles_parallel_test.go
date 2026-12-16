@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -1047,8 +1048,8 @@ func TestTilesParallelAdmission(t *testing.T) {
 			t.Fatal("21,400-edge bowtie Draw output mismatch vs Coverage")
 		}
 
-		// 5b-2. Exact 8-way (14258/14259/14260) and 2-way (70299/70300) cell edge boundaries
-		// derived directly from planParallelWorkspace confirming worker transitions (8->8->7 and 2->1 serial fallback).
+		// 5b-2. Exact 8-way (16744/16745) and 2-way (87852/87853) cell edge boundaries
+		// derived directly from exact planParallelWorkspace confirming worker transitions (8->7 and 2->1 serial fallback).
 		makeCellEdgeStack := func(n int) *Tiles {
 			sh := &Shape{}
 			pairs := n / 2
@@ -1069,11 +1070,11 @@ func TestTilesParallelAdmission(t *testing.T) {
 			wantPar   bool
 			wantLimit int
 		}{
-			{14258, true, 8},
-			{14259, true, 8},
-			{14260, true, 7},
-			{70299, true, 2},
-			{70300, false, 1},
+			{16743, true, 8},
+			{16744, true, 8},
+			{16745, true, 7},
+			{87852, true, 2},
+			{87853, false, 1},
 		} {
 			tlB := makeCellEdgeStack(tc.edges)
 			if len(tlB.grid.edges) != tc.edges {
@@ -1197,52 +1198,228 @@ func TestTilesParallelAdmission(t *testing.T) {
 			}
 		}
 		tlPanel.Discard()
+
+		// 5e. Single-threaded Coverage() and global-vs-batch prealloc cold-start check:
+		// Coverage must stay unchanged in allocs/B/op, and batchWorkerLimit on a distributed
+		// 2,016-pt wave must size workers to per-cell edges rather than global edge count.
+		if !skipAllocs {
+			covShape, covRect := makeEllipseShape129()
+			cS1, cB1 := measureStableMallocs(1, 30, covShape, covRect, func() {
+				Coverage(covShape, covRect)
+			})
+			cS8, cB8 := measureStableMallocs(8, 30, covShape, covRect, func() {
+				Coverage(covShape, covRect)
+			})
+			t.Logf("129-pt Coverage(): procs=1 (%.2f, %.0f B) procs=8 (%.2f, %.0f B)", cS1, cB1, cS8, cB8)
+			if cS8 > cS1 || cB8 > cB1 {
+				t.Fatalf("Coverage regression under GOMAXPROCS=8: (%.2f, %.0f B) vs procs=1 (%.2f, %.0f B)",
+					cS8, cB8, cS1, cB1)
+			}
+		}
+
+		distShape := makeDenseGridTestShape(12_000, 8, 8, 2000, 120)
+		distRect := image.Rect(0, 0, 2048, 128)
+		tlDist := NewTiles(distShape, distRect)
+		if tlDist.grid == nil || len(tlDist.grid.edges) < 10_000 {
+			t.Fatalf("expected >= 10k global edges in distributed wave, got %d", len(tlDist.grid.edges))
+		}
+		var distJobs []tileJob
+		for k := range 2 {
+			for _, sp := range tlDist.spans[tlDist.rows[k]:tlDist.rows[k+1]] {
+				for c := sp.c0; c <= sp.c1 && len(distJobs) < maxParTileBatch; c++ {
+					distJobs = append(distJobs, tileJob{i: sp.first + c - sp.c0, k: k, c: c})
+				}
+			}
+		}
+		_, distPlan := tlDist.batchWorkerLimit(distJobs)
+		globalEst := planParallelWorkspace(len(tlDist.grid.edges), len(tlDist.grid.colEvs), 0)
+		if distPlan.main.bytes >= globalEst.main.bytes/2 {
+			t.Fatalf("batchWorkerLimit over-allocated global edges instead of per-cell max: batch=%d, global=%d",
+				distPlan.main.bytes, globalEst.main.bytes)
+		}
+		tlDist.Discard()
 	}
 }
 
-func checkSlicePlanBound[T any](t *testing.T, elemSize int, lengths []int) {
+type parFieldRecord struct {
+	name string
+	addr uintptr
+	cap  int
+}
+
+func sliceBaseAddr[T any](s []T) uintptr {
+	if cap(s) == 0 {
+		return 0
+	}
+	return uintptr(unsafe.Pointer(unsafe.SliceData(s[:cap(s)])))
+}
+
+func snapshotScratchFields(sc *scratch) []parFieldRecord {
+	if sc == nil {
+		return nil
+	}
+	rec := func(name string, addr uintptr, c int) parFieldRecord {
+		return parFieldRecord{name: name, addr: addr, cap: c}
+	}
+	return []parFieldRecord{
+		rec("buf", sliceBaseAddr(sc.buf), cap(sc.buf)),
+		rec("tmp", sliceBaseAddr(sc.tmp), cap(sc.tmp)),
+		rec("mask.Pix", sliceBaseAddr(sc.mask.Pix), cap(sc.mask.Pix)),
+		rec("rowDiff", sliceBaseAddr(sc.rowDiff), cap(sc.rowDiff)),
+		rec("eoEdges", sliceBaseAddr(sc.eoEdges), cap(sc.eoEdges)),
+		rec("eoBuckets", sliceBaseAddr(sc.eoBuckets), cap(sc.eoBuckets)),
+		rec("eoNext", sliceBaseAddr(sc.eoNext), cap(sc.eoNext)),
+		rec("eoActive", sliceBaseAddr(sc.eoActive), cap(sc.eoActive)),
+		rec("eoYs", sliceBaseAddr(sc.eoYs), cap(sc.eoYs)),
+		rec("uGrid.edges", sliceBaseAddr(sc.uGrid.edges), cap(sc.uGrid.edges)),
+		rec("uGrid.gridHeads", sliceBaseAddr(sc.uGrid.gridHeads), cap(sc.uGrid.gridHeads)),
+		rec("uGrid.colHeads", sliceBaseAddr(sc.uGrid.colHeads), cap(sc.uGrid.colHeads)),
+		rec("uGrid.tileBase", sliceBaseAddr(sc.uGrid.tileBase), cap(sc.uGrid.tileBase)),
+		rec("uGrid.gridNext", sliceBaseAddr(sc.uGrid.gridNext), cap(sc.uGrid.gridNext)),
+		rec("uGrid.gridEdge", sliceBaseAddr(sc.uGrid.gridEdge), cap(sc.uGrid.gridEdge)),
+		rec("uGrid.colEvs", sliceBaseAddr(sc.uGrid.colEvs), cap(sc.uGrid.colEvs)),
+		rec("uGrid.colNext", sliceBaseAddr(sc.uGrid.colNext), cap(sc.uGrid.colNext)),
+		rec("uBuckets", sliceBaseAddr(sc.uBuckets), cap(sc.uBuckets)),
+		rec("uLeftBuckets", sliceBaseAddr(sc.uLeftBuckets), cap(sc.uLeftBuckets)),
+		rec("uEdges", sliceBaseAddr(sc.uEdges), cap(sc.uEdges)),
+		rec("uNext", sliceBaseAddr(sc.uNext), cap(sc.uNext)),
+		rec("uLeftEvents", sliceBaseAddr(sc.uLeftEvents), cap(sc.uLeftEvents)),
+		rec("uLeftNext", sliceBaseAddr(sc.uLeftNext), cap(sc.uLeftNext)),
+		rec("uActive", sliceBaseAddr(sc.uActive), cap(sc.uActive)),
+		rec("uRowEvents", sliceBaseAddr(sc.uRowEvents), cap(sc.uRowEvents)),
+		rec("uYs", sliceBaseAddr(sc.uYs), cap(sc.uYs)),
+		rec("uSlab", sliceBaseAddr(sc.uSlab), cap(sc.uSlab)),
+		rec("uMinBot", sliceBaseAddr(sc.uMinBot), cap(sc.uMinBot)),
+		rec("uCrossings", sliceBaseAddr(sc.uCrossings), cap(sc.uCrossings)),
+		rec("uRowDiff", sliceBaseAddr(sc.uRowDiff), cap(sc.uRowDiff)),
+		rec("uLocalEdges", sliceBaseAddr(sc.uLocalEdges), cap(sc.uLocalEdges)),
+		rec("uLocalNext", sliceBaseAddr(sc.uLocalNext), cap(sc.uLocalNext)),
+		rec("uLocalEvs", sliceBaseAddr(sc.uLocalEvs), cap(sc.uLocalEvs)),
+		rec("uLocalEvNext", sliceBaseAddr(sc.uLocalEvNext), cap(sc.uLocalEvNext)),
+		rec("wSlabIn", sliceBaseAddr(sc.wSlabIn), cap(sc.wSlabIn)),
+		rec("wLeftDelta", sliceBaseAddr(sc.wLeftDelta), cap(sc.wLeftDelta)),
+		rec("wEdgeDelta", sliceBaseAddr(sc.wEdgeDelta), cap(sc.wEdgeDelta)),
+		rec("wSnapDiff", sliceBaseAddr(sc.wSnapDiff), cap(sc.wSnapDiff)),
+		rec("wEdgeK0", sliceBaseAddr(sc.wEdgeK0), cap(sc.wEdgeK0)),
+		rec("wEdgeK1", sliceBaseAddr(sc.wEdgeK1), cap(sc.wEdgeK1)),
+		rec("wEdgeNext", sliceBaseAddr(sc.wEdgeNext), cap(sc.wEdgeNext)),
+		rec("wWinHead", sliceBaseAddr(sc.wWinHead), cap(sc.wWinHead)),
+		rec("wWinActive", sliceBaseAddr(sc.wWinActive), cap(sc.wWinActive)),
+		rec("wCandEdges", sliceBaseAddr(sc.wCandEdges), cap(sc.wCandEdges)),
+		rec("wCompEdges", sliceBaseAddr(sc.wCompEdges), cap(sc.wCompEdges)),
+		rec("wEdgeB0", sliceBaseAddr(sc.wEdgeB0), cap(sc.wEdgeB0)),
+		rec("wEdgeLo", sliceBaseAddr(sc.wEdgeLo), cap(sc.wEdgeLo)),
+		rec("wEdgeHi", sliceBaseAddr(sc.wEdgeHi), cap(sc.wEdgeHi)),
+		rec("wMaxRight", sliceBaseAddr(sc.wMaxRight), cap(sc.wMaxRight)),
+		rec("wBucketComp", sliceBaseAddr(sc.wBucketComp), cap(sc.wBucketComp)),
+		rec("wCompRemap", sliceBaseAddr(sc.wCompRemap), cap(sc.wCompRemap)),
+		rec("wComps", sliceBaseAddr(sc.wComps), cap(sc.wComps)),
+	}
+}
+
+func assertExactScratchFieldsMatch(t *testing.T, context string, base, cur []parFieldRecord) {
 	t.Helper()
-	for _, n := range lengths {
-		mc, mb := planSliceBudget(n, elemSize, false)
-		sMake := make([]T, n)
-		if cap(sMake) > mc || cap(sMake)*elemSize > mb {
-			t.Fatalf("make([]T(%dB), %d): cap=%d (%d B) exceeded plan (%d, %d B)",
-				elemSize, n, cap(sMake), cap(sMake)*elemSize, mc, mb)
-		}
-		ac, ab := planSliceBudget(n, elemSize, true)
-		var zero T
-		for _, startCap := range []int{0, max(0, n/2), max(0, n-1)} {
-			s := make([]T, 0, startCap)
-			for range n {
-				s = append(s, zero)
-			}
-			if cap(s) > ac || cap(s)*elemSize > ab {
-				t.Fatalf("append([]T(%dB), start=%d, n=%d): cap=%d (%d B) exceeded plan (%d, %d B)",
-					elemSize, startCap, n, cap(s), cap(s)*elemSize, ac, ab)
-			}
+	if len(base) != len(cur) {
+		t.Fatalf("%s: field count mismatch %d vs %d", context, len(base), len(cur))
+	}
+	for i := range base {
+		if base[i] != cur[i] {
+			t.Fatalf("%s: field %s mutated/reallocated: before={addr=%#x, cap=%d}, after={addr=%#x, cap=%d}",
+				context, base[i].name, base[i].addr, base[i].cap, cur[i].addr, cur[i].cap)
 		}
 	}
 }
 
-func TestTilesParallelActiveWorkspaceBudget(t *testing.T) {
-	if runtime.GOOS == "js" {
-		t.Skip("parallel workers require non-wasm runtime")
+func assertPlanFieldsExact(t *testing.T, context string, sc *scratch, p rowsWorkspacePlan, isClip bool) {
+	t.Helper()
+	if got := scratchCapBytes(sc); got != p.bytes {
+		t.Fatalf("%s: scratchCapBytes=%d, want exact plan %d", context, got, p.bytes)
 	}
+	checkCap := func(name string, got, want int) {
+		if got != want {
+			t.Fatalf("%s: field %s cap=%d, want %d", context, name, got, want)
+		}
+	}
+	checkCap("mask.Pix", cap(sc.mask.Pix), p.maskCap)
+	checkCap("uRowDiff", cap(sc.uRowDiff), p.rowDiffCap)
+	if isClip {
+		checkCap("uLocalEdges", cap(sc.uLocalEdges), 0)
+		checkCap("uLocalNext", cap(sc.uLocalNext), 0)
+		checkCap("uLocalEvs", cap(sc.uLocalEvs), 0)
+		checkCap("uLocalEvNext", cap(sc.uLocalEvNext), 0)
+		checkCap("uBuckets", cap(sc.uBuckets), p.bucketCap)
+		checkCap("uLeftBuckets", cap(sc.uLeftBuckets), p.bucketCap)
+		checkCap("uEdges", cap(sc.uEdges), p.edgeCap)
+		checkCap("uNext", cap(sc.uNext), p.edgeCap)
+		checkCap("uLeftEvents", cap(sc.uLeftEvents), p.evCap)
+		checkCap("uLeftNext", cap(sc.uLeftNext), p.evCap)
+	} else {
+		checkCap("uBuckets", cap(sc.uBuckets), 0)
+		checkCap("uLeftBuckets", cap(sc.uLeftBuckets), 0)
+		checkCap("uEdges", cap(sc.uEdges), 0)
+		checkCap("uNext", cap(sc.uNext), 0)
+		checkCap("uLeftEvents", cap(sc.uLeftEvents), 0)
+		checkCap("uLeftNext", cap(sc.uLeftNext), 0)
+		checkCap("uLocalEdges", cap(sc.uLocalEdges), p.edgeCap)
+		checkCap("uLocalNext", cap(sc.uLocalNext), p.edgeCap)
+		checkCap("uLocalEvs", cap(sc.uLocalEvs), p.evCap)
+		checkCap("uLocalEvNext", cap(sc.uLocalEvNext), p.evCap)
+	}
+	checkCap("uActive", cap(sc.uActive), p.activeCap)
+	checkCap("uRowEvents", cap(sc.uRowEvents), p.evCap)
+	checkCap("uSlab", cap(sc.uSlab), p.activeCap)
+	checkCap("uMinBot", cap(sc.uMinBot), p.activeCap)
+	checkCap("uCrossings", cap(sc.uCrossings), p.crossingCap)
+	checkCap("uYs", cap(sc.uYs), p.ysCap)
+	checkCap("wSlabIn", cap(sc.wSlabIn), p.winSlabsCap)
+	checkCap("wLeftDelta", cap(sc.wLeftDelta), p.winDeltaCap)
+	checkCap("wEdgeDelta", cap(sc.wEdgeDelta), p.winDeltaCap)
+	checkCap("wWinHead", cap(sc.wWinHead), p.winHeadCap)
+	checkCap("wEdgeK0", cap(sc.wEdgeK0), p.winEdgeCap)
+	checkCap("wEdgeK1", cap(sc.wEdgeK1), p.winEdgeCap)
+	checkCap("wEdgeNext", cap(sc.wEdgeNext), p.winEdgeCap)
+	checkCap("wEdgeB0", cap(sc.wEdgeB0), p.winEdgeCap)
+	checkCap("wCompEdges", cap(sc.wCompEdges), p.winEdgeCap)
+	checkCap("wWinActive", cap(sc.wWinActive), p.winEdgeCap)
+	checkCap("wCandEdges", cap(sc.wCandEdges), p.winEdgeCap)
+	checkCap("wEdgeLo", cap(sc.wEdgeLo), p.winEdgeCap)
+	checkCap("wEdgeHi", cap(sc.wEdgeHi), p.winEdgeCap)
+	checkCap("wSnapDiff", cap(sc.wSnapDiff), p.winSnapDiffCap)
+	checkCap("wMaxRight", cap(sc.wMaxRight), p.winBucketCap)
+	checkCap("wBucketComp", cap(sc.wBucketComp), p.winBucketCap)
+	checkCap("wCompRemap", cap(sc.wCompRemap), p.winBucketCap)
+	checkCap("wComps", cap(sc.wComps), p.winBucketCap)
+}
 
-	// 1. Exhaustive runtime invariant check: Go make/append actual cap*sizeof never exceeds planSliceBudget.
-	testLengths := []int{0, 1, 2, 3, 4, 8, 16, 32, 64, 66, 128, 255, 256, 257, 258, 512, 1194, 2390, 6656, 14259, 21400}
-	checkSlicePlanBound[byte](t, 1, testLengths)
-	checkSlicePlanBound[int32](t, 4, testLengths)
-	checkSlicePlanBound[float64](t, 8, testLengths)
-	checkSlicePlanBound[unionLeftEvent](t, int(unsafe.Sizeof(unionLeftEvent{})), testLengths)
-	checkSlicePlanBound[unionSlabEdge](t, int(unsafe.Sizeof(unionSlabEdge{})), testLengths)
-	checkSlicePlanBound[unionActive](t, int(unsafe.Sizeof(unionActive{})), testLengths)
-	checkSlicePlanBound[unionHybridEdge](t, int(unsafe.Sizeof(unionHybridEdge{})), testLengths)
-	checkSlicePlanBound[winComp](t, int(unsafe.Sizeof(winComp{})), []int{0, 1, 16, 64, 258})
+func makeT1ShapeAndClip() (*Shape, [][]Pt, image.Rectangle, image.Rectangle) {
+	sh := &Shape{}
+	for range 11_670 {
+		sh.add(Pt{8, 8.5}, Pt{4216, 8.5}, Pt{4216, 64}, Pt{8, 64})
+	}
+	clips := [][]Pt{{{0, 8.25}, {4224, 8.25}, {4224, 64}, {0, 64}}}
+	region := image.Rect(0, 0, 4224, 64)
+	drawRect := image.Rect(64, 0, 4160, 64)
+	return sh, clips, region, drawRect
+}
 
-	// Overflow / negative plan guards must saturate cleanly without wrapping.
+func makeT2Shape() (*Shape, image.Rectangle, image.Rectangle) {
+	sh := &Shape{}
+	for range 14_336 {
+		sh.add(Pt{8, 8}, Pt{2168, 8}, Pt{2168, 72.5}, Pt{8, 72.5})
+	}
+	sh.add(Pt{8, 72.5}, Pt{2168, 72.5}, Pt{2168, 128}, Pt{8, 128})
+	region := image.Rect(0, 0, 2176, 128)
+	drawRect := image.Rect(64, 0, 2112, 128)
+	return sh, region, drawRect
+}
+
+func TestTilesParallelExactPreallocPlan(t *testing.T) {
+	// 1. Overflow, negative, empty/invalid clip guards.
 	if pNeg := planRowsWorkspace(-1, 0, false); pNeg.bytes <= maxParWorkspaceBytes {
 		t.Fatalf("negative maxEdges plan must saturate > 32 MiB, got %d", pNeg.bytes)
+	}
+	if pEvNeg := planRowsWorkspace(0, -1, false); pEvNeg.bytes <= maxParWorkspaceBytes {
+		t.Fatalf("negative maxEvs plan must saturate > 32 MiB, got %d", pEvNeg.bytes)
 	}
 	if pHuge := planRowsWorkspace(maxParWorkspaceBytes/8+1, 0, false); pHuge.bytes <= maxParWorkspaceBytes {
 		t.Fatalf("oversized maxEdges plan must saturate > 32 MiB, got %d", pHuge.bytes)
@@ -1250,242 +1427,1042 @@ func TestTilesParallelActiveWorkspaceBudget(t *testing.T) {
 	if pClipOverflow := planParallelWorkspace(1400, 0, 210_000); pClipOverflow.totalBytes() <= maxParWorkspaceBytes {
 		t.Fatalf("oversized clip plan must saturate > 32 MiB, got %d", pClipOverflow.totalBytes())
 	}
+	for _, invalidV := range []int{0, -1} {
+		if cp := planRowsWorkspace(invalidV, invalidV, true); cp != (rowsWorkspacePlan{}) {
+			t.Fatalf("invalid clip vertices %d must return zero plan, got %+v", invalidV, cp)
+		}
+	}
 
-	// 2. Deterministic pool-trimming & zero-stacking regression (64-way x 1,194 edges / 0 left events):
-	// First build a dirty scratch containing BOTH 6,656 pooled left-event buffers (~241 KiB) AND
-	// a 23k-rect Coverage uGrid (>= 7.36 MiB), then verify unified planning drops left-event slices
-	// to 0 when maxCellEvs == 0 so subsequent rasterization stays strictly within 32 MiB / 64 (524,288 B).
-	rEv := image.Rect(0, 0, 192, 128)
-	evShape := &Shape{}
-	for range 6_656 {
-		evShape.add(Pt{8, 8}, Pt{184, 8}, Pt{184, 128}, Pt{8, 128})
+	// 2. Exact field byte formula checks matching confirmed architecture equations.
+	pMainT1 := planRowsWorkspace(0, 11_670, false)
+	wantMainT1 := TileSize*TileSize + (TileSize+2)*8 +
+		11_670*(2*int(unsafe.Sizeof(unionLeftEvent{}))+4) + 11_672*8
+	if pMainT1.bytes != wantMainT1 || pMainT1.edgeCap != 0 || pMainT1.crossingCap != 0 || pMainT1.winSlabsCap != 0 {
+		t.Fatalf("T1 main plan mismatch: got=%+v wantBytes=%d", pMainT1, wantMainT1)
 	}
-	tlEv := NewTiles(evShape, rEv)
-	if tlEv.grid == nil || len(tlEv.grid.colEvs) < 6_656 {
-		t.Fatalf("expected >= 6,656 colEvs in 192x128 grid, got %d", len(tlEv.grid.colEvs))
+	pClipT1 := planRowsWorkspace(4, 4, true)
+	wantClipT1 := TileSize*TileSize + (TileSize+2)*8 + 2*TileSize*4 +
+		4*(int(unsafe.Sizeof(unionHybridEdge{}))+4+int(unsafe.Sizeof(unionLeftEvent{}))+4+
+			int(unsafe.Sizeof(unionActive{}))+int(unsafe.Sizeof(unionLeftEvent{}))+
+			int(unsafe.Sizeof(unionSlabEdge{}))+8) +
+		3*int(unsafe.Sizeof(unionCrossing{})) + 14*8
+	if pClipT1.bytes != wantClipT1 || pClipT1.crossingCap != 3 || pClipT1.ysCap != 14 {
+		t.Fatalf("T1 clip plan mismatch: got=%+v wantBytes=%d", pClipT1, wantClipT1)
 	}
-	dirtySC := &scratch{}
-	var evBuf [TileSize * TileSize]byte
-	dirtySC.rasterUnionGridCell(tlEv.grid, 1, 0, TileSize, TileSize, evBuf[:], TileSize)
-	tlEv.Discard()
-	evRetainedBytes := sliceCapBytes(dirtySC.uLocalEvs) + sliceCapBytes(dirtySC.uRowEvents) + sliceCapBytes(dirtySC.uLocalEvNext)
-	if evRetainedBytes < 240_000 {
-		t.Fatalf("expected >= 240,000 B retained left-event buffers, got %d", evRetainedBytes)
+	if 64*(pMainT1.bytes+pClipT1.bytes) > maxParWorkspaceBytes {
+		t.Fatalf("64-way T1 plan exceeded 32 MiB: %d", 64*(pMainT1.bytes+pClipT1.bytes))
 	}
+	pMainT2 := planRowsWorkspace(0, 14_337, false)
+	wantMainT2 := TileSize*TileSize + (TileSize+2)*8 +
+		14_337*(2*int(unsafe.Sizeof(unionLeftEvent{}))+4) + 14_339*8
+	if pMainT2.bytes != wantMainT2 || 32*pMainT2.bytes > maxParWorkspaceBytes {
+		t.Fatalf("T2 plan mismatch: got=%d want=%d, 32x=%d", pMainT2.bytes, wantMainT2, 32*pMainT2.bytes)
+	}
+
+	// 3. E > maxWinEdges must still reserve window buffers up to maxWinEdges so sub-bands can enter winAdmit safely.
+	pBigE := planRowsWorkspace(40_000, 10, false)
+	if pBigE.bytes > maxParWorkspaceBytes {
+		t.Fatalf("40k edges should fit single worker budget, got %d", pBigE.bytes)
+	}
+	if pBigE.winEdgeCap != maxWinEdges || pBigE.winSlabsCap != maxWinSlabs {
+		t.Fatalf("E=40000 dropped window buffers: winEdgeCap=%d winSlabsCap=%d", pBigE.winEdgeCap, pBigE.winSlabsCap)
+	}
+
+	// 4. prepareParScratch clears mismatched caps first and hits exact field caps for both roles.
+	for _, tc := range []struct {
+		name   string
+		edges  int
+		evs    int
+		isClip bool
+	}{
+		{"main_zero", 0, 0, false},
+		{"main_events_only", 0, 11_670, false},
+		{"main_windowed", 1400, 12, false},
+		{"clip_quad", 4, 4, true},
+		{"clip_windowed", 240, 240, true},
+	} {
+		p := planRowsWorkspace(tc.edges, tc.evs, tc.isClip)
+		dirty := &scratch{
+			buf:         make([]Pt, 0, 123),
+			uGrid:       unionGrid{edges: make([]unionHybridEdge, 0, 500)},
+			eoEdges:     make([]eoEdge, 0, 300),
+			uLocalEdges: make([]unionHybridEdge, 0, max(1, tc.edges+7)),
+			uLocalEvs:   make([]unionLeftEvent, 0, max(1, tc.evs+11)),
+			uEdges:      make([]unionHybridEdge, 0, 777),
+			uYs:         make([]float64, 0, 9999),
+			wSlabIn:     make([]int, 0, 5000),
+			mask:        image.Alpha{Pix: make([]byte, TileSize*TileSize+1)},
+			uRowDiff:    make([]int64, 0, TileSize+3),
+		}
+		prepareParScratch(dirty, p, tc.isClip)
+		assertPlanFieldsExact(t, tc.name+"/dirty", dirty, p, tc.isClip)
+
+		// Repeating prepareParScratch with the same plan must keep all slice base pointers intact (0 allocs).
+		before := snapshotScratchFields(dirty)
+		prepareParScratch(dirty, p, tc.isClip)
+		after := snapshotScratchFields(dirty)
+		assertExactScratchFieldsMatch(t, tc.name+"/repeat", before, after)
+
+		// Zero or over-budget plan clears all fields cleanly.
+		prepareParScratch(dirty, rowsWorkspacePlan{}, tc.isClip)
+		if scratchCapBytes(dirty) != 0 {
+			t.Fatalf("%s: empty plan left %d B", tc.name, scratchCapBytes(dirty))
+		}
+	}
+	prepareParScratch(nil, pMainT1, false)
+}
+
+func TestTilesParallelT1Clipped64Way(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("parallel workers require non-wasm runtime")
+	}
+	prev := runtime.GOMAXPROCS(64)
+	defer runtime.GOMAXPROCS(prev)
+
+	sh, clips, region, drawRect := makeT1ShapeAndClip()
+	tl := NewTilesClipped(sh, region, clips)
+	defer tl.Discard()
+
+	jobs := make([]tileJob, 64)
+	for c := range 64 {
+		jobs[c] = tileJob{i: int32(c + 1), k: 0, c: int32(c + 1)}
+	}
+	workers, plan := tl.batchWorkerLimit(jobs)
+	if workers != 64 || 64*plan.totalBytes() > maxParWorkspaceBytes {
+		t.Fatalf("T1 admission failed: workers=%d, 64*plan=%d (> %d)",
+			workers, 64*plan.totalBytes(), maxParWorkspaceBytes)
+	}
+
+	type trackedWS struct {
+		isClip bool
+		base   []parFieldRecord
+	}
+	var mu sync.Mutex
+	active := make(map[*scratch]trackedWS, 128)
+	var getMain, getClip, putMain, putClip, beforeClipTile int
+	var maxObservedLive, maxDistinctAtBarrier int
+	var errList []string
+	recordErr := func(msg string) {
+		mu.Lock()
+		errList = append(errList, msg)
+		mu.Unlock()
+	}
+
+	var clipBarrierCount atomic.Int32
+	clipBarrierReady := make(chan struct{})
+
+	defer func() { testParScratchHook = nil }()
+	testParScratchHook = func(stage parScratchStage, sc *scratch, isClip bool, tileIdx int32) {
+		switch stage {
+		case parStageAfterGet:
+			if b := scratchCapBytes(sc); b > TileSize*TileSize+(TileSize+2)*8 {
+				recordErr("pooled parScratch exceeded 4,624 B upon Get()")
+			}
+			mu.Lock()
+			if isClip {
+				getClip++
+			} else {
+				getMain++
+			}
+			mu.Unlock()
+		case parStageAfterPrepare:
+			wantPlan := plan.main
+			if isClip {
+				wantPlan = plan.clip
+			}
+			if scratchCapBytes(sc) != wantPlan.bytes {
+				recordErr("afterPrepare scratchCapBytes mismatch")
+			}
+			mu.Lock()
+			active[sc] = trackedWS{isClip: isClip, base: snapshotScratchFields(sc)}
+			mu.Unlock()
+		case parStageBeforeTile:
+			if !isClip {
+				return
+			}
+			// Hold all 64 workers simultaneously right before clip rasterization while every
+			// worker still owns both its main and clip scratch (128 distinct live workspaces).
+			if n := clipBarrierCount.Add(1); n == 64 {
+				mu.Lock()
+				sum := 0
+				for s := range active {
+					sum += scratchCapBytes(s)
+				}
+				if sum > maxObservedLive {
+					maxObservedLive = sum
+				}
+				if len(active) > maxDistinctAtBarrier {
+					maxDistinctAtBarrier = len(active)
+				}
+				mu.Unlock()
+				close(clipBarrierReady)
+			} else {
+				select {
+				case <-clipBarrierReady:
+				case <-time.After(15 * time.Second):
+					recordErr("T1 clip barrier timed out")
+					return
+				}
+			}
+			mu.Lock()
+			beforeClipTile++
+			mu.Unlock()
+		case parStageAfterTile:
+			mu.Lock()
+			tw := active[sc]
+			cur := snapshotScratchFields(sc)
+			for i := range tw.base {
+				if tw.base[i] != cur[i] {
+					errList = append(errList, "T1 field reallocated during tile: "+tw.base[i].name)
+					break
+				}
+			}
+			mu.Unlock()
+		case parStageBeforePut:
+			mu.Lock()
+			if tw, ok := active[sc]; ok {
+				cur := snapshotScratchFields(sc)
+				for i := range tw.base {
+					if tw.base[i] != cur[i] {
+						errList = append(errList, "T1 field mutated before Put: "+tw.base[i].name)
+						break
+					}
+				}
+			}
+			mu.Unlock()
+		case parStageAfterTrim:
+			if b := scratchCapBytes(sc); b > TileSize*TileSize+(TileSize+2)*8 {
+				recordErr("afterTrim exceeded 4,624 B")
+			}
+			mu.Lock()
+			if tw, ok := active[sc]; ok {
+				if tw.isClip {
+					putClip++
+				} else {
+					putMain++
+				}
+				delete(active, sc)
+			}
+			mu.Unlock()
+		}
+	}
+
+	parPix := make(map[image.Point][]byte, 64)
+	nPar := tl.Draw(drawRect, func(_ int, at image.Point, m *image.Alpha) {
+		parPix[at] = slices.Clone(m.Pix)
+	})
+	testParScratchHook = nil
+
+	if len(errList) > 0 {
+		t.Fatalf("T1 hook errors: %v", errList)
+	}
+	if nPar != 64 || getMain != 64 || getClip != 64 || putMain != 64 || putClip != 64 || beforeClipTile != 64 {
+		t.Fatalf("T1 balanced hook count mismatch: n=%d get=(%d,%d) put=(%d,%d) clipTile=%d",
+			nPar, getMain, getClip, putMain, putClip, beforeClipTile)
+	}
+	if maxDistinctAtBarrier != 128 || maxObservedLive != 64*plan.totalBytes() || maxObservedLive > maxParWorkspaceBytes {
+		t.Fatalf("T1 live barrier check failed: distinct=%d observed=%d want=%d (<= %d)",
+			maxDistinctAtBarrier, maxObservedLive, 64*plan.totalBytes(), maxParWorkspaceBytes)
+	}
+
+	// Verify pixel equivalence vs serial execution.
+	runtime.GOMAXPROCS(1)
+	tlSer := NewTilesClipped(sh, region, clips)
+	defer tlSer.Discard()
+	nSer := tlSer.Draw(drawRect, func(_ int, at image.Point, m *image.Alpha) {
+		got, ok := parPix[at]
+		if !ok || !bytes.Equal(got, m.Pix) {
+			t.Fatalf("T1 output mismatch at %v (ok=%v)", at, ok)
+		}
+	})
+	if nSer != 64 {
+		t.Fatalf("T1 serial expected 64 tiles, got %d", nSer)
+	}
+	t.Logf("T1 64-way clipped barrier: distinct=%d liveTotal=%d (<= %d)",
+		maxDistinctAtBarrier, maxObservedLive, maxParWorkspaceBytes)
+}
+
+func TestTilesParallelT2DualRoundDelayedWriteback(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("parallel workers require non-wasm runtime")
+	}
+	prev := runtime.GOMAXPROCS(32)
+	defer runtime.GOMAXPROCS(prev)
+
+	sh, region, drawRect := makeT2Shape()
+	tl := NewTiles(sh, region)
+	defer tl.Discard()
+
+	jobs := make([]tileJob, 0, 64)
+	for k := range 2 {
+		for _, sp := range tl.spans[tl.rows[k]:tl.rows[k+1]] {
+			for c := max(sp.c0, 1); c <= min(sp.c1, 32); c++ {
+				jobs = append(jobs, tileJob{i: sp.first + c - sp.c0, k: k, c: c})
+			}
+		}
+	}
+	workers, plan := tl.batchWorkerLimit(jobs)
+	if len(jobs) != 64 || workers != 32 || 32*plan.totalBytes() > maxParWorkspaceBytes {
+		t.Fatalf("T2 admission mismatch: jobs=%d workers=%d 32*plan=%d",
+			len(jobs), workers, 32*plan.totalBytes())
+	}
+
+	type workerTrack struct {
+		claims int
+		base   []parFieldRecord
+	}
+	var mu sync.Mutex
+	tracked := make(map[*scratch]*workerTrack, 32)
+	var errList []string
+	recordErr := func(msg string) {
+		mu.Lock()
+		errList = append(errList, msg)
+		mu.Unlock()
+	}
+
+	var r1Count, r2Count atomic.Int32
+	r1Ready := make(chan struct{})
+	r2Ready := make(chan struct{})
+	var r2ObservedBytes, r2Distinct int
+
+	defer func() { testParScratchHook = nil }()
+	testParScratchHook = func(stage parScratchStage, sc *scratch, isClip bool, tileIdx int32) {
+		switch stage {
+		case parStageAfterPrepare:
+			mu.Lock()
+			tracked[sc] = &workerTrack{base: snapshotScratchFields(sc)}
+			mu.Unlock()
+		case parStageBeforeTile:
+			mu.Lock()
+			wt := tracked[sc]
+			wt.claims++
+			claimNo := wt.claims
+			mu.Unlock()
+			switch claimNo {
+			case 1:
+				if r1Count.Add(1) == 32 {
+					close(r1Ready)
+				} else {
+					select {
+					case <-r1Ready:
+					case <-time.After(15 * time.Second):
+						recordErr("T2 round-1 barrier timed out")
+					}
+				}
+			case 2:
+				if r2Count.Add(1) == 32 {
+					mu.Lock()
+					sum := 0
+					for s, w := range tracked {
+						if w.claims != 2 {
+							errList = append(errList, "T2 round-2 unexpected claim count")
+						}
+						assertCur := snapshotScratchFields(s)
+						for k := range w.base {
+							if w.base[k] != assertCur[k] {
+								errList = append(errList, "T2 round-2 pre-reallocation: "+w.base[k].name)
+								break
+							}
+						}
+						sum += scratchCapBytes(s)
+					}
+					r2ObservedBytes = sum
+					r2Distinct = len(tracked)
+					mu.Unlock()
+					close(r2Ready)
+				} else {
+					select {
+					case <-r2Ready:
+					case <-time.After(15 * time.Second):
+						recordErr("T2 round-2 barrier timed out")
+					}
+				}
+			default:
+				recordErr("T2 worker processed more than 2 tiles")
+			}
+		case parStageAfterTile:
+			mu.Lock()
+			wt := tracked[sc]
+			cur := snapshotScratchFields(sc)
+			for i := range wt.base {
+				if wt.base[i] != cur[i] {
+					errList = append(errList, "T2 backing array moved during tile: "+wt.base[i].name)
+					break
+				}
+			}
+			mu.Unlock()
+		}
+	}
+
+	parPix := make(map[image.Point][]byte, 64)
+	nPar := tl.Draw(drawRect, func(_ int, at image.Point, m *image.Alpha) {
+		parPix[at] = slices.Clone(m.Pix)
+	})
+	testParScratchHook = nil
+
+	if len(errList) > 0 {
+		t.Fatalf("T2 hook errors: %v", errList)
+	}
+	if nPar != 64 || r2Distinct != 32 || r2ObservedBytes != 32*plan.main.bytes || r2ObservedBytes > maxParWorkspaceBytes {
+		t.Fatalf("T2 check failed: n=%d distinct=%d observed=%d want=%d (<= %d)",
+			nPar, r2Distinct, r2ObservedBytes, 32*plan.main.bytes, maxParWorkspaceBytes)
+	}
+	for s, wt := range tracked {
+		if wt.claims != 2 {
+			t.Fatalf("T2 worker handled %d tiles, want 2", wt.claims)
+		}
+		if cap(s.uLocalEvs) != 0 || cap(s.uLocalEvNext) != 0 || cap(s.uRowEvents) != 0 || cap(s.uYs) != 0 {
+			t.Fatalf("T2 pooled scratch did not clear event/ys buffers after trim")
+		}
+	}
+
+	runtime.GOMAXPROCS(1)
+	tlSer := NewTiles(sh, region)
+	defer tlSer.Discard()
+	nSer := tlSer.Draw(drawRect, func(_ int, at image.Point, m *image.Alpha) {
+		if !bytes.Equal(parPix[at], m.Pix) {
+			t.Fatalf("T2 pixel mismatch vs serial at %v", at)
+		}
+	})
+	if nSer != 64 {
+		t.Fatalf("T2 serial expected 64 tiles, got %d", nSer)
+	}
+	t.Logf("T2 32-way x 64-tile dual-round: distinct=%d liveTotal=%d (<= %d)",
+		r2Distinct, r2ObservedBytes, maxParWorkspaceBytes)
+}
+
+func makePolyClip(cx, cy, rx, ry float64, n int) []Pt {
+	pts := make([]Pt, n)
+	for i := range n {
+		ang := 2 * math.Pi * float64(i) / float64(n)
+		pts[i] = Pt{cx + rx*math.Cos(ang), cy + ry*math.Sin(ang)}
+	}
+	return pts
+}
+
+func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("parallel workers require non-wasm runtime")
+	}
+	prev := runtime.GOMAXPROCS(32)
+	defer runtime.GOMAXPROCS(prev)
+
+	sh := &Shape{}
+	for range 1200 {
+		sh.add(Pt{8, 8}, Pt{2168, 8}, Pt{2168, 128}, Pt{8, 128})
+	}
+	region := image.Rect(0, 0, 2176, 128)
+	drawRect := image.Rect(64, 0, 2112, 128)
+	clips := [][]Pt{
+		{{32, 4}, {2144, 4}, {2144, 124}, {32, 124}},
+		makePolyClip(1088, 64, 1080, 62, 240),
+		{{48, 8}, {2128, 8}, {2128, 120}, {48, 120}},
+		makePolyClip(1088, 64, 1070, 58, 240),
+	}
+	tl := NewTilesClipped(sh, region, clips)
+	defer tl.Discard()
+	if gotV := tl.clipVerts(); gotV != 240 {
+		t.Fatalf("clipVerts = %d, want max individual polygon vertex count 240 (not sum)", gotV)
+	}
+
+	type trackedT3 struct {
+		bytes int
+		base  []parFieldRecord
+	}
+	var mu sync.Mutex
+	active := make(map[*scratch]trackedT3, 64)
+	var prepMain, prepClip, putTotal, maxLive int
+	var errList []string
+
+	defer func() { testParScratchHook = nil }()
+	testParScratchHook = func(stage parScratchStage, sc *scratch, isClip bool, _ int32) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch stage {
+		case parStageAfterPrepare:
+			if isClip {
+				prepClip++
+			} else {
+				prepMain++
+			}
+			active[sc] = trackedT3{
+				bytes: scratchCapBytes(sc),
+				base:  snapshotScratchFields(sc),
+			}
+			sum := 0
+			for _, v := range active {
+				sum += v.bytes
+			}
+			if sum > maxLive {
+				maxLive = sum
+			}
+		case parStageAfterTile:
+			cur := snapshotScratchFields(sc)
+			base := active[sc].base
+			for i := range base {
+				if base[i] != cur[i] {
+					errList = append(errList, "T3 field reallocated across multi-poly tiles: "+base[i].name)
+					break
+				}
+			}
+		case parStageAfterTrim:
+			if scratchCapBytes(sc) > TileSize*TileSize+(TileSize+2)*8 {
+				errList = append(errList, "T3 afterTrim exceeded 4,624 B")
+			}
+			delete(active, sc)
+			putTotal++
+		}
+	}
+
+	parPix := make(map[image.Point][]byte, 64)
+	nPar := tl.Draw(drawRect, func(_ int, at image.Point, m *image.Alpha) {
+		parPix[at] = slices.Clone(m.Pix)
+	})
+	testParScratchHook = nil
+
+	if len(errList) > 0 {
+		t.Fatalf("T3 hook errors: %v", errList)
+	}
+	if nPar != 64 || prepMain != prepClip || putTotal != prepMain+prepClip || maxLive > maxParWorkspaceBytes {
+		t.Fatalf("T3 failed: n=%d prep=(%d,%d) put=%d maxLive=%d",
+			nPar, prepMain, prepClip, putTotal, maxLive)
+	}
+
+	runtime.GOMAXPROCS(1)
+	tlSer := NewTilesClipped(sh, region, clips)
+	defer tlSer.Discard()
+	nSer := tlSer.Draw(drawRect, func(_ int, at image.Point, m *image.Alpha) {
+		if !bytes.Equal(parPix[at], m.Pix) {
+			t.Fatalf("T3 pixel mismatch vs serial at %v", at)
+		}
+	})
+	if nSer != 64 {
+		t.Fatalf("T3 serial expected 64 tiles, got %d", nSer)
+	}
+}
+
+func TestTilesParallelT4HistoryPoolIsolation(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("parallel workers require non-wasm runtime")
+	}
+
+	// 1. Deterministic trimParScratchForPool contract tests (not subject to sync.Pool eviction luck).
+	trimParScratchForPool(nil)
+	putParScratch(nil)
+
+	// Valid base fields (exact 4096 mask.Pix + exact 66 uRowDiff) with large historical uGrid/uLocal*/w* must trim to 4,624 B.
+	dirtyBaseOK := &scratch{
+		mask:         image.Alpha{Pix: make([]byte, 0, TileSize*TileSize), Stride: 64, Rect: image.Rect(0, 0, 64, 64)},
+		uRowDiff:     make([]int64, 0, TileSize+2),
+		buf:          make([]Pt, 0, 256),
+		tmp:          make([]Pt, 0, 256),
+		rowDiff:      make([]float64, 0, 128),
+		eoEdges:      make([]eoEdge, 0, 256),
+		uGrid:        unionGrid{edges: make([]unionHybridEdge, 0, 46_000), colEvs: make([]unionLeftEvent, 0, 184_000)},
+		uLocalEdges:  make([]unionHybridEdge, 0, 1024),
+		uLocalEvs:    make([]unionLeftEvent, 0, 6656),
+		uEdges:       make([]unionHybridEdge, 0, 1024),
+		uLeftEvents:  make([]unionLeftEvent, 0, 1024),
+		uActive:      make([]unionActive, 0, 1024),
+		uRowEvents:   make([]unionLeftEvent, 0, 1024),
+		uYs:          make([]float64, 0, 2048),
+		uSlab:        make([]unionSlabEdge, 0, 1024),
+		uMinBot:      make([]float64, 0, 1024),
+		uCrossings:   make([]unionCrossing, 0, 1024),
+		wSlabIn:      make([]int, 0, 1024),
+		wLeftDelta:   make([]int, 0, 1024),
+		wEdgeDelta:   make([]int, 0, 1024),
+		wSnapDiff:    make([]int64, 0, 66),
+		wEdgeK0:      make([]int32, 0, 1024),
+		wWinHead:     make([]int32, 0, 128),
+		wMaxRight:    make([]int32, 0, 258),
+		wComps:       make([]winComp, 0, 258),
+		uBuckets:     make([]int32, 0, 64),
+		uLeftBuckets: make([]int32, 0, 64),
+	}
+	origMaskAddr := sliceBaseAddr(dirtyBaseOK.mask.Pix)
+	origRowDiffAddr := sliceBaseAddr(dirtyBaseOK.uRowDiff)
+	trimParScratchForPool(dirtyBaseOK)
+	wantKeepBytes := TileSize*TileSize + (TileSize+2)*int(unsafe.Sizeof(int64(0)))
+	if got := scratchCapBytes(dirtyBaseOK); got != wantKeepBytes {
+		t.Fatalf("trimParScratchForPool kept %d B, want %d B", got, wantKeepBytes)
+	}
+	if sliceBaseAddr(dirtyBaseOK.mask.Pix) != origMaskAddr || sliceBaseAddr(dirtyBaseOK.uRowDiff) != origRowDiffAddr {
+		t.Fatal("trimParScratchForPool failed to reuse exact fixed mask.Pix / uRowDiff backing arrays")
+	}
+	if dirtyBaseOK.uGrid.edges != nil || dirtyBaseOK.uLocalEvs != nil || dirtyBaseOK.wSlabIn != nil {
+		t.Fatal("trimParScratchForPool left non-nil oversized slices")
+	}
+
+	// Non-exact base capacities (4096+1 or 66+1) must be discarded cleanly (0 B).
+	dirtyOdd := &scratch{
+		mask:     image.Alpha{Pix: make([]byte, 0, TileSize*TileSize+1)},
+		uRowDiff: make([]int64, 0, TileSize+3),
+		wComps:   make([]winComp, 0, 258),
+	}
+	trimParScratchForPool(dirtyOdd)
+	if scratchCapBytes(dirtyOdd) != 0 {
+		t.Fatalf("non-exact base fields were not released: %d B", scratchCapBytes(dirtyOdd))
+	}
+
+	// 2. Warm single-thread scratches pool heavily (23k rects) and ensure 64-way parScratches.Get()
+	// stays strictly bounded from the very first nanosecond after Get().
 	r23k := image.Rect(0, 0, 320, 256)
 	rect23k := &Shape{}
 	for range 23_000 {
 		rect23k.add(Pt{8, 8}, Pt{312, 8}, Pt{312, 248}, Pt{8, 248})
 	}
-	dirtySC.coverage(rect23k, nil, 0, 0, r23k.Dx(), r23k.Dy())
-	trimScratchForPool(dirtySC)
-	if preWarmBytes := scratchCapBytes(dirtySC); preWarmBytes < 7_360_000 {
-		t.Fatalf("expected combined dirty scratch >= 7,360,000 B after pool trim, got %d", preWarmBytes)
+	var poolWG sync.WaitGroup
+	poolWG.Add(8)
+	for range 8 {
+		go func() {
+			defer poolWG.Done()
+			if m := Coverage(rect23k, r23k); m == nil || m.AlphaAt(160, 128).A != 255 {
+				t.Error("23k warm Coverage failed")
+			}
+		}()
 	}
+	poolWG.Wait()
 
-	sh64 := &Shape{}
-	for i := range 596 {
-		x0 := 24.1 + 0.15*float64(i)/596.0
-		y0 := 0.01 + 0.01*float64(i)/596.0
-		y1 := 0.97 + 0.01*float64(i)/596.0
-		sh64.add(Pt{x0, y0}, Pt{x0 + 0.0001, y0}, Pt{x0 + 0.0001, y1}, Pt{x0, y1})
-	}
-	sh64.add(Pt{23, 0}, Pt{25, 1}, Pt{23, 1})
-	tl64 := NewTiles(sh64, image.Rect(0, 0, 128, 64))
-	if tl64.grid == nil || len(tl64.grid.edges) != 1194 || len(tl64.grid.colEvs) != 0 {
-		t.Fatalf("expected 1194 edges and 0 colEvs, got edges=%d colEvs=%d", len(tl64.grid.edges), len(tl64.grid.colEvs))
-	}
-	plan64 := planParallelWorkspace(1194, 0, 0)
-	if w64 := allowedParallelWorkers(64, plan64); w64 != 64 {
-		t.Fatalf("expected 64-way admission for (1194, 0, 0), got %d (workerBytes=%d)", w64, plan64.totalBytes())
-	}
-	if 64*plan64.totalBytes() > maxParWorkspaceBytes {
-		t.Fatalf("64-way plan exceeded 32 MiB: 64 * %d = %d > %d",
-			plan64.totalBytes(), 64*plan64.totalBytes(), maxParWorkspaceBytes)
-	}
-
-	trimScratchForParallel(dirtySC, plan64.main, false)
-	if dirtySC.uGrid.edges != nil || dirtySC.uLocalEvs != nil || dirtySC.uRowEvents != nil || dirtySC.uLocalEvNext != nil {
-		t.Fatal("trimScratchForParallel failed to drop unused uGrid and zero-event buffers")
-	}
-	var out64 [TileSize * TileSize]byte
-	dirtySC.rasterUnionGridCell(tl64.grid, 0, 0, TileSize, TileSize, out64[:], TileSize)
-	if cap(dirtySC.wSlabIn) < minWinSlabs || cap(dirtySC.uCrossings) == 0 {
-		t.Fatalf("expected 1,194-edge tile to exercise winBand + uCrossings, got wSlabIn=%d uCrossings=%d",
-			cap(dirtySC.wSlabIn), cap(dirtySC.uCrossings))
-	}
-	if got64 := scratchCapBytes(dirtySC); got64 > plan64.main.bytes || 64*got64 > maxParWorkspaceBytes {
-		t.Fatalf("64-way single scratch exceeded budget: got=%d, plan=%d, 64x=%d (> %d)",
-			got64, plan64.main.bytes, 64*got64, maxParWorkspaceBytes)
-	}
-
-	// Verify zero orthogonal stacking even when every buffer allowed by plan64.main starts pre-filled at its exact maxCap.
-	maxedSC := &scratch{
-		mask:        image.Alpha{Pix: make([]byte, plan64.main.maskCap)},
-		uRowDiff:    make([]int64, 0, plan64.main.rowDiffCap),
-		uLocalEdges: make([]unionHybridEdge, 0, plan64.main.edgeAppCap),
-		uLocalNext:  make([]int32, 0, plan64.main.edgeNextCap),
-		uActive:     make([]unionActive, 0, plan64.main.activeCap),
-		uSlab:       make([]unionSlabEdge, 0, plan64.main.slabCap),
-		uCrossings:  make([]unionCrossing, 0, plan64.main.crossingCap),
-		uMinBot:     make([]float64, 0, plan64.main.minBotCap),
-		uYs:         make([]float64, 0, plan64.main.ysCap),
-		wSlabIn:     make([]int, 0, plan64.main.winSlabsCap),
-		wLeftDelta:  make([]int, 0, plan64.main.winDeltaCap),
-		wEdgeDelta:  make([]int, 0, plan64.main.winDeltaCap),
-		wWinHead:    make([]int32, 0, plan64.main.winHeadCap),
-		wEdgeK0:     make([]int32, 0, plan64.main.winEdgeMakeCap),
-		wEdgeK1:     make([]int32, 0, plan64.main.winEdgeMakeCap),
-		wEdgeNext:   make([]int32, 0, plan64.main.winEdgeMakeCap),
-		wEdgeB0:     make([]int32, 0, plan64.main.winEdgeMakeCap),
-		wCompEdges:  make([]int32, 0, plan64.main.winEdgeMakeCap),
-		wEdgeLo:     make([]float64, 0, plan64.main.winEdgeLoHiCap),
-		wEdgeHi:     make([]float64, 0, plan64.main.winEdgeLoHiCap),
-		wWinActive:  make([]int32, 0, plan64.main.winEdgeAppCap),
-		wCandEdges:  make([]int32, 0, plan64.main.winEdgeAppCap),
-		wSnapDiff:   make([]int64, 0, plan64.main.winSnapDiffCap),
-		wMaxRight:   make([]int32, 0, plan64.main.winBucket4Cap),
-		wBucketComp: make([]int32, 0, plan64.main.winBucket4Cap),
-		wCompRemap:  make([]int32, 0, plan64.main.winBucket4Cap),
-		wComps:      make([]winComp, 0, plan64.main.winCompsCap),
-	}
-	trimScratchForParallel(maxedSC, plan64.main, false)
-	maxedSC.rasterUnionGridCell(tl64.grid, 0, 0, TileSize, TileSize, out64[:], TileSize)
-	if gotMaxed := scratchCapBytes(maxedSC); gotMaxed > plan64.main.bytes || 64*gotMaxed > maxParWorkspaceBytes {
-		t.Fatalf("pre-maxed scratch stacked beyond plan: got=%d, plan=%d, 64x=%d",
-			gotMaxed, plan64.main.bytes, 64*gotMaxed)
-	}
-	tl64.Discard()
-
-	// 3. Concurrent live-worker peak verification (4-way x 21,400 edges) with explicit hit assertions.
-	prev := runtime.GOMAXPROCS(4)
+	prev := runtime.GOMAXPROCS(64)
 	defer runtime.GOMAXPROCS(prev)
 
-	rect8Tiles := image.Rect(0, 0, TileSize, 8*TileSize)
-	parShape := &Shape{}
-	for k := range 10_700 {
-		xL := 8.2 + float64(k%64)*0.001
-		xR := 56.2 - float64(k%64)*0.001
-		parShape.add(Pt{xL, 8.2}, Pt{xR, 8.2}, Pt{xR, 504.2}, Pt{xL, 504.2})
-	}
-	tl := NewTiles(parShape, rect8Tiles)
-	if tl.grid == nil || len(tl.grid.edges) != 21_400 {
-		t.Fatalf("expected 21,400 edges, got %d", len(tl.grid.edges))
-	}
-
-	var claimCount atomic.Int32
-	claimReady := make(chan struct{})
-	var exitCount atomic.Int32
-	exitReady := make(chan struct{})
-	var mu sync.Mutex
-	var maxObservedSingle int
-	var liveTotal int
-	var liveWorkers int
-	var mainHits int
-
-	defer func() {
-		testTilesWorkerHook = nil
-		testTilesScratchHook = nil
-	}()
-	testTilesWorkerHook = func(int32) {
-		if n := claimCount.Add(1); n <= 4 {
-			if n == 4 {
-				close(claimReady)
-			} else {
-				<-claimReady
-			}
+	sh64 := &Shape{}
+	for k := range 64 {
+		baseX := float64(k*TileSize) + 24.1
+		for i := range 9 {
+			x0 := baseX + 0.01*float64(i)
+			y0 := 0.01 + 0.01*float64(i)
+			sh64.add(Pt{x0, y0}, Pt{x0 + 0.0001, y0}, Pt{x0 + 0.0001, 0.97 + 0.01*float64(i)}, Pt{x0, 0.97 + 0.01*float64(i)})
 		}
 	}
-	testTilesScratchHook = func(tileIdx int32, sc *scratch, isClip bool) {
+	r64 := image.Rect(0, 0, 64*TileSize, TileSize)
+
+	sh1, clips1, reg1, draw1 := makeT1ShapeAndClip()
+	plan1 := planParallelWorkspace(0, 11_670, 4)
+
+	var mu sync.Mutex
+	var maxGetMain, maxGetClip int
+	var getErr atomic.Bool
+	defer func() { testParScratchHook = nil }()
+	testParScratchHook = func(stage parScratchStage, sc *scratch, isClip bool, _ int32) {
+		if stage != parStageAfterGet {
+			return
+		}
 		b := scratchCapBytes(sc)
+		if b > wantKeepBytes {
+			getErr.Store(true)
+		}
 		mu.Lock()
-		if !isClip {
-			mainHits++
-			if b > maxObservedSingle {
-				maxObservedSingle = b
+		if isClip {
+			if b > plan1.clip.bytes {
+				getErr.Store(true)
 			}
-			if tileIdx == -2 {
-				liveTotal += b
-				liveWorkers++
+			if b > maxGetClip {
+				maxGetClip = b
 			}
+		} else if b > maxGetMain {
+			maxGetMain = b
 		}
 		mu.Unlock()
-		if !isClip && tileIdx == -2 {
-			if n := exitCount.Add(1); n == 4 {
-				close(exitReady)
-			} else if n < 4 {
-				<-exitReady
+	}
+	for range 2 {
+		tl1 := NewTilesClipped(sh1, reg1, clips1)
+		n := tl1.Draw(draw1, func(int, image.Point, *image.Alpha) {})
+		tl1.Discard()
+		if n != 64 {
+			t.Fatalf("T4 pass drew %d tiles, want 64", n)
+		}
+		tl64 := NewTiles(sh64, r64)
+		n64 := tl64.Draw(r64, func(int, image.Point, *image.Alpha) {})
+		tl64.Discard()
+		if n64 != 64 {
+			t.Fatalf("T4 zero-event pass drew %d tiles, want 64", n64)
+		}
+	}
+	testParScratchHook = nil
+	if getErr.Load() {
+		t.Fatal("parScratches.Get() returned oversized scratch violating <= 4,624 B / plan invariant")
+	}
+	t.Logf("T4 pool isolation: maxGetMain=%d maxGetClip=%d (<= %d)", maxGetMain, maxGetClip, wantKeepBytes)
+}
+
+func TestTilesParallelT5InvalidClipZeroBorrow(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("parallel workers require non-wasm runtime")
+	}
+
+	// Direct applyClipPolys contract checks (empty preserves mask, invalid zeroes mask).
+	for _, tc := range []struct {
+		name      string
+		clips     [][]Pt
+		wantClear bool
+	}{
+		{"nil_clips", nil, false},
+		{"empty_clips", [][]Pt{}, false},
+		{"nil_poly", [][]Pt{nil}, true},
+		{"deg_2pts", [][]Pt{{{0, 0}, {10, 10}}}, true},
+		{"mixed_valid_invalid", [][]Pt{{{0, 0}, {64, 0}, {64, 64}, {0, 64}}, {{1, 1}, {2, 2}}}, true},
+	} {
+		mask := &image.Alpha{Pix: make([]byte, 64*64), Stride: 64, Rect: image.Rect(0, 0, 64, 64)}
+		for i := range mask.Pix {
+			mask.Pix[i] = 200
+		}
+		applyClipPolys(mask, tc.clips, 0, 0, 64, 64)
+		for i, v := range mask.Pix {
+			want := uint8(200)
+			if tc.wantClear {
+				want = 0
+			}
+			if v != want {
+				t.Fatalf("applyClipPolys(%s) pixel %d = %d, want %d", tc.name, i, v, want)
 			}
 		}
 	}
 
-	n := tl.Draw(rect8Tiles, func(int, image.Point, *image.Alpha) {})
-	tl.Discard()
-	testTilesWorkerHook = nil
-	testTilesScratchHook = nil
-	if n != 8 || mainHits == 0 || liveWorkers != 4 {
-		t.Fatalf("unexpected concurrent execution state: n=%d mainHits=%d liveWorkers=%d", n, mainHits, liveWorkers)
-	}
-	if liveTotal > maxParWorkspaceBytes {
-		t.Fatalf("4 active worker scratches exceeded 32 MiB budget: %d > %d", liveTotal, maxParWorkspaceBytes)
-	}
-	t.Logf("concurrent 4x21.4k: liveWorkers=%d, maxSingle=%d, liveTotal=%d (<= %d)",
-		liveWorkers, maxObservedSingle, liveTotal, maxParWorkspaceBytes)
+	// Parallel 5-way and 64-way compatibility + zero sc2 borrow tests.
+	for _, cfg := range []struct {
+		procs    int
+		tilesX   int
+		invalidC [][]Pt
+	}{
+		{5, 5, [][]Pt{nil}},
+		{5, 5, [][]Pt{{{0, 0}, {10, 10}}}},
+		{64, 64, [][]Pt{{{0, 0}, {300, 0}, {300, 64}, {0, 64}}, {}}},
+	} {
+		prev := runtime.GOMAXPROCS(cfg.procs)
+		sh := makeDenseGridTestShape(600, 4, 4, float64(cfg.tilesX*TileSize-8), 56)
+		reg := image.Rect(0, 0, cfg.tilesX*TileSize, TileSize)
 
-	// 4. Clipped parallel workspace verification: require both main and clip scratch hooks to fire (> 0).
-	clipShape := makeDenseGridTestShape(1400, 10, 10, 236, 172)
-	clipRect := image.Rect(0, 0, 256, 192)
-	clips := [][]Pt{{{16, 16}, {240, 20}, {236, 176}, {20, 172}}}
-	tlClip := NewTilesClipped(clipShape, clipRect, clips)
-	var clipMu sync.Mutex
-	var maxMainClip, maxAuxClip, clipMainHits, clipAuxHits int
-	testTilesScratchHook = func(tileIdx int32, sc *scratch, isClip bool) {
-		b := scratchCapBytes(sc)
-		clipMu.Lock()
-		if isClip {
-			clipAuxHits++
-			if b > maxAuxClip {
-				maxAuxClip = b
-			}
-		} else {
-			clipMainHits++
-			if b > maxMainClip {
-				maxMainClip = b
+		tlPar := NewTilesClipped(sh, reg, cfg.invalidC)
+		wantTouched := cfg.tilesX
+		if tlPar.Touched() != wantTouched || tlPar.Bytes() <= 0 || tlPar.clipVerts() != 0 {
+			runtime.GOMAXPROCS(prev)
+			t.Fatalf("T5 invalid clip metadata mismatch (procs=%d): touched=%d bytes=%d clipV=%d",
+				cfg.procs, tlPar.Touched(), tlPar.Bytes(), tlPar.clipVerts())
+		}
+
+		var clipBorrowed, clipTiled atomic.Int32
+		testParScratchHook = func(stage parScratchStage, _ *scratch, isClip bool, _ int32) {
+			if isClip {
+				if stage == parStageAfterGet || stage == parStageAfterPrepare {
+					clipBorrowed.Add(1)
+				}
+				clipTiled.Add(1)
 			}
 		}
-		clipMu.Unlock()
-	}
-	nClip := tlClip.Draw(clipRect, func(int, image.Point, *image.Alpha) {})
-	tlClip.Discard()
-	testTilesScratchHook = nil
-	if nClip < 6 || clipMainHits == 0 || clipAuxHits == 0 {
-		t.Fatalf("clipped parallel hooks did not fire as expected: n=%d mainHits=%d auxHits=%d",
-			nClip, clipMainHits, clipAuxHits)
-	}
-	if worstClipTotal := 4 * (maxMainClip + maxAuxClip); worstClipTotal > maxParWorkspaceBytes {
-		t.Fatalf("clipped parallel workspace exceeded 32 MiB worst-case bound: 4*(%d+%d)=%d > %d",
-			maxMainClip, maxAuxClip, worstClipTotal, maxParWorkspaceBytes)
-	}
+		nonNilCB := 0
+		nPar := tlPar.Draw(reg, func(_ int, _ image.Point, m *image.Alpha) {
+			if m != nil {
+				nonNilCB++
+			}
+		})
+		testParScratchHook = nil
+		parBytes := tlPar.Bytes()
+		tlPar.Discard()
+		runtime.GOMAXPROCS(prev)
 
-	// Verify clip-mode trimScratchForParallel clears uGrid/uLocal* and bounds clip scratch directly.
-	clipDirty := &scratch{
-		uGrid:       unionGrid{edges: make([]unionHybridEdge, 0, 1024)},
-		uLocalEdges: make([]unionHybridEdge, 0, 1024),
-		uLocalEvs:   make([]unionLeftEvent, 0, 1024),
-		uEdges:      make([]unionHybridEdge, 0, maxPooledScratchLarge),
-		mask:        image.Alpha{Pix: make([]byte, maxPooledMaskPix)},
+		if nPar != wantTouched || nonNilCB != 0 || clipBorrowed.Load() != 0 || clipTiled.Load() != 0 {
+			t.Fatalf("T5 invalid clip (procs=%d) failed: n=%d nonNilCB=%d clipBorrowed=%d clipTiled=%d",
+				cfg.procs, nPar, nonNilCB, clipBorrowed.Load(), clipTiled.Load())
+		}
+
+		// Compare settled contract with serial execution.
+		prev1 := runtime.GOMAXPROCS(1)
+		tlSer := NewTilesClipped(sh, reg, cfg.invalidC)
+		nSer := tlSer.Draw(reg, func(int, image.Point, *image.Alpha) {})
+		serBytes := tlSer.Bytes()
+		tlSer.Discard()
+		runtime.GOMAXPROCS(prev1)
+		if nSer != nPar || serBytes != parBytes {
+			t.Fatalf("T5 contract mismatch vs serial (procs=%d): n=%d/%d bytes=%d/%d",
+				cfg.procs, nPar, nSer, parBytes, serBytes)
+		}
 	}
-	clipPlan := planRowsWorkspace(4, 4, true)
-	trimScratchForParallel(clipDirty, clipPlan, true)
-	if clipDirty.uGrid.edges != nil || clipDirty.uLocalEdges != nil || clipDirty.uLocalEvs != nil ||
-		clipDirty.uEdges != nil || clipDirty.mask.Pix != nil || scratchCapBytes(clipDirty) > clipPlan.bytes {
-		t.Fatalf("clip-mode trim failed: bytes=%d > plan=%d", scratchCapBytes(clipDirty), clipPlan.bytes)
+}
+
+func TestTilesParallelT6WindowedCleanExactCrossingsZeroGrowth(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("parallel workers require non-wasm runtime")
+	}
+	prev := runtime.GOMAXPROCS(8)
+	defer runtime.GOMAXPROCS(prev)
+
+	// 1. Clean union band path (slanted clean diagonals spanning multiple vertical tiles, no interior endpoints).
+	cleanShape := &Shape{}
+	for k := range 700 {
+		x0 := 4.0 + float64(k)*0.07
+		cleanShape.add(Pt{x0, 0}, Pt{x0 + 3.0, 0}, Pt{x0 + 4.0, 256}, Pt{x0 + 1.0, 256})
+	}
+	cleanRect := image.Rect(0, 0, 256, 256)
+	runAndAssertNoRealloc := func(name string, sh *Shape, r image.Rectangle) {
+		tl := NewTiles(sh, r)
+		defer tl.Discard()
+		var mu sync.Mutex
+		tracked := make(map[*scratch][]parFieldRecord)
+		var errs []string
+		defer func() { testParScratchHook = nil }()
+		testParScratchHook = func(stage parScratchStage, sc *scratch, isClip bool, _ int32) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch stage {
+			case parStageAfterPrepare:
+				tracked[sc] = snapshotScratchFields(sc)
+			case parStageAfterTile, parStageBeforePut:
+				if base, ok := tracked[sc]; ok {
+					cur := snapshotScratchFields(sc)
+					for i := range base {
+						if base[i] != cur[i] {
+							errs = append(errs, name+" field mutated: "+base[i].name)
+							break
+						}
+					}
+				}
+			}
+		}
+		gotPix := make([]byte, r.Dx()*r.Dy())
+		n := tl.Draw(r, func(_ int, at image.Point, m *image.Alpha) {
+			for y := range m.Rect.Dy() {
+				off := (at.Y-r.Min.Y+y)*r.Dx() + (at.X - r.Min.X)
+				copy(gotPix[off:off+m.Rect.Dx()], m.Pix[y*m.Stride:y*m.Stride+m.Rect.Dx()])
+			}
+		})
+		testParScratchHook = nil
+		if len(errs) > 0 {
+			t.Fatalf("%s realloc errors: %v", name, errs)
+		}
+		if n < 2 {
+			t.Fatalf("%s expected parallel tiles >= 2, got %d", name, n)
+		}
+		if want := Coverage(sh, r); want == nil || !bytes.Equal(gotPix, want.Pix) {
+			t.Fatalf("%s pixel output mismatch vs Coverage", name)
+		}
+	}
+	runAndAssertNoRealloc("T6_clean", cleanShape, cleanRect)
+
+	// 2. Windowed + uCrossings + Exact rollback in parallel tiles.
+	bowShape := &Shape{}
+	bowShape.add(Pt{8.0, 8.0}, Pt{22.0, 8.0}, Pt{22.0, 248.4}, Pt{8.0, 248.4})
+	for k := range 4_000 {
+		xL := 8.2 + float64(k)*0.002
+		xR := 20.2 - float64(k)*0.002
+		bowShape.add(Pt{xL, 8.2}, Pt{xR, 8.2}, Pt{xR, 248.2}, Pt{xL, 248.2})
+	}
+	bowShape.add(Pt{7.8, 128.0}, Pt{56.4, 128.04}, Pt{7.8, 128.04})
+	bowShape.add(Pt{24.0, 128.1}, Pt{28.0, 128.3}, Pt{28.0, 128.1}, Pt{24.0, 128.3})
+	for k := range 3 {
+		y0 := 128.15 + float64(k)*0.2
+		x := 30.0 + float64(k)*1.5
+		bowShape.add(Pt{x, y0}, Pt{x + 1.0, y0}, Pt{x + 0.5, y0 + 0.1})
+	}
+	bowShape.add(Pt{40.0, 128.75}, Pt{44.0, 128.75}, Pt{42.0, 128.95})
+	bowShape.add(Pt{40.0, 128.75}, Pt{42.0, 128.95}, Pt{44.0, 128.75})
+	runAndAssertNoRealloc("T6_windowed_exact", bowShape, image.Rect(0, 0, TileSize, 256))
+
+	// 3. E > maxWinEdges (40,000 edges in a cell) containing an interior winAdmit sub-band: verifies no growth on win* caps.
+	bigWinShape := &Shape{}
+	for k := range 19_980 {
+		xL := 8.2 + float64(k)*0.0004
+		xR := 20.2 - float64(k)*0.0004
+		bigWinShape.add(Pt{xL, 8.0}, Pt{xR, 8.0}, Pt{xR, 248.0}, Pt{xL, 248.0})
+	}
+	// Separate X-band [25.8, 48.2] within y=[128, 129) having ~40 edges (< maxWinEdges) bridged into 1 band + >= 8 slabs -> enters winAdmit!
+	bigWinShape.add(Pt{25.8, 128.0}, Pt{48.2, 128.04}, Pt{25.8, 128.04})
+	for k := range 19 {
+		x := 26.2 + float64(k)*1.1
+		y0 := 128.08 + float64(k%8)*0.10
+		bigWinShape.add(Pt{x, y0}, Pt{x + 0.8, y0}, Pt{x + 0.4, y0 + 0.12})
+	}
+	runAndAssertNoRealloc("T6_E_over_maxWinEdges", bigWinShape, image.Rect(0, 0, TileSize, 256))
+}
+
+func TestTilesParallelT7PanicRecoveryBalanced(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("parallel workers require non-wasm runtime")
+	}
+	for _, procs := range []int{2, 8, 64} {
+		for _, withClip := range []bool{false, true} {
+			prev := runtime.GOMAXPROCS(procs)
+			sh := makeDenseGridTestShape(700, 4, 4, float64(procs*TileSize-8), 56)
+			reg := image.Rect(0, 0, procs*TileSize, TileSize)
+			var clips [][]Pt
+			if withClip {
+				clips = [][]Pt{{{2, 2}, {float64(procs*TileSize - 2), 4}, {float64(procs*TileSize - 4), 60}, {4, 58}}}
+			}
+			tlSer := NewTilesClipped(sh, reg, clips)
+			tlPar := NewTilesClipped(sh, reg, clips)
+			panicTile := int32(max(1, procs/2))
+
+			var mu sync.Mutex
+			var gets, puts int
+			var trimOversized atomic.Bool
+			defer func() {
+				testParScratchHook = nil
+				testTilesWorkerHook = nil
+			}()
+			testParScratchHook = func(stage parScratchStage, sc *scratch, _ bool, _ int32) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch stage {
+				case parStageAfterGet:
+					gets++
+				case parStageAfterTrim:
+					if scratchCapBytes(sc) > TileSize*TileSize+(TileSize+2)*8 {
+						trimOversized.Store(true)
+					}
+					puts++
+				}
+			}
+			testTilesWorkerHook = func(tileIdx int32) {
+				if tileIdx == panicTile {
+					panic("T7 injected worker panic")
+				}
+			}
+
+			var parEvents []int
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				tlPar.Draw(reg, func(i int, _ image.Point, _ *image.Alpha) {
+					parEvents = append(parEvents, i)
+				})
+			}()
+			testParScratchHook = nil
+			testTilesWorkerHook = nil
+			tlPar.Discard()
+
+			if recovered == nil {
+				tlSer.Discard()
+				runtime.GOMAXPROCS(prev)
+				t.Fatalf("T7 (procs=%d, clip=%v) expected panic", procs, withClip)
+			}
+			if trimOversized.Load() {
+				t.Fatalf("T7 (procs=%d, clip=%v) panic trim left > 4,624 B", procs, withClip)
+			}
+			if gets == 0 || gets != puts {
+				tlSer.Discard()
+				runtime.GOMAXPROCS(prev)
+				t.Fatalf("T7 (procs=%d, clip=%v) unbalanced Get/Put: gets=%d puts=%d", procs, withClip, gets, puts)
+			}
+
+			runtime.GOMAXPROCS(1)
+			testTilesWorkerHook = func(tileIdx int32) {
+				if tileIdx == panicTile {
+					panic("T7 injected worker panic")
+				}
+			}
+			var serEvents []int
+			func() {
+				defer func() { _ = recover() }()
+				tlSer.Draw(reg, func(i int, _ image.Point, _ *image.Alpha) {
+					serEvents = append(serEvents, i)
+				})
+			}()
+			testTilesWorkerHook = nil
+			tlSer.Discard()
+			runtime.GOMAXPROCS(prev)
+
+			if !slices.Equal(parEvents, serEvents) {
+				t.Fatalf("T7 (procs=%d, clip=%v) prefix callbacks=%v != serial %v", procs, withClip, parEvents, serEvents)
+			}
+		}
+	}
+}
+
+func TestTilesParallelT8CrossBatchNoStacking(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("parallel workers require non-wasm runtime")
+	}
+	prev := runtime.GOMAXPROCS(64)
+	defer runtime.GOMAXPROCS(prev)
+
+	for _, tileCount := range []int{65, 128, 129} {
+		for _, withClip := range []bool{false, true} {
+			sh := makeDenseGridTestShape(750, 4, 4, float64(tileCount*TileSize-8), 56)
+			reg := image.Rect(0, 0, tileCount*TileSize, TileSize)
+			var clips [][]Pt
+			if withClip {
+				clips = [][]Pt{{{2, 2}, {float64(tileCount*TileSize - 2), 4}, {float64(tileCount*TileSize - 4), 60}, {4, 58}}}
+			}
+			tlPar := NewTilesClipped(sh, reg, clips)
+
+			var mu sync.Mutex
+			live := make(map[*scratch]int)
+			var totalGets, totalPuts, maxConcurrentBytes, serialOnlyTails int
+			var errList []string
+
+			defer func() { testParScratchHook = nil }()
+			testParScratchHook = func(stage parScratchStage, sc *scratch, _ bool, _ int32) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch stage {
+				case parStageAfterGet:
+					totalGets++
+				case parStageAfterPrepare:
+					live[sc] = scratchCapBytes(sc)
+					sum := 0
+					for _, b := range live {
+						sum += b
+					}
+					if sum > maxConcurrentBytes {
+						maxConcurrentBytes = sum
+					}
+				case parStageAfterTrim:
+					delete(live, sc)
+					totalPuts++
+				}
+			}
+			// Also check serial fallback for trailing 1-tile batch on 65 and 129 tiles.
+			if tileCount%maxParTileBatch == 1 {
+				lastJob := []tileJob{{i: int32(tileCount - 1), k: 0, c: int32(tileCount - 1)}}
+				if wLast, _ := tlPar.batchWorkerLimit(lastJob); wLast == 1 {
+					serialOnlyTails++
+				}
+			}
+
+			parPix := make(map[image.Point][]byte, tileCount)
+			nPar := tlPar.Draw(reg, func(_ int, at image.Point, m *image.Alpha) {
+				mu.Lock()
+				if len(live) != 0 {
+					errList = append(errList, "T8 workspaces still live during batch publish callback")
+				}
+				mu.Unlock()
+				parPix[at] = slices.Clone(m.Pix)
+			})
+			testParScratchHook = nil
+			tlPar.Discard()
+
+			if len(errList) > 0 {
+				t.Fatalf("T8 (tiles=%d clip=%v) hook errors: %v", tileCount, withClip, errList)
+			}
+			if nPar != tileCount || len(live) != 0 || totalGets == 0 || totalGets != totalPuts || maxConcurrentBytes > maxParWorkspaceBytes {
+				t.Fatalf("T8 (tiles=%d clip=%v) failed: n=%d live=%d gets=%d puts=%d maxLive=%d",
+					tileCount, withClip, nPar, len(live), totalGets, totalPuts, maxConcurrentBytes)
+			}
+			if tileCount%maxParTileBatch == 1 && serialOnlyTails != 1 {
+				t.Fatalf("T8 trailing 1-tile batch expected serial fallback")
+			}
+
+			runtime.GOMAXPROCS(1)
+			tlSer := NewTilesClipped(sh, reg, clips)
+			nSer := tlSer.Draw(reg, func(_ int, at image.Point, m *image.Alpha) {
+				if !bytes.Equal(parPix[at], m.Pix) {
+					t.Fatalf("T8 (tiles=%d clip=%v) mismatch vs serial at %v", tileCount, withClip, at)
+				}
+			})
+			tlSer.Discard()
+			runtime.GOMAXPROCS(64)
+			if nSer != tileCount {
+				t.Fatalf("T8 serial expected %d tiles, got %d", tileCount, nSer)
+			}
+		}
 	}
 }
 
 func TestPutScratchPoolCaps(t *testing.T) {
 	putScratch(nil) // safe no-op
-	trimScratchForParallel(nil, rowsWorkspacePlan{}, false)
+	prepareParScratch(nil, rowsWorkspacePlan{}, false)
+	trimParScratchForPool(nil)
 	if scratchCapBytes(nil) != 0 {
 		t.Fatal("nil scratchCapBytes != 0")
 	}

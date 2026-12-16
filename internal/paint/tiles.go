@@ -257,7 +257,7 @@ func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.
 						sc = scratches.Get().(*scratch)
 						defer putScratch(sc)
 					}
-					m := t.rasterizeTileMask(sc, i, k, c, rowsWorkspacePlan{})
+					m := t.rasterizeTileMask(sc, nil, i, k, c)
 					if t.commitTileMask(i, m) {
 						rasterized++
 					}
@@ -291,18 +291,11 @@ func planParallelWorkspace(maxCellEdges, maxCellEvs, clipVerts int) parWorkspace
 }
 
 func (t *Tiles) clipVerts() int {
-	if len(t.clips) == 0 {
+	kind, maxV := classifyClipPolys(t.clips)
+	if kind != clipValid {
 		return 0
 	}
-	const maxVerts = maxParWorkspaceBytes / 8
-	verts := 0
-	for _, poly := range t.clips {
-		if len(poly) > maxVerts-verts {
-			return maxVerts
-		}
-		verts += len(poly)
-	}
-	return verts
+	return min(maxV, maxParWorkspaceBytes/8)
 }
 
 func countGridCellWorkspace(g *unionGrid, c, k, maxEdges, maxEvs int) (nEdges, nEvs int) {
@@ -324,21 +317,17 @@ func countGridCellWorkspace(g *unionGrid, c, k, maxEdges, maxEvs int) (nEdges, n
 
 func allowedParallelWorkers(procs int, plan parWorkspacePlan) int {
 	est := plan.totalBytes()
-	if est <= 0 {
+	if est <= 0 || est > maxParWorkspaceBytes {
 		return 1
 	}
-	return min(procs, maxParWorkspaceBytes/est)
+	return max(1, min(procs, maxParWorkspaceBytes/est))
 }
 
 func (t *Tiles) batchWorkerLimit(jobs []tileJob) (int, parWorkspacePlan) {
 	clipVerts := t.clipVerts()
 	procs := min(len(jobs), runtime.GOMAXPROCS(0))
-	if procs <= 1 {
+	if t.grid == nil || procs <= 1 {
 		return 1, parWorkspacePlan{}
-	}
-	globalPlan := planParallelWorkspace(len(t.grid.edges), len(t.grid.colEvs), clipVerts)
-	if globalPlan.totalBytes() <= maxParWorkspaceBytes/procs {
-		return procs, globalPlan
 	}
 	if planParallelWorkspace(0, 0, clipVerts).totalBytes() > maxParWorkspaceBytes/2 {
 		return 1, parWorkspacePlan{}
@@ -357,7 +346,11 @@ func (t *Tiles) batchWorkerLimit(jobs []tileJob) (int, parWorkspacePlan) {
 		}
 	}
 	plan := planParallelWorkspace(maxCellEdges, maxCellEvs, clipVerts)
-	return max(1, allowedParallelWorkers(procs, plan)), plan
+	workers := allowedParallelWorkers(procs, plan)
+	if workers <= 1 {
+		return 1, parWorkspacePlan{}
+	}
+	return workers, plan
 }
 
 func (t *Tiles) shouldParallelDraw(k0, k1 int, c0, c1 int32) bool {
@@ -501,14 +494,18 @@ func (t *Tiles) runTileBatch(jobs []tileJob) (failIdx int, failVal any, failed b
 	if workers < 1 {
 		workers = 1
 	}
-	enforcePlan := workers > 1 && plan.totalBytes() <= maxParWorkspaceBytes
+	enforcePlan := workers > 1
+	clipMode, _ := classifyClipPolys(t.clips)
 	var next atomic.Int32
 	var failMu sync.Mutex
 	failIdx = len(jobs)
 	runWorker := func() {
-		var sc *scratch
+		var sc, sc2 *scratch
 		defer func() {
-			if sc != nil {
+			if enforcePlan {
+				putParScratch(sc2)
+				putParScratch(sc)
+			} else {
 				putScratch(sc)
 			}
 		}()
@@ -527,33 +524,57 @@ func (t *Tiles) runTileBatch(jobs []tileJob) (failIdx int, failVal any, failed b
 		for {
 			idx := int(next.Add(1) - 1)
 			if idx >= len(jobs) {
-				if testTilesScratchHook != nil && sc != nil {
+				if enforcePlan && testTilesScratchHook != nil && sc != nil {
 					testTilesScratchHook(-2, sc, false)
 				}
 				return
 			}
 			curIdx = idx
 			if sc == nil {
-				sc = scratches.Get().(*scratch)
 				if enforcePlan {
-					trimScratchForParallel(sc, plan.main, false)
+					sc = parScratches.Get().(*scratch)
+					if testParScratchHook != nil {
+						testParScratchHook(parStageAfterGet, sc, false, jobs[idx].i)
+					}
+					prepareParScratch(sc, plan.main, false)
+					if testParScratchHook != nil {
+						testParScratchHook(parStageAfterPrepare, sc, false, jobs[idx].i)
+					}
+				} else {
+					sc = scratches.Get().(*scratch)
 				}
 				if testTilesScratchHook != nil {
 					testTilesScratchHook(jobs[idx].i, sc, false)
 				}
 			}
-			clipPlan := rowsWorkspacePlan{}
-			if enforcePlan {
-				clipPlan = plan.clip
+			var clipModeValid bool
+			if enforcePlan && clipMode == clipValid && sc2 == nil {
+				clipModeValid = true
 			}
-			jobs[idx].mask = t.rasterizeTileMask(sc, jobs[idx].i, jobs[idx].k, jobs[idx].c, clipPlan)
+			if clipModeValid {
+				sc2 = parScratches.Get().(*scratch)
+				if testParScratchHook != nil {
+					testParScratchHook(parStageAfterGet, sc2, true, jobs[idx].i)
+				}
+				prepareParScratch(sc2, plan.clip, true)
+				if testParScratchHook != nil {
+					testParScratchHook(parStageAfterPrepare, sc2, true, jobs[idx].i)
+				}
+			}
+			if enforcePlan && testParScratchHook != nil {
+				testParScratchHook(parStageBeforeTile, sc, false, jobs[idx].i)
+			}
+			jobs[idx].mask = t.rasterizeTileMask(sc, sc2, jobs[idx].i, jobs[idx].k, jobs[idx].c)
 			jobs[idx].ok = true
+			if enforcePlan && testParScratchHook != nil {
+				testParScratchHook(parStageAfterTile, sc, false, jobs[idx].i)
+			}
 			if testTilesScratchHook != nil {
 				testTilesScratchHook(jobs[idx].i, sc, false)
 			}
 		}
 	}
-	if workers == 1 {
+	if !enforcePlan {
 		runWorker()
 		return failIdx, failVal, failed
 	}
@@ -571,10 +592,14 @@ func (t *Tiles) runTileBatch(jobs []tileJob) (failIdx int, failVal any, failed b
 }
 
 // rasterizeTileMask computes an independent coverage mask for tile i at (c, k),
-// returning nil for blank tiles. It reads only immutable state on t and scratch sc.
-func (t *Tiles) rasterizeTileMask(sc *scratch, i int32, k int, c int32, clipPlan rowsWorkspacePlan) *image.Alpha {
+// returning nil for blank tiles or invalid clip polygons. It reads only immutable state on t.
+func (t *Tiles) rasterizeTileMask(sc, sc2 *scratch, i int32, k int, c int32) *image.Alpha {
 	if testTilesWorkerHook != nil {
 		testTilesWorkerHook(i)
+	}
+	clipMode, _ := classifyClipPolys(t.clips)
+	if clipMode == clipInvalid {
+		return nil
 	}
 	x0, y0 := int(c)*TileSize, k*TileSize
 	w, h := min(TileSize, t.region.Dx()-x0), min(TileSize, t.region.Dy()-y0)
@@ -590,8 +615,21 @@ func (t *Tiles) rasterizeTileMask(sc *scratch, i int32, k int, c int32, clipPlan
 	} else {
 		mask = sc.coverage(t.shape, t.boxes, t.region.Min.X+x0, t.region.Min.Y+y0, w, h)
 	}
-	if len(t.clips) > 0 {
-		applyClipPolysWithPlan(mask, t.clips, t.region.Min.X+x0, t.region.Min.Y+y0, w, h, clipPlan)
+	if clipMode == clipValid {
+		if sc2 != nil {
+			if testParScratchHook != nil {
+				testParScratchHook(parStageBeforeTile, sc2, true, i)
+			}
+			applyClipPolysWithScratch(sc2, mask, t.clips, t.region.Min.X+x0, t.region.Min.Y+y0, w, h)
+			if testParScratchHook != nil {
+				testParScratchHook(parStageAfterTile, sc2, true, i)
+			}
+			if testTilesScratchHook != nil {
+				testTilesScratchHook(i, sc2, true)
+			}
+		} else {
+			applyClipPolys(mask, t.clips, t.region.Min.X+x0, t.region.Min.Y+y0, w, h)
+		}
 	}
 	if blank(mask.Pix) {
 		return nil

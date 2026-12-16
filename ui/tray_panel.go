@@ -875,6 +875,7 @@ func (p *trayPanel) close() {
 		// platform frames or scrollbar/occlusion timers.
 		w.hidden = true
 		w.platHidden = true
+		w.invalidatePendingInputsForHide()
 		w.pauseFrameCallbacks()
 		w.stopScrollbarTimer()
 		w.stopDelayWakeTimer()

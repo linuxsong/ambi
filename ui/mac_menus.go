@@ -14,7 +14,7 @@ func hasApplicationMenu(plat platform.Platform) bool {
 // AppKit delivers key equivalents outside key(). Flush before dispatchMenuItem
 // resolves the focused node and modal scope, keeping the tracked menu snapshot.
 func (w *windowRuntime) dispatchMacMenu(fn func()) {
-	if w.closed {
+	if w.isClosingOrClosed() || !w.canAcceptSyncInput() {
 		return
 	}
 	scope := w.enterInputDispatch(w.presented != nil)

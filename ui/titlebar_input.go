@@ -70,6 +70,9 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 		dismissed := w.dismissedIn == w.presented && len(w.dismissed) > 0
 		if e.Clicks == 2 && !dismissed && !first.IsZero() && !at.Before(first) && at.Sub(first) <= w.app.doubleClickInterval() {
 			w.cancelTitleBarPress()
+			if w.inputRevoked() || w.buttonCanceled(e.Button) {
+				return
+			}
 			t.window.TitleBarGesture(platform.TitleBarDoubleClick, p.X, p.Y)
 		} else {
 			t.moveStart, t.moveArmed = p, true
@@ -96,8 +99,17 @@ func (w *windowRuntime) moveFromTitleBar(p Point) bool {
 		return false
 	}
 	w.updateHover(w.presented, p)
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) {
+		return true
+	}
 	w.cancelTitleBarPress()
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) {
+		return true
+	}
 	w.hideTooltip()
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) {
+		return true
+	}
 	t.window.BeginMove()
 	return true
 }

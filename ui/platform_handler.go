@@ -306,20 +306,39 @@ func (h *platformHandler) Pointer(e platform.PointerEvent) {
 		idleProbeRecordExternal(idleExtPointer)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if e.Kind == platform.PointerDown {
+		w.imeCommitPending = false
+	}
+	if !w.canAcceptSyncInput() {
+		if e.Kind == platform.PointerCancel {
+			w.pointerCancelBusy(e)
+		} else {
+			w.enqueuePendingPointer(e)
+		}
+		return
+	}
+	if e.Kind == platform.PointerCancel {
+		scope := w.enterInputDispatch(false)
+		defer w.abortInputDispatch(scope)
+		w.wakeVisual()
+		in := w.metricInputBegin(false, e.Time)
+		w.pointerCancelBody(e)
+		w.metricInputEnd(in)
+		w.finishInputDispatch(scope)
+		return
+	}
 	scope := w.enterInputDispatch(e.Kind == platform.PointerDown || e.Kind == platform.PointerUp)
 	defer w.abortInputDispatch(scope)
 	w.wakeVisual()
 	in := w.metricInputBegin(pointerInputDiscrete(e), e.Time)
-	if e.Kind == platform.PointerCancel {
-		if !w.closed && w.presented != nil {
-			w.pointerUp(nil, Point{}, e, false)
-		}
-	} else {
-		w.pointer(e)
-	}
+	w.pointerBody(e, false, w.hideGeneration)
 	w.metricInputEnd(in)
 	w.finishInputDispatch(scope)
 }
+
 func (h *platformHandler) Key(e platform.KeyEvent) bool {
 	if a, prev := h.enterPlatformUI(); a != nil {
 		defer a.leaveUIThread(prev)
@@ -328,15 +347,28 @@ func (h *platformHandler) Key(e platform.KeyEvent) bool {
 		idleProbeRecordExternal(idleExtKey)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() || w.presented == nil {
+		return false
+	}
+	if e.Down {
+		w.imeCommitPending = false
+	}
+	if w.isModalBlocked() {
+		return true
+	}
+	if !w.canAcceptSyncInput() {
+		return e.Down
+	}
 	scope := w.enterInputDispatch(e.Down)
 	defer w.abortInputDispatch(scope)
 	w.wakeVisual()
 	in := w.metricKeyInputBegin(e)
-	handled := w.key(e)
+	handled := w.keyBody(e)
 	w.metricInputEnd(in)
 	w.finishInputDispatch(scope)
 	return handled
 }
+
 func (h *platformHandler) Scroll(e platform.ScrollEvent) {
 	if a, prev := h.enterPlatformUI(); a != nil {
 		defer a.leaveUIThread(prev)
@@ -345,6 +377,13 @@ func (h *platformHandler) Scroll(e platform.ScrollEvent) {
 		idleProbeRecordExternal(idleExtScroll)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if !w.canAcceptSyncInput() {
+		w.enqueuePendingScroll(e)
+		return
+	}
 	in := w.metricInputBegin(false, e.Time)
 	w.scrollEvent(e)
 	w.metricInputEnd(in)
@@ -358,6 +397,13 @@ func (h *platformHandler) Text(s string) {
 		idleProbeRecordExternal(idleExtKey)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if !w.canAcceptSyncInput() && !w.inNativeIMETransaction() {
+		w.enqueuePendingText(s)
+		return
+	}
 	in := w.metricTextInputBegin()
 	w.textInput(s)
 	w.metricInputEnd(in)
@@ -428,6 +474,9 @@ func (h *platformHandler) FocusChanged(focused bool) {
 		idleProbeRecordExternal(idleExtFocus)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
 	if !focused {
 		if p := w.trayPanel; p != nil && p.open && !p.opts.KeepOpenOnDeactivate && w.app.unownedModalFilePanels == 0 {
 			p.tray.ClosePanel()
@@ -447,6 +496,7 @@ func (h *platformHandler) FocusChanged(focused bool) {
 	}
 	w.setActive(focused)
 	if !focused {
+		w.imeCommitPending = false
 		if w.titleBar != nil {
 			w.titleBar.moveArmed = false
 			w.titleBar.firstPress = time.Time{}
@@ -562,6 +612,9 @@ func (h *platformHandler) AXSetValue(id, value string) {
 
 func (h *platformHandler) axSetValue(id, value string) {
 	w := h.rt()
+	if w.isClosingOrClosed() || !w.canAcceptSyncInput() {
+		return
+	}
 	scope := w.enterInputDispatch(true)
 	defer w.abortInputDispatch(scope)
 	h.axSetValueBody(id, value)
@@ -606,6 +659,9 @@ func (h *platformHandler) AXAction(id, action string) {
 
 func (h *platformHandler) axAction(id, action string) {
 	w := h.rt()
+	if w.isClosingOrClosed() || !w.canAcceptSyncInput() {
+		return
+	}
 	scope := w.enterInputDispatch(true)
 	defer w.abortInputDispatch(scope)
 	h.axActionBody(id, action)
@@ -723,6 +779,12 @@ func (h *platformHandler) ExternalDrag(_ platform.Window, e platform.ExternalDra
 		idleProbeRecordExternal(idleExtDrag)
 	}
 	rt := h.rt()
+	if rt.isClosingOrClosed() {
+		if e.Kind == platform.ExternalDragDrop {
+			_ = clipboardDataToPackage(e.Data).Close()
+		}
+		return platform.DragNone
+	}
 	in := rt.metricInputBegin(e.Kind == platform.ExternalDragDrop, time.Time{})
 	op := rt.externalDrag(e)
 	rt.metricInputEnd(in)

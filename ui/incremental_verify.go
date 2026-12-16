@@ -339,8 +339,11 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		modality:        w.modality,
 		modalFilePanels: w.modalFilePanels,
 		modalBlocked:    w.modalBlocked,
-		hosts:           make(map[string]*hostState, len(w.hosts)),
-		closedHosts:     maps.Clone(w.closedHosts), failedHosts: maps.Clone(w.failedHosts),
+		// Input dispatch ownership, pendingInputs FIFO, safe-exit state, and
+		// lifecycle generations are intentionally omitted so verification clones
+		// start isolated with zero queued input or platform frame authority.
+		hosts:       make(map[string]*hostState, len(w.hosts)),
+		closedHosts: maps.Clone(w.closedHosts), failedHosts: maps.Clone(w.failedHosts),
 	}
 	c.handle = &Window{rt: c}
 	c.states = cloneVerifyStates(w.states)

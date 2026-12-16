@@ -21,7 +21,7 @@ func (w *windowRuntime) discardFieldPreedit(n *node) {
 
 // imeField returns the focused self-drawn field and its state.
 func (w *windowRuntime) imeField() (*node, *editState) {
-	if w.closed || w.isModalBlocked() {
+	if w.isClosingOrClosed() || w.isModalBlocked() {
 		return nil, nil
 	}
 	n := w.focusedNode()
@@ -217,13 +217,20 @@ func (w *windowRuntime) imeIndexAt(x, y float32) int {
 // replaceText replaces committed text of the focused self-drawn field for
 // an input method (platform.Handler.ReplaceText), as typed.
 func (w *windowRuntime) replaceText(start, end int, s string) {
+	if w.isClosingOrClosed() {
+		return
+	}
+	editScope := w.enterNativeEdit()
+	defer w.abortNativeEdit(editScope)
 	scope := w.enterInputDispatch(false)
 	defer w.abortInputDispatch(scope)
 	w.replaceTextBody(start, end, s)
 	w.finishInputDispatch(scope)
+	w.finishNativeEdit(editScope)
 }
 
 func (w *windowRuntime) replaceTextBody(start, end int, s string) {
+	w.imeCommitPending = false
 	n, ed := w.imeField()
 	if ed == nil || w.composing || n.tf.readOnly {
 		return
@@ -252,10 +259,16 @@ func (w *windowRuntime) replaceTextBody(start, end int, s string) {
 // assistive technology (platform.Handler.SelectText), with the caret at
 // end.
 func (w *windowRuntime) selectText(start, end int) {
+	if w.isClosingOrClosed() {
+		return
+	}
+	editScope := w.enterNativeEdit()
+	defer w.abortNativeEdit(editScope)
 	scope := w.enterInputDispatch(false)
 	defer w.abortInputDispatch(scope)
 	w.selectTextBody(start, end)
 	w.finishInputDispatch(scope)
+	w.finishNativeEdit(editScope)
 }
 
 func (w *windowRuntime) selectTextBody(start, end int) {

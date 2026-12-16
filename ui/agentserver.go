@@ -114,7 +114,7 @@ func (w *windowRuntime) busyTasks() int32 {
 // stable reports no pending frame other than the next frame of running
 // animations (a spinner may run for long).
 func (w *windowRuntime) stable() bool {
-	return w.closed || !w.inInputDispatch() && !w.hasPendingSafeExitWork() && w.commitPhase == phaseIdle && !w.building && !w.app.values.hasPendingDerived() && (!w.needsFrame || w.animOnly)
+	return w.closed || !w.waiterGated() && !w.hasPendingSafeExitWork() && w.commitPhase == phaseIdle && !w.building && !w.app.values.hasPendingDerived() && (!w.needsFrame || w.animOnly)
 }
 
 func (w *windowRuntime) resolveWaiters() {
@@ -124,6 +124,7 @@ func (w *windowRuntime) resolveWaiters() {
 	if len(w.waiters) == 0 {
 		return
 	}
+	gated := !w.closed && w.waiterGated()
 	stable, idle := w.stable(), w.idle()
 	keep := w.waiters[:0]
 	for _, wt := range w.waiters {
@@ -140,7 +141,7 @@ func (w *windowRuntime) resolveWaiters() {
 		}
 		settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && stable) ||
 			(wt.afterGen > 0 && w.presented != nil && w.presented.gen >= wt.afterGen)
-		if w.closed || ((wt.afterRev == 0 || w.semRev > wt.afterRev) && settled) {
+		if w.closed || (!gated && (wt.afterRev == 0 || w.semRev > wt.afterRev) && settled) {
 			wt.resolved = true
 			if wt.timer != nil {
 				wt.timer.Stop()

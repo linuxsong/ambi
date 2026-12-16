@@ -89,10 +89,17 @@ const (
 )
 
 func (w *windowRuntime) wheelBlocked() bool {
-	return w.presented == nil || w.closed || w.hidden || w.isModalBlocked()
+	return w.presented == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.isModalBlocked()
 }
 
 func (w *windowRuntime) scrollEvent(e platform.ScrollEvent) {
+	if w.isClosingOrClosed() {
+		return
+	}
+	if !w.canAcceptSyncInput() {
+		w.enqueuePendingScroll(e)
+		return
+	}
 	scope := w.enterInputDispatch(false)
 	defer w.abortInputDispatch(scope)
 	w.scrollEventBody(e)

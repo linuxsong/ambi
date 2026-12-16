@@ -390,6 +390,14 @@ func (a *App) syncModalState() {
 		a.modalWindows = modalCount
 		a.ownedModalFilePanels = ownedFileCount
 
+		// Batch-revoke active execution and purge queued inputs across all windows
+		// entering modal-blocked state before any re-entrant Tray/platform/handler outbound.
+		a.eachRuntime(func(w *windowRuntime) {
+			if !w.closed && !w.modalBlocked && w.isModalBlocked() {
+				w.revokeActiveInputForModal()
+			}
+		})
+
 		if a.activeAppModal() != nil {
 			for _, t := range slices.Clone(a.trays) {
 				if t != nil && !t.closed && t.PanelOpen() {
@@ -404,6 +412,11 @@ func (a *App) syncModalState() {
 				runtimes = append(runtimes, w)
 			}
 		})
+		type modalDelta struct {
+			w          *windowRuntime
+			nowBlocked bool
+		}
+		var deltas []modalDelta
 		for _, w := range runtimes {
 			if w.closed {
 				continue
@@ -411,6 +424,23 @@ func (a *App) syncModalState() {
 			nowBlocked := w.isModalBlocked()
 			if nowBlocked == w.modalBlocked {
 				continue
+			}
+			deltas = append(deltas, modalDelta{w: w, nowBlocked: nowBlocked})
+			if nowBlocked {
+				w.revokeActiveInputForModal()
+			}
+		}
+		for _, d := range deltas {
+			w := d.w
+			if w.closed {
+				continue
+			}
+			nowBlocked := w.isModalBlocked()
+			if nowBlocked == w.modalBlocked {
+				continue
+			}
+			if nowBlocked {
+				w.revokeActiveInputForModal()
 			}
 			w.modalBlocked = nowBlocked
 			if mw, ok := w.plat.(platform.ModalWindow); ok {
@@ -776,7 +806,7 @@ func (w *windowRuntime) hideSelf() {
 	cascaded := w.hiddenByParent
 	if w.composing {
 		if cc, ok := w.plat.(interface{ CommitComposition() }); ok {
-			cc.CommitComposition()
+			w.runCommitComposition(cc)
 		}
 		if !w.closed && !w.hidden && (!cascaded || w.hiddenByParent) {
 			w.leavePreedit("")
@@ -786,8 +816,10 @@ func (w *windowRuntime) hideSelf() {
 		}
 	}
 	w.hidden = true
-	w.externalDragLeave()
-	if w.closed {
+	w.invalidatePendingInputsForHide()
+	hideGen := w.hideGeneration
+	w.externalDragLeaveBody()
+	if w.closed || !w.hidden || w.hideGeneration != hideGen {
 		return
 	}
 	if captureID := w.releasePress(true); captureID != "" {
@@ -795,6 +827,9 @@ func (w *windowRuntime) hideSelf() {
 	}
 	w.pauseSurfaceRetry()
 	w.cancelAllWebPopups()
+	if w.closed || !w.hidden || w.hideGeneration != hideGen {
+		return
+	}
 	if w.hasWebCards() {
 		w.markDirty() // built-in WebView dialogs close (ADR-014 section 3.2)
 	}
@@ -805,6 +840,9 @@ func (w *windowRuntime) hideSelf() {
 	w.headlessReqs = nil
 	if w.winState.value == WindowStateFullScreen {
 		w.applyWindowState(WindowStateNormal)
+		if w.closed || !w.hidden || w.hideGeneration != hideGen {
+			return
+		}
 	}
 	w.platHidden = true
 	w.pauseFrameCallbacks()
@@ -820,8 +858,9 @@ func (w *windowRuntime) hideChildrenCascade() {
 	if w.closed || !w.hidden {
 		return
 	}
+	hideGen := w.hideGeneration
 	for _, c := range slices.Clone(w.children) {
-		if w.closed || !w.hidden {
+		if w.closed || !w.hidden || w.hideGeneration != hideGen {
 			return
 		}
 		if c == nil || c.closed || c.hidden {

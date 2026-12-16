@@ -77,25 +77,59 @@ func target(f *frame, hit *node, ok func(*node) bool) *node {
 }
 
 func (w *windowRuntime) pointer(e platform.PointerEvent) {
-	if w.presented == nil || w.closed {
+	if w.isClosingOrClosed() {
+		return
+	}
+	if e.Kind == platform.PointerDown {
+		w.imeCommitPending = false
+	}
+	if !w.canAcceptSyncInput() {
+		if e.Kind == platform.PointerCancel {
+			w.pointerCancelBusy(e)
+		} else {
+			w.enqueuePendingPointer(e)
+		}
+		return
+	}
+	if e.Kind == platform.PointerCancel {
+		scope := w.enterInputDispatch(false)
+		defer w.abortInputDispatch(scope)
+		w.pointerCancelBody(e)
+		w.finishInputDispatch(scope)
+		return
+	}
+	if w.presented == nil {
 		return
 	}
 	scope := w.enterInputDispatch(e.Kind == platform.PointerDown || e.Kind == platform.PointerUp)
 	defer w.abortInputDispatch(scope)
-	w.pointerBody(e)
+	w.pointerBody(e, false, w.hideGeneration)
 	w.finishInputDispatch(scope)
 }
 
-func (w *windowRuntime) pointerBody(e platform.PointerEvent) {
-	if w.presented == nil || w.closed {
+func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, expectedHideGen uint64) {
+	if w.presented == nil || w.isClosingOrClosed() {
 		return
 	}
 	if e.Kind == platform.PointerDown || e.Kind == platform.PointerUp {
-		marks, ok := w.prepareDiscreteInput()
+		marks, flushScope, ok := w.preparePointerDiscreteInput()
 		w.lockInputAfterFlush()
 		if !ok {
 			if e.Kind == platform.PointerUp && !w.closed {
-				w.pointerUp(nil, Point{}, e, false)
+				w.flushAbortReleaseUp(flushScope, e)
+			}
+			return
+		}
+		if fromQueue && w.hideGeneration != expectedHideGen {
+			return
+		}
+		if w.isModalBlocked() {
+			if fromQueue {
+				return
+			}
+			if e.Kind == platform.PointerDown && e.Button == platform.ButtonLeft {
+				blocker, byFP := w.modalBlock()
+				w.bounceModalBlock(blocker, byFP)
 			}
 			return
 		}
@@ -149,10 +183,16 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent) {
 			w.hostCapture = ""
 		}
 		hit := w.updateHover(f, p)
+		if w.inputRevoked() || w.presented != f {
+			return
+		}
 		if w.menuBarFocus != nil && w.capture == "" {
 			w.hoverMenuBar(f, hit)
 		}
 		w.pointerMoved(f, p, Modifiers(e.Mods))
+		if w.inputRevoked() || w.presented != f {
+			return
+		}
 		if w.capture == "" {
 			if fwd := w.compositedHostForwarder(hit); fwd != nil {
 				w.hostHover = hit.id
@@ -196,7 +236,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent) {
 		w.hideTooltip()
 		suppress := w.dismissLayers(hit, p, primary)
 		// OnDismiss can open a modal and cancel the press on this stack.
-		if w.closed || w.hidden || w.isModalBlocked() || w.presented != f && w.presented.blocked(hit) {
+		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f && w.presented.blocked(hit) {
 			return
 		}
 		if primary {
@@ -338,6 +378,9 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent) {
 		if w.focus != wasFocused {
 			w.refAsk.userMovedFocus()
 		}
+		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+			return
+		}
 		t := target(f, hit, pointerPressTarget)
 		if t == hit && linkText != nil {
 			if linkText.selectable && e.Clicks >= 2 {
@@ -366,6 +409,9 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent) {
 		if t.onDrag != nil {
 			w.dragStart = p
 			w.drag(t, DragStart, p)
+			if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+				return
+			}
 		}
 		if t.selectable {
 			w.setSelectionOwner(t.id)
@@ -445,6 +491,9 @@ func (w *windowRuntime) pointerUpBody(f *frame, p Point, e platform.PointerEvent
 	}
 	suppressed, linkPress := w.suppressPress, w.linkPress
 	w.suppressPress, w.linkPress.id = false, ""
+	if deliver && w.buttonCanceled(e.Button) {
+		return
+	}
 	if w.scrollDrag != "" {
 		w.scrollDrag, w.scrollDragX = "", false
 		return
@@ -467,6 +516,10 @@ func (w *windowRuntime) pointerUpBody(f *frame, p Point, e platform.PointerEvent
 	n := f.byID.get(id)
 	if n != nil && n.onDrag != nil && !n.disabled {
 		w.drag(n, DragEnd, p)
+		if w.inputRevoked() || w.buttonCanceled(e.Button) {
+			w.clearCaptureState(id)
+			return
+		}
 	}
 	if w.capture == "" {
 		w.clearCaptureState(id)
@@ -476,10 +529,16 @@ func (w *windowRuntime) pointerUpBody(f *frame, p Point, e platform.PointerEvent
 	}
 	hit := f.hitTest(p)
 	w.releaseTextClick(f, id, hit, p)
+	if w.inputRevoked() || w.buttonCanceled(e.Button) {
+		return
+	}
 	if n != nil && !n.disabled && !n.isBusy() && hit != nil && f.contains(n, hit) {
 		if n.activatable() {
 			if f.richLinkParent(n) == nil || linkPress.id == id && !w.beyondDragThreshold(linkPress.at, p) {
 				w.activate(n)
+				if w.inputRevoked() || w.buttonCanceled(e.Button) {
+					return
+				}
 			}
 		}
 		if e.Clicks == 2 && n.onDoubleClick != nil {
@@ -1048,7 +1107,9 @@ func (w *windowRuntime) setFocus(id string, keyboard bool) bool {
 	ok := w.setFocusCore(id, keyboard, false)
 	drained = true
 	w.drainPostCommit()
-	if len(w.waiters) != 0 {
+	if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
+		w.runInputSafeExit()
+	} else if len(w.waiters) != 0 {
 		w.resolveWaiters()
 	}
 	return ok
@@ -1355,7 +1416,9 @@ func (w *windowRuntime) moveFocusTo(target *node) {
 			w.enqueueDismissFromFocus(target, &w.postCommit)
 			drained = true
 			w.drainPostCommit()
-			if len(w.waiters) != 0 && (w.closed || !w.focusTargetValid(target.id)) {
+			if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
+				w.runInputSafeExit()
+			} else if len(w.waiters) != 0 && (w.closed || !w.focusTargetValid(target.id)) {
 				w.resolveWaiters()
 			}
 		} else if dst := w.postCommitTarget(w.building); dst != nil {
@@ -1428,8 +1491,17 @@ func (w *windowRuntime) syncKeyCapture() {
 
 // key handles a key press or release; it returns true when consumed.
 func (w *windowRuntime) key(pe platform.KeyEvent) bool {
-	if w.presented == nil || w.closed {
+	if w.isClosingOrClosed() || w.presented == nil {
 		return false
+	}
+	if pe.Down {
+		w.imeCommitPending = false
+	}
+	if w.isModalBlocked() {
+		return true
+	}
+	if !w.canAcceptSyncInput() {
+		return pe.Down
 	}
 	scope := w.enterInputDispatch(pe.Down)
 	defer w.abortInputDispatch(scope)
@@ -1439,14 +1511,14 @@ func (w *windowRuntime) key(pe platform.KeyEvent) bool {
 }
 
 func (w *windowRuntime) keyBody(pe platform.KeyEvent) bool {
-	if w.presented == nil || w.closed {
+	if w.isClosingOrClosed() || w.presented == nil {
 		return false
 	}
 	if pe.Down {
 		marks, ok := w.prepareDiscreteInput()
 		w.lockInputAfterFlush()
 		if !ok {
-			return !w.closed && (w.hidden || w.frozenTrayPanel())
+			return !w.isClosingOrClosed() && w.presented != nil && (w.hidden || w.frozenTrayPanel() || w.isModalBlocked())
 		}
 		defer w.markDiscreteInput(marks)
 		w.metricKeyReclassify(pe)
@@ -1743,6 +1815,13 @@ func (w *windowRuntime) leaveDateSegmentTo(n *node, next string, dst *[]postComm
 
 // textInput delivers committed text (typing or IME commit).
 func (w *windowRuntime) textInput(s string) {
+	if w.isClosingOrClosed() {
+		return
+	}
+	if !w.canAcceptSyncInput() && !w.inNativeIMETransaction() {
+		w.enqueuePendingText(s)
+		return
+	}
 	scope := w.enterInputDispatch(false)
 	defer w.abortInputDispatch(scope)
 	w.textInputBody(s)
@@ -1750,7 +1829,10 @@ func (w *windowRuntime) textInput(s string) {
 }
 
 func (w *windowRuntime) textInputBody(s string) {
-	if w.closed || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() {
+	if w.nativeEditDepth == 0 {
+		w.imeCommitPending = false
+	}
+	if w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() {
 		return
 	}
 	if w.composing && w.menuAfterIME != "" {
@@ -1794,19 +1876,27 @@ func (w *windowRuntime) textInputBody(s string) {
 // self-drawn field; while it is not empty, focus cannot be moved
 // programmatically. The bound value only changes when text is committed.
 func (w *windowRuntime) preeditInput(s string, caret int) {
+	if w.isClosingOrClosed() {
+		return
+	}
+	editScope := w.enterNativeEdit()
+	defer w.abortNativeEdit(editScope)
 	scope := w.enterInputDispatch(false)
 	defer w.abortInputDispatch(scope)
 	w.preeditInputBody(s, caret)
 	w.finishInputDispatch(scope)
+	w.finishNativeEdit(editScope)
 }
 
 func (w *windowRuntime) preeditInputBody(s string, caret int) {
-	if w.closed || w.isModalBlocked() {
+	if w.isClosingOrClosed() || w.isModalBlocked() {
+		w.imeCommitPending = false
 		if w.composing {
 			w.cancelComposition()
 		}
 		return
 	}
+	wasComposing := w.composing
 	if s == "" && w.composing && w.menuAfterIME != "" {
 		// Flush the handoff before a key arriving in the same platform turn.
 		w.discreteInputPending = true
@@ -1823,6 +1913,11 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 		}
 		w.preedit, w.preeditCaret = s, caret
 		w.composing = s != ""
+		if w.composing {
+			w.imeCommitPending = false
+		} else if wasComposing {
+			w.imeCommitPending = true
+		}
 		w.compRevision++
 		fwd.HostIME(fn.id, platform.HostIMEEvent{Kind: platform.HostIMEPreedit, Text: s, Caret: caret})
 		return
@@ -1841,6 +1936,11 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 	}
 	w.preedit, w.preeditCaret = s, caret
 	w.composing = s != ""
+	if w.composing {
+		w.imeCommitPending = false
+	} else if wasComposing {
+		w.imeCommitPending = true
+	}
 	w.compRevision++
 	if w.composing && isEditor(fn) {
 		w.closeCompletion(fn, w.fieldEdit(fn)) // the candidate window takes its place

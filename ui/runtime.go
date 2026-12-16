@@ -320,31 +320,40 @@ type windowRuntime struct {
 	builtinTextMenus       []string // opener IDs with an open built-in selectable text menu; nil when idle
 	builtinTextMenusSynced bool     // buildPass verification clone copied builtinTextMenus
 
-	visualGen               uint64 // generation last accepted by the surface
-	lastReceiptGen          uint64 // latest non-stale generation receipt seen on UI thread
-	visualStale             bool   // committed frame needs to be drawn
-	offThreadSurface        bool   // surface owned off-thread by threadedRenderExecutor
-	surfaceState            windowSurfaceState
-	surfaceGen              uint64
-	surfaceRetries          int
-	cancelSurfaceRetry      func()
-	awaitingRecoveryPresent bool
-	lastSurfaceErr          *GPUError
-	syncResizePending       bool
-	producingFrame          bool   // true while produceFrame is executing on the UI thread
-	reentrantFrameAsked     bool   // platform Frame arrived while produceFrame was running
-	pendingTrayClose        bool   // trayPanel.close() ran during produceFrame or input dispatch; finish reset on exit
-	pendingTrayCloseGen     uint64 // closeGen captured when pendingTrayClose was armed
-	inputDispatchDepth      int    // nesting depth of synchronous raw input execution on this window
-	inputHitLocked          bool   // true after pre-hit discrete flush until outermost input completes
-	deferredInputFrame      bool   // platform RequestFrame or Frame arrived during input dispatch; flush at safe exit
-	pendingModalDismiss     bool   // modal block multi-layer dismiss deferred until safe exit / next frame
-	runningInputSafeExit    bool   // guards safe-exit convergence against re-entrancy
-	retryPending            bool   // legacy retry for platforms without Occlusion
-	ownFrameAsked           bool   // a visual check is coalesced into the next Frame
-	discreteInputPending    bool   // discrete input completed without a commit yet (ADR-092)
-	fullDirtySeq            uint64 // monotonic count of non-paintOnly/non-animOnly dirty requests (ADR-092)
-	cancelOcclusionRetry    func()
+	visualGen                  uint64 // generation last accepted by the surface
+	lastReceiptGen             uint64 // latest non-stale generation receipt seen on UI thread
+	visualStale                bool   // committed frame needs to be drawn
+	offThreadSurface           bool   // surface owned off-thread by threadedRenderExecutor
+	surfaceState               windowSurfaceState
+	surfaceGen                 uint64
+	surfaceRetries             int
+	cancelSurfaceRetry         func()
+	awaitingRecoveryPresent    bool
+	lastSurfaceErr             *GPUError
+	syncResizePending          bool
+	producingFrame             bool           // true while produceFrame is executing on the UI thread
+	reentrantFrameAsked        bool           // platform Frame arrived while produceFrame was running
+	pendingTrayClose           bool           // trayPanel.close() ran during produceFrame or input dispatch; finish reset on exit
+	pendingTrayCloseGen        uint64         // closeGen captured when pendingTrayClose was armed
+	inputDispatchDepth         int            // nesting depth of synchronous raw input execution on this window
+	inputHitLocked             bool           // true after pre-hit discrete flush until outermost input completes
+	deferredInputFrame         bool           // platform RequestFrame or Frame arrived during input dispatch; flush at safe exit
+	pendingModalDismiss        bool           // modal block multi-layer dismiss deferred until safe exit / next frame
+	runningInputSafeExit       bool           // guards safe-exit convergence against re-entrancy
+	hideGeneration             uint64         // increments whenever Hide or trayPanel.close commits hidden = true
+	pendingInputs              []pendingInput // cold FIFO of re-entrant raw inputs deferred while busy
+	drainingPendingInputs      bool           // true while draining pendingInputs at safe exit
+	pendingInputContinueQueued bool           // App.post continuation already armed for remaining FIFO items
+	committingCompositionDepth int            // nesting depth of Hide/IME synchronous CommitComposition
+	nativeEditDepth            int            // nesting depth of Preedit/ReplaceText/SelectText native edit batches
+	imeCommitPending           bool           // true between composition-clearing Preedit("", 0) and synchronous commit
+	activeCancelMask           uint8          // bitmask of pointer buttons synchronously canceled mid-dispatch
+	activeDispatchAborted      bool           // true when Hide or modal block invalidated active input dispatch
+	retryPending               bool           // legacy retry for platforms without Occlusion
+	ownFrameAsked              bool           // a visual check is coalesced into the next Frame
+	discreteInputPending       bool           // discrete input completed without a commit yet (ADR-092)
+	fullDirtySeq               uint64         // monotonic count of non-paintOnly/non-animOnly dirty requests (ADR-092)
+	cancelOcclusionRetry       func()
 
 	// hidden is Window.Hide (or WindowOptions.Hidden) until Activate;
 	// platHidden is whether the platform has hidden the window, which
@@ -615,7 +624,9 @@ func (w *windowRuntime) canProduceSyncFrame() bool {
 }
 
 func (w *windowRuntime) isBusyForAgent() bool {
-	return w != nil && (w.producingFrame || w.building || w.commitPhase != phaseIdle || w.inInputDispatch())
+	return w != nil && (w.producingFrame || w.building || w.commitPhase != phaseIdle ||
+		w.inInputDispatch() || w.runningInputSafeExit || w.drainingPendingInputs ||
+		len(w.pendingInputs) > 0 || w.hasPrioritySafeExitInterrupt())
 }
 
 func (w *windowRuntime) deferInputOrFrame() {
@@ -640,6 +651,8 @@ func (w *windowRuntime) enterInputDispatch(allowPreHitFlush bool) inputDispatchS
 	w.inputDispatchDepth++
 	if outer {
 		w.inputHitLocked = !allowPreHitFlush
+		w.activeDispatchAborted = false
+		w.activeCancelMask = 0
 	} else if !allowPreHitFlush {
 		w.inputHitLocked = true
 	}
@@ -679,7 +692,12 @@ func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
 	}
 	if scope.outer {
 		w.inputHitLocked = false
+		w.activeDispatchAborted = false
+		w.activeCancelMask = 0
 		w.runInputSafeExit()
+		if !w.runningInputSafeExit && !w.closed && len(w.waiters) > 0 {
+			w.resolveWaiters()
+		}
 	} else if w.producingFrame {
 		w.inputHitLocked = scope.prevLocked
 	}
@@ -690,6 +708,11 @@ func (w *windowRuntime) clearDeferredSafeExitState() {
 	w.pendingModalDismiss = false
 	w.pendingTrayClose = false
 	w.pendingTrayCloseGen = 0
+	w.pendingInputContinueQueued = false
+	w.activeDispatchAborted = false
+	w.activeCancelMask = 0
+	w.imeCommitPending = false
+	w.dropPendingInputs()
 	if p := w.trayPanel; p != nil {
 		p.pendingOpen = false
 		p.pendingRefit = false
@@ -707,6 +730,9 @@ func (w *windowRuntime) abortInputSafeExit() {
 
 func (w *windowRuntime) finishInputSafeExit() {
 	w.runningInputSafeExit = false
+	if !w.closed && len(w.waiters) > 0 {
+		w.resolveWaiters()
+	}
 }
 
 func (w *windowRuntime) needsDelayedFrameRequest() bool {
@@ -721,13 +747,7 @@ func (w *windowRuntime) hasPendingSafeExitWork() bool {
 	if w == nil {
 		return false
 	}
-	if w.deferredInputFrame || w.pendingTrayClose || w.pendingModalDismiss {
-		return true
-	}
-	if p := w.trayPanel; p != nil && !p.destroyed && (p.pendingOpen || (p.pendingRefit && p.open)) {
-		return true
-	}
-	return false
+	return w.deferredInputFrame || len(w.pendingInputs) > 0 || w.hasPrioritySafeExitInterrupt()
 }
 
 func (w *windowRuntime) drainPendingTrayCloses() {
@@ -768,47 +788,18 @@ func (w *windowRuntime) runInputSafeExit() {
 }
 
 func (w *windowRuntime) runInputSafeExitBody() {
-	for range 8 {
-		progressed := false
-		if w.pendingTrayClose {
-			if p := w.trayPanel; p != nil && p.pendingOpen {
-				w.pendingTrayClose = false
-				w.pendingTrayCloseGen = 0
-			} else if !w.closed && !w.producingFrame && !w.building && w.commitPhase == phaseIdle {
-				w.drainPendingTrayCloses()
-				progressed = true
-			}
-		}
-		if p := w.trayPanel; p != nil && !p.destroyed && !w.closed && !w.producingFrame && !w.building && w.commitPhase == phaseIdle {
-			if p.pendingOpen {
-				anchor := p.fitAnchor
-				p.pendingOpen = false
-				p.needsCloseReset = false
-				p.openAt(anchor)
-				progressed = true
-			} else if p.pendingRefit && p.open {
-				p.pendingRefit = false
-				p.openAt(p.fitAnchor)
-				progressed = true
-			}
-		}
-		if w.pendingModalDismiss && !w.closed && !w.producingFrame && !w.building && w.commitPhase == phaseIdle && !w.frozenTrayPanel() {
-			w.pendingModalDismiss = false
-			w.convergeModalDismiss()
-			progressed = true
-		}
-		if !progressed {
-			break
-		}
+	w.drainPrioritySafeExitInterrupts()
+	w.drainPendingInputsAtSafeExit()
+	if !w.pendingInputContinueQueued && !w.drainingPendingInputs {
+		w.drainPrioritySafeExitInterrupts()
 	}
+	w.activeDispatchAborted = false
+	w.activeCancelMask = 0
 	if w.deferredInputFrame {
 		w.deferredInputFrame = false
 		if !w.closed && !w.frozenTrayPanel() && w.needsDelayedFrameRequest() {
 			w.requestPlatformFrame()
 		}
-	}
-	if !w.closed && len(w.waiters) > 0 {
-		w.resolveWaiters()
 	}
 }
 
@@ -867,14 +858,25 @@ func (w *windowRuntime) markDiscreteInput(before discreteInputMarks) {
 // prepareDiscreteInput flushes any stale logical state left by an earlier
 // discrete input and verifies the window remains open with a presented frame.
 func (w *windowRuntime) prepareDiscreteInput() (discreteInputMarks, bool) {
-	if w.presented == nil || w.closed {
-		return discreteInputMarks{}, false
+	marks, _, ok := w.preparePointerDiscreteInput()
+	return marks, ok
+}
+
+func (w *windowRuntime) preparePointerDiscreteInput() (discreteInputMarks, discreteFlushScope, bool) {
+	if w.presented == nil || w.isClosingOrClosed() {
+		return discreteInputMarks{}, discreteFlushScope{}, false
 	}
-	w.flushDiscreteInput()
-	if w.presented == nil || w.closed || w.hidden || w.frozenTrayPanel() {
-		return discreteInputMarks{}, false
+	var flushScope discreteFlushScope
+	if w.discreteInputPending && w.hasPendingDiscreteFlush() &&
+		!w.producingFrame && !w.building && !w.isInputFrameLocked() &&
+		!w.frozenTrayPanel() && !w.composing {
+		flushScope = w.captureDiscreteFlushScope()
+		w.flushDiscreteInput()
 	}
-	return w.discreteFlushSnapshot(), true
+	if w.presented == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() {
+		return discreteInputMarks{}, flushScope, false
+	}
+	return w.discreteFlushSnapshot(), flushScope, true
 }
 
 func (w *windowRuntime) hasPendingDiscreteFlush() bool {
@@ -889,7 +891,7 @@ func (w *windowRuntime) flushDiscreteInput() {
 	if !w.discreteInputPending || !w.hasPendingDiscreteFlush() {
 		return
 	}
-	if w.producingFrame || w.building || w.isInputFrameLocked() || w.closed || w.frozenTrayPanel() || w.composing {
+	if w.producingFrame || w.building || w.isInputFrameLocked() || w.isClosingOrClosed() || w.frozenTrayPanel() || w.composing {
 		return
 	}
 	if frameMetricsEnabled {
@@ -941,16 +943,27 @@ func (w *windowRuntime) finishProduceFrame() {
 	}
 	if w.reentrantFrameAsked {
 		w.reentrantFrameAsked = false
-		if !w.closed && !w.frozenTrayPanel() && w.needsDelayedFrameRequest() {
-			w.requestPlatformFrame()
+		if !w.inInputDispatch() && len(w.pendingInputs) == 0 && !w.hasPrioritySafeExitInterrupt() {
+			if !w.closed && !w.frozenTrayPanel() && w.needsDelayedFrameRequest() {
+				w.requestPlatformFrame()
+			}
+		} else if !w.closed {
+			w.deferredInputFrame = true
 		}
 	}
 	if !w.inInputDispatch() && !w.closed && w.commitPhase == phaseIdle && !w.building {
-		w.runInputSafeExit()
+		if w.hasPendingSafeExitWork() {
+			w.runInputSafeExit()
+		} else if len(w.waiters) > 0 {
+			w.resolveWaiters()
+		}
 	}
 }
 
 func (w *windowRuntime) produceFrameBody(submit bool) {
+	if !w.inInputDispatch() && w.nativeEditDepth == 0 && w.committingCompositionDepth == 0 {
+		w.imeCommitPending = false
+	}
 	w.flushGeometryChange()
 	var signal time.Time
 	if frameMetricsEnabled && submit {
@@ -1795,7 +1808,11 @@ drain:
 		w.trayPanel.noteCommittedFitHeight(f)
 	}
 	if prevPhase == phaseIdle {
-		w.resolveWaiters()
+		if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
+			w.runInputSafeExit()
+		} else {
+			w.resolveWaiters()
+		}
 	}
 }
 
@@ -2253,6 +2270,11 @@ func (w *windowRuntime) closeRuntime() {
 	}
 	w.geometryDirty = false
 	w.headlessReqs = nil
+	w.dropPendingInputs()
+	w.pendingInputContinueQueued = false
+	w.imeCommitPending = false
+	w.activeCancelMask = 0
+	w.activeDispatchAborted = false
 	w.cancelDrag()
 	w.cancelTextClick()
 	if len(w.lastHosts) > 0 {

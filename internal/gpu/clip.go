@@ -360,7 +360,7 @@ func (c *Context) prepareMaskTexture(needMasks int) error {
 	for h < needRows {
 		h = min(h*2, maxImageSize)
 	}
-	tex := c.device.CreateTexture(webgpu.TextureDescriptor{
+	tex := c.draw.CreateTexture(webgpu.TextureDescriptor{
 		Label:  "clip masks",
 		Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding,
 		Size:   webgpu.Extent3D{Width: clipMaskTexWidth, Height: uint32(h), DepthOrArrayLayers: 1},
@@ -370,17 +370,17 @@ func (c *Context) prepareMaskTexture(needMasks int) error {
 		return c.faultOr("gpu: clip mask texture creation failed")
 	}
 	if err := c.fault(); err != nil {
-		c.device.ReleaseTexture(tex)
+		c.draw.ReleaseTexture(tex)
 		return err
 	}
-	view := c.device.CreateTextureView(tex)
+	view := c.draw.CreateTextureView(tex)
 	if view == 0 {
-		c.device.ReleaseTexture(tex)
+		c.draw.ReleaseTexture(tex)
 		return c.faultOr("gpu: clip mask view creation failed")
 	}
 	if err := c.fault(); err != nil {
-		c.device.ReleaseTextureView(view)
-		c.device.ReleaseTexture(tex)
+		c.draw.ReleaseTextureView(view)
+		c.draw.ReleaseTexture(tex)
 		return err
 	}
 	c.releaseMaskTexture()
@@ -407,7 +407,7 @@ func (c *Context) uploadMaskTexture() {
 		copy(c.clipMaskData[base+12:base+16], m.meta[:])
 	}
 	clear(c.clipMaskData[n*clipMaskItemFloat : floats])
-	c.device.WriteTexture(
+	c.draw.WriteTexture(
 		webgpu.TextureCopy{Texture: c.maskTex},
 		bytesOf(c.clipMaskData),
 		webgpu.TextureDataLayout{BytesPerRow: clipMaskRowFloats * 4, RowsPerImage: uint32(rows)},
@@ -417,11 +417,11 @@ func (c *Context) uploadMaskTexture() {
 
 func (c *Context) releaseMaskTexture() {
 	if c.maskTexView != 0 {
-		c.device.ReleaseTextureView(c.maskTexView)
+		c.draw.ReleaseTextureView(c.maskTexView)
 		c.maskTexView = 0
 	}
 	if c.maskTex != 0 {
-		c.device.ReleaseTexture(c.maskTex)
+		c.draw.ReleaseTexture(c.maskTex)
 		c.maskTex = 0
 	}
 	c.maskTexHeight = 0
@@ -433,7 +433,7 @@ func (c *Context) releaseMaskTexture() {
 func (c *Context) invalidateMaskBindGroups() {
 	c.pageGroups = c.pageGroups[:0]
 	if c.mainGroup != 0 {
-		c.device.ReleaseBindGroup(c.mainGroup)
+		c.draw.ReleaseBindGroup(c.mainGroup)
 		c.mainGroup = 0
 	}
 	c.mainGen = 0

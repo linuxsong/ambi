@@ -840,27 +840,27 @@ func TestBatchPrepareZeroAllocsSteadyState(t *testing.T) {
 			if err := c.prepare(sc, r, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
 				t.Fatal(err)
 			}
-			enc := c.device.CreateCommandEncoder()
+			enc := c.draw.CreateCommandEncoder()
 			if err := c.encode(enc, view, webgpu.TextureFormatRGBA8Unorm, sc.Width, sc.Height, sc); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.submit(enc); err != nil {
 				t.Fatal(err)
 			}
-			c.device.ReleaseCommandEncoder(enc)
+			c.draw.ReleaseCommandEncoder(enc)
 		}
 		if allocs := testing.AllocsPerRun(50, func() {
 			if err := c.prepare(sc, r, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
 				t.Fatal(err)
 			}
-			enc := c.device.CreateCommandEncoder()
+			enc := c.draw.CreateCommandEncoder()
 			if err := c.encode(enc, view, webgpu.TextureFormatRGBA8Unorm, sc.Width, sc.Height, sc); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.submit(enc); err != nil {
 				t.Fatal(err)
 			}
-			c.device.ReleaseCommandEncoder(enc)
+			c.draw.ReleaseCommandEncoder(enc)
 		}); allocs != 0 {
 			t.Fatalf("steady-state full frame (%s) allocs = %v, want 0", name, allocs)
 		}

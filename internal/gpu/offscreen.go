@@ -29,7 +29,7 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 	}
 	if err := c.fault(); err != nil {
 		return nil, c.stageDeviceErr(err)
-	} else if c.device != nil && c.device.DeviceLost() {
+	} else if c.draw != nil && c.draw.DeviceLost() {
 		return nil, webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("gpu: device lost"))
 	}
 	if sc == nil {
@@ -40,7 +40,7 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 		return nil, sceneContentErr(fmt.Errorf("gpu: invalid image size %dx%d", w, h))
 	}
 	if err := c.prepare(sc, raster, w, h, format); err != nil {
-		if c.device != nil && (c.device.DeviceLost() || c.device.Fault() != nil) {
+		if c.draw != nil && (c.draw.DeviceLost() || c.draw.Fault() != nil) {
 			return nil, c.stageDeviceErr(err)
 		}
 		return nil, err
@@ -52,7 +52,7 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 		}
 	}()
 	size := webgpu.Extent3D{Width: uint32(w), Height: uint32(h), DepthOrArrayLayers: 1}
-	tex := c.device.CreateTexture(webgpu.TextureDescriptor{
+	tex := c.draw.CreateTexture(webgpu.TextureDescriptor{
 		Label:  "offscreen",
 		Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
 		Size:   size,
@@ -61,33 +61,33 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 	if tex == 0 {
 		return nil, c.faultOr("gpu: offscreen texture creation failed")
 	}
-	defer c.device.ReleaseTexture(tex)
-	view := c.device.CreateTextureView(tex)
+	defer c.draw.ReleaseTexture(tex)
+	view := c.draw.CreateTextureView(tex)
 	if view == 0 {
 		return nil, c.faultOr("gpu: offscreen view creation failed")
 	}
-	defer c.device.ReleaseTextureView(view)
+	defer c.draw.ReleaseTextureView(view)
 
 	// Buffer copies need 256-byte aligned rows.
 	stride := (w*4 + 255) &^ 255
 	bufSize := uint64(stride * h)
-	buf := c.device.CreateBuffer(webgpu.BufferDescriptor{
+	buf := c.draw.CreateBuffer(webgpu.BufferDescriptor{
 		Label: "readback", Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: bufSize,
 	})
 	if buf == 0 {
 		return nil, c.faultOr("gpu: readback buffer creation failed")
 	}
-	defer c.device.ReleaseBuffer(buf)
+	defer c.draw.ReleaseBuffer(buf)
 
-	enc := c.device.CreateCommandEncoder()
+	enc := c.draw.CreateCommandEncoder()
 	if enc == 0 {
 		return nil, c.faultOr("gpu: command encoder creation failed")
 	}
-	defer c.device.ReleaseCommandEncoder(enc)
+	defer c.draw.ReleaseCommandEncoder(enc)
 	if err := c.encode(enc, view, format, w, h, sc); err != nil {
 		return nil, err
 	}
-	c.device.CopyTextureToBuffer(enc,
+	c.draw.CopyTextureToBuffer(enc,
 		webgpu.TextureCopy{Texture: tex},
 		webgpu.BufferCopy{Layout: webgpu.TextureDataLayout{BytesPerRow: uint32(stride), RowsPerImage: uint32(h)}, Buffer: buf},
 		size)
@@ -101,7 +101,7 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 
 	var img *image.RGBA
 	var mapError error
-	c.device.MapRead(buf, 0, bufSize, func(data []byte, err error) {
+	c.draw.MapRead(buf, 0, bufSize, func(data []byte, err error) {
 		mapError = err
 		if err != nil {
 			return

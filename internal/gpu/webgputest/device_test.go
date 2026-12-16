@@ -178,19 +178,19 @@ func TestStrictPipelineLayoutValidation(t *testing.T) {
 
 	bgl0 := d.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
 		EntryCount: 1,
-		Entries: [2]webgpu.BindGroupLayoutEntry{
+		Entries: [4]webgpu.BindGroupLayoutEntry{
 			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
 		},
 	})
 	bgl1Tex := d.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
 		EntryCount: 1,
-		Entries: [2]webgpu.BindGroupLayoutEntry{
+		Entries: [4]webgpu.BindGroupLayoutEntry{
 			{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
 		},
 	})
 	bgl1TexSamp := d.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
 		EntryCount: 2,
-		Entries: [2]webgpu.BindGroupLayoutEntry{
+		Entries: [4]webgpu.BindGroupLayoutEntry{
 			{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleFloat},
 			{Binding: 1, Visibility: webgpu.ShaderStageFragment, Sampler: webgpu.SamplerBindingFiltering},
 		},
@@ -270,11 +270,11 @@ func TestStrictPipelineLayoutValidation(t *testing.T) {
 
 	// Invalid BindGroupLayout descriptors are rejected without leaking handles.
 	invalidDescs := []webgpu.BindGroupLayoutDescriptor{
-		{EntryCount: 3},
-		{EntryCount: 1, Entries: [2]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStage(0x80), Buffer: webgpu.BufferBindingUniform}}},
-		{EntryCount: 1, Entries: [2]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleType(3)}}},
-		{EntryCount: 1, Entries: [2]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStageFragment}}},
-		{EntryCount: 2, Entries: [2]webgpu.BindGroupLayoutEntry{
+		{EntryCount: 5},
+		{EntryCount: 1, Entries: [4]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStage(0x80), Buffer: webgpu.BufferBindingUniform}}},
+		{EntryCount: 1, Entries: [4]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleType(3)}}},
+		{EntryCount: 1, Entries: [4]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStageFragment}}},
+		{EntryCount: 2, Entries: [4]webgpu.BindGroupLayoutEntry{
 			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
 			{Binding: 0, Visibility: webgpu.ShaderStageFragment, Sampler: webgpu.SamplerBindingFiltering},
 		}},
@@ -294,7 +294,7 @@ func TestStrictPipelineLayoutValidation(t *testing.T) {
 	clean.Strict = true
 	validDescs := []webgpu.BindGroupLayoutDescriptor{
 		{EntryCount: 0},
-		{EntryCount: 1, Entries: [2]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: 0, Buffer: webgpu.BufferBindingUniform}}},
+		{EntryCount: 1, Entries: [4]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: 0, Buffer: webgpu.BufferBindingUniform}}},
 	}
 	for i, desc := range validDescs {
 		bgl := clean.CreateBindGroupLayout(desc)
@@ -329,5 +329,282 @@ func TestStrictPipelineLayoutValidation(t *testing.T) {
 	d.Close()
 	if len(d.Violations) != beforeClose+1 || !strings.Contains(d.Violations[beforeClose].Error(), "leaked PipelineLayout") {
 		t.Fatalf("close violations = %v", d.Violations[beforeClose:])
+	}
+}
+
+func TestStorageBufferAndFourEntryBindGroupLayout(t *testing.T) {
+	if webgpu.BufferUsageStorage != 0x80 {
+		t.Fatalf("BufferUsageStorage = %#x, want 0x80", uint64(webgpu.BufferUsageStorage))
+	}
+
+	d := New()
+	d.Strict = true
+
+	ubuf := d.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 16})
+	sbuf := d.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageStorage | webgpu.BufferUsageCopyDestination, Size: 64})
+	tex := d.CreateTexture(webgpu.TextureDescriptor{Usage: webgpu.TextureUsageTextureBinding, Size: webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm})
+	view := d.CreateTextureView(tex)
+	rtTex := d.CreateTexture(webgpu.TextureDescriptor{Usage: webgpu.TextureUsageRenderAttachment, Size: webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm})
+	rtView := d.CreateTextureView(rtTex)
+	samp := d.CreateSampler(webgpu.SamplerDescriptor{})
+	mod := d.CreateShaderModule(webgpu.ShaderModuleDescriptor{})
+
+	bgl4 := d.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+		Label:      "four-entry",
+		EntryCount: 4,
+		Entries: [4]webgpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+			{Binding: 1, Visibility: webgpu.ShaderStageVertex | webgpu.ShaderStageFragment, Buffer: webgpu.BufferBindingReadOnlyStorage},
+			{Binding: 2, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleFloat},
+			{Binding: 3, Visibility: webgpu.ShaderStageFragment, Sampler: webgpu.SamplerBindingFiltering},
+		},
+	})
+	if bgl4 == 0 {
+		t.Fatalf("4-entry CreateBindGroupLayout failed: %v", d.Violations)
+	}
+	pl := d.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{BindGroupLayoutCount: 1, BindGroupLayouts: [2]webgpu.BindGroupLayout{bgl4}})
+	pipe := d.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{Layout: pl, Module: mod})
+
+	bgFull := d.CreateBindGroup(webgpu.BindGroupDescriptor{
+		Layout:     bgl4,
+		EntryCount: 4,
+		Entries: [4]webgpu.BindGroupEntry{
+			{Binding: 0, Buffer: ubuf, Size: 16},
+			{Binding: 1, Buffer: sbuf, Offset: 0, Size: webgpu.WholeSize},
+			{Binding: 2, TextureView: view},
+			{Binding: 3, Sampler: samp},
+		},
+	})
+	bgSliced := d.CreateBindGroup(webgpu.BindGroupDescriptor{
+		Layout:     bgl4,
+		EntryCount: 4,
+		Entries: [4]webgpu.BindGroupEntry{
+			{Binding: 0, Buffer: ubuf, Size: 16},
+			{Binding: 1, Buffer: sbuf, Offset: 16, Size: 48},
+			{Binding: 2, TextureView: view},
+			{Binding: 3, Sampler: samp},
+		},
+	})
+	if bgFull == 0 || bgSliced == 0 {
+		t.Fatalf("valid storage BindGroups failed: %v", d.Violations)
+	}
+
+	enc := d.CreateCommandEncoder()
+	rp := d.BeginRenderPass(enc, webgpu.RenderPassDescriptor{ColorAttachment: webgpu.RenderPassColorAttachment{View: rtView}})
+	d.SetPipeline(rp, pipe)
+	d.SetBindGroup(rp, 0, bgFull)
+	d.Draw(rp, 6, 1, 0, 0)
+	d.SetBindGroup(rp, 0, bgSliced)
+	d.Draw(rp, 6, 1, 0, 0)
+	d.EndRenderPass(rp)
+	cmd := d.Finish(enc)
+	d.Submit(cmd)
+	d.ReleaseCommandBuffer(cmd)
+	d.ReleaseCommandEncoder(enc)
+	d.ReleaseBindGroup(bgFull)
+	d.ReleaseBindGroup(bgSliced)
+	d.ReleaseRenderPipeline(pipe)
+	d.ReleasePipelineLayout(pl)
+	d.ReleaseBindGroupLayout(bgl4)
+	d.ReleaseShaderModule(mod)
+	d.ReleaseSampler(samp)
+	d.ReleaseTextureView(rtView)
+	d.ReleaseTexture(rtTex)
+	d.ReleaseTextureView(view)
+	d.ReleaseTexture(tex)
+	d.ReleaseBuffer(sbuf)
+	d.ReleaseBuffer(ubuf)
+	d.Close()
+	if d.Fault() != nil || len(d.Violations) != 0 {
+		t.Fatalf("valid storage bind group flow failed: fault=%v violations=%v", d.Fault(), d.Violations)
+	}
+
+	// Negative tests: invalid 4-entry layouts and mismatched/illegal storage bindings.
+	neg := New()
+	neg.Strict = true
+	negU := neg.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform, Size: 16})
+	negS := neg.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageStorage, Size: 32})
+	negTex := neg.CreateTexture(webgpu.TextureDescriptor{Usage: webgpu.TextureUsageTextureBinding, Size: webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm})
+	negView := neg.CreateTextureView(negTex)
+	negSamp := neg.CreateSampler(webgpu.SamplerDescriptor{})
+
+	bglStorageOnly := neg.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+		EntryCount: 1,
+		Entries: [4]webgpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingReadOnlyStorage},
+		},
+	})
+	bglUniformOnly := neg.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+		EntryCount: 1,
+		Entries: [4]webgpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+		},
+	})
+	bglTwo := neg.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+		EntryCount: 2,
+		Entries: [4]webgpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+			{Binding: 1, Visibility: webgpu.ShaderStageFragment, Buffer: webgpu.BufferBindingReadOnlyStorage},
+		},
+	})
+
+	badLayouts := []struct {
+		name string
+		desc webgpu.BindGroupLayoutDescriptor
+	}{
+		{"entry_count_5", webgpu.BindGroupLayoutDescriptor{EntryCount: 5}},
+		{"duplicate_0_and_3", webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 4,
+			Entries: [4]webgpu.BindGroupLayoutEntry{
+				{Binding: 2, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+				{Binding: 1, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingReadOnlyStorage},
+				{Binding: 3, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleFloat},
+				{Binding: 2, Visibility: webgpu.ShaderStageFragment, Sampler: webgpu.SamplerBindingFiltering},
+			},
+		}},
+		{"storage_plus_sampler_kind", webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 1,
+			Entries: [4]webgpu.BindGroupLayoutEntry{
+				{Binding: 0, Visibility: webgpu.ShaderStageFragment, Buffer: webgpu.BufferBindingReadOnlyStorage, Sampler: webgpu.SamplerBindingFiltering},
+			},
+		}},
+		{"invalid_buffer_binding_type", webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 1,
+			Entries: [4]webgpu.BindGroupLayoutEntry{
+				{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingType(99)},
+			},
+		}},
+	}
+	for _, tc := range badLayouts {
+		before := len(neg.Violations)
+		if got := neg.CreateBindGroupLayout(tc.desc); got != 0 {
+			t.Fatalf("%s: got handle %d, want 0", tc.name, got)
+		}
+		if len(neg.Violations) != before+1 {
+			t.Fatalf("%s: violations = %v", tc.name, neg.Violations[before:])
+		}
+	}
+
+	badGroups := []struct {
+		name string
+		desc webgpu.BindGroupDescriptor
+	}{
+		{"uniform_buffer_in_storage_slot", webgpu.BindGroupDescriptor{
+			Layout: bglStorageOnly, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: negU, Size: 16}},
+		}},
+		{"storage_buffer_in_uniform_slot", webgpu.BindGroupDescriptor{
+			Layout: bglUniformOnly, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: negS, Size: 16}},
+		}},
+		{"texture_in_storage_slot", webgpu.BindGroupDescriptor{
+			Layout: bglStorageOnly, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, TextureView: negView}},
+		}},
+		{"multiple_resources_in_entry", webgpu.BindGroupDescriptor{
+			Layout: bglStorageOnly, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: negS, Size: 16, TextureView: negView}},
+		}},
+		{"duplicate_group_binding", webgpu.BindGroupDescriptor{
+			Layout: bglTwo, EntryCount: 2,
+			Entries: [4]webgpu.BindGroupEntry{
+				{Binding: 0, Buffer: negU, Size: 16},
+				{Binding: 0, Buffer: negS, Size: 32},
+			},
+		}},
+		{"unknown_binding_number", webgpu.BindGroupDescriptor{
+			Layout: bglStorageOnly, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 7, Buffer: negS, Size: 32}},
+		}},
+		{"zero_buffer_size", webgpu.BindGroupDescriptor{
+			Layout: bglStorageOnly, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: negS, Size: 0}},
+		}},
+		{"offset_exceeds_buffer_wholesize", webgpu.BindGroupDescriptor{
+			Layout: bglStorageOnly, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: negS, Offset: 32, Size: webgpu.WholeSize}},
+		}},
+		{"range_exceeds_buffer_size", webgpu.BindGroupDescriptor{
+			Layout: bglStorageOnly, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: negS, Offset: 16, Size: 20}},
+		}},
+		{"entry_count_mismatch", webgpu.BindGroupDescriptor{
+			Layout: bglTwo, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: negU, Size: 16}},
+		}},
+	}
+	for _, tc := range badGroups {
+		before := len(neg.Violations)
+		if got := neg.CreateBindGroup(tc.desc); got != 0 {
+			t.Fatalf("%s: got handle %d, want 0", tc.name, got)
+		}
+		if len(neg.Violations) != before+1 {
+			t.Fatalf("%s: violations = %v", tc.name, neg.Violations[before:])
+		}
+	}
+
+	wantViolations := len(badLayouts) + len(badGroups)
+	neg.ReleaseBindGroupLayout(bglTwo)
+	neg.ReleaseBindGroupLayout(bglUniformOnly)
+	neg.ReleaseBindGroupLayout(bglStorageOnly)
+	neg.ReleaseSampler(negSamp)
+	neg.ReleaseTextureView(negView)
+	neg.ReleaseTexture(negTex)
+	neg.ReleaseBuffer(negS)
+	neg.ReleaseBuffer(negU)
+	neg.Close()
+	if len(neg.Violations) != wantViolations {
+		t.Fatalf("unexpected close/leak violations: got %d (%v), want %d", len(neg.Violations), neg.Violations, wantViolations)
+	}
+}
+
+func TestInferredAndEmptyExplicitBindGroupLayouts(t *testing.T) {
+	// 1. Inferred BindGroupLayout(pipe, 0) allows valid non-empty BindGroup with zero violations.
+	for _, strict := range []bool{false, true} {
+		d := New()
+		d.Strict = strict
+		mod := d.CreateShaderModule(webgpu.ShaderModuleDescriptor{})
+		pipe := d.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{Module: mod})
+		buf := d.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform, Size: 16})
+		bgl := d.BindGroupLayout(pipe, 0)
+		bg := d.CreateBindGroup(webgpu.BindGroupDescriptor{
+			Layout:     bgl,
+			EntryCount: 1,
+			Entries:    [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: buf, Size: 16}},
+		})
+		if bg == 0 {
+			t.Fatalf("strict=%v: CreateBindGroup with inferred layout failed: %v", strict, d.Violations)
+		}
+		d.ReleaseBindGroup(bg)
+		d.ReleaseBindGroupLayout(bgl)
+		d.ReleaseBuffer(buf)
+		d.ReleaseRenderPipeline(pipe)
+		d.ReleaseShaderModule(mod)
+		d.Close()
+		if len(d.Violations) != 0 {
+			t.Fatalf("strict=%v: violations = %v", strict, d.Violations)
+		}
+	}
+
+	// 2. Explicit 0-entry BindGroupLayout rejects non-empty BindGroup with a violation.
+	d := New()
+	d.Strict = true
+	emptyBGL := d.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{EntryCount: 0})
+	buf := d.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform, Size: 16})
+	if bg := d.CreateBindGroup(webgpu.BindGroupDescriptor{
+		Layout:     emptyBGL,
+		EntryCount: 1,
+		Entries:    [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: buf, Size: 16}},
+	}); bg != 0 {
+		t.Fatalf("non-empty BindGroup against explicit 0-entry layout returned %d, want 0", bg)
+	}
+	if len(d.Violations) != 1 || !strings.Contains(d.Violations[0].Error(), "layout expects 0") {
+		t.Fatalf("violations = %v, want single count mismatch violation", d.Violations)
+	}
+	d.ReleaseBuffer(buf)
+	d.ReleaseBindGroupLayout(emptyBGL)
+	d.Close()
+	if len(d.Violations) != 1 {
+		t.Fatalf("close violations = %v, want only the 1 mismatch violation", d.Violations)
 	}
 }

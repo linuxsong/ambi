@@ -666,7 +666,7 @@ func TestSurfaceConfigurePostPipelineValidator(t *testing.T) {
 		old := s.nativeHandle()
 		d.Acquisitions = []webgputest.Acquisition{{Status: webgpu.SurfaceStatusLost}}
 		d.Calls = nil
-		c.device = &hookDevice{Device: d, onRelease: func(h webgpu.Surface) {
+		c.setDeviceForTest(&hookDevice{Device: d, onRelease: func(h webgpu.Surface) {
 			if h != old {
 				return
 			}
@@ -682,7 +682,7 @@ func TestSurfaceConfigurePostPipelineValidator(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Error("Abandon blocked behind ReleaseSurface")
 			}
-		}}
+		}})
 		err := s.Render(surfaceFrame(), nil)
 		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageSurface {
 			t.Fatalf("Render = %v, want surface failure", err)
@@ -1058,7 +1058,7 @@ func TestSurfaceRecreateCapabilities(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c, d := recordingContext(t)
 			dev := &replacementCapsDevice{d, webgpu.SurfaceCapabilities{Formats: bgra, AlphaModes: tc.initial}}
-			c.device = dev
+			c.setDeviceForTest(dev)
 			s := recordingSurface(t, c, 32, 32)
 			old := s.nativeHandle()
 			dev.caps = webgpu.SurfaceCapabilities{Formats: tc.formats, AlphaModes: tc.modes}

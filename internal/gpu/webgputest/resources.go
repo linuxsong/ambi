@@ -10,6 +10,7 @@ func (d *Device) CreateBuffer(b webgpu.BufferDescriptor) webgpu.Buffer {
 	id := d.create("CreateBuffer", "Buffer", b)
 	if id != 0 {
 		d.live[id].size = b.Size
+		d.live[id].bufferUsage = b.Usage
 	}
 	return webgpu.Buffer(id)
 }
@@ -44,9 +45,13 @@ func (d *Device) CreateBindGroupLayout(desc webgpu.BindGroupLayoutDescriptor) we
 		d.violation("bind group layout has %d entries", desc.EntryCount)
 		return 0
 	}
-	if desc.EntryCount == 2 && desc.Entries[0].Binding == desc.Entries[1].Binding {
-		d.violation("bind group layout has duplicate binding %d", desc.Entries[0].Binding)
-		return 0
+	for i := 0; i < int(desc.EntryCount); i++ {
+		for j := i + 1; j < int(desc.EntryCount); j++ {
+			if desc.Entries[i].Binding == desc.Entries[j].Binding {
+				d.violation("bind group layout has duplicate binding %d", desc.Entries[i].Binding)
+				return 0
+			}
+		}
 	}
 	for _, e := range desc.Entries[:desc.EntryCount] {
 		if e.Visibility&^(webgpu.ShaderStageVertex|webgpu.ShaderStageFragment) != 0 {
@@ -56,7 +61,7 @@ func (d *Device) CreateBindGroupLayout(desc webgpu.BindGroupLayoutDescriptor) we
 		kinds := 0
 		switch e.Buffer {
 		case webgpu.BufferBindingNone:
-		case webgpu.BufferBindingUniform:
+		case webgpu.BufferBindingUniform, webgpu.BufferBindingReadOnlyStorage:
 			kinds++
 		default:
 			d.violation("bind group layout entry %d has invalid buffer binding type %d", e.Binding, e.Buffer)
@@ -83,7 +88,15 @@ func (d *Device) CreateBindGroupLayout(desc webgpu.BindGroupLayoutDescriptor) we
 			return 0
 		}
 	}
-	return webgpu.BindGroupLayout(d.create("CreateBindGroupLayout", "BindGroupLayout", desc))
+	id := d.create("CreateBindGroupLayout", "BindGroupLayout", desc)
+	if id != 0 {
+		if r := d.live[id]; r != nil {
+			r.bglKnown = true
+			r.bglCount = desc.EntryCount
+			r.bglEntries = desc.Entries
+		}
+	}
+	return webgpu.BindGroupLayout(id)
 }
 
 func (d *Device) CreatePipelineLayout(desc webgpu.PipelineLayoutDescriptor) webgpu.PipelineLayout {
@@ -110,21 +123,114 @@ func (d *Device) BindGroupLayout(pipeline webgpu.RenderPipeline, index uint32) w
 }
 
 func (d *Device) CreateBindGroup(g webgpu.BindGroupDescriptor) webgpu.BindGroup {
-	d.require(uint64(g.Layout), "BindGroupLayout")
+	layoutRes := d.require(uint64(g.Layout), "BindGroupLayout")
 	if g.EntryCount > uint32(len(g.Entries)) {
 		d.violation("bind group has %d entries", g.EntryCount)
 		return 0
 	}
-	for _, e := range g.Entries[:g.EntryCount] {
+	entries := g.Entries[:g.EntryCount]
+	for i := range entries {
+		for j := i + 1; j < len(entries); j++ {
+			if entries[i].Binding == entries[j].Binding {
+				d.violation("bind group has duplicate binding %d", entries[i].Binding)
+				return 0
+			}
+		}
+		e := entries[i]
+		kinds := 0
+		if e.Buffer != 0 {
+			kinds++
+		}
+		if e.TextureView != 0 {
+			kinds++
+		}
+		if e.Sampler != 0 {
+			kinds++
+		}
+		if kinds == 0 {
+			d.violation("binding %d has no resource", e.Binding)
+			return 0
+		}
+		if kinds > 1 {
+			d.violation("binding %d specifies multiple resources", e.Binding)
+			return 0
+		}
 		switch {
 		case e.Buffer != 0:
-			d.require(uint64(e.Buffer), "Buffer")
+			bufRes := d.require(uint64(e.Buffer), "Buffer")
+			if bufRes == nil {
+				return 0
+			}
+			if e.Size == 0 {
+				d.violation("binding %d buffer size must be non-zero", e.Binding)
+				return 0
+			}
+			if e.Size == webgpu.WholeSize {
+				if e.Offset >= bufRes.size {
+					d.violation("binding %d offset %d out of range for buffer size %d", e.Binding, e.Offset, bufRes.size)
+					return 0
+				}
+			} else if e.Offset > bufRes.size || e.Size > bufRes.size-e.Offset {
+				d.violation("binding %d range [%d, +%d) exceeds buffer size %d", e.Binding, e.Offset, e.Size, bufRes.size)
+				return 0
+			}
 		case e.TextureView != 0:
-			d.require(uint64(e.TextureView), "TextureView")
+			if d.require(uint64(e.TextureView), "TextureView") == nil {
+				return 0
+			}
 		case e.Sampler != 0:
-			d.require(uint64(e.Sampler), "Sampler")
-		default:
-			d.violation("binding %d has no resource", e.Binding)
+			if d.require(uint64(e.Sampler), "Sampler") == nil {
+				return 0
+			}
+		}
+	}
+	if layoutRes != nil && layoutRes.bglKnown {
+		if g.EntryCount != layoutRes.bglCount {
+			d.violation("bind group has %d entries, layout expects %d", g.EntryCount, layoutRes.bglCount)
+			return 0
+		}
+		layoutEntries := layoutRes.bglEntries[:layoutRes.bglCount]
+		for _, e := range entries {
+			idx := -1
+			for j := range layoutEntries {
+				if layoutEntries[j].Binding == e.Binding {
+					idx = j
+					break
+				}
+			}
+			if idx < 0 {
+				d.violation("bind group binding %d not present in layout", e.Binding)
+				return 0
+			}
+			le := layoutEntries[idx]
+			switch le.Buffer {
+			case webgpu.BufferBindingUniform:
+				if e.Buffer == 0 {
+					d.violation("binding %d expects uniform buffer", e.Binding)
+					return 0
+				}
+				if bufRes := d.live[uint64(e.Buffer)]; bufRes != nil && bufRes.bufferUsage&webgpu.BufferUsageUniform == 0 {
+					d.violation("binding %d requires BufferUsageUniform, got usage %#x", e.Binding, uint64(bufRes.bufferUsage))
+					return 0
+				}
+			case webgpu.BufferBindingReadOnlyStorage:
+				if e.Buffer == 0 {
+					d.violation("binding %d expects read-only storage buffer", e.Binding)
+					return 0
+				}
+				if bufRes := d.live[uint64(e.Buffer)]; bufRes != nil && bufRes.bufferUsage&webgpu.BufferUsageStorage == 0 {
+					d.violation("binding %d requires BufferUsageStorage, got usage %#x", e.Binding, uint64(bufRes.bufferUsage))
+					return 0
+				}
+			}
+			if le.TextureSample != webgpu.TextureSampleNone && e.TextureView == 0 {
+				d.violation("binding %d expects texture view", e.Binding)
+				return 0
+			}
+			if le.Sampler != webgpu.SamplerBindingNone && e.Sampler == 0 {
+				d.violation("binding %d expects sampler", e.Binding)
+				return 0
+			}
 		}
 	}
 	id := d.create("CreateBindGroup", "BindGroup", g)

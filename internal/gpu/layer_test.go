@@ -574,7 +574,7 @@ func BenchmarkLayerComposite(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			c := newTestContext(b)
 			const w, h = 800, 600
-			tex := c.device.CreateTexture(webgpu.TextureDescriptor{
+			tex := c.draw.CreateTexture(webgpu.TextureDescriptor{
 				Usage:  webgpu.TextureUsageRenderAttachment,
 				Size:   webgpu.Extent3D{Width: w, Height: h, DepthOrArrayLayers: 1},
 				Format: webgpu.TextureFormatRGBA8Unorm,
@@ -582,12 +582,12 @@ func BenchmarkLayerComposite(b *testing.B) {
 			if tex == 0 {
 				b.Fatal(c.faultOr("gpu: benchmark render target creation failed"))
 			}
-			defer c.device.ReleaseTexture(tex)
-			view := c.device.CreateTextureView(tex)
+			defer c.draw.ReleaseTexture(tex)
+			view := c.draw.CreateTextureView(tex)
 			if view == 0 {
 				b.Fatal(c.faultOr("gpu: benchmark render target view creation failed"))
 			}
-			defer c.device.ReleaseTextureView(view)
+			defer c.draw.ReleaseTextureView(view)
 			var sc scene.Scene
 			draw := func(i int) {
 				sc.Reset(w, h, black)
@@ -607,7 +607,7 @@ func BenchmarkLayerComposite(b *testing.B) {
 				if err := c.prepare(&sc, nil, w, h, webgpu.TextureFormatRGBA8Unorm); err != nil {
 					b.Fatal(err)
 				}
-				enc := c.device.CreateCommandEncoder()
+				enc := c.draw.CreateCommandEncoder()
 				if enc == 0 {
 					b.Fatal(c.faultOr("gpu: benchmark command encoder creation failed"))
 				}
@@ -615,7 +615,7 @@ func BenchmarkLayerComposite(b *testing.B) {
 				if err == nil {
 					err = c.submit(enc)
 				}
-				c.device.ReleaseCommandEncoder(enc)
+				c.draw.ReleaseCommandEncoder(enc)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -625,7 +625,7 @@ func BenchmarkLayerComposite(b *testing.B) {
 			for i := 1; b.Loop(); i++ {
 				draw(i)
 			}
-			c.device.WaitIdle()
+			c.draw.WaitIdle()
 		})
 	}
 }

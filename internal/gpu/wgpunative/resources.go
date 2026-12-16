@@ -63,12 +63,28 @@ var blendFactors = [...]uint32{
 }
 
 func (d *Device) CreateRenderPipeline(p webgpu.RenderPipelineDescriptor) webgpu.RenderPipeline {
-	attributes := make([]vertexAttribute, len(p.Attributes))
-	for i, a := range p.Attributes {
-		attributes[i] = vertexAttribute{format: vertexFormatFloat32x4, offset: a.Offset, shaderLocation: a.ShaderLocation}
+	var (
+		attributes  []vertexAttribute
+		layout      vertexBufferLayout
+		bufferCount uintptr
+		buffers     *vertexBufferLayout
+	)
+	// When ArrayStride == 0 && len(Attributes) == 0, the pipeline has no
+	// vertex buffer (e.g. vertex pulling from storage buffers via @builtin(vertex_index)).
+	if p.ArrayStride != 0 || len(p.Attributes) != 0 {
+		attributes = make([]vertexAttribute, len(p.Attributes))
+		for i, a := range p.Attributes {
+			attributes[i] = vertexAttribute{format: vertexFormatFloat32x4, offset: a.Offset, shaderLocation: a.ShaderLocation}
+		}
+		layout = vertexBufferLayout{
+			stepMode:       vertexStepModeInstance,
+			arrayStride:    p.ArrayStride,
+			attributeCount: uintptr(len(attributes)),
+			attributes:     unsafe.SliceData(attributes),
+		}
+		bufferCount = 1
+		buffers = &layout
 	}
-	layout := vertexBufferLayout{stepMode: vertexStepModeInstance, arrayStride: p.ArrayStride,
-		attributeCount: uintptr(len(attributes)), attributes: unsafe.SliceData(attributes)}
 	blend := blendState{
 		color: blendComponent{operation: blendOpAdd, srcFactor: blendFactors[p.SourceFactor], dstFactor: blendFactorOneMinusSrcA},
 		alpha: blendComponent{operation: blendOpAdd, srcFactor: blendFactorOne, dstFactor: blendFactorOneMinusSrcA},
@@ -78,11 +94,13 @@ func (d *Device) CreateRenderPipeline(p webgpu.RenderPipelineDescriptor) webgpu.
 	descriptor := renderPipelineDescriptor{
 		label:       goString(p.Label),
 		layout:      uintptr(p.Layout),
-		vertex:      vertexState{module: uintptr(p.Module), entryPoint: goString(p.VertexEntry), bufferCount: 1, buffers: &layout},
+		vertex:      vertexState{module: uintptr(p.Module), entryPoint: goString(p.VertexEntry), bufferCount: bufferCount, buffers: buffers},
 		primitive:   primitiveState{topology: topologyTriangleList, frontFace: frontFaceCCW, cullMode: cullModeNone},
 		multisample: multisampleState{count: 1, mask: ^uint32(0)}, fragment: &fragment,
 	}
 	pipeline := d.fn.deviceCreatePipeline(d.device, &descriptor)
+	runtime.KeepAlive(attributes)
+	runtime.KeepAlive(&layout)
 	runtime.KeepAlive(&descriptor)
 	return webgpu.RenderPipeline(pipeline)
 }
@@ -102,10 +120,14 @@ func (d *Device) CreateBindGroupLayout(l webgpu.BindGroupLayoutDescriptor) webgp
 	if l.EntryCount > uint32(len(l.Entries)) {
 		return 0
 	}
-	if l.EntryCount == 2 && l.Entries[0].Binding == l.Entries[1].Binding {
-		return 0
+	for i := 0; i < int(l.EntryCount); i++ {
+		for j := i + 1; j < int(l.EntryCount); j++ {
+			if l.Entries[i].Binding == l.Entries[j].Binding {
+				return 0
+			}
+		}
 	}
-	var entries [2]bindGroupLayoutEntry
+	var entries [4]bindGroupLayoutEntry
 	for i, e := range l.Entries[:l.EntryCount] {
 		if e.Visibility&^(webgpu.ShaderStageVertex|webgpu.ShaderStageFragment) != 0 {
 			return 0
@@ -120,6 +142,9 @@ func (d *Device) CreateBindGroupLayout(l webgpu.BindGroupLayoutDescriptor) webgp
 		case webgpu.BufferBindingUniform:
 			kinds++
 			entry.buffer = bufferBindingLayout{bindingType: bufferBindingTypeUniform}
+		case webgpu.BufferBindingReadOnlyStorage:
+			kinds++
+			entry.buffer = bufferBindingLayout{bindingType: bufferBindingTypeReadOnlyStorage}
 		default:
 			return 0
 		}
@@ -202,11 +227,18 @@ func (d *Device) BindGroupLayout(p webgpu.RenderPipeline, index uint32) webgpu.B
 }
 
 func (d *Device) CreateBindGroup(g webgpu.BindGroupDescriptor) webgpu.BindGroup {
+	if g.EntryCount > uint32(len(g.Entries)) {
+		return 0
+	}
 	for i, e := range g.Entries[:g.EntryCount] {
 		d.entries[i] = bindGroupEntry{binding: e.Binding, buffer: uintptr(e.Buffer), offset: e.Offset, size: e.Size,
 			textureView: uintptr(e.TextureView), sampler: uintptr(e.Sampler)}
 	}
-	d.group = bindGroupDescriptor{label: goString(g.Label), layout: uintptr(g.Layout), entryCount: uintptr(g.EntryCount), entries: &d.entries[0]}
+	var entriesPtr *bindGroupEntry
+	if g.EntryCount > 0 {
+		entriesPtr = &d.entries[0]
+	}
+	d.group = bindGroupDescriptor{label: goString(g.Label), layout: uintptr(g.Layout), entryCount: uintptr(g.EntryCount), entries: entriesPtr}
 	group := d.fn.deviceCreateBindGroup(d.device, &d.group)
 	d.group.label = stringView{}
 	return webgpu.BindGroup(group)

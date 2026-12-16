@@ -373,11 +373,6 @@ func (b *builder) completionLayer(n *node, owner View) {
 	id := n.id
 	key, result := completionID{id, st.edit.epoch, c.seq}, c.result
 	custom := n.tf.editor.completionRow
-	hasInfo := c.sel >= 0 && c.sel < len(c.items) && c.items[c.sel].Info != nil
-	if custom != nil || hasInfo {
-		prevLocalGen, prevInLocal := b.enterLocalCallback()
-		defer b.restoreLocalCallback(prevLocalGen, prevInLocal)
-	}
 	cx := b.buildNodeContext(n)
 	list := Div().ID("completions").Column().PaddingY(completionPadding).Background(th.Surface).Border(1, th.Border).
 		Radius(th.Radius).Shadow(shadowMdPreset).MinWidth(180).MaxWidth(480).
@@ -416,7 +411,7 @@ func (b *builder) completionLayer(n *node, owner View) {
 				}
 			})
 		if custom != nil {
-			row.Column().JustifyContent(Center).Child(verifyValue(w, "completion row:"+id+":"+strconv.Itoa(i), func() Element {
+			row.Column().JustifyContent(Center).localChild(verifyValue(w, "completion row:"+id+":"+strconv.Itoa(i), func() Element {
 				return custom(cx, it, i == c.sel)
 			}))
 		} else {
@@ -433,7 +428,7 @@ func (b *builder) completionLayer(n *node, owner View) {
 	content := Div().Row().AlignItems(Start).Gap(4).Child(list)
 	if c.sel >= 0 && c.items[c.sel].Info != nil {
 		content.Child(Div().ID("completion-info").Column().Padding(10).Background(th.Surface).Border(1, th.Border).
-			Radius(th.Radius).Shadow(shadowMdPreset).MaxWidth(360).Child(verifyValue(w, "completion info:"+id, c.items[c.sel].Info)))
+			Radius(th.Radius).Shadow(shadowMdPreset).MaxWidth(360).localChild(verifyValue(w, "completion info:"+id, c.items[c.sel].Info)))
 	}
 	layer := Anchored(content).Gap(2).OnDismiss(func(*Cx) {
 		if n, ed := w.requestEditor(key); ed != nil {

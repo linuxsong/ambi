@@ -95,13 +95,15 @@ func (l *ListElement[T]) sliceRows() bool {
 // arbitrary unversioned models must still reconcile keys.
 func (b *builder) tableRowSource(n *node) {
 	s := n.list
-	if b.dynamicLower() || !s.src.(interface{ sliceRows() bool }).sliceRows() {
+	if b.dynamicLower() || b.localCallbackGen != 0 || !s.src.(interface{ sliceRows() bool }).sliceRows() {
 		return
 	}
-	if b.componentOwner == n.owner && b.componentOutputID != 0 {
-		s.src = b.componentOutputID
-	} else if e := b.w.views[n.owner]; e != nil && e.output != 0 {
-		s.src = e.output
+	var e *viewEntry
+	if b.w != nil {
+		e = b.w.views[n.owner]
+	}
+	if out := b.parentOutput(n.owner, e); out != 0 {
+		s.src = out
 	}
 }
 

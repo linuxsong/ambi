@@ -77,10 +77,6 @@ func (c *CalendarElement) DayContent(fn func(cx *Cx, day Date, state DayState) E
 	return c
 }
 
-func (c *CalendarElement) hasLocalContent() bool {
-	return c.dayContent != nil
-}
-
 // Label sets the semantic name of the calendar.
 func (c *CalendarElement) Label(label string) *CalendarElement {
 	c.label, c.hasLabel = label, true
@@ -372,7 +368,7 @@ func (c *CalendarElement) dayCell(b *builder, th *Theme, str *Strings, owner Vie
 		return cell.Child(Text(strconv.Itoa(day.Day())))
 	}
 	cx := b.scopedCallbackContext(owner, id, direction, th, false)
-	return cell.Child(verifyValue(w, "calendar day:"+id, func() Element {
+	return cell.localChild(verifyValue(w, "calendar day:"+id, func() Element {
 		return c.dayContent(cx, day, dayState)
 	}))
 }

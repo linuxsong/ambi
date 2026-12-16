@@ -233,7 +233,7 @@ func TestRepaintFallbackRejectsStaleInputs(t *testing.T) {
 				b.viewBuilds = []*viewBuildCache{{output: 1}}
 			case "localCallback":
 				b.localCallbackGen = 1
-				b.inLocalCallback = true
+				b.localOutputFlags = outputFresh
 			}
 			got := b.divStyle(d, n, w.states["x"])
 			if calls != 1 || got.width != px(80) || len(w.paintStyles) != 0 || len(w.verifyPaintFallback) != 0 || len(w.verify.calls["state style:x"]) != 1 {

@@ -168,19 +168,7 @@ func (b *builder) enqueueLayer(l deferredLayer, captureBoundaries bool) {
 	if l.theme == nil {
 		l.theme = b.th
 	}
-	if l.declOutput < b.enclosingOutput {
-		l.declOutput = b.enclosingOutput
-	}
-	if l.declOutput < b.componentOutputID {
-		l.declOutput = b.componentOutputID
-	}
-	l.declLocalGen = b.localCallbackGen
-	l.declInLocal = b.inLocalCallback
-	if len(b.viewBuilds) != 0 {
-		if out := b.output(); out > l.declOutput {
-			l.declOutput = out
-		}
-	}
+	l.decl = b.snapshotOutput()
 	if captureBoundaries {
 		if s := b.fields; s != nil {
 			if !isSingleOwnerBoundary(s.boundaries, l.owner) {

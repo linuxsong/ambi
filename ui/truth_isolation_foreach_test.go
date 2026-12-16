@@ -4564,3 +4564,483 @@ func TestForEachFullEvaluationNilRowOrderMismatchRejectedWhenOuterChanged(t *tes
 		t.Fatalf("unexpected verification errors: %v", errs)
 	}
 }
+
+func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
+	type sortItem struct {
+		key  string
+		rank int
+	}
+
+	t.Run("C1_ExistingSlotReversedNilRowsRejected", func(t *testing.T) {
+		src := NewModel(func(it sortItem) string { return it.key },
+			sortItem{key: "a", rank: 1},
+			sortItem{key: "b", rank: 2},
+		)
+		desc := false
+		sorted := SortModel(src, func(_ ReadContext, a, b sortItem) int {
+			if desc {
+				return cmp.Compare(b.rank, a.rank)
+			}
+			return cmp.Compare(a.rank, b.rank)
+		})
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				ForEach(sorted, func(_ *Cx, _ sortItem) Element {
+					return nil
+				}).ID("fe"),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		h.do(func() {
+			desc = true
+			h.w.markDirty()
+		})
+		h.Settle()
+		errs := h.Errors()
+		if len(errs) == 0 {
+			t.Fatal("expected incremental verification error on existing ForEach slot key order mismatch")
+		}
+		matched := false
+		for _, err := range errs {
+			if strings.Contains(err.Error(), "key at index") || strings.Contains(err.Error(), "during full evaluation") || strings.Contains(err.Error(), "without incremental update") {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("unexpected verification errors: %v", errs)
+		}
+	})
+
+	t.Run("C2_NewSlotReversedNilRowsRejected", func(t *testing.T) {
+		src := NewModel(func(it sortItem) string { return it.key },
+			sortItem{key: "a", rank: 1},
+			sortItem{key: "b", rank: 2},
+		)
+		desc := false
+		sorted := SortModel(src, func(_ ReadContext, a, b sortItem) int {
+			if desc {
+				return cmp.Compare(b.rank, a.rank)
+			}
+			return cmp.Compare(a.rank, b.rank)
+		})
+		var hostTick Value[int]
+
+		root := newView(func(cx *Cx) Element {
+			tick := hostTick.Get(cx)
+			return Div().ID("root").Column().Child(
+				ForEach(sorted, func(_ *Cx, _ sortItem) Element {
+					return nil
+				}).ID(fmt.Sprintf("fe%d", tick)),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		h.do(func() {
+			desc = true
+			hostTick.Set(1)
+		})
+		h.Settle()
+		errs := h.Errors()
+		if len(errs) == 0 {
+			t.Fatal("expected incremental verification error when derived keys changed on new ForEach slot")
+		}
+		matched := false
+		for _, err := range errs {
+			if strings.Contains(err.Error(), "during full evaluation") || strings.Contains(err.Error(), "key at index") {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("unexpected verification errors: %v", errs)
+		}
+	})
+
+	t.Run("C3_AnchoredUncachedReversedNilRowsRejected", func(t *testing.T) {
+		src := NewModel(func(it sortItem) string { return it.key },
+			sortItem{key: "a", rank: 1},
+			sortItem{key: "b", rank: 2},
+		)
+		desc := false
+		sorted := SortModel(src, func(_ ReadContext, a, b sortItem) int {
+			if desc {
+				return cmp.Compare(b.rank, a.rank)
+			}
+			return cmp.Compare(a.rank, b.rank)
+		})
+		var tick Value[int]
+
+		root := newView(func(cx *Cx) Element {
+			_ = tick.Get(cx)
+			return Div().ID("root").Column().Child(
+				Div().ID("anchor").Width(40).Height(20).Child(
+					Anchored(Div().ID("panel").Column().Child(
+						ForEach(sorted, func(_ *Cx, _ sortItem) Element {
+							return nil
+						}).ID("fe"),
+					)).Position(10, 10),
+				),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 160, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		h.do(func() {
+			desc = true
+			tick.Set(1)
+		})
+		h.Settle()
+		errs := h.Errors()
+		if len(errs) == 0 {
+			t.Fatal("expected incremental verification error when derived keys changed on uncached ForEach")
+		}
+		matched := false
+		for _, err := range errs {
+			if strings.Contains(err.Error(), "key at index") || strings.Contains(err.Error(), "during full evaluation") {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("unexpected verification errors: %v", errs)
+		}
+	})
+
+	t.Run("C4_NewSlotNormalOrderPasses", func(t *testing.T) {
+		m := NewModel(func(s string) string { return s }, "a", "b")
+		var slotID Value[int]
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				ForEach(m, func(_ *Cx, s string) Element {
+					return Text(s).ID("lbl")
+				}).ID(fmt.Sprintf("fe%d", slotID.Get(cx))),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		h.do(func() { slotID.Set(1) })
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindNode(h, "root/fe1/a/lbl"); n == nil || n.text != "a" {
+			t.Fatalf("new slot row a = %+v, want a", n)
+		}
+		if n := truthFindNode(h, "root/fe1/b/lbl"); n == nil || n.text != "b" {
+			t.Fatalf("new slot row b = %+v, want b", n)
+		}
+	})
+
+	t.Run("C5_NewSlotNestedMemoAndForEachConsistent", func(t *testing.T) {
+		outerModel := NewModel(func(s string) string { return s }, "r0", "r1")
+		subModel := NewModel(func(s string) string { return s }, "x", "y")
+		var slotID Value[int]
+		var memoVer Value[int]
+		memoVer.Set(1)
+
+		root := newView(func(cx *Cx) Element {
+			sid := slotID.Get(cx)
+			return Div().ID("root").Column().Child(
+				ForEach(outerModel, func(cx *Cx, ok string) Element {
+					mv := memoVer.Get(cx)
+					return Div().ID("row").Column().Child(
+						Memo(mv, func(*Cx) Element {
+							return Text(fmt.Sprintf("%s:m%d", ok, mv)).ID("mlbl")
+						}),
+						ForEach(subModel, func(_ *Cx, sk string) Element {
+							return Text(ok + ":" + sk).ID("slbl")
+						}).ID("sub"),
+					)
+				}).ID(fmt.Sprintf("fe%d", sid)),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		h.do(func() { slotID.Set(1) })
+		h.Settle()
+		noErrors(t, h)
+
+		h.do(func() {
+			memoVer.Set(2)
+			subModel.Insert(1, "mid")
+		})
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindNode(h, "root/fe1/r0/row/mlbl"); n == nil || n.text != "r0:m2" {
+			t.Fatalf("nested memo in new slot = %+v, want r0:m2", n)
+		}
+		if n := truthFindNode(h, "root/fe1/r1/row/sub/mid/slbl"); n == nil || n.text != "r1:mid" {
+			t.Fatalf("nested ForEach in new slot = %+v, want r1:mid", n)
+		}
+	})
+
+	t.Run("C6_WithThemeReevalUpdatesClosureWhenModelUnchanged", func(t *testing.T) {
+		m := NewModel(func(s string) string { return s }, "a", "b")
+		var tick Value[int]
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					tVal := tick.Get(cx)
+					return Div().ID("fe-wrap").Column().Child(
+						ForEach(m, func(_ *Cx, k string) Element {
+							return Text(fmt.Sprintf("v%d:%s", tVal, k)).ID("lbl")
+						}).ID("fe"),
+					)
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		h.do(func() { tick.Set(2) })
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindNode(h, "root/fe-wrap/fe/a/lbl"); n == nil || n.text != "v2:a" {
+			t.Fatalf("row a = %+v, want v2:a", n)
+		}
+		if n := truthFindNode(h, "root/fe-wrap/fe/b/lbl"); n == nil || n.text != "v2:b" {
+			t.Fatalf("row b = %+v, want v2:b", n)
+		}
+	})
+
+	t.Run("C7_InheritedWithThemeHistoricalTapeSkipsRows", func(t *testing.T) {
+		m := NewModel(func(s string) string { return s }, "a", "b")
+		rowBuilds := map[string]int{}
+		var sibVal Value[int]
+		sibView := newView(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("s:%d", sibVal.Get(cx))).ID("sib")
+		})
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(*Cx) Element {
+					return Div().ID("fe-wrap").Column().Child(
+						ForEach(m, func(cx *Cx, k string) Element {
+							if !cx.w.verifying() && !cx.w.rechecking {
+								rowBuilds[k]++
+							}
+							return Text(k).ID("lbl")
+						}).ID("fe"),
+					)
+				}),
+				Embed(sibView),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		a0, b0 := rowBuilds["a"], rowBuilds["b"]
+
+		h.do(func() { sibVal.Set(42) })
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && (rowBuilds["a"] != a0 || rowBuilds["b"] != b0) {
+			t.Fatalf("inherited WithTheme re-ran ForEach rows: a=%d->%d b=%d->%d", a0, rowBuilds["a"], b0, rowBuilds["b"])
+		}
+		if n := truthFindNode(h, "root/sib"); n == nil || n.text != "s:42" {
+			t.Fatalf("sib = %+v, want s:42", n)
+		}
+	})
+
+	t.Run("C8_ModelInsertPreservesUnchangedRows", func(t *testing.T) {
+		m := NewModel(func(s string) string { return s }, "a", "b")
+		builds := map[string]int{}
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(*Cx) Element {
+					return Div().ID("fe-wrap").Column().Child(
+						ForEach(m, func(cx *Cx, k string) Element {
+							if !cx.w.verifying() && !cx.w.rechecking {
+								builds[k]++
+							}
+							return Text(k).ID("lbl")
+						}).ID("fe"),
+					)
+				}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		a0, b0 := builds["a"], builds["b"]
+
+		h.do(func() { m.Insert(1, "mid") })
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && (builds["a"] != a0 || builds["b"] != b0 || builds["mid"] == 0) {
+			t.Fatalf("insert rebuilt existing rows: a=%d->%d b=%d->%d mid=%d", a0, builds["a"], b0, builds["b"], builds["mid"])
+		}
+		if r := truthFindNode(h, "root/fe-wrap"); r == nil || len(r.children) != 3 ||
+			r.children[0].id != "root/fe-wrap/fe/a/lbl" || r.children[1].id != "root/fe-wrap/fe/mid/lbl" || r.children[2].id != "root/fe-wrap/fe/b/lbl" {
+			t.Fatalf("unexpected row order after insert: %+v", r)
+		}
+	})
+
+	t.Run("C9_SingleRowVersionUpdatesOnlyTargetRow", func(t *testing.T) {
+		type rowItem struct {
+			key  string
+			text string
+		}
+		m := NewModel(func(it rowItem) string { return it.key },
+			rowItem{"a", "a0"},
+			rowItem{"b", "b0"},
+			rowItem{"c", "c0"},
+		)
+		builds := map[string]int{}
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				ForEach(m, func(cx *Cx, it rowItem) Element {
+					if !cx.w.verifying() && !cx.w.rechecking {
+						builds[it.key]++
+					}
+					return Text(it.text).ID("lbl")
+				}).ID("fe"),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		a0, b0, c0 := builds["a"], builds["b"], builds["c"]
+
+		h.do(func() { m.Set(1, rowItem{"b", "b1"}) })
+		h.Settle()
+		noErrors(t, h)
+		if builds["b"] != b0+1 || (!h.w.verifyNotify && (builds["a"] != a0 || builds["c"] != c0)) {
+			t.Fatalf("single row update build counts mismatch: a=%d->%d b=%d->%d c=%d->%d", a0, builds["a"], b0, builds["b"], c0, builds["c"])
+		}
+		if n := truthFindNode(h, "root/fe/b/lbl"); n == nil || n.text != "b1" {
+			t.Fatalf("updated row b = %+v, want b1", n)
+		}
+	})
+
+	t.Run("C10_CorruptedCommittedLocalGenAnomalyDetected", func(t *testing.T) {
+		m := NewModel(func(it string) string { return it }, "r0", "r1")
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				ForEach(m, func(_ *Cx, k string) Element {
+					return Text(k).ID("lbl")
+				}).ID("fe"),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		errCursor := len(h.Errors())
+		h.do(func() {
+			for _, s := range h.w.forEaches {
+				s.committedLocalGen = 99
+			}
+			h.w.dropViewBuild(h.w.views[root])
+			h.w.markDirty()
+		})
+		h.Settle()
+		errs := h.Errors()[errCursor:]
+		if len(errs) == 0 || !strings.Contains(errs[0].Error(), "ran full row rebuild while enclosing closure output was unchanged") {
+			t.Fatalf("expected forEachFull anomaly error, got %v", errs)
+		}
+	})
+
+	t.Run("C11_StatelessSliceModelDirectVsInherited", func(t *testing.T) {
+		type sliceRow struct {
+			key string
+			val string
+		}
+		rows := []sliceRow{{"k0", "x0"}, {"k1", "x1"}}
+		var wtTick, sibVal Value[int]
+		var paintColor Value[Color]
+		paintColor.Set(RGB(0x112233))
+
+		sibView := newView(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("sib:%d", sibVal.Get(cx))).ID("sib")
+		})
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					_ = wtTick.Get(cx)
+					return Div().ID("fe-wrap").Column().Child(
+						ForEach(Slice(rows, func(r sliceRow) string { return r.key }), func(_ *Cx, r sliceRow) Element {
+							return Text(r.val).ID("lbl")
+						}).ID("fe"),
+					)
+				}),
+				Embed(sibView),
+				Canvas(func(p *Painter) {
+					p.FillRect(0, 0, 20, 20, paintColor.Get(p))
+				}).ID("cv").Size(20),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 160, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		// 1. Direct evaluation (WithTheme runs, evaluated == true): slice updates propagate.
+		h.do(func() {
+			rows = []sliceRow{{"k0", "y0"}, {"k1", "y1"}}
+			wtTick.Set(1)
+		})
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindNode(h, "root/fe-wrap/fe/k0/lbl"); n == nil || n.text != "y0" {
+			t.Fatalf("slice direct eval k0 = %+v, want y0", n)
+		}
+
+		// 2. Historical inheritance (sibling update & repaint, evaluated == false): no spurious rebuild or verify error.
+		h.do(func() { sibVal.Set(2) })
+		h.Settle()
+		noErrors(t, h)
+		h.do(func() { paintColor.Set(RGB(0x445566)) })
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindNode(h, "root/sib"); n == nil || n.text != "sib:2" {
+			t.Fatalf("sib = %+v, want sib:2", n)
+		}
+	})
+
+	t.Run("C12_MultiPassAfterSpliceVerifyUsesActiveStagedBaseline", func(t *testing.T) {
+		m := NewModel(func(s string) string { return s }, "a", "b")
+		var hostTick Value[int]
+		switched := false
+		root := newView(func(cx *Cx) Element {
+			ht := hostTick.Get(cx)
+			return Div().ID("root").Column().Child(
+				Div().ID("fe-wrap").Width(float32(100 + m.Len()*20)).Column().OnSizeChange(func(_ *Cx, sz Size) {
+					if sz.Width >= 160 && !switched {
+						switched = true
+						hostTick.Set(1)
+					}
+				}).Child(
+					ForEach(m, func(_ *Cx, k string) Element {
+						return Text(fmt.Sprintf("%s:%d", k, ht)).ID("lbl")
+					}).ID("fe"),
+				),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 160, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		h.do(func() { m.Insert(1, "x") })
+		h.Settle()
+		noErrors(t, h)
+		if !switched {
+			t.Fatal("expected second layout pass after ForEach splice")
+		}
+		if r := truthFindNode(h, "root/fe-wrap"); r == nil || len(r.children) != 3 ||
+			r.children[0].id != "root/fe-wrap/fe/a/lbl" || r.children[1].id != "root/fe-wrap/fe/x/lbl" || r.children[2].id != "root/fe-wrap/fe/b/lbl" {
+			t.Fatalf("unexpected rows after splice + multi-pass: %+v", r)
+		}
+		if n := truthFindNode(h, "root/fe-wrap/fe/x/lbl"); n == nil || n.text != "x:1" {
+			t.Fatalf("inserted row after multi-pass = %+v, want x:1", n)
+		}
+	})
+}

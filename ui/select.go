@@ -69,10 +69,6 @@ func (s *SelectElement) ValueContent(fn func(cx *Cx, index int, state OptionStat
 	return s
 }
 
-func (s *SelectElement) hasLocalContent() bool {
-	return s.valueContent != nil || s.optionContent != nil
-}
-
 // Searchable puts a search field above the options when the list opens; it
 // takes focus, and typing filters the options to those containing the text
 // (ignoring case). Up and Down move the highlight among them, Enter chooses
@@ -229,7 +225,7 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 	if content != nil && s.selected >= 0 && s.selected < len(s.options) {
 		box := Div().Row().AlignItems(Center).AlignSelf(Stretch).Shrink(1).MinWidth(0).OverflowHidden()
 		box.presentational = true
-		box.Child(verifyValue(w, "select value:"+full, func() Element {
+		box.localChild(verifyValue(w, "select value:"+full, func() Element {
 			return content(cx, s.selected, OptionState{Selected: true})
 		}))
 		value = box
@@ -289,7 +285,7 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 			}
 			row.MinHeight(28).Shrink(0).Label(opt)
 			row.presentational = true
-			row.Child(verifyValue(w, "select option:"+full+"/"+id, func() Element {
+			row.localChild(verifyValue(w, "select option:"+full+"/"+id, func() Element {
 				return s.optionContent(cx, i, state)
 			}))
 		} else {

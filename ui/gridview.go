@@ -242,8 +242,6 @@ func (b *builder) buildGridRows(n, content *node, st *elemState, owner View, ts 
 	}
 	cx := b.buildNodeContext(n)
 	add := func(row int) {
-		prevLG, prevLI := b.enterLocalCallback()
-		defer b.restoreLocalCallback(prevLG, prevLI)
 		group := b.gridRow(cx, s, row, stride, gapX)
 		// The anonymous group uses the grid's scope: cell IDs never contain
 		// a row coordinate and survive width changes.
@@ -285,7 +283,7 @@ func (b *builder) gridCell(cx *Cx, s *listSpec, i int) *DivElement {
 	key := s.key(i)
 	el := verifyValue(b.w, "Grid cell:"+s.id+":"+key, func() Element { return s.row(cx, i) })
 	cell := Div().ID(key).Role(RoleGridCell).Column().Width(g.cellWidth).Height(g.cellHeight).
-		Shrink(0).OverflowHidden().Child(el)
+		Shrink(0).OverflowHidden().localChild(el)
 	if g.cellLabel != nil {
 		cell.Label(verifyValue(b.w, "Grid label:"+s.id+":"+key, func() string { return g.cellLabel(i) }))
 	}

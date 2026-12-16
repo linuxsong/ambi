@@ -172,34 +172,23 @@ func (b *builder) buildComponent(c componentElement, parent *node, owner View, s
 	if cache && !isSkip && !isForEachRow {
 		c = b.componentIdentity(e, c, parent, scope, ts.layoutDirection)
 	}
-	parentOutput := e.output
-	if b.componentOwner == owner {
-		parentOutput = b.componentOutputID
-	}
+	parentOutput := b.parentOutput(owner, e)
 	el, output, boundary := b.componentOutput(c, bc, e, scope, ts.layoutDirection, cache, parentOutput, false)
 	if cache {
 		b.pushBoundary(owner, c)
 		defer b.popBoundary()
 	}
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
-	prevEncOut := b.pushOutput(output)
-	var prevLG uint64
-	var prevLI bool
-	b.componentOwner, b.componentOutputID = nil, 0
+	var prevScope outputScope
 	if cache {
-		prevLG, prevLI = b.resetLocalCallback()
+		prevScope = b.enterCached(output)
 		b.componentOwner, b.componentOutputID = owner, output
 	} else {
-		var localGen uint64
-		if !w.verifying() {
-			w.outputs++
-			localGen = w.outputs
-		}
-		prevLG, prevLI = b.pushLocalCallback(localGen)
+		prevScope = b.enterLocal(0, "comp", scope)
+		b.componentOwner, b.componentOutputID = nil, 0
 	}
 	defer func() {
-		b.restoreLocalCallback(prevLG, prevLI)
-		b.restoreOutput(prevEncOut)
+		b.restoreOutputScope(prevScope)
 		b.componentOwner, b.componentOutputID = prevOwner, prevOutput
 	}()
 	b.compDepth++
@@ -252,7 +241,11 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 				w.componentFallbacks++
 			}
 		}
-		if found && !r.dirty && r.parentOutput == parentOutput && r.scope == scope &&
+		_, isSkip := c.(*skipSlot)
+		_, isForEachRow := c.(*forEachRowComp)
+		ordinaryComponent := !isSkip && !isForEachRow
+		refreshRow := !path && ordinaryComponent && b.freshListRow() && r.seenPass != w.passSeq
+		if found && !r.dirty && !refreshRow && r.parentOutput == parentOutput && r.scope == scope &&
 			(r.readDirection == LayoutDirectionAutomatic || r.readDirection == direction) &&
 			(!r.readTheme || themesEqual(r.theme, b.th)) {
 			if r.readTheme && b.skipThemeDeps != nil {

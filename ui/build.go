@@ -476,7 +476,7 @@ type builder struct {
 	motionStage        *motionStage
 	enclosingOutput    uint64
 	localCallbackGen   uint64
-	inLocalCallback    bool
+	localOutputFlags   uint8
 	dynTextColor       Color
 	hasDynTextColor    bool
 	paintNeedsRebuild  bool
@@ -764,51 +764,146 @@ func (e frameBuildError) Unwrap() error { return e.error }
 // buildFrame renders invalidated views and produces a new frame. The
 // presented frame's observable data does not change: the new versions bound
 // to slots are published only when the frame is committed.
-func (b *builder) pushOutput(out uint64) uint64 {
-	prev := b.enclosingOutput
+type outputScope struct {
+	peak  uint64
+	local uint64
+	flags uint8
+}
+
+const (
+	outputFresh uint8 = 1 << iota
+	outputListRow
+)
+
+type localOutputStamp struct {
+	pass  uint64
+	local uint64
+}
+
+func (b *builder) outputScope() outputScope {
+	return outputScope{peak: b.enclosingOutput, local: b.localCallbackGen, flags: b.localOutputFlags}
+}
+
+func (b *builder) restoreOutputScope(prev outputScope) {
+	b.enclosingOutput, b.localCallbackGen, b.localOutputFlags = prev.peak, prev.local, prev.flags
+}
+
+func (b *builder) enterCached(out uint64) outputScope {
+	prev := b.outputScope()
 	if out > b.enclosingOutput {
 		b.enclosingOutput = out
 	}
+	b.localCallbackGen, b.localOutputFlags = 0, 0
 	return prev
 }
 
-func (b *builder) restoreOutput(prev uint64) {
-	b.enclosingOutput = prev
+func (b *builder) enterLocal(extraFlags uint8, kind, scope string) outputScope {
+	return b.enterLocalSub(extraFlags, kind, scope, "")
 }
 
-type localContentChecker interface {
-	hasLocalContent() bool
-}
-
-func (b *builder) pushLocalCallback(gen uint64) (uint64, bool) {
-	prevGen, prevIn := b.localCallbackGen, b.inLocalCallback
-	if gen != 0 {
-		b.localCallbackGen = gen
-	}
-	b.inLocalCallback = true
-	return prevGen, prevIn
-}
-
-func (b *builder) enterLocalCallback() (uint64, bool) {
-	if b.w != nil && b.w.verifying() {
-		return b.pushLocalCallback(0)
-	}
+func (b *builder) enterLocalSub(extraFlags uint8, kind, scope, sub string) outputScope {
+	prev := b.outputScope()
 	var gen uint64
-	if b.w != nil {
-		b.w.outputs++
-		gen = b.w.outputs
+	fresh := false
+	w := b.w
+	if w != nil && w.verifying() {
+		stamp := verifyPureValue(w, localOutputVerifyKey(kind, scope, sub), func() localOutputStamp {
+			return localOutputStamp{}
+		})
+		gen = stamp.local
+		fresh = !w.verify.repaint && stamp.pass == w.passSeq
+	} else {
+		if w != nil {
+			w.outputs++
+			gen = w.outputs
+			if w.verify != nil {
+				verifyPureValue(w, localOutputVerifyKey(kind, scope, sub), func() localOutputStamp {
+					return localOutputStamp{pass: w.passSeq, local: gen}
+				})
+			}
+		}
+		fresh = true
 	}
-	return b.pushLocalCallback(gen)
+	if gen > b.enclosingOutput {
+		b.enclosingOutput = gen
+	}
+	b.localCallbackGen = gen
+	flags := (b.localOutputFlags & outputListRow) | extraFlags
+	if fresh {
+		flags |= outputFresh
+	}
+	b.localOutputFlags = flags
+	return prev
 }
 
-func (b *builder) resetLocalCallback() (uint64, bool) {
-	prevGen, prevIn := b.localCallbackGen, b.inLocalCallback
-	b.localCallbackGen, b.inLocalCallback = 0, false
-	return prevGen, prevIn
+func localOutputVerifyKey(kind, scope, sub string) string {
+	if sub == "" {
+		return "LocalOutput:" + kind + ":" + scope
+	}
+	return "LocalOutput:" + kind + ":" + scope + ":" + sub
 }
 
-func (b *builder) restoreLocalCallback(prevGen uint64, prevIn bool) {
-	b.localCallbackGen, b.inLocalCallback = prevGen, prevIn
+func (b *builder) freshLocalOutput() bool {
+	return b.localCallbackGen != 0 && b.localOutputFlags&outputFresh != 0
+}
+
+func (b *builder) freshListRow() bool {
+	return b.localOutputFlags&(outputFresh|outputListRow) == outputFresh|outputListRow
+}
+
+func (b *builder) parentOutput(owner View, e *viewEntry) uint64 {
+	if b.componentOwner == owner && b.componentOutputID != 0 {
+		return b.componentOutputID
+	}
+	if e != nil {
+		return e.output
+	}
+	return 0
+}
+
+func (b *builder) outputPeak(owner View) uint64 {
+	peak := b.enclosingOutput
+	if b.localCallbackGen > peak {
+		peak = b.localCallbackGen
+	}
+	if b.componentOutputID > peak {
+		peak = b.componentOutputID
+	}
+	if len(b.viewBuilds) != 0 {
+		if out := b.output(); out > peak {
+			peak = out
+		}
+	}
+	if owner != nil && b.w != nil {
+		if e := b.w.views[owner]; e != nil && e.output > peak {
+			peak = e.output
+		}
+	}
+	return peak
+}
+
+func (b *builder) elementOutput() uint64 {
+	if b.localCallbackGen != 0 {
+		return b.localCallbackGen
+	}
+	return b.output()
+}
+
+func (b *builder) snapshotOutput() outputScope {
+	return outputScope{
+		peak:  b.outputPeak(nil),
+		local: b.localCallbackGen,
+		flags: b.localOutputFlags,
+	}
+}
+
+func (b *builder) restoreDeclaredOutput(decl outputScope) outputScope {
+	prev := b.outputScope()
+	if decl.peak > b.enclosingOutput {
+		b.enclosingOutput = decl.peak
+	}
+	b.localCallbackGen, b.localOutputFlags = decl.local, decl.flags
+	return prev
 }
 
 func (w *windowRuntime) buildFrame() (*frame, error) {
@@ -1744,10 +1839,6 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 
 func (b *builder) buildSelect(e *SelectElement, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
 	b.noViewReuse()
-	if e.hasLocalContent() {
-		prevLocalGen, prevInLocal := b.enterLocalCallback()
-		defer b.restoreLocalCallback(prevLocalGen, prevInLocal)
-	}
 	prevFixedTS := b.fixedTextScale
 	b.fixedTextScale = ts.fixedTextScale
 	lowered := e.lowerSelect(b, owner, scope, ts.layoutDirection)
@@ -1761,10 +1852,6 @@ func (b *builder) buildSelect(e *SelectElement, parent *node, owner View, scope 
 
 func (b *builder) buildContextLowerable(e contextLowerable, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
 	b.noViewReuse()
-	if checker, ok := e.(localContentChecker); ok && checker.hasLocalContent() {
-		prevLocalGen, prevInLocal := b.enterLocalCallback()
-		defer b.restoreLocalCallback(prevLocalGen, prevInLocal)
-	}
 	prevFixedTS := b.fixedTextScale
 	b.fixedTextScale = ts.fixedTextScale
 	rcBefore := len(b.rangeCalendars)
@@ -1781,10 +1868,6 @@ func (b *builder) buildContextLowerable(e contextLowerable, parent *node, owner 
 
 func (b *builder) buildFrameLowerable(e frameLowerable, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
 	b.noViewReuse()
-	if checker, ok := e.(localContentChecker); ok && checker.hasLocalContent() {
-		prevLocalGen, prevInLocal := b.enterLocalCallback()
-		defer b.restoreLocalCallback(prevLocalGen, prevInLocal)
-	}
 	prevFixedTS := b.fixedTextScale
 	b.fixedTextScale = ts.fixedTextScale
 	d, animates := e.lowerFrame(b, scope)
@@ -2147,7 +2230,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 		} else {
 			n.tf.boundaries = s.snapshotBoundaries()
 		}
-		n.tf.dynamicValue = n.tf.dynamicValue || s.inDynamicLower
+		n.tf.dynamicValue = n.tf.dynamicValue || s.inDynamicLower || b.localCallbackGen != 0
 		n.tf.propEpoch = b.fieldPropEpoch(n.tf.dynamicValue)
 		s.fieldNodes = append(s.fieldNodes, n)
 		if n.role == RoleSearchBox {
@@ -2206,6 +2289,11 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 			}
 			b.reservedOverflowIDs = append(b.reservedOverflowIDs, joinID(n.scope, "overflow"))
 		}
+		var localPrev outputScope
+		hasLocal := d.flags&divLocalChildren != 0
+		if hasLocal {
+			localPrev = b.enterLocal(0, "local", n.scope)
+		}
 		if !hasForEach {
 			for i, c := range d.children {
 				b.childIndex = i
@@ -2229,6 +2317,9 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 				}
 			}
 			b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix = prevLogicalParent, prevLogicalIndex, prevRowPrefix
+		}
+		if hasLocal {
+			b.restoreOutputScope(localPrev)
 		}
 		b.reservedOverflowIDs = b.reservedOverflowIDs[:reservedOverflowStart]
 		b.childIndex = prevChildIndex
@@ -2479,9 +2570,9 @@ func (b *builder) focusedCollectionRow(n *node, spec *listSpec) int {
 }
 
 func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx int, pinned bool) {
-	prevLG, prevLI := b.enterLocalCallback()
-	defer b.restoreLocalCallback(prevLG, prevLI)
 	key := spec.key(i)
+	prevScope := b.enterLocalSub(outputListRow, "list", n.id, key)
+	defer b.restoreOutputScope(prevScope)
 	el := verifyValue(b.w, "List row:"+n.id+":"+key, func() Element { return spec.row(cx, i) })
 	header := spec.isHeader != nil && spec.isHeader(i)
 	var row *DivElement

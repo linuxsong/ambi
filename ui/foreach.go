@@ -686,6 +686,69 @@ func (s *forEachSlot) clearStaged() {
 	s.savedLocalGen = 0
 }
 
+type forEachEvalStamp struct {
+	pass     uint64
+	local    uint64
+	uncached bool
+}
+
+func forEachEvalVerifyKey(key forEachSlotKey) string {
+	return "ForEachEval:" + key.scope + "|" + key.parentKey.id + "#" + key.parentKey.path + "|" +
+		strconv.Itoa(key.index) + "|" + strconv.Itoa(int(key.depth))
+}
+
+func forEachUncachedKeysVerifyKey(scope string, parentKey layoutKey, childIdx, depth int) string {
+	return "ForEachKeys:" + scope + "|" + parentKey.id + "#" + parentKey.path + "|" +
+		strconv.Itoa(childIdx) + "|" + strconv.Itoa(depth)
+}
+
+func (b *builder) validateForEachKey(feScope string, i int, k string) bool {
+	if k == "" {
+		b.errorf("ForEach key at index %d %s must not be empty", i, atScope(feScope))
+		return false
+	}
+	if strings.Contains(k, "/") {
+		b.errorf("ForEach key %q %s must not contain '/'", k, atScope(feScope))
+		return false
+	}
+	return true
+}
+
+func (b *builder) validateForEachKeys(feScope string, n int, keyAt func(int) string) ([]string, bool) {
+	rowKeys := make([]string, n)
+	seen := make(map[string]struct{}, n)
+	ok := true
+	for i := range n {
+		k := keyAt(i)
+		if !b.validateForEachKey(feScope, i, k) {
+			ok = false
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			b.errorf("duplicate ForEach key %q %s", k, atScope(feScope))
+			ok = false
+			continue
+		}
+		seen[k] = struct{}{}
+		rowKeys[i] = k
+	}
+	return rowKeys, ok
+}
+
+func (b *builder) checkForEachKeyOrder(feScope string, wantCount int, wantKey func(int) string, got []string, countFmt, keyFmt string) bool {
+	if wantCount != len(got) {
+		b.errorf(countFmt, atScope(feScope), wantCount, len(got))
+		return false
+	}
+	for i, k := range got {
+		if wantKey(i) != k {
+			b.errorf(keyFmt, atScope(feScope), i, wantKey(i), k)
+			return false
+		}
+	}
+	return true
+}
+
 func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View, scope string, ts textStyle, disabled bool, childIdx int) {
 	adapter, feScope, err := fe.forEachSpec(scope)
 	if err != nil {
@@ -698,15 +761,6 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 		b.buildForEachUncached(adapter, parent, owner, feScope, ts, disabled, childIdx)
 		return
 	}
-	if w.verifying() {
-		b.buildForEachVerify(adapter, parent, owner, feScope, ts, disabled, childIdx)
-		return
-	}
-	if len(b.viewBuilds) == 0 {
-		b.buildForEachUncached(adapter, parent, owner, feScope, ts, disabled, childIdx)
-		return
-	}
-
 	parentKey := b.slotOf(parent).key
 	slotKey := forEachSlotKey{
 		owner:     e,
@@ -715,6 +769,21 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 		index:     childIdx,
 		depth:     uint8(b.compDepth),
 	}
+	if w.verifying() {
+		b.buildForEachVerify(adapter, slotKey, parent, owner, feScope, ts, disabled, childIdx)
+		return
+	}
+	uncached := len(b.viewBuilds) == 0
+	if w.verify != nil {
+		verifyPureValue(w, forEachEvalVerifyKey(slotKey), func() forEachEvalStamp {
+			return forEachEvalStamp{pass: w.passSeq, local: b.localCallbackGen, uncached: uncached}
+		})
+	}
+	if uncached {
+		b.buildForEachUncached(adapter, parent, owner, feScope, ts, disabled, childIdx)
+		return
+	}
+
 	if w.forEaches == nil {
 		w.forEaches = make(map[forEachSlotKey]*forEachSlot)
 	}
@@ -732,10 +801,7 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 	}
 
 	outer := b.viewBuilds[len(b.viewBuilds)-1]
-	ownerOutput := e.output
-	if b.componentOwner == owner && b.componentOutputID != 0 {
-		ownerOutput = b.componentOutputID
-	}
+	ownerOutput := b.parentOutput(owner, e)
 	r, found := e.comps[s]
 	rememberChild := b.componentOwner == e.view && (!found || r.parentOutput != ownerOutput)
 	if found && !s.hasSavedBuilt {
@@ -851,19 +917,13 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 	b.viewBuilds = append(b.viewBuilds, feCache)
 	b.pushViewSeenAt()
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
-	prevEncOut := b.pushOutput(feOutput)
-	prevLG, prevLI := b.resetLocalCallback()
+	prevScope := b.enterCached(feOutput)
 	b.componentOwner, b.componentOutputID = owner, feOutput
 	b.compDepth++
 
 	for i := range n {
 		k := adapter.key(i)
-		if k == "" {
-			b.errorf("ForEach key at index %d %s must not be empty", i, atScope(feScope))
-			continue
-		}
-		if strings.Contains(k, "/") {
-			b.errorf("ForEach key %q %s must not contain '/'", k, atScope(feScope))
+		if !b.validateForEachKey(feScope, i, k) {
 			continue
 		}
 		if newByKey[k] != nil {
@@ -924,8 +984,7 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 
 	feCache.views = newViews
 	b.compDepth--
-	b.restoreLocalCallback(prevLG, prevLI)
-	b.restoreOutput(prevEncOut)
+	b.restoreOutputScope(prevScope)
 	b.componentOwner, b.componentOutputID = prevOwner, prevOutput
 	b.popViewSeenAt()
 	b.viewBuilds = b.viewBuilds[:len(b.viewBuilds)-1]
@@ -953,45 +1012,65 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 func (b *builder) buildForEachUncached(adapter forEachModelAdapter, parent *node, owner View, feScope string, ts textStyle, disabled bool, childIdx int) {
 	prevDyn := b.setDynamicLower(true)
 	defer b.setDynamicLower(prevDyn)
-	if !b.w.verifying() && !b.w.rechecking {
+	w := b.w
+	if !w.verifying() && !w.rechecking {
 		if n := adapter.notifier(); n != nil {
 			n.syncBeforeRead(nil)
 		}
 	}
-	keys, full := forEachVerifyKeys(b.w, adapter)
+	if w.verify == nil {
+		n := adapter.len()
+		seen := make(map[string]struct{}, n)
+		for i := range n {
+			k := adapter.key(i)
+			if !b.validateForEachKey(feScope, i, k) {
+				continue
+			}
+			if _, dup := seen[k]; dup {
+				b.errorf("duplicate ForEach key %q %s", k, atScope(feScope))
+				continue
+			}
+			seen[k] = struct{}{}
+			b.buildForEachUncachedRow(adapter, i, childIdx, k, parent, owner, joinID(feScope, k), ts, disabled)
+		}
+		return
+	}
+	keys, full := forEachVerifyKeys(w, adapter)
 	n := len(keys)
 	if !full {
 		n = adapter.len()
 	}
-	seen := make(map[string]struct{}, n)
-	for i := range n {
-		var k string
-		if full {
-			k = keys[i]
-		} else {
-			k = adapter.key(i)
+	keyAt := adapter.key
+	if full {
+		keyAt = func(i int) string { return keys[i] }
+	}
+	rowKeys, ok := b.validateForEachKeys(feScope, n, keyAt)
+	if !ok {
+		return
+	}
+	tapeKey := forEachUncachedKeysVerifyKey(feScope, b.slotOf(parent).key, childIdx, b.compDepth)
+	if w.verifying() {
+		actualKeys := verifyPureValue(w, tapeKey, func() []string { return nil })
+		countFmt := "incremental verification: ForEach %s row count changed (%d -> %d) during full evaluation"
+		keyFmt := "incremental verification: ForEach %s key at index %d changed (%q -> %q) during full evaluation"
+		if w.verify.repaint {
+			countFmt = "incremental verification: repaint attempted while ForEach %s row count changed (%d -> %d)"
+			keyFmt = "incremental verification: repaint attempted while ForEach %s key at index %d changed (%q -> %q)"
 		}
-		if k == "" {
-			b.errorf("ForEach key at index %d %s must not be empty", i, atScope(feScope))
-			continue
+		if !b.checkForEachKeyOrder(feScope, len(actualKeys), func(i int) string { return actualKeys[i] }, rowKeys, countFmt, keyFmt) {
+			return
 		}
-		if strings.Contains(k, "/") {
-			b.errorf("ForEach key %q %s must not contain '/'", k, atScope(feScope))
-			continue
-		}
-		if _, dup := seen[k]; dup {
-			b.errorf("duplicate ForEach key %q %s", k, atScope(feScope))
-			continue
-		}
-		seen[k] = struct{}{}
-		rowScope := joinID(feScope, k)
-		b.buildForEachUncachedRow(adapter, i, childIdx, k, parent, owner, rowScope, ts, disabled)
+	} else {
+		verifyPureValue(w, tapeKey, func() []string { return rowKeys })
+	}
+	for i, k := range rowKeys {
+		b.buildForEachUncachedRow(adapter, i, childIdx, k, parent, owner, joinID(feScope, k), ts, disabled)
 	}
 }
 
 func (b *builder) buildForEachUncachedRow(adapter forEachModelAdapter, rowIndex, childIdx int, key string, parent *node, owner View, rowScope string, ts textStyle, disabled bool) {
-	prevLocalGen, prevInLocal := b.enterLocalCallback()
-	defer b.restoreLocalCallback(prevLocalGen, prevInLocal)
+	prevScope := b.enterLocal(0, "fe-uncached", rowScope)
+	defer b.restoreOutputScope(prevScope)
 	el := verifyValue(b.w, "Component:"+rowScope, func() Element {
 		cx := &Cx{
 			w:         b.w,
@@ -1018,45 +1097,44 @@ func (b *builder) buildForEachUncachedRow(adapter forEachModelAdapter, rowIndex,
 	}
 }
 
-func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, owner View, feScope string, ts textStyle, disabled bool, childIdx int) {
+func (b *builder) buildForEachVerify(adapter forEachModelAdapter, slotKey forEachSlotKey, parent *node, owner View, feScope string, ts textStyle, disabled bool, childIdx int) {
 	w := b.w
 	e := w.views[owner]
-	parentKey := b.slotOf(parent).key
-	slotKey := forEachSlotKey{
-		owner:     e,
-		scope:     feScope,
-		parentKey: parentKey,
-		index:     childIdx,
-		depth:     uint8(b.compDepth),
-	}
-	s := w.forEaches[slotKey]
-	origS := s
-	if w.verifySource != nil && s != nil {
-		origKey := slotKey
-		origKey.owner = w.verifySource.views[owner]
-		if orig := w.verifySource.forEaches[origKey]; orig != nil {
-			origS = orig
-		}
-	}
-	base := s.replayBase()
-	if !base.valid {
+	evalStamp := verifyPureValue(w, forEachEvalVerifyKey(slotKey), func() forEachEvalStamp {
+		return forEachEvalStamp{}
+	})
+	evaluated := !w.verify.repaint && evalStamp.pass == w.passSeq
+	if evalStamp.uncached {
 		b.buildForEachUncached(adapter, parent, owner, feScope, ts, disabled, childIdx)
 		return
 	}
-	if w.verifyValueReaders != nil {
+	s := w.forEaches[slotKey]
+	var origS *forEachSlot
+	if w.verifySource != nil {
+		origKey := slotKey
+		origKey.owner = w.verifySource.views[owner]
+		origS = w.verifySource.forEaches[origKey]
+	} else {
+		origS = s
+	}
+	before := s.replayBase()
+	actual := origS.replayBase()
+	if !before.valid && !actual.valid {
+		b.buildForEachUncached(adapter, parent, owner, feScope, ts, disabled, childIdx)
+		return
+	}
+	if w.verifyValueReaders != nil && origS != nil {
 		w.checkValueVersions(valueReaderKey{owner, origS, valueBuild})
 	}
-	ownerOutput := e.output
-	if b.componentOwner == owner && b.componentOutputID != 0 {
-		ownerOutput = b.componentOutputID
-	}
+	ownerOutput := b.parentOutput(owner, e)
 	outerR, outerFound := e.comps[origS]
 	km := adapter.keyedVersion()
-	outerChanged := !outerFound || outerR.output == 0 || outerR.parentOutput != ownerOutput || outerR.scope != feScope ||
+	outerInvalid := !outerFound || outerR.output == 0 || outerR.parentOutput != ownerOutput || outerR.scope != feScope ||
 		(outerR.readDirection != LayoutDirectionAutomatic && outerR.readDirection != ts.layoutDirection) ||
 		(outerR.readTheme && !themesEqual(outerR.theme, b.th)) ||
-		(w.verify != nil && w.verify.repaint && outerR.dirty) ||
-		(b.inLocalCallback && ((!w.verify.repaint && (e.build == nil || outerR.build == nil)) || w.verify.forEachFull[origS]))
+		(w.verify.repaint && outerR.dirty)
+	freshLocal := evaluated && b.freshLocalOutput()
+	outerChanged := outerInvalid || freshLocal
 	keys, full := forEachVerifyKeys(w, adapter)
 	n := len(keys)
 	if !full {
@@ -1066,83 +1144,43 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 	if km == nil && !outerChanged && notifier != nil {
 		notifier.syncBeforeRead(nil)
 	}
-	plan := base.plan(notifier, km, n, outerChanged)
-	if w.verify != nil && !outerChanged && !plan.notifierSwitched && !(km == nil && notifier == nil) && !plan.unprovable && w.verify.forEachFull[origS] {
+	plan := before.plan(notifier, km, n, outerChanged)
+	if !outerChanged && !plan.notifierSwitched && !(km == nil && notifier == nil) && !plan.unprovable && w.verify.forEachFull[origS] {
 		b.errorf("AMBI_VERIFY_INCREMENTAL: ForEach %s ran full row rebuild while enclosing closure output was unchanged", atScope(feScope))
 	}
-	ranAll := outerChanged || plan.notifierSwitched || plan.unprovable || (km == nil && notifier == nil && w.verify.forEachFull[origS])
-	if w.verify != nil && w.verify.repaint && (outerChanged || ranAll) {
+	ranAll := outerChanged || plan.notifierSwitched || plan.unprovable || (km == nil && notifier == nil && evaluated)
+	if w.verify.repaint && (outerChanged || ranAll) {
 		b.errorf("incremental verification: repaint attempted while ForEach %s inputs changed", atScope(feScope))
 		return
 	}
-	rowKeys := keys
-	if !full {
-		rowKeys = make([]string, n)
+	keyAt := adapter.key
+	if full {
+		keyAt = func(i int) string { return keys[i] }
 	}
-	seen := make(map[string]struct{}, n)
-	invalidKey := false
-	for i := range n {
-		k := ""
-		if full {
-			k = keys[i]
-		} else {
-			k = adapter.key(i)
-		}
-		if k == "" {
-			b.errorf("ForEach key at index %d %s must not be empty", i, atScope(feScope))
-			invalidKey = true
-			continue
-		}
-		if strings.Contains(k, "/") {
-			b.errorf("ForEach key %q %s must not contain '/'", k, atScope(feScope))
-			invalidKey = true
-			continue
-		}
-		if _, dup := seen[k]; dup {
-			b.errorf("duplicate ForEach key %q %s", k, atScope(feScope))
-			invalidKey = true
-			continue
-		}
-		seen[k] = struct{}{}
-		if !full {
-			rowKeys[i] = k
-		}
-	}
-	if invalidKey {
+	rowKeys, ok := b.validateForEachKeys(feScope, n, keyAt)
+	if !ok {
 		return
 	}
-	checkRowKeys := func(want []*forEachRowEntry, countFmt, keyFmt string) bool {
-		if len(want) != n {
-			b.errorf(countFmt, atScope(feScope), len(want), n)
-			return false
-		}
-		for i := range n {
-			if want[i].key != rowKeys[i] {
-				b.errorf(keyFmt, atScope(feScope), i, want[i].key, rowKeys[i])
-				return false
-			}
-		}
-		return true
-	}
-	if w.verify != nil && w.verify.repaint {
-		if !checkRowKeys(
-			base.rows,
+	if w.verify.repaint {
+		if !b.checkForEachKeyOrder(
+			feScope,
+			len(before.rows),
+			func(i int) string { return before.rows[i].key },
+			rowKeys,
 			"incremental verification: repaint attempted while ForEach %s row count changed (%d -> %d)",
 			"incremental verification: repaint attempted while ForEach %s key at index %d changed (%q -> %q)",
 		) {
 			return
 		}
-	} else if w.verify != nil {
-		if origBase := origS.replayBase(); origBase.valid {
-			countFmt := "incremental verification: ForEach %s row count changed (%d -> %d) without incremental update"
-			keyFmt := "incremental verification: ForEach %s key at index %d changed (%q -> %q) without incremental update"
-			if outerChanged {
-				countFmt = "incremental verification: ForEach %s row count changed (%d -> %d) during full evaluation"
-				keyFmt = "incremental verification: ForEach %s key at index %d changed (%q -> %q) during full evaluation"
-			}
-			if !checkRowKeys(origBase.rows, countFmt, keyFmt) {
-				return
-			}
+	} else if actual.valid {
+		countFmt := "incremental verification: ForEach %s row count changed (%d -> %d) without incremental update"
+		keyFmt := "incremental verification: ForEach %s key at index %d changed (%q -> %q) without incremental update"
+		if outerChanged {
+			countFmt = "incremental verification: ForEach %s row count changed (%d -> %d) during full evaluation"
+			keyFmt = "incremental verification: ForEach %s key at index %d changed (%q -> %q) during full evaluation"
+		}
+		if !b.checkForEachKeyOrder(feScope, len(actual.rows), func(i int) string { return actual.rows[i].key }, rowKeys, countFmt, keyFmt) {
+			return
 		}
 	}
 
@@ -1150,7 +1188,7 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 		k := rowKeys[i]
 		rowScope := joinID(feScope, k)
 
-		entry, mismatchDirty := base.selectRow(i, k, plan, outerChanged)
+		entry, mismatchDirty := before.selectRow(i, k, plan, outerChanged)
 		var r builtComponent
 		var hasR bool
 		if entry != nil && entry.comp != nil {
@@ -1172,7 +1210,7 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 			(r.readDirection != LayoutDirectionAutomatic && r.readDirection != ts.layoutDirection) ||
 			(r.readTheme && !themesEqual(r.theme, b.th)) ||
 			rowChanged
-		if w.verify != nil && w.verify.repaint && ranBuild {
+		if w.verify.repaint && ranBuild {
 			b.errorf("incremental verification: repaint attempted while ForEach row %q %s requires rebuild", k, atScope(feScope))
 			return
 		}
@@ -1205,7 +1243,6 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 		}
 
 		prevOwner, prevOutput := b.componentOwner, b.componentOutputID
-		prevEncOut := b.pushOutput(rowOut)
 		prevPrefix := b.slotRowPrefix
 		prevDyn := b.dynamicLower()
 		if ranBuild {
@@ -1214,13 +1251,12 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 		b.componentOwner, b.componentOutputID = owner, rowOut
 		b.compDepth += 2
 		b.slotRowPrefix = forEachRowPrefix(childIdx, k)
-		prevLG, prevLI := b.resetLocalCallback()
+		prevScope := b.enterCached(rowOut)
 		rn := b.build(el, parent, owner, rowScope, ts, disabled)
-		b.restoreLocalCallback(prevLG, prevLI)
+		b.restoreOutputScope(prevScope)
 		b.setDynamicLower(prevDyn)
 		b.slotRowPrefix = prevPrefix
 		b.compDepth -= 2
-		b.restoreOutput(prevEncOut)
 		b.componentOwner, b.componentOutputID = prevOwner, prevOutput
 		if rn != nil {
 			parent.children = append(parent.children, rn)
@@ -1314,7 +1350,7 @@ func (b *builder) forEachPathStep(c *viewBuildCache, s *forEachSlot, d *viewBuil
 	b.skipThemeDeps = nil
 	b.toolbarNoShrink = d.input.toolbarNoShrink()
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
-	prevEncOut := b.pushOutput(r.output)
+	prevScope := b.enterCached(r.output)
 	b.componentOwner, b.componentOutputID = e.view, r.output
 	prevLogicalParent, prevLogicalIndex, prevRowPrefix := b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix
 	b.slotLogicalParent = cp
@@ -1327,7 +1363,7 @@ func (b *builder) forEachPathStep(c *viewBuildCache, s *forEachSlot, d *viewBuil
 		b.ctx, b.th = prevCtx, prevTh
 		b.skipThemeDeps = prevSkipThemeDeps
 		b.toolbarNoShrink = prevNoShrink
-		b.restoreOutput(prevEncOut)
+		b.restoreOutputScope(prevScope)
 		b.componentOwner, b.componentOutputID = prevOwner, prevOutput
 		b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix = prevLogicalParent, prevLogicalIndex, prevRowPrefix
 	}()
@@ -1851,7 +1887,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 
 	b.viewBuilds = append(b.viewBuilds, d)
 	b.pushViewSeenAt()
-	prevEncOut := b.pushOutput(feOutput)
+	prevScope := b.enterCached(feOutput)
 	b.componentOutputID = feOutput
 	b.compDepth++
 
@@ -1864,7 +1900,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 		d.setFlag(viewBuildHasMountedActions, wasMounted)
 		d.setFlag(viewBuildHasThemeScopes, wasThemed)
 		b.compDepth--
-		b.restoreOutput(prevEncOut)
+		b.restoreOutputScope(prevScope)
 		b.popViewSeenAt()
 		b.viewBuilds = b.viewBuilds[:len(b.viewBuilds)-1]
 		return false
@@ -2012,7 +2048,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 	}
 
 	b.compDepth--
-	b.restoreOutput(prevEncOut)
+	b.restoreOutputScope(prevScope)
 	b.popViewSeenAt()
 	b.viewBuilds = b.viewBuilds[:len(b.viewBuilds)-1]
 

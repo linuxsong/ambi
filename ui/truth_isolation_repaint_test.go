@@ -1959,6 +1959,8 @@ func TestTruthIsolationHotStructSizesZeroBloat(t *testing.T) {
 		{"forEachRowEntry", unsafe.Sizeof(forEachRowEntry{}), 232},
 		{"forEachSlot", unsafe.Sizeof(forEachSlot{}), 640},
 		{"skipSlot", unsafe.Sizeof(skipSlot{}), 440},
+		{"builder", unsafe.Sizeof(builder{}), 1600},
+		{"deferredLayer", unsafe.Sizeof(deferredLayer{}), 168},
 	}
 	for _, c := range checks {
 		if c.got > c.baseline {
@@ -1998,12 +2000,13 @@ func TestTruthIsolationHotStructSizesZeroBloat(t *testing.T) {
 		t.Fatalf("windowRuntime layout flag group span = %d B, want <= 8 B", span)
 	}
 
-	t.Logf("hot structs (B): Style=%d node=%d nodeBuild=%d Div=%d Text=%d Icon=%d elemState=%d viewBuildCache=%d viewEntry=%d builtComponent=%d windowRuntime=%d forEachRowEntry=%d forEachSlot=%d skipSlot=%d",
+	t.Logf("hot structs (B): Style=%d node=%d nodeBuild=%d Div=%d Text=%d Icon=%d elemState=%d viewBuildCache=%d viewEntry=%d builtComponent=%d windowRuntime=%d forEachRowEntry=%d forEachSlot=%d skipSlot=%d builder=%d deferredLayer=%d",
 		unsafe.Sizeof(Style{}), unsafe.Sizeof(node{}), unsafe.Sizeof(nodeBuild{}),
 		unsafe.Sizeof(DivElement{}), unsafe.Sizeof(TextElement{}), unsafe.Sizeof(IconElement{}),
 		unsafe.Sizeof(elemState{}), unsafe.Sizeof(viewBuildCache{}), unsafe.Sizeof(viewEntry{}),
 		unsafe.Sizeof(builtComponent{}), unsafe.Sizeof(windowRuntime{}), unsafe.Sizeof(forEachRowEntry{}),
-		unsafe.Sizeof(forEachSlot{}), unsafe.Sizeof(skipSlot{}))
+		unsafe.Sizeof(forEachSlot{}), unsafe.Sizeof(skipSlot{}),
+		unsafe.Sizeof(builder{}), unsafe.Sizeof(deferredLayer{}))
 }
 
 func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T) {
@@ -3826,4 +3829,1703 @@ func TestLocalContentCallbackNestedForEachUpdates(t *testing.T) {
 			}
 		})
 	})
+}
+
+func truthFindAnyNode(h *Headless, id string) *node {
+	var found *node
+	h.do(func() {
+		if h.w.presented != nil {
+			found = h.w.presented.byID.get(id)
+		}
+	})
+	return found
+}
+
+type localRowProbeComp struct {
+	ComponentBase
+	model  *Model[int]
+	label  string
+	noID   bool
+	builds *int
+}
+
+func (c *localRowProbeComp) Build(cx *Cx) Element {
+	if c.builds != nil && !cx.w.verifying() && !cx.w.rechecking {
+		*c.builds++
+	}
+	txt := c.label
+	if c.model != nil {
+		txt = fmt.Sprint(c.model.Item(0))
+	}
+	t := Text(txt)
+	if !c.noID {
+		t.ID("label")
+	}
+	return t
+}
+
+type localReactiveProbeComp struct {
+	ComponentBase
+	val    *Value[int]
+	builds *int
+}
+
+func (c *localReactiveProbeComp) Build(cx *Cx) Element {
+	if c.builds != nil && !cx.w.verifying() && !cx.w.rechecking {
+		*c.builds++
+	}
+	return Text(fmt.Sprint(c.val.Get(cx))).ID("label")
+}
+
+type localSubItem struct {
+	key  string
+	text string
+}
+
+type localRowNestedComp struct {
+	ComponentBase
+	model      *Model[int]
+	memoKey    *int
+	subModel   *Model[localSubItem]
+	outerBld   *int
+	memoBld    *int
+	subRowBlds map[string]*int
+}
+
+func (c *localRowNestedComp) Build(cx *Cx) Element {
+	if c.outerBld != nil && !cx.w.verifying() && !cx.w.rechecking {
+		*c.outerBld++
+	}
+	mv := *c.memoKey
+	return Div().ID("nested").Column().Child(
+		Text(fmt.Sprint(c.model.Item(0))).ID("row-val"),
+		Memo(mv, func(cx *Cx) Element {
+			if c.memoBld != nil && !cx.w.verifying() && !cx.w.rechecking {
+				*c.memoBld++
+			}
+			return Div().ID("memo-box").Column().Child(
+				Text(fmt.Sprintf("m:%d", mv)).ID("memo-lbl"),
+				ForEach(c.subModel, func(cx *Cx, it localSubItem) Element {
+					if cnt := c.subRowBlds[it.key]; cnt != nil && !cx.w.verifying() && !cx.w.rechecking {
+						*cnt++
+					}
+					return Text(it.text).ID("sub-lbl")
+				}).ID("sub-fe"),
+			)
+		}),
+	)
+}
+
+var localObsCounters [16]atomic.Int64
+
+type localObsMutableKeyState struct{ tag int }
+
+type localObsProbeComp struct {
+	ComponentBase
+	Observed
+	IDTag      string
+	Count      int
+	UseMutable bool
+	MutableTag int
+	CounterID  int
+}
+
+func (c *localObsProbeComp) Build(cx *Cx) Element {
+	if !cx.w.verifying() && !cx.w.rechecking && c.CounterID >= 0 && c.CounterID < len(localObsCounters) {
+		localObsCounters[c.CounterID].Add(1)
+	}
+	if c.UseMutable {
+		st := KeyedState[localObsMutableKeyState](cx, "mut")
+		st.tag = c.MutableTag
+		return Text(fmt.Sprintf("%d:%d", c.Count, st.tag)).ID(c.IDTag)
+	}
+	return Text(fmt.Sprint(c.Count)).ID(c.IDTag)
+}
+
+func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
+	t.Run("A1_CalendarDayContentMemo", func(t *testing.T) {
+		targetDay := DateOf(2026, 6, 15)
+		var ver Value[int]
+		ver.Set(10)
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				Calendar("cal", targetDay).DayContent(func(cx *Cx, d Date, _ DayState) Element {
+					if d != targetDay {
+						return Text(fmt.Sprint(d.Day()))
+					}
+					v := ver.Get(cx)
+					return Div().ID("cell").Child(
+						Memo(v, func(*Cx) Element {
+							return Text(fmt.Sprint(v)).ID("label")
+						}),
+					)
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 420, Height: 420, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		var hostOut0 uint64
+		h.do(func() { hostOut0 = h.w.views[root].output })
+		h.do(func() { ver.Set(15) })
+		h.Settle()
+		noErrors(t, h)
+		var hostOut1 uint64
+		h.do(func() { hostOut1 = h.w.views[root].output })
+		if hostOut1 != hostOut0 {
+			t.Fatalf("host output changed unexpectedly: %d -> %d", hostOut0, hostOut1)
+		}
+		if n := truthFindNode(h, "root/cal/grid/"+targetDay.String()+"/cell/label"); n == nil || n.text != "15" {
+			t.Fatalf("label = %+v, want 15", n)
+		}
+	})
+
+	t.Run("A2_RangeCalendarDayContentMemo", func(t *testing.T) {
+		targetDay := DateOf(2026, 6, 15)
+		var ver Value[int]
+		ver.Set(10)
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				RangeCalendar("rc", DateRange{Start: targetDay, End: targetDay.AddDays(2)}).
+					DayContent(func(cx *Cx, d Date, _ RangeDayState) Element {
+						if d != targetDay {
+							return Text(fmt.Sprint(d.Day()))
+						}
+						v := ver.Get(cx)
+						return Div().ID("cell").Child(
+							Memo(v, func(*Cx) Element {
+								return Text(fmt.Sprint(v)).ID("label")
+							}),
+						)
+					}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 420, Height: 420, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		var hostOut0 uint64
+		h.do(func() { hostOut0 = h.w.views[root].output })
+		h.do(func() { ver.Set(15) })
+		h.Settle()
+		noErrors(t, h)
+		var hostOut1 uint64
+		h.do(func() { hostOut1 = h.w.views[root].output })
+		if hostOut1 != hostOut0 {
+			t.Fatalf("host output changed unexpectedly: %d -> %d", hostOut0, hostOut1)
+		}
+		if n := truthFindNode(h, "root/rc/grid/"+targetDay.String()+"/content/cell/label"); n == nil || n.text != "15" {
+			t.Fatalf("label = %+v, want 15", n)
+		}
+	})
+
+	t.Run("A3_WithThemeMemoKeyChanged", func(t *testing.T) {
+		var ver Value[int]
+		ver.Set(10)
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					v := ver.Get(cx)
+					return Memo(v, func(*Cx) Element {
+						return Text(fmt.Sprint(v)).ID("label")
+					})
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		h.do(func() { ver.Set(15) })
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindNode(h, "root/label"); n == nil || n.text != "15" {
+			t.Fatalf("label = %+v, want 15", n)
+		}
+	})
+
+	t.Run("A4_WithThemeMemoKeySameSkips", func(t *testing.T) {
+		var tick Value[int]
+		memoBuilds := 0
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					tVal := tick.Get(cx)
+					return Div().Column().Child(
+						Text(fmt.Sprintf("t:%d", tVal)).ID("tick"),
+						Memo("stable", func(cx *Cx) Element {
+							if !cx.w.verifying() && !cx.w.rechecking {
+								memoBuilds++
+							}
+							return Text("const").ID("memo")
+						}),
+					)
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		b0 := memoBuilds
+		h.do(func() { tick.Set(1) })
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindNode(h, "root/tick"); n == nil || n.text != "t:1" {
+			t.Fatalf("tick = %+v, want t:1", n)
+		}
+		if memoBuilds != b0 {
+			t.Fatalf("Memo rebuilt with constant key: %d -> %d", b0, memoBuilds)
+		}
+	})
+
+	t.Run("A5_LocalContentObservedPropChanged", func(t *testing.T) {
+		localObsCounters[0].Store(0)
+		var ver Value[int]
+		ver.Set(1)
+		hostRenders := 0
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			if !cx.w.verifying() && !cx.w.rechecking {
+				hostRenders++
+			}
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					return &localObsProbeComp{IDTag: "obs", Count: ver.Get(cx), CounterID: 0}
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		r0 := hostRenders
+		b0 := localObsCounters[0].Load()
+		h.do(func() { ver.Set(2) })
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && hostRenders != r0 {
+			t.Fatalf("host Render re-ran unexpectedly: %d -> %d", r0, hostRenders)
+		}
+		if localObsCounters[0].Load() != b0+1 {
+			t.Fatalf("Observed builds = %d, want %d", localObsCounters[0].Load(), b0+1)
+		}
+		if n := truthFindNode(h, "root/obs"); n == nil || n.text != "2" {
+			t.Fatalf("obs node = %+v, want 2", n)
+		}
+	})
+
+	t.Run("A6_LocalContentObservedPropSameSkips", func(t *testing.T) {
+		localObsCounters[1].Store(0)
+		var tick Value[int]
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					tv := tick.Get(cx)
+					return Div().Column().Child(
+						Text(fmt.Sprint(tv)).ID("tick"),
+						&localObsProbeComp{IDTag: "obs", Count: 1, CounterID: 1},
+					)
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		b0 := localObsCounters[1].Load()
+		h.do(func() { tick.Set(1) })
+		h.Settle()
+		noErrors(t, h)
+		if localObsCounters[1].Load() != b0 {
+			t.Fatalf("Observed component rebuilt with unchanged props: %d -> %d", b0, localObsCounters[1].Load())
+		}
+		if n := truthFindNode(h, "root/tick"); n == nil || n.text != "1" {
+			t.Fatalf("tick = %+v, want 1", n)
+		}
+	})
+
+	t.Run("A7_LocalContentObservedMutableKeyedRebuilds", func(t *testing.T) {
+		localObsCounters[2].Store(0)
+		var tick Value[int]
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					tv := tick.Get(cx)
+					return &localObsProbeComp{
+						IDTag:      "obs",
+						Count:      1,
+						UseMutable: true,
+						MutableTag: tv,
+						CounterID:  2,
+					}
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		b0 := localObsCounters[2].Load()
+		h.do(func() { tick.Set(5) })
+		h.Settle()
+		noErrors(t, h)
+		if localObsCounters[2].Load() != b0+1 {
+			t.Fatalf("mutable keyed Observed skipped erroneously: %d -> %d", b0, localObsCounters[2].Load())
+		}
+		if n := truthFindNode(h, "root/obs"); n == nil || n.text != "1:5" {
+			t.Fatalf("obs node = %+v, want 1:5", n)
+		}
+	})
+
+	t.Run("A8_MultiPassStagedNotProvedByCommittedInput", func(t *testing.T) {
+		var ver Value[int]
+		ver.Set(10)
+		switched := false
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					v := ver.Get(cx)
+					return Div().Column().Child(
+						Div().ID("sizer").Width(float32(100+v)).Height(20).OnSizeChange(func(_ *Cx, sz Size) {
+							if sz.Width == 120 && !switched {
+								switched = true
+								ver.Set(10)
+							}
+						}),
+						Memo(v, func(*Cx) Element {
+							return Text(fmt.Sprint(v)).ID("label")
+						}),
+					)
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		if n := truthFindNode(h, "root/label"); n == nil || n.text != "10" {
+			t.Fatalf("initial label = %+v, want 10", n)
+		}
+		h.do(func() { ver.Set(20) })
+		h.Settle()
+		noErrors(t, h)
+		if !switched {
+			t.Fatal("expected first layout pass size change to trigger second layout pass")
+		}
+		if n := truthFindNode(h, "root/label"); n == nil || n.text != "10" {
+			t.Fatalf("multi-pass settled label = %+v, want 10", n)
+		}
+	})
+
+	t.Run("A9_InheritedLocalTapeDoesNotDemandMissingComponentTape", func(t *testing.T) {
+		localObsCounters[3].Store(0)
+		var sibVal Value[int]
+		sibView := newView(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("s:%d", sibVal.Get(cx))).ID("sib")
+		})
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					return &localObsProbeComp{
+						IDTag:      "obs",
+						Count:      1,
+						UseMutable: true,
+						MutableTag: 7,
+						CounterID:  3,
+					}
+				}),
+				Embed(sibView),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		b0 := localObsCounters[3].Load()
+		h.do(func() { sibVal.Set(42) })
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && localObsCounters[3].Load() != b0 {
+			t.Fatalf("inherited Observed component rebuilt during sibling update: %d -> %d", b0, localObsCounters[3].Load())
+		}
+		if n := truthFindNode(h, "root/sib"); n == nil || n.text != "s:42" {
+			t.Fatalf("sib = %+v, want s:42", n)
+		}
+	})
+
+	t.Run("A10_PathRebuildInnerDirtyOuterSkipInherited", func(t *testing.T) {
+		var innerVal Value[int]
+		outerMemoBuilds := 0
+		innerView := newView(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("in:%d", innerVal.Get(cx))).ID("inner")
+		})
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					return Memo("outer", func(cx *Cx) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							outerMemoBuilds++
+						}
+						return Div().ID("box").Child(Embed(innerView))
+					})
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		b0 := outerMemoBuilds
+		h.do(func() { innerVal.Set(9) })
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && outerMemoBuilds != b0 {
+			t.Fatalf("outer Memo rebuilt during inner path update: %d -> %d", b0, outerMemoBuilds)
+		}
+		if n := truthFindNode(h, "root/box/inner"); n == nil || n.text != "in:9" {
+			t.Fatalf("inner = %+v, want in:9", n)
+		}
+	})
+
+	t.Run("B1_ListSingleRowFixedPointer", func(t *testing.T) {
+		m := NewModel(func(int) string { return "k" }, 10)
+		builds := 0
+		p := &localRowProbeComp{model: m, builds: &builds}
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				List("ls", m, func(cx *Cx, _ int, i int) Element {
+					_ = m.At(cx, i)
+					return p
+				}).RowHeight(32).Width(200).Height(64),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		var out0 uint64
+		h.do(func() { out0 = h.w.views[root].comps[p].output })
+		b0 := builds
+		h.do(func() { m.Set(0, 15) })
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindNode(h, "root/ls/k/label"); n == nil || n.text != "15" {
+			t.Fatalf("row label = %+v, want 15", n)
+		}
+		var out1 uint64
+		h.do(func() { out1 = h.w.views[root].comps[p].output })
+		if out1 <= out0 {
+			t.Fatalf("component output did not advance: %d -> %d", out0, out1)
+		}
+		if builds != b0+1 {
+			t.Fatalf("component builds = %d, want %d", builds, b0+1)
+		}
+	})
+
+	t.Run("B2_ListRowRebuildWithoutHostRender", func(t *testing.T) {
+		m := NewModel(func(int) string { return "k" }, 10)
+		hostRenders := 0
+		builds := 0
+		p := &localRowProbeComp{model: m, builds: &builds}
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			if !cx.w.verifying() && !cx.w.rechecking {
+				hostRenders++
+			}
+			return Div().ID("root").Column().Child(
+				List("ls", m, func(cx *Cx, _ int, i int) Element {
+					_ = m.At(cx, i)
+					return p
+				}).RowHeight(32).Width(200).Height(64),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		var hostOut0 uint64
+		h.do(func() { hostOut0 = h.w.views[root].output })
+		r0, b0 := hostRenders, builds
+		h.do(func() { m.Set(0, 15) })
+		h.Settle()
+		noErrors(t, h)
+		var hostOut1 uint64
+		h.do(func() { hostOut1 = h.w.views[root].output })
+		if !h.w.verifyNotify && (hostRenders != r0 || hostOut1 != hostOut0) {
+			t.Fatalf("host re-rendered or changed output: renders=%d->%d out=%d->%d", r0, hostRenders, hostOut0, hostOut1)
+		}
+		if builds != b0+1 {
+			t.Fatalf("fixed row component builds = %d, want %d", builds, b0+1)
+		}
+		if n := truthFindNode(h, "root/ls/k/label"); n == nil || n.text != "15" {
+			t.Fatalf("label = %+v, want 15", n)
+		}
+	})
+
+	t.Run("B3_OrdinaryViewFixedPointerUninvalidatedSkipped", func(t *testing.T) {
+		builds := 0
+		p := &localRowProbeComp{label: "fixed", builds: &builds}
+		var sibVal Value[int]
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				p,
+				WithTheme(nil, func(cx *Cx) Element {
+					return Text(fmt.Sprint(sibVal.Get(cx))).ID("sib")
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		b0 := builds
+		h.do(func() { sibVal.Set(2) })
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && builds != b0 {
+			t.Fatalf("fixed pointer in ordinary View rebuilt: %d -> %d", b0, builds)
+		}
+		if n := truthFindNode(h, "root/sib"); n == nil || n.text != "2" {
+			t.Fatalf("sib = %+v, want 2", n)
+		}
+	})
+
+	t.Run("B4_CalendarAndWithThemeFixedPointerKeepCache", func(t *testing.T) {
+		targetDay := DateOf(2026, 6, 15)
+		calBuilds := 0
+		themeBuilds := 0
+		calComp := &localRowProbeComp{label: "cal-fixed", builds: &calBuilds}
+		themeComp := &localRowProbeComp{label: "theme-fixed", builds: &themeBuilds}
+		var tick Value[int]
+		calCalls := 0
+		themeCalls := 0
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				Calendar("cal", targetDay).DayContent(func(cx *Cx, d Date, _ DayState) Element {
+					if d != targetDay {
+						return Text(fmt.Sprint(d.Day()))
+					}
+					_ = tick.Get(cx)
+					if !cx.w.verifying() && !cx.w.rechecking {
+						calCalls++
+					}
+					return calComp
+				}),
+				WithTheme(nil, func(cx *Cx) Element {
+					_ = tick.Get(cx)
+					if !cx.w.verifying() && !cx.w.rechecking {
+						themeCalls++
+					}
+					return themeComp
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 420, Height: 460, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		cb0, tb0 := calBuilds, themeBuilds
+		cc0, tc0 := calCalls, themeCalls
+		h.do(func() { tick.Set(1) })
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && (calCalls <= cc0 || themeCalls <= tc0) {
+			t.Fatalf("expected callbacks to re-evaluate: cal=%d->%d theme=%d->%d", cc0, calCalls, tc0, themeCalls)
+		}
+		if !h.w.verifyNotify && (calBuilds != cb0 || themeBuilds != tb0) {
+			t.Fatalf("fixed pointer inside Calendar/WithTheme should retain cache: calBuilds=%d->%d themeBuilds=%d->%d", cb0, calBuilds, tb0, themeBuilds)
+		}
+	})
+
+	t.Run("B5_FixedPointerSubscribesOwnValueRebuilds", func(t *testing.T) {
+		var selfVal Value[int]
+		selfVal.Set(3)
+		builds := 0
+		p := &localReactiveProbeComp{val: &selfVal, builds: &builds}
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(*Cx) Element { return p }),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		b0 := builds
+		h.do(func() { selfVal.Set(9) })
+		h.Settle()
+		noErrors(t, h)
+		if builds != b0+1 {
+			t.Fatalf("reactive fixed pointer builds = %d, want %d", builds, b0+1)
+		}
+		if n := truthFindNode(h, "root/label"); n == nil || n.text != "9" {
+			t.Fatalf("label = %+v, want 9", n)
+		}
+	})
+
+	t.Run("B6_SamePassDuplicateAccessSharesBuild", func(t *testing.T) {
+		m := NewModel(func(int) string { return "k" }, 10)
+		builds := 0
+		p := &localRowProbeComp{model: m, noID: true, builds: &builds}
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				List("ls", m, func(cx *Cx, _ int, i int) Element {
+					_ = m.At(cx, i)
+					return Div().Column().Child(p, p)
+				}).RowHeight(40).Width(200).Height(96),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		b0 := builds
+		h.do(func() { m.Set(0, 22) })
+		h.Settle()
+		noErrors(t, h)
+		if builds != b0+1 {
+			t.Fatalf("same-pass shared component builds = %d, want %d (once per pass)", builds, b0+1)
+		}
+		if row := truthFindNode(h, "root/ls/k"); row == nil || len(row.children) != 1 || len(row.children[0].children) != 2 ||
+			row.children[0].children[0].text != "22" || row.children[0].children[1].text != "22" {
+			t.Fatalf("unexpected row children: %+v", row)
+		}
+	})
+
+	t.Run("B7_RepaintInheritsListRowWithoutBuild", func(t *testing.T) {
+		m := NewModel(func(int) string { return "k" }, 10)
+		builds := 0
+		p := &localRowProbeComp{model: m, builds: &builds}
+		var bg Value[Color]
+		bg.Set(RGB(0x112233))
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				List("ls", m, func(cx *Cx, _ int, i int) Element {
+					_ = m.At(cx, i)
+					return p
+				}).RowHeight(32).Width(200).Height(64),
+				Canvas(func(pt *Painter) {
+					pt.FillRect(0, 0, 20, 20, bg.Get(pt))
+				}).ID("cv").Size(20),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		b0 := builds
+		h.do(func() { bg.Set(RGB(0x445566)) })
+		h.Settle()
+		noErrors(t, h)
+		if builds != b0 {
+			t.Fatalf("repaint called list row Build: %d -> %d", b0, builds)
+		}
+	})
+
+	t.Run("B8_ListRowNestedMemoAndForEachKeepContracts", func(t *testing.T) {
+		m := NewModel(func(int) string { return "k" }, 10)
+		subModel := NewModel(func(it localSubItem) string { return it.key }, localSubItem{"s0", "v1"}, localSubItem{"s1", "ok"})
+		memoKey := 100
+		outerBld, memoBld := 0, 0
+		subRowBlds := map[string]*int{"s0": new(int), "s1": new(int)}
+		comp := &localRowNestedComp{
+			model:      m,
+			memoKey:    &memoKey,
+			subModel:   subModel,
+			outerBld:   &outerBld,
+			memoBld:    &memoBld,
+			subRowBlds: subRowBlds,
+		}
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				List("ls", m, func(cx *Cx, _ int, i int) Element {
+					_ = m.At(cx, i)
+					return comp
+				}).RowHeight(80).Width(220).Height(120),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 160, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		// 1. List row model update rebuilds fixed component comp, while nested Memo and ForEach inside Memo keep their caches.
+		o0, m0, s0b0, s1b0 := outerBld, memoBld, *subRowBlds["s0"], *subRowBlds["s1"]
+		h.do(func() { m.Set(0, 15) })
+		h.Settle()
+		noErrors(t, h)
+		if outerBld != o0+1 {
+			t.Fatalf("outer row component did not rebuild: %d -> %d", o0, outerBld)
+		}
+		if memoBld != m0 || (!h.w.verifyNotify && (*subRowBlds["s0"] != s0b0 || *subRowBlds["s1"] != s1b0)) {
+			t.Fatalf("nested Memo/ForEach rebuilt on outer model change: memo=%d->%d s0=%d->%d s1=%d->%d", m0, memoBld, s0b0, *subRowBlds["s0"], s1b0, *subRowBlds["s1"])
+		}
+		if n := truthFindNode(h, "root/ls/k/nested/row-val"); n == nil || n.text != "15" {
+			t.Fatalf("row-val = %+v, want 15", n)
+		}
+
+		// 2. Updating a single row in nested ForEach updates only that row while keeping Memo and sibling row cached.
+		m1, s0b, s1b := memoBld, *subRowBlds["s0"], *subRowBlds["s1"]
+		h.do(func() { subModel.Set(0, localSubItem{"s0", "v2"}) })
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && memoBld != m1 {
+			t.Fatalf("nested ForEach row edit rebuilt Memo: %d -> %d", m1, memoBld)
+		}
+		if *subRowBlds["s0"] != s0b+1 || (!h.w.verifyNotify && *subRowBlds["s1"] != s1b) {
+			t.Fatalf("nested ForEach row update mismatch: s0=%d->%d s1=%d->%d", s0b, *subRowBlds["s0"], s1b, *subRowBlds["s1"])
+		}
+		if n := truthFindNode(h, "root/ls/k/nested/memo-box/sub-fe/s0/sub-lbl"); n == nil || n.text != "v2" {
+			t.Fatalf("sub row s0 = %+v, want v2", n)
+		}
+	})
+
+	t.Run("D1_SelectClosedUnselectedValueContentSkippedHoverOnce", func(t *testing.T) {
+		valCalls := 0
+		hoverCalls := 0
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				Select("sel", []string{"one"}, -1).
+					ValueContent(func(*Cx, int, OptionState) Element {
+						valCalls++
+						return Text("custom")
+					}).
+					HoverStyle(func(s *Style) {
+						hoverCalls++
+						s.Width(120)
+					}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		h.do(func() {
+			h.w.state("root/sel").setHovered(true)
+			h.w.markPaintState("root/sel")
+		})
+		h.Settle()
+		noErrors(t, h)
+		if valCalls != 0 {
+			t.Fatalf("ValueContent calls = %d, want 0", valCalls)
+		}
+		if hoverCalls != 1 {
+			t.Fatalf("HoverStyle calls = %d, want 1", hoverCalls)
+		}
+		if n := truthFindNode(h, "root/sel"); n == nil || n.bounds.Width != 120 {
+			t.Fatalf("hovered select width = %+v, want 120", n)
+		}
+	})
+
+	t.Run("D2_SelectSelectedValueContentEvaluatedHoverOnce", func(t *testing.T) {
+		valCalls := 0
+		hoverCalls := 0
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				Select("sel", []string{"one", "two"}, 0).
+					ValueContent(func(cx *Cx, i int, _ OptionState) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							valCalls++
+						}
+						return Text(fmt.Sprintf("pick:%d", i)).ID("val-lbl")
+					}).
+					HoverStyle(func(s *Style) {
+						hoverCalls++
+						s.Width(130)
+					}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		if valCalls == 0 {
+			t.Fatal("expected ValueContent to execute for selected item")
+		}
+		h.do(func() {
+			h.w.state("root/sel").setHovered(true)
+			h.w.markPaintState("root/sel")
+		})
+		h.Settle()
+		noErrors(t, h)
+		if hoverCalls != 1 {
+			t.Fatalf("Select outer HoverStyle calls = %d, want 1", hoverCalls)
+		}
+		if n := truthFindNode(h, "root/sel"); n == nil || n.bounds.Width != 130 {
+			t.Fatalf("hovered select = %+v, want width 130", n)
+		}
+	})
+
+	t.Run("D3_SelectOpenOptionContentStyleClosureUpdates", func(t *testing.T) {
+		var tag Value[string]
+		tag.Set("v1")
+		root := newView(func(cx *Cx) Element {
+			tStr := tag.Get(cx)
+			return Div().ID("root").Column().Child(
+				Select("sel", []string{"alpha", "beta"}, 0).
+					OptionContent(func(_ *Cx, i int, st OptionState) Element {
+						bg := RGB(0x223344)
+						if st.Highlighted {
+							bg = RGB(0x556677)
+						}
+						return Div().ID(fmt.Sprintf("opt-%d", i)).Background(bg).Child(Text(tStr + ":" + []string{"alpha", "beta"}[i]))
+					}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 220, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		if err := h.Click("root/sel"); err != nil {
+			t.Fatal(err)
+		}
+		noErrors(t, h)
+		if n := truthFindAnyNode(h, "root/sel/options/opt0/opt-0"); n == nil || len(n.children) == 0 || n.children[0].text != "v1:alpha" {
+			t.Fatalf("option 0 initial = %+v", n)
+		}
+		h.do(func() { tag.Set("v2") })
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindAnyNode(h, "root/sel/options/opt0/opt-0"); n == nil || len(n.children) == 0 || n.children[0].text != "v2:alpha" {
+			t.Fatalf("option 0 updated = %+v, want v2:alpha", n)
+		}
+	})
+
+	t.Run("D4_CalendarDefaultDayNoLocalScope", func(t *testing.T) {
+		targetDay := DateOf(2026, 6, 15)
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				Calendar("cal", targetDay).OnChange(func(*Cx, Date) {}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 420, Height: 420, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		cellID := "root/cal/grid/" + targetDay.String()
+		cell := truthFindNode(h, cellID)
+		if cell == nil || cell.sourceDiv == nil {
+			t.Fatalf("missing default calendar cell node %s", cellID)
+		}
+		if cell.sourceDiv.flags&divLocalChildren != 0 {
+			t.Fatal("default Calendar day cell should not mark divLocalChildren")
+		}
+		h.do(func() {
+			h.w.state(cellID).setHovered(true)
+			h.w.markPaintState(cellID)
+		})
+		h.Settle()
+		noErrors(t, h)
+	})
+
+	t.Run("D5_CalendarCustomDayContentSeparatesCellAndContent", func(t *testing.T) {
+		targetDay := DateOf(2026, 6, 15)
+		var val Value[int]
+		val.Set(1)
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				Calendar("cal", targetDay).OnChange(func(*Cx, Date) {}).DayContent(func(cx *Cx, d Date, _ DayState) Element {
+					if d != targetDay {
+						return Text(fmt.Sprint(d.Day()))
+					}
+					return Text(fmt.Sprintf("custom:%d", val.Get(cx))).ID("day-txt")
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 420, Height: 420, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		customID := "root/cal/grid/" + targetDay.String()
+		staticID := "root/cal/grid/" + DateOf(2026, 6, 16).String()
+		cNode := truthFindNode(h, customID)
+		if cNode == nil || cNode.sourceDiv == nil || cNode.sourceDiv.flags&divLocalChildren == 0 {
+			t.Fatalf("custom Calendar day cell missing divLocalChildren: %+v", cNode)
+		}
+		sNode := truthFindNode(h, staticID)
+		if sNode != nil && sNode.sourceDiv != nil && sNode.sourceDiv.flags&divLocalChildren == 0 {
+			t.Fatalf("DayContent non-nil static fallback day unexpectedly omitted localChild or check: %+v", sNode)
+		}
+		h.do(func() { val.Set(2) })
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindNode(h, customID+"/day-txt"); n == nil || n.text != "custom:2" {
+			t.Fatalf("day-txt = %+v, want custom:2", n)
+		}
+	})
+
+	t.Run("D6_RangeCalendarNilAndTypedNilDayContentNoFalseScope", func(t *testing.T) {
+		dNil := DateOf(2026, 6, 14)
+		dTypedNil := DateOf(2026, 6, 15)
+		dCustom := DateOf(2026, 6, 16)
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				RangeCalendar("rc", DateRange{Start: dCustom, End: dCustom}).DayContent(func(_ *Cx, d Date, _ RangeDayState) Element {
+					switch d {
+					case dNil:
+						return nil
+					case dTypedNil:
+						var typedNil *DivElement
+						return typedNil
+					case dCustom:
+						return Text("mark").ID("mark")
+					default:
+						return Text(fmt.Sprint(d.Day()))
+					}
+				}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 420, Height: 420, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		for _, day := range []Date{dNil, dTypedNil} {
+			cellID := "root/rc/grid/" + day.String()
+			cn := truthFindNode(h, cellID+"/content")
+			if cn != nil && cn.sourceDiv != nil && cn.sourceDiv.flags&divLocalChildren != 0 {
+				t.Fatalf("nil/typed-nil RangeCalendar day %s wrongly set divLocalChildren", day)
+			}
+		}
+		if n := truthFindNode(h, "root/rc/grid/"+dCustom.String()+"/content/mark"); n == nil || n.text != "mark" {
+			t.Fatalf("custom RangeCalendar day = %+v, want mark", n)
+		}
+	})
+
+	t.Run("D7_ComboboxEditorAndGridViewLocalContentBoundaries", func(t *testing.T) {
+		t.Run("Combobox", func(t *testing.T) {
+			hoverCalls := 0
+			var tag Value[string]
+			tag.Set("a")
+			var textVal Value[string]
+			root := newView(func(cx *Cx) Element {
+				tVal := tag.Get(cx)
+				return Div().ID("root").Column().Child(
+					Combobox("cb", textVal.Get(cx), []string{"alpha", "beta"}).
+						OnChange(func(_ *Cx, s string) { textVal.Set(s) }).
+						SuggestionContent(func(_ *Cx, i int, _ OptionState) Element {
+							return Text(fmt.Sprintf("%s:%d", tVal, i)).ID(fmt.Sprintf("sug-%d", i))
+						}).
+						HoverStyle(func(s *Style) {
+							hoverCalls++
+							s.Width(180)
+						}),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 220, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+			h.do(func() {
+				h.w.state("root/cb").setHovered(true)
+				h.w.markPaintState("root/cb")
+			})
+			h.Settle()
+			noErrors(t, h)
+			if hoverCalls != 1 {
+				t.Fatalf("Combobox outer HoverStyle calls = %d, want 1", hoverCalls)
+			}
+			h.Focus("root/cb")
+			must(t, h.Press("down"))
+			h.do(func() { tag.Set("b") })
+			h.Settle()
+			noErrors(t, h)
+			if n := truthFindAnyNode(h, "root/cb/suggestions/0/sug-0"); n == nil || n.text != "b:0" {
+				t.Fatalf("combobox custom suggestion = %+v, want b:0", n)
+			}
+		})
+
+		t.Run("EditorCompletion", func(t *testing.T) {
+			hoverCalls := 0
+			var tag Value[string]
+			tag.Set("c1")
+			var q Value[string]
+			root := newView(func(cx *Cx) Element {
+				tVal := tag.Get(cx)
+				return Div().ID("root").Column().Child(
+					Editor("ed", q.Get(cx)).Width(240).
+						OnChange(func(_ *Cx, s string) { q.Set(s) }).
+						Complete(func(_ *Cx, r *CompletionRequest) {
+							r.Show([]Completion{{Label: "item0", To: r.Caret}})
+						}).
+						CompletionRow(func(_ *Cx, it Completion, _ bool) Element {
+							return Text(tVal + ":" + it.Label).ID("crow")
+						}).
+						HoverStyle(func(s *Style) {
+							hoverCalls++
+							s.Width(250)
+						}),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 220, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+			h.do(func() {
+				h.w.state("root/ed").setHovered(true)
+				h.w.markPaintState("root/ed")
+			})
+			h.Settle()
+			noErrors(t, h)
+			if hoverCalls != 1 {
+				t.Fatalf("Editor outer HoverStyle calls = %d, want 1", hoverCalls)
+			}
+			if err := h.Click("root/ed"); err != nil {
+				t.Fatal(err)
+			}
+			h.do(func() { tag.Set("c2") })
+			h.Settle()
+			noErrors(t, h)
+			if n := truthFindNode(h, "root/ed/completions/0/crow"); n == nil || n.text != "c2:item0" {
+				t.Fatalf("completion custom row = %+v, want c2:item0", n)
+			}
+		})
+
+		t.Run("GridView", func(t *testing.T) {
+			m := NewModel(func(s string) string { return s }, "g0", "g1")
+			var ver Value[int]
+			ver.Set(1)
+			root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+				return Div().ID("root").Column().Child(
+					GridView("gv", m, func(cx *Cx, it string, _ int) Element {
+						return Text(fmt.Sprintf("%s:%d", it, ver.Get(cx))).ID("lbl")
+					}).CellSize(80, 40).Width(200).Height(100),
+				)
+			})}
+			h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 140, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+			h.do(func() { ver.Set(2) })
+			h.Settle()
+			noErrors(t, h)
+			if n := truthFindNode(h, "root/gv/g0/lbl"); n == nil || n.text != "g0:2" {
+				t.Fatalf("GridView cell = %+v, want g0:2", n)
+			}
+		})
+	})
+
+	t.Run("D8_WithThemeMemoHoverStyleResetsLocalKeepsAncestorPeak", func(t *testing.T) {
+		// 1. Direct scope verification: enterCached zeroes local while retaining enclosing ancestor peak H.
+		calls := 0
+		d := Div().ID("mbox").Width(80).Height(30).HoverStyle(func(s *Style) {
+			calls++
+			s.Width(120)
+		})
+		owner := newView(func(*Cx) Element { return nil })
+		n := &node{nodeBuild: &nodeBuild{id: "mbox", owner: owner, sourceDiv: d}}
+		w := &windowRuntime{
+			passSeq: 1,
+			outputs: 4,
+			views:   map[View]*viewEntry{owner: {view: owner, output: 1}},
+			states:  map[string]*elemState{"mbox": {hovered: true}},
+			paintStyles: map[string]preparedPaintStyle{
+				"mbox": {source: n.nodeBuild, outputs: 5, base: d.style, state: divStyleState{Hovered: true}, theme: LightTheme(), style: Style{width: px(120)}},
+			},
+		}
+		b := &builder{w: w, th: LightTheme()}
+		ancestorPrev := b.enterLocal(0, "theme", "root/theme") // outputs=5 -> local=5, peak=5
+		memoPrev := b.enterCached(2)                           // local=0, peak stays 5
+		if b.localCallbackGen != 0 || b.enclosingOutput < 5 {
+			t.Fatalf("enterCached inside WithTheme = (local=%d, peak=%d), want local=0 peak>=5", b.localCallbackGen, b.enclosingOutput)
+		}
+		got := b.divStyle(d, n, w.states["mbox"])
+		if calls != 0 || got.width != px(120) {
+			t.Fatalf("reusable style at peak<=5 rejected: calls=%d width=%v", calls, got.width)
+		}
+		b.restoreOutputScope(memoPrev)
+		b.restoreOutputScope(ancestorPrev)
+
+		// Advancing ancestor WithTheme output past p.outputs=5 must still invalidate after enterCached zeroes local.
+		ancestorPrev = b.enterLocal(0, "theme", "root/theme") // outputs=6 -> peak=6 > 5
+		memoPrev = b.enterCached(2)                           // local=0, peak=6
+		if b.localCallbackGen != 0 || b.outputPeak(owner) != 6 {
+			t.Fatalf("advanced ancestor outputPeak = %d (local=%d), want peak=6 local=0", b.outputPeak(owner), b.localCallbackGen)
+		}
+		got = b.divStyle(d, n, w.states["mbox"])
+		if calls != 1 || got.width != px(120) {
+			t.Fatalf("stale style with ancestor H=6 > 5 was not invalidated: calls=%d", calls)
+		}
+		b.restoreOutputScope(memoPrev)
+		b.restoreOutputScope(ancestorPrev)
+
+		// 2. End-to-end headless: WithTheme re-running in fallback invalidates prepared HoverStyle inside Memo.
+		var themeTick Value[int]
+		var memoKey Value[int]
+		memoKey.Set(1)
+		liveCalls := 0
+		boxEl := Div().ID("mbox").Width(80).Height(30).HoverStyle(func(s *Style) {
+			liveCalls++
+			s.Width(120)
+		})
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					_ = themeTick.Get(cx)
+					return Memo(memoKey.Get(cx), func(*Cx) Element {
+						return boxEl
+					})
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		h.do(func() {
+			h.w.state("root/mbox").setHovered(true)
+			h.w.markPaintState("root/mbox")
+		})
+		h.Settle()
+		noErrors(t, h)
+		// Fallback full build re-evaluates uncached WithTheme (advancing ancestor H past repaint snapshot),
+		// so HoverStyle must re-evaluate to 2 rather than falsely skipping via Memo's local=0.
+		if liveCalls < 2 {
+			t.Fatalf("expected ancestor WithTheme re-execution to invalidate prepared style across Memo: liveCalls=%d", liveCalls)
+		}
+		h.do(func() {
+			themeTick.Set(1)
+			memoKey.Set(2)
+		})
+		h.Settle()
+		noErrors(t, h)
+	})
+
+	t.Run("D9_SiblingLocalCallbacksDoNotCrossContaminate", func(t *testing.T) {
+		var leftTick Value[int]
+		rightHoverCalls := 0
+		switched := false
+		rightHover := Div().ID("right-box").Width(80).Height(30).HoverStyle(func(s *Style) {
+			rightHoverCalls++
+			s.Width(110)
+		}).OnSizeChange(func(_ *Cx, sz Size) {
+			// Force a second full layout pass inside the SAME fallback produceFrame
+			// so preceding sibling WithTheme advances w.outputs twice before rightHover builds.
+			if sz.Width == 110 && !switched {
+				switched = true
+				leftTick.Set(1)
+			}
+		})
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					return Text(fmt.Sprintf("L:%d", leftTick.Get(cx))).ID("left-txt")
+				}),
+				rightHover,
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 140, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		h.do(func() {
+			h.w.state("root/right-box").setHovered(true)
+			h.w.markPaintState("root/right-box")
+		})
+		h.Settle()
+		noErrors(t, h)
+		if !switched {
+			t.Fatal("expected multi-pass fallback rebuild to re-run preceding WithTheme sibling")
+		}
+		if rightHoverCalls != 1 {
+			t.Fatalf("preceding sibling local callback polluted following sibling prepared style: calls=%d, want 1", rightHoverCalls)
+		}
+		if n := truthFindNode(h, "root/left-txt"); n == nil || n.text != "L:1" {
+			t.Fatalf("left-txt = %+v, want L:1", n)
+		}
+	})
+
+	t.Run("D10_UnrelatedSiblingViewRenderKeepsPreparedStyle", func(t *testing.T) {
+		var aTick, bTick Value[int]
+		hoverCallsA := 0
+		triggered := false
+		boxA := Div().ID("boxA").Width(80).Height(30).HoverStyle(func(s *Style) {
+			hoverCallsA++
+			s.Width(120)
+		}).OnSizeChange(func(_ *Cx, sz Size) {
+			// During repaint fallback's first pass, dirty sibling viewB and a sibling WithTheme in viewA
+			// so pass 2 advances w.outputs past p.outputs while viewA's own output remains <= p.outputs.
+			if sz.Width == 120 && !triggered {
+				triggered = true
+				bTick.Set(1)
+				aTick.Set(1)
+			}
+		})
+		viewA := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("va").Column().Child(
+				boxA,
+				WithTheme(nil, func(cx *Cx) Element {
+					return Text(fmt.Sprint(aTick.Get(cx))).ID("a-lbl")
+				}),
+			)
+		})}
+		viewB := newView(func(cx *Cx) Element {
+			return Text(fmt.Sprint(bTick.Get(cx))).ID("b-lbl")
+		})
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(Embed(viewA), Embed(viewB))
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 160, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		h.do(func() {
+			h.w.state("root/va/boxA").setHovered(true)
+			h.w.markPaintState("root/va/boxA")
+		})
+		h.Settle()
+		noErrors(t, h)
+		if !triggered {
+			t.Fatal("expected second pass in fallback produceFrame")
+		}
+		if hoverCallsA != 1 {
+			t.Fatalf("unrelated sibling view invalidated boxA prepared style: hoverCallsA=%d, want 1", hoverCallsA)
+		}
+	})
+
+	t.Run("E1_WithThemeAnchoredContentStyleRestoresDecl", func(t *testing.T) {
+		var tick Value[int]
+		colors := []Color{RGB(0x224466), RGB(0x883344)}
+		popup := Div().ID("pop").Width(60).Height(20)
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					i := tick.Get(cx) % 2
+					return Div().ID("anchor").Width(40).Height(20).Child(
+						Anchored(
+							Div().ID("pop-wrap").HoverStyle(func(s *Style) {
+								s.Background(colors[i])
+							}).Child(popup, Text(fmt.Sprint(tick.Get(cx))).ID("pop-txt")),
+						).Position(10, 10),
+					)
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 160, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		h.do(func() {
+			h.w.state("root/anchor/pop-wrap").setHovered(true)
+			h.w.markPaintState("root/anchor/pop-wrap")
+		})
+		h.Settle()
+		noErrors(t, h)
+		var bg0, bg1 Color
+		h.do(func() {
+			if n := h.w.presented.byID.get("root/anchor/pop-wrap"); n != nil {
+				bg0 = h.w.presented.effectiveStyle(n).bg
+			}
+		})
+		if bg0 != colors[0] {
+			t.Fatalf("initial popup effective bg = %+v, want %v", bg0, colors[0])
+		}
+		h.do(func() { tick.Set(1) })
+		h.Settle()
+		noErrors(t, h)
+		h.do(func() {
+			if n := h.w.presented.byID.get("root/anchor/pop-wrap"); n != nil {
+				bg1 = h.w.presented.effectiveStyle(n).bg
+			}
+		})
+		if bg1 != colors[1] {
+			t.Fatalf("updated popup effective bg = %+v, want %v", bg1, colors[1])
+		}
+	})
+
+	t.Run("E2_NestedLayersKeepRespectiveDeclSources", func(t *testing.T) {
+		var outerVal, innerVal Value[int]
+		outerVal.Set(1)
+		innerVal.Set(10)
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					ov := outerVal.Get(cx)
+					return Div().ID("outer-anchor").Width(40).Height(20).Child(
+						Anchored(
+							Div().ID("outer-layer").Column().Child(
+								Text(fmt.Sprintf("o:%d", ov)).ID("outer-txt"),
+								WithTheme(nil, func(cx *Cx) Element {
+									iv := innerVal.Get(cx)
+									return Div().ID("inner-anchor").Width(30).Height(20).Child(
+										Anchored(Text(fmt.Sprintf("i:%d", iv)).ID("inner-txt")).Position(10, 10),
+									)
+								}),
+							),
+						).Position(5, 5),
+					)
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 280, Height: 200, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		h.do(func() { innerVal.Set(20) })
+		h.Settle()
+		h.do(func() { outerVal.Set(2) })
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindAnyNode(h, "root/outer-anchor/outer-layer/outer-txt"); n == nil || n.text != "o:2" {
+			t.Fatalf("outer-txt = %+v, want o:2", n)
+		}
+		if n := truthFindAnyNode(h, "root/outer-anchor/outer-layer/inner-anchor/inner-txt"); n == nil || n.text != "i:20" {
+			t.Fatalf("inner-txt = %+v, want i:20", n)
+		}
+	})
+
+	t.Run("E3_SiblingLayersLocalAndStaticIsolated", func(t *testing.T) {
+		var localTick Value[int]
+		staticHoverCalls := 0
+		staticBox := Div().ID("static-pop").Width(70).Height(20).HoverStyle(func(s *Style) {
+			staticHoverCalls++
+			s.Width(110)
+		})
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					return Div().ID("a-local").Width(40).Height(20).Child(
+						Anchored(Text(fmt.Sprint(localTick.Get(cx))).ID("local-pop")).Position(10, 40),
+					)
+				}),
+				Div().ID("a-static").Width(40).Height(20).Child(Anchored(staticBox).Position(10, 10)),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		// Preceding local layer runs first in both main tree and buildLayers during hover fallback;
+		// restoring scope after the local layer preserves prepared style reuse for static-pop.
+		h.do(func() {
+			h.w.state("root/a-static/static-pop").setHovered(true)
+			h.w.markPaintState("root/a-static/static-pop")
+		})
+		h.Settle()
+		noErrors(t, h)
+		if staticHoverCalls != 1 {
+			t.Fatalf("initial staticHoverCalls = %d, want 1", staticHoverCalls)
+		}
+		h.do(func() { localTick.Set(2) })
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindAnyNode(h, "root/a-local/local-pop"); n == nil || n.text != "2" {
+			t.Fatalf("local-pop = %+v, want 2", n)
+		}
+	})
+
+	t.Run("E4_ToolbarOverflowPlaceholderPreservesDecl", func(t *testing.T) {
+		dark := DarkTheme()
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(dark, func(*Cx) Element {
+					return Div().ID("tb-box").Width(160).Child(
+						Toolbar("tb").Label("Tools").Child(
+							Button("b1", "AlphaLongAction"),
+							Button("b2", "BetaLongAction"),
+						),
+					)
+				}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		if err := h.Click("root/tb-box/tb/overflow"); err != nil {
+			t.Fatal(err)
+		}
+		noErrors(t, h)
+
+		var errMsg string
+		h.do(func() {
+			f := h.w.presented
+			c := h.w.views[root].build
+			tbNode := f.byID.get("root/tb-box/tb")
+			moreNode := f.byID.get("root/tb-box/tb/overflow")
+			ms := h.w.states[moreNode.id].menu
+			placeholder := deferredLayer{
+				owner:  root,
+				anchor: moreNode,
+				scope:  "root/tb-box/tb/overflow",
+				ctx:    h.w.buildContextSet().root,
+				theme:  f.rootTheme,
+				decl:   outputScope{peak: 42, local: 17, flags: outputFresh},
+			}
+			cand := &frame{
+				root:        f.root,
+				rootTheme:   f.rootTheme,
+				themeScopes: f.themeScopes,
+				byID:        f.byID,
+			}
+			b := &builder{
+				w:        h.w,
+				tree:     h.w.tree,
+				f:        cand,
+				ids:      map[string]*node{},
+				th:       f.rootTheme,
+				ctx:      h.w.buildContextSet().root,
+				toolbars: []builtToolbar{{meta: c.toolbars[0], tbNode: tbNode, openMS: ms}},
+				layers:   []deferredLayer{placeholder},
+			}
+			b.enqueueOpenToolbarOverflowLayers(0, 0)
+			if len(b.layers) != 1 {
+				errMsg = fmt.Sprintf("layers=%d, want 1", len(b.layers))
+				return
+			}
+			wantDecl := outputScope{peak: 42, local: 17, flags: outputFresh}
+			if b.layers[0].decl != wantDecl {
+				errMsg = fmt.Sprintf("replaced layer decl = %+v, want %+v", b.layers[0].decl, wantDecl)
+			}
+		})
+		if errMsg != "" {
+			t.Fatal(errMsg)
+		}
+	})
+
+	t.Run("E5_LayerUncachedMemoAndForEachKeyOrder", func(t *testing.T) {
+		var memoVal Value[int]
+		memoVal.Set(10)
+		m := NewModel(func(s string) string { return s }, "a", "b")
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					mv := memoVal.Get(cx)
+					return Div().ID("anchor").Width(40).Height(20).Child(
+						Anchored(
+							Div().ID("panel").Column().Child(
+								Memo(mv, func(*Cx) Element { return Text(fmt.Sprintf("lm:%d", mv)).ID("lm") }),
+								ForEach(m, func(_ *Cx, k string) Element { return Text(k).ID("k") }).ID("lfe"),
+							),
+						).Position(10, 10),
+					)
+				}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		h.do(func() {
+			memoVal.Set(15)
+			m.Swap(0, 1)
+		})
+		h.Settle()
+		noErrors(t, h)
+		if n := truthFindAnyNode(h, "root/anchor/panel/lm"); n == nil || n.text != "lm:15" {
+			t.Fatalf("layer uncached memo = %+v, want lm:15", n)
+		}
+		if panel := truthFindAnyNode(h, "root/anchor/panel"); panel == nil || len(panel.children) < 3 || panel.children[1].text != "b" || panel.children[2].text != "a" {
+			t.Fatalf("layer uncached ForEach rows = %+v", panel)
+		}
+	})
+
+	t.Run("E6_ElemMemoSamePointerDifferentLocalOutputAndLocalChildren", func(t *testing.T) {
+		shared := Div().ID("card").Width(100).Height(24).Child(Text("fixed").ID("txt"))
+		var tick Value[int]
+		var targetDay = DateOf(2026, 6, 15)
+		var dayVal Value[int]
+		dayVal.Set(1)
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					_ = tick.Get(cx)
+					return shared
+				}),
+				Div().ID("cal-wrap").Child(
+					Calendar("cal", targetDay).DayContent(func(cx *Cx, d Date, _ DayState) Element {
+						if d != targetDay {
+							return Text(fmt.Sprint(d.Day()))
+						}
+						return Text(fmt.Sprint(dayVal.Get(cx))).ID("dlbl")
+					}),
+				),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 420, Height: 480, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		var memoOut0, memoOut1 uint64
+		var wrapMemoNil bool
+		h.do(func() {
+			n := h.w.presented.byID.get("root/card")
+			if n == nil || n.memo == nil {
+				return
+			}
+			memoOut0 = n.memo.output
+			wrap := h.w.presented.byID.get("root/cal-wrap")
+			wrapMemoNil = wrap != nil && wrap.memo == nil
+		})
+		if memoOut0 == 0 {
+			t.Fatal("expected card to create an elemMemo")
+		}
+		if !wrapMemoNil {
+			t.Fatal("ancestor wrapping divLocalChildren must not create elemMemo")
+		}
+		h.do(func() {
+			tick.Set(1)
+			dayVal.Set(2)
+		})
+		h.Settle()
+		noErrors(t, h)
+		h.do(func() {
+			if n := h.w.presented.byID.get("root/card"); n != nil && n.memo != nil {
+				memoOut1 = n.memo.output
+			}
+		})
+		if memoOut1 == memoOut0 || memoOut1 == 0 {
+			t.Fatalf("elemMemo did not update output across local callbacks: %d -> %d", memoOut0, memoOut1)
+		}
+		if n := truthFindNode(h, "root/cal-wrap/cal/grid/"+targetDay.String()+"/dlbl"); n == nil || n.text != "2" {
+			t.Fatalf("dlbl = %+v, want 2", n)
+		}
+	})
+
+	t.Run("E7_WithThemeSliceTableSameLenDifferentOrderRemapsHeights", func(t *testing.T) {
+		type rowItem struct {
+			key string
+			msg string
+		}
+		shortItem := rowItem{key: "short", msg: "hi"}
+		tallItem := rowItem{key: "tall", msg: strings.Repeat("long wrapped message ", 10)}
+		var flip Value[bool]
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					items := []rowItem{shortItem, tallItem}
+					if flip.Get(cx) {
+						items[0], items[1] = items[1], items[0]
+					}
+					return Table("tbl", Slice(items, func(it rowItem) string { return it.key }),
+						TextCol("msg", "Msg", func(it rowItem) string { return it.msg }).Width(120).Wrap(0),
+					).Width(180).Height(220)
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 220, Height: 260, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		var hShort0, hTall0 float32
+		h.do(func() {
+			st := h.w.states["root/tbl/rows"]
+			if st != nil && st.rows != nil {
+				hShort0 = st.rows.byKey["short"].h
+				hTall0 = st.rows.byKey["tall"].h
+			}
+		})
+		if hShort0 <= 0 || hTall0 <= hShort0 {
+			t.Fatalf("expected tall row > short row: short=%v tall=%v", hShort0, hTall0)
+		}
+
+		h.do(func() { flip.Set(true) })
+		h.Settle()
+		noErrors(t, h)
+
+		var hRow0, hRow1, slotH0, slotH1 float32
+		h.do(func() {
+			nTall := h.w.presented.byID.get("root/tbl/rows/tall")
+			nShort := h.w.presented.byID.get("root/tbl/rows/short")
+			if nTall != nil {
+				hRow0 = nTall.bounds.Height
+			}
+			if nShort != nil {
+				hRow1 = nShort.bounds.Height
+			}
+			if st := h.w.states["root/tbl/rows"]; st != nil && st.rows != nil && len(st.rows.h) >= 2 {
+				slotH0, slotH1 = st.rows.h[0], st.rows.h[1]
+			}
+		})
+		if hRow0 != hTall0 || hRow1 != hShort0 || slotH0 != hTall0 || slotH1 != hShort0 {
+			t.Fatalf("Slice Table row heights after flip = nodes(tall:%v, short:%v) slots(%v, %v), want (%v, %v)", hRow0, hRow1, slotH0, slotH1, hTall0, hShort0)
+		}
+	})
+
+	t.Run("E8_ControlledTextInWithThemeRejectsSameProp", func(t *testing.T) {
+		var val Value[string]
+		val.Set("ac")
+		var trigger Value[int]
+		accept := true
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					_ = trigger.Get(cx)
+					return TextField("tf", val.Get(cx)).Width(200).OnChange(func(_ *Cx, s string) {
+						if accept {
+							val.Set(s)
+						} else {
+							trigger.Set(trigger.value + 1)
+						}
+					})
+				}),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		const id = "root/tf"
+		h.Focus(id)
+		must(t, h.Press("left"))
+		h.Type("b")
+		if txt, caret, anchor := h.FieldText(id); txt != "abc" || caret != 2 || anchor != 2 || val.value != "abc" {
+			t.Fatalf("mid-insert in WithTheme: text=%q caret=%d anchor=%d val=%q, want \"abc\" 2/2", txt, caret, anchor, val.value)
+		}
+		must(t, h.Press("right"))
+		h.Type("!")
+		must(t, h.Press("mod-z"))
+		if txt, caret, _ := h.FieldText(id); txt != "abc" || caret != 3 {
+			t.Fatalf("after undo in WithTheme: text=%q caret=%d, want \"abc\" 3", txt, caret)
+		}
+		must(t, h.Press("left"))
+		accept = false
+		h.Type("x")
+		if txt, caret, anchor := h.FieldText(id); txt != "abc" || caret != 2 || anchor != 2 {
+			t.Fatalf("after rejection in WithTheme: text=%q caret=%d anchor=%d, want \"abc\" 2/2", txt, caret, anchor)
+		}
+		h.do(func() {
+			ed := h.w.states[id].edit
+			if len(ed.undo) != 1 || len(ed.redo) != 1 {
+				t.Errorf("undo=%d redo=%d, want 1/1", len(ed.undo), len(ed.redo))
+			}
+		})
+		accept = true
+		must(t, h.Press("mod-shift-z"))
+		if txt, _, _ := h.FieldText(id); txt != "abc!" {
+			t.Fatalf("redo after rejection = %q, want \"abc!\"", txt)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("E9_RepaintAfterFailedCandidateUsesLastCommittedTape", func(t *testing.T) {
+		var paintColor Value[Color]
+		paintColor.Set(RGB(0x112233))
+		var failCandidate atomic.Bool
+		var themeTick Value[int]
+
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					_ = themeTick.Get(cx)
+					c := Div().ID("local-box").Column().Child(
+						Memo("m", func(*Cx) Element { return Text("ok").ID("m-lbl") }),
+					)
+					if failCandidate.Load() {
+						c.Child(Div().ID("dup"), Div().ID("dup"))
+					}
+					return c
+				}),
+				Canvas(func(p *Painter) {
+					p.FillRect(0, 0, 20, 20, paintColor.Get(p))
+				}).ID("cv").Size(20),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 160, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		// Fail one candidate build inside local callback; presented frame and verify tape remain intact.
+		failCandidate.Store(true)
+		h.do(func() { themeTick.Set(1) })
+		h.Settle()
+		if len(h.Errors()) == 0 {
+			t.Fatal("expected candidate build failure from duplicate IDs")
+		}
+		failCandidate.Store(false)
+
+		// Immediate repaint via PaintValue without re-rendering views must succeed against committed output & tape.
+		errBeforeRepaint := len(h.Errors())
+		h.do(func() { paintColor.Set(RGB(0x445566)) })
+		h.Settle()
+		if errs := h.Errors(); len(errs) != errBeforeRepaint {
+			t.Fatalf("repaint after failed candidate errored: %v", errs[errBeforeRepaint:])
+		}
+		if n := truthFindNode(h, "root/local-box/m-lbl"); n == nil || n.text != "ok" {
+			t.Fatalf("m-lbl = %+v, want ok", n)
+		}
+	})
+}
+
+func TestLocalOutputScopeProductionZeroAllocs(t *testing.T) {
+	w := &windowRuntime{passSeq: 1}
+	b := &builder{w: w}
+	allocs := testing.AllocsPerRun(200, func() {
+		p1 := b.enterLocal(0, "theme", "root/theme")
+		s := b.snapshotOutput()
+		p2 := b.enterCached(s.peak)
+		p3 := b.restoreDeclaredOutput(s)
+		_ = b.freshLocalOutput()
+		_ = b.freshListRow()
+		_ = b.outputPeak(nil)
+		_ = b.elementOutput()
+		b.restoreOutputScope(p3)
+		b.restoreOutputScope(p2)
+		b.restoreOutputScope(p1)
+	})
+	if allocs != 0 {
+		t.Fatalf("production outputScope operations allocs = %v, want 0", allocs)
+	}
 }

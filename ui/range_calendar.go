@@ -132,10 +132,6 @@ func (e *RangeCalendarElement) DayContent(fn func(cx *Cx, date Date, state Range
 	return e
 }
 
-func (e *RangeCalendarElement) hasLocalContent() bool {
-	return e.dayContent != nil
-}
-
 // Label sets the semantic name of the range calendar.
 func (e *RangeCalendarElement) Label(label string) *RangeCalendarElement {
 	e.label, e.hasLabel = label, true
@@ -943,10 +939,10 @@ func (e *RangeCalendarElement) dayCell(
 	content := verifyValue(w, "range calendar day:"+id, func() Element {
 		return e.dayContent(cx, day, dayState)
 	})
-	if content == nil {
+	if content == nil || isNilElement(content) {
 		return cell
 	}
-	return cell.Child(Div().ID("content").AlignItems(Center).JustifyContent(Center).Child(content))
+	return cell.Child(Div().ID("content").AlignItems(Center).JustifyContent(Center).localChild(content))
 }
 
 func (e *RangeCalendarElement) pickDay(cx *Cx, storage *elemState, full string, day Date) {

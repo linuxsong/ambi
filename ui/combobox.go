@@ -306,10 +306,6 @@ func (b *builder) comboLayer(n *node, owner View) {
 		Shadow(shadowMdPreset).MaxHeight(comboRows*28+10).OverflowYScroll().Role(RoleList).Label(b.appStrings().Suggestions).
 		Enter(popupEnter).EffectOrigin(0.5, 0).
 		EnterTiming(Timing{Duration: th.durationFast(), Easing: th.EasingEnter})
-	if c.content != nil {
-		prevLocalGen, prevInLocal := b.enterLocalCallback()
-		defer b.restoreLocalCallback(prevLocalGen, prevInLocal)
-	}
 	var cx *Cx
 	query := ""
 	if c.content != nil {
@@ -328,7 +324,7 @@ func (b *builder) comboLayer(n *node, owner View) {
 		if c.content != nil {
 			row.MinHeight(28)
 			row.presentational = true
-			row.Child(verifyValue(w, "suggestion content:"+full+"/"+id, func() Element {
+			row.localChild(verifyValue(w, "suggestion content:"+full+"/"+id, func() Element {
 				return c.content(cx, i, OptionState{Highlighted: highlighted})
 			}))
 		} else {

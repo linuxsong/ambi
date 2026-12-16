@@ -455,9 +455,7 @@ func (b *builder) buildViewOutput(v View, el Element, parent *node, scope string
 	defer b.popBoundary()
 	w := b.w
 	e := w.views[v]
-	defer b.restoreOutput(b.pushOutput(e.output))
-	prevLG, prevLI := b.resetLocalCallback()
-	defer b.restoreLocalCallback(prevLG, prevLI)
+	defer b.restoreOutputScope(b.enterCached(e.output))
 	in := b.viewInput(parent, scope, ts, disabled)
 	start := w.verifyStart()
 	c := e.build

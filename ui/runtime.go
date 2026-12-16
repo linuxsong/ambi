@@ -333,8 +333,13 @@ type windowRuntime struct {
 	syncResizePending       bool
 	producingFrame          bool   // true while produceFrame is executing on the UI thread
 	reentrantFrameAsked     bool   // platform Frame arrived while produceFrame was running
-	pendingTrayClose        bool   // trayPanel.close() ran during produceFrame; finish reset on exit
+	pendingTrayClose        bool   // trayPanel.close() ran during produceFrame or input dispatch; finish reset on exit
 	pendingTrayCloseGen     uint64 // closeGen captured when pendingTrayClose was armed
+	inputDispatchDepth      int    // nesting depth of synchronous raw input execution on this window
+	inputHitLocked          bool   // true after pre-hit discrete flush until outermost input completes
+	deferredInputFrame      bool   // platform RequestFrame or Frame arrived during input dispatch; flush at safe exit
+	pendingModalDismiss     bool   // modal block multi-layer dismiss deferred until safe exit / next frame
+	runningInputSafeExit    bool   // guards safe-exit convergence against re-entrancy
 	retryPending            bool   // legacy retry for platforms without Occlusion
 	ownFrameAsked           bool   // a visual check is coalesced into the next Frame
 	discreteInputPending    bool   // discrete input completed without a commit yet (ADR-092)
@@ -579,10 +584,231 @@ func (w *windowRuntime) requestPlatformFrame() {
 			w.commitPhase |= phaseDeferredFrame
 			return
 		}
+		if w.inInputDispatch() {
+			w.deferredInputFrame = true
+			return
+		}
 		if idleProbeEnabled {
 			idleProbeRecordFrameRequest()
 		}
 		w.plat.RequestFrame()
+	}
+}
+
+type inputDispatchScope struct {
+	entryDepth int
+	prevLocked bool
+	outer      bool
+	armed      bool
+}
+
+func (w *windowRuntime) inInputDispatch() bool {
+	return w != nil && w.inputDispatchDepth > 0
+}
+
+func (w *windowRuntime) isInputFrameLocked() bool {
+	return w != nil && w.inputDispatchDepth > 0 && w.inputHitLocked
+}
+
+func (w *windowRuntime) canProduceSyncFrame() bool {
+	return w != nil && !w.closed && !w.producingFrame && !w.building && !w.isInputFrameLocked()
+}
+
+func (w *windowRuntime) isBusyForAgent() bool {
+	return w != nil && (w.producingFrame || w.building || w.commitPhase != phaseIdle || w.inInputDispatch())
+}
+
+func (w *windowRuntime) deferInputOrFrame() {
+	if w == nil || w.closed {
+		return
+	}
+	if w.inInputDispatch() {
+		w.deferredInputFrame = true
+	} else if w.producingFrame {
+		w.reentrantFrameAsked = true
+	} else {
+		w.requestPlatformFrame()
+	}
+}
+
+func (w *windowRuntime) enterInputDispatch(allowPreHitFlush bool) inputDispatchScope {
+	if w == nil {
+		return inputDispatchScope{}
+	}
+	outer := w.inputDispatchDepth == 0
+	prevLocked := w.inputHitLocked
+	w.inputDispatchDepth++
+	if outer {
+		w.inputHitLocked = !allowPreHitFlush
+	} else if !allowPreHitFlush {
+		w.inputHitLocked = true
+	}
+	return inputDispatchScope{
+		entryDepth: w.inputDispatchDepth,
+		prevLocked: prevLocked,
+		outer:      outer,
+		armed:      true,
+	}
+}
+
+func (w *windowRuntime) lockInputAfterFlush() {
+	if w != nil && w.inputDispatchDepth > 0 {
+		w.inputHitLocked = true
+	}
+}
+
+func (w *windowRuntime) abortInputDispatch(scope inputDispatchScope) {
+	if w == nil || !scope.armed || w.inputDispatchDepth < scope.entryDepth {
+		return
+	}
+	w.inputDispatchDepth = scope.entryDepth - 1
+	if scope.outer {
+		w.inputHitLocked = false
+		w.clearDeferredSafeExitState()
+	} else {
+		w.inputHitLocked = scope.prevLocked
+	}
+}
+
+func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
+	if w == nil || !scope.armed {
+		return
+	}
+	if w.inputDispatchDepth >= scope.entryDepth {
+		w.inputDispatchDepth = scope.entryDepth - 1
+	}
+	if scope.outer {
+		w.inputHitLocked = false
+		w.runInputSafeExit()
+	} else if w.producingFrame {
+		w.inputHitLocked = scope.prevLocked
+	}
+}
+
+func (w *windowRuntime) clearDeferredSafeExitState() {
+	w.deferredInputFrame = false
+	w.pendingModalDismiss = false
+	w.pendingTrayClose = false
+	w.pendingTrayCloseGen = 0
+	if p := w.trayPanel; p != nil {
+		p.pendingOpen = false
+		p.pendingRefit = false
+		p.needsCloseReset = false
+	}
+}
+
+func (w *windowRuntime) abortInputSafeExit() {
+	if w == nil || !w.runningInputSafeExit {
+		return
+	}
+	w.runningInputSafeExit = false
+	w.clearDeferredSafeExitState()
+}
+
+func (w *windowRuntime) finishInputSafeExit() {
+	w.runningInputSafeExit = false
+}
+
+func (w *windowRuntime) needsDelayedFrameRequest() bool {
+	if w == nil {
+		return false
+	}
+	hasDerived := w.app != nil && w.app.values != nil && w.app.values.hasPendingDerived()
+	return w.needsFrame || w.visualStale || w.animating || len(w.animViews) > 0 || hasDerived || (!w.platHidden && !w.occluded() && w.frameCallbacks.hasAny())
+}
+
+func (w *windowRuntime) hasPendingSafeExitWork() bool {
+	if w == nil {
+		return false
+	}
+	if w.deferredInputFrame || w.pendingTrayClose || w.pendingModalDismiss {
+		return true
+	}
+	if p := w.trayPanel; p != nil && !p.destroyed && (p.pendingOpen || (p.pendingRefit && p.open)) {
+		return true
+	}
+	return false
+}
+
+func (w *windowRuntime) drainPendingTrayCloses() {
+	for range 8 {
+		if !w.pendingTrayClose {
+			break
+		}
+		if p := w.trayPanel; p != nil && p.pendingOpen {
+			w.pendingTrayClose = false
+			w.pendingTrayCloseGen = 0
+			break
+		}
+		gen := w.pendingTrayCloseGen
+		w.pendingTrayClose = false
+		w.pendingTrayCloseGen = 0
+		if !w.closed && w.trayPanelClosingGen(gen) {
+			if p := w.trayPanel; p != nil {
+				p.needsCloseReset = false
+			}
+			w.resetForTrayPanelClose(gen)
+			if w.trayPanelClosingGen(gen) && !w.pendingTrayClose {
+				w.freezeTrayPanelScheduling()
+			}
+		}
+	}
+	w.pendingTrayClose = false
+	w.pendingTrayCloseGen = 0
+}
+
+func (w *windowRuntime) runInputSafeExit() {
+	if w == nil || w.runningInputSafeExit || !w.hasPendingSafeExitWork() {
+		return
+	}
+	w.runningInputSafeExit = true
+	defer w.abortInputSafeExit()
+	w.runInputSafeExitBody()
+	w.finishInputSafeExit()
+}
+
+func (w *windowRuntime) runInputSafeExitBody() {
+	for range 8 {
+		progressed := false
+		if w.pendingTrayClose {
+			if p := w.trayPanel; p != nil && p.pendingOpen {
+				w.pendingTrayClose = false
+				w.pendingTrayCloseGen = 0
+			} else if !w.closed && !w.producingFrame && !w.building && w.commitPhase == phaseIdle {
+				w.drainPendingTrayCloses()
+				progressed = true
+			}
+		}
+		if p := w.trayPanel; p != nil && !p.destroyed && !w.closed && !w.producingFrame && !w.building && w.commitPhase == phaseIdle {
+			if p.pendingOpen {
+				anchor := p.fitAnchor
+				p.pendingOpen = false
+				p.needsCloseReset = false
+				p.openAt(anchor)
+				progressed = true
+			} else if p.pendingRefit && p.open {
+				p.pendingRefit = false
+				p.openAt(p.fitAnchor)
+				progressed = true
+			}
+		}
+		if w.pendingModalDismiss && !w.closed && !w.producingFrame && !w.building && w.commitPhase == phaseIdle && !w.frozenTrayPanel() {
+			w.pendingModalDismiss = false
+			w.convergeModalDismiss()
+			progressed = true
+		}
+		if !progressed {
+			break
+		}
+	}
+	if w.deferredInputFrame {
+		w.deferredInputFrame = false
+		if !w.closed && !w.frozenTrayPanel() && w.needsDelayedFrameRequest() {
+			w.requestPlatformFrame()
+		}
+	}
+	if !w.closed && len(w.waiters) > 0 {
+		w.resolveWaiters()
 	}
 }
 
@@ -663,7 +889,7 @@ func (w *windowRuntime) flushDiscreteInput() {
 	if !w.discreteInputPending || !w.hasPendingDiscreteFlush() {
 		return
 	}
-	if w.producingFrame || w.closed || w.frozenTrayPanel() || w.composing {
+	if w.producingFrame || w.building || w.isInputFrameLocked() || w.closed || w.frozenTrayPanel() || w.composing {
 		return
 	}
 	if frameMetricsEnabled {
@@ -685,32 +911,46 @@ func (w *windowRuntime) produceFrame(submit bool) {
 		w.reentrantFrameAsked = true
 		return
 	}
+	if w.isInputFrameLocked() {
+		if !w.closed {
+			w.deferredInputFrame = true
+		}
+		return
+	}
 	w.producingFrame = true
-	defer func() {
-		w.producingFrame = false
-		for range 8 {
-			if !w.pendingTrayClose {
-				break
-			}
-			gen := w.pendingTrayCloseGen
-			w.pendingTrayClose = false
-			w.pendingTrayCloseGen = 0
-			if !w.closed && w.trayPanelClosingGen(gen) {
-				w.resetForTrayPanelClose(gen)
-				if w.trayPanelClosingGen(gen) {
-					w.freezeTrayPanelScheduling()
-				}
-			}
+	defer w.abortProduceFrame()
+	w.produceFrameBody(submit)
+	w.finishProduceFrame()
+}
+
+func (w *windowRuntime) abortProduceFrame() {
+	if !w.producingFrame {
+		return
+	}
+	w.producingFrame = false
+	w.reentrantFrameAsked = false
+	if !w.inInputDispatch() {
+		w.clearDeferredSafeExitState()
+	}
+}
+
+func (w *windowRuntime) finishProduceFrame() {
+	w.producingFrame = false
+	if !w.inInputDispatch() {
+		w.drainPendingTrayCloses()
+	}
+	if w.reentrantFrameAsked {
+		w.reentrantFrameAsked = false
+		if !w.closed && !w.frozenTrayPanel() && w.needsDelayedFrameRequest() {
+			w.requestPlatformFrame()
 		}
-		w.pendingTrayClose = false
-		w.pendingTrayCloseGen = 0
-		if w.reentrantFrameAsked {
-			w.reentrantFrameAsked = false
-			if !w.closed && !w.frozenTrayPanel() && (w.needsFrame || w.visualStale || w.animating || len(w.animViews) > 0 || w.app.values.hasPendingDerived() || (!w.platHidden && !w.occluded() && w.frameCallbacks.hasAny())) {
-				w.requestPlatformFrame()
-			}
-		}
-	}()
+	}
+	if !w.inInputDispatch() && !w.closed && w.commitPhase == phaseIdle && !w.building {
+		w.runInputSafeExit()
+	}
+}
+
+func (w *windowRuntime) produceFrameBody(submit bool) {
 	w.flushGeometryChange()
 	var signal time.Time
 	if frameMetricsEnabled && submit {

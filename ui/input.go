@@ -80,8 +80,19 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	if w.presented == nil || w.closed {
 		return
 	}
+	scope := w.enterInputDispatch(e.Kind == platform.PointerDown || e.Kind == platform.PointerUp)
+	defer w.abortInputDispatch(scope)
+	w.pointerBody(e)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) pointerBody(e platform.PointerEvent) {
+	if w.presented == nil || w.closed {
+		return
+	}
 	if e.Kind == platform.PointerDown || e.Kind == platform.PointerUp {
 		marks, ok := w.prepareDiscreteInput()
+		w.lockInputAfterFlush()
 		if !ok {
 			if e.Kind == platform.PointerUp && !w.closed {
 				w.pointerUp(nil, Point{}, e, false)
@@ -390,6 +401,13 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 }
 
 func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, deliver bool) {
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	w.pointerUpBody(f, p, e, deliver)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) pointerUpBody(f *frame, p Point, e platform.PointerEvent, deliver bool) {
 	if w.hostCapture != "" && e.Button == w.hostCaptureBtn {
 		id := w.hostCapture
 		w.hostCapture, w.hostCaptureBtn = "", 0
@@ -1413,8 +1431,20 @@ func (w *windowRuntime) key(pe platform.KeyEvent) bool {
 	if w.presented == nil || w.closed {
 		return false
 	}
+	scope := w.enterInputDispatch(pe.Down)
+	defer w.abortInputDispatch(scope)
+	handled := w.keyBody(pe)
+	w.finishInputDispatch(scope)
+	return handled
+}
+
+func (w *windowRuntime) keyBody(pe platform.KeyEvent) bool {
+	if w.presented == nil || w.closed {
+		return false
+	}
 	if pe.Down {
 		marks, ok := w.prepareDiscreteInput()
+		w.lockInputAfterFlush()
 		if !ok {
 			return !w.closed && (w.hidden || w.frozenTrayPanel())
 		}
@@ -1713,6 +1743,13 @@ func (w *windowRuntime) leaveDateSegmentTo(n *node, next string, dst *[]postComm
 
 // textInput delivers committed text (typing or IME commit).
 func (w *windowRuntime) textInput(s string) {
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	w.textInputBody(s)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) textInputBody(s string) {
 	if w.closed || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() {
 		return
 	}
@@ -1757,6 +1794,13 @@ func (w *windowRuntime) textInput(s string) {
 // self-drawn field; while it is not empty, focus cannot be moved
 // programmatically. The bound value only changes when text is committed.
 func (w *windowRuntime) preeditInput(s string, caret int) {
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	w.preeditInputBody(s, caret)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) preeditInputBody(s string, caret int) {
 	if w.closed || w.isModalBlocked() {
 		if w.composing {
 			w.cancelComposition()

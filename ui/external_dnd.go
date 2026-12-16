@@ -116,6 +116,14 @@ func (w *windowRuntime) externalDragBlocked() bool {
 }
 
 func (w *windowRuntime) externalDragMove(p Point, formats DataFormat, allowed DropOperation) DropOperation {
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	op := w.externalDragMoveBody(p, formats, allowed)
+	w.finishInputDispatch(scope)
+	return op
+}
+
+func (w *windowRuntime) externalDragMoveBody(p Point, formats DataFormat, allowed DropOperation) DropOperation {
 	if w.externalDragBlocked() {
 		w.externalDragLeave()
 		return DropNone
@@ -207,13 +215,29 @@ func (w *windowRuntime) externalDragHover(d *dndState, changed bool) (DropOperat
 }
 
 func (w *windowRuntime) externalDragLeave() {
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	w.externalDragLeaveBody()
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) externalDragLeaveBody() {
 	if w.dnd != nil && w.dnd.external {
 		w.cancelDrag()
 	}
 }
 
 func (w *windowRuntime) externalDragDrop(p Point, formats DataFormat, allowed DropOperation, pkg DataPackage) DropOperation {
+	scope := w.enterInputDispatch(true)
+	defer w.abortInputDispatch(scope)
+	op := w.externalDragDropBody(p, formats, allowed, pkg)
+	w.finishInputDispatch(scope)
+	return op
+}
+
+func (w *windowRuntime) externalDragDropBody(p Point, formats DataFormat, allowed DropOperation, pkg DataPackage) DropOperation {
 	marks, ok := w.prepareDiscreteInput()
+	w.lockInputAfterFlush()
 	if !ok {
 		w.externalDragLeave()
 		_ = pkg.Close()

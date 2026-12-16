@@ -51,6 +51,13 @@ func (h *platformHandler) Frame(info platform.FrameInfo) {
 		w.reentrantFrameAsked = true
 		return
 	}
+	if w.inInputDispatch() {
+		if info.ContentLost {
+			w.visualStale = true
+		}
+		w.deferredInputFrame = true
+		return
+	}
 	if info.SyncResize {
 		w.syncResizePending = true
 		defer func() { w.syncResizePending = false }()
@@ -96,12 +103,33 @@ func (w *windowRuntime) stabilizeDerivedForFrame() {
 
 func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	w := h.rt()
+	if w.inInputDispatch() || w.producingFrame {
+		if info.ContentLost {
+			w.visualStale = true
+		}
+		w.deferInputOrFrame()
+		return
+	}
+	if w.pendingModalDismiss && !w.building && w.commitPhase == phaseIdle && !w.frozenTrayPanel() {
+		w.pendingModalDismiss = false
+		w.convergeModalDismiss()
+		if w.closed || w.frozenTrayPanel() {
+			return
+		}
+	}
 	w.resumeScrollbars()
 	w.resumeDelayWake()
 	w.resumeThrottledAnimation()
 	w.app.reconcileAnimatedWakes()
 	w.stabilizeDerivedForFrame()
 	w.metricDerivedSettled()
+	if w.inInputDispatch() || w.producingFrame {
+		if info.ContentLost {
+			w.visualStale = true
+		}
+		w.deferInputOrFrame()
+		return
+	}
 	if w.needsFrame || w.presented == nil {
 		if frameMetricsEnabled {
 			w.metricsState.setFrameSignal(info.Signal)
@@ -141,6 +169,13 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 		w.metricResubmitStart(w.presented.gen)
 	} else if frameMetricsEnabled {
 		w.metricNoteResubmit(w.presented.gen)
+	}
+	if w.inInputDispatch() || w.producingFrame {
+		if info.ContentLost {
+			w.visualStale = true
+		}
+		w.deferInputOrFrame()
+		return
 	}
 	w.submitPresentedFrame(w.presented, true, false, ownFrame, info.Signal, resubmitInput)
 }
@@ -271,6 +306,8 @@ func (h *platformHandler) Pointer(e platform.PointerEvent) {
 		idleProbeRecordExternal(idleExtPointer)
 	}
 	w := h.rt()
+	scope := w.enterInputDispatch(e.Kind == platform.PointerDown || e.Kind == platform.PointerUp)
+	defer w.abortInputDispatch(scope)
 	w.wakeVisual()
 	in := w.metricInputBegin(pointerInputDiscrete(e), e.Time)
 	if e.Kind == platform.PointerCancel {
@@ -281,6 +318,7 @@ func (h *platformHandler) Pointer(e platform.PointerEvent) {
 		w.pointer(e)
 	}
 	w.metricInputEnd(in)
+	w.finishInputDispatch(scope)
 }
 func (h *platformHandler) Key(e platform.KeyEvent) bool {
 	if a, prev := h.enterPlatformUI(); a != nil {
@@ -290,10 +328,13 @@ func (h *platformHandler) Key(e platform.KeyEvent) bool {
 		idleProbeRecordExternal(idleExtKey)
 	}
 	w := h.rt()
+	scope := w.enterInputDispatch(e.Down)
+	defer w.abortInputDispatch(scope)
 	w.wakeVisual()
 	in := w.metricKeyInputBegin(e)
 	handled := w.key(e)
 	w.metricInputEnd(in)
+	w.finishInputDispatch(scope)
 	return handled
 }
 func (h *platformHandler) Scroll(e platform.ScrollEvent) {
@@ -521,7 +562,16 @@ func (h *platformHandler) AXSetValue(id, value string) {
 
 func (h *platformHandler) axSetValue(id, value string) {
 	w := h.rt()
+	scope := w.enterInputDispatch(true)
+	defer w.abortInputDispatch(scope)
+	h.axSetValueBody(id, value)
+	w.finishInputDispatch(scope)
+}
+
+func (h *platformHandler) axSetValueBody(id, value string) {
+	w := h.rt()
 	marks, ok := w.prepareDiscreteInput()
+	w.lockInputAfterFlush()
 	if !ok {
 		return
 	}
@@ -556,7 +606,16 @@ func (h *platformHandler) AXAction(id, action string) {
 
 func (h *platformHandler) axAction(id, action string) {
 	w := h.rt()
+	scope := w.enterInputDispatch(true)
+	defer w.abortInputDispatch(scope)
+	h.axActionBody(id, action)
+	w.finishInputDispatch(scope)
+}
+
+func (h *platformHandler) axActionBody(id, action string) {
+	w := h.rt()
 	marks, ok := w.prepareDiscreteInput()
+	w.lockInputAfterFlush()
 	if !ok {
 		return
 	}

@@ -523,11 +523,58 @@ func (w *windowRuntime) interruptForModalBlock() {
 		if w.closed {
 			return
 		}
-		if !w.building && w.presented != nil {
+		if w.presented != nil {
+			if !w.canProduceSyncFrame() {
+				w.pendingModalDismiss = true
+				w.deferInputOrFrame()
+				break
+			}
 			w.produceFrame(true)
 			if w.closed {
 				return
 			}
+		}
+	}
+	if !w.closed && w.isModalBlocked() {
+		w.syncHostsForModalState(true, false)
+		if w.presented != nil && len(w.lastHosts) > 0 {
+			w.markDirty()
+		}
+	}
+}
+
+// convergeModalDismiss completes layer dismissal and frame convergence after a
+// modal block interrupted an active input dispatch or frame production.
+func (w *windowRuntime) convergeModalDismiss() {
+	if w == nil {
+		return
+	}
+	w.pendingModalDismiss = false
+	if w.closed || w.frozenTrayPanel() || !w.isModalBlocked() {
+		return
+	}
+	if w.presented != nil && (w.needsFrame || w.app.values.hasPendingDerived()) {
+		if !w.canProduceSyncFrame() {
+			w.pendingModalDismiss = true
+			w.deferInputOrFrame()
+			return
+		}
+		w.produceFrame(true)
+	}
+	for range 8 {
+		if w.closed || w.frozenTrayPanel() || !w.isModalBlocked() {
+			break
+		}
+		if !w.dismissAllLayers() {
+			break
+		}
+		if w.presented != nil {
+			if !w.canProduceSyncFrame() {
+				w.pendingModalDismiss = true
+				w.deferInputOrFrame()
+				return
+			}
+			w.produceFrame(true)
 		}
 	}
 	if !w.closed && w.isModalBlocked() {

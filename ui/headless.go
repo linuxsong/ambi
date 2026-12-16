@@ -450,7 +450,7 @@ func (h *Headless) pump() {
 			}
 			busy := false
 			h.eachLiveRuntime(func(w *windowRuntime) {
-				if !w.frozenTrayPanel() && ((w.needsFrame && !w.animBackpressured) || w.app.values.hasPendingDerived()) {
+				if !w.frozenTrayPanel() && w.canProduceSyncFrame() && ((w.needsFrame && !w.animBackpressured) || w.app.values.hasPendingDerived()) {
 					w.produceFrame(true)
 					busy = true
 				}
@@ -469,7 +469,7 @@ func (h *Headless) pump() {
 		// the current set on the UI thread, after their updates have run.
 		settled := true
 		h.app.eachRuntime(func(w *windowRuntime) {
-			if !w.closed && (w.busyTasks() != 0 || !w.frozenTrayPanel() && !w.stable()) {
+			if !w.closed && (w.busyTasks() != 0 || w.inInputDispatch() || w.hasPendingSafeExitWork() || !w.frozenTrayPanel() && !w.stable()) {
 				settled = false
 			}
 		})

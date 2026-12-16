@@ -17,9 +17,17 @@ func (w *windowRuntime) dispatchMacMenu(fn func()) {
 	if w.closed {
 		return
 	}
+	scope := w.enterInputDispatch(w.presented != nil)
+	defer w.abortInputDispatch(scope)
+	w.dispatchMacMenuBody(fn)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) dispatchMacMenuBody(fn func()) {
 	// Before the first frame only app handlers can receive the command.
 	if w.presented != nil {
 		marks, ok := w.prepareDiscreteInput()
+		w.lockInputAfterFlush()
 		if !ok || w.app.dispatchWindow() != w {
 			return
 		}

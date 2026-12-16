@@ -217,6 +217,13 @@ func (w *windowRuntime) imeIndexAt(x, y float32) int {
 // replaceText replaces committed text of the focused self-drawn field for
 // an input method (platform.Handler.ReplaceText), as typed.
 func (w *windowRuntime) replaceText(start, end int, s string) {
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	w.replaceTextBody(start, end, s)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) replaceTextBody(start, end int, s string) {
 	n, ed := w.imeField()
 	if ed == nil || w.composing || n.tf.readOnly {
 		return
@@ -245,6 +252,13 @@ func (w *windowRuntime) replaceText(start, end int, s string) {
 // assistive technology (platform.Handler.SelectText), with the caret at
 // end.
 func (w *windowRuntime) selectText(start, end int) {
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	w.selectTextBody(start, end)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) selectTextBody(start, end int) {
 	n, ed := w.imeField()
 	if ed == nil || w.composing {
 		return

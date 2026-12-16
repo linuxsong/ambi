@@ -93,6 +93,13 @@ func (w *windowRuntime) wheelBlocked() bool {
 }
 
 func (w *windowRuntime) scrollEvent(e platform.ScrollEvent) {
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	w.scrollEventBody(e)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) scrollEventBody(e platform.ScrollEvent) {
 	if w.wheelBlocked() {
 		return
 	}

@@ -148,7 +148,7 @@ func (b *builder) collision() {
 // failed reports a pass whose builds are not installed: an error, or a
 // restart whose builds may contain an incomplete output.
 func (b *builder) failed() bool {
-	return len(b.errs) != 0 || b.restart
+	return len(b.errs) != 0 || b.restart || b.w.closed
 }
 
 // checkKept runs before the main layout when the pass kept subtrees or

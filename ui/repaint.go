@@ -284,17 +284,17 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 	rf.hasBuildStyleAnim = len(rf.colorTargets) != 0
 	rf.repaintable = rf.animating && !rf.hasBuildStyleAnim && rf.motionRepaintable()
 	rf.delayRepaintable = !rf.delayWakeAt.IsZero() && !rf.hasBuildStyleAnim && rf.motionRepaintable()
-	if err := verification.finish(&rf); err != nil {
-		w.nextGen()
-		accepted = true
-		w.paintStyles, w.verifyPaintFallback = nil, nil
-		return nil, true, err
-	}
 	if w.closed {
 		w.nextGen()
 		accepted = true
 		w.paintStyles, w.verifyPaintFallback = nil, nil
 		return nil, true, nil
+	}
+	if err := verification.finish(&rf); err != nil {
+		w.nextGen()
+		accepted = true
+		w.paintStyles, w.verifyPaintFallback = nil, nil
+		return nil, true, err
 	}
 	w.nextGen()
 	rf.gen = w.gen

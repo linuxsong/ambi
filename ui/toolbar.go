@@ -281,6 +281,9 @@ func (b *builder) buildToolbarItemNode(el Element, parent *node, owner View, sco
 			}
 			ch = b.evalThemeScope(tsEl, owner, scope, ts.layoutDirection, b.th)
 			unwrapped = true
+			if b.w.closed {
+				return nil
+			}
 		}
 		if unwrapped {
 			wrapCopy := *wrap

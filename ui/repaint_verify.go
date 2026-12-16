@@ -13,6 +13,7 @@ type verifyBuildTape struct {
 	memo       map[string]any
 	states     map[string]divStyleState
 	imageSizes map[*ImageData][][2]int
+	views      map[View]*viewEntry
 }
 
 func (w *windowRuntime) saveVerifyBuild(f *frame) {
@@ -70,51 +71,20 @@ type repaintVerification struct {
 	previous  *verifyPass
 	current   *verifyPass
 	changed   map[string]bool
+	initErr   error
 }
 
 func (w *windowRuntime) beginVerifyRepaint() *repaintVerification {
 	if !w.verifyIncremental {
 		return nil
 	}
-	shadow := w.verificationClone()
-	w.restoreVerifyShadowViews(shadow)
+	shadow, initErr := w.verificationRepaintClone()
 	s := &repaintVerification{
 		w: w, shadow: shadow, previous: w.verify,
-		current: newVerifyPass(), changed: make(map[string]bool),
+		current: newVerifyPass(), changed: make(map[string]bool), initErr: initErr,
 	}
 	w.verify = s.current
 	return s
-}
-
-func (w *windowRuntime) restoreVerifyShadowViews(shadow *windowRuntime) {
-	h := w.failedComps
-	if shadow == nil || h == nil || len(h.verifyViews) == 0 {
-		return
-	}
-	for e, snap := range h.verifyViews {
-		if e == nil || !e.committed || w.views[e.view] != e {
-			continue
-		}
-		se := shadow.views[e.view]
-		if se == nil {
-			continue
-		}
-		se.el = snap.el
-		se.output = snap.output
-		if len(snap.comps) > 0 {
-			if se.comps == nil {
-				se.comps = make(map[Element]builtComponent, len(snap.comps))
-			}
-			for c, prevR := range snap.comps {
-				if isSpecialCompSlot(c) {
-					continue
-				}
-				if _, exists := se.comps[c]; !exists {
-					se.comps[c] = prevR
-				}
-			}
-		}
-	}
 }
 
 func (s *repaintVerification) style(id string) {
@@ -160,6 +130,9 @@ func (w *windowRuntime) replayPreparedStyle(id string) {
 func (s *repaintVerification) finish(f *frame) error {
 	if s == nil {
 		return nil
+	}
+	if s.initErr != nil {
+		return s.initErr
 	}
 	w := s.w
 	base := w.presented.verifyBuild

@@ -5387,29 +5387,95 @@ func TestForEachLogicalSlotAndInheritanceMatrix(t *testing.T) {
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x112233))
 		pass2Triggered := false
+		innerRenders := 0
+		themeCalls := 0
+		feRowCalls := 0
+		var pass1Seq uint64
+		var pass1Cache *viewBuildCache
+		var preCommitChecked bool
+		var preCommitErr string
 
-		// innerHost holds WithTheme -> ForEach and forces a 2nd layout pass on frame 2 via sibVal change
-		// while innerHost itself is inherited cleanly in pass 2 (evaluated == false, active == staged != committed).
-		innerHost := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+		// innerHost reads themeTick in its Render, driving WithTheme+ForEach in pass 1,
+		// while pass 2 inherits innerHost via reuseWhole (evaluated == false, active == staged != committed).
+		var innerHost *observedTestView
+		innerHost = &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			tv := themeTick.Get(cx)
+			if !cx.w.verifying() && !cx.w.rechecking {
+				innerRenders++
+			}
 			return Div().ID("ih").Column().Child(
 				WithTheme(nil, func(cx *Cx) Element {
-					tv := themeTick.Get(cx)
+					if !cx.w.verifying() && !cx.w.rechecking {
+						themeCalls++
+					}
 					return Div().ID("fe-wrap").Column().Child(
 						ForEach(m, func(_ *Cx, k string) Element {
+							if !cx.w.verifying() && !cx.w.rechecking {
+								feRowCalls++
+							}
 							return Text(fmt.Sprintf("%s:%d", k, tv)).ID("lbl")
 						}).ID("fe"),
 					)
 				}),
 			)
 		})}
+		var pass1Renders, pass1ThemeCalls, pass1RowCalls int
 		sibView := newView(func(cx *Cx) Element {
-			return Text(fmt.Sprintf("sib:%d", sibVal.Get(cx))).ID("sib")
+			sv := sibVal.Get(cx)
+			if pass2Triggered && !preCommitChecked && !cx.w.verifying() && !cx.w.rechecking {
+				preCommitChecked = true
+				switch {
+				case cx.w.views[innerHost].build != pass1Cache || pass1Cache == nil:
+					preCommitErr = fmt.Sprintf("pass 2 did not reuse pass 1 innerHost cache: %p vs %p", cx.w.views[innerHost].build, pass1Cache)
+				case innerRenders != pass1Renders || themeCalls != pass1ThemeCalls || feRowCalls != pass1RowCalls:
+					preCommitErr = fmt.Sprintf("pass 2 unexpectedly rebuilt innerHost/WithTheme/ForEach: r=%d->%d t=%d->%d fe=%d->%d",
+						pass1Renders, innerRenders, pass1ThemeCalls, themeCalls, pass1RowCalls, feRowCalls)
+				}
+				if preCommitErr == "" {
+					var slot *forEachSlot
+					for k, s := range cx.w.forEaches {
+						if k.owner == cx.w.views[innerHost] && s != nil {
+							slot = s
+							break
+						}
+					}
+					switch {
+					case slot == nil || !slot.stagedRebuilt || !slot.committedValid:
+						preCommitErr = fmt.Sprintf("pre-commit ForEach slot state invalid: %+v", slot)
+					case slot.stagedLocalGen == 0 || slot.stagedLocalGen <= slot.committedLocalGen || slot.activeLocalGen() != slot.stagedLocalGen:
+						preCommitErr = fmt.Sprintf("pre-commit localGen mismatch: committed=%d staged=%d active=%d",
+							slot.committedLocalGen, slot.stagedLocalGen, slot.activeLocalGen())
+					default:
+						evalCalls := cx.w.verify.calls[forEachEvalVerifyKey(slot.slotKey)]
+						localCalls := cx.w.verify.calls[localOutputVerifyKey("theme", "root/box/ih", "")]
+						if len(evalCalls) != 1 || len(localCalls) != 1 {
+							preCommitErr = fmt.Sprintf("pre-commit tape counts mismatch: eval=%d local=%d", len(evalCalls), len(localCalls))
+						} else {
+							es := evalCalls[0].value.(forEachEvalStamp)
+							ls := localCalls[0].value.(localOutputStamp)
+							if es.uncached || es.pass != pass1Seq || es.pass >= cx.w.passSeq || es.local != slot.stagedLocalGen {
+								preCommitErr = fmt.Sprintf("pre-commit ForEachEval stamp mismatch: %+v pass1=%d cur=%d staged=%d",
+									es, pass1Seq, cx.w.passSeq, slot.stagedLocalGen)
+							} else if ls.pass != pass1Seq || ls.pass >= cx.w.passSeq || ls.local != slot.stagedLocalGen {
+								preCommitErr = fmt.Sprintf("pre-commit LocalOutput stamp mismatch: %+v pass1=%d cur=%d staged=%d",
+									ls, pass1Seq, cx.w.passSeq, slot.stagedLocalGen)
+							}
+						}
+					}
+				}
+			}
+			return Text(fmt.Sprintf("sib:%d", sv)).ID("sib")
 		})
 		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
 			return Div().ID("root").Column().Child(
-				Div().ID("box").Width(float32(100+themeTick.Get(cx)*20)).Height(60).OnSizeChange(func(_ *Cx, sz Size) {
+				Div().ID("box").Width(float32(100+themeTick.Get(cx)*20)).Height(60).OnSizeChange(func(cx *Cx, sz Size) {
 					if sz.Width >= 120 && !pass2Triggered {
 						pass2Triggered = true
+						pass1Seq = cx.w.passSeq
+						pass1Cache = cx.w.views[innerHost].build
+						pass1Renders = innerRenders
+						pass1ThemeCalls = themeCalls
+						pass1RowCalls = feRowCalls
 						sibVal.Set(5)
 					}
 				}).Child(
@@ -5425,19 +5491,30 @@ func TestForEachLogicalSlotAndInheritanceMatrix(t *testing.T) {
 		defer h.Close()
 		noErrors(t, h)
 
-		// 1. Multi-pass where pass 1 updates WithTheme+ForEach (stagedLocalGen > committedLocalGen)
-		// and pass 2 inherits innerHost via reuseWhole.
+		// 1. Multi-pass where pass 1 updates innerHost.Render+WithTheme+ForEach (stagedLocalGen > committedLocalGen)
+		// and pass 2 inherits innerHost via reuseWhole with all 5 pre-commit conditions satisfied.
 		h.do(func() { themeTick.Set(1) })
 		h.Settle()
 		noErrors(t, h)
-		if !pass2Triggered {
-			t.Fatal("expected pass 2 layout inheritance")
+		if !pass2Triggered || !preCommitChecked || preCommitErr != "" {
+			t.Fatalf("multi-pass pre-commit inheritance check failed: pass2=%v checked=%v err=%s", pass2Triggered, preCommitChecked, preCommitErr)
 		}
 
-		// 2. Normal historical inheritance on subsequent sibling-only frame.
-		h.do(func() { sibVal.Set(6) })
+		// 2. Normal historical inheritance on subsequent sibling-only frame (innerHost stays reused without callbacks).
+		rBeforeHist, tBeforeHist, feBeforeHist := innerRenders, themeCalls, feRowCalls
+		var reusedBeforeHist int
+		h.do(func() { reusedBeforeHist = h.w.reusedViews; sibVal.Set(6) })
 		h.Settle()
 		noErrors(t, h)
+		if innerRenders != rBeforeHist || themeCalls != tBeforeHist || feRowCalls != feBeforeHist {
+			t.Fatalf("historical sibling frame rebuilt inherited innerHost: r=%d->%d t=%d->%d fe=%d->%d",
+				rBeforeHist, innerRenders, tBeforeHist, themeCalls, feBeforeHist, feRowCalls)
+		}
+		h.do(func() {
+			if h.w.reusedViews <= reusedBeforeHist {
+				t.Fatalf("expected historical reuse on innerHost: reusedViews %d -> %d", reusedBeforeHist, h.w.reusedViews)
+			}
+		})
 
 		// 3. Pure repaint frame.
 		h.do(func() { paintColor.Set(RGB(0x445566)) })
@@ -5448,5 +5525,250 @@ func TestForEachLogicalSlotAndInheritanceMatrix(t *testing.T) {
 		if !repaintedOK {
 			t.Fatal("expected pure repaint to succeed with zero false positives")
 		}
+	})
+}
+
+func TestForEachTransactionAndSiblingRootMatrix(t *testing.T) {
+	t.Run("BatchReverseMixedNilTogglesAndHeadInsertIndexCalibration", func(t *testing.T) {
+		for _, k := range []int{1, 2, 4, 5, 16} {
+			t.Run(fmt.Sprintf("k=%d", k), func(t *testing.T) {
+				total := 24
+				vals := make([]Value[int], total)
+				items := make([]string, total)
+				for i := range total {
+					items[i] = fmt.Sprintf("r%02d", i)
+					if i%2 == 0 {
+						vals[i].Set(1)
+					} else {
+						vals[i].Set(0)
+					}
+				}
+				m := NewModel(func(s string) string { return s }, items...)
+				root := newView(func(*Cx) Element {
+					return Div().ID("root").Column().Child(
+						ForEach(m, func(cx *Cx, key string) Element {
+							var idx int
+							fmt.Sscanf(key, "r%d", &idx)
+							v := vals[idx].Get(cx)
+							if v <= 0 {
+								return nil
+							}
+							return Div().ID("box").Child(Text(fmt.Sprintf("%s:%d", key, v)).ID("lbl"))
+						}).ID("fe"),
+					)
+				})
+				h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 400, verifyIncremental: true})
+				defer h.Close()
+				noErrors(t, h)
+
+				// Dirty indices in descending order, toggling nil<->non-nil with zero net delta when k is even.
+				h.do(func() {
+					for step := range k {
+						idx := total - 1 - step
+						if vals[idx].value == 0 {
+							vals[idx].Set(10 + idx)
+						} else {
+							vals[idx].Set(0)
+						}
+					}
+				})
+				h.Settle()
+				noErrors(t, h)
+
+				// Head-insert while keeping all existing rows and calibrating indices cleanly.
+				h.do(func() {
+					vals = append(vals, Value[int]{})
+					vals[len(vals)-1].Set(99)
+					m.Insert(0, fmt.Sprintf("r%02d", total))
+				})
+				h.Settle()
+				noErrors(t, h)
+
+				// Confirm DOM physical child count & active rc.input.index match 1:1.
+				h.do(func() {
+					div := h.w.presented.byID.get("root")
+					if div == nil {
+						t.Fatal("missing root Div")
+					}
+					var slot *forEachSlot
+					for _, s := range h.w.forEaches {
+						slot = s
+					}
+					vis := 0
+					for _, row := range slot.committedRows {
+						if row.committedNode != nil {
+							if row.committedCache == nil || row.committedCache.input.index != vis {
+								t.Fatalf("k=%d row %q cache index = %d, want %d", k, row.key, row.committedCache.input.index, vis)
+							}
+							if div.children[vis] != row.committedNode {
+								t.Fatalf("k=%d physical child[%d] mismatch for %q", k, vis, row.key)
+							}
+							vis++
+						}
+					}
+					if vis != len(div.children) {
+						t.Fatalf("k=%d visible rows=%d != children=%d", k, vis, len(div.children))
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("ToolbarDirtyRowFirstIntroducesOverflowOffVerifierCollectsOnce", func(t *testing.T) {
+		var useToolbar Value[bool]
+		var triggerVal Value[int]
+		m := NewModel(func(s string) string { return s }, "r0", "r1")
+		var builtToolbarNodes []*node
+		var checkErr string
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				ForEach(m, func(cx *Cx, key string) Element {
+					if key == "r0" && useToolbar.Get(cx) {
+						return Toolbar("tb0").Width(80).Child(
+							Button("a1", "ExtremelyWideOne"),
+							Button("a2", "ExtremelyWideTwo"),
+							Button("a3", "ExtremelyWideThree"),
+						)
+					}
+					if key == "r1" {
+						return Toolbar("tb1").Width(80).Child(
+							Button("b1", "ExtremelyWideB1"),
+							Button("b2", "ExtremelyWideB2"),
+							Button("b3", "ExtremelyWideB3"),
+						)
+					}
+					return Text("plain").ID("p")
+				}).ID("fe"),
+				Observe(func(cx *Cx) Element {
+					tv := triggerVal.Get(cx)
+					if tv > 0 && cx.w.activeBuilder != nil {
+						builtToolbarNodes = builtToolbarNodes[:0]
+						seen := map[*node]int{}
+						for _, tb := range cx.w.activeBuilder.toolbars {
+							builtToolbarNodes = append(builtToolbarNodes, tb.tbNode)
+							seen[tb.tbNode]++
+							if seen[tb.tbNode] > 1 {
+								checkErr = fmt.Sprintf("duplicate toolbar collection for %s", tb.tbNode.id)
+							}
+						}
+					}
+					return Text(fmt.Sprint(tv)).ID("obs")
+				}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 200, verifyIncremental: false})
+		defer h.Close()
+		noErrors(t, h)
+
+		// Dirty r0 introduces Toolbar for the first time alongside clean r1 Toolbar -> each collected once!
+		h.do(func() {
+			useToolbar.Set(true)
+			triggerVal.Set(1)
+		})
+		h.Settle()
+		noErrors(t, h)
+		if checkErr != "" {
+			t.Fatal(checkErr)
+		}
+		if len(builtToolbarNodes) != 2 {
+			t.Fatalf("expected 2 unique toolbars collected, got %d", len(builtToolbarNodes))
+		}
+	})
+
+	t.Run("SiblingForEachShiftSameRootEmbedAndSharedAnonRowRootThemeSplit", func(t *testing.T) {
+		// 1. Sibling ForEach A growth shifts sibling ForEach B with same-root Embed(V) preserving reuse/path builds.
+		feA := NewModel(func(s string) string { return s }, "a0")
+		feB := NewModel(func(s string) string { return s }, "b0")
+		var vB Value[int]
+		vB.Set(1)
+		bRenders := 0
+		rowView := newView(func(cx *Cx) Element {
+			if !cx.w.verifying() && !cx.w.rechecking {
+				bRenders++
+			}
+			return Text(fmt.Sprintf("bv:%d", vB.Get(cx))).ID("bv")
+		})
+		rootEmbed := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				ForEach(feA, func(_ *Cx, k string) Element { return Text(k).ID("a") }).ID("fa"),
+				ForEach(feB, func(_ *Cx, _ string) Element { return Embed(rowView) }).ID("fb"),
+			)
+		})
+		hEmbed := NewHeadless(rootEmbed, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: true})
+		defer hEmbed.Close()
+		noErrors(t, hEmbed)
+		rBeforeShift := bRenders
+		hEmbed.do(func() { feA.Append("a1") })
+		hEmbed.Settle()
+		noErrors(t, hEmbed)
+		if bRenders != rBeforeShift {
+			t.Fatalf("shifted sibling Embed rowView unnecessarily re-rendered: %d -> %d", rBeforeShift, bRenders)
+		}
+
+		// 2. Two anonymous sibling ForEach A & B in same Div with identical key "k0":
+		// B later introduces "k0" under DarkTheme while A holds "k0" under LightTheme.
+		type sibRow struct {
+			key string
+		}
+		mA := NewModel(func(r sibRow) string { return r.key }, sibRow{"k0"})
+		mB := NewModel(func(r sibRow) string { return r.key })
+		var lightVal, darkVal Value[int]
+		lightVal.Set(10)
+		darkVal.Set(20)
+		var paintColor Value[Color]
+		paintColor.Set(RGB(0x112233))
+		sharedComp := &localCallbackComp{buildFn: func(cx *Cx) Element {
+			if themesEqual(cx.Theme(), DarkTheme()) {
+				return Text(fmt.Sprintf("D:%d", darkVal.Get(cx)))
+			}
+			return Text(fmt.Sprintf("L:%d", lightVal.Get(cx)))
+		}}
+		rootSib := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				ForEach(mA, func(*Cx, sibRow) Element {
+					return WithTheme(LightTheme(), func(*Cx) Element { return sharedComp })
+				}),
+				ForEach(mB, func(*Cx, sibRow) Element {
+					return WithTheme(DarkTheme(), func(*Cx) Element { return sharedComp })
+				}),
+				Canvas(func(pt *Painter) {
+					pt.FillRect(0, 0, 20, 20, paintColor.Get(pt))
+				}).ID("cv").Size(20),
+			)
+		})
+		hSib := NewHeadless(rootSib, HeadlessOptions{Width: 280, Height: 180, verifyIncremental: true})
+		defer hSib.Close()
+		noErrors(t, hSib)
+
+		// Second anonymous ForEach B introduces key "k0" with DarkTheme on sharedComp.
+		hSib.do(func() { mB.Append(sibRow{"k0"}) })
+		hSib.Settle()
+		noErrors(t, hSib)
+
+		// Verify both subscriptions are independent and update independently.
+		hSib.do(func() { darkVal.Set(22) })
+		hSib.Settle()
+		noErrors(t, hSib)
+		hSib.do(func() { lightVal.Set(15) })
+		hSib.Settle()
+		noErrors(t, hSib)
+
+		hSib.do(func() {
+			div := hSib.w.presented.byID.get("root")
+			if div == nil || len(div.children) < 2 {
+				t.Fatalf("unexpected children under root: %+v", div)
+			}
+			if div.children[0].text != "L:15" || div.children[1].text != "D:22" {
+				t.Fatalf("anonymous sibling ForEach shared comp outputs = (%q, %q), want (L:15, D:22)", div.children[0].text, div.children[1].text)
+			}
+			paintColor.Set(RGB(0x445566))
+		})
+		hSib.Settle()
+		noErrors(t, hSib)
+		hSib.do(func() {
+			if !hSib.w.presented.repainted {
+				t.Fatal("expected legal repaint after anonymous sibling ForEach shared component split")
+			}
+		})
 	})
 }

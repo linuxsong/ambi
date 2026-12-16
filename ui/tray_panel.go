@@ -610,6 +610,7 @@ func (p *trayPanel) ensureRuntime() bool {
 		tps, ok := a.plat.(platform.TrayPanelSupport)
 		if !ok {
 			w.closed = true
+			w.clearComponentLifecycleOnClose()
 			a.reportError(fmt.Errorf("ui: open tray panel: %w", platform.ErrUnsupported))
 			return false
 		}
@@ -620,6 +621,7 @@ func (p *trayPanel) ensureRuntime() bool {
 		}, (*platformHandler)(w))
 		if err != nil {
 			w.closed = true
+			w.clearComponentLifecycleOnClose()
 			a.reportError(fmt.Errorf("ui: open tray panel: %w", err))
 			return false
 		}

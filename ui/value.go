@@ -1089,6 +1089,5 @@ func (w *windowRuntime) closeValues() {
 	w.values = windowValues{}
 	w.repaintBlocked = false
 	w.closeCanvasImages()
-	w.forEaches = nil
-	w.stagedForEaches = nil
+	w.clearComponentLifecycleOnClose()
 }

@@ -2,6 +2,8 @@ package ui
 
 import (
 	"fmt"
+	"maps"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1957,7 +1959,7 @@ func TestTruthIsolationHotStructSizesZeroBloat(t *testing.T) {
 		{"builtComponent", unsafe.Sizeof(builtComponent{}), 96},
 		{"windowRuntime", unsafe.Sizeof(windowRuntime{}), 4616},
 		{"forEachRowEntry", unsafe.Sizeof(forEachRowEntry{}), 232},
-		{"forEachSlot", unsafe.Sizeof(forEachSlot{}), 640},
+		{"forEachSlot", unsafe.Sizeof(forEachSlot{}), 600},
 		{"skipSlot", unsafe.Sizeof(skipSlot{}), 440},
 		{"builder", unsafe.Sizeof(builder{}), 1600},
 		{"deferredLayer", unsafe.Sizeof(deferredLayer{}), 168},
@@ -1966,6 +1968,18 @@ func TestTruthIsolationHotStructSizesZeroBloat(t *testing.T) {
 		if c.got > c.baseline {
 			t.Fatalf("unsafe.Sizeof(%s{}) = %d > baseline %d (+%d B bloat)", c.name, c.got, c.baseline, c.got-c.baseline)
 		}
+	}
+	if got := unsafe.Sizeof(builtComponent{}); got != 96 {
+		t.Fatalf("unsafe.Sizeof(builtComponent{}) = %d, want 96", got)
+	}
+	if off := unsafe.Offsetof(builtComponent{}.committed); off != 27 {
+		t.Fatalf("Offsetof(builtComponent{}.committed) = %d, want 27", off)
+	}
+	if off := unsafe.Offsetof(builtComponent{}.tracked); off != 28 {
+		t.Fatalf("Offsetof(builtComponent{}.tracked) = %d, want 28", off)
+	}
+	if got := unsafe.Sizeof(windowRuntime{}); got != 4616 {
+		t.Fatalf("unsafe.Sizeof(windowRuntime{}) = %d, want 4616", got)
 	}
 
 	verifyMin := unsafe.Offsetof(windowRuntime{}.verify)
@@ -5687,6 +5701,41 @@ func (c localF3bValComp) Build(cx *Cx) Element {
 	return Text(fmt.Sprintf("%s:%d", c.id, c.val.Get(cx))).ID(c.id)
 }
 
+type localScopeProbeComp struct {
+	ComponentBase
+	onBuild func(b *builder)
+}
+
+func (c *localScopeProbeComp) Build(cx *Cx) Element {
+	if c.onBuild != nil && !cx.w.verifying() && !cx.w.rechecking && cx.w.activeBuilder != nil {
+		c.onBuild(cx.w.activeBuilder)
+	}
+	return nil
+}
+
+type localNamedReactiveProbeComp struct {
+	ComponentBase
+	id     string
+	val    *Value[int]
+	builds *int
+}
+
+func (c *localNamedReactiveProbeComp) Build(cx *Cx) Element {
+	if c.builds != nil && !cx.w.verifying() && !cx.w.rechecking {
+		*c.builds++
+	}
+	return Text(fmt.Sprintf("%s:%d", c.id, c.val.Get(cx))).ID(c.id)
+}
+
+type localCallbackComp struct {
+	ComponentBase
+	buildFn func(cx *Cx) Element
+}
+
+func (c *localCallbackComp) Build(cx *Cx) Element {
+	return c.buildFn(cx)
+}
+
 func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 	t.Run("F1a_WithThemeMemoAnchoredLongWrapTableRemapsAndKeepsAnchor", func(t *testing.T) {
 		type rowItem struct {
@@ -5786,21 +5835,33 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 		highRows := []rowItem{{"a", "short"}, {"b", strings.Repeat("tall ", 8)}}
 		lowRows := []rowItem{{"x", "short"}, {"y", strings.Repeat("tall ", 8)}}
-		var highTick, nestedTick Value[int]
+		var highTick, nestedTick, highMemoKey, lowMemoKey Value[int]
+		highMemoKey.Set(1)
+		lowMemoKey.Set(1)
 		lowHoverCalls := 0
+		var lowProbePeak uint64
+		var lowProbeLocal uint64
+		var lowProbeDynamic bool
 		lowBtn := Div().ID("low-hover").Width(80).Height(24).HoverStyle(func(s *Style) {
 			lowHoverCalls++
 			s.Width(100)
 		})
+		lowProbeComp := &localScopeProbeComp{onBuild: func(b *builder) {
+			lowProbeLocal = b.localCallbackGen
+			lowProbeDynamic = b.dynamicLower()
+			lowProbePeak = b.outputPeak(nil)
+		}}
 		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			hk := highMemoKey.Get(cx)
+			lk := lowMemoKey.Get(cx)
 			return Div().ID("root").Column().Child(
-				WithTheme(nil, func(cx *Cx) Element {
-					_ = highTick.Get(cx)
-					return WithTheme(nil, func(cx *Cx) Element {
-						return Div().ID("high-a").Width(40).Height(20).Child(
-							Anchored(
-								Div().ID("high-panel").Column().Child(
-									Text(fmt.Sprint(highTick.Get(cx))).ID("high-txt"),
+				Memo(hk, func(cx *Cx) Element {
+					hv := highTick.Get(cx)
+					return Div().ID("high-a").Width(40).Height(20).Child(
+						Anchored(
+							WithTheme(nil, func(cx *Cx) Element {
+								return Div().ID("high-panel").Column().Child(
+									Text(fmt.Sprint(hv)).ID("high-txt"),
 									Div().ID("nested-a").Width(30).Height(20).Child(
 										Anchored(
 											Table("nh-tbl", Slice(highRows, func(it rowItem) string { return it.key }),
@@ -5808,21 +5869,24 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 											).Width(150).Height(100),
 										).Position(15, 15),
 									),
-								),
-							).Position(5, 5),
-						)
-					})
+								)
+							}),
+						).Position(5, 5),
+					)
 				}),
-				Div().ID("low-a").Width(40).Height(20).Child(
-					Anchored(
-						Div().ID("low-panel").Column().Child(
-							lowBtn,
-							Table("low-tbl", Slice(lowRows, func(it rowItem) string { return it.key }),
-								TextCol("m", "M", func(it rowItem) string { return it.msg }).Width(100).Wrap(0),
-							).Width(150).Height(100),
-						),
-					).Position(5, 60),
-				),
+				Memo(lk, func(*Cx) Element {
+					return Div().ID("low-a").Width(40).Height(20).Child(
+						Anchored(
+							Div().ID("low-panel").Column().Child(
+								lowBtn,
+								lowProbeComp,
+								Table("low-tbl", Slice(lowRows, func(it rowItem) string { return it.key }),
+									TextCol("m", "M", func(it rowItem) string { return it.msg }).Width(100).Wrap(0),
+								).Width(150).Height(100),
+							),
+						).Position(5, 60),
+					)
+				}),
 				Div().ID("mid-a").Width(40).Height(20).Child(
 					WithTheme(nil, func(cx *Cx) Element {
 						return Anchored(Text(fmt.Sprint(nestedTick.Get(cx))).ID("mid-txt")).Position(5, 120)
@@ -5835,11 +5899,25 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		noErrors(t, h)
 
 		var lowSrc0 any
+		var lowSrcU0 uint64
+		var lowMemoOut0 uint64
 		h.do(func() {
 			lowSrc0 = h.w.states["root/low-a/low-panel/low-tbl/rows"].rows.src
+			lowSrcU0, _ = lowSrc0.(uint64)
+			for k, slot := range h.w.skipSlots {
+				if k.owner == h.w.views[root] && k.index == 1 {
+					lowMemoOut0 = slot.committedComp.output
+				}
+			}
 			h.w.state("root/low-a/low-panel/low-hover").setHovered(true)
 			h.w.markPaintState("root/low-a/low-panel/low-hover")
 		})
+		if lowProbeLocal != 0 || lowProbeDynamic {
+			t.Fatalf("low sibling layer scope polluted: local=%d dynamic=%v, want local=0 dynamic=false", lowProbeLocal, lowProbeDynamic)
+		}
+		if lowMemoOut0 == 0 || lowSrcU0 != lowMemoOut0 || lowProbePeak == 0 || lowProbePeak > lowMemoOut0 {
+			t.Fatalf("low Table src initial peak mismatch: src=%#v (%T) lowMemoOut=%d probePeak=%d", lowSrc0, lowSrc0, lowMemoOut0, lowProbePeak)
+		}
 		h.Settle()
 		noErrors(t, h)
 		if lowHoverCalls != 1 {
@@ -5865,6 +5943,41 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 		if n := truthFindAnyNode(h, "root/mid-a/mid-txt"); n == nil || n.text != "7" {
 			t.Fatalf("mid layer text = %+v, want 7", n)
+		}
+		if nh := truthFindAnyNode(h, "root/high-a/high-panel/nested-a/nh-tbl/rows"); nh == nil {
+			t.Fatalf("nested high layer Table missing")
+		} else {
+			var nhRowCount int
+			h.do(func() {
+				if st := h.w.states["root/high-a/high-panel/nested-a/nh-tbl/rows"]; st != nil && st.rows != nil {
+					nhRowCount = len(st.rows.h)
+				}
+			})
+			if nhRowCount != 2 {
+				t.Fatalf("nested high Table row count = %d, want 2", nhRowCount)
+			}
+		}
+
+		// Updating lowMemoKey updates low Table's Slice output peak without polluting or failing verify.
+		h.do(func() { lowMemoKey.Set(2) })
+		h.Settle()
+		noErrors(t, h)
+		var lowSrc2 any
+		var lowSrcU2, lowMemoOut2 uint64
+		h.do(func() {
+			lowSrc2 = h.w.states["root/low-a/low-panel/low-tbl/rows"].rows.src
+			lowSrcU2, _ = lowSrc2.(uint64)
+			for k, slot := range h.w.skipSlots {
+				if k.owner == h.w.views[root] && k.index == 1 {
+					lowMemoOut2 = slot.committedComp.output
+				}
+			}
+		})
+		if lowMemoOut2 <= lowMemoOut0 || lowSrcU2 != lowMemoOut2 || lowProbePeak != lowMemoOut2 {
+			t.Fatalf("low Memo update failed to advance Slice peak: old=%d newSrc=%v newMemo=%d probePeak=%d", lowSrcU0, lowSrc2, lowMemoOut2, lowProbePeak)
+		}
+		if lowProbeLocal != 0 || lowProbeDynamic {
+			t.Fatalf("low sibling layer scope polluted after update: local=%d dynamic=%v", lowProbeLocal, lowProbeDynamic)
 		}
 	})
 
@@ -5968,37 +6081,54 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 	})
 
 	t.Run("F3b_SameScopePointerAndUncachedMultiInstancesAndLayers", func(t *testing.T) {
-		var ptrVal, u1Val, u2Val, m1Val, m2Val Value[int]
-		ptrVal.Set(1)
+		var ptrVal1, ptrVal2, u1Val, u2Val, m1Val, m2Val, mainMemo1, mainMemo2 Value[int]
+		ptrVal1.Set(1)
+		ptrVal2.Set(2)
 		u1Val.Set(10)
 		u2Val.Set(20)
 		m1Val.Set(100)
 		m2Val.Set(200)
-		fe1 := NewModel(func(s string) string { return s }, "a1")
-		fe2 := NewModel(func(s string) string { return s }, "b1")
+		mainMemo1.Set(1000)
+		mainMemo2.Set(2000)
+		type lfeItem struct {
+			key string
+			val string
+		}
+		fe1 := NewModel(func(s string) string { return s }, "row1")
+		fe2 := NewModel(func(s string) string { return s }, "row2")
+		lfe1 := NewModel(func(it lfeItem) string { return it.key }, lfeItem{"shared", "a1"})
+		lfe2 := NewModel(func(it lfeItem) string { return it.key }, lfeItem{"shared", "b1"})
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x223344))
-		ptrBuilds := 0
-		ptrComp := &localReactiveProbeComp{val: &ptrVal, builds: &ptrBuilds}
+		ptrBuilds1, ptrBuilds2 := 0, 0
+		ptrComp1 := &localNamedReactiveProbeComp{id: "p1", val: &ptrVal1, builds: &ptrBuilds1}
+		ptrComp2 := &localNamedReactiveProbeComp{id: "p2", val: &ptrVal2, builds: &ptrBuilds2}
 		uSeq1, uSeq2 := 0, 0
 
 		root := newView(func(cx *Cx) Element {
 			m1 := m1Val.Get(cx)
 			m2 := m2Val.Get(cx)
+			mm1 := mainMemo1.Get(cx)
+			mm2 := mainMemo2.Get(cx)
 			return Div().ID("root").Column().Child(
-				ptrComp,
+				Div().Column().Child(ptrComp1),
+				Div().Column().Child(ptrComp2),
 				localF3bValComp{id: "u1", val: &u1Val, seq: &uSeq1},
 				localF3bValComp{id: "u2", val: &u2Val, seq: &uSeq2},
+				Memo(mm1, func(*Cx) Element { return Text(fmt.Sprintf("mm1:%d", mm1)).ID("mm1") }),
+				Memo(mm2, func(*Cx) Element { return Text(fmt.Sprintf("mm2:%d", mm2)).ID("mm2") }),
+				ForEach(fe1, func(_ *Cx, s string) Element { return Text("f1:" + s).ID("fe1-lbl") }),
+				ForEach(fe2, func(_ *Cx, s string) Element { return Text("f2:" + s).ID("fe2-lbl") }),
 				Anchored(
-					Div().ID("l1").Column().Child(
+					Div().Column().Child(
 						Memo(m1, func(*Cx) Element { return Text(fmt.Sprintf("m1:%d", m1)).ID("lm1") }),
-						ForEach(fe1, func(_ *Cx, s string) Element { return Text(s).ID("fe1-lbl") }).ID("lfe1"),
+						ForEach(lfe1, func(_ *Cx, it lfeItem) Element { return Text("lf1:" + it.val).ID("lfe1-lbl") }),
 					),
 				).Position(10, 10),
 				Anchored(
-					Div().ID("l2").Column().Child(
+					Div().Column().Child(
 						Memo(m2, func(*Cx) Element { return Text(fmt.Sprintf("m2:%d", m2)).ID("lm2") }),
-						ForEach(fe2, func(_ *Cx, s string) Element { return Text(s).ID("fe2-lbl") }).ID("lfe2"),
+						ForEach(lfe2, func(_ *Cx, it lfeItem) Element { return Text("lf2:" + it.val).ID("lfe2-lbl") }),
 					),
 				).Position(10, 60),
 				Canvas(func(p *Painter) {
@@ -6010,28 +6140,133 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		defer h.Close()
 		noErrors(t, h)
 
-		// Consecutive full frame updates.
+		type tapeSummary struct {
+			ptrIDs     []string
+			uncached   []string
+			memoIDs    []string
+			layerFeIDs []string
+			skipEval   int
+			feEval     int
+			callsSnap  map[string][]verifyCall
+		}
+		collectTape := func() (ts tapeSummary) {
+			h.do(func() {
+				vb := h.w.presented.verifyBuild
+				ts.callsSnap = make(map[string][]verifyCall, len(vb.calls))
+				for k, v := range vb.calls {
+					cp := make([]verifyCall, len(v))
+					copy(cp, v)
+					ts.callsSnap[k] = cp
+				}
+				for _, c := range vb.calls["Component:root"] {
+					if tx, ok := c.value.(*TextElement); ok {
+						ts.ptrIDs = append(ts.ptrIDs, tx.id)
+					}
+				}
+				for _, c := range vb.calls["UncachedComponent:root"] {
+					if tx, ok := c.value.(*TextElement); ok {
+						ts.uncached = append(ts.uncached, tx.id)
+					}
+				}
+				for _, c := range vb.calls["UncachedMemo:root"] {
+					if tx, ok := c.value.(*TextElement); ok {
+						ts.memoIDs = append(ts.memoIDs, tx.id)
+					}
+				}
+				for _, c := range vb.calls["UncachedForEach:root/shared"] {
+					if tx, ok := c.value.(*TextElement); ok {
+						ts.layerFeIDs = append(ts.layerFeIDs, tx.id)
+					}
+				}
+				for k, v := range vb.calls {
+					if strings.HasPrefix(k, "SkipEval:root|") && len(v) > 0 {
+						ts.skipEval += len(v)
+					}
+					if strings.HasPrefix(k, "ForEachEval:root|") && len(v) > 0 {
+						ts.feEval += len(v)
+					}
+				}
+			})
+			return ts
+		}
+		assertSameQueue := func(name string, got, want []string) {
+			t.Helper()
+			if len(got) != len(want) {
+				t.Fatalf("%s len = %d (%v), want %v", name, len(got), got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("%s[%d] = %q, want %q (all=%v)", name, i, got[i], want[i], got)
+				}
+			}
+		}
+
+		// Force a full rebuild touching all conflicted queues simultaneously.
 		h.do(func() {
-			ptrVal.Set(2)
+			ptrVal1.Set(3)
+			ptrVal2.Set(4)
 			u1Val.Set(11)
+			u2Val.Set(21)
 			m1Val.Set(101)
-			fe1.Set(0, "a2")
+			m2Val.Set(201)
+			mainMemo1.Set(1001)
+			mainMemo2.Set(2001)
+			fe1.Set(0, "row1b")
+			fe2.Set(0, "row2b")
+			lfe1.Set(0, lfeItem{"shared", "shared-a"})
+			lfe2.Set(0, lfeItem{"shared", "shared-b"})
 		})
 		h.Settle()
 		noErrors(t, h)
+		beforeRepaint := collectTape()
+		assertSameQueue("Component:root", beforeRepaint.ptrIDs, []string{"p1", "p2", "mm1", "mm2"})
+		assertSameQueue("UncachedComponent:root", beforeRepaint.uncached, []string{"u1", "u2"})
+		assertSameQueue("UncachedMemo:root", beforeRepaint.memoIDs, []string{"lm1", "lm2"})
+		assertSameQueue("UncachedForEach:root/shared", beforeRepaint.layerFeIDs, []string{"lfe1-lbl", "lfe2-lbl"})
+		if beforeRepaint.skipEval != 2 || beforeRepaint.feEval != 2 {
+			t.Fatalf("expected 2 main SkipEval and 2 main ForEachEval queues, got skip=%d fe=%d", beforeRepaint.skipEval, beforeRepaint.feEval)
+		}
 
-		h.do(func() {
-			u2Val.Set(22)
-			m2Val.Set(202)
-			fe2.Set(0, "b2")
-		})
-		h.Settle()
-		noErrors(t, h)
+		// Replay consumption count verification for conflicted same-scope queues.
+		rp := (&verifyPass{calls: beforeRepaint.callsSnap}).replay()
+		if _, _, e1 := rp.next["Component:root"], len(beforeRepaint.ptrIDs), error(nil); e1 == nil {
+			for i, wantID := range []string{"p1", "p2", "mm1", "mm2"} {
+				v := verifyValue(&windowRuntime{verify: rp}, "Component:root", func() Element { return nil })
+				if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
+					t.Fatalf("Component:root consume[%d] = %#v, want id %q", i, v, wantID)
+				}
+			}
+			for i, wantID := range []string{"u1", "u2"} {
+				v := verifyValue(&windowRuntime{verify: rp}, "UncachedComponent:root", func() Element { return nil })
+				if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
+					t.Fatalf("UncachedComponent:root consume[%d] = %#v, want id %q", i, v, wantID)
+				}
+			}
+			for i, wantID := range []string{"lm1", "lm2"} {
+				v := verifyValue(&windowRuntime{verify: rp}, "UncachedMemo:root", func() Element { return nil })
+				if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
+					t.Fatalf("UncachedMemo:root consume[%d] = %#v, want id %q", i, v, wantID)
+				}
+			}
+			for i, wantID := range []string{"lfe1-lbl", "lfe2-lbl"} {
+				v := verifyValue(&windowRuntime{verify: rp}, "UncachedForEach:root/shared", func() Element { return nil })
+				if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
+					t.Fatalf("UncachedForEach consume[%d] = %#v, want id %q", i, v, wantID)
+				}
+			}
+			if rp.next["Component:root"] != 4 || rp.next["UncachedComponent:root"] != 2 || rp.next["UncachedMemo:root"] != 2 || rp.next["UncachedForEach:root/shared"] != 2 {
+				t.Fatalf("unexpected consumption counts: %+v", rp.next)
+			}
+		}
 
-		// Followed by pure repaint.
+		// Pure repaint must preserve exact verifyBuild queues and compare before/after unchanged.
+		u1SeqBefore, u2SeqBefore := uSeq1, uSeq2
 		h.do(func() { paintColor.Set(RGB(0x556677)) })
 		h.Settle()
 		noErrors(t, h)
+		if uSeq1 != u1SeqBefore || uSeq2 != u2SeqBefore {
+			t.Fatalf("repaint unexpectedly invoked UncachedComponent callbacks: %d->%d, %d->%d", u1SeqBefore, uSeq1, u2SeqBefore, uSeq2)
+		}
 
 		var checkErr string
 		h.do(func() {
@@ -6042,17 +6277,26 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		if checkErr != "" {
 			t.Fatal(checkErr)
 		}
+		afterRepaint := collectTape()
+		assertSameQueue("afterRepaint Component:root", afterRepaint.ptrIDs, beforeRepaint.ptrIDs)
+		assertSameQueue("afterRepaint UncachedComponent:root", afterRepaint.uncached, beforeRepaint.uncached)
+		assertSameQueue("afterRepaint UncachedMemo:root", afterRepaint.memoIDs, beforeRepaint.memoIDs)
+		assertSameQueue("afterRepaint UncachedForEach:root/shared", afterRepaint.layerFeIDs, beforeRepaint.layerFeIDs)
+		if afterRepaint.skipEval != beforeRepaint.skipEval || afterRepaint.feEval != beforeRepaint.feEval {
+			t.Fatalf("repaint changed Memo/ForEach eval queues: skip %d->%d fe %d->%d",
+				beforeRepaint.skipEval, afterRepaint.skipEval, beforeRepaint.feEval, afterRepaint.feEval)
+		}
 		if n := truthFindNode(h, "root/u1"); n == nil || n.text != "u1:11" {
 			t.Fatalf("u1 = %+v, want u1:11", n)
 		}
-		if n := truthFindNode(h, "root/u2"); n == nil || n.text != "u2:22" {
-			t.Fatalf("u2 = %+v, want u2:22", n)
+		if n := truthFindNode(h, "root/u2"); n == nil || n.text != "u2:21" {
+			t.Fatalf("u2 = %+v, want u2:21", n)
 		}
-		if n := truthFindAnyNode(h, "root/l1/lm1"); n == nil || n.text != "m1:101" {
+		if n := truthFindAnyNode(h, "root/lm1"); n == nil || n.text != "m1:101" {
 			t.Fatalf("lm1 = %+v, want m1:101", n)
 		}
-		if n := truthFindAnyNode(h, "root/l2/lfe2/b2/fe2-lbl"); n == nil || n.text != "b2" {
-			t.Fatalf("lfe2 = %+v, want b2", n)
+		if n := truthFindAnyNode(h, "root/shared/lfe2-lbl"); n == nil || n.text != "lf2:shared-b" {
+			t.Fatalf("lfe2 = %+v, want lf2:shared-b", n)
 		}
 	})
 
@@ -6089,10 +6333,36 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		defer h.Close()
 		noErrors(t, h)
 		rr0 := reuseRenders
+		var reused0, path0 int
+		var reuseSibCache0, pathSibCache0, pathInnerCache0 *viewBuildCache
+		h.do(func() {
+			reused0 = h.w.reusedViews
+			path0 = h.w.pathViews
+			reuseSibCache0 = h.w.views[reuseSib].build
+			pathSibCache0 = h.w.views[pathSib].build
+			pathInnerCache0 = h.w.views[pathInner].build
+		})
 
 		h.do(func() { pathVal.Set(5) })
 		h.Settle()
 		noErrors(t, h)
+		var dReused, dPath int
+		var reuseSibCache1, pathSibCache1, pathInnerCache1 *viewBuildCache
+		h.do(func() {
+			dReused = h.w.reusedViews - reused0
+			dPath = h.w.pathViews - path0
+			reuseSibCache1 = h.w.views[reuseSib].build
+			pathSibCache1 = h.w.views[pathSib].build
+			pathInnerCache1 = h.w.views[pathInner].build
+		})
+		if dPath <= 0 || dReused <= dPath {
+			t.Fatalf("expected delta reusedViews > delta pathViews > 0 on path update, got reused=%d path=%d", dReused, dPath)
+		}
+		if reuseSibCache1 != reuseSibCache0 || pathSibCache1 != pathSibCache0 || pathInnerCache1 == pathInnerCache0 {
+			t.Fatalf("cache pointers mismatch after path update: reuseSame=%v pathSibSame=%v pathInnerSame=%v",
+				reuseSibCache1 == reuseSibCache0, pathSibCache1 == pathSibCache0, pathInnerCache1 == pathInnerCache0)
+		}
+
 		h.do(func() {
 			uncachedVal.Set(9)
 			layerVal.Set(12)
@@ -6127,8 +6397,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		})
 		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
 			return Div().ID("root").Column().Child(
-				List("ls", m, func(cx *Cx, _ int, i int) Element {
-					_ = m.At(cx, i)
+				List("ls", m, func(_ *Cx, _ int, _ int) Element {
 					return p
 				}).RowHeight(32).Width(200).Height(64),
 				Embed(canvasView),
@@ -6141,23 +6410,41 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("initial label = %+v, want 10", n)
 		}
 
+		renders0 := h.Renders()
+		builds0 := builds
 		failCanvas.Store(true)
-		h.do(func() { m.Set(0, 15) })
+		var pendingRowsBefore int
+		h.do(func() {
+			m.Set(0, 15)
+			pendingRowsBefore = len(h.w.values.rows)
+			h.w.dropViewBuild(h.w.views[root])
+			h.w.markDirty()
+		})
 		h.Settle()
 		if errs := h.Errors(); len(errs) == 0 {
 			t.Fatal("expected build failure after canvas panic")
+		}
+		if h.Renders() != renders0 {
+			t.Fatalf("root unexpectedly re-rendered on non-subscribed list frame: %d -> %d", renders0, h.Renders())
+		}
+		if builds != builds0+1 {
+			t.Fatalf("expected exactly +1 non-Value List row Build call on full frame without Render, got %d -> %d", builds0, builds)
 		}
 
 		var errAfterFail string
 		h.do(func() {
 			r, ok := h.w.views[root].comps[p]
 			switch {
-			case !ok || !r.dirty:
-				errAfterFail = fmt.Sprintf("expected dirty=true on overwritten list row comp, got ok=%v dirty=%v", ok, r.dirty)
+			case !ok || !r.overwritten || !r.dirty:
+				errAfterFail = fmt.Sprintf("expected overwritten=true dirty=true on list row comp, got ok=%v %+v", ok, r)
+			case h.w.compTx == nil || h.w.compTx.overwritten[componentUse{h.w.views[root], p}].output != r.output:
+				errAfterFail = fmt.Sprintf("expected compTx overwritten entry matching r.output=%d, got %+v", r.output, h.w.compTx)
 			case !h.w.repaintBlocked:
 				errAfterFail = "expected repaintBlocked=true after overwriting committed comp before rollback"
 			case h.w.needsFrame:
 				errAfterFail = "unexpected needsFrame=true after rollback"
+			case len(h.w.values.rows) != pendingRowsBefore:
+				errAfterFail = fmt.Sprintf("unexpected row value reader count change: %d -> %d", pendingRowsBefore, len(h.w.values.rows))
 			}
 		})
 		if errAfterFail != "" {
@@ -6251,31 +6538,32 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("MultiPassOverwriteThenFail", func(t *testing.T) {
-			var pVal Value[int]
-			pVal.Set(1)
+		t.Run("MultiPassOverwriteWithoutValueBlocksRepaint", func(t *testing.T) {
+			textVal := "v1"
 			builds := 0
-			p := &localReactiveProbeComp{val: &pVal, builds: &builds}
+			p := &localF4bHostComp{text: &textVal, builds: &builds}
 			var paintColor Value[Color]
 			paintColor.Set(RGB(0x112233))
 			var failPass2 atomic.Bool
+			var boxW float32 = 70
 			triggered := false
 
-			root := newView(func(cx *Cx) Element {
-				pv := pVal.Get(cx)
+			var root View
+			root = newView(func(*Cx) Element {
 				return Div().ID("root").Column().Child(
 					p,
-					Div().ID("sz").Width(float32(50+pv*20)).Height(20).OnSizeChange(func(_ *Cx, sz Size) {
+					Div().ID("sz").Width(boxW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
 						if sz.Width >= 90 && !triggered {
 							triggered = true
+							textVal = "v2"
 							failPass2.Store(true)
-							pVal.Set(3)
+							cx.w.invalidate(root)
 						}
 					}),
 					Canvas(func(pt *Painter) {
 						pt.FillRect(0, 0, 20, 20, paintColor.Get(pt))
 						if failPass2.Load() {
-							panic("boom pass 2")
+							panic("boom pass 2 non-value overwrite")
 						}
 					}).ID("cv").Size(20),
 				)
@@ -6284,21 +6572,27 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			defer h.Close()
 			noErrors(t, h)
 
-			h.do(func() { pVal.Set(2) })
+			h.do(func() {
+				boxW = 90
+				h.w.invalidate(root)
+			})
 			h.Settle()
 			if !triggered || len(h.Errors()) == 0 {
-				t.Fatalf("expected multi-pass overwrite failure, triggered=%v errs=%v", triggered, h.Errors())
+				t.Fatalf("expected non-Value multi-pass overwrite failure, triggered=%v errs=%v", triggered, h.Errors())
 			}
 
 			var chkErr string
 			h.do(func() {
-				r := h.w.views[root].comps[p]
-				if !r.dirty || !h.w.repaintBlocked {
-					chkErr = fmt.Sprintf("multi-pass overwrite rollback missed block: dirty=%v blocked=%v", r.dirty, h.w.repaintBlocked)
+				r, ok := h.w.views[root].comps[p]
+				if !ok || !r.overwritten || !r.dirty || !h.w.repaintBlocked {
+					chkErr = fmt.Sprintf("non-value multi-pass overwrite rollback mismatch: ok=%v %+v blocked=%v", ok, r, h.w.repaintBlocked)
 				}
 			})
 			if chkErr != "" {
 				t.Fatal(chkErr)
+			}
+			if n := truthFindNode(h, "root/lbl"); n == nil || n.text != "v1" {
+				t.Fatalf("presented text = %+v, want v1", n)
 			}
 
 			failPass2.Store(false)
@@ -6308,8 +6602,103 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			if errs := h.Errors(); len(errs) != errBefore {
 				t.Fatalf("unexpected errors after multi-pass convergence: %v", errs[errBefore:])
 			}
-			if n := truthFindNode(h, "root/label"); n == nil || n.text != "3" {
-				t.Fatalf("multi-pass converged text = %+v, want 3", n)
+			if n := truthFindNode(h, "root/lbl"); n == nil || n.text != "v2" {
+				t.Fatalf("multi-pass converged text = %+v, want v2", n)
+			}
+		})
+
+		t.Run("MultiPassClearedBeforeWritebackPanicAllowsRepaint", func(t *testing.T) {
+			textVal := "v1"
+			builds := 0
+			p := &localF4bHostComp{text: &textVal, builds: &builds}
+			var paintColor Value[Color]
+			paintColor.Set(RGB(0x112233))
+			var failPreP atomic.Bool
+			var boxW float32 = 70
+			triggered := false
+
+			var root View
+			root = newView(func(*Cx) Element {
+				col := Div().ID("root").Column()
+				if failPreP.Load() {
+					col.Child(Observe(func(*Cx) Element {
+						panic("boom pass 2 before p writeback")
+					}))
+				}
+				return col.Child(
+					p,
+					Div().ID("sz").Width(boxW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+						if sz.Width >= 90 && !triggered {
+							triggered = true
+							textVal = "v2"
+							failPreP.Store(true)
+							cx.w.invalidate(root)
+						}
+					}),
+					Canvas(func(pt *Painter) {
+						pt.FillRect(0, 0, 20, 20, paintColor.Get(pt))
+					}).ID("cv").Size(20),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 160, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+
+			h.do(func() {
+				boxW = 90
+				h.w.invalidate(root)
+			})
+			h.Settle()
+			if !triggered || len(h.Errors()) == 0 {
+				t.Fatalf("expected pass-2 pre-writeback panic, triggered=%v errs=%v", triggered, h.Errors())
+			}
+
+			var stateErr string
+			h.do(func() {
+				e := h.w.views[root]
+				_, hasP := e.comps[p]
+				if hasP || h.w.repaintBlocked || h.w.compTx == nil {
+					stateErr = fmt.Sprintf("expected cleared pre-writeback without blocking: hasP=%v blocked=%v compTx=%+v", hasP, h.w.repaintBlocked, h.w.compTx)
+				}
+				if _, cleared := h.w.compTx.cleared[componentUse{e, p}]; !cleared {
+					stateErr = "expected cleared record preserved after pass-2 pre-writeback panic"
+				}
+			})
+			if stateErr != "" {
+				t.Fatal(stateErr)
+			}
+
+			// Legal repaint keeps presented v1 and zero extra builds.
+			failPreP.Store(false)
+			bBeforeRepaint := builds
+			errBeforeRepaint := len(h.Errors())
+			h.do(func() { paintColor.Set(RGB(0x334455)) })
+			h.Settle()
+			if errs := h.Errors(); len(errs) != errBeforeRepaint {
+				t.Fatalf("unexpected repaint error: %v", errs[errBeforeRepaint:])
+			}
+			var repaintedOK bool
+			h.do(func() { repaintedOK = h.w.presented.repainted && h.w.compTx != nil })
+			if !repaintedOK || builds != bBeforeRepaint {
+				t.Fatalf("expected real repaint keeping cleared state: repainted=%v builds=%d->%d", repaintedOK, bBeforeRepaint, builds)
+			}
+			if n := truthFindNode(h, "root/lbl"); n == nil || n.text != "v1" {
+				t.Fatalf("presented text after repaint = %+v, want v1", n)
+			}
+
+			// Final convergence updates to v2 and clears compTx.
+			h.do(func() { h.w.invalidate(root) })
+			h.Settle()
+			if errs := h.Errors(); len(errs) != errBeforeRepaint {
+				t.Fatalf("unexpected errors on final convergence: %v", errs[errBeforeRepaint:])
+			}
+			h.do(func() {
+				if h.w.compTx != nil || h.w.repaintBlocked {
+					t.Fatalf("expected compTx nil after final commit: compTx=%+v blocked=%v", h.w.compTx, h.w.repaintBlocked)
+				}
+			})
+			if n := truthFindNode(h, "root/lbl"); n == nil || n.text != "v2" {
+				t.Fatalf("converged text = %+v, want v2", n)
 			}
 		})
 	})
@@ -6370,15 +6759,25 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 					keyErr = fmt.Sprintf("keyedUses len = %d, want 1", len(usesMap))
 					return
 				}
-				for k, e := range h.w.keyed {
+				wantKS := keyedKey{view: root, id: "root/ks", typ: reflect.TypeFor[localF4cKeyBox]()}
+				wantExtra := keyedKey{view: root, id: "root/extra", typ: reflect.TypeFor[localF4cKeyBox]()}
+				if _, used := usesMap[wantKS]; !used {
+					keyErr = fmt.Sprintf("expected keyedUses to contain %+v, got %+v", wantKS, usesMap)
+					return
+				}
+				if _, hasExtra := h.w.keyed[wantExtra]; hasExtra {
+					keyErr = fmt.Sprintf("orphan extra KeyedState survived commit: %+v", wantExtra)
+					return
+				}
+				entry, hasKS := h.w.keyed[wantKS]
+				if !hasKS || entry == nil || entry.uses != 1 || entry.val.(*localF4cKeyBox) != ptr0 {
+					keyErr = fmt.Sprintf("restored key %+v mismatch: has=%v entry=%+v ptrMatch=%v", wantKS, hasKS, entry, entry != nil && entry.val.(*localF4cKeyBox) == ptr0)
+					return
+				}
+				for k := range h.w.keyed {
 					if strings.HasSuffix(k.id, "/extra") {
-						keyErr = fmt.Sprintf("orphan extra KeyedState survived commit: %+v", k)
+						keyErr = fmt.Sprintf("unexpected /extra key in w.keyed: %+v", k)
 						return
-					}
-					if strings.HasSuffix(k.id, "/ks") {
-						if e.uses != 1 || e.val.(*localF4cKeyBox) != ptr0 {
-							keyErr = fmt.Sprintf("restored key entry mismatch: uses=%d samePtr=%v", e.uses, e.val.(*localF4cKeyBox) == ptr0)
-						}
 					}
 				}
 			})
@@ -6452,9 +6851,19 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		newVal.Set(3)
 		parentVal.Set(0)
 		keptBld, oldBld, newBld, aliasBld := 0, 0, 0, 0
+		oldStaticBld, migratedStaticBld := 0, 0
+		oldStaticTxt, migratedStaticTxt := "old-static", "mig-static"
 		keptChild := &localF4dValSubComp{id: "kept", val: &keptVal, builds: &keptBld}
 		oldChild := &localF4dValSubComp{id: "old", val: &oldVal, builds: &oldBld}
 		newChild := &localF4dValSubComp{id: "new", val: &newVal, builds: &newBld}
+		oldStaticChild := &localCallbackComp{buildFn: func(*Cx) Element {
+			oldStaticBld++
+			return Text(oldStaticTxt).ID("old-static")
+		}}
+		migratedStaticChild := &localCallbackComp{buildFn: func(*Cx) Element {
+			migratedStaticBld++
+			return Text(migratedStaticTxt).ID("mig-static")
+		}}
 		aliasComp := &localF4bHostComp{text: new("alias"), builds: &aliasBld}
 
 		var swapChild atomic.Bool
@@ -6462,31 +6871,59 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x112233))
 
-		root := newView(func(cx *Cx) Element {
+		parentComp := &localCallbackComp{buildFn: func(cx *Cx) Element {
 			_ = parentVal.Get(cx)
-			ch := Element(oldChild)
+			ch := Element(Div().Column().Child(oldChild, oldStaticChild, migratedStaticChild))
 			if swapChild.Load() {
 				ch = newChild
 			}
-			col := Div().ID("root").Column().Child(
+			col := Div().Column().Child(
 				keptChild,
 				ch,
 				Div().ID("a1").Child(aliasComp),
 				Div().ID("a2").Child(aliasComp),
-				Canvas(func(pt *Painter) {
-					pt.FillRect(0, 0, 20, 20, paintColor.Get(pt))
-				}).ID("cv").Size(20),
 			)
 			if failCandidate.Load() {
 				col.Child(Div().ID("dup"), Div().ID("dup"))
 			}
 			return col
+		}}
+		migratedHostComp := &localCallbackComp{buildFn: func(cx *Cx) Element {
+			_ = parentVal.Get(cx)
+			if swapChild.Load() {
+				return Div().Column().Child(migratedStaticChild)
+			}
+			return nil
+		}}
+
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				parentComp,
+				migratedHostComp,
+				Canvas(func(pt *Painter) {
+					pt.FillRect(0, 0, 20, 20, paintColor.Get(pt))
+				}).ID("cv").Size(20),
+			)
 		})
-		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 200, verifyIncremental: true})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 240, verifyIncremental: true})
 		defer h.Close()
 		noErrors(t, h)
 
-		// Swap child and trigger two consecutive candidate build failures (overwriting alias & children).
+		var rootOut0, parentOut0 uint64
+		h.do(func() {
+			e := h.w.views[root]
+			rootOut0 = e.output
+			parentOut0 = e.comps[parentComp].output
+			osr, hasOS := e.comps[oldStaticChild]
+			msr, hasMS := e.comps[migratedStaticChild]
+			if !hasOS || !hasMS || osr.parentOutput != parentOut0 || msr.parentOutput != parentOut0 ||
+				h.w.isManagedComponent(e, oldStaticChild) || h.w.isManagedComponent(e, migratedStaticChild) {
+				t.Fatalf("unexpected initial static children state: hasOS=%v(%d) hasMS=%v(%d) parentOut=%d",
+					hasOS, osr.parentOutput, hasMS, msr.parentOutput, parentOut0)
+			}
+		})
+
+		// Swap child in parentComp (keeping host e.output intact) and trigger consecutive candidate failures.
 		swapChild.Store(true)
 		failCandidate.Store(true)
 		h.do(func() { parentVal.Set(1) })
@@ -6497,16 +6934,30 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("expected 2 failure errors, got %v", h.Errors())
 		}
 
-		var siteDirty bool
+		var siteDirty, sawRetiredOldStatic bool
 		h.do(func() {
-			for k, r := range h.w.views[root].comps {
+			e := h.w.views[root]
+			if e.output != rootOut0 {
+				t.Fatalf("host e.output changed without host Render: %d -> %d", rootOut0, e.output)
+			}
+			for k, r := range e.comps {
 				if _, isSite := k.(*componentSite); isSite && r.dirty {
 					siteDirty = true
+				}
+			}
+			for _, grp := range h.w.retiredChildren {
+				if grp.owner == e && grp.output == parentOut0 {
+					if _, ok := grp.children[oldStaticChild]; ok {
+						sawRetiredOldStatic = true
+					}
 				}
 			}
 		})
 		if !siteDirty {
 			t.Fatal("expected *componentSite alias component to be marked dirty after overwrite rollback")
+		}
+		if !sawRetiredOldStatic {
+			t.Fatal("expected removed unmanaged static child in w.retiredChildren before commit")
 		}
 
 		// Recover and settle cleanly via paint-triggered convergence.
@@ -6518,15 +6969,33 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("convergence failed: %v", errs[errBefore:])
 		}
 
-		// Verify removed oldChild subscription released while keptChild and newChild subscriptions remain live.
+		// Verify post-commit truth: host output intact, retiredChildren drained, oldStatic gone, migrated retained under new parent.
 		var subErr string
 		h.do(func() {
-			if h.w.componentReadsValue(root, oldChild) {
+			e := h.w.views[root]
+			switch {
+			case e.output != rootOut0:
+				subErr = fmt.Sprintf("host e.output changed: %d -> %d", rootOut0, e.output)
+			case len(h.w.retiredChildren) != 0:
+				subErr = fmt.Sprintf("w.retiredChildren not drained on commit: len=%d", len(h.w.retiredChildren))
+			case h.w.componentReadsValue(root, oldChild):
 				subErr = "removed oldChild still has active reader in w.values"
-			} else if oldVal.source.first != nil || len(oldVal.source.others) != 0 {
+			case oldVal.source.first != nil || len(oldVal.source.others) != 0:
 				subErr = "oldVal still retains subscriber after child replacement"
-			} else if !h.w.componentReadsValue(root, keptChild) || !h.w.componentReadsValue(root, newChild) {
+			case !h.w.componentReadsValue(root, keptChild) || !h.w.componentReadsValue(root, newChild):
 				subErr = "keptChild or newChild lost subscription after recovery"
+			}
+			if subErr != "" {
+				return
+			}
+			if _, stillHasOldStatic := e.comps[oldStaticChild]; stillHasOldStatic {
+				subErr = "removed unmanaged static child remained in e.comps after commit"
+				return
+			}
+			mhOut := e.comps[migratedHostComp].output
+			msr, hasMigrated := e.comps[migratedStaticChild]
+			if !hasMigrated || msr.parentOutput != mhOut || !msr.committed || msr.overwritten || msr.dirty {
+				subErr = fmt.Sprintf("migrated static child state mismatch: has=%v r=%+v mhOut=%d", hasMigrated, msr, mhOut)
 			}
 		})
 		if subErr != "" {
@@ -6617,48 +7086,56 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 
 		// 2. Closed window paths (discardErrs true/false) and nil presented path skip overwrite blocking cleanly.
 		dummyView := newView(func(*Cx) Element { return Div().ID("d") })
-		wClosed := &windowRuntime{
-			app:       &App{},
-			closed:    true,
-			presented: &frame{committedOutput: 5},
-			views: map[View]*viewEntry{
-				dummyView: {
-					view:      dummyView,
-					committed: true,
-					comps: map[Element]builtComponent{
-						orphanComp: {output: 10, overwritten: true},
-					},
+		newClosedRuntime := func() *windowRuntime {
+			e := &viewEntry{
+				view:      dummyView,
+				committed: true,
+				comps: map[Element]builtComponent{
+					orphanComp: {output: 10, overwritten: true},
 				},
-			},
+			}
+			return &windowRuntime{
+				app:       &App{},
+				closed:    true,
+				presented: &frame{},
+				views:     map[View]*viewEntry{dummyView: e},
+				compTx: &compCommitState{
+					overwritten: map[componentUse]compTxEntry{{e, orphanComp}: {output: 10}},
+				},
+			}
 		}
 		ip := interPassRecord{needsFrame: true}
-		wClosed.rollbackFailedFullBuild(&ip, true)
-		if wClosed.repaintBlocked || wClosed.needsFrame || wClosed.views[dummyView].comps[orphanComp].dirty {
-			t.Fatalf("closed window discardErrs rollback leaked state: blocked=%v needsFrame=%v dirty=%v",
-				wClosed.repaintBlocked, wClosed.needsFrame, wClosed.views[dummyView].comps[orphanComp].dirty)
+		wClosedDiscard := newClosedRuntime()
+		wClosedDiscard.rollbackFailedFullBuild(&ip, true)
+		if wClosedDiscard.repaintBlocked || wClosedDiscard.needsFrame || wClosedDiscard.compTx != nil || wClosedDiscard.views[dummyView].comps[orphanComp].dirty {
+			t.Fatalf("closed window discardErrs rollback leaked state: blocked=%v needsFrame=%v compTx=%+v dirty=%v",
+				wClosedDiscard.repaintBlocked, wClosedDiscard.needsFrame, wClosedDiscard.compTx, wClosedDiscard.views[dummyView].comps[orphanComp].dirty)
 		}
-		wClosed.rollbackFailedFullBuild(&ip, false)
-		if wClosed.repaintBlocked || wClosed.needsFrame || wClosed.views[dummyView].comps[orphanComp].dirty {
-			t.Fatalf("closed window rollback leaked state: blocked=%v needsFrame=%v dirty=%v",
-				wClosed.repaintBlocked, wClosed.needsFrame, wClosed.views[dummyView].comps[orphanComp].dirty)
+		wClosedKeep := newClosedRuntime()
+		wClosedKeep.rollbackFailedFullBuild(&ip, false)
+		if wClosedKeep.repaintBlocked || wClosedKeep.needsFrame || wClosedKeep.compTx != nil || wClosedKeep.views[dummyView].comps[orphanComp].dirty {
+			t.Fatalf("closed window rollback leaked state: blocked=%v needsFrame=%v compTx=%+v dirty=%v",
+				wClosedKeep.repaintBlocked, wClosedKeep.needsFrame, wClosedKeep.compTx, wClosedKeep.views[dummyView].comps[orphanComp].dirty)
+		}
+		eUnpresented := &viewEntry{
+			view:      dummyView,
+			committed: true,
+			comps: map[Element]builtComponent{
+				orphanComp: {output: 10, overwritten: true},
+			},
 		}
 		wUnpresented := &windowRuntime{
 			app:       &App{},
 			presented: nil,
-			views: map[View]*viewEntry{
-				dummyView: {
-					view:      dummyView,
-					committed: true,
-					comps: map[Element]builtComponent{
-						orphanComp: {output: 10},
-					},
-				},
+			views:     map[View]*viewEntry{dummyView: eUnpresented},
+			compTx: &compCommitState{
+				overwritten: map[componentUse]compTxEntry{{eUnpresented, orphanComp}: {output: 10}},
 			},
 		}
 		wUnpresented.rollbackFailedFullBuild(&ip, false)
-		if wUnpresented.repaintBlocked || wUnpresented.views[dummyView].comps[orphanComp].dirty {
-			t.Fatalf("unpresented window rollback leaked blocking state: blocked=%v dirty=%v",
-				wUnpresented.repaintBlocked, wUnpresented.views[dummyView].comps[orphanComp].dirty)
+		if wUnpresented.repaintBlocked || !wUnpresented.needsFrame || wUnpresented.views[dummyView].comps[orphanComp].dirty {
+			t.Fatalf("unpresented window rollback state mismatch: blocked=%v needsFrame=%v dirty=%v",
+				wUnpresented.repaintBlocked, wUnpresented.needsFrame, wUnpresented.views[dummyView].comps[orphanComp].dirty)
 		}
 	})
 
@@ -6702,8 +7179,8 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		h.do(func() {
 			e := h.w.views[root]
 			_, inComps := e.comps[p]
-			if h.w.failedComps != nil {
-				_, clearedRecorded = h.w.failedComps.cleared[componentUse{e, p}]
+			if h.w.compTx != nil {
+				_, clearedRecorded = h.w.compTx.cleared[componentUse{e, p}]
 			}
 			if inComps || !clearedRecorded || h.w.repaintBlocked {
 				t.Fatalf("post-clear state: inComps=%v cleared=%v blocked=%v", inComps, clearedRecorded, h.w.repaintBlocked)
@@ -6718,9 +7195,9 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("unexpected error during intermediate repaint: %v", h.Errors())
 		}
 		h.do(func() {
-			if !h.w.presented.repainted || h.w.failedComps == nil {
-				t.Fatalf("expected repainted frame and retained cleared history, repainted=%v failedComps=%v",
-					h.w.presented.repainted, h.w.failedComps)
+			if !h.w.presented.repainted || h.w.compTx == nil {
+				t.Fatalf("expected repainted frame and retained cleared history, repainted=%v compTx=%v",
+					h.w.presented.repainted, h.w.compTx)
 			}
 		})
 
@@ -6749,7 +7226,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("presented text = %+v, want v1", n)
 		}
 
-		// 3. Full convergence restores presented text v2 and prunes failedComps.
+		// 3. Full convergence restores presented text v2 and prunes compTx.
 		failCanvas.Store(false)
 		h.do(func() { paintColor.Set(RGB(0x556677)) })
 		h.Settle()
@@ -6757,8 +7234,8 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("unexpected errors on convergence: %v", h.Errors())
 		}
 		h.do(func() {
-			if h.w.repaintBlocked || h.w.failedComps != nil {
-				t.Fatalf("expected cleared state after commit: blocked=%v failedComps=%+v", h.w.repaintBlocked, h.w.failedComps)
+			if h.w.repaintBlocked || h.w.compTx != nil {
+				t.Fatalf("expected cleared state after commit: blocked=%v compTx=%+v", h.w.repaintBlocked, h.w.compTx)
 			}
 		})
 		if n := truthFindNode(h, "root/lbl"); n == nil || n.text != "v2" {
@@ -6860,13 +7337,22 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("sib = %+v, want s:1", n)
 		}
 
-		// Close window releases failedComps cleanly.
-		h.Close()
+		// Verify compTx non-nil before closing, close pump, then inspect saved rt directly.
+		var rt *windowRuntime
 		h.do(func() {
-			if h.w.failedComps != nil {
-				t.Fatalf("expected Close to release failedComps, got %+v", h.w.failedComps)
+			rt = h.w
+			if rt.compTx == nil {
+				t.Fatal("expected non-nil compTx before Close")
 			}
 		})
+		h.Close()
+		if !rt.closed || rt.compTx != nil || len(rt.newComponents) != 0 || len(rt.managedComponents) != 0 ||
+			len(rt.layerComponents) != 0 || len(rt.dynamicComponents) != 0 || len(rt.componentSites) != 0 ||
+			len(rt.forEaches) != 0 || len(rt.stagedForEaches) != 0 {
+			t.Fatalf("expected Close to release compTx and lifecycle tables, got closed=%v compTx=%+v new=%d managed=%d layer=%d dyn=%d sites=%d fe=%d staged=%d",
+				rt.closed, rt.compTx, len(rt.newComponents), len(rt.managedComponents), len(rt.layerComponents),
+				len(rt.dynamicComponents), len(rt.componentSites), len(rt.forEaches), len(rt.stagedForEaches))
+		}
 	})
 
 	t.Run("UncommittedComponentAcrossUnvisitedCommitThenSubsequentFailure", func(t *testing.T) {
@@ -6920,20 +7406,18 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		if len(h.Errors()) != 1 {
 			t.Fatalf("expected 1 duplicate ID error, got %v", h.Errors())
 		}
-		var uOut uint64
 		h.do(func() {
 			e := h.w.views[root]
 			r, ok := e.comps[u]
-			if !ok || r.overwritten || r.dirty || h.w.repaintBlocked {
+			if !ok || r.committed || r.overwritten || r.dirty || h.w.repaintBlocked {
 				t.Fatalf("expected uncommitted u untriggered: ok=%v r=%+v blocked=%v", ok, r, h.w.repaintBlocked)
 			}
-			uOut = r.output
-			if h.w.failedComps == nil || h.w.failedComps.uncommitted[componentUse{e, u}] != uOut {
-				t.Fatalf("expected u tracked in uncommitted map, got %+v", h.w.failedComps)
+			if h.w.compTx == nil || h.w.compTx.pending[componentUse{e, u}].output != r.output || len(h.w.compTx.overwritten) != 0 {
+				t.Fatalf("expected u tracked in compTx.pending only: compTx=%+v", h.w.compTx)
 			}
 		})
 
-		// 2. Frame 3 succeeds via full commit WITHOUT visiting u, advancing committedOutput past uOut.
+		// 2. Frame 3 succeeds via full commit WITHOUT visiting u -> u remains uncommitted (r.committed == false) and compTx resets.
 		showU.Store(false)
 		failSibling.Store(false)
 		h.do(func() {
@@ -6945,16 +7429,12 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("unexpected error during unvisited commit: %v", h.Errors())
 		}
 		h.do(func() {
-			e := h.w.views[root]
-			if h.w.presented.committedOutput < uOut {
-				t.Fatalf("committedOutput=%d did not advance past uOut=%d", h.w.presented.committedOutput, uOut)
-			}
-			if h.w.failedComps == nil || h.w.failedComps.uncommitted[componentUse{e, u}] != uOut {
-				t.Fatalf("expected unvisited uncommitted entry retained across commit, got %+v", h.w.failedComps)
+			if h.w.compTx != nil {
+				t.Fatalf("expected compTx cleared after commit without visiting u, got %+v", h.w.compTx)
 			}
 		})
 
-		// 3. Frame 4 changes theme so u rebuilds after watermark advanced, then fails again:
+		// 3. Frame 4 changes theme so u rebuilds after Frame 3 commit, then fails again:
 		// must NOT misclassify u as historical or block repaint.
 		uText = "u2"
 		bBeforeF4 := uBuilds
@@ -6973,9 +7453,13 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("expected u to rebuild on Frame 4 theme change: builds %d -> %d", bBeforeF4, uBuilds)
 		}
 		h.do(func() {
-			r := h.w.views[root].comps[u]
-			if r.overwritten || r.dirty || h.w.repaintBlocked {
+			e := h.w.views[root]
+			r := e.comps[u]
+			if r.committed || r.overwritten || r.dirty || h.w.repaintBlocked {
 				t.Fatalf("misclassified uncommitted u as historical: r=%+v blocked=%v", r, h.w.repaintBlocked)
+			}
+			if h.w.compTx == nil || h.w.compTx.pending[componentUse{e, u}].output != r.output {
+				t.Fatalf("expected u re-pending in compTx, got %+v", h.w.compTx)
 			}
 		})
 
@@ -6991,7 +7475,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			}
 		})
 
-		// 5. Real commit visiting u finally clears uncommitted tracking.
+		// 5. Real commit visiting u finally commits r.committed = true and clears compTx.
 		failSibling.Store(false)
 		h.do(func() {
 			h.w.dropViewBuild(h.w.views[root])
@@ -7002,8 +7486,9 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("unexpected error on final commit: %v", h.Errors())
 		}
 		h.do(func() {
-			if h.w.failedComps != nil {
-				t.Fatalf("expected failedComps pruned after u committed, got %+v", h.w.failedComps)
+			r := h.w.views[root].comps[u]
+			if !r.committed || r.overwritten || h.w.compTx != nil {
+				t.Fatalf("expected committed u and nil compTx after commit, r=%+v compTx=%+v", r, h.w.compTx)
 			}
 		})
 		if n := truthFindNode(h, "root/u-wrap/lbl"); n == nil || n.text != "u2" {
@@ -7036,3 +7521,1196 @@ func TestLocalOutputScopeProductionZeroAllocs(t *testing.T) {
 		t.Fatalf("production outputScope operations allocs = %v, want 0", allocs)
 	}
 }
+
+func TestOrdinaryComponentPureCacheHitZeroAllocs(t *testing.T) {
+	comp := &localF4bHostComp{text: new("ok")}
+	el := Text("ok").ID("lbl")
+	parentCache := &viewBuildCache{safe: true, used: 2}
+	root := newView(func(*Cx) Element { return comp })
+	e := &viewEntry{
+		view:      root,
+		committed: true,
+		output:    10,
+		comps: map[Element]builtComponent{
+			comp: {
+				el:           el,
+				scope:        "root",
+				parentOutput: 10,
+				output:       11,
+				committed:    true,
+				seen:         1,
+				seenPass:     1,
+			},
+		},
+	}
+	w := &windowRuntime{
+		views:   map[View]*viewEntry{root: e},
+		gen:     2,
+		passSeq: 2,
+	}
+	b := &builder{
+		w:          w,
+		viewBuilds: []*viewBuildCache{parentCache},
+	}
+	gotEl, gotOut, gotBuild := b.componentOutput(comp, comp, e, "root", LayoutDirectionLeftToRight, true, 10, false)
+	if gotEl != el || gotOut != 11 || gotBuild != nil || w.compTx != nil {
+		t.Fatalf("unexpected warm cache hit result: el=%v out=%d build=%v compTx=%+v", gotEl, gotOut, gotBuild, w.compTx)
+	}
+	var builds int
+	comp.builds = &builds
+	allocs := testing.AllocsPerRun(500, func() {
+		w.gen++
+		w.passSeq++
+		_, _, _ = b.componentOutput(comp, comp, e, "root", LayoutDirectionLeftToRight, true, 10, false)
+	})
+	if allocs != 0 {
+		t.Fatalf("pure committed ordinary component cache hit allocs = %v, want 0", allocs)
+	}
+	if builds != 0 {
+		t.Fatalf("pure cache hit unexpectedly invoked Build %d times", builds)
+	}
+	if w.compTx != nil {
+		t.Fatalf("pure cache hit unexpectedly allocated compTx: %+v", w.compTx)
+	}
+}
+
+type syncCloseListModel struct {
+	onLen func() int
+}
+
+func (m *syncCloseListModel) Len() int {
+	if m.onLen != nil {
+		return m.onLen()
+	}
+	return 0
+}
+func (m *syncCloseListModel) Key(i int) string     { return fmt.Sprintf("k%d", i) }
+func (m *syncCloseListModel) Item(i int) int       { return i }
+func (m *syncCloseListModel) ModelVersion() uint64 { return 0 }
+
+type panicSnapshotSkipEl struct{}
+
+func (*panicSnapshotSkipEl) isElement()             {}
+func (*panicSnapshotSkipEl) validateSkipKey()       {}
+func (*panicSnapshotSkipEl) skipType() reflect.Type { return reflect.TypeFor[*panicSnapshotSkipEl]() }
+func (*panicSnapshotSkipEl) sameSkipInput(any) bool { return false }
+func (*panicSnapshotSkipEl) snapshotSkipInput() any { panic("boom in snapshotSkipInput") }
+func (*panicSnapshotSkipEl) buildSkip(*Cx) Element  { return Text("never").ID("never") }
+
+func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
+	t.Run("UncommittedHostFailureHideThenThemeFailAndSameInputHitRecommit", func(t *testing.T) {
+		var showChild, showTarget, useDark, failFrame atomic.Bool
+		var childText atomic.Pointer[string]
+		s1 := "v1"
+		childText.Store(&s1)
+		builds := 0
+		comp := &localCallbackComp{buildFn: func(cx *Cx) Element {
+			_ = cx.Theme()
+			if !cx.w.verifying() && !cx.w.rechecking {
+				builds++
+			}
+			return Text(*childText.Load()).ID("c-lbl")
+		}}
+		childHost := newView(func(*Cx) Element {
+			return WithTheme(nil, func(*Cx) Element {
+				col := Div().ID("ch").Column()
+				if showTarget.Load() {
+					col.Child(comp)
+				} else {
+					col.Child(Text("hidden").ID("hidden"))
+				}
+				if failFrame.Load() {
+					col.Child(Div().ID("dup"), Div().ID("dup"))
+				}
+				return col
+			})
+		})
+		var paintColor Value[Color]
+		paintColor.Set(RGB(0x112233))
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				Canvas(func(pt *Painter) {
+					pt.FillRect(0, 0, 20, 20, paintColor.Get(pt))
+				}).ID("cv").Size(20),
+				WithTheme(nil, func(*Cx) Element {
+					if !showChild.Load() {
+						return Text("no-child").ID("nc")
+					}
+					th := LightTheme()
+					if useDark.Load() {
+						th = DarkTheme()
+					}
+					return WithTheme(th, func(*Cx) Element {
+						return Embed(childHost)
+					})
+				}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 280, Height: 180, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		// Subcase 1: Brand-new uncommitted childHost fails on its first frame while building comp,
+		// then commits with comp hidden, then switches theme & fails building comp -> must NOT block repaint.
+		showChild.Store(true)
+		showTarget.Store(true)
+		failFrame.Store(true)
+		h.do(func() {
+			h.w.dropViewBuild(h.w.views[root])
+			h.w.markDirty()
+		})
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("expected initial childHost build failure, got %v", h.Errors())
+		}
+		var failErr string
+		h.do(func() {
+			if e := h.w.views[childHost]; e != nil && e.committed {
+				failErr = "expected failed new childHost to remain uncommitted"
+			}
+		})
+		if failErr != "" {
+			t.Fatal(failErr)
+		}
+
+		showTarget.Store(false)
+		failFrame.Store(false)
+		h.do(func() {
+			h.w.dropViewBuild(h.w.views[root])
+			if ce := h.w.views[childHost]; ce != nil {
+				h.w.dropViewBuild(ce)
+			}
+			h.w.markDirty()
+		})
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("unexpected error committing childHost with hidden comp: %v", h.Errors())
+		}
+
+		s2 := "v2"
+		childText.Store(&s2)
+		useDark.Store(true)
+		showTarget.Store(true)
+		failFrame.Store(true)
+		h.do(func() {
+			h.w.dropViewBuild(h.w.views[root])
+			if ce := h.w.views[childHost]; ce != nil {
+				h.w.dropViewBuild(ce)
+			}
+			h.w.markDirty()
+		})
+		h.Settle()
+		if len(h.Errors()) != 2 {
+			t.Fatalf("expected failure on themed show after hide, got %v", h.Errors())
+		}
+		var f3Err string
+		h.do(func() {
+			if h.w.repaintBlocked {
+				f3Err = fmt.Sprintf("uncommitted component rebuilt under new theme must not block repaint: rootDirty=%v childDirty=%v comps=%+v compTx=%+v",
+					h.w.views[root].dirty, h.w.views[childHost].dirty, h.w.views[childHost].comps, h.w.compTx)
+				return
+			}
+			paintColor.Set(RGB(0x445566))
+		})
+		if f3Err != "" {
+			t.Fatal(f3Err)
+		}
+		h.Settle()
+		if len(h.Errors()) != 2 {
+			t.Fatalf("unexpected error on legal repaint: %v", h.Errors())
+		}
+		var repOk bool
+		h.do(func() { repOk = h.w.presented.repainted })
+		if !repOk {
+			t.Fatal("expected legal repaint when comp was never previously committed")
+		}
+
+		// Subcase 2: Same-input cache hit publishes r.committed = true, then subsequent overwrite failure blocks repaint.
+		bBeforeHit := builds
+		failFrame.Store(false)
+		h.do(func() {
+			h.w.dropViewBuild(h.w.views[root])
+			if ce := h.w.views[childHost]; ce != nil {
+				h.w.dropViewBuild(ce)
+			}
+			h.w.markDirty()
+		})
+		h.Settle()
+		if len(h.Errors()) != 2 {
+			t.Fatalf("unexpected error on same-input recovery commit: %v", h.Errors())
+		}
+		if builds != bBeforeHit {
+			t.Fatalf("expected same-input cache hit (0 Build calls), got %d -> %d", bBeforeHit, builds)
+		}
+		var hitErr string
+		h.do(func() {
+			r := h.w.views[childHost].comps[comp]
+			if !r.committed || r.overwritten || h.w.compTx != nil {
+				hitErr = fmt.Sprintf("expected same-input hit promoted to committed: r=%+v compTx=%+v", r, h.w.compTx)
+			}
+		})
+		if hitErr != "" {
+			t.Fatal(hitErr)
+		}
+
+		s3 := "v3"
+		childText.Store(&s3)
+		useDark.Store(false)
+		failFrame.Store(true)
+		h.do(func() {
+			h.w.dropViewBuild(h.w.views[root])
+			if ce := h.w.views[childHost]; ce != nil {
+				h.w.dropViewBuild(ce)
+			}
+			h.w.markDirty()
+		})
+		h.Settle()
+		if len(h.Errors()) != 3 {
+			t.Fatalf("expected overwrite failure, got %v", h.Errors())
+		}
+		var owErr string
+		h.do(func() {
+			r := h.w.views[childHost].comps[comp]
+			if !r.overwritten || !r.dirty || !h.w.repaintBlocked {
+				owErr = fmt.Sprintf("expected dirty overwritten & repaintBlocked after real commit then overwrite failure: r=%+v blocked=%v", r, h.w.repaintBlocked)
+				return
+			}
+			failFrame.Store(false)
+			h.w.dropViewBuild(h.w.views[root])
+			if ce := h.w.views[childHost]; ce != nil {
+				h.w.dropViewBuild(ce)
+			}
+			h.w.markDirty()
+		})
+		if owErr != "" {
+			t.Fatal(owErr)
+		}
+		h.Settle()
+		if len(h.Errors()) != 3 {
+			t.Fatalf("unexpected error on final convergence: %v", h.Errors())
+		}
+		if n := truthFindNode(h, "root/ch/c-lbl"); n == nil || n.text != "v3" {
+			t.Fatalf("converged comp text = %+v, want v3", n)
+		}
+	})
+
+	t.Run("Pass2ExitWholeTreeInheritanceStaleOuterAndTrackedRoundTrip", func(t *testing.T) {
+		// 1. Safe outer committed tracked=false -> unsafe hit sets tracked=true -> fail -> safe 2-pass reuseWhole keeps & resets tracked=false.
+		// Also verifies downstream sibling staling outer cache does not block compTxReachedFinal commit.
+		var unsafeMode, showSubView, failBuild Value[bool]
+		var boxW Value[float32]
+		boxW.Set(60)
+		staticTxt := "static-track"
+		staticComp := &localCallbackComp{buildFn: func(*Cx) Element {
+			return Text(staticTxt).ID("sc-lbl")
+		}}
+		subComp := &localCallbackComp{buildFn: func(*Cx) Element { return Text("sub-comp").ID("sc-inner") }}
+		subView := newView(func(*Cx) Element { return Div().ID("sv").Child(subComp) })
+		var sibTrigger, outerVal Value[int]
+		var pass2Hit atomic.Bool
+		var outerHost View
+		outerHost = newView(func(cx *Cx) Element {
+			_ = outerVal.Get(cx)
+			return Div().ID("oh").Column().Child(staticComp)
+		})
+		var showChildInPass1Only atomic.Bool
+		sibView := newView(func(cx *Cx) Element {
+			st := sibTrigger.Get(cx)
+			if st > 0 && !cx.w.verifying() && !cx.w.rechecking {
+				// Stale outerHost's current cache after outerHost was reused in pass 2 without marking invalidation failure.
+				if oe := cx.w.views[outerHost]; oe != nil && oe.build != nil {
+					cx.w.staleView(oe.build)
+				}
+			}
+			return Text(fmt.Sprintf("sib:%d", st)).ID("sib-lbl")
+		})
+		root := newView(func(cx *Cx) Element {
+			col := Div().ID("root").Column().Child(
+				Div().ID("sizer").Width(boxW.Get(cx)).Height(20).OnSizeChange(func(_ *Cx, sz Size) {
+					if sz.Width >= 90 && !pass2Hit.Swap(true) {
+						sibTrigger.Set(1)
+						showSubView.Set(false)
+					}
+				}),
+				Embed(outerHost),
+				Embed(sibView),
+			)
+			if unsafeMode.Get(cx) {
+				col.Child(ForEach(Slice([]string{"x"}, func(s string) string { return s }), func(*Cx, string) Element {
+					if showChildInPass1Only.Load() {
+						return Div().Column().Child(staticComp)
+					}
+					return Text("row").ID("row")
+				}))
+			}
+			if showSubView.Get(cx) {
+				col.Child(Embed(subView))
+			}
+			if failBuild.Get(cx) {
+				col.Child(Div().ID("dup"), Div().ID("dup"))
+			}
+			return col
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 220})
+		defer h.Close()
+		noErrors(t, h)
+		h.do(func() {
+			r := h.w.views[outerHost].comps[staticComp]
+			if !r.committed || r.tracked || r.build != nil {
+				t.Fatalf("expected initial committed staticComp with tracked=false build=nil, got %+v", r)
+			}
+		})
+
+		// Hit staticComp inside unsafe dynamic parent -> fails -> promotes staticComp into newComponents & sets tracked=true.
+		showChildInPass1Only.Store(true)
+		h.do(func() {
+			unsafeMode.Set(true)
+			failBuild.Set(true)
+		})
+		h.Settle()
+		if len(h.Errors()) == 0 {
+			t.Fatal("expected failure after unsafe dynamic hit")
+		}
+		h.do(func() {
+			e := h.w.views[outerHost]
+			if len(h.w.views[root].comps) == 0 && e == nil {
+				t.Fatal("missing outerHost viewEntry")
+			}
+		})
+
+		// Recover cleanly under safe 2-pass reuseWhole (subView exits in pass 2, outerHost stale after pass 2 reuse, comp stays alive & resets tracked=false).
+		showChildInPass1Only.Store(false)
+		errBefore := len(h.Errors())
+		h.do(func() {
+			unsafeMode.Set(false)
+			failBuild.Set(false)
+			showSubView.Set(true)
+			boxW.Set(95)
+		})
+		h.Settle()
+		if errs := h.Errors(); len(errs) != errBefore {
+			t.Fatalf("unexpected errors on safe 2-pass recovery: %v", errs[errBefore:])
+		}
+		if !pass2Hit.Load() {
+			t.Fatal("expected 2-pass OnSizeChange recovery")
+		}
+		var p2Err string
+		h.do(func() {
+			oe := h.w.views[outerHost]
+			r, ok := oe.comps[staticComp]
+			if !ok || !r.committed || r.tracked || h.w.compTx != nil {
+				p2Err = fmt.Sprintf("expected staticComp preserved, committed, tracked reset=false, compTx=nil: ok=%v r=%+v compTx=%+v", ok, r, h.w.compTx)
+				return
+			}
+			if se := h.w.views[subView]; se != nil {
+				if sr := se.comps[subComp]; sr.committed {
+					p2Err = fmt.Sprintf("pass-2 exited subView child must not promote to committed: %+v", sr)
+					return
+				}
+			}
+		})
+		if p2Err != "" {
+			t.Fatal(p2Err)
+		}
+		// Advance one more frame (new generation) so liveness reaps pass-2 exited subView from w.views.
+		h.do(func() { sibTrigger.Set(2) })
+		h.Settle()
+		var subExists bool
+		h.do(func() { _, subExists = h.w.views[subView] })
+		if subExists {
+			t.Fatal("expected pass-2 exited subView to be released after next commit generation")
+		}
+	})
+
+	t.Run("ExitedOverwrittenStaticParentEvictsManagedKeyedStateChildWithoutLeak", func(t *testing.T) {
+		var parentBranch Value[bool]
+		parentBranch.Set(true)
+		var outerTick Value[int]
+		var failNext atomic.Bool
+		var initPtrs []*localF4cKeyBox
+		mChild := &localCallbackComp{buildFn: func(cx *Cx) Element {
+			// Managed only via KeyedState (reads NO Value -> r.build == nil).
+			ks := KeyedState[localF4cKeyBox](cx, "evict-key")
+			if ks.seq == 0 {
+				ks.seq = len(initPtrs) + 1
+				initPtrs = append(initPtrs, ks)
+			}
+			return Text(fmt.Sprintf("m:%d", ks.seq)).ID("m-lbl")
+		}}
+		var staticProp = "s1"
+		pStatic := &localCallbackComp{buildFn: func(*Cx) Element {
+			return Div().ID("p-box").Child(mChild, Text(staticProp).ID("p-txt"))
+		}}
+		outerComp := &localCallbackComp{buildFn: func(cx *Cx) Element {
+			_ = outerTick.Get(cx)
+			if parentBranch.Get(cx) {
+				col := Div().ID("o-wrap").Child(pStatic)
+				if failNext.Load() {
+					col.Child(Div().ID("dup"), Div().ID("dup"))
+				}
+				return col
+			}
+			return Text("branch-off").ID("off")
+		}}
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(outerComp)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 160, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		if len(initPtrs) != 1 {
+			t.Fatalf("expected 1 initial KeyedState init, got %d", len(initPtrs))
+		}
+		ptr0 := initPtrs[0]
+
+		// Overwrite pStatic + fail so pStatic sits in tx.overwritten while still unmanaged (!isManagedComponent).
+		staticProp = "s2"
+		failNext.Store(true)
+		h.do(func() { outerTick.Set(1) })
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("expected overwrite fail, got %v", h.Errors())
+		}
+		h.do(func() {
+			e := h.w.views[root]
+			if h.w.isManagedComponent(e, pStatic) {
+				t.Fatal("pStatic must remain unmanaged static component")
+			}
+			if pr := e.comps[pStatic]; !pr.overwritten || !pr.dirty {
+				t.Fatalf("expected overwritten dirty pStatic before exit, got %+v", pr)
+			}
+			if mr := e.comps[mChild]; mr.build != nil {
+				t.Fatalf("expected Value-less KeyedState mChild to have nil build, got %p", mr.build)
+			}
+		})
+
+		// Switch outerComp branch off pStatic without re-rendering root -> Stage A must evict pStatic & cascade release mChild.
+		failNext.Store(false)
+		h.do(func() { parentBranch.Set(false) })
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("unexpected errors switching branch off pStatic: %v", h.Errors())
+		}
+		wantKey := keyedKey{view: root, id: "root/o-wrap/p-box/evict-key", typ: reflect.TypeFor[localF4cKeyBox]()}
+		h.do(func() {
+			e := h.w.views[root]
+			if _, hasP := e.comps[pStatic]; hasP {
+				t.Fatal("expected exited overwritten static parent pStatic to be evicted")
+			}
+			if _, hasM := e.comps[mChild]; hasM {
+				t.Fatal("expected managed child mChild under evicted pStatic to be released in same commit")
+			}
+			if _, exists := h.w.keyed[wantKey]; exists {
+				t.Fatalf("expected KeyedState %+v deleted from w.keyed", wantKey)
+			}
+			if len(h.w.retiredKeys) != 0 {
+				t.Fatalf("expected w.retiredKeys empty after commit, len=%d", len(h.w.retiredKeys))
+			}
+		})
+
+		// Switch back onto pStatic -> mChild must allocate a brand-new KeyedState instance!
+		h.do(func() { parentBranch.Set(true) })
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("unexpected errors returning to pStatic branch: %v", h.Errors())
+		}
+		if len(initPtrs) != 2 || initPtrs[1] == ptr0 {
+			t.Fatalf("expected fresh KeyedState object on re-entry, got ptrs=%+v", initPtrs)
+		}
+		if n := truthFindNode(h, "root/o-wrap/p-box/m-lbl"); n == nil || n.text != "m:2" {
+			t.Fatalf("re-entered mChild text = %+v, want m:2", n)
+		}
+	})
+
+	t.Run("NonManagedDynamicDialogHideFailRemove", func(t *testing.T) {
+		var openDialog, hideDialog, failFrame Value[bool]
+		var boxW Value[float32]
+		boxW.Set(60)
+		var pass2Hit atomic.Bool
+		dlgText := "dlg-v1"
+		dlgComp := &localCallbackComp{buildFn: func(*Cx) Element {
+			return Text(dlgText).ID("dlg-txt")
+		}}
+		root := newView(func(cx *Cx) Element {
+			col := Div().ID("root").Column().Child(
+				Div().ID("sz").Width(boxW.Get(cx)).Height(20).OnSizeChange(func(_ *Cx, sz Size) {
+					if sz.Width >= 90 && !pass2Hit.Swap(true) {
+						boxW.Set(90)
+					}
+				}),
+				Text("base").ID("base"),
+			)
+			if openDialog.Get(cx) {
+				dlg := Dialog("my-dlg").Title("Confirm").Content(dlgComp)
+				if failFrame.Get(cx) {
+					dlg.Content(Div().Column().Child(dlgComp, Div().ID("dup"), Div().ID("dup")))
+				}
+				if hideDialog.Get(cx) {
+					col.Child(Div().Hidden(true).Child(dlg))
+				} else {
+					col.Child(dlg)
+				}
+			}
+			return col
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 220})
+		defer h.Close()
+		noErrors(t, h)
+
+		// Open hidden dialog in failing frame -> dlgComp goes into dynamicComponents -> newComponents.
+		h.do(func() {
+			openDialog.Set(true)
+			hideDialog.Set(true)
+			failFrame.Set(true)
+		})
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("expected failed dialog frame error, got %v", h.Errors())
+		}
+
+		// Recover in 2-pass reuseWhole while hidden dialog remains open -> dlgComp retained.
+		h.do(func() {
+			failFrame.Set(false)
+			boxW.Set(95)
+		})
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("unexpected error recovering hidden dialog frame: %v", h.Errors())
+		}
+		h.do(func() {
+			if _, hasDlg := h.w.views[root].comps[dlgComp]; !hasDlg {
+				t.Fatal("expected hidden dynamic dialog component retained during 2-pass recovery")
+			}
+		})
+
+		// Remove dialog cleanly on next commit -> dlgComp must not linger in e.comps.
+		h.do(func() {
+			openDialog.Set(false)
+			hideDialog.Set(false)
+		})
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("unexpected error closing dialog: %v", h.Errors())
+		}
+		h.do(func() {
+			if _, hasDlg := h.w.views[root].comps[dlgComp]; hasDlg {
+				t.Fatal("expected removed non-managed dynamic dialog component released on commit")
+			}
+		})
+	})
+
+	t.Run("RepaintVerifyCommittedSnapshotDirectionsAliasesOrphansAndDiagnostics", func(t *testing.T) {
+		var panicMemoSnapshot atomic.Bool
+		var createAliasOnFail atomic.Bool
+		var paintColor Value[Color]
+		paintColor.Set(RGB(0x112233))
+		feM := NewModel(func(s string) string { return s }, "a")
+		aliasComp := &localF4bHostComp{text: new("alias"), readTheme: true}
+		var hostDirBuilds atomic.Int32
+		dirComp := &localCallbackComp{buildFn: func(cx *Cx) Element {
+			hostDirBuilds.Add(1)
+			dir := cx.LayoutDirection()
+			return Text(fmt.Sprint(dir)).ID("dir-lbl")
+		}}
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(*Cx) Element {
+					col := Div().ID("wrap").Column().Child(
+						WithTheme(DarkTheme(), func(*Cx) Element {
+							return Memo(1, func(*Cx) Element {
+								return Text("memo-ok").ID("m-lbl")
+							})
+						}),
+					)
+					if createAliasOnFail.Load() {
+						col.Child(
+							WithTheme(LightTheme(), func(*Cx) Element { return Div().ID("fa1").Child(aliasComp) }),
+							WithTheme(DarkTheme(), func(*Cx) Element { return Div().ID("fa2").Child(aliasComp) }),
+						)
+					}
+					if panicMemoSnapshot.Load() {
+						// Custom skipElement panics in snapshotSkipInput() AFTER validation to verify
+						// no orphan slot is installed in w.skipSlots.
+						col.Child(&panicSnapshotSkipEl{})
+					}
+					col.Child(
+						dirComp,
+						ForEach(feM, func(_ *Cx, s string) Element { return Text(s).ID("fe-lbl") }).ID("fe"),
+					)
+					return col
+				}),
+				Canvas(func(pt *Painter) {
+					pt.FillRect(0, 0, 20, 20, paintColor.Get(pt))
+				}).ID("cv").Size(20),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 220, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		// Verify presented.verifyBuild.views has all direct viewEntry.build & builtComponent.build == nil.
+		var baseViewsSnapshot map[View]*viewEntry
+		var committedPass0 uint64
+		var skipCountBefore int
+		var snapErr string
+		h.do(func() {
+			baseViewsSnapshot = h.w.presented.verifyBuild.views
+			if baseViewsSnapshot == nil {
+				snapErr = "missing verifyBuild.views snapshot on commit"
+				return
+			}
+			for _, ve := range baseViewsSnapshot {
+				if ve.build != nil {
+					snapErr = fmt.Sprintf("verifyBuild.views entry retained non-nil viewEntry.build: %p", ve.build)
+					return
+				}
+				for ck, cr := range ve.comps {
+					if cr.build != nil {
+						snapErr = fmt.Sprintf("verifyBuild.views comp %T retained non-nil builtComponent.build: %p", ck, cr.build)
+						return
+					}
+				}
+			}
+			committedPass0 = h.w.committedPass
+			skipCountBefore = len(h.w.skipSlots)
+		})
+		if snapErr != "" {
+			t.Fatal(snapErr)
+		}
+
+		// Failed rebuild switches App/Window direction LTR->RTL, creates failing alias & panicking Skip snapshot.
+		createAliasOnFail.Store(true)
+		panicMemoSnapshot.Store(true)
+		var orphanSkipCount int
+		h.Run(func(a *App) {
+			a.SetLayoutDirection(LayoutDirectionRightToLeft)
+			h.w.handle.SetLayoutDirection(LayoutDirectionRightToLeft)
+			h.w.dropViewBuild(h.w.views[root])
+			h.w.markDirty()
+		})
+		if len(h.Errors()) == 0 {
+			t.Fatal("expected Skip snapshot panic failure")
+		}
+		h.do(func() { orphanSkipCount = len(h.w.skipSlots) })
+		if orphanSkipCount != skipCountBefore {
+			t.Fatalf("panicking snapshotSkipInput left orphan skip slot: %d -> %d", skipCountBefore, orphanSkipCount)
+		}
+		createAliasOnFail.Store(false)
+		panicMemoSnapshot.Store(false)
+
+		// Consecutive paint-only repaints must freeze presented LTR direction, ignore orphan fail alias, and keep baseViewsSnapshot unchanged.
+		buildsBeforeRepaint := hostDirBuilds.Load()
+		for i, col := range []Color{RGB(0x223344), RGB(0x334455)} {
+			h.do(func() { paintColor.Set(col) })
+			h.Settle()
+			if len(h.Errors()) != 1 {
+				t.Fatalf("consecutive repaint %d produced unexpected error: %v", i, h.Errors())
+			}
+			var repErr string
+			h.do(func() {
+				if !h.w.presented.repainted || h.w.committedPass != committedPass0 {
+					repErr = fmt.Sprintf("repaint %d state mismatch: repainted=%v pass=%d vs %d", i, h.w.presented.repainted, h.w.committedPass, committedPass0)
+					return
+				}
+				if h.w.presented.verifyBuild.views[root] != baseViewsSnapshot[root] {
+					repErr = fmt.Sprintf("repaint %d mutated base.views entry pointer", i)
+				}
+			})
+			if repErr != "" {
+				t.Fatal(repErr)
+			}
+		}
+		if hostDirBuilds.Load() != buildsBeforeRepaint {
+			t.Fatalf("repaint re-ran dirComp Build: %d -> %d", buildsBeforeRepaint, hostDirBuilds.Load())
+		}
+
+		// Restore LTR direction and commit cleanly before independent diagnostic checks.
+		h.Run(func(a *App) {
+			a.SetLayoutDirection(LayoutDirectionLeftToRight)
+			h.w.handle.SetLayoutDirection(LayoutDirectionLeftToRight)
+			h.w.markDirty()
+		})
+		if len(h.Errors()) != 1 {
+			t.Fatalf("unexpected error restoring LTR direction: %v", h.Errors()[1:])
+		}
+
+		// 1. Protected initErr diagnostic when committed skip slot is missing before repaint.
+		var savedSkips map[skipSlotKey]*skipSlot
+		errCur := len(h.Errors())
+		h.do(func() {
+			savedSkips = maps.Clone(h.w.skipSlots)
+			clear(h.w.skipSlots)
+			paintColor.Set(RGB(0x445566))
+		})
+		h.Settle()
+		errsAfterSkipDel := h.Errors()[errCur:]
+		if len(errsAfterSkipDel) == 0 || !strings.Contains(errsAfterSkipDel[0].Error(), "missing committed skip slot") {
+			t.Fatalf("expected protected missing skip slot error from finish, got %v", errsAfterSkipDel)
+		}
+		h.do(func() { h.w.skipSlots = savedSkips })
+
+		// 2. Protected initErr diagnostic when committed ForEach slot is missing before repaint.
+		var savedFEs map[forEachSlotKey]*forEachSlot
+		errCur = len(h.Errors())
+		h.do(func() {
+			savedFEs = maps.Clone(h.w.forEaches)
+			clear(h.w.forEaches)
+			paintColor.Set(RGB(0x556677))
+		})
+		h.Settle()
+		errsAfterFEDel := h.Errors()[errCur:]
+		if len(errsAfterFEDel) == 0 || !strings.Contains(errsAfterFEDel[0].Error(), "missing committed ForEach slot") {
+			t.Fatalf("expected protected missing ForEach slot error from finish, got %v", errsAfterFEDel)
+		}
+		h.do(func() { h.w.forEaches = savedFEs })
+
+		// 3. Real dirty negative check reaches verification.finish independently.
+		errCur = len(h.Errors())
+		h.do(func() {
+			h.w.views[root].dirty = true
+			paintColor.Set(RGB(0x667788))
+		})
+		h.Settle()
+		if errsDirty := h.Errors()[errCur:]; len(errsDirty) == 0 || !strings.Contains(errsDirty[0].Error(), "repaint skipped invalidated view") {
+			t.Fatalf("expected repaint dirty view verifier diagnostic, got %v", errsDirty)
+		}
+	})
+
+	t.Run("SyncCloseCallbacksZeroPostCloseExecutionAndKeyedPanicSafe", func(t *testing.T) {
+		qCalls := 0
+		canvasDraws := 0
+		headerCalls := 0
+		rowCalls := 0
+		var closeAt int
+		const (
+			closeAtChildA = iota + 1
+			closeAtListRow
+			closeAtModelLen
+			closeAtLayerFE
+		)
+
+		makeCloseScenario := func(mode int) {
+			qCalls = 0
+			canvasDraws = 0
+			headerCalls = 0
+			rowCalls = 0
+			closeAt = mode
+			var triggerClose Value[bool]
+			feM := NewModel(func(s string) string { return s }, "x0", "x1")
+			qComp := &localCallbackComp{buildFn: func(cx *Cx) Element {
+				if !cx.w.rechecking {
+					qCalls++
+				}
+				return Text("q").ID("q1")
+			}}
+			customModel := &syncCloseListModel{}
+			var h *Headless
+			customModel.onLen = func() int {
+				if closeAt == closeAtModelLen && triggerClose.value {
+					h.w.handle.Close()
+				}
+				return 0
+			}
+
+			root := newView(func(cx *Cx) Element {
+				doClose := triggerClose.Get(cx)
+				col := Div().ID("root").Column().Child(
+					Canvas(func(*Painter) {
+						canvasDraws++
+					}).ID("cv").Size(20),
+				)
+				switch mode {
+				case closeAtChildA:
+					if doClose {
+						closer := &localCallbackComp{buildFn: func(cx *Cx) Element {
+							cx.Window().Close()
+							return Text("closed").ID("closed")
+						}}
+						col.Child(qComp, closer, &localCallbackComp{buildFn: func(cx *Cx) Element {
+							if !cx.w.rechecking {
+								qCalls++
+							}
+							return Text("q2").ID("q2")
+						}})
+					} else {
+						col.Child(Text("init").ID("init"))
+					}
+				case closeAtListRow:
+					if doClose {
+						col.Child(List("ls", NewModel(func(v int) string { return fmt.Sprintf("r%d", v) }, 1, 2), func(cx *Cx, _ int, i int) Element {
+							if i == 0 {
+								cx.Window().Close()
+							} else {
+								rowCalls++
+							}
+							return Text("row").ID(fmt.Sprintf("row-%d", i))
+						}).SectionHeaders(func(i int) bool {
+							if i > 0 || rowCalls > 0 || h.w.closed {
+								headerCalls++
+							}
+							return false
+						}).RowHeight(24).Width(100).Height(50))
+					} else {
+						col.Child(Text("init").ID("init"))
+					}
+				case closeAtModelLen:
+					if doClose {
+						col.Child(ForEach[int](customModel, func(*Cx, int) Element {
+							rowCalls++
+							return Text("x").ID("x")
+						}).ID("custom-fe"))
+					} else {
+						col.Child(Text("init").ID("init"))
+					}
+				case closeAtLayerFE:
+					if doClose {
+						col.Child(Anchored(Div().Column().Child(ForEach(feM, func(cx *Cx, s string) Element {
+							cx.Window().Close()
+							return Text(s).ID("lf")
+						}).ID("lfe"))).Position(5, 5))
+					} else {
+						col.Child(Text("init").ID("init"))
+					}
+				}
+				return col
+			})
+			h = NewHeadless(root, HeadlessOptions{Width: 240, Height: 160})
+			noErrors(t, h)
+			drawsBefore := canvasDraws
+			qBefore := qCalls
+			rt := h.w
+			h.do(func() { triggerClose.Set(true) })
+			h.Settle()
+			if errs := h.Errors(); len(errs) != 0 {
+				t.Fatalf("mode %d unexpected errors: %v", mode, errs)
+			}
+			if mode == closeAtListRow && (headerCalls != 0 || rowCalls != 0) {
+				t.Fatalf("List Header/row called after Close in row 0: headerCalls=%d rowCalls=%d", headerCalls, rowCalls)
+			}
+			if mode == closeAtChildA && qCalls > qBefore+1 {
+				t.Fatalf("second sibling Q built after A called Close: qCalls=%d -> %d", qBefore, qCalls)
+			}
+			if canvasDraws != drawsBefore {
+				t.Fatalf("mode %d painted Canvas %d -> %d times after Close", mode, drawsBefore, canvasDraws)
+			}
+			if !rt.closed || rt.compTx != nil || len(rt.forEaches) != 0 || len(rt.newComponents) != 0 || len(rt.managedComponents) != 0 {
+				t.Fatalf("mode %d leaked post-close state: closed=%v compTx=%+v fe=%d new=%d managed=%d",
+					mode, rt.closed, rt.compTx, len(rt.forEaches), len(rt.newComponents), len(rt.managedComponents))
+			}
+			h.Close()
+		}
+
+		makeCloseScenario(closeAtChildA)
+		makeCloseScenario(closeAtListRow)
+		makeCloseScenario(closeAtModelLen)
+		makeCloseScenario(closeAtLayerFE)
+
+		// 2. ForEach Item() closes window synchronously before row(cx, item) runs.
+		rowAfterItemCalls := 0
+		itemCloseModel := &itemCloseListModel{
+			onItem: func(i int) int { return i },
+		}
+		var hItem *Headless
+		itemRoot := newView(func(cx *Cx) Element {
+			return Div().ID("root").Child(ForEach[int](itemCloseModel, func(_ *Cx, _ int) Element {
+				rowAfterItemCalls++
+				return Text("row").ID("row")
+			}))
+		})
+		hItem = NewHeadless(itemRoot, HeadlessOptions{Width: 200, Height: 120})
+		noErrors(t, hItem)
+		rtItem := hItem.w
+		rowBefore := rowAfterItemCalls
+		itemCloseModel.onItem = func(i int) int {
+			hItem.w.handle.Close()
+			return i
+		}
+		hItem.do(func() {
+			hItem.w.invalidate(itemRoot)
+		})
+		hItem.Settle()
+		if rowAfterItemCalls != rowBefore {
+			t.Fatalf("ForEach row callback ran %d -> %d times after Item() closed window", rowBefore, rowAfterItemCalls)
+		}
+		if !rtItem.closed || rtItem.compTx != nil || len(rtItem.forEaches) != 0 {
+			t.Fatalf("Item-close left non-empty state: closed=%v compTx=%+v fe=%d", rtItem.closed, rtItem.compTx, len(rtItem.forEaches))
+		}
+		hItem.Close()
+
+		// 3. KeyedState panic recovery with deleted w.keyed[k] leaves no nil panic and restores only existing keys.
+		vPan := newView(func(*Cx) Element { return nil })
+		kKeep := keyedKey{view: vPan, id: "root/keep", typ: reflect.TypeFor[localF4cKeyBox]()}
+		kDrop := keyedKey{view: vPan, id: "root/drop", typ: reflect.TypeFor[localF4cKeyBox]()}
+		wPan := &windowRuntime{
+			app:   &App{},
+			views: map[View]*viewEntry{},
+			keyed: map[keyedKey]*keyedEntry{
+				kKeep: {val: &localF4cKeyBox{seq: 1}, uses: 1},
+				kDrop: {val: &localF4cKeyBox{seq: 2}, uses: 1},
+			},
+		}
+		var compRef *localCallbackComp
+		compRef = &localCallbackComp{buildFn: func(cx *Cx) Element {
+			delete(wPan.keyed, kDrop)
+			panic("boom after keyed delete")
+		}}
+		ePan := &viewEntry{view: vPan, committed: true}
+		wPan.views[vPan] = ePan
+		wPan.keyedUses = map[keyedOwner]map[keyedKey]struct{}{
+			{vPan, compRef}: {kKeep: {}, kDrop: {}},
+		}
+		func() {
+			defer func() { _ = recover() }()
+			bPan := &builder{w: wPan}
+			bPan.componentOutput(compRef, compRef, ePan, "root", LayoutDirectionLeftToRight, true, 1, false)
+		}()
+		restored := wPan.keyedUses[keyedOwner{vPan, compRef}]
+		if len(restored) != 1 || func() bool { _, ok := restored[kKeep]; return !ok }() || wPan.keyed[kKeep].uses != 1 {
+			t.Fatalf("expected only kKeep restored with uses=1, got map=%+v uses=%d", restored, wPan.keyed[kKeep].uses)
+		}
+
+		// 4. Tray panel init failure cleans compTx and lifecycle state cleanly.
+		aTray := &App{plat: &fakeTrayOnlyPlatform{}}
+		wTray := newWindowRuntime(aTray, "tray-test", WindowOptions{Width: 100, Height: 100}, newView(func(*Cx) Element { return Text("t").ID("t") }))
+		wTray.compTx = &compCommitState{cleared: map[componentUse]struct{}{{}: {}}}
+		wTray.closed = true
+		wTray.clearComponentLifecycleOnClose()
+		if wTray.compTx != nil {
+			t.Fatalf("expected clearComponentLifecycleOnClose to reset compTx")
+		}
+	})
+
+	t.Run("CrossFailureListRowOverwriteHostResetPrePanicConsecutiveFailRepaintConverge", func(t *testing.T) {
+		m := NewModel(func(int) string { return "k" }, 10)
+		builds := 0
+		p := &localF4aListComp{model: m, builds: &builds}
+		var paintColor Value[Color]
+		paintColor.Set(RGB(0x112233))
+		var failPreList, triggered atomic.Bool
+		var boxW float32 = 70
+		canvasView := newView(func(*Cx) Element {
+			return Canvas(func(pt *Painter) {
+				pt.FillRect(0, 0, 20, 20, paintColor.Get(pt))
+			}).ID("cv").Size(20)
+		})
+		var listHost View
+		listHost = newView(func(*Cx) Element {
+			col := Div().ID("lh").Column()
+			if failPreList.Load() {
+				col.Child(Observe(func(*Cx) Element {
+					panic("boom pre-list after host reset")
+				}))
+			}
+			return col.Child(
+				List("ls", m, func(_ *Cx, _ int, _ int) Element { return p }).RowHeight(32).Width(200).Height(64),
+			)
+		})
+		root := newView(func(*Cx) Element {
+			return WithTheme(nil, func(*Cx) Element {
+				return Div().ID("root").Column().Child(
+					Div().ID("sz").Width(boxW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+						if sz.Width >= 90 && !triggered.Swap(true) {
+							failPreList.Store(true)
+							cx.w.invalidate(listHost)
+						}
+					}),
+					Embed(listHost),
+					Embed(canvasView),
+				)
+			})
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 160, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+		if n := truthFindNode(h, "root/lh/ls/k/lbl"); n == nil || n.text != "10" {
+			t.Fatalf("initial list label = %+v, want 10", n)
+		}
+
+		// 1. Frame Pass 1 overwrites List row p (10 -> 15); OnSizeChange triggers Pass 2 where
+		// listHost.Render resets comps (recording p into tx.cleared) and Observe panics before List.
+		// replayInterPass then automatically drives a consecutive failed frame (total 2 errors)
+		// without setting repaintBlocked.
+		buildsBefore := builds
+		boxW = 90
+		h.do(func() {
+			m.Set(0, 15)
+			h.w.dropViewBuild(h.w.views[root])
+			h.w.markDirty()
+		})
+		h.Settle()
+		if !triggered.Load() {
+			t.Fatal("expected OnSizeChange to trigger Pass 2")
+		}
+		if builds != buildsBefore+1 {
+			t.Fatalf("expected List row p to rebuild once in Pass 1 before Pass 2 clear: %d -> %d", buildsBefore, builds)
+		}
+		if len(h.Errors()) != 2 {
+			t.Fatalf("expected 2 errors (Pass 2 + automatic replayInterPass retry), got %v", h.Errors())
+		}
+		var s2Err string
+		h.do(func() {
+			e := h.w.views[listHost]
+			_, inComps := e.comps[p]
+			var cleared bool
+			if h.w.compTx != nil {
+				_, cleared = h.w.compTx.cleared[componentUse{e, p}]
+			}
+			if inComps || !cleared || h.w.repaintBlocked {
+				s2Err = fmt.Sprintf("post host-reset pre-panic state: inComps=%v cleared=%v blocked=%v", inComps, cleared, h.w.repaintBlocked)
+			}
+		})
+		if s2Err != "" {
+			t.Fatal(s2Err)
+		}
+
+		// 2. Legal repaint keeps presented "10" and cleared record before final convergence.
+		failPreList.Store(false)
+		h.do(func() { paintColor.Set(RGB(0x334455)) })
+		h.Settle()
+		if len(h.Errors()) != 2 {
+			t.Fatalf("unexpected error on intermediate legal repaint: %v", h.Errors()[2:])
+		}
+		var repOk bool
+		h.do(func() { repOk = h.w.presented.repainted && h.w.compTx != nil })
+		if !repOk {
+			t.Fatal("expected legal repaint keeping cleared compTx record")
+		}
+		if n := truthFindNode(h, "root/lh/ls/k/lbl"); n == nil || n.text != "10" {
+			t.Fatalf("presented text after repaint = %+v, want 10", n)
+		}
+
+		// 3. Final convergence rebuilds List row p with "15" and prunes compTx.
+		h.do(func() { h.w.invalidate(listHost) })
+		h.Settle()
+		if len(h.Errors()) != 2 {
+			t.Fatalf("unexpected errors on final convergence: %v", h.Errors()[2:])
+		}
+		var convErr string
+		h.do(func() {
+			if h.w.compTx != nil || h.w.repaintBlocked {
+				convErr = fmt.Sprintf("expected cleared compTx & unblocked after convergence: blocked=%v compTx=%+v", h.w.repaintBlocked, h.w.compTx)
+			}
+		})
+		if convErr != "" {
+			t.Fatal(convErr)
+		}
+		if n := truthFindNode(h, "root/lh/ls/k/lbl"); n == nil || n.text != "15" {
+			t.Fatalf("converged list label = %+v, want 15", n)
+		}
+	})
+
+	t.Run("ConsecutiveStaticDynamicFailuresZeroAccumulationAndAppShutdownCleanup", func(t *testing.T) {
+		var dynMode atomic.Bool
+		var failBuild atomic.Bool
+		staticText := "st-1"
+		staticComp := &localCallbackComp{buildFn: func(*Cx) Element { return Text(staticText).ID("st-lbl") }}
+		dynComp := &localCallbackComp{buildFn: func(*Cx) Element { return Text("dyn").ID("dyn-lbl") }}
+		feModel := NewModel(func(s string) string { return s }, "r0")
+
+		root := newView(func(*Cx) Element {
+			return WithTheme(nil, func(*Cx) Element {
+				col := Div().ID("root").Column().Child(staticComp)
+				if dynMode.Load() {
+					col.Child(ForEach(feModel, func(*Cx, string) Element { return dynComp }).ID("fe"))
+				}
+				if failBuild.Load() {
+					col.Child(Div().ID("dup"), Div().ID("dup"))
+				}
+				return col
+			})
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 160})
+		defer h.Close()
+		noErrors(t, h)
+
+		// Trigger two consecutive failures combining overwritten static + dynamic newComponents.
+		staticText = "st-2"
+		dynMode.Store(true)
+		failBuild.Store(true)
+		for round := 1; round <= 2; round++ {
+			staticText = fmt.Sprintf("st-fail-%d", round)
+			h.do(func() {
+				h.w.dropViewBuild(h.w.views[root])
+				h.w.markDirty()
+			})
+			h.Settle()
+			if len(h.Errors()) != round {
+				t.Fatalf("round %d expected %d errors, got %v", round, round, h.Errors())
+			}
+			var chkErr string
+			h.do(func() {
+				tx := h.w.compTx
+				if tx == nil {
+					chkErr = "expected active compTx after consecutive failures"
+					return
+				}
+				if len(h.w.newComponents) > 1 {
+					chkErr = fmt.Sprintf("newComponents accumulated duplicates across consecutive failures: len=%d %+v", len(h.w.newComponents), h.w.newComponents)
+					return
+				}
+				seen := make(map[componentUse]bool, len(h.w.newComponents))
+				for _, u := range h.w.newComponents {
+					if seen[u] {
+						chkErr = fmt.Sprintf("duplicate componentUse in newComponents: %+v", u)
+						return
+					}
+					seen[u] = true
+				}
+				if tx.trackedOuter != nil {
+					chkErr = fmt.Sprintf("expected trackedOuter cleared on rollback, got %+v", tx.trackedOuter)
+					return
+				}
+				for use, entry := range tx.pending {
+					if entry.outer != nil {
+						chkErr = fmt.Sprintf("pending entry %+v retained stale outer cache %p", use, entry.outer)
+						return
+					}
+				}
+				for use, entry := range tx.overwritten {
+					if entry.outer != nil {
+						chkErr = fmt.Sprintf("overwritten entry %+v retained stale outer cache %p", use, entry.outer)
+						return
+					}
+				}
+			})
+			if chkErr != "" {
+				t.Fatal(chkErr)
+			}
+		}
+
+		// Verify App.shutdown() leftover window cleanup clears compTx & component tables via closeValues().
+		a := &App{}
+		dummyView := newView(func(*Cx) Element { return Text("s").ID("s") })
+		dummyComp := &localCallbackComp{buildFn: func(*Cx) Element { return Text("dc").ID("dc") }}
+		wLeft := &windowRuntime{
+			app:   a,
+			views: map[View]*viewEntry{dummyView: {view: dummyView}},
+		}
+		eLeft := wLeft.views[dummyView]
+		wLeft.managedComponents = map[*viewEntry]map[Element]bool{eLeft: {dummyComp: true}}
+		wLeft.newComponents = []componentUse{{eLeft, dummyComp}}
+		wLeft.compTx = &compCommitState{
+			pending: map[componentUse]compTxEntry{{eLeft, dummyComp}: {output: 3}},
+		}
+		a.windows = []*windowRuntime{wLeft}
+		a.shutdown()
+		if !wLeft.closed || wLeft.compTx != nil || len(wLeft.newComponents) != 0 || len(wLeft.managedComponents) != 0 {
+			t.Fatalf("App.shutdown leftover window failed to clean component lifecycle state: closed=%v compTx=%+v new=%d managed=%d",
+				wLeft.closed, wLeft.compTx, len(wLeft.newComponents), len(wLeft.managedComponents))
+		}
+		// Calling clearComponentLifecycleOnClose a second time must remain idempotent.
+		wLeft.clearComponentLifecycleOnClose()
+		if wLeft.compTx != nil {
+			t.Fatalf("idempotent clearComponentLifecycleOnClose recreated compTx")
+		}
+	})
+}
+
+type itemCloseListModel struct {
+	onItem func(int) int
+}
+
+func (m *itemCloseListModel) Len() int             { return 1 }
+func (m *itemCloseListModel) Key(i int) string     { return fmt.Sprintf("k%d", i) }
+func (m *itemCloseListModel) Item(i int) int       { return m.onItem(i) }
+func (m *itemCloseListModel) ModelVersion() uint64 { return 0 }

@@ -597,11 +597,7 @@ func (b *builder) runSkipSlot(slot *skipSlot, key skipSlotKey, el Element, plan 
 
 	fresh := false
 	if slot == nil {
-		if w.skipSlots == nil {
-			w.skipSlots = make(map[skipSlotKey]*skipSlot)
-		}
 		slot = &skipSlot{slotKey: key, propPlan: plan, active: el}
-		w.skipSlots[key] = slot
 		fresh = true
 	}
 
@@ -642,6 +638,10 @@ func (b *builder) runSkipSlot(slot *skipSlot, key skipSlotKey, el Element, plan 
 	slot.active = el
 	slot.stagedRebuilt = true
 	if fresh {
+		if w.skipSlots == nil {
+			w.skipSlots = make(map[skipSlotKey]*skipSlot)
+		}
+		w.skipSlots[key] = slot
 		slot.stagedFresh = true
 	}
 	slot.stagedEl = el

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"slices"
 	"sync/atomic"
@@ -149,7 +148,7 @@ type windowRuntime struct {
 	mountedActions                            map[string]windowAction
 	calendar                                  *windowCalendar
 	semRev                                    uint64
-	failedComps                               *failedCompHistory
+	compTx                                    *compCommitState
 	paintIDs                                  map[string]bool
 	paintStyles                               map[string]preparedPaintStyle // callback results retained through a fallback
 	verifyPaintFallback                       map[string][]verifyCall
@@ -1206,9 +1205,6 @@ func (w *windowRuntime) commit(f *frame) {
 		w.discreteInputPending = false
 	}
 	prev := w.presented
-	if !f.repainted {
-		f.committedOutput = w.outputs
-	}
 	w.presented = f
 	if frameMetricsEnabled {
 		w.metricFrameCommit(f)
@@ -1499,7 +1495,10 @@ func (w *windowRuntime) commit(f *frame) {
 		// Until here f and prev each resolve their own parents.
 		w.publishVersions(f)
 		w.repaintBlocked = false
-		w.commitFailedComps(f)
+		w.commitCompTx(f)
+		if t := f.verifyBuild; t != nil {
+			t.views = snapshotVerifyViews(w.views)
+		}
 		w.publishRefIDs(prev, f)
 		deferred := w.commitPhase&phaseDeferredFrame != 0
 		w.commitPhase &^= phasePrePublish | phaseDeferredFrame
@@ -2113,7 +2112,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.skipSlots, w.stagedSkips = nil, nil
 	w.forEaches, w.stagedForEaches = nil, nil
 	w.managedComponents, w.componentChildren, w.retiredChildren, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil
-	w.interPass, w.deferredErrs, w.failedComps = nil, nil, nil
+	w.interPass, w.deferredErrs, w.compTx = nil, nil, nil
 	w.dropRefs()
 	if w.app == nil || w.app.allExecutorsStopped() {
 		if owner, ok := w.plat.(platform.OffThreadSurfaceOwner); ok {
@@ -2403,16 +2402,16 @@ func (w *windowRuntime) replayInterPass(ip *interPassRecord) {
 	}
 }
 
-type verifyViewSnapshot struct {
-	el     Element
+type compTxEntry struct {
+	outer  *viewBuildCache
 	output uint64
-	comps  map[Element]builtComponent
 }
 
-type failedCompHistory struct {
-	cleared     map[componentUse]struct{}
-	uncommitted map[componentUse]uint64
-	verifyViews map[*viewEntry]verifyViewSnapshot
+type compCommitState struct {
+	pending      map[componentUse]compTxEntry
+	overwritten  map[componentUse]compTxEntry
+	trackedOuter map[componentUse]compTxEntry
+	cleared      map[componentUse]struct{}
 }
 
 func isSpecialCompSlot(c Element) bool {
@@ -2424,129 +2423,180 @@ func isSpecialCompSlot(c Element) bool {
 	}
 }
 
-func (w *windowRuntime) ensureFailedComps() *failedCompHistory {
-	if w.failedComps == nil {
-		w.failedComps = &failedCompHistory{}
+func (w *windowRuntime) ensureCompTx() *compCommitState {
+	if w.compTx == nil {
+		w.compTx = &compCommitState{}
 	}
-	return w.failedComps
+	return w.compTx
 }
 
-func (w *windowRuntime) pruneFailedComps() {
-	h := w.failedComps
-	if h != nil && len(h.cleared) == 0 && len(h.uncommitted) == 0 && len(h.verifyViews) == 0 {
-		w.failedComps = nil
-	}
+func (w *windowRuntime) resetCompTx() {
+	w.compTx = nil
 }
 
-func (w *windowRuntime) committedOutputLimit() uint64 {
-	if w.presented == nil {
-		return 0
-	}
-	return w.presented.committedOutput
+func (w *windowRuntime) clearComponentLifecycleOnClose() {
+	w.resetCompTx()
+	w.newComponents = nil
+	w.dynamicComponents = nil
+	w.newDynamicBuilds = nil
+	w.managedComponents = nil
+	w.componentChildren = nil
+	w.retiredChildren = nil
+	w.layerComponents = nil
+	w.componentSites = nil
+	w.forEaches = nil
+	w.stagedForEaches = nil
 }
 
-func (w *windowRuntime) isUncommittedComp(e *viewEntry, c Element, output uint64) bool {
-	h := w.failedComps
-	if h == nil || len(h.uncommitted) == 0 {
+func (w *windowRuntime) isCompCleared(e *viewEntry, c Element) bool {
+	tx := w.compTx
+	if tx == nil || len(tx.cleared) == 0 {
 		return false
 	}
-	saved, ok := h.uncommitted[componentUse{e, c}]
-	return ok && saved == output
-}
-
-func (w *windowRuntime) isClearedComp(e *viewEntry, c Element) bool {
-	h := w.failedComps
-	if h == nil || len(h.cleared) == 0 {
-		return false
-	}
-	_, ok := h.cleared[componentUse{e, c}]
+	_, ok := tx.cleared[componentUse{e, c}]
 	return ok
 }
 
-func (w *windowRuntime) isHistoricalComp(e *viewEntry, c Element, r builtComponent) bool {
-	if r.output == 0 {
+func (w *windowRuntime) recordCompCleared(e *viewEntry, c Element) {
+	tx := w.ensureCompTx()
+	if tx.cleared == nil {
+		tx.cleared = make(map[componentUse]struct{})
+	}
+	tx.cleared[componentUse{e, c}] = struct{}{}
+}
+
+func (w *windowRuntime) recordCompPending(e *viewEntry, c Element, entry compTxEntry) {
+	tx := w.ensureCompTx()
+	use := componentUse{e, c}
+	if tx.pending == nil {
+		tx.pending = make(map[componentUse]compTxEntry)
+	}
+	tx.pending[use] = entry
+	delete(tx.overwritten, use)
+	delete(tx.trackedOuter, use)
+}
+
+func (w *windowRuntime) recordCompOverwritten(e *viewEntry, c Element, entry compTxEntry) {
+	tx := w.ensureCompTx()
+	use := componentUse{e, c}
+	if tx.overwritten == nil {
+		tx.overwritten = make(map[componentUse]compTxEntry)
+	}
+	tx.overwritten[use] = entry
+	delete(tx.pending, use)
+	delete(tx.trackedOuter, use)
+}
+
+func (w *windowRuntime) recordCompTrackedOuter(e *viewEntry, c Element, entry compTxEntry) {
+	tx := w.ensureCompTx()
+	if tx.trackedOuter == nil {
+		tx.trackedOuter = make(map[componentUse]compTxEntry)
+	}
+	tx.trackedOuter[componentUse{e, c}] = entry
+}
+
+func (w *windowRuntime) compTxKeptInFinalPass(use componentUse, output uint64) bool {
+	tx := w.compTx
+	if tx == nil {
 		return false
 	}
-	if r.overwritten {
-		return true
+	for _, m := range [...]map[componentUse]compTxEntry{tx.pending, tx.overwritten, tx.trackedOuter} {
+		if entry, ok := m[use]; ok && entry.output == output && entry.outer != nil && entry.outer.used == w.passSeq {
+			return true
+		}
 	}
-	return r.output <= w.committedOutputLimit() && !w.isUncommittedComp(e, c, r.output)
+	return false
 }
 
-func (w *windowRuntime) recordClearedComp(e *viewEntry, c Element) {
-	h := w.ensureFailedComps()
-	if h.cleared == nil {
-		h.cleared = make(map[componentUse]struct{})
-	}
-	h.cleared[componentUse{e, c}] = struct{}{}
+func (w *windowRuntime) compTxReachedFinal(r builtComponent, entry compTxEntry, pass uint64) bool {
+	return r.seenPass == pass || (entry.outer != nil && entry.outer.used == pass)
 }
 
-func (w *windowRuntime) saveVerifyViewSnapshot(e *viewEntry) {
-	h := w.ensureFailedComps()
-	if h.verifyViews == nil {
-		h.verifyViews = make(map[*viewEntry]verifyViewSnapshot)
-	}
-	if _, exists := h.verifyViews[e]; exists {
-		return
-	}
-	h.verifyViews[e] = verifyViewSnapshot{
-		el:     e.el,
-		output: e.output,
-		comps:  maps.Clone(e.comps),
-	}
-}
-
-func (w *windowRuntime) commitFailedComps(f *frame) {
-	h := w.failedComps
-	if h == nil {
-		return
-	}
-	if len(h.cleared) > 0 {
-		clear(h.cleared)
-		h.cleared = nil
-	}
-	if len(h.verifyViews) > 0 {
-		clear(h.verifyViews)
-		h.verifyViews = nil
-	}
-	for use, savedOut := range h.uncommitted {
-		if use.owner == nil || w.views[use.owner.view] != use.owner {
-			delete(h.uncommitted, use)
+func (w *windowRuntime) settleCompTx(entries map[componentUse]compTxEntry, pass uint64) {
+	for use, entry := range entries {
+		e := use.owner
+		if e == nil || !e.committed || w.views[e.view] != e {
 			continue
 		}
-		r, ok := use.owner.comps[use.component]
-		if !ok || r.seen == w.gen || r.output != savedOut {
-			delete(h.uncommitted, use)
+		r, ok := e.comps[use.component]
+		if !ok || r.output != entry.output {
+			continue
+		}
+		if w.compTxReachedFinal(r, entry, pass) {
+			r.committed = true
+			r.overwritten = false
+		} else {
+			r.committed = false
+			r.overwritten = false
+		}
+		e.comps[use.component] = r
+	}
+}
+
+func (w *windowRuntime) commitCompTx(f *frame) {
+	tx := w.compTx
+	if tx == nil || f == nil {
+		return
+	}
+	pass := f.pass
+	w.settleCompTx(tx.pending, pass)
+	w.settleCompTx(tx.overwritten, pass)
+
+	var activeDyn map[componentUse]struct{}
+	if len(w.dynamicComponents) != 0 && (len(tx.trackedOuter) != 0 || len(tx.pending) != 0 || len(tx.overwritten) != 0) {
+		activeDyn = make(map[componentUse]struct{})
+		for outer, group := range w.dynamicComponents {
+			if outer == nil || !outer.current(w) {
+				continue
+			}
+			for use := range group {
+				activeDyn[use] = struct{}{}
+			}
 		}
 	}
-	if len(h.uncommitted) == 0 {
-		h.uncommitted = nil
+	resetTracked := func(entries map[componentUse]compTxEntry) {
+		for use, entry := range entries {
+			e := use.owner
+			if e == nil || !e.committed || w.views[e.view] != e {
+				continue
+			}
+			r, ok := e.comps[use.component]
+			if !ok || !r.tracked || r.output != entry.output {
+				continue
+			}
+			if w.isManagedComponent(e, use.component) {
+				continue
+			}
+			if _, ok := activeDyn[use]; ok {
+				continue
+			}
+			r.tracked = false
+			e.comps[use.component] = r
+		}
 	}
-	w.pruneFailedComps()
+	resetTracked(tx.trackedOuter)
+	resetTracked(tx.pending)
+	resetTracked(tx.overwritten)
+	w.resetCompTx()
 }
 
 func (w *windowRuntime) dirtyOverwrittenComponents() {
-	committedOut := w.committedOutputLimit()
-	for _, e := range w.views {
-		if e == nil || !e.committed {
+	tx := w.compTx
+	if tx == nil || len(tx.overwritten) == 0 {
+		return
+	}
+	for use, entry := range tx.overwritten {
+		e, c := use.owner, use.component
+		if e == nil || !e.committed || w.views[e.view] != e {
 			continue
 		}
-		for c, r := range e.comps {
-			if r.output <= committedOut || isSpecialCompSlot(c) {
-				continue
-			}
-			if r.overwritten {
-				if !r.dirty {
-					r.dirty = true
-					e.comps[c] = r
-				}
-			} else {
-				h := w.ensureFailedComps()
-				if h.uncommitted == nil {
-					h.uncommitted = make(map[componentUse]uint64)
-				}
-				h.uncommitted[componentUse{e, c}] = r.output
-			}
+		r, ok := e.comps[c]
+		if !ok || r.output != entry.output {
+			continue
+		}
+		if !r.dirty {
+			r.dirty = true
+			e.comps[c] = r
 		}
 	}
 }
@@ -2562,17 +2612,60 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 	w.resetLayoutTrees()
 	w.nextGen()
 	w.resetBuildCaches()
+	if w.closed {
+		w.clearComponentLifecycleOnClose()
+		if discardErrs {
+			w.takeDeferredErrs()
+		}
+		return
+	}
+	if len(w.newComponents) != 0 {
+		seen := make(map[componentUse]struct{}, len(w.newComponents))
+		dst := w.newComponents[:0]
+		for _, use := range w.newComponents {
+			if use.owner == nil || w.views[use.owner.view] != use.owner {
+				continue
+			}
+			if _, ok := use.owner.comps[use.component]; !ok {
+				continue
+			}
+			if _, dup := seen[use]; dup {
+				continue
+			}
+			seen[use] = struct{}{}
+			dst = append(dst, use)
+		}
+		clear(w.newComponents[len(dst):])
+		w.newComponents = dst
+	}
+	if tx := w.compTx; tx != nil {
+		tx.trackedOuter = nil
+		for use, entry := range tx.pending {
+			if use.owner == nil || w.views[use.owner.view] != use.owner {
+				delete(tx.pending, use)
+				continue
+			}
+			if r, ok := use.owner.comps[use.component]; !ok || r.output != entry.output {
+				delete(tx.pending, use)
+				continue
+			}
+			entry.outer = nil
+			tx.pending[use] = entry
+		}
+		for use, entry := range tx.overwritten {
+			entry.outer = nil
+			tx.overwritten[use] = entry
+		}
+	}
 	if discardErrs {
 		w.takeDeferredErrs()
 		return
 	}
-	if !w.closed && w.presented != nil {
+	if w.presented != nil {
 		w.dirtyOverwrittenComponents()
 		w.repaintBlocked = w.repaintBlocked || w.hasBlockingDirty()
 	}
-	if !w.closed {
-		w.replayInterPass(ip)
-	}
+	w.replayInterPass(ip)
 }
 
 func (w *windowRuntime) finishSuccessInterPass(ip *interPassRecord) {

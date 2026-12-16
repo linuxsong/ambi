@@ -1,6 +1,10 @@
 package ui
 
-import "time"
+import (
+	"time"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
 
 // Drag and drop between elements: Draggable sources, OnDrop targets.
 
@@ -264,7 +268,7 @@ func (w *windowRuntime) dragRelease(p Point) bool {
 	// Hit-test again even if the pointer did not move: auto-scroll may
 	// have moved another target under it.
 	w.dragMove(p)
-	if w.interact.dnd != d || w.inputRevoked() {
+	if w.interact.dnd != d || w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) {
 		if w.interact.dnd == d {
 			w.cancelDrag()
 		}
@@ -275,7 +279,7 @@ func (w *windowRuntime) dragRelease(p Point) bool {
 		target = w.presented.byID.get(d.over)
 	}
 	w.cancelDrag()
-	if w.inputRevoked() || w.presented == nil || target == nil || target.onDrop == nil ||
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) || w.presented == nil || target == nil || target.onDrop == nil ||
 		target.isHidden() || target.disabled || target.isBusy() || w.presented.blocked(target) {
 		return true
 	}

@@ -732,7 +732,8 @@ func (w *windowRuntime) drainPendingTrayCloses() {
 }
 
 func (w *windowRuntime) runInputSafeExit() {
-	if w == nil || w.inputExitPhase != inputExitIdle || !w.hasPendingSafeExitWork() {
+	if w == nil || w.producingFrame || w.building || w.commitPhase != phaseIdle ||
+		w.inputExitPhase != inputExitIdle || !w.hasPendingSafeExitWork() {
 		return
 	}
 	w.inputExitPhase = inputExitSafeExit
@@ -898,9 +899,6 @@ func (w *windowRuntime) abortProduceFrame() {
 
 func (w *windowRuntime) finishProduceFrame() {
 	w.producingFrame = false
-	if !w.inInputDispatch() {
-		w.drainPendingTrayCloses()
-	}
 	if w.reentrantFrameAsked {
 		w.reentrantFrameAsked = false
 		if !w.inInputDispatch() && len(w.pendingInputs) == 0 && !w.hasPrioritySafeExitInterrupt() {

@@ -544,7 +544,8 @@ func canContinueSplitAdjustment(cx *Cx, tok gestureToken, initHideGen uint64) bo
 	if tok != 0 {
 		return w.canContinueGesture(tok)
 	}
-	return !w.isClosingOrClosed() && !w.frozenTrayPanel() && !w.isModalBlocked() && w.hideGeneration == initHideGen
+	return !w.isClosingOrClosed() && !w.frozenTrayPanel() && !w.isModalBlocked() &&
+		w.hideGeneration == initHideGen && (!w.inInputDispatch() || !w.activeDispatchAborted)
 }
 
 func (h *splitHandle) setCollapse(cx *Cx, tok gestureToken, initHideGen uint64, closed bool) bool {

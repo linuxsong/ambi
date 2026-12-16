@@ -220,13 +220,13 @@ func (w *windowRuntime) replaceText(start, end int, s string) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	editScope := w.enterNativeEdit()
-	defer w.abortNativeEdit(editScope)
 	scope := w.enterInputDispatch(false)
 	defer w.abortInputDispatch(scope)
+	editScope := w.enterNativeEdit()
+	defer w.abortNativeEdit(editScope)
 	w.replaceTextBody(start, end, s)
-	w.finishInputDispatch(scope)
 	w.finishNativeEdit(editScope)
+	w.finishInputDispatch(scope)
 }
 
 func (w *windowRuntime) replaceTextBody(start, end int, s string) {
@@ -262,13 +262,13 @@ func (w *windowRuntime) selectText(start, end int) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	editScope := w.enterNativeEdit()
-	defer w.abortNativeEdit(editScope)
 	scope := w.enterInputDispatch(false)
 	defer w.abortInputDispatch(scope)
+	editScope := w.enterNativeEdit()
+	defer w.abortNativeEdit(editScope)
 	w.selectTextBody(start, end)
-	w.finishInputDispatch(scope)
 	w.finishNativeEdit(editScope)
+	w.finishInputDispatch(scope)
 }
 
 func (w *windowRuntime) selectTextBody(start, end int) {

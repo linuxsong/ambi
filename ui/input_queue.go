@@ -316,6 +316,7 @@ func (w *windowRuntime) abortActiveInputForOverflow() {
 	w.clearTitleBarGesture()
 	w.interact.clearAllHostSessions()
 	w.interact.middlePress = ""
+	w.interact.normalUp = normalUpState{}
 	w.interact.scroll = scrollbarDragState{}
 	w.retireDragInternal(false, false)
 	var plan teardownPlan

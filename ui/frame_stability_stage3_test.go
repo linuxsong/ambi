@@ -493,8 +493,8 @@ func TestStage3TrayHidePanelPureRetireAndFrozenPayload(t *testing.T) {
 						t.Fatalf("consumed tray close leaked payload: %+v", tr.panel.pendingClose)
 					}
 				case "reopen_cancels_payload":
-					if !tr.PanelOpen() || len(gotSliderEnds) != 0 || leaveCalls != 0 {
-						t.Fatalf("reopen did not cancel tray close payload: open=%v slEnds=%v leaves=%d",
+					if !tr.PanelOpen() || !slices.Equal(gotSliderEnds, []float32{70}) || leaveCalls != 1 {
+						t.Fatalf("reopen did not preserve open or deliver retired close payload: open=%v slEnds=%v leaves=%d",
 							tr.PanelOpen(), gotSliderEnds, leaveCalls)
 					}
 					if tr.panel.pendingClose != nil {

@@ -498,6 +498,49 @@ func TestStage4SliderAndRangeSliderThreeTerminalStates(t *testing.T) {
 		if st := rt.state("root/rs"); st.comp != nil || st.thumb != rangeThumbNone {
 			t.Fatalf("RangeSlider DragStart Hide left dirty state: comp=%T thumb=%d", st.comp, st.thumb)
 		}
+
+		// 3. Bound-token DragStart local path: setFocus inside DragStart triggers blur Hide
+		// after token binding and slider drag state creation; deleting the guard leaks onChange.
+		win.Activate()
+		loV, hiV = 20, 80
+		rt.invalidate(v)
+		rt.produceFrame(true)
+		rt.setFocus("root/other", false)
+		blurDone = false
+		var blurSawDragToken bool
+		var expectedTok gestureToken
+		rt.presentedNode("root/other").tf.onBlur = func(*Cx) bool {
+			if hideOnBlur {
+				hideOnBlur = false
+				blurDone = true
+				blurSawDragToken = expectedTok != 0 &&
+					rt.captureID() == "root/rs" &&
+					rt.interact.activeTokenFor("root/rs") == expectedTok &&
+					rt.state("root/rs").comp != nil
+				win.Hide()
+			}
+			return false
+		}
+		log, ends = nil, nil
+		hideOnBlur = true
+		rsNode = rt.presentedNode("root/rs")
+		b = rsNode.bounds
+		trackX := b.X + sliderKnob/2 + 2*30
+		rt.interact.primary.gesture.dragStart = Point{X: trackX, Y: y}
+		expectedTok = rt.capturePress(rsNode)
+		rt.drag(rsNode, DragStart, Point{X: trackX, Y: y})
+		rt.drag(rsNode, DragMove, Point{X: b.X + sliderKnob/2 + 2*35, Y: y})
+		rt.drag(rsNode, DragEnd, Point{X: b.X + sliderKnob/2 + 2*40, Y: y})
+		if !blurDone || !blurSawDragToken || !rt.hidden {
+			t.Fatalf("bound DragStart blur guard check failed: blur=%v sawTok=%v hidden=%v",
+				blurDone, blurSawDragToken, rt.hidden)
+		}
+		if len(log) != 0 || len(ends) != 0 {
+			t.Fatalf("RangeSlider leaked change/end after bound DragStart blur Hide: log=%v ends=%v", log, ends)
+		}
+		if st := rt.state("root/rs"); st.comp != nil || st.thumb != rangeThumbNone {
+			t.Fatalf("RangeSlider bound DragStart Hide left dirty state: comp=%T thumb=%d", st.comp, st.thumb)
+		}
 	})
 }
 

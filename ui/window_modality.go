@@ -542,24 +542,29 @@ func (w *windowRuntime) interruptForModalBlock() {
 	if w.closed {
 		return
 	}
-	for range 8 {
-		if !w.dismissAllLayers() {
-			break
-		}
-		if w.closed {
-			return
-		}
-		if w.presented != nil {
-			if !w.canProduceSyncFrame() {
-				if !w.frozenTrayPanel() {
-					w.pendingModalDismiss = true
-				}
-				w.deferInputOrFrame()
+	if !(w.frozenTrayPanel() && w.trayPanel != nil && w.trayPanel.pendingClose != nil) {
+		for range 8 {
+			if !w.isModalBlocked() || w.frozenTrayPanel() {
 				break
 			}
-			w.produceFrame(true)
+			if !w.dismissAllLayers() {
+				break
+			}
 			if w.closed {
 				return
+			}
+			if w.presented != nil {
+				if !w.canProduceSyncFrame() {
+					if !w.frozenTrayPanel() {
+						w.pendingModalDismiss = true
+					}
+					w.deferInputOrFrame()
+					break
+				}
+				w.produceFrame(true)
+				if w.closed {
+					return
+				}
 			}
 		}
 	}

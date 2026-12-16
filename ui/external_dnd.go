@@ -256,17 +256,21 @@ func (w *windowRuntime) externalDragDrop(p Point, formats DataFormat, allowed Dr
 }
 
 func (w *windowRuntime) externalDragDropBody(p Point, formats DataFormat, allowed DropOperation, pkg DataPackage) DropOperation {
+	closePkg := true
+	defer func() {
+		if closePkg {
+			_ = pkg.Close()
+		}
+	}()
 	marks, ok := w.prepareDiscreteInput()
 	w.lockInputAfterFlush()
 	if !ok {
 		w.externalDragLeaveBody()
-		_ = pkg.Close()
 		return DropNone
 	}
 	defer w.markDiscreteInput(marks)
 	if w.externalDragBlocked() {
 		w.externalDragLeaveBody()
-		_ = pkg.Close()
 		return DropNone
 	}
 	actualFormats := pkg.Formats()
@@ -276,7 +280,6 @@ func (w *windowRuntime) externalDragDropBody(p Point, formats DataFormat, allowe
 	op := w.externalDragMoveBody(p, actualFormats, allowed)
 	if w.externalDragBlocked() {
 		w.externalDragLeaveBody()
-		_ = pkg.Close()
 		return DropNone
 	}
 	extDnd := w.interact.dnd
@@ -286,7 +289,6 @@ func (w *windowRuntime) externalDragDropBody(p Point, formats DataFormat, allowe
 	}
 	if op == DropNone || target == nil || target.extDnd == nil || target.extDnd.onDrop == nil {
 		w.externalDragLeaveBody()
-		_ = pkg.Close()
 		return DropNone
 	}
 	filtered := pkg.only(target.extDnd.accept)
@@ -295,17 +297,17 @@ func (w *windowRuntime) externalDragDropBody(p Point, formats DataFormat, allowe
 	}
 	if err := validateReadableDataPackage(filtered); err != nil || filtered.IsEmpty() || (len(filtered.Files) > 0 && op != DropCopy) {
 		w.externalDragLeaveBody()
-		_ = pkg.Close()
 		return DropNone
 	}
 	if len(pkg.Files) > 0 && target.extDnd.accept&DataFormatFiles == 0 {
+		closePkg = false
 		_ = pkg.Close()
 	}
 	w.externalDragLeaveBody()
 	if w.externalDragBlocked() || target.isHidden() || target.disabled || target.isBusy() || w.presented.blocked(target) {
-		_ = filtered.Close()
 		return DropNone
 	}
+	closePkg = false
 	accepted := target.extDnd.onDrop(w.nodeContext(target), w.presented.externalDropEvent(target, p, actualFormats, filtered, allowed, op, false))
 	w.afterHandler(target.owner, causeEvent, target.id)
 	if !accepted {

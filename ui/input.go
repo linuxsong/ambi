@@ -111,6 +111,9 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	if w.presented == nil || w.isClosingOrClosed() {
 		return
 	}
+	if e.Kind == platform.PointerDown {
+		w.imeCommitPending = false
+	}
 	w.interact.recordPointerEdge(e)
 	prevCtx := w.interact.pushDiscreteInputCtx(e)
 	defer w.interact.popDiscreteInputCtx(prevCtx)
@@ -289,18 +292,12 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 				return
 			}
 			if fwd := w.compositedHostForwarder(hit); fwd != nil {
+				origSt := w.hosts[hit.id]
 				if hit.focusable && hit.id != "" {
 					w.leavePreedit(hit.id)
 					w.setFocus(hit.id, false)
 				}
-				st := w.hosts[hit.id]
-				w.interact.setHostHover(hit.id, st)
-				if st == nil || w.canAcquireHostCapture(hit.id, st) {
-					w.interact.setHostCapture(hit.id, st, e.Button)
-					local := e
-					local.X, local.Y = hostLocalPoint(hit, p)
-					fwd.HostPointer(hit.id, local)
-				}
+				w.forwardHostPointerDown(f, hit, e, p, origSt, true)
 				return
 			}
 			if region == windowDrag {
@@ -322,16 +319,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 				return
 			}
 			if !w.interact.primary.gesture.suppressPress {
-				if fwd := w.compositedHostForwarder(hit); fwd != nil {
-					st := w.hosts[hit.id]
-					w.interact.setHostHover(hit.id, st)
-					if st == nil || w.canAcquireHostCapture(hit.id, st) {
-						w.interact.setHostCapture(hit.id, st, e.Button)
-						local := e
-						local.X, local.Y = hostLocalPoint(hit, p)
-						fwd.HostPointer(hit.id, local)
-					}
-				}
+				w.forwardHostPointerDown(f, hit, e, p, nil, false)
 			}
 			return
 		}
@@ -414,16 +402,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 		}
 		if t == nil {
 			if !w.interact.primary.gesture.suppressPress {
-				if fwd := w.compositedHostForwarder(hit); fwd != nil {
-					st := w.hosts[hit.id]
-					w.interact.setHostHover(hit.id, st)
-					if st == nil || w.canAcquireHostCapture(hit.id, st) {
-						w.interact.setHostCapture(hit.id, st, e.Button)
-						local := e
-						local.X, local.Y = hostLocalPoint(hit, p)
-						fwd.HostPointer(hit.id, local)
-					}
-				}
+				w.forwardHostPointerDown(f, hit, e, p, nil, false)
 			}
 			return
 		}
@@ -1950,17 +1929,39 @@ func (w *windowRuntime) textInputBody(s string) {
 // preeditInput shows the input method's composition in the focused
 // self-drawn field; while it is not empty, focus cannot be moved
 // programmatically. The bound value only changes when text is committed.
+func (w *windowRuntime) forwardHostPointerDown(f *frame, hit *node, e platform.PointerEvent, p Point, origSt *hostState, matchOrig bool) {
+	if hit == nil || hit.id == "" || w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+		return
+	}
+	fwd := w.compositedHostForwarder(hit)
+	if fwd == nil {
+		return
+	}
+	st := w.hosts[hit.id]
+	if st == nil || (matchOrig && st != origSt) {
+		return
+	}
+	if !w.canAcquireHostCapture(hit.id, st) {
+		return
+	}
+	w.interact.setHostHover(hit.id, st)
+	w.interact.setHostCapture(hit.id, st, e.Button)
+	local := e
+	local.X, local.Y = hostLocalPoint(hit, p)
+	fwd.HostPointer(hit.id, local)
+}
+
 func (w *windowRuntime) preeditInput(s string, caret int) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	editScope := w.enterNativeEdit()
-	defer w.abortNativeEdit(editScope)
 	scope := w.enterInputDispatch(false)
 	defer w.abortInputDispatch(scope)
+	editScope := w.enterNativeEdit()
+	defer w.abortNativeEdit(editScope)
 	w.preeditInputBody(s, caret)
-	w.finishInputDispatch(scope)
 	w.finishNativeEdit(editScope)
+	w.finishInputDispatch(scope)
 }
 
 func (w *windowRuntime) preeditInputBody(s string, caret int) {

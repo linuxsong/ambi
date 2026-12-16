@@ -336,7 +336,7 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		modalFilePanels: w.modalFilePanels,
 		modalBlocked:    w.modalBlocked,
 		// Input dispatch ownership, pendingInputs FIFO, safe-exit state,
-		// pendingTrayClosePayload, and lifecycle generations are intentionally
+		// pending close settlements, and lifecycle generations are intentionally
 		// omitted so verification clones start isolated with zero queued input
 		// or platform frame authority.
 		hosts:       make(map[string]*hostState, len(w.hosts)),

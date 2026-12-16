@@ -180,9 +180,9 @@ func TestInputQueueCausalityAndPreHitOrder(t *testing.T) {
 		if !slices.Equal(trace, want) {
 			t.Fatalf("replay order mismatch:\ngot:  %v\nwant: %v", trace, want)
 		}
-		if len(winRT.pendingInputs) != 0 || winRT.drainingPendingInputs || winRT.inInputDispatch() {
-			t.Fatalf("queue/dispatch state leaked: pending=%d draining=%v depth=%d",
-				len(winRT.pendingInputs), winRT.drainingPendingInputs, winRT.inputDispatchDepth)
+		if len(winRT.pendingInputs) != 0 || winRT.inputExitPhase != inputExitIdle || winRT.inInputDispatch() {
+			t.Fatalf("queue/dispatch state leaked: pending=%d exitPhase=%d depth=%d",
+				len(winRT.pendingInputs), winRT.inputExitPhase, winRT.inputDispatchDepth)
 		}
 	})
 
@@ -1003,20 +1003,64 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		app := stage1NewApp(t, p)
 
 		bClicks := 0
-		trayCallbacks := 0
-		var winRT *windowRuntime
-		var aPt, bPt Point
+		cClicks := 0
+		dragEnds := 0
+		var rt *windowRuntime
+		var aPt, bPt, cPt Point
+		var tray *Tray
+		doPanicOuter := false
+		doPanicReplay := false
 
 		tray, err := app.NewTray(TrayOptions{
 			Icon: trayIcon(),
 			Panel: &TrayPanelOptions{
-				OnOpenChange: func(open bool) {
-					if !open {
-						trayCallbacks++
-					}
-				},
+				Width:  300,
+				Height: 220,
 				Root: newView(func(*Cx) Element {
-					return Div().ID("p").Width(120).Height(60)
+					return Div().ID("root").Width(300).Height(220).Column().Child(
+						Div().ID("a").Width(100).Height(40).OnClick(func(*Cx) {
+							ph := (*platformHandler)(rt)
+							ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+							ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+							ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: cPt.X, Y: cPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+							ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: cPt.X, Y: cPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+							if doPanicOuter {
+								// Arm active drag inside the same tray panel runtime before ClosePanel() so
+								// pendingClose holds a real frozen DragEnd callback that panic must abort.
+								slNode := rt.presentedNode("root/sl")
+								drag := &sliderDragState{
+									token:       rt.capturePress(slNode),
+									values:      [2]float32{40, 0},
+									onEndSingle: func(*Cx, float32) { dragEnds++ },
+								}
+								rt.state("root/sl").comp = drag
+								rt.interact.primary.gesture.dragStarted = true
+								rt.interact.bindSliderUnlock(drag.token, drag, false)
+								tray.ClosePanel()
+								panic("outer boom")
+							}
+						}),
+						Div().ID("b").Width(100).Height(40).OnClick(func(*Cx) {
+							if doPanicReplay {
+								slNode := rt.presentedNode("root/sl")
+								drag := &sliderDragState{
+									token:       rt.capturePress(slNode),
+									values:      [2]float32{40, 0},
+									onEndSingle: func(*Cx, float32) { dragEnds++ },
+								}
+								rt.state("root/sl").comp = drag
+								rt.interact.primary.gesture.dragStarted = true
+								rt.interact.bindSliderUnlock(drag.token, drag, false)
+								tray.ClosePanel()
+								panic("replay boom")
+							}
+							bClicks++
+						}),
+						Div().ID("c").Width(100).Height(40).OnClick(func(*Cx) {
+							cClicks++
+						}),
+						Slider("sl", 40, 0, 100).Width(200),
+					)
 				}),
 			},
 		})
@@ -1025,40 +1069,15 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		}
 		defer tray.Close()
 		tray.OpenPanel()
-		trayCallbacks = 0
+		rt = tray.panel.rt
+		rt.produceFrame(true)
 
-		doPanicOuter := false
-		doPanicReplay := false
+		aPt = stage1ElementCenter(t, rt, "root/a")
+		bPt = stage1ElementCenter(t, rt, "root/b")
+		cPt = stage1ElementCenter(t, rt, "root/c")
+		ph := (*platformHandler)(rt)
 
-		win := app.OpenWindow(WindowOptions{Title: "Panic", Width: 300, Height: 200}, newView(func(*Cx) Element {
-			return Div().ID("root").Width(300).Height(200).Column().Child(
-				Div().ID("a").Width(100).Height(40).OnClick(func(*Cx) {
-					ph := (*platformHandler)(winRT)
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-					tray.ClosePanel()
-					if doPanicOuter {
-						panic("outer boom")
-					}
-				}),
-				Div().ID("b").Width(100).Height(40).OnClick(func(*Cx) {
-					if doPanicReplay {
-						panic("replay boom")
-					}
-					bClicks++
-				}),
-			)
-		}))
-		defer win.Close()
-		winRT = win.rt
-		winRT.produceFrame(true)
-
-		aPt = stage1ElementCenter(t, winRT, "root/a")
-		bPt = stage1ElementCenter(t, winRT, "root/b")
-		// Wait: on tray.OpenPanel(), tray has its own runtime pendingTrayClose on tray.panel.rt; also test window panic!
-		ph := (*platformHandler)(winRT)
-
-		// 1. Panic in outer dispatch must NOT drain queued B or run pendingTrayClose user callback.
+		// 1. Panic in outer dispatch on tray runtime must NOT drain queued B/C or run pendingClose frozen callbacks.
 		doPanicOuter = true
 		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
 		var recoveredOuter any
@@ -1067,17 +1086,19 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
 		}()
 		doPanicOuter = false
-		if recoveredOuter != "outer boom" || bClicks != 0 ||
-			len(winRT.pendingInputs) != 0 || winRT.inputDispatchDepth != 0 ||
-			winRT.runningInputSafeExit || winRT.drainingPendingInputs {
-			t.Fatalf("outer panic leaked drain/state: r=%v bClicks=%d pending=%d depth=%d safe=%v drain=%v",
-				recoveredOuter, bClicks, len(winRT.pendingInputs), winRT.inputDispatchDepth,
-				winRT.runningInputSafeExit, winRT.drainingPendingInputs)
+		if recoveredOuter != "outer boom" || bClicks != 0 || cClicks != 0 || dragEnds != 0 ||
+			len(rt.pendingInputs) != 0 || rt.inputDispatchDepth != 0 ||
+			rt.inputExitPhase != inputExitIdle || tray.panel.pendingClose != nil {
+			t.Fatalf("outer panic leaked drain/state: r=%v b=%d c=%d ends=%d pending=%d depth=%d exit=%d close=%+v",
+				recoveredOuter, bClicks, cClicks, dragEnds, len(rt.pendingInputs), rt.inputDispatchDepth,
+				rt.inputExitPhase, tray.panel.pendingClose)
 		}
 
-		// 2. Panic while replaying queued item must NOT drain trailing items or execute callbacks.
+		// 2. Reopen same tray panel, queue B (panics during replay after closing panel) and trailing C;
+		// panic unwind must NOT drain C or execute frozen close DragEnd callbacks.
+		tray.OpenPanel()
+		rt.produceFrame(true)
 		doPanicReplay = true
-		// Also queue a third click behind B.
 		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
 		var recoveredReplay any
 		func() {
@@ -1085,12 +1106,12 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
 		}()
 		doPanicReplay = false
-		if recoveredReplay != "replay boom" || bClicks != 0 ||
-			len(winRT.pendingInputs) != 0 || winRT.inputDispatchDepth != 0 ||
-			winRT.runningInputSafeExit || winRT.drainingPendingInputs {
-			t.Fatalf("replay panic leaked drain/state: r=%v bClicks=%d pending=%d depth=%d safe=%v drain=%v tray=%d",
-				recoveredReplay, bClicks, len(winRT.pendingInputs), winRT.inputDispatchDepth,
-				winRT.runningInputSafeExit, winRT.drainingPendingInputs, trayCallbacks)
+		if recoveredReplay != "replay boom" || bClicks != 0 || cClicks != 0 || dragEnds != 0 ||
+			len(rt.pendingInputs) != 0 || rt.inputDispatchDepth != 0 ||
+			rt.inputExitPhase != inputExitIdle || tray.panel.pendingClose != nil {
+			t.Fatalf("replay panic leaked drain/state: r=%v b=%d c=%d ends=%d pending=%d depth=%d exit=%d close=%+v",
+				recoveredReplay, bClicks, cClicks, dragEnds, len(rt.pendingInputs), rt.inputDispatchDepth,
+				rt.inputExitPhase, tray.panel.pendingClose)
 		}
 	})
 
@@ -1099,26 +1120,42 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		app := stage1NewApp(t, p)
 
 		var winRT *windowRuntime
-		var clickPt Point
-		var seen []int
+		var b0Pt, b1Pt, tailPt Point
+		var seen []string
 		armed := false
 		// 35 clicks = 70 pointer events (> maxPendingInputsPerTurn = 64).
 		const queuedClicks = 35
-		win := app.OpenWindow(WindowOptions{Title: "Budget", Width: 300, Height: 200}, newView(func(*Cx) Element {
-			return Div().ID("root").Width(300).Height(200).Column().Child(
+		expectedID := func(i int) string {
+			if i%3 == 0 {
+				return "b0"
+			}
+			return "b1"
+		}
+		win := app.OpenWindow(WindowOptions{Title: "Budget", Width: 300, Height: 240}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(300).Height(240).Column().Child(
 				Div().ID("start").Width(100).Height(40).OnClick(func(*Cx) {
 					if !armed {
 						return
 					}
 					armed = false
 					ph := (*platformHandler)(winRT)
-					for range queuedClicks {
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: clickPt.X, Y: clickPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: clickPt.X, Y: clickPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+					for i := range queuedClicks {
+						pt := b1Pt
+						if i%3 == 0 {
+							pt = b0Pt
+						}
+						ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Button: platform.ButtonLeft, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Button: platform.ButtonLeft, Clicks: 1})
 					}
 				}),
-				Div().ID("btn").Width(100).Height(40).OnClick(func(*Cx) {
-					seen = append(seen, len(seen))
+				Div().ID("b0").Width(100).Height(40).OnClick(func(*Cx) {
+					seen = append(seen, "b0")
+				}),
+				Div().ID("b1").Width(100).Height(40).OnClick(func(*Cx) {
+					seen = append(seen, "b1")
+				}),
+				Div().ID("tail").Width(100).Height(40).OnClick(func(*Cx) {
+					seen = append(seen, "tail")
 				}),
 			)
 		}))
@@ -1127,7 +1164,9 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		winRT.produceFrame(true)
 
 		startPt := stage1ElementCenter(t, winRT, "root/start")
-		clickPt = stage1ElementCenter(t, winRT, "root/btn")
+		b0Pt = stage1ElementCenter(t, winRT, "root/b0")
+		b1Pt = stage1ElementCenter(t, winRT, "root/b1")
+		tailPt = stage1ElementCenter(t, winRT, "root/tail")
 
 		ph := (*platformHandler)(winRT)
 		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: startPt.X, Y: startPt.Y, Button: platform.ButtonLeft, Clicks: 1})
@@ -1140,9 +1179,9 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 				len(seen), winRT.pendingInputContinueQueued, len(winRT.pendingInputs), len(p.posted))
 		}
 
-		// A fresh input arriving while continuation is armed MUST queue behind existing tail.
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: clickPt.X, Y: clickPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: clickPt.X, Y: clickPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		// A fresh distinct input arriving while continuation is armed MUST queue behind existing tail.
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: tailPt.X, Y: tailPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: tailPt.X, Y: tailPt.Y, Button: platform.ButtonLeft, Clicks: 1})
 		if len(seen) != 32 || len(winRT.pendingInputs) != 8 {
 			t.Fatalf("new input jumped ahead of pending continuation queue: seen=%d remaining=%d",
 				len(seen), len(winRT.pendingInputs))
@@ -1157,10 +1196,13 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 			t.Fatalf("continuation pump did not converge cleanly: seen=%d want=%d pending=%d continue=%v",
 				len(seen), queuedClicks+1, len(winRT.pendingInputs), winRT.pendingInputContinueQueued)
 		}
-		for i, v := range seen {
-			if v != i {
-				t.Fatalf("sequence mismatch at index %d: got %d", i, v)
+		for i := range queuedClicks {
+			if seen[i] != expectedID(i) {
+				t.Fatalf("FIFO sequence mismatch at index %d: got %q, want %q", i, seen[i], expectedID(i))
 			}
+		}
+		if seen[queuedClicks] != "tail" {
+			t.Fatalf("trailing click jumped queue: last=%q, want tail", seen[queuedClicks])
 		}
 	})
 
@@ -1244,9 +1286,9 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		rt.inputDispatchDepth = 0
 		rt.dropPendingInputs()
 		rt.trayPanel = &trayPanel{
-			opts:         TrayPanelOptions{FitContent: true},
-			open:         true,
-			pendingRefit: true,
+			opts:      TrayPanelOptions{FitContent: true},
+			open:      true,
+			showPhase: trayShowPendingRefit,
 		}
 		if rt.stable() {
 			t.Fatal("stable() must be false while FitHeight refit is pending")
@@ -1302,10 +1344,10 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 
 		clone := rt.verificationClone()
 		if len(clone.pendingInputs) != 0 || clone.inInputDispatch() || clone.deferredInputFrame ||
-			clone.runningInputSafeExit || clone.drainingPendingInputs {
-			t.Fatalf("verificationClone inherited input queue or ownership: pending=%d depth=%d def=%v safe=%v drain=%v",
+			clone.inputExitPhase != inputExitIdle {
+			t.Fatalf("verificationClone inherited input queue or ownership: pending=%d depth=%d def=%v exit=%d",
 				len(clone.pendingInputs), clone.inputDispatchDepth, clone.deferredInputFrame,
-				clone.runningInputSafeExit, clone.drainingPendingInputs)
+				clone.inputExitPhase)
 		}
 		clone.pendingInputs = append(clone.pendingInputs, pendingInput{kind: pendingInputText, text: "clone"})
 		if len(rt.pendingInputs) != 1 || rt.pendingInputs[0].kind != pendingInputPointer {

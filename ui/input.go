@@ -2048,7 +2048,9 @@ func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 			ev = platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: pre}
 		}
 		if hostIMEs != nil {
-			*hostIMEs = append(*hostIMEs, pendingHostIME{id: fn.id, ev: ev})
+			if st := w.hosts[fn.id]; st != nil {
+				*hostIMEs = append(*hostIMEs, pendingHostIME{id: fn.id, st: st, ev: ev})
+			}
 		} else {
 			fwd.HostIME(fn.id, ev)
 		}

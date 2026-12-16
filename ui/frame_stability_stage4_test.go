@@ -484,14 +484,13 @@ func TestStage4SliderAndRangeSliderThreeTerminalStates(t *testing.T) {
 		hideOnBlur = true
 		rsNode := rt.presentedNode("root/rs")
 		b = rsNode.bounds
-		tok := rt.interact.armCapture("root/rs", platform.ButtonLeft, true, Point{X: b.X + sliderKnob/2 + 2*20, Y: y}, true)
-		rsNode.onDrag(rt.nodeContext(rsNode), DragEvent{
-			Phase: DragStart, X: b.X + sliderKnob/2 + 2*20, Y: y,
-			LocalX: sliderKnob/2 + 2*20, LocalY: b.Height / 2, Width: b.Width, Height: b.Height,
-		})
-		_ = tok
-		if !blurDone {
-			t.Fatal("expected blur inside DragStart setFocus")
+		startX := b.X + sliderKnob/2 + 2*20
+		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: startX, Y: y})
+		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: startX, Y: y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: b.X + sliderKnob/2 + 2*35, Y: y, Button: platform.ButtonLeft})
+		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: b.X + sliderKnob/2 + 2*40, Y: y, Clicks: 1})
+		if !blurDone || !rt.hidden {
+			t.Fatalf("expected blur inside DragStart setFocus to hide window: blur=%v hidden=%v", blurDone, rt.hidden)
 		}
 		if len(log) != 0 || len(ends) != 0 {
 			t.Fatalf("RangeSlider leaked change/end after DragStart blur Hide: log=%v ends=%v", log, ends)

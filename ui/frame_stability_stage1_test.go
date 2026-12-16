@@ -278,9 +278,9 @@ func TestFrameStabilityNoUnboundRequestFrameAndPointerZeroAllocs(t *testing.T) {
 		if spy.frameRequests != 0 {
 			t.Fatalf("panic path ran safe-exit RequestFrame: count=%d", spy.frameRequests)
 		}
-		if winRT.inInputDispatch() || winRT.isInputFrameLocked() || winRT.deferredInputFrame || winRT.pendingModalDismiss || winRT.runningInputSafeExit {
-			t.Fatalf("panic left dirty dispatch flags: depth=%d hitLock=%v defer=%v modal=%v safeExit=%v",
-				winRT.inputDispatchDepth, winRT.inputHitLocked, winRT.deferredInputFrame, winRT.pendingModalDismiss, winRT.runningInputSafeExit)
+		if winRT.inInputDispatch() || winRT.isInputFrameLocked() || winRT.deferredInputFrame || winRT.pendingModalDismiss || winRT.inputExitPhase != inputExitIdle {
+			t.Fatalf("panic left dirty dispatch flags: depth=%d hitLock=%v defer=%v modal=%v exitPhase=%d",
+				winRT.inputDispatchDepth, winRT.inputHitLocked, winRT.deferredInputFrame, winRT.pendingModalDismiss, winRT.inputExitPhase)
 		}
 
 		// Subsequent normal click still works cleanly.
@@ -529,7 +529,7 @@ func TestFrameStabilityTrayPendingOpenCancelAndBusyClose(t *testing.T) {
 			dirty.Set(4)
 			tr.ClosePanel()
 			needsFrameInsideClick = rt.needsFrame
-			pendingCloseInsideClick = rt.pendingTrayClose
+			pendingCloseInsideClick = tr.panel.pendingClose != nil && tr.panel.pendingClose.closeGen == tr.panel.closeGen
 			dismissesInsideClick = *curDismisses
 		})
 		rt := tr.panel.rt
@@ -545,9 +545,9 @@ func TestFrameStabilityTrayPendingOpenCancelAndBusyClose(t *testing.T) {
 		if len(fp.shows) != 1 || *dismisses != 1 {
 			t.Fatalf("safe exit close settle unexpected: shows=%d dismisses=%d", len(fp.shows), *dismisses)
 		}
-		if !rt.frozenTrayPanel() || rt.needsFrame || rt.pendingTrayClose {
-			t.Fatalf("close not settled at safe exit: frozen=%v needsFrame=%v pendingClose=%v",
-				rt.frozenTrayPanel(), rt.needsFrame, rt.pendingTrayClose)
+		if !rt.frozenTrayPanel() || rt.needsFrame || tr.panel.pendingClose != nil {
+			t.Fatalf("close not settled at safe exit: frozen=%v needsFrame=%v pendingClose=%+v",
+				rt.frozenTrayPanel(), rt.needsFrame, tr.panel.pendingClose)
 		}
 	})
 }
@@ -557,29 +557,34 @@ func TestFrameStabilityModalConvergenceInsideInputCallback(t *testing.T) {
 	app := stage1NewApp(t, p)
 
 	pop1Open := true
-	pop2Open := true
+	pop2Open := false
 	var pop1Dismissed, pop2Dismissed bool
-	var blockedInsideClick, frameStableInsideClick bool
+	var blockedInsideClick, frameStableInsideClick, pendingModalMidClick bool
 	var requestsInsideClick int
 	var modalWin *Window
 	var parentWin *Window
 	var parentRT *windowRuntime
 
 	parentWin = app.OpenWindow(WindowOptions{Title: "Parent", Width: 400, Height: 300}, newView(func(cx *Cx) Element {
-		col := Div().ID("root").Width(400).Height(300).Child(
-			Button("open-modal", "Open Modal").Width(140).Height(40).OnClick(func(cx *Cx) {
-				beforeFrame := parentRT.presented
-				beforeGen := parentRT.gen
-				modalWin = app.OpenWindow(WindowOptions{Title: "Modal", Width: 240, Height: 160, Kind: WindowKindDialog, Modal: WindowModalityWindow, Parent: parentWin}, emptyView())
-				blockedInsideClick = parentRT.isModalBlocked()
-				frameStableInsideClick = parentRT.presented == beforeFrame && parentRT.gen == beforeGen
-				requestsInsideClick = p.spyWins[0].frameRequests
-			}),
-		)
+		col := Div().ID("root").Width(400).Height(300)
 		if pop1Open {
-			col.Child(Popover("pop1").AnchorRect(Rect{X: 10, Y: 180, Width: 100, Height: 30}).
-				OnDismiss(func(*Cx) { pop1Open = false; pop1Dismissed = true }).
-				Content(Text("Pop1")))
+			col.Child(Popover("pop1").AnchorRect(Rect{X: 10, Y: 40, Width: 200, Height: 120}).
+				OnDismiss(func(*Cx) {
+					pop1Open = false
+					pop1Dismissed = true
+					pop2Open = true
+				}).
+				Content(
+					Button("open-modal", "Open Modal").Width(140).Height(40).OnClick(func(cx *Cx) {
+						beforeFrame := parentRT.presented
+						beforeGen := parentRT.gen
+						modalWin = app.OpenWindow(WindowOptions{Title: "Modal", Width: 240, Height: 160, Kind: WindowKindDialog, Modal: WindowModalityWindow, Parent: parentWin}, emptyView())
+						blockedInsideClick = parentRT.isModalBlocked()
+						pendingModalMidClick = parentRT.pendingModalDismiss
+						frameStableInsideClick = parentRT.presented == beforeFrame && parentRT.gen == beforeGen
+						requestsInsideClick = p.spyWins[0].frameRequests
+					}),
+				))
 		}
 		if pop2Open {
 			col.Child(Popover("pop2").AnchorRect(Rect{X: 130, Y: 180, Width: 100, Height: 30}).
@@ -595,15 +600,19 @@ func TestFrameStabilityModalConvergenceInsideInputCallback(t *testing.T) {
 	spy := p.spyWins[0]
 	parentRT.produceFrame(true)
 
-	pt := stage1ElementCenter(t, parentRT, "root/open-modal")
+	pt := stage1ElementCenter(t, parentRT, "open-modal")
 	h := (*platformHandler)(parentRT)
 	h.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
 	h.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Clicks: 1})
+	if pop1Dismissed || pop2Dismissed {
+		t.Fatalf("PointerDown inside Popover closed layers prematurely: pop1=%v pop2=%v", pop1Dismissed, pop2Dismissed)
+	}
 	spy.frameRequests = 0
 	h.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Clicks: 1})
 
-	if modalWin == nil || !blockedInsideClick {
-		t.Fatalf("modal block not active synchronously inside callback: modal=%v blocked=%v", modalWin != nil, blockedInsideClick)
+	if modalWin == nil || !blockedInsideClick || !pendingModalMidClick {
+		t.Fatalf("modal block/pending dismissal not active mid-callback: modal=%v blocked=%v pendingMid=%v",
+			modalWin != nil, blockedInsideClick, pendingModalMidClick)
 	}
 	if !frameStableInsideClick || requestsInsideClick != 0 {
 		t.Fatalf("modal interrupt mutated hit frame or issued RequestFrame mid-callback: stable=%v req=%d",

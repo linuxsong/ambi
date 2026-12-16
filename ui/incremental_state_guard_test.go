@@ -268,7 +268,7 @@ var incrementalPressedReads = map[string]accessAuditEntry{
 var incrementalHoverChainAccesses = map[string]accessAuditEntry{
 	"pointer.go:pointerMoved:hoverOwnership.chain":                   {1, "Dispatches OnPointerMove along active hover chain."},
 	"incremental_verify.go:cloneVerifyInteract:hoverOwnership.chain": {1, "Clones hover chain onto verification shadow runtime."},
-	"runtime.go:isHovered:hoverOwnership.chain":                      {1, "SSOT lookup for live hover truth (D3569)."},
+	"runtime.go:isHovered:hoverOwnership.chain":                      {1, "Single source of truth lookup for live hover chain."},
 	"input.go:setHoverChain:hoverOwnership.chain":                    {3, "Updates hover chain and diffs entered/exited nodes."},
 	"interaction.go:retireHoverInternal:hoverOwnership.chain":        {2, "Stage 1 clears hover chain and captures exited IDs."},
 }

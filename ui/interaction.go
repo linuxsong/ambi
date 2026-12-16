@@ -86,17 +86,6 @@ func sliderDragKind(n *node) controlDragKind {
 	return controlDragNone
 }
 
-type gestureRole uint8
-
-const (
-	gestureNone gestureRole = iota
-	gestureUIControl
-	gestureSplit
-	gestureTable
-	gestureSlider
-	gestureRangeSlider
-)
-
 type gestureUnlockKind uint8
 
 const (
@@ -118,7 +107,6 @@ type gestureUnlock struct {
 }
 
 type gestureState struct {
-	role          gestureRole
 	token         gestureToken
 	id            string
 	initiatingBtn platform.MouseButton
@@ -134,7 +122,6 @@ type gestureState struct {
 type pointerSlot struct {
 	active      bool
 	id          pointerID
-	sessionGen  uint64
 	kind        pointerDeviceKind
 	downButtons buttonMask
 	gesture     gestureState
@@ -277,10 +264,6 @@ type teardownPlan struct {
 	frozenHoverLeaves []frozenPointerLeave
 }
 
-type trayClosePayload struct {
-	plan teardownPlan
-}
-
 type retireReason uint8
 
 const (
@@ -299,7 +282,6 @@ const (
 // text-click, scroll-drag, hover, and composited host session state.
 type interactionLedger struct {
 	nextToken     gestureToken
-	nextSession   uint64
 	primary       pointerSlot
 	normalUp      normalUpState
 	pointerPos    Point
@@ -321,10 +303,8 @@ type interactionLedger struct {
 
 func (l *interactionLedger) ensurePrimarySlot() *pointerSlot {
 	if !l.primary.active {
-		l.nextSession++
 		l.primary.active = true
 		l.primary.id = primaryPointerID
-		l.primary.sessionGen = l.nextSession
 		l.primary.kind = pointerDeviceMouse
 	}
 	return &l.primary
@@ -462,7 +442,6 @@ func (l *interactionLedger) armCapture(id string, btn platform.MouseButton, hasB
 	suppress := slot.gesture.suppressPress
 	linkID, linkAt := slot.gesture.linkPressID, slot.gesture.linkPressAt
 	slot.gesture = gestureState{
-		role:          gestureUIControl,
 		token:         tok,
 		id:            id,
 		initiatingBtn: btn,
@@ -480,7 +459,6 @@ func (l *interactionLedger) bindSplitUnlock(tok gestureToken, st *splitState) {
 	if tok == 0 || l.primary.gesture.token != tok {
 		return
 	}
-	l.primary.gesture.role = gestureSplit
 	l.primary.gesture.unlock = gestureUnlock{
 		kind:  unlockSplit,
 		split: st,
@@ -491,7 +469,6 @@ func (l *interactionLedger) bindTableUnlock(tok gestureToken, st *tableState) {
 	if tok == 0 || l.primary.gesture.token != tok {
 		return
 	}
-	l.primary.gesture.role = gestureTable
 	l.primary.gesture.unlock = gestureUnlock{
 		kind:  unlockTable,
 		table: st,
@@ -503,11 +480,9 @@ func (l *interactionLedger) bindSliderUnlock(tok gestureToken, drag *sliderDragS
 		return
 	}
 	if isRange {
-		l.primary.gesture.role = gestureRangeSlider
 		l.primary.gesture.unlock = gestureUnlock{kind: unlockRangeSlider, slider: drag}
 		return
 	}
-	l.primary.gesture.role = gestureSlider
 	l.primary.gesture.unlock = gestureUnlock{kind: unlockSlider, slider: drag}
 }
 
@@ -1090,9 +1065,13 @@ func (l *interactionLedger) finishNormalUp(tok gestureToken) {
 func (w *windowRuntime) retireCompositionInternal(plan *teardownPlan) {
 	if w.composing {
 		fn := w.focusedNode()
-		if fn != nil && !w.closedHosts[fn.id] && w.compositedHostForwarder(fn) != nil {
+		var hostSt *hostState
+		if fn != nil && fn.kind == kindWebView && !w.closedHosts[fn.id] {
+			hostSt = w.hosts[fn.id]
+		}
+		if hostSt != nil {
 			plan.hostCompositionID = fn.id
-			plan.hostCompositionSt = w.hosts[fn.id]
+			plan.hostCompositionSt = hostSt
 		} else {
 			plan.needDirty = true
 		}
@@ -1113,7 +1092,7 @@ func (w *windowRuntime) retireHostHoverInternal(plan *teardownPlan) {
 	if st == nil {
 		st = w.hosts[id]
 	}
-	if st != nil && w.hosts[id] == st && !w.closedHosts[id] && w.hostIsComposited(platform.HostWebView) {
+	if st != nil && w.hosts[id] == st && !w.closedHosts[id] {
 		plan.hostLeaveID = id
 		plan.hostLeaveSt = st
 	}
@@ -1277,7 +1256,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 			if st == nil {
 				st = w.hosts[id]
 			}
-			if st != nil && w.hosts[id] == st && !w.closedHosts[id] && w.hostIsComposited(platform.HostWebView) {
+			if st != nil && w.hosts[id] == st && !w.closedHosts[id] {
 				var x, y float32
 				if w.presented != nil {
 					if n := w.presented.byID.get(id); n != nil && n.wv != nil {

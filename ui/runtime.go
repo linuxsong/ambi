@@ -308,29 +308,25 @@ type windowRuntime struct {
 	awaitingRecoveryPresent    bool
 	lastSurfaceErr             *GPUError
 	syncResizePending          bool
-	producingFrame             bool             // true while produceFrame is executing on the UI thread
-	reentrantFrameAsked        bool             // platform Frame arrived while produceFrame was running
-	pendingTrayClose           bool             // trayPanel.close() ran during produceFrame or input dispatch; finish reset on exit
-	pendingTrayCloseGen        uint64           // closeGen captured when pendingTrayClose was armed
-	pendingTrayClosePayload    trayClosePayload // Stage-1 retired interaction payload frozen for closeGen
-	inputDispatchDepth         int              // nesting depth of synchronous raw input execution on this window
-	inputHitLocked             bool             // true after pre-hit discrete flush until outermost input completes
-	deferredInputFrame         bool             // platform RequestFrame or Frame arrived during input dispatch; flush at safe exit
-	pendingModalDismiss        bool             // modal block multi-layer dismiss deferred until safe exit / next frame
-	runningInputSafeExit       bool             // guards safe-exit convergence against re-entrancy
-	hideGeneration             uint64           // increments whenever Hide or trayPanel.close commits hidden = true
-	pendingInputs              []pendingInput   // cold FIFO of re-entrant raw inputs deferred while busy
-	drainingPendingInputs      bool             // true while draining pendingInputs at safe exit
-	pendingInputContinueQueued bool             // App.post continuation already armed for remaining FIFO items
-	committingCompositionDepth int              // nesting depth of Hide/IME synchronous CommitComposition
-	nativeEditDepth            int              // nesting depth of Preedit/ReplaceText/SelectText native edit batches
-	imeCommitPending           bool             // true between composition-clearing Preedit("", 0) and synchronous commit
-	activeCancelMask           uint8            // bitmask of pointer buttons synchronously canceled mid-dispatch
-	activeDispatchAborted      bool             // true when Hide or modal block invalidated active input dispatch
-	retryPending               bool             // legacy retry for platforms without Occlusion
-	ownFrameAsked              bool             // a visual check is coalesced into the next Frame
-	discreteInputPending       bool             // discrete input completed without a commit yet (ADR-092)
-	fullDirtySeq               uint64           // monotonic count of non-paintOnly/non-animOnly dirty requests (ADR-092)
+	producingFrame             bool           // true while produceFrame is executing on the UI thread
+	reentrantFrameAsked        bool           // platform Frame arrived while produceFrame was running
+	inputDispatchDepth         int            // nesting depth of synchronous raw input execution on this window
+	inputHitLocked             bool           // true after pre-hit discrete flush until outermost input completes
+	deferredInputFrame         bool           // platform RequestFrame or Frame arrived during input dispatch; flush at safe exit
+	pendingModalDismiss        bool           // modal block multi-layer dismiss deferred until safe exit / next frame
+	inputExitPhase             inputExitPhase // safe-exit convergence and FIFO replay state
+	hideGeneration             uint64         // increments whenever Hide or trayPanel.close commits hidden = true
+	pendingInputs              []pendingInput // cold FIFO of re-entrant raw inputs deferred while busy
+	pendingInputContinueQueued bool           // App.post continuation already armed for remaining FIFO items
+	committingCompositionDepth int            // nesting depth of Hide/IME synchronous CommitComposition
+	nativeEditDepth            int            // nesting depth of Preedit/ReplaceText/SelectText native edit batches
+	imeCommitPending           bool           // true between composition-clearing Preedit("", 0) and synchronous commit
+	activeCancelMask           uint8          // bitmask of pointer buttons synchronously canceled mid-dispatch
+	activeDispatchAborted      bool           // true when Hide or modal block invalidated active input dispatch
+	retryPending               bool           // legacy retry for platforms without Occlusion
+	ownFrameAsked              bool           // a visual check is coalesced into the next Frame
+	discreteInputPending       bool           // discrete input completed without a commit yet
+	fullDirtySeq               uint64         // monotonic count of non-paintOnly/non-animOnly dirty requests
 	cancelOcclusionRetry       func()
 
 	// hidden is Window.Hide (or WindowOptions.Hidden) until Activate;
@@ -590,7 +586,7 @@ func (w *windowRuntime) canProduceSyncFrame() bool {
 
 func (w *windowRuntime) isBusyForAgent() bool {
 	return w != nil && (w.producingFrame || w.building || w.commitPhase != phaseIdle ||
-		w.inInputDispatch() || w.runningInputSafeExit || w.drainingPendingInputs ||
+		w.inInputDispatch() || w.inputExitPhase != inputExitIdle ||
 		len(w.pendingInputs) > 0 || w.hasPrioritySafeExitInterrupt())
 }
 
@@ -660,7 +656,7 @@ func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
 		w.activeDispatchAborted = false
 		w.activeCancelMask = 0
 		w.runInputSafeExit()
-		if !w.runningInputSafeExit && !w.closed && len(w.waiters) > 0 {
+		if w.inputExitPhase == inputExitIdle && !w.closed && len(w.waiters) > 0 {
 			w.resolveWaiters()
 		}
 	} else if w.producingFrame {
@@ -671,31 +667,27 @@ func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
 func (w *windowRuntime) clearDeferredSafeExitState() {
 	w.deferredInputFrame = false
 	w.pendingModalDismiss = false
-	w.pendingTrayClose = false
-	w.pendingTrayCloseGen = 0
-	w.pendingTrayClosePayload = trayClosePayload{}
 	w.pendingInputContinueQueued = false
 	w.activeDispatchAborted = false
 	w.activeCancelMask = 0
 	w.imeCommitPending = false
 	w.dropPendingInputs()
 	if p := w.trayPanel; p != nil {
-		p.pendingOpen = false
-		p.pendingRefit = false
-		p.needsCloseReset = false
+		p.showPhase = trayShowIdle
+		p.pendingClose = nil
 	}
 }
 
 func (w *windowRuntime) abortInputSafeExit() {
-	if w == nil || !w.runningInputSafeExit {
+	if w == nil || w.inputExitPhase == inputExitIdle {
 		return
 	}
-	w.runningInputSafeExit = false
+	w.inputExitPhase = inputExitIdle
 	w.clearDeferredSafeExitState()
 }
 
 func (w *windowRuntime) finishInputSafeExit() {
-	w.runningInputSafeExit = false
+	w.inputExitPhase = inputExitIdle
 	if !w.closed && len(w.waiters) > 0 {
 		w.resolveWaiters()
 	}
@@ -717,41 +709,33 @@ func (w *windowRuntime) hasPendingSafeExitWork() bool {
 }
 
 func (w *windowRuntime) drainPendingTrayCloses() {
+	if w == nil || w.trayPanel == nil {
+		return
+	}
 	for range 8 {
-		if !w.pendingTrayClose {
+		p := w.trayPanel
+		if p == nil || p.pendingClose == nil {
 			break
 		}
-		if p := w.trayPanel; p != nil && p.pendingOpen {
-			w.pendingTrayClose = false
-			w.pendingTrayCloseGen = 0
-			w.pendingTrayClosePayload = trayClosePayload{}
-			break
-		}
-		gen := w.pendingTrayCloseGen
-		payload := w.pendingTrayClosePayload
-		w.pendingTrayClose = false
-		w.pendingTrayCloseGen = 0
-		w.pendingTrayClosePayload = trayClosePayload{}
-		if !w.closed && w.trayPanelClosingGen(gen) {
-			if p := w.trayPanel; p != nil {
-				p.needsCloseReset = false
-			}
-			w.resetForTrayPanelCloseWith(gen, payload)
-			if w.trayPanelClosingGen(gen) && !w.pendingTrayClose {
+		settlement := p.pendingClose
+		p.pendingClose = nil
+		if !w.closed && w.trayPanelClosingGen(settlement.closeGen) {
+			w.resetForTrayPanelCloseWith(settlement.closeGen, settlement.plan)
+			if p.pendingClose == nil && p.showPhase != trayShowPendingOpen && w.trayPanelClosingGen(settlement.closeGen) {
 				w.freezeTrayPanelScheduling()
 			}
 		}
 	}
-	w.pendingTrayClose = false
-	w.pendingTrayCloseGen = 0
-	w.pendingTrayClosePayload = trayClosePayload{}
+	if p := w.trayPanel; p != nil && p.pendingClose != nil && (w.closed || !w.trayPanelClosingGen(p.pendingClose.closeGen)) {
+		p.pendingClose = nil
+	}
 }
 
 func (w *windowRuntime) runInputSafeExit() {
-	if w == nil || w.runningInputSafeExit || !w.hasPendingSafeExitWork() {
+	if w == nil || w.inputExitPhase != inputExitIdle || !w.hasPendingSafeExitWork() {
 		return
 	}
-	w.runningInputSafeExit = true
+	w.inputExitPhase = inputExitSafeExit
 	defer w.abortInputSafeExit()
 	w.runInputSafeExitBody()
 	w.finishInputSafeExit()
@@ -760,7 +744,7 @@ func (w *windowRuntime) runInputSafeExit() {
 func (w *windowRuntime) runInputSafeExitBody() {
 	w.drainPrioritySafeExitInterrupts()
 	w.drainPendingInputsAtSafeExit()
-	if !w.pendingInputContinueQueued && !w.drainingPendingInputs {
+	if !w.pendingInputContinueQueued && w.inputExitPhase != inputExitReplaying {
 		w.drainPrioritySafeExitInterrupts()
 	}
 	w.activeDispatchAborted = false
@@ -907,10 +891,8 @@ func (w *windowRuntime) abortProduceFrame() {
 	w.reentrantFrameAsked = false
 	if !w.inInputDispatch() {
 		w.clearDeferredSafeExitState()
-	} else {
-		w.pendingTrayClose = false
-		w.pendingTrayCloseGen = 0
-		w.pendingTrayClosePayload = trayClosePayload{}
+	} else if p := w.trayPanel; p != nil {
+		p.pendingClose = nil
 	}
 }
 
@@ -2228,9 +2210,10 @@ func (w *windowRuntime) closeRuntime() {
 	w.imeCommitPending = false
 	w.activeCancelMask = 0
 	w.activeDispatchAborted = false
-	w.pendingTrayClose = false
-	w.pendingTrayCloseGen = 0
-	w.pendingTrayClosePayload = trayClosePayload{}
+	if p := w.trayPanel; p != nil {
+		p.showPhase = trayShowIdle
+		p.pendingClose = nil
+	}
 	plan := w.retireAllInternal(retireClose)
 	if plan.dragLeave != nil {
 		leave := plan.dragLeave

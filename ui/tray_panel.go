@@ -51,6 +51,20 @@ type pendingFitHeight struct {
 	at     time.Time
 }
 
+type trayShowPhase uint8
+
+const (
+	trayShowIdle trayShowPhase = iota
+	trayShowPendingOpen
+	trayShowPendingRefit
+	trayShowOpening
+)
+
+type trayCloseSettlement struct {
+	closeGen uint64
+	plan     teardownPlan
+}
+
 type trayPanel struct {
 	tray                  *Tray
 	id                    string
@@ -74,10 +88,8 @@ type trayPanel struct {
 	fitOscillationLocked  bool
 	fitAnchor             *platform.TrayAnchor
 	fitPendingHeights     []pendingFitHeight
-	pendingOpen           bool
-	needsCloseReset       bool
-	pendingRefit          bool
-	opening               bool
+	showPhase             trayShowPhase
+	pendingClose          *trayCloseSettlement
 }
 
 func isFinite32(v float32) bool {
@@ -219,7 +231,7 @@ func (t *Tray) togglePanelAt(anchor *platform.TrayAnchor) {
 		t.panel.close()
 		return
 	}
-	if t.panel.pendingOpen {
+	if t.panel.showPhase == trayShowPendingOpen {
 		t.panel.cancelPendingOpen()
 		return
 	}
@@ -647,26 +659,23 @@ func (p *trayPanel) ensureRuntime() bool {
 }
 
 func (p *trayPanel) openAt(anchor *platform.TrayAnchor) {
+	p.openAtImpl(anchor, false)
+}
+
+func (p *trayPanel) openAtImpl(anchor *platform.TrayAnchor, forceRefit bool) {
 	if p.destroyed || p.tray.closed || p.tray.panel != p || p.tray.app.closingOrFatal() {
-		p.pendingOpen = false
-		p.pendingRefit = false
+		p.showPhase = trayShowIdle
 		return
 	}
 	if appModal := p.tray.app.activeAppModal(); appModal != nil {
-		p.pendingOpen = false
-		p.pendingRefit = false
+		p.showPhase = trayShowIdle
 		if p.open {
 			p.close()
-		} else if p.needsCloseReset && p.rt != nil && !p.rt.closed {
+		} else if p.pendingClose != nil && p.rt != nil && !p.rt.closed {
 			if p.rt.canProduceSyncFrame() {
-				p.needsCloseReset = false
-				p.rt.resetForTrayPanelClose(p.closeGen)
-				if p.rt.trayPanelClosingGen(p.closeGen) && !p.rt.pendingTrayClose {
-					p.rt.freezeTrayPanelScheduling()
-				}
+				p.rt.drainPendingTrayCloses()
 			} else {
-				p.rt.pendingTrayClose = true
-				p.rt.pendingTrayCloseGen = p.closeGen
+				p.rt.deferInputOrFrame()
 			}
 		}
 		if top := p.tray.app.topmostModalTarget(appModal); top != nil && !top.closed && !top.hidden && top.handle != nil {
@@ -675,18 +684,17 @@ func (p *trayPanel) openAt(anchor *platform.TrayAnchor) {
 		return
 	}
 	p.setFitAnchor(anchor)
-	if p.opening {
+	if p.showPhase == trayShowOpening {
 		return
 	}
 	if p.open {
-		p.pendingOpen = false
-		p.needsCloseReset = false
+		p.pendingClose = nil
 		if p.opts.FitContent && p.rt != nil && !p.rt.closed {
 			workAreaChanged := p.refreshFitWorkArea(anchor)
 			wasLimited := p.fitConstrained || p.fitOscillationLocked
-			if workAreaChanged || wasLimited {
+			if forceRefit || p.showPhase == trayShowPendingRefit || workAreaChanged || wasLimited {
 				if !p.rt.canProduceSyncFrame() {
-					p.pendingRefit = true
+					p.showPhase = trayShowPendingRefit
 					p.rt.deferInputOrFrame()
 					return
 				}
@@ -697,15 +705,17 @@ func (p *trayPanel) openAt(anchor *platform.TrayAnchor) {
 				// while prepareFitBeforeShow is building a frame.
 				p.rt.needsFrame = true
 				p.rt.metricInvalidated()
-				p.opening = true
+				p.showPhase = trayShowOpening
 				p.prepareFitBeforeShow()
-				p.opening = false
+				if p.showPhase == trayShowOpening {
+					p.showPhase = trayShowIdle
+				}
 				if !p.open || p.openGen != openGen || p.closeGen != closeGen || p.destroyed || p.tray.closed || p.tray.panel != p || p.rt == nil || p.rt.closed {
 					return
 				}
 				if p.rt.needsFrame || p.rt.app.values.hasPendingDerived() {
 					if !p.rt.canProduceSyncFrame() {
-						p.pendingRefit = true
+						p.showPhase = trayShowPendingRefit
 						p.rt.deferInputOrFrame()
 						return
 					}
@@ -717,7 +727,7 @@ func (p *trayPanel) openAt(anchor *platform.TrayAnchor) {
 				}
 			}
 		}
-		p.pendingRefit = false
+		p.showPhase = trayShowIdle
 		if p.plat != nil {
 			p.plat.ShowAtTray(anchor)
 		} else if p.rt != nil {
@@ -742,46 +752,38 @@ func (p *trayPanel) openAt(anchor *platform.TrayAnchor) {
 			p.rt.metricInvalidated()
 		}
 		if p.rt != nil && !p.rt.closed && !p.rt.canProduceSyncFrame() {
-			p.rt.pendingTrayClose = false
-			p.rt.pendingTrayCloseGen = 0
-			p.rt.pendingTrayClosePayload = trayClosePayload{}
-			p.pendingOpen = true
-			p.pendingRefit = false
+			p.showPhase = trayShowPendingOpen
 			p.rt.deferInputOrFrame()
 			return
 		}
 		openGen, closeGen := p.openGen, p.closeGen
 		p.resetFitLimits()
-		p.opening = true
+		p.showPhase = trayShowOpening
 		p.prepareFitBeforeShow()
-		p.opening = false
+		if p.showPhase == trayShowOpening {
+			p.showPhase = trayShowIdle
+		}
 		if p.open || p.openGen != openGen || p.closeGen != closeGen || p.destroyed || p.tray.closed || p.tray.panel != p || p.rt == nil || p.rt.closed {
 			return
 		}
 		if !p.rt.canProduceSyncFrame() {
-			p.rt.pendingTrayClose = false
-			p.rt.pendingTrayCloseGen = 0
-			p.rt.pendingTrayClosePayload = trayClosePayload{}
-			p.pendingOpen = true
-			p.pendingRefit = false
+			p.showPhase = trayShowPendingOpen
 			p.rt.deferInputOrFrame()
 			return
 		}
 	}
-	p.pendingOpen = false
-	p.pendingRefit = false
-	p.needsCloseReset = false
 	w := p.rt
-	w.pendingTrayClose = false
-	w.pendingTrayCloseGen = 0
-	w.pendingTrayClosePayload = trayClosePayload{}
 	// Pre-show layout can open an application modal from OnSizeChange.
 	// syncModalState cannot close a panel that is still being measured.
 	if modal := w.app.activeAppModal(); modal != nil {
+		p.showPhase = trayShowIdle
 		w.freezeTrayPanelScheduling()
 		w.bounceModalBlock(w.app.topmostModalTarget(modal), false)
 		return
 	}
+	p.showPhase = trayShowIdle
+	p.pendingClose = nil
+	w.pendingModalDismiss = false
 	p.open = true
 	p.openGen++
 	openGen := p.openGen
@@ -841,13 +843,11 @@ func (w *windowRuntime) trayPanelClosingGen(gen uint64) bool {
 }
 
 func (p *trayPanel) cancelPendingOpen() {
-	if p == nil || !p.pendingOpen {
+	if p == nil || p.showPhase != trayShowPendingOpen {
 		return
 	}
-	p.pendingOpen = false
-	if p.needsCloseReset && !p.destroyed && !p.open && p.rt != nil && !p.rt.closed {
-		p.rt.pendingTrayClose = true
-		p.rt.pendingTrayCloseGen = p.closeGen
+	p.showPhase = trayShowIdle
+	if p.pendingClose != nil && !p.destroyed && !p.open && p.rt != nil && !p.rt.closed {
 		p.rt.deferInputOrFrame()
 	}
 }
@@ -856,7 +856,7 @@ func (p *trayPanel) close() {
 	if p.destroyed {
 		return
 	}
-	if p.pendingOpen {
+	if p.showPhase == trayShowPendingOpen {
 		p.cancelPendingOpen()
 		if !p.open {
 			return
@@ -866,24 +866,22 @@ func (p *trayPanel) close() {
 		return
 	}
 	p.open = false
-	p.pendingRefit = false
+	p.showPhase = trayShowIdle
 	p.closeGen++
-	p.needsCloseReset = true
 	gen := p.closeGen
 	p.fitPendingHeights = nil
 	w := p.rt
-	var closePayload trayClosePayload
-	hasClosePayload := false
 	if w != nil && !w.closed {
 		// Mark hidden, stop background timers, and complete Stage 1 pure-memory
 		// retirement before HidePanel/callbacks so frozenTrayPanel() is immediately
 		// true and stale captures/locks cannot survive into HidePanel().
 		w.hidden = true
 		w.platHidden = true
+		w.pendingModalDismiss = false
 		w.invalidatePendingInputsForHide()
-		closePayload.plan = w.retireAllInternal(retireTrayFreeze)
-		w.applyTeardownPaintOnly(&closePayload.plan)
-		hasClosePayload = true
+		plan := w.retireAllInternal(retireTrayFreeze)
+		w.applyTeardownPaintOnly(&plan)
+		p.pendingClose = &trayCloseSettlement{closeGen: gen, plan: plan}
 		w.pauseFrameCallbacks()
 		w.stopScrollbarTimer()
 		w.stopDelayWakeTimer()
@@ -902,26 +900,22 @@ func (p *trayPanel) close() {
 	if w != nil && w.trayPanelClosingGen(gen) {
 		w.setActive(false)
 	}
-	if w != nil && w.trayPanelClosingGen(gen) && !p.pendingOpen {
-		if !w.canProduceSyncFrame() {
+	if w != nil && w.trayPanelClosingGen(gen) && p.pendingClose != nil && p.pendingClose.closeGen == gen {
+		if !w.canProduceSyncFrame() || p.showPhase == trayShowPendingOpen {
 			// Defer synchronous reset/flush and freeze until the outer
 			// input dispatch or produceFrame() exits so resetForTrayPanelCloseWith()
 			// can flush dismissed layers and pending state changes cleanly.
-			w.pendingTrayClose = true
-			w.pendingTrayCloseGen = gen
-			if hasClosePayload {
-				w.pendingTrayClosePayload = closePayload
-			}
 			w.deferInputOrFrame()
 		} else {
-			p.needsCloseReset = false
-			w.resetForTrayPanelCloseWith(gen, closePayload)
-			if w.trayPanelClosingGen(gen) && !w.pendingTrayClose {
+			settlement := p.pendingClose
+			p.pendingClose = nil
+			w.resetForTrayPanelCloseWith(settlement.closeGen, settlement.plan)
+			if p.pendingClose == nil && p.showPhase != trayShowPendingOpen && w.trayPanelClosingGen(gen) {
 				w.freezeTrayPanelScheduling()
 			}
 		}
-	} else if !p.pendingOpen {
-		p.needsCloseReset = false
+	} else if p.pendingClose != nil && p.pendingClose.closeGen == gen && !w.trayPanelClosingGen(gen) {
+		p.pendingClose = nil
 	}
 	if !p.open && p.closeGen == gen && p.opts.OnOpenChange != nil {
 		p.opts.OnOpenChange(false)
@@ -936,18 +930,12 @@ func (p *trayPanel) destroy() {
 		return
 	}
 	p.destroyed = true
-	p.pendingOpen = false
-	p.pendingRefit = false
-	p.needsCloseReset = false
+	p.showPhase = trayShowIdle
+	p.pendingClose = nil
 	wasOpen := p.open
 	p.open = false
 	if wasOpen {
 		p.closeGen++
-	}
-	if p.rt != nil {
-		p.rt.pendingTrayClose = false
-		p.rt.pendingTrayCloseGen = 0
-		p.rt.pendingTrayClosePayload = trayClosePayload{}
 	}
 	p.fitAnchor = nil
 	p.fitPendingHeights = nil
@@ -975,34 +963,29 @@ func (p *trayPanel) destroy() {
 	}
 }
 
-// resetForTrayPanelClose resets ephemeral input, IME, drag, capture, and
-// overlay layers when hiding a tray popup panel while preserving persistent
-// view and element states.
 func (w *windowRuntime) resetForTrayPanelClose(closeGen uint64) {
-	var payload trayClosePayload
-	payload.plan = w.retireAllInternal(retireTrayFreeze)
-	w.resetForTrayPanelCloseWith(closeGen, payload)
+	w.resetForTrayPanelCloseWith(closeGen, w.retireAllInternal(retireTrayFreeze))
 }
 
-func (w *windowRuntime) resetForTrayPanelCloseWith(closeGen uint64, payload trayClosePayload) {
-	w.deliverTeardownHostIMEAndTextInput(&payload.plan, closeGen)
+func (w *windowRuntime) resetForTrayPanelCloseWith(closeGen uint64, plan teardownPlan) {
+	w.deliverTeardownHostIMEAndTextInput(&plan, closeGen)
 	if !w.trayPanelClosingGen(closeGen) {
 		return
 	}
-	w.deliverHostLeavePlan(&payload.plan, 0, closeGen)
+	w.deliverHostLeavePlan(&plan, 0, closeGen)
 	if !w.trayPanelClosingGen(closeGen) {
 		return
 	}
-	w.applyTeardownPaintAndDirty(&payload.plan)
+	w.applyTeardownPaintAndDirty(&plan)
 	if !w.trayPanelClosingGen(closeGen) {
 		return
 	}
-	w.dispatchFrozenHoverLeaves(payload.plan.frozenHoverLeaves, closeGen)
+	w.dispatchFrozenHoverLeaves(plan.frozenHoverLeaves, closeGen)
 	if !w.trayPanelClosingGen(closeGen) {
 		return
 	}
-	if payload.plan.hasDragEnd {
-		w.dispatchFrozenDragEnd(payload.plan.dragEnd, closeGen, false)
+	if plan.hasDragEnd {
+		w.dispatchFrozenDragEnd(plan.dragEnd, closeGen, false)
 		if !w.trayPanelClosingGen(closeGen) {
 			return
 		}
@@ -1026,12 +1009,9 @@ func (w *windowRuntime) resetForTrayPanelCloseWith(closeGen uint64, payload tray
 		}
 		if w.presented != nil {
 			if !w.canProduceSyncFrame() {
-				if w.trayPanel != nil && !w.trayPanel.destroyed {
-					w.trayPanel.needsCloseReset = true
+				if p := w.trayPanel; p != nil && !p.destroyed {
+					p.pendingClose = &trayCloseSettlement{closeGen: closeGen}
 				}
-				w.pendingTrayClose = true
-				w.pendingTrayCloseGen = closeGen
-				w.pendingTrayClosePayload = trayClosePayload{}
 				w.deferInputOrFrame()
 				return
 			}
@@ -1043,12 +1023,9 @@ func (w *windowRuntime) resetForTrayPanelCloseWith(closeGen uint64, payload tray
 	}
 	if (w.needsFrame || w.app.values.hasPendingDerived()) && w.presented != nil {
 		if !w.canProduceSyncFrame() {
-			if w.trayPanel != nil && !w.trayPanel.destroyed {
-				w.trayPanel.needsCloseReset = true
+			if p := w.trayPanel; p != nil && !p.destroyed {
+				p.pendingClose = &trayCloseSettlement{closeGen: closeGen}
 			}
-			w.pendingTrayClose = true
-			w.pendingTrayCloseGen = closeGen
-			w.pendingTrayClosePayload = trayClosePayload{}
 			w.deferInputOrFrame()
 			return
 		}
@@ -1058,6 +1035,7 @@ func (w *windowRuntime) resetForTrayPanelCloseWith(closeGen uint64, payload tray
 }
 
 func (w *windowRuntime) freezeTrayPanelScheduling() {
+	w.pendingModalDismiss = false
 	w.stopScrollbarTimer()
 	w.stopDelayWakeTimer()
 	w.delayWakePending = false

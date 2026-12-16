@@ -242,8 +242,10 @@ func (w *windowRuntime) externalDragLeaveBody() {
 
 func (w *windowRuntime) externalDragDrop(p Point, formats DataFormat, allowed DropOperation, pkg DataPackage) DropOperation {
 	if !w.canAcceptSyncInput() || w.isClosingOrClosed() {
-		w.abortBusyExternalDragForSafeLeave()
-		_ = pkg.Close()
+		defer func() { _ = pkg.Close() }()
+		if w != nil {
+			w.abortBusyExternalDragForSafeLeave()
+		}
 		return DropNone
 	}
 	scope := w.enterInputDispatch(true)

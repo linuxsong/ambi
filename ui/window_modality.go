@@ -551,7 +551,9 @@ func (w *windowRuntime) interruptForModalBlock() {
 		}
 		if w.presented != nil {
 			if !w.canProduceSyncFrame() {
-				w.pendingModalDismiss = true
+				if !w.frozenTrayPanel() {
+					w.pendingModalDismiss = true
+				}
 				w.deferInputOrFrame()
 				break
 			}
@@ -617,6 +619,7 @@ func (w *windowRuntime) restoreAfterModalUnblock() {
 	if w == nil || w.closed {
 		return
 	}
+	w.pendingModalDismiss = false
 	w.syncHostsForModalState(false, false)
 	if w.plat != nil && w.presented != nil {
 		w.syncTextInput(w.presented)

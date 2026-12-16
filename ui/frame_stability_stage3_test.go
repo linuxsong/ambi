@@ -473,13 +473,10 @@ func TestStage3TrayHidePanelPureRetireAndFrozenPayload(t *testing.T) {
 					if caught != "tray-busy-boom" {
 						t.Fatalf("caught panic = %v, want tray-busy-boom", caught)
 					}
-					if rt.pendingTrayClose || rt.pendingTrayCloseGen != 0 || rt.pendingTrayClosePayload.plan.hasDragEnd ||
-						len(rt.pendingTrayClosePayload.plan.frozenHoverLeaves) != 0 {
-						t.Fatalf("panic leaked pendingTrayClose payload: pending=%v gen=%d payload=%+v",
-							rt.pendingTrayClose, rt.pendingTrayCloseGen, rt.pendingTrayClosePayload)
-					}
-					if len(gotSliderEnds) != 0 || leaveCalls != 0 {
-						t.Fatalf("panic path ran resetForTrayPanelClose callbacks: slEnds=%v leaves=%d", gotSliderEnds, leaveCalls)
+					if tr.panel.pendingClose != nil ||
+						len(gotSliderEnds) != 0 || leaveCalls != 0 {
+						t.Fatalf("panic leaked pendingClose payload: close=%+v slEnds=%v leaves=%d",
+							tr.panel.pendingClose, gotSliderEnds, leaveCalls)
 					}
 					return
 				}
@@ -492,16 +489,16 @@ func TestStage3TrayHidePanelPureRetireAndFrozenPayload(t *testing.T) {
 					if !slices.Equal(gotSliderEnds, []float32{70}) || leaveCalls != 1 {
 						t.Fatalf("busy consume delivered wrong frozen payload: slEnds=%v leaves=%d", gotSliderEnds, leaveCalls)
 					}
-					if rt.pendingTrayClose || rt.pendingTrayClosePayload.plan.hasDragEnd {
-						t.Fatalf("consumed tray close leaked payload: %+v", rt.pendingTrayClosePayload)
+					if tr.panel.pendingClose != nil {
+						t.Fatalf("consumed tray close leaked payload: %+v", tr.panel.pendingClose)
 					}
 				case "reopen_cancels_payload":
 					if !tr.PanelOpen() || len(gotSliderEnds) != 0 || leaveCalls != 0 {
 						t.Fatalf("reopen did not cancel tray close payload: open=%v slEnds=%v leaves=%d",
 							tr.PanelOpen(), gotSliderEnds, leaveCalls)
 					}
-					if rt.pendingTrayClose || rt.pendingTrayClosePayload.plan.hasDragEnd {
-						t.Fatalf("reopen left stale pendingTrayClose payload: %+v", rt.pendingTrayClosePayload)
+					if tr.panel.pendingClose != nil {
+						t.Fatalf("reopen left stale pendingClose payload: %+v", tr.panel.pendingClose)
 					}
 				case "destroy_in_leave_clears_payload":
 					if !rt.closed || leaveCalls != 1 || len(gotSliderEnds) != 0 {
@@ -819,10 +816,8 @@ func TestStage3WithTempCancelStateAndVerificationClone(t *testing.T) {
 		rt.interact.primary = pointerSlot{
 			active:      true,
 			id:          primaryPointerID,
-			sessionGen:  7,
 			downButtons: buttonLeftMask,
 			gesture: gestureState{
-				role:  gestureSplit,
 				token: 99,
 				id:    "sp",
 				unlock: gestureUnlock{
@@ -842,7 +837,10 @@ func TestStage3WithTempCancelStateAndVerificationClone(t *testing.T) {
 		rt.interact.inputCtx = discreteInputCtx{active: true, inFlush: true}
 		rt.pendingInputs = []pendingInput{{kind: pendingInputText, text: "abc"}}
 		rt.inputDispatchDepth = 1
-		rt.pendingTrayClose = true
+		rt.trayPanel = &trayPanel{
+			tray:         &Tray{app: app},
+			pendingClose: &trayCloseSettlement{closeGen: 3},
+		}
 
 		clone := rt.verificationClone()
 
@@ -852,9 +850,9 @@ func TestStage3WithTempCancelStateAndVerificationClone(t *testing.T) {
 			clone.interact.inputCtx != (discreteInputCtx{}) ||
 			clone.pendingInputs != nil ||
 			clone.inputDispatchDepth != 0 ||
-			clone.pendingTrayClose {
+			clone.trayPanel != nil {
 			t.Fatalf("verificationClone leaked unlock/stop/authority: cloneInteract=%+v pending=%v depth=%d tray=%v",
-				clone.interact, clone.pendingInputs, clone.inputDispatchDepth, clone.pendingTrayClose)
+				clone.interact, clone.pendingInputs, clone.inputDispatchDepth, clone.trayPanel)
 		}
 
 		// Host session pointers must point into clone.hosts, not original w.hosts.
@@ -883,6 +881,6 @@ func TestStage3WithTempCancelStateAndVerificationClone(t *testing.T) {
 		}
 		rt.pendingInputs = nil
 		rt.inputDispatchDepth = 0
-		rt.pendingTrayClose = false
+		rt.trayPanel = nil
 	})
 }

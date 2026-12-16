@@ -1842,11 +1842,20 @@ func TestWebViewCompositedContextMenuDuringIMEPreedit(t *testing.T) {
 	})
 	h.nextFrame()
 
+	var (
+		stillComposing bool
+		gotIMEs        []headlessHostIME
+	)
 	h.do(func() {
-		if h.w.composing {
-			t.Fatal("w.composing stayed true after opening context menu")
-		}
+		stillComposing = h.w.composing
+		gotIMEs = append([]headlessHostIME(nil), cw.imes...)
 	})
+	if stillComposing {
+		t.Fatal("w.composing stayed true after opening context menu")
+	}
+	if len(gotIMEs) != 1 || gotIMEs[0].id != "root/wv" || gotIMEs[0].ev.Kind != platform.HostIMEPreedit || gotIMEs[0].ev.Text != "" {
+		t.Fatalf("expected context menu preedit end for root/wv, got %+v", gotIMEs)
+	}
 	if h.Focused() != "root/wv/menu" {
 		t.Fatalf("focused = %q, want root/wv/menu", h.Focused())
 	}

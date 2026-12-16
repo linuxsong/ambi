@@ -3625,9 +3625,9 @@ func TestTrayPanelPrepareFitAndShowReentryGuards(t *testing.T) {
 		if !closedInCallback {
 			t.Fatal("OnSizeChange callback did not fire during open-state prepareFitBeforeShow")
 		}
-		if tr.PanelOpen() || !rt.hidden || !rt.platHidden || rt.needsFrame || rt.lastTextInput.active || rt.pendingTrayClose {
-			t.Fatalf("panel state broken after ClosePanel in prepareFitBeforeShow: open=%v hidden=%v platHidden=%v needsFrame=%v textInput=%v pendingClose=%v",
-				tr.PanelOpen(), rt.hidden, rt.platHidden, rt.needsFrame, rt.lastTextInput.active, rt.pendingTrayClose)
+		if tr.PanelOpen() || !rt.hidden || !rt.platHidden || rt.needsFrame || rt.lastTextInput.active || tr.panel.pendingClose != nil {
+			t.Fatalf("panel state broken after ClosePanel in prepareFitBeforeShow: open=%v hidden=%v platHidden=%v needsFrame=%v textInput=%v pendingClose=%+v",
+				tr.PanelOpen(), rt.hidden, rt.platHidden, rt.needsFrame, rt.lastTextInput.active, tr.panel.pendingClose)
 		}
 		if len(fp.shows) != 0 {
 			t.Fatalf("openAt called ShowAtTray after prepareFitBeforeShow closed panel: shows=%d", len(fp.shows))
@@ -4090,9 +4090,9 @@ func TestTrayPanelPrepareFitAndShowReentryGuards(t *testing.T) {
 		})
 		rt.produceFrame(true)
 
-		if !closedInScroll || tr.PanelOpen() || rt.pendingTrayClose || rt.needsFrame {
-			t.Fatalf("post-deferred-close state invalid: closedInScroll=%v open=%v pending=%v needsFrame=%v",
-				closedInScroll, tr.PanelOpen(), rt.pendingTrayClose, rt.needsFrame)
+		if !closedInScroll || tr.PanelOpen() || tr.panel.pendingClose != nil || rt.needsFrame {
+			t.Fatalf("post-deferred-close state invalid: closedInScroll=%v open=%v pending=%+v needsFrame=%v",
+				closedInScroll, tr.PanelOpen(), tr.panel.pendingClose, rt.needsFrame)
 		}
 		if popOpen || popDismisses != 1 || rt.presented.byID.get("root/pop") != nil {
 			t.Fatalf("popover became ghost layer after close during produceFrame: popOpen=%v dismisses=%d presentedPop=%v",
@@ -4198,9 +4198,9 @@ func TestTrayPanelPrepareFitAndShowReentryGuards(t *testing.T) {
 		})
 		rt.produceFrame(true)
 
-		if !bounced || !tr.PanelOpen() || rt.hidden || rt.platHidden || rt.pendingTrayClose {
-			t.Fatalf("close-then-reopen during produceFrame left wrong state: bounced=%v open=%v hidden=%v platHidden=%v pending=%v",
-				bounced, tr.PanelOpen(), rt.hidden, rt.platHidden, rt.pendingTrayClose)
+		if !bounced || !tr.PanelOpen() || rt.hidden || rt.platHidden || tr.panel.pendingClose != nil {
+			t.Fatalf("close-then-reopen during produceFrame left wrong state: bounced=%v open=%v hidden=%v platHidden=%v pending=%+v",
+				bounced, tr.PanelOpen(), rt.hidden, rt.platHidden, tr.panel.pendingClose)
 		}
 		if !popOpen || popDismisses != 0 {
 			t.Fatalf("deferred close was not cancelled after immediate reopen: popOpen=%v dismisses=%d",

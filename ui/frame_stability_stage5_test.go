@@ -263,11 +263,11 @@ func TestStage5CoreCompositionCounterexamples(t *testing.T) {
 		var trace []string
 		var mainSpy, siblingSpy *stage5ModalFrameSpyWindow
 		var midReqMain, midReqSibling int
-		var sawSiblingRevokedBeforeOutbound, blockedMidMain, blockedMidSibling bool
+		var sawSiblingRevokedBeforeOutbound, blockedMidMain, blockedMidSibling, pendingModalMidClick bool
 		var busyKeyDownRet, busyKeyUpRet bool
 		var mBtn2Pt Point
 
-		pop1Open, pop2Open := true, true
+		pop1Open, pop2Open := true, false
 		winSibling = app.OpenWindow(WindowOptions{Title: "Sibling", Width: 300, Height: 160}, newView(func(*Cx) Element {
 			return Div().ID("sib-root").Width(300).Height(160).Child(
 				Slider("sl", 30, 0, 100).Width(200).
@@ -285,68 +285,74 @@ func TestStage5CoreCompositionCounterexamples(t *testing.T) {
 		sibPH.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: slPt.X, Y: slPt.Y, Clicks: 1})
 
 		winMain = app.OpenWindow(WindowOptions{Title: "Main", Width: 360, Height: 240}, newView(func(*Cx) Element {
-			col := Div().ID("main-root").Width(360).Height(240).Column().Child(
-				Button("open-modal", "Open Modal").Width(140).Height(40).OnClick(func(*Cx) {
-					mainSpy.frameRequests = 0
-					siblingSpy.frameRequests = 0
-					// Simulate sibling actively dispatching with a queued stale input prior to modal reveal.
-					winSibling.rt.inputDispatchDepth = 1
-					winSibling.rt.pendingInputs = append(winSibling.rt.pendingInputs, pendingInput{
-						kind:    pendingInputPointer,
-						hideGen: winSibling.rt.hideGeneration,
-					})
-					p.nextModalHook = func(*stage5ModalFrameSpyWindow) {}
-					siblingSpy.onModalBlocked = func(blocked bool) {
-						if blocked {
-							sawSiblingRevokedBeforeOutbound = winSibling.rt.activeDispatchAborted && len(winSibling.rt.pendingInputs) == 0
-						}
-					}
-
-					modalWin = app.OpenWindow(WindowOptions{
-						Title:  "Modal",
-						Width:  260,
-						Height: 160,
-						Kind:   WindowKindDialog,
-						Modal:  WindowModalityApplication,
-					}, newView(func(*Cx) Element {
-						return Div().ID("m-root").Width(260).Height(160).Column().Child(
-							Button("m-first", "First").Height(32).OnClick(func(*Cx) { trace = append(trace, "m-first") }),
-							Button("m-second", "Second").Height(32).OnClick(func(*Cx) { trace = append(trace, "m-second") }),
-						)
-					}))
-					winSibling.rt.inputDispatchDepth = 0
-					modalWin.rt.produceFrame(true)
-
-					midReqMain = mainSpy.frameRequests
-					midReqSibling = siblingSpy.frameRequests
-					blockedMidMain = winMain.rt.isModalBlocked()
-					blockedMidSibling = winSibling.rt.isModalBlocked()
-
-					// Modal-blocked window key events keep Up=true / Down=true without queueing.
-					busyKeyDownRet = (*platformHandler)(winMain.rt).Key(platform.KeyEvent{Down: true, Key: "x"})
-					busyKeyUpRet = (*platformHandler)(winMain.rt).Key(platform.KeyEvent{Down: false, Key: "x"})
-
-					// Reentrant pointer events into modalWin while winMain is mid-callback: queued in FIFO order.
-					m1 := stage1ElementCenter(t, modalWin.rt, "m-root/m-first")
-					mBtn2Pt = stage1ElementCenter(t, modalWin.rt, "m-root/m-second")
-					mph := (*platformHandler)(modalWin.rt)
-					modalWin.rt.inputDispatchDepth++
-					modalWin.rt.inputHitLocked = true
-					mph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: m1.X, Y: m1.Y, Clicks: 1})
-					mph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: m1.X, Y: m1.Y, Clicks: 1})
-					mph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: mBtn2Pt.X, Y: mBtn2Pt.Y, Clicks: 1})
-					mph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: mBtn2Pt.X, Y: mBtn2Pt.Y, Clicks: 1})
-					modalWin.rt.inputHitLocked = false
-					modalWin.rt.inputDispatchDepth--
-					modalWin.rt.runInputSafeExit()
-				}),
-			)
+			col := Div().ID("main-root").Width(360).Height(240).Column()
 			if pop1Open {
-				col.Child(Popover("p1").AnchorRect(Rect{X: 10, Y: 100, Width: 90, Height: 28}).
-					OnDismiss(func(*Cx) { pop1Open = false; pop1Dismissed = true }).Content(Text("P1")))
+				col.Child(Popover("p1").AnchorRect(Rect{X: 10, Y: 20, Width: 200, Height: 100}).
+					OnDismiss(func(*Cx) {
+						pop1Open = false
+						pop1Dismissed = true
+						pop2Open = true
+					}).
+					Content(
+						Button("open-modal", "Open Modal").Width(140).Height(40).OnClick(func(*Cx) {
+							mainSpy.frameRequests = 0
+							siblingSpy.frameRequests = 0
+							// Simulate sibling actively dispatching with a queued stale input prior to modal reveal.
+							winSibling.rt.inputDispatchDepth = 1
+							winSibling.rt.pendingInputs = append(winSibling.rt.pendingInputs, pendingInput{
+								kind:    pendingInputPointer,
+								hideGen: winSibling.rt.hideGeneration,
+							})
+							p.nextModalHook = func(*stage5ModalFrameSpyWindow) {}
+							siblingSpy.onModalBlocked = func(blocked bool) {
+								if blocked {
+									sawSiblingRevokedBeforeOutbound = winSibling.rt.activeDispatchAborted && len(winSibling.rt.pendingInputs) == 0
+								}
+							}
+
+							modalWin = app.OpenWindow(WindowOptions{
+								Title:  "Modal",
+								Width:  260,
+								Height: 160,
+								Kind:   WindowKindDialog,
+								Modal:  WindowModalityApplication,
+							}, newView(func(*Cx) Element {
+								return Div().ID("m-root").Width(260).Height(160).Column().Child(
+									Button("m-first", "First").Height(32).OnClick(func(*Cx) { trace = append(trace, "m-first") }),
+									Button("m-second", "Second").Height(32).OnClick(func(*Cx) { trace = append(trace, "m-second") }),
+								)
+							}))
+							winSibling.rt.inputDispatchDepth = 0
+							modalWin.rt.produceFrame(true)
+
+							midReqMain = mainSpy.frameRequests
+							midReqSibling = siblingSpy.frameRequests
+							blockedMidMain = winMain.rt.isModalBlocked()
+							blockedMidSibling = winSibling.rt.isModalBlocked()
+							pendingModalMidClick = winMain.rt.pendingModalDismiss
+
+							// Modal-blocked window key events keep Up=true / Down=true without queueing.
+							busyKeyDownRet = (*platformHandler)(winMain.rt).Key(platform.KeyEvent{Down: true, Key: "x"})
+							busyKeyUpRet = (*platformHandler)(winMain.rt).Key(platform.KeyEvent{Down: false, Key: "x"})
+
+							// Reentrant pointer events into modalWin while winMain is mid-callback: queued in FIFO order.
+							m1 := stage1ElementCenter(t, modalWin.rt, "m-root/m-first")
+							mBtn2Pt = stage1ElementCenter(t, modalWin.rt, "m-root/m-second")
+							mph := (*platformHandler)(modalWin.rt)
+							modalWin.rt.inputDispatchDepth++
+							modalWin.rt.inputHitLocked = true
+							mph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: m1.X, Y: m1.Y, Clicks: 1})
+							mph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: m1.X, Y: m1.Y, Clicks: 1})
+							mph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: mBtn2Pt.X, Y: mBtn2Pt.Y, Clicks: 1})
+							mph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: mBtn2Pt.X, Y: mBtn2Pt.Y, Clicks: 1})
+							modalWin.rt.inputHitLocked = false
+							modalWin.rt.inputDispatchDepth--
+							modalWin.rt.runInputSafeExit()
+						}),
+					))
 			}
 			if pop2Open {
-				col.Child(Popover("p2").AnchorRect(Rect{X: 120, Y: 100, Width: 90, Height: 28}).
+				col.Child(Popover("p2").AnchorRect(Rect{X: 120, Y: 140, Width: 90, Height: 28}).
 					OnDismiss(func(*Cx) { pop2Open = false; pop2Dismissed = true }).Content(Text("P2")))
 			}
 			return col
@@ -358,7 +364,14 @@ func TestStage5CoreCompositionCounterexamples(t *testing.T) {
 		// First finish sliding movement on sibling so capture & dragStarted are both active.
 		sibPH.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X + 12, Y: slPt.Y})
 
-		stage5DispatchClick(t, winMain.rt, "main-root/open-modal")
+		modalBtnPt := stage1ElementCenter(t, winMain.rt, "open-modal")
+		mainPH := (*platformHandler)(winMain.rt)
+		mainPH.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: modalBtnPt.X, Y: modalBtnPt.Y})
+		mainPH.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: modalBtnPt.X, Y: modalBtnPt.Y, Clicks: 1})
+		if pop1Dismissed || pop2Dismissed {
+			t.Fatalf("PointerDown inside Popover dismissed layers before OnClick: pop1=%v pop2=%v", pop1Dismissed, pop2Dismissed)
+		}
+		mainPH.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: modalBtnPt.X, Y: modalBtnPt.Y, Clicks: 1})
 		if modalWin != nil {
 			defer modalWin.Close()
 		}
@@ -366,9 +379,9 @@ func TestStage5CoreCompositionCounterexamples(t *testing.T) {
 		if midReqMain != 0 || midReqSibling != 0 {
 			t.Fatalf("RequestFrame leaked during modal open callback: main=%d sibling=%d", midReqMain, midReqSibling)
 		}
-		if !blockedMidMain || !blockedMidSibling || !sawSiblingRevokedBeforeOutbound {
-			t.Fatalf("cross-window modal block / batch revocation mismatch: main=%v sibling=%v beforeOutbound=%v",
-				blockedMidMain, blockedMidSibling, sawSiblingRevokedBeforeOutbound)
+		if !blockedMidMain || !blockedMidSibling || !sawSiblingRevokedBeforeOutbound || !pendingModalMidClick {
+			t.Fatalf("cross-window modal block / batch revocation mismatch: main=%v sibling=%v beforeOutbound=%v pendingMid=%v",
+				blockedMidMain, blockedMidSibling, sawSiblingRevokedBeforeOutbound, pendingModalMidClick)
 		}
 		if !busyKeyDownRet || !busyKeyUpRet || len(winMain.rt.pendingInputs) != 0 {
 			t.Fatalf("blocked Key contract mismatch: down=%v up=%v pending=%d",
@@ -438,7 +451,7 @@ func TestStage5CoreCompositionCounterexamples(t *testing.T) {
 			resizeEndsMid = resizeEnds
 			stillFrozen = th.w.frozenTrayPanel()
 			hasNeedsFrame = th.w.needsFrame
-			stillHasClosePayload = th.w.pendingTrayClose || th.w.pendingTrayClosePayload.plan.hasDragEnd
+			stillHasClosePayload = tray.panel.pendingClose != nil && tray.panel.pendingClose.plan.hasDragEnd
 			th.w.inputHitLocked = false
 			th.w.inputDispatchDepth = 0
 
@@ -695,25 +708,30 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 				Div().ID("scroller").Width(200).Height(80).OverflowYScroll().
 					Child(Div().Width(180).Height(320).Shrink(0)),
 				Slider("sl", 25, 0, 100).Width(200).OnChangeEnd(func(*Cx, float32) { sliderEnds++ }),
-				TextArea("ta", "first line\nsecond line\nthird line").Width(200).Height(70),
+				TextArea("ta", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10").Width(200).Height(70),
 			)
 		})
 		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 240})
 		defer h.Close()
 
-		// 1. Start TextArea unit selection + area drag, then remove all controls on tree rebuild.
+		// 1. Start TextArea unit selection AND area drag, then remove all controls on tree rebuild.
 		bTA := mustBounds(t, h, "root/ta")
+		var hadSelectUnit, hadAreaDrag bool
 		h.do(func() {
 			ph := (*platformHandler)(h.w)
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: bTA.X + 8, Y: bTA.Y + 8, Clicks: 2})
-			if !h.w.interact.matchesSelectUnit("root/ta") {
-				t.Fatalf("expected active selectUnit before removal, got %+v", h.w.interact.selectUnit)
-			}
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, Button: platform.ButtonLeft, X: bTA.X + 8, Y: bTA.Y + bTA.Height + 24})
+			hadSelectUnit = h.w.interact.matchesSelectUnit("root/ta")
+			hadAreaDrag = h.w.interact.areaDrag.token != 0
 			showControls = false
 			h.w.invalidate(v)
 		})
+		if !hadSelectUnit || !hadAreaDrag {
+			t.Fatalf("expected active selectUnit and areaDrag before removal: unit=%v areaDrag=%v",
+				hadSelectUnit, hadAreaDrag)
+		}
 		h.nextFrame()
-		h.ReleaseAt(bTA.X+8, bTA.Y+8)
+		h.ReleaseAt(bTA.X+8, bTA.Y+bTA.Height+24)
 		h.do(func() {
 			if h.w.interact.captureID() != "" || h.w.interact.selectUnit.token != 0 || h.w.interact.areaDrag.token != 0 {
 				t.Fatalf("control removal left text select ledger dirty: cap=%q unit=%+v area=%+v",
@@ -721,7 +739,28 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 			}
 		})
 
-		// 2. Remount, drag scrollbar thumb, then remove while dragging.
+		// 2. Remount, verify Slider End callback and unmount cleanup, then drag scrollbar thumb and unmount.
+		update(h, v, func() { showControls = true })
+		bSL := mustBounds(t, h, "root/sl")
+		h.PressAt(bSL.X+10, bSL.Y+bSL.Height/2)
+		h.MoveAt(bSL.X+80, bSL.Y+bSL.Height/2)
+		h.ReleaseAt(bSL.X+80, bSL.Y+bSL.Height/2)
+		if sliderEnds != 1 {
+			t.Fatalf("Slider normal release expected 1 OnChangeEnd, got %d", sliderEnds)
+		}
+		h.PressAt(bSL.X+80, bSL.Y+bSL.Height/2)
+		h.MoveAt(bSL.X+120, bSL.Y+bSL.Height/2)
+		update(h, v, func() { showControls = false })
+		h.do(func() {
+			if st := h.w.state("root/sl"); st != nil && st.comp != nil {
+				t.Fatalf("Slider unmount left locked drag state: %+v", st.comp)
+			}
+		})
+		if sliderEnds != 2 {
+			t.Fatalf("Slider unmount interrupted drag expected total 2 OnChangeEnd deliveries, got %d", sliderEnds)
+		}
+
+		// 3. Remount, drag scrollbar thumb, then remove while dragging.
 		update(h, v, func() { showControls = true })
 		h.do(func() {
 			n := h.w.presented.byID.get("root/scroller")
@@ -746,7 +785,6 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 					h.w.interact.scroll, h.w.interact.captureID())
 			}
 		})
-		_ = sliderEnds
 		noErrors(t, h)
 	})
 
@@ -1064,9 +1102,9 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 			}()
 			stage5DispatchClick(t, rt, "rt-root/b1")
 		}()
-		if !panicRecovered || rt.inputDispatchDepth != 0 || rt.inputHitLocked || rt.runningInputSafeExit {
-			t.Fatalf("callback panic left input dispatch state jammed: rec=%v depth=%d locked=%v exit=%v",
-				panicRecovered, rt.inputDispatchDepth, rt.inputHitLocked, rt.runningInputSafeExit)
+		if !panicRecovered || rt.inputDispatchDepth != 0 || rt.inputHitLocked || rt.inputExitPhase != inputExitIdle {
+			t.Fatalf("callback panic left input dispatch state jammed: rec=%v depth=%d locked=%v exit=%d",
+				panicRecovered, rt.inputDispatchDepth, rt.inputHitLocked, rt.inputExitPhase)
 		}
 
 		// Post-panic window must still respond normally.
@@ -1526,5 +1564,747 @@ func TestStage5SteadyAllocBaselines(t *testing.T) {
 					len(h.w.postCommit), cap(h.w.postCommit))
 			}
 		})
+	})
+}
+
+func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
+	t.Run("CanceledReopenDeliversFrozenDragAndLeave", func(t *testing.T) {
+		p := &frameSpyPlatform{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		var tr *Tray
+		var mode string
+		var sliderVal float32 = 10
+		var cancelSliderOnChange, canceledSliderOnce bool
+		var openEvents []bool
+		var hoverLeaves, sliderEnds int
+
+		panelView := newView(func(*Cx) Element {
+			return Div().ID("panel-root").Width(280).Column().Padding(8).Gap(6).Child(
+				Div().ID("hover-zone").Width(220).Height(34).
+					OnPointerLeave(func(*Cx) { hoverLeaves++ }).
+					Child(
+						Button("hover-btn", "HoverAction").Width(220).Height(34).OnClick(func(*Cx) {
+							tr.ClosePanel()
+							tr.OpenPanel()
+							switch mode {
+							case "cancel-close":
+								tr.ClosePanel()
+							case "cancel-toggle":
+								tr.TogglePanel()
+							}
+						}),
+					),
+				Slider("sl", sliderVal, 0, 100).Width(220).Height(28).
+					OnChange(func(_ *Cx, val float32) {
+						sliderVal = val
+						if cancelSliderOnChange && !canceledSliderOnce {
+							canceledSliderOnce = true
+							tr.ClosePanel()
+							tr.OpenPanel()
+							switch mode {
+							case "cancel-close":
+								tr.ClosePanel()
+							case "cancel-toggle":
+								tr.TogglePanel()
+							}
+						}
+					}).
+					OnChangeEnd(func(*Cx, float32) { sliderEnds++ }),
+			)
+		})
+
+		var err error
+		tr, err = app.NewTray(TrayOptions{Icon: trayIcon()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.SetPanel(&TrayPanelOptions{
+			Width:      280,
+			FitContent: true,
+			Root:       panelView,
+			OnOpenChange: func(open bool) {
+				openEvents = append(openEvents, open)
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Subcase A: active hover + Click(ClosePanel -> OpenPanel -> cancel) delivers exactly 1 leave.
+		for _, cancelMode := range []string{"cancel-close", "cancel-toggle"} {
+			mode = cancelMode
+			tr.OpenPanel()
+			if !tr.PanelOpen() {
+				t.Fatalf("%s: expected tray panel open before hover test", cancelMode)
+			}
+			rt := tr.panel.rt
+			fp := p.panels[0]
+			leavesBefore := hoverLeaves
+			showsBefore := len(fp.shows)
+			eventsBefore := len(openEvents)
+
+			pt := stage1ElementCenter(t, rt, "panel-root/hover-zone/hover-btn")
+			ph := (*platformHandler)(rt)
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
+
+			if tr.PanelOpen() || len(fp.shows) != showsBefore {
+				t.Fatalf("%s hover cancel failed: open=%v shows=%d->%d",
+					cancelMode, tr.PanelOpen(), showsBefore, len(fp.shows))
+			}
+			if hoverLeaves != leavesBefore+1 {
+				t.Fatalf("%s hover cancel expected 1 frozen leave, got %d->%d",
+					cancelMode, leavesBefore, hoverLeaves)
+			}
+			if got := openEvents[eventsBefore:]; !slices.Equal(got, []bool{false}) {
+				t.Fatalf("%s hover cancel openEvents=%v, want [false]", cancelMode, got)
+			}
+			tr.OpenPanel()
+			if !tr.PanelOpen() {
+				t.Fatalf("%s hover cancel left tray unable to reopen", cancelMode)
+			}
+			tr.ClosePanel()
+		}
+
+		// Subcase B: active Slider drag + OnChange(ClosePanel -> OpenPanel -> cancel)
+		// freezes the drag and delivers OnChangeEnd exactly once on safe exit.
+		for _, cancelMode := range []string{"cancel-close", "cancel-toggle"} {
+			mode = cancelMode
+			sliderVal = 10
+			cancelSliderOnChange = false
+			canceledSliderOnce = false
+			tr.OpenPanel()
+			rt := tr.panel.rt
+			rt.invalidate(panelView)
+			rt.produceFrame(true)
+
+			fp := p.panels[0]
+			endsBefore := sliderEnds
+			showsBefore := len(fp.shows)
+			eventsBefore := len(openEvents)
+
+			slPt := stage1ElementCenter(t, rt, "panel-root/sl")
+			ph := (*platformHandler)(rt)
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X, Y: slPt.Y})
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: slPt.X, Y: slPt.Y, Clicks: 1})
+			if rt.captureID() != "panel-root/sl" {
+				t.Fatalf("%s expected slider capture, got %q", cancelMode, rt.captureID())
+			}
+
+			cancelSliderOnChange = true
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X + 28, Y: slPt.Y})
+			cancelSliderOnChange = false
+
+			if tr.PanelOpen() || len(fp.shows) != showsBefore {
+				t.Fatalf("%s slider drag cancel failed: open=%v shows=%d->%d",
+					cancelMode, tr.PanelOpen(), showsBefore, len(fp.shows))
+			}
+			if sliderEnds != endsBefore+1 || rt.captureID() != "" {
+				t.Fatalf("%s slider drag cancel expected 1 OnChangeEnd and cleared capture, ends=%d->%d cap=%q",
+					cancelMode, endsBefore, sliderEnds, rt.captureID())
+			}
+			if got := openEvents[eventsBefore:]; !slices.Equal(got, []bool{false}) {
+				t.Fatalf("%s slider drag cancel openEvents=%v, want [false]", cancelMode, got)
+			}
+
+			// Trailing PointerUp after close must not emit a duplicate OnChangeEnd.
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: slPt.X + 28, Y: slPt.Y, Clicks: 1})
+			if sliderEnds != endsBefore+1 {
+				t.Fatalf("%s trailing PointerUp emitted duplicate OnChangeEnd: ends=%d->%d",
+					cancelMode, endsBefore, sliderEnds)
+			}
+
+			tr.OpenPanel()
+			if !tr.PanelOpen() {
+				t.Fatalf("%s slider drag cancel left tray unable to reopen", cancelMode)
+			}
+			tr.ClosePanel()
+		}
+	})
+
+	t.Run("FrozenTrayPopoverModalClearsPendingDismiss", func(t *testing.T) {
+		h := NewHeadless(emptyView(), HeadlessOptions{Width: 400, Height: 300})
+		defer h.Close()
+
+		var tr *Tray
+		var modalWin *Window
+		popOpen := true
+		var clicked bool
+
+		panelView := newView(func(*Cx) Element {
+			col := Div().ID("panel-root").Width(280).Height(220).Column()
+			if popOpen {
+				col.Child(Popover("p1").AnchorRect(Rect{X: 10, Y: 8, Width: 80, Height: 12}).
+					OnDismiss(func(*Cx) { popOpen = false }).
+					Content(
+						Button("open-modal", "OpenModal").Width(140).Height(36).OnClick(func(cx *Cx) {
+							clicked = true
+							modalWin = cx.App().OpenWindow(WindowOptions{
+								Title: "ModalFromTray", Width: 200, Height: 120,
+								Kind: WindowKindDialog, Modal: WindowModalityApplication,
+							}, emptyView())
+							tr.ClosePanel()
+						}),
+					))
+			}
+			return col
+		})
+
+		h.Run(func(a *App) {
+			var err error
+			tr, err = a.NewTray(TrayOptions{Icon: trayIcon()})
+			if err != nil {
+				panic(err)
+			}
+			if err := tr.SetPanel(&TrayPanelOptions{Width: 280, Height: 220, Root: panelView}); err != nil {
+				panic(err)
+			}
+		})
+		if err := h.OpenTrayPanel(0); err != nil {
+			t.Fatal(err)
+		}
+		pw, err := h.TrayPanelWindow(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Settle()
+
+		var clickErr string
+		pw.do(func() {
+			if pw.w.presented == nil {
+				clickErr = "tray panel missing presented frame"
+				return
+			}
+			n := pw.w.presented.byID.get("panel-root/p1/open-modal")
+			if n == nil {
+				clickErr = "missing panel-root/p1/open-modal node"
+				return
+			}
+			g := pw.w.presented.window(n)
+			vis := g.rect(n.bounds).Intersect(g.clip)
+			if vis.Empty() {
+				clickErr = "panel-root/p1/open-modal is clipped out"
+				return
+			}
+			pt := vis.Center()
+			ph := (*platformHandler)(pw.w)
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
+		})
+		if clickErr != "" {
+			t.Fatal(clickErr)
+		}
+		h.Settle()
+
+		var wasClicked, hasModal, afterPending, gated, busy, frozen bool
+		pw.do(func() {
+			wasClicked = clicked
+			hasModal = modalWin != nil
+			afterPending = pw.w.pendingModalDismiss
+			gated = pw.w.waiterGated()
+			busy = pw.w.isBusyForAgent()
+			frozen = pw.w.frozenTrayPanel()
+		})
+		if !wasClicked || !hasModal {
+			t.Fatalf("expected open-modal click to open modal: clicked=%v modal=%v", wasClicked, hasModal)
+		}
+		if afterPending || gated || busy || !frozen {
+			t.Fatalf("frozen tray modal left stale modal dismiss or busy gate: pending=%v gated=%v busy=%v frozen=%v",
+				afterPending, gated, busy, frozen)
+		}
+
+		h.do(func() {
+			if modalWin != nil {
+				modalWin.Close()
+			}
+		})
+		h.Settle()
+		noErrors(t, h)
+	})
+
+	t.Run("FitContentBusyCrossScreenShrinkRefits", func(t *testing.T) {
+		p := &frameSpyPlatform{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		workH := float32(900)
+		anchorA := platform.TrayAnchor{Rect: platform.Rect{X: 100, Y: 0, W: 24, H: 24}, HasPoint: true}
+		anchorB := platform.TrayAnchor{Rect: platform.Rect{X: 2000, Y: 0, W: 24, H: 24}, HasPoint: true}
+
+		var tr *Tray
+		var midPhase trayShowPhase
+		var midShows int
+
+		panelView := newView(func(*Cx) Element {
+			col := Div().ID("panel-root").Width(240).Column().Padding(8).Gap(4).Child(
+				Button("refit-btn", "Refit").Height(40).OnClick(func(*Cx) {
+					showsBefore := len(p.panels[0].shows)
+					tr.panel.openAt(&anchorB)
+					midPhase = tr.panel.showPhase
+					midShows = len(p.panels[0].shows) - showsBefore
+				}),
+			)
+			for i := range 20 {
+				col.Child(Div().Height(22).Child(Text("row-" + string(rune('a'+i)))))
+			}
+			return col
+		})
+
+		tr, err := app.NewTray(TrayOptions{Icon: trayIcon()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.SetPanel(&TrayPanelOptions{Width: 240, FitContent: true, Root: panelView}); err != nil {
+			t.Fatal(err)
+		}
+		tr.OpenPanel()
+		tr.ClosePanel()
+
+		fp := p.panels[0]
+		fp.workAreaFn = func(*platform.TrayAnchor) (float32, float32, bool) {
+			return 1200, workH, true
+		}
+		fp.shows = nil
+		fp.showSizes = nil
+
+		workH = 900
+		tr.panel.openAt(&anchorA)
+		if len(fp.showSizes) != 1 || fp.showSizes[0].H < 450 {
+			t.Fatalf("expected tall fitContent open on 900px screen, got shows=%+v", fp.showSizes)
+		}
+
+		// Move to smaller screen while clicking inside the panel so openAt runs mid-callback.
+		workH = 360
+		stage5DispatchClick(t, tr.panel.rt, "panel-root/refit-btn")
+
+		if midPhase != trayShowPendingRefit || midShows != 0 {
+			t.Fatalf("busy cross-screen openAt did not defer refit: phase=%v midShows=%d", midPhase, midShows)
+		}
+		if tr.panel.showPhase != trayShowIdle {
+			t.Fatalf("safe exit did not consume pendingRefit: phase=%v", tr.panel.showPhase)
+		}
+		if len(fp.showSizes) != 2 || fp.showSizes[1].H > 288 {
+			t.Fatalf("cross-screen busy refit did not clamp height <= 288: sizes=%+v", fp.showSizes)
+		}
+	})
+
+	t.Run("HiddenAndModalFIFOGatesAndOverflowAndDropPanicClose", func(t *testing.T) {
+		// Subcase A: hidden & modal gates block deferred FIFO items on safe exit.
+		{
+			p := &frameSpyPlatform{}
+			app := stage1NewApp(t, p)
+			defer app.shutdown()
+
+			var win *Window
+			var modalWin *Window
+			var bClicks, cClicks int
+			var bPt Point
+
+			win = app.OpenWindow(WindowOptions{Title: "GateFIFO", Width: 320, Height: 200}, newView(func(*Cx) Element {
+				return Div().ID("root").Width(320).Height(200).Column().Child(
+					Button("btn-hide", "Hide").Width(100).Height(32).OnClick(func(*Cx) {
+						win.Hide()
+						ph := (*platformHandler)(win.rt)
+						ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: bPt.X, Y: bPt.Y})
+						ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: bPt.X, Y: bPt.Y, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: bPt.X, Y: bPt.Y, Clicks: 1})
+					}),
+					Button("btn-modal", "Modal").Width(100).Height(32).OnClick(func(*Cx) {
+						modalWin = app.OpenWindow(WindowOptions{
+							Title: "BlockModal", Width: 200, Height: 100,
+							Kind: WindowKindDialog, Modal: WindowModalityApplication,
+						}, emptyView())
+						ph := (*platformHandler)(win.rt)
+						ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: bPt.X, Y: bPt.Y})
+						ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: bPt.X, Y: bPt.Y, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: bPt.X, Y: bPt.Y, Clicks: 1})
+					}),
+					Button("btn-b", "B").Width(100).Height(32).OnClick(func(*Cx) { bClicks++ }),
+					Button("btn-c", "C").Width(100).Height(32).OnClick(func(*Cx) { cClicks++ }),
+				)
+			}))
+			defer win.Close()
+			rt := win.rt
+			rt.produceFrame(true)
+
+			bPt = stage1ElementCenter(t, rt, "root/btn-b")
+			ph := (*platformHandler)(rt)
+
+			stage5DispatchClick(t, rt, "root/btn-hide")
+			if !rt.hidden || bClicks != 0 || len(rt.pendingInputs) != 0 {
+				t.Fatalf("hidden FIFO gate leaked click or queue: hidden=%v b=%d q=%d", rt.hidden, bClicks, len(rt.pendingInputs))
+			}
+			win.Activate()
+			if rt.hidden {
+				t.Fatal("expected window active after Activate")
+			}
+			stage5DispatchClick(t, rt, "root/btn-c")
+			if bClicks != 0 || cClicks != 1 {
+				t.Fatalf("after unhide expected b=0 c=1, got b=%d c=%d", bClicks, cClicks)
+			}
+
+			bClicks, cClicks = 0, 0
+			stage5DispatchClick(t, rt, "root/btn-modal")
+			if !rt.isModalBlocked() || bClicks != 0 || len(rt.pendingInputs) != 0 {
+				t.Fatalf("modal FIFO gate leaked click or queue: blocked=%v b=%d q=%d", rt.isModalBlocked(), bClicks, len(rt.pendingInputs))
+			}
+			modalWin.Close()
+			_ = ph
+			stage5DispatchClick(t, rt, "root/btn-c")
+			if bClicks != 0 || cClicks != 1 {
+				t.Fatalf("after modal close expected b=0 c=1, got b=%d c=%d", bClicks, cClicks)
+			}
+		}
+
+		// Subcase B: overflow preserves deferredFrame scheduling & RequestFrame while clearing capture.
+		{
+			p := &frameSpyPlatform{}
+			app := stage1NewApp(t, p)
+			defer app.shutdown()
+
+			var errs int
+			app.OnError(func(error) { errs++ })
+
+			var sig Value[int]
+			var boxPt Point
+			var rt *windowRuntime
+			triggered := false
+
+			win := app.OpenWindow(WindowOptions{Title: "OverflowFrame", Width: 240, Height: 160}, newView(func(cx *Cx) Element {
+				label := "clean"
+				if sig.Get(cx) > 0 {
+					label = "dirty"
+				}
+				return Div().ID("root").Width(240).Height(160).Column().Child(
+					Div().ID("drag-box").Width(120).Height(80).
+						OnClick(func(*Cx) {}).
+						OnPointerMove(func(cx *Cx, _ PointerEvent) {
+							if rt != nil && rt.captureID() == "root/drag-box" && !triggered {
+								triggered = true
+								sig.Set(1)
+								ph := (*platformHandler)(rt)
+								for range maxPendingInputsCap + 1 {
+									ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: boxPt.X + 2, Y: boxPt.Y + 2})
+								}
+							}
+						}),
+					Text(label).ID("lbl"),
+				)
+			}))
+			defer win.Close()
+			rt = win.rt
+			rt.produceFrame(true)
+
+			boxPt = stage1ElementCenter(t, rt, "root/drag-box")
+			ph := (*platformHandler)(rt)
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: boxPt.X, Y: boxPt.Y})
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: boxPt.X, Y: boxPt.Y, Clicks: 1})
+			if rt.captureID() != "root/drag-box" {
+				t.Fatalf("expected capture before overflow, got %q", rt.captureID())
+			}
+			// Consume press-dirty frame so the next Move observes !needsFrame before overflowing.
+			rt.produceFrame(true)
+
+			spyWin := p.spyWins[0]
+			spyWin.frameRequests = 0
+			errs = 0
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: boxPt.X + 4, Y: boxPt.Y + 4})
+
+			if !triggered || errs != 1 || rt.captureID() != "" || !rt.needsFrame || spyWin.frameRequests != 1 {
+				t.Fatalf("overflow swallowed deferred frame or left capture: triggered=%v errs=%d cap=%q needsFrame=%v reqs=%d",
+					triggered, errs, rt.captureID(), rt.needsFrame, spyWin.frameRequests)
+			}
+		}
+
+		// Subcase C: overflow OnError panic during busy externalDragDrop still closes FilesPackage.
+		{
+			p := &frameSpyPlatform{}
+			app := stage1NewApp(t, p)
+			defer app.shutdown()
+
+			app.OnError(func(error) { panic("overflow-boom") })
+
+			var rt *windowRuntime
+			var dstPt Point
+			fhDrop := &dndCloseFileHandle{path: "/tmp/stage5_panic_drop.txt"}
+			var panicVal any
+			var dropOp DropOperation
+			ranBusyDrop := false
+
+			win := app.OpenWindow(WindowOptions{Title: "DropOverflowPanic", Width: 240, Height: 160}, newView(func(*Cx) Element {
+				return Div().ID("root").Width(240).Height(160).Child(
+					Div().ID("dst").Width(180).Height(120).
+						OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+							if !e.Leave && !ranBusyDrop {
+								ranBusyDrop = true
+								ph := (*platformHandler)(rt)
+								for range maxPendingInputsCap {
+									ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dstPt.X + 1, Y: dstPt.Y + 1})
+								}
+								func() {
+									defer func() { panicVal = recover() }()
+									dropOp = rt.externalDragDrop(dstPt, DataFormatFiles, DropCopy, FilesPackage(fhDrop))
+								}()
+							}
+							return DropCopy
+						}).
+						OnExternalDrop(DataFormatFiles, func(*Cx, ExternalDropEvent) bool { return false }),
+				)
+			}))
+			defer win.Close()
+			rt = win.rt
+			rt.produceFrame(true)
+
+			dstPt = stage1ElementCenter(t, rt, "root/dst")
+			_ = rt.externalDragMove(dstPt, DataFormatFiles, DropCopy)
+
+			if !ranBusyDrop || panicVal == nil || dropOp != DropNone || fhDrop.closed != 1 {
+				t.Fatalf("busy externalDragDrop leaked FilesPackage across overflow panic: ran=%v panic=%v op=%v closed=%d",
+					ranBusyDrop, panicVal, dropOp, fhDrop.closed)
+			}
+		}
+	})
+
+	t.Run("BusyExternalDragLeaveSameIDReplaceAndUnmount", func(t *testing.T) {
+		for _, mode := range []string{"replace-same-id", "unmount"} {
+			p := &frameSpyPlatform{}
+			app := stage1NewApp(t, p)
+
+			gen := 1
+			showDst := true
+			leaveInBuild := false
+			leaveRanInBuild := false
+			var leavesG1, leavesG2 int
+			var rt *windowRuntime
+
+			var v View
+			v = newView(func(*Cx) Element {
+				if leaveInBuild {
+					leaveInBuild = false
+					leaveRanInBuild = true
+					rt.externalDragLeave()
+				}
+				root := Div().ID("root").Width(260).Height(160).Column()
+				if showDst {
+					curGen := gen
+					root.Child(
+						Div().ID("dst").Width(180).Height(90).
+							OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+								if e.Leave {
+									if curGen == 1 {
+										leavesG1++
+									} else {
+										leavesG2++
+									}
+									return DropNone
+								}
+								return DropCopy
+							}).
+							OnExternalDrop(DataFormatFiles, func(*Cx, ExternalDropEvent) bool { return false }),
+					)
+				}
+				return root
+			})
+			win := app.OpenWindow(WindowOptions{Title: "ExtLeaveFreeze", Width: 260, Height: 160}, v)
+			rt = win.rt
+			rt.produceFrame(true)
+
+			dstPt := stage1ElementCenter(t, rt, "root/dst")
+			_ = rt.externalDragMove(dstPt, DataFormatFiles, DropCopy)
+
+			if mode == "replace-same-id" {
+				gen = 2
+			} else {
+				showDst = false
+			}
+			leaveInBuild = true
+			rt.invalidate(v)
+			rt.discreteInputPending = true
+
+			ph := (*platformHandler)(rt)
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 250, Y: 150, Clicks: 1})
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: 250, Y: 150, Clicks: 1})
+
+			if !leaveRanInBuild || leavesG1 != 1 || leavesG2 != 0 || rt.interact.dnd != nil {
+				t.Fatalf("%s busy externalDragLeave delivery mismatch: buildLeave=%v leavesG1=%d leavesG2=%d dnd=%+v",
+					mode, leaveRanInBuild, leavesG1, leavesG2, rt.interact.dnd)
+			}
+			win.Close()
+			app.shutdown()
+		}
+	})
+
+	t.Run("ModalRetiresWebViewCompositionPureZeroOutbound", func(t *testing.T) {
+		cw := newHeadlessCompositedWindow()
+		var modalWin *Window
+		armTrigger := false
+		movedToTrigger := false
+
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Size(360).
+				OnPointerMove(func(cx *Cx, _ PointerEvent) {
+					if armTrigger && !movedToTrigger {
+						movedToTrigger = true
+						modalWin = cx.App().OpenWindow(WindowOptions{
+							Title: "WebModal", Width: 180, Height: 100,
+							Kind: WindowKindDialog, Modal: WindowModalityApplication,
+						}, emptyView())
+					}
+				}).
+				Child(WebView("wv").Width(240).Height(160))
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 360, verifyIncremental: true, compositedHost: cw})
+		defer h.Close()
+
+		h.Focus("root/wv")
+		wvPt := mustBounds(t, h, "root/wv").Center()
+		var queriesDuringPureRetire, imesDuringPureRetire int
+		var planCompID, planHoverID string
+		h.do(func() {
+			(*platformHandler)(h.w).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvPt.X, Y: wvPt.Y})
+			h.w.preeditInput("中文", 6)
+			cw.resetForwarded()
+			cw.supportQueries = 0
+			cw.compositedQueries = 0
+			plan := h.w.retireAllInternal(retireModalBlock)
+			queriesDuringPureRetire = cw.supportQueries + cw.compositedQueries
+			imesDuringPureRetire = len(cw.imes)
+			planCompID = plan.hostCompositionID
+			planHoverID = plan.hostLeaveID
+			h.w.deliverTeardownHostIMEAndTextInput(&plan, 0)
+			h.w.deliverHostLeavePlan(&plan, 0, 0)
+		})
+		if queriesDuringPureRetire != 0 || imesDuringPureRetire != 0 {
+			t.Fatalf("retireAllInternal made outbound queries/IMEs during pure retirement: queries=%d imes=%d",
+				queriesDuringPureRetire, imesDuringPureRetire)
+		}
+		if planCompID != "root/wv" || planHoverID != "root/wv" {
+			t.Fatalf("retireAllInternal did not freeze host plans: comp=%q hover=%q", planCompID, planHoverID)
+		}
+
+		// Re-establish WebView focus, hover and preedit, then open a real modal mid-input.
+		h.Focus("root/wv")
+		h.do(func() {
+			(*platformHandler)(h.w).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvPt.X, Y: wvPt.Y})
+			h.w.preeditInput("中文", 6)
+			cw.resetForwarded()
+			armTrigger = true
+			(*platformHandler)(h.w).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvPt.X + 4, Y: wvPt.Y})
+		})
+		h.nextFrame()
+
+		var didTrigger, stillComposing bool
+		var gotIMEs []headlessHostIME
+		h.do(func() {
+			didTrigger = movedToTrigger
+			stillComposing = h.w.composing
+			gotIMEs = append([]headlessHostIME(nil), cw.imes...)
+		})
+
+		if !didTrigger {
+			t.Fatal("OnPointerMove trigger did not fire")
+		}
+		if stillComposing {
+			t.Fatal("w.composing stayed true after modal block")
+		}
+		if len(gotIMEs) != 1 || gotIMEs[0].id != "root/wv" || gotIMEs[0].ev.Kind != platform.HostIMEPreedit || gotIMEs[0].ev.Text != "" {
+			t.Fatalf("expected HostIMEPreedit end on root/wv, got %+v", gotIMEs)
+		}
+
+		h.do(func() {
+			if modalWin != nil {
+				modalWin.Close()
+			}
+		})
+		h.Settle()
+		noErrors(t, h)
+	})
+
+	t.Run("HiddenWindowSplitAgentResizeAndMidCancel", func(t *testing.T) {
+		var size float32 = 100
+		var resizeEnds int
+		var hideInResize, modalInResize bool
+		var modalWin *Window
+
+		v := newView(func(*Cx) Element {
+			return Split("w",
+				Pane("a", nil).Size(size).MinSize(40).MaxSize(200).
+					OnResize(func(cx *Cx, val float32) {
+						size = val
+						if hideInResize {
+							hideInResize = false
+							cx.Window().Hide()
+						}
+						if modalInResize {
+							modalInResize = false
+							modalWin = cx.App().OpenWindow(WindowOptions{
+								Title: "SplitModal", Width: 180, Height: 100,
+								Kind: WindowKindDialog, Modal: WindowModalityApplication,
+							}, emptyView())
+						}
+					}).
+					OnResizeEnd(func(*Cx, float32) { resizeEnds++ }),
+				Pane("b", nil),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 120})
+		defer h.Close()
+
+		h.Run(func(a *App) { a.SetAgentHiddenWindowCapability(Mutate) })
+		h.Window().Hide()
+		h.Settle()
+
+		runSetValue := func(px string) *agent.Error {
+			var actErr *agent.Error
+			h.do(func() {
+				sess := &agentSession{app: h.app, granted: Mutate, hello: true, out: func(agent.Response) {}}
+				_, actErr = sess.act(h.w, agent.ActParams{
+					Window: h.w.id,
+					Rev:    h.w.semRev,
+					Target: "w/a-divider",
+					Op:     agent.OpSetValue,
+					Value:  json.RawMessage(px),
+				})
+			})
+			h.Settle()
+			return actErr
+		}
+
+		if err := runSetValue(`"140"`); err != nil {
+			t.Fatalf("hidden idle split OpSetValue failed: %v", err)
+		}
+		if size != 140 || resizeEnds != 1 {
+			t.Fatalf("hidden idle split OpSetValue size=%v ends=%d, want 140 and 1", size, resizeEnds)
+		}
+
+		// Opening a modal inside OnResize while hidden must cancel OnResizeEnd.
+		modalInResize = true
+		if err := runSetValue(`"160"`); err != nil {
+			t.Fatalf("hidden split modal-interrupt OpSetValue failed: %v", err)
+		}
+		if resizeEnds != 1 {
+			t.Fatalf("expected OnResizeEnd canceled on modal block during split adjustment, ends=%d", resizeEnds)
+		}
+		h.do(func() {
+			if modalWin != nil {
+				modalWin.Close()
+			}
+		})
+		h.Settle()
+
+		// Hiding a visible window inside OnResize must cancel OnResizeEnd via hideGeneration.
+		h.Window().Activate()
+		h.Settle()
+		hideInResize = true
+		if err := runSetValue(`"120"`); err != nil {
+			t.Fatalf("visible split hide-interrupt OpSetValue failed: %v", err)
+		}
+		if resizeEnds != 1 {
+			t.Fatalf("expected OnResizeEnd canceled on window Hide during split adjustment, ends=%d", resizeEnds)
+		}
+		noErrors(t, h)
 	})
 }

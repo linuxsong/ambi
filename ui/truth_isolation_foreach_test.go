@@ -1590,7 +1590,7 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 			return cm
 		}
 
-		// Exact reuseWhole proof (N02): invalidate root so Pass 1 enters Embed(listView),
+		// Exact reuseWhole proof: invalidate root so Pass 1 enters Embed(listView),
 		// keeping listView clean, and sample all reuseWhole/keepView invariants inside OnSizeChange
 		// before switching proxy.target to modelB.
 		t.Run("ExactReuseWholePass1Pass2SwitchesToB", func(t *testing.T) {
@@ -1775,7 +1775,7 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 			}
 		})
 
-		// Parent reusePath fixture (N11): root never dirties, ChildA invalidates
+		// Parent reusePath fixture: root never dirties, ChildA invalidates
 		// forcing root.pathTodo while ChildB (listView) is kept without visit in Pass 1 and
 		// silently switches proxy -> modelB for Pass 2 (where ChildA again invalidates -> pathTodo rejects).
 		t.Run("ParentReusePathSkippedChildBSwitchesToB", func(t *testing.T) {
@@ -1828,14 +1828,14 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 					root0, rootRenders, list0, listRenders)
 			}
 			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B0" {
-				t.Fatalf("N11 switched k0 = %q, want B0", got)
+				t.Fatalf("reusePath switched k0 = %q, want B0", got)
 			}
 			if got := truthFindNode(h, "root/list-host/fe/k1/lbl").text; got != "B1" {
-				t.Fatalf("N11 switched k1 = %q, want B1", got)
+				t.Fatalf("reusePath switched k1 = %q, want B1", got)
 			}
 		})
 
-		// N05 A -> B -> A across 3 passes, verified under both reuseWhole Pass 1 and row-update Pass 1.
+		// Switch A -> B -> A across 3 passes, verified under both reuseWhole Pass 1 and row-update Pass 1.
 		for _, reuseWholePass1 := range []bool{false, true} {
 			suffix := "with_pass1_row_update"
 			if reuseWholePass1 {
@@ -2330,7 +2330,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				t.Fatal("OnSizeChange did not fire during initial frame layout")
 			}
 			if got := truthFindNode(h, "root/fe/k0/lbl").text; got != "B:k0" {
-				t.Fatalf("N01 text = %q, want B:k0", got)
+				t.Fatalf("switched list text = %q, want B:k0", got)
 			}
 			var subErr string
 			h.do(func() {
@@ -2387,10 +2387,10 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			h.Settle()
 			noErrors(t, h)
 			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B:k0" {
-				t.Fatalf("N03 switched k0 = %q, want B:k0", got)
+				t.Fatalf("unnotified switched k0 = %q, want B:k0", got)
 			}
 			if got := truthFindNode(h, "root/list-host/fe/k1/lbl").text; got != "B:k1" {
-				t.Fatalf("N03 switched k1 = %q, want B:k1", got)
+				t.Fatalf("unnotified switched k1 = %q, want B:k1", got)
 			}
 		})
 
@@ -2442,13 +2442,13 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 					h.Settle()
 					noErrors(t, h)
 					if got := truthFindNode(h, "root/list-host/fe/b0/lbl").text; got != "B:b0" {
-						t.Fatalf("N04 switched b0 = %q, want B:b0", got)
+						t.Fatalf("rebuilt key-changed row b0 = %q, want B:b0", got)
 					}
 					if got := truthFindNode(h, "root/list-host/fe/b2/lbl").text; got != "B:b2" {
-						t.Fatalf("N04 switched b2 = %q, want B:b2", got)
+						t.Fatalf("rebuilt key-changed row b2 = %q, want B:b2", got)
 					}
 					if n := truthFindNode(h, "root/list-host/fe/k0/lbl"); n != nil {
-						t.Fatalf("stale k0 node retained after N04 switch: %+v", n)
+						t.Fatalf("stale k0 node retained after key-set switch: %+v", n)
 					}
 				})
 			}
@@ -2699,7 +2699,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 							calls, innerProxy.notifierCalls, innerProxy.lenCalls)
 					}
 					if got := truthFindNode(h, "root/list-host/outer-fe/keep/lbl").text; got != "OutB:keep" {
-						t.Fatalf("N09 surviving row text = %q, want OutB:keep", got)
+						t.Fatalf("outer-switched surviving row text = %q, want OutB:keep", got)
 					}
 				})
 			}
@@ -2772,7 +2772,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				t.Fatalf("innerAdapterCallsAfterDetach = %d, want 0", calls)
 			}
 			if got := truthFindNode(h, "root/outer-fe/keep/lbl").text; got != "Out:keep" {
-				t.Fatalf("N10 surviving row = %q, want Out:keep", got)
+				t.Fatalf("surviving row = %q, want Out:keep", got)
 			}
 			var innerErr string
 			h.do(func() {
@@ -2792,7 +2792,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				t.Fatal(innerErr)
 			}
 			if !h.w.verifyNotify && keepBuilds != keepBeforeRemove {
-				t.Fatalf("N10 kept row rebuilt unexpectedly on remove: %d -> %d", keepBeforeRemove, keepBuilds)
+				t.Fatalf("kept row rebuilt unexpectedly on remove: %d -> %d", keepBeforeRemove, keepBuilds)
 			}
 
 			// Subsequent unrelated & structural updates must not re-consume dropCache or duplicate keep builds.
@@ -2800,7 +2800,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			h.Settle()
 			noErrors(t, h)
 			if got := truthFindNode(h, "root/sib").text; got != "1" {
-				t.Fatalf("N10 sib update = %q, want 1", got)
+				t.Fatalf("sib update = %q, want 1", got)
 			}
 			h.do(func() {
 				outerM.items = append(outerM.items, customRingItem{id: "n2", text: "Out:n2"})
@@ -2809,10 +2809,10 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			h.Settle()
 			noErrors(t, h)
 			if !h.w.verifyNotify && keepBuilds != keepBeforeRemove {
-				t.Fatalf("N10 kept row had unexpected/duplicate builds after subsequent updates: %d -> %d", keepBeforeRemove, keepBuilds)
+				t.Fatalf("kept row had unexpected/duplicate builds after subsequent updates: %d -> %d", keepBeforeRemove, keepBuilds)
 			}
 			if got := truthFindNode(h, "root/outer-fe/n2/lbl").text; got != "Out:n2" {
-				t.Fatalf("N10 inserted n2 = %q, want Out:n2", got)
+				t.Fatalf("inserted n2 = %q, want Out:n2", got)
 			}
 		})
 
@@ -2864,10 +2864,10 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				t.Fatalf("kept outer row r1 Build re-ran unexpectedly (%d -> %d)", r1Before, r1OuterBuilds)
 			}
 			if got := truthFindNode(h, "root/outer-fe/r0/lbl").text; got != "r0-upd" {
-				t.Fatalf("N12 updated row text = %q, want r0-upd", got)
+				t.Fatalf("updated row text = %q, want r0-upd", got)
 			}
 			if got := truthFindNode(h, "root/outer-fe/r1/r1-wrap/inner-fe/b1/sub-lbl").text; got != "InB:b1" {
-				t.Fatalf("N12 inner switch text = %q, want InB:b1", got)
+				t.Fatalf("sibling row inner switch text = %q, want InB:b1", got)
 			}
 		})
 
@@ -2928,10 +2928,10 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				t.Fatalf("kept outer row r0 Build re-ran unexpectedly on splice (%d -> %d)", r0Before, r0OuterBuilds)
 			}
 			if got := truthFindNode(h, "root/outer-fe/r0/keep-box/inner-fe/k1/sub-lbl").text; got != "KeepB:k1" {
-				t.Fatalf("N13 kept row inner switch text = %q, want KeepB:k1", got)
+				t.Fatalf("kept row inner switch text = %q, want KeepB:k1", got)
 			}
 			if got := truthFindNode(h, "root/outer-fe/added/lbl").text; got != "new:added" {
-				t.Fatalf("N13 added row = %q, want new:added", got)
+				t.Fatalf("added row = %q, want new:added", got)
 			}
 		})
 
@@ -3181,10 +3181,10 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			h.Settle()
 			noErrors(t, h)
 			if got := truthFindNode(h, "root/wrap-b/sib-b").text; got != "77" {
-				t.Fatalf("N13c sibling view text = %q, want 77 (sibling invalidation lost)", got)
+				t.Fatalf("sibling view text = %q, want 77 (sibling invalidation lost)", got)
 			}
 			if got := truthFindNode(h, "root/wrap-a/shared/outer-fe/r0/keep-box/inner-fe/k1/sub-lbl").text; got != "KB:k1" {
-				t.Fatalf("N13c shared outer splice/inner switch text = %q, want KB:k1", got)
+				t.Fatalf("shared outer splice/inner switch text = %q, want KB:k1", got)
 			}
 		})
 
@@ -3479,13 +3479,13 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				t.Fatal("expected Pass 1 OnSizeChange switch to execute")
 			}
 			if calls := innerDropProxy.notifierCalls + innerDropProxy.lenCalls; calls != 0 {
-				t.Fatalf("N14 deleted row inner proxy accessed: calls=%d", calls)
+				t.Fatalf("deleted row inner proxy accessed: calls=%d", calls)
 			}
 			if got := truthFindNode(h, "root/list-host/outer-fe/k0/k0-box/inner-fe/i1/sub-lbl").text; got != "IK_B:i1" {
-				t.Fatalf("N14 kept overlap k0 inner = %q, want IK_B:i1", got)
+				t.Fatalf("kept overlap k0 inner = %q, want IK_B:i1", got)
 			}
 			if got := truthFindNode(h, "root/list-host/outer-fe/k2/lbl").text; got != "OutB:k2" {
-				t.Fatalf("N14 new key k2 = %q, want OutB:k2", got)
+				t.Fatalf("new key k2 = %q, want OutB:k2", got)
 			}
 		})
 
@@ -3565,13 +3565,13 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			})
 			h.Settle()
 			if recErrs := h.Errors()[errCursor:]; len(recErrs) != 0 {
-				t.Fatalf("N16 recovery error: %v", recErrs)
+				t.Fatalf("sibling recovery error: %v", recErrs)
 			}
 			if !h.w.verifyNotify && ownerRenders != ownerRenders0 {
-				t.Fatalf("N16 ownerView re-rendered unexpectedly (%d -> %d)", ownerRenders0, ownerRenders)
+				t.Fatalf("ownerView re-rendered unexpectedly (%d -> %d)", ownerRenders0, ownerRenders)
 			}
 			if !h.w.verifyNotify && sibRowBuilds != sibBuilds0 {
-				t.Fatalf("N16 sibling ForEach rows rebuilt unexpectedly (%d -> %d)", sibBuilds0, sibRowBuilds)
+				t.Fatalf("sibling ForEach rows rebuilt unexpectedly (%d -> %d)", sibBuilds0, sibRowBuilds)
 			}
 			var outErr string
 			h.do(func() {
@@ -3583,10 +3583,10 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				t.Fatal(outErr)
 			}
 			if got := truthFindNode(h, "root/owner-host/fe-a/k0/lbl").text; got != "B:k0" {
-				t.Fatalf("N16 fe-a text = %q, want B:k0", got)
+				t.Fatalf("fe-a text = %q, want B:k0", got)
 			}
 			if got := truthFindNode(h, "root/owner-host/fe-b/s0/lbl").text; got != "sib:s0" {
-				t.Fatalf("N16 sibling fe-b text = %q, want sib:s0", got)
+				t.Fatalf("sibling fe-b text = %q, want sib:s0", got)
 			}
 		})
 
@@ -3628,13 +3628,13 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			h.Settle()
 			noErrors(t, h)
 			if !h.w.verifyNotify && listRenders != renders0 {
-				t.Fatalf("N17 listView unexpectedly re-rendered (%d -> %d)", renders0, listRenders)
+				t.Fatalf("listView unexpectedly re-rendered (%d -> %d)", renders0, listRenders)
 			}
 			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "B:k0" {
-				t.Fatalf("N17 switched k0 = %q, want B:k0", got)
+				t.Fatalf("silent-switched k0 = %q, want B:k0", got)
 			}
 			if got := truthFindNode(h, "root/sib").text; got != "1" {
-				t.Fatalf("N17 sib text = %q, want 1", got)
+				t.Fatalf("sib text = %q, want 1", got)
 			}
 		})
 
@@ -3673,10 +3673,10 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			h.Settle()
 			errs := h.Errors()[errCursor:]
 			if len(errs) != 1 || errs[0].Error() != "ui: panic while building frame: boom broken notifier path" {
-				t.Fatalf("N18 path check swallowed or altered panic: %v", errs)
+				t.Fatalf("path check swallowed or altered panic: %v", errs)
 			}
 			if proxy.notifierCalls == 0 {
-				t.Fatal("N18 step 1 did not probe notifier along path check")
+				t.Fatal("step 1 did not probe notifier along path check")
 			}
 			errCursor += len(errs)
 
@@ -3687,7 +3687,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			})
 			h.Settle()
 			if rec1Errs := h.Errors()[errCursor:]; len(rec1Errs) != 0 {
-				t.Fatalf("N18 cache restore failed: %v", rec1Errs)
+				t.Fatalf("cache restore failed: %v", rec1Errs)
 			}
 			var buildReady bool
 			h.do(func() {
@@ -3696,7 +3696,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				buildReady = le != nil && le.build != nil && re != nil && re.build != nil
 			})
 			if !buildReady {
-				t.Fatal("N18 expected warm listView/root build caches before reuseView check")
+				t.Fatal("expected warm listView/root build caches before reuseView check")
 			}
 
 			// 3) Trigger root rebuild while listView cache is warm -> reuseView checks notifier and panics cleanly.
@@ -3708,10 +3708,10 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			h.Settle()
 			errs = h.Errors()[errCursor:]
 			if len(errs) != 1 || errs[0].Error() != "ui: panic while building frame: boom broken notifier whole" {
-				t.Fatalf("N18 whole check swallowed or altered panic: %v", errs)
+				t.Fatalf("whole check swallowed or altered panic: %v", errs)
 			}
 			if proxy.notifierCalls == 0 {
-				t.Fatal("N18 step 3 did not probe notifier during reuseView")
+				t.Fatal("step 3 did not probe notifier during reuseView")
 			}
 			errCursor += len(errs)
 
@@ -3722,13 +3722,13 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			})
 			h.Settle()
 			if recErrs := h.Errors()[errCursor:]; len(recErrs) != 0 {
-				t.Fatalf("N18 recovery failed: %v", recErrs)
+				t.Fatalf("recovery failed: %v", recErrs)
 			}
 			if got := truthFindNode(h, "root/list-host/fe/k0/lbl").text; got != "A:k0" {
-				t.Fatalf("N18 recovered text = %q, want A:k0", got)
+				t.Fatalf("recovered text = %q, want A:k0", got)
 			}
 			if got := truthFindNode(h, "root/sib").text; got != "1" {
-				t.Fatalf("N18 recovered sib = %q, want 1", got)
+				t.Fatalf("recovered sib = %q, want 1", got)
 			}
 		})
 	})

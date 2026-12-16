@@ -2319,31 +2319,7 @@ func (w *windowRuntime) resetBuildCaches() {
 			}
 		}
 	}
-	for _, s := range w.forEaches {
-		if s.committedBuilt.build != nil {
-			w.staleView(s.committedBuilt.build)
-			s.committedBuilt.build = nil
-		}
-		for _, row := range s.committedRows {
-			if row.committedCache != nil {
-				w.staleView(row.committedCache)
-				row.committedCache = nil
-			}
-			if row.committedBuilt.build != nil {
-				w.staleView(row.committedBuilt.build)
-				row.committedBuilt.build = nil
-			}
-			row.committedNode = nil
-			row.stagedNode = nil
-			row.stagedCache = nil
-		}
-	}
-	for _, s := range w.skipSlots {
-		if s.committedComp.build != nil {
-			w.staleView(s.committedComp.build)
-			s.committedComp.build = nil
-		}
-	}
+	w.clearCommittedSlotCaches()
 	for _, st := range w.states {
 		st.scroller = nil
 		st.staleReaders()
@@ -2528,8 +2504,51 @@ func (w *windowRuntime) clearStagedCandidatesOnClose() {
 	w.stagedSkips = nil
 }
 
+func (w *windowRuntime) clearCommittedSlotCaches() {
+	for _, s := range w.forEaches {
+		if s == nil {
+			continue
+		}
+		if s.committedBuilt.build != nil {
+			w.staleView(s.committedBuilt.build)
+			s.committedBuilt.build = nil
+		}
+		for _, row := range s.committedRows {
+			if row == nil {
+				continue
+			}
+			if row.committedCache != nil {
+				w.staleView(row.committedCache)
+				row.committedCache = nil
+			}
+			if row.committedBuilt.build != nil {
+				w.staleView(row.committedBuilt.build)
+				row.committedBuilt.build = nil
+			}
+			row.committedNode = nil
+			row.stagedNode = nil
+			row.stagedCache = nil
+		}
+	}
+	for _, s := range w.skipSlots {
+		if s == nil {
+			continue
+		}
+		if s.committedComp.build != nil {
+			w.staleView(s.committedComp.build)
+			s.committedComp.build = nil
+		}
+	}
+}
+
 func (w *windowRuntime) clearComponentLifecycleOnClose() {
 	w.clearStagedCandidatesOnClose()
+	w.clearCommittedSlotCaches()
+	for _, s := range w.forEaches {
+		if s != nil {
+			s.savedBuilt.build = nil
+		}
+	}
 	w.resetCompTx()
 	w.newComponents = nil
 	w.dynamicComponents = nil
@@ -2541,6 +2560,9 @@ func (w *windowRuntime) clearComponentLifecycleOnClose() {
 	w.componentSites = nil
 	w.forEaches = nil
 	w.stagedForEaches = nil
+	w.notifyTwins = nil
+	w.compTwins = nil
+	w.compOrders = nil
 }
 
 func (w *windowRuntime) isCompCleared(e *viewEntry, c Element) bool {

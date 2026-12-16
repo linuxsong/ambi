@@ -1263,29 +1263,29 @@ func TestWithThemeForEachAfterFullBuildFailureAllowsRepaintVerify(t *testing.T) 
 	}
 }
 
-type v07PlainValueComp struct {
+type themeNestedPlainValueComp struct {
 	ComponentBase
 	val  *Value[string]
 	ext  *string
 	hits *int
 }
 
-func (c *v07PlainValueComp) Build(cx *Cx) Element {
+func (c *themeNestedPlainValueComp) Build(cx *Cx) Element {
 	*c.hits++
 	return Text(c.val.Get(cx) + ":" + *c.ext).ID("plain-lbl")
 }
 
-type v11SwapKeyedModel struct {
+type swapKeyedRowModel struct {
 	ModelNotifier
 	items []string
 	vers  []uint64
 }
 
-func (m *v11SwapKeyedModel) Len() int                  { return len(m.items) }
-func (m *v11SwapKeyedModel) Key(i int) string          { return m.items[i] }
-func (m *v11SwapKeyedModel) Item(i int) string         { return m.items[i] }
-func (m *v11SwapKeyedModel) rowVersionAt(i int) uint64 { return m.vers[i] }
-func (m *v11SwapKeyedModel) indexByRowKey(k string, hint int) int {
+func (m *swapKeyedRowModel) Len() int                  { return len(m.items) }
+func (m *swapKeyedRowModel) Key(i int) string          { return m.items[i] }
+func (m *swapKeyedRowModel) Item(i int) string         { return m.items[i] }
+func (m *swapKeyedRowModel) rowVersionAt(i int) uint64 { return m.vers[i] }
+func (m *swapKeyedRowModel) indexByRowKey(k string, hint int) int {
 	if hint >= 0 && hint < len(m.items) && m.items[hint] == k {
 		return hint
 	}
@@ -1297,14 +1297,14 @@ func (m *v11SwapKeyedModel) indexByRowKey(k string, hint int) int {
 	return -1
 }
 
-type v11NotifierProxyModel struct {
+type notifierProxyListModel struct {
 	target ListModel[string]
 }
 
-func (p *v11NotifierProxyModel) Len() int          { return p.target.Len() }
-func (p *v11NotifierProxyModel) Key(i int) string  { return p.target.Key(i) }
-func (p *v11NotifierProxyModel) Item(i int) string { return p.target.Item(i) }
-func (p *v11NotifierProxyModel) modelNotifier() *ModelNotifier {
+func (p *notifierProxyListModel) Len() int          { return p.target.Len() }
+func (p *notifierProxyListModel) Key(i int) string  { return p.target.Key(i) }
+func (p *notifierProxyListModel) Item(i int) string { return p.target.Item(i) }
+func (p *notifierProxyListModel) modelNotifier() *ModelNotifier {
 	if om, ok := p.target.(observableListModel); ok {
 		return om.modelNotifier()
 	}
@@ -1312,7 +1312,7 @@ func (p *v11NotifierProxyModel) modelNotifier() *ModelNotifier {
 }
 
 func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
-	t.Run("V05_PlainForEachDoubleFailZeroUnchangedRowRebuildOnRecover", func(t *testing.T) {
+	t.Run("PlainForEachDoubleFailZeroUnchangedRowRebuildOnRecover", func(t *testing.T) {
 		m := NewModel(func(it string) string { return it }, "r0")
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x112233))
@@ -1322,7 +1322,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		canvasView := newView(func(*Cx) Element {
 			return Canvas(func(p *Painter) {
 				if failCanvas.Load() {
-					panic("boom v05 canvas")
+					panic("boom plain foreach canvas")
 				}
 				p.FillRect(0, 0, 16, 16, paintColor.Get(p))
 			}).ID("cv").Size(16)
@@ -1354,7 +1354,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 			h.do(func() { h.w.invalidate(canvasView) })
 			h.Settle()
 			newErrs := h.Errors()[errCursor:]
-			if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom v05 canvas" {
+			if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom plain foreach canvas" {
 				t.Fatalf("unexpected failure errors: %v", newErrs)
 			}
 			errCursor += len(newErrs)
@@ -1400,8 +1400,8 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		}
 	})
 
-	t.Run("V07_WithThemeForEachNestedPlainValueComponentDoesNotMisuseCandidate", func(t *testing.T) {
-		setupV07DoubleFail := func(t *testing.T) (
+	t.Run("WithThemeForEachNestedPlainValueComponentDoesNotMisuseCandidate", func(t *testing.T) {
+		setupThemeNestedPlainDoubleFail := func(t *testing.T) (
 			h *Headless,
 			root View,
 			paintColor *Value[Color],
@@ -1417,13 +1417,13 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 			paintCol.Set(RGB(0x112233))
 			extText := "A"
 			compHits := 0
-			plainComp := &v07PlainValueComp{val: &pv, ext: &extText, hits: &compHits}
+			plainComp := &themeNestedPlainValueComp{val: &pv, ext: &extText, hits: &compHits}
 			var failCv atomic.Bool
 
 			canvasView := newView(func(*Cx) Element {
 				return Canvas(func(p *Painter) {
 					if failCv.Load() {
-						panic("boom v07 plain")
+						panic("boom nested plain value")
 					}
 					p.FillRect(0, 0, 16, 16, paintCol.Get(p))
 				}).ID("cv").Size(16)
@@ -1466,7 +1466,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 			})
 			hh.Settle()
 			newErrs := hh.Errors()[cursor:]
-			if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom v07 plain" {
+			if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom nested plain value" {
 				t.Fatalf("expected failure 1 error, got %v", newErrs)
 			}
 			cursor += len(newErrs)
@@ -1478,7 +1478,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 			})
 			hh.Settle()
 			newErrs = hh.Errors()[cursor:]
-			if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom v07 plain" {
+			if len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom nested plain value" {
 				t.Fatalf("expected failure 2 error, got %v", newErrs)
 			}
 			cursor += len(newErrs)
@@ -1491,7 +1491,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		}
 
 		t.Run("AutoConvergesViaBlockedRepaint", func(t *testing.T) {
-			h, _, paintColor, failCanvas, _, errCursor := setupV07DoubleFail(t)
+			h, _, paintColor, failCanvas, _, errCursor := setupThemeNestedPlainDoubleFail(t)
 			defer h.Close()
 
 			// Natural paintColor update degrades via repaintBlocked to full build,
@@ -1521,7 +1521,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		})
 
 		t.Run("VerifierRejectsBypassedRepaint", func(t *testing.T) {
-			h, root, paintColor, failCanvas, presented0, errCursor := setupV07DoubleFail(t)
+			h, root, paintColor, failCanvas, presented0, errCursor := setupThemeNestedPlainDoubleFail(t)
 			defer h.Close()
 
 			// Whitebox bypass of repaintBlocked: verifier must still reject candidate "INIT:CAND"
@@ -1558,7 +1558,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		})
 	})
 
-	t.Run("V08_NonValueViewExplicitInvalidateRejectsErroneousRepaint", func(t *testing.T) {
+	t.Run("NonValueViewExplicitInvalidateRejectsErroneousRepaint", func(t *testing.T) {
 		runSubcase := func(t *testing.T, targetRenderInTape bool, useTryPaint bool) {
 			extText := "old"
 			var sibVal Value[int]
@@ -1664,7 +1664,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		t.Run("RepaintFrame_TargetRenderPresentInVerifyTape", func(t *testing.T) { runSubcase(t, true, false) })
 	})
 
-	t.Run("V10_UnnotifiedValueVersionBumpReportsObsoleteValueVersion", func(t *testing.T) {
+	t.Run("UnnotifiedValueVersionBumpReportsObsoleteValueVersion", func(t *testing.T) {
 		var txt Value[string]
 		txt.Set("v0")
 		var paintColor Value[Color]
@@ -1696,11 +1696,11 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		}
 	})
 
-	t.Run("V11_UnnotifiedModelNotifierKeysRowVersionRejectedOnRepaint", func(t *testing.T) {
+	t.Run("UnnotifiedModelNotifierKeysRowVersionRejectedOnRepaint", func(t *testing.T) {
 		t.Run("UnnotifiedNotifierSwitch", func(t *testing.T) {
 			mA := NewModel(func(it string) string { return it }, "r0")
 			mB := NewModel(func(it string) string { return it }, "r0")
-			proxy := &v11NotifierProxyModel{target: mA}
+			proxy := &notifierProxyListModel{target: mA}
 			var paintColor Value[Color]
 			paintColor.Set(RGB(0x112233))
 
@@ -1731,7 +1731,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		})
 
 		t.Run("UnnotifiedKeyOrderChange", func(t *testing.T) {
-			km := &v11SwapKeyedModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
+			km := &swapKeyedRowModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
 			var paintColor Value[Color]
 			paintColor.Set(RGB(0x112233))
 			root := newView(func(*Cx) Element {
@@ -1761,7 +1761,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		})
 
 		t.Run("UnnotifiedRowVersionChange", func(t *testing.T) {
-			km := &v11SwapKeyedModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
+			km := &swapKeyedRowModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
 			var paintColor Value[Color]
 			paintColor.Set(RGB(0x112233))
 			root := newView(func(*Cx) Element {
@@ -1791,7 +1791,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		})
 
 		t.Run("NilRowsUnnotifiedSwapOnRepaint", func(t *testing.T) {
-			km := &v11SwapKeyedModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
+			km := &swapKeyedRowModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
 			var paintColor Value[Color]
 			paintColor.Set(RGB(0x112233))
 			root := newView(func(*Cx) Element {
@@ -1819,7 +1819,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		})
 
 		t.Run("NilRowsUnnotifiedRemoveOnRepaint", func(t *testing.T) {
-			km := &v11SwapKeyedModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
+			km := &swapKeyedRowModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
 			var paintColor Value[Color]
 			paintColor.Set(RGB(0x112233))
 			root := newView(func(*Cx) Element {
@@ -1849,7 +1849,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		t.Run("NilRowsUnnotifiedMutationDuringFullBuild", func(t *testing.T) {
 			for _, op := range []string{"swap", "remove"} {
 				t.Run(op, func(t *testing.T) {
-					km := &v11SwapKeyedModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
+					km := &swapKeyedRowModel{items: []string{"k0", "k1"}, vers: []uint64{1, 1}}
 					var sibVal Value[int]
 					sibVal.Set(0)
 					sibView := newView(func(cx *Cx) Element {
@@ -1912,7 +1912,7 @@ func TestTruthIsolationRepaintVerifyRetryIsolation(t *testing.T) {
 		})
 	})
 
-	t.Run("V12_AnomalousForEachFullRebuildDetected", func(t *testing.T) {
+	t.Run("AnomalousForEachFullRebuildDetected", func(t *testing.T) {
 		m := NewModel(func(it string) string { return it }, "r0", "r1")
 		root := newView(func(*Cx) Element {
 			return Div().ID("root").Column().Child(
@@ -2061,7 +2061,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 
 				targetView := newView(func(cx *Cx) Element {
 					if failRender {
-						panic("boom r1 render panic")
+						panic("boom render panic")
 					}
 					return Text(extText).ID("tgt")
 				})
@@ -2132,7 +2132,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				viewA := newView(func(cx *Cx) Element {
 					return &boundaryCallback{build: func(*Cx) Element {
 						if failA {
-							panic("boom r2 viewA build")
+							panic("boom viewA build before B")
 						}
 						return Div().ID("a-ok").Size(10)
 					}}
@@ -2205,7 +2205,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				compVal.Set("c1")
 				extText := "init"
 				compHits := 0
-				plainComp := &v07PlainValueComp{val: &compVal, ext: &extText, hits: &compHits}
+				plainComp := &themeNestedPlainValueComp{val: &compVal, ext: &extText, hits: &compHits}
 				failA := false
 				var paintColor Value[Color]
 				paintColor.Set(RGB(0x112233))
@@ -2213,7 +2213,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				viewA := newView(func(cx *Cx) Element {
 					return &boundaryCallback{build: func(*Cx) Element {
 						if failA {
-							panic("boom r3 viewA build")
+							panic("boom viewA nested plain build")
 						}
 						return Div().ID("a-ok").Size(10)
 					}}
@@ -2297,7 +2297,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 						viewA := newView(func(cx *Cx) Element {
 							return &boundaryCallback{build: func(*Cx) Element {
 								if failA {
-									panic("boom r4")
+									panic("boom inner row build")
 								}
 								return Div().ID("a-ok").Size(10)
 							}}
@@ -2398,7 +2398,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				faultView := newView(func(cx *Cx) Element {
 					return Div().ID("fault-style").Size(16).PaintStyle(func(_ FrameClock, _ *Style) {
 						if failStyle {
-							panic("boom r5 style")
+							panic("boom paint style")
 						}
 					})
 				})
@@ -2518,7 +2518,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				faultView := newView(func(cx *Cx) Element {
 					return Div().ID("fault-style").Size(16).PaintStyle(func(_ FrameClock, _ *Style) {
 						if failStyle {
-							panic("boom r6 style")
+							panic("boom transition paint style")
 						}
 					})
 				})
@@ -2641,7 +2641,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				viewA := newView(func(*Cx) Element {
 					return &boundaryCallback{build: func(*Cx) Element {
 						if failA {
-							panic("boom a01")
+							panic("boom viewA convergence")
 						}
 						return Div().ID("a-ok").Size(10)
 					}}
@@ -2714,7 +2714,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 					t.Fatalf("r0 text = %q, want v0-dirty", got)
 				}
 				if !h.w.verifyNotify && r1Builds != r1Before {
-					t.Fatalf("unchanged sibling r1 rebuilt during A01 convergence: %d -> %d", r1Before, r1Builds)
+					t.Fatalf("unchanged sibling r1 rebuilt during convergence: %d -> %d", r1Before, r1Builds)
 				}
 			})
 
@@ -2725,7 +2725,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 					faultView := newView(func(*Cx) Element {
 						return Div().ID("fault-style").Size(12).PaintStyle(func(_ FrameClock, _ *Style) {
 							if failStyle {
-								panic("boom a02 empty")
+								panic("boom empty foreach style")
 							}
 						})
 					})
@@ -2790,7 +2790,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 					faultView := newView(func(*Cx) Element {
 						return Div().ID("fault-style").Size(12).PaintStyle(func(_ FrameClock, _ *Style) {
 							if failStyle {
-								panic("boom a02 disjoint")
+								panic("boom disjoint switch style")
 							}
 						})
 					})
@@ -2865,7 +2865,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 						faultView := newView(func(*Cx) Element {
 							return Div().ID("fault-style").Size(12).PaintStyle(func(_ FrameClock, _ *Style) {
 								if failStyle {
-									panic("boom a03 memo")
+									panic("boom memo sibling style")
 								}
 							})
 						})
@@ -2964,7 +2964,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				faultView := newView(func(*Cx) Element {
 					return Div().ID("fault-style").Size(12).PaintStyle(func(_ FrameClock, _ *Style) {
 						if failStyle {
-							panic("boom a04 first read")
+							panic("boom first read style")
 						}
 					})
 				})
@@ -3053,7 +3053,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				viewA := newView(func(*Cx) Element {
 					return &boundaryCallback{build: func(*Cx) Element {
 						if failA {
-							panic("boom a05")
+							panic("boom stale host style")
 						}
 						return Div().ID("a-ok").Size(10)
 					}}
@@ -3123,7 +3123,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 			t.Run("KeptSiblingDetectsForEachSwitchBeforePrecedingSiblingFailure", func(t *testing.T) {
 				modelA := NewModel(func(it string) string { return it }, "a0")
 				modelB := NewModel(func(it string) string { return it }, "b0")
-				proxy := &v11NotifierProxyModel{target: modelA}
+				proxy := &notifierProxyListModel{target: modelA}
 				failA := false
 				var sibVal Value[int]
 				sibVal.Set(0)
@@ -3131,7 +3131,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				viewA := newView(func(cx *Cx) Element {
 					_ = sibVal.Get(cx)
 					if failA {
-						panic("boom a06 viewA")
+						panic("boom notifier proxy viewA")
 					}
 					return Div().ID("a-ok").Size(10)
 				})
@@ -3378,7 +3378,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				canvasView := newView(func(*Cx) Element {
 					return Canvas(func(p *Painter) {
 						if failCanvas {
-							panic("boom a08")
+							panic("boom layout pass style")
 						}
 						p.FillRect(0, 0, 16, 16, paintColor.Get(p))
 					}).ID("cv").Size(16)
@@ -3478,7 +3478,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 							Text(payload).ID("lbl"),
 							Div().ID("fault").Size(10).PaintStyle(func(_ FrameClock, _ *Style) {
 								if fail {
-									panic("boom a09 second")
+									panic("boom interpass second style")
 								}
 							}),
 						)
@@ -3499,7 +3499,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 						// Paint runs after w.sizeChanged (passRelayout), so Pass 0 triggers
 						// OnSizeChange -> interPass replay before Pass 1 reaches the fault.
 						col.Child(Canvas(func(*Painter) {
-							panic("boom a09 pass0")
+							panic("boom interpass initial canvas")
 						}).ID("fault").Size(10))
 					}
 					return col
@@ -8780,6 +8780,7 @@ type syncCfgSurface struct {
 	countingSurface
 	configErr *error
 	renders   *int
+	closes    atomic.Int32
 }
 
 func (s *syncCfgSurface) Configure(int, int) error {
@@ -8796,10 +8797,15 @@ func (s *syncCfgSurface) Render(sc *scene.Scene, r scene.GlyphRasterizer) error 
 	return s.countingSurface.Render(sc, r)
 }
 
+func (s *syncCfgSurface) Close() {
+	s.closes.Add(1)
+}
+
 type syncCfgFailGPU struct {
-	configErr  *error
-	failDevice atomic.Bool
-	renders    *int
+	configErr     *error
+	failDevice    atomic.Bool
+	abandonedOver atomic.Bool
+	renders       *int
 }
 
 func (g *syncCfgFailGPU) newSurface(platform.SurfaceTarget) (gpuSurface, error) {
@@ -8808,8 +8814,12 @@ func (g *syncCfgFailGPU) newSurface(platform.SurfaceTarget) (gpuSurface, error) 
 		renders:   g.renders,
 	}, nil
 }
-func (g *syncCfgFailGPU) failed() bool { return g.failDevice.Load() }
-func (g *syncCfgFailGPU) reset()       {}
+func (g *syncCfgFailGPU) failed() bool                  { return g.failDevice.Load() }
+func (g *syncCfgFailGPU) reset()                        {}
+func (g *syncCfgFailGPU) setOpenOptions(gpuOpenOptions) {}
+func (g *syncCfgFailGPU) canFallbackSoftware() bool     { return false }
+func (g *syncCfgFailGPU) usingSoftware() bool           { return false }
+func (g *syncCfgFailGPU) abandonedOverflow() bool       { return g.abandonedOver.Load() }
 
 type spyPhaseExecutor struct {
 	renderExecutor
@@ -9608,6 +9618,12 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			}
 			panelRT := tr.panel.rt
 
+			brokenSurf, ok := win.rt.surface.(*syncCfgSurface)
+			if !ok || brokenSurf == nil {
+				t.Fatalf("expected *syncCfgSurface, got %T", win.rt.surface)
+			}
+			origState, origGen := win.rt.surfaceState, win.rt.surfaceGen
+
 			*cfgErr = errors.New("sync frame configure boom")
 			gpu.failDevice.Store(true)
 			epoch0 := app.deviceEpoch
@@ -9617,9 +9633,9 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			win.rt.invalidate(winView)
 			win.rt.produceFrame(true)
 
-			if !observedFramePhase || len(plat.posts) != posts0+1 || win.rt.surface != nil || win.rt.hasRenderSurface() || win.rt.canSubmitFrame(win.rt.presented, false) {
-				t.Fatalf("valueAppFrame configureSurface post/disable mismatch: framePhase=%v posts=%d->%d surf=%v has=%v",
-					observedFramePhase, posts0, len(plat.posts), win.rt.surface, win.rt.hasRenderSurface())
+			if !observedFramePhase || len(plat.posts) != posts0+1 || win.rt.surface != nil || brokenSurf.closes.Load() != 1 || win.rt.surfaceState != origState || win.rt.surfaceGen != origGen || win.rt.hasRenderSurface() || win.rt.canSubmitFrame(win.rt.presented, false) {
+				t.Fatalf("valueAppFrame configureSurface post/disable mismatch: framePhase=%v posts=%d->%d surf=%v closes=%d state=%v/%v gen=%d/%d has=%v",
+					observedFramePhase, posts0, len(plat.posts), win.rt.surface, brokenSurf.closes.Load(), win.rt.surfaceState, origState, win.rt.surfaceGen, origGen, win.rt.hasRenderSurface())
 			}
 			if len(*appErrs) != errs0 || app.deviceEpoch != epoch0 || win.rt.closed || tr.closed || panelRT.closed || spyExec.revokes.Load() < 1 {
 				t.Fatalf("pre-drain unexpected side effects: errs=%v epoch=%d->%d closed=%v/%v/%v revokes=%d",
@@ -9684,6 +9700,12 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			win.rt.produceFrame(true)
 			panelRT := tr.panel.rt
 
+			brokenSurf, ok := win.rt.surface.(*syncCfgSurface)
+			if !ok || brokenSurf == nil {
+				t.Fatalf("expected *syncCfgSurface, got %T", win.rt.surface)
+			}
+			origState, origGen := win.rt.surfaceState, win.rt.surfaceGen
+
 			*cfgErr = errors.New("sync derived stabilize configure boom")
 			epoch0 := app.deviceEpoch
 			posts0 := len(plat.posts)
@@ -9691,9 +9713,9 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			src.Set(1)
 			win.rt.stabilizeDerived()
 
-			if !observedIdleDerived || len(plat.posts) != posts0+1 || win.rt.surface != nil {
-				t.Fatalf("stabilizeDerived configureSurface mismatch: observed=%v posts=%d->%d surf=%v",
-					observedIdleDerived, posts0, len(plat.posts), win.rt.surface)
+			if !observedIdleDerived || len(plat.posts) != posts0+1 || win.rt.surface != nil || brokenSurf.closes.Load() != 1 || win.rt.surfaceState != origState || win.rt.surfaceGen != origGen {
+				t.Fatalf("stabilizeDerived configureSurface mismatch: observed=%v posts=%d->%d surf=%v closes=%d state=%v/%v gen=%d/%d",
+					observedIdleDerived, posts0, len(plat.posts), win.rt.surface, brokenSurf.closes.Load(), win.rt.surfaceState, origState, win.rt.surfaceGen, origGen)
 			}
 			if len(*appErrs) != errs0 || app.deviceEpoch != epoch0 || win.rt.closed || tr.closed || panelRT.closed || spyExec.revokes.Load() < 1 {
 				t.Fatalf("stabilizeDerived pre-drain side effect: errs=%v epoch=%d->%d closed=%v/%v/%v revokes=%d",
@@ -9749,6 +9771,12 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			win.rt.invalidate(winView)
 			win.rt.produceFrame(true)
 
+			brokenSurf, ok := win.rt.surface.(*syncCfgSurface)
+			if !ok || brokenSurf == nil {
+				t.Fatalf("expected *syncCfgSurface, got %T", win.rt.surface)
+			}
+			origState, origGen := win.rt.surfaceState, win.rt.surfaceGen
+
 			*cfgErr = errors.New("sync check configure boom")
 			epoch0 := app.deviceEpoch
 			posts0 := len(plat.posts)
@@ -9757,9 +9785,9 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			win.rt.invalidate(winView)
 			win.rt.produceFrame(true)
 
-			if !observedCheckPhase || len(plat.posts) != posts0+1 || win.rt.surface != nil {
-				t.Fatalf("valueAppCheck configureSurface mismatch: observed=%v posts=%d->%d surf=%v",
-					observedCheckPhase, posts0, len(plat.posts), win.rt.surface)
+			if !observedCheckPhase || len(plat.posts) != posts0+1 || win.rt.surface != nil || brokenSurf.closes.Load() != 1 || win.rt.surfaceState != origState || win.rt.surfaceGen != origGen {
+				t.Fatalf("valueAppCheck configureSurface mismatch: observed=%v posts=%d->%d surf=%v closes=%d state=%v/%v gen=%d/%d",
+					observedCheckPhase, posts0, len(plat.posts), win.rt.surface, brokenSurf.closes.Load(), win.rt.surfaceState, origState, win.rt.surfaceGen, origGen)
 			}
 			if len(*appErrs) != errs0 || app.deviceEpoch != epoch0 || win.rt.closed || spyExec.revokes.Load() < 1 {
 				t.Fatalf("valueAppCheck pre-drain side effect: errs=%v epoch=%d->%d closed=%v revokes=%d",
@@ -9907,6 +9935,56 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 				if len(*appErrs) != errsBefore || app.deviceEpoch != epochBefore || winB.rt.closed || winB.rt.surface != bSurfBefore {
 					t.Fatalf("closed window-only configure error leaked to device/B: errs=%v epoch=%d->%d bClosed=%v bSurfChanged=%v",
 						*appErrs, epochBefore, app.deviceEpoch, winB.rt.closed, winB.rt.surface != bSurfBefore)
+				}
+			})
+
+			// Scenario 4: Independent abandonedOverflow captured before source window A closes and backend flag resets.
+			t.Run("SharedAbandonedOverflowWhenSourceClosesBeforeDrain", func(t *testing.T) {
+				plat, app, _, gpu, cfgErr, _, appErrs := newFixture(t)
+				defer app.leaveUIThread(app.enterUIThread())
+				defer app.shutdown()
+				app.SetQuitOnLastWindowClosed(false)
+
+				var winA *Window
+				var arm atomic.Bool
+				viewA := newView(func(*Cx) Element {
+					if arm.Swap(false) && winA != nil {
+						winA.rt.configureSurface()
+					}
+					return Div().ID("a").Size(60)
+				})
+				winA = app.OpenWindow(WindowOptions{Width: 200, Height: 140}, viewA)
+				winB := app.OpenWindow(WindowOptions{Width: 200, Height: 140}, emptyView())
+				winA.rt.invalidate(viewA)
+				winA.rt.produceFrame(true)
+				app.gpuState = gpuStateReady
+
+				*cfgErr = errors.New("shared abandoned overflow configure")
+				gpu.failDevice.Store(false)
+				gpu.abandonedOver.Store(true)
+				epoch0 := app.deviceEpoch
+				arm.Store(true)
+				winA.rt.invalidate(viewA)
+				winA.rt.produceFrame(true)
+
+				if len(plat.posts) != 1 || winA.rt.surface != nil || app.deviceEpoch != epoch0 || len(*appErrs) != 0 {
+					t.Fatalf("abandonedOverflow pre-close mismatch: posts=%d surfA=%v epoch=%d/%d errs=%v",
+						len(plat.posts), winA.rt.surface, app.deviceEpoch, epoch0, *appErrs)
+				}
+
+				// Reset backend flag and close source window A before drain so only captured receipt.abandonedOverflow remains.
+				gpu.abandonedOver.Store(false)
+				*cfgErr = nil
+				winA.Close()
+				if !winA.rt.closed || winB.rt.closed || app.deviceEpoch != epoch0 {
+					t.Fatalf("closing A pre-drain affected B or epoch: aClosed=%v bClosed=%v epoch=%d/%d",
+						winA.rt.closed, winB.rt.closed, app.deviceEpoch, epoch0)
+				}
+
+				plat.drain()
+				if app.deviceEpoch <= epoch0 || len(*appErrs) == 0 || winB.rt.closed || winB.rt.surface == nil {
+					t.Fatalf("late captured abandonedOverflow receipt did not recover B: epoch=%d->%d errs=%v bClosed=%v bSurf=%v",
+						epoch0, app.deviceEpoch, *appErrs, winB.rt.closed, winB.rt.surface)
 				}
 			})
 		})
@@ -10291,6 +10369,10 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			if !w.closed || w.needsFrame || w.compTx != nil {
 				t.Fatalf("invalid post-close runtime state: closed=%v needsFrame=%v compTx=%+v", w.closed, w.needsFrame, w.compTx)
 			}
+			if len(w.notifyTwins) != 0 || len(w.compTwins) != 0 || len(w.compOrders) != 0 {
+				t.Fatalf("diagnostic twin tables retained after close: notify=%d comp=%d orders=%d",
+					len(w.notifyTwins), len(w.compTwins), len(w.compOrders))
+			}
 			if len(w.stagedForEaches) != 0 || len(w.stagedSkips) != 0 || len(w.forEaches) != 0 || len(w.skipSlots) != 0 {
 				t.Fatalf("unclosed slot tables: stagedFE=%d stagedSkip=%d fe=%d skip=%d",
 					len(w.stagedForEaches), len(w.stagedSkips), len(w.forEaches), len(w.skipSlots))
@@ -10305,8 +10387,8 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 						if !s.committedValid || s.stagedFresh {
 							t.Fatalf("uncommitted/fresh forEachSlot leaked in e.comps after close: %+v", s)
 						}
-						if cr.build != nil || (s.committedBuilt.output != 0 && cr.output != s.committedBuilt.output) {
-							t.Fatalf("forEachSlot e.comps candidate residue: cr=%+v committed=%+v", cr, s.committedBuilt)
+						if cr.build != nil || s.committedBuilt.build != nil || s.savedBuilt.build != nil || (s.committedBuilt.output != 0 && cr.output != s.committedBuilt.output) {
+							t.Fatalf("forEachSlot e.comps/slot build residue: cr=%+v committed=%+v saved=%+v", cr, s.committedBuilt, s.savedBuilt)
 						}
 						if s.staged || s.stagedFresh || s.stagedRebuilt || s.stagedSpliced || s.stagedHasRange ||
 							s.stagedAdapter != nil || s.stagedNotifier != nil || s.stagedSeq != 0 || s.stagedLocalGen != 0 ||
@@ -10314,8 +10396,9 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 							t.Fatalf("forEachSlot retained staged candidate state after close: %+v", s)
 						}
 						for _, row := range s.committedRows {
-							if row != nil && (row.stagedValid || row.stagedPos != 0 || row.stagedVer != 0 || row.stagedNode != nil || row.stagedCache != nil) {
-								t.Fatalf("committed forEachRowEntry retained staged state after close: %+v", row)
+							if row != nil && (row.stagedValid || row.stagedPos != 0 || row.stagedVer != 0 || row.stagedNode != nil || row.stagedCache != nil ||
+								row.committedCache != nil || row.committedBuilt.build != nil || row.committedNode != nil) {
+								t.Fatalf("committed forEachRowEntry retained staged/build cache state after close: %+v", row)
 							}
 						}
 					case *forEachRowComp:
@@ -10333,8 +10416,8 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 						if !s.committedValid || s.stagedFresh {
 							t.Fatalf("uncommitted/fresh skipSlot leaked in e.comps after close: %+v", s)
 						}
-						if s.active != s.committedEl || cr.el != s.committedComp.el || cr.build != nil {
-							t.Fatalf("skipSlot retained candidate active/comps state: active=%p committedEl=%p cr=%+v committedComp=%+v",
+						if s.active != s.committedEl || cr.el != s.committedComp.el || cr.build != nil || s.committedComp.build != nil {
+							t.Fatalf("skipSlot retained candidate active/comps/build state: active=%p committedEl=%p cr=%+v committedComp=%+v",
 								s.active, s.committedEl, cr, s.committedComp)
 						}
 						if s.staged || s.stagedRebuilt || s.stagedFresh || s.stagedMutableKeyed || s.stagedPathMerge ||
@@ -10509,6 +10592,160 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			}
 			if feCnt != 1 || skipCnt != 1 || rowCnt != 1 {
 				t.Fatalf("extra fresh slot or row leaked into e.comps: fe=%d skip=%d row=%d", feCnt, skipCnt, rowCnt)
+			}
+		})
+
+		// 1b2. Incremental splice append of a new row that closes via OnSizeChange without re-rendering root.
+		t.Run("ForEachSpliceAppendOnSizeChangeCloseZeroResidual", func(t *testing.T) {
+			m := NewModel(func(s string) string { return s }, "r0")
+			var rootRenders, r0Builds, r1Builds int
+			var sawClose atomic.Bool
+			root := newView(func(cx *Cx) Element {
+				if !cx.w.verifying() && !cx.w.rechecking {
+					rootRenders++
+				}
+				return Div().ID("root").Column().Child(
+					ForEach(m, func(cx *Cx, s string) Element {
+						if s == "r0" {
+							if !cx.w.verifying() && !cx.w.rechecking {
+								r0Builds++
+							}
+							return Div().ID("row0").Width(80).Height(20)
+						}
+						if !cx.w.verifying() && !cx.w.rechecking {
+							r1Builds++
+						}
+						return Div().ID("row1").Width(100).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+							if sz.Width >= 100 {
+								sawClose.Store(true)
+								cx.Window().Close()
+							}
+						})
+					}).ID("fe"),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 160})
+			defer h.Close()
+			noErrors(t, h)
+			rt := h.w
+			var committedFE *forEachSlot
+			var committedRow0 *forEachRowEntry
+			h.do(func() {
+				for ck := range rt.views[root].comps {
+					if fe, ok := ck.(*forEachSlot); ok {
+						committedFE = fe
+					}
+				}
+				if committedFE != nil && len(committedFE.committedRows) == 1 {
+					committedRow0 = committedFE.committedRows[0]
+				}
+			})
+			if committedFE == nil || committedRow0 == nil {
+				t.Fatalf("missing initial committed slot/row0: fe=%v row0=%v", committedFE, committedRow0)
+			}
+			rootBefore, r0Before, r1Before := rootRenders, r0Builds, r1Builds
+
+			h.do(func() { m.Append("r1") })
+			h.Settle()
+			if errs := h.Errors(); len(errs) != 0 || !sawClose.Load() {
+				t.Fatalf("splice append OnSizeChange close failed: errs=%v sawClose=%v", errs, sawClose.Load())
+			}
+			if rootRenders != rootBefore || r0Builds != r0Before || r1Builds != r1Before+1 {
+				t.Fatalf("expected pure incremental splice append without root/r0 rebuild: root=%d->%d r0=%d->%d r1=%d->%d",
+					rootBefore, rootRenders, r0Before, r0Builds, r1Before, r1Builds)
+			}
+			assertSlotsClean(t, rt)
+			if committedFE.committedBuilt.build != nil || committedFE.savedBuilt.build != nil {
+				t.Fatalf("committed ForEach slot retained build tree after splice close: committed=%p saved=%p",
+					committedFE.committedBuilt.build, committedFE.savedBuilt.build)
+			}
+			if len(committedFE.committedRows) != 1 || committedFE.committedRows[0] != committedRow0 {
+				t.Fatalf("committedRows mutated across failed splice close: %+v", committedFE.committedRows)
+			}
+			if committedRow0.committedCache != nil || committedRow0.committedBuilt.build != nil || committedRow0.committedNode != nil {
+				t.Fatalf("committedRow0 retained regenerable cache/node after close: cache=%p build=%p node=%p",
+					committedRow0.committedCache, committedRow0.committedBuilt.build, committedRow0.committedNode)
+			}
+			feCnt, rowCnt := 0, 0
+			for ck, cr := range rt.views[root].comps {
+				switch s := ck.(type) {
+				case *forEachSlot:
+					feCnt++
+					if s != committedFE || cr.build != nil {
+						t.Fatalf("unexpected/dirty forEachSlot in e.comps: s=%p cr=%+v", s, cr)
+					}
+				case *forEachRowComp:
+					rowCnt++
+					if s != committedRow0.comp || cr.build != nil {
+						t.Fatalf("appended row or dirty build leaked into e.comps: key=%q comp=%p cr=%+v",
+							s.entry.key, s, cr)
+					}
+				}
+			}
+			if feCnt != 1 || rowCnt != 1 {
+				t.Fatalf("unexpected slot counts in e.comps after splice close: fe=%d row=%d", feCnt, rowCnt)
+			}
+		})
+
+		// 1b3. verifyNotify enabled: Memo candidate switch closed synchronously via OnSizeChange leaves zero notifyTwins/compTwins.
+		t.Run("VerifyNotifyCandidateSwitchOnSizeChangeCloseZeroTwinsResidual", func(t *testing.T) {
+			var boxW Value[float32]
+			boxW.Set(60)
+			var memoKey Value[int]
+			memoKey.Set(1)
+			elemA := Text("memo-A").ID("m-lbl")
+			elemB := Text("memo-B").ID("m-lbl")
+			var sawClose atomic.Bool
+			root := newView(func(cx *Cx) Element {
+				mk := memoKey.Get(cx)
+				return Div().ID("root").Column().Child(
+					Div().ID("sizer").Width(boxW.Get(cx)).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+						if sz.Width >= 100 {
+							sawClose.Store(true)
+							cx.Window().Close()
+						}
+					}),
+					Memo(mk, func(*Cx) Element {
+						if mk == 1 {
+							return elemA
+						}
+						return elemB
+					}),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 140, verifyNotify: true})
+			defer h.Close()
+			noErrors(t, h)
+			rt := h.w
+			var committedSkip *skipSlot
+			var initialTwins int
+			h.do(func() {
+				initialTwins = len(rt.notifyTwins)
+				for ck := range rt.views[root].comps {
+					if sk, ok := ck.(*skipSlot); ok {
+						committedSkip = sk
+					}
+				}
+			})
+			if initialTwins == 0 || committedSkip == nil {
+				t.Fatalf("expected non-empty initial notifyTwins and committedSkip: twins=%d skip=%v", initialTwins, committedSkip)
+			}
+
+			h.do(func() {
+				memoKey.Set(2)
+				boxW.Set(110)
+			})
+			h.Settle()
+			if errs := h.Errors(); len(errs) != 0 || !sawClose.Load() {
+				t.Fatalf("verifyNotify OnSizeChange close failed: errs=%v sawClose=%v", errs, sawClose.Load())
+			}
+			assertSlotsClean(t, rt)
+			if len(rt.notifyTwins) != 0 || len(rt.compTwins) != 0 || len(rt.compOrders) != 0 {
+				t.Fatalf("diagnostic twins remained after verifyNotify close: notify=%d comp=%d orders=%d",
+					len(rt.notifyTwins), len(rt.compTwins), len(rt.compOrders))
+			}
+			if cr, ok := rt.views[root].comps[committedSkip]; !ok || cr.el != elemA || cr.el == elemB || cr.build != nil {
+				t.Fatalf("committedSkip not restored cleanly after verifyNotify close: ok=%v cr=%+v", ok, cr)
 			}
 		})
 

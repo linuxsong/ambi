@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 func TestTryPaintFrameVerifyFailureZeroPollutionAndWakeup(t *testing.T) {
@@ -1140,7 +1141,7 @@ func TestWithThemeForEachAfterFullBuildFailureAllowsRepaintVerify(t *testing.T) 
 		}
 	})
 
-	// Failure 1 + Failure 2: F1 drops e.build; F2 re-runs WithTheme closure and rolls back
+	// Failure 1 + Failure 2: first failure drops e.build; second re-runs WithTheme closure and rolls back
 	// conservative dirty state on ForEach/rows, activating repaintBlocked.
 	failCanvas.Store(true)
 	errCursor := 0
@@ -1168,12 +1169,12 @@ func TestWithThemeForEachAfterFullBuildFailureAllowsRepaintVerify(t *testing.T) 
 		}
 		r0Dirty := e.comps[r0Comp]
 		if r0Dirty.output != r0CommittedOutput || r0Dirty.parentOutput != r0CommittedParentOutput || !r0Dirty.dirty {
-			preErr = fmt.Sprintf("post-F2 r0 state = %+v, want out=%d parent=%d dirty=true",
+			preErr = fmt.Sprintf("post-fail2 r0 state = %+v, want out=%d parent=%d dirty=true",
 				r0Dirty, r0CommittedOutput, r0CommittedParentOutput)
 			return
 		}
 		if !h.w.repaintBlocked || h.w.needsFrame {
-			preErr = fmt.Sprintf("expected repaintBlocked=true needsFrame=false after F2, got blocked=%v needs=%v",
+			preErr = fmt.Sprintf("expected repaintBlocked=true needsFrame=false after fail2, got blocked=%v needs=%v",
 				h.w.repaintBlocked, h.w.needsFrame)
 		}
 	})
@@ -2046,7 +2047,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
 			}
 
-			t.Run("R1_NotifyViewRenderPanicThenPaintValueAutoRebuilds", func(t *testing.T) {
+			t.Run("NotifyViewRenderPanicThenPaintValueAutoRebuilds", func(t *testing.T) {
 				plat := &pcTestPlatform{}
 				a := newApp(plat, pcTestFonts(t))
 				a.SetQuitOnLastWindowClosed(false)
@@ -2119,7 +2120,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				}
 			})
 
-			t.Run("R2_DirtyViewAFailsBeforeDirtyViewB_NextNaturalFrameRebuildsB", func(t *testing.T) {
+			t.Run("DirtyViewAFailsBeforeDirtyViewBNextNaturalFrameRebuildsB", func(t *testing.T) {
 				extB := "b1"
 				failA := false
 				var paintColor Value[Color]
@@ -2199,7 +2200,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				}
 			})
 
-			t.Run("R3_OrdinaryValueComponentInvalidatedBeforeFailureAutoRebuilds", func(t *testing.T) {
+			t.Run("OrdinaryValueComponentInvalidatedBeforeFailureAutoRebuilds", func(t *testing.T) {
 				var compVal Value[string]
 				compVal.Set("c1")
 				extText := "init"
@@ -2283,7 +2284,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				}
 			})
 
-			t.Run("R4_HoverAnimationTickDelayWakeCannotBypassRepaintBlocked", func(t *testing.T) {
+			t.Run("HoverAnimationTickDelayWakeCannotBypassRepaintBlocked", func(t *testing.T) {
 				for _, source := range []string{"hover", "animation_tick", "delay_wake"} {
 					t.Run(source, func(t *testing.T) {
 						extB := "before"
@@ -2387,7 +2388,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				}
 			})
 
-			t.Run("R5_ConsecutiveFailuresNeverSelfScheduleAndBlockPersistsUntilFullCommit", func(t *testing.T) {
+			t.Run("ConsecutiveFailuresNeverSelfScheduleAndBlockPersistsUntilFullCommit", func(t *testing.T) {
 				m := NewModel(func(it string) string { return it }, "r0")
 				failStyle := false
 				builds := 0
@@ -2441,7 +2442,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				var f1Err string
 				h.do(func() {
 					if !h.w.repaintBlocked || h.w.needsFrame {
-						f1Err = fmt.Sprintf("after F1 expected blocked=true needsFrame=false, got blocked=%v needs=%v",
+						f1Err = fmt.Sprintf("after fail1 expected blocked=true needsFrame=false, got blocked=%v needs=%v",
 							h.w.repaintBlocked, h.w.needsFrame)
 					}
 				})
@@ -2459,12 +2460,12 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				})
 				h.Settle()
 				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
-					t.Fatalf("expected 1 error on F2, got %v", newErrs)
+					t.Fatalf("expected 1 error on fail2, got %v", newErrs)
 				}
 				errCursor = len(h.Errors())
 				h.do(func() {
 					if !h.w.repaintBlocked || h.w.needsFrame {
-						f1Err = fmt.Sprintf("after F2 expected blocked=true needsFrame=false, got blocked=%v needs=%v",
+						f1Err = fmt.Sprintf("after fail2 expected blocked=true needsFrame=false, got blocked=%v needs=%v",
 							h.w.repaintBlocked, h.w.needsFrame)
 					}
 				})
@@ -2500,7 +2501,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				assertStateRepaint(t, h, true)
 			})
 
-			t.Run("R6_CandidateOrphanViewAndUnmountedViewDirtyNeverBlockRepaint", func(t *testing.T) {
+			t.Run("CandidateOrphanViewAndUnmountedViewDirtyNeverBlockRepaint", func(t *testing.T) {
 				showChild := false
 				failStyle := false
 				var orphanVal Value[string]
@@ -2630,7 +2631,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				assertStateRepaint(t, h, true)
 			})
 
-			t.Run("A01_ForEachUnvisitedPreExistingDirtyRowAcrossEarlierFailure", func(t *testing.T) {
+			t.Run("ForEachUnvisitedPreExistingDirtyRowAcrossEarlierFailure", func(t *testing.T) {
 				var rowVal Value[string]
 				rowVal.Set("v0")
 				m := NewModel(func(it string) string { return it }, "r0", "r1")
@@ -2717,7 +2718,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				}
 			})
 
-			t.Run("A02_ForEachEmptyToNonEmptyAndDisjointSourceSwitchRollback", func(t *testing.T) {
+			t.Run("ForEachEmptyToNonEmptyAndDisjointSourceSwitchRollback", func(t *testing.T) {
 				t.Run("EmptyToNonEmpty", func(t *testing.T) {
 					m := NewModel(func(it string) string { return it })
 					failStyle := false
@@ -2848,7 +2849,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				})
 			})
 
-			t.Run("A03_MemoInputChangeWithAndWithoutValueBlocksRepaintUntilFullCommit", func(t *testing.T) {
+			t.Run("MemoInputChangeWithAndWithoutValueBlocksRepaintUntilFullCommit", func(t *testing.T) {
 				for _, withValue := range []bool{false, true} {
 					name := "WithoutValue"
 					if withValue {
@@ -2951,7 +2952,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				}
 			})
 
-			t.Run("A04_PlainValueComponentFirstReadInFailedFrameBlocksRepaint", func(t *testing.T) {
+			t.Run("PlainValueComponentFirstReadInFailedFrameBlocksRepaint", func(t *testing.T) {
 				useVal := false
 				var compVal Value[string]
 				compVal.Set("dyn1")
@@ -3044,7 +3045,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				}
 			})
 
-			t.Run("A05_ValueRowsStaleReadVersionBlocksRepaintAfterFailure", func(t *testing.T) {
+			t.Run("ValueRowsStaleReadVersionBlocksRepaintAfterFailure", func(t *testing.T) {
 				var rowVal Value[string]
 				rowVal.Set("row-v0")
 				failA := false
@@ -3119,7 +3120,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				}
 			})
 
-			t.Run("A06_KeptSiblingDetectsForEachSwitchBeforePrecedingSiblingFailure", func(t *testing.T) {
+			t.Run("KeptSiblingDetectsForEachSwitchBeforePrecedingSiblingFailure", func(t *testing.T) {
 				modelA := NewModel(func(it string) string { return it }, "a0")
 				modelB := NewModel(func(it string) string { return it }, "b0")
 				proxy := &v11NotifierProxyModel{target: modelA}
@@ -3187,7 +3188,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				}
 			})
 
-			t.Run("A07_SharedComponentPointerMultiParentOutputPassesVerifyIncremental", func(t *testing.T) {
+			t.Run("SharedComponentPointerMultiParentOutputPassesVerifyIncremental", func(t *testing.T) {
 				t.Run("SameFrameAndSubView", func(t *testing.T) {
 					subView := newView(func(*Cx) Element {
 						return Text("sub-leaf").ID("sub-leaf")
@@ -3366,7 +3367,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				})
 			})
 
-			t.Run("A08_ConsecutiveFailuresRecoverOnFullCommitAndRestoreRepaint", func(t *testing.T) {
+			t.Run("ConsecutiveFailuresRecoverOnFullCommitAndRestoreRepaint", func(t *testing.T) {
 				m := NewModel(func(it string) string { return it }, "r0")
 				var rowVal Value[string]
 				rowVal.Set("v0")
@@ -3405,7 +3406,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				})
 				h.Settle()
 				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
-					t.Fatalf("F1 errors = %v", newErrs)
+					t.Fatalf("fail1 errors = %v", newErrs)
 				}
 				errCursor = len(h.Errors())
 
@@ -3414,7 +3415,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				})
 				h.Settle()
 				if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 {
-					t.Fatalf("F2 errors = %v", newErrs)
+					t.Fatalf("fail2 errors = %v", newErrs)
 				}
 				errCursor = len(h.Errors())
 				var blocked bool
@@ -3459,7 +3460,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				})
 			})
 
-			t.Run("A09_InterPassReplayWithoutResidualDirtyPreservesSiblingsRepaint", func(t *testing.T) {
+			t.Run("InterPassReplayWithoutResidualDirtyPreservesSiblingsRepaint", func(t *testing.T) {
 				if mode.verify {
 					t.Skip("verifyIncremental enforces un-mutated viewEntry.el on repaint")
 				}
@@ -3965,7 +3966,7 @@ func (c *localObsProbeComp) Build(cx *Cx) Element {
 }
 
 func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
-	t.Run("A1_CalendarDayContentMemo", func(t *testing.T) {
+	t.Run("CalendarDayContentMemo", func(t *testing.T) {
 		targetDay := DateOf(2026, 6, 15)
 		var ver Value[int]
 		ver.Set(10)
@@ -4002,7 +4003,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("A2_RangeCalendarDayContentMemo", func(t *testing.T) {
+	t.Run("RangeCalendarDayContentMemo", func(t *testing.T) {
 		targetDay := DateOf(2026, 6, 15)
 		var ver Value[int]
 		ver.Set(10)
@@ -4040,7 +4041,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("A3_WithThemeMemoKeyChanged", func(t *testing.T) {
+	t.Run("WithThemeMemoKeyChanged", func(t *testing.T) {
 		var ver Value[int]
 		ver.Set(10)
 		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
@@ -4064,7 +4065,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("A4_WithThemeMemoKeySameSkips", func(t *testing.T) {
+	t.Run("WithThemeMemoKeySameSkips", func(t *testing.T) {
 		var tick Value[int]
 		memoBuilds := 0
 		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
@@ -4098,7 +4099,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("A5_LocalContentObservedPropChanged", func(t *testing.T) {
+	t.Run("LocalContentObservedPropChanged", func(t *testing.T) {
 		localObsCounters[0].Store(0)
 		var ver Value[int]
 		ver.Set(1)
@@ -4132,7 +4133,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("A6_LocalContentObservedPropSameSkips", func(t *testing.T) {
+	t.Run("LocalContentObservedPropSameSkips", func(t *testing.T) {
 		localObsCounters[1].Store(0)
 		var tick Value[int]
 		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
@@ -4161,7 +4162,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("A7_LocalContentObservedMutableKeyedRebuilds", func(t *testing.T) {
+	t.Run("LocalContentObservedMutableKeyedRebuilds", func(t *testing.T) {
 		localObsCounters[2].Store(0)
 		var tick Value[int]
 		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
@@ -4193,7 +4194,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("A8_MultiPassStagedNotProvedByCommittedInput", func(t *testing.T) {
+	t.Run("MultiPassStagedNotProvedByCommittedInput", func(t *testing.T) {
 		var ver Value[int]
 		ver.Set(10)
 		switched := false
@@ -4232,7 +4233,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("A9_InheritedLocalTapeDoesNotDemandMissingComponentTape", func(t *testing.T) {
+	t.Run("InheritedLocalTapeDoesNotDemandMissingComponentTape", func(t *testing.T) {
 		localObsCounters[3].Store(0)
 		var sibVal Value[int]
 		sibView := newView(func(cx *Cx) Element {
@@ -4267,7 +4268,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("A10_PathRebuildInnerDirtyOuterSkipInherited", func(t *testing.T) {
+	t.Run("PathRebuildInnerDirtyOuterSkipInherited", func(t *testing.T) {
 		var innerVal Value[int]
 		outerMemoBuilds := 0
 		innerView := newView(func(cx *Cx) Element {
@@ -4300,7 +4301,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("B1_ListSingleRowFixedPointer", func(t *testing.T) {
+	t.Run("ListSingleRowFixedPointer", func(t *testing.T) {
 		m := NewModel(func(int) string { return "k" }, 10)
 		builds := 0
 		p := &localRowProbeComp{model: m, builds: &builds}
@@ -4334,7 +4335,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("B2_ListRowRebuildWithoutHostRender", func(t *testing.T) {
+	t.Run("ListRowRebuildWithoutHostRender", func(t *testing.T) {
 		m := NewModel(func(int) string { return "k" }, 10)
 		hostRenders := 0
 		builds := 0
@@ -4372,7 +4373,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("B3_OrdinaryViewFixedPointerUninvalidatedSkipped", func(t *testing.T) {
+	t.Run("OrdinaryViewFixedPointerUninvalidatedSkipped", func(t *testing.T) {
 		builds := 0
 		p := &localRowProbeComp{label: "fixed", builds: &builds}
 		var sibVal Value[int]
@@ -4399,7 +4400,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("B4_CalendarAndWithThemeFixedPointerKeepCache", func(t *testing.T) {
+	t.Run("CalendarAndWithThemeFixedPointerKeepCache", func(t *testing.T) {
 		targetDay := DateOf(2026, 6, 15)
 		calBuilds := 0
 		themeBuilds := 0
@@ -4445,7 +4446,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("B5_FixedPointerSubscribesOwnValueRebuilds", func(t *testing.T) {
+	t.Run("FixedPointerSubscribesOwnValueRebuilds", func(t *testing.T) {
 		var selfVal Value[int]
 		selfVal.Set(3)
 		builds := 0
@@ -4470,7 +4471,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("B6_SamePassDuplicateAccessSharesBuild", func(t *testing.T) {
+	t.Run("SamePassDuplicateAccessSharesBuild", func(t *testing.T) {
 		m := NewModel(func(int) string { return "k" }, 10)
 		builds := 0
 		p := &localRowProbeComp{model: m, noID: true, builds: &builds}
@@ -4498,7 +4499,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("B7_RepaintInheritsListRowWithoutBuild", func(t *testing.T) {
+	t.Run("RepaintInheritsListRowWithoutBuild", func(t *testing.T) {
 		m := NewModel(func(int) string { return "k" }, 10)
 		builds := 0
 		p := &localRowProbeComp{model: m, builds: &builds}
@@ -4527,7 +4528,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("B8_ListRowNestedMemoAndForEachKeepContracts", func(t *testing.T) {
+	t.Run("ListRowNestedMemoAndForEachKeepContracts", func(t *testing.T) {
 		m := NewModel(func(int) string { return "k" }, 10)
 		subModel := NewModel(func(it localSubItem) string { return it.key }, localSubItem{"s0", "v1"}, localSubItem{"s1", "ok"})
 		memoKey := 100
@@ -4584,7 +4585,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("D1_SelectClosedUnselectedValueContentSkippedHoverOnce", func(t *testing.T) {
+	t.Run("SelectClosedUnselectedValueContentSkippedHoverOnce", func(t *testing.T) {
 		valCalls := 0
 		hoverCalls := 0
 		root := newView(func(cx *Cx) Element {
@@ -4620,7 +4621,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("D2_SelectSelectedValueContentEvaluatedHoverOnce", func(t *testing.T) {
+	t.Run("SelectSelectedValueContentEvaluatedHoverOnce", func(t *testing.T) {
 		valCalls := 0
 		hoverCalls := 0
 		root := newView(func(cx *Cx) Element {
@@ -4658,7 +4659,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("D3_SelectOpenOptionContentStyleClosureUpdates", func(t *testing.T) {
+	t.Run("SelectOpenOptionContentStyleClosureUpdates", func(t *testing.T) {
 		var tag Value[string]
 		tag.Set("v1")
 		root := newView(func(cx *Cx) Element {
@@ -4692,7 +4693,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("D4_CalendarDefaultDayNoLocalScope", func(t *testing.T) {
+	t.Run("CalendarDefaultDayNoLocalScope", func(t *testing.T) {
 		targetDay := DateOf(2026, 6, 15)
 		root := newView(func(cx *Cx) Element {
 			return Div().ID("root").Column().Child(
@@ -4718,7 +4719,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		noErrors(t, h)
 	})
 
-	t.Run("D5_CalendarCustomDayContentSeparatesCellAndContent", func(t *testing.T) {
+	t.Run("CalendarCustomDayContentSeparatesCellAndContent", func(t *testing.T) {
 		targetDay := DateOf(2026, 6, 15)
 		var val Value[int]
 		val.Set(1)
@@ -4753,7 +4754,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("D6_RangeCalendarNilAndTypedNilDayContentNoFalseScope", func(t *testing.T) {
+	t.Run("RangeCalendarNilAndTypedNilDayContentNoFalseScope", func(t *testing.T) {
 		dNil := DateOf(2026, 6, 14)
 		dTypedNil := DateOf(2026, 6, 15)
 		dCustom := DateOf(2026, 6, 16)
@@ -4789,7 +4790,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("D7_ComboboxEditorAndGridViewLocalContentBoundaries", func(t *testing.T) {
+	t.Run("ComboboxEditorAndGridViewLocalContentBoundaries", func(t *testing.T) {
 		t.Run("Combobox", func(t *testing.T) {
 			hoverCalls := 0
 			var tag Value[string]
@@ -4899,7 +4900,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		})
 	})
 
-	t.Run("D8_WithThemeMemoHoverStyleResetsLocalKeepsAncestorPeak", func(t *testing.T) {
+	t.Run("WithThemeMemoHoverStyleResetsLocalKeepsAncestorPeak", func(t *testing.T) {
 		// 1. Direct scope verification: enterCached zeroes local while retaining enclosing ancestor peak H.
 		calls := 0
 		d := Div().ID("mbox").Width(80).Height(30).HoverStyle(func(s *Style) {
@@ -4984,7 +4985,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		noErrors(t, h)
 	})
 
-	t.Run("D9_SiblingLocalCallbacksDoNotCrossContaminate", func(t *testing.T) {
+	t.Run("SiblingLocalCallbacksDoNotCrossContaminate", func(t *testing.T) {
 		var leftTick Value[int]
 		rightHoverCalls := 0
 		switched := false
@@ -5027,7 +5028,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("D10_UnrelatedSiblingViewRenderKeepsPreparedStyle", func(t *testing.T) {
+	t.Run("UnrelatedSiblingViewRenderKeepsPreparedStyle", func(t *testing.T) {
 		var aTick, bTick Value[int]
 		hoverCallsA := 0
 		triggered := false
@@ -5074,7 +5075,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("E1_WithThemeAnchoredContentStyleRestoresDecl", func(t *testing.T) {
+	t.Run("WithThemeAnchoredContentStyleRestoresDecl", func(t *testing.T) {
 		var tick Value[int]
 		colors := []Color{RGB(0x224466), RGB(0x883344)}
 		popup := Div().ID("pop").Width(60).Height(20)
@@ -5123,7 +5124,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("E2_NestedLayersKeepRespectiveDeclSources", func(t *testing.T) {
+	t.Run("NestedLayersKeepRespectiveDeclSources", func(t *testing.T) {
 		var outerVal, innerVal Value[int]
 		outerVal.Set(1)
 		innerVal.Set(10)
@@ -5163,7 +5164,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("E3_SiblingLayersLocalAndStaticIsolated", func(t *testing.T) {
+	t.Run("SiblingLayersLocalAndStaticIsolated", func(t *testing.T) {
 		var localTick Value[int]
 		staticHoverCalls := 0
 		staticBox := Div().ID("static-pop").Width(70).Height(20).HoverStyle(func(s *Style) {
@@ -5202,7 +5203,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("E4_ToolbarOverflowPlaceholderPreservesDecl", func(t *testing.T) {
+	t.Run("ToolbarOverflowPlaceholderPreservesDecl", func(t *testing.T) {
 		dark := DarkTheme()
 		root := newView(func(*Cx) Element {
 			return Div().ID("root").Column().Child(
@@ -5270,7 +5271,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("E5_LayerUncachedMemoAndForEachKeyOrder", func(t *testing.T) {
+	t.Run("LayerUncachedMemoAndForEachKeyOrder", func(t *testing.T) {
 		var memoVal Value[int]
 		memoVal.Set(10)
 		m := NewModel(func(s string) string { return s }, "a", "b")
@@ -5306,7 +5307,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("E6_ElemMemoSamePointerDifferentLocalOutputAndLocalChildren", func(t *testing.T) {
+	t.Run("ElemMemoSamePointerDifferentLocalOutputAndLocalChildren", func(t *testing.T) {
 		shared := Div().ID("card").Width(100).Height(24).Child(Text("fixed").ID("txt"))
 		var tick Value[int]
 		var targetDay = DateOf(2026, 6, 15)
@@ -5367,7 +5368,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("E7_WithThemeSliceTableSameLenDifferentOrderRemapsHeights", func(t *testing.T) {
+	t.Run("WithThemeSliceTableSameLenDifferentOrderRemapsHeights", func(t *testing.T) {
 		type rowItem struct {
 			key string
 			msg string
@@ -5427,7 +5428,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("E8_ControlledTextInWithThemeRejectsSameProp", func(t *testing.T) {
+	t.Run("ControlledTextInWithThemeRejectsSameProp", func(t *testing.T) {
 		var val Value[string]
 		val.Set("ac")
 		var trigger Value[int]
@@ -5482,7 +5483,7 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		noErrors(t, h)
 	})
 
-	t.Run("E9_RepaintAfterFailedCandidateUsesLastCommittedTape", func(t *testing.T) {
+	t.Run("RepaintAfterFailedCandidateUsesLastCommittedTape", func(t *testing.T) {
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x112233))
 		var failCandidate atomic.Bool
@@ -5599,27 +5600,27 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 	})
 }
 
-type localF4aListComp struct {
+type truthListComp struct {
 	ComponentBase
 	model  *Model[int]
 	builds *int
 }
 
-func (c *localF4aListComp) Build(cx *Cx) Element {
+func (c *truthListComp) Build(cx *Cx) Element {
 	if c.builds != nil && !cx.w.verifying() && !cx.w.rechecking {
 		*c.builds++
 	}
 	return Text(fmt.Sprint(c.model.Item(0))).ID("lbl")
 }
 
-type localF4bHostComp struct {
+type truthHostComp struct {
 	ComponentBase
 	text      *string
 	builds    *int
 	readTheme bool
 }
 
-func (c *localF4bHostComp) Build(cx *Cx) Element {
+func (c *truthHostComp) Build(cx *Cx) Element {
 	if c.readTheme {
 		_ = cx.Theme()
 	}
@@ -5629,28 +5630,28 @@ func (c *localF4bHostComp) Build(cx *Cx) Element {
 	return Text(*c.text).ID("lbl")
 }
 
-type localF4cKeyBox struct{ seq int }
+type truthKeyBox struct{ seq int }
 
-type localF4cThemeKeyComp struct {
+type truthThemeKeyComp struct {
 	ComponentBase
 	failOnDark *atomic.Bool
 	takeExtra  bool
 	panicAfter bool
 	seed       int
-	ptrSeen    **localF4cKeyBox
+	ptrSeen    **truthKeyBox
 	builds     *int
 }
 
-func (c *localF4cThemeKeyComp) Build(cx *Cx) Element {
+func (c *truthThemeKeyComp) Build(cx *Cx) Element {
 	th := cx.Theme()
 	isDark := themesEqual(th, DarkTheme())
 	if isDark && c.failOnDark != nil && c.failOnDark.Load() {
 		if c.takeExtra {
-			ek := KeyedState[localF4cKeyBox](cx, "extra")
+			ek := KeyedState[truthKeyBox](cx, "extra")
 			ek.seq = 777
 		}
 		if c.panicAfter {
-			ks := KeyedState[localF4cKeyBox](cx, "ks")
+			ks := KeyedState[truthKeyBox](cx, "ks")
 			ks.seq = c.seed
 		}
 		panic("pre-write panic in themed component")
@@ -5658,7 +5659,7 @@ func (c *localF4cThemeKeyComp) Build(cx *Cx) Element {
 	if c.builds != nil && !cx.w.verifying() && !cx.w.rechecking {
 		*c.builds++
 	}
-	ks := KeyedState[localF4cKeyBox](cx, "ks")
+	ks := KeyedState[truthKeyBox](cx, "ks")
 	if ks.seq == 0 {
 		ks.seq = c.seed
 	}
@@ -5668,13 +5669,13 @@ func (c *localF4cThemeKeyComp) Build(cx *Cx) Element {
 	return Text(fmt.Sprintf("k:%d", ks.seq)).ID("lbl")
 }
 
-type localF4cOrphanKeyComp struct {
+type truthOrphanKeyComp struct {
 	ComponentBase
 	doPanic *atomic.Bool
 }
 
-func (c *localF4cOrphanKeyComp) Build(cx *Cx) Element {
-	st := KeyedState[localF4cKeyBox](cx, "newk")
+func (c *truthOrphanKeyComp) Build(cx *Cx) Element {
+	st := KeyedState[truthKeyBox](cx, "newk")
 	st.seq = 91
 	if c.doPanic != nil && c.doPanic.Load() {
 		panic("orphan component panic after KeyedState")
@@ -5682,29 +5683,29 @@ func (c *localF4cOrphanKeyComp) Build(cx *Cx) Element {
 	return Text("new-ok").ID("orphan-lbl")
 }
 
-type localF4dValSubComp struct {
+type truthValSubComp struct {
 	ComponentBase
 	id     string
 	val    *Value[int]
 	builds *int
 }
 
-func (c *localF4dValSubComp) Build(cx *Cx) Element {
+func (c *truthValSubComp) Build(cx *Cx) Element {
 	if c.builds != nil && !cx.w.verifying() && !cx.w.rechecking {
 		*c.builds++
 	}
 	return Text(fmt.Sprintf("%s:%d", c.id, c.val.Get(cx))).ID(c.id)
 }
 
-type localF3bValComp struct {
+type truthValComp struct {
 	id  string
 	val *Value[int]
 	seq *int
 }
 
-func (c localF3bValComp) isElement() {}
-func (c localF3bValComp) component() {}
-func (c localF3bValComp) Build(cx *Cx) Element {
+func (c truthValComp) isElement() {}
+func (c truthValComp) component() {}
+func (c truthValComp) Build(cx *Cx) Element {
 	*c.seq++
 	return Text(fmt.Sprintf("%s:%d", c.id, c.val.Get(cx))).ID(c.id)
 }
@@ -5745,7 +5746,7 @@ func (c *localCallbackComp) Build(cx *Cx) Element {
 }
 
 func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
-	t.Run("F1a_WithThemeMemoAnchoredLongWrapTableRemapsAndKeepsAnchor", func(t *testing.T) {
+	t.Run("WithThemeMemoAnchoredLongWrapTableRemapsAndKeepsAnchor", func(t *testing.T) {
 		type rowItem struct {
 			key string
 			msg string
@@ -5836,7 +5837,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("F1b_HighLowSiblingAndNestedLayersIndependentPeaks", func(t *testing.T) {
+	t.Run("HighLowSiblingAndNestedLayersIndependentPeaks", func(t *testing.T) {
 		type rowItem struct {
 			key string
 			msg string
@@ -5989,7 +5990,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("F1c_MainTreeElemMemoCrossVsSameOutputAndLayerNilMemo", func(t *testing.T) {
+	t.Run("MainTreeElemMemoCrossVsSameOutputAndLayerNilMemo", func(t *testing.T) {
 		crossCard := Div().ID("cross-card").Width(90).Height(20).Child(Text("cross").ID("ct"))
 		sameCard := Div().ID("same-card").Width(90).Height(20).Child(Text("same").ID("st"))
 		var wtTick, sibVal Value[int]
@@ -6063,7 +6064,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("F3a_CachedForEachComponentTapeMatching", func(t *testing.T) {
+	t.Run("CachedForEachComponentTapeMatching", func(t *testing.T) {
 		type item struct {
 			key string
 			val int
@@ -6088,7 +6089,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("F3b_SameScopePointerAndUncachedMultiInstancesAndLayers", func(t *testing.T) {
+	t.Run("SameScopePointerAndUncachedMultiInstancesAndLayers", func(t *testing.T) {
 		var ptrVal1, ptrVal2, u1Val, u2Val, m1Val, m2Val, mainMemo1, mainMemo2 Value[int]
 		ptrVal1.Set(1)
 		ptrVal2.Set(2)
@@ -6121,8 +6122,8 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			return Div().ID("root").Column().Child(
 				Div().Column().Child(ptrComp1),
 				Div().Column().Child(ptrComp2),
-				localF3bValComp{id: "u1", val: &u1Val, seq: &uSeq1},
-				localF3bValComp{id: "u2", val: &u2Val, seq: &uSeq2},
+				truthValComp{id: "u1", val: &u1Val, seq: &uSeq1},
+				truthValComp{id: "u2", val: &u2Val, seq: &uSeq2},
 				Memo(mm1, func(*Cx) Element { return Text(fmt.Sprintf("mm1:%d", mm1)).ID("mm1") }),
 				Memo(mm2, func(*Cx) Element { return Text(fmt.Sprintf("mm2:%d", mm2)).ID("mm2") }),
 				ForEach(fe1, func(_ *Cx, s string) Element { return Text("f1:" + s).ID("fe1-lbl") }),
@@ -6308,7 +6309,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("F3c_ReuseSiblingPathSiblingAndDeferredLayerNoVerifyCrossPollution", func(t *testing.T) {
+	t.Run("ReuseSiblingPathSiblingAndDeferredLayerNoVerifyCrossPollution", func(t *testing.T) {
 		var pathVal, layerVal, uncachedVal Value[int]
 		reuseRenders := 0
 		reuseSib := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
@@ -6332,7 +6333,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 				Embed(reuseSib),
 				Embed(pathSib),
 				Div().ID("anchor").Width(40).Height(20).Child(
-					localF3bValComp{id: "u", val: &uncachedVal, seq: &seq},
+					truthValComp{id: "u", val: &uncachedVal, seq: &seq},
 					Anchored(Text(fmt.Sprintf("l:%d", lv)).ID("l-txt")).Position(10, 10),
 				),
 			)
@@ -6388,10 +6389,10 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("F4a_ListFixedNonValueRowOverwriteThenCanvasPanicConverges", func(t *testing.T) {
+	t.Run("ListFixedNonValueRowOverwriteThenCanvasPanicConverges", func(t *testing.T) {
 		m := NewModel(func(int) string { return "k" }, 10)
 		builds := 0
-		p := &localF4aListComp{model: m, builds: &builds}
+		p := &truthListComp{model: m, builds: &builds}
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x112233))
 		var failCanvas atomic.Bool
@@ -6484,11 +6485,11 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("F4b_HostRenderResetTableRewriteAndMultiPassOverwriteRollback", func(t *testing.T) {
+	t.Run("HostRenderResetTableRewriteAndMultiPassOverwriteRollback", func(t *testing.T) {
 		t.Run("ResetTableRewrite", func(t *testing.T) {
 			textVal := "v1"
 			builds := 0
-			p := &localF4bHostComp{text: &textVal, builds: &builds}
+			p := &truthHostComp{text: &textVal, builds: &builds}
 			var hostTick Value[int]
 			var paintColor Value[Color]
 			paintColor.Set(RGB(0x112233))
@@ -6549,7 +6550,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		t.Run("MultiPassOverwriteWithoutValueBlocksRepaint", func(t *testing.T) {
 			textVal := "v1"
 			builds := 0
-			p := &localF4bHostComp{text: &textVal, builds: &builds}
+			p := &truthHostComp{text: &textVal, builds: &builds}
 			var paintColor Value[Color]
 			paintColor.Set(RGB(0x112233))
 			var failPass2 atomic.Bool
@@ -6618,7 +6619,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		t.Run("MultiPassClearedBeforeWritebackPanicAllowsRepaint", func(t *testing.T) {
 			textVal := "v1"
 			builds := 0
-			p := &localF4bHostComp{text: &textVal, builds: &builds}
+			p := &truthHostComp{text: &textVal, builds: &builds}
 			var paintColor Value[Color]
 			paintColor.Set(RGB(0x112233))
 			var failPreP atomic.Bool
@@ -6711,12 +6712,12 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		})
 	})
 
-	t.Run("F4c_KeyedStatePreWritePanicRestoresOldKeyAndCleansOrphan", func(t *testing.T) {
+	t.Run("KeyedStatePreWritePanicRestoresOldKeyAndCleansOrphan", func(t *testing.T) {
 		t.Run("ExistingComponentPreWritePanic", func(t *testing.T) {
 			var failOnDark atomic.Bool
-			var ptrSeen *localF4cKeyBox
+			var ptrSeen *truthKeyBox
 			builds := 0
-			comp := &localF4cThemeKeyComp{failOnDark: &failOnDark, takeExtra: true, seed: 42, ptrSeen: &ptrSeen, builds: &builds}
+			comp := &truthThemeKeyComp{failOnDark: &failOnDark, takeExtra: true, seed: 42, ptrSeen: &ptrSeen, builds: &builds}
 
 			root := &observedTestView{viewFunc: newView(func(*Cx) Element {
 				return Div().ID("root").Column().Child(comp)
@@ -6767,8 +6768,8 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 					keyErr = fmt.Sprintf("keyedUses len = %d, want 1", len(usesMap))
 					return
 				}
-				wantKS := keyedKey{view: root, id: "root/ks", typ: reflect.TypeFor[localF4cKeyBox]()}
-				wantExtra := keyedKey{view: root, id: "root/extra", typ: reflect.TypeFor[localF4cKeyBox]()}
+				wantKS := keyedKey{view: root, id: "root/ks", typ: reflect.TypeFor[truthKeyBox]()}
+				wantExtra := keyedKey{view: root, id: "root/extra", typ: reflect.TypeFor[truthKeyBox]()}
 				if _, used := usesMap[wantKS]; !used {
 					keyErr = fmt.Sprintf("expected keyedUses to contain %+v, got %+v", wantKS, usesMap)
 					return
@@ -6778,8 +6779,8 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 					return
 				}
 				entry, hasKS := h.w.keyed[wantKS]
-				if !hasKS || entry == nil || entry.uses != 1 || entry.val.(*localF4cKeyBox) != ptr0 {
-					keyErr = fmt.Sprintf("restored key %+v mismatch: has=%v entry=%+v ptrMatch=%v", wantKS, hasKS, entry, entry != nil && entry.val.(*localF4cKeyBox) == ptr0)
+				if !hasKS || entry == nil || entry.uses != 1 || entry.val.(*truthKeyBox) != ptr0 {
+					keyErr = fmt.Sprintf("restored key %+v mismatch: has=%v entry=%+v ptrMatch=%v", wantKS, hasKS, entry, entry != nil && entry.val.(*truthKeyBox) == ptr0)
 					return
 				}
 				for k := range h.w.keyed {
@@ -6801,7 +6802,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			var showOrphan Value[bool]
 			var doPanic atomic.Bool
 			var tick Value[int]
-			orphan := &localF4cOrphanKeyComp{doPanic: &doPanic}
+			orphan := &truthOrphanKeyComp{doPanic: &doPanic}
 
 			root := newView(func(cx *Cx) Element {
 				_ = tick.Get(cx)
@@ -6852,7 +6853,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		})
 	})
 
-	t.Run("F4d_RetiredChildrenKeptVsRemovedSubscriptionsAndAliases", func(t *testing.T) {
+	t.Run("RetiredChildrenKeptVsRemovedSubscriptionsAndAliases", func(t *testing.T) {
 		var keptVal, oldVal, newVal, parentVal Value[int]
 		keptVal.Set(1)
 		oldVal.Set(2)
@@ -6861,9 +6862,9 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		keptBld, oldBld, newBld, aliasBld := 0, 0, 0, 0
 		oldStaticBld, migratedStaticBld := 0, 0
 		oldStaticTxt, migratedStaticTxt := "old-static", "mig-static"
-		keptChild := &localF4dValSubComp{id: "kept", val: &keptVal, builds: &keptBld}
-		oldChild := &localF4dValSubComp{id: "old", val: &oldVal, builds: &oldBld}
-		newChild := &localF4dValSubComp{id: "new", val: &newVal, builds: &newBld}
+		keptChild := &truthValSubComp{id: "kept", val: &keptVal, builds: &keptBld}
+		oldChild := &truthValSubComp{id: "old", val: &oldVal, builds: &oldBld}
+		newChild := &truthValSubComp{id: "new", val: &newVal, builds: &newBld}
 		oldStaticChild := &localCallbackComp{buildFn: func(*Cx) Element {
 			oldStaticBld++
 			return Text(oldStaticTxt).ID("old-static")
@@ -6872,7 +6873,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			migratedStaticBld++
 			return Text(migratedStaticTxt).ID("mig-static")
 		}}
-		aliasComp := &localF4bHostComp{text: new("alias"), builds: &aliasBld}
+		aliasComp := &truthHostComp{text: new("alias"), builds: &aliasBld}
 
 		var swapChild atomic.Bool
 		var failCandidate atomic.Bool
@@ -7028,12 +7029,12 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("F4e_UncommittedOrphanViewClosedWindowAndPostCommitNoFalseBlock", func(t *testing.T) {
+	t.Run("UncommittedOrphanViewClosedWindowAndPostCommitNoFalseBlock", func(t *testing.T) {
 		// 1. Uncommitted orphan View building a component before failure must not trigger repaintBlocked.
 		var showOrphan atomic.Bool
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x112233))
-		orphanComp := &localF4bHostComp{text: new("orphan-comp")}
+		orphanComp := &truthHostComp{text: new("orphan-comp")}
 		orphanView := newView(func(*Cx) Element {
 			return Div().ID("ov").Column().Child(
 				orphanComp,
@@ -7150,7 +7151,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 	t.Run("CrossFailureHostResetBeforeComponentRebuild", func(t *testing.T) {
 		textVal := "v1"
 		builds := 0
-		p := &localF4bHostComp{text: &textVal, builds: &builds}
+		p := &truthHostComp{text: &textVal, builds: &builds}
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x112233))
 		var failPreP, failCanvas atomic.Bool
@@ -7254,7 +7255,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 	t.Run("MissingComponentTapeAfterSiblingReuseAndHostResetPanicRepaint", func(t *testing.T) {
 		textVal := "v1"
 		builds := 0
-		p := &localF4bHostComp{text: &textVal, builds: &builds}
+		p := &truthHostComp{text: &textVal, builds: &builds}
 		var sibVal Value[int]
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x112233))
@@ -7366,7 +7367,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 	t.Run("UncommittedComponentAcrossUnvisitedCommitThenSubsequentFailure", func(t *testing.T) {
 		uText := "u1"
 		uBuilds := 0
-		u := &localF4bHostComp{text: &uText, builds: &uBuilds, readTheme: true}
+		u := &truthHostComp{text: &uText, builds: &uBuilds, readTheme: true}
 		var sibVal Value[int]
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x112233))
@@ -7531,7 +7532,7 @@ func TestLocalOutputScopeProductionZeroAllocs(t *testing.T) {
 }
 
 func TestOrdinaryComponentPureCacheHitZeroAllocs(t *testing.T) {
-	comp := &localF4bHostComp{text: new("ok")}
+	comp := &truthHostComp{text: new("ok")}
 	el := Text("ok").ID("lbl")
 	parentCache := &viewBuildCache{safe: true, used: 2}
 	root := newView(func(*Cx) Element { return comp })
@@ -7964,10 +7965,10 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		parentBranch.Set(true)
 		var outerTick Value[int]
 		var failNext atomic.Bool
-		var initPtrs []*localF4cKeyBox
+		var initPtrs []*truthKeyBox
 		mChild := &localCallbackComp{buildFn: func(cx *Cx) Element {
 			// Managed only via KeyedState (reads NO Value -> r.build == nil).
-			ks := KeyedState[localF4cKeyBox](cx, "evict-key")
+			ks := KeyedState[truthKeyBox](cx, "evict-key")
 			if ks.seq == 0 {
 				ks.seq = len(initPtrs) + 1
 				initPtrs = append(initPtrs, ks)
@@ -8013,7 +8014,7 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		if len(h.Errors()) != 1 {
 			t.Fatalf("expected overwrite fail, got %v", h.Errors())
 		}
-		wantKey := keyedKey{view: root, id: "root/o-wrap/p-box/evict-key", typ: reflect.TypeFor[localF4cKeyBox]()}
+		wantKey := keyedKey{view: root, id: "root/o-wrap/p-box/evict-key", typ: reflect.TypeFor[truthKeyBox]()}
 		var preErr string
 		h.do(func() {
 			e := h.w.views[root]
@@ -8190,7 +8191,7 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x112233))
 		feM := NewModel(func(s string) string { return s }, "a")
-		aliasComp := &localF4bHostComp{text: new("alias"), readTheme: true}
+		aliasComp := &truthHostComp{text: new("alias"), readTheme: true}
 		var hostDirBuilds atomic.Int32
 		dirComp := &localCallbackComp{buildFn: func(cx *Cx) Element {
 			hostDirBuilds.Add(1)
@@ -8381,14 +8382,14 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 	t.Run("KeyedPanicSafeAndTrayPanelInitFailureCleanup", func(t *testing.T) {
 		// 1. KeyedState panic recovery with deleted w.keyed[k] leaves no nil panic and restores only existing keys.
 		vPan := newView(func(*Cx) Element { return nil })
-		kKeep := keyedKey{view: vPan, id: "root/keep", typ: reflect.TypeFor[localF4cKeyBox]()}
-		kDrop := keyedKey{view: vPan, id: "root/drop", typ: reflect.TypeFor[localF4cKeyBox]()}
+		kKeep := keyedKey{view: vPan, id: "root/keep", typ: reflect.TypeFor[truthKeyBox]()}
+		kDrop := keyedKey{view: vPan, id: "root/drop", typ: reflect.TypeFor[truthKeyBox]()}
 		wPan := &windowRuntime{
 			app:   &App{},
 			views: map[View]*viewEntry{},
 			keyed: map[keyedKey]*keyedEntry{
-				kKeep: {val: &localF4cKeyBox{seq: 1}, uses: 1},
-				kDrop: {val: &localF4cKeyBox{seq: 2}, uses: 1},
+				kKeep: {val: &truthKeyBox{seq: 1}, uses: 1},
+				kDrop: {val: &truthKeyBox{seq: 2}, uses: 1},
 			},
 		}
 		var compRef *localCallbackComp
@@ -8458,7 +8459,7 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 	t.Run("CrossFailureListRowOverwriteHostResetPrePanicConsecutiveFailRepaintConverge", func(t *testing.T) {
 		m := NewModel(func(int) string { return "k" }, 10)
 		builds := 0
-		p := &localF4aListComp{model: m, builds: &builds}
+		p := &truthListComp{model: m, builds: &builds}
 		var paintColor Value[Color]
 		paintColor.Set(RGB(0x112233))
 		var failPreList, triggered atomic.Bool
@@ -8778,6 +8779,7 @@ func (p *syncCfgFailPlat) drain() {
 type syncCfgSurface struct {
 	countingSurface
 	configErr *error
+	renders   *int
 }
 
 func (s *syncCfgSurface) Configure(int, int) error {
@@ -8785,6 +8787,13 @@ func (s *syncCfgSurface) Configure(int, int) error {
 		return *s.configErr
 	}
 	return nil
+}
+
+func (s *syncCfgSurface) Render(sc *scene.Scene, r scene.GlyphRasterizer) error {
+	if s.renders != nil {
+		*s.renders++
+	}
+	return s.countingSurface.Render(sc, r)
 }
 
 type syncCfgFailGPU struct {
@@ -8796,6 +8805,7 @@ type syncCfgFailGPU struct {
 func (g *syncCfgFailGPU) newSurface(platform.SurfaceTarget) (gpuSurface, error) {
 	return &syncCfgSurface{
 		configErr: g.configErr,
+		renders:   g.renders,
 	}, nil
 }
 func (g *syncCfgFailGPU) failed() bool { return g.failDevice.Load() }
@@ -8823,55 +8833,113 @@ func (s *spyPhaseExecutor) shutdown(onDone func()) {
 	s.renderExecutor.shutdown(onDone)
 }
 
-func TestTryPaintFrameMergedDeferCleansStateOnClassificationPanic(t *testing.T) {
-	var armPanic atomic.Bool
-	root := newView(func(*Cx) Element {
-		return Div().ID("root").Column().Child(
-			Div().ID("pbox").Size(40).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
-				if armPanic.Swap(false) {
-					panic("classify phase boom")
-				}
-				s.Background(RGB(0x555555))
-			}),
-		)
-	})
-	h := NewHeadless(root, HeadlessOptions{Width: 160, Height: 120, verifyIncremental: true})
-	defer h.Close()
-	noErrors(t, h)
+func TestTruthIsolationTryPaintFrameDirectPanicCleanup(t *testing.T) {
+	t.Run("ClassificationPanic", func(t *testing.T) {
+		var armPanic atomic.Bool
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				Div().ID("pbox").Size(40).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
+					if armPanic.Swap(false) {
+						panic("classify phase boom")
+					}
+					s.Background(RGB(0x555555))
+				}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 160, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
 
-	var (
-		retF       *frame
-		retAcc     bool
-		retErr     error
-		genBefore  uint64
-		genAfter   uint64
-		closed     bool
-		vfbNil     bool
-		psNil      bool
-		vfyNil     bool
-		finalPhase valueAppPhase
-	)
-	h.do(func() {
-		genBefore = h.w.gen
-		h.w.state("root/pbox").setHovered(true)
-		h.w.paintStyles = map[string]preparedPaintStyle{"pre": {}}
-		armPanic.Store(true)
-		var fb repaintFallback
-		retF, retAcc, retErr = h.w.tryPaintFrame(map[string]bool{"root/pbox": true}, &fb)
-		genAfter = h.w.gen
-		closed = h.w.closed
-		vfbNil = h.w.verifyPaintFallback == nil
-		psNil = h.w.paintStyles == nil
-		vfyNil = h.w.verify == nil
-		finalPhase = h.w.app.values.phase
+		var (
+			retF       *frame
+			retAcc     bool
+			retErr     error
+			genBefore  uint64
+			genAfter   uint64
+			closed     bool
+			vfbNil     bool
+			psNil      bool
+			vfyRest    bool
+			finalPhase valueAppPhase
+		)
+		h.do(func() {
+			genBefore = h.w.gen
+			prevVerify := &verifyPass{}
+			h.w.verify = prevVerify
+			h.w.state("root/pbox").setHovered(true)
+			h.w.paintStyles = map[string]preparedPaintStyle{"pre": {}}
+			h.w.verifyPaintFallback = map[string][]verifyCall{"pre": {{}}}
+			armPanic.Store(true)
+			var fb repaintFallback
+			retF, retAcc, retErr = h.w.tryPaintFrame(map[string]bool{"root/pbox": true}, &fb)
+			genAfter = h.w.gen
+			closed = h.w.closed
+			vfbNil = h.w.verifyPaintFallback == nil
+			psNil = h.w.paintStyles == nil
+			vfyRest = h.w.verify == prevVerify
+			h.w.verify = nil
+			finalPhase = h.w.app.values.phase
+		})
+		if closed || retF != nil || !retAcc || retErr == nil || !strings.Contains(retErr.Error(), "classify phase boom") {
+			t.Fatalf("unexpected tryPaintFrame panic return: closed=%v f=%v accepted=%v err=%v", closed, retF, retAcc, retErr)
+		}
+		if !vfbNil || !psNil || !vfyRest || finalPhase != valueAppIdle || genAfter != genBefore+1 {
+			t.Fatalf("merged defer failed cleanup: vfbNil=%v paintStylesNil=%v vfyRest=%v phase=%v gen %d->%d",
+				vfbNil, psNil, vfyRest, finalPhase, genBefore, genAfter)
+		}
 	})
-	if closed || retF != nil || !retAcc || retErr == nil || !strings.Contains(retErr.Error(), "classify phase boom") {
-		t.Fatalf("unexpected tryPaintFrame panic return: closed=%v f=%v accepted=%v err=%v", closed, retF, retAcc, retErr)
-	}
-	if !vfbNil || !psNil || !vfyNil || finalPhase != valueAppIdle || genAfter != genBefore+1 {
-		t.Fatalf("merged defer failed cleanup: vfbNil=%v paintStylesNil=%v verifyNil=%v phase=%v gen %d->%d",
-			vfbNil, psNil, vfyNil, finalPhase, genBefore, genAfter)
-	}
+
+	t.Run("BeginVerifyRepaintInitPanic", func(t *testing.T) {
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				Div().ID("pbox").Size(40).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
+					s.Background(RGB(0x555555))
+				}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 160, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		var (
+			retF       *frame
+			retAcc     bool
+			retErr     error
+			genBefore  uint64
+			genAfter   uint64
+			closed     bool
+			vfbNil     bool
+			psNil      bool
+			vfyRest    bool
+			finalPhase valueAppPhase
+		)
+		h.do(func() {
+			genBefore = h.w.gen
+			prevVerify := &verifyPass{}
+			h.w.verify = prevVerify
+			h.w.paintStyles = map[string]preparedPaintStyle{"pre": {}}
+			h.w.verifyPaintFallback = map[string][]verifyCall{"pre": {{}}}
+			nilView := newView(func(*Cx) Element { return nil })
+			h.w.presented.verifyBuild.views[nilView] = nil
+			defer delete(h.w.presented.verifyBuild.views, nilView)
+			var fb repaintFallback
+			retF, retAcc, retErr = h.w.tryPaintFrame(map[string]bool{"root/pbox": true}, &fb)
+			genAfter = h.w.gen
+			closed = h.w.closed
+			vfbNil = h.w.verifyPaintFallback == nil
+			psNil = h.w.paintStyles == nil
+			vfyRest = h.w.verify == prevVerify
+			h.w.verify = nil
+			finalPhase = h.w.app.values.phase
+		})
+		if closed || retF != nil || !retAcc || retErr == nil {
+			t.Fatalf("unexpected beginVerifyRepaint init panic return: closed=%v f=%v accepted=%v err=%v", closed, retF, retAcc, retErr)
+		}
+		if !vfbNil || !psNil || !vfyRest || finalPhase != valueAppIdle || genAfter != genBefore+1 {
+			t.Fatalf("beginVerifyRepaint init panic failed cleanup: vfbNil=%v paintStylesNil=%v vfyRest=%v phase=%v gen %d->%d",
+				vfbNil, psNil, vfyRest, finalPhase, genBefore, genAfter)
+		}
+	})
 }
 
 func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
@@ -9449,6 +9517,16 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 		triggerRender(utilWin.rt, utilView, "Tray.OpenPanel", func() { tr.OpenPanel() })
 		modalWin.Close()
 
+		// Invalid OpenWindow arguments reject via phase guard before parameter validation.
+		triggerRender(utilWin.rt, utilView, "App.OpenWindow", func() {
+			app.OpenWindow(WindowOptions{Title: "BadModal", Modal: WindowModalityWindow}, emptyView())
+		})
+		for _, e := range appErrs {
+			if !strings.Contains(e.Error(), "during build or paint") {
+				t.Fatalf("App.OpenWindow validated options before lifecycle phase guard: %v", e)
+			}
+		}
+
 		// Pre-short-circuit priority negative tests during protected Render phase.
 		triggerRender(utilWin.rt, utilView, "Window.Close", func() { closedWin.Close() })
 		triggerRender(utilWin.rt, utilView, "Tray.Close", func() { closedTray.Close() })
@@ -9465,89 +9543,450 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 		triggerRender(utilWin.rt, utilView, "App.Quit", func() { app.Quit() })
 		triggerRender(utilWin.rt, utilView, "App.RequestQuit", func() { app.RequestQuit() })
 		triggerRender(utilWin.rt, utilView, "App.OpenWindow", func() { app.OpenWindow(WindowOptions{}, emptyView()) })
+		triggerRender(utilWin.rt, utilView, "Tray.SetPanel", func() {
+			_ = tr.SetPanel(&TrayPanelOptions{Width: 180, Height: 120, Root: emptyView()})
+		})
 		app.quitting = false
 
 		app.gpuState = gpuStateFatal
 		triggerRender(utilWin.rt, utilView, "App.Quit", func() { app.Quit() })
 		triggerRender(utilWin.rt, utilView, "App.RequestQuit", func() { app.RequestQuit() })
 		triggerRender(utilWin.rt, utilView, "App.OpenWindow", func() { app.OpenWindow(WindowOptions{}, emptyView()) })
+		triggerRender(utilWin.rt, utilView, "Tray.SetPanel", func() {
+			_ = tr.SetPanel(&TrayPanelOptions{Width: 180, Height: 120, Root: emptyView()})
+		})
 		app.gpuState = gpuStateReady
 	})
 
 	t.Run("SyncConfigureSurfacePostAndTeardownDecoupling", func(t *testing.T) {
-		var cfgErr error
-		var renders int
-		plat := &syncCfgFailPlat{}
-		app := newApp(plat, nil)
-		defer app.leaveUIThread(app.enterUIThread())
-		spyExec := &spyPhaseExecutor{renderExecutor: inlineRenderExecutor{}}
-		app.executor = spyExec
-		app.gpu = &syncCfgFailGPU{configErr: &cfgErr, renders: &renders}
-		app.SetGPUErrorDialog(false)
-		var appErrs []error
-		app.OnError(func(err error) { appErrs = append(appErrs, err) })
+		newFixture := func(t *testing.T) (plat *syncCfgFailPlat, app *App, spyExec *spyPhaseExecutor, gpu *syncCfgFailGPU, cfgErr *error, renders *int, appErrs *[]error) {
+			t.Helper()
+			plat = &syncCfgFailPlat{}
+			app = newApp(plat, nil)
+			spyExec = &spyPhaseExecutor{renderExecutor: inlineRenderExecutor{}}
+			app.executor = spyExec
+			cfgErr = new(error)
+			renders = new(int)
+			gpu = &syncCfgFailGPU{configErr: cfgErr, renders: renders}
+			app.gpu = gpu
+			app.SetGPUErrorDialog(false)
+			errs := make([]error, 0, 4)
+			appErrs = &errs
+			app.OnError(func(err error) { errs = append(errs, err) })
+			return
+		}
 
-		var win *Window
-		var triggerInRender atomic.Bool
-		src := new(Value[int])
-		dSync := Derive(func(at ReadContext) int {
-			v := src.Get(at)
-			if v > 0 && win != nil {
-				(*platformHandler)(win.rt).Resized(420, 260, 1)
+		// 1a. valueAppFrame configureSurface failure revokes window, closes surface immediately, blocks inline renders, and recovers on drain.
+		t.Run("ValueAppFrameConfigureFailBlocksRenderUntilDrain", func(t *testing.T) {
+			plat, app, spyExec, gpu, cfgErr, renders, appErrs := newFixture(t)
+			defer app.leaveUIThread(app.enterUIThread())
+			defer app.shutdown()
+
+			var win *Window
+			var triggerInRender atomic.Bool
+			var observedFramePhase bool
+			winView := newView(func(*Cx) Element {
+				if triggerInRender.Swap(false) && win != nil {
+					observedFramePhase = app.values.phase == valueAppFrame && !computingDerived(app.values)
+					win.rt.configureSurface()
+				}
+				return Div().ID("gpu").Size(80)
+			})
+			win = app.OpenWindow(WindowOptions{Width: 200, Height: 140}, winView)
+			tr, err := app.NewTray(TrayOptions{
+				Icon:  trayIcon(),
+				Panel: &TrayPanelOptions{Width: 200, Height: 120, Root: emptyView()},
+			})
+			if err != nil {
+				t.Fatalf("NewTray failed: %v", err)
 			}
-			return v
-		})
-		winView := newView(func(cx *Cx) Element {
-			_ = dSync.Get(cx)
-			if triggerInRender.Swap(false) && win != nil {
-				(*platformHandler)(win.rt).Resized(380, 240, 1)
+			tr.OpenPanel()
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+			if win.rt.surface == nil || !tr.PanelOpen() || *renders == 0 {
+				t.Fatalf("expected active surface and open panel: surf=%v open=%v renders=%d", win.rt.surface, tr.PanelOpen(), *renders)
 			}
-			return Text("gpu").ID("gpu")
+			panelRT := tr.panel.rt
+
+			*cfgErr = errors.New("sync frame configure boom")
+			gpu.failDevice.Store(true)
+			epoch0 := app.deviceEpoch
+			posts0 := len(plat.posts)
+			errs0 := len(*appErrs)
+			triggerInRender.Store(true)
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+
+			if !observedFramePhase || len(plat.posts) != posts0+1 || win.rt.surface != nil || win.rt.hasRenderSurface() || win.rt.canSubmitFrame(win.rt.presented, false) {
+				t.Fatalf("valueAppFrame configureSurface post/disable mismatch: framePhase=%v posts=%d->%d surf=%v has=%v",
+					observedFramePhase, posts0, len(plat.posts), win.rt.surface, win.rt.hasRenderSurface())
+			}
+			if len(*appErrs) != errs0 || app.deviceEpoch != epoch0 || win.rt.closed || tr.closed || panelRT.closed || spyExec.revokes.Load() < 1 {
+				t.Fatalf("pre-drain unexpected side effects: errs=%v epoch=%d->%d closed=%v/%v/%v revokes=%d",
+					*appErrs, epoch0, app.deviceEpoch, win.rt.closed, tr.closed, panelRT.closed, spyExec.revokes.Load())
+			}
+
+			// Logical frame build while broken surface awaits drain must not invoke inline surface.Render.
+			rendersBefore := *renders
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+			if *renders != rendersBefore {
+				t.Fatalf("broken surface invoked Render before drain: %d -> %d", rendersBefore, *renders)
+			}
+
+			*cfgErr = nil
+			gpu.failDevice.Store(false)
+			plat.drain()
+			if len(*appErrs) == errs0 || app.deviceEpoch != epoch0+1 || win.rt.surface == nil || win.rt.surfaceState != surfaceReady || win.rt.closed || tr.closed || panelRT.closed || panelRT.surface == nil {
+				t.Fatalf("post-drain frame recovery mismatch: errs=%v epoch=%d->%d surf=%v state=%v closed=%v/%v panelSurf=%v",
+					*appErrs, epoch0, app.deviceEpoch, win.rt.surface, win.rt.surfaceState, win.rt.closed, tr.closed, panelRT.surface)
+			}
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+			if *renders <= rendersBefore {
+				t.Fatalf("expected resumed inline Render after device recovery: %d -> %d", rendersBefore, *renders)
+			}
 		})
-		win = app.OpenWindow(WindowOptions{Width: 200, Height: 140}, winView)
-		tr, err := app.NewTray(TrayOptions{
-			Icon:  trayIcon(),
-			Panel: &TrayPanelOptions{Width: 200, Height: 120, Root: emptyView()},
+
+		// 1b. valueAppIdle + stabilizeDerived() configureSurface failure blocks broken surface and posts applyRenderReceipt.
+		t.Run("ValueAppIdleStabilizeDerivedConfigureFail", func(t *testing.T) {
+			plat, app, spyExec, _, cfgErr, renders, appErrs := newFixture(t)
+			now := time.Unix(6000, 0)
+			app.clock = &now
+			defer app.leaveUIThread(app.enterUIThread())
+			defer app.shutdown()
+
+			var win *Window
+			var src Value[int]
+			var observedIdleDerived bool
+			dSync := Derive(func(at ReadContext) int {
+				v := src.Get(at)
+				if v > 0 && win != nil {
+					observedIdleDerived = app.values.phase == valueAppIdle && computingDerived(app.values)
+					(*platformHandler)(win.rt).Resized(420, 260, 1)
+				}
+				return v
+			})
+			winView := newView(func(cx *Cx) Element {
+				_ = dSync.Get(cx)
+				return Div().ID("gpu").Size(80)
+			})
+			win = app.OpenWindow(WindowOptions{Width: 200, Height: 140}, winView)
+			tr, err := app.NewTray(TrayOptions{
+				Icon:  trayIcon(),
+				Panel: &TrayPanelOptions{Width: 200, Height: 120, Root: emptyView()},
+			})
+			if err != nil {
+				t.Fatalf("NewTray failed: %v", err)
+			}
+			tr.OpenPanel()
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+			panelRT := tr.panel.rt
+
+			*cfgErr = errors.New("sync derived stabilize configure boom")
+			epoch0 := app.deviceEpoch
+			posts0 := len(plat.posts)
+			errs0 := len(*appErrs)
+			src.Set(1)
+			win.rt.stabilizeDerived()
+
+			if !observedIdleDerived || len(plat.posts) != posts0+1 || win.rt.surface != nil {
+				t.Fatalf("stabilizeDerived configureSurface mismatch: observed=%v posts=%d->%d surf=%v",
+					observedIdleDerived, posts0, len(plat.posts), win.rt.surface)
+			}
+			if len(*appErrs) != errs0 || app.deviceEpoch != epoch0 || win.rt.closed || tr.closed || panelRT.closed || spyExec.revokes.Load() < 1 {
+				t.Fatalf("stabilizeDerived pre-drain side effect: errs=%v epoch=%d->%d closed=%v/%v/%v revokes=%d",
+					*appErrs, epoch0, app.deviceEpoch, win.rt.closed, tr.closed, panelRT.closed, spyExec.revokes.Load())
+			}
+			rendersBefore := *renders
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+			if *renders != rendersBefore {
+				t.Fatalf("broken surface rendered before drain: %d -> %d", rendersBefore, *renders)
+			}
+
+			*cfgErr = nil
+			plat.drain()
+			if len(*appErrs) == errs0 || app.deviceEpoch != epoch0 || win.rt.surfaceState != surfaceRecovering || len(app.timers) == 0 {
+				t.Fatalf("post-drain stabilizeDerived recreate schedule mismatch: errs=%v epoch=%d->%d state=%v timers=%d",
+					*appErrs, epoch0, app.deviceEpoch, win.rt.surfaceState, len(app.timers))
+			}
+			now = now.Add(surfaceRetryDelays[0])
+			app.runTimers()
+			if win.rt.surface == nil || win.rt.surfaceState != surfaceReady || win.rt.closed || panelRT.closed {
+				t.Fatalf("post-timer stabilizeDerived recovery mismatch: surf=%v state=%v closed=%v panelClosed=%v",
+					win.rt.surface, win.rt.surfaceState, win.rt.closed, panelRT.closed)
+			}
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+			if *renders <= rendersBefore {
+				t.Fatalf("expected resumed inline Render after surface recreate: %d -> %d", rendersBefore, *renders)
+			}
 		})
-		if err != nil {
-			t.Fatalf("NewTray failed: %v", err)
-		}
-		tr.OpenPanel()
-		if win.rt.surface == nil || !tr.PanelOpen() {
-			t.Fatal("expected initialized surface and open tray panel")
-		}
-		panelRT := tr.panel.rt
 
-		// Fail configureSurface synchronously inside valueAppFrame and Derived computation -> must defer via app.post.
-		cfgErr = errors.New("sync surface configure boom")
-		app.gpu.(*syncCfgFailGPU).failDevice.Store(true)
-		triggerInRender.Store(true)
-		win.rt.invalidate(winView)
-		win.rt.produceFrame(true)
-		src.Set(1)
-		win.rt.invalidate(winView)
-		win.rt.produceFrame(true)
+		// 1c. valueAppCheck (rerun) configureSurface failure closes surface, posts receipt, and blocks renders until drain.
+		t.Run("ValueAppCheckConfigureFail", func(t *testing.T) {
+			plat, app, spyExec, _, cfgErr, renders, appErrs := newFixture(t)
+			now := time.Unix(7000, 0)
+			app.clock = &now
+			defer app.leaveUIThread(app.enterUIThread())
+			defer app.shutdown()
 
-		if win.rt.closed || tr.closed || panelRT.closed || app.gpuState == gpuStateFatal || len(plat.posts) == 0 {
-			t.Fatalf("configureSurface failed synchronously instead of posting: closed=%v/%v/%v gpuState=%v posts=%d",
-				win.rt.closed, tr.closed, panelRT.closed, app.gpuState, len(plat.posts))
-		}
+			var win *Window
+			var triggerInCheck atomic.Bool
+			var observedCheckPhase bool
+			winView := newView(func(cx *Cx) Element {
+				if cx.w.rechecking && triggerInCheck.Swap(false) && win != nil {
+					observedCheckPhase = app.values.phase == valueAppCheck
+					win.rt.configureSurface()
+				}
+				return Div().ID("gpu").Size(80)
+			})
+			win = app.OpenWindow(WindowOptions{Width: 200, Height: 140}, winView)
+			win.rt.verifyNotify = true
+			win.rt.twins = true
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
 
-		// Drain posted errors on UI idle thread -> fatal teardown runs cleanly once across window, panel and executor.
-		panel := tr.panel
-		plat.drain()
-		if app.gpuState != gpuStateFatal || !win.rt.closed || !panelRT.closed || plat.quitCount < 1 {
-			t.Fatalf("fatal teardown incomplete: gpuState=%v winClosed=%v panelClosed=%v quitCount=%d",
-				app.gpuState, win.rt.closed, panelRT.closed, plat.quitCount)
-		}
-		if spyExec.revokes.Load() < 1 || len(appErrs) == 0 {
-			t.Fatalf("expected executor revokes >= 1 and fatal error reported, got revokes=%d errs=%v", spyExec.revokes.Load(), appErrs)
-		}
-		app.shutdown()
-		if !tr.closed || !panel.destroyed || tr.panel != nil || spyExec.shutdowns.Load() < 1 {
-			t.Fatalf("App.shutdown after fatal GPU failed cleanup: trayClosed=%v destroyed=%v panelNil=%v shutdowns=%d",
-				tr.closed, panel.destroyed, tr.panel == nil, spyExec.shutdowns.Load())
-		}
+			*cfgErr = errors.New("sync check configure boom")
+			epoch0 := app.deviceEpoch
+			posts0 := len(plat.posts)
+			errs0 := len(*appErrs)
+			triggerInCheck.Store(true)
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+
+			if !observedCheckPhase || len(plat.posts) != posts0+1 || win.rt.surface != nil {
+				t.Fatalf("valueAppCheck configureSurface mismatch: observed=%v posts=%d->%d surf=%v",
+					observedCheckPhase, posts0, len(plat.posts), win.rt.surface)
+			}
+			if len(*appErrs) != errs0 || app.deviceEpoch != epoch0 || win.rt.closed || spyExec.revokes.Load() < 1 {
+				t.Fatalf("valueAppCheck pre-drain side effect: errs=%v epoch=%d->%d closed=%v revokes=%d",
+					*appErrs, epoch0, app.deviceEpoch, win.rt.closed, spyExec.revokes.Load())
+			}
+			rendersBefore := *renders
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+			if *renders != rendersBefore {
+				t.Fatalf("broken surface rendered during valueAppCheck test before drain: %d -> %d", rendersBefore, *renders)
+			}
+
+			*cfgErr = nil
+			plat.drain()
+			if len(*appErrs) == errs0 || win.rt.surfaceState != surfaceRecovering || len(app.timers) == 0 {
+				t.Fatalf("post-drain check recreate schedule mismatch: errs=%v state=%v timers=%d",
+					*appErrs, win.rt.surfaceState, len(app.timers))
+			}
+			now = now.Add(surfaceRetryDelays[0])
+			app.runTimers()
+			if win.rt.surface == nil || win.rt.surfaceState != surfaceReady || win.rt.closed {
+				t.Fatalf("post-timer check recovery mismatch: surf=%v state=%v closed=%v", win.rt.surface, win.rt.surfaceState, win.rt.closed)
+			}
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+			if *renders <= rendersBefore {
+				t.Fatalf("expected resumed inline Render after valueAppCheck recovery: %d -> %d", rendersBefore, *renders)
+			}
+		})
+
+		// 2. Dual-window late configure receipts after source window closes or deviceEpoch advances.
+		t.Run("DualWindowLateConfigureReceipts", func(t *testing.T) {
+			// Scenario 1: Shared device failure when source window A closes before drain -> still recovers shared device for surviving B.
+			t.Run("SharedDeviceFailWhenSourceClosesBeforeDrain", func(t *testing.T) {
+				plat, app, _, gpu, cfgErr, _, appErrs := newFixture(t)
+				defer app.leaveUIThread(app.enterUIThread())
+				defer app.shutdown()
+				app.SetQuitOnLastWindowClosed(false)
+
+				var winA *Window
+				var arm atomic.Bool
+				viewA := newView(func(*Cx) Element {
+					if arm.Swap(false) && winA != nil {
+						winA.rt.configureSurface()
+					}
+					return Div().ID("a").Size(60)
+				})
+				winA = app.OpenWindow(WindowOptions{Width: 200, Height: 140}, viewA)
+				winB := app.OpenWindow(WindowOptions{Width: 200, Height: 140}, emptyView())
+				winA.rt.invalidate(viewA)
+				winA.rt.produceFrame(true)
+				app.gpuState = gpuStateReady
+
+				*cfgErr = errors.New("shared device lost configure")
+				gpu.failDevice.Store(true)
+				epoch0 := app.deviceEpoch
+				arm.Store(true)
+				winA.rt.invalidate(viewA)
+				winA.rt.produceFrame(true)
+
+				if len(plat.posts) != 1 || winA.rt.surface != nil || app.deviceEpoch != epoch0 || len(*appErrs) != 0 {
+					t.Fatalf("pre-close mismatch: posts=%d surfA=%v epoch=%d/%d errs=%v",
+						len(plat.posts), winA.rt.surface, app.deviceEpoch, epoch0, *appErrs)
+				}
+				winA.Close()
+				if !winA.rt.closed || winB.rt.closed || app.deviceEpoch != epoch0 {
+					t.Fatalf("closing A pre-drain affected B or epoch: aClosed=%v bClosed=%v epoch=%d/%d",
+						winA.rt.closed, winB.rt.closed, app.deviceEpoch, epoch0)
+				}
+
+				*cfgErr = nil
+				gpu.failDevice.Store(false)
+				plat.drain()
+				if app.deviceEpoch <= epoch0 || len(*appErrs) == 0 || winB.rt.closed || winB.rt.surface == nil {
+					t.Fatalf("late shared device receipt did not recover B: epoch=%d->%d errs=%v bClosed=%v bSurf=%v",
+						epoch0, app.deviceEpoch, *appErrs, winB.rt.closed, winB.rt.surface)
+				}
+			})
+
+			// Scenario 2: Stale deviceEpoch receipt ignored cleanly on drain.
+			t.Run("StaleDeviceEpochIgnoredOnDrain", func(t *testing.T) {
+				plat, app, _, _, cfgErr, _, appErrs := newFixture(t)
+				defer app.leaveUIThread(app.enterUIThread())
+				defer app.shutdown()
+
+				var winA *Window
+				var arm atomic.Bool
+				viewA := newView(func(*Cx) Element {
+					if arm.Swap(false) && winA != nil {
+						winA.rt.configureSurface()
+					}
+					return Div().ID("a").Size(60)
+				})
+				winA = app.OpenWindow(WindowOptions{Width: 200, Height: 140}, viewA)
+				winB := app.OpenWindow(WindowOptions{Width: 200, Height: 140}, emptyView())
+				winA.rt.invalidate(viewA)
+				winA.rt.produceFrame(true)
+
+				*cfgErr = errors.New("stale epoch configure")
+				arm.Store(true)
+				winA.rt.invalidate(viewA)
+				winA.rt.produceFrame(true)
+
+				app.deviceEpoch++
+				epochBefore := app.deviceEpoch
+				errsBefore := len(*appErrs)
+				plat.drain()
+				if len(*appErrs) != errsBefore || app.deviceEpoch != epochBefore || winB.rt.closed {
+					t.Fatalf("stale deviceEpoch receipt was not ignored: errs=%v epoch=%d->%d bClosed=%v",
+						*appErrs, epochBefore, app.deviceEpoch, winB.rt.closed)
+				}
+			})
+
+			// Scenario 3: Window-only surface error after source window A closes -> safely ignored, no device recovery or harm to B.
+			t.Run("WindowOnlyErrorIgnoredWhenSourceClosed", func(t *testing.T) {
+				plat, app, _, gpu, cfgErr, _, appErrs := newFixture(t)
+				defer app.leaveUIThread(app.enterUIThread())
+				defer app.shutdown()
+				app.SetQuitOnLastWindowClosed(false)
+
+				var winA *Window
+				var arm atomic.Bool
+				viewA := newView(func(*Cx) Element {
+					if arm.Swap(false) && winA != nil {
+						winA.rt.configureSurface()
+					}
+					return Div().ID("a").Size(60)
+				})
+				winA = app.OpenWindow(WindowOptions{Width: 200, Height: 140}, viewA)
+				winB := app.OpenWindow(WindowOptions{Width: 200, Height: 140}, emptyView())
+				winA.rt.invalidate(viewA)
+				winA.rt.produceFrame(true)
+
+				*cfgErr = errors.New("window-only configure fail")
+				gpu.failDevice.Store(false)
+				arm.Store(true)
+				winA.rt.invalidate(viewA)
+				winA.rt.produceFrame(true)
+
+				winA.Close()
+				epochBefore := app.deviceEpoch
+				errsBefore := len(*appErrs)
+				bSurfBefore := winB.rt.surface
+				plat.drain()
+				if len(*appErrs) != errsBefore || app.deviceEpoch != epochBefore || winB.rt.closed || winB.rt.surface != bSurfBefore {
+					t.Fatalf("closed window-only configure error leaked to device/B: errs=%v epoch=%d->%d bClosed=%v bSurfChanged=%v",
+						*appErrs, epochBefore, app.deviceEpoch, winB.rt.closed, winB.rt.surface != bSurfBefore)
+				}
+			})
+		})
+
+		// 3. Internal teardown paths bypass public lifecycle phase guard cleanly even under valueAppFrame, plus fatal GPU teardown.
+		t.Run("InternalTeardownBypassAndFatalGPUCleanup", func(t *testing.T) {
+			plat1 := &syncCfgFailPlat{}
+			app1 := newApp(plat1, nil)
+			app1.gpu = &fakeGPUBackend{}
+			defer app1.leaveUIThread(app1.enterUIThread())
+			defer app1.shutdown()
+
+			w1 := app1.OpenWindow(WindowOptions{Width: 160, Height: 120}, emptyView())
+			tr1, err := app1.NewTray(TrayOptions{
+				Icon:  trayIcon(),
+				Panel: &TrayPanelOptions{Width: 180, Height: 120, Root: emptyView()},
+			})
+			if err != nil {
+				t.Fatalf("NewTray failed: %v", err)
+			}
+			tr1.OpenPanel()
+			prevPhase := app1.valueDomain().enter(valueAppFrame)
+			var guardedErr any
+			func() {
+				defer func() { guardedErr = recover() }()
+				w1.Close()
+			}()
+			if guardedErr == nil {
+				app1.valueDomain().restore(prevPhase)
+				t.Fatal("expected public Window.Close to panic during valueAppFrame")
+			}
+			app1.syncModalState()
+			tr1.closeInternal()
+			w1.rt.closeTree()
+			app1.valueDomain().restore(prevPhase)
+			if !tr1.closed || !w1.rt.closed {
+				t.Fatalf("internal teardown failed during protected phase: trayClosed=%v winClosed=%v", tr1.closed, w1.rt.closed)
+			}
+
+			// Complete fatal GPU teardown when failure persists across posted recoveries.
+			plat, app, spyExec, gpu, cfgErr, _, appErrs := newFixture(t)
+			defer app.leaveUIThread(app.enterUIThread())
+			var win *Window
+			var arm atomic.Bool
+			winView := newView(func(*Cx) Element {
+				if arm.Swap(false) && win != nil {
+					(*platformHandler)(win.rt).Resized(380, 240, 1)
+				}
+				return Div().ID("gpu").Size(80)
+			})
+			win = app.OpenWindow(WindowOptions{Width: 200, Height: 140}, winView)
+			tr, err := app.NewTray(TrayOptions{
+				Icon:  trayIcon(),
+				Panel: &TrayPanelOptions{Width: 200, Height: 120, Root: emptyView()},
+			})
+			if err != nil {
+				t.Fatalf("NewTray failed: %v", err)
+			}
+			tr.OpenPanel()
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+			panelRT := tr.panel.rt
+			panel := tr.panel
+
+			*cfgErr = errors.New("fatal sync configure boom")
+			gpu.failDevice.Store(true)
+			arm.Store(true)
+			win.rt.invalidate(winView)
+			win.rt.produceFrame(true)
+			plat.drain()
+			if app.gpuState != gpuStateFatal || !win.rt.closed || !panelRT.closed || plat.quitCount < 1 || len(*appErrs) == 0 {
+				t.Fatalf("fatal teardown incomplete: gpuState=%v winClosed=%v panelClosed=%v quitCount=%d errs=%v",
+					app.gpuState, win.rt.closed, panelRT.closed, plat.quitCount, *appErrs)
+			}
+			app.shutdown()
+			if !tr.closed || !panel.destroyed || tr.panel != nil || spyExec.shutdowns.Load() < 1 {
+				t.Fatalf("App.shutdown after fatal GPU failed cleanup: trayClosed=%v destroyed=%v panelNil=%v shutdowns=%d",
+					tr.closed, panel.destroyed, tr.panel == nil, spyExec.shutdowns.Load())
+			}
+		})
 	})
 
 	t.Run("DerivedSevenTriggerBreakdown", func(t *testing.T) {
@@ -9847,7 +10286,7 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 	})
 
 	t.Run("ValidIdleBetweenPassAndCommitCloseZeroResidual", func(t *testing.T) {
-		assertSlotsClean := func(t *testing.T, w *windowRuntime, mustGone ...Element) {
+		assertSlotsClean := func(t *testing.T, w *windowRuntime) {
 			t.Helper()
 			if !w.closed || w.needsFrame || w.compTx != nil {
 				t.Fatalf("invalid post-close runtime state: closed=%v needsFrame=%v compTx=%+v", w.closed, w.needsFrame, w.compTx)
@@ -9856,22 +10295,19 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 				t.Fatalf("unclosed slot tables: stagedFE=%d stagedSkip=%d fe=%d skip=%d",
 					len(w.stagedForEaches), len(w.stagedSkips), len(w.forEaches), len(w.skipSlots))
 			}
-			goneSet := make(map[Element]bool, len(mustGone))
-			for _, g := range mustGone {
-				if g != nil {
-					goneSet[g] = true
-				}
-			}
 			for _, ve := range w.views {
 				if ve == nil {
 					continue
 				}
-				for ck := range ve.comps {
-					if goneSet[ck] {
-						t.Fatalf("uncommitted fresh slot %T leaked in e.comps after close", ck)
-					}
+				for ck, cr := range ve.comps {
 					switch s := ck.(type) {
 					case *forEachSlot:
+						if !s.committedValid || s.stagedFresh {
+							t.Fatalf("uncommitted/fresh forEachSlot leaked in e.comps after close: %+v", s)
+						}
+						if cr.build != nil || (s.committedBuilt.output != 0 && cr.output != s.committedBuilt.output) {
+							t.Fatalf("forEachSlot e.comps candidate residue: cr=%+v committed=%+v", cr, s.committedBuilt)
+						}
 						if s.staged || s.stagedFresh || s.stagedRebuilt || s.stagedSpliced || s.stagedHasRange ||
 							s.stagedAdapter != nil || s.stagedNotifier != nil || s.stagedSeq != 0 || s.stagedLocalGen != 0 ||
 							s.stagedRows != nil || s.stagedByKey != nil || len(s.stagedAdded) != 0 {
@@ -9882,7 +10318,25 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 								t.Fatalf("committed forEachRowEntry retained staged state after close: %+v", row)
 							}
 						}
+					case *forEachRowComp:
+						e := s.entry
+						if e == nil || e.slot == nil || !e.slot.committedValid || e.slot.committedByKey[e.key] != e {
+							t.Fatalf("uncommitted forEachRowComp leaked in e.comps after close: %+v", e)
+						}
+						if e.stagedValid || e.stagedPos != 0 || e.stagedVer != 0 || e.stagedNode != nil || e.stagedCache != nil {
+							t.Fatalf("forEachRowComp entry retained staged state after close: %+v", e)
+						}
+						if cr.build != nil || cr.el != e.committedBuilt.el {
+							t.Fatalf("forEachRowComp e.comps retained candidate build/el: cr=%+v committed=%+v", cr, e.committedBuilt)
+						}
 					case *skipSlot:
+						if !s.committedValid || s.stagedFresh {
+							t.Fatalf("uncommitted/fresh skipSlot leaked in e.comps after close: %+v", s)
+						}
+						if s.active != s.committedEl || cr.el != s.committedComp.el || cr.build != nil {
+							t.Fatalf("skipSlot retained candidate active/comps state: active=%p committedEl=%p cr=%+v committedComp=%+v",
+								s.active, s.committedEl, cr, s.committedComp)
+						}
 						if s.staged || s.stagedRebuilt || s.stagedFresh || s.stagedMutableKeyed || s.stagedPathMerge ||
 							s.stagedPathMutableKeyed || s.stagedPathDeps != 0 || s.stagedInput != nil ||
 							s.stagedEl != nil || s.stagedTwin != nil {
@@ -9893,27 +10347,30 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			}
 		}
 
-		// 1a. OnSizeChange close with fresh uncommitted ForEach + Memo candidates & needsFrame == true before callback.
+		// 1a. OnSizeChange close with fresh uncommitted ForEach + Memo candidates & pre-pass needsFrame == true.
 		t.Run("OnSizeChangeFreshSlotsZeroResidual", func(t *testing.T) {
 			var boxW Value[float32]
 			boxW.Set(60)
 			var showFresh Value[bool]
-			var dummy Value[int]
 			m := Slice([]string{"a", "b"}, func(s string) string { return s })
 			var sawNeeds bool
-			var freshFE, freshSkip Element
 			root := newView(func(cx *Cx) Element {
-				_ = dummy.Get(cx)
+				sf := showFresh.Get(cx)
+				if sf && !cx.w.verifying() && !cx.w.rechecking {
+					cx.w.needsFrame = true
+				}
 				col := Div().ID("root").Column().Child(
 					Div().ID("sizer").Width(boxW.Get(cx)).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
 						if sz.Width >= 100 {
-							dummy.Set(dummy.value + 1)
 							sawNeeds = cx.w.needsFrame
+							if !sawNeeds {
+								return
+							}
 							cx.Window().Close()
 						}
 					}),
 				)
-				if showFresh.Get(cx) {
+				if sf {
 					col.Child(
 						ForEach(m, func(_ *Cx, s string) Element { return Text(s).ID(s) }).ID("fresh-fe"),
 						Memo(1, func(*Cx) Element { return Text("fresh-m").ID("fm") }),
@@ -9922,6 +10379,7 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 				return col
 			})
 			h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 140})
+			defer h.Close()
 			noErrors(t, h)
 			rt := h.w
 			h.do(func() {
@@ -9929,53 +10387,75 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 				showFresh.Set(true)
 			})
 			h.Settle()
-			h.Close()
 			if errs := h.Errors(); len(errs) != 0 || !sawNeeds {
 				t.Fatalf("OnSizeChange fresh close: errs=%v sawNeeds=%v", errs, sawNeeds)
 			}
-			assertSlotsClean(t, rt, freshFE, freshSkip)
-			// Verify no forEachSlot or skipSlot remains anywhere in views[root].comps.
+			assertSlotsClean(t, rt)
 			for ck := range rt.views[root].comps {
 				switch ck.(type) {
-				case *forEachSlot, *skipSlot:
+				case *forEachSlot, *skipSlot, *forEachRowComp:
 					t.Fatalf("unexpected fresh slot %T remained in views[root].comps after close", ck)
 				}
 			}
 		})
 
-		// 1b. OnSizeChange close with committed ForEach row append + Memo candidate change -> clears staged*, keeps clean.
+		// 1b. OnSizeChange close with committed ForEach row update/append + Memo key update -> clears candidate els & staged* before h.Close().
 		t.Run("OnSizeChangeCommittedSlotsClearedZeroResidual", func(t *testing.T) {
 			var boxW Value[float32]
 			boxW.Set(60)
 			var memoKey Value[int]
 			memoKey.Set(1)
-			var dummy Value[int]
+			var row0Ver Value[int]
+			row0Ver.Set(1)
 			m := NewModel(func(s string) string { return s }, "r0")
-			var freshSlot Element
+			elemA := Text("memo-A").ID("m-lbl")
+			elemB := Text("memo-B").ID("m-lbl")
+			row0A := Text("r0-A").ID("r0-lbl")
+			row0B := Text("r0-B").ID("r0-lbl")
 			var sawNeeds bool
 			root := newView(func(cx *Cx) Element {
-				_ = dummy.Get(cx)
+				mk := memoKey.Get(cx)
+				if mk > 1 && !cx.w.verifying() && !cx.w.rechecking {
+					cx.w.needsFrame = true
+				}
 				col := Div().ID("root").Column().Child(
 					Div().ID("sizer").Width(boxW.Get(cx)).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
 						if sz.Width >= 100 {
-							dummy.Set(dummy.value + 1)
 							sawNeeds = cx.w.needsFrame
+							if !sawNeeds {
+								return
+							}
 							cx.Window().Close()
 						}
 					}),
-					ForEach(m, func(_ *Cx, s string) Element { return Text(s).ID(s) }).ID("comm-fe"),
-					Memo(memoKey.Get(cx), func(*Cx) Element { return Text("memo").ID("m-lbl") }),
+					ForEach(m, func(cx *Cx, s string) Element {
+						if s == "r0" {
+							if row0Ver.Get(cx) == 1 {
+								return row0A
+							}
+							return row0B
+						}
+						return Text(s).ID(s)
+					}).ID("comm-fe"),
+					Memo(mk, func(*Cx) Element {
+						if mk == 1 {
+							return elemA
+						}
+						return elemB
+					}),
 				)
-				if memoKey.value > 1 {
+				if mk > 1 {
 					col.Child(Memo("extra", func(*Cx) Element { return Text("extra").ID("ex") }))
 				}
 				return col
 			})
 			h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 160})
+			defer h.Close()
 			noErrors(t, h)
 			rt := h.w
 			var committedFE *forEachSlot
 			var committedSkip *skipSlot
+			var committedRow0 *forEachRowEntry
 			h.do(func() {
 				for ck := range rt.views[root].comps {
 					switch s := ck.(type) {
@@ -9985,33 +10465,51 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 						committedSkip = s
 					}
 				}
+				if committedFE != nil && len(committedFE.committedRows) == 1 {
+					committedRow0 = committedFE.committedRows[0]
+				}
 			})
-			if committedFE == nil || committedSkip == nil {
-				t.Fatalf("missing initial committed slots: fe=%v skip=%v", committedFE, committedSkip)
+			if committedFE == nil || committedSkip == nil || committedRow0 == nil {
+				t.Fatalf("missing initial committed slots/row0: fe=%v skip=%v row0=%v", committedFE, committedSkip, committedRow0)
 			}
+			if crSkip := rt.views[root].comps[committedSkip]; crSkip.el != elemA {
+				t.Fatalf("unexpected initial memo el: %p != %p", crSkip.el, elemA)
+			}
+			if crRow0 := rt.views[root].comps[committedRow0.comp]; crRow0.el != row0A {
+				t.Fatalf("unexpected initial row0 el: %p != %p", crRow0.el, row0A)
+			}
+
 			h.do(func() {
 				m.Append("r1")
+				row0Ver.Set(2)
 				memoKey.Set(2)
 				boxW.Set(110)
 			})
 			h.Settle()
-			h.Close()
 			if errs := h.Errors(); len(errs) != 0 || !sawNeeds {
 				t.Fatalf("OnSizeChange committed close: errs=%v sawNeeds=%v", errs, sawNeeds)
 			}
+			assertSlotsClean(t, rt)
+			if crSkip, ok := rt.views[root].comps[committedSkip]; !ok || crSkip.el != elemA || crSkip.el == elemB || crSkip.build != nil {
+				t.Fatalf("committedSkip e.comps not restored to elemA before h.Close(): ok=%v cr=%+v", ok, crSkip)
+			}
+			if crRow0, ok := rt.views[root].comps[committedRow0.comp]; !ok || crRow0.el != row0A || crRow0.el == row0B || crRow0.build != nil {
+				t.Fatalf("committedRow0 e.comps not restored to row0A before h.Close(): ok=%v cr=%+v", ok, crRow0)
+			}
+			feCnt, skipCnt, rowCnt := 0, 0, 0
 			for ck := range rt.views[root].comps {
-				switch s := ck.(type) {
+				switch ck.(type) {
 				case *forEachSlot:
-					if s != committedFE {
-						freshSlot = s
-					}
+					feCnt++
 				case *skipSlot:
-					if s != committedSkip {
-						freshSlot = s
-					}
+					skipCnt++
+				case *forEachRowComp:
+					rowCnt++
 				}
 			}
-			assertSlotsClean(t, rt, freshSlot)
+			if feCnt != 1 || skipCnt != 1 || rowCnt != 1 {
+				t.Fatalf("extra fresh slot or row leaked into e.comps: fe=%d skip=%d row=%d", feCnt, skipCnt, rowCnt)
+			}
 		})
 
 		// 1c. FitContent TrayPanel handleFitResize synchronous close -> clears needsFrame & staged* candidates.
@@ -10020,6 +10518,7 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			app := newApp(plat, nil)
 			app.gpu = &fakeGPUBackend{}
 			defer app.leaveUIThread(app.enterUIThread())
+			defer app.shutdown()
 			var appErrs []error
 			app.OnError(func(err error) { appErrs = append(appErrs, err) })
 
@@ -10028,11 +10527,13 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			memoKey.Set(1)
 			var boxH Value[float32]
 			boxH.Set(60)
-			var fitDummy Value[int]
 			panelView := newView(func(cx *Cx) Element {
-				_ = fitDummy.Get(cx)
+				bh := boxH.Get(cx)
+				if bh >= 180 && !cx.w.verifying() && !cx.w.rechecking {
+					cx.w.needsFrame = true
+				}
 				return Div().ID("p-root").Column().Child(
-					Div().ID("fill").Width(160).Height(boxH.Get(cx)),
+					Div().ID("fill").Width(160).Height(bh),
 					ForEach(m, func(_ *Cx, s string) Element { return Div().ID(s).Width(80).Height(20) }).ID("pfe"),
 					Memo(memoKey.Get(cx), func(*Cx) Element { return Div().ID("pm").Width(80).Height(20) }),
 				)
@@ -10067,19 +10568,53 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 
 			var sawNeeds bool
 			pp.onResize = func(float32, float32) {
-				fitDummy.Set(fitDummy.value + 1)
 				sawNeeds = pRT.needsFrame
+				if !sawNeeds {
+					return
+				}
 				tr.Close()
 			}
 			m.Append("r1")
 			memoKey.Set(2)
 			boxH.Set(180)
-			pRT.needsFrame = true
 			pRT.produceFrame(true)
 			if len(appErrs) != 0 || !sawNeeds {
 				t.Fatalf("FitContent resize close: errs=%v sawNeeds=%v", appErrs, sawNeeds)
 			}
 			assertSlotsClean(t, pRT)
+		})
+
+		// 1d. Direct handleFitResize call with pre-existing needsFrame == true closes synchronously and clears needsFrame.
+		t.Run("FitContentDirectHandleFitResizeCloseZeroNeedsFrame", func(t *testing.T) {
+			plat := &syncCfgFailPlat{}
+			app := newApp(plat, nil)
+			app.gpu = &fakeGPUBackend{}
+			defer app.leaveUIThread(app.enterUIThread())
+			defer app.shutdown()
+
+			tr, err := app.NewTray(TrayOptions{
+				Icon:  trayIcon(),
+				Panel: &TrayPanelOptions{Width: 200, FitContent: true, Root: emptyView()},
+			})
+			if err != nil {
+				t.Fatalf("NewTray failed: %v", err)
+			}
+			tr.OpenPanel()
+			if len(plat.panels) != 1 || !tr.PanelOpen() {
+				t.Fatal("expected tray panel open")
+			}
+			pp := plat.panels[0]
+			pRT := tr.panel.rt
+			panel := tr.panel
+			pRT.needsFrame = true
+			pp.onResize = func(float32, float32) {
+				tr.Close()
+			}
+			ok := panel.handleFitResize(220)
+			if ok || pRT.needsFrame || !pRT.closed || !panel.destroyed {
+				t.Fatalf("direct handleFitResize synchronous close failed cleanup: ok=%v needsFrame=%v closed=%v destroyed=%v",
+					ok, pRT.needsFrame, pRT.closed, panel.destroyed)
+			}
 		})
 
 		// 2. verifyNotify + reused child view + commit-phase OnScroll close -> 0 extra child calls/errors.
@@ -10124,7 +10659,7 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			h.Close()
 		})
 
-		// 3. OnGeometryChange, OnActiveChange, App.Post clean idle closes -> 0 errors, 0 leaks.
+		// 3. OnGeometryChange, OnActiveChange, App.Post clean idle closes -> 0 errors, 0 leaks (verified before defer h.Close()).
 		t.Run("OnGeometryChangeActiveChangeAndAppPostClose", func(t *testing.T) {
 			var armGeom atomic.Bool
 			var geomCalls atomic.Int32
@@ -10138,9 +10673,9 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 					}
 				},
 			})
+			defer hG.Close()
 			armGeom.Store(true)
 			hG.Resize(260, 180, 1)
-			hG.Close()
 			if geomCalls.Load() != 1 || len(hG.Errors()) != 0 || !hG.w.closed || hG.w.compTx != nil {
 				t.Fatalf("OnGeometryChange close: calls=%d errs=%v closed=%v compTx=%+v",
 					geomCalls.Load(), hG.Errors(), hG.w.closed, hG.w.compTx)
@@ -10158,10 +10693,10 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 					}
 				},
 			})
+			defer hA.Close()
 			hA.SetWindowActive(true)
 			armAct.Store(true)
 			hA.SetWindowActive(false)
-			hA.Close()
 			if actCalls.Load() != 1 || len(hA.Errors()) != 0 || !hA.w.closed || hA.w.compTx != nil {
 				t.Fatalf("OnActiveChange close: calls=%d errs=%v closed=%v compTx=%+v",
 					actCalls.Load(), hA.Errors(), hA.w.closed, hA.w.compTx)
@@ -10169,6 +10704,7 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 
 			var postCalls atomic.Int32
 			hP := NewHeadless(emptyView(), HeadlessOptions{Width: 200, Height: 140})
+			defer hP.Close()
 			hP.Run(func(a *App) {
 				win := hP.Window()
 				a.Post(func() {
@@ -10177,7 +10713,6 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 				})
 			})
 			hP.Settle()
-			hP.Close()
 			if postCalls.Load() != 1 || len(hP.Errors()) != 0 || !hP.w.closed || hP.w.compTx != nil {
 				t.Fatalf("App.Post close: calls=%d errs=%v closed=%v compTx=%+v",
 					postCalls.Load(), hP.Errors(), hP.w.closed, hP.w.compTx)

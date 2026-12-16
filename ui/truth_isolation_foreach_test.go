@@ -11,16 +11,16 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-type fe3aRowItem struct {
+type forEachTruthRowItem struct {
 	key  string
 	text string
 }
 
-type fe3aKeyedState struct {
+type forEachTruthKeyedState struct {
 	token int
 }
 
-type fe3aTrackedComp struct {
+type forEachTruthTrackedComp struct {
 	ComponentBase
 	id     string
 	val    *Value[string]
@@ -28,9 +28,9 @@ type fe3aTrackedComp struct {
 	seq    int
 }
 
-func (c *fe3aTrackedComp) Build(cx *Cx) Element {
+func (c *forEachTruthTrackedComp) Build(cx *Cx) Element {
 	*c.builds++
-	ks := KeyedState[fe3aKeyedState](cx, "ks-"+c.id)
+	ks := KeyedState[forEachTruthKeyedState](cx, "ks-"+c.id)
 	if ks.token == 0 {
 		c.seq++
 		ks.token = c.seq
@@ -39,32 +39,32 @@ func (c *fe3aTrackedComp) Build(cx *Cx) Element {
 	if c.val != nil {
 		v = c.val.Get(cx)
 	}
-	return Text(fmt.Sprintf("%s:%s:%d", c.id, v, ks.token)).ID("fe3a-comp-" + c.id)
+	return Text(fmt.Sprintf("%s:%s:%d", c.id, v, ks.token)).ID("fe-truth-comp-" + c.id)
 }
 
-type fe3aFaultComp struct {
+type forEachTruthFaultComp struct {
 	ComponentBase
 	fail *bool
 }
 
-func (c *fe3aFaultComp) Build(cx *Cx) Element {
+func (c *forEachTruthFaultComp) Build(cx *Cx) Element {
 	if *c.fail {
-		panic("boom verify fe3a")
+		panic("boom verify")
 	}
 	return Div().ID("fault-ok").Size(10)
 }
 
-func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
+func TestForEachTruthConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 	t.Run("ProductionRealModelSpliceTwoFailuresRepaintRecover", func(t *testing.T) {
 		t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
 		var v0, vNew Value[string]
 		v0.Set("v0")
 		vNew.Set("new")
 
-		m := NewModel(func(it fe3aRowItem) string { return it.key },
-			fe3aRowItem{key: "r0", text: "zero"},
-			fe3aRowItem{key: "r1", text: "one"},
-			fe3aRowItem{key: "r2", text: "two"},
+		m := NewModel(func(it forEachTruthRowItem) string { return it.key },
+			forEachTruthRowItem{key: "r0", text: "zero"},
+			forEachTruthRowItem{key: "r1", text: "one"},
+			forEachTruthRowItem{key: "r2", text: "two"},
 		)
 
 		rowBuilds := map[string]int{}
@@ -76,11 +76,11 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 
 		var compR0Builds, compNewBuilds int
 		rowTokSeq := 0
-		compR0 := &fe3aTrackedComp{id: "r0", val: &v0, builds: &compR0Builds}
+		compR0 := &forEachTruthTrackedComp{id: "r0", val: &v0, builds: &compR0Builds}
 
 		faultView := newView(func(cx *Cx) Element {
 			if fail {
-				return Canvas(func(*Painter) { panic("boom fe3a") }).Size(10)
+				return Canvas(func(*Painter) { panic("boom truth") }).Size(10)
 			}
 			return Div().ID("fault-ok").Size(10)
 		})
@@ -96,11 +96,11 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 				Button("hover", "Hover").Transition(0).HoverStyle(func(s *Style) { s.Background(RGB(0xeeeeee)) }),
 				Memo(memoKey, func(cx *Cx) Element {
 					memoBuilds++
-					return Text("memo:" + memoKey).ID("fe3a-memo")
+					return Text("memo:" + memoKey).ID("fe-truth-memo")
 				}),
-				ForEach(m, func(cx *Cx, it fe3aRowItem) Element {
+				ForEach(m, func(cx *Cx, it forEachTruthRowItem) Element {
 					rowBuilds[it.key]++
-					ks := KeyedState[fe3aKeyedState](cx, "row-ks")
+					ks := KeyedState[forEachTruthKeyedState](cx, "row-ks")
 					if ks.token == 0 {
 						rowTokSeq++
 						ks.token = rowTokSeq
@@ -109,7 +109,7 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 						return Div().ID("box").Child(compR0, Text(fmt.Sprintf("%s:%d", it.text, ks.token)).ID("lbl"))
 					}
 					if strings.HasPrefix(it.key, "new") {
-						subComp := &fe3aTrackedComp{id: it.key, val: &vNew, builds: &compNewBuilds}
+						subComp := &forEachTruthTrackedComp{id: it.key, val: &vNew, builds: &compNewBuilds}
 						return Div().ID("box").Child(subComp, Text(vNew.Get(cx)).ID("lbl"))
 					}
 					return Div().ID("box").Child(Text(it.text).ID("lbl"))
@@ -130,7 +130,7 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 		// Failure 1: real structural splice (insert new1, remove r1) + faultView Canvas panic.
 		// Notice root.dirty stays false and root.output never changes across the failure.
 		h.do(func() {
-			m.Insert(0, fe3aRowItem{key: "new1", text: "n1"})
+			m.Insert(0, forEachTruthRowItem{key: "new1", text: "n1"})
 			m.RemoveByKey("r1")
 			fail = true
 			h.w.invalidate(faultView)
@@ -145,7 +145,7 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 
 		// Failure 2 (consecutive, without recovery in between): another splice + panic.
 		h.do(func() {
-			m.Insert(1, fe3aRowItem{key: "new2", text: "n2"})
+			m.Insert(1, forEachTruthRowItem{key: "new2", text: "n2"})
 			fail = true
 			h.w.invalidate(faultView)
 		})
@@ -251,7 +251,7 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 		r2BeforeRecover := rowBuilds["r2"]
 		compR0BeforeRecover := compR0Builds
 		h.do(func() {
-			m.Reset([]fe3aRowItem{
+			m.Reset([]forEachTruthRowItem{
 				{key: "r0", text: "zero"},
 				{key: "r1", text: "one"},
 				{key: "r2", text: "two"},
@@ -289,7 +289,7 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 		h.do(func() { v0.Set("v0-updated") })
 		h.Settle()
 		noErrors(t, h)
-		if got := truthFindNode(h, "fe3a-comp-r0").text; got != "r0:v0-updated:1" {
+		if got := truthFindNode(h, "fe-truth-comp-r0").text; got != "r0:v0-updated:1" {
 			t.Fatalf("restored row r0 child Value/KeyedState broken: got %q, want r0:v0-updated:1", got)
 		}
 		if !h.w.verifyNotify && rowBuilds["r2"] != r2BeforeV0 {
@@ -298,16 +298,16 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 	})
 
 	t.Run("VerifyIncrementalNoPendingVersionDoubleFailRepaintRecover", func(t *testing.T) {
-		m := NewModel(func(it fe3aRowItem) string { return it.key },
-			fe3aRowItem{key: "r0", text: "zero"},
-			fe3aRowItem{key: "r1", text: "one"},
+		m := NewModel(func(it forEachTruthRowItem) string { return it.key },
+			forEachTruthRowItem{key: "r0", text: "zero"},
+			forEachTruthRowItem{key: "r1", text: "one"},
 		)
 		rowBuilds := map[string]int{}
 		fail := false
 		includeDyn := true
 		dynBuilds := 0
 
-		faultComp := &fe3aFaultComp{fail: &fail}
+		faultComp := &forEachTruthFaultComp{fail: &fail}
 		faultView := newView(func(cx *Cx) Element {
 			return Div().ID("fault-wrap").Child(faultComp)
 		})
@@ -320,8 +320,8 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 		root := newView(func(cx *Cx) Element {
 			return Div().ID("root").Column().Child(
 				Button("hover", "Hover").Transition(0).HoverStyle(func(s *Style) { s.Background(RGB(0xeeeeee)) }),
-				Memo("m", func(*Cx) Element { return Text("memo-v").ID("fe3a-v-memo") }),
-				ForEach(m, func(_ *Cx, it fe3aRowItem) Element {
+				Memo("m", func(*Cx) Element { return Text("memo-v").ID("fe-truth-v-memo") }),
+				ForEach(m, func(_ *Cx, it forEachTruthRowItem) Element {
 					rowBuilds[it.key]++
 					return Text(it.text).ID("lbl")
 				}).ID("fe"),
@@ -349,7 +349,7 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 			h.mu.Unlock()
 		}
 
-		// Under conservative 3A rollback, staging ForEach across F2 marks the committed slot dirty ->
+		// Under conservative rollback, staging ForEach across second failure marks the committed slot dirty ->
 		// repaintBlocked=true until full convergence; Hover while blocked degrades to full build (never
 		// tripping verifyIncremental's dirty-ForEach repaint oracle), and natural convergence rebuilds
 		// cleanly with 0 rebuilds of unchanged KeyedModel rows.
@@ -357,7 +357,7 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 		var hoverOff Point
 		h.do(func() {
 			if !h.w.repaintBlocked {
-				preCheckErr = "expected repaintBlocked=true after staged ForEach rollback in F2"
+				preCheckErr = "expected repaintBlocked=true after staged ForEach rollback in second failure"
 				return
 			}
 			if hn := h.w.presented.byID.get("root/hover"); hn != nil {
@@ -416,20 +416,20 @@ func TestForEach3AConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 	})
 }
 
-func TestForEach3ARemovedInPass0RevivedInPass1FinalMembershipDiff(t *testing.T) {
+func TestForEachTruthRemovedInPass0RevivedInPass1FinalMembershipDiff(t *testing.T) {
 	t.Run("Pass0RemovedBAndAddedDThenPass1RevivesB", func(t *testing.T) {
 		var vB, vD Value[string]
 		vB.Set("B1")
 		vD.Set("D1")
 
-		m := NewModel(func(it fe3aRowItem) string { return it.key },
-			fe3aRowItem{key: "A", text: "a"},
-			fe3aRowItem{key: "B", text: "b"},
-			fe3aRowItem{key: "C", text: "c"},
+		m := NewModel(func(it forEachTruthRowItem) string { return it.key },
+			forEachTruthRowItem{key: "A", text: "a"},
+			forEachTruthRowItem{key: "B", text: "b"},
+			forEachTruthRowItem{key: "C", text: "c"},
 		)
 		var bBuilds, dBuilds int
-		compB := &fe3aTrackedComp{id: "B", val: &vB, builds: &bBuilds}
-		compD := &fe3aTrackedComp{id: "D", val: &vD, builds: &dBuilds}
+		compB := &forEachTruthTrackedComp{id: "B", val: &vB, builds: &bBuilds}
+		compD := &forEachTruthTrackedComp{id: "D", val: &vD, builds: &dBuilds}
 
 		side := float32(10)
 		armed := false
@@ -442,14 +442,14 @@ func TestForEach3ARemovedInPass0RevivedInPass1FinalMembershipDiff(t *testing.T) 
 					// Pass 0 removed B (into stagedRemoved) & added D (into stagedAdded).
 					// Revive B and remove D in Pass 1 via reportSizes.
 					m.RemoveByKey("D")
-					m.Insert(1, fe3aRowItem{key: "B", text: "b"})
+					m.Insert(1, forEachTruthRowItem{key: "B", text: "b"})
 					cx.Notify()
 				}
 			})
 			return Div().ID("root").Column().Child(
 				watch,
-				ForEach(m, func(cx *Cx, it fe3aRowItem) Element {
-					ks := KeyedState[fe3aKeyedState](cx, "row-ks")
+				ForEach(m, func(cx *Cx, it forEachTruthRowItem) Element {
+					ks := KeyedState[forEachTruthKeyedState](cx, "row-ks")
 					if ks.token == 0 {
 						rowTokSeq++
 						ks.token = rowTokSeq
@@ -477,7 +477,7 @@ func TestForEach3ARemovedInPass0RevivedInPass1FinalMembershipDiff(t *testing.T) 
 		// Trigger Pass 0 with B deleted & D added while watch resizes -> Pass 1 restores B & drops D.
 		h.do(func() {
 			m.RemoveByKey("B")
-			m.Insert(1, fe3aRowItem{key: "D", text: "d"})
+			m.Insert(1, forEachTruthRowItem{key: "D", text: "d"})
 			side = 25
 			armed = true
 			h.w.invalidate(root)
@@ -503,14 +503,14 @@ func TestForEach3ARemovedInPass0RevivedInPass1FinalMembershipDiff(t *testing.T) 
 		})
 		h.Settle()
 		noErrors(t, h)
-		if got := truthFindNode(h, "fe3a-comp-B").text; got != "B:B2:1" {
+		if got := truthFindNode(h, "fe-truth-comp-B").text; got != "B:B2:1" {
 			t.Fatalf("revived row B did not update after vB.Set: got %q, want B:B2:1", got)
 		}
 	})
 
 	t.Run("SavedBuiltFirstOverwriteLockAcrossMultiPassFailure", func(t *testing.T) {
-		m := NewModel(func(it fe3aRowItem) string { return it.key },
-			fe3aRowItem{key: "A", text: "a"},
+		m := NewModel(func(it forEachTruthRowItem) string { return it.key },
+			forEachTruthRowItem{key: "A", text: "a"},
 		)
 		step := 0
 		fail := false
@@ -525,7 +525,7 @@ func TestForEach3ARemovedInPass0RevivedInPass1FinalMembershipDiff(t *testing.T) 
 			})
 			col := Div().ID("root").Column().Child(
 				watch,
-				ForEach(m, func(_ *Cx, it fe3aRowItem) Element {
+				ForEach(m, func(_ *Cx, it forEachTruthRowItem) Element {
 					return Text(fmt.Sprintf("%s:%d", it.text, step)).ID("lbl")
 				}).ID("fe"),
 			)
@@ -572,11 +572,11 @@ func TestForEach3ARemovedInPass0RevivedInPass1FinalMembershipDiff(t *testing.T) 
 	})
 }
 
-func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
+func TestForEachTruthWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 	t.Run("WithThemeLocalCallbackRerunTriggersClosureSwapAfterReset", func(t *testing.T) {
-		m := NewModel(func(it fe3aRowItem) string { return it.key },
-			fe3aRowItem{key: "r0", text: "zero"},
-			fe3aRowItem{key: "r1", text: "one"},
+		m := NewModel(func(it forEachTruthRowItem) string { return it.key },
+			forEachTruthRowItem{key: "r0", text: "zero"},
+			forEachTruthRowItem{key: "r1", text: "one"},
 		)
 		dark := DarkTheme()
 		captureVer := 1
@@ -587,7 +587,7 @@ func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 		// root e.el after faultView failure keeps root e.output unchanged while localCallbackGen detects closure swap.
 		faultView := newView(func(cx *Cx) Element {
 			if fail {
-				return Canvas(func(*Painter) { panic("boom themed fe3a") }).Size(10)
+				return Canvas(func(*Painter) { panic("boom themed") }).Size(10)
 			}
 			return Div().ID("fault-ok").Size(10)
 		})
@@ -595,7 +595,7 @@ func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 			themed := WithTheme(dark, func(*Cx) Element {
 				ver := captureVer
 				return Div().ID("box").Child(
-					ForEach(m, func(_ *Cx, it fe3aRowItem) Element {
+					ForEach(m, func(_ *Cx, it forEachTruthRowItem) Element {
 						rowBuilds[it.key]++
 						return Text(fmt.Sprintf("%s:v%d", it.text, ver)).ID("lbl")
 					}).ID("fe"),
@@ -614,7 +614,7 @@ func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 
 		// Clean Model.Insert WITHOUT outer WithTheme re-run must keep r0 builds at 0.
 		r0BeforeInsert := rowBuilds["r0"]
-		h.do(func() { m.Insert(2, fe3aRowItem{key: "r2", text: "two"}) })
+		h.do(func() { m.Insert(2, forEachTruthRowItem{key: "r2", text: "two"}) })
 		h.Settle()
 		noErrors(t, h)
 		if !h.w.verifyNotify && rowBuilds["r0"] != r0BeforeInsert {
@@ -659,16 +659,16 @@ func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 	t.Run("PreAttemptRowValueDirtyPreservedAcrossFailureWhileCleanSiblingUnrebuilt", func(t *testing.T) {
 		var rowVal Value[string]
 		rowVal.Set("before")
-		m := NewModel(func(it fe3aRowItem) string { return it.key },
-			fe3aRowItem{key: "r0", text: "zero"},
-			fe3aRowItem{key: "r1", text: "one"},
+		m := NewModel(func(it forEachTruthRowItem) string { return it.key },
+			forEachTruthRowItem{key: "r0", text: "zero"},
+			forEachTruthRowItem{key: "r1", text: "one"},
 		)
 		rowBuilds := map[string]int{}
 		fail := false
 
 		listView := newView(func(cx *Cx) Element {
 			return Div().ID("list-col").Column().Child(
-				ForEach(m, func(cx *Cx, it fe3aRowItem) Element {
+				ForEach(m, func(cx *Cx, it forEachTruthRowItem) Element {
 					rowBuilds[it.key]++
 					if it.key == "r0" {
 						return Text("r0:" + rowVal.Get(cx)).ID("lbl-r0")
@@ -725,21 +725,21 @@ func TestForEach3AWithThemeAndOuterOutputClosureSwapDetection(t *testing.T) {
 	})
 }
 
-type fe3aValueComp struct {
+type forEachTruthValueComp struct {
 	ver        *Value[int]
 	captured   *int
-	m          *Model[fe3aRowItem]
+	m          *Model[forEachTruthRowItem]
 	rowCounter *int
 }
 
-func (fe3aValueComp) isElement() {}
-func (fe3aValueComp) component() {}
+func (forEachTruthValueComp) isElement() {}
+func (forEachTruthValueComp) component() {}
 
-func (c fe3aValueComp) Build(cx *Cx) Element {
+func (c forEachTruthValueComp) Build(cx *Cx) Element {
 	v := c.ver.Get(cx)
 	capV := *c.captured
 	return Div().ID("val-comp-box").Child(
-		ForEach(c.m, func(_ *Cx, it fe3aRowItem) Element {
+		ForEach(c.m, func(_ *Cx, it forEachTruthRowItem) Element {
 			*c.rowCounter++
 			return Text(fmt.Sprintf("%s:v%d:c%d", it.text, v, capV)).ID("vc-lbl")
 		}).ID("fe"),
@@ -752,8 +752,8 @@ func TestForEachClosureDetectionUnderNonPointerComponentAndGridView(t *testing.T
 		ver.Set(1)
 		captured := 1
 		fail := false
-		m := NewModel(func(it fe3aRowItem) string { return it.key },
-			fe3aRowItem{key: "r0", text: "zero"},
+		m := NewModel(func(it forEachTruthRowItem) string { return it.key },
+			forEachTruthRowItem{key: "r0", text: "zero"},
 		)
 		rootRenders := 0
 		rowBuilds := 0
@@ -767,7 +767,7 @@ func TestForEachClosureDetectionUnderNonPointerComponentAndGridView(t *testing.T
 		root := newView(func(cx *Cx) Element {
 			rootRenders++
 			return Div().ID("root").Column().Child(
-				fe3aValueComp{ver: &ver, captured: &captured, m: m, rowCounter: &rowBuilds},
+				forEachTruthValueComp{ver: &ver, captured: &captured, m: m, rowCounter: &rowBuilds},
 				Embed(faultView),
 			)
 		})
@@ -820,8 +820,8 @@ func TestForEachClosureDetectionUnderNonPointerComponentAndGridView(t *testing.T
 
 	t.Run("GridViewCellWithForEach", func(t *testing.T) {
 		gridItems := NewModel(func(s string) string { return s }, "c0")
-		innerModel := NewModel(func(it fe3aRowItem) string { return it.key },
-			fe3aRowItem{key: "i0", text: "item"},
+		innerModel := NewModel(func(it forEachTruthRowItem) string { return it.key },
+			forEachTruthRowItem{key: "i0", text: "item"},
 		)
 		cellCapture := 1
 		fail := false
@@ -839,7 +839,7 @@ func TestForEachClosureDetectionUnderNonPointerComponentAndGridView(t *testing.T
 				GridView("grid", gridItems, func(_ *Cx, _ string, _ int) Element {
 					capV := cellCapture
 					return Div().ID("cell").Child(
-						ForEach(innerModel, func(_ *Cx, it fe3aRowItem) Element {
+						ForEach(innerModel, func(_ *Cx, it forEachTruthRowItem) Element {
 							return Text(fmt.Sprintf("%s:%d", it.text, capV)).ID("gc-lbl")
 						}).ID("fe"),
 					)
@@ -900,7 +900,7 @@ func TestForEachCustomNotifierRemoveThenSameKeyInsertRebuildsAndVerifies(t *test
 	}}
 	fail := false
 	builds := map[string]int{}
-	faultComp := &fe3aFaultComp{fail: &fail}
+	faultComp := &forEachTruthFaultComp{fail: &fail}
 	faultView := newView(func(cx *Cx) Element {
 		return Div().ID("fault-wrap").Child(faultComp)
 	})
@@ -979,14 +979,14 @@ func TestForEachCustomNotifierRemoveThenSameKeyInsertRebuildsAndVerifies(t *test
 	}
 }
 
-type fe3aStaticTrackedComp struct {
+type forEachTruthStaticComp struct {
 	ComponentBase
 	id     string
 	val    *Value[string]
 	suffix string
 }
 
-func (c *fe3aStaticTrackedComp) Build(cx *Cx) Element {
+func (c *forEachTruthStaticComp) Build(cx *Cx) Element {
 	v := c.val.Get(cx)
 	return Text(c.id + ":" + v + c.suffix).ID("st-" + c.id)
 }
@@ -999,18 +999,18 @@ func TestForEachRollbackRetiresCandidateChildGroupAndLinearBatchUndo(t *testing.
 		vKeep.Set("k1")
 		vDead.Set("dead")
 
-		m := NewModel(func(it fe3aRowItem) string { return it.key },
-			fe3aRowItem{key: "r0", text: "zero"},
+		m := NewModel(func(it forEachTruthRowItem) string { return it.key },
+			forEachTruthRowItem{key: "r0", text: "zero"},
 		)
 		keepBuilds := 0
-		keepComp := &fe3aTrackedComp{id: "keep", val: &vKeep, builds: &keepBuilds}
+		keepComp := &forEachTruthTrackedComp{id: "keep", val: &vKeep, builds: &keepBuilds}
 		attachDead := false
 		fail := false
-		var deadComp *fe3aTrackedComp
+		var deadComp *forEachTruthTrackedComp
 
 		root := newView(func(cx *Cx) Element {
 			col := Div().ID("root").Column().Child(
-				ForEach(m, func(cx *Cx, it fe3aRowItem) Element {
+				ForEach(m, func(cx *Cx, it forEachTruthRowItem) Element {
 					ver := rowVer.Get(cx)
 					row := Div().ID("row").Child(
 						keepComp,
@@ -1036,10 +1036,10 @@ func TestForEachRollbackRetiresCandidateChildGroupAndLinearBatchUndo(t *testing.
 			baselineComps = len(h.w.views[root].comps)
 		})
 
-		// Repeated fail -> recover loop attaching transient pointer child components inside row R1.
+		// Repeated fail -> recover loop attaching transient pointer child components inside row "r1".
 		for iter := range 4 {
 			deadBuilds := 0
-			deadComp = &fe3aTrackedComp{id: fmt.Sprintf("dead-%d", iter), val: &vDead, builds: &deadBuilds}
+			deadComp = &forEachTruthTrackedComp{id: fmt.Sprintf("dead-%d", iter), val: &vDead, builds: &deadBuilds}
 			update(h, root, func() {
 				rowVer.Set(iter + 2)
 				attachDead = true
@@ -1116,27 +1116,27 @@ func TestForEachRollbackRetiresCandidateChildGroupAndLinearBatchUndo(t *testing.
 		h.do(func() { vKeep.Set("k2") })
 		h.Settle()
 		noErrors(t, h)
-		if got := truthFindNode(h, "fe3a-comp-keep").text; got != "keep:k2:1" {
+		if got := truthFindNode(h, "fe-truth-comp-keep").text; got != "keep:k2:1" {
 			t.Fatalf("keepComp lost subscription after loop: got %q", got)
 		}
 	})
 
 	t.Run("LargeBatchRollbackRestoresAllRowsWithoutQuadraticScan", func(t *testing.T) {
 		const nRows = 1000
-		items := make([]fe3aRowItem, nRows)
+		items := make([]forEachTruthRowItem, nRows)
 		for i := range nRows {
-			items[i] = fe3aRowItem{key: fmt.Sprintf("k%04d", i), text: "row"}
+			items[i] = forEachTruthRowItem{key: fmt.Sprintf("k%04d", i), text: "row"}
 		}
-		m := NewModel(func(it fe3aRowItem) string { return it.key }, items...)
+		m := NewModel(func(it forEachTruthRowItem) string { return it.key }, items...)
 		var rowVal, childVal Value[string]
 		var failVal Value[bool]
 		rowVal.Set("v0")
 		childVal.Set("c0")
 		failVal.Set(false)
 
-		children := make([]*fe3aStaticTrackedComp, nRows)
+		children := make([]*forEachTruthStaticComp, nRows)
 		for i := range nRows {
-			children[i] = &fe3aStaticTrackedComp{id: items[i].key, val: &childVal}
+			children[i] = &forEachTruthStaticComp{id: items[i].key, val: &childVal}
 		}
 
 		faultView := newView(func(cx *Cx) Element {
@@ -1148,7 +1148,7 @@ func TestForEachRollbackRetiresCandidateChildGroupAndLinearBatchUndo(t *testing.
 		root := newView(func(cx *Cx) Element {
 			return Div().ID("root").Column().Child(
 				Embed(faultView),
-				ForEach(m, func(cx *Cx, it fe3aRowItem) Element {
+				ForEach(m, func(cx *Cx, it forEachTruthRowItem) Element {
 					idx := 0
 					fmt.Sscanf(it.key, "k%04d", &idx)
 					return Div().ID("box").Child(
@@ -1246,16 +1246,16 @@ func TestForEachRollbackRetiresCandidateChildGroupAndLinearBatchUndo(t *testing.
 	})
 }
 
-type fe3aHostComp struct {
+type forEachTruthHostComp struct {
 	ComponentBase
 	hostVer *Value[int]
 	memoVer *Value[int]
 	rowVal  *Value[string]
-	model   *Model[fe3aRowItem]
+	model   *Model[forEachTruthRowItem]
 	builds  *int
 }
 
-func (c *fe3aHostComp) Build(cx *Cx) Element {
+func (c *forEachTruthHostComp) Build(cx *Cx) Element {
 	*c.builds++
 	hv := c.hostVer.Get(cx)
 	return Div().ID("host-box").Column().Child(
@@ -1263,7 +1263,7 @@ func (c *fe3aHostComp) Build(cx *Cx) Element {
 		Memo(hv, func(cx *Cx) Element {
 			return Text(fmt.Sprintf("hm:%d:%d", hv, c.memoVer.Get(cx))).ID("hm-txt")
 		}),
-		ForEach(c.model, func(cx *Cx, it fe3aRowItem) Element {
+		ForEach(c.model, func(cx *Cx, it forEachTruthRowItem) Element {
 			return Text(fmt.Sprintf("%s:%d:%s", it.key, hv, c.rowVal.Get(cx))).ID("fe-txt")
 		}).ID("host-fe"),
 	)
@@ -1278,9 +1278,9 @@ func TestNestedHostForEachAndSkipRollbackDoesNotResurrectRetiredParentGroup(t *t
 	rowVal.Set("v1")
 	failVal.Set(false)
 
-	m := NewModel(func(it fe3aRowItem) string { return it.key }, fe3aRowItem{key: "r0", text: "zero"})
+	m := NewModel(func(it forEachTruthRowItem) string { return it.key }, forEachTruthRowItem{key: "r0", text: "zero"})
 	hostBuilds := 0
-	host := &fe3aHostComp{
+	host := &forEachTruthHostComp{
 		hostVer: &hostVer,
 		memoVer: &memoVer,
 		rowVal:  &rowVal,
@@ -1593,7 +1593,7 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 		// Exact reuseWhole proof (N02): invalidate root so Pass 1 enters Embed(listView),
 		// keeping listView clean, and sample all reuseWhole/keepView invariants inside OnSizeChange
 		// before switching proxy.target to modelB.
-		t.Run("N02_ExactReuseWholePass1_Pass2SwitchesToB", func(t *testing.T) {
+		t.Run("ExactReuseWholePass1Pass2SwitchesToB", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			modelB := newSyncedModel("B")
 			if modelA.logSeq != modelB.logSeq {
@@ -1778,7 +1778,7 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 		// Parent reusePath fixture (N11): root never dirties, ChildA invalidates
 		// forcing root.pathTodo while ChildB (listView) is kept without visit in Pass 1 and
 		// silently switches proxy -> modelB for Pass 2 (where ChildA again invalidates -> pathTodo rejects).
-		t.Run("N11_ParentReusePathSkippedChildBSwitchesToB", func(t *testing.T) {
+		t.Run("ParentReusePathSkippedChildBSwitchesToB", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			modelB := newSyncedModel("B")
 			proxy := &proxyRingModel{target: modelA}
@@ -1841,7 +1841,7 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 			if reuseWholePass1 {
 				suffix = "with_pass1_exact_reuse_whole"
 			}
-			t.Run("N05_Switch_A_to_B_then_A_within_passes/"+suffix, func(t *testing.T) {
+			t.Run("SwitchAtoBThenAWithinPasses/"+suffix, func(t *testing.T) {
 				modelA := newSyncedModel("A")
 				modelB := newSyncedModel("B")
 				proxy := &proxyRingModel{target: modelA}
@@ -1952,7 +1952,7 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 		}
 
 		// Failure Fixture A (exact single failure, no Value.Set inter-pass retry):
-		t.Run("N15_ExactSingleFailure_SwitchAtoB_Pass2CanvasPanic", func(t *testing.T) {
+		t.Run("ExactSingleFailureSwitchAtoBPass2CanvasPanic", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			modelB := newSyncedModel("B")
 			proxy := &proxyRingModel{target: modelA}
@@ -2117,7 +2117,7 @@ func TestForEachNotifierSwitchAcrossPassesUsesCurrentSource(t *testing.T) {
 		})
 
 		// Failure Fixture B (real inter-pass Value.Set invalidation triggering controlled auto-retry):
-		t.Run("N15_InterPassAutoRetryFailure_SwitchAtoB_AllErrorsCheckedInOrder", func(t *testing.T) {
+		t.Run("InterPassAutoRetryFailureSwitchAtoBAllErrorsCheckedInOrder", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			modelB := newSyncedModel("B")
 			proxy := &proxyRingModel{target: modelA}
@@ -2304,7 +2304,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			return &customTestModel{items: items}
 		}
 
-		t.Run("N01_InitialBuildPass1ToPass2SwitchesBeforeFirstCommit", func(t *testing.T) {
+		t.Run("InitialBuildPass1ToPass2SwitchesBeforeFirstCommit", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			modelB := newSyncedModel("B")
 			proxy := &proxyRingModel{target: modelA}
@@ -2347,7 +2347,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N03_Pass1RowUpdatePass2NotifierSwitch", func(t *testing.T) {
+		t.Run("Pass1RowUpdatePass2NotifierSwitch", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			modelB := newSyncedModel("B")
 			proxy := &proxyRingModel{target: modelA}
@@ -2394,7 +2394,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N04_Pass1SplicePass2NotifierSwitch", func(t *testing.T) {
+		t.Run("Pass1SplicePass2NotifierSwitch", func(t *testing.T) {
 			for _, directBuildPass1 := range []bool{false, true} {
 				name := "ForEachSplicePathInPass1"
 				if directBuildPass1 {
@@ -2454,7 +2454,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N06_NilToNonNilAndNonNilToNilNotifier", func(t *testing.T) {
+		t.Run("NilToNonNilAndNonNilToNilNotifier", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			plainB := plainRingSliceModel{
 				{id: "k0", text: "Plain:k0"},
@@ -2535,7 +2535,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N07_DetachedProxyUnmountedByOwnerNotifyZeroAdapterCalls", func(t *testing.T) {
+		t.Run("DetachedProxyUnmountedByOwnerNotifyZeroAdapterCalls", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			proxy := &guardedProxyModel{target: modelA}
 			showList := true
@@ -2580,7 +2580,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N08_DetachedProxyUnmountedBySetLayoutDirectionZeroAdapterCalls", func(t *testing.T) {
+		t.Run("DetachedProxyUnmountedBySetLayoutDirectionZeroAdapterCalls", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			proxy := &guardedProxyModel{target: modelA}
 			root := newView(func(cx *Cx) Element {
@@ -2629,7 +2629,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N09_DetachedInnerProxyUnderRemovedOuterSwitchRowZeroAdapterCalls", func(t *testing.T) {
+		t.Run("DetachedInnerProxyUnderRemovedOuterSwitchRowZeroAdapterCalls", func(t *testing.T) {
 			for _, passSwitch := range []bool{false, true} {
 				name := "SamePassSwitch"
 				if passSwitch {
@@ -2705,7 +2705,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N10_DetachedInnerProxyUnderOuterModelRemoveZeroAdapterCalls", func(t *testing.T) {
+		t.Run("DetachedInnerProxyUnderOuterModelRemoveZeroAdapterCalls", func(t *testing.T) {
 			outerM := newSyncedModel("Out", "drop", "keep")
 			innerModel := newSyncedModel("InDrop", "d0")
 			innerProxy := &guardedProxyModel{target: innerModel}
@@ -2816,7 +2816,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N12_OuterRowUpdateDetectsUnmarkedSiblingRowInnerSwitch", func(t *testing.T) {
+		t.Run("OuterRowUpdateDetectsUnmarkedSiblingRowInnerSwitch", func(t *testing.T) {
 			outerM := NewModel(func(it customRingItem) string { return it.id },
 				customRingItem{id: "r0", text: "r0-init"},
 				customRingItem{id: "r1", text: "r1-init"},
@@ -2871,7 +2871,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N13_OuterSpliceDetectsKeptRowInnerSwitchAndSkipsRemovedRow", func(t *testing.T) {
+		t.Run("OuterSpliceDetectsKeptRowInnerSwitchAndSkipsRemovedRow", func(t *testing.T) {
 			outerM := NewModel(func(it string) string { return it }, "r0", "drop")
 			innerKeepA := newSyncedModel("KeepA", "k0")
 			innerKeepB := newSyncedModel("KeepB", "k0", "k1")
@@ -2935,7 +2935,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N13b_OuterSpliceInnerSwitchThenSameRowValueUpdate", func(t *testing.T) {
+		t.Run("OuterSpliceInnerSwitchThenSameRowValueUpdate", func(t *testing.T) {
 			outerM := NewModel(func(it string) string { return it }, "r0", "drop")
 			innerKeepA := newSyncedModel("KeepA", "k0")
 			innerKeepB := newSyncedModel("KeepB", "k0", "k1")
@@ -3022,7 +3022,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				t.Fatalf("kept outer row r0 Build re-ran unexpectedly on splice (%d -> %d)", r0BeforeSplice, r0OuterBuilds)
 			}
 			if got := truthFindNode(h, "root/outer-fe/r0/keep-box/inner-fe/k1/sub-lbl").text; got != "KeepB:k1:iv0" {
-				t.Fatalf("N13b kept row inner switch text = %q, want KeepB:k1:iv0", got)
+				t.Fatalf("kept row inner switch text = %q, want KeepB:k1:iv0", got)
 			}
 			var postSpliceErr string
 			h.do(func() {
@@ -3051,10 +3051,10 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				t.Fatalf("kept row r0 Value.Set rebuild count = %d, want %d (single rebuild)", r0OuterBuilds, r0BeforeVal+1)
 			}
 			if got := truthFindNode(h, "root/outer-fe/r0/keep-box/row-lbl").text; got != "rv1" {
-				t.Fatalf("N13b updated row-lbl = %q, want rv1", got)
+				t.Fatalf("updated row-lbl = %q, want rv1", got)
 			}
 			if got := truthFindNode(h, "root/outer-fe/r0/keep-box/inner-fe/k1/sub-lbl").text; got != "KeepB:k1:iv0" {
-				t.Fatalf("N13b inner B lost content after row Value.Set: %q", got)
+				t.Fatalf("inner B lost content after row Value.Set: %q", got)
 			}
 
 			// Inner source B Value subscription remains active and isolated from outer row closure.
@@ -3066,7 +3066,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				t.Fatalf("inner Value.Set rebuilt outer row r0 (%d -> %d)", r0BeforeInnerVal, r0OuterBuilds)
 			}
 			if got := truthFindNode(h, "root/outer-fe/r0/keep-box/inner-fe/k1/sub-lbl").text; got != "KeepB:k1:iv1" {
-				t.Fatalf("N13b inner Value.Set text = %q, want KeepB:k1:iv1", got)
+				t.Fatalf("inner Value.Set text = %q, want KeepB:k1:iv1", got)
 			}
 
 			// 3) Unrelated sibling update must never re-consume old caches or rebuild kept row r0.
@@ -3078,14 +3078,14 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 				t.Fatalf("unrelated sibling update rebuilt kept row r0 (%d -> %d)", r0BeforeSib, r0OuterBuilds)
 			}
 			if got := truthFindNode(h, "root/sib").text; got != "42" {
-				t.Fatalf("N13b sib update = %q, want 42", got)
+				t.Fatalf("sib update = %q, want 42", got)
 			}
 			if len(feCache.inner) != 0 {
 				t.Fatalf("expected feCache.inner to stay empty after unrelated update, got %v", feCache.inner)
 			}
 		})
 
-		t.Run("N13c_AncestorRetractionPreservesSiblingInvalidation", func(t *testing.T) {
+		t.Run("AncestorRetractionPreservesSiblingInvalidation", func(t *testing.T) {
 			// Direct exit-invariant & ancestor-retraction verification:
 			// duplicate refs in outer/more, sibling preservation, and stale ancestor stop.
 			winDirty := &viewBuildCache{stale: true}
@@ -3188,7 +3188,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N13d_RowUpdateIdentityGuardSkipsRetiredAndCollidesOnMismatch", func(t *testing.T) {
+		t.Run("RowUpdateIdentityGuardSkipsRetiredAndCollidesOnMismatch", func(t *testing.T) {
 			t.Run("RetiredRemovedSkippedWithoutFallback", func(t *testing.T) {
 				m := NewModel(func(it string) string { return it }, "r0", "r1")
 				var r0Val, r1Val Value[string]
@@ -3409,7 +3409,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			})
 		})
 
-		t.Run("N14_OuterAndInnerSimultaneousSwitchPartialKeyOverlapSkipsRemovedAndRebuildsKept", func(t *testing.T) {
+		t.Run("OuterAndInnerSimultaneousSwitchPartialKeyOverlapSkipsRemovedAndRebuildsKept", func(t *testing.T) {
 			outerA := newSyncedModel("OutA", "k0", "k1")
 			outerB := newSyncedModel("OutB", "k0", "k2")
 			innerKeepA := newSyncedModel("IK_A", "i0")
@@ -3489,7 +3489,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N16_NoCacheRecoveryWithSiblingForEachZeroOwnerRenderAndSiblingBuilds", func(t *testing.T) {
+		t.Run("NoCacheRecoveryWithSiblingForEachZeroOwnerRenderAndSiblingBuilds", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			modelB := newSyncedModel("B")
 			sibM := NewModel(func(it string) string { return it }, "s0", "s1")
@@ -3497,7 +3497,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			ownerRenders := 0
 			sibRowBuilds := 0
 			failComp := false
-			faultComp := &fe3aFaultComp{fail: &failComp}
+			faultComp := &forEachTruthFaultComp{fail: &failComp}
 
 			ownerView := newView(func(cx *Cx) Element {
 				if !cx.w.verifying() && !cx.w.rechecking {
@@ -3541,7 +3541,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			failComp = true
 			h.do(func() { h.w.invalidate(faultView) })
 			h.Settle()
-			if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom verify fe3a" {
+			if newErrs := h.Errors()[errCursor:]; len(newErrs) != 1 || newErrs[0].Error() != "ui: panic while building frame: boom verify" {
 				t.Fatalf("expected fault panic, got %v", newErrs)
 			}
 			errCursor += 1
@@ -3590,7 +3590,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N17_SilentSwitchBetweenFramesTriggeredByUnrelatedUpdate", func(t *testing.T) {
+		t.Run("SilentSwitchBetweenFramesTriggeredByUnrelatedUpdate", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			modelB := newSyncedModel("B")
 			proxy := &proxyRingModel{target: modelA}
@@ -3638,7 +3638,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 			}
 		})
 
-		t.Run("N18_LiveModelNotifierPanicNotSwallowedAndRecovers", func(t *testing.T) {
+		t.Run("LiveModelNotifierPanicNotSwallowedAndRecovers", func(t *testing.T) {
 			modelA := newSyncedModel("A")
 			proxy := &guardedProxyModel{target: modelA}
 			var sibVal, rootBump Value[int]
@@ -3734,7 +3734,7 @@ func TestForEachNotifierSwitchAndNestingMatrix(t *testing.T) {
 	})
 }
 
-func TestForEachR6TenThousandFlatListZeroPerRowNotifierProbes(t *testing.T) {
+func TestForEachTenThousandFlatListZeroPerRowNotifierProbes(t *testing.T) {
 	const count = 10000
 	items := make([]customRingItem, count)
 	for i := range count {
@@ -3815,7 +3815,7 @@ func TestForEachR6TenThousandFlatListZeroPerRowNotifierProbes(t *testing.T) {
 
 type freshLenPanicModel struct {
 	ModelNotifier
-	items      []fe3aRowItem
+	items      []forEachTruthRowItem
 	panicOnLen bool
 }
 
@@ -3825,8 +3825,8 @@ func (m *freshLenPanicModel) Len() int {
 	}
 	return len(m.items)
 }
-func (m *freshLenPanicModel) Key(i int) string       { return m.items[i].key }
-func (m *freshLenPanicModel) Item(i int) fe3aRowItem { return m.items[i] }
+func (m *freshLenPanicModel) Key(i int) string               { return m.items[i].key }
+func (m *freshLenPanicModel) Item(i int) forEachTruthRowItem { return m.items[i] }
 
 type freshLenHostComp struct {
 	ComponentBase
@@ -3842,7 +3842,7 @@ func (c *freshLenHostComp) Build(cx *Cx) Element {
 	show := c.showFE.Get(cx)
 	body := Div().ID("host-body").Column().Child(c.sib)
 	if show {
-		body.Child(ForEach[fe3aRowItem](c.model, func(_ *Cx, it fe3aRowItem) Element {
+		body.Child(ForEach[forEachTruthRowItem](c.model, func(_ *Cx, it forEachTruthRowItem) Element {
 			return Text(it.text).ID("lbl")
 		}).ID("fresh-fe"))
 	}
@@ -3857,7 +3857,7 @@ func TestForEachFreshLenPanicLeavesNoComponentOwnership(t *testing.T) {
 	sibVal.Set(1)
 
 	m := &freshLenPanicModel{
-		items: []fe3aRowItem{{key: "r0", text: "zero"}, {key: "r1", text: "one"}},
+		items: []forEachTruthRowItem{{key: "r0", text: "zero"}, {key: "r1", text: "one"}},
 	}
 	sibBuilds := 0
 	sib := &truthTrackedComp{val: &sibVal, builds: &sibBuilds}
@@ -4334,7 +4334,7 @@ func TestForEachCustomNotifierResetAndOverflowRecoveryWithVerifyIncremental(t *t
 }
 
 func TestForEachPathStepRollbackPreservesWithThemeLocalGen(t *testing.T) {
-	m := NewModel(func(it fe3aRowItem) string { return it.key }, fe3aRowItem{key: "r0", text: "zero"})
+	m := NewModel(func(it forEachTruthRowItem) string { return it.key }, forEachTruthRowItem{key: "r0", text: "zero"})
 	var rowVal Value[int]
 	var failVal Value[bool]
 	rowVal.Set(1)
@@ -4355,7 +4355,7 @@ func TestForEachPathStepRollbackPreservesWithThemeLocalGen(t *testing.T) {
 			WithTheme(DarkTheme(), func(cx *Cx) Element {
 				capV := themeCapture
 				return Div().ID("theme-wrap").Child(
-					ForEach(m, func(cx *Cx, it fe3aRowItem) Element {
+					ForEach(m, func(cx *Cx, it forEachTruthRowItem) Element {
 						return Text(fmt.Sprintf("%s:%d:%d", it.key, capV, rowVal.Get(cx))).ID("lbl")
 					}).ID("fe"),
 				)
@@ -4383,7 +4383,7 @@ func TestForEachPathStepRollbackPreservesWithThemeLocalGen(t *testing.T) {
 
 	// Insert into m and fail via sibling faultView so root stays un-rendered and ForEach takes forEachPathStep.
 	h.do(func() {
-		m.Insert(1, fe3aRowItem{key: "r1", text: "one"})
+		m.Insert(1, forEachTruthRowItem{key: "r1", text: "one"})
 		rowVal.Set(2)
 		failVal.Set(true)
 	})
@@ -4571,7 +4571,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		rank int
 	}
 
-	t.Run("C1_ExistingSlotReversedNilRowsRejected", func(t *testing.T) {
+	t.Run("ExistingSlotReversedNilRowsRejected", func(t *testing.T) {
 		src := NewModel(func(it sortItem) string { return it.key },
 			sortItem{key: "a", rank: 1},
 			sortItem{key: "b", rank: 2},
@@ -4615,7 +4615,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("C2_NewSlotReversedNilRowsRejected", func(t *testing.T) {
+	t.Run("NewSlotReversedNilRowsRejected", func(t *testing.T) {
 		src := NewModel(func(it sortItem) string { return it.key },
 			sortItem{key: "a", rank: 1},
 			sortItem{key: "b", rank: 2},
@@ -4662,7 +4662,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("C3_AnchoredUncachedReversedNilRowsRejected", func(t *testing.T) {
+	t.Run("AnchoredUncachedReversedNilRowsRejected", func(t *testing.T) {
 		src := NewModel(func(it sortItem) string { return it.key },
 			sortItem{key: "a", rank: 1},
 			sortItem{key: "b", rank: 2},
@@ -4713,7 +4713,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("C4_NewSlotNormalOrderPasses", func(t *testing.T) {
+	t.Run("NewSlotNormalOrderPasses", func(t *testing.T) {
 		m := NewModel(func(s string) string { return s }, "a", "b")
 		var slotID Value[int]
 		root := newView(func(cx *Cx) Element {
@@ -4738,7 +4738,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("C5_NewSlotNestedMemoAndForEachConsistent", func(t *testing.T) {
+	t.Run("NewSlotNestedMemoAndForEachConsistent", func(t *testing.T) {
 		outerModel := NewModel(func(s string) string { return s }, "r0", "r1")
 		subModel := NewModel(func(s string) string { return s }, "x", "y")
 		var slotID Value[int]
@@ -4783,7 +4783,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("C6_WithThemeReevalUpdatesClosureWhenModelUnchanged", func(t *testing.T) {
+	t.Run("WithThemeReevalUpdatesClosureWhenModelUnchanged", func(t *testing.T) {
 		m := NewModel(func(s string) string { return s }, "a", "b")
 		var tick Value[int]
 		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
@@ -4813,7 +4813,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("C7_InheritedWithThemeHistoricalTapeSkipsRows", func(t *testing.T) {
+	t.Run("InheritedWithThemeHistoricalTapeSkipsRows", func(t *testing.T) {
 		m := NewModel(func(s string) string { return s }, "a", "b")
 		rowBuilds := map[string]int{}
 		var sibVal Value[int]
@@ -4851,7 +4851,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("C8_ModelInsertPreservesUnchangedRows", func(t *testing.T) {
+	t.Run("ModelInsertPreservesUnchangedRows", func(t *testing.T) {
 		m := NewModel(func(s string) string { return s }, "a", "b")
 		builds := map[string]int{}
 		root := newView(func(*Cx) Element {
@@ -4885,7 +4885,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("C9_SingleRowVersionUpdatesOnlyTargetRow", func(t *testing.T) {
+	t.Run("SingleRowVersionUpdatesOnlyTargetRow", func(t *testing.T) {
 		type rowItem struct {
 			key  string
 			text string
@@ -4922,7 +4922,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("C10_CorruptedCommittedLocalGenAnomalyDetected", func(t *testing.T) {
+	t.Run("CorruptedCommittedLocalGenAnomalyDetected", func(t *testing.T) {
 		m := NewModel(func(it string) string { return it }, "r0", "r1")
 		root := newView(func(*Cx) Element {
 			return Div().ID("root").Column().Child(
@@ -4950,7 +4950,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("C11_StatelessSliceModelDirectVsInherited", func(t *testing.T) {
+	t.Run("StatelessSliceModelDirectVsInherited", func(t *testing.T) {
 		type sliceRow struct {
 			key string
 			val string
@@ -5006,7 +5006,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("C12_MultiPassAfterSpliceVerifyUsesActiveStagedBaseline", func(t *testing.T) {
+	t.Run("MultiPassAfterSpliceVerifyUsesActiveStagedBaseline", func(t *testing.T) {
 		m := NewModel(func(s string) string { return s }, "a", "b")
 		var hostTick Value[int]
 		switched := false
@@ -5046,7 +5046,7 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 }
 
 func TestForEachLogicalSlotAndInheritanceMatrix(t *testing.T) {
-	t.Run("F2a_DivWithForEachSiblingEmbedAnonRootMemoAndForEach", func(t *testing.T) {
+	t.Run("DivWithForEachSiblingEmbedAnonRootMemoAndForEach", func(t *testing.T) {
 		sibModel := NewModel(func(s string) string { return s }, "s0")
 		innerModel := NewModel(func(s string) string { return s }, "i0", "i1")
 		var memoVal Value[int]
@@ -5136,7 +5136,7 @@ func TestForEachLogicalSlotAndInheritanceMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("F2b_ForEachDirectEmbedNestedEmbedAndDivEmbedHitRowReusePath", func(t *testing.T) {
+	t.Run("ForEachDirectEmbedNestedEmbedAndDivEmbedHitRowReusePath", func(t *testing.T) {
 		mDirect := NewModel(func(s string) string { return s }, "k0")
 		mNested := NewModel(func(s string) string { return s }, "k0")
 		mDiv := NewModel(func(s string) string { return s }, "k0")
@@ -5281,7 +5281,7 @@ func TestForEachLogicalSlotAndInheritanceMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("F2c_OuterForEachRowAnonDivInnerForEachSlotStability", func(t *testing.T) {
+	t.Run("OuterForEachRowAnonDivInnerForEachSlotStability", func(t *testing.T) {
 		type outerItem struct {
 			key string
 			ver int
@@ -5344,7 +5344,7 @@ func TestForEachLogicalSlotAndInheritanceMatrix(t *testing.T) {
 		checkKey(1, "$fe0:k0/:")
 	})
 
-	t.Run("F5a_InheritedWithThemeCorruptedLocalGenDiagnosticWithoutDropBuild", func(t *testing.T) {
+	t.Run("InheritedWithThemeCorruptedLocalGenDiagnosticWithoutDropBuild", func(t *testing.T) {
 		m := NewModel(func(s string) string { return s }, "a", "b")
 		var sibVal Value[int]
 		sibView := newView(func(cx *Cx) Element {
@@ -5381,7 +5381,7 @@ func TestForEachLogicalSlotAndInheritanceMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("F5b_MultiPassValidInheritanceNormalInheritanceAndRepaintZeroFalsePositive", func(t *testing.T) {
+	t.Run("MultiPassValidInheritanceNormalInheritanceAndRepaintZeroFalsePositive", func(t *testing.T) {
 		m := NewModel(func(s string) string { return s }, "a", "b")
 		var themeTick, sibVal Value[int]
 		var paintColor Value[Color]
@@ -5767,6 +5767,7 @@ func TestForEachTransactionAndSiblingRootMatrix(t *testing.T) {
 		defer hEmbed.Close()
 		noErrors(t, hEmbed)
 		var rc0 *viewBuildCache
+		var wrapCache0 *viewBuildCache
 		var pathBefore int
 		var initErr string
 		hEmbed.do(func() {
@@ -5775,8 +5776,11 @@ func TestForEachTransactionAndSiblingRootMatrix(t *testing.T) {
 					rc0 = s.committedRows[0].committedCache
 				}
 			}
-			if rc0 == nil || rc0.input.index != 1 {
-				initErr = fmt.Sprintf("expected feB row cache at index 1, got %+v", rc0)
+			if oe := hEmbed.w.views[outerRowView]; oe != nil {
+				wrapCache0 = oe.build
+			}
+			if rc0 == nil || wrapCache0 == nil || rc0.input.index != 1 || wrapCache0.input.index != 1 || wrapCache0.root != rc0.root {
+				initErr = fmt.Sprintf("expected feB row cache and outerRowView cache sharing root at index 1, got rc0=%+v wrap=%+v", rc0, wrapCache0)
 			}
 			pathBefore = hEmbed.w.pathViews
 		})
@@ -5805,8 +5809,13 @@ func TestForEachTransactionAndSiblingRootMatrix(t *testing.T) {
 					cur = s.committedRows[0].committedCache
 				}
 			}
-			if cur != rc0 || cur.input.index != 2 {
-				shiftErr = fmt.Sprintf("expected same row cache %p calibrated to index 2, got %p index=%v", rc0, cur, cur)
+			var curWrap *viewBuildCache
+			if oe := hEmbed.w.views[outerRowView]; oe != nil {
+				curWrap = oe.build
+			}
+			if cur != rc0 || curWrap != wrapCache0 || cur.input.index != 2 || wrapCache0.input.index != 2 || wrapCache0.root != rc0.root {
+				shiftErr = fmt.Sprintf("expected same row cache %p and wrap cache %p calibrated to index 2 with same root, got cur=%p wrap=%p idx=%v/%v",
+					rc0, wrapCache0, cur, curWrap, cur, wrapCache0)
 				return
 			}
 			if hEmbed.w.pathViews <= pathBefore {
@@ -5831,8 +5840,13 @@ func TestForEachTransactionAndSiblingRootMatrix(t *testing.T) {
 		}
 		var followErr string
 		hEmbed.do(func() {
-			if rc0.input.index != 2 || hEmbed.w.pathViews <= pathBefore {
-				followErr = fmt.Sprintf("post-shift path reuse mismatch: index=%d pathViews=%d->%d", rc0.input.index, pathBefore, hEmbed.w.pathViews)
+			var followWrap *viewBuildCache
+			if oe := hEmbed.w.views[outerRowView]; oe != nil {
+				followWrap = oe.build
+			}
+			if followWrap != wrapCache0 || wrapCache0.input.index != 2 || rc0.input.index != 2 || wrapCache0.root != rc0.root || hEmbed.w.pathViews <= pathBefore {
+				followErr = fmt.Sprintf("post-shift path reuse mismatch: wrap=%p/%p idx=%d/%d rootMatch=%v pathViews=%d->%d",
+					followWrap, wrapCache0, wrapCache0.input.index, rc0.input.index, wrapCache0.root == rc0.root, pathBefore, hEmbed.w.pathViews)
 			}
 		})
 		if followErr != "" {

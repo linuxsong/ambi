@@ -673,7 +673,14 @@ func (w *windowRuntime) configureSurface() {
 			err:               wrapGPUError(GPUStageSurface, err),
 		}
 		if w.app != nil && (computingDerived(w.app.values) || (w.app.values != nil && w.app.values.phase != valueAppIdle)) {
-			w.app.post(func() { w.handleRenderError(receipt) })
+			if w.app.executor != nil {
+				w.app.executor.revokeWindow(w)
+			}
+			if w.surface != nil {
+				w.surface.Close()
+				w.surface = nil
+			}
+			w.app.post(func() { w.applyRenderReceipt(receipt, false) })
 		} else {
 			w.handleRenderError(receipt)
 		}

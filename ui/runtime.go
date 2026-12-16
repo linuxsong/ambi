@@ -2472,6 +2472,30 @@ func (w *windowRuntime) clearStagedCandidatesOnClose() {
 			if validOwner {
 				delete(e.comps, s)
 			}
+		} else if validOwner {
+			for _, row := range s.committedRows {
+				if row == nil {
+					continue
+				}
+				if row.committedBuilt.output != 0 {
+					restored := row.committedBuilt
+					restored.build = nil
+					e.comps[row.comp] = restored
+				} else {
+					delete(e.comps, row.comp)
+				}
+			}
+			if s.hasSavedBuilt {
+				restored := s.savedBuilt
+				restored.build = nil
+				e.comps[s] = restored
+			} else if s.committedBuilt.output != 0 {
+				restored := s.committedBuilt
+				restored.build = nil
+				e.comps[s] = restored
+			} else {
+				delete(e.comps, s)
+			}
 		}
 		s.clearStaged()
 	}
@@ -2480,13 +2504,24 @@ func (w *windowRuntime) clearStagedCandidatesOnClose() {
 		if s == nil {
 			continue
 		}
+		e := s.slotKey.owner
+		validOwner := e != nil && w.views[e.view] == e
 		if !s.committedValid || s.stagedFresh {
 			delete(w.skipSlots, s.slotKey)
-			if e := s.slotKey.owner; e != nil && w.views[e.view] == e {
+			if validOwner {
 				delete(e.comps, s)
 			}
 		} else {
 			s.active = s.committedEl
+			if validOwner {
+				if s.committedComp.output != 0 {
+					restored := s.committedComp
+					restored.build = nil
+					e.comps[s] = restored
+				} else {
+					delete(e.comps, s)
+				}
+			}
 		}
 		s.clearStaged()
 	}

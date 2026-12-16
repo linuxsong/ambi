@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strconv"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -204,8 +205,13 @@ func (w *windowRuntime) cancelWebPopupsWith(st *hostState, replySink *[]pendingH
 }
 
 func (w *windowRuntime) cancelAllWebPopups() {
-	for _, id := range w.hostOrder {
-		w.cancelWebPopups(w.hosts[id])
+	for _, id := range slices.Clone(w.hostOrder) {
+		if w.closed || w.hosts == nil {
+			return
+		}
+		if st := w.hosts[id]; st != nil {
+			w.cancelWebPopups(st)
+		}
 	}
 }
 

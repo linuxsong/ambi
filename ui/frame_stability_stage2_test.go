@@ -378,13 +378,13 @@ func TestInputQueueHideGenerationAndFlushAbortABA(t *testing.T) {
 			sendDiscreteKey(h.w, "f5", 0, false)
 			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: s1Pt.X, Y: s1Pt.Y, Button: platform.ButtonLeft, Clicks: 1})
 
-			if errs != 1 || s1Clicks != 0 || h.w.hidden || h.w.capture != "root/s2" {
+			if errs != 1 || s1Clicks != 0 || h.w.hidden || h.w.captureID() != "root/s2" {
 				t.Fatalf("flush Hide -> Activate damaged new S2 gesture: errs=%d s1=%d hidden=%v capture=%q",
-					errs, s1Clicks, h.w.hidden, h.w.capture)
+					errs, s1Clicks, h.w.hidden, h.w.captureID())
 			}
 			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: s2Pt.X, Y: s2Pt.Y, Button: platform.ButtonLeft, Clicks: 1})
-			if s2Clicks != 1 || h.w.capture != "" {
-				t.Fatalf("S2 click failed after preserving post-Activate gesture: s2=%d capture=%q", s2Clicks, h.w.capture)
+			if s2Clicks != 1 || h.w.captureID() != "" {
+				t.Fatalf("S2 click failed after preserving post-Activate gesture: s2=%d capture=%q", s2Clicks, h.w.captureID())
 			}
 		})
 	})
@@ -538,8 +538,8 @@ func TestInputQueuePointerCancelSemantics(t *testing.T) {
 		if !slices.Equal(trace, want) {
 			t.Fatalf("busy cancel causal order mismatch: got %v, want %v", trace, want)
 		}
-		if winRT.capture != "" {
-			t.Fatalf("capture leaked after cancel + B click: %q", winRT.capture)
+		if winRT.captureID() != "" {
+			t.Fatalf("capture leaked after cancel + B click: %q", winRT.captureID())
 		}
 	})
 }
@@ -635,13 +635,13 @@ func TestInputQueueExternalDragBusyContracts(t *testing.T) {
 
 		dstPt = stage1ElementCenter(t, winRT, "root/dst")
 		op := winRT.externalDragMove(dstPt, DataFormatText, DropCopy)
-		if op != DropCopy || nestedOp != DropNone || overs != 1 || leaves != 0 || winRT.dnd == nil || !winRT.dnd.external {
+		if op != DropCopy || nestedOp != DropNone || overs != 1 || leaves != 0 || winRT.interact.dnd == nil || !winRT.interact.dnd.external {
 			t.Fatalf("busy ExternalDragMove failed contract: op=%v nestedOp=%v overs=%d leaves=%d dnd=%+v",
-				op, nestedOp, overs, leaves, winRT.dnd)
+				op, nestedOp, overs, leaves, winRT.interact.dnd)
 		}
 		winRT.externalDragLeave()
-		if leaves != 1 || winRT.dnd != nil {
-			t.Fatalf("leave cleanup failed: leaves=%d dnd=%+v", leaves, winRT.dnd)
+		if leaves != 1 || winRT.interact.dnd != nil {
+			t.Fatalf("leave cleanup failed: leaves=%d dnd=%+v", leaves, winRT.interact.dnd)
 		}
 	})
 
@@ -670,7 +670,7 @@ func TestInputQueueExternalDragBusyContracts(t *testing.T) {
 						if !nestedAttempted {
 							nestedAttempted = true
 							nestedDropOp = winRT.externalDragDrop(dstPt, DataFormatFiles, DropCopy, FilesPackage(fh1, fh2))
-							if winRT.dnd != nil {
+							if winRT.interact.dnd != nil {
 								dndDuringBusy = DropCopy
 							}
 						}
@@ -693,8 +693,8 @@ func TestInputQueueExternalDragBusyContracts(t *testing.T) {
 			t.Fatalf("busy ExternalDragDrop failed contract: nestedOp=%v dndActiveAfter=%v leaves=%d drops=%d closes=%d/%d",
 				nestedDropOp, dndDuringBusy == DropCopy, leaves, drops, fh1.closes, fh2.closes)
 		}
-		if winRT.dnd != nil || len(winRT.pendingInputs) != 0 {
-			t.Fatalf("post-exit external drag or queue not clean: dnd=%+v pending=%d", winRT.dnd, len(winRT.pendingInputs))
+		if winRT.interact.dnd != nil || len(winRT.pendingInputs) != 0 {
+			t.Fatalf("post-exit external drag or queue not clean: dnd=%+v pending=%d", winRT.interact.dnd, len(winRT.pendingInputs))
 		}
 	})
 
@@ -1190,8 +1190,8 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		for range maxPendingInputsCap {
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: btnPt.X + 1, Y: btnPt.Y})
 		}
-		if len(errs) != 0 || len(rt.pendingInputs) != maxPendingInputsCap || rt.capture != "root/btn" {
-			t.Fatalf("unexpected pre-overflow state: errs=%v pending=%d capture=%q", errs, len(rt.pendingInputs), rt.capture)
+		if len(errs) != 0 || len(rt.pendingInputs) != maxPendingInputsCap || rt.captureID() != "root/btn" {
+			t.Fatalf("unexpected pre-overflow state: errs=%v pending=%d capture=%q", errs, len(rt.pendingInputs), rt.captureID())
 		}
 
 		// Exceeding cap triggers explicit fault path, clears capture/queue, and reports error.
@@ -1199,9 +1199,9 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		rt.inputDispatchDepth = 0
 		rt.inputHitLocked = false
 
-		if len(errs) != 1 || len(rt.pendingInputs) != 0 || rt.capture != "" || !rt.activeDispatchAborted {
+		if len(errs) != 1 || len(rt.pendingInputs) != 0 || rt.captureID() != "" || !rt.activeDispatchAborted {
 			t.Fatalf("overflow cleanup failed: errs=%v pending=%d capture=%q aborted=%v",
-				errs, len(rt.pendingInputs), rt.capture, rt.activeDispatchAborted)
+				errs, len(rt.pendingInputs), rt.captureID(), rt.activeDispatchAborted)
 		}
 	})
 

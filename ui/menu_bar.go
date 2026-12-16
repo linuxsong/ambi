@@ -238,7 +238,7 @@ func (w *windowRuntime) escapeMenuBar() bool {
 		if ms := w.states[title.id].menu; ms.open {
 			if ms.sub >= 0 {
 				ms.sub, ms.inSub = -1, false
-				ms.keyAt = &Point{w.pointerPos.X, w.pointerPos.Y}
+				ms.keyAt = &Point{w.interact.pointerPos.X, w.interact.pointerPos.Y}
 				w.markDirty()
 			} else {
 				w.closeMenu(ms, joinID(title.id, "menu"))

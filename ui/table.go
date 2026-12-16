@@ -226,6 +226,7 @@ type tableState struct {
 }
 
 type tableResize struct {
+	token          gestureToken
 	column, handle string
 	start, preview float32
 }
@@ -271,7 +272,7 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 			r, ok := ts.widths[c.id]
 			// Capture can be released without a DragEnd. Only preview a
 			// pending width while the same handle still owns the pointer.
-			if d := ts.drag; d.column == c.id && d.handle != "" && b.w.capture == d.handle {
+			if d := ts.drag; d.column == c.id && d.handle != "" && b.w.interact.isCapturedID(d.handle) {
 				r, ok = d.preview, true
 			}
 			if ok {
@@ -506,7 +507,9 @@ func (t *TableElement[T]) headerCell(b *builder, tableID string, i int, c *Table
 			}
 			n := f.parent(target)
 			if e.Phase == DragStart {
-				ts.drag = tableResize{column: c.id, handle: handleID, start: n.localSize(cx.w.scale).Width, preview: ts.widths[c.id]}
+				tok := cx.w.interact.activeTokenFor(handleID)
+				ts.drag = tableResize{token: tok, column: c.id, handle: handleID, start: n.localSize(cx.w.scale).Width, preview: ts.widths[c.id]}
+				cx.w.interact.bindTableUnlock(tok, ts)
 				return
 			}
 			// DX is in window pixels. In RTL the handle is on the left.

@@ -649,14 +649,14 @@ func TestSelectableTextZeroDelayWithoutOnClickAndSingleValueInterval(t *testing.
 	p1 := selectableTextPoint(h, "plain", 0, len("plain"))
 	h.PressAt(p0.X, p0.Y)
 	h.do(func() {
-		if h.w.textClick.id != "" {
-			t.Fatalf("plain Selectable armed pending textClick: %+v", h.w.textClick)
+		if h.w.interact.textClick.id != "" {
+			t.Fatalf("plain Selectable armed pending textClick: %+v", h.w.interact.textClick)
 		}
 	})
 	h.MoveAt(p1.X, p1.Y)
 	h.ReleaseAt(p1.X, p1.Y)
 	h.do(func() {
-		if h.w.textClick.stop != nil {
+		if h.w.interact.textClick.stop != nil {
 			t.Fatal("plain Selectable started a click timer on release")
 		}
 	})

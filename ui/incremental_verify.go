@@ -302,14 +302,10 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		selectionOwner:   w.selectionOwner,
 		preedit:          w.preedit, preeditCaret: w.preeditCaret,
 		compRevision: w.compRevision, editEpochSeq: w.editEpochSeq,
-		capture: w.capture, dragStart: w.dragStart, scrollDrag: w.scrollDrag,
-		scrollGrab: w.scrollGrab, scrollDragX: w.scrollDragX,
 		scrollbarVisualEpoch:   w.scrollbarVisualEpoch,
 		scrollbarVisualPending: w.scrollbarVisualPending,
 		scrollbarFlashes:       slices.Clone(w.scrollbarFlashes),
-		hoverChain:             slices.Clone(w.hoverChain), pointerPos: w.pointerPos,
-		pointerIn: w.pointerIn, pointerMods: w.pointerMods,
-		lastTextInput: w.lastTextInput, keyCapture: w.keyCapture,
+		lastTextInput:          w.lastTextInput, keyCapture: w.keyCapture,
 		focusAsked: w.focusAsked, scrollAsk: slices.Clone(w.scrollAsk),
 		scrollCommands: slices.Clone(w.scrollCommands), scrollMotions: maps.Clone(w.scrollMotions),
 		scrollBuild: cloneScrollTrial(w.scrollBuild), scrollAdvancing: w.scrollAdvancing,
@@ -322,13 +318,13 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		winActive:    Value[bool]{value: w.winActive.value},
 		restoreState: w.restoreState, preFullScreenState: w.preFullScreenState,
 		placement: w.placement,
-		titleBar:  w.titleBar, placeWindowControls: w.placeWindowControls,
+		titleBar:  cloneVerifyTitleBar(w.titleBar), placeWindowControls: w.placeWindowControls,
 		plat: w.plat, closed: w.closed, visible: w.visible, hidden: w.hidden,
 		animating: w.animating, animOnly: w.animOnly, repaint: w.repaint,
 		paintOnly: w.paintOnly, paintIDs: maps.Clone(w.paintIDs),
 		animViews: slices.Clone(w.animViews), toasts: slices.Clone(w.toasts),
-		toastSeq: w.toastSeq, middlePress: w.middlePress,
-		tooltip: w.tooltip, tipCandidate: w.tipCandidate, tipGen: w.tipGen,
+		toastSeq: w.toastSeq,
+		tooltip:  w.tooltip, tipCandidate: w.tipCandidate, tipGen: w.tipGen,
 		dismissed: maps.Clone(w.dismissed), dismissedIn: w.dismissedIn,
 		menuByKey: w.menuByKey, menuBarFocus: w.menuBarFocus, hostUnsupported: w.hostUnsupported,
 		fitPanel:        w.fitPanel,
@@ -339,9 +335,10 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		modality:        w.modality,
 		modalFilePanels: w.modalFilePanels,
 		modalBlocked:    w.modalBlocked,
-		// Input dispatch ownership, pendingInputs FIFO, safe-exit state, and
-		// lifecycle generations are intentionally omitted so verification clones
-		// start isolated with zero queued input or platform frame authority.
+		// Input dispatch ownership, pendingInputs FIFO, safe-exit state,
+		// pendingTrayClosePayload, and lifecycle generations are intentionally
+		// omitted so verification clones start isolated with zero queued input
+		// or platform frame authority.
 		hosts:       make(map[string]*hostState, len(w.hosts)),
 		closedHosts: maps.Clone(w.closedHosts), failedHosts: maps.Clone(w.failedHosts),
 	}
@@ -352,10 +349,6 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 	c.skipSlots = cloneVerifySkipSlots(w.skipSlots, c.views)
 	c.forEaches = cloneVerifyForEaches(w.forEaches, c.views)
 	c.keyed = cloneVerifyKeyed(w.keyed)
-	if w.dnd != nil {
-		d := *w.dnd
-		c.dnd = &d
-	}
 	if w.released != nil {
 		r := *w.released
 		c.released = &r
@@ -384,7 +377,49 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		}
 		c.hosts[k] = &x
 	}
+	c.interact = cloneVerifyInteract(w.interact, w.hosts, c.hosts)
 	return c
+}
+
+func cloneVerifyTitleBar(src *titleBarState) *titleBarState {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.drawn[0] = slices.Clone(src.drawn[0])
+	cp.drawn[1] = slices.Clone(src.drawn[1])
+	return &cp
+}
+
+func cloneVerifyHostPtr(id string, src *hostState, origHosts, clonedHosts map[string]*hostState) *hostState {
+	if src == nil {
+		return nil
+	}
+	if origHosts[id] == src && clonedHosts[id] != nil {
+		return clonedHosts[id]
+	}
+	x := *src
+	x.evals = nil
+	x.headlessCmds = nil
+	return &x
+}
+
+func cloneVerifyInteract(src interactionLedger, origHosts, clonedHosts map[string]*hostState) interactionLedger {
+	out := src
+	out.primary.gesture.unlock = gestureUnlock{}
+	out.textClick.stop = nil
+	out.inputCtx = discreteInputCtx{}
+	out.hover = hoverOwnership{
+		chain: slices.Clone(src.hover.chain),
+	}
+	if src.dnd != nil {
+		d := *src.dnd
+		out.dnd = &d
+	}
+	out.host.hoverSt = cloneVerifyHostPtr(src.host.hoverID, src.host.hoverSt, origHosts, clonedHosts)
+	out.host.captureSt = cloneVerifyHostPtr(src.host.captureID, src.host.captureSt, origHosts, clonedHosts)
+	out.host.retainedSt = cloneVerifyHostPtr(src.host.retainedID, src.host.retainedSt, origHosts, clonedHosts)
+	return out
 }
 
 func cloneVerifyStates(src map[string]*elemState) map[string]*elemState {

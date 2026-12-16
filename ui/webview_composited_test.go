@@ -439,7 +439,7 @@ func TestWebViewCompositedRecreationEndsInputSessions(t *testing.T) {
 	h.nextFrame()
 	h.do(func() {
 		w := h.w
-		if w.hosts[id] != old || w.hostCapture != id || w.hostHover != id || w.hostScrollLatch[gestureScroll] != id ||
+		if w.hosts[id] != old || w.interact.host.captureID != id || w.interact.hostHoverID() != id || w.interact.host.scrollLatch[gestureScroll] != id ||
 			!w.composing || w.preedit != "你好" || cw.lastTextInput() == nil {
 			t.Error("same-config relayout lost the WebView or its input sessions")
 		}
@@ -449,8 +449,8 @@ func TestWebViewCompositedRecreationEndsInputSessions(t *testing.T) {
 	h.nextFrame()
 	h.do(func() {
 		w := h.w
-		if w.hosts[id] == nil || w.hosts[id] == old || w.focus != id || w.hostCapture != "" || w.hostHover != "" ||
-			w.hostScrollLatch[gestureScroll] != "" || w.composing || w.preedit != "" || cw.lastTextInput() != nil {
+		if w.hosts[id] == nil || w.hosts[id] == old || w.focus != id || w.interact.host.captureID != "" || w.interact.hostHoverID() != "" ||
+			w.interact.host.scrollLatch[gestureScroll] != "" || w.composing || w.preedit != "" || cw.lastTextInput() != nil {
 			t.Error("recreated WebView lost logical focus or retained old input state")
 		}
 		// Outside the host, only the old capture or latch could forward these.

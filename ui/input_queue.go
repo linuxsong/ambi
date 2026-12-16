@@ -185,12 +185,12 @@ func (w *windowRuntime) captureDiscreteFlushScope() discreteFlushScope {
 	return discreteFlushScope{
 		armed:       true,
 		hideGen:     w.hideGeneration,
-		capture:     w.capture,
-		hostCapture: w.hostCapture,
-		hostBtn:     w.hostCaptureBtn,
-		dnd:         w.dnd,
-		middlePress: w.middlePress,
-		scrollDrag:  w.scrollDrag,
+		capture:     w.captureID(),
+		hostCapture: w.interact.host.captureID,
+		hostBtn:     w.interact.host.captureBtn,
+		dnd:         w.interact.dnd,
+		middlePress: w.interact.middlePress,
+		scrollDrag:  w.interact.scroll.id,
 		titleArmed:  titleArmed,
 	}
 }
@@ -318,26 +318,15 @@ func (w *windowRuntime) abortActiveInputForOverflow() {
 	w.activeDispatchAborted = true
 	w.activeCancelMask = 0xff
 	w.imeCommitPending = false
-	if w.titleBar != nil {
-		w.titleBar.moveArmed = false
-		w.titleBar.firstPress = time.Time{}
-	}
-	if w.hostCapture != "" {
-		w.hostCapture, w.hostCaptureBtn = "", 0
-	}
-	w.middlePress = ""
-	if w.scrollDrag != "" {
-		w.scrollDrag, w.scrollDragX = "", false
-	}
-	if w.dnd != nil {
-		w.endDrag(false)
-	}
-	if id := w.releasePress(true); id != "" {
-		w.clearCaptureState(id)
-	}
-	w.cancelTextClick()
-	w.suppressPress = false
-	w.linkPress.id = ""
+	w.clearTitleBarGesture()
+	w.interact.clearAllHostSessions()
+	w.interact.middlePress = ""
+	w.interact.scroll = scrollbarDragState{}
+	w.retireDragInternal(false, false)
+	var plan teardownPlan
+	w.retirePrimaryGestureInternal(&plan, false, false, true)
+	w.cancelTextClickInternal()
+	w.applyTeardownPaintOnly(&plan)
 	if !w.closed {
 		w.markDirty()
 	}
@@ -348,30 +337,9 @@ func (w *windowRuntime) cancelPointerButton(btn platform.MouseButton) {
 		return
 	}
 	w.activeCancelMask |= buttonBitMask(btn)
-	if w.hostCapture != "" && w.hostCaptureBtn == btn {
-		w.hostCapture, w.hostCaptureBtn = "", 0
-	}
-	switch btn {
-	case platform.ButtonMiddle:
-		w.middlePress = ""
-	case platform.ButtonLeft:
-		if w.titleBar != nil {
-			w.titleBar.moveArmed = false
-			w.titleBar.firstPress = time.Time{}
-		}
-		if w.scrollDrag != "" {
-			w.scrollDrag, w.scrollDragX = "", false
-		}
-		if w.dnd != nil && !w.dnd.external {
-			w.endDrag(false)
-		}
-		if id := w.releasePress(true); id != "" {
-			w.clearCaptureState(id)
-		}
-		w.cancelTextClick()
-		w.suppressPress = false
-		w.linkPress.id = ""
-	}
+	w.interact.primary.downButtons.clear(btn)
+	plan := w.retireButtonCaptureInternal(btn)
+	w.applyTeardownPaintOnly(&plan)
 }
 
 func (w *windowRuntime) pointerCancelBusy(e platform.PointerEvent) {
@@ -392,6 +360,9 @@ func (w *windowRuntime) pointerCancelBody(e platform.PointerEvent) {
 	if w == nil || w.isClosingOrClosed() || w.presented == nil {
 		return
 	}
+	w.interact.recordPointerEdge(e)
+	prevCtx := w.interact.pushDiscreteInputCtx(e)
+	defer w.interact.popDiscreteInputCtx(prevCtx)
 	if e.Button == platform.ButtonLeft && w.titleBar != nil {
 		w.titleBar.firstPress = time.Time{}
 	}
@@ -399,11 +370,11 @@ func (w *windowRuntime) pointerCancelBody(e platform.PointerEvent) {
 }
 
 func (w *windowRuntime) abortBusyExternalDragForSafeLeave() {
-	if w == nil || w.dnd == nil || !w.dnd.external {
+	if w == nil || w.interact.dnd == nil || !w.interact.dnd.external {
 		return
 	}
-	d := w.dnd
-	w.dnd = nil
+	d := w.interact.dnd
+	w.interact.dnd = nil
 	var prev string
 	if d.active {
 		prev = w.clearDragOverState(d)
@@ -431,17 +402,14 @@ func (w *windowRuntime) flushAbortReleaseUp(scope discreteFlushScope, e platform
 		return
 	}
 	sameHideGen := w.hideGeneration == scope.hideGen
-	if scope.dnd != nil && !scope.dnd.external && w.dnd == scope.dnd && e.Button == platform.ButtonLeft {
+	if scope.dnd != nil && !scope.dnd.external && w.interact.dnd == scope.dnd && e.Button == platform.ButtonLeft {
 		w.endDrag(false)
 	}
 	if !sameHideGen && !w.hidden {
 		// Hide -> Activate started a fresh visible lifecycle; do not release new gestures.
 		return
 	}
-	if w.hostCapture != "" && e.Button == w.hostCaptureBtn {
-		if sameHideGen || (w.hidden && w.hostCapture == scope.hostCapture && w.hostCaptureBtn == scope.hostBtn) {
-			w.hostCapture, w.hostCaptureBtn = "", 0
-		}
+	if _, _, _, matched := w.interact.matchHostUp(e.Button); matched {
 		return
 	}
 	if e.Button == platform.ButtonRight {
@@ -454,27 +422,30 @@ func (w *windowRuntime) flushAbortReleaseUp(scope discreteFlushScope, e platform
 		return
 	}
 	if e.Button == platform.ButtonMiddle {
-		if sameHideGen || (w.hidden && w.middlePress == scope.middlePress) {
-			w.middlePress = ""
+		if sameHideGen || (w.hidden && w.interact.middlePress == scope.middlePress) {
+			w.interact.middlePress = ""
 		}
 		return
 	}
-	w.suppressPress, w.linkPress.id = false, ""
-	if w.scrollDrag != "" {
-		if sameHideGen || (w.hidden && w.scrollDrag == scope.scrollDrag) {
-			w.scrollDrag, w.scrollDragX = "", false
+	w.interact.primary.gesture.suppressPress = false
+	w.interact.primary.gesture.linkPressID = ""
+	if w.interact.scroll.id != "" {
+		if sameHideGen || (w.hidden && w.interact.scroll.id == scope.scrollDrag) {
+			w.interact.scroll = scrollbarDragState{}
 		}
 		return
 	}
-	if w.capture == "" {
+	capID := w.captureID()
+	if capID == "" {
 		return
 	}
-	if !sameHideGen && (!w.hidden || w.capture != scope.capture) {
+	if !sameHideGen && (!w.hidden || capID != scope.capture) {
 		return
 	}
-	id := w.releasePress(true)
-	w.clearCaptureState(id)
-	w.cancelTextClick()
+	var plan teardownPlan
+	w.retirePrimaryGestureInternal(&plan, false, false, true)
+	w.cancelTextClickInternal()
+	w.applyTeardownPaintOnly(&plan)
 }
 
 func (w *windowRuntime) schedulePendingInputsContinuation() {
@@ -521,6 +492,7 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() bool {
 			if p := w.trayPanel; p != nil && p.pendingOpen {
 				w.pendingTrayClose = false
 				w.pendingTrayCloseGen = 0
+				w.pendingTrayClosePayload = trayClosePayload{}
 			} else if !w.closed && !w.producingFrame && !w.building && w.commitPhase == phaseIdle {
 				w.drainPendingTrayCloses()
 				progressed = true

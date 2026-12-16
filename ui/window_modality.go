@@ -487,58 +487,54 @@ func (w *windowRuntime) interruptForModalBlock() {
 	if w == nil || w.closed {
 		return
 	}
-	// Perform callback-free internal resets first so subsequent user callbacks
-	// see clean transient state and can safely close w without leaving stale
-	// captures or platform hooks behind.
-	w.cancelComposition()
-	w.cancelTextClick()
-	w.cancelDrag()
-	if w.scrollDrag != "" {
-		w.scrollDrag = ""
-		w.scrollDragX = false
-		w.markDirty()
-	}
-	w.middlePress = ""
-	w.linkPress.id = ""
-	w.suppressPress = false
+	// Perform callback-free Stage 1 internal retirement first so subsequent
+	// teardown deliveries and user callbacks observe clean state without
+	// leaving stale captures, locks, or platform hooks behind.
+	plan := w.retireAllInternal(retireModalBlock)
 	w.typed = typeahead{}
-	w.wheelLatch = [2]string{}
-	w.wheelScrolled = false
-	w.hostScrollLatch = [2]string{}
-	w.releaseHostCapture()
-	w.leaveHostHover(0)
-	if w.titleBar != nil {
-		w.titleBar.moveArmed = false
-	}
-	captureID := w.releasePress(true)
-	w.pointerIn = false
 	w.scheduleTooltip("")
 	if w.plat != nil {
 		w.plat.SetCursor(platform.CursorDefault)
 	}
+	w.deliverTeardownHostIMEAndTextInput(&plan, 0)
+	if w.closed {
+		return
+	}
+	w.deliverHostReleasePlan(plan.hostRelease)
+	if w.closed {
+		return
+	}
+	w.deliverHostLeavePlan(&plan, 0, 0)
+	if w.closed {
+		return
+	}
 	w.leaveMenuBar()
+	if w.closed {
+		return
+	}
 	w.closeFocusedCompletion()
+	if w.closed {
+		return
+	}
 	w.cancelAllWebPopups()
+	if w.closed {
+		return
+	}
 	if w.plat != nil && w.keyCapture {
 		w.keyCapture = false
 		w.plat.SetKeyCapture(false)
 	}
-
-	// Run user-visible teardown callbacks with re-entrant close guards after
-	// every step so a callback closing w never delivers later callbacks or
-	// calls into a closed platform window.
-	if captureID != "" {
-		if w.presented != nil {
-			if old := w.presented.byID.get(captureID); old != nil && old.onDrag != nil {
-				w.drag(old, DragEnd, w.pointerPos)
-				if w.closed {
-					return
-				}
-			}
-		}
-		w.clearCaptureState(captureID)
+	w.applyTeardownPaintAndDirty(&plan)
+	if w.closed {
+		return
 	}
-	w.setHoverChain(nil)
+	if plan.hasDragEnd {
+		w.dispatchFrozenDragEnd(plan.dragEnd, 0, false)
+		if w.closed {
+			return
+		}
+	}
+	w.dispatchFrozenHoverLeaves(plan.frozenHoverLeaves, 0)
 	if w.closed {
 		return
 	}
@@ -818,12 +814,22 @@ func (w *windowRuntime) hideSelf() {
 	w.hidden = true
 	w.invalidatePendingInputsForHide()
 	hideGen := w.hideGeneration
-	w.externalDragLeaveBody()
+	plan := w.retireAllInternal(retireHide)
+	w.applyTeardownPaintAndDirty(&plan)
 	if w.closed || !w.hidden || w.hideGeneration != hideGen {
 		return
 	}
-	if captureID := w.releasePress(true); captureID != "" {
-		w.clearCaptureState(captureID)
+	for _, lv := range plan.frozenHoverLeaves {
+		if lv.onLeave == nil {
+			continue
+		}
+		lv.onLeave(w.targetContextDir(lv.owner, lv.dir, lv.th))
+		if !w.closed {
+			w.afterHandler(lv.owner, causeEvent, lv.id)
+		}
+		if w.closed || !w.hidden || w.hideGeneration != hideGen {
+			return
+		}
 	}
 	w.pauseSurfaceRetry()
 	w.cancelAllWebPopups()
@@ -879,6 +885,8 @@ func (w *windowRuntime) showSelfWithoutFocus() {
 		return
 	}
 	w.hidden = false
+	w.interact.clearHostRetained()
+	w.interact.primary.downButtons = 0
 	if w.hasWebCards() {
 		w.markDirty() // show alerts of WebViews answered while hidden
 	}

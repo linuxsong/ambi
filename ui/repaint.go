@@ -59,7 +59,7 @@ func (w *windowRuntime) canPaintFrame() bool {
 	f := w.presented
 	return f != nil && !f.colorUnsafe && f.width == w.width && f.height == w.height && f.scale == w.scale && w.axMatches(f) &&
 		len(f.colorTargets) <= maxPaintOverrides && len(w.animViews) == 0 && !w.autoScrolling() &&
-		(w.dnd == nil || !w.dnd.active) && len(f.exitGhosts()) == 0 &&
+		(w.interact.dnd == nil || !w.interact.dnd.active) && len(f.exitGhosts()) == 0 &&
 		w.focusAsked == "" && w.focusWant == "" && !w.revealFocus && len(w.scrollAsk) == 0 &&
 		!w.refAsk.pending() && len(w.scrollCommands) == 0 && !w.scrollAdvancing &&
 		(!w.verifyIncremental || f.verifyBuild != nil)

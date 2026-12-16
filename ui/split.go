@@ -133,6 +133,7 @@ type splitState struct {
 // is ordered primary first, regardless of its order on screen.
 type splitSample struct{ pixels, value float32 }
 type splitAdjustment struct {
+	token       gestureToken
 	dividerID   string // divider that owns the pointer gesture
 	ids         [2]string
 	fixed       [2]bool
@@ -784,9 +785,12 @@ func (h *splitHandle) divider(th *Theme, str *Strings, id string) *DivElement {
 		a := &h.state.drag
 		reverse := h.reverseAxis(cx.LayoutDirection())
 		if e.Phase == DragStart {
+			tok := cx.w.interact.activeTokenFor(id)
 			*a = h.begin(cx)
+			a.token = tok
 			a.dividerID = id
 			a.reverseAxis = reverse
+			cx.w.interact.bindSplitUnlock(tok, h.state)
 			return
 		}
 		delta := e.DX

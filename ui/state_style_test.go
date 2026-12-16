@@ -253,8 +253,8 @@ func TestStateStyleHoverKeepsViewBuild(t *testing.T) {
 		})
 		buildKept("scroll")
 		h.do(func() {
-			if !slices.Contains(h.w.hoverChain, r2) || slices.Contains(h.w.hoverChain, r1) {
-				t.Errorf("hover chain after scrolling = %q", h.w.hoverChain)
+			if !slices.Contains(h.w.interact.hover.chain, r2) || slices.Contains(h.w.interact.hover.chain, r1) {
+				t.Errorf("hover chain after scrolling = %q", h.w.interact.hover.chain)
 			}
 		})
 		expectBg(t, h, r1, styleRowBase)

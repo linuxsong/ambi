@@ -266,10 +266,11 @@ var incrementalPressedReads = map[string]accessAuditEntry{
 }
 
 var incrementalHoverChainAccesses = map[string]accessAuditEntry{
-	"pointer.go:pointerMoved:windowRuntime.hoverChain":                 {1, "Dispatches OnPointerMove along active hover chain."},
-	"incremental_verify.go:verificationClone:windowRuntime.hoverChain": {1, "Clones hoverChain onto verification shadow runtime."},
-	"runtime.go:isHovered:windowRuntime.hoverChain":                    {1, "SSOT lookup for live hover truth (D3569)."},
-	"input.go:setHoverChain:windowRuntime.hoverChain":                  {3, "Updates hoverChain and diffs entered/exited nodes."},
+	"pointer.go:pointerMoved:hoverOwnership.chain":                   {1, "Dispatches OnPointerMove along active hover chain."},
+	"incremental_verify.go:cloneVerifyInteract:hoverOwnership.chain": {1, "Clones hover chain onto verification shadow runtime."},
+	"runtime.go:isHovered:hoverOwnership.chain":                      {1, "SSOT lookup for live hover truth (D3569)."},
+	"input.go:setHoverChain:hoverOwnership.chain":                    {3, "Updates hover chain and diffs entered/exited nodes."},
+	"interaction.go:retireHoverInternal:hoverOwnership.chain":        {2, "Stage 1 clears hover chain and captures exited IDs."},
 }
 
 var incrementalIsHoveredCalls = map[string]accessAuditEntry{
@@ -313,7 +314,7 @@ func TestIncrementalHoverAccessAudit(t *testing.T) {
 	targets := []auditTarget{
 		{obj: lookupField("elemState", "hovered"), label: "elemState.hovered", allowed: incrementalHoveredReads, seen: map[string]int{}},
 		{obj: lookupField("elemState", "pressed"), label: "elemState.pressed", allowed: incrementalPressedReads, seen: map[string]int{}},
-		{obj: lookupField("windowRuntime", "hoverChain"), label: "windowRuntime.hoverChain", allowed: incrementalHoverChainAccesses, seen: map[string]int{}},
+		{obj: lookupField("hoverOwnership", "chain"), label: "hoverOwnership.chain", allowed: incrementalHoverChainAccesses, seen: map[string]int{}},
 		{obj: lookupMethod("isHovered"), label: "isHovered", method: true, allowed: incrementalIsHoveredCalls, seen: map[string]int{}},
 		{obj: lookupMethod("isPressed"), label: "isPressed", method: true, allowed: incrementalIsPressedCalls, seen: map[string]int{}},
 	}

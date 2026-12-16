@@ -381,8 +381,8 @@ func (h *Headless) pump() {
 	defer h.app.releaseOffscreen()
 	defer func() {
 		h.eachLiveRuntime(func(w *windowRuntime) {
+			w.retireAllInternal(retireClose)
 			w.cancelOwnedFilePanels()
-			w.cancelTextClick()
 			w.clearToasts()
 			w.cancelTasks(nil)
 			w.cancelContext()

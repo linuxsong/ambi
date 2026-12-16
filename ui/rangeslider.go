@@ -175,9 +175,13 @@ func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
 		st := cx.w.state(full)
 		at, span, delta := sliderAxis(e, s.vertical, cx.LayoutDirection())
 		if e.Phase == DragStart {
+			tok := cx.w.interact.activeTokenFor(full)
 			st.thumb = rangeThumbNone
+			drag.token = tok
 			drag.values = cur
+			drag.onEndRange = s.onChangeEnd
 			st.comp = drag
+			cx.w.interact.bindSliderUnlock(tok, drag, true)
 			if span > 0 && hi > lo {
 				st.thumb = pickRangeThumb(at, sliderKnob/2+fs*span, sliderKnob/2+fe*span)
 			}

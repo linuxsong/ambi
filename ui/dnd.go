@@ -96,13 +96,13 @@ func (w *windowRuntime) armDrag(hit, pressed *node, p Point) {
 		return
 	}
 	r := w.presented.windowBounds(src)
-	w.dnd = &dndState{src: src.id, start: p, grab: Point{p.X - r.X, p.Y - r.Y}}
+	w.interact.dnd = &dndState{src: src.id, start: p, grab: Point{p.X - r.X, p.Y - r.Y}}
 }
 
 // dragMove updates a drag; it reports whether the pointer move belongs to
 // an active drag (and must not reach other handlers).
 func (w *windowRuntime) dragMove(p Point) bool {
-	d := w.dnd
+	d := w.interact.dnd
 	if d == nil || d.external {
 		return false
 	}
@@ -126,16 +126,17 @@ func (w *windowRuntime) dragMove(p Point) bool {
 		}
 		d.active, d.data = true, src.dragData
 		// The press turns into a drag: nothing gets clicked.
-		w.clearCaptureState(w.capture)
-		w.endSelecting(w.capture)
-		w.capture = ""
+		capID := w.captureID()
+		w.clearCaptureState(capID)
+		w.endSelecting(capID)
+		w.interact.primary.gesture = gestureState{}
 		w.hideTooltip()
 		w.state(d.src).setDragging(true)
 	}
 	moved := p != d.last
 	d.last = p
 	scroll := w.dragHover(d, src, moved)
-	if w.dnd == d && !w.closed {
+	if w.interact.dnd == d && !w.closed {
 		w.updateAutoScroll(d, scroll, p)
 		w.markDirty()
 	}
@@ -163,7 +164,7 @@ func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) *node {
 	}
 	entered := over != d.over
 	w.setDragOver(over)
-	if w.dnd != d || w.closed || w.presented == nil {
+	if w.interact.dnd != d || w.closed || w.presented == nil {
 		return nil
 	}
 	if t := w.presented.byID.get(over); t != nil && t.onDragOver != nil && (moved || entered) {
@@ -215,25 +216,25 @@ func (w *windowRuntime) dispatchDragLeave(d *dndState, prev string) {
 	}
 	if d.external {
 		if t.extDnd != nil && t.extDnd.onDragOver != nil {
-			t.extDnd.onDragOver(w.nodeContext(t), w.presented.externalDropEvent(t, w.pointerPos, d.extFormats, DataPackage{}, d.extAllowed, DropNone, true))
+			t.extDnd.onDragOver(w.nodeContext(t), w.presented.externalDropEvent(t, w.interact.pointerPos, d.extFormats, DataPackage{}, d.extAllowed, DropNone, true))
 			w.afterHandler(t.owner, causeEvent, t.id)
 		}
 		return
 	}
 	if t.onDragOver != nil {
-		t.onDragOver(w.nodeContext(t), w.presented.dropEventFor(d, t, w.pointerPos, true))
+		t.onDragOver(w.nodeContext(t), w.presented.dropEventFor(d, t, w.interact.pointerPos, true))
 		w.afterHandler(t.owner, causeEvent, t.id)
 	}
 }
 
 func (w *windowRuntime) setDragOver(id string) {
-	d := w.dnd
+	d := w.interact.dnd
 	if d == nil || d.over == id {
 		return
 	}
 	prev := w.clearDragOverState(d)
 	w.dispatchDragLeave(d, prev)
-	if id == "" || w.dnd != d || w.closed || (d.external && w.externalDragBlocked()) {
+	if id == "" || w.interact.dnd != d || w.closed || (d.external && w.externalDragBlocked()) {
 		return
 	}
 	d.over = id
@@ -244,17 +245,17 @@ func (w *windowRuntime) setDragOver(id string) {
 // dragRelease ends a drag at p; it reports whether the release belonged to
 // an active drag (and must not click).
 func (w *windowRuntime) dragRelease(p Point) bool {
-	d := w.dnd
+	d := w.interact.dnd
 	if d == nil || d.external || !d.active {
 		if d != nil && !d.external {
-			w.dnd = nil
+			w.interact.dnd = nil
 		}
 		return false
 	}
 	// Hit-test again even if the pointer did not move: auto-scroll may
 	// have moved another target under it.
 	w.dragMove(p)
-	d = w.dnd
+	d = w.interact.dnd
 	if d == nil {
 		return true
 	}
@@ -282,11 +283,11 @@ func (w *windowRuntime) cancelDrag() {
 }
 
 func (w *windowRuntime) endDrag(notify bool) {
-	d := w.dnd
+	d := w.interact.dnd
 	if d == nil {
 		return
 	}
-	w.dnd = nil
+	w.interact.dnd = nil
 	if !d.active {
 		return
 	}
@@ -305,8 +306,8 @@ func (w *windowRuntime) endDrag(notify bool) {
 				r := w.presented.windowBounds(src)
 				fx, _ := w.presented.motionOf(src)
 				w.released = &releasedDrag{d.src, Point{
-					(w.pointerPos.X - d.grab.X - r.X - fx.layout.X) / src.zoom,
-					(w.pointerPos.Y - d.grab.Y - r.Y - fx.layout.Y) / src.zoom,
+					(w.interact.pointerPos.X - d.grab.X - r.X - fx.layout.X) / src.zoom,
+					(w.interact.pointerPos.Y - d.grab.Y - r.Y - fx.layout.Y) / src.zoom,
 				}}
 			}
 		}
@@ -321,7 +322,7 @@ func (w *windowRuntime) endDrag(notify bool) {
 // edge or a text selection is dragged beyond a multi-line field; frames
 // then keep coming like for an animation.
 func (w *windowRuntime) autoScrolling() bool {
-	if d := w.dnd; d != nil && d.active && d.scroll != "" {
+	if d := w.interact.dnd; d != nil && d.active && d.scroll != "" {
 		return true
 	}
 	n, _, _ := w.areaSelectionTarget()
@@ -332,7 +333,7 @@ func (w *windowRuntime) autoScrolling() bool {
 // frame clock; it runs before each frame is built.
 func (w *windowRuntime) autoScroll() {
 	w.scrollAreaSelection()
-	d := w.dnd
+	d := w.interact.dnd
 	if d == nil || !d.active || d.scroll == "" || w.presented == nil {
 		return
 	}
@@ -353,7 +354,7 @@ func (w *windowRuntime) autoScroll() {
 // without an OnScroll handler. Keep the scroll ID through the last step
 // so the target at the edge also gets a hover update.
 func (w *windowRuntime) notifyDragScroll(prev, f *frame) {
-	d := w.dnd
+	d := w.interact.dnd
 	if d == nil || !d.active || d.scroll == "" {
 		return
 	}
@@ -378,7 +379,7 @@ func (w *windowRuntime) notifyDragScroll(prev, f *frame) {
 		kind: postCommitScroll,
 		id:   n.id,
 		onScroll: func(*Cx, ScrollInfo) {
-			if w.dnd != d || w.presented != f || d.last != p || w.hidden || w.isModalBlocked() {
+			if w.interact.dnd != d || w.presented != f || d.last != p || w.hidden || w.isModalBlocked() {
 				return
 			}
 			if d.external {

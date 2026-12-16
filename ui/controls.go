@@ -595,7 +595,7 @@ func snapSliderValue(v, origin, lo, hi, step float32) float32 {
 // A replacement can take over elemState.comp before the old handler gets
 // its cancellation. Retain the drag itself, never the node or its builder.
 func sliderDragFor(b *builder, id string, isRange bool) *sliderDragState {
-	if b.w.capture == id && id != "" {
+	if b.w.interact.isCapturedID(id) {
 		if drag, ok := b.state(id).comp.(*sliderDragState); ok && drag.rangeSlider == isRange {
 			return drag
 		}
@@ -680,8 +680,12 @@ func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
 	d.onDrag = func(cx *Cx, e DragEvent) {
 		st := cx.w.state(full)
 		if e.Phase == DragStart {
+			tok := cx.w.interact.activeTokenFor(full)
+			drag.token = tok
 			drag.values[0] = value
+			drag.onEndSingle = s.onChangeEnd
 			st.comp = drag
+			cx.w.interact.bindSliderUnlock(tok, drag, false)
 		} else if e.Phase == DragEnd && cx.w.commitPhaseKind() == phaseDraining {
 			if st.comp == drag {
 				st.clearSliderDrag()

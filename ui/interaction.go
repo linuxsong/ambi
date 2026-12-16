@@ -109,8 +109,6 @@ type gestureUnlock struct {
 type gestureState struct {
 	token         gestureToken
 	id            string
-	initiatingBtn platform.MouseButton
-	hasInitiating bool
 	dragStarted   bool
 	dragStart     Point
 	suppressPress bool
@@ -159,23 +157,18 @@ type hostSession struct {
 // discreteInputCtx carries the stack-scoped trigger context while a discrete
 // input event is flushing pending logical state.
 type discreteInputCtx struct {
-	active       bool
-	inFlush      bool
-	hasTrigger   bool
-	triggerBtn   platform.MouseButton
-	kind         platform.PointerKind
-	slotID       pointerID
-	gestureToken gestureToken
+	active     bool
+	inFlush    bool
+	hasTrigger bool
+	triggerBtn platform.MouseButton
 }
 
 // normalUpState holds the pre-unlocked control snapshot for a normal PointerUp
 // while its final coordinate sampling and End callbacks execute.
 type normalUpState struct {
 	active      bool
-	dragStarted bool
 	token       gestureToken
 	id          string
-	dragStart   Point
 	split       splitAdjustment
 	hasSplit    bool
 	table       tableResize
@@ -411,10 +404,7 @@ func (l *interactionLedger) recordPointerEdge(e platform.PointerEvent) {
 func (l *interactionLedger) pushDiscreteInputCtx(e platform.PointerEvent) discreteInputCtx {
 	prev := l.inputCtx
 	ctx := discreteInputCtx{
-		active:       true,
-		kind:         e.Kind,
-		slotID:       primaryPointerID,
-		gestureToken: l.primary.gesture.token,
+		active: true,
 	}
 	if e.Kind == platform.PointerDown || e.Kind == platform.PointerUp || e.Kind == platform.PointerCancel {
 		ctx.hasTrigger = true
@@ -434,7 +424,7 @@ func (l *interactionLedger) popDiscreteInputCtx(prev discreteInputCtx) {
 	l.inputCtx = prev
 }
 
-func (l *interactionLedger) armCapture(id string, btn platform.MouseButton, hasBtn bool, start Point, hasDrag bool) gestureToken {
+func (l *interactionLedger) armCapture(id string, start Point, hasDrag bool) gestureToken {
 	l.normalUp = normalUpState{}
 	slot := l.ensurePrimarySlot()
 	l.nextToken++
@@ -444,8 +434,6 @@ func (l *interactionLedger) armCapture(id string, btn platform.MouseButton, hasB
 	slot.gesture = gestureState{
 		token:         tok,
 		id:            id,
-		initiatingBtn: btn,
-		hasInitiating: hasBtn,
 		dragStarted:   hasDrag,
 		dragStart:     start,
 		suppressPress: suppress,
@@ -1012,11 +1000,9 @@ func (w *windowRuntime) beginNormalUp() (id string, gs gestureState, needDirty b
 		return "", gestureState{}, false
 	}
 	up := normalUpState{
-		active:      true,
-		dragStarted: gs.dragStarted,
-		token:       gs.token,
-		id:          id,
-		dragStart:   gs.dragStart,
+		active: true,
+		token:  gs.token,
+		id:     id,
 	}
 	switch gs.unlock.kind {
 	case unlockSplit:

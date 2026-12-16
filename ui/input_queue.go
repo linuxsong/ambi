@@ -564,6 +564,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		if item.extLeave == nil {
 			return false
 		}
+		w.imeCommitPending = false
 		scope := w.enterInputDispatch(false)
 		defer w.abortInputDispatch(scope)
 		w.dispatchFrozenDragLeave(item.extLeave)
@@ -573,6 +574,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		if w.presented == nil || w.hidden || w.frozenTrayPanel() || item.hideGen != w.hideGeneration {
 			return false
 		}
+		w.imeCommitPending = false
 		scope := w.enterInputDispatch(false)
 		defer w.abortInputDispatch(scope)
 		w.pointerCancelBody(item.pointer)
@@ -582,6 +584,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		if w.presented == nil || w.hidden || w.frozenTrayPanel() || item.hideGen != w.hideGeneration || w.isModalBlocked() {
 			return false
 		}
+		w.imeCommitPending = false
 		in := w.metricInputBegin(pointerInputDiscrete(item.pointer), item.pointer.Time)
 		scope := w.enterInputDispatch(item.pointer.Kind == platform.PointerDown || item.pointer.Kind == platform.PointerUp)
 		defer w.abortInputDispatch(scope)
@@ -594,6 +597,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		if w.wheelBlocked() || item.hideGen != w.hideGeneration {
 			return false
 		}
+		w.imeCommitPending = false
 		in := w.metricInputBegin(false, item.scroll.Time)
 		scope := w.enterInputDispatch(false)
 		defer w.abortInputDispatch(scope)

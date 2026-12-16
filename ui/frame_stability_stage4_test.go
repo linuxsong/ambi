@@ -319,7 +319,7 @@ func TestStage4TableResizeTokenIsolationAndTerminalStates(t *testing.T) {
 		h.do(func() {
 			ts := h.w.state("tu").table
 			ts.drag = tableResize{token: 500, column: "a", handle: "tu/header/a/resize", start: 100, preview: 180}
-			h.w.interact.armCapture("tu/header/a/resize", platform.ButtonLeft, true, Point{}, true)
+			h.w.interact.armCapture("tu/header/a/resize", Point{}, true)
 			h.w.invalidate(h.w.root)
 		})
 		h.nextFrame()

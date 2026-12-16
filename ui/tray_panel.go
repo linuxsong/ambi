@@ -701,11 +701,7 @@ func (p *trayPanel) openAtImpl(anchor *platform.TrayAnchor, forceRefit bool) {
 				// while prepareFitBeforeShow is building a frame.
 				p.rt.needsFrame = true
 				p.rt.metricInvalidated()
-				p.showPhase = trayShowOpening
-				p.prepareFitBeforeShow()
-				if p.showPhase == trayShowOpening {
-					p.showPhase = trayShowIdle
-				}
+				p.runPrepareFitBeforeShow()
 				if !p.open || p.openGen != openGen || p.closeGen != closeGen || p.destroyed || p.tray.closed || p.tray.panel != p || p.rt == nil || p.rt.closed {
 					return
 				}
@@ -745,8 +741,9 @@ func (p *trayPanel) openAtImpl(anchor *platform.TrayAnchor, forceRefit bool) {
 				p.rt.deferInputOrFrame()
 				return
 			}
+			openGen, closeGen := p.openGen, p.closeGen
 			p.rt.drainPendingTrayCloses()
-			if p.open || p.destroyed || p.tray.closed || p.tray.panel != p || p.rt == nil || p.rt.closed {
+			if p.open || p.openGen != openGen || p.closeGen != closeGen || p.destroyed || p.tray.closed || p.tray.panel != p || p.rt == nil || p.rt.closed {
 				return
 			}
 			if modal := p.tray.app.activeAppModal(); modal != nil {
@@ -769,15 +766,7 @@ func (p *trayPanel) openAtImpl(anchor *platform.TrayAnchor, forceRefit bool) {
 		}
 		openGen, closeGen := p.openGen, p.closeGen
 		p.resetFitLimits()
-		func() {
-			p.showPhase = trayShowOpening
-			defer func() {
-				if p.showPhase == trayShowOpening {
-					p.showPhase = trayShowIdle
-				}
-			}()
-			p.prepareFitBeforeShow()
-		}()
+		p.runPrepareFitBeforeShow()
 		if p.open || p.openGen != openGen || p.closeGen != closeGen || p.destroyed || p.tray.closed || p.tray.panel != p || p.rt == nil || p.rt.closed {
 			return
 		}
@@ -806,6 +795,9 @@ func (p *trayPanel) openAtImpl(anchor *platform.TrayAnchor, forceRefit bool) {
 			return
 		}
 		if modal := w.app.activeAppModal(); modal != nil {
+			if w.trayPanelClosingGen(settlement.closeGen) {
+				p.pendingClose = &trayCloseSettlement{closeGen: settlement.closeGen}
+			}
 			p.stopOpeningForModal(modal)
 			return
 		}
@@ -877,6 +869,16 @@ func (p *trayPanel) cancelPendingOpen() {
 	if p.pendingClose != nil && !p.destroyed && !p.open && p.rt != nil && !p.rt.closed {
 		p.rt.deferInputOrFrame()
 	}
+}
+
+func (p *trayPanel) runPrepareFitBeforeShow() {
+	p.showPhase = trayShowOpening
+	defer func() {
+		if p.showPhase == trayShowOpening {
+			p.showPhase = trayShowIdle
+		}
+	}()
+	p.prepareFitBeforeShow()
 }
 
 func (p *trayPanel) settlePendingCloseForModal() {

@@ -778,22 +778,33 @@ func (h *splitHandle) divider(th *Theme, str *Strings, id, fullID string) *DivEl
 	}
 	div.slider = spec
 	spec.set = func(cx *Cx, value float32, relative bool) {
-		if relative && value > 0 && p.closed {
-			var initHideGen uint64
-			if cx != nil && cx.w != nil {
-				initHideGen = cx.w.hideGeneration
+		applySet := func() {
+			if relative && value > 0 && p.closed {
+				var initHideGen uint64
+				if cx != nil && cx.w != nil {
+					initHideGen = cx.w.hideGeneration
+				}
+				h.setCollapse(cx, 0, initHideGen, false)
+				return
 			}
-			h.setCollapse(cx, 0, initHideGen, false)
+			a := h.begin(cx)
+			if a.ids[0] != "" {
+				if relative {
+					value = a.start[0].pixels + value*splitKeyStep
+				}
+				h.change(cx, &a, value, !relative)
+				a.end(cx)
+			}
+		}
+		if cx != nil && cx.w != nil && !cx.w.inInputDispatch() {
+			w := cx.w
+			scope := w.enterInputDispatch(false)
+			defer w.abortInputDispatch(scope)
+			applySet()
+			w.finishInputDispatch(scope)
 			return
 		}
-		a := h.begin(cx)
-		if a.ids[0] != "" {
-			if relative {
-				value = a.start[0].pixels + value*splitKeyStep
-			}
-			h.change(cx, &a, value, !relative)
-			a.end(cx)
-		}
+		applySet()
 	}
 	div.onKeyDown = func(cx *Cx, e KeyEvent) bool {
 		if e.Mods != 0 {

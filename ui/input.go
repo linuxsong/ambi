@@ -241,6 +241,9 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			w.interact.primary.gesture.linkPressID = ""
 		}
 		hit, region, regionNode := f.windowHit(p)
+		if w.hostDownCaptureConflict(f, hit, region, regionNode, e, p) {
+			return
+		}
 		w.updateHoverHit(f, hit)
 		w.hideTooltip()
 		suppress := w.dismissLayers(hit, p, primary)
@@ -600,8 +603,7 @@ func (w *windowRuntime) capturePress(n *node) gestureToken {
 	if st != nil {
 		st.setPressed(true)
 	}
-	btn, hasBtn := w.interact.inputCtx.triggerBtn, w.interact.inputCtx.hasTrigger
-	tok := w.interact.armCapture(n.id, btn, hasBtn, w.interact.pointerPos, n.onDrag != nil)
+	tok := w.interact.armCapture(n.id, w.interact.pointerPos, n.onDrag != nil)
 	if press {
 		w.markPaintState(n.id)
 	}
@@ -1883,9 +1885,7 @@ func (w *windowRuntime) textInput(s string) {
 }
 
 func (w *windowRuntime) textInputBody(s string) {
-	if w.nativeEditDepth == 0 {
-		w.imeCommitPending = false
-	}
+	w.imeCommitPending = false
 	if w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() {
 		return
 	}
@@ -1929,6 +1929,57 @@ func (w *windowRuntime) textInputBody(s string) {
 // preeditInput shows the input method's composition in the focused
 // self-drawn field; while it is not empty, focus cannot be moved
 // programmatically. The bound value only changes when text is committed.
+func (w *windowRuntime) hostDownCaptureConflict(f *frame, hit *node, region windowRegion, regionNode *node, e platform.PointerEvent, p Point) bool {
+	if region == windowControl || hit == nil || hit.id == "" || w.compositedHostForwarder(hit) == nil {
+		return false
+	}
+	st := w.hosts[hit.id]
+	l := &w.interact
+	if st == nil || l.host.captureID == "" || (l.host.captureID == hit.id && l.host.captureSt == st) ||
+		l.host.captureSt == nil || w.hosts == nil || w.hosts[l.host.captureID] != l.host.captureSt {
+		return false
+	}
+	// Preserve dismissable layer teardown before blocking cross-host presses.
+	primary := e.Button == platform.ButtonLeft
+	for i := len(f.root.children) - 1; i >= 1; i-- {
+		layerNode := f.root.children[i]
+		if layerNode.layer != nil && layerNode.layer.scrim {
+			if primary && f.scrimPress(layerNode, hit, p) {
+				return false
+			}
+			continue
+		}
+		if dismiss, _ := f.layerPress(layerNode, hit); dismiss {
+			return false
+		}
+	}
+	switch e.Button {
+	case platform.ButtonRight:
+		for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
+			if n.menuOpener == menuOpenerBlockedTab || n.hasContextMenu() || n.hasBuiltinSelectableMenu() {
+				return false
+			}
+			if n.kind == kindWebView && w.compositedHostForwarder(n) != nil {
+				break
+			}
+			if region == windowDrag && (n == regionNode || n.layer != nil || n.kind == kindWebView) {
+				break
+			}
+		}
+		return true
+	case platform.ButtonMiddle:
+		return target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }) == nil
+	case platform.ButtonLeft:
+		if region == windowDrag || target(f, hit, pointerPressTarget) != nil {
+			return false
+		}
+		sb, _ := f.scrollbarAt(hit, p, true)
+		return sb == nil
+	default:
+		return false
+	}
+}
+
 func (w *windowRuntime) forwardHostPointerDown(f *frame, hit *node, e platform.PointerEvent, p Point, origSt *hostState, matchOrig bool) {
 	if hit == nil || hit.id == "" || w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
 		return

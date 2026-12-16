@@ -89,7 +89,7 @@ const (
 )
 
 func (w *windowRuntime) wheelBlocked() bool {
-	return w.presented == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.isModalBlocked()
+	return w.presented == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.activeDispatchAborted || w.isModalBlocked()
 }
 
 func (w *windowRuntime) scrollEvent(e platform.ScrollEvent) {

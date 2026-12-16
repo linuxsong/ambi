@@ -604,8 +604,19 @@ func (w *windowRuntime) deferInputOrFrame() {
 }
 
 func (w *windowRuntime) enterInputDispatch(allowPreHitFlush bool) inputDispatchScope {
+	return w.enterInputDispatchWith(allowPreHitFlush, true)
+}
+
+func (w *windowRuntime) enterIMEInputDispatch() inputDispatchScope {
+	return w.enterInputDispatchWith(false, false)
+}
+
+func (w *windowRuntime) enterInputDispatchWith(allowPreHitFlush, clearIMEPending bool) inputDispatchScope {
 	if w == nil {
 		return inputDispatchScope{}
+	}
+	if clearIMEPending {
+		w.imeCommitPending = false
 	}
 	outer := w.inputDispatchDepth == 0
 	prevLocked := w.inputHitLocked

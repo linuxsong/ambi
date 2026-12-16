@@ -873,12 +873,17 @@ func (p *trayPanel) cancelPendingOpen() {
 
 func (p *trayPanel) runPrepareFitBeforeShow() {
 	p.showPhase = trayShowOpening
+	panicked := true
 	defer func() {
 		if p.showPhase == trayShowOpening {
 			p.showPhase = trayShowIdle
 		}
+		if !panicked && !p.destroyed && p.rt != nil && !p.rt.closed {
+			p.rt.resolveWaiters()
+		}
 	}()
 	p.prepareFitBeforeShow()
+	panicked = false
 }
 
 func (p *trayPanel) settlePendingCloseForModal() {
@@ -1072,27 +1077,16 @@ func (w *windowRuntime) resetForTrayPanelCloseWith(closeGen uint64, plan teardow
 		if !w.trayPanelClosingGen(closeGen) {
 			return
 		}
-		if !w.dismissAllLayers() {
-			break
-		}
+		dismissed := w.dismissAllLayers()
 		if !w.trayPanelClosingGen(closeGen) {
 			return
 		}
-		if w.presented != nil {
-			if !w.canProduceSyncFrame() {
-				if p := w.trayPanel; p != nil && !p.destroyed {
-					p.pendingClose = &trayCloseSettlement{closeGen: closeGen}
-				}
-				w.deferInputOrFrame()
-				return
-			}
-			w.produceFrame(true)
+		if !dismissed && !w.needsFrame && !w.app.values.hasPendingDerived() {
+			break
 		}
-	}
-	if !w.trayPanelClosingGen(closeGen) {
-		return
-	}
-	if (w.needsFrame || w.app.values.hasPendingDerived()) && w.presented != nil {
+		if w.presented == nil {
+			break
+		}
 		if !w.canProduceSyncFrame() {
 			if p := w.trayPanel; p != nil && !p.destroyed {
 				p.pendingClose = &trayCloseSettlement{closeGen: closeGen}
@@ -1100,7 +1094,7 @@ func (w *windowRuntime) resetForTrayPanelCloseWith(closeGen uint64, plan teardow
 			w.deferInputOrFrame()
 			return
 		}
-		// Flush reset state synchronously without presenting while hidden.
+		// Flush dismissed layers and pending state changes without presenting while hidden.
 		w.produceFrame(true)
 	}
 }

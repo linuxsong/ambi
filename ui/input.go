@@ -111,9 +111,6 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	if w.presented == nil || w.isClosingOrClosed() {
 		return
 	}
-	if e.Kind == platform.PointerDown {
-		w.imeCommitPending = false
-	}
 	w.interact.recordPointerEdge(e)
 	prevCtx := w.interact.pushDiscreteInputCtx(e)
 	defer w.interact.popDiscreteInputCtx(prevCtx)
@@ -149,6 +146,14 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 		return
 	}
 	p := Point{e.X, e.Y}
+	var downHit, downRegionNode *node
+	var downRegion windowRegion
+	if e.Kind == platform.PointerDown {
+		downHit, downRegion, downRegionNode = f.windowHit(p)
+		if w.hostDownCaptureConflict(f, downHit, downRegion, downRegionNode, e, p) {
+			return
+		}
+	}
 	w.interact.pointerPos, w.interact.pointerIn = p, e.Kind != platform.PointerLeave
 	w.clearMovedMenuKeyAt(f, p, !w.interact.pointerIn)
 	w.interact.pointerMods = Modifiers(e.Mods)
@@ -240,15 +245,15 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			w.interact.primary.gesture.suppressPress = false
 			w.interact.primary.gesture.linkPressID = ""
 		}
-		hit, region, regionNode := f.windowHit(p)
-		if w.hostDownCaptureConflict(f, hit, region, regionNode, e, p) {
-			return
-		}
+		hit, region, regionNode := downHit, downRegion, downRegionNode
 		w.updateHoverHit(f, hit)
 		w.hideTooltip()
 		suppress := w.dismissLayers(hit, p, primary)
 		// OnDismiss can open a modal and cancel the press on this stack.
 		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f && w.presented.blocked(hit) {
+			return
+		}
+		if w.presented == f && w.hostDownCaptureConflict(f, hit, region, regionNode, e, p) {
 			return
 		}
 		if primary {
@@ -1878,7 +1883,7 @@ func (w *windowRuntime) textInput(s string) {
 		w.enqueuePendingText(s)
 		return
 	}
-	scope := w.enterInputDispatch(false)
+	scope := w.enterIMEInputDispatch()
 	defer w.abortInputDispatch(scope)
 	w.textInputBody(s)
 	w.finishInputDispatch(scope)
@@ -1926,9 +1931,6 @@ func (w *windowRuntime) textInputBody(s string) {
 	}
 }
 
-// preeditInput shows the input method's composition in the focused
-// self-drawn field; while it is not empty, focus cannot be moved
-// programmatically. The bound value only changes when text is committed.
 func (w *windowRuntime) hostDownCaptureConflict(f *frame, hit *node, region windowRegion, regionNode *node, e platform.PointerEvent, p Point) bool {
 	if region == windowControl || hit == nil || hit.id == "" || w.compositedHostForwarder(hit) == nil {
 		return false
@@ -1936,7 +1938,7 @@ func (w *windowRuntime) hostDownCaptureConflict(f *frame, hit *node, region wind
 	st := w.hosts[hit.id]
 	l := &w.interact
 	if st == nil || l.host.captureID == "" || (l.host.captureID == hit.id && l.host.captureSt == st) ||
-		l.host.captureSt == nil || w.hosts == nil || w.hosts[l.host.captureID] != l.host.captureSt {
+		l.host.captureSt == nil || w.hosts == nil || w.hosts[l.host.captureID] != l.host.captureSt || w.closedHosts[l.host.captureID] {
 		return false
 	}
 	// Preserve dismissable layer teardown before blocking cross-host presses.
@@ -1944,12 +1946,12 @@ func (w *windowRuntime) hostDownCaptureConflict(f *frame, hit *node, region wind
 	for i := len(f.root.children) - 1; i >= 1; i-- {
 		layerNode := f.root.children[i]
 		if layerNode.layer != nil && layerNode.layer.scrim {
-			if primary && f.scrimPress(layerNode, hit, p) {
+			if primary && f.scrimPress(layerNode, hit, p) && (w.dismissedIn != f || !w.dismissed[layerNode]) {
 				return false
 			}
 			continue
 		}
-		if dismiss, _ := f.layerPress(layerNode, hit); dismiss {
+		if dismiss, _ := f.layerPress(layerNode, hit); dismiss && (w.dismissedIn != f || !w.dismissed[layerNode]) {
 			return false
 		}
 	}
@@ -2002,11 +2004,14 @@ func (w *windowRuntime) forwardHostPointerDown(f *frame, hit *node, e platform.P
 	fwd.HostPointer(hit.id, local)
 }
 
+// preeditInput shows the input method's composition in the focused
+// self-drawn field; while it is not empty, focus cannot be moved
+// programmatically. The bound value only changes when text is committed.
 func (w *windowRuntime) preeditInput(s string, caret int) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	scope := w.enterInputDispatch(false)
+	scope := w.enterIMEInputDispatch()
 	defer w.abortInputDispatch(scope)
 	editScope := w.enterNativeEdit()
 	defer w.abortNativeEdit(editScope)

@@ -218,13 +218,9 @@ func (t *Tiles) Touched() int { return len(t.tiles) }
 func (t *Tiles) Bytes() int { return t.fixed + t.pixels }
 
 const (
-	maxParTileBatch           = 64
-	minParallelEdges          = 1024
-	maxParWorkspaceBytes      = 32 << 20 // 32 MiB concurrent active scratch budget
-	parWorkerBaseBytes        = 64 << 10 // base tile mask + rowDiff + scratch overhead per worker
-	parEdgeWorkspaceBytes     = 384      // windowed screening + coexisting exact fallback buffers + slice growth headroom
-	parEventWorkspaceBytes    = 128      // local left-event buffers + sub-slab event arrays + growth headroom
-	parClipVertWorkspaceBytes = 384      // nested applyClipPolys scratch bytes per clip polygon vertex
+	maxParTileBatch      = 64
+	minParallelEdges     = 1024
+	maxParWorkspaceBytes = 32 << 20 // 32 MiB concurrent active scratch budget
 )
 
 // testTilesWorkerHook and testTilesScratchHook are used by white-box tests to
@@ -261,7 +257,7 @@ func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.
 						sc = scratches.Get().(*scratch)
 						defer putScratch(sc)
 					}
-					m := t.rasterizeTileMask(sc, i, k, c, 0)
+					m := t.rasterizeTileMask(sc, i, k, c, rowsWorkspacePlan{})
 					if t.commitTileMask(i, m) {
 						rasterized++
 					}
@@ -275,34 +271,38 @@ func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.
 	return rasterized
 }
 
-func (t *Tiles) clipWorkspaceBytes() int {
+type parWorkspacePlan struct {
+	main rowsWorkspacePlan
+	clip rowsWorkspacePlan
+}
+
+func (p parWorkspacePlan) totalBytes() int {
+	if p.main.bytes > maxParWorkspaceBytes || p.clip.bytes > maxParWorkspaceBytes-p.main.bytes {
+		return maxParWorkspaceBytes + 1
+	}
+	return p.main.bytes + p.clip.bytes
+}
+
+func planParallelWorkspace(maxCellEdges, maxCellEvs, clipVerts int) parWorkspacePlan {
+	return parWorkspacePlan{
+		main: planRowsWorkspace(maxCellEdges, maxCellEvs, false),
+		clip: planRowsWorkspace(clipVerts, clipVerts, true),
+	}
+}
+
+func (t *Tiles) clipVerts() int {
 	if len(t.clips) == 0 {
 		return 0
 	}
-	maxVerts := (maxParWorkspaceBytes - parWorkerBaseBytes) / parClipVertWorkspaceBytes
+	const maxVerts = maxParWorkspaceBytes / 8
 	verts := 0
 	for _, poly := range t.clips {
 		if len(poly) > maxVerts-verts {
-			return maxParWorkspaceBytes + 1
+			return maxVerts
 		}
 		verts += len(poly)
 	}
-	return parWorkerBaseBytes + verts*parClipVertWorkspaceBytes
-}
-
-func tileWorkspaceBytes(cellEdges, cellEvs, clipBytes int) int {
-	if clipBytes > maxParWorkspaceBytes-parWorkerBaseBytes {
-		return maxParWorkspaceBytes + 1
-	}
-	est := parWorkerBaseBytes + clipBytes
-	if cellEdges > (maxParWorkspaceBytes-est)/parEdgeWorkspaceBytes {
-		return maxParWorkspaceBytes + 1
-	}
-	est += cellEdges * parEdgeWorkspaceBytes
-	if cellEvs > (maxParWorkspaceBytes-est)/parEventWorkspaceBytes {
-		return maxParWorkspaceBytes + 1
-	}
-	return est + cellEvs*parEventWorkspaceBytes
+	return verts
 }
 
 func countGridCellWorkspace(g *unionGrid, c, k, maxEdges, maxEvs int) (nEdges, nEvs int) {
@@ -322,38 +322,42 @@ func countGridCellWorkspace(g *unionGrid, c, k, maxEdges, maxEvs int) (nEdges, n
 	return nEdges, nEvs
 }
 
-func (t *Tiles) allowedParallelWorkers(procs, maxCellEdges, maxCellEvs, clipBytes int) int {
-	est := tileWorkspaceBytes(maxCellEdges, maxCellEvs, clipBytes)
+func allowedParallelWorkers(procs int, plan parWorkspacePlan) int {
+	est := plan.totalBytes()
 	if est <= 0 {
 		return 1
 	}
 	return min(procs, maxParWorkspaceBytes/est)
 }
 
-func (t *Tiles) batchWorkerLimit(jobs []tileJob) int {
+func (t *Tiles) batchWorkerLimit(jobs []tileJob) (int, parWorkspacePlan) {
+	clipVerts := t.clipVerts()
 	procs := min(len(jobs), runtime.GOMAXPROCS(0))
 	if procs <= 1 {
-		return 1
+		return 1, parWorkspacePlan{}
 	}
-	clipBytes := t.clipWorkspaceBytes()
-	if globalEst := tileWorkspaceBytes(len(t.grid.edges), len(t.grid.colEvs), clipBytes); globalEst <= maxParWorkspaceBytes/procs {
-		return procs
+	globalPlan := planParallelWorkspace(len(t.grid.edges), len(t.grid.colEvs), clipVerts)
+	if globalPlan.totalBytes() <= maxParWorkspaceBytes/procs {
+		return procs, globalPlan
 	}
-	if maxParWorkspaceBytes/(parWorkerBaseBytes+clipBytes) <= 1 {
-		return 1
+	if planParallelWorkspace(0, 0, clipVerts).totalBytes() > maxParWorkspaceBytes/2 {
+		return 1, parWorkspacePlan{}
 	}
-	stopEdges := max((maxParWorkspaceBytes-parWorkerBaseBytes-clipBytes)/parEdgeWorkspaceBytes+1, 1)
-	stopEvs := max((maxParWorkspaceBytes-parWorkerBaseBytes-clipBytes)/parEventWorkspaceBytes+1, 1)
+	const (
+		stopEdges = maxParWorkspaceBytes/128 + 1
+		stopEvs   = maxParWorkspaceBytes/64 + 1
+	)
 	maxCellEdges, maxCellEvs := 0, 0
 	for _, job := range jobs {
 		ce, cv := countGridCellWorkspace(t.grid, int(job.c), job.k, stopEdges, stopEvs)
 		maxCellEdges = max(maxCellEdges, ce)
 		maxCellEvs = max(maxCellEvs, cv)
-		if t.allowedParallelWorkers(procs, maxCellEdges, maxCellEvs, clipBytes) <= 1 {
-			return 1
+		if allowedParallelWorkers(procs, planParallelWorkspace(maxCellEdges, maxCellEvs, clipVerts)) <= 1 {
+			return 1, parWorkspacePlan{}
 		}
 	}
-	return max(1, t.allowedParallelWorkers(procs, maxCellEdges, maxCellEvs, clipBytes))
+	plan := planParallelWorkspace(maxCellEdges, maxCellEvs, clipVerts)
+	return max(1, allowedParallelWorkers(procs, plan)), plan
 }
 
 func (t *Tiles) shouldParallelDraw(k0, k1 int, c0, c1 int32) bool {
@@ -365,13 +369,15 @@ func (t *Tiles) shouldParallelDraw(k0, k1 int, c0, c1 int32) bool {
 	if procs <= 1 {
 		return false
 	}
-	clipBytes := t.clipWorkspaceBytes()
-	if maxParWorkspaceBytes/(parWorkerBaseBytes+clipBytes) <= 1 {
+	clipVerts := t.clipVerts()
+	if planParallelWorkspace(0, 0, clipVerts).totalBytes() > maxParWorkspaceBytes/2 {
 		return false
 	}
-	fastGlobal := tileWorkspaceBytes(len(t.grid.edges), len(t.grid.colEvs), clipBytes) <= maxParWorkspaceBytes/procs
-	stopEdges := max((maxParWorkspaceBytes-parWorkerBaseBytes-clipBytes)/parEdgeWorkspaceBytes+1, 1)
-	stopEvs := max((maxParWorkspaceBytes-parWorkerBaseBytes-clipBytes)/parEventWorkspaceBytes+1, 1)
+	fastGlobal := planParallelWorkspace(len(t.grid.edges), len(t.grid.colEvs), clipVerts).totalBytes() <= maxParWorkspaceBytes/procs
+	const (
+		stopEdges = maxParWorkspaceBytes/128 + 1
+		stopEvs   = maxParWorkspaceBytes/64 + 1
+	)
 	cold := 0
 	maxCellEdges, maxCellEvs := 0, 0
 	for k := k0; k <= k1; k++ {
@@ -389,7 +395,7 @@ func (t *Tiles) shouldParallelDraw(k0, k1 int, c0, c1 int32) bool {
 						ce, cv := countGridCellWorkspace(t.grid, int(c), k, stopEdges, stopEvs)
 						maxCellEdges = max(maxCellEdges, ce)
 						maxCellEvs = max(maxCellEvs, cv)
-						if t.allowedParallelWorkers(procs, maxCellEdges, maxCellEvs, clipBytes) <= 1 {
+						if allowedParallelWorkers(procs, planParallelWorkspace(maxCellEdges, maxCellEvs, clipVerts)) <= 1 {
 							return false
 						}
 					} else {
@@ -399,7 +405,7 @@ func (t *Tiles) shouldParallelDraw(k0, k1 int, c0, c1 int32) bool {
 			}
 		}
 	}
-	return cold >= 2 && (fastGlobal || t.allowedParallelWorkers(procs, maxCellEdges, maxCellEvs, clipBytes) > 1)
+	return cold >= 2 && (fastGlobal || allowedParallelWorkers(procs, planParallelWorkspace(maxCellEdges, maxCellEvs, clipVerts)) > 1)
 }
 
 type tileCursor struct {
@@ -491,12 +497,11 @@ func (t *Tiles) drawParallel(k0, k1 int, c0, c1 int32, fn func(i int, at image.P
 }
 
 func (t *Tiles) runTileBatch(jobs []tileJob) (failIdx int, failVal any, failed bool) {
-	workers := t.batchWorkerLimit(jobs)
+	workers, plan := t.batchWorkerLimit(jobs)
 	if workers < 1 {
 		workers = 1
 	}
-	clipBytes := t.clipWorkspaceBytes()
-	mainBudget := max(parWorkerBaseBytes, maxParWorkspaceBytes/workers-clipBytes)
+	enforcePlan := workers > 1 && plan.totalBytes() <= maxParWorkspaceBytes
 	var next atomic.Int32
 	var failMu sync.Mutex
 	failIdx = len(jobs)
@@ -530,12 +535,18 @@ func (t *Tiles) runTileBatch(jobs []tileJob) (failIdx int, failVal any, failed b
 			curIdx = idx
 			if sc == nil {
 				sc = scratches.Get().(*scratch)
-				trimScratchForParallel(sc, mainBudget, false)
+				if enforcePlan {
+					trimScratchForParallel(sc, plan.main, false)
+				}
 				if testTilesScratchHook != nil {
 					testTilesScratchHook(jobs[idx].i, sc, false)
 				}
 			}
-			jobs[idx].mask = t.rasterizeTileMask(sc, jobs[idx].i, jobs[idx].k, jobs[idx].c, clipBytes)
+			clipPlan := rowsWorkspacePlan{}
+			if enforcePlan {
+				clipPlan = plan.clip
+			}
+			jobs[idx].mask = t.rasterizeTileMask(sc, jobs[idx].i, jobs[idx].k, jobs[idx].c, clipPlan)
 			jobs[idx].ok = true
 			if testTilesScratchHook != nil {
 				testTilesScratchHook(jobs[idx].i, sc, false)
@@ -561,7 +572,7 @@ func (t *Tiles) runTileBatch(jobs []tileJob) (failIdx int, failVal any, failed b
 
 // rasterizeTileMask computes an independent coverage mask for tile i at (c, k),
 // returning nil for blank tiles. It reads only immutable state on t and scratch sc.
-func (t *Tiles) rasterizeTileMask(sc *scratch, i int32, k int, c int32, clipBudget int) *image.Alpha {
+func (t *Tiles) rasterizeTileMask(sc *scratch, i int32, k int, c int32, clipPlan rowsWorkspacePlan) *image.Alpha {
 	if testTilesWorkerHook != nil {
 		testTilesWorkerHook(i)
 	}
@@ -580,7 +591,7 @@ func (t *Tiles) rasterizeTileMask(sc *scratch, i int32, k int, c int32, clipBudg
 		mask = sc.coverage(t.shape, t.boxes, t.region.Min.X+x0, t.region.Min.Y+y0, w, h)
 	}
 	if len(t.clips) > 0 {
-		applyClipPolysWithBudget(mask, t.clips, t.region.Min.X+x0, t.region.Min.Y+y0, w, h, clipBudget)
+		applyClipPolysWithPlan(mask, t.clips, t.region.Min.X+x0, t.region.Min.Y+y0, w, h, clipPlan)
 	}
 	if blank(mask.Pix) {
 		return nil

@@ -237,12 +237,14 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 		// 3x3 2,016-point 27 Monotone-series dashboard (208px chart height inside 400x270 cells,
 		// 1200x680 Scale=2 window, 634px scroll viewport, 32 steps x 4px = 33 frames / 107,712,000 RGBA px).
 		//
-		// Note on tile exposure step numbers: both tracks share the 8-step = 64 physical px (1 TileSize)
-		// vertical tile period at 2x Scale (4 logical px/step = 8 physical px/step). Here the bare
-		// scroll container places row-2 charts at logical Y [552, 760) inside the 634px viewport,
-		// shifting the first exposed row-2 tile boundary by ~24 physical px (3 steps) vs the ADR §7.2/§7.9
-		// prototype (steps 1/9 -> steps 4/12/20); step 20 exposes the 99 dense bottom-band tiles
-		// (3 bottom panels x 3 series x 11 horizontal tiles).
+		// Note on tile exposure step numbers vs ADR §7.2/§7.9 prototype:
+		//   - ADR prototype: step 1 (+96 tiles), step 9 (+99 dense bottom-band tiles) = 195 total new tiles.
+		//   - Current repo:  step 4 (+96 tiles), step 12 (+96 tiles), step 20 (+99 dense bottom-band tiles) = 291 total new tiles.
+		// Both share the 8-step = 64 physical px (1 TileSize) period at 2x Scale (4 logical px/step = 8 physical px/step).
+		// Because the bare scroll container places row-2 charts at logical Y [552, 760) inside the 634px viewport
+		// (~24 physical px = 3 steps shifted vs the prototype outer shell), row-2 tile boundaries shift forward
+		// by 3 steps and include one extra 96-tile intermediate row (step 12), with step 9 mapping to step 20.
+		// Do not equate Scroll32 total wall time directly across tracks; use A/B runs on this same generator.
 		const (
 			wantFrames       = 33
 			wantTotalRGBAPx  = 33 * 2400 * 1360

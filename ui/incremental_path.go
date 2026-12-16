@@ -299,9 +299,6 @@ func (b *builder) rebuildPathComponentStep(d *viewBuildCache, e *viewEntry, p *n
 	}
 	r := e.comps[component]
 	el, output, _ := b.componentOutput(component, component.(componentBuilder), e, in.scope, in.text.layoutDirection, true, r.parentOutput, true)
-	if b.w.closed {
-		return nil, nil
-	}
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
 	prevScope := b.enterCached(output)
 	b.componentOwner, b.componentOutputID = d.view, output
@@ -387,20 +384,8 @@ func (b *builder) pathStep(c *viewBuildCache, j int, parent, top *node) (*node, 
 		var nd *viewBuildCache
 		if d.component != nil {
 			nd, root = b.rebuildPathComponentStep(d, e, p, in)
-			if b.w.closed && nd == nil {
-				if old != top {
-					p.children = kids
-				}
-				return nil, false
-			}
 		} else {
 			el := w.renderView(d.view, in.scope, in.text.layoutDirection, b.th)
-			if w.closed {
-				if old != top {
-					p.children = kids
-				}
-				return nil, false
-			}
 			prevScope := b.enterCached(e.output)
 			nd, root = b.buildViewNew(e, nil, e.output, e.build, el, in, p)
 			b.restoreOutputScope(prevScope)

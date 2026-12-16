@@ -154,8 +154,18 @@ type deferredLayer struct {
 	disabled       bool
 	atCaret        bool // placed next to the caret of the anchor (an Editor) instead of its bounds
 	inDynamicLower bool
+	declFlags      uint8
+	declPeak       uint64
+	declLocal      uint64
 	boundaries     []fieldBoundary
-	decl           outputScope
+}
+
+func (l deferredLayer) declScope() outputScope {
+	return outputScope{peak: l.declPeak, local: l.declLocal, flags: l.declFlags}
+}
+
+func (l *deferredLayer) setDeclScope(decl outputScope) {
+	l.declPeak, l.declLocal, l.declFlags = decl.peak, decl.local, decl.flags
 }
 
 // layerBounds returns the window area layers are placed in: the part of
@@ -257,7 +267,7 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			L.ts.layoutDirection = anchorNode.ts.layoutDirection
 			prevCtx, prevTh := b.ctx, b.th
 			prevNoShrink := b.toolbarNoShrink
-			prevScope := b.restoreDeclaredOutput(L.decl)
+			prevScope := b.restoreDeclaredOutput(L.declScope())
 			layerBounds := b.enterLayerBoundaries(L)
 			tbStart := len(b.toolbars)
 			rcStart := len(b.rangeCalendars)

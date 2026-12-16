@@ -450,8 +450,6 @@ type builder struct {
 	// nearest gliding ancestor while painting, nodes painted last (lifted)
 	// and the one being painted so.
 	now           time.Time
-	motionMode    platform.MotionMode
-	paintMoving   bool
 	moving        []*node
 	pendingColors []pendingColorNode
 	motion        []*node
@@ -466,7 +464,6 @@ type builder struct {
 	// painting without culling (verification, see checkCulled).
 	forced    []forcedEdge
 	forcedBuf [4]forcedEdge
-	uncull    bool
 
 	// Borrowed per-window scratch stacks for RadioGroup contexts (controls.go).
 	radio *radioBuildScratch
@@ -476,8 +473,11 @@ type builder struct {
 	motionStage        *motionStage
 	enclosingOutput    uint64
 	localCallbackGen   uint64
-	localOutputFlags   uint8
 	dynTextColor       Color
+	motionMode         platform.MotionMode
+	paintMoving        bool
+	uncull             bool
+	localOutputFlags   uint8
 	hasDynTextColor    bool
 	paintNeedsRebuild  bool
 	paintRebuildReason repaintFallback
@@ -986,10 +986,11 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 				w.interPass = &ip
 				w.reportSizes(sized)
 				w.interPass = nil
-				w.needsFrame = needs
 				if w.closed {
+					w.needsFrame = false
 					break
 				}
+				w.needsFrame = needs
 			}
 			pass++
 		}
@@ -1197,9 +1198,6 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	if child != nil {
 		win.children = []*node{child}
 	}
-	if w.closed {
-		return nil, passDone, nil, nil, nil
-	}
 	// A pass to be built again reports no error: one built without keeping
 	// finds those that remain.
 	fail := func(err error) (*frame, passResult, error, []postCommitEvent, *motionStage) {
@@ -1357,9 +1355,6 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	}
 	if frameMetricsEnabled {
 		w.metricLap(phaseSummarize)
-	}
-	if w.closed {
-		return nil, passDone, nil, nil, nil
 	}
 	b.syncFieldEdits()
 	b.paint()
@@ -1527,6 +1522,11 @@ func (w *windowRuntime) repaintFrame(fallback *repaintFallback) (f *frame, accep
 		accepted = true
 		return nil, true, err
 	}
+	if w.closed {
+		w.nextGen()
+		accepted = true
+		return nil, true, nil
+	}
 	w.nextGen()
 	rf.gen = w.gen
 	accepted = true
@@ -1544,9 +1544,6 @@ func absDiff(a, b float32) float32 {
 // renderView returns the view's element tree, calling Render only when the
 // view is invalidated or new.
 func (w *windowRuntime) renderView(v View, scope string, direction LayoutDirection, th *Theme) Element {
-	if w.closed {
-		return nil
-	}
 	if w.verifyValueReaders != nil {
 		w.checkValueVersions(valueReaderKey{view: v, phase: valueRender})
 	}
@@ -1576,7 +1573,7 @@ func (w *windowRuntime) renderView(v View, scope string, direction LayoutDirecti
 		e.windowDeps = 0
 		done := false
 		defer func() {
-			if !done && !w.closed {
+			if !done {
 				w.dirtyViewBy(e, causeRetry) // Render panicked: render again at the next frame
 			}
 		}()
@@ -1594,10 +1591,6 @@ func (w *windowRuntime) renderView(v View, scope string, direction LayoutDirecti
 		})
 		if frameMetricsEnabled {
 			run = run.stop()
-		}
-		if w.closed {
-			done = true
-			return nil
 		}
 		e.rendered = w.gen
 		w.resetComponentOutput(e)
@@ -1622,9 +1615,6 @@ func (b *builder) errorf(format string, args ...any) {
 }
 
 func (b *builder) build(el Element, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
-	if b.w.closed {
-		return nil
-	}
 	if tsEl, ok := el.(*themeScopeEl); ok && tsEl.theme == nil {
 		return b.buildThemeScope(tsEl, parent, owner, scope, ts, disabled)
 	}
@@ -2527,16 +2517,10 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 	if isHeader != nil {
 		beforeEnd := min(first, spec.n)
 		for i := range beforeEnd {
-			if b.w.closed {
-				return
-			}
 			if !isHeader(i) {
 				itemIdx++
 			}
 		}
-	}
-	if b.w.closed {
-		return
 	}
 	cx := b.buildNodeContext(n)
 	b.rowValueContext(cx)
@@ -2546,27 +2530,15 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, true)
 	}
 	for i := first; i <= last; i++ {
-		if b.w.closed {
-			return
-		}
 		setIdx := -1
 		if isHeader != nil && !isHeader(i) {
 			setIdx = itemIdx
 			itemIdx++
 		}
-		if b.w.closed {
-			return
-		}
 		b.buildListRow(n, content, owner, ts, fl, cx, spec, i, setIdx, false)
-	}
-	if b.w.closed {
-		return
 	}
 	if !pinnedBefore && pinned >= 0 && pinned > last && pinned < spec.n {
 		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, true)
-	}
-	if b.w.closed {
-		return
 	}
 	if isHeader != nil {
 		afterStart := min(first, spec.n)
@@ -2574,9 +2546,6 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 			afterStart = last + 1
 		}
 		for i := afterStart; i < spec.n; i++ {
-			if b.w.closed {
-				return
-			}
 			if !isHeader(i) {
 				itemIdx++
 			}
@@ -2610,23 +2579,11 @@ func (b *builder) focusedCollectionRow(n *node, spec *listSpec) int {
 }
 
 func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx int, pinned bool) {
-	if b.w.closed {
-		return
-	}
 	key := spec.key(i)
-	if b.w.closed {
-		return
-	}
 	prevScope := b.enterLocalSub(outputListRow, "list", n.id, key)
 	defer b.restoreOutputScope(prevScope)
 	el := verifyValue(b.w, "List row:"+n.id+":"+key, func() Element { return spec.row(cx, i) })
-	if b.w.closed {
-		return
-	}
 	header := spec.isHeader != nil && spec.isHeader(i)
-	if b.w.closed {
-		return
-	}
 	var row *DivElement
 	if header {
 		row = Div().ID(key).Column().Absolute().Left(0).Right(0).JustifyContent(Center)

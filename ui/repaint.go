@@ -89,21 +89,23 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 		}
 		return nil, false, nil
 	}
+	var verification *repaintVerification
 	defer func() {
 		if r := recover(); r != nil {
 			if !accepted {
 				w.nextGen() // classification failures also consume a generation
 			}
 			f, accepted, err = nil, true, fmt.Errorf("ui: panic while painting state frame: %v", r)
+			w.paintStyles, w.verifyPaintFallback = nil, nil
+		}
+		if verification != nil {
+			if !accepted {
+				verification.fallback()
+			}
+			verification.close()
 		}
 	}()
-	verification := w.beginVerifyRepaint()
-	defer verification.close()
-	defer func() {
-		if !accepted {
-			verification.fallback()
-		}
-	}()
+	verification = w.beginVerifyRepaint()
 	p := w.presented
 	rf := *p
 	rf.repainted, rf.exits = true, nil
@@ -295,6 +297,12 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 		accepted = true
 		w.paintStyles, w.verifyPaintFallback = nil, nil
 		return nil, true, err
+	}
+	if w.closed {
+		w.nextGen()
+		accepted = true
+		w.paintStyles, w.verifyPaintFallback = nil, nil
+		return nil, true, nil
 	}
 	w.nextGen()
 	rf.gen = w.gen

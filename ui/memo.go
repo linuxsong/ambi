@@ -377,20 +377,24 @@ func (w *windowRuntime) commitSkipSlots() {
 			s.committedEl = s.stagedEl
 			s.active = s.committedEl
 		}
-		s.staged = false
-		s.stagedRebuilt = false
-		s.stagedFresh = false
-		s.stagedMutableKeyed = false
-		s.stagedPathMerge = false
-		s.stagedPathMutableKeyed = false
-		s.stagedPathDeps = 0
-		s.stagedInput = nil
-		s.stagedEnv = skipEnvSnapshot{}
-		s.stagedEl = nil
-		s.stagedTwin = nil
+		s.clearStaged()
 	}
 	clear(w.stagedSkips)
 	w.stagedSkips = w.stagedSkips[:0]
+}
+
+func (s *skipSlot) clearStaged() {
+	s.staged = false
+	s.stagedRebuilt = false
+	s.stagedFresh = false
+	s.stagedMutableKeyed = false
+	s.stagedPathMerge = false
+	s.stagedPathMutableKeyed = false
+	s.stagedPathDeps = 0
+	s.stagedInput = nil
+	s.stagedEnv = skipEnvSnapshot{}
+	s.stagedEl = nil
+	s.stagedTwin = nil
 }
 
 func (w *windowRuntime) rollbackSkipSlots() {
@@ -439,17 +443,7 @@ func (w *windowRuntime) rollbackSkipSlots() {
 				w.staleView(s.committedComp.build)
 			}
 		}
-		s.staged = false
-		s.stagedRebuilt = false
-		s.stagedFresh = false
-		s.stagedMutableKeyed = false
-		s.stagedPathMerge = false
-		s.stagedPathMutableKeyed = false
-		s.stagedPathDeps = 0
-		s.stagedInput = nil
-		s.stagedEnv = skipEnvSnapshot{}
-		s.stagedEl = nil
-		s.stagedTwin = nil
+		s.clearStaged()
 	}
 	w.undoRetiredComponentGroups(undo)
 	clear(w.stagedSkips)

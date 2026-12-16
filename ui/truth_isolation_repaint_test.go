@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1961,13 +1963,19 @@ func TestTruthIsolationHotStructSizesZeroBloat(t *testing.T) {
 		{"forEachRowEntry", unsafe.Sizeof(forEachRowEntry{}), 232},
 		{"forEachSlot", unsafe.Sizeof(forEachSlot{}), 600},
 		{"skipSlot", unsafe.Sizeof(skipSlot{}), 440},
-		{"builder", unsafe.Sizeof(builder{}), 1600},
-		{"deferredLayer", unsafe.Sizeof(deferredLayer{}), 168},
+		{"builder", unsafe.Sizeof(builder{}), 1584},
+		{"deferredLayer", unsafe.Sizeof(deferredLayer{}), 160},
 	}
 	for _, c := range checks {
 		if c.got > c.baseline {
 			t.Fatalf("unsafe.Sizeof(%s{}) = %d > baseline %d (+%d B bloat)", c.name, c.got, c.baseline, c.got-c.baseline)
 		}
+	}
+	if got := unsafe.Sizeof(builder{}); got > 1584 {
+		t.Fatalf("unsafe.Sizeof(builder{}) = %d, want <= 1584", got)
+	}
+	if got := unsafe.Sizeof(deferredLayer{}); got > 160 {
+		t.Fatalf("unsafe.Sizeof(deferredLayer{}) = %d, want <= 160", got)
 	}
 	if got := unsafe.Sizeof(builtComponent{}); got != 96 {
 		t.Fatalf("unsafe.Sizeof(builtComponent{}) = %d, want 96", got)
@@ -5229,8 +5237,8 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 				scope:  "root/tb-box/tb/overflow",
 				ctx:    h.w.buildContextSet().root,
 				theme:  f.rootTheme,
-				decl:   outputScope{peak: 42, local: 17, flags: outputFresh},
 			}
+			placeholder.setDeclScope(outputScope{peak: 42, local: 17, flags: outputFresh})
 			cand := &frame{
 				root:        f.root,
 				rootTheme:   f.rootTheme,
@@ -5253,8 +5261,8 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 				return
 			}
 			wantDecl := outputScope{peak: 42, local: 17, flags: outputFresh}
-			if b.layers[0].decl != wantDecl {
-				errMsg = fmt.Sprintf("replaced layer decl = %+v, want %+v", b.layers[0].decl, wantDecl)
+			if b.layers[0].declScope() != wantDecl {
+				errMsg = fmt.Sprintf("replaced layer decl = %+v, want %+v", b.layers[0].declScope(), wantDecl)
 			}
 		})
 		if errMsg != "" {
@@ -7795,9 +7803,10 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 	})
 
 	t.Run("Pass2ExitWholeTreeInheritanceStaleOuterAndTrackedRoundTrip", func(t *testing.T) {
-		// 1. Safe outer committed tracked=false -> unsafe hit sets tracked=true -> fail -> safe 2-pass reuseWhole keeps & resets tracked=false.
+		// 1. Safe outer committed tracked=false -> unsafe hit under SAME owner/output sets tracked=true
+		// (without entering pending/overwritten) -> fail -> safe 2-pass reuseWhole keeps & resets tracked=false.
 		// Also verifies downstream sibling staling outer cache does not block compTxReachedFinal commit.
-		var unsafeMode, showSubView, failBuild Value[bool]
+		var unsafeMode, wrapInRow, showSubView, failBuild Value[bool]
 		var boxW Value[float32]
 		boxW.Set(60)
 		staticTxt := "static-track"
@@ -7806,14 +7815,22 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		}}
 		subComp := &localCallbackComp{buildFn: func(*Cx) Element { return Text("sub-comp").ID("sc-inner") }}
 		subView := newView(func(*Cx) Element { return Div().ID("sv").Child(subComp) })
-		var sibTrigger, outerVal Value[int]
+		var sibTrigger Value[int]
 		var pass2Hit atomic.Bool
 		var outerHost View
-		outerHost = newView(func(cx *Cx) Element {
-			_ = outerVal.Get(cx)
-			return Div().ID("oh").Column().Child(staticComp)
+		outerHost = newView(func(*Cx) Element {
+			// Render runs once so outerHost.output == parentOutput stays constant across frames.
+			// Memo (*skipSlot) is not an ordinary component and never enters compTx pending/overwritten.
+			return Div().ID("oh").Column().Child(
+				Memo(0, func(cx *Cx) Element {
+					if unsafeMode.Get(cx) {
+						return truthValueNoopComp{}
+					}
+					return Text("safe-gate").ID("gate")
+				}),
+				staticComp,
+			)
 		})
-		var showChildInPass1Only atomic.Bool
 		sibView := newView(func(cx *Cx) Element {
 			st := sibTrigger.Get(cx)
 			if st > 0 && !cx.w.verifying() && !cx.w.rechecking {
@@ -7825,6 +7842,13 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			return Text(fmt.Sprintf("sib:%d", st)).ID("sib-lbl")
 		})
 		root := newView(func(cx *Cx) Element {
+			wrap := Div().ID("oh-wrap")
+			if wrapInRow.Get(cx) {
+				wrap.Row()
+			} else {
+				wrap.Column()
+			}
+			wrap.Child(Embed(outerHost))
 			col := Div().ID("root").Column().Child(
 				Div().ID("sizer").Width(boxW.Get(cx)).Height(20).OnSizeChange(func(_ *Cx, sz Size) {
 					if sz.Width >= 90 && !pass2Hit.Swap(true) {
@@ -7832,17 +7856,9 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 						showSubView.Set(false)
 					}
 				}),
-				Embed(outerHost),
+				wrap,
 				Embed(sibView),
 			)
-			if unsafeMode.Get(cx) {
-				col.Child(ForEach(Slice([]string{"x"}, func(s string) string { return s }), func(*Cx, string) Element {
-					if showChildInPass1Only.Load() {
-						return Div().Column().Child(staticComp)
-					}
-					return Text("row").ID("row")
-				}))
-			}
 			if showSubView.Get(cx) {
 				col.Child(Embed(subView))
 			}
@@ -7854,35 +7870,56 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 220})
 		defer h.Close()
 		noErrors(t, h)
+		var out0 uint64
+		var initErr string
 		h.do(func() {
-			r := h.w.views[outerHost].comps[staticComp]
-			if !r.committed || r.tracked || r.build != nil {
-				t.Fatalf("expected initial committed staticComp with tracked=false build=nil, got %+v", r)
+			r, ok := h.w.views[outerHost].comps[staticComp]
+			if !ok || !r.committed || r.tracked || r.build != nil || r.output == 0 {
+				initErr = fmt.Sprintf("expected initial committed staticComp under outerHost with tracked=false build=nil, got ok=%v %+v", ok, r)
+				return
 			}
+			out0 = r.output
 		})
+		if initErr != "" {
+			t.Fatal(initErr)
+		}
 
-		// Hit staticComp inside unsafe dynamic parent -> fails -> promotes staticComp into newComponents & sets tracked=true.
-		showChildInPass1Only.Store(true)
+		// Hit staticComp inside unsafe outerHost build under the same owner & output, then fail -> tracked=true only.
 		h.do(func() {
 			unsafeMode.Set(true)
+			wrapInRow.Set(true)
 			failBuild.Set(true)
 		})
 		h.Settle()
 		if len(h.Errors()) == 0 {
 			t.Fatal("expected failure after unsafe dynamic hit")
 		}
+		var failChkErr string
 		h.do(func() {
-			e := h.w.views[outerHost]
-			if len(h.w.views[root].comps) == 0 && e == nil {
-				t.Fatal("missing outerHost viewEntry")
+			oe := h.w.views[outerHost]
+			if oe == nil {
+				failChkErr = "missing outerHost viewEntry"
+				return
+			}
+			r, ok := oe.comps[staticComp]
+			if !ok || r.output != out0 || !r.committed || !r.tracked || r.overwritten {
+				failChkErr = fmt.Sprintf("expected same owner/output tracked=true without overwrite after fail: ok=%v out=%d wantOut=%d r=%+v", ok, r.output, out0, r)
+				return
+			}
+			tx := h.w.compTx
+			if tx == nil || len(tx.pending) != 0 || len(tx.overwritten) != 0 {
+				failChkErr = fmt.Sprintf("expected empty pending/overwritten around tracked staticComp hit, got compTx=%+v", tx)
 			}
 		})
+		if failChkErr != "" {
+			t.Fatal(failChkErr)
+		}
 
-		// Recover cleanly under safe 2-pass reuseWhole (subView exits in pass 2, outerHost stale after pass 2 reuse, comp stays alive & resets tracked=false).
-		showChildInPass1Only.Store(false)
+		// Recover cleanly under safe 2-pass reuseWhole (subView exits in pass 2, outerHost stale after pass 2 reuse, comp keeps same output & resets tracked=false).
 		errBefore := len(h.Errors())
 		h.do(func() {
 			unsafeMode.Set(false)
+			wrapInRow.Set(false)
 			failBuild.Set(false)
 			showSubView.Set(true)
 			boxW.Set(95)
@@ -7898,8 +7935,8 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		h.do(func() {
 			oe := h.w.views[outerHost]
 			r, ok := oe.comps[staticComp]
-			if !ok || !r.committed || r.tracked || h.w.compTx != nil {
-				p2Err = fmt.Sprintf("expected staticComp preserved, committed, tracked reset=false, compTx=nil: ok=%v r=%+v compTx=%+v", ok, r, h.w.compTx)
+			if !ok || r.output != out0 || !r.committed || r.tracked || h.w.compTx != nil {
+				p2Err = fmt.Sprintf("expected staticComp preserved with same output=%d, committed, tracked reset=false, compTx=nil: ok=%v r=%+v compTx=%+v", out0, ok, r, h.w.compTx)
 				return
 			}
 			if se := h.w.views[subView]; se != nil {
@@ -7937,14 +7974,19 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			}
 			return Text(fmt.Sprintf("m:%d", ks.seq)).ID("m-lbl")
 		}}
+		sChild := &localCallbackComp{buildFn: func(*Cx) Element {
+			return Text("s-unmanaged").ID("s-lbl")
+		}}
 		var staticProp = "s1"
 		pStatic := &localCallbackComp{buildFn: func(*Cx) Element {
-			return Div().ID("p-box").Child(mChild, Text(staticProp).ID("p-txt"))
+			return Div().ID("p-box").Child(mChild, sChild, Text(staticProp).ID("p-txt"))
 		}}
+		// Wrap pStatic in WithTheme so pStatic's parentOutput is a lexical local output
+		// rather than outerComp's retired component output; only static eviction can release pStatic and sChild.
 		outerComp := &localCallbackComp{buildFn: func(cx *Cx) Element {
 			_ = outerTick.Get(cx)
 			if parentBranch.Get(cx) {
-				col := Div().ID("o-wrap").Child(pStatic)
+				col := Div().ID("o-wrap").Child(WithTheme(nil, func(*Cx) Element { return pStatic }))
 				if failNext.Load() {
 					col.Child(Div().ID("dup"), Div().ID("dup"))
 				}
@@ -7971,42 +8013,85 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		if len(h.Errors()) != 1 {
 			t.Fatalf("expected overwrite fail, got %v", h.Errors())
 		}
+		wantKey := keyedKey{view: root, id: "root/o-wrap/p-box/evict-key", typ: reflect.TypeFor[localF4cKeyBox]()}
+		var preErr string
 		h.do(func() {
 			e := h.w.views[root]
-			if h.w.isManagedComponent(e, pStatic) {
-				t.Fatal("pStatic must remain unmanaged static component")
+			if h.w.isManagedComponent(e, pStatic) || h.w.isManagedComponent(e, sChild) {
+				preErr = "pStatic and sChild must remain unmanaged static components"
+				return
 			}
-			if pr := e.comps[pStatic]; !pr.overwritten || !pr.dirty {
-				t.Fatalf("expected overwritten dirty pStatic before exit, got %+v", pr)
+			pr, pok := e.comps[pStatic]
+			if !pok || !pr.overwritten || !pr.dirty {
+				preErr = fmt.Sprintf("expected overwritten dirty pStatic before exit, got pok=%v %+v", pok, pr)
+				return
 			}
-			if mr := e.comps[mChild]; mr.build != nil {
-				t.Fatalf("expected Value-less KeyedState mChild to have nil build, got %p", mr.build)
+			mr, mok := e.comps[mChild]
+			if !mok || mr.build != nil {
+				preErr = fmt.Sprintf("expected Value-less KeyedState mChild present with nil build before exit, got mok=%v build=%p", mok, mr.build)
+				return
+			}
+			sr, sok := e.comps[sChild]
+			if !sok || sr.build != nil {
+				preErr = fmt.Sprintf("expected static sChild present with nil build before exit, got sok=%v build=%p", sok, sr.build)
+				return
+			}
+			if ke := h.w.keyed[wantKey]; ke == nil || ke.val != ptr0 {
+				preErr = fmt.Sprintf("expected KeyedState original pointer before exit, got %+v", ke)
+				return
+			}
+			for _, u := range h.w.newComponents {
+				if u.owner == e && (u.component == pStatic || u.component == mChild || u.component == sChild) {
+					preErr = fmt.Sprintf("unexpected component %+v in newComponents before exit", u)
+					return
+				}
+			}
+			for _, grp := range h.w.dynamicComponents {
+				for u := range grp {
+					if u.owner == e && (u.component == pStatic || u.component == mChild || u.component == sChild) {
+						preErr = fmt.Sprintf("unexpected component %+v in dynamicComponents before exit", u)
+						return
+					}
+				}
 			}
 		})
+		if preErr != "" {
+			t.Fatal(preErr)
+		}
 
-		// Switch outerComp branch off pStatic without re-rendering root -> Stage A must evict pStatic & cascade release mChild.
+		// Switch outerComp branch off pStatic without re-rendering root -> overwritten static eviction must release pStatic, sChild & mChild.
 		failNext.Store(false)
 		h.do(func() { parentBranch.Set(false) })
 		h.Settle()
 		if len(h.Errors()) != 1 {
 			t.Fatalf("unexpected errors switching branch off pStatic: %v", h.Errors())
 		}
-		wantKey := keyedKey{view: root, id: "root/o-wrap/p-box/evict-key", typ: reflect.TypeFor[localF4cKeyBox]()}
+		var postErr string
 		h.do(func() {
 			e := h.w.views[root]
 			if _, hasP := e.comps[pStatic]; hasP {
-				t.Fatal("expected exited overwritten static parent pStatic to be evicted")
+				postErr = "expected exited overwritten static parent pStatic to be evicted"
+				return
+			}
+			if _, hasS := e.comps[sChild]; hasS {
+				postErr = "expected static child sChild under evicted pStatic to be released in same commit"
+				return
 			}
 			if _, hasM := e.comps[mChild]; hasM {
-				t.Fatal("expected managed child mChild under evicted pStatic to be released in same commit")
+				postErr = "expected managed child mChild under evicted pStatic to be released in same commit"
+				return
 			}
 			if _, exists := h.w.keyed[wantKey]; exists {
-				t.Fatalf("expected KeyedState %+v deleted from w.keyed", wantKey)
+				postErr = fmt.Sprintf("expected KeyedState %+v deleted from w.keyed", wantKey)
+				return
 			}
 			if len(h.w.retiredKeys) != 0 {
-				t.Fatalf("expected w.retiredKeys empty after commit, len=%d", len(h.w.retiredKeys))
+				postErr = fmt.Sprintf("expected w.retiredKeys empty after commit, len=%d", len(h.w.retiredKeys))
 			}
 		})
+		if postErr != "" {
+			t.Fatal(postErr)
+		}
 
 		// Switch back onto pStatic -> mChild must allocate a brand-new KeyedState instance!
 		h.do(func() { parentBranch.Set(true) })
@@ -8178,6 +8263,23 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			t.Fatal(snapErr)
 		}
 
+		// Verify snapshotVerifyViews clones non-nil empty comps maps and preserves nil comps as nil.
+		vEmpty := newView(func(*Cx) Element { return Text("empty") })
+		vNil := newView(func(*Cx) Element { return Text("nil") })
+		emptyComps := make(map[Element]builtComponent)
+		snapSrc := map[View]*viewEntry{
+			vEmpty: {view: vEmpty, comps: emptyComps},
+			vNil:   {view: vNil, comps: nil},
+		}
+		snapOut := snapshotVerifyViews(snapSrc)
+		emptyComps[&localCallbackComp{buildFn: func(*Cx) Element { return Text("x") }}] = builtComponent{output: 99}
+		if snapOut[vEmpty].comps == nil || len(snapOut[vEmpty].comps) != 0 {
+			t.Fatalf("snapshotVerifyViews aliased non-nil empty comps map: got %+v", snapOut[vEmpty].comps)
+		}
+		if snapOut[vNil].comps != nil {
+			t.Fatalf("snapshotVerifyViews converted nil comps to non-nil: got %+v", snapOut[vNil].comps)
+		}
+
 		// Failed rebuild switches App/Window direction LTR->RTL, creates failing alias & panicking Skip snapshot.
 		createAliasOnFail.Store(true)
 		panicMemoSnapshot.Store(true)
@@ -8276,168 +8378,8 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("SyncCloseCallbacksZeroPostCloseExecutionAndKeyedPanicSafe", func(t *testing.T) {
-		qCalls := 0
-		canvasDraws := 0
-		headerCalls := 0
-		rowCalls := 0
-		var closeAt int
-		const (
-			closeAtChildA = iota + 1
-			closeAtListRow
-			closeAtModelLen
-			closeAtLayerFE
-		)
-
-		makeCloseScenario := func(mode int) {
-			qCalls = 0
-			canvasDraws = 0
-			headerCalls = 0
-			rowCalls = 0
-			closeAt = mode
-			var triggerClose Value[bool]
-			feM := NewModel(func(s string) string { return s }, "x0", "x1")
-			qComp := &localCallbackComp{buildFn: func(cx *Cx) Element {
-				if !cx.w.rechecking {
-					qCalls++
-				}
-				return Text("q").ID("q1")
-			}}
-			customModel := &syncCloseListModel{}
-			var h *Headless
-			customModel.onLen = func() int {
-				if closeAt == closeAtModelLen && triggerClose.value {
-					h.w.handle.Close()
-				}
-				return 0
-			}
-
-			root := newView(func(cx *Cx) Element {
-				doClose := triggerClose.Get(cx)
-				col := Div().ID("root").Column().Child(
-					Canvas(func(*Painter) {
-						canvasDraws++
-					}).ID("cv").Size(20),
-				)
-				switch mode {
-				case closeAtChildA:
-					if doClose {
-						closer := &localCallbackComp{buildFn: func(cx *Cx) Element {
-							cx.Window().Close()
-							return Text("closed").ID("closed")
-						}}
-						col.Child(qComp, closer, &localCallbackComp{buildFn: func(cx *Cx) Element {
-							if !cx.w.rechecking {
-								qCalls++
-							}
-							return Text("q2").ID("q2")
-						}})
-					} else {
-						col.Child(Text("init").ID("init"))
-					}
-				case closeAtListRow:
-					if doClose {
-						col.Child(List("ls", NewModel(func(v int) string { return fmt.Sprintf("r%d", v) }, 1, 2), func(cx *Cx, _ int, i int) Element {
-							if i == 0 {
-								cx.Window().Close()
-							} else {
-								rowCalls++
-							}
-							return Text("row").ID(fmt.Sprintf("row-%d", i))
-						}).SectionHeaders(func(i int) bool {
-							if i > 0 || rowCalls > 0 || h.w.closed {
-								headerCalls++
-							}
-							return false
-						}).RowHeight(24).Width(100).Height(50))
-					} else {
-						col.Child(Text("init").ID("init"))
-					}
-				case closeAtModelLen:
-					if doClose {
-						col.Child(ForEach[int](customModel, func(*Cx, int) Element {
-							rowCalls++
-							return Text("x").ID("x")
-						}).ID("custom-fe"))
-					} else {
-						col.Child(Text("init").ID("init"))
-					}
-				case closeAtLayerFE:
-					if doClose {
-						col.Child(Anchored(Div().Column().Child(ForEach(feM, func(cx *Cx, s string) Element {
-							cx.Window().Close()
-							return Text(s).ID("lf")
-						}).ID("lfe"))).Position(5, 5))
-					} else {
-						col.Child(Text("init").ID("init"))
-					}
-				}
-				return col
-			})
-			h = NewHeadless(root, HeadlessOptions{Width: 240, Height: 160})
-			noErrors(t, h)
-			drawsBefore := canvasDraws
-			qBefore := qCalls
-			rt := h.w
-			h.do(func() { triggerClose.Set(true) })
-			h.Settle()
-			if errs := h.Errors(); len(errs) != 0 {
-				t.Fatalf("mode %d unexpected errors: %v", mode, errs)
-			}
-			if mode == closeAtListRow && (headerCalls != 0 || rowCalls != 0) {
-				t.Fatalf("List Header/row called after Close in row 0: headerCalls=%d rowCalls=%d", headerCalls, rowCalls)
-			}
-			if mode == closeAtChildA && qCalls > qBefore+1 {
-				t.Fatalf("second sibling Q built after A called Close: qCalls=%d -> %d", qBefore, qCalls)
-			}
-			if canvasDraws != drawsBefore {
-				t.Fatalf("mode %d painted Canvas %d -> %d times after Close", mode, drawsBefore, canvasDraws)
-			}
-			if !rt.closed || rt.compTx != nil || len(rt.forEaches) != 0 || len(rt.newComponents) != 0 || len(rt.managedComponents) != 0 {
-				t.Fatalf("mode %d leaked post-close state: closed=%v compTx=%+v fe=%d new=%d managed=%d",
-					mode, rt.closed, rt.compTx, len(rt.forEaches), len(rt.newComponents), len(rt.managedComponents))
-			}
-			h.Close()
-		}
-
-		makeCloseScenario(closeAtChildA)
-		makeCloseScenario(closeAtListRow)
-		makeCloseScenario(closeAtModelLen)
-		makeCloseScenario(closeAtLayerFE)
-
-		// 2. ForEach Item() closes window synchronously before row(cx, item) runs.
-		rowAfterItemCalls := 0
-		itemCloseModel := &itemCloseListModel{
-			onItem: func(i int) int { return i },
-		}
-		var hItem *Headless
-		itemRoot := newView(func(cx *Cx) Element {
-			return Div().ID("root").Child(ForEach[int](itemCloseModel, func(_ *Cx, _ int) Element {
-				rowAfterItemCalls++
-				return Text("row").ID("row")
-			}))
-		})
-		hItem = NewHeadless(itemRoot, HeadlessOptions{Width: 200, Height: 120})
-		noErrors(t, hItem)
-		rtItem := hItem.w
-		rowBefore := rowAfterItemCalls
-		itemCloseModel.onItem = func(i int) int {
-			hItem.w.handle.Close()
-			return i
-		}
-		hItem.do(func() {
-			hItem.w.invalidate(itemRoot)
-		})
-		hItem.Settle()
-		if rowAfterItemCalls != rowBefore {
-			t.Fatalf("ForEach row callback ran %d -> %d times after Item() closed window", rowBefore, rowAfterItemCalls)
-		}
-		if !rtItem.closed || rtItem.compTx != nil || len(rtItem.forEaches) != 0 {
-			t.Fatalf("Item-close left non-empty state: closed=%v compTx=%+v fe=%d", rtItem.closed, rtItem.compTx, len(rtItem.forEaches))
-		}
-		hItem.Close()
-
-		// 3. KeyedState panic recovery with deleted w.keyed[k] leaves no nil panic and restores only existing keys.
+	t.Run("KeyedPanicSafeAndTrayPanelInitFailureCleanup", func(t *testing.T) {
+		// 1. KeyedState panic recovery with deleted w.keyed[k] leaves no nil panic and restores only existing keys.
 		vPan := newView(func(*Cx) Element { return nil })
 		kKeep := keyedKey{view: vPan, id: "root/keep", typ: reflect.TypeFor[localF4cKeyBox]()}
 		kDrop := keyedKey{view: vPan, id: "root/drop", typ: reflect.TypeFor[localF4cKeyBox]()}
@@ -8469,14 +8411,47 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			t.Fatalf("expected only kKeep restored with uses=1, got map=%+v uses=%d", restored, wPan.keyed[kKeep].uses)
 		}
 
-		// 4. Tray panel init failure cleans compTx and lifecycle state cleanly.
-		aTray := &App{plat: &fakeTrayOnlyPlatform{}}
-		wTray := newWindowRuntime(aTray, "tray-test", WindowOptions{Width: 100, Height: 100}, newView(func(*Cx) Element { return Text("t").ID("t") }))
-		wTray.compTx = &compCommitState{cleared: map[componentUse]struct{}{{}: {}}}
-		wTray.closed = true
-		wTray.clearComponentLifecycleOnClose()
-		if wTray.compTx != nil {
-			t.Fatalf("expected clearComponentLifecycleOnClose to reset compTx")
+		// 2. Real NewTrayPanel initialization failure cleans compTx, forEaches and staged candidates via clearComponentLifecycleOnClose.
+		var capturedRT *windowRuntime
+		platErr := &errTrayPanelPlatform{
+			onNewPanel: func(h platform.Handler) error {
+				ph, ok := h.(*platformHandler)
+				if !ok {
+					return errors.New("unexpected handler type")
+				}
+				capturedRT = ph.rt()
+				vDummy := newView(func(*Cx) Element { return Text("tp") })
+				eDummy := &viewEntry{view: vDummy, comps: map[Element]builtComponent{}}
+				slot := &forEachSlot{slotKey: forEachSlotKey{owner: eDummy, scope: "tp-fe"}, staged: true, stagedFresh: true}
+				eDummy.comps[slot] = builtComponent{}
+				capturedRT.views[vDummy] = eDummy
+				capturedRT.forEaches = map[forEachSlotKey]*forEachSlot{slot.slotKey: slot}
+				capturedRT.stagedForEaches = []*forEachSlot{slot}
+				capturedRT.compTx = &compCommitState{cleared: map[componentUse]struct{}{{}: {}}}
+				return errors.New("mock tray panel create failure")
+			},
+		}
+		aTray := newApp(platErr, nil)
+		defer aTray.leaveUIThread(aTray.enterUIThread())
+		var trayErrs []error
+		aTray.OnError(func(err error) { trayErrs = append(trayErrs, err) })
+		tr, err := aTray.NewTray(TrayOptions{
+			Icon:  trayIcon(),
+			Panel: &TrayPanelOptions{Width: 200, Height: 120, Root: emptyView()},
+		})
+		if err != nil {
+			t.Fatalf("NewTray failed: %v", err)
+		}
+		tr.OpenPanel()
+		if capturedRT == nil {
+			t.Fatal("expected NewTrayPanel mock callback to capture windowRuntime")
+		}
+		if !capturedRT.closed || capturedRT.compTx != nil || len(capturedRT.forEaches) != 0 || len(capturedRT.stagedForEaches) != 0 {
+			t.Fatalf("NewTrayPanel init failure leaked lifecycle state: closed=%v compTx=%+v fe=%d stagedFE=%d",
+				capturedRT.closed, capturedRT.compTx, len(capturedRT.forEaches), len(capturedRT.stagedForEaches))
+		}
+		if tr.PanelOpen() || len(trayErrs) != 1 {
+			t.Fatalf("expected closed panel and 1 error, open=%v errs=%v", tr.PanelOpen(), trayErrs)
 		}
 	})
 
@@ -8602,14 +8577,34 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 	t.Run("ConsecutiveStaticDynamicFailuresZeroAccumulationAndAppShutdownCleanup", func(t *testing.T) {
 		var dynMode atomic.Bool
 		var failBuild atomic.Bool
+		var roundKey Value[int]
+		roundKey.Set(0)
 		staticText := "st-1"
 		staticComp := &localCallbackComp{buildFn: func(*Cx) Element { return Text(staticText).ID("st-lbl") }}
 		dynComp := &localCallbackComp{buildFn: func(*Cx) Element { return Text("dyn").ID("dyn-lbl") }}
 		feModel := NewModel(func(s string) string { return s }, "r0")
+		var preOverwrittenSeen atomic.Bool
+		var preOverwrittenOuterNonNil atomic.Bool
+		var preOverwrittenOut atomic.Uint64
 
-		root := newView(func(*Cx) Element {
-			return WithTheme(nil, func(*Cx) Element {
-				col := Div().ID("root").Column().Child(staticComp)
+		var root View
+		root = newView(func(cx *Cx) Element {
+			return Memo(roundKey.Get(cx), func(*Cx) Element {
+				col := Div().ID("root").Column().Child(
+					staticComp,
+					Observe(func(cx *Cx) Element {
+						if failBuild.Load() && !cx.w.verifying() && !cx.w.rechecking && cx.w.compTx != nil {
+							if re := cx.w.views[root]; re != nil {
+								if ent, ok := cx.w.compTx.overwritten[componentUse{re, staticComp}]; ok {
+									preOverwrittenSeen.Store(true)
+									preOverwrittenOuterNonNil.Store(ent.outer != nil)
+									preOverwrittenOut.Store(ent.output)
+								}
+							}
+						}
+						return Text("probe").ID("probe")
+					}),
+				)
 				if dynMode.Load() {
 					col.Child(ForEach(feModel, func(*Cx, string) Element { return dynComp }).ID("fe"))
 				}
@@ -8628,15 +8623,22 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		dynMode.Store(true)
 		failBuild.Store(true)
 		for round := 1; round <= 2; round++ {
+			preOverwrittenSeen.Store(false)
+			preOverwrittenOuterNonNil.Store(false)
+			preOverwrittenOut.Store(0)
 			staticText = fmt.Sprintf("st-fail-%d", round)
 			h.do(func() {
-				h.w.dropViewBuild(h.w.views[root])
-				h.w.markDirty()
+				roundKey.Set(round)
 			})
 			h.Settle()
 			if len(h.Errors()) != round {
 				t.Fatalf("round %d expected %d errors, got %v", round, round, h.Errors())
 			}
+			if !preOverwrittenSeen.Load() || !preOverwrittenOuterNonNil.Load() || preOverwrittenOut.Load() == 0 {
+				t.Fatalf("round %d failed to observe pre-rollback overwritten staticComp with non-nil outer: seen=%v outer=%v out=%d",
+					round, preOverwrittenSeen.Load(), preOverwrittenOuterNonNil.Load(), preOverwrittenOut.Load())
+			}
+			wantOut := preOverwrittenOut.Load()
 			var chkErr string
 			h.do(func() {
 				tx := h.w.compTx
@@ -8658,6 +8660,16 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 				}
 				if tx.trackedOuter != nil {
 					chkErr = fmt.Sprintf("expected trackedOuter cleared on rollback, got %+v", tx.trackedOuter)
+					return
+				}
+				re := h.w.views[root]
+				afterEnt, afterOk := tx.overwritten[componentUse{re, staticComp}]
+				if !afterOk || afterEnt.output != wantOut || afterEnt.outer != nil {
+					chkErr = fmt.Sprintf("expected preserved overwritten entry for staticComp with cleared outer and output=%d, got ok=%v ent=%+v", wantOut, afterOk, afterEnt)
+					return
+				}
+				if sr := re.comps[staticComp]; !sr.overwritten || !sr.dirty || sr.output != wantOut {
+					chkErr = fmt.Sprintf("expected dirty overwritten staticComp with output=%d, got %+v", wantOut, sr)
 					return
 				}
 				for use, entry := range tx.pending {
@@ -8706,11 +8718,1470 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 	})
 }
 
-type itemCloseListModel struct {
-	onItem func(int) int
+type truthValueNoopComp struct{}
+
+func (truthValueNoopComp) isElement() {}
+func (truthValueNoopComp) component() {}
+func (truthValueNoopComp) Build(*Cx) Element {
+	return Text("unsafe").ID("u")
 }
 
-func (m *itemCloseListModel) Len() int             { return 1 }
-func (m *itemCloseListModel) Key(i int) string     { return fmt.Sprintf("k%d", i) }
-func (m *itemCloseListModel) Item(i int) int       { return m.onItem(i) }
-func (m *itemCloseListModel) ModelVersion() uint64 { return 0 }
+type phaseGuardListModel struct {
+	lenFn  func() int
+	itemFn func(int) int
+	count  int
+}
+
+func (m *phaseGuardListModel) Len() int {
+	if m.lenFn != nil {
+		return m.lenFn()
+	}
+	return m.count
+}
+func (m *phaseGuardListModel) Key(i int) string     { return fmt.Sprintf("pg-%d", i) }
+func (m *phaseGuardListModel) Item(i int) int       { return m.itemFn(i) }
+func (m *phaseGuardListModel) ModelVersion() uint64 { return 0 }
+
+type errTrayPanelPlatform struct {
+	fakeTrayPanelPlatform
+	onNewPanel func(platform.Handler) error
+	posts      []func()
+}
+
+func (p *errTrayPanelPlatform) Post(fn func()) { p.posts = append(p.posts, fn) }
+func (p *errTrayPanelPlatform) Quit()          {}
+func (p *errTrayPanelPlatform) NewTrayPanel(_ platform.Tray, _ platform.TrayPanelOptions, h platform.Handler) (platform.TrayPanel, error) {
+	if p.onNewPanel != nil {
+		return nil, p.onNewPanel(h)
+	}
+	return nil, errors.New("mock NewTrayPanel failure")
+}
+
+type syncCfgFailPlat struct {
+	fakeTrayPanelPlatform
+	posts     []func()
+	quitCount int
+}
+
+func (p *syncCfgFailPlat) Post(fn func()) { p.posts = append(p.posts, fn) }
+func (p *syncCfgFailPlat) Quit()          { p.quitCount++ }
+func (p *syncCfgFailPlat) drain() {
+	for len(p.posts) > 0 {
+		q := p.posts
+		p.posts = nil
+		for _, fn := range q {
+			fn()
+		}
+	}
+}
+
+type syncCfgSurface struct {
+	countingSurface
+	configErr *error
+}
+
+func (s *syncCfgSurface) Configure(int, int) error {
+	if s.configErr != nil && *s.configErr != nil {
+		return *s.configErr
+	}
+	return nil
+}
+
+type syncCfgFailGPU struct {
+	configErr  *error
+	failDevice atomic.Bool
+	renders    *int
+}
+
+func (g *syncCfgFailGPU) newSurface(platform.SurfaceTarget) (gpuSurface, error) {
+	return &syncCfgSurface{
+		configErr: g.configErr,
+	}, nil
+}
+func (g *syncCfgFailGPU) failed() bool { return g.failDevice.Load() }
+func (g *syncCfgFailGPU) reset()       {}
+
+type spyPhaseExecutor struct {
+	renderExecutor
+	revokes   atomic.Int32
+	closes    atomic.Int32
+	shutdowns atomic.Int32
+}
+
+func (s *spyPhaseExecutor) revokeWindow(w *windowRuntime) {
+	s.revokes.Add(1)
+	s.renderExecutor.revokeWindow(w)
+}
+
+func (s *spyPhaseExecutor) closeWindow(w *windowRuntime, releaseDestroy func()) {
+	s.closes.Add(1)
+	s.renderExecutor.closeWindow(w, releaseDestroy)
+}
+
+func (s *spyPhaseExecutor) shutdown(onDone func()) {
+	s.shutdowns.Add(1)
+	s.renderExecutor.shutdown(onDone)
+}
+
+func TestTryPaintFrameMergedDeferCleansStateOnClassificationPanic(t *testing.T) {
+	var armPanic atomic.Bool
+	root := newView(func(*Cx) Element {
+		return Div().ID("root").Column().Child(
+			Div().ID("pbox").Size(40).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
+				if armPanic.Swap(false) {
+					panic("classify phase boom")
+				}
+				s.Background(RGB(0x555555))
+			}),
+		)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 160, Height: 120, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	var (
+		retF       *frame
+		retAcc     bool
+		retErr     error
+		genBefore  uint64
+		genAfter   uint64
+		closed     bool
+		vfbNil     bool
+		psNil      bool
+		vfyNil     bool
+		finalPhase valueAppPhase
+	)
+	h.do(func() {
+		genBefore = h.w.gen
+		h.w.state("root/pbox").setHovered(true)
+		h.w.paintStyles = map[string]preparedPaintStyle{"pre": {}}
+		armPanic.Store(true)
+		var fb repaintFallback
+		retF, retAcc, retErr = h.w.tryPaintFrame(map[string]bool{"root/pbox": true}, &fb)
+		genAfter = h.w.gen
+		closed = h.w.closed
+		vfbNil = h.w.verifyPaintFallback == nil
+		psNil = h.w.paintStyles == nil
+		vfyNil = h.w.verify == nil
+		finalPhase = h.w.app.values.phase
+	})
+	if closed || retF != nil || !retAcc || retErr == nil || !strings.Contains(retErr.Error(), "classify phase boom") {
+		t.Fatalf("unexpected tryPaintFrame panic return: closed=%v f=%v accepted=%v err=%v", closed, retF, retAcc, retErr)
+	}
+	if !vfbNil || !psNil || !vfyNil || finalPhase != valueAppIdle || genAfter != genBefore+1 {
+		t.Fatalf("merged defer failed cleanup: vfbNil=%v paintStylesNil=%v verifyNil=%v phase=%v gen %d->%d",
+			vfbNil, psNil, vfyNil, finalPhase, genBefore, genAfter)
+	}
+}
+
+func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
+	t.Run("ActiveWindowFrameGuard", func(t *testing.T) {
+		runTrigger := func(name string, verifyInc, manualClock bool, setupFn func(
+			closeNow func(),
+			tick *Value[int],
+			sibCalls, row1Calls *atomic.Int32,
+			h *Headless,
+		) (buildRoot func() View, arm func(*Headless))) {
+			t.Run(name, func(t *testing.T) {
+				var tick Value[int]
+				var sibCalls, row1Calls atomic.Int32
+				var armed atomic.Bool
+				var h *Headless
+				closeNow := func() {
+					if armed.Load() {
+						h.Window().Close()
+					}
+				}
+				var root View
+				buildRoot, arm := setupFn(closeNow, &tick, &sibCalls, &row1Calls, nil)
+				_ = arm
+				baseView := buildRoot()
+				root = newView(func(cx *Cx) Element {
+					_ = cx.WindowActive()
+					return Div().ID("root").Column().Child(Embed(baseView))
+				})
+				h = NewHeadless(root, HeadlessOptions{
+					Width:             240,
+					Height:            160,
+					ManualClock:       manualClock,
+					verifyIncremental: verifyInc,
+				})
+				defer h.Close()
+				h.SetWindowActive(true)
+				noErrors(t, h)
+
+				var beforeFrame *frame
+				var activeVal bool
+				h.do(func() {
+					beforeFrame = h.w.presented
+					activeVal = h.w.winActive.value
+				})
+				if !activeVal {
+					t.Fatal("expected winActive == true on active window")
+				}
+
+				sibCalls.Store(0)
+				row1Calls.Store(0)
+				_, armRun := setupFn(closeNow, &tick, &sibCalls, &row1Calls, h)
+				armed.Store(true)
+				errBefore := len(h.Errors())
+				if armRun != nil {
+					armRun(h)
+				} else {
+					h.do(func() { tick.Set(tick.value + 1) })
+					h.Settle()
+				}
+				armed.Store(false)
+
+				errs := h.Errors()[errBefore:]
+				if len(errs) == 0 || !strings.Contains(errs[0].Error(), "Window.Close") || !strings.Contains(errs[0].Error(), "during build or paint") {
+					t.Fatalf("%s: expected lifecycle phase error with Window.Close & during build or paint, got %v", name, errs)
+				}
+				var chkErr string
+				h.do(func() {
+					if h.w.closed || h.w.closing || !h.w.winActive.value {
+						chkErr = fmt.Sprintf("window state damaged: closed=%v closing=%v winActive=%v", h.w.closed, h.w.closing, h.w.winActive.value)
+						return
+					}
+					if h.w.presented != beforeFrame {
+						chkErr = "failed guarded frame replaced presented frame"
+						return
+					}
+					if h.w.verify != nil || h.app.values.phase != valueAppIdle {
+						chkErr = fmt.Sprintf("uncleaned verifier or phase: verify=%p phase=%v", h.w.verify, h.app.values.phase)
+					}
+				})
+				if chkErr != "" {
+					t.Fatalf("%s: %s", name, chkErr)
+				}
+				if sibCalls.Load() != 0 || row1Calls.Load() != 0 {
+					t.Fatalf("%s: subsequent callbacks ran after guard panic: sib=%d row1=%d", name, sibCalls.Load(), row1Calls.Load())
+				}
+
+				// Disarmed normal input commits cleanly onto a new presented frame.
+				errRecBefore := len(h.Errors())
+				h.do(func() {
+					h.w.invalidate(root)
+					tick.Set(tick.value + 10)
+				})
+				h.Settle()
+				if recErrs := h.Errors()[errRecBefore:]; len(recErrs) != 0 {
+					t.Fatalf("%s: unexpected errors recovering after phase guard: %v", name, recErrs)
+				}
+				var recovered bool
+				h.do(func() { recovered = h.w.presented != beforeFrame && !h.w.closed })
+				if !recovered {
+					t.Fatalf("%s: failed to commit new frame after normal recovery", name)
+				}
+			})
+		}
+
+		runTrigger("ViewRender", false, false, func(closeNow func(), tick *Value[int], _, _ *atomic.Int32, _ *Headless) (func() View, func(*Headless)) {
+			return func() View {
+				return newView(func(cx *Cx) Element {
+					if tick.Get(cx) > 0 {
+						closeNow()
+					}
+					return Text(fmt.Sprintf("v:%d", tick.value)).ID("v")
+				})
+			}, nil
+		})
+
+		runTrigger("ComponentBuildAndZeroTrailingSibling", false, false, func(closeNow func(), tick *Value[int], sibCalls, _ *atomic.Int32, _ *Headless) (func() View, func(*Headless)) {
+			c1 := &localCallbackComp{buildFn: func(cx *Cx) Element {
+				if tick.Get(cx) > 0 {
+					closeNow()
+				}
+				return Text("c1").ID("c1")
+			}}
+			c2 := &localCallbackComp{buildFn: func(cx *Cx) Element {
+				if tick.value > 0 && !cx.w.rechecking {
+					sibCalls.Add(1)
+				}
+				return Text("c2").ID("c2")
+			}}
+			return func() View {
+				return newView(func(cx *Cx) Element {
+					_ = tick.Get(cx)
+					return Div().ID("cc").Column().Child(c1, c2)
+				})
+			}, nil
+		})
+
+		for _, mode := range []string{"Row", "Item", "Len"} {
+			mode := mode
+			runTrigger("List"+mode, false, false, func(closeNow func(), tick *Value[int], _, row1Calls *atomic.Int32, _ *Headless) (func() View, func(*Headless)) {
+				m := &phaseGuardListModel{
+					count: 2,
+					lenFn: func() int {
+						if mode == "Len" && tick.value > 0 {
+							closeNow()
+						}
+						return 2
+					},
+					itemFn: func(i int) int {
+						if mode == "Item" && tick.value > 0 && i == 0 {
+							closeNow()
+						}
+						return i
+					},
+				}
+				return func() View {
+					return newView(func(cx *Cx) Element {
+						v := tick.Get(cx)
+						return List("ls", m, func(cx *Cx, _ int, i int) Element {
+							if i == 0 && mode == "Row" && v > 0 {
+								closeNow()
+							} else if i > 0 && v > 0 {
+								row1Calls.Add(1)
+							}
+							return Text(fmt.Sprintf("lr-%d-%d", v, i)).ID(fmt.Sprintf("lr-%d", i))
+						}).RowHeight(24).Width(160).Height(80)
+					})
+				}, nil
+			})
+		}
+
+		for _, mode := range []string{"Cell", "Item"} {
+			mode := mode
+			runTrigger("GridView"+mode, false, false, func(closeNow func(), tick *Value[int], _, row1Calls *atomic.Int32, _ *Headless) (func() View, func(*Headless)) {
+				m := &phaseGuardListModel{
+					count: 2,
+					itemFn: func(i int) int {
+						if mode == "Item" && tick.value > 0 && i == 0 {
+							closeNow()
+						}
+						return i
+					},
+				}
+				return func() View {
+					return newView(func(cx *Cx) Element {
+						v := tick.Get(cx)
+						return Div().Width(160).Height(100).Child(
+							GridView("gv", m, func(cx *Cx, _ int, i int) Element {
+								if i == 0 && mode == "Cell" && v > 0 {
+									closeNow()
+								} else if i > 0 && v > 0 {
+									row1Calls.Add(1)
+								}
+								return Text(fmt.Sprintf("gc-%d-%d", v, i)).ID(fmt.Sprintf("gc-%d", i))
+							}).CellSize(60, 40),
+						)
+					})
+				}, nil
+			})
+		}
+
+		for _, mode := range []string{"Row", "Item", "Len"} {
+			mode := mode
+			runTrigger("ForEach"+mode, false, false, func(closeNow func(), tick *Value[int], _, row1Calls *atomic.Int32, _ *Headless) (func() View, func(*Headless)) {
+				m := &phaseGuardListModel{
+					count: 2,
+					lenFn: func() int {
+						if mode == "Len" && tick.value > 0 {
+							closeNow()
+						}
+						return 2
+					},
+					itemFn: func(i int) int {
+						if mode == "Item" && tick.value > 0 && i == 0 {
+							closeNow()
+						}
+						return i
+					},
+				}
+				return func() View {
+					return newView(func(cx *Cx) Element {
+						v := tick.Get(cx)
+						return Div().ID("fe-box").Column().Child(
+							ForEach[int](m, func(_ *Cx, idx int) Element {
+								if idx == 0 && mode == "Row" && v > 0 {
+									closeNow()
+								} else if idx > 0 && v > 0 {
+									row1Calls.Add(1)
+								}
+								return Text(fmt.Sprintf("fe-%d-%d", v, idx)).ID(fmt.Sprintf("fe-%d", idx))
+							}).ID("fe"),
+						)
+					})
+				}, nil
+			})
+		}
+
+		runTrigger("CanvasDraw", false, false, func(closeNow func(), tick *Value[int], sibCalls, _ *atomic.Int32, _ *Headless) (func() View, func(*Headless)) {
+			return func() View {
+				return newView(func(cx *Cx) Element {
+					v := tick.Get(cx)
+					return Div().ID("cvs").Row().Child(
+						Canvas(func(*Painter) {
+							if v > 0 {
+								closeNow()
+							}
+						}).ID("cv1").Size(24),
+						Canvas(func(*Painter) {
+							if v > 0 {
+								sibCalls.Add(1)
+							}
+						}).ID("cv2").Size(24),
+					)
+				})
+			}, nil
+		})
+
+		// ClassifyRestyle one-shot violation: must run exactly once and rethrow lifecyclePhaseError cleanly.
+		t.Run("ClassifyRestyleOneShot", func(t *testing.T) {
+			var armed atomic.Bool
+			var clsCalls atomic.Int32
+			var tick Value[int]
+			var h *Headless
+			root := newView(func(cx *Cx) Element {
+				_ = cx.WindowActive()
+				v := tick.Get(cx)
+				return Div().ID("root").Column().Child(
+					Div().ID("hcls").Width(60).Height(30).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
+						clsCalls.Add(1)
+						if armed.Swap(false) {
+							h.Window().Close()
+						}
+						s.Background(RGB(0x555555))
+					}),
+					Text(fmt.Sprintf("k:%d", v)).ID("lbl"),
+				)
+			})
+			h = NewHeadless(root, HeadlessOptions{Width: 200, Height: 120, verifyIncremental: true})
+			defer h.Close()
+			h.SetWindowActive(true)
+			noErrors(t, h)
+			var beforeFrame *frame
+			h.do(func() { beforeFrame = h.w.presented })
+
+			clsCalls.Store(0)
+			armed.Store(true)
+			h.do(func() {
+				h.w.state("root/hcls").setHovered(true)
+				h.w.markPaintState("root/hcls")
+				h.w.invalidate(root)
+			})
+			h.Settle()
+			errs := h.Errors()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "Window.Close") || !strings.Contains(errs[0].Error(), "during build or paint") {
+				t.Fatalf("expected 1 classifyRestyle phase error, got %v", errs)
+			}
+			if clsCalls.Load() != 1 {
+				t.Fatalf("classifyRestyle callback ran %d times, want 1", clsCalls.Load())
+			}
+			var chkErr string
+			h.do(func() {
+				if h.w.closed || h.w.closing || !h.w.winActive.value || h.w.presented != beforeFrame {
+					chkErr = fmt.Sprintf("window changed: closed=%v closing=%v active=%v sameFrame=%v", h.w.closed, h.w.closing, h.w.winActive.value, h.w.presented == beforeFrame)
+					return
+				}
+				if h.w.verify != nil || h.app.values.phase != valueAppIdle {
+					chkErr = fmt.Sprintf("verifier or phase leaked: verify=%p phase=%v", h.w.verify, h.app.values.phase)
+				}
+			})
+			if chkErr != "" {
+				t.Fatal(chkErr)
+			}
+		})
+
+		// tryPaintFrame HoverStyle guard.
+		t.Run("TryPaintFrameHoverStyle", func(t *testing.T) {
+			var armed atomic.Bool
+			var tick Value[int]
+			var h *Headless
+			root := newView(func(cx *Cx) Element {
+				_ = cx.WindowActive()
+				v := tick.Get(cx)
+				return Div().ID("root").Column().Child(
+					Div().ID("hpaint").Width(60).Height(30).Background(RGB(0x222222)).HoverStyle(func(s *Style) {
+						if armed.Swap(false) {
+							h.Window().Close()
+						}
+						s.Background(RGB(0x666666))
+					}),
+					Text(fmt.Sprintf("v:%d", v)).ID("lbl"),
+				)
+			})
+			h = NewHeadless(root, HeadlessOptions{Width: 200, Height: 120, verifyIncremental: true})
+			defer h.Close()
+			h.SetWindowActive(true)
+			noErrors(t, h)
+			var beforeFrame *frame
+			h.do(func() { beforeFrame = h.w.presented })
+			armed.Store(true)
+			h.do(func() {
+				h.w.state("root/hpaint").setHovered(true)
+				h.w.markPaintState("root/hpaint")
+			})
+			h.Settle()
+			errs := h.Errors()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "Window.Close") || !strings.Contains(errs[0].Error(), "during build or paint") {
+				t.Fatalf("expected 1 tryPaintFrame phase error, got %v", errs)
+			}
+			var closed bool
+			var sameFrame bool
+			h.do(func() {
+				closed = h.w.closed
+				sameFrame = h.w.presented == beforeFrame
+			})
+			if closed || !sameFrame {
+				t.Fatalf("tryPaintFrame failure mutated window/frame: closed=%v sameFrame=%v", closed, sameFrame)
+			}
+			h.do(func() { tick.Set(1) })
+			h.Settle()
+			if len(h.Errors()) != 1 {
+				t.Fatalf("expected recovery frame with 0 new errors, got %v", h.Errors())
+			}
+		})
+
+		// repaintFrame animation callback (PaintStyle) guard.
+		t.Run("RepaintFrameAnimationCallback", func(t *testing.T) {
+			var armed atomic.Bool
+			var order Value[bool]
+			var h *Headless
+			root := newView(func(cx *Cx) Element {
+				_ = cx.WindowActive()
+				mover := Div().ID("mover").Width(40).Height(24).Background(RGB(0x225588)).
+					AnimateLayout().AnimateLayoutAs("rg-card").Transition(200 * time.Millisecond)
+				painter := Div().ID("anim-box").Width(40).Height(40).
+					PaintStyle(func(_ FrameClock, s *Style) {
+						if armed.Swap(false) {
+							h.Window().Close()
+						}
+						s.Background(RGB(0x778899))
+					})
+				if order.Get(cx) {
+					return Div().ID("root").Row().Gap(8).Child(
+						painter,
+						Div().ID("wrap").Row().Child(mover),
+					)
+				}
+				return Div().ID("root").Row().Gap(8).Child(
+					Div().ID("left").Row().Child(mover),
+					painter,
+				)
+			})
+			h = NewHeadless(root, HeadlessOptions{Width: 200, Height: 120, ManualClock: true, verifyIncremental: true})
+			defer h.Close()
+			h.SetWindowActive(true)
+			noErrors(t, h)
+			h.do(func() { order.Set(true) })
+			h.Settle()
+			if !h.Animating() {
+				t.Fatal("expected active animation for repaintFrame")
+			}
+			var beforeFrame *frame
+			h.do(func() { beforeFrame = h.w.presented })
+			armed.Store(true)
+			h.Advance(16 * time.Millisecond)
+			errs := h.Errors()
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "Window.Close") || !strings.Contains(errs[0].Error(), "during build or paint") {
+				t.Fatalf("expected repaintFrame phase error, got %v", errs)
+			}
+			var sameFrame, active, closed bool
+			h.do(func() {
+				sameFrame = h.w.presented == beforeFrame
+				active = h.w.winActive.value
+				closed = h.w.closed
+			})
+			if !sameFrame || !active || closed {
+				t.Fatalf("repaintFrame guard failed: sameFrame=%v active=%v closed=%v", sameFrame, active, closed)
+			}
+		})
+
+		// Same-App cross-window Close during Render of sibling window A targeting B.
+		t.Run("SameAppCrossWindowClose", func(t *testing.T) {
+			var triggerA Value[bool]
+			var winB *Window
+			viewA := newView(func(cx *Cx) Element {
+				if triggerA.Get(cx) && winB != nil {
+					winB.Close()
+				}
+				return Text("A").ID("a")
+			})
+			h := NewHeadless(viewA, HeadlessOptions{Width: 200, Height: 120})
+			defer h.Close()
+			noErrors(t, h)
+			h.Run(func(a *App) {
+				winB = a.OpenWindow(WindowOptions{Title: "B", Width: 160, Height: 100}, emptyView())
+			})
+			h.do(func() { triggerA.Set(true) })
+			h.Settle()
+			errs := h.Errors()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "Window.Close") || !strings.Contains(errs[0].Error(), "during build or paint") {
+				t.Fatalf("expected cross-window phase guard error, got %v", errs)
+			}
+			var bClosed bool
+			h.do(func() { bClosed = winB.rt.closed })
+			if bClosed {
+				t.Fatal("cross-window Close in Render should not close winB")
+			}
+		})
+	})
+
+	t.Run("RemainingEightEntriesAndPreShortCircuitOrder", func(t *testing.T) {
+		p := &fakeTrayPanelPlatform{}
+		app := newApp(p, nil)
+		app.gpu = &fakeGPUBackend{}
+		defer app.leaveUIThread(app.enterUIThread())
+		app.SetQuitOnLastWindowClosed(false)
+		var appErrs []error
+		app.OnError(func(err error) { appErrs = append(appErrs, err) })
+		quitReqCalls := 0
+		app.OnQuitRequest(func() bool { quitReqCalls++; return false })
+
+		tr, err := app.NewTray(TrayOptions{
+			Icon:  trayIcon(),
+			Panel: &TrayPanelOptions{Width: 220, Height: 140, Root: emptyView()},
+		})
+		if err != nil {
+			t.Fatalf("NewTray failed: %v", err)
+		}
+		noPanelTray, err := app.NewTray(TrayOptions{Icon: trayIcon()})
+		if err != nil {
+			t.Fatalf("noPanelTray failed: %v", err)
+		}
+		closedTray, err := app.NewTray(TrayOptions{Icon: trayIcon()})
+		if err != nil {
+			t.Fatalf("closedTray failed: %v", err)
+		}
+		closedTray.Close()
+
+		closedWin := app.OpenWindow(WindowOptions{Title: "Closed"}, emptyView())
+		closedWin.Close()
+
+		var action func()
+		utilView := newView(func(*Cx) Element {
+			if action != nil {
+				action()
+			}
+			return Text("util").ID("u")
+		})
+		utilWin := app.OpenWindow(WindowOptions{Title: "Util", Kind: WindowKindUtility}, utilView)
+		mainView := newView(func(*Cx) Element {
+			if action != nil {
+				action()
+			}
+			return Text("main").ID("m")
+		})
+		mainWin := app.OpenWindow(WindowOptions{Title: "Main"}, mainView)
+
+		triggerRender := func(w *windowRuntime, v View, expectSub string, fn func()) {
+			t.Helper()
+			appErrs = nil
+			action = fn
+			w.invalidate(v)
+			w.produceFrame(true)
+			action = nil
+			if len(appErrs) != 1 || !strings.Contains(appErrs[0].Error(), expectSub) || !strings.Contains(appErrs[0].Error(), "during build or paint") {
+				t.Fatalf("expected phase error containing %q, got %v", expectSub, appErrs)
+			}
+		}
+
+		// Utility-only App attempting to open regular window inside Render.
+		mainWin.Close()
+		triggerRender(utilWin.rt, utilView, "App.OpenWindow", func() {
+			app.OpenWindow(WindowOptions{Title: "Regular"}, emptyView())
+		})
+		if len(app.windows) != 1 || utilWin.rt.closed {
+			t.Fatalf("utility-only OpenWindow mutated windows: len=%d utilClosed=%v", len(app.windows), utilWin.rt.closed)
+		}
+
+		// Tray panel open -> try opening application-modal window inside Render.
+		tr.OpenPanel()
+		if !tr.PanelOpen() {
+			t.Fatal("expected tray panel open")
+		}
+		triggerRender(utilWin.rt, utilView, "App.OpenWindow", func() {
+			app.OpenWindow(WindowOptions{Title: "Modal", Modal: WindowModalityApplication}, emptyView())
+		})
+		if !tr.PanelOpen() {
+			t.Fatal("failed modal OpenWindow closed open tray panel")
+		}
+
+		// App.Quit & App.RequestQuit (OnQuitRequest 0 calls).
+		triggerRender(utilWin.rt, utilView, "App.Quit", func() { app.Quit() })
+		triggerRender(utilWin.rt, utilView, "App.RequestQuit", func() { app.RequestQuit() })
+		if app.quitting || quitReqCalls != 0 {
+			t.Fatalf("Quit/RequestQuit leaked during Render: quitting=%v quitReqCalls=%d", app.quitting, quitReqCalls)
+		}
+
+		// Tray.Close, Tray.SetPanel (valid & invalid non-nil &TrayPanelOptions{} with 0 validation OnError).
+		triggerRender(utilWin.rt, utilView, "Tray.Close", func() { tr.Close() })
+		if tr.closed {
+			t.Fatal("Tray.Close during Render closed tray")
+		}
+		triggerRender(utilWin.rt, utilView, "Tray.SetPanel", func() {
+			_ = tr.SetPanel(&TrayPanelOptions{Width: 180, Height: 120, Root: emptyView()})
+		})
+		triggerRender(utilWin.rt, utilView, "Tray.SetPanel", func() {
+			_ = tr.SetPanel(&TrayPanelOptions{})
+		})
+		for _, e := range appErrs {
+			if strings.Contains(e.Error(), "panel has no Root") {
+				t.Fatalf("Tray.SetPanel validated options before lifecycle phase guard: %v", e)
+			}
+		}
+
+		// Tray.TogglePanel (open == true -> must panic and stay open; open == false -> must panic and stay closed).
+		triggerRender(utilWin.rt, utilView, "Tray.TogglePanel", func() { tr.TogglePanel() })
+		if !tr.PanelOpen() {
+			t.Fatal("TogglePanel(open=true) closed panel during Render")
+		}
+		triggerRender(utilWin.rt, utilView, "Tray.ClosePanel", func() { tr.ClosePanel() })
+		if !tr.PanelOpen() {
+			t.Fatal("ClosePanel closed panel during Render")
+		}
+		tr.ClosePanel()
+		if tr.PanelOpen() {
+			t.Fatal("idle ClosePanel failed")
+		}
+		triggerRender(utilWin.rt, utilView, "Tray.TogglePanel", func() { tr.TogglePanel() })
+		if tr.PanelOpen() {
+			t.Fatal("TogglePanel(open=false) opened panel during Render")
+		}
+
+		// Tray.OpenPanel with FitContent and with an open application-modal window.
+		_ = tr.SetPanel(&TrayPanelOptions{Width: 200, FitContent: true, Root: emptyView()})
+		triggerRender(utilWin.rt, utilView, "Tray.OpenPanel", func() { tr.OpenPanel() })
+		modalWin := app.OpenWindow(WindowOptions{Title: "AppModal", Modal: WindowModalityApplication}, emptyView())
+		triggerRender(utilWin.rt, utilView, "Tray.OpenPanel", func() { tr.OpenPanel() })
+		modalWin.Close()
+
+		// Pre-short-circuit priority negative tests during protected Render phase.
+		triggerRender(utilWin.rt, utilView, "Window.Close", func() { closedWin.Close() })
+		triggerRender(utilWin.rt, utilView, "Tray.Close", func() { closedTray.Close() })
+		triggerRender(utilWin.rt, utilView, "Tray.SetPanel", func() { _ = closedTray.SetPanel(nil) })
+		triggerRender(utilWin.rt, utilView, "Tray.OpenPanel", func() { closedTray.OpenPanel() })
+		triggerRender(utilWin.rt, utilView, "Tray.ClosePanel", func() { closedTray.ClosePanel() })
+		triggerRender(utilWin.rt, utilView, "Tray.TogglePanel", func() { closedTray.TogglePanel() })
+		triggerRender(utilWin.rt, utilView, "Tray.OpenPanel", func() { noPanelTray.OpenPanel() })
+		triggerRender(utilWin.rt, utilView, "Tray.ClosePanel", func() { noPanelTray.ClosePanel() })
+		triggerRender(utilWin.rt, utilView, "Tray.TogglePanel", func() { noPanelTray.TogglePanel() })
+
+		// App already quitting / fatalGPU still rejects phase violations before short-circuit.
+		app.quitting = true
+		triggerRender(utilWin.rt, utilView, "App.Quit", func() { app.Quit() })
+		triggerRender(utilWin.rt, utilView, "App.RequestQuit", func() { app.RequestQuit() })
+		triggerRender(utilWin.rt, utilView, "App.OpenWindow", func() { app.OpenWindow(WindowOptions{}, emptyView()) })
+		app.quitting = false
+
+		app.gpuState = gpuStateFatal
+		triggerRender(utilWin.rt, utilView, "App.Quit", func() { app.Quit() })
+		triggerRender(utilWin.rt, utilView, "App.RequestQuit", func() { app.RequestQuit() })
+		triggerRender(utilWin.rt, utilView, "App.OpenWindow", func() { app.OpenWindow(WindowOptions{}, emptyView()) })
+		app.gpuState = gpuStateReady
+	})
+
+	t.Run("SyncConfigureSurfacePostAndTeardownDecoupling", func(t *testing.T) {
+		var cfgErr error
+		var renders int
+		plat := &syncCfgFailPlat{}
+		app := newApp(plat, nil)
+		defer app.leaveUIThread(app.enterUIThread())
+		spyExec := &spyPhaseExecutor{renderExecutor: inlineRenderExecutor{}}
+		app.executor = spyExec
+		app.gpu = &syncCfgFailGPU{configErr: &cfgErr, renders: &renders}
+		app.SetGPUErrorDialog(false)
+		var appErrs []error
+		app.OnError(func(err error) { appErrs = append(appErrs, err) })
+
+		var win *Window
+		var triggerInRender atomic.Bool
+		src := new(Value[int])
+		dSync := Derive(func(at ReadContext) int {
+			v := src.Get(at)
+			if v > 0 && win != nil {
+				(*platformHandler)(win.rt).Resized(420, 260, 1)
+			}
+			return v
+		})
+		winView := newView(func(cx *Cx) Element {
+			_ = dSync.Get(cx)
+			if triggerInRender.Swap(false) && win != nil {
+				(*platformHandler)(win.rt).Resized(380, 240, 1)
+			}
+			return Text("gpu").ID("gpu")
+		})
+		win = app.OpenWindow(WindowOptions{Width: 200, Height: 140}, winView)
+		tr, err := app.NewTray(TrayOptions{
+			Icon:  trayIcon(),
+			Panel: &TrayPanelOptions{Width: 200, Height: 120, Root: emptyView()},
+		})
+		if err != nil {
+			t.Fatalf("NewTray failed: %v", err)
+		}
+		tr.OpenPanel()
+		if win.rt.surface == nil || !tr.PanelOpen() {
+			t.Fatal("expected initialized surface and open tray panel")
+		}
+		panelRT := tr.panel.rt
+
+		// Fail configureSurface synchronously inside valueAppFrame and Derived computation -> must defer via app.post.
+		cfgErr = errors.New("sync surface configure boom")
+		app.gpu.(*syncCfgFailGPU).failDevice.Store(true)
+		triggerInRender.Store(true)
+		win.rt.invalidate(winView)
+		win.rt.produceFrame(true)
+		src.Set(1)
+		win.rt.invalidate(winView)
+		win.rt.produceFrame(true)
+
+		if win.rt.closed || tr.closed || panelRT.closed || app.gpuState == gpuStateFatal || len(plat.posts) == 0 {
+			t.Fatalf("configureSurface failed synchronously instead of posting: closed=%v/%v/%v gpuState=%v posts=%d",
+				win.rt.closed, tr.closed, panelRT.closed, app.gpuState, len(plat.posts))
+		}
+
+		// Drain posted errors on UI idle thread -> fatal teardown runs cleanly once across window, panel and executor.
+		panel := tr.panel
+		plat.drain()
+		if app.gpuState != gpuStateFatal || !win.rt.closed || !panelRT.closed || plat.quitCount < 1 {
+			t.Fatalf("fatal teardown incomplete: gpuState=%v winClosed=%v panelClosed=%v quitCount=%d",
+				app.gpuState, win.rt.closed, panelRT.closed, plat.quitCount)
+		}
+		if spyExec.revokes.Load() < 1 || len(appErrs) == 0 {
+			t.Fatalf("expected executor revokes >= 1 and fatal error reported, got revokes=%d errs=%v", spyExec.revokes.Load(), appErrs)
+		}
+		app.shutdown()
+		if !tr.closed || !panel.destroyed || tr.panel != nil || spyExec.shutdowns.Load() < 1 {
+			t.Fatalf("App.shutdown after fatal GPU failed cleanup: trayClosed=%v destroyed=%v panelNil=%v shutdowns=%d",
+				tr.closed, panel.destroyed, tr.panel == nil, spyExec.shutdowns.Load())
+		}
+	})
+
+	t.Run("DerivedSevenTriggerBreakdown", func(t *testing.T) {
+		// 1. First Render d.Get() triggers Derived panic -> build fails cleanly.
+		t.Run("1_InitialRenderDerivedGet", func(t *testing.T) {
+			var src Value[int]
+			src.Set(1)
+			var useD Value[bool]
+			var h *Headless
+			d := Derive(func(at ReadContext) int {
+				v := src.Get(at)
+				h.Window().Close()
+				return v
+			})
+			root := newView(func(cx *Cx) Element {
+				if useD.Get(cx) {
+					return Text(fmt.Sprintf("d:%d", d.Get(cx))).ID("d")
+				}
+				return Text("init").ID("d")
+			})
+			h = NewHeadless(root, HeadlessOptions{Width: 160, Height: 100})
+			defer h.Close()
+			noErrors(t, h)
+			h.do(func() { useD.Set(true) })
+			h.Settle()
+			errs := h.Errors()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "Window.Close") || !strings.Contains(errs[0].Error(), "Derived") {
+				t.Fatalf("expected Derived panic on first Render Get, got %v", errs)
+			}
+			var closed bool
+			h.do(func() { closed = h.w.closed })
+			if closed {
+				t.Fatal("window must remain open on Derived panic")
+			}
+		})
+
+		// 2. verifyNotify second pure-value check inside recompute triggers Derived panic.
+		t.Run("2_VerifyNotifyRecomputeSecondCheck", func(t *testing.T) {
+			var src Value[int]
+			src.Set(1)
+			var armSecond atomic.Bool
+			var calls atomic.Int32
+			var h *Headless
+			d := Derive(func(at ReadContext) int {
+				v := src.Get(at)
+				c := calls.Add(1)
+				if armSecond.Load() && c%2 == 0 {
+					h.Window().Close()
+				}
+				return v
+			})
+			root := newView(func(cx *Cx) Element {
+				return Text(fmt.Sprintf("d:%d", d.Get(cx))).ID("d")
+			})
+			h = NewHeadless(root, HeadlessOptions{Width: 160, Height: 100, verifyNotify: true})
+			defer h.Close()
+			noErrors(t, h)
+			calls.Store(0)
+			armSecond.Store(true)
+			h.do(func() { src.Set(2) })
+			h.Settle()
+			armSecond.Store(false)
+			errs := h.Errors()
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "Window.Close") || !strings.Contains(errs[0].Error(), "Derived") {
+				t.Fatalf("expected Derived panic on verifyNotify second check, got %v", errs)
+			}
+			var closed bool
+			h.do(func() { closed = h.w.closed })
+			if closed {
+				t.Fatal("window must remain open")
+			}
+		})
+
+		// 3. Derived compute inside w.rechecking rerun caught and reported unstable without closing window.
+		t.Run("3_RecheckingDerivedComputeRerun", func(t *testing.T) {
+			var src Value[int]
+			src.Set(1)
+			var tick Value[int]
+			var armRecheck atomic.Bool
+			var h *Headless
+			d := Derive(func(at ReadContext) int {
+				v := src.Get(at)
+				if armRecheck.Load() && h != nil && h.w != nil && h.w.rechecking {
+					h.Window().Close()
+				}
+				return v
+			})
+			root := newView(func(cx *Cx) Element {
+				_ = tick.Get(cx)
+				if armRecheck.Load() && cx.w.rechecking {
+					return Text(fmt.Sprintf("re:%d", d.Get(cx))).ID("re")
+				}
+				return Text("ok").ID("ok")
+			})
+			h = NewHeadless(root, HeadlessOptions{Width: 160, Height: 100, verifyNotify: true})
+			defer h.Close()
+			noErrors(t, h)
+			armRecheck.Store(true)
+			h.do(func() { tick.Set(1) })
+			h.Settle()
+			armRecheck.Store(false)
+			errs := h.Errors()
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "AMBI_VERIFY_NOTIFY") || !strings.Contains(errs[0].Error(), "Window.Close") {
+				t.Fatalf("expected rerun to catch Derived panic inside rechecking, got %v", errs)
+			}
+			var closed bool
+			h.do(func() { closed = h.w.closed })
+			if closed {
+				t.Fatal("window must remain open on rerun Derived panic")
+			}
+		})
+
+		// 4. valueAppCheck silent ignore in ordinary Render/Build (including nil values App).
+		t.Run("4_VerifyNotifyValueAppCheckSilentIgnoreAndNilValues", func(t *testing.T) {
+			var h *Headless
+			nilValApp := &App{plat: &fakeTrayOnlyPlatform{}}
+			root := newView(func(cx *Cx) Element {
+				if cx.w.rechecking {
+					cx.Window().Close()
+					nilValApp.Quit()
+					nilValApp.RequestQuit()
+				}
+				return Text("stay-open").ID("stay")
+			})
+			h = NewHeadless(root, HeadlessOptions{Width: 160, Height: 100, verifyNotify: true})
+			defer h.Close()
+			noErrors(t, h)
+			var closed bool
+			h.do(func() { closed = h.w.closed })
+			if closed || nilValApp.quitting {
+				t.Fatalf("valueAppCheck silent ignore mutated live targets: winClosed=%v nilValQuitting=%v", closed, nilValApp.quitting)
+			}
+		})
+
+		// 5. stabilizeDerived persistent violation -> captured by stabilize, reader retry reports error, 0 side effects.
+		t.Run("5_StabilizeDerivedPersistentViolation", func(t *testing.T) {
+			var src Value[int]
+			src.Set(1)
+			var armStab atomic.Bool
+			var stabCalls atomic.Int32
+			var h *Headless
+			d := Derive(func(at ReadContext) int {
+				v := src.Get(at)
+				stabCalls.Add(1)
+				if armStab.Load() {
+					h.Window().Close()
+				}
+				return v
+			})
+			root := newView(func(cx *Cx) Element {
+				return Text(fmt.Sprintf("v:%d", d.Get(cx))).ID("lbl")
+			})
+			h = NewHeadless(root, HeadlessOptions{Width: 160, Height: 100})
+			defer h.Close()
+			noErrors(t, h)
+			stabCalls.Store(0)
+			armStab.Store(true)
+			h.do(func() { src.Set(2) })
+			h.Settle()
+			armStab.Store(false)
+			errs := h.Errors()
+			if len(errs) != 1 || !strings.Contains(errs[0].Error(), "Window.Close") || !strings.Contains(errs[0].Error(), "Derived") {
+				t.Fatalf("expected reader retry phase error after persistent stabilize violation, got %v", errs)
+			}
+			if stabCalls.Load() < 2 {
+				t.Fatalf("expected both stabilize attempt and reader retry compute, got %d calls", stabCalls.Load())
+			}
+			var closed bool
+			h.do(func() { closed = h.w.closed })
+			if closed {
+				t.Fatal("window must remain open on persistent stabilize failure")
+			}
+			if n := truthFindNode(h, "lbl"); n == nil || n.text != "v:1" {
+				t.Fatalf("expected preserved presented v:1, got %+v", n)
+			}
+		})
+
+		// 6. stabilizeDerived one-shot violation -> reader retry succeeds with 0 errors and 0 side effects.
+		t.Run("6_StabilizeDerivedOneShotViolationRecovers", func(t *testing.T) {
+			var src Value[int]
+			src.Set(1)
+			var armOnce atomic.Bool
+			var h *Headless
+			d := Derive(func(at ReadContext) int {
+				v := src.Get(at)
+				if armOnce.Swap(false) {
+					h.Window().Close()
+				}
+				return v
+			})
+			root := newView(func(cx *Cx) Element {
+				return Text(fmt.Sprintf("v:%d", d.Get(cx))).ID("lbl")
+			})
+			h = NewHeadless(root, HeadlessOptions{Width: 160, Height: 100})
+			defer h.Close()
+			noErrors(t, h)
+			armOnce.Store(true)
+			h.do(func() { src.Set(3) })
+			h.Settle()
+			noErrors(t, h)
+			var closed bool
+			h.do(func() { closed = h.w.closed })
+			if closed {
+				t.Fatal("window must remain open after one-shot stabilize violation")
+			}
+			if n := truthFindNode(h, "lbl"); n == nil || n.text != "v:3" {
+				t.Fatalf("expected recovered v:3, got %+v", n)
+			}
+		})
+
+		// 7. Unbound FilterModel/SortModel contextless read closing/quitting another App triggers stack Derived panic.
+		t.Run("7_UnboundDerivedModelContextlessStackGuard", func(t *testing.T) {
+			h := NewHeadless(emptyView(), HeadlessOptions{Width: 140, Height: 100})
+			defer h.Close()
+			noErrors(t, h)
+			src := Slice([]int{1, 2}, func(v int) string { return fmt.Sprintf("%d", v) })
+			fm := FilterModel(src, func(_ ReadContext, v int) bool {
+				h.Window().Close()
+				return v > 0
+			})
+			sm := SortModel(src, func(_ ReadContext, a, b int) int {
+				h.app.Quit()
+				return a - b
+			})
+			var recFilter, recSort any
+			h.do(func() {
+				func() {
+					defer func() { recFilter = recover() }()
+					_ = fm.Len()
+				}()
+				func() {
+					defer func() { recSort = recover() }()
+					_ = sm.Len()
+				}()
+			})
+			if recFilter == nil || !strings.Contains(fmt.Sprint(recFilter), "Window.Close") || !strings.Contains(fmt.Sprint(recFilter), "Derived") {
+				t.Fatalf("expected FilterModel contextless Close panic, got %v", recFilter)
+			}
+			if recSort == nil || !strings.Contains(fmt.Sprint(recSort), "App.Quit") || !strings.Contains(fmt.Sprint(recSort), "Derived") {
+				t.Fatalf("expected SortModel contextless Quit panic, got %v", recSort)
+			}
+			var closed, quitting bool
+			h.do(func() { closed = h.w.closed; quitting = h.app.quitting })
+			if closed || quitting {
+				t.Fatalf("unbound derived model violation mutated target app/window: closed=%v quitting=%v", closed, quitting)
+			}
+		})
+	})
+
+	t.Run("MultiHeadlessConcurrentDerivedCloseIsolationRace", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enteredOnce sync.Once
+		var triggerDerived Value[bool]
+		dA := Derive(func(at ReadContext) int {
+			if triggerDerived.Get(at) {
+				enteredOnce.Do(func() { close(entered) })
+				<-release
+				return 2
+			}
+			return 1
+		})
+		rootA := newView(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("a:%d", dA.Get(cx))).ID("a")
+		})
+		hA := NewHeadless(rootA, HeadlessOptions{Width: 160, Height: 100})
+		defer hA.Close()
+		hB := NewHeadless(emptyView(), HeadlessOptions{Width: 160, Height: 100})
+		defer hB.Close()
+		noErrors(t, hA)
+		noErrors(t, hB)
+
+		var aErrs, bErrs []error
+		var bClosed, aClosed bool
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hA.do(func() { triggerDerived.Set(true) })
+			hA.Settle()
+		}()
+		<-entered
+		hB.do(func() {
+			hB.Window().Close()
+			bClosed = hB.w.closed
+		})
+		close(release)
+		wg.Wait()
+
+		aErrs = hA.Errors()
+		bErrs = hB.Errors()
+		hA.do(func() { aClosed = hA.w.closed })
+		if !bClosed || aClosed || len(aErrs) != 0 || len(bErrs) != 0 {
+			t.Fatalf("concurrent Derived/Idle close isolation mismatch: bClosed=%v aClosed=%v aErrs=%v bErrs=%v",
+				bClosed, aClosed, aErrs, bErrs)
+		}
+	})
+
+	t.Run("ValidIdleBetweenPassAndCommitCloseZeroResidual", func(t *testing.T) {
+		assertSlotsClean := func(t *testing.T, w *windowRuntime, mustGone ...Element) {
+			t.Helper()
+			if !w.closed || w.needsFrame || w.compTx != nil {
+				t.Fatalf("invalid post-close runtime state: closed=%v needsFrame=%v compTx=%+v", w.closed, w.needsFrame, w.compTx)
+			}
+			if len(w.stagedForEaches) != 0 || len(w.stagedSkips) != 0 || len(w.forEaches) != 0 || len(w.skipSlots) != 0 {
+				t.Fatalf("unclosed slot tables: stagedFE=%d stagedSkip=%d fe=%d skip=%d",
+					len(w.stagedForEaches), len(w.stagedSkips), len(w.forEaches), len(w.skipSlots))
+			}
+			goneSet := make(map[Element]bool, len(mustGone))
+			for _, g := range mustGone {
+				if g != nil {
+					goneSet[g] = true
+				}
+			}
+			for _, ve := range w.views {
+				if ve == nil {
+					continue
+				}
+				for ck := range ve.comps {
+					if goneSet[ck] {
+						t.Fatalf("uncommitted fresh slot %T leaked in e.comps after close", ck)
+					}
+					switch s := ck.(type) {
+					case *forEachSlot:
+						if s.staged || s.stagedFresh || s.stagedRebuilt || s.stagedSpliced || s.stagedHasRange ||
+							s.stagedAdapter != nil || s.stagedNotifier != nil || s.stagedSeq != 0 || s.stagedLocalGen != 0 ||
+							s.stagedRows != nil || s.stagedByKey != nil || len(s.stagedAdded) != 0 {
+							t.Fatalf("forEachSlot retained staged candidate state after close: %+v", s)
+						}
+						for _, row := range s.committedRows {
+							if row != nil && (row.stagedValid || row.stagedPos != 0 || row.stagedVer != 0 || row.stagedNode != nil || row.stagedCache != nil) {
+								t.Fatalf("committed forEachRowEntry retained staged state after close: %+v", row)
+							}
+						}
+					case *skipSlot:
+						if s.staged || s.stagedRebuilt || s.stagedFresh || s.stagedMutableKeyed || s.stagedPathMerge ||
+							s.stagedPathMutableKeyed || s.stagedPathDeps != 0 || s.stagedInput != nil ||
+							s.stagedEl != nil || s.stagedTwin != nil {
+							t.Fatalf("skipSlot retained staged candidate state after close: %+v", s)
+						}
+					}
+				}
+			}
+		}
+
+		// 1a. OnSizeChange close with fresh uncommitted ForEach + Memo candidates & needsFrame == true before callback.
+		t.Run("OnSizeChangeFreshSlotsZeroResidual", func(t *testing.T) {
+			var boxW Value[float32]
+			boxW.Set(60)
+			var showFresh Value[bool]
+			var dummy Value[int]
+			m := Slice([]string{"a", "b"}, func(s string) string { return s })
+			var sawNeeds bool
+			var freshFE, freshSkip Element
+			root := newView(func(cx *Cx) Element {
+				_ = dummy.Get(cx)
+				col := Div().ID("root").Column().Child(
+					Div().ID("sizer").Width(boxW.Get(cx)).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+						if sz.Width >= 100 {
+							dummy.Set(dummy.value + 1)
+							sawNeeds = cx.w.needsFrame
+							cx.Window().Close()
+						}
+					}),
+				)
+				if showFresh.Get(cx) {
+					col.Child(
+						ForEach(m, func(_ *Cx, s string) Element { return Text(s).ID(s) }).ID("fresh-fe"),
+						Memo(1, func(*Cx) Element { return Text("fresh-m").ID("fm") }),
+					)
+				}
+				return col
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 140})
+			noErrors(t, h)
+			rt := h.w
+			h.do(func() {
+				boxW.Set(110)
+				showFresh.Set(true)
+			})
+			h.Settle()
+			h.Close()
+			if errs := h.Errors(); len(errs) != 0 || !sawNeeds {
+				t.Fatalf("OnSizeChange fresh close: errs=%v sawNeeds=%v", errs, sawNeeds)
+			}
+			assertSlotsClean(t, rt, freshFE, freshSkip)
+			// Verify no forEachSlot or skipSlot remains anywhere in views[root].comps.
+			for ck := range rt.views[root].comps {
+				switch ck.(type) {
+				case *forEachSlot, *skipSlot:
+					t.Fatalf("unexpected fresh slot %T remained in views[root].comps after close", ck)
+				}
+			}
+		})
+
+		// 1b. OnSizeChange close with committed ForEach row append + Memo candidate change -> clears staged*, keeps clean.
+		t.Run("OnSizeChangeCommittedSlotsClearedZeroResidual", func(t *testing.T) {
+			var boxW Value[float32]
+			boxW.Set(60)
+			var memoKey Value[int]
+			memoKey.Set(1)
+			var dummy Value[int]
+			m := NewModel(func(s string) string { return s }, "r0")
+			var freshSlot Element
+			var sawNeeds bool
+			root := newView(func(cx *Cx) Element {
+				_ = dummy.Get(cx)
+				col := Div().ID("root").Column().Child(
+					Div().ID("sizer").Width(boxW.Get(cx)).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+						if sz.Width >= 100 {
+							dummy.Set(dummy.value + 1)
+							sawNeeds = cx.w.needsFrame
+							cx.Window().Close()
+						}
+					}),
+					ForEach(m, func(_ *Cx, s string) Element { return Text(s).ID(s) }).ID("comm-fe"),
+					Memo(memoKey.Get(cx), func(*Cx) Element { return Text("memo").ID("m-lbl") }),
+				)
+				if memoKey.value > 1 {
+					col.Child(Memo("extra", func(*Cx) Element { return Text("extra").ID("ex") }))
+				}
+				return col
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 160})
+			noErrors(t, h)
+			rt := h.w
+			var committedFE *forEachSlot
+			var committedSkip *skipSlot
+			h.do(func() {
+				for ck := range rt.views[root].comps {
+					switch s := ck.(type) {
+					case *forEachSlot:
+						committedFE = s
+					case *skipSlot:
+						committedSkip = s
+					}
+				}
+			})
+			if committedFE == nil || committedSkip == nil {
+				t.Fatalf("missing initial committed slots: fe=%v skip=%v", committedFE, committedSkip)
+			}
+			h.do(func() {
+				m.Append("r1")
+				memoKey.Set(2)
+				boxW.Set(110)
+			})
+			h.Settle()
+			h.Close()
+			if errs := h.Errors(); len(errs) != 0 || !sawNeeds {
+				t.Fatalf("OnSizeChange committed close: errs=%v sawNeeds=%v", errs, sawNeeds)
+			}
+			for ck := range rt.views[root].comps {
+				switch s := ck.(type) {
+				case *forEachSlot:
+					if s != committedFE {
+						freshSlot = s
+					}
+				case *skipSlot:
+					if s != committedSkip {
+						freshSlot = s
+					}
+				}
+			}
+			assertSlotsClean(t, rt, freshSlot)
+		})
+
+		// 1c. FitContent TrayPanel handleFitResize synchronous close -> clears needsFrame & staged* candidates.
+		t.Run("FitContentHandleFitResizeZeroResidual", func(t *testing.T) {
+			plat := &syncCfgFailPlat{}
+			app := newApp(plat, nil)
+			app.gpu = &fakeGPUBackend{}
+			defer app.leaveUIThread(app.enterUIThread())
+			var appErrs []error
+			app.OnError(func(err error) { appErrs = append(appErrs, err) })
+
+			m := NewModel(func(s string) string { return s }, "r0")
+			var memoKey Value[int]
+			memoKey.Set(1)
+			var boxH Value[float32]
+			boxH.Set(60)
+			var fitDummy Value[int]
+			panelView := newView(func(cx *Cx) Element {
+				_ = fitDummy.Get(cx)
+				return Div().ID("p-root").Column().Child(
+					Div().ID("fill").Width(160).Height(boxH.Get(cx)),
+					ForEach(m, func(_ *Cx, s string) Element { return Div().ID(s).Width(80).Height(20) }).ID("pfe"),
+					Memo(memoKey.Get(cx), func(*Cx) Element { return Div().ID("pm").Width(80).Height(20) }),
+				)
+			})
+			tr, err := app.NewTray(TrayOptions{
+				Icon:  trayIcon(),
+				Panel: &TrayPanelOptions{Width: 200, FitContent: true, Root: panelView},
+			})
+			if err != nil {
+				t.Fatalf("NewTray failed: %v", err)
+			}
+			tr.OpenPanel()
+			if len(plat.panels) != 1 || !tr.PanelOpen() {
+				t.Fatal("expected tray panel open")
+			}
+			pp := plat.panels[0]
+			pRT := tr.panel.rt
+			pRT.produceFrame(true)
+			var committedFE *forEachSlot
+			var committedSkip *skipSlot
+			for ck := range pRT.views[panelView].comps {
+				switch s := ck.(type) {
+				case *forEachSlot:
+					committedFE = s
+				case *skipSlot:
+					committedSkip = s
+				}
+			}
+			if committedFE == nil || committedSkip == nil || len(appErrs) != 0 {
+				t.Fatalf("expected initial committed slots on fit panel: fe=%v skip=%v errs=%v", committedFE, committedSkip, appErrs)
+			}
+
+			var sawNeeds bool
+			pp.onResize = func(float32, float32) {
+				fitDummy.Set(fitDummy.value + 1)
+				sawNeeds = pRT.needsFrame
+				tr.Close()
+			}
+			m.Append("r1")
+			memoKey.Set(2)
+			boxH.Set(180)
+			pRT.needsFrame = true
+			pRT.produceFrame(true)
+			if len(appErrs) != 0 || !sawNeeds {
+				t.Fatalf("FitContent resize close: errs=%v sawNeeds=%v", appErrs, sawNeeds)
+			}
+			assertSlotsClean(t, pRT)
+		})
+
+		// 2. verifyNotify + reused child view + commit-phase OnScroll close -> 0 extra child calls/errors.
+		t.Run("VerifyNotifyReusedChildOnScrollCommitClose", func(t *testing.T) {
+			var closedAt atomic.Bool
+			var afterCloseCalls atomic.Int32
+			childComp := &localCallbackComp{buildFn: func(*Cx) Element {
+				if closedAt.Load() {
+					afterCloseCalls.Add(1)
+				}
+				return Text("child-c").ID("cc")
+			}}
+			reusedChild := newView(func(*Cx) Element {
+				if closedAt.Load() {
+					afterCloseCalls.Add(1)
+				}
+				return Div().ID("rc").Child(childComp)
+			})
+			var scrollBoxH Value[float32]
+			scrollBoxH.Set(200)
+			root := newView(func(cx *Cx) Element {
+				return Div().ID("root").Column().Child(
+					Embed(reusedChild),
+					Div().ID("log").Width(160).Height(80).OverflowYScroll().
+						OnScroll(func(cx *Cx, _ ScrollInfo) {
+							if cx.w.gen > 1 {
+								closedAt.Store(true)
+								cx.Window().Close()
+							}
+						}).
+						Child(Div().ID("inner").Width(120).Height(scrollBoxH.Get(cx))),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 220, Height: 160, verifyNotify: true})
+			noErrors(t, h)
+			rt := h.w
+			h.Scroll("root/log", 30)
+			if !closedAt.Load() || !rt.closed || afterCloseCalls.Load() != 0 || len(h.Errors()) != 0 {
+				t.Fatalf("OnScroll commit close leaked rerun or errors: closedAt=%v closed=%v afterCalls=%d errs=%v",
+					closedAt.Load(), rt.closed, afterCloseCalls.Load(), h.Errors())
+			}
+			h.Close()
+		})
+
+		// 3. OnGeometryChange, OnActiveChange, App.Post clean idle closes -> 0 errors, 0 leaks.
+		t.Run("OnGeometryChangeActiveChangeAndAppPostClose", func(t *testing.T) {
+			var armGeom atomic.Bool
+			var geomCalls atomic.Int32
+			hG := NewHeadless(emptyView(), HeadlessOptions{
+				Width:  200,
+				Height: 140,
+				OnGeometryChange: func(cx *Cx) {
+					if armGeom.Swap(false) {
+						geomCalls.Add(1)
+						cx.Window().Close()
+					}
+				},
+			})
+			armGeom.Store(true)
+			hG.Resize(260, 180, 1)
+			hG.Close()
+			if geomCalls.Load() != 1 || len(hG.Errors()) != 0 || !hG.w.closed || hG.w.compTx != nil {
+				t.Fatalf("OnGeometryChange close: calls=%d errs=%v closed=%v compTx=%+v",
+					geomCalls.Load(), hG.Errors(), hG.w.closed, hG.w.compTx)
+			}
+
+			var armAct atomic.Bool
+			var actCalls atomic.Int32
+			hA := NewHeadless(emptyView(), HeadlessOptions{
+				Width:  200,
+				Height: 140,
+				OnActiveChange: func(cx *Cx) {
+					if armAct.Load() {
+						actCalls.Add(1)
+						cx.Window().Close()
+					}
+				},
+			})
+			hA.SetWindowActive(true)
+			armAct.Store(true)
+			hA.SetWindowActive(false)
+			hA.Close()
+			if actCalls.Load() != 1 || len(hA.Errors()) != 0 || !hA.w.closed || hA.w.compTx != nil {
+				t.Fatalf("OnActiveChange close: calls=%d errs=%v closed=%v compTx=%+v",
+					actCalls.Load(), hA.Errors(), hA.w.closed, hA.w.compTx)
+			}
+
+			var postCalls atomic.Int32
+			hP := NewHeadless(emptyView(), HeadlessOptions{Width: 200, Height: 140})
+			hP.Run(func(a *App) {
+				win := hP.Window()
+				a.Post(func() {
+					postCalls.Add(1)
+					win.Close()
+				})
+			})
+			hP.Settle()
+			hP.Close()
+			if postCalls.Load() != 1 || len(hP.Errors()) != 0 || !hP.w.closed || hP.w.compTx != nil {
+				t.Fatalf("App.Post close: calls=%d errs=%v closed=%v compTx=%+v",
+					postCalls.Load(), hP.Errors(), hP.w.closed, hP.w.compTx)
+			}
+		})
+	})
+}

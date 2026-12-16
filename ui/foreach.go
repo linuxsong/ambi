@@ -82,11 +82,7 @@ func (a forEachTypedAdapter[T]) key(i int) string {
 }
 
 func (a forEachTypedAdapter[T]) buildRow(cx *Cx, i int) Element {
-	item := a.model.Item(i)
-	if cx != nil && cx.w != nil && cx.w.closed {
-		return nil
-	}
-	return a.row(cx, item)
+	return a.row(cx, a.model.Item(i))
 }
 
 func (a forEachTypedAdapter[T]) notifier() *ModelNotifier {
@@ -170,6 +166,14 @@ type forEachRowEntry struct {
 	stagedVer   uint64
 	stagedNode  *node
 	stagedCache *viewBuildCache
+}
+
+func (e *forEachRowEntry) clearStaged() {
+	e.stagedValid = false
+	e.stagedPos = 0
+	e.stagedVer = 0
+	e.stagedNode = nil
+	e.stagedCache = nil
 }
 
 func (e *forEachRowEntry) currentNode() *node {
@@ -598,11 +602,7 @@ func (w *windowRuntime) rollbackForEaches() {
 						w.dropComponentValues(e.view, row.comp)
 					}
 				}
-				row.stagedValid = false
-				row.stagedPos = 0
-				row.stagedVer = 0
-				row.stagedNode = nil
-				row.stagedCache = nil
+				row.clearStaged()
 			}
 		} else {
 			for _, row := range s.stagedAdded {
@@ -618,11 +618,7 @@ func (w *windowRuntime) rollbackForEaches() {
 						w.dropComponentValues(e.view, row.comp)
 					}
 				}
-				row.stagedValid = false
-				row.stagedPos = 0
-				row.stagedVer = 0
-				row.stagedNode = nil
-				row.stagedCache = nil
+				row.clearStaged()
 			}
 			if undo == nil && (len(s.committedRows) != 0 || s.hasSavedBuilt || s.committedBuilt.output != 0) {
 				undo = make(map[retiredChildGroupKey]struct{}, len(s.committedRows)+1)
@@ -636,11 +632,7 @@ func (w *windowRuntime) rollbackForEaches() {
 					e.comps[row.comp] = restored
 					w.staleView(row.committedBuilt.build)
 				}
-				row.stagedValid = false
-				row.stagedPos = 0
-				row.stagedVer = 0
-				row.stagedNode = nil
-				row.stagedCache = nil
+				row.clearStaged()
 			}
 			if e != nil && w.views[e.view] == e {
 				if s.hasSavedBuilt {
@@ -843,13 +835,7 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 	notifier := adapter.notifier()
 	if notifier != nil {
 		notifier.syncBeforeRead(feCx)
-		if w.closed {
-			return
-		}
 		notifier.trackSource(feCx, &notifier.structSrc, nil)
-	}
-	if w.closed {
-		return
 	}
 	plan := base.plan(notifier, km, n, outerChanged)
 	if w.verify != nil && !w.verify.replaying && plan.rebuildAllRows {
@@ -933,13 +919,7 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 	b.compDepth++
 
 	for i := range n {
-		if w.closed {
-			break
-		}
 		k := adapter.key(i)
-		if w.closed {
-			break
-		}
 		if !b.validateForEachKey(feScope, i, k) {
 			continue
 		}
@@ -955,9 +935,6 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 		var prevVer, curVer uint64
 		if km != nil {
 			curVer = km.rowVersionAt(i)
-			if w.closed {
-				break
-			}
 		}
 		if entry != nil {
 			prevVer = entry.activeVersion()
@@ -990,9 +967,6 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 		b.slotRowPrefix = entry.prefix
 		rn := b.buildComponentWithCache(entry.comp, prevCache, parent, owner, entry.scope, ts, disabled)
 		b.slotLogicalIndex, b.slotRowPrefix = prevLogicalIndex, prevPrefix
-		if w.closed {
-			break
-		}
 
 		entry.stagedNode = rn
 		var rowCache *viewBuildCache
@@ -1044,25 +1018,13 @@ func (b *builder) buildForEachUncached(adapter forEachModelAdapter, parent *node
 	if !w.verifying() && !w.rechecking {
 		if n := adapter.notifier(); n != nil {
 			n.syncBeforeRead(nil)
-			if w.closed {
-				return
-			}
 		}
 	}
 	if w.verify == nil {
 		n := adapter.len()
-		if w.closed {
-			return
-		}
 		seen := make(map[string]struct{}, n)
 		for i := range n {
-			if w.closed {
-				return
-			}
 			k := adapter.key(i)
-			if w.closed {
-				return
-			}
 			if !b.validateForEachKey(feScope, i, k) {
 				continue
 			}
@@ -1072,9 +1034,6 @@ func (b *builder) buildForEachUncached(adapter forEachModelAdapter, parent *node
 			}
 			seen[k] = struct{}{}
 			b.buildForEachUncachedRow(adapter, i, childIdx, k, parent, owner, joinID(feScope, k), ts, disabled)
-			if w.closed {
-				return
-			}
 		}
 		return
 	}
@@ -1083,15 +1042,12 @@ func (b *builder) buildForEachUncached(adapter forEachModelAdapter, parent *node
 	if !full {
 		n = adapter.len()
 	}
-	if w.closed {
-		return
-	}
 	keyAt := adapter.key
 	if full {
 		keyAt = func(i int) string { return keys[i] }
 	}
 	rowKeys, ok := b.validateForEachKeys(feScope, n, keyAt)
-	if !ok || w.closed {
+	if !ok {
 		return
 	}
 	tapeKey := forEachUncachedKeysVerifyKey(feScope, b.slotOf(parent).key, childIdx, b.compDepth)
@@ -1110,17 +1066,11 @@ func (b *builder) buildForEachUncached(adapter forEachModelAdapter, parent *node
 		verifyPureValue(w, tapeKey, func() []string { return rowKeys })
 	}
 	for i, k := range rowKeys {
-		if w.closed {
-			return
-		}
 		b.buildForEachUncachedRow(adapter, i, childIdx, k, parent, owner, joinID(feScope, k), ts, disabled)
 	}
 }
 
 func (b *builder) buildForEachUncachedRow(adapter forEachModelAdapter, rowIndex, childIdx int, key string, parent *node, owner View, rowScope string, ts textStyle, disabled bool) {
-	if b.w.closed {
-		return
-	}
 	prevScope := b.enterLocal(0, "fe-uncached", rowScope)
 	defer b.restoreOutputScope(prevScope)
 	el := verifyValue(b.w, "UncachedForEach:"+rowScope, func() Element {
@@ -1140,9 +1090,6 @@ func (b *builder) buildForEachUncachedRow(adapter forEachModelAdapter, rowIndex,
 		}
 		return el
 	})
-	if b.w.closed {
-		return
-	}
 	prevPrefix := b.slotRowPrefix
 	b.slotRowPrefix = forEachRowPrefix(childIdx, key)
 	rn := b.build(el, parent, owner, rowScope, ts, disabled)
@@ -1604,9 +1551,6 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 		b.collision()
 		return false
 	}
-	if w.closed {
-		return abortCollision()
-	}
 	type dirtyRowItem struct {
 		rc        *viewBuildCache
 		comp      *forEachRowComp
@@ -1690,9 +1634,6 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 	}
 	visibleDelta := 0
 	for _, it := range items {
-		if w.closed {
-			return abortCollision()
-		}
 		rc, comp, entry, rowIdx, oldNode := it.rc, it.comp, it.entry, it.rowIdx, it.oldNode
 		var childIdxInCP int
 		if !needNilSplice && oldNode != nil {
@@ -1706,9 +1647,6 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 		entry.stagedVer = prevVer
 		if km := adapter.keyedVersion(); km != nil {
 			entry.stagedVer = km.rowVersionAt(rowIdx)
-			if w.closed {
-				return abortCollision()
-			}
 		}
 
 		var newCache *viewBuildCache
@@ -1740,21 +1678,12 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 			}
 		} else {
 			newCache, newNode = b.rebuildPathComponentStep(rc, e, cp, inRow)
-			if w.closed && newCache == nil {
-				b.compDepth -= 2
-				b.slotLogicalIndex = -1
-				b.slotRowPrefix = ""
-				return abortCollision()
-			}
 			newCache.outer = d
 			d.views[rowIdx] = newCache
 		}
 		b.compDepth -= 2
 		b.slotLogicalIndex = -1
 		b.slotRowPrefix = ""
-		if w.closed {
-			return abortCollision()
-		}
 		if rebuiltSet != nil || newCache.hasFlag(viewBuildHasToolbars) {
 			if rebuiltSet == nil {
 				rebuiltSet = make(map[*viewBuildCache]bool, len(items))
@@ -1935,15 +1864,9 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 	sameNotifier := notifier == base.notifier
 	if notifier != nil {
 		notifier.syncBeforeRead(feCx)
-		if w.closed {
-			return false
-		}
 		notifier.trackSource(feCx, &notifier.structSrc, nil)
 	}
 	newLen := adapter.len()
-	if w.closed {
-		return false
-	}
 	work, removed, curSeq, usedDeltas := base.replay(notifier, newLen)
 	if usedDeltas {
 		// base.rows is shared read-only when curSeq == base.seq; clone before mutating work.
@@ -2030,15 +1953,9 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 	}
 
 	for i := range newLen {
-		if w.closed {
-			return abort()
-		}
 		entry := work[i]
 		if entry == nil {
 			k := adapter.key(i)
-			if w.closed {
-				return abort()
-			}
 			if k == "" {
 				b.errorf("ForEach key at index %d %s must not be empty", i, atScope(d.input.scope))
 				return abort()
@@ -2064,9 +1981,6 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 			entry.stagedPos = i
 			if km != nil {
 				entry.stagedVer = km.rowVersionAt(i)
-				if w.closed {
-					return abort()
-				}
 			}
 			newByKey[k] = entry
 
@@ -2076,7 +1990,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 			rn := b.buildComponent(entry.comp, cp, e.view, entry.scope, d.input.text, d.input.disabled)
 			b.slotLogicalIndex = -1
 			b.slotRowPrefix = ""
-			if w.closed || len(d.views) <= viewsBefore {
+			if len(d.views) <= viewsBefore {
 				return abort()
 			}
 			rowCache := d.views[len(d.views)-1]
@@ -2101,9 +2015,6 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 		curVer := prevVer
 		if km != nil {
 			curVer = km.rowVersionAt(i)
-			if w.closed {
-				return abort()
-			}
 		}
 		rc := entry.activeCache()
 		// Once a structural change marks d stale, addInner stops recording
@@ -2170,20 +2081,11 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 		}
 		if newCache == nil {
 			newCache, newNode = b.rebuildPathComponentStep(rc, e, cp, inRow)
-			if w.closed && newCache == nil {
-				b.compDepth--
-				b.slotLogicalIndex = -1
-				b.slotRowPrefix = ""
-				return abort()
-			}
 			newCache.outer = d
 		}
 		b.compDepth--
 		b.slotLogicalIndex = -1
 		b.slotRowPrefix = ""
-		if w.closed {
-			return abort()
-		}
 
 		if oldNode != nil && (newNode == nil || (newNode != oldNode && newNode != b.pathCopies[oldNode])) {
 			b.recordSplicedDrop(pOld, cp, oldNode)

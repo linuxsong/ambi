@@ -895,7 +895,7 @@ func (w *windowRuntime) produceFrame(submit bool) {
 	}
 	w.commit(f)
 	w.submitPresentedFrame(f, submit, first, ownFrame, signal, frameMetricsEnabled)
-	if w.twins && !f.repainted {
+	if !w.closed && w.twins && !f.repainted {
 		w.pruneTwins()
 		if w.verifyNotify {
 			w.verifyNotifyReuse(f)
@@ -981,7 +981,7 @@ func (a *App) shutdown() {
 	a.stopIcons()
 	a.stopCalendarMidnight()
 	for _, t := range slices.Clone(a.trays) {
-		t.Close()
+		t.closeInternal()
 	}
 	var closedViaPlat []*windowRuntime
 	var leftoverWindows []*windowRuntime
@@ -996,7 +996,7 @@ func (a *App) shutdown() {
 			progressed = true
 			if w.plat != nil {
 				if !w.closing && w.handle != nil {
-					w.handle.Close()
+					w.closeTree()
 				} else {
 					w.plat.Close()
 				}
@@ -2024,7 +2024,13 @@ func (w *Window) Context() context.Context {
 // Close closes the window without asking OnCloseRequest. Any descendant child
 // windows are closed first in post-order.
 func (w *Window) Close() {
-	if w == nil || w.rt == nil || w.rt.closed {
+	if w == nil || w.rt == nil {
+		return
+	}
+	if !w.rt.app.checkCanMutateLifecycle("Window.Close") {
+		return
+	}
+	if w.rt.closed {
 		return
 	}
 	w.rt.closeTree()
@@ -2109,6 +2115,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.stopSurfaceRetry()
 	w.keyed, w.keyedUses, w.retiredKeys = nil, nil, nil
 	w.layerComponents, w.newComponents, w.componentSites = nil, nil, nil
+	w.clearStagedCandidatesOnClose()
 	w.skipSlots, w.stagedSkips = nil, nil
 	w.forEaches, w.stagedForEaches = nil, nil
 	w.managedComponents, w.componentChildren, w.retiredChildren, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil
@@ -2434,7 +2441,60 @@ func (w *windowRuntime) resetCompTx() {
 	w.compTx = nil
 }
 
+func (w *windowRuntime) clearStagedCandidatesOnClose() {
+	for _, s := range w.stagedForEaches {
+		if s == nil {
+			continue
+		}
+		e := s.slotKey.owner
+		validOwner := e != nil && w.views[e.view] == e
+		for _, row := range s.stagedAdded {
+			if row == nil {
+				continue
+			}
+			if validOwner && (!s.committedValid || s.stagedFresh || s.committedByKey[row.key] != row) {
+				delete(e.comps, row.comp)
+			}
+			row.clearStaged()
+		}
+		for _, row := range s.stagedRows {
+			if row != nil {
+				row.clearStaged()
+			}
+		}
+		for _, row := range s.committedRows {
+			if row != nil {
+				row.clearStaged()
+			}
+		}
+		if !s.committedValid || s.stagedFresh {
+			delete(w.forEaches, s.slotKey)
+			if validOwner {
+				delete(e.comps, s)
+			}
+		}
+		s.clearStaged()
+	}
+	w.stagedForEaches = nil
+	for _, s := range w.stagedSkips {
+		if s == nil {
+			continue
+		}
+		if !s.committedValid || s.stagedFresh {
+			delete(w.skipSlots, s.slotKey)
+			if e := s.slotKey.owner; e != nil && w.views[e.view] == e {
+				delete(e.comps, s)
+			}
+		} else {
+			s.active = s.committedEl
+		}
+		s.clearStaged()
+	}
+	w.stagedSkips = nil
+}
+
 func (w *windowRuntime) clearComponentLifecycleOnClose() {
+	w.clearStagedCandidatesOnClose()
 	w.resetCompTx()
 	w.newComponents = nil
 	w.dynamicComponents = nil
@@ -2613,6 +2673,7 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 	w.nextGen()
 	w.resetBuildCaches()
 	if w.closed {
+		w.needsFrame = false
 		w.clearComponentLifecycleOnClose()
 		if discardErrs {
 			w.takeDeferredErrs()

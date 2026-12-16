@@ -242,11 +242,8 @@ func (b *builder) buildGridRows(n, content *node, st *elemState, owner View, ts 
 	}
 	cx := b.buildNodeContext(n)
 	add := func(row int) {
-		if b.w.closed {
-			return
-		}
 		group := b.gridRow(cx, s, row, stride, gapX)
-		if group == nil || b.w.closed {
+		if group == nil {
 			return
 		}
 		// The anonymous group uses the grid's scope: cell IDs never contain
@@ -259,12 +256,9 @@ func (b *builder) buildGridRows(n, content *node, st *elemState, owner View, ts 
 		add(pinned)
 	}
 	for row := first; row <= last; row++ {
-		if b.w.closed {
-			return
-		}
 		add(row)
 	}
-	if !b.w.closed && pinned > last && pinned < g.rowCount {
+	if pinned > last && pinned < g.rowCount {
 		add(pinned)
 	}
 }
@@ -282,11 +276,8 @@ func (b *builder) gridRow(cx *Cx, s *listSpec, row int, stride, gapX float32) *D
 	start := row * g.columns
 	end := start + min(g.columns, s.n-start)
 	for i := start; i < end; i++ {
-		if b.w.closed {
-			return nil
-		}
 		cell := b.gridCell(cx, s, i)
-		if cell == nil || b.w.closed {
+		if cell == nil {
 			return nil
 		}
 		group.Child(cell)
@@ -295,26 +286,13 @@ func (b *builder) gridRow(cx *Cx, s *listSpec, row int, stride, gapX float32) *D
 }
 
 func (b *builder) gridCell(cx *Cx, s *listSpec, i int) *DivElement {
-	if b.w.closed {
-		return nil
-	}
 	g := s.grid
 	key := s.key(i)
-	if b.w.closed {
-		return nil
-	}
 	el := verifyValue(b.w, "Grid cell:"+s.id+":"+key, func() Element { return s.row(cx, i) })
-	if b.w.closed {
-		return nil
-	}
 	cell := Div().ID(key).Role(RoleGridCell).Column().Width(g.cellWidth).Height(g.cellHeight).
 		Shrink(0).OverflowHidden().localChild(el)
 	if g.cellLabel != nil {
-		label := verifyValue(b.w, "Grid label:"+s.id+":"+key, func() string { return g.cellLabel(i) })
-		if b.w.closed {
-			return nil
-		}
-		cell.Label(label)
+		cell.Label(verifyValue(b.w, "Grid label:"+s.id+":"+key, func() string { return g.cellLabel(i) }))
 	}
 	selected := i == s.selected
 	if s.multi != nil {

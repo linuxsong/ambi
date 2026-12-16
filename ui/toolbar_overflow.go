@@ -579,7 +579,8 @@ func (b *builder) enqueueOpenToolbarOverflowLayers(start, layerStart int) {
 		b.th = prevTh
 		end := slot
 		if slot >= 0 {
-			dl.ctx, dl.theme, dl.decl = b.layers[slot].ctx, b.layers[slot].theme, b.layers[slot].decl
+			dl.ctx, dl.theme = b.layers[slot].ctx, b.layers[slot].theme
+			dl.setDeclScope(b.layers[slot].declScope())
 		} else {
 			dl.ctx, dl.theme = b.withTheme(layerTh), layerTh
 			end = len(b.layers)

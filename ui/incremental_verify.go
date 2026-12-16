@@ -609,7 +609,7 @@ func snapshotVerifyViews(src map[View]*viewEntry) map[View]*viewEntry {
 		}
 		x := *v
 		x.build = nil
-		if len(v.comps) != 0 {
+		if v.comps != nil {
 			x.comps = maps.Clone(v.comps)
 			for ck, r := range x.comps {
 				if r.build != nil {

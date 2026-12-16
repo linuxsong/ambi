@@ -192,9 +192,6 @@ func (b *builder) buildComponentWithCache(c componentElement, prevRowCache *view
 	}
 	parentOutput := b.parentOutput(owner, e)
 	el, output, boundary := b.componentOutput(c, bc, e, scope, ts.layoutDirection, cache, parentOutput, false)
-	if w.closed {
-		return nil
-	}
 	if cache {
 		b.pushBoundary(owner, c)
 		defer b.popBoundary()
@@ -249,9 +246,6 @@ func (b *builder) buildComponentWithCache(c componentElement, prevRowCache *view
 // output; Value writes and new properties must call Build again.
 func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *viewEntry, scope string, direction LayoutDirection, cache bool, parentOutput uint64, path bool) (Element, uint64, *viewBuildCache) {
 	w := b.w
-	if w.closed {
-		return nil, 0, nil
-	}
 	if w.verifyValueReaders != nil && cache {
 		w.checkValueVersions(valueReaderKey{e.view, c, valueBuild})
 	}
@@ -329,7 +323,7 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 			w.forgetKeyedUses(e.view, c)
 			done = false
 			defer func() {
-				if done || w.closed {
+				if done {
 					return
 				}
 				w.forgetKeyedUses(e.view, c)
@@ -363,9 +357,6 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 	})
 	if frameMetricsEnabled {
 		run = run.stop()
-	}
-	if w.closed {
-		return nil, 0, nil
 	}
 	if el != nil && isNilElement(el) {
 		el = nil
@@ -581,7 +572,7 @@ type componentUse struct {
 // Keep the sparse entries with subscriptions, keyed state or another scope
 // until commit can decide whether their previous uses have left the window.
 func (w *windowRuntime) resetComponentOutput(e *viewEntry) {
-	if w.verifying() || w.closed {
+	if w.verifying() {
 		return
 	}
 	old := e.comps

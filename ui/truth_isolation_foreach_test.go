@@ -5532,12 +5532,13 @@ func TestForEachTransactionAndSiblingRootMatrix(t *testing.T) {
 	t.Run("BatchReverseMixedNilTogglesAndHeadInsertIndexCalibration", func(t *testing.T) {
 		for _, k := range []int{1, 2, 4, 5, 16} {
 			t.Run(fmt.Sprintf("k=%d", k), func(t *testing.T) {
-				total := 24
-				vals := make([]Value[int], total)
+				const total = 24
+				// Pre-allocate total+1 slots up front so Value backing addresses remain stable across Insert(0, ...).
+				vals := make([]Value[int], total+1)
 				items := make([]string, total)
 				for i := range total {
 					items[i] = fmt.Sprintf("r%02d", i)
-					if i%2 == 0 {
+					if i%3 == 0 {
 						vals[i].Set(1)
 					} else {
 						vals[i].Set(0)
@@ -5561,34 +5562,36 @@ func TestForEachTransactionAndSiblingRootMatrix(t *testing.T) {
 				defer h.Close()
 				noErrors(t, h)
 
-				// Dirty indices in descending order, toggling nil<->non-nil with zero net delta when k is even.
+				var visBefore int
+				h.do(func() { visBefore = len(h.w.presented.byID.get("root").children) })
+
+				// Dirty indices in descending order with mixed nil<->non-nil toggles and strictly non-zero net displacement.
 				h.do(func() {
-					for step := range k {
-						idx := total - 1 - step
-						if vals[idx].value == 0 {
-							vals[idx].Set(10 + idx)
-						} else {
+					for step := k - 1; step >= 0; step-- {
+						idx := 1 + step
+						if idx%3 == 0 {
 							vals[idx].Set(0)
+						} else {
+							vals[idx].Set(10 + idx)
 						}
 					}
 				})
 				h.Settle()
 				noErrors(t, h)
 
-				// Head-insert while keeping all existing rows and calibrating indices cleanly.
-				h.do(func() {
-					vals = append(vals, Value[int]{})
-					vals[len(vals)-1].Set(99)
-					m.Insert(0, fmt.Sprintf("r%02d", total))
-				})
-				h.Settle()
-				noErrors(t, h)
-
-				// Confirm DOM physical child count & active rc.input.index match 1:1.
+				// Pre-insert check: verify non-zero visible delta, record exact cache pointers & pre-insert indices.
+				preCaches := make(map[string]*viewBuildCache, total)
+				preIndices := make(map[string]int, total)
+				var preErr string
 				h.do(func() {
 					div := h.w.presented.byID.get("root")
 					if div == nil {
-						t.Fatal("missing root Div")
+						preErr = "missing root Div"
+						return
+					}
+					if len(div.children) == visBefore {
+						preErr = fmt.Sprintf("k=%d expected non-zero visible displacement, stayed at %d", k, visBefore)
+						return
 					}
 					var slot *forEachSlot
 					for _, s := range h.w.forEaches {
@@ -5596,20 +5599,79 @@ func TestForEachTransactionAndSiblingRootMatrix(t *testing.T) {
 					}
 					vis := 0
 					for _, row := range slot.committedRows {
-						if row.committedNode != nil {
+						if curNode := row.currentNode(); curNode != nil {
 							if row.committedCache == nil || row.committedCache.input.index != vis {
-								t.Fatalf("k=%d row %q cache index = %d, want %d", k, row.key, row.committedCache.input.index, vis)
+								preErr = fmt.Sprintf("k=%d pre-insert row %q cache index = %v, want %d", k, row.key, row.committedCache, vis)
+								return
 							}
-							if div.children[vis] != row.committedNode {
-								t.Fatalf("k=%d physical child[%d] mismatch for %q", k, vis, row.key)
+							if div.children[vis] != curNode {
+								preErr = fmt.Sprintf("k=%d pre-insert physical child[%d] mismatch for %q", k, vis, row.key)
+								return
+							}
+							preCaches[row.key] = row.committedCache
+							preIndices[row.key] = vis
+							vis++
+						}
+					}
+					if vis != len(div.children) {
+						preErr = fmt.Sprintf("k=%d pre-insert visible rows=%d != children=%d", k, vis, len(div.children))
+					}
+				})
+				if preErr != "" {
+					t.Fatal(preErr)
+				}
+
+				// Head-insert while keeping all existing rows and calibrating indices cleanly without moving Value storage.
+				h.do(func() {
+					vals[total].Set(99)
+					m.Insert(0, fmt.Sprintf("r%02d", total))
+				})
+				h.Settle()
+				noErrors(t, h)
+
+				// Post-insert check: confirm same *viewBuildCache pointers shifted index by +1 and match physical DOM 1:1.
+				var postErr string
+				h.do(func() {
+					div := h.w.presented.byID.get("root")
+					if div == nil {
+						postErr = "missing root Div"
+						return
+					}
+					var slot *forEachSlot
+					for _, s := range h.w.forEaches {
+						slot = s
+					}
+					vis := 0
+					for _, row := range slot.committedRows {
+						if curNode := row.currentNode(); curNode != nil {
+							if row.committedCache == nil || row.committedCache.input.index != vis {
+								postErr = fmt.Sprintf("k=%d post-insert row %q cache index = %d, want %d", k, row.key, row.committedCache.input.index, vis)
+								return
+							}
+							if prevCache, ok := preCaches[row.key]; ok {
+								if row.committedCache != prevCache {
+									postErr = fmt.Sprintf("k=%d row %q replaced cache %p -> %p instead of reusing", k, row.key, prevCache, row.committedCache)
+									return
+								}
+								if want := preIndices[row.key] + 1; row.committedCache.input.index != want {
+									postErr = fmt.Sprintf("k=%d row %q shifted index = %d, want %d", k, row.key, row.committedCache.input.index, want)
+									return
+								}
+							}
+							if div.children[vis] != curNode {
+								postErr = fmt.Sprintf("k=%d post-insert physical child[%d] mismatch for %q", k, vis, row.key)
+								return
 							}
 							vis++
 						}
 					}
 					if vis != len(div.children) {
-						t.Fatalf("k=%d visible rows=%d != children=%d", k, vis, len(div.children))
+						postErr = fmt.Sprintf("k=%d post-insert visible rows=%d != children=%d", k, vis, len(div.children))
 					}
 				})
+				if postErr != "" {
+					t.Fatal(postErr)
+				}
 			})
 		}
 	})
@@ -5676,33 +5738,108 @@ func TestForEachTransactionAndSiblingRootMatrix(t *testing.T) {
 	})
 
 	t.Run("SiblingForEachShiftSameRootEmbedAndSharedAnonRowRootThemeSplit", func(t *testing.T) {
-		// 1. Sibling ForEach A growth shifts sibling ForEach B with same-root Embed(V) preserving reuse/path builds.
+		// 1. Sibling ForEach A growth shifts sibling ForEach B with same-root Embed(cleanWrapper -> deepView)
+		// while deepView updates cleanly via path reuse and calibrates rc.input.index.
 		feA := NewModel(func(s string) string { return s }, "a0")
 		feB := NewModel(func(s string) string { return s }, "b0")
-		var vB Value[int]
-		vB.Set(1)
-		bRenders := 0
-		rowView := newView(func(cx *Cx) Element {
+		var deepVal Value[int]
+		deepVal.Set(1)
+		outerRenders := 0
+		deepView := newView(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("deep:%d", deepVal.Get(cx))).ID("deep-lbl")
+		})
+		outerRowView := newView(func(cx *Cx) Element {
 			if !cx.w.verifying() && !cx.w.rechecking {
-				bRenders++
+				outerRenders++
 			}
-			return Text(fmt.Sprintf("bv:%d", vB.Get(cx))).ID("bv")
+			return Div().ID("wrap").Column().Child(
+				Text("clean").ID("clean"),
+				Embed(deepView),
+			)
 		})
 		rootEmbed := newView(func(*Cx) Element {
 			return Div().ID("root").Column().Child(
 				ForEach(feA, func(_ *Cx, k string) Element { return Text(k).ID("a") }).ID("fa"),
-				ForEach(feB, func(_ *Cx, _ string) Element { return Embed(rowView) }).ID("fb"),
+				ForEach(feB, func(_ *Cx, _ string) Element { return Embed(outerRowView) }).ID("fb"),
 			)
 		})
 		hEmbed := NewHeadless(rootEmbed, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: true})
 		defer hEmbed.Close()
 		noErrors(t, hEmbed)
-		rBeforeShift := bRenders
-		hEmbed.do(func() { feA.Append("a1") })
+		var rc0 *viewBuildCache
+		var pathBefore int
+		var initErr string
+		hEmbed.do(func() {
+			for k, s := range hEmbed.w.forEaches {
+				if strings.HasSuffix(k.scope, "/fb") && len(s.committedRows) == 1 {
+					rc0 = s.committedRows[0].committedCache
+				}
+			}
+			if rc0 == nil || rc0.input.index != 1 {
+				initErr = fmt.Sprintf("expected feB row cache at index 1, got %+v", rc0)
+			}
+			pathBefore = hEmbed.w.pathViews
+		})
+		if initErr != "" {
+			t.Fatal(initErr)
+		}
+		if outerRenders != 1 {
+			t.Fatalf("expected 1 initial outerRowView render, got %d", outerRenders)
+		}
+
+		// Simultaneously append to feA (shifting feB index 1->2) and dirty deepVal inside clean outerRowView.
+		hEmbed.do(func() {
+			feA.Append("a1")
+			deepVal.Set(2)
+		})
 		hEmbed.Settle()
 		noErrors(t, hEmbed)
-		if bRenders != rBeforeShift {
-			t.Fatalf("shifted sibling Embed rowView unnecessarily re-rendered: %d -> %d", rBeforeShift, bRenders)
+		if outerRenders != 1 {
+			t.Fatalf("shifted clean wrapper outerRowView re-rendered: %d != 1", outerRenders)
+		}
+		var shiftErr string
+		hEmbed.do(func() {
+			var cur *viewBuildCache
+			for k, s := range hEmbed.w.forEaches {
+				if strings.HasSuffix(k.scope, "/fb") && len(s.committedRows) == 1 {
+					cur = s.committedRows[0].committedCache
+				}
+			}
+			if cur != rc0 || cur.input.index != 2 {
+				shiftErr = fmt.Sprintf("expected same row cache %p calibrated to index 2, got %p index=%v", rc0, cur, cur)
+				return
+			}
+			if hEmbed.w.pathViews <= pathBefore {
+				shiftErr = fmt.Sprintf("expected path reuse increment on clean wrapper + deep dirty: %d -> %d", pathBefore, hEmbed.w.pathViews)
+				return
+			}
+			pathBefore = hEmbed.w.pathViews
+		})
+		if shiftErr != "" {
+			t.Fatal(shiftErr)
+		}
+		if lbl := truthFindNode(hEmbed, "root/fb/b0/wrap/deep-lbl"); lbl == nil || lbl.text != "deep:2" {
+			t.Fatalf("shifted deep-lbl = %+v, want deep:2", lbl)
+		}
+
+		// Follow-up deep dirty update without sibling splice reuses the calibrated index=2 path cleanly.
+		hEmbed.do(func() { deepVal.Set(3) })
+		hEmbed.Settle()
+		noErrors(t, hEmbed)
+		if outerRenders != 1 {
+			t.Fatalf("post-shift deep update re-rendered clean outerRowView: %d != 1", outerRenders)
+		}
+		var followErr string
+		hEmbed.do(func() {
+			if rc0.input.index != 2 || hEmbed.w.pathViews <= pathBefore {
+				followErr = fmt.Sprintf("post-shift path reuse mismatch: index=%d pathViews=%d->%d", rc0.input.index, pathBefore, hEmbed.w.pathViews)
+			}
+		})
+		if followErr != "" {
+			t.Fatal(followErr)
+		}
+		if lbl := truthFindNode(hEmbed, "root/fb/b0/wrap/deep-lbl"); lbl == nil || lbl.text != "deep:3" {
+			t.Fatalf("follow-up deep-lbl = %+v, want deep:3", lbl)
 		}
 
 		// 2. Two anonymous sibling ForEach A & B in same Div with identical key "k0":

@@ -979,7 +979,7 @@ func (a *App) triggerFatalGPU(err *GPUError, alreadyReported bool) {
 	for _, w := range a.postOrderWindows(a.windows) {
 		if w != nil && !w.closed {
 			if w.handle != nil {
-				w.handle.Close()
+				w.closeTree()
 			} else {
 				w.closeRuntime()
 			}

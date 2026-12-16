@@ -658,6 +658,11 @@ func (w *windowRuntime) updateHoverHit(f *frame, hit *node) {
 		w.leaveHostHover(platform.Modifiers(w.interact.pointerMods))
 	}
 	var chain []string
+	if !w.interact.hover.scratchOwned {
+		w.interact.hover.scratchOwned = true
+		chain = w.interact.hover.scratch[:0]
+		w.interact.hover.scratch = nil
+	}
 	for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
 		if n.id != "" {
 			chain = append(chain, n.id)
@@ -744,11 +749,28 @@ func (w *windowRuntime) hideTooltip() {
 }
 
 func (w *windowRuntime) setHoverChain(chain []string) {
+	owned := w.interact.hover.scratchOwned
 	if slices.Equal(chain, w.interact.hover.chain) {
+		if owned {
+			clear(chain)
+			w.interact.hover.scratch = chain[:0]
+			w.interact.hover.scratchOwned = false
+		}
 		return
 	}
+	next := chain
+	if owned {
+		if len(chain) > 0 {
+			next = slices.Clone(chain)
+		} else {
+			next = nil
+		}
+		clear(chain)
+		w.interact.hover.scratch = chain[:0]
+		w.interact.hover.scratchOwned = false
+	}
 	old := w.interact.hover.chain
-	left, entered := hoverChanges(old, chain)
+	left, entered := hoverChanges(old, next)
 	for _, id := range left {
 		if st := w.states[id]; st != nil {
 			st.setHovered(false)
@@ -766,9 +788,9 @@ func (w *windowRuntime) setHoverChain(chain []string) {
 		}
 		w.scheduleHoverInvalidation(id)
 	}
-	w.interact.hover.chain = chain
+	w.interact.hover.chain = next
 	if len(left) != 0 {
-		w.pointerLeft(old, chain)
+		w.pointerLeft(old, next)
 	}
 }
 

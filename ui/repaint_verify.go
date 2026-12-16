@@ -77,12 +77,44 @@ func (w *windowRuntime) beginVerifyRepaint() *repaintVerification {
 		return nil
 	}
 	shadow := w.verificationClone()
+	w.restoreVerifyShadowViews(shadow)
 	s := &repaintVerification{
 		w: w, shadow: shadow, previous: w.verify,
 		current: newVerifyPass(), changed: make(map[string]bool),
 	}
 	w.verify = s.current
 	return s
+}
+
+func (w *windowRuntime) restoreVerifyShadowViews(shadow *windowRuntime) {
+	h := w.failedComps
+	if shadow == nil || h == nil || len(h.verifyViews) == 0 {
+		return
+	}
+	for e, snap := range h.verifyViews {
+		if e == nil || !e.committed || w.views[e.view] != e {
+			continue
+		}
+		se := shadow.views[e.view]
+		if se == nil {
+			continue
+		}
+		se.el = snap.el
+		se.output = snap.output
+		if len(snap.comps) > 0 {
+			if se.comps == nil {
+				se.comps = make(map[Element]builtComponent, len(snap.comps))
+			}
+			for c, prevR := range snap.comps {
+				if isSpecialCompSlot(c) {
+					continue
+				}
+				if _, exists := se.comps[c]; !exists {
+					se.comps[c] = prevR
+				}
+			}
+		}
+	}
 }
 
 func (s *repaintVerification) style(id string) {

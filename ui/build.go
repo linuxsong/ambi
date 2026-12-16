@@ -19,10 +19,11 @@ import (
 // frame is one immutable, fully built UI state of a window.
 type frame struct {
 	metricsOwner
-	gen     uint64
-	pass    uint64 // the build pass that produced the frame
-	fontGen uint64 // FontSystem generation active when building the frame
-	work    bool   // built and not yet committed (see frame.parent)
+	gen             uint64
+	pass            uint64 // the build pass that produced the frame
+	committedOutput uint64 // w.outputs watermark at the latest full build commit
+	fontGen         uint64 // FontSystem generation active when building the frame
+	work            bool   // built and not yet committed (see frame.parent)
 	// layoutGen is the main layout tree's generation after the frame's
 	// Compute: its nodes' geometry derives from the layouts then (see
 	// keepsPlacement).
@@ -886,7 +887,7 @@ func (b *builder) elementOutput() uint64 {
 	if b.localCallbackGen != 0 {
 		return b.localCallbackGen
 	}
-	return b.output()
+	return b.outputPeak(nil)
 }
 
 func (b *builder) snapshotOutput() outputScope {
@@ -1557,6 +1558,9 @@ func (w *windowRuntime) renderView(v View, scope string, direction LayoutDirecti
 	if e.dirty || e.el == nil {
 		if w.verifying() && w.verify.repaint && e.dirty {
 			panic(fmt.Sprintf("incremental verification: repaint skipped invalidated view %q", scope))
+		}
+		if w.verifyIncremental && e.committed && !w.verifying() {
+			w.saveVerifyViewSnapshot(e)
 		}
 		var run metricsRun
 		if frameMetricsEnabled {
@@ -2302,6 +2306,9 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 				}
 			}
 		} else {
+			if n.id == "" && n.slot == nil {
+				b.bindNew(n)
+			}
 			prevLogicalParent, prevLogicalIndex, prevRowPrefix := b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix
 			b.slotLogicalParent = n
 			for i, c := range d.children {

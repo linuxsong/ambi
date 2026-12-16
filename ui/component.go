@@ -131,6 +131,7 @@ type builtComponent struct {
 	output        uint64 // identifies its own Build output to nested components
 	dirty         bool   // a Value read by Build has changed
 	readTheme     bool   // true when Build read Cx.Theme
+	overwritten   bool   // overwrote or replaced a previously committed output
 	el            Element
 	scope         string
 	readDirection LayoutDirection
@@ -267,13 +268,37 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 	}
 	var readDirection LayoutDirection
 	var readTheme bool
-	el := verifyValue(w, "Component:"+scope, func() Element {
+	eventKey := "UncachedComponent:" + scope
+	if cache {
+		eventKey = "Component:" + scope
+	}
+	el := verifyValue(w, eventKey, func() Element {
 		cx := &Cx{w: w, view: e.view, scope: scope, scoped: true, trackDeps: true, direction: direction, th: b.th}
 		b.beginComponentValues(cx, c, cache)
-		if cache {
+		done := true
+		if cache && !w.verifying() {
+			ownerKey := keyedOwner{e.view, c}
+			prevKeys := w.keyedUses[ownerKey]
 			w.forgetKeyedUses(e.view, c)
+			done = false
+			defer func() {
+				if done {
+					return
+				}
+				w.forgetKeyedUses(e.view, c)
+				if prevKeys != nil {
+					if w.keyedUses == nil {
+						w.keyedUses = make(map[keyedOwner]map[keyedKey]struct{})
+					}
+					w.keyedUses[ownerKey] = prevKeys
+					for k := range prevKeys {
+						w.keyed[k].uses++
+					}
+				}
+			}()
 		}
 		el := bc.Build(cx)
+		done = true
 		if cx.readDirection {
 			readDirection = direction
 		}
@@ -310,10 +335,12 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 			}
 			w.layerComponents[componentUse{e, c}] = struct{}{}
 		}
+		wasHistorical := !w.verifying() && !isSpecialCompSlot(c) &&
+			((found && w.isHistoricalComp(e, c, r)) || w.isClearedComp(e, c))
 		w.staleView(r.build)
 		w.outputs++
 		r = builtComponent{el: el, scope: scope, readDirection: readDirection, direction: direction,
-			readTheme: readTheme, theme: b.th,
+			readTheme: readTheme, theme: b.th, overwritten: wasHistorical,
 			build: r.build, parentOutput: parentOutput, output: w.outputs, seen: w.gen, seenPass: w.passSeq}
 		e.comps[c] = r
 		if slot, isSkip := c.(*skipSlot); isSkip && (w.twins || w.verifyIncremental) {
@@ -487,12 +514,24 @@ func (w *windowRuntime) resetComponentOutput(e *viewEntry) {
 	old := e.comps
 	e.comps = nil
 	delete(w.componentChildren, e)
-	for c := range w.managedComponents[e] {
+	managed := w.managedComponents[e]
+	for c := range managed {
 		if e.comps == nil {
 			e.comps = make(map[Element]builtComponent)
 		}
 		e.comps[c] = old[c]
 		w.newComponents = append(w.newComponents, componentUse{e, c})
+	}
+	if e.committed && len(old) != 0 {
+		committedOut := w.committedOutputLimit()
+		for c, or := range old {
+			if managed[c] || isSpecialCompSlot(c) || or.output == 0 {
+				continue
+			}
+			if or.overwritten || (or.output <= committedOut && !w.isUncommittedComp(e, c, or.output)) {
+				w.recordClearedComp(e, c)
+			}
+		}
 	}
 }
 

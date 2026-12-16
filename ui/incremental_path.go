@@ -341,6 +341,13 @@ func (b *builder) pathStep(c *viewBuildCache, j int, parent, top *node) (*node, 
 	prevCtx, prevTh := b.ctx, b.th
 	prevSkipTheme := b.skipThemeDeps
 	prevNoShrink := b.toolbarNoShrink
+	prevLogicalParent, prevLogicalIndex, prevRowPrefix := b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix
+	switch {
+	case d.input.logicalChild() && p != nil:
+		b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix = p, d.input.childIndex, ""
+	case old != top && !d.input.logicalChild() && b.slotLogicalParent == p:
+		b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix = nil, -1, ""
+	}
 	b.ctx = d.input.ctx
 	b.th = b.effectiveContextTheme(d.input.ctx)
 	if !themesEqual(d.input.ctx.themeContext(), c.input.ctx.themeContext()) {
@@ -350,6 +357,7 @@ func (b *builder) pathStep(c *viewBuildCache, j int, parent, top *node) (*node, 
 	defer func() {
 		b.compDepth = depth
 		b.childIndex = prevChildIndex
+		b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix = prevLogicalParent, prevLogicalIndex, prevRowPrefix
 		b.ctx, b.th = prevCtx, prevTh
 		b.skipThemeDeps = prevSkipTheme
 		b.toolbarNoShrink = prevNoShrink

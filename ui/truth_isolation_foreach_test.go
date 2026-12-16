@@ -5044,3 +5044,409 @@ func TestForEachLocalOutputAndOrderedKeysMatrix(t *testing.T) {
 		}
 	})
 }
+
+func TestForEachLogicalSlotAndInheritanceMatrix(t *testing.T) {
+	t.Run("F2a_DivWithForEachSiblingEmbedAnonRootMemoAndForEach", func(t *testing.T) {
+		sibModel := NewModel(func(s string) string { return s }, "s0")
+		innerModel := NewModel(func(s string) string { return s }, "i0", "i1")
+		var memoVal Value[int]
+		memoVal.Set(1)
+		var viewTick Value[int]
+		outerAnonRenders := 0
+
+		anonRootView := newView(func(cx *Cx) Element {
+			vt := viewTick.Get(cx)
+			if !cx.w.verifying() && !cx.w.rechecking {
+				outerAnonRenders++
+			}
+			mv := memoVal.Get(cx)
+			key := struct{ vt, mv int }{vt, mv}
+			return Div().Column().Child(
+				Memo(key, func(*Cx) Element {
+					return Text(fmt.Sprintf("v%d:m%d", vt, mv)).ID("am-lbl")
+				}),
+				ForEach(innerModel, func(_ *Cx, k string) Element {
+					return Text(fmt.Sprintf("%d:%s", vt, k)).ID("ife-lbl")
+				}).ID("ife"),
+			)
+		})
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				ForEach(sibModel, func(_ *Cx, k string) Element {
+					return Text(k).ID("s-lbl")
+				}).ID("fe"),
+				Embed(anonRootView),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		var wantKey layoutKey
+		var anonDivBefore *node
+		h.do(func() {
+			rootNode := h.w.presented.byID.get("root")
+			if rootNode != nil && len(rootNode.children) >= 2 {
+				anonDivBefore = rootNode.children[1]
+				if anonDivBefore.slot != nil {
+					wantKey = anonDivBefore.slot.key
+				}
+			}
+		})
+		if !strings.Contains(wantKey.path, "#c1:") {
+			t.Fatalf("expected anonymous Embed root key with #c1:, got %+v", wantKey)
+		}
+
+		// 1. Update inner Memo / ForEach via path rebuild (outer anonRootView stays un-rendered).
+		r0 := outerAnonRenders
+		h.do(func() { innerModel.Insert(1, "imid") })
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && outerAnonRenders != r0 {
+			t.Fatalf("path rebuild unexpectedly re-rendered anonRootView: %d -> %d", r0, outerAnonRenders)
+		}
+
+		var gotKeyAfterPath layoutKey
+		h.do(func() {
+			rootNode := h.w.presented.byID.get("root")
+			if rootNode != nil && len(rootNode.children) >= 2 && rootNode.children[1].slot != nil {
+				gotKeyAfterPath = rootNode.children[1].slot.key
+			}
+		})
+		if gotKeyAfterPath != wantKey {
+			t.Fatalf("anon Embed key drifted during path rebuild: %+v -> %+v", wantKey, gotKeyAfterPath)
+		}
+
+		// 2. Full rebuild of anonRootView via rebuildPathComponentStep/Render also preserves #c1:.
+		h.do(func() { viewTick.Set(2) })
+		h.Settle()
+		noErrors(t, h)
+		var gotKeyAfterRender layoutKey
+		h.do(func() {
+			rootNode := h.w.presented.byID.get("root")
+			if rootNode != nil && len(rootNode.children) >= 2 && rootNode.children[1].slot != nil {
+				gotKeyAfterRender = rootNode.children[1].slot.key
+			}
+		})
+		if gotKeyAfterRender != wantKey {
+			t.Fatalf("anon Embed key drifted during Render rebuild: %+v -> %+v", wantKey, gotKeyAfterRender)
+		}
+		if n := truthFindNode(h, "root/am-lbl"); n == nil || n.text != "v2:m1" {
+			t.Fatalf("am-lbl = %+v, want v2:m1", n)
+		}
+	})
+
+	t.Run("F2b_ForEachDirectEmbedNestedEmbedAndDivEmbedHitRowReusePath", func(t *testing.T) {
+		mDirect := NewModel(func(s string) string { return s }, "k0")
+		mNested := NewModel(func(s string) string { return s }, "k0")
+		mDiv := NewModel(func(s string) string { return s }, "k0")
+		var vDirectVal, vNestedVal, vDivVal Value[int]
+		vDirectVal.Set(1)
+		vNestedVal.Set(10)
+		vDivVal.Set(100)
+
+		directRowBuilds, directK1Builds, nestedRowBuilds, divRowBuilds := 0, 0, 0, 0
+		vDirect := newView(func(cx *Cx) Element {
+			return Div().Column().Child(Text(fmt.Sprintf("d:%d", vDirectVal.Get(cx))).ID("d-lbl"))
+		})
+		vNestedInner := newView(func(cx *Cx) Element {
+			return Div().Column().Child(Text(fmt.Sprintf("n:%d", vNestedVal.Get(cx))).ID("n-lbl"))
+		})
+		vNestedOuter := newView(func(*Cx) Element { return Embed(vNestedInner) })
+		vDivInner := newView(func(cx *Cx) Element {
+			return Div().Column().Child(Text(fmt.Sprintf("w:%d", vDivVal.Get(cx))).ID("w-lbl"))
+		})
+
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				Div().ID("wrap-direct").Column().Child(
+					ForEach(mDirect, func(cx *Cx, k string) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							switch k {
+							case "k0":
+								directRowBuilds++
+							case "k1":
+								directK1Builds++
+							}
+						}
+						return Embed(vDirect)
+					}).ID("fe"),
+				),
+				Div().ID("wrap-nested").Column().Child(
+					ForEach(mNested, func(cx *Cx, _ string) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							nestedRowBuilds++
+						}
+						return Embed(vNestedOuter)
+					}).ID("fe"),
+				),
+				Div().ID("wrap-div").Column().Child(
+					ForEach(mDiv, func(cx *Cx, _ string) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							divRowBuilds++
+						}
+						return Div().Column().Child(Text("hdr"), Embed(vDivInner))
+					}).ID("fe"),
+				),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 280, Height: 240, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		// Capture caches, outputs, and slot keys before row updates.
+		type snap struct {
+			rc      *viewBuildCache
+			compOut uint64
+			slotKey layoutKey
+		}
+		capSnap := func(wrapID, scope string, childIdx int) snap {
+			var out snap
+			h.do(func() {
+				e := h.w.views[root]
+				for k, s := range h.w.forEaches {
+					if k.owner == e && k.scope == scope && len(s.committedRows) > 0 {
+						entry := s.committedRows[0]
+						out.rc = entry.committedCache
+						out.compOut = e.comps[entry.comp].output
+					}
+				}
+				wn := h.w.presented.byID.get(wrapID)
+				if wn != nil && len(wn.children) > 0 {
+					nd := wn.children[0]
+					if childIdx >= 0 && childIdx < len(nd.children) {
+						nd = nd.children[childIdx]
+					}
+					if nd.slot != nil {
+						out.slotKey = nd.slot.key
+					}
+				}
+			})
+			return out
+		}
+		sDir0 := capSnap("root/wrap-direct", "root/wrap-direct/fe", -1)
+		sNes0 := capSnap("root/wrap-nested", "root/wrap-nested/fe", -1)
+		sDiv0 := capSnap("root/wrap-div", "root/wrap-div/fe", 1)
+		if !strings.Contains(sDir0.slotKey.path, "$fe") || !strings.Contains(sNes0.slotKey.path, "$fe") {
+			t.Fatalf("expected row prefix keys on direct/nested Embed, got direct=%+v nested=%+v", sDir0.slotKey, sNes0.slotKey)
+		}
+		if strings.HasSuffix(sDiv0.slotKey.path, sDir0.slotKey.path) || !strings.Contains(sDiv0.slotKey.path, "#1:") {
+			t.Fatalf("expected normal #1: key inside ordinary Div row, got %+v", sDiv0.slotKey)
+		}
+
+		// 1. Update inner Embeds via forEachRowUpdates -> must hit row reusePath directly without rebuilding rows.
+		db0, nb0, wb0 := directRowBuilds, nestedRowBuilds, divRowBuilds
+		h.do(func() {
+			vDirectVal.Set(2)
+			vNestedVal.Set(20)
+			vDivVal.Set(200)
+		})
+		h.Settle()
+		noErrors(t, h)
+
+		if !h.w.verifyNotify && (directRowBuilds != db0 || nestedRowBuilds != nb0 || divRowBuilds != wb0) {
+			t.Fatalf("row closure rebuilt instead of hitting reusePath: dir=%d->%d nes=%d->%d div=%d->%d",
+				db0, directRowBuilds, nb0, nestedRowBuilds, wb0, divRowBuilds)
+		}
+		sDir1 := capSnap("root/wrap-direct", "root/wrap-direct/fe", -1)
+		sNes1 := capSnap("root/wrap-nested", "root/wrap-nested/fe", -1)
+		sDiv1 := capSnap("root/wrap-div", "root/wrap-div/fe", 1)
+		if sDir1.rc != sDir0.rc || sDir1.compOut != sDir0.compOut || sDir1.slotKey != sDir0.slotKey {
+			t.Fatalf("direct Embed missed reusePath or drifted key: %+v -> %+v", sDir0, sDir1)
+		}
+		if sNes1.rc != sNes0.rc || sNes1.compOut != sNes0.compOut || sNes1.slotKey != sNes0.slotKey {
+			t.Fatalf("nested Embed missed reusePath or drifted key: %+v -> %+v", sNes0, sNes1)
+		}
+		if sDiv1.rc != sDiv0.rc || sDiv1.compOut != sDiv0.compOut || sDiv1.slotKey != sDiv0.slotKey {
+			t.Fatalf("div-wrapped Embed missed reusePath or drifted key: %+v -> %+v", sDiv0, sDiv1)
+		}
+
+		// 2. Simultaneously splice mDirect (insert "k1" at tail) AND update vDirectVal -> must hit forEachSplicePath reusePath!
+		db1 := directRowBuilds
+		h.do(func() {
+			mDirect.Insert(1, "k1")
+			vDirectVal.Set(3)
+		})
+		h.Settle()
+		noErrors(t, h)
+		if !h.w.verifyNotify && (directRowBuilds != db1 || directK1Builds != 1) {
+			t.Fatalf("forEachSplicePath k0=%d->%d (want equal), k1=%d (want 1)", db1, directRowBuilds, directK1Builds)
+		}
+		sDir2 := capSnap("root/wrap-direct", "root/wrap-direct/fe", -1)
+		if sDir2.rc != sDir1.rc || sDir2.compOut != sDir1.compOut || sDir2.slotKey != sDir1.slotKey {
+			t.Fatalf("forEachSplicePath did not retain row cache/output/key: %+v -> %+v", sDir1, sDir2)
+		}
+		if n := truthFindNode(h, "root/wrap-direct/fe/k0/d-lbl"); n == nil || n.text != "d:3" {
+			t.Fatalf("updated direct Embed after splice = %+v, want d:3", n)
+		}
+	})
+
+	t.Run("F2c_OuterForEachRowAnonDivInnerForEachSlotStability", func(t *testing.T) {
+		type outerItem struct {
+			key string
+			ver int
+		}
+		outerM := NewModel(func(it outerItem) string { return it.key }, outerItem{"k0", 1})
+		innerEmpty := NewModel(func(s string) string { return s })
+		innerActive := NewModel(func(s string) string { return s }, "x0")
+		var rowTick Value[int]
+
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("r").Column().Child(
+				ForEach(outerM, func(cx *Cx, it outerItem) Element {
+					rt := rowTick.Get(cx)
+					return Div().Column().Child(
+						Text(fmt.Sprintf("%s:%d:%d", it.key, it.ver, rt)).ID("o-lbl"),
+						ForEach(innerEmpty, func(_ *Cx, s string) Element { return Text(s).ID("e-lbl") }).ID("inner-empty"),
+						ForEach(innerActive, func(_ *Cx, s string) Element { return Text(s).ID("a-lbl") }).ID("inner-active"),
+					)
+				}).ID("outer"),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 180, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		checkKey := func(idx int, wantPrefix string) layoutKey {
+			var k layoutKey
+			h.do(func() {
+				rn := h.w.presented.byID.get("r")
+				if rn != nil && idx < len(rn.children) && rn.children[idx].slot != nil {
+					k = rn.children[idx].slot.key
+				}
+			})
+			if !strings.Contains(k.path, wantPrefix) {
+				t.Fatalf("row[%d] anon Div key = %+v, want prefix %q", idx, k, wantPrefix)
+			}
+			return k
+		}
+		k0 := checkKey(0, "$fe0:k0/:")
+
+		// 1. Single row update.
+		h.do(func() { rowTick.Set(2) })
+		h.Settle()
+		noErrors(t, h)
+		if got := checkKey(0, "$fe0:k0/:"); got != k0 {
+			t.Fatalf("single row update changed anon container key: %+v -> %+v", k0, got)
+		}
+
+		// 2. Insert second row, then reorder rows.
+		h.do(func() { outerM.Insert(1, outerItem{"k1", 1}) })
+		h.Settle()
+		noErrors(t, h)
+		checkKey(0, "$fe0:k0/:")
+		checkKey(1, "$fe0:k1/:")
+
+		h.do(func() { outerM.Swap(0, 1) })
+		h.Settle()
+		noErrors(t, h)
+		checkKey(0, "$fe0:k1/:")
+		checkKey(1, "$fe0:k0/:")
+	})
+
+	t.Run("F5a_InheritedWithThemeCorruptedLocalGenDiagnosticWithoutDropBuild", func(t *testing.T) {
+		m := NewModel(func(s string) string { return s }, "a", "b")
+		var sibVal Value[int]
+		sibView := newView(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("s:%d", sibVal.Get(cx))).ID("sib")
+		})
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				WithTheme(nil, func(*Cx) Element {
+					return Div().ID("fe-wrap").Column().Child(
+						ForEach(m, func(_ *Cx, k string) Element {
+							return Text(k).ID("lbl")
+						}).ID("fe"),
+					)
+				}),
+				Embed(sibView),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 160, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		// Corrupt committedLocalGen without dropViewBuild so WithTheme/ForEach remain on historical inheritance (!evaluated).
+		errCursor := len(h.Errors())
+		h.do(func() {
+			for _, s := range h.w.forEaches {
+				s.committedLocalGen = 99
+			}
+			sibVal.Set(42)
+		})
+		h.Settle()
+		errs := h.Errors()[errCursor:]
+		if len(errs) == 0 || !strings.Contains(errs[0].Error(), "inherited mismatched local output generation") {
+			t.Fatalf("expected historical local gen mismatch diagnostic, got %v", errs)
+		}
+	})
+
+	t.Run("F5b_MultiPassValidInheritanceNormalInheritanceAndRepaintZeroFalsePositive", func(t *testing.T) {
+		m := NewModel(func(s string) string { return s }, "a", "b")
+		var themeTick, sibVal Value[int]
+		var paintColor Value[Color]
+		paintColor.Set(RGB(0x112233))
+		pass2Triggered := false
+
+		// innerHost holds WithTheme -> ForEach and forces a 2nd layout pass on frame 2 via sibVal change
+		// while innerHost itself is inherited cleanly in pass 2 (evaluated == false, active == staged != committed).
+		innerHost := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("ih").Column().Child(
+				WithTheme(nil, func(cx *Cx) Element {
+					tv := themeTick.Get(cx)
+					return Div().ID("fe-wrap").Column().Child(
+						ForEach(m, func(_ *Cx, k string) Element {
+							return Text(fmt.Sprintf("%s:%d", k, tv)).ID("lbl")
+						}).ID("fe"),
+					)
+				}),
+			)
+		})}
+		sibView := newView(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("sib:%d", sibVal.Get(cx))).ID("sib")
+		})
+		root := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				Div().ID("box").Width(float32(100+themeTick.Get(cx)*20)).Height(60).OnSizeChange(func(_ *Cx, sz Size) {
+					if sz.Width >= 120 && !pass2Triggered {
+						pass2Triggered = true
+						sibVal.Set(5)
+					}
+				}).Child(
+					Embed(innerHost),
+				),
+				Embed(sibView),
+				Canvas(func(p *Painter) {
+					p.FillRect(0, 0, 20, 20, paintColor.Get(p))
+				}).ID("cv").Size(20),
+			)
+		})}
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 200, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		// 1. Multi-pass where pass 1 updates WithTheme+ForEach (stagedLocalGen > committedLocalGen)
+		// and pass 2 inherits innerHost via reuseWhole.
+		h.do(func() { themeTick.Set(1) })
+		h.Settle()
+		noErrors(t, h)
+		if !pass2Triggered {
+			t.Fatal("expected pass 2 layout inheritance")
+		}
+
+		// 2. Normal historical inheritance on subsequent sibling-only frame.
+		h.do(func() { sibVal.Set(6) })
+		h.Settle()
+		noErrors(t, h)
+
+		// 3. Pure repaint frame.
+		h.do(func() { paintColor.Set(RGB(0x445566)) })
+		h.Settle()
+		noErrors(t, h)
+		var repaintedOK bool
+		h.do(func() { repaintedOK = h.w.presented.repainted })
+		if !repaintedOK {
+			t.Fatal("expected pure repaint to succeed with zero false positives")
+		}
+	})
+}

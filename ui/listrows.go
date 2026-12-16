@@ -98,11 +98,7 @@ func (b *builder) tableRowSource(n *node) {
 	if b.dynamicLower() || b.localCallbackGen != 0 || !s.src.(interface{ sliceRows() bool }).sliceRows() {
 		return
 	}
-	var e *viewEntry
-	if b.w != nil {
-		e = b.w.views[n.owner]
-	}
-	if out := b.parentOutput(n.owner, e); out != 0 {
+	if out := b.outputPeak(n.owner); out != 0 {
 		s.src = out
 	}
 }

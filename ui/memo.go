@@ -498,7 +498,7 @@ func (b *builder) buildSkipElement(el skipElement, parent *node, owner View, sco
 			b.compDepth--
 			b.setDynamicLower(prevDyn)
 		}()
-		built := verifyValue(w, "Component:"+scope, func() Element {
+		built := verifyValue(w, "UncachedMemo:"+scope, func() Element {
 			cx := &Cx{
 				w:         w,
 				view:      owner,

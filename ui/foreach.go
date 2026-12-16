@@ -961,10 +961,11 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 		}
 		newByKey[k] = entry
 
-		prevPrefix := b.slotRowPrefix
+		prevLogicalIndex, prevPrefix := b.slotLogicalIndex, b.slotRowPrefix
+		b.slotLogicalIndex = -1
 		b.slotRowPrefix = entry.prefix
 		rn := b.buildComponent(entry.comp, parent, owner, entry.scope, ts, disabled)
-		b.slotRowPrefix = prevPrefix
+		b.slotLogicalIndex, b.slotRowPrefix = prevLogicalIndex, prevPrefix
 
 		entry.stagedNode = rn
 		var rowCache *viewBuildCache
@@ -1071,7 +1072,7 @@ func (b *builder) buildForEachUncached(adapter forEachModelAdapter, parent *node
 func (b *builder) buildForEachUncachedRow(adapter forEachModelAdapter, rowIndex, childIdx int, key string, parent *node, owner View, rowScope string, ts textStyle, disabled bool) {
 	prevScope := b.enterLocal(0, "fe-uncached", rowScope)
 	defer b.restoreOutputScope(prevScope)
-	el := verifyValue(b.w, "Component:"+rowScope, func() Element {
+	el := verifyValue(b.w, "UncachedForEach:"+rowScope, func() Element {
 		cx := &Cx{
 			w:         b.w,
 			view:      owner,
@@ -1119,6 +1120,12 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, slotKey forEac
 	}
 	before := s.replayBase()
 	actual := origS.replayBase()
+	if !evalStamp.uncached && !evaluated && origS != nil && actual.valid {
+		activeLocal := origS.activeLocalGen()
+		if evalStamp.local != activeLocal || evalStamp.local != b.localCallbackGen {
+			b.errorf("AMBI_VERIFY_INCREMENTAL: ForEach %s inherited mismatched local output generation (eval=%d active=%d lexical=%d)", atScope(feScope), evalStamp.local, activeLocal, b.localCallbackGen)
+		}
+	}
 	if !before.valid && !actual.valid {
 		b.buildForEachUncached(adapter, parent, owner, feScope, ts, disabled, childIdx)
 		return
@@ -1623,6 +1630,17 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 		var newCache *viewBuildCache
 		var newNode *node
 
+		insertIdx := childOffsetOf(rowIdx)
+		if needNilSplice {
+			insertIdx = start
+			for j := range rowIdx {
+				if base.rows[j].activeNode() != nil {
+					insertIdx++
+				}
+			}
+		}
+		b.compDepth += 2
+		b.slotLogicalIndex = insertIdx
 		b.slotRowPrefix = entry.prefix
 		inRow := b.viewInput(cp, entry.scope, d.input.text, d.input.disabled)
 
@@ -1645,15 +1663,15 @@ func (b *builder) forEachRowUpdates(c *viewBuildCache, s *forEachSlot, d *viewBu
 				b.applyToolbarItemLayout(newNode, &spec)
 			}
 		} else {
-			b.compDepth += 2
 			newCache, newNode = b.rebuildPathComponentStep(rc, e, cp, inRow)
-			b.compDepth -= 2
 			newCache.outer = d
 			d.views[rowIdx] = newCache
 		}
 		if d.hasFlag(viewBuildHasToolbars) {
 			builtRowCaches = append(builtRowCaches, newCache)
 		}
+		b.compDepth -= 2
+		b.slotLogicalIndex = -1
 		b.slotRowPrefix = ""
 
 		if newNode == nil && oldNode == nil {
@@ -1882,6 +1900,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 	newByKey := make(map[string]*forEachRowEntry, newLen)
 	newViews := make([]*viewBuildCache, 0, newLen)
 	newSection := make([]*node, 0, newLen)
+	start, end := s.activeStart(), s.activeEnd()
 	rebuiltSet := make(map[*viewBuildCache]bool)
 	d.views = make([]*viewBuildCache, 0, newLen)
 
@@ -1942,8 +1961,10 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 			}
 			newByKey[k] = entry
 
+			b.slotLogicalIndex = start + len(newSection)
 			b.slotRowPrefix = entry.prefix
 			rn := b.buildComponent(entry.comp, cp, e.view, entry.scope, d.input.text, d.input.disabled)
+			b.slotLogicalIndex = -1
 			b.slotRowPrefix = ""
 			rowCache := d.views[len(d.views)-1]
 			entry.stagedCache = rowCache
@@ -2004,6 +2025,8 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 				w.staleView(rr.build)
 			}
 		}
+		b.compDepth++
+		b.slotLogicalIndex = start + len(newSection)
 		b.slotRowPrefix = entry.prefix
 		inRow := b.viewInput(cp, entry.scope, d.input.text, d.input.disabled)
 		var newCache *viewBuildCache
@@ -2026,11 +2049,11 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 			}
 		}
 		if newCache == nil {
-			b.compDepth++
 			newCache, newNode = b.rebuildPathComponentStep(rc, e, cp, inRow)
-			b.compDepth--
 			newCache.outer = d
 		}
+		b.compDepth--
+		b.slotLogicalIndex = -1
 		b.slotRowPrefix = ""
 
 		if oldNode != nil && (newNode == nil || (newNode != oldNode && newNode != b.pathCopies[oldNode])) {
@@ -2086,7 +2109,6 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 	d.valueBoundaries = valBoundaries
 	c.valueBoundaries += d.valueBoundaries - prevValBoundaries
 
-	start, end := s.activeStart(), s.activeEnd()
 	cp.children = slices.Replace(cp.children, start, end, newSection...)
 
 	s.stagedHasRange = true

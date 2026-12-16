@@ -16,6 +16,7 @@ const (
 	viewFlagLabelText
 	viewFlagToolbarNoShrink
 	viewFlagFitRoot
+	viewFlagLogicalChild
 )
 
 // viewBuildInput is everything inherited from outside a view's element tree.
@@ -56,6 +57,10 @@ func (in viewBuildInput) equal(other viewBuildInput) bool {
 
 func (in viewBuildInput) toolbarNoShrink() bool {
 	return in.flags&viewFlagToolbarNoShrink != 0
+}
+
+func (in viewBuildInput) logicalChild() bool {
+	return in.flags&viewFlagLogicalChild != 0
 }
 
 type viewState struct {
@@ -325,7 +330,17 @@ func (b *builder) viewInput(parent *node, scope string, ts textStyle, disabled b
 		ctx: b.ctx, childIndex: b.childIndex,
 	}
 	if parent != nil {
-		in.parentKey, in.index = b.slotOf(parent).key, len(parent.children)
+		idx := len(parent.children)
+		if b.slotLogicalParent == parent {
+			if b.slotRowPrefix != "" {
+				if b.slotLogicalIndex >= 0 {
+					idx = b.slotLogicalIndex
+				}
+			} else {
+				flags |= viewFlagLogicalChild
+			}
+		}
+		in.parentKey, in.index = b.slotOf(parent).key, idx
 		if parent.private {
 			flags |= viewFlagPrivate
 		}

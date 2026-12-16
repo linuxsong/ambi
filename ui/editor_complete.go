@@ -373,6 +373,11 @@ func (b *builder) completionLayer(n *node, owner View) {
 	id := n.id
 	key, result := completionID{id, st.edit.epoch, c.seq}, c.result
 	custom := n.tf.editor.completionRow
+	hasInfo := c.sel >= 0 && c.sel < len(c.items) && c.items[c.sel].Info != nil
+	if custom != nil || hasInfo {
+		prevLocalGen, prevInLocal := b.enterLocalCallback()
+		defer b.restoreLocalCallback(prevLocalGen, prevInLocal)
+	}
 	cx := b.buildNodeContext(n)
 	list := Div().ID("completions").Column().PaddingY(completionPadding).Background(th.Surface).Border(1, th.Border).
 		Radius(th.Radius).Shadow(shadowMdPreset).MinWidth(180).MaxWidth(480).

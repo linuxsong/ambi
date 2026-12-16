@@ -776,6 +776,10 @@ func (b *builder) restoreOutput(prev uint64) {
 	b.enclosingOutput = prev
 }
 
+type localContentChecker interface {
+	hasLocalContent() bool
+}
+
 func (b *builder) pushLocalCallback(gen uint64) (uint64, bool) {
 	prevGen, prevIn := b.localCallbackGen, b.inLocalCallback
 	if gen != 0 {
@@ -1571,16 +1575,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		}
 		return nil
 	case *SelectElement:
-		b.noViewReuse()
-		prevFixedTS := b.fixedTextScale
-		b.fixedTextScale = ts.fixedTextScale
-		lowered := e.lowerSelect(b, owner, scope, ts.layoutDirection)
-		b.fixedTextScale = prevFixedTS
-		n := b.buildDiv(lowered, parent, owner, scope, ts, disabled)
-		if n != nil {
-			n.value = e.current()
-		}
-		return n
+		return b.buildSelect(e, parent, owner, scope, ts, disabled)
 	case *CheckboxElement:
 		var wrapBoxH float32
 		if e.wrap && e.text != "" {
@@ -1672,30 +1667,9 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		b.noViewReuse()
 		return b.buildWebView(e, parent, owner, scope, ts, disabled)
 	case contextLowerable:
-		b.noViewReuse()
-		prevFixedTS := b.fixedTextScale
-		b.fixedTextScale = ts.fixedTextScale
-		rcBefore := len(b.rangeCalendars)
-		lowered := e.lowerControl(b, owner, scope, ts.layoutDirection, disabled)
-		b.fixedTextScale = prevFixedTS
-		rcAdded := len(b.rangeCalendars) > rcBefore
-		n := b.buildDiv(lowered, parent, owner, scope, ts, disabled)
-		if n != nil && rcAdded {
-			b.rangeCalendars[rcBefore].node = n
-			b.rangeCalendars[rcBefore].parent = parent
-		}
-		return n
+		return b.buildContextLowerable(e, parent, owner, scope, ts, disabled)
 	case frameLowerable:
-		b.noViewReuse()
-		prevFixedTS := b.fixedTextScale
-		b.fixedTextScale = ts.fixedTextScale
-		d, animates := e.lowerFrame(b, scope)
-		b.fixedTextScale = prevFixedTS
-		n := b.buildDiv(d, parent, owner, scope, ts, disabled)
-		if animates && n != nil {
-			b.anims = append(b.anims, n)
-		}
-		return n
+		return b.buildFrameLowerable(e, parent, owner, scope, ts, disabled)
 	case *ToolbarElement:
 		return e.buildToolbar(b, parent, owner, scope, ts, disabled)
 	case *ToolbarItemElement:
@@ -1766,6 +1740,60 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	}
 	b.errorf("unknown element type %T", el)
 	return nil
+}
+
+func (b *builder) buildSelect(e *SelectElement, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
+	b.noViewReuse()
+	if e.hasLocalContent() {
+		prevLocalGen, prevInLocal := b.enterLocalCallback()
+		defer b.restoreLocalCallback(prevLocalGen, prevInLocal)
+	}
+	prevFixedTS := b.fixedTextScale
+	b.fixedTextScale = ts.fixedTextScale
+	lowered := e.lowerSelect(b, owner, scope, ts.layoutDirection)
+	b.fixedTextScale = prevFixedTS
+	n := b.buildDiv(lowered, parent, owner, scope, ts, disabled)
+	if n != nil {
+		n.value = e.current()
+	}
+	return n
+}
+
+func (b *builder) buildContextLowerable(e contextLowerable, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
+	b.noViewReuse()
+	if checker, ok := e.(localContentChecker); ok && checker.hasLocalContent() {
+		prevLocalGen, prevInLocal := b.enterLocalCallback()
+		defer b.restoreLocalCallback(prevLocalGen, prevInLocal)
+	}
+	prevFixedTS := b.fixedTextScale
+	b.fixedTextScale = ts.fixedTextScale
+	rcBefore := len(b.rangeCalendars)
+	lowered := e.lowerControl(b, owner, scope, ts.layoutDirection, disabled)
+	b.fixedTextScale = prevFixedTS
+	rcAdded := len(b.rangeCalendars) > rcBefore
+	n := b.buildDiv(lowered, parent, owner, scope, ts, disabled)
+	if n != nil && rcAdded {
+		b.rangeCalendars[rcBefore].node = n
+		b.rangeCalendars[rcBefore].parent = parent
+	}
+	return n
+}
+
+func (b *builder) buildFrameLowerable(e frameLowerable, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
+	b.noViewReuse()
+	if checker, ok := e.(localContentChecker); ok && checker.hasLocalContent() {
+		prevLocalGen, prevInLocal := b.enterLocalCallback()
+		defer b.restoreLocalCallback(prevLocalGen, prevInLocal)
+	}
+	prevFixedTS := b.fixedTextScale
+	b.fixedTextScale = ts.fixedTextScale
+	d, animates := e.lowerFrame(b, scope)
+	b.fixedTextScale = prevFixedTS
+	n := b.buildDiv(d, parent, owner, scope, ts, disabled)
+	if animates && n != nil {
+		b.anims = append(b.anims, n)
+	}
+	return n
 }
 
 func (b *builder) register(n *node, scope, id string) bool {

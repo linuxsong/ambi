@@ -536,6 +536,230 @@ func TestDelayedLayerPaintStylesRejectsUpdatedComponentOutput(t *testing.T) {
 				t.Fatal(bgErr)
 			}
 		})
+
+		assertLocalLayerCallback := func(
+			t *testing.T,
+			targetID string,
+			lastVer *int,
+			ver *Value[int],
+			viewRenders *int,
+			calls *[]int,
+			buildRoot func() View,
+			setup func(t *testing.T, h *Headless),
+		) {
+			t.Helper()
+			h := NewHeadless(buildRoot(), HeadlessOptions{Width: 360, Height: 260, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+			if setup != nil {
+				setup(t, h)
+				noErrors(t, h)
+			}
+			rendersBefore := *viewRenders
+
+			h.do(func() {
+				if h.w.presented.byID.get(targetID) == nil {
+					t.Errorf("missing target node %q", targetID)
+					return
+				}
+				h.w.state(targetID).setHovered(true)
+				h.w.markPaintState(targetID)
+			})
+			noErrors(t, h)
+			if !h.w.verifyNotify && *viewRenders != rendersBefore {
+				t.Fatalf("Observed host unexpectedly rerendered (%d -> %d)", rendersBefore, *viewRenders)
+			}
+			if len(*calls) == 0 || (*calls)[len(*calls)-1] != 20 {
+				t.Fatalf("delayed layer reused stale paintStyle across localCallbackGen advance: calls=%v, lastVer=%d", *calls, *lastVer)
+			}
+			var bgErr string
+			h.do(func() {
+				n := h.w.presented.byID.get(targetID)
+				if n == nil || n.style.bg != RGB(0x202020) {
+					bgErr = fmt.Sprintf("delayed layer %q background = %+v, want %+v", targetID, n, RGB(0x202020))
+				}
+			})
+			if bgErr != "" {
+				t.Fatal(bgErr)
+			}
+		}
+
+		makeMeasuredPop := func(id string, ver *Value[int], lastVer *int, calls *[]int) *DivElement {
+			return Div().ID(id).Width(48).Height(24).Shrink(0).Background(RGB(0x223344)).
+				HoverStyle(func(s *Style) {
+					*calls = append(*calls, *lastVer)
+					s.Width(96).Background(colorForVer(*lastVer))
+				}).
+				OnSizeChange(func(_ *Cx, sz Size) {
+					if sz.Width == 96 && ver.value == 10 {
+						ver.Set(20)
+					}
+				})
+		}
+
+		t.Run("ForEachUncachedDelayedLayer", func(t *testing.T) {
+			var ver Value[int]
+			ver.Set(10)
+			var calls []int
+			var viewRenders, lastVer int
+			pop := makeMeasuredPop("pop", &ver, &lastVer, &calls)
+			m := Slice([]string{"r0"}, func(s string) string { return s })
+			assertLocalLayerCallback(t, "root/anchor/panel/fe/r0/pop", &lastVer, &ver, &viewRenders, &calls,
+				func() View {
+					return &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							viewRenders++
+						}
+						return Div().ID("root").Column().AlignItems(Start).Child(
+							Div().ID("anchor").Width(48).Height(24).Child(
+								Anchored(Div().ID("panel").Column().AlignItems(Start).Child(
+									ForEach(m, func(cx *Cx, _ string) Element {
+										lastVer = ver.Get(cx)
+										return Div().Row().AlignItems(Start).Child(pop)
+									}).ID("fe"),
+								)).Position(10, 10),
+							),
+						)
+					})}
+				}, nil)
+		})
+
+		t.Run("MemoUncachedDelayedLayer", func(t *testing.T) {
+			var ver Value[int]
+			ver.Set(10)
+			var calls []int
+			var viewRenders, lastVer int
+			pop := makeMeasuredPop("pop", &ver, &lastVer, &calls)
+			assertLocalLayerCallback(t, "root/anchor/panel/pop", &lastVer, &ver, &viewRenders, &calls,
+				func() View {
+					return &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							viewRenders++
+						}
+						return Div().ID("root").Column().AlignItems(Start).Child(
+							Div().ID("anchor").Width(48).Height(24).Child(
+								Anchored(Div().ID("panel").Row().AlignItems(Start).Child(
+									Memo("m", func(cx *Cx) Element {
+										lastVer = ver.Get(cx)
+										return pop
+									}),
+								)).Position(10, 10),
+							),
+						)
+					})}
+				}, nil)
+		})
+
+		for _, kind := range []string{"Combobox", "SearchField"} {
+			t.Run(kind+"SuggestionContentDelayedLayer", func(t *testing.T) {
+				var ver Value[int]
+				ver.Set(10)
+				var calls []int
+				var viewRenders, lastVer int
+				value := ""
+				options := []string{"alpha", "beta"}
+				pop := makeMeasuredPop("pop", &ver, &lastVer, &calls)
+				content := func(cx *Cx, index int, _ OptionState) Element {
+					if index == 0 {
+						lastVer = ver.Get(cx)
+						return Div().Row().AlignItems(Start).Child(pop)
+					}
+					return Text("beta")
+				}
+				assertLocalLayerCallback(t, "root/field/suggestions/0/pop", &lastVer, &ver, &viewRenders, &calls,
+					func() View {
+						return &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+							if !cx.w.verifying() && !cx.w.rechecking {
+								viewRenders++
+							}
+							var field Element
+							if kind == "SearchField" {
+								field = SearchField("field", value).OnChange(func(cx *Cx, s string) { value = s; cx.Notify() }).
+									Width(200).Suggestions(options).SuggestionContent(content)
+							} else {
+								field = Combobox("field", value, options).OnChange(func(cx *Cx, s string) { value = s; cx.Notify() }).
+									Width(200).SuggestionContent(content)
+							}
+							return Div().ID("root").Column().AlignItems(Start).Child(field)
+						})}
+					},
+					func(_ *testing.T, h *Headless) {
+						h.Focus("root/field")
+						h.Type("a")
+					})
+			})
+		}
+
+		t.Run("EditorCompletionRowDelayedLayer", func(t *testing.T) {
+			var ver Value[int]
+			ver.Set(10)
+			var calls []int
+			var viewRenders, lastVer int
+			q := "a"
+			pop := makeMeasuredPop("pop", &ver, &lastVer, &calls)
+			assertLocalLayerCallback(t, "root/ed/completions/0/pop", &lastVer, &ver, &viewRenders, &calls,
+				func() View {
+					return &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							viewRenders++
+						}
+						return Div().ID("root").Column().AlignItems(Start).Child(
+							Editor("ed", q).OnChange(func(cx *Cx, s string) { q = s; cx.Notify() }).Width(240).
+								Complete(func(_ *Cx, r *CompletionRequest) {
+									r.Show([]Completion{{Label: "alpha", To: r.Caret}})
+								}).
+								CompletionRow(func(cx *Cx, _ Completion, _ bool) Element {
+									lastVer = ver.Get(cx)
+									return Div().Row().AlignItems(Start).Child(pop)
+								}),
+						)
+					})}
+				},
+				func(_ *testing.T, h *Headless) {
+					h.Click("root/ed")
+				})
+		})
+
+		t.Run("EditorCompletionInfoDelayedLayer", func(t *testing.T) {
+			var ver Value[int]
+			ver.Set(10)
+			var calls []int
+			var viewRenders, lastVer int
+			q := "a"
+			pop := makeMeasuredPop("pop", &ver, &lastVer, &calls)
+			assertLocalLayerCallback(t, "root/ed/completion-info/pop", &lastVer, &ver, &viewRenders, &calls,
+				func() View {
+					return &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							viewRenders++
+						}
+						return Div().ID("root").Column().AlignItems(Start).Child(
+							Select("helper", []string{"x"}, 0).Width(120).ValueContent(func(cx *Cx, _ int, _ OptionState) Element {
+								lastVer = ver.Get(cx)
+								return Text("x")
+							}),
+							Editor("ed", q).OnChange(func(cx *Cx, s string) { q = s; cx.Notify() }).Width(240).
+								Complete(func(_ *Cx, r *CompletionRequest) {
+									r.Show([]Completion{{
+										Label: "alpha",
+										To:    r.Caret,
+										Info:  func() Element { return Div().Row().AlignItems(Start).Child(pop) },
+									}})
+								}),
+						)
+					})}
+				},
+				func(t *testing.T, h *Headless) {
+					h.Click("root/ed")
+					var hasInfo bool
+					h.do(func() {
+						hasInfo = h.w.presented.byID.get("root/ed/completion-info/pop") != nil
+					})
+					if !hasInfo {
+						h.Press("down")
+					}
+				})
+		})
 	})
 }
 
@@ -3307,4 +3531,299 @@ func (nonPtrRowValueComp) component() {}
 
 func (c nonPtrRowValueComp) Build(cx *Cx) Element {
 	return Text(c.val.Get(cx)).ID("row-val-lbl")
+}
+
+func TestLocalContentCallbackNestedForEachUpdates(t *testing.T) {
+	eachVerifyMode(t, func(t *testing.T, verify bool) {
+		colorForVer := func(v int) Color {
+			if v == 20 {
+				return RGB(0x202020)
+			}
+			return RGB(0x101010)
+		}
+
+		t.Run("SelectValueAndOptionContent", func(t *testing.T) {
+			for _, withValueContent := range []bool{true, false} {
+				name := "FallbackToOptionContent"
+				if withValueContent {
+					name = "ExplicitValueContent"
+				}
+				t.Run(name, func(t *testing.T) {
+					var ver, optVer Value[int]
+					ver.Set(10)
+					optVer.Set(10)
+					var hostTag Value[string]
+					hostTag.Set("t1")
+					var valCalls, optCalls []int
+					var lastValVer, lastOptVer int
+					innerItems := NewModel(func(s string) string { return s }, "item")
+
+					triggerPop := Div().ID("val-pop").Width(24).Height(16).Shrink(0).Background(RGB(0x223344)).
+						HoverStyle(func(s *Style) {
+							valCalls = append(valCalls, lastValVer)
+							s.Width(48).Background(colorForVer(lastValVer))
+						}).
+						OnSizeChange(func(_ *Cx, sz Size) {
+							if sz.Width == 48 && ver.value == 10 {
+								ver.Set(20)
+							}
+						})
+					optionPop := Div().ID("opt-pop").Width(24).Height(16).Shrink(0).Background(RGB(0x223344)).
+						HoverStyle(func(s *Style) {
+							optCalls = append(optCalls, lastOptVer)
+							s.Width(48).Background(colorForVer(lastOptVer))
+						}).
+						OnSizeChange(func(_ *Cx, sz Size) {
+							if sz.Width == 48 && optVer.value == 10 {
+								optVer.Set(20)
+							}
+						})
+
+					root := newView(func(cx *Cx) Element {
+						tag := hostTag.Get(cx)
+						sel := Select("sel", []string{"One", "Two"}, 0).Width(240).
+							OptionContent(func(cx *Cx, i int, _ OptionState) Element {
+								if !withValueContent && i == 0 {
+									lastValVer = ver.Get(cx)
+									return Div().ID("opt-wrap").Row().AlignItems(Center).Gap(4).Child(
+										ForEach(innerItems, func(_ *Cx, k string) Element {
+											return Text(fmt.Sprintf("%s:%s", tag, k)).ID("lbl")
+										}).ID("fe"),
+										triggerPop,
+									)
+								}
+								if i == 0 {
+									lastOptVer = optVer.Get(cx)
+									return Div().ID("opt-wrap").Row().AlignItems(Center).Gap(4).Child(
+										ForEach(innerItems, func(_ *Cx, k string) Element {
+											return Text(fmt.Sprintf("opt:%s:%s", tag, k)).ID("lbl")
+										}).ID("fe"),
+										optionPop,
+									)
+								}
+								return Text("Two")
+							})
+						if withValueContent {
+							sel.ValueContent(func(cx *Cx, _ int, _ OptionState) Element {
+								lastValVer = ver.Get(cx)
+								return Div().ID("val-wrap").Row().AlignItems(Center).Gap(4).Child(
+									ForEach(innerItems, func(_ *Cx, k string) Element {
+										return Text(fmt.Sprintf("val:%s:%s", tag, k)).ID("lbl")
+									}).ID("fe"),
+									triggerPop,
+								)
+							})
+						}
+						return Div().ID("root").Column().AlignItems(Start).Child(sel)
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 260, verifyIncremental: verify})
+					defer h.Close()
+					noErrors(t, h)
+
+					wrapID := "root/sel/opt-wrap"
+					wantPrefix := "t1:item"
+					wantUpdatedPrefix := "t2:item"
+					if withValueContent {
+						wrapID = "root/sel/val-wrap"
+						wantPrefix = "val:t1:item"
+						wantUpdatedPrefix = "val:t2:item"
+					}
+					if n := truthFindNode(h, wrapID+"/fe/item/lbl"); n == nil || n.text != wantPrefix {
+						t.Fatalf("initial trigger ForEach node = %+v, want %q", n, wantPrefix)
+					}
+
+					// Update host closure variable captured inside nested ForEach.
+					h.do(func() { hostTag.Set("t2") })
+					h.Settle()
+					noErrors(t, h)
+					if n := truthFindNode(h, wrapID+"/fe/item/lbl"); n == nil || n.text != wantUpdatedPrefix {
+						t.Fatalf("updated trigger ForEach node = %+v, want %q", n, wantUpdatedPrefix)
+					}
+
+					// Hover trigger custom content element and verify paintStyle refresh across ver.Set(20).
+					valPopID := wrapID + "/val-pop"
+					h.do(func() {
+						h.w.state(valPopID).setHovered(true)
+						h.w.markPaintState(valPopID)
+					})
+					noErrors(t, h)
+					if len(valCalls) == 0 || valCalls[len(valCalls)-1] != 20 {
+						t.Fatalf("Select trigger reused stale paintStyle: calls=%v", valCalls)
+					}
+					var bgErr string
+					h.do(func() {
+						n := h.w.presented.byID.get(valPopID)
+						if n == nil || n.style.bg != RGB(0x202020) {
+							bgErr = fmt.Sprintf("Select trigger pop background = %+v, want %+v", n, RGB(0x202020))
+						}
+					})
+					if bgErr != "" {
+						t.Fatal(bgErr)
+					}
+
+					// Open dropdown options (Anchored layer) and verify OptionContent updates & HoverStyle refresh.
+					optCalls = nil
+					h.Click("root/sel")
+					noErrors(t, h)
+					optFeID := "root/sel/options/opt0/opt-wrap/fe/item/lbl"
+					if withValueContent {
+						if n := truthFindNode(h, optFeID); n == nil || n.text != "opt:t2:item" {
+							t.Fatalf("dropdown OptionContent ForEach node = %+v, want opt:t2:item", n)
+						}
+						optPopID := "root/sel/options/opt0/opt-wrap/opt-pop"
+						h.do(func() {
+							h.w.state(optPopID).setHovered(true)
+							h.w.markPaintState(optPopID)
+						})
+						noErrors(t, h)
+						if len(optCalls) == 0 || optCalls[len(optCalls)-1] != 20 {
+							t.Fatalf("Select dropdown option reused stale paintStyle: calls=%v", optCalls)
+						}
+						h.do(func() {
+							n := h.w.presented.byID.get(optPopID)
+							if n == nil || n.style.bg != RGB(0x202020) {
+								bgErr = fmt.Sprintf("Select option pop background = %+v, want %+v", n, RGB(0x202020))
+							}
+						})
+						if bgErr != "" {
+							t.Fatal(bgErr)
+						}
+					} else {
+						if n := truthFindNode(h, optFeID); n == nil || n.text != "t2:item" {
+							t.Fatalf("dropdown fallback OptionContent ForEach node = %+v, want t2:item", n)
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("CalendarAndRangeCalendarDayContent", func(t *testing.T) {
+			targetDay := DateOf(2026, 6, 15)
+			dayISO := targetDay.String()
+			for _, isRange := range []bool{false, true} {
+				name := "Calendar"
+				popID := "root/cal/grid/" + dayISO + "/cell/pop"
+				feTextID := "root/cal/grid/" + dayISO + "/cell/fe/d/lbl"
+				if isRange {
+					name = "RangeCalendar"
+					popID = "root/rc/grid/" + dayISO + "/content/cell/pop"
+					feTextID = "root/rc/grid/" + dayISO + "/content/cell/fe/d/lbl"
+				}
+				t.Run(name, func(t *testing.T) {
+					var ver, optVer Value[int]
+					ver.Set(10)
+					optVer.Set(10)
+					var hostTag Value[string]
+					hostTag.Set("h1")
+					var calls []int
+					var viewRenders, lastVer int
+					innerItems := NewModel(func(s string) string { return s }, "d")
+
+					dayPop := Div().ID("pop").Width(12).Height(12).Shrink(0).Background(RGB(0x223344)).
+						HoverStyle(func(s *Style) {
+							calls = append(calls, lastVer)
+							s.Width(24).Background(colorForVer(lastVer))
+						}).
+						OnSizeChange(func(_ *Cx, sz Size) {
+							if sz.Width == 24 && ver.value == 15 {
+								ver.Set(20)
+							}
+						})
+
+					var ctrlElement Element
+					outerHost := newView(func(cx *Cx) Element {
+						if !cx.w.verifying() && !cx.w.rechecking {
+							viewRenders++
+						}
+						tag := hostTag.Get(cx)
+						if isRange {
+							ctrlElement = RangeCalendar("rc", DateRange{Start: targetDay, End: targetDay}).
+								DayContent(func(cx *Cx, d Date, _ RangeDayState) Element {
+									if d != targetDay {
+										return Text(fmt.Sprint(d.Day()))
+									}
+									v := ver.Get(cx)
+									lastVer = v
+									return Div().ID("cell").Row().AlignItems(Center).Child(
+										ForEach(innerItems, func(_ *Cx, _ string) Element {
+											return Text(fmt.Sprintf("%s:%d", tag, v)).ID("lbl")
+										}).ID("fe"),
+										dayPop,
+									)
+								})
+						} else {
+							ctrlElement = Calendar("cal", targetDay).
+								DayContent(func(cx *Cx, d Date, _ DayState) Element {
+									if d != targetDay {
+										return Text(fmt.Sprint(d.Day()))
+									}
+									v := ver.Get(cx)
+									lastVer = v
+									return Div().ID("cell").Row().AlignItems(Center).Child(
+										ForEach(innerItems, func(_ *Cx, _ string) Element {
+											return Text(fmt.Sprintf("%s:%d", tag, v)).ID("lbl")
+										}).ID("fe"),
+										dayPop,
+									)
+								})
+						}
+						return Div().ID("root").Column().AlignItems(Start).Child(ctrlElement)
+					})
+					root := &observedTestView{viewFunc: outerHost}
+					h := NewHeadless(root, HeadlessOptions{Width: 420, Height: 420, verifyIncremental: verify})
+					defer h.Close()
+					noErrors(t, h)
+
+					if n := truthFindNode(h, feTextID); n == nil || n.text != "h1:10" {
+						t.Fatalf("initial DayContent nested ForEach = %+v, want h1:10", n)
+					}
+
+					// Changing ver must update DayContent via valueRows without re-rendering Observed view.
+					rendersBefore := viewRenders
+					h.do(func() { ver.Set(15) })
+					h.Settle()
+					noErrors(t, h)
+					if !h.w.verifyNotify && viewRenders != rendersBefore {
+						t.Fatalf("%s Observed view unexpectedly rerendered on DayContent Value update (%d -> %d)", name, rendersBefore, viewRenders)
+					}
+					if n := truthFindNode(h, feTextID); n == nil || n.text != "h1:15" {
+						t.Fatalf("DayContent Value update nested ForEach = %+v, want h1:15", n)
+					}
+
+					// Hovering dayPop changes Width 12 -> 24 and sets ver=20 without Observed rerender;
+					// paintStyle cache must reject stale 15 and resolve 20.
+					rendersBefore = viewRenders
+					h.do(func() {
+						h.w.state(popID).setHovered(true)
+						h.w.markPaintState(popID)
+					})
+					noErrors(t, h)
+					if !h.w.verifyNotify && viewRenders != rendersBefore {
+						t.Fatalf("%s Observed view unexpectedly rerendered on hover repaint (%d -> %d)", name, rendersBefore, viewRenders)
+					}
+					if len(calls) == 0 || calls[len(calls)-1] != 20 {
+						t.Fatalf("%s DayContent reused stale paintStyle: calls=%v, lastVer=%d", name, calls, lastVer)
+					}
+					var bgErr string
+					h.do(func() {
+						n := h.w.presented.byID.get(popID)
+						if n == nil || n.style.bg != RGB(0x202020) {
+							bgErr = fmt.Sprintf("%s dayPop background = %+v, want %+v", name, n, RGB(0x202020))
+						}
+					})
+					if bgErr != "" {
+						t.Fatal(bgErr)
+					}
+
+					// Updating host state must propagate outer closure capture into DayContent's nested ForEach.
+					h.do(func() { hostTag.Set("h2") })
+					h.Settle()
+					noErrors(t, h)
+					if n := truthFindNode(h, feTextID); n == nil || n.text != "h2:20" {
+						t.Fatalf("%s host closure update nested ForEach = %+v, want h2:20", name, n)
+					}
+				})
+			}
+		})
+	})
 }

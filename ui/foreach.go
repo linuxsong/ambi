@@ -985,30 +985,36 @@ func (b *builder) buildForEachUncached(adapter forEachModelAdapter, parent *node
 		}
 		seen[k] = struct{}{}
 		rowScope := joinID(feScope, k)
-		el := verifyValue(b.w, "Component:"+rowScope, func() Element {
-			cx := &Cx{
-				w:         b.w,
-				view:      owner,
-				scope:     rowScope,
-				scoped:    true,
-				trackDeps: true,
-				direction: ts.layoutDirection,
-				th:        b.th,
-			}
-			b.rowValueContext(cx)
-			el := adapter.buildRow(cx, i)
-			if el != nil && isNilElement(el) {
-				return nil
-			}
-			return el
-		})
-		prevPrefix := b.slotRowPrefix
-		b.slotRowPrefix = forEachRowPrefix(childIdx, k)
-		rn := b.build(el, parent, owner, rowScope, ts, disabled)
-		b.slotRowPrefix = prevPrefix
-		if rn != nil {
-			parent.children = append(parent.children, rn)
+		b.buildForEachUncachedRow(adapter, i, childIdx, k, parent, owner, rowScope, ts, disabled)
+	}
+}
+
+func (b *builder) buildForEachUncachedRow(adapter forEachModelAdapter, rowIndex, childIdx int, key string, parent *node, owner View, rowScope string, ts textStyle, disabled bool) {
+	prevLocalGen, prevInLocal := b.enterLocalCallback()
+	defer b.restoreLocalCallback(prevLocalGen, prevInLocal)
+	el := verifyValue(b.w, "Component:"+rowScope, func() Element {
+		cx := &Cx{
+			w:         b.w,
+			view:      owner,
+			scope:     rowScope,
+			scoped:    true,
+			trackDeps: true,
+			direction: ts.layoutDirection,
+			th:        b.th,
 		}
+		b.rowValueContext(cx)
+		el := adapter.buildRow(cx, rowIndex)
+		if el != nil && isNilElement(el) {
+			return nil
+		}
+		return el
+	})
+	prevPrefix := b.slotRowPrefix
+	b.slotRowPrefix = forEachRowPrefix(childIdx, key)
+	rn := b.build(el, parent, owner, rowScope, ts, disabled)
+	b.slotRowPrefix = prevPrefix
+	if rn != nil {
+		parent.children = append(parent.children, rn)
 	}
 }
 
@@ -1126,13 +1132,15 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, parent *node, 
 		) {
 			return
 		}
-	} else if w.verify != nil && !outerChanged {
+	} else if w.verify != nil {
 		if origBase := origS.replayBase(); origBase.valid {
-			if !checkRowKeys(
-				origBase.rows,
-				"incremental verification: ForEach %s row count changed (%d -> %d) without incremental update",
-				"incremental verification: ForEach %s key at index %d changed (%q -> %q) without incremental update",
-			) {
+			countFmt := "incremental verification: ForEach %s row count changed (%d -> %d) without incremental update"
+			keyFmt := "incremental verification: ForEach %s key at index %d changed (%q -> %q) without incremental update"
+			if outerChanged {
+				countFmt = "incremental verification: ForEach %s row count changed (%d -> %d) during full evaluation"
+				keyFmt = "incremental verification: ForEach %s key at index %d changed (%q -> %q) during full evaluation"
+			}
+			if !checkRowKeys(origBase.rows, countFmt, keyFmt) {
 				return
 			}
 		}

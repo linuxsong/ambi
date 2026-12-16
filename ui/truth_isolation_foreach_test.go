@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -4508,4 +4509,58 @@ func TestForEachRowUpdateNilToVisibleFollowedBySiblingUpdateNoBoundsPanic(t *tes
 			t.Fatalf("after hide a + update b, children = %v, want [B-3]", got)
 		}
 	})
+}
+
+func TestForEachFullEvaluationNilRowOrderMismatchRejectedWhenOuterChanged(t *testing.T) {
+	type item struct {
+		key  string
+		rank int
+	}
+	src := NewModel(func(it item) string { return it.key },
+		item{key: "a", rank: 1},
+		item{key: "b", rank: 2},
+	)
+	desc := false
+	sorted := SortModel(src, func(_ ReadContext, a, b item) int {
+		if desc {
+			return cmp.Compare(b.rank, a.rank)
+		}
+		return cmp.Compare(a.rank, b.rank)
+	})
+	var hostTick Value[int]
+
+	root := newView(func(cx *Cx) Element {
+		_ = hostTick.Get(cx)
+		return Div().ID("root").Column().Child(
+			ForEach(sorted, func(_ *Cx, _ item) Element {
+				return nil
+			}).ID("fe"),
+		)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 120, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	// Flip the comparator without notifying the derived model while also invalidating
+	// the enclosing view (outerChanged=true). All rows return nil, so DOM children are
+	// unchanged; full evaluation sees the changed order and must reject the frame.
+	h.do(func() {
+		desc = true
+		hostTick.Set(1)
+	})
+	h.Settle()
+	errs := h.Errors()
+	if len(errs) == 0 {
+		t.Fatal("expected incremental verification error when derived fullEvaluationKeys changed during outerChanged")
+	}
+	matched := false
+	for _, err := range errs {
+		if strings.Contains(err.Error(), "during full evaluation") || strings.Contains(err.Error(), "key at index") {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		t.Fatalf("unexpected verification errors: %v", errs)
+	}
 }

@@ -491,7 +491,9 @@ func (b *builder) buildSkipElement(el skipElement, parent *node, owner View, sco
 		b.noViewReuse()
 		b.compDepth++
 		prevDyn := b.setDynamicLower(true)
+		prevLocalGen, prevInLocal := b.enterLocalCallback()
 		defer func() {
+			b.restoreLocalCallback(prevLocalGen, prevInLocal)
 			b.compDepth--
 			b.setDynamicLower(prevDyn)
 		}()

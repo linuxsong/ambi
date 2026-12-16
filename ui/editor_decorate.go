@@ -454,6 +454,7 @@ func (w *windowRuntime) commitDecos(f *frame) {
 			st.deco.presentedText = ""
 			st.deco.presentedSegs = nil
 		}
+		st.deco.raw = nil
 		kept = append(kept, id)
 	}
 	clear(w.decoIDs[len(kept):])

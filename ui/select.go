@@ -69,6 +69,10 @@ func (s *SelectElement) ValueContent(fn func(cx *Cx, index int, state OptionStat
 	return s
 }
 
+func (s *SelectElement) hasLocalContent() bool {
+	return s.valueContent != nil || s.optionContent != nil
+}
+
 // Searchable puts a search field above the options when the list opens; it
 // takes focus, and typing filters the options to those containing the text
 // (ignoring case). Up and Down move the highlight among them, Enter chooses

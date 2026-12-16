@@ -528,7 +528,7 @@ func RasterizeSpritesClipped(sprites []AffineSprite, r image.Rectangle, clipPoly
 	var coverage []byte
 	if hasAlpha || len(clipPolys) > 0 {
 		sc := scratches.Get().(*scratch)
-		defer scratches.Put(sc)
+		defer putScratch(sc)
 		mask = ensureScratchMask(sc, w, h)
 		coverage = mask.Pix
 		clear(coverage)

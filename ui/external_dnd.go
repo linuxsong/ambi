@@ -112,7 +112,7 @@ func (f *frame) externalDropEvent(t *node, p Point, formats DataFormat, data Dat
 }
 
 func (w *windowRuntime) externalDragBlocked() bool {
-	return w == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.presented == nil || w.isModalBlocked() || (w.app != nil && w.app.gpuState == gpuStateFatal)
+	return w == nil || w.inputRevoked() || w.presented == nil || (w.app != nil && w.app.gpuState == gpuStateFatal)
 }
 
 func (w *windowRuntime) externalDragMove(p Point, formats DataFormat, allowed DropOperation) DropOperation {
@@ -149,7 +149,7 @@ func (w *windowRuntime) externalDragMoveBody(p Point, formats DataFormat, allowe
 	d.extFormats = formats
 	d.extAllowed = allowed
 	op, scroll := w.externalDragHover(d, moved || enteredFormats)
-	if w.interact.dnd == d {
+	if w.interact.dnd == d && !w.externalDragBlocked() {
 		w.updateAutoScroll(d, scroll, p)
 		if d.scroll != "" {
 			w.markDirty()
@@ -279,7 +279,7 @@ func (w *windowRuntime) externalDragDropBody(p Point, formats DataFormat, allowe
 	}
 	extDnd := w.interact.dnd
 	var target *node
-	if extDnd != nil {
+	if extDnd != nil && extDnd.external {
 		target = w.presented.byID.get(extDnd.over)
 	}
 	if op == DropNone || target == nil || target.extDnd == nil || target.extDnd.onDrop == nil {
@@ -300,7 +300,7 @@ func (w *windowRuntime) externalDragDropBody(p Point, formats DataFormat, allowe
 		_ = pkg.Close()
 	}
 	w.externalDragLeaveBody()
-	if w.externalDragBlocked() {
+	if w.externalDragBlocked() || target.isHidden() || target.disabled || target.isBusy() || w.presented.blocked(target) {
 		_ = filtered.Close()
 		return DropNone
 	}

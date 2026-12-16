@@ -424,6 +424,7 @@ func (e *editState) keepCaretVisible(blk *text.Blocks, caret int, a text.Affinit
 // toward the pointer, faster the farther it is (ADR-047 §3 item 7), with
 // the parameters of drag and drop's edge auto-scroll.
 type areaSelectionDrag struct {
+	token    gestureToken
 	pointer  Point     // the last move, in window coordinates: a leave event may not carry a position
 	lastStep time.Time // zero when not auto-scrolling
 }
@@ -450,7 +451,7 @@ func (w *windowRuntime) trackAreaSelection(n *node, p Point) (Point, bool) {
 	if !n.multilineField() || w.focus != n.id {
 		return p, false
 	}
-	if w.interact.selectUnit.id == n.id && !w.interact.selectUnit.matches(w.fieldEdit(n)) {
+	if w.interact.matchesSelectUnit(n.id) && !w.interact.selectUnit.matches(w.fieldEdit(n)) {
 		w.interact.areaDrag = areaSelectionDrag{}
 		return p, true
 	}
@@ -463,6 +464,7 @@ func (w *windowRuntime) trackAreaSelection(n *node, p Point) (Point, bool) {
 	if w.interact.areaDrag.lastStep.IsZero() {
 		w.interact.areaDrag.lastStep = w.now()
 	}
+	w.interact.areaDrag.token = w.interact.activeTokenFor(n.id)
 	w.interact.areaDrag.pointer = p
 	return g.point(edge), true
 }
@@ -473,7 +475,9 @@ func (w *windowRuntime) trackAreaSelection(n *node, p Point) (Point, bool) {
 // the range.
 func (w *windowRuntime) areaSelectionTarget() (*node, Point, float32) {
 	d := &w.interact.areaDrag
-	if d.lastStep.IsZero() || w.captureID() == "" || w.captureID() != w.focus || w.presented == nil {
+	cid := w.captureID()
+	if d.lastStep.IsZero() || cid == "" || cid != w.focus || w.presented == nil ||
+		(d.token != 0 && d.token != w.interact.activeTokenFor(cid)) {
 		return nil, Point{}, 0
 	}
 	n := w.presented.byID.get(w.captureID())
@@ -513,7 +517,7 @@ func (w *windowRuntime) scrollAreaSelection() {
 	w.interruptScroll(n, st)
 	st.setScrollY(clampf(st.scroll.Y+velocity*dt, n.scrollMin.Y, n.scrollMax.Y))
 	w.moveAreaPointer(n, ed, edge, true, st.scroll.Y)
-	if w.interact.selectUnit.id == n.id {
+	if w.interact.matchesSelectUnit(n.id) {
 		ed.extendUnit(w.interact.selectUnit, ed.caret)
 	}
 	w.markDirty()
@@ -708,7 +712,7 @@ func (w *windowRuntime) textPointer(n *node, p Point, extend bool) {
 	i, _ := paragraphIndexAt(n.para, n.text, x, y, func(l *text.Line) float32 {
 		return lineOffset(n, width, l.Width, l.RightToLeft)
 	})
-	if extend && w.interact.selectUnit.id == n.id {
+	if extend && w.interact.matchesSelectUnit(n.id) {
 		sel.extendUnit(w.interact.selectUnit, i)
 	} else {
 		sel.move(i, extend)

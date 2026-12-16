@@ -1414,7 +1414,10 @@ func (w *windowRuntime) commit(f *frame) {
 	// A thumb grab is relative to the old physical track.
 	if w.interact.scroll.id != "" {
 		old, next := prev.byID.get(w.interact.scroll.id), f.byID.get(w.interact.scroll.id)
-		if next == nil || next.isHidden() || old.ts.layoutDirection != next.ts.layoutDirection {
+		if old == nil || next == nil || next.isHidden() || next.isBusy() ||
+			(next.multilineField() && next.disabled) || f.blocked(next) ||
+			old.ts.layoutDirection != next.ts.layoutDirection ||
+			w.scrollbarDrag(f).id != w.interact.scroll.id {
 			w.interact.scroll = scrollbarDragState{}
 		}
 	}
@@ -1892,7 +1895,7 @@ func (w *windowRuntime) syncTextInput(f *frame) {
 
 // selectingCharacters reports a held press extending the selection by character.
 func (w *windowRuntime) selectingCharacters(id string) bool {
-	return w.interact.isCapturedID(id) && w.interact.selectUnit.id != id
+	return w.interact.isCapturedID(id) && !w.interact.matchesSelectUnit(id)
 }
 
 // endSelecting follows the pointer letting go of id: if the platform was

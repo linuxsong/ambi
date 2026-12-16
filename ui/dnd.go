@@ -68,6 +68,8 @@ const (
 // external OS drag hovering over the window.
 type dndState struct {
 	src        string
+	pressID    string
+	pressToken gestureToken
 	data       any
 	start      Point
 	grab       Point // pointer offset from the source origin at press, in window pixels
@@ -87,15 +89,18 @@ type dndState struct {
 
 // armDrag remembers a press on (or inside) a Draggable element.
 func (w *windowRuntime) armDrag(hit, pressed *node, p Point) {
+	f := w.presented
 	w.cancelDrag()
-	if w.presented == nil || (pressed != nil && (pressed.kind == kindTextField || pressed.onDrag != nil || pressed.selectable)) {
+	if w.inputRevoked() || (w.interact.inputCtx.hasTrigger && w.buttonCanceled(w.interact.inputCtx.triggerBtn)) ||
+		w.presented != f || f == nil || w.interact.dnd != nil ||
+		(pressed != nil && (pressed.kind == kindTextField || pressed.onDrag != nil || pressed.selectable)) {
 		return
 	}
-	src := target(w.presented, hit, dragSourceTarget)
-	if src == nil || src.disabled || w.presented.blocked(src) {
+	src := target(f, hit, dragSourceTarget)
+	if src == nil || src.disabled || f.blocked(src) {
 		return
 	}
-	r := w.presented.windowBounds(src)
+	r := f.windowBounds(src)
 	w.interact.dnd = &dndState{src: src.id, start: p, grab: Point{p.X - r.X, p.Y - r.Y}}
 }
 
@@ -103,7 +108,7 @@ func (w *windowRuntime) armDrag(hit, pressed *node, p Point) {
 // an active drag (and must not reach other handlers).
 func (w *windowRuntime) dragMove(p Point) bool {
 	d := w.interact.dnd
-	if d == nil || d.external {
+	if d == nil || d.external || w.inputRevoked() {
 		return false
 	}
 	f := w.presented
@@ -115,7 +120,8 @@ func (w *windowRuntime) dragMove(p Point) bool {
 	src := f.byID.get(d.src)
 	if !d.active {
 		if src == nil || !dragSourceTarget(src) || src.disabled || src.isHidden() ||
-			f.blocked(src) || w.isModalBlocked() || !f.window(src).shows(src.bounds) {
+			f.blocked(src) || !f.window(src).shows(src.bounds) ||
+			(d.pressToken != 0 && w.interact.activeTokenFor(d.pressID) != d.pressToken) {
 			w.cancelDrag()
 			return false
 		}
@@ -126,17 +132,17 @@ func (w *windowRuntime) dragMove(p Point) bool {
 		}
 		d.active, d.data = true, src.dragData
 		// The press turns into a drag: nothing gets clicked.
-		capID := w.captureID()
-		w.clearCaptureState(capID)
-		w.endSelecting(capID)
-		w.interact.primary.gesture = gestureState{}
+		var plan teardownPlan
+		w.retirePrimaryGestureInternal(&plan, false, false, true)
+		w.cancelTextClickInternal()
+		w.applyTeardownPaintOnly(&plan)
 		w.hideTooltip()
 		w.state(d.src).setDragging(true)
 	}
 	moved := p != d.last
 	d.last = p
 	scroll := w.dragHover(d, src, moved)
-	if w.interact.dnd == d && !w.closed {
+	if w.interact.dnd == d && !w.inputRevoked() {
 		w.updateAutoScroll(d, scroll, p)
 		w.markDirty()
 	}
@@ -164,12 +170,15 @@ func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) *node {
 	}
 	entered := over != d.over
 	w.setDragOver(over)
-	if w.interact.dnd != d || w.closed || w.presented == nil {
+	if w.interact.dnd != d || w.inputRevoked() || w.presented == nil {
 		return nil
 	}
 	if t := w.presented.byID.get(over); t != nil && t.onDragOver != nil && (moved || entered) {
 		t.onDragOver(w.nodeContext(t), w.presented.dropEventFor(d, t, p, false))
 		w.afterHandler(t.owner, causeEvent, t.id)
+		if w.interact.dnd != d || w.inputRevoked() {
+			return nil
+		}
 	}
 	return scroll
 }
@@ -234,7 +243,7 @@ func (w *windowRuntime) setDragOver(id string) {
 	}
 	prev := w.clearDragOverState(d)
 	w.dispatchDragLeave(d, prev)
-	if id == "" || w.interact.dnd != d || w.closed || (d.external && w.externalDragBlocked()) {
+	if id == "" || w.interact.dnd != d || w.closed || (d.external && w.externalDragBlocked()) || (!d.external && w.inputRevoked()) {
 		return
 	}
 	d.over = id
@@ -255,8 +264,10 @@ func (w *windowRuntime) dragRelease(p Point) bool {
 	// Hit-test again even if the pointer did not move: auto-scroll may
 	// have moved another target under it.
 	w.dragMove(p)
-	d = w.interact.dnd
-	if d == nil {
+	if w.interact.dnd != d || w.inputRevoked() {
+		if w.interact.dnd == d {
+			w.cancelDrag()
+		}
 		return true
 	}
 	var target *node
@@ -264,11 +275,13 @@ func (w *windowRuntime) dragRelease(p Point) bool {
 		target = w.presented.byID.get(d.over)
 	}
 	w.cancelDrag()
-	if target != nil && target.onDrop != nil && !w.closed && !w.hidden && !w.isModalBlocked() {
-		e := w.presented.dropEventFor(d, target, p, false)
-		target.onDrop(w.nodeContext(target), e)
-		w.afterHandler(target.owner, causeEvent, target.id)
+	if w.inputRevoked() || w.presented == nil || target == nil || target.onDrop == nil ||
+		target.isHidden() || target.disabled || target.isBusy() || w.presented.blocked(target) {
+		return true
 	}
+	e := w.presented.dropEventFor(d, target, p, false)
+	target.onDrop(w.nodeContext(target), e)
+	w.afterHandler(target.owner, causeEvent, target.id)
 	return true
 }
 

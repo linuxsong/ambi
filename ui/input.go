@@ -165,8 +165,10 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			return
 		}
 		if w.interact.scroll.id != "" {
-			if n := f.byID.get(w.interact.scroll.id); n != nil {
+			if n := f.byID.get(w.interact.scroll.id); n != nil && !n.isHidden() && !n.isBusy() && !f.blocked(n) && (!n.multilineField() || !n.disabled) {
 				w.dragScrollbar(f, n, p)
+			} else {
+				w.interact.scroll = scrollbarDragState{}
 			}
 			return
 		}
@@ -174,7 +176,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			return
 		}
 		if hc := w.interact.host.captureID; hc != "" {
-			if n := f.byID.get(hc); n != nil {
+			if n := f.byID.get(hc); n != nil && (w.interact.host.captureSt == nil || (w.hosts[hc] == w.interact.host.captureSt && !w.closedHosts[hc])) {
 				if fwd := w.compositedHostForwarder(n); fwd != nil {
 					w.updateCursor(f, n)
 					local := e
@@ -213,7 +215,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 				at, auto := w.trackAreaSelection(n, p)
 				w.fieldPointer(n, at, true)
 				if ed := w.fieldEdit(n); ed != nil {
-					if w.interact.selectUnit.id == n.id {
+					if w.interact.matchesSelectUnit(n.id) {
 						ed.extendUnit(w.interact.selectUnit, ed.caret)
 					}
 					if !auto {
@@ -224,7 +226,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			if n.selectable && (w.interact.textClick.id != n.id || w.interact.textClick.stop != nil) {
 				w.textPointer(n, p, true)
 			}
-			if n.onDrag != nil {
+			if n.onDrag != nil && !n.disabled && w.interact.isCapturedID(n.id) {
 				w.drag(n, DragMove, p)
 			}
 		}
@@ -353,7 +355,9 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 					grab = q.X - th.X
 				}
 			}
+			w.interact.nextToken++
 			w.interact.scroll = scrollbarDragState{
+				token:      w.interact.nextToken,
 				id:         n.id,
 				grab:       grab,
 				horizontal: axis == scrollbarHorizontal,
@@ -405,6 +409,9 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			}
 		}
 		w.armDrag(hit, t, p)
+		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+			return
+		}
 		if t == nil {
 			if !w.interact.primary.gesture.suppressPress {
 				if fwd := w.compositedHostForwarder(hit); fwd != nil {
@@ -423,10 +430,13 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 		if t.isBusy() {
 			return
 		}
-		w.capturePress(t)
+		tok := w.capturePress(t)
+		if d := w.interact.dnd; d != nil && !d.active && !d.external {
+			d.pressID, d.pressToken = t.id, tok
+		}
 		if t.onDrag != nil {
 			w.drag(t, DragStart, p)
-			if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+			if !w.canContinueGesture(tok) || w.presented != f {
 				return
 			}
 		}
@@ -436,10 +446,11 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			w.textPointer(t, p, e.Mods&platform.ModShift != 0)
 			if e.Clicks >= 2 {
 				w.interact.selectUnit = w.textSelection(t).selectClicks(e.Clicks, true, false)
+				w.interact.selectUnit.token = tok
 				w.interact.selectUnit.id = t.id
 			}
 			if t.hasTextClick() && t == hit && !w.interact.primary.gesture.suppressPress && e.Clicks == 1 && e.Mods == 0 {
-				w.beginTextClick(t, p)
+				w.beginTextClick(t, p, tok)
 			}
 		}
 		if t.kind == kindTextField {
@@ -449,6 +460,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			if ed := w.fieldEdit(t); ed != nil {
 				if e.Clicks >= 2 && t.tf != nil {
 					w.interact.selectUnit = ed.selectClicks(e.Clicks, t.tf.multiline, t.tf.secure)
+					w.interact.selectUnit.token = tok
 					w.interact.selectUnit.id = t.id
 				}
 				w.requestAreaCaret(t, ed, 0)
@@ -471,9 +483,9 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, de
 }
 
 func (w *windowRuntime) pointerUpBody(f *frame, p Point, e platform.PointerEvent, deliver bool) {
-	if id, _, shouldForward, matched := w.interact.matchHostUp(e.Button); matched {
+	if id, st, shouldForward, matched := w.interact.matchHostUp(e.Button); matched {
 		if deliver && shouldForward {
-			if n := f.byID.get(id); n != nil {
+			if n := f.byID.get(id); n != nil && (st == nil || (w.hosts[id] == st && !w.closedHosts[id])) {
 				if fwd := w.compositedHostForwarder(n); fwd != nil {
 					local := e
 					local.X, local.Y = hostLocalPoint(n, p)
@@ -487,7 +499,7 @@ func (w *windowRuntime) pointerUpBody(f *frame, p Point, e platform.PointerEvent
 	if e.Button == platform.ButtonRight {
 		return // Right presses open menus on down and do not own left capture.
 	}
-	if e.Button == platform.ButtonLeft && w.titleBar != nil && w.titleBar.moveArmed {
+	if deliver && e.Button == platform.ButtonLeft && w.titleBar != nil && w.titleBar.moveArmed {
 		w.titleBar.moveArmed = false
 		return
 	}
@@ -521,46 +533,42 @@ func (w *windowRuntime) pointerUpBody(f *frame, p Point, e platform.PointerEvent
 	if !deliver && w.interact.dnd != nil && !w.interact.dnd.external {
 		w.endDrag(false)
 	}
-	gs := w.interact.primary.gesture
-	id := gs.id
-	if id == "" {
-		return
-	}
 	if !deliver {
 		plan := w.retireButtonCaptureInternal(e.Button)
 		w.applyTeardownPaintOnly(&plan)
 		return
 	}
-	w.releasePress(true)
+	id, gs, needDirty := w.beginNormalUp()
+	if id == "" {
+		return
+	}
+	defer w.interact.finishNormalUp(gs.token)
+	if needDirty {
+		w.markDirty()
+	}
+	if n := w.presentedNode(id); n.pressStyle() {
+		w.markPaintState(id)
+	}
 	n := f.byID.get(id)
-	dragDelivered := false
 	if n != nil && n.onDrag != nil && !n.disabled {
-		dragDelivered = true
 		w.dragWithStart(n, DragEnd, p, gs.dragStart)
-		if w.inputRevoked() || w.buttonCanceled(e.Button) {
-			w.unlockGestureMemory(id, nil, gs.unlock, gs.token)
+		if !w.canContinueGesture(gs.token) {
 			return
 		}
-	}
-	if !dragDelivered {
-		w.unlockGestureMemory(id, nil, gs.unlock, gs.token)
-	}
-	if !w.interact.isCapturedID(id) {
-		w.clearCaptureState(id)
 	}
 	if suppressed {
 		return
 	}
 	hit := f.hitTest(p)
-	w.releaseTextClick(f, id, hit, p)
-	if w.inputRevoked() || w.buttonCanceled(e.Button) {
+	w.releaseTextClick(f, id, hit, p, gs.token)
+	if !w.canContinueGesture(gs.token) {
 		return
 	}
 	if n != nil && !n.disabled && !n.isBusy() && hit != nil && f.contains(n, hit) {
 		if n.activatable() {
 			if f.richLinkParent(n) == nil || linkID == id && !w.beyondDragThreshold(linkAt, p) {
 				w.activate(n)
-				if w.inputRevoked() || w.buttonCanceled(e.Button) {
+				if !w.canContinueGesture(gs.token) {
 					return
 				}
 			}
@@ -789,27 +797,42 @@ func (w *windowRuntime) dragWithStart(n *node, phase DragPhase, p, start Point) 
 // dragScrollbar scrolls n so the thumb follows the pointer at p, in window
 // coordinates (f: the presented frame).
 func (w *windowRuntime) dragScrollbar(f *frame, n *node, p Point) {
-	g := f.window(n)
-	p, vis := g.unmap(p), g.visible()
-	if n.multilineField() && n.disabled {
-		w.interact.scroll = scrollbarDragState{} // disabled while dragging
+	sc := w.interact.scroll
+	if sc.id == "" || w.inputRevoked() {
 		return
 	}
+	if n == nil || n.id != sc.id || n.isHidden() || n.isBusy() || f.blocked(n) || (n.multilineField() && n.disabled) {
+		w.interact.scroll = scrollbarDragState{}
+		return
+	}
+	g := f.window(n)
+	p, vis := g.unmap(p), g.visible()
 	st := w.state(n.id)
 	w.interruptScroll(n, st)
-	if w.interact.scroll.horizontal {
+	if w.inputRevoked() || w.interact.scroll.id != sc.id || w.interact.scroll.token != sc.token {
+		return
+	}
+	if sc.horizontal {
 		track, ok := n.hScrollbar(vis)
 		th := n.hThumb(vis)
-		if span := track.Width - th.Width; ok && span > 0 {
-			st.setScrollX(clampf(n.scrollMin.X+(p.X-w.interact.scroll.grab-track.X)/span*n.scrollSpanX(), n.scrollMin.X, n.scrollMax.X))
+		if !ok || n.scrollSpanX() <= 0 {
+			w.interact.scroll = scrollbarDragState{}
+			return
+		}
+		if span := track.Width - th.Width; span > 0 {
+			st.setScrollX(clampf(n.scrollMin.X+(p.X-sc.grab-track.X)/span*n.scrollSpanX(), n.scrollMin.X, n.scrollMax.X))
 			w.markDirty()
 		}
 		return
 	}
 	track, ok := n.scrollbar(vis)
 	th := n.thumb(vis)
-	if span := track.Height - th.Height; ok && span > 0 {
-		st.setScrollY(clampf(n.scrollMin.Y+(p.Y-w.interact.scroll.grab-track.Y)/span*n.scrollSpanY(), n.scrollMin.Y, n.scrollMax.Y))
+	if !ok || n.scrollSpanY() <= 0 {
+		w.interact.scroll = scrollbarDragState{}
+		return
+	}
+	if span := track.Height - th.Height; span > 0 {
+		st.setScrollY(clampf(n.scrollMin.Y+(p.Y-sc.grab-track.Y)/span*n.scrollSpanY(), n.scrollMin.Y, n.scrollMax.Y))
 		w.markDirty()
 	}
 }

@@ -141,6 +141,7 @@ type pointerSlot struct {
 }
 
 type scrollbarDragState struct {
+	token      gestureToken
 	id         string
 	grab       float32
 	horizontal bool
@@ -178,6 +179,22 @@ type discreteInputCtx struct {
 	kind         platform.PointerKind
 	slotID       pointerID
 	gestureToken gestureToken
+}
+
+// normalUpState holds the pre-unlocked control snapshot for a normal PointerUp
+// while its final coordinate sampling and End callbacks execute.
+type normalUpState struct {
+	active      bool
+	dragStarted bool
+	token       gestureToken
+	id          string
+	dragStart   Point
+	split       splitAdjustment
+	hasSplit    bool
+	table       tableResize
+	hasTable    bool
+	slider      *sliderDragState
+	sliderThumb uint8
 }
 
 type frozenDragKind uint8
@@ -284,6 +301,7 @@ type interactionLedger struct {
 	nextToken     gestureToken
 	nextSession   uint64
 	primary       pointerSlot
+	normalUp      normalUpState
 	pointerPos    Point
 	pointerIn     bool
 	pointerMods   Modifiers
@@ -325,6 +343,57 @@ func (l *interactionLedger) activeTokenFor(id string) gestureToken {
 		return 0
 	}
 	return l.primary.gesture.token
+}
+
+func (l *interactionLedger) matchesSelectUnit(id string) bool {
+	u := l.selectUnit
+	if id == "" || u.id != id {
+		return false
+	}
+	return u.token == 0 || u.token == l.activeTokenFor(id)
+}
+
+func (l *interactionLedger) normalUpSplit(id string) (splitAdjustment, bool) {
+	if !l.normalUp.active || l.normalUp.id != id || !l.normalUp.hasSplit {
+		return splitAdjustment{}, false
+	}
+	return l.normalUp.split, true
+}
+
+func (l *interactionLedger) normalUpTable(handleID string) (tableResize, bool) {
+	if !l.normalUp.active || l.normalUp.id != handleID || !l.normalUp.hasTable {
+		return tableResize{}, false
+	}
+	return l.normalUp.table, true
+}
+
+func (l *interactionLedger) normalUpSlider(id string) (*sliderDragState, uint8, gestureToken, bool) {
+	if !l.normalUp.active || l.normalUp.id != id || l.normalUp.slider == nil {
+		return nil, rangeThumbNone, 0, false
+	}
+	return l.normalUp.slider, l.normalUp.sliderThumb, l.normalUp.token, true
+}
+
+func (w *windowRuntime) canContinueGesture(tok gestureToken) bool {
+	if w == nil || tok == 0 || w.inputRevoked() {
+		return false
+	}
+	if w.interact.inputCtx.hasTrigger && w.buttonCanceled(w.interact.inputCtx.triggerBtn) {
+		return false
+	}
+	if w.interact.primary.gesture.token == tok {
+		return true
+	}
+	return w.interact.normalUp.active &&
+		w.interact.normalUp.token == tok &&
+		w.interact.primary.gesture.token == 0
+}
+
+func canContinueControlGesture(w *windowRuntime, tok gestureToken) bool {
+	if tok != 0 {
+		return w.canContinueGesture(tok)
+	}
+	return w != nil && !w.inputRevoked()
 }
 
 func (l *interactionLedger) hostHoverID() string {
@@ -386,6 +455,7 @@ func (l *interactionLedger) popDiscreteInputCtx(prev discreteInputCtx) {
 }
 
 func (l *interactionLedger) armCapture(id string, btn platform.MouseButton, hasBtn bool, start Point, hasDrag bool) gestureToken {
+	l.normalUp = normalUpState{}
 	slot := l.ensurePrimarySlot()
 	l.nextToken++
 	tok := l.nextToken
@@ -960,10 +1030,67 @@ func (w *windowRuntime) retirePrimaryGestureInternal(plan *teardownPlan, deliver
 	w.interact.primary.gesture = gestureState{}
 }
 
+func (w *windowRuntime) beginNormalUp() (id string, gs gestureState, needDirty bool) {
+	gs = w.interact.primary.gesture
+	id = gs.id
+	if id == "" {
+		return "", gestureState{}, false
+	}
+	up := normalUpState{
+		active:      true,
+		dragStarted: gs.dragStarted,
+		token:       gs.token,
+		id:          id,
+		dragStart:   gs.dragStart,
+	}
+	switch gs.unlock.kind {
+	case unlockSplit:
+		if gs.unlock.split != nil && gs.unlock.split.drag.token == gs.token {
+			up.split = gs.unlock.split.drag
+			up.hasSplit = true
+			if up.split.dividerID != "" {
+				needDirty = true
+			}
+			gs.unlock.split.drag = splitAdjustment{}
+		}
+	case unlockTable:
+		if gs.unlock.table != nil && gs.unlock.table.drag.token == gs.token {
+			up.table = gs.unlock.table.drag
+			up.hasTable = true
+			gs.unlock.table.drag = tableResize{}
+		}
+	case unlockSlider, unlockRangeSlider:
+		if st := w.states[id]; st != nil && gs.unlock.slider != nil && st.comp == gs.unlock.slider {
+			up.slider = gs.unlock.slider
+			up.sliderThumb = st.thumb
+			st.clearSliderDrag()
+		}
+	default:
+		if st := w.states[id]; st != nil {
+			st.clearSliderDrag()
+		}
+	}
+	if st := w.states[id]; st != nil {
+		st.setPressed(false)
+	}
+	if w.endSelectingInternal(id) {
+		needDirty = true
+	}
+	w.interact.primary.gesture = gestureState{}
+	w.interact.normalUp = up
+	return id, gs, needDirty
+}
+
+func (l *interactionLedger) finishNormalUp(tok gestureToken) {
+	if l.normalUp.active && (tok == 0 || l.normalUp.token == tok) {
+		l.normalUp = normalUpState{}
+	}
+}
+
 func (w *windowRuntime) retireCompositionInternal(plan *teardownPlan) {
 	if w.composing {
 		fn := w.focusedNode()
-		if w.compositedHostForwarder(fn) != nil {
+		if fn != nil && !w.closedHosts[fn.id] && w.compositedHostForwarder(fn) != nil {
 			plan.hostCompositionID = fn.id
 			plan.hostCompositionSt = w.hosts[fn.id]
 		} else {
@@ -986,7 +1113,7 @@ func (w *windowRuntime) retireHostHoverInternal(plan *teardownPlan) {
 	if st == nil {
 		st = w.hosts[id]
 	}
-	if st != nil && w.hosts[id] == st && w.hostIsComposited(platform.HostWebView) {
+	if st != nil && w.hosts[id] == st && !w.closedHosts[id] && w.hostIsComposited(platform.HostWebView) {
 		plan.hostLeaveID = id
 		plan.hostLeaveSt = st
 	}
@@ -995,6 +1122,7 @@ func (w *windowRuntime) retireHostHoverInternal(plan *teardownPlan) {
 // retireCommitInvalidatedCaptureInternal unlocks an invalidated capture during
 // commit boundary 1 in pure memory and freezes any deliverable DragEnd payload.
 func (w *windowRuntime) retireCommitInvalidatedCaptureInternal(prev *frame, nextNode *node, cancelState *elemState) (frozen frozenDragEnd, hasFrozen bool, needDirty bool, pressPaintID string) {
+	w.interact.normalUp = normalUpState{}
 	gs := w.interact.primary.gesture
 	id := gs.id
 	if id == "" {
@@ -1004,10 +1132,9 @@ func (w *windowRuntime) retireCommitInvalidatedCaptureInternal(prev *frame, next
 	if prev != nil {
 		old = prev.byID.get(id)
 	}
-	selDirty := w.endSelectingInternal(id)
-	relayout := w.unlockGestureMemory(id, cancelState, gs.unlock, gs.token)
 	if old != nil && old.onDrag != nil && !w.closed && !w.hidden && !w.frozenTrayPanel() {
-		// Commit invalidation delivers legacy OnDrag(DragEnd) (or frozen Split/Slider end).
+		// Commit invalidation delivers legacy OnDrag(DragEnd) (or frozen control end).
+		// Freeze control session state before unlockGestureMemory clears it.
 		var freezeOK, handled bool
 		if gs.dragStarted {
 			frozen, freezeOK, handled = w.freezeDragEndForUnlock(id, gs, prev, cancelState, false)
@@ -1039,6 +1166,8 @@ func (w *windowRuntime) retireCommitInvalidatedCaptureInternal(prev *frame, next
 		}
 		hasFrozen = freezeOK
 	}
+	selDirty := w.endSelectingInternal(id)
+	relayout := w.unlockGestureMemory(id, cancelState, gs.unlock, gs.token)
 	if nextNode != nil && (old.pressStyle() || nextNode.pressStyle()) {
 		pressPaintID = id
 	}
@@ -1057,6 +1186,7 @@ func (w *windowRuntime) retireButtonCaptureInternal(btn platform.MouseButton) te
 	case platform.ButtonMiddle:
 		w.interact.middlePress = ""
 	case platform.ButtonLeft:
+		w.interact.normalUp = normalUpState{}
 		w.clearTitleBarGesture()
 		if w.interact.scroll.id != "" {
 			w.interact.scroll = scrollbarDragState{}
@@ -1079,6 +1209,7 @@ func (w *windowRuntime) retireButtonCaptureInternal(btn platform.MouseButton) te
 // frame-schedule-free Stage 1 retirement for teardown boundaries.
 func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 	var plan teardownPlan
+	w.interact.normalUp = normalUpState{}
 	w.cancelTextClickInternal()
 
 	switch reason {
@@ -1146,7 +1277,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 			if st == nil {
 				st = w.hosts[id]
 			}
-			if st != nil && w.hosts[id] == st && w.hostIsComposited(platform.HostWebView) {
+			if st != nil && w.hosts[id] == st && !w.closedHosts[id] && w.hostIsComposited(platform.HostWebView) {
 				var x, y float32
 				if w.presented != nil {
 					if n := w.presented.byID.get(id); n != nil && n.wv != nil {

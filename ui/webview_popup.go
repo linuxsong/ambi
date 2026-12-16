@@ -128,7 +128,7 @@ func (w *windowRuntime) answerWebOptionPopupWith(st *hostState, op *webOptionPop
 	if st.optMenu == op {
 		st.optMenu = nil
 	}
-	if !w.closed && w.hosts[st.id] == st {
+	if !w.closed && !w.closedHosts[st.id] && w.hosts[st.id] == st {
 		cmd := platform.WebViewCommand{
 			Kind:  platform.WebViewCmdOptionSelect,
 			ReqID: op.reqID,
@@ -166,7 +166,7 @@ func (w *windowRuntime) answerWebContextPopupWith(st *hostState, cp *webContextP
 	if st.ctxMenu == cp {
 		st.ctxMenu = nil
 	}
-	if !w.closed && w.hosts[st.id] == st {
+	if !w.closed && !w.closedHosts[st.id] && w.hosts[st.id] == st {
 		cmd := platform.WebViewCommand{
 			Kind:   platform.WebViewCmdContextAction,
 			ReqID:  cp.reqID,

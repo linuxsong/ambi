@@ -443,6 +443,9 @@ func (w *windowRuntime) compositedHostForwarder(n *node) platform.HostInputForwa
 	if n == nil || n.kind != kindWebView || n.disabled || n.isHidden() || n.wv == nil || n.wv.stopped {
 		return nil
 	}
+	if w.closedHosts[n.id] || w.hosts[n.id] == nil {
+		return nil
+	}
 	if w.isModalBlocked() {
 		return nil
 	}
@@ -462,35 +465,6 @@ func (w *windowRuntime) compositedHostForwarder(n *node) platform.HostInputForwa
 func hostLocalPoint(n *node, p Point) (float32, float32) {
 	r := n.wv.spec.Rect
 	return p.X - r.X, p.Y - r.Y
-}
-
-func (w *windowRuntime) releaseHostCapture() {
-	id := w.interact.host.captureID
-	st := w.interact.host.captureSt
-	btn := w.interact.host.captureBtn
-	if id == "" {
-		w.interact.clearHostRetained()
-		return
-	}
-	w.interact.clearHostCapture()
-	w.interact.clearHostRetained()
-	if st == nil {
-		st = w.hosts[id]
-	}
-	if st == nil || w.hosts[id] != st || !w.hostIsComposited(platform.HostWebView) {
-		return
-	}
-	fwd, ok := w.plat.(platform.HostInputForwarder)
-	if !ok {
-		return
-	}
-	ev := platform.PointerEvent{Kind: platform.PointerUp, Button: btn}
-	if w.presented != nil {
-		if n := w.presented.byID.get(id); n != nil && n.wv != nil {
-			ev.X, ev.Y = hostLocalPoint(n, w.interact.pointerPos)
-		}
-	}
-	fwd.HostPointer(id, ev)
 }
 
 func (w *windowRuntime) leaveHostHover(mods platform.Modifiers) {

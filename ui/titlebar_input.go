@@ -69,8 +69,15 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 		}
 		dismissed := w.dismissedIn == w.presented && len(w.dismissed) > 0
 		if e.Clicks == 2 && !dismissed && !first.IsZero() && !at.Before(first) && at.Sub(first) <= w.app.doubleClickInterval() {
+			f := w.presented
+			hideGen := w.hideGeneration
+			wasActive := w.winActive.value
 			w.cancelTitleBarPress()
-			if w.inputRevoked() || w.buttonCanceled(e.Button) {
+			if w.inputRevoked() || w.buttonCanceled(e.Button) ||
+				w.titleBar != t || t.moveArmed ||
+				w.captureID() != "" || w.interact.dnd != nil || w.interact.scroll.id != "" ||
+				w.presented != f || w.hideGeneration != hideGen || (wasActive && !w.winActive.value) {
+				w.clearTitleBarGesture()
 				return
 			}
 			t.window.TitleBarGesture(platform.TitleBarDoubleClick, p.X, p.Y)
@@ -98,16 +105,28 @@ func (w *windowRuntime) moveFromTitleBar(p Point) bool {
 	if dx*dx+dy*dy < th*th {
 		return false
 	}
-	w.updateHover(w.presented, p)
-	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) {
+	f := w.presented
+	hideGen := w.hideGeneration
+	wasActive := w.winActive.value
+	w.updateHover(f, p)
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) ||
+		w.titleBar != t || !t.moveArmed || w.presented != f ||
+		w.hideGeneration != hideGen || (wasActive && !w.winActive.value) {
+		w.clearTitleBarGesture()
 		return true
 	}
 	w.cancelTitleBarPress()
-	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) {
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) ||
+		w.titleBar != t || t.moveArmed ||
+		w.captureID() != "" || w.interact.dnd != nil || w.interact.scroll.id != "" ||
+		w.presented != f || w.hideGeneration != hideGen || (wasActive && !w.winActive.value) {
+		w.clearTitleBarGesture()
 		return true
 	}
 	w.hideTooltip()
-	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) {
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) ||
+		w.titleBar != t || t.moveArmed {
+		w.clearTitleBarGesture()
 		return true
 	}
 	t.window.BeginMove()

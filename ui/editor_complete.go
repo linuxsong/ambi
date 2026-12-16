@@ -141,8 +141,10 @@ func (w *windowRuntime) showCompletions(r *CompletionRequest, items []Completion
 	// reuses the row IDs, so also cancel any press on the previous list.
 	listID := joinID(n.id, "completions")
 	if capID := w.captureID(); capID != "" && onOrIn(capID, listID) {
-		plan := w.retireAllInternal(retireCompletionReplace)
-		w.applyTeardownPaintOnly(&plan)
+		if tok := w.interact.activeTokenFor(capID); tok != 0 {
+			plan := w.retireAllInternal(retireCompletionReplace)
+			w.applyTeardownPaintOnly(&plan)
+		}
 	}
 	c.result++
 	c.items, c.text, c.sel, c.stale = items, r.Text, -1, false

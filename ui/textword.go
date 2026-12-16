@@ -91,6 +91,7 @@ func (e *editState) selectClicks(clicks int, multiline, secure bool) selectUnit 
 // the unit [start, end) the press selected, as in NSTextView, Qt and
 // Chromium (D1361). A press that selected all of a field keeps all of it.
 type selectUnit struct {
+	token      gestureToken
 	id         string // the pressed field; "" while a press selects characters
 	paragraph  bool   // by paragraphs, not words
 	start, end int
@@ -104,7 +105,7 @@ func (u selectUnit) matches(e *editState) bool {
 // Keep the stale press until release so a later move cannot fall back to
 // character selection in the new document.
 func (w *windowRuntime) staleUnit(n *node, ed *editState) bool {
-	return w.interact.selectUnit.id == n.id && !w.interact.selectUnit.matches(ed)
+	return w.interact.matchesSelectUnit(n.id) && !w.interact.selectUnit.matches(ed)
 }
 
 // extendUnit extends the selection u made to the word or paragraph of the

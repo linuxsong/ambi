@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,7 @@ var (
 	overlayHookMu           sync.Mutex
 	overlayViolations       []string
 	overlayHits             = make(map[string]int64)
+	overlayAlwaysHits       = make(map[string]int64)
 	overlayMidHookFn        func(sc *scratch, tag string)
 )
 
@@ -51,6 +53,12 @@ func testOverlayHit(tag string) {
 	overlayHookMu.Unlock()
 }
 
+func testOverlayAlwaysHit(tag string) {
+	overlayHookMu.Lock()
+	overlayAlwaysHits[tag]++
+	overlayHookMu.Unlock()
+}
+
 func testOverlayFail(tag string) {
 	if !overlayGuardActive.Load() {
 		return
@@ -72,6 +80,7 @@ func resetOverlayStats() {
 	overlayHookMu.Lock()
 	overlayViolations = nil
 	clear(overlayHits)
+	clear(overlayAlwaysHits)
 	overlayHookMu.Unlock()
 }
 
@@ -136,7 +145,6 @@ func fieldNameFromCapExpr(e ast.Expr) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	// Check selector root (sc.uRowDiff, sc.uBuckets, sc.mask.Pix, etc.).
 	if root, ok := sel.X.(*ast.Ident); ok && root.Name == "sc" {
 		return sel.Sel.Name, true
 	}
@@ -224,7 +232,6 @@ func instrumentUnionHybridSource(srcPath string) ([]byte, []string, error) {
 				return true
 			}
 			for _, stmt := range blk.List {
-				// 1. Mid-calculation barrier right before sortFloat64s(ys) in rasterUnionLeftOnlyRow.
 				if fnName == "rasterUnionLeftOnlyRow" {
 					if es, ok := stmt.(*ast.ExprStmt); ok {
 						if call, ok := es.X.(*ast.CallExpr); ok {
@@ -240,7 +247,6 @@ func instrumentUnionHybridSource(srcPath string) ([]byte, []string, error) {
 						}
 					}
 				}
-				// 2. Append capacity guards in BlockStmt statements.
 				if wantApp != nil {
 					if as, ok := stmt.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
 						if lhsId, ok := as.Lhs[0].(*ast.Ident); ok {
@@ -268,7 +274,6 @@ func instrumentUnionHybridSource(srcPath string) ([]byte, []string, error) {
 						}
 					}
 				}
-				// 3. Reallocation `if cap(...) < ... { ... = make(...) }` guards.
 				if wantMake {
 					if ifs, ok := stmt.(*ast.IfStmt); ok && ifs.Body != nil {
 						if bin, ok := ifs.Cond.(*ast.BinaryExpr); ok && bin.Op == token.LSS {
@@ -380,6 +385,134 @@ func instrumentUnionWindowedSource(srcPath string) ([]byte, []string, error) {
 	return applySplices(src, splices), tags, nil
 }
 
+func instrumentTilesSource(srcPath string) ([]byte, []string, error) {
+	src, err := os.ReadFile(srcPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, srcPath, src, parser.ParseComments)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var splices []astSplice
+	var tags []string
+	seq := 0
+
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil || fn.Name.Name != "rasterizeTileMask" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			blk, ok := n.(*ast.BlockStmt)
+			if !ok {
+				return true
+			}
+			for _, stmt := range blk.List {
+				ifs, ok := stmt.(*ast.IfStmt)
+				if !ok || ifs.Body == nil {
+					continue
+				}
+				bin, ok := ifs.Cond.(*ast.BinaryExpr)
+				if !ok || bin.Op != token.LSS {
+					continue
+				}
+				fieldName, isCap := fieldNameFromCapExpr(bin.X)
+				if !isCap || fieldName != "mask.Pix" {
+					continue
+				}
+				seq++
+				splices = append(splices, astSplice{
+					pos:  fset.Position(stmt.Pos()).Offset,
+					seq:  seq,
+					text: `testOverlayHit("check:rasterizeTileMask:mask.Pix")` + "\n\t\t",
+				})
+				tags = append(tags, "hit:check:rasterizeTileMask:mask.Pix")
+
+				seq++
+				splices = append(splices, astSplice{
+					pos:  fset.Position(ifs.Body.Lbrace).Offset + 1,
+					seq:  seq,
+					text: "\n\t\t\ttestOverlayAlwaysHit(\"alloc:rasterizeTileMask:mask.Pix\")\n\t\t\ttestOverlayFail(\"make:rasterizeTileMask:mask.Pix\")",
+				})
+				tags = append(tags, "make:rasterizeTileMask:mask.Pix")
+			}
+			return true
+		})
+	}
+	return applySplices(src, splices), tags, nil
+}
+
+func isScratchesGetExpr(e ast.Expr) bool {
+	if ta, ok := e.(*ast.TypeAssertExpr); ok {
+		e = ta.X
+	}
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	root, ok := sel.X.(*ast.Ident)
+	return ok && root.Name == "scratches" && sel.Sel.Name == "Get"
+}
+
+func instrumentRasterSource(srcPath string) ([]byte, []string, error) {
+	src, err := os.ReadFile(srcPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, srcPath, src, parser.ParseComments)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var splices []astSplice
+	var tags []string
+	seq := 0
+
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		switch fn.Name.Name {
+		case "applyClipPolysWithScratch":
+			seq++
+			splices = append(splices, astSplice{
+				pos:  fset.Position(fn.Body.Lbrace).Offset + 1,
+				seq:  seq,
+				text: "\n\ttestOverlayAlwaysHit(\"enter:applyClipPolysWithScratch\")",
+			})
+			tags = append(tags, "hit:enter:applyClipPolysWithScratch")
+		case "applyClipPolys":
+			for _, stmt := range fn.Body.List {
+				as, ok := stmt.(*ast.AssignStmt)
+				if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+					continue
+				}
+				lhs, ok := as.Lhs[0].(*ast.Ident)
+				if !ok || lhs.Name != "sc2" || !isScratchesGetExpr(as.Rhs[0]) {
+					continue
+				}
+				seq++
+				splices = append(splices, astSplice{
+					pos:  fset.Position(stmt.Pos()).Offset,
+					seq:  seq,
+					text: "testOverlayAlwaysHit(\"borrow:applyClipPolys:scratches.Get\")\n\t",
+				})
+				tags = append(tags, "hit:borrow:applyClipPolys:scratches.Get")
+			}
+		}
+	}
+	return applySplices(src, splices), tags, nil
+}
+
 func TestTilesParallelOverlayZeroGrowthAndMidBarriers(t *testing.T) {
 	if runtime.GOOS == "js" {
 		t.Skip("overlay subprocess verification requires non-wasm runtime")
@@ -394,6 +527,8 @@ func TestTilesParallelOverlayZeroGrowthAndMidBarriers(t *testing.T) {
 	}
 	hybridPath := filepath.Join(pkgDir, "union_hybrid.go")
 	winPath := filepath.Join(pkgDir, "union_windowed.go")
+	tilesPath := filepath.Join(pkgDir, "tiles.go")
+	rasterPath := filepath.Join(pkgDir, "raster.go")
 
 	hybridOut, hybridTags, err := instrumentUnionHybridSource(hybridPath)
 	if err != nil {
@@ -403,10 +538,17 @@ func TestTilesParallelOverlayZeroGrowthAndMidBarriers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("instrument union_windowed.go: %v", err)
 	}
+	tilesOut, tilesTags, err := instrumentTilesSource(tilesPath)
+	if err != nil {
+		t.Fatalf("instrument tiles.go: %v", err)
+	}
+	rasterOut, rasterTags, err := instrumentRasterSource(rasterPath)
+	if err != nil {
+		t.Fatalf("instrument raster.go: %v", err)
+	}
 
-	// Ensure AST instrumentation matched all expected slice sites and mid barriers.
 	allTags := make(map[string]int)
-	for _, tg := range append(hybridTags, winTags...) {
+	for _, tg := range append(append(append(hybridTags, winTags...), tilesTags...), rasterTags...) {
 		allTags[tg]++
 	}
 	requiredInstrumentation := []string{
@@ -439,6 +581,10 @@ func TestTilesParallelOverlayZeroGrowthAndMidBarriers(t *testing.T) {
 		"make:fillUnionSingle:uLeftBuckets",
 		"make:rasterUnionGridCell:uRowDiff",
 		"make:integrateCrossings:uMinBot",
+		"hit:check:rasterizeTileMask:mask.Pix",
+		"make:rasterizeTileMask:mask.Pix",
+		"hit:borrow:applyClipPolys:scratches.Get",
+		"hit:enter:applyClipPolysWithScratch",
 	}
 	for _, req := range requiredInstrumentation {
 		if allTags[req] == 0 {
@@ -449,11 +595,20 @@ func TestTilesParallelOverlayZeroGrowthAndMidBarriers(t *testing.T) {
 	tmpDir := t.TempDir()
 	hybridDst := filepath.Join(tmpDir, "union_hybrid.go")
 	winDst := filepath.Join(tmpDir, "union_windowed.go")
-	if err := os.WriteFile(hybridDst, hybridOut, 0o600); err != nil {
-		t.Fatalf("write instrumented hybrid: %v", err)
-	}
-	if err := os.WriteFile(winDst, winOut, 0o600); err != nil {
-		t.Fatalf("write instrumented windowed: %v", err)
+	tilesDst := filepath.Join(tmpDir, "tiles.go")
+	rasterDst := filepath.Join(tmpDir, "raster.go")
+	for _, pair := range []struct {
+		dst  string
+		data []byte
+	}{
+		{hybridDst, hybridOut},
+		{winDst, winOut},
+		{tilesDst, tilesOut},
+		{rasterDst, rasterOut},
+	} {
+		if err := os.WriteFile(pair.dst, pair.data, 0o600); err != nil {
+			t.Fatalf("write instrumented %s: %v", pair.dst, err)
+		}
 	}
 
 	overlayDoc := struct {
@@ -462,6 +617,8 @@ func TestTilesParallelOverlayZeroGrowthAndMidBarriers(t *testing.T) {
 		Replace: map[string]string{
 			hybridPath: hybridDst,
 			winPath:    winDst,
+			tilesPath:  tilesDst,
+			rasterPath: rasterDst,
 		},
 	}
 	overlayBytes, err := json.Marshal(overlayDoc)
@@ -477,24 +634,61 @@ func TestTilesParallelOverlayZeroGrowthAndMidBarriers(t *testing.T) {
 	if paintRaceDetector() {
 		args = append(args, "-race")
 	}
-	args = append(args, "-v", "-run", "^TestTilesParallelOverlayActiveSuite$", ".")
+	args = append(args, "-v", "-run", "^TestParWorkspaceOverlaySubprocess$", ".")
 	cmd := exec.Command("go", args...)
 	cmd.Dir = pkgDir
 	cmd.Env = append(os.Environ(), "AMBI_PAINT_OVERLAY_ACTIVE=1")
 	out, err := cmd.CombinedOutput()
+	outStr := string(out)
 	if err != nil {
-		t.Fatalf("overlay verification failed: %v\n%s", err, string(out))
+		t.Fatalf("overlay verification failed: %v\n%s", err, outStr)
 	}
-	t.Logf("overlay active suite output:\n%s", string(out))
+	if strings.Contains(outStr, "no tests to run") || strings.Contains(outStr, "--- SKIP:") {
+		t.Fatalf("overlay suite skipped or matched no tests:\n%s", outStr)
+	}
+	expectedPasses := []string{
+		"--- PASS: TestParWorkspaceOverlaySubprocess/Overlay_MaskAlloc_InstallProbe",
+		"--- PASS: TestParWorkspaceOverlaySubprocess/Overlay_T1_64Way_ClipMid",
+		"--- PASS: TestParWorkspaceOverlaySubprocess/Overlay_T2_32Way_DualRound_MainMid",
+		"--- PASS: TestParWorkspaceOverlaySubprocess/Overlay_T3_MultiPoly_Reuse",
+		"--- PASS: TestParWorkspaceOverlaySubprocess/Overlay_T5_InvalidClip_ZeroBorrow",
+		"--- PASS: TestParWorkspaceOverlaySubprocess/Overlay_T6_ZeroGrowth_Clean_Win_Cross_Exact",
+		"--- PASS: TestParWorkspaceOverlaySubprocess",
+	}
+	for _, wantLine := range expectedPasses {
+		if !strings.Contains(outStr, wantLine) {
+			t.Fatalf("overlay output missing expected pass %q:\n%s", wantLine, outStr)
+		}
+	}
+	t.Logf("overlay active suite output:\n%s", outStr)
 }
 
-func TestTilesParallelOverlayActiveSuite(t *testing.T) {
+func TestParWorkspaceOverlaySubprocess(t *testing.T) {
 	if os.Getenv("AMBI_PAINT_OVERLAY_ACTIVE") != "1" {
 		t.Skip("runs only inside instrumented -overlay test subprocess")
 	}
 
-	// 1. Overlay-T1: 64-way clipped synchronous clipMid barrier inside rasterUnionLeftOnlyRow (128 live scratches <= 32 MiB, 0 growth).
-	func() {
+	t.Run("Overlay_MaskAlloc_InstallProbe", func(t *testing.T) {
+		resetOverlayStats()
+		overlayGuardActive.Store(false)
+		sh := makeDenseGridTestShape(600, 4, 4, 240, 120)
+		reg := image.Rect(0, 0, 256, 128)
+		tl := NewTiles(sh, reg)
+		defer tl.Discard()
+		if tl.grid == nil {
+			t.Fatal("expected grid for mask alloc probe")
+		}
+		emptySC := &scratch{}
+		_ = tl.rasterizeTileMask(emptySC, nil, 0, 0, 0)
+		overlayHookMu.Lock()
+		hits := overlayAlwaysHits["alloc:rasterizeTileMask:mask.Pix"]
+		overlayHookMu.Unlock()
+		if hits != 1 {
+			t.Fatalf("tiles.go mask.Pix alloc branch instrumentation failed to install/trigger: hits=%d", hits)
+		}
+	})
+
+	t.Run("Overlay_T1_64Way_ClipMid", func(t *testing.T) {
 		prev := runtime.GOMAXPROCS(64)
 		defer runtime.GOMAXPROCS(prev)
 		defer func() {
@@ -516,8 +710,8 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 		live := make(map[*scratch]wsRole, 128)
 		var mainMidHits, clipMidHits, liveMainAtBar, liveClipAtBar, distinctAtBar, observedAtBar int
 		var errs []string
-		var barCount atomic.Int32
-		barReady := make(chan struct{})
+		clipBarrier := newParSyncBarrier(64)
+		defer clipBarrier.cancel()
 
 		testParScratchHook = func(stage parScratchStage, sc *scratch, isClip bool, _ int32) {
 			mu.Lock()
@@ -535,6 +729,7 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 			if !ok {
 				errs = append(errs, "overlay T1 mid hit with untracked scratch")
 				mu.Unlock()
+				clipBarrier.cancel()
 				return
 			}
 			cur := snapshotScratchFields(sc)
@@ -552,7 +747,7 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 			clipMidHits++
 			mu.Unlock()
 
-			if n := barCount.Add(1); n == 64 {
+			okBar := clipBarrier.await(15*time.Second, func() {
 				mu.Lock()
 				sum, lm, lc := 0, 0, 0
 				for s, r := range live {
@@ -568,15 +763,11 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 				distinctAtBar = len(live)
 				observedAtBar = sum
 				mu.Unlock()
-				close(barReady)
-			} else {
-				select {
-				case <-barReady:
-				case <-time.After(15 * time.Second):
-					mu.Lock()
-					errs = append(errs, "overlay T1 clipMid barrier timed out")
-					mu.Unlock()
-				}
+			})
+			if !okBar {
+				mu.Lock()
+				errs = append(errs, "overlay T1 clipMid barrier timed out or canceled")
+				mu.Unlock()
 			}
 		}
 
@@ -586,17 +777,29 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 		overlayGuardActive.Store(false)
 		overlayMidHookFn = nil
 		testParScratchHook = nil
+		clipBarrier.cancel()
 
 		if len(errs) > 0 {
 			t.Fatalf("overlay T1 errors: %v", errs)
 		}
 		assertOverlayCleanAndHit(t, "Overlay-T1", []string{
+			"check:rasterizeTileMask:mask.Pix",
 			"rasterUnionRows:uRowEvents",
 			"rasterUnionLeftOnlyRow:uYs_init2",
 			"rasterUnionLeftOnlyRow:uYs",
 			"fillUnionSingle:uLeftEvents",
 			"fillUnionSingle:uLeftNext",
 		})
+		overlayHookMu.Lock()
+		allocHits := overlayAlwaysHits["alloc:rasterizeTileMask:mask.Pix"]
+		clipEnterHits := overlayAlwaysHits["enter:applyClipPolysWithScratch"]
+		overlayHookMu.Unlock()
+		if allocHits != 0 {
+			t.Fatalf("overlay T1 triggered mask alloc %d times, want 0", allocHits)
+		}
+		if clipEnterHits != 64 {
+			t.Fatalf("overlay T1 expected 64 applyClipPolysWithScratch calls, got %d", clipEnterHits)
+		}
 		if nPar != 64 || mainMidHits != 64 || clipMidHits != 64 ||
 			liveMainAtBar != 64 || liveClipAtBar != 64 || distinctAtBar != 128 ||
 			observedAtBar != 64*plan.totalBytes() || observedAtBar > maxParWorkspaceBytes {
@@ -605,10 +808,9 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 		}
 		t.Logf("Overlay-T1 clipMid barrier: distinct=%d observed=%d (<= %d), 0 growth",
 			distinctAtBar, observedAtBar, maxParWorkspaceBytes)
-	}()
+	})
 
-	// 2. Overlay-T2: 32-way x 64-tile dual-round barrier holding inside 2nd-tile rasterUnionLeftOnlyRow (mainMid).
-	func() {
+	t.Run("Overlay_T2_32Way_DualRound_MainMid", func(t *testing.T) {
 		prev := runtime.GOMAXPROCS(32)
 		defer runtime.GOMAXPROCS(prev)
 		defer func() {
@@ -628,9 +830,12 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 		}
 		var mu sync.Mutex
 		tracked := make(map[*scratch]*wsRec, 32)
-		var r1Count, r2MidCount atomic.Int32
-		r1Ready := make(chan struct{})
-		r2Ready := make(chan struct{})
+		r1Barrier := newParSyncBarrier(32)
+		r2Barrier := newParSyncBarrier(32)
+		defer func() {
+			r1Barrier.cancel()
+			r2Barrier.cancel()
+		}()
 		var observedAtBar, distinctAtBar int
 		var errs []string
 
@@ -647,16 +852,10 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 				c := wr.claims
 				mu.Unlock()
 				if c == 1 {
-					if r1Count.Add(1) == 32 {
-						close(r1Ready)
-					} else {
-						select {
-						case <-r1Ready:
-						case <-time.After(15 * time.Second):
-							mu.Lock()
-							errs = append(errs, "overlay T2 r1 timed out")
-							mu.Unlock()
-						}
+					if !r1Barrier.await(15*time.Second, nil) {
+						mu.Lock()
+						errs = append(errs, "overlay T2 r1 timed out or canceled")
+						mu.Unlock()
 					}
 				} else if c > 2 {
 					mu.Lock()
@@ -673,7 +872,7 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 			if c != 2 {
 				return
 			}
-			if r2MidCount.Add(1) == 32 {
+			okBar := r2Barrier.await(15*time.Second, func() {
 				mu.Lock()
 				sum := 0
 				for s, r := range tracked {
@@ -694,15 +893,11 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 				distinctAtBar = len(tracked)
 				observedAtBar = sum
 				mu.Unlock()
-				close(r2Ready)
-			} else {
-				select {
-				case <-r2Ready:
-				case <-time.After(15 * time.Second):
-					mu.Lock()
-					errs = append(errs, "overlay T2 mainMid barrier timed out")
-					mu.Unlock()
-				}
+			})
+			if !okBar {
+				mu.Lock()
+				errs = append(errs, "overlay T2 mainMid barrier timed out or canceled")
+				mu.Unlock()
 			}
 		}
 
@@ -712,11 +907,14 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 		overlayGuardActive.Store(false)
 		overlayMidHookFn = nil
 		testParScratchHook = nil
+		r1Barrier.cancel()
+		r2Barrier.cancel()
 
 		if len(errs) > 0 {
 			t.Fatalf("overlay T2 errors: %v", errs)
 		}
 		assertOverlayCleanAndHit(t, "Overlay-T2", []string{
+			"check:rasterizeTileMask:mask.Pix",
 			"rasterUnionGridCell:uLocalEvs",
 			"rasterUnionGridCell:uLocalEvNext",
 			"rasterUnionRows:uRowEvents",
@@ -729,10 +927,9 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 		}
 		t.Logf("Overlay-T2 mainMid barrier: distinct=%d observed=%d (<= %d), 0 growth",
 			distinctAtBar, observedAtBar, maxParWorkspaceBytes)
-	}()
+	})
 
-	// 3. Overlay-T3: Multi-polygon clip reuse (4, 240, 4, 240) covering clip uEdges/uNext/uYs zero-growth.
-	func() {
+	t.Run("Overlay_T3_MultiPoly_Reuse", func(t *testing.T) {
 		prev := runtime.GOMAXPROCS(32)
 		defer runtime.GOMAXPROCS(prev)
 		defer overlayGuardActive.Store(false)
@@ -760,6 +957,7 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 			t.Fatalf("overlay T3 expected 64 tiles, got %d", nPar)
 		}
 		assertOverlayCleanAndHit(t, "Overlay-T3", []string{
+			"check:rasterizeTileMask:mask.Pix",
 			"fillUnionSingle:uEdges",
 			"fillUnionSingle:uNext",
 			"fillUnionSingle:uLeftEvents",
@@ -768,10 +966,103 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 			"rasterUnionBandSubSlabs:uYs_init2",
 			"rasterUnionBandSubSlabs:uYs",
 		})
-	}()
+	})
 
-	// 4. Overlay-T6: Clean + Windowed + Crossings + Exact rollback zero-growth with mandatory path coverage.
-	func() {
+	t.Run("Overlay_T5_InvalidClip_ZeroBorrow", func(t *testing.T) {
+		defer func() {
+			testParScratchHook = nil
+			overlayGuardActive.Store(false)
+		}()
+
+		for _, cfg := range []struct {
+			procs    int
+			tilesX   int
+			invalidC [][]Pt
+		}{
+			{5, 5, [][]Pt{nil}},
+			{5, 5, [][]Pt{{{0, 0}, {10, 10}}}},
+			{64, 64, [][]Pt{{{0, 0}, {300, 0}, {300, 64}, {0, 64}}, {}}},
+		} {
+			prev := runtime.GOMAXPROCS(cfg.procs)
+			sh := makeDenseGridTestShape(600, 4, 4, float64(cfg.tilesX*TileSize-8), 56)
+			reg := image.Rect(0, 0, cfg.tilesX*TileSize, TileSize)
+			tlPar := NewTilesClipped(sh, reg, cfg.invalidC)
+			if !tlPar.shouldParallelDraw(0, 0, 0, int32(cfg.tilesX-1)) {
+				tlPar.Discard()
+				runtime.GOMAXPROCS(prev)
+				t.Fatalf("overlay T5 invalid clip (procs=%d) failed parallel admission", cfg.procs)
+			}
+
+			var mainBorrowed, parClipBorrowed atomic.Int32
+			mainBar := newParSyncBarrier(cfg.procs)
+			var barErr atomic.Bool
+			testParScratchHook = func(stage parScratchStage, _ *scratch, isClip bool, _ int32) {
+				if isClip {
+					parClipBorrowed.Add(1)
+					return
+				}
+				switch stage {
+				case parStageAfterGet:
+					mainBorrowed.Add(1)
+				case parStageBeforeTile:
+					if !mainBar.await(15*time.Second, nil) {
+						barErr.Store(true)
+					}
+				}
+			}
+
+			resetOverlayStats()
+			overlayGuardActive.Store(true)
+			nPar := tlPar.Draw(reg, func(int, image.Point, *image.Alpha) {})
+			// Also call direct applyClipPolys with nil and invalid inputs under active guard.
+			probeMask := &image.Alpha{Pix: make([]byte, 64*64), Stride: 64, Rect: image.Rect(0, 0, 64, 64)}
+			applyClipPolys(probeMask, nil, 0, 0, 64, 64)
+			applyClipPolys(probeMask, cfg.invalidC, 0, 0, 64, 64)
+			overlayGuardActive.Store(false)
+
+			testParScratchHook = nil
+			mainBar.cancel()
+			tlPar.Discard()
+			runtime.GOMAXPROCS(prev)
+
+			if barErr.Load() {
+				t.Fatalf("overlay T5 (procs=%d) main barrier timed out", cfg.procs)
+			}
+			if nPar != cfg.tilesX || mainBorrowed.Load() != int32(cfg.procs) || parClipBorrowed.Load() != 0 {
+				t.Fatalf("overlay T5 (procs=%d) borrow check: n=%d main=%d parClip=%d",
+					cfg.procs, nPar, mainBorrowed.Load(), parClipBorrowed.Load())
+			}
+			overlayHookMu.Lock()
+			sharedClipGets := overlayAlwaysHits["borrow:applyClipPolys:scratches.Get"]
+			enterClipCalls := overlayAlwaysHits["enter:applyClipPolysWithScratch"]
+			overlayHookMu.Unlock()
+			if sharedClipGets != 0 || enterClipCalls != 0 {
+				t.Fatalf("overlay T5 (procs=%d) leaked shared/clip scratch borrow: scratches.Get=%d enterClip=%d",
+					cfg.procs, sharedClipGets, enterClipCalls)
+			}
+			assertOverlayCleanAndHit(t, "Overlay-T5", nil)
+		}
+
+		// Positive probe check: valid clip polygon via single-thread applyClipPolys must trigger both
+		// shared scratches.Get and applyClipPolysWithScratch instrumentation sites (guard off for lazy pool).
+		resetOverlayStats()
+		overlayGuardActive.Store(false)
+		validMask := &image.Alpha{Pix: make([]byte, 64*64), Stride: 64, Rect: image.Rect(0, 0, 64, 64)}
+		for i := range validMask.Pix {
+			validMask.Pix[i] = 255
+		}
+		applyClipPolys(validMask, [][]Pt{{{4, 4}, {60, 4}, {60, 60}, {4, 60}}}, 0, 0, 64, 64)
+		overlayHookMu.Lock()
+		posShared := overlayAlwaysHits["borrow:applyClipPolys:scratches.Get"]
+		posEnter := overlayAlwaysHits["enter:applyClipPolysWithScratch"]
+		overlayHookMu.Unlock()
+		if posShared != 1 || posEnter != 1 {
+			t.Fatalf("overlay T5 positive probe did not hit clip borrow sites: shared=%d enter=%d",
+				posShared, posEnter)
+		}
+	})
+
+	t.Run("Overlay_T6_ZeroGrowth_Clean_Win_Cross_Exact", func(t *testing.T) {
 		prev := runtime.GOMAXPROCS(8)
 		defer runtime.GOMAXPROCS(prev)
 		defer overlayGuardActive.Store(false)
@@ -815,6 +1106,7 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 			t.Fatalf("overlay T6 tile counts unexpected: nClean=%d nBow=%d", nClean, nBow)
 		}
 		assertOverlayCleanAndHit(t, "Overlay-T6", []string{
+			"check:rasterizeTileMask:mask.Pix",
 			"rasterUnionGridCell:uLocalEdges",
 			"rasterUnionGridCell:uLocalNext",
 			"rasterUnionRows:uActive",
@@ -829,7 +1121,6 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 			"rasterUnionBandSubSlabsExact:uSlab",
 		})
 
-		// Also verify E > maxWinEdges (40,000 edges per cell) entering winAdmit triggers zero growth across all w*/u* slices.
 		bigWinShape := &Shape{}
 		for k := range 19_980 {
 			xL := 8.2 + float64(k)*0.0004
@@ -852,10 +1143,11 @@ func TestTilesParallelOverlayActiveSuite(t *testing.T) {
 			t.Fatalf("overlay T6 E>maxWinEdges expected >= 2 tiles, got %d", nBigWin)
 		}
 		assertOverlayCleanAndHit(t, "Overlay-T6-E>maxWinEdges", []string{
+			"check:rasterizeTileMask:mask.Pix",
 			"rasterUnionGridCell:uLocalEdges",
 			"rasterUnionBandWindowed:wWinActive",
 			"rasterUnionBandWindowed:wCandEdges",
 			"growSlice",
 		})
-	}()
+	})
 }

@@ -763,8 +763,8 @@ func TestTilesParallelAdmission(t *testing.T) {
 	// 2. 129-point ellipse (filled and stroked) must match v0.1.0-alpha.3 (1c15c5f) exact
 	// allocations & bytes with 0 added allocations vs serial.
 	// Note: elFill spans 12 touched tiles (31 allocs / 39,304 B on 1c15c5f), whereas
-	// elStroke spans 10 touched tiles (27 allocs / 31,720 B on 1c15c5f; ADR §7.8's 28
-	// refers to an 11-tile geometry, each extra non-empty tile adds 2 allocs: Alpha + Pix).
+	// elStroke spans 10 touched tiles (27 allocs / 31,720 B on 1c15c5f; a reference
+	// 11-tile geometry reports 28 allocs because each non-empty tile adds 2 allocs: Alpha + Pix).
 	// Deferring putScratch(sc) directly avoids the 16 B method-value closure of scratches.Put.
 	elFill, elRect := makeEllipseShape129()
 	tlEl := NewTiles(elFill, elRect)
@@ -1247,6 +1247,117 @@ type parFieldRecord struct {
 	cap  int
 }
 
+// parSyncBarrier coordinates N concurrent worker checkpoints safely on both completion
+// and timeout: the first timeout marks canceled and wakes all waiting goroutines before
+// any latecomer can summarize shared state, preventing post-timeout test data races.
+type parSyncBarrier struct {
+	mu       sync.Mutex
+	target   int
+	arrived  int
+	closed   bool
+	canceled bool
+	doneCh   chan struct{}
+}
+
+func newParSyncBarrier(target int) *parSyncBarrier {
+	return &parSyncBarrier{
+		target: target,
+		doneCh: make(chan struct{}),
+	}
+}
+
+func (b *parSyncBarrier) await(timeout time.Duration, onAllArrived func()) bool {
+	b.mu.Lock()
+	if b.canceled || b.closed {
+		b.mu.Unlock()
+		return false
+	}
+	b.arrived++
+	if b.arrived == b.target {
+		b.closed = true
+		if onAllArrived != nil {
+			onAllArrived()
+		}
+		close(b.doneCh)
+		b.mu.Unlock()
+		return true
+	}
+	ch := b.doneCh
+	b.mu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		b.mu.Lock()
+		c := b.canceled
+		b.mu.Unlock()
+		return !c
+	case <-timer.C:
+		b.mu.Lock()
+		if !b.closed {
+			b.closed = true
+			b.canceled = true
+			close(b.doneCh)
+		}
+		c := b.canceled
+		b.mu.Unlock()
+		return !c
+	}
+}
+
+func (b *parSyncBarrier) cancel() {
+	b.mu.Lock()
+	if !b.closed {
+		b.closed = true
+		b.canceled = true
+		close(b.doneCh)
+	}
+	b.mu.Unlock()
+}
+
+func TestTilesParallelSyncBarrierTimeoutRace(t *testing.T) {
+	const workers = 32
+	bar := newParSyncBarrier(workers)
+	shared := make([]*scratch, workers-1)
+	for i := range shared {
+		shared[i] = &scratch{uYs: make([]float64, 0, 16)}
+	}
+	var summaryCalls atomic.Int32
+	var okCount atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers - 1 {
+		go func(idx int) {
+			defer wg.Done()
+			if bar.await(5*time.Millisecond, func() { summaryCalls.Add(1) }) {
+				okCount.Add(1)
+			}
+			// Mutate slices immediately after timeout wakeup to simulate concurrent worker writeback.
+			s := shared[idx]
+			s.uYs = append(s.uYs, float64(idx))
+			s.uLocalEvs = nil
+		}(i)
+	}
+	go func() {
+		defer wg.Done()
+		time.Sleep(30 * time.Millisecond)
+		if bar.await(5*time.Millisecond, func() {
+			summaryCalls.Add(1)
+			for _, s := range shared {
+				_ = cap(s.uYs)
+			}
+		}) {
+			okCount.Add(1)
+		}
+	}()
+	wg.Wait()
+	if summaryCalls.Load() != 0 || okCount.Load() != 0 {
+		t.Fatalf("canceled barrier executed summary/ok unexpectedly: summary=%d ok=%d",
+			summaryCalls.Load(), okCount.Load())
+	}
+}
+
 func sliceBaseAddr[T any](s []T) uintptr {
 	if cap(s) == 0 {
 		return 0
@@ -1548,8 +1659,8 @@ func TestTilesParallelT1Clipped64Way(t *testing.T) {
 		mu.Unlock()
 	}
 
-	var clipBarrierCount atomic.Int32
-	clipBarrierReady := make(chan struct{})
+	clipBarrier := newParSyncBarrier(64)
+	defer clipBarrier.cancel()
 
 	defer func() { testParScratchHook = nil }()
 	testParScratchHook = func(stage parScratchStage, sc *scratch, isClip bool, tileIdx int32) {
@@ -1582,7 +1693,7 @@ func TestTilesParallelT1Clipped64Way(t *testing.T) {
 			}
 			// Hold all 64 workers simultaneously right before clip rasterization while every
 			// worker still owns both its main and clip scratch (128 distinct live workspaces).
-			if n := clipBarrierCount.Add(1); n == 64 {
+			ok := clipBarrier.await(15*time.Second, func() {
 				mu.Lock()
 				sum := 0
 				for s := range active {
@@ -1595,14 +1706,10 @@ func TestTilesParallelT1Clipped64Way(t *testing.T) {
 					maxDistinctAtBarrier = len(active)
 				}
 				mu.Unlock()
-				close(clipBarrierReady)
-			} else {
-				select {
-				case <-clipBarrierReady:
-				case <-time.After(15 * time.Second):
-					recordErr("T1 clip barrier timed out")
-					return
-				}
+			})
+			if !ok {
+				recordErr("T1 clip barrier timed out or canceled")
+				return
 			}
 			mu.Lock()
 			beforeClipTile++
@@ -1720,9 +1827,12 @@ func TestTilesParallelT2DualRoundDelayedWriteback(t *testing.T) {
 		mu.Unlock()
 	}
 
-	var r1Count, r2Count atomic.Int32
-	r1Ready := make(chan struct{})
-	r2Ready := make(chan struct{})
+	r1Barrier := newParSyncBarrier(32)
+	r2Barrier := newParSyncBarrier(32)
+	defer func() {
+		r1Barrier.cancel()
+		r2Barrier.cancel()
+	}()
 	var r2ObservedBytes, r2Distinct int
 
 	defer func() { testParScratchHook = nil }()
@@ -1740,17 +1850,11 @@ func TestTilesParallelT2DualRoundDelayedWriteback(t *testing.T) {
 			mu.Unlock()
 			switch claimNo {
 			case 1:
-				if r1Count.Add(1) == 32 {
-					close(r1Ready)
-				} else {
-					select {
-					case <-r1Ready:
-					case <-time.After(15 * time.Second):
-						recordErr("T2 round-1 barrier timed out")
-					}
+				if !r1Barrier.await(15*time.Second, nil) {
+					recordErr("T2 round-1 barrier timed out or canceled")
 				}
 			case 2:
-				if r2Count.Add(1) == 32 {
+				ok := r2Barrier.await(15*time.Second, func() {
 					mu.Lock()
 					sum := 0
 					for s, w := range tracked {
@@ -1769,13 +1873,9 @@ func TestTilesParallelT2DualRoundDelayedWriteback(t *testing.T) {
 					r2ObservedBytes = sum
 					r2Distinct = len(tracked)
 					mu.Unlock()
-					close(r2Ready)
-				} else {
-					select {
-					case <-r2Ready:
-					case <-time.After(15 * time.Second):
-						recordErr("T2 round-2 barrier timed out")
-					}
+				})
+				if !ok {
+					recordErr("T2 round-2 barrier timed out or canceled")
 				}
 			default:
 				recordErr("T2 worker processed more than 2 tiles")
@@ -1871,6 +1971,7 @@ func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
 	}
 	var mu sync.Mutex
 	active := make(map[*scratch]trackedT3, 64)
+	mainWorkers := make(map[*scratch]int, 32)
 	var prepMain, prepClip, putTotal, maxLive int
 	var errList []string
 
@@ -1895,6 +1996,10 @@ func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
 			}
 			if sum > maxLive {
 				maxLive = sum
+			}
+		case parStageBeforeTile:
+			if !isClip {
+				mainWorkers[sc]++
 			}
 		case parStageAfterTile:
 			cur := snapshotScratchFields(sc)
@@ -1923,9 +2028,11 @@ func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
 	if len(errList) > 0 {
 		t.Fatalf("T3 hook errors: %v", errList)
 	}
-	if nPar != 64 || prepMain != prepClip || putTotal != prepMain+prepClip || maxLive > maxParWorkspaceBytes {
-		t.Fatalf("T3 failed: n=%d prep=(%d,%d) put=%d maxLive=%d",
-			nPar, prepMain, prepClip, putTotal, maxLive)
+	claimedWorkers := len(mainWorkers)
+	if nPar != 64 || claimedWorkers <= 1 || prepMain != claimedWorkers || prepClip != claimedWorkers ||
+		putTotal != 2*claimedWorkers || maxLive > maxParWorkspaceBytes {
+		t.Fatalf("T3 failed: n=%d claimedWorkers=%d prep=(%d,%d) put=%d maxLive=%d",
+			nPar, claimedWorkers, prepMain, prepClip, putTotal, maxLive)
 	}
 
 	runtime.GOMAXPROCS(1)
@@ -2043,6 +2150,7 @@ func TestTilesParallelT4HistoryPoolIsolation(t *testing.T) {
 
 	var mu sync.Mutex
 	var maxGetMain, maxGetClip int
+	var getMainHits, getClipHits atomic.Int64
 	var getErr atomic.Bool
 	defer func() { testParScratchHook = nil }()
 	testParScratchHook = func(stage parScratchStage, sc *scratch, isClip bool, _ int32) {
@@ -2055,14 +2163,18 @@ func TestTilesParallelT4HistoryPoolIsolation(t *testing.T) {
 		}
 		mu.Lock()
 		if isClip {
+			getClipHits.Add(1)
 			if b > plan1.clip.bytes {
 				getErr.Store(true)
 			}
 			if b > maxGetClip {
 				maxGetClip = b
 			}
-		} else if b > maxGetMain {
-			maxGetMain = b
+		} else {
+			getMainHits.Add(1)
+			if b > maxGetMain {
+				maxGetMain = b
+			}
 		}
 		mu.Unlock()
 	}
@@ -2084,7 +2196,12 @@ func TestTilesParallelT4HistoryPoolIsolation(t *testing.T) {
 	if getErr.Load() {
 		t.Fatal("parScratches.Get() returned oversized scratch violating <= 4,624 B / plan invariant")
 	}
-	t.Logf("T4 pool isolation: maxGetMain=%d maxGetClip=%d (<= %d)", maxGetMain, maxGetClip, wantKeepBytes)
+	if getMainHits.Load() < 4 || getClipHits.Load() < 2 {
+		t.Fatalf("T4 failed to exercise parallel parScratches.Get: mainHits=%d clipHits=%d",
+			getMainHits.Load(), getClipHits.Load())
+	}
+	t.Logf("T4 pool isolation: mainHits=%d clipHits=%d maxGetMain=%d maxGetClip=%d (<= %d)",
+		getMainHits.Load(), getClipHits.Load(), maxGetMain, maxGetClip, wantKeepBytes)
 }
 
 func TestTilesParallelT5InvalidClipZeroBorrow(t *testing.T) {
@@ -2141,14 +2258,34 @@ func TestTilesParallelT5InvalidClipZeroBorrow(t *testing.T) {
 			t.Fatalf("T5 invalid clip metadata mismatch (procs=%d): touched=%d bytes=%d clipV=%d",
 				cfg.procs, tlPar.Touched(), tlPar.Bytes(), tlPar.clipVerts())
 		}
+		if !tlPar.shouldParallelDraw(0, 0, 0, int32(cfg.tilesX-1)) {
+			runtime.GOMAXPROCS(prev)
+			t.Fatalf("T5 invalid clip (procs=%d) failed parallel admission check", cfg.procs)
+		}
 
-		var clipBorrowed, clipTiled atomic.Int32
+		// Ensure all procs workers borrow their own main scratch before returning nil for invalid clip,
+		// so T5 deterministically proves parallel main execution without flaking to 1 fast worker.
+		var mainBorrowed, mainPrepared, clipBorrowed, clipTiled atomic.Int32
+		mainBar := newParSyncBarrier(cfg.procs)
+		defer mainBar.cancel()
+		var barTimedOut atomic.Bool
 		testParScratchHook = func(stage parScratchStage, _ *scratch, isClip bool, _ int32) {
 			if isClip {
 				if stage == parStageAfterGet || stage == parStageAfterPrepare {
 					clipBorrowed.Add(1)
 				}
 				clipTiled.Add(1)
+				return
+			}
+			switch stage {
+			case parStageAfterGet:
+				mainBorrowed.Add(1)
+			case parStageAfterPrepare:
+				mainPrepared.Add(1)
+			case parStageBeforeTile:
+				if !mainBar.await(15*time.Second, nil) {
+					barTimedOut.Store(true)
+				}
 			}
 		}
 		nonNilCB := 0
@@ -2158,13 +2295,19 @@ func TestTilesParallelT5InvalidClipZeroBorrow(t *testing.T) {
 			}
 		})
 		testParScratchHook = nil
+		mainBar.cancel()
 		parBytes := tlPar.Bytes()
 		tlPar.Discard()
 		runtime.GOMAXPROCS(prev)
 
-		if nPar != wantTouched || nonNilCB != 0 || clipBorrowed.Load() != 0 || clipTiled.Load() != 0 {
-			t.Fatalf("T5 invalid clip (procs=%d) failed: n=%d nonNilCB=%d clipBorrowed=%d clipTiled=%d",
-				cfg.procs, nPar, nonNilCB, clipBorrowed.Load(), clipTiled.Load())
+		if barTimedOut.Load() {
+			t.Fatalf("T5 (procs=%d) main barrier timed out", cfg.procs)
+		}
+		if nPar != wantTouched || nonNilCB != 0 ||
+			mainBorrowed.Load() != int32(cfg.procs) || mainPrepared.Load() != int32(cfg.procs) ||
+			clipBorrowed.Load() != 0 || clipTiled.Load() != 0 {
+			t.Fatalf("T5 invalid clip (procs=%d) failed: n=%d nonNilCB=%d main=(%d,%d) clip=(%d,%d)",
+				cfg.procs, nPar, nonNilCB, mainBorrowed.Load(), mainPrepared.Load(), clipBorrowed.Load(), clipTiled.Load())
 		}
 
 		// Compare settled contract with serial execution.
@@ -2195,20 +2338,45 @@ func TestTilesParallelT6WindowedCleanExactCrossingsZeroGrowth(t *testing.T) {
 		cleanShape.add(Pt{x0, 0}, Pt{x0 + 3.0, 0}, Pt{x0 + 4.0, 256}, Pt{x0 + 1.0, 256})
 	}
 	cleanRect := image.Rect(0, 0, 256, 256)
-	runAndAssertNoRealloc := func(name string, sh *Shape, r image.Rectangle) {
+	runAndAssertNoRealloc := func(name string, sh *Shape, r image.Rectangle, wantMinWorkers int) {
 		tl := NewTiles(sh, r)
 		defer tl.Discard()
+		c0, c1 := int32(0), int32(ceilDiv(r.Dx())-1)
+		k0, k1 := 0, ceilDiv(r.Dy())-1
+		if !tl.shouldParallelDraw(k0, k1, c0, c1) {
+			t.Fatalf("%s unexpectedly failed parallel admission", name)
+		}
 		var mu sync.Mutex
 		tracked := make(map[*scratch][]parFieldRecord)
+		workerClaims := make(map[*scratch]int)
+		var puts int
 		var errs []string
+		// Coordinate first wantMinWorkers distinct workers so multi-worker execution cannot flake to 1 worker under host load.
+		workerBar := newParSyncBarrier(wantMinWorkers)
+		defer workerBar.cancel()
+
 		defer func() { testParScratchHook = nil }()
 		testParScratchHook = func(stage parScratchStage, sc *scratch, isClip bool, _ int32) {
-			mu.Lock()
-			defer mu.Unlock()
 			switch stage {
 			case parStageAfterPrepare:
+				mu.Lock()
 				tracked[sc] = snapshotScratchFields(sc)
+				mu.Unlock()
+			case parStageBeforeTile:
+				mu.Lock()
+				workerClaims[sc]++
+				isFirstClaim := workerClaims[sc] == 1
+				arrivedCount := len(workerClaims)
+				mu.Unlock()
+				if isFirstClaim && arrivedCount <= wantMinWorkers {
+					if !workerBar.await(15*time.Second, nil) {
+						mu.Lock()
+						errs = append(errs, name+" worker start barrier canceled/timed out")
+						mu.Unlock()
+					}
+				}
 			case parStageAfterTile, parStageBeforePut:
+				mu.Lock()
 				if base, ok := tracked[sc]; ok {
 					cur := snapshotScratchFields(sc)
 					for i := range base {
@@ -2218,6 +2386,11 @@ func TestTilesParallelT6WindowedCleanExactCrossingsZeroGrowth(t *testing.T) {
 						}
 					}
 				}
+				mu.Unlock()
+			case parStageAfterTrim:
+				mu.Lock()
+				puts++
+				mu.Unlock()
 			}
 		}
 		gotPix := make([]byte, r.Dx()*r.Dy())
@@ -2228,17 +2401,19 @@ func TestTilesParallelT6WindowedCleanExactCrossingsZeroGrowth(t *testing.T) {
 			}
 		})
 		testParScratchHook = nil
+		workerBar.cancel()
 		if len(errs) > 0 {
-			t.Fatalf("%s realloc errors: %v", name, errs)
+			t.Fatalf("%s realloc/barrier errors: %v", name, errs)
 		}
-		if n < 2 {
-			t.Fatalf("%s expected parallel tiles >= 2, got %d", name, n)
+		if n < 2 || len(tracked) < wantMinWorkers || puts != len(tracked) {
+			t.Fatalf("%s failed parallel execution invariant: n=%d workersUsed=%d (< %d) puts=%d",
+				name, n, len(tracked), wantMinWorkers, puts)
 		}
 		if want := Coverage(sh, r); want == nil || !bytes.Equal(gotPix, want.Pix) {
 			t.Fatalf("%s pixel output mismatch vs Coverage", name)
 		}
 	}
-	runAndAssertNoRealloc("T6_clean", cleanShape, cleanRect)
+	runAndAssertNoRealloc("T6_clean", cleanShape, cleanRect, 4)
 
 	// 2. Windowed + uCrossings + Exact rollback in parallel tiles.
 	bowShape := &Shape{}
@@ -2257,7 +2432,7 @@ func TestTilesParallelT6WindowedCleanExactCrossingsZeroGrowth(t *testing.T) {
 	}
 	bowShape.add(Pt{40.0, 128.75}, Pt{44.0, 128.75}, Pt{42.0, 128.95})
 	bowShape.add(Pt{40.0, 128.75}, Pt{42.0, 128.95}, Pt{44.0, 128.75})
-	runAndAssertNoRealloc("T6_windowed_exact", bowShape, image.Rect(0, 0, TileSize, 256))
+	runAndAssertNoRealloc("T6_windowed_exact", bowShape, image.Rect(0, 0, TileSize, 256), 4)
 
 	// 3. E > maxWinEdges (40,000 edges in a cell) containing an interior winAdmit sub-band: verifies no growth on win* caps.
 	bigWinShape := &Shape{}
@@ -2273,7 +2448,7 @@ func TestTilesParallelT6WindowedCleanExactCrossingsZeroGrowth(t *testing.T) {
 		y0 := 128.08 + float64(k%8)*0.10
 		bigWinShape.add(Pt{x, y0}, Pt{x + 0.8, y0}, Pt{x + 0.4, y0 + 0.12})
 	}
-	runAndAssertNoRealloc("T6_E_over_maxWinEdges", bigWinShape, image.Rect(0, 0, TileSize, 256))
+	runAndAssertNoRealloc("T6_E_over_maxWinEdges", bigWinShape, image.Rect(0, 0, TileSize, 256), 3)
 }
 
 func TestTilesParallelT7PanicRecoveryBalanced(t *testing.T) {

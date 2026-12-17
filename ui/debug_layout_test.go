@@ -201,7 +201,7 @@ func TestDebugLayoutVisualEncodingAndNoiseReduction(t *testing.T) {
 					Child(Div().ID("thin").Width(40).Height(1)).
 					Child(Div().ID("hidden_box").Size(30).Hidden(true)).
 					Child(Div().ID("anchor").Size(20).
-						Child(Anchored(Div().ID("popup").Width(60).Height(24))))
+						Child(Anchored(Div().ID("popup").Width(60).Height(24).Child(Text("pop").ID("pop_txt")))))
 			})
 		}
 
@@ -236,11 +236,12 @@ func TestDebugLayoutVisualEncodingAndNoiseReduction(t *testing.T) {
 		allQuads := debugSceneQuads(hAll)
 
 		// Verify card bounds, padding 4-strips, clipped viewport, zero markers, sub-2px thin strip, and hidden skip.
-		var cardBox, clipPad, zeroBoth, zeroH, zeroW, thinBox, hiddenBox, layerBox Rect
+		var cardBox, clipPad, insideBox, zeroBoth, zeroH, zeroW, thinBox, hiddenBox, layerBox, popupLeafBox Rect
 		hAll.do(func() {
 			f := hAll.w.presented
 			cardBox = f.byID.get("root/card").bounds
 			clipPad = f.byID.get("root/clipped").paddingBox()
+			insideBox = f.byID.get("root/clipped/inside").bounds
 			zeroBoth = f.byID.get("root/zero_both").bounds
 			zeroH = f.byID.get("root/zero_h").bounds
 			zeroW = f.byID.get("root/zero_w").bounds
@@ -249,19 +250,39 @@ func TestDebugLayoutVisualEncodingAndNoiseReduction(t *testing.T) {
 			for _, c := range f.root.children {
 				if c.windowSpace() {
 					layerBox = c.bounds
+					if len(c.children) > 0 {
+						popupLeafBox = c.children[0].bounds
+					}
 				}
 			}
 		})
 
 		toSR := func(r Rect) scene.Rect { return scene.Rect{X: r.X, Y: r.Y, W: r.Width, H: r.Height} }
+		borderIndex := func(r scene.Rect, col scene.Color) int {
+			for i, q := range allQuads {
+				if q.Bounds == r && q.Fill.A == 0 && q.BorderWidth == debugBorderPx && debugColorNear(q.BorderColor, col) {
+					return i
+				}
+			}
+			return -1
+		}
 		if !findBorderQuad(allQuads, toSR(cardBox), debugColorContainer) {
 			t.Errorf("missing container border at %v", cardBox)
 		}
-		if !findBorderQuad(allQuads, toSR(clipPad), debugColorClip) {
+		clipIdx := borderIndex(toSR(clipPad), debugColorClip)
+		insideIdx := borderIndex(toSR(insideBox), debugColorContainer)
+		if clipIdx < 0 {
 			t.Errorf("missing clip viewport border at %v", clipPad)
+		} else if insideIdx < 0 || clipIdx <= insideIdx {
+			t.Errorf("clip viewport border (idx=%d) must be emitted after child border (idx=%d)", clipIdx, insideIdx)
 		}
-		if !findBorderQuad(allQuads, toSR(layerBox), debugColorLayer) {
+		layerIdx := borderIndex(toSR(layerBox), debugColorLayer)
+		if layerIdx < 0 {
 			t.Errorf("missing layer root border at %v", layerBox)
+		} else if !popupLeafBox.Empty() {
+			if childIdx := borderIndex(toSR(popupLeafBox), debugColorLeaf); childIdx >= 0 && layerIdx <= childIdx {
+				t.Errorf("layer root border (idx=%d) must be emitted after child border (idx=%d)", layerIdx, childIdx)
+			}
 		}
 		if !findFillQuad(allQuads, scene.Rect{X: zeroBoth.X, Y: zeroBoth.Y, W: 4, H: 4}, debugColorZero) {
 			t.Errorf("missing 4x4 zero-size marker at (%v,%v)", zeroBoth.X, zeroBoth.Y)

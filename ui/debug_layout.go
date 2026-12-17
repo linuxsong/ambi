@@ -215,23 +215,28 @@ func (b *builder) paintDebugLayoutNode(
 	}
 
 	nextParentBox := parentBox
+	deferLayerBorder := false
 	if bounds.Empty() {
 		if flags&debugLayoutZeroSize != 0 {
 			emitDebugZeroSize(sc, bounds, visClip, b.scale)
 		}
 	} else if flags&debugLayoutBounds != 0 {
-		duplicateWrapper := n.kind == kindDiv &&
-			n.id == "" &&
-			!hasClipBox &&
-			!n.windowSpace() &&
-			!n.private &&
-			n.style.padding == ([4]float32{}) &&
-			!parentBox.Empty() &&
-			bounds == parentBox
-		if !duplicateWrapper {
-			col := debugBoundsColor(n, dim)
-			emitDebugBorder(sc, bounds, visClip, b.scale, col)
+		if n.windowSpace() && !n.private {
+			deferLayerBorder = true
 			nextParentBox = bounds
+		} else {
+			duplicateWrapper := n.kind == kindDiv &&
+				n.id == "" &&
+				!hasClipBox &&
+				!n.windowSpace() &&
+				!n.private &&
+				n.style.padding == ([4]float32{}) &&
+				!parentBox.Empty() &&
+				bounds == parentBox
+			if !duplicateWrapper {
+				emitDebugBorder(sc, bounds, visClip, b.scale, debugBoundsColor(n, dim))
+				nextParentBox = bounds
+			}
 		}
 	}
 
@@ -239,45 +244,46 @@ func (b *builder) paintDebugLayoutNode(
 		return
 	}
 
-	if flags&debugLayoutClip != 0 && hasClipBox && !padBox.Empty() {
-		emitDebugBorder(sc, padBox, visClip, b.scale, debugColorClip)
-	}
+	if len(n.children) > 0 && n.kind != kindText {
+		if n.transform.Scale != 0 {
+			childFlip = Point{}
+		}
 
-	if len(n.children) == 0 || n.kind == kindText {
-		return
-	}
-
-	if n.transform.Scale != 0 {
-		childFlip = Point{}
-	}
-
-	childVisClip := visClip
-	childShift := nodeShift
-	if n.plainScroller() {
-		childVisClip = visClip.Intersect(padBox)
-		childShift = nodeShift.add(n.scrollShift())
-	} else if hasOverflowClip || n.kind == kindTextField {
-		childVisClip = visClip.Intersect(padBox)
-	}
-	if childVisClip.Empty() {
-		return
-	}
-
-	kids := n.children
-	lo, hi := 0, len(kids)
-	if n.order&orderForced == 0 {
-		if order := n.order & orderMask; order != orderNone {
-			childCull := hitExtent{
-				x0: childVisClip.X - childShift.X,
-				y0: childVisClip.Y - childShift.Y,
-				x1: childVisClip.X + childVisClip.Width - childShift.X,
-				y1: childVisClip.Y + childVisClip.Height - childShift.Y,
+		childVisClip := visClip
+		childShift := nodeShift
+		if n.plainScroller() {
+			childVisClip = visClip.Intersect(padBox)
+			childShift = nodeShift.add(n.scrollShift())
+		} else if hasOverflowClip || n.kind == kindTextField {
+			childVisClip = visClip.Intersect(padBox)
+		}
+		if !childVisClip.Empty() {
+			kids := n.children
+			lo, hi := 0, len(kids)
+			if n.order&orderForced == 0 {
+				if order := n.order & orderMask; order != orderNone {
+					childCull := hitExtent{
+						x0: childVisClip.X - childShift.X,
+						y0: childVisClip.Y - childShift.Y,
+						x1: childVisClip.X + childVisClip.Width - childShift.X,
+						y1: childVisClip.Y + childVisClip.Height - childShift.Y,
+					}
+					lo, hi = searchInk(kids, order, childCull)
+				}
 			}
-			lo, hi = searchInk(kids, order, childCull)
+			for _, c := range kids[lo:hi] {
+				b.paintDebugLayoutNode(sc, c, flags, childShift, childFlip, childVisClip, nextParentBox, dim, lifting)
+			}
 		}
 	}
-	for _, c := range kids[lo:hi] {
-		b.paintDebugLayoutNode(sc, c, flags, childShift, childFlip, childVisClip, nextParentBox, dim, lifting)
+
+	// Emit layer root and clip viewport borders in post-order so flush-edge
+	// children (such as zero-padding List/Tree rows) never cover them.
+	if deferLayerBorder {
+		emitDebugBorder(sc, bounds, visClip, b.scale, debugBoundsColor(n, dim))
+	}
+	if flags&debugLayoutClip != 0 && hasClipBox && !padBox.Empty() {
+		emitDebugBorder(sc, padBox, visClip, b.scale, debugColorClip)
 	}
 }
 

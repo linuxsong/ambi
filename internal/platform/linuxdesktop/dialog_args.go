@@ -3,6 +3,7 @@ package linuxdesktop
 
 import (
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -11,17 +12,25 @@ import (
 // dialogCommand picks an external file chooser (zenity, then kdialog) and
 // its arguments. It returns an empty name when none is installed.
 func dialogCommand(o platform.OpenOptions, lookPath func(string) (string, error)) (string, []string) {
+	return dialogCommandWithAttach(o, 0, lookPath)
+}
+
+func dialogCommandWithAttach(o platform.OpenOptions, attachX11ID uint64, lookPath func(string) (string, error)) (string, []string) {
 	if path, err := lookPath("zenity"); err == nil {
-		return path, zenityArgs(o)
+		return path, zenityArgsWithAttach(o, attachX11ID)
 	}
 	if path, err := lookPath("kdialog"); err == nil {
-		return path, kdialogArgs(o)
+		return path, kdialogArgsWithAttach(o, attachX11ID)
 	}
 	return "", nil
 }
 
 // saveDialogCommand is dialogCommand for SaveFile.
 func saveDialogCommand(o platform.SaveOptions, lookPath func(string) (string, error)) (string, []string) {
+	return saveDialogCommandWithAttach(o, 0, lookPath)
+}
+
+func saveDialogCommandWithAttach(o platform.SaveOptions, attachX11ID uint64, lookPath func(string) (string, error)) (string, []string) {
 	start := saveStart(o)
 	if path, err := lookPath("zenity"); err == nil {
 		// zenity 4 always confirms and warns that --confirm-overwrite is
@@ -30,6 +39,9 @@ func saveDialogCommand(o platform.SaveOptions, lookPath func(string) (string, er
 		if o.Title != "" {
 			args = append(args, "--title="+o.Title)
 		}
+		if attachX11ID != 0 {
+			args = append(args, "--attach="+strconv.FormatUint(attachX11ID, 10))
+		}
 		if p := suffixPatterns(o.AllowedSuffixes); len(p) > 0 {
 			args = append(args, "--file-filter="+strings.Join(p, " ")+" | "+strings.Join(p, " "))
 		}
@@ -37,6 +49,9 @@ func saveDialogCommand(o platform.SaveOptions, lookPath func(string) (string, er
 	}
 	if path, err := lookPath("kdialog"); err == nil {
 		var args []string
+		if attachX11ID != 0 {
+			args = append(args, "--attach", strconv.FormatUint(attachX11ID, 10))
+		}
 		if o.Title != "" {
 			args = append(args, "--title", o.Title)
 		}
@@ -81,9 +96,16 @@ func suffixPatterns(suffixes []string) []string {
 }
 
 func zenityArgs(o platform.OpenOptions) []string {
+	return zenityArgsWithAttach(o, 0)
+}
+
+func zenityArgsWithAttach(o platform.OpenOptions, attachX11ID uint64) []string {
 	args := []string{"--file-selection", "--separator=\n"}
 	if o.Title != "" {
 		args = append(args, "--title="+o.Title)
+	}
+	if attachX11ID != 0 {
+		args = append(args, "--attach="+strconv.FormatUint(attachX11ID, 10))
 	}
 	if o.Multiple {
 		args = append(args, "--multiple")
@@ -97,7 +119,14 @@ func zenityArgs(o platform.OpenOptions) []string {
 }
 
 func kdialogArgs(o platform.OpenOptions) []string {
+	return kdialogArgsWithAttach(o, 0)
+}
+
+func kdialogArgsWithAttach(o platform.OpenOptions, attachX11ID uint64) []string {
 	var args []string
+	if attachX11ID != 0 {
+		args = append(args, "--attach", strconv.FormatUint(attachX11ID, 10))
+	}
 	if o.Title != "" {
 		args = append(args, "--title", o.Title)
 	}

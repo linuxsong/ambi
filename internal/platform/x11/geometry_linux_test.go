@@ -859,6 +859,74 @@ func TestX11GeometryWithWM(t *testing.T) {
 			})
 			h.do(wHugeMin.Close)
 		}
+
+		// 7. Parent/child Dialog centering and EWMH modal/utility hints under Openbox WM.
+		wOwner := h.open(platform.WindowOptions{
+			Title: "wm-modal-owner", Width: 560, Height: 380, Resizable: true,
+		}, &recorder{})
+		h.waitFor("WM modal owner mapped", func() bool {
+			return len(first(tx.property(wOwner.id, p.atoms.wmState))) > 0 && wOwner.isMapped()
+		})
+		tx.sync()
+		var ownerOuter x11Rect
+		h.do(func() {
+			po, ok := wOwner.outerOrigin()
+			if !ok {
+				t.Fatal("wOwner outerOrigin() failed")
+			}
+			ext, _ := wOwner.frameExtents()
+			ownerOuter = x11Rect{
+				x:      po.x,
+				y:      po.y,
+				width:  int32(wOwner.currentSize.w) + int32(ext.Left+ext.Right),
+				height: int32(wOwner.currentSize.h) + int32(ext.Top+ext.Bottom),
+			}
+		})
+		wModalDlg := h.open(platform.WindowOptions{
+			Title: "wm-modal-dlg", Width: 280, Height: 180, Resizable: true,
+			Parent: wOwner, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+			TitleBar: platform.TitleBarOverlay,
+		}, &recorder{})
+		h.waitFor("WM modal dialog mapped", func() bool {
+			return len(first(tx.property(wModalDlg.id, p.atoms.wmState))) > 0 && wModalDlg.isMapped()
+		})
+		tx.sync()
+		h.do(func() {
+			if tf := p.property32(wModalDlg.id, xaWMTransientFor, xaWindow); !slices.Equal(tf, []uint64{wOwner.id}) {
+				t.Errorf("WM dialog WM_TRANSIENT_FOR = %v, want [%d]", tf, wOwner.id)
+			}
+			if wt := p.property32(wModalDlg.id, p.atoms.netWMWindowType, xaAtom); !slices.Equal(wt, []uint64{p.atoms.netWMWindowTypeDialog}) {
+				t.Errorf("WM dialog _NET_WM_WINDOW_TYPE = %v, want [%d]", wt, p.atoms.netWMWindowTypeDialog)
+			}
+			if st := p.property32(wModalDlg.id, p.atoms.netWMState, xaAtom); !slices.Contains(st, p.atoms.netWMStateModal) || !slices.Contains(st, p.atoms.netWMStateSkipTaskbar) {
+				t.Errorf("WM dialog _NET_WM_STATE = %v, want MODAL and SKIP_TASKBAR", st)
+			}
+			left, right, _ := wModalDlg.DrawnControls()
+			for _, ctrl := range append(slices.Clone(left), right...) {
+				if ctrl == platform.WindowControlMinimize || ctrl == platform.WindowControlMaximize {
+					t.Errorf("WM dialog DrawnControls leaked %v (left=%v right=%v)", ctrl, left, right)
+				}
+			}
+			if !slices.Contains(left, platform.WindowControlClose) && !slices.Contains(right, platform.WindowControlClose) {
+				t.Errorf("WM dialog DrawnControls missing Close (left=%v right=%v)", left, right)
+			}
+			do, ok := wModalDlg.outerOrigin()
+			if !ok {
+				t.Fatal("wModalDlg outerOrigin() failed")
+			}
+			dExt, _ := wModalDlg.frameExtents()
+			dlgCX := do.x + (int32(wModalDlg.currentSize.w)+int32(dExt.Left+dExt.Right))/2
+			dlgCY := do.y + (int32(wModalDlg.currentSize.h)+int32(dExt.Top+dExt.Bottom))/2
+			ownCX := ownerOuter.x + ownerOuter.width/2
+			ownCY := ownerOuter.y + ownerOuter.height/2
+			// Account for SSD top/bottom frame delta vs pre-map hint.
+			if math.Abs(float64(dlgCX-ownCX)) > 32 || math.Abs(float64(dlgCY-ownCY)) > 48 {
+				t.Errorf("WM modal dialog not centered over owner: dlgCenter=(%d,%d) ownerCenter=(%d,%d) ext=%+v",
+					dlgCX, dlgCY, ownCX, ownCY, dExt)
+			}
+			wModalDlg.Close()
+			wOwner.Close()
+		})
 	})
 }
 

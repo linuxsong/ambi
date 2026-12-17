@@ -476,3 +476,26 @@ func x11ResolveRestorePlacement(
 	}
 	return plan
 }
+
+// x11CenterFrameOverParent centers a child outer frame over parentOuter in X11
+// root coordinates and clamps the result within workArea when workArea is
+// non-empty.
+func x11CenterFrameOverParent(parentOuter, workArea x11Rect, outerW, outerH uint32) x11Point {
+	cw := int32(outerW)
+	ch := int32(outerH)
+	x := int32(math.Round(float64(parentOuter.x) + float64(parentOuter.width-cw)/2.0))
+	y := int32(math.Round(float64(parentOuter.y) + float64(parentOuter.height-ch)/2.0))
+	if workArea.width > 0 && workArea.height > 0 {
+		if cw <= workArea.width {
+			x = max(workArea.x, min(x, workArea.x+workArea.width-cw))
+		} else {
+			x = workArea.x
+		}
+		if ch <= workArea.height {
+			y = max(workArea.y, min(y, workArea.y+workArea.height-ch))
+		} else {
+			y = workArea.y
+		}
+	}
+	return x11Point{x: x, y: y}
+}

@@ -5,6 +5,10 @@ package linuxdesktop
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,9 +19,13 @@ import (
 type testFileChooser struct {
 	portal  fakeOpenURIPortal
 	filters chan dbus.Variant
+	parents chan string
 }
 
-func (f *testFileChooser) OpenFile(sender dbus.Sender, _, _ string, opts map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
+func (f *testFileChooser) OpenFile(sender dbus.Sender, parent, _ string, opts map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
+	if f.parents != nil {
+		f.parents <- parent
+	}
 	f.filters <- opts["filters"]
 	return f.portal.respond(sender, opts, &fakeOpenURIRequest{})
 }
@@ -84,6 +92,216 @@ func TestFileChooserDisconnectAfterRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+type stubParentWindow struct{ platform.Window }
+
+func TestFileChooserParentWindowAndRelease(t *testing.T) {
+	t.Run("portal-receives-resolved-parent-and-releases-once", func(t *testing.T) {
+		for _, method := range []string{"OpenFile", "SaveFile"} {
+			t.Run(method, func(t *testing.T) {
+				startTestSessionBus(t)
+				conn := testBusConn(t)
+				chooser := &testFileChooser{
+					portal:  fakeOpenURIPortal{conn: conn},
+					filters: make(chan dbus.Variant, 1),
+					parents: make(chan string, 1),
+				}
+				exportTestService(t, conn, portalName, portalPath, fileChooserInterface, chooser, 3)
+				t.Setenv("PATH", t.TempDir())
+				posted := make(chan func(), 4)
+				svc := New("wayland", func(fn func()) { posted <- fn })
+				var releases atomic.Int32
+				svc.ResolveParentWindow = func(_ context.Context, parent platform.Window, done func(ParentWindowResult, error)) {
+					if parent == nil {
+						t.Fatal("ResolveParentWindow called with nil parent")
+					}
+					done(ParentWindowResult{
+						PortalID: FormatWaylandParentWindow("export-handle-42"),
+						Release:  func() { releases.Add(1) },
+					}, nil)
+				}
+
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				doneCh := make(chan error, 1)
+				pw := stubParentWindow{}
+				if method == "OpenFile" {
+					svc.OpenFiles(ctx, platform.OpenOptions{Parent: pw}, func(_ []string, err error) { doneCh <- err })
+				} else {
+					svc.SaveFile(ctx, platform.SaveOptions{Parent: pw}, func(_ string, err error) { doneCh <- err })
+				}
+
+				select {
+				case gotParent := <-chooser.parents:
+					if gotParent != "wayland:export-handle-42" {
+						t.Fatalf("portal parent_window = %q, want wayland:export-handle-42", gotParent)
+					}
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for portal request")
+				}
+				if got := releases.Load(); got != 0 {
+					t.Fatalf("parent handle released before portal finished: %d", got)
+				}
+				for {
+					select {
+					case fn := <-posted:
+						fn()
+					case err := <-doneCh:
+						if err != nil {
+							t.Fatal(err)
+						}
+						if got := releases.Load(); got != 1 {
+							t.Fatalf("Release count = %d, want 1", got)
+						}
+						goto next
+					case <-ctx.Done():
+						t.Fatal("timed out waiting for chooser completion")
+					}
+				}
+			next:
+			})
+		}
+	})
+
+	t.Run("nil-parent-never-queries-resolver", func(t *testing.T) {
+		startTestSessionBus(t)
+		conn := testBusConn(t)
+		chooser := &testFileChooser{
+			portal:  fakeOpenURIPortal{conn: conn},
+			filters: make(chan dbus.Variant, 1),
+			parents: make(chan string, 1),
+		}
+		exportTestService(t, conn, portalName, portalPath, fileChooserInterface, chooser, 3)
+		t.Setenv("PATH", t.TempDir())
+		posted := make(chan func(), 4)
+		svc := New("x11", func(fn func()) { posted <- fn })
+		svc.ResolveParentWindow = func(context.Context, platform.Window, func(ParentWindowResult, error)) {
+			t.Fatal("ResolveParentWindow must not be called when Parent is nil")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		doneCh := make(chan error, 1)
+		svc.OpenFiles(ctx, platform.OpenOptions{}, func(_ []string, err error) { doneCh <- err })
+		select {
+		case gotParent := <-chooser.parents:
+			if gotParent != "" {
+				t.Fatalf("portal parent_window = %q, want empty", gotParent)
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for portal request")
+		}
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			case err := <-doneCh:
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for completion")
+			}
+		}
+	})
+
+	t.Run("invalid-parent-error-stops-chooser", func(t *testing.T) {
+		posted := make(chan func(), 2)
+		svc := New("x11", func(fn func()) { posted <- fn })
+		wantErr := errors.New("invalid parent")
+		svc.ResolveParentWindow = func(_ context.Context, _ platform.Window, done func(ParentWindowResult, error)) {
+			done(ParentWindowResult{}, wantErr)
+		}
+		var gotErr error
+		svc.OpenFiles(context.Background(), platform.OpenOptions{Parent: stubParentWindow{}}, func(_ []string, err error) {
+			gotErr = err
+		})
+		fn := <-posted
+		fn()
+		if !errors.Is(gotErr, wantErr) {
+			t.Fatalf("err = %v, want %v", gotErr, wantErr)
+		}
+	})
+
+	t.Run("fallback-zenity-attach-and-release", func(t *testing.T) {
+		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+		dir := t.TempDir()
+		argsFile := filepath.Join(dir, "args")
+		outFile := filepath.Join(dir, "chosen.txt")
+		script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nprintf '%s\\n' '" + outFile + "'\n"
+		if err := os.WriteFile(filepath.Join(dir, "zenity"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+		posted := make(chan func(), 4)
+		svc := New("x11", func(fn func()) { posted <- fn })
+		var releases atomic.Int32
+		svc.ResolveParentWindow = func(_ context.Context, _ platform.Window, done func(ParentWindowResult, error)) {
+			done(ParentWindowResult{
+				PortalID:    FormatX11ParentWindow(0x1234),
+				AttachX11ID: 0x1234,
+				Release:     func() { releases.Add(1) },
+			}, nil)
+		}
+		var gotPaths []string
+		var gotErr error
+		doneCh := make(chan struct{})
+		svc.OpenFiles(context.Background(), platform.OpenOptions{Title: "Attach", Parent: stubParentWindow{}}, func(paths []string, err error) {
+			gotPaths, gotErr = paths, err
+			close(doneCh)
+		})
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			case <-doneCh:
+				if gotErr != nil || len(gotPaths) != 1 || gotPaths[0] != outFile {
+					t.Fatalf("got (%v, %v), want ([%s], nil)", gotPaths, gotErr, outFile)
+				}
+				if got := releases.Load(); got != 1 {
+					t.Fatalf("Release count = %d, want 1", got)
+				}
+				raw, err := os.ReadFile(argsFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(raw), "--attach=4660\n") {
+					t.Fatalf("zenity args missing --attach=4660:\n%s", raw)
+				}
+				return
+			case <-deadline:
+				t.Fatal("timed out waiting for fallback zenity")
+			}
+		}
+	})
+
+	t.Run("services-close-blocks-deferred-resolution", func(t *testing.T) {
+		posted := make(chan func(), 2)
+		svc := New("wayland", func(fn func()) { posted <- fn })
+		var releases atomic.Int32
+		var finishResolve func(ParentWindowResult, error)
+		svc.ResolveParentWindow = func(_ context.Context, _ platform.Window, done func(ParentWindowResult, error)) {
+			finishResolve = done
+		}
+		var gotErr error
+		svc.SaveFile(context.Background(), platform.SaveOptions{Parent: stubParentWindow{}}, func(_ string, err error) {
+			gotErr = err
+		})
+		svc.Close()
+		finishResolve(ParentWindowResult{
+			PortalID: FormatWaylandParentWindow("late"),
+			Release:  func() { releases.Add(1) },
+		}, nil)
+		(<-posted)()
+		if !errors.Is(gotErr, platform.ErrCanceled) {
+			t.Fatalf("err = %v, want ErrCanceled", gotErr)
+		}
+		if got := releases.Load(); got != 1 {
+			t.Fatalf("Release count = %d, want 1", got)
+		}
+	})
 }
 
 func TestFileChooserSnapshotsSuffixes(t *testing.T) {

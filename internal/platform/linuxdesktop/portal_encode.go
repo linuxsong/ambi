@@ -30,6 +30,26 @@ func FormatX11ParentWindow(xid uint64) string {
 	return fmt.Sprintf("x11:%x", xid)
 }
 
+// FormatWaylandParentWindow encodes an exported xdg-foreign handle into the
+// XDG Desktop Portal parent_window identifier ("wayland:<handle>"). Empty or
+// NUL-containing handles return "".
+func FormatWaylandParentWindow(handle string) string {
+	if handle == "" || strings.ContainsRune(handle, 0) {
+		return ""
+	}
+	if strings.HasPrefix(handle, "wayland:") {
+		return handle
+	}
+	return "wayland:" + handle
+}
+
+func sanitizePortalParentWindow(parent string) string {
+	if parent == "" || strings.ContainsRune(parent, 0) {
+		return ""
+	}
+	return parent
+}
+
 // sanitizeSender converts a D-Bus unique connection name (e.g. ":1.42") into
 // the sender component expected by /org/freedesktop/portal/desktop/request/<sender>/<token>.
 func sanitizeSender(uniqueName string) string {

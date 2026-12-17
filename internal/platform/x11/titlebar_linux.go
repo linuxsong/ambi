@@ -138,7 +138,9 @@ func (p *plat) property32(w, prop, expectedType uint64) []uint64 {
 
 func (w *window) updateDecorationControls() {
 	d := w.decoration
-	d.left, d.right = w.p.titleBarSettings.Controls(w.resizable && !d.fullscreen, d.rightToLeft)
+	left, right := w.p.titleBarSettings.Controls(w.resizable && !d.fullscreen, d.rightToLeft)
+	d.left = linuxdesktop.FilterControlsForKind(left, w.kind)
+	d.right = linuxdesktop.FilterControlsForKind(right, w.kind)
 }
 
 func (w *window) SetTitleBarDirection(rightToLeft bool) {
@@ -377,7 +379,7 @@ func (w *window) syncDerivedState(capturePlacement bool) {
 
 func (w *window) BeginMove() {
 	d := w.decoration
-	if d == nil || w.closed || w.hidden || !d.primaryHeld || d.moveResize || d.fullscreen {
+	if d == nil || w.closed || w.hidden || w.modalBlocked || !d.primaryHeld || d.moveResize || d.fullscreen {
 		return
 	}
 	w.beginMoveResize(moveResizeMove)
@@ -395,7 +397,7 @@ func (w *window) beginMoveResize(direction int) {
 }
 
 func (w *window) TitleBarGesture(gesture platform.TitleBarGesture, x, y float32) {
-	if w.decoration == nil || w.closed || w.hidden || !w.isMapped() {
+	if w.decoration == nil || w.closed || w.hidden || w.modalBlocked || !w.isMapped() {
 		return
 	}
 	switch w.p.titleBarSettings.Action(gesture) {
@@ -455,6 +457,10 @@ func (w *window) decorationButton(event *xButtonEvent, x, y float32) bool {
 		return false
 	}
 	d := w.decoration
+	if event.Type == evButtonPress && w.modalBlocked {
+		d.primaryHeld = false
+		return false
+	}
 	d.primaryHeld = event.Type == evButtonPress
 	if !d.primaryHeld {
 		if d.moveResize {
@@ -470,10 +476,12 @@ func (w *window) decorationButton(event *xButtonEvent, x, y float32) bool {
 	}
 	d.moveResize = false
 	d.pressX, d.pressY = event.XRoot, event.YRoot
-	if edge := w.resizeEdgeAt(x, y); edge != 0 {
-		w.clicks.reset()
-		w.beginMoveResize(resizeDirection(edge))
-		return true
+	if !w.modalBlocked {
+		if edge := w.resizeEdgeAt(x, y); edge != 0 {
+			w.clicks.reset()
+			w.beginMoveResize(resizeDirection(edge))
+			return true
+		}
 	}
 	return false
 }

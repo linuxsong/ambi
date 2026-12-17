@@ -21,6 +21,21 @@ func TestPortalRequestPathAndSanitize(t *testing.T) {
 	if got := FormatX11ParentWindow(0); got != "" {
 		t.Fatalf("FormatX11ParentWindow(0) = %q, want empty", got)
 	}
+	if got := FormatWaylandParentWindow("abc123"); got != "wayland:abc123" {
+		t.Fatalf("FormatWaylandParentWindow = %q, want wayland:abc123", got)
+	}
+	if got := FormatWaylandParentWindow("wayland:already"); got != "wayland:already" {
+		t.Fatalf("FormatWaylandParentWindow prefixed = %q, want wayland:already", got)
+	}
+	if got := FormatWaylandParentWindow(""); got != "" {
+		t.Fatalf("FormatWaylandParentWindow(\"\") = %q, want empty", got)
+	}
+	if got := FormatWaylandParentWindow("bad\x00id"); got != "" {
+		t.Fatalf("FormatWaylandParentWindow(NUL) = %q, want empty", got)
+	}
+	if got := sanitizePortalParentWindow("bad\x00parent"); got != "" {
+		t.Fatalf("sanitizePortalParentWindow(NUL) = %q, want empty", got)
+	}
 }
 
 func TestEncodeFileChooserFiltersAndPath(t *testing.T) {

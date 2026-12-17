@@ -123,3 +123,22 @@ func TestResizeEdgeAt(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterControlsForKind(t *testing.T) {
+	all := []platform.WindowControl{
+		platform.WindowControlMinimize,
+		platform.WindowControlMaximize,
+		platform.WindowControlClose,
+	}
+	if got := FilterControlsForKind(all, platform.WindowKindRegular); !slices.Equal(got, all) {
+		t.Fatalf("Regular = %v, want %v", got, all)
+	}
+	for _, kind := range []platform.WindowKind{platform.WindowKindDialog, platform.WindowKindUtility} {
+		if got := FilterControlsForKind(all, kind); !slices.Equal(got, []platform.WindowControl{platform.WindowControlClose}) {
+			t.Fatalf("kind %d = %v, want [Close]", kind, got)
+		}
+	}
+	if got := FilterControlsForKind(nil, platform.WindowKindDialog); got != nil {
+		t.Fatalf("empty = %v, want nil", got)
+	}
+}

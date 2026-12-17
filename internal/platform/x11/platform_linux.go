@@ -3,6 +3,7 @@
 package x11
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -22,26 +23,27 @@ import (
 )
 
 type atoms struct {
-	wmProtocols, wmDeleteWindow, wmChangeState, wmState      uint64
-	netWMName, netWMIconName, netActiveWindow                uint64
-	netWMState, netWMStateHidden                             uint64
-	netMaximizedVert, netMaximizedHorz                       uint64
-	netWMStateSkipTaskbar, netWMStateSkipPager               uint64
-	netWMStateAbove, netWMWindowType, netWMWindowTypeUtility uint64
-	netWorkarea, netCurrentDesktop                           uint64
-	netFullscreen, netSupported, netWMSupport                uint64
-	netWMMoveResize, motifWMHints, gtkWindowMenu             uint64
-	netFrameExtents                                          uint64
-	utf8String, text, textPlainUTF8, textHTML, textHTMLUTF8  uint64
-	clipboard, targets, incr                                 uint64
-	imagePNG, imageBMP, imageJPEG                            uint64
-	passwordHint                                             uint64    // x-kde-passwordManagerHint
-	selection                                                uint64    // property receiving converted selections
-	selectionProps                                           [8]uint64 // rotating selection properties avoiding late-reply collisions
-	xsettings, xsettingsSettings                             uint64    // _XSETTINGS_S<screen>, _XSETTINGS_SETTINGS
-	netWMCMSelection                                         uint64    // _NET_WM_CM_S<screen>
-	manager                                                  uint64
-	xdnd                                                     xdndAtoms
+	wmProtocols, wmDeleteWindow, wmChangeState, wmState            uint64
+	netWMName, netWMIconName, netActiveWindow                      uint64
+	netWMState, netWMStateHidden                                   uint64
+	netMaximizedVert, netMaximizedHorz                             uint64
+	netWMStateSkipTaskbar, netWMStateSkipPager                     uint64
+	netWMStateAbove, netWMStateModal                               uint64
+	netWMWindowType, netWMWindowTypeDialog, netWMWindowTypeUtility uint64
+	netWorkarea, netCurrentDesktop                                 uint64
+	netFullscreen, netSupported, netWMSupport                      uint64
+	netWMMoveResize, motifWMHints, gtkWindowMenu                   uint64
+	netFrameExtents                                                uint64
+	utf8String, text, textPlainUTF8, textHTML, textHTMLUTF8        uint64
+	clipboard, targets, incr                                       uint64
+	imagePNG, imageBMP, imageJPEG                                  uint64
+	passwordHint                                                   uint64    // x-kde-passwordManagerHint
+	selection                                                      uint64    // property receiving converted selections
+	selectionProps                                                 [8]uint64 // rotating selection properties avoiding late-reply collisions
+	xsettings, xsettingsSettings                                   uint64    // _XSETTINGS_S<screen>, _XSETTINGS_SETTINGS
+	netWMCMSelection                                               uint64    // _NET_WM_CM_S<screen>
+	manager                                                        uint64
+	xdnd                                                           xdndAtoms
 }
 
 // XC_* cursor font glyphs indexed by platform.Cursor.
@@ -174,7 +176,7 @@ func newPlatform(loadXI func() *xiAPI) (platform.Platform, error) {
 		held:    make(map[uint32]string),
 	}
 	p.Services = linuxdesktop.New("x11", p.Post)
-	p.Services.ParentWindow = p.portalParentWindow
+	p.Services.ResolveParentWindow = p.resolvePortalParentWindow
 	p.fd = int(x.connectionNumber(dpy))
 	screen := x.defaultScreen(dpy)
 	p.root = x.rootWindow(dpy, screen)
@@ -218,7 +220,9 @@ func (p *plat) internAtoms(screen int32) {
 		netWMStateSkipTaskbar:  in("_NET_WM_STATE_SKIP_TASKBAR"),
 		netWMStateSkipPager:    in("_NET_WM_STATE_SKIP_PAGER"),
 		netWMStateAbove:        in("_NET_WM_STATE_ABOVE"),
+		netWMStateModal:        in("_NET_WM_STATE_MODAL"),
 		netWMWindowType:        in("_NET_WM_WINDOW_TYPE"),
+		netWMWindowTypeDialog:  in("_NET_WM_WINDOW_TYPE_DIALOG"),
 		netWMWindowTypeUtility: in("_NET_WM_WINDOW_TYPE_UTILITY"),
 		netWorkarea:            in("_NET_WORKAREA"),
 		netCurrentDesktop:      in("_NET_CURRENT_DESKTOP"),
@@ -907,18 +911,22 @@ var _ platform.Launcher = (*plat)(nil)
 var _ platform.ShellFiles = (*plat)(nil)
 var _ platform.ShareTarget = (*plat)(nil)
 
-func (p *plat) portalParentWindow() string {
-	var bestID uint64
-	for _, w := range p.windows {
-		if w == nil || w.closed || w.hidden || w.id == 0 {
-			continue
-		}
-		if w.focused {
-			return linuxdesktop.FormatX11ParentWindow(w.id)
-		}
-		if w.id > bestID {
-			bestID = w.id
-		}
+func (p *plat) resolvePortalParentWindow(_ context.Context, parent platform.Window, done func(linuxdesktop.ParentWindowResult, error)) {
+	if parent == nil {
+		done(linuxdesktop.ParentWindowResult{}, nil)
+		return
 	}
-	return linuxdesktop.FormatX11ParentWindow(bestID)
+	w, ok := parent.(*window)
+	if !ok || w == nil || w.p != p || w.closed || w.destroyed || w.id == 0 || w.panel != nil {
+		done(linuxdesktop.ParentWindowResult{}, errors.New("x11: invalid or closed parent window"))
+		return
+	}
+	if w.hidden {
+		done(linuxdesktop.ParentWindowResult{}, nil)
+		return
+	}
+	done(linuxdesktop.ParentWindowResult{
+		PortalID:    linuxdesktop.FormatX11ParentWindow(w.id),
+		AttachX11ID: w.id,
+	}, nil)
 }

@@ -145,7 +145,11 @@ func (w *windowRuntime) answerWebOptionPopupWith(st *hostState, op *webOptionPop
 		w.setFocus(st.id, false)
 	}
 	if !w.closed {
-		w.markDirty()
+		if w.hidden {
+			w.markDirtyNoFrame()
+		} else {
+			w.markDirty()
+		}
 	}
 }
 
@@ -183,23 +187,38 @@ func (w *windowRuntime) answerWebContextPopupWith(st *hostState, cp *webContextP
 		w.setFocus(st.id, false)
 	}
 	if !w.closed {
-		w.markDirty()
+		if w.hidden {
+			w.markDirtyNoFrame()
+		} else {
+			w.markDirty()
+		}
 	}
 }
 
 // cancelWebPopups cancels any open page option menu or context menu on st.
 func (w *windowRuntime) cancelWebPopups(st *hostState) {
-	w.cancelWebPopupsWith(st, nil)
+	w.cancelWebPopupsWhile(st, nil)
 }
 
 func (w *windowRuntime) cancelWebPopupsWith(st *hostState, replySink *[]pendingHostReply) {
-	if st == nil {
+	w.cancelWebPopupsWithWhile(st, replySink, nil)
+}
+
+func (w *windowRuntime) cancelWebPopupsWhile(st *hostState, keepGoing func() bool) {
+	w.cancelWebPopupsWithWhile(st, nil, keepGoing)
+}
+
+func (w *windowRuntime) cancelWebPopupsWithWhile(st *hostState, replySink *[]pendingHostReply, keepGoing func() bool) {
+	if st == nil || w.closed || (keepGoing != nil && !keepGoing()) {
 		return
 	}
 	if st.optMenu != nil {
 		w.answerWebOptionPopupWith(st, st.optMenu, false, -1, true, replySink)
 	}
 	if st.ctxMenu != nil {
+		if w.closed || (keepGoing != nil && !keepGoing()) {
+			return
+		}
 		w.answerWebContextPopupWith(st, st.ctxMenu, false, 0, true, replySink)
 	}
 }
@@ -214,7 +233,7 @@ func (w *windowRuntime) cancelAllWebPopupsWhile(keepGoing func() bool) {
 			return
 		}
 		if st := w.hosts[id]; st != nil {
-			w.cancelWebPopups(st)
+			w.cancelWebPopupsWhile(st, keepGoing)
 		}
 	}
 }

@@ -200,6 +200,7 @@ func (w *windowRuntime) invalidatePendingInputsForHide() {
 	w.hideGeneration++
 	w.activeDispatchAborted = true
 	w.imeCommitPending = false
+	w.pendingModalDismiss = false
 	w.dropNonExternalLeavePendingInputs()
 }
 

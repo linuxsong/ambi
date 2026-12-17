@@ -6920,4 +6920,170 @@ func TestFrameStabilityModalOrthogonalClosure(t *testing.T) {
 				caught, spyT.blockedCalls, len(p2.posts))
 		}
 	})
+
+	t.Run("WebViewTrayPanel_AcrossAppModalCloseAndReopen", func(t *testing.T) {
+		p := &s5Plat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		tr, tpRT, _ := stage5Tray(t, app, newView(func(*Cx) Element {
+			return Div().ID("root").Width(200).Height(140).Child(WebView("wv").Width(160).Height(80))
+		}), nil)
+		st := tpRT.hosts["root/wv"]
+		if len(tpRT.lastHosts) != 1 || tpRT.lastHosts[0].Disabled || st == nil || st.lastSpec.Disabled {
+			t.Fatalf("initial tray WebView state wrong: last=%+v host=%+v", tpRT.lastHosts, st)
+		}
+
+		p.panel.requests = 0
+		m := app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Width: 180, Height: 120}, emptyView())
+		if tr.PanelOpen() || p.panel.requests != 0 || len(tpRT.lastHosts) != 1 || !tpRT.lastHosts[0].Disabled || !st.lastSpec.Disabled {
+			t.Fatalf("modal open did not disable hidden tray host cleanly: open=%v req=%d last=%+v spec=%+v",
+				tr.PanelOpen(), p.panel.requests, tpRT.lastHosts, st.lastSpec)
+		}
+
+		p.panel.requests = 0
+		m.Close()
+		if p.panel.requests != 0 {
+			t.Fatalf("unblocking frozen tray sent unexpected RequestFrame: req=%d", p.panel.requests)
+		}
+
+		tr.OpenPanel()
+		if !tr.PanelOpen() || tpRT.lastHosts[0].Disabled || st.lastSpec.Disabled {
+			t.Fatalf("reopened tray kept disabled host: open=%v last=%+v spec=%+v",
+				tr.PanelOpen(), tpRT.lastHosts, st.lastSpec)
+		}
+	})
+
+	t.Run("ConvergeModalDismiss_PredicateTruncation_And_HiddenGuard", func(t *testing.T) {
+		p := &s5ModalPlat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		// 1. Busy modal sets pendingModalDismiss=true, then same callback calls W.Hide() -> zero hidden frame/request.
+		p0Open1 := true
+		sawPending := false
+		var w1, m1 *Window
+		w1 = app.OpenWindow(WindowOptions{Title: "HideInBusy", Width: 240, Height: 160}, &observedTestView{viewFunc: newView(func(*Cx) Element {
+			col := Div().ID("root").Width(240).Height(160)
+			if p0Open1 {
+				col.Child(Popover("p0").AnchorRect(Rect{X: 10, Y: 10, Width: 140, Height: 60}).
+					OnDismiss(func(*Cx) { p0Open1 = false }).
+					Content(Div().ID("go").Focusable().Width(100).Height(32).OnKeyDown(func(*Cx, KeyEvent) bool {
+						m1.Activate()
+						sawPending = w1.rt.pendingModalDismiss
+						w1.Hide()
+						return true
+					})))
+			}
+			return col
+		})})
+		spy1 := p.s5Wins[0]
+		w1.rt.produceFrame(true)
+		m1 = app.OpenWindow(WindowOptions{Title: "M1", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
+
+		goPt := stage1ElementCenter(t, w1.rt, "root/p0/go")
+		ph1 := (*platformHandler)(w1.rt)
+		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: goPt.X, Y: goPt.Y})
+		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: goPt.X, Y: goPt.Y, Clicks: 1})
+		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: goPt.X, Y: goPt.Y, Clicks: 1})
+		w1.rt.produceFrame(true)
+		if w1.rt.focus != "root/p0/go" || w1.rt.needsFrame {
+			t.Fatalf("HideInBusy initial focus not settled: focus=%q nf=%v", w1.rt.focus, w1.rt.needsFrame)
+		}
+
+		spy1.frameRequests = 0
+		genBefore := w1.rt.gen
+		ph1.Key(platform.KeyEvent{Down: true, Key: "a"})
+		if !sawPending || w1.rt.pendingModalDismiss || w1.rt.gen != genBefore {
+			t.Fatalf("pendingModalDismiss/hide guard failed: sawPending=%v pending=%v gen=%d->%d",
+				sawPending, w1.rt.pendingModalDismiss, genBefore, w1.rt.gen)
+		}
+		reqBefore := spy1.frameRequests
+		w1.rt.convergeModalDismiss()
+		if w1.rt.gen != genBefore || spy1.frameRequests != reqBefore {
+			t.Fatalf("direct hidden convergeModalDismiss leaked frame/request: gen=%d->%d req=%d->%d",
+				genBefore, w1.rt.gen, reqBefore, spy1.frameRequests)
+		}
+		m1.Close()
+
+		// 2. Deferred busy dismissal converges inside convergeModalDismiss and truncates after top OnDismiss closes modal.
+		p0Open2, p1Open, p2Open := true, false, false
+		p1Dis, p2Dis := 0, 0
+		var w2, m2 *Window
+		w2 = app.OpenWindow(WindowOptions{Title: "TruncConverge", Width: 260, Height: 180}, newView(func(*Cx) Element {
+			col := Div().ID("root").Width(260).Height(180)
+			if p0Open2 {
+				col.Child(Popover("p0").AnchorRect(Rect{X: 10, Y: 10, Width: 140, Height: 60}).
+					OnDismiss(func(*Cx) { p0Open2 = false }).
+					Content(Button("go", "Go").Width(100).Height(32).OnClick(func(cx *Cx) {
+						p1Open, p2Open = true, true
+						cx.Notify()
+						m2.Activate()
+					})))
+			}
+			if p1Open {
+				col.Child(Popover("p1").AnchorRect(Rect{X: 10, Y: 80, Width: 90, Height: 40}).
+					OnDismiss(func(*Cx) { p1Open = false; p1Dis++ }).
+					Content(Text("P1")))
+			}
+			if p2Open {
+				col.Child(Popover("p2").AnchorRect(Rect{X: 110, Y: 80, Width: 90, Height: 40}).
+					OnDismiss(func(*Cx) { p2Open = false; p2Dis++; m2.Close() }).
+					Content(Text("P2")))
+			}
+			return col
+		}))
+		w2.rt.produceFrame(true)
+		m2 = app.OpenWindow(WindowOptions{Title: "M2", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
+
+		goPt2 := stage1ElementCenter(t, w2.rt, "root/p0/go")
+		ph2 := (*platformHandler)(w2.rt)
+		ph2.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: goPt2.X, Y: goPt2.Y})
+		ph2.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: goPt2.X, Y: goPt2.Y, Clicks: 1})
+		ph2.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: goPt2.X, Y: goPt2.Y, Clicks: 1})
+		if p2Open || !p1Open || p2Dis != 1 || p1Dis != 0 || w2.rt.pendingModalDismiss || w2.rt.isModalBlocked() {
+			t.Fatalf("convergeModalDismiss predicate truncation failed: pOpen=(%v,%v) dis=(%d,%d) pending=%v blk=%v",
+				p1Open, p2Open, p1Dis, p2Dis, w2.rt.pendingModalDismiss, w2.rt.isModalBlocked())
+		}
+	})
+
+	t.Run("ModalSelfOnChangeEndHide_DisablesHiddenHostsWithoutRequestFrame", func(t *testing.T) {
+		p := &s5ModalPlat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		sliderEnds := 0
+		var win *Window
+		var spy *s5ModalWin
+		win = app.OpenWindow(WindowOptions{Title: "SelfHideHost", Width: 260, Height: 180}, &observedTestView{viewFunc: newView(func(*Cx) Element {
+			return Div().ID("root").Width(260).Height(180).Column().Child(
+				WebView("wv").Width(160).Height(80),
+				Slider("sl", 25, 0, 100).Width(180).OnChangeEnd(func(*Cx, float32) {
+					sliderEnds++
+					win.Hide()
+				}),
+			)
+		})})
+		spy = p.s5Wins[0]
+		win.rt.produceFrame(true)
+
+		slPt := stage1ElementCenter(t, win.rt, "root/sl")
+		ph := (*platformHandler)(win.rt)
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X, Y: slPt.Y})
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: slPt.X, Y: slPt.Y, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X + 20, Y: slPt.Y})
+		win.rt.produceFrame(true)
+
+		spy.frameRequests = 0
+		genBefore := win.rt.gen
+		m := app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Width: 180, Height: 120}, emptyView())
+		defer m.Close()
+
+		if sliderEnds != 1 || !win.rt.hidden || !win.rt.modalBlocked || !spy.modalBlocked ||
+			win.rt.gen != genBefore || !win.rt.needsFrame || (!win.rt.verifyNotify && spy.frameRequests != 0) ||
+			len(win.rt.lastHosts) != 1 || !win.rt.lastHosts[0].Disabled || win.rt.lastHosts[0].Focus {
+			t.Fatalf("self-hide in OnChangeEnd failed: ends=%d hidden=%v blk=(%v,%v) gen=%d->%d req=%d verifyNotify=%v nf=%v hosts=%+v",
+				sliderEnds, win.rt.hidden, win.rt.modalBlocked, spy.modalBlocked, genBefore, win.rt.gen, spy.frameRequests, win.rt.verifyNotify, win.rt.needsFrame, win.rt.lastHosts)
+		}
+	})
 }

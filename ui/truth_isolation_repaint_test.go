@@ -10326,6 +10326,10 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 				t.Fatalf("diagnostic twin tables retained after close: notify=%d comp=%d orders=%d",
 					len(w.notifyTwins), len(w.compTwins), len(w.compOrders))
 			}
+			if w.notifyReported != nil || w.notifyUnstable != nil {
+				t.Fatalf("diagnostic report/unstable maps retained after close: reported=%v unstable=%v",
+					w.notifyReported, w.notifyUnstable)
+			}
 			if len(w.stagedForEaches) != 0 || len(w.stagedSkips) != 0 || len(w.forEaches) != 0 || len(w.skipSlots) != 0 {
 				t.Fatalf("unclosed slot tables: stagedFE=%d stagedSkip=%d fe=%d skip=%d",
 					len(w.stagedForEaches), len(w.stagedSkips), len(w.forEaches), len(w.skipSlots))
@@ -10717,20 +10721,22 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			}
 		})
 
-		// 1b4. verifyNotifyReuse stops checking subsequent views/components if OnError synchronously closes the window.
+		// 1b4. verifyNotifyReuse stops checking subsequent views/components if OnError synchronously closes the window,
+		// and releases populated notifyReported/notifyUnstable diagnostic maps cleanly on close.
 		t.Run("VerifyNotifyReuseOnErrorSyncCloseStopsSubsequentChecks", func(t *testing.T) {
 			for _, closeAt := range []string{"component", "view"} {
 				t.Run(closeAt, func(t *testing.T) {
-					extVal := "v0"
+					extHost := "v0"
+					extExtra := "e0"
 					var sibTick Value[int]
 					var c2Builds, extraViewRenders atomic.Int32
 
 					c1 := &localCallbackComp{buildFn: func(*Cx) Element {
-						return Text(extVal).ID("c1-lbl")
+						return Text(extHost).ID("c1-lbl")
 					}}
 					c2 := &localCallbackComp{buildFn: func(*Cx) Element {
 						c2Builds.Add(1)
-						return Text(extVal).ID("c2-lbl")
+						return Text(extHost).ID("c2-lbl")
 					}}
 					sibView := newView(func(cx *Cx) Element {
 						return Text(fmt.Sprint(sibTick.Get(cx))).ID("sib")
@@ -10745,12 +10751,12 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 						})
 					} else {
 						hostView = newView(func(*Cx) Element {
-							return Text(extVal).ID("host-lbl")
+							return Text(extHost).ID("host-lbl")
 						})
 					}
 					extraView := newView(func(*Cx) Element {
 						extraViewRenders.Add(1)
-						return Text(extVal).ID("extra-lbl")
+						return Text(extExtra).ID("extra-lbl")
 					})
 					root := newView(func(*Cx) Element {
 						return Div().ID("root").Column().Child(
@@ -10777,23 +10783,61 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 						}
 					})
 
-					c2Before := c2Builds.Load()
-					extraBefore := extraViewRenders.Load()
+					// Frame 1: trigger an independent extraView mismatch first (without closing)
+					// so notifyReported is populated while hostView/c1 remain unreported and clean of dedup.
 					h.do(func() {
-						extVal = "v1"
-						armClose.Store(true)
+						extExtra = "e1"
 						sibTick.Set(1)
 					})
 					h.Settle()
 
-					errs := h.Errors()
-					if !rt.closed || len(errs) != 1 || !strings.Contains(errs[0].Error(), "AMBI_VERIFY_NOTIFY:") {
-						t.Fatalf("expected sync close on first AMBI_VERIFY_NOTIFY error with exactly 1 error, got closed=%v errs=%v",
-							rt.closed, errs)
+					var preReported, preUnstable int
+					h.do(func() {
+						preReported = len(rt.notifyReported)
+						if rt.notifyUnstable == nil {
+							rt.notifyUnstable = map[string]bool{}
+						}
+						rt.notifyUnstable["preexisting-unstable"] = true
+						preUnstable = len(rt.notifyUnstable)
+					})
+					if rt.closed || preReported == 0 || preUnstable == 0 {
+						t.Fatalf("frame 1 warmup failed: closed=%v preReported=%d preUnstable=%d errs=%v",
+							rt.closed, preReported, preUnstable, h.Errors())
+					}
+
+					// Frame 2: trigger target component/view first mismatch -> OnError synchronously closes window.
+					errBefore := len(h.Errors())
+					c2Before := c2Builds.Load()
+					extraBefore := extraViewRenders.Load()
+					h.do(func() {
+						extHost = "v1"
+						armClose.Store(true)
+						sibTick.Set(2)
+					})
+					h.Settle()
+
+					newErrs := h.Errors()[errBefore:]
+					if !rt.closed || len(newErrs) != 1 || !strings.Contains(newErrs[0].Error(), "AMBI_VERIFY_NOTIFY:") {
+						t.Fatalf("expected sync close on first target AMBI_VERIFY_NOTIFY error with exactly 1 new error, got closed=%v newErrs=%v",
+							rt.closed, newErrs)
+					}
+					msg := newErrs[0].Error()
+					if closeAt == "component" {
+						if !strings.Contains(msg, "built different") || !strings.Contains(msg, `under "root/bb-host/host-box/a"`) {
+							t.Fatalf("component mismatch error missing built different or target scope: %q", msg)
+						}
+					} else {
+						if !strings.Contains(msg, "rendered different") || !strings.Contains(msg, `under "root/bb-host"`) {
+							t.Fatalf("view mismatch error missing rendered different or target scope: %q", msg)
+						}
 					}
 					if c2Builds.Load() != c2Before || extraViewRenders.Load() != extraBefore {
 						t.Fatalf("verifyNotifyReuse continued checking after window close: c2 %d->%d extraView %d->%d",
 							c2Before, c2Builds.Load(), extraBefore, extraViewRenders.Load())
+					}
+					if rt.notifyReported != nil || rt.notifyUnstable != nil {
+						t.Fatalf("diagnostic maps not cleared to nil on close: reported=%v unstable=%v",
+							rt.notifyReported, rt.notifyUnstable)
 					}
 					assertSlotsClean(t, rt)
 				})
@@ -11006,5 +11050,233 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 					postCalls.Load(), hP.Errors(), hP.w.closed, hP.w.compTx)
 			}
 		})
+	})
+}
+
+func TestTruthIsolationMotionStageCoW(t *testing.T) {
+	t.Run("SlidingLayoutAndEnterSkipStageWriteOnClockOnlyFramesAndIsolateFailures", func(t *testing.T) {
+		var xPos Value[float32]
+		var showCard Value[bool]
+		var hideCard Value[bool]
+		var sibTick Value[int]
+		var failBuild atomic.Bool
+
+		sibView := newView(func(cx *Cx) Element {
+			return Text(fmt.Sprint(sibTick.Get(cx))).ID("sib")
+		})
+		root := newView(func(cx *Cx) Element {
+			col := Div().ID("root").Width(320).Height(200).Column().Child(
+				Embed(sibView),
+				Canvas(func(p *Painter) {
+					if failBuild.Load() {
+						panic("boom cow candidate")
+					}
+					p.FillRect(0, 0, 8, 8, blue)
+				}).ID("fault").Size(8),
+			)
+			if showCard.Get(cx) {
+				row := Div().ID("track").Row().Child(
+					Div().ID("spacer").Width(xPos.Get(cx)).Height(10),
+					Div().ID("card").Width(40).Height(40).Background(red).
+						AnimateLayout().Transition(200*time.Millisecond).Ease(Linear).
+						Enter(Fade).EnterTiming(Timing{Duration: 200 * time.Millisecond, Easing: Linear}).
+						Hidden(hideCard.Get(cx)),
+				)
+				col.Child(row)
+			}
+			return col
+		})
+
+		h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 200, ManualClock: true, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		// Frame 1 (t=0): show card -> enter starts, layout snaps at x=0.
+		h.do(func() { showCard.Set(true) })
+		h.Settle()
+		noErrors(t, h)
+
+		// Advance 20ms then change target X -> both Enter and AnimateLayout are now moving.
+		h.Advance(20 * time.Millisecond)
+		h.do(func() { xPos.Set(80) })
+		h.Settle()
+		noErrors(t, h)
+
+		// Reset motionStageScratch capacity so we can verify zero writes happen during pure clock advance.
+		var genBefore uint64
+		h.do(func() {
+			genBefore = h.w.gen
+			h.w.motionStageScratch = nil
+		})
+		var chkErr string
+		h.Advance(40 * time.Millisecond) // t=60ms -> layout elapsed=40ms/200ms => x=16
+		noErrors(t, h)
+		h.do(func() {
+			ms := h.w.motionStageScratch
+			if h.w.gen <= genBefore {
+				chkErr = fmt.Sprintf("expected frame advance during sliding animation: gen %d->%d", genBefore, h.w.gen)
+				return
+			}
+			if ms == nil || len(ms.anims) != 0 || cap(ms.anims) != 0 || ms.animIdx != nil {
+				chkErr = fmt.Sprintf("clock-only repaintFrame wrote motionStage: ms=%+v cap=%d", ms, cap(ms.anims))
+			}
+		})
+		if chkErr != "" {
+			t.Fatal(chkErr)
+		}
+		if q := quadOf(t, h, red); !close01(q.Bounds.X, 16) {
+			t.Fatalf("sliding card X at t=60ms = %v, want 16", q.Bounds.X)
+		}
+
+		// Also verify full buildPass via unrelated sibling invalidation + clock advance keeps zero stage writes.
+		h.do(func() {
+			genBefore = h.w.gen
+			h.w.motionStageScratch = nil
+			*h.app.clock = h.app.clock.Add(20 * time.Millisecond) // t=80ms -> x=24
+			sibTick.Set(1)
+		})
+		h.Settle()
+		noErrors(t, h)
+		h.do(func() {
+			ms := h.w.motionStageScratch
+			if h.w.gen <= genBefore {
+				chkErr = fmt.Sprintf("expected build frame advance: gen %d->%d", genBefore, h.w.gen)
+				return
+			}
+			if ms == nil || len(ms.anims) != 0 || cap(ms.anims) != 0 || ms.animIdx != nil {
+				chkErr = fmt.Sprintf("clock-only buildPass wrote motionStage: ms=%+v cap=%d", ms, cap(ms.anims))
+			}
+		})
+		if chkErr != "" {
+			t.Fatal(chkErr)
+		}
+		if q := quadOf(t, h, red); !close01(q.Bounds.X, 24) {
+			t.Fatalf("sliding card X at t=80ms = %v, want 24", q.Bounds.X)
+		}
+
+		// Target change writes to motionStage and commits new layout.to.
+		h.do(func() {
+			h.w.motionStageScratch = nil
+			xPos.Set(120)
+		})
+		h.Settle()
+		noErrors(t, h)
+		h.do(func() {
+			ms := h.w.motionStageScratch
+			st := h.w.states["root/track/card"]
+			if ms == nil || cap(ms.anims) == 0 || ms.animIdx == nil || st == nil || st.anim == nil || st.anim.layout.to[0] != 120 {
+				chkErr = fmt.Sprintf("target change did not stage/commit layout target=120: ms=%+v cap=%d anim=%+v", ms, cap(ms.anims), st)
+			}
+		})
+		if chkErr != "" {
+			t.Fatal(chkErr)
+		}
+
+		// Resize (still=true) writes to motionStage and snaps layout.
+		h.do(func() { h.w.motionStageScratch = nil })
+		h.Resize(340, 220, 1)
+		noErrors(t, h)
+		h.do(func() {
+			ms := h.w.motionStageScratch
+			if ms == nil || cap(ms.anims) == 0 || ms.animIdx == nil {
+				chkErr = fmt.Sprintf("resize still frame did not write motionStage: ms=%+v cap=%d", ms, cap(ms.anims))
+			}
+		})
+		if chkErr != "" {
+			t.Fatal(chkErr)
+		}
+
+		// Hidden transition writes to motionStage and clears layout.init / enter.init.
+		h.do(func() {
+			h.w.motionStageScratch = nil
+			hideCard.Set(true)
+		})
+		h.Settle()
+		noErrors(t, h)
+		h.do(func() {
+			ms := h.w.motionStageScratch
+			st := h.w.states["root/track/card"]
+			if ms == nil || cap(ms.anims) == 0 || ms.animIdx == nil || st == nil || st.anim == nil || st.anim.layout.init || st.anim.enter.init {
+				chkErr = fmt.Sprintf("hidden transition did not reset inits via motionStage: ms=%+v cap=%d anim=%+v", ms, cap(ms.anims), st)
+			}
+		})
+		if chkErr != "" {
+			t.Fatal(chkErr)
+		}
+
+		// Failed candidate frame must never pollute committed st.anim.
+		h.do(func() { hideCard.Set(false) })
+		h.Settle()
+		noErrors(t, h)
+		var committedCopy transitions
+		h.do(func() {
+			st := h.w.states["root/track/card"]
+			if st == nil || st.anim == nil {
+				chkErr = "expected committed st.anim after showing card"
+				return
+			}
+			committedCopy = *st.anim
+		})
+		if chkErr != "" {
+			t.Fatal(chkErr)
+		}
+		errCursor := len(h.Errors())
+		failBuild.Store(true)
+		h.do(func() { xPos.Set(160) })
+		h.Settle()
+		failBuild.Store(false)
+		if errs := h.Errors()[errCursor:]; len(errs) == 0 {
+			t.Fatal("expected candidate build failure panic")
+		}
+		h.do(func() {
+			st := h.w.states["root/track/card"]
+			if st == nil || st.anim == nil || *st.anim != committedCopy {
+				chkErr = fmt.Sprintf("failed candidate polluted committed st.anim: got=%+v want=%+v", st.anim, committedCopy)
+				return
+			}
+			if ms := h.w.motionStageScratch; ms != nil && len(ms.anims) != 0 {
+				chkErr = fmt.Sprintf("failed candidate left staged anims in scratch: %d", len(ms.anims))
+			}
+		})
+		if chkErr != "" {
+			t.Fatal(chkErr)
+		}
+	})
+
+	t.Run("HiddenOnFirstFrameThenShownPreservesScaleEffectTransitionMidpoint", func(t *testing.T) {
+		var hide Value[bool]
+		hide.Set(true)
+		root := newView(func(cx *Cx) Element {
+			return Div().ID("root").Width(200).Height(200).Child(
+				Div().ID("fx-card").Width(100).Height(40).Background(red).
+					EffectOrigin(0, 0).AnimateLayout().Transition(100 * time.Millisecond).Ease(Linear).
+					ScaleEffect(0.5).Hidden(hide.Get(cx)),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 200, Height: 200, ManualClock: true, verifyIncremental: true})
+		defer h.Close()
+		noErrors(t, h)
+
+		// Frame 0 was hidden: zero-value transitions must still exist so first show keeps fresh=false.
+		var chkErr string
+		h.do(func() {
+			st := h.w.states["root/fx-card"]
+			if st == nil || st.anim == nil {
+				chkErr = fmt.Sprintf("expected non-nil st.anim after first hidden frame, got %+v", st)
+				return
+			}
+			hide.Set(false)
+		})
+		if chkErr != "" {
+			t.Fatal(chkErr)
+		}
+		h.Settle()
+		noErrors(t, h)
+
+		h.Advance(50 * time.Millisecond)
+		noErrors(t, h)
+		if q := quadOf(t, h, red); !close01(q.Bounds.W, 75) {
+			t.Fatalf("scale midpoint width at +50ms = %v, want 75 (scale=0.75)", q.Bounds.W)
+		}
 	})
 }

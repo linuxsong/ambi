@@ -2621,6 +2621,8 @@ func (w *windowRuntime) clearComponentLifecycleOnClose() {
 	w.skipSlots = nil
 	w.stagedSkips = nil
 	w.notifyTwins = nil
+	w.notifyReported = nil
+	w.notifyUnstable = nil
 	w.compTwins = nil
 	w.compOrders = nil
 	w.motionStageScratch = nil

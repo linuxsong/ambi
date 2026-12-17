@@ -153,8 +153,6 @@ func makeDenseMonotoneRoot2016() ui.Element {
 
 func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 	t.Run("area_dashboard_6frames", func(t *testing.T) {
-		const wantColdScrollRGBASHA256 = "cc6c056bb61de6a4ee27b50a7898da7e8e0168761cb9090ceaff168b74a93769"
-
 		newDash := func() (*ui.Headless, *host) {
 			v := &host{mk: func() ui.Element {
 				return ui.Div().ID("scroll").Column().Width(1160).Height(520).OverflowYScroll().
@@ -172,34 +170,21 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 		wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
 
 		checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
-		rgbaHash := sha256.New()
-		recordFrame := func(label string, stepIdx int) {
+		verifiedFrames := 0
+		recordFrame := func(label string) {
 			t.Helper()
 			if !checkGPU {
 				return
 			}
 			assertChartScreenshotsEqual(t, label, wEn, wDis)
-			img, err := wEn.Screenshot()
-			if err != nil {
-				t.Fatalf("%s screenshot failed: %v", label, err)
-			}
-			var hdr [12]byte
-			binary.LittleEndian.PutUint32(hdr[0:4], uint32(stepIdx))
-			binary.LittleEndian.PutUint32(hdr[4:8], uint32(int32(img.Rect.Dx())))
-			binary.LittleEndian.PutUint32(hdr[8:12], uint32(int32(img.Rect.Dy())))
-			rgbaHash.Write(hdr[:])
-			w, h := img.Rect.Dx(), img.Rect.Dy()
-			for y := range h {
-				off := y * img.Stride
-				rgbaHash.Write(img.Pix[off : off+w*4])
-			}
+			verifiedFrames++
 		}
 
 		rastersPrev := wEn.PathRasterizations()
 		if rastersPrev == 0 {
 			t.Fatal("expected initial 3x3 dashboard render to rasterize paths")
 		}
-		recordFrame("cold_init", 0)
+		recordFrame("cold_init")
 
 		steps := []float32{44, 44, 44, 44, 44}
 		totalColdDelta := 0
@@ -216,19 +201,21 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 			}
 			totalColdDelta += curRasters - rastersPrev
 			rastersPrev = curRasters
-			recordFrame(fmt.Sprintf("cold_step_%d", i+1), i+1)
+			recordFrame(fmt.Sprintf("cold_step_%d", i+1))
 		}
 		if totalColdDelta == 0 {
 			t.Fatal("expected downward scroll to expose and rasterize cold bottom-row tiles")
 		}
 
+		// Compare enabled vs disabled derived-cache frames on the host GPU rather than
+		// pinning a single OS/GPU RGBA digest (system axis fonts and Metal/D3D12/Vulkan
+		// shader rounding legitimately differ across platforms).
 		t.Run("gpu_baseline_rgba", func(t *testing.T) {
 			if !checkGPU {
-				t.Skipf("GPU offscreen RGBA digest skipped (no renderer available): %v", gpuSkipErr)
+				t.Skipf("GPU offscreen RGBA equivalence skipped (no renderer available): %v", gpuSkipErr)
 			}
-			got := hex.EncodeToString(rgbaHash.Sum(nil))
-			if got != wantColdScrollRGBASHA256 {
-				t.Fatalf("nine-grid cold-scroll GPU RGBA SHA-256 = %s, want %s", got, wantColdScrollRGBASHA256)
+			if want := len(steps) + 1; verifiedFrames != want {
+				t.Fatalf("verified GPU frames = %d, want %d", verifiedFrames, want)
 			}
 		})
 	})
@@ -246,13 +233,12 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 		// by 3 steps and include one extra 96-tile intermediate row (step 12), with step 9 mapping to step 20.
 		// Do not equate Scroll32 total wall time directly across tracks; use A/B runs on this same generator.
 		const (
-			wantFrames       = 33
-			wantTotalRGBAPx  = 33 * 2400 * 1360
-			wantBoundsHits   = uint64(32 * 27)
-			wantKeyHits      = uint64(32 * 27)
-			wantInitRasters  = 1157
-			wantInputSHA256  = "0b64ad995370815cab4e8adecf8a60fe9b172c16224d5c938d2efbb171eab69e"
-			want33RGBASHA256 = "945ac6a318476bff71424f6bb86ed376939609a64cd52a458fac0a6fe4952ee0"
+			wantFrames      = 33
+			wantTotalRGBAPx = 33 * 2400 * 1360
+			wantBoundsHits  = uint64(32 * 27)
+			wantKeyHits     = uint64(32 * 27)
+			wantInitRasters = 1157
+			wantInputSHA256 = "0b64ad995370815cab4e8adecf8a60fe9b172c16224d5c938d2efbb171eab69e"
 		)
 		if gotIn := denseMonotoneInputSHA256(); gotIn != wantInputSHA256 {
 			t.Fatalf("monotone input SHA-256 = %s, want %s", gotIn, wantInputSHA256)
@@ -262,18 +248,27 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 			0, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		}
 
-		v := &bareChartHost{mk: makeDenseMonotoneRoot2016}
-		w := ui.NewHeadless(v, ui.HeadlessOptions{Width: denseGridWinW, Height: denseGridWinH, Scale: denseGridScale})
-		t.Cleanup(w.Close)
+		newMonotone := func() *ui.Headless {
+			v := &bareChartHost{mk: makeDenseMonotoneRoot2016}
+			w := ui.NewHeadless(v, ui.HeadlessOptions{Width: denseGridWinW, Height: denseGridWinH, Scale: denseGridScale})
+			t.Cleanup(w.Close)
+			return w
+		}
+
+		w := newMonotone()
+		wDis := newMonotone()
+		uibridge.SetWindowDerivedCacheEnabled(wDis, false)
+		wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
 
 		checkGPU, gpuSkipErr := probeChartGPU(t, w)
-		rgbaHash := sha256.New()
 		totalPixels := 0
 		captureFrame := func(frameIdx int) {
 			t.Helper()
 			if !checkGPU {
 				return
 			}
+			label := fmt.Sprintf("monotone_frame_%d", frameIdx)
+			assertChartScreenshotsEqual(t, label, w, wDis)
 			img, err := w.Screenshot()
 			if err != nil {
 				t.Fatalf("frame %d screenshot failed: %v", frameIdx, err)
@@ -281,15 +276,6 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 			fw, fh := img.Rect.Dx(), img.Rect.Dy()
 			if fw != 2400 || fh != 1360 {
 				t.Fatalf("frame %d size = %dx%d, want 2400x1360", frameIdx, fw, fh)
-			}
-			var hdr [12]byte
-			binary.LittleEndian.PutUint32(hdr[0:4], uint32(frameIdx))
-			binary.LittleEndian.PutUint32(hdr[4:8], uint32(int32(fw)))
-			binary.LittleEndian.PutUint32(hdr[8:12], uint32(int32(fh)))
-			rgbaHash.Write(hdr[:])
-			for y := range fh {
-				off := y * img.Stride
-				rgbaHash.Write(img.Pix[off : off+fw*4])
 			}
 			totalPixels += fw * fh
 		}
@@ -306,6 +292,9 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 		for step := range denseGridScrollCnt {
 			if err := w.Scroll("root/scroll", denseGridScrollStep); err != nil {
 				t.Fatalf("step %d scroll failed: %v", step+1, err)
+			}
+			if err := wDis.Scroll("root/scroll", denseGridScrollStep); err != nil {
+				t.Fatalf("step %d wDis scroll failed: %v", step+1, err)
 			}
 			cur := w.PathRasterizations()
 			stepDeltas[step] = cur - prevRasters
@@ -327,16 +316,14 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 			t.Fatalf("monotone cold raster deltas = %v, want %v", stepDeltas, wantStepDeltas)
 		}
 
+		// Compare enabled vs disabled derived-cache frames on the host GPU rather than
+		// pinning a single OS/GPU RGBA digest across Metal, D3D12 WARP, and Vulkan lavapipe.
 		t.Run("gpu_baseline_rgba_33frames", func(t *testing.T) {
 			if !checkGPU {
-				t.Skipf("GPU 33-frame offscreen RGBA digest skipped (no renderer available): %v", gpuSkipErr)
+				t.Skipf("GPU 33-frame offscreen RGBA equivalence skipped (no renderer available): %v", gpuSkipErr)
 			}
 			if totalPixels != wantTotalRGBAPx {
 				t.Fatalf("total GPU RGBA pixels = %d, want %d (%d frames)", totalPixels, wantTotalRGBAPx, wantFrames)
-			}
-			got := hex.EncodeToString(rgbaHash.Sum(nil))
-			if got != want33RGBASHA256 {
-				t.Fatalf("monotone 33-frame GPU RGBA SHA-256 = %s, want %s", got, want33RGBASHA256)
 			}
 		})
 	})

@@ -2333,14 +2333,14 @@ Run `go run ./internal/cmd/profile-summary <run-subdir>` to print the four-bucke
 
 ### Layout Debug Overlay
 
-Any default build supports overlaying layout bounds on top of the rendered scene via the `AMBI_DEBUG_LAYOUT` environment variable (case-insensitive, trimmed), without rebuilding or changing layout, hit testing, semantics, or idle frame behavior:
+Default builds on platforms supporting process environment variables (desktop macOS/Linux/Windows and iOS Xcode Schemes) support overlaying layout bounds on top of the rendered scene via `AMBI_DEBUG_LAYOUT` (case-insensitive, trimmed), without rebuilding or changing layout, hit testing, semantics, or idle frame behavior:
 
 | Value | Effect |
 | --- | --- |
 | unset / `""` / `0` / `off` | Disabled (default, zero scene primitives added) |
 | `1` | Recommended preset: `bounds,clip,zero` |
 | `all` / `box` | Full box overlay: `bounds,clip,zero,padding` |
-| `bounds` | Outer 1 physical-pixel borders: cyan for `Div` containers, magenta for leaf nodes (`Text`/`Image`/`Icon`/`TextField`/`WebView`), amber for anchored layer roots. Coinciding anonymous pass-through wrappers are deduplicated, and `presentational` subtrees are dimmed |
+| `bounds` | Outer 1 physical-pixel borders: cyan for `Div` containers, magenta for leaf nodes (`Text`/`Image`/`Icon`/`TextField`/`WebView`), amber for anchored layer roots. Coinciding anonymous zero-padding non-clipping `Div` wrappers are deduplicated, and `presentational` subtrees are dimmed |
 | `clip` | Orange viewport borders for scrollable and `OverflowHidden` containers |
 | `zero` | Red collapse markers (`4×4` px dot when both dimensions are `0`, `2 px` strip when one dimension is `0`) for non-hidden zero-size nodes |
 | `padding` | Translucent green 4-strip fills between each node's padding box and content box |

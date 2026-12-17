@@ -2534,14 +2534,14 @@ UI 线程执行。这类任务没完成时窗口算“忙”：`w.Settle()` 和 
 
 ### 布局调试框线叠加
 
-任意默认构建均支持通过 `AMBI_DEBUG_LAYOUT` 环境变量（不区分大小写、自动去除首尾空白）在窗口画面顶层叠加布局调试框线，无需重新编译，也不影响布局尺寸、命中测试、语义树与空闲 0 帧行为：
+在支持进程环境变量的平台（桌面端 macOS/Linux/Windows 及 iOS Xcode Scheme）上，默认构建均支持通过 `AMBI_DEBUG_LAYOUT` 环境变量（不区分大小写、自动去除首尾空白）在窗口画面顶层叠加布局调试框线，无需重新编译，也不影响布局尺寸、命中测试、语义树与空闲 0 帧行为：
 
 | 取值 | 效果 |
 | --- | --- |
 | 未设置 / `""` / `0` / `off` | 关闭（默认，不增加任何场景图元） |
 | `1` | 默认推荐组合：`bounds,clip,zero` |
 | `all` / `box` | 完整盒调试组合：`bounds,clip,zero,padding` |
-| `bounds` | 1 物理像素内边框：容器（`Div`）青色、叶子节点（`Text`/`Image`/`Icon`/`TextField`/`WebView`）洋红、浮层根琥珀黄；自动跳过与父框重合的匿名透传包装容器，并对控件内部 `presentational` 子树降淡显示 |
+| `bounds` | 1 物理像素内边框：容器（`Div`）青色、叶子节点（`Text`/`Image`/`Icon`/`TextField`/`WebView`）洋红、浮层根琥珀黄；自动跳过与父框重合、无内边距且非裁剪/滚动的匿名 `Div` 包装容器，并对控件内部 `presentational` 子树降淡显示 |
 | `clip` | 滚动容器与 `OverflowHidden` 裁剪容器的橙色视口框 |
 | `zero` | 未隐藏但宽或高为 `0` 的节点红色坍缩警示（双 0 为 `4×4` 物理像素红点，单维为 `0` 为 `2 px` 红条） |
 | `padding` | `paddingBox` 与 `contentBox` 之间的四边浅绿半透明填充带 |

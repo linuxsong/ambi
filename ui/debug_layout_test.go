@@ -67,6 +67,10 @@ func countQuadsWithColor(quads []scene.Quad, col scene.Color, isBorder bool) int
 
 func TestDebugLayoutParseEnv(t *testing.T) {
 	t.Parallel()
+	if debugLayoutOff != 0 || debugLayoutBounds != 1 || debugLayoutDefault != 0b111 || debugLayoutAll != 0b1111 {
+		t.Fatalf("unexpected bitmask layout: off=%b bounds=%b default=%b all=%b",
+			debugLayoutOff, debugLayoutBounds, debugLayoutDefault, debugLayoutAll)
+	}
 	cases := []struct {
 		raw     string
 		want    debugLayoutFlags
@@ -405,8 +409,11 @@ func TestDebugLayoutThreePaintPaths(t *testing.T) {
 					HoverStyle(func(s *Style) { s.Background(RGB(0xcccccc)) })).
 				Child(Text("Ready").ID("status"))
 		})
-		h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 140, ManualClock: true})
+		h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 140, ManualClock: true, verifyIncremental: true})
 		defer h.Close()
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("unexpected frame errors: %v", errs)
+		}
 
 		var btnBox Rect
 		var rendersBeforeHover int
@@ -438,6 +445,9 @@ func TestDebugLayoutThreePaintPaths(t *testing.T) {
 		if !findBorderQuad(debugSceneQuads(h), btnSR, debugColorContainer) {
 			t.Fatal("path 2 (color-only repaint): debug border disappeared")
 		}
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("incremental verification failed on color-only repaint: %v", errs)
+		}
 	})
 
 	t.Run("indicator and lifted motion repaint", func(t *testing.T) {
@@ -461,7 +471,7 @@ func TestDebugLayoutThreePaintPaths(t *testing.T) {
 				Child(Spinner().ID("spin")).
 				Child(top, bot)
 		})
-		h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 220, ManualClock: true})
+		h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 220, ManualClock: true, verifyIncremental: true})
 		defer h.Close()
 
 		var staticBox Rect
@@ -502,12 +512,15 @@ func TestDebugLayoutThreePaintPaths(t *testing.T) {
 			t.Fatalf("path 3 (lifted motion): missing debug border at animated rect %v (layout bounds %v, fx %+v)",
 				wantMoving, moverBounds, fx)
 		}
-		// Ensure overlay did not mutate retained node.bounds.
+		// Ensure overlay did not mutate retained node.bounds and incremental verification passed.
 		h.do(func() {
 			if got := h.w.presented.byID.get("root/slot_b/mover").bounds; got != moverBounds {
 				t.Fatalf("node.bounds mutated by debug overlay: %v != %v", got, moverBounds)
 			}
 		})
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("incremental verification failed on motion repaint: %v", errs)
+		}
 	})
 }
 
@@ -604,6 +617,43 @@ func TestDebugLayoutScrollClipAndContentTransform(t *testing.T) {
 			t.Fatalf("missing ContentTransform top padding strip %v", wantTopPad)
 		}
 	})
+
+	t.Run("nested plainScroller accumulates shift and viewport clip", func(t *testing.T) {
+		t.Setenv(debugLayoutEnv, "1")
+		v := newView(func(cx *Cx) Element {
+			inner := Div().ID("inner_sc").Width(140).Height(100).OverflowYScroll().Column().Shrink(0)
+			for i := range 6 {
+				inner.Child(Div().ID("row" + string(rune('0'+i))).Height(40).Shrink(0))
+			}
+			outer := Div().ID("outer_sc").Width(160).Height(120).OverflowYScroll().Column().
+				Child(Div().ID("spacer").Height(40).Shrink(0)).
+				Child(inner).
+				Child(Div().ID("tail").Height(80).Shrink(0))
+			return Div().ID("root").Padding(10).Child(outer)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 220, Height: 160, verifyIncremental: true})
+		defer h.Close()
+
+		// Outer viewport is y in [10, 130]. Scroll outer by 20 => inner sits at y in [30, 130].
+		// Scroll inner by 30 => total shift on inner rows is -50 (row2 content y=130 -> window y=80).
+		if err := h.Scroll("root/outer_sc", 20); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Scroll("root/outer_sc/inner_sc", 30); err != nil {
+			t.Fatal(err)
+		}
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("unexpected frame errors: %v", errs)
+		}
+		quads := debugSceneQuads(h)
+		if !findBorderQuad(quads, scene.Rect{X: 10, Y: 80, W: 140, H: 40}, debugColorContainer) {
+			t.Fatal("missing nested plainScroller shifted border quad for row2 at y=80")
+		}
+		// row0 shifted to y=0..40 is clipped by inner viewport top y=30: must not emit synthetic top border at y=30.
+		if findFillQuad(quads, scene.Rect{X: 10, Y: 30, W: 140, H: 1}, debugColorContainer) {
+			t.Fatal("nested plainScroller drew synthetic top border on clipped row0")
+		}
+	})
 }
 
 func TestDebugLayoutPrivateBoundary(t *testing.T) {
@@ -669,6 +719,76 @@ func TestDebugLayoutPrivateBoundary(t *testing.T) {
 		}
 	}
 	_ = innerZeroBox
+
+	t.Run("private anchored layer and lifted descendant", func(t *testing.T) {
+		t.Setenv(debugLayoutEnv, "all")
+		moved := false
+		var handle *Handle
+		pv := newView(func(cx *Cx) Element {
+			handle = cx.Handle()
+			card := Div().ID("secret_mover").Width(40).Height(20).
+				AnimateLayoutAs("private-shared").
+				Transition(200 * time.Millisecond).Ease(Linear)
+			slotA := Div().ID("a").Width(60).Height(24)
+			slotB := Div().ID("b").Width(60).Height(24)
+			if !moved {
+				slotA.Child(card)
+			} else {
+				slotB.Child(card)
+			}
+			return Div().ID("root").Padding(10).Column().
+				Child(Div().ID("secret_host").Width(120).Height(80).Padding(6).Private().
+					Child(slotA, slotB).
+					Child(Anchored(Div().ID("secret_pop").Width(80).Height(30).Padding(4).
+						Child(Text("top-secret").ID("pop_text")))))
+		})
+		ph := NewHeadless(pv, HeadlessOptions{Width: 240, Height: 180, ManualClock: true, verifyIncremental: true})
+		defer ph.Close()
+
+		handle.Update(func(cx *Cx) { moved = true })
+		ph.Settle()
+		ph.Advance(100 * time.Millisecond)
+		if errs := ph.Errors(); len(errs) != 0 {
+			t.Fatalf("unexpected frame errors: %v", errs)
+		}
+
+		var popLayerBox, popTextBox Rect
+		var moverHasLift bool
+		var pQuads []scene.Quad
+		ph.do(func() {
+			f := ph.w.presented
+			pQuads = slices.Clone(f.scene.Quads)
+			popTextBox = f.byID.get("root/secret_host/secret_pop/pop_text").bounds
+			if n := f.byID.get("root/secret_host/b/secret_mover"); n != nil {
+				fx, ok := f.motionOf(n)
+				moverHasLift = ok && fx.lift
+			}
+			for _, c := range f.root.children {
+				if c.windowSpace() {
+					popLayerBox = c.bounds
+				}
+			}
+		})
+		if !moverHasLift {
+			t.Fatal("expected lifted motion inside private subtree")
+		}
+		// Private anchored layer root gets its own outer amber border only.
+		if !findBorderQuad(pQuads, toSR(popLayerBox), debugColorLayer) {
+			t.Fatalf("missing outer amber border for private anchored layer at %v", popLayerBox)
+		}
+		// Private layer child text and lifted descendant inside private subtree must emit zero debug borders.
+		if findBorderQuad(pQuads, toSR(popTextBox), debugColorLeaf) {
+			t.Fatal("private anchored layer descendant leaked leaf debug border")
+		}
+		if got := countQuadsWithColor(pQuads, debugColorPadding, false); got != 4 {
+			// Only root (Padding(10)) may emit padding strips; secret_host and secret_pop must emit none.
+			t.Fatalf("expected 4 padding strips (root only), got %d", got)
+		}
+		// Container borders: only root and secret_host (2 total); slotA/slotB/lifted secret_mover must be suppressed.
+		if got := countQuadsWithColor(pQuads, debugColorContainer, true); got != 2 {
+			t.Fatalf("expected 2 container borders (root + secret_host), got %d", got)
+		}
+	})
 }
 
 func TestDebugLayoutSemanticsIdleAndConcurrency(t *testing.T) {

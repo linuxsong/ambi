@@ -15,8 +15,9 @@ const debugLayoutEnv = "AMBI_DEBUG_LAYOUT"
 // top-level read-only pass after the window scene has been painted.
 type debugLayoutFlags uint8
 
+const debugLayoutOff debugLayoutFlags = 0
+
 const (
-	debugLayoutOff    debugLayoutFlags = 0
 	debugLayoutBounds debugLayoutFlags = 1 << iota
 	debugLayoutClip
 	debugLayoutZeroSize

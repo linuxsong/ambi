@@ -309,9 +309,13 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 	}
 	var readDirection LayoutDirection
 	var readTheme bool
-	eventKey := "UncachedComponent:" + scope
-	if cache {
-		eventKey = "Component:" + scope
+	var eventKey string
+	if w.verify != nil {
+		if cache {
+			eventKey = "Component:" + scope
+		} else {
+			eventKey = "UncachedComponent:" + scope
+		}
 	}
 	el := verifyValue(w, eventKey, func() Element {
 		cx := &Cx{w: w, view: e.view, scope: scope, scoped: true, trackDeps: true, direction: direction, th: b.th}

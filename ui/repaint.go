@@ -133,14 +133,15 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 	}
 	rootCtx := w.buildContextSet().root
 	_ = verifyPureValue(w, "builder theme", func() *Theme { return w.app.theme })
-	var stage motionStage
+	stage := w.acquireMotionStage(false, false)
+	defer stage.reset(false, false)
 	b := &builder{
 		w: w, tree: w.tree, f: &rf, fonts: w.app.fonts, scale: w.scale, textScale: p.textScale,
 		th:      p.effectiveRootTheme(w.app.theme),
 		strings: verifyPureValue(w, "builder strings", func() *Strings { return w.app.resolvedStrings() }),
 		ctx:     rootCtx,
 		now:     verifyPureValue(w, "frame clock", w.now), motionMode: verifyPureValue(w, "motion mode", w.app.animationMode),
-		motionStage: &stage,
+		motionStage: stage,
 	}
 	verifyPureValue(w, "root theme", func() *Theme { return p.effectiveRootTheme(w.app.theme) })
 	for id := range ids {

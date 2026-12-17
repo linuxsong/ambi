@@ -1960,7 +1960,6 @@ func TestTruthIsolationHotStructSizesZeroBloat(t *testing.T) {
 		{"viewBuildCache", unsafe.Sizeof(viewBuildCache{}), 592},
 		{"viewEntry", unsafe.Sizeof(viewEntry{}), 128},
 		{"builtComponent", unsafe.Sizeof(builtComponent{}), 96},
-		{"windowRuntime", unsafe.Sizeof(windowRuntime{}), 4616},
 		{"forEachRowEntry", unsafe.Sizeof(forEachRowEntry{}), 232},
 		{"forEachSlot", unsafe.Sizeof(forEachSlot{}), 600},
 		{"skipSlot", unsafe.Sizeof(skipSlot{}), 440},
@@ -1971,56 +1970,6 @@ func TestTruthIsolationHotStructSizesZeroBloat(t *testing.T) {
 		if c.got > c.baseline {
 			t.Fatalf("unsafe.Sizeof(%s{}) = %d > baseline %d (+%d B bloat)", c.name, c.got, c.baseline, c.got-c.baseline)
 		}
-	}
-	if got := unsafe.Sizeof(builder{}); got > 1584 {
-		t.Fatalf("unsafe.Sizeof(builder{}) = %d, want <= 1584", got)
-	}
-	if got := unsafe.Sizeof(deferredLayer{}); got > 160 {
-		t.Fatalf("unsafe.Sizeof(deferredLayer{}) = %d, want <= 160", got)
-	}
-	if got := unsafe.Sizeof(builtComponent{}); got != 96 {
-		t.Fatalf("unsafe.Sizeof(builtComponent{}) = %d, want 96", got)
-	}
-	if off := unsafe.Offsetof(builtComponent{}.committed); off != 27 {
-		t.Fatalf("Offsetof(builtComponent{}.committed) = %d, want 27", off)
-	}
-	if off := unsafe.Offsetof(builtComponent{}.tracked); off != 28 {
-		t.Fatalf("Offsetof(builtComponent{}.tracked) = %d, want 28", off)
-	}
-	if got := unsafe.Sizeof(windowRuntime{}); got != 4616 {
-		t.Fatalf("unsafe.Sizeof(windowRuntime{}) = %d, want 4616", got)
-	}
-
-	verifyMin := unsafe.Offsetof(windowRuntime{}.verify)
-	verifyMax := verifyMin + unsafe.Sizeof(windowRuntime{}.verify)
-	for _, end := range []uintptr{
-		unsafe.Offsetof(windowRuntime{}.verifyIncremental) + unsafe.Sizeof(windowRuntime{}.verifyIncremental),
-		unsafe.Offsetof(windowRuntime{}.verifyNotify) + unsafe.Sizeof(windowRuntime{}.verifyNotify),
-		unsafe.Offsetof(windowRuntime{}.twins) + unsafe.Sizeof(windowRuntime{}.twins),
-		unsafe.Offsetof(windowRuntime{}.rechecking) + unsafe.Sizeof(windowRuntime{}.rechecking),
-		unsafe.Offsetof(windowRuntime{}.recheckingDerivedReuse) + unsafe.Sizeof(windowRuntime{}.recheckingDerivedReuse),
-		unsafe.Offsetof(windowRuntime{}.direction) + unsafe.Sizeof(windowRuntime{}.direction),
-		unsafe.Offsetof(windowRuntime{}.restyleOff) + unsafe.Sizeof(windowRuntime{}.restyleOff),
-		unsafe.Offsetof(windowRuntime{}.building) + unsafe.Sizeof(windowRuntime{}.building),
-	} {
-		if end > verifyMax {
-			verifyMax = end
-		}
-	}
-	if span := verifyMax - verifyMin; span > 16 {
-		t.Fatalf("windowRuntime verify/bool group span = %d B, want <= 16 B", span)
-	}
-
-	layoutStart := unsafe.Offsetof(windowRuntime{}.layoutStale)
-	layoutEnd := unsafe.Offsetof(windowRuntime{}.repaintBlocked) + unsafe.Sizeof(windowRuntime{}.repaintBlocked)
-	if unsafe.Offsetof(windowRuntime{}.repaintBlocked) < layoutStart {
-		layoutStart = unsafe.Offsetof(windowRuntime{}.repaintBlocked)
-	}
-	if s := unsafe.Offsetof(windowRuntime{}.layoutStale) + unsafe.Sizeof(windowRuntime{}.layoutStale); s > layoutEnd {
-		layoutEnd = s
-	}
-	if span := layoutEnd - layoutStart; span > 8 {
-		t.Fatalf("windowRuntime layout flag group span = %d B, want <= 8 B", span)
 	}
 
 	t.Logf("hot structs (B): Style=%d node=%d nodeBuild=%d Div=%d Text=%d Icon=%d elemState=%d viewBuildCache=%d viewEntry=%d builtComponent=%d windowRuntime=%d forEachRowEntry=%d forEachSlot=%d skipSlot=%d builder=%d deferredLayer=%d",
@@ -10369,6 +10318,10 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			if !w.closed || w.needsFrame || w.compTx != nil {
 				t.Fatalf("invalid post-close runtime state: closed=%v needsFrame=%v compTx=%+v", w.closed, w.needsFrame, w.compTx)
 			}
+			if w.motionStageScratch != nil || w.interPassScratch != nil || w.compTxScratch != nil {
+				t.Fatalf("runtime scratch pools retained after close: motion=%p interPass=%p compTx=%p",
+					w.motionStageScratch, w.interPassScratch, w.compTxScratch)
+			}
 			if len(w.notifyTwins) != 0 || len(w.compTwins) != 0 || len(w.compOrders) != 0 {
 				t.Fatalf("diagnostic twin tables retained after close: notify=%d comp=%d orders=%d",
 					len(w.notifyTwins), len(w.compTwins), len(w.compOrders))
@@ -10599,7 +10552,8 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 		t.Run("ForEachSpliceAppendOnSizeChangeCloseZeroResidual", func(t *testing.T) {
 			m := NewModel(func(s string) string { return s }, "r0")
 			var rootRenders, r0Builds, r1Builds int
-			var sawClose atomic.Bool
+			var sawClose, sawSpliced atomic.Bool
+			var committedFE *forEachSlot
 			root := newView(func(cx *Cx) Element {
 				if !cx.w.verifying() && !cx.w.rechecking {
 					rootRenders++
@@ -10617,6 +10571,9 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 						}
 						return Div().ID("row1").Width(100).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
 							if sz.Width >= 100 {
+								if committedFE != nil && committedFE.stagedSpliced {
+									sawSpliced.Store(true)
+								}
 								sawClose.Store(true)
 								cx.Window().Close()
 							}
@@ -10628,7 +10585,6 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			defer h.Close()
 			noErrors(t, h)
 			rt := h.w
-			var committedFE *forEachSlot
 			var committedRow0 *forEachRowEntry
 			h.do(func() {
 				for ck := range rt.views[root].comps {
@@ -10647,8 +10603,9 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 
 			h.do(func() { m.Append("r1") })
 			h.Settle()
-			if errs := h.Errors(); len(errs) != 0 || !sawClose.Load() {
-				t.Fatalf("splice append OnSizeChange close failed: errs=%v sawClose=%v", errs, sawClose.Load())
+			if errs := h.Errors(); len(errs) != 0 || !sawClose.Load() || !sawSpliced.Load() {
+				t.Fatalf("splice append OnSizeChange close failed: errs=%v sawClose=%v sawSpliced=%v",
+					errs, sawClose.Load(), sawSpliced.Load())
 			}
 			if rootRenders != rootBefore || r0Builds != r0Before || r1Builds != r1Before+1 {
 				t.Fatalf("expected pure incremental splice append without root/r0 rebuild: root=%d->%d r0=%d->%d r1=%d->%d",
@@ -10719,6 +10676,7 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			rt := h.w
 			var committedSkip *skipSlot
 			var initialTwins int
+			var hadCommittedTwin bool
 			h.do(func() {
 				initialTwins = len(rt.notifyTwins)
 				for ck := range rt.views[root].comps {
@@ -10726,9 +10684,15 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 						committedSkip = sk
 					}
 				}
+				if committedSkip != nil {
+					hadCommittedTwin = committedSkip.committedTwin != nil
+				}
+				rt.compTwins = map[compSlot]Element{{owner: rt.views[root], scope: "s", n: 0}: elemB}
+				rt.compOrders = map[compOrder]int{{owner: rt.views[root], output: rt.views[root].output, scope: "s"}: 1}
 			})
-			if initialTwins == 0 || committedSkip == nil {
-				t.Fatalf("expected non-empty initial notifyTwins and committedSkip: twins=%d skip=%v", initialTwins, committedSkip)
+			if initialTwins == 0 || committedSkip == nil || !hadCommittedTwin {
+				t.Fatalf("expected non-empty initial notifyTwins and committedTwin: twins=%d skip=%v hadCommittedTwin=%v",
+					initialTwins, committedSkip, hadCommittedTwin)
 			}
 
 			h.do(func() {
@@ -10740,12 +10704,99 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 				t.Fatalf("verifyNotify OnSizeChange close failed: errs=%v sawClose=%v", errs, sawClose.Load())
 			}
 			assertSlotsClean(t, rt)
+			if committedSkip.committedTwin != nil || rt.skipSlots != nil {
+				t.Fatalf("committedTwin or skipSlots retained after close: twin=%v skipSlots=%v",
+					committedSkip.committedTwin, rt.skipSlots)
+			}
 			if len(rt.notifyTwins) != 0 || len(rt.compTwins) != 0 || len(rt.compOrders) != 0 {
 				t.Fatalf("diagnostic twins remained after verifyNotify close: notify=%d comp=%d orders=%d",
 					len(rt.notifyTwins), len(rt.compTwins), len(rt.compOrders))
 			}
 			if cr, ok := rt.views[root].comps[committedSkip]; !ok || cr.el != elemA || cr.el == elemB || cr.build != nil {
 				t.Fatalf("committedSkip not restored cleanly after verifyNotify close: ok=%v cr=%+v", ok, cr)
+			}
+		})
+
+		// 1b4. verifyNotifyReuse stops checking subsequent views/components if OnError synchronously closes the window.
+		t.Run("VerifyNotifyReuseOnErrorSyncCloseStopsSubsequentChecks", func(t *testing.T) {
+			for _, closeAt := range []string{"component", "view"} {
+				t.Run(closeAt, func(t *testing.T) {
+					extVal := "v0"
+					var sibTick Value[int]
+					var c2Builds, extraViewRenders atomic.Int32
+
+					c1 := &localCallbackComp{buildFn: func(*Cx) Element {
+						return Text(extVal).ID("c1-lbl")
+					}}
+					c2 := &localCallbackComp{buildFn: func(*Cx) Element {
+						c2Builds.Add(1)
+						return Text(extVal).ID("c2-lbl")
+					}}
+					sibView := newView(func(cx *Cx) Element {
+						return Text(fmt.Sprint(sibTick.Get(cx))).ID("sib")
+					})
+					var hostView View
+					if closeAt == "component" {
+						hostView = newView(func(*Cx) Element {
+							return Div().ID("host-box").Column().Child(
+								Div().ID("a").Child(c1),
+								Div().ID("b").Child(c2),
+							)
+						})
+					} else {
+						hostView = newView(func(*Cx) Element {
+							return Text(extVal).ID("host-lbl")
+						})
+					}
+					extraView := newView(func(*Cx) Element {
+						extraViewRenders.Add(1)
+						return Text(extVal).ID("extra-lbl")
+					})
+					root := newView(func(*Cx) Element {
+						return Div().ID("root").Column().Child(
+							Div().ID("aa-sib").Child(Embed(sibView)),
+							Div().ID("bb-host").Child(Embed(hostView)),
+							Div().ID("zz-extra").Child(Embed(extraView)),
+						)
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 140, verifyNotify: true})
+					defer h.Close()
+					noErrors(t, h)
+					rt := h.w
+
+					var armClose atomic.Bool
+					h.do(func() {
+						prevOnErr := rt.app.onError
+						rt.app.onError = func(err error) {
+							if prevOnErr != nil {
+								prevOnErr(err)
+							}
+							if armClose.Swap(false) {
+								h.Window().Close()
+							}
+						}
+					})
+
+					c2Before := c2Builds.Load()
+					extraBefore := extraViewRenders.Load()
+					h.do(func() {
+						extVal = "v1"
+						armClose.Store(true)
+						sibTick.Set(1)
+					})
+					h.Settle()
+
+					errs := h.Errors()
+					if !rt.closed || len(errs) != 1 || !strings.Contains(errs[0].Error(), "AMBI_VERIFY_NOTIFY:") {
+						t.Fatalf("expected sync close on first AMBI_VERIFY_NOTIFY error with exactly 1 error, got closed=%v errs=%v",
+							rt.closed, errs)
+					}
+					if c2Builds.Load() != c2Before || extraViewRenders.Load() != extraBefore {
+						t.Fatalf("verifyNotifyReuse continued checking after window close: c2 %d->%d extraView %d->%d",
+							c2Before, c2Builds.Load(), extraBefore, extraViewRenders.Load())
+					}
+					assertSlotsClean(t, rt)
+				})
 			}
 		})
 

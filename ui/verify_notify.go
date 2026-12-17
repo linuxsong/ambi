@@ -282,6 +282,9 @@ func (w *windowRuntime) verifyNotifyReuse(f *frame) {
 				return e.view.Render(&Cx{w: w, view: e.view, direction: e.direction, th: e.themeSnapshot})
 			}); d != "" {
 				report(e, e.output, fmt.Errorf(stale, fmt.Sprintf("view %T %s", e.view, atScope(e.scope)), "rendered different", d))
+				if w.closed {
+					return
+				}
 			}
 		}
 		var comps []Element
@@ -301,6 +304,9 @@ func (w *windowRuntime) verifyNotifyReuse(f *frame) {
 			el, failed := w.rerunBuild(e, c, r)
 			if d := cmp.Or(failed, outputDiff(w.notifyTwins[c].el, el)); d != "" {
 				report(c, e.output, fmt.Errorf(stale, fmt.Sprintf("component %T %s in view %T", c, atScope(r.scope), e.view), "built different", d))
+				if w.closed {
+					return
+				}
 			}
 		}
 	}

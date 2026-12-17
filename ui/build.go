@@ -916,9 +916,15 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 	w.restyleOff = false
 	var pendingMotion *motionStage
 	var buildPostCommit []postCommitEvent
-	var ip interPassRecord
+	var ip *interPassRecord
 	defer func() {
 		w.interPass = nil
+		if ip != nil {
+			ip.reset()
+		}
+		if w.motionStageScratch != nil {
+			w.motionStageScratch.reset(false, false)
+		}
 	}()
 	func() {
 		defer func() {
@@ -953,7 +959,10 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 			}
 			if res == passFitResize {
 				if w.trayPanel != nil {
-					w.interPass = &ip
+					if ip == nil {
+						ip = w.acquireInterPass()
+					}
+					w.interPass = ip
 					w.trayPanel.handleFitResize(w.fitPanelWant)
 					w.interPass = nil
 				}
@@ -983,7 +992,10 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 				// The next pass renders the views the callbacks invalidate:
 				// they need no frame of their own.
 				needs := w.needsFrame
-				w.interPass = &ip
+				if ip == nil {
+					ip = w.acquireInterPass()
+				}
+				w.interPass = ip
 				w.reportSizes(sized)
 				w.interPass = nil
 				if w.closed {
@@ -996,7 +1008,7 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 		}
 	}()
 	if w.closed {
-		w.rollbackFailedFullBuild(&ip, true)
+		w.rollbackFailedFullBuild(ip, true)
 		return nil, nil
 	}
 	if err == nil && f == nil {
@@ -1004,7 +1016,7 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 	}
 	if err != nil {
 		err = frameBuildError{err}
-		w.rollbackFailedFullBuild(&ip, false)
+		w.rollbackFailedFullBuild(ip, false)
 		return nil, err
 	}
 	f.gen = w.gen
@@ -1013,9 +1025,10 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 	}
 	if pendingMotion != nil {
 		pendingMotion.apply(w)
+		pendingMotion.reset(false, false)
 	}
 	w.pruneStyleDirty(w.styleFrameSeq)
-	w.finishSuccessInterPass(&ip)
+	w.finishSuccessInterPass(ip)
 	if w.verifyIncremental {
 		w.warnAnonymousChanges(f)
 	}
@@ -1161,7 +1174,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	textScale := w.app.effectiveLayoutTextScale()
 	ids := map[string]*node{}
 	rootCtx := w.buildContextSet().root
-	stage := motionStage{pruneShared: true, consumeRelease: true}
+	stage := w.acquireMotionStage(true, true)
 	b = &builder{
 		w: w, tree: w.tree,
 		strings: verifyPureValue(w, "builder strings", func() *Strings { return w.app.resolvedStrings() }),
@@ -1173,7 +1186,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		now: verifyPureValue(w, "frame clock", w.now), motionMode: verifyPureValue(w, "motion mode", w.app.animationMode),
 		nodes:           newNodeArena(w.frameNodes),
 		toolbars:        w.toolbarBuf[:0],
-		motionStage:     &stage,
+		motionStage:     stage,
 		buildPostCommit: buildPostCommit,
 		noNodeReuse:     noNodeReuse,
 	}
@@ -1487,8 +1500,9 @@ func (w *windowRuntime) repaintFrame(fallback *repaintFallback) (f *frame, accep
 		now:     verifyPureValue(w, "frame clock", w.now), motionMode: verifyPureValue(w, "motion mode", w.app.animationMode),
 	}
 	verifyPureValue(w, "root theme", func() *Theme { return p.effectiveRootTheme(w.app.theme) })
-	var stage motionStage
-	b.motionStage = &stage
+	stage := w.acquireMotionStage(false, false)
+	defer stage.reset(false, false)
+	b.motionStage = stage
 	if len(p.motion) != 0 || len(p.exitGhosts()) != 0 {
 		// The presented frame's table is shared: sample into a new one.
 		// Its exits are still in byID, so no ghost starts.

@@ -138,6 +138,7 @@ type windowRuntime struct {
 	stagedForEaches                           []*forEachSlot
 	activeBuilder                             *builder
 	interPass                                 *interPassRecord
+	interPassScratch                          *interPassRecord
 	deferredErrs                              []error
 	keyedUses                                 map[keyedOwner]map[keyedKey]struct{}
 	retiredKeys                               []keyedKey
@@ -149,6 +150,8 @@ type windowRuntime struct {
 	calendar                                  *windowCalendar
 	semRev                                    uint64
 	compTx                                    *compCommitState
+	compTxScratch                             *compCommitState
+	motionStageScratch                        *motionStage
 	paintIDs                                  map[string]bool
 	paintStyles                               map[string]preparedPaintStyle // callback results retained through a fallback
 	verifyPaintFallback                       map[string][]verifyCall
@@ -2120,6 +2123,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.forEaches, w.stagedForEaches = nil, nil
 	w.managedComponents, w.componentChildren, w.retiredChildren, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil
 	w.interPass, w.deferredErrs, w.compTx = nil, nil, nil
+	w.motionStageScratch, w.interPassScratch, w.compTxScratch = nil, nil, nil
 	w.dropRefs()
 	if w.app == nil || w.app.allExecutorsStopped() {
 		if owner, ok := w.plat.(platform.OffThreadSurfaceOwner); ok {
@@ -2279,6 +2283,39 @@ func (p *interPassRecord) notePaintFrame() {
 	p.needsFrame = true
 }
 
+func (p *interPassRecord) reset() {
+	if p == nil {
+		return
+	}
+	clear(p.dirtyViews)
+	clear(p.dirtyComponents)
+	clear(p.dirtyRowViews)
+	clear(p.dirtyRowComps)
+	clear(p.states)
+	p.needsFrame = false
+	p.repaintOnly = false
+}
+
+func (w *windowRuntime) acquireInterPass() *interPassRecord {
+	p := w.interPassScratch
+	if p == nil {
+		p = &interPassRecord{}
+		w.interPassScratch = p
+	}
+	p.reset()
+	return p
+}
+
+func (w *windowRuntime) acquireMotionStage(pruneShared, consumeRelease bool) *motionStage {
+	s := w.motionStageScratch
+	if s == nil {
+		s = &motionStage{}
+		w.motionStageScratch = s
+	}
+	s.reset(pruneShared, consumeRelease)
+	return s
+}
+
 func (w *windowRuntime) deferError(err error) {
 	if err != nil {
 		w.deferredErrs = append(w.deferredErrs, err)
@@ -2408,13 +2445,29 @@ func isSpecialCompSlot(c Element) bool {
 
 func (w *windowRuntime) ensureCompTx() *compCommitState {
 	if w.compTx == nil {
-		w.compTx = &compCommitState{}
+		tx := w.compTxScratch
+		if tx == nil {
+			tx = &compCommitState{}
+			w.compTxScratch = tx
+		}
+		tx.reset()
+		w.compTx = tx
 	}
 	return w.compTx
 }
 
+func (tx *compCommitState) reset() {
+	clear(tx.pending)
+	clear(tx.overwritten)
+	clear(tx.trackedOuter)
+	clear(tx.cleared)
+}
+
 func (w *windowRuntime) resetCompTx() {
-	w.compTx = nil
+	if w.compTx != nil {
+		w.compTx.reset()
+		w.compTx = nil
+	}
 }
 
 func (w *windowRuntime) clearStagedCandidatesOnClose() {
@@ -2549,6 +2602,11 @@ func (w *windowRuntime) clearComponentLifecycleOnClose() {
 			s.savedBuilt.build = nil
 		}
 	}
+	for _, s := range w.skipSlots {
+		if s != nil {
+			s.committedTwin = nil
+		}
+	}
 	w.resetCompTx()
 	w.newComponents = nil
 	w.dynamicComponents = nil
@@ -2560,9 +2618,14 @@ func (w *windowRuntime) clearComponentLifecycleOnClose() {
 	w.componentSites = nil
 	w.forEaches = nil
 	w.stagedForEaches = nil
+	w.skipSlots = nil
+	w.stagedSkips = nil
 	w.notifyTwins = nil
 	w.compTwins = nil
 	w.compOrders = nil
+	w.motionStageScratch = nil
+	w.interPassScratch = nil
+	w.compTxScratch = nil
 }
 
 func (w *windowRuntime) isCompCleared(e *viewEntry, c Element) bool {

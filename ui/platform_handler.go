@@ -87,6 +87,9 @@ func (h *platformHandler) frameWithCallbacks(info platform.FrameInfo) {
 	if !info.SyncResize {
 		clockFixed = w.dispatchFrameCallbacks()
 	}
+	if w.closed || w.frozenTrayPanel() {
+		return
+	}
 	h.frameBody(info)
 	bodyRan = true
 }

@@ -14,7 +14,7 @@ import (
 // An external edit or a read-only transition ends only this field's
 // composition. The normal text-input sync publishes the new revision.
 func (w *windowRuntime) discardFieldPreedit(n *node) {
-	if w.focus == n.id && w.composing {
+	if w.focus == n.id && (w.composing || w.imeCommitPending) {
 		w.clearComposition()
 	}
 }

@@ -90,6 +90,7 @@ type trayPanel struct {
 	fitPendingHeights     []pendingFitHeight
 	showPhase             trayShowPhase
 	pendingClose          *trayCloseSettlement
+	transitionDepth       int
 }
 
 func isFinite32(v float32) bool {
@@ -697,11 +698,66 @@ func (p *trayPanel) openAt(anchor *platform.TrayAnchor) {
 	p.openAtImpl(anchor, false)
 }
 
-func (p *trayPanel) openAtImpl(anchor *platform.TrayAnchor, forceRefit bool) {
-	p.openAtBody(anchor, forceRefit)
-	if !p.destroyed && p.rt != nil && !p.rt.closed {
-		p.rt.resolveWaiters()
+func (p *trayPanel) withTransition(fn func()) {
+	if p == nil {
+		fn()
+		return
 	}
+	p.transitionDepth++
+	completed := false
+	defer func() {
+		p.transitionDepth--
+		if p.transitionDepth != 0 {
+			return
+		}
+		if p.destroyed || p.rt == nil || p.rt.closed {
+			return
+		}
+		w := p.rt
+		if completed {
+			// Only settle pending global Derived when the panel has finished
+			// closing into frozen idle outside any input/frame/commit phase.
+			if w.frozenTrayPanel() && p.pendingClose == nil &&
+				!w.inInputDispatch() && !w.producingFrame && !w.building &&
+				w.commitPhase == phaseIdle &&
+				w.app != nil && w.app.values != nil && w.app.values.hasPendingDerived() {
+				w.stabilizeDerived()
+			}
+			if !w.closed {
+				w.resolveWaiters()
+			}
+			// If the panel froze while an outer input/frame/pendingClose still
+			// gates waiters and that outer callback later panics (e.g.
+			// ClosePanel(); panic()), schedule one bounded async waiter check
+			// without changing abortInputDispatch's existing panic contract.
+			if !w.closed && w.frozenTrayPanel() && len(w.waiters) > 0 && w.waiterGated() &&
+				p.tray != nil && p.tray.app != nil {
+				p.tray.app.post(func() {
+					if !w.closed {
+						w.resolveWaiters()
+					}
+				})
+			}
+			return
+		}
+		// Panic unwind: only schedule async waiter check when waiters exist
+		// so zero-value nil-Platform spy tests keep their original panic intact.
+		if len(w.waiters) > 0 && p.tray != nil && p.tray.app != nil {
+			p.tray.app.post(func() {
+				if !w.closed {
+					w.resolveWaiters()
+				}
+			})
+		}
+	}()
+	fn()
+	completed = true
+}
+
+func (p *trayPanel) openAtImpl(anchor *platform.TrayAnchor, forceRefit bool) {
+	p.withTransition(func() {
+		p.openAtBody(anchor, forceRefit)
+	})
 }
 
 func (p *trayPanel) openAtBody(anchor *platform.TrayAnchor, forceRefit bool) {
@@ -949,6 +1005,10 @@ func (p *trayPanel) stopOpeningForModal(modal *windowRuntime) {
 }
 
 func (p *trayPanel) close() {
+	p.withTransition(p.closeBody)
+}
+
+func (p *trayPanel) closeBody() {
 	if p.destroyed {
 		return
 	}

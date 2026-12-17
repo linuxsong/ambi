@@ -1,9 +1,13 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/agent"
 	"github.com/linuxsong/ambi/internal/platform"
@@ -3807,88 +3811,110 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 		}
 
 		// Subcase D: queued PointerDown and rejected busy KeyDown inside a native IME turn
-		// do not pre-clear imeCommitPending; adjacent Text("拼") still commits synchronously to host A.
-		for _, busyAction := range []string{"queued_pointer_down", "busy_key_down"} {
-			t.Run(busyAction+"_preserves_ime", func(t *testing.T) {
-				baseCW := newHeadlessCompositedWindow()
-				var rt *windowRuntime
-				var h *Headless
-				tfBText := ""
-				armKey := false
-				armHostHook := false
-				hookRan := false
-				pendingInsideHook := false
-				var tfBPt Point
+		// do not pre-clear imeCommitPending; test both when enclosed by an outer Key dispatch
+		// and when top-level Preedit("",0) itself is the outer dispatch.
+		for _, outerMode := range []string{"outer_key_dispatch", "top_level_preedit_outer_dispatch"} {
+			for _, busyAction := range []string{"queued_pointer_down", "busy_key_down"} {
+				t.Run(outerMode+"_"+busyAction+"_preserves_ime", func(t *testing.T) {
+					baseCW := newHeadlessCompositedWindow()
+					var rt *windowRuntime
+					var h *Headless
+					tfBText := ""
+					armKey := false
+					armHostHook := false
+					hookRan := false
+					pendingInsideHook := false
+					pendingAfterPreedit := false
+					var tfBPt Point
 
-				imeWin := &stage5CompIMEWindow{
-					headlessCompositedWindow: baseCW,
-					onHostIME: func(_ string, ev platform.HostIMEEvent) {
-						if ev.Kind == platform.HostIMEPreedit && ev.Text == "" && armHostHook {
-							armHostHook = false
-							hookRan = true
-							ph := (*platformHandler)(rt)
-							if busyAction == "queued_pointer_down" {
-								ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: tfBPt.X, Y: tfBPt.Y})
-								ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: tfBPt.X, Y: tfBPt.Y, Clicks: 1})
-								ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: tfBPt.X, Y: tfBPt.Y, Clicks: 1})
-							} else {
-								ph.Key(platform.KeyEvent{Key: "x", Down: true, Text: "x", TextInputCandidate: true})
-							}
-							pendingInsideHook = rt.imeCommitPending
-						}
-					},
-				}
-
-				v := newView(func(*Cx) Element {
-					return Div().ID("root").Width(320).Height(220).Column().
-						OnKeyDown(func(_ *Cx, e KeyEvent) bool {
-							if e.Key == KeyF2 && e.Mods == ModCtrl && armKey {
-								armKey = false
+					imeWin := &stage5CompIMEWindow{
+						headlessCompositedWindow: baseCW,
+						onHostIME: func(_ string, ev platform.HostIMEEvent) {
+							if ev.Kind == platform.HostIMEPreedit && ev.Text == "" && armHostHook {
+								armHostHook = false
+								hookRan = true
 								ph := (*platformHandler)(rt)
-								ph.Preedit("py", 2)
-								armHostHook = true
-								ph.Preedit("", 0)
-								ph.Text("拼")
-								return true
+								if busyAction == "queued_pointer_down" {
+									ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: tfBPt.X, Y: tfBPt.Y})
+									ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: tfBPt.X, Y: tfBPt.Y, Clicks: 1})
+									ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: tfBPt.X, Y: tfBPt.Y, Clicks: 1})
+								} else {
+									ph.Key(platform.KeyEvent{Key: "x", Down: true, Text: "x", TextInputCandidate: true})
+								}
+								pendingInsideHook = rt.imeCommitPending
+								if outerMode == "top_level_preedit_outer_dispatch" && busyAction == "queued_pointer_down" {
+									// Commit inside the active preedit dispatch before outer safe-exit replays tfB click.
+									ph.Text("拼")
+								}
 							}
-							return false
-						}).
-						Child(
-							WebView("wv").Width(240).Height(80),
-							TextField("tfB", tfBText).Width(200).Height(32).OnChange(func(_ *Cx, v string) {
-								tfBText = v
-							}),
-						)
-				})
-				h = NewHeadless(v, HeadlessOptions{Width: 320, Height: 220, compositedHost: baseCW})
-				defer h.Close()
-
-				tfBPt = mustBounds(t, h, "root/tfB").Center()
-				h.do(func() {
-					rt = h.w
-					rt.plat = imeWin
-					rt.setFocus("root/wv", false)
-					baseCW.resetForwarded()
-					armKey = true
-					(*platformHandler)(rt).Key(platform.KeyEvent{Key: string(KeyF2), Mods: platform.ModCtrl, Down: true})
-				})
-				h.Settle()
-
-				var committedA []string
-				h.do(func() {
-					rt.plat = baseCW
-					for _, ev := range baseCW.imes {
-						if ev.id == "root/wv" && ev.ev.Kind == platform.HostIMECommit {
-							committedA = append(committedA, ev.ev.Text)
-						}
+						},
 					}
+
+					v := newView(func(*Cx) Element {
+						return Div().ID("root").Width(320).Height(220).Column().
+							OnKeyDown(func(_ *Cx, e KeyEvent) bool {
+								if outerMode == "outer_key_dispatch" && e.Key == KeyF2 && e.Mods == ModCtrl && armKey {
+									armKey = false
+									ph := (*platformHandler)(rt)
+									ph.Preedit("py", 2)
+									armHostHook = true
+									ph.Preedit("", 0)
+									ph.Text("拼")
+									return true
+								}
+								return false
+							}).
+							Child(
+								WebView("wv").Width(240).Height(80),
+								TextField("tfB", tfBText).Width(200).Height(32).OnChange(func(_ *Cx, v string) {
+									tfBText = v
+								}),
+							)
+					})
+					h = NewHeadless(v, HeadlessOptions{Width: 320, Height: 220, compositedHost: baseCW})
+					defer h.Close()
+
+					tfBPt = mustBounds(t, h, "root/tfB").Center()
+					h.do(func() {
+						rt = h.w
+						rt.plat = imeWin
+						rt.setFocus("root/wv", false)
+						baseCW.resetForwarded()
+						ph := (*platformHandler)(rt)
+						if outerMode == "outer_key_dispatch" {
+							armKey = true
+							ph.Key(platform.KeyEvent{Key: string(KeyF2), Mods: platform.ModCtrl, Down: true})
+						} else {
+							ph.Preedit("py", 2)
+							armHostHook = true
+							ph.Preedit("", 0)
+							pendingAfterPreedit = rt.imeCommitPending
+							if busyAction == "busy_key_down" {
+								ph.Text("拼")
+							}
+						}
+					})
+					h.Settle()
+
+					var committedA []string
+					h.do(func() {
+						rt.plat = baseCW
+						for _, ev := range baseCW.imes {
+							if ev.id == "root/wv" && ev.ev.Kind == platform.HostIMECommit {
+								committedA = append(committedA, ev.ev.Text)
+							}
+						}
+					})
+					if !hookRan || !pendingInsideHook || !slices.Equal(committedA, []string{"拼"}) || tfBText != "" || rt.imeCommitPending {
+						t.Fatalf("%s/%s broke two-step IME preservation: hook=%v midPending=%v commitsA=%v tfB=%q finalPending=%v",
+							outerMode, busyAction, hookRan, pendingInsideHook, committedA, tfBText, rt.imeCommitPending)
+					}
+					if outerMode == "top_level_preedit_outer_dispatch" && busyAction == "busy_key_down" && !pendingAfterPreedit {
+						t.Fatal("busy KeyDown cleared imeCommitPending before top-level Preedit('',0) returned")
+					}
+					noErrors(t, h)
 				})
-				if !hookRan || !pendingInsideHook || !slices.Equal(committedA, []string{"拼"}) || tfBText != "" || rt.imeCommitPending {
-					t.Fatalf("%s broke two-step IME commit preservation: hook=%v midPending=%v commitsA=%v tfB=%q finalPending=%v",
-						busyAction, hookRan, pendingInsideHook, committedA, tfBText, rt.imeCommitPending)
-				}
-				noErrors(t, h)
-			})
+			}
 		}
 	})
 
@@ -4216,6 +4242,28 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 					h.w.interact.host.captureID == "root/aWrap/wvA" &&
 					bHits == 0
 
+				// A second same-frame external press dismisses the underlying Sheet while
+				// continuing to isolate wvA capture, composition, hover, and focus.
+				frameBeforeSecond := h.w.presented
+				cw.resetForwarded()
+				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: btn, X: wvBPt.X, Y: wvBPt.Y, Clicks: 1})
+				bHits2 := 0
+				for _, ev := range cw.pointers {
+					if ev.id == "root/bWrap/wvB" {
+						bHits2++
+					}
+				}
+				caseDOK = caseDOK &&
+					h.w.presented == frameBeforeSecond &&
+					popDismisses == 1 && !popOpen &&
+					sheetDismisses == 1 && !sheetOpen &&
+					aOuterLeaves == 0 &&
+					h.w.interact.pointerPos == wvAPt &&
+					h.w.composing &&
+					h.w.focus == "root/aWrap/wvA" &&
+					h.w.interact.host.captureID == "root/aWrap/wvA" &&
+					bHits2 == 0
+
 				ph.Text("字")
 				for _, ev := range cw.imes {
 					if ev.id == "root/aWrap/wvA" && ev.ev.Kind == platform.HostIMECommit && ev.ev.Text == "字" {
@@ -4229,6 +4277,56 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 					btn, caseDOK, imeKeptD, popDismisses, sheetDismisses, aOuterLeaves, h.w.composing, h.w.focus)
 			}
 			h.Settle()
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("WebViewClosedHostCaptureDoesNotBlockCrossHost", func(t *testing.T) {
+		cw := newHeadlessCompositedWindow()
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Width(320).Height(220).Column().Child(
+				Div().ID("aWrap").Width(240).Height(100).Child(WebView("wvA").Width(240).Height(80)),
+				Div().ID("bWrap").Width(240).Height(100).Child(WebView("wvB").Width(240).Height(80)),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 220, compositedHost: cw})
+		defer h.Close()
+
+		wvAPt := mustBounds(t, h, "root/aWrap/wvA").Center()
+		wvBPt := mustBounds(t, h, "root/bWrap/wvB").Center()
+
+		var acqOK, conflictAfterClosed, fwdOK bool
+		var capAfterCanAcq, capAfterDown, focusAfterDown string
+		h.do(func() {
+			ph := (*platformHandler)(h.w)
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvAPt.X, Y: wvAPt.Y})
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
+			// Keep wvA hostState present in w.hosts while marking closedHosts[A] = true.
+			if h.w.closedHosts == nil {
+				h.w.closedHosts = map[string]bool{}
+			}
+			h.w.closedHosts["root/aWrap/wvA"] = true
+			stB := h.w.hosts["root/bWrap/wvB"]
+			acqOK = h.w.canAcquireHostCapture("root/bWrap/wvB", stB)
+			capAfterCanAcq = h.w.interact.host.captureID
+
+			// Re-arm capture on closed A and verify PointerDown on B is neither conflict-blocked nor denied.
+			h.w.interact.setHostCapture("root/aWrap/wvA", h.w.hosts["root/aWrap/wvA"], platform.ButtonLeft)
+			cw.resetForwarded()
+			nodeB := h.w.presented.byID.get("root/bWrap/wvB")
+			conflictAfterClosed = h.w.hostDownCaptureConflict(h.w.presented, nodeB, windowContent, nil, platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft}, wvBPt)
+			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvBPt.X, Y: wvBPt.Y, Clicks: 1})
+			for _, ev := range cw.pointers {
+				if ev.id == "root/bWrap/wvB" && ev.ev.Kind == platform.PointerDown {
+					fwdOK = true
+				}
+			}
+			capAfterDown = h.w.interact.host.captureID
+			focusAfterDown = h.w.focus
+		})
+		if !acqOK || capAfterCanAcq != "" || conflictAfterClosed || !fwdOK || capAfterDown != "root/bWrap/wvB" || focusAfterDown != "root/bWrap/wvB" {
+			t.Fatalf("closedHosts[A] still blocked cross-host B: acq=%v capClear=%q conflict=%v fwd=%v capAfter=%q focus=%q",
+				acqOK, capAfterCanAcq, conflictAfterClosed, fwdOK, capAfterDown, focusAfterDown)
 		}
 		noErrors(t, h)
 	})
@@ -4364,20 +4462,27 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 		app := stage1NewApp(t, p)
 		defer app.shutdown()
 
-		boxH := float32(160)
+		boxH := float32(100)
+		rowCount := 10
 		workH := float32(900)
 		panicMsg := ""
 		var tr *Tray
 
 		panelView := newView(func(*Cx) Element {
-			return Div().ID("panel-root").Width(240).Column().Child(
-				Div().ID("box").Height(boxH).OnSizeChange(func(*Cx, Size) {
+			list := Div().ID("sc").Width(200).Height(60).Column().OverflowYScroll().
+				OnScroll(func(*Cx, ScrollInfo) {
 					if panicMsg != "" {
 						msg := panicMsg
 						panicMsg = ""
 						panic(msg)
 					}
-				}),
+				})
+			for i := range rowCount {
+				list.Child(Div().ID("row-" + string(rune('a'+i))).Height(30).Shrink(0))
+			}
+			return Div().ID("panel-root").Width(240).Column().Child(
+				Div().ID("box").Height(boxH),
+				list,
 			)
 		})
 
@@ -4389,15 +4494,24 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Case 1: panic during closed-state pre-show FitContent measurement.
+		// Arm scroll offset on initial open so shrinking rowCount fires unrecovered postCommitScroll panic in produceFrame.
 		tr.OpenPanel()
+		rt := tr.panel.rt
+		rt.produceFrame(true)
+		scPt := stage1ElementCenter(t, rt, "panel-root/sc")
+		(*platformHandler)(rt).Scroll(platform.ScrollEvent{X: scPt.X, Y: scPt.Y, DY: 120})
+		rt.produceFrame(true)
 		tr.ClosePanel()
+
 		fp := p.panels[0]
 		fp.workAreaFn = func(*platform.TrayAnchor) (float32, float32, bool) {
 			return 1200, workH, true
 		}
-		boxH = 210
-		tr.panel.rt.invalidate(panelView)
+
+		// Case 1: panic during closed-state pre-show FitContent measurement.
+		boxH = 150
+		rowCount = 1
+		rt.invalidate(panelView)
 		panicMsg = "fit-open-boom"
 		var caught any
 		func() {
@@ -4409,17 +4523,25 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 				caught, tr.panel.showPhase, tr.PanelOpen())
 		}
 
-		tr.panel.rt.invalidate(panelView)
+		rt.invalidate(panelView)
 		tr.OpenPanel()
-		if !tr.PanelOpen() || tr.panel.showPhase != trayShowIdle || tr.panel.rt.height != 210 {
+		if !tr.PanelOpen() || tr.panel.showPhase != trayShowIdle || rt.height != 210 {
 			t.Fatalf("tray panel did not recover after open-fit panic: open=%v phase=%v h=%v",
-				tr.PanelOpen(), tr.panel.showPhase, tr.panel.rt.height)
+				tr.PanelOpen(), tr.panel.showPhase, rt.height)
 		}
+
+		// Re-arm scroll offset before open-state refit panic.
+		rowCount = 10
+		rt.invalidate(panelView)
+		rt.produceFrame(true)
+		(*platformHandler)(rt).Scroll(platform.ScrollEvent{X: scPt.X, Y: scPt.Y, DY: 120})
+		rt.produceFrame(true)
 
 		// Case 2: panic during open-state refit FitContent measurement.
 		workH = 500
-		boxH = 240
-		tr.panel.rt.invalidate(panelView)
+		boxH = 180
+		rowCount = 1
+		rt.invalidate(panelView)
 		panicMsg = "fit-refit-boom"
 		caught = nil
 		func() {
@@ -4431,59 +4553,76 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 				caught, tr.panel.showPhase, tr.PanelOpen())
 		}
 
-		tr.panel.rt.invalidate(panelView)
+		rt.invalidate(panelView)
 		tr.OpenPanel()
-		if !tr.PanelOpen() || tr.panel.showPhase != trayShowIdle || tr.panel.rt.height != 240 {
+		if !tr.PanelOpen() || tr.panel.showPhase != trayShowIdle || rt.height != 240 {
 			t.Fatalf("tray panel did not recover after refit panic: open=%v phase=%v h=%v",
-				tr.PanelOpen(), tr.panel.showPhase, tr.panel.rt.height)
+				tr.PanelOpen(), tr.panel.showPhase, rt.height)
 		}
+
+		// Re-arm scroll offset before unlocked dispatch open panic.
+		workH = 900
+		rowCount = 10
+		rt.invalidate(panelView)
+		rt.produceFrame(true)
+		(*platformHandler)(rt).Scroll(platform.ScrollEvent{X: scPt.X, Y: scPt.Y, DY: 120})
+		rt.produceFrame(true)
 
 		// Case 3: closed-state panic inside unlocked enterInputDispatch(true) isolates abortProduceFrame()
 		// so showPhase must be reset to trayShowIdle strictly by runPrepareFitBeforeShow's local defer.
 		tr.ClosePanel()
-		boxH = 260
-		tr.panel.rt.invalidate(panelView)
+		boxH = 200
+		rowCount = 1
+		rt.invalidate(panelView)
 		panicMsg = "fit-open-dispatch-boom"
 		caught = nil
-		scope := tr.panel.rt.enterInputDispatch(true)
+		scope := rt.enterInputDispatch(true)
 		func() {
 			defer func() { caught = recover() }()
 			tr.OpenPanel()
 		}()
 		phaseBeforeScopeExit := tr.panel.showPhase
-		tr.panel.rt.abortInputDispatch(scope)
+		rt.abortInputDispatch(scope)
 		if caught != "fit-open-dispatch-boom" || phaseBeforeScopeExit != trayShowIdle || tr.PanelOpen() {
 			t.Fatalf("unlocked input-dispatch open panic relied on abortProduceFrame: caught=%v phase=%v open=%v",
 				caught, phaseBeforeScopeExit, tr.PanelOpen())
 		}
 		tr.OpenPanel()
-		if !tr.PanelOpen() || tr.panel.showPhase != trayShowIdle || tr.panel.rt.height != 260 {
+		if !tr.PanelOpen() || tr.panel.showPhase != trayShowIdle || rt.height != 260 {
 			t.Fatalf("tray panel failed to reopen cleanly after Case 3: open=%v phase=%v h=%v",
-				tr.PanelOpen(), tr.panel.showPhase, tr.panel.rt.height)
+				tr.PanelOpen(), tr.panel.showPhase, rt.height)
 		}
+
+		// Re-arm scroll offset before Case 4.
+		rowCount = 10
+		rt.invalidate(panelView)
+		rt.produceFrame(true)
+		(*platformHandler)(rt).Scroll(platform.ScrollEvent{X: scPt.X, Y: scPt.Y, DY: 120})
+		rt.produceFrame(true)
 
 		// Case 4: open-state refit panic inside unlocked enterInputDispatch(true) before abortInputDispatch().
 		workH = 480
-		boxH = 280
-		tr.panel.rt.invalidate(panelView)
+		boxH = 220
+		rowCount = 1
+		rt.invalidate(panelView)
 		panicMsg = "fit-refit-dispatch-boom"
 		caught = nil
-		scope = tr.panel.rt.enterInputDispatch(true)
+		scope = rt.enterInputDispatch(true)
 		func() {
 			defer func() { caught = recover() }()
 			tr.OpenPanel()
 		}()
 		phaseBeforeScopeExit = tr.panel.showPhase
-		tr.panel.rt.abortInputDispatch(scope)
+		rt.abortInputDispatch(scope)
 		if caught != "fit-refit-dispatch-boom" || phaseBeforeScopeExit != trayShowIdle || !tr.PanelOpen() {
 			t.Fatalf("unlocked input-dispatch refit panic relied on abortProduceFrame: caught=%v phase=%v open=%v",
 				caught, phaseBeforeScopeExit, tr.PanelOpen())
 		}
-		tr.panel.rt.invalidate(panelView)
+		rt.invalidate(panelView)
 		tr.OpenPanel()
-		if !tr.PanelOpen() || tr.panel.showPhase != trayShowIdle || tr.panel.rt.height != 280 {
+		if !tr.PanelOpen() || tr.panel.showPhase != trayShowIdle || rt.height != 280 {
 			t.Fatalf("tray panel failed refit recovery after Case 4: open=%v phase=%v h=%v",
-				tr.PanelOpen(), tr.panel.showPhase, tr.panel.rt.height)
+				tr.PanelOpen(), tr.panel.showPhase, rt.height)
 		}
 	})
 
@@ -4813,5 +4952,1088 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 			t.Fatalf("normal ScrollBegin failed to latch or dispatch WheelMove: starts=%d moves=%d latch=%q",
 				starts, moves, rt.interact.wheelLatch[gestureScroll])
 		}
+	})
+}
+
+type stage5LockingPostSpyPlatform struct {
+	frameSpyPlatform
+	mu     sync.Mutex
+	posted []func()
+}
+
+func (p *stage5LockingPostSpyPlatform) Post(fn func()) {
+	p.mu.Lock()
+	p.posted = append(p.posted, fn)
+	p.mu.Unlock()
+}
+
+func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
+	t.Run("ClosePanelAndModalSettleGateWaitersAcrossCallbacks", func(t *testing.T) {
+		p := &stage5LockingPostSpyPlatform{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		var tr *Tray
+		var panelRT *windowRuntime
+		startTask := false
+		taskRelease := make(chan struct{})
+		defer close(taskRelease)
+		popOpen := true
+		prePlainRes, cbPlainRes, stableRes, idleTaskRes, genRes := false, false, false, false, false
+		wokeInCb := false
+		cbCount := 0
+		leaves := 0
+		dismisses := 0
+		armCbChecks := false
+
+		onTransitionCb := func(cx *Cx) {
+			if !armCbChecks {
+				return
+			}
+			if cbCount == 0 {
+				panelRT.addWaiter(&waiter{afterRev: 0, idle: false, done: func(uint64, bool) { cbPlainRes = true }}, 0)
+			}
+			cbCount++
+			cx.CancelTask("bg")
+			cx.w.setFocus("panel-root/btn", false)
+			if prePlainRes || cbPlainRes || stableRes || idleTaskRes || genRes {
+				wokeInCb = true
+			}
+		}
+
+		panelView := newView(func(cx *Cx) Element {
+			if startTask {
+				startTask = false
+				cx.Task("bg", func(ctx context.Context) func(*Cx) {
+					select {
+					case <-ctx.Done():
+					case <-taskRelease:
+					}
+					return nil
+				})
+			}
+			root := Div().ID("panel-root").Width(280).Height(220).Column().Child(
+				Div().ID("hov").Width(160).Height(40).
+					OnPointerLeave(func(cx *Cx) {
+						leaves++
+						onTransitionCb(cx)
+					}),
+				Button("btn", "B").Width(120).Height(32),
+				TextField("tf", "").Width(180).Height(32),
+			)
+			if popOpen {
+				root.Child(Popover("pop").AnchorRect(Rect{X: 10, Y: 120, Width: 140, Height: 40}).
+					OnDismiss(func(cx *Cx) {
+						popOpen = false
+						dismisses++
+						onTransitionCb(cx)
+					}).
+					Content(Div().ID("pbody").Width(100).Height(30).Child(Text("P"))))
+			}
+			return root
+		})
+
+		var err error
+		tr, err = app.NewTray(TrayOptions{
+			Icon:  trayIcon(),
+			Panel: &TrayPanelOptions{Width: 280, Height: 220, Root: panelView},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		installWaiters := func(withPrePlain bool, revTarget uint64, genTarget uint64) {
+			prePlainRes, cbPlainRes, stableRes, idleTaskRes, genRes = false, false, false, false, false
+			wokeInCb, cbCount = false, 0
+			if withPrePlain {
+				panelRT.addWaiter(&waiter{afterRev: 0, idle: false, done: func(uint64, bool) { prePlainRes = true }}, 0)
+			}
+			panelRT.addWaiter(&waiter{afterRev: 0, idle: true, done: func(uint64, bool) { stableRes = true }}, 0)
+			panelRT.addWaiter(&waiter{afterRev: 0, idle: true, tasks: true, done: func(uint64, bool) { idleTaskRes = true }}, 0)
+			panelRT.addWaiter(&waiter{afterRev: revTarget, idle: true, afterGen: genTarget, done: func(uint64, bool) { genRes = true }}, 0)
+		}
+
+		// Part 1: independent ClosePanel() gates waiters across OnPointerLeave / OnDismiss even when
+		// callbacks trigger CancelTask + setFocus + addWaiter(plain).
+		tr.OpenPanel()
+		panelRT = tr.panel.rt
+		startTask = true
+		panelRT.invalidate(panelView)
+		panelRT.produceFrame(true)
+		hovPt := stage1ElementCenter(t, panelRT, "panel-root/hov")
+		(*platformHandler)(panelRT).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: hovPt.X, Y: hovPt.Y})
+
+		gen0 := panelRT.presented.gen
+		panelRT.needsFrame = true
+		// Idle ClosePanel flushes once when needsFrame=true (popOpen->false bumps semRev once), so
+		// waiting on afterRev = semRev+1 stays unsatisfied until reopen renders a semantic change.
+		installWaiters(false, panelRT.semRev+1, gen0+2)
+		if stableRes || idleTaskRes || genRes {
+			t.Fatalf("installWaiters resolved before ClosePanel: stable=%v idle=%v gen=%v", stableRes, idleTaskRes, genRes)
+		}
+		armCbChecks = true
+		tr.ClosePanel()
+		armCbChecks = false
+		if leaves != 1 || dismisses != 1 || cbCount != 2 || wokeInCb {
+			t.Fatalf("callbacks inside ClosePanel woke waiters prematurely: leaves=%d dis=%d cbs=%d wokeInCb=%v",
+				leaves, dismisses, cbCount, wokeInCb)
+		}
+		if !cbPlainRes || !stableRes || !idleTaskRes || genRes {
+			t.Fatalf("ClosePanel exit waiter states wrong: cbPlain=%v stable=%v idleTask=%v gen=%v",
+				cbPlainRes, stableRes, idleTaskRes, genRes)
+		}
+		popOpen = true
+		tr.OpenPanel()
+		panelRT.invalidate(panelView)
+		panelRT.produceFrame(true)
+		if !genRes {
+			t.Fatalf("afterGen+afterRev waiter did not resolve after reopen build: genRes=%v gen=%d target=%d",
+				genRes, panelRT.presented.gen, gen0+2)
+		}
+
+		// Part 2: settlePendingCloseForModal() via OpenPanel() under activeAppModal gates waiters inside
+		// drainPendingTrayCloses callbacks too.
+		popOpen = true
+		startTask = true
+		panelRT.invalidate(panelView)
+		panelRT.produceFrame(true)
+		(*platformHandler)(panelRT).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: hovPt.X, Y: hovPt.Y})
+
+		scope := panelRT.enterInputDispatch(false)
+		panelRT.lockInputAfterFlush()
+		tr.ClosePanel()
+		panelRT.inputHitLocked = scope.prevLocked
+		if panelRT.inputDispatchDepth >= scope.entryDepth {
+			panelRT.inputDispatchDepth = scope.entryDepth - 1
+		}
+		panelRT.deferredInputFrame = false
+
+		modalWin := app.OpenWindow(WindowOptions{
+			Title: "ModalSettle", Width: 160, Height: 90,
+			Kind: WindowKindDialog, Modal: WindowModalityApplication,
+		}, emptyView())
+		genBeforeModal := panelRT.presented.gen
+		installWaiters(true, panelRT.semRev+1, genBeforeModal+2)
+		if prePlainRes || stableRes || idleTaskRes || genRes {
+			t.Fatalf("installWaiters resolved prematurely while pendingClose gated: [%v %v %v %v]",
+				prePlainRes, stableRes, idleTaskRes, genRes)
+		}
+		armCbChecks = true
+		tr.OpenPanel()
+		armCbChecks = false
+		if cbCount != 2 || wokeInCb {
+			t.Fatalf("callbacks inside settlePendingCloseForModal woke waiters prematurely: cbs=%d wokeInCb=%v",
+				cbCount, wokeInCb)
+		}
+		if !prePlainRes || !cbPlainRes || !stableRes || !idleTaskRes || genRes {
+			t.Fatalf("settlePendingCloseForModal exit waiter states wrong: prePlain=%v cbPlain=%v stable=%v idleTask=%v gen=%v",
+				prePlainRes, cbPlainRes, stableRes, idleTaskRes, genRes)
+		}
+		modalWin.Close()
+		popOpen = true
+		tr.OpenPanel()
+		panelRT.invalidate(panelView)
+		panelRT.produceFrame(true)
+		if !genRes {
+			t.Fatalf("afterGen+afterRev waiter did not resolve after modal reopen: genRes=%v", genRes)
+		}
+	})
+
+	t.Run("BusyClickDerivedChangeBeforeAndAfterClosePanelAvoidsMidCallbackStabilize", func(t *testing.T) {
+		p := &frameSpyPlatform{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		var valA, valB Value[int]
+		var obs [][2]int
+		d := Derive(func(at ReadContext) int {
+			a, b := valA.Get(at), valB.Get(at)
+			obs = append(obs, [2]int{a, b})
+			return a + b
+		})
+
+		var tr *Tray
+		panelView := newView(func(cx *Cx) Element {
+			return Div().ID("panel-root").Width(240).Height(160).Column().Child(
+				Text(fmt.Sprintf("%d", d.Get(cx))).ID("sum"),
+				Button("btn", "Go").Width(120).Height(32).OnClick(func(*Cx) {
+					valA.Set(1)
+					tr.ClosePanel()
+					valB.Set(2)
+				}),
+			)
+		})
+		var err error
+		tr, err = app.NewTray(TrayOptions{
+			Icon:  trayIcon(),
+			Panel: &TrayPanelOptions{Width: 240, Height: 160, Root: panelView},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.OpenPanel()
+		rt := tr.panel.rt
+		rt.produceFrame(true)
+
+		obs = nil
+		stage5DispatchClick(t, rt, "panel-root/btn")
+		for _, pair := range obs {
+			if pair == [2]int{1, 0} {
+				t.Fatalf("derived observed intermediate [1, 0] mid-callback during ClosePanel: obs=%v", obs)
+			}
+		}
+		if tr.PanelOpen() || app.values.hasPendingDerived() || d.Get(rt.nodeContext(rt.presented.root)) != 3 {
+			t.Fatalf("expected closed frozen panel with converged derived=3: open=%v pending=%v obs=%v",
+				tr.PanelOpen(), app.values.hasPendingDerived(), obs)
+		}
+	})
+
+	t.Run("SetPanelNilAndProgrammaticWindowCloseGateWaiters", func(t *testing.T) {
+		// Subcase 1: SetPanel(nil) destroys open panel cleanly without hanging waiters.
+		{
+			p := &frameSpyPlatform{}
+			app := stage1NewApp(t, p)
+			defer app.shutdown()
+
+			var tr *Tray
+			woke := false
+			tr, err := app.NewTray(TrayOptions{
+				Icon:  trayIcon(),
+				Panel: &TrayPanelOptions{Width: 220, Height: 140, Root: emptyView()},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr.OpenPanel()
+			rt := tr.panel.rt
+			rt.produceFrame(true)
+			rt.addWaiter(&waiter{afterRev: rt.semRev, idle: true, done: func(uint64, bool) { woke = true }}, 0)
+			if err := tr.SetPanel(nil); err != nil {
+				t.Fatal(err)
+			}
+			if !woke || !rt.closed {
+				t.Fatalf("SetPanel(nil) did not close runtime and resolve waiters: woke=%v closed=%v", woke, rt.closed)
+			}
+		}
+
+		// Subcase 2: programmatic Window.Close() sets parent.closing=true before closing children;
+		// child OnClosed calling parent.resolveWaiters() must stay gated until parent.closed becomes true.
+		{
+			p := &frameSpyPlatform{}
+			app := stage1NewApp(t, p)
+			defer app.shutdown()
+
+			parent := app.OpenWindow(WindowOptions{Title: "Parent", Width: 260, Height: 180}, emptyView())
+			parent.rt.produceFrame(true)
+
+			parentWoke := false
+			wokeInChildClosed := true
+			wokeAfterResolveInChild := true
+			parentClosingInChild := false
+			parentClosedInChild := true
+
+			parent.rt.addWaiter(&waiter{afterRev: parent.rt.semRev + 1, idle: true, done: func(uint64, bool) { parentWoke = true }}, 0)
+			app.OpenWindow(WindowOptions{
+				Title:  "Child",
+				Width:  160,
+				Height: 100,
+				Parent: parent,
+				OnClosed: func() {
+					parentClosingInChild = parent.rt.closing
+					parentClosedInChild = parent.rt.closed
+					wokeInChildClosed = parentWoke
+					parent.rt.resolveWaiters()
+					wokeAfterResolveInChild = parentWoke
+				},
+			}, emptyView())
+
+			parent.Close()
+			if !parentClosingInChild || parentClosedInChild || wokeInChildClosed || wokeAfterResolveInChild || !parentWoke || !parent.rt.closed {
+				t.Fatalf("programmatic Window.Close waiter gating mismatch: closingInChild=%v closedInChild=%v wokeInChild=%v afterResolve=%v finalWoke=%v closed=%v",
+					parentClosingInChild, parentClosedInChild, wokeInChildClosed, wokeAfterResolveInChild, parentWoke, parent.rt.closed)
+			}
+		}
+	})
+
+	t.Run("FitContentOpenMoveResizeAndOnOpenChangeNoPrematureWake", func(t *testing.T) {
+		for _, fit := range []bool{true, false} {
+			name := "non_fit"
+			if fit {
+				name = "fit_content"
+			}
+			t.Run(name, func(t *testing.T) {
+				p := &frameSpyPlatform{}
+				app := stage1NewApp(t, p)
+				defer app.shutdown()
+
+				boxH := float32(160)
+				var tr *Tray
+				var rt *windowRuntime
+				plainRes, stableRes, idleRes, genRes := false, false, false, false
+				inShowRes, inOnOpenRes := [4]bool{true, true, true, true}, [4]bool{true, true, true, true}
+				armed := false
+
+				panelView := newView(func(*Cx) Element {
+					return Div().ID("panel-root").Width(240).Column().Child(
+						Button("b", "Btn").Height(boxH),
+					)
+				})
+				tr, err := app.NewTray(TrayOptions{
+					Icon: trayIcon(),
+					Panel: &TrayPanelOptions{
+						Width:      240,
+						Height:     180,
+						FitContent: fit,
+						Root:       panelView,
+						OnOpenChange: func(open bool) {
+							if open && armed {
+								inOnOpenRes = [4]bool{plainRes, stableRes, idleRes, genRes}
+								rt.resolveWaiters()
+							}
+						},
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tr.OpenPanel()
+				rt = tr.panel.rt
+				rt.produceFrame(true)
+				tr.ClosePanel()
+				fp := p.panels[0]
+				boxH = 200
+				rt.invalidate(panelView)
+				genBefore := rt.presented.gen
+				fp.onShow = func(*platform.TrayAnchor) {
+					if armed {
+						rt.addWaiter(&waiter{afterRev: 0, idle: false, done: func(uint64, bool) { plainRes = true }}, 0)
+						rt.addWaiter(&waiter{afterRev: 0, idle: true, done: func(uint64, bool) { stableRes = true }}, 0)
+						rt.addWaiter(&waiter{afterRev: 0, idle: true, tasks: true, done: func(uint64, bool) { idleRes = true }}, 0)
+						rt.addWaiter(&waiter{afterRev: 0, idle: true, afterGen: genBefore + 2, done: func(uint64, bool) { genRes = true }}, 0)
+						fp.handler.Moved()
+						fp.handler.Resized(240, boxH, 1)
+						inShowRes = [4]bool{plainRes, stableRes, idleRes, genRes}
+						rt.resolveWaiters()
+					}
+				}
+
+				armed = true
+				tr.OpenPanel()
+				armed = false
+				if inShowRes != [4]bool{} || inOnOpenRes != [4]bool{} {
+					t.Fatalf("%s woke waiters inside ShowAtTray or OnOpenChange(true): show=%v onOpen=%v",
+						name, inShowRes, inOnOpenRes)
+				}
+				rt.produceFrame(true)
+				if !plainRes || !stableRes || !idleRes || !genRes {
+					t.Fatalf("%s waiters failed to settle after open+frame: plain=%v stable=%v idle=%v gen=%v",
+						name, plainRes, stableRes, idleRes, genRes)
+				}
+
+				// Clean reopen (!needsFrame before OpenPanel): ShowAtTray + OnOpenChange(true) must gate
+				// even plain/stable/idle mid-transition; OpenPanel exit wakes plain immediately (while
+				// OnOpenChange(true)'s trailing invalidateRoots marks needsFrame until produceFrame).
+				tr.ClosePanel()
+				plainRes, stableRes, idleRes, genRes = false, false, false, false
+				inShowRes, inOnOpenRes = [4]bool{true, true, true, true}, [4]bool{true, true, true, true}
+				fp.onShow = func(*platform.TrayAnchor) {
+					if armed {
+						rt.addWaiter(&waiter{afterRev: 0, idle: false, done: func(uint64, bool) { plainRes = true }}, 0)
+						rt.addWaiter(&waiter{afterRev: 0, idle: true, done: func(uint64, bool) { stableRes = true }}, 0)
+						rt.addWaiter(&waiter{afterRev: 0, idle: true, tasks: true, done: func(uint64, bool) { idleRes = true }}, 0)
+						rt.resolveWaiters()
+						inShowRes = [4]bool{plainRes, stableRes, idleRes, false}
+					}
+				}
+				armed = true
+				tr.OpenPanel()
+				armed = false
+				if inShowRes != [4]bool{} || inOnOpenRes != [4]bool{} {
+					t.Fatalf("%s clean reopen woke waiters mid-transition: show=%v onOpen=%v", name, inShowRes, inOnOpenRes)
+				}
+				if !plainRes {
+					t.Fatalf("%s clean reopen failed to wake plain waiter upon OpenPanel exit", name)
+				}
+				rt.produceFrame(true)
+				if !stableRes || !idleRes {
+					t.Fatalf("%s clean reopen failed to wake waiters after frame: stable=%v idle=%v",
+						name, stableRes, idleRes)
+				}
+			})
+		}
+	})
+
+	t.Run("OnOpenChangeTrueClosePanelNoReopenTextInputOnceAndDerivedConverged", func(t *testing.T) {
+		p := &frameSpyPlatform{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		var valX Value[int]
+		valX.Set(10)
+		dX := Derive(func(at ReadContext) int { return valX.Get(at) * 2 })
+
+		var tr *Tray
+		textVal := ""
+		armCloseInOpen := false
+		closedInOpenOnce := false
+		waiterDone := false
+		panelView := newView(func(cx *Cx) Element {
+			return Div().ID("panel-root").Width(240).Column().Child(
+				Text(fmt.Sprintf("%d", dX.Get(cx))).ID("dx"),
+				TextField("tf", textVal).Width(180).Height(32),
+			)
+		})
+
+		tr, err := app.NewTray(TrayOptions{
+			Icon: trayIcon(),
+			Panel: &TrayPanelOptions{
+				Width:      240,
+				FitContent: true,
+				Root:       panelView,
+				OnOpenChange: func(open bool) {
+					if open && armCloseInOpen {
+						armCloseInOpen = false
+						closedInOpenOnce = true
+						rt := tr.panel.rt
+						rt.addWaiter(&waiter{afterRev: 0, idle: true, done: func(_ uint64, timedOut bool) {
+							waiterDone = !timedOut
+						}}, 0)
+						tr.ClosePanel()
+					} else if !open && closedInOpenOnce {
+						valX.Set(21)
+					}
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.OpenPanel()
+		rt := tr.panel.rt
+		fp := p.panels[0]
+		rt.setFocus("panel-root/tf", false)
+		rt.produceFrame(true)
+		tr.ClosePanel()
+		fp.textInputs = nil
+
+		armCloseInOpen = true
+		tr.OpenPanel()
+		if armCloseInOpen || !closedInOpenOnce || tr.PanelOpen() || !waiterDone {
+			t.Fatalf("OnOpenChange(true) synchronous ClosePanel wrong state: arm=%v once=%v open=%v waiter=%v",
+				armCloseInOpen, closedInOpenOnce, tr.PanelOpen(), waiterDone)
+		}
+		activeSyncs := 0
+		for _, ti := range fp.textInputs {
+			if ti != nil {
+				activeSyncs++
+			}
+		}
+		if activeSyncs > 1 || rt.lastTextInput.active || (len(fp.textInputs) > 0 && fp.textInputs[len(fp.textInputs)-1] != nil) {
+			t.Fatalf("unexpected TextInput sync jitter while OnOpenChange closed tray: activeSyncs=%d lastActive=%v inputs=%+v",
+				activeSyncs, rt.lastTextInput.active, fp.textInputs)
+		}
+		if app.values.hasPendingDerived() {
+			t.Fatal("OnOpenChange(false) global Derived mutation remained unsettled with zero main windows")
+		}
+
+		tr.OpenPanel()
+		rt.produceFrame(true)
+		if !tr.PanelOpen() || rt.presented.byID.get("panel-root/dx").text != "42" {
+			t.Fatalf("reopen did not render updated Derived=42: open=%v dx=%q",
+				tr.PanelOpen(), rt.presented.byID.get("panel-root/dx").text)
+		}
+	})
+
+	t.Run("PrepareFitBeforeShowAndOnOpenChangePanicPreservePanicAndPostWaiterOnce", func(t *testing.T) {
+		// Case A: postCommitScroll panic in PrepareFitBeforeShow preserves panic; posts waiter once only when waiters exist.
+		for _, withWaiter := range []bool{true, false} {
+			p := &postSpyPlatform{}
+			app := stage1NewApp(t, p)
+
+			boxH := float32(100)
+			rowCount := 10
+			panicOnScroll := false
+			var tr *Tray
+			woke := false
+			panelView := newView(func(*Cx) Element {
+				list := Div().ID("sc").Width(200).Height(60).Column().OverflowYScroll().
+					OnScroll(func(*Cx, ScrollInfo) {
+						if panicOnScroll {
+							panicOnScroll = false
+							if withWaiter {
+								tr.panel.rt.addWaiter(&waiter{afterRev: 0, idle: true, done: func(uint64, bool) { woke = true }}, 0)
+							}
+							panic("fit-panic")
+						}
+					})
+				for i := range rowCount {
+					list.Child(Div().ID("row-" + string(rune('a'+i))).Height(30).Shrink(0))
+				}
+				return Div().ID("panel-root").Width(240).Column().Child(
+					Div().ID("box").Height(boxH),
+					list,
+				)
+			})
+			tr, err := app.NewTray(TrayOptions{
+				Icon:  trayIcon(),
+				Panel: &TrayPanelOptions{Width: 240, FitContent: true, Root: panelView},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr.OpenPanel()
+			rt := tr.panel.rt
+			rt.produceFrame(true)
+			scPt := stage1ElementCenter(t, rt, "panel-root/sc")
+			(*platformHandler)(rt).Scroll(platform.ScrollEvent{X: scPt.X, Y: scPt.Y, DY: 120})
+			rt.produceFrame(true)
+			tr.ClosePanel()
+
+			boxH = 150
+			rowCount = 1
+			rt.invalidate(panelView)
+			panicOnScroll = true
+			p.posted = nil
+
+			var caught any
+			func() {
+				defer func() { caught = recover() }()
+				tr.OpenPanel()
+			}()
+			if caught != "fit-panic" || tr.panel.showPhase != trayShowIdle {
+				t.Fatalf("withWaiter=%v wrong panic unwind: caught=%v phase=%v", withWaiter, caught, tr.panel.showPhase)
+			}
+			if withWaiter {
+				if len(p.posted) != 1 || woke {
+					t.Fatalf("expected 1 posted waiter check after panic: posted=%d woke=%v", len(p.posted), woke)
+				}
+				p.posted[0]()
+				if !woke {
+					t.Fatal("posted waiter check failed to wake waiter after PrepareFitBeforeShow panic")
+				}
+			} else if len(p.posted) != 0 {
+				t.Fatalf("posted unexpected waiter check with zero waiters: %d", len(p.posted))
+			}
+			app.shutdown()
+		}
+
+		// Case B: OnOpenChange(true) calls ClosePanel(); panic("open-change-boom") with postSpyPlatform.
+		for _, withWaiter := range []bool{true, false} {
+			p := &postSpyPlatform{}
+			app := stage1NewApp(t, p)
+
+			var tr *Tray
+			woke := false
+			armPanic := false
+			tr, err := app.NewTray(TrayOptions{
+				Icon: trayIcon(),
+				Panel: &TrayPanelOptions{
+					Width: 240,
+					Root:  emptyView(),
+					OnOpenChange: func(open bool) {
+						if open && armPanic {
+							armPanic = false
+							if withWaiter {
+								tr.panel.rt.addWaiter(&waiter{afterRev: 0, idle: true, done: func(uint64, bool) { woke = true }}, 0)
+							}
+							tr.ClosePanel()
+							panic("open-change-boom")
+						}
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr.OpenPanel()
+			tr.ClosePanel()
+
+			armPanic = true
+			p.posted = nil
+
+			var caught any
+			func() {
+				defer func() { caught = recover() }()
+				tr.OpenPanel()
+			}()
+			if caught != "open-change-boom" || tr.PanelOpen() || tr.panel.pendingClose != nil {
+				t.Fatalf("withWaiter=%v OnOpenChange close+panic leaked state: caught=%v open=%v pending=%+v",
+					withWaiter, caught, tr.PanelOpen(), tr.panel.pendingClose)
+			}
+			if withWaiter {
+				if len(p.posted) == 0 || len(p.posted) > 2 || woke {
+					t.Fatalf("expected 1..2 bounded posted waiter checks after OnOpenChange panic: posted=%d woke=%v", len(p.posted), woke)
+				}
+				for _, fn := range p.posted {
+					fn()
+				}
+				if !woke {
+					t.Fatal("posted check failed to wake waiter after OnOpenChange close+panic")
+				}
+			} else if len(p.posted) != 0 {
+				t.Fatalf("posted unexpected waiter check with zero waiters: %d", len(p.posted))
+			}
+			app.shutdown()
+		}
+	})
+
+	t.Run("IdleClosePanelOuterCallbackPanicPostsWaiterCheck", func(t *testing.T) {
+		p := &postSpyPlatform{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		tr, err := app.NewTray(TrayOptions{
+			Icon:  trayIcon(),
+			Panel: &TrayPanelOptions{Width: 240, Height: 160, Root: emptyView()},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.OpenPanel()
+		rt := tr.panel.rt
+		rt.produceFrame(true)
+
+		woke := false
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			scope := rt.enterInputDispatch(true)
+			defer rt.abortInputDispatch(scope)
+			rt.addWaiter(&waiter{afterRev: 0, idle: true, done: func(uint64, bool) { woke = true }}, 0)
+			p.posted = nil
+			tr.ClosePanel()
+			panic("outer-boom")
+		}()
+		if caught != "outer-boom" || woke || len(p.posted) != 1 {
+			t.Fatalf("outer panic after ClosePanel wrong post state: caught=%v woke=%v posted=%d",
+				caught, woke, len(p.posted))
+		}
+		p.posted[0]()
+		if !woke {
+			t.Fatal("posted waiter check failed to wake waiter after outer callback panic")
+		}
+	})
+
+	t.Run("OnNextFrameCloseTraySkipsFrameBodyAndFrozenAgentSyncDerivedBlocksWaiter", func(t *testing.T) {
+		// Part 1: OnNextFrame closing tray panel skips frameBody without producing a hidden frame.
+		{
+			p := &postSpyPlatform{}
+			app := stage1NewApp(t, p)
+			defer app.shutdown()
+
+			var hdl *Handle
+			var tr *Tray
+			panelView := newView(func(cx *Cx) Element {
+				hdl = cx.Handle()
+				return Div().ID("panel-root").Width(240).Height(160)
+			})
+			tr, err := app.NewTray(TrayOptions{
+				Icon:  trayIcon(),
+				Panel: &TrayPanelOptions{Width: 240, Height: 160, Root: panelView},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr.OpenPanel()
+			rt := tr.panel.rt
+			fp := p.panels[0]
+			rt.produceFrame(true)
+
+			rendersBefore := rt.renders
+			hdl.OnNextFrame(func(time.Time) {
+				tr.ClosePanel()
+			})
+			rt.flushFrameCallbacks()
+			reqsBefore := fp.requests
+			fp.handler.Frame(platform.FrameInfo{})
+			if tr.PanelOpen() || rt.renders != rendersBefore || tr.panel.pendingClose != nil || fp.requests != reqsBefore {
+				t.Fatalf("OnNextFrame close did not skip hidden frameBody cleanly: open=%v renders=%d->%d pending=%+v reqs=%d->%d",
+					tr.PanelOpen(), rendersBefore, rt.renders, tr.panel.pendingClose, reqsBefore, fp.requests)
+			}
+		}
+
+		// Part 2: frozen tray sync produceFrame converging Derived keeps stable() false while producingFrame==true.
+		{
+			p := &postSpyPlatform{}
+			app := stage1NewApp(t, p)
+			defer app.shutdown()
+
+			var valA Value[int]
+			d := Derive(func(at ReadContext) int { return valA.Get(at) * 3 })
+			var rt *windowRuntime
+			stableDuringProduce := true
+			woke := false
+			wokeDuringBuild := true
+
+			panelView := newView(func(cx *Cx) Element {
+				if rt != nil && rt.producingFrame && rt.frozenTrayPanel() {
+					stableDuringProduce = rt.stable()
+					rt.resolveWaiters()
+					wokeDuringBuild = woke
+				}
+				return Div().ID("panel-root").Width(240).Height(160).Child(
+					Text(fmt.Sprintf("%d", d.Get(cx))).ID("v"),
+				)
+			})
+			tr, err := app.NewTray(TrayOptions{
+				Icon:  trayIcon(),
+				Panel: &TrayPanelOptions{Width: 240, Height: 160, Root: panelView},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr.OpenPanel()
+			rt = tr.panel.rt
+			rt.produceFrame(true)
+			tr.ClosePanel()
+
+			valA.Set(5)
+			rt.invalidate(panelView)
+			rt.addWaiter(&waiter{afterRev: rt.semRev, idle: true, done: func(uint64, bool) { woke = true }}, 0)
+			if woke {
+				t.Fatal("afterRev waiter resolved before frozen produceFrame")
+			}
+			rt.produceFrame(true)
+			if stableDuringProduce || !woke || wokeDuringBuild || !rt.stable() || rt.presented.byID.get("panel-root/v").text != "15" {
+				t.Fatalf("frozen produceFrame Derived convergence wrong stable/waiter state: stableMid=%v woke=%v wokeMid=%v finalStable=%v text=%q",
+					stableDuringProduce, woke, wokeDuringBuild, rt.stable(), rt.presented.byID.get("panel-root/v").text)
+			}
+		}
+	})
+
+	t.Run("SetFocusIDAndIdleFocusClearIMEPending", func(t *testing.T) {
+		p := &frameSpyPlatform{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		pendingInBlur := true
+		var rt *windowRuntime
+		var n2 *node
+		win := app.OpenWindow(WindowOptions{Title: "FocusIMEClear", Width: 280, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(280).Height(160).Column().Child(
+				withTextBlur(TextField("tf1", ""), func(*Cx) bool {
+					pendingInBlur = rt.imeCommitPending
+					return false
+				}),
+				TextField("tf2", "").Width(180).Height(32),
+			)
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+		n2 = rt.presented.byID.get("root/tf2")
+		ph := (*platformHandler)(rt)
+
+		// Same-ID setFocusID preserves imeCommitPending; different-ID clears it even when !composing.
+		rt.setFocus("root/tf1", false)
+		ph.Preedit("py", 2)
+		ph.Preedit("", 0)
+		rt.setFocusID("root/tf1")
+		if !rt.imeCommitPending {
+			t.Fatal("same-ID setFocusID cleared imeCommitPending")
+		}
+		rt.setFocusID("root/tf2")
+		if rt.imeCommitPending {
+			t.Fatal("different-ID setFocusID left stale imeCommitPending")
+		}
+
+		// Idle setFocus clears imeCommitPending before entering phaseInternal / OnBlur.
+		rt.setFocus("root/tf1", false)
+		ph.Preedit("py", 2)
+		ph.Preedit("", 0)
+		pendingInBlur = true
+		rt.setFocus("root/tf2", false)
+		if pendingInBlur || rt.imeCommitPending {
+			t.Fatalf("idle setFocus leaked imeCommitPending into blur: inBlur=%v final=%v", pendingInBlur, rt.imeCommitPending)
+		}
+
+		// Idle focusSemantic clears imeCommitPending before entering phaseInternal / OnBlur.
+		rt.setFocus("root/tf1", false)
+		ph.Preedit("py", 2)
+		ph.Preedit("", 0)
+		pendingInBlur = true
+		if err := rt.focusSemantic(n2); err != nil {
+			t.Fatal(err)
+		}
+		if pendingInBlur || rt.imeCommitPending {
+			t.Fatalf("idle focusSemantic leaked imeCommitPending into blur: inBlur=%v final=%v", pendingInBlur, rt.imeCommitPending)
+		}
+	})
+
+	t.Run("WebViewFocusOutMoveFocusToOnDismissClearsIMEPending", func(t *testing.T) {
+		cw := newHeadlessCompositedWindow()
+		pendingInDismiss := true
+		inTxInDismiss := true
+		queuedLenInDismiss := -1
+		wvCommitInDismiss := -1
+		dismissed := false
+		tfText := ""
+		popOpen := false
+		var h *Headless
+
+		v := newView(func(*Cx) Element {
+			hostBox := Div().ID("popHost").Width(10).Height(10)
+			if popOpen {
+				hostBox.Child(Anchored(Div().ID("pb").Width(80).Height(30).Child(Text("P"))).
+					Position(10, 10).
+					OnDismiss(func(*Cx) {
+						popOpen = false
+						dismissed = true
+						pendingInDismiss = h.w.imeCommitPending
+						inTxInDismiss = h.w.inNativeIMETransaction()
+						beforeCommits := 0
+						for _, ev := range cw.imes {
+							if ev.id == "root/wv" && ev.ev.Kind == platform.HostIMECommit {
+								beforeCommits++
+							}
+						}
+						(*platformHandler)(h.w).Text("x")
+						queuedLenInDismiss = len(h.w.pendingInputs)
+						afterCommits := 0
+						for _, ev := range cw.imes {
+							if ev.id == "root/wv" && ev.ev.Kind == platform.HostIMECommit {
+								afterCommits++
+							}
+						}
+						wvCommitInDismiss = afterCommits - beforeCommits
+					}))
+			}
+			return Div().ID("root").Width(320).Height(220).Column().Child(
+				WebView("wv").Width(240).Height(80),
+				TextField("tf", tfText).Width(200).Height(32).OnChange(func(_ *Cx, v string) {
+					tfText = v
+				}),
+				hostBox,
+			)
+		})
+		h = NewHeadless(v, HeadlessOptions{Width: 320, Height: 220, compositedHost: cw})
+		defer h.Close()
+
+		h.Focus("root/wv")
+		h.Settle()
+		h.do(func() { popOpen = true })
+		h.nextFrame()
+		var gotPending bool
+		h.do(func() {
+			ph := (*platformHandler)(h.w)
+			ph.Preedit("py", 2)
+			ph.Preedit("", 0)
+			gotPending = h.w.imeCommitPending
+			if !gotPending {
+				return
+			}
+			h.w.hostEvent("root/wv", platform.WebViewEvent{Kind: platform.WebViewEventFocusOut, Delta: 1})
+		})
+		if !gotPending {
+			t.Fatal("expected imeCommitPending true after WebView empty Preedit")
+		}
+		h.Settle()
+		if !dismissed || popOpen || pendingInDismiss || inTxInDismiss || queuedLenInDismiss != 1 || wvCommitInDismiss != 0 || h.w.imeCommitPending || h.Focused() != "root/tf" {
+			t.Fatalf("WebViewEventFocusOut -> moveFocusTo -> OnDismiss leaked imeCommitPending: dismissed=%v popOpen=%v inDismiss=%v inTx=%v queuedInDis=%d commitInDis=%d finalPending=%v focusFinal=%q tfText=%q",
+				dismissed, popOpen, pendingInDismiss, inTxInDismiss, queuedLenInDismiss, wvCommitInDismiss, h.w.imeCommitPending, h.Focused(), tfText)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("BusyDeactivateClearsIMEPendingBeforeOnActiveChange", func(t *testing.T) {
+		p := &frameSpyPlatform{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		pendingInActive := true
+		var rt *windowRuntime
+		win := app.OpenWindow(WindowOptions{
+			Title:  "BusyDeactivate",
+			Width:  260,
+			Height: 160,
+			OnActiveChange: func(cx *Cx) {
+				if !cx.Window().Active() {
+					pendingInActive = rt.imeCommitPending
+				}
+			},
+		}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(260).Height(160).Column().Child(
+				TextField("tf", "").Width(180).Height(32),
+				Button("btn", "Deact").Width(120).Height(32).OnClick(func(*Cx) {
+					ph := (*platformHandler)(rt)
+					ph.Preedit("py", 2)
+					ph.Preedit("", 0)
+					ph.FocusChanged(false)
+				}),
+			)
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+		rt.setActive(true)
+		rt.setFocus("root/tf", false)
+
+		stage5DispatchClick(t, rt, "root/btn")
+		if pendingInActive || rt.imeCommitPending {
+			t.Fatalf("busy FocusChanged(false) leaked imeCommitPending before OnActiveChange: inActive=%v final=%v",
+				pendingInActive, rt.imeCommitPending)
+		}
+	})
+
+	t.Run("DrainPendingInputsTurnBudgetExhaustionClearsIMEPending", func(t *testing.T) {
+		p := &frameSpyPlatform{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		var rt *windowRuntime
+		var boxPt Point
+		armPreeditOnLast := false
+		moves := 0
+		win := app.OpenWindow(WindowOptions{Title: "TurnBudgetIME", Width: 260, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(260).Height(160).Column().Child(
+				TextField("tf", "").Width(180).Height(32),
+				Div().ID("box").Width(180).Height(60).OnPointerMove(func(*Cx, PointerEvent) {
+					moves++
+					if moves == maxPendingInputsPerTurn && armPreeditOnLast {
+						armPreeditOnLast = false
+						ph := (*platformHandler)(rt)
+						ph.Preedit("py", 2)
+						ph.Preedit("", 0)
+					}
+				}),
+			)
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+		rt.setFocus("root/tf", false)
+		boxPt = stage1ElementCenter(t, rt, "root/box")
+
+		// Pre-set pendingInputContinueQueued=true so re-hitting maxPendingInputsPerTurn yields without re-posting,
+		// and verify imeCommitPending set on item 64 is still cleared.
+		rt.pendingInputContinueQueued = true
+		rt.deferredInputFrame = true
+		for range maxPendingInputsPerTurn + 1 {
+			rt.pendingInputs = append(rt.pendingInputs, pendingInput{
+				kind:    pendingInputPointer,
+				hideGen: rt.hideGeneration,
+				pointer: platform.PointerEvent{Kind: platform.PointerMove, X: boxPt.X, Y: boxPt.Y},
+			})
+		}
+		armPreeditOnLast = true
+		rt.runInputSafeExit()
+		if len(rt.pendingInputs) != 1 || rt.imeCommitPending || armPreeditOnLast {
+			t.Fatalf("turn budget exhaustion leaked imeCommitPending: rem=%d pending=%v armLeft=%v",
+				len(rt.pendingInputs), rt.imeCommitPending, armPreeditOnLast)
+		}
+	})
+
+	t.Run("HiddenOrFrozenTrayPreeditDoesNotCreateIMEPending", func(t *testing.T) {
+		// Subcase A: hidden Window.
+		{
+			p := &frameSpyPlatform{}
+			app := stage1NewApp(t, p)
+			defer app.shutdown()
+
+			win := app.OpenWindow(WindowOptions{Title: "HiddenPreedit", Width: 260, Height: 160}, newView(func(*Cx) Element {
+				return Div().ID("root").Width(260).Height(160).Child(TextField("tf", "").Width(180).Height(32))
+			}))
+			defer win.Close()
+			rt := win.rt
+			rt.produceFrame(true)
+			rt.setFocus("root/tf", false)
+			win.Hide()
+			ph := (*platformHandler)(rt)
+			ph.Preedit("拼", 3)
+			ph.Preedit("", 0)
+			if rt.composing || rt.imeCommitPending {
+				t.Fatalf("hidden Window Preedit created composing/imeCommitPending: composing=%v pending=%v",
+					rt.composing, rt.imeCommitPending)
+			}
+		}
+
+		// Subcase B: frozen closed Tray.
+		{
+			p := &frameSpyPlatform{}
+			app := stage1NewApp(t, p)
+			defer app.shutdown()
+
+			tr, err := app.NewTray(TrayOptions{
+				Icon:  trayIcon(),
+				Panel: &TrayPanelOptions{Width: 260, Height: 160, Root: newView(func(*Cx) Element { return Div().ID("root").Child(TextField("tf", "").Width(180).Height(32)) })},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr.OpenPanel()
+			rt := tr.panel.rt
+			rt.produceFrame(true)
+			rt.setFocus("root/tf", false)
+			tr.ClosePanel()
+			ph := (*platformHandler)(rt)
+			ph.Preedit("拼", 3)
+			ph.Preedit("", 0)
+			if rt.composing || rt.imeCommitPending {
+				t.Fatalf("frozen Tray Preedit created composing/imeCommitPending: composing=%v pending=%v",
+					rt.composing, rt.imeCommitPending)
+			}
+		}
+	})
+
+	t.Run("SameIDWebViewAndFieldInvalidationClearIMEPending", func(t *testing.T) {
+		cw := newHeadlessCompositedWindow()
+		h := NewHeadless(newView(func(*Cx) Element {
+			return Div().ID("root").Width(300).Height(220).Column().Child(
+				WebView("wv").Width(240).Height(80),
+				TextField("tf", "").Width(200).Height(32),
+			)
+		}), HeadlessOptions{Width: 300, Height: 220, compositedHost: cw})
+		defer h.Close()
+
+		h.Focus("root/wv")
+		h.Settle()
+
+		// 1. WebViewEventTextInput{Active: false} when !composing && imeCommitPending clears pending without bumping compRevision
+		// (both from Active:true -> false transition and when st.textInput.Active was already false).
+		var revBefore, revAfter, revTransBefore, revTransAfter uint64
+		var pendingAfterTI, pendingAfterTITrans, pendingAfterTerm, pendingAfterRetire, pendingAfterFieldDiscard bool
+		h.do(func() {
+			ph := (*platformHandler)(h.w)
+			ph.Preedit("py", 2)
+			ph.Preedit("", 0)
+			revBefore = h.w.compRevision
+			h.w.hostEvent("root/wv", platform.WebViewEvent{Kind: platform.WebViewEventTextInput, TextInput: platform.WebViewTextInput{Active: false}})
+			revAfter = h.w.compRevision
+			pendingAfterTI = h.w.imeCommitPending
+
+			h.w.hostEvent("root/wv", platform.WebViewEvent{Kind: platform.WebViewEventTextInput, TextInput: platform.WebViewTextInput{Active: true}})
+			ph.Preedit("py", 2)
+			ph.Preedit("", 0)
+			revTransBefore = h.w.compRevision
+			h.w.hostEvent("root/wv", platform.WebViewEvent{Kind: platform.WebViewEventTextInput, TextInput: platform.WebViewTextInput{Active: false}})
+			revTransAfter = h.w.compRevision
+			pendingAfterTITrans = h.w.imeCommitPending
+
+			// 2. hostTerminated on focused WebView clears imeCommitPending.
+			ph.Preedit("py", 2)
+			ph.Preedit("", 0)
+			h.w.hostTerminated(h.w.hosts["root/wv"])
+			pendingAfterTerm = h.w.imeCommitPending
+
+			// 3. Same-ID host invalidation / clearHostInteraction clears imeCommitPending.
+			st := h.w.hosts["root/wv"]
+			st.stopped = false
+			ph.Preedit("py", 2)
+			ph.Preedit("", 0)
+			h.w.clearHostInteraction("root/wv")
+			pendingAfterRetire = h.w.imeCommitPending
+
+			// 4. TextField discardFieldPreedit clears !composing && imeCommitPending.
+			h.w.setFocus("root/tf", false)
+			ph.Preedit("py", 2)
+			ph.Preedit("", 0)
+			h.w.discardFieldPreedit(h.w.presented.byID.get("root/tf"))
+			pendingAfterFieldDiscard = h.w.imeCommitPending
+		})
+		if revAfter != revBefore || revTransAfter != revTransBefore || pendingAfterTI || pendingAfterTITrans || pendingAfterTerm || pendingAfterRetire || pendingAfterFieldDiscard {
+			t.Fatalf("same-ID target invalidation failed to clear !composing && imeCommitPending: rev=%d->%d/%d->%d ti=%v tiTrans=%v term=%v retire=%v field=%v",
+				revBefore, revAfter, revTransBefore, revTransAfter, pendingAfterTI, pendingAfterTITrans, pendingAfterTerm, pendingAfterRetire, pendingAfterFieldDiscard)
+		}
+		noErrors(t, h)
 	})
 }

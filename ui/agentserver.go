@@ -114,7 +114,15 @@ func (w *windowRuntime) busyTasks() int32 {
 // stable reports no pending frame other than the next frame of running
 // animations (a spinner may run for long).
 func (w *windowRuntime) stable() bool {
-	return w.closed || !w.waiterGated() && !w.hasPendingSafeExitWork() && w.commitPhase == phaseIdle && !w.building && w.interPass == nil && !w.app.values.hasPendingDerived() && (!w.needsFrame || w.animOnly)
+	return w.closed ||
+		!w.waiterGated() &&
+			!w.hasPendingSafeExitWork() &&
+			w.commitPhase == phaseIdle &&
+			!w.building &&
+			w.interPass == nil &&
+			((!w.producingFrame && w.frozenTrayPanel()) ||
+				!w.app.values.hasPendingDerived() &&
+					(!w.needsFrame || w.animOnly))
 }
 
 func (w *windowRuntime) resolveWaiters() {

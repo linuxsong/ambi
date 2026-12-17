@@ -737,22 +737,26 @@ func (w *windowRuntime) drainPendingTrayCloses() {
 	if w == nil || w.trayPanel == nil {
 		return
 	}
-	for range 8 {
-		p := w.trayPanel
-		if p == nil || p.pendingClose == nil {
-			break
-		}
-		settlement := p.pendingClose
-		p.pendingClose = nil
-		if !w.closed && w.trayPanelClosingGen(settlement.closeGen) {
-			w.resetForTrayPanelCloseWith(settlement.closeGen, settlement.plan)
-			if p.pendingClose == nil && p.showPhase != trayShowPendingOpen && w.trayPanelClosingGen(settlement.closeGen) {
-				w.freezeTrayPanelScheduling()
+	if p := w.trayPanel; p != nil && p.pendingClose != nil {
+		p.withTransition(func() {
+			for range 8 {
+				p := w.trayPanel
+				if p == nil || p.pendingClose == nil {
+					break
+				}
+				settlement := p.pendingClose
+				p.pendingClose = nil
+				if !w.closed && w.trayPanelClosingGen(settlement.closeGen) {
+					w.resetForTrayPanelCloseWith(settlement.closeGen, settlement.plan)
+					if p.pendingClose == nil && p.showPhase != trayShowPendingOpen && w.trayPanelClosingGen(settlement.closeGen) {
+						w.freezeTrayPanelScheduling()
+					}
+				}
 			}
-		}
-	}
-	if p := w.trayPanel; p != nil && p.pendingClose != nil && (w.closed || !w.trayPanelClosingGen(p.pendingClose.closeGen)) {
-		p.pendingClose = nil
+			if p := w.trayPanel; p != nil && p.pendingClose != nil && (w.closed || !w.trayPanelClosingGen(p.pendingClose.closeGen)) {
+				p.pendingClose = nil
+			}
+		})
 	}
 }
 
@@ -946,10 +950,14 @@ func (w *windowRuntime) finishProduceFrame() {
 	}
 }
 
-func (w *windowRuntime) produceFrameBody(submit bool) {
+func (w *windowRuntime) clearIdleIMEPending() {
 	if !w.inInputDispatch() && w.nativeEditDepth == 0 && w.committingCompositionDepth == 0 {
 		w.imeCommitPending = false
 	}
+}
+
+func (w *windowRuntime) produceFrameBody(submit bool) {
+	w.clearIdleIMEPending()
 	w.flushGeometryChange()
 	var signal time.Time
 	if frameMetricsEnabled && submit {
@@ -1848,6 +1856,7 @@ func (w *windowRuntime) nextEditEpoch() uint64 {
 }
 
 func (w *windowRuntime) clearComposition() {
+	w.imeCommitPending = false
 	if w.composing || w.preedit != "" || w.preeditCaret != 0 {
 		w.composing, w.preedit, w.preeditCaret = false, "", 0
 		w.compRevision++
@@ -1857,8 +1866,8 @@ func (w *windowRuntime) clearComposition() {
 func (w *windowRuntime) syncTextInput(f *frame) {
 	var next textInputSyncState
 	var textStr string
-	// A modal-blocked window or read-only field gets no input method.
-	if w.isModalBlocked() {
+	// A modal-blocked window, frozen tray panel, or read-only field gets no input method.
+	if w.isModalBlocked() || w.frozenTrayPanel() {
 		if next != w.lastTextInput {
 			w.lastTextInput = next
 			w.plat.SetTextInput(nil)
@@ -2126,6 +2135,7 @@ func (w *windowRuntime) setActive(active bool) {
 	}
 	w.tipSuspended = !active
 	if !active {
+		w.imeCommitPending = false
 		w.scheduleTooltip("")
 		plan := w.retireAllInternal(retireDeactivate)
 		w.applyTeardownPaintOnly(&plan)

@@ -1146,6 +1146,7 @@ func (w *windowRuntime) setFocus(id string, keyboard bool) bool {
 	if w.commitPhase != phaseIdle {
 		return w.setFocusCore(id, keyboard, false)
 	}
+	w.clearIdleIMEPending()
 	w.commitPhase = phaseInternal
 	drained := false
 	defer func() {
@@ -1455,6 +1456,7 @@ func (w *windowRuntime) moveFocusTo(target *node) {
 	}
 	if w.presented != nil {
 		if w.commitPhase == phaseIdle && !w.building {
+			w.clearIdleIMEPending()
 			w.commitPhase = phaseInternal
 			drained := false
 			defer func() {
@@ -1999,7 +2001,7 @@ func (w *windowRuntime) preeditInput(s string, caret int) {
 }
 
 func (w *windowRuntime) preeditInputBody(s string, caret int) {
-	if w.isClosingOrClosed() || w.isModalBlocked() {
+	if w.isClosingOrClosed() || w.hidden || w.isModalBlocked() {
 		w.imeCommitPending = false
 		if w.composing {
 			w.cancelComposition()

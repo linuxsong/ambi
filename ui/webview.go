@@ -1623,11 +1623,11 @@ func (w *windowRuntime) hostEvent(id string, raw any) {
 			}
 		}
 	case platform.WebViewEventTextInput:
+		if !ev.TextInput.Active && w.focus == id {
+			w.clearComposition()
+		}
 		if st.textInput != ev.TextInput {
 			st.textInput = ev.TextInput
-			if !ev.TextInput.Active && w.focus == id && w.composing {
-				w.clearComposition()
-			}
 			if w.plat != nil && w.presented != nil {
 				w.syncTextInput(w.presented)
 			}
@@ -1740,6 +1740,9 @@ func (w *windowRuntime) hostTerminated(st *hostState) {
 	st.cancelEvals()
 	if w.isClosingOrClosed() || w.hosts[st.id] != st {
 		return
+	}
+	if w.focus == st.id {
+		w.clearComposition()
 	}
 	st.reloadPending = false
 	if st.onGone != nil {

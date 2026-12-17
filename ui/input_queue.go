@@ -117,10 +117,12 @@ func (w *windowRuntime) waiterGated() bool {
 		return false
 	}
 	return w.inInputDispatch() ||
+		w.isClosingOrClosed() ||
 		w.inputExitPhase != inputExitIdle ||
 		len(w.pendingInputs) > 0 ||
 		w.hasPrioritySafeExitInterrupt() ||
-		w.hasPendingFitHeight()
+		w.hasPendingFitHeight() ||
+		(w.trayPanel != nil && w.trayPanel.transitionDepth > 0)
 }
 
 func (w *windowRuntime) hasPendingFitHeight() bool {
@@ -534,6 +536,7 @@ func (w *windowRuntime) drainPendingInputsAtSafeExit() {
 			break
 		}
 		if replayed >= maxPendingInputsPerTurn {
+			w.imeCommitPending = false
 			w.schedulePendingInputsContinuation()
 			break
 		}

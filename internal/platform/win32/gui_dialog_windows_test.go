@@ -22,13 +22,10 @@ var (
 	procGetMenuState             = user32.NewProc("GetMenuState")
 	procGetMenuStringW           = user32.NewProc("GetMenuStringW")
 	procGetSubMenu               = user32.NewProc("GetSubMenu")
-	procGetWindow                = user32.NewProc("GetWindow")
 	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
-	procIsWindowEnabled          = user32.NewProc("IsWindowEnabled")
 )
 
 const (
-	gwOwner      = 4
 	mnGetHMenu   = 0x01e1
 	mfByPosition = 0x400
 	classDialog  = "#32770"

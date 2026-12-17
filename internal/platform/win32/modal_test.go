@@ -1,0 +1,232 @@
+package win32
+
+import (
+	"math"
+	"slices"
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func TestWin32WindowStylesAndTitleBarControls(t *testing.T) {
+	cases := []struct {
+		name         string
+		kind         platform.WindowKind
+		resizable    bool
+		wantMinBox   bool
+		wantMaxBox   bool
+		wantThick    bool
+		wantToolEx   bool
+		wantControls []platform.WindowControl
+	}{
+		{
+			name:         "regular resizable",
+			kind:         platform.WindowKindRegular,
+			resizable:    true,
+			wantMinBox:   true,
+			wantMaxBox:   true,
+			wantThick:    true,
+			wantControls: []platform.WindowControl{platform.WindowControlMinimize, platform.WindowControlMaximize, platform.WindowControlClose},
+		},
+		{
+			name:         "regular fixed",
+			kind:         platform.WindowKindRegular,
+			resizable:    false,
+			wantMinBox:   true,
+			wantControls: []platform.WindowControl{platform.WindowControlMinimize, platform.WindowControlClose},
+		},
+		{
+			name:         "dialog resizable",
+			kind:         platform.WindowKindDialog,
+			resizable:    true,
+			wantThick:    true,
+			wantControls: []platform.WindowControl{platform.WindowControlClose},
+		},
+		{
+			name:         "dialog fixed",
+			kind:         platform.WindowKindDialog,
+			resizable:    false,
+			wantControls: []platform.WindowControl{platform.WindowControlClose},
+		},
+		{
+			name:         "utility resizable",
+			kind:         platform.WindowKindUtility,
+			resizable:    true,
+			wantThick:    true,
+			wantToolEx:   true,
+			wantControls: []platform.WindowControl{platform.WindowControlClose},
+		},
+		{
+			name:         "utility fixed",
+			kind:         platform.WindowKindUtility,
+			resizable:    false,
+			wantToolEx:   true,
+			wantControls: []platform.WindowControl{platform.WindowControlClose},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			style, exStyle := win32WindowStyles(tc.kind, tc.resizable)
+			if got := style&wsMinimizeBox != 0; got != tc.wantMinBox {
+				t.Errorf("wsMinimizeBox = %v, want %v (style=%#x)", got, tc.wantMinBox, style)
+			}
+			if got := style&wsMaximizeBox != 0; got != tc.wantMaxBox {
+				t.Errorf("wsMaximizeBox = %v, want %v (style=%#x)", got, tc.wantMaxBox, style)
+			}
+			if got := style&wsThickFrame != 0; got != tc.wantThick {
+				t.Errorf("wsThickFrame = %v, want %v (style=%#x)", got, tc.wantThick, style)
+			}
+			if got := exStyle&wsExToolWindow != 0; got != tc.wantToolEx {
+				t.Errorf("wsExToolWindow = %v, want %v (exStyle=%#x)", got, tc.wantToolEx, exStyle)
+			}
+			controls := win32TitleBarControlsForStyle(style)
+			if !slices.Equal(controls, tc.wantControls) {
+				t.Errorf("controls = %v, want %v", controls, tc.wantControls)
+			}
+		})
+	}
+}
+
+func TestWin32CenterRectOverParent(t *testing.T) {
+	work := rect{0, 0, 1920, 1040}
+
+	t.Run("centers directly inside parent anchor", func(t *testing.T) {
+		anchor := rect{400, 200, 1200, 800}
+		got := win32CenterRectOverParent(400, 200, anchor, true, work)
+		want := rect{600, 400, 1000, 600}
+		if got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("clamps centered rect into work area when parent overhangs", func(t *testing.T) {
+		anchor := rect{-200, -100, 200, 300}
+		got := win32CenterRectOverParent(500, 400, anchor, true, work)
+		want := rect{0, 0, 500, 400}
+		if got != want {
+			t.Fatalf("top-left clamp = %+v, want %+v", got, want)
+		}
+
+		anchorBR := rect{1700, 850, 2300, 1300}
+		gotBR := win32CenterRectOverParent(500, 400, anchorBR, true, work)
+		wantBR := rect{1420, 640, 1920, 1040}
+		if gotBR != wantBR {
+			t.Fatalf("bottom-right clamp = %+v, want %+v", gotBR, wantBR)
+		}
+	})
+
+	t.Run("oversized child keeps top-left inside work area", func(t *testing.T) {
+		anchor := rect{400, 200, 1200, 800}
+		got := win32CenterRectOverParent(2400, 1400, anchor, true, work)
+		want := rect{0, 0, 2400, 1400}
+		if got != want {
+			t.Fatalf("oversized = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("falls back to work area without valid anchor", func(t *testing.T) {
+		got := win32CenterRectOverParent(400, 200, rect{}, false, work)
+		want := rect{760, 420, 1160, 620}
+		if got != want {
+			t.Fatalf("work fallback = %+v, want %+v", got, want)
+		}
+		gotEmpty := win32CenterRectOverParent(400, 200, rect{100, 100, 100, 100}, true, work)
+		if gotEmpty != want {
+			t.Fatalf("empty anchor fallback = %+v, want %+v", gotEmpty, want)
+		}
+	})
+
+	t.Run("overflow safe with extreme anchor bounds", func(t *testing.T) {
+		extremeWork := rect{math.MaxInt32 - 1000, math.MaxInt32 - 1000, math.MaxInt32, math.MaxInt32}
+		anchor := rect{math.MaxInt32 - 600, math.MaxInt32 - 600, math.MaxInt32 - 100, math.MaxInt32 - 100}
+		got := win32CenterRectOverParent(200, 200, anchor, true, extremeWork)
+		if got.left < extremeWork.left || got.top < extremeWork.top || got.right > extremeWork.right || got.bottom > extremeWork.bottom {
+			t.Fatalf("extreme work clamping out of bounds: %+v not in %+v", got, extremeWork)
+		}
+	})
+}
+
+func TestWin32ResolveParentCenteredPlan(t *testing.T) {
+	secondary := win32Display{
+		device: `\\.\DISPLAY2`,
+		bounds: rect{2000, 0, 3920, 1080},
+		work:   rect{2000, 0, 3920, 1040},
+		dpi:    144, // 150%
+	}
+	outerAtDPI := func(physW, physH int32, dpi uint32) rect {
+		scale := int32(dpi / 96)
+		if dpi == 144 {
+			return rect{-12, -48, physW + 12, physH + 12} // 24x60 total NC chrome
+		}
+		return rect{-8 * scale, -32 * scale, physW + 8*scale, physH + 8*scale}
+	}
+
+	t.Run("pre-scales and centers on parent monitor DPI", func(t *testing.T) {
+		anchor := rect{2400, 200, 3400, 800}
+		plan := win32ResolveParentCenteredPlan(400, 200, 0, 0, 0, 0, secondary, anchor, true, 96, outerAtDPI)
+		if !plan.hasPosition || plan.targetDPI != 144 {
+			t.Fatalf("plan = %+v, want hasPosition=true and targetDPI=144", plan)
+		}
+		// 400x200 at 144 DPI = 600x300 physical client + 24x60 frame = 624x360 outer.
+		if plan.outerRect.width() != 624 || plan.outerRect.height() != 360 {
+			t.Fatalf("outer size = %dx%d, want 624x360", plan.outerRect.width(), plan.outerRect.height())
+		}
+		want := rect{2588, 320, 3212, 680}
+		if plan.outerRect != want {
+			t.Fatalf("outerRect = %+v, want %+v", plan.outerRect, want)
+		}
+	})
+
+	t.Run("shrinks oversized dialog to fit target monitor work area", func(t *testing.T) {
+		anchor := rect{2400, 200, 3400, 800}
+		plan := win32ResolveParentCenteredPlan(2000, 1000, 0, 0, 0, 0, secondary, anchor, true, 96, outerAtDPI)
+		if plan.outerRect.width() > secondary.work.width() || plan.outerRect.height() > secondary.work.height() {
+			t.Fatalf("outerRect %+v exceeds work %+v", plan.outerRect, secondary.work)
+		}
+		if plan.outerRect.left < secondary.work.left || plan.outerRect.top < secondary.work.top {
+			t.Fatalf("outerRect %+v starts before work %+v", plan.outerRect, secondary.work)
+		}
+	})
+
+	t.Run("falls back cleanly when display DPI is zero", func(t *testing.T) {
+		zeroDPI := win32Display{bounds: rect{0, 0, 1280, 720}, work: rect{0, 0, 1280, 680}, dpi: 0}
+		plan := win32ResolveParentCenteredPlan(300, 200, 0, 0, 0, 0, zeroDPI, rect{}, false, 120, nil)
+		if plan.targetDPI != 120 {
+			t.Fatalf("targetDPI = %d, want fallback 120", plan.targetDPI)
+		}
+		plan96 := win32ResolveParentCenteredPlan(300, 200, 0, 0, 0, 0, zeroDPI, rect{}, false, 0, nil)
+		if plan96.targetDPI != 96 {
+			t.Fatalf("targetDPI = %d, want default 96", plan96.targetDPI)
+		}
+	})
+}
+
+func win32CursorLParam(hit int16, msg uint32) uintptr {
+	return uintptr(msg)<<16 | uintptr(uint16(hit))
+}
+
+func TestWin32ShouldBounceModalCursor(t *testing.T) {
+	cases := []struct {
+		name         string
+		modalBlocked bool
+		dialogActive bool
+		lParam       uintptr
+		want         bool
+	}{
+		{"blocked client left down", true, false, win32CursorLParam(htError, wmLButtonDown), true},
+		{"blocked non-client left down", true, false, win32CursorLParam(htError, wmNCLButtonDown), true},
+		{"not modal blocked", false, false, win32CursorLParam(htError, wmLButtonDown), false},
+		{"native file dialog active", true, true, win32CursorLParam(htError, wmLButtonDown), false},
+		{"hit client instead of error", true, false, win32CursorLParam(1, wmLButtonDown), false},
+		{"mouse move on disabled window", true, false, win32CursorLParam(htError, 0x0200), false},
+		{"right button down ignored", true, false, win32CursorLParam(htError, 0x0204), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := win32ShouldBounceModalCursor(tc.modalBlocked, tc.dialogActive, tc.lParam); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -16,6 +16,7 @@ const (
 	wsMaximizeBox         = 0x00010000
 	wsMinimizeBox         = 0x00020000
 	wsMaximize            = 0x01000000
+	wsExToolWindow        = 0x00000080
 	swHide                = 0
 	swShowNormal          = 1
 	swShowMaximized       = 3

@@ -28,6 +28,7 @@ type window struct {
 	noMenuBar bool
 
 	style         uintptr
+	exStyle       uintptr
 	dpi           uint32
 	width, height int32   // client size in physical pixels, kept while minimized
 	minWidth      float32 // normalized logical; 0 for none
@@ -35,6 +36,7 @@ type window struct {
 	maxWidth      float32 // normalized logical; 0 for none
 	maxHeight     float32
 	kind          platform.WindowKind
+	modality      platform.WindowModality
 	reported      [3]float32 // the size and scale last reported by Resized
 
 	normalWidth, normalHeight float32
@@ -52,19 +54,21 @@ type window struct {
 	titleBarMaximized   bool // the state last reported by TitleBarChanged
 	legacyOverlayFrame  bool // Windows 10 needs an explicit top border
 
-	ready           bool // native initialization has finished; ShowWindow can now run
-	opening         bool // NewWindow has not yet returned the handle to the caller
-	closed          bool
-	destroying      bool
-	destroyPending  bool
-	destroyed       bool
-	destroyFailures uint8
-	destroyHolds    atomic.Int32
-	hidden          bool // by Hide or WindowOptions.Hidden
-	minimized       bool
-	focused         bool
-	inSizeMove      bool // in the system's move/resize loop
-	inFrame         bool
+	ready              bool // native initialization has finished; ShowWindow can now run
+	opening            bool // NewWindow has not yet returned the handle to the caller
+	closed             bool
+	destroying         bool
+	destroyPending     bool
+	destroyed          bool
+	destroyFailures    uint8
+	destroyHolds       atomic.Int32
+	hidden             bool // by Hide or WindowOptions.Hidden
+	minimized          bool
+	focused            bool
+	modalBlocked       bool
+	restoringAncestors bool
+	inSizeMove         bool // in the system's move/resize loop
+	inFrame            bool
 
 	frameCadence
 	cursor platform.Cursor
@@ -94,11 +98,13 @@ type window struct {
 	webTabUp      bool
 	webKeys       map[uint32]webKey
 
-	drop    *dropTargetState
-	dm      dmClient
-	dmTried bool
-	panel   *trayPanel // non-nil when backing a TrayPanel
-	ax      *accessKitWindow
+	drop     *dropTargetState
+	dm       dmClient
+	dmTried  bool
+	parent   *window
+	children []*window
+	panel    *trayPanel // non-nil when backing a TrayPanel
+	ax       *accessKitWindow
 }
 
 // NewWindow implements platform.Window. It must be called on the UI thread
@@ -113,15 +119,16 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 	if !p.onUIThread() {
 		return nil, errors.New("win32: NewWindow called off the UI thread")
 	}
-	lw, lh, minW, minH, maxW, maxH := win32NormalizeInitialWindowGeometry(opts)
-	style := uintptr(wsOverlappedWindow)
-	if !opts.Resizable {
-		style &^= wsThickFrame | wsMaximizeBox
+	parent, err := validateWindowCreationOptions(p, opts)
+	if err != nil {
+		return nil, err
 	}
+	lw, lh, minW, minH, maxW, maxH := win32NormalizeInitialWindowGeometry(opts)
+	style, exStyle := win32WindowStyles(opts.Kind, opts.Resizable)
 	titleBarHeight := overlayHeight(opts)
 	w := &window{
-		p: p, h: h, opening: true, style: style, dpi: uint32(call(procGetDpiForSystem)),
-		minWidth: minW, minHeight: minH, maxWidth: maxW, maxHeight: maxH, kind: opts.Kind,
+		p: p, h: h, opening: true, style: style, exStyle: exStyle, dpi: uint32(call(procGetDpiForSystem)),
+		minWidth: minW, minHeight: minH, maxWidth: maxW, maxHeight: maxH, kind: opts.Kind, modality: opts.Modal,
 		normalWidth: lw, normalHeight: lh,
 		hidden: opts.Hidden, noMenuBar: opts.NoMenuBar || titleBarHeight > 0,
 		titleBarHeight: titleBarHeight, placeWindowControls: opts.PlaceWindowControls, appearance: opts.Appearance,
@@ -136,12 +143,16 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 		}
 	}
 	outer := w.outer(physical(lw, w.scale()), physical(lh, w.scale()))
+	var ownerHWND uintptr
+	if parent != nil {
+		ownerHWND = parent.hwnd
+	}
 	// The window procedure binds w to the window at its first message,
 	// which arrives before CreateWindowExW returns.
 	p.creating = w
-	hwnd, _, err := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(classWindow)),
+	hwnd, _, err := procCreateWindowExW.Call(exStyle, uintptr(unsafe.Pointer(classWindow)),
 		uintptr(unsafe.Pointer(utf16Ptr(opts.Title))), style, cwUseDefault, cwUseDefault,
-		uintptr(outer.width()), uintptr(outer.height()), 0, w.menu, p.instance, 0)
+		uintptr(outer.width()), uintptr(outer.height()), ownerHWND, w.menu, p.instance, 0)
 	p.creating = nil
 	if hwnd == 0 {
 		delete(p.windows, w.hwnd)
@@ -150,6 +161,7 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 		}
 		return nil, fmt.Errorf("win32: CreateWindowExW: %w", err)
 	}
+	w.attachToParentModel(parent)
 	// No input method until a text field is focused (SetTextInput).
 	call(procImmAssociateContextEx, hwnd, 0, 0)
 	if w.overlay() {
@@ -315,7 +327,7 @@ func (w *window) outer(width, height int32) rect {
 	if w.menu != 0 {
 		hasMenu = 1
 	}
-	call(procAdjustWindowRectExForDpi, uintptr(unsafe.Pointer(&r)), w.style, hasMenu, 0, uintptr(w.dpi))
+	call(procAdjustWindowRectExForDpi, uintptr(unsafe.Pointer(&r)), w.style, hasMenu, w.exStyle, uintptr(w.dpi))
 	if w.overlay() {
 		r.top = 0 // the title bar band is part of the requested client size
 	}
@@ -509,6 +521,14 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		w.completeNCDestroy(hwnd)
 		return 0
 	case wmSetCursor:
+		if win32ShouldBounceModalCursor(w.modalBlocked, w.p.dialog != 0, lParam) {
+			w.p.Post(func() {
+				if !w.closed && !w.destroyed && w.modalBlocked && w.p.dialog == 0 {
+					w.bounceModalClick()
+				}
+			})
+			return 1
+		}
 		if lParam&0xffff == htClient {
 			call(procSetCursor, w.p.cursor(w.cursor))
 			return 1
@@ -547,6 +567,12 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		// Alt and F10 activate an installed menu bar. Alt+Space opens
 		// the system menu even on windows without a bar.
 		command := wParam & 0xfff0
+		if command == scMaximize && !w.canMaximize() {
+			return 0
+		}
+		if command == scMinimize && (w.modalBlocked || w.style&wsMinimizeBox == 0) {
+			return 0
+		}
 		if command == scKeyMenu || command == scMouseMenu {
 			if w.menu == 0 && command == scKeyMenu && lParam != ' ' {
 				return 0
@@ -1257,6 +1283,12 @@ func (w *window) Activate() {
 	if w.closed {
 		return
 	}
+	if w.modality == platform.WindowModalityWindow {
+		w.restoreMinimizedModalAncestors()
+		if w.closed {
+			return
+		}
+	}
 	wasHidden := w.hidden
 	firstShow := wasHidden && w.savedPlacement == ""
 	prevPhase := w.geomPhase
@@ -1271,7 +1303,7 @@ func (w *window) Activate() {
 	if wasHidden {
 		w.hidden = false
 		if firstShow {
-			w.applyRestorePlacementBeforeShow(w.pendingPlacement, w.pendingPlacement == "")
+			w.applyRestorePlacementBeforeShow(w.pendingPlacement, w.pendingPlacement == "" && w.parent == nil)
 			if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
 				restorePhase()
 				return
@@ -1396,7 +1428,9 @@ func (w *window) Close() {
 	if w.p.menuWindow == w {
 		call(procEndMenu)
 	}
+	parent := w.parent
 	w.retire()
+	w.restoreOwnerFocusBeforeHide(parent)
 	call(procShowWindow, w.hwnd, swHide)
 	w.p.enterUI()
 	w.h.Closed()
@@ -1439,6 +1473,7 @@ func (w *window) completeNCDestroy(hwnd uintptr) {
 		return
 	}
 	w.destroyed = true
+	w.detachTreeOnClose()
 	w.p.untrackPendingDestroy(w)
 	delete(w.p.windows, hwnd)
 	w.p.order = slices.DeleteFunc(w.p.order, func(o *window) bool { return o == w })
@@ -1459,9 +1494,13 @@ func (w *window) finishDestroy() bool {
 	}
 	if p.renderAbandoned.Load() || (p.shuttingDown && p.activeDestroyHolds.Load() > 0) {
 		w.destroyed = true
+		w.detachTreeOnClose()
 		p.untrackPendingDestroy(w)
 		delete(p.windows, w.hwnd)
 		p.order = slices.DeleteFunc(p.order, func(o *window) bool { return o == w })
+		return false
+	}
+	if w.hasClosingChildPendingDestroy() {
 		return false
 	}
 	hwnd := w.hwnd

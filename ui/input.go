@@ -80,9 +80,6 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	if e.Kind == platform.PointerDown {
-		w.imeCommitPending = false
-	}
 	if !w.canAcceptSyncInput() {
 		if e.Kind == platform.PointerCancel {
 			w.pointerCancelBusy(e)
@@ -146,18 +143,19 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 		return
 	}
 	p := Point{e.X, e.Y}
+	w.interact.pointerMods = Modifiers(e.Mods)
+	defer func() { w.interact.pointerMods = 0 }()
 	var downHit, downRegionNode *node
 	var downRegion windowRegion
 	if e.Kind == platform.PointerDown {
 		downHit, downRegion, downRegionNode = f.windowHit(p)
 		if w.hostDownCaptureConflict(f, downHit, downRegion, downRegionNode, e, p) {
+			w.dismissLayers(downHit, p, e.Button == platform.ButtonLeft)
 			return
 		}
 	}
 	w.interact.pointerPos, w.interact.pointerIn = p, e.Kind != platform.PointerLeave
 	w.clearMovedMenuKeyAt(f, p, !w.interact.pointerIn)
-	w.interact.pointerMods = Modifiers(e.Mods)
-	defer func() { w.interact.pointerMods = 0 }()
 	if w.app.scrollbarPolicyKnown || f.autoHideScrollbars() {
 		defer w.scrollbarPointerChanged(f)
 	}
@@ -251,9 +249,6 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 		suppress := w.dismissLayers(hit, p, primary)
 		// OnDismiss can open a modal and cancel the press on this stack.
 		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f && w.presented.blocked(hit) {
-			return
-		}
-		if w.presented == f && w.hostDownCaptureConflict(f, hit, region, regionNode, e, p) {
 			return
 		}
 		if primary {
@@ -1555,9 +1550,6 @@ func (w *windowRuntime) key(pe platform.KeyEvent) bool {
 	if w.isClosingOrClosed() || w.presented == nil {
 		return false
 	}
-	if pe.Down {
-		w.imeCommitPending = false
-	}
 	if w.isModalBlocked() {
 		return true
 	}
@@ -1940,20 +1932,6 @@ func (w *windowRuntime) hostDownCaptureConflict(f *frame, hit *node, region wind
 	if st == nil || l.host.captureID == "" || (l.host.captureID == hit.id && l.host.captureSt == st) ||
 		l.host.captureSt == nil || w.hosts == nil || w.hosts[l.host.captureID] != l.host.captureSt || w.closedHosts[l.host.captureID] {
 		return false
-	}
-	// Preserve dismissable layer teardown before blocking cross-host presses.
-	primary := e.Button == platform.ButtonLeft
-	for i := len(f.root.children) - 1; i >= 1; i-- {
-		layerNode := f.root.children[i]
-		if layerNode.layer != nil && layerNode.layer.scrim {
-			if primary && f.scrimPress(layerNode, hit, p) && (w.dismissedIn != f || !w.dismissed[layerNode]) {
-				return false
-			}
-			continue
-		}
-		if dismiss, _ := f.layerPress(layerNode, hit); dismiss && (w.dismissedIn != f || !w.dismissed[layerNode]) {
-			return false
-		}
 	}
 	switch e.Button {
 	case platform.ButtonRight:

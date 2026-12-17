@@ -663,6 +663,13 @@ func (p *trayPanel) openAt(anchor *platform.TrayAnchor) {
 }
 
 func (p *trayPanel) openAtImpl(anchor *platform.TrayAnchor, forceRefit bool) {
+	p.openAtBody(anchor, forceRefit)
+	if !p.destroyed && p.rt != nil && !p.rt.closed {
+		p.rt.resolveWaiters()
+	}
+}
+
+func (p *trayPanel) openAtBody(anchor *platform.TrayAnchor, forceRefit bool) {
 	if p.destroyed || p.tray.closed || p.tray.panel != p || p.tray.app.closingOrFatal() {
 		p.showPhase = trayShowIdle
 		return
@@ -873,17 +880,12 @@ func (p *trayPanel) cancelPendingOpen() {
 
 func (p *trayPanel) runPrepareFitBeforeShow() {
 	p.showPhase = trayShowOpening
-	panicked := true
 	defer func() {
 		if p.showPhase == trayShowOpening {
 			p.showPhase = trayShowIdle
 		}
-		if !panicked && !p.destroyed && p.rt != nil && !p.rt.closed {
-			p.rt.resolveWaiters()
-		}
 	}()
 	p.prepareFitBeforeShow()
-	panicked = false
 }
 
 func (p *trayPanel) settlePendingCloseForModal() {

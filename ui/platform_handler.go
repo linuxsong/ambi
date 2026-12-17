@@ -309,9 +309,6 @@ func (h *platformHandler) Pointer(e platform.PointerEvent) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	if e.Kind == platform.PointerDown {
-		w.imeCommitPending = false
-	}
 	if !w.canAcceptSyncInput() {
 		if e.Kind == platform.PointerCancel {
 			w.pointerCancelBusy(e)
@@ -349,9 +346,6 @@ func (h *platformHandler) Key(e platform.KeyEvent) bool {
 	w := h.rt()
 	if w.isClosingOrClosed() || w.presented == nil {
 		return false
-	}
-	if e.Down {
-		w.imeCommitPending = false
 	}
 	if w.isModalBlocked() {
 		return true

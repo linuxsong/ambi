@@ -266,9 +266,6 @@ func (w *windowRuntime) enqueuePendingPointer(e platform.PointerEvent) {
 	if w == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() {
 		return
 	}
-	if e.Kind == platform.PointerDown {
-		w.imeCommitPending = false
-	}
 	w.enqueuePendingInput(pendingInput{
 		kind:    pendingInputPointer,
 		hideGen: w.hideGeneration,

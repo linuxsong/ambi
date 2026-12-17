@@ -490,7 +490,7 @@ func (w *windowRuntime) canAcquireHostCapture(id string, st *hostState) bool {
 	if l.host.captureID == id && l.host.captureSt == st {
 		return true
 	}
-	if l.host.captureSt != nil && w.hosts != nil && w.hosts[l.host.captureID] == l.host.captureSt {
+	if l.host.captureSt != nil && w.hosts != nil && w.hosts[l.host.captureID] == l.host.captureSt && !w.closedHosts[l.host.captureID] {
 		return false
 	}
 	l.clearHostCapture()

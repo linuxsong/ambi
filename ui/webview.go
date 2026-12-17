@@ -1735,14 +1735,14 @@ func (w *windowRuntime) hostEvent(id string, raw any) {
 }
 
 func (w *windowRuntime) hostTerminated(st *hostState) {
+	if !w.isClosingOrClosed() && w.hosts[st.id] == st && w.focus == st.id {
+		w.clearComposition()
+	}
 	w.endWebDialog(st)
 	w.endWebPopups(st)
 	st.cancelEvals()
 	if w.isClosingOrClosed() || w.hosts[st.id] != st {
 		return
-	}
-	if w.focus == st.id {
-		w.clearComposition()
 	}
 	st.reloadPending = false
 	if st.onGone != nil {

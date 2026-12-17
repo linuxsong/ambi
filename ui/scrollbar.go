@@ -194,7 +194,7 @@ func (w *windowRuntime) scrollbarDrag(f *frame) scrollbarTarget {
 		return scrollbarTarget{}
 	}
 	n := f.byID.get(w.interact.scroll.id)
-	if n == nil || n.isHidden() || n.multilineField() && n.disabled || f.blocked(n) {
+	if n == nil || n.isHidden() || n.isBusy() || n.multilineField() && n.disabled || f.blocked(n) {
 		return scrollbarTarget{}
 	}
 	if prior := w.presentedNode(n.id); prior != nil && prior.ts.layoutDirection != n.ts.layoutDirection {

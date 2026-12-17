@@ -106,6 +106,7 @@ func (w *windowRuntime) stabilizeDerivedForFrame() {
 
 func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	w := h.rt()
+	w.clearIdleIMEPending()
 	if w.inInputDispatch() || w.producingFrame {
 		if info.ContentLost {
 			w.visualStale = true

@@ -599,9 +599,10 @@ func (w *windowRuntime) canProduceSyncFrame() bool {
 }
 
 func (w *windowRuntime) isBusyForAgent() bool {
-	return w != nil && (w.producingFrame || w.building || w.commitPhase != phaseIdle ||
+	return w != nil && (w.isClosingOrClosed() || w.producingFrame || w.building || w.commitPhase != phaseIdle ||
 		w.inInputDispatch() || w.inputExitPhase != inputExitIdle ||
-		len(w.pendingInputs) > 0 || w.hasPrioritySafeExitInterrupt())
+		len(w.pendingInputs) > 0 || w.hasPrioritySafeExitInterrupt() ||
+		(w.trayPanel != nil && w.trayPanel.transitionDepth > 0))
 }
 
 func (w *windowRuntime) deferInputOrFrame() {
@@ -864,7 +865,7 @@ func (w *windowRuntime) preparePointerDiscreteInput() (discreteInputMarks, discr
 			w.flushDiscreteInput()
 		}()
 	}
-	if w.presented == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() {
+	if w.presented == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.activeDispatchAborted {
 		return discreteInputMarks{}, flushScope, false
 	}
 	return w.discreteFlushSnapshot(), flushScope, true

@@ -154,6 +154,9 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			return
 		}
 	}
+	if e.Kind == platform.PointerMove && (w.hidden || w.frozenTrayPanel()) {
+		return
+	}
 	w.interact.pointerPos, w.interact.pointerIn = p, e.Kind != platform.PointerLeave
 	w.clearMovedMenuKeyAt(f, p, !w.interact.pointerIn)
 	if w.app.scrollbarPolicyKnown || f.autoHideScrollbars() {
@@ -245,6 +248,9 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 		}
 		hit, region, regionNode := downHit, downRegion, downRegionNode
 		w.updateHoverHit(f, hit)
+		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+			return
+		}
 		w.hideTooltip()
 		suppress := w.dismissLayers(hit, p, primary)
 		// OnDismiss can open a modal and cancel the press on this stack.
@@ -634,9 +640,19 @@ func (w *windowRuntime) updateHover(f *frame, p Point) *node {
 	return hit
 }
 
+func (w *windowRuntime) pointerFrameAborted(f *frame) bool {
+	return w.inputRevoked() || w.hidden || w.frozenTrayPanel() || w.presented != f
+}
+
 func (w *windowRuntime) updateHoverHit(f *frame, hit *node) {
+	if w.pointerFrameAborted(f) {
+		return
+	}
 	if w.interact.host.hoverID != "" && !w.interact.hasActiveHostCapture() && (hit == nil || hit.id != w.interact.host.hoverID) {
 		w.leaveHostHover(platform.Modifiers(w.interact.pointerMods))
+		if w.pointerFrameAborted(f) {
+			return
+		}
 	}
 	var chain []string
 	if !w.interact.hover.scratchOwned {
@@ -650,6 +666,9 @@ func (w *windowRuntime) updateHoverHit(f *frame, hit *node) {
 		}
 	}
 	w.setHoverChain(chain)
+	if w.pointerFrameAborted(f) {
+		return
+	}
 	tip := ""
 	for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
 		if n.tooltip != "" && n.id != "" {
@@ -1138,6 +1157,32 @@ func (w *windowRuntime) focusSemantic(n *node) error {
 	return errors.New("focus is held by IME composition")
 }
 
+func (w *windowRuntime) runInternalCommit(runSafeExit func() bool, fn func()) {
+	w.clearIdleIMEPending()
+	w.commitPhase = phaseInternal
+	drained, finished := false, false
+	defer func() {
+		if !drained {
+			w.finishDrainPostCommit(0)
+		}
+		if !finished && !w.inInputDispatch() && !w.producingFrame && !w.building && w.inputExitPhase == inputExitIdle {
+			w.clearDeferredSafeExitState()
+		}
+	}()
+	fn()
+	drained = true
+	w.drainPostCommit()
+	finished = true
+	if runSafeExit != nil && !runSafeExit() {
+		return
+	}
+	if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
+		w.runInputSafeExit()
+	} else if len(w.waiters) != 0 {
+		w.resolveWaiters()
+	}
+}
+
 // setFocus moves focus; IME composition blocks moving focus elsewhere.
 func (w *windowRuntime) setFocus(id string, keyboard bool) bool {
 	if w.building {
@@ -1146,29 +1191,10 @@ func (w *windowRuntime) setFocus(id string, keyboard bool) bool {
 	if w.commitPhase != phaseIdle {
 		return w.setFocusCore(id, keyboard, false)
 	}
-	w.clearIdleIMEPending()
-	w.commitPhase = phaseInternal
-	drained := false
-	defer func() {
-		if !drained {
-			w.postCommitFocusDepth = 0
-			clear(w.postCommit)
-			if cap(w.postCommit) > postQueueShrinkCap {
-				w.postCommit = nil
-			} else {
-				w.postCommit = w.postCommit[:0]
-			}
-			w.commitPhase = phaseIdle
-		}
-	}()
-	ok := w.setFocusCore(id, keyboard, false)
-	drained = true
-	w.drainPostCommit()
-	if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
-		w.runInputSafeExit()
-	} else if len(w.waiters) != 0 {
-		w.resolveWaiters()
-	}
+	var ok bool
+	w.runInternalCommit(nil, func() {
+		ok = w.setFocusCore(id, keyboard, false)
+	})
 	return ok
 }
 
@@ -1456,29 +1482,11 @@ func (w *windowRuntime) moveFocusTo(target *node) {
 	}
 	if w.presented != nil {
 		if w.commitPhase == phaseIdle && !w.building {
-			w.clearIdleIMEPending()
-			w.commitPhase = phaseInternal
-			drained := false
-			defer func() {
-				if !drained {
-					w.postCommitFocusDepth = 0
-					clear(w.postCommit)
-					if cap(w.postCommit) > postQueueShrinkCap {
-						w.postCommit = nil
-					} else {
-						w.postCommit = w.postCommit[:0]
-					}
-					w.commitPhase = phaseIdle
-				}
-			}()
-			w.enqueueDismissFromFocus(target, &w.postCommit)
-			drained = true
-			w.drainPostCommit()
-			if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
-				w.runInputSafeExit()
-			} else if len(w.waiters) != 0 && (w.closed || !w.focusTargetValid(target.id)) {
-				w.resolveWaiters()
-			}
+			w.runInternalCommit(func() bool {
+				return w.closed || !w.focusTargetValid(target.id)
+			}, func() {
+				w.enqueueDismissFromFocus(target, &w.postCommit)
+			})
 		} else if dst := w.postCommitTarget(w.building); dst != nil {
 			w.enqueueDismissFromFocus(target, dst)
 		}
@@ -2034,7 +2042,8 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 		fwd.HostIME(fn.id, platform.HostIMEEvent{Kind: platform.HostIMEPreedit, Text: s, Caret: caret})
 		return
 	}
-	if fn == nil || fn.kind != kindTextField || fn.disabled || fn.tf.readOnly || w.fieldEdit(fn) == nil {
+	validTarget := fn != nil && fn.kind == kindTextField && !fn.disabled && !fn.tf.readOnly && w.fieldEdit(fn) != nil
+	if !validTarget {
 		s, caret = "", 0
 	} else {
 		raw := s
@@ -2044,13 +2053,16 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 		}
 	}
 	if s == w.preedit && caret == w.preeditCaret && w.composing == (s != "") {
+		if !validTarget {
+			w.imeCommitPending = false
+		}
 		return
 	}
 	w.preedit, w.preeditCaret = s, caret
 	w.composing = s != ""
-	if w.composing {
+	if w.composing || !validTarget || !wasComposing {
 		w.imeCommitPending = false
-	} else if wasComposing {
+	} else {
 		w.imeCommitPending = true
 	}
 	w.compRevision++

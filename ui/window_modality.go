@@ -390,17 +390,40 @@ func (a *App) syncModalState() {
 		a.modalWindows = modalCount
 		a.ownedModalFilePanels = ownedFileCount
 
-		// Batch-revoke active execution and purge queued inputs across all windows
+		type modalRevoked struct {
+			w         *windowRuntime
+			plan      teardownPlan
+			delivered bool
+		}
+		var revoked []modalRevoked
+		revokeStage1 := func(w *windowRuntime) {
+			if w == nil || w.closed {
+				return
+			}
+			if idx := slices.IndexFunc(revoked, func(r modalRevoked) bool { return r.w == w }); idx >= 0 {
+				if !revoked[idx].delivered {
+					w.revokeActiveInputForModal()
+				}
+				return
+			}
+			w.revokeActiveInputForModal()
+			if a.activeAppModal() != nil && w.trayPanel != nil && (w.trayPanel.open || w.trayPanel.showPhase == trayShowPendingOpen) {
+				return
+			}
+			revoked = append(revoked, modalRevoked{w: w, plan: w.retireModalStage1()})
+		}
+
+		// Batch-revoke active execution and retire Stage 1 state across windows
 		// entering modal-blocked state before any re-entrant Tray/platform/handler outbound.
 		a.eachRuntime(func(w *windowRuntime) {
 			if !w.closed && !w.modalBlocked && w.isModalBlocked() {
-				w.revokeActiveInputForModal()
+				revokeStage1(w)
 			}
 		})
 
 		if a.activeAppModal() != nil {
 			for _, t := range slices.Clone(a.trays) {
-				if t != nil && !t.closed && t.panel != nil && t.panel.open {
+				if t != nil && !t.closed && t.panel != nil && (t.panel.open || t.panel.showPhase == trayShowPendingOpen) {
 					t.panel.close()
 				}
 			}
@@ -427,7 +450,7 @@ func (a *App) syncModalState() {
 			}
 			deltas = append(deltas, modalDelta{w: w, nowBlocked: nowBlocked})
 			if nowBlocked {
-				w.revokeActiveInputForModal()
+				revokeStage1(w)
 			}
 		}
 		for _, d := range deltas {
@@ -440,7 +463,7 @@ func (a *App) syncModalState() {
 				continue
 			}
 			if nowBlocked {
-				w.revokeActiveInputForModal()
+				revokeStage1(w)
 			}
 			w.modalBlocked = nowBlocked
 			if mw, ok := w.plat.(platform.ModalWindow); ok {
@@ -450,9 +473,20 @@ func (a *App) syncModalState() {
 				continue
 			}
 			if nowBlocked {
-				w.interruptForModalBlock()
+				if idx := slices.IndexFunc(revoked, func(r modalRevoked) bool { return r.w == w && !r.delivered }); idx >= 0 {
+					revoked[idx].delivered = true
+					w.deliverModalTeardownPlan(&revoked[idx].plan, true)
+				} else {
+					w.interruptForModalBlock()
+				}
 			} else {
 				w.restoreAfterModalUnblock()
+			}
+		}
+		for i := range revoked {
+			if r := &revoked[i]; !r.delivered && !r.w.isClosingOrClosed() && a.gpuState != gpuStateFatal {
+				r.delivered = true
+				r.w.deliverModalTeardownPlan(&r.plan, false)
 			}
 		}
 
@@ -479,6 +513,13 @@ func (a *App) syncModalState() {
 	}
 }
 
+func (w *windowRuntime) retireModalStage1() teardownPlan {
+	plan := w.retireAllInternal(retireModalBlock)
+	w.typed = typeahead{}
+	w.scheduleTooltip("")
+	return plan
+}
+
 // interruptForModalBlock cancels all active transient interaction state when w
 // transitions from unblocked to modal-blocked, and immediately pushes
 // Disabled: true, Focus: false to native hosts so native WKWebView / WebView2
@@ -490,13 +531,19 @@ func (w *windowRuntime) interruptForModalBlock() {
 	// Perform callback-free Stage 1 internal retirement first so subsequent
 	// teardown deliveries and user callbacks observe clean state without
 	// leaving stale captures, locks, or platform hooks behind.
-	plan := w.retireAllInternal(retireModalBlock)
-	w.typed = typeahead{}
-	w.scheduleTooltip("")
-	if w.plat != nil {
+	plan := w.retireModalStage1()
+	w.deliverModalTeardownPlan(&plan, true)
+}
+
+func (w *windowRuntime) deliverModalTeardownPlan(plan *teardownPlan, modalStillBlocked bool) {
+	if w == nil || w.closed || plan == nil {
+		return
+	}
+	if modalStillBlocked && w.plat != nil {
 		w.plat.SetCursor(platform.CursorDefault)
 	}
-	w.deliverTeardownHostIMEAndTextInput(&plan, 0)
+	clearedTextInput := plan.clearTextInput
+	w.deliverTeardownHostIMEAndTextInput(plan, 0)
 	if w.closed {
 		return
 	}
@@ -504,27 +551,23 @@ func (w *windowRuntime) interruptForModalBlock() {
 	if w.closed {
 		return
 	}
-	w.deliverHostLeavePlan(&plan, 0, 0)
+	w.deliverHostLeavePlan(plan, 0, 0)
 	if w.closed {
 		return
 	}
-	w.leaveMenuBar()
-	if w.closed {
-		return
+	if modalStillBlocked {
+		for _, fn := range [3]func(){func() { w.leaveMenuBar() }, w.closeFocusedCompletion, w.cancelAllWebPopups} {
+			fn()
+			if w.closed {
+				return
+			}
+		}
+		if w.plat != nil && w.keyCapture {
+			w.keyCapture = false
+			w.plat.SetKeyCapture(false)
+		}
 	}
-	w.closeFocusedCompletion()
-	if w.closed {
-		return
-	}
-	w.cancelAllWebPopups()
-	if w.closed {
-		return
-	}
-	if w.plat != nil && w.keyCapture {
-		w.keyCapture = false
-		w.plat.SetKeyCapture(false)
-	}
-	w.applyTeardownPaintAndDirty(&plan)
+	w.applyTeardownPaintAndDirty(plan)
 	if w.closed {
 		return
 	}
@@ -535,7 +578,10 @@ func (w *windowRuntime) interruptForModalBlock() {
 		}
 	}
 	w.dispatchFrozenHoverLeaves(plan.frozenHoverLeaves, 0)
-	if w.closed {
+	if w.closed || !modalStillBlocked {
+		if !w.closed && !modalStillBlocked && clearedTextInput && !w.isModalBlocked() && !w.frozenTrayPanel() && w.plat != nil && w.presented != nil {
+			w.syncTextInput(w.presented)
+		}
 		return
 	}
 	w.leaveDateSegment(w.focusedNode(), "")

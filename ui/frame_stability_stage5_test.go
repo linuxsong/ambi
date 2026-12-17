@@ -5232,7 +5232,6 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 			parentClosingInChild := false
 			parentClosedInChild := true
 
-			parent.rt.addWaiter(&waiter{afterRev: parent.rt.semRev + 1, idle: true, done: func(uint64, bool) { parentWoke = true }}, 0)
 			app.OpenWindow(WindowOptions{
 				Title:  "Child",
 				Width:  160,
@@ -5241,6 +5240,7 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 				OnClosed: func() {
 					parentClosingInChild = parent.rt.closing
 					parentClosedInChild = parent.rt.closed
+					parent.rt.addWaiter(&waiter{afterRev: 0, idle: false, done: func(uint64, bool) { parentWoke = true }}, 0)
 					wokeInChildClosed = parentWoke
 					parent.rt.resolveWaiters()
 					wokeAfterResolveInChild = parentWoke
@@ -5693,10 +5693,19 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 			if woke {
 				t.Fatal("afterRev waiter resolved before frozen produceFrame")
 			}
+			rt.producingFrame = true
+			stableNonBuild := rt.stable()
+			wokeNonBuild := false
+			rt.addWaiter(&waiter{afterRev: 0, idle: true, done: func(uint64, bool) { wokeNonBuild = true }}, 0)
+			rt.resolveWaiters()
+			rt.producingFrame = false
+			if stableNonBuild || wokeNonBuild {
+				t.Fatalf("producingFrame=true && !building leaked stable/waiter: stable=%v woke=%v", stableNonBuild, wokeNonBuild)
+			}
 			rt.produceFrame(true)
-			if stableDuringProduce || !woke || wokeDuringBuild || !rt.stable() || rt.presented.byID.get("panel-root/v").text != "15" {
-				t.Fatalf("frozen produceFrame Derived convergence wrong stable/waiter state: stableMid=%v woke=%v wokeMid=%v finalStable=%v text=%q",
-					stableDuringProduce, woke, wokeDuringBuild, rt.stable(), rt.presented.byID.get("panel-root/v").text)
+			if stableDuringProduce || !woke || wokeDuringBuild || !wokeNonBuild || !rt.stable() || rt.presented.byID.get("panel-root/v").text != "15" {
+				t.Fatalf("frozen produceFrame Derived convergence wrong stable/waiter state: stableMid=%v woke=%v wokeMid=%v nonBuildWoke=%v finalStable=%v text=%q",
+					stableDuringProduce, woke, wokeDuringBuild, wokeNonBuild, rt.stable(), rt.presented.byID.get("panel-root/v").text)
 			}
 		}
 	})
@@ -5814,6 +5823,16 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 		h.do(func() { popOpen = true })
 		h.nextFrame()
 		var gotPending bool
+		countWVCommits := func() int {
+			n := 0
+			for _, ev := range cw.imes {
+				if ev.id == "root/wv" && ev.ev.Kind == platform.HostIMECommit {
+					n++
+				}
+			}
+			return n
+		}
+		var commitsBeforeFocusOut, commitsAfterFocusOut int
 		h.do(func() {
 			ph := (*platformHandler)(h.w)
 			ph.Preedit("py", 2)
@@ -5822,15 +5841,17 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 			if !gotPending {
 				return
 			}
+			commitsBeforeFocusOut = countWVCommits()
 			h.w.hostEvent("root/wv", platform.WebViewEvent{Kind: platform.WebViewEventFocusOut, Delta: 1})
 		})
 		if !gotPending {
 			t.Fatal("expected imeCommitPending true after WebView empty Preedit")
 		}
 		h.Settle()
-		if !dismissed || popOpen || pendingInDismiss || inTxInDismiss || queuedLenInDismiss != 1 || wvCommitInDismiss != 0 || h.w.imeCommitPending || h.Focused() != "root/tf" {
-			t.Fatalf("WebViewEventFocusOut -> moveFocusTo -> OnDismiss leaked imeCommitPending: dismissed=%v popOpen=%v inDismiss=%v inTx=%v queuedInDis=%d commitInDis=%d finalPending=%v focusFinal=%q tfText=%q",
-				dismissed, popOpen, pendingInDismiss, inTxInDismiss, queuedLenInDismiss, wvCommitInDismiss, h.w.imeCommitPending, h.Focused(), tfText)
+		h.do(func() { commitsAfterFocusOut = countWVCommits() })
+		if !dismissed || popOpen || pendingInDismiss || inTxInDismiss || queuedLenInDismiss != 1 || wvCommitInDismiss != 0 || h.w.imeCommitPending || h.Focused() != "root/tf" || tfText != "x" || commitsAfterFocusOut != commitsBeforeFocusOut {
+			t.Fatalf("WebViewEventFocusOut -> moveFocusTo -> OnDismiss leaked or misrouted imeCommitPending: dismissed=%v popOpen=%v inDismiss=%v inTx=%v queuedInDis=%d commitInDis=%d finalPending=%v focusFinal=%q tfText=%q commits=%d->%d",
+				dismissed, popOpen, pendingInDismiss, inTxInDismiss, queuedLenInDismiss, wvCommitInDismiss, h.w.imeCommitPending, h.Focused(), tfText, commitsBeforeFocusOut, commitsAfterFocusOut)
 		}
 		noErrors(t, h)
 	})
@@ -5841,6 +5862,8 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 		defer app.shutdown()
 
 		pendingInActive := true
+		gotPendingBeforeDeact := false
+		firedOnce := false
 		var rt *windowRuntime
 		win := app.OpenWindow(WindowOptions{
 			Title:  "BusyDeactivate",
@@ -5854,10 +5877,15 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 		}, newView(func(*Cx) Element {
 			return Div().ID("root").Width(260).Height(160).Column().Child(
 				TextField("tf", "").Width(180).Height(32),
-				Button("btn", "Deact").Width(120).Height(32).OnClick(func(*Cx) {
+				Div().ID("trig").Width(120).Height(32).OnPointerMove(func(*Cx, PointerEvent) {
+					if firedOnce {
+						return
+					}
+					firedOnce = true
 					ph := (*platformHandler)(rt)
 					ph.Preedit("py", 2)
 					ph.Preedit("", 0)
+					gotPendingBeforeDeact = rt.imeCommitPending
 					ph.FocusChanged(false)
 				}),
 			)
@@ -5868,10 +5896,11 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 		rt.setActive(true)
 		rt.setFocus("root/tf", false)
 
-		stage5DispatchClick(t, rt, "root/btn")
-		if pendingInActive || rt.imeCommitPending {
-			t.Fatalf("busy FocusChanged(false) leaked imeCommitPending before OnActiveChange: inActive=%v final=%v",
-				pendingInActive, rt.imeCommitPending)
+		trigPt := stage1ElementCenter(t, rt, "root/trig")
+		(*platformHandler)(rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: trigPt.X, Y: trigPt.Y})
+		if !firedOnce || !gotPendingBeforeDeact || rt.focus != "root/tf" || pendingInActive || rt.imeCommitPending {
+			t.Fatalf("busy FocusChanged(false) leaked imeCommitPending before OnActiveChange: fired=%v prePending=%v focus=%q inActive=%v final=%v",
+				firedOnce, gotPendingBeforeDeact, rt.focus, pendingInActive, rt.imeCommitPending)
 		}
 	})
 
@@ -6035,5 +6064,292 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 				revBefore, revAfter, revTransBefore, revTransAfter, pendingAfterTI, pendingAfterTITrans, pendingAfterTerm, pendingAfterRetire, pendingAfterFieldDiscard)
 		}
 		noErrors(t, h)
+	})
+}
+
+type s5TP struct {
+	*fakeTrayPanel
+	ups  int
+	onUp func()
+}
+
+func (p *s5TP) SupportsHost(k platform.HostKind) bool        { return k == platform.HostWebView }
+func (p *s5TP) HostIsComposited(k platform.HostKind) bool    { return k == platform.HostWebView }
+func (p *s5TP) HostScroll(string, platform.ScrollEvent) bool { return false }
+func (p *s5TP) HostKey(string, platform.KeyEvent) bool       { return false }
+func (p *s5TP) HostIME(string, platform.HostIMEEvent) bool   { return false }
+func (p *s5TP) HostPointer(_ string, ev platform.PointerEvent) bool {
+	if ev.Kind == platform.PointerUp && p.onUp != nil {
+		p.ups++
+		p.onUp()
+	}
+	return true
+}
+
+type s5Plat struct {
+	frameSpyPlatform
+	panel *s5TP
+}
+
+func (p *s5Plat) NewTrayPanel(tr platform.Tray, opts platform.TrayPanelOptions, h platform.Handler) (platform.TrayPanel, error) {
+	b, err := p.frameSpyPlatform.NewTrayPanel(tr, opts, h)
+	if err != nil {
+		return nil, err
+	}
+	p.panel = &s5TP{fakeTrayPanel: b.(*fakeTrayPanel)}
+	return p.panel, nil
+}
+
+func stage5OpenWin(t *testing.T, app *App, title string, w, h float32, v View) (*Window, *windowRuntime, *platformHandler) {
+	win := app.OpenWindow(WindowOptions{Title: title, Width: w, Height: h}, v)
+	t.Cleanup(func() { win.Close() })
+	win.rt.produceFrame(true)
+	return win, win.rt, (*platformHandler)(win.rt)
+}
+
+func stage5Tray(t *testing.T, app *App, root View, onClose func()) (*Tray, *windowRuntime, *platformHandler) {
+	tr, err := app.NewTray(TrayOptions{Icon: trayIcon(), Panel: &TrayPanelOptions{Width: 200, Height: 140, Root: root, OnOpenChange: func(open bool) {
+		if !open && onClose != nil {
+			onClose()
+		}
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.OpenPanel()
+	tr.panel.rt.produceFrame(true)
+	return tr, tr.panel.rt, (*platformHandler)(tr.panel.rt)
+}
+
+func stage5Recover(fn func()) (caught any) {
+	defer func() { caught = recover() }()
+	fn()
+	return nil
+}
+
+func TestFrameStabilityInputRevokeAndModalityClosure(t *testing.T) {
+	t.Run("RunInternalCommitDrainPanicClearsQueuedState", func(t *testing.T) {
+		for _, mode := range []string{"setFocus", "moveFocusTo"} {
+			t.Run(mode, func(t *testing.T) {
+				app := stage1NewApp(t, &frameSpyPlatform{})
+				t.Cleanup(app.shutdown)
+				var rt *windowRuntime
+				armed, tfText := true, ""
+				trip := func(on bool, msg string) bool {
+					if on && armed {
+						armed = false
+						(*platformHandler)(rt).Text("q")
+						rt.deferredInputFrame = true
+						panic(msg)
+					}
+					return false
+				}
+				_, rt, ph := stage5OpenWin(t, app, "CommitPanic", 280, 180, newView(func(*Cx) Element {
+					root := Div().ID("root").Width(280).Height(180).Column().Child(
+						withTextBlur(TextField("tf1", tfText).Width(160).Height(28).OnChange(func(_ *Cx, s string) { tfText = s }), func(*Cx) bool { return trip(mode == "setFocus", "blur-boom") }),
+						TextField("tf2", tfText).Width(160).Height(28).OnChange(func(_ *Cx, s string) { tfText = s }),
+					)
+					if mode == "moveFocusTo" {
+						root.Child(Div().ID("popHost").Width(10).Height(10).Child(Anchored(Div().ID("pb").Width(40).Height(20)).Position(10, 10).OnDismiss(func(*Cx) { trip(true, "dismiss-boom") })))
+					}
+					return root
+				}))
+				rt.setFocus("root/tf1", false)
+				ph.Preedit("py", 2)
+				ph.Preedit("", 0)
+				fn := func() { rt.setFocus("root/tf2", false) }
+				if mode == "moveFocusTo" {
+					fn = func() { rt.moveFocusTo(rt.presented.byID.get("root/tf2")) }
+				}
+				caught := stage5Recover(fn)
+				woke := false
+				rt.addWaiter(&waiter{afterRev: 0, done: func(uint64, bool) { woke = true }}, 0)
+				ph.Text("ok")
+				if caught == nil || rt.commitPhase != phaseIdle || len(rt.postCommit) != 0 || rt.deferredInputFrame || len(rt.pendingInputs) != 0 || rt.imeCommitPending || !woke || tfText != "ok" {
+					t.Fatalf("%s panic stuck: caught=%v phase=%d post=%d def=%v q=%d ime=%v woke=%v text=%q", mode, caught, rt.commitPhase, len(rt.postCommit), rt.deferredInputFrame, len(rt.pendingInputs), rt.imeCommitPending, woke, tfText)
+				}
+			})
+		}
+	})
+
+	t.Run("PreparePointerDiscreteInputAbortedGuardsAndFlushUp", func(t *testing.T) {
+		app := stage1NewApp(t, &frameSpyPlatform{})
+		app.OnError(func(error) {})
+		t.Cleanup(app.shutdown)
+		var onFlush func()
+		rowH, clicks, newClicks, keyHits := float32(160), 0, 0, 0
+		v := newView(func(*Cx) Element {
+			sc := Div().ID("sc").Width(160).Height(40).Column().OverflowYScroll().OnScroll(func(*Cx, ScrollInfo) {
+				if fn := onFlush; fn != nil {
+					onFlush = nil
+					fn()
+				}
+			}).Child(Div().ID("row").Height(rowH).Shrink(0))
+			return Div().ID("root").Width(240).Height(180).Column().Child(sc, Button("btn", "B").Width(100).Height(28).OnClick(func(*Cx) { clicks++ }), Button("btn2", "B2").Width(100).Height(28).OnClick(func(*Cx) { newClicks++ }), Div().ID("key").Width(100).Height(24).Focusable().OnKeyDown(func(*Cx, KeyEvent) bool { keyHits++; return true }))
+		})
+		win, rt, ph := stage5OpenWin(t, app, "PreFlushAbort", 240, 180, v)
+		scPt, btnPt := stage1ElementCenter(t, rt, "root/sc"), stage1ElementCenter(t, rt, "root/btn")
+		rearm := func(fn func()) {
+			rowH = 160
+			rt.invalidate(v)
+			rt.produceFrame(true)
+			ph.Scroll(platform.ScrollEvent{X: scPt.X, Y: scPt.Y, DY: 90})
+			rt.produceFrame(true)
+			rowH, rt.discreteInputPending, onFlush = 20, true, fn
+			rt.invalidate(v)
+		}
+		for _, tc := range []struct {
+			name string
+			fn   func()
+		}{
+			{"hide_activate", func() { win.Hide(); win.Activate() }},
+			{"modal_unblock", func() {
+				app.OpenWindow(WindowOptions{Title: "M", Width: 100, Height: 80, Kind: WindowKindDialog, Modal: WindowModalityApplication}, emptyView()).Close()
+			}},
+			{"overflow", func() {
+				for range maxPendingInputsCap + 1 {
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove})
+				}
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rearm(tc.fn)
+				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+				rearm(tc.fn)
+				rt.setFocus("root/key", false)
+				ph.Key(platform.KeyEvent{Down: true, Key: "return"})
+				rearm(tc.fn)
+				ph.AXAction("root/btn", "press")
+				if clicks != 0 || keyHits != 0 || rt.captureID() != "" {
+					t.Fatalf("%s leaked discrete dispatch: clicks=%d keys=%d cap=%q", tc.name, clicks, keyHits, rt.captureID())
+				}
+				if tc.name == "hide_activate" {
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+					rearm(func() {
+						tc.fn()
+						tok := rt.interact.armCapture("root/btn2", Point{}, false)
+						rt.interact.normalUp = normalUpState{active: true, token: tok, id: "root/btn2"}
+					})
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+					if rt.interact.normalUp.id != "root/btn2" || !rt.interact.normalUp.active || rt.captureID() != "root/btn2" || newClicks != 0 {
+						t.Fatalf("flushAbortReleaseUp clobbered fresh gesture: up=%+v cap=%q newClicks=%d", rt.interact.normalUp, rt.captureID(), newClicks)
+					}
+					tc.fn()
+				}
+			})
+		}
+	})
+
+	t.Run("TransientModalPreRetiresAndDeliversFrozenSliderEnd", func(t *testing.T) {
+		for _, via := range []string{"tray_close", "multi_window_deltas0"} {
+			t.Run(via, func(t *testing.T) {
+				app := stage1NewApp(t, &frameSpyPlatform{})
+				t.Cleanup(app.shutdown)
+				closeModal := func() {
+					if m := app.activeAppModal(); m != nil && m.handle != nil {
+						m.handle.Close()
+					}
+				}
+				if via == "multi_window_deltas0" {
+					stage5OpenWin(t, app, "B", 200, 140, newView(func(*Cx) Element {
+						return Div().ID("root").Width(200).Height(140).Child(Anchored(Div().ID("p").Width(40).Height(20)).Position(10, 10).OnDismiss(func(*Cx) { closeModal() }))
+					}))
+				} else {
+					stage5Tray(t, app, emptyView(), closeModal)
+				}
+				slVal, ends := float32(20), 0
+				_, rt, ph := stage5OpenWin(t, app, "A", 260, 140, newView(func(*Cx) Element {
+					return Div().ID("root").Width(260).Height(140).Child(Slider("sl", slVal, 0, 100).Width(200).Height(28).OnChange(func(_ *Cx, v float32) { slVal = v }).OnChangeEnd(func(*Cx, float32) { ends++ }))
+				}))
+				slNode := rt.presented.byID.get("root/sl")
+				r := rt.presented.window(slNode).rect(slNode.bounds)
+				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: r.X + r.Width*0.25, Y: r.Y + r.Height*0.5, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: r.X + r.Width*0.75, Y: r.Y + r.Height*0.5})
+				beforeVal := slVal
+				if rt.captureID() != "root/sl" || ends != 0 || beforeVal <= 20 {
+					t.Fatalf("slider drag did not arm: cap=%q ends=%d val=%v", rt.captureID(), ends, beforeVal)
+				}
+				app.OpenWindow(WindowOptions{Title: "M", Width: 120, Height: 80, Kind: WindowKindDialog, Modal: WindowModalityApplication}, emptyView()).Close()
+				ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: r.X + r.Width*0.1, Y: r.Y + r.Height*0.5})
+				if rt.modalBlocked || rt.captureID() != "" || ends != 1 || slVal != beforeVal {
+					t.Fatalf("%s leaked transient modal slider: blocked=%v cap=%q ends=%d val=%v->%v", via, rt.modalBlocked, rt.captureID(), ends, beforeVal, slVal)
+				}
+			})
+		}
+	})
+
+	t.Run("PointerMoveAndHoverRevokeGuards", func(t *testing.T) {
+		p := &s5Plat{}
+		app := stage1NewApp(t, p)
+		t.Cleanup(app.shutdown)
+		var win, winD *Window
+		parentMoves, dismisses := 0, 0
+		win, _, _ = stage5OpenWin(t, app, "MoveHide", 240, 140, newView(func(*Cx) Element {
+			return Div().ID("parent").Width(240).Height(140).OnPointerMove(func(*Cx, PointerEvent) { parentMoves++ }).Child(
+				Div().ID("child").Width(120).Height(60).OnPointerMove(func(*Cx, PointerEvent) { win.Hide() }),
+			)
+		}))
+		pt := stage1ElementCenter(t, win.rt, "parent/child")
+		(*platformHandler)(win.rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+		if parentMoves != 0 || len(win.rt.interact.hover.chain) != 0 || win.rt.tipCancel != nil {
+			t.Fatalf("child Move Hide() leaked parent Move/hover: moves=%d hover=%v", parentMoves, win.rt.interact.hover.chain)
+		}
+		tr, trt, tph := stage5Tray(t, app, newView(func(*Cx) Element {
+			return Div().ID("root").Width(200).Height(140).Child(WebView("wv").Width(160).Height(100))
+		}), nil)
+		p.panel.onUp = tr.ClosePanel
+		wvPt := stage1ElementCenter(t, trt, "root/wv")
+		tph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvPt.X, Y: wvPt.Y})
+		tph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvPt.X, Y: wvPt.Y, Clicks: 1})
+		tph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: wvPt.X, Y: wvPt.Y, Clicks: 1})
+		if st := trt.states["root/wv"]; p.panel.ups != 1 || tr.PanelOpen() || len(trt.interact.hover.chain) != 0 || (st != nil && st.hovered) || trt.tipCancel != nil {
+			t.Fatalf("frozen tray kept hover/tip after HostPointer(Up): ups=%d open=%v chain=%v hovered=%v", p.panel.ups, tr.PanelOpen(), trt.interact.hover.chain, st != nil && st.hovered)
+		}
+		winD, _, _ = stage5OpenWin(t, app, "DownLeave", 260, 160, newView(func(*Cx) Element {
+			return Div().ID("root").Width(260).Height(160).Column().Child(
+				Div().ID("hov").Width(100).Height(40).OnPointerLeave(func(*Cx) { winD.Hide() }),
+				Button("btn", "B").Width(100).Height(40).Tooltip("tip"),
+				Anchored(Div().ID("p").Width(30).Height(20)).Position(10, 10).OnDismiss(func(*Cx) { dismisses++ }),
+			)
+		}))
+		drt, dph := winD.rt, (*platformHandler)(winD.rt)
+		hovPt, btnPt := stage1ElementCenter(t, drt, "root/hov"), stage1ElementCenter(t, drt, "root/btn")
+		dph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: hovPt.X, Y: hovPt.Y})
+		dph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+		if dismisses != 0 || drt.tipCancel != nil || drt.tipCandidate != "" || drt.captureID() != "" {
+			t.Fatalf("PointerDown OnPointerLeave Hide() revived tooltip or dismissed layer: dis=%d tip=%v/%q cap=%q", dismisses, drt.tipCancel != nil, drt.tipCandidate, drt.captureID())
+		}
+	})
+
+	t.Run("HostTerminatedClearsIMEPendingBeforeCancelEvals", func(t *testing.T) {
+		for _, mode := range []string{"reentrant_text", "eval_panic"} {
+			t.Run(mode, func(t *testing.T) {
+				h := NewHeadless(newView(func(*Cx) Element {
+					return Div().ID("root").Width(300).Height(180).Column().Child(WebView("wv").Width(240).Height(80), TextField("tf", "").Width(200).Height(32))
+				}), HeadlessOptions{Width: 300, Height: 180, compositedHost: newHeadlessCompositedWindow()})
+				defer h.Close()
+				h.Focus("root/wv")
+				h.Settle()
+				h.do(func() {
+					ph := (*platformHandler)(h.w)
+					ph.Preedit("py", 2)
+					ph.Preedit("", 0)
+					rev0, pendingInCb, txInCb := h.w.compRevision, true, true
+					st := h.w.hosts["root/wv"]
+					st.evals = map[uint64]func(string, error){1: func(string, error) {
+						pendingInCb, txInCb = h.w.imeCommitPending, h.w.inNativeIMETransaction()
+						if mode == "eval_panic" {
+							panic("eval-boom")
+						}
+						ph.Text("z")
+					}}
+					caught := stage5Recover(func() { h.w.hostTerminated(st) })
+					if pendingInCb || txInCb || h.w.imeCommitPending || h.w.compRevision != rev0 || (mode == "eval_panic") != (caught == "eval-boom") {
+						t.Fatalf("%s hostTerminated eval IME state wrong: inCb=%v tx=%v final=%v rev=%d->%d caught=%v", mode, pendingInCb, txInCb, h.w.imeCommitPending, rev0, h.w.compRevision, caught)
+					}
+				})
+				noErrors(t, h)
+			})
+		}
 	})
 }

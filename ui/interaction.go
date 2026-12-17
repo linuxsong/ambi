@@ -776,6 +776,21 @@ func (w *windowRuntime) retireHoverInternal() []string {
 	return chain
 }
 
+func (w *windowRuntime) retireTooltipInternal(plan *teardownPlan) {
+	w.tipGen++
+	if w.tipCancel != nil {
+		w.tipCancel()
+		w.tipCancel = nil
+	}
+	w.tipCandidate = ""
+	if w.tooltip != "" {
+		w.setTooltip("")
+		if plan != nil {
+			plan.needDirty = true
+		}
+	}
+}
+
 func (w *windowRuntime) freezeHoverLeaves(left []string) []frozenPointerLeave {
 	if len(left) == 0 || w.presented == nil {
 		return nil
@@ -800,10 +815,21 @@ func (w *windowRuntime) freezeHoverLeaves(left []string) []frozenPointerLeave {
 	return out
 }
 
+func (w *windowRuntime) trayClosingPredicate(trayCloseGen uint64) func() bool {
+	if trayCloseGen == 0 {
+		return nil
+	}
+	return func() bool { return w.trayPanelClosingGen(trayCloseGen) }
+}
+
 func (w *windowRuntime) dispatchFrozenHoverLeaves(leaves []frozenPointerLeave, trayCloseGen uint64) {
-	deferLeave := trayCloseGen == 0 && w.commitPhaseKind() == phaseInternal
+	w.dispatchFrozenHoverLeavesWhile(leaves, trayCloseGen == 0, w.trayClosingPredicate(trayCloseGen))
+}
+
+func (w *windowRuntime) dispatchFrozenHoverLeavesWhile(leaves []frozenPointerLeave, allowPostCommitDefer bool, keepGoing func() bool) {
+	deferLeave := allowPostCommitDefer && w.commitPhaseKind() == phaseInternal
 	for _, lv := range leaves {
-		if w.closed || (trayCloseGen != 0 && !w.trayPanelClosingGen(trayCloseGen)) {
+		if w.closed || (keepGoing != nil && !keepGoing()) {
 			return
 		}
 		if lv.onLeave == nil {
@@ -825,7 +851,7 @@ func (w *windowRuntime) dispatchFrozenHoverLeaves(leaves []frozenPointerLeave, t
 			return
 		}
 		w.afterHandler(lv.owner, causeEvent, lv.id)
-		if w.closed || (trayCloseGen != 0 && !w.trayPanelClosingGen(trayCloseGen)) {
+		if w.closed || (keepGoing != nil && !keepGoing()) {
 			return
 		}
 	}
@@ -1376,7 +1402,11 @@ func (w *windowRuntime) applyTeardownPaintAndDirty(plan *teardownPlan) {
 }
 
 func (w *windowRuntime) deliverTeardownHostIMEAndTextInput(plan *teardownPlan, trayCloseGen uint64) {
-	if w.closed || (trayCloseGen != 0 && !w.trayPanelClosingGen(trayCloseGen)) {
+	w.deliverTeardownHostIMEAndTextInputWhile(plan, w.trayClosingPredicate(trayCloseGen))
+}
+
+func (w *windowRuntime) deliverTeardownHostIMEAndTextInputWhile(plan *teardownPlan, keepGoing func() bool) {
+	if w.closed || (keepGoing != nil && !keepGoing()) {
 		return
 	}
 	if id, st := plan.hostCompositionID, plan.hostCompositionSt; id != "" && st != nil {
@@ -1387,7 +1417,7 @@ func (w *windowRuntime) deliverTeardownHostIMEAndTextInput(plan *teardownPlan, t
 			}
 		}
 	}
-	if w.closed || (trayCloseGen != 0 && !w.trayPanelClosingGen(trayCloseGen)) {
+	if w.closed || (keepGoing != nil && !keepGoing()) {
 		return
 	}
 	if plan.clearTextInput {
@@ -1400,9 +1430,13 @@ func (w *windowRuntime) deliverTeardownHostIMEAndTextInput(plan *teardownPlan, t
 }
 
 func (w *windowRuntime) deliverHostLeavePlan(plan *teardownPlan, mods platform.Modifiers, trayCloseGen uint64) {
+	w.deliverHostLeavePlanWhile(plan, mods, w.trayClosingPredicate(trayCloseGen))
+}
+
+func (w *windowRuntime) deliverHostLeavePlanWhile(plan *teardownPlan, mods platform.Modifiers, keepGoing func() bool) {
 	id, st := plan.hostLeaveID, plan.hostLeaveSt
 	plan.hostLeaveID, plan.hostLeaveSt = "", nil
-	if id == "" || st == nil || w.closed || w.plat == nil || (trayCloseGen != 0 && !w.trayPanelClosingGen(trayCloseGen)) {
+	if id == "" || st == nil || w.closed || w.plat == nil || (keepGoing != nil && !keepGoing()) {
 		return
 	}
 	if w.closedHosts[id] || w.hosts[id] != st || !w.hostIsComposited(platform.HostWebView) {
@@ -1414,6 +1448,10 @@ func (w *windowRuntime) deliverHostLeavePlan(plan *teardownPlan, mods platform.M
 }
 
 func (w *windowRuntime) deliverHostReleasePlan(rel hostReleasePlan) {
+	w.deliverHostReleasePlanWhile(rel, nil)
+}
+
+func (w *windowRuntime) deliverHostReleasePlanWhile(rel hostReleasePlan, keepGoing func() bool) {
 	if rel.id == "" || rel.st == nil || w.closed || w.plat == nil {
 		return
 	}
@@ -1429,7 +1467,7 @@ func (w *windowRuntime) deliverHostReleasePlan(rel hostReleasePlan) {
 		if !btns.has(btn) {
 			continue
 		}
-		if w.closed || w.closedHosts[rel.id] || w.hosts[rel.id] != rel.st || !w.hostIsComposited(platform.HostWebView) {
+		if w.closed || (keepGoing != nil && !keepGoing()) || w.closedHosts[rel.id] || w.hosts[rel.id] != rel.st || !w.hostIsComposited(platform.HostWebView) {
 			break
 		}
 		fwd.HostPointer(rel.id, platform.PointerEvent{
@@ -1442,7 +1480,17 @@ func (w *windowRuntime) deliverHostReleasePlan(rel hostReleasePlan) {
 }
 
 func (w *windowRuntime) dispatchFrozenDragEnd(frozen frozenDragEnd, trayCloseGen uint64, stopIfHidden bool) {
-	if w.closed || (trayCloseGen != 0 && !w.trayPanelClosingGen(trayCloseGen)) || (stopIfHidden && (w.hidden || w.frozenTrayPanel())) {
+	var keepGoing func() bool
+	if trayCloseGen != 0 || stopIfHidden {
+		keepGoing = func() bool {
+			return (trayCloseGen == 0 || w.trayPanelClosingGen(trayCloseGen)) && (!stopIfHidden || (!w.hidden && !w.frozenTrayPanel()))
+		}
+	}
+	w.dispatchFrozenDragEndWhile(frozen, keepGoing)
+}
+
+func (w *windowRuntime) dispatchFrozenDragEndWhile(frozen frozenDragEnd, keepGoing func() bool) {
+	if w.closed || (keepGoing != nil && !keepGoing()) {
 		return
 	}
 	cx := w.targetContextDir(frozen.owner, frozen.dir, frozen.th)
@@ -1452,7 +1500,7 @@ func (w *windowRuntime) dispatchFrozenDragEnd(frozen frozenDragEnd, trayCloseGen
 			if p == nil {
 				continue
 			}
-			if w.closed || (trayCloseGen != 0 && !w.trayPanelClosingGen(trayCloseGen)) || (stopIfHidden && (w.hidden || w.frozenTrayPanel())) {
+			if w.closed || (keepGoing != nil && !keepGoing()) {
 				return
 			}
 			p.onResizeEnd(cx, frozen.splitLast[i].value)

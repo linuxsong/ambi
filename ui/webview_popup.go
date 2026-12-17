@@ -205,8 +205,12 @@ func (w *windowRuntime) cancelWebPopupsWith(st *hostState, replySink *[]pendingH
 }
 
 func (w *windowRuntime) cancelAllWebPopups() {
+	w.cancelAllWebPopupsWhile(nil)
+}
+
+func (w *windowRuntime) cancelAllWebPopupsWhile(keepGoing func() bool) {
 	for _, id := range slices.Clone(w.hostOrder) {
-		if w.closed || w.hosts == nil {
+		if w.closed || w.hosts == nil || (keepGoing != nil && !keepGoing()) {
 			return
 		}
 		if st := w.hosts[id]; st != nil {

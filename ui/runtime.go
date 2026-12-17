@@ -790,14 +790,20 @@ func (w *windowRuntime) runInputSafeExitBody() {
 
 // markDirty schedules a new frame without re-rendering any view.
 func (w *windowRuntime) markDirty() {
+	if w.markDirtyNoFrame() && w.plat != nil {
+		w.requestPlatformFrame()
+	}
+}
+
+func (w *windowRuntime) markDirtyNoFrame() bool {
 	if w.rechecking {
-		return
+		return false
 	}
 	w.verifyMutation()
 	w.paintOnly, w.paintIDs = false, nil
 	w.animOnly, w.repaint = false, false
 	if w.closed {
-		return
+		return false
 	}
 	w.fullDirtySeq++
 	w.metricInvalidated()
@@ -807,10 +813,9 @@ func (w *windowRuntime) markDirty() {
 	if !w.needsFrame || w.animBackpressured {
 		w.animBackpressured = false
 		w.needsFrame = true
-		if w.plat != nil {
-			w.requestPlatformFrame()
-		}
+		return true
 	}
+	return false
 }
 
 var errSkipped = errors.New("ui: frame not presented")

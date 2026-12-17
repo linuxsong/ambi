@@ -595,8 +595,8 @@ func TestStage5CoreCompositionCounterexamples(t *testing.T) {
 	})
 }
 
-func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
-	t.Run("M7_Modal_ClearsKeyCapture_And_PostCommitReentrancyGates", func(t *testing.T) {
+func TestStage5MatrixIntegration(t *testing.T) {
+	t.Run("Modal_ClearsKeyCapture_And_PostCommitReentrancyGates", func(t *testing.T) {
 		p := &stage5ModalFrameSpyPlatform{}
 		app := stage1NewApp(t, p)
 		defer app.shutdown()
@@ -621,12 +621,12 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 		}
 
 		// Verify producingFrame and hit-locked reentrancy guards defer cleanly without swapping frame.
-		beforeGenM7 := rt.gen
+		beforeGen := rt.gen
 		rt.producingFrame = true
 		rt.produceFrame(true)
 		rt.producingFrame = false
-		if !rt.reentrantFrameAsked || rt.gen != beforeGenM7 {
-			t.Fatalf("producingFrame guard failed: reentrant=%v gen=%d->%d", rt.reentrantFrameAsked, beforeGenM7, rt.gen)
+		if !rt.reentrantFrameAsked || rt.gen != beforeGen {
+			t.Fatalf("producingFrame guard failed: reentrant=%v gen=%d->%d", rt.reentrantFrameAsked, beforeGen, rt.gen)
 		}
 		rt.reentrantFrameAsked = false
 		rt.inputDispatchDepth = 1
@@ -634,13 +634,13 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 		rt.produceFrame(true)
 		rt.inputHitLocked = false
 		rt.inputDispatchDepth = 0
-		if !rt.deferredInputFrame || rt.gen != beforeGenM7 {
-			t.Fatalf("hit-locked produceFrame guard failed: deferred=%v gen=%d->%d", rt.deferredInputFrame, beforeGenM7, rt.gen)
+		if !rt.deferredInputFrame || rt.gen != beforeGen {
+			t.Fatalf("hit-locked produceFrame guard failed: deferred=%v gen=%d->%d", rt.deferredInputFrame, beforeGen, rt.gen)
 		}
 		rt.deferredInputFrame = false
 	})
 
-	t.Run("M8_HiddenPresented_VisiblePlatform_And_PostCommitNestedCommit", func(t *testing.T) {
+	t.Run("HiddenPresented_VisiblePlatform_And_PostCommitNestedCommit", func(t *testing.T) {
 		p := &stage5ModalFrameSpyPlatform{}
 		app := stage1NewApp(t, p)
 		defer app.shutdown()
@@ -692,7 +692,7 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("M9_WrongButtonUpIgnored_And_DuplicateSameButtonUpDeduplicated", func(t *testing.T) {
+	t.Run("WrongButtonUpIgnored_And_DuplicateSameButtonUpDeduplicated", func(t *testing.T) {
 		var endCalls int
 		w0 := float32(120)
 		h := headless(t, newView(func(*Cx) Element {
@@ -728,7 +728,7 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 		noErrors(t, h)
 	})
 
-	t.Run("M10_Scrollbar_Slider_TextSelect_UnitArea_ComboCleanup", func(t *testing.T) {
+	t.Run("Scrollbar_Slider_TextSelect_UnitArea_ComboCleanup", func(t *testing.T) {
 		showControls := true
 		var sliderEnds int
 		v := newView(func(*Cx) Element {
@@ -819,7 +819,7 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 		noErrors(t, h)
 	})
 
-	t.Run("M12_Tabs_SameID_Replacement_MidPress_And_KeyboardDeleteLayerClose", func(t *testing.T) {
+	t.Run("Tabs_SameID_Replacement_MidPress_And_KeyboardDeleteLayerClose", func(t *testing.T) {
 		p := &frameSpyPlatform{}
 		app := stage1NewApp(t, p)
 		defer app.shutdown()
@@ -901,7 +901,7 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("M13_CascadeHide_IME_ActivateAbort_And_TwicePreeditRecheck", func(t *testing.T) {
+	t.Run("CascadeHide_IME_ActivateAbort_And_TwicePreeditRecheck", func(t *testing.T) {
 		// Subcase A: Child IME OnChange calls parent.Activate() -> entire cascade kept visible.
 		cwParent := newHeadlessCompositedWindow()
 		cwParent.commitsOnBlur = true
@@ -994,7 +994,7 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 		noErrors(t, h)
 	})
 
-	t.Run("M14_M15_WebView_ScrollLatch_Modal_And_BlurCleanup", func(t *testing.T) {
+	t.Run("WebView_ScrollLatch_Modal_And_BlurCleanup", func(t *testing.T) {
 		p := &stage5HostScrollPlatform{}
 		app := stage1NewApp(t, p)
 		defer app.shutdown()
@@ -1047,7 +1047,7 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("RedTeam_AllTenBoundaries_Combined", func(t *testing.T) {
+	t.Run("AllBoundaries_Combined", func(t *testing.T) {
 		p := &frameSpyPlatform{}
 		app := stage1NewApp(t, p)
 		defer app.shutdown()
@@ -1082,7 +1082,7 @@ func TestStage5MatrixAndRedTeamIntegration(t *testing.T) {
 				}),
 			)
 		})
-		win = app.OpenWindow(WindowOptions{Title: "RedTeam10", Width: 280, Height: 180}, v)
+		win = app.OpenWindow(WindowOptions{Title: "CombinedBoundaries", Width: 280, Height: 180}, v)
 		defer win.Close()
 		rt = win.rt
 		spy := p.spyWins[0]
@@ -4136,6 +4136,15 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 				h.w.interact.host.captureID == "root/aWrap/wvA" &&
 				bHits == 0
 
+			h.w.produceFrame(true)
+			caseBOK = caseBOK &&
+				h.w.presented.byID.get("root/pop") == nil &&
+				h.w.interact.pointerPos == wvAPt &&
+				aOuterLeaves == 0 &&
+				h.w.composing &&
+				h.w.focus == "root/aWrap/wvA" &&
+				h.w.interact.host.captureID == "root/aWrap/wvA"
+
 			prevF := h.w.presented
 			h.w.values.repaint = true
 			h.w.repaint = true
@@ -6350,6 +6359,565 @@ func TestFrameStabilityInputRevokeAndModalityClosure(t *testing.T) {
 				})
 				noErrors(t, h)
 			})
+		}
+	})
+}
+
+type s5ModalPlat struct {
+	stage5ModalFrameSpyPlatform
+	posts         []func()
+	openFilesHook func(ctx context.Context, opts platform.OpenOptions, done func([]string, error))
+	nextWin       func(*s5ModalWin)
+	s5Wins        []*s5ModalWin
+}
+
+type s5ModalWin struct {
+	stage5ModalFrameSpyWindow
+	blockedCalls []bool
+	syncedHosts  [][]platform.HostSpec
+	activated    int
+	onActivate   func()
+}
+
+func (p *s5ModalPlat) Post(fn func()) { p.posts = append(p.posts, fn) }
+
+func (p *s5ModalPlat) OpenFiles(ctx context.Context, opts platform.OpenOptions, done func([]string, error)) {
+	if p.openFilesHook != nil {
+		p.openFilesHook(ctx, opts, done)
+	}
+}
+
+func (p *s5ModalPlat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+	w := &s5ModalWin{stage5ModalFrameSpyWindow: stage5ModalFrameSpyWindow{fakeTrayPanelWindow: fakeTrayPanelWindow{handler: h}}}
+	if p.nextWin != nil {
+		p.nextWin(w)
+		p.nextWin = nil
+	}
+	p.s5Wins = append(p.s5Wins, w)
+	p.wins = append(p.wins, &w.stage5ModalFrameSpyWindow)
+	p.fakeTrayPanelPlatform.wins = append(p.fakeTrayPanelPlatform.wins, &w.fakeTrayPanelWindow)
+	return w, nil
+}
+
+func (w *s5ModalWin) SupportsHost(kind platform.HostKind) bool { return kind == platform.HostWebView }
+func (w *s5ModalWin) HostIsComposited(kind platform.HostKind) bool {
+	return kind == platform.HostWebView
+}
+
+func (w *s5ModalWin) SetModalBlocked(blocked bool) {
+	w.blockedCalls = append(w.blockedCalls, blocked)
+	w.stage5ModalFrameSpyWindow.SetModalBlocked(blocked)
+}
+
+func (w *s5ModalWin) SyncHosts(specs []platform.HostSpec) {
+	w.syncedHosts = append(w.syncedHosts, slices.Clone(specs))
+}
+
+func (w *s5ModalWin) Activate() {
+	w.activated++
+	if w.onActivate != nil {
+		w.onActivate()
+	}
+}
+
+func TestFrameStabilityModalOrthogonalClosure(t *testing.T) {
+	t.Run("TransientModalAndTrayHide_NoOldCallbacksOrRequestFrame_AndKeepsDirty", func(t *testing.T) {
+		p := &s5ModalPlat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		sliderEnds, ptrLeaves, dragLeaves := 0, 0, 0
+		hideInTray := false
+		var m, w1, w2, w3 *Window
+
+		tr, err := app.NewTray(TrayOptions{
+			Icon: trayIcon(),
+			Panel: &TrayPanelOptions{
+				Root: emptyView(),
+				OnOpenChange: func(open bool) {
+					if !open && hideInTray {
+						m.Hide()
+						w1.Hide()
+						w2.Hide()
+						w3.Hide()
+					}
+				},
+			},
+		})
+		must(t, err)
+		tr.OpenPanel()
+
+		w1 = app.OpenWindow(WindowOptions{Title: "W1", Width: 260, Height: 180}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(260).Height(180).Child(
+				Div().ID("box").Width(220).Height(60).
+					OnPointerLeave(func(*Cx) { ptrLeaves++ }).
+					Child(Slider("sl", 25, 0, 100).Width(200).OnChangeEnd(func(*Cx, float32) { sliderEnds++ })),
+			)
+		}))
+		w2 = app.OpenWindow(WindowOptions{Title: "W2", Width: 260, Height: 180}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(260).Height(180).Child(TextField("tf", "hi").Width(160))
+		}))
+		w3 = app.OpenWindow(WindowOptions{Title: "W3", Width: 260, Height: 180}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(260).Height(180).Column().Child(
+				Div().ID("src").Width(100).Height(40).Draggable("item"),
+				Div().ID("dst").Width(100).Height(60).
+					OnPointerLeave(func(*Cx) { ptrLeaves++ }).
+					OnDragOver(func(_ *Cx, e DropEvent) {
+						if e.Leave {
+							dragLeaves++
+						}
+					}),
+			)
+		}))
+		spy1, spy2, spy3 := p.s5Wins[0], p.s5Wins[1], p.s5Wins[2]
+		w1.rt.produceFrame(true)
+		w2.rt.produceFrame(true)
+		w3.rt.produceFrame(true)
+
+		slPt := stage1ElementCenter(t, w1.rt, "root/box/sl")
+		ph1 := (*platformHandler)(w1.rt)
+		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X, Y: slPt.Y})
+		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: slPt.X, Y: slPt.Y, Clicks: 1})
+		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X + 20, Y: slPt.Y})
+
+		tfPt := stage1ElementCenter(t, w2.rt, "root/tf")
+		ph2 := (*platformHandler)(w2.rt)
+		ph2.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: tfPt.X, Y: tfPt.Y})
+		ph2.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: tfPt.X, Y: tfPt.Y, Clicks: 1})
+		ph2.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: tfPt.X, Y: tfPt.Y, Clicks: 1})
+
+		srcPt := stage1ElementCenter(t, w3.rt, "root/src")
+		dstPt := stage1ElementCenter(t, w3.rt, "root/dst")
+		ph3 := (*platformHandler)(w3.rt)
+		ph3.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: srcPt.X, Y: srcPt.Y})
+		ph3.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: srcPt.X, Y: srcPt.Y, Clicks: 1})
+		ph3.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dstPt.X, Y: dstPt.Y})
+
+		spy1.frameRequests, spy2.frameRequests, spy3.frameRequests = 0, 0, 0
+		spy2.inputs = nil
+		m = app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Hidden: true, Width: 180, Height: 120}, emptyView())
+		hideInTray = true
+		m.Activate()
+
+		if sliderEnds != 0 || ptrLeaves != 0 || dragLeaves != 0 || len(spy2.inputs) != 0 {
+			t.Fatalf("transient modal + hide delivered old teardown: sliderEnds=%d ptrLeaves=%d dragLeaves=%d inputs=%+v",
+				sliderEnds, ptrLeaves, dragLeaves, spy2.inputs)
+		}
+		for idx, rt := range []*windowRuntime{w1.rt, w2.rt, w3.rt} {
+			spy := p.s5Wins[idx]
+			if spy.frameRequests != 0 || !rt.needsFrame || rt.paintOnly {
+				t.Fatalf("win%d transient hide frame state: req=%d needsFrame=%v paintOnly=%v",
+					idx+1, spy.frameRequests, rt.needsFrame, rt.paintOnly)
+			}
+		}
+	})
+
+	t.Run("Stage1_VisibleTooltip_InInputCallback_ClearsImmediateWithoutRequestFrame", func(t *testing.T) {
+		p := &s5ModalPlat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		var wA *Window
+		var spyA *s5ModalWin
+		checkStage1 := false
+		stage1Req := -1
+		stage1Tip := "unset"
+		stage1HasCancel := true
+
+		trTip, err := app.NewTray(TrayOptions{
+			Icon: trayIcon(),
+			Panel: &TrayPanelOptions{
+				Root: emptyView(),
+				OnOpenChange: func(open bool) {
+					if !open && checkStage1 {
+						checkStage1 = false
+						stage1Req = spyA.frameRequests
+						stage1Tip = wA.rt.tooltip
+						stage1HasCancel = wA.rt.tipCancel != nil
+					}
+				},
+			},
+		})
+		must(t, err)
+
+		wA = app.OpenWindow(WindowOptions{Title: "TipWin", Width: 240, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(240).Height(160).Column().Child(
+				Div().ID("rec").Focusable().Width(100).Height(32).RecordKeys(func(*Cx, Keystroke) {
+					checkStage1 = true
+					spyA.frameRequests = 0
+					app.OpenWindow(WindowOptions{Title: "Modal", Modal: WindowModalityApplication, Width: 180, Height: 120}, emptyView())
+				}),
+				Button("tip", "Tip").Width(100).Height(32).Tooltip("tip-info"),
+			)
+		}))
+		spyA = p.s5Wins[0]
+		wA.rt.produceFrame(true)
+
+		recPt := stage1ElementCenter(t, wA.rt, "root/rec")
+		ph := (*platformHandler)(wA.rt)
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: recPt.X, Y: recPt.Y})
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: recPt.X, Y: recPt.Y, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: recPt.X, Y: recPt.Y, Clicks: 1})
+
+		trTip.OpenPanel()
+
+		tipPt := stage1ElementCenter(t, wA.rt, "root/tip")
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: tipPt.X, Y: tipPt.Y})
+		wA.rt.setTooltip("root/tip")
+		if wA.rt.tooltip != "root/tip" || wA.rt.tipCancel == nil {
+			t.Fatalf("expected visible tooltip and armed tipCancel before key modal: tip=%q cancel=%v",
+				wA.rt.tooltip, wA.rt.tipCancel != nil)
+		}
+
+		spyA.frameRequests = 0
+		ph.Key(platform.KeyEvent{Down: true, Key: "a"})
+
+		if checkStage1 || stage1Req != 0 || stage1Tip != "" || stage1HasCancel {
+			t.Fatalf("Stage 1 tooltip retirement leaked: unchecked=%v req=%d tip=%q hasCancel=%v",
+				checkStage1, stage1Req, stage1Tip, stage1HasCancel)
+		}
+	})
+
+	t.Run("HiddenChildFilePanel_SuppressBeforeActivate_And_UnblockedHiddenActivateRestoresInput", func(t *testing.T) {
+		var fileDone func([]string, error)
+		p := &s5ModalPlat{
+			openFilesHook: func(_ context.Context, _ platform.OpenOptions, done func([]string, error)) {
+				fileDone = done
+			},
+		}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		winA := app.OpenWindow(WindowOptions{Title: "ParentA", Width: 300, Height: 200}, emptyView())
+		popOpen := true
+		popDismissed := 0
+		winB := app.OpenWindow(WindowOptions{Title: "ChildB", Parent: winA, Width: 260, Height: 180}, newView(func(*Cx) Element {
+			col := Div().ID("root").Width(260).Height(180).Child(WebView("wv").Width(160).Height(80))
+			if popOpen {
+				col.Child(Popover("pop").AnchorRect(Rect{X: 10, Y: 10, Width: 100, Height: 50}).
+					OnDismiss(func(*Cx) { popOpen = false; popDismissed++ }).
+					Content(Text("Pop")))
+			}
+			return col
+		}))
+		spyB := p.s5Wins[1]
+		winA.rt.produceFrame(true)
+		winB.rt.produceFrame(true)
+		if len(winB.rt.presented.root.children) != 2 || len(winB.rt.lastHosts) != 1 {
+			t.Fatalf("ChildB setup layers=%d hosts=%d", len(winB.rt.presented.root.children)-1, len(winB.rt.lastHosts))
+		}
+
+		winA.Hide()
+		if !winB.rt.hidden || !winB.rt.hiddenByParent {
+			t.Fatalf("Parent hide did not cascade-hide child: hidden=%v byParent=%v", winB.rt.hidden, winB.rt.hiddenByParent)
+		}
+		spyB.syncedHosts = nil
+		spyB.blockedCalls = nil
+
+		app.OpenFiles(context.Background(), OpenFileOptions{Parent: winB}, nil)
+		if fileDone == nil {
+			t.Fatal("expected OpenFiles platform hook to capture callback")
+		}
+		if len(winB.rt.lastHosts) != 1 || !winB.rt.lastHosts[0].Disabled || winB.rt.lastHosts[0].Focus {
+			t.Fatalf("hidden ChildB lastHosts not immediately disabled/unfocused: %+v", winB.rt.lastHosts)
+		}
+
+		var popOpenAtActivate bool
+		var popDismissedAtActivate int
+		var spyBlockedAtActivate, rtBlockedAtActivate bool
+		var hostsAtActivate []platform.HostSpec
+		spyB.onActivate = func() {
+			popOpenAtActivate = popOpen
+			popDismissedAtActivate = popDismissed
+			spyBlockedAtActivate = spyB.modalBlocked
+			rtBlockedAtActivate = winB.rt.modalBlocked
+			hostsAtActivate = slices.Clone(winB.rt.lastHosts)
+		}
+
+		winA.Activate()
+		if spyB.activated != 1 || popOpenAtActivate || popDismissedAtActivate != 1 ||
+			!spyBlockedAtActivate || !rtBlockedAtActivate ||
+			len(hostsAtActivate) != 1 || !hostsAtActivate[0].Disabled || hostsAtActivate[0].Focus {
+			t.Fatalf("restoreChildrenHiddenByParent did not suppress B before Activate: act=%d popOpen=%v popDis=%d spyBlk=%v rtBlk=%v hosts=%+v",
+				spyB.activated, popOpenAtActivate, popDismissedAtActivate, spyBlockedAtActivate, rtBlockedAtActivate, hostsAtActivate)
+		}
+		fileDone(nil, nil)
+
+		// Unblocking during hidden state restores syncTextInput + syncKeyCapture on subsequent Activate.
+		winC := app.OpenWindow(WindowOptions{Title: "WinC", Width: 260, Height: 180}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(260).Height(180).Child(
+				Div().ID("wrap").RecordKeys(func(*Cx, Keystroke) {}).Child(TextField("tf", "abc").Width(160)),
+			)
+		}))
+		spyC := p.s5Wins[len(p.s5Wins)-1]
+		winC.rt.produceFrame(true)
+
+		tfPt := stage1ElementCenter(t, winC.rt, "root/wrap/tf")
+		phC := (*platformHandler)(winC.rt)
+		phC.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: tfPt.X, Y: tfPt.Y})
+		phC.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: tfPt.X, Y: tfPt.Y, Clicks: 1})
+		phC.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: tfPt.X, Y: tfPt.Y, Clicks: 1})
+		if spyC.last() == nil || spyC.last().ID != "root/wrap/tf" || len(spyC.captures) == 0 || !spyC.captures[len(spyC.captures)-1] {
+			t.Fatalf("WinC initial TextInput/KeyCapture not active: last=%+v captures=%v", spyC.last(), spyC.captures)
+		}
+
+		m2 := app.OpenWindow(WindowOptions{Title: "M2", Modal: WindowModalityApplication, Width: 180, Height: 120}, emptyView())
+		if spyC.last() != nil || spyC.captures[len(spyC.captures)-1] {
+			t.Fatalf("WinC modal block did not clear TextInput/KeyCapture: last=%+v captures=%v", spyC.last(), spyC.captures)
+		}
+		winC.Hide()
+		m2.Close()
+		spyC.inputs = nil
+		spyC.captures = nil
+
+		winC.Activate()
+		if len(spyC.inputs) == 0 || spyC.last() == nil || spyC.last().ID != "root/wrap/tf" ||
+			len(spyC.captures) == 0 || !spyC.captures[len(spyC.captures)-1] {
+			t.Fatalf("Activate after hidden unblock did not restore TextInput/KeyCapture: inputs=%+v captures=%v",
+				spyC.inputs, spyC.captures)
+		}
+	})
+
+	t.Run("MidDeliveryABA_And_SiblingCallbackOpensWindowModal_ConvergesSingleFalse", func(t *testing.T) {
+		p := &s5ModalPlat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		var winW, winV, winS, m1, m2, sChild, sChild2 *Window
+		var vW, vS View
+		wPopOpen, sPopOpen := false, false
+		abaDone, sibDone1, sibDone2 := false, false, false
+
+		vW = newView(func(*Cx) Element {
+			col := Div().ID("root").Width(260).Height(180).Child(
+				Slider("sl", 25, 0, 100).Width(200).OnChangeEnd(func(*Cx, float32) {
+					if abaDone {
+						return
+					}
+					abaDone = true
+					m1.Hide()
+					winW.Hide()
+					winW.Activate()
+					wPopOpen = true
+					winW.rt.invalidate(vW)
+					winW.rt.produceFrame(true)
+					m1.Activate()
+				}),
+			)
+			if wPopOpen {
+				col.Child(Popover("wpop").AnchorRect(Rect{X: 10, Y: 60, Width: 100, Height: 40}).
+					OnDismiss(func(*Cx) { wPopOpen = false }).
+					Content(Text("WPop")))
+			}
+			return col
+		})
+		winW = app.OpenWindow(WindowOptions{Title: "W", Width: 260, Height: 180}, vW)
+		winV = app.OpenWindow(WindowOptions{Title: "V", Width: 240, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(240).Height(160).Child(
+				Div().ID("vhov").Width(120).Height(50).OnPointerLeave(func(*Cx) {
+					if !sibDone1 {
+						sibDone1 = true
+						sChild = app.OpenWindow(WindowOptions{
+							Title: "SChild1", Parent: winS, Modal: WindowModalityWindow, Width: 140, Height: 100,
+						}, emptyView())
+						return
+					}
+					if !sibDone2 {
+						sibDone2 = true
+						m2.Close()
+						sPopOpen = true
+						winS.rt.invalidate(vS)
+						winS.rt.produceFrame(true)
+						sChild2 = app.OpenWindow(WindowOptions{
+							Title: "SChild2", Parent: winS, Modal: WindowModalityWindow, Width: 140, Height: 100,
+						}, emptyView())
+					}
+				}),
+			)
+		}))
+		vS = newView(func(*Cx) Element {
+			col := Div().ID("root").Width(240).Height(160)
+			if sPopOpen {
+				col.Child(Popover("spop").AnchorRect(Rect{X: 10, Y: 10, Width: 100, Height: 40}).
+					OnDismiss(func(*Cx) { sPopOpen = false }).
+					Content(Text("SPop")))
+			}
+			return col
+		})
+		winS = app.OpenWindow(WindowOptions{Title: "S", Width: 240, Height: 160}, vS)
+
+		spyW, spyV, spyS := p.s5Wins[0], p.s5Wins[1], p.s5Wins[2]
+		winW.rt.produceFrame(true)
+		winV.rt.produceFrame(true)
+		winS.rt.produceFrame(true)
+
+		slPt := stage1ElementCenter(t, winW.rt, "root/sl")
+		phW := (*platformHandler)(winW.rt)
+		phW.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X, Y: slPt.Y})
+		phW.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: slPt.X, Y: slPt.Y, Clicks: 1})
+		phW.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X + 20, Y: slPt.Y})
+
+		vhPt := stage1ElementCenter(t, winV.rt, "root/vhov")
+		phV := (*platformHandler)(winV.rt)
+		phV.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: vhPt.X, Y: vhPt.Y})
+
+		m1 = app.OpenWindow(WindowOptions{Title: "M1", Modal: WindowModalityApplication, Hidden: true, Width: 180, Height: 120}, emptyView())
+		spyW.blockedCalls, spyV.blockedCalls, spyS.blockedCalls = nil, nil, nil
+		m1.Activate()
+
+		if !abaDone || !sibDone1 || sChild == nil {
+			t.Fatalf("callbacks did not run: aba=%v sib1=%v sChild=%v", abaDone, sibDone1, sChild != nil)
+		}
+		if !slices.Equal(spyW.blockedCalls, []bool{true}) {
+			t.Fatalf("ABA emitted unexpected blockedCalls on W: %v, want [true]", spyW.blockedCalls)
+		}
+		if !winW.rt.modalBlocked || !spyW.modalBlocked || wPopOpen {
+			t.Fatalf("W new generation not suppressed: rtBlk=%v spyBlk=%v wPopOpen=%v",
+				winW.rt.modalBlocked, spyW.modalBlocked, wPopOpen)
+		}
+		if !slices.Equal(spyS.blockedCalls, []bool{true}) {
+			t.Fatalf("S blockedCalls = %v, want [true]", spyS.blockedCalls)
+		}
+
+		m1.Close()
+		if !slices.Equal(spyW.blockedCalls, []bool{true, false}) {
+			t.Fatalf("W after M1 close blockedCalls = %v, want [true, false]", spyW.blockedCalls)
+		}
+		if !slices.Equal(spyV.blockedCalls, []bool{true, false}) {
+			t.Fatalf("V after M1 close blockedCalls = %v, want [true, false]", spyV.blockedCalls)
+		}
+		if !slices.Equal(spyS.blockedCalls, []bool{true}) {
+			t.Fatalf("S unblocked prematurely while SChild active: %v", spyS.blockedCalls)
+		}
+		sChild.Close()
+		if !slices.Equal(spyS.blockedCalls, []bool{true, false}) {
+			t.Fatalf("S after SChild close blockedCalls = %v, want [true, false]", spyS.blockedCalls)
+		}
+
+		// Sibling callback closes M2 while opening WindowModalityWindow on S -> V unblocks cleanly, S stays blocked.
+		phV.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: vhPt.X, Y: vhPt.Y})
+		m2 = app.OpenWindow(WindowOptions{Title: "M2", Modal: WindowModalityApplication, Hidden: true, Width: 180, Height: 120}, emptyView())
+		spyV.blockedCalls, spyS.blockedCalls = nil, nil
+		m2.Activate()
+		if !sibDone2 || sChild2 == nil {
+			t.Fatalf("second sibling callback did not open SChild2: sib2=%v", sibDone2)
+		}
+		if !slices.Equal(spyV.blockedCalls, []bool{true, false}) {
+			t.Fatalf("V after M2 close blockedCalls = %v, want [true, false]", spyV.blockedCalls)
+		}
+		if !slices.Equal(spyS.blockedCalls, []bool{true}) || !winS.rt.modalBlocked || sPopOpen {
+			t.Fatalf("S dropped modal block, left popover open, or re-sent true: calls=%v rtBlk=%v sPopOpen=%v",
+				spyS.blockedCalls, winS.rt.modalBlocked, sPopOpen)
+		}
+		sChild2.Close()
+		if !slices.Equal(spyS.blockedCalls, []bool{true, false}) {
+			t.Fatalf("S after SChild2 close blockedCalls = %v, want [true, false]", spyS.blockedCalls)
+		}
+	})
+
+	t.Run("BatchStepTruncation_Popovers_SplitPanes_And_TrayPanicNoBlockOrPost", func(t *testing.T) {
+		p := &s5ModalPlat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		// 1. Multi-popover: top layer OnDismiss closes modal -> second layer must remain open.
+		pop1Open, pop2Open := true, true
+		pop1Dismissed, pop2Dismissed := 0, 0
+		var mPop *Window
+		winPop := app.OpenWindow(WindowOptions{Title: "PopWin", Width: 260, Height: 180}, newView(func(*Cx) Element {
+			col := Div().ID("root").Width(260).Height(180)
+			if pop1Open {
+				col.Child(Popover("p1").AnchorRect(Rect{X: 10, Y: 10, Width: 90, Height: 40}).
+					OnDismiss(func(*Cx) { pop1Open = false; pop1Dismissed++ }).
+					Content(Text("P1")))
+			}
+			if pop2Open {
+				col.Child(Popover("p2").AnchorRect(Rect{X: 30, Y: 60, Width: 90, Height: 40}).
+					OnDismiss(func(*Cx) { pop2Open = false; pop2Dismissed++; mPop.Close() }).
+					Content(Text("P2")))
+			}
+			return col
+		}))
+		spyPop := p.s5Wins[0]
+		winPop.rt.produceFrame(true)
+		if len(winPop.rt.presented.root.children) != 3 {
+			t.Fatalf("expected 2 open popovers, got %d", len(winPop.rt.presented.root.children)-1)
+		}
+		mPop = app.OpenWindow(WindowOptions{Title: "MPop", Modal: WindowModalityApplication, Hidden: true, Width: 180, Height: 120}, emptyView())
+		mPop.Activate()
+		if pop2Open || !pop1Open || pop2Dismissed != 1 || pop1Dismissed != 0 || spyPop.modalBlocked {
+			t.Fatalf("popover truncation failed: open=(%v,%v) dis=(%d,%d) blocked=%v",
+				pop1Open, pop2Open, pop1Dismissed, pop2Dismissed, spyPop.modalBlocked)
+		}
+		winPop.rt.produceFrame(true)
+		if len(winPop.rt.presented.root.children) != 2 {
+			t.Fatalf("expected remaining first popover after produceFrame, got layers=%d", len(winPop.rt.presented.root.children)-1)
+		}
+		winPop.Close()
+
+		// 2. Multi-pane split: first pane OnResizeEnd calls Hide() -> second pane must NOT receive OnResizeEnd.
+		endsA, endsB := 0, 0
+		var winSp *Window
+		winSp = app.OpenWindow(WindowOptions{Title: "SplitWin", Width: 300, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Width(300).Height(160).Child(
+				Split("sp",
+					Pane("a", nil).Size(120).MinSize(40).OnResizeEnd(func(*Cx, float32) {
+						endsA++
+						winSp.Hide()
+					}),
+					Pane("b", nil).MinSize(40).OnResizeEnd(func(*Cx, float32) {
+						endsB++
+					}),
+				).Width(280).Height(100),
+			)
+		}))
+		winSp.rt.produceFrame(true)
+		divPt := stage1ElementCenter(t, winSp.rt, "root/sp/a-divider")
+		phSp := (*platformHandler)(winSp.rt)
+		phSp.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: divPt.X, Y: divPt.Y})
+		phSp.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: divPt.X, Y: divPt.Y, Clicks: 1})
+		phSp.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: divPt.X + 20, Y: divPt.Y})
+
+		mSp := app.OpenWindow(WindowOptions{Title: "MSp", Modal: WindowModalityApplication, Width: 180, Height: 120}, emptyView())
+		if endsA != 1 || endsB != 0 || !winSp.rt.hidden {
+			t.Fatalf("split pane Hide truncation failed: endsA=%d endsB=%d hidden=%v", endsA, endsB, winSp.rt.hidden)
+		}
+		mSp.Close()
+		winSp.Close()
+
+		// 3. Tray OnOpenChange panic in Stage 2a emits zero SetModalBlocked(true) and zero extra Post.
+		p2 := &s5ModalPlat{}
+		app2 := stage1NewApp(t, p2)
+		defer app2.shutdown()
+
+		winT := app2.OpenWindow(WindowOptions{Title: "WinT", Width: 240, Height: 160}, emptyView())
+		spyT := p2.s5Wins[0]
+		winT.rt.produceFrame(true)
+
+		tr, err := app2.NewTray(TrayOptions{
+			Icon: trayIcon(),
+			Panel: &TrayPanelOptions{
+				Root: emptyView(),
+				OnOpenChange: func(open bool) {
+					if !open {
+						panic("tray-boom")
+					}
+				},
+			},
+		})
+		must(t, err)
+		tr.OpenPanel()
+
+		spyT.blockedCalls = nil
+		p2.posts = nil
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			app2.OpenWindow(WindowOptions{Title: "MTray", Modal: WindowModalityApplication, Width: 180, Height: 120}, emptyView())
+		}()
+		if caught != "tray-boom" || len(spyT.blockedCalls) != 0 || len(p2.posts) != 0 {
+			t.Fatalf("tray panic leaked SetModalBlocked or Post: caught=%v blocked=%v posts=%d",
+				caught, spyT.blockedCalls, len(p2.posts))
 		}
 	})
 }

@@ -69,7 +69,17 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 		}
 		dismissed := w.dismissedIn == w.presented && len(w.dismissed) > 0
 		if e.Clicks == 2 && !dismissed && !first.IsZero() && !at.Before(first) && at.Sub(first) <= w.app.doubleClickInterval() {
+			f := w.presented
+			hideGen := w.hideGeneration
+			wasActive := w.winActive.value
 			w.cancelTitleBarPress()
+			if w.inputRevoked() || w.buttonCanceled(e.Button) ||
+				w.titleBar != t || t.moveArmed ||
+				w.captureID() != "" || w.interact.dnd != nil || w.interact.scroll.id != "" ||
+				w.presented != f || w.hideGeneration != hideGen || (wasActive && !w.winActive.value) {
+				w.clearTitleBarGesture()
+				return
+			}
 			t.window.TitleBarGesture(platform.TitleBarDoubleClick, p.X, p.Y)
 		} else {
 			t.moveStart, t.moveArmed = p, true
@@ -80,7 +90,7 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 	case platform.ButtonRight:
 		t.window.TitleBarGesture(platform.TitleBarSecondaryClick, p.X, p.Y)
 	case platform.ButtonMiddle:
-		w.middlePress = ""
+		w.interact.middlePress = ""
 		t.window.TitleBarGesture(platform.TitleBarMiddleClick, p.X, p.Y)
 	}
 }
@@ -95,9 +105,30 @@ func (w *windowRuntime) moveFromTitleBar(p Point) bool {
 	if dx*dx+dy*dy < th*th {
 		return false
 	}
-	w.updateHover(w.presented, p)
+	f := w.presented
+	hideGen := w.hideGeneration
+	wasActive := w.winActive.value
+	w.updateHover(f, p)
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) ||
+		w.titleBar != t || !t.moveArmed || w.presented != f ||
+		w.hideGeneration != hideGen || (wasActive && !w.winActive.value) {
+		w.clearTitleBarGesture()
+		return true
+	}
 	w.cancelTitleBarPress()
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) ||
+		w.titleBar != t || t.moveArmed ||
+		w.captureID() != "" || w.interact.dnd != nil || w.interact.scroll.id != "" ||
+		w.presented != f || w.hideGeneration != hideGen || (wasActive && !w.winActive.value) {
+		w.clearTitleBarGesture()
+		return true
+	}
 	w.hideTooltip()
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) ||
+		w.titleBar != t || t.moveArmed {
+		w.clearTitleBarGesture()
+		return true
+	}
 	t.window.BeginMove()
 	return true
 }
@@ -105,11 +136,6 @@ func (w *windowRuntime) moveFromTitleBar(p Point) bool {
 // cancelTitleBarPress releases UI capture before the system takes over. A
 // native drag or zoom can consume the matching mouse-up event.
 func (w *windowRuntime) cancelTitleBarPress() {
-	w.titleBar.moveArmed = false
-	w.titleBar.firstPress = time.Time{}
-	w.scrollDrag = ""
-	w.cancelDrag()
-	if id := w.releasePress(false); id != "" {
-		w.clearCaptureState(id)
-	}
+	plan := w.retireAllInternal(retireTitleBarTakeover)
+	w.applyTeardownPaintAndDirty(&plan)
 }

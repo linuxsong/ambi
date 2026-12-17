@@ -4087,7 +4087,7 @@ func TestToolbarOverflowDragAutoScrollSkipsCollapsed(t *testing.T) {
 		}
 		st := h.w.state(scrollID)
 		st.setScrollY(36)
-		h.w.dnd = &dndState{
+		h.w.interact.dnd = &dndState{
 			active:   true,
 			scroll:   scrollID,
 			velocity: 200,
@@ -4113,8 +4113,8 @@ func TestToolbarOverflowDragAutoScrollSkipsCollapsed(t *testing.T) {
 	var activeTarget string
 	h.do(func() {
 		scrollY = h.w.states[scrollID].scroll.Y
-		activeTarget = h.w.dnd.scroll
-		h.w.dnd = nil
+		activeTarget = h.w.interact.dnd.scroll
+		h.w.interact.dnd = nil
 	})
 	if activeTarget != "" {
 		t.Fatalf("expected collapsed autoScroll target cleared, got %q", activeTarget)

@@ -163,13 +163,13 @@ func recordObservableClickFrameWork(t testing.TB, count int, fixture observableC
 			checkObservableClickResult(t, w, tick(w), wantTick)
 			for _, id := range []string{"col", "col/r4", "col/r5", observableButtonID} {
 				want := id == step.hover || strings.HasPrefix(step.hover, id+"/")
-				if slices.Contains(w.hoverChain, id) != want || w.states[id].hovered != want {
-					t.Errorf("%s: hover %q=%t, chain=%v, want %t", step.name, id, w.states[id].hovered, w.hoverChain, want)
+				if slices.Contains(w.interact.hover.chain, id) != want || w.states[id].hovered != want {
+					t.Errorf("%s: hover %q=%t, chain=%v, want %t", step.name, id, w.states[id].hovered, w.interact.hover.chain, want)
 				}
 			}
 			pressed := step.name == "Down"
-			if w.states[observableButtonID].pressed != pressed || (w.capture == observableButtonID) != pressed {
-				t.Errorf("%s: pressed=%t capture=%q, want pressed=%t", step.name, w.states[observableButtonID].pressed, w.capture, pressed)
+			if w.states[observableButtonID].pressed != pressed || (w.captureID() == observableButtonID) != pressed {
+				t.Errorf("%s: pressed=%t capture=%q, want pressed=%t", step.name, w.states[observableButtonID].pressed, w.captureID(), pressed)
 			}
 		})
 		t.Logf("cycle=%d frame=%s Built=%d Placed=%d Summarized=%d SemanticNodes=%d Repainted=%t", cycle, step.name, m.Built, m.Placed, m.Summarized, m.SemanticNodes, m.Repainted)

@@ -690,20 +690,28 @@ func (w *windowRuntime) dismissAllLayers() bool {
 	if w.closed {
 		return false
 	}
+	var keepGoing func() bool
+	if p := w.trayPanel; p != nil {
+		closeGen := p.closeGen
+		if !w.trayPanelClosingGen(closeGen) {
+			return false
+		}
+		keepGoing = func() bool { return w.trayPanelClosingGen(closeGen) }
+	}
+	return w.dismissAllLayersWhile(keepGoing)
+}
+
+func (w *windowRuntime) dismissAllLayersWhile(keepGoing func() bool) bool {
+	if w.closed || (keepGoing != nil && !keepGoing()) {
+		return false
+	}
 	f := w.presented
 	if f == nil {
 		return false
 	}
-	var closeGen uint64
-	if p := w.trayPanel; p != nil {
-		closeGen = p.closeGen
-		if !w.trayPanelClosingGen(closeGen) {
-			return false
-		}
-	}
 	dismissed := false
 	for i := len(f.root.children) - 1; i >= 1; i-- {
-		if w.closed || !w.trayPanelClosingGen(closeGen) {
+		if w.closed || (keepGoing != nil && !keepGoing()) {
 			break
 		}
 		l := f.root.children[i]
@@ -712,7 +720,7 @@ func (w *windowRuntime) dismissAllLayers() bool {
 				w.markPopoverDismiss(l.id, popoverDismissPointer)
 			}
 			dismissed = true
-			if w.closed || !w.trayPanelClosingGen(closeGen) {
+			if w.closed || (keepGoing != nil && !keepGoing()) {
 				break
 			}
 		}

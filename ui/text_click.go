@@ -78,10 +78,12 @@ func (b *builder) buildTextMenu(n *node, spec *menuSpec) {
 }
 
 type pendingTextClick struct {
-	id, text string
-	owner    View
-	event    TextClickEvent
-	stop     func()
+	token     gestureToken
+	id, text  string
+	owner     View
+	editEpoch uint64
+	event     TextClickEvent
+	stop      func()
 }
 
 func (n *node) hasTextClick() bool {
@@ -93,36 +95,46 @@ func (n *node) hasTextMenu() bool {
 }
 
 func (w *windowRuntime) cancelTextClick() {
-	if w.textClick.id == "" {
-		return
-	}
-	if w.textClick.stop != nil {
-		w.textClick.stop()
-	}
-	w.textClick = pendingTextClick{}
-	w.textClickGen++
+	w.cancelTextClickInternal()
 }
 
 func (w *windowRuntime) textClickTarget(f *frame) *node {
-	click := w.textClick
+	if f == nil {
+		return nil
+	}
+	click := w.interact.textClick
 	n := f.byID.get(click.id)
 	if n == nil || n.isHidden() || n.disabled || w.focus != n.id || f.blocked(n) ||
 		n.owner != click.owner || n.text != click.text || !n.hasTextClick() {
 		return nil
 	}
+	if click.editEpoch != 0 {
+		if sel := w.retainedTextSelection(n); sel == nil || sel.epoch != click.editEpoch || sel.hasSelection() {
+			return nil
+		}
+	}
 	return n
 }
 
-func (w *windowRuntime) beginTextClick(n *node, p Point) {
-	w.textClick = pendingTextClick{
-		id: n.id, text: n.text, owner: n.owner,
-		event: TextClickEvent{Pointer: true, X: p.X, Y: p.Y, Anchor: w.textClickAnchor(n, &p)},
+func (w *windowRuntime) beginTextClick(n *node, p Point, tok gestureToken) {
+	var epoch uint64
+	if sel := w.retainedTextSelection(n); sel != nil {
+		epoch = sel.epoch
+	}
+	w.interact.textClickGen++
+	w.interact.textClick = pendingTextClick{
+		token:     tok,
+		id:        n.id,
+		text:      n.text,
+		owner:     n.owner,
+		editEpoch: epoch,
+		event:     TextClickEvent{Pointer: true, X: p.X, Y: p.Y, Anchor: w.textClickAnchor(n, &p)},
 	}
 }
 
-func (w *windowRuntime) releaseTextClick(f *frame, id string, hit *node, p Point) {
-	click := w.textClick
-	if click.id != id || click.stop != nil {
+func (w *windowRuntime) releaseTextClick(f *frame, id string, hit *node, p Point, tok gestureToken) {
+	click := w.interact.textClick
+	if click.id != id || click.stop != nil || (click.token != 0 && click.token != tok) || w.inputRevoked() {
 		return
 	}
 	n := w.textClickTarget(f)
@@ -132,9 +144,11 @@ func (w *windowRuntime) releaseTextClick(f *frame, id string, hit *node, p Point
 		return
 	}
 	delay := w.app.doubleClickInterval()
-	gen := w.textClickGen
-	w.textClick.stop = w.app.after(delay, func() {
-		if w.closed || gen != w.textClickGen {
+	gen := w.interact.textClickGen
+	hideGen := w.hideGeneration
+	w.interact.textClick.stop = w.app.after(delay, func() {
+		if w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() ||
+			gen != w.interact.textClickGen || hideGen != w.hideGeneration {
 			return
 		}
 		n := w.textClickTarget(w.presented)

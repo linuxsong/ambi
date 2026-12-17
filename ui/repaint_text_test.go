@@ -87,7 +87,7 @@ func TestTextColorRepaintRichPriority(t *testing.T) {
 	}
 	link := &node{nodeBuild: &nodeBuild{id: "link", role: RoleLink, linkSpan: 2}, up: testSlot(n)}
 	n.children = []*node{link}
-	b.w.hoverChain = []string{"link"}
+	b.w.interact.hover.chain = []string{"link"}
 	if got := b.spanColor(n, 2, 1); got != toSceneColor(linkHoverColor(b.th), 1) {
 		t.Error("inherited overlay replaced the hovered link accent")
 	}

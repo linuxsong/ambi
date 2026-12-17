@@ -1280,12 +1280,12 @@ func TestWithThemeR1Regressions(t *testing.T) {
 				return
 			}
 			for _, slot := range h.w.forEaches {
-				if slot.committedBuilt.build == nil || !slot.committedBuilt.build.hasThemeScopes {
-					abortCheckErr = fmt.Sprintf("ForEach splice error abort cleared hasThemeScopes on committed boundary: slot=%+v committedBuilt=%+v", slot.slotKey, slot.committedBuilt)
+				if slot.committedBuilt.build != nil || slot.committedBuilt.output == 0 || slot.committedBuilt.parentOutput == 0 {
+					abortCheckErr = fmt.Sprintf("ForEach splice error abort unexpected committed boundary state: slot=%+v committedBuilt=%+v", slot.slotKey, slot.committedBuilt)
 					return
 				}
-				if r0 := slot.committedByKey["r0"]; r0 == nil || r0.committedCache == nil || !r0.committedCache.hasThemeScopes {
-					abortCheckErr = fmt.Sprintf("ForEach splice error abort cleared hasThemeScopes on retained row r0: r0=%+v", r0)
+				if r0 := slot.committedByKey["r0"]; r0 == nil || r0.committedCache != nil || r0.committedBuilt.build != nil || r0.committedNode != nil || r0.committedBuilt.output == 0 {
+					abortCheckErr = fmt.Sprintf("ForEach splice error abort unexpected retained row r0 state: r0=%+v", r0)
 					return
 				}
 			}
@@ -1301,11 +1301,11 @@ func TestWithThemeR1Regressions(t *testing.T) {
 		if len(h.Errors()) != errCount {
 			t.Fatalf("unexpected errors recovering ForEach: %v", h.Errors()[errCount:])
 		}
-		// rollbackForEaches marks committed rows stale on failed-frame recovery, so r0 rebuilds once here;
-		// subsequent splices must again reuse r0 without rebuilding it.
+		// Unchanged row r0 keeps its committed KeyedModel version across failed-frame recovery, so
+		// recovery does 0 row rebuilds and subsequent splices continue reusing r0.
 		r0BuildsAfterRecovery := rowBuilds["r0"]
-		if r0BuildsAfterRecovery != r0BuildsAfterFirst+1 {
-			t.Fatalf("unexpected row r0 rebuild count on splice error recovery: %d, want %d", r0BuildsAfterRecovery, r0BuildsAfterFirst+1)
+		if r0BuildsAfterRecovery != r0BuildsAfterFirst {
+			t.Fatalf("unexpected row r0 rebuild count on splice error recovery: %d, want %d (0 rebuilds of unchanged row)", r0BuildsAfterRecovery, r0BuildsAfterFirst)
 		}
 		h.do(func() {
 			cm.items = append(cm.items, customRingItem{id: "r3", text: "three"})

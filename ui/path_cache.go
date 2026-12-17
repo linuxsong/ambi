@@ -117,7 +117,8 @@ func (p *Painter) strokeSealedColor(path uibridge.SealedPath, width float32, lin
 
 // resetPathDerivedCache clears transient path derived cache metadata on frame
 // failure and window teardown without disturbing committed w.paths pixels.
-// Standalone lifecycle cleanup entry; will be consolidated under resetBuildCaches().
+// Full build failures invoke it via resetBuildCaches(); repaint failures and
+// window teardown paths call it directly so valid build caches remain intact.
 func (w *windowRuntime) resetPathDerivedCache() {
 	if w == nil || w.pathDerived == nil {
 		return

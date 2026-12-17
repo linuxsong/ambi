@@ -15,6 +15,7 @@ import (
 // second time. Calls are keyed so map iteration order is immaterial.
 type verifyPass struct {
 	replaying   bool
+	repaint     bool
 	calls       map[string][]verifyCall
 	next        map[string]int
 	memo        map[string]any
@@ -142,7 +143,7 @@ func (p *verifyPass) replay() *verifyPass {
 		}
 	}
 	return &verifyPass{
-		replaying: true, calls: p.calls, next: make(map[string]int), memo: p.memo,
+		replaying: true, repaint: p.repaint, calls: p.calls, next: make(map[string]int), memo: p.memo,
 		forEachFull: p.forEachFull, imageSizes: imageSizes,
 	}
 }
@@ -183,7 +184,7 @@ func (w *windowRuntime) verifying() bool { return w.verify != nil && w.verify.re
 func (b *builder) verifyCulledChild(sc *scene.Scene, child *node, opacity float32) {
 	q, f := *b, *b.f
 	q.f, q.uncull, f.repainted = &f, true, true
-	q.errs, q.bindingAnims, q.lifted = nil, nil, nil
+	q.errs, q.motionStage, q.lifted = nil, &motionStage{}, nil
 	f.exits, f.indParts, f.indNodes = nil, nil, nil
 	if d := f.paintDyn; d != nil {
 		f.paintDyn = &framePaintDyn{stateMasks: d.stateMasks, textColors: maps.Clone(d.textColors)}
@@ -346,8 +347,8 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 	c.states = cloneVerifyStates(w.states)
 	c.views = cloneVerifyViews(w.views)
 	c.componentSites = maps.Clone(w.componentSites)
-	c.skipSlots = cloneVerifySkipSlots(w.skipSlots, c.views)
-	c.forEaches = cloneVerifyForEaches(w.forEaches, c.views)
+	c.skipSlots = cloneVerifySkipSlots(w.skipSlots, c.views, false)
+	c.forEaches = cloneVerifyForEaches(w.forEaches, c.views, false)
 	c.keyed = cloneVerifyKeyed(w.keyed)
 	if w.dnd != nil {
 		d := *w.dnd
@@ -382,6 +383,71 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		c.hosts[k] = &x
 	}
 	return c
+}
+
+func (w *windowRuntime) verificationRepaintClone() (*windowRuntime, error) {
+	c := w.verificationClone()
+	if w.presented == nil {
+		return c, nil
+	}
+	if w.presented.root != nil {
+		c.direction = w.presented.root.ts.layoutDirection
+	}
+	base := w.presented.verifyBuild
+	if base == nil || base.views == nil {
+		return c, nil
+	}
+	c.views = cloneVerifyViews(base.views)
+	for view, cur := range w.views {
+		if cur == nil {
+			continue
+		}
+		se := c.views[view]
+		if se == nil {
+			continue
+		}
+		if cur.dirty {
+			se.dirty = true
+		}
+		for comp, cr := range cur.comps {
+			if sr, ok := se.comps[comp]; ok && cr.dirty {
+				sr.dirty = true
+				se.comps[comp] = sr
+			}
+		}
+	}
+	c.componentSites = nil
+	var initErr error
+	for _, se := range c.views {
+		if se == nil {
+			continue
+		}
+		for comp, r := range se.comps {
+			if site, ok := comp.(*componentSite); ok {
+				if c.componentSites == nil {
+					c.componentSites = make(map[componentSite]*componentSite)
+				}
+				c.componentSites[*site] = site
+			}
+			if slot, ok := comp.(*skipSlot); ok && initErr == nil {
+				origK := slot.slotKey
+				origK.owner = w.views[se.view]
+				if w.skipSlots[origK] != slot {
+					initErr = fmt.Errorf("ui: incremental verification: repaint missing committed skip slot %q", r.scope)
+				}
+			}
+			if fs, ok := comp.(*forEachSlot); ok && initErr == nil {
+				origK := fs.slotKey
+				origK.owner = w.views[se.view]
+				if w.forEaches[origK] != fs {
+					initErr = fmt.Errorf("ui: incremental verification: repaint missing committed ForEach slot %q", r.scope)
+				}
+			}
+		}
+	}
+	c.skipSlots = cloneVerifySkipSlots(w.skipSlots, c.views, true)
+	c.forEaches = cloneVerifyForEaches(w.forEaches, c.views, true)
+	return c, initErr
 }
 
 func cloneVerifyStates(src map[string]*elemState) map[string]*elemState {
@@ -471,6 +537,7 @@ func cloneVerifyState(v *elemState) *elemState {
 	}
 	if v.deco != nil {
 		d := *v.deco
+		d.raw = slices.Clone(d.raw)
 		d.segs = slices.Clone(d.segs)
 		x.deco = &d
 	}
@@ -533,6 +600,29 @@ func cloneVerifyState(v *elemState) *elemState {
 	return &x
 }
 
+func snapshotVerifyViews(src map[View]*viewEntry) map[View]*viewEntry {
+	out := make(map[View]*viewEntry, len(src))
+	for k, v := range src {
+		if v == nil {
+			out[k] = nil
+			continue
+		}
+		x := *v
+		x.build = nil
+		if v.comps != nil {
+			x.comps = maps.Clone(v.comps)
+			for ck, r := range x.comps {
+				if r.build != nil {
+					r.build = nil
+					x.comps[ck] = r
+				}
+			}
+		}
+		out[k] = &x
+	}
+	return out
+}
+
 func cloneVerifyViews(src map[View]*viewEntry) map[View]*viewEntry {
 	out := make(map[View]*viewEntry, len(src))
 	for k, v := range src {
@@ -543,7 +633,7 @@ func cloneVerifyViews(src map[View]*viewEntry) map[View]*viewEntry {
 	return out
 }
 
-func cloneVerifySkipSlots(src map[skipSlotKey]*skipSlot, views map[View]*viewEntry) map[skipSlotKey]*skipSlot {
+func cloneVerifySkipSlots(src map[skipSlotKey]*skipSlot, views map[View]*viewEntry, dropOrphans bool) map[skipSlotKey]*skipSlot {
 	if len(src) == 0 {
 		return nil
 	}
@@ -552,12 +642,15 @@ func cloneVerifySkipSlots(src map[skipSlotKey]*skipSlot, views map[View]*viewEnt
 		if k.owner != nil {
 			k.owner = views[k.owner.view]
 		}
+		if dropOrphans && k.owner == nil {
+			continue
+		}
 		out[k] = s
 	}
 	return out
 }
 
-func cloneVerifyForEaches(src map[forEachSlotKey]*forEachSlot, views map[View]*viewEntry) map[forEachSlotKey]*forEachSlot {
+func cloneVerifyForEaches(src map[forEachSlotKey]*forEachSlot, views map[View]*viewEntry, dropOrphans bool) map[forEachSlotKey]*forEachSlot {
 	if len(src) == 0 {
 		return nil
 	}
@@ -566,9 +659,56 @@ func cloneVerifyForEaches(src map[forEachSlotKey]*forEachSlot, views map[View]*v
 		if k.owner != nil {
 			k.owner = views[k.owner.view]
 		}
-		out[k] = s
+		if dropOrphans && k.owner == nil {
+			continue
+		}
+		if s == nil {
+			out[k] = nil
+			continue
+		}
+		sc := *s
+		sc.slotKey = k
+		sc.stagedAdded = nil
+		sc.stagedRemoved = nil
+		sc.stagedDirtyRows = nil
+		sc.stagedBuiltNodes = nil
+		sc.stagedCachedViews = nil
+		clonedEntries := make(map[*forEachRowEntry]*forEachRowEntry, len(s.committedRows)+len(s.stagedRows))
+		sc.committedRows, sc.committedByKey = cloneVerifyForEachRows(s.committedRows, s.committedByKey, &sc, clonedEntries)
+		sc.stagedRows, sc.stagedByKey = cloneVerifyForEachRows(s.stagedRows, s.stagedByKey, &sc, clonedEntries)
+		out[k] = &sc
 	}
 	return out
+}
+
+func cloneVerifyForEachRows(rows []*forEachRowEntry, byKey map[string]*forEachRowEntry, slotCopy *forEachSlot, cloned map[*forEachRowEntry]*forEachRowEntry) ([]*forEachRowEntry, map[string]*forEachRowEntry) {
+	cloneEntry := func(orig *forEachRowEntry) *forEachRowEntry {
+		if orig == nil {
+			return nil
+		}
+		if cp := cloned[orig]; cp != nil {
+			return cp
+		}
+		x := *orig
+		x.slot = slotCopy
+		cloned[orig] = &x
+		return &x
+	}
+	var outRows []*forEachRowEntry
+	if rows != nil {
+		outRows = make([]*forEachRowEntry, len(rows))
+		for i, orig := range rows {
+			outRows[i] = cloneEntry(orig)
+		}
+	}
+	var outByKey map[string]*forEachRowEntry
+	if byKey != nil {
+		outByKey = make(map[string]*forEachRowEntry, len(byKey))
+		for k, orig := range byKey {
+			outByKey[k] = cloneEntry(orig)
+		}
+	}
+	return outRows, outByKey
 }
 
 func cloneVerifyKeyed(src map[keyedKey]*keyedEntry) map[keyedKey]*keyedEntry {

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"maps"
 	"strings"
 )
 
@@ -166,6 +167,8 @@ func (w *windowRuntime) classifyRestyle(final bool) {
 	if len(w.styleDirty) == 0 {
 		return
 	}
+	domain := w.app.valueDomain()
+	defer domain.restore(domain.enter(valueAppFrame))
 	// Record the callback values for the oracle, apart from the pass's tape.
 	prev := w.verify
 	var temp *verifyPass
@@ -180,6 +183,9 @@ func (w *windowRuntime) classifyRestyle(final bool) {
 			w.restyleOff = true
 			clear(w.restyle)
 			w.staleStyleReaders(p)
+			if _, ok := r.(lifecyclePhaseError); ok {
+				panic(r)
+			}
 		}
 	}()
 	b := &builder{
@@ -402,10 +408,15 @@ func (w *windowRuntime) unionStyleDirty(p *frame, ids map[string]bool) map[strin
 	if len(w.styleDirty) == 0 || p == nil {
 		return ids
 	}
+	cloned := false
 	for id := range w.styleDirty {
 		if !ids[id] && p.byID.get(id) != nil {
 			if ids == nil {
 				ids = make(map[string]bool, len(w.styleDirty))
+				cloned = true
+			} else if !cloned {
+				ids = maps.Clone(ids)
+				cloned = true
 			}
 			ids[id] = true
 		}

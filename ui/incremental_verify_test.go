@@ -131,7 +131,7 @@ func TestIncrementalVerifyCulledBinding(t *testing.T) {
 	sc.Reset(100, 100, scene.Color{})
 	f := &frame{root: root, scene: sc}
 	w := &windowRuntime{app: &App{}, states: map[string]*elemState{"row": {}}, verifyIncremental: true}
-	b := &builder{w: w, f: f, scale: 1, th: LightTheme(), groupAlpha: 1, bindingAnims: make(map[*elemState]*transitions)}
+	b := &builder{w: w, f: f, scale: 1, th: LightTheme(), groupAlpha: 1, motionStage: &motionStage{}}
 	// Simulate an underestimated ink rectangle. Only the dynamic transform
 	// reaches the viewport, and only when the state style does not mask it.
 	child.ink = child.ownInk(1)
@@ -146,7 +146,7 @@ func TestIncrementalVerifyCulledBinding(t *testing.T) {
 		t.Fatalf("missed a culled dynamic transform: %v", b.errs)
 	}
 	if len(sc.Quads) != 0 || len(sc.Cmds) != 0 || f.hasDynTextColors() || f.repainted ||
-		len(b.bindingAnims) != 0 || b.paintNeedsRebuild || b.paintMoving || b.uncull ||
+		len(b.motionStage.anims) != 0 || len(b.motionStage.shared) != 0 || b.paintNeedsRebuild || b.paintMoving || b.uncull ||
 		len(w.values.canvases) != 0 || w.rechecking || scale.valid {
 		t.Fatal("the uncull probe changed paint, animation or dependency state")
 	}

@@ -453,6 +453,12 @@ func runWithPlatformStartup(
 
 // OpenWindow opens a window showing root.
 func (a *App) OpenWindow(opts WindowOptions, root View) *Window {
+	if a == nil {
+		return nil
+	}
+	if !a.checkCanMutateLifecycle("App.OpenWindow") {
+		return a.newClosedWindow(opts)
+	}
 	if a.closingOrFatal() {
 		a.reportError(errors.New("ui: open window: application is quitting"))
 		return a.newClosedWindow(opts)
@@ -665,7 +671,7 @@ func (w *windowRuntime) configureSurface() {
 		return
 	}
 	if err := w.applySurfaceSize(w.surfaceSize()); err != nil {
-		w.handleRenderError(renderReceipt{
+		receipt := renderReceipt{
 			window:            w,
 			surfaceGen:        w.surfaceGen,
 			deviceEpoch:       w.app.deviceEpoch,
@@ -673,7 +679,19 @@ func (w *windowRuntime) configureSurface() {
 			deviceFailed:      w.app.gpu != nil && w.app.gpu.failed(),
 			abandonedOverflow: w.app.backendAbandonedOverflow(),
 			err:               wrapGPUError(GPUStageSurface, err),
-		})
+		}
+		if w.app != nil && (computingDerived(w.app.values) || (w.app.values != nil && w.app.values.phase != valueAppIdle)) {
+			if w.app.executor != nil {
+				w.app.executor.revokeWindow(w)
+			}
+			if w.surface != nil {
+				w.surface.Close()
+				w.surface = nil
+			}
+			w.app.post(func() { w.applyRenderReceipt(receipt, false) })
+		} else {
+			w.handleRenderError(receipt)
+		}
 		return
 	}
 }

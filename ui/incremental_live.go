@@ -99,6 +99,9 @@ func (w *windowRuntime) commitLiveness(f *frame) {
 		clear(l.prevViews)
 		clear(l.prevStates)
 		l.prevViews = append(l.prevViews[:0], l.views[l.viewsAt:]...)
+		for _, e := range l.prevViews {
+			e.committed = true
+		}
 		l.prevStates = append(l.prevStates[:0], l.states[l.statesAt:]...)
 	}
 	for _, k := range w.retiredKeys {
@@ -187,6 +190,7 @@ func (w *windowRuntime) considerView(e *viewEntry, gen uint64) {
 }
 
 func (w *windowRuntime) releaseView(e *viewEntry) {
+	e.committed = false
 	w.staleView(e.build) // unsubscribes it
 	w.forgetKeyedUses(e.view, nil)
 	delete(w.dynamicComponents, e.build)
@@ -262,6 +266,7 @@ func (w *windowRuntime) scanLiveness(gen uint64) {
 		}
 		switch {
 		case e.seen == gen:
+			e.committed = true
 			l.prevViews = append(l.prevViews, e)
 		case v != w.root && !w.held(e.build, gen):
 			w.releaseView(e)

@@ -9,6 +9,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1395,6 +1396,272 @@ func TestClosedWindowBuildPassNoPathDerivedRealloc(t *testing.T) {
 	h.do(func() {
 		if h.w.pathDerived != nil {
 			t.Fatal("SetWindowDerivedCacheEnabled on closed runtime reallocated w.pathDerived")
+		}
+	})
+}
+
+func TestPathDerivedCacheRepaintVerifyFailureResetsDerivedPreservesPathsAndDisabled(t *testing.T) {
+	line := buildTestSealedPoly(80, false, 20)
+	area := buildTestSealedPoly(80, true, 18)
+
+	t.Run("tryPaintFrame_verify_failure_and_disabled_retention", func(t *testing.T) {
+		showCanvas := true
+		var boxColor Value[Color]
+		boxColor.Set(RGB(0x224466))
+		root := newView(func(cx *Cx) Element {
+			col := Div().ID("root").Column().Child(
+				Div().ID("box").Width(60).Height(30).Background(boxColor.Get(cx)).
+					HoverStyle(func(s *Style) { s.Background(RGB(0x883344)) }),
+				Div().ID("drift").Width(20).Height(20).Background(RGB(0x102030)).
+					HoverStyle(func(s *Style) { s.Background(RGB(0xa0b0c0)) }),
+			)
+			if showCanvas {
+				col.Child(Canvas(func(p *Painter) {
+					uibridge.FillSealedColor(p, area, uibridge.SealedColor{R: 0.2, G: 0.5, B: 0.9, A: 0.5})
+					uibridge.StrokeSealedColor(p, line, 2, uint8(CapRound), uint8(JoinRound), uibridge.SealedColor{R: 0.1, G: 0.3, B: 0.8, A: 1})
+				}).ID("canvas").Width(320).Height(180))
+			}
+			return col
+		})
+
+		h := NewHeadless(root, HeadlessOptions{Width: 360, Height: 240, Scale: 2, verifyIncremental: true})
+		defer h.Close()
+		var appErrs []error
+		h.app.OnError(func(err error) { appErrs = append(appErrs, err) })
+
+		var beforePaths *pathCache
+		var beforeEntries int
+		h.do(func() {
+			if h.w.pathDerived == nil {
+				t.Fatal("expected w.pathDerived populated after frame 1")
+			}
+			if h.w.paths == nil || len(h.w.paths.entries) == 0 {
+				t.Fatal("expected w.paths populated after frame 1")
+			}
+			beforePaths = h.w.paths
+			beforeEntries = len(h.w.paths.entries)
+			// Switch to a clean non-Canvas frame so canPaintFrame() returns true while pathDerived stays populated.
+			showCanvas = false
+			h.w.invalidate(root)
+		})
+		h.Settle()
+		if len(appErrs) != 0 {
+			t.Fatalf("unexpected setup errors: %v", appErrs)
+		}
+
+		var beforeFrame *frame
+		var beforeBuild *viewBuildCache
+		var beforePassSeq uint64
+		h.do(func() {
+			if h.w.pathDerived == nil {
+				t.Fatal("expected committed switch to retain allocated w.pathDerived before tryPaintFrame")
+			}
+			if h.w.paths != beforePaths || len(h.w.paths.entries) != beforeEntries {
+				t.Fatalf("expected committed w.paths retained across clean non-Canvas commit: entries %d -> %d",
+					beforeEntries, len(h.w.paths.entries))
+			}
+			beforeFrame = h.w.presented
+			beforeBuild = h.w.views[root].build
+			beforePassSeq = h.w.passSeq
+			if beforeBuild == nil || beforeBuild.stale {
+				t.Fatalf("expected valid root build cache, got %+v", beforeBuild)
+			}
+			h.w.state("root/drift").hovered = true
+			h.w.state("root/box").setHovered(true)
+			h.w.markPaintState("root/box")
+		})
+		h.Settle()
+		if len(appErrs) != 1 || !strings.Contains(appErrs[0].Error(), "incremental verification") {
+			t.Fatalf("expected 1 tryPaintFrame verification error, got %v", appErrs)
+		}
+		h.do(func() {
+			if h.w.pathDerived != nil {
+				t.Fatal("tryPaintFrame failure did not reset w.pathDerived")
+			}
+			if h.w.paths != beforePaths || len(h.w.paths.entries) != beforeEntries {
+				t.Fatalf("tryPaintFrame failure mutated w.paths: same=%v entries=%d (want %d)",
+					h.w.paths == beforePaths, len(h.w.paths.entries), beforeEntries)
+			}
+			if h.w.presented != beforeFrame {
+				t.Fatal("tryPaintFrame failure replaced presented frame")
+			}
+			if h.w.views[root].build != beforeBuild || beforeBuild.stale {
+				t.Fatalf("tryPaintFrame failure invalidated valid view build: cur=%p before=%p",
+					h.w.views[root].build, beforeBuild)
+			}
+			if h.w.passSeq != beforePassSeq {
+				t.Fatalf("tryPaintFrame verification failure should not run full build: passSeq %d -> %d",
+					beforePassSeq, h.w.passSeq)
+			}
+		})
+
+		// Clear divergence, disable derived cache, trigger full-build failure and another tryPaintFrame failure:
+		// Disabled() flag must survive both failures with zero active slots.
+		appErrs = nil
+		h.do(func() {
+			h.w.state("root/drift").hovered = false
+			h.w.markPaintState("root/box")
+		})
+		h.Settle()
+		if len(appErrs) != 0 {
+			t.Fatalf("unexpected recovery error: %v", appErrs)
+		}
+
+		uibridge.SetWindowDerivedCacheEnabled(h, false)
+		h.do(func() {
+			h.w.state("root/drift").hovered = true
+			h.w.state("root/box").setHovered(false)
+			h.w.markPaintState("root/box")
+		})
+		h.Settle()
+		if len(appErrs) != 1 {
+			t.Fatalf("expected disabled tryPaintFrame verification failure, got %v", appErrs)
+		}
+		h.do(func() {
+			if h.w.pathDerived == nil || !h.w.pathDerived.Disabled() {
+				t.Fatalf("disabled flag lost across tryPaintFrame failure: %+v", h.w.pathDerived)
+			}
+		})
+		if st := uibridge.WindowDerivedCacheStats(h); st.ActiveSlots != 0 {
+			t.Fatalf("disabled pathDerived still had active slots: %+v", st)
+		}
+	})
+
+	t.Run("repaintFrame_verify_failure_and_disabled_persistence", func(t *testing.T) {
+		failFull := false
+		showMotion := false
+		root := newView(func(cx *Cx) Element {
+			if failFull {
+				panic("boom full build while disabled")
+			}
+			col := Div().ID("root").Column().Child(
+				Canvas(func(p *Painter) {
+					uibridge.FillSealedColor(p, area, uibridge.SealedColor{R: 0.2, G: 0.5, B: 0.9, A: 0.5})
+					uibridge.StrokeSealedColor(p, line, 2, uint8(CapRound), uint8(JoinRound), uibridge.SealedColor{R: 0.1, G: 0.3, B: 0.8, A: 1})
+				}).ID("canvas").Width(320).Height(180),
+				Div().ID("drift").Width(20).Height(20).Background(RGB(0x102030)).
+					HoverStyle(func(s *Style) { s.Background(RGB(0xa0b0c0)) }),
+			)
+			if showMotion {
+				col.Child(Div().ID("pulse").Width(32).Height(20).Background(RGB(0x336699)).
+					Enter(Fade).EnterTiming(Timing{Duration: 200 * time.Millisecond}))
+			}
+			return col
+		})
+
+		h := NewHeadless(root, HeadlessOptions{Width: 360, Height: 260, Scale: 2, ManualClock: true, verifyIncremental: true})
+		defer h.Close()
+		var appErrs []error
+		h.app.OnError(func(err error) { appErrs = append(appErrs, err) })
+
+		h.do(func() {
+			showMotion = true
+			h.w.invalidate(root)
+		})
+		h.Settle()
+		if len(appErrs) != 0 {
+			t.Fatalf("unexpected motion setup errors: %v", appErrs)
+		}
+		if !h.Animating() {
+			t.Fatal("expected Enter animation active before repaintFrame test")
+		}
+
+		var beforeFrame *frame
+		var beforeBuild *viewBuildCache
+		var beforePaths *pathCache
+		var beforeEntries int
+		var beforePassSeq uint64
+		h.do(func() {
+			if h.w.pathDerived == nil {
+				t.Fatal("expected w.pathDerived populated after motion frame commit")
+			}
+			if h.w.paths == nil || len(h.w.paths.entries) == 0 {
+				t.Fatal("expected w.paths populated after motion frame commit")
+			}
+			beforeFrame = h.w.presented
+			beforeBuild = h.w.views[root].build
+			beforePaths = h.w.paths
+			beforeEntries = len(h.w.paths.entries)
+			beforePassSeq = h.w.passSeq
+			h.w.state("root/drift").hovered = true
+		})
+
+		h.Advance(16 * time.Millisecond)
+		if len(appErrs) != 1 || !strings.Contains(appErrs[0].Error(), "incremental verification") {
+			t.Fatalf("expected 1 repaintFrame verification error, got %v", appErrs)
+		}
+		h.do(func() {
+			if h.w.pathDerived != nil {
+				t.Fatal("repaintFrame failure did not reset w.pathDerived")
+			}
+			if h.w.paths != beforePaths || len(h.w.paths.entries) != beforeEntries {
+				t.Fatalf("repaintFrame failure mutated w.paths: same=%v entries=%d (want %d)",
+					h.w.paths == beforePaths, len(h.w.paths.entries), beforeEntries)
+			}
+			if h.w.presented != beforeFrame {
+				t.Fatal("repaintFrame failure replaced presented frame")
+			}
+			if h.w.views[root].build != beforeBuild || (beforeBuild != nil && beforeBuild.stale) {
+				t.Fatalf("repaintFrame failure altered view build cache: cur=%p before=%p",
+					h.w.views[root].build, beforeBuild)
+			}
+			if h.w.passSeq != beforePassSeq {
+				t.Fatalf("repaintFrame verification failure fell back to full build: passSeq %d -> %d",
+					beforePassSeq, h.w.passSeq)
+			}
+		})
+
+		// Verify Disabled() survives both a full-build failure and a subsequent repaintFrame failure.
+		appErrs = nil
+		h.do(func() { h.w.state("root/drift").hovered = false })
+		uibridge.SetWindowDerivedCacheEnabled(h, false)
+
+		h.do(func() {
+			failFull = true
+			h.w.invalidate(root)
+		})
+		h.Settle()
+		if len(appErrs) != 1 || !strings.Contains(appErrs[0].Error(), "boom full build while disabled") {
+			t.Fatalf("expected full build failure while disabled, got %v", appErrs)
+		}
+		h.do(func() {
+			if h.w.pathDerived == nil || !h.w.pathDerived.Disabled() {
+				t.Fatalf("full build failure dropped Disabled flag: %+v", h.w.pathDerived)
+			}
+		})
+
+		appErrs = nil
+		h.do(func() {
+			failFull = false
+			h.w.invalidate(root)
+		})
+		h.Settle()
+		if len(appErrs) != 0 {
+			t.Fatalf("unexpected full-build recovery error while disabled: %v", appErrs)
+		}
+		if !h.Animating() {
+			t.Fatal("expected Enter animation still active before second repaintFrame check")
+		}
+		var passSeqBeforeDisabledRepaint uint64
+		h.do(func() {
+			passSeqBeforeDisabledRepaint = h.w.passSeq
+			h.w.state("root/drift").hovered = true
+		})
+		h.Advance(16 * time.Millisecond)
+		if len(appErrs) != 1 || !strings.Contains(appErrs[0].Error(), "incremental verification") {
+			t.Fatalf("expected repaintFrame failure while disabled, got %v", appErrs)
+		}
+		h.do(func() {
+			if h.w.passSeq != passSeqBeforeDisabledRepaint {
+				t.Fatalf("disabled repaint verification unexpectedly fell back to full build: %d -> %d",
+					passSeqBeforeDisabledRepaint, h.w.passSeq)
+			}
+			if h.w.pathDerived == nil || !h.w.pathDerived.Disabled() {
+				t.Fatalf("repaintFrame failure dropped Disabled flag: %+v", h.w.pathDerived)
+			}
+		})
+		if st := uibridge.WindowDerivedCacheStats(h); st.ActiveSlots != 0 {
+			t.Fatalf("disabled pathDerived retained active slots after repaintFrame failure: %+v", st)
 		}
 	})
 }

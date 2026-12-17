@@ -644,7 +644,7 @@ func (b *builder) buildWebView(e *WebViewElement, parent *node, owner View, scop
 	var target Style
 	var hasTarget bool
 	if n.hidden {
-		resetStyleTransitions(st)
+		b.resetStyleTransitions(st)
 		b.prepareBuildStyle(n, &s, st, false)
 	} else {
 		animOpacity, moving, effectMoving, wakeAt, target, hasTarget = b.prepareBuildStyle(n, &s, st, true)
@@ -1796,7 +1796,7 @@ func (b *builder) hostBindingFade(n *node) bool {
 			continue
 		}
 		if a.id != "" && a.style.transition > 0 {
-			if anim := b.bindingAnims[b.readState(a.id, 0)]; anim != nil && b.now.Before(anim.opacity.end) {
+			if anim := b.stagedAnim(b.readState(a.id, 0)); anim != nil && b.now.Before(anim.opacity.end) {
 				return true
 			}
 		}

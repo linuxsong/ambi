@@ -450,8 +450,6 @@ type builder struct {
 	// nearest gliding ancestor while painting, nodes painted last (lifted)
 	// and the one being painted so.
 	now           time.Time
-	motionMode    platform.MotionMode
-	paintMoving   bool
 	moving        []*node
 	pendingColors []pendingColorNode
 	motion        []*node
@@ -466,15 +464,20 @@ type builder struct {
 	// painting without culling (verification, see checkCulled).
 	forced    []forcedEdge
 	forcedBuf [4]forcedEdge
-	uncull    bool
 
 	// Borrowed per-window scratch stacks for RadioGroup contexts (controls.go).
 	radio *radioBuildScratch
 
-	// Paint-phase reactive bindings (paint_binding.go).
+	// Paint-phase reactive bindings and motion staging (animation.go, paint_binding.go).
 	bindClock          paintClock
-	bindingAnims       map[*elemState]*transitions
+	motionStage        *motionStage
+	enclosingOutput    uint64
+	localCallbackGen   uint64
 	dynTextColor       Color
+	motionMode         platform.MotionMode
+	paintMoving        bool
+	uncull             bool
+	localOutputFlags   uint8
 	hasDynTextColor    bool
 	paintNeedsRebuild  bool
 	paintRebuildReason repaintFallback
@@ -557,9 +560,7 @@ func (b *builder) recordRadioTarget(nb *nodeBuild, t radioSelectTarget) {
 			r := c.ensureRadio()
 			r.targetsExtra = append(r.targetsExtra, entry)
 		}
-		for i := n - 1; i >= 0 && !b.viewBuilds[i].hasRadioTargets; i-- {
-			b.viewBuilds[i].hasRadioTargets = true
-		}
+		b.markBuildFlag(viewBuildHasRadioTargets)
 	}
 }
 
@@ -602,9 +603,7 @@ func (b *builder) mountActionMeta(meta *actionMeta) {
 		if !slices.Contains(c.mountedActions, meta) {
 			c.mountedActions = append(c.mountedActions, meta)
 		}
-		for i := n - 1; i >= 0 && !b.viewBuilds[i].hasMountedActions; i-- {
-			b.viewBuilds[i].hasMountedActions = true
-		}
+		b.markBuildFlag(viewBuildHasMountedActions)
 	}
 }
 
@@ -631,14 +630,12 @@ func (b *builder) mountMenuItems(items []MenuItem) {
 }
 
 func (b *builder) restoreMountedActions(c *viewBuildCache, skip []int) bool {
-	if !c.hasMountedActions {
+	if !c.hasFlag(viewBuildHasMountedActions) {
 		return false
 	}
 	restored := b.collectRestoredMountedActions(c, skip)
 	if restored {
-		for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasMountedActions; i-- {
-			b.viewBuilds[i].hasMountedActions = true
-		}
+		b.markBuildFlag(viewBuildHasMountedActions)
 	}
 	return restored
 }
@@ -652,7 +649,7 @@ func (b *builder) collectRestoredMountedActions(c *viewBuildCache, skip []int) b
 		restored = true
 	}
 	for j, d := range c.views {
-		if d.hasMountedActions && !slices.Contains(skip, j) {
+		if d.hasFlag(viewBuildHasMountedActions) && !slices.Contains(skip, j) {
 			if b.collectRestoredMountedActions(d, nil) {
 				restored = true
 			}
@@ -662,7 +659,7 @@ func (b *builder) collectRestoredMountedActions(c *viewBuildCache, skip []int) b
 }
 
 func (b *builder) restoreRadioTargets(c *viewBuildCache, skip []int) {
-	if !c.hasRadioTargets {
+	if !c.hasFlag(viewBuildHasRadioTargets) {
 		return
 	}
 	if c.radioTarget.build != nil {
@@ -674,13 +671,11 @@ func (b *builder) restoreRadioTargets(c *viewBuildCache, skip []int) {
 		}
 	}
 	for j, d := range c.views {
-		if d.hasRadioTargets && !slices.Contains(skip, j) {
+		if d.hasFlag(viewBuildHasRadioTargets) && !slices.Contains(skip, j) {
 			b.restoreRadioTargets(d, nil)
 		}
 	}
-	for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasRadioTargets; i-- {
-		b.viewBuilds[i].hasRadioTargets = true
-	}
+	b.markBuildFlag(viewBuildHasRadioTargets)
 }
 
 // liftedNode is a node painted after the whole tree, with the opacity of
@@ -769,99 +764,275 @@ func (e frameBuildError) Unwrap() error { return e.error }
 // buildFrame renders invalidated views and produces a new frame. The
 // presented frame's observable data does not change: the new versions bound
 // to slots are published only when the frame is committed.
+type outputScope struct {
+	peak  uint64
+	local uint64
+	flags uint8
+}
+
+const (
+	outputFresh uint8 = 1 << iota
+	outputListRow
+)
+
+type localOutputStamp struct {
+	pass  uint64
+	local uint64
+}
+
+func (b *builder) outputScope() outputScope {
+	return outputScope{peak: b.enclosingOutput, local: b.localCallbackGen, flags: b.localOutputFlags}
+}
+
+func (b *builder) restoreOutputScope(prev outputScope) {
+	b.enclosingOutput, b.localCallbackGen, b.localOutputFlags = prev.peak, prev.local, prev.flags
+}
+
+func (b *builder) enterCached(out uint64) outputScope {
+	prev := b.outputScope()
+	if out > b.enclosingOutput {
+		b.enclosingOutput = out
+	}
+	b.localCallbackGen, b.localOutputFlags = 0, 0
+	return prev
+}
+
+func (b *builder) enterLocal(extraFlags uint8, kind, scope string) outputScope {
+	return b.enterLocalSub(extraFlags, kind, scope, "")
+}
+
+func (b *builder) enterLocalSub(extraFlags uint8, kind, scope, sub string) outputScope {
+	prev := b.outputScope()
+	var gen uint64
+	fresh := false
+	w := b.w
+	if w != nil && w.verifying() {
+		stamp := verifyPureValue(w, localOutputVerifyKey(kind, scope, sub), func() localOutputStamp {
+			return localOutputStamp{}
+		})
+		gen = stamp.local
+		fresh = !w.verify.repaint && stamp.pass == w.passSeq
+	} else {
+		if w != nil {
+			w.outputs++
+			gen = w.outputs
+			if w.verify != nil {
+				verifyPureValue(w, localOutputVerifyKey(kind, scope, sub), func() localOutputStamp {
+					return localOutputStamp{pass: w.passSeq, local: gen}
+				})
+			}
+		}
+		fresh = true
+	}
+	if gen > b.enclosingOutput {
+		b.enclosingOutput = gen
+	}
+	b.localCallbackGen = gen
+	flags := (b.localOutputFlags & outputListRow) | extraFlags
+	if fresh {
+		flags |= outputFresh
+	}
+	b.localOutputFlags = flags
+	return prev
+}
+
+func localOutputVerifyKey(kind, scope, sub string) string {
+	if sub == "" {
+		return "LocalOutput:" + kind + ":" + scope
+	}
+	return "LocalOutput:" + kind + ":" + scope + ":" + sub
+}
+
+func (b *builder) freshLocalOutput() bool {
+	return b.localCallbackGen != 0 && b.localOutputFlags&outputFresh != 0
+}
+
+func (b *builder) freshListRow() bool {
+	return b.localOutputFlags&(outputFresh|outputListRow) == outputFresh|outputListRow
+}
+
+func (b *builder) parentOutput(owner View, e *viewEntry) uint64 {
+	if b.componentOwner == owner && b.componentOutputID != 0 {
+		return b.componentOutputID
+	}
+	if e != nil {
+		return e.output
+	}
+	return 0
+}
+
+func (b *builder) outputPeak(owner View) uint64 {
+	peak := b.enclosingOutput
+	if b.localCallbackGen > peak {
+		peak = b.localCallbackGen
+	}
+	if b.componentOutputID > peak {
+		peak = b.componentOutputID
+	}
+	if len(b.viewBuilds) != 0 {
+		if out := b.output(); out > peak {
+			peak = out
+		}
+	}
+	if owner != nil && b.w != nil {
+		if e := b.w.views[owner]; e != nil && e.output > peak {
+			peak = e.output
+		}
+	}
+	return peak
+}
+
+func (b *builder) elementOutput() uint64 {
+	if b.localCallbackGen != 0 {
+		return b.localCallbackGen
+	}
+	return b.outputPeak(nil)
+}
+
+func (b *builder) snapshotOutput() outputScope {
+	return outputScope{
+		peak:  b.outputPeak(nil),
+		local: b.localCallbackGen,
+		flags: b.localOutputFlags,
+	}
+}
+
+func (b *builder) restoreDeclaredOutput(decl outputScope) outputScope {
+	prev := b.outputScope()
+	if decl.peak > b.enclosingOutput {
+		b.enclosingOutput = decl.peak
+	}
+	b.localCallbackGen, b.localOutputFlags = decl.local, decl.flags
+	return prev
+}
+
 func (w *windowRuntime) buildFrame() (*frame, error) {
 	return w.buildFrameWithFallback(fallbackNone)
 }
 
-func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (*frame, error) {
+func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *frame, err error) {
+	w := b
 	w.nextGen() // consumed even if the build fails
 	w.restyleOff = false
-	var f *frame
-	var err error
+	var pendingMotion *motionStage
 	var buildPostCommit []postCommitEvent
-	restarted, restoredScroll := false, false
-	styleEffectRestarted, noNodeReuse := false, fallback == fallbackStyle
-	for pass := 0; pass < maxBuildPasses; {
-		var res passResult
-		w.discardVersions()
-		w.syncFitPanelLayout()
-		f, res, err, buildPostCommit = w.buildPassWithPending(pass == maxBuildPasses-1, noNodeReuse, buildPostCommit)
-		noNodeReuse = false
-		sized := w.sizeReports
-		w.sizeReports = nil
-		if err != nil || res == passDone {
-			break
+	var ip *interPassRecord
+	defer func() {
+		w.interPass = nil
+		if ip != nil {
+			ip.reset()
 		}
-		if res == passStyleRestart {
-			if styleEffectRestarted {
-				err = fmt.Errorf("ui: PaintStyle transform did not stabilize after rebuilding nodes")
+		if w.motionStageScratch != nil {
+			w.motionStageScratch.reset(false, false)
+		}
+	}()
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				w.interPass = nil
+				f, err = nil, fmt.Errorf("ui: panic while building frame: %v", r)
+			}
+		}()
+		restarted, restoredScroll := false, false
+		styleEffectRestarted, noNodeReuse := false, fallback == fallbackStyle
+		for pass := 0; pass < maxBuildPasses; {
+			var res passResult
+			w.discardVersions()
+			w.syncFitPanelLayout()
+			f, res, err, buildPostCommit, pendingMotion = w.buildPassWithPending(pass == maxBuildPasses-1, noNodeReuse, buildPostCommit)
+			noNodeReuse = false
+			sized := w.sizeReports
+			w.sizeReports = nil
+			if err != nil || res == passDone || w.closed {
 				break
 			}
-			if frameMetricsEnabled {
-				w.metricCount(metricRestarts, 1)
+			if res == passStyleRestart {
+				if styleEffectRestarted {
+					err = fmt.Errorf("ui: PaintStyle transform did not stabilize after rebuilding nodes")
+					break
+				}
+				if frameMetricsEnabled {
+					w.metricCount(metricRestarts, 1)
+				}
+				styleEffectRestarted, noNodeReuse = true, true
+				continue
 			}
-			styleEffectRestarted, noNodeReuse = true, true
-			continue
-		}
-		if res == passFitResize {
-			if w.trayPanel != nil {
-				w.trayPanel.handleFitResize(w.fitPanelWant)
+			if res == passFitResize {
+				if w.trayPanel != nil {
+					if ip == nil {
+						ip = w.acquireInterPass()
+					}
+					w.interPass = ip
+					w.trayPanel.handleFitResize(w.fitPanelWant)
+					w.interPass = nil
+				}
+				if w.closed {
+					break
+				}
+				pass++
+				continue
+			}
+			if res == passScrollRestore {
+				if restoredScroll {
+					err = fmt.Errorf("ui: layout did not stabilize while resolving scroll requests")
+					break
+				}
+				restoredScroll = true
+				continue
+			}
+			if res == passRestart && !restarted {
+				// A restart does not use up a layout pass.
+				if frameMetricsEnabled {
+					w.metricCount(metricRestarts, 1)
+				}
+				restarted = true
+				continue
+			}
+			if sized != nil {
+				// The next pass renders the views the callbacks invalidate:
+				// they need no frame of their own.
+				needs := w.needsFrame
+				if ip == nil {
+					ip = w.acquireInterPass()
+				}
+				w.interPass = ip
+				w.reportSizes(sized)
+				w.interPass = nil
+				if w.closed {
+					w.needsFrame = false
+					break
+				}
+				w.needsFrame = needs
 			}
 			pass++
-			continue
 		}
-		if res == passScrollRestore {
-			if restoredScroll {
-				err = fmt.Errorf("ui: layout did not stabilize while resolving scroll requests")
-				break
-			}
-			restoredScroll = true
-			continue
-		}
-		if res == passRestart && !restarted {
-			// A restart does not use up a layout pass.
-			if frameMetricsEnabled {
-				w.metricCount(metricRestarts, 1)
-			}
-			restarted = true
-			continue
-		}
-		if sized != nil {
-			// The next pass renders the views the callbacks invalidate:
-			// they need no frame of their own.
-			needs := w.needsFrame
-			w.reportSizes(sized)
-			w.needsFrame = needs
-		}
-		pass++
+	}()
+	if w.closed {
+		w.rollbackFailedFullBuild(ip, true)
+		return nil, nil
 	}
 	if err == nil && f == nil {
 		err = fmt.Errorf("ui: build passes exhausted without producing a frame")
 	}
 	if err != nil {
 		err = frameBuildError{err}
-		buildPostCommit = nil
-		w.discardVersions()
-		// Only the presented versions remain usable. Release candidate
-		// measurements now, even if subsequent frames only repaint.
-		w.layoutStale = true
-		w.discardEditorMeasurements()
-		w.resetLayoutTrees()
-		w.nextGen()
+		w.rollbackFailedFullBuild(ip, false)
+		return nil, err
 	}
-	if f != nil {
-		f.gen = w.gen
-		if err == nil && len(buildPostCommit) > 0 {
-			f.buildPostCommit = buildPostCommit
-		}
+	f.gen = w.gen
+	if len(buildPostCommit) > 0 {
+		f.buildPostCommit = buildPostCommit
 	}
-	if err == nil && f != nil {
-		w.pruneStyleDirty(w.styleFrameSeq)
+	if pendingMotion != nil {
+		pendingMotion.apply(w)
+		pendingMotion.reset(false, false)
 	}
-	if err == nil && f != nil && w.verifyIncremental {
+	w.pruneStyleDirty(w.styleFrameSeq)
+	w.finishSuccessInterPass(ip)
+	if w.verifyIncremental {
 		w.warnAnonymousChanges(f)
 	}
-	return f, err
+	return f, nil
 }
 
 // buildPass builds the frame once. It reports relayout instead of a frame
@@ -870,11 +1041,11 @@ func (w *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (*frame
 // final is set. Even the final layout pass may need a restart for a
 // stale kept subtree or a newly discovered PaintStyle transform.
 func (w *windowRuntime) buildPass(final bool) (f *frame, res passResult, err error) {
-	f, res, err, _ = w.buildPassWithPending(final, false, nil)
+	f, res, err, _, _ = w.buildPassWithPending(final, false, nil)
 	return
 }
 
-func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent) {
+func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent, pendingMotion *motionStage) {
 	// Refresh before both the real build and its verification clone. A size
 	// callback between passes can also change the window direction.
 	if w.titleBar != nil && w.syncTitleBarDirection() {
@@ -889,8 +1060,8 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 	shadow.builtinTextMenusSynced = true
 	w.verify = newVerifyPass()
 	defer func() { w.verify = nil }()
-	f, res, err, pending = w.buildPassUncheckedWithPending(final, noNodeReuse, buildPostCommit)
-	if err != nil || res == passRestart || res == passStyleRestart {
+	f, res, err, pending, pendingMotion = w.buildPassUncheckedWithPending(final, noNodeReuse, buildPostCommit)
+	if w.closed || err != nil || res == passRestart || res == passStyleRestart {
 		return
 	}
 	// Every result replayed below needs the reused readers' tapes patched,
@@ -900,29 +1071,29 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 	shadow.verify = w.verify.replay()
 	rebuilt, again, rebuildErr := shadow.buildPassUnchecked(final)
 	if rebuildErr != nil {
-		return nil, passDone, fmt.Errorf("ui: incremental verification: full rebuild: %w", rebuildErr), nil
+		return nil, passDone, fmt.Errorf("ui: incremental verification: full rebuild: %w", rebuildErr), nil, nil
 	}
 	if again != res {
-		return nil, passDone, formatPassResultMismatch(res, again), nil
+		return nil, passDone, formatPassResultMismatch(res, again), nil, nil
 	}
 	if res == passFitResize && w.fitPanelWant != shadow.fitPanelWant {
 		return nil, passDone, fmt.Errorf("ui: incremental verification: tray fitHeight %v != %v",
-			w.fitPanelWant, shadow.fitPanelWant), nil
+			w.fitPanelWant, shadow.fitPanelWant), nil, nil
 	}
 	if err = compareFrames(f, rebuilt); err != nil {
-		return nil, passDone, err, nil
+		return nil, passDone, err, nil, nil
 	}
 	if f == nil {
 		return
 	}
 	if err = verifyScrollTrial(w.scrollBuild, shadow.scrollBuild); err != nil {
-		return nil, passDone, err, nil
+		return nil, passDone, err, nil, nil
 	}
 	if err = verifyFrameIndex(f); err != nil {
-		return nil, passDone, err, nil
+		return nil, passDone, err, nil, nil
 	}
 	if err = verifySummaries(f); err != nil {
-		return nil, passDone, err, nil
+		return nil, passDone, err, nil, nil
 	}
 	w.saveVerifyBuild(f)
 	return
@@ -931,22 +1102,13 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 // buildPassUnchecked also serves as the oracle: a shadow runtime has fresh
 // layout trees and replays application callbacks without calling them again.
 func (w *windowRuntime) buildPassUnchecked(final bool) (f *frame, res passResult, err error) {
-	f, res, err, _ = w.buildPassUncheckedWithPending(final, false, nil)
+	f, res, err, _, _ = w.buildPassUncheckedWithPending(final, false, nil)
 	return
 }
 
-func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent) {
+func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, buildPostCommit []postCommitEvent) (f *frame, res passResult, err error, pending []postCommitEvent, pendingMotion *motionStage) {
 	domain := w.app.valueDomain()
 	defer domain.restore(domain.enter(valueAppFrame))
-	if w.verifyValueReaders != nil {
-		for _, r := range w.verifyValueReaders.rows {
-			r.checkVersions()
-		}
-	}
-	w.beginValueGroup(w.values.rows)
-	if frameMetricsEnabled {
-		w.metricCount(metricBuildPasses, 1)
-	}
 	var b *builder
 	defer func() {
 		if r := recover(); r != nil {
@@ -964,7 +1126,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 			}
 			f, res, err = nil, passDone, fmt.Errorf("ui: panic while building frame: %v", r)
 		}
-		if b != nil && (err != nil || res == passRestart || res == passStyleRestart || res == passFitResize) {
+		if b != nil && (err != nil || res != passDone) {
 			// The outputs of the builds rebuilt by paths are copies the
 			// frame never presents: no later pass can keep them.
 			for _, c := range b.pathBuilt {
@@ -972,6 +1134,15 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 			}
 		}
 	}()
+	if w.verifyValueReaders != nil {
+		for _, r := range w.verifyValueReaders.rows {
+			r.checkVersions()
+		}
+	}
+	w.beginValueGroup(w.values.rows)
+	if frameMetricsEnabled {
+		w.metricCount(metricBuildPasses, 1)
+	}
 	// Views reached later in this pass render in it (see invalidate).
 	w.passSeq++
 	w.building = true
@@ -1003,6 +1174,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	textScale := w.app.effectiveLayoutTextScale()
 	ids := map[string]*node{}
 	rootCtx := w.buildContextSet().root
+	stage := w.acquireMotionStage(true, true)
 	b = &builder{
 		w: w, tree: w.tree,
 		strings: verifyPureValue(w, "builder strings", func() *Strings { return w.app.resolvedStrings() }),
@@ -1014,6 +1186,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		now: verifyPureValue(w, "frame clock", w.now), motionMode: verifyPureValue(w, "motion mode", w.app.animationMode),
 		nodes:           newNodeArena(w.frameNodes),
 		toolbars:        w.toolbarBuf[:0],
+		motionStage:     stage,
 		buildPostCommit: buildPostCommit,
 		noNodeReuse:     noNodeReuse,
 	}
@@ -1040,17 +1213,17 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	}
 	// A pass to be built again reports no error: one built without keeping
 	// finds those that remain.
-	fail := func(err error) (*frame, passResult, error, []postCommitEvent) {
+	fail := func(err error) (*frame, passResult, error, []postCommitEvent, *motionStage) {
 		if b.restarting() {
-			return nil, passRestart, nil, b.buildPostCommit
+			return nil, passRestart, nil, b.buildPostCommit, nil
 		}
-		return nil, passDone, err, b.buildPostCommit
+		return nil, passDone, err, b.buildPostCommit, nil
 	}
 	if b.restarting() {
-		return nil, passRestart, nil, b.buildPostCommit
+		return nil, passRestart, nil, b.buildPostCommit, nil
 	}
 	if len(b.errs) > 0 {
-		return nil, passDone, b.errs[0], b.buildPostCommit
+		return nil, passDone, b.errs[0], b.buildPostCommit, nil
 	}
 	var kids []layout.NodeID
 	if child != nil {
@@ -1071,7 +1244,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		w.metricCount(metricComputes, 1)
 	}
 	if !b.checkKept() {
-		return nil, passRestart, nil, b.buildPostCommit
+		return nil, passRestart, nil, b.buildPostCommit, nil
 	}
 	if frameMetricsEnabled {
 		w.metricLap(phaseBuild)
@@ -1085,7 +1258,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		b.f.fitHeight = targetH
 		if !final && absDiff(targetH, w.height) > trayPanelFitHeightEpsilon {
 			w.fitPanelWant = targetH
-			return nil, passFitResize, nil, b.buildPostCommit
+			return nil, passFitResize, nil, b.buildPostCommit, nil
 		}
 	}
 	b.f.layoutGen = w.tree.Generation()
@@ -1124,7 +1297,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 			}
 		}
 		if !final && len(w.scrollCommands) == 0 && len(w.scrollMotions) == 0 {
-			return nil, passRelayout, nil, b.buildPostCommit
+			return nil, passRelayout, nil, b.buildPostCommit, nil
 		}
 		// Out of passes (for example lists nested in rows keep appearing):
 		// present this frame and build the remaining rows in the next one.
@@ -1153,19 +1326,19 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	}
 	b.applyRestyle()
 	if b.restarting() {
-		return nil, passRestart, nil, b.buildPostCommit
+		return nil, passRestart, nil, b.buildPostCommit, nil
 	}
 	if res := b.resolveScrolls(final); res != passDone {
-		return nil, res, nil, b.buildPostCommit
+		return nil, res, nil, b.buildPostCommit, nil
 	}
 	if !final && (b.relayout || b.focusMoved) {
-		return nil, passRelayout, nil, b.buildPostCommit
+		return nil, passRelayout, nil, b.buildPostCommit, nil
 	}
 	if !final && w.sizeChanged(b.f.sizeWatch) {
 		// Report the sizes before painting and build again (OnSizeChange).
 		// The last pass is shown as is and reports after its commit.
 		w.sizeReports = b.f.sizeWatch
-		return nil, passRelayout, nil, b.buildPostCommit
+		return nil, passRelayout, nil, b.buildPostCommit, nil
 	}
 	if frameMetricsEnabled {
 		w.metricLap(phaseBuild)
@@ -1202,7 +1375,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		w.metricLap(phasePaint)
 	}
 	if b.styleEffectRestart {
-		return nil, passStyleRestart, nil, b.buildPostCommit
+		return nil, passStyleRestart, nil, b.buildPostCommit, nil
 	}
 	if len(b.errs) > 0 { // reported while painting (Canvas, ContentTransform contents)
 		return fail(b.errs[0])
@@ -1216,10 +1389,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	b.f.repaintable = b.f.animating && !b.f.hasBuildStyleAnim && b.f.motionRepaintable()
 	b.f.delayRepaintable = !b.f.delayWakeAt.IsZero() && !b.f.hasBuildStyleAnim && b.f.motionRepaintable()
 	if b.restarting() {
-		return nil, passRestart, nil, b.buildPostCommit
-	}
-	if !b.w.verifying() {
-		b.commitBindingAnims()
+		return nil, passRestart, nil, b.buildPostCommit, nil
 	}
 	if len(b.f.hosts) > 0 && b.f.hasHostVisibilityOverrides() {
 		b.f.hostSpecs = computeHostSpecs(b.f, b.w.hostIsComposited(platform.HostWebView), b.w.isModalBlocked())
@@ -1232,7 +1402,11 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	if frameMetricsEnabled {
 		w.metricLap(phaseSemantics)
 	}
-	return b.f, passDone, nil, b.buildPostCommit
+	pendingMotion = nil
+	if !b.w.verifying() {
+		pendingMotion = b.motionStage
+	}
+	return b.f, passDone, nil, b.buildPostCommit, pendingMotion
 }
 
 // restarting reports that the pass is to be built again without keeping
@@ -1326,6 +1500,9 @@ func (w *windowRuntime) repaintFrame(fallback *repaintFallback) (f *frame, accep
 		now:     verifyPureValue(w, "frame clock", w.now), motionMode: verifyPureValue(w, "motion mode", w.app.animationMode),
 	}
 	verifyPureValue(w, "root theme", func() *Theme { return p.effectiveRootTheme(w.app.theme) })
+	stage := w.acquireMotionStage(false, false)
+	defer stage.reset(false, false)
+	b.motionStage = stage
 	if len(p.motion) != 0 || len(p.exitGhosts()) != 0 {
 		// The presented frame's table is shared: sample into a new one.
 		// Its exits are still in byID, so no ghost starts.
@@ -1343,18 +1520,31 @@ func (w *windowRuntime) repaintFrame(fallback *repaintFallback) (f *frame, accep
 		b.rollbackRepaint(fallback)
 		return nil, false, nil
 	}
-	w.nextGen()
-	rf.gen = w.gen
-	accepted = true
-	b.commitBindingAnims()
+	rf.gen = w.gen + 1
 	// Recomputed every frame: a Canvas or paint-binding animation that ended stops frames.
 	rf.paintAnimating = b.paintMoving
 	rf.animating = p.indicatorAnimating || rf.motionAnimating || rf.paintAnimating
 	rf.repaintable = rf.animating && rf.motionRepaintable()
 	rf.delayRepaintable = !rf.delayWakeAt.IsZero() && rf.motionRepaintable()
+	if w.closed {
+		w.nextGen()
+		accepted = true
+		return nil, true, nil
+	}
 	if err := verification.finish(&rf); err != nil {
+		w.nextGen()
+		accepted = true
 		return nil, true, err
 	}
+	if w.closed {
+		w.nextGen()
+		accepted = true
+		return nil, true, nil
+	}
+	w.nextGen()
+	rf.gen = w.gen
+	accepted = true
+	b.motionStage.apply(w)
 	return &rf, true, nil
 }
 
@@ -1385,6 +1575,9 @@ func (w *windowRuntime) renderView(v View, scope string, direction LayoutDirecti
 		w.dirtyViewBy(e, causeTheme)
 	}
 	if e.dirty || e.el == nil {
+		if w.verifying() && w.verify.repaint && e.dirty {
+			panic(fmt.Sprintf("incremental verification: repaint skipped invalidated view %q", scope))
+		}
 		var run metricsRun
 		if frameMetricsEnabled {
 			run = w.metricRenderStart(e)
@@ -1497,16 +1690,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		}
 		return nil
 	case *SelectElement:
-		b.noViewReuse()
-		prevFixedTS := b.fixedTextScale
-		b.fixedTextScale = ts.fixedTextScale
-		lowered := e.lowerSelect(b, owner, scope, ts.layoutDirection)
-		b.fixedTextScale = prevFixedTS
-		n := b.buildDiv(lowered, parent, owner, scope, ts, disabled)
-		if n != nil {
-			n.value = e.current()
-		}
-		return n
+		return b.buildSelect(e, parent, owner, scope, ts, disabled)
 	case *CheckboxElement:
 		var wrapBoxH float32
 		if e.wrap && e.text != "" {
@@ -1598,30 +1782,9 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		b.noViewReuse()
 		return b.buildWebView(e, parent, owner, scope, ts, disabled)
 	case contextLowerable:
-		b.noViewReuse()
-		prevFixedTS := b.fixedTextScale
-		b.fixedTextScale = ts.fixedTextScale
-		rcBefore := len(b.rangeCalendars)
-		lowered := e.lowerControl(b, owner, scope, ts.layoutDirection, disabled)
-		b.fixedTextScale = prevFixedTS
-		rcAdded := len(b.rangeCalendars) > rcBefore
-		n := b.buildDiv(lowered, parent, owner, scope, ts, disabled)
-		if n != nil && rcAdded {
-			b.rangeCalendars[rcBefore].node = n
-			b.rangeCalendars[rcBefore].parent = parent
-		}
-		return n
+		return b.buildContextLowerable(e, parent, owner, scope, ts, disabled)
 	case frameLowerable:
-		b.noViewReuse()
-		prevFixedTS := b.fixedTextScale
-		b.fixedTextScale = ts.fixedTextScale
-		d, animates := e.lowerFrame(b, scope)
-		b.fixedTextScale = prevFixedTS
-		n := b.buildDiv(d, parent, owner, scope, ts, disabled)
-		if animates && n != nil {
-			b.anims = append(b.anims, n)
-		}
-		return n
+		return b.buildFrameLowerable(e, parent, owner, scope, ts, disabled)
 	case *ToolbarElement:
 		return e.buildToolbar(b, parent, owner, scope, ts, disabled)
 	case *ToolbarItemElement:
@@ -1692,6 +1855,48 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	}
 	b.errorf("unknown element type %T", el)
 	return nil
+}
+
+func (b *builder) buildSelect(e *SelectElement, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
+	b.noViewReuse()
+	prevFixedTS := b.fixedTextScale
+	b.fixedTextScale = ts.fixedTextScale
+	lowered := e.lowerSelect(b, owner, scope, ts.layoutDirection)
+	b.fixedTextScale = prevFixedTS
+	n := b.buildDiv(lowered, parent, owner, scope, ts, disabled)
+	if n != nil {
+		n.value = e.current()
+	}
+	return n
+}
+
+func (b *builder) buildContextLowerable(e contextLowerable, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
+	b.noViewReuse()
+	prevFixedTS := b.fixedTextScale
+	b.fixedTextScale = ts.fixedTextScale
+	rcBefore := len(b.rangeCalendars)
+	lowered := e.lowerControl(b, owner, scope, ts.layoutDirection, disabled)
+	b.fixedTextScale = prevFixedTS
+	rcAdded := len(b.rangeCalendars) > rcBefore
+	n := b.buildDiv(lowered, parent, owner, scope, ts, disabled)
+	if n != nil && rcAdded {
+		b.rangeCalendars[rcBefore].node = n
+		b.rangeCalendars[rcBefore].parent = parent
+	}
+	return n
+}
+
+func (b *builder) buildFrameLowerable(e frameLowerable, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
+	b.noViewReuse()
+	prevFixedTS := b.fixedTextScale
+	b.fixedTextScale = ts.fixedTextScale
+	d, animates := e.lowerFrame(b, scope)
+	b.fixedTextScale = prevFixedTS
+	n := b.buildDiv(d, parent, owner, scope, ts, disabled)
+	if animates && n != nil {
+		b.anims = append(b.anims, n)
+	}
+	return n
 }
 
 func (b *builder) register(n *node, scope, id string) bool {
@@ -1916,7 +2121,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 		n.copyAttrsWithPaintStateMask(stateMask)
 	}
 	if n.hidden {
-		resetStyleTransitions(st)
+		b.resetStyleTransitions(st)
 		b.prepareBuildStyle(n, &s, st, false)
 		n.style = s
 		n.ts = ts.inherit(&n.style, b.th)
@@ -2045,7 +2250,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 		} else {
 			n.tf.boundaries = s.snapshotBoundaries()
 		}
-		n.tf.dynamicValue = n.tf.dynamicValue || s.inDynamicLower
+		n.tf.dynamicValue = n.tf.dynamicValue || s.inDynamicLower || b.localCallbackGen != 0
 		n.tf.propEpoch = b.fieldPropEpoch(n.tf.dynamicValue)
 		s.fieldNodes = append(s.fieldNodes, n)
 		if n.role == RoleSearchBox {
@@ -2104,6 +2309,11 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 			}
 			b.reservedOverflowIDs = append(b.reservedOverflowIDs, joinID(n.scope, "overflow"))
 		}
+		var localPrev outputScope
+		hasLocal := d.flags&divLocalChildren != 0
+		if hasLocal {
+			localPrev = b.enterLocal(0, "local", n.scope)
+		}
 		if !hasForEach {
 			for i, c := range d.children {
 				b.childIndex = i
@@ -2112,6 +2322,9 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 				}
 			}
 		} else {
+			if n.id == "" && n.slot == nil {
+				b.bindNew(n)
+			}
 			prevLogicalParent, prevLogicalIndex, prevRowPrefix := b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix
 			b.slotLogicalParent = n
 			for i, c := range d.children {
@@ -2127,6 +2340,9 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 				}
 			}
 			b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix = prevLogicalParent, prevLogicalIndex, prevRowPrefix
+		}
+		if hasLocal {
+			b.restoreOutputScope(localPrev)
 		}
 		b.reservedOverflowIDs = b.reservedOverflowIDs[:reservedOverflowStart]
 		b.childIndex = prevChildIndex
@@ -2378,6 +2594,8 @@ func (b *builder) focusedCollectionRow(n *node, spec *listSpec) int {
 
 func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx int, pinned bool) {
 	key := spec.key(i)
+	prevScope := b.enterLocalSub(outputListRow, "list", n.id, key)
+	defer b.restoreOutputScope(prevScope)
 	el := verifyValue(b.w, "List row:"+n.id+":"+key, func() Element { return spec.row(cx, i) })
 	header := spec.isHeader != nil && spec.isHeader(i)
 	var row *DivElement

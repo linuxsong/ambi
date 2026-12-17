@@ -4,6 +4,9 @@ package ui
 // disturbing an already requested paint-only frame.
 func (w *windowRuntime) requestDerivedFrame() {
 	w.metricDerivedRequested()
+	if w.interPass != nil && !w.closed {
+		w.interPass.needsFrame = true
+	}
 	if !w.closed && !w.needsFrame && w.plat != nil {
 		w.requestPlatformFrame()
 	}

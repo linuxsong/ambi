@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"reflect"
+	"strconv"
 )
 
 // Memo caches the subtree built by build across parent re-renders while key
@@ -376,36 +377,45 @@ func (w *windowRuntime) commitSkipSlots() {
 			s.committedEl = s.stagedEl
 			s.active = s.committedEl
 		}
-		s.staged = false
-		s.stagedRebuilt = false
-		s.stagedFresh = false
-		s.stagedMutableKeyed = false
-		s.stagedPathMerge = false
-		s.stagedPathMutableKeyed = false
-		s.stagedPathDeps = 0
-		s.stagedInput = nil
-		s.stagedEnv = skipEnvSnapshot{}
-		s.stagedEl = nil
-		s.stagedTwin = nil
+		s.clearStaged()
 	}
 	clear(w.stagedSkips)
 	w.stagedSkips = w.stagedSkips[:0]
+}
+
+func (s *skipSlot) clearStaged() {
+	s.staged = false
+	s.stagedRebuilt = false
+	s.stagedFresh = false
+	s.stagedMutableKeyed = false
+	s.stagedPathMerge = false
+	s.stagedPathMutableKeyed = false
+	s.stagedPathDeps = 0
+	s.stagedInput = nil
+	s.stagedEnv = skipEnvSnapshot{}
+	s.stagedEl = nil
+	s.stagedTwin = nil
 }
 
 func (w *windowRuntime) rollbackSkipSlots() {
 	if len(w.stagedSkips) == 0 {
 		return
 	}
+	var undo map[retiredChildGroupKey]struct{}
+	var liveParents map[*viewEntry]map[uint64]bool
 	for _, s := range w.stagedSkips {
 		e := s.slotKey.owner
 		if !s.committedValid || s.stagedFresh {
 			delete(w.skipSlots, s.slotKey)
 			delete(w.notifyTwins, s)
-			if e != nil {
-				delete(e.comps, s)
-				w.unmanageComponent(e, s)
-				w.forgetKeyedUses(e.view, s)
-				w.dropComponentValues(e.view, s)
+			if e != nil && w.views[e.view] == e {
+				if r, ok := e.comps[s]; ok {
+					w.releaseComponent(componentUse{e, s}, r)
+				} else {
+					w.unmanageComponent(e, s)
+					w.forgetKeyedUses(e.view, s)
+					w.dropComponentValues(e.view, s)
+				}
 			}
 		} else {
 			s.active = s.committedEl
@@ -422,22 +432,20 @@ func (w *windowRuntime) rollbackSkipSlots() {
 						w.setTwin(s, notifyTwin{el: s.committedTwin, owner: e, gen: s.committedComp.seen})
 					}
 				}
-				e.comps[s] = s.committedComp
+				if undo == nil && s.committedComp.output != 0 {
+					undo = make(map[retiredChildGroupKey]struct{}, len(w.stagedSkips))
+				}
+				w.restoreComponentOwnership(e, s, s.committedComp.parentOutput, s.committedComp.output, undo, &liveParents)
+				restored := s.committedComp
+				cur, ok := e.comps[s]
+				restored.dirty = restored.dirty || !ok || cur.dirty || s.stagedRebuilt
+				e.comps[s] = restored
 				w.staleView(s.committedComp.build)
 			}
 		}
-		s.staged = false
-		s.stagedRebuilt = false
-		s.stagedFresh = false
-		s.stagedMutableKeyed = false
-		s.stagedPathMerge = false
-		s.stagedPathMutableKeyed = false
-		s.stagedPathDeps = 0
-		s.stagedInput = nil
-		s.stagedEnv = skipEnvSnapshot{}
-		s.stagedEl = nil
-		s.stagedTwin = nil
+		s.clearStaged()
 	}
+	w.undoRetiredComponentGroups(undo)
 	clear(w.stagedSkips)
 	w.stagedSkips = w.stagedSkips[:0]
 }
@@ -478,11 +486,13 @@ func (b *builder) buildSkipElement(el skipElement, parent *node, owner View, sco
 		b.noViewReuse()
 		b.compDepth++
 		prevDyn := b.setDynamicLower(true)
+		prevScope := b.enterLocal(0, "memo-uncached", scope)
 		defer func() {
+			b.restoreOutputScope(prevScope)
 			b.compDepth--
 			b.setDynamicLower(prevDyn)
 		}()
-		built := verifyValue(w, "Component:"+scope, func() Element {
+		built := verifyValue(w, "UncachedMemo:"+scope, func() Element {
 			cx := &Cx{
 				w:         w,
 				view:      owner,
@@ -528,51 +538,65 @@ func skipInputMatches(slot *skipSlot, output uint64, el Element, plan *observedP
 	return el.(skipElement).sameSkipInput(slot.committedInput)
 }
 
+func skipEvalVerifyKey(key skipSlotKey) string {
+	return "SkipEval:" + key.scope + "|" + key.parentKey.id + "#" + key.parentKey.path + "|" +
+		key.typ.String() + "|" + strconv.Itoa(key.index) + "|" + strconv.Itoa(int(key.depth))
+}
+
+func (b *builder) skipBaseValid(r builtComponent, found bool, scope string, dir LayoutDirection) bool {
+	return found && !r.dirty && r.scope == scope &&
+		(r.readDirection == LayoutDirectionAutomatic || r.readDirection == dir) &&
+		(!r.readTheme || themesEqual(r.theme, b.th))
+}
+
+func (b *builder) skipCanSkip(slot *skipSlot, r builtComponent, found bool, el Element, plan *observedPropPlan, scope string, dir LayoutDirection) bool {
+	return slot.committedValid && b.skipBaseValid(r, found, scope, dir) &&
+		skipInputMatches(slot, r.output, el, plan) && b.skipEnvMatches(&slot.committedEnv, dir)
+}
+
 func (b *builder) runSkipSlot(slot *skipSlot, key skipSlotKey, el Element, plan *observedPropPlan, e *viewEntry, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
 	w := b.w
-	parentOutput := e.output
-	if b.componentOwner == owner {
-		parentOutput = b.componentOutputID
-	}
+	parentOutput := b.parentOutput(owner, e)
 
 	if w.verifying() {
+		stamp := verifyPureValue(w, skipEvalVerifyKey(key), func() localOutputStamp {
+			return localOutputStamp{}
+		})
+		evaluated := !w.verify.repaint && stamp.pass == w.passSeq
 		if slot == nil {
 			return b.buildComponent(&skipSlot{slotKey: key, propPlan: plan, active: el}, parent, owner, scope, ts, disabled)
 		}
 		r, found := e.comps[slot]
-		if found && !r.dirty && r.scope == scope &&
-			(r.readDirection == LayoutDirectionAutomatic || r.readDirection == ts.layoutDirection) &&
-			(!r.readTheme || themesEqual(r.theme, b.th)) {
-			if r.parentOutput == parentOutput {
-				// Parent did not re-render; real pass kept this slot without re-checking inputs.
-				return b.buildComponent(slot, parent, owner, scope, ts, disabled)
-			}
-			if slot.committedValid && skipInputMatches(slot, r.output, el, plan) && b.skipEnvMatches(&slot.committedEnv, ts.layoutDirection) {
-				r.parentOutput = parentOutput
+		if b.skipBaseValid(r, found, scope, ts.layoutDirection) {
+			if evaluated {
+				if b.skipCanSkip(slot, r, found, el, plan, scope, ts.layoutDirection) {
+					r.parentOutput = parentOutput
+					e.comps[slot] = r
+					return b.buildComponent(slot, parent, owner, scope, ts, disabled)
+				}
+				r.dirty = true
 				e.comps[slot] = r
+			} else if r.parentOutput == parentOutput {
 				return b.buildComponent(slot, parent, owner, scope, ts, disabled)
 			}
-			r.dirty = true
-			e.comps[slot] = r
 		}
 		return b.buildComponent(slot, parent, owner, scope, ts, disabled)
 	}
 
+	if w.verify != nil {
+		verifyPureValue(w, skipEvalVerifyKey(key), func() localOutputStamp {
+			return localOutputStamp{pass: w.passSeq, local: b.localCallbackGen}
+		})
+	}
+
 	fresh := false
 	if slot == nil {
-		if w.skipSlots == nil {
-			w.skipSlots = make(map[skipSlotKey]*skipSlot)
-		}
 		slot = &skipSlot{slotKey: key, propPlan: plan, active: el}
-		w.skipSlots[key] = slot
 		fresh = true
 	}
 
 	r, found := e.comps[slot]
-	canSkip := !fresh && slot.committedValid && found && !r.dirty && r.scope == scope &&
-		(r.readDirection == LayoutDirectionAutomatic || r.readDirection == ts.layoutDirection) &&
-		(!r.readTheme || themesEqual(r.theme, b.th)) &&
-		skipInputMatches(slot, r.output, el, plan) && b.skipEnvMatches(&slot.committedEnv, ts.layoutDirection)
+	canSkip := !fresh && b.skipCanSkip(slot, r, found, el, plan, scope, ts.layoutDirection)
 
 	if canSkip {
 		if w.verifyIncremental {
@@ -608,6 +632,10 @@ func (b *builder) runSkipSlot(slot *skipSlot, key skipSlotKey, el Element, plan 
 	slot.active = el
 	slot.stagedRebuilt = true
 	if fresh {
+		if w.skipSlots == nil {
+			w.skipSlots = make(map[skipSlotKey]*skipSlot)
+		}
+		w.skipSlots[key] = slot
 		slot.stagedFresh = true
 	}
 	slot.stagedEl = el

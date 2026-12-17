@@ -13,6 +13,7 @@ type verifyBuildTape struct {
 	memo       map[string]any
 	states     map[string]divStyleState
 	imageSizes map[*ImageData][][2]int
+	views      map[View]*viewEntry
 }
 
 func (w *windowRuntime) saveVerifyBuild(f *frame) {
@@ -70,15 +71,17 @@ type repaintVerification struct {
 	previous  *verifyPass
 	current   *verifyPass
 	changed   map[string]bool
+	initErr   error
 }
 
 func (w *windowRuntime) beginVerifyRepaint() *repaintVerification {
 	if !w.verifyIncremental {
 		return nil
 	}
+	shadow, initErr := w.verificationRepaintClone()
 	s := &repaintVerification{
-		w: w, shadow: w.verificationClone(), previous: w.verify,
-		current: newVerifyPass(), changed: make(map[string]bool),
+		w: w, shadow: shadow, previous: w.verify,
+		current: newVerifyPass(), changed: make(map[string]bool), initErr: initErr,
 	}
 	w.verify = s.current
 	return s
@@ -128,6 +131,9 @@ func (s *repaintVerification) finish(f *frame) error {
 	if s == nil {
 		return nil
 	}
+	if s.initErr != nil {
+		return s.initErr
+	}
 	w := s.w
 	base := w.presented.verifyBuild
 	if base == nil {
@@ -148,7 +154,7 @@ func (s *repaintVerification) finish(f *frame) error {
 			styles[id] = verifyCallValues(s.current.calls["state style:"+id])
 		}
 	}
-	merged := &verifyPass{calls: maps.Clone(base.calls), memo: maps.Clone(base.memo)}
+	merged := &verifyPass{repaint: true, calls: maps.Clone(base.calls), memo: maps.Clone(base.memo)}
 	if len(base.imageSizes) > 0 {
 		merged.imageSizes = make(map[*ImageData]*verifyImageSizeQueue, len(base.imageSizes))
 		for img, sizes := range base.imageSizes {
@@ -182,4 +188,31 @@ func (s *repaintVerification) finish(f *frame) error {
 	}
 	f.verifyBuild, f.verifyStyles = base, styles
 	return nil
+}
+
+func (w *windowRuntime) hasBlockingDirty() bool {
+	for _, e := range w.views {
+		if e == nil || !e.committed {
+			continue
+		}
+		if e.dirty {
+			return true
+		}
+		for _, r := range e.comps {
+			if r.dirty {
+				return true
+			}
+		}
+	}
+	for _, vr := range w.values.rows {
+		if vr == nil {
+			continue
+		}
+		for _, read := range vr.reads {
+			if read.source != nil && read.version != read.source.version {
+				return true
+			}
+		}
+	}
+	return false
 }

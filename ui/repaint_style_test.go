@@ -206,7 +206,7 @@ func TestDivStyleFallbackReusesEvaluatedTarget(t *testing.T) {
 }
 
 func TestRepaintFallbackRejectsStaleInputs(t *testing.T) {
-	for _, change := range []string{"source", "base", "theme", "state", "output"} {
+	for _, change := range []string{"source", "base", "theme", "state", "output", "localCallback"} {
 		t.Run(change, func(t *testing.T) {
 			calls := 0
 			d := Div().ID("x").HoverStyle(func(s *Style) { calls++; s.Width(80) })
@@ -231,6 +231,9 @@ func TestRepaintFallbackRejectsStaleInputs(t *testing.T) {
 				w.focus = "x"
 			case "output":
 				b.viewBuilds = []*viewBuildCache{{output: 1}}
+			case "localCallback":
+				b.localCallbackGen = 1
+				b.localOutputFlags = outputFresh
 			}
 			got := b.divStyle(d, n, w.states["x"])
 			if calls != 1 || got.width != px(80) || len(w.paintStyles) != 0 || len(w.verifyPaintFallback) != 0 || len(w.verify.calls["state style:x"]) != 1 {
@@ -238,6 +241,31 @@ func TestRepaintFallbackRejectsStaleInputs(t *testing.T) {
 			}
 		})
 	}
+	t.Run("unrelatedViewOutput", func(t *testing.T) {
+		calls := 0
+		d := Div().ID("x").HoverStyle(func(s *Style) { calls++; s.Width(80) })
+		ownerView := newView(func(*Cx) Element { return nil })
+		sibView := newView(func(*Cx) Element { return nil })
+		ownerEntry := &viewEntry{view: ownerView, output: 1}
+		sibEntry := &viewEntry{view: sibView, output: 5}
+		n := &node{nodeBuild: &nodeBuild{id: "x", owner: ownerView, sourceDiv: d}}
+		w := &windowRuntime{
+			views:               map[View]*viewEntry{ownerView: ownerEntry, sibView: sibEntry},
+			states:              map[string]*elemState{"x": {hovered: true}},
+			paintStyles:         make(map[string]preparedPaintStyle),
+			verifyPaintFallback: map[string][]verifyCall{"x": {{value: Style{}}}},
+			verify:              newVerifyPass(),
+		}
+		b := &builder{w: w, th: LightTheme(), viewBuilds: []*viewBuildCache{{output: 1}}}
+		w.paintStyles["x"] = preparedPaintStyle{
+			source: n.nodeBuild, outputs: 1, base: d.style, state: w.verifyStyleState(n), theme: b.th,
+			style: Style{width: px(80)},
+		}
+		got := b.divStyle(d, n, w.states["x"])
+		if calls != 0 || got.width != px(80) || len(w.paintStyles) != 1 || len(w.verify.calls["state style:x"]) != 1 {
+			t.Fatalf("unrelated view advance invalidated reusable paint style: calls=%d width=%v", calls, got.width)
+		}
+	})
 }
 
 func TestRepaintFallbackSizeChangeReplacesDeclaration(t *testing.T) {

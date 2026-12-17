@@ -80,9 +80,7 @@ func (b *builder) recordVectorIcon(n *node, binding vectorIconBinding) {
 }
 
 func (b *builder) markVectorIcons() {
-	for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasVectorIcons; i-- {
-		b.viewBuilds[i].hasVectorIcons = true
-	}
+	b.markBuildFlag(viewBuildHasVectorIcons)
 }
 
 func (f *frame) addVectorIconBinding(binding vectorIconBinding) {
@@ -93,7 +91,7 @@ func (f *frame) addVectorIconBinding(binding vectorIconBinding) {
 }
 
 func (b *builder) shareVectorIcons(c *viewBuildCache) {
-	if !c.hasVectorIcons {
+	if !c.hasFlag(viewBuildHasVectorIcons) {
 		return
 	}
 	for _, binding := range c.vectorIcons {

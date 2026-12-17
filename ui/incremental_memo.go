@@ -155,7 +155,7 @@ func (b *builder) buildMemo(d *DivElement, parent *node, owner View, scope strin
 	}
 	var memo *elemMemo
 	if n != nil && m.safe {
-		memo = &elemMemo{in: in, reads: slices.Clone(reads), used: b.w.passSeq, el: d, output: b.output()}
+		memo = &elemMemo{in: in, reads: slices.Clone(reads), used: b.w.passSeq, el: d, output: b.elementOutput()}
 		if len(inner) != 0 {
 			memo.inner = slices.Clone(inner)
 		}
@@ -209,7 +209,7 @@ func (b *builder) reuseMemo(d *DivElement, parent *node, owner View, scope strin
 	if m.used == w.passSeq || !m.in.equal(in) {
 		return nil, false
 	}
-	out := b.output()
+	out := b.elementOutput()
 	if d == m.el {
 		// Within one Render output the element is unchanged, as view builds
 		// assume (D106). A later Render may return it changed in place.
@@ -371,6 +371,9 @@ func noStateStyles(s *stateStyles) bool {
 }
 
 func memoDiv(d *DivElement) bool {
+	if d.flags&divLocalChildren != 0 {
+		return false
+	}
 	if d.style.elevationValue() != ElevationNone && d.style.set[0]&sTransition != 0 && d.style.transition > 0 {
 		return false
 	}

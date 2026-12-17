@@ -288,7 +288,7 @@ func (c *CalendarElement) lowerControl(b *builder, owner View, scope string, dir
 		row.attrs().grid = &gridSemantics{rowIndex: rowIndex}
 		for column := range 7 {
 			day := month.AddDays(week*7 + column - offset)
-			cell := c.dayCell(w, th, str, owner, full, direction, storage, dates, state, day, today, month, cellSize, disabled)
+			cell := c.dayCell(b, th, str, owner, full, direction, storage, dates, state, day, today, month, cellSize, disabled)
 			cell.attrs().grid = &gridSemantics{rowIndex: rowIndex, columnIndex: new(column)}
 			row.Child(cell)
 		}
@@ -298,9 +298,10 @@ func (c *CalendarElement) lowerControl(b *builder, owner View, scope string, dir
 	return root
 }
 
-func (c *CalendarElement) dayCell(w *windowRuntime, th *Theme, str *Strings, owner View, full string,
+func (c *CalendarElement) dayCell(b *builder, th *Theme, str *Strings, owner View, full string,
 	direction LayoutDirection, storage *elemState, dates cldr.DateData, state calendarState,
 	day, today, month Date, size float32, disabled bool) *DivElement {
+	w := b.w
 	cell := Div().Role(RoleGridCell).Size(size).Shrink(0).AlignItems(Center).JustifyContent(Center).
 		Radius(pillRadius).TextColor(th.Text)
 	if day.IsZero() {
@@ -366,8 +367,8 @@ func (c *CalendarElement) dayCell(w *windowRuntime, th *Theme, str *Strings, own
 	if c.dayContent == nil {
 		return cell.Child(Text(strconv.Itoa(day.Day())))
 	}
-	cx := &Cx{w: w, view: owner, scope: id, scoped: true, direction: direction, th: th}
-	return cell.Child(verifyValue(w, "calendar day:"+id, func() Element {
+	cx := b.scopedCallbackContext(owner, id, direction, th, false)
+	return cell.localChild(verifyValue(w, "calendar day:"+id, func() Element {
 		return c.dayContent(cx, day, dayState)
 	}))
 }

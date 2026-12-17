@@ -142,6 +142,12 @@ func snapTrayPanelFitHeight(measured, minH, maxH float32) float32 {
 // Invalid options keep the current panel unchanged, report to OnError, and
 // return the error. Must be called on the UI thread.
 func (t *Tray) SetPanel(opts *TrayPanelOptions) error {
+	if t == nil {
+		return nil
+	}
+	if !t.app.checkCanMutateLifecycle("Tray.SetPanel") {
+		return nil
+	}
 	if opts != nil && t.app.closingOrFatal() {
 		err := errors.New("ui: Tray.SetPanel: application is quitting")
 		t.app.reportError(err)
@@ -187,6 +193,12 @@ func (t *Tray) SetPanel(opts *TrayPanelOptions) error {
 // open re-aligns and focuses the panel without firing OnOpenChange again. It is
 // a no-op when no panel is configured or the tray is closed.
 func (t *Tray) OpenPanel() {
+	if t == nil {
+		return
+	}
+	if !t.app.checkCanMutateLifecycle("Tray.OpenPanel") {
+		return
+	}
 	if t.closed || t.panel == nil {
 		return
 	}
@@ -196,6 +208,12 @@ func (t *Tray) OpenPanel() {
 // ClosePanel hides the tray's popup panel while preserving its View and
 // element state. It is a no-op when closed or without a panel.
 func (t *Tray) ClosePanel() {
+	if t == nil {
+		return
+	}
+	if !t.app.checkCanMutateLifecycle("Tray.ClosePanel") {
+		return
+	}
 	if t.closed || t.panel == nil {
 		return
 	}
@@ -204,6 +222,12 @@ func (t *Tray) ClosePanel() {
 
 // TogglePanel opens the tray's popup panel when closed and closes it when open.
 func (t *Tray) TogglePanel() {
+	if t == nil {
+		return
+	}
+	if !t.app.checkCanMutateLifecycle("Tray.TogglePanel") {
+		return
+	}
 	t.togglePanelAt(t.activeAnchor)
 }
 
@@ -519,13 +543,22 @@ func (p *trayPanel) handleFitResize(targetH float32) bool {
 	w := p.rt
 	if p.fitBurstCount >= trayPanelFitMaxResizesPerBurst {
 		p.fitOscillationLocked = true
-		w.app.reportError(errors.New("ui: tray panel FitContent height did not stabilize; keeping current height"))
+		err := errors.New("ui: tray panel FitContent height did not stabilize; keeping current height")
+		if w.building || w.interPass != nil || w.producingFrame {
+			w.deferError(err)
+		} else {
+			w.app.reportError(err)
+		}
 		return false
 	}
 	p.fitBurstCount++
 	prevW, prevH := w.width, w.height
 	needs := w.needsFrame
 	p.applyFittedSize(p.opts.Width, targetH)
+	if p.destroyed || w.closed {
+		w.needsFrame = false
+		return false
+	}
 	w.needsFrame = needs
 	if absDiff(w.height, targetH) > trayPanelFitHeightEpsilon {
 		p.fitConstrained = true
@@ -605,6 +638,7 @@ func (p *trayPanel) ensureRuntime() bool {
 		tps, ok := a.plat.(platform.TrayPanelSupport)
 		if !ok {
 			w.closed = true
+			w.clearComponentLifecycleOnClose()
 			a.reportError(fmt.Errorf("ui: open tray panel: %w", platform.ErrUnsupported))
 			return false
 		}
@@ -615,6 +649,7 @@ func (p *trayPanel) ensureRuntime() bool {
 		}, (*platformHandler)(w))
 		if err != nil {
 			w.closed = true
+			w.clearComponentLifecycleOnClose()
 			a.reportError(fmt.Errorf("ui: open tray panel: %w", err))
 			return false
 		}

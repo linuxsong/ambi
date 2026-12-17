@@ -5,6 +5,7 @@ package metalnative
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -14,208 +15,111 @@ import (
 
 var _ webgpu.RenderDevice = (*Device)(nil)
 
-type resourceKind uint8
-
-const (
-	resBuffer resourceKind = iota + 1
-	resTexture
-	resTextureView
-	resSampler
-	resShaderModule
-	resBindGroupLayout
-	resPipelineLayout
-	resBindGroup
-	resRenderPipeline
-	resCommandEncoder
-	resCommandBuffer
-	resRenderPassEncoder
-)
-
-var resourceKindNames = [...]string{
-	resBuffer:            "Buffer",
-	resTexture:           "Texture",
-	resTextureView:       "TextureView",
-	resSampler:           "Sampler",
-	resShaderModule:      "ShaderModule",
-	resBindGroupLayout:   "BindGroupLayout",
-	resPipelineLayout:    "PipelineLayout",
-	resBindGroup:         "BindGroup",
-	resRenderPipeline:    "RenderPipeline",
-	resCommandEncoder:    "CommandEncoder",
-	resCommandBuffer:     "CommandBuffer",
-	resRenderPassEncoder: "RenderPassEncoder",
+type deferredObj struct {
+	seq uint64
+	obj uintptr
 }
-
-func (k resourceKind) String() string {
-	if int(k) < len(resourceKindNames) && resourceKindNames[k] != "" {
-		return resourceKindNames[k]
-	}
-	return "Resource"
-}
-
-type managedRes interface {
-	header() *resHeader
-	destroyMetal(d *Device)
-}
-
-type resHeader struct {
-	id            uint64
-	kind          resourceKind
-	refCount      int32
-	released      bool
-	deferred      bool
-	lastSubmitSeq uint64
-	lastEncID     uint64
-	label         string
-}
-
-func (h *resHeader) header() *resHeader { return h }
 
 type bufferRes struct {
-	resHeader
-	mtlBuf         uintptr
-	contents       unsafe.Pointer
-	size           uint64
-	backingSize    uint64
-	usage          webgpu.BufferUsage
-	mappedCount    uint32
-	releaseOnUnmap bool
-}
-
-func (b *bufferRes) destroyMetal(d *Device) {
-	d.rt.release(b.mtlBuf)
-	b.mtlBuf, b.contents = 0, nil
+	mtlBuf        uintptr
+	contents      unsafe.Pointer
+	size          uint64
+	usage         webgpu.BufferUsage
+	lastSubmitSeq uint64
+	mappedCount   uint32
+	released      bool
 }
 
 type textureRes struct {
-	resHeader
 	mtlTex        uintptr
 	width, height uint32
 	format        webgpu.TextureFormat
 	bpp           uint64
 	usage         webgpu.TextureUsage
-}
-
-func (t *textureRes) destroyMetal(d *Device) {
-	d.rt.release(t.mtlTex)
-	t.mtlTex = 0
+	lastSubmitSeq uint64
 }
 
 type textureViewRes struct {
-	resHeader
-	tex *textureRes
-}
-
-func (v *textureViewRes) destroyMetal(d *Device) {
-	decRefPtr(d, v.tex)
-	v.tex = nil
+	tex    *textureRes
+	mtlTex uintptr // retained reference to tex.mtlTex
 }
 
 type samplerRes struct {
-	resHeader
-	mtlSamp uintptr
-	nearest bool
-}
-
-func (s *samplerRes) destroyMetal(d *Device) {
-	d.rt.release(s.mtlSamp)
-	s.mtlSamp = 0
+	mtlSamp       uintptr
+	lastSubmitSeq uint64
 }
 
 type shaderModuleRes struct {
-	resHeader
 	mtlLib uintptr
 	spec   shaderModuleSpec
 }
 
-func (m *shaderModuleRes) destroyMetal(d *Device) {
-	d.rt.release(m.mtlLib)
-	m.mtlLib = 0
-}
-
 type bindGroupLayoutRes struct {
-	resHeader
 	entries []webgpu.BindGroupLayoutEntry
 }
 
-func (*bindGroupLayoutRes) destroyMetal(*Device) {}
-
 type pipelineLayoutRes struct {
-	resHeader
 	groups []*bindGroupLayoutRes
-}
-
-func (pl *pipelineLayoutRes) destroyMetal(d *Device) {
-	for _, g := range pl.groups {
-		decRefPtr(d, g)
-	}
-	pl.groups = nil
 }
 
 type boundEntry struct {
 	binding    uint32
 	visibility webgpu.ShaderStage
-	buf        *bufferRes
+	mtlObj     uintptr // retained MTLBuffer / MTLTexture / MTLSamplerState
 	offset     uint64
-	size       uint64
-	texView    *textureViewRes
-	sampler    *samplerRes
+	seqPtr     *uint64 // points to underlying buffer/texture/sampler lastSubmitSeq
 }
 
 type bindGroupRes struct {
-	resHeader
-	layout  *bindGroupLayoutRes
-	entries []boundEntry
-}
-
-func (bg *bindGroupRes) destroyMetal(d *Device) {
-	for i := range bg.entries {
-		e := &bg.entries[i]
-		decRefPtr(d, e.buf)
-		decRefPtr(d, e.texView)
-		decRefPtr(d, e.sampler)
-	}
-	bg.entries = nil
-	decRefPtr(d, bg.layout)
-	bg.layout = nil
+	layout        *bindGroupLayoutRes
+	entries       []boundEntry
+	lastSubmitSeq uint64
 }
 
 type pipelineRes struct {
-	resHeader
 	mtlPipe           uintptr
 	layout            *pipelineLayoutRes
 	inferredGroups    [][]webgpu.BindGroupLayoutEntry
-	shader            *shaderModuleRes
+	spec              shaderModuleSpec
 	arrayStride       uint64
 	needsVertexBuffer bool
 	vertexBufferIndex uint32
 	colorFormat       webgpu.TextureFormat
-}
-
-func (p *pipelineRes) destroyMetal(d *Device) {
-	d.rt.release(p.mtlPipe)
-	p.mtlPipe = 0
-	decRefPtr(d, p.layout)
-	decRefPtr(d, p.shader)
-	p.layout, p.shader = nil, nil
+	lastSubmitSeq     uint64
 }
 
 type encoderRes struct {
-	resHeader
-	mtlCmdBuf  uintptr
-	finished   bool
-	activePass *renderPassRes
-	inlineRefs [32]managedRes
-	refs       []managedRes
+	mtlCmdBuf     uintptr
+	finished      bool
+	activePass    *renderPassRes
+	inlineTouched [64]*uint64
+	touched       []*uint64
+	touchedSet    map[*uint64]struct{}
 }
 
-func (e *encoderRes) trackRef(d *Device, r managedRes) {
-	if r == nil || r.header().lastEncID == e.id {
+func (e *encoderRes) touch(seqPtr *uint64) {
+	if seqPtr == nil {
 		return
 	}
-	r.header().lastEncID = e.id
-	d.incRefLocked(r)
-	e.refs = append(e.refs, r)
+	if e.touchedSet != nil {
+		if _, ok := e.touchedSet[seqPtr]; ok {
+			return
+		}
+		e.touchedSet[seqPtr] = struct{}{}
+		e.touched = append(e.touched, seqPtr)
+		return
+	}
+	if slices.Contains(e.touched, seqPtr) {
+		return
+	}
+	if len(e.touched) == len(e.inlineTouched) {
+		e.touchedSet = make(map[*uint64]struct{}, len(e.touched)+16)
+		for _, p := range e.touched {
+			e.touchedSet[p] = struct{}{}
+		}
+		e.touchedSet[seqPtr] = struct{}{}
+	}
+	e.touched = append(e.touched, seqPtr)
 }
 
 func (e *encoderRes) closeActivePassLocked(d *Device) {
@@ -225,41 +129,24 @@ func (e *encoderRes) closeActivePassLocked(d *Device) {
 	}
 	e.activePass = nil
 	delete(d.handles, rp.id)
-	rp.released = true
-	rp.destroyMetal(d)
-}
-
-func (e *encoderRes) releaseAllRefsLocked(d *Device) {
-	d.decRefsLocked(e.refs)
-	e.refs = e.inlineRefs[:0]
-}
-
-func (e *encoderRes) destroyMetal(d *Device) {
-	e.closeActivePassLocked(d)
-	d.rt.release(e.mtlCmdBuf)
-	e.mtlCmdBuf = 0
-	e.releaseAllRefsLocked(d)
+	if rp.mtlEnc != 0 {
+		d.rt.msgVoid(rp.mtlEnc, d.rt.selEndEncoding)
+		d.rt.release(rp.mtlEnc)
+		rp.mtlEnc = 0
+	}
 }
 
 type cmdBufRes struct {
-	resHeader
-	mtlCmdBuf uintptr
-	submitted bool
-	refs      []managedRes
-}
-
-func (c *cmdBufRes) destroyMetal(d *Device) {
-	d.rt.release(c.mtlCmdBuf)
-	c.mtlCmdBuf = 0
-	d.decRefsLocked(c.refs)
-	c.refs = nil
+	mtlCmdBuf     uintptr
+	submitted     bool
+	touched       []*uint64
+	lastSubmitSeq uint64
 }
 
 type renderPassRes struct {
-	resHeader
+	id                uint64
 	enc               *encoderRes
 	mtlEnc            uintptr
-	targetView        *textureViewRes
 	rtWidth, rtHeight uint32
 	rtFormat          webgpu.TextureFormat
 
@@ -273,23 +160,6 @@ type renderPassRes struct {
 	appliedGroups  [2]*bindGroupRes
 	appliedVBuf    *bufferRes
 	appliedVBufOff uint64
-}
-
-func (rp *renderPassRes) destroyMetal(d *Device) {
-	if rp.mtlEnc != 0 {
-		d.rt.msgVoid(rp.mtlEnc, d.rt.selEndEncoding)
-		d.rt.release(rp.mtlEnc)
-		rp.mtlEnc = 0
-	}
-	decRefPtr(d, rp.targetView)
-	rp.targetView = nil
-	if rp.enc != nil {
-		if rp.enc.activePass == rp {
-			rp.enc.activePass = nil
-		}
-		decRefPtr(d, rp.enc)
-		rp.enc = nil
-	}
 }
 
 type mappedReadNode struct {
@@ -316,16 +186,14 @@ type Device struct {
 	closed  bool
 
 	nextHandle uint64
-	handles    map[uint64]managedRes
+	handles    map[uint64]any
 
 	nextSeq      uint64
 	completedSeq uint64
-	pending      uintptr
+	pending      uintptr // retained MTLCommandBuffer currently in flight
 	pendingSeq   uint64
-	pendingCmd   *cmdBufRes
-	pendingRefs  []managedRes
 
-	deferred []managedRes
+	deferred []deferredObj
 	reading  *mappedReadNode
 
 	leakedOnClose  int
@@ -341,7 +209,7 @@ func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, info webgpu.AdapterIn
 		report:     rep,
 		maxBuf:     maxBuf,
 		nextHandle: 1,
-		handles:    make(map[uint64]managedRes, 64),
+		handles:    make(map[uint64]any, 64),
 		nextSeq:    1,
 	}
 }
@@ -414,111 +282,130 @@ func (d *Device) unusableLocked() bool {
 	return d.closed || d.closing || d.lost.Load() || d.Fault() != nil
 }
 
-func (d *Device) registerLocked(kind resourceKind, label string, r managedRes) uint64 {
+func (d *Device) registerLocked(v any) uint64 {
 	id := d.nextHandle
 	d.nextHandle++
-	h := r.header()
-	h.id, h.kind, h.refCount, h.label = id, kind, 1, label
-	d.handles[id] = r
+	d.handles[id] = v
 	return id
 }
 
-func (d *Device) lookupLocked(id uint64, kind resourceKind) (managedRes, bool) {
-	if id == 0 {
-		return nil, false
-	}
-	r, ok := d.handles[id]
-	if !ok || r.header().kind != kind || r.header().released {
-		return nil, false
-	}
-	return r, true
-}
-
-func lookupRes[T managedRes](d *Device, id uint64, kind resourceKind, op string) (T, bool) {
+func lookup[T any](d *Device, id uint64, op string) (T, bool) {
 	var zero T
-	r, ok := d.lookupLocked(id, kind)
-	if !ok {
-		d.failValidation("%s invalid %s handle %d", op, kind, id)
+	if id == 0 {
+		d.failValidation("%s invalid handle 0", op)
 		return zero, false
 	}
-	return r.(T), true
-}
-
-func (d *Device) incRefLocked(r managedRes) {
-	if r != nil {
-		r.header().refCount++
+	v, ok := d.handles[id]
+	if !ok {
+		d.failValidation("%s invalid or released handle %d", op, id)
+		return zero, false
 	}
-}
-
-func decRefPtr[T interface {
-	comparable
-	managedRes
-}](d *Device, r T) {
-	var zero T
-	if r != zero {
-		d.decRefLocked(r)
+	res, ok := v.(T)
+	if !ok {
+		d.failValidation("%s handle %d has mismatched type", op, id)
+		return zero, false
 	}
+	return res, true
 }
 
-func (d *Device) decRefLocked(r managedRes) {
-	if r == nil {
+func (d *Device) deferReleaseLocked(obj uintptr, seq uint64) {
+	if obj == 0 {
 		return
 	}
-	h := r.header()
-	if h.refCount <= 0 {
+	if seq > d.completedSeq && !d.closed {
+		d.deferred = append(d.deferred, deferredObj{seq: seq, obj: obj})
 		return
 	}
-	h.refCount--
-	if h.refCount == 0 {
-		d.finalizeZeroRefLocked(r)
-	}
+	d.rt.release(obj)
 }
 
-func (d *Device) decRefsLocked(refs []managedRes) {
-	for _, r := range refs {
-		d.decRefLocked(r)
-	}
-}
-
-func (d *Device) finalizeZeroRefLocked(r managedRes) {
-	h := r.header()
-	if b, ok := r.(*bufferRes); ok && b.mappedCount > 0 {
-		b.releaseOnUnmap = true
-		return
-	}
-	if h.lastSubmitSeq > d.completedSeq && !d.closed {
-		if !h.deferred {
-			h.deferred = true
-			d.deferred = append(d.deferred, r)
+func (d *Device) flushDeferredLocked(force bool) {
+	kept := d.deferred[:0]
+	for _, item := range d.deferred {
+		if force || item.seq <= d.completedSeq {
+			d.rt.release(item.obj)
+		} else {
+			kept = append(kept, item)
 		}
-		return
 	}
-	h.deferred = false
-	r.destroyMetal(d)
+	d.deferred = kept
 }
 
-func (d *Device) releaseHandle(id uint64, kind resourceKind) {
+func (d *Device) releaseResourceLocked(v any) {
+	switch r := v.(type) {
+	case *bufferRes:
+		r.released = true
+		if r.mappedCount == 0 {
+			d.deferReleaseLocked(r.mtlBuf, r.lastSubmitSeq)
+			r.mtlBuf, r.contents = 0, nil
+		}
+	case *textureRes:
+		d.deferReleaseLocked(r.mtlTex, r.lastSubmitSeq)
+		r.mtlTex = 0
+	case *textureViewRes:
+		var seq uint64
+		if r.tex != nil {
+			seq = r.tex.lastSubmitSeq
+		}
+		d.deferReleaseLocked(r.mtlTex, seq)
+		r.mtlTex = 0
+	case *samplerRes:
+		d.deferReleaseLocked(r.mtlSamp, r.lastSubmitSeq)
+		r.mtlSamp = 0
+	case *shaderModuleRes:
+		d.rt.release(r.mtlLib)
+		r.mtlLib = 0
+	case *bindGroupRes:
+		for i := range r.entries {
+			seq := r.lastSubmitSeq
+			if r.entries[i].seqPtr != nil && *r.entries[i].seqPtr > seq {
+				seq = *r.entries[i].seqPtr
+			}
+			d.deferReleaseLocked(r.entries[i].mtlObj, seq)
+		}
+		r.entries = nil
+	case *pipelineRes:
+		d.deferReleaseLocked(r.mtlPipe, r.lastSubmitSeq)
+		r.mtlPipe = 0
+	case *encoderRes:
+		r.closeActivePassLocked(d)
+		d.rt.release(r.mtlCmdBuf)
+		r.mtlCmdBuf = 0
+	case *cmdBufRes:
+		d.deferReleaseLocked(r.mtlCmdBuf, r.lastSubmitSeq)
+		r.mtlCmdBuf = 0
+	case *renderPassRes:
+		if r.enc != nil {
+			r.enc.closeActivePassLocked(d)
+		}
+	}
+}
+
+func releaseTyped[T any](d *Device, id uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if (d.closed && !d.closing) || id == 0 {
 		return
 	}
-	r, ok := d.handles[id]
-	if !ok || r.header().kind != kind {
-		d.failValidation("release invalid or duplicate %s handle %d", kind, id)
+	v, ok := d.handles[id]
+	if !ok {
+		d.failValidation("release invalid or duplicate handle %d", id)
+		return
+	}
+	if _, ok := v.(T); !ok {
+		d.failValidation("release handle %d with wrong type", id)
 		return
 	}
 	delete(d.handles, id)
-	r.header().released = true
-	d.decRefLocked(r)
+	d.releaseResourceLocked(v)
 }
 
 func (d *Device) drainPendingLocked() {
 	if d.pending == 0 {
 		return
 	}
-	cb, seq, cmd, refs := d.pending, d.pendingSeq, d.pendingCmd, d.pendingRefs
-	d.pending, d.pendingSeq, d.pendingCmd, d.pendingRefs = 0, 0, nil, nil
+	cb, seq := d.pending, d.pendingSeq
+	d.pending, d.pendingSeq = 0, 0
 
 	d.rt.msgVoid(cb, d.rt.selWaitUntilCompleted)
 
@@ -553,41 +440,8 @@ func (d *Device) drainPendingLocked() {
 	if seq > d.completedSeq {
 		d.completedSeq = seq
 	}
-	d.decRefsLocked(refs)
-	decRefPtr(d, cmd)
+	d.rt.release(cb)
 	d.flushDeferredLocked(false)
-}
-
-func (d *Device) flushDeferredLocked(force bool) {
-	for {
-		progressed := false
-		kept := d.deferred[:0]
-		for _, r := range d.deferred {
-			if r == nil {
-				continue
-			}
-			h := r.header()
-			if h.refCount > 0 {
-				h.deferred = false
-				continue
-			}
-			if b, ok := r.(*bufferRes); ok && b.mappedCount > 0 {
-				kept = append(kept, r)
-				continue
-			}
-			if force || h.lastSubmitSeq <= d.completedSeq {
-				h.deferred = false
-				r.destroyMetal(d)
-				progressed = true
-			} else {
-				kept = append(kept, r)
-			}
-		}
-		d.deferred = kept
-		if !progressed {
-			break
-		}
-	}
 }
 
 func (d *Device) WaitIdle() {
@@ -620,29 +474,22 @@ func (d *Device) Close() {
 }
 
 func (d *Device) finishCloseLocked() {
-	order := [...]resourceKind{
-		resRenderPassEncoder, resCommandEncoder, resCommandBuffer,
-		resRenderPipeline, resBindGroup, resPipelineLayout, resBindGroupLayout,
-		resTextureView, resSampler, resShaderModule, resTexture, resBuffer,
-	}
-	for _, kind := range order {
-		for id, r := range d.handles {
-			if r.header().kind == kind {
-				d.leakedOnClose++
-				delete(d.handles, id)
-				h := r.header()
-				h.released, h.refCount = true, 0
-				r.destroyMetal(d)
+	// End any open render passes before releasing encoders and other leaked handles.
+	for id, v := range d.handles {
+		if rp, ok := v.(*renderPassRes); ok {
+			d.leakedOnClose++
+			delete(d.handles, id)
+			if rp.enc != nil {
+				rp.enc.closeActivePassLocked(d)
 			}
 		}
 	}
-	d.flushDeferredLocked(true)
-	for _, r := range d.deferred {
-		if r != nil {
-			r.header().deferred = false
-			r.destroyMetal(d)
-		}
+	for id, v := range d.handles {
+		d.leakedOnClose++
+		delete(d.handles, id)
+		d.releaseResourceLocked(v)
 	}
+	d.flushDeferredLocked(true)
 	d.deferred = nil
 	d.rt.release(d.queue)
 	d.rt.release(d.device)

@@ -56,11 +56,11 @@ func (d *Device) CreateBuffer(desc webgpu.BufferDescriptor) webgpu.Buffer {
 		d.recordFault(webgpu.StageDevice, fmt.Errorf("metal: newBufferWithLength(%d) returned nil", allocSize))
 		return 0
 	}
-	b := &bufferRes{mtlBuf: mtlBuf, size: desc.Size, backingSize: allocSize, usage: desc.Usage}
+	b := &bufferRes{mtlBuf: mtlBuf, size: desc.Size, usage: desc.Usage}
 	if opts == mtlResourceStorageModeShared {
 		b.contents = d.rt.msgPtr(mtlBuf, d.rt.selContents)
 	}
-	return webgpu.Buffer(d.registerLocked(resBuffer, desc.Label, b))
+	return webgpu.Buffer(d.registerLocked(b))
 }
 
 func (d *Device) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
@@ -115,8 +115,9 @@ func (d *Device) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
 			desc.Size.Width, desc.Size.Height, desc.Format))
 		return 0
 	}
-	t := &textureRes{mtlTex: mtlTex, width: desc.Size.Width, height: desc.Size.Height, format: desc.Format, bpp: bpp, usage: desc.Usage}
-	return webgpu.Texture(d.registerLocked(resTexture, desc.Label, t))
+	return webgpu.Texture(d.registerLocked(&textureRes{
+		mtlTex: mtlTex, width: desc.Size.Width, height: desc.Size.Height, format: desc.Format, bpp: bpp, usage: desc.Usage,
+	}))
 }
 
 func (d *Device) CreateTextureView(texture webgpu.Texture) webgpu.TextureView {
@@ -125,12 +126,11 @@ func (d *Device) CreateTextureView(texture webgpu.Texture) webgpu.TextureView {
 	if d.unusableLocked() {
 		return 0
 	}
-	tex, ok := lookupRes[*textureRes](d, uint64(texture), resTexture, "CreateTextureView")
+	tex, ok := lookup[*textureRes](d, uint64(texture), "CreateTextureView")
 	if !ok {
 		return 0
 	}
-	d.incRefLocked(tex)
-	return webgpu.TextureView(d.registerLocked(resTextureView, tex.label, &textureViewRes{tex: tex}))
+	return webgpu.TextureView(d.registerLocked(&textureViewRes{tex: tex, mtlTex: d.rt.retain(tex.mtlTex)}))
 }
 
 func (d *Device) CreateSampler(desc webgpu.SamplerDescriptor) webgpu.Sampler {
@@ -162,7 +162,7 @@ func (d *Device) CreateSampler(desc webgpu.SamplerDescriptor) webgpu.Sampler {
 		d.recordFault(webgpu.StageDevice, fmt.Errorf("metal: newSamplerStateWithDescriptor failed"))
 		return 0
 	}
-	return webgpu.Sampler(d.registerLocked(resSampler, desc.Label, &samplerRes{mtlSamp: mtlSamp, nearest: desc.Nearest}))
+	return webgpu.Sampler(d.registerLocked(&samplerRes{mtlSamp: mtlSamp}))
 }
 
 func (d *Device) CreateShaderModule(desc webgpu.ShaderModuleDescriptor) webgpu.ShaderModule {
@@ -194,7 +194,7 @@ func (d *Device) CreateShaderModule(desc webgpu.ShaderModuleDescriptor) webgpu.S
 		d.recordFault(webgpu.StageDevice, fmt.Errorf("metal: shader compilation failed: %s", compileErr))
 		return 0
 	}
-	return webgpu.ShaderModule(d.registerLocked(resShaderModule, desc.Label, &shaderModuleRes{mtlLib: mtlLib, spec: spec}))
+	return webgpu.ShaderModule(d.registerLocked(&shaderModuleRes{mtlLib: mtlLib, spec: spec}))
 }
 
 func (d *Device) CreateBindGroupLayout(desc webgpu.BindGroupLayoutDescriptor) webgpu.BindGroupLayout {
@@ -243,7 +243,7 @@ func (d *Device) CreateBindGroupLayout(desc webgpu.BindGroupLayoutDescriptor) we
 			return 0
 		}
 	}
-	return webgpu.BindGroupLayout(d.registerLocked(resBindGroupLayout, desc.Label, &bindGroupLayoutRes{entries: slices.Clone(entries)}))
+	return webgpu.BindGroupLayout(d.registerLocked(&bindGroupLayoutRes{entries: slices.Clone(entries)}))
 }
 
 func (d *Device) CreatePipelineLayout(desc webgpu.PipelineLayoutDescriptor) webgpu.PipelineLayout {
@@ -258,16 +258,13 @@ func (d *Device) CreatePipelineLayout(desc webgpu.PipelineLayoutDescriptor) webg
 	}
 	groups := make([]*bindGroupLayoutRes, desc.BindGroupLayoutCount)
 	for i := range groups {
-		g, ok := lookupRes[*bindGroupLayoutRes](d, uint64(desc.BindGroupLayouts[i]), resBindGroupLayout, "CreatePipelineLayout")
+		g, ok := lookup[*bindGroupLayoutRes](d, uint64(desc.BindGroupLayouts[i]), "CreatePipelineLayout")
 		if !ok {
 			return 0
 		}
 		groups[i] = g
 	}
-	for _, g := range groups {
-		d.incRefLocked(g)
-	}
-	return webgpu.PipelineLayout(d.registerLocked(resPipelineLayout, desc.Label, &pipelineLayoutRes{groups: groups}))
+	return webgpu.PipelineLayout(d.registerLocked(&pipelineLayoutRes{groups: groups}))
 }
 
 func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGroup {
@@ -276,7 +273,7 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 	if d.unusableLocked() {
 		return 0
 	}
-	layout, ok := lookupRes[*bindGroupLayoutRes](d, uint64(desc.Layout), resBindGroupLayout, "CreateBindGroup")
+	layout, ok := lookup[*bindGroupLayoutRes](d, uint64(desc.Layout), "CreateBindGroup")
 	if !ok {
 		return 0
 	}
@@ -301,8 +298,7 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 		}
 		le := layout.entries[leIdx]
 
-		kinds := boolInt(e.Buffer != 0) + boolInt(e.TextureView != 0) + boolInt(e.Sampler != 0)
-		if kinds != 1 {
+		if boolInt(e.Buffer != 0)+boolInt(e.TextureView != 0)+boolInt(e.Sampler != 0) != 1 {
 			d.failValidation("CreateBindGroup binding %d must specify exactly one resource", e.Binding)
 			return 0
 		}
@@ -310,7 +306,7 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 		be := boundEntry{binding: e.Binding, visibility: le.Visibility}
 		switch {
 		case le.Buffer != webgpu.BufferBindingNone:
-			buf, bok := lookupRes[*bufferRes](d, uint64(e.Buffer), resBuffer, "CreateBindGroup")
+			buf, bok := lookup[*bufferRes](d, uint64(e.Buffer), "CreateBindGroup")
 			if !bok {
 				return 0
 			}
@@ -322,14 +318,13 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 				d.failValidation("CreateBindGroup binding %d missing required buffer usage %#x", e.Binding, uint64(wantUsage))
 				return 0
 			}
-			bindSize, rok := d.validateBufferRangeLocked("CreateBindGroup", buf.size, e.Offset, e.Size, false)
-			if !rok {
+			if _, rok := d.validateBufferRangeLocked("CreateBindGroup", buf.size, e.Offset, e.Size, false); !rok {
 				return 0
 			}
-			be.buf, be.offset, be.size = buf, e.Offset, bindSize
+			be.mtlObj, be.offset, be.seqPtr = buf.mtlBuf, e.Offset, &buf.lastSubmitSeq
 
 		case le.TextureSample != webgpu.TextureSampleNone:
-			tv, vok := lookupRes[*textureViewRes](d, uint64(e.TextureView), resTextureView, "CreateBindGroup")
+			tv, vok := lookup[*textureViewRes](d, uint64(e.TextureView), "CreateBindGroup")
 			if !vok {
 				return 0
 			}
@@ -337,31 +332,23 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 				d.failValidation("CreateBindGroup binding %d texture lacks TextureUsageTextureBinding", e.Binding)
 				return 0
 			}
-			be.texView = tv
+			be.mtlObj, be.seqPtr = tv.mtlTex, &tv.tex.lastSubmitSeq
 
 		case le.Sampler != webgpu.SamplerBindingNone:
-			s, sok := lookupRes[*samplerRes](d, uint64(e.Sampler), resSampler, "CreateBindGroup")
+			s, sok := lookup[*samplerRes](d, uint64(e.Sampler), "CreateBindGroup")
 			if !sok {
 				return 0
 			}
-			be.sampler = s
+			be.mtlObj, be.seqPtr = s.mtlSamp, &s.lastSubmitSeq
 		}
 		resolved = append(resolved, be)
 	}
 
-	d.incRefLocked(layout)
+	// Retain underlying Metal objects only after every entry passes validation.
 	for i := range resolved {
-		if resolved[i].buf != nil {
-			d.incRefLocked(resolved[i].buf)
-		}
-		if resolved[i].texView != nil {
-			d.incRefLocked(resolved[i].texView)
-		}
-		if resolved[i].sampler != nil {
-			d.incRefLocked(resolved[i].sampler)
-		}
+		d.rt.retain(resolved[i].mtlObj)
 	}
-	return webgpu.BindGroup(d.registerLocked(resBindGroup, desc.Label, &bindGroupRes{layout: layout, entries: resolved}))
+	return webgpu.BindGroup(d.registerLocked(&bindGroupRes{layout: layout, entries: resolved}))
 }
 
 func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webgpu.RenderPipeline {
@@ -370,14 +357,14 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 	if d.unusableLocked() {
 		return 0
 	}
-	shader, ok := lookupRes[*shaderModuleRes](d, uint64(desc.Module), resShaderModule, "CreateRenderPipeline")
+	shader, ok := lookup[*shaderModuleRes](d, uint64(desc.Module), "CreateRenderPipeline")
 	if !ok {
 		return 0
 	}
 	var layout *pipelineLayoutRes
 	var inferredGroups [][]webgpu.BindGroupLayoutEntry
 	if desc.Layout != 0 {
-		layout, ok = lookupRes[*pipelineLayoutRes](d, uint64(desc.Layout), resPipelineLayout, "CreateRenderPipeline")
+		layout, ok = lookup[*pipelineLayoutRes](d, uint64(desc.Layout), "CreateRenderPipeline")
 		if !ok {
 			return 0
 		}
@@ -506,16 +493,11 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 		return 0
 	}
 
-	d.incRefLocked(shader)
-	if layout != nil {
-		d.incRefLocked(layout)
-	}
-	p := &pipelineRes{
-		mtlPipe: mtlPipe, layout: layout, inferredGroups: inferredGroups, shader: shader,
+	return webgpu.RenderPipeline(d.registerLocked(&pipelineRes{
+		mtlPipe: mtlPipe, layout: layout, inferredGroups: inferredGroups, spec: shader.spec,
 		arrayStride: desc.ArrayStride, needsVertexBuffer: needsVBuf,
 		vertexBufferIndex: shader.spec.vertexBufferIndex, colorFormat: desc.Format,
-	}
-	return webgpu.RenderPipeline(d.registerLocked(resRenderPipeline, desc.Label, p))
+	}))
 }
 
 func boolInt(b bool) int {
@@ -525,26 +507,26 @@ func boolInt(b bool) int {
 	return 0
 }
 
-func (d *Device) ReleaseBuffer(h webgpu.Buffer)           { d.releaseHandle(uint64(h), resBuffer) }
-func (d *Device) ReleaseTexture(h webgpu.Texture)         { d.releaseHandle(uint64(h), resTexture) }
-func (d *Device) ReleaseTextureView(h webgpu.TextureView) { d.releaseHandle(uint64(h), resTextureView) }
-func (d *Device) ReleaseSampler(h webgpu.Sampler)         { d.releaseHandle(uint64(h), resSampler) }
+func (d *Device) ReleaseBuffer(h webgpu.Buffer)   { releaseTyped[*bufferRes](d, uint64(h)) }
+func (d *Device) ReleaseTexture(h webgpu.Texture) { releaseTyped[*textureRes](d, uint64(h)) }
+func (d *Device) ReleaseTextureView(h webgpu.TextureView) {
+	releaseTyped[*textureViewRes](d, uint64(h))
+}
+func (d *Device) ReleaseSampler(h webgpu.Sampler) { releaseTyped[*samplerRes](d, uint64(h)) }
 func (d *Device) ReleaseShaderModule(h webgpu.ShaderModule) {
-	d.releaseHandle(uint64(h), resShaderModule)
+	releaseTyped[*shaderModuleRes](d, uint64(h))
 }
 func (d *Device) ReleaseRenderPipeline(h webgpu.RenderPipeline) {
-	d.releaseHandle(uint64(h), resRenderPipeline)
+	releaseTyped[*pipelineRes](d, uint64(h))
 }
 func (d *Device) ReleaseBindGroupLayout(h webgpu.BindGroupLayout) {
-	d.releaseHandle(uint64(h), resBindGroupLayout)
+	releaseTyped[*bindGroupLayoutRes](d, uint64(h))
 }
 func (d *Device) ReleasePipelineLayout(h webgpu.PipelineLayout) {
-	d.releaseHandle(uint64(h), resPipelineLayout)
+	releaseTyped[*pipelineLayoutRes](d, uint64(h))
 }
-func (d *Device) ReleaseBindGroup(h webgpu.BindGroup) { d.releaseHandle(uint64(h), resBindGroup) }
+func (d *Device) ReleaseBindGroup(h webgpu.BindGroup) { releaseTyped[*bindGroupRes](d, uint64(h)) }
 func (d *Device) ReleaseCommandEncoder(h webgpu.CommandEncoder) {
-	d.releaseHandle(uint64(h), resCommandEncoder)
+	releaseTyped[*encoderRes](d, uint64(h))
 }
-func (d *Device) ReleaseCommandBuffer(h webgpu.CommandBuffer) {
-	d.releaseHandle(uint64(h), resCommandBuffer)
-}
+func (d *Device) ReleaseCommandBuffer(h webgpu.CommandBuffer) { releaseTyped[*cmdBufRes](d, uint64(h)) }

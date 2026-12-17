@@ -11,7 +11,7 @@ import (
 )
 
 func (d *Device) lookupOpenEncoderLocked(encoder webgpu.CommandEncoder, op string) (*encoderRes, bool) {
-	enc, ok := lookupRes[*encoderRes](d, uint64(encoder), resCommandEncoder, op)
+	enc, ok := lookup[*encoderRes](d, uint64(encoder), op)
 	if !ok {
 		return nil, false
 	}
@@ -23,7 +23,7 @@ func (d *Device) lookupOpenEncoderLocked(encoder webgpu.CommandEncoder, op strin
 }
 
 func (d *Device) lookupActivePassLocked(pass webgpu.RenderPassEncoder, op string) (*renderPassRes, bool) {
-	rp, ok := lookupRes[*renderPassRes](d, uint64(pass), resRenderPassEncoder, op)
+	rp, ok := lookup[*renderPassRes](d, uint64(pass), op)
 	if !ok {
 		return nil, false
 	}
@@ -92,7 +92,7 @@ func (d *Device) WriteBuffer(buffer webgpu.Buffer, offset uint64, data []byte) {
 	if d.unusableLocked() {
 		return
 	}
-	buf, ok := lookupRes[*bufferRes](d, uint64(buffer), resBuffer, "WriteBuffer")
+	buf, ok := lookup[*bufferRes](d, uint64(buffer), "WriteBuffer")
 	if !ok {
 		return
 	}
@@ -124,7 +124,7 @@ func (d *Device) WriteTexture(destination webgpu.TextureCopy, data []byte, layou
 	if d.unusableLocked() {
 		return
 	}
-	tex, ok := lookupRes[*textureRes](d, uint64(destination.Texture), resTexture, "WriteTexture")
+	tex, ok := lookup[*textureRes](d, uint64(destination.Texture), "WriteTexture")
 	if !ok {
 		return
 	}
@@ -171,8 +171,8 @@ func (d *Device) CreateCommandEncoder() webgpu.CommandEncoder {
 		return 0
 	}
 	enc := &encoderRes{mtlCmdBuf: cb}
-	enc.refs = enc.inlineRefs[:0]
-	return webgpu.CommandEncoder(d.registerLocked(resCommandEncoder, "encoder", enc))
+	enc.touched = enc.inlineTouched[:0]
+	return webgpu.CommandEncoder(d.registerLocked(enc))
 }
 
 func (d *Device) CopyTextureToTexture(encoder webgpu.CommandEncoder, source, destination webgpu.TextureCopy, size webgpu.Extent3D) {
@@ -185,11 +185,11 @@ func (d *Device) CopyTextureToTexture(encoder webgpu.CommandEncoder, source, des
 	if !ok {
 		return
 	}
-	srcTex, ok := lookupRes[*textureRes](d, uint64(source.Texture), resTexture, "CopyTextureToTexture")
+	srcTex, ok := lookup[*textureRes](d, uint64(source.Texture), "CopyTextureToTexture")
 	if !ok {
 		return
 	}
-	dstTex, ok := lookupRes[*textureRes](d, uint64(destination.Texture), resTexture, "CopyTextureToTexture")
+	dstTex, ok := lookup[*textureRes](d, uint64(destination.Texture), "CopyTextureToTexture")
 	if !ok {
 		return
 	}
@@ -219,8 +219,8 @@ func (d *Device) CopyTextureToTexture(encoder webgpu.CommandEncoder, source, des
 		return
 	}
 
-	enc.trackRef(d, srcTex)
-	enc.trackRef(d, dstTex)
+	enc.touch(&srcTex.lastSubmitSeq)
+	enc.touch(&dstTex.lastSubmitSeq)
 	d.runBlitLocked(enc, func(blit uintptr) {
 		sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y)}
 		sSize := mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1}
@@ -243,11 +243,11 @@ func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgp
 	if !ok {
 		return
 	}
-	srcTex, ok := lookupRes[*textureRes](d, uint64(source.Texture), resTexture, "CopyTextureToBuffer")
+	srcTex, ok := lookup[*textureRes](d, uint64(source.Texture), "CopyTextureToBuffer")
 	if !ok {
 		return
 	}
-	dstBuf, ok := lookupRes[*bufferRes](d, uint64(destination.Buffer), resBuffer, "CopyTextureToBuffer")
+	dstBuf, ok := lookup[*bufferRes](d, uint64(destination.Buffer), "CopyTextureToBuffer")
 	if !ok {
 		return
 	}
@@ -263,8 +263,8 @@ func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgp
 		return
 	}
 
-	enc.trackRef(d, srcTex)
-	enc.trackRef(d, dstBuf)
+	enc.touch(&srcTex.lastSubmitSeq)
+	enc.touch(&dstBuf.lastSubmitSeq)
 	d.runBlitLocked(enc, func(blit uintptr) {
 		sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y)}
 		sSize := mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1}
@@ -285,7 +285,7 @@ func (d *Device) BeginRenderPass(encoder webgpu.CommandEncoder, pass webgpu.Rend
 	if !ok {
 		return 0
 	}
-	tv, ok := lookupRes[*textureViewRes](d, uint64(pass.ColorAttachment.View), resTextureView, "BeginRenderPass")
+	tv, ok := lookup[*textureViewRes](d, uint64(pass.ColorAttachment.View), "BeginRenderPass")
 	if !ok {
 		return 0
 	}
@@ -305,7 +305,7 @@ func (d *Device) BeginRenderPass(encoder webgpu.CommandEncoder, pass webgpu.Rend
 			return
 		}
 		ca0 := d.rt.msgIDU64(d.rt.msgID(rpd, d.rt.selColorAttachments), d.rt.selObjectAtSubscript, 0)
-		d.rt.msgVoidPtr(ca0, d.rt.selSetTexture, tv.tex.mtlTex)
+		d.rt.msgVoidPtr(ca0, d.rt.selSetTexture, tv.mtlTex)
 		d.rt.msgVoidU64(ca0, d.rt.selSetLoadAction, mtlLoadActionClear)
 		d.rt.msgVoidU64(ca0, d.rt.selSetStoreAction, mtlStoreActionStore)
 		cv := pass.ColorAttachment.ClearValue
@@ -319,16 +319,14 @@ func (d *Device) BeginRenderPass(encoder webgpu.CommandEncoder, pass webgpu.Rend
 		return 0
 	}
 
-	enc.trackRef(d, tv)
-	enc.trackRef(d, tv.tex)
-	d.incRefLocked(enc)
-	d.incRefLocked(tv)
+	enc.touch(&tv.tex.lastSubmitSeq)
 	rp := &renderPassRes{
-		enc: enc, mtlEnc: mtlEnc, targetView: tv,
+		enc: enc, mtlEnc: mtlEnc,
 		rtWidth: tv.tex.width, rtHeight: tv.tex.height, rtFormat: tv.tex.format,
 	}
+	rp.id = d.registerLocked(rp)
 	enc.activePass = rp
-	return webgpu.RenderPassEncoder(d.registerLocked(resRenderPassEncoder, pass.Label, rp))
+	return webgpu.RenderPassEncoder(rp.id)
 }
 
 func (d *Device) SetPipeline(pass webgpu.RenderPassEncoder, pipeline webgpu.RenderPipeline) {
@@ -341,7 +339,7 @@ func (d *Device) SetPipeline(pass webgpu.RenderPassEncoder, pipeline webgpu.Rend
 	if !ok {
 		return
 	}
-	p, ok := lookupRes[*pipelineRes](d, uint64(pipeline), resRenderPipeline, "SetPipeline")
+	p, ok := lookup[*pipelineRes](d, uint64(pipeline), "SetPipeline")
 	if !ok {
 		return
 	}
@@ -350,7 +348,7 @@ func (d *Device) SetPipeline(pass webgpu.RenderPassEncoder, pipeline webgpu.Rend
 		return
 	}
 	rp.boundPipe = p
-	rp.enc.trackRef(d, p)
+	rp.enc.touch(&p.lastSubmitSeq)
 }
 
 func (d *Device) SetBindGroup(pass webgpu.RenderPassEncoder, index uint32, group webgpu.BindGroup) {
@@ -363,7 +361,7 @@ func (d *Device) SetBindGroup(pass webgpu.RenderPassEncoder, index uint32, group
 	if !ok {
 		return
 	}
-	bg, ok := lookupRes[*bindGroupRes](d, uint64(group), resBindGroup, "SetBindGroup")
+	bg, ok := lookup[*bindGroupRes](d, uint64(group), "SetBindGroup")
 	if !ok {
 		return
 	}
@@ -373,21 +371,9 @@ func (d *Device) SetBindGroup(pass webgpu.RenderPassEncoder, index uint32, group
 	}
 	rp.boundGroups[index] = bg
 	rp.appliedGroups[index] = nil
-	rp.enc.trackRef(d, bg)
+	rp.enc.touch(&bg.lastSubmitSeq)
 	for i := range bg.entries {
-		e := &bg.entries[i]
-		if e.buf != nil {
-			rp.enc.trackRef(d, e.buf)
-		}
-		if e.texView != nil {
-			rp.enc.trackRef(d, e.texView)
-			if e.texView.tex != nil {
-				rp.enc.trackRef(d, e.texView.tex)
-			}
-		}
-		if e.sampler != nil {
-			rp.enc.trackRef(d, e.sampler)
-		}
+		rp.enc.touch(bg.entries[i].seqPtr)
 	}
 }
 
@@ -401,7 +387,7 @@ func (d *Device) SetVertexBuffer(pass webgpu.RenderPassEncoder, slot uint32, buf
 	if !ok {
 		return
 	}
-	buf, ok := lookupRes[*bufferRes](d, uint64(buffer), resBuffer, "SetVertexBuffer")
+	buf, ok := lookup[*bufferRes](d, uint64(buffer), "SetVertexBuffer")
 	if !ok {
 		return
 	}
@@ -418,7 +404,7 @@ func (d *Device) SetVertexBuffer(pass webgpu.RenderPassEncoder, slot uint32, buf
 		return
 	}
 	rp.boundVBuf, rp.vbufOffset, rp.vbufBoundSize = buf, offset, boundSize
-	rp.enc.trackRef(d, buf)
+	rp.enc.touch(&buf.lastSubmitSeq)
 }
 
 func (d *Device) SetScissorRect(pass webgpu.RenderPassEncoder, x, y, width, height uint32) {
@@ -516,7 +502,7 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 func (d *Device) applyBindGroupLocked(rp *renderPassRes, p *pipelineRes, group uint32, bg *bindGroupRes) {
 	for i := range bg.entries {
 		e := &bg.entries[i]
-		target, ok := findMetalTarget(p.shader.spec.bindings, group, e.binding)
+		target, ok := findMetalTarget(p.spec.bindings, group, e.binding)
 		if !ok {
 			continue
 		}
@@ -525,24 +511,24 @@ func (d *Device) applyBindGroupLocked(rp *renderPassRes, p *pipelineRes, group u
 		switch target.kind {
 		case bindingBuffer:
 			if vs {
-				d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetVertexBufferOffAt, e.buf.mtlBuf, e.offset, idx)
+				d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetVertexBufferOffAt, e.mtlObj, e.offset, idx)
 			}
 			if fs {
-				d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetFragmentBufferOffAt, e.buf.mtlBuf, e.offset, idx)
+				d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetFragmentBufferOffAt, e.mtlObj, e.offset, idx)
 			}
 		case bindingTexture:
 			if vs {
-				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetVertexTextureAt, e.texView.tex.mtlTex, idx)
+				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetVertexTextureAt, e.mtlObj, idx)
 			}
 			if fs {
-				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetFragmentTextureAt, e.texView.tex.mtlTex, idx)
+				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetFragmentTextureAt, e.mtlObj, idx)
 			}
 		case bindingSampler:
 			if vs {
-				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetVertexSamplerAt, e.sampler.mtlSamp, idx)
+				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetVertexSamplerAt, e.mtlObj, idx)
 			}
 			if fs {
-				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetFragmentSamplerAt, e.sampler.mtlSamp, idx)
+				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetFragmentSamplerAt, e.mtlObj, idx)
 			}
 		}
 	}
@@ -582,14 +568,15 @@ func (d *Device) EndRenderPass(pass webgpu.RenderPassEncoder) {
 	if d.closed && !d.closing {
 		return
 	}
-	rpr, ok := d.lookupLocked(uint64(pass), resRenderPassEncoder)
-	if !ok {
+	v, ok := d.handles[uint64(pass)]
+	rp, tok := v.(*renderPassRes)
+	if !ok || !tok {
 		if !d.unusableLocked() {
 			d.failValidation("EndRenderPass invalid or duplicate pass %d", pass)
 		}
 		return
 	}
-	if rp := rpr.(*renderPassRes); rp.enc != nil {
+	if rp.enc != nil {
 		rp.enc.closeActivePassLocked(d)
 	}
 }
@@ -600,14 +587,14 @@ func (d *Device) Finish(encoder webgpu.CommandEncoder) webgpu.CommandBuffer {
 	if d.closed && !d.closing {
 		return 0
 	}
-	er, ok := d.lookupLocked(uint64(encoder), resCommandEncoder)
-	if !ok {
+	v, ok := d.handles[uint64(encoder)]
+	enc, tok := v.(*encoderRes)
+	if !ok || !tok {
 		if !d.unusableLocked() {
 			d.failValidation("Finish invalid encoder %d", encoder)
 		}
 		return 0
 	}
-	enc := er.(*encoderRes)
 	if enc.finished {
 		if !d.unusableLocked() {
 			d.failValidation("Finish encoder %d already finished", encoder)
@@ -619,7 +606,6 @@ func (d *Device) Finish(encoder webgpu.CommandEncoder) webgpu.CommandBuffer {
 		enc.finished = true
 		d.rt.release(enc.mtlCmdBuf)
 		enc.mtlCmdBuf = 0
-		enc.releaseAllRefsLocked(d)
 		if !d.unusableLocked() {
 			d.failValidation("Finish encoder %d while render pass still open", encoder)
 		}
@@ -629,18 +615,17 @@ func (d *Device) Finish(encoder webgpu.CommandEncoder) webgpu.CommandBuffer {
 	if d.unusableLocked() {
 		d.rt.release(enc.mtlCmdBuf)
 		enc.mtlCmdBuf = 0
-		enc.releaseAllRefsLocked(d)
 		return 0
 	}
 
 	cb := enc.mtlCmdBuf
 	enc.mtlCmdBuf = 0
-	var refs []managedRes
-	if len(enc.refs) > 0 {
-		refs = append([]managedRes(nil), enc.refs...)
+	var touched []*uint64
+	if len(enc.touched) > 0 {
+		touched = append([]*uint64(nil), enc.touched...)
 	}
-	enc.refs = enc.inlineRefs[:0]
-	return webgpu.CommandBuffer(d.registerLocked(resCommandBuffer, "cmdbuf", &cmdBufRes{mtlCmdBuf: cb, refs: refs}))
+	enc.touched, enc.touchedSet = enc.inlineTouched[:0], nil
+	return webgpu.CommandBuffer(d.registerLocked(&cmdBufRes{mtlCmdBuf: cb, touched: touched}))
 }
 
 func (d *Device) Submit(command webgpu.CommandBuffer) {
@@ -649,7 +634,7 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 	if d.unusableLocked() {
 		return
 	}
-	cmd, ok := lookupRes[*cmdBufRes](d, uint64(command), resCommandBuffer, "Submit")
+	cmd, ok := lookup[*cmdBufRes](d, uint64(command), "Submit")
 	if !ok {
 		return
 	}
@@ -666,14 +651,14 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 	seq := d.nextSeq
 	d.nextSeq++
 	cmd.lastSubmitSeq = seq
-	for _, r := range cmd.refs {
-		if r != nil && seq > r.header().lastSubmitSeq {
-			r.header().lastSubmitSeq = seq
+	for _, p := range cmd.touched {
+		if seq > *p {
+			*p = seq
 		}
 	}
-	d.incRefLocked(cmd)
-	d.pending, d.pendingSeq, d.pendingCmd, d.pendingRefs = cmd.mtlCmdBuf, seq, cmd, cmd.refs
-	cmd.refs = nil
+	cmd.touched = nil
+	d.pending = d.rt.retain(cmd.mtlCmdBuf)
+	d.pendingSeq = seq
 	d.rt.msgVoid(d.pending, d.rt.selCommit)
 }
 
@@ -694,7 +679,7 @@ func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]
 		failLocked(err)
 		return
 	}
-	buf, ok := lookupRes[*bufferRes](d, uint64(buffer), resBuffer, "MapRead")
+	buf, ok := lookup[*bufferRes](d, uint64(buffer), "MapRead")
 	if !ok {
 		failLocked(d.Fault())
 		return
@@ -736,11 +721,9 @@ func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]
 	d.mu.Lock()
 	d.removeMappedReadNodeLocked(node)
 	buf.mappedCount--
-	if buf.mappedCount == 0 && buf.releaseOnUnmap {
-		buf.releaseOnUnmap = false
-		if buf.refCount == 0 {
-			d.finalizeZeroRefLocked(buf)
-		}
+	if buf.mappedCount == 0 && buf.released {
+		d.deferReleaseLocked(buf.mtlBuf, buf.lastSubmitSeq)
+		buf.mtlBuf, buf.contents = 0, nil
 	}
 	if d.closing && d.reading == nil {
 		d.finishCloseLocked()

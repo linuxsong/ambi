@@ -58,26 +58,27 @@ func TestForEachStructureThenRowValue(t *testing.T) {
 
 func TestForEachSiblingShiftRollbackLinear(t *testing.T) {
 	const n = 64
-	var w windowRuntime
-	b := builder{w: &w}
-	var outer viewBuildCache
-	for i := range n {
-		s := &forEachSlot{committedValid: true, committedStart: 3 * i, committedEnd: 3*i + 1}
-		outer.views = append(outer.views, &viewBuildCache{component: s},
-			&viewBuildCache{input: viewBuildInput{index: 3*i + 1}},
-			&viewBuildCache{input: viewBuildInput{index: 3*i + 2}})
-	}
 	for _, delta := range []int{1, -1} {
+		var w windowRuntime
+		w.live = liveLedger{gen: 1}
+		b := builder{w: &w}
+		var outer viewBuildCache
+		e := &viewEntry{build: &outer}
+		w.views = map[View]*viewEntry{nil: e}
+		for i := range n {
+			s := &forEachSlot{committedValid: true, committedStart: 3 * i, committedEnd: 3*i + 1}
+			outer.views = append(outer.views, &viewBuildCache{component: s},
+				&viewBuildCache{input: viewBuildInput{index: 3*i + 1}},
+				&viewBuildCache{input: viewBuildInput{index: 3*i + 2}})
+		}
 		for i := range n {
 			d := outer.views[3*i]
 			s := d.component.(*forEachSlot)
 			w.stageForEachSlot(s)
 			b.shiftForEachSiblings(&outer, s, d, delta)
 		}
-		records := 0
 		for i := range n {
 			s := outer.views[3*i].component.(*forEachSlot)
-			records += len(s.stagedShifts)
 			if s.activeStart() != (3+delta)*i || s.activeEnd() != (3+delta)*i+1 {
 				t.Fatalf("slot %d shifted to [%d,%d)", i, s.activeStart(), s.activeEnd())
 			}
@@ -87,18 +88,17 @@ func TestForEachSiblingShiftRollbackLinear(t *testing.T) {
 				}
 			}
 		}
-		if records != 2*n {
-			t.Fatalf("rollback records = %d, want one per ordinary sibling (%d)", records, 2*n)
-		}
 		w.rollbackForEaches()
 		for i, d := range outer.views {
 			if s, ok := d.component.(*forEachSlot); ok {
 				if s.stagedHasRange || s.activeStart() != i || s.activeEnd() != i+1 {
 					t.Fatalf("slot %d retained staged range after rollback", i)
 				}
-			} else if d.input.index != i {
-				t.Fatalf("view %d rolled back to %d", i, d.input.index)
 			}
+		}
+		w.resetBuildCaches()
+		if e.build != nil {
+			t.Fatalf("expected resetBuildCaches to drop outer build cache")
 		}
 	}
 }

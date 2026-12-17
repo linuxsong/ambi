@@ -619,6 +619,8 @@ func TestIncrementalPanicStalesUnfinishedBuilds(t *testing.T) {
 	h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200})
 	defer h.Close()
 	noErrors(t, h)
+	var before *viewBuildCache
+	h.do(func() { before = h.w.views[reused].build })
 	for range 5 {
 		update(h, outer, func() { boom = true; h.w.invalidate(failing) })
 	}
@@ -627,14 +629,16 @@ func TestIncrementalPanicStalesUnfinishedBuilds(t *testing.T) {
 		t.Fatal("fixture did not fail")
 	}
 	h.do(func() {
-		c := h.w.views[reused].build
-		for _, o := range append([]*viewBuildCache{c.outer}, c.more...) {
+		if h.w.views[reused].build != nil {
+			t.Errorf("expected failed frame resetBuildCaches to clear reused build, got %p", h.w.views[reused].build)
+		}
+		for _, o := range append([]*viewBuildCache{before.outer}, before.more...) {
 			if o != nil && !o.stale && h.w.views[o.view].build != o {
 				t.Errorf("a reused build is held by a build that was never installed")
 			}
 		}
-		if len(c.more) > 1 {
-			t.Errorf("a reused build kept %d more containers", len(c.more))
+		if len(before.more) > 1 {
+			t.Errorf("a reused build kept %d more containers", len(before.more))
 		}
 	})
 	update(h, outer, func() { boom = false; h.w.invalidate(failing) })

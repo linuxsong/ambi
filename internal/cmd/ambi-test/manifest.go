@@ -262,7 +262,7 @@ var (
 			Name:       "frame",
 			Package:    "ui",
 			BenchTime:  "30x",
-			BenchRegex: `^Benchmark(Frame|HoverFrame|MotionFrame200|MotionFrame200Still|SpinnerFrame|BusyWindowRebuild|LargeTreeLabel|LargeTreeRowViews|LargeTreeRowViewsAX|LargeTreeRestart|LargeTreeHover|ListHover|LargeTreeHoverTransition|ImageFrame|LargeTreeComponents|LargeTreeClickRowViews|LargeTreeClickRowViewsSameFrame)$`,
+			BenchRegex: `^Benchmark(Frame|HoverFrame|MotionFrame200|MotionFrame200Still|SpinnerFrame|BusyWindowRebuild|LargeTreeLabel|LargeTreeRowViews|LargeTreeRowViewsAX|LargeTreeRestart|LargeTreeHover|ListHover|LargeTreeHoverTransition|ImageFrame|LargeTreeComponents|LargeTreeClickRowViews|LargeTreeClickRowViewsSameFrame|ForEachRowUpdate|ForEachSpliceInsert|ForEachSpliceRemove)$`,
 		},
 		{
 			Name:       "value",
@@ -354,7 +354,14 @@ var (
 			Name:       "chart",
 			Package:    "chart",
 			BenchTime:  "30x",
-			BenchRegex: `^Benchmark`,
+			BenchRegex: `^Benchmark(HoverLine|HoverArea|FirstDrawLine|FirstDrawArea|XYChartSummary|ChartPathScroll)$`,
+			OptIn:      true,
+		},
+		{
+			Name:       "chart_cold_scroll",
+			Package:    "chart",
+			BenchTime:  "3x",
+			BenchRegex: `^BenchmarkChartNineGridColdScroll$`,
 			OptIn:      true,
 		},
 		{

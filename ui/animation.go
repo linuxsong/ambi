@@ -604,7 +604,11 @@ func (b *builder) animateWithTargetBg(s *Style, st *elemState, targetBg Color, t
 	if fresh {
 		st.anim = &transitions{}
 	}
-	a, tm, now := st.anim, b.timingOf(s), b.now
+	return b.animateStyleWithTransitions(s, st.anim, fresh, targetBg, targetBgSet)
+}
+
+func (b *builder) animateStyleWithTransitions(s *Style, a *transitions, fresh bool, targetBg Color, targetBgSet bool) (opacity float32, moving, effectMoving bool, wakeAt time.Time) {
+	tm, now := b.timingOf(s), b.now
 	bg := targetBg
 	if !targetBgSet {
 		bg = Transparent
@@ -663,12 +667,61 @@ func (b *builder) animateWithTargetBg(s *Style, st *elemState, targetBg Color, t
 // resetStyleTransitions clears style transition channels for a hidden node
 // (display: none semantics, matching sampleMotion's layout/enter reset), so
 // hidden subtrees neither run transitions nor flash stale values when shown.
-func resetStyleTransitions(st *elemState) {
-	if st == nil || st.anim == nil {
+func (b *builder) resetStyleTransitions(st *elemState) {
+	if st == nil || (b.stagedAnim(st) == nil && st.anim == nil) {
 		return
 	}
-	a := st.anim
-	a.bg.init, a.border.init, a.text.init, a.opacity.init, a.effect.init = false, false, false, false, false
+	a := b.motionAnimFor(st)
+	if a.bg.init || a.border.init || a.text.init || a.opacity.init || a.effect.init {
+		a.bg.init, a.border.init, a.text.init, a.opacity.init, a.effect.init = false, false, false, false, false
+		// Require commit before reusing caches whose style transitions reset in motionStage.
+		if b.motionStage != nil {
+			b.markStagedMotionPass()
+		}
+	}
+}
+
+func (b *builder) markStagedMotionPass() {
+	for _, c := range b.viewBuilds {
+		if c.stagedMotionPass < b.w.passSeq {
+			c.stagedMotionPass = b.w.passSeq
+		}
+	}
+}
+
+// stageStyleTransition runs animateStyleWithTransitions against a candidate transition
+// entry stored in b.motionStage (falling back to st.anim without a stage) while
+// preserving fresh == (st.anim == nil) when no channel existed yet.
+func (b *builder) stageStyleTransition(s *Style, st *elemState, targetBg Color, targetBgSet bool) (opacity float32, moving, effectMoving bool, wakeAt time.Time) {
+	if st == nil || s.set[0]&sTransition == 0 || s.transition <= 0 {
+		return -1, false, false, time.Time{}
+	}
+	if b.motionStage == nil {
+		return b.animateWithTargetBg(s, st, targetBg, targetBgSet)
+	}
+	a, fresh := b.motionAnimForWithFresh(st)
+	opacity, moving, effectMoving, wakeAt = b.animateStyleWithTransitions(s, a, fresh, targetBg, targetBgSet)
+	// Require commit before reusing caches that hold uncommitted motionStage
+	// channel changes, so an intra-frame passRelayout rebuilds instead of dropping them.
+	if styleChannelsChanged(st.anim, a) {
+		b.markStagedMotionPass()
+	}
+	return opacity, moving, effectMoving, wakeAt
+}
+
+func styleChannelsChanged(a, b *transitions) bool {
+	if a == nil || b == nil {
+		return a != b
+	}
+	return channelSemanticallyChanged(a.bg, b.bg) ||
+		channelSemanticallyChanged(a.border, b.border) ||
+		channelSemanticallyChanged(a.text, b.text) ||
+		channelSemanticallyChanged(a.opacity, b.opacity) ||
+		channelSemanticallyChanged(a.effect, b.effect)
+}
+
+func channelSemanticallyChanged(a, b channel) bool {
+	return a.init != b.init || a.to != b.to || a.from != b.from
 }
 
 // animateEffect moves s's ScaleEffect and RotationEffect along c, writing
@@ -870,6 +923,104 @@ type releasedDrag struct {
 	delta Point
 }
 
+type stagedAnim struct {
+	st   *elemState
+	anim transitions
+}
+
+type motionStage struct {
+	anims          []stagedAnim
+	animIdx        map[*elemState]int
+	shared         map[string]*sharedLayout
+	keepShared     map[string]bool
+	pruneShared    bool
+	consumeRelease bool
+}
+
+func (s *motionStage) reset(pruneShared, consumeRelease bool) {
+	if s == nil {
+		return
+	}
+	if len(s.anims) > 0 {
+		clear(s.anims)
+		s.anims = s.anims[:0]
+		clear(s.animIdx)
+	}
+	if len(s.shared) > 0 {
+		clear(s.shared)
+	}
+	s.keepShared = nil
+	s.pruneShared = pruneShared
+	s.consumeRelease = consumeRelease
+}
+
+func (s *motionStage) apply(w *windowRuntime) {
+	if s == nil {
+		return
+	}
+	for i := range s.anims {
+		it := &s.anims[i]
+		if it.st.anim == nil {
+			it.st.anim = new(transitions)
+		}
+		*it.st.anim = it.anim
+	}
+	for k, sh := range s.shared {
+		if w.shared == nil {
+			w.shared = make(map[string]*sharedLayout, len(s.shared))
+		}
+		w.shared[k] = sh
+	}
+	if s.pruneShared {
+		for k := range w.shared {
+			if !s.keepShared[k] {
+				delete(w.shared, k)
+			}
+		}
+	}
+	if s.consumeRelease {
+		w.released = nil
+	}
+}
+
+func (b *builder) stagedAnim(st *elemState) *transitions {
+	if st == nil || b.motionStage == nil || len(b.motionStage.anims) == 0 {
+		return nil
+	}
+	if idx, ok := b.motionStage.animIdx[st]; ok {
+		return &b.motionStage.anims[idx].anim
+	}
+	return nil
+}
+
+func (b *builder) motionAnimForWithFresh(st *elemState) (*transitions, bool) {
+	if s := b.motionStage; s != nil {
+		if idx, ok := s.animIdx[st]; ok {
+			return &s.anims[idx].anim, false
+		}
+		idx := len(s.anims)
+		s.anims = append(s.anims, stagedAnim{st: st})
+		if st.anim != nil {
+			s.anims[idx].anim = *st.anim
+		}
+		if s.animIdx == nil {
+			s.animIdx = make(map[*elemState]int)
+		}
+		s.animIdx[st] = idx
+		return &s.anims[idx].anim, st.anim == nil
+	}
+	fresh := st.anim == nil
+	if fresh {
+		st.anim = &transitions{}
+	}
+	return st.anim, fresh
+}
+
+func (b *builder) motionAnimFor(st *elemState) *transitions {
+	a, _ := b.motionAnimForWithFresh(st)
+	return a
+}
+
 // sharedLayout returns the animation of n's AnimateLayoutAs key and the ID
 // that had the key in the last frame ("" if none), or nil if another
 // element of this frame already has the key.
@@ -882,13 +1033,28 @@ func (b *builder) sharedLayout(n *node, scroll Point, space string) (*sharedLayo
 		b.keys = map[string]bool{}
 	}
 	b.keys[k] = true
-	sh := w.shared[k]
-	if sh == nil {
-		if w.shared == nil {
-			w.shared = map[string]*sharedLayout{}
+	var sh *sharedLayout
+	if s := b.motionStage; s != nil {
+		sh = s.shared[k]
+		if sh == nil {
+			sh = &sharedLayout{}
+			if orig := w.shared[k]; orig != nil {
+				*sh = *orig
+			}
+			if s.shared == nil {
+				s.shared = make(map[string]*sharedLayout)
+			}
+			s.shared[k] = sh
 		}
-		sh = &sharedLayout{}
-		w.shared[k] = sh
+	} else {
+		sh = w.shared[k]
+		if sh == nil {
+			if w.shared == nil {
+				w.shared = map[string]*sharedLayout{}
+			}
+			sh = &sharedLayout{}
+			w.shared[k] = sh
+		}
 	}
 	prev := sh.id
 	if sh.space != space {
@@ -926,12 +1092,16 @@ func (b *builder) motionPass() {
 			f.delayWakeAt = pc.wakeAt
 		}
 	}
-	for k := range w.shared {
-		if !b.keys[k] {
-			delete(w.shared, k)
+	if s := b.motionStage; s != nil {
+		s.keepShared = b.keys
+	} else {
+		for k := range w.shared {
+			if !b.keys[k] {
+				delete(w.shared, k)
+			}
 		}
+		w.released = nil
 	}
-	w.released = nil
 	b.updateGhosts(prev, still)
 	f.animating = f.animating || colors || f.motionAnimating
 }
@@ -968,13 +1138,22 @@ func (b *builder) sampleMotion(prev *frame, still bool) {
 			b.th = f.effectiveTheme(n, rootTh)
 		}
 		st := w.states[n.id]
-		if st.anim == nil {
-			st.anim = &transitions{}
+		a := b.stagedAnim(st)
+		staged := a != nil
+		if !staged {
+			a = st.anim
 		}
-		a := st.anim
 		if n.isHidden() {
 			// Shown again later: no stale glide, and the enter replays.
-			a.layout.init, a.enter.init = false, false
+			// Preserve first-time transitions creation when a == nil so subsequent
+			// ScaleEffect/RotationEffect frames keep fresh == (st.anim == nil) semantics.
+			if a == nil || a.layout.init || a.enter.init {
+				if !staged {
+					a = b.motionAnimFor(st)
+					staged = true
+				}
+				a.layout.init, a.enter.init = false, false
+			}
 			continue
 		}
 		fx := motionFx{alpha: 1}
@@ -982,34 +1161,72 @@ func (b *builder) sampleMotion(prev *frame, still bool) {
 		var nodeWake time.Time
 		if n.style.set[0]&sLayoutAnim != 0 {
 			target, scroll, space := f.layoutTarget(n)
-			ch, prevID := &a.layout, n.id
-			var sh *sharedLayout
-			if n.style.set[0]&sLayoutKey != 0 {
-				if sh, prevID = b.sharedLayout(n, scroll, space); sh != nil {
-					ch, reparented = &sh.ch, prevID != "" && prevID != n.id
-				}
-			} else if a.space != space {
-				ch.init = false // into or out of a ContentTransform: no glide
-			}
-			a.space = space
-			if still {
-				ch.init = false // a resized window jumps
-			}
 			var lt timing
 			if b.motionMode == platform.MotionFull {
 				lt = styleTiming(&n.style, b.th, b.th.EasingStandard)
 			}
-			if r := w.released; r != nil && r.id == prevID && ch.init && lt.dur > 0 {
-				// Glide from where the drag preview was let go, at once:
-				// a delay would leave it hanging in the air.
-				cur, _, _ := ch.value(b.now)
-				cur[0], cur[1] = cur[0]+r.delta.X, cur[1]+r.delta.Y
-				ch.snap(cur, b.now)
-				lt.delay = 0
+			prevID := n.id
+			hasLayoutKey := n.style.set[0]&sLayoutKey != 0
+			var sh *sharedLayout
+			if hasLayoutKey {
+				sh, prevID = b.sharedLayout(n, scroll, space)
 			}
-			v, ls := ch.update(target, b.now, lt, layoutEps)
+			var v vec4
+			var ls channelState
+			var wakeStart time.Time
 			if sh != nil {
+				ch := &sh.ch
+				reparented = prevID != "" && prevID != n.id
+				if a == nil || a.space != space {
+					if !staged {
+						a = b.motionAnimFor(st)
+						staged = true
+					}
+					a.space = space
+				}
+				if still {
+					ch.init = false // a resized window jumps
+				}
+				if r := w.released; r != nil && r.id == prevID && ch.init && lt.dur > 0 {
+					// Glide from where the drag preview was let go, at once:
+					// a delay would leave it hanging in the air.
+					cur, _, _ := ch.value(b.now)
+					cur[0], cur[1] = cur[0]+r.delta.X, cur[1]+r.delta.Y
+					ch.snap(cur, b.now)
+					lt.delay = 0
+				}
+				v, ls = ch.update(target, b.now, lt, layoutEps)
 				sh.lifted = ls != channelIdle && (sh.lifted || reparented)
+				wakeStart = ch.start
+			} else {
+				hasRelease := w.released != nil && w.released.id == prevID && lt.dur > 0
+				if a != nil && a.space == space && !still && a.layout.init && lt.dur > 0 && !hasRelease && target == a.layout.to {
+					v, _, ls = a.layout.value(b.now)
+					wakeStart = a.layout.start
+				} else {
+					if !staged {
+						a = b.motionAnimFor(st)
+						staged = true
+					}
+					ch := &a.layout
+					if !hasLayoutKey && a.space != space {
+						ch.init = false // into or out of a ContentTransform: no glide
+					}
+					a.space = space
+					if still {
+						ch.init = false // a resized window jumps
+					}
+					if hasRelease && ch.init {
+						// Glide from where the drag preview was let go, at once:
+						// a delay would leave it hanging in the air.
+						cur, _, _ := ch.value(b.now)
+						cur[0], cur[1] = cur[0]+w.released.delta.X, cur[1]+w.released.delta.Y
+						ch.snap(cur, b.now)
+						lt.delay = 0
+					}
+					v, ls = ch.update(target, b.now, lt, layoutEps)
+					wakeStart = ch.start
+				}
 			}
 			if ls != channelIdle {
 				// The target is in layout units; the effects in window space.
@@ -1023,18 +1240,24 @@ func (b *builder) sampleMotion(prev *frame, still bool) {
 				if ls == channelMoving {
 					moving = true
 				} else {
-					nodeWake = earlierTime(nodeWake, ch.start)
+					nodeWake = earlierTime(nodeWake, wakeStart)
 				}
 			}
 		}
 		if n.style.set[0]&sEnter != 0 {
-			if b.motionMode == platform.MotionInstant || f.returningFromExit(n.id) {
-				a.enter.snap(vec4{1}, b.now)
-			} else if !a.enter.init {
-				if et := b.enterTiming(&n.style); et.dur > 0 && !still && !reparented && b.appeared(n, prev) {
-					a.enter.retarget(vec4{}, vec4{}, vec4{1}, b.now, et, progressEps)
-				} else {
+			if a == nil || b.motionMode == platform.MotionInstant || f.returningFromExit(n.id) || !a.enter.init {
+				if !staged {
+					a = b.motionAnimFor(st)
+					staged = true
+				}
+				if b.motionMode == platform.MotionInstant || f.returningFromExit(n.id) {
 					a.enter.snap(vec4{1}, b.now)
+				} else if !a.enter.init {
+					if et := b.enterTiming(&n.style); et.dur > 0 && !still && !reparented && b.appeared(n, prev) {
+						a.enter.retarget(vec4{}, vec4{}, vec4{1}, b.now, et, progressEps)
+					} else {
+						a.enter.snap(vec4{1}, b.now)
+					}
 				}
 			}
 			v, _, es := a.enter.value(b.now)
@@ -1630,7 +1853,7 @@ func (w *windowRuntime) stepAnimation() {
 	// repaint the presented frame instead of building a new one (D200,
 	// D1065). A drag that ended or goes on would move motion elements.
 	p := w.presented
-	repaint := (!pending || w.repaint) && len(views) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
+	repaint := (!pending || w.repaint) && len(views) == 0 && len(w.paintIDs) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
 		p != nil && (p.repaintable || w.scrollbarVisualPending && p.repaintSafe()) &&
 		(!p.motionAnimating || w.released == nil && (w.interact.dnd == nil || !w.interact.dnd.active))
 	for _, v := range views {
@@ -1722,7 +1945,7 @@ func (w *windowRuntime) requestDelayWakeFrame() {
 		w.canPaintFrame() && p.delayRepaintable && len(p.motion) == 0 && len(p.exitGhosts()) == 0 {
 		return
 	}
-	repaint := (!pending || w.repaint) && len(w.animViews) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
+	repaint := (!pending || w.repaint) && len(w.animViews) == 0 && len(w.paintIDs) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
 		p.delayRepaintable &&
 		(len(p.motion) == 0 || w.released == nil && (w.interact.dnd == nil || !w.interact.dnd.active))
 	if !pending {

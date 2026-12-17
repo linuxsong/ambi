@@ -278,9 +278,7 @@ func (b *builder) applyToolbarItemLayout(cn *node, spec *toolbarItemMeta) {
 }
 
 func (b *builder) markToolbars() {
-	for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasToolbars; i-- {
-		b.viewBuilds[i].hasToolbars = true
-	}
+	b.markBuildFlag(viewBuildHasToolbars)
 }
 
 func (b *builder) recordToolbarMeta(m *toolbarMeta) {
@@ -306,7 +304,7 @@ func (b *builder) resolveToolbarNode(m *toolbarMeta) *node {
 }
 
 func (b *builder) collectViewToolbars(c *viewBuildCache, skip []int) {
-	if !c.hasToolbars {
+	if !c.hasFlag(viewBuildHasToolbars) {
 		return
 	}
 	for _, m := range c.toolbars {
@@ -315,7 +313,7 @@ func (b *builder) collectViewToolbars(c *viewBuildCache, skip []int) {
 		}
 	}
 	for j, d := range c.views {
-		if d.hasToolbars && !slices.Contains(skip, j) {
+		if d.hasFlag(viewBuildHasToolbars) && !slices.Contains(skip, j) {
 			b.collectViewToolbars(d, nil)
 		}
 	}
@@ -582,6 +580,7 @@ func (b *builder) enqueueOpenToolbarOverflowLayers(start, layerStart int) {
 		end := slot
 		if slot >= 0 {
 			dl.ctx, dl.theme = b.layers[slot].ctx, b.layers[slot].theme
+			dl.setDeclScope(b.layers[slot].declScope())
 		} else {
 			dl.ctx, dl.theme = b.withTheme(layerTh), layerTh
 			end = len(b.layers)

@@ -400,8 +400,8 @@ func (a *App) syncModalState() {
 
 		if a.activeAppModal() != nil {
 			for _, t := range slices.Clone(a.trays) {
-				if t != nil && !t.closed && t.PanelOpen() {
-					t.ClosePanel()
+				if t != nil && !t.closed && t.panel != nil && t.panel.open {
+					t.panel.close()
 				}
 			}
 		}

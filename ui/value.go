@@ -746,6 +746,13 @@ func (r *valueReader) invalidateFrom(source *valueSource, id string, cause rende
 				build = e.comps[r.target.(Element)].build
 			}
 			w.staleView(build)
+			if w.interPass != nil {
+				if r.target != nil {
+					w.interPass.noteDirtyRowComp(e, r.target.(Element))
+				} else {
+					w.interPass.noteDirtyRowView(e)
+				}
+			}
 		}
 		w.markDirty()
 	case valueDerived:
@@ -769,6 +776,9 @@ func (w *windowRuntime) invalidateCanvasRepaint() {
 		if !w.closed {
 			w.metricInvalidated()
 		}
+		if w.interPass != nil {
+			w.interPass.notePaintFrame()
+		}
 		if !w.needsFrame && !w.closed {
 			w.needsFrame = true
 			w.requestPlatformFrame()
@@ -776,7 +786,7 @@ func (w *windowRuntime) invalidateCanvasRepaint() {
 		return
 	}
 	canRepaint := !w.needsFrame || w.repaint
-	if canRepaint && w.presented != nil && len(w.presented.colorTargets) != 0 {
+	if canRepaint && w.presented != nil && (len(w.presented.colorTargets) != 0 || len(w.paintIDs) != 0) {
 		if w.canPaintFrame() {
 			w.markPaintState("")
 			w.animOnly = false
@@ -986,7 +996,7 @@ func (w *windowRuntime) rollbackValueReads() {
 			}
 		case valueBuild:
 			component := r.target.(Element)
-			w.dirtyComponentValue(r.view, component, "")
+			w.markComponentDirty(r.view, component, "", causeRetry, false)
 			if !r.observed {
 				w.abandonComponentPromotion(r.view, component)
 			}
@@ -1077,7 +1087,7 @@ func (w *windowRuntime) closeValues() {
 		}
 	}
 	w.values = windowValues{}
+	w.repaintBlocked = false
 	w.closeCanvasImages()
-	w.forEaches = nil
-	w.stagedForEaches = nil
+	w.clearComponentLifecycleOnClose()
 }

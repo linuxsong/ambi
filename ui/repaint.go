@@ -18,6 +18,9 @@ func (w *windowRuntime) markPaintState(id string) {
 		return
 	}
 	w.metricInvalidated()
+	if w.interPass != nil {
+		w.interPass.notePaintFrame()
+	}
 	if id != "" {
 		w.animOnly = false // input must be presented before idle waiters resolve
 	}
@@ -86,21 +89,23 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 		}
 		return nil, false, nil
 	}
+	var verification *repaintVerification
 	defer func() {
 		if r := recover(); r != nil {
 			if !accepted {
 				w.nextGen() // classification failures also consume a generation
 			}
 			f, accepted, err = nil, true, fmt.Errorf("ui: panic while painting state frame: %v", r)
+			w.paintStyles, w.verifyPaintFallback = nil, nil
+		}
+		if verification != nil {
+			if !accepted {
+				verification.fallback()
+			}
+			verification.close()
 		}
 	}()
-	verification := w.beginVerifyRepaint()
-	defer verification.close()
-	defer func() {
-		if !accepted {
-			verification.fallback()
-		}
-	}()
+	verification = w.beginVerifyRepaint()
 	p := w.presented
 	rf := *p
 	rf.repainted, rf.exits = true, nil
@@ -128,12 +133,15 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 	}
 	rootCtx := w.buildContextSet().root
 	_ = verifyPureValue(w, "builder theme", func() *Theme { return w.app.theme })
+	stage := w.acquireMotionStage(false, false)
+	defer stage.reset(false, false)
 	b := &builder{
 		w: w, tree: w.tree, f: &rf, fonts: w.app.fonts, scale: w.scale, textScale: p.textScale,
 		th:      p.effectiveRootTheme(w.app.theme),
 		strings: verifyPureValue(w, "builder strings", func() *Strings { return w.app.resolvedStrings() }),
 		ctx:     rootCtx,
 		now:     verifyPureValue(w, "frame clock", w.now), motionMode: verifyPureValue(w, "motion mode", w.app.animationMode),
+		motionStage: stage,
 	}
 	verifyPureValue(w, "root theme", func() *Theme { return p.effectiveRootTheme(w.app.theme) })
 	for id := range ids {
@@ -189,7 +197,6 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 		return nil, false, nil
 	}
 	rf.colorTargets = make(map[*node]Style)
-	updates := make(map[*elemState]*transitions, len(targets))
 	rf.animating = p.indicatorAnimating
 	for n, target := range targets {
 		if !paintCompatible(n.style, target) {
@@ -213,11 +220,6 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 			}
 			return nil, false, nil
 		}
-		local := *st
-		if st.anim != nil {
-			anim := *st.anim
-			local.anim = &anim
-		}
 		s := target
 		opacity, moving, wakeAt := float32(-1), false, time.Time{}
 		if n.kind != kindText && s.set[0]&sTransition != 0 && s.transition > 0 {
@@ -231,7 +233,7 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 				elev := resolveElevation(&s, p.effectiveTheme(n, b.th), hasDynBg)
 				targetBg, targetBgSet = elev.bg, elev.bgSet
 			}
-			opacity, moving, _, wakeAt = b.animateWithTargetBg(&s, &local, targetBg, targetBgSet)
+			opacity, moving, _, wakeAt = b.stageStyleTransition(&s, st, targetBg, targetBgSet)
 		}
 		pending := !moving && !wakeAt.IsZero()
 		if n.fading || opacity >= 0 || !paintCompatible(n.style, s) {
@@ -240,7 +242,6 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 			}
 			return nil, false, nil
 		}
-		updates[st] = local.anim
 		if s == n.style {
 			delete(rf.paintOverrides, n)
 			if !moving && !pending {
@@ -273,30 +274,45 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 	if len(b.errs) != 0 {
 		w.nextGen()
 		accepted = true
+		w.paintStyles, w.verifyPaintFallback = nil, nil
 		return nil, true, b.errs[0]
 	}
 	if b.paintNeedsRebuild {
 		b.rollbackRepaint(fallback)
 		return nil, false, nil
 	}
-	w.nextGen()
-	rf.gen = w.gen
-	accepted = true
-	for st, anim := range updates {
-		st.anim = anim
-	}
-	b.commitBindingAnims()
-	w.pruneStyleDirty(styleSeq)
-	w.keepReaderBuilds(p, &rf, targets)
-	w.invalidateRepaintBuilds(p, targets)
+	rf.gen = w.gen + 1
 	rf.paintAnimating = b.paintMoving
 	rf.animating = rf.animating || rf.paintAnimating
 	rf.hasBuildStyleAnim = len(rf.colorTargets) != 0
 	rf.repaintable = rf.animating && !rf.hasBuildStyleAnim && rf.motionRepaintable()
 	rf.delayRepaintable = !rf.delayWakeAt.IsZero() && !rf.hasBuildStyleAnim && rf.motionRepaintable()
+	if w.closed {
+		w.nextGen()
+		accepted = true
+		w.paintStyles, w.verifyPaintFallback = nil, nil
+		return nil, true, nil
+	}
 	if err := verification.finish(&rf); err != nil {
+		w.nextGen()
+		accepted = true
+		w.paintStyles, w.verifyPaintFallback = nil, nil
 		return nil, true, err
 	}
+	if w.closed {
+		w.nextGen()
+		accepted = true
+		w.paintStyles, w.verifyPaintFallback = nil, nil
+		return nil, true, nil
+	}
+	w.nextGen()
+	rf.gen = w.gen
+	accepted = true
+	w.paintStyles, w.verifyPaintFallback = nil, nil
+	stage.apply(w)
+	w.pruneStyleDirty(styleSeq)
+	w.keepReaderBuilds(p, &rf, targets)
+	w.invalidateRepaintBuilds(p, targets)
 	return &rf, true, nil
 }
 

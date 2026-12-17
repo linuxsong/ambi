@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/scene"
 )
@@ -217,9 +218,414 @@ type scratch struct {
 	uLocalNext   []int32
 	uLocalEvs    []unionLeftEvent
 	uLocalEvNext []int32
+
+	// Windowed nonzero band screening scratch buffers.
+	wSlabIn     []int
+	wLeftDelta  []int
+	wEdgeDelta  []int
+	wSnapDiff   []int64
+	wEdgeK0     []int32
+	wEdgeK1     []int32
+	wEdgeNext   []int32
+	wWinHead    []int32
+	wWinActive  []int32
+	wCandEdges  []int32
+	wCompEdges  []int32
+	wEdgeB0     []int32
+	wEdgeLo     []float64
+	wEdgeHi     []float64
+	wMaxRight   []int32
+	wBucketComp []int32
+	wCompRemap  []int32
+	wComps      []winComp
 }
 
-var scratches = sync.Pool{New: func() any { return new(scratch) }}
+var (
+	scratches    = sync.Pool{New: func() any { return new(scratch) }}
+	parScratches = sync.Pool{New: func() any { return new(scratch) }}
+)
+
+type parScratchStage uint8
+
+const (
+	parStageAfterGet parScratchStage = iota
+	parStageAfterPrepare
+	parStageBeforeTile
+	parStageAfterTile
+	parStageBeforePut
+	parStageAfterTrim
+)
+
+// testParScratchHook observes parallel worker scratch lifecycle checkpoints in white-box tests; nil in production.
+var testParScratchHook func(stage parScratchStage, sc *scratch, isClip bool, tileIdx int32)
+
+// Pool retention caps for scratch buffers (sized to keep typical tile/path
+// workspaces hot while releasing unusually large allocations back to GC).
+const (
+	maxPooledMaskPix       = 256 * 1024
+	maxPooledScratchPts    = 8192
+	maxPooledScratchFloat  = 16384
+	maxPooledScratchSmall  = 4096
+	maxPooledScratchMedium = 8192
+	maxPooledScratchLarge  = 16384
+	maxPooledWinEdges      = 8192
+	maxPooledWinSlabs      = 8192
+	maxPooledWinWindows    = 1024
+	maxPooledWinBuckets    = 1024
+)
+
+func sliceCapBytes[T any](s []T) int {
+	var zero T
+	return cap(s) * int(unsafe.Sizeof(zero))
+}
+
+func scratchCapBytes(sc *scratch) int {
+	if sc == nil {
+		return 0
+	}
+	return sliceCapBytes(sc.buf) + sliceCapBytes(sc.tmp) + cap(sc.mask.Pix) +
+		sliceCapBytes(sc.rowDiff) + sliceCapBytes(sc.eoEdges) + sliceCapBytes(sc.eoBuckets) +
+		sliceCapBytes(sc.eoNext) + sliceCapBytes(sc.eoActive) + sliceCapBytes(sc.eoYs) +
+		sliceCapBytes(sc.uGrid.edges) + sliceCapBytes(sc.uGrid.gridHeads) +
+		sliceCapBytes(sc.uGrid.colHeads) + sliceCapBytes(sc.uGrid.tileBase) +
+		sliceCapBytes(sc.uGrid.gridNext) + sliceCapBytes(sc.uGrid.gridEdge) +
+		sliceCapBytes(sc.uGrid.colEvs) + sliceCapBytes(sc.uGrid.colNext) +
+		sliceCapBytes(sc.uBuckets) + sliceCapBytes(sc.uLeftBuckets) +
+		sliceCapBytes(sc.uEdges) + sliceCapBytes(sc.uNext) +
+		sliceCapBytes(sc.uLeftEvents) + sliceCapBytes(sc.uLeftNext) +
+		sliceCapBytes(sc.uActive) + sliceCapBytes(sc.uRowEvents) + sliceCapBytes(sc.uYs) +
+		sliceCapBytes(sc.uSlab) + sliceCapBytes(sc.uMinBot) + sliceCapBytes(sc.uCrossings) +
+		sliceCapBytes(sc.uRowDiff) + sliceCapBytes(sc.uLocalEdges) + sliceCapBytes(sc.uLocalNext) +
+		sliceCapBytes(sc.uLocalEvs) + sliceCapBytes(sc.uLocalEvNext) +
+		sliceCapBytes(sc.wSlabIn) + sliceCapBytes(sc.wLeftDelta) + sliceCapBytes(sc.wEdgeDelta) +
+		sliceCapBytes(sc.wSnapDiff) + sliceCapBytes(sc.wEdgeK0) + sliceCapBytes(sc.wEdgeK1) +
+		sliceCapBytes(sc.wEdgeNext) + sliceCapBytes(sc.wWinHead) + sliceCapBytes(sc.wWinActive) +
+		sliceCapBytes(sc.wCandEdges) + sliceCapBytes(sc.wCompEdges) + sliceCapBytes(sc.wEdgeB0) +
+		sliceCapBytes(sc.wEdgeLo) + sliceCapBytes(sc.wEdgeHi) + sliceCapBytes(sc.wMaxRight) +
+		sliceCapBytes(sc.wBucketComp) + sliceCapBytes(sc.wCompRemap) + sliceCapBytes(sc.wComps)
+}
+
+// rowsWorkspacePlan defines exact per-slice capacities and the total byte budget
+// for a single parallel tile worker or valid nested clip worker without runtime growth.
+type rowsWorkspacePlan struct {
+	maskCap        int
+	rowDiffCap     int
+	bucketCap      int
+	edgeCap        int
+	evCap          int
+	activeCap      int
+	crossingCap    int
+	ysCap          int
+	winSlabsCap    int
+	winDeltaCap    int
+	winHeadCap     int
+	winEdgeCap     int
+	winSnapDiffCap int
+	winBucketCap   int
+	bytes          int
+}
+
+func planRowsWorkspace(maxEdges, maxEvs int, isClip bool) rowsWorkspacePlan {
+	if isClip && maxEdges <= 0 {
+		return rowsWorkspacePlan{}
+	}
+	const maxPlanElems = maxParWorkspaceBytes / 8
+	if maxEdges < 0 || maxEvs < 0 || maxEdges > maxPlanElems || maxEvs > maxPlanElems {
+		return rowsWorkspacePlan{bytes: maxParWorkspaceBytes + 1}
+	}
+	var p rowsWorkspacePlan
+	add := func(maxLen, elemSize int) int {
+		if maxLen <= 0 || p.bytes > maxParWorkspaceBytes {
+			return 0
+		}
+		if maxLen > (maxParWorkspaceBytes-p.bytes)/elemSize {
+			p.bytes = maxParWorkspaceBytes + 1
+			return 0
+		}
+		p.bytes += maxLen * elemSize
+		return maxLen
+	}
+
+	p.maskCap = add(TileSize*TileSize, 1)
+	p.rowDiffCap = add(TileSize+2, int(unsafe.Sizeof(int64(0))))
+	if isClip {
+		p.bucketCap = add(TileSize, 4)
+		_ = add(TileSize, 4) // uBuckets + uLeftBuckets
+	}
+	if maxEdges > 0 {
+		p.edgeCap = add(maxEdges, int(unsafe.Sizeof(unionHybridEdge{})))
+		_ = add(maxEdges, 4) // uLocalNext or uNext
+		p.activeCap = add(maxEdges, int(unsafe.Sizeof(unionActive{})))
+		_ = add(maxEdges, int(unsafe.Sizeof(unionSlabEdge{}))) // uSlab
+		_ = add(maxEdges, int(unsafe.Sizeof(float64(0))))      // uMinBot
+		if maxEdges >= 2 {
+			p.crossingCap = add(maxEdges-1, int(unsafe.Sizeof(unionCrossing{})))
+		}
+	}
+	if maxEvs > 0 {
+		p.evCap = add(maxEvs, int(unsafe.Sizeof(unionLeftEvent{})))
+		_ = add(maxEvs, 4)                                    // uLocalEvNext or uLeftNext
+		_ = add(maxEvs, int(unsafe.Sizeof(unionLeftEvent{}))) // uRowEvents
+	}
+	if maxEdges > 0 || maxEvs > 0 {
+		p.ysCap = add(2*maxEdges+maxEvs+2, int(unsafe.Sizeof(float64(0))))
+	}
+	if maxEdges >= minWinEdges {
+		nWin := min(maxEdges, maxWinEdges)
+		slabsWin := min(maxWinSlabs, 2*maxEdges+maxEvs+1)
+		numWin := (slabsWin + winStrideY - 1) / winStrideY
+		intSz := int(unsafe.Sizeof(int(0)))
+		p.winSlabsCap = add(slabsWin, intSz)
+		p.winDeltaCap = add(slabsWin+1, intSz)
+		_ = add(slabsWin+1, intSz) // wLeftDelta + wEdgeDelta
+		p.winHeadCap = add(numWin, 4)
+		p.winEdgeCap = add(nWin, 4)
+		for range 6 { // 7 int32 arrays total: K0, K1, Next, B0, CompEdges, WinActive, CandEdges
+			_ = add(nWin, 4)
+		}
+		_ = add(nWin, 8) // wEdgeLo
+		_ = add(nWin, 8) // wEdgeHi
+		p.winSnapDiffCap = add(TileSize+2, int(unsafe.Sizeof(int64(0))))
+		winBuckets := TileSize*winSubX + 2
+		p.winBucketCap = add(winBuckets, 4)
+		_ = add(winBuckets, 4) // wBucketComp
+		_ = add(winBuckets, 4) // wCompRemap
+		_ = add(winBuckets, int(unsafe.Sizeof(winComp{})))
+	}
+	if p.bytes > maxParWorkspaceBytes {
+		return rowsWorkspacePlan{bytes: maxParWorkspaceBytes + 1}
+	}
+	return p
+}
+
+func resetParSlice[T any](cur []T, need int) []T {
+	if need <= 0 || cap(cur) != need {
+		return nil
+	}
+	return cur[:0]
+}
+
+func allocParSlice[T any](cur []T, need int) []T {
+	if need <= 0 || cap(cur) == need {
+		return cur
+	}
+	return make([]T, 0, need)
+}
+
+// prepareParScratch establishes the exact capacity plan p on sc in two phases:
+// first dropping all non-matching or unused slice references, then allocating
+// exact-capacity backing arrays for any missing fields so old and new backing
+// stores never coexist and subsequent tile sweeps never trigger slice growth.
+func prepareParScratch(sc *scratch, p rowsWorkspacePlan, isClip bool) {
+	if sc == nil {
+		return
+	}
+	if p.bytes <= 0 || p.bytes > maxParWorkspaceBytes {
+		*sc = scratch{}
+		return
+	}
+	var next scratch
+	if p.maskCap > 0 && cap(sc.mask.Pix) == p.maskCap {
+		next.mask = image.Alpha{Pix: sc.mask.Pix[:0]}
+	}
+	next.uRowDiff = resetParSlice(sc.uRowDiff, p.rowDiffCap)
+	if isClip {
+		next.uBuckets = resetParSlice(sc.uBuckets, p.bucketCap)
+		next.uLeftBuckets = resetParSlice(sc.uLeftBuckets, p.bucketCap)
+		next.uEdges = resetParSlice(sc.uEdges, p.edgeCap)
+		next.uNext = resetParSlice(sc.uNext, p.edgeCap)
+		next.uLeftEvents = resetParSlice(sc.uLeftEvents, p.evCap)
+		next.uLeftNext = resetParSlice(sc.uLeftNext, p.evCap)
+	} else {
+		next.uLocalEdges = resetParSlice(sc.uLocalEdges, p.edgeCap)
+		next.uLocalNext = resetParSlice(sc.uLocalNext, p.edgeCap)
+		next.uLocalEvs = resetParSlice(sc.uLocalEvs, p.evCap)
+		next.uLocalEvNext = resetParSlice(sc.uLocalEvNext, p.evCap)
+	}
+	next.uActive = resetParSlice(sc.uActive, p.activeCap)
+	next.uRowEvents = resetParSlice(sc.uRowEvents, p.evCap)
+	next.uSlab = resetParSlice(sc.uSlab, p.activeCap)
+	next.uMinBot = resetParSlice(sc.uMinBot, p.activeCap)
+	next.uCrossings = resetParSlice(sc.uCrossings, p.crossingCap)
+	next.uYs = resetParSlice(sc.uYs, p.ysCap)
+
+	next.wSlabIn = resetParSlice(sc.wSlabIn, p.winSlabsCap)
+	next.wLeftDelta = resetParSlice(sc.wLeftDelta, p.winDeltaCap)
+	next.wEdgeDelta = resetParSlice(sc.wEdgeDelta, p.winDeltaCap)
+	next.wWinHead = resetParSlice(sc.wWinHead, p.winHeadCap)
+	next.wEdgeK0 = resetParSlice(sc.wEdgeK0, p.winEdgeCap)
+	next.wEdgeK1 = resetParSlice(sc.wEdgeK1, p.winEdgeCap)
+	next.wEdgeNext = resetParSlice(sc.wEdgeNext, p.winEdgeCap)
+	next.wEdgeB0 = resetParSlice(sc.wEdgeB0, p.winEdgeCap)
+	next.wCompEdges = resetParSlice(sc.wCompEdges, p.winEdgeCap)
+	next.wWinActive = resetParSlice(sc.wWinActive, p.winEdgeCap)
+	next.wCandEdges = resetParSlice(sc.wCandEdges, p.winEdgeCap)
+	next.wEdgeLo = resetParSlice(sc.wEdgeLo, p.winEdgeCap)
+	next.wEdgeHi = resetParSlice(sc.wEdgeHi, p.winEdgeCap)
+	next.wSnapDiff = resetParSlice(sc.wSnapDiff, p.winSnapDiffCap)
+	next.wMaxRight = resetParSlice(sc.wMaxRight, p.winBucketCap)
+	next.wBucketComp = resetParSlice(sc.wBucketComp, p.winBucketCap)
+	next.wCompRemap = resetParSlice(sc.wCompRemap, p.winBucketCap)
+	next.wComps = resetParSlice(sc.wComps, p.winBucketCap)
+
+	*sc = next
+
+	if p.maskCap > 0 && cap(sc.mask.Pix) != p.maskCap {
+		sc.mask.Pix = make([]byte, 0, p.maskCap)
+	}
+	sc.uRowDiff = allocParSlice(sc.uRowDiff, p.rowDiffCap)
+	if isClip {
+		sc.uBuckets = allocParSlice(sc.uBuckets, p.bucketCap)
+		sc.uLeftBuckets = allocParSlice(sc.uLeftBuckets, p.bucketCap)
+		sc.uEdges = allocParSlice(sc.uEdges, p.edgeCap)
+		sc.uNext = allocParSlice(sc.uNext, p.edgeCap)
+		sc.uLeftEvents = allocParSlice(sc.uLeftEvents, p.evCap)
+		sc.uLeftNext = allocParSlice(sc.uLeftNext, p.evCap)
+	} else {
+		sc.uLocalEdges = allocParSlice(sc.uLocalEdges, p.edgeCap)
+		sc.uLocalNext = allocParSlice(sc.uLocalNext, p.edgeCap)
+		sc.uLocalEvs = allocParSlice(sc.uLocalEvs, p.evCap)
+		sc.uLocalEvNext = allocParSlice(sc.uLocalEvNext, p.evCap)
+	}
+	sc.uActive = allocParSlice(sc.uActive, p.activeCap)
+	sc.uRowEvents = allocParSlice(sc.uRowEvents, p.evCap)
+	sc.uSlab = allocParSlice(sc.uSlab, p.activeCap)
+	sc.uMinBot = allocParSlice(sc.uMinBot, p.activeCap)
+	sc.uCrossings = allocParSlice(sc.uCrossings, p.crossingCap)
+	sc.uYs = allocParSlice(sc.uYs, p.ysCap)
+
+	sc.wSlabIn = allocParSlice(sc.wSlabIn, p.winSlabsCap)
+	sc.wLeftDelta = allocParSlice(sc.wLeftDelta, p.winDeltaCap)
+	sc.wEdgeDelta = allocParSlice(sc.wEdgeDelta, p.winDeltaCap)
+	sc.wWinHead = allocParSlice(sc.wWinHead, p.winHeadCap)
+	sc.wEdgeK0 = allocParSlice(sc.wEdgeK0, p.winEdgeCap)
+	sc.wEdgeK1 = allocParSlice(sc.wEdgeK1, p.winEdgeCap)
+	sc.wEdgeNext = allocParSlice(sc.wEdgeNext, p.winEdgeCap)
+	sc.wEdgeB0 = allocParSlice(sc.wEdgeB0, p.winEdgeCap)
+	sc.wCompEdges = allocParSlice(sc.wCompEdges, p.winEdgeCap)
+	sc.wWinActive = allocParSlice(sc.wWinActive, p.winEdgeCap)
+	sc.wCandEdges = allocParSlice(sc.wCandEdges, p.winEdgeCap)
+	sc.wEdgeLo = allocParSlice(sc.wEdgeLo, p.winEdgeCap)
+	sc.wEdgeHi = allocParSlice(sc.wEdgeHi, p.winEdgeCap)
+	sc.wSnapDiff = allocParSlice(sc.wSnapDiff, p.winSnapDiffCap)
+	sc.wMaxRight = allocParSlice(sc.wMaxRight, p.winBucketCap)
+	sc.wBucketComp = allocParSlice(sc.wBucketComp, p.winBucketCap)
+	sc.wCompRemap = allocParSlice(sc.wCompRemap, p.winBucketCap)
+	sc.wComps = allocParSlice(sc.wComps, p.winBucketCap)
+}
+
+// trimParScratchForPool retains only the two fixed-size base slices (4,624 B total)
+// on sc and clears every other field to nil/zero so pooled parallel workers
+// immediately satisfy any valid batch plan upon Get().
+func trimParScratchForPool(sc *scratch) {
+	if sc == nil {
+		return
+	}
+	var pix []byte
+	if cap(sc.mask.Pix) == TileSize*TileSize {
+		pix = sc.mask.Pix[:0]
+	}
+	var rowDiff []int64
+	if cap(sc.uRowDiff) == TileSize+2 {
+		rowDiff = sc.uRowDiff[:0]
+	}
+	*sc = scratch{
+		mask:     image.Alpha{Pix: pix},
+		uRowDiff: rowDiff,
+	}
+}
+
+func putParScratch(sc *scratch) {
+	if sc == nil {
+		return
+	}
+	if testParScratchHook != nil {
+		testParScratchHook(parStageBeforePut, sc, false, -1)
+	}
+	trimParScratchForPool(sc)
+	if testParScratchHook != nil {
+		testParScratchHook(parStageAfterTrim, sc, false, -1)
+	}
+	parScratches.Put(sc)
+}
+
+func capScratchSlice[T any](s []T, maxCap int) []T {
+	if maxCap <= 0 || cap(s) > maxCap {
+		return nil
+	}
+	return s
+}
+
+func trimScratchForPool(sc *scratch) {
+	if sc == nil {
+		return
+	}
+	sc.buf = capScratchSlice(sc.buf, maxPooledScratchPts)
+	sc.tmp = capScratchSlice(sc.tmp, maxPooledScratchPts)
+	if cap(sc.mask.Pix) > maxPooledMaskPix {
+		sc.mask = image.Alpha{}
+	}
+	sc.rowDiff = capScratchSlice(sc.rowDiff, maxPooledScratchSmall)
+	sc.eoEdges = capScratchSlice(sc.eoEdges, maxPooledScratchLarge)
+	sc.eoBuckets = capScratchSlice(sc.eoBuckets, maxPooledScratchSmall)
+	sc.eoNext = capScratchSlice(sc.eoNext, maxPooledScratchLarge)
+	sc.eoActive = capScratchSlice(sc.eoActive, maxPooledScratchLarge)
+	sc.eoYs = capScratchSlice(sc.eoYs, maxPooledScratchFloat)
+
+	sc.uGrid.edges = capScratchSlice(sc.uGrid.edges, maxPooledGridEdges)
+	sc.uGrid.gridHeads = capScratchSlice(sc.uGrid.gridHeads, unionMaxGridTiles)
+	sc.uGrid.colHeads = capScratchSlice(sc.uGrid.colHeads, unionMaxGridTiles)
+	sc.uGrid.tileBase = capScratchSlice(sc.uGrid.tileBase, unionMaxGridTiles)
+	sc.uGrid.gridNext = capScratchSlice(sc.uGrid.gridNext, maxPooledGridLinks)
+	sc.uGrid.gridEdge = capScratchSlice(sc.uGrid.gridEdge, maxPooledGridLinks)
+	sc.uGrid.colEvs = capScratchSlice(sc.uGrid.colEvs, maxPooledGridLinks)
+	sc.uGrid.colNext = capScratchSlice(sc.uGrid.colNext, maxPooledGridLinks)
+
+	sc.uBuckets = capScratchSlice(sc.uBuckets, maxPooledScratchSmall)
+	sc.uLeftBuckets = capScratchSlice(sc.uLeftBuckets, maxPooledScratchSmall)
+	sc.uEdges = capScratchSlice(sc.uEdges, maxPooledScratchLarge)
+	sc.uNext = capScratchSlice(sc.uNext, maxPooledScratchLarge)
+	sc.uLeftEvents = capScratchSlice(sc.uLeftEvents, maxPooledScratchMedium)
+	sc.uLeftNext = capScratchSlice(sc.uLeftNext, maxPooledScratchMedium)
+	sc.uActive = capScratchSlice(sc.uActive, maxPooledScratchMedium)
+	sc.uRowEvents = capScratchSlice(sc.uRowEvents, maxPooledScratchMedium)
+	sc.uYs = capScratchSlice(sc.uYs, maxPooledScratchFloat)
+	sc.uSlab = capScratchSlice(sc.uSlab, maxPooledScratchLarge)
+	sc.uMinBot = capScratchSlice(sc.uMinBot, maxPooledScratchFloat)
+	sc.uCrossings = capScratchSlice(sc.uCrossings, maxPooledScratchLarge)
+	sc.uRowDiff = capScratchSlice(sc.uRowDiff, maxPooledScratchSmall)
+	sc.uLocalEdges = capScratchSlice(sc.uLocalEdges, maxPooledScratchLarge)
+	sc.uLocalNext = capScratchSlice(sc.uLocalNext, maxPooledScratchLarge)
+	sc.uLocalEvs = capScratchSlice(sc.uLocalEvs, maxPooledScratchMedium)
+	sc.uLocalEvNext = capScratchSlice(sc.uLocalEvNext, maxPooledScratchMedium)
+
+	sc.wSlabIn = capScratchSlice(sc.wSlabIn, maxPooledWinSlabs)
+	sc.wLeftDelta = capScratchSlice(sc.wLeftDelta, maxPooledWinSlabs)
+	sc.wEdgeDelta = capScratchSlice(sc.wEdgeDelta, maxPooledWinSlabs)
+	sc.wSnapDiff = capScratchSlice(sc.wSnapDiff, maxPooledScratchSmall)
+	sc.wEdgeK0 = capScratchSlice(sc.wEdgeK0, maxPooledWinEdges)
+	sc.wEdgeK1 = capScratchSlice(sc.wEdgeK1, maxPooledWinEdges)
+	sc.wEdgeNext = capScratchSlice(sc.wEdgeNext, maxPooledWinEdges)
+	sc.wWinHead = capScratchSlice(sc.wWinHead, maxPooledWinWindows)
+	sc.wWinActive = capScratchSlice(sc.wWinActive, maxPooledWinEdges)
+	sc.wCandEdges = capScratchSlice(sc.wCandEdges, maxPooledWinEdges)
+	sc.wCompEdges = capScratchSlice(sc.wCompEdges, maxPooledWinEdges)
+	sc.wEdgeB0 = capScratchSlice(sc.wEdgeB0, maxPooledWinEdges)
+	sc.wEdgeLo = capScratchSlice(sc.wEdgeLo, maxPooledWinEdges)
+	sc.wEdgeHi = capScratchSlice(sc.wEdgeHi, maxPooledWinEdges)
+	sc.wMaxRight = capScratchSlice(sc.wMaxRight, maxPooledWinBuckets)
+	sc.wBucketComp = capScratchSlice(sc.wBucketComp, maxPooledWinBuckets)
+	sc.wCompRemap = capScratchSlice(sc.wCompRemap, maxPooledWinBuckets)
+	sc.wComps = capScratchSlice(sc.wComps, maxPooledWinBuckets)
+}
+
+func putScratch(sc *scratch) {
+	if sc == nil {
+		return
+	}
+	trimScratchForPool(sc)
+	scratches.Put(sc)
+}
 
 // Rasterize fills s according to s.FillRule (nonzero by default) within region
 // r (physical pixels) and colors the coverage with p. The result is
@@ -237,7 +643,7 @@ func RasterizeClipped(s *Shape, r image.Rectangle, p Paint, clipPolys [][]Pt) *i
 		return nil
 	}
 	sc := scratches.Get().(*scratch)
-	defer scratches.Put(sc)
+	defer putScratch(sc)
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	if (s == nil || s.FillRule != FillEvenOdd) && len(clipPolys) == 0 && p.Gradient == nil {
 		if sc.rasterizeSolidUnion(s, r, dst, p.Color) {
@@ -257,19 +663,59 @@ func RasterizeClipped(s *Shape, r image.Rectangle, p Paint, clipPolys [][]Pt) *i
 	return dst
 }
 
-// applyClipPolys multiplies mask coverage in place by each polygon's anti-aliased coverage.
-func applyClipPolys(mask *image.Alpha, clipPolys [][]Pt, iox, ioy, w, h int) {
-	sc2 := scratches.Get().(*scratch)
-	defer scratches.Put(sc2)
-	var cs Shape
+type clipKind uint8
+
+const (
+	clipNone clipKind = iota
+	clipInvalid
+	clipValid
+)
+
+// classifyClipPolys distinguishes empty clipPolys (no-op), invalid clipPolys containing
+// any degenerate polygon with < 3 vertices (clears mask without borrowing sc2), and
+// valid clipPolys (returns max vertex count across individual polygons).
+func classifyClipPolys(clipPolys [][]Pt) (kind clipKind, maxVerts int) {
+	if len(clipPolys) == 0 {
+		return clipNone, 0
+	}
 	for _, poly := range clipPolys {
 		if len(poly) < 3 {
-			clear(mask.Pix)
-			return
+			return clipInvalid, 0
 		}
+		maxVerts = max(maxVerts, len(poly))
+	}
+	return clipValid, maxVerts
+}
+
+// applyClipPolys multiplies mask coverage in place by each polygon's anti-aliased coverage.
+func applyClipPolys(mask *image.Alpha, clipPolys [][]Pt, iox, ioy, w, h int) {
+	kind, _ := classifyClipPolys(clipPolys)
+	switch kind {
+	case clipNone:
+		return
+	case clipInvalid:
+		clear(mask.Pix)
+		return
+	}
+	sc2 := scratches.Get().(*scratch)
+	defer putScratch(sc2)
+	applyClipPolysWithScratch(sc2, mask, clipPolys, iox, ioy, w, h)
+}
+
+func applyClipPolysWithScratch(sc2 *scratch, mask *image.Alpha, clipPolys [][]Pt, iox, ioy, w, h int) {
+	kind, _ := classifyClipPolys(clipPolys)
+	switch kind {
+	case clipNone:
+		return
+	case clipInvalid:
+		clear(mask.Pix)
+		return
+	}
+	var ends [1]int
+	cs := Shape{Ends: ends[:]}
+	for _, poly := range clipPolys {
 		cs.Pts = poly
-		cs.Ends = cs.Ends[:0]
-		cs.Ends = append(cs.Ends, len(poly))
+		ends[0] = len(poly)
 		cm := sc2.coverage(&cs, nil, iox, ioy, w, h)
 		mp, cp := mask.Pix, cm.Pix
 		for i := range mp {
@@ -301,7 +747,7 @@ func Coverage(s *Shape, r image.Rectangle) *image.Alpha {
 		return nil
 	}
 	sc := scratches.Get().(*scratch)
-	defer scratches.Put(sc)
+	defer putScratch(sc)
 	mask := sc.coverage(s, nil, r.Min.X, r.Min.Y, w, h)
 	out := image.NewAlpha(image.Rect(0, 0, w, h))
 	copy(out.Pix, mask.Pix)
@@ -324,7 +770,7 @@ func BlendCoverage(dst *image.Alpha, s *Shape, r image.Rectangle, opacity float6
 		return
 	}
 	sc := scratches.Get().(*scratch)
-	defer scratches.Put(sc)
+	defer putScratch(sc)
 	mask := sc.coverage(s, nil, r.Min.X, r.Min.Y, w, h)
 	blendAlphaOver(dst, mask.Pix, w, h, op255)
 }

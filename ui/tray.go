@@ -209,7 +209,17 @@ func (t *Tray) SetMenu(items []MenuItem) error {
 
 // Close removes the status item. It is safe to call more than once.
 func (t *Tray) Close() {
-	if t.closed {
+	if t == nil {
+		return
+	}
+	if !t.app.checkCanMutateLifecycle("Tray.Close") {
+		return
+	}
+	t.closeInternal()
+}
+
+func (t *Tray) closeInternal() {
+	if t == nil || t.closed {
 		return
 	}
 	t.closed = true

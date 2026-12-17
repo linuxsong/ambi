@@ -283,9 +283,7 @@ func (b *builder) recordThemeBoundary(nb *nodeBuild, th *Theme) {
 		}
 	}
 	c.themeBoundaries = append(c.themeBoundaries, themeScopeBoundary{build: nb, theme: th})
-	for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasThemeScopes; i-- {
-		b.viewBuilds[i].hasThemeScopes = true
-	}
+	b.markBuildFlag(viewBuildHasThemeScopes)
 }
 
 func (b *builder) restoreThemeScopes(c *viewBuildCache, skip []int) bool {
@@ -297,14 +295,12 @@ func (b *builder) restoreStaticThemeScopes(c *viewBuildCache, skip []int) bool {
 }
 
 func (b *builder) restoreThemeScopesWithSelf(c *viewBuildCache, skip []int, includeSelf bool) bool {
-	if !c.hasThemeScopes {
+	if !c.hasFlag(viewBuildHasThemeScopes) {
 		return false
 	}
 	restored := b.collectRestoredThemeScopes(c, skip, includeSelf)
 	if restored {
-		for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasThemeScopes; i-- {
-			b.viewBuilds[i].hasThemeScopes = true
-		}
+		b.markBuildFlag(viewBuildHasThemeScopes)
 	}
 	return restored
 }
@@ -313,7 +309,7 @@ func (b *builder) collectRestoredThemeScopes(c *viewBuildCache, skip []int, incl
 	restored := false
 	// Replay inner views before enclosing boundaries so innermost-wins matches initial build order.
 	for j, d := range c.views {
-		if d.hasThemeScopes && !slices.Contains(skip, j) {
+		if d.hasFlag(viewBuildHasThemeScopes) && !slices.Contains(skip, j) {
 			if b.collectRestoredThemeScopes(d, nil, true) {
 				restored = true
 			}
@@ -391,6 +387,8 @@ func (b *builder) evalThemeScope(e *themeScopeEl, owner View, scope string, dir 
 }
 
 func (b *builder) buildThemeScope(e *themeScopeEl, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
+	prevScope := b.enterLocal(0, "theme", scope)
+	defer b.restoreOutputScope(prevScope)
 	if e.theme == nil {
 		return b.build(b.evalThemeScope(e, owner, scope, ts.layoutDirection, b.th), parent, owner, scope, ts, disabled)
 	}

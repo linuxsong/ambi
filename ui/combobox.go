@@ -324,7 +324,7 @@ func (b *builder) comboLayer(n *node, owner View) {
 		if c.content != nil {
 			row.MinHeight(28)
 			row.presentational = true
-			row.Child(verifyValue(w, "suggestion content:"+full+"/"+id, func() Element {
+			row.localChild(verifyValue(w, "suggestion content:"+full+"/"+id, func() Element {
 				return c.content(cx, i, OptionState{Highlighted: highlighted})
 			}))
 		} else {

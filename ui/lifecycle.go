@@ -34,6 +34,12 @@ func (a *App) OnQuit(fn func()) { a.onQuit = fn }
 
 // RequestQuit quits as Cmd-Q does: OnQuitRequest is asked first.
 func (a *App) RequestQuit() {
+	if a == nil {
+		return
+	}
+	if !a.checkCanMutateLifecycle("App.RequestQuit") {
+		return
+	}
 	if a.closingOrFatal() {
 		return
 	}
@@ -51,10 +57,45 @@ func (a *App) RequestQuit() {
 // after the windows are closed (pending Agent waits end) and GPU resources
 // released. A Headless application closes its windows at once.
 func (a *App) Quit() {
+	if a == nil {
+		return
+	}
+	if !a.checkCanMutateLifecycle("App.Quit") {
+		return
+	}
 	if a.closingOrFatal() {
 		return
 	}
 	a.executeQuit()
+}
+
+type lifecyclePhaseError string
+
+func (e lifecyclePhaseError) Error() string { return string(e) }
+
+// checkCanMutateLifecycle enforces the same pure-phase boundary as Value.Set
+// and ModelNotifier writes: mutating window, app, or tray lifecycle is
+// forbidden during frame build/paint and Derived computation, and silently
+// ignored during read-only verification reruns (valueAppCheck).
+func (a *App) checkCanMutateLifecycle(op string) bool {
+	var d *valueDomain
+	if a != nil {
+		d = a.values
+	}
+	if computingDerived(d) {
+		panic(lifecyclePhaseError("ui: " + op + " during Derived computation"))
+	}
+	if d != nil {
+		switch d.phase {
+		case valueAppCheck:
+			return false
+		case valueAppFrame:
+			panic(lifecyclePhaseError("ui: " + op + " during build or paint"))
+		}
+	} else if valueChecks.Load() != 0 && inValueCheck() {
+		return false
+	}
+	return true
 }
 
 func (a *App) executeQuit() {
@@ -104,7 +145,7 @@ func (a *App) resetInlineGPUForShutdown() {
 func (a *App) closeOpenTraysAndWindowsForQuit() {
 	for _, t := range slices.Clone(a.trays) {
 		if t != nil {
-			t.Close()
+			t.closeInternal()
 		}
 	}
 	for len(a.windows) > 0 {
@@ -115,7 +156,7 @@ func (a *App) closeOpenTraysAndWindowsForQuit() {
 			}
 			progressed = true
 			if w.handle != nil {
-				w.handle.Close()
+				w.closeTree()
 			} else {
 				w.closeRuntime()
 			}

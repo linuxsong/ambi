@@ -273,6 +273,7 @@ const (
 	divHoverFullFrame
 	divSingleLineTextControl
 	divSingleLineInnerBorder
+	divLocalChildren
 )
 
 // DivElement is the general-purpose container element. Create it with Div().
@@ -370,6 +371,17 @@ func (d *DivElement) Child(children ...Element) *DivElement {
 			d.children = append(d.children, c)
 		}
 	}
+	return d
+}
+
+// localChild attaches a non-nil element produced by a control's local content
+// callback and marks this container's children as a local output boundary.
+func (d *DivElement) localChild(el Element) *DivElement {
+	if el == nil || isNilElement(el) {
+		return d
+	}
+	d.flags |= divLocalChildren
+	d.children = append(d.children, el)
 	return d
 }
 

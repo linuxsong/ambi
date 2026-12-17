@@ -15,7 +15,7 @@ import "slices"
 // order, when reusing c can rebuild the paths to them (see pathTo): c's
 // subtree is the presented frame's, under the same parent (see canKeepView).
 func (b *builder) pathTodo(c *viewBuildCache, parent *node) ([]int, bool) {
-	if c.root == nil || (c.radio != nil && (c.radio.dep.used || len(c.radio.errs) != 0)) || !b.canKeepView(c, parent) || (c.hasImages && c.imageEpoch != imageResizes.Load()) {
+	if c.root == nil || (c.radio != nil && (c.radio.dep.used || len(c.radio.errs) != 0)) || !b.canKeepView(c, parent) || (c.hasFlag(viewBuildHasImages) && c.imageEpoch != imageResizes.Load()) {
 		return nil, false
 	}
 	var todo []int
@@ -43,8 +43,27 @@ func (b *builder) pathTodo(c *viewBuildCache, parent *node) ([]int, bool) {
 		}
 	}
 	for _, j := range todo {
-		if !b.pathTo(c, c.views[j]) {
+		if !b.pathToTopology(c, c.views[j]) {
 			return nil, false
+		}
+	}
+	for _, j := range todo {
+		if s, ok := c.views[j].component.(*forEachSlot); ok {
+			if !b.forEachSourceMatches(s) {
+				return nil, false
+			}
+		}
+	}
+	if c.hasForEachBelow && len(todo) < len(c.views) {
+		k := 0
+		for j, d := range c.views {
+			if k < len(todo) && todo[k] == j {
+				k++
+				continue
+			}
+			if d != nil && d.containsForEach() && !b.cachedForEachSourcesMatch(d) {
+				return nil, false
+			}
 		}
 	}
 	return todo, true
@@ -55,14 +74,24 @@ func (b *builder) pathTodo(c *viewBuildCache, parent *node) ([]int, bool) {
 // root is the presented frame's, at its recorded index under a parent from
 // which the path up to c's root has pathNodes only.
 func (b *builder) pathTo(c, d *viewBuildCache) bool {
+	if !b.pathToTopology(c, d) {
+		return false
+	}
+	if s, ok := d.component.(*forEachSlot); ok {
+		return b.forEachSourceMatches(s)
+	}
+	return true
+}
+
+func (b *builder) pathToTopology(c, d *viewBuildCache) bool {
 	if _, ok := d.component.(*forEachSlot); ok {
-		return b.forEachPathTo(c, d)
+		return b.forEachPathToTopology(c, d)
 	}
 	if e := b.w.views[d.view]; e == nil || !d.current(b.w) && (d.component != nil || e.build != nil) {
 		return false
 	}
 	// A Private node would leave c private when d no longer has it.
-	if d.outer != c || len(d.more) != 0 || d.private || !d.stale && len(d.inner) == 0 {
+	if d.outer != c || len(d.more) != 0 || d.hasFlag(viewBuildPrivate) || !d.stale && len(d.inner) == 0 {
 		return false
 	}
 	r := d.root
@@ -134,34 +163,34 @@ func (b *builder) rebuildPath(c *viewBuildCache, parent *node, todo []int) *node
 	}
 	b.pathBuilt = append(b.pathBuilt, c)
 	b.shared = append(b.shared, c) // place may copy the nodes kept
-	if c.private {
+	if c.hasFlag(viewBuildPrivate) {
 		b.markPrivate()
 	}
-	if c.hasImages {
+	if c.hasFlag(viewBuildHasImages) {
 		b.markImages()
 		if w.verify != nil && !w.verify.replaying && len(c.images) > 0 {
 			b.recordVerifyImageSlots(c.images)
 		}
 	}
-	if c.hasSourceImages {
+	if c.hasFlag(viewBuildHasSourceImages) {
 		b.markSourceImages()
 	}
-	if c.hasVectorIcons {
+	if c.hasFlag(viewBuildHasVectorIcons) {
 		b.markVectorIcons()
 	}
-	if c.hasRadioTargets {
+	if c.hasFlag(viewBuildHasRadioTargets) {
 		b.restoreRadioTargets(c, todo)
 	}
-	if c.hasToolbars {
+	if c.hasFlag(viewBuildHasToolbars) {
 		b.collectViewToolbars(c, todo)
 	}
-	if c.hasMountedActions {
-		c.hasMountedActions = b.restoreMountedActions(c, todo)
+	if c.hasFlag(viewBuildHasMountedActions) {
+		c.setFlag(viewBuildHasMountedActions, b.restoreMountedActions(c, todo))
 	}
 	staticThemed := false
-	if c.hasThemeScopes {
+	if c.hasFlag(viewBuildHasThemeScopes) {
 		staticThemed = b.restoreStaticThemeScopes(c, todo)
-		c.hasThemeScopes = false
+		c.setFlag(viewBuildHasThemeScopes, false)
 	}
 	clear(c.inner)
 	c.inner = c.inner[:0]
@@ -179,12 +208,10 @@ func (b *builder) rebuildPath(c *viewBuildCache, parent *node, todo []int) *node
 	b.popViewSeenAt()
 	b.viewBuilds = b.viewBuilds[:n]
 	if b.applyViewThemeBoundaries(c) || staticThemed {
-		c.hasThemeScopes = true
+		c.setFlag(viewBuildHasThemeScopes, true)
 	}
-	if c.hasThemeScopes {
-		for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasThemeScopes; i-- {
-			b.viewBuilds[i].hasThemeScopes = true
-		}
+	if c.hasFlag(viewBuildHasThemeScopes) {
+		b.markBuildFlag(viewBuildHasThemeScopes)
 	}
 	if !ok {
 		return nil
@@ -273,8 +300,10 @@ func (b *builder) rebuildPathComponentStep(d *viewBuildCache, e *viewEntry, p *n
 	r := e.comps[component]
 	el, output, _ := b.componentOutput(component, component.(componentBuilder), e, in.scope, in.text.layoutDirection, true, r.parentOutput, true)
 	prevOwner, prevOutput := b.componentOwner, b.componentOutputID
+	prevScope := b.enterCached(output)
 	b.componentOwner, b.componentOutputID = d.view, output
 	nd, root := b.buildViewNew(e, component, output, d, el, in, p)
+	b.restoreOutputScope(prevScope)
 	b.componentOwner, b.componentOutputID = prevOwner, prevOutput
 	return nd, root
 }
@@ -312,6 +341,13 @@ func (b *builder) pathStep(c *viewBuildCache, j int, parent, top *node) (*node, 
 	prevCtx, prevTh := b.ctx, b.th
 	prevSkipTheme := b.skipThemeDeps
 	prevNoShrink := b.toolbarNoShrink
+	prevLogicalParent, prevLogicalIndex, prevRowPrefix := b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix
+	switch {
+	case d.input.logicalChild() && p != nil:
+		b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix = p, d.input.childIndex, ""
+	case old != top && !d.input.logicalChild() && b.slotLogicalParent == p:
+		b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix = nil, -1, ""
+	}
 	b.ctx = d.input.ctx
 	b.th = b.effectiveContextTheme(d.input.ctx)
 	if !themesEqual(d.input.ctx.themeContext(), c.input.ctx.themeContext()) {
@@ -321,6 +357,7 @@ func (b *builder) pathStep(c *viewBuildCache, j int, parent, top *node) (*node, 
 	defer func() {
 		b.compDepth = depth
 		b.childIndex = prevChildIndex
+		b.slotLogicalParent, b.slotLogicalIndex, b.slotRowPrefix = prevLogicalParent, prevLogicalIndex, prevRowPrefix
 		b.ctx, b.th = prevCtx, prevTh
 		b.skipThemeDeps = prevSkipTheme
 		b.toolbarNoShrink = prevNoShrink
@@ -330,11 +367,16 @@ func (b *builder) pathStep(c *viewBuildCache, j int, parent, top *node) (*node, 
 	in := b.viewInput(p, d.input.scope, d.input.text, d.input.disabled)
 	var root *node
 	todo, path := []int(nil), false
+	if old == top && b.slotLogicalParent == p && b.slotRowPrefix != "" && d.input.parentKey == in.parentKey {
+		d.input.index = in.index
+	}
 	if b.reuse(e, d, in) == reusePath {
 		todo, path = b.pathTodo(d, p)
 	}
 	if path {
+		prevScope := b.enterCached(d.output)
 		root = b.rebuildPath(d, p, todo)
+		b.restoreOutputScope(prevScope)
 		if p != nil && p.toolbarOverflow != 0 && d.toolbarWrapper != nil && root != nil {
 			d.toolbarItem = b.applyToolbarWrapper(root, d.toolbarWrapper)
 		}
@@ -344,7 +386,9 @@ func (b *builder) pathStep(c *viewBuildCache, j int, parent, top *node) (*node, 
 			nd, root = b.rebuildPathComponentStep(d, e, p, in)
 		} else {
 			el := w.renderView(d.view, in.scope, in.text.layoutDirection, b.th)
+			prevScope := b.enterCached(e.output)
 			nd, root = b.buildViewNew(e, nil, e.output, e.build, el, in, p)
+			b.restoreOutputScope(prevScope)
 		}
 		if d.toolbarWrapper != nil {
 			nd.toolbarWrapper = d.toolbarWrapper
@@ -353,6 +397,9 @@ func (b *builder) pathStep(c *viewBuildCache, j int, parent, top *node) (*node, 
 			}
 		}
 		c.views[j] = nd
+		if nd.containsForEach() {
+			b.markHasForEachAbove(len(b.viewBuilds) - 1)
+		}
 		if !nd.safe {
 			for _, o := range b.viewBuilds {
 				o.safe = false
@@ -504,7 +551,7 @@ func (b *builder) verifyPath(c *viewBuildCache, todo []int) bool {
 			b.errorf("internal: path copy %s is not its slot's laid out version", describeNode(n))
 			return false
 		}
-		if n.private && !c.private {
+		if n.private && !c.hasFlag(viewBuildPrivate) {
 			b.errorf("internal: path copy %s is Private, its view build is not", describeNode(n))
 			return false
 		}

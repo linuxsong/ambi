@@ -510,3 +510,106 @@ func TestChildRedrawAfterFailedBuild(t *testing.T) {
 		})
 	}
 }
+
+func TestChartConsecutiveFailedBuildsKeepShown(t *testing.T) {
+	for _, kind := range []string{"xy", "pie"} {
+		t.Run(kind, func(t *testing.T) {
+			var err error
+			var handle *ui.Handle
+			var shown, current, other1, other2 ui.Element
+			var x, y float32
+			var want string
+
+			if kind == "xy" {
+				xyShown := Line("chart", S("a", []float64{1, 2, 3}), S("b", []float64{4, 5, 6})).Add(
+					Tooltip().Content(func(cx *ui.Cx, h Hover) ui.Element {
+						handle = cx.Handle()
+						return ui.Text(h.Label)
+					}),
+				)
+				shown = xyShown
+				other1 = Line("chart", S("other1", []float64{9}))
+				other2 = Line("chart", S("other2", []float64{8}))
+				current = shown
+				w, parent := headless(t, func() ui.Element {
+					return ui.Div().Column().Child(current).Child(transientSibling{err: &err})
+				}, 600, 300)
+				w.Focus("root/chart")
+				x, y = plotPoint(t, w, xyShown, 1)
+				want = "2: a 3, b 6"
+
+				w.Run(func(app *ui.App) {
+					current, err = other1, errors.New("fail 1")
+					app.SetTheme(ui.LightTheme())
+				})
+				w.Run(func(app *ui.App) {
+					current, err = other2, errors.New("fail 2")
+					app.SetTheme(ui.DarkTheme())
+				})
+				if errs := w.Errors(); len(errs) != 2 {
+					t.Fatalf("expected 2 failed candidate errors, got %v", errs)
+				}
+
+				w.Run(func(*ui.App) { current, err = shown, nil })
+				before, renders := parent.renders, w.Renders()
+				summary := w.Find("root/chart").Value
+				w.HoverAt(x, y)
+				if got := w.Find("root/chart").Value; got != summary || strings.Contains(got, "other") || w.Find("root/chart/plot/tip") == nil || handle == nil {
+					t.Fatalf("hover after 2 failures: %q, handle=%v, errors %v", got, handle, w.Errors())
+				}
+				if pressErr := w.Press("end"); pressErr != nil {
+					t.Fatal(pressErr)
+				}
+				if got := w.Find("root/chart").Value; got != want {
+					t.Fatalf("keyboard after 2 failures: %q, want %q", got, want)
+				}
+				rendersBeforeHandle := w.Renders()
+				handle.Update(func(*ui.Cx) {})
+				w.Settle()
+				if got := w.Find("root/chart").Value; got != want || parent.renders != before || w.Renders() != rendersBeforeHandle+1 || rendersBeforeHandle <= renders || len(w.Errors()) != 2 {
+					t.Fatalf("handle redraw after 2 failures: %q, parent %d->%d, renders %d->%d->%d, errors %v",
+						got, before, parent.renders, renders, rendersBeforeHandle, w.Renders(), w.Errors())
+				}
+			} else {
+				pieShown := Pie("chart", Slice("a", 1), Slice("b", 1))
+				shown = pieShown
+				other1 = Pie("chart", Slice("other1", 1))
+				other2 = Pie("chart", Slice("other2", 1))
+				current = shown
+				w, parent := headless(t, func() ui.Element {
+					return ui.Div().Column().Child(current).Child(transientSibling{err: &err})
+				}, 600, 300)
+				w.Focus("root/chart")
+				p, g := w.Find("root/chart/plot"), pieShown.view.geom
+				x, y = p.Bounds[0]+g.cx-g.outer/2, p.Bounds[1]+g.cy
+				want = "b: 1 (50%)"
+
+				w.Run(func(app *ui.App) {
+					current, err = other1, errors.New("fail 1")
+					app.SetTheme(ui.LightTheme())
+				})
+				w.Run(func(app *ui.App) {
+					current, err = other2, errors.New("fail 2")
+					app.SetTheme(ui.DarkTheme())
+				})
+				if errs := w.Errors(); len(errs) != 2 {
+					t.Fatalf("expected 2 failed candidate errors, got %v", errs)
+				}
+
+				w.Run(func(*ui.App) { current, err = shown, nil })
+				before := parent.renders
+				summary := w.Find("root/chart").Value
+				w.HoverAt(x, y)
+				if got := w.Find("root/chart").Value; got != summary || strings.Contains(got, "other") || w.Find("root/chart/plot/tip") == nil {
+					t.Fatalf("pie hover after 2 failures: %q, errors %v", got, w.Errors())
+				}
+				if pressErr := w.Press("end"); pressErr != nil {
+					t.Fatal(pressErr)
+				}
+				if got := w.Find("root/chart").Value; got != want || parent.renders != before || len(w.Errors()) != 2 {
+					t.Fatalf("pie after 2 failures: %q, parent %d->%d, errors %v", got, before, parent.renders, w.Errors())
+				}
+			}
+		})
+	}
+}

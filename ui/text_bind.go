@@ -168,6 +168,7 @@ func (b *builder) enqueueLayer(l deferredLayer, captureBoundaries bool) {
 	if l.theme == nil {
 		l.theme = b.th
 	}
+	l.setDeclScope(b.snapshotOutput())
 	if captureBoundaries {
 		if s := b.fields; s != nil {
 			if !isSingleOwnerBoundary(s.boundaries, l.owner) {

@@ -781,7 +781,7 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 			row.attrs().grid = &gridSemantics{rowIndex: rowIndex}
 			for column := range 7 {
 				day := m.AddDays(week*7 + column - offset)
-				cell := e.dayCell(w, th, str, owner, full, gridID, direction, storage, dates, state, day, today, m, effMonths, cellSize, disabled, hasWindow, winLo, winHi, isPreview, spanWarn)
+				cell := e.dayCell(b, th, str, owner, full, gridID, direction, storage, dates, state, day, today, m, effMonths, cellSize, disabled, hasWindow, winLo, winHi, isPreview, spanWarn)
 				cell.attrs().grid = &gridSemantics{rowIndex: rowIndex, columnIndex: new(column)}
 				row.Child(cell)
 			}
@@ -794,11 +794,12 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 }
 
 func (e *RangeCalendarElement) dayCell(
-	w *windowRuntime, th *Theme, str *Strings, owner View, full, gridID string,
+	b *builder, th *Theme, str *Strings, owner View, full, gridID string,
 	direction LayoutDirection, storage *elemState, dates cldr.DateData, state rangeCalendarState,
 	day, today, month Date, effMonths int, size float32, disabled bool,
 	hasWindow bool, winLo, winHi Date, isPreview, spanWarn bool,
 ) *DivElement {
+	w := b.w
 	cell := Div().Role(RoleGridCell).Size(size).Shrink(0).AlignItems(Center).JustifyContent(Center).
 		Radius(pillRadius).TextColor(th.Text)
 	if day.IsZero() || (effMonths > 1 && day.Month() != month.Month()) {
@@ -934,14 +935,14 @@ func (e *RangeCalendarElement) dayCell(
 	if e.dayContent == nil {
 		return cell.Child(Text(strconv.Itoa(day.Day())).ID("label"))
 	}
-	cx := &Cx{w: w, view: owner, scope: id, scoped: true, direction: direction, th: th}
+	cx := b.scopedCallbackContext(owner, id, direction, th, false)
 	content := verifyValue(w, "range calendar day:"+id, func() Element {
 		return e.dayContent(cx, day, dayState)
 	})
-	if content == nil {
+	if content == nil || isNilElement(content) {
 		return cell
 	}
-	return cell.Child(Div().ID("content").AlignItems(Center).JustifyContent(Center).Child(content))
+	return cell.Child(Div().ID("content").AlignItems(Center).JustifyContent(Center).localChild(content))
 }
 
 func (e *RangeCalendarElement) pickDay(cx *Cx, storage *elemState, full string, day Date) {

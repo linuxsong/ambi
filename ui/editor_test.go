@@ -1248,3 +1248,54 @@ func TestSyncTextInputRevisionDeduplication(t *testing.T) {
 	})
 	noErrors(t, h)
 }
+
+func TestEditorDecorationsClearRawOnCommit(t *testing.T) {
+	q := "a OR b"
+	v := newView(func(cx *Cx) Element {
+		return Div().Padding(10).Child(
+			Editor("q", q).OnChange(func(_ *Cx, s string) { q = s }).Width(300).Decorations(orDecorations),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 140, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	checkCommittedDeco := func(wantText string) {
+		t.Helper()
+		var checkErr string
+		h.do(func() {
+			st := h.w.states["q"]
+			if st == nil || st.deco == nil {
+				checkErr = fmt.Sprintf("missing deco cache on editor state: %+v", st)
+				return
+			}
+			if st.deco.raw != nil {
+				checkErr = fmt.Sprintf("deco.raw not cleared after frame commit: len=%d", len(st.deco.raw))
+				return
+			}
+			if !st.deco.hasPresented || st.deco.presentedText != wantText || len(st.deco.presentedSegs) == 0 {
+				checkErr = fmt.Sprintf("unexpected presented deco state: hasPresented=%v text=%q segs=%d",
+					st.deco.hasPresented, st.deco.presentedText, len(st.deco.presentedSegs))
+			}
+		})
+		if checkErr != "" {
+			t.Fatal(checkErr)
+		}
+	}
+
+	checkCommittedDeco(q)
+
+	h.Focus("q")
+	h.do(func() { h.w.markPaintState("q") })
+	h.Settle()
+	noErrors(t, h)
+	checkCommittedDeco(q)
+
+	h.Type(" OR c")
+	h.Settle()
+	noErrors(t, h)
+	checkCommittedDeco(q)
+	if n := glyphsColored(h, orColor); n != 4 {
+		t.Fatalf("decorated glyphs after typing = %d, want 4", n)
+	}
+}

@@ -16,6 +16,7 @@ const (
 	viewFlagLabelText
 	viewFlagToolbarNoShrink
 	viewFlagFitRoot
+	viewFlagLogicalChild
 )
 
 // viewBuildInput is everything inherited from outside a view's element tree.
@@ -58,6 +59,10 @@ func (in viewBuildInput) toolbarNoShrink() bool {
 	return in.flags&viewFlagToolbarNoShrink != 0
 }
 
+func (in viewBuildInput) logicalChild() bool {
+	return in.flags&viewFlagLogicalChild != 0
+}
+
 type viewState struct {
 	exists, hovered, pressed, dragging, dragOver bool
 	focused, tooltip, open                       bool
@@ -83,15 +88,48 @@ type viewState struct {
 // more link back. A build is in the frame while a chain of containers leads
 // to a view the frame reached (see held), so keeping a subtree needs no visit
 // of the views within it.
+type viewBuildFlags uint8
+
+const (
+	viewBuildPrivate viewBuildFlags = 1 << iota
+	viewBuildHasImages
+	viewBuildHasSourceImages
+	viewBuildHasVectorIcons
+	viewBuildHasRadioTargets
+	viewBuildHasToolbars
+	viewBuildHasMountedActions
+	viewBuildHasThemeScopes
+)
+
+func (c *viewBuildCache) hasFlag(f viewBuildFlags) bool {
+	return c.flags&f != 0
+}
+
+func (c *viewBuildCache) setFlag(f viewBuildFlags, on bool) {
+	if on {
+		c.flags |= f
+	} else {
+		c.flags &^= f
+	}
+}
+
+func (b *builder) markBuildFlag(f viewBuildFlags) {
+	for i := len(b.viewBuilds) - 1; i >= 0 && !b.viewBuilds[i].hasFlag(f); i-- {
+		b.viewBuilds[i].flags |= f
+	}
+}
+
 type viewBuildCache struct {
-	root      *node
-	view      View
-	component Element // nil for a view; otherwise view owns the component
-	input     viewBuildInput
-	rendered  uint64
-	output    uint64 // the output built (viewEntry.output)
-	safe      bool
-	stale     bool
+	root            *node
+	view            View
+	component       Element // nil for a view; otherwise view owns the component
+	input           viewBuildInput
+	rendered        uint64
+	output          uint64 // the output built (viewEntry.output)
+	safe            bool
+	stale           bool
+	hasForEachBelow bool
+	flags           viewBuildFlags
 	// reads are the states the view's own elements read; the views within
 	// record theirs.
 	reads           []stateRead
@@ -108,27 +146,19 @@ type viewBuildCache struct {
 	check []viewState
 	// used is the last build pass that built the view or visited it in a
 	// reuse; a kept build's views are not visited (see cacheValid).
-	used uint64
-	// private reports a Private node in the subtree; hasImages reports a
-	// direct ImageData node in the subtree; images are the slots of the view's
-	// own images, last laid out at imageEpoch (see keepView).
-	private           bool
-	hasImages         bool
-	hasSourceImages   bool
-	hasVectorIcons    bool
-	hasRadioTargets   bool
-	hasToolbars       bool
-	hasMountedActions bool
-	hasThemeScopes    bool
-	toolbars          []*toolbarMeta
-	toolbarItem       *toolbarItemMeta    // item metadata when this cache builds a direct Toolbar child
-	toolbarWrapper    *toolbarWrapperSpec // wrapping ToolbarItem() metadata around a child View
-	images            []*nodeSlot
-	imageEpoch        uint64
-	sourceImages      []imageBinding
-	vectorIcons       []vectorIconBinding
-	mountedActions    []*actionMeta
-	themeBoundaries   []themeScopeBoundary
+	// stagedMotionPass is the pass that last wrote an uncommitted style
+	// transition update while building this cache.
+	used             uint64
+	stagedMotionPass uint64
+	toolbars         []*toolbarMeta
+	toolbarItem      *toolbarItemMeta    // item metadata when this cache builds a direct Toolbar child
+	toolbarWrapper   *toolbarWrapperSpec // wrapping ToolbarItem() metadata around a child View
+	images           []*nodeSlot
+	imageEpoch       uint64
+	sourceImages     []imageBinding
+	vectorIcons      []vectorIconBinding
+	mountedActions   []*actionMeta
+	themeBoundaries  []themeScopeBoundary
 	// RadioGroup OnSelect target for the common single-group view (inline, no
 	// extra allocation); radio holds outer-group dependencies, replay values,
 	// build errors, and overflow targets only when needed (ADR-060 stage 8).
@@ -251,10 +281,10 @@ func (b *builder) radioDepMatches(c *viewBuildCache) bool {
 
 func (b *builder) replayViewEffects(c *viewBuildCache) {
 	b.replayRadioReuse(c)
-	if c.hasMountedActions {
+	if c.hasFlag(viewBuildHasMountedActions) {
 		b.restoreMountedActions(c, nil)
 	}
-	if c.hasThemeScopes {
+	if c.hasFlag(viewBuildHasThemeScopes) {
 		b.restoreThemeScopes(c, nil)
 	}
 }
@@ -284,7 +314,7 @@ func (b *builder) replayRadioReuse(c *viewBuildCache) {
 			b.addRadioError(err)
 		}
 	}
-	if c.hasRadioTargets {
+	if c.hasFlag(viewBuildHasRadioTargets) {
 		b.restoreRadioTargets(c, nil)
 	}
 }
@@ -300,7 +330,17 @@ func (b *builder) viewInput(parent *node, scope string, ts textStyle, disabled b
 		ctx: b.ctx, childIndex: b.childIndex,
 	}
 	if parent != nil {
-		in.parentKey, in.index = b.slotOf(parent).key, len(parent.children)
+		idx := len(parent.children)
+		if b.slotLogicalParent == parent {
+			if b.slotRowPrefix != "" {
+				if b.slotLogicalIndex >= 0 {
+					idx = b.slotLogicalIndex
+				}
+			} else {
+				flags |= viewFlagLogicalChild
+			}
+		}
+		in.parentKey, in.index = b.slotOf(parent).key, idx
 		if parent.private {
 			flags |= viewFlagPrivate
 		}
@@ -430,6 +470,7 @@ func (b *builder) buildViewOutput(v View, el Element, parent *node, scope string
 	defer b.popBoundary()
 	w := b.w
 	e := w.views[v]
+	defer b.restoreOutputScope(b.enterCached(e.output))
 	in := b.viewInput(parent, scope, ts, disabled)
 	start := w.verifyStart()
 	c := e.build
@@ -468,6 +509,9 @@ func (b *builder) reuseView(c *viewBuildCache, parent *node) (*node, bool) {
 	w := b.w
 	keep := c.root != nil && c.used != w.passSeq && b.canKeepView(c, parent)
 	if !keep && !b.canShareView(c) {
+		return nil, false
+	}
+	if c.containsForEach() && !b.cachedForEachSourcesMatch(c) {
 		return nil, false
 	}
 	w.reusedViews++
@@ -516,8 +560,9 @@ func (b *builder) buildViewNew(e *viewEntry, component Element, output uint64, o
 	// The builds containing the old one cannot be reused with it.
 	w.replaceBuild(old)
 	w.rebuiltViews++
-	// A view without output renders again whenever it is built.
-	c := &viewBuildCache{view: e.view, component: component, input: in, rendered: e.rendered, output: output, safe: b.tree == w.tree && el != nil, used: w.passSeq,
+	// A view without output renders again whenever it is built; cached component
+	// boundaries (including nil-output ForEach rows) retain their empty output.
+	c := &viewBuildCache{view: e.view, component: component, input: in, rendered: e.rendered, output: output, safe: b.tree == w.tree && (el != nil || component != nil), used: w.passSeq,
 		imageEpoch: imageResizes.Load()}
 	if component != nil {
 		c.valueBoundaries = 1
@@ -611,7 +656,7 @@ func (c *viewBuildCache) outputStale(e *viewEntry) bool {
 func (b *builder) reuse(e *viewEntry, c *viewBuildCache, in viewBuildInput) reuseKind {
 	w := b.w
 	if b.noNodeReuse || w.verifying() || b.tree != w.tree || c == nil || !c.safe || c.stale || e.dirty ||
-		c.outputStale(e) || !c.input.equal(in) || !b.radioDepMatches(c) ||
+		c.stagedMotionPass > w.committedPass || c.outputStale(e) || !c.input.equal(in) || !b.radioDepMatches(c) ||
 		w.verify != nil && c.verify == nil || w.refAsk.pending() || !w.cacheValid(c) {
 		return reuseNone
 	}
@@ -679,6 +724,69 @@ func (b *builder) verifyNotified(c *viewBuildCache) bool {
 	return true
 }
 
+// containsForEach reports whether c itself is a ForEach boundary or strictly
+// contains at least one ForEach boundary in its cached descendants.
+func (c *viewBuildCache) containsForEach() bool {
+	if c == nil {
+		return false
+	}
+	if _, isFE := c.component.(*forEachSlot); isFE {
+		return true
+	}
+	return c.hasForEachBelow
+}
+
+func (b *builder) markHasForEachAbove(start int) {
+	for i := start; i >= 0 && !b.viewBuilds[i].hasForEachBelow; i-- {
+		b.viewBuilds[i].hasForEachBelow = true
+	}
+}
+
+func (b *builder) forEachSourceMatches(s *forEachSlot) bool {
+	base := s.replayBase()
+	a := s.activeAdapter()
+	if !base.valid || a == nil {
+		return false
+	}
+	if a.notifier() == base.notifier {
+		return true
+	}
+	if s.committedValid && !b.w.verifying() {
+		if e := s.slotKey.owner; e != nil && b.w.views[e.view] == e {
+			if r, ok := e.comps[s]; ok && !r.dirty {
+				b.w.markComponentDirty(e.view, s, "", causeEvent, false)
+			}
+		}
+	}
+	return false
+}
+
+// cachedForEachSourcesMatch checks top-down that kept ForEach boundaries in
+// c's subtree still bind to the same ModelNotifier instance as their baseline.
+// It stops at outer mismatches without touching inner proxies under detached
+// outer rows and uses hasForEachBelow to skip flat subtrees in O(1).
+func (b *builder) cachedForEachSourcesMatch(c *viewBuildCache) bool {
+	if c == nil {
+		return true
+	}
+	if s, ok := c.component.(*forEachSlot); ok {
+		if !b.forEachSourceMatches(s) {
+			return false
+		}
+		if !c.hasForEachBelow {
+			return true
+		}
+	} else if !c.hasForEachBelow {
+		return true
+	}
+	for _, child := range c.views {
+		if child != nil && child.containsForEach() && !b.cachedForEachSourcesMatch(child) {
+			return false
+		}
+	}
+	return true
+}
+
 // recordView adds c to the views of the build containing it. The builds
 // containing an unsafe one are unsafe.
 func (b *builder) recordView(c *viewBuildCache) {
@@ -686,6 +794,9 @@ func (b *builder) recordView(c *viewBuildCache) {
 		o := b.viewBuilds[n-1]
 		o.views = append(o.views, c)
 		o.valueBoundaries += c.valueBoundaries
+		if c.containsForEach() {
+			b.markHasForEachAbove(n - 1)
+		}
 		if !c.safe {
 			for _, o := range b.viewBuilds {
 				o.safe = false
@@ -752,21 +863,21 @@ func (b *builder) shareView(c *viewBuildCache, parent *node) *node {
 	if root != old {
 		c.moveRoot(old, root)
 	}
-	if c.hasImages {
+	if c.hasFlag(viewBuildHasImages) {
 		b.markImages()
 	}
-	if c.hasSourceImages {
+	if c.hasFlag(viewBuildHasSourceImages) {
 		b.markSourceImages()
 		b.shareSourceImages(c)
 	}
-	if c.hasVectorIcons {
+	if c.hasFlag(viewBuildHasVectorIcons) {
 		b.markVectorIcons()
 		b.shareVectorIcons(c)
 	}
-	if c.hasToolbars {
+	if c.hasFlag(viewBuildHasToolbars) {
 		b.collectViewToolbars(c, nil)
 	}
-	if c.hasThemeScopes {
+	if c.hasFlag(viewBuildHasThemeScopes) {
 		b.restoreThemeScopes(c, nil)
 	}
 	b.shared = append(b.shared, c)

@@ -12,7 +12,7 @@ import (
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 )
 
-// Metal SDK numeric constants verified against the macOS Metal headers.
+// Metal SDK numeric constants verified against macOS Metal headers.
 const (
 	nsUTF8StringEncoding uint64 = 4
 
@@ -21,8 +21,6 @@ const (
 	mtlPixelFormatRGBA8Unorm  uint64 = 70
 	mtlPixelFormatBGRA8Unorm  uint64 = 80
 	mtlPixelFormatRGBA32Float uint64 = 125
-
-	mtlTextureType2D uint64 = 2
 
 	mtlTextureUsageShaderRead   uint64 = 1
 	mtlTextureUsageRenderTarget uint64 = 4
@@ -33,12 +31,9 @@ const (
 	mtlResourceStorageModeShared  uint64 = 0
 	mtlResourceStorageModePrivate uint64 = 32
 
-	mtlVertexFormatInvalid uint64 = 0
-	mtlVertexFormatFloat4  uint64 = 31
-
+	mtlVertexFormatFloat4            uint64 = 31
 	mtlVertexStepFunctionPerInstance uint64 = 2
-
-	mtlPrimitiveTypeTriangle uint64 = 3
+	mtlPrimitiveTypeTriangle         uint64 = 3
 
 	mtlLoadActionClear  uint64 = 2
 	mtlStoreActionStore uint64 = 1
@@ -59,57 +54,40 @@ const (
 	mtlSamplerMinMagFilterLinear     uint64 = 1
 	mtlSamplerMipFilterNearest       uint64 = 1
 
-	mtlCommandBufferStatusNotEnqueued uint64 = 0
-	mtlCommandBufferStatusEnqueued    uint64 = 1
-	mtlCommandBufferStatusCommitted   uint64 = 2
-	mtlCommandBufferStatusScheduled   uint64 = 3
-	mtlCommandBufferStatusCompleted   uint64 = 4
-	mtlCommandBufferStatusError       uint64 = 5
-
+	mtlCommandBufferStatusCompleted    uint64 = 4
+	mtlCommandBufferStatusError        uint64 = 5
 	mtlCommandBufferErrorDeviceRemoved uint64 = 11
 
 	mtlGPUFamilyApple3 uint64 = 1003
-
-	appleVendorID uint32 = 0x106b
+	appleVendorID      uint32 = 0x106b
 )
 
-type mtlOrigin struct {
-	X, Y, Z uint64
-}
-
-type mtlSize struct {
-	Width, Height, Depth uint64
-}
-
-type mtlRegion struct {
-	Origin mtlOrigin
-	Size   mtlSize
-}
-
-type mtlScissorRect struct {
-	X, Y, Width, Height uint64
-}
-
-type mtlClearColor struct {
-	Red, Green, Blue, Alpha float64
-}
+type (
+	mtlOrigin struct{ X, Y, Z uint64 }
+	mtlSize   struct{ Width, Height, Depth uint64 }
+	mtlRegion struct {
+		Origin mtlOrigin
+		Size   mtlSize
+	}
+	mtlScissorRect struct{ X, Y, Width, Height uint64 }
+	mtlClearColor  struct{ Red, Green, Blue, Alpha float64 }
+)
 
 type mtlRuntime struct {
-	// C / ObjC runtime primitives
 	selRegisterName         func(name string) uintptr
 	objcGetClass            func(name string) uintptr
 	objcAutoreleasePoolPush func() uintptr
 	objcAutoreleasePoolPop  func(pool uintptr)
 	mtlCopyAllDevices       func() uintptr
 
-	// Typed zero-boxing objc_msgSend wrappers
+	// Typed zero-boxing objc_msgSend wrappers. Composite arguments >16 bytes
+	// (mtlOrigin, mtlSize, mtlRegion, mtlScissorRect) are passed by read-only
+	// pointer per the Darwin arm64 ABI to avoid stack-bundling misalignment.
 	msgID                func(obj, sel uintptr) uintptr
 	msgIDU64             func(obj, sel uintptr, a uint64) uintptr
 	msgIDPtr             func(obj, sel uintptr, a uintptr) uintptr
 	msgIDPtrOutErr       func(obj, sel uintptr, a uintptr, outErr *uintptr) uintptr
-	msgID2Ptr            func(obj, sel uintptr, a, b uintptr) uintptr
 	msgID2PtrOutErr      func(obj, sel uintptr, a, b uintptr, outErr *uintptr) uintptr
-	msgID3Ptr            func(obj, sel uintptr, a, b, c uintptr) uintptr
 	msgID2U64            func(obj, sel uintptr, a, b uint64) uintptr
 	msgIDBytesLenEnc     func(obj, sel uintptr, b unsafe.Pointer, n, enc uint64) uintptr
 	msgIDTexDesc2D       func(cls, sel uintptr, fmt, w, h uint64, mip bool) uintptr
@@ -134,106 +112,43 @@ type mtlRuntime struct {
 	msgBoolBytesLenEnc   func(obj, sel uintptr, b unsafe.Pointer, n, enc uint64) bool
 	msgPtr               func(obj, sel uintptr) unsafe.Pointer
 
-	// Objective-C classes
-	clsNSString              uintptr
-	clsMTLTextureDescriptor  uintptr
-	clsMTLSamplerDescriptor  uintptr
-	clsMTLVertexDescriptor   uintptr
-	clsMTLRenderPipelineDesc uintptr
-	clsMTLRenderPassDesc     uintptr
+	clsNSString, clsMTLTextureDescriptor, clsMTLSamplerDescriptor          uintptr
+	clsMTLVertexDescriptor, clsMTLRenderPipelineDesc, clsMTLRenderPassDesc uintptr
 
-	// Objective-C selectors
-	selAlloc                 uintptr
-	selInit                  uintptr
-	selRetain                uintptr
-	selRelease               uintptr
-	selRespondsToSelector    uintptr
-	selCount                 uintptr
-	selObjectAtIndex         uintptr
-	selObjectAtSubscript     uintptr
-	selInitWithBytesLenEnc   uintptr
-	selLengthOfBytesUsingEnc uintptr
-	selGetCStringMaxLenEnc   uintptr
-	selLocalizedDescription  uintptr
-	selCode                  uintptr
+	selAlloc, selInit, selRetain, selRelease, selRespondsToSelector          uintptr
+	selCount, selObjectAtIndex, selObjectAtSubscript                         uintptr
+	selInitWithBytesLenEnc, selLengthOfBytesUsingEnc, selGetCStringMaxLenEnc uintptr
+	selLocalizedDescription, selCode                                         uintptr
 
-	selName                        uintptr
-	selHasUnifiedMemory            uintptr
-	selIsLowPower                  uintptr
-	selIsHeadless                  uintptr
-	selIsRemovable                 uintptr
-	selSupportsFamily              uintptr
-	selMaxBufferLength             uintptr
-	selNewCommandQueue             uintptr
-	selNewBufferWithLengthOptions  uintptr
-	selNewTextureWithDescriptor    uintptr
-	selNewSamplerStateWithDesc     uintptr
-	selNewLibraryWithSourceOptErr  uintptr
-	selNewFunctionWithName         uintptr
-	selNewRenderPipelineWithDescEr uintptr
+	selName, selHasUnifiedMemory, selIsHeadless, selSupportsFamily, selMaxBufferLength uintptr
+	selNewCommandQueue, selNewBufferWithLengthOptions, selNewTextureWithDescriptor     uintptr
+	selNewSamplerStateWithDesc, selNewLibraryWithSourceOptErr, selNewFunctionWithName  uintptr
+	selNewRenderPipelineWithDescEr                                                     uintptr
 
-	selContents                 uintptr
-	selLength                   uintptr
-	selReplaceRegionMipBytesBPR uintptr
-	selTex2DDescWithFmtWHMip    uintptr
-	selSetUsage                 uintptr
-	selSetStorageMode           uintptr
-	selSetMinFilter             uintptr
-	selSetMagFilter             uintptr
-	selSetMipFilter             uintptr
-	selSetSAddressMode          uintptr
-	selSetTAddressMode          uintptr
-	selSetRAddressMode          uintptr
+	selContents, selReplaceRegionMipBytesBPR, selTex2DDescWithFmtWHMip uintptr
+	selSetUsage, selSetStorageMode                                     uintptr
+	selSetMinFilter, selSetMagFilter, selSetMipFilter                  uintptr
+	selSetSAddressMode, selSetTAddressMode, selSetRAddressMode         uintptr
 
-	selAttributes      uintptr
-	selLayouts         uintptr
-	selSetFormat       uintptr
-	selSetOffset       uintptr
-	selSetBufferIndex  uintptr
-	selSetStride       uintptr
-	selSetStepFunction uintptr
-	selSetStepRate     uintptr
+	selAttributes, selLayouts, selSetFormat, selSetOffset, selSetBufferIndex uintptr
+	selSetStride, selSetStepFunction, selSetStepRate                         uintptr
 
-	selSetVertexFunction              uintptr
-	selSetFragmentFunction            uintptr
-	selSetVertexDescriptor            uintptr
-	selColorAttachments               uintptr
-	selSetPixelFormat                 uintptr
-	selSetWriteMask                   uintptr
-	selSetBlendingEnabled             uintptr
-	selSetRgbBlendOperation           uintptr
-	selSetAlphaBlendOperation         uintptr
-	selSetSourceRGBBlendFactor        uintptr
-	selSetDestinationRGBBlendFactor   uintptr
-	selSetSourceAlphaBlendFactor      uintptr
-	selSetDestinationAlphaBlendFactor uintptr
+	selSetVertexFunction, selSetFragmentFunction, selSetVertexDescriptor      uintptr
+	selColorAttachments, selSetPixelFormat, selSetWriteMask                   uintptr
+	selSetBlendingEnabled, selSetRgbBlendOperation, selSetAlphaBlendOperation uintptr
+	selSetSourceRGBBlendFactor, selSetDestinationRGBBlendFactor               uintptr
+	selSetSourceAlphaBlendFactor, selSetDestinationAlphaBlendFactor           uintptr
 
-	selCommandBuffer                uintptr
-	selRenderCommandEncoderWithDesc uintptr
-	selBlitCommandEncoder           uintptr
-	selCommit                       uintptr
-	selWaitUntilCompleted           uintptr
-	selStatus                       uintptr
-	selError                        uintptr
+	selCommandBuffer, selRenderCommandEncoderWithDesc, selBlitCommandEncoder uintptr
+	selCommit, selWaitUntilCompleted, selStatus, selError                    uintptr
 
-	selRenderPassDescriptor uintptr
-	selSetTexture           uintptr
-	selSetLoadAction        uintptr
-	selSetStoreAction       uintptr
-	selSetClearColor        uintptr
+	selRenderPassDescriptor, selSetTexture, selSetLoadAction, selSetStoreAction, selSetClearColor uintptr
 
-	selSetRenderPipelineState  uintptr
-	selSetScissorRect          uintptr
-	selSetVertexBufferOffAt    uintptr
-	selSetFragmentBufferOffAt  uintptr
-	selSetVertexTextureAt      uintptr
-	selSetFragmentTextureAt    uintptr
-	selSetVertexSamplerAt      uintptr
-	selSetFragmentSamplerAt    uintptr
-	selDrawPrimitivesInstanced uintptr
-	selCopyFromTexToTex        uintptr
-	selCopyFromTexToBuf        uintptr
-	selEndEncoding             uintptr
+	selSetRenderPipelineState, selSetScissorRect                                         uintptr
+	selSetVertexBufferOffAt, selSetFragmentBufferOffAt                                   uintptr
+	selSetVertexTextureAt, selSetFragmentTextureAt                                       uintptr
+	selSetVertexSamplerAt, selSetFragmentSamplerAt                                       uintptr
+	selDrawPrimitivesInstanced, selCopyFromTexToTex, selCopyFromTexToBuf, selEndEncoding uintptr
 }
 
 var (
@@ -251,28 +166,28 @@ func loadMetalRuntime() (*mtlRuntime, error) {
 }
 
 func initMetalRuntime() {
-	libObjc, err := purego.Dlopen("/usr/lib/libobjc.A.dylib", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+	const flags = purego.RTLD_LAZY | purego.RTLD_GLOBAL
+	libObjc, err := purego.Dlopen("/usr/lib/libobjc.A.dylib", flags)
 	if err != nil {
 		mtlErr = fmt.Errorf("gpu: load libobjc: %w", err)
 		return
 	}
-	if _, err := purego.Dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", purego.RTLD_LAZY|purego.RTLD_GLOBAL); err != nil {
+	if _, err := purego.Dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", flags); err != nil {
 		mtlErr = fmt.Errorf("gpu: load Foundation: %w", err)
 		return
 	}
-	libMetal, err := purego.Dlopen("/System/Library/Frameworks/Metal.framework/Metal", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+	libMetal, err := purego.Dlopen("/System/Library/Frameworks/Metal.framework/Metal", flags)
 	if err != nil {
 		mtlErr = fmt.Errorf("gpu: load Metal framework: %w", err)
 		return
 	}
-
 	msgSendSym, err := purego.Dlsym(libObjc, "objc_msgSend")
 	if err != nil {
 		mtlErr = fmt.Errorf("gpu: lookup objc_msgSend: %w", err)
 		return
 	}
 
-	for _, sym := range []struct {
+	for _, s := range []struct {
 		lib uintptr
 		fn  any
 		nm  string
@@ -283,50 +198,29 @@ func initMetalRuntime() {
 		{libObjc, &mtlRT.objcAutoreleasePoolPop, "objc_autoreleasePoolPop"},
 		{libMetal, &mtlRT.mtlCopyAllDevices, "MTLCopyAllDevices"},
 	} {
-		addr, derr := purego.Dlsym(sym.lib, sym.nm)
+		addr, derr := purego.Dlsym(s.lib, s.nm)
 		if derr != nil {
-			mtlErr = fmt.Errorf("gpu: lookup %s: %w", sym.nm, derr)
+			mtlErr = fmt.Errorf("gpu: lookup %s: %w", s.nm, derr)
 			return
 		}
-		purego.RegisterFunc(sym.fn, addr)
+		purego.RegisterFunc(s.fn, addr)
 	}
 
 	for _, fn := range []any{
-		&mtlRT.msgID,
-		&mtlRT.msgIDU64,
-		&mtlRT.msgIDPtr,
-		&mtlRT.msgIDPtrOutErr,
-		&mtlRT.msgID2Ptr,
-		&mtlRT.msgID2PtrOutErr,
-		&mtlRT.msgID3Ptr,
-		&mtlRT.msgID2U64,
-		&mtlRT.msgIDBytesLenEnc,
-		&mtlRT.msgIDTexDesc2D,
-		&mtlRT.msgVoid,
-		&mtlRT.msgVoidU64,
-		&mtlRT.msgVoidBool,
-		&mtlRT.msgVoidPtr,
-		&mtlRT.msgVoidPtrU64,
-		&mtlRT.msgVoidPtrU64U64,
-		&mtlRT.msgVoidClearColor,
-		&mtlRT.msgVoidScissor,
-		&mtlRT.msgVoidReplaceRegion,
-		&mtlRT.msgVoidDrawInstanced,
-		&mtlRT.msgVoidCopyTexToTex,
-		&mtlRT.msgVoidCopyTexToBuf,
-		&mtlRT.msgU64,
-		&mtlRT.msgU64U64,
-		&mtlRT.msgI64,
-		&mtlRT.msgBool,
-		&mtlRT.msgBoolPtr,
-		&mtlRT.msgBoolU64,
-		&mtlRT.msgBoolBytesLenEnc,
+		&mtlRT.msgID, &mtlRT.msgIDU64, &mtlRT.msgIDPtr, &mtlRT.msgIDPtrOutErr, &mtlRT.msgID2PtrOutErr,
+		&mtlRT.msgID2U64, &mtlRT.msgIDBytesLenEnc, &mtlRT.msgIDTexDesc2D,
+		&mtlRT.msgVoid, &mtlRT.msgVoidU64, &mtlRT.msgVoidBool, &mtlRT.msgVoidPtr,
+		&mtlRT.msgVoidPtrU64, &mtlRT.msgVoidPtrU64U64, &mtlRT.msgVoidClearColor,
+		&mtlRT.msgVoidScissor, &mtlRT.msgVoidReplaceRegion, &mtlRT.msgVoidDrawInstanced,
+		&mtlRT.msgVoidCopyTexToTex, &mtlRT.msgVoidCopyTexToBuf,
+		&mtlRT.msgU64, &mtlRT.msgU64U64, &mtlRT.msgI64,
+		&mtlRT.msgBool, &mtlRT.msgBoolPtr, &mtlRT.msgBoolU64, &mtlRT.msgBoolBytesLenEnc,
 		&mtlRT.msgPtr,
 	} {
 		purego.RegisterFunc(fn, msgSendSym)
 	}
 
-	for _, cls := range []struct {
+	for _, c := range []struct {
 		dst *uintptr
 		nm  string
 	}{
@@ -337,14 +231,13 @@ func initMetalRuntime() {
 		{&mtlRT.clsMTLRenderPipelineDesc, "MTLRenderPipelineDescriptor"},
 		{&mtlRT.clsMTLRenderPassDesc, "MTLRenderPassDescriptor"},
 	} {
-		*cls.dst = mtlRT.objcGetClass(cls.nm)
-		if *cls.dst == 0 {
-			mtlErr = fmt.Errorf("gpu: ObjC class %s not found", cls.nm)
+		if *c.dst = mtlRT.objcGetClass(c.nm); *c.dst == 0 {
+			mtlErr = fmt.Errorf("gpu: ObjC class %s not found", c.nm)
 			return
 		}
 	}
 
-	for _, sel := range []struct {
+	for _, s := range []struct {
 		dst *uintptr
 		nm  string
 	}{
@@ -363,9 +256,7 @@ func initMetalRuntime() {
 		{&mtlRT.selCode, "code"},
 		{&mtlRT.selName, "name"},
 		{&mtlRT.selHasUnifiedMemory, "hasUnifiedMemory"},
-		{&mtlRT.selIsLowPower, "isLowPower"},
 		{&mtlRT.selIsHeadless, "isHeadless"},
-		{&mtlRT.selIsRemovable, "isRemovable"},
 		{&mtlRT.selSupportsFamily, "supportsFamily:"},
 		{&mtlRT.selMaxBufferLength, "maxBufferLength"},
 		{&mtlRT.selNewCommandQueue, "newCommandQueue"},
@@ -376,7 +267,6 @@ func initMetalRuntime() {
 		{&mtlRT.selNewFunctionWithName, "newFunctionWithName:"},
 		{&mtlRT.selNewRenderPipelineWithDescEr, "newRenderPipelineStateWithDescriptor:error:"},
 		{&mtlRT.selContents, "contents"},
-		{&mtlRT.selLength, "length"},
 		{&mtlRT.selReplaceRegionMipBytesBPR, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:"},
 		{&mtlRT.selTex2DDescWithFmtWHMip, "texture2DDescriptorWithPixelFormat:width:height:mipmapped:"},
 		{&mtlRT.selSetUsage, "setUsage:"},
@@ -433,7 +323,7 @@ func initMetalRuntime() {
 		{&mtlRT.selCopyFromTexToBuf, "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"},
 		{&mtlRT.selEndEncoding, "endEncoding"},
 	} {
-		*sel.dst = mtlRT.selRegisterName(sel.nm)
+		*s.dst = mtlRT.selRegisterName(s.nm)
 	}
 }
 
@@ -447,6 +337,10 @@ func (rt *mtlRuntime) withAutoreleasePool(fn func()) {
 	fn()
 }
 
+func (rt *mtlRuntime) allocInit(cls uintptr) uintptr {
+	return rt.msgID(rt.msgID(cls, rt.selAlloc), rt.selInit)
+}
+
 func (rt *mtlRuntime) retain(obj uintptr) uintptr {
 	if obj == 0 {
 		return 0
@@ -455,10 +349,9 @@ func (rt *mtlRuntime) retain(obj uintptr) uintptr {
 }
 
 func (rt *mtlRuntime) release(obj uintptr) {
-	if obj == 0 {
-		return
+	if obj != 0 {
+		rt.msgVoid(obj, rt.selRelease)
 	}
-	rt.msgVoid(obj, rt.selRelease)
 }
 
 func (rt *mtlRuntime) newNSString(s string) uintptr {
@@ -480,10 +373,11 @@ func (rt *mtlRuntime) nsStringToGo(ns uintptr) string {
 		return ""
 	}
 	buf := make([]byte, n+1)
-	if !rt.msgBoolBytesLenEnc(ns, rt.selGetCStringMaxLenEnc, unsafe.Pointer(unsafe.SliceData(buf)), n+1, nsUTF8StringEncoding) {
+	ok := rt.msgBoolBytesLenEnc(ns, rt.selGetCStringMaxLenEnc, unsafe.Pointer(unsafe.SliceData(buf)), n+1, nsUTF8StringEncoding)
+	runtime.KeepAlive(buf)
+	if !ok {
 		return ""
 	}
-	runtime.KeepAlive(buf)
 	return string(buf[:n])
 }
 
@@ -491,11 +385,10 @@ func (rt *mtlRuntime) nsErrorString(nsErr uintptr) string {
 	if nsErr == 0 {
 		return ""
 	}
-	desc := rt.msgID(nsErr, rt.selLocalizedDescription)
-	return rt.nsStringToGo(desc)
+	return rt.nsStringToGo(rt.msgID(nsErr, rt.selLocalizedDescription))
 }
 
-func toMetalPixelFormat(f webgpu.TextureFormat) (mtlFmt uint64, bpp uint64, ok bool) {
+func toMetalPixelFormat(f webgpu.TextureFormat) (mtlFmt, bpp uint64, ok bool) {
 	switch f {
 	case webgpu.TextureFormatR8Unorm:
 		return mtlPixelFormatR8Unorm, 1, true

@@ -10,18 +10,92 @@ import (
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 )
 
+func (d *Device) lookupOpenEncoderLocked(encoder webgpu.CommandEncoder, op string) (*encoderRes, bool) {
+	enc, ok := lookupRes[*encoderRes](d, uint64(encoder), resCommandEncoder, op)
+	if !ok {
+		return nil, false
+	}
+	if enc.finished || enc.activePass != nil {
+		d.failValidation("%s encoder %d is finished or has an active render pass", op, encoder)
+		return nil, false
+	}
+	return enc, true
+}
+
+func (d *Device) lookupActivePassLocked(pass webgpu.RenderPassEncoder, op string) (*renderPassRes, bool) {
+	rp, ok := lookupRes[*renderPassRes](d, uint64(pass), resRenderPassEncoder, op)
+	if !ok {
+		return nil, false
+	}
+	if rp.enc == nil || rp.enc.activePass != rp {
+		d.failValidation("%s pass %d is not active", op, pass)
+		return nil, false
+	}
+	return rp, true
+}
+
+func (d *Device) validateTexRegionLocked(op string, tex *textureRes, orig webgpu.Origin3D, size webgpu.Extent3D) bool {
+	if orig.Z != 0 || size.DepthOrArrayLayers != 1 ||
+		uint64(orig.X)+uint64(size.Width) > uint64(tex.width) ||
+		uint64(orig.Y)+uint64(size.Height) > uint64(tex.height) {
+		d.failValidation("%s region origin=%+v size=%+v out of bounds %dx%d", op, orig, size, tex.width, tex.height)
+		return false
+	}
+	return true
+}
+
+func (d *Device) validateTexLayoutLocked(op string, bpp uint64, size webgpu.Extent3D, layout webgpu.TextureDataLayout, totalBytes uint64) (uint64, bool) {
+	rowBytes := uint64(size.Width) * bpp
+	bpr := uint64(layout.BytesPerRow)
+	if bpr == 0 {
+		if size.Height != 1 {
+			d.failValidation("%s requires non-zero BytesPerRow for height %d", op, size.Height)
+			return 0, false
+		}
+		bpr = rowBytes
+	}
+	if bpr < rowBytes {
+		d.failValidation("%s BytesPerRow %d < rowBytes %d", op, bpr, rowBytes)
+		return 0, false
+	}
+	if layout.RowsPerImage != 0 && layout.RowsPerImage < size.Height {
+		d.failValidation("%s RowsPerImage %d < height %d", op, layout.RowsPerImage, size.Height)
+		return 0, false
+	}
+	needed := (uint64(size.Height)-1)*bpr + rowBytes
+	if layout.Offset > totalBytes || totalBytes-layout.Offset < needed {
+		d.failValidation("%s offset=%d needed=%d exceeds byte count %d", op, layout.Offset, needed, totalBytes)
+		return 0, false
+	}
+	return bpr, true
+}
+
+func (d *Device) runBlitLocked(enc *encoderRes, fn func(blit uintptr)) {
+	var failed bool
+	d.rt.withAutoreleasePool(func() {
+		blit := d.rt.msgID(enc.mtlCmdBuf, d.rt.selBlitCommandEncoder)
+		if blit == 0 {
+			failed = true
+			return
+		}
+		fn(blit)
+		d.rt.msgVoid(blit, d.rt.selEndEncoding)
+	})
+	if failed {
+		d.recordFault(webgpu.StageDevice, errors.New("metal: blitCommandEncoder returned nil"))
+	}
+}
+
 func (d *Device) WriteBuffer(buffer webgpu.Buffer, offset uint64, data []byte) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.unusableLocked() {
 		return
 	}
-	r, ok := d.lookupLocked(uint64(buffer), resBuffer)
+	buf, ok := lookupRes[*bufferRes](d, uint64(buffer), resBuffer, "WriteBuffer")
 	if !ok {
-		d.failValidation("WriteBuffer invalid buffer %d", buffer)
 		return
 	}
-	buf := r.(*bufferRes)
 	if buf.usage&webgpu.BufferUsageCopyDestination == 0 {
 		d.failValidation("WriteBuffer buffer %d lacks BufferUsageCopyDestination", buffer)
 		return
@@ -40,8 +114,7 @@ func (d *Device) WriteBuffer(buffer webgpu.Buffer, offset uint64, data []byte) {
 			return
 		}
 	}
-	dst := unsafe.Slice((*byte)(buf.contents), buf.size)
-	copy(dst[offset:offset+n], data)
+	copy(unsafe.Slice((*byte)(buf.contents), buf.size)[offset:offset+n], data)
 	runtime.KeepAlive(data)
 }
 
@@ -51,63 +124,32 @@ func (d *Device) WriteTexture(destination webgpu.TextureCopy, data []byte, layou
 	if d.unusableLocked() {
 		return
 	}
-	r, ok := d.lookupLocked(uint64(destination.Texture), resTexture)
+	tex, ok := lookupRes[*textureRes](d, uint64(destination.Texture), resTexture, "WriteTexture")
 	if !ok {
-		d.failValidation("WriteTexture invalid texture %d", destination.Texture)
 		return
 	}
-	tex := r.(*textureRes)
 	if tex.usage&webgpu.TextureUsageCopyDestination == 0 {
 		d.failValidation("WriteTexture texture %d lacks TextureUsageCopyDestination", destination.Texture)
 		return
 	}
-	if destination.Origin.Z != 0 || size.DepthOrArrayLayers != 1 ||
-		uint64(destination.Origin.X)+uint64(size.Width) > uint64(tex.width) ||
-		uint64(destination.Origin.Y)+uint64(size.Height) > uint64(tex.height) {
-		d.failValidation("WriteTexture region origin=%+v size=%+v out of texture bounds %dx%d",
-			destination.Origin, size, tex.width, tex.height)
+	if !d.validateTexRegionLocked("WriteTexture", tex, destination.Origin, size) || size.Width == 0 || size.Height == 0 {
 		return
 	}
-	if size.Width == 0 || size.Height == 0 {
+	bpr, ok := d.validateTexLayoutLocked("WriteTexture", tex.bpp, size, layout, uint64(len(data)))
+	if !ok {
 		return
 	}
-
-	rowBytes := uint64(size.Width) * tex.bpp
-	bpr := uint64(layout.BytesPerRow)
-	if bpr == 0 {
-		if size.Height != 1 {
-			d.failValidation("WriteTexture requires non-zero BytesPerRow for height %d", size.Height)
-			return
-		}
-		bpr = rowBytes
-	}
-	if bpr < rowBytes {
-		d.failValidation("WriteTexture BytesPerRow %d < rowBytes %d", bpr, rowBytes)
-		return
-	}
-	if layout.RowsPerImage != 0 && layout.RowsPerImage < size.Height {
-		d.failValidation("WriteTexture RowsPerImage %d < height %d", layout.RowsPerImage, size.Height)
-		return
-	}
-	needed := (uint64(size.Height)-1)*bpr + rowBytes
-	if layout.Offset > uint64(len(data)) || uint64(len(data))-layout.Offset < needed {
-		d.failValidation("WriteTexture data len %d with offset %d < needed %d", len(data), layout.Offset, needed)
-		return
-	}
-
 	if tex.lastSubmitSeq > d.completedSeq {
 		d.drainPendingLocked()
 		if d.unusableLocked() {
 			return
 		}
 	}
-
 	region := mtlRegion{
-		Origin: mtlOrigin{X: uint64(destination.Origin.X), Y: uint64(destination.Origin.Y), Z: 0},
+		Origin: mtlOrigin{X: uint64(destination.Origin.X), Y: uint64(destination.Origin.Y)},
 		Size:   mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1},
 	}
-	ptr := unsafe.Pointer(unsafe.SliceData(data[layout.Offset:]))
-	d.rt.msgVoidReplaceRegion(tex.mtlTex, d.rt.selReplaceRegionMipBytesBPR, &region, 0, ptr, bpr)
+	d.rt.msgVoidReplaceRegion(tex.mtlTex, d.rt.selReplaceRegionMipBytesBPR, &region, 0, unsafe.Pointer(unsafe.SliceData(data[layout.Offset:])), bpr)
 	runtime.KeepAlive(&region)
 	runtime.KeepAlive(data)
 }
@@ -120,8 +162,7 @@ func (d *Device) CreateCommandEncoder() webgpu.CommandEncoder {
 	}
 	var cb uintptr
 	d.rt.withAutoreleasePool(func() {
-		cb = d.rt.msgID(d.queue, d.rt.selCommandBuffer)
-		if cb != 0 {
+		if cb = d.rt.msgID(d.queue, d.rt.selCommandBuffer); cb != 0 {
 			d.rt.retain(cb)
 		}
 	})
@@ -140,42 +181,28 @@ func (d *Device) CopyTextureToTexture(encoder webgpu.CommandEncoder, source, des
 	if d.unusableLocked() {
 		return
 	}
-	er, ok := d.lookupLocked(uint64(encoder), resCommandEncoder)
+	enc, ok := d.lookupOpenEncoderLocked(encoder, "CopyTextureToTexture")
 	if !ok {
-		d.failValidation("CopyTextureToTexture invalid encoder %d", encoder)
 		return
 	}
-	enc := er.(*encoderRes)
-	if enc.finished || enc.activePass != nil {
-		d.failValidation("CopyTextureToTexture encoder %d is finished or inside active render pass", encoder)
+	srcTex, ok := lookupRes[*textureRes](d, uint64(source.Texture), resTexture, "CopyTextureToTexture")
+	if !ok {
 		return
 	}
-	sr, sok := d.lookupLocked(uint64(source.Texture), resTexture)
-	dr, dok := d.lookupLocked(uint64(destination.Texture), resTexture)
-	if !sok || !dok {
-		d.failValidation("CopyTextureToTexture invalid source=%d or destination=%d", source.Texture, destination.Texture)
+	dstTex, ok := lookupRes[*textureRes](d, uint64(destination.Texture), resTexture, "CopyTextureToTexture")
+	if !ok {
 		return
 	}
-	srcTex := sr.(*textureRes)
-	dstTex := dr.(*textureRes)
-	if srcTex.usage&webgpu.TextureUsageCopySource == 0 {
-		d.failValidation("CopyTextureToTexture source lacks TextureUsageCopySource")
-		return
-	}
-	if dstTex.usage&webgpu.TextureUsageCopyDestination == 0 {
-		d.failValidation("CopyTextureToTexture destination lacks TextureUsageCopyDestination")
+	if srcTex.usage&webgpu.TextureUsageCopySource == 0 || dstTex.usage&webgpu.TextureUsageCopyDestination == 0 {
+		d.failValidation("CopyTextureToTexture missing CopySource/CopyDestination usage")
 		return
 	}
 	if srcTex.format != dstTex.format {
 		d.failValidation("CopyTextureToTexture format mismatch (%d vs %d)", srcTex.format, dstTex.format)
 		return
 	}
-	if source.Origin.Z != 0 || destination.Origin.Z != 0 || size.DepthOrArrayLayers != 1 ||
-		uint64(source.Origin.X)+uint64(size.Width) > uint64(srcTex.width) ||
-		uint64(source.Origin.Y)+uint64(size.Height) > uint64(srcTex.height) ||
-		uint64(destination.Origin.X)+uint64(size.Width) > uint64(dstTex.width) ||
-		uint64(destination.Origin.Y)+uint64(size.Height) > uint64(dstTex.height) {
-		d.failValidation("CopyTextureToTexture region out of bounds")
+	if !d.validateTexRegionLocked("CopyTextureToTexture", srcTex, source.Origin, size) ||
+		!d.validateTexRegionLocked("CopyTextureToTexture", dstTex, destination.Origin, size) {
 		return
 	}
 	if srcTex == dstTex {
@@ -194,33 +221,16 @@ func (d *Device) CopyTextureToTexture(encoder webgpu.CommandEncoder, source, des
 
 	enc.trackRef(d, srcTex)
 	enc.trackRef(d, dstTex)
-
-	var blitFailed bool
-	d.rt.withAutoreleasePool(func() {
-		blit := d.rt.msgID(enc.mtlCmdBuf, d.rt.selBlitCommandEncoder)
-		if blit == 0 {
-			blitFailed = true
-			return
-		}
-		sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y), Z: 0}
+	d.runBlitLocked(enc, func(blit uintptr) {
+		sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y)}
 		sSize := mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1}
-		dOrig := mtlOrigin{X: uint64(destination.Origin.X), Y: uint64(destination.Origin.Y), Z: 0}
-		d.rt.msgVoidCopyTexToTex(
-			blit, d.rt.selCopyFromTexToTex,
-			srcTex.mtlTex, 0, 0,
-			&sOrig,
-			&sSize,
-			dstTex.mtlTex, 0, 0,
-			&dOrig,
-		)
+		dOrig := mtlOrigin{X: uint64(destination.Origin.X), Y: uint64(destination.Origin.Y)}
+		d.rt.msgVoidCopyTexToTex(blit, d.rt.selCopyFromTexToTex,
+			srcTex.mtlTex, 0, 0, &sOrig, &sSize, dstTex.mtlTex, 0, 0, &dOrig)
 		runtime.KeepAlive(&sOrig)
 		runtime.KeepAlive(&sSize)
 		runtime.KeepAlive(&dOrig)
-		d.rt.msgVoid(blit, d.rt.selEndEncoding)
 	})
-	if blitFailed {
-		d.recordFault(webgpu.StageDevice, errors.New("metal: blitCommandEncoder returned nil"))
-	}
 }
 
 func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgpu.TextureCopy, destination webgpu.BufferCopy, size webgpu.Extent3D) {
@@ -229,92 +239,40 @@ func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgp
 	if d.unusableLocked() {
 		return
 	}
-	er, ok := d.lookupLocked(uint64(encoder), resCommandEncoder)
+	enc, ok := d.lookupOpenEncoderLocked(encoder, "CopyTextureToBuffer")
 	if !ok {
-		d.failValidation("CopyTextureToBuffer invalid encoder %d", encoder)
 		return
 	}
-	enc := er.(*encoderRes)
-	if enc.finished || enc.activePass != nil {
-		d.failValidation("CopyTextureToBuffer encoder %d is finished or inside active render pass", encoder)
+	srcTex, ok := lookupRes[*textureRes](d, uint64(source.Texture), resTexture, "CopyTextureToBuffer")
+	if !ok {
 		return
 	}
-	sr, sok := d.lookupLocked(uint64(source.Texture), resTexture)
-	br, bok := d.lookupLocked(uint64(destination.Buffer), resBuffer)
-	if !sok || !bok {
-		d.failValidation("CopyTextureToBuffer invalid source=%d or buffer=%d", source.Texture, destination.Buffer)
+	dstBuf, ok := lookupRes[*bufferRes](d, uint64(destination.Buffer), resBuffer, "CopyTextureToBuffer")
+	if !ok {
 		return
 	}
-	srcTex := sr.(*textureRes)
-	dstBuf := br.(*bufferRes)
-	if srcTex.usage&webgpu.TextureUsageCopySource == 0 {
-		d.failValidation("CopyTextureToBuffer source texture lacks TextureUsageCopySource")
+	if srcTex.usage&webgpu.TextureUsageCopySource == 0 || dstBuf.usage&webgpu.BufferUsageCopyDestination == 0 {
+		d.failValidation("CopyTextureToBuffer missing CopySource/CopyDestination usage")
 		return
 	}
-	if dstBuf.usage&webgpu.BufferUsageCopyDestination == 0 {
-		d.failValidation("CopyTextureToBuffer buffer lacks BufferUsageCopyDestination")
+	if !d.validateTexRegionLocked("CopyTextureToBuffer", srcTex, source.Origin, size) || size.Width == 0 || size.Height == 0 {
 		return
 	}
-	if source.Origin.Z != 0 || size.DepthOrArrayLayers != 1 ||
-		uint64(source.Origin.X)+uint64(size.Width) > uint64(srcTex.width) ||
-		uint64(source.Origin.Y)+uint64(size.Height) > uint64(srcTex.height) {
-		d.failValidation("CopyTextureToBuffer region out of bounds")
-		return
-	}
-	if size.Width == 0 || size.Height == 0 {
-		return
-	}
-
-	rowBytes := uint64(size.Width) * srcTex.bpp
-	bpr := uint64(destination.Layout.BytesPerRow)
-	if bpr == 0 {
-		if size.Height != 1 {
-			d.failValidation("CopyTextureToBuffer requires non-zero BytesPerRow for height %d", size.Height)
-			return
-		}
-		bpr = rowBytes
-	}
-	if bpr < rowBytes {
-		d.failValidation("CopyTextureToBuffer BytesPerRow %d < rowBytes %d", bpr, rowBytes)
-		return
-	}
-	if destination.Layout.RowsPerImage != 0 && destination.Layout.RowsPerImage < size.Height {
-		d.failValidation("CopyTextureToBuffer RowsPerImage %d < height %d", destination.Layout.RowsPerImage, size.Height)
-		return
-	}
-	needed := (uint64(size.Height)-1)*bpr + rowBytes
-	if destination.Layout.Offset > dstBuf.size || needed > dstBuf.size-destination.Layout.Offset {
-		d.failValidation("CopyTextureToBuffer offset=%d needed=%d exceeds buffer size %d",
-			destination.Layout.Offset, needed, dstBuf.size)
+	bpr, ok := d.validateTexLayoutLocked("CopyTextureToBuffer", srcTex.bpp, size, destination.Layout, dstBuf.size)
+	if !ok {
 		return
 	}
 
 	enc.trackRef(d, srcTex)
 	enc.trackRef(d, dstBuf)
-
-	var blitFailed bool
-	d.rt.withAutoreleasePool(func() {
-		blit := d.rt.msgID(enc.mtlCmdBuf, d.rt.selBlitCommandEncoder)
-		if blit == 0 {
-			blitFailed = true
-			return
-		}
-		sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y), Z: 0}
+	d.runBlitLocked(enc, func(blit uintptr) {
+		sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y)}
 		sSize := mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1}
-		d.rt.msgVoidCopyTexToBuf(
-			blit, d.rt.selCopyFromTexToBuf,
-			srcTex.mtlTex, 0, 0,
-			&sOrig,
-			&sSize,
-			dstBuf.mtlBuf, destination.Layout.Offset, bpr, bpr*uint64(size.Height),
-		)
+		d.rt.msgVoidCopyTexToBuf(blit, d.rt.selCopyFromTexToBuf,
+			srcTex.mtlTex, 0, 0, &sOrig, &sSize, dstBuf.mtlBuf, destination.Layout.Offset, bpr, bpr*uint64(size.Height))
 		runtime.KeepAlive(&sOrig)
 		runtime.KeepAlive(&sSize)
-		d.rt.msgVoid(blit, d.rt.selEndEncoding)
 	})
-	if blitFailed {
-		d.recordFault(webgpu.StageDevice, errors.New("metal: blitCommandEncoder returned nil"))
-	}
 }
 
 func (d *Device) BeginRenderPass(encoder webgpu.CommandEncoder, pass webgpu.RenderPassDescriptor) webgpu.RenderPassEncoder {
@@ -323,32 +281,20 @@ func (d *Device) BeginRenderPass(encoder webgpu.CommandEncoder, pass webgpu.Rend
 	if d.unusableLocked() {
 		return 0
 	}
-	er, ok := d.lookupLocked(uint64(encoder), resCommandEncoder)
+	enc, ok := d.lookupOpenEncoderLocked(encoder, "BeginRenderPass")
 	if !ok {
-		d.failValidation("BeginRenderPass invalid encoder %d", encoder)
 		return 0
 	}
-	enc := er.(*encoderRes)
-	if enc.finished || enc.activePass != nil {
-		d.failValidation("BeginRenderPass encoder %d is finished or already has an active pass", encoder)
+	tv, ok := lookupRes[*textureViewRes](d, uint64(pass.ColorAttachment.View), resTextureView, "BeginRenderPass")
+	if !ok {
 		return 0
 	}
-	vr, vok := d.lookupLocked(uint64(pass.ColorAttachment.View), resTextureView)
-	if !vok {
-		d.failValidation("BeginRenderPass invalid texture view %d", pass.ColorAttachment.View)
-		return 0
-	}
-	tv := vr.(*textureViewRes)
 	if tv.tex == nil || tv.tex.usage&webgpu.TextureUsageRenderAttachment == 0 {
 		d.failValidation("BeginRenderPass attachment texture lacks TextureUsageRenderAttachment")
 		return 0
 	}
-	if pass.ColorAttachment.LoadOperation != webgpu.LoadOperationClear {
-		d.failValidation("BeginRenderPass unsupported load operation %d", pass.ColorAttachment.LoadOperation)
-		return 0
-	}
-	if pass.ColorAttachment.StoreOperation != webgpu.StoreOperationStore {
-		d.failValidation("BeginRenderPass unsupported store operation %d", pass.ColorAttachment.StoreOperation)
+	if pass.ColorAttachment.LoadOperation != webgpu.LoadOperationClear || pass.ColorAttachment.StoreOperation != webgpu.StoreOperationStore {
+		d.failValidation("BeginRenderPass unsupported load/store operation (%d/%d)", pass.ColorAttachment.LoadOperation, pass.ColorAttachment.StoreOperation)
 		return 0
 	}
 
@@ -358,15 +304,13 @@ func (d *Device) BeginRenderPass(encoder webgpu.CommandEncoder, pass webgpu.Rend
 		if rpd == 0 {
 			return
 		}
-		cas := d.rt.msgID(rpd, d.rt.selColorAttachments)
-		ca0 := d.rt.msgIDU64(cas, d.rt.selObjectAtSubscript, 0)
+		ca0 := d.rt.msgIDU64(d.rt.msgID(rpd, d.rt.selColorAttachments), d.rt.selObjectAtSubscript, 0)
 		d.rt.msgVoidPtr(ca0, d.rt.selSetTexture, tv.tex.mtlTex)
 		d.rt.msgVoidU64(ca0, d.rt.selSetLoadAction, mtlLoadActionClear)
 		d.rt.msgVoidU64(ca0, d.rt.selSetStoreAction, mtlStoreActionStore)
 		cv := pass.ColorAttachment.ClearValue
 		d.rt.msgVoidClearColor(ca0, d.rt.selSetClearColor, mtlClearColor{cv.Red, cv.Green, cv.Blue, cv.Alpha})
-		mtlEnc = d.rt.msgIDPtr(enc.mtlCmdBuf, d.rt.selRenderCommandEncoderWithDesc, rpd)
-		if mtlEnc != 0 {
+		if mtlEnc = d.rt.msgIDPtr(enc.mtlCmdBuf, d.rt.selRenderCommandEncoderWithDesc, rpd); mtlEnc != 0 {
 			d.rt.retain(mtlEnc)
 		}
 	})
@@ -380,12 +324,8 @@ func (d *Device) BeginRenderPass(encoder webgpu.CommandEncoder, pass webgpu.Rend
 	d.incRefLocked(enc)
 	d.incRefLocked(tv)
 	rp := &renderPassRes{
-		enc:        enc,
-		mtlEnc:     mtlEnc,
-		targetView: tv,
-		rtWidth:    tv.tex.width,
-		rtHeight:   tv.tex.height,
-		rtFormat:   tv.tex.format,
+		enc: enc, mtlEnc: mtlEnc, targetView: tv,
+		rtWidth: tv.tex.width, rtHeight: tv.tex.height, rtFormat: tv.tex.format,
 	}
 	enc.activePass = rp
 	return webgpu.RenderPassEncoder(d.registerLocked(resRenderPassEncoder, pass.Label, rp))
@@ -397,16 +337,12 @@ func (d *Device) SetPipeline(pass webgpu.RenderPassEncoder, pipeline webgpu.Rend
 	if d.unusableLocked() {
 		return
 	}
-	rpr, pok := d.lookupLocked(uint64(pass), resRenderPassEncoder)
-	pr, ok := d.lookupLocked(uint64(pipeline), resRenderPipeline)
-	if !pok || !ok {
-		d.failValidation("SetPipeline invalid pass=%d or pipeline=%d", pass, pipeline)
+	rp, ok := d.lookupActivePassLocked(pass, "SetPipeline")
+	if !ok {
 		return
 	}
-	rp := rpr.(*renderPassRes)
-	p := pr.(*pipelineRes)
-	if rp.enc == nil || rp.enc.activePass != rp {
-		d.failValidation("SetPipeline pass %d is not active", pass)
+	p, ok := lookupRes[*pipelineRes](d, uint64(pipeline), resRenderPipeline, "SetPipeline")
+	if !ok {
 		return
 	}
 	if p.colorFormat != rp.rtFormat {
@@ -423,22 +359,18 @@ func (d *Device) SetBindGroup(pass webgpu.RenderPassEncoder, index uint32, group
 	if d.unusableLocked() {
 		return
 	}
-	rpr, pok := d.lookupLocked(uint64(pass), resRenderPassEncoder)
-	gr, gok := d.lookupLocked(uint64(group), resBindGroup)
-	if !pok || !gok {
-		d.failValidation("SetBindGroup invalid pass=%d or group=%d", pass, group)
+	rp, ok := d.lookupActivePassLocked(pass, "SetBindGroup")
+	if !ok {
 		return
 	}
-	if int(index) >= len((&renderPassRes{}).boundGroups) {
+	bg, ok := lookupRes[*bindGroupRes](d, uint64(group), resBindGroup, "SetBindGroup")
+	if !ok {
+		return
+	}
+	if int(index) >= len(rp.boundGroups) {
 		d.failValidation("SetBindGroup index %d out of range", index)
 		return
 	}
-	rp := rpr.(*renderPassRes)
-	if rp.enc == nil || rp.enc.activePass != rp {
-		d.failValidation("SetBindGroup pass %d is not active", pass)
-		return
-	}
-	bg := gr.(*bindGroupRes)
 	rp.boundGroups[index] = bg
 	rp.appliedGroups[index] = nil
 	rp.enc.trackRef(d, bg)
@@ -465,40 +397,27 @@ func (d *Device) SetVertexBuffer(pass webgpu.RenderPassEncoder, slot uint32, buf
 	if d.unusableLocked() {
 		return
 	}
-	rpr, pok := d.lookupLocked(uint64(pass), resRenderPassEncoder)
-	br, bok := d.lookupLocked(uint64(buffer), resBuffer)
-	if !pok || !bok {
-		d.failValidation("SetVertexBuffer invalid pass=%d or buffer=%d", pass, buffer)
+	rp, ok := d.lookupActivePassLocked(pass, "SetVertexBuffer")
+	if !ok {
+		return
+	}
+	buf, ok := lookupRes[*bufferRes](d, uint64(buffer), resBuffer, "SetVertexBuffer")
+	if !ok {
 		return
 	}
 	if slot != 0 {
 		d.failValidation("SetVertexBuffer slot %d unsupported (only slot 0 supported)", slot)
 		return
 	}
-	rp := rpr.(*renderPassRes)
-	if rp.enc == nil || rp.enc.activePass != rp {
-		d.failValidation("SetVertexBuffer pass %d is not active", pass)
-		return
-	}
-	buf := br.(*bufferRes)
 	if buf.usage&webgpu.BufferUsageVertex == 0 {
 		d.failValidation("SetVertexBuffer buffer %d lacks BufferUsageVertex", buffer)
 		return
 	}
-	boundSize := size
-	if size == webgpu.WholeSize {
-		if offset > buf.size {
-			d.failValidation("SetVertexBuffer offset %d exceeds buffer size %d", offset, buf.size)
-			return
-		}
-		boundSize = buf.size - offset
-	} else if offset > buf.size || size > buf.size-offset {
-		d.failValidation("SetVertexBuffer range [%d, +%d) exceeds buffer size %d", offset, size, buf.size)
+	boundSize, ok := d.validateBufferRangeLocked("SetVertexBuffer", buf.size, offset, size, true)
+	if !ok {
 		return
 	}
-	rp.boundVBuf = buf
-	rp.vbufOffset = offset
-	rp.vbufBoundSize = boundSize
+	rp.boundVBuf, rp.vbufOffset, rp.vbufBoundSize = buf, offset, boundSize
 	rp.enc.trackRef(d, buf)
 }
 
@@ -508,24 +427,15 @@ func (d *Device) SetScissorRect(pass webgpu.RenderPassEncoder, x, y, width, heig
 	if d.unusableLocked() {
 		return
 	}
-	rpr, pok := d.lookupLocked(uint64(pass), resRenderPassEncoder)
-	if !pok {
-		d.failValidation("SetScissorRect invalid pass %d", pass)
-		return
-	}
-	rp := rpr.(*renderPassRes)
-	if rp.enc == nil || rp.enc.activePass != rp {
-		d.failValidation("SetScissorRect pass %d is not active", pass)
+	rp, ok := d.lookupActivePassLocked(pass, "SetScissorRect")
+	if !ok {
 		return
 	}
 	if uint64(x)+uint64(width) > uint64(rp.rtWidth) || uint64(y)+uint64(height) > uint64(rp.rtHeight) {
-		d.failValidation("SetScissorRect (%d,%d,%d,%d) exceeds render target %dx%d",
-			x, y, width, height, rp.rtWidth, rp.rtHeight)
+		d.failValidation("SetScissorRect (%d,%d,%d,%d) exceeds render target %dx%d", x, y, width, height, rp.rtWidth, rp.rtHeight)
 		return
 	}
-	scissor := mtlScissorRect{
-		X: uint64(x), Y: uint64(y), Width: uint64(width), Height: uint64(height),
-	}
+	scissor := mtlScissorRect{X: uint64(x), Y: uint64(y), Width: uint64(width), Height: uint64(height)}
 	d.rt.msgVoidScissor(rp.mtlEnc, d.rt.selSetScissorRect, &scissor)
 	runtime.KeepAlive(&scissor)
 }
@@ -536,14 +446,8 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 	if d.unusableLocked() {
 		return
 	}
-	rpr, pok := d.lookupLocked(uint64(pass), resRenderPassEncoder)
-	if !pok {
-		d.failValidation("Draw invalid pass %d", pass)
-		return
-	}
-	rp := rpr.(*renderPassRes)
-	if rp.enc == nil || rp.enc.activePass != rp {
-		d.failValidation("Draw pass %d is not active", pass)
+	rp, ok := d.lookupActivePassLocked(pass, "Draw")
+	if !ok {
 		return
 	}
 	p := rp.boundPipe
@@ -552,11 +456,9 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 		return
 	}
 
-	groupCount := 0
+	groupCount := len(p.inferredGroups)
 	if p.layout != nil {
 		groupCount = len(p.layout.groups)
-	} else {
-		groupCount = len(p.inferredGroups)
 	}
 	for g := 0; g < groupCount; g++ {
 		bg := rp.boundGroups[g]
@@ -581,9 +483,8 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 			return
 		}
 		if instanceCount > 0 {
-			needed := (uint64(firstInstance) + uint64(instanceCount)) * p.arrayStride
-			if needed > rp.vbufBoundSize {
-				d.failValidation("Draw instance range (%d + %d)*%d=%d exceeds bound vertex size %d",
+			if needed := (uint64(firstInstance) + uint64(instanceCount)) * p.arrayStride; needed > rp.vbufBoundSize {
+				d.failValidation("Draw instance range (%d+%d)*%d=%d exceeds bound vertex size %d",
 					firstInstance, instanceCount, p.arrayStride, needed, rp.vbufBoundSize)
 				return
 			}
@@ -596,61 +497,52 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 		rp.appliedPipe = p
 	}
 	for g := 0; g < groupCount; g++ {
-		bg := rp.boundGroups[g]
-		if !pipeChanged && rp.appliedGroups[g] == bg {
-			continue
+		if bg := rp.boundGroups[g]; pipeChanged || rp.appliedGroups[g] != bg {
+			d.applyBindGroupLocked(rp, p, uint32(g), bg)
+			rp.appliedGroups[g] = bg
 		}
-		d.applyBindGroupLocked(rp, p, uint32(g), bg)
-		rp.appliedGroups[g] = bg
 	}
 	if p.needsVertexBuffer && (pipeChanged || rp.appliedVBuf != rp.boundVBuf || rp.appliedVBufOff != rp.vbufOffset) {
 		d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetVertexBufferOffAt, rp.boundVBuf.mtlBuf, rp.vbufOffset, uint64(p.vertexBufferIndex))
-		rp.appliedVBuf = rp.boundVBuf
-		rp.appliedVBufOff = rp.vbufOffset
+		rp.appliedVBuf, rp.appliedVBufOff = rp.boundVBuf, rp.vbufOffset
 	}
-
 	if vertexCount == 0 || instanceCount == 0 {
 		return
 	}
-	d.rt.msgVoidDrawInstanced(
-		rp.mtlEnc, d.rt.selDrawPrimitivesInstanced,
-		mtlPrimitiveTypeTriangle,
-		uint64(firstVertex),
-		uint64(vertexCount),
-		uint64(instanceCount),
-		uint64(firstInstance),
-	)
+	d.rt.msgVoidDrawInstanced(rp.mtlEnc, d.rt.selDrawPrimitivesInstanced,
+		mtlPrimitiveTypeTriangle, uint64(firstVertex), uint64(vertexCount), uint64(instanceCount), uint64(firstInstance))
 }
 
 func (d *Device) applyBindGroupLocked(rp *renderPassRes, p *pipelineRes, group uint32, bg *bindGroupRes) {
-	bindings := p.shader.spec.bindings
 	for i := range bg.entries {
 		e := &bg.entries[i]
-		target, ok := findMetalTarget(bindings, group, e.binding)
+		target, ok := findMetalTarget(p.shader.spec.bindings, group, e.binding)
 		if !ok {
 			continue
 		}
+		idx := uint64(target.index)
+		vs, fs := e.visibility&webgpu.ShaderStageVertex != 0, e.visibility&webgpu.ShaderStageFragment != 0
 		switch target.kind {
 		case bindingBuffer:
-			if e.visibility&webgpu.ShaderStageVertex != 0 {
-				d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetVertexBufferOffAt, e.buf.mtlBuf, e.offset, uint64(target.index))
+			if vs {
+				d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetVertexBufferOffAt, e.buf.mtlBuf, e.offset, idx)
 			}
-			if e.visibility&webgpu.ShaderStageFragment != 0 {
-				d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetFragmentBufferOffAt, e.buf.mtlBuf, e.offset, uint64(target.index))
+			if fs {
+				d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetFragmentBufferOffAt, e.buf.mtlBuf, e.offset, idx)
 			}
 		case bindingTexture:
-			if e.visibility&webgpu.ShaderStageVertex != 0 {
-				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetVertexTextureAt, e.texView.tex.mtlTex, uint64(target.index))
+			if vs {
+				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetVertexTextureAt, e.texView.tex.mtlTex, idx)
 			}
-			if e.visibility&webgpu.ShaderStageFragment != 0 {
-				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetFragmentTextureAt, e.texView.tex.mtlTex, uint64(target.index))
+			if fs {
+				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetFragmentTextureAt, e.texView.tex.mtlTex, idx)
 			}
 		case bindingSampler:
-			if e.visibility&webgpu.ShaderStageVertex != 0 {
-				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetVertexSamplerAt, e.sampler.mtlSamp, uint64(target.index))
+			if vs {
+				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetVertexSamplerAt, e.sampler.mtlSamp, idx)
 			}
-			if e.visibility&webgpu.ShaderStageFragment != 0 {
-				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetFragmentSamplerAt, e.sampler.mtlSamp, uint64(target.index))
+			if fs {
+				d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetFragmentSamplerAt, e.sampler.mtlSamp, idx)
 			}
 		}
 	}
@@ -672,8 +564,7 @@ func entriesCompatible(actual, want []webgpu.BindGroupLayoutEntry) bool {
 	for _, w := range want {
 		matched := false
 		for _, a := range actual {
-			if a.Binding == w.Binding && a.Visibility == w.Visibility &&
-				a.Buffer == w.Buffer && a.TextureSample == w.TextureSample && a.Sampler == w.Sampler {
+			if a == w {
 				matched = true
 				break
 			}
@@ -698,8 +589,7 @@ func (d *Device) EndRenderPass(pass webgpu.RenderPassEncoder) {
 		}
 		return
 	}
-	rp := rpr.(*renderPassRes)
-	if rp.enc != nil {
+	if rp := rpr.(*renderPassRes); rp.enc != nil {
 		rp.enc.closeActivePassLocked(d)
 	}
 }
@@ -747,13 +637,10 @@ func (d *Device) Finish(encoder webgpu.CommandEncoder) webgpu.CommandBuffer {
 	enc.mtlCmdBuf = 0
 	var refs []managedRes
 	if len(enc.refs) > 0 {
-		refs = make([]managedRes, len(enc.refs))
-		copy(refs, enc.refs)
+		refs = append([]managedRes(nil), enc.refs...)
 	}
 	enc.refs = enc.inlineRefs[:0]
-
-	cmd := &cmdBufRes{mtlCmdBuf: cb, refs: refs}
-	return webgpu.CommandBuffer(d.registerLocked(resCommandBuffer, "cmdbuf", cmd))
+	return webgpu.CommandBuffer(d.registerLocked(resCommandBuffer, "cmdbuf", &cmdBufRes{mtlCmdBuf: cb, refs: refs}))
 }
 
 func (d *Device) Submit(command webgpu.CommandBuffer) {
@@ -762,17 +649,14 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 	if d.unusableLocked() {
 		return
 	}
-	cr, ok := d.lookupLocked(uint64(command), resCommandBuffer)
+	cmd, ok := lookupRes[*cmdBufRes](d, uint64(command), resCommandBuffer, "Submit")
 	if !ok {
-		d.failValidation("Submit invalid command buffer %d", command)
 		return
 	}
-	cmd := cr.(*cmdBufRes)
 	if cmd.submitted {
 		d.failValidation("Submit command buffer %d more than once", command)
 		return
 	}
-
 	d.drainPendingLocked()
 	if d.unusableLocked() {
 		return
@@ -781,23 +665,15 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 	cmd.submitted = true
 	seq := d.nextSeq
 	d.nextSeq++
-
 	cmd.lastSubmitSeq = seq
 	for _, r := range cmd.refs {
-		if r != nil {
-			h := r.header()
-			if seq > h.lastSubmitSeq {
-				h.lastSubmitSeq = seq
-			}
+		if r != nil && seq > r.header().lastSubmitSeq {
+			r.header().lastSubmitSeq = seq
 		}
 	}
 	d.incRefLocked(cmd)
-	d.pending = cmd.mtlCmdBuf
-	d.pendingSeq = seq
-	d.pendingCmd = cmd
-	d.pendingRefs = cmd.refs
+	d.pending, d.pendingSeq, d.pendingCmd, d.pendingRefs = cmd.mtlCmdBuf, seq, cmd, cmd.refs
 	cmd.refs = nil
-
 	d.rt.msgVoid(d.pending, d.rt.selCommit)
 }
 
@@ -806,73 +682,50 @@ func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]
 		return
 	}
 	d.mu.Lock()
-	if d.closed || d.closing {
+	failLocked := func(err error) {
 		d.mu.Unlock()
-		done(nil, webgpu.WrapStage(webgpu.StageDevice, errors.New("metal: MapRead on closed device")))
+		done(nil, err)
+	}
+	if d.closed || d.closing {
+		failLocked(webgpu.WrapStage(webgpu.StageDevice, errors.New("metal: MapRead on closed device")))
 		return
 	}
 	if err := d.Fault(); err != nil {
-		d.mu.Unlock()
-		done(nil, err)
+		failLocked(err)
 		return
 	}
-	r, ok := d.lookupLocked(uint64(buffer), resBuffer)
+	buf, ok := lookupRes[*bufferRes](d, uint64(buffer), resBuffer, "MapRead")
 	if !ok {
-		d.failValidation("MapRead invalid buffer %d", buffer)
-		err := d.Fault()
-		d.mu.Unlock()
-		done(nil, err)
+		failLocked(d.Fault())
 		return
 	}
-	buf := r.(*bufferRes)
 	if buf.usage&webgpu.BufferUsageMapRead == 0 {
 		d.failValidation("MapRead buffer %d lacks BufferUsageMapRead", buffer)
-		err := d.Fault()
-		d.mu.Unlock()
-		done(nil, err)
+		failLocked(d.Fault())
 		return
 	}
 	if buf.mappedCount > 0 {
 		d.failValidation("MapRead buffer %d is already mapped", buffer)
-		err := d.Fault()
-		d.mu.Unlock()
-		done(nil, err)
+		failLocked(d.Fault())
 		return
 	}
-	readLen := size
-	if size == webgpu.WholeSize {
-		if offset > buf.size {
-			d.failValidation("MapRead offset %d exceeds buffer size %d", offset, buf.size)
-			err := d.Fault()
-			d.mu.Unlock()
-			done(nil, err)
-			return
-		}
-		readLen = buf.size - offset
-	} else if offset > buf.size || size > buf.size-offset {
-		d.failValidation("MapRead range [%d, +%d) exceeds buffer size %d", offset, size, buf.size)
-		err := d.Fault()
-		d.mu.Unlock()
-		done(nil, err)
+	readLen, ok := d.validateBufferRangeLocked("MapRead", buf.size, offset, size, true)
+	if !ok {
+		failLocked(d.Fault())
 		return
 	}
-
 	if buf.lastSubmitSeq > d.completedSeq {
 		d.drainPendingLocked()
 		if err := d.Fault(); err != nil {
-			d.mu.Unlock()
-			done(nil, err)
+			failLocked(err)
 			return
 		}
 	}
 
-	var view []byte
-	if readLen == 0 {
-		view = []byte{}
-	} else {
+	view := []byte{}
+	if readLen > 0 {
 		view = unsafe.Slice((*byte)(buf.contents), buf.size)[offset : offset+readLen]
 	}
-
 	buf.mappedCount++
 	node := &mappedReadNode{buf: buf, prev: d.reading}
 	d.reading = node
@@ -896,14 +749,9 @@ func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]
 }
 
 func (d *Device) removeMappedReadNodeLocked(target *mappedReadNode) {
-	if d.reading == target {
-		d.reading = target.prev
-		target.prev = nil
-		return
-	}
-	for cur := d.reading; cur != nil; cur = cur.prev {
-		if cur.prev == target {
-			cur.prev = target.prev
+	for pp := &d.reading; *pp != nil; pp = &(*pp).prev {
+		if *pp == target {
+			*pp = target.prev
 			target.prev = nil
 			return
 		}

@@ -13,7 +13,7 @@ import (
 
 const (
 	// AdapterEnv selects adapter filtering policy: auto, hardware, software,
-	// a hex deviceID such as 0x2484, or a case-insensitive adapter name substring.
+	// a hex deviceID, a vendor:device pair, or a case-insensitive name substring.
 	AdapterEnv = "AMBI_GPU_ADAPTER"
 
 	// InfoEnv prints a versioned GPU diagnostic report to stderr when set to "1".
@@ -34,8 +34,7 @@ type OpenOptions struct {
 	AdapterOverride string
 }
 
-// CandidateDiagnostic describes one enumerated Metal device and why it was
-// chosen, skipped, rejected, or failed.
+// CandidateDiagnostic describes one enumerated Metal device and its selection outcome.
 type CandidateDiagnostic struct {
 	Info   webgpu.AdapterInfo
 	Status string
@@ -73,73 +72,58 @@ type adapterFilter struct {
 	substr   string
 }
 
-func parseHexID(s string) (uint32, bool) {
+func parseHexU32(s string, requirePrefix bool) (uint32, bool) {
 	s = strings.TrimSpace(strings.ToLower(s))
-	if !strings.HasPrefix(s, "0x") || len(s) <= 2 {
+	if strings.HasPrefix(s, "0x") {
+		s = s[2:]
+	} else if requirePrefix {
 		return 0, false
 	}
-	id, err := strconv.ParseUint(s[2:], 16, 32)
-	if err != nil {
+	if s == "" {
 		return 0, false
 	}
-	return uint32(id), true
+	v, err := strconv.ParseUint(s, 16, 32)
+	return uint32(v), err == nil
 }
 
 func parseAdapterFilter(raw string) adapterFilter {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" || strings.EqualFold(trimmed, "auto") {
 		return adapterFilter{raw: "auto", kind: filterAuto}
 	}
 	lower := strings.ToLower(trimmed)
 	switch lower {
-	case "auto":
-		return adapterFilter{raw: "auto", kind: filterAuto}
 	case "hardware":
 		return adapterFilter{raw: trimmed, kind: filterHardware}
 	case "software":
 		return adapterFilter{raw: trimmed, kind: filterSoftware}
 	}
 	if left, right, ok := strings.Cut(lower, ":"); ok {
-		if v, vok := parseHexID(left); vok {
-			if d, dok := parseHexID(right); dok {
+		if v, vok := parseHexU32(left, true); vok {
+			if d, dok := parseHexU32(right, false); dok {
 				return adapterFilter{raw: trimmed, kind: filterVendorDeviceID, vendorID: v, deviceID: d}
-			}
-			r := strings.TrimSpace(right)
-			if r != "" && !strings.HasPrefix(r, "0x") {
-				if d, err := strconv.ParseUint(r, 16, 32); err == nil {
-					return adapterFilter{raw: trimmed, kind: filterVendorDeviceID, vendorID: v, deviceID: uint32(d)}
-				}
 			}
 		}
 	}
-	if id, ok := parseHexID(lower); ok {
+	if id, ok := parseHexU32(lower, true); ok {
 		return adapterFilter{raw: trimmed, kind: filterDeviceID, deviceID: id}
 	}
 	return adapterFilter{raw: trimmed, kind: filterNameSubstr, substr: lower}
 }
 
 func filterRejectReason(info webgpu.AdapterInfo, filter adapterFilter, opts OpenOptions) string {
+	mismatch := false
 	switch filter.kind {
 	case filterHardware:
-		if info.Software {
-			return "skipped by " + AdapterEnv + "=" + filter.raw
-		}
+		mismatch = info.Software
 	case filterSoftware:
-		if !info.Software {
-			return "skipped by " + AdapterEnv + "=" + filter.raw
-		}
+		mismatch = !info.Software
 	case filterDeviceID:
-		if info.DeviceID != filter.deviceID {
-			return "skipped by " + AdapterEnv + "=" + filter.raw
-		}
+		mismatch = info.DeviceID != filter.deviceID
 	case filterVendorDeviceID:
-		if info.VendorID != filter.vendorID || info.DeviceID != filter.deviceID {
-			return "skipped by " + AdapterEnv + "=" + filter.raw
-		}
+		mismatch = info.VendorID != filter.vendorID || info.DeviceID != filter.deviceID
 	case filterNameSubstr:
-		if !strings.Contains(strings.ToLower(info.Name), filter.substr) {
-			return "skipped by " + AdapterEnv + "=" + filter.raw
-		}
+		mismatch = !strings.Contains(strings.ToLower(info.Name), filter.substr)
 	case filterAuto:
 		if opts.ForceSoftware && !info.Software {
 			return "skipped by software fallback mode"
@@ -147,6 +131,10 @@ func filterRejectReason(info webgpu.AdapterInfo, filter adapterFilter, opts Open
 		if opts.ExcludeSoftware && info.Software {
 			return "skipped by hardware-only recovery phase"
 		}
+		return ""
+	}
+	if mismatch {
+		return "skipped by " + AdapterEnv + "=" + filter.raw
 	}
 	return ""
 }
@@ -156,20 +144,20 @@ func FormatCandidateSummary(diags []CandidateDiagnostic) string {
 	if len(diags) == 0 {
 		return "no adapters enumerated"
 	}
-	parts := make([]string, 0, len(diags))
-	for _, d := range diags {
+	parts := make([]string, len(diags))
+	for i, d := range diags {
 		label := d.Info.Name
 		if label == "" {
 			label = "unknown adapter"
 		}
 		if d.Info.Backend != webgpu.BackendUndefined {
-			label = fmt.Sprintf("%s (%s)", label, d.Info.Backend.String())
+			label += " (" + d.Info.Backend.String() + ")"
 		}
 		reason := d.Reason
 		if reason == "" {
 			reason = d.Status
 		}
-		parts = append(parts, fmt.Sprintf("%s: %s", label, reason))
+		parts[i] = label + ": " + reason
 	}
 	return strings.Join(parts, "; ")
 }
@@ -192,21 +180,17 @@ func (r *OpenReport) FormatDiagnosticReport(windowBackend string, environ []stri
 		if r.AdapterFilter != "" {
 			fmt.Fprintf(&b, "  adapter_filter: %s\n", r.AdapterFilter)
 		}
-		if r.Selected != nil {
-			s := r.Selected
-			fmt.Fprintf(&b, "  selected_adapter: %s\n", s.Name)
-			fmt.Fprintf(&b, "    type: %s (software=%v, virtual=%v)\n", s.Type, s.Software, s.Virtual)
-			fmt.Fprintf(&b, "    driver: %q description: %q\n", s.Driver, s.Description)
-			fmt.Fprintf(&b, "    vendor_id: 0x%04x device_id: 0x%04x\n", s.VendorID, s.DeviceID)
-			fmt.Fprintf(&b, "    max_texture_dimension_2d: %d (ambi limits: atlas=4096, max_image=8192)\n", s.MaxTextureDimension2D)
+		if s := r.Selected; s != nil {
+			fmt.Fprintf(&b, "  selected_adapter: %s\n    type: %s (software=%v, virtual=%v)\n    driver: %q description: %q\n    vendor_id: 0x%04x device_id: 0x%04x\n    max_texture_dimension_2d: %d\n",
+				s.Name, s.Type, s.Software, s.Virtual, s.Driver, s.Description, s.VendorID, s.DeviceID, s.MaxTextureDimension2D)
 		}
 		if r.Error != "" {
 			fmt.Fprintf(&b, "  error: stage=%s %s\n", r.ErrorStage, r.Error)
 		}
 		fmt.Fprintf(&b, "  candidates (%d):\n", len(r.Candidates))
 		for i, c := range r.Candidates {
-			fmt.Fprintf(&b, "    [%d] %s type=%s vendor=0x%04x device=0x%04x driver=%q status=%s",
-				i, c.Info.Name, c.Info.Type, c.Info.VendorID, c.Info.DeviceID, c.Info.Driver, c.Status)
+			fmt.Fprintf(&b, "    [%d] %s type=%s vendor=0x%04x device=0x%04x status=%s",
+				i, c.Info.Name, c.Info.Type, c.Info.VendorID, c.Info.DeviceID, c.Status)
 			if c.Reason != "" {
 				fmt.Fprintf(&b, " reason=%q", c.Reason)
 			}
@@ -215,8 +199,7 @@ func (r *OpenReport) FormatDiagnosticReport(windowBackend string, environ []stri
 	}
 	var envLines []string
 	for _, kv := range environ {
-		k, _, ok := strings.Cut(kv, "=")
-		if ok && strings.HasPrefix(k, "AMBI_") {
+		if k, _, ok := strings.Cut(kv, "="); ok && strings.HasPrefix(k, "AMBI_") {
 			envLines = append(envLines, kv)
 		}
 	}
@@ -229,8 +212,7 @@ func (r *OpenReport) FormatDiagnosticReport(windowBackend string, environ []stri
 }
 
 func emitDiagnosticReport(rep *OpenReport) {
-	if os.Getenv(InfoEnv) != "1" || rep == nil {
-		return
+	if os.Getenv(InfoEnv) == "1" && rep != nil {
+		_, _ = fmt.Fprint(os.Stderr, rep.FormatDiagnosticReport("offscreen", os.Environ()))
 	}
-	_, _ = fmt.Fprint(os.Stderr, rep.FormatDiagnosticReport("offscreen", os.Environ()))
 }

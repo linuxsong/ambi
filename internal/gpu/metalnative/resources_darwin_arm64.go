@@ -9,6 +9,25 @@ import (
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 )
 
+func (d *Device) validateBufferRangeLocked(op string, bufSize, offset, size uint64, allowZero bool) (uint64, bool) {
+	if !allowZero && size == 0 {
+		d.failValidation("%s buffer size must be non-zero", op)
+		return 0, false
+	}
+	if size == webgpu.WholeSize {
+		if (!allowZero && offset >= bufSize) || (allowZero && offset > bufSize) {
+			d.failValidation("%s offset %d exceeds buffer size %d", op, offset, bufSize)
+			return 0, false
+		}
+		return bufSize - offset, true
+	}
+	if offset > bufSize || size > bufSize-offset {
+		d.failValidation("%s range [%d, +%d) exceeds buffer size %d", op, offset, size, bufSize)
+		return 0, false
+	}
+	return size, true
+}
+
 func (d *Device) CreateBuffer(desc webgpu.BufferDescriptor) webgpu.Buffer {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -32,19 +51,12 @@ func (d *Device) CreateBuffer(desc webgpu.BufferDescriptor) webgpu.Buffer {
 	if desc.Usage&(webgpu.BufferUsageMapRead|webgpu.BufferUsageCopyDestination) != 0 {
 		opts = mtlResourceStorageModeShared
 	}
-
 	mtlBuf := d.rt.msgID2U64(d.device, d.rt.selNewBufferWithLengthOptions, allocSize, opts)
 	if mtlBuf == 0 {
 		d.recordFault(webgpu.StageDevice, fmt.Errorf("metal: newBufferWithLength(%d) returned nil", allocSize))
 		return 0
 	}
-
-	b := &bufferRes{
-		mtlBuf:      mtlBuf,
-		size:        desc.Size,
-		backingSize: allocSize,
-		usage:       desc.Usage,
-	}
+	b := &bufferRes{mtlBuf: mtlBuf, size: desc.Size, backingSize: allocSize, usage: desc.Usage}
 	if opts == mtlResourceStorageModeShared {
 		b.contents = d.rt.msgPtr(mtlBuf, d.rt.selContents)
 	}
@@ -65,8 +77,8 @@ func (d *Device) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
 		d.failValidation("CreateTexture invalid extent %+v", desc.Size)
 		return 0
 	}
-	if d.info.MaxTextureDimension2D > 0 && (desc.Size.Width > d.info.MaxTextureDimension2D || desc.Size.Height > d.info.MaxTextureDimension2D) {
-		d.failValidation("CreateTexture extent %dx%d exceeds max %d", desc.Size.Width, desc.Size.Height, d.info.MaxTextureDimension2D)
+	if maxDim := d.info.MaxTextureDimension2D; maxDim > 0 && (desc.Size.Width > maxDim || desc.Size.Height > maxDim) {
+		d.failValidation("CreateTexture extent %dx%d exceeds max %d", desc.Size.Width, desc.Size.Height, maxDim)
 		return 0
 	}
 	mtlFmt, bpp, ok := toMetalPixelFormat(desc.Format)
@@ -103,15 +115,7 @@ func (d *Device) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
 			desc.Size.Width, desc.Size.Height, desc.Format))
 		return 0
 	}
-
-	t := &textureRes{
-		mtlTex: mtlTex,
-		width:  desc.Size.Width,
-		height: desc.Size.Height,
-		format: desc.Format,
-		bpp:    bpp,
-		usage:  desc.Usage,
-	}
+	t := &textureRes{mtlTex: mtlTex, width: desc.Size.Width, height: desc.Size.Height, format: desc.Format, bpp: bpp, usage: desc.Usage}
 	return webgpu.Texture(d.registerLocked(resTexture, desc.Label, t))
 }
 
@@ -121,15 +125,12 @@ func (d *Device) CreateTextureView(texture webgpu.Texture) webgpu.TextureView {
 	if d.unusableLocked() {
 		return 0
 	}
-	r, ok := d.lookupLocked(uint64(texture), resTexture)
+	tex, ok := lookupRes[*textureRes](d, uint64(texture), resTexture, "CreateTextureView")
 	if !ok {
-		d.failValidation("CreateTextureView invalid texture handle %d", texture)
 		return 0
 	}
-	tex := r.(*textureRes)
 	d.incRefLocked(tex)
-	v := &textureViewRes{tex: tex}
-	return webgpu.TextureView(d.registerLocked(resTextureView, tex.label, v))
+	return webgpu.TextureView(d.registerLocked(resTextureView, tex.label, &textureViewRes{tex: tex}))
 }
 
 func (d *Device) CreateSampler(desc webgpu.SamplerDescriptor) webgpu.Sampler {
@@ -142,10 +143,9 @@ func (d *Device) CreateSampler(desc webgpu.SamplerDescriptor) webgpu.Sampler {
 	if desc.Nearest {
 		filter = mtlSamplerMinMagFilterNearest
 	}
-
 	var mtlSamp uintptr
 	d.rt.withAutoreleasePool(func() {
-		sd := d.rt.msgID(d.rt.msgID(d.rt.clsMTLSamplerDescriptor, d.rt.selAlloc), d.rt.selInit)
+		sd := d.rt.allocInit(d.rt.clsMTLSamplerDescriptor)
 		if sd == 0 {
 			return
 		}
@@ -176,7 +176,6 @@ func (d *Device) CreateShaderModule(desc webgpu.ShaderModuleDescriptor) webgpu.S
 		d.recordFault(webgpu.StageDevice, err)
 		return 0
 	}
-
 	var mtlLib uintptr
 	var compileErr string
 	d.rt.withAutoreleasePool(func() {
@@ -195,10 +194,7 @@ func (d *Device) CreateShaderModule(desc webgpu.ShaderModuleDescriptor) webgpu.S
 		d.recordFault(webgpu.StageDevice, fmt.Errorf("metal: shader compilation failed: %s", compileErr))
 		return 0
 	}
-	return webgpu.ShaderModule(d.registerLocked(resShaderModule, desc.Label, &shaderModuleRes{
-		mtlLib: mtlLib,
-		spec:   spec,
-	}))
+	return webgpu.ShaderModule(d.registerLocked(resShaderModule, desc.Label, &shaderModuleRes{mtlLib: mtlLib, spec: spec}))
 }
 
 func (d *Device) CreateBindGroupLayout(desc webgpu.BindGroupLayoutDescriptor) webgpu.BindGroupLayout {
@@ -212,40 +208,33 @@ func (d *Device) CreateBindGroupLayout(desc webgpu.BindGroupLayoutDescriptor) we
 		return 0
 	}
 	entries := desc.Entries[:desc.EntryCount]
-	for i := range entries {
-		for j := i + 1; j < len(entries); j++ {
-			if entries[i].Binding == entries[j].Binding {
-				d.failValidation("bind group layout has duplicate binding %d", entries[i].Binding)
+	for i, e := range entries {
+		for _, dup := range entries[i+1:] {
+			if e.Binding == dup.Binding {
+				d.failValidation("bind group layout has duplicate binding %d", e.Binding)
 				return 0
 			}
 		}
-		e := entries[i]
 		if e.Visibility&^(webgpu.ShaderStageVertex|webgpu.ShaderStageFragment) != 0 {
 			d.failValidation("bind group layout entry %d has invalid visibility %#x", e.Binding, uint64(e.Visibility))
 			return 0
 		}
 		kinds := 0
-		switch e.Buffer {
-		case webgpu.BufferBindingNone:
-		case webgpu.BufferBindingUniform, webgpu.BufferBindingReadOnlyStorage:
+		if e.Buffer == webgpu.BufferBindingUniform || e.Buffer == webgpu.BufferBindingReadOnlyStorage {
 			kinds++
-		default:
+		} else if e.Buffer != webgpu.BufferBindingNone {
 			d.failValidation("bind group layout entry %d has invalid buffer type %d", e.Binding, e.Buffer)
 			return 0
 		}
-		switch e.TextureSample {
-		case webgpu.TextureSampleNone:
-		case webgpu.TextureSampleFloat, webgpu.TextureSampleUnfilterableFloat:
+		if e.TextureSample == webgpu.TextureSampleFloat || e.TextureSample == webgpu.TextureSampleUnfilterableFloat {
 			kinds++
-		default:
+		} else if e.TextureSample != webgpu.TextureSampleNone {
 			d.failValidation("bind group layout entry %d has invalid texture sample type %d", e.Binding, e.TextureSample)
 			return 0
 		}
-		switch e.Sampler {
-		case webgpu.SamplerBindingNone:
-		case webgpu.SamplerBindingFiltering:
+		if e.Sampler == webgpu.SamplerBindingFiltering {
 			kinds++
-		default:
+		} else if e.Sampler != webgpu.SamplerBindingNone {
 			d.failValidation("bind group layout entry %d has invalid sampler type %d", e.Binding, e.Sampler)
 			return 0
 		}
@@ -254,8 +243,7 @@ func (d *Device) CreateBindGroupLayout(desc webgpu.BindGroupLayoutDescriptor) we
 			return 0
 		}
 	}
-	l := &bindGroupLayoutRes{entries: slices.Clone(entries)}
-	return webgpu.BindGroupLayout(d.registerLocked(resBindGroupLayout, desc.Label, l))
+	return webgpu.BindGroupLayout(d.registerLocked(resBindGroupLayout, desc.Label, &bindGroupLayoutRes{entries: slices.Clone(entries)}))
 }
 
 func (d *Device) CreatePipelineLayout(desc webgpu.PipelineLayoutDescriptor) webgpu.PipelineLayout {
@@ -269,13 +257,12 @@ func (d *Device) CreatePipelineLayout(desc webgpu.PipelineLayoutDescriptor) webg
 		return 0
 	}
 	groups := make([]*bindGroupLayoutRes, desc.BindGroupLayoutCount)
-	for i := uint32(0); i < desc.BindGroupLayoutCount; i++ {
-		r, ok := d.lookupLocked(uint64(desc.BindGroupLayouts[i]), resBindGroupLayout)
+	for i := range groups {
+		g, ok := lookupRes[*bindGroupLayoutRes](d, uint64(desc.BindGroupLayouts[i]), resBindGroupLayout, "CreatePipelineLayout")
 		if !ok {
-			d.failValidation("CreatePipelineLayout invalid bind group layout %d", desc.BindGroupLayouts[i])
 			return 0
 		}
-		groups[i] = r.(*bindGroupLayoutRes)
+		groups[i] = g
 	}
 	for _, g := range groups {
 		d.incRefLocked(g)
@@ -289,54 +276,32 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 	if d.unusableLocked() {
 		return 0
 	}
-	lr, ok := d.lookupLocked(uint64(desc.Layout), resBindGroupLayout)
+	layout, ok := lookupRes[*bindGroupLayoutRes](d, uint64(desc.Layout), resBindGroupLayout, "CreateBindGroup")
 	if !ok {
-		d.failValidation("CreateBindGroup invalid layout %d", desc.Layout)
 		return 0
 	}
-	layout := lr.(*bindGroupLayoutRes)
-	if desc.EntryCount > uint32(len(desc.Entries)) {
-		d.failValidation("CreateBindGroup has %d entries (max %d)", desc.EntryCount, len(desc.Entries))
-		return 0
-	}
-	entries := desc.Entries[:desc.EntryCount]
-	if len(entries) != len(layout.entries) {
-		d.failValidation("CreateBindGroup has %d entries, layout expects %d", len(entries), len(layout.entries))
+	if desc.EntryCount > uint32(len(desc.Entries)) || int(desc.EntryCount) != len(layout.entries) {
+		d.failValidation("CreateBindGroup entry count %d does not match layout (%d)", desc.EntryCount, len(layout.entries))
 		return 0
 	}
 
+	entries := desc.Entries[:desc.EntryCount]
 	resolved := make([]boundEntry, 0, len(entries))
-	for i := range entries {
-		for j := i + 1; j < len(entries); j++ {
-			if entries[i].Binding == entries[j].Binding {
-				d.failValidation("CreateBindGroup duplicate binding %d", entries[i].Binding)
+	for i, e := range entries {
+		for _, dup := range entries[i+1:] {
+			if e.Binding == dup.Binding {
+				d.failValidation("CreateBindGroup duplicate binding %d", e.Binding)
 				return 0
 			}
 		}
-		e := entries[i]
-		leIdx := -1
-		for j := range layout.entries {
-			if layout.entries[j].Binding == e.Binding {
-				leIdx = j
-				break
-			}
-		}
+		leIdx := slices.IndexFunc(layout.entries, func(le webgpu.BindGroupLayoutEntry) bool { return le.Binding == e.Binding })
 		if leIdx < 0 {
 			d.failValidation("CreateBindGroup binding %d not present in layout", e.Binding)
 			return 0
 		}
 		le := layout.entries[leIdx]
 
-		kinds := 0
-		if e.Buffer != 0 {
-			kinds++
-		}
-		if e.TextureView != 0 {
-			kinds++
-		}
-		if e.Sampler != 0 {
-			kinds++
-		}
+		kinds := boolInt(e.Buffer != 0) + boolInt(e.TextureView != 0) + boolInt(e.Sampler != 0)
 		if kinds != 1 {
 			d.failValidation("CreateBindGroup binding %d must specify exactly one resource", e.Binding)
 			return 0
@@ -345,54 +310,29 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 		be := boundEntry{binding: e.Binding, visibility: le.Visibility}
 		switch {
 		case le.Buffer != webgpu.BufferBindingNone:
-			if e.Buffer == 0 {
-				d.failValidation("CreateBindGroup binding %d expects buffer", e.Binding)
-				return 0
-			}
-			br, bok := d.lookupLocked(uint64(e.Buffer), resBuffer)
+			buf, bok := lookupRes[*bufferRes](d, uint64(e.Buffer), resBuffer, "CreateBindGroup")
 			if !bok {
-				d.failValidation("CreateBindGroup binding %d invalid buffer %d", e.Binding, e.Buffer)
 				return 0
 			}
-			buf := br.(*bufferRes)
-			if le.Buffer == webgpu.BufferBindingUniform && buf.usage&webgpu.BufferUsageUniform == 0 {
-				d.failValidation("CreateBindGroup binding %d requires BufferUsageUniform", e.Binding)
+			wantUsage := webgpu.BufferUsageUniform
+			if le.Buffer == webgpu.BufferBindingReadOnlyStorage {
+				wantUsage = webgpu.BufferUsageStorage
+			}
+			if buf.usage&wantUsage == 0 {
+				d.failValidation("CreateBindGroup binding %d missing required buffer usage %#x", e.Binding, uint64(wantUsage))
 				return 0
 			}
-			if le.Buffer == webgpu.BufferBindingReadOnlyStorage && buf.usage&webgpu.BufferUsageStorage == 0 {
-				d.failValidation("CreateBindGroup binding %d requires BufferUsageStorage", e.Binding)
+			bindSize, rok := d.validateBufferRangeLocked("CreateBindGroup", buf.size, e.Offset, e.Size, false)
+			if !rok {
 				return 0
 			}
-			if e.Size == 0 {
-				d.failValidation("CreateBindGroup binding %d buffer size must be non-zero", e.Binding)
-				return 0
-			}
-			bindSize := e.Size
-			if e.Size == webgpu.WholeSize {
-				if e.Offset >= buf.size {
-					d.failValidation("CreateBindGroup binding %d offset %d out of range [0, %d)", e.Binding, e.Offset, buf.size)
-					return 0
-				}
-				bindSize = buf.size - e.Offset
-			} else if e.Offset > buf.size || e.Size > buf.size-e.Offset {
-				d.failValidation("CreateBindGroup binding %d range [%d, +%d) exceeds size %d", e.Binding, e.Offset, e.Size, buf.size)
-				return 0
-			}
-			be.buf = buf
-			be.offset = e.Offset
-			be.size = bindSize
+			be.buf, be.offset, be.size = buf, e.Offset, bindSize
 
 		case le.TextureSample != webgpu.TextureSampleNone:
-			if e.TextureView == 0 {
-				d.failValidation("CreateBindGroup binding %d expects texture view", e.Binding)
-				return 0
-			}
-			vr, vok := d.lookupLocked(uint64(e.TextureView), resTextureView)
+			tv, vok := lookupRes[*textureViewRes](d, uint64(e.TextureView), resTextureView, "CreateBindGroup")
 			if !vok {
-				d.failValidation("CreateBindGroup binding %d invalid texture view %d", e.Binding, e.TextureView)
 				return 0
 			}
-			tv := vr.(*textureViewRes)
 			if tv.tex == nil || tv.tex.usage&webgpu.TextureUsageTextureBinding == 0 {
 				d.failValidation("CreateBindGroup binding %d texture lacks TextureUsageTextureBinding", e.Binding)
 				return 0
@@ -400,16 +340,11 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 			be.texView = tv
 
 		case le.Sampler != webgpu.SamplerBindingNone:
-			if e.Sampler == 0 {
-				d.failValidation("CreateBindGroup binding %d expects sampler", e.Binding)
-				return 0
-			}
-			sr, sok := d.lookupLocked(uint64(e.Sampler), resSampler)
+			s, sok := lookupRes[*samplerRes](d, uint64(e.Sampler), resSampler, "CreateBindGroup")
 			if !sok {
-				d.failValidation("CreateBindGroup binding %d invalid sampler %d", e.Binding, e.Sampler)
 				return 0
 			}
-			be.sampler = sr.(*samplerRes)
+			be.sampler = s
 		}
 		resolved = append(resolved, be)
 	}
@@ -426,10 +361,7 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 			d.incRefLocked(resolved[i].sampler)
 		}
 	}
-	return webgpu.BindGroup(d.registerLocked(resBindGroup, desc.Label, &bindGroupRes{
-		layout:  layout,
-		entries: resolved,
-	}))
+	return webgpu.BindGroup(d.registerLocked(resBindGroup, desc.Label, &bindGroupRes{layout: layout, entries: resolved}))
 }
 
 func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webgpu.RenderPipeline {
@@ -438,31 +370,25 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 	if d.unusableLocked() {
 		return 0
 	}
-
-	sr, sok := d.lookupLocked(uint64(desc.Module), resShaderModule)
-	if !sok {
-		d.failValidation("CreateRenderPipeline invalid shader module %d", desc.Module)
+	shader, ok := lookupRes[*shaderModuleRes](d, uint64(desc.Module), resShaderModule, "CreateRenderPipeline")
+	if !ok {
 		return 0
 	}
-	shader := sr.(*shaderModuleRes)
-
 	var layout *pipelineLayoutRes
 	var inferredGroups [][]webgpu.BindGroupLayoutEntry
 	if desc.Layout != 0 {
-		pr, pok := d.lookupLocked(uint64(desc.Layout), resPipelineLayout)
-		if !pok {
-			d.failValidation("CreateRenderPipeline invalid pipeline layout %d", desc.Layout)
+		layout, ok = lookupRes[*pipelineLayoutRes](d, uint64(desc.Layout), resPipelineLayout, "CreateRenderPipeline")
+		if !ok {
 			return 0
 		}
-		layout = pr.(*pipelineLayoutRes)
 	} else {
 		if shader.spec.inferred == nil {
 			d.failValidation("CreateRenderPipeline cannot infer layout for shader module %d", desc.Module)
 			return 0
 		}
-		groups, ok := shader.spec.inferred(desc.VertexEntry, desc.FragmentEntry)
-		if !ok {
-			d.failValidation("CreateRenderPipeline unknown entry points (%q, %q) for inferred layout", desc.VertexEntry, desc.FragmentEntry)
+		groups, iok := shader.spec.inferred(desc.VertexEntry, desc.FragmentEntry)
+		if !iok {
+			d.failValidation("CreateRenderPipeline unknown entry points (%q, %q)", desc.VertexEntry, desc.FragmentEntry)
 			return 0
 		}
 		inferredGroups = groups
@@ -491,82 +417,66 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 		}
 		var seenLoc [32]bool
 		for _, a := range desc.Attributes {
-			if a.ShaderLocation >= 31 {
-				d.failValidation("CreateRenderPipeline attribute location %d out of range", a.ShaderLocation)
-				return 0
-			}
-			if seenLoc[a.ShaderLocation] {
-				d.failValidation("CreateRenderPipeline duplicate attribute location %d", a.ShaderLocation)
+			if a.ShaderLocation >= 31 || seenLoc[a.ShaderLocation] || a.Offset%4 != 0 || a.Offset+16 > desc.ArrayStride {
+				d.failValidation("CreateRenderPipeline invalid attribute loc=%d offset=%d stride=%d", a.ShaderLocation, a.Offset, desc.ArrayStride)
 				return 0
 			}
 			seenLoc[a.ShaderLocation] = true
-			if a.Offset%4 != 0 || a.Offset+16 > desc.ArrayStride {
-				d.failValidation("CreateRenderPipeline attribute loc %d offset %d exceeds stride %d", a.ShaderLocation, a.Offset, desc.ArrayStride)
-				return 0
-			}
 		}
 	}
 
 	var mtlPipe uintptr
-	var pipeErr string
-	var missingEntry string
-
+	var pipeErr, missingEntry string
 	d.rt.withAutoreleasePool(func() {
-		nsVS := d.rt.newNSString(desc.VertexEntry)
-		defer d.rt.release(nsVS)
-		vsFn := d.rt.msgIDPtr(shader.mtlLib, d.rt.selNewFunctionWithName, nsVS)
+		loadFn := func(name string) uintptr {
+			ns := d.rt.newNSString(name)
+			defer d.rt.release(ns)
+			return d.rt.msgIDPtr(shader.mtlLib, d.rt.selNewFunctionWithName, ns)
+		}
+		vsFn := loadFn(desc.VertexEntry)
 		if vsFn == 0 {
 			missingEntry = desc.VertexEntry
 			return
 		}
 		defer d.rt.release(vsFn)
-
-		nsFS := d.rt.newNSString(desc.FragmentEntry)
-		defer d.rt.release(nsFS)
-		fsFn := d.rt.msgIDPtr(shader.mtlLib, d.rt.selNewFunctionWithName, nsFS)
+		fsFn := loadFn(desc.FragmentEntry)
 		if fsFn == 0 {
 			missingEntry = desc.FragmentEntry
 			return
 		}
 		defer d.rt.release(fsFn)
 
-		rpd := d.rt.msgID(d.rt.msgID(d.rt.clsMTLRenderPipelineDesc, d.rt.selAlloc), d.rt.selInit)
+		rpd := d.rt.allocInit(d.rt.clsMTLRenderPipelineDesc)
 		if rpd == 0 {
 			pipeErr = "alloc MTLRenderPipelineDescriptor returned nil"
 			return
 		}
 		defer d.rt.release(rpd)
-
 		d.rt.msgVoidPtr(rpd, d.rt.selSetVertexFunction, vsFn)
 		d.rt.msgVoidPtr(rpd, d.rt.selSetFragmentFunction, fsFn)
 
 		if needsVBuf {
-			vd := d.rt.msgID(d.rt.msgID(d.rt.clsMTLVertexDescriptor, d.rt.selAlloc), d.rt.selInit)
+			vd := d.rt.allocInit(d.rt.clsMTLVertexDescriptor)
 			if vd == 0 {
 				pipeErr = "alloc MTLVertexDescriptor returned nil"
 				return
 			}
 			defer d.rt.release(vd)
-
 			attrs := d.rt.msgID(vd, d.rt.selAttributes)
 			for _, a := range desc.Attributes {
-				attrDesc := d.rt.msgIDU64(attrs, d.rt.selObjectAtSubscript, uint64(a.ShaderLocation))
-				d.rt.msgVoidU64(attrDesc, d.rt.selSetFormat, mtlVertexFormatFloat4)
-				d.rt.msgVoidU64(attrDesc, d.rt.selSetOffset, a.Offset)
-				d.rt.msgVoidU64(attrDesc, d.rt.selSetBufferIndex, uint64(shader.spec.vertexBufferIndex))
+				ad := d.rt.msgIDU64(attrs, d.rt.selObjectAtSubscript, uint64(a.ShaderLocation))
+				d.rt.msgVoidU64(ad, d.rt.selSetFormat, mtlVertexFormatFloat4)
+				d.rt.msgVoidU64(ad, d.rt.selSetOffset, a.Offset)
+				d.rt.msgVoidU64(ad, d.rt.selSetBufferIndex, uint64(shader.spec.vertexBufferIndex))
 			}
-
-			layouts := d.rt.msgID(vd, d.rt.selLayouts)
-			vLayout := d.rt.msgIDU64(layouts, d.rt.selObjectAtSubscript, uint64(shader.spec.vertexBufferIndex))
+			vLayout := d.rt.msgIDU64(d.rt.msgID(vd, d.rt.selLayouts), d.rt.selObjectAtSubscript, uint64(shader.spec.vertexBufferIndex))
 			d.rt.msgVoidU64(vLayout, d.rt.selSetStride, desc.ArrayStride)
 			d.rt.msgVoidU64(vLayout, d.rt.selSetStepFunction, mtlVertexStepFunctionPerInstance)
 			d.rt.msgVoidU64(vLayout, d.rt.selSetStepRate, 1)
-
 			d.rt.msgVoidPtr(rpd, d.rt.selSetVertexDescriptor, vd)
 		}
 
-		colorAttachments := d.rt.msgID(rpd, d.rt.selColorAttachments)
-		ca0 := d.rt.msgIDU64(colorAttachments, d.rt.selObjectAtSubscript, 0)
+		ca0 := d.rt.msgIDU64(d.rt.msgID(rpd, d.rt.selColorAttachments), d.rt.selObjectAtSubscript, 0)
 		d.rt.msgVoidU64(ca0, d.rt.selSetPixelFormat, mtlFmt)
 		d.rt.msgVoidU64(ca0, d.rt.selSetWriteMask, toMetalColorWriteMask(desc.WriteMask))
 		d.rt.msgVoidBool(ca0, d.rt.selSetBlendingEnabled, true)
@@ -601,80 +511,40 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 		d.incRefLocked(layout)
 	}
 	p := &pipelineRes{
-		mtlPipe:           mtlPipe,
-		layout:            layout,
-		inferredGroups:    inferredGroups,
-		shader:            shader,
-		arrayStride:       desc.ArrayStride,
-		needsVertexBuffer: needsVBuf,
-		vertexBufferIndex: shader.spec.vertexBufferIndex,
-		colorFormat:       desc.Format,
+		mtlPipe: mtlPipe, layout: layout, inferredGroups: inferredGroups, shader: shader,
+		arrayStride: desc.ArrayStride, needsVertexBuffer: needsVBuf,
+		vertexBufferIndex: shader.spec.vertexBufferIndex, colorFormat: desc.Format,
 	}
 	return webgpu.RenderPipeline(d.registerLocked(resRenderPipeline, desc.Label, p))
 }
 
-func (d *Device) ReleaseBuffer(h webgpu.Buffer) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseHandleLocked(uint64(h), resBuffer)
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
-func (d *Device) ReleaseTexture(h webgpu.Texture) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseHandleLocked(uint64(h), resTexture)
-}
-
-func (d *Device) ReleaseTextureView(h webgpu.TextureView) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseHandleLocked(uint64(h), resTextureView)
-}
-
-func (d *Device) ReleaseSampler(h webgpu.Sampler) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseHandleLocked(uint64(h), resSampler)
-}
-
+func (d *Device) ReleaseBuffer(h webgpu.Buffer)           { d.releaseHandle(uint64(h), resBuffer) }
+func (d *Device) ReleaseTexture(h webgpu.Texture)         { d.releaseHandle(uint64(h), resTexture) }
+func (d *Device) ReleaseTextureView(h webgpu.TextureView) { d.releaseHandle(uint64(h), resTextureView) }
+func (d *Device) ReleaseSampler(h webgpu.Sampler)         { d.releaseHandle(uint64(h), resSampler) }
 func (d *Device) ReleaseShaderModule(h webgpu.ShaderModule) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseHandleLocked(uint64(h), resShaderModule)
+	d.releaseHandle(uint64(h), resShaderModule)
 }
-
 func (d *Device) ReleaseRenderPipeline(h webgpu.RenderPipeline) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseHandleLocked(uint64(h), resRenderPipeline)
+	d.releaseHandle(uint64(h), resRenderPipeline)
 }
-
 func (d *Device) ReleaseBindGroupLayout(h webgpu.BindGroupLayout) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseHandleLocked(uint64(h), resBindGroupLayout)
+	d.releaseHandle(uint64(h), resBindGroupLayout)
 }
-
 func (d *Device) ReleasePipelineLayout(h webgpu.PipelineLayout) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseHandleLocked(uint64(h), resPipelineLayout)
+	d.releaseHandle(uint64(h), resPipelineLayout)
 }
-
-func (d *Device) ReleaseBindGroup(h webgpu.BindGroup) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseHandleLocked(uint64(h), resBindGroup)
-}
-
+func (d *Device) ReleaseBindGroup(h webgpu.BindGroup) { d.releaseHandle(uint64(h), resBindGroup) }
 func (d *Device) ReleaseCommandEncoder(h webgpu.CommandEncoder) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseHandleLocked(uint64(h), resCommandEncoder)
+	d.releaseHandle(uint64(h), resCommandEncoder)
 }
-
 func (d *Device) ReleaseCommandBuffer(h webgpu.CommandBuffer) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.releaseHandleLocked(uint64(h), resCommandBuffer)
+	d.releaseHandle(uint64(h), resCommandBuffer)
 }

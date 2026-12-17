@@ -11,8 +11,10 @@ import (
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 )
 
-const maxTextureDimension2DFallback = 8192
-const maxTextureDimension2DApple3 = 16384
+const (
+	maxTextureDimension2DFallback = 8192
+	maxTextureDimension2DApple3   = 16384
+)
 
 // Available reports whether the native Metal backend is usable on this host.
 func Available() bool {
@@ -22,8 +24,7 @@ func Available() bool {
 	}
 	var count uint64
 	rt.withAutoreleasePool(func() {
-		devs := rt.mtlCopyAllDevices()
-		if devs != 0 {
+		if devs := rt.mtlCopyAllDevices(); devs != 0 {
 			count = rt.msgU64(devs, rt.selCount)
 			rt.release(devs)
 		}
@@ -71,14 +72,11 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 	}
 
 	type candidate struct {
-		mtlDev          uintptr
-		info            webgpu.AdapterInfo
-		maxBufLen       uint64
-		lowPower        bool
-		headless        bool
-		adapterRankBase int
+		mtlDev    uintptr
+		info      webgpu.AdapterInfo
+		maxBufLen uint64
+		rank      int
 	}
-
 	var candidates []candidate
 	rt.withAutoreleasePool(func() {
 		devs := rt.mtlCopyAllDevices()
@@ -96,51 +94,38 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 			}
 			rt.retain(mtlDev)
 
-			name := rt.nsStringToGo(rt.msgID(mtlDev, rt.selName))
-			unified := rt.msgBool(mtlDev, rt.selHasUnifiedMemory)
-			lowPower := rt.respondsAndBool(mtlDev, rt.selIsLowPower)
-			headless := rt.respondsAndBool(mtlDev, rt.selIsHeadless)
+			adType, rank := webgpu.AdapterTypeDiscrete, 1
+			if rt.msgBool(mtlDev, rt.selHasUnifiedMemory) {
+				adType, rank = webgpu.AdapterTypeIntegrated, 0
+			}
+			if rt.respondsAndBool(mtlDev, rt.selIsHeadless) {
+				rank += 10
+			}
 			maxDim := uint32(maxTextureDimension2DFallback)
 			if rt.respondsAndBoolU64(mtlDev, rt.selSupportsFamily, mtlGPUFamilyApple3) {
 				maxDim = maxTextureDimension2DApple3
 			}
-			maxBufLen := rt.msgU64(mtlDev, rt.selMaxBufferLength)
-
-			adType := webgpu.AdapterTypeDiscrete
-			if unified {
-				adType = webgpu.AdapterTypeIntegrated
-			}
-			rank := 1
-			if adType == webgpu.AdapterTypeIntegrated {
-				rank = 0
-			}
-			if headless {
-				rank += 10
-			}
-
 			candidates = append(candidates, candidate{
 				mtlDev: mtlDev,
 				info: webgpu.AdapterInfo{
-					Name:                  name,
+					Name:                  rt.nsStringToGo(rt.msgID(mtlDev, rt.selName)),
 					Driver:                "Metal",
 					Description:           "Apple Metal",
 					Backend:               webgpu.BackendMetal,
 					Type:                  adType,
 					VendorID:              appleVendorID,
-					DeviceID:              0, // Metal devices expose no PCI DeviceID; never spoof registryID.
+					DeviceID:              0, // Metal exposes no PCI DeviceID; never spoof registryID.
 					MaxTextureDimension2D: maxDim,
 				},
-				maxBufLen:       maxBufLen,
-				lowPower:        lowPower,
-				headless:        headless,
-				adapterRankBase: rank,
+				maxBufLen: rt.msgU64(mtlDev, rt.selMaxBufferLength),
+				rank:      rank,
 			})
 		}
 	})
 
 	releaseUnused := func(keepIdx int) {
 		for i, c := range candidates {
-			if i != keepIdx && c.mtlDev != 0 {
+			if i != keepIdx {
 				rt.release(c.mtlDev)
 			}
 		}
@@ -155,35 +140,28 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 	for i, c := range candidates {
 		diags[i] = CandidateDiagnostic{Info: c.info}
 		if reason := filterRejectReason(c.info, filter, opts); reason != "" {
-			diags[i].Status = "skipped"
-			diags[i].Reason = reason
-			diags[i].Stage = webgpu.StageAdapter
+			diags[i].Status, diags[i].Reason, diags[i].Stage = "skipped", reason, webgpu.StageAdapter
 			continue
 		}
 		eligible = append(eligible, i)
 	}
 	rep.Candidates = diags
-
 	if len(eligible) == 0 {
 		releaseUnused(-1)
 		return finishErr(webgpu.StageAdapter, fmt.Errorf("%w: %s", webgpu.ErrNoAdapter, FormatCandidateSummary(diags)))
 	}
 
 	slices.SortStableFunc(eligible, func(a, b int) int {
-		if candidates[a].adapterRankBase != candidates[b].adapterRankBase {
-			return candidates[a].adapterRankBase - candidates[b].adapterRankBase
+		if candidates[a].rank != candidates[b].rank {
+			return candidates[a].rank - candidates[b].rank
 		}
 		return a - b
 	})
 
-	var selected *candidate
-	var selectedIdx = -1
 	var deepestErr error
 	for _, idx := range eligible {
 		if webgpu.ConsumeFault(webgpu.FaultDevice) {
-			diags[idx].Status = "failed"
-			diags[idx].Reason = "injected device creation fault"
-			diags[idx].Stage = webgpu.StageDevice
+			diags[idx].Status, diags[idx].Reason, diags[idx].Stage = "failed", "injected device creation fault", webgpu.StageDevice
 			deepestErr = errors.New("gpu: Metal command queue creation failed (injected fault)")
 			continue
 		}
@@ -192,20 +170,15 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 			queue = rt.msgID(candidates[idx].mtlDev, rt.selNewCommandQueue)
 		})
 		if queue == 0 {
-			diags[idx].Status = "failed"
-			diags[idx].Reason = "newCommandQueue returned nil"
-			diags[idx].Stage = webgpu.StageDevice
+			diags[idx].Status, diags[idx].Reason, diags[idx].Stage = "failed", "newCommandQueue returned nil", webgpu.StageDevice
 			deepestErr = errors.New("gpu: Metal newCommandQueue failed")
 			continue
 		}
 		diags[idx].Status = "selected"
-		selectedIdx = idx
-		selected = &candidates[idx]
-		selInfo := selected.info
+		selInfo := candidates[idx].info
 		rep.Selected = &selInfo
-
-		releaseUnused(selectedIdx)
-		dev := newMetalDevice(rt, selected.mtlDev, queue, selected.info, selected.maxBufLen, rep)
+		releaseUnused(idx)
+		dev := newMetalDevice(rt, candidates[idx].mtlDev, queue, selInfo, candidates[idx].maxBufLen, rep)
 		emitDiagnosticReport(rep)
 		return dev, rep, nil
 	}
@@ -218,15 +191,9 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 }
 
 func (rt *mtlRuntime) respondsAndBool(obj, sel uintptr) bool {
-	if obj == 0 || sel == 0 || !rt.msgBoolPtr(obj, rt.selRespondsToSelector, sel) {
-		return false
-	}
-	return rt.msgBool(obj, sel)
+	return obj != 0 && sel != 0 && rt.msgBoolPtr(obj, rt.selRespondsToSelector, sel) && rt.msgBool(obj, sel)
 }
 
 func (rt *mtlRuntime) respondsAndBoolU64(obj, sel uintptr, arg uint64) bool {
-	if obj == 0 || sel == 0 || !rt.msgBoolPtr(obj, rt.selRespondsToSelector, sel) {
-		return false
-	}
-	return rt.msgBoolU64(obj, sel, arg)
+	return obj != 0 && sel != 0 && rt.msgBoolPtr(obj, rt.selRespondsToSelector, sel) && rt.msgBoolU64(obj, sel, arg)
 }

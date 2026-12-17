@@ -90,6 +90,9 @@ func (b *builder) paint() {
 	if b.f.repainted && !b.paintNeedsRebuild {
 		b.checkRepaintBindingBoundaries()
 	}
+	if b.w.debugLayout != 0 && !b.paintNeedsRebuild {
+		b.paintDebugLayout(sc)
+	}
 }
 
 func (b *builder) checkRepaintBindingBoundaries() {

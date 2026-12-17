@@ -81,6 +81,7 @@ type windowRuntime struct {
 	verify                               *verifyPass
 	verifyIncremental                    bool
 	verifyNotify                         bool                    // AMBI_VERIFY_NOTIFY (verify_notify.go)
+	debugLayout                          debugLayoutFlags        // AMBI_DEBUG_LAYOUT (debug_layout.go)
 	twins                                bool                    // Render and Build outputs get twins: verifyNotify or AMBI_PROFILE_WASTED
 	rechecking                           bool                    // runtime mutations are suppressed (verify_notify.go)
 	recheckingDerivedReuse               bool                    // report stale derived caches during the Notify audit
@@ -449,6 +450,9 @@ func newWindowRuntime(app *App, id string, opts WindowOptions, root View) *windo
 		verifyNotify:      os.Getenv("AMBI_VERIFY_NOTIFY") == "1",
 		ctx:               ctx,
 		cancel:            cancel,
+	}
+	if id != "" || root != nil {
+		w.debugLayout = resolveDebugLayoutEnv(app)
 	}
 	w.twins = w.verifyNotify
 	if app.plat == nil {

@@ -16,11 +16,11 @@ import (
 // native encoder probe classify an actual destroyed device as lost.
 func TestNativeDeviceLossProbe(t *testing.T) {
 	c := openTestContext(t)
-	if err := c.device.(*wgpunative.Device).DestroyForTest(); err != nil {
+	if err := c.draw.(*wgpunative.Device).DestroyForTest(); err != nil {
 		t.Fatal(err)
 	}
 	c.writeViewport(1, 1)
-	if c.DeviceError() == nil || !c.device.DeviceLost() {
+	if c.DeviceError() == nil || !c.draw.DeviceLost() {
 		t.Fatalf("native device loss not detected: %v", c.DeviceError())
 	}
 }
@@ -28,7 +28,7 @@ func TestNativeDeviceLossProbe(t *testing.T) {
 // offscreenTarget creates a w×h render target of format and returns its view.
 func offscreenTarget(t *testing.T, c *Context, format webgpu.TextureFormat, w, h int) webgpu.TextureView {
 	t.Helper()
-	tex := c.device.CreateTexture(webgpu.TextureDescriptor{
+	tex := c.draw.CreateTexture(webgpu.TextureDescriptor{
 		Usage:  webgpu.TextureUsageRenderAttachment,
 		Size:   webgpu.Extent3D{Width: uint32(w), Height: uint32(h), DepthOrArrayLayers: 1},
 		Format: format,
@@ -36,13 +36,13 @@ func offscreenTarget(t *testing.T, c *Context, format webgpu.TextureFormat, w, h
 	if tex == 0 {
 		t.Fatal("texture creation failed")
 	}
-	view := c.device.CreateTextureView(tex)
+	view := c.draw.CreateTextureView(tex)
 	if view == 0 {
 		t.Fatal("view creation failed")
 	}
 	t.Cleanup(func() {
-		c.device.ReleaseTextureView(view)
-		c.device.ReleaseTexture(tex)
+		c.draw.ReleaseTextureView(view)
+		c.draw.ReleaseTexture(tex)
 	})
 	return view
 }
@@ -59,14 +59,14 @@ func TestNativeEncodingValidation(t *testing.T) {
 	}
 	// Drawing with the BGRA pipelines into an RGBA target fails validation.
 	view := offscreenTarget(t, c, webgpu.TextureFormatRGBA8Unorm, 8, 8)
-	enc := c.device.CreateCommandEncoder()
-	defer c.device.ReleaseCommandEncoder(enc)
+	enc := c.draw.CreateCommandEncoder()
+	defer c.draw.ReleaseCommandEncoder(enc)
 	if err := c.encode(enc, view, webgpu.TextureFormatBGRA8Unorm, 8, 8, &sc); err != nil {
 		t.Fatal(err)
 	}
-	command := c.device.Finish(enc)
+	command := c.draw.Finish(enc)
 	if command != 0 {
-		c.device.ReleaseCommandBuffer(command)
+		c.draw.ReleaseCommandBuffer(command)
 	}
 	if c.DeviceError() == nil {
 		t.Fatal("no validation fault after Finish")

@@ -342,3 +342,48 @@ func BenchmarkChartPathScroll(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkChartNineGridColdScroll measures initial render and 32-step cold-tile
+// unidirectional downward scroll across the 3x3 2,016-point 27-series Monotone
+// dashboard (fresh Headless window per iteration, screenshots excluded from timing).
+func BenchmarkChartNineGridColdScroll(b *testing.B) {
+	newWin := func() *ui.Headless {
+		v := &bareChartHost{mk: makeDenseMonotoneRoot2016}
+		return ui.NewHeadless(v, ui.HeadlessOptions{Width: denseGridWinW, Height: denseGridWinH, Scale: denseGridScale})
+	}
+	b.Run("FirstDraw", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.StopTimer()
+		for range b.N {
+			b.StartTimer()
+			w := newWin()
+			b.StopTimer()
+			w.Close()
+		}
+	})
+	b.Run("Scroll32", func(b *testing.B) {
+		b.ReportAllocs()
+		var maxStepTotal float64
+		b.ResetTimer()
+		b.StopTimer()
+		for range b.N {
+			w := newWin()
+			var maxStep time.Duration
+			b.StartTimer()
+			for range denseGridScrollCnt {
+				tStep := time.Now()
+				if err := w.Scroll("root/scroll", denseGridScrollStep); err != nil {
+					b.Fatal(err)
+				}
+				if dt := time.Since(tStep); dt > maxStep {
+					maxStep = dt
+				}
+			}
+			b.StopTimer()
+			maxStepTotal += float64(maxStep.Nanoseconds())
+			w.Close()
+		}
+		b.ReportMetric(maxStepTotal/float64(b.N), "slowest-step-ns/op")
+	})
+}

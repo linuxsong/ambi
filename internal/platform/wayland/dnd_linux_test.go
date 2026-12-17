@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -494,13 +495,35 @@ func TestWaylandDataDeviceExternalDropV3AndV2(t *testing.T) {
 
 func TestWaylandOpenURLActivationTokenAndTimeout(t *testing.T) {
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent-wl-portal")
+	mvBin, err := exec.LookPath("mv")
+	if err != nil {
+		t.Fatalf("locate mv: %v", err)
+	}
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "xdg.log")
+	tmpLog := logFile + ".tmp"
 	script := filepath.Join(dir, "xdg-open")
-	if err := os.WriteFile(script, []byte(fmt.Sprintf("#!/bin/sh\necho \"$1|$XDG_ACTIVATION_TOKEN\" > %q\n", logFile)), 0700); err != nil {
+	scriptBody := fmt.Sprintf("#!/bin/sh\nprintf '%%s|%%s\\n' \"$1\" \"$XDG_ACTIVATION_TOKEN\" > %q && %q -f %q %q\n", tmpLog, mvBin, tmpLog, logFile)
+	if err := os.WriteFile(script, []byte(scriptBody), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
+	// openWithXDGOpen may return after its 150ms confirmation window before
+	// the launched script finishes writing; poll for the atomically renamed log.
+	waitXDGLog := func(label string) string {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			raw, err := os.ReadFile(logFile)
+			if err == nil {
+				return strings.TrimSpace(string(raw))
+			}
+			if !os.IsNotExist(err) || time.Now().After(deadline) {
+				t.Fatalf("%s xdg-open log = (%q, %v)", label, string(raw), err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 
 	var nextID uintptr = 700
 	var createdTokenProxy uintptr
@@ -555,6 +578,7 @@ func TestWaylandOpenURLActivationTokenAndTimeout(t *testing.T) {
 	}
 
 	// 1. Compositor delivers activation token before timeout.
+	_ = os.Remove(logFile)
 	var gotErr error
 	var finished bool
 	p.OpenURL(context.Background(), "https://example.com/wl", w, func(err error) {
@@ -577,12 +601,12 @@ func TestWaylandOpenURLActivationTokenAndTimeout(t *testing.T) {
 	if gotErr != nil || !destroySent {
 		t.Fatalf("OpenURL with token err=%v destroy=%v", gotErr, destroySent)
 	}
-	raw, err := os.ReadFile(logFile)
-	if err != nil || strings.TrimSpace(string(raw)) != "https://example.com/wl|wl-act-tok-77" {
-		t.Fatalf("xdg-open log = (%q, %v)", string(raw), err)
+	if got := waitXDGLog("OpenURL"); got != "https://example.com/wl|wl-act-tok-77" {
+		t.Fatalf("xdg-open log = %q, want %q", got, "https://example.com/wl|wl-act-tok-77")
 	}
 
 	// 2. Compositor never responds -> timeout fallback completes launch cleanly.
+	_ = os.Remove(logFile)
 	commitSent, destroySent, finished, gotErr = false, false, false, nil
 	createdTokenProxy = 0
 	p.OpenFile(context.Background(), "/tmp/wl-file.txt", w, func(err error) {
@@ -593,9 +617,8 @@ func TestWaylandOpenURLActivationTokenAndTimeout(t *testing.T) {
 	if gotErr != nil || !destroySent {
 		t.Fatalf("timeout fallback OpenFile err=%v destroy=%v", gotErr, destroySent)
 	}
-	raw, err = os.ReadFile(logFile)
-	if err != nil || strings.TrimSpace(string(raw)) != "/tmp/wl-file.txt|" {
-		t.Fatalf("xdg-open fallback log = (%q, %v)", string(raw), err)
+	if got := waitXDGLog("OpenFile fallback"); got != "/tmp/wl-file.txt|" {
+		t.Fatalf("xdg-open fallback log = %q, want %q", got, "/tmp/wl-file.txt|")
 	}
 
 	// 3. RevealFile carries activation token; TrashFile moves to XDG Trash; Share is Unsupported.
@@ -610,6 +633,7 @@ func TestWaylandOpenURLActivationTokenAndTimeout(t *testing.T) {
 		t.Fatalf("Wayland ShareSupport = %v, want CapabilityUnsupported", sup)
 	}
 
+	_ = os.Remove(logFile)
 	finished = false
 	gotErr = nil
 	commitSent, destroySent = false, false
@@ -629,9 +653,8 @@ func TestWaylandOpenURLActivationTokenAndTimeout(t *testing.T) {
 	if gotErr != nil || !destroySent {
 		t.Fatalf("Wayland RevealFile err=%v destroy=%v", gotErr, destroySent)
 	}
-	raw, err = os.ReadFile(logFile)
-	if err != nil || strings.TrimSpace(string(raw)) != filepath.Dir(sample)+"|wl-reveal-tok" {
-		t.Fatalf("Wayland RevealFile xdg-open log = (%q, %v)", string(raw), err)
+	if got, want := waitXDGLog("Wayland RevealFile"), filepath.Dir(sample)+"|wl-reveal-tok"; got != want {
+		t.Fatalf("Wayland RevealFile xdg-open log = %q, want %q", got, want)
 	}
 
 	finished = false

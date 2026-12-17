@@ -993,7 +993,12 @@ func (sc *scratch) rasterCleanUnionBand(
 }
 
 func (sc *scratch) rasterUnionSlab(slab []unionSlabEdge, rowDiff []int64, ox float64, w int, height float64, wind, minDirty, maxDirty int) (int, int, int) {
-	wind = sc.integrateSlab(slab, wind, FillNonZero, func(x0, x1, weight float64) {
+	sortUnionSlab(slab)
+	return sc.rasterPresortedSlab(slab, rowDiff, ox, w, height, wind, minDirty, maxDirty)
+}
+
+func (sc *scratch) rasterPresortedSlab(slab []unionSlabEdge, rowDiff []int64, ox float64, w int, height float64, wind, minDirty, maxDirty int) (int, int, int) {
+	wind = sc.integrateSortedSlab(slab, wind, FillNonZero, func(x0, x1, weight float64) {
 		c0, c1 := addUnionAnalyticFP(rowDiff, ox, w, height, x0, x1, weight)
 		minDirty = min(minDirty, c0)
 		maxDirty = max(maxDirty, c1)
@@ -1007,6 +1012,10 @@ func (sc *scratch) rasterUnionSlab(slab []unionSlabEdge, rowDiff []int64, ox flo
 // the rest of the row, even when their horizontal extents overlap.
 func (sc *scratch) integrateSlab(slab []unionSlabEdge, wind int, rule FillRule, emit func(x0, x1, weight float64)) int {
 	sortUnionSlab(slab)
+	return sc.integrateSortedSlab(slab, wind, rule, emit)
+}
+
+func (sc *scratch) integrateSortedSlab(slab []unionSlabEdge, wind int, rule FillRule, emit func(x0, x1, weight float64)) int {
 	for i := 1; i < len(slab); i++ {
 		if slab[i-1].xBot > slab[i].xBot {
 			return sc.integrateCrossings(slab, wind, rule, emit)
@@ -1249,6 +1258,19 @@ func (sc *scratch) rasterUnionBandSubSlabs(
 	}
 	ys = ys[:m]
 
+	if nextW, closedOut, mnD, mxD, ok := sc.rasterUnionBandWindowed(
+		band, edges, rowEvents, ys, includeLeft, checkClosed, rowDiff, ox, rMaxX, w, fy, fy1, windIn, minDirty, maxDirty,
+	); ok {
+		return nextW, closedOut, mnD, mxD
+	}
+	return sc.rasterUnionBandSubSlabsExact(band, edges, rowEvents, ys, includeLeft, checkClosed, rowDiff, ox, rMaxX, w, fy, fy1, windIn, minDirty, maxDirty)
+}
+
+func (sc *scratch) rasterUnionBandSubSlabsExact(
+	band []unionActive, edges []unionHybridEdge, rowEvents []unionLeftEvent,
+	ys []float64, includeLeft, checkClosed bool, rowDiff []int64,
+	ox, rMaxX float64, w int, fy, fy1 float64, windIn, minDirty, maxDirty int,
+) (int, bool, int, int) {
 	nextWind := 0
 	if checkClosed {
 		firstOut := 0

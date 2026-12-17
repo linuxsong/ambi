@@ -1,0 +1,489 @@
+//go:build darwin && !ios && arm64
+
+package darwin
+
+import (
+	"errors"
+	"slices"
+
+	"github.com/ebitengine/purego/objc"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+const (
+	styleUtilityWindow            = 1 << 4
+	collectionFullScreenAuxiliary = uint64(1 << 8)
+	collectionFullScreenMask      = collectionFullScreenPrimary | collectionFullScreenAuxiliary | collectionFullScreenNone
+	windowOrderingAbove           = int64(1)
+)
+
+type windowAttachState uint8
+
+const (
+	attachNone windowAttachState = iota
+	attachChildWindow
+	attachSheetActive
+	attachSheetEnding
+	attachSheetQueued // waiting for an active or ending sheet on the same parent
+)
+
+var _ platform.ModalWindow = (*window)(nil)
+
+func (w *window) usesNativeSheet() bool {
+	return w != nil && w.parent != nil && w.modality == platform.WindowModalityWindow && w.kind != platform.WindowKindUtility
+}
+
+func (w *window) isDialogOrUtility() bool {
+	return w != nil && (w.kind == platform.WindowKindDialog || w.kind == platform.WindowKindUtility)
+}
+
+func validateWindowCreationOptions(a *app, opts platform.WindowOptions) (*window, error) {
+	if opts.Kind > platform.WindowKindUtility {
+		return nil, errors.New("darwin: invalid window kind")
+	}
+	if opts.Modal > platform.WindowModalityApplication {
+		return nil, errors.New("darwin: invalid window modality")
+	}
+	var parent *window
+	if opts.Parent != nil {
+		pw, ok := opts.Parent.(*window)
+		if !ok || pw == nil || pw.app != a || pw.closed || pw.destroyed || pw.nsWindow == 0 || pw.panel != nil {
+			return nil, errors.New("darwin: invalid or closed parent window")
+		}
+		parent = pw
+	}
+	if opts.Modal == platform.WindowModalityWindow && parent == nil {
+		return nil, errors.New("darwin: WindowModalityWindow requires a non-nil Parent")
+	}
+	return parent, nil
+}
+
+func configureKindAndMenuExclusion(nsWin objc.ID, opts platform.WindowOptions, parent *window) {
+	isSheet := parent != nil && opts.Modal == platform.WindowModalityWindow && opts.Kind != platform.WindowKindUtility
+	switch opts.Kind {
+	case platform.WindowKindUtility:
+		send(nsWin, "setFloatingPanel:", true)
+		send(nsWin, "setHidesOnDeactivate:", true)
+		send(nsWin, "setBecomesKeyOnlyIfNeeded:", false)
+		send(nsWin, "setExcludedFromWindowsMenu:", true)
+	case platform.WindowKindDialog:
+		if parent != nil || isSheet {
+			send(nsWin, "setExcludedFromWindowsMenu:", true)
+		}
+	default:
+		if isSheet {
+			send(nsWin, "setExcludedFromWindowsMenu:", true)
+		}
+	}
+	if opts.Kind == platform.WindowKindDialog || opts.Kind == platform.WindowKindUtility {
+		for _, btnIdx := range []uint64{1, 2} { // NSWindowMiniaturizeButton, NSWindowZoomButton
+			if btn := send(nsWin, "standardWindowButton:", btnIdx); btn != 0 {
+				send(btn, "setHidden:", true)
+			}
+		}
+	}
+}
+
+func (w *window) attachToParentModel(parent *window) {
+	if parent == nil || parent == w {
+		return
+	}
+	w.parent = parent
+	parent.children = append(parent.children, w)
+}
+
+func (w *window) detachChildWindowFromParent() {
+	if w == nil || w.attach != attachChildWindow {
+		return
+	}
+	if w.parent != nil && w.parent.nsWindow != 0 && w.nsWindow != 0 {
+		send(w.parent.nsWindow, "removeChildWindow:", w.nsWindow)
+	}
+	w.attach = attachNone
+}
+
+func (w *window) canAttachChildNow() bool {
+	if w == nil || w.panel != nil || w.usesNativeSheet() || w.closed || w.destroyed || w.hidden || w.nsWindow == 0 || w.isFullScreenTransition() {
+		return false
+	}
+	p := w.parent
+	if p == nil || p.closed || p.destroyed || p.hidden || p.nsWindow == 0 || p.isFullScreenTransition() || sendBool(p.nsWindow, "isMiniaturized") {
+		return false
+	}
+	if p.usesNativeSheet() && p.attach != attachSheetActive {
+		return false
+	}
+	return true
+}
+
+// hasHiddenModalAncestor mirrors ui.windowRuntime.hasHiddenModalAncestor: walks
+// upward from parent through any visible WindowModalityWindow sheet chain,
+// stopping cleanly at a hidden window (true) or a visible non-sheet anchor
+// (non-modal or WindowModalityApplication, false).
+func (w *window) hasHiddenModalAncestor() bool {
+	if w == nil {
+		return false
+	}
+	for p, steps := w.parent, 0; p != nil && steps < 1024; p, steps = p.parent, steps+1 {
+		if p.hidden {
+			return true
+		}
+		if p.modality != platform.WindowModalityWindow {
+			return false
+		}
+	}
+	return false
+}
+
+func (p *window) hasBusyChildSheet(except *window) bool {
+	if p == nil {
+		return false
+	}
+	for _, c := range p.children {
+		if c != nil && c != except && (c.attach == attachSheetActive || c.attach == attachSheetEnding) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *window) hasBusyNativeSheet(except *window) bool {
+	if p == nil {
+		return false
+	}
+	if p.nsWindow != 0 {
+		if attached := send(p.nsWindow, "attachedSheet"); attached != 0 && (except == nil || attached != except.nsWindow) {
+			return true
+		}
+	}
+	return p.hasBusyChildSheet(except)
+}
+
+// canAttachSheetState evaluates the pure-Go preconditions for attaching w as a
+// native sheet, separated from ObjC queries so unit tests can exercise both
+// blocking and unblocked branches without synthetic NSWindow pointers.
+func (w *window) canAttachSheetState(parentMiniaturized, parentAttached bool) bool {
+	if w == nil || w.panel != nil || !w.usesNativeSheet() || w.closed || w.destroyed || w.hidden ||
+		(w.attach != attachNone && w.attach != attachSheetQueued) || w.isFullScreenTransition() || w.hasHiddenModalAncestor() {
+		return false
+	}
+	p := w.parent
+	if p == nil || p.closed || p.destroyed || p.hidden || p.isFullScreenTransition() || parentMiniaturized {
+		return false
+	}
+	if p.usesNativeSheet() && p.attach != attachSheetActive {
+		return false
+	}
+	if parentAttached || p.hasBusyChildSheet(w) {
+		return false
+	}
+	return true
+}
+
+func (w *window) canAttachSheetNow() bool {
+	if w == nil || w.nsWindow == 0 || w.parent == nil || w.parent.nsWindow == 0 {
+		return false
+	}
+	if sendBool(w.parent.nsWindow, "isMiniaturized") {
+		return false
+	}
+	attached := send(w.parent.nsWindow, "attachedSheet")
+	return w.canAttachSheetState(false, attached != 0 && attached != w.nsWindow)
+}
+
+// findModalChainAncestor walks upward along w.parent (bounded against cycles)
+// and stops immediately after inspecting the first non-sheet host anchor so
+// lookups never cross outside w's current window-modal sheet chain. Closed or
+// handleless windows are skipped cleanly.
+func (w *window) findModalChainAncestor(match func(*window) bool) *window {
+	if w == nil || match == nil {
+		return nil
+	}
+	for p, steps := w.parent, 0; p != nil && steps < 1024; p, steps = p.parent, steps+1 {
+		if !p.closed && !p.destroyed && p.nsWindow != 0 && match(p) {
+			return p
+		}
+		if !p.usesNativeSheet() {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (w *window) miniaturizedSheetHostAncestor() *window {
+	return w.findModalChainAncestor(func(p *window) bool {
+		return sendBool(p.nsWindow, "isMiniaturized")
+	})
+}
+
+func deepestAttachedSheet(root objc.ID) objc.ID {
+	cur := root
+	for range 1024 {
+		if cur == 0 {
+			return 0
+		}
+		next := send(cur, "attachedSheet")
+		if next == 0 || next == cur {
+			return cur
+		}
+		cur = next
+	}
+	return cur
+}
+
+func (w *window) activeSheetFocusTarget() objc.ID {
+	if w == nil || w.nsWindow == 0 {
+		return 0
+	}
+	var root objc.ID
+	if w.attach == attachSheetActive {
+		root = w.nsWindow
+	} else {
+		var attached objc.ID
+		w.findModalChainAncestor(func(p *window) bool {
+			if s := send(p.nsWindow, "attachedSheet"); s != 0 {
+				attached = s
+				return true
+			}
+			return false
+		})
+		root = attached
+	}
+	return deepestAttachedSheet(root)
+}
+
+func (w *window) reconcileNativeAttachment() {
+	if w == nil || w.panel != nil {
+		return
+	}
+	if w.parent == nil {
+		if w.attach == attachChildWindow {
+			w.attach = attachNone
+		}
+		return
+	}
+	if w.usesNativeSheet() {
+		if w.closed || w.hidden || w.hasHiddenModalAncestor() || w.parent.closed || w.parent.hidden || w.parent.isFullScreenTransition() || sendBool(w.parent.nsWindow, "isMiniaturized") {
+			if w.attach == attachSheetActive {
+				w.endSheet()
+			} else if w.attach == attachSheetQueued && (w.closed || w.hidden) {
+				w.attach = attachNone
+			}
+			return
+		}
+		if w.attach == attachNone || w.attach == attachSheetQueued {
+			if w.canAttachSheetNow() {
+				w.attachSheet()
+			} else if w.attach == attachNone && w.parent.hasBusyNativeSheet(w) {
+				w.attach = attachSheetQueued
+			}
+		}
+		return
+	}
+	if w.canAttachChildNow() {
+		if w.attach == attachNone {
+			send(w.parent.nsWindow, "addChildWindow:ordered:", w.nsWindow, windowOrderingAbove)
+			w.attach = attachChildWindow
+		}
+	} else {
+		w.detachChildWindowFromParent()
+	}
+}
+
+func (w *window) reconcileChildAttachments() {
+	if w == nil || len(w.children) == 0 {
+		return
+	}
+	for _, c := range slices.Clone(w.children) {
+		if c == nil || c.closed {
+			continue
+		}
+		c.reconcileNativeAttachment()
+		if !c.closed && !c.hidden {
+			c.reconcileChildAttachments()
+		}
+	}
+}
+
+func (w *window) detachChildAttachmentsForHideOrTransition() {
+	if w == nil || len(w.children) == 0 {
+		return
+	}
+	for _, c := range slices.Clone(w.children) {
+		if c == nil {
+			continue
+		}
+		c.detachChildAttachmentsForHideOrTransition()
+		if c.attach == attachChildWindow {
+			c.detachChildWindowFromParent()
+		} else if c.attach == attachSheetActive {
+			c.endSheet()
+		}
+	}
+}
+
+func (w *window) detachTreeOnClose() {
+	if w == nil {
+		return
+	}
+	w.pendingReveal = false
+	for _, c := range slices.Clone(w.children) {
+		if c == nil {
+			continue
+		}
+		c.pendingReveal = false
+		c.detachChildWindowFromParent()
+		if c.attach == attachSheetActive {
+			c.endSheet()
+		} else if c.attach == attachSheetQueued {
+			c.attach = attachNone
+		}
+		c.parent = nil
+	}
+	clear(w.children)
+	w.children = nil
+	if p := w.parent; p != nil {
+		w.detachChildWindowFromParent()
+		if w.attach == attachSheetActive {
+			w.endSheet()
+		} else if w.attach == attachSheetQueued {
+			w.attach = attachNone
+		}
+		for i, c := range p.children {
+			if c == w {
+				p.children = slices.Delete(p.children, i, i+1)
+				break
+			}
+		}
+		w.parent = nil
+	}
+}
+
+func (w *window) attachSheet() {
+	if !w.canAttachSheetNow() {
+		return
+	}
+	p := w.parent
+	revealNotify := w.pendingReveal
+	w.pendingReveal = false
+	if !w.sheetHeld {
+		w.destroyHolds.Add(1)
+		w.sheetHeld = true
+	}
+	w.attach = attachSheetActive
+	w.applySizeLimits()
+	block := objc.NewBlock(func(_ objc.Block, _ int64) {
+		if w.app != nil {
+			w.app.enterCallback()
+			defer w.app.leaveCallback()
+		}
+		w.onSheetEnded(p)
+	})
+	send(p.nsWindow, "beginSheet:completionHandler:", w.nsWindow, block)
+	block.Release()
+	w.syncOcclusion()
+	if revealNotify && w.live() && !w.hidden {
+		w.h.VisibilityChanged(true)
+	}
+	if !w.closed && !w.hidden {
+		w.reconcileChildAttachments()
+	}
+}
+
+func (w *window) endSheet() {
+	if w == nil || w.attach != attachSheetActive {
+		return
+	}
+	w.attach = attachSheetEnding
+	if w.parent != nil && w.parent.nsWindow != 0 && w.nsWindow != 0 {
+		send(w.parent.nsWindow, "endSheet:", w.nsWindow)
+	}
+}
+
+func (w *window) onSheetEnded(p *window) {
+	if w.attach == attachSheetActive || w.attach == attachSheetEnding {
+		w.attach = attachNone
+	}
+	if w.closed || w.destroyed {
+		if !w.destroyed && w.nsWindow != 0 {
+			withPool(func() { send(w.nsWindow, "close") })
+		}
+		w.releaseSheetHold()
+	} else {
+		w.releaseSheetHold()
+		if !w.hidden && w.canAttachSheetNow() {
+			w.attachSheet()
+		}
+	}
+	if p != nil && !p.closed && !p.destroyed && !p.hidden && p.app != nil && p.app.running && !p.app.shuttingDown {
+		p.app.Post(func() {
+			if !p.closed && !p.destroyed && !p.hidden && !p.isFullScreenTransition() {
+				p.reconcileChildAttachments()
+			}
+		})
+	}
+}
+
+func (w *window) releaseSheetHold() {
+	if w == nil || !w.sheetHeld {
+		return
+	}
+	w.sheetHeld = false
+	if w.destroyHolds.Add(-1) == 0 && w.destroyPending && w.app != nil {
+		w.app.scheduleReclaim()
+	}
+}
+
+func (w *window) parentCenterTargetFrame(childSize nsSize) (nsRect, bool) {
+	if w.parent == nil || w.parent.closed || w.parent.destroyed || w.parent.nsWindow == 0 || w.usesNativeSheet() {
+		return nsRect{}, false
+	}
+	parentFrame := msgRect(w.parent.nsWindow, sel("frame"))
+	screen := send(w.parent.nsWindow, "screen")
+	if screen == 0 {
+		screen = send(w.nsWindow, "screen")
+	}
+	if screen == 0 {
+		screen = send(class("NSScreen"), "mainScreen")
+	}
+	var workArea nsRect
+	if screen != 0 {
+		workArea = msgRect(screen, sel("visibleFrame"))
+	}
+	return macCenterFrameOverParent(parentFrame, childSize, workArea), true
+}
+
+// SetModalBlocked implements platform.ModalWindow.
+func (w *window) SetModalBlocked(blocked bool) {
+	assertMain("Window.SetModalBlocked")
+	if w.closed || w.panel != nil || w.modalBlocked == blocked {
+		return
+	}
+	w.modalBlocked = blocked
+	if w.nsWindow == 0 || w.isDialogOrUtility() {
+		return
+	}
+	withPool(func() {
+		for _, btnIdx := range []uint64{1, 2} { // NSWindowMiniaturizeButton, NSWindowZoomButton
+			if btn := send(w.nsWindow, "standardWindowButton:", btnIdx); btn != 0 {
+				enable := !blocked
+				if btnIdx == 2 && !w.canMaximize() && !w.canFullScreen() {
+					enable = false
+				}
+				send(btn, "setEnabled:", enable)
+			}
+		}
+	})
+}
+
+// ModalAttention implements platform.ModalWindow.
+func (w *window) ModalAttention() {
+	assertMain("Window.ModalAttention")
+	if w.closed {
+		return
+	}
+	if nsBeep != nil {
+		nsBeep()
+	}
+}

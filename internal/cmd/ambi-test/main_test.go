@@ -464,7 +464,7 @@ func TestListJSON(t *testing.T) {
 	if out.Policy != "dev" {
 		t.Errorf("policy = %q, want dev", out.Policy)
 	}
-	if len(out.Policies) != 2 || len(out.Steps) != 15 || len(out.BenchGroups) != 26 {
+	if len(out.Policies) != 2 || len(out.Steps) != 15 || len(out.BenchGroups) != 27 {
 		t.Errorf("unexpected counts: policies=%d steps=%d bench_groups=%d", len(out.Policies), len(out.Steps), len(out.BenchGroups))
 	}
 	stepByName := make(map[string]StepSpec, len(out.Steps))
@@ -503,8 +503,8 @@ func TestListJSON(t *testing.T) {
 			defaultGroups++
 		}
 	}
-	if defaultGroups != 6 || optInGroups != 20 {
-		t.Errorf("bench group split = (%d default, %d opt-in), want (6, 20)", defaultGroups, optInGroups)
+	if defaultGroups != 6 || optInGroups != 21 {
+		t.Errorf("bench group split = (%d default, %d opt-in), want (6, 21)", defaultGroups, optInGroups)
 	}
 	if out.Bench.GOMAXPROCS != 2 || out.Bench.AllocRounds != 5 || out.Bench.NoisePct != 8 || out.Bench.NoiseRounds != 20 || out.Bench.MaxLoad != 3.0 || out.Bench.Wait != DefaultBenchWait {
 		t.Errorf("unexpected bench defaults: %+v", out.Bench)
@@ -1557,8 +1557,8 @@ func TestDefaultGUIPathsWhitelistAndRepoSelfCheck(t *testing.T) {
 }
 
 func TestDefaultBenchGroupsValidation(t *testing.T) {
-	if len(DefaultBenchGroups) != 26 {
-		t.Fatalf("len(DefaultBenchGroups) = %d, want 26", len(DefaultBenchGroups))
+	if len(DefaultBenchGroups) != 27 {
+		t.Fatalf("len(DefaultBenchGroups) = %d, want 27", len(DefaultBenchGroups))
 	}
 	repoRoot := filepath.Join("..", "..", "..")
 	seen := make(map[string]bool)
@@ -1621,6 +1621,24 @@ func TestDefaultBenchGroupsValidation(t *testing.T) {
 				if !re.MatchString(want) {
 					t.Errorf("date group %q must match %s", g.BenchRegex, want)
 				}
+			}
+		}
+		if g.Name == "chart" {
+			for _, want := range []string{"BenchmarkHoverLine", "BenchmarkHoverArea", "BenchmarkFirstDrawLine", "BenchmarkFirstDrawArea", "BenchmarkXYChartSummary", "BenchmarkChartPathScroll"} {
+				if !re.MatchString(want) {
+					t.Errorf("chart group %q must match %s", g.BenchRegex, want)
+				}
+			}
+			if re.MatchString("BenchmarkChartNineGridColdScroll") {
+				t.Errorf("chart group %q must exclude second-scale BenchmarkChartNineGridColdScroll", g.BenchRegex)
+			}
+		}
+		if g.Name == "chart_cold_scroll" {
+			if !re.MatchString("BenchmarkChartNineGridColdScroll") {
+				t.Errorf("chart_cold_scroll group %q must match BenchmarkChartNineGridColdScroll", g.BenchRegex)
+			}
+			if g.BenchTime != "3x" {
+				t.Errorf("chart_cold_scroll bench_time = %q, want 3x", g.BenchTime)
 			}
 		}
 	}

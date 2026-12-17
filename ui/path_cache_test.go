@@ -42,60 +42,160 @@ func buildTestSealedPoly(points int, closed bool, scaleY float32) uibridge.Seale
 
 type sealedHarnessView struct {
 	ComponentBase
-	line     uibridge.SealedPath
-	area     uibridge.SealedPath
-	gradArea uibridge.SealedPath
-	rounded  bool
-	rotate   bool
-	clipPath bool
-	fail     bool
+	line                  uibridge.SealedPath
+	area                  uibridge.SealedPath
+	gradArea              uibridge.SealedPath
+	unmounted             bool
+	rounded               bool
+	roundedRadii          [4]float32
+	insetBorder           bool
+	maskLayers            int
+	crossLayer            bool
+	dualRounded           bool
+	rotate                bool
+	clipPath              bool
+	restoreIdentityInClip bool
+	fail                  bool
+
+	lastActiveMaskDepth  int
+	lastClipPolysLen     int
+	lastIdentityEligible bool
+}
+
+func applyDivRadii(d *DivElement, radii [4]float32) *DivElement {
+	if radii == ([4]float32{}) {
+		return d.Radius(18)
+	}
+	return d.RadiusTopLeft(radii[0]).
+		RadiusTopRight(radii[1]).
+		RadiusBottomRight(radii[2]).
+		RadiusBottomLeft(radii[3])
 }
 
 func (v *sealedHarnessView) Render(cx *Cx) Element {
 	if v.fail {
 		panic("injected frame build failure")
 	}
-	inner := Div().
-		Width(520).
-		Height(900).
-		Background(RGB(0xf8fafc)).
-		Child(
-			Canvas(func(p *Painter) {
-				drawBody := func() {
-					// Fill area solid, gradient area below it, and stroke line across both.
-					p.Save()
-					p.Translate(20, 40)
-					uibridge.FillSealedColor(p, v.area, uibridge.SealedColor{R: 0.2, G: 0.5, B: 0.9, A: 0.4})
-					p.Restore()
+	if v.unmounted {
+		return Div().ID("empty").Width(440).Height(260)
+	}
+	drawSealed := func(p *Painter, idProbe bool) {
+		drawBody := func() {
+			// Fill area solid, gradient area below it, and stroke line across both.
+			p.Save()
+			p.Translate(20, 40)
+			uibridge.FillSealedColor(p, v.area, uibridge.SealedColor{R: 0.2, G: 0.5, B: 0.9, A: 0.4})
+			p.Restore()
 
-					p.Save()
-					p.Translate(20, 95)
-					uibridge.FillSealedLinearGradient(
-						p, v.gradArea,
-						0, 20, 0, 160,
-						uibridge.SealedColor{R: 0.1, G: 0.7, B: 0.4, A: 0.8},
-						uibridge.SealedColor{R: 0.1, G: 0.7, B: 0.4, A: 0},
-					)
-					uibridge.StrokeSealedColor(p, v.line, 2, uint8(CapRound), uint8(JoinRound), uibridge.SealedColor{R: 0.08, G: 0.35, B: 0.75, A: 1})
-					p.Restore()
-				}
-				if v.rotate {
-					p.Save()
-					defer p.Restore()
-					p.Translate(20, 20)
-					p.Rotate(0.15)
-				}
-				if v.clipPath {
-					p.ClipRect(10, 10, 380, 240, drawBody)
-					return
+			p.Save()
+			p.Translate(20, 95)
+			uibridge.FillSealedLinearGradient(
+				p, v.gradArea,
+				0, 20, 0, 160,
+				uibridge.SealedColor{R: 0.1, G: 0.7, B: 0.4, A: 0.8},
+				uibridge.SealedColor{R: 0.1, G: 0.7, B: 0.4, A: 0},
+			)
+			uibridge.StrokeSealedColor(p, v.line, 2, uint8(CapRound), uint8(JoinRound), uibridge.SealedColor{R: 0.08, G: 0.35, B: 0.75, A: 1})
+			p.Restore()
+		}
+		if v.restoreIdentityInClip {
+			p.Save()
+			defer p.Restore()
+			p.Translate(200, 140)
+			p.Rotate(0.15)
+			p.ClipRect(-195, -135, 390, 260, func() {
+				// Restore exact identity CTM inside the rotated ClipRect so the
+				// transform itself satisfies derived eligibility while both
+				// ActiveMaskDepth > 0 and len(ClipPolys) > 0 remain active.
+				p.Save()
+				defer p.Restore()
+				p.ctm = affine2D{a: 1, d: 1}
+				if idProbe {
+					v.lastActiveMaskDepth = p.sc.ActiveMaskDepth()
+					v.lastClipPolysLen = len(p.clipPolys)
+					sc, _, _, ok := p.transform().IsUniformScale()
+					v.lastIdentityEligible = ok && (sc == 1 || sc == 2)
 				}
 				drawBody()
-			}).ID("canvas").Width(500).Height(520),
+			})
+			return
+		}
+		if v.rotate {
+			p.Save()
+			defer p.Restore()
+			p.Translate(20, 20)
+			p.Rotate(0.15)
+		}
+		if v.clipPath {
+			p.ClipRect(10, 10, 380, 240, drawBody)
+			return
+		}
+		drawBody()
+	}
+
+	var inner Element
+	if v.dualRounded {
+		drawCard := func(p *Painter, idProbe bool) {
+			p.Save()
+			p.Translate(4, -30)
+			uibridge.FillSealedColor(p, v.area, uibridge.SealedColor{R: 0.2, G: 0.5, B: 0.9, A: 0.4})
+			p.Restore()
+
+			p.Save()
+			p.Translate(4, 15)
+			uibridge.FillSealedLinearGradient(
+				p, v.gradArea,
+				0, 20, 0, 160,
+				uibridge.SealedColor{R: 0.1, G: 0.7, B: 0.4, A: 0.8},
+				uibridge.SealedColor{R: 0.1, G: 0.7, B: 0.4, A: 0},
+			)
+			uibridge.StrokeSealedColor(p, v.line, 2, uint8(CapRound), uint8(JoinRound), uibridge.SealedColor{R: 0.08, G: 0.35, B: 0.75, A: 1})
+			p.Restore()
+		}
+		cardA := Div().Width(210).Height(196).Radius(18).OverflowHidden().Child(
+			Canvas(func(p *Painter) { drawCard(p, true) }).ID("canvas").Width(210).Height(196),
 		)
+		cardB := Div().Width(226).Height(212).
+			RadiusTopLeft(28).RadiusTopRight(10).RadiusBottomRight(14).RadiusBottomLeft(24).
+			Border(4, RGB(0x334155)).Padding(4).OverflowHidden().Child(
+			Canvas(func(p *Painter) { drawCard(p, false) }).ID("canvas2").Width(210).Height(196),
+		)
+		inner = Div().Column().Width(520).Height(900).Background(RGB(0xf8fafc)).
+			Child(Div().Height(25).Shrink(0)).
+			Child(Div().Row().Gap(4).Child(cardA, cardB))
+	} else {
+		inner = Div().
+			Width(520).
+			Height(900).
+			Background(RGB(0xf8fafc)).
+			Child(
+				Canvas(func(p *Painter) { drawSealed(p, true) }).ID("canvas").Width(500).Height(520),
+			)
+	}
 
 	sc := Div().ID("scroll").Width(440).Height(260).OverflowYScroll().Child(inner)
-	if v.rounded {
-		return Div().ID("rounded").Width(440).Height(260).Radius(18).OverflowHidden().Child(sc)
+	if v.crossLayer {
+		innerCard := Div().Width(440).Height(260).Radius(12).OverflowHidden().Child(sc)
+		layer := Div().Width(440).Height(260).Opacity(0.85).Child(innerCard)
+		return Div().Width(440).Height(260).Radius(18).OverflowHidden().Child(layer)
+	}
+	if v.maskLayers > 0 {
+		cur := Element(sc)
+		for range v.maskLayers {
+			cur = Div().Width(440).Height(260).Radius(16).OverflowHidden().Child(cur)
+		}
+		return cur
+	}
+	if v.rounded || v.insetBorder || v.roundedRadii != ([4]float32{}) {
+		w, h := float32(440), float32(260)
+		if v.insetBorder {
+			w, h = 460, 280
+		}
+		outer := applyDivRadii(Div().Width(w).Height(h), v.roundedRadii).OverflowHidden()
+		if v.insetBorder {
+			outer = outer.Border(4, RGB(0x334155)).Padding(6)
+		}
+		return outer.Child(sc)
 	}
 	return sc
 }
@@ -133,8 +233,20 @@ func assertScenesEqual(t *testing.T, label string, hEn, hDis *Headless, wantNonE
 				diff = fmt.Sprintf("scene Quads mismatch: len %d vs %d", len(scEn.Quads), len(scDis.Quads))
 				return
 			}
+			if !slices.Equal(scEn.Shadows, scDis.Shadows) {
+				diff = fmt.Sprintf("scene Shadows mismatch: len %d vs %d", len(scEn.Shadows), len(scDis.Shadows))
+				return
+			}
+			if !slices.Equal(scEn.Glyphs, scDis.Glyphs) {
+				diff = fmt.Sprintf("scene Glyphs mismatch: len %d vs %d", len(scEn.Glyphs), len(scDis.Glyphs))
+				return
+			}
 			if !slices.Equal(scEn.Layers, scDis.Layers) {
 				diff = fmt.Sprintf("scene Layers mismatch: len %d vs %d", len(scEn.Layers), len(scDis.Layers))
+				return
+			}
+			if !slices.Equal(scEn.LayerTransforms, scDis.LayerTransforms) {
+				diff = fmt.Sprintf("scene LayerTransforms mismatch: len %d vs %d", len(scEn.LayerTransforms), len(scDis.LayerTransforms))
 				return
 			}
 			if len(scEn.Masks) != len(scDis.Masks) {
@@ -379,6 +491,100 @@ func TestSealedPathIDExhaustionFallback(t *testing.T) {
 	}
 }
 
+func assertRawOperationBoundsAndKeysEqual(t *testing.T, scale float32, line, area, gradArea uibridge.SealedPath) {
+	t.Helper()
+	spLine := line.(*sealedPath)
+	spArea := area.(*sealedPath)
+	spGrad := gradArea.(*sealedPath)
+	s := float64(scale)
+	clip := scene.Rect{W: 440 * scale, H: 260 * scale}
+
+	c := paint.NewPathDerivedCache()
+	colArea := paint.Paint{Color: toSceneColor(RGBA(0x3380e6, 0.4), 1)}
+	colLine := paint.Paint{Color: toSceneColor(RGB(0x1459bf), 1)}
+	gradPaint := paint.Paint{
+		Gradient: &paint.Gradient{
+			X0: 20 * s, Y0: 115 * s, X1: 20 * s, Y1: 255 * s,
+			UX: 0, UY: 140, HasMatrix: true, HasUserDir: true, A: s, D: s,
+			Stops: []paint.Stop{
+				{Offset: 0, Color: toSceneColor(RGBA(0x1ab366, 0.8), 1)},
+				{Offset: 1, Color: toSceneColor(RGBA(0x1ab366, 0), 1)},
+			},
+		},
+	}
+	strokeLine := &paint.StrokeStyle{Width: 2 * s, Cap: paint.Cap(CapRound), Join: paint.Join(JoinRound)}
+	poly := [][]paint.Pt{{{X: 10 * s, Y: 10 * s}, {X: 390 * s, Y: 10 * s}, {X: 390 * s, Y: 250 * s}, {X: 10 * s, Y: 250 * s}}}
+
+	checkOp := func(label string, opEn paint.Operation) {
+		opDis := opEn
+		opDis.DerivedCache = nil
+		opDis.ForceUncached = false
+
+		loEn, hiEn, okEn := opEn.Bounds()
+		loDis, hiDis, okDis := opDis.Bounds()
+		if okEn != okDis || loEn != loDis || hiEn != hiDis {
+			t.Fatalf("%s raw Bounds mismatch: en=(%v,%v,%v) dis=(%v,%v,%v)", label, loEn, hiEn, okEn, loDis, hiDis, okDis)
+		}
+		if !okEn {
+			return
+		}
+		vis := paint.BoxRegion(loEn, hiEn, clip)
+		if vis != paint.BoxRegion(loDis, hiDis, clip) {
+			t.Fatalf("%s BoxRegion mismatch", label)
+		}
+		if opEn.Paint.Gradient != nil {
+			if kEn, kDis := opEn.Key(vis), opDis.Key(vis); kEn != kDis {
+				t.Fatalf("%s gradient Key mismatch: %#x vs %#x", label, kEn, kDis)
+			}
+			return
+		}
+		ancEn, aOkEn := paint.TileRegion(loEn, hiEn)
+		ancDis, aOkDis := paint.TileRegion(loDis, hiDis)
+		if aOkEn != aOkDis || ancEn != ancDis {
+			t.Fatalf("%s TileRegion mismatch: (%v,%v) vs (%v,%v)", label, ancEn, aOkEn, ancDis, aOkDis)
+		}
+		if !aOkEn {
+			ancEn, ancDis = vis, vis
+		}
+		if kEn, kDis := opEn.CoverageKey(ancEn), opDis.CoverageKey(ancDis); kEn != kDis {
+			t.Fatalf("%s CoverageKey mismatch: %#x vs %#x", label, kEn, kDis)
+		}
+	}
+
+	// Cold first pass, warm translated pass, and ClipPolys fallback pass.
+	for _, dy := range []float64{0, -12, -24} {
+		tag := fmt.Sprintf("dy_%g", dy)
+		checkOp("area_"+tag, paint.Operation{
+			Path: &spArea.path, Transform: paint.Transform{Scale: s, DX: 20 * s, DY: (40 + dy) * s},
+			FillRule: paint.FillNonZero, Paint: colArea, Tolerance: flattenTolerance, DerivedCache: c, PathID: spArea.id,
+		})
+		checkOp("grad_"+tag, paint.Operation{
+			Path: &spGrad.path, Transform: paint.Transform{Scale: s, DX: 20 * s, DY: (95 + dy) * s},
+			FillRule: paint.FillNonZero, Paint: gradPaint, Tolerance: flattenTolerance, DerivedCache: c, PathID: spGrad.id,
+		})
+		checkOp("line_"+tag, paint.Operation{
+			Path: &spLine.path, Transform: paint.Transform{Scale: s, DX: 20 * s, DY: (95 + dy) * s},
+			Stroke: strokeLine, Paint: colLine, Tolerance: flattenTolerance, DerivedCache: c, PathID: spLine.id,
+		})
+	}
+	checkOp("clip_polys_area", paint.Operation{
+		Path: &spArea.path, Transform: paint.Transform{Scale: s, DX: 20 * s, DY: 40 * s},
+		FillRule: paint.FillNonZero, Paint: colArea, Tolerance: flattenTolerance, ClipPolys: poly, DerivedCache: c, PathID: spArea.id,
+	})
+	checkOp("clip_polys_grad", paint.Operation{
+		Path: &spGrad.path, Transform: paint.Transform{Scale: s, DX: 20 * s, DY: 95 * s},
+		FillRule: paint.FillNonZero, Paint: gradPaint, Tolerance: flattenTolerance, ClipPolys: poly, DerivedCache: c, PathID: spGrad.id,
+	})
+	checkOp("clip_polys_line", paint.Operation{
+		Path: &spLine.path, Transform: paint.Transform{Scale: s, DX: 20 * s, DY: 95 * s},
+		Stroke: strokeLine, Paint: colLine, Tolerance: flattenTolerance, ClipPolys: poly, DerivedCache: c, PathID: spLine.id,
+	})
+	st := c.Stats()
+	if st.BoundsHits == 0 || st.KeyHits == 0 || st.BoundsFallbacks < 3 || st.KeyFallbacks < 3 {
+		t.Fatalf("raw operation equivalence did not exercise hits and ClipPolys fallbacks: %+v", st)
+	}
+}
+
 func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 	line := buildTestSealedPoly(96, false, 22)
 	area := buildTestSealedPoly(96, true, 18)
@@ -386,26 +592,54 @@ func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 
 	for _, scale := range []float32{1, 2} {
 		t.Run(fmt.Sprintf("scale_%g", scale), func(t *testing.T) {
-			vEn := &sealedHarnessView{line: line, area: area, gradArea: gradArea}
-			vDis := &sealedHarnessView{line: line, area: area, gradArea: gradArea}
+			assertRawOperationBoundsAndKeysEqual(t, scale, line, area, gradArea)
+
+			// 1. Create both windows with an empty unmounted view first so NewHeadless's
+			// initial Settle() never warms w.paths or w.pathDerived before disabling hDis.
+			vEn := &sealedHarnessView{line: line, area: area, gradArea: gradArea, unmounted: true}
+			vDis := &sealedHarnessView{line: line, area: area, gradArea: gradArea, unmounted: true}
 			opts := HeadlessOptions{Width: 460, Height: 280, Scale: scale}
 			hEn := NewHeadless(vEn, opts)
 			defer hEn.Close()
 			hDis := NewHeadless(vDis, opts)
 			defer hDis.Close()
 
-			uibridge.SetWindowDerivedCacheEnabled(hDis, false)
-			// Re-render both from a clean state with identical inputs.
-			hDis.Run(func(a *App) { a.SetTheme(LightTheme()) })
-			hEn.Run(func(a *App) { a.SetTheme(LightTheme()) })
-
-			checkGPU, gpuSkipErr := probeHeadlessGPU(t, hEn)
-			assertScenesEqual(t, "initial", hEn, hDis, true)
-			if checkGPU {
-				assertScreenshotsEqual(t, "initial", hEn, hDis)
+			for _, h := range []*Headless{hEn, hDis} {
+				h.do(func() {
+					if h.w.paths != nil || h.w.pathDerived != nil {
+						t.Fatalf("empty initial view should not pre-warm caches: paths=%v pathDerived=%v", h.w.paths != nil, h.w.pathDerived != nil)
+					}
+				})
 			}
 
-			// Integer scroll steps: must hit derived Bounds & Key without extra command scans.
+			uibridge.SetWindowDerivedCacheEnabled(hDis, false)
+			vEn.unmounted, vDis.unmounted = false, false
+			// Cold first frame: mount sealed paths on completely cold w.paths & pathDerived.
+			hEn.Run(func(a *App) { a.SetTheme(LightTheme()) })
+			hDis.Run(func(a *App) { a.SetTheme(LightTheme()) })
+
+			checkGPU, gpuSkipErr := probeHeadlessGPU(t, hEn)
+			assertScenesEqual(t, "cold_first_frame", hEn, hDis, true)
+			if checkGPU {
+				assertScreenshotsEqual(t, "cold_first_frame", hEn, hDis)
+			}
+
+			resetScrollInt := func(y float32) {
+				t.Helper()
+				if math.Trunc(float64(y*scale)) != float64(y*scale) {
+					t.Fatalf("resetScrollInt requires physical integer offset, got y=%v at scale=%v", y, scale)
+				}
+				for _, h := range []*Headless{hEn, hDis} {
+					h.do(func() {
+						st := h.w.state("scroll")
+						st.setScrollY(y)
+						h.w.markDirty()
+					})
+					h.Settle()
+				}
+			}
+
+			// 2. Identical-history warm integer scroll steps: must hit derived Bounds & Key without scans.
 			stBefore := uibridge.WindowDerivedCacheStats(hEn)
 			for step := range 3 {
 				if err := hEn.Scroll("scroll", 24); err != nil {
@@ -421,11 +655,14 @@ func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 				}
 			}
 			stAfterInt := uibridge.WindowDerivedCacheStats(hEn)
-			if stAfterInt.BoundsHits <= stBefore.BoundsHits || stAfterInt.KeyHits <= stBefore.KeyHits {
-				t.Fatalf("expected integer pan derived hits, before=%+v after=%+v", stBefore, stAfterInt)
+			if stAfterInt.BoundsHits <= stBefore.BoundsHits || stAfterInt.KeyHits <= stBefore.KeyHits ||
+				stAfterInt.BoundsMisses != stBefore.BoundsMisses || stAfterInt.KeyMisses != stBefore.KeyMisses ||
+				stAfterInt.BoundsFallbacks != stBefore.BoundsFallbacks || stAfterInt.KeyFallbacks != stBefore.KeyFallbacks ||
+				stAfterInt.CommandScans != stBefore.CommandScans {
+				t.Fatalf("expected clean integer pan derived hits: before=%+v after=%+v", stBefore, stAfterInt)
 			}
 
-			// Fractional sub-pixel scroll: must dynamically fall back and stay scene/pixel-identical.
+			// 3. Standalone fractional sub-pixel scroll fallback check (immediately reset back to integer phase).
 			fbBefore := stAfterInt
 			for _, h := range []*Headless{hEn, hDis} {
 				h.do(func() {
@@ -440,20 +677,138 @@ func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 				assertScreenshotsEqual(t, "frac_scroll", hEn, hDis)
 			}
 			stAfterFrac := uibridge.WindowDerivedCacheStats(hEn)
-			if stAfterFrac.BoundsFallbacks <= fbBefore.BoundsFallbacks || stAfterFrac.KeyFallbacks <= fbBefore.KeyFallbacks {
-				t.Fatalf("fractional scroll expected dynamic fallbacks: before=%+v after=%+v", fbBefore, stAfterFrac)
+			if stAfterFrac.BoundsFallbacks <= fbBefore.BoundsFallbacks || stAfterFrac.KeyFallbacks <= fbBefore.KeyFallbacks ||
+				stAfterFrac.BoundsHits != fbBefore.BoundsHits || stAfterFrac.KeyHits != fbBefore.KeyHits ||
+				stAfterFrac.CommandScans <= fbBefore.CommandScans {
+				t.Fatalf("fractional scroll expected dynamic fallbacks without hits: before=%+v after=%+v", fbBefore, stAfterFrac)
+			}
+			resetScrollInt(0)
+			assertScenesEqual(t, "int_scroll_restored_after_frac", hEn, hDis, true)
+			if checkGPU {
+				assertScreenshotsEqual(t, "int_scroll_restored_after_frac", hEn, hDis)
 			}
 
-			// Scroll partially out, completely offscreen, then back onscreen.
+			// 4. Rounded Scene mask matrix: explicitly reset to integer physical translation phase,
+			// warm up, and assert steady derived hits across continuous integer scroll steps.
+			clearViewModes := func(v *sealedHarnessView) {
+				v.rounded = false
+				v.roundedRadii = [4]float32{}
+				v.insetBorder = false
+				v.maskLayers = 0
+				v.crossLayer = false
+				v.dualRounded = false
+				v.rotate = false
+				v.clipPath = false
+				v.restoreIdentityInClip = false
+			}
+			runRoundedScroll := func(name string, configure func(v *sealedHarnessView), inspectScene func(sc *scene.Scene)) {
+				t.Helper()
+				resetScrollInt(0)
+				clearViewModes(vEn)
+				clearViewModes(vDis)
+				configure(vEn)
+				configure(vDis)
+				hEn.Run(func(a *App) { a.SetTheme(DarkTheme()) })
+				hDis.Run(func(a *App) { a.SetTheme(DarkTheme()) })
+				assertScenesEqual(t, name+"_warmup", hEn, hDis, true)
+				if checkGPU {
+					assertScreenshotsEqual(t, name+"_warmup", hEn, hDis)
+				}
+				if inspectScene != nil {
+					hEn.do(func() { inspectScene(hEn.w.presented.scene) })
+				}
+				// Warm one integer scroll so both positive and negative pans hit cleanly, then measure steady steps.
+				for _, dy := range []float32{6, -6} {
+					if err := hEn.Scroll("scroll", dy); err != nil {
+						t.Fatal(err)
+					}
+					if err := hDis.Scroll("scroll", dy); err != nil {
+						t.Fatal(err)
+					}
+					assertScenesEqual(t, name+"_prewarm", hEn, hDis, true)
+				}
+				st0 := uibridge.WindowDerivedCacheStats(hEn)
+				for i, dy := range []float32{12, 12, -12} {
+					if err := hEn.Scroll("scroll", dy); err != nil {
+						t.Fatal(err)
+					}
+					if err := hDis.Scroll("scroll", dy); err != nil {
+						t.Fatal(err)
+					}
+					lbl := fmt.Sprintf("%s_step_%d", name, i)
+					assertScenesEqual(t, lbl, hEn, hDis, true)
+					if checkGPU {
+						assertScreenshotsEqual(t, lbl, hEn, hDis)
+					}
+				}
+				st1 := uibridge.WindowDerivedCacheStats(hEn)
+				if st1.BoundsHits <= st0.BoundsHits || st1.KeyHits <= st0.KeyHits ||
+					st1.BoundsMisses != st0.BoundsMisses || st1.KeyMisses != st0.KeyMisses ||
+					st1.BoundsFallbacks != st0.BoundsFallbacks || st1.KeyFallbacks != st0.KeyFallbacks ||
+					st1.CommandScans != st0.CommandScans {
+					t.Fatalf("%s expected clean derived hits under rounded clip: before=%+v after=%+v", name, st0, st1)
+				}
+			}
+
+			// 4a. Borderless rounded clip (PushRoundedClip).
+			runRoundedScroll("rounded_borderless", func(v *sealedHarnessView) {
+				v.rounded = true
+			}, func(sc *scene.Scene) {
+				if len(sc.ClipMasks) != 1 || sc.ClipMasks[0].Insets != ([4]float32{}) {
+					t.Fatalf("expected single PushRoundedClip mask with zero insets, got %+v", sc.ClipMasks)
+				}
+			})
+
+			// 4b. Rounded border inset clip (PushInsetClip).
+			runRoundedScroll("rounded_inset_border", func(v *sealedHarnessView) {
+				v.rounded = true
+				v.insetBorder = true
+			}, func(sc *scene.Scene) {
+				if len(sc.ClipMasks) != 1 || sc.ClipMasks[0].Insets == ([4]float32{}) {
+					t.Fatalf("expected PushInsetClip mask with non-zero insets, got %+v", sc.ClipMasks)
+				}
+			})
+
+			// 4c. Nested masks at MaxClipMaskDepth=32 (no segment layer) and 33 (auto segment layer).
+			runRoundedScroll("rounded_nested_32_max", func(v *sealedHarnessView) {
+				v.maskLayers = scene.MaxClipMaskDepth
+			}, func(sc *scene.Scene) {
+				if len(sc.ClipMasks) != scene.MaxClipMaskDepth || len(sc.Layers) != 0 {
+					t.Fatalf("expected 32 masks and 0 segment layers, got masks=%d layers=%d", len(sc.ClipMasks), len(sc.Layers))
+				}
+			})
+			runRoundedScroll("rounded_nested_33_segment", func(v *sealedHarnessView) {
+				v.maskLayers = scene.MaxClipMaskDepth + 1
+			}, func(sc *scene.Scene) {
+				if len(sc.ClipMasks) != scene.MaxClipMaskDepth+1 || len(sc.Layers) == 0 {
+					t.Fatalf("expected 33 masks with automatic segment layer, got masks=%d layers=%d", len(sc.ClipMasks), len(sc.Layers))
+				}
+			})
+
+			// 4d. Scroll partially out (shortening gradient clip), completely offscreen, back onscreen, and continue integer hits.
+			resetScrollInt(0)
+			clearViewModes(vEn)
+			clearViewModes(vDis)
+			vEn.rounded, vDis.rounded = true, true
+			hEn.Run(func(a *App) { a.SetTheme(LightTheme()) })
+			hDis.Run(func(a *App) { a.SetTheme(LightTheme()) })
+			var fullGradH float32
+			hEn.do(func() {
+				if len(hEn.w.presented.scene.Images) != 1 {
+					t.Fatalf("expected 1 gradient image before partial clip, got %d", len(hEn.w.presented.scene.Images))
+				}
+				fullGradH = hEn.w.presented.scene.Images[0].Bounds.H
+			})
 			for _, step := range []struct {
 				name     string
 				dy       float32
 				nonEmpty bool
 			}{
-				{"partial_clip", 90, true},
-				{"offscreen_culled", 350, false},
-				{"scroll_back_in", -420, true},
+				{"rounded_partial_clip", 170, true},
+				{"rounded_offscreen_culled", 270, false},
+				{"rounded_scroll_back_in", -420, true},
 			} {
+				partBefore := uibridge.WindowDerivedCacheStats(hEn)
 				if err := hEn.Scroll("scroll", step.dy); err != nil {
 					t.Fatal(err)
 				}
@@ -464,36 +819,173 @@ func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 				if checkGPU {
 					assertScreenshotsEqual(t, step.name, hEn, hDis)
 				}
+				if step.name == "rounded_partial_clip" {
+					var partGradH float32
+					hEn.do(func() {
+						if len(hEn.w.presented.scene.Images) != 1 {
+							t.Fatalf("rounded_partial_clip expected 1 shortened gradient image, got %d", len(hEn.w.presented.scene.Images))
+						}
+						partGradH = hEn.w.presented.scene.Images[0].Bounds.H
+					})
+					if !(partGradH > 0 && partGradH < fullGradH) {
+						t.Fatalf("rounded_partial_clip expected shortened gradient height < %v, got %v", fullGradH, partGradH)
+					}
+					partAfter := uibridge.WindowDerivedCacheStats(hEn)
+					if partAfter.BoundsHits <= partBefore.BoundsHits ||
+						partAfter.BoundsMisses != partBefore.BoundsMisses ||
+						partAfter.BoundsFallbacks != partBefore.BoundsFallbacks ||
+						partAfter.KeyMisses <= partBefore.KeyMisses ||
+						partAfter.KeyFallbacks != partBefore.KeyFallbacks {
+						t.Fatalf("rounded_partial_clip expected Bounds hits + gradient Key miss with 0 fallbacks: before=%+v after=%+v",
+							partBefore, partAfter)
+					}
+				}
 			}
 
-			// Active Scene rounded clip mask (ActiveMaskDepth > 0) must fall back cleanly.
-			fbMaskBefore := uibridge.WindowDerivedCacheStats(hEn)
-			vEn.rounded, vDis.rounded = true, true
+			// Cold double-eval mount directly inside an active rounded mask.
+			cEn := &sealedHarnessView{line: line, area: area, gradArea: gradArea, unmounted: true, rounded: true}
+			cDis := &sealedHarnessView{line: line, area: area, gradArea: gradArea, unmounted: true, rounded: true}
+			chEn := NewHeadless(cEn, opts)
+			defer chEn.Close()
+			chDis := NewHeadless(cDis, opts)
+			defer chDis.Close()
+			uibridge.SetWindowDerivedCacheEnabled(chDis, false)
+			cEn.unmounted, cDis.unmounted = false, false
+			chEn.Run(func(a *App) { a.SetTheme(LightTheme()) })
+			chDis.Run(func(a *App) { a.SetTheme(LightTheme()) })
+			assertScenesEqual(t, "rounded_cold_mount", chEn, chDis, true)
+			if checkGPU {
+				assertScreenshotsEqual(t, "rounded_cold_mount", chEn, chDis)
+			}
+			if st := uibridge.WindowDerivedCacheStats(chEn); st.BoundsMisses == 0 || st.KeyMisses == 0 || st.BoundsFallbacks != 0 || st.KeyFallbacks != 0 {
+				t.Fatalf("rounded cold mount expected cold misses with 0 fallbacks: %+v", st)
+			}
+			resetScrollInt(0)
+			// Re-verify steady hits after returning from offscreen under rounded mask.
+			retSt0 := uibridge.WindowDerivedCacheStats(hEn)
+			for i, dy := range []float32{10, -10} {
+				if err := hEn.Scroll("scroll", dy); err != nil {
+					t.Fatal(err)
+				}
+				if err := hDis.Scroll("scroll", dy); err != nil {
+					t.Fatal(err)
+				}
+				assertScenesEqual(t, fmt.Sprintf("rounded_post_return_%d", i), hEn, hDis, true)
+			}
+			retSt1 := uibridge.WindowDerivedCacheStats(hEn)
+			if retSt1.BoundsHits <= retSt0.BoundsHits || retSt1.KeyHits <= retSt0.KeyHits ||
+				retSt1.BoundsFallbacks != retSt0.BoundsFallbacks || retSt1.CommandScans != retSt0.CommandScans {
+				t.Fatalf("rounded post-return expected hits without fallback: before=%+v after=%+v", retSt0, retSt1)
+			}
+
+			// 4e. Same sealed paths swapped across different rounded masks (cross-frame and same-frame dual cards).
+			swapSt0 := uibridge.WindowDerivedCacheStats(hEn)
+			vEn.roundedRadii = [4]float32{28, 10, 14, 24}
+			vDis.roundedRadii = [4]float32{28, 10, 14, 24}
+			vEn.insetBorder, vDis.insetBorder = true, true
 			hEn.Run(func(a *App) { a.SetTheme(DarkTheme()) })
 			hDis.Run(func(a *App) { a.SetTheme(DarkTheme()) })
-			assertScenesEqual(t, "rounded_mask", hEn, hDis, true)
+			assertScenesEqual(t, "rounded_mask_swap_cross_frame", hEn, hDis, true)
 			if checkGPU {
-				assertScreenshotsEqual(t, "rounded_mask", hEn, hDis)
+				assertScreenshotsEqual(t, "rounded_mask_swap_cross_frame", hEn, hDis)
 			}
-			stAfterMask := uibridge.WindowDerivedCacheStats(hEn)
-			if stAfterMask.BoundsFallbacks <= fbMaskBefore.BoundsFallbacks || stAfterMask.KeyFallbacks <= fbMaskBefore.KeyFallbacks {
-				t.Fatalf("rounded mask expected ForceUncached fallback: before=%+v after=%+v", fbMaskBefore, stAfterMask)
+			swapSt1 := uibridge.WindowDerivedCacheStats(hEn)
+			if swapSt1.BoundsHits <= swapSt0.BoundsHits || swapSt1.BoundsMisses != swapSt0.BoundsMisses ||
+				swapSt1.BoundsFallbacks != swapSt0.BoundsFallbacks || swapSt1.CommandScans != swapSt0.CommandScans {
+				t.Fatalf("cross-frame mask swap should reuse Bounds without rescan: before=%+v after=%+v", swapSt0, swapSt1)
+			}
+			runRoundedScroll("rounded_mask_same_frame_dual", func(v *sealedHarnessView) {
+				v.dualRounded = true
+			}, func(sc *scene.Scene) {
+				if len(sc.ClipMasks) < 2 {
+					t.Fatalf("expected >= 2 distinct ClipMasks for dual rounded cards, got %d", len(sc.ClipMasks))
+				}
+			})
+
+			// 4f. Cross normal compositing layer (outer rounded -> Opacity layer -> inner rounded).
+			runRoundedScroll("rounded_cross_normal_layer", func(v *sealedHarnessView) {
+				v.crossLayer = true
+			}, func(sc *scene.Scene) {
+				if len(sc.Layers) == 0 || len(sc.ClipMasks) < 2 {
+					t.Fatalf("expected compositing layer + nested masks, got layers=%d masks=%d", len(sc.Layers), len(sc.ClipMasks))
+				}
+			})
+
+			// 5. Fractional sub-pixel scroll inside active rounded mask must still fall back cleanly.
+			resetScrollInt(0)
+			clearViewModes(vEn)
+			clearViewModes(vDis)
+			vEn.rounded, vDis.rounded = true, true
+			hEn.Run(func(a *App) { a.SetTheme(LightTheme()) })
+			hDis.Run(func(a *App) { a.SetTheme(LightTheme()) })
+			roundedFrac0 := uibridge.WindowDerivedCacheStats(hEn)
+			for _, h := range []*Headless{hEn, hDis} {
+				h.do(func() {
+					st := h.w.state("scroll")
+					st.setScrollY(st.scroll.Y + 0.25)
+					h.w.markDirty()
+				})
+				h.Settle()
+			}
+			assertScenesEqual(t, "rounded_frac_scroll_fallback", hEn, hDis, true)
+			if checkGPU {
+				assertScreenshotsEqual(t, "rounded_frac_scroll_fallback", hEn, hDis)
+			}
+			roundedFrac1 := uibridge.WindowDerivedCacheStats(hEn)
+			if roundedFrac1.BoundsFallbacks <= roundedFrac0.BoundsFallbacks ||
+				roundedFrac1.KeyFallbacks <= roundedFrac0.KeyFallbacks ||
+				roundedFrac1.BoundsHits != roundedFrac0.BoundsHits ||
+				roundedFrac1.KeyHits != roundedFrac0.KeyHits ||
+				roundedFrac1.CommandScans <= roundedFrac0.CommandScans {
+				t.Fatalf("fractional scroll inside rounded clip expected fallback: before=%+v after=%+v", roundedFrac0, roundedFrac1)
 			}
 
-			// Painter ClipPolys / affine rotation must fall back cleanly and match scenes/pixels.
-			vEn.rounded, vDis.rounded = false, false
+			// 6. Unmasked ClipPolys fallback: rotated ClipRect restores exact identity CTM inside
+			// the clip callback (so transform itself is derived-eligible) while keeping
+			// ActiveMaskDepth > 0 and len(ClipPolys) > 0. Both Bounds and Key must fall back.
+			resetScrollInt(0)
+			clearViewModes(vEn)
+			clearViewModes(vDis)
+			vEn.rounded, vDis.rounded = true, true
+			vEn.restoreIdentityInClip, vDis.restoreIdentityInClip = true, true
+			vEn.lastActiveMaskDepth, vEn.lastClipPolysLen, vEn.lastIdentityEligible = 0, 0, false
+			fbPolyBefore := uibridge.WindowDerivedCacheStats(hEn)
+			hEn.Run(func(a *App) { a.SetTheme(DarkTheme()) })
+			hDis.Run(func(a *App) { a.SetTheme(DarkTheme()) })
+			if vEn.lastActiveMaskDepth <= 0 || vEn.lastClipPolysLen <= 0 || !vEn.lastIdentityEligible {
+				t.Fatalf("unmasked ClipPolys preconditions failed: maskDepth=%d clipPolys=%d identityEligible=%v",
+					vEn.lastActiveMaskDepth, vEn.lastClipPolysLen, vEn.lastIdentityEligible)
+			}
+			assertScenesEqual(t, "clip_polys_unmasked_identity_fallback", hEn, hDis, true)
+			if checkGPU {
+				assertScreenshotsEqual(t, "clip_polys_unmasked_identity_fallback", hEn, hDis)
+			}
+			stAfterPoly := uibridge.WindowDerivedCacheStats(hEn)
+			if stAfterPoly.BoundsFallbacks <= fbPolyBefore.BoundsFallbacks ||
+				stAfterPoly.KeyFallbacks <= fbPolyBefore.KeyFallbacks ||
+				stAfterPoly.BoundsHits != fbPolyBefore.BoundsHits ||
+				stAfterPoly.KeyHits != fbPolyBefore.KeyHits ||
+				stAfterPoly.BoundsMisses != fbPolyBefore.BoundsMisses ||
+				stAfterPoly.KeyMisses != fbPolyBefore.KeyMisses ||
+				stAfterPoly.CommandScans <= fbPolyBefore.CommandScans {
+				t.Fatalf("unmasked ClipPolys expected Bounds & Key fallbacks without hits: before=%+v after=%+v", fbPolyBefore, stAfterPoly)
+			}
+
+			// Also verify ordinary rotated + ClipRect fallback.
+			clearViewModes(vEn)
+			clearViewModes(vDis)
 			vEn.rotate, vDis.rotate = true, true
 			vEn.clipPath, vDis.clipPath = true, true
-			fbPolyBefore := uibridge.WindowDerivedCacheStats(hEn)
+			fbRotBefore := uibridge.WindowDerivedCacheStats(hEn)
 			hEn.Run(func(a *App) { a.SetTheme(LightTheme()) })
 			hDis.Run(func(a *App) { a.SetTheme(LightTheme()) })
 			assertScenesEqual(t, "rotate_and_clippath", hEn, hDis, true)
 			if checkGPU {
 				assertScreenshotsEqual(t, "rotate_and_clippath", hEn, hDis)
 			}
-			stAfterPoly := uibridge.WindowDerivedCacheStats(hEn)
-			if stAfterPoly.BoundsFallbacks <= fbPolyBefore.BoundsFallbacks {
-				t.Fatalf("rotate/clipPolys expected bounds fallbacks: before=%+v after=%+v", fbPolyBefore, stAfterPoly)
+			stAfterRot := uibridge.WindowDerivedCacheStats(hEn)
+			if stAfterRot.BoundsFallbacks <= fbRotBefore.BoundsFallbacks || stAfterRot.KeyFallbacks <= fbRotBefore.KeyFallbacks {
+				t.Fatalf("rotate/clipPolys expected Bounds & Key fallbacks: before=%+v after=%+v", fbRotBefore, stAfterRot)
 			}
 
 			t.Run("gpu_rgba", func(t *testing.T) {

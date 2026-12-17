@@ -94,7 +94,7 @@ func (c *Context) mask(m *scene.Mask) (*maskEntry, error) {
 	x, y := maskSlotOrigin(slot)
 	dst := webgpu.TextureCopy{Texture: page.texture, Origin: webgpu.Origin3D{X: x, Y: y}}
 	layout := webgpu.TextureDataLayout{BytesPerRow: uint32(src.Stride), RowsPerImage: uint32(h)}
-	c.device.WriteTexture(dst, src.Pix[start:start+size], layout, webgpu.Extent3D{Width: uint32(w), Height: uint32(h), DepthOrArrayLayers: 1})
+	c.draw.WriteTexture(dst, src.Pix[start:start+size], layout, webgpu.Extent3D{Width: uint32(w), Height: uint32(h), DepthOrArrayLayers: 1})
 	e := &maskEntry{key: m.Key, page: page, slot: slot, w: uint8(w), h: uint8(h), used: frame}
 	e.elem = mc.lru.PushFront(e)
 	mc.entries[m.Key] = e
@@ -124,7 +124,7 @@ func (c *Context) maskSlot() (*maskPage, uint16, error) {
 	if len(mc.pages) >= mc.max {
 		return nil, 0, sceneContentErr(errMaskPagesFull)
 	}
-	tex := c.device.CreateTexture(webgpu.TextureDescriptor{
+	tex := c.draw.CreateTexture(webgpu.TextureDescriptor{
 		Label:  "masks",
 		Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding,
 		Size:   webgpu.Extent3D{Width: maskPageSize, Height: maskPageSize, DepthOrArrayLayers: 1},
@@ -133,9 +133,9 @@ func (c *Context) maskSlot() (*maskPage, uint16, error) {
 	if tex == 0 {
 		return nil, 0, c.faultOr("gpu: mask page creation failed")
 	}
-	view := c.device.CreateTextureView(tex)
+	view := c.draw.CreateTextureView(tex)
 	if view == 0 {
-		c.device.ReleaseTexture(tex)
+		c.draw.ReleaseTexture(tex)
 		return nil, 0, c.faultOr("gpu: mask page view creation failed")
 	}
 	p := &maskPage{texture: tex, view: view, free: make([]uint16, maskPageSlots)}
@@ -193,11 +193,11 @@ func (c *Context) trimMaskCache(allUnused bool) bool {
 
 func (c *Context) releaseMaskPage(p *maskPage) {
 	if p.group != 0 {
-		c.device.ReleaseBindGroup(p.group)
+		c.draw.ReleaseBindGroup(p.group)
 		p.group = 0
 	}
-	c.device.ReleaseTextureView(p.view)
-	c.device.ReleaseTexture(p.texture)
+	c.draw.ReleaseTextureView(p.view)
+	c.draw.ReleaseTexture(p.texture)
 }
 
 // maskBindGroup returns page's shared @group(1) bind group for the glyph pipeline.

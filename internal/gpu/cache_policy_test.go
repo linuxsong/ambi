@@ -32,6 +32,16 @@ func recordingContextWithQuota(t *testing.T, quota *AbandonedQuota) (*Context, *
 	return c, d
 }
 
+func (c *Context) setDeviceForTest(d webgpu.Device) {
+	if d == nil {
+		c.draw = nil
+		c.surface = nil
+		return
+	}
+	c.draw = d
+	c.surface = d
+}
+
 func prepareFrame(t *testing.T, c *Context, frame *scene.Scene, raster scene.GlyphRasterizer) {
 	t.Helper()
 	if err := c.prepare(frame, raster, frame.Width, frame.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {

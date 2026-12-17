@@ -301,8 +301,8 @@ func fitsInt32(v int) bool {
 	return v >= math.MinInt32 && v <= math.MaxInt32
 }
 
-// NoteFallback records an external fallback (such as an active rounded Scene clip
-// mask in the ui painter) together with the command scan cost of path.
+// NoteFallback records an external fallback (such as an operation forced
+// uncached by the caller) together with the command scan cost of path.
 func (c *PathDerivedCache) NoteFallback(path *Path, bounds, hash bool) {
 	if c == nil || c.disabled || path == nil || len(path.verbs) < c.threshold() {
 		return

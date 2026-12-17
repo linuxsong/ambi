@@ -2714,3 +2714,175 @@ func TestWindowModalHeadlessBlockedOpenAndBlockedBlockerActive(t *testing.T) {
 		extWinModal.Close()
 	})
 }
+
+func TestWindowModalHiddenParentDeferredActivate(t *testing.T) {
+	// 1. Headless: hidden parent + default-visible WindowModalityWindow child
+	// must defer modal blocking via hiddenByParent until the parent is activated.
+	h := NewHeadless(emptyView(), HeadlessOptions{Title: "HiddenParent", Hidden: true})
+	defer h.Close()
+
+	var modalB *Window
+	h.Run(func(a *App) {
+		modalB = a.OpenWindow(WindowOptions{
+			Title: "DeferredModal", Parent: h.Window(), Kind: WindowKindDialog, Modal: WindowModalityWindow,
+		}, emptyView())
+	})
+	if h.Visible() || modalB.Visible() || h.Blocked() || !modalB.rt.hiddenByParent {
+		t.Fatalf("created under hidden parent: pVis=%v bVis=%v blocked=%v hiddenByParent=%v, want false/false/false/true",
+			h.Visible(), modalB.Visible(), h.Blocked(), modalB.rt.hiddenByParent)
+	}
+
+	// Activating modalB while parent is still hidden keeps it deferred without deadlocking parent.Activate().
+	h.Run(func(*App) { modalB.Activate() })
+	if h.Visible() || modalB.Visible() || h.Blocked() || !modalB.rt.hiddenByParent {
+		t.Fatalf("B.Activate while parent hidden: pVis=%v bVis=%v blocked=%v hiddenByParent=%v",
+			h.Visible(), modalB.Visible(), h.Blocked(), modalB.rt.hiddenByParent)
+	}
+
+	h.Run(func(*App) { h.Window().Activate() })
+	if !h.Visible() || !modalB.Visible() || !h.Blocked() || !modalB.Active() {
+		t.Fatalf("after A.Activate: pVis=%v bVis=%v blocked=%v bActive=%v, want all true",
+			h.Visible(), modalB.Visible(), h.Blocked(), modalB.Active())
+	}
+
+	// 2. Runtime Hide -> B.Activate -> A.Activate must not deadlock.
+	h.Run(func(*App) { h.Window().Hide() })
+	if h.Visible() || modalB.Visible() || h.Blocked() || !modalB.rt.hiddenByParent {
+		t.Fatalf("after A.Hide: pVis=%v bVis=%v blocked=%v hiddenByParent=%v",
+			h.Visible(), modalB.Visible(), h.Blocked(), modalB.rt.hiddenByParent)
+	}
+	h.Run(func(*App) { modalB.Activate() })
+	if modalB.Visible() || h.Blocked() || !modalB.rt.hiddenByParent {
+		t.Fatalf("A.Hide -> B.Activate broke deferral: bVis=%v blocked=%v hiddenByParent=%v",
+			modalB.Visible(), h.Blocked(), modalB.rt.hiddenByParent)
+	}
+	h.Run(func(*App) { h.Window().Activate() })
+	if !h.Visible() || !modalB.Visible() || !h.Blocked() || !modalB.Active() {
+		t.Fatalf("A.Hide -> B.Activate -> A.Activate failed: pVis=%v bVis=%v blocked=%v bActive=%v",
+			h.Visible(), modalB.Visible(), h.Blocked(), modalB.Active())
+	}
+
+	// Explicit modalB.Hide while parent is hidden cancels the deferred restore.
+	h.Run(func(*App) {
+		h.Window().Hide()
+		modalB.Hide()
+		h.Window().Activate()
+	})
+	if !h.Visible() || modalB.Visible() || h.Blocked() {
+		t.Fatalf("explicit B.Hide while parent hidden should stay hidden: pVis=%v bVis=%v blocked=%v",
+			h.Visible(), modalB.Visible(), h.Blocked())
+	}
+
+	// 3. Three-level and four-level hidden non-modal intermediate vs modal intermediate chains:
+	// (a) A(hidden) -> B(hidden, non-modal) -> C(WindowModalityWindow) -> D(WindowModalityWindow):
+	// B.Activate() must wake B, C, and D with D active even while A remains hidden.
+	var midB, modalC, modalD *Window
+	h.Run(func(a *App) {
+		h.Window().Hide()
+		midB = a.OpenWindow(WindowOptions{Title: "MidB", Parent: h.Window(), Hidden: true}, emptyView())
+		modalC = a.OpenWindow(WindowOptions{
+			Title: "ModalC", Parent: midB, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+		}, emptyView())
+		modalD = a.OpenWindow(WindowOptions{
+			Title: "ModalD", Parent: modalC, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+		}, emptyView())
+	})
+	if modalC.Visible() || modalD.Visible() || !modalC.rt.hiddenByParent || !modalD.rt.hiddenByParent ||
+		h.Blocked() || midB.rt.isModalBlocked() {
+		t.Fatalf("four-level hidden non-modal mid did not defer C/D: cVis=%v dVis=%v cHBP=%v dHBP=%v",
+			modalC.Visible(), modalD.Visible(), modalC.rt.hiddenByParent, modalD.rt.hiddenByParent)
+	}
+	h.Run(func(*App) { midB.Activate() })
+	if h.Visible() || !midB.Visible() || !modalC.Visible() || !modalD.Visible() ||
+		!midB.rt.isModalBlocked() || !modalC.rt.isModalBlocked() || !modalD.Active() {
+		t.Fatalf("midB.Activate while root hidden failed to wake C/D: a=%v b=%v c=%v d=%v bBlk=%v cBlk=%v dAct=%v",
+			h.Visible(), midB.Visible(), modalC.Visible(), modalD.Visible(),
+			midB.rt.isModalBlocked(), modalC.rt.isModalBlocked(), modalD.Active())
+	}
+	h.Run(func(*App) { midB.Close() })
+
+	// (b) Modal intermediate chain: A(hidden) -> M1(WindowModalityWindow) -> M2(WindowModalityWindow).
+	// M1.Activate while A is hidden must keep M1/M2 deferred until A.Activate().
+	var mod1, mod2 *Window
+	h.Run(func(a *App) {
+		mod1 = a.OpenWindow(WindowOptions{
+			Title: "Mod1", Parent: h.Window(), Kind: WindowKindDialog, Modal: WindowModalityWindow,
+		}, emptyView())
+		mod2 = a.OpenWindow(WindowOptions{
+			Title: "Mod2", Parent: mod1, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+		}, emptyView())
+		mod1.Activate()
+	})
+	if mod1.Visible() || mod2.Visible() || !mod1.rt.hiddenByParent || !mod2.rt.hiddenByParent {
+		t.Fatalf("modal intermediate activated early under hidden root: m1=%v/%v m2=%v/%v",
+			mod1.Visible(), mod1.rt.hiddenByParent, mod2.Visible(), mod2.rt.hiddenByParent)
+	}
+	h.Run(func(*App) { h.Window().Activate() })
+	if !h.Visible() || !mod1.Visible() || !mod2.Visible() || !h.Blocked() || !mod1.rt.isModalBlocked() || !mod2.Active() {
+		t.Fatalf("root Activate did not wake nested modal chain: a=%v m1=%v m2=%v aBlk=%v m1Blk=%v m2Act=%v",
+			h.Visible(), mod1.Visible(), mod2.Visible(), h.Blocked(), mod1.rt.isModalBlocked(), mod2.Active())
+	}
+	h.Run(func(*App) {
+		mod2.Close()
+		mod1.Close()
+	})
+
+	// (c) Mixed modality regression: A(hidden) -> B(visible, WindowModalityApplication) -> C(WindowModalityWindow).
+	// Visible WindowModalityApplication anchor B stops upward hidden walk, so C displays immediately and blocks B.
+	var appModalB, winModalC *Window
+	h.Run(func(a *App) {
+		h.Window().Hide()
+		appModalB = a.OpenWindow(WindowOptions{
+			Title: "AppModalB", Parent: h.Window(), Kind: WindowKindDialog, Modal: WindowModalityApplication,
+		}, emptyView())
+		winModalC = a.OpenWindow(WindowOptions{
+			Title: "WinModalC", Parent: appModalB, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+		}, emptyView())
+	})
+	if appModalB.rt.hidden || !winModalC.Visible() || winModalC.rt.hiddenByParent || !appModalB.rt.isModalBlocked() || !winModalC.Active() {
+		t.Fatalf("mixed modality under hidden root broke C visibility: bHid=%v cVis=%v cHBP=%v bBlk=%v cAct=%v",
+			appModalB.rt.hidden, winModalC.Visible(), winModalC.rt.hiddenByParent, appModalB.rt.isModalBlocked(), winModalC.Active())
+	}
+	h.Run(func(*App) {
+		winModalC.Close()
+		appModalB.Close()
+	})
+
+	// 4. Platform-backed app receives Hidden: true at NewWindow and wakes B/C cleanly under visible non-modal intermediate.
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+	p := app.OpenWindow(WindowOptions{Title: "PlatA", Hidden: true}, emptyView())
+	b := app.OpenWindow(WindowOptions{
+		Title: "PlatB", Parent: p, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	pPlat := p.rt.plat.(*modalTestWindow)
+	bPlat := b.rt.plat.(*modalTestWindow)
+	if !bPlat.opts.Hidden || bPlat.activates != 0 {
+		t.Fatalf("NewWindow under hidden parent passed Hidden=%v activates=%d, want true / 0",
+			bPlat.opts.Hidden, bPlat.activates)
+	}
+	b.Activate()
+	if bPlat.activates != 0 {
+		t.Fatalf("B.Activate under hidden parent called plat.Activate %d times, want 0", bPlat.activates)
+	}
+	p.Activate()
+	if pPlat.hidden || bPlat.hidden || bPlat.activates == 0 {
+		t.Fatalf("after p.Activate: pHidden=%v bHidden=%v bActivates=%d", pPlat.hidden, bPlat.hidden, bPlat.activates)
+	}
+
+	// Fake platform four-level A(hidden) -> B(hidden, non-modal) -> C(modal) -> D(modal) -> B.Activate wakes B/C/D.
+	p.Hide()
+	pb := app.OpenWindow(WindowOptions{Title: "PlatMidB", Parent: p, Hidden: true}, emptyView())
+	pc := app.OpenWindow(WindowOptions{Title: "PlatModalC", Parent: pb, Kind: WindowKindDialog, Modal: WindowModalityWindow}, emptyView())
+	pd := app.OpenWindow(WindowOptions{Title: "PlatModalD", Parent: pc, Kind: WindowKindDialog, Modal: WindowModalityWindow}, emptyView())
+	pbPlat := pb.rt.plat.(*modalTestWindow)
+	pcPlat := pc.rt.plat.(*modalTestWindow)
+	pdPlat := pd.rt.plat.(*modalTestWindow)
+	pb.Activate()
+	if pbPlat.hidden || pcPlat.hidden || pdPlat.hidden || pdPlat.activates == 0 {
+		t.Fatalf("four-level fake platform B.Activate while A hidden failed: pbH=%v pcH=%v pdH=%v pdAct=%d",
+			pbPlat.hidden, pcPlat.hidden, pdPlat.hidden, pdPlat.activates)
+	}
+	p.Close()
+}

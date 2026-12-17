@@ -190,14 +190,23 @@ func (c *Context) newAtlasTexture(size int) (tex webgpu.Texture, view webgpu.Tex
 		Size:   webgpu.Extent3D{Width: uint32(size), Height: uint32(size), DepthOrArrayLayers: 1},
 		Format: webgpu.TextureFormatR8Unorm,
 	}
-	tex = c.device.CreateTexture(desc)
+	tex = c.draw.CreateTexture(desc)
 	if tex == 0 {
 		return 0, 0, c.faultOr("gpu: atlas texture creation failed")
 	}
-	view = c.device.CreateTextureView(tex)
+	if err := c.fault(); err != nil {
+		c.draw.ReleaseTexture(tex)
+		return 0, 0, err
+	}
+	view = c.draw.CreateTextureView(tex)
 	if view == 0 {
-		c.device.ReleaseTexture(tex)
+		c.draw.ReleaseTexture(tex)
 		return 0, 0, c.faultOr("gpu: atlas view creation failed")
+	}
+	if err := c.fault(); err != nil {
+		c.draw.ReleaseTextureView(view)
+		c.draw.ReleaseTexture(tex)
+		return 0, 0, err
 	}
 	return tex, view, nil
 }
@@ -212,30 +221,30 @@ func (c *Context) resizeAtlas(size int) error {
 		return err
 	}
 	if a.texture != 0 {
-		enc := c.device.CreateCommandEncoder()
+		enc := c.draw.CreateCommandEncoder()
 		if enc == 0 {
-			c.device.ReleaseTextureView(view)
-			c.device.ReleaseTexture(tex)
+			c.draw.ReleaseTextureView(view)
+			c.draw.ReleaseTexture(tex)
 			return c.faultOr("gpu: command encoder creation failed")
 		}
 		src := webgpu.TextureCopy{Texture: a.texture}
 		dst := webgpu.TextureCopy{Texture: tex}
-		c.device.CopyTextureToTexture(enc, src, dst, webgpu.Extent3D{Width: uint32(a.size), Height: uint32(a.size), DepthOrArrayLayers: 1})
-		cmd := c.device.Finish(enc)
-		c.device.ReleaseCommandEncoder(enc)
+		c.draw.CopyTextureToTexture(enc, src, dst, webgpu.Extent3D{Width: uint32(a.size), Height: uint32(a.size), DepthOrArrayLayers: 1})
+		cmd := c.draw.Finish(enc)
+		c.draw.ReleaseCommandEncoder(enc)
 		if cmd == 0 {
-			c.device.ReleaseTextureView(view)
-			c.device.ReleaseTexture(tex)
+			c.draw.ReleaseTextureView(view)
+			c.draw.ReleaseTexture(tex)
 			return c.faultOr("gpu: atlas copy encoding failed")
 		}
 		if err := c.submitCommands(cmd); err != nil {
-			c.device.ReleaseTextureView(view)
-			c.device.ReleaseTexture(tex)
+			c.draw.ReleaseTextureView(view)
+			c.draw.ReleaseTexture(tex)
 			return err
 		}
 		c.releaseGlyphBindGroup()
-		c.device.ReleaseTextureView(a.view)
-		c.device.ReleaseTexture(a.texture)
+		c.draw.ReleaseTextureView(a.view)
+		c.draw.ReleaseTexture(a.texture)
 		c.stats.AtlasGrowths++
 		a.packer.grow(size, size)
 	} else {
@@ -365,27 +374,31 @@ func (c *Context) redrawAtlas() error {
 	if err != nil {
 		return err
 	}
+	releaseTarget := func() {
+		c.draw.ReleaseTextureView(view)
+		c.draw.ReleaseTexture(tex)
+	}
 	fail := func(msg string) error {
-		c.device.ReleaseTextureView(view)
-		c.device.ReleaseTexture(tex)
+		releaseTarget()
 		return c.faultOr(msg)
 	}
-	group0 := c.bindGroup0(pipe, c.viewport, 0, false)
-	if group0 == 0 {
-		return fail("gpu: atlas bind group creation failed")
+	group0, err := c.sharedViewportBindGroup0()
+	if err != nil {
+		releaseTarget()
+		return err
 	}
-	defer c.device.ReleaseBindGroup(group0)
-	group1 := c.bindGroup1(pipe, a.view, 0)
-	if group1 == 0 {
-		return fail("gpu: atlas bind group creation failed")
+	defer c.draw.ReleaseBindGroup(group0)
+	group1, err := c.sharedBindGroup1(c.group1TexLayout, a.view, 0, "gpu: atlas bind group creation failed")
+	if err != nil {
+		releaseTarget()
+		return err
 	}
-	defer c.device.ReleaseBindGroup(group1)
+	defer c.draw.ReleaseBindGroup(group1)
 	// The glyph buffer and viewport are rewritten for the frame later; queue
 	// order keeps this pass on the values written here.
 	n := uint64(len(c.glyphData))
 	if err := c.glyphs.ensure(c, n*glyphStride); err != nil {
-		c.device.ReleaseTextureView(view)
-		c.device.ReleaseTexture(tex)
+		releaseTarget()
 		return err
 	}
 	wroteQueue := false
@@ -394,39 +407,49 @@ func (c *Context) redrawAtlas() error {
 			c.flushWrites()
 		}
 	}()
-	c.device.WriteBuffer(c.glyphs.buffer, 0, bytesOf(c.glyphData))
+	c.draw.WriteBuffer(c.glyphs.buffer, 0, bytesOf(c.glyphData))
 	c.writeViewport(a.size, a.size)
 	wroteQueue = true
 
-	enc := c.device.CreateCommandEncoder()
+	enc := c.draw.CreateCommandEncoder()
 	if enc == 0 {
 		return fail("gpu: command encoder creation failed")
 	}
-	pass := c.device.BeginRenderPass(enc, webgpu.RenderPassDescriptor{ColorAttachment: webgpu.RenderPassColorAttachment{View: view, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore}})
+	if err := c.fault(); err != nil {
+		c.draw.ReleaseCommandEncoder(enc)
+		releaseTarget()
+		return err
+	}
+	pass := c.draw.BeginRenderPass(enc, webgpu.RenderPassDescriptor{ColorAttachment: webgpu.RenderPassColorAttachment{View: view, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore}})
 	if pass == 0 {
-		c.device.ReleaseCommandEncoder(enc)
+		c.draw.ReleaseCommandEncoder(enc)
 		return fail("gpu: begin render pass failed")
 	}
-	c.device.SetPipeline(pass, pipe)
-	c.device.SetBindGroup(pass, 0, group0)
-	c.device.SetBindGroup(pass, 1, group1)
-	c.device.SetVertexBuffer(pass, 0, c.glyphs.buffer, 0, webgpu.WholeSize)
-	c.device.Draw(pass, 6, uint32(n), 0, 0)
-	c.device.EndRenderPass(pass)
-	cmd := c.device.Finish(enc)
-	c.device.ReleaseCommandEncoder(enc)
+	if err := c.fault(); err != nil {
+		c.draw.EndRenderPass(pass)
+		c.draw.ReleaseCommandEncoder(enc)
+		releaseTarget()
+		return err
+	}
+	c.draw.SetPipeline(pass, pipe)
+	c.draw.SetBindGroup(pass, 0, group0)
+	c.draw.SetBindGroup(pass, 1, group1)
+	c.draw.SetVertexBuffer(pass, 0, c.glyphs.buffer, 0, webgpu.WholeSize)
+	c.draw.Draw(pass, 6, uint32(n), 0, 0)
+	c.draw.EndRenderPass(pass)
+	cmd := c.draw.Finish(enc)
+	c.draw.ReleaseCommandEncoder(enc)
 	if cmd == 0 {
 		return fail("gpu: atlas copy encoding failed")
 	}
 	wroteQueue = false
 	if err := c.submitCommands(cmd); err != nil {
-		c.device.ReleaseTextureView(view)
-		c.device.ReleaseTexture(tex)
+		releaseTarget()
 		return err
 	}
 	c.releaseGlyphBindGroup()
-	c.device.ReleaseTextureView(a.view)
-	c.device.ReleaseTexture(a.texture)
+	c.draw.ReleaseTextureView(a.view)
+	c.draw.ReleaseTexture(a.texture)
 	a.texture, a.view = tex, view
 	a.gen++
 	return c.fault()
@@ -467,7 +490,7 @@ func (c *Context) uploadMask(mask *image.Alpha, x, y int) {
 	dst := webgpu.TextureCopy{Texture: a.texture, Origin: webgpu.Origin3D{X: uint32(x), Y: uint32(y)}}
 	layout := webgpu.TextureDataLayout{BytesPerRow: uint32(w), RowsPerImage: uint32(h)}
 	// wgpu copies the data into staging memory before returning.
-	c.device.WriteTexture(dst, data, layout, webgpu.Extent3D{Width: uint32(w), Height: uint32(h), DepthOrArrayLayers: 1})
+	c.draw.WriteTexture(dst, data, layout, webgpu.Extent3D{Width: uint32(w), Height: uint32(h), DepthOrArrayLayers: 1})
 	c.stats.GlyphUploads++
 	c.stats.GlyphBytes += uint64(len(data))
 }
@@ -475,10 +498,10 @@ func (c *Context) uploadMask(mask *image.Alpha, x, y int) {
 func (c *Context) releaseAtlas() {
 	a := &c.atlas
 	if a.view != 0 {
-		c.device.ReleaseTextureView(a.view)
+		c.draw.ReleaseTextureView(a.view)
 	}
 	if a.texture != 0 {
-		c.device.ReleaseTexture(a.texture)
+		c.draw.ReleaseTexture(a.texture)
 	}
 	a.texture, a.view, a.size = 0, 0, 0
 }

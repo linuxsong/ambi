@@ -10,6 +10,7 @@ const (
 	BufferUsageCopyDestination BufferUsage = 0x08
 	BufferUsageVertex          BufferUsage = 0x20
 	BufferUsageUniform         BufferUsage = 0x40
+	BufferUsageStorage         BufferUsage = 0x80
 )
 
 type TextureUsage uint64
@@ -37,6 +38,7 @@ type BufferBindingType uint8
 const (
 	BufferBindingNone BufferBindingType = iota
 	BufferBindingUniform
+	BufferBindingReadOnlyStorage
 )
 
 type TextureSampleType uint8
@@ -154,6 +156,7 @@ type ShaderModuleDescriptor struct{ Label, Code string }
 // instanced vertex buffer of Float32x4 attributes and additive blending.
 // Alpha uses One and OneMinusSourceAlpha. Color uses SourceFactor and
 // OneMinusSourceAlpha. When Layout is zero, the layout is inferred from the shader.
+// When ArrayStride is zero and Attributes is empty, no vertex buffer is bound.
 type RenderPipelineDescriptor struct {
 	Label                      string
 	Layout                     PipelineLayout
@@ -177,7 +180,7 @@ type BindGroupLayoutEntry struct {
 type BindGroupLayoutDescriptor struct {
 	Label      string
 	EntryCount uint32
-	Entries    [2]BindGroupLayoutEntry
+	Entries    [4]BindGroupLayoutEntry
 }
 
 type PipelineLayoutDescriptor struct {

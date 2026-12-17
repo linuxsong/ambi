@@ -66,15 +66,13 @@ type AdapterInfo struct {
 	WGPUVersion               string
 }
 
-// Device is ambi's subset of WebGPU. All calls run on the UI thread.
-// Creation returns a zero handle on immediate failure. Fault reports the
-// first uncaptured error or device loss. Uploads consume their data before
-// returning. Close releases the device after the caller releases its objects.
-//
-// Submitting or configuring a surface after a fault can abort wgpu-native.
-// An acquired texture that cannot be presented or discarded after device
-// loss or failed presentation must be abandoned together with its surface.
-type Device interface {
+// RenderDevice is ambi's drawing and lifecycle subset of WebGPU. All calls run
+// on the device's single owning thread (the UI thread in inline mode, or the
+// dedicated OS-locked render thread in threaded mode). Creation returns a zero
+// handle on immediate failure. Fault reports the first uncaptured error or
+// device loss. Uploads consume their data before returning. Close releases the
+// device after the caller releases its objects.
+type RenderDevice interface {
 	AdapterInfo() AdapterInfo
 	Fault() error
 	DeviceLost() bool
@@ -89,7 +87,6 @@ type Device interface {
 	CreateRenderPipeline(RenderPipelineDescriptor) RenderPipeline
 	CreateBindGroupLayout(BindGroupLayoutDescriptor) BindGroupLayout
 	CreatePipelineLayout(PipelineLayoutDescriptor) PipelineLayout
-	BindGroupLayout(pipeline RenderPipeline, index uint32) BindGroupLayout
 	CreateBindGroup(BindGroupDescriptor) BindGroup
 	ReleaseBuffer(Buffer)
 	ReleaseTexture(Texture)
@@ -120,11 +117,23 @@ type Device interface {
 	EndRenderPass(RenderPassEncoder) // ends and releases the pass
 
 	// MapRead holds the buffer until done returns, even if the caller releases
-	// it earlier. It calls done exactly once on the UI thread, with borrowed
-	// bytes on success or an error on device loss or close. Desktop devices
-	// complete the callback before MapRead returns.
+	// it earlier. It calls done synchronously and exactly once on the device's
+	// owning thread (the UI thread in inline mode, or the locked render thread in
+	// threaded mode), with borrowed bytes on success or an error on device loss
+	// or close. Callers must copy out of the borrowed slice inside done on that
+	// owning thread; in threaded mode, higher layers deliver the copied result
+	// asynchronously to the UI thread and must not block the render thread waiting
+	// for UI callbacks. Desktop devices complete the callback before MapRead returns.
 	MapRead(buffer Buffer, offset, size uint64, done func([]byte, error))
+}
 
+// SurfaceDevice provides window surface creation, configuration, acquisition,
+// and presentation for a RenderDevice.
+//
+// Submitting or configuring a surface after a fault can abort wgpu-native.
+// An acquired texture that cannot be presented or discarded after device
+// loss or failed presentation must be abandoned together with its surface.
+type SurfaceDevice interface {
 	CreateSurface(platform.SurfaceTarget) (Surface, error)
 	SurfaceCapabilities(Surface) SurfaceCapabilities
 	ConfigureSurface(Surface, SurfaceConfiguration)
@@ -132,4 +141,13 @@ type Device interface {
 	CurrentTexture(Surface) (Texture, SurfaceStatus)
 	Present(Surface) SurfaceStatus
 	ReleaseSurface(Surface)
+}
+
+// Device combines RenderDevice and SurfaceDevice for backends that provide both
+// rendering and window surface presentation. BindGroupLayout is retained for
+// backward compatibility; the renderer creates explicit pipeline layouts only.
+type Device interface {
+	RenderDevice
+	SurfaceDevice
+	BindGroupLayout(pipeline RenderPipeline, index uint32) BindGroupLayout
 }

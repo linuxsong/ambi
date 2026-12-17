@@ -11,11 +11,11 @@ func traceRenderPhase(_ *RenderTiming, _ string, run func()) { run() }
 func (s *Surface) currentTexture(_ *RenderTiming) (webgpu.Texture, webgpu.SurfaceStatus) {
 	s.c.enterWatch(CallAcquire)
 	defer s.c.leaveWatch()
-	return s.c.device.CurrentTexture(s.nativeHandle())
+	return s.c.surface.CurrentTexture(s.nativeHandle())
 }
 
 func (s *Surface) presentSurface(_ *RenderTiming) webgpu.SurfaceStatus {
 	s.c.enterWatch(CallPresent)
 	defer s.c.leaveWatch()
-	return s.c.device.Present(s.nativeHandle())
+	return s.c.surface.Present(s.nativeHandle())
 }

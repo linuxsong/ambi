@@ -19,11 +19,11 @@ const (
 )
 
 func (w *window) canMaximize() bool {
-	return w.resizable && w.kind != platform.WindowKindDialog && w.kind != platform.WindowKindUtility
+	return w.resizable && w.kind != platform.WindowKindDialog && w.kind != platform.WindowKindUtility && !w.usesNativeSheet()
 }
 
 func (w *window) canFullScreen() bool {
-	return w.resizable && w.kind != platform.WindowKindDialog && w.kind != platform.WindowKindUtility
+	return w.resizable && w.kind != platform.WindowKindDialog && w.kind != platform.WindowKindUtility && !w.usesNativeSheet()
 }
 
 func (w *window) isFullScreenTransition() bool {
@@ -283,7 +283,7 @@ func (w *window) State() platform.WindowState {
 // SetMaximized implements platform.GeometryWindow.
 func (w *window) SetMaximized(maximized bool) {
 	assertMain("Window.SetMaximized")
-	if !w.live() || w.panel != nil || w.hidden || sendBool(w.nsWindow, "isMiniaturized") {
+	if !w.live() || w.panel != nil || w.hidden || w.modalBlocked || w.usesNativeSheet() || sendBool(w.nsWindow, "isMiniaturized") {
 		return
 	}
 	switch w.phase {
@@ -313,7 +313,14 @@ func (w *window) SetMaximized(maximized bool) {
 // SetFullScreen implements platform.GeometryWindow.
 func (w *window) SetFullScreen(fullScreen bool) {
 	assertMain("Window.SetFullScreen")
-	if !w.live() || w.panel != nil || w.hidden || sendBool(w.nsWindow, "isMiniaturized") {
+	if !w.live() || w.panel != nil || w.hidden || (fullScreen && w.modalBlocked) || w.usesNativeSheet() || sendBool(w.nsWindow, "isMiniaturized") {
+		if w.live() && w.panel == nil && !w.hidden && !w.isFullScreenTransition() {
+			if w.phase == phaseIdle && w.pendingAction == pendingEnterFullScreen {
+				w.pendingAction = pendingNone
+			}
+			w.reconcileNativeAttachment()
+			w.reconcileChildAttachments()
+		}
 		return
 	}
 	switch w.phase {
@@ -490,6 +497,11 @@ func (w *window) applyRestorePlacementBeforeShow(placementStr string, keepExisti
 		}
 		desired := msgRectToRect(w.nsWindow, sel("frameRectForContentRect:"),
 			nsRect{Size: nsSize{W: w.normalWidth, H: w.normalHeight}})
+		if target, ok := w.parentCenterTargetFrame(desired.Size); ok {
+			msgSetFrame(w.nsWindow, sel("setFrame:display:"), target, false)
+			pinDiagnosticScreen(w.nsWindow)
+			return
+		}
 		msgSetFrame(w.nsWindow, sel("setFrame:display:"), desired, false)
 		send(w.nsWindow, "center")
 		pinDiagnosticScreen(w.nsWindow)
@@ -554,6 +566,9 @@ func (w *window) shouldZoom(newFrame nsRect) bool {
 	if w.closed || w.panel != nil {
 		return true
 	}
+	if w.modalBlocked || w.usesNativeSheet() {
+		return false
+	}
 	switch w.phase {
 	case phaseApplyingZoom:
 		if !w.applyingTarget.valid {
@@ -579,12 +594,20 @@ func (w *window) shouldZoom(newFrame nsRect) bool {
 }
 
 func (w *window) didMiniaturize() {
+	w.detachChildAttachmentsForHideOrTransition()
 	w.syncOcclusion()
 	w.updateTitleBar()
 	w.reportStateIfChanged()
 }
 
 func (w *window) didDeminiaturize() {
+	w.reconcileNativeAttachment()
+	w.reconcileChildAttachments()
+	if !w.closed && !w.hidden && w.nsWindow != 0 {
+		if target := deepestAttachedSheet(send(w.nsWindow, "attachedSheet")); target != 0 {
+			send(target, "makeKeyAndOrderFront:", objc.ID(0))
+		}
+	}
 	w.wakeForOcclusion()
 	w.updateTitleBar()
 	w.reportStateIfChanged()
@@ -598,6 +621,8 @@ func (w *window) willUseFullScreenContentSize(proposed nsSize) nsSize {
 }
 
 func (w *window) willEnterFullScreen() {
+	w.detachChildAttachmentsForHideOrTransition()
+	w.detachChildWindowFromParent()
 	if !w.closed && w.panel == nil {
 		if !w.beforeFullScreenFrame.valid {
 			w.captureNormalSize()
@@ -612,6 +637,8 @@ func (w *window) willEnterFullScreen() {
 }
 
 func (w *window) willExitFullScreen() {
+	w.detachChildAttachmentsForHideOrTransition()
+	w.detachChildWindowFromParent()
 	w.phase = phaseExitingFullScreen
 	w.saveTitleBarMouseDown(0)
 	w.updateTitleBar()
@@ -636,4 +663,6 @@ func (w *window) finishFullScreenExitTail(attempts int) {
 	w.phase = phaseFullScreen
 	w.pendingAction = pendingNone
 	w.syncAfterControlledGeometry(true)
+	w.reconcileNativeAttachment()
+	w.reconcileChildAttachments()
 }

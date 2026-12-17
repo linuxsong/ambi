@@ -1931,15 +1931,15 @@ func TestGUIOpenFilesCancel(t *testing.T) {
 	onMain(t, func() {
 		gui.OpenFiles(nil, platform.OpenOptions{Title: "ambi test", Multiple: true, AllowedSuffixes: []string{".log", "txt"}},
 			func(paths []string, err error) { results <- result{paths, err, isMainThread()} })
-		shown = gui.filePanel != 0
+		shown = gui.activeFilePanel(0) != 0
 	})
 	if !shown {
 		t.Fatal("open panel not shown")
 	}
 	time.Sleep(300 * time.Millisecond)
 	onMain(t, func() {
-		if gui.filePanel != 0 {
-			send(gui.filePanel, "cancel:", objc.ID(0))
+		if p := gui.activeFilePanel(0); p != 0 {
+			send(p, "cancel:", objc.ID(0))
 		}
 	})
 	select {
@@ -1983,7 +1983,11 @@ func waitSave(t *testing.T, results chan saveResult, timeout time.Duration) save
 	case r := <-results:
 		return r
 	case <-time.After(timeout):
-		onMain(t, func() { send(gui.filePanel, "cancel:", objc.ID(0)) })
+		onMain(t, func() {
+			if p := gui.activeFilePanel(0); p != 0 {
+				send(p, "cancel:", objc.ID(0))
+			}
+		})
 		t.Fatalf("SaveFile completion did not run within %v", timeout)
 	}
 	return saveResult{}
@@ -1999,7 +2003,7 @@ func TestGUISaveFile(t *testing.T) {
 	var isSave, isOpen bool
 	var name, panelDir string
 	onMain(t, func() {
-		if p := gui.filePanel; p != 0 {
+		if p := gui.activeFilePanel(0); p != 0 {
 			isSave = sendBool(p, "isKindOfClass:", class("NSSavePanel"))
 			isOpen = sendBool(p, "isKindOfClass:", class("NSOpenPanel"))
 			name = goString(send(p, "nameFieldStringValue"))
@@ -2028,7 +2032,11 @@ func TestGUISaveFile(t *testing.T) {
 		t.Fatal("OpenFiles completion did not run while the save panel was shown")
 	}
 	time.Sleep(300 * time.Millisecond)
-	onMain(t, func() { send(gui.filePanel, "cancel:", objc.ID(0)) })
+	onMain(t, func() {
+		if p := gui.activeFilePanel(0); p != 0 {
+			send(p, "cancel:", objc.ID(0))
+		}
+	})
 	if r := waitSave(t, results, 5*time.Second); r.path != "" || r.err != nil || !r.main {
 		t.Errorf("cancel result = %+v", r)
 	}

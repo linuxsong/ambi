@@ -75,17 +75,20 @@ func (c *Context) NewSurface(t platform.SurfaceTarget) (*Surface, error) {
 	if c.AbandonedExhausted() {
 		return nil, webgpu.ForceStage(webgpu.StageDeviceLost, fmt.Errorf("gpu: abandoned surfaces (%d) exceeded process limit (%d)", c.AbandonedSurfaces(), MaxProcessAbandonedSurfaces))
 	}
+	if c.surface == nil {
+		return nil, webgpu.WrapStage(webgpu.StageSurface, errors.New("gpu: device does not support surfaces"))
+	}
 	if webgpu.ConsumeFault(webgpu.FaultSurface) {
 		return nil, webgpu.WrapStage(webgpu.StageSurface, errors.New("gpu: surface creation failed (injected fault)"))
 	}
-	h, err := c.device.CreateSurface(t)
+	h, err := c.surface.CreateSurface(t)
 	if err != nil {
 		return nil, c.stageSurfaceErr(err)
 	}
 	s := &Surface{c: c, abandonedQuota: c.abandoned, target: t, handle: h}
 	if err := s.chooseFormat(); err != nil {
 		if h != 0 {
-			c.device.ReleaseSurface(h)
+			c.surface.ReleaseSurface(h)
 		}
 		return nil, c.stageSurfaceErr(err)
 	}
@@ -100,7 +103,7 @@ func (s *Surface) chooseFormat() error {
 	if h == 0 {
 		return s.c.faultOr("gpu: zero surface handle")
 	}
-	caps := s.c.device.SurfaceCapabilities(h)
+	caps := s.c.surface.SurfaceCapabilities(h)
 	if caps.Formats == nil {
 		return s.c.faultOr("gpu: surface capabilities unavailable")
 	}
@@ -215,7 +218,7 @@ func (s *Surface) Configure(width, height int) error {
 		}
 		if s.configured {
 			if h, err := s.liveHandle(); err == nil && h != 0 {
-				s.c.device.UnconfigureSurface(h)
+				s.c.surface.UnconfigureSurface(h)
 			}
 			s.configured = false
 		}
@@ -250,7 +253,7 @@ func (s *Surface) configure(width, height int, valid func() bool) error {
 	if err := c.fault(); err != nil {
 		return c.stageSurfaceErr(err)
 	}
-	if c.device.DeviceLost() {
+	if c.draw.DeviceLost() {
 		return webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost before surface configure"))
 	}
 	if valid != nil && !valid() {
@@ -269,7 +272,7 @@ func (s *Surface) configure(width, height int, valid func() bool) error {
 	cfg := webgpu.SurfaceConfiguration{
 		Format: s.format, Usage: webgpu.TextureUsageRenderAttachment, Width: uint32(width), Height: uint32(height), AlphaMode: s.alphaMode,
 	}
-	c.device.ConfigureSurface(h, cfg)
+	c.surface.ConfigureSurface(h, cfg)
 	s.width, s.height = width, height
 	s.configured = true
 	return c.stageSurfaceErr(c.fault())
@@ -289,17 +292,17 @@ func (s *Surface) recreate(valid func() bool) error {
 	}
 	if old != 0 {
 		if s.configured {
-			c.device.UnconfigureSurface(old)
+			c.surface.UnconfigureSurface(old)
 			s.configured = false
 		}
-		c.device.ReleaseSurface(old)
+		c.surface.ReleaseSurface(old)
 	}
 	// The UI may abandon the native target while ReleaseSurface blocks.
 	// A temporary presentation revocation still needs a replacement handle.
 	if _, err := s.liveHandle(); err != nil {
 		return err
 	}
-	h, err := c.device.CreateSurface(s.target)
+	h, err := c.surface.CreateSurface(s.target)
 	if err != nil {
 		return c.stageSurfaceErr(err)
 	}
@@ -311,7 +314,7 @@ func (s *Surface) recreate(valid func() bool) error {
 	s.mu.Unlock()
 	if st == surfaceClosed {
 		if h != 0 {
-			c.device.ReleaseSurface(h)
+			c.surface.ReleaseSurface(h)
 		}
 		return ErrClosed
 	}
@@ -376,7 +379,7 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 		return ErrSkipped
 	}
 	if webgpu.ConsumeFault(webgpu.FaultLost) {
-		switch d := c.device.(type) {
+		switch d := c.draw.(type) {
 		case testDeviceDestroyer:
 			if err := d.DestroyForTest(); err != nil {
 				return webgpu.ForceStage(webgpu.StageDeviceLost, fmt.Errorf("gpu: injected device loss failed: %w", err))
@@ -391,7 +394,7 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 		}
 		// Ensure DestroyForTest surfaces immediately on backends that report
 		// loss on the next device call (such as queue write or encoder).
-		if c.device.DeviceLost() {
+		if c.draw.DeviceLost() {
 			return webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost (injected fault)"))
 		}
 		if err := c.prepare(sc, raster, s.width, s.height, s.format); err != nil {
@@ -425,7 +428,7 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 		if err := c.fault(); err != nil {
 			return c.stageSurfaceErr(err)
 		}
-		if c.device.DeviceLost() {
+		if c.draw.DeviceLost() {
 			return webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost before surface acquisition"))
 		}
 		if presentationMetricsEnabled {
@@ -438,7 +441,7 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 				presGuard.cancelIfPrepared()
 			}
 			if texture != 0 {
-				c.device.ReleaseTexture(texture)
+				c.draw.ReleaseTexture(texture)
 				texture = 0
 			}
 		}
@@ -512,18 +515,18 @@ func (s *Surface) presentFrameChecked(texture webgpu.Texture, sc *scene.Scene, t
 	var view webgpu.TextureView
 	release := func() {
 		if view != 0 {
-			c.device.ReleaseTextureView(view)
+			c.draw.ReleaseTextureView(view)
 			view = 0
 		}
 		if texture != 0 {
-			c.device.ReleaseTexture(texture)
+			c.draw.ReleaseTexture(texture)
 			texture = 0
 		}
 	}
 	defer func() {
 		// Releasing a texture that was not presented discards it, which
 		// wgpu-native turns into a process abort on a lost device.
-		if texture != 0 && c.device.DeviceLost() {
+		if texture != 0 && c.draw.DeviceLost() {
 			s.markAbandoned("device lost with acquired texture")
 			texture = 0
 			if retErr == nil || errors.Is(retErr, ErrRevoked) {
@@ -540,11 +543,11 @@ func (s *Surface) presentFrameChecked(texture webgpu.Texture, sc *scene.Scene, t
 	if err := c.fault(); err != nil {
 		return c.stageSurfaceErr(err)
 	}
-	view = c.device.CreateTextureView(texture)
+	view = c.draw.CreateTextureView(texture)
 	if view == 0 {
 		return c.stageSurfaceErr(c.faultOr("gpu: surface texture view creation failed"))
 	}
-	enc := c.device.CreateCommandEncoder()
+	enc := c.draw.CreateCommandEncoder()
 	if enc == 0 {
 		return c.stageSurfaceErr(c.faultOr("gpu: command encoder creation failed"))
 	}
@@ -555,7 +558,7 @@ func (s *Surface) presentFrameChecked(texture webgpu.Texture, sc *scene.Scene, t
 		traceRenderPhase(timing, "submit", func() { err = c.submit(enc) })
 		s.c.leaveWatch()
 	}
-	c.device.ReleaseCommandEncoder(enc)
+	c.draw.ReleaseCommandEncoder(enc)
 	if err != nil {
 		return c.stageSurfaceErr(err)
 	}
@@ -620,12 +623,12 @@ func (s *Surface) Close() {
 	c := s.c
 	if s.configured {
 		if h != 0 {
-			c.device.UnconfigureSurface(h)
+			c.surface.UnconfigureSurface(h)
 		}
 		s.configured = false
 	}
 	if h != 0 {
-		c.device.ReleaseSurface(h)
+		c.surface.ReleaseSurface(h)
 	}
 }
 

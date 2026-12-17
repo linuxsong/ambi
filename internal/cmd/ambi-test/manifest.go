@@ -354,7 +354,14 @@ var (
 			Name:       "chart",
 			Package:    "chart",
 			BenchTime:  "30x",
-			BenchRegex: `^Benchmark`,
+			BenchRegex: `^Benchmark(HoverLine|HoverArea|FirstDrawLine|FirstDrawArea|XYChartSummary|ChartPathScroll)$`,
+			OptIn:      true,
+		},
+		{
+			Name:       "chart_cold_scroll",
+			Package:    "chart",
+			BenchTime:  "3x",
+			BenchRegex: `^BenchmarkChartNineGridColdScroll$`,
 			OptIn:      true,
 		},
 		{

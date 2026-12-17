@@ -21,6 +21,124 @@ import (
 
 const darwinChartScrollChildEnv = "AMBI_DARWIN_CHART_SCROLL_CHILD"
 
+const (
+	darwinChartCount         = 9
+	darwinChartSeriesPerPlot = 3
+	darwinChartPathsPerChart = darwinChartSeriesPerPlot * 2                // 3 areas + 3 lines per chart
+	darwinChartTotalPaths    = darwinChartCount * darwinChartPathsPerChart // 54 sealed paths
+	darwinChartLineCmds      = 1000                                        // 1000-pt linear line: MoveTo + 999 LineTo
+	darwinChartAreaCmds      = 2001                                        // 1000-pt linear area: 1000 top + 1000 baseline + Close
+)
+
+type chartScanPathCounts struct {
+	boundsLines uint64
+	boundsAreas uint64
+	keyLines    uint64
+	keyAreas    uint64
+}
+
+func computeChartScanBaseline(c chartScanPathCounts) uint64 {
+	return (c.boundsLines+c.keyLines)*darwinChartLineCmds +
+		(c.boundsAreas+c.keyAreas)*darwinChartAreaCmds
+}
+
+func TestDarwinChartScrollIndependentScanBaseline(t *testing.T) {
+	const fullHalf = uint64(darwinChartCount * darwinChartSeriesPerPlot) // 27 lines + 27 areas per step
+	// 1. Pure weighting assertions for identical kTotal=48 under different skipped subsets vs full 54.
+	onlyLinesSkipped := computeChartScanBaseline(chartScanPathCounts{
+		boundsLines: fullHalf,
+		boundsAreas: fullHalf,
+		keyLines:    fullHalf - 6, // 21 lines reached Key (6 lines culled)
+		keyAreas:    fullHalf,     // 27 areas reached Key
+	})
+	if want := uint64((27+21)*darwinChartLineCmds + (27+27)*darwinChartAreaCmds); onlyLinesSkipped != want {
+		t.Fatalf("only-lines-skipped baseline = %d, want %d", onlyLinesSkipped, want)
+	}
+
+	onlyAreasSkipped := computeChartScanBaseline(chartScanPathCounts{
+		boundsLines: fullHalf,
+		boundsAreas: fullHalf,
+		keyLines:    fullHalf,     // 27 lines reached Key
+		keyAreas:    fullHalf - 6, // 21 areas reached Key (6 areas culled)
+	})
+	if want := uint64((27+27)*darwinChartLineCmds + (27+21)*darwinChartAreaCmds); onlyAreasSkipped != want {
+		t.Fatalf("only-areas-skipped baseline = %d, want %d", onlyAreasSkipped, want)
+	}
+	if diff := onlyLinesSkipped - onlyAreasSkipped; diff != 6*(darwinChartAreaCmds-darwinChartLineCmds) {
+		t.Fatalf("line-vs-area skip weight delta = %d, want %d", diff, 6*(darwinChartAreaCmds-darwinChartLineCmds))
+	}
+
+	allExecuted := computeChartScanBaseline(chartScanPathCounts{
+		boundsLines: fullHalf,
+		boundsAreas: fullHalf,
+		keyLines:    fullHalf,
+		keyAreas:    fullHalf,
+	})
+	if allExecuted != 162054 {
+		t.Fatalf("all-executed 1-step baseline = %d, want 162054", allExecuted)
+	}
+	tenStepAll := computeChartScanBaseline(chartScanPathCounts{
+		boundsLines: fullHalf * 10,
+		boundsAreas: fullHalf * 10,
+		keyLines:    fullHalf * 10,
+		keyAreas:    fullHalf * 10,
+	})
+	if tenStepAll != 1620540 {
+		t.Fatalf("all-executed 10-step baseline = %d, want 1620540", tenStepAll)
+	}
+
+	// 2. Fixture Headless verification across the partial-clip scroll band (70..189):
+	// observe actual bounds/key path counts at each offset in the fixed 9-chart layout.
+	dash := &darwinDashView{}
+	h := ui.NewHeadless(dash, ui.HeadlessOptions{Width: 960, Height: 600, Scale: 2})
+	defer h.Close()
+
+	// Replay the phase pre-steps leading into partial_expose_clip (net ~117) and probe up to 188.
+	for _, dy := range []float32{2, 10, 2, 20, 2, 0, -10, 21, 70} {
+		if err := h.Scroll("scroll", dy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dy := range []float32{6, 6, 6, -6, 6, -6, 4, 4} {
+		before := uibridge.WindowDerivedCacheStats(h)
+		if err := h.Scroll("scroll", dy); err != nil {
+			t.Fatal(err)
+		}
+		after := uibridge.WindowDerivedCacheStats(h)
+		bTotal := (after.BoundsHits - before.BoundsHits) + (after.BoundsMisses - before.BoundsMisses) + (after.BoundsFallbacks - before.BoundsFallbacks)
+		kTotal := (after.KeyHits - before.KeyHits) + (after.KeyMisses - before.KeyMisses) + (after.KeyFallbacks - before.KeyFallbacks)
+		yCur, _, _, _, _ := dash.scrollSnapshot()
+		if bTotal != darwinChartTotalPaths || kTotal != darwinChartTotalPaths {
+			t.Fatalf("partial_expose_clip step dy=%v (scrollY=%.2f): expected all %d paths to intersect viewport, got bTotal=%d kTotal=%d",
+				dy, yCur, darwinChartTotalPaths, bTotal, kTotal)
+		}
+	}
+	// Verify full-intersection boundary at y<=170 and line-first culling once y>=175.
+	for _, tc := range []struct {
+		targetY    float32
+		wantKTotal uint64
+	}{
+		{150, darwinChartTotalPaths},
+		{165, darwinChartTotalPaths},
+		{170, darwinChartTotalPaths},
+		{175, darwinChartTotalPaths - 9}, // Row 0 lines culled above viewport while areas reach baseline
+		{189, darwinChartTotalPaths - 18},
+	} {
+		yCur, _, _, _, _ := dash.scrollSnapshot()
+		before := uibridge.WindowDerivedCacheStats(h)
+		if err := h.Scroll("scroll", tc.targetY-yCur); err != nil {
+			t.Fatal(err)
+		}
+		after := uibridge.WindowDerivedCacheStats(h)
+		bTotal := (after.BoundsHits - before.BoundsHits) + (after.BoundsMisses - before.BoundsMisses) + (after.BoundsFallbacks - before.BoundsFallbacks)
+		kTotal := (after.KeyHits - before.KeyHits) + (after.KeyMisses - before.KeyMisses) + (after.KeyFallbacks - before.KeyFallbacks)
+		if bTotal != darwinChartTotalPaths || kTotal != tc.wantKTotal {
+			t.Fatalf("scrollY=%.0f: got bTotal=%d kTotal=%d, want (%d, %d)",
+				tc.targetY, bTotal, kTotal, darwinChartTotalPaths, tc.wantKTotal)
+		}
+	}
+}
+
 func TestMain(m *testing.M) {
 	if os.Getenv(darwinChartScrollChildEnv) == "1" {
 		if err := runDarwinChartScrollChild(); err != nil {
@@ -35,7 +153,7 @@ func TestMain(m *testing.M) {
 // TestDarwinChartScrollTrackpadPhases opens a real macOS window (1x on CI
 // virtual displays, 2x on Retina hardware) with a 9-chart 1000-point dashboard
 // and dispatches AppKit scrollWheel: trackpad events directly to its NSView
-// across slow, medium, fast, momentum, partial-clip, and rounded-clip fallback
+// across slow, medium, fast, momentum, partial-clip, and rounded-clip scroll
 // scenarios without moving the OS cursor. Set AMBI_REQUIRE_RETINA=1 to require
 // a 2x Retina backingScaleFactor.
 func TestDarwinChartScrollTrackpadPhases(t *testing.T) {
@@ -217,12 +335,12 @@ func (v *darwinDashView) Render(cx *ui.Cx) ui.Element {
 			} else {
 				ch = chart.Area(fmt.Sprintf("c%d", idx), s...).XTime(ts)
 			}
-			row.Child(ui.Div().Grow(1).MinWidth(0).Child(ch.Height(220)))
+			row.Child(ui.Div().Grow(1).MinWidth(0).Child(ch.Height(150)))
 		}
 		grid.Child(row)
 	}
 
-	sc := ui.Div().ID("scroll").Column().Width(1160).Height(800).OverflowYScroll().
+	sc := ui.Div().ID("scroll").Column().Width(920).Height(560).OverflowYScroll().
 		OnScroll(func(_ *ui.Cx, info ui.ScrollInfo) {
 			v.scrollMu.Lock()
 			v.scrollY = info.Y
@@ -240,8 +358,8 @@ func (v *darwinDashView) Render(cx *ui.Cx) ui.Element {
 		}).
 		Child(ui.Div().Height(56).Shrink(0)).
 		Child(grid).
-		Child(ui.Div().Height(500).Shrink(0))
-	outer := ui.Div().Width(1160).Height(800)
+		Child(ui.Div().Height(400).Shrink(0))
+	outer := ui.Div().Width(920).Height(560)
 	if v.rounded.Get(cx) {
 		outer.Radius(20).OverflowHidden()
 	}
@@ -263,7 +381,7 @@ func runDarwinChartScrollChild() error {
 	runErrCh := make(chan error, 1)
 
 	err := ui.Run(ui.AppOptions{}, func(app *ui.App) {
-		win = app.OpenWindow(ui.WindowOptions{Title: title, Width: 1200, Height: 840}, dash)
+		win = app.OpenWindow(ui.WindowOptions{Title: title, Width: 960, Height: 600}, dash)
 		go func() {
 			defer func() {
 				app.Post(app.Quit)
@@ -305,11 +423,15 @@ func runDarwinChartScrollChild() error {
 
 			var nsWin, nsView objc.ID
 			var backingScale float64
+			var contentBounds nsRect
 			scaleCh := make(chan struct{})
 			app.Post(func() {
 				nsWin, backingScale = findNSWindowByTitle(title)
 				if nsWin != 0 {
 					nsView = nsWin.Send(objc.RegisterName("contentView"))
+					if nsView != 0 {
+						contentBounds = objc.Send[nsRect](nsView, objc.RegisterName("bounds"))
+					}
 				}
 				close(scaleCh)
 			})
@@ -323,7 +445,11 @@ func runDarwinChartScrollChild() error {
 				runErrCh <- fmt.Errorf("failed to find NSWindow %q", title)
 				return
 			}
-			fmt.Printf("darwin-gui: NSWindow backingScaleFactor=%.2f\n", backingScale)
+			fmt.Printf("darwin-gui: NSWindow backingScaleFactor=%.2f content=%.0fx%.0f\n", backingScale, contentBounds.W, contentBounds.H)
+			if contentBounds.H < 560 {
+				runErrCh <- fmt.Errorf("NSWindow content height %.0f too small to expose all 9 charts cleanly (need >= 560)", contentBounds.H)
+				return
+			}
 			if backingScale < 1 || math.Trunc(backingScale) != backingScale {
 				runErrCh <- fmt.Errorf("expected integer NSWindow backingScaleFactor >= 1, got %.2f", backingScale)
 				return
@@ -339,8 +465,7 @@ func runDarwinChartScrollChild() error {
 				steps             []int32
 				momentum          bool
 				rounded           bool
-				expectHits        bool
-				expectFallback    bool
+				resetDerived      bool
 				expectCleanWhole  bool
 				expectPartialClip bool
 				minSweep          float32
@@ -350,21 +475,18 @@ func runDarwinChartScrollChild() error {
 					name:             "slow_1pt",
 					preStep:          2,
 					steps:            []int32{1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
-					expectHits:       true,
 					expectCleanWhole: true,
 				},
 				{
 					name:             "medium_2pt",
 					preStep:          2,
 					steps:            []int32{2, 2, 2, 2, 2, 2, 2, 2, 2, 2},
-					expectHits:       true,
 					expectCleanWhole: true,
 				},
 				{
 					name:             "fast_12pt",
 					preStep:          2,
 					steps:            []int32{12, -12, 12, -12, 12, -12, 12, -12, 12, -12},
-					expectHits:       true,
 					expectCleanWhole: true,
 					minSweep:         10,
 				},
@@ -373,53 +495,57 @@ func runDarwinChartScrollChild() error {
 					preStep:          -10,
 					steps:            []int32{5, 4, 3, 2, 2, 1, 1, 1, 1, 1},
 					momentum:         true,
-					expectHits:       true,
 					expectCleanWhole: true,
 				},
 				{
 					name:              "partial_expose_clip",
-					preStep:           100,
+					preStep:           70,
 					steps:             []int32{6, 6, 6, -6, 6, -6, 4, 4},
-					expectHits:        true,
 					expectPartialClip: true,
 					minSweep:          10,
 				},
 				{
-					name:           "rounded_clip_fallback",
-					preStep:        -135,
-					steps:          []int32{2, 2, 2, 2, 2, 2, 2, 2, 2, 2},
-					rounded:        true,
-					expectHits:     false,
-					expectFallback: true,
+					name:             "rounded_clip_scroll",
+					preStep:          -110,
+					steps:            []int32{2, 2, 2, 2, 2, 2, 2, 2, 2, 2},
+					rounded:          true,
+					resetDerived:     true,
+					expectCleanWhole: true,
 				},
 			}
 
 			type phaseResult struct {
-				spec       phaseSpec
-				total      uint64
-				qualPct    float64
-				hitPct     float64
-				bHits      uint64
-				bMiss      uint64
-				bFall      uint64
-				kHits      uint64
-				scans      uint64
-				yStart     float32
-				yEnd       float32
-				minY       float32
-				maxY       float32
-				maxScrollY float32
-				events     int
-				p95        time.Duration
+				spec          phaseSpec
+				total         uint64
+				kTotal        uint64
+				qualPct       float64
+				hitPct        float64
+				bHits         uint64
+				bMiss         uint64
+				bFall         uint64
+				kHits         uint64
+				kMiss         uint64
+				kFall         uint64
+				scans         uint64
+				baselineScans uint64
+				yStart        float32
+				yEnd          float32
+				minY          float32
+				maxY          float32
+				maxScrollY    float32
+				events        int
+				p95           time.Duration
 			}
 			results := make([]phaseResult, 0, len(specs))
-			var refScansPerStep float64
 
 			for _, sp := range specs {
 				yBeforePre, _, _, _, evBeforePre := dash.scrollSnapshot()
 				prep := make(chan struct{})
 				app.Post(func() {
 					dash.rounded.Set(sp.rounded)
+					if sp.resetDerived {
+						uibridge.WindowResetDerivedCache(win)
+					}
 					dispatchWindowScrollWheel(nsWin, nsView, sp.preStep, cgScrollBegan, 0)
 					dispatchWindowScrollWheel(nsWin, nsView, 0, cgScrollEnded, 0)
 					close(prep)
@@ -455,6 +581,10 @@ func runDarwinChartScrollChild() error {
 				case <-bCh:
 				case <-time.After(3 * time.Second):
 					runErrCh <- fmt.Errorf("%s stats-before timed out", sp.name)
+					return
+				}
+				if sp.resetDerived && (before.ActiveSlots < darwinChartTotalPaths || before.BoundsMisses < darwinChartTotalPaths || before.BoundsFallbacks != 0 || before.KeyFallbacks != 0) {
+					runErrCh <- fmt.Errorf("%s expected cold rounded prewarm to populate >=%d slots with 0 fallbacks, got %+v", sp.name, darwinChartTotalPaths, before)
 					return
 				}
 
@@ -547,12 +677,20 @@ func runDarwinChartScrollChild() error {
 				bMiss := after.BoundsMisses - before.BoundsMisses
 				bFall := after.BoundsFallbacks - before.BoundsFallbacks
 				kHits := after.KeyHits - before.KeyHits
+				kMiss := after.KeyMisses - before.KeyMisses
+				kFall := after.KeyFallbacks - before.KeyFallbacks
 				scans := after.CommandScans - before.CommandScans
 				total := bHits + bMiss + bFall
-				wantTotal := uint64(len(sp.steps) * 54)
+				kTotal := kHits + kMiss + kFall
+				wantTotal := uint64(len(sp.steps) * darwinChartTotalPaths)
 				if total != wantTotal {
 					runErrCh <- fmt.Errorf("%s expected total=%d bounds evals across %d steps, got %d (y=%.2f->%.2f)",
 						sp.name, wantTotal, len(sp.steps), total, yStart, yEnd)
+					return
+				}
+				if kTotal != total {
+					runErrCh <- fmt.Errorf("%s expected all %d paths to reach Key/CoverageKey, got kTotal=%d (y=%.2f->%.2f)",
+						sp.name, total, kTotal, yStart, yEnd)
 					return
 				}
 				slices.Sort(frameDurs)
@@ -565,70 +703,67 @@ func runDarwinChartScrollChild() error {
 						runErrCh <- fmt.Errorf("%s exceeded full-exposure padding [0,56): yEnd=%.2f maxY=%.2f", sp.name, yEnd, maxY)
 						return
 					}
-					if bHits != total || kHits != total || bMiss != 0 || bFall != 0 || scans != 0 {
-						runErrCh <- fmt.Errorf("%s expected 100%% clean hits & 0 scans, got bHit=%d kHit=%d bMiss=%d bFb=%d scans=%d",
-							sp.name, bHits, kHits, bMiss, bFall, scans)
+					if bHits != total || kHits != total || bMiss != 0 || bFall != 0 || kMiss != 0 || kFall != 0 || scans != 0 {
+						runErrCh <- fmt.Errorf("%s expected 100%% clean hits & 0 scans, got bHit=%d kHit=%d bMiss=%d bFb=%d kMiss=%d kFb=%d scans=%d",
+							sp.name, bHits, kHits, bMiss, bFall, kMiss, kFall, scans)
 						return
 					}
 				}
 				if sp.expectPartialClip {
-					if yStart <= 80 || minY <= 80 || maxY >= 260 {
-						runErrCh <- fmt.Errorf("%s did not hold ScrollInfo.Y inside Row 0 partial clip band (80, 260): start=%.2f range=[%.2f..%.2f]",
+					if yStart <= 70 || minY <= 70 || maxY >= 170 {
+						runErrCh <- fmt.Errorf("%s did not hold ScrollInfo.Y inside full-intersection Row 0 partial clip band (70, 170): start=%.2f range=[%.2f..%.2f]",
 							sp.name, yStart, minY, maxY)
 						return
 					}
-					if bHits != total || bMiss != 0 || bFall != 0 || kHits == 0 || kHits >= total || scans == 0 {
-						runErrCh <- fmt.Errorf("%s partial clip expected full bounds hits, partial gradient key misses & non-zero scans, got total=%d bHit=%d kHit=%d scans=%d",
-							sp.name, total, bHits, kHits, scans)
+					if bHits != total || bMiss != 0 || bFall != 0 || kHits == 0 || kMiss == 0 || kHits >= total || scans == 0 {
+						runErrCh <- fmt.Errorf("%s partial clip expected full bounds hits, partial gradient key misses & non-zero scans, got total=%d bHit=%d kHit=%d kMiss=%d kTotal=%d scans=%d",
+							sp.name, total, bHits, kHits, kMiss, kTotal, scans)
 						return
 					}
 				}
-				if sp.expectFallback {
-					if yStart >= 56 || yEnd >= 56 {
-						runErrCh <- fmt.Errorf("%s fallback reference must stay within [0,56) for full 9-chart exposure: y=%.2f->%.2f",
-							sp.name, yStart, yEnd)
-						return
-					}
-					if bFall != total || bHits != 0 || kHits != 0 || scans == 0 {
-						runErrCh <- fmt.Errorf("%s expected full fallback & non-zero scans, got bFb=%d bHit=%d kHit=%d scans=%d",
-							sp.name, bFall, bHits, kHits, scans)
-						return
-					}
-					refScansPerStep = float64(scans) / float64(len(sp.steps))
+				halfPaths := uint64(len(sp.steps) * darwinChartCount * darwinChartSeriesPerPlot)
+				baselineScans := computeChartScanBaseline(chartScanPathCounts{
+					boundsLines: halfPaths,
+					boundsAreas: halfPaths,
+					keyLines:    halfPaths,
+					keyAreas:    halfPaths,
+				})
+				if baselineScans == 0 {
+					runErrCh <- fmt.Errorf("%s computed zero baseline scan denominator", sp.name)
+					return
 				}
 				results = append(results, phaseResult{
-					spec:       sp,
-					total:      total,
-					qualPct:    qualPct,
-					hitPct:     hitPct,
-					bHits:      bHits,
-					bMiss:      bMiss,
-					bFall:      bFall,
-					kHits:      kHits,
-					scans:      scans,
-					yStart:     yStart,
-					yEnd:       yEnd,
-					minY:       minY,
-					maxY:       maxY,
-					maxScrollY: maxScrollY,
-					events:     scrollEvDelta,
-					p95:        p95,
+					spec:          sp,
+					total:         total,
+					kTotal:        kTotal,
+					qualPct:       qualPct,
+					hitPct:        hitPct,
+					bHits:         bHits,
+					bMiss:         bMiss,
+					bFall:         bFall,
+					kHits:         kHits,
+					kMiss:         kMiss,
+					kFall:         kFall,
+					scans:         scans,
+					baselineScans: baselineScans,
+					yStart:        yStart,
+					yEnd:          yEnd,
+					minY:          minY,
+					maxY:          maxY,
+					maxScrollY:    maxScrollY,
+					events:        scrollEvDelta,
+					p95:           p95,
 				})
 			}
 
-			if !(refScansPerStep > 0) {
-				runErrCh <- fmt.Errorf("rounded_clip_fallback produced invalid reference command scan rate: %v", refScansPerStep)
-				return
-			}
 			for _, res := range results {
-				baselineScans := refScansPerStep * float64(len(res.spec.steps))
-				scanRedPct := (1.0 - float64(res.scans)/baselineScans) * 100.0
-				fmt.Printf("darwin-gui phase %-22s scale=%.1f scrollY=%.1f->%.1f[%.1f..%.1f]/%.0f ev=%d total=%d qual=%.1f%% hit=%.1f%% scanRed=%.1f%% bHit=%d bMiss=%d bFb=%d kHit=%d scans=%d refScans=%.0f p95=%v\n",
+				scanRedPct := (1.0 - float64(res.scans)/float64(res.baselineScans)) * 100.0
+				fmt.Printf("darwin-gui phase %-22s scale=%.1f scrollY=%.1f->%.1f[%.1f..%.1f]/%.0f ev=%d total=%d kTotal=%d qual=%.1f%% hit=%.1f%% scanRed=%.1f%% bHit=%d bMiss=%d bFb=%d kHit=%d kMiss=%d kFb=%d scans=%d refScans=%d p95=%v\n",
 					res.spec.name, backingScale, res.yStart, res.yEnd, res.minY, res.maxY, res.maxScrollY, res.events,
-					res.total, res.qualPct, res.hitPct, scanRedPct,
-					res.bHits, res.bMiss, res.bFall, res.kHits, res.scans, baselineScans, res.p95)
+					res.total, res.kTotal, res.qualPct, res.hitPct, scanRedPct,
+					res.bHits, res.bMiss, res.bFall, res.kHits, res.kMiss, res.kFall, res.scans, res.baselineScans, res.p95)
 				if res.spec.expectCleanWhole && scanRedPct < 99.9 {
-					runErrCh <- fmt.Errorf("%s expected ~100%% scan reduction, got %.2f%%", res.spec.name, scanRedPct)
+					runErrCh <- fmt.Errorf("%s expected >=99.9%% scan reduction, got %.2f%%", res.spec.name, scanRedPct)
 					return
 				}
 				if res.spec.expectPartialClip && scanRedPct < 80.0 {

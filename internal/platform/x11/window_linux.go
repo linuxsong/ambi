@@ -137,13 +137,18 @@ type window struct {
 	maxWidth        float32
 	maxHeight       float32
 	kind            platform.WindowKind
+	modality        platform.WindowModality
 	resizable       bool
+	parent          *window
+	children        []*window
 
 	state                platform.WindowState
 	mapping              x11MappingState
 	observed             x11ObservedWM
 	intent               x11StateIntent
 	hidden               bool // withdrawn by Hide, or created with WindowOptions.Hidden, until Activate
+	needsInitialCenter   bool
+	modalBlocked         bool
 	occlusion            x11OcclusionState
 	focused              bool
 	closed               bool
@@ -188,6 +193,10 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 	if p.isDead() || p.shuttingDown || p.quit.Load() {
 		return nil, errors.New("x11: platform has stopped")
 	}
+	parent, err := validateWindowCreationOptions(p, opts)
+	if err != nil {
+		return nil, err
+	}
 	minW, minH, maxW, maxH := platform.NormalizeSizeLimits(opts.MinWidth, opts.MinHeight, opts.MaxWidth, opts.MaxHeight)
 	lw, lh := opts.Width, opts.Height
 	if !isFinitePos32(lw) {
@@ -204,7 +213,7 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 	w := &window{
 		p: p, h: h, currentSize: x11Size{w: pw, h: ph}, normalGeom: x11Size{w: pw, h: ph},
 		minWidth: minW, minHeight: minH, maxWidth: maxW, maxHeight: maxH,
-		kind: opts.Kind, resizable: opts.Resizable, rateStale: true,
+		kind: opts.Kind, modality: opts.Modal, resizable: opts.Resizable, rateStale: true,
 		mapping:   x11MappingState{generation: 1, pendingState: initState},
 		occlusion: x11OcclusionState{composited: p.composited},
 	}
@@ -223,16 +232,27 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 	w.SetTitle(opts.Title)
 	w.initDecoration(opts)
 	w.createIC()
+	if parent != nil {
+		w.attachToParentModel(parent)
+	}
+	w.applyWindowRoleHints()
 	restoreStr := ""
 	if _, ok := decodeX11Placement(opts.Placement); ok {
 		w.placement.pending = opts.Placement
 		restoreStr = opts.Placement
 	}
+	w.needsInitialCenter = parent != nil && restoreStr == ""
 	if opts.Hidden {
 		w.hidden = true
 		w.occlusion.hidden = true
 	}
 	_, initWork, initFrame := w.applyRestorePlacementBeforeShow(restoreStr)
+	if !w.hidden && w.needsInitialCenter {
+		w.needsInitialCenter = false
+		if posWork, ok := w.centerOverParentBeforeMap(initFrame); ok {
+			initWork = posWork
+		}
+	}
 	w.reconcileHintsWith(initWork, initFrame)
 	if !w.hidden {
 		w.mapping.phase = x11MapMapping
@@ -706,7 +726,7 @@ func (w *window) SetMaximized(maximized bool) {
 	if w.closed || w.hidden || w.panel != nil || w.state == platform.WindowStateMinimized {
 		return
 	}
-	if maximized && (!w.resizable || w.kind == platform.WindowKindDialog || w.kind == platform.WindowKindUtility) {
+	if maximized && (w.modalBlocked || !w.resizable || w.kind == platform.WindowKindDialog || w.kind == platform.WindowKindUtility) {
 		return
 	}
 	if w.queueMappingIntent(&w.mapping.pendingMax, maximized) {
@@ -752,7 +772,7 @@ func (w *window) SetFullScreen(fullScreen bool) {
 	if w.closed || w.hidden || w.panel != nil || w.state == platform.WindowStateMinimized {
 		return
 	}
-	if fullScreen && (w.kind == platform.WindowKindDialog || w.kind == platform.WindowKindUtility) {
+	if fullScreen && (w.modalBlocked || w.kind == platform.WindowKindDialog || w.kind == platform.WindowKindUtility) {
 		return
 	}
 	if w.queueMappingIntent(&w.mapping.pendingFS, fullScreen) {
@@ -1175,11 +1195,20 @@ func (w *window) finishActivateMap() {
 		return
 	}
 	p, gen := w.p, w.mapping.generation
+	w.applyWindowRoleHints()
 	restoreStr := w.placement.pending
 	if restoreStr == "" {
 		restoreStr = w.placement.saved
 	}
 	sizeChanged, work, frame := w.applyRestorePlacementBeforeShow(restoreStr)
+	if w.needsInitialCenter {
+		w.needsInitialCenter = false
+		if restoreStr == "" {
+			if posWork, ok := w.centerOverParentBeforeMap(frame); ok {
+				work = posWork
+			}
+		}
+	}
 	if w.mapping.pendingState == platform.WindowStateMaximized && w.currentSize != w.normalGeom {
 		w.pendingResize = x11PendingResize{}
 		p.x.resizeWindow(p.dpy, w.id, w.normalGeom.w, w.normalGeom.h)
@@ -1196,6 +1225,7 @@ func (w *window) finishActivateMap() {
 	w.mapWithSerial()
 	p.x.raiseWindow(p.dpy, w.id)
 	w.sendWindowManagerMessage(p.atoms.netActiveWindow, [5]int64{1}) // source: application
+	w.fallbackFocusIfUnmanaged()
 }
 
 // Activate implements platform.Window: it maps the window, which shows a
@@ -1236,11 +1266,14 @@ func (w *window) Activate() {
 	p.x.mapWindow(p.dpy, w.id)
 	p.x.raiseWindow(p.dpy, w.id)
 	w.sendWindowManagerMessage(p.atoms.netActiveWindow, [5]int64{1}) // source: application
+	w.fallbackFocusIfUnmanaged()
 }
 
 // Minimize requests ICCCM IconicState (the same message as XIconifyWindow).
 func (w *window) Minimize() {
-	if w.closed || w.hidden || !w.isMapped() {
+	if w.closed || w.hidden || !w.isMapped() ||
+		w.modalBlocked || w.modality != platform.WindowModalityNone ||
+		w.kind == platform.WindowKindDialog || w.kind == platform.WindowKindUtility {
 		return
 	}
 	w.prepareStateTransition()
@@ -1249,7 +1282,7 @@ func (w *window) Minimize() {
 
 // ToggleMaximize flips maximized state via SetMaximized using the directional intent.
 func (w *window) ToggleMaximize() {
-	if w.closed || w.hidden || !w.isMapped() || !w.resizable ||
+	if w.closed || w.hidden || !w.isMapped() || w.modalBlocked || !w.resizable ||
 		w.kind == platform.WindowKindDialog || w.kind == platform.WindowKindUtility {
 		return
 	}
@@ -1381,6 +1414,7 @@ func (w *window) Hide() {
 func (w *window) retire() {
 	p := w.p
 	w.closed = true
+	w.detachTreeOnClose()
 	w.leaveExternalDrag()
 	w.mapping.pendingMax = 0
 	w.mapping.pendingFS = 0

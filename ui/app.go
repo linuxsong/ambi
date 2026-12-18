@@ -175,6 +175,7 @@ type App struct {
 	gpuErrorDialogOff     bool
 	gpuErrorDialogShown   bool
 	inReportError         bool
+	debugLayoutWarned     string
 
 	// appProfile is the AMBI_PROFILE session (profile_on.go); empty in
 	// default builds.

@@ -6,7 +6,7 @@
 [![CI](https://github.com/linuxsong/ambi/actions/workflows/ci.yml/badge.svg)](https://github.com/linuxsong/ambi/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**A GPU-accelerated UI framework for Go. Developer-friendly. Agent-native by design.**
+**A GPU-accelerated UI framework for Go.**
 
 Cross-platform apps with native accessibility and a built-in agent protocol: GPUI-style retained views and fluent styling API, pure-Go Taffy flexbox and CSS Grid layout, `wgpu-native` rendering via `purego` (no cgo on desktop), and native windows, IME, and accessibility. Humans, AI agents, and headless tests share the same semantic tree and action model.
 
@@ -39,7 +39,7 @@ type Counter struct{ count int }
 
 func (c *Counter) Render(cx *ui.Cx) ui.Element {
 	return ui.Div().Column().Gap(12).Padding(24).AlignItems(ui.Center).JustifyContent(ui.Center).
-		Child(ui.Text(fmt.Sprintf("Count: %d", c.count)).FontSize(28).Bold()).
+		Child(ui.Text(fmt.Sprintf("Count: %d", c.count)).TextRole(ui.TextRoleDisplay)).
 		Child(ui.Div().Row().Gap(8).
 			Child(ui.Button("dec", "−").OnClick(func(cx *ui.Cx) { c.count-- })).
 			Child(ui.Button("inc", "Increment").Primary().OnClick(func(cx *ui.Cx) { c.count++ })))

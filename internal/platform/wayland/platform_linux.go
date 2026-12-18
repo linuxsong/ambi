@@ -34,6 +34,7 @@ type Platform struct {
 	clipboardState
 	cursorState
 	activationState
+	xdgForeignState
 	pendingOutbound map[*pendingOutboundItem]struct{}
 	identity        platform.AppIdentity
 	client          *client
@@ -187,6 +188,15 @@ func (p *Platform) registryEvent(op uint32, args []uintptr) {
 					break
 				}
 			}
+		case "zxdg_exporter_v2":
+			if p.xdgExporterID == id {
+				if p.xdgExporter != 0 && !p.skipNativeCleanup() {
+					p.release(p.xdgExporter, 0)
+				}
+				p.xdgExporter = 0
+				p.xdgExporterID = 0
+				p.cancelWindowExports(nil, false)
+			}
 		case "wp_fifo_manager_v1":
 			p.err = errors.New("wayland: compositor withdrew FIFO presentation support")
 		}
@@ -245,6 +255,9 @@ func (p *Platform) registryEvent(op uint32, args []uintptr) {
 		}
 	case "zxdg_decoration_manager_v1":
 		p.decorations = p.bind(id, name, version)
+	case "zxdg_exporter_v2":
+		p.xdgExporterID = id
+		p.xdgExporter = p.bind(id, name, 1)
 	case "wp_presentation":
 		p.presentation = p.bind(id, name, version)
 		if p.presentation != 0 {
@@ -537,6 +550,8 @@ func (p *Platform) shutdown() {
 		w.Close()
 	}
 	p.cancelPendingExternalActivations()
+	p.cancelPendingExports()
+	p.releaseAllActiveExports()
 	p.flushPendingOutbound()
 	p.finishClipboard()
 	if p.wpe != nil {
@@ -544,6 +559,8 @@ func (p *Platform) shutdown() {
 		p.wpe = nil
 	}
 	p.cancelPendingExternalActivations()
+	p.cancelPendingExports()
+	p.releaseAllActiveExports()
 	p.flushPendingOutbound()
 	skipNativeCleanup := p.skipNativeCleanup()
 	if p.input != nil {

@@ -376,27 +376,14 @@ func (a *App) syncModalState() {
 		}
 	}()
 
+	converged := false
 	var replay map[*windowRuntime]bool
 	for range 16 {
 		a.syncModalAgain = false
 		pendingReplay := replay
 		replay = nil
 
-		modalCount := 0
-		ownedFileCount := 0
-		for _, w := range a.windows {
-			if w.isClosingOrClosed() {
-				continue
-			}
-			if !w.hidden && w.modality != WindowModalityNone && !(w.modality == WindowModalityWindow && w.hasHiddenModalAncestor()) {
-				modalCount++
-			}
-			if w.modalFilePanels > 0 {
-				ownedFileCount += w.modalFilePanels
-			}
-		}
-		a.modalWindows = modalCount
-		a.ownedModalFilePanels = ownedFileCount
+		a.recomputeModalCounts()
 
 		type modalRevoked struct {
 			w       *windowRuntime
@@ -557,8 +544,12 @@ func (a *App) syncModalState() {
 		}
 
 		if !a.syncModalAgain && len(replay) == 0 {
+			converged = true
 			break
 		}
+	}
+	if !converged {
+		a.finalizeModalUnblocks()
 	}
 	completed = true
 	a.syncingModal = false
@@ -566,27 +557,63 @@ func (a *App) syncModalState() {
 	a.drainPendingPlatformHides()
 }
 
+func (a *App) recomputeModalCounts() {
+	modalCount := 0
+	ownedFileCount := 0
+	for _, w := range a.windows {
+		if w.isClosingOrClosed() {
+			continue
+		}
+		if !w.hidden && w.modality != WindowModalityNone && (w.modality != WindowModalityWindow || !w.hasHiddenModalAncestor()) {
+			modalCount++
+		}
+		if w.modalFilePanels > 0 {
+			ownedFileCount += w.modalFilePanels
+		}
+	}
+	a.modalWindows = modalCount
+	a.ownedModalFilePanels = ownedFileCount
+}
+
+func (a *App) finalizeModalUnblocks() {
+	for {
+		a.recomputeModalCounts()
+		var runtimes []*windowRuntime
+		a.eachRuntime(func(w *windowRuntime) {
+			if !w.closed {
+				runtimes = append(runtimes, w)
+			}
+		})
+		progressed := false
+		for _, w := range runtimes {
+			if w.closed || !w.modalBlocked || w.isModalBlocked() {
+				continue
+			}
+			progressed = true
+			w.modalBlocked = false
+			if mw, ok := w.plat.(platform.ModalWindow); ok {
+				mw.SetModalBlocked(false)
+			}
+			if !w.isClosingOrClosed() && !w.isModalBlocked() && a.gpuState != gpuStateFatal {
+				w.restoreAfterModalUnblock()
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	a.recomputeModalCounts()
+}
+
 func (a *App) drainPendingPlatformHides() {
-	if len(a.pendingPlatformHides) == 0 {
-		return
-	}
-	completed := false
-	defer func() {
-		if !completed {
-			clear(a.pendingPlatformHides)
-			a.pendingPlatformHides = nil
-		}
-	}()
 	for len(a.pendingPlatformHides) > 0 {
-		item := a.pendingPlatformHides[0]
-		a.pendingPlatformHides[0] = pendingHideWindow{}
-		a.pendingPlatformHides = a.pendingPlatformHides[1:]
-		if len(a.pendingPlatformHides) == 0 {
-			a.pendingPlatformHides = nil
+		batch := a.pendingPlatformHides
+		a.pendingPlatformHides = nil
+		for i, item := range batch {
+			batch[i] = pendingHideWindow{}
+			item.rt.finishHidePlatform(item.hideGen)
 		}
-		item.rt.finishHidePlatform(item.hideGen)
 	}
-	completed = true
 }
 
 func (w *windowRuntime) retireModalStage1() teardownPlan {

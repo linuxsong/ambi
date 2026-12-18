@@ -3742,79 +3742,333 @@ func TestWindowModalHideAsyncCloseBeforePlatformHide(t *testing.T) {
 	parent.Close()
 }
 
-func TestWindowModalHideCancelWebPopupsReentrancy(t *testing.T) {
-	for _, cancelCtxMenu := range []bool{false, true} {
-		name := "option_popup_reenter"
-		if cancelCtxMenu {
-			name = "context_popup_reenter"
+func runHideCancelWebPopupReentrancy(t *testing.T, cancelCtxMenu bool) {
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+
+	win := app.OpenWindow(WindowOptions{Title: "WebHostWin"}, newView(func(*Cx) Element {
+		return Div().ID("root").Width(400).Height(300).Column().Child(
+			WebView("wv1").Width(200).Height(120),
+			WebView("wv2").Width(200).Height(120),
+		)
+	}))
+	win.rt.produceFrame(true)
+
+	const (
+		wv1ID = "root/wv1"
+		wv2ID = "root/wv2"
+	)
+	st1 := win.rt.hosts[wv1ID]
+	st2 := win.rt.hosts[wv2ID]
+	if st1 == nil || st2 == nil {
+		t.Fatalf("failed to mount web hosts: st1=%v st2=%v", st1 != nil, st2 != nil)
+	}
+
+	wPlat := win.rt.plat.(*modalTestWindow)
+	fired := false
+	wPlat.onHostCommand = func(id string, cmd platform.WebViewCommand) {
+		if id == wv1ID && !fired && cmd.ReqID > 0 {
+			fired = true
+			win.Activate()
 		}
-		t.Run(name, func(t *testing.T) {
-			plat := &modalTestPlatform{}
-			app := newApp(plat, nil)
-			app.SetQuitOnLastWindowClosed(false)
+	}
 
-			win := app.OpenWindow(WindowOptions{Title: "WebHostWin"}, newView(func(*Cx) Element {
-				return Div().ID("root").Width(400).Height(300).Column().Child(
-					WebView("wv1").Width(200).Height(120),
-					WebView("wv2").Width(200).Height(120),
-				)
-			}))
-			win.rt.produceFrame(true)
+	st1.ctxMenu = &webContextPopup{reqID: 102, ms: &menuState{open: true}}
+	st2.optMenu = &webOptionPopup{reqID: 201}
+	wantFocus := wv1ID + "/menu"
+	if !cancelCtxMenu {
+		st1.optMenu = &webOptionPopup{reqID: 101}
+		wantFocus = wv1ID + "/options"
+	}
+	win.rt.focus = wantFocus
 
-			const (
-				wv1ID = "root/wv1"
-				wv2ID = "root/wv2"
-			)
-			st1 := win.rt.hosts[wv1ID]
-			st2 := win.rt.hosts[wv2ID]
-			if st1 == nil || st2 == nil {
-				t.Fatalf("failed to mount web hosts: st1=%v st2=%v", st1 != nil, st2 != nil)
-			}
+	plat.events = nil
+	if win.rt.needsFrame {
+		t.Fatal("expected needsFrame=false before Hide")
+	}
+	win.Hide()
 
-			wPlat := win.rt.plat.(*modalTestWindow)
-			fired := false
-			wPlat.onHostCommand = func(id string, cmd platform.WebViewCommand) {
-				if id == wv1ID && !fired && cmd.ReqID > 0 {
-					fired = true
-					win.Activate()
-				}
-			}
+	if !fired {
+		t.Fatal("HostCommand did not fire during web popup cancellation")
+	}
+	if !win.Visible() || wPlat.hidden || countModalTestEvent(plat.events, "hide:WebHostWin") != 0 {
+		t.Fatalf("window was not preserved on HostCommand Activate: vis=%v platHidden=%v events=%v",
+			win.Visible(), wPlat.hidden, plat.events)
+	}
+	if !win.rt.needsFrame {
+		t.Fatal("expected needsFrame=true after HostCommand Activate early return to avoid ghost popup")
+	}
+	if win.rt.focus != wantFocus {
+		t.Fatalf("focus clobbered after Activate reentrancy: got %q, want %q", win.rt.focus, wantFocus)
+	}
+	if len(wPlat.hostCmds) != 1 {
+		t.Fatalf("continued sending host commands after Activate reentrancy: count=%d cmds=%+v",
+			len(wPlat.hostCmds), wPlat.hostCmds)
+	}
+	if st2.optMenu == nil || st2.optMenu.answered {
+		t.Fatalf("subsequent host wv2 popup was unexpectedly canceled: %+v", st2.optMenu)
+	}
+	if !cancelCtxMenu && (st1.ctxMenu == nil || st1.ctxMenu.answered) {
+		t.Fatalf("same-host ctxMenu was unexpectedly canceled after optMenu reentrancy: %+v", st1.ctxMenu)
+	}
 
-			st1.ctxMenu = &webContextPopup{reqID: 102, ms: &menuState{open: true}}
-			st2.optMenu = &webOptionPopup{reqID: 201}
-			wantFocus := wv1ID + "/menu"
-			if !cancelCtxMenu {
-				st1.optMenu = &webOptionPopup{reqID: 101}
-				wantFocus = wv1ID + "/options"
-			}
-			win.rt.focus = wantFocus
+	wPlat.onHostCommand = nil
+	win.Close()
+}
 
-			plat.events = nil
-			win.Hide()
-
-			if !fired {
-				t.Fatal("HostCommand did not fire during web popup cancellation")
-			}
-			if !win.Visible() || wPlat.hidden || countModalTestEvent(plat.events, "hide:WebHostWin") != 0 {
-				t.Fatalf("window was not preserved on HostCommand Activate: vis=%v platHidden=%v events=%v",
-					win.Visible(), wPlat.hidden, plat.events)
-			}
-			if win.rt.focus != wantFocus {
-				t.Fatalf("focus clobbered after Activate reentrancy: got %q, want %q", win.rt.focus, wantFocus)
-			}
-			if len(wPlat.hostCmds) != 1 {
-				t.Fatalf("continued sending host commands after Activate reentrancy: count=%d cmds=%+v",
-					len(wPlat.hostCmds), wPlat.hostCmds)
-			}
-			if st2.optMenu == nil || st2.optMenu.answered {
-				t.Fatalf("subsequent host wv2 popup was unexpectedly canceled: %+v", st2.optMenu)
-			}
-			if !cancelCtxMenu && (st1.ctxMenu == nil || st1.ctxMenu.answered) {
-				t.Fatalf("same-host ctxMenu was unexpectedly canceled after optMenu reentrancy: %+v", st1.ctxMenu)
-			}
-
-			wPlat.onHostCommand = nil
-			win.Close()
+func TestWindowModalHideCancelWebPopupsReentrancy(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		cancelCtxMenu bool
+	}{
+		{name: "option_popup_reenter", cancelCtxMenu: false},
+		{name: "context_popup_reenter", cancelCtxMenu: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runHideCancelWebPopupReentrancy(t, tc.cancelCtxMenu)
 		})
 	}
+}
+
+func runSyncMaxIterChain17(t *testing.T) {
+	const pairCount = 17
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+
+	parents := make([]*Window, pairCount)
+	modals := make([]*Window, pairCount)
+	pNames := make([]string, pairCount)
+	mNames := make([]string, pairCount)
+	for i := range pairCount {
+		pNames[i] = fmt.Sprintf("ChainP%d", i)
+		mNames[i] = fmt.Sprintf("ChainM%d", i)
+		parents[i] = app.OpenWindow(WindowOptions{Title: pNames[i]}, emptyView())
+		modals[i] = app.OpenWindow(WindowOptions{
+			Title: mNames[i], Parent: parents[i], Kind: WindowKindDialog, Modal: WindowModalityWindow,
+		}, emptyView())
+	}
+	for i := range pairCount - 1 {
+		nextModal := modals[i+1]
+		pPlat := parents[i].rt.plat.(*modalTestWindow)
+		fired := false
+		pPlat.onSetModalBlocked = func(blocked bool) {
+			if blocked || fired {
+				return
+			}
+			fired = true
+			nextModal.Hide()
+		}
+	}
+
+	plat.events = nil
+	modals[0].Hide()
+
+	if app.modalWindows != 0 || len(app.pendingPlatformHides) != 0 || app.syncingModal {
+		t.Fatalf("17-pair chain left stale modal state: modalWindows=%d pending=%d syncing=%v",
+			app.modalWindows, len(app.pendingPlatformHides), app.syncingModal)
+	}
+	for i := range pairCount {
+		if modals[i].Visible() || parents[i].rt.modalBlocked || parents[i].rt.isModalBlocked() {
+			t.Fatalf("pair %d did not settle: modalVis=%v pModalBlocked=%v pIsBlocked=%v",
+				i, modals[i].Visible(), parents[i].rt.modalBlocked, parents[i].rt.isModalBlocked())
+		}
+		unblockIdx := slices.Index(plat.events, "blocked:"+pNames[i]+"=false")
+		hideIdx := slices.Index(plat.events, "hide:"+mNames[i])
+		if unblockIdx < 0 || hideIdx < 0 || unblockIdx >= hideIdx {
+			t.Fatalf("pair %d violated unblock-before-hide: unblock=%d hide=%d events=%v",
+				i, unblockIdx, hideIdx, plat.events)
+		}
+	}
+	for _, p := range parents {
+		p.Close()
+	}
+}
+
+func runSyncMaxIterOscillation(t *testing.T) {
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+
+	winP := app.OpenWindow(WindowOptions{Title: "P"}, emptyView())
+	winM1 := app.OpenWindow(WindowOptions{
+		Title: "M1", Parent: winP, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+
+	pPlat := winP.rt.plat.(*modalTestWindow)
+	oscillations := 0
+	pPlat.onSetModalBlocked = func(blocked bool) {
+		if oscillations >= 16 {
+			return
+		}
+		oscillations++
+		if !blocked {
+			winM1.Activate()
+			return
+		}
+		winM1.Hide()
+	}
+
+	plat.events = nil
+	winM1.Hide()
+
+	if oscillations != 16 {
+		t.Fatalf("expected 16 oscillations to exhaust loop, got %d", oscillations)
+	}
+	if app.modalWindows != 0 || len(app.pendingPlatformHides) != 0 || app.syncingModal {
+		t.Fatalf("oscillation left stale app state: modalWindows=%d pending=%d syncing=%v",
+			app.modalWindows, len(app.pendingPlatformHides), app.syncingModal)
+	}
+	if winM1.Visible() || winP.rt.modalBlocked || winP.rt.isModalBlocked() {
+		t.Fatalf("oscillation left blocked ancestor or visible modal: m1=%v pBlk=%v pIsBlk=%v",
+			winM1.Visible(), winP.rt.modalBlocked, winP.rt.isModalBlocked())
+	}
+	if lastIdx(plat.events, "blocked:P=false") < 0 ||
+		lastIdx(plat.events, "hide:M1") < 0 ||
+		lastIdx(plat.events, "blocked:P=false") >= lastIdx(plat.events, "hide:M1") ||
+		countModalTestEvent(plat.events, "hide:M1") != 1 {
+		t.Fatalf("final unblock did not precede final hide after exhaustion: events=%v", plat.events)
+	}
+	winP.Close()
+}
+
+func lastIdx(items []string, target string) int {
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i] == target {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestWindowModalHideSyncMaxIterFinalizeUnblocks(t *testing.T) {
+	t.Run("Chain17_FinalizesAllUnblocksBeforePlatformHide", runSyncMaxIterChain17)
+	t.Run("TwoWindowOscillationExhausts16_ConvergesCleanly", runSyncMaxIterOscillation)
+}
+
+type drainModalSetup struct {
+	app                    *App
+	p1, m1, p2, c2, p3, m3 *Window
+}
+
+func setupThreeModalPairsForDrain(plat *modalTestPlatform) drainModalSetup {
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+	p1 := app.OpenWindow(WindowOptions{Title: "DrainP1"}, emptyView())
+	m1 := app.OpenWindow(WindowOptions{
+		Title: "DrainM1", Parent: p1, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	p2 := app.OpenWindow(WindowOptions{Title: "DrainP2"}, emptyView())
+	c2 := app.OpenWindow(WindowOptions{
+		Title: "DrainC2", Parent: p2, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	p3 := app.OpenWindow(WindowOptions{Title: "DrainP3"}, emptyView())
+	m3 := app.OpenWindow(WindowOptions{
+		Title: "DrainM3", Parent: p3, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	return drainModalSetup{app: app, p1: p1, m1: m1, p2: p2, c2: c2, p3: p3, m3: m3}
+}
+
+func runDrainPendingInnerSyncNoHijack(t *testing.T) {
+	plat := &modalTestPlatform{}
+	s := setupThreeModalPairsForDrain(plat)
+
+	p1Plat := s.p1.rt.plat.(*modalTestWindow)
+	p2Plat := s.p2.rt.plat.(*modalTestWindow)
+	firedP1, firedP2 := false, false
+	p1Plat.onSetModalBlocked = func(blocked bool) {
+		if blocked || firedP1 {
+			return
+		}
+		firedP1 = true
+		s.p2.Hide()
+	}
+	p2Plat.onHide = func() {
+		if firedP2 {
+			return
+		}
+		firedP2 = true
+		s.m3.Hide()
+	}
+
+	plat.events = nil
+	s.m1.Hide()
+
+	if !firedP1 || !firedP2 {
+		t.Fatalf("callbacks did not fire: p1=%v p2=%v", firedP1, firedP2)
+	}
+	if s.p2.Visible() || s.c2.Visible() || s.m3.Visible() || s.m1.Visible() {
+		t.Fatalf("windows remained visible: p2=%v c2=%v m3=%v m1=%v",
+			s.p2.Visible(), s.c2.Visible(), s.m3.Visible(), s.m1.Visible())
+	}
+	hideP2 := slices.Index(plat.events, "hide:DrainP2")
+	unblockP3 := slices.Index(plat.events, "blocked:DrainP3=false")
+	hideM3 := slices.Index(plat.events, "hide:DrainM3")
+	hideC2 := slices.Index(plat.events, "hide:DrainC2")
+	if hideP2 < 0 || unblockP3 < 0 || hideM3 < 0 || hideC2 < 0 ||
+		hideP2 >= unblockP3 || unblockP3 >= hideM3 || hideM3 >= hideC2 ||
+		countModalTestEvent(plat.events, "hide:DrainC2") != 1 {
+		t.Fatalf("inner syncModalState hijacked or misordered remaining C2: events=%v", plat.events)
+	}
+	s.p1.Close()
+	s.p2.Close()
+	s.p3.Close()
+}
+
+func runDrainPendingInnerPanicRecoveredPreservesChild(t *testing.T) {
+	plat := &modalTestPlatform{}
+	s := setupThreeModalPairsForDrain(plat)
+
+	p1Plat := s.p1.rt.plat.(*modalTestWindow)
+	p2Plat := s.p2.rt.plat.(*modalTestWindow)
+	p3Plat := s.p3.rt.plat.(*modalTestWindow)
+	var recovered any
+	firedP1, firedP2 := false, false
+	p1Plat.onSetModalBlocked = func(blocked bool) {
+		if blocked || firedP1 {
+			return
+		}
+		firedP1 = true
+		s.p2.Hide()
+	}
+	p3Plat.onSetModalBlocked = func(blocked bool) {
+		if !blocked {
+			panic("inner sync boom")
+		}
+	}
+	p2Plat.onHide = func() {
+		if firedP2 {
+			return
+		}
+		firedP2 = true
+		defer func() {
+			recovered = recover()
+		}()
+		s.m3.Hide()
+	}
+
+	plat.events = nil
+	s.m1.Hide()
+
+	if recovered == nil {
+		t.Fatal("expected inner syncModalState panic to be recovered")
+	}
+	if s.c2.Visible() || countModalTestEvent(plat.events, "hide:DrainC2") != 1 {
+		t.Fatalf("inner panic clobbered outer C2 hide: vis=%v hides=%d events=%v",
+			s.c2.Visible(), countModalTestEvent(plat.events, "hide:DrainC2"), plat.events)
+	}
+	if s.app.syncingModal || len(s.app.pendingPlatformHides) != 0 || s.p1.rt.modalBlocked || s.p2.rt.modalBlocked {
+		t.Fatalf("post-panic app state broken: syncing=%v pending=%d p1Blk=%v p2Blk=%v",
+			s.app.syncingModal, len(s.app.pendingPlatformHides), s.p1.rt.modalBlocked, s.p2.rt.modalBlocked)
+	}
+	p3Plat.onSetModalBlocked = nil
+	s.p1.Close()
+	s.p2.Close()
+	s.p3.Close()
+}
+
+func TestWindowModalHideDrainPendingReentrancyAndPanicRecovery(t *testing.T) {
+	t.Run("InnerSyncModalDoesNotHijackRemainingSubtree", runDrainPendingInnerSyncNoHijack)
+	t.Run("InnerSyncModalPanicRecoveredPreservesRemainingSubtree", runDrainPendingInnerPanicRecoveredPreservesChild)
 }

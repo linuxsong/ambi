@@ -124,6 +124,17 @@ func (w *windowRuntime) answerWebOptionPopupWith(st *hostState, op *webOptionPop
 	w.answerWebOptionPopupWhile(st, op, ok, index, restoreFocus, replySink, nil)
 }
 
+func (w *windowRuntime) markWebPopupDirty() {
+	if w.isClosingOrClosed() {
+		return
+	}
+	if w.hidden {
+		w.markDirtyNoFrame()
+	} else {
+		w.markDirty()
+	}
+}
+
 func (w *windowRuntime) answerWebOptionPopupWhile(st *hostState, op *webOptionPopup, ok bool, index int, restoreFocus bool, replySink *[]pendingHostReply, keepGoing func() bool) {
 	if st == nil || op == nil || op.answered {
 		return
@@ -144,20 +155,15 @@ func (w *windowRuntime) answerWebOptionPopupWhile(st *hostState, op *webOptionPo
 		} else {
 			w.sendHostCommand(st.id, cmd)
 			if keepGoing != nil && !keepGoing() {
+				w.markWebPopupDirty()
 				return
 			}
 		}
 	}
-	if !w.closed && restoreFocus && onOrIn(w.focus, joinID(st.id, "options")) {
+	if !w.isClosingOrClosed() && restoreFocus && onOrIn(w.focus, joinID(st.id, "options")) {
 		w.setFocus(st.id, false)
 	}
-	if !w.closed {
-		if w.hidden {
-			w.markDirtyNoFrame()
-		} else {
-			w.markDirty()
-		}
-	}
+	w.markWebPopupDirty()
 }
 
 func (w *windowRuntime) answerWebContextPopup(st *hostState, cp *webContextPopup, ok bool, action uint32, restoreFocus bool) {
@@ -193,20 +199,15 @@ func (w *windowRuntime) answerWebContextPopupWhile(st *hostState, cp *webContext
 		} else {
 			w.sendHostCommand(st.id, cmd)
 			if keepGoing != nil && !keepGoing() {
+				w.markWebPopupDirty()
 				return
 			}
 		}
 	}
-	if !w.closed && restoreFocus && onOrIn(w.focus, joinID(st.id, "menu")) {
+	if !w.isClosingOrClosed() && restoreFocus && onOrIn(w.focus, joinID(st.id, "menu")) {
 		w.setFocus(st.id, false)
 	}
-	if !w.closed {
-		if w.hidden {
-			w.markDirtyNoFrame()
-		} else {
-			w.markDirty()
-		}
-	}
+	w.markWebPopupDirty()
 }
 
 // cancelWebPopups cancels any open page option menu or context menu on st.

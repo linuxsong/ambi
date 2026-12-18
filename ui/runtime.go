@@ -1259,6 +1259,7 @@ func (a *App) shutdown() {
 			w.cancelContext()
 			w.closed = true
 			w.resetPathDerivedCache()
+			w.discardPaths()
 			w.clearFrameCallbacks()
 			w.dropRefs()
 			w.app.removeWindowActions(w)
@@ -2332,6 +2333,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.cancelContext()
 	w.closed = true
 	w.resetPathDerivedCache()
+	w.discardPaths()
 	w.clearFrameCallbacks()
 	w.detachFromParent()
 	clear(w.children)

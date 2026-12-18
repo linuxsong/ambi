@@ -1309,6 +1309,7 @@ func (p *Painter) draw(o *paint.Operation) {
 		if !t.Empty() {
 			if img = paint.RasterizeClipped(s, t, o.Paint, o.ClipPolys); img != nil {
 				c.rasters++
+				c.gradientRasters++
 			}
 		}
 		// An empty outline is cached too, so it is not computed again.
@@ -1340,6 +1341,33 @@ func gradientImageKey(o *paint.Operation, vis image.Rectangle) uint64 {
 	return h.sum()
 }
 
+func shiftClipPolys(polys [][]paint.Pt, dx, dy float64) [][]paint.Pt {
+	out := make([][]paint.Pt, len(polys))
+	for i, poly := range polys {
+		cp := make([]paint.Pt, len(poly))
+		for j, pt := range poly {
+			cp[j] = paint.Pt{X: pt.X + dx, Y: pt.Y + dy}
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func rebuildTilesGeometry(o *paint.Operation, shift image.Point) (*paint.Shape, [][]paint.Pt, bool) {
+	op := *o
+	op.Transform.DX -= float64(shift.X)
+	op.Transform.DY -= float64(shift.Y)
+	s, ok := op.Shape()
+	if !ok {
+		return nil, nil, false
+	}
+	clips := o.ClipPolys
+	if len(clips) > 0 && shift != (image.Point{}) {
+		clips = shiftClipPolys(clips, -float64(shift.X), -float64(shift.Y))
+	}
+	return s, clips, true
+}
+
 // drawTiles draws the visible tiles of a solid fill or stroke.
 func (p *Painter) drawTiles(c *pathCache, o *paint.Operation, lo, hi paint.Pt, vis image.Rectangle) {
 	anchor, ok := paint.TileRegion(lo, hi)
@@ -1363,12 +1391,22 @@ func (p *Painter) drawTiles(c *pathCache, o *paint.Operation, lo, hi paint.Pt, v
 	d := anchor.Min.Sub(e.tiles.Region().Min)
 	col := o.Paint.Color
 	col.A *= p.opacity
-	n := e.tiles.Draw(vis.Sub(d), func(i int, at image.Point, m *image.Alpha) {
+	n, rebuilt := e.tiles.DrawOrRebuild(vis.Sub(d), func() (*paint.Shape, [][]paint.Pt, bool) {
+		return rebuildTilesGeometry(o, d)
+	}, func(i int, at image.Point, m *image.Alpha) {
 		at = at.Add(d)
 		p.sc.AddMask(scene.Mask{X: float32(at.X), Y: float32(at.Y), Src: m, Key: paint.TileKey(key, i), Color: col})
 	})
-	if n > 0 {
-		c.rasters += n
+	if rebuilt {
+		c.outlines++
+		c.gridRebuilds++
+	}
+	if n > 0 || rebuilt {
+		if n > 0 {
+			c.rasters += n
+			c.tileRasters += n
+		}
+		c.touchGrid(e)
 		c.resize(e)
 	}
 }
@@ -2149,46 +2187,73 @@ func (b *builder) paintCanvas(sc *scene.Scene, n *node, opacity float32) {
 const pathKeyBit = 1 << 62
 
 const (
-	pathCacheBudget  = 64 << 20 // bytes of cached path pixels per window
-	pathCacheMaxIdle = 600      // frames an unused entry survives
+	pathCacheBudget      = 64 << 20 // bytes of cached path pixels per window
+	pathCacheGridBudget  = 32 << 20 // soft budget for regenerable Tiles geometry indices
+	pathCacheMaxIdle     = 600      // frames an unused entry survives
+	pathCacheGridMaxIdle = 60       // idle frames before releasing regenerable Tiles geometry
 )
 
 // pathCache keeps the pixels of rasterized paths by content key, least
 // recently used first out, so frames that redraw the same paths reuse
-// them. The scene always carries the pixels, so the renderer can upload
-// them again after evicting its texture or losing its device.
+// them. Regenerable Tiles geometry indices are tracked under a separate
+// budget and idle window so unfinished paths cannot starve pixel caching.
+// The scene always carries the pixels, so the renderer can upload them again
+// after evicting its texture or losing its device.
 type pathCache struct {
-	entries  map[uint64]*pathEntry
-	lru      list.List // of *pathEntry; front is the most recently used
-	bytes    int
-	frame    uint64 // paint passes so far
-	rasters  int    // images and tiles rasterized so far (tests)
-	outlines int    // outlines computed (flattened and filled or stroked) so far (tests)
+	entries         map[uint64]*pathEntry
+	lru             list.List // of *pathEntry; front is the most recently used
+	gridLRU         list.List // of *pathEntry with live Tiles geometry; front has newest gridUsed
+	pixelBytes      int
+	gridBytes       int
+	frame           uint64 // paint passes so far
+	rasters         int    // images and tiles rasterized so far (tests)
+	gradientRasters int    // gradient images rasterized so far
+	tileRasters     int    // coverage tiles rasterized so far
+	outlines        int    // outlines computed (flattened and filled or stroked) so far (tests)
+	evictions       int    // entries dropped from pixel LRU
+	gridReleases    int    // regenerable Tiles geometries released while retaining masks
+	gridRebuilds    int    // released Tiles geometries rebuilt on cold tile exposure
 }
 
 // pathEntry holds the tiles of a solid fill or stroke, or the image of a
 // gradient fill.
 type pathEntry struct {
-	key   uint64
-	tiles *paint.Tiles
-	img   *image.RGBA // nil when the outline covers no pixel
-	off   image.Point // of img within the keyed region
-	size  int         // bytes counted in pathCache.bytes
-	used  uint64      // frame of the last use
-	elem  *list.Element
+	key       uint64
+	tiles     *paint.Tiles
+	img       *image.RGBA // nil when the outline covers no pixel
+	off       image.Point // of img within the keyed region
+	pixelSize int         // bytes counted in pathCache.pixelBytes
+	gridSize  int         // bytes counted in pathCache.gridBytes
+	used      uint64      // frame of the last use
+	gridUsed  uint64      // frame when Tiles was created or rasterized cold tiles
+	elem      *list.Element
+	gridElem  *list.Element
 }
 
-func (e *pathEntry) bytes() int {
+func (e *pathEntry) pixelBytes() int {
 	switch {
 	case e.tiles != nil:
-		return e.tiles.Bytes()
+		return e.tiles.PixelBytes()
 	case e.img != nil:
 		return len(e.img.Pix)
 	}
 	return 0
 }
 
+func (e *pathEntry) geometryBytes() int {
+	if e.tiles != nil {
+		return e.tiles.GeometryBytes()
+	}
+	return 0
+}
+
+func (e *pathEntry) bytes() int {
+	return e.pixelBytes() + e.geometryBytes()
+}
+
 func newPathCache() *pathCache { return &pathCache{entries: map[uint64]*pathEntry{}} }
+
+func (c *pathCache) totalBytes() int { return c.pixelBytes + c.gridBytes }
 
 func (c *pathCache) get(key uint64) *pathEntry {
 	e := c.entries[key]
@@ -2204,35 +2269,101 @@ func (c *pathCache) put(e *pathEntry) *pathEntry {
 	e.used = c.frame
 	e.elem = c.lru.PushFront(e)
 	c.entries[e.key] = e
+	if e.tiles != nil && e.tiles.HasGeometry() {
+		e.gridUsed = c.frame
+		e.gridElem = c.gridLRU.PushFront(e)
+	}
 	c.resize(e)
 	return e
 }
 
-// resize counts the bytes e holds now.
-func (c *pathCache) resize(e *pathEntry) {
-	n := e.bytes()
-	c.bytes += n - e.size
-	e.size = n
+func (c *pathCache) touchGrid(e *pathEntry) {
+	e.gridUsed = c.frame
+	if e.tiles == nil || !e.tiles.HasGeometry() {
+		return
+	}
+	if e.gridElem == nil {
+		e.gridElem = c.gridLRU.PushFront(e)
+		return
+	}
+	c.gridLRU.MoveToFront(e.gridElem)
 }
 
-// endFrame ends a paint pass: entries over the budget (least recently used
-// first) and entries idle for too long are dropped, except those the pass
-// drew.
-func (c *pathCache) endFrame() {
-	for el := c.lru.Back(); el != nil; {
+// resize counts the pixel and regenerable geometry bytes e holds now.
+func (c *pathCache) resize(e *pathEntry) {
+	px := e.pixelBytes()
+	gr := e.geometryBytes()
+	c.pixelBytes += px - e.pixelSize
+	c.gridBytes += gr - e.gridSize
+	e.pixelSize = px
+	e.gridSize = gr
+	if gr == 0 && e.gridElem != nil {
+		c.gridLRU.Remove(e.gridElem)
+		e.gridElem = nil
+	}
+}
+
+func (c *pathCache) evictEntry(e *pathEntry) {
+	c.lru.Remove(e.elem)
+	e.elem = nil
+	if e.gridElem != nil {
+		c.gridLRU.Remove(e.gridElem)
+		e.gridElem = nil
+	}
+	delete(c.entries, e.key)
+	c.pixelBytes -= e.pixelSize
+	c.gridBytes -= e.gridSize
+	e.pixelSize = 0
+	e.gridSize = 0
+	if e.tiles != nil {
+		e.tiles.Discard()
+	}
+	c.evictions++
+}
+
+func (c *pathCache) releaseStaleGrids() {
+	for el := c.gridLRU.Back(); el != nil; {
 		e := el.Value.(*pathEntry)
-		if e.used == c.frame || (c.frame-e.used <= pathCacheMaxIdle && c.bytes <= pathCacheBudget) {
+		idleExpired := c.frame-e.gridUsed >= pathCacheGridMaxIdle
+		overBudget := c.gridBytes > pathCacheGridBudget && e.gridUsed != c.frame
+		if !idleExpired && !overBudget {
 			break
 		}
 		el = el.Prev()
-		c.lru.Remove(e.elem)
-		delete(c.entries, e.key)
-		c.bytes -= e.size
+		if e.tiles != nil && e.tiles.ReleaseGeometry() {
+			c.gridReleases++
+		}
+		c.resize(e)
+	}
+}
+
+// endFrame ends a paint pass: first releasing idle or over-budget regenerable
+// Tiles geometries (while keeping finished tile masks), then dropping pixel LRU
+// entries over the pixel budget or idle limit except those drawn this frame.
+func (c *pathCache) endFrame() {
+	c.releaseStaleGrids()
+	for el := c.lru.Back(); el != nil; {
+		e := el.Value.(*pathEntry)
+		if e.used == c.frame || (c.frame-e.used <= pathCacheMaxIdle && c.pixelBytes <= pathCacheBudget) {
+			break
+		}
+		el = el.Prev()
+		c.evictEntry(e)
+	}
+	c.frame++
+}
+
+func (c *pathCache) discardAll() {
+	for _, e := range c.entries {
 		if e.tiles != nil {
 			e.tiles.Discard()
 		}
 	}
-	c.frame++
+	clear(c.entries)
+	c.lru.Init()
+	c.gridLRU.Init()
+	c.pixelBytes = 0
+	c.gridBytes = 0
 }
 
 // trimPaths ends the paint pass for the window's path cache.

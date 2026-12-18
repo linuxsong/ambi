@@ -130,6 +130,13 @@ func (w *windowRuntime) resetPathDerivedCache() {
 	w.pathDerived = nil
 }
 
+func (w *windowRuntime) discardPaths() {
+	if w != nil && w.paths != nil {
+		w.paths.discardAll()
+		w.paths = nil
+	}
+}
+
 func withBridgeWindow(h any, fn func(w *windowRuntime)) {
 	switch target := h.(type) {
 	case *Headless:
@@ -209,6 +216,26 @@ func init() {
 				out.ActiveSlots = st.ActiveSlots
 				out.CapacitySlots = st.CapacitySlots
 				out.Bytes = st.Bytes
+			})
+			return out
+		},
+		WindowPathCacheStats: func(h any) uibridge.PathCacheStats {
+			var out uibridge.PathCacheStats
+			withBridgeWindow(h, func(w *windowRuntime) {
+				if c := w.paths; c != nil {
+					out = uibridge.PathCacheStats{
+						Outlines:        c.outlines,
+						PathRasters:     c.rasters,
+						GradientRasters: c.gradientRasters,
+						TileRasters:     c.tileRasters,
+						PixelBytes:      c.pixelBytes,
+						GridBytes:       c.gridBytes,
+						Entries:         len(c.entries),
+						Evictions:       c.evictions,
+						GridReleases:    c.gridReleases,
+						GridRebuilds:    c.gridRebuilds,
+					}
+				}
 			})
 			return out
 		},

@@ -78,7 +78,7 @@ func NewTilesClipped(s *Shape, r image.Rectangle, clipPolys [][]Pt) *Tiles {
 		t.release()
 		return t
 	}
-	if s.FillRule != FillEvenOdd && cols*rows > 1 && len(s.Pts) > unionTileGridMinPts && cols*rows <= unionMaxGridTiles {
+	if tilesUseUnionGrid(s, cols, rows) {
 		g := unionGrids.Get().(*unionGrid)
 		g.build(s, r.Min.X, r.Min.Y, r.Dx(), r.Dy())
 		t.rows = make([]int32, rows+1)
@@ -114,7 +114,7 @@ func NewTilesClipped(s *Shape, r image.Rectangle, clipPolys [][]Pt) *Tiles {
 		t.todo = int(n)
 		t.grid = g
 		t.shape = nil // rasterize uses t.grid only
-		t.fixed = g.bytes() + len(t.rows)*4 + len(t.spans)*12 + len(t.tiles)*16
+		t.fixed = g.bytes() + t.skeletonBytes()
 		return t
 	}
 	ox, oy := float64(r.Min.X), float64(r.Min.Y)
@@ -129,11 +129,7 @@ func NewTilesClipped(s *Shape, r image.Rectangle, clipPolys [][]Pt) *Tiles {
 	t.boxes = make([]box, s.Polygons())
 	for i := range t.boxes {
 		poly := s.Polygon(i)
-		b := box{math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)}
-		for _, p := range poly {
-			b.x0, b.y0 = min(b.x0, p.X), min(b.y0, p.Y)
-			b.x1, b.y1 = max(b.x1, p.X), max(b.y1, p.Y)
-		}
+		b := polyBox(poly)
 		t.boxes[i] = b
 		if len(poly) < 3 || !polyFinite(poly) || b.x1 < ox || b.y1 < oy || b.x0 > float64(r.Max.X) || b.y0 > float64(r.Max.Y) {
 			continue
@@ -195,11 +191,64 @@ func NewTilesClipped(s *Shape, r image.Rectangle, clipPolys [][]Pt) *Tiles {
 	t.rows[rows] = int32(len(t.spans))
 	t.tiles = make([]tile, n)
 	t.todo = int(n)
-	t.fixed = cap(s.Pts)*16 + cap(s.Ends)*8 + len(t.boxes)*32 + len(t.rows)*4 + len(t.spans)*12 + len(t.tiles)*16
+	t.fixed = cap(s.Pts)*16 + cap(s.Ends)*8 + len(t.boxes)*32 + t.skeletonBytes()
 	if n == 0 {
 		t.release()
 	}
 	return t
+}
+
+func tilesUseUnionGrid(s *Shape, cols, rows int) bool {
+	return s != nil && s.FillRule != FillEvenOdd && cols*rows > 1 && len(s.Pts) > unionTileGridMinPts && cols*rows <= unionMaxGridTiles
+}
+
+func polyBox(poly []Pt) box {
+	b := box{math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)}
+	for _, p := range poly {
+		b.x0, b.y0 = min(b.x0, p.X), min(b.y0, p.Y)
+		b.x1, b.y1 = max(b.x1, p.X), max(b.y1, p.Y)
+	}
+	return b
+}
+
+func (t *Tiles) skeletonBytes() int {
+	return len(t.rows)*4 + len(t.spans)*12 + len(t.tiles)*16
+}
+
+// HasGeometry reports whether t currently retains regenerable rasterization
+// geometry (unionGrid or flattened Shape/boxes). Finished tile masks remain
+// usable even when HasGeometry is false.
+func (t *Tiles) HasGeometry() bool {
+	return t != nil && (t.grid != nil || t.shape != nil)
+}
+
+// PixelBytes returns the memory held by the tile skeleton and finished coverage
+// masks, excluding regenerable geometry indices.
+func (t *Tiles) PixelBytes() int {
+	if t == nil {
+		return 0
+	}
+	return t.skeletonBytes() + t.pixels
+}
+
+// GeometryBytes returns the bytes currently occupied by regenerable geometry
+// indices (unionGrid or Shape/boxes).
+func (t *Tiles) GeometryBytes() int {
+	if !t.HasGeometry() {
+		return 0
+	}
+	return max(0, t.fixed-t.skeletonBytes())
+}
+
+// ReleaseGeometry drops regenerable geometry indices (returning any pooled
+// unionGrid) while keeping all finished tile masks and todo state intact.
+// It returns true if geometry was released.
+func (t *Tiles) ReleaseGeometry() bool {
+	if !t.HasGeometry() {
+		return false
+	}
+	t.release()
+	return true
 }
 
 // alphaHeader is the size of an image.Alpha without its pixels.
@@ -238,14 +287,39 @@ var (
 // Draw and Discard must not be called concurrently on the same *Tiles, and fn
 // must not re-enter Draw or Discard on the receiver.
 func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.Alpha)) (rasterized int) {
+	rasterized, _ = t.DrawOrRebuild(r, nil, fn)
+	return rasterized
+}
+
+// DrawOrRebuild is like Draw, lazily calling rebuild if any cold tile in r
+// must be rasterized while regenerable geometry was released. Finished tiles
+// remain intact across release and rebuild, and the hot path (all visible tiles
+// already done) emits masks without allocating or invoking rebuild.
+func (t *Tiles) DrawOrRebuild(r image.Rectangle, rebuild func() (*Shape, [][]Pt, bool), fn func(i int, at image.Point, m *image.Alpha)) (rasterized int, rebuilt bool) {
 	r = r.Intersect(t.region).Sub(t.region.Min)
 	if r.Empty() || len(t.tiles) == 0 {
-		return 0
+		return 0, false
 	}
 	c0, c1 := int32(r.Min.X/TileSize), int32((r.Max.X-1)/TileSize)
 	k0, k1 := r.Min.Y/TileSize, (r.Max.Y-1)/TileSize
+	if t.todo == 0 {
+		t.emitDoneTiles(k0, k1, c0, c1, fn)
+		return 0, false
+	}
+	if !t.HasGeometry() {
+		if !t.hasColdTile(k0, k1, c0, c1) || rebuild == nil {
+			t.emitDoneTiles(k0, k1, c0, c1, fn)
+			return 0, false
+		}
+		s, clips, ok := rebuild()
+		if !ok || !t.rebuildGeometry(s, clips) {
+			t.emitDoneTiles(k0, k1, c0, c1, fn)
+			return 0, false
+		}
+		rebuilt = true
+	}
 	if t.shouldParallelDraw(k0, k1, c0, c1) {
-		return t.drawParallel(k0, k1, c0, c1, fn)
+		return t.drawParallel(k0, k1, c0, c1, fn), rebuilt
 	}
 	var sc *scratch
 	for k := k0; k <= k1; k++ {
@@ -268,7 +342,63 @@ func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.
 			}
 		}
 	}
-	return rasterized
+	return rasterized, rebuilt
+}
+
+func (t *Tiles) hasColdTile(k0, k1 int, c0, c1 int32) bool {
+	for k := k0; k <= k1; k++ {
+		for _, sp := range t.spans[t.rows[k]:t.rows[k+1]] {
+			for c := max(sp.c0, c0); c <= min(sp.c1, c1); c++ {
+				if !t.tiles[sp.first+c-sp.c0].done {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (t *Tiles) emitDoneTiles(k0, k1 int, c0, c1 int32, fn func(i int, at image.Point, m *image.Alpha)) {
+	for k := k0; k <= k1; k++ {
+		for _, sp := range t.spans[t.rows[k]:t.rows[k+1]] {
+			for c := max(sp.c0, c0); c <= min(sp.c1, c1); c++ {
+				i := sp.first + c - sp.c0
+				if tl := &t.tiles[i]; tl.done && tl.mask != nil {
+					fn(int(i), t.region.Min.Add(image.Pt(int(c)*TileSize, k*TileSize)), tl.mask)
+				}
+			}
+		}
+	}
+}
+
+func (t *Tiles) rebuildGeometry(s *Shape, clipPolys [][]Pt) bool {
+	if t == nil || t.todo == 0 || len(t.tiles) == 0 || s == nil {
+		return false
+	}
+	cols, rows := ceilDiv(t.region.Dx()), ceilDiv(t.region.Dy())
+	if cols == 0 || rows == 0 {
+		return false
+	}
+	if tilesUseUnionGrid(s, cols, rows) {
+		g := unionGrids.Get().(*unionGrid)
+		g.build(s, t.region.Min.X, t.region.Min.Y, t.region.Dx(), t.region.Dy())
+		t.grid = g
+		t.shape = nil
+		t.boxes = nil
+		t.clips = clipPolys
+		t.fixed = g.bytes() + t.skeletonBytes()
+		return true
+	}
+	boxes := make([]box, s.Polygons())
+	for i := range boxes {
+		boxes[i] = polyBox(s.Polygon(i))
+	}
+	t.grid = nil
+	t.shape = s
+	t.boxes = boxes
+	t.clips = clipPolys
+	t.fixed = cap(s.Pts)*16 + cap(s.Ends)*8 + len(t.boxes)*32 + t.skeletonBytes()
+	return true
 }
 
 type parWorkspacePlan struct {
@@ -667,7 +797,7 @@ func (t *Tiles) release() {
 		releaseUnionGrid(g)
 	}
 	t.shape, t.boxes, t.clips = nil, nil, nil
-	t.fixed = len(t.rows)*4 + len(t.spans)*12 + len(t.tiles)*16
+	t.fixed = t.skeletonBytes()
 }
 
 // blank reports whether pix is all zero.

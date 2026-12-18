@@ -388,6 +388,7 @@ func (h *Headless) pump() {
 			w.cancelContext()
 			w.closed = true
 			w.resetPathDerivedCache()
+			w.discardPaths()
 			w.clearFrameCallbacks()
 			w.dropRefs()
 			w.closeValues()

@@ -98,6 +98,7 @@ func (s *repaintVerification) style(id string) {
 func (s *repaintVerification) close() {
 	if s != nil {
 		s.w.verify = s.previous
+		s.shadow.discardPaths()
 	}
 }
 

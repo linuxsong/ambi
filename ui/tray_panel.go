@@ -1119,6 +1119,7 @@ func (p *trayPanel) destroy() {
 			rt.closeRuntime()
 		} else {
 			rt.resetPathDerivedCache()
+			rt.discardPaths()
 		}
 	}
 	if wasOpen && p.opts.OnOpenChange != nil {

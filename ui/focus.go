@@ -59,6 +59,9 @@ func (w *windowRuntime) focusSemantic(n *node) error {
 	return errors.New("focus is held by IME composition")
 }
 
+// runInternalCommit executes fn under phaseInternal, drains the resulting
+// post-commit batch, and settles safe-exit work or waiters unless runSafeExit
+// cancels tail settlement.
 func (w *windowRuntime) runInternalCommit(runSafeExit func() bool, fn func()) {
 	w.clearIdleIMEPending()
 	w.commitPhase = phaseInternal

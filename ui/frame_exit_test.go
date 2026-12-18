@@ -1,0 +1,894 @@
+package ui
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/scene"
+)
+
+func TestFrameExitFailedBuildAfterInterPassHide(t *testing.T) {
+	plat := &pcTestPlatform{}
+	app := newApp(plat, pcTestFonts(t))
+	app.SetQuitOnLastWindowClosed(false)
+	defer app.shutdown()
+
+	pass := 0
+	var win *Window
+	var events []string
+	dragLeaves := 0
+	hoverLeaves := 0
+
+	win = app.OpenWindow(WindowOptions{Title: "FailHide", Width: 240, Height: 160}, newView(func(*Cx) Element {
+		boxH := float32(40)
+		if pass == 1 {
+			boxH = 80
+		}
+		d := Div().ID("root").Column().Width(240).Height(160).Child(
+			Div().ID("drop").Width(120).Height(boxH).
+				OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+					if e.Leave {
+						dragLeaves++
+						events = append(events, "dragLeave")
+					}
+					return DropCopy
+				}).
+				OnPointerLeave(func(*Cx) {
+					hoverLeaves++
+					events = append(events, "hoverLeave")
+				}).
+				OnSizeChange(func(cx *Cx, _ Size) {
+					if pass == 1 {
+						pass = 2
+						events = append(events, "sizeChange:hide")
+						cx.Window().Hide()
+						if dragLeaves != 0 || hoverLeaves != 0 {
+							t.Errorf("inter-pass Hide fired leaves synchronously: drag=%d hover=%d", dragLeaves, hoverLeaves)
+						}
+					}
+				}),
+		)
+		if pass == 2 {
+			d.Child(Div().ID("dup"), Div().ID("dup"))
+		}
+		return d
+	}))
+	defer win.Close()
+	rt := win.rt
+	rt.produceFrame(true)
+
+	var errs []error
+	app.OnError(func(err error) {
+		errs = append(errs, err)
+		events = append(events, "onError")
+	})
+
+	pt := stage1ElementCenter(t, rt, "root/drop")
+	rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+	rt.interact.dnd = &dndState{
+		active:     true,
+		external:   true,
+		over:       "root/drop",
+		extFormats: DataFormatText,
+		extAllowed: DropCopy,
+	}
+	rt.state("root/drop").setDragOver(true)
+
+	pass = 1
+	rt.invalidate(rt.root)
+	rt.produceFrame(true)
+
+	if !rt.hidden || !plat.windows[0].hidden {
+		t.Fatalf("expected logical and platform hide after failed frame exit, got hidden=%v platHidden=%v", rt.hidden, plat.windows[0].hidden)
+	}
+	if rt.interact.dnd != nil || rt.captureID() != "" || len(rt.interact.hover.chain) != 0 {
+		t.Fatalf("failed rollback revived retired interaction state: dnd=%+v cap=%q hover=%v", rt.interact.dnd, rt.captureID(), rt.interact.hover.chain)
+	}
+	if dragLeaves != 1 || hoverLeaves != 1 {
+		t.Fatalf("expected exactly one dragLeave and one hoverLeave, got drag=%d hover=%d events=%v", dragLeaves, hoverLeaves, events)
+	}
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "dup") {
+		t.Fatalf("expected duplicate-ID build error drained at exit, got %v", errs)
+	}
+	wantPrefix := []string{"sizeChange:hide", "dragLeave", "hoverLeave", "onError"}
+	if !slices.Equal(events, wantPrefix) {
+		t.Fatalf("event order = %v, want %v", events, wantPrefix)
+	}
+}
+
+func TestFrameExitInterPassHideThenPanicAndClose(t *testing.T) {
+	t.Run("inter_pass_hide_then_panic_recovers_as_failed_exit", func(t *testing.T) {
+		p := &frameSpyPlatform{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		trigger := false
+		var errs []error
+		app.OnError(func(err error) { errs = append(errs, err) })
+		hoverLeaves := 0
+		win := app.OpenWindow(WindowOptions{Title: "HidePanic", Width: 240, Height: 160}, newView(func(*Cx) Element {
+			h := float32(40)
+			if trigger {
+				h = 72
+			}
+			return Div().ID("root").Width(240).Height(160).Child(
+				Div().ID("item").Width(120).Height(h).
+					OnPointerLeave(func(*Cx) { hoverLeaves++ }).
+					OnSizeChange(func(cx *Cx, _ Size) {
+						if trigger {
+							trigger = false
+							cx.Window().Hide()
+							panic("boom after hide")
+						}
+					}),
+			)
+		}))
+		defer win.Close()
+		rt := win.rt
+		rt.produceFrame(true)
+
+		pt := stage1ElementCenter(t, rt, "root/item")
+		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+
+		trigger = true
+		rt.invalidate(rt.root)
+		rt.produceFrame(true)
+
+		if !rt.hidden || hoverLeaves != 1 || rt.producingFrame || rt.commitPhase != phaseIdle || len(rt.postCommit) != 0 {
+			t.Fatalf("inter-pass hide+panic left broken state: hidden=%v leaves=%d producing=%v phase=%d queue=%d",
+				rt.hidden, hoverLeaves, rt.producingFrame, rt.commitPhase, len(rt.postCommit))
+		}
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), "boom after hide") {
+			t.Fatalf("expected recovered panic error, got %v", errs)
+		}
+	})
+
+	t.Run("inter_pass_close_aborts_build_and_wakes_waiter", func(t *testing.T) {
+		p := &frameSpyPlatform{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		trigger := false
+		secondPassBuilt := false
+		var win *Window
+		win = app.OpenWindow(WindowOptions{Title: "SizeClose", Width: 240, Height: 160}, newView(func(*Cx) Element {
+			h := float32(40)
+			if trigger {
+				h = 90
+			}
+			return Div().ID("root").Width(240).Height(160).Child(
+				Div().ID("item").Width(120).Height(h).
+					OnSizeChange(func(cx *Cx, _ Size) {
+						if trigger {
+							trigger = false
+							cx.Window().Close()
+						} else if win != nil && win.rt != nil && win.rt.closed {
+							secondPassBuilt = true
+						}
+					}),
+			)
+		}))
+		rt := win.rt
+		rt.produceFrame(true)
+
+		var woke bool
+		rt.addWaiter(&waiter{
+			afterRev: rt.semRev + 10,
+			idle:     true,
+			tasks:    true,
+			done:     func(uint64, bool) { woke = true },
+		}, 0)
+
+		trigger = true
+		rt.invalidate(rt.root)
+		rt.produceFrame(true)
+
+		if !rt.closed || !woke || secondPassBuilt || rt.producingFrame || rt.commitPhase != phaseIdle || len(rt.postCommit) != 0 {
+			t.Fatalf("close exit mismatch: closed=%v woke=%v secondPass=%v producing=%v phase=%d queue=%d",
+				rt.closed, woke, secondPassBuilt, rt.producingFrame, rt.commitPhase, len(rt.postCommit))
+		}
+	})
+}
+
+func TestFrameExitNestedDrainAndAbortPreserveOuterState(t *testing.T) {
+	t.Run("nested_non_commit_and_failed_exits_append_without_recursing_or_waking", func(t *testing.T) {
+		var h *Headless
+		var order []string
+		failInner := false
+		outerWokeEarly := false
+		step := 0
+
+		h = headless(t, newView(func(*Cx) Element {
+			d := Div().ID("root").Column().Child(
+				withTextBlur(TextField("a", ""), func(*Cx) bool {
+					order = append(order, "blur:start")
+					if step == 0 {
+						step = 1
+						h.w.addWaiter(&waiter{
+							afterRev: 0,
+							idle:     false,
+							done: func(uint64, bool) {
+								if h.w.commitPhase != phaseIdle || len(h.w.postCommit) != 0 {
+									outerWokeEarly = true
+								}
+								order = append(order, "waiter")
+							},
+						}, 0)
+						// Non-commit exit while an outer batch is active must not drain outer queue.
+						h.w.postCommit = append(h.w.postCommit, postCommitEvent{
+							kind: postCommitScroll,
+							onScroll: func(*Cx, ScrollInfo) {
+								order = append(order, "queued:before-noncommit")
+							},
+						})
+						h.w.needsFrame = false
+						h.w.produceFrame(true)
+						if h.w.commitPhaseKind() != phaseDraining || len(h.w.postCommit) == 0 {
+							t.Errorf("non-commit inner frame drained outer batch: phase=%d len=%d", h.w.commitPhase, len(h.w.postCommit))
+						}
+						// Failed inner build appends its error to the outer batch tail without recursing.
+						failInner = true
+						h.w.invalidate(h.w.root)
+						h.w.produceFrame(true)
+						if h.w.commitPhaseKind() != phaseDraining {
+							t.Errorf("failed inner frame left outer phase = %d, want phaseDraining", h.w.commitPhase)
+						}
+						failInner = false
+						h.w.invalidate(h.w.root)
+					}
+					order = append(order, "blur:end")
+					return false
+				}),
+				Button("b", "B"),
+			)
+			if failInner {
+				d.Child(Div().ID("dup"), Div().ID("dup"))
+			}
+			return d
+		}))
+		var errs []string
+		h.Run(func(a *App) {
+			a.OnError(func(err error) {
+				errs = append(errs, err.Error())
+				order = append(order, "innerError")
+			})
+		})
+		h.Focus("root/a")
+		h.do(func() {
+			order = nil
+			errs = nil
+			h.w.setFocus("root/b", false)
+		})
+		if outerWokeEarly {
+			t.Fatalf("outer waiter resolved before outer drain finished: %v", order)
+		}
+		want := []string{"blur:start", "blur:end", "queued:before-noncommit", "innerError", "waiter"}
+		if !slices.Equal(order, want) {
+			t.Fatalf("order = %v, want %v", order, want)
+		}
+		if len(errs) != 1 || !strings.Contains(errs[0], "dup") {
+			t.Fatalf("expected inner error drained in outer batch, got %v", errs)
+		}
+	})
+
+	t.Run("nested_produceFrame_panic_preserves_outer_pendingInputs_and_tray_state", func(t *testing.T) {
+		triggerLeavePanic := false
+		h := headless(t, newView(func(*Cx) Element {
+			return Div().ID("root").Column().Width(200).Height(120).Child(
+				Div().ID("box").Width(80).Height(40).Background(White).
+					HoverStyle(func(s *Style) { s.Background(Black) }).
+					OnPointerLeave(func(*Cx) {
+						if triggerLeavePanic {
+							panic("nested drain panic")
+						}
+					}),
+			)
+		}))
+		if err := h.Hover("root/box"); err != nil {
+			t.Fatalf("Hover root/box: %v", err)
+		}
+		h.do(func() {
+			box := h.w.presentedNode("root/box")
+			h.w.trayPanel = &trayPanel{rt: h.w, showPhase: trayShowPendingOpen}
+			defer func() { h.w.trayPanel = nil }()
+			h.w.deferredInputFrame = true
+			h.w.pendingInputs = []pendingInput{
+				{kind: pendingInputText, hideGen: h.w.hideGeneration, text: "keep-me"},
+			}
+			wantPhase := phaseDraining | phaseFocusDepthWarned
+			h.w.commitPhase = phaseInternal | phaseFocusDepthWarned
+			h.w.postCommitFocusDepth = 4
+			followUpRan := false
+			var recovered any
+			h.w.postCommit = append(h.w.postCommit,
+				postCommitEvent{
+					kind: postCommitScroll,
+					onScroll: func(*Cx, ScrollInfo) {
+						triggerLeavePanic = true
+						h.w.interact.pointerPos = Point{X: box.bounds.X + box.bounds.Width + 40, Y: box.bounds.Y + box.bounds.Height + 40}
+						h.w.markPaintState("root/box")
+						func() {
+							defer func() { recovered = recover() }()
+							h.w.produceFrame(true)
+						}()
+						triggerLeavePanic = false
+						if recovered != "nested drain panic" {
+							t.Fatalf("recovered = %v, want %q", recovered, "nested drain panic")
+						}
+						if h.w.producingFrame {
+							t.Fatal("nested produceFrame panic left producingFrame true")
+						}
+						if h.w.commitPhase != wantPhase || h.w.postCommitFocusDepth != 4 {
+							t.Fatalf("outer phase/depth corrupted: phase=%#x depth=%d", h.w.commitPhase, h.w.postCommitFocusDepth)
+						}
+						if !h.w.deferredInputFrame || len(h.w.pendingInputs) != 1 || h.w.pendingInputs[0].text != "keep-me" {
+							t.Fatalf("nested produceFrame panic wiped outer pendingInputs: deferred=%v pending=%+v", h.w.deferredInputFrame, h.w.pendingInputs)
+						}
+						if h.w.trayPanel.showPhase != trayShowPendingOpen {
+							t.Fatalf("nested produceFrame panic wiped outer tray showPhase: %v", h.w.trayPanel.showPhase)
+						}
+					},
+				},
+				postCommitEvent{
+					kind: postCommitScroll,
+					onScroll: func(*Cx, ScrollInfo) {
+						followUpRan = true
+					},
+				},
+			)
+			h.w.drainPostCommit()
+			if !followUpRan {
+				t.Fatal("outer follow-up callback did not execute after nested produceFrame panic")
+			}
+			h.w.deferredInputFrame = false
+			h.w.dropPendingInputs()
+		})
+	})
+
+	t.Run("boundary3_callback_panic_cleans_without_running_tail", func(t *testing.T) {
+		h := headless(t, newView(func(*Cx) Element { return Div().ID("root") }))
+		h.do(func() {
+			tailRan := false
+			h.w.commitPhase = phaseInternal
+			h.w.postCommitFocusDepth = 3
+			h.w.postCommit = []postCommitEvent{
+				{
+					kind: postCommitScroll,
+					onScroll: func(*Cx, ScrollInfo) {
+						panic("boundary3 boom")
+					},
+				},
+				{
+					kind: postCommitScroll,
+					onScroll: func(*Cx, ScrollInfo) {
+						tailRan = true
+					},
+				},
+			}
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				h.w.drainPostCommit()
+			}()
+			if recovered != "boundary3 boom" || tailRan || h.w.commitPhase != phaseIdle || h.w.postCommitFocusDepth != 0 || len(h.w.postCommit) != 0 {
+				t.Fatalf("boundary3 panic cleanup mismatch: recovered=%v tailRan=%v phase=%d depth=%d len=%d",
+					recovered, tailRan, h.w.commitPhase, h.w.postCommitFocusDepth, len(h.w.postCommit))
+			}
+		})
+	})
+}
+
+func TestFrameExitFocusDoesNotDrainWhileProducingFrame(t *testing.T) {
+	var events []string
+	trigger := false
+	h := headless(t, newView(func(*Cx) Element {
+		boxH := float32(30)
+		if trigger {
+			boxH = 60
+		}
+		return Div().ID("root").Column().Width(240).Height(160).Child(
+			withTextBlur(TextField("a", ""), func(*Cx) bool {
+				events = append(events, "blur")
+				return false
+			}),
+			Button("b", "B"),
+			Div().ID("sizer").Width(120).Height(boxH).OnSizeChange(func(cx *Cx, _ Size) {
+				if trigger {
+					trigger = false
+					events = append(events, "size:before-focus")
+					cx.w.setFocus("root/b", false)
+					cx.w.moveFocusTo(cx.w.presentedNode("root/b"))
+					events = append(events, "size:after-focus")
+				}
+			}),
+		)
+	}))
+	h.Focus("root/a")
+	h.do(func() {
+		events = nil
+		trigger = true
+		h.w.invalidate(h.w.root)
+		h.w.produceFrame(true)
+	})
+	want := []string{"size:before-focus", "size:after-focus", "blur"}
+	if !slices.Equal(events, want) {
+		t.Fatalf("focus inside inter-pass drained synchronously: got %v, want %v", events, want)
+	}
+}
+
+func TestFrameExitRepaintLeaveReentrancyAndUnchangedCheckpoint(t *testing.T) {
+	plat := &pcTestPlatform{supportsHost: true}
+	a := newApp(plat, pcTestFonts(t))
+	a.SetQuitOnLastWindowClosed(false)
+	defer a.shutdown()
+
+	var events []string
+	leaveAction := ""
+	var win *Window
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Column().Width(200).Height(120).Child(
+			Div().ID("box").Width(80).Height(40).Background(White).
+				HoverStyle(func(s *Style) { s.Background(Black) }).
+				OnPointerLeave(func(cx *Cx) {
+					events = append(events, "leave")
+					switch leaveAction {
+					case "hide":
+						cx.Window().Hide()
+					case "close":
+						cx.Window().Close()
+					}
+					if cx.w != nil && !cx.w.closed {
+						cx.w.addWaiter(&waiter{
+							afterRev: 0,
+							idle:     false,
+							done:     func(uint64, bool) { events = append(events, "innerWaiter") },
+						}, 0)
+					}
+				}),
+		)
+	})
+	win = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, v)
+	rt := win.rt
+	rt.produceFrame(true)
+
+	box := rt.presentedNode("root/box")
+	pt := box.bounds.Center()
+	rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+
+	// Unchanged repaint exit checkpoint wakes waiting observer.
+	var unchangedWoke bool
+	rt.addWaiter(&waiter{
+		afterRev: 0,
+		idle:     true,
+		done:     func(uint64, bool) { unchangedWoke = true },
+	}, 0)
+	rt.needsFrame = true
+	rt.repaint = true
+	rt.produceFrame(true)
+	if !unchangedWoke {
+		t.Fatal("unchanged repaint exit did not resolve waiter")
+	}
+
+	// Repaint hover leave re-entering Hide must wait until drain finishes before firing innerWaiter.
+	leaveAction = "hide"
+	events = nil
+	rt.interact.pointerPos = Point{X: box.bounds.X + box.bounds.Width + 40, Y: box.bounds.Y + box.bounds.Height + 20}
+	rt.markPaintState("root/box")
+	rt.repaint = true
+	rt.produceFrame(true)
+	if !rt.hidden || !slices.Equal(events, []string{"leave", "innerWaiter"}) {
+		t.Fatalf("repaint leave hide mismatch: hidden=%v events=%v", rt.hidden, events)
+	}
+
+	// Activate and verify repaint hover leave re-entering Close wakes close waiter cleanly.
+	win.Activate()
+	rt.produceFrame(true)
+	rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+	leaveAction = "close"
+	events = nil
+	var closeWoke bool
+	rt.addWaiter(&waiter{
+		afterRev: rt.semRev + 5,
+		idle:     true,
+		tasks:    true,
+		done:     func(uint64, bool) { closeWoke = true },
+	}, 0)
+	rt.interact.pointerPos = Point{X: box.bounds.X + box.bounds.Width + 40, Y: box.bounds.Y + box.bounds.Height + 20}
+	rt.markPaintState("root/box")
+	rt.repaint = true
+	rt.produceFrame(true)
+	if !rt.closed || !closeWoke || !slices.Equal(events, []string{"leave"}) {
+		t.Fatalf("repaint leave close mismatch: closed=%v closeWoke=%v events=%v", rt.closed, closeWoke, events)
+	}
+}
+
+func TestFrameExitInterPassHideActivateABAAndHiddenPresent(t *testing.T) {
+	p := &frameSpyPlatform{}
+	app := stage1NewApp(t, p)
+	defer app.shutdown()
+
+	pass := 0
+	leaves := 0
+	win := app.OpenWindow(WindowOptions{Title: "ABA", Width: 240, Height: 160}, newView(func(*Cx) Element {
+		h := float32(40)
+		if pass == 1 {
+			h = 80
+		}
+		return Div().ID("root").Width(240).Height(160).Child(
+			Div().ID("item").Width(120).Height(h).
+				OnPointerLeave(func(*Cx) { leaves++ }).
+				OnSizeChange(func(cx *Cx, _ Size) {
+					if pass == 1 {
+						pass = 2
+						cx.Window().Hide()
+						cx.Window().Activate()
+					}
+				}),
+		)
+	}))
+	defer win.Close()
+	rt := win.rt
+	rt.produceFrame(true)
+
+	pt := stage1ElementCenter(t, rt, "root/item")
+	rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+
+	pass = 1
+	rt.invalidate(rt.root)
+	rt.produceFrame(true)
+
+	if rt.hidden {
+		t.Fatal("window should be visible after Hide -> Activate")
+	}
+	if leaves != 0 {
+		t.Fatalf("stale inter-pass Hide leave leaked after Activate: leaves=%d", leaves)
+	}
+
+	// hidden == true while platHidden == false must still allow GPU presentation.
+	rt.hidden = true
+	rt.platHidden = false
+	if rt.surface == nil {
+		rt.surface = &spySurface{}
+	}
+	if !rt.canSubmitFrame(rt.presented, false) {
+		t.Fatal("hidden && !platHidden unexpectedly blocked frame submission")
+	}
+}
+
+type spySurface struct {
+	onRender func()
+}
+
+func (*spySurface) Configure(int, int) error { return nil }
+func (s *spySurface) Render(*scene.Scene, scene.GlyphRasterizer) error {
+	if s.onRender != nil {
+		s.onRender()
+	}
+	return nil
+}
+func (*spySurface) Close() {}
+
+func TestFrameExitPostSubmitEffects(t *testing.T) {
+	plat := &pcTestPlatform{}
+	a := newApp(plat, pcTestFonts(t))
+	a.SetQuitOnLastWindowClosed(false)
+	defer a.shutdown()
+
+	win := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, emptyView())
+	rt := win.rt
+	postSubmitRan := 0
+	rt.surface = &spySurface{
+		onRender: func() {
+			if postSubmitRan == 0 {
+				rt.postCommit = append(rt.postCommit, postCommitEvent{
+					kind: postCommitScroll,
+					onScroll: func(*Cx, ScrollInfo) {
+						postSubmitRan++
+					},
+				})
+			}
+		},
+	}
+	rt.produceFrame(true)
+	if postSubmitRan != 1 || len(rt.postCommit) != 0 {
+		t.Fatalf("top-level post-submit effect was not drained: ran=%d queue=%d", postSubmitRan, len(rt.postCommit))
+	}
+}
+
+func TestFrameExitHostCommitPlanOrderAndCloseInSetAX(t *testing.T) {
+	plat := &pcTestPlatform{supportsHost: true, compositedHost: true, publishesAX: true}
+	var ops []string
+	var wv1 *WebViewHandle
+	closeOnAX := false
+
+	plat.onSetAX = func(*platform.AXNode) {
+		ops = append(ops, "setAX")
+		if closeOnAX {
+			closeOnAX = false
+			wv1.Close()
+		}
+	}
+	plat.onHostPointer = func(id string, e platform.PointerEvent) {
+		ops = append(ops, fmt.Sprintf("ptr:%s:%d", id, e.Kind))
+	}
+	plat.onHostIME = func(id string, e platform.HostIMEEvent) {
+		ops = append(ops, fmt.Sprintf("ime:%s:%d", id, e.Kind))
+	}
+	plat.onSyncHosts = func(specs []platform.HostSpec) {
+		ops = append(ops, fmt.Sprintf("sync:%d", len(specs)))
+	}
+	plat.onHostCommand = func(id string, cmd platform.WebViewCommand) {
+		ops = append(ops, fmt.Sprintf("cmd:%s:%d", id, cmd.Kind))
+	}
+
+	a := newApp(plat, pcTestFonts(t))
+	a.SetQuitOnLastWindowClosed(false)
+	defer a.shutdown()
+
+	label := "frame1"
+	v := newView(func(cx *Cx) Element {
+		wv1 = cx.WebView("wv1")
+		return Div().ID("root").Column().
+			Child(Text(label)).
+			Child(WebView("wv1").Width(100).Height(50).URL("https://example.com/1")).
+			Child(WebView("wv2").Width(100).Height(50).URL("https://example.com/2"))
+	})
+	win := a.OpenWindow(WindowOptions{Width: 300, Height: 200}, v)
+	rt := win.rt
+	rt.produceFrame(true)
+	// Trigger a second frame so wv1 resolves against the mounted host registry.
+	label = "frame2"
+	rt.invalidate(v)
+	rt.produceFrame(true)
+
+	// Subcase A: executeHostCommitPlan enforces releases -> leaves -> imes -> syncs -> navigations.
+	st2 := rt.hosts["root/wv2"]
+	if st2 == nil {
+		t.Fatal("missing host root/wv2")
+	}
+	ops = nil
+	specs := slices.Clone(rt.lastHosts)
+	specs[0].Rect.W += 1
+	plan := hostCommitPlan{
+		specs:    specs,
+		releases: []hostReleasePlan{{id: "root/wv2", st: st2, buttons: buttonLeftMask}},
+		leaves:   []pendingHostLeave{{id: "root/wv2", st: st2}},
+		imes:     []pendingHostIME{{id: "root/wv2", st: st2, ev: platform.HostIMEEvent{Kind: platform.HostIMEPreedit}}},
+		navigations: []pendingHostNavigation{
+			{st: st2, url: "https://example.com/next"},
+		},
+	}
+	rt.executeHostCommitPlan(rt.presented, plan)
+	want := []string{
+		"ptr:root/wv2:" + fmt.Sprint(platform.PointerUp),
+		"ptr:root/wv2:" + fmt.Sprint(platform.PointerLeave),
+		"ime:root/wv2:" + fmt.Sprint(platform.HostIMEPreedit),
+		"sync:2",
+		"cmd:root/wv2:" + fmt.Sprint(platform.WebViewCmdNavigate),
+	}
+	if !slices.Equal(ops, want) {
+		t.Fatalf("hostCommitPlan order = %v, want %v", ops, want)
+	}
+
+	// Subcase B: WebViewHandle.Close inside SetAccessibility cancels stale release/leave/IME obligations.
+	st1 := rt.hosts["root/wv1"]
+	if st1 == nil {
+		t.Fatal("missing host root/wv1")
+	}
+	ops = nil
+	closeOnAX = true
+	rt.republishAX = true
+	planClosed := hostCommitPlan{
+		specs:    rt.lastHosts,
+		releases: []hostReleasePlan{{id: "root/wv1", st: st1, buttons: buttonLeftMask}},
+		leaves:   []pendingHostLeave{{id: "root/wv1", st: st1}},
+		imes:     []pendingHostIME{{id: "root/wv1", st: st1, ev: platform.HostIMEEvent{Kind: platform.HostIMEPreedit}}},
+	}
+	rt.plat.SetAccessibility(rt.presented.ax)
+	rt.executeHostCommitPlan(rt.presented, planClosed)
+	for _, op := range ops {
+		if strings.Contains(op, "ptr:root/wv1") || strings.Contains(op, "ime:root/wv1") {
+			t.Fatalf("closed host root/wv1 leaked outbound event: %v", ops)
+		}
+	}
+}
+
+func TestWaiterGatingStabilizeDerivedAndReentrantResolve(t *testing.T) {
+	t.Run("stabilizeDerived_skips_producingFrame_window_and_wakes_idle_sibling", func(t *testing.T) {
+		plat := &pcTestPlatform{}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		var sig Value[int]
+		sig.Set(1)
+		der := Derive(func(at ReadContext) int { _ = sig.Get(at); return 42 })
+		w1 := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, emptyView())
+		w2 := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, newView(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("%d", der.Get(cx)))
+		}))
+		w1.rt.produceFrame(true)
+		w2.rt.produceFrame(true)
+
+		sig.Set(2)
+		if !a.values.hasPendingDerived() {
+			t.Fatal("expected pending derived computation")
+		}
+
+		var w1Woke, w2Woke bool
+		w1.rt.producingFrame = true
+		w1.rt.addWaiter(&waiter{idle: true, done: func(uint64, bool) { w1Woke = true }}, 0)
+		w2.rt.addWaiter(&waiter{idle: true, done: func(uint64, bool) { w2Woke = true }}, 0)
+		if w1Woke || w2Woke {
+			t.Fatalf("waiters fired before stabilization: w1=%v w2=%v", w1Woke, w2Woke)
+		}
+
+		w1.rt.stabilizeDerived()
+		if w1Woke {
+			t.Fatal("stabilizeDerived woke waiter on producingFrame window")
+		}
+		if !w2Woke {
+			t.Fatal("stabilizeDerived failed to wake waiter on idle sibling window")
+		}
+		w1.rt.producingFrame = false
+		w1.rt.resolveWaiters()
+		if !w1Woke {
+			t.Fatal("w1 waiter did not resolve after producingFrame cleared")
+		}
+	})
+
+	t.Run("reentrant_resolveWaiters_cap_and_overflow_never_drop_or_double_fire", func(t *testing.T) {
+		for _, count := range []int{4, 5} {
+			h := headless(t, newView(func(*Cx) Element { return Div().ID("root") }))
+			h.do(func() {
+				fired := make([]int, count+2)
+				h.w.needsFrame = true
+				for i := range count {
+					idx := i
+					h.w.addWaiter(&waiter{
+						idle: true,
+						done: func(uint64, bool) {
+							fired[idx]++
+							if idx == 0 {
+								h.w.addWaiter(&waiter{
+									idle: true,
+									done: func(uint64, bool) { fired[count]++ },
+								}, 0)
+								h.w.resolveWaiters()
+							}
+							if idx == count-1 {
+								h.w.addWaiter(&waiter{
+									idle: true,
+									done: func(uint64, bool) { fired[count+1]++ },
+								}, 0)
+							}
+						},
+					}, 0)
+				}
+				h.w.needsFrame = false
+				h.w.resolveWaiters()
+				for i, n := range fired {
+					if n != 1 {
+						t.Fatalf("count=%d waiter[%d] fired %d times, want 1", count, i, n)
+					}
+				}
+				if len(h.w.waiters) != 0 {
+					t.Fatalf("count=%d left %d unresolved waiters", count, len(h.w.waiters))
+				}
+			})
+		}
+	})
+
+	t.Run("postCommit_nonempty_gates_stable_idle_and_resolveWaiters", func(t *testing.T) {
+		h := headless(t, newView(func(*Cx) Element { return Div().ID("root") }))
+		h.do(func() {
+			var woke atomic.Bool
+			h.w.postCommit = append(h.w.postCommit, postCommitEvent{kind: postCommitError, err: errors.New("pending")})
+			if h.w.stable() || h.w.idle() {
+				t.Fatal("stable/idle reported true with pending postCommit entries")
+			}
+			h.w.addWaiter(&waiter{idle: true, done: func(uint64, bool) { woke.Store(true) }}, 0)
+			if woke.Load() {
+				t.Fatal("waiter fired while postCommit queue was non-empty")
+			}
+			h.w.discardQueuedPostCommit()
+			h.w.resolveWaiters()
+			if !woke.Load() {
+				t.Fatal("waiter did not wake after postCommit queue cleared")
+			}
+		})
+	})
+
+	t.Run("waiter_resolve_pass_cap_posts_continuation", func(t *testing.T) {
+		h := headless(t, newView(func(*Cx) Element { return Div().ID("root") }))
+		var total atomic.Int32
+		h.do(func() {
+			target := int32(maxWaiterResolvePasses + 3)
+			var chain func()
+			chain = func() {
+				if total.Add(1) < target {
+					h.w.addWaiter(&waiter{idle: false, done: func(uint64, bool) { chain() }}, 0)
+				}
+			}
+			// Keep producingFrame true so inner addWaiter defers to the outer
+			// resolveWaitersWith(true) loop, forcing the pass cap continuation.
+			h.w.producingFrame = true
+			h.w.waiters = append(h.w.waiters, &waiter{idle: true, done: func(uint64, bool) { chain() }})
+			h.w.resolveWaitersWith(true)
+			if got := total.Load(); got != maxWaiterResolvePasses {
+				t.Fatalf("sync resolved = %d, want pass cap %d", got, maxWaiterResolvePasses)
+			}
+			if len(h.w.waiters) != 1 {
+				t.Fatalf("expected 1 deferred waiter after pass cap, got %d", len(h.w.waiters))
+			}
+			h.w.producingFrame = false
+		})
+		h.Settle()
+		if got, want := total.Load(), int32(maxWaiterResolvePasses+3); got != want {
+			t.Fatalf("chained waiters resolved = %d, want %d", got, want)
+		}
+	})
+}
+
+func TestThreeDimensionalInterruptScopes(t *testing.T) {
+	h := headless(t, newView(func(*Cx) Element {
+		return Div().ID("root").Width(240).Height(160)
+	}))
+	h.do(func() {
+		rt := h.w
+		tok := rt.interact.armCapture("root/a", Point{}, true)
+		rt.interact.middlePress = "root/b"
+		rt.interact.scroll = scrollbarDragState{id: "root/s"}
+		rt.interact.setHostHover("root/hv", &hostState{id: "root/hv"})
+
+		// Gesture scope with non-matching token leaves active gesture intact.
+		rt.retireInterruptInternal(interruptRequest{
+			reason:   retireCaptureLost,
+			scope:    interruptScopeGesture,
+			delivery: interruptSilent,
+			token:    tok + 99,
+		})
+		if rt.captureID() != "root/a" {
+			t.Fatalf("non-matching gesture scope cleared capture %q", rt.captureID())
+		}
+
+		// Target scope clears only matching target.
+		rt.retireInterruptInternal(interruptRequest{
+			reason:   retireCaptureLost,
+			scope:    interruptScopeTarget,
+			delivery: interruptSilent,
+			targetID: "root/s",
+		})
+		if rt.interact.scroll.id != "" || rt.interact.middlePress != "root/b" || rt.captureID() != "root/a" {
+			t.Fatalf("target scope touched unrelated owners: scroll=%q middle=%q cap=%q",
+				rt.interact.scroll.id, rt.interact.middlePress, rt.captureID())
+		}
+
+		// Host scope clears only matching host session.
+		rt.retireInterruptInternal(interruptRequest{
+			reason:   retireCaptureLost,
+			scope:    interruptScopeHost,
+			delivery: interruptSilent,
+			hostID:   "root/hv",
+		})
+		if rt.interact.hostHoverID() != "" || rt.captureID() != "root/a" {
+			t.Fatalf("host scope mismatch: hostHover=%q cap=%q", rt.interact.hostHoverID(), rt.captureID())
+		}
+
+		// Matching gesture scope retires active capture.
+		rt.retireInterruptInternal(interruptRequest{
+			reason:   retireCaptureLost,
+			scope:    interruptScopeGesture,
+			delivery: interruptSilent,
+			token:    tok,
+		})
+		if rt.captureID() != "" {
+			t.Fatalf("matching gesture scope did not clear capture %q", rt.captureID())
+		}
+	})
+}

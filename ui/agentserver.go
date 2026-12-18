@@ -114,54 +114,102 @@ func (w *windowRuntime) busyTasks() int32 {
 // stable reports no pending frame other than the next frame of running
 // animations (a spinner may run for long).
 func (w *windowRuntime) stable() bool {
-	return w.closed ||
-		!w.waiterGated() &&
-			!w.hasPendingSafeExitWork() &&
-			w.commitPhase == phaseIdle &&
-			!w.building &&
-			w.interPass == nil &&
-			((!w.producingFrame && w.frozenTrayPanel()) ||
-				!w.app.values.hasPendingDerived() &&
-					(!w.needsFrame || w.animOnly))
+	return w.stableWith(false)
 }
 
-func (w *windowRuntime) resolveWaiters() {
-	if (w.commitPhase != phaseIdle || w.building || w.interPass != nil) && !w.closed {
-		return
+func (w *windowRuntime) stableWith(allowProducing bool) bool {
+	if w.closed {
+		return true
 	}
-	if len(w.waiters) == 0 {
-		return
+	if !allowProducing && w.producingFrame {
+		return false
 	}
+	return !w.waiterGated() &&
+		!w.hasPendingSafeExitWork() &&
+		w.commitPhase == phaseIdle &&
+		!w.building &&
+		w.interPass == nil &&
+		len(w.postCommit) == 0 &&
+		((!w.producingFrame && w.frozenTrayPanel()) ||
+			!w.app.values.hasPendingDerived() &&
+				(!w.needsFrame || w.animOnly))
+}
+
+const maxWaiterResolvePasses = 64
+
+func (w *windowRuntime) waitersReady(allowProducing bool) bool {
+	if w.closed {
+		return true
+	}
+	if !allowProducing && w.producingFrame {
+		return false
+	}
+	return w.commitPhase == phaseIdle &&
+		!w.building &&
+		w.interPass == nil &&
+		len(w.postCommit) == 0
+}
+
+func (wt *waiter) stopResolved() {
+	wt.resolved = true
+	if wt.timer != nil {
+		wt.timer.Stop()
+		wt.timer = nil
+	}
+}
+
+func (w *windowRuntime) detachReadyWaiters(allowProducing bool, ready []*waiter) []*waiter {
 	gated := !w.closed && w.waiterGated()
-	stable, idle := w.stable(), w.idle()
+	stable := w.stableWith(allowProducing)
+	idle := stable && (w.closed || w.busyTasks() == 0)
 	keep := w.waiters[:0]
 	for _, wt := range w.waiters {
 		if wt.resolved {
 			continue
 		}
 		if wt.session != nil && wt.session.closed.Load() {
-			wt.resolved = true
-			if wt.timer != nil {
-				wt.timer.Stop()
-				wt.timer = nil
-			}
+			wt.stopResolved()
 			continue
 		}
 		settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && stable) ||
 			(wt.afterGen > 0 && w.presented != nil && w.presented.gen >= wt.afterGen)
 		if w.closed || (!gated && (wt.afterRev == 0 || w.semRev > wt.afterRev) && settled) {
-			wt.resolved = true
-			if wt.timer != nil {
-				wt.timer.Stop()
-				wt.timer = nil
-			}
-			wt.done(w.semRev, false)
+			wt.stopResolved()
+			ready = append(ready, wt)
 			continue
 		}
 		keep = append(keep, wt)
 	}
 	clear(w.waiters[len(keep):])
 	w.waiters = keep
+	return ready
+}
+
+func (w *windowRuntime) resolveWaiters() {
+	w.resolveWaitersWith(false)
+}
+
+func (w *windowRuntime) resolveWaitersWith(allowProducing bool) {
+	for range maxWaiterResolvePasses {
+		if len(w.waiters) == 0 || !w.waitersReady(allowProducing) {
+			return
+		}
+		var stackBuf [4]*waiter
+		ready := w.detachReadyWaiters(allowProducing, stackBuf[:0])
+		if len(ready) == 0 {
+			return
+		}
+		for _, wt := range ready {
+			wt.done(w.semRev, false)
+		}
+	}
+	if len(w.waiters) > 0 && w.app != nil {
+		w.app.post(func() {
+			if !w.closed {
+				w.resolveWaiters()
+			}
+		})
+	}
 }
 
 // waitTimeout describes what a wait that timed out was still waiting for.

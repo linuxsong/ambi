@@ -1348,7 +1348,8 @@ func (w *windowRuntime) executeHostIMEs(imes []pendingHostIME) bool {
 }
 
 func (w *windowRuntime) executeHostReplies(replies []pendingHostReply, requireLive bool) bool {
-	for _, rep := range replies {
+	for i := range replies {
+		rep := &replies[i]
 		if w.closed || w.hosts == nil {
 			return false
 		}
@@ -1356,9 +1357,9 @@ func (w *windowRuntime) executeHostReplies(replies []pendingHostReply, requireLi
 			if w.hosts[rep.st.id] != rep.st {
 				continue
 			}
-			w.sendHostCommand(rep.st.id, rep.cmd)
+			_ = w.sendHostCommand(rep.st.id, rep.cmd)
 		} else {
-			w.sendHostStateCommand(rep.st, rep.cmd)
+			_ = w.sendHostStateCommand(rep.st, rep.cmd)
 		}
 		if w.closed || w.hosts == nil {
 			return false
@@ -1398,7 +1399,7 @@ func (w *windowRuntime) executeOneHostNavigation(nav pendingHostNavigation) bool
 		if !w.clearHostOverlaysForNav(nav.st) {
 			return !w.closed && w.hosts != nil
 		}
-		w.sendWebNavigation(nav.st, platform.WebViewCommand{
+		_ = w.sendWebNavigation(nav.st, platform.WebViewCommand{
 			Kind: platform.WebViewCmdNavigate,
 			URL:  nav.url,
 		})

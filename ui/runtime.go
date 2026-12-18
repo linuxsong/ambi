@@ -985,7 +985,7 @@ func (w *windowRuntime) finishNonCommitFrameExit(outerActive, resolve bool) {
 func (w *windowRuntime) finishFailedFrame(err error, paintIDs map[string]bool, wasDiscretePending, outerActive bool) {
 	w.imageFrameFailed()
 	w.iconFrameFailed()
-	if _, fullBuild := err.(frameBuildError); !fullBuild {
+	if _, fullBuild := errors.AsType[frameBuildError](err); !fullBuild {
 		w.resetPathDerivedCache()
 	}
 	w.rollbackValueReads()

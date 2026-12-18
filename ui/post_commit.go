@@ -1,5 +1,13 @@
 package ui
 
+// Commit phase contract for the window's single post-commit effect queue:
+//   - phaseIdle: no commit or drain batch is active.
+//   - phaseInternal: internal reconciliation and publication are running; user
+//     callbacks, outbound effects, and waiter resolution must wait.
+//   - phaseDraining: the active batch cursor is executing FIFO effects.
+//
+// Outer batches may be saved on the call stack by commit for nested commits,
+// and non-commit exits append into an active outer batch without recursing.
 const (
 	phaseIdle     uint8 = 0
 	phaseInternal uint8 = 1
@@ -13,6 +21,7 @@ const (
 	maxPostCommitFocusDepth = 16
 )
 
+// commitPhaseKind returns the active phase bits without flag bits.
 func (w *windowRuntime) commitPhaseKind() uint8 {
 	return w.commitPhase & phaseMask
 }
@@ -126,6 +135,8 @@ type postCommitEvent struct {
 	caret       int
 }
 
+// enqueuePostCommitError appends err to the window's active post-commit batch
+// without dispatching it synchronously.
 func (w *windowRuntime) enqueuePostCommitError(err error) {
 	if err == nil {
 		return
@@ -136,6 +147,7 @@ func (w *windowRuntime) enqueuePostCommitError(err error) {
 	})
 }
 
+// enqueuePostCommitErrors appends all non-nil errors to the active batch in order.
 func (w *windowRuntime) enqueuePostCommitErrors(errs ...error) {
 	for _, err := range errs {
 		w.enqueuePostCommitError(err)
@@ -220,8 +232,11 @@ func (w *windowRuntime) discardQueuedPostCommit() {
 	}
 }
 
+// resolveWaitersAtFrameExit resolves waiters from produceFrame/commit exit
+// checkpoints after effects drain and FitHeight settles, allowing the caller's
+// own producingFrame flag while keeping all other stability gates active.
 func (w *windowRuntime) resolveWaitersAtFrameExit() {
-	w.resolveWaiters()
+	w.resolveWaitersWith(true)
 }
 
 func (w *windowRuntime) clearRemainingPostCommitBusy(start int) {

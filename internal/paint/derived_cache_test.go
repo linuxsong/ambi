@@ -395,7 +395,7 @@ func TestDerivedCacheSameFrameSwitchClipPolysAndDynamicFallbacks(t *testing.T) {
 		}
 		assertOpMatchesUncached(t, fmt.Sprintf("tile_span_%d_cold", span), opSpan, anchor)
 
-		// Integer translation: 65535/65536 TileRegion moves with DX/DY -> hits Key; 65537 vis fallback keeps fixed clip -> rel changes cleanly.
+		// Integer translation: Key is decoupled from region vis, so both TileRegion and fixed-vis hit Key with 0 misses.
 		opPan := opSpan
 		opPan.Transform = Transform{Scale: 1, DX: 25, DY: 15}
 		beforeBounds := c.Stats()
@@ -414,14 +414,9 @@ func TestDerivedCacheSameFrameSwitchClipPolysAndDynamicFallbacks(t *testing.T) {
 		beforeKey := c.Stats()
 		gotKey := opPan.Key(anchor2)
 		afterKey := c.Stats()
-		if okTile2 {
-			if afterKey.KeyHits != beforeKey.KeyHits+1 || afterKey.KeyMisses != beforeKey.KeyMisses {
-				t.Fatalf("span=%d first TileRegion Key should hit once with zero misses: before=%+v after=%+v", span, beforeKey, afterKey)
-			}
-		} else {
-			if afterKey.KeyMisses != beforeKey.KeyMisses+1 || afterKey.KeyHits != beforeKey.KeyHits {
-				t.Fatalf("span=%d >65536 first fixed-vis Key should miss once with zero hits: before=%+v after=%+v", span, beforeKey, afterKey)
-			}
+		if afterKey.KeyHits != beforeKey.KeyHits+1 || afterKey.KeyMisses != beforeKey.KeyMisses ||
+			afterKey.CommandScans != beforeKey.CommandScans {
+			t.Fatalf("span=%d translated Key should hit once with zero misses/scans: before=%+v after=%+v", span, beforeKey, afterKey)
 		}
 		uncached := opPan
 		uncached.DerivedCache = nil
@@ -708,6 +703,224 @@ func TestDerivedCacheConcurrentGoroutinesIndependentCaches(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestOperationKeyFloorAnchorAndRegionDecoupling(t *testing.T) {
+	solid := Paint{Color: scene.Color{R: 0.2, G: 0.6, B: 0.9, A: 1}}
+
+	// 1. Empty paths and point-less Close-only paths must match uncached bit-for-bit even with minVerbs=0.
+	for _, tc := range []struct {
+		name string
+		path Path
+	}{
+		{name: "empty", path: Path{}},
+		{name: "close_only", path: func() Path { var p Path; p.Close(); return p }()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewPathDerivedCache()
+			c.SetMinVerbs(0)
+			r := image.Rect(-10, -20, 80, 90)
+			op := Operation{
+				Path:         &tc.path,
+				Transform:    Transform{Scale: 2, DX: 11, DY: -7},
+				FillRule:     FillNonZero,
+				Paint:        solid,
+				Tolerance:    0.25,
+				DerivedCache: c,
+				PathID:       1,
+			}
+			uncached := op
+			uncached.DerivedCache = nil
+			for pass := 0; pass < 2; pass++ {
+				if got, want := op.Key(r), uncached.Key(r); got != want {
+					t.Fatalf("pass=%d Key=%#x != uncached=%#x", pass, got, want)
+				}
+				if got, want := op.CoverageKey(r), uncached.CoverageKey(r); got != want {
+					t.Fatalf("pass=%d CoverageKey=%#x != uncached=%#x", pass, got, want)
+				}
+			}
+		})
+	}
+
+	// 2. Arbitrary r.Min / r.Size variations hit cached H1 with 0 misses and 0 command scans,
+	//    while distinguishing distinct clip rectangles bit-for-bit identically to uncached.
+	t.Run("arbitrary_region_hits_and_negative_coords", func(t *testing.T) {
+		for _, boundsFirst := range []bool{false, true} {
+			c := NewPathDerivedCache()
+			p := buildPolylinePath(60, -120.25, -45.75, 4.5, 18)
+			grad := &Gradient{
+				X0: -100, Y0: -60, X1: 200, Y1: 40,
+				Stops: []Stop{
+					{Offset: 0, Color: scene.Color{R: 1, G: 0, B: 0, A: 1}},
+					{Offset: 1, Color: scene.Color{R: 0, G: 0, B: 1, A: 1}},
+				},
+			}
+			op := Operation{
+				Path:         &p,
+				Transform:    Transform{Scale: 2, DX: -15, DY: 23},
+				FillRule:     FillNonZero,
+				Paint:        Paint{Gradient: grad},
+				Tolerance:    0.25,
+				DerivedCache: c,
+				PathID:       77,
+			}
+			if boundsFirst {
+				op.Bounds()
+			}
+			r0 := image.Rect(-300, -200, 400, 200)
+			assertOpMatchesUncached(t, "cold_neg", op, r0)
+			stAfterCold := c.Stats()
+			if stAfterCold.KeyMisses != 1 {
+				t.Fatalf("cold misses = %d, want 1", stAfterCold.KeyMisses)
+			}
+
+			regions := []image.Rectangle{
+				image.Rect(-299, -200, 400, 200),
+				image.Rect(-300, -199, 120, 90),
+				image.Rect(-40, -20, 80, 60),
+				image.Rect(-1000, -1000, 2000, 2000),
+				image.Rect(50000, 50000, 50100, 50100),
+			}
+			keys := map[uint64]image.Rectangle{}
+			for i, r := range regions {
+				before := c.Stats()
+				k := op.Key(r)
+				after := c.Stats()
+				if after.KeyHits != before.KeyHits+1 ||
+					after.KeyMisses != before.KeyMisses ||
+					after.KeyFallbacks != before.KeyFallbacks ||
+					after.CommandScans != before.CommandScans {
+					t.Fatalf("boundsFirst=%v region[%d]=%v expected pure hit: before=%+v after=%+v",
+						boundsFirst, i, r, before, after)
+				}
+				unc := op
+				unc.DerivedCache = nil
+				if want := unc.Key(r); k != want {
+					t.Fatalf("boundsFirst=%v region[%d]=%v Key=%#x != uncached=%#x", boundsFirst, i, r, k, want)
+				}
+				if prev, dup := keys[k]; dup {
+					t.Fatalf("distinct regions %v and %v produced identical Key %#x", prev, r, k)
+				}
+				keys[k] = r
+			}
+		}
+	})
+
+	// 3. Large coordinate boundary on |p0_local * scale| <= derivedCacheMaxCoord.
+	t.Run("p0_max_coord_boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			p0LocalX    float32
+			scale       float64
+			wantAllowed bool
+		}{
+			{name: "exact_max", p0LocalX: float32(derivedCacheMaxCoord / 2), scale: 2, wantAllowed: true},
+			{name: "neg_exact_max", p0LocalX: -float32(derivedCacheMaxCoord / 2), scale: 2, wantAllowed: true},
+			{name: "over_max", p0LocalX: float32(derivedCacheMaxCoord/2) + 1, scale: 2, wantAllowed: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewPathDerivedCache()
+				c.SetMinVerbs(2)
+				step := float32(-20)
+				if tc.p0LocalX < 0 {
+					step = 20
+				}
+				p := NewPathCap(4, 8)
+				p.MoveTo(tc.p0LocalX, 10)
+				p.LineTo(tc.p0LocalX+step, 10)
+				p.LineTo(tc.p0LocalX+step, 30)
+				p.Close()
+				op := Operation{
+					Path:         &p,
+					Transform:    Transform{Scale: tc.scale, DX: 5, DY: -3},
+					FillRule:     FillNonZero,
+					Paint:        solid,
+					Tolerance:    0.25,
+					DerivedCache: c,
+					PathID:       9,
+				}
+				r := image.Rect(int(float64(tc.p0LocalX)*tc.scale), 0, int(float64(tc.p0LocalX)*tc.scale)+64, 64)
+				assertOpMatchesUncached(t, "cold", op, r)
+				before := c.Stats()
+				op.Key(r.Add(image.Pt(7, -11)))
+				after := c.Stats()
+				if tc.wantAllowed {
+					if after.KeyHits != before.KeyHits+1 || after.KeyFallbacks != before.KeyFallbacks {
+						t.Fatalf("%s expected cache hit: before=%+v after=%+v", tc.name, before, after)
+					}
+				} else {
+					if after.KeyFallbacks != before.KeyFallbacks+1 || after.KeyHits != before.KeyHits {
+						t.Fatalf("%s expected disqualified fallback: before=%+v after=%+v", tc.name, before, after)
+					}
+				}
+				assertOpMatchesUncached(t, "warm_or_fb", op, r.Add(image.Pt(7, -11)))
+			})
+		}
+	})
+
+	// 4. Whole-pixel translation yields identical Key across both the same Path
+	//    and a separately built Path whose local geometry is integer-shifted.
+	t.Run("cross_path_whole_pixel_translation", func(t *testing.T) {
+		c := NewPathDerivedCache()
+		var pA, pB Path
+		dx, dy := 43, -19
+		for i := 0; i < 60; i++ {
+			// Dyadic coordinates keep float32 local deltas bit-identical across integer vertex shifts.
+			x := float32(16.25) + float32(i)*2.5
+			y := float32(-4.75) + float32((i%5)-2)*3.25
+			if i == 0 {
+				pA.MoveTo(x, y)
+				pB.MoveTo(x+float32(dx), y+float32(dy))
+			} else {
+				pA.LineTo(x, y)
+				pB.LineTo(x+float32(dx), y+float32(dy))
+			}
+		}
+		pA.Close()
+		pB.Close()
+
+		gradA := &Gradient{
+			X0: 10, Y0: 20, X1: 110, Y1: 80,
+			Stops: []Stop{
+				{Offset: 0, Color: scene.Color{R: 0.1, G: 0.2, B: 0.3, A: 1}},
+				{Offset: 1, Color: scene.Color{R: 0.9, G: 0.8, B: 0.7, A: 1}},
+			},
+		}
+		gradB := &Gradient{
+			X0: gradA.X0 + float64(dx), Y0: gradA.Y0 + float64(dy),
+			X1: gradA.X1 + float64(dx), Y1: gradA.Y1 + float64(dy),
+			Stops: gradA.Stops,
+		}
+		rA := image.Rect(-5, -15, 220, 120)
+		rB := rA.Add(image.Pt(dx, dy))
+
+		opA := Operation{
+			Path: &pA, Transform: Transform{Scale: 1, DX: 3, DY: -4},
+			FillRule: FillNonZero, Paint: Paint{Gradient: gradA},
+			Tolerance: 0.25, DerivedCache: c, PathID: 101,
+		}
+		opPanA := opA
+		opPanA.Transform = Transform{Scale: 1, DX: 3 + float64(dx), DY: -4 + float64(dy)}
+		opPanA.Paint = Paint{Gradient: gradB}
+
+		opB := Operation{
+			Path: &pB, Transform: Transform{Scale: 1, DX: 3, DY: -4},
+			FillRule: FillNonZero, Paint: Paint{Gradient: gradB},
+			Tolerance: 0.25, DerivedCache: c, PathID: 202,
+		}
+
+		// Warm A, hit A on translation, cold/warm B: all three must agree bit-for-bit.
+		kA := opA.Key(rA)
+		kPanA := opPanA.Key(rB)
+		kB := opB.Key(rB)
+		kB2 := opB.Key(rB)
+		if kA != kPanA || kA != kB || kA != kB2 {
+			t.Fatalf("whole-pixel translation keys diverged: kA=%#x kPanA=%#x kB=%#x kB2=%#x", kA, kPanA, kB, kB2)
+		}
+		if cA, cPanA, cB := opA.CoverageKey(rA), opPanA.CoverageKey(rB), opB.CoverageKey(rB); cA != cPanA || cA != cB {
+			t.Fatalf("whole-pixel translation coverage keys diverged: cA=%#x cPanA=%#x cB=%#x", cA, cPanA, cB)
+		}
+	})
 }
 
 var benchDerivedSink uint64

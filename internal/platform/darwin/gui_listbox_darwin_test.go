@@ -5,6 +5,8 @@ package darwin
 import (
 	"testing"
 
+	"github.com/ebitengine/purego/objc"
+
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
@@ -32,20 +34,40 @@ func TestGUIAccessibilityListBoxAndOption(t *testing.T) {
 			t.Errorf("empty listbox role = %q, want AXList", got)
 		}
 		boxEl := w.ax.nodes[axKey{id: "box"}].el
+		h1El := w.ax.nodes[axKey{id: "box/h1"}].el
+		opt1El := w.ax.nodes[axKey{id: "box/o1"}].el
+		opt2El := w.ax.nodes[axKey{id: "box/o2"}].el
+
+		// Sentinel verifies section headings never get AXIndex overwritten by Count/Index updates.
+		send(h1El, "setAccessibilityIndex:", int64(99))
+		w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{emptyBox, box}})
+		if got := int(send(h1El, "accessibilityIndex")); got != 99 {
+			t.Errorf("heading AXIndex = %d, sentinel 99 overwritten", got)
+		}
+
 		if got := goString(send(boxEl, "accessibilityRole")); got != "AXList" {
 			t.Errorf("listbox role = %q, want AXList", got)
 		}
-		h1El := w.ax.nodes[axKey{id: "box/h1"}].el
+		if got := int(send(boxEl, "accessibilityRowCount")); got != 2 {
+			t.Errorf("listbox AXRowCount = %d, want 2", got)
+		}
 		if got := goString(send(h1El, "accessibilityRole")); got != "AXHeading" {
 			t.Errorf("heading role = %q, want AXHeading", got)
 		}
-		opt1El := w.ax.nodes[axKey{id: "box/o1"}].el
-		opt2El := w.ax.nodes[axKey{id: "box/o2"}].el
-		if got := goString(send(opt1El, "accessibilityRole")); got != "AXRow" {
-			t.Errorf("option 1 role = %q, want AXRow", got)
-		}
-		if got := goString(send(opt2El, "accessibilityRole")); got != "AXRow" {
-			t.Errorf("option 2 role = %q, want AXRow", got)
+		for _, tc := range []struct {
+			name    string
+			el      objc.ID
+			wantIdx int
+		}{
+			{"opt1", opt1El, 0},
+			{"opt2", opt2El, 1},
+		} {
+			if got := goString(send(tc.el, "accessibilityRole")); got != "AXRow" {
+				t.Errorf("%s role = %q, want AXRow", tc.name, got)
+			}
+			if got := int(send(tc.el, "accessibilityIndex")); got != tc.wantIdx {
+				t.Errorf("%s AXIndex = %d, want %d", tc.name, got, tc.wantIdx)
+			}
 		}
 		if got := axArray(send(boxEl, "accessibilitySelectedChildren")); len(got) != 1 || got[0] != opt1El {
 			t.Errorf("listbox AXSelectedChildren = %v, want [%#x]", got, opt1El)

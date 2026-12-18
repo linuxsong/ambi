@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/agent"
 )
@@ -407,7 +408,7 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 									return Text("Matches")
 								}
 								return Div().Height(28).PaddingX(8).JustifyContent(Center).Child(Text(item))
-							}).withPopupMode("search").Role(RoleListBox).RowHeight(28).MaxHeight(140).Width(220).
+							}).withPopupMode("root/pop/search").Role(RoleListBox).RowHeight(28).MaxHeight(140).Width(220).
 								SectionHeaders(func(i int) bool { return i == 0 }).
 								Selection(sel).OnSelectionChange(func(cx *Cx) { cx.Notify() })),
 					))
@@ -483,6 +484,253 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 			}
 			noErrors(t, h)
 		})
+	})
+
+	t.Run("untriggered-popover-and-modal-blocked", func(t *testing.T) {
+		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			items := makeLayerListItems(5)
+			phase := 0 // 0: untriggered Popover, 1: untriggered Anchored in Div, 2: modal-blocked Popover
+			v := newView(func(cx *Cx) Element {
+				root := Div().ID("root").Width(640).Height(640).Column().Gap(8).
+					Child(TextField("unrelated", ""))
+				switch phase {
+				case 0:
+					root.Child(Popover("pop").Label("Untriggered").Content(
+						List("opts", Slice(items, func(s string) string { return s }), func(_ *Cx, item string, _ int) Element {
+							return Text(item)
+						}).withPopupMode("").Role(RoleListBox).RowHeight(28).MaxHeight(120).Width(180).Selected(0).
+							OnSelect(func(*Cx, int) {}),
+					))
+				case 1:
+					root.Child(Div().ID("panel").Column().
+						Child(TextField("panel-field", "")).
+						Child(Anchored(List("panel-opts", Slice(items, func(s string) string { return s }), func(_ *Cx, item string, _ int) Element {
+							return Text(item)
+						}).withPopupMode("").Role(RoleListBox).RowHeight(28).MaxHeight(120).Width(180).Selected(0).
+							OnSelect(func(*Cx, int) {}))))
+				case 2:
+					root.Child(Popover("bg-pop").Label("Blocked").Content(
+						List("bg-opts", Slice(items, func(s string) string { return s }), func(_ *Cx, item string, _ int) Element {
+							return Text(item)
+						}).withPopupMode("root/dlg/confirm").Role(RoleListBox).RowHeight(28).MaxHeight(120).Width(180).Selected(0).
+							OnSelect(func(*Cx, int) {}),
+					))
+					root.Child(Dialog("dlg").Title("Confirm").Confirm("OK", func(*Cx) {}))
+				}
+				return root
+			})
+			h := headless(t, v)
+
+			// 1. Unrelated sibling of an untriggered Popover receives no ActiveDescendantID,
+			// and clicking the popup clears both focus and IME preedit.
+			h.Focus("root/unrelated")
+			h.do(func() { h.w.preeditInput("xy", 2) })
+			if cur := findAX(presentAX(t, h), "root/unrelated"); cur == nil || cur.ActiveDescendantID != "" {
+				t.Fatalf("unrelated field AX = %+v, want empty ActiveDescendantID", cur)
+			}
+			must(t, h.Click("root/pop/opts/"+items[1]))
+			var composing bool
+			h.do(func() { composing = h.w.composing })
+			if h.Focused() != "" || composing {
+				t.Fatalf("untriggered popover click: focused=%q composing=%v, want cleared/false", h.Focused(), composing)
+			}
+
+			// 2. Sibling field inside non-trigger parent container of an untriggered Anchored
+			// layer neither gets ActiveDescendantID nor keeps focus/IME.
+			h.do(func() {
+				phase = 1
+				h.w.invalidate(v)
+			})
+			h.Focus("root/panel/panel-field")
+			h.do(func() { h.w.preeditInput("zw", 2) })
+			if cur := findAX(presentAX(t, h), "root/panel/panel-field"); cur == nil || cur.ActiveDescendantID != "" {
+				t.Fatalf("panel sibling AX = %+v, want empty ActiveDescendantID", cur)
+			}
+			must(t, h.Click("root/panel/panel-opts/"+items[1]))
+			h.do(func() { composing = h.w.composing })
+			if h.Focused() != "" || composing {
+				t.Fatalf("anchored sibling click: focused=%q composing=%v, want cleared/false", h.Focused(), composing)
+			}
+
+			// 3. Background popup layer blocked by a modal Dialog does not forward ActiveDescendantID.
+			h.do(func() {
+				phase = 2
+				h.w.invalidate(v)
+			})
+			h.Focus("root/dlg/confirm")
+			if cur := findAX(presentAX(t, h), "root/dlg/confirm"); cur == nil || cur.ActiveDescendantID != "" {
+				t.Fatalf("modal button got blocked popup ActiveDescendantID = %+v", cur)
+			}
+			noErrors(t, h)
+		})
+	})
+
+	t.Run("explicit-full-owner-cross-container-and-sibling-button", func(t *testing.T) {
+		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			items := makeLayerListItems(6)
+			selected := 1
+			var trigRef Ref
+			const trigID = "root/trig"
+			const searchID = "root/pop/header/search"
+			const clearID = "root/pop/header/clear"
+			const listID = "root/pop/opts"
+			ownerID := trigID
+			v := newView(func(cx *Cx) Element {
+				return Div().ID("root").Width(640).Height(640).
+					Child(Button("trig", "Trigger").Ref(&trigRef)).
+					Child(Popover("pop").Label("Explicit Owner").Trigger(&trigRef).
+						OnDismiss(func(*Cx) {}).Content(
+						Div().Column().Gap(6).
+							Child(Div().ID("header").Row().Gap(4).
+								Child(TextField("search", "")).
+								Child(Button("clear", "Clear"))).
+							Child(List("opts", Slice(items, func(s string) string { return s }), func(_ *Cx, item string, _ int) Element {
+								return Div().Height(28).Child(Text(item))
+							}).withPopupMode(ownerID).Role(RoleListBox).RowHeight(28).MaxHeight(140).Width(220).
+								Selected(selected).OnSelect(func(cx *Cx, i int) {
+								selected = i
+								cx.Notify()
+							})),
+					))
+			})
+			h := headless(t, v)
+
+			// Full ID points outside Popover scope onto root/trig.
+			h.Focus(trigID)
+			if ax := findAX(presentAX(t, h), trigID); ax == nil || ax.ActiveDescendantID != listID+"/"+items[1] {
+				t.Fatalf("explicit root trigger AX = %+v, want ActiveDescendantID=%q", ax, listID+"/"+items[1])
+			}
+			must(t, h.Click(listID+"/"+items[2]))
+			if selected != 2 || h.Focused() != trigID {
+				t.Fatalf("click with external explicit owner: selected=%d focused=%q, want 2 / %q", selected, h.Focused(), trigID)
+			}
+
+			// Switch explicit full ID across named subcontainer "header" onto "root/pop/header/search".
+			h.do(func() {
+				ownerID = searchID
+				h.w.invalidate(v)
+			})
+			h.Focus(searchID)
+			if ax := findAX(presentAX(t, h), searchID); ax == nil || ax.ActiveDescendantID != listID+"/"+items[2] {
+				t.Fatalf("cross-container search AX = %+v, want ActiveDescendantID=%q", ax, listID+"/"+items[2])
+			}
+
+			// Focusing same-layer auxiliary button preserves focus on click without receiving ActiveDescendantID.
+			h.Focus(clearID)
+			if ax := findAX(presentAX(t, h), clearID); ax == nil || ax.ActiveDescendantID != "" {
+				t.Fatalf("sibling clear button AX = %+v, want empty ActiveDescendantID", ax)
+			}
+			must(t, h.Click(listID+"/"+items[3]))
+			if selected != 3 || h.Focused() != clearID {
+				t.Fatalf("sibling button click focus loss: selected=%d focused=%q, want 3 / %q", selected, h.Focused(), clearID)
+			}
+			noErrors(t, h)
+		})
+	})
+
+	t.Run("popup-chrome-and-empty-area-preserves-focus", func(t *testing.T) {
+		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			var emptyItems []string
+			var trigRef Ref
+			const trigID = "root/trig"
+			const searchID = "root/pop/search"
+			const listID = "root/pop/opts"
+			ownerID := searchID
+			v := newView(func(cx *Cx) Element {
+				return Div().ID("root").Width(640).Height(640).
+					Child(Button("trig", "Open").Ref(&trigRef)).
+					Child(Popover("pop").Label("Empty Picker").Trigger(&trigRef).
+						OnDismiss(func(*Cx) {}).Content(
+						Div().Column().Gap(10).
+							Child(TextField("search", "")).
+							Child(List("opts", Slice(emptyItems, func(s string) string { return s }), func(_ *Cx, s string, _ int) Element {
+								return Text(s)
+							}).withPopupMode(ownerID).Role(RoleListBox).Height(80).Width(200).
+								Selected(-1).OnSelect(func(*Cx, int) {})),
+					))
+			})
+			h := headless(t, v)
+			h.Advance(time.Second)
+
+			var padPt, borderPt, gapPt, emptyListPt Point
+			h.do(func() {
+				f := h.w.presented
+				popRect := f.window(f.byID.get("root/pop")).rect(f.byID.get("root/pop").bounds)
+				searchRect := f.window(f.byID.get(searchID)).rect(f.byID.get(searchID).bounds)
+				listRect := f.window(f.byID.get(listID)).rect(f.byID.get(listID).bounds)
+				padPt = Point{popRect.X + 4, popRect.Y + 4}
+				borderPt = Point{popRect.X + popRect.Width - 0.5, popRect.Y + popRect.Height/2}
+				gapPt = Point{searchRect.X + 20, (searchRect.Y + searchRect.Height + listRect.Y) / 2}
+				emptyListPt = listRect.Center()
+			})
+
+			// 1. Sibling search box focused with live IME preedit.
+			h.Focus(searchID)
+			h.do(func() { h.w.preeditInput("ni", 2) })
+			for name, pt := range map[string]Point{
+				"popover-padding": padPt,
+				"popover-border":  borderPt,
+				"search-list-gap": gapPt,
+				"empty-list":      emptyListPt,
+			} {
+				h.ClickAt(pt.X, pt.Y)
+				var composing bool
+				h.do(func() { composing = h.w.composing })
+				if h.Focused() != searchID || !composing {
+					t.Fatalf("%s click disturbed search focus/IME: focused=%q composing=%v", name, h.Focused(), composing)
+				}
+			}
+			h.do(func() { h.w.preeditInput("", 0) })
+
+			// 2. External trigger focused also stays intact across non-list popup clicks.
+			h.do(func() {
+				ownerID = trigID
+				h.w.invalidate(v)
+			})
+			h.Focus(trigID)
+			for name, pt := range map[string]Point{
+				"popover-padding": padPt,
+				"search-list-gap": gapPt,
+				"empty-list":      emptyListPt,
+			} {
+				h.ClickAt(pt.X, pt.Y)
+				if h.Focused() != trigID {
+					t.Fatalf("%s click lost trigger focus: %q", name, h.Focused())
+				}
+			}
+			noErrors(t, h)
+		})
+	})
+}
+
+func TestLayerListKeyboardFocusTargetAndModalSheet(t *testing.T) {
+	inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+		items := []string{"One", "Two"}
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("root").Width(640).Height(640).
+				Child(Div().ID("custom-lb").Focusable().Role(RoleListBox).Width(120).Height(60).Child(Text("Custom"))).
+				Child(Sheet("sh").Edge(SheetEdgeEnd).Size(240).Modal(true).FocusOnOpen(false).
+					Child(List("sh-opts", Slice(items, func(s string) string { return s }), func(_ *Cx, s string, _ int) Element {
+						return Text(s)
+					}).withPopupMode("root/custom-lb").Role(RoleListBox).RowHeight(30).Height(90).Selected(0).
+						OnSelect(func(*Cx, int) {})))
+		})
+		h := headless(t, v)
+		var isTarget, sheetFocusable bool
+		h.do(func() {
+			f := h.w.presented
+			isTarget = partialKeyboardFocusTarget(f.byID.get("root/custom-lb"))
+			if sh := f.byID.get("root/sh"); sh != nil {
+				sheetFocusable = sh.focusable
+			}
+		})
+		if !isTarget {
+			t.Fatal("partialKeyboardFocusTarget(RoleListBox) = false, want true")
+		}
+		if !sheetFocusable {
+			t.Fatal("modal Sheet with popup-mode list lost fallback focusable host")
+		}
+		noErrors(t, h)
 	})
 }
 

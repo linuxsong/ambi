@@ -742,8 +742,8 @@ func (l *ListElement[T]) Label(label string) *ListElement[T] {
 
 // withPopupMode marks the list as a popup companion controlled via an external
 // owner (trigger or search field) so pointer clicks and accessibility focus
-// never steal focus from ownerID. An empty ownerID resolves the owning control
-// from the enclosing overlay layer.
+// never steal focus from ownerID. ownerID must be a full resolved node ID; an
+// empty ownerID resolves the owning control from the enclosing overlay layer.
 func (l *ListElement[T]) withPopupMode(ownerID string) *ListElement[T] {
 	l.popupMode, l.popupOwner = true, ownerID
 	return l
@@ -804,24 +804,22 @@ func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 		n = verifyPureValue(b.w, "List length:"+joinID(scope, l.id), m.Len)
 	}
 	spec := &listSpec{
-		n:         n,
-		model:     m,
-		key:       func(i int) string { return m.Key(i) }, // m may be nil (no rows)
-		row:       func(cx *Cx, i int) Element { return row(cx, m.Item(i), i) },
-		rowH:      rowH,
-		est:       l.est,
-		layoutKey: l.layoutKey,
-		src:       l,
-		selected:  l.selected,
-		activate:  l.onActivate,
-		tree:      l.tree,
-		isHeader:  l.isHeader,
-		cursorRow: -1,
-		tableRows: l.tableRows,
-		popupMode: l.popupMode,
-	}
-	if l.popupOwner != "" {
-		spec.popupOwner = joinID(scope, l.popupOwner)
+		n:          n,
+		model:      m,
+		key:        func(i int) string { return m.Key(i) }, // m may be nil (no rows)
+		row:        func(cx *Cx, i int) Element { return row(cx, m.Item(i), i) },
+		rowH:       rowH,
+		est:        l.est,
+		layoutKey:  l.layoutKey,
+		src:        l,
+		selected:   l.selected,
+		activate:   l.onActivate,
+		tree:       l.tree,
+		isHeader:   l.isHeader,
+		cursorRow:  -1,
+		tableRows:  l.tableRows,
+		popupOwner: l.popupOwner,
+		popupMode:  l.popupMode,
 	}
 	d.list = spec
 	if l.selection != nil {

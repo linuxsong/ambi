@@ -1110,7 +1110,7 @@ func (s *semBuilder) resolvePopupHost() {
 	focusNode := s.path[len(s.path)-1]
 	for i := len(f.root.children) - 1; i >= 1; i-- {
 		layer := f.root.children[i]
-		if !f.semanticNodeVisible(layer) || layer.layer == nil || layer.layer.passThrough {
+		if !f.semanticNodeVisible(layer) || layer.layer == nil || layer.layer.passThrough || f.blocked(layer) {
 			continue
 		}
 		if activeID := f.matchPopupListActiveID(layer, layer, focusNode); activeID != "" {
@@ -1149,9 +1149,6 @@ func (f *frame) popupListActiveID(listNode *node) string {
 		target = l.cursorRow
 	}
 	if target >= 0 {
-		if l.isHeaderRow(target) {
-			return ""
-		}
 		for _, rn := range rows {
 			if !f.semanticNodeVisible(rn) || rn.attrs == nil || !rn.attrs.row {
 				continue

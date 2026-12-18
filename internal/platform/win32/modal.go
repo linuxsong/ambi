@@ -29,6 +29,7 @@ func win32WindowStyles(kind platform.WindowKind, resizable bool) (style, exStyle
 		style &^= wsThickFrame | wsMaximizeBox
 	}
 	switch kind {
+	case platform.WindowKindRegular:
 	case platform.WindowKindDialog:
 		style &^= wsMinimizeBox | wsMaximizeBox
 	case platform.WindowKindUtility:
@@ -141,7 +142,7 @@ func win32ResolveParentCenteredPlan(
 		}
 		return rect{0, 0, pw, ph}
 	}
-	for pass := 0; pass < 2; pass++ {
+	for range 2 {
 		measured := measure(curW, curH)
 		newW, newH, shrunk, fitsWork := win32FitMeasuredToWorkArea(curW, curH, measured.width(), measured.height(), target.work, targetScale)
 		if !fitsWork || !shrunk {

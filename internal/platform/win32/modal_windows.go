@@ -231,8 +231,7 @@ func (p *plat) activeAppModal(exclude *window) *window {
 	if p == nil {
 		return nil
 	}
-	for i := len(p.order) - 1; i >= 0; i-- {
-		c := p.order[i]
+	for _, c := range slices.Backward(p.order) {
 		if c != exclude && c.isLiveVisible() && c.modality == platform.WindowModalityApplication {
 			return c
 		}
@@ -244,8 +243,7 @@ func (w *window) directModalBlocker(exclude *window) *window {
 	if w == nil || w.p == nil {
 		return nil
 	}
-	for i := len(w.p.order) - 1; i >= 0; i-- {
-		cand := w.p.order[i]
+	for _, cand := range slices.Backward(w.p.order) {
 		if cand == w || cand == exclude || !cand.isLiveVisible() {
 			continue
 		}
@@ -319,8 +317,7 @@ func (w *window) restoreMinimizedOwners() {
 			chain = append(chain, p)
 		}
 	}
-	for i := len(chain) - 1; i >= 0; i-- {
-		anc := chain[i]
+	for _, anc := range slices.Backward(chain) {
 		if !anc.isLiveVisible() || anc.hwnd == 0 {
 			continue
 		}

@@ -200,6 +200,14 @@ func TestWin32ResolveParentCenteredPlan(t *testing.T) {
 			t.Fatalf("targetDPI = %d, want default 96", plan96.targetDPI)
 		}
 	})
+
+	t.Run("clamps content size to min and max limits", func(t *testing.T) {
+		anchor := rect{2400, 200, 3400, 800}
+		plan := win32ResolveParentCenteredPlan(100, 900, 240, 160, 500, 400, secondary, anchor, true, 96, outerAtDPI)
+		if plan.clampedW != 240 || plan.clampedH != 400 {
+			t.Fatalf("clamped = %vx%v, want 240x400", plan.clampedW, plan.clampedH)
+		}
+	})
 }
 
 func TestWin32ParentPlacementTarget(t *testing.T) {

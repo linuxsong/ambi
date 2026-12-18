@@ -283,12 +283,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 							found = !rect.Empty()
 							return found
 						}
-						for _, c := range n.children {
-							if walk(c) {
-								return true
-							}
-						}
-						return false
+						return slices.ContainsFunc(n.children, walk)
 					}
 					walk(f.root)
 					if !found {

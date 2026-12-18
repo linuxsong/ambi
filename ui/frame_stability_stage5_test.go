@@ -3072,7 +3072,7 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 		}
 
 		// Case C: NumberField blur OnChange replaces live wvA with a new *hostState (without closedHosts);
-		// matchOrig must reject forwarding the old PointerDown to the new live host.
+		// origSt matching must reject forwarding the old PointerDown to the new live host.
 		h.do(func() {
 			showWVA = true
 			delete(h.w.closedHosts, "root/wvA")

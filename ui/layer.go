@@ -506,39 +506,39 @@ func (w *windowRuntime) dismissLayers(hit *node, p Point, btn platform.MouseButt
 	if !w.canContinueLayerDismiss(f, btn) {
 		return false
 	}
-	primary := btn == platform.ButtonLeft
 	dismissedAny := false
 	for i := len(f.root.children) - 1; i >= 1; i-- {
 		if !w.canContinueLayerDismiss(f, btn) {
 			break
 		}
-		l := f.root.children[i]
-		if l.layer != nil && l.layer.scrim {
-			if primary && !dismissedAny && f.scrimPress(l, hit, p) && w.runDismiss(l) {
-				dismissedAny = true
-				suppress = true
-				if !w.canContinueLayerDismiss(f, btn) {
-					break
-				}
-			}
+		dismissed, trigger := w.dismissLayer(f, f.root.children[i], hit, p, btn, dismissedAny)
+		if !dismissed {
 			continue
 		}
-		if l.layer != nil && l.layer.sheetEdge != 0 && dismissedAny {
-			continue
-		}
-		dismiss, trigger := f.layerPress(l, hit)
-		if dismiss && w.runDismiss(l) {
-			dismissedAny = true
-			if !w.closed && l.layer != nil && l.layer.usesPopoverFocus() && l.id != "" {
-				w.markPopoverDismiss(l.id, popoverDismissPointer)
-			}
-			suppress = suppress || trigger
-			if !w.canContinueLayerDismiss(f, btn) {
-				break
-			}
-		}
+		dismissedAny = true
+		suppress = suppress || trigger
 	}
 	return suppress
+}
+
+func (w *windowRuntime) dismissLayer(f *frame, l, hit *node, p Point, btn platform.MouseButton, dismissedAny bool) (dismissed, suppress bool) {
+	if l.layer != nil && l.layer.scrim {
+		if btn == platform.ButtonLeft && !dismissedAny && f.scrimPress(l, hit, p) && w.runDismiss(l) {
+			return true, true
+		}
+		return false, false
+	}
+	if l.layer != nil && l.layer.sheetEdge != 0 && dismissedAny {
+		return false, false
+	}
+	dismiss, trigger := f.layerPress(l, hit)
+	if !dismiss || !w.runDismiss(l) {
+		return false, false
+	}
+	if !w.closed && l.layer != nil && l.layer.usesPopoverFocus() && l.id != "" {
+		w.markPopoverDismiss(l.id, popoverDismissPointer)
+	}
+	return true, trigger
 }
 
 type dismissSource uint8

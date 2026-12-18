@@ -1917,7 +1917,7 @@ func goroutineStackMatchesAll(patterns ...[]byte) bool {
 			break
 		}
 	}
-	for _, g := range bytes.Split(raw, []byte("\n\ngoroutine ")) {
+	for g := range bytes.SplitSeq(raw, []byte("\n\ngoroutine ")) {
 		matched := true
 		for _, p := range patterns {
 			if !bytes.Contains(g, p) {

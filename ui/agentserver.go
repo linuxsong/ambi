@@ -158,11 +158,13 @@ func (wt *waiter) stopResolved() {
 	}
 }
 
-func (w *windowRuntime) detachReadyWaiters(allowProducing bool, ready []*waiter) []*waiter {
+func (w *windowRuntime) detachReadyWaiters(allowProducing bool, buf *[4]*waiter) (int, []*waiter) {
 	gated := !w.closed && w.waiterGated()
 	stable := w.stableWith(allowProducing)
 	idle := stable && (w.closed || w.busyTasks() == 0)
 	keep := w.waiters[:0]
+	n := 0
+	var overflow []*waiter
 	for _, wt := range w.waiters {
 		if wt.resolved {
 			continue
@@ -174,15 +176,58 @@ func (w *windowRuntime) detachReadyWaiters(allowProducing bool, ready []*waiter)
 		settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && stable) ||
 			(wt.afterGen > 0 && w.presented != nil && w.presented.gen >= wt.afterGen)
 		if w.closed || (!gated && (wt.afterRev == 0 || w.semRev > wt.afterRev) && settled) {
-			wt.stopResolved()
-			ready = append(ready, wt)
+			if n < len(buf) {
+				buf[n] = wt
+				n++
+			} else {
+				overflow = append(overflow, wt)
+			}
 			continue
 		}
 		keep = append(keep, wt)
 	}
 	clear(w.waiters[len(keep):])
 	w.waiters = keep
-	return ready
+	return n, overflow
+}
+
+func (w *windowRuntime) restoreUnfiredWaiters(buf *[4]*waiter, n int, overflow []*waiter, from int) {
+	total := n + len(overflow)
+	for i := from; i < total; i++ {
+		if i < n {
+			w.waiters = append(w.waiters, buf[i])
+		} else {
+			w.waiters = append(w.waiters, overflow[i-n])
+		}
+	}
+}
+
+func (w *windowRuntime) dispatchWaiterBatch(buf *[4]*waiter, n int, overflow []*waiter) {
+	total := n + len(overflow)
+	idx := 0
+	defer func() {
+		if idx < total {
+			w.restoreUnfiredWaiters(buf, n, overflow, idx)
+		}
+	}()
+	for idx < total {
+		var wt *waiter
+		if idx < n {
+			wt = buf[idx]
+		} else {
+			wt = overflow[idx-n]
+		}
+		idx++
+		if wt.resolved {
+			continue
+		}
+		if wt.session != nil && wt.session.closed.Load() {
+			wt.stopResolved()
+			continue
+		}
+		wt.stopResolved()
+		wt.done(w.semRev, false)
+	}
 }
 
 func (w *windowRuntime) resolveWaiters() {
@@ -190,24 +235,26 @@ func (w *windowRuntime) resolveWaiters() {
 }
 
 func (w *windowRuntime) resolveWaitersWith(allowProducing bool) {
+	if w.resolvingWaiters {
+		return
+	}
+	w.resolvingWaiters = true
+	defer func() { w.resolvingWaiters = false }()
+
 	for range maxWaiterResolvePasses {
 		if len(w.waiters) == 0 || !w.waitersReady(allowProducing) {
 			return
 		}
 		var stackBuf [4]*waiter
-		ready := w.detachReadyWaiters(allowProducing, stackBuf[:0])
-		if len(ready) == 0 {
+		n, overflow := w.detachReadyWaiters(allowProducing, &stackBuf)
+		if n == 0 {
 			return
 		}
-		for _, wt := range ready {
-			wt.done(w.semRev, false)
-		}
+		w.dispatchWaiterBatch(&stackBuf, n, overflow)
 	}
 	if len(w.waiters) > 0 && w.app != nil {
 		w.app.post(func() {
-			if !w.closed {
-				w.resolveWaiters()
-			}
+			w.resolveWaiters()
 		})
 	}
 }

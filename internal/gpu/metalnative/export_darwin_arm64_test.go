@@ -31,8 +31,9 @@ func (d *Device) snapshot() deviceSnapshot {
 	live := len(d.handles)
 	leaked := d.leakedOnClose
 	nextSeq := d.nextSeq
-	closed := d.closed
-	closing := d.closing
+	cs := d.closeStateValue()
+	closed := cs != deviceOpen
+	closing := cs == deviceClosingDraining || cs == deviceClosingAwaitingReads
 	d.mu.Unlock()
 
 	d.inFlight.mu.Lock()

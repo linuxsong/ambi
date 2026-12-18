@@ -99,14 +99,26 @@ func (d *Device) runBlitLocked(enc *encoderRes, fn func(blit uintptr)) {
 	}
 }
 
-func (d *Device) waitSeqLocked(seq uint64) bool {
-	if seq <= d.CompletedSeq() {
-		return true
+// waitSeqHealthyLocked enforces acquire-ordered validation after ensuring seq
+// is no longer in flight. Fast paths (seq <= CompletedSeq()) never acquire
+// inFlight.mu and always verify closeState and healthState after CompletedSeq().
+func (d *Device) waitSeqHealthyLocked(seq uint64, closedErrMsg string) (waited bool, err error) {
+	if seq > d.CompletedSeq() {
+		d.mu.Unlock()
+		_ = d.waitForSeq(seq)
+		d.mu.Lock()
+		waited = true
 	}
-	d.mu.Unlock()
-	ok := d.waitForSeq(seq)
-	d.mu.Lock()
-	return ok
+	if d.closeStateValue() != deviceOpen {
+		if closedErrMsg == "" {
+			closedErrMsg = "metal: device closed"
+		}
+		return waited, webgpu.WrapStage(webgpu.StageDevice, errors.New(closedErrMsg))
+	}
+	if d.isFaulted() {
+		return waited, d.Fault()
+	}
+	return waited, nil
 }
 
 func (d *Device) WriteBuffer(buffer webgpu.Buffer, offset uint64, data []byte) {
@@ -135,12 +147,20 @@ func (d *Device) WriteBuffer(buffer webgpu.Buffer, offset uint64, data []byte) {
 	if n == 0 {
 		return
 	}
-	for buf.lastSubmitSeq > d.CompletedSeq() {
-		if !d.waitSeqLocked(buf.lastSubmitSeq) || d.unusableLocked() {
+	for {
+		waited, err := d.waitSeqHealthyLocked(buf.lastSubmitSeq, "")
+		if err != nil {
 			return
 		}
+		if !waited {
+			break
+		}
 		buf, ok = lookup[*bufferRes](d, uint64(buffer), "WriteBuffer")
-		if !ok || buf.mappedCount > 0 || buf.released || buf.mtlBuf == 0 {
+		if !ok || buf.released || buf.mtlBuf == 0 {
+			return
+		}
+		if buf.mappedCount > 0 {
+			d.failValidation("WriteBuffer buffer %d is currently mapped", buffer)
 			return
 		}
 	}
@@ -169,9 +189,13 @@ func (d *Device) WriteTexture(destination webgpu.TextureCopy, data []byte, layou
 	if !ok {
 		return
 	}
-	for tex.lastSubmitSeq > d.CompletedSeq() {
-		if !d.waitSeqLocked(tex.lastSubmitSeq) || d.unusableLocked() {
+	for {
+		waited, err := d.waitSeqHealthyLocked(tex.lastSubmitSeq, "")
+		if err != nil {
 			return
+		}
+		if !waited {
+			break
 		}
 		tex, ok = lookup[*textureRes](d, uint64(destination.Texture), "WriteTexture")
 		if !ok || tex.mtlTex == 0 {
@@ -766,7 +790,7 @@ func findBoundEntry(bg *boundGroupSnapshot, binding uint32) (*boundEntry, bool) 
 func (d *Device) EndRenderPass(pass webgpu.RenderPassEncoder) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.closed && !d.closing {
+	if d.closeStateValue() == deviceClosed {
 		return
 	}
 	v, ok := d.handles[uint64(pass)]
@@ -785,7 +809,7 @@ func (d *Device) EndRenderPass(pass webgpu.RenderPassEncoder) {
 func (d *Device) Finish(encoder webgpu.CommandEncoder) webgpu.CommandBuffer {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.closed && !d.closing {
+	if d.closeStateValue() == deviceClosed {
 		return 0
 	}
 	v, ok := d.handles[uint64(encoder)]
@@ -900,7 +924,7 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 	}
 
 	d.inFlight.mu.Lock()
-	if d.inFlight.closed || d.lost.Load() || d.hasFault.Load() {
+	if d.inFlight.closed || d.isFaulted() {
 		d.inFlight.mu.Unlock()
 		d.rt.release(cb)
 		return
@@ -935,12 +959,12 @@ func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]
 		d.mu.Unlock()
 		done(nil, err)
 	}
-	if d.closed || d.closing {
+	if d.closeStateValue() != deviceOpen {
 		failLocked(webgpu.WrapStage(webgpu.StageDevice, errors.New("metal: MapRead on closed device")))
 		return
 	}
-	if err := d.Fault(); err != nil {
-		failLocked(err)
+	if d.isFaulted() {
+		failLocked(d.Fault())
 		return
 	}
 	buf, ok := lookup[*bufferRes](d, uint64(buffer), "MapRead")
@@ -963,15 +987,14 @@ func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]
 		failLocked(d.Fault())
 		return
 	}
-	for buf.lastSubmitSeq > d.CompletedSeq() {
-		d.waitSeqLocked(buf.lastSubmitSeq)
-		if d.closed || d.closing {
-			failLocked(webgpu.WrapStage(webgpu.StageDevice, errors.New("metal: MapRead on closed device")))
-			return
-		}
-		if err := d.Fault(); err != nil {
+	for {
+		waited, err := d.waitSeqHealthyLocked(buf.lastSubmitSeq, "metal: MapRead on closed device")
+		if err != nil {
 			failLocked(err)
 			return
+		}
+		if !waited {
+			break
 		}
 		buf, ok = lookup[*bufferRes](d, uint64(buffer), "MapRead")
 		if !ok {
@@ -1002,7 +1025,7 @@ func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]
 			d.deferReleaseLocked(buf.mtlBuf, buf.lastSubmitSeq)
 			buf.mtlBuf, buf.contents = 0, nil
 		}
-		if d.closing && d.reading == nil {
+		if d.closeStateValue() == deviceClosingAwaitingReads && d.reading == nil {
 			d.finishCloseLocked()
 		}
 		d.mu.Unlock()

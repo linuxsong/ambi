@@ -347,6 +347,23 @@ func (r *inFlightRing) flushAllDeferredLocked(toRelease *[]uintptr) {
 	r.deferred = nil
 }
 
+type deviceCloseState uint32
+
+const (
+	deviceOpen                 deviceCloseState = iota
+	deviceClosingDraining                       // Close() in progress: draining in-flight GPU work & completion handlers
+	deviceClosingAwaitingReads                  // GPU & handlers drained; waiting for active MapRead callbacks to finish
+	deviceClosed                                // finishCloseLocked() completed; all native handles released
+)
+
+type deviceHealthState uint32
+
+const (
+	deviceHealthy deviceHealthState = iota
+	deviceFaulted
+	deviceLost
+)
+
 var deviceRegistry = struct {
 	mu      sync.RWMutex
 	nextID  atomic.Uint64
@@ -368,20 +385,17 @@ type Device struct {
 	report *OpenReport
 	maxBuf uint64
 
-	faultMu  sync.RWMutex
-	fault    error
-	hasFault atomic.Bool
-	lost     atomic.Bool
+	faultMu     sync.RWMutex
+	fault       error
+	healthState atomic.Uint32 // deviceHealthState
 
-	closing bool
-	closed  bool
+	closeState atomic.Uint32 // deviceCloseState
 
 	nextHandle uint64
 	handles    map[uint64]any
 
 	nextSeq        uint64
 	lastSubSeq     atomic.Uint64
-	closedFlag     atomic.Bool
 	inFlight       inFlightRing
 	reading        *mappedReadNode
 	activeHandlers sync.WaitGroup
@@ -446,7 +460,22 @@ func (d *Device) Closed() bool {
 	if d == nil {
 		return true
 	}
-	return d.closedFlag.Load()
+	return d.closeStateValue() != deviceOpen
+}
+
+func (d *Device) closeStateValue() deviceCloseState {
+	if d == nil {
+		return deviceClosed
+	}
+	return deviceCloseState(d.closeState.Load())
+}
+
+func (d *Device) isFaulted() bool {
+	return d != nil && d.healthState.Load() != uint32(deviceHealthy)
+}
+
+func (d *Device) isLost() bool {
+	return d != nil && d.healthState.Load() == uint32(deviceLost)
 }
 
 // LastSubmittedSeq returns the sequence number of the most recent non-zero submission.
@@ -503,7 +532,7 @@ func (d *Device) Fault() error {
 }
 
 func (d *Device) DeviceLost() bool {
-	return d != nil && d.lost.Load()
+	return d.isLost()
 }
 
 // DestroyForTest marks the device lost for integration tests.
@@ -530,11 +559,11 @@ func (d *Device) recordFault(stage webgpu.Stage, err error) {
 		if d.fault == nil {
 			d.fault = webgpu.ForceStage(webgpu.StageDeviceLost, err)
 		}
-		d.hasFault.Store(true)
-		d.lost.Store(true)
+		// Single atomic write avoids any Fault/DeviceLost visibility tear window.
+		d.healthState.Store(uint32(deviceLost))
 	} else if d.fault == nil {
 		d.fault = webgpu.WrapStage(stage, err)
-		d.hasFault.Store(true)
+		d.healthState.Store(uint32(deviceFaulted))
 	}
 	d.faultMu.Unlock()
 
@@ -549,7 +578,7 @@ func (d *Device) failValidation(format string, args ...any) {
 }
 
 func (d *Device) unusableLocked() bool {
-	return d.closed || d.closing || d.lost.Load() || d.hasFault.Load()
+	return d.closeStateValue() != deviceOpen || d.isFaulted()
 }
 
 func (d *Device) registerLocked(v any) uint64 {
@@ -660,7 +689,7 @@ func (d *Device) releaseResourceLocked(v any) {
 func releaseTyped[T any](d *Device, id uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if (d.closed && !d.closing) || id == 0 {
+	if d.closeStateValue() == deviceClosed || id == 0 {
 		return
 	}
 	v, ok := d.handles[id]
@@ -873,24 +902,24 @@ func (d *Device) waitForRingSlot() bool {
 	d.inFlight.mu.Lock()
 	defer d.inFlight.mu.Unlock()
 	for d.inFlight.count >= d.inFlight.cap {
-		if d.inFlight.closed || d.lost.Load() || d.hasFault.Load() {
+		if d.inFlight.closed || d.isFaulted() {
 			return false
 		}
 		d.inFlight.cond.Wait()
 	}
-	return !d.inFlight.closed && !d.lost.Load() && !d.hasFault.Load()
+	return !d.inFlight.closed && !d.isFaulted()
 }
 
 func (d *Device) waitForSeq(seq uint64) bool {
 	d.inFlight.mu.Lock()
 	defer d.inFlight.mu.Unlock()
 	for d.inFlight.completedSeq < seq {
-		if d.inFlight.closed || d.lost.Load() || d.hasFault.Load() {
+		if d.inFlight.closed || d.isFaulted() {
 			return false
 		}
 		d.inFlight.cond.Wait()
 	}
-	return !d.inFlight.closed && !d.lost.Load() && !d.hasFault.Load()
+	return !d.inFlight.closed && !d.isFaulted()
 }
 
 func (d *Device) drainInFlight(closing bool) {
@@ -898,7 +927,7 @@ func (d *Device) drainInFlight(closing bool) {
 	toRelease := stackRel[:0]
 
 	d.inFlight.mu.Lock()
-	for d.inFlight.count > 0 && !d.lost.Load() && !d.inFlight.closed && !d.inFlight.headDroppedLocked() {
+	for d.inFlight.count > 0 && !d.isLost() && !d.inFlight.closed && !d.inFlight.headDroppedLocked() {
 		d.inFlight.cond.Wait()
 	}
 	if closing {
@@ -933,7 +962,7 @@ func (d *Device) WaitIdle() {
 		return
 	}
 	d.mu.Lock()
-	closed := d.closed && !d.closing
+	closed := d.closeStateValue() == deviceClosed
 	d.mu.Unlock()
 	if closed {
 		return
@@ -946,12 +975,11 @@ func (d *Device) Close() {
 		return
 	}
 	d.mu.Lock()
-	if d.closed || d.closing {
+	if d.closeStateValue() != deviceOpen {
 		d.mu.Unlock()
 		return
 	}
-	d.closing, d.closed = true, true
-	d.closedFlag.Store(true)
+	d.closeState.Store(uint32(deviceClosingDraining))
 	d.mu.Unlock()
 
 	d.closeOnce.Do(func() { close(d.closeCh) })
@@ -961,6 +989,7 @@ func (d *Device) Close() {
 	d.activeHandlers.Wait()
 
 	d.mu.Lock()
+	d.closeState.Store(uint32(deviceClosingAwaitingReads))
 	if d.reading == nil {
 		d.finishCloseLocked()
 	}
@@ -986,5 +1015,6 @@ func (d *Device) finishCloseLocked() {
 	d.flushDeferred(true)
 	d.rt.release(d.queue)
 	d.rt.release(d.device)
-	d.queue, d.device, d.closing = 0, 0, false
+	d.queue, d.device = 0, 0
+	d.closeState.Store(uint32(deviceClosed))
 }

@@ -7,10 +7,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 )
@@ -63,6 +65,34 @@ func waitUntilDoneOrFatal(tb testing.TB, desc string, cond func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 	tb.Fatalf("timed out waiting for %s", desc)
+}
+
+func setSplitSeqGateForTest(t *testing.T, dev *Device, gate1, arrived1, gateRest chan struct{}) {
+	t.Helper()
+	setCompletionGateForTest(t, func(devID, _, seq uint64, abort <-chan struct{}) {
+		if devID != dev.id {
+			return
+		}
+		if seq == 1 {
+			if arrived1 != nil {
+				select {
+				case arrived1 <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-gate1:
+			case <-abort:
+			}
+			return
+		}
+		if gateRest != nil {
+			select {
+			case <-gateRest:
+			case <-abort:
+			}
+		}
+	})
 }
 
 func TestOpenMaxInFlightEpochAndClosedContract(t *testing.T) {
@@ -890,20 +920,9 @@ func TestReverseCompletionIdempotencyAndStaleEpoch(t *testing.T) {
 	defer dev.Close()
 
 	gate1 := make(chan struct{})
+	gateRest := make(chan struct{})
 	arrived1 := make(chan struct{}, 1)
-	setCompletionGateForTest(t, func(devID, _, seq uint64, abort <-chan struct{}) {
-		if devID != dev.id || seq != 1 {
-			return
-		}
-		select {
-		case arrived1 <- struct{}{}:
-		default:
-		}
-		select {
-		case <-gate1:
-		case <-abort:
-		}
-	})
+	setSplitSeqGateForTest(t, dev, gate1, arrived1, gateRest)
 
 	for range 4 {
 		tex := dev.CreateTexture(webgpu.TextureDescriptor{
@@ -920,8 +939,9 @@ func TestReverseCompletionIdempotencyAndStaleEpoch(t *testing.T) {
 
 	<-arrived1
 
-	// While Metal completion for seq 1 stays blocked at gate1, drive out-of-order completion 4 -> 3 -> 2
-	// directly via handleCompletion; prefix invariant requires completedSeq == 0 and deferred retained.
+	// While Metal completions for seq 1 (gate1) and seq 2..4 (gateRest) remain blocked,
+	// drive out-of-order completion 4 -> 3 -> 2 directly via handleCompletion; prefix invariant
+	// requires completedSeq == 0 and deferred retained.
 	for _, s := range []uint64{4, 3, 2} {
 		dev.handleCompletion(dev.Epoch(), s, mtlCommandBufferStatusCompleted, 0, "")
 		waitUntilDoneOrFatal(t, fmt.Sprintf("slot %d marked done", s), func() bool {
@@ -936,12 +956,14 @@ func TestReverseCompletionIdempotencyAndStaleEpoch(t *testing.T) {
 	snap := dev.snapshot()
 	if dev.CompletedSeq() != 0 || snap.deferred == 0 || snap.inFlight != 4 {
 		close(gate1)
+		close(gateRest)
 		t.Fatalf("reverse completion broke prefix invariant: %+v", snap)
 	}
 
-	// Unblock seq 1: completedSeq advances contiguously to 4, deferred releases to 0,
+	// Unblock seq 1 and seq 2..4: completedSeq advances contiguously to 4, deferred releases to 0,
 	// and real Metal callbacks for 2..4 arriving later remain strictly idempotent.
 	close(gate1)
+	close(gateRest)
 	dev.WaitIdle()
 	snap = dev.snapshot()
 	if dev.CompletedSeq() != 4 || snap.deferred != 0 || snap.inFlight != 0 {
@@ -973,20 +995,9 @@ func TestMultiSlotFaultsAndDroppedCompletion(t *testing.T) {
 		defer dev.Close()
 
 		gate1 := make(chan struct{})
+		gateRest := make(chan struct{})
 		arrived1 := make(chan struct{}, 1)
-		setCompletionGateForTest(t, func(devID, _, seq uint64, abort <-chan struct{}) {
-			if devID != dev.id || seq != 1 {
-				return
-			}
-			select {
-			case arrived1 <- struct{}{}:
-			default:
-			}
-			select {
-			case <-gate1:
-			case <-abort:
-			}
-		})
+		setSplitSeqGateForTest(t, dev, gate1, arrived1, gateRest)
 
 		tex := dev.CreateTexture(webgpu.TextureDescriptor{
 			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
@@ -1015,12 +1026,12 @@ func TestMultiSlotFaultsAndDroppedCompletion(t *testing.T) {
 					if dev.DeviceLost() && dev.Fault() == nil {
 						lostWithoutFault.Store(true)
 					}
-					time.Sleep(time.Millisecond)
+					runtime.Gosched()
 				}
 			}
 		})
 
-		// Slot 2 fails with DeviceRemoved while slot 1 is still in flight at gate1.
+		// Slot 2 fails with DeviceRemoved while real Metal callbacks for slot 1 (gate1) and slot 2 (gateRest) remain blocked.
 		dev.handleCompletion(dev.Epoch(), 2, mtlCommandBufferStatusError, int64(mtlCommandBufferErrorDeviceRemoved), "gpu removed")
 		waitUntilDoneOrFatal(t, "immediate StageDeviceLost promotion", func() bool {
 			return dev.DeviceLost() && dev.Fault() != nil
@@ -1029,9 +1040,13 @@ func TestMultiSlotFaultsAndDroppedCompletion(t *testing.T) {
 		pollWG.Wait()
 
 		if lostWithoutFault.Load() {
+			close(gate1)
+			close(gateRest)
 			t.Fatal("observed DeviceLost()==true while Fault()==nil")
 		}
 		if st, ok := webgpu.StageOf(dev.Fault()); !ok || st != webgpu.StageDeviceLost {
+			close(gate1)
+			close(gateRest)
 			t.Fatalf("fault stage = (%v, %v), want StageDeviceLost (err=%v)", st, ok, dev.Fault())
 		}
 
@@ -1045,15 +1060,18 @@ func TestMultiSlotFaultsAndDroppedCompletion(t *testing.T) {
 		case <-waitDone:
 		case <-time.After(2 * time.Second):
 			close(gate1)
+			close(gateRest)
 			t.Fatal("WaitIdle hung after DeviceRemoved while slot 1 blocked")
 		}
 		if snapMid := dev.snapshot(); snapMid.inFlight == 0 {
 			close(gate1)
+			close(gateRest)
 			t.Fatalf("drainInFlight(false) dropped incomplete in-flight slots: %+v", snapMid)
 		}
 
-		// Now unblock slot 1: slot 1 + already-reported slot 2 both retire cleanly and drain deferred releases.
+		// Now unblock slot 1 and slot 2 gates: slot 1 + already-reported slot 2 both retire cleanly and drain deferred releases.
 		close(gate1)
+		close(gateRest)
 		waitUntilDoneOrFatal(t, "deferred release after slot 1 finishes", func() bool {
 			s := dev.snapshot()
 			return s.inFlight == 0 && s.deferred == 0 && dev.CompletedSeq() == 2
@@ -1065,20 +1083,10 @@ func TestMultiSlotFaultsAndDroppedCompletion(t *testing.T) {
 
 		neverFinish := make(chan struct{})
 		defer close(neverFinish)
+		gateRest := make(chan struct{})
+		defer close(gateRest)
 		arrived1 := make(chan struct{}, 1)
-		setCompletionGateForTest(t, func(devID, _, seq uint64, abort <-chan struct{}) {
-			if devID != dev.id || seq != 1 {
-				return
-			}
-			select {
-			case arrived1 <- struct{}{}:
-			default:
-			}
-			select {
-			case <-neverFinish:
-			case <-abort:
-			}
-		})
+		setSplitSeqGateForTest(t, dev, neverFinish, arrived1, gateRest)
 
 		tex := dev.CreateTexture(webgpu.TextureDescriptor{
 			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
@@ -1116,20 +1124,9 @@ func TestMultiSlotFaultsAndDroppedCompletion(t *testing.T) {
 		defer dev.Close()
 
 		gate1 := make(chan struct{})
+		gateRest := make(chan struct{})
 		arrived1 := make(chan struct{}, 1)
-		setCompletionGateForTest(t, func(devID, _, seq uint64, abort <-chan struct{}) {
-			if devID != dev.id || seq != 1 {
-				return
-			}
-			select {
-			case arrived1 <- struct{}{}:
-			default:
-			}
-			select {
-			case <-gate1:
-			case <-abort:
-			}
-		})
+		setSplitSeqGateForTest(t, dev, gate1, arrived1, gateRest)
 
 		tex := dev.CreateTexture(webgpu.TextureDescriptor{
 			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
@@ -1145,7 +1142,7 @@ func TestMultiSlotFaultsAndDroppedCompletion(t *testing.T) {
 
 		<-arrived1
 
-		// Ordinary non-DeviceRemoved command buffer error (internal code 2) on seq 2 while seq 1 stays pending.
+		// Ordinary non-DeviceRemoved command buffer error (internal code 2) on seq 2 while seq 1 and seq 2 real callbacks are held.
 		dev.handleCompletion(dev.Epoch(), 2, mtlCommandBufferStatusError, 2, "internal error")
 		waitUntilDoneOrFatal(t, "slot 2 marked done", func() bool {
 			dev.inFlight.mu.Lock()
@@ -1157,12 +1154,14 @@ func TestMultiSlotFaultsAndDroppedCompletion(t *testing.T) {
 
 		if dev.Fault() != nil || dev.DeviceLost() || dev.CompletedSeq() != 0 {
 			close(gate1)
+			close(gateRest)
 			t.Fatalf("ordinary error jumped ahead of seq 1: fault=%v lost=%v completed=%d",
 				dev.Fault(), dev.DeviceLost(), dev.CompletedSeq())
 		}
 
-		// Releasing seq 1 advances completedSeq cleanly to 2, flushes deferred objects, and reports StageDevice (!DeviceLost).
+		// Releasing seq 1 and seq 2 gates advances completedSeq cleanly to 2, flushes deferred objects, and reports StageDevice (!DeviceLost).
 		close(gate1)
+		close(gateRest)
 		dev.WaitIdle()
 		snap := dev.snapshot()
 		if dev.CompletedSeq() != 2 || snap.deferred != 0 || snap.inFlight != 0 {
@@ -1459,4 +1458,345 @@ func TestMultiSlotHighResLifetimeZeroBalance(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestWaitSeqHealthyAcquireFaultChecksAndWriteBufferRemapValidation(t *testing.T) {
+	t.Run("CompletedFastPathStillRejectsFaultAndLostWithoutCorruptingData", func(t *testing.T) {
+		dev := openDeviceWithInFlight(t, 3)
+		defer dev.Close()
+
+		tex := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource | webgpu.TextureUsageCopyDestination,
+			Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+			Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		view := dev.CreateTextureView(tex)
+		buf := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+			Size:  4 * 256,
+		})
+		defer dev.ReleaseTextureView(view)
+		defer dev.ReleaseTexture(tex)
+		defer dev.ReleaseBuffer(buf)
+
+		// Healthy seq 1 writes identifiable red pixels into buf/tex.
+		seq1 := submitClearAndCopyToBuffer(t, dev, tex, view, buf, 4, 4, 256, webgpu.Color{Red: 1, Alpha: 1})
+		waitUntilDoneOrFatal(t, "seq1 completion", func() bool { return dev.CompletedSeq() >= seq1 })
+
+		// Submit a separate failing seq 2 so CompletedSeq (2) >= buf.lastSubmitSeq (1) AND Fault != nil.
+		bufOther := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination, Size: 4 * 256})
+		defer dev.ReleaseBuffer(bufOther)
+		dev.injectNextCmdBufferError(2)
+		_ = submitClearAndCopyToBuffer(t, dev, tex, view, bufOther, 4, 4, 256, webgpu.Color{Green: 1, Alpha: 1})
+		dev.WaitIdle()
+		if dev.CompletedSeq() < 2 || dev.Fault() == nil {
+			t.Fatalf("precondition failed: completed=%d fault=%v", dev.CompletedSeq(), dev.Fault())
+		}
+
+		// Even though seq1 <= CompletedSeq(), MapRead must return the fault error rather than nil.
+		var gotErr error
+		var gotBytes []byte
+		dev.MapRead(buf, 0, 4, func(data []byte, err error) {
+			gotErr = err
+			gotBytes = data
+		})
+		if gotErr == nil || gotBytes != nil {
+			t.Fatalf("MapRead on faulted device with completed seq returned (%v, %v), want error", gotBytes, gotErr)
+		}
+
+		// Direct acquire-order white-box verification of waitSeqHealthyLocked on completed fast-path & closed/faulted transitions.
+		dev.mu.Lock()
+		waited, err := dev.waitSeqHealthyLocked(seq1, "metal: MapRead on closed device")
+		dev.mu.Unlock()
+		if waited || err == nil {
+			t.Fatalf("waitSeqHealthyLocked(completed, faulted) = (%v, %v), want (false, fault)", waited, err)
+		}
+
+		// WriteBuffer/WriteTexture on faulted state must abort before mutating buffer contents.
+		dev.mu.Lock()
+		resBuf, ok := lookup[*bufferRes](dev, uint64(buf), "test")
+		var beforeBytes [4]byte
+		if ok && resBuf.contents != nil {
+			copy(beforeBytes[:], unsafe.Slice((*byte)(resBuf.contents), 4))
+		}
+		dev.mu.Unlock()
+		dev.WriteBuffer(buf, 0, []byte{1, 2, 3, 4})
+		dev.WriteTexture(webgpu.TextureCopy{Texture: tex}, make([]byte, 4*4*4),
+			webgpu.TextureDataLayout{BytesPerRow: 16, RowsPerImage: 4},
+			webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1})
+		dev.mu.Lock()
+		resBuf2, ok2 := lookup[*bufferRes](dev, uint64(buf), "test")
+		if ok2 && resBuf2.contents != nil {
+			if after := unsafe.Slice((*byte)(resBuf2.contents), 4); !bytes.Equal(beforeBytes[:], after) {
+				dev.mu.Unlock()
+				t.Fatalf("WriteBuffer modified contents while faulted: %v -> %v", beforeBytes, after)
+			}
+		}
+		dev.mu.Unlock()
+	})
+
+	t.Run("WriteBufferWakeupMappedBufferCallsFailValidation", func(t *testing.T) {
+		dev := openDeviceWithInFlight(t, 3)
+		defer dev.Close()
+
+		gate1 := make(chan struct{})
+		arrived1 := make(chan struct{}, 1)
+		setSplitSeqGateForTest(t, dev, gate1, arrived1, nil)
+
+		tex := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		view := dev.CreateTextureView(tex)
+		buf := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+			Size:  4 * 256,
+		})
+		defer dev.ReleaseTextureView(view)
+		defer dev.ReleaseTexture(tex)
+		defer dev.ReleaseBuffer(buf)
+
+		_ = submitClearAndCopyToBuffer(t, dev, tex, view, buf, 4, 4, 256, webgpu.Color{Red: 1, Alpha: 1})
+		<-arrived1
+
+		started := make(chan struct{})
+		writeDone := make(chan struct{})
+		go func() {
+			close(started)
+			dev.WriteBuffer(buf, 0, []byte{9, 9, 9, 9})
+			close(writeDone)
+		}()
+		<-started
+		time.Sleep(15 * time.Millisecond)
+
+		// Wait until WriteBuffer releases d.mu inside waitForSeq, then simulate concurrent MapRead mapping buf before gate1 opens.
+		waitUntilDoneOrFatal(t, "WriteBuffer blocked in waitForSeq", func() bool {
+			if !dev.mu.TryLock() {
+				return false
+			}
+			res := dev.handles[uint64(buf)].(*bufferRes)
+			res.mappedCount = 1
+			dev.mu.Unlock()
+			return true
+		})
+
+		close(gate1)
+		select {
+		case <-writeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("WriteBuffer hung after gate1 opened")
+		}
+
+		dev.mu.Lock()
+		dev.handles[uint64(buf)].(*bufferRes).mappedCount = 0
+		dev.mu.Unlock()
+
+		if err := dev.Fault(); err == nil {
+			t.Fatal("expected Fault via failValidation when buffer became mapped after WriteBuffer wait")
+		} else if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+			t.Fatalf("unexpected fault stage = (%v, %v), err=%v", st, ok, err)
+		}
+	})
+
+	t.Run("WaitSeqHealthyRejectsCloseTransitionAfterSeqAdvance", func(t *testing.T) {
+		dev := openDeviceWithInFlight(t, 3)
+		tex := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		view := dev.CreateTextureView(tex)
+		buf := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+			Size:  4 * 256,
+		})
+		seq1 := submitClearAndCopyToBuffer(t, dev, tex, view, buf, 4, 4, 256, webgpu.Color{Red: 1, Alpha: 1})
+		dev.WaitIdle()
+		dev.Close()
+
+		var gotErr error
+		dev.MapRead(buf, 0, 4, func(_ []byte, err error) { gotErr = err })
+		if gotErr == nil {
+			t.Fatal("expected closed error on MapRead after Close")
+		}
+		dev.mu.Lock()
+		waited, wErr := dev.waitSeqHealthyLocked(seq1, "metal: MapRead on closed device")
+		dev.mu.Unlock()
+		if waited || wErr == nil {
+			t.Fatalf("waitSeqHealthyLocked after Close = (%v, %v), want (false, non-nil err)", waited, wErr)
+		}
+		if st, ok := webgpu.StageOf(wErr); !ok || st != webgpu.StageDevice {
+			t.Fatalf("waitSeqHealthyLocked after Close stage = (%v, %v), err=%v", st, ok, wErr)
+		}
+		dev.ReleaseBuffer(buf)
+		dev.ReleaseTextureView(view)
+		dev.ReleaseTexture(tex)
+	})
+}
+
+func TestCloseLifecycleAwaitingReadsRaceSafety(t *testing.T) {
+	t.Run("MapReadExitsBeforeGPUDrains", func(t *testing.T) {
+		dev := openDeviceWithInFlight(t, 3)
+
+		gate2 := make(chan struct{})
+		var gate2Once sync.Once
+		releaseGate2 := func() { gate2Once.Do(func() { close(gate2) }) }
+		defer releaseGate2()
+		arrived2 := make(chan struct{}, 1)
+		setCompletionGateForTest(t, func(devID, _, seq uint64, _ <-chan struct{}) {
+			if devID != dev.id || seq != 2 {
+				return
+			}
+			select {
+			case arrived2 <- struct{}{}:
+			default:
+			}
+			<-gate2
+		})
+
+		tex := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		view := dev.CreateTextureView(tex)
+		buf1 := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead, Size: 4 * 256})
+		buf2 := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination, Size: 4 * 256})
+
+		seq1 := submitClearAndCopyToBuffer(t, dev, tex, view, buf1, 4, 4, 256, webgpu.Color{Red: 1, Alpha: 1})
+		waitUntilDoneOrFatal(t, "seq1 completion", func() bool { return dev.CompletedSeq() >= seq1 })
+
+		_ = submitClearAndCopyToBuffer(t, dev, tex, view, buf2, 4, 4, 256, webgpu.Color{Green: 1, Alpha: 1})
+		<-arrived2
+
+		enteredRead := make(chan struct{})
+		releaseRead := make(chan struct{})
+		readDone := make(chan error, 1)
+		go func() {
+			dev.MapRead(buf1, 0, 4, func(_ []byte, err error) {
+				close(enteredRead)
+				<-releaseRead
+				readDone <- err
+			})
+		}()
+		<-enteredRead
+
+		closeDone := make(chan struct{})
+		go func() {
+			dev.Close()
+			close(closeDone)
+		}()
+		waitUntilDoneOrFatal(t, "Close entered deviceClosingDraining", func() bool {
+			return dev.closeStateValue() == deviceClosingDraining
+		})
+
+		// Let MapRead exit while GPU completion for seq 2 is still blocked in gate2.
+		close(releaseRead)
+		if err := <-readDone; err != nil {
+			t.Fatalf("MapRead err = %v", err)
+		}
+
+		// Close must NOT have released queue/device or called finishCloseLocked yet.
+		select {
+		case <-closeDone:
+			t.Fatal("Close finished prematurely before GPU & handlers drained")
+		default:
+		}
+		dev.mu.Lock()
+		csMid, qMid, dMid := dev.closeStateValue(), dev.queue, dev.device
+		dev.mu.Unlock()
+		if csMid != deviceClosingDraining || qMid == 0 || dMid == 0 {
+			t.Fatalf("premature teardown while GPU draining: state=%v queue=%#x dev=%#x", csMid, qMid, dMid)
+		}
+
+		// Now allow seq 2 to drain: Close completes cleanly exactly once with zero leaks.
+		releaseGate2()
+		select {
+		case <-closeDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Close hung after releasing gate2")
+		}
+		if s := dev.snapshot(); dev.closeStateValue() != deviceClosed || dev.queue != 0 || dev.device != 0 || s.liveHandles != 0 || s.deferred != 0 || s.inFlight != 0 {
+			t.Fatalf("unexpected post-Close state: closeState=%v snap=%+v", dev.closeStateValue(), s)
+		}
+	})
+
+	t.Run("GPUDrainsBeforeMapReadExits", func(t *testing.T) {
+		dev := openDeviceWithInFlight(t, 3)
+
+		tex := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		view := dev.CreateTextureView(tex)
+		buf1 := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead, Size: 4 * 256})
+		buf2 := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead, Size: 4 * 256})
+
+		_ = submitClearAndCopyToBuffer(t, dev, tex, view, buf1, 4, 4, 256, webgpu.Color{Red: 1, Alpha: 1})
+		seq2 := submitClearAndCopyToBuffer(t, dev, tex, view, buf2, 4, 4, 256, webgpu.Color{Blue: 1, Alpha: 1})
+		waitUntilDoneOrFatal(t, "seq1+seq2 completion", func() bool { return dev.CompletedSeq() >= seq2 })
+
+		entered1, release1, done1 := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+		entered2, release2, done2 := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+		go func() {
+			dev.MapRead(buf1, 0, 4, func(_ []byte, err error) {
+				close(entered1)
+				<-release1
+				done1 <- err
+			})
+		}()
+		go func() {
+			dev.MapRead(buf2, 0, 4, func(_ []byte, err error) {
+				close(entered2)
+				<-release2
+				done2 <- err
+			})
+		}()
+		<-entered1
+		<-entered2
+
+		// With no blocked GPU work, Close drains GPU and transitions to deviceClosingAwaitingReads.
+		closeDone := make(chan struct{})
+		go func() {
+			dev.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(3 * time.Second):
+			close(release1)
+			close(release2)
+			t.Fatal("Close hung draining idle device")
+		}
+
+		dev.mu.Lock()
+		csAfterClose, qAfterClose, dAfterClose := dev.closeStateValue(), dev.queue, dev.device
+		dev.mu.Unlock()
+		if csAfterClose != deviceClosingAwaitingReads || qAfterClose == 0 || dAfterClose == 0 {
+			close(release1)
+			close(release2)
+			t.Fatalf("after GPU drain with active reads: state=%v queue=%#x dev=%#x, want deviceClosingAwaitingReads", csAfterClose, qAfterClose, dAfterClose)
+		}
+
+		// Releasing only read 1 must keep queue/device intact until read 2 finishes.
+		close(release1)
+		if err := <-done1; err != nil {
+			close(release2)
+			t.Fatalf("MapRead 1 err = %v", err)
+		}
+		dev.mu.Lock()
+		csAfter1, qAfter1, dAfter1 := dev.closeStateValue(), dev.queue, dev.device
+		dev.mu.Unlock()
+		if csAfter1 != deviceClosingAwaitingReads || qAfter1 == 0 || dAfter1 == 0 {
+			close(release2)
+			t.Fatalf("teardown ran while read 2 still active: state=%v queue=%#x dev=%#x", csAfter1, qAfter1, dAfter1)
+		}
+
+		// Releasing the final MapRead must run finishCloseLocked exactly once and reach deviceClosed.
+		close(release2)
+		if err := <-done2; err != nil {
+			t.Fatalf("MapRead 2 err = %v", err)
+		}
+		if s := dev.snapshot(); dev.closeStateValue() != deviceClosed || dev.queue != 0 || dev.device != 0 || s.liveHandles != 0 || s.deferred != 0 || s.inFlight != 0 {
+			t.Fatalf("after final MapRead exited: closeState=%v snap=%+v", dev.closeStateValue(), s)
+		}
+	})
 }

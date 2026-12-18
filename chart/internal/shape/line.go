@@ -85,21 +85,22 @@ func AreaFlatBase(xs, ys []float64, baseY float64, c Curve) []Cmd {
 	cv := newCurve(c, p)
 	n := min(len(xs), len(ys))
 	on := false
-	j := 0
+	var startX, endX float64
 	for i := 0; i <= n; i++ {
 		defined := i < n && finite(xs[i]) && finite(ys[i])
 		if defined != on {
 			if on = defined; on {
-				j = i
+				startX = xs[i]
 				cv.areaStart()
 				cv.lineStart()
 			} else {
 				cv.lineEnd()
-				closeFlatRun(p, xs[j], xs[i-1], baseY)
+				closeFlatRun(p, startX, endX, baseY)
 				cv.areaEnd()
 			}
 		}
 		if on {
+			endX = xs[i]
 			cv.point(xs[i], ys[i])
 		}
 	}

@@ -14,14 +14,14 @@ import (
 // An external edit or a read-only transition ends only this field's
 // composition. The normal text-input sync publishes the new revision.
 func (w *windowRuntime) discardFieldPreedit(n *node) {
-	if w.focus == n.id && w.composing {
+	if w.focus == n.id && (w.composing || w.imeCommitPending) {
 		w.clearComposition()
 	}
 }
 
 // imeField returns the focused self-drawn field and its state.
 func (w *windowRuntime) imeField() (*node, *editState) {
-	if w.closed || w.isModalBlocked() {
+	if w.isClosingOrClosed() || w.isModalBlocked() {
 		return nil, nil
 	}
 	n := w.focusedNode()
@@ -217,6 +217,20 @@ func (w *windowRuntime) imeIndexAt(x, y float32) int {
 // replaceText replaces committed text of the focused self-drawn field for
 // an input method (platform.Handler.ReplaceText), as typed.
 func (w *windowRuntime) replaceText(start, end int, s string) {
+	if w.isClosingOrClosed() {
+		return
+	}
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	editScope := w.enterNativeEdit()
+	defer w.abortNativeEdit(editScope)
+	w.replaceTextBody(start, end, s)
+	w.finishNativeEdit(editScope)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) replaceTextBody(start, end int, s string) {
+	w.imeCommitPending = false
 	n, ed := w.imeField()
 	if ed == nil || w.composing || n.tf.readOnly {
 		return
@@ -245,6 +259,19 @@ func (w *windowRuntime) replaceText(start, end int, s string) {
 // assistive technology (platform.Handler.SelectText), with the caret at
 // end.
 func (w *windowRuntime) selectText(start, end int) {
+	if w.isClosingOrClosed() {
+		return
+	}
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	editScope := w.enterNativeEdit()
+	defer w.abortNativeEdit(editScope)
+	w.selectTextBody(start, end)
+	w.finishNativeEdit(editScope)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) selectTextBody(start, end int) {
 	n, ed := w.imeField()
 	if ed == nil || w.composing {
 		return

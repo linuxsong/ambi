@@ -963,7 +963,7 @@ func testColorPickerDragCancelAndInterruptedPopover(t *testing.T, headless func(
 		t.Fatal("Escape did not close cf/popover during active drag")
 	}
 	var captureAfterEscape string
-	fh.do(func() { captureAfterEscape = fh.w.capture })
+	fh.do(func() { captureAfterEscape = fh.w.captureID() })
 	if captureAfterEscape != "" || fEnds != 1 {
 		t.Fatalf("after Escape close mid-drag: capture=%q fEnds=%d, want empty capture and 1 DragEnd", captureAfterEscape, fEnds)
 	}

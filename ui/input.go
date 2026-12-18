@@ -77,14 +77,59 @@ func target(f *frame, hit *node, ok func(*node) bool) *node {
 }
 
 func (w *windowRuntime) pointer(e platform.PointerEvent) {
-	if w.presented == nil || w.closed {
+	if w.isClosingOrClosed() {
 		return
 	}
+	if !w.canAcceptSyncInput() {
+		if e.Kind == platform.PointerCancel {
+			w.pointerCancelBusy(e)
+		} else {
+			w.enqueuePendingPointer(e)
+		}
+		return
+	}
+	if e.Kind == platform.PointerCancel {
+		scope := w.enterInputDispatch(false)
+		defer w.abortInputDispatch(scope)
+		w.pointerCancelBody(e)
+		w.finishInputDispatch(scope)
+		return
+	}
+	if w.presented == nil {
+		return
+	}
+	scope := w.enterInputDispatch(e.Kind == platform.PointerDown || e.Kind == platform.PointerUp)
+	defer w.abortInputDispatch(scope)
+	w.pointerBody(e, false, w.hideGeneration)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, expectedHideGen uint64) {
+	if w.presented == nil || w.isClosingOrClosed() {
+		return
+	}
+	w.interact.recordPointerEdge(e)
+	prevCtx := w.interact.pushDiscreteInputCtx(e)
+	defer w.interact.popDiscreteInputCtx(prevCtx)
 	if e.Kind == platform.PointerDown || e.Kind == platform.PointerUp {
-		marks, ok := w.prepareDiscreteInput()
+		marks, flushScope, ok := w.preparePointerDiscreteInput()
+		w.lockInputAfterFlush()
 		if !ok {
 			if e.Kind == platform.PointerUp && !w.closed {
-				w.pointerUp(nil, Point{}, e, false)
+				w.flushAbortReleaseUp(flushScope, e)
+			}
+			return
+		}
+		if fromQueue && w.hideGeneration != expectedHideGen {
+			return
+		}
+		if w.isModalBlocked() {
+			if fromQueue {
+				return
+			}
+			if e.Kind == platform.PointerDown && e.Button == platform.ButtonLeft {
+				blocker, byFP := w.modalBlock()
+				w.bounceModalBlock(blocker, byFP)
 			}
 			return
 		}
@@ -98,35 +143,49 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		return
 	}
 	p := Point{e.X, e.Y}
-	w.pointerPos, w.pointerIn = p, e.Kind != platform.PointerLeave
-	w.clearMovedMenuKeyAt(f, p, !w.pointerIn)
-	w.pointerMods = Modifiers(e.Mods)
-	defer func() { w.pointerMods = 0 }()
+	w.interact.pointerMods = Modifiers(e.Mods)
+	defer func() { w.interact.pointerMods = 0 }()
+	var downHit, downRegionNode *node
+	var downRegion windowRegion
+	if e.Kind == platform.PointerDown {
+		downHit, downRegion, downRegionNode = f.windowHit(p)
+		if w.hostDownCaptureConflict(f, downHit, downRegion, downRegionNode, e, p) {
+			w.dismissLayers(downHit, p, e.Button == platform.ButtonLeft)
+			return
+		}
+	}
+	if e.Kind == platform.PointerMove && (w.hidden || w.frozenTrayPanel()) {
+		return
+	}
+	w.interact.pointerPos, w.interact.pointerIn = p, e.Kind != platform.PointerLeave
+	w.clearMovedMenuKeyAt(f, p, !w.interact.pointerIn)
 	if w.app.scrollbarPolicyKnown || f.autoHideScrollbars() {
 		defer w.scrollbarPointerChanged(f)
 	}
 	switch e.Kind {
 	case platform.PointerMove:
-		if c := &w.textClick; c.id != "" && c.stop == nil && w.beyondDragThreshold(Point{c.event.X, c.event.Y}, p) {
+		if c := &w.interact.textClick; c.id != "" && c.stop == nil && w.beyondDragThreshold(Point{c.event.X, c.event.Y}, p) {
 			w.cancelTextClick()
 		}
-		if w.linkPress.id != "" && w.beyondDragThreshold(w.linkPress.at, p) {
-			w.linkPress.id = ""
+		if w.interact.primary.gesture.linkPressID != "" && w.beyondDragThreshold(w.interact.primary.gesture.linkPressAt, p) {
+			w.interact.primary.gesture.linkPressID = ""
 		}
 		if w.moveFromTitleBar(p) {
 			return
 		}
-		if w.scrollDrag != "" {
-			if n := f.byID.get(w.scrollDrag); n != nil {
+		if w.interact.scroll.id != "" {
+			if n := f.byID.get(w.interact.scroll.id); n != nil && !n.isHidden() && !n.isBusy() && !f.blocked(n) && (!n.multilineField() || !n.disabled) {
 				w.dragScrollbar(f, n, p)
+			} else {
+				w.interact.scroll = scrollbarDragState{}
 			}
 			return
 		}
 		if w.dragMove(p) {
 			return
 		}
-		if w.hostCapture != "" {
-			if n := f.byID.get(w.hostCapture); n != nil {
+		if hc := w.interact.host.captureID; hc != "" {
+			if n := f.byID.get(hc); n != nil && (w.interact.host.captureSt == nil || (w.hosts[hc] == w.interact.host.captureSt && !w.closedHosts[hc])) {
 				if fwd := w.compositedHostForwarder(n); fwd != nil {
 					w.updateCursor(f, n)
 					local := e
@@ -135,22 +194,29 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 					return
 				}
 			}
-			w.hostCapture = ""
+			w.interact.clearHostCapture()
 		}
 		hit := w.updateHover(f, p)
-		if w.menuBarFocus != nil && w.capture == "" {
+		if w.inputRevoked() || w.presented != f {
+			return
+		}
+		if w.menuBarFocus != nil && w.captureID() == "" {
 			w.hoverMenuBar(f, hit)
 		}
 		w.pointerMoved(f, p, Modifiers(e.Mods))
-		if w.capture == "" {
+		if w.inputRevoked() || w.presented != f {
+			return
+		}
+		capID := w.captureID()
+		if capID == "" {
 			if fwd := w.compositedHostForwarder(hit); fwd != nil {
-				w.hostHover = hit.id
+				w.interact.setHostHover(hit.id, w.hosts[hit.id])
 				local := e
 				local.X, local.Y = hostLocalPoint(hit, p)
 				fwd.HostPointer(hit.id, local)
 			}
 		}
-		if n := f.byID.get(w.capture); n != nil {
+		if n := f.byID.get(capID); n != nil {
 			if n.kind == kindTextField {
 				// Beyond a multi-line field's top or bottom the frame
 				// clock scrolls it (autoScroll) and the selection ends on
@@ -158,18 +224,18 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 				at, auto := w.trackAreaSelection(n, p)
 				w.fieldPointer(n, at, true)
 				if ed := w.fieldEdit(n); ed != nil {
-					if w.selectUnit.id == n.id {
-						ed.extendUnit(w.selectUnit, ed.caret)
+					if w.interact.matchesSelectUnit(n.id) {
+						ed.extendUnit(w.interact.selectUnit, ed.caret)
 					}
 					if !auto {
 						w.requestAreaCaret(n, ed, 0)
 					}
 				}
 			}
-			if n.selectable && (w.textClick.id != n.id || w.textClick.stop != nil) {
+			if n.selectable && (w.interact.textClick.id != n.id || w.interact.textClick.stop != nil) {
 				w.textPointer(n, p, true)
 			}
-			if n.onDrag != nil {
+			if n.onDrag != nil && !n.disabled && w.interact.isCapturedID(n.id) {
 				w.drag(n, DragMove, p)
 			}
 		}
@@ -177,25 +243,28 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		w.cancelTextClick()
 		primary := e.Button == platform.ButtonLeft
 		if primary {
-			w.suppressPress = false
-			w.linkPress.id = ""
+			w.interact.primary.gesture.suppressPress = false
+			w.interact.primary.gesture.linkPressID = ""
 		}
-		hit, region, regionNode := f.windowHit(p)
+		hit, region, regionNode := downHit, downRegion, downRegionNode
 		w.updateHoverHit(f, hit)
+		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+			return
+		}
 		w.hideTooltip()
 		suppress := w.dismissLayers(hit, p, primary)
 		// OnDismiss can open a modal and cancel the press on this stack.
-		if w.closed || w.hidden || w.isModalBlocked() || w.presented != f && w.presented.blocked(hit) {
+		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f && w.presented.blocked(hit) {
 			return
 		}
 		if primary {
-			w.suppressPress = suppress
+			w.interact.primary.gesture.suppressPress = suppress
 		}
 		if w.titleBar != nil {
 			if e.Button == platform.ButtonLeft {
 				w.titleBar.moveArmed = false
 			}
-			if region != windowDrag || w.suppressPress || e.Button != platform.ButtonLeft {
+			if region != windowDrag || w.interact.primary.gesture.suppressPress || e.Button != platform.ButtonLeft {
 				w.titleBar.firstPress = time.Time{}
 			}
 		}
@@ -232,15 +301,12 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 				return
 			}
 			if fwd := w.compositedHostForwarder(hit); fwd != nil {
+				origSt := w.hosts[hit.id]
 				if hit.focusable && hit.id != "" {
 					w.leavePreedit(hit.id)
 					w.setFocus(hit.id, false)
 				}
-				w.hostHover = hit.id
-				w.hostCapture, w.hostCaptureBtn = hit.id, e.Button
-				local := e
-				local.X, local.Y = hostLocalPoint(hit, p)
-				fwd.HostPointer(hit.id, local)
+				w.forwardHostPointerDown(f, hit, e, p, origSt, true)
 				return
 			}
 			if region == windowDrag {
@@ -248,7 +314,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			}
 			return
 		}
-		if region == windowDrag && !w.suppressPress {
+		if region == windowDrag && !w.interact.primary.gesture.suppressPress {
 			w.titleBarPress(e, p)
 			return
 		}
@@ -256,19 +322,13 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 			return
 		}
 		if e.Button == platform.ButtonMiddle {
-			w.middlePress = ""
+			w.interact.middlePress = ""
 			if t := target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }); t != nil {
-				w.middlePress = t.id
+				w.interact.middlePress = t.id
 				return
 			}
-			if !w.suppressPress {
-				if fwd := w.compositedHostForwarder(hit); fwd != nil {
-					w.hostHover = hit.id
-					w.hostCapture, w.hostCaptureBtn = hit.id, e.Button
-					local := e
-					local.X, local.Y = hostLocalPoint(hit, p)
-					fwd.HostPointer(hit.id, local)
-				}
+			if !w.interact.primary.gesture.suppressPress {
+				w.forwardHostPointerDown(f, hit, e, p, nil, false)
 			}
 			return
 		}
@@ -278,20 +338,27 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		if n, axis := f.scrollbarAt(hit, p, true); n != nil {
 			g := f.window(n)
 			q, vis := g.unmap(p), g.visible() // in n's space
+			var grab float32
 			if axis == scrollbarVertical {
 				th := n.thumb(vis)
-				w.scrollGrab = th.Height / 2
+				grab = th.Height / 2
 				if th.Contains(q) {
-					w.scrollGrab = q.Y - th.Y
+					grab = q.Y - th.Y
 				}
 			} else {
 				th := n.hThumb(vis)
-				w.scrollGrab = th.Width / 2
+				grab = th.Width / 2
 				if th.Contains(q) {
-					w.scrollGrab = q.X - th.X
+					grab = q.X - th.X
 				}
 			}
-			w.scrollDrag, w.scrollDragX = n.id, axis == scrollbarHorizontal
+			w.interact.nextToken++
+			w.interact.scroll = scrollbarDragState{
+				token:      w.interact.nextToken,
+				id:         n.id,
+				grab:       grab,
+				horizontal: axis == scrollbarHorizontal,
+			}
 			w.dragScrollbar(f, n, p)
 			return
 		}
@@ -327,55 +394,62 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 		if w.focus != wasFocused {
 			w.refAsk.userMovedFocus()
 		}
+		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+			return
+		}
 		t := target(f, hit, pointerPressTarget)
 		if t == hit && linkText != nil {
 			if linkText.selectable && e.Clicks >= 2 {
 				t = linkText
-			} else if e.Clicks == 1 && !w.suppressPress {
-				w.linkPress.id, w.linkPress.at = t.id, p
+			} else if e.Clicks == 1 && !w.interact.primary.gesture.suppressPress {
+				w.interact.primary.gesture.linkPressID, w.interact.primary.gesture.linkPressAt = t.id, p
 			}
 		}
 		w.armDrag(hit, t, p)
+		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+			return
+		}
 		if t == nil {
-			if !w.suppressPress {
-				if fwd := w.compositedHostForwarder(hit); fwd != nil {
-					w.hostHover = hit.id
-					w.hostCapture, w.hostCaptureBtn = hit.id, e.Button
-					local := e
-					local.X, local.Y = hostLocalPoint(hit, p)
-					fwd.HostPointer(hit.id, local)
-				}
+			if !w.interact.primary.gesture.suppressPress {
+				w.forwardHostPointerDown(f, hit, e, p, nil, false)
 			}
 			return
 		}
 		if t.isBusy() {
 			return
 		}
-		w.capturePress(t)
+		tok := w.capturePress(t)
+		if d := w.interact.dnd; d != nil && !d.active && !d.external {
+			d.pressID, d.pressToken = t.id, tok
+		}
 		if t.onDrag != nil {
-			w.dragStart = p
 			w.drag(t, DragStart, p)
+			if !w.canContinueGesture(tok) || w.presented != f {
+				return
+			}
 		}
 		if t.selectable {
 			w.setSelectionOwner(t.id)
-			w.selectUnit = selectUnit{}
+			w.interact.selectUnit = selectUnit{}
 			w.textPointer(t, p, e.Mods&platform.ModShift != 0)
 			if e.Clicks >= 2 {
-				w.selectUnit = w.textSelection(t).selectClicks(e.Clicks, true, false)
-				w.selectUnit.id = t.id
+				w.interact.selectUnit = w.textSelection(t).selectClicks(e.Clicks, true, false)
+				w.interact.selectUnit.token = tok
+				w.interact.selectUnit.id = t.id
 			}
-			if t.hasTextClick() && t == hit && !w.suppressPress && e.Clicks == 1 && e.Mods == 0 {
-				w.beginTextClick(t, p)
+			if t.hasTextClick() && t == hit && !w.interact.primary.gesture.suppressPress && e.Clicks == 1 && e.Mods == 0 {
+				w.beginTextClick(t, p, tok)
 			}
 		}
 		if t.kind == kindTextField {
 			w.setSelectionOwner("")
 			w.fieldPointer(t, p, e.Mods&platform.ModShift != 0)
-			w.selectUnit = selectUnit{}
+			w.interact.selectUnit = selectUnit{}
 			if ed := w.fieldEdit(t); ed != nil {
 				if e.Clicks >= 2 && t.tf != nil {
-					w.selectUnit = ed.selectClicks(e.Clicks, t.tf.multiline, t.tf.secure)
-					w.selectUnit.id = t.id
+					w.interact.selectUnit = ed.selectClicks(e.Clicks, t.tf.multiline, t.tf.secure)
+					w.interact.selectUnit.token = tok
+					w.interact.selectUnit.id = t.id
 				}
 				w.requestAreaCaret(t, ed, 0)
 			}
@@ -390,11 +464,16 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 }
 
 func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, deliver bool) {
-	if w.hostCapture != "" && e.Button == w.hostCaptureBtn {
-		id := w.hostCapture
-		w.hostCapture, w.hostCaptureBtn = "", 0
-		if deliver {
-			if n := f.byID.get(id); n != nil {
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	w.pointerUpBody(f, p, e, deliver)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) pointerUpBody(f *frame, p Point, e platform.PointerEvent, deliver bool) {
+	if id, st, shouldForward, matched := w.interact.matchHostUp(e.Button); matched {
+		if deliver && shouldForward {
+			if n := f.byID.get(id); n != nil && (st == nil || (w.hosts[id] == st && !w.closedHosts[id])) {
 				if fwd := w.compositedHostForwarder(n); fwd != nil {
 					local := e
 					local.X, local.Y = hostLocalPoint(n, p)
@@ -408,13 +487,13 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, de
 	if e.Button == platform.ButtonRight {
 		return // Right presses open menus on down and do not own left capture.
 	}
-	if e.Button == platform.ButtonLeft && w.titleBar != nil && w.titleBar.moveArmed {
+	if deliver && e.Button == platform.ButtonLeft && w.titleBar != nil && w.titleBar.moveArmed {
 		w.titleBar.moveArmed = false
 		return
 	}
 	if e.Button == platform.ButtonMiddle {
-		id := w.middlePress
-		w.middlePress = ""
+		id := w.interact.middlePress
+		w.interact.middlePress = ""
 		if deliver {
 			if n := f.byID.get(id); n != nil && !n.disabled && !n.isBusy() && n.onMiddle != nil {
 				if hit := f.hitTest(p); hit != nil && f.contains(n, hit) {
@@ -425,43 +504,61 @@ func (w *windowRuntime) pointerUp(f *frame, p Point, e platform.PointerEvent, de
 		}
 		return
 	}
-	suppressed, linkPress := w.suppressPress, w.linkPress
-	w.suppressPress, w.linkPress.id = false, ""
-	if w.scrollDrag != "" {
-		w.scrollDrag, w.scrollDragX = "", false
+	suppressed := w.interact.primary.gesture.suppressPress
+	linkID, linkAt := w.interact.primary.gesture.linkPressID, w.interact.primary.gesture.linkPressAt
+	w.interact.primary.gesture.suppressPress = false
+	w.interact.primary.gesture.linkPressID = ""
+	if deliver && w.buttonCanceled(e.Button) {
+		return
+	}
+	if w.interact.scroll.id != "" {
+		w.interact.scroll = scrollbarDragState{}
 		return
 	}
 	if deliver && w.dragRelease(p) {
 		return
 	}
-	if !deliver && w.dnd != nil && !w.dnd.external {
+	if !deliver && w.interact.dnd != nil && !w.interact.dnd.external {
 		w.endDrag(false)
 	}
-	if w.capture == "" {
+	if !deliver {
+		plan := w.retireButtonCaptureInternal(e.Button)
+		w.applyTeardownPaintOnly(&plan)
 		return
 	}
-	id := w.releasePress(true)
-	if !deliver {
-		w.clearCaptureState(id)
-		w.cancelTextClick()
+	id, gs, needDirty := w.beginNormalUp()
+	if id == "" {
 		return
+	}
+	defer w.interact.finishNormalUp(gs.token)
+	if needDirty {
+		w.markDirty()
+	}
+	if n := w.presentedNode(id); n.pressStyle() {
+		w.markPaintState(id)
 	}
 	n := f.byID.get(id)
 	if n != nil && n.onDrag != nil && !n.disabled {
-		w.drag(n, DragEnd, p)
-	}
-	if w.capture == "" {
-		w.clearCaptureState(id)
+		w.dragWithStart(n, DragEnd, p, gs.dragStart)
+		if !w.canContinueGesture(gs.token) {
+			return
+		}
 	}
 	if suppressed {
 		return
 	}
 	hit := f.hitTest(p)
-	w.releaseTextClick(f, id, hit, p)
+	w.releaseTextClick(f, id, hit, p, gs.token)
+	if !w.canContinueGesture(gs.token) {
+		return
+	}
 	if n != nil && !n.disabled && !n.isBusy() && hit != nil && f.contains(n, hit) {
 		if n.activatable() {
-			if f.richLinkParent(n) == nil || linkPress.id == id && !w.beyondDragThreshold(linkPress.at, p) {
+			if f.richLinkParent(n) == nil || linkID == id && !w.beyondDragThreshold(linkAt, p) {
 				w.activate(n)
+				if !w.canContinueGesture(gs.token) {
+					return
+				}
 			}
 		}
 		if e.Clicks == 2 && n.onDoubleClick != nil {
@@ -502,8 +599,8 @@ func (w *windowRuntime) beyondDragThreshold(from, to Point) bool {
 	return dx*dx+dy*dy > th*th
 }
 
-func (w *windowRuntime) capturePress(n *node) {
-	w.areaDrag = areaSelectionDrag{}
+func (w *windowRuntime) capturePress(n *node) gestureToken {
+	w.interact.areaDrag = areaSelectionDrag{}
 	press := n.pressStyle()
 	st := w.states[n.id]
 	if st == nil && press {
@@ -512,18 +609,19 @@ func (w *windowRuntime) capturePress(n *node) {
 	if st != nil {
 		st.setPressed(true)
 	}
-	w.capture = n.id
+	tok := w.interact.armCapture(n.id, w.interact.pointerPos, n.onDrag != nil)
 	if press {
 		w.markPaintState(n.id)
 	}
+	return tok
 }
 
 func (w *windowRuntime) releasePress(endSelection bool) string {
-	id := w.capture
+	id := w.captureID()
 	if id == "" {
 		return ""
 	}
-	w.capture = ""
+	w.interact.primary.gesture = gestureState{}
 	if endSelection {
 		w.endSelecting(id)
 	}
@@ -542,17 +640,35 @@ func (w *windowRuntime) updateHover(f *frame, p Point) *node {
 	return hit
 }
 
+func (w *windowRuntime) pointerFrameAborted(f *frame) bool {
+	return w.inputRevoked() || w.hidden || w.frozenTrayPanel() || w.presented != f
+}
+
 func (w *windowRuntime) updateHoverHit(f *frame, hit *node) {
-	if w.hostHover != "" && w.hostCapture == "" && (hit == nil || hit.id != w.hostHover) {
-		w.leaveHostHover(platform.Modifiers(w.pointerMods))
+	if w.pointerFrameAborted(f) {
+		return
+	}
+	if w.interact.host.hoverID != "" && !w.interact.hasActiveHostCapture() && (hit == nil || hit.id != w.interact.host.hoverID) {
+		w.leaveHostHover(platform.Modifiers(w.interact.pointerMods))
+		if w.pointerFrameAborted(f) {
+			return
+		}
 	}
 	var chain []string
+	if !w.interact.hover.scratchOwned {
+		w.interact.hover.scratchOwned = true
+		chain = w.interact.hover.scratch[:0]
+		w.interact.hover.scratch = nil
+	}
 	for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
 		if n.id != "" {
 			chain = append(chain, n.id)
 		}
 	}
 	w.setHoverChain(chain)
+	if w.pointerFrameAborted(f) {
+		return
+	}
 	tip := ""
 	for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
 		if n.tooltip != "" && n.id != "" {
@@ -570,7 +686,7 @@ func (w *windowRuntime) updateCursor(f *frame, hit *node) {
 	if w.plat == nil {
 		return
 	}
-	if n, _ := f.scrollbarAt(hit, w.pointerPos, true); n != nil && n.multilineField() {
+	if n, _ := f.scrollbarAt(hit, w.interact.pointerPos, true); n != nil && n.multilineField() {
 		// Over its scrollbar a text field shows the arrow, not the I-beam.
 		w.plat.SetCursor(platform.Cursor(CursorDefault))
 		return
@@ -633,11 +749,28 @@ func (w *windowRuntime) hideTooltip() {
 }
 
 func (w *windowRuntime) setHoverChain(chain []string) {
-	if slices.Equal(chain, w.hoverChain) {
+	owned := w.interact.hover.scratchOwned
+	if slices.Equal(chain, w.interact.hover.chain) {
+		if owned {
+			clear(chain)
+			w.interact.hover.scratch = chain[:0]
+			w.interact.hover.scratchOwned = false
+		}
 		return
 	}
-	old := w.hoverChain
-	left, entered := hoverChanges(old, chain)
+	next := chain
+	if owned {
+		if len(chain) > 0 {
+			next = slices.Clone(chain)
+		} else {
+			next = nil
+		}
+		clear(chain)
+		w.interact.hover.scratch = chain[:0]
+		w.interact.hover.scratchOwned = false
+	}
+	old := w.interact.hover.chain
+	left, entered := hoverChanges(old, next)
 	for _, id := range left {
 		if st := w.states[id]; st != nil {
 			st.setHovered(false)
@@ -655,9 +788,9 @@ func (w *windowRuntime) setHoverChain(chain []string) {
 		}
 		w.scheduleHoverInvalidation(id)
 	}
-	w.hoverChain = chain
+	w.interact.hover.chain = next
 	if len(left) != 0 {
-		w.pointerLeft(old, chain)
+		w.pointerLeft(old, next)
 	}
 }
 
@@ -672,9 +805,13 @@ func (w *windowRuntime) scheduleHoverInvalidation(id string) {
 }
 
 func (w *windowRuntime) drag(n *node, phase DragPhase, p Point) {
+	w.dragWithStart(n, phase, p, w.interact.primary.gesture.dragStart)
+}
+
+func (w *windowRuntime) dragWithStart(n *node, phase DragPhase, p, start Point) {
 	f := w.presented
 	l, s := f.local(n, p), n.localSize(f.scale)
-	n.onDrag(w.nodeContext(n), DragEvent{Phase: phase, X: p.X, Y: p.Y, DX: p.X - w.dragStart.X, DY: p.Y - w.dragStart.Y,
+	n.onDrag(w.nodeContext(n), DragEvent{Phase: phase, X: p.X, Y: p.Y, DX: p.X - start.X, DY: p.Y - start.Y,
 		LocalX: l.X, LocalY: l.Y, Width: s.Width, Height: s.Height})
 	w.afterHandler(n.owner, causeEvent, n.id)
 }
@@ -682,27 +819,42 @@ func (w *windowRuntime) drag(n *node, phase DragPhase, p Point) {
 // dragScrollbar scrolls n so the thumb follows the pointer at p, in window
 // coordinates (f: the presented frame).
 func (w *windowRuntime) dragScrollbar(f *frame, n *node, p Point) {
-	g := f.window(n)
-	p, vis := g.unmap(p), g.visible()
-	if n.multilineField() && n.disabled {
-		w.scrollDrag = "" // disabled while dragging
+	sc := w.interact.scroll
+	if sc.id == "" || w.inputRevoked() {
 		return
 	}
+	if n == nil || n.id != sc.id || n.isHidden() || n.isBusy() || f.blocked(n) || (n.multilineField() && n.disabled) {
+		w.interact.scroll = scrollbarDragState{}
+		return
+	}
+	g := f.window(n)
+	p, vis := g.unmap(p), g.visible()
 	st := w.state(n.id)
 	w.interruptScroll(n, st)
-	if w.scrollDragX {
+	if w.inputRevoked() || w.interact.scroll.id != sc.id || w.interact.scroll.token != sc.token {
+		return
+	}
+	if sc.horizontal {
 		track, ok := n.hScrollbar(vis)
 		th := n.hThumb(vis)
-		if span := track.Width - th.Width; ok && span > 0 {
-			st.setScrollX(clampf(n.scrollMin.X+(p.X-w.scrollGrab-track.X)/span*n.scrollSpanX(), n.scrollMin.X, n.scrollMax.X))
+		if !ok || n.scrollSpanX() <= 0 {
+			w.interact.scroll = scrollbarDragState{}
+			return
+		}
+		if span := track.Width - th.Width; span > 0 {
+			st.setScrollX(clampf(n.scrollMin.X+(p.X-sc.grab-track.X)/span*n.scrollSpanX(), n.scrollMin.X, n.scrollMax.X))
 			w.markDirty()
 		}
 		return
 	}
 	track, ok := n.scrollbar(vis)
 	th := n.thumb(vis)
-	if span := track.Height - th.Height; ok && span > 0 {
-		st.setScrollY(clampf(n.scrollMin.Y+(p.Y-w.scrollGrab-track.Y)/span*n.scrollSpanY(), n.scrollMin.Y, n.scrollMax.Y))
+	if !ok || n.scrollSpanY() <= 0 {
+		w.interact.scroll = scrollbarDragState{}
+		return
+	}
+	if span := track.Height - th.Height; span > 0 {
+		st.setScrollY(clampf(n.scrollMin.Y+(p.Y-sc.grab-track.Y)/span*n.scrollSpanY(), n.scrollMin.Y, n.scrollMax.Y))
 		w.markDirty()
 	}
 }
@@ -1005,6 +1157,32 @@ func (w *windowRuntime) focusSemantic(n *node) error {
 	return errors.New("focus is held by IME composition")
 }
 
+func (w *windowRuntime) runInternalCommit(runSafeExit func() bool, fn func()) {
+	w.clearIdleIMEPending()
+	w.commitPhase = phaseInternal
+	drained, finished := false, false
+	defer func() {
+		if !drained {
+			w.finishDrainPostCommit(0)
+		}
+		if !finished && !w.inInputDispatch() && !w.producingFrame && !w.building && w.inputExitPhase == inputExitIdle {
+			w.clearDeferredSafeExitState()
+		}
+	}()
+	fn()
+	drained = true
+	w.drainPostCommit()
+	finished = true
+	if runSafeExit != nil && !runSafeExit() {
+		return
+	}
+	if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
+		w.runInputSafeExit()
+	} else if len(w.waiters) != 0 {
+		w.resolveWaiters()
+	}
+}
+
 // setFocus moves focus; IME composition blocks moving focus elsewhere.
 func (w *windowRuntime) setFocus(id string, keyboard bool) bool {
 	if w.building {
@@ -1013,26 +1191,10 @@ func (w *windowRuntime) setFocus(id string, keyboard bool) bool {
 	if w.commitPhase != phaseIdle {
 		return w.setFocusCore(id, keyboard, false)
 	}
-	w.commitPhase = phaseInternal
-	drained := false
-	defer func() {
-		if !drained {
-			w.postCommitFocusDepth = 0
-			clear(w.postCommit)
-			if cap(w.postCommit) > postQueueShrinkCap {
-				w.postCommit = nil
-			} else {
-				w.postCommit = w.postCommit[:0]
-			}
-			w.commitPhase = phaseIdle
-		}
-	}()
-	ok := w.setFocusCore(id, keyboard, false)
-	drained = true
-	w.drainPostCommit()
-	if len(w.waiters) != 0 {
-		w.resolveWaiters()
-	}
+	var ok bool
+	w.runInternalCommit(nil, func() {
+		ok = w.setFocusCore(id, keyboard, false)
+	})
 	return ok
 }
 
@@ -1320,26 +1482,11 @@ func (w *windowRuntime) moveFocusTo(target *node) {
 	}
 	if w.presented != nil {
 		if w.commitPhase == phaseIdle && !w.building {
-			w.commitPhase = phaseInternal
-			drained := false
-			defer func() {
-				if !drained {
-					w.postCommitFocusDepth = 0
-					clear(w.postCommit)
-					if cap(w.postCommit) > postQueueShrinkCap {
-						w.postCommit = nil
-					} else {
-						w.postCommit = w.postCommit[:0]
-					}
-					w.commitPhase = phaseIdle
-				}
-			}()
-			w.enqueueDismissFromFocus(target, &w.postCommit)
-			drained = true
-			w.drainPostCommit()
-			if len(w.waiters) != 0 && (w.closed || !w.focusTargetValid(target.id)) {
-				w.resolveWaiters()
-			}
+			w.runInternalCommit(func() bool {
+				return w.closed || !w.focusTargetValid(target.id)
+			}, func() {
+				w.enqueueDismissFromFocus(target, &w.postCommit)
+			})
 		} else if dst := w.postCommitTarget(w.building); dst != nil {
 			w.enqueueDismissFromFocus(target, dst)
 		}
@@ -1410,13 +1557,31 @@ func (w *windowRuntime) syncKeyCapture() {
 
 // key handles a key press or release; it returns true when consumed.
 func (w *windowRuntime) key(pe platform.KeyEvent) bool {
-	if w.presented == nil || w.closed {
+	if w.isClosingOrClosed() || w.presented == nil {
+		return false
+	}
+	if w.isModalBlocked() {
+		return true
+	}
+	if !w.canAcceptSyncInput() {
+		return pe.Down
+	}
+	scope := w.enterInputDispatch(pe.Down)
+	defer w.abortInputDispatch(scope)
+	handled := w.keyBody(pe)
+	w.finishInputDispatch(scope)
+	return handled
+}
+
+func (w *windowRuntime) keyBody(pe platform.KeyEvent) bool {
+	if w.isClosingOrClosed() || w.presented == nil {
 		return false
 	}
 	if pe.Down {
 		marks, ok := w.prepareDiscreteInput()
+		w.lockInputAfterFlush()
 		if !ok {
-			return !w.closed && (w.hidden || w.frozenTrayPanel())
+			return !w.isClosingOrClosed() && w.presented != nil && (w.hidden || w.frozenTrayPanel() || w.isModalBlocked())
 		}
 		defer w.markDiscreteInput(marks)
 		w.metricKeyReclassify(pe)
@@ -1481,7 +1646,7 @@ func (w *windowRuntime) key(pe platform.KeyEvent) bool {
 		if e.Mods&(ModCmd|ModCtrl) == 0 {
 			if fwd := w.compositedHostForwarder(fn); fwd != nil {
 				if e.Key == KeyEscape && e.Mods == 0 {
-					if w.dnd != nil && w.dnd.active {
+					if w.interact.dnd != nil && w.interact.dnd.active {
 						w.cancelDrag()
 						return true
 					}
@@ -1494,7 +1659,7 @@ func (w *windowRuntime) key(pe platform.KeyEvent) bool {
 			return false
 		}
 	}
-	if e.Key == "escape" && e.Mods == 0 && w.dnd != nil && !w.dnd.external && w.dnd.active {
+	if e.Key == "escape" && e.Mods == 0 && w.interact.dnd != nil && !w.interact.dnd.external && w.interact.dnd.active {
 		w.cancelDrag()
 		return true
 	}
@@ -1713,7 +1878,22 @@ func (w *windowRuntime) leaveDateSegmentTo(n *node, next string, dst *[]postComm
 
 // textInput delivers committed text (typing or IME commit).
 func (w *windowRuntime) textInput(s string) {
-	if w.closed || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() {
+	if w.isClosingOrClosed() {
+		return
+	}
+	if !w.canAcceptSyncInput() && !w.inNativeIMETransaction() {
+		w.enqueuePendingText(s)
+		return
+	}
+	scope := w.enterIMEInputDispatch()
+	defer w.abortInputDispatch(scope)
+	w.textInputBody(s)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) textInputBody(s string) {
+	w.imeCommitPending = false
+	if w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() {
 		return
 	}
 	if w.composing && w.menuAfterIME != "" {
@@ -1753,16 +1933,90 @@ func (w *windowRuntime) textInput(s string) {
 	}
 }
 
+func (w *windowRuntime) hostDownCaptureConflict(f *frame, hit *node, region windowRegion, regionNode *node, e platform.PointerEvent, p Point) bool {
+	if region == windowControl || hit == nil || hit.id == "" || w.compositedHostForwarder(hit) == nil {
+		return false
+	}
+	st := w.hosts[hit.id]
+	l := &w.interact
+	if st == nil || l.host.captureID == "" || (l.host.captureID == hit.id && l.host.captureSt == st) ||
+		l.host.captureSt == nil || w.hosts == nil || w.hosts[l.host.captureID] != l.host.captureSt || w.closedHosts[l.host.captureID] {
+		return false
+	}
+	switch e.Button {
+	case platform.ButtonRight:
+		for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
+			if n.menuOpener == menuOpenerBlockedTab || n.hasContextMenu() || n.hasBuiltinSelectableMenu() {
+				return false
+			}
+			if n.kind == kindWebView && w.compositedHostForwarder(n) != nil {
+				break
+			}
+			if region == windowDrag && (n == regionNode || n.layer != nil || n.kind == kindWebView) {
+				break
+			}
+		}
+		return true
+	case platform.ButtonMiddle:
+		return target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }) == nil
+	case platform.ButtonLeft:
+		if region == windowDrag || target(f, hit, pointerPressTarget) != nil {
+			return false
+		}
+		sb, _ := f.scrollbarAt(hit, p, true)
+		return sb == nil
+	default:
+		return false
+	}
+}
+
+func (w *windowRuntime) forwardHostPointerDown(f *frame, hit *node, e platform.PointerEvent, p Point, origSt *hostState, matchOrig bool) {
+	if hit == nil || hit.id == "" || w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+		return
+	}
+	fwd := w.compositedHostForwarder(hit)
+	if fwd == nil {
+		return
+	}
+	st := w.hosts[hit.id]
+	if st == nil || (matchOrig && st != origSt) {
+		return
+	}
+	if !w.canAcquireHostCapture(hit.id, st) {
+		return
+	}
+	w.interact.setHostHover(hit.id, st)
+	w.interact.setHostCapture(hit.id, st, e.Button)
+	local := e
+	local.X, local.Y = hostLocalPoint(hit, p)
+	fwd.HostPointer(hit.id, local)
+}
+
 // preeditInput shows the input method's composition in the focused
 // self-drawn field; while it is not empty, focus cannot be moved
 // programmatically. The bound value only changes when text is committed.
 func (w *windowRuntime) preeditInput(s string, caret int) {
-	if w.closed || w.isModalBlocked() {
+	if w.isClosingOrClosed() {
+		return
+	}
+	scope := w.enterIMEInputDispatch()
+	defer w.abortInputDispatch(scope)
+	editScope := w.enterNativeEdit()
+	defer w.abortNativeEdit(editScope)
+	w.preeditInputBody(s, caret)
+	w.finishNativeEdit(editScope)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) preeditInputBody(s string, caret int) {
+	if w.isClosingOrClosed() || w.hidden || w.isModalBlocked() {
+		w.imeCommitPending = false
 		if w.composing {
 			w.cancelComposition()
 		}
 		return
 	}
+	wasComposing := w.composing
 	if s == "" && w.composing && w.menuAfterIME != "" {
 		// Flush the handoff before a key arriving in the same platform turn.
 		w.discreteInputPending = true
@@ -1779,11 +2033,17 @@ func (w *windowRuntime) preeditInput(s string, caret int) {
 		}
 		w.preedit, w.preeditCaret = s, caret
 		w.composing = s != ""
+		if w.composing {
+			w.imeCommitPending = false
+		} else if wasComposing {
+			w.imeCommitPending = true
+		}
 		w.compRevision++
 		fwd.HostIME(fn.id, platform.HostIMEEvent{Kind: platform.HostIMEPreedit, Text: s, Caret: caret})
 		return
 	}
-	if fn == nil || fn.kind != kindTextField || fn.disabled || fn.tf.readOnly || w.fieldEdit(fn) == nil {
+	validTarget := fn != nil && fn.kind == kindTextField && !fn.disabled && !fn.tf.readOnly && w.fieldEdit(fn) != nil
+	if !validTarget {
 		s, caret = "", 0
 	} else {
 		raw := s
@@ -1793,10 +2053,18 @@ func (w *windowRuntime) preeditInput(s string, caret int) {
 		}
 	}
 	if s == w.preedit && caret == w.preeditCaret && w.composing == (s != "") {
+		if !validTarget {
+			w.imeCommitPending = false
+		}
 		return
 	}
 	w.preedit, w.preeditCaret = s, caret
 	w.composing = s != ""
+	if w.composing || !validTarget || !wasComposing {
+		w.imeCommitPending = false
+	} else {
+		w.imeCommitPending = true
+	}
 	w.compRevision++
 	if w.composing && isEditor(fn) {
 		w.closeCompletion(fn, w.fieldEdit(fn)) // the candidate window takes its place
@@ -1829,7 +2097,9 @@ func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 			ev = platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: pre}
 		}
 		if hostIMEs != nil {
-			*hostIMEs = append(*hostIMEs, pendingHostIME{id: fn.id, ev: ev})
+			if st := w.hosts[fn.id]; st != nil {
+				*hostIMEs = append(*hostIMEs, pendingHostIME{id: fn.id, st: st, ev: ev})
+			}
 		} else {
 			fwd.HostIME(fn.id, ev)
 		}

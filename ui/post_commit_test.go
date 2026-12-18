@@ -371,14 +371,14 @@ func TestPostCommitRepaintDoesNotPublishSlotsAndDrains(t *testing.T) {
 		X:    boxNode.bounds.X + 5,
 		Y:    boxNode.bounds.Y + 5,
 	})
-	if !slices.Contains(win.rt.hoverChain, "root/box") {
-		t.Fatalf("precondition: hoverChain = %v, want root/box", win.rt.hoverChain)
+	if !slices.Contains(win.rt.interact.hover.chain, "root/box") {
+		t.Fatalf("precondition: hoverChain = %v, want root/box", win.rt.interact.hover.chain)
 	}
 	win.rt.lastTextInput = textInputSyncState{}
 
 	// Trigger a repaint frame with a pending waiter attached while draining OnPointerLeave.
 	valueReadDuringRepaint.Set(Black)
-	win.rt.pointerPos = Point{X: boxNode.bounds.X + boxNode.bounds.Width + 50, Y: boxNode.bounds.Y + boxNode.bounds.Height + 20}
+	win.rt.interact.pointerPos = Point{X: boxNode.bounds.X + boxNode.bounds.Width + 50, Y: boxNode.bounds.Y + boxNode.bounds.Height + 20}
 	win.rt.repaint = true
 	win.rt.needsFrame = true
 	// Attach an idle waiter before the repaint frame and an inner non-idle waiter inside
@@ -712,7 +712,7 @@ func TestPostCommitWebViewMultiHostCloseInAllowNavigationAndOrder(t *testing.T) 
 			menu:         &platform.WebViewOptionMenu{Items: []platform.WebViewOptionItem{{Label: "One"}}},
 		}
 		showWV2 = false
-		win.rt.hostHover = "root/wv2"
+		win.rt.interact.setHostHover("root/wv2", win.rt.hosts["root/wv2"])
 		win.rt.composing = true
 		win.rt.preedit = "nihao"
 		win.rt.preeditCaret = 5
@@ -923,13 +923,13 @@ func TestPostCommitSameFrameOrderingAndDragEndCoords(t *testing.T) {
 			X:    hoverNode.bounds.X + 5,
 			Y:    hoverNode.bounds.Y + 5,
 		})
-		if !slices.Contains(h.w.hoverChain, "root/hover") {
-			t.Fatalf("precondition: hoverChain = %v, want root/hover", h.w.hoverChain)
+		if !slices.Contains(h.w.interact.hover.chain, "root/hover") {
+			t.Fatalf("precondition: hoverChain = %v, want root/hover", h.w.interact.hover.chain)
 		}
-		h.w.capture = "root/drag"
-		h.w.dragStart = Point{X: 10, Y: 45}
-		h.w.pointerPos = Point{X: 30, Y: dragBounds.Y + 15}
-		h.w.pointerIn = true
+		h.w.interact.primary.gesture.id = "root/drag"
+		h.w.interact.primary.gesture.dragStart = Point{X: 10, Y: 45}
+		h.w.interact.pointerPos = Point{X: 30, Y: dragBounds.Y + 15}
+		h.w.interact.pointerIn = true
 
 		// Next frame: boundary 1 triggers OnError (focusAsked missing), then onBlur (focusWant=root/other),
 		// DragEnd (uses prev@scale=2), OnScroll (scrollMax grew 300->400), OnSizeChange (pass 3 final),
@@ -942,7 +942,7 @@ func TestPostCommitSameFrameOrderingAndDragEndCoords(t *testing.T) {
 		h.w.scale = 1
 		h.w.focusAsked = "missing-err"
 		h.w.focusWant = "root/other"
-		h.w.pointerPos = Point{X: 280, Y: dragBounds.Y + 15}
+		h.w.interact.pointerPos = Point{X: 280, Y: dragBounds.Y + 15}
 		order = nil
 		h.w.invalidate(v)
 		h.w.produceFrame(true)
@@ -976,11 +976,11 @@ func TestPostCommitPointerLeaveSkipsDeletedNodes(t *testing.T) {
 	h := headless(t, v)
 	h.MoveAt(20, 20)
 	h.do(func() {
-		if !slices.Contains(h.w.hoverChain, "root/parent/child") {
-			t.Fatalf("hoverChain = %v, want root/parent/child", h.w.hoverChain)
+		if !slices.Contains(h.w.interact.hover.chain, "root/parent/child") {
+			t.Fatalf("hoverChain = %v, want root/parent/child", h.w.interact.hover.chain)
 		}
 		showChild = false
-		h.w.pointerPos = Point{X: 180, Y: 180}
+		h.w.interact.pointerPos = Point{X: 180, Y: 180}
 		h.w.invalidate(v)
 		h.w.produceFrame(true)
 	})
@@ -1553,14 +1553,14 @@ func TestPostCommitReentrantFakePlatform(t *testing.T) {
 				defer a.shutdown()
 
 				if hook == "SetCursor" {
-					win.rt.pointerIn = true
-					win.rt.pointerPos = Point{X: 10, Y: 10}
+					win.rt.interact.pointerIn = true
+					win.rt.interact.pointerPos = Point{X: 10, Y: 10}
 				}
 				if hook == "HostPointer" {
 					win.rt.produceFrame(true)
 					triggered = false
 					showWV = false
-					win.rt.hostHover = "root/wv"
+					win.rt.interact.setHostHover("root/wv", win.rt.hosts["root/wv"])
 					win.rt.invalidate(v)
 				}
 				if hook == "HostIME" {
@@ -3854,8 +3854,8 @@ func TestPostCommitNestedCommitDrainPanicRestoresOuterState(t *testing.T) {
 
 		h.do(func() {
 			box := h.w.presented.byID.get("root/box")
-			if box == nil || !slices.Contains(h.w.hoverChain, "root/box") {
-				t.Fatalf("precondition failed: hoverChain=%v", h.w.hoverChain)
+			if box == nil || !slices.Contains(h.w.interact.hover.chain, "root/box") {
+				t.Fatalf("precondition failed: hoverChain=%v", h.w.interact.hover.chain)
 			}
 
 			cur := h.w.presented
@@ -3872,7 +3872,7 @@ func TestPostCommitNestedCommitDrainPanicRestoresOuterState(t *testing.T) {
 					kind: postCommitScroll,
 					onScroll: func(*Cx, ScrollInfo) {
 						triggerLeavePanic = true
-						h.w.pointerPos = Point{
+						h.w.interact.pointerPos = Point{
 							X: box.bounds.X + box.bounds.Width + 40,
 							Y: box.bounds.Y + box.bounds.Height + 40,
 						}
@@ -4170,7 +4170,7 @@ func TestPostCommitPreservesWithThemeLocalScope(t *testing.T) {
 			X:    boxNode.bounds.X + 5,
 			Y:    boxNode.bounds.Y + 5,
 		})
-		win.rt.pointerPos = Point{X: boxNode.bounds.X + boxNode.bounds.Width + 50, Y: boxNode.bounds.Y + 5}
+		win.rt.interact.pointerPos = Point{X: boxNode.bounds.X + boxNode.bounds.Width + 50, Y: boxNode.bounds.Y + 5}
 		win.rt.markPaintState("root/scoped/hoverbox")
 		win.rt.produceFrame(true)
 		wantCustom(t, "OnPointerLeave", leaveTh)
@@ -4692,8 +4692,8 @@ func TestPostCommitDragEndPanicCleansCancelState(t *testing.T) {
 	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10})
 	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10, Button: platform.ButtonLeft})
 	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dragNode.bounds.X + 20, Y: dragNode.bounds.Y + 15})
-	if win.rt.capture != "root/drag" || win.rt.states["root/drag"] == nil {
-		t.Fatalf("capture=%q state=%v before cancel, want root/drag and non-nil", win.rt.capture, win.rt.states["root/drag"])
+	if win.rt.captureID() != "root/drag" || win.rt.states["root/drag"] == nil {
+		t.Fatalf("capture=%q state=%v before cancel, want root/drag and non-nil", win.rt.captureID(), win.rt.states["root/drag"])
 	}
 
 	showDrag = false
@@ -4712,8 +4712,8 @@ func TestPostCommitDragEndPanicCleansCancelState(t *testing.T) {
 	if win.rt.states["root/drag"] != nil {
 		t.Fatalf("cancelState leaked into w.states after DragEnd panic: %+v", win.rt.states["root/drag"])
 	}
-	if win.rt.capture != "" || win.rt.commitPhase != phaseIdle {
-		t.Fatalf("post-panic capture=%q phase=%#x, want empty/phaseIdle", win.rt.capture, win.rt.commitPhase)
+	if win.rt.captureID() != "" || win.rt.commitPhase != phaseIdle {
+		t.Fatalf("post-panic capture=%q phase=%#x, want empty/phaseIdle", win.rt.captureID(), win.rt.commitPhase)
 	}
 }
 

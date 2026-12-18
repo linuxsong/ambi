@@ -174,65 +174,99 @@ func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
 	d.onDrag = func(cx *Cx, e DragEvent) {
 		st := cx.w.state(full)
 		at, span, delta := sliderAxis(e, s.vertical, cx.LayoutDirection())
-		if e.Phase == DragStart {
+		var dragState *sliderDragState
+		var tok gestureToken
+		var picked uint8
+		switch e.Phase {
+		case DragStart:
+			tok = cx.w.interact.activeTokenFor(full)
 			st.thumb = rangeThumbNone
+			drag.token = tok
 			drag.values = cur
+			drag.onEndRange = s.onChangeEnd
 			st.comp = drag
+			cx.w.interact.bindSliderUnlock(tok, drag, true)
 			if span > 0 && hi > lo {
 				st.thumb = pickRangeThumb(at, sliderKnob/2+fs*span, sliderKnob/2+fe*span)
 			}
-			if st.thumb == rangeThumbStart || st.thumb == rangeThumbEnd {
-				cx.w.setFocus(joinID(full, rangeThumbIDs[st.thumb-rangeThumbStart]), false)
+			picked = st.thumb
+			if picked == rangeThumbStart || picked == rangeThumbEnd {
+				cx.w.setFocus(joinID(full, rangeThumbIDs[picked-rangeThumbStart]), false)
+				if !canContinueControlGesture(cx.w, tok) {
+					return
+				}
 			}
-		} else if e.Phase == DragEnd && cx.w.commitPhaseKind() == phaseDraining {
-			if st.comp == drag {
+			dragState = drag
+		case DragEnd:
+			if upDrag, upThumb, upTok, ok := cx.w.interact.normalUpSlider(full); ok && upDrag == drag {
+				dragState, picked, tok = upDrag, upThumb, upTok
+			} else if st.comp == drag {
+				dragState, picked, tok = drag, st.thumb, drag.token
+				st.thumb = rangeThumbNone
 				st.clearSliderDrag()
+			} else {
+				return
 			}
-			if s.onChangeEnd != nil {
-				s.onChangeEnd(cx, drag.values[0], drag.values[1])
+			if !canContinueControlGesture(cx.w, tok) {
+				return
 			}
-			return
-		} else if st.comp != drag {
-			return
-		} else if st.thumb == rangeThumbUndecided && delta != 0 {
-			st.thumb = rangeThumbEnd
-			if delta < 0 {
-				st.thumb = rangeThumbStart
+			if picked == rangeThumbUndecided && delta != 0 {
+				picked = rangeThumbEnd
+				if delta < 0 {
+					picked = rangeThumbStart
+				}
+				cx.w.setFocus(joinID(full, rangeThumbIDs[picked-rangeThumbStart]), false)
+				if !canContinueControlGesture(cx.w, tok) {
+					return
+				}
 			}
-			cx.w.setFocus(joinID(full, rangeThumbIDs[st.thumb-rangeThumbStart]), false)
-		}
-		picked := st.thumb
-		if e.Phase == DragEnd {
-			st.thumb = rangeThumbNone
+		default:
+			if st.comp != drag || !canContinueControlGesture(cx.w, drag.token) {
+				return
+			}
+			dragState, tok = drag, drag.token
+			if st.thumb == rangeThumbUndecided && delta != 0 {
+				st.thumb = rangeThumbEnd
+				if delta < 0 {
+					st.thumb = rangeThumbStart
+				}
+				cx.w.setFocus(joinID(full, rangeThumbIDs[st.thumb-rangeThumbStart]), false)
+				if !canContinueControlGesture(cx.w, tok) {
+					return
+				}
+			}
+			picked = st.thumb
 		}
 		if e.Phase != DragStart {
 			if picked == rangeThumbStart {
-				drag.values[1] = cur[1]
+				dragState.values[1] = cur[1]
 				if span <= 0 {
-					drag.values[0] = max(lo, min(cur[1], drag.values[0]))
+					dragState.values[0] = max(lo, min(cur[1], dragState.values[0]))
 				}
 			} else if picked == rangeThumbEnd {
-				drag.values[0] = cur[0]
+				dragState.values[0] = cur[0]
 				if span <= 0 {
-					drag.values[1] = min(hi, max(cur[0], drag.values[1]))
+					dragState.values[1] = min(hi, max(cur[0], dragState.values[1]))
 				}
 			} else {
-				drag.values = cur
+				dragState.values = cur
 			}
 		}
 		if (picked == rangeThumbStart || picked == rangeThumbEnd) && span > 0 {
 			i := int(picked - rangeThumbStart)
-			v := snapRangeValue(sliderPointerValue(at, span, lo, hi), i, drag.values, lo, hi, s.step)
-			if v != drag.values[i] {
-				drag.values[i] = v
+			v := snapRangeValue(sliderPointerValue(at, span, lo, hi), i, dragState.values, lo, hi, s.step)
+			if v != dragState.values[i] {
+				dragState.values[i] = v
 				if s.onChange != nil {
-					s.onChange(cx, drag.values[0], drag.values[1])
+					s.onChange(cx, dragState.values[0], dragState.values[1])
 				}
 			}
 		}
 		if e.Phase == DragEnd {
-			final := drag.values
-			st.clearSliderDrag()
+			if !canContinueControlGesture(cx.w, tok) {
+				return
+			}
+			final := dragState.values
 			if s.onChangeEnd != nil {
 				s.onChangeEnd(cx, final[0], final[1])
 			}

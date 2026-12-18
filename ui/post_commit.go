@@ -79,6 +79,7 @@ type postCommitEvent struct {
 	err         error
 	layer       *node
 	cancelState *elemState
+	frozen      *frozenDragEnd
 	ed          *editState
 	onSimple    func(*Cx)
 	onBlur      func(*Cx) bool
@@ -338,22 +339,51 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 	}
 }
 
+func (w *windowRuntime) withTempCancelState(id string, st *elemState, fn func()) {
+	if st == nil || id == "" {
+		fn()
+		return
+	}
+	installed := false
+	var installedGen uint64
+	if w.states[id] == nil {
+		st.setPressed(false)
+		w.states[id] = st
+		installed = true
+		if w.presented != nil {
+			installedGen = w.presented.gen
+		}
+	}
+	defer func() {
+		if installed && w.states[id] == st {
+			adopted := w.presented != nil && w.presented.gen != installedGen && w.presented.byID.get(id) != nil
+			if !adopted {
+				delete(w.states, id)
+			}
+		}
+	}()
+	fn()
+}
+
 func (w *windowRuntime) dispatchPostCommitDragEnd(ev postCommitEvent) {
-	defer w.clearCaptureState(ev.id)
+	defer func() {
+		if !w.interact.isCapturedID(ev.id) {
+			w.clearCaptureState(ev.id)
+		}
+	}()
+	if ev.frozen != nil {
+		w.dispatchFrozenDragEnd(*ev.frozen, 0, true)
+		return
+	}
 	if w.closed || w.hidden || w.frozenTrayPanel() {
 		return
 	}
-	if ev.cancelState != nil && w.states[ev.id] == nil {
-		ev.cancelState.setPressed(false)
-		w.states[ev.id] = ev.cancelState
-		defer func() {
-			if w.states[ev.id] == ev.cancelState {
-				delete(w.states, ev.id)
+	w.withTempCancelState(ev.id, ev.cancelState, func() {
+		if ev.onDrag != nil {
+			ev.onDrag(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.drag)
+			if !w.closed {
+				w.afterHandler(ev.owner, causeEvent, ev.id)
 			}
-		}()
-	}
-	if ev.onDrag != nil {
-		ev.onDrag(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.drag)
-		w.afterHandler(ev.owner, causeEvent, ev.id)
-	}
+		}
+	})
 }

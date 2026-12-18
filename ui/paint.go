@@ -191,7 +191,7 @@ func (b *builder) effectMoving(n *node) bool {
 // by a shadow and at 90% opacity whatever its DraggingStyle.
 func (b *builder) paintDragGhost(sc *scene.Scene) {
 	g := b.ghost
-	d := b.w.dnd
+	d := b.w.interact.dnd
 	if g.node == nil || d == nil || !d.active || g.opacity <= 0 {
 		return
 	}
@@ -363,7 +363,7 @@ func (b *builder) paintNodeBody(sc *scene.Scene, n *node, opacity float32) {
 		sc.SetTransform(t)
 		defer sc.SetTransform(xf)
 	}
-	if d := b.w.dnd; d != nil && d.active && !d.external && n.id == d.src {
+	if d := b.w.interact.dnd; d != nil && d.active && !d.external && n.id == d.src {
 		b.ghost.node, b.ghost.from, b.ghost.opacity = n, sc.Pos(), opacity
 		b.ghost.origin = sc.Transform().Apply(scene.Point{X: n.bounds.X * b.scale, Y: n.bounds.Y * b.scale})
 		// The source mark protects its own layer. Share the exit recording

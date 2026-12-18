@@ -112,33 +112,44 @@ func (f *frame) externalDropEvent(t *node, p Point, formats DataFormat, data Dat
 }
 
 func (w *windowRuntime) externalDragBlocked() bool {
-	return w == nil || w.closed || w.hidden || w.presented == nil || w.isModalBlocked() || (w.app != nil && w.app.gpuState == gpuStateFatal)
+	return w == nil || w.inputRevoked() || w.presented == nil || (w.app != nil && w.app.gpuState == gpuStateFatal)
 }
 
 func (w *windowRuntime) externalDragMove(p Point, formats DataFormat, allowed DropOperation) DropOperation {
-	if w.externalDragBlocked() {
-		w.externalDragLeave()
+	if !w.canAcceptSyncInput() || w.isClosingOrClosed() {
 		return DropNone
 	}
-	if w.dnd != nil && !w.dnd.external {
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	op := w.externalDragMoveBody(p, formats, allowed)
+	w.finishInputDispatch(scope)
+	return op
+}
+
+func (w *windowRuntime) externalDragMoveBody(p Point, formats DataFormat, allowed DropOperation) DropOperation {
+	if w.externalDragBlocked() {
+		w.externalDragLeaveBody()
+		return DropNone
+	}
+	if w.interact.dnd != nil && !w.interact.dnd.external {
 		w.cancelDrag()
 		if w.externalDragBlocked() {
 			return DropNone
 		}
 	}
-	if w.dnd == nil {
-		w.dnd = &dndState{external: true, active: true, last: Point{X: -1e9, Y: -1e9}}
+	if w.interact.dnd == nil {
+		w.interact.dnd = &dndState{external: true, active: true, last: Point{X: -1e9, Y: -1e9}}
 		w.hideTooltip()
 	}
-	d := w.dnd
-	w.pointerPos = p
+	d := w.interact.dnd
+	w.interact.pointerPos = p
 	moved := p != d.last
 	enteredFormats := formats != d.extFormats || allowed != d.extAllowed
 	d.last = p
 	d.extFormats = formats
 	d.extAllowed = allowed
 	op, scroll := w.externalDragHover(d, moved || enteredFormats)
-	if w.dnd == d {
+	if w.interact.dnd == d && !w.externalDragBlocked() {
 		w.updateAutoScroll(d, scroll, p)
 		if d.scroll != "" {
 			w.markDirty()
@@ -168,8 +179,8 @@ func (w *windowRuntime) externalDragHover(d *dndState, changed bool) (DropOperat
 	}
 	entered := over != d.over
 	w.setDragOver(over)
-	if w.externalDragBlocked() || w.dnd != d {
-		w.externalDragLeave()
+	if w.externalDragBlocked() || w.interact.dnd != d {
+		w.externalDragLeaveBody()
 		return DropNone, nil
 	}
 	f = w.presented
@@ -188,8 +199,8 @@ func (w *windowRuntime) externalDragHover(d *dndState, changed bool) (DropOperat
 				// Ignore the hover's own implicit notification, but renegotiate
 				// after subsequent updates even if their frames already committed.
 				d.extMarks = w.discreteFlushSnapshot()
-				if w.externalDragBlocked() || w.dnd != d {
-					w.externalDragLeave()
+				if w.externalDragBlocked() || w.interact.dnd != d {
+					w.externalDragLeaveBody()
 					return DropNone, nil
 				}
 			} else {
@@ -207,42 +218,77 @@ func (w *windowRuntime) externalDragHover(d *dndState, changed bool) (DropOperat
 }
 
 func (w *windowRuntime) externalDragLeave() {
-	if w.dnd != nil && w.dnd.external {
+	if w == nil || w.isClosingOrClosed() {
+		if w != nil {
+			w.externalDragLeaveBody()
+		}
+		return
+	}
+	if !w.canAcceptSyncInput() {
+		w.abortBusyExternalDragForSafeLeave()
+		return
+	}
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	w.externalDragLeaveBody()
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) externalDragLeaveBody() {
+	if w.interact.dnd != nil && w.interact.dnd.external {
 		w.cancelDrag()
 	}
 }
 
 func (w *windowRuntime) externalDragDrop(p Point, formats DataFormat, allowed DropOperation, pkg DataPackage) DropOperation {
+	if !w.canAcceptSyncInput() || w.isClosingOrClosed() {
+		defer func() { _ = pkg.Close() }()
+		if w != nil {
+			w.abortBusyExternalDragForSafeLeave()
+		}
+		return DropNone
+	}
+	scope := w.enterInputDispatch(true)
+	defer w.abortInputDispatch(scope)
+	op := w.externalDragDropBody(p, formats, allowed, pkg)
+	w.finishInputDispatch(scope)
+	return op
+}
+
+func (w *windowRuntime) externalDragDropBody(p Point, formats DataFormat, allowed DropOperation, pkg DataPackage) DropOperation {
+	closePkg := true
+	defer func() {
+		if closePkg {
+			_ = pkg.Close()
+		}
+	}()
 	marks, ok := w.prepareDiscreteInput()
+	w.lockInputAfterFlush()
 	if !ok {
-		w.externalDragLeave()
-		_ = pkg.Close()
+		w.externalDragLeaveBody()
 		return DropNone
 	}
 	defer w.markDiscreteInput(marks)
 	if w.externalDragBlocked() {
-		w.externalDragLeave()
-		_ = pkg.Close()
+		w.externalDragLeaveBody()
 		return DropNone
 	}
 	actualFormats := pkg.Formats()
 	if actualFormats == 0 {
 		actualFormats = formats
 	}
-	op := w.externalDragMove(p, actualFormats, allowed)
+	op := w.externalDragMoveBody(p, actualFormats, allowed)
 	if w.externalDragBlocked() {
-		w.externalDragLeave()
-		_ = pkg.Close()
+		w.externalDragLeaveBody()
 		return DropNone
 	}
-	d := w.dnd
+	extDnd := w.interact.dnd
 	var target *node
-	if d != nil {
-		target = w.presented.byID.get(d.over)
+	if extDnd != nil && extDnd.external {
+		target = w.presented.byID.get(extDnd.over)
 	}
 	if op == DropNone || target == nil || target.extDnd == nil || target.extDnd.onDrop == nil {
-		w.externalDragLeave()
-		_ = pkg.Close()
+		w.externalDragLeaveBody()
 		return DropNone
 	}
 	filtered := pkg.only(target.extDnd.accept)
@@ -250,18 +296,18 @@ func (w *windowRuntime) externalDragDrop(p Point, formats DataFormat, allowed Dr
 		filtered.Custom = cloneNonEmptyCustomMap(filtered.Custom)
 	}
 	if err := validateReadableDataPackage(filtered); err != nil || filtered.IsEmpty() || (len(filtered.Files) > 0 && op != DropCopy) {
-		w.externalDragLeave()
-		_ = pkg.Close()
+		w.externalDragLeaveBody()
 		return DropNone
 	}
 	if len(pkg.Files) > 0 && target.extDnd.accept&DataFormatFiles == 0 {
+		closePkg = false
 		_ = pkg.Close()
 	}
-	w.externalDragLeave()
-	if w.externalDragBlocked() {
-		_ = filtered.Close()
+	w.externalDragLeaveBody()
+	if w.externalDragBlocked() || target.isHidden() || target.disabled || target.isBusy() || w.presented.blocked(target) {
 		return DropNone
 	}
+	closePkg = false
 	accepted := target.extDnd.onDrop(w.nodeContext(target), w.presented.externalDropEvent(target, p, actualFormats, filtered, allowed, op, false))
 	w.afterHandler(target.owner, causeEvent, target.id)
 	if !accepted {
@@ -297,8 +343,8 @@ func (h *Headless) DropExternalAt(x, y float32, pkg DataPackage) DropOperation {
 	var op DropOperation
 	h.do(func() {
 		allowed := DropCopy
-		if h.w.dnd != nil && h.w.dnd.external && h.w.dnd.extAllowed != 0 {
-			allowed = h.w.dnd.extAllowed
+		if h.w.interact.dnd != nil && h.w.interact.dnd.external && h.w.interact.dnd.extAllowed != 0 {
+			allowed = h.w.interact.dnd.extAllowed
 		}
 		op = h.w.externalDragDrop(Point{X: x, Y: y}, pkg.Formats(), allowed, pkg)
 	})

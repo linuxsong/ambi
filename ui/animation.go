@@ -1855,7 +1855,7 @@ func (w *windowRuntime) stepAnimation() {
 	p := w.presented
 	repaint := (!pending || w.repaint) && len(views) == 0 && len(w.paintIDs) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
 		p != nil && (p.repaintable || w.scrollbarVisualPending && p.repaintSafe()) &&
-		(!p.motionAnimating || w.released == nil && (w.dnd == nil || !w.dnd.active))
+		(!p.motionAnimating || w.released == nil && (w.interact.dnd == nil || !w.interact.dnd.active))
 	for _, v := range views {
 		if read, ok := v.(animatedView); ok {
 			v = read.View
@@ -1947,7 +1947,7 @@ func (w *windowRuntime) requestDelayWakeFrame() {
 	}
 	repaint := (!pending || w.repaint) && len(w.animViews) == 0 && len(w.paintIDs) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
 		p.delayRepaintable &&
-		(len(p.motion) == 0 || w.released == nil && (w.dnd == nil || !w.dnd.active))
+		(len(p.motion) == 0 || w.released == nil && (w.interact.dnd == nil || !w.interact.dnd.active))
 	if !pending {
 		w.markDirty()
 	} else {

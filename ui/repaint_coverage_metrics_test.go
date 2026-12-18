@@ -432,7 +432,7 @@ func runCoverageTrace(t *testing.T, root View, width, height float32, actions []
 		}
 		var captured bool
 		var unexpected []frameMetrics
-		h.do(func() { captured = h.w.capture != ""; unexpected = recorder.Drain() })
+		h.do(func() { captured = h.w.captureID() != ""; unexpected = recorder.Drain() })
 		if len(unexpected) != 0 {
 			t.Fatalf("action %d has unclassified background frames: %+v", index, unexpected)
 		}

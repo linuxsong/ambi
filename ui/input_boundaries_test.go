@@ -30,7 +30,7 @@ func TestInputDisabledButtonAndCheckboxBlockParent(t *testing.T) {
 			})
 			h.PressAt(p.X, p.Y)
 			var armed bool
-			h.do(func() { armed = h.w.dnd != nil })
+			h.do(func() { armed = h.w.interact.dnd != nil })
 			h.ReleaseAt(p.X, p.Y)
 			if (clicks != 0) != tc.pass || armed != tc.pass || (h.Focused() == "row") != tc.pass {
 				t.Fatalf("row clicks=%d, drag armed=%v, focus=%q, want pass-through=%v", clicks, armed, h.Focused(), tc.pass)

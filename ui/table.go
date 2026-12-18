@@ -226,6 +226,7 @@ type tableState struct {
 }
 
 type tableResize struct {
+	token          gestureToken
 	column, handle string
 	start, preview float32
 }
@@ -271,7 +272,9 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 			r, ok := ts.widths[c.id]
 			// Capture can be released without a DragEnd. Only preview a
 			// pending width while the same handle still owns the pointer.
-			if d := ts.drag; d.column == c.id && d.handle != "" && b.w.capture == d.handle {
+			if d := ts.drag; d.column == c.id && d.handle != "" &&
+				((d.token != 0 && b.w.interact.activeTokenFor(d.handle) == d.token) ||
+					(d.token == 0 && b.w.interact.isCapturedID(d.handle))) {
 				r, ok = d.preview, true
 			}
 			if ok {
@@ -486,18 +489,33 @@ func (t *TableElement[T]) headerCell(b *builder, tableID string, i int, c *Table
 		Cursor(CursorResizeEW).
 		Child(Div().Absolute().Top(6).Bottom(6).InsetEnd(0).Width(1).Background(th.Border)).
 		OnDrag(func(cx *Cx, e DragEvent) {
-			d := ts.drag
-			if e.Phase != DragStart && d.handle != handleID {
-				return
-			}
-			if e.Phase == DragEnd {
-				ts.drag = tableResize{}
-				if cx.w.isModalBlocked() || cx.w.frozenTrayPanel() {
+			var d tableResize
+			switch e.Phase {
+			case DragStart:
+				d = ts.drag
+			case DragEnd:
+				if up, ok := cx.w.interact.normalUpTable(handleID); ok {
+					d = up
+				} else {
+					if ts.drag.handle != handleID {
+						return
+					}
+					d = ts.drag
+					if !canContinueControlGesture(cx.w, d.token) {
+						return
+					}
+					ts.drag = tableResize{}
+				}
+			default:
+				d = ts.drag
+				if d.handle != handleID {
 					return
 				}
 			}
-			// Capture cancellation can deliver DragEnd to the old closure.
-			// Never report its stale index for a removed or disabled handle.
+			if e.Phase != DragStart && !canContinueControlGesture(cx.w, d.token) {
+				return
+			}
+			// Never report a stale index for a removed or disabled handle.
 			f := cx.w.presented
 			target := f.byID.get(handleID)
 			if target == nil || target.role != RoleSeparator || target.isHidden() ||
@@ -506,7 +524,9 @@ func (t *TableElement[T]) headerCell(b *builder, tableID string, i int, c *Table
 			}
 			n := f.parent(target)
 			if e.Phase == DragStart {
-				ts.drag = tableResize{column: c.id, handle: handleID, start: n.localSize(cx.w.scale).Width, preview: ts.widths[c.id]}
+				tok := cx.w.interact.activeTokenFor(handleID)
+				ts.drag = tableResize{token: tok, column: c.id, handle: handleID, start: n.localSize(cx.w.scale).Width, preview: ts.widths[c.id]}
+				cx.w.interact.bindTableUnlock(tok, ts)
 				return
 			}
 			// DX is in window pixels. In RTL the handle is on the left.
@@ -517,9 +537,14 @@ func (t *TableElement[T]) headerCell(b *builder, tableID string, i int, c *Table
 			w := max(minW, d.start+dx)
 			if onResize != nil {
 				onResize(cx, i, w)
-			} else if e.Phase == DragEnd {
+				return
+			}
+			if !canContinueControlGesture(cx.w, d.token) {
+				return
+			}
+			if e.Phase == DragEnd {
 				ts.widths[c.id] = w
-			} else {
+			} else if ts.drag.token == d.token && ts.drag.handle == handleID {
 				ts.drag.preview = w
 			}
 		})

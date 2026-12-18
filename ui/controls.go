@@ -595,8 +595,8 @@ func snapSliderValue(v, origin, lo, hi, step float32) float32 {
 // A replacement can take over elemState.comp before the old handler gets
 // its cancellation. Retain the drag itself, never the node or its builder.
 func sliderDragFor(b *builder, id string, isRange bool) *sliderDragState {
-	if b.w.capture == id && id != "" {
-		if drag, ok := b.state(id).comp.(*sliderDragState); ok && drag.rangeSlider == isRange {
+	if tok := b.w.interact.activeTokenFor(id); tok != 0 {
+		if drag, ok := b.state(id).comp.(*sliderDragState); ok && drag.rangeSlider == isRange && drag.token == tok {
 			return drag
 		}
 	}
@@ -679,32 +679,49 @@ func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
 	drag := sliderDragFor(b, full, false)
 	d.onDrag = func(cx *Cx, e DragEvent) {
 		st := cx.w.state(full)
-		if e.Phase == DragStart {
+		var dragState *sliderDragState
+		var tok gestureToken
+		switch e.Phase {
+		case DragStart:
+			tok = cx.w.interact.activeTokenFor(full)
+			drag.token = tok
 			drag.values[0] = value
+			drag.onEndSingle = s.onChangeEnd
 			st.comp = drag
-		} else if e.Phase == DragEnd && cx.w.commitPhaseKind() == phaseDraining {
-			if st.comp == drag {
+			cx.w.interact.bindSliderUnlock(tok, drag, false)
+			dragState = drag
+		case DragEnd:
+			if upDrag, _, upTok, ok := cx.w.interact.normalUpSlider(full); ok && upDrag == drag {
+				dragState, tok = upDrag, upTok
+			} else if st.comp == drag {
+				dragState, tok = drag, drag.token
 				st.clearSliderDrag()
+			} else {
+				return
 			}
-			if s.onChangeEnd != nil {
-				s.onChangeEnd(cx, drag.values[0])
+			if !canContinueControlGesture(cx.w, tok) {
+				return
 			}
-			return
-		} else if st.comp != drag {
-			return
+		default:
+			if st.comp != drag || !canContinueControlGesture(cx.w, drag.token) {
+				return
+			}
+			dragState, tok = drag, drag.token
 		}
 		if at, span, _ := sliderAxis(e, s.vertical, cx.LayoutDirection()); span > 0 {
 			v := spec.snap(sliderPointerValue(at, span, lo, hi))
-			if v != drag.values[0] {
-				drag.values[0] = v
+			if v != dragState.values[0] {
+				dragState.values[0] = v
 				if s.onChange != nil {
 					s.onChange(cx, v)
 				}
 			}
 		}
 		if e.Phase == DragEnd {
-			final := drag.values[0]
-			st.clearSliderDrag()
+			if !canContinueControlGesture(cx.w, tok) {
+				return
+			}
+			final := dragState.values[0]
 			if s.onChangeEnd != nil {
 				s.onChangeEnd(cx, final)
 			}

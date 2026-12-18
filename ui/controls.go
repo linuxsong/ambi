@@ -569,9 +569,17 @@ type sliderSpec struct {
 	// set applies an absolute value or a signed number of steps, then
 	// ends the change.
 	set func(cx *Cx, value float32, relative bool)
+	// onEndSingle and onEndRange carry the latest committed frame's
+	// OnChangeEnd callback for cancellation freeze without mutating active
+	// drag state during candidate builds.
+	onEndSingle func(*Cx, float32)
+	onEndRange  func(*Cx, float32, float32)
 	// layoutMax omits a maximum that depends on layout from semantics.
 	// A split samples both neighboring panes when handling an adjustment.
 	layoutMax bool
+	// singleSlider distinguishes SliderElement from Split and ColorPicker nodes
+	// that also attach a sliderSpec.
+	singleSlider bool
 	// rangeThumb marks RangeSlider's synthesized thumb nodes so commit
 	// distinguishes RangeSlider from an ordinary RoleGroup with OnDrag.
 	rangeThumb bool
@@ -660,7 +668,7 @@ func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
 	th, full := b.th, joinID(scope, s.id)
 	lo, hi := s.min, max(s.min, s.max)
 	value := max(lo, min(hi, s.value))
-	spec := &sliderSpec{value: value, min: lo, max: hi, step: s.step}
+	spec := &sliderSpec{value: value, min: lo, max: hi, step: s.step, onEndSingle: s.onChangeEnd, singleSlider: true}
 	spec.set = func(cx *Cx, v float32, relative bool) {
 		if relative {
 			v = value + v*sliderStep(lo, hi, s.step)
@@ -707,6 +715,7 @@ func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
 				return
 			}
 			dragState, tok = drag, drag.token
+			dragState.onEndSingle = s.onChangeEnd
 		}
 		if at, span, _ := sliderAxis(e, s.vertical, cx.LayoutDirection()); span > 0 {
 			v := spec.snap(sliderPointerValue(at, span, lo, hi))

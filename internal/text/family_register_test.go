@@ -2549,38 +2549,40 @@ func TestRegisterFontFSLoadedAndOpticalSizes(t *testing.T) {
 		backends = append(backends, true)
 	}
 	for _, ct := range backends {
-		fs := newGoFS(t)
-		defer fs.Close()
-		fs.coreText = ct
-		files := fstest.MapFS{"face.ttf": {Data: data}}
-		if _, err := fs.RegisterFontFS(files, "face.ttf"); err != nil {
-			t.Fatal(err)
-		}
-		faceAt := func(size float32) Glyph {
-			return fs.Layout("A", Style{Family: "Optical", Size: size}, LayoutOptions{}).Lines[0].Glyphs[0]
-		}
-		base, sized := faceAt(17), faceAt(24)
-		rec := fs.faces[base.Face-1]
-		if rec.family != "Optical" || base.Face == sized.Face || rec.inst.len() != 1 {
-			t.Fatalf("expected loaded base and optical instance, got %+v and %+v", base, sized)
-		}
-		key := scene.GlyphKey{Face: sized.Face, Glyph: sized.ID, Size: sized.Size}
-		want, x, y, ok := fs.RasterizeGlyph(key)
-		if !ok {
-			t.Fatal("missing original ink")
-		}
-		files["face.ttf"] = &fstest.MapFile{Data: gomedium.TTF}
-		if _, err := fs.RegisterFontFS(files, "face.ttf"); err != nil {
-			t.Fatal(err)
-		}
-		if list := fs.appFamilies["optical"]; len(list) != 1 || list[0] != rec {
-			t.Fatalf("expected only the already loaded weight, got %d faces", len(list))
-		}
-		if faceAt(24).Face != sized.Face || faceAt(32).Face != base.Face || rec.inst.len() != 1 {
-			t.Fatal("changed file replaced an existing instance or supplied a new one")
-		}
-		got, ox, oy, ok := fs.NewGlyphRasterizer().RasterizeGlyph(key)
-		assertRasterMatch(t, "old instance", key, got, want, ox, oy, x, y, ok, true)
+		func() {
+			fs := newGoFS(t)
+			defer fs.Close()
+			fs.coreText = ct
+			files := fstest.MapFS{"face.ttf": {Data: data}}
+			if _, err := fs.RegisterFontFS(files, "face.ttf"); err != nil {
+				t.Fatal(err)
+			}
+			faceAt := func(size float32) Glyph {
+				return fs.Layout("A", Style{Family: "Optical", Size: size}, LayoutOptions{}).Lines[0].Glyphs[0]
+			}
+			base, sized := faceAt(17), faceAt(24)
+			rec := fs.faces[base.Face-1]
+			if rec.family != "Optical" || base.Face == sized.Face || rec.inst.len() != 1 {
+				t.Fatalf("expected loaded base and optical instance, got %+v and %+v", base, sized)
+			}
+			key := scene.GlyphKey{Face: sized.Face, Glyph: sized.ID, Size: sized.Size}
+			want, x, y, ok := fs.RasterizeGlyph(key)
+			if !ok {
+				t.Fatal("missing original ink")
+			}
+			files["face.ttf"] = &fstest.MapFile{Data: gomedium.TTF}
+			if _, err := fs.RegisterFontFS(files, "face.ttf"); err != nil {
+				t.Fatal(err)
+			}
+			if list := fs.appFamilies["optical"]; len(list) != 1 || list[0] != rec {
+				t.Fatalf("expected only the already loaded weight, got %d faces", len(list))
+			}
+			if faceAt(24).Face != sized.Face || faceAt(32).Face != base.Face || rec.inst.len() != 1 {
+				t.Fatal("changed file replaced an existing instance or supplied a new one")
+			}
+			got, ox, oy, ok := fs.NewGlyphRasterizer().RasterizeGlyph(key)
+			assertRasterMatch(t, "old instance", key, got, want, ox, oy, x, y, ok, true)
+		}()
 	}
 }
 

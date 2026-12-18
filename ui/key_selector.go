@@ -71,7 +71,7 @@ func compareKeySelf[K comparable](key K) (equal, comparableOK bool) {
 			comparableOK = false
 		}
 	}()
-	return key == key, true
+	return key == key, true //nolint:gocritic // dupSubExpr: probes key comparability and reflexivity
 }
 
 func validateSelectorKey[K comparable](key K, kind keyCheckKind) error {
@@ -79,7 +79,7 @@ func validateSelectorKey[K comparable](key K, kind keyCheckKind) error {
 	case keyCheckNone:
 		return nil
 	case keyCheckReflexive:
-		if key != key {
+		if key != key { //nolint:gocritic // dupSubExpr: rejects non-reflexive keys such as NaN
 			return errKeyNotReflexive
 		}
 		return nil

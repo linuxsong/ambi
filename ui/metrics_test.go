@@ -30,49 +30,51 @@ func oneFrameMetric(tb testing.TB, h *Headless, recorder *metricsRecorder) frame
 func TestFrameMetricsInputAttribution(t *testing.T) {
 	var counts [2]frameMetrics
 	for i, verify := range []bool{false, true} {
-		root := largeTreeHoverView(30)
-		h := NewHeadless(root, HeadlessOptions{Width: 800, Height: 600, verifyIncremental: verify})
-		defer h.Close()
-		noErrors(t, h)
-		points := hoverBenchmarkPoints(t, h, "col/r%d/button")
-		var recorder *metricsRecorder
-		var candidates int
-		h.do(func() {
-			recorder = h.w.enableMetrics()
-			candidates, _ = hitCandidates(h.w.presented.root, points[0])
-		})
-		h.do(func() {
-			p := points[0]
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
-			h.w.invalidate(root) // force an ordinary frame even after paint-only hover is optimized
-			h.w.produceFrame(true)
-		})
-		noErrors(t, h)
-		m := oneFrameMetric(t, h, recorder)
-		if m.HitTests != 2 || m.HitCandidates != 2*candidates {
-			t.Fatalf("input and commit hits were not counted exactly once: %+v, candidates per hit %d", m, candidates)
-		}
-		if m.Built == 0 || m.Reused == 0 || m.BuildPasses != 1 || m.Computes != 1 ||
-			m.Placed == 0 || m.Summarized == 0 || m.Painted == 0 || m.SemanticNodes == 0 || m.SemanticsBuilds != 1 || m.LayoutSlots == 0 {
-			t.Fatalf("ordinary frame omitted baseline work: %+v", m)
-		}
-		if m.InputHitTestTime <= 0 || m.HitTestTime < m.InputHitTestTime ||
-			m.HitTestTime > m.FrameTime+m.InputHitTestTime {
-			t.Fatalf("hit timing attribution is inconsistent: %+v", m)
-		}
-		counts[i] = m
-		counts[i].FrameTime, counts[i].HitTestTime, counts[i].InputHitTestTime = 0, 0, 0
-		counts[i].Phases = [phaseCount]time.Duration{}
-		counts[i].AllocBytes, counts[i].AllocObjects, counts[i].GCCycle, counts[i].GCPauses = 0, 0, 0, 0
-		// Pending input belongs to this frame only. A later rebuild has only
-		// the commit's hover refresh, and cannot mutate the drained snapshot.
-		before := m
-		h.do(func() { h.w.markDirty() })
-		noErrors(t, h)
-		next := oneFrameMetric(t, h, recorder)
-		if next.HitTests != 1 || next.HitCandidates != candidates || next.InputHitTestTime != 0 || m != before {
-			t.Fatalf("pending hits leaked to another frame: before %+v, next %+v", m, next)
-		}
+		func() {
+			root := largeTreeHoverView(30)
+			h := NewHeadless(root, HeadlessOptions{Width: 800, Height: 600, verifyIncremental: verify})
+			defer h.Close()
+			noErrors(t, h)
+			points := hoverBenchmarkPoints(t, h, "col/r%d/button")
+			var recorder *metricsRecorder
+			var candidates int
+			h.do(func() {
+				recorder = h.w.enableMetrics()
+				candidates, _ = hitCandidates(h.w.presented.root, points[0])
+			})
+			h.do(func() {
+				p := points[0]
+				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+				h.w.invalidate(root) // force an ordinary frame even after paint-only hover is optimized
+				h.w.produceFrame(true)
+			})
+			noErrors(t, h)
+			m := oneFrameMetric(t, h, recorder)
+			if m.HitTests != 2 || m.HitCandidates != 2*candidates {
+				t.Fatalf("input and commit hits were not counted exactly once: %+v, candidates per hit %d", m, candidates)
+			}
+			if m.Built == 0 || m.Reused == 0 || m.BuildPasses != 1 || m.Computes != 1 ||
+				m.Placed == 0 || m.Summarized == 0 || m.Painted == 0 || m.SemanticNodes == 0 || m.SemanticsBuilds != 1 || m.LayoutSlots == 0 {
+				t.Fatalf("ordinary frame omitted baseline work: %+v", m)
+			}
+			if m.InputHitTestTime <= 0 || m.HitTestTime < m.InputHitTestTime ||
+				m.HitTestTime > m.FrameTime+m.InputHitTestTime {
+				t.Fatalf("hit timing attribution is inconsistent: %+v", m)
+			}
+			counts[i] = m
+			counts[i].FrameTime, counts[i].HitTestTime, counts[i].InputHitTestTime = 0, 0, 0
+			counts[i].Phases = [phaseCount]time.Duration{}
+			counts[i].AllocBytes, counts[i].AllocObjects, counts[i].GCCycle, counts[i].GCPauses = 0, 0, 0, 0
+			// Pending input belongs to this frame only. A later rebuild has only
+			// the commit's hover refresh, and cannot mutate the drained snapshot.
+			before := m
+			h.do(func() { h.w.markDirty() })
+			noErrors(t, h)
+			next := oneFrameMetric(t, h, recorder)
+			if next.HitTests != 1 || next.HitCandidates != candidates || next.InputHitTestTime != 0 || m != before {
+				t.Fatalf("pending hits leaked to another frame: before %+v, next %+v", m, next)
+			}
+		}()
 	}
 	if counts[0] != counts[1] {
 		t.Fatalf("verification's full rebuild changed production counters: plain %+v, verify %+v", counts[0], counts[1])
@@ -252,8 +254,8 @@ func TestFrameMetricsIndicatorRepaint(t *testing.T) {
 			t.Error("repaint did not preserve the previous frame and its scene")
 		}
 		for n, want := range before {
-			got := snapshot{n.up, n.children, n.nodeBuild, n.nodeFrame}
-			if !reflect.DeepEqual(got, want) {
+			if n.up != want.up || !sameSnapshotSlice(n.children, want.children) ||
+				n.nodeBuild != want.build || !reflect.DeepEqual(n.nodeFrame, want.frame) {
 				t.Errorf("metrics or repaint mutated old node %q", n.id)
 			}
 		}

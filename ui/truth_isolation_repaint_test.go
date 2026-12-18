@@ -6187,34 +6187,32 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 
 		// Replay consumption count verification for conflicted same-scope queues.
 		rp := (&verifyPass{calls: beforeRepaint.callsSnap}).replay()
-		if _, _, e1 := rp.next["Component:root"], len(beforeRepaint.ptrIDs), error(nil); e1 == nil {
-			for i, wantID := range []string{"p1", "p2", "mm1", "mm2"} {
-				v := verifyValue(&windowRuntime{verify: rp}, "Component:root", func() Element { return nil })
-				if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
-					t.Fatalf("Component:root consume[%d] = %#v, want id %q", i, v, wantID)
-				}
+		for i, wantID := range []string{"p1", "p2", "mm1", "mm2"} {
+			v := verifyValue(&windowRuntime{verify: rp}, "Component:root", func() Element { return nil })
+			if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
+				t.Fatalf("Component:root consume[%d] = %#v, want id %q", i, v, wantID)
 			}
-			for i, wantID := range []string{"u1", "u2"} {
-				v := verifyValue(&windowRuntime{verify: rp}, "UncachedComponent:root", func() Element { return nil })
-				if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
-					t.Fatalf("UncachedComponent:root consume[%d] = %#v, want id %q", i, v, wantID)
-				}
+		}
+		for i, wantID := range []string{"u1", "u2"} {
+			v := verifyValue(&windowRuntime{verify: rp}, "UncachedComponent:root", func() Element { return nil })
+			if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
+				t.Fatalf("UncachedComponent:root consume[%d] = %#v, want id %q", i, v, wantID)
 			}
-			for i, wantID := range []string{"lm1", "lm2"} {
-				v := verifyValue(&windowRuntime{verify: rp}, "UncachedMemo:root", func() Element { return nil })
-				if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
-					t.Fatalf("UncachedMemo:root consume[%d] = %#v, want id %q", i, v, wantID)
-				}
+		}
+		for i, wantID := range []string{"lm1", "lm2"} {
+			v := verifyValue(&windowRuntime{verify: rp}, "UncachedMemo:root", func() Element { return nil })
+			if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
+				t.Fatalf("UncachedMemo:root consume[%d] = %#v, want id %q", i, v, wantID)
 			}
-			for i, wantID := range []string{"lfe1-lbl", "lfe2-lbl"} {
-				v := verifyValue(&windowRuntime{verify: rp}, "UncachedForEach:root/shared", func() Element { return nil })
-				if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
-					t.Fatalf("UncachedForEach consume[%d] = %#v, want id %q", i, v, wantID)
-				}
+		}
+		for i, wantID := range []string{"lfe1-lbl", "lfe2-lbl"} {
+			v := verifyValue(&windowRuntime{verify: rp}, "UncachedForEach:root/shared", func() Element { return nil })
+			if tx, ok := v.(*TextElement); !ok || tx.id != wantID {
+				t.Fatalf("UncachedForEach consume[%d] = %#v, want id %q", i, v, wantID)
 			}
-			if rp.next["Component:root"] != 4 || rp.next["UncachedComponent:root"] != 2 || rp.next["UncachedMemo:root"] != 2 || rp.next["UncachedForEach:root/shared"] != 2 {
-				t.Fatalf("unexpected consumption counts: %+v", rp.next)
-			}
+		}
+		if rp.next["Component:root"] != 4 || rp.next["UncachedComponent:root"] != 2 || rp.next["UncachedMemo:root"] != 2 || rp.next["UncachedForEach:root/shared"] != 2 {
+			t.Fatalf("unexpected consumption counts: %+v", rp.next)
 		}
 
 		// Pure repaint must preserve exact verifyBuild queues and compare before/after unchanged.

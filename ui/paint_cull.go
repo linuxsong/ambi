@@ -21,7 +21,9 @@ const (
 	// and their low and high edges along the axis never decrease.
 	orderY
 	orderX
+)
 
+const (
 	orderMask uint8 = 3
 	// orderFree marks a subtree whose painting has effects beyond
 	// primitives (WebView hosts).

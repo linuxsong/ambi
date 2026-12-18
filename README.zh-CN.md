@@ -6,7 +6,7 @@
 [![CI](https://github.com/linuxsong/ambi/actions/workflows/ci.yml/badge.svg)](https://github.com/linuxsong/ambi/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**一款面向 Go 的 GPU 加速 UI 框架。开发者友好，原生支持 AI Agent。**
+**一款面向 Go 的 GPU 加速 UI 框架。**
 
 构建跨平台应用，支持系统原生无障碍与内置 Agent 协议：GPUI 风格的保留式视图与链式样式 API，Taffy flexbox 与 CSS Grid 布局（纯 Go 移植），桌面端基于 `purego` 接入 `wgpu-native` 渲染（无需 cgo），原生窗口 / 输入法 / 无障碍；人类、AI Agent 与无头测试共用同一套语义树与动作模型。
 
@@ -39,7 +39,7 @@ type Counter struct{ count int }
 
 func (c *Counter) Render(cx *ui.Cx) ui.Element {
 	return ui.Div().Column().Gap(12).Padding(24).AlignItems(ui.Center).JustifyContent(ui.Center).
-		Child(ui.Text(fmt.Sprintf("Count: %d", c.count)).FontSize(28).Bold()).
+		Child(ui.Text(fmt.Sprintf("Count: %d", c.count)).TextRole(ui.TextRoleDisplay)).
 		Child(ui.Div().Row().Gap(8).
 			Child(ui.Button("dec", "−").OnClick(func(cx *ui.Cx) { c.count-- })).
 			Child(ui.Button("inc", "Increment").Primary().OnClick(func(cx *ui.Cx) { c.count++ })))

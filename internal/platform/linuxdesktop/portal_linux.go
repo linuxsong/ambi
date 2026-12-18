@@ -17,6 +17,11 @@ const portalRequestInterface = "org.freedesktop.portal.Request"
 
 var portalTokenSeq atomic.Uint64
 
+// testPortalBeforeWait is an optional test synchronization hook invoked by
+// callPortalRequest right after the method RPC and match setup finish and
+// right before entering the Response wait loop. Nil in production.
+var testPortalBeforeWait atomic.Pointer[func()]
+
 func nextPortalToken() string {
 	return fmt.Sprintf("ambi_%d", portalTokenSeq.Add(1))
 }
@@ -185,6 +190,10 @@ func callPortalRequest(
 			}()
 		}
 		expectedPath = actualPath
+	}
+
+	if fn := testPortalBeforeWait.Load(); fn != nil {
+		(*fn)()
 	}
 
 	for {

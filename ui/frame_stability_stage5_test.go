@@ -3072,7 +3072,7 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 		}
 
 		// Case C: NumberField blur OnChange replaces live wvA with a new *hostState (without closedHosts);
-		// matchOrig must reject forwarding the old PointerDown to the new live host.
+		// origSt matching must reject forwarding the old PointerDown to the new live host.
 		h.do(func() {
 			showWVA = true
 			delete(h.w.closedHosts, "root/wvA")
@@ -3305,11 +3305,20 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 		popBOpen := false
 		popADismisses, popBDismisses := 0, 0
 		sliderEnds, hoverLeaves := 0, 0
+		onSliderEnd := func(cx *Cx, _ float32) {
+			sliderEnds++
+			if modalWin == nil {
+				modalWin = cx.App().OpenWindow(WindowOptions{
+					Title: "CloseModal", Width: 180, Height: 100,
+					Kind: WindowKindDialog, Modal: WindowModalityApplication,
+				}, emptyView())
+			}
+		}
 
 		panelView := newView(func(*Cx) Element {
 			root := Div().ID("panel-root").Width(280).Height(220).Column().Child(
 				Button("trig", "T").Ref(&trig).Width(100).Height(32),
-				Slider("sl", 25, 0, 100).Width(220).Height(28),
+				Slider("sl", 25, 0, 100).Width(220).Height(28).OnChangeEnd(onSliderEnd),
 			)
 			if popAOpen {
 				root.Child(Popover("popA").Trigger(&trig).AnchorRect(Rect{X: 10, Y: 40, Width: 260, Height: 120}).
@@ -3326,17 +3335,9 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 								Button("run-btn", "Run").Width(120).Height(32).OnClick(func(cx *Cx) {
 									slNode := cx.w.presentedNode("panel-root/sl")
 									drag := &sliderDragState{
-										token:  cx.w.capturePress(slNode),
-										values: [2]float32{65, 0},
-										onEndSingle: func(cx *Cx, _ float32) {
-											sliderEnds++
-											if modalWin == nil {
-												modalWin = cx.App().OpenWindow(WindowOptions{
-													Title: "CloseModal", Width: 180, Height: 100,
-													Kind: WindowKindDialog, Modal: WindowModalityApplication,
-												}, emptyView())
-											}
-										},
+										token:       cx.w.capturePress(slNode),
+										values:      [2]float32{65, 0},
+										onEndSingle: onSliderEnd,
 									}
 									cx.w.state("panel-root/sl").comp = drag
 									cx.w.interact.primary.gesture.dragStarted = true
@@ -4063,7 +4064,7 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvAPt.X, Y: wvAPt.Y})
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
 			ph.Preedit("拼", 3)
-			h.w.dismissLayers(h.w.presented.byID.get("root/aWrap/wvA"), wvAPt, true)
+			h.w.dismissLayers(h.w.presented.byID.get("root/aWrap/wvA"), wvAPt, platform.ButtonLeft)
 			if popDismisses != 1 {
 				return
 			}
@@ -4322,8 +4323,8 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 			// Re-arm capture on closed A and verify PointerDown on B is neither conflict-blocked nor denied.
 			h.w.interact.setHostCapture("root/aWrap/wvA", h.w.hosts["root/aWrap/wvA"], platform.ButtonLeft)
 			cw.resetForwarded()
-			nodeB := h.w.presented.byID.get("root/bWrap/wvB")
-			conflictAfterClosed = h.w.hostDownCaptureConflict(h.w.presented, nodeB, windowContent, nil, platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft}, wvBPt)
+			plan := h.w.planPointerDown(h.w.presented, wvBPt, platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft})
+			conflictAfterClosed = plan.hostConflict || plan.kind != downLeftHostForward
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvBPt.X, Y: wvBPt.Y, Clicks: 1})
 			for _, ev := range cw.pointers {
 				if ev.id == "root/bWrap/wvB" && ev.ev.Kind == platform.PointerDown {

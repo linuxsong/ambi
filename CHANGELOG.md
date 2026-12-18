@@ -15,6 +15,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-alpha.4] - 2026-12-18
+
+Rendering performance, candidate-frame isolation, and input/interaction reliability alpha pre-release with zero breaking API changes relative to `v0.1.0-alpha.3`.
+
+### Performance
+
+- **Parallel Cold-Tile CPU Path Rasterization & Windowed Winding Pre-Filter**:
+  - Parallelized cold visible tile rasterization in `internal/paint` (`Tiles.Draw`) with bounded 32 MiB concurrent workspace isolation and exact byte-for-byte mask equivalence.
+  - Added a windowed winding-segment pre-filter for dense non-zero vector paths with lossless fallback, accelerating dense charts and cold vector draws (`DenseTileRowPolyline -42.7%`, `DenseTileRowCubic -37.3%`, `Tiles1000 -33.7%`, `FirstDrawLine -36.7%`, and 9-chart `Scroll32 -35.6%`).
+- **Rounded-Clip Painter Path Derived Cache**:
+  - Kept the window-scoped Painter path derived cache active inside rounded scene clips (preserving `100.0%` command-scan reduction during rounded-container scrolling while retaining exact fallback for polygon clips).
+- **Lower Hover & Click Allocations**:
+  - Reduced steady-state hover and click allocations across large retained trees and lists (`LargeTreeHover -10.0%`, `ListHover -8.2%`, `LargeTreeHoverTransition -7.5%`, `LargeTreeClick* -3.8%` to `-6.1%`) with zero timing regression.
+
+### Reliability & Architecture
+
+- **Candidate-Frame Truth Isolation & Regenerable Cache Invalidation**:
+  - Isolated candidate frame builds and paint-only passes from committed window state so multi-pass relayouts, build/paint errors, panics, or incremental verification failures never pollute live window truth and cleanly discard regenerable build, layout, and scroll caches.
+  - Removed per-frame motion and build scratch allocations while keeping core hot structs (`node`, `elemState`, `nodeBuild`, `DivElement`, `Style`) at zero byte growth.
+- **Input Ownership, Frame Stability & Interaction Lifecycle**:
+  - Introduced single-owner outer input dispatch with post-hit frame stability, a bounded deferred raw-input FIFO, and a layered interaction ledger with side-effect-free retirement and gesture-token terminal settlement across built-in controls, drag-and-drop, modals, tray popup panels, and embedded `WebView` hosts.
+- **GPU Device Interface Split**:
+  - Separated internal GPU draw capabilities (`RenderDevice`) from surface presentation (`SurfaceDevice`), replaced implicit atlas-copy layouts with explicit bind-group layouts, and prepared read-only storage-buffer bindings with zero behavior change on the default `wgpu` backend.
+
+### Fixed
+
+- Made dense path baseline verification hashes portable across CPU architectures (`arm64`, `amd64`, `js/wasm`) and GPU backends (Metal, D3D12 WARP, Vulkan lavapipe).
+
 ## [0.1.0-alpha.3] - 2026-12-15
 
 macOS native windowing and modality alpha pre-release with zero breaking API changes relative to `v0.1.0-alpha.2`.

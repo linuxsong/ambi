@@ -1005,11 +1005,14 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		bClicks := 0
 		cClicks := 0
 		dragEnds := 0
+		onSliderEnd := func(*Cx, float32) { dragEnds++ }
 		var rt *windowRuntime
 		var aPt, bPt, cPt Point
 		var tray *Tray
 		doPanicOuter := false
 		doPanicReplay := false
+		sawOuterFrozenEnd := false
+		sawReplayFrozenEnd := false
 
 		tray, err := app.NewTray(TrayOptions{
 			Icon: trayIcon(),
@@ -1031,12 +1034,15 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 								drag := &sliderDragState{
 									token:       rt.capturePress(slNode),
 									values:      [2]float32{40, 0},
-									onEndSingle: func(*Cx, float32) { dragEnds++ },
+									onEndSingle: onSliderEnd,
 								}
 								rt.state("root/sl").comp = drag
 								rt.interact.primary.gesture.dragStarted = true
 								rt.interact.bindSliderUnlock(drag.token, drag, false)
 								tray.ClosePanel()
+								sawOuterFrozenEnd = tray.panel.pendingClose != nil &&
+									tray.panel.pendingClose.plan.hasDragEnd &&
+									tray.panel.pendingClose.plan.dragEnd.onSliderEnd != nil
 								panic("outer boom")
 							}
 						}),
@@ -1046,12 +1052,15 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 								drag := &sliderDragState{
 									token:       rt.capturePress(slNode),
 									values:      [2]float32{40, 0},
-									onEndSingle: func(*Cx, float32) { dragEnds++ },
+									onEndSingle: onSliderEnd,
 								}
 								rt.state("root/sl").comp = drag
 								rt.interact.primary.gesture.dragStarted = true
 								rt.interact.bindSliderUnlock(drag.token, drag, false)
 								tray.ClosePanel()
+								sawReplayFrozenEnd = tray.panel.pendingClose != nil &&
+									tray.panel.pendingClose.plan.hasDragEnd &&
+									tray.panel.pendingClose.plan.dragEnd.onSliderEnd != nil
 								panic("replay boom")
 							}
 							bClicks++
@@ -1059,7 +1068,7 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 						Div().ID("c").Width(100).Height(40).OnClick(func(*Cx) {
 							cClicks++
 						}),
-						Slider("sl", 40, 0, 100).Width(200),
+						Slider("sl", 40, 0, 100).Width(200).OnChangeEnd(onSliderEnd),
 					)
 				}),
 			},
@@ -1086,11 +1095,11 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
 		}()
 		doPanicOuter = false
-		if recoveredOuter != "outer boom" || bClicks != 0 || cClicks != 0 || dragEnds != 0 ||
+		if !sawOuterFrozenEnd || recoveredOuter != "outer boom" || bClicks != 0 || cClicks != 0 || dragEnds != 0 ||
 			len(rt.pendingInputs) != 0 || rt.inputDispatchDepth != 0 ||
 			rt.inputExitPhase != inputExitIdle || tray.panel.pendingClose != nil {
-			t.Fatalf("outer panic leaked drain/state: r=%v b=%d c=%d ends=%d pending=%d depth=%d exit=%d close=%+v",
-				recoveredOuter, bClicks, cClicks, dragEnds, len(rt.pendingInputs), rt.inputDispatchDepth,
+			t.Fatalf("outer panic leaked drain/state: frozen=%v r=%v b=%d c=%d ends=%d pending=%d depth=%d exit=%d close=%+v",
+				sawOuterFrozenEnd, recoveredOuter, bClicks, cClicks, dragEnds, len(rt.pendingInputs), rt.inputDispatchDepth,
 				rt.inputExitPhase, tray.panel.pendingClose)
 		}
 
@@ -1106,11 +1115,11 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
 		}()
 		doPanicReplay = false
-		if recoveredReplay != "replay boom" || bClicks != 0 || cClicks != 0 || dragEnds != 0 ||
+		if !sawReplayFrozenEnd || recoveredReplay != "replay boom" || bClicks != 0 || cClicks != 0 || dragEnds != 0 ||
 			len(rt.pendingInputs) != 0 || rt.inputDispatchDepth != 0 ||
 			rt.inputExitPhase != inputExitIdle || tray.panel.pendingClose != nil {
-			t.Fatalf("replay panic leaked drain/state: r=%v b=%d c=%d ends=%d pending=%d depth=%d exit=%d close=%+v",
-				recoveredReplay, bClicks, cClicks, dragEnds, len(rt.pendingInputs), rt.inputDispatchDepth,
+			t.Fatalf("replay panic leaked drain/state: frozen=%v r=%v b=%d c=%d ends=%d pending=%d depth=%d exit=%d close=%+v",
+				sawReplayFrozenEnd, recoveredReplay, bClicks, cClicks, dragEnds, len(rt.pendingInputs), rt.inputDispatchDepth,
 				rt.inputExitPhase, tray.panel.pendingClose)
 		}
 	})

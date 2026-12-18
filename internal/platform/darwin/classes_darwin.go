@@ -577,6 +577,7 @@ func windowDelegateMethods() []objc.MethodDef {
 func appDelegateMethods() []objc.MethodDef {
 	return []objc.MethodDef{
 		{Cmd: sel("applicationDidBecomeActive:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
+			platform.NoteExternalEvent(platform.ExternalEventAppLifecycle)
 			if a := mainApp(); a != nil {
 				a.enterCallback()
 				defer a.leaveCallback()
@@ -585,6 +586,7 @@ func appDelegateMethods() []objc.MethodDef {
 			}
 		}},
 		{Cmd: sel("activeSpaceDidChange:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
+			platform.NoteExternalEvent(platform.ExternalEventVisibility)
 			if a := theApp; a != nil {
 				if isMainThread() {
 					a.enterCallback()
@@ -693,27 +695,32 @@ func appDelegateMethods() []objc.MethodDef {
 		// Key-value observation of NSApp.effectiveAppearance (WatchAppearance).
 		{Cmd: sel("observeValueForKeyPath:ofObject:change:context:"), Fn: observeAppearance},
 		{Cmd: sel("accessibilityDisplayOptionsDidChange:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
+			platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 			if a := theApp; a != nil {
 				a.Post(a.handleAppearanceOrPrefsChange)
 			}
 		}},
 		{Cmd: sel("systemColorsDidChange:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
+			platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 			if a := theApp; a != nil {
 				a.Post(a.checkSystemPreferencesChanged)
 			}
 		}},
 		{Cmd: sel("userDefaultsDidChange:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
+			platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 			if a := theApp; a != nil {
 				a.Post(a.checkSystemPreferencesChanged)
 			}
 		}},
 		// NSCurrentLocaleDidChangeNotification (WatchLocale).
 		{Cmd: sel("currentLocaleDidChange:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
+			platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 			if a := theApp; a != nil {
 				a.Post(a.reportLocaleChange)
 			}
 		}},
 		{Cmd: sel("preferredScrollerStyleDidChange:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
+			platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 			if a := theApp; a != nil {
 				a.Post(a.reportScrollbarPreferenceChange)
 			}

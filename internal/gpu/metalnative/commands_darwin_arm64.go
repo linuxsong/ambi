@@ -510,14 +510,8 @@ func (d *Device) SetScissorRect(pass webgpu.RenderPassEncoder, x, y, width, heig
 		d.failValidation("SetScissorRect (%d,%d,%d,%d) exceeds render target %dx%d", x, y, width, height, rp.rtWidth, rp.rtHeight)
 		return
 	}
-	scissor := mtlScissorRect{X: uint64(x), Y: uint64(y), Width: uint64(width), Height: uint64(height)}
-	if rp.appliedSlots.hasScissor && rp.appliedSlots.scissor == scissor {
-		return
-	}
-	d.rt.msgVoidScissor(rp.mtlEnc, d.rt.selSetScissorRect, &scissor)
-	runtime.KeepAlive(&scissor)
-	rp.appliedSlots.scissor = scissor
-	rp.appliedSlots.hasScissor = true
+	rp.pendingScissor = mtlScissorRect{X: uint64(x), Y: uint64(y), Width: uint64(width), Height: uint64(height)}
+	rp.hasPendingScissor = true
 }
 
 func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount, firstVertex, firstInstance uint32) {
@@ -598,6 +592,16 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 	rp.vbufDirty = false
 	if p.needsVertexBuffer {
 		d.bindVertexBufferSlotLocked(rp, prevPipe, p)
+	}
+	if rp.hasPendingScissor {
+		if !rp.appliedSlots.hasScissor || rp.appliedSlots.scissor != rp.pendingScissor {
+			scissor := rp.pendingScissor
+			d.rt.msgVoidScissor(rp.mtlEnc, d.rt.selSetScissorRect, &scissor)
+			runtime.KeepAlive(&scissor)
+			rp.appliedSlots.scissor = scissor
+			rp.appliedSlots.hasScissor = true
+		}
+		rp.hasPendingScissor = false
 	}
 	d.rt.msgVoidDrawInstanced(rp.mtlEnc, d.rt.selDrawPrimitivesInstanced,
 		mtlPrimitiveTypeTriangle, uint64(firstVertex), uint64(vertexCount), uint64(instanceCount), uint64(firstInstance))

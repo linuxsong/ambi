@@ -194,10 +194,12 @@ type renderPassRes struct {
 	vbufOffset    uint64
 	vbufBoundSize uint64
 
-	appliedPipe   *pipelineRes
-	appliedGroups [2]*bindGroupRes
-	appliedSlots  encoderSlotState
-	vbufDirty     bool
+	appliedPipe       *pipelineRes
+	appliedGroups     [2]*bindGroupRes
+	appliedSlots      encoderSlotState
+	pendingScissor    mtlScissorRect
+	hasPendingScissor bool
+	vbufDirty         bool
 }
 
 func (rp *renderPassRes) setPipelineLocked(rt *mtlRuntime, p *pipelineRes) {
@@ -243,6 +245,8 @@ func (rp *renderPassRes) releaseBoundRefsLocked(rt *mtlRuntime) {
 	rp.appliedPipe = nil
 	rp.appliedGroups = [2]*bindGroupRes{}
 	rp.appliedSlots = encoderSlotState{}
+	rp.pendingScissor = mtlScissorRect{}
+	rp.hasPendingScissor = false
 	rp.vbufDirty = false
 }
 

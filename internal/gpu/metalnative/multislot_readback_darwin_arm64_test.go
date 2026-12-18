@@ -359,6 +359,7 @@ fragment float4 fs_overwrite1(VOut in [[stage_in]], texture2d<float> m [[texture
 	rp := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
 		ColorAttachment: webgpu.RenderPassColorAttachment{View: rtView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
 	})
+	dev.SetScissorRect(rp, 0, 0, 2, 2) // Superseded before Draw; must not emit unused scissor warning.
 	dev.SetScissorRect(rp, 0, 0, 4, 4)
 	dev.SetScissorRect(rp, 0, 0, 4, 4) // Duplicate scissor must be skipped cleanly.
 	dev.SetBindGroup(rp, 0, bg0)

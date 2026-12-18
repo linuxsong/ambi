@@ -20,18 +20,29 @@ const (
 )
 
 type metalBindingTarget struct {
-	group   uint32
-	binding uint32
-	kind    bindingKind
-	index   uint32
-	stages  webgpu.ShaderStage
+	group         uint32
+	binding       uint32
+	kind          bindingKind
+	index         uint32
+	stages        webgpu.ShaderStage
+	minSize       uint64
+	bufferType    webgpu.BufferBindingType
+	textureSample webgpu.TextureSampleType
+	samplerType   webgpu.SamplerBindingType
 }
 
 type shaderModuleSpec struct {
 	msl               string
-	bindings          []metalBindingTarget
 	vertexBufferIndex uint32
-	required          func(vertexEntry, fragmentEntry string) ([][]webgpu.BindGroupLayoutEntry, bool)
+	bindings          []metalBindingTarget
+	resolveBindings   func(vertexEntry, fragmentEntry string) ([]metalBindingTarget, bool)
+}
+
+func (s *shaderModuleSpec) activeBindings(vertexEntry, fragmentEntry string) ([]metalBindingTarget, bool) {
+	if s.resolveBindings != nil {
+		return s.resolveBindings(vertexEntry, fragmentEntry)
+	}
+	return s.bindings, true
 }
 
 var (
@@ -51,42 +62,48 @@ func initAmbiSpec() {
 	ambiSpecVal = shaderModuleSpec{
 		msl:               ambiMSLSource,
 		vertexBufferIndex: 1,
-		bindings: []metalBindingTarget{
-			{group: 0, binding: 0, kind: bindingBuffer, index: 0, stages: webgpu.ShaderStageVertex},
-			{group: 0, binding: 1, kind: bindingTexture, index: 0, stages: webgpu.ShaderStageFragment},
-			{group: 1, binding: 0, kind: bindingTexture, index: 1, stages: webgpu.ShaderStageFragment},
-			{group: 1, binding: 1, kind: bindingSampler, index: 0, stages: webgpu.ShaderStageFragment},
-		},
-		required: requiredAmbiLayout,
+		resolveBindings:   resolveAmbiBindings,
 	}
 }
 
-func requiredAmbiLayout(vertexEntry, fragmentEntry string) ([][]webgpu.BindGroupLayoutEntry, bool) {
-	g0Full := []webgpu.BindGroupLayoutEntry{
-		{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
-		{Binding: 1, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
+func resolveAmbiBindings(vertexEntry, fragmentEntry string) ([]metalBindingTarget, bool) {
+	viewport := metalBindingTarget{
+		group: 0, binding: 0, kind: bindingBuffer, index: 0,
+		stages: webgpu.ShaderStageVertex, minSize: 16,
+		bufferType: webgpu.BufferBindingUniform,
 	}
-	g0Viewport := []webgpu.BindGroupLayoutEntry{
-		{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+	maskTex := metalBindingTarget{
+		group: 0, binding: 1, kind: bindingTexture, index: 0,
+		stages:        webgpu.ShaderStageFragment,
+		textureSample: webgpu.TextureSampleUnfilterableFloat,
 	}
-	g1Tex := []webgpu.BindGroupLayoutEntry{
-		{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
+	glyphTex := metalBindingTarget{
+		group: 1, binding: 0, kind: bindingTexture, index: 1,
+		stages:        webgpu.ShaderStageFragment,
+		textureSample: webgpu.TextureSampleUnfilterableFloat,
 	}
-	g1TexSamp := []webgpu.BindGroupLayoutEntry{
-		{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleFloat},
-		{Binding: 1, Visibility: webgpu.ShaderStageFragment, Sampler: webgpu.SamplerBindingFiltering},
+	imageTex := metalBindingTarget{
+		group: 1, binding: 0, kind: bindingTexture, index: 1,
+		stages:        webgpu.ShaderStageFragment,
+		textureSample: webgpu.TextureSampleFloat,
 	}
+	imageSamp := metalBindingTarget{
+		group: 1, binding: 1, kind: bindingSampler, index: 0,
+		stages:      webgpu.ShaderStageFragment,
+		samplerType: webgpu.SamplerBindingFiltering,
+	}
+
 	switch {
 	case (vertexEntry == "vs_quad" && fragmentEntry == "fs_quad") ||
 		(vertexEntry == "vs_shadow" && fragmentEntry == "fs_shadow"):
-		return [][]webgpu.BindGroupLayoutEntry{g0Full}, true
+		return []metalBindingTarget{viewport, maskTex}, true
 	case vertexEntry == "vs_glyph" && fragmentEntry == "fs_glyph":
-		return [][]webgpu.BindGroupLayoutEntry{g0Full, g1Tex}, true
+		return []metalBindingTarget{viewport, maskTex, glyphTex}, true
 	case vertexEntry == "vs_glyph" && fragmentEntry == "fs_atlas":
-		return [][]webgpu.BindGroupLayoutEntry{g0Viewport, g1Tex}, true
+		return []metalBindingTarget{viewport, glyphTex}, true
 	case (vertexEntry == "vs_image" && fragmentEntry == "fs_image") ||
 		(vertexEntry == "vs_layer" && fragmentEntry == "fs_layer"):
-		return [][]webgpu.BindGroupLayoutEntry{g0Full, g1TexSamp}, true
+		return []metalBindingTarget{viewport, maskTex, imageTex, imageSamp}, true
 	default:
 		return nil, false
 	}

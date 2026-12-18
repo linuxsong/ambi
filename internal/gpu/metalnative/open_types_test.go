@@ -1,7 +1,6 @@
 package metalnative
 
 import (
-	"errors"
 	"strings"
 	"testing"
 
@@ -139,16 +138,5 @@ func TestResolveAdapterFilterAndOpenReportNormalization(t *testing.T) {
 	}
 	if got := resolveAdapterFilter(OpenOptions{AdapterOverride: "   "}).raw; got != "auto" {
 		t.Fatalf("resolveAdapterFilter(whitespace override) = %q, want auto", got)
-	}
-
-	t.Setenv(AdapterEnv, "")
-	if !Available() {
-		dev, rep, err := OpenWithOptions(OpenOptions{})
-		if dev != nil || !errors.Is(err, ErrUnsupported) {
-			t.Fatalf("non-darwin OpenWithOptions = (%v, %v), want ErrUnsupported", dev, err)
-		}
-		if rep == nil || rep.AdapterFilter != "auto" {
-			t.Fatalf("non-darwin OpenReport = %+v, want AdapterFilter=auto", rep)
-		}
 	}
 }

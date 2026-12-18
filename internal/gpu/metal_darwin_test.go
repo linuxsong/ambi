@@ -604,3 +604,199 @@ func TestMetalSceneContentErrorAfterUploadKeepsContextHealthy(t *testing.T) {
 		t.Fatalf("unexpected DeviceError after healthy recovery frame: %v", err)
 	}
 }
+
+func TestMetalAtlasCopyAllowsUnrelatedUnusedSlot01AndChecksMinSize(t *testing.T) {
+	c := newMetalTestContext(t)
+	sm := c.draw.CreateShaderModule(webgpu.ShaderModuleDescriptor{Label: "atlas_unused_slot", Code: shaderSource})
+	if sm == 0 {
+		t.Fatalf("CreateShaderModule failed: %v", c.DeviceError())
+	}
+	defer c.draw.ReleaseShaderModule(sm)
+
+	// vs_glyph/fs_atlas only uses @group(0) @binding(0) and @group(1) @binding(0).
+	// Placing an unrelated sampler at unused @group(0) @binding(1) must be accepted
+	// and never bound to a conflicting Metal texture slot.
+	bgl0 := c.draw.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+		Label:      "g0_with_unused_sampler",
+		EntryCount: 2,
+		Entries: [4]webgpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+			{Binding: 1, Visibility: webgpu.ShaderStageFragment, Sampler: webgpu.SamplerBindingFiltering},
+		},
+	})
+	defer c.draw.ReleaseBindGroupLayout(bgl0)
+	bgl1 := c.draw.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+		Label:      "g1_atlas_tex",
+		EntryCount: 1,
+		Entries: [4]webgpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
+		},
+	})
+	defer c.draw.ReleaseBindGroupLayout(bgl1)
+	pl := c.draw.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+		Label:                "pl_atlas_unused_slot",
+		BindGroupLayoutCount: 2,
+		BindGroupLayouts:     [2]webgpu.BindGroupLayout{bgl0, bgl1},
+	})
+	defer c.draw.ReleasePipelineLayout(pl)
+
+	pipe := c.draw.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+		Label: "atlas_copy_unused_01", Layout: pl, Module: sm,
+		VertexEntry: "vs_glyph", FragmentEntry: "fs_atlas",
+		ArrayStride: glyphStride, Format: webgpu.TextureFormatR8Unorm,
+		SourceFactor: webgpu.BlendFactorSourceAlpha, WriteMask: webgpu.ColorWriteAll,
+		Attributes: []webgpu.VertexAttribute{
+			{Offset: 0, ShaderLocation: 0}, {Offset: 16, ShaderLocation: 1}, {Offset: 32, ShaderLocation: 2},
+		},
+	})
+	if pipe == 0 {
+		t.Fatalf("CreateRenderPipeline(fs_atlas with unused sampler at (0,1)) failed: %v", c.DeviceError())
+	}
+	defer c.draw.ReleaseRenderPipeline(pipe)
+
+	srcTex := c.draw.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageTextureBinding | webgpu.TextureUsageCopyDestination,
+		Size:   webgpu.Extent3D{Width: 8, Height: 8, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatR8Unorm,
+	})
+	defer c.draw.ReleaseTexture(srcTex)
+	srcView := c.draw.CreateTextureView(srcTex)
+	defer c.draw.ReleaseTextureView(srcView)
+
+	var srcPixels [64]byte
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			srcPixels[(1+y)*8+(2+x)] = uint8(40 + y*31 + x*17)
+		}
+	}
+	c.draw.WriteTexture(webgpu.TextureCopy{Texture: srcTex}, srcPixels[:],
+		webgpu.TextureDataLayout{BytesPerRow: 8, RowsPerImage: 8},
+		webgpu.Extent3D{Width: 8, Height: 8, DepthOrArrayLayers: 1})
+
+	dstTex := c.draw.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+		Size:   webgpu.Extent3D{Width: 8, Height: 8, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatR8Unorm,
+	})
+	defer c.draw.ReleaseTexture(dstTex)
+	dstView := c.draw.CreateTextureView(dstTex)
+	defer c.draw.ReleaseTextureView(dstView)
+
+	vpBuf := c.draw.CreateBuffer(webgpu.BufferDescriptor{
+		Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination,
+		Size:  16,
+	})
+	defer c.draw.ReleaseBuffer(vpBuf)
+	vpData := [4]float32{8, 8, 0, 0}
+	c.draw.WriteBuffer(vpBuf, 0, bytesOf(vpData[:]))
+
+	samp := c.draw.CreateSampler(webgpu.SamplerDescriptor{})
+	defer c.draw.ReleaseSampler(samp)
+
+	bg0 := c.draw.CreateBindGroup(webgpu.BindGroupDescriptor{
+		Layout: bgl0, EntryCount: 2,
+		Entries: [4]webgpu.BindGroupEntry{
+			{Binding: 0, Buffer: vpBuf, Offset: 0, Size: 16},
+			{Binding: 1, Sampler: samp},
+		},
+	})
+	defer c.draw.ReleaseBindGroup(bg0)
+	bg1 := c.draw.CreateBindGroup(webgpu.BindGroupDescriptor{
+		Layout: bgl1, EntryCount: 1,
+		Entries: [4]webgpu.BindGroupEntry{{Binding: 0, TextureView: srcView}},
+	})
+	defer c.draw.ReleaseBindGroup(bg1)
+
+	instBuf := c.draw.CreateBuffer(webgpu.BufferDescriptor{
+		Usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination,
+		Size:  glyphStride,
+	})
+	defer c.draw.ReleaseBuffer(instBuf)
+	inst := [1]glyphInstance{{
+		rect:  [4]float32{3, 2, 4, 4},
+		uv:    [4]float32{2, 1, -1, 0},
+		color: [4]float32{1, 1, 1, 1},
+	}}
+	c.draw.WriteBuffer(instBuf, 0, bytesOf(inst[:]))
+
+	readBuf := c.draw.CreateBuffer(webgpu.BufferDescriptor{
+		Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+		Size:  8 * 256,
+	})
+	defer c.draw.ReleaseBuffer(readBuf)
+
+	enc := c.draw.CreateCommandEncoder()
+	rp := c.draw.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+		ColorAttachment: webgpu.RenderPassColorAttachment{
+			View: dstView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore,
+		},
+	})
+	c.draw.SetPipeline(rp, pipe)
+	c.draw.SetBindGroup(rp, 0, bg0)
+	c.draw.SetBindGroup(rp, 1, bg1)
+	c.draw.SetVertexBuffer(rp, 0, instBuf, 0, glyphStride)
+	c.draw.Draw(rp, 6, 1, 0, 0)
+	c.draw.EndRenderPass(rp)
+	c.draw.CopyTextureToBuffer(enc,
+		webgpu.TextureCopy{Texture: dstTex},
+		webgpu.BufferCopy{Buffer: readBuf, Layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: 8}},
+		webgpu.Extent3D{Width: 8, Height: 8, DepthOrArrayLayers: 1},
+	)
+	cb := c.draw.Finish(enc)
+	c.draw.ReleaseCommandEncoder(enc)
+	c.draw.Submit(cb)
+	c.draw.ReleaseCommandBuffer(cb)
+
+	c.draw.MapRead(readBuf, 0, 8*256, func(data []byte, err error) {
+		if err != nil {
+			t.Fatalf("MapRead R8 atlas copy failed: %v", err)
+		}
+		for y := 0; y < 8; y++ {
+			for x := 0; x < 8; x++ {
+				got := data[y*256+x]
+				var want uint8
+				if x >= 3 && x < 7 && y >= 2 && y < 6 {
+					want = srcPixels[(1+y-2)*8+(2+x-3)]
+				}
+				if got != want {
+					t.Fatalf("dst(%d,%d) = %d, want %d", x, y, got, want)
+				}
+			}
+		}
+	})
+	if err := c.DeviceError(); err != nil {
+		t.Fatalf("unexpected DeviceError after atlas copy with unused (0,1) sampler: %v", err)
+	}
+
+	// Binding a viewport uniform smaller than 16 bytes (Size: 8) must be rejected at Draw.
+	shortBG0 := c.draw.CreateBindGroup(webgpu.BindGroupDescriptor{
+		Layout: bgl0, EntryCount: 2,
+		Entries: [4]webgpu.BindGroupEntry{
+			{Binding: 0, Buffer: vpBuf, Offset: 0, Size: 8},
+			{Binding: 1, Sampler: samp},
+		},
+	})
+	if shortBG0 == 0 {
+		t.Fatalf("CreateBindGroup(size=8) failed unexpectedly: %v", c.DeviceError())
+	}
+	defer c.draw.ReleaseBindGroup(shortBG0)
+
+	enc2 := c.draw.CreateCommandEncoder()
+	rp2 := c.draw.BeginRenderPass(enc2, webgpu.RenderPassDescriptor{
+		ColorAttachment: webgpu.RenderPassColorAttachment{
+			View: dstView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore,
+		},
+	})
+	c.draw.SetPipeline(rp2, pipe)
+	c.draw.SetBindGroup(rp2, 0, shortBG0)
+	c.draw.SetBindGroup(rp2, 1, bg1)
+	c.draw.SetVertexBuffer(rp2, 0, instBuf, 0, glyphStride)
+	c.draw.Draw(rp2, 6, 1, 0, 0)
+	c.draw.EndRenderPass(rp2)
+	c.draw.ReleaseCommandEncoder(enc2)
+	if err := c.DeviceError(); err == nil {
+		t.Fatal("expected DeviceError when viewport uniform binding size (8) < required 16")
+	} else if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+		t.Fatalf("short uniform stage = (%v, %v), want StageDevice (err=%v)", st, ok, err)
+	}
+}

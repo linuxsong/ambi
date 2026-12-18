@@ -4,7 +4,9 @@ package metalnative
 
 import (
 	"errors"
+	"math"
 	"runtime"
+	"slices"
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -148,6 +150,30 @@ func (d *Device) WriteTexture(destination webgpu.TextureCopy, data []byte, layou
 		if d.unusableLocked() {
 			return
 		}
+	}
+	rowBytes := uint64(size.Width) * tex.bpp
+	if size.Height == 1 {
+		region := mtlRegion{
+			Origin: mtlOrigin{X: uint64(destination.Origin.X), Y: uint64(destination.Origin.Y)},
+			Size:   mtlSize{Width: uint64(size.Width), Height: 1, Depth: 1},
+		}
+		d.rt.msgVoidReplaceRegion(tex.mtlTex, d.rt.selReplaceRegionMipBytesBPR, &region, 0, unsafe.Pointer(unsafe.SliceData(data[layout.Offset:])), rowBytes)
+		runtime.KeepAlive(&region)
+		runtime.KeepAlive(data)
+		return
+	}
+	if bpr%tex.bpp != 0 {
+		for y := uint64(0); y < uint64(size.Height); y++ {
+			region := mtlRegion{
+				Origin: mtlOrigin{X: uint64(destination.Origin.X), Y: uint64(destination.Origin.Y) + y},
+				Size:   mtlSize{Width: uint64(size.Width), Height: 1, Depth: 1},
+			}
+			rowStart := layout.Offset + y*bpr
+			d.rt.msgVoidReplaceRegion(tex.mtlTex, d.rt.selReplaceRegionMipBytesBPR, &region, 0, unsafe.Pointer(unsafe.SliceData(data[rowStart:])), rowBytes)
+			runtime.KeepAlive(&region)
+		}
+		runtime.KeepAlive(data)
+		return
 	}
 	region := mtlRegion{
 		Origin: mtlOrigin{X: uint64(destination.Origin.X), Y: uint64(destination.Origin.Y)},
@@ -485,15 +511,20 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 		}
 	}
 
+	if !d.validateDrawBindingSizesLocked(rp, p) {
+		return
+	}
+
 	if p.needsVertexBuffer {
 		if rp.boundVBuf == nil {
 			d.failValidation("Draw requires vertex buffer on slot 0")
 			return
 		}
 		if instanceCount > 0 {
-			if needed := (uint64(firstInstance) + uint64(instanceCount)) * p.arrayStride; needed > rp.vbufBoundSize {
-				d.failValidation("Draw instance range (%d+%d)*%d=%d exceeds bound vertex size %d",
-					firstInstance, instanceCount, p.arrayStride, needed, rp.vbufBoundSize)
+			total := uint64(firstInstance) + uint64(instanceCount)
+			if total > math.MaxUint32 || total > rp.vbufBoundSize/p.arrayStride {
+				d.failValidation("Draw instance range (%d+%d) with stride %d exceeds bound vertex size %d",
+					firstInstance, instanceCount, p.arrayStride, rp.vbufBoundSize)
 				return
 			}
 		}
@@ -523,10 +554,31 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 		mtlPrimitiveTypeTriangle, uint64(firstVertex), uint64(vertexCount), uint64(instanceCount), uint64(firstInstance))
 }
 
+func (d *Device) validateDrawBindingSizesLocked(rp *renderPassRes, p *pipelineRes) bool {
+	for _, target := range p.bindings {
+		if target.kind != bindingBuffer || target.minSize == 0 {
+			continue
+		}
+		e, ok := findBoundEntry(&rp.boundGroups[target.group], target.binding)
+		if !ok || e.kind != bindingBuffer || e.size < target.minSize {
+			var got uint64
+			if ok {
+				got = e.size
+			}
+			d.failValidation("Draw @group(%d) @binding(%d) buffer size %d < required minimum %d",
+				target.group, target.binding, got, target.minSize)
+			return false
+		}
+	}
+	return true
+}
+
 func (d *Device) applyBindGroupLocked(rp *renderPassRes, p *pipelineRes, group uint32, bg *boundGroupSnapshot) {
-	for i := 0; i < int(bg.count); i++ {
-		e := &bg.entries[i]
-		target, ok := findMetalTarget(p.spec.bindings, group, e.binding)
+	for _, target := range p.bindings {
+		if target.group != group {
+			continue
+		}
+		e, ok := findBoundEntry(bg, target.binding)
 		if !ok || e.kind != target.kind {
 			continue
 		}
@@ -562,13 +614,13 @@ func (d *Device) applyBindGroupLocked(rp *renderPassRes, p *pipelineRes, group u
 	}
 }
 
-func findMetalTarget(targets []metalBindingTarget, group, binding uint32) (metalBindingTarget, bool) {
-	for _, t := range targets {
-		if t.group == group && t.binding == binding {
-			return t, true
+func findBoundEntry(bg *boundGroupSnapshot, binding uint32) (*boundEntry, bool) {
+	for i := 0; i < int(bg.count); i++ {
+		if bg.entries[i].binding == binding {
+			return &bg.entries[i], true
 		}
 	}
-	return metalBindingTarget{}, false
+	return nil, false
 }
 
 func (d *Device) EndRenderPass(pass webgpu.RenderPassEncoder) {
@@ -653,6 +705,12 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 	if cmd.submitted {
 		d.failValidation("Submit command buffer %d more than once", command)
 		return
+	}
+	for node := d.reading; node != nil; node = node.prev {
+		if slices.Contains(cmd.touched, &node.buf.lastSubmitSeq) {
+			d.failValidation("Submit command buffer %d references currently mapped buffer", command)
+			return
+		}
 	}
 	d.drainPendingLocked()
 	if d.unusableLocked() {

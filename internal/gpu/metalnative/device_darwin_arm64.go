@@ -72,6 +72,7 @@ type boundEntry struct {
 	visibility webgpu.ShaderStage
 	mtlObj     uintptr // retained MTLBuffer / MTLTexture / MTLSamplerState
 	offset     uint64
+	size       uint64
 	seqPtr     *uint64 // points to underlying buffer/texture/sampler lastSubmitSeq
 }
 
@@ -98,7 +99,7 @@ type bindGroupRes struct {
 type pipelineRes struct {
 	mtlPipe           uintptr
 	layout            *pipelineLayoutRes
-	spec              shaderModuleSpec
+	bindings          []metalBindingTarget
 	arrayStride       uint64
 	needsVertexBuffer bool
 	vertexBufferIndex uint32

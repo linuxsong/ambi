@@ -331,11 +331,16 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 				d.failValidation("CreateBindGroup binding %d missing required buffer usage %#x", e.Binding, uint64(wantUsage))
 				return 0
 			}
-			if _, rok := d.validateBufferRangeLocked("CreateBindGroup", buf.size, e.Offset, e.Size, false); !rok {
+			if e.Offset%256 != 0 {
+				d.failValidation("CreateBindGroup binding %d offset %d must be a multiple of 256", e.Binding, e.Offset)
+				return 0
+			}
+			boundSize, rok := d.validateBufferRangeLocked("CreateBindGroup", buf.size, e.Offset, e.Size, false)
+			if !rok {
 				return 0
 			}
 			be.kind = bindingBuffer
-			be.mtlObj, be.offset, be.seqPtr = buf.mtlBuf, e.Offset, &buf.lastSubmitSeq
+			be.mtlObj, be.offset, be.size, be.seqPtr = buf.mtlBuf, e.Offset, boundSize, &buf.lastSubmitSeq
 
 		case le.TextureSample != webgpu.TextureSampleNone:
 			tv, vok := lookup[*textureViewRes](d, uint64(e.TextureView), "CreateBindGroup")
@@ -385,7 +390,12 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 	if !ok {
 		return 0
 	}
-	if err := validateExplicitLayoutForShader(layout, &shader.spec, desc.VertexEntry, desc.FragmentEntry); err != nil {
+	activeBindings, ok := shader.spec.activeBindings(desc.VertexEntry, desc.FragmentEntry)
+	if !ok {
+		d.failValidation("CreateRenderPipeline unknown entry points (%q, %q)", desc.VertexEntry, desc.FragmentEntry)
+		return 0
+	}
+	if err := validateLayoutForBindings(layout.groups, activeBindings); err != nil {
 		d.failValidation("%v", err)
 		return 0
 	}
@@ -506,82 +516,49 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 	}
 
 	return webgpu.RenderPipeline(d.registerLocked(&pipelineRes{
-		mtlPipe: mtlPipe, layout: layout, spec: shader.spec,
+		mtlPipe: mtlPipe, layout: layout, bindings: activeBindings,
 		arrayStride: desc.ArrayStride, needsVertexBuffer: needsVBuf,
 		vertexBufferIndex: shader.spec.vertexBufferIndex, colorFormat: desc.Format,
 	}))
 }
 
-func validateExplicitLayoutForShader(layout *pipelineLayoutRes, spec *shaderModuleSpec, vertexEntry, fragmentEntry string) error {
-	if spec.required != nil {
-		wantGroups, ok := spec.required(vertexEntry, fragmentEntry)
-		if !ok {
-			return fmt.Errorf("CreateRenderPipeline unknown entry points (%q, %q)", vertexEntry, fragmentEntry)
-		}
-		if err := validateRequiredGroups(layout.groups, wantGroups); err != nil {
-			return err
-		}
-		return validateBindingsAgainstLayout(layout.groups, spec.bindings, false)
-	}
-	return validateBindingsAgainstLayout(layout.groups, spec.bindings, true)
-}
-
-func validateRequiredGroups(groups []*bindGroupLayoutRes, wantGroups [][]webgpu.BindGroupLayoutEntry) error {
-	if len(groups) < len(wantGroups) {
-		return fmt.Errorf("CreateRenderPipeline layout has %d bind groups, need at least %d", len(groups), len(wantGroups))
-	}
-	for g, wantEntries := range wantGroups {
-		for _, want := range wantEntries {
-			if err := validateRequiredEntry(g, groups[g].entries, want); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func validateRequiredEntry(group int, entries []webgpu.BindGroupLayoutEntry, want webgpu.BindGroupLayoutEntry) error {
-	idx := slices.IndexFunc(entries, func(e webgpu.BindGroupLayoutEntry) bool { return e.Binding == want.Binding })
-	if idx < 0 {
-		return fmt.Errorf("CreateRenderPipeline layout missing @group(%d) @binding(%d)", group, want.Binding)
-	}
-	got := entries[idx]
-	texOK := got.TextureSample == want.TextureSample ||
-		(want.TextureSample == webgpu.TextureSampleUnfilterableFloat && got.TextureSample == webgpu.TextureSampleFloat)
-	if got.Buffer != want.Buffer || !texOK || got.Sampler != want.Sampler {
-		return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) binding type mismatch", group, want.Binding)
-	}
-	if got.Visibility&want.Visibility != want.Visibility {
-		return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) visibility %#x missing required stage %#x",
-			group, want.Binding, uint64(got.Visibility), uint64(want.Visibility))
-	}
-	return nil
-}
-
-func validateBindingsAgainstLayout(groups []*bindGroupLayoutRes, targets []metalBindingTarget, requireAll bool) error {
+func validateLayoutForBindings(groups []*bindGroupLayoutRes, targets []metalBindingTarget) error {
 	for _, target := range targets {
 		if int(target.group) >= len(groups) {
-			if requireAll {
-				return fmt.Errorf("CreateRenderPipeline layout missing @group(%d) for shader binding %d", target.group, target.binding)
-			}
-			continue
+			return fmt.Errorf("CreateRenderPipeline layout missing @group(%d) for @binding(%d)", target.group, target.binding)
 		}
 		entries := groups[target.group].entries
 		idx := slices.IndexFunc(entries, func(e webgpu.BindGroupLayoutEntry) bool { return e.Binding == target.binding })
 		if idx < 0 {
-			if requireAll {
-				return fmt.Errorf("CreateRenderPipeline layout missing @group(%d) @binding(%d)", target.group, target.binding)
-			}
-			continue
+			return fmt.Errorf("CreateRenderPipeline layout missing @group(%d) @binding(%d)", target.group, target.binding)
 		}
-		got := entries[idx]
-		if layoutEntryKind(got) != target.kind {
-			return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) kind mismatch with shader", target.group, target.binding)
+		if err := validateLayoutEntryForTarget(entries[idx], target); err != nil {
+			return err
 		}
-		if requireAll && got.Visibility&target.stages != target.stages {
-			return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) visibility %#x missing shader stage %#x",
-				target.group, target.binding, uint64(got.Visibility), uint64(target.stages))
+	}
+	return nil
+}
+
+func validateLayoutEntryForTarget(got webgpu.BindGroupLayoutEntry, target metalBindingTarget) error {
+	if layoutEntryKind(got) != target.kind {
+		return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) kind mismatch with shader", target.group, target.binding)
+	}
+	if target.bufferType != webgpu.BufferBindingNone && got.Buffer != target.bufferType {
+		return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) buffer binding type mismatch", target.group, target.binding)
+	}
+	if target.textureSample != webgpu.TextureSampleNone {
+		texOK := got.TextureSample == target.textureSample ||
+			(target.textureSample == webgpu.TextureSampleUnfilterableFloat && got.TextureSample == webgpu.TextureSampleFloat)
+		if !texOK {
+			return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) texture sample type mismatch", target.group, target.binding)
 		}
+	}
+	if target.samplerType != webgpu.SamplerBindingNone && got.Sampler != target.samplerType {
+		return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) sampler binding type mismatch", target.group, target.binding)
+	}
+	if got.Visibility&target.stages != target.stages {
+		return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) visibility %#x missing shader stage %#x",
+			target.group, target.binding, uint64(got.Visibility), uint64(target.stages))
 	}
 	return nil
 }

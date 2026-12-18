@@ -462,7 +462,8 @@ func (w *windowRuntime) linkOuter(c, o *viewBuildCache) {
 		}
 	}
 	clear(c.more[len(live):])
-	c.more = append(live, o)
+	live = append(live, o)
+	c.more = live
 }
 
 // register makes the states a finished build read notify it. A state that

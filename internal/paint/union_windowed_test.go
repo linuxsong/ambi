@@ -638,14 +638,13 @@ func TestWinBandLimitsAndScratchReuse(t *testing.T) {
 		t.Fatal("events > maxWinEvents must be rejected")
 	}
 	b25k, e25k, _ := makeDummyBand(25000, minWinSlabs)
-	evsCap := make([]unionLeftEvent, maxWinBreakpoints-2*25000-2) // exact 65536
-	for i := range evsCap {
-		evsCap[i] = unionLeftEvent{y: 0.5, delta: 0}
+	evsCap1 := make([]unionLeftEvent, maxWinBreakpoints-2*25000-1) // 65537; [:len-1] is exact 65536
+	for i := range evsCap1 {
+		evsCap1[i] = unionLeftEvent{y: 0.5, delta: 0}
 	}
-	if !callWin(b25k, e25k, evsCap, ys8, ox, w, fy, fy1) {
+	if !callWin(b25k, e25k, evsCap1[:len(evsCap1)-1], ys8, ox, w, fy, fy1) {
 		t.Fatal("exact 2n+l+2 == 65536 must be admitted")
 	}
-	evsCap1 := append(evsCap, unionLeftEvent{y: 0.5, delta: 0})
 	if callWin(b25k, e25k, evsCap1, ys8, ox, w, fy, fy1) {
 		t.Fatal("2n+l+2 == 65537 must be rejected")
 	}

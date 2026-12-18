@@ -247,7 +247,8 @@ func (ws *Workspace) body(th *ui.Theme, p Page) *ui.DivElement {
 			head.Child(ui.Text(h).Bold().Width(200))
 		}
 		d.Child(head)
-		for i, row := range ws.table {
+		for i := range ws.table {
+			row := &ws.table[i]
 			r := ui.Div().ID("r" + strconv.Itoa(i)).Row().Gap(8).Padding(4)
 			for c, v := range row {
 				t := ui.Text(v).Width(200).Truncate()
@@ -260,7 +261,8 @@ func (ws *Workspace) body(th *ui.Theme, p Page) *ui.DivElement {
 		}
 	case PageCards:
 		grid := ui.Div().Row().FlexWrap().Gap(12)
-		for i, c := range ws.cards {
+		for i := range ws.cards {
+			c := &ws.cards[i]
 			grid.Child(ui.Div().ID("c"+strconv.Itoa(i)).Column().Width(220).Gap(6).Padding(12).
 				Radius(th.Radius).Border(1, th.Border).Background(th.Surface).Child(
 				ui.Text(c.title).Bold().Truncate(),
@@ -281,7 +283,7 @@ func (ws *Workspace) body(th *ui.Theme, p Page) *ui.DivElement {
 				ui.Text(f.hint).TextColor(th.TextMuted).FontSize(12).Grow(1).Truncate()))
 		}
 	case PageDocument:
-		for i, s := range ws.paragraphs {
+		for i, s := range &ws.paragraphs {
 			if i%10 == 0 {
 				d.Child(ui.Text(fmt.Sprintf("Section %d", i/10+1)).FontSize(18).Bold().Padding(4))
 			}

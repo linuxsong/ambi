@@ -106,7 +106,7 @@ func buildNameTableExtra(name1, name16, subfam, psName string, extra []struct {
 		be.PutUint16(hdr[base+8:], uint16(bLen))
 		be.PutUint16(hdr[base+10:], uint16(off))
 	}
-	return append(hdr, strBuf.Bytes()...)
+	return slices.Concat(hdr, strBuf.Bytes())
 }
 
 // buildFormat4CmapNoSpace constructs a minimal Format 4 cmap mapping only r to gid
@@ -302,7 +302,7 @@ func buildTestWOFF1(t testing.TB, ttf []byte) []byte {
 	for dataBuf.Len()%4 != 0 {
 		dataBuf.WriteByte(0)
 	}
-	out = append(out, dataBuf.Bytes()...)
+	out = slices.Concat(out, dataBuf.Bytes())
 	copy(out[0:4], "wOFF")
 	be.PutUint32(out[4:8], flavor)
 	be.PutUint32(out[8:12], uint32(len(out)))

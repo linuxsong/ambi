@@ -123,8 +123,8 @@ func BenchmarkBlocks(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				for _, i := range at {
-					blk.Caret(i, AffinityStrong, nil)
+				for q := range at {
+					blk.Caret(at[q], AffinityStrong, nil)
 				}
 			}
 		})

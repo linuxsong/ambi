@@ -3140,6 +3140,7 @@ func assertAppModal1HiddenConverged(t *testing.T, appModal0, appModal1 *Window, 
 }
 
 func runHeadlessStep3OnActiveChangeReentrancy(t *testing.T, mode hideReenterMode) {
+	t.Helper()
 	hh := NewHeadless(emptyView(), HeadlessOptions{Title: "Main"})
 	defer hh.Close()
 
@@ -3250,6 +3251,7 @@ func assertSingleModalHideReentrancy(t *testing.T, phase string, mode hideReente
 }
 
 func runHideStep1OnLeaveReentrancy(t *testing.T, mode hideReenterMode) {
+	t.Helper()
 	plat := &modalTestPlatform{}
 	app := newApp(plat, nil)
 	app.SetQuitOnLastWindowClosed(false)
@@ -3296,6 +3298,7 @@ func triggerModalHideReentrancy(mode hideReenterMode, target *Window) {
 }
 
 func runHideStep2SetModalBlockedReentrancy(t *testing.T, mode hideReenterMode) {
+	t.Helper()
 	plat := &modalTestPlatform{}
 	app := newApp(plat, nil)
 	app.SetQuitOnLastWindowClosed(false)
@@ -3356,6 +3359,7 @@ func assertHideStep3Reentrancy(t *testing.T, mode hideReenterMode, plat *modalTe
 }
 
 func runHideStep3PlatformHideReentrancy(t *testing.T, mode hideReenterMode) {
+	t.Helper()
 	plat := &modalTestPlatform{}
 	app := newApp(plat, nil)
 	app.SetQuitOnLastWindowClosed(false)
@@ -3392,6 +3396,7 @@ func runHideStep3PlatformHideReentrancy(t *testing.T, mode hideReenterMode) {
 }
 
 func runSubtreeInlineCapAndSpill(t *testing.T, exact4 bool) {
+	t.Helper()
 	plat := &modalTestPlatform{}
 	app := newApp(plat, nil)
 	app.SetQuitOnLastWindowClosed(false)
@@ -3529,6 +3534,7 @@ func setupDualModalPairs(plat *modalTestPlatform) (app *App, winP, winM1, winQ, 
 }
 
 func runSyncModalConvergesBeforeHide(t *testing.T) {
+	t.Helper()
 	plat := &modalTestPlatform{}
 	app, winP, winM1, winQ, winM2 := setupDualModalPairs(plat)
 
@@ -3571,6 +3577,7 @@ func runSyncModalConvergesBeforeHide(t *testing.T) {
 }
 
 func runSyncModalReentrantABA(t *testing.T) {
+	t.Helper()
 	plat := &modalTestPlatform{}
 	app, winP, winM1, winQ, winM2 := setupDualModalPairs(plat)
 	m2Plat := winM2.rt.plat.(*modalTestWindow)
@@ -3628,6 +3635,7 @@ func (w *modalIMEWindow) CommitComposition() {
 }
 
 func runHideCompositionABAReentrancy(t *testing.T, viaCommitComp bool) {
+	t.Helper()
 	plat := &modalTestPlatform{}
 	app := newApp(plat, testFonts(t))
 	app.SetQuitOnLastWindowClosed(false)
@@ -3751,6 +3759,7 @@ func TestWindowModalHideAsyncCloseBeforePlatformHide(t *testing.T) {
 }
 
 func runHideCancelWebPopupReentrancy(t *testing.T, cancelCtxMenu bool) {
+	t.Helper()
 	plat := &modalTestPlatform{}
 	app := newApp(plat, nil)
 	app.SetQuitOnLastWindowClosed(false)
@@ -3885,6 +3894,7 @@ func wireReverseChainUnblockHides(parents, modals []*Window, startIdx int) {
 }
 
 func runSyncMaxIterChain18(t *testing.T) {
+	t.Helper()
 	const pairCount = 18
 	plat := &modalTestPlatform{}
 	app := newApp(plat, nil)
@@ -3929,6 +3939,7 @@ func hasEnabledHostSync(synced [][]platform.HostSpec) bool {
 }
 
 func runSyncMaxIterChain18ReentrantReactivate(t *testing.T) {
+	t.Helper()
 	const pairCount = 18
 	plat := &modalTestPlatform{}
 	app := newApp(plat, nil)
@@ -3988,6 +3999,7 @@ func runSyncMaxIterChain18ReentrantReactivate(t *testing.T) {
 }
 
 func runSyncMaxIterOscillation(t *testing.T) {
+	t.Helper()
 	plat := &modalTestPlatform{}
 	app := newApp(plat, nil)
 	app.SetQuitOnLastWindowClosed(false)
@@ -4063,6 +4075,7 @@ func setupThreeModalPairsForDrain(plat *modalTestPlatform) drainModalSetup {
 }
 
 func runDrainPendingInnerSyncNoHijack(t *testing.T) {
+	t.Helper()
 	plat := &modalTestPlatform{}
 	s := setupThreeModalPairsForDrain(plat)
 
@@ -4109,6 +4122,7 @@ func runDrainPendingInnerSyncNoHijack(t *testing.T) {
 }
 
 func runDrainPendingInnerPanicRecoveredPreservesChild(t *testing.T) {
+	t.Helper()
 	plat := &modalTestPlatform{}
 	s := setupThreeModalPairsForDrain(plat)
 

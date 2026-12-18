@@ -62,13 +62,6 @@ func (w *windowRuntime) seeView(e *viewEntry) {
 	}
 }
 
-// addFreshState records a state created without being marked seen.
-func (w *windowRuntime) addFreshState(id string, st *elemState) {
-	if l := &w.live; !l.overflow {
-		l.fresh = append(l.fresh, seenState{id, st})
-	}
-}
-
 // nextGen consumes a generation. Records that outgrow the maps are dropped
 // for a scan at the next commit.
 func (w *windowRuntime) nextGen() {

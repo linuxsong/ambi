@@ -406,14 +406,11 @@ func hitIn(n *node, p Point, timer metricsHitTimer) *node {
 	return nil
 }
 
-// eachFocus calls fn with the nodes that take Tab focus, in tab order (paint
-// order, with non-modal Popovers spliced after their trigger or at their
-// declaration position), until fn returns false. While a modal is shown, only
-// those inside it take part (anchored layers belong to their anchor's scope).
-func (f *frame) eachFocus(fn func(*node) bool) {
-	f.eachFocusWith(nil, fn)
-}
-
+// eachFocusWith calls fn with the nodes that take Tab focus, in tab order
+// (paint order, with non-modal Popovers spliced after their trigger or at
+// their declaration position), until fn returns false. While a modal is shown,
+// only those inside it take part (anchored layers belong to their anchor's
+// scope).
 func (f *frame) eachFocusWith(toolbarFocus map[string]string, fn func(*node) bool) {
 	if f.root == nil || f.root.sub&subFocus == 0 {
 		return

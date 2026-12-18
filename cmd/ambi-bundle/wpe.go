@@ -16,18 +16,6 @@ const wpePrimarySONAME = "libWPEWebKit-2.0.so.1"
 
 var errWPEBundlingDisabled = errors.New("-wpe runtime bundling is disabled in v0.1.0-alpha.1 (experimental; deferred until pinned sources, per-file digests, Bubblewrap sandbox, and distro package integration are completed)")
 
-const wpeLGPLNotice = `WPE WebKit (WPEPlatform 2.54.3+) — LGPL-2.1-or-later / BSD-2-Clause
-
-This package bundles a dynamically loaded WPE WebKit runtime under lib/ and
-libexec/wpe-webkit-2.0/. The application loads libWPEWebKit-2.0.so.1 at runtime
-via dlopen (and honors AMBI_WPE_LIB), allowing end users to replace or relink
-the bundled WPE WebKit shared library in accordance with LGPL-2.1 section 6.
-
-Corresponding WPE WebKit source code and build configuration (including any
-WEBKIT_EXEC_PATH relocation patch applied for non-Developer builds) are
-published via scripts/linux/build-wpe-runtime.sh and the project repository.
-`
-
 // validateWPEDir is gated off in v0.1.0-alpha.1. All public and bundler entry
 // points reject -wpe until pinned upstream sources, per-file digests, and
 // sandbox integration are completed.
@@ -164,34 +152,4 @@ func collectLinuxWPETree(dir string, machine elf.Machine) (elfEntries, auxEntrie
 		return nil, nil, errors.New("-wpe: no ELF libraries or helpers found")
 	}
 	return elfEntries, auxEntries, nil
-}
-
-func appendWPENotices(out *bytes.Buffer, dir string) error {
-	out.WriteString(wpeLGPLNotice)
-	out.WriteString("\n")
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	for _, name := range []string{"COPYING.LIB", "LICENSE", "LICENSE.LGPL", "NOTICE", "PATCHES.md"} {
-		fi, lerr := root.Lstat(name)
-		if errors.Is(lerr, os.ErrNotExist) {
-			continue
-		}
-		if lerr != nil {
-			return fmt.Errorf("read WPE distribution notice %s: %w", name, lerr)
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("WPE distribution notice %s: symbolic links are not allowed", name)
-		}
-		data, err := root.ReadFile(name)
-		if err != nil {
-			return fmt.Errorf("read WPE distribution notice %s: %w", name, err)
-		}
-		fmt.Fprintf(out, "WPE WebKit — %s\n\n", name)
-		out.Write(bytes.TrimSpace(data))
-		out.WriteString("\n\n")
-	}
-	return nil
 }

@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"unsafe"
 
 	"github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
@@ -580,11 +579,6 @@ const (
 	defaultFallbackMaxFiles = 4096
 	defaultFallbackMaxDepth = 8
 )
-
-// nativePtr converts a C/COM-allocated address received as uintptr to unsafe.Pointer.
-func nativePtr(addr uintptr) unsafe.Pointer {
-	return *(*unsafe.Pointer)(unsafe.Pointer(&addr))
-}
 
 func platformFallbackDirs() []string {
 	switch runtime.GOOS {

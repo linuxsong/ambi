@@ -3469,7 +3469,6 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				h.mu.Lock()
 				h.errs = nil
 				h.mu.Unlock()
-				errCursor = 0
 				var blocked bool
 				h.do(func() { blocked = h.w.repaintBlocked })
 				if blocked {
@@ -7529,20 +7528,6 @@ func TestOrdinaryComponentPureCacheHitZeroAllocs(t *testing.T) {
 		t.Fatalf("pure cache hit unexpectedly allocated compTx: %+v", w.compTx)
 	}
 }
-
-type syncCloseListModel struct {
-	onLen func() int
-}
-
-func (m *syncCloseListModel) Len() int {
-	if m.onLen != nil {
-		return m.onLen()
-	}
-	return 0
-}
-func (m *syncCloseListModel) Key(i int) string     { return fmt.Sprintf("k%d", i) }
-func (m *syncCloseListModel) Item(i int) int       { return i }
-func (m *syncCloseListModel) ModelVersion() uint64 { return 0 }
 
 type panicSnapshotSkipEl struct{}
 

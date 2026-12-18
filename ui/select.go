@@ -177,7 +177,7 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 		if cx.w.focus != full || onChange == nil || n == 0 {
 			return false // keys typed in the search field bubble here
 		}
-		next := -1
+		var next int
 		switch {
 		case e.Mods == 0 && (e.Key == "up" || e.Key == "down"):
 			next = cur + 1

@@ -232,16 +232,6 @@ func (m *mapper) hasPendingAnnouncement() bool {
 	return len(m.announce.queue) > 0
 }
 
-func (m *mapper) clearAnnouncements() {
-	clear(m.announce.queue)
-	m.announce.queue = nil
-}
-
-func (m *mapper) canUpdateAnnounceOnly() bool {
-	root := m.byID[rootID]
-	return root != nil && root.source != nil
-}
-
 func (m *mapper) popAnnouncementStep() (announceStep, bool) {
 	if len(m.announce.queue) == 0 {
 		return announceStep{}, false
@@ -264,19 +254,6 @@ func (s *announceSlot) node(step announceStep) node {
 		l = liveValues["assertive"]
 	}
 	return node{id: s.id, role: roleStatus, label: step.msg, live: l}
-}
-
-func (m *mapper) withAttachedSlot(n node) node {
-	if n.id == rootID && m.announce.attached && m.announce.id != 0 && !slices.Contains(n.children, m.announce.id) {
-		n.children = append(slices.Clone(n.children), m.announce.id)
-	}
-	return n
-}
-
-func (m *mapper) resetUnpublishedTree() {
-	next, queue := m.next, m.announce.queue
-	*m = mapper{next: next}
-	m.announce.queue = queue
 }
 
 func (m *mapper) applyAnnounceSlot(result *treeUpdate) {

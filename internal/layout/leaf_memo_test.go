@@ -11,7 +11,6 @@ type memoLeaf struct {
 	width  float32
 	calls  []measureCall
 	sizing LeafSizing
-	hasSig bool
 }
 
 func (l *memoLeaf) Measure(known Size[float32], available Size[AvailableSpace]) Size[float32] {

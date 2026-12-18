@@ -448,7 +448,7 @@ func TestModelObservedSkipAndKeyedStateGuard(t *testing.T) {
 	type cleanRowComp struct {
 		ComponentBase
 		Observed
-		model *Model[modelTestItem]
+		_ *Model[modelTestItem]
 	}
 	if !observedPropPlanFor(reflect.TypeFor[*cleanRowComp]()).skippable {
 		t.Fatal("*Model[T] field should make Observed component skippable")

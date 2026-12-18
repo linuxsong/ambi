@@ -149,7 +149,6 @@ func buildFormat4CmapNoSpace(r rune, gid uint16) []byte {
 	delta := int32(gid) - int32(r)
 	be.PutUint16(sub[off:], uint16(int16(delta)))
 	be.PutUint16(sub[off+2:], 1) // maps 0xffff -> 0
-	off += 4
 	// idRangeOffset = 0, 0
 	return out
 }

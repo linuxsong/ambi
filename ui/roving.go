@@ -366,7 +366,7 @@ func (w *windowRuntime) radioGroupArrow(g, fn *node, key KeyName) bool {
 	if fn.role != RoleRadio || fn.radioExcluded() || w.presented.radioGroup(fn) != g {
 		return false
 	}
-	delta := 0
+	var delta int
 	switch g.ts.layoutDirection.logicalHorizontalKey(key) {
 	case KeyUp, KeyLeft:
 		delta = -1

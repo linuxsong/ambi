@@ -127,13 +127,6 @@ func maybeClampF(v float32, lo, hi optF32) float32 {
 	return v
 }
 
-func maybeSubF(l float32, r optF32) float32 {
-	if r.isNone() {
-		return l
-	}
-	return l - float32(r)
-}
-
 // Size<Option<f32>> helpers.
 
 var sizeNone = Size[optF32]{Width: none, Height: none}

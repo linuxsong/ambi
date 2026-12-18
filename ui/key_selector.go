@@ -17,8 +17,6 @@ const (
 	keySelectorMetricCount
 )
 
-type keySelectorMetrics [keySelectorMetricCount]int
-
 type keyCheckKind uint8
 
 const (

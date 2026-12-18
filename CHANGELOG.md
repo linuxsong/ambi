@@ -15,6 +15,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-alpha.5] - 2026-12-18
+
+Linux windowing & modality, visual layout debugging, macOS native Metal backend foundations, and interaction reliability alpha pre-release with zero breaking API changes relative to `v0.1.0-alpha.4`.
+
+### Added
+
+- **Linux Parent-Child Windows, Window Modality & Native File Dialog Ownership**:
+  - Full X11 and Wayland support for parent-child window hierarchies, dialog and utility window roles, window-level modality blocking, and attaching native file chooser dialogs to their owning window.
+- **Visual Layout Debugging Overlay (`AMBI_DEBUG_LAYOUT`)**:
+  - Added an opt-in environment variable (`AMBI_DEBUG_LAYOUT=1`, `padding`, `all`) to render live layout bounds, clip regions, padding, and zero-size overlays on top of running apps, along with updated English and Chinese developer guides.
+- **macOS Native Metal Backend Foundations**:
+  - Landed the initial native macOS Metal offscreen GPU backend as a foundation toward a zero-external-library macOS graphics stack (default runtime backend behavior remains unchanged).
+
+### Improved
+
+- **Pointer, Overlay & Slider Interaction Reliability**:
+  - Improved pointer-down handling, nested overlay dismissal ordering, and `Slider` / `RangeSlider` drag-completion behavior across live frame updates.
+- **Automated Code Quality Tooling**:
+  - Added incremental static analysis and structural hygiene checks to the repository's local verification and CI workflow.
+
 ## [0.1.0-alpha.4] - 2026-12-18
 
 Rendering performance, candidate-frame isolation, and input/interaction reliability alpha pre-release with zero breaking API changes relative to `v0.1.0-alpha.3`.

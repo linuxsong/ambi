@@ -510,6 +510,9 @@ func TestIncrementalEditorDecorationDemand(t *testing.T) {
 // An old row answer must not make an otherwise unmeasured, collapsed
 // editor run user code. Expansion must not reuse the old answer either.
 func TestIncrementalEditorToolbarDemand(t *testing.T) {
+	if layoutCheckEnabled {
+		t.Skip("ambi_layoutcheck forces eager auto-min differential measurements that invoke collapsed leaf callbacks")
+	}
 	for _, tc := range []struct {
 		name                          string
 		wrapped, change, layers, auto bool

@@ -135,6 +135,8 @@ func (w *window) requestActivation() {
 	}
 	if focused != nil {
 		p.send(req, 2, focused.focused.surface)
+	} else if recent != nil && recent.serial.window != nil && !recent.serial.window.hidden && !recent.serial.window.closed && recent.serial.window.surface != 0 {
+		p.send(req, 2, recent.serial.window.surface)
 	}
 	p.send(req, 3)
 }
@@ -249,6 +251,8 @@ func (p *Platform) requestExternalActivationToken(ctx context.Context, from plat
 		p.send(req, 2, w.surface)
 	} else if focused != nil && focused.focused != nil && focused.focused.surface != 0 {
 		p.send(req, 2, focused.focused.surface)
+	} else if recent != nil && recent.serial.window != nil && !recent.serial.window.hidden && !recent.serial.window.closed && recent.serial.window.surface != 0 {
+		p.send(req, 2, recent.serial.window.surface)
 	}
 	p.send(req, 3)
 	if p.display != 0 && p.client.flush != nil {

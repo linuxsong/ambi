@@ -119,6 +119,47 @@ func TestTextAreaAndEditorAcceptsTab(t *testing.T) {
 			t.Fatalf("multi-line unindent: val=%q", areaVal)
 		}
 
+		// Reverse multi-line selection preserves direction (anchor > caret) across Tab and Shift-Tab.
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.anchor, ed.caret = len("aa\nb"), 1
+		})
+		must(t, h.Press("tab"))
+		if areaVal != "\taa\n\tbb\ncc" {
+			t.Fatalf("reverse multi-line indent: val=%q", areaVal)
+		}
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			if ed.anchor <= ed.caret {
+				t.Fatalf("reverse indent lost direction: anchor=%d caret=%d", ed.anchor, ed.caret)
+			}
+		})
+		must(t, h.Press("shift-tab"))
+		if areaVal != "aa\nbb\ncc" {
+			t.Fatalf("reverse multi-line unindent: val=%q", areaVal)
+		}
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			if ed.anchor <= ed.caret {
+				t.Fatalf("reverse unindent lost direction: anchor=%d caret=%d", ed.anchor, ed.caret)
+			}
+		})
+
+		// CRLF trailing col-0 selection indents and unindents line 1 only.
+		update(h, root, func() { areaVal = "aa\r\nbb\r\ncc" })
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.anchor, ed.caret = 0, len("aa\r\n")
+		})
+		must(t, h.Press("tab"))
+		if areaVal != "\taa\r\nbb\r\ncc" {
+			t.Fatalf("CRLF trailing col-0 indent: val=%q", areaVal)
+		}
+		must(t, h.Press("shift-tab"))
+		if areaVal != "aa\r\nbb\r\ncc" {
+			t.Fatalf("CRLF trailing col-0 unindent: val=%q", areaVal)
+		}
+
 		// Editor Tab closes open completion popup.
 		h.Focus("root/ed")
 		h.do(func() {
@@ -282,10 +323,11 @@ func TestTextEmacsCommandsAndKillBuffer(t *testing.T) {
 
 	t.Run("kill_buffer_append_interrupts_secure_and_clipboard_isolation", func(t *testing.T) {
 		aVal, bVal, secVal, roVal := "ab\ncd\nef", "", "secret", "locked"
+		bChanges := 0
 		root := newView(func(*Cx) Element {
 			return Div().ID("root").Column().Child(
 				TextArea("a", aVal).Width(200).OnChange(func(_ *Cx, s string) { aVal = s }),
-				TextField("b", bVal).Width(200).OnChange(func(_ *Cx, s string) { bVal = s }),
+				TextField("b", bVal).Width(200).OnChange(func(_ *Cx, s string) { bVal = s; bChanges++ }),
 				TextField("sec", secVal).Secure().Width(200).OnChange(func(_ *Cx, s string) { secVal = s }),
 				TextField("ro", roVal).ReadOnly(true).Width(200).OnChange(func(_ *Cx, s string) { roVal = s }),
 			)
@@ -341,6 +383,35 @@ func TestTextEmacsCommandsAndKillBuffer(t *testing.T) {
 		if h.app.killAppend {
 			t.Fatal("fieldPointer did not reset killAppend")
 		}
+
+		// Real mod-z undo resets killAppend; yank with identical selected text skips undo/OnChange.
+		update(h, root, func() { aVal = "xy\nzz" })
+		h.Focus("root/a")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		sendPlatformKey(h, kill)
+		if aVal != "\nzz" || !h.app.killAppend {
+			t.Fatalf("expected kill before undo: aVal=%q killAppend=%v", aVal, h.app.killAppend)
+		}
+		must(t, h.Press("mod-z"))
+		if aVal != "xy\nzz" || h.app.killAppend {
+			t.Fatalf("mod-z undo failed or kept killAppend: aVal=%q killAppend=%v", aVal, h.app.killAppend)
+		}
+		update(h, root, func() { bVal = "ab cd" })
+		bChanges = 0
+		h.Focus("root/b")
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.anchor, ed.caret = 0, len(ed.text)
+		})
+		h.app.killBuf = "ab cd"
+		var bUndoBefore int
+		h.do(func() { bUndoBefore = len(h.w.fieldEdit(h.w.focusedNode()).undo) })
+		sendPlatformKey(h, yank)
+		h.do(func() {
+			if got := len(h.w.fieldEdit(h.w.focusedNode()).undo); got != bUndoBefore || bChanges != 0 {
+				t.Fatalf("identical yank pushed undo or fired OnChange: undo %d->%d changes=%d", bUndoBefore, got, bChanges)
+			}
+		})
 
 		// Secure field kill removes text without writing killBuf and clears killAppend.
 		prevKill := h.app.killBuf
@@ -419,7 +490,9 @@ func TestTextEmacsCommandsAndKillBuffer(t *testing.T) {
 			{"too_short", "a\nb", "a\nb", 1, 1},
 			{"combining_mark", "e\u0301a", "ae\u0301", len("e\u0301"), len("e\u0301a")},
 			{"zwj_emoji_end", "a👩‍👩‍👧‍👦", "👩‍👩‍👧‍👦a", len("a👩‍👩‍👧‍👦"), len("a👩‍👩‍👧‍👦")},
+			{"regional_indicator_merge", "🇺a🇸", "a🇺🇸", len("🇺"), len("a🇺🇸")},
 			{"cjk_mid", "你好吗", "好你吗", len("你"), len("你好")},
+			{"crlf_paragraph_end", "ab\r\ncd", "ba\r\ncd", 2, 2},
 		}
 		for _, tc := range cases {
 			t.Run("transpose/"+tc.name, func(t *testing.T) {
@@ -452,12 +525,37 @@ func TestTextEmacsCommandsAndKillBuffer(t *testing.T) {
 			}
 		})
 
-		// PageDownMove moves caret and scrolls; CenterSelection centers caret line vertically.
+		// CRLF Ctrl-E stops before '\r' and consecutive Ctrl-K deletes the full "\r\n".
+		update(h, root, func() { wrapped = "ab\r\ncd\r\nef" })
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "e", Mods: platform.ModCtrl, Command: platform.EditCommandParagraphEnd})
+		h.do(func() {
+			if got := h.w.fieldEdit(h.w.focusedNode()).caret; got != 2 {
+				t.Fatalf("CRLF ParagraphEnd caret=%d, want 2", got)
+			}
+		})
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		killCmd := platform.KeyEvent{Down: true, Key: "k", Mods: platform.ModCtrl, Command: platform.EditCommandKillToParagraphEnd}
+		sendPlatformKey(h, killCmd)
+		sendPlatformKey(h, killCmd)
+		if wrapped != "cd\r\nef" || h.app.killBuf != "ab\r\n" {
+			t.Fatalf("CRLF kills: val=%q killBuf=%q", wrapped, h.app.killBuf)
+		}
+
+		// Bare PageDown scrolls without moving caret on macOS, while EditCommandPageDownMove moves caret.
 		long := strings.Repeat("0123456789\n", 40)
 		update(h, root, func() { wrapped = long })
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		origMac := macTextKeys
+		macTextKeys = true
+		defer func() { macTextKeys = origMac }()
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "pagedown"})
 		h.do(func() {
-			ed := h.w.fieldEdit(h.w.focusedNode())
-			ed.move(0, false)
+			n := h.w.presented.byID.get("root/area")
+			ed := h.w.fieldEdit(n)
+			if ed.caret != 0 || n.scroll.Y <= 0 {
+				t.Fatalf("macOS bare PageDown: caret=%d scroll.Y=%v, want caret=0 and scroll.Y>0", ed.caret, n.scroll.Y)
+			}
 		})
 		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "pagedown", Command: platform.EditCommandPageDownMove})
 		h.do(func() {
@@ -509,6 +607,60 @@ func TestTextEmacsCommandsAndKillBuffer(t *testing.T) {
 		})
 	})
 
+	t.Run("resolve_edit_command_and_non_mac_protection", func(t *testing.T) {
+		orig := macTextKeys
+		defer func() { macTextKeys = orig }()
+
+		macTextKeys = true
+		if got := resolveEditCommand(KeyEvent{Key: "k", Mods: ModCtrl}, platform.EditCommandNone); got != platform.EditCommandKillToParagraphEnd {
+			t.Fatalf("mac Ctrl-K resolved to %d, want KillToParagraphEnd", got)
+		}
+		if got := resolveEditCommand(KeyEvent{Key: "v", Mods: ModCtrl | ModShift}, platform.EditCommandNone); got != platform.EditCommandPageDownSelect {
+			t.Fatalf("mac Ctrl-Shift-V resolved to %d, want PageDownSelect", got)
+		}
+
+		macTextKeys = false
+		if got := resolveEditCommand(KeyEvent{Key: "a", Mods: ModCtrl}, platform.EditCommandNone); got != platform.EditCommandNone {
+			t.Fatalf("non-mac Ctrl-A intercepted: %d", got)
+		}
+		if got := resolveEditCommand(KeyEvent{Key: "y", Mods: ModCtrl}, platform.EditCommandNone); got != platform.EditCommandNone {
+			t.Fatalf("non-mac Ctrl-Y intercepted: %d", got)
+		}
+	})
+
+	t.Run("kill_does_not_retrigger_editor_completion", func(t *testing.T) {
+		val := "foo bar"
+		triggers := []CompletionTrigger{}
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				Editor("ed", val).Width(200).
+					Complete(func(_ *Cx, r *CompletionRequest) {
+						triggers = append(triggers, r.Trigger)
+						r.Show([]Completion{{Label: "foobar", From: 0, To: len(r.Text)}})
+					}).
+					OnChange(func(_ *Cx, s string) { val = s }),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 180})
+		defer h.Close()
+		h.Focus("root/ed")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(3, false) })
+		triggers = nil
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "delete", Mods: platform.ModCmd, Command: platform.EditCommandKillToParagraphEnd})
+		if val != "foo" {
+			t.Fatalf("kill got %q, want %q", val, "foo")
+		}
+		if len(triggers) != 0 {
+			t.Fatalf("kill unexpectedly triggered completion: %v", triggers)
+		}
+		h.do(func() {
+			n := h.w.focusedNode()
+			if st := h.w.states[n.id]; st != nil && st.edit != nil && st.edit.cmp.open {
+				t.Fatal("completion list stayed open after kill")
+			}
+		})
+	})
+
 	t.Run("struct_size_guards", func(t *testing.T) {
 		if unsafe.Sizeof(uintptr(0)) != 8 || frameMetricsEnabled {
 			t.Skip("size guard targets normal 64-bit builds")
@@ -534,6 +686,7 @@ func TestEditorReadOnlyGuards(t *testing.T) {
 	asyncDone := make(chan struct{})
 	releaseAsync := make(chan struct{})
 
+	pasteHits := 0
 	root := newView(func(*Cx) Element {
 		return Div().ID("root").Column().Child(
 			Editor("ed", val).
@@ -541,6 +694,10 @@ func TestEditorReadOnlyGuards(t *testing.T) {
 				Rows(2).
 				SubmitOnEnter().
 				ReadOnly(readOnly).
+				OnPaste(func(*Cx, DataFormat) bool {
+					pasteHits++
+					return true
+				}).
 				Decorations(func(s string) []Decoration {
 					if len(s) >= 5 {
 						return []Decoration{Decorate(0, 5).Bold()}
@@ -601,7 +758,12 @@ func TestEditorReadOnlyGuards(t *testing.T) {
 	if submitted != 1 {
 		t.Fatalf("readonly Enter submit count=%d, want 1", submitted)
 	}
-	// Select all and copy still work while decorations remain intact.
+	// Select all and copy still work while paste and OnPaste are blocked and decorations remain intact.
+	h.app.writeClipboardText("PASTED")
+	must(t, h.Press("mod-v"))
+	if pasteHits != 0 || val != "alpha beta" {
+		t.Fatalf("readonly paste not blocked: pasteHits=%d val=%q", pasteHits, val)
+	}
 	must(t, h.Press("mod-a"))
 	must(t, h.Press("mod-c"))
 	if clip, ok := h.app.readClipboard(); !ok || clip != "alpha beta" {

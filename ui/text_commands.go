@@ -85,15 +85,21 @@ func isEditingCommand(cmd platform.EditCommand) bool {
 }
 
 // paragraphBounds returns the byte range [start, end) of the hard paragraph
-// (delimited by '\n') containing pos.
+// (delimited by LF or CRLF) containing pos, without its trailing line break.
 func paragraphBounds(s string, pos int) (start, end int) {
 	pos = max(0, min(len(s), pos))
+	if pos > 0 && pos < len(s) && s[pos-1] == '\r' && s[pos] == '\n' {
+		pos--
+	}
 	if nl := strings.LastIndexByte(s[:pos], '\n'); nl >= 0 {
 		start = nl + 1
 	}
 	end = len(s)
 	if nl := strings.IndexByte(s[pos:], '\n'); nl >= 0 {
 		end = pos + nl
+		if end > start && s[end-1] == '\r' {
+			end--
+		}
 	}
 	return start, end
 }
@@ -256,6 +262,8 @@ func (w *windowRuntime) killToParagraphEnd(n *node, ed *editState) {
 		_, paraEnd := paragraphBounds(ed.text, ed.caret)
 		if ed.caret < paraEnd {
 			start, end = ed.caret, paraEnd
+		} else if strings.HasPrefix(ed.text[ed.caret:], "\r\n") {
+			start, end = ed.caret, ed.caret+2
 		} else if ed.text[ed.caret] == '\n' {
 			start, end = ed.caret, ed.caret+1
 		} else {
@@ -273,7 +281,7 @@ func (w *windowRuntime) yankKillBuffer(n *node, ed *editState) {
 		return
 	}
 	s := sanitizeFor(n, w.app.killBuf)
-	if s == "" && !ed.hasSelection() {
+	if ed.selected() == s {
 		return
 	}
 	ed.record(editOther)
@@ -319,7 +327,7 @@ func (w *windowRuntime) transposeGraphemes(n *node, ed *editState) {
 	}
 	ed.record(editOther)
 	ed.replace(b0, b2, second+first)
-	ed.caret, ed.anchor, ed.affinity, ed.hasGoalX = b2, b2, text.AffinityStrong, false
+	ed.affinity = text.AffinityStrong
 	w.fieldChanged(n, ed)
 }
 
@@ -336,24 +344,32 @@ func (w *windowRuntime) openLineInArea(n *node, ed *editState) bool {
 }
 
 // verticalMove steps the caret by a line or viewport page while preserving the
-// horizontal goal column across consecutive vertical moves.
+// horizontal goal column (stored in logical px) across consecutive vertical moves.
 func (w *windowRuntime) verticalMove(n *node, ed *editState, dir int, extend, page bool) {
 	blk := w.editBlocks(n, ed)
 	shift := w.areaShift(n)
-	goalX := ed.goalX
+	scale := w.scale
+	if !(scale > 0) {
+		scale = 1
+	}
+	goalLogical := ed.goalX
+	var goalPhys float32
 	if !ed.hasGoalX {
-		goalX, _ = blk.Caret(ed.caret, ed.affinity, shift)
+		goalPhys, _ = blk.Caret(ed.caret, ed.affinity, shift)
+		goalLogical = goalPhys / scale
+	} else {
+		goalPhys = goalLogical * scale
 	}
 	var pageDelta float32
 	if page && blk.LineHeight() > 0 {
 		size := w.scrollPage(n)
 		pageDelta = float32(dir) * size
-		dir *= max(1, int(math.Round(float64(size*w.scale/blk.LineHeight()))))
+		dir *= max(1, int(math.Round(float64(size*scale/blk.LineHeight()))))
 	}
-	i, a := blk.VerticalAt(ed.caret, ed.affinity, dir, goalX, shift)
+	i, a := blk.VerticalAt(ed.caret, ed.affinity, dir, goalPhys, shift)
 	ed.move(i, extend)
 	ed.affinity = a
-	ed.goalX, ed.hasGoalX = goalX, true
+	ed.goalX, ed.hasGoalX = goalLogical, true
 	w.requestAreaCaret(n, ed, pageDelta)
 	w.markDirty()
 }

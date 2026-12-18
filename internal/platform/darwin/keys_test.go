@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -295,6 +296,7 @@ func TestCoordinateFlips(t *testing.T) {
 
 func TestCommandKey(t *testing.T) {
 	const alt, cmd, ctrl, shift = platform.ModAlt, platform.ModCmd, platform.ModCtrl, platform.ModShift
+	ts := time.Unix(123, 456)
 	key := func(name string, mods platform.Modifiers) *platform.KeyEvent {
 		return &platform.KeyEvent{Down: true, Key: name, Mods: mods}
 	}
@@ -326,29 +328,32 @@ func TestCommandKey(t *testing.T) {
 		{"cancelOperation:", key("escape", 0), *key("escape", 0), true},
 		{"noop:", &platform.KeyEvent{Down: true, Key: "x", Text: "x", Mods: ctrl}, platform.KeyEvent{Down: true, Key: "x", Text: "x", Mods: ctrl}, true},
 		{"insertLineBreak:", key("enter", ctrl), *key("enter", ctrl), true},
+		// Option-Return must stay a plain raw key event rather than Ctrl-O.
+		{"insertNewlineIgnoringFieldEditor:", &platform.KeyEvent{Down: true, Key: "enter", Mods: alt, Time: ts}, platform.KeyEvent{Down: true, Key: "enter", Mods: alt, Time: ts}, true},
+		{"insertNewlineIgnoringFieldEditor:", &platform.KeyEvent{Down: true, Key: "o", Text: "o", Mods: ctrl, Time: ts}, platform.KeyEvent{Down: true, Key: "o", Text: "o", Mods: ctrl, Time: ts, Command: platform.EditCommandOpenLine}, true},
 		// Scroll-only page keys remain distinct from pageDown:/pageUp:.
 		{"scrollPageDown:", key("pagedown", 0), *key("pagedown", 0), true},
 		{"scrollPageUp:", key("pageup", 0), *key("pageup", 0), true},
-		// Non-Control bindings (Option-PageUp/Down, custom key bindings) preserve EditCommand.
-		{"pageUp:", key("pageup", alt), platform.KeyEvent{Down: true, Key: "pageup", Command: platform.EditCommandPageUpMove}, true},
-		{"pageDown:", key("pagedown", alt), platform.KeyEvent{Down: true, Key: "pagedown", Command: platform.EditCommandPageDownMove}, true},
-		{"yank:", key("y", alt), platform.KeyEvent{Down: true, Key: "y", Mods: ctrl, Command: platform.EditCommandYank}, true},
+		// Non-Control bindings and EditCommand selectors preserve physical Key/Mods/Text/Repeat/Time/TextInputCandidate.
+		{"pageUp:", &platform.KeyEvent{Down: true, Key: "pageup", Mods: alt, Time: ts}, platform.KeyEvent{Down: true, Key: "pageup", Mods: alt, Time: ts, Command: platform.EditCommandPageUpMove}, true},
+		{"pageDown:", &platform.KeyEvent{Down: true, Key: "pagedown", Mods: alt, Time: ts}, platform.KeyEvent{Down: true, Key: "pagedown", Mods: alt, Time: ts, Command: platform.EditCommandPageDownMove}, true},
+		{"yank:", &platform.KeyEvent{Down: true, Key: "y", Text: "y", Mods: alt, Repeat: true, TextInputCandidate: true, Time: ts}, platform.KeyEvent{Down: true, Key: "y", Text: "y", Mods: alt, Repeat: true, TextInputCandidate: true, Time: ts, Command: platform.EditCommandYank}, true},
 		// Visual-line selectors remain plain ModCmd chords.
 		{"moveToBeginningOfLine:", key("left", cmd), *key("left", cmd), true},
 		{"moveToEndOfLine:", key("right", cmd), *key("right", cmd), true},
 		{"deleteToEndOfLine:", key("delete", cmd), *key("delete", cmd), true},
-		// Emacs-style Control bindings.
-		{"moveToBeginningOfParagraph:", key("a", ctrl), platform.KeyEvent{Down: true, Key: "left", Mods: cmd, Command: platform.EditCommandParagraphStart}, true},
-		{"moveToBeginningOfParagraphAndModifySelection:", key("a", ctrl|shift), platform.KeyEvent{Down: true, Key: "left", Mods: cmd | shift, Command: platform.EditCommandParagraphStartSelect}, true},
-		{"moveToEndOfParagraphAndModifySelection:", key("e", ctrl|shift), platform.KeyEvent{Down: true, Key: "right", Mods: cmd | shift, Command: platform.EditCommandParagraphEndSelect}, true},
-		{"deleteToEndOfParagraph:", key("k", ctrl), platform.KeyEvent{Down: true, Key: "delete", Mods: cmd, Command: platform.EditCommandKillToParagraphEnd}, true},
-		{"moveUp:", key("p", ctrl), platform.KeyEvent{Down: true, Key: "up"}, true},
+		// Emacs-style Control bindings preserve raw physical metadata for EditCommand selectors and pass Time through for mapped chords.
+		{"moveToBeginningOfParagraph:", &platform.KeyEvent{Down: true, Key: "a", Text: "a", Mods: ctrl, Time: ts}, platform.KeyEvent{Down: true, Key: "a", Text: "a", Mods: ctrl, Time: ts, Command: platform.EditCommandParagraphStart}, true},
+		{"moveToBeginningOfParagraphAndModifySelection:", key("a", ctrl|shift), platform.KeyEvent{Down: true, Key: "a", Mods: ctrl | shift, Command: platform.EditCommandParagraphStartSelect}, true},
+		{"moveToEndOfParagraphAndModifySelection:", key("e", ctrl|shift), platform.KeyEvent{Down: true, Key: "e", Mods: ctrl | shift, Command: platform.EditCommandParagraphEndSelect}, true},
+		{"deleteToEndOfParagraph:", &platform.KeyEvent{Down: true, Key: "k", Text: "k", Mods: ctrl, Time: ts}, platform.KeyEvent{Down: true, Key: "k", Text: "k", Mods: ctrl, Time: ts, Command: platform.EditCommandKillToParagraphEnd}, true},
+		{"moveUp:", &platform.KeyEvent{Down: true, Key: "p", Mods: ctrl, Time: ts}, platform.KeyEvent{Down: true, Key: "up", Time: ts}, true},
 		{"deleteForward:", key("d", ctrl), platform.KeyEvent{Down: true, Key: "delete"}, true},
-		{"deleteBackward:", &platform.KeyEvent{Down: true, Key: "h", Mods: ctrl, Repeat: true}, platform.KeyEvent{Down: true, Key: "backspace", Repeat: true}, true},
+		{"deleteBackward:", &platform.KeyEvent{Down: true, Key: "h", Mods: ctrl, Repeat: true, Time: ts}, platform.KeyEvent{Down: true, Key: "backspace", Repeat: true, Time: ts}, true},
 		{"moveWordBackward:", key("b", ctrl|alt), platform.KeyEvent{Down: true, Key: "left", Mods: alt}, true},
 		{"moveToLeftEndOfLine:", key("left", ctrl), platform.KeyEvent{Down: true, Key: "left", Mods: cmd}, true},
 		// The explicit completion trigger.
-		{"complete:", key("escape", alt), platform.KeyEvent{Down: true, Key: "space", Mods: ctrl}, true},
+		{"complete:", &platform.KeyEvent{Down: true, Key: "escape", Mods: alt, Time: ts}, platform.KeyEvent{Down: true, Key: "space", Mods: ctrl, Time: ts}, true},
 		{"complete:", key("f5", 0), platform.KeyEvent{Down: true, Key: "space", Mods: ctrl}, true},
 		{"complete:", nil, platform.KeyEvent{Down: true, Key: "space", Mods: ctrl}, true},
 	}

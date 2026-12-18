@@ -813,7 +813,7 @@ func (w *windowRuntime) editKey(n *node, e KeyEvent, cmd platform.EditCommand) b
 		return false
 	}
 	switch {
-	case ed.text != before && (e.Key == "backspace" || e.Key == "delete"):
+	case ed.text != before && (e.Key == "backspace" || e.Key == "delete") && resolveEditCommand(e, cmd) != platform.EditCommandKillToParagraphEnd:
 		w.requestCompletion(n, ed, TriggerDeleting)
 	case ed.text != before || ed.caret != caret || ed.anchor != anchor || e.Key == "v" && e.Mods == modKey():
 		w.closeCompletion(n, ed)
@@ -1080,6 +1080,7 @@ func (w *windowRuntime) commitFieldText(n *node, value string, cause renderCause
 	v := sanitizeFor(n, value)
 	ed := w.fieldEdit(n)
 	if ed != nil {
+		w.app.resetKillAppend()
 		if isEditor(n) {
 			w.closeCompletion(n, ed)
 		}

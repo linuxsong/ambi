@@ -248,6 +248,7 @@ func (w *windowRuntime) replaceTextBody(start, end int, s string) {
 	if t[start:end] == s {
 		return
 	}
+	w.app.resetKillAppend()
 	ed.replaceRange(editTyping, start, end, s)
 	w.fieldChanged(n, ed)
 	if isEditor(n) && ed.text != t {
@@ -297,6 +298,7 @@ func (w *windowRuntime) selectTextBody(start, end int) {
 	if isEditor(n) {
 		w.closeCompletion(n, ed)
 	}
+	w.app.resetKillAppend()
 	ed.move(start, false)
 	ed.move(end, true)
 	w.markDirty()

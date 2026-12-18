@@ -209,11 +209,12 @@ var commandKeys = func() map[string]platform.KeyEvent {
 
 // commandKey returns the key-down a self-drawn field reports for a
 // text-system command (doCommandBySelector:), given the key-down that
-// produced it, if any (raw). Selectors carrying an explicit EditCommand,
-// complete:, commands without a key event, and Control chords always use the
-// mapped event so custom bindings and Option-PageUp/Down retain their command
-// semantics. Other key-downs go to the ui as typed (Shift-Return, Option-Left,
-// Escape ...). ok is false when an unmapped command has no key event.
+// produced it, if any (raw). Selectors carrying an explicit EditCommand
+// (except insertNewlineIgnoringFieldEditor: without Control, which is
+// Option-Return rather than Ctrl-O) preserve the raw physical key, modifiers,
+// text, repeat and timestamp when raw is present. complete:, commands without
+// a key event, and Control chords use the mapped chord. Other key-downs go to
+// the ui as typed. ok is false when an unmapped command has no key event.
 func commandKey(name string, raw *platform.KeyEvent) (platform.KeyEvent, bool) {
 	e, mapped := commandKeys[name]
 	if !mapped {
@@ -222,13 +223,23 @@ func commandKey(name string, raw *platform.KeyEvent) (platform.KeyEvent, bool) {
 		}
 		return platform.KeyEvent{}, false
 	}
-	useMapped := raw == nil || name == "complete:" || e.Command != platform.EditCommandNone || raw.Mods&platform.ModCtrl != 0
+	if name == "insertNewlineIgnoringFieldEditor:" && raw != nil && raw.Mods&platform.ModCtrl == 0 {
+		return *raw, true
+	}
+	if raw != nil && e.Command != platform.EditCommandNone {
+		out := *raw
+		out.Down = true
+		out.Command = e.Command
+		return out, true
+	}
+	useMapped := raw == nil || name == "complete:" || raw.Mods&platform.ModCtrl != 0
 	if !useMapped {
 		return *raw, true
 	}
 	e.Down = true
 	if raw != nil {
 		e.Repeat = raw.Repeat
+		e.Time = raw.Time
 	}
 	return e, true
 }

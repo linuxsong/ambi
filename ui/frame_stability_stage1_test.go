@@ -151,8 +151,6 @@ func TestFrameStabilityNoUnboundRequestFrameAndPointerZeroAllocs(t *testing.T) {
 			t.Fatal("input dispatch flags leaked past PointerMove exit")
 		}
 		(*platformHandler)(winRT).Frame(platform.FrameInfo{})
-		beforeDownFrame := winRT.presented
-		beforeDownGen := winRT.gen
 		spy.frameRequests = 0
 
 		// 2. CapturePress + reentrant Frame(ContentLost: true) must stabilize
@@ -160,8 +158,8 @@ func TestFrameStabilityNoUnboundRequestFrameAndPointerZeroAllocs(t *testing.T) {
 		dragPt := stage1ElementCenter(t, winRT, "root/drag-box")
 		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dragPt.X, Y: dragPt.Y})
 		spy.frameRequests = 0
-		beforeDownFrame = winRT.presented
-		beforeDownGen = winRT.gen
+		beforeDownFrame := winRT.presented
+		beforeDownGen := winRT.gen
 		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: dragPt.X, Y: dragPt.Y, Clicks: 1})
 		if downSawRequests != 0 {
 			t.Fatalf("RequestFrame leaked mid-CapturePress: count=%d", downSawRequests)

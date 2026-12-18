@@ -79,7 +79,7 @@ func TestCallbacksDecodeArguments(t *testing.T) {
 // during the callback, here forced by concurrent collections and stack growth.
 func TestCallbacksAcceptDanglingEmptyMessage(t *testing.T) {
 	initCallbacks()
-	type cStringView struct{ data, length uintptr } // as the C caller passes it
+	type cStringView struct{ data, _ uintptr } // as the C caller passes it (data, length)
 	var bufferMap func(status uint32, msg cStringView, userdata1, userdata2 uintptr)
 	purego.RegisterFunc(&bufferMap, callbacks.bufferMap)
 

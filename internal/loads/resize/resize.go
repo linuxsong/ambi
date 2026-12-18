@@ -144,7 +144,8 @@ func (v *View) Render(cx *ui.Cx) ui.Element {
 		root.Child(nav)
 	}
 	grid := ui.Div().ID("grid").Row().FlexWrap().Gap(12)
-	for i, c := range v.cards {
+	for i := range v.cards {
+		c := &v.cards[i]
 		grid.Child(ui.Div().ID("c"+strconv.Itoa(i)).Column().Width(CardWidth).Gap(4).Padding(10).
 			Radius(th.Radius).Border(1, th.Border).Background(th.Surface).Child(
 			ui.Text(c[0]).Bold().Truncate(),

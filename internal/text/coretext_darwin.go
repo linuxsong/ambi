@@ -884,11 +884,6 @@ func loaderAllPSNames(ld *ot.Loader) (base string, instances []string) {
 	return base, instances
 }
 
-func loaderPSName(ld *ot.Loader) string {
-	base, _ := loaderAllPSNames(ld)
-	return base
-}
-
 func stripPSVariant(ps string) string {
 	if i := strings.IndexAny(ps, "-_"); i > 0 {
 		return ps[:i]

@@ -250,7 +250,7 @@ func TestIncrementalVerificationHasNoSideEffects(t *testing.T) {
 	}
 	want, got := run(false), run(true)
 	for i := range want {
-		if !reflect.DeepEqual(got[i], want[i]) {
+		if !reflect.DeepEqual(got[i], want[i]) { //nolint:govet // deepequalerrors: verifies runtime snapshot equality between runs
 			t.Fatalf("checkpoint %d: verification changed callbacks or runtime state\nverified: %+v\ncontrol: %+v", i, got[i], want[i])
 		}
 	}
@@ -270,9 +270,7 @@ func TestIncrementalFramesPreservePresentedNodes(t *testing.T) {
 	h := NewHeadless(root, HeadlessOptions{Width: 400, Height: 200, ManualClock: true, verifyIncremental: true})
 	defer h.Close()
 	noErrors(t, h)
-	type nodeSnapshot struct {
-		up                  *nodeSlot
-		children            []*node
+	type nodeDataSnapshot struct {
 		style               Style
 		ts                  textStyle
 		text                string
@@ -286,12 +284,22 @@ func TestIncrementalFramesPreservePresentedNodes(t *testing.T) {
 		sub, below          subtreeFlags
 		extent              hitExtent
 	}
+	type nodeSnapshot struct {
+		up       *nodeSlot
+		children []*node
+		data     nodeDataSnapshot
+	}
 	snapshot := func(n *node) nodeSnapshot {
-		s := nodeSnapshot{up: n.up, children: slices.Clone(n.children), style: n.style, ts: n.ts,
-			text: n.text, para: n.para, bounds: n.bounds, clip: n.clip, caret: n.caret,
-			scroll: n.scroll, hidden: n.hidden, collapsed: n.collapsed, hits: slices.Clone(n.hits), fading: n.fading, fade: n.fade,
-			sub: n.sub, below: n.below, extent: n.extent}
-		return s
+		return nodeSnapshot{
+			up:       n.up,
+			children: slices.Clone(n.children),
+			data: nodeDataSnapshot{
+				style: n.style, ts: n.ts, text: n.text, para: n.para,
+				bounds: n.bounds, clip: n.clip, caret: n.caret, scroll: n.scroll,
+				hidden: n.hidden, collapsed: n.collapsed, hits: slices.Clone(n.hits),
+				fading: n.fading, fade: n.fade, sub: n.sub, below: n.below, extent: n.extent,
+			},
+		}
 	}
 	var old *frame
 	var oldScene *scene.Scene
@@ -313,7 +321,8 @@ func TestIncrementalFramesPreservePresentedNodes(t *testing.T) {
 	h.Resize(500, 230, 1.5)
 	noErrors(t, h)
 	for n, want := range before {
-		if got := snapshot(n); !reflect.DeepEqual(got, want) {
+		got := snapshot(n)
+		if got.up != want.up || !sameSnapshotSlice(got.children, want.children) || !reflect.DeepEqual(got.data, want.data) {
 			t.Errorf("presented node %q was mutated", n.id)
 		}
 	}

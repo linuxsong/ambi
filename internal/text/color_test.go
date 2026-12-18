@@ -78,12 +78,13 @@ func TestSBIXShapeAndColorGlyphUseSameStrike(t *testing.T) {
 	sbix := []byte{0, 1, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0}
 	for i, ppem := range []uint16{16, 32} {
 		be.PutUint32(sbix[8+i*4:], uint32(len(sbix)))
-		strike := make([]byte, 4+4*(n+1))
+		pngBytes := data.Bytes()
+		start := 4 + 4*(n+1)
+		strike := make([]byte, start+8+len(pngBytes))
 		be.PutUint16(strike, ppem)
 		be.PutUint16(strike[2:], 72)
-		start := len(strike)
-		strike = append(strike, 0xff, 0xfc, 0, 0, 'p', 'n', 'g', ' ')
-		strike = append(strike, data.Bytes()...)
+		copy(strike[start:], []byte{0xff, 0xfc, 0, 0, 'p', 'n', 'g', ' '})
+		copy(strike[start+8:], pngBytes)
 		for j := 0; j <= n; j++ {
 			if j > gid {
 				start = len(strike)

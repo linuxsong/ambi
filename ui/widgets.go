@@ -601,6 +601,8 @@ type ListElement[T any] struct {
 	stick       bool
 	focusable   bool
 	tableRows   bool // this List owns the vertical axis of its Table
+	popupMode   bool // rendered in an overlay without stealing focus
+	popupOwner  string
 	// layoutKey changes when the row layout changes without the list
 	// width changing (a table's column widths): measured heights are
 	// dropped then.
@@ -738,6 +740,15 @@ func (l *ListElement[T]) Label(label string) *ListElement[T] {
 	return l
 }
 
+// withPopupMode marks the list as a popup companion controlled via an external
+// owner (trigger or search field) so pointer clicks and accessibility focus
+// never steal focus from ownerID. ownerID must be a full resolved node ID; an
+// empty ownerID resolves the owning control from the enclosing overlay layer.
+func (l *ListElement[T]) withPopupMode(ownerID string) *ListElement[T] {
+	l.popupMode, l.popupOwner = true, ownerID
+	return l
+}
+
 type listSpec struct {
 	n     int
 	model interface{ Len() int }
@@ -764,20 +775,22 @@ type listSpec struct {
 	itemCount   int
 	// cursorRow is the keyboard cursor for multiple selection or navigation
 	// without selection. Paint rings the row if it is built.
-	cursorRow int
-	id        string // full list ID and rows per page, set by the build
-	page      int
+	cursorRow  int
+	id         string // full list ID and rows per page, set by the build
+	page       int
+	popupOwner string // full owner ID when set explicitly via withPopupMode
 	// heightChanged is set when measurement updated the prefixes after
 	// this pass's row boxes were placed.
 	heightChanged bool
 	selectable    bool
 	reverse       bool // ColumnReverse, set by the build
 	tableRows     bool
+	popupMode     bool
 }
 
 func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 	d := &DivElement{base: l.base, onKeyDown: l.onKeyDown, onContext: l.onContext}
-	d.onScroll, d.stickBottom, d.focusable = l.onScroll, l.stick, l.focusable
+	d.onScroll, d.stickBottom, d.focusable = l.onScroll, l.stick, l.focusable && !l.popupMode
 	if d.role == RoleNone {
 		d.role = RoleList
 	}
@@ -791,20 +804,22 @@ func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 		n = verifyPureValue(b.w, "List length:"+joinID(scope, l.id), m.Len)
 	}
 	spec := &listSpec{
-		n:         n,
-		model:     m,
-		key:       func(i int) string { return m.Key(i) }, // m may be nil (no rows)
-		row:       func(cx *Cx, i int) Element { return row(cx, m.Item(i), i) },
-		rowH:      rowH,
-		est:       l.est,
-		layoutKey: l.layoutKey,
-		src:       l,
-		selected:  l.selected,
-		activate:  l.onActivate,
-		tree:      l.tree,
-		isHeader:  l.isHeader,
-		cursorRow: -1,
-		tableRows: l.tableRows,
+		n:          n,
+		model:      m,
+		key:        func(i int) string { return m.Key(i) }, // m may be nil (no rows)
+		row:        func(cx *Cx, i int) Element { return row(cx, m.Item(i), i) },
+		rowH:       rowH,
+		est:        l.est,
+		layoutKey:  l.layoutKey,
+		src:        l,
+		selected:   l.selected,
+		activate:   l.onActivate,
+		tree:       l.tree,
+		isHeader:   l.isHeader,
+		cursorRow:  -1,
+		tableRows:  l.tableRows,
+		popupOwner: l.popupOwner,
+		popupMode:  l.popupMode,
 	}
 	d.list = spec
 	if l.selection != nil {
@@ -856,7 +871,7 @@ func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 		}
 	}
 	spec.selectable = spec.multi != nil || l.onSelect != nil
-	if spec.multi != nil || spec.sel != nil {
+	if !l.popupMode && (spec.multi != nil || spec.sel != nil) {
 		d.focusable = true
 		appKeys, typeahead := l.onKeyDown, l.typeahead
 		d.onKeyDown = func(cx *Cx, e KeyEvent) bool {

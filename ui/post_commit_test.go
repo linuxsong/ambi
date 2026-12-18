@@ -1191,15 +1191,6 @@ func TestPostCommitFlashScrollbarsModes(t *testing.T) {
 	})
 }
 
-type fakeVisibleArea struct{ empty bool }
-
-func (v *fakeVisibleArea) VisibleRect() (float32, float32, float32, float32, bool) {
-	if v.empty {
-		return 0, 0, 0, 0, true
-	}
-	return 0, 0, 200, 120, true
-}
-
 type fakeAsyncExecutor struct {
 	inlineRenderExecutor
 	submitted int

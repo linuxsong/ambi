@@ -213,7 +213,7 @@ func (b *builder) timingOf(s *Style) timing {
 }
 
 func styleTiming(s *Style, th *Theme, ease Easing) timing {
-	d := time.Duration(0)
+	var d time.Duration
 	if s.set[0]&sTransition != 0 {
 		d = seconds(s.transition)
 	} else {
@@ -1150,7 +1150,6 @@ func (b *builder) sampleMotion(prev *frame, still bool) {
 			if a == nil || a.layout.init || a.enter.init {
 				if !staged {
 					a = b.motionAnimFor(st)
-					staged = true
 				}
 				a.layout.init, a.enter.init = false, false
 			}
@@ -1248,7 +1247,6 @@ func (b *builder) sampleMotion(prev *frame, still bool) {
 			if a == nil || b.motionMode == platform.MotionInstant || f.returningFromExit(n.id) || !a.enter.init {
 				if !staged {
 					a = b.motionAnimFor(st)
-					staged = true
 				}
 				if b.motionMode == platform.MotionInstant || f.returningFromExit(n.id) {
 					a.enter.snap(vec4{1}, b.now)

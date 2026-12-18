@@ -338,30 +338,6 @@ func referenceFocusOrder(f *frame) []*node {
 	return out
 }
 
-// hitCandidates counts the nodes a hit test at p visits below n, and reports
-// whether one is hit.
-func hitCandidates(n *node, p Point) (count int, hit bool) {
-	if !n.extent.contains(p) {
-		return 0, false
-	}
-	count = 1
-	visitChildren := true
-	if len(n.children) > 0 &&
-		(n.style.overflowX != overflowVisible || n.style.overflowY != overflowVisible) &&
-		n.style.radii != ([4]float32{}) {
-		visitChildren = n.hitInnerRounded(p)
-	}
-	if visitChildren {
-		for i := len(n.children) - 1; i >= 0; i-- {
-			c, h := hitCandidates(n.children[i], p)
-			if count += c; h {
-				return count, true
-			}
-		}
-	}
-	return count, n.hitBy(p)
-}
-
 func nodeName(n *node) string {
 	if n == nil {
 		return "nothing"

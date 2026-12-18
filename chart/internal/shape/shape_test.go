@@ -40,6 +40,69 @@ func TestAreaBase(t *testing.T) {
 	}
 }
 
+func TestAreaFlatBaseAndFromTop(t *testing.T) {
+	nan := math.NaN()
+	cases := []struct {
+		name  string
+		xs    []float64
+		ys    []float64
+		baseY float64
+	}{
+		{
+			name:  "multi_run_with_isolated",
+			xs:    []float64{0, 10, 20, 30, 40, 50, 60, 70},
+			ys:    []float64{5, nan, 10, 25, 15, nan, 12, 18},
+			baseY: 100,
+		},
+		{
+			name:  "isolated_only",
+			xs:    []float64{5, 15, 25},
+			ys:    []float64{30, nan, 40},
+			baseY: 80,
+		},
+		{
+			name:  "coincident_run",
+			xs:    []float64{10, 10, 20, 30},
+			ys:    []float64{20, 20, 35, 15},
+			baseY: 90,
+		},
+		{
+			name:  "empty",
+			xs:    nil,
+			ys:    nil,
+			baseY: 50,
+		},
+	}
+
+	for _, c := range []Curve{Linear, MonotoneX, StepAfter} {
+		for _, tc := range cases {
+			flat := AreaFlatBase(tc.xs, tc.ys, tc.baseY, c)
+			fromTop := AreaFlatBaseFromTop(Line(tc.xs, tc.ys, c), tc.baseY)
+			if len(flat) != len(fromTop) {
+				t.Fatalf("curve=%v %s: len(flat)=%d != len(fromTop)=%d\nflat=%v\nfromTop=%v",
+					c, tc.name, len(flat), len(fromTop), flat, fromTop)
+			}
+			for i := range flat {
+				if flat[i] != fromTop[i] {
+					t.Fatalf("curve=%v %s cmd[%d]: flat=%+v != fromTop=%+v", c, tc.name, i, flat[i], fromTop[i])
+				}
+			}
+		}
+	}
+
+	if got := AreaFlatBase([]float64{0, 1}, []float64{2, 3}, math.NaN(), Linear); len(got) != 0 {
+		t.Fatalf("non-finite baseY must return empty, got %v", got)
+	}
+	if got := AreaFlatBaseFromTop(Line([]float64{0, 1}, []float64{2, 3}, Linear), math.Inf(1)); len(got) != 0 {
+		t.Fatalf("non-finite baseY in FromTop must return empty, got %v", got)
+	}
+	// Pre-closed multi-point subpaths passed into AreaFlatBaseFromTop stay intact.
+	closed := []Cmd{{Op: MoveTo, P: Point{0, 10}}, {Op: LineTo, P: Point{10, 20}}, {Op: Close}}
+	if got := AreaFlatBaseFromTop(closed, 100); len(got) != len(closed) {
+		t.Fatalf("pre-closed subpath len=%d, want %d", len(got), len(closed))
+	}
+}
+
 // TestSectorGeometry checks that every Bézier approximates its circle: the
 // curve's points at several parameters stay within 0.03% of the radius.
 func TestSectorGeometry(t *testing.T) {

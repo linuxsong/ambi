@@ -46,7 +46,8 @@ func (w *windowRuntime) nextFrameTime(now time.Time) time.Time {
 		t = d.Target
 		if late := now.Sub(t); late > 0 {
 			if d.Interval > 0 {
-				t = t.Add((late + d.Interval - 1) / d.Interval * d.Interval)
+				steps := int64((late + d.Interval - 1) / d.Interval)
+				t = t.Add(time.Duration(steps) * d.Interval)
 			} else {
 				t = now
 			}

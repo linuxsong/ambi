@@ -15,7 +15,7 @@ import (
 func TestToolbarInWindow(t *testing.T) {
 	a := start(t, "e2e/testdata/toolbar")
 	a.hello(t)
-	obs := a.observe(t)
+	a.observe(t)
 
 	sendCmd := func(cmd string) {
 		t.Helper()
@@ -56,7 +56,7 @@ func TestToolbarInWindow(t *testing.T) {
 
 	// 1. Wide baseline (LTR): verify horizontal & vertical orientation semantics and full primary bar.
 	sendCmd("wide")
-	obs = a.waitObs(t, func(o agent.ObserveResult) bool {
+	obs := a.waitObs(t, func(o agent.ObserveResult) bool {
 		return o.Tree.Bounds[2] >= 560 &&
 			o.Tree.Find("root/tb/pin") != nil &&
 			o.Tree.Find("root/tb/bold") != nil &&
@@ -138,7 +138,7 @@ func TestToolbarInWindow(t *testing.T) {
 	if _, err := a.c.Act(agent.ActParams{Rev: obs.Rev, Target: "root/tb/overflow", Op: agent.OpActivate}); err != nil {
 		t.Fatalf("open LTR overflow menu: %v", err)
 	}
-	obs = a.waitObs(t, func(o agent.ObserveResult) bool {
+	a.waitObs(t, func(o agent.ObserveResult) bool {
 		ov := o.Tree.Find("root/tb/overflow")
 		return ov != nil && ov.Expanded != nil && *ov.Expanded &&
 			o.Tree.Find("root/tb/overflow/menu") != nil &&
@@ -189,7 +189,7 @@ func TestToolbarInWindow(t *testing.T) {
 	if _, err := a.c.Act(agent.ActParams{Rev: obs.Rev, Target: "root/tb/overflow/menu/mode/grid", Op: agent.OpActivate}); err != nil {
 		t.Fatalf("activate hidden Grid radio item: %v", err)
 	}
-	obs = a.waitObs(t, func(o agent.ObserveResult) bool {
+	a.waitObs(t, func(o agent.ObserveResult) bool {
 		st := o.Tree.Find("root/status")
 		return o.Tree.Find("root/tb/overflow/menu") == nil && st != nil && strings.Contains(st.Label, "mode=Grid")
 	})
@@ -214,7 +214,7 @@ func TestToolbarInWindow(t *testing.T) {
 	if _, err := a.c.Act(agent.ActParams{Rev: obs.Rev, Target: "root/tb/pin", Op: agent.OpActivate}); err != nil {
 		t.Fatalf("activate restored pin: %v", err)
 	}
-	obs = a.waitObs(t, func(o agent.ObserveResult) bool {
+	a.waitObs(t, func(o agent.ObserveResult) bool {
 		st := o.Tree.Find("root/status")
 		return st != nil && strings.Contains(st.Label, "pin=1")
 	})
@@ -280,14 +280,14 @@ func TestToolbarInWindow(t *testing.T) {
 	if _, err := a.c.Act(agent.ActParams{Rev: obs.Rev, Target: "root/tb/overflow/menu/export", Op: agent.OpActivate}); err != nil {
 		t.Fatalf("activate RTL hidden Export item: %v", err)
 	}
-	obs = a.waitObs(t, func(o agent.ObserveResult) bool {
+	a.waitObs(t, func(o agent.ObserveResult) bool {
 		st := o.Tree.Find("root/status")
 		return o.Tree.Find("root/tb/overflow/menu") == nil && st != nil && strings.Contains(st.Label, "export=2")
 	})
 
 	// Recover wide in RTL.
 	sendCmd("wide")
-	obs = a.waitObs(t, func(o agent.ObserveResult) bool {
+	a.waitObs(t, func(o agent.ObserveResult) bool {
 		pNode := o.Tree.Find("root/tb/pin")
 		mNode := o.Tree.Find("root/tb/mode")
 		return o.Tree.Bounds[2] >= 560 &&

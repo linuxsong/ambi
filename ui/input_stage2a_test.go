@@ -1201,7 +1201,7 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 					useV2 = true
 					h.w.invalidate(v)
 					h.w.produceFrame(true)
-					h.w.hideSelf()
+					h.Window().Hide()
 				}
 			})
 			if failMsg != "" {

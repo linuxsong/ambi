@@ -2,6 +2,8 @@ package chart
 
 import (
 	"fmt"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -386,4 +388,187 @@ func BenchmarkChartNineGridColdScroll(b *testing.B) {
 		}
 		b.ReportMetric(maxStepTotal/float64(b.N), "slowest-step-ns/op")
 	})
+}
+
+const (
+	densePartialWinW       = 1440
+	densePartialWinH       = 820
+	densePartialRows       = 5
+	densePartialCols       = 3
+	densePartialCardH      = 340
+	densePartialGap        = 12
+	densePartialInitScroll = 140
+	densePartialSteps      = 16
+)
+
+func densePartialValues(pts, panel, series int, saw bool) []float64 {
+	vals := make([]float64, pts)
+	mod := 9
+	switch series % 3 {
+	case 1:
+		mod = 5
+	case 2:
+		mod = 7
+	}
+	for i := range pts {
+		k := i + 17*panel + 79*series
+		if saw {
+			if k%997 == 0 {
+				vals[i] = 1200
+			} else {
+				vals[i] = float64(k % mod)
+			}
+			continue
+		}
+		if k%997 == 0 {
+			vals[i] = float64(120 + k%41)
+		} else if k%499 == 0 {
+			vals[i] = float64(8 + k%13)
+		}
+	}
+	return vals
+}
+
+func makeDensePartialRoot(pts int, saw bool) ui.Element {
+	ts := times(time.UnixMilli(1750000000000).UTC(), 5*time.Minute, pts)
+	grid := ui.Div().Column().Gap(densePartialGap).Width(densePartialWinW).Shrink(0)
+	for row := range densePartialRows {
+		lineRow := ui.Div().Row().Gap(densePartialGap).Width(densePartialWinW).Height(densePartialCardH).Shrink(0)
+		for col := range densePartialCols {
+			p := row*densePartialCols + col
+			var series [3]*Series
+			for s := range 3 {
+				series[s] = S(fmt.Sprintf("s%d", s), densePartialValues(pts, p, s, saw))
+			}
+			ch := XY(fmt.Sprintf("p%d", p)).
+				XTime(ts).XTimeFormat(formatDenseMonotoneUTCTick).Curve(Monotone).YFromZero().FillHeight().
+				Layers(
+					Grid().Y(),
+					AxisLeft(),
+					AxisBottom().TimeFormat(formatDenseMonotoneUTCTick).Rule(),
+					Areas(series[0], series[1], series[2]).Gradient(),
+					Lines(series[0], series[1], series[2]),
+				)
+			card := ui.Div().ID(fmt.Sprintf("card%d", p)).
+				Column().Grow(1).MinWidth(0).Height(densePartialCardH).
+				Radius(6).OverflowHidden().Padding(8).
+				Child(ch)
+			lineRow.Child(card)
+		}
+		grid.Child(lineRow)
+	}
+	return ui.Div().Column().Width(densePartialWinW).Height(densePartialWinH).
+		Child(ui.Div().ID("scroll").Column().Width(densePartialWinW).Height(densePartialWinH).OverflowYScroll().
+			Child(grid))
+}
+
+func reportDensePartialMetrics(b *testing.B, stepDurs []time.Duration, totalRasters, totalSteps int, liveHeapBytes uint64) {
+	b.Helper()
+	if len(stepDurs) == 0 || totalSteps == 0 {
+		return
+	}
+	slices.Sort(stepDurs)
+	p50 := stepDurs[(50*(len(stepDurs)-1)+50)/100]
+	p95 := stepDurs[(95*(len(stepDurs)-1)+50)/100]
+	maxDur := stepDurs[len(stepDurs)-1]
+	b.ReportMetric(float64(p50.Nanoseconds()), "p50-step-ns/op")
+	b.ReportMetric(float64(p95.Nanoseconds()), "p95-step-ns/op")
+	b.ReportMetric(float64(maxDur.Nanoseconds()), "max-step-ns/op")
+	b.ReportMetric(float64(totalRasters)/float64(totalSteps), "rasters/step")
+	b.ReportMetric(float64(liveHeapBytes), "live-heap-bytes")
+}
+
+// BenchmarkChartDensePartialScroll measures dense multi-panel gradient area
+// scrolling (9 visible panels x 3 Monotone curves inside Radius(6).OverflowHidden()
+// cards, with persistent top- and bottom-row partial clipping) across 2,016 and
+// 10,080 points, 1x and 2x scale, sparse spikes and high-frequency sawtooth data,
+// and oscillating (+-12 px) vs unidirectional downward (4 px x 16 steps) scrolls.
+func BenchmarkChartDensePartialScroll(b *testing.B) {
+	for _, pts := range []int{2016, 10080} {
+		for _, scale := range []float32{1, 2} {
+			for _, saw := range []bool{false, true} {
+				dataKind := "Sparse"
+				if saw {
+					dataKind = "Saw"
+				}
+				newWin := func() *ui.Headless {
+					v := &bareChartHost{mk: func() ui.Element { return makeDensePartialRoot(pts, saw) }}
+					return ui.NewHeadless(v, ui.HeadlessOptions{Width: densePartialWinW, Height: densePartialWinH, Scale: scale})
+				}
+				prefix := fmt.Sprintf("Pts=%d/Scale=%g/Data=%s", pts, scale, dataKind)
+
+				b.Run(prefix+"/Oscillate", func(b *testing.B) {
+					w := newWin()
+					defer w.Close()
+					if err := w.Scroll("root/scroll", densePartialInitScroll); err != nil {
+						b.Fatal(err)
+					}
+					if err := w.Scroll("root/scroll", 12); err != nil {
+						b.Fatal(err)
+					}
+					if err := w.Scroll("root/scroll", -12); err != nil {
+						b.Fatal(err)
+					}
+					stepDurs := make([]time.Duration, 0, b.N*densePartialSteps)
+					totalRasters := 0
+					b.ReportAllocs()
+					b.ResetTimer()
+					for range b.N {
+						r0 := w.PathRasterizations()
+						for s := range densePartialSteps {
+							dy := float32(12)
+							if s&1 == 1 {
+								dy = -12
+							}
+							tStep := time.Now()
+							if err := w.Scroll("root/scroll", dy); err != nil {
+								b.Fatal(err)
+							}
+							stepDurs = append(stepDurs, time.Since(tStep))
+						}
+						totalRasters += w.PathRasterizations() - r0
+					}
+					b.StopTimer()
+					runtime.GC()
+					var ms runtime.MemStats
+					runtime.ReadMemStats(&ms)
+					reportDensePartialMetrics(b, stepDurs, totalRasters, b.N*densePartialSteps, ms.HeapAlloc)
+				})
+
+				b.Run(prefix+"/Down16", func(b *testing.B) {
+					stepDurs := make([]time.Duration, 0, b.N*densePartialSteps)
+					totalRasters := 0
+					var liveHeapBytes uint64
+					b.ReportAllocs()
+					b.ResetTimer()
+					b.StopTimer()
+					for i := range b.N {
+						w := newWin()
+						if err := w.Scroll("root/scroll", densePartialInitScroll); err != nil {
+							b.Fatal(err)
+						}
+						r0 := w.PathRasterizations()
+						b.StartTimer()
+						for range densePartialSteps {
+							tStep := time.Now()
+							if err := w.Scroll("root/scroll", 4); err != nil {
+								b.Fatal(err)
+							}
+							stepDurs = append(stepDurs, time.Since(tStep))
+						}
+						b.StopTimer()
+						totalRasters += w.PathRasterizations() - r0
+						if i == b.N-1 {
+							runtime.GC()
+							var ms runtime.MemStats
+							runtime.ReadMemStats(&ms)
+							liveHeapBytes = ms.HeapAlloc
+						}
+						w.Close()
+					}
+					reportDensePartialMetrics(b, stepDurs, totalRasters, b.N*densePartialSteps, liveHeapBytes)
+				})
+			}
+		}
+	}
 }

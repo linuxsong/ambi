@@ -242,7 +242,8 @@ func (fs *FontSystem) baseWithRTLFallback(p []rune) bidi.Direction {
 			return bidi.RightToLeft
 		}
 	}
-	fs.bidiText = append(probe, '\u200f', ' ')
+	probe = append(probe, '\u200f', ' ')
+	fs.bidiText = probe
 	runs := fs.bidiPara.Segment(fs.bidiText, bidi.Neutral)
 	// L1 resets the trailing space to the paragraph level.
 	if runs.Run(runs.NumRuns()-1).Level&1 == 0 {

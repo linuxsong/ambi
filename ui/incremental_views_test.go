@@ -719,7 +719,8 @@ func TestIncrementalViewsPreserveNodeFrameData(t *testing.T) {
 	h.do(func() {
 		for n, want := range before {
 			got := copyNode(n)
-			if !reflect.DeepEqual(got, want) {
+			if got.up != want.up || !sameSnapshotSlice(got.children, want.children) ||
+				got.sub != want.sub || !reflect.DeepEqual(got.frame, want.frame) {
 				t.Errorf("old node %q changed its frame data or tree links", n.id)
 			}
 		}
@@ -826,8 +827,11 @@ func TestIncrementalViewsShareOnlyImmutableBuildData(t *testing.T) {
 		if current.text != "after" || current.nodeBuild == first.nodeBuild || labelled.text != "before" {
 			t.Error("rebuilding a view overwrote shared construction data")
 		}
-		if !reflect.DeepEqual(*first.nodeBuild, firstBuild) || !reflect.DeepEqual(first.nodeFrame, firstFrame) {
-			t.Error("later builds changed the first frame's construction or drawing data")
+		if !reflect.DeepEqual(*first.nodeBuild, firstBuild) { //nolint:govet // deepequalerrors: nodeBuild reaches *layout.Tree.err through layout fields
+			t.Error("later builds changed the first frame's construction data")
+		}
+		if !reflect.DeepEqual(first.nodeFrame, firstFrame) {
+			t.Error("later builds changed the first frame's drawing data")
 		}
 	})
 }

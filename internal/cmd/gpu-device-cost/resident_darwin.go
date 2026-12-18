@@ -10,14 +10,12 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// procTaskInfo mirrors struct proc_taskinfo in sys/proc_info.h.
+// procTaskInfo mirrors struct proc_taskinfo in sys/proc_info.h (96 bytes).
 type procTaskInfo struct {
-	virtualSize, residentSize                          uint64
-	totalUser, totalSystem, threadsUser, threadsSystem uint64
-	policy, faults, pageins, cowFaults                 int32
-	messagesSent, messagesReceived                     int32
-	syscallsMach, syscallsUnix, contextSwitches        int32
-	threadCount, runningCount, priority                int32
+	_            uint64    // pti_virtual_size
+	residentSize uint64    // pti_resident_size
+	_            [4]uint64 // pti_total_user, pti_total_system, pti_threads_user, pti_threads_system
+	_            [12]int32 // pti_policy..pti_priority
 }
 
 func residentCounter() (read func() (int64, error), close func(), err error) {

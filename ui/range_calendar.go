@@ -257,10 +257,6 @@ func (e *RangeCalendarElement) entryDay(w *windowRuntime, full string, requested
 	return calendarEntryDay(w, full, requested, e.min, e.max, e.unavailable)
 }
 
-func (e *RangeCalendarElement) includesMonth(month Date) bool {
-	return monthInBounds(month, e.min, e.max)
-}
-
 func addMonthsClamped(d Date, months int) Date {
 	if d.IsZero() {
 		return Date{}
@@ -385,14 +381,6 @@ func (e *RangeCalendarElement) spanAllowed(r DateRange) bool {
 		return false
 	}
 	return true
-}
-
-func (e *RangeCalendarElement) allowsRange(r DateRange) bool {
-	if !r.valid() || !e.fits(r.Start) || !e.fits(r.End) || !e.spanAllowed(r) {
-		return false
-	}
-	_, blocked := e.contiguousRange(r.Start, r.End)
-	return !blocked
 }
 
 func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string, direction LayoutDirection, disabled bool) *DivElement {

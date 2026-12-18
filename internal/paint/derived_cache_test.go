@@ -967,11 +967,32 @@ func TestOperationKeyFloorAnchorAndRegionDecoupling(t *testing.T) {
 		r := image.Rect(0, 0, 32, 32)
 		op1 := Operation{Path: &p1, Transform: Transform{Scale: 1}, FillRule: FillNonZero, Paint: solid, Tolerance: 0.25, DerivedCache: c, PathID: 301}
 		op2 := Operation{Path: &p2, Transform: Transform{Scale: 1}, FillRule: FillNonZero, Paint: solid, Tolerance: 0.25, DerivedCache: c, PathID: 302}
+		unc1, unc2 := op1, op2
+		unc1.DerivedCache, unc2.DerivedCache = nil, nil
+
+		// Cold key calls BEFORE Bounds() must enter keyColdAndCache's !keyAnchorNearOrigin branch,
+		// skip slot allocation/disqualification, and match uncached bit-for-bit.
+		if got, want := op1.Key(r), unc1.Key(r); got != want {
+			t.Fatalf("cold far_p1 Key=%#x != uncached=%#x", got, want)
+		}
+		if got, want := op1.CoverageKey(r), unc1.CoverageKey(r); got != want {
+			t.Fatalf("cold far_p1 CoverageKey=%#x != uncached=%#x", got, want)
+		}
+		if got, want := op2.Key(r), unc2.Key(r); got != want {
+			t.Fatalf("cold far_p2 Key=%#x != uncached=%#x", got, want)
+		}
+		if got, want := op2.CoverageKey(r), unc2.CoverageKey(r); got != want {
+			t.Fatalf("cold far_p2 CoverageKey=%#x != uncached=%#x", got, want)
+		}
+		stCold := c.Stats()
+		if stCold.ActiveSlots != 0 || stCold.Disqualified != 0 || stCold.KeyMisses != 0 || stCold.KeyFallbacks != 4 {
+			t.Fatalf("cold far p0 stats=%+v, want ActiveSlots=0 Disqualified=0 KeyMisses=0 KeyFallbacks=4", stCold)
+		}
 
 		assertOpMatchesUncached(t, "far_p1", op1, r)
 		assertOpMatchesUncached(t, "far_p2", op2, r)
 		st := c.Stats()
-		if st.KeyMisses != 0 || st.KeyFallbacks < 2 {
+		if st.KeyMisses != 0 || st.KeyFallbacks < 4 {
 			t.Fatalf("far p0 should fall back to (ox,oy) without KeyMisses: %+v", st)
 		}
 		if op1.Key(r) == op2.Key(r) || op1.CoverageKey(r) == op2.CoverageKey(r) {
@@ -989,10 +1010,21 @@ func TestOperationKeyFloorAnchorAndRegionDecoupling(t *testing.T) {
 		const farInt64 = int64(1) << 41
 		if int64(int(farInt64)) == farInt64 {
 			pNorm := buildPolylinePath(60, 0, 0, 1.5, 10)
+			cRevCold := NewPathDerivedCache()
+			opNormCold := Operation{Path: &pNorm, Transform: Transform{Scale: 1}, FillRule: FillNonZero, Paint: solid, Tolerance: 0.25, DerivedCache: cRevCold, PathID: 400}
+			uncNormCold := opNormCold
+			uncNormCold.DerivedCache = nil
+			farR := image.Rect(int(farInt64), int(farInt64), int(farInt64)+64, int(farInt64)+64)
+			if got, want := opNormCold.Key(farR), uncNormCold.Key(farR); got != want {
+				t.Fatalf("cold reverse far Key=%#x != uncached=%#x", got, want)
+			}
+			if stRevCold := cRevCold.Stats(); stRevCold.ActiveSlots != 0 || stRevCold.Disqualified != 0 || stRevCold.KeyMisses != 0 || stRevCold.KeyFallbacks == 0 {
+				t.Fatalf("cold reverse far viewport stats=%+v, want ActiveSlots=0 Disqualified=0 KeyMisses=0 KeyFallbacks>0", stRevCold)
+			}
+
 			cRev := NewPathDerivedCache()
 			opNorm := Operation{Path: &pNorm, Transform: Transform{Scale: 1}, FillRule: FillNonZero, Paint: solid, Tolerance: 0.25, DerivedCache: cRev, PathID: 401}
 			normR := image.Rect(0, 0, 128, 64)
-			farR := image.Rect(int(farInt64), int(farInt64), int(farInt64)+64, int(farInt64)+64)
 			_ = opNorm.Key(normR)
 			fbBefore := cRev.Stats()
 			assertOpMatchesUncached(t, "reverse_far_rect", opNorm, farR)

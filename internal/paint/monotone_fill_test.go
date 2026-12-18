@@ -331,7 +331,7 @@ func TestMonotoneSimpleFillTilesWithBoxesParity(t *testing.T) {
 	leftPoly := buildMonotoneAreaPoly(15, -60.5, 3.0, 50.0, false, 1.0)
 	abovePoly := buildMonotoneAreaPoly(15, 5.25, 1.0, -10.0, false, 1.0)
 	inPoly := buildMonotoneAreaPoly(15, 22.25, 2.5, 56.5, false, 1.0)
-	belowPoly := buildMonotoneAreaPoly(15, 65.5, 1.0, 110.0, false, 1.0)
+	belowPoly := buildMonotoneAreaPoly(15, 54.0, 0.75, 110.0, false, 1.0)
 	rightPoly := buildMonotoneAreaPoly(15, 85.25, 3.0, 50.0, false, 1.0)
 
 	sh := makeShapeFromPolys(FillNonZero, leftPoly, abovePoly, inPoly, belowPoly, rightPoly)
@@ -347,6 +347,9 @@ func TestMonotoneSimpleFillTilesWithBoxesParity(t *testing.T) {
 	if tiles.grid != nil || len(tiles.boxes) != sh.Polygons() {
 		t.Fatalf("expected non-grid Tiles with boxes: grid=%v len(boxes)=%d want=%d",
 			tiles.grid != nil, len(tiles.boxes), sh.Polygons())
+	}
+	if b := tiles.boxes[3]; b.x0 > float64(r.Max.X+1) || b.x1 < float64(r.Min.X-1) || b.y1 < float64(r.Min.Y-1) || b.y0 <= float64(r.Max.Y+1) {
+		t.Fatalf("belowPoly box=%+v did not isolate b.y0 > rMaxY+1 arm", b)
 	}
 
 	got := image.NewAlpha(r)

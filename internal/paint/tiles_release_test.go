@@ -168,8 +168,14 @@ func TestTilesReleaseAndRebuildGeometry(t *testing.T) {
 			if tl.rebuildGeometry(&Shape{}, tc.clips) || tl.HasGeometry() || tl.GeometryBytes() != 0 {
 				t.Fatalf("empty shape rebuild should fail cleanly: hasGeom=%v geomBytes=%d", tl.HasGeometry(), tl.GeometryBytes())
 			}
-			// Guard invariant: calling rebuildGeometry while already holding geometry replaces cleanly without leak.
+			// Guard invariant: calling rebuildGeometry while already holding geometry replaces cleanly without leak,
+			// and failing on empty shape before releasing preserves live geometry.
 			if ref.HasGeometry() {
+				prevGeom := ref.GeometryBytes()
+				if ref.rebuildGeometry(&Shape{}, tc.clips) || !ref.HasGeometry() || ref.GeometryBytes() != prevGeom {
+					t.Fatalf("empty shape rebuild should preserve existing geometry: hasGeom=%v geomBytes=%d want=%d",
+						ref.HasGeometry(), ref.GeometryBytes(), prevGeom)
+				}
 				if !ref.rebuildGeometry(tc.shape, tc.clips) || !ref.HasGeometry() || ref.GeometryBytes() <= 0 {
 					t.Fatalf("replace-in-place rebuildGeometry broken: hasGeom=%v geomBytes=%d", ref.HasGeometry(), ref.GeometryBytes())
 				}

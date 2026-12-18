@@ -214,6 +214,7 @@ type App struct {
 	unownedModalFilePanels int  // active native file panels without a Parent window
 	syncingModal           bool // reentrancy guard for syncModalState
 	syncModalAgain         bool
+	pendingPlatformHides   []pendingHideWindow
 	closingUtilities       bool // reentrancy guard for closeRemainingUtilityWindows
 	onTrayAvailable        func(bool)
 	trayUnavailable        bool

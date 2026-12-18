@@ -2120,7 +2120,7 @@ func (w *Window) Activate() {
 // Visible child windows (including modal subtrees) are hidden along with the
 // parent and restored when the parent is activated again.
 func (w *Window) Hide() {
-	if w == nil || w.rt == nil || w.rt.closed {
+	if w == nil || w.rt == nil || w.rt.isClosingOrClosed() {
 		return
 	}
 	rt := w.rt
@@ -2132,6 +2132,11 @@ func (w *Window) Hide() {
 	// hiding, then pre-order platform or headless hide completion.
 	var buf [4]pendingHideWindow
 	pending := rt.prepareHideSubtree(buf[:0])
+	if len(pending) > 0 && rt.app != nil && rt.app.syncingModal {
+		rt.app.pendingPlatformHides = append(rt.app.pendingPlatformHides, pending...)
+		rt.app.syncModalAgain = true
+		return
+	}
 	rt.app.syncModalState()
 	for _, item := range pending {
 		item.rt.finishHidePlatform(item.hideGen)

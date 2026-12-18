@@ -61,8 +61,10 @@ type modalTestWindow struct {
 	hostCmds          []platform.WebViewCommand
 	releaseLog        *[]string
 	holdDestroy       bool
+	asyncClose        bool
 	onHide            func()
 	onSetModalBlocked func(bool)
+	onHostCommand     func(string, platform.WebViewCommand)
 }
 
 func (p *modalTestPlatform) Run(ready func()) error { return nil }
@@ -153,9 +155,12 @@ func (w *modalTestWindow) SetAccessibility(*platform.AXNode) {}
 func (w *modalTestWindow) SyncHosts(specs []platform.HostSpec) {
 	w.syncedHosts = append(w.syncedHosts, slices.Clone(specs))
 }
-func (w *modalTestWindow) HostCommand(_ string, cmd any) error {
+func (w *modalTestWindow) HostCommand(id string, cmd any) error {
 	if c, ok := cmd.(platform.WebViewCommand); ok {
 		w.hostCmds = append(w.hostCmds, c)
+		if w.onHostCommand != nil {
+			w.onHostCommand(id, c)
+		}
 	}
 	return nil
 }
@@ -200,7 +205,7 @@ func (w *modalTestWindow) Close() {
 	w.plat.mu.Lock()
 	w.plat.events = append(w.plat.events, "close:"+w.name)
 	w.plat.mu.Unlock()
-	if w.handler != nil {
+	if w.handler != nil && !w.asyncClose {
 		w.handler.Closed()
 	}
 }
@@ -2983,16 +2988,43 @@ func TestWindowModalHiddenFocusChangedIgnored(t *testing.T) {
 			pPlat.activates, mPlat.activates)
 	}
 
-	// Single standalone hidden window must also drop FocusChanged(true) with zero callbacks.
-	parent.Activate()
-	parent.Hide()
-	parentActiveChanges = 0
-	(*platformHandler)(parent.rt).FocusChanged(true)
-	if parent.Active() || parentActiveChanges != 0 {
-		t.Fatalf("standalone hidden window activated on FocusChanged(true): active=%v cb=%d",
-			parent.Active(), parentActiveChanges)
+	// Truly standalone top-level window (no parent or modal child): hidden drops FocusChanged(true),
+	// FocusChanged(false) while hidden still clears active/imeCommitPending, and Activate()+late FocusChanged(true) succeeds.
+	var standaloneActiveChanges int
+	standalone := app.OpenWindow(WindowOptions{
+		Title: "Standalone",
+		OnActiveChange: func(*Cx) {
+			standaloneActiveChanges++
+		},
+	}, emptyView())
+	(*platformHandler)(standalone.rt).FocusChanged(true)
+	if !standalone.Active() {
+		t.Fatal("standalone window failed to become active initially")
+	}
+	standalone.Hide()
+	standalone.rt.imeCommitPending = true
+	standaloneActiveChanges = 0
+
+	(*platformHandler)(standalone.rt).FocusChanged(true)
+	if standalone.Active() || !standalone.rt.winActive.value || standaloneActiveChanges != 0 {
+		t.Fatalf("standalone hidden window mutated active on FocusChanged(true): active=%v winActive=%v cb=%d",
+			standalone.Active(), standalone.rt.winActive.value, standaloneActiveChanges)
+	}
+	(*platformHandler)(standalone.rt).FocusChanged(false)
+	if standalone.Active() || standalone.rt.winActive.value || standaloneActiveChanges != 1 || standalone.rt.imeCommitPending {
+		t.Fatalf("standalone hidden window failed FocusChanged(false) blur cleanup: active=%v winActive=%v cb=%d imePending=%v",
+			standalone.Active(), standalone.rt.winActive.value, standaloneActiveChanges, standalone.rt.imeCommitPending)
 	}
 
+	standalone.Activate()
+	standaloneActiveChanges = 0
+	(*platformHandler)(standalone.rt).FocusChanged(true)
+	if !standalone.Active() || standaloneActiveChanges != 1 {
+		t.Fatalf("re-activated standalone window dropped late FocusChanged(true): active=%v cb=%d",
+			standalone.Active(), standaloneActiveChanges)
+	}
+
+	standalone.Close()
 	parent.Close()
 }
 
@@ -3049,6 +3081,33 @@ func TestWindowModalHeadlessStackedAppModalHide(t *testing.T) {
 		appModal1.Hide()
 	})
 
+	assertAppModal1HiddenConverged(t, appModal0, appModal1, events, m1PlatHiddenDuringBlur, m1FramePausedDuringBlur)
+
+	// Explicit Activate on AppModal0 succeeds while AppModal1 is hidden;
+	// hiding AppModal0 then allows AppModal1.Activate() to reclaim focus.
+	h.Run(func(*App) { appModal0.Activate() })
+	if !appModal0.Active() || appModal1.Active() {
+		t.Fatalf("AppModal0.Activate failed to converge: m0=%v m1=%v", appModal0.Active(), appModal1.Active())
+	}
+	h.Run(func(*App) {
+		appModal0.Hide()
+		appModal1.Activate()
+	})
+	if !appModal1.Active() || appModal0.Visible() || appModal0.Active() {
+		t.Fatalf("AppModal1.Activate after AppModal0.Hide failed to converge: m1=%v m0Vis=%v m0Act=%v",
+			appModal1.Active(), appModal0.Visible(), appModal0.Active())
+	}
+
+	// Step 3 OnActiveChange(false) reentrancy in headless mode: Activate, Close, and ABA.
+	for _, mode := range []hideReenterMode{hideReenterActivate, hideReenterClose, hideReenterABA} {
+		t.Run("Step3_HeadlessOnActiveChange_"+mode.String(), func(t *testing.T) {
+			runHeadlessStep3OnActiveChangeReentrancy(t, mode)
+		})
+	}
+}
+
+func assertAppModal1HiddenConverged(t *testing.T, appModal0, appModal1 *Window, events []string, platHiddenDuringBlur, framePausedDuringBlur bool) {
+	t.Helper()
 	if appModal1.Visible() || appModal1.Active() || !appModal1.rt.platHidden {
 		t.Fatalf("AppModal1 did not hide cleanly: vis=%v act=%v platHidden=%v",
 			appModal1.Visible(), appModal1.Active(), appModal1.rt.platHidden)
@@ -3063,9 +3122,9 @@ func TestWindowModalHeadlessStackedAppModalHide(t *testing.T) {
 	if !slices.Equal(events, []string{"AppModal1:false"}) {
 		t.Fatalf("unexpected active change events = %v, want [AppModal1:false]", events)
 	}
-	if !m1PlatHiddenDuringBlur || !m1FramePausedDuringBlur {
+	if !platHiddenDuringBlur || !framePausedDuringBlur {
 		t.Fatalf("AppModal1 deactivated before headless teardown settled: platHidden=%v framePaused=%v",
-			m1PlatHiddenDuringBlur, m1FramePausedDuringBlur)
+			platHiddenDuringBlur, framePausedDuringBlur)
 	}
 	if appModal1.State() != WindowStateNormal ||
 		!appModal1.rt.frameCallbacks.paused ||
@@ -3077,6 +3136,56 @@ func TestWindowModalHeadlessStackedAppModalHide(t *testing.T) {
 			appModal1.State(), appModal1.rt.frameCallbacks.paused,
 			appModal1.rt.scrollbarTimer != nil, appModal1.rt.delayWakeTimer != nil,
 			appModal1.rt.animThrottleTimer != nil, appModal1.rt.animThrottledPending)
+	}
+}
+
+func runHeadlessStep3OnActiveChangeReentrancy(t *testing.T, mode hideReenterMode) {
+	hh := NewHeadless(emptyView(), HeadlessOptions{Title: "Main"})
+	defer hh.Close()
+
+	var target *Window
+	fired := false
+	hh.Run(func(a *App) {
+		target = a.OpenWindow(WindowOptions{
+			Title: "ModalTarget",
+			Kind:  WindowKindDialog,
+			Modal: WindowModalityApplication,
+			OnActiveChange: func(cx *Cx) {
+				if cx.Window().Active() || fired {
+					return
+				}
+				fired = true
+				triggerModalHideReentrancy(mode, target)
+			},
+		}, emptyView())
+	})
+
+	hh.do(func() {
+		if !target.Active() {
+			t.Fatal("target not active before Hide")
+		}
+		target.Hide()
+	})
+
+	if !fired {
+		t.Fatal("OnActiveChange(false) did not fire during headless Step 3")
+	}
+	switch mode {
+	case hideReenterActivate:
+		if !target.Visible() || target.rt.platHidden || !target.Active() {
+			t.Fatalf("headless Step 3 activate broken: vis=%v platHidden=%v active=%v",
+				target.Visible(), target.rt.platHidden, target.Active())
+		}
+	case hideReenterClose:
+		if !target.rt.closed || target.Active() {
+			t.Fatalf("headless Step 3 close broken: closed=%v active=%v",
+				target.rt.closed, target.Active())
+		}
+	case hideReenterABA:
+		if target.Visible() || !target.rt.platHidden || target.Active() {
+			t.Fatalf("headless Step 3 ABA broken: vis=%v platHidden=%v active=%v",
+				target.Visible(), target.rt.platHidden, target.Active())
+		}
 	}
 }
 
@@ -3210,7 +3319,7 @@ func runHideStep2SetModalBlockedReentrancy(t *testing.T, mode hideReenterMode) {
 	if !fired {
 		t.Fatal("onSetModalBlocked(false) was not triggered during Step 2")
 	}
-	assertSingleModalHideReentrancy(t, "SetModalBlocked", mode, plat, parent, modal, false)
+	assertSingleModalHideReentrancy(t, "SetModalBlocked", mode, plat, parent, modal, true)
 	parent.Close()
 }
 
@@ -3403,4 +3512,309 @@ func TestWindowModalHideReentrancyAndSubtreeGrowth(t *testing.T) {
 			})
 		}
 	})
+}
+
+func setupDualModalPairs(plat *modalTestPlatform) (app *App, winP, winM1, winQ, winM2 *Window) {
+	app = newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+	winP = app.OpenWindow(WindowOptions{Title: "P"}, emptyView())
+	winM1 = app.OpenWindow(WindowOptions{
+		Title: "M1", Parent: winP, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	winQ = app.OpenWindow(WindowOptions{Title: "Q"}, emptyView())
+	winM2 = app.OpenWindow(WindowOptions{
+		Title: "M2", Parent: winQ, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	return
+}
+
+func runSyncModalConvergesBeforeHide(t *testing.T) {
+	plat := &modalTestPlatform{}
+	app, winP, winM1, winQ, winM2 := setupDualModalPairs(plat)
+
+	pPlat := winP.rt.plat.(*modalTestWindow)
+	fired := false
+	pPlat.onSetModalBlocked = func(blocked bool) {
+		if blocked || fired {
+			return
+		}
+		fired = true
+		winM2.Hide()
+	}
+
+	plat.events = nil
+	winM1.Hide()
+
+	if !fired {
+		t.Fatal("reentrant M2.Hide was not triggered during syncingModal")
+	}
+	if winM1.Visible() || winM2.Visible() || winP.rt.isModalBlocked() || winQ.rt.isModalBlocked() {
+		t.Fatalf("states not settled synchronously: vis=(%v,%v) blk=(%v,%v)",
+			winM1.Visible(), winM2.Visible(), winP.rt.isModalBlocked(), winQ.rt.isModalBlocked())
+	}
+	if len(app.pendingPlatformHides) != 0 || len(plat.queue) != 0 {
+		t.Fatalf("deferred hides leaked or posted async: pending=%d queue=%d",
+			len(app.pendingPlatformHides), len(plat.queue))
+	}
+	unblockQ := slices.Index(plat.events, "blocked:Q=false")
+	hideM2 := slices.Index(plat.events, "hide:M2")
+	unblockP := slices.Index(plat.events, "blocked:P=false")
+	hideM1 := slices.Index(plat.events, "hide:M1")
+	if unblockQ < 0 || hideM2 < 0 || unblockP < 0 || hideM1 < 0 ||
+		unblockQ >= hideM2 || unblockP >= hideM1 ||
+		countModalTestEvent(plat.events, "hide:M2") != 1 ||
+		countModalTestEvent(plat.events, "hide:M1") != 1 {
+		t.Fatalf("unexpected sync modal hide ordering: events=%v", plat.events)
+	}
+	winP.Close()
+	winQ.Close()
+}
+
+func runSyncModalReentrantABA(t *testing.T) {
+	plat := &modalTestPlatform{}
+	app, winP, winM1, winQ, winM2 := setupDualModalPairs(plat)
+	m2Plat := winM2.rt.plat.(*modalTestWindow)
+
+	fired := false
+	pPlat := winP.rt.plat.(*modalTestWindow)
+	pPlat.onSetModalBlocked = func(blocked bool) {
+		if blocked || fired {
+			return
+		}
+		fired = true
+		winM2.Hide()
+		winM2.Activate()
+	}
+
+	plat.events = nil
+	winM1.Hide()
+
+	if !fired {
+		t.Fatal("reentrant M2.Hide+Activate was not triggered")
+	}
+	if !winM2.Visible() || m2Plat.hidden || !winQ.rt.isModalBlocked() || countModalTestEvent(plat.events, "hide:M2") != 0 {
+		t.Fatalf("drained pending hide clobbered reactivated M2: vis=%v m2PlatHidden=%v qBlk=%v events=%v",
+			winM2.Visible(), m2Plat.hidden, winQ.rt.isModalBlocked(), plat.events)
+	}
+	unblockP := slices.Index(plat.events, "blocked:P=false")
+	hideM1 := slices.Index(plat.events, "hide:M1")
+	if winM1.Visible() || winP.rt.isModalBlocked() || unblockP < 0 || hideM1 < 0 || unblockP >= hideM1 {
+		t.Fatalf("M1 hide ordering broken after M2 ABA: vis=%v pBlk=%v events=%v",
+			winM1.Visible(), winP.rt.isModalBlocked(), plat.events)
+	}
+	if len(app.pendingPlatformHides) != 0 {
+		t.Fatalf("pendingPlatformHides not drained cleanly: %d", len(app.pendingPlatformHides))
+	}
+	winP.Close()
+	winQ.Close()
+}
+
+func TestWindowModalHideDuringSyncingModalConvergence(t *testing.T) {
+	t.Run("SyncConvergesBlockedBeforeHide", runSyncModalConvergesBeforeHide)
+	t.Run("ReentrantHideThenActivateABA", runSyncModalReentrantABA)
+}
+
+type modalIMEWindow struct {
+	*modalTestWindow
+	commitsOnBlur bool
+	onCommit      func()
+}
+
+func (w *modalIMEWindow) CommitsCompositionOnBlur() bool { return w.commitsOnBlur }
+func (w *modalIMEWindow) CommitComposition() {
+	if w.onCommit != nil {
+		w.onCommit()
+	}
+}
+
+func TestWindowModalHideCompositionABAReentrancy(t *testing.T) {
+	for _, viaCommitComp := range []bool{true, false} {
+		name := "via_leavePreedit"
+		if viaCommitComp {
+			name = "via_CommitComposition"
+		}
+		t.Run(name, func(t *testing.T) {
+			plat := &modalTestPlatform{}
+			app := newApp(plat, testFonts(t))
+			app.SetQuitOnLastWindowClosed(false)
+
+			const imeTitle = "IMEWin"
+			var win *Window
+			tfText := ""
+			fired := false
+			win = app.OpenWindow(WindowOptions{Title: imeTitle}, newView(func(*Cx) Element {
+				return Div().ID("root").Child(
+					TextField("tf", tfText).Width(200).OnChange(func(cx *Cx, s string) {
+						tfText = s
+						if fired {
+							return
+						}
+						fired = true
+						cx.Window().Hide()
+						cx.Window().Activate()
+					}),
+				)
+			}))
+			basePlat := win.rt.plat.(*modalTestWindow)
+			imePlat := &modalIMEWindow{
+				modalTestWindow: basePlat,
+				commitsOnBlur:   true,
+			}
+			const sampleIME = "测试"
+			if viaCommitComp {
+				imePlat.onCommit = func() {
+					ph := (*platformHandler)(win.rt)
+					ph.Text(sampleIME)
+					ph.Preedit("", 0)
+				}
+			}
+			win.rt.plat = imePlat
+			defer func() {
+				if win != nil && win.rt != nil && !win.rt.closed {
+					win.rt.plat = basePlat
+				}
+			}()
+
+			win.rt.produceFrame(true)
+			win.rt.setFocus("root/tf", false)
+			win.rt.preeditInput(sampleIME, len(sampleIME))
+			if !win.rt.composing {
+				t.Fatal("expected composing before Hide")
+			}
+
+			beforeGen := win.rt.hideGeneration
+			plat.events = nil
+			win.Hide()
+
+			if !fired || tfText != sampleIME {
+				t.Fatalf("OnChange did not fire with committed text: fired=%v text=%q", fired, tfText)
+			}
+			if !win.Visible() || basePlat.hidden || win.rt.composing || win.rt.hideGeneration <= beforeGen {
+				t.Fatalf("IME ABA hide left window hidden or stale: vis=%v platHidden=%v comp=%v gen=%d->%d",
+					win.Visible(), basePlat.hidden, win.rt.composing, beforeGen, win.rt.hideGeneration)
+			}
+			if got := countModalTestEvent(plat.events, "hide:"+imeTitle); got != 1 {
+				t.Fatalf("hide:%s count = %d, want 1 (outer Hide must not re-hide): events=%v",
+					imeTitle, got, plat.events)
+			}
+			win.rt.plat = basePlat
+			win.Close()
+		})
+	}
+}
+
+func TestWindowModalHideAsyncCloseBeforePlatformHide(t *testing.T) {
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+
+	parent := app.OpenWindow(WindowOptions{Title: "Parent"}, emptyView())
+	modal := app.OpenWindow(WindowOptions{
+		Title: "Modal", Parent: parent, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	pPlat := parent.rt.plat.(*modalTestWindow)
+	mPlat := modal.rt.plat.(*modalTestWindow)
+	mPlat.asyncClose = true
+
+	fired := false
+	pPlat.onSetModalBlocked = func(blocked bool) {
+		if blocked || fired {
+			return
+		}
+		fired = true
+		modal.Close()
+	}
+
+	plat.events = nil
+	modal.Hide()
+
+	if !fired || !modal.rt.closing || modal.rt.closed {
+		t.Fatalf("expected async closing state without synchronous Closed: fired=%v closing=%v closed=%v",
+			fired, modal.rt.closing, modal.rt.closed)
+	}
+	if got := countModalTestEvent(plat.events, "hide:Modal"); got != 0 {
+		t.Fatalf("Step 3 called plat.Hide on async-closing window: events=%v", plat.events)
+	}
+	mPlat.handler.Closed()
+	if !modal.rt.closed {
+		t.Fatal("handler.Closed did not finish async close")
+	}
+	parent.Close()
+}
+
+func TestWindowModalHideCancelWebPopupsReentrancy(t *testing.T) {
+	for _, cancelCtxMenu := range []bool{false, true} {
+		name := "option_popup_reenter"
+		if cancelCtxMenu {
+			name = "context_popup_reenter"
+		}
+		t.Run(name, func(t *testing.T) {
+			plat := &modalTestPlatform{}
+			app := newApp(plat, nil)
+			app.SetQuitOnLastWindowClosed(false)
+
+			win := app.OpenWindow(WindowOptions{Title: "WebHostWin"}, newView(func(*Cx) Element {
+				return Div().ID("root").Width(400).Height(300).Column().Child(
+					WebView("wv1").Width(200).Height(120),
+					WebView("wv2").Width(200).Height(120),
+				)
+			}))
+			win.rt.produceFrame(true)
+
+			const (
+				wv1ID = "root/wv1"
+				wv2ID = "root/wv2"
+			)
+			st1 := win.rt.hosts[wv1ID]
+			st2 := win.rt.hosts[wv2ID]
+			if st1 == nil || st2 == nil {
+				t.Fatalf("failed to mount web hosts: st1=%v st2=%v", st1 != nil, st2 != nil)
+			}
+
+			wPlat := win.rt.plat.(*modalTestWindow)
+			fired := false
+			wPlat.onHostCommand = func(id string, cmd platform.WebViewCommand) {
+				if id == wv1ID && !fired && cmd.ReqID > 0 {
+					fired = true
+					win.Activate()
+				}
+			}
+
+			st1.ctxMenu = &webContextPopup{reqID: 102, ms: &menuState{open: true}}
+			st2.optMenu = &webOptionPopup{reqID: 201}
+			wantFocus := wv1ID + "/menu"
+			if !cancelCtxMenu {
+				st1.optMenu = &webOptionPopup{reqID: 101}
+				wantFocus = wv1ID + "/options"
+			}
+			win.rt.focus = wantFocus
+
+			plat.events = nil
+			win.Hide()
+
+			if !fired {
+				t.Fatal("HostCommand did not fire during web popup cancellation")
+			}
+			if !win.Visible() || wPlat.hidden || countModalTestEvent(plat.events, "hide:WebHostWin") != 0 {
+				t.Fatalf("window was not preserved on HostCommand Activate: vis=%v platHidden=%v events=%v",
+					win.Visible(), wPlat.hidden, plat.events)
+			}
+			if win.rt.focus != wantFocus {
+				t.Fatalf("focus clobbered after Activate reentrancy: got %q, want %q", win.rt.focus, wantFocus)
+			}
+			if len(wPlat.hostCmds) != 1 {
+				t.Fatalf("continued sending host commands after Activate reentrancy: count=%d cmds=%+v",
+					len(wPlat.hostCmds), wPlat.hostCmds)
+			}
+			if st2.optMenu == nil || st2.optMenu.answered {
+				t.Fatalf("subsequent host wv2 popup was unexpectedly canceled: %+v", st2.optMenu)
+			}
+			if !cancelCtxMenu && (st1.ctxMenu == nil || st1.ctxMenu.answered) {
+				t.Fatalf("same-host ctxMenu was unexpectedly canceled after optMenu reentrancy: %+v", st1.ctxMenu)
+			}
+
+			wPlat.onHostCommand = nil
+			win.Close()
+		})
+	}
 }

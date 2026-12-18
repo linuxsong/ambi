@@ -366,9 +366,14 @@ func (a *App) syncModalState() {
 		return
 	}
 	a.syncingModal = true
+	completed := false
 	defer func() {
 		a.syncingModal = false
 		a.syncModalAgain = false
+		if !completed {
+			clear(a.pendingPlatformHides)
+			a.pendingPlatformHides = nil
+		}
 	}()
 
 	var replay map[*windowRuntime]bool
@@ -555,6 +560,33 @@ func (a *App) syncModalState() {
 			break
 		}
 	}
+	completed = true
+	a.syncingModal = false
+	a.syncModalAgain = false
+	a.drainPendingPlatformHides()
+}
+
+func (a *App) drainPendingPlatformHides() {
+	if len(a.pendingPlatformHides) == 0 {
+		return
+	}
+	completed := false
+	defer func() {
+		if !completed {
+			clear(a.pendingPlatformHides)
+			a.pendingPlatformHides = nil
+		}
+	}()
+	for len(a.pendingPlatformHides) > 0 {
+		item := a.pendingPlatformHides[0]
+		a.pendingPlatformHides[0] = pendingHideWindow{}
+		a.pendingPlatformHides = a.pendingPlatformHides[1:]
+		if len(a.pendingPlatformHides) == 0 {
+			a.pendingPlatformHides = nil
+		}
+		item.rt.finishHidePlatform(item.hideGen)
+	}
+	completed = true
 }
 
 func (w *windowRuntime) retireModalStage1() teardownPlan {
@@ -957,24 +989,30 @@ type pendingHideWindow struct {
 }
 
 func (w *windowRuntime) stillPendingHide(hideGen uint64) bool {
-	return w != nil && !w.closed && w.hidden && w.hideGeneration == hideGen
+	return w != nil && !w.isClosingOrClosed() && w.hidden && w.hideGeneration == hideGen
+}
+
+func (w *windowRuntime) stillEnteringHide(cascaded bool, beforeGen uint64) bool {
+	return !w.isClosingOrClosed() && !w.hidden && w.hideGeneration == beforeGen && (!cascaded || w.hiddenByParent)
 }
 
 func (w *windowRuntime) settleCompositionBeforeHide(cascaded bool) bool {
 	if !w.composing {
 		return true
 	}
+	beforeGen := w.hideGeneration
 	if cc, ok := w.plat.(interface{ CommitComposition() }); ok {
 		w.runCommitComposition(cc)
+		if !w.stillEnteringHide(cascaded, beforeGen) {
+			return false
+		}
 	}
-	if !w.closed && !w.hidden && (!cascaded || w.hiddenByParent) {
-		w.leavePreedit("")
-	}
-	return !w.closed && !w.hidden && (!cascaded || w.hiddenByParent)
+	w.leavePreedit("")
+	return w.stillEnteringHide(cascaded, beforeGen)
 }
 
 func (w *windowRuntime) prepareHideSelf() (uint64, bool) {
-	if w == nil || w.closed || w.hidden {
+	if w == nil || w.isClosingOrClosed() || w.hidden {
 		return 0, false
 	}
 	if !w.settleCompositionBeforeHide(w.hiddenByParent) {
@@ -994,7 +1032,7 @@ func (w *windowRuntime) prepareHideSelf() (uint64, bool) {
 			continue
 		}
 		lv.onLeave(w.targetContextDir(lv.owner, lv.dir, lv.th))
-		if !w.closed {
+		if !w.isClosingOrClosed() {
 			w.afterHandler(lv.owner, causeEvent, lv.id)
 		}
 		if !w.stillPendingHide(hideGen) {
@@ -1002,9 +1040,11 @@ func (w *windowRuntime) prepareHideSelf() (uint64, bool) {
 		}
 	}
 	w.pauseSurfaceRetry()
-	w.cancelAllWebPopups()
-	if !w.stillPendingHide(hideGen) {
-		return 0, false
+	if len(w.hostOrder) > 0 {
+		w.cancelAllWebPopupsWhile(func() bool { return w.stillPendingHide(hideGen) })
+		if !w.stillPendingHide(hideGen) {
+			return 0, false
+		}
 	}
 	if w.hasWebCards() {
 		w.markDirty() // built-in WebView dialogs close (ADR-014 section 3.2)
@@ -1028,7 +1068,7 @@ func (w *windowRuntime) prepareHideSubtree(pending []pendingHideWindow) []pendin
 		if !w.stillPendingHide(hideGen) {
 			return pending
 		}
-		if c == nil || c.closed || c.hidden {
+		if c == nil || c.isClosingOrClosed() || c.hidden {
 			continue
 		}
 		c.hiddenByParent = true

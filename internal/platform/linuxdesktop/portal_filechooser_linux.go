@@ -49,8 +49,9 @@ func portalOpenFiles(ctx context.Context, parentWindow string, opts platform.Ope
 		}
 	}
 
+	parent := sanitizePortalParentWindow(parentWindow)
 	code, results, err := callPortalRequest(ctx, conn, fileChooserInterface+".OpenFile", options, func(_ string, o map[string]dbus.Variant) []any {
-		return []any{parentWindow, opts.Title, o}
+		return []any{parent, opts.Title, o}
 	})
 	if err != nil {
 		if isPortalUnavailable(err) {
@@ -98,8 +99,9 @@ func portalSaveFile(ctx context.Context, parentWindow string, opts platform.Save
 		options["filters"] = dbus.MakeVariant(makeDBusFilters(filters))
 	}
 
+	parent := sanitizePortalParentWindow(parentWindow)
 	code, results, err := callPortalRequest(ctx, conn, fileChooserInterface+".SaveFile", options, func(_ string, o map[string]dbus.Variant) []any {
-		return []any{parentWindow, opts.Title, o}
+		return []any{parent, opts.Title, o}
 	})
 	if err != nil {
 		if isPortalUnavailable(err) {

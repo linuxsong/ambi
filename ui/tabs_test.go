@@ -566,8 +566,8 @@ func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
 		})
 		update(h, v, func() { closableA = false })
 		h.do(func() {
-			if h.w.middlePress != "" {
-				t.Fatalf("expected middlePress cleared on commit, got %q", h.w.middlePress)
+			if h.w.interact.middlePress != "" {
+				t.Fatalf("expected middlePress cleared on commit, got %q", h.w.interact.middlePress)
 			}
 			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: ptA.X, Y: ptA.Y, Button: platform.ButtonMiddle, Clicks: 1})
 		})
@@ -597,8 +597,8 @@ func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
 		})
 		update(h, v, func() { hasOnClose = false })
 		h.do(func() {
-			if h.w.middlePress != "" {
-				t.Fatalf("expected middlePress cleared after OnClose removed, got %q", h.w.middlePress)
+			if h.w.interact.middlePress != "" {
+				t.Fatalf("expected middlePress cleared after OnClose removed, got %q", h.w.interact.middlePress)
 			}
 			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: ptB.X, Y: ptB.Y, Button: platform.ButtonMiddle, Clicks: 1})
 		})
@@ -611,15 +611,15 @@ func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
 		ptB = centerOf("tabs/b")
 		h.do(func() {
 			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ptB.X, Y: ptB.Y, Button: platform.ButtonMiddle, Clicks: 1})
-			if h.w.middlePress != "tabs/b" {
-				t.Fatalf("middlePress = %q, want tabs/b", h.w.middlePress)
+			if h.w.interact.middlePress != "tabs/b" {
+				t.Fatalf("middlePress = %q, want tabs/b", h.w.interact.middlePress)
 			}
 			// Simulate middlePress remaining armed while the node lost onMiddle.
 			n := h.w.presented.byID.get("tabs/b")
 			n.onMiddle = nil
 			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: ptB.X, Y: ptB.Y, Button: platform.ButtonMiddle, Clicks: 1})
-			if h.w.middlePress != "" {
-				t.Fatalf("middlePress not cleared after guarded pointerUp: %q", h.w.middlePress)
+			if h.w.interact.middlePress != "" {
+				t.Fatalf("middlePress not cleared after guarded pointerUp: %q", h.w.interact.middlePress)
 			}
 		})
 		if len(closed) != 0 {

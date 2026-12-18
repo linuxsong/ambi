@@ -35,6 +35,25 @@ func (s TitleBarSettings) Controls(resizable, rightToLeft bool) (left, right []p
 	return left, right
 }
 
+// FilterControlsForWindow omits minimize and maximize controls for Dialog and
+// Utility windows, and omits minimize for modal windows, while preserving
+// close controls.
+func FilterControlsForWindow(controls []platform.WindowControl, kind platform.WindowKind, modal platform.WindowModality) []platform.WindowControl {
+	hideMaximize := kind != platform.WindowKindRegular
+	hideMinimize := kind != platform.WindowKindRegular || modal != platform.WindowModalityNone
+	if (!hideMaximize && !hideMinimize) || len(controls) == 0 {
+		return controls
+	}
+	out := make([]platform.WindowControl, 0, len(controls))
+	for _, c := range controls {
+		if (hideMinimize && c == platform.WindowControlMinimize) || (hideMaximize && c == platform.WindowControlMaximize) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 func parseControlGroup(group string, resizable bool) []platform.WindowControl {
 	var controls []platform.WindowControl
 	for name := range strings.SplitSeq(group, ",") {

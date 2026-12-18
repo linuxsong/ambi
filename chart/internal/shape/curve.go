@@ -77,7 +77,7 @@ type step struct {
 	x, y float64
 }
 
-func (c *step) areaStart() { c.line = 0 }
+func (c *step) areaStart() { c.line = 0; c.t = 1 }
 func (c *step) areaEnd()   { c.line = math.NaN() }
 func (c *step) lineStart() { c.x, c.y, c.n = math.NaN(), math.NaN(), 0 }
 func (c *step) lineEnd() {

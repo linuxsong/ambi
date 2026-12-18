@@ -47,6 +47,8 @@ type xlibAPI struct {
 	internAtom             func(dpy uintptr, name string, onlyIfExists int32) uint64
 	setWMProtocols         func(dpy uintptr, w uint64, protocols *uint64, count int32) int32
 	setWMNormalHints       func(dpy uintptr, w uint64, hints *xSizeHints)
+	setTransientForHint    func(dpy uintptr, w, propWindow uint64) int32
+	bell                   func(dpy uintptr, percent int32) int32
 	pending                func(dpy uintptr) int32
 	eventsQueued           func(dpy uintptr, mode int32) int32
 	nextEvent              func(dpy uintptr, ev *xEvent) int32
@@ -166,6 +168,8 @@ func bindXlib() (*xlibAPI, error) {
 		{lib, "XInternAtom", &x.internAtom},
 		{lib, "XSetWMProtocols", &x.setWMProtocols},
 		{lib, "XSetWMNormalHints", &x.setWMNormalHints},
+		{lib, "XSetTransientForHint", &x.setTransientForHint},
+		{lib, "XBell", &x.bell},
 		{lib, "XPending", &x.pending},
 		{lib, "XEventsQueued", &x.eventsQueued},
 		{lib, "XNextEvent", &x.nextEvent},
@@ -342,41 +346,44 @@ const (
 
 // Miscellaneous protocol constants.
 const (
-	cwEventMask                 = 1 << 11
-	visibilityUnobscured        = 0
-	visibilityPartiallyObscured = 1
-	visibilityFullyObscured     = 2
-	icccmIconicState            = 3
-	classInputOut               = 1
-	classInputOnly              = 2
-	propModeReplace             = 0
-	queuedAlready               = 0
-	queuedAfterRead             = 1
-	notifyNormal                = 0
-	notifyGrab                  = 1
-	notifyUngrab                = 2
-	notifyInferior              = 2
-	propertyNewVal              = 0
-	propertyDelete              = 1
-	anyPropertyType             = 0
-	usPosition                  = 1 << 0
-	pPosition                   = 1 << 2
-	pSize                       = 1 << 3
-	pMinSize                    = 1 << 4
-	pMaxSize                    = 1 << 5
-	pWinGravity                 = 1 << 9
-	revertToPointerRoot         = 1
-	xaAtom                      = 4
-	xaCardinal                  = 6
-	xaString                    = 31
-	xaWindow                    = 33
-	xaWMIconName                = 37
-	xaWMName                    = 39
-	xaWMClass                   = 67
-	lookupChars                 = 2
-	lookupKeySym                = 3
-	lookupBoth                  = 4
-	bufferOverflow              = -1
+	cwEventMask                        = 1 << 11
+	visibilityUnobscured               = 0
+	visibilityPartiallyObscured        = 1
+	visibilityFullyObscured            = 2
+	icccmIconicState                   = 3
+	classInputOut                      = 1
+	classInputOnly                     = 2
+	propModeReplace                    = 0
+	queuedAlready                      = 0
+	queuedAfterRead                    = 1
+	notifyNormal                       = 0
+	notifyGrab                         = 1
+	notifyUngrab                       = 2
+	notifyInferior                     = 2
+	propertyNewVal                     = 0
+	propertyDelete                     = 1
+	anyPropertyType                    = 0
+	usPosition                         = 1 << 0
+	pPosition                          = 1 << 2
+	pSize                              = 1 << 3
+	pMinSize                           = 1 << 4
+	pMaxSize                           = 1 << 5
+	pWinGravity                        = 1 << 9
+	revertToPointerRoot                = 1
+	xaAtom                             = 4
+	xaCardinal                         = 6
+	xaString                           = 31
+	xaWindow                           = 33
+	xaWMIconName                       = 37
+	xaWMName                           = 39
+	xaWMClass                          = 67
+	xaWMTransientFor                   = 68
+	isViewableState                    = 2
+	xCurrentTime                uint64 = 0
+	lookupChars                        = 2
+	lookupKeySym                       = 3
+	lookupBoth                         = 4
+	bufferOverflow                     = -1
 )
 
 // xEvent is the 192-byte XEvent union; the typed views below mirror the

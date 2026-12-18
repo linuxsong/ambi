@@ -4087,7 +4087,7 @@ func TestToolbarOverflowDragAutoScrollSkipsCollapsed(t *testing.T) {
 		}
 		st := h.w.state(scrollID)
 		st.setScrollY(36)
-		h.w.dnd = &dndState{
+		h.w.interact.dnd = &dndState{
 			active:   true,
 			scroll:   scrollID,
 			velocity: 200,
@@ -4113,8 +4113,8 @@ func TestToolbarOverflowDragAutoScrollSkipsCollapsed(t *testing.T) {
 	var activeTarget string
 	h.do(func() {
 		scrollY = h.w.states[scrollID].scroll.Y
-		activeTarget = h.w.dnd.scroll
-		h.w.dnd = nil
+		activeTarget = h.w.interact.dnd.scroll
+		h.w.interact.dnd = nil
 	})
 	if activeTarget != "" {
 		t.Fatalf("expected collapsed autoScroll target cleared, got %q", activeTarget)
@@ -4260,5 +4260,45 @@ func TestToolbarOverflowCrossIndependentLayerLatePopoverFallbackAndPin(t *testin
 	}
 	if absDiff(lateAfterUnpin.Bounds[0], declBounds.X) > 2 {
 		t.Fatalf("expected late_pop back at declared parent %+v after unpin: late=%v", declBounds, lateAfterUnpin.Bounds)
+	}
+}
+
+func TestToolbarItemNestedNilWithThemeScope(t *testing.T) {
+	clicks := 0
+	siblingScopeOK := true
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("root").Column().Child(
+			Toolbar("tb").Width(240).Child(
+				ToolbarItem(
+					WithTheme(nil, func(cx *Cx) Element {
+						return WithTheme(nil, func(cx *Cx) Element {
+							return Button("save", "Save").OnClick(func(*Cx) { clicks++ })
+						})
+					}),
+				).Priority(ToolbarPriorityHigh),
+			),
+			Div().ID("after").Child(Text("after").ID("after-text")),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 120, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+	h.do(func() {
+		if h.w.presented.byID.get("root/tb/save") == nil {
+			siblingScopeOK = false
+		}
+		if h.w.presented.byID.get("root/after/after-text") == nil {
+			siblingScopeOK = false
+		}
+	})
+	if !siblingScopeOK {
+		t.Fatal("nested nil WithTheme ToolbarItem broke item or sibling node ids")
+	}
+	if err := h.Click("root/tb/save"); err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, h)
+	if clicks != 1 {
+		t.Fatalf("clicks = %d, want 1", clicks)
 	}
 }

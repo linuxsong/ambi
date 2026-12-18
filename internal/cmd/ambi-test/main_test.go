@@ -2618,11 +2618,12 @@ func TestCheckShSerialModeErrexitPropagation(t *testing.T) {
 		}
 		env = append(env, kv)
 	}
-	cmd.Env = append(env,
+	env = append(env,
 		"PATH="+mockBin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"AMBI_CHECK_DRYRUN=1",
 		"AMBI_CHECK_JOBS=1",
 	)
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("expected AMBI_CHECK_JOBS=1 check.sh to fail on malformed awk input, got exit 0:\n%s", string(out))

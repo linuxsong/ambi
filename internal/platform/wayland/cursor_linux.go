@@ -151,7 +151,7 @@ func (w *window) SetCursor(cursor platform.Cursor) {
 }
 
 func (w *window) resizeEdgeAt(x, y float32) linuxdesktop.ResizeEdge {
-	if w.current.csd && !w.current.maximized && !w.current.fullscreen && w.options.Resizable {
+	if w.current.csd && !w.modalBlocked && !w.current.maximized && !w.current.fullscreen && w.options.Resizable {
 		return linuxdesktop.ResizeEdgeAt(x, y, float32(w.width), float32(w.height))
 	}
 	return linuxdesktop.ResizeEdgeNone

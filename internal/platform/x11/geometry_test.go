@@ -303,3 +303,40 @@ func TestX11ResolveRestorePlacement(t *testing.T) {
 		t.Fatalf("66-B smaller display should shrink further: %+v", hidShrunk)
 	}
 }
+
+func TestX11CenterFrameOverParent(t *testing.T) {
+	work := x11Rect{x: 0, y: 32, width: 1920, height: 1048}
+	parent := x11Rect{x: 400, y: 200, width: 800, height: 600}
+	if got := x11CenterFrameOverParent(parent, work, 300, 200); got != (x11Point{x: 650, y: 400}) {
+		t.Fatalf("centered = %+v, want {650, 400}", got)
+	}
+
+	// Clamp top-left against work area top strut and left edge.
+	topLeftParent := x11Rect{x: 10, y: 40, width: 120, height: 80}
+	if got := x11CenterFrameOverParent(topLeftParent, work, 400, 300); got != (x11Point{x: 0, y: 32}) {
+		t.Fatalf("clamped top-left = %+v, want {0, 32}", got)
+	}
+
+	// Clamp bottom-right against work area bounds.
+	botRightParent := x11Rect{x: 1800, y: 980, width: 120, height: 100}
+	if got := x11CenterFrameOverParent(botRightParent, work, 400, 300); got != (x11Point{x: 1520, y: 780}) {
+		t.Fatalf("clamped bottom-right = %+v, want {1520, 780}", got)
+	}
+
+	// Oversized child aligns to work area origin.
+	if got := x11CenterFrameOverParent(botRightParent, work, 2200, 1200); got != (x11Point{x: 0, y: 32}) {
+		t.Fatalf("oversized clamp = %+v, want {0, 32}", got)
+	}
+
+	// Multi-monitor negative/offset work area.
+	secondWork := x11Rect{x: 1920, y: 24, width: 2560, height: 1416}
+	secondParent := x11Rect{x: 2000, y: 100, width: 500, height: 400}
+	if got := x11CenterFrameOverParent(secondParent, secondWork, 200, 100); got != (x11Point{x: 2150, y: 250}) {
+		t.Fatalf("secondary monitor center = %+v, want {2150, 250}", got)
+	}
+
+	// Empty work area performs pure centering without clamping.
+	if got := x11CenterFrameOverParent(topLeftParent, x11Rect{}, 400, 300); got != (x11Point{x: -130, y: -70}) {
+		t.Fatalf("empty workarea center = %+v, want {-130, -70}", got)
+	}
+}

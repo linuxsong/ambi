@@ -291,7 +291,7 @@ func TestGridStyleSetters(t *testing.T) {
 		}
 		// Invalid tracks containing NaN remain comparable (no NaN retained in float fields).
 		nanTrack := TrackFixed(float32(math.NaN()))
-		if nanTrack != nanTrack {
+		if nanTrack != nanTrack { //nolint:gocritic // dupSubExpr: intentionally tests reflexivity after NaN sanitization
 			t.Fatal("invalid NaN track failed self-equality")
 		}
 	})

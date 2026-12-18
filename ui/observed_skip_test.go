@@ -53,7 +53,7 @@ type obsPureComp struct {
 	valPtr *Value[int]
 	drvPtr *Derived[int]
 	selPtr *KeySelector[string]
-	onTap  func(*Cx)
+	_      func(*Cx)
 }
 
 func (c *obsPureComp) Build(cx *Cx) Element {
@@ -756,9 +756,9 @@ func TestObservedSkipEnvironmentDependenciesAndReplay(t *testing.T) {
 }
 
 type obsKeyedObsState struct {
-	val  Value[int]
-	drv  *Derived[int]
-	anim Animated[float32]
+	val Value[int]
+	drv *Derived[int]
+	_   Animated[float32]
 }
 
 type obsKeyedObsComp struct {

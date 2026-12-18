@@ -2853,7 +2853,7 @@ func TestIncrementalColorRepaintRandom(t *testing.T) {
 			current = rng.Intn(len(rows))
 			// Layout changes can move a different row under the stationary
 			// pointer. Choose against the actual chain, not the last target.
-			if slices.Contains(h.w.hoverChain, fmt.Sprint("root/b", current)) {
+			if slices.Contains(h.w.interact.hover.chain, fmt.Sprint("root/b", current)) {
 				current = (current + 1) % len(rows)
 			}
 		})
@@ -3157,7 +3157,7 @@ func TestIncrementalRandomHostChanges(t *testing.T) {
 				case 0:
 					id := "root/a"
 					h.do(func() {
-						if slices.Contains(h.w.hoverChain, id) {
+						if slices.Contains(h.w.interact.hover.chain, id) {
 							id = "root/b"
 						}
 					})
@@ -3388,7 +3388,7 @@ func testIncrementalRandomCompositedHostsWithSteps(t *testing.T, seed int64, ste
 			if !showModal {
 				id := "root/a"
 				h.do(func() {
-					if slices.Contains(h.w.hoverChain, id) {
+					if slices.Contains(h.w.interact.hover.chain, id) {
 						id = "root/b"
 					}
 				})
@@ -3704,7 +3704,7 @@ func TestIncrementalMenuBarRandomChanges(t *testing.T) {
 	defer h.Close()
 	reused := h.w.reusedViews
 	barAction := NewActionOf[int]("fuzz.menubar.radio", Interact)
-	selected := 0
+	var selected int
 	errCount := 0
 	for step := range 250 {
 		expectDup := false
@@ -4483,8 +4483,7 @@ func testIncrementalRandomToolbarsWithSteps(t *testing.T, seed int64, steps int)
 	hasOverflow := true
 	clipWidth := float32(0)  // 0 = dynamic overflow mode, >0 = OverflowHidden clip
 	dynHostW := float32(620) // host width when clipWidth == 0; 0 = stretch to window width
-	winW := float32(640)
-	longLabel := false // toggles overflowed button text width
+	longLabel := false       // toggles overflowed button text width
 	wrappedInToolbar := true
 	bold := false
 	radioVal := 0
@@ -4772,7 +4771,7 @@ func testIncrementalRandomToolbarsWithSteps(t *testing.T, seed int64, steps int)
 				}
 			}
 		case 15:
-			winW = []float32{640, 260, 160, 120}[rng.Intn(4)]
+			winW := []float32{640, 260, 160, 120}[rng.Intn(4)]
 			update(h, root, func() {
 				vertical = false
 				clipWidth = 0

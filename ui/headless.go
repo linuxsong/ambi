@@ -75,7 +75,6 @@ type headlessApp struct {
 	idle      []chan bool // pump-owned, true if background work has also settled
 	mu        sync.Mutex
 	errs      []error
-	setup     sync.Once
 	close     sync.Once
 }
 
@@ -381,13 +380,14 @@ func (h *Headless) pump() {
 	defer h.app.releaseOffscreen()
 	defer func() {
 		h.eachLiveRuntime(func(w *windowRuntime) {
+			w.retireAllInternal(retireClose)
 			w.cancelOwnedFilePanels()
-			w.cancelTextClick()
 			w.clearToasts()
 			w.cancelTasks(nil)
 			w.cancelContext()
 			w.closed = true
 			w.resetPathDerivedCache()
+			w.discardPaths()
 			w.clearFrameCallbacks()
 			w.dropRefs()
 			w.closeValues()
@@ -450,7 +450,7 @@ func (h *Headless) pump() {
 			}
 			busy := false
 			h.eachLiveRuntime(func(w *windowRuntime) {
-				if !w.frozenTrayPanel() && ((w.needsFrame && !w.animBackpressured) || w.app.values.hasPendingDerived()) {
+				if !w.frozenTrayPanel() && w.canProduceSyncFrame() && ((w.needsFrame && !w.animBackpressured) || w.app.values.hasPendingDerived()) {
 					w.produceFrame(true)
 					busy = true
 				}
@@ -469,7 +469,7 @@ func (h *Headless) pump() {
 		// the current set on the UI thread, after their updates have run.
 		settled := true
 		h.app.eachRuntime(func(w *windowRuntime) {
-			if !w.closed && (w.busyTasks() != 0 || !w.frozenTrayPanel() && !w.stable()) {
+			if !w.closed && (w.busyTasks() != 0 || w.waiterGated() || w.hasPendingSafeExitWork() || !w.frozenTrayPanel() && !w.stable()) {
 				settled = false
 			}
 		})

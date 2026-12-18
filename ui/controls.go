@@ -569,9 +569,17 @@ type sliderSpec struct {
 	// set applies an absolute value or a signed number of steps, then
 	// ends the change.
 	set func(cx *Cx, value float32, relative bool)
+	// onEndSingle and onEndRange carry the latest committed frame's
+	// OnChangeEnd callback for cancellation freeze without mutating active
+	// drag state during candidate builds.
+	onEndSingle func(*Cx, float32)
+	onEndRange  func(*Cx, float32, float32)
 	// layoutMax omits a maximum that depends on layout from semantics.
 	// A split samples both neighboring panes when handling an adjustment.
 	layoutMax bool
+	// singleSlider distinguishes SliderElement from Split and ColorPicker nodes
+	// that also attach a sliderSpec.
+	singleSlider bool
 	// rangeThumb marks RangeSlider's synthesized thumb nodes so commit
 	// distinguishes RangeSlider from an ordinary RoleGroup with OnDrag.
 	rangeThumb bool
@@ -595,8 +603,8 @@ func snapSliderValue(v, origin, lo, hi, step float32) float32 {
 // A replacement can take over elemState.comp before the old handler gets
 // its cancellation. Retain the drag itself, never the node or its builder.
 func sliderDragFor(b *builder, id string, isRange bool) *sliderDragState {
-	if b.w.capture == id && id != "" {
-		if drag, ok := b.state(id).comp.(*sliderDragState); ok && drag.rangeSlider == isRange {
+	if tok := b.w.interact.activeTokenFor(id); tok != 0 {
+		if drag, ok := b.state(id).comp.(*sliderDragState); ok && drag.rangeSlider == isRange && drag.token == tok {
 			return drag
 		}
 	}
@@ -660,7 +668,7 @@ func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
 	th, full := b.th, joinID(scope, s.id)
 	lo, hi := s.min, max(s.min, s.max)
 	value := max(lo, min(hi, s.value))
-	spec := &sliderSpec{value: value, min: lo, max: hi, step: s.step}
+	spec := &sliderSpec{value: value, min: lo, max: hi, step: s.step, onEndSingle: s.onChangeEnd, singleSlider: true}
 	spec.set = func(cx *Cx, v float32, relative bool) {
 		if relative {
 			v = value + v*sliderStep(lo, hi, s.step)
@@ -679,32 +687,50 @@ func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
 	drag := sliderDragFor(b, full, false)
 	d.onDrag = func(cx *Cx, e DragEvent) {
 		st := cx.w.state(full)
-		if e.Phase == DragStart {
+		var dragState *sliderDragState
+		var tok gestureToken
+		switch e.Phase {
+		case DragStart:
+			tok = cx.w.interact.activeTokenFor(full)
+			drag.token = tok
 			drag.values[0] = value
+			drag.onEndSingle = s.onChangeEnd
 			st.comp = drag
-		} else if e.Phase == DragEnd && cx.w.commitPhaseKind() == phaseDraining {
-			if st.comp == drag {
+			cx.w.interact.bindSliderUnlock(tok, drag, false)
+			dragState = drag
+		case DragEnd:
+			if upDrag, _, upTok, ok := cx.w.interact.normalUpSlider(full); ok && upDrag == drag {
+				dragState, tok = upDrag, upTok
+			} else if st.comp == drag {
+				dragState, tok = drag, drag.token
 				st.clearSliderDrag()
+			} else {
+				return
 			}
-			if s.onChangeEnd != nil {
-				s.onChangeEnd(cx, drag.values[0])
+			if !canContinueControlGesture(cx.w, tok) {
+				return
 			}
-			return
-		} else if st.comp != drag {
-			return
+		default:
+			if st.comp != drag || !canContinueControlGesture(cx.w, drag.token) {
+				return
+			}
+			dragState, tok = drag, drag.token
+			dragState.onEndSingle = s.onChangeEnd
 		}
 		if at, span, _ := sliderAxis(e, s.vertical, cx.LayoutDirection()); span > 0 {
 			v := spec.snap(sliderPointerValue(at, span, lo, hi))
-			if v != drag.values[0] {
-				drag.values[0] = v
+			if v != dragState.values[0] {
+				dragState.values[0] = v
 				if s.onChange != nil {
 					s.onChange(cx, v)
 				}
 			}
 		}
 		if e.Phase == DragEnd {
-			final := drag.values[0]
-			st.clearSliderDrag()
+			if !canContinueControlGesture(cx.w, tok) {
+				return
+			}
+			final := dragState.values[0]
 			if s.onChangeEnd != nil {
 				s.onChangeEnd(cx, final)
 			}

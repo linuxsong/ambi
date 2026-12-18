@@ -813,13 +813,6 @@ func (w *windowRuntime) metricMarkAsyncSubmission(gen, submitID uint64, signal t
 	s.asyncSignal = signal
 }
 
-func (w *windowRuntime) metricCancelAsyncSubmit() {
-	w.metricsState.asyncSubmitted = false
-	w.metricsState.asyncGen = 0
-	w.metricsState.asyncSubmitID = 0
-	w.metricsState.asyncSignal = time.Time{}
-}
-
 func (w *windowRuntime) metricFrameEnd() {
 	s := &w.metricsState
 	m := s.active
@@ -1568,7 +1561,7 @@ func (w *windowRuntime) metricPaintBlocked() {
 		w.metricFallback(fallbackPendingRequest)
 	case len(f.colorTargets) > maxPaintOverrides:
 		w.metricFallback(fallbackCapacity)
-	case len(w.animViews) != 0 || w.autoScrolling() || (w.dnd != nil && w.dnd.active) || len(f.exitGhosts()) != 0:
+	case len(w.animViews) != 0 || w.autoScrolling() || (w.interact.dnd != nil && w.interact.dnd.active) || len(f.exitGhosts()) != 0:
 		w.metricFallback(fallbackMotion)
 	default:
 		// Fixed priority keeps totals exclusive when a frame has several
@@ -1590,6 +1583,8 @@ func (w *windowRuntime) metricStyleFallback(a, b Style) {
 		w.metricFallback(fallbackStyle)
 	}
 }
+
+type keySelectorMetrics [keySelectorMetricCount]int
 
 type derivedDomainMetrics struct {
 	window      *windowRuntime

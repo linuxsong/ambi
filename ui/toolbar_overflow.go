@@ -609,7 +609,7 @@ func overflowMenuHasID(items []MenuItem, id string) bool {
 }
 
 func projectButtonMetaToMenuItem(tbID string, idx int, bm toolbarButtonMeta, tbDisabled bool, existing []MenuItem, warn func(kind toolbarWarnKind, item, msg string)) MenuItem {
-	title := ""
+	var title string
 	switch {
 	case bm.hasLabel && bm.label != "":
 		title = bm.label

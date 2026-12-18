@@ -222,7 +222,7 @@ func (cx *Cx) FocusedID() string { return cx.w.focus }
 // handled: in OnClick after a pointer click (Cmd-click, Shift-click),
 // OnDrag and OnPointerMove. It is 0 for clicks from the keyboard (Enter,
 // Space), Agent actions and outside event handlers.
-func (cx *Cx) Modifiers() Modifiers { return cx.w.pointerMods }
+func (cx *Cx) Modifiers() Modifiers { return cx.w.interact.pointerMods }
 
 // Dispatch dispatches an action from the focused element (or the root), as
 // a key binding would. A failure is returned and also reported to OnError

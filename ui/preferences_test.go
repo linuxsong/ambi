@@ -646,7 +646,7 @@ func TestSystemPreferencesInteractionsDragDoubleClickAndFKA(t *testing.T) {
 	hDrag.PressAt(30, 30)
 	hDrag.MoveAt(40, 30) // 10px < 20px threshold -> click, not drag
 	var dragActive bool
-	hDrag.do(func() { dragActive = hDrag.w.dnd != nil && hDrag.w.dnd.active })
+	hDrag.do(func() { dragActive = hDrag.w.interact.dnd != nil && hDrag.w.interact.dnd.active })
 	if dragActive {
 		t.Fatal("10px move activated drag under DragThreshold=20")
 	}
@@ -656,7 +656,7 @@ func TestSystemPreferencesInteractionsDragDoubleClickAndFKA(t *testing.T) {
 	}
 	hDrag.PressAt(30, 30)
 	hDrag.MoveAt(55, 30) // 25px > 20px -> drag starts
-	hDrag.do(func() { dragActive = hDrag.w.dnd != nil && hDrag.w.dnd.active })
+	hDrag.do(func() { dragActive = hDrag.w.interact.dnd != nil && hDrag.w.interact.dnd.active })
 	if !dragActive {
 		t.Fatal("25px move over threshold 20 did not activate drag")
 	}

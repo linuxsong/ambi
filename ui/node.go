@@ -287,7 +287,7 @@ func (n *node) semanticFocusable() bool {
 		return true
 	}
 	l, _ := n.collectionItem()
-	return l != nil && (l.grid != nil || l.selectable || l.activate != nil)
+	return l != nil && !l.popupMode && (l.grid != nil || l.selectable || l.activate != nil)
 }
 
 // pressable reports the Agent/AX default action. A gridcell without
@@ -491,8 +491,11 @@ type elemState struct {
 // sliderDragState records the active pointer drag's last requested values for
 // Slider ([0]) and RangeSlider ([0..1]), stored in elemState.comp during a drag.
 type sliderDragState struct {
+	token       gestureToken
 	values      [2]float32
 	rangeSlider bool
+	onEndSingle func(*Cx, float32)
+	onEndRange  func(*Cx, float32, float32)
 }
 
 // clearSliderDrag clears any active slider drag state stored in comp without

@@ -297,7 +297,8 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			if L.el.sheetEdge != 0 && L.el.scrim && len(root.children) == 1 {
 				focusHost = root.children[0]
 			}
-			if (L.el.popover || L.el.sheetEdge != 0) && focusHost.id != "" && !hasFocusableDescendant(focusHost) {
+			if (L.el.popover || L.el.sheetEdge != 0) && focusHost.id != "" && !hasFocusableDescendant(focusHost) &&
+				!(L.el.usesPopoverFocus() && hasPopupModeList(focusHost)) {
 				focusHost.focusable = true
 			}
 			rootTheme := b.f.effectiveRootTheme(nil)
@@ -394,21 +395,8 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			x = clampf(x, bound.X, max(bound.X, right-w))
 			y = clampf(y, bound.Y, max(bound.Y, bottom-h))
 			b.placeNode(root, Point{x - l.Location.X, y - l.Location.Y}, 1, full, false)
-			// Layer grids missed the main tree's viewport pass. Even half a
-			// logical pixel can change the number of columns on HiDPI.
-			for _, l := range b.lists[listStart:] {
-				if l.list.grid == nil || l.isHidden() {
-					continue
-				}
-				st, vp := b.state(l.id), l.viewport(b.scale)
-				if st.viewport != vp {
-					st.setViewport(vp)
-					b.relayout = true
-					if final {
-						b.w.markDirty()
-					}
-				}
-			}
+			// Layer lists and grids missed the main tree's viewport and
+			// row-measurement pass.
 			b.flushTabReveals()
 			b.measureLayerLists(listStart, final)
 			b.enqueueOpenToolbarOverflowLayers(tbStart, i+1)
@@ -436,16 +424,19 @@ func (b *builder) buildLayers(win *node, final bool) error {
 	return nil
 }
 
-// Measure variable-height rows while this layer's layout tree is current.
-// The frame's remaining layout passes rebuild the virtual row window.
+// measureLayerLists synchronizes viewports (using exact physical matching for
+// HiDPI grids) and measures variable-height rows for lists inside this layer.
 func (b *builder) measureLayerLists(start int, final bool) {
 	for _, l := range b.lists[start:] {
-		if l.list.rows == nil || l.isHidden() {
+		if l.isHidden() {
 			continue
 		}
-		b.measureRows(l)
+		if l.list.rows != nil {
+			b.measureRows(l)
+		}
 		st, vp := b.state(l.id), l.viewport(b.scale)
-		if absDiff(st.viewport.Height, vp.Height) > 0.5 || absDiff(st.viewport.Width, vp.Width) > 0.5 {
+		if absDiff(st.viewport.Height, vp.Height) > 0.5 || absDiff(st.viewport.Width, vp.Width) > 0.5 ||
+			l.list.grid != nil && st.viewport != vp {
 			st.setViewport(vp)
 			b.relayout = true
 		}
@@ -495,33 +486,50 @@ func layerHorizontal(ltr, rtl, width, left, right float32, rightToLeft bool) flo
 	return ltr
 }
 
+func (w *windowRuntime) canContinueLayerDismiss(f *frame, btn platform.MouseButton) bool {
+	return f != nil && w.presented == f && !w.inputRevoked() && !w.buttonCanceled(btn)
+}
+
 // dismissLayers handles a pointer press and reports whether it dismissed
 // a layer whose trigger contains hit, or a dialog backdrop scrim.
-func (w *windowRuntime) dismissLayers(hit *node, p Point, primary bool) (suppress bool) {
+func (w *windowRuntime) dismissLayers(hit *node, p Point, btn platform.MouseButton) (suppress bool) {
 	f := w.presented
+	if !w.canContinueLayerDismiss(f, btn) {
+		return false
+	}
 	dismissedAny := false
 	for i := len(f.root.children) - 1; i >= 1; i-- {
-		l := f.root.children[i]
-		if l.layer != nil && l.layer.scrim {
-			if primary && !dismissedAny && f.scrimPress(l, hit, p) && w.runDismiss(l) {
-				dismissedAny = true
-				suppress = true
-			}
+		if !w.canContinueLayerDismiss(f, btn) {
+			break
+		}
+		dismissed, trigger := w.dismissLayer(f, f.root.children[i], hit, p, btn, dismissedAny)
+		if !dismissed {
 			continue
 		}
-		if l.layer != nil && l.layer.sheetEdge != 0 && dismissedAny {
-			continue
-		}
-		dismiss, trigger := f.layerPress(l, hit)
-		if dismiss && w.runDismiss(l) {
-			dismissedAny = true
-			if l.layer != nil && l.layer.usesPopoverFocus() && l.id != "" {
-				w.markPopoverDismiss(l.id, popoverDismissPointer)
-			}
-			suppress = suppress || trigger
-		}
+		dismissedAny = true
+		suppress = suppress || trigger
 	}
 	return suppress
+}
+
+func (w *windowRuntime) dismissLayer(f *frame, l, hit *node, p Point, btn platform.MouseButton, dismissedAny bool) (dismissed, suppress bool) {
+	if l.layer != nil && l.layer.scrim {
+		if btn == platform.ButtonLeft && !dismissedAny && f.scrimPress(l, hit, p) && w.runDismiss(l) {
+			return true, true
+		}
+		return false, false
+	}
+	if l.layer != nil && l.layer.sheetEdge != 0 && dismissedAny {
+		return false, false
+	}
+	dismiss, trigger := f.layerPress(l, hit)
+	if !dismiss || !w.runDismiss(l) {
+		return false, false
+	}
+	if !w.closed && l.layer != nil && l.layer.usesPopoverFocus() && l.id != "" {
+		w.markPopoverDismiss(l.id, popoverDismissPointer)
+	}
+	return true, trigger
 }
 
 type dismissSource uint8
@@ -690,20 +698,28 @@ func (w *windowRuntime) dismissAllLayers() bool {
 	if w.closed {
 		return false
 	}
+	var keepGoing func() bool
+	if p := w.trayPanel; p != nil {
+		closeGen := p.closeGen
+		if !w.trayPanelClosingGen(closeGen) {
+			return false
+		}
+		keepGoing = func() bool { return w.trayPanelClosingGen(closeGen) }
+	}
+	return w.dismissAllLayersWhile(keepGoing)
+}
+
+func (w *windowRuntime) dismissAllLayersWhile(keepGoing func() bool) bool {
+	if w.closed || (keepGoing != nil && !keepGoing()) {
+		return false
+	}
 	f := w.presented
 	if f == nil {
 		return false
 	}
-	var closeGen uint64
-	if p := w.trayPanel; p != nil {
-		closeGen = p.closeGen
-		if !w.trayPanelClosingGen(closeGen) {
-			return false
-		}
-	}
 	dismissed := false
 	for i := len(f.root.children) - 1; i >= 1; i-- {
-		if w.closed || !w.trayPanelClosingGen(closeGen) {
+		if w.closed || (keepGoing != nil && !keepGoing()) {
 			break
 		}
 		l := f.root.children[i]
@@ -712,10 +728,98 @@ func (w *windowRuntime) dismissAllLayers() bool {
 				w.markPopoverDismiss(l.id, popoverDismissPointer)
 			}
 			dismissed = true
-			if w.closed || !w.trayPanelClosingGen(closeGen) {
+			if w.closed || (keepGoing != nil && !keepGoing()) {
 				break
 			}
 		}
 	}
 	return dismissed
+}
+
+func hasPopupModeList(n *node) bool {
+	if n == nil || n.isHidden() {
+		return false
+	}
+	if n.list != nil && n.list.popupMode {
+		return true
+	}
+	for _, c := range n.children {
+		if c.layer == nil && hasPopupModeList(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPopupInputOwner(n *node) bool {
+	return n.kind == kindTextField || n.role == RoleComboBox || n.role == RoleSearchBox
+}
+
+func (f *frame) sameLayerContains(layer, n *node) bool {
+	for p := n; p != nil; p = f.parent(p) {
+		if p == layer {
+			return true
+		}
+		if p.layer != nil {
+			return false
+		}
+	}
+	return false
+}
+
+// enclosingLayer returns the innermost overlay layer root containing hit.
+func (f *frame) enclosingLayer(hit *node) *node {
+	for n := hit; n != nil; n = f.parent(n) {
+		if n.layer != nil {
+			return n
+		}
+	}
+	return nil
+}
+
+// layerHasOwnedPopupList reports whether layer contains any visible popup-mode
+// list owned by focusNode, stopping before nested child layers.
+func (f *frame) layerHasOwnedPopupList(layer, focusNode *node, includeLayerControls bool) bool {
+	if layer == nil || layer.isHidden() || layer.layer == nil || focusNode == nil {
+		return false
+	}
+	var walk func(*node) bool
+	walk = func(n *node) bool {
+		if n == nil || n.isHidden() || (n != layer && n.layer != nil) {
+			return false
+		}
+		if n.list != nil && n.list.popupMode && f.popupListOwnedBy(layer, n, focusNode, includeLayerControls) {
+			return true
+		}
+		return slices.ContainsFunc(n.children, walk)
+	}
+	return walk(layer)
+}
+
+// popupListOwnedBy reports whether focusNode owns the popup-mode list inside
+// layer. When includeLayerControls is true, same-layer sibling controls and the
+// layer's trigger also qualify so clicking anywhere on the overlay keeps focus
+// even when popupOwner names a single target for ActiveDescendantID.
+func (f *frame) popupListOwnedBy(layer, listNode, focusNode *node, includeLayerControls bool) bool {
+	if layer == nil || layer.layer == nil || listNode == nil || listNode.list == nil || focusNode == nil {
+		return false
+	}
+	ownerID := listNode.list.popupOwner
+	if ownerID != "" && focusNode.id == ownerID {
+		return true
+	}
+	if !includeLayerControls && ownerID != "" {
+		return false
+	}
+	if f.sameLayerContains(layer, focusNode) {
+		return includeLayerControls || isPopupInputOwner(focusNode)
+	}
+	a := layer.layer
+	if trigger := f.layerTrigger(a); trigger != nil {
+		return f.sameLayerContains(trigger, focusNode)
+	}
+	if !a.popover && a.at == nil && a.anchorRect == nil && a.sheetEdge == 0 {
+		return f.parent(layer) == focusNode
+	}
+	return false
 }

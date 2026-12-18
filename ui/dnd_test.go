@@ -176,7 +176,7 @@ func TestDropAfterAutoScrollHitsCurrentTarget(t *testing.T) {
 	}
 	var under string
 	h.do(func() {
-		for n := h.w.presented.hitTest(h.w.pointerPos); n != nil; n = h.w.presented.parent(n) {
+		for n := h.w.presented.hitTest(h.w.interact.pointerPos); n != nil; n = h.w.presented.parent(n) {
 			if n.onDrop != nil {
 				under = n.id
 				break
@@ -229,14 +229,14 @@ func TestDragRechecksArmedSource(t *testing.T) {
 			h := headless(t, v)
 			h.PressAt(10, 10)
 			h.do(func() {
-				if d := h.w.dnd; d == nil || d.active {
+				if d := h.w.interact.dnd; d == nil || d.active {
 					t.Error("press did not arm a drag")
 				}
 			})
 			update(h, v, func() { changed = true })
 			h.MoveAt(10, 60)
 			h.do(func() {
-				if h.w.dnd != nil {
+				if h.w.interact.dnd != nil {
 					t.Error("source still armed or active after invalidation")
 				}
 			})
@@ -300,16 +300,16 @@ func TestDragAutoScrollRefreshesStationaryHover(t *testing.T) {
 			if len(events) != 1 || events[0] != want {
 				t.Fatalf("initial events = %v", events)
 			}
-			for _, ms := range []time.Duration{10, 50, 50} {
+			for _, step := range []time.Duration{10 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond} {
 				events = nil
 				previous := want.id
-				h.Advance(ms * time.Millisecond)
+				h.Advance(step)
 				h.do(func() {
 					f := h.w.presented
 					n := f.hitTest(p)
 					want = event{n.id, f.local(n, p).Y, false}
-					if h.w.dnd.over != n.id || f.effectiveStyle(n).bg != red {
-						t.Errorf("over=%q, pointer hits %q with color %v", h.w.dnd.over, n.id, f.effectiveStyle(n).bg)
+					if h.w.interact.dnd.over != n.id || f.effectiveStyle(n).bg != red {
+						t.Errorf("over=%q, pointer hits %q with color %v", h.w.interact.dnd.over, n.id, f.effectiveStyle(n).bg)
 					}
 					if previous != n.id && f.effectiveStyle(f.byID.get(previous)).bg == red {
 						t.Errorf("previous target %q is still highlighted", previous)
@@ -414,7 +414,7 @@ func TestDragListRowPastVirtualization(t *testing.T) {
 		h.Advance(50 * time.Millisecond)
 	}
 	h.do(func() {
-		if h.w.presented.byID.get("root/list/k0/card") != nil || h.w.dnd == nil || !h.w.dnd.active {
+		if h.w.presented.byID.get("root/list/k0/card") != nil || h.w.interact.dnd == nil || !h.w.interact.dnd.active {
 			t.Error("active drag did not outlive its virtualized source")
 		}
 	})

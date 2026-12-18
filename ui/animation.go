@@ -213,7 +213,7 @@ func (b *builder) timingOf(s *Style) timing {
 }
 
 func styleTiming(s *Style, th *Theme, ease Easing) timing {
-	d := time.Duration(0)
+	var d time.Duration
 	if s.set[0]&sTransition != 0 {
 		d = seconds(s.transition)
 	} else {
@@ -1150,7 +1150,6 @@ func (b *builder) sampleMotion(prev *frame, still bool) {
 			if a == nil || a.layout.init || a.enter.init {
 				if !staged {
 					a = b.motionAnimFor(st)
-					staged = true
 				}
 				a.layout.init, a.enter.init = false, false
 			}
@@ -1248,7 +1247,6 @@ func (b *builder) sampleMotion(prev *frame, still bool) {
 			if a == nil || b.motionMode == platform.MotionInstant || f.returningFromExit(n.id) || !a.enter.init {
 				if !staged {
 					a = b.motionAnimFor(st)
-					staged = true
 				}
 				if b.motionMode == platform.MotionInstant || f.returningFromExit(n.id) {
 					a.enter.snap(vec4{1}, b.now)
@@ -1855,7 +1853,7 @@ func (w *windowRuntime) stepAnimation() {
 	p := w.presented
 	repaint := (!pending || w.repaint) && len(views) == 0 && len(w.paintIDs) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
 		p != nil && (p.repaintable || w.scrollbarVisualPending && p.repaintSafe()) &&
-		(!p.motionAnimating || w.released == nil && (w.dnd == nil || !w.dnd.active))
+		(!p.motionAnimating || w.released == nil && (w.interact.dnd == nil || !w.interact.dnd.active))
 	for _, v := range views {
 		if read, ok := v.(animatedView); ok {
 			v = read.View
@@ -1947,7 +1945,7 @@ func (w *windowRuntime) requestDelayWakeFrame() {
 	}
 	repaint := (!pending || w.repaint) && len(w.animViews) == 0 && len(w.paintIDs) == 0 && !w.autoScrolling() && !w.scrollAdvancing &&
 		p.delayRepaintable &&
-		(len(p.motion) == 0 || w.released == nil && (w.dnd == nil || !w.dnd.active))
+		(len(p.motion) == 0 || w.released == nil && (w.interact.dnd == nil || !w.interact.dnd.active))
 	if !pending {
 		w.markDirty()
 	} else {

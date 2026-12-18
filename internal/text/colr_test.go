@@ -75,8 +75,8 @@ func TestCOLRv0Layers(t *testing.T) {
 			t.Errorf("foreground color %+v, want %+v", c, fg)
 		}
 	}
-	colr, cpal := testColorTables(0, 10, 20)
-	cpal = []byte{0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 26, 0, 0}
+	colr, _ := testColorTables(0, 10, 20)
+	cpal := []byte{0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 26, 0, 0}
 	cpal = append(cpal, make([]byte, 12)...)
 	cpal = append(cpal, 0, 128, 255, 128)
 	if parseCOLRv0(colr, cpal) == nil {

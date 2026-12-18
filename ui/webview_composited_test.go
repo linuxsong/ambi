@@ -439,7 +439,7 @@ func TestWebViewCompositedRecreationEndsInputSessions(t *testing.T) {
 	h.nextFrame()
 	h.do(func() {
 		w := h.w
-		if w.hosts[id] != old || w.hostCapture != id || w.hostHover != id || w.hostScrollLatch[gestureScroll] != id ||
+		if w.hosts[id] != old || w.interact.host.captureID != id || w.interact.hostHoverID() != id || w.interact.host.scrollLatch[gestureScroll] != id ||
 			!w.composing || w.preedit != "你好" || cw.lastTextInput() == nil {
 			t.Error("same-config relayout lost the WebView or its input sessions")
 		}
@@ -449,8 +449,8 @@ func TestWebViewCompositedRecreationEndsInputSessions(t *testing.T) {
 	h.nextFrame()
 	h.do(func() {
 		w := h.w
-		if w.hosts[id] == nil || w.hosts[id] == old || w.focus != id || w.hostCapture != "" || w.hostHover != "" ||
-			w.hostScrollLatch[gestureScroll] != "" || w.composing || w.preedit != "" || cw.lastTextInput() != nil {
+		if w.hosts[id] == nil || w.hosts[id] == old || w.focus != id || w.interact.host.captureID != "" || w.interact.hostHoverID() != "" ||
+			w.interact.host.scrollLatch[gestureScroll] != "" || w.composing || w.preedit != "" || cw.lastTextInput() != nil {
 			t.Error("recreated WebView lost logical focus or retained old input state")
 		}
 		// Outside the host, only the old capture or latch could forward these.
@@ -1842,11 +1842,20 @@ func TestWebViewCompositedContextMenuDuringIMEPreedit(t *testing.T) {
 	})
 	h.nextFrame()
 
+	var (
+		stillComposing bool
+		gotIMEs        []headlessHostIME
+	)
 	h.do(func() {
-		if h.w.composing {
-			t.Fatal("w.composing stayed true after opening context menu")
-		}
+		stillComposing = h.w.composing
+		gotIMEs = append([]headlessHostIME(nil), cw.imes...)
 	})
+	if stillComposing {
+		t.Fatal("w.composing stayed true after opening context menu")
+	}
+	if len(gotIMEs) != 1 || gotIMEs[0].id != "root/wv" || gotIMEs[0].ev.Kind != platform.HostIMEPreedit || gotIMEs[0].ev.Text != "" {
+		t.Fatalf("expected context menu preedit end for root/wv, got %+v", gotIMEs)
+	}
 	if h.Focused() != "root/wv/menu" {
 		t.Fatalf("focused = %q, want root/wv/menu", h.Focused())
 	}

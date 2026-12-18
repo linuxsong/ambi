@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strconv"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -116,10 +117,25 @@ func (w *windowRuntime) webContextMenuEvent(st *hostState, ev platform.WebViewEv
 }
 
 func (w *windowRuntime) answerWebOptionPopup(st *hostState, op *webOptionPopup, ok bool, index int, restoreFocus bool) {
-	w.answerWebOptionPopupWith(st, op, ok, index, restoreFocus, nil)
+	w.answerWebOptionPopupWhile(st, op, ok, index, restoreFocus, nil, nil)
 }
 
 func (w *windowRuntime) answerWebOptionPopupWith(st *hostState, op *webOptionPopup, ok bool, index int, restoreFocus bool, replySink *[]pendingHostReply) {
+	w.answerWebOptionPopupWhile(st, op, ok, index, restoreFocus, replySink, nil)
+}
+
+func (w *windowRuntime) markWebPopupDirty() {
+	if w.isClosingOrClosed() {
+		return
+	}
+	if w.hidden {
+		w.markDirtyNoFrame()
+	} else {
+		w.markDirty()
+	}
+}
+
+func (w *windowRuntime) answerWebOptionPopupWhile(st *hostState, op *webOptionPopup, ok bool, index int, restoreFocus bool, replySink *[]pendingHostReply, keepGoing func() bool) {
 	if st == nil || op == nil || op.answered {
 		return
 	}
@@ -127,7 +143,7 @@ func (w *windowRuntime) answerWebOptionPopupWith(st *hostState, op *webOptionPop
 	if st.optMenu == op {
 		st.optMenu = nil
 	}
-	if !w.closed && w.hosts[st.id] == st {
+	if !w.closed && !w.closedHosts[st.id] && w.hosts[st.id] == st {
 		cmd := platform.WebViewCommand{
 			Kind:  platform.WebViewCmdOptionSelect,
 			ReqID: op.reqID,
@@ -138,21 +154,27 @@ func (w *windowRuntime) answerWebOptionPopupWith(st *hostState, op *webOptionPop
 			*replySink = append(*replySink, pendingHostReply{st: st, cmd: cmd})
 		} else {
 			w.sendHostCommand(st.id, cmd)
+			if keepGoing != nil && !keepGoing() {
+				w.markWebPopupDirty()
+				return
+			}
 		}
 	}
-	if !w.closed && restoreFocus && onOrIn(w.focus, joinID(st.id, "options")) {
+	if !w.isClosingOrClosed() && restoreFocus && onOrIn(w.focus, joinID(st.id, "options")) {
 		w.setFocus(st.id, false)
 	}
-	if !w.closed {
-		w.markDirty()
-	}
+	w.markWebPopupDirty()
 }
 
 func (w *windowRuntime) answerWebContextPopup(st *hostState, cp *webContextPopup, ok bool, action uint32, restoreFocus bool) {
-	w.answerWebContextPopupWith(st, cp, ok, action, restoreFocus, nil)
+	w.answerWebContextPopupWhile(st, cp, ok, action, restoreFocus, nil, nil)
 }
 
 func (w *windowRuntime) answerWebContextPopupWith(st *hostState, cp *webContextPopup, ok bool, action uint32, restoreFocus bool, replySink *[]pendingHostReply) {
+	w.answerWebContextPopupWhile(st, cp, ok, action, restoreFocus, replySink, nil)
+}
+
+func (w *windowRuntime) answerWebContextPopupWhile(st *hostState, cp *webContextPopup, ok bool, action uint32, restoreFocus bool, replySink *[]pendingHostReply, keepGoing func() bool) {
 	if st == nil || cp == nil || cp.answered {
 		return
 	}
@@ -165,7 +187,7 @@ func (w *windowRuntime) answerWebContextPopupWith(st *hostState, cp *webContextP
 	if st.ctxMenu == cp {
 		st.ctxMenu = nil
 	}
-	if !w.closed && w.hosts[st.id] == st {
+	if !w.closed && !w.closedHosts[st.id] && w.hosts[st.id] == st {
 		cmd := platform.WebViewCommand{
 			Kind:   platform.WebViewCmdContextAction,
 			ReqID:  cp.reqID,
@@ -176,36 +198,58 @@ func (w *windowRuntime) answerWebContextPopupWith(st *hostState, cp *webContextP
 			*replySink = append(*replySink, pendingHostReply{st: st, cmd: cmd})
 		} else {
 			w.sendHostCommand(st.id, cmd)
+			if keepGoing != nil && !keepGoing() {
+				w.markWebPopupDirty()
+				return
+			}
 		}
 	}
-	if !w.closed && restoreFocus && onOrIn(w.focus, joinID(st.id, "menu")) {
+	if !w.isClosingOrClosed() && restoreFocus && onOrIn(w.focus, joinID(st.id, "menu")) {
 		w.setFocus(st.id, false)
 	}
-	if !w.closed {
-		w.markDirty()
-	}
+	w.markWebPopupDirty()
 }
 
 // cancelWebPopups cancels any open page option menu or context menu on st.
 func (w *windowRuntime) cancelWebPopups(st *hostState) {
-	w.cancelWebPopupsWith(st, nil)
+	w.cancelWebPopupsWhile(st, nil)
 }
 
 func (w *windowRuntime) cancelWebPopupsWith(st *hostState, replySink *[]pendingHostReply) {
-	if st == nil {
+	w.cancelWebPopupsWithWhile(st, replySink, nil)
+}
+
+func (w *windowRuntime) cancelWebPopupsWhile(st *hostState, keepGoing func() bool) {
+	w.cancelWebPopupsWithWhile(st, nil, keepGoing)
+}
+
+func (w *windowRuntime) cancelWebPopupsWithWhile(st *hostState, replySink *[]pendingHostReply, keepGoing func() bool) {
+	if st == nil || w.closed || (keepGoing != nil && !keepGoing()) {
 		return
 	}
 	if st.optMenu != nil {
-		w.answerWebOptionPopupWith(st, st.optMenu, false, -1, true, replySink)
+		w.answerWebOptionPopupWhile(st, st.optMenu, false, -1, true, replySink, keepGoing)
 	}
 	if st.ctxMenu != nil {
-		w.answerWebContextPopupWith(st, st.ctxMenu, false, 0, true, replySink)
+		if w.closed || (keepGoing != nil && !keepGoing()) {
+			return
+		}
+		w.answerWebContextPopupWhile(st, st.ctxMenu, false, 0, true, replySink, keepGoing)
 	}
 }
 
 func (w *windowRuntime) cancelAllWebPopups() {
-	for _, id := range w.hostOrder {
-		w.cancelWebPopups(w.hosts[id])
+	w.cancelAllWebPopupsWhile(nil)
+}
+
+func (w *windowRuntime) cancelAllWebPopupsWhile(keepGoing func() bool) {
+	for _, id := range slices.Clone(w.hostOrder) {
+		if w.closed || w.hosts == nil || (keepGoing != nil && !keepGoing()) {
+			return
+		}
+		if st := w.hosts[id]; st != nil {
+			w.cancelWebPopupsWhile(st, keepGoing)
+		}
 	}
 }
 

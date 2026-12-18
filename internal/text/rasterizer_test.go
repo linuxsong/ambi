@@ -220,14 +220,15 @@ func mixedOutlineTables(t *testing.T, kind string) map[string][]byte {
 	be := binary.BigEndian
 	if kind == "svg" {
 		doc := fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg"><path id="glyph%d" d="M0 0h1v1z"/></svg>`, a)
-		svg := make([]byte, 24)
+		svg := make([]byte, 24+len(doc))
 		be.PutUint32(svg[2:], 10) // document list offset
 		be.PutUint16(svg[10:], 1)
 		be.PutUint16(svg[12:], uint16(a))
 		be.PutUint16(svg[14:], uint16(a))
 		be.PutUint32(svg[16:], 14) // document offset from list
 		be.PutUint32(svg[20:], uint32(len(doc)))
-		tabs["SVG "] = append(svg, doc...)
+		copy(svg[24:], doc)
+		tabs["SVG "] = svg
 		return tabs
 	}
 	loc := make([]byte, 80)

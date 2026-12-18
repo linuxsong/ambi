@@ -269,7 +269,7 @@ func TestWheelModalOpenedDuringDispatch(t *testing.T) {
 			var latch string
 			h.do(func() {
 				offset = h.w.state("list").scroll.Y
-				latch = h.w.wheelLatch[gestureScroll]
+				latch = h.w.interact.wheelLatch[gestureScroll]
 			})
 			if !h.Blocked() || inner != 1 || outer != 0 || offset != 0 || latch != "" {
 				t.Fatalf("blocked=%v handlers=(%d,%d) offset=%v latch=%q", h.Blocked(), inner, outer, offset, latch)

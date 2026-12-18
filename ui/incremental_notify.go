@@ -28,18 +28,31 @@ type stateRead struct {
 type stateFields uint16
 
 const (
-	stateHover stateFields = 1 << iota
-	statePress
-	stateFocus
-	stateDragging
-	stateDragOver
-	stateScroll
-	stateViewport
-	stateRangeEnd
-	stateOpen
-	stateTooltip
-	stateFieldCount             = iota
-	stateAll        stateFields = (1 << stateFieldCount) - 1
+	stateFieldHover = iota
+	stateFieldPress
+	stateFieldFocus
+	stateFieldDragging
+	stateFieldDragOver
+	stateFieldScroll
+	stateFieldViewport
+	stateFieldRangeEnd
+	stateFieldOpen
+	stateFieldTooltip
+	stateFieldCount
+)
+
+const (
+	stateHover    stateFields = 1 << stateFieldHover
+	statePress    stateFields = 1 << stateFieldPress
+	stateFocus    stateFields = 1 << stateFieldFocus
+	stateDragging stateFields = 1 << stateFieldDragging
+	stateDragOver stateFields = 1 << stateFieldDragOver
+	stateScroll   stateFields = 1 << stateFieldScroll
+	stateViewport stateFields = 1 << stateFieldViewport
+	stateRangeEnd stateFields = 1 << stateFieldRangeEnd
+	stateOpen     stateFields = 1 << stateFieldOpen
+	stateTooltip  stateFields = 1 << stateFieldTooltip
+	stateAll      stateFields = (1 << stateFieldCount) - 1
 )
 
 type stateBuildReader struct {
@@ -212,12 +225,13 @@ func (w *windowRuntime) setFocusID(id string) {
 	if w.focus == id {
 		return
 	}
+	w.imeCommitPending = false
 	old := w.focus
 	if st := w.states[old]; st != nil && st.edit != nil && !onOrIn(id, joinID(old, "menu")) {
 		st.edit.lastKind = editNone
 	}
 	w.cancelTextClick()
-	w.areaDrag = areaSelectionDrag{}
+	w.interact.areaDrag = areaSelectionDrag{}
 	w.trackMenuBarFocus(id)
 	if w.tabClose.tabsID != "" && id != w.tabClose.tabsID {
 		w.tabClose = tabCloseRecord{} // focus left the bar before the close resolved
@@ -448,7 +462,8 @@ func (w *windowRuntime) linkOuter(c, o *viewBuildCache) {
 		}
 	}
 	clear(c.more[len(live):])
-	c.more = append(live, o)
+	live = append(live, o)
+	c.more = live
 }
 
 // register makes the states a finished build read notify it. A state that

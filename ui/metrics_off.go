@@ -60,9 +60,8 @@ func (*metricsOwner) metricNodeHazards(*node)           {}
 
 type componentMetrics struct{}
 
-func valueCauseID(any) string                                     { return "" }
-func (*componentMetrics) metricValueSet(string, renderCause)      {}
-func (componentMetrics) metricBuildCause(r metricsRun) metricsRun { return r }
+func valueCauseID(any) string                                { return "" }
+func (*componentMetrics) metricValueSet(string, renderCause) {}
 
 type viewMetrics struct{}
 type metricsRun struct{}
@@ -99,7 +98,6 @@ func (*metricsState) takeFrameSignal() time.Time { return time.Time{} }
 
 func (*windowRuntime) metricPrepareAsyncSubmit() renderMetricsSubmit       { return renderMetricsSubmit{} }
 func (*windowRuntime) metricMarkAsyncSubmission(uint64, uint64, time.Time) {}
-func (*windowRuntime) metricCancelAsyncSubmit()                            {}
 func (*windowRuntime) metricFrameReceipt(uint64, uint64, renderOutcome, renderMetricsReceipt) firstFrameStartupMetrics {
 	return firstFrameStartupMetrics{}
 }
@@ -119,6 +117,14 @@ func (*threadedRenderExecutor) metricStartRender(renderMetricsSubmit, gpuSurface
 func (*threadedRenderExecutor) metricFinishRender(renderMetricsSubmit, time.Time) renderMetricsReceipt {
 	return renderMetricsReceipt{}
 }
+
+// Compile-time references keeping zero-sized build-tag stub types and fields alive.
+var _ = func(d *valueDomain, e *viewEntry, ex *threadedRenderExecutor) {
+	_ = d.derivedDomainMetrics
+	_ = e.viewMetrics
+	_ = ex.metrics
+}
+
 func (e *threadedRenderExecutor) renderSceneMeasured(slot *renderWindowSlot, surf gpuSurface, sc *scene.Scene, hasExitGhosts bool, _ renderMetricsSubmit) error {
 	return e.renderScene(slot, surf, sc, hasExitGhosts)
 }

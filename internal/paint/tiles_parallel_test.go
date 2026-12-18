@@ -1971,20 +1971,25 @@ func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
 	}
 	var mu sync.Mutex
 	active := make(map[*scratch]trackedT3, 64)
-	mainWorkers := make(map[*scratch]int, 32)
 	var prepMain, prepClip, putTotal, maxLive int
 	var errList []string
 
+	// Hold the first two workers at their one-time main-scratch preparation so a
+	// single fast worker cannot drain all 64 tiles before a peer starts.
+	entryBarrier := newParSyncBarrier(2)
+	defer entryBarrier.cancel()
+
 	defer func() { testParScratchHook = nil }()
 	testParScratchHook = func(stage parScratchStage, sc *scratch, isClip bool, _ int32) {
+		waitEntry := false
 		mu.Lock()
-		defer mu.Unlock()
 		switch stage {
 		case parStageAfterPrepare:
 			if isClip {
 				prepClip++
 			} else {
 				prepMain++
+				waitEntry = prepMain <= 2
 			}
 			active[sc] = trackedT3{
 				bytes: scratchCapBytes(sc),
@@ -1996,10 +2001,6 @@ func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
 			}
 			if sum > maxLive {
 				maxLive = sum
-			}
-		case parStageBeforeTile:
-			if !isClip {
-				mainWorkers[sc]++
 			}
 		case parStageAfterTile:
 			cur := snapshotScratchFields(sc)
@@ -2017,6 +2018,12 @@ func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
 			delete(active, sc)
 			putTotal++
 		}
+		mu.Unlock()
+		if waitEntry && !entryBarrier.await(5*time.Second, nil) {
+			mu.Lock()
+			errList = append(errList, "T3 parallel entry barrier timed out")
+			mu.Unlock()
+		}
 	}
 
 	parPix := make(map[image.Point][]byte, 64)
@@ -2028,11 +2035,10 @@ func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
 	if len(errList) > 0 {
 		t.Fatalf("T3 hook errors: %v", errList)
 	}
-	claimedWorkers := len(mainWorkers)
-	if nPar != 64 || claimedWorkers <= 1 || prepMain != claimedWorkers || prepClip != claimedWorkers ||
-		putTotal != 2*claimedWorkers || maxLive > maxParWorkspaceBytes {
-		t.Fatalf("T3 failed: n=%d claimedWorkers=%d prep=(%d,%d) put=%d maxLive=%d",
-			nPar, claimedWorkers, prepMain, prepClip, putTotal, maxLive)
+	if nPar != 64 || prepMain <= 1 || prepClip != prepMain ||
+		putTotal != 2*prepMain || len(active) != 0 || maxLive > maxParWorkspaceBytes {
+		t.Fatalf("T3 failed: n=%d prep=(%d,%d) put=%d active=%d maxLive=%d",
+			nPar, prepMain, prepClip, putTotal, len(active), maxLive)
 	}
 
 	runtime.GOMAXPROCS(1)
@@ -2247,80 +2253,80 @@ func TestTilesParallelT5InvalidClipZeroBorrow(t *testing.T) {
 		{5, 5, [][]Pt{{{0, 0}, {10, 10}}}},
 		{64, 64, [][]Pt{{{0, 0}, {300, 0}, {300, 64}, {0, 64}}, {}}},
 	} {
-		prev := runtime.GOMAXPROCS(cfg.procs)
-		sh := makeDenseGridTestShape(600, 4, 4, float64(cfg.tilesX*TileSize-8), 56)
-		reg := image.Rect(0, 0, cfg.tilesX*TileSize, TileSize)
+		func() {
+			prev := runtime.GOMAXPROCS(cfg.procs)
+			defer runtime.GOMAXPROCS(prev)
+			sh := makeDenseGridTestShape(600, 4, 4, float64(cfg.tilesX*TileSize-8), 56)
+			reg := image.Rect(0, 0, cfg.tilesX*TileSize, TileSize)
 
-		tlPar := NewTilesClipped(sh, reg, cfg.invalidC)
-		wantTouched := cfg.tilesX
-		if tlPar.Touched() != wantTouched || tlPar.Bytes() <= 0 || tlPar.clipVerts() != 0 {
-			runtime.GOMAXPROCS(prev)
-			t.Fatalf("T5 invalid clip metadata mismatch (procs=%d): touched=%d bytes=%d clipV=%d",
-				cfg.procs, tlPar.Touched(), tlPar.Bytes(), tlPar.clipVerts())
-		}
-		if !tlPar.shouldParallelDraw(0, 0, 0, int32(cfg.tilesX-1)) {
-			runtime.GOMAXPROCS(prev)
-			t.Fatalf("T5 invalid clip (procs=%d) failed parallel admission check", cfg.procs)
-		}
+			tlPar := NewTilesClipped(sh, reg, cfg.invalidC)
+			wantTouched := cfg.tilesX
+			if tlPar.Touched() != wantTouched || tlPar.Bytes() <= 0 || tlPar.clipVerts() != 0 {
+				t.Fatalf("T5 invalid clip metadata mismatch (procs=%d): touched=%d bytes=%d clipV=%d",
+					cfg.procs, tlPar.Touched(), tlPar.Bytes(), tlPar.clipVerts())
+			}
+			if !tlPar.shouldParallelDraw(0, 0, 0, int32(cfg.tilesX-1)) {
+				t.Fatalf("T5 invalid clip (procs=%d) failed parallel admission check", cfg.procs)
+			}
 
-		// Ensure all procs workers borrow their own main scratch before returning nil for invalid clip,
-		// so T5 deterministically proves parallel main execution without flaking to 1 fast worker.
-		var mainBorrowed, mainPrepared, clipBorrowed, clipTiled atomic.Int32
-		mainBar := newParSyncBarrier(cfg.procs)
-		defer mainBar.cancel()
-		var barTimedOut atomic.Bool
-		testParScratchHook = func(stage parScratchStage, _ *scratch, isClip bool, _ int32) {
-			if isClip {
-				if stage == parStageAfterGet || stage == parStageAfterPrepare {
-					clipBorrowed.Add(1)
+			// Ensure all procs workers borrow their own main scratch before returning nil for invalid clip,
+			// so T5 deterministically proves parallel main execution without flaking to 1 fast worker.
+			var mainBorrowed, mainPrepared, clipBorrowed, clipTiled atomic.Int32
+			mainBar := newParSyncBarrier(cfg.procs)
+			defer mainBar.cancel()
+			var barTimedOut atomic.Bool
+			testParScratchHook = func(stage parScratchStage, _ *scratch, isClip bool, _ int32) {
+				if isClip {
+					if stage == parStageAfterGet || stage == parStageAfterPrepare {
+						clipBorrowed.Add(1)
+					}
+					clipTiled.Add(1)
+					return
 				}
-				clipTiled.Add(1)
-				return
-			}
-			switch stage {
-			case parStageAfterGet:
-				mainBorrowed.Add(1)
-			case parStageAfterPrepare:
-				mainPrepared.Add(1)
-			case parStageBeforeTile:
-				if !mainBar.await(15*time.Second, nil) {
-					barTimedOut.Store(true)
+				switch stage {
+				case parStageAfterGet:
+					mainBorrowed.Add(1)
+				case parStageAfterPrepare:
+					mainPrepared.Add(1)
+				case parStageBeforeTile:
+					if !mainBar.await(15*time.Second, nil) {
+						barTimedOut.Store(true)
+					}
 				}
 			}
-		}
-		nonNilCB := 0
-		nPar := tlPar.Draw(reg, func(_ int, _ image.Point, m *image.Alpha) {
-			if m != nil {
-				nonNilCB++
+			defer func() { testParScratchHook = nil }()
+			nonNilCB := 0
+			nPar := tlPar.Draw(reg, func(_ int, _ image.Point, m *image.Alpha) {
+				if m != nil {
+					nonNilCB++
+				}
+			})
+			testParScratchHook = nil
+			mainBar.cancel()
+			parBytes := tlPar.Bytes()
+			tlPar.Discard()
+
+			if barTimedOut.Load() {
+				t.Fatalf("T5 (procs=%d) main barrier timed out", cfg.procs)
 			}
-		})
-		testParScratchHook = nil
-		mainBar.cancel()
-		parBytes := tlPar.Bytes()
-		tlPar.Discard()
-		runtime.GOMAXPROCS(prev)
+			if nPar != wantTouched || nonNilCB != 0 ||
+				mainBorrowed.Load() != int32(cfg.procs) || mainPrepared.Load() != int32(cfg.procs) ||
+				clipBorrowed.Load() != 0 || clipTiled.Load() != 0 {
+				t.Fatalf("T5 invalid clip (procs=%d) failed: n=%d nonNilCB=%d main=(%d,%d) clip=(%d,%d)",
+					cfg.procs, nPar, nonNilCB, mainBorrowed.Load(), mainPrepared.Load(), clipBorrowed.Load(), clipTiled.Load())
+			}
 
-		if barTimedOut.Load() {
-			t.Fatalf("T5 (procs=%d) main barrier timed out", cfg.procs)
-		}
-		if nPar != wantTouched || nonNilCB != 0 ||
-			mainBorrowed.Load() != int32(cfg.procs) || mainPrepared.Load() != int32(cfg.procs) ||
-			clipBorrowed.Load() != 0 || clipTiled.Load() != 0 {
-			t.Fatalf("T5 invalid clip (procs=%d) failed: n=%d nonNilCB=%d main=(%d,%d) clip=(%d,%d)",
-				cfg.procs, nPar, nonNilCB, mainBorrowed.Load(), mainPrepared.Load(), clipBorrowed.Load(), clipTiled.Load())
-		}
-
-		// Compare settled contract with serial execution.
-		prev1 := runtime.GOMAXPROCS(1)
-		tlSer := NewTilesClipped(sh, reg, cfg.invalidC)
-		nSer := tlSer.Draw(reg, func(int, image.Point, *image.Alpha) {})
-		serBytes := tlSer.Bytes()
-		tlSer.Discard()
-		runtime.GOMAXPROCS(prev1)
-		if nSer != nPar || serBytes != parBytes {
-			t.Fatalf("T5 contract mismatch vs serial (procs=%d): n=%d/%d bytes=%d/%d",
-				cfg.procs, nPar, nSer, parBytes, serBytes)
-		}
+			// Compare settled contract with serial execution.
+			runtime.GOMAXPROCS(1)
+			tlSer := NewTilesClipped(sh, reg, cfg.invalidC)
+			nSer := tlSer.Draw(reg, func(int, image.Point, *image.Alpha) {})
+			serBytes := tlSer.Bytes()
+			tlSer.Discard()
+			if nSer != nPar || serBytes != parBytes {
+				t.Fatalf("T5 contract mismatch vs serial (procs=%d): n=%d/%d bytes=%d/%d",
+					cfg.procs, nPar, nSer, parBytes, serBytes)
+			}
+		}()
 	}
 }
 
@@ -2457,89 +2463,90 @@ func TestTilesParallelT7PanicRecoveryBalanced(t *testing.T) {
 	}
 	for _, procs := range []int{2, 8, 64} {
 		for _, withClip := range []bool{false, true} {
-			prev := runtime.GOMAXPROCS(procs)
-			sh := makeDenseGridTestShape(700, 4, 4, float64(procs*TileSize-8), 56)
-			reg := image.Rect(0, 0, procs*TileSize, TileSize)
-			var clips [][]Pt
-			if withClip {
-				clips = [][]Pt{{{2, 2}, {float64(procs*TileSize - 2), 4}, {float64(procs*TileSize - 4), 60}, {4, 58}}}
-			}
-			tlSer := NewTilesClipped(sh, reg, clips)
-			tlPar := NewTilesClipped(sh, reg, clips)
-			panicTile := int32(max(1, procs/2))
+			func() {
+				prev := runtime.GOMAXPROCS(procs)
+				defer runtime.GOMAXPROCS(prev)
+				sh := makeDenseGridTestShape(700, 4, 4, float64(procs*TileSize-8), 56)
+				reg := image.Rect(0, 0, procs*TileSize, TileSize)
+				var clips [][]Pt
+				if withClip {
+					clips = [][]Pt{{{2, 2}, {float64(procs*TileSize - 2), 4}, {float64(procs*TileSize - 4), 60}, {4, 58}}}
+				}
+				tlSer := NewTilesClipped(sh, reg, clips)
+				tlPar := NewTilesClipped(sh, reg, clips)
+				panicTile := int32(max(1, procs/2))
 
-			var mu sync.Mutex
-			var gets, puts int
-			var trimOversized atomic.Bool
-			defer func() {
+				var mu sync.Mutex
+				var gets, puts int
+				var trimOversized atomic.Bool
+				defer func() {
+					testParScratchHook = nil
+					testTilesWorkerHook = nil
+				}()
+				testParScratchHook = func(stage parScratchStage, sc *scratch, _ bool, _ int32) {
+					mu.Lock()
+					defer mu.Unlock()
+					switch stage {
+					case parStageAfterGet:
+						gets++
+					case parStageAfterTrim:
+						if scratchCapBytes(sc) > TileSize*TileSize+(TileSize+2)*8 {
+							trimOversized.Store(true)
+						}
+						puts++
+					}
+				}
+				testTilesWorkerHook = func(tileIdx int32) {
+					if tileIdx == panicTile {
+						panic("T7 injected worker panic")
+					}
+				}
+
+				var parEvents []int
+				var recovered any
+				func() {
+					defer func() { recovered = recover() }()
+					tlPar.Draw(reg, func(i int, _ image.Point, _ *image.Alpha) {
+						parEvents = append(parEvents, i)
+					})
+				}()
 				testParScratchHook = nil
 				testTilesWorkerHook = nil
-			}()
-			testParScratchHook = func(stage parScratchStage, sc *scratch, _ bool, _ int32) {
-				mu.Lock()
-				defer mu.Unlock()
-				switch stage {
-				case parStageAfterGet:
-					gets++
-				case parStageAfterTrim:
-					if scratchCapBytes(sc) > TileSize*TileSize+(TileSize+2)*8 {
-						trimOversized.Store(true)
+				tlPar.Discard()
+
+				if recovered == nil {
+					tlSer.Discard()
+					t.Fatalf("T7 (procs=%d, clip=%v) expected panic", procs, withClip)
+				}
+				if trimOversized.Load() {
+					tlSer.Discard()
+					t.Fatalf("T7 (procs=%d, clip=%v) panic trim left > 4,624 B", procs, withClip)
+				}
+				if gets == 0 || gets != puts {
+					tlSer.Discard()
+					t.Fatalf("T7 (procs=%d, clip=%v) unbalanced Get/Put: gets=%d puts=%d", procs, withClip, gets, puts)
+				}
+
+				runtime.GOMAXPROCS(1)
+				testTilesWorkerHook = func(tileIdx int32) {
+					if tileIdx == panicTile {
+						panic("T7 injected worker panic")
 					}
-					puts++
 				}
-			}
-			testTilesWorkerHook = func(tileIdx int32) {
-				if tileIdx == panicTile {
-					panic("T7 injected worker panic")
-				}
-			}
-
-			var parEvents []int
-			var recovered any
-			func() {
-				defer func() { recovered = recover() }()
-				tlPar.Draw(reg, func(i int, _ image.Point, _ *image.Alpha) {
-					parEvents = append(parEvents, i)
-				})
-			}()
-			testParScratchHook = nil
-			testTilesWorkerHook = nil
-			tlPar.Discard()
-
-			if recovered == nil {
+				var serEvents []int
+				func() {
+					defer func() { _ = recover() }()
+					tlSer.Draw(reg, func(i int, _ image.Point, _ *image.Alpha) {
+						serEvents = append(serEvents, i)
+					})
+				}()
+				testTilesWorkerHook = nil
 				tlSer.Discard()
-				runtime.GOMAXPROCS(prev)
-				t.Fatalf("T7 (procs=%d, clip=%v) expected panic", procs, withClip)
-			}
-			if trimOversized.Load() {
-				t.Fatalf("T7 (procs=%d, clip=%v) panic trim left > 4,624 B", procs, withClip)
-			}
-			if gets == 0 || gets != puts {
-				tlSer.Discard()
-				runtime.GOMAXPROCS(prev)
-				t.Fatalf("T7 (procs=%d, clip=%v) unbalanced Get/Put: gets=%d puts=%d", procs, withClip, gets, puts)
-			}
 
-			runtime.GOMAXPROCS(1)
-			testTilesWorkerHook = func(tileIdx int32) {
-				if tileIdx == panicTile {
-					panic("T7 injected worker panic")
+				if !slices.Equal(parEvents, serEvents) {
+					t.Fatalf("T7 (procs=%d, clip=%v) prefix callbacks=%v != serial %v", procs, withClip, parEvents, serEvents)
 				}
-			}
-			var serEvents []int
-			func() {
-				defer func() { _ = recover() }()
-				tlSer.Draw(reg, func(i int, _ image.Point, _ *image.Alpha) {
-					serEvents = append(serEvents, i)
-				})
 			}()
-			testTilesWorkerHook = nil
-			tlSer.Discard()
-			runtime.GOMAXPROCS(prev)
-
-			if !slices.Equal(parEvents, serEvents) {
-				t.Fatalf("T7 (procs=%d, clip=%v) prefix callbacks=%v != serial %v", procs, withClip, parEvents, serEvents)
-			}
 		}
 	}
 }
@@ -2553,83 +2560,85 @@ func TestTilesParallelT8CrossBatchNoStacking(t *testing.T) {
 
 	for _, tileCount := range []int{65, 128, 129} {
 		for _, withClip := range []bool{false, true} {
-			sh := makeDenseGridTestShape(750, 4, 4, float64(tileCount*TileSize-8), 56)
-			reg := image.Rect(0, 0, tileCount*TileSize, TileSize)
-			var clips [][]Pt
-			if withClip {
-				clips = [][]Pt{{{2, 2}, {float64(tileCount*TileSize - 2), 4}, {float64(tileCount*TileSize - 4), 60}, {4, 58}}}
-			}
-			tlPar := NewTilesClipped(sh, reg, clips)
+			func() {
+				sh := makeDenseGridTestShape(750, 4, 4, float64(tileCount*TileSize-8), 56)
+				reg := image.Rect(0, 0, tileCount*TileSize, TileSize)
+				var clips [][]Pt
+				if withClip {
+					clips = [][]Pt{{{2, 2}, {float64(tileCount*TileSize - 2), 4}, {float64(tileCount*TileSize - 4), 60}, {4, 58}}}
+				}
+				tlPar := NewTilesClipped(sh, reg, clips)
 
-			var mu sync.Mutex
-			live := make(map[*scratch]int)
-			var totalGets, totalPuts, maxConcurrentBytes, serialOnlyTails int
-			var errList []string
+				var mu sync.Mutex
+				live := make(map[*scratch]int)
+				var totalGets, totalPuts, maxConcurrentBytes, serialOnlyTails int
+				var errList []string
 
-			defer func() { testParScratchHook = nil }()
-			testParScratchHook = func(stage parScratchStage, sc *scratch, _ bool, _ int32) {
-				mu.Lock()
-				defer mu.Unlock()
-				switch stage {
-				case parStageAfterGet:
-					totalGets++
-				case parStageAfterPrepare:
-					live[sc] = scratchCapBytes(sc)
-					sum := 0
-					for _, b := range live {
-						sum += b
+				defer func() { testParScratchHook = nil }()
+				testParScratchHook = func(stage parScratchStage, sc *scratch, _ bool, _ int32) {
+					mu.Lock()
+					defer mu.Unlock()
+					switch stage {
+					case parStageAfterGet:
+						totalGets++
+					case parStageAfterPrepare:
+						live[sc] = scratchCapBytes(sc)
+						sum := 0
+						for _, b := range live {
+							sum += b
+						}
+						if sum > maxConcurrentBytes {
+							maxConcurrentBytes = sum
+						}
+					case parStageAfterTrim:
+						delete(live, sc)
+						totalPuts++
 					}
-					if sum > maxConcurrentBytes {
-						maxConcurrentBytes = sum
+				}
+				// Also check serial fallback for trailing 1-tile batch on 65 and 129 tiles.
+				if tileCount%maxParTileBatch == 1 {
+					lastJob := []tileJob{{i: int32(tileCount - 1), k: 0, c: int32(tileCount - 1)}}
+					if wLast, _ := tlPar.batchWorkerLimit(lastJob); wLast == 1 {
+						serialOnlyTails++
 					}
-				case parStageAfterTrim:
-					delete(live, sc)
-					totalPuts++
 				}
-			}
-			// Also check serial fallback for trailing 1-tile batch on 65 and 129 tiles.
-			if tileCount%maxParTileBatch == 1 {
-				lastJob := []tileJob{{i: int32(tileCount - 1), k: 0, c: int32(tileCount - 1)}}
-				if wLast, _ := tlPar.batchWorkerLimit(lastJob); wLast == 1 {
-					serialOnlyTails++
-				}
-			}
 
-			parPix := make(map[image.Point][]byte, tileCount)
-			nPar := tlPar.Draw(reg, func(_ int, at image.Point, m *image.Alpha) {
-				mu.Lock()
-				if len(live) != 0 {
-					errList = append(errList, "T8 workspaces still live during batch publish callback")
-				}
-				mu.Unlock()
-				parPix[at] = slices.Clone(m.Pix)
-			})
-			testParScratchHook = nil
-			tlPar.Discard()
+				parPix := make(map[image.Point][]byte, tileCount)
+				nPar := tlPar.Draw(reg, func(_ int, at image.Point, m *image.Alpha) {
+					mu.Lock()
+					if len(live) != 0 {
+						errList = append(errList, "T8 workspaces still live during batch publish callback")
+					}
+					mu.Unlock()
+					parPix[at] = slices.Clone(m.Pix)
+				})
+				testParScratchHook = nil
+				tlPar.Discard()
 
-			if len(errList) > 0 {
-				t.Fatalf("T8 (tiles=%d clip=%v) hook errors: %v", tileCount, withClip, errList)
-			}
-			if nPar != tileCount || len(live) != 0 || totalGets == 0 || totalGets != totalPuts || maxConcurrentBytes > maxParWorkspaceBytes {
-				t.Fatalf("T8 (tiles=%d clip=%v) failed: n=%d live=%d gets=%d puts=%d maxLive=%d",
-					tileCount, withClip, nPar, len(live), totalGets, totalPuts, maxConcurrentBytes)
-			}
-			if tileCount%maxParTileBatch == 1 && serialOnlyTails != 1 {
-				t.Fatalf("T8 trailing 1-tile batch expected serial fallback")
-			}
-
-			runtime.GOMAXPROCS(1)
-			tlSer := NewTilesClipped(sh, reg, clips)
-			nSer := tlSer.Draw(reg, func(_ int, at image.Point, m *image.Alpha) {
-				if !bytes.Equal(parPix[at], m.Pix) {
-					t.Fatalf("T8 (tiles=%d clip=%v) mismatch vs serial at %v", tileCount, withClip, at)
+				if len(errList) > 0 {
+					t.Fatalf("T8 (tiles=%d clip=%v) hook errors: %v", tileCount, withClip, errList)
 				}
-			})
-			tlSer.Discard()
-			runtime.GOMAXPROCS(64)
-			if nSer != tileCount {
-				t.Fatalf("T8 serial expected %d tiles, got %d", tileCount, nSer)
-			}
+				if nPar != tileCount || len(live) != 0 || totalGets == 0 || totalGets != totalPuts || maxConcurrentBytes > maxParWorkspaceBytes {
+					t.Fatalf("T8 (tiles=%d clip=%v) failed: n=%d live=%d gets=%d puts=%d maxLive=%d",
+						tileCount, withClip, nPar, len(live), totalGets, totalPuts, maxConcurrentBytes)
+				}
+				if tileCount%maxParTileBatch == 1 && serialOnlyTails != 1 {
+					t.Fatalf("T8 trailing 1-tile batch expected serial fallback")
+				}
+
+				runtime.GOMAXPROCS(1)
+				tlSer := NewTilesClipped(sh, reg, clips)
+				nSer := tlSer.Draw(reg, func(_ int, at image.Point, m *image.Alpha) {
+					if !bytes.Equal(parPix[at], m.Pix) {
+						t.Fatalf("T8 (tiles=%d clip=%v) mismatch vs serial at %v", tileCount, withClip, at)
+					}
+				})
+				tlSer.Discard()
+				runtime.GOMAXPROCS(64)
+				if nSer != tileCount {
+					t.Fatalf("T8 serial expected %d tiles, got %d", tileCount, nSer)
+				}
+			}()
 		}
 	}
 }

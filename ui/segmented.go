@@ -157,10 +157,6 @@ var (
 	segDisabledInheritedStyles = []func(*Style){func(s *Style) { s.Cursor(CursorDefault) }}
 )
 
-func (s *SegmentedElement) lowerSegmented(th *Theme, inherited bool) *DivElement {
-	return s.lowerSegmentedScaled(th, inherited, 1)
-}
-
 func (s *SegmentedElement) lowerSegmentedScaled(th *Theme, inherited bool, heightScale float32) *DivElement {
 	d := &DivElement{base: s.base}
 	if s.multi {

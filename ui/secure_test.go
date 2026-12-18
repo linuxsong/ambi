@@ -171,8 +171,8 @@ func TestSecureOffsets(t *testing.T) {
 }
 
 type secretsView struct {
-	pw, key, region string
-	open            bool
+	pw, key string
+	open    bool
 }
 
 func (v *secretsView) Render(cx *Cx) Element {

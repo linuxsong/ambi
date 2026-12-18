@@ -175,6 +175,7 @@ type App struct {
 	gpuErrorDialogOff     bool
 	gpuErrorDialogShown   bool
 	inReportError         bool
+	debugLayoutWarned     string
 
 	// appProfile is the AMBI_PROFILE session (profile_on.go); empty in
 	// default builds.
@@ -214,6 +215,7 @@ type App struct {
 	unownedModalFilePanels int  // active native file panels without a Parent window
 	syncingModal           bool // reentrancy guard for syncModalState
 	syncModalAgain         bool
+	pendingPlatformHides   []pendingHideWindow
 	closingUtilities       bool // reentrancy guard for closeRemainingUtilityWindows
 	onTrayAvailable        func(bool)
 	trayUnavailable        bool

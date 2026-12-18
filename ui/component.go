@@ -427,10 +427,6 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 	return el, r.output, r.build
 }
 
-func (w *windowRuntime) dirtyComponentValue(owner View, component Element, id string) {
-	w.dirtyComponentSource(owner, component, id, causeValueSet)
-}
-
 func (w *windowRuntime) markComponentDirty(owner View, component Element, id string, cause renderCause, recordInterPass bool) {
 	if e := w.views[owner]; e != nil {
 		if r, ok := e.comps[component]; ok {

@@ -1056,6 +1056,7 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 		return w.buildPassUncheckedWithPending(final, noNodeReuse, buildPostCommit)
 	}
 	shadow := w.verificationClone()
+	defer shadow.discardPaths()
 	shadow.builtinTextMenus = slices.Clone(w.builtinTextMenus)
 	shadow.builtinTextMenusSynced = true
 	w.verify = newVerifyPass()
@@ -1358,9 +1359,9 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		}
 	}
 	w.frameNodes = b.nodes.hint()
-	if d := w.dnd; d != nil && d.active && !d.external {
+	if d := w.interact.dnd; d != nil && d.active && !d.external {
 		if src := b.f.byID.get(d.src); src != nil && !src.isHidden() {
-			b.f.dragPreview = Rect{w.pointerPos.X - d.grab.X, w.pointerPos.Y - d.grab.Y, src.bounds.Width, src.bounds.Height}
+			b.f.dragPreview = Rect{w.interact.pointerPos.X - d.grab.X, w.interact.pointerPos.Y - d.grab.Y, src.bounds.Width, src.bounds.Height}
 		}
 	}
 	if len(b.f.hosts) > 0 {
@@ -2528,12 +2529,24 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 	}
 	isHeader := spec.isHeader
 	itemIdx := 0
+	optionCount := -1
+	if n.role == RoleListBox {
+		optionCount = spec.n
+	}
 	if isHeader != nil {
 		beforeEnd := min(first, spec.n)
-		for i := range beforeEnd {
+		totalItems := 0
+		for i := range spec.n {
 			if !isHeader(i) {
-				itemIdx++
+				totalItems++
+				if i < beforeEnd {
+					itemIdx++
+				}
 			}
+		}
+		spec.itemCount = totalItems
+		if n.role == RoleListBox {
+			optionCount = totalItems
 		}
 	}
 	cx := b.buildNodeContext(n)
@@ -2541,7 +2554,7 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 	pinned := b.focusedCollectionRow(n, spec)
 	pinnedBefore := pinned >= 0 && pinned < first && pinned < spec.n
 	if pinnedBefore {
-		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, true)
+		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, optionCount, true)
 	}
 	for i := first; i <= last; i++ {
 		setIdx := -1
@@ -2549,22 +2562,10 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 			setIdx = itemIdx
 			itemIdx++
 		}
-		b.buildListRow(n, content, owner, ts, fl, cx, spec, i, setIdx, false)
+		b.buildListRow(n, content, owner, ts, fl, cx, spec, i, setIdx, optionCount, false)
 	}
 	if !pinnedBefore && pinned >= 0 && pinned > last && pinned < spec.n {
-		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, true)
-	}
-	if isHeader != nil {
-		afterStart := min(first, spec.n)
-		if first <= last {
-			afterStart = last + 1
-		}
-		for i := afterStart; i < spec.n; i++ {
-			if !isHeader(i) {
-				itemIdx++
-			}
-		}
-		spec.itemCount = itemIdx
+		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, optionCount, true)
 	}
 }
 
@@ -2592,7 +2593,7 @@ func (b *builder) focusedCollectionRow(n *node, spec *listSpec) int {
 	return spec.indexOf(rest, hint)
 }
 
-func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx int, pinned bool) {
+func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx, optionCount int, pinned bool) {
 	key := spec.key(i)
 	prevScope := b.enterLocalSub(outputListRow, "list", n.id, key)
 	defer b.restoreOutputScope(prevScope)
@@ -2648,7 +2649,11 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 		}
 		row.attrs().index = i
 	} else {
-		row = Div().ID(key).Column().Absolute().Left(0).Right(0).Role(RoleRow).Child(el)
+		rowRole := RoleRow
+		if n.role == RoleListBox {
+			rowRole = RoleOption
+		}
+		row = Div().ID(key).Column().Absolute().Left(0).Right(0).Role(rowRole).Child(el)
 	}
 	if fl.reverse {
 		row.Bottom(spec.rowTop(i))
@@ -2690,6 +2695,9 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 			}
 			a.hasSetIndex, a.setIndex = true, setIdx
 		}
+		if optionCount >= 0 {
+			a.hasSetCount, a.setCount = true, optionCount
+		}
 		if spec.selectable || spec.activate != nil || spec.tree != nil && spec.tree.expand != nil {
 			a.collection = spec // an inert row can be shared across frames
 		}
@@ -2708,7 +2716,9 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 			}
 			row.selectRow = spec.selectable
 			row.OnClick(func(cx *Cx) {
-				cx.Focus(spec.id)
+				if !spec.popupMode {
+					cx.Focus(spec.id)
+				}
 				s := spec.liveInput()
 				if at := s.indexOf(key, i); at >= 0 && !s.isHeaderRow(at) {
 					s.click(cx, at)

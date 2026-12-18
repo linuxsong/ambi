@@ -51,6 +51,13 @@ func (h *platformHandler) Frame(info platform.FrameInfo) {
 		w.reentrantFrameAsked = true
 		return
 	}
+	if w.inInputDispatch() {
+		if info.ContentLost {
+			w.visualStale = true
+		}
+		w.deferredInputFrame = true
+		return
+	}
 	if info.SyncResize {
 		w.syncResizePending = true
 		defer func() { w.syncResizePending = false }()
@@ -80,6 +87,9 @@ func (h *platformHandler) frameWithCallbacks(info platform.FrameInfo) {
 	if !info.SyncResize {
 		clockFixed = w.dispatchFrameCallbacks()
 	}
+	if w.closed || w.frozenTrayPanel() {
+		return
+	}
 	h.frameBody(info)
 	bodyRan = true
 }
@@ -96,12 +106,34 @@ func (w *windowRuntime) stabilizeDerivedForFrame() {
 
 func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	w := h.rt()
+	w.clearIdleIMEPending()
+	if w.inInputDispatch() || w.producingFrame {
+		if info.ContentLost {
+			w.visualStale = true
+		}
+		w.deferInputOrFrame()
+		return
+	}
+	if w.pendingModalDismiss && !w.building && w.commitPhase == phaseIdle && !w.frozenTrayPanel() {
+		w.pendingModalDismiss = false
+		w.convergeModalDismiss()
+		if w.closed || w.frozenTrayPanel() {
+			return
+		}
+	}
 	w.resumeScrollbars()
 	w.resumeDelayWake()
 	w.resumeThrottledAnimation()
 	w.app.reconcileAnimatedWakes()
 	w.stabilizeDerivedForFrame()
 	w.metricDerivedSettled()
+	if w.inInputDispatch() || w.producingFrame {
+		if info.ContentLost {
+			w.visualStale = true
+		}
+		w.deferInputOrFrame()
+		return
+	}
 	if w.needsFrame || w.presented == nil {
 		if frameMetricsEnabled {
 			w.metricsState.setFrameSignal(info.Signal)
@@ -141,6 +173,13 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 		w.metricResubmitStart(w.presented.gen)
 	} else if frameMetricsEnabled {
 		w.metricNoteResubmit(w.presented.gen)
+	}
+	if w.inInputDispatch() || w.producingFrame {
+		if info.ContentLost {
+			w.visualStale = true
+		}
+		w.deferInputOrFrame()
+		return
 	}
 	w.submitPresentedFrame(w.presented, true, false, ownFrame, info.Signal, resubmitInput)
 }
@@ -271,17 +310,36 @@ func (h *platformHandler) Pointer(e platform.PointerEvent) {
 		idleProbeRecordExternal(idleExtPointer)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if !w.canAcceptSyncInput() {
+		if e.Kind == platform.PointerCancel {
+			w.pointerCancelBusy(e)
+		} else {
+			w.enqueuePendingPointer(e)
+		}
+		return
+	}
+	if e.Kind == platform.PointerCancel {
+		scope := w.enterInputDispatch(false)
+		defer w.abortInputDispatch(scope)
+		w.wakeVisual()
+		in := w.metricInputBegin(false, e.Time)
+		w.pointerCancelBody(e)
+		w.metricInputEnd(in)
+		w.finishInputDispatch(scope)
+		return
+	}
+	scope := w.enterInputDispatch(e.Kind == platform.PointerDown || e.Kind == platform.PointerUp)
+	defer w.abortInputDispatch(scope)
 	w.wakeVisual()
 	in := w.metricInputBegin(pointerInputDiscrete(e), e.Time)
-	if e.Kind == platform.PointerCancel {
-		if !w.closed && w.presented != nil {
-			w.pointerUp(nil, Point{}, e, false)
-		}
-	} else {
-		w.pointer(e)
-	}
+	w.pointerBody(e, false, w.hideGeneration)
 	w.metricInputEnd(in)
+	w.finishInputDispatch(scope)
 }
+
 func (h *platformHandler) Key(e platform.KeyEvent) bool {
 	if a, prev := h.enterPlatformUI(); a != nil {
 		defer a.leaveUIThread(prev)
@@ -290,12 +348,25 @@ func (h *platformHandler) Key(e platform.KeyEvent) bool {
 		idleProbeRecordExternal(idleExtKey)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() || w.presented == nil {
+		return false
+	}
+	if w.isModalBlocked() {
+		return true
+	}
+	if !w.canAcceptSyncInput() {
+		return e.Down
+	}
+	scope := w.enterInputDispatch(e.Down)
+	defer w.abortInputDispatch(scope)
 	w.wakeVisual()
 	in := w.metricKeyInputBegin(e)
-	handled := w.key(e)
+	handled := w.keyBody(e)
 	w.metricInputEnd(in)
+	w.finishInputDispatch(scope)
 	return handled
 }
+
 func (h *platformHandler) Scroll(e platform.ScrollEvent) {
 	if a, prev := h.enterPlatformUI(); a != nil {
 		defer a.leaveUIThread(prev)
@@ -304,6 +375,13 @@ func (h *platformHandler) Scroll(e platform.ScrollEvent) {
 		idleProbeRecordExternal(idleExtScroll)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if !w.canAcceptSyncInput() {
+		w.enqueuePendingScroll(e)
+		return
+	}
 	in := w.metricInputBegin(false, e.Time)
 	w.scrollEvent(e)
 	w.metricInputEnd(in)
@@ -317,6 +395,13 @@ func (h *platformHandler) Text(s string) {
 		idleProbeRecordExternal(idleExtKey)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if !w.canAcceptSyncInput() && !w.inNativeIMETransaction() {
+		w.enqueuePendingText(s)
+		return
+	}
 	in := w.metricTextInputBegin()
 	w.textInput(s)
 	w.metricInputEnd(in)
@@ -387,12 +472,18 @@ func (h *platformHandler) FocusChanged(focused bool) {
 		idleProbeRecordExternal(idleExtFocus)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
 	if !focused {
 		if p := w.trayPanel; p != nil && p.open && !p.opts.KeepOpenOnDeactivate && w.app.unownedModalFilePanels == 0 {
 			p.tray.ClosePanel()
 			return
 		}
 	} else {
+		if w.hidden {
+			return
+		}
 		if blocker, ownFP := w.modalBlock(); blocker != nil || ownFP {
 			if blocker != nil && !blocker.closed && !blocker.hidden && blocker.handle != nil {
 				blocker.handle.Activate()
@@ -406,10 +497,7 @@ func (h *platformHandler) FocusChanged(focused bool) {
 	}
 	w.setActive(focused)
 	if !focused {
-		if w.titleBar != nil {
-			w.titleBar.moveArmed = false
-			w.titleBar.firstPress = time.Time{}
-		}
+		w.imeCommitPending = false
 		w.closeFocusedCompletion() // like a browser blur
 	}
 	if focused {
@@ -521,7 +609,19 @@ func (h *platformHandler) AXSetValue(id, value string) {
 
 func (h *platformHandler) axSetValue(id, value string) {
 	w := h.rt()
+	if w.isClosingOrClosed() || !w.canAcceptSyncInput() {
+		return
+	}
+	scope := w.enterInputDispatch(true)
+	defer w.abortInputDispatch(scope)
+	h.axSetValueBody(id, value)
+	w.finishInputDispatch(scope)
+}
+
+func (h *platformHandler) axSetValueBody(id, value string) {
+	w := h.rt()
 	marks, ok := w.prepareDiscreteInput()
+	w.lockInputAfterFlush()
 	if !ok {
 		return
 	}
@@ -556,7 +656,19 @@ func (h *platformHandler) AXAction(id, action string) {
 
 func (h *platformHandler) axAction(id, action string) {
 	w := h.rt()
+	if w.isClosingOrClosed() || !w.canAcceptSyncInput() {
+		return
+	}
+	scope := w.enterInputDispatch(true)
+	defer w.abortInputDispatch(scope)
+	h.axActionBody(id, action)
+	w.finishInputDispatch(scope)
+}
+
+func (h *platformHandler) axActionBody(id, action string) {
+	w := h.rt()
 	marks, ok := w.prepareDiscreteInput()
+	w.lockInputAfterFlush()
 	if !ok {
 		return
 	}
@@ -613,10 +725,13 @@ func (w *windowRuntime) selectFromAX(n *node, selected bool) {
 			return
 		}
 		list, index = n.liveCollectionItem()
-	} else if !w.setFocus(list.id, true) {
-		return
 	} else {
-		list, index = n.liveCollectionItem()
+		if !list.popupMode {
+			if !w.setFocus(list.id, true) {
+				return
+			}
+			list, index = n.liveCollectionItem()
+		}
 		if list == nil || !list.selectable || index < 0 || list.isHeaderRow(index) {
 			return
 		}
@@ -664,6 +779,12 @@ func (h *platformHandler) ExternalDrag(_ platform.Window, e platform.ExternalDra
 		idleProbeRecordExternal(idleExtDrag)
 	}
 	rt := h.rt()
+	if rt.isClosingOrClosed() {
+		if e.Kind == platform.ExternalDragDrop {
+			_ = clipboardDataToPackage(e.Data).Close()
+		}
+		return platform.DragNone
+	}
 	in := rt.metricInputBegin(e.Kind == platform.ExternalDragDrop, time.Time{})
 	op := rt.externalDrag(e)
 	rt.metricInputEnd(in)

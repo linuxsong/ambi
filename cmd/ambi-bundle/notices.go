@@ -158,8 +158,9 @@ func readAmbiNotices(root *os.Root, modules []*debug.Module) ([]byte, error) {
 		if openErr != nil {
 			return nil, openErr
 		}
-		defer modRoot.Close()
-		return modRoot.ReadFile(name)
+		data, readErr := modRoot.ReadFile(name)
+		_ = modRoot.Close()
+		return data, readErr
 	}
 	return nil, err
 }

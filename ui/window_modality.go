@@ -355,7 +355,7 @@ func (w *windowRuntime) modalBlockedMessage(blocker *windowRuntime, ownFilePanel
 
 // syncModalState recomputes modal counters, closes open tray panels while an
 // application-modal window is active, and drives modal-block transitions
-// (interruptForModalBlock, native SetModalBlocked, host restoration) on every
+// (enterVisibleModalBlock, native SetModalBlocked, host restoration) on every
 // window whose blocked state changed.
 func (a *App) syncModalState() {
 	if a == nil {
@@ -363,36 +363,73 @@ func (a *App) syncModalState() {
 	}
 	if a.syncingModal {
 		a.syncModalAgain = true
+		a.recomputeModalCounts()
 		return
 	}
 	a.syncingModal = true
+	completed := false
 	defer func() {
 		a.syncingModal = false
 		a.syncModalAgain = false
+		if !completed {
+			a.recomputeModalCounts()
+			clear(a.pendingPlatformHides)
+			a.pendingPlatformHides = nil
+		}
 	}()
 
+	converged := false
+	var replay map[*windowRuntime]bool
 	for range 16 {
 		a.syncModalAgain = false
+		pendingReplay := replay
+		replay = nil
 
-		modalCount := 0
-		ownedFileCount := 0
-		for _, w := range a.windows {
-			if w.isClosingOrClosed() {
-				continue
-			}
-			if !w.hidden && w.modality != WindowModalityNone && !(w.modality == WindowModalityWindow && w.hasHiddenModalAncestor()) {
-				modalCount++
-			}
-			if w.modalFilePanels > 0 {
-				ownedFileCount += w.modalFilePanels
-			}
+		a.recomputeModalCounts()
+
+		type modalRevoked struct {
+			w       *windowRuntime
+			plan    teardownPlan
+			hideGen uint64
+			done    bool
 		}
-		a.modalWindows = modalCount
-		a.ownedModalFilePanels = ownedFileCount
+		var revoked []modalRevoked
+		revokeStage1 := func(w *windowRuntime) {
+			if w == nil || w.closed {
+				return
+			}
+			if idx := slices.IndexFunc(revoked, func(r modalRevoked) bool { return r.w == w }); idx >= 0 {
+				if !revoked[idx].done {
+					w.revokeActiveInputForModal()
+				}
+				return
+			}
+			w.revokeActiveInputForModal()
+			if a.activeAppModal() != nil && w.trayPanel != nil && (w.trayPanel.open || w.trayPanel.showPhase == trayShowPendingOpen) {
+				return
+			}
+			if w.hidden || w.isClosingOrClosed() || a.gpuState == gpuStateFatal {
+				return
+			}
+			revoked = append(revoked, modalRevoked{w: w, plan: w.retireModalStage1(), hideGen: w.hideGeneration})
+		}
 
+		// Stage 1: in-memory pre-freeze across windows entering modal-blocked state
+		// (or pending ABA replay) before any re-entrant Tray/platform/handler outbound.
+		a.eachRuntime(func(w *windowRuntime) {
+			if !w.closed && w.isModalBlocked() && (!w.modalBlocked || pendingReplay[w]) {
+				revokeStage1(w)
+			}
+		})
+
+		// Stage 2a: close open/pending-open tray panels when app-modal is active,
+		// and fill in Stage 1 for any newly blocked runtimes.
 		if a.activeAppModal() != nil {
 			for _, t := range slices.Clone(a.trays) {
-				if t != nil && !t.closed && t.panel != nil && t.panel.open {
+				if a.activeAppModal() == nil {
+					break
+				}
+				if t != nil && !t.closed && t.panel != nil && (t.panel.open || t.panel.showPhase == trayShowPendingOpen) {
 					t.panel.close()
 				}
 			}
@@ -405,31 +442,96 @@ func (a *App) syncModalState() {
 			}
 		})
 		for _, w := range runtimes {
+			if !w.closed && !w.modalBlocked && w.isModalBlocked() {
+				revokeStage1(w)
+			}
+		}
+
+		// Stage 2b: commit real blocked-state transitions 1:1 with platform,
+		// and record stack-local ABA replays without ever resetting w.modalBlocked.
+		for _, w := range runtimes {
 			if w.closed {
 				continue
 			}
 			nowBlocked := w.isModalBlocked()
-			if nowBlocked == w.modalBlocked {
+			replaying := pendingReplay[w] && w.modalBlocked && nowBlocked
+			if nowBlocked == w.modalBlocked && !replaying {
 				continue
 			}
-			w.modalBlocked = nowBlocked
-			if mw, ok := w.plat.(platform.ModalWindow); ok {
-				mw.SetModalBlocked(nowBlocked)
+			if !replaying {
+				w.modalBlocked = nowBlocked
+				if mw, ok := w.plat.(platform.ModalWindow); ok {
+					mw.SetModalBlocked(nowBlocked)
+				}
 			}
 			if w.isClosingOrClosed() || a.gpuState == gpuStateFatal {
 				continue
 			}
-			if nowBlocked {
-				w.interruptForModalBlock()
+			if !nowBlocked {
+				if idx := slices.IndexFunc(revoked, func(r modalRevoked) bool { return r.w == w && !r.done }); idx >= 0 {
+					revoked[idx].done = true
+					w.finishModalRetirement(&revoked[idx].plan, revoked[idx].hideGen)
+				}
+				if !w.isClosingOrClosed() && !w.isModalBlocked() && a.gpuState != gpuStateFatal {
+					w.restoreAfterModalUnblock()
+				}
+				continue
+			}
+			if w.hidden {
+				w.syncHostsForModalState(true, false)
+				if !w.isClosingOrClosed() && w.presented != nil && len(w.lastHosts) > 0 {
+					w.markDirtyNoFrame()
+				}
+				continue
+			}
+			var plan teardownPlan
+			hideGen := w.hideGeneration
+			if idx := slices.IndexFunc(revoked, func(r modalRevoked) bool { return r.w == w && !r.done }); idx >= 0 {
+				revoked[idx].done = true
+				if revoked[idx].hideGen == hideGen {
+					plan = revoked[idx].plan
+				} else {
+					w.commitModalDirtyOnly(&revoked[idx].plan)
+					w.revokeActiveInputForModal()
+					plan = w.retireModalStage1()
+				}
 			} else {
-				w.restoreAfterModalUnblock()
+				w.revokeActiveInputForModal()
+				plan = w.retireModalStage1()
+			}
+			if !w.enterVisibleModalBlock(&plan, hideGen) && !w.isClosingOrClosed() && w.isModalBlocked() {
+				if w.hidden {
+					if a.gpuState != gpuStateFatal {
+						w.syncHostsForModalState(true, false)
+						if !w.isClosingOrClosed() && w.presented != nil && len(w.lastHosts) > 0 {
+							w.markDirtyNoFrame()
+						}
+					}
+				} else if w.hideGeneration != hideGen {
+					if replay == nil {
+						replay = make(map[*windowRuntime]bool)
+					}
+					replay[w] = true
+					a.syncModalAgain = true
+				}
+			}
+		}
+
+		// Stage 2c: finish retirement for transient modal cycles whose windows
+		// unblocked before Stage 2b reached them.
+		if a.gpuState != gpuStateFatal {
+			for i := range revoked {
+				if r := &revoked[i]; !r.done && !r.w.isClosingOrClosed() {
+					r.done = true
+					r.w.finishModalRetirement(&r.plan, r.hideGen)
+				}
 			}
 		}
 
 		// In Headless mode, never leave a modal-blocked window marked active.
 		if a.plat == nil && a.gpuState != gpuStateFatal && (a.modalWindows > 0 || a.ownedModalFilePanels > 0) {
 			for _, w := range runtimes {
-				if w.closed || !w.winActive.value {
+				if w.closed || w.hidden || !w.winActive.value {
 					continue
 				}
 				blocker, ownFP := w.modalBlock()
@@ -443,108 +545,301 @@ func (a *App) syncModalState() {
 			}
 		}
 
-		if !a.syncModalAgain {
+		if !a.syncModalAgain && len(replay) == 0 {
+			converged = true
 			break
+		}
+	}
+	if !converged {
+		a.finalizeModalUnblocks()
+	}
+	completed = true
+	a.syncingModal = false
+	a.syncModalAgain = false
+	a.drainPendingPlatformHides()
+}
+
+func (a *App) recomputeModalCounts() {
+	modalCount := 0
+	ownedFileCount := 0
+	for _, w := range a.windows {
+		if w.isClosingOrClosed() {
+			continue
+		}
+		if !w.hidden && w.modality != WindowModalityNone && (w.modality != WindowModalityWindow || !w.hasHiddenModalAncestor()) {
+			modalCount++
+		}
+		if w.modalFilePanels > 0 {
+			ownedFileCount += w.modalFilePanels
+		}
+	}
+	a.modalWindows = modalCount
+	a.ownedModalFilePanels = ownedFileCount
+}
+
+func (a *App) finalizeModalUnblocks() {
+	for {
+		a.recomputeModalCounts()
+		var runtimes []*windowRuntime
+		a.eachRuntime(func(w *windowRuntime) {
+			if !w.closed {
+				runtimes = append(runtimes, w)
+			}
+		})
+		progressed := false
+		for _, w := range runtimes {
+			if w.closed || !w.modalBlocked {
+				continue
+			}
+			a.recomputeModalCounts()
+			if w.isModalBlocked() {
+				continue
+			}
+			progressed = true
+			w.modalBlocked = false
+			if mw, ok := w.plat.(platform.ModalWindow); ok {
+				mw.SetModalBlocked(false)
+			}
+			a.recomputeModalCounts()
+			if !w.isClosingOrClosed() && !w.isModalBlocked() && a.gpuState != gpuStateFatal {
+				w.restoreAfterModalUnblock()
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	a.recomputeModalCounts()
+}
+
+func (a *App) drainPendingPlatformHides() {
+	for len(a.pendingPlatformHides) > 0 {
+		batch := a.pendingPlatformHides
+		a.pendingPlatformHides = nil
+		for i, item := range batch {
+			batch[i] = pendingHideWindow{}
+			item.rt.finishHidePlatform(item.hideGen)
 		}
 	}
 }
 
-// interruptForModalBlock cancels all active transient interaction state when w
-// transitions from unblocked to modal-blocked, and immediately pushes
-// Disabled: true, Focus: false to native hosts so native WKWebView / WebView2
-// cannot bypass ambi's modal block.
-func (w *windowRuntime) interruptForModalBlock() {
-	if w == nil || w.closed {
-		return
-	}
-	// Perform callback-free internal resets first so subsequent user callbacks
-	// see clean transient state and can safely close w without leaving stale
-	// captures or platform hooks behind.
-	w.cancelComposition()
-	w.cancelTextClick()
-	w.cancelDrag()
-	if w.scrollDrag != "" {
-		w.scrollDrag = ""
-		w.scrollDragX = false
-		w.markDirty()
-	}
-	w.middlePress = ""
-	w.linkPress.id = ""
-	w.suppressPress = false
+func (w *windowRuntime) retireModalStage1() teardownPlan {
+	plan := w.retireAllInternal(retireModalBlock)
 	w.typed = typeahead{}
-	w.wheelLatch = [2]string{}
-	w.wheelScrolled = false
-	w.hostScrollLatch = [2]string{}
-	w.releaseHostCapture()
-	w.leaveHostHover(0)
-	if w.titleBar != nil {
-		w.titleBar.moveArmed = false
-	}
-	captureID := w.releasePress(true)
-	w.pointerIn = false
-	w.scheduleTooltip("")
-	if w.plat != nil {
-		w.plat.SetCursor(platform.CursorDefault)
-	}
-	w.leaveMenuBar()
-	w.closeFocusedCompletion()
-	w.cancelAllWebPopups()
-	if w.plat != nil && w.keyCapture {
-		w.keyCapture = false
-		w.plat.SetKeyCapture(false)
-	}
+	w.retireTooltipInternal(&plan)
+	return plan
+}
 
-	// Run user-visible teardown callbacks with re-entrant close guards after
-	// every step so a callback closing w never delivers later callbacks or
-	// calls into a closed platform window.
-	if captureID != "" {
-		if w.presented != nil {
-			if old := w.presented.byID.get(captureID); old != nil && old.onDrag != nil {
-				w.drag(old, DragEnd, w.pointerPos)
-				if w.closed {
-					return
-				}
-			}
+func (w *windowRuntime) commitModalDirtyOnly(plan *teardownPlan) {
+	if w == nil || w.closed || plan == nil {
+		return
+	}
+	dirty := plan.needDirty || plan.pressPaintID != "" || (!plan.hoverInvalidated && len(plan.hoverLeft) > 0)
+	plan.needDirty = false
+	plan.pressPaintID = ""
+	plan.hoverInvalidated = true
+	if dirty {
+		w.markDirtyNoFrame()
+	}
+}
+
+func (w *windowRuntime) finishModalRetirement(plan *teardownPlan, hideGen uint64) bool {
+	alive := func() bool {
+		return !w.isClosingOrClosed() && !w.hidden && !w.frozenTrayPanel() && w.hideGeneration == hideGen
+	}
+	abort := func() bool {
+		if !w.isClosingOrClosed() {
+			w.commitModalDirtyOnly(plan)
 		}
-		w.clearCaptureState(captureID)
+		return false
 	}
-	w.setHoverChain(nil)
-	if w.closed {
-		return
+	if w == nil || plan == nil || !alive() {
+		return abort()
 	}
-	w.leaveDateSegment(w.focusedNode(), "")
-	if w.closed {
-		return
+	hadClearTextInput := plan.clearTextInput
+	w.deliverTeardownHostIMEAndTextInputWhile(plan, alive)
+	if !alive() {
+		return abort()
+	}
+	if hadClearTextInput && !w.isModalBlocked() && w.plat != nil && w.presented != nil {
+		w.syncTextInput(w.presented)
+		if !alive() {
+			return abort()
+		}
+	}
+	rel := plan.hostRelease
+	plan.hostRelease = hostReleasePlan{}
+	w.deliverHostReleasePlanWhile(rel, alive)
+	if !alive() {
+		return abort()
+	}
+	w.deliverHostLeavePlanWhile(plan, 0, alive)
+	if !alive() {
+		return abort()
+	}
+	w.applyTeardownPaintOnly(plan)
+	if !alive() {
+		return abort()
+	}
+	if plan.dragLeave != nil {
+		leave := plan.dragLeave
+		plan.dragLeave = nil
+		w.dispatchFrozenDragLeave(leave)
+		if !alive() {
+			return abort()
+		}
+	}
+	if plan.hasDragEnd {
+		end := plan.dragEnd
+		plan.hasDragEnd = false
+		plan.dragEnd = frozenDragEnd{}
+		w.dispatchFrozenDragEndWhile(end, alive)
+		if !alive() {
+			return abort()
+		}
+	}
+	if len(plan.frozenHoverLeaves) > 0 {
+		leaves := plan.frozenHoverLeaves
+		plan.frozenHoverLeaves = nil
+		w.dispatchFrozenHoverLeavesWhile(leaves, true, alive)
+		if !alive() {
+			return abort()
+		}
+	}
+	return true
+}
+
+func (w *windowRuntime) convergeModalLayersAndHosts(hideGen uint64, flushInitial bool) bool {
+	alive := func() bool {
+		return !w.isClosingOrClosed() && !w.hidden && !w.frozenTrayPanel() && w.hideGeneration == hideGen
+	}
+	activeBlocked := func() bool {
+		return alive() && w.isModalBlocked() && w.app.gpuState != gpuStateFatal
+	}
+	if !activeBlocked() {
+		return alive()
+	}
+	if flushInitial && w.presented != nil && (w.needsFrame || w.app.values.hasPendingDerived()) {
+		if !w.canProduceSyncFrame() {
+			w.pendingModalDismiss = true
+			w.deferInputOrFrame()
+			return true
+		}
+		w.produceFrame(true)
+		if !activeBlocked() {
+			return alive()
+		}
 	}
 	for range 8 {
-		if !w.dismissAllLayers() {
+		if !activeBlocked() {
 			break
 		}
-		if w.closed {
-			return
+		if !w.dismissAllLayersWhile(activeBlocked) {
+			break
 		}
-		if !w.building && w.presented != nil {
-			w.produceFrame(true)
-			if w.closed {
-				return
+		if !activeBlocked() {
+			break
+		}
+		if w.presented != nil {
+			if !w.canProduceSyncFrame() {
+				w.pendingModalDismiss = true
+				w.deferInputOrFrame()
+				if flushInitial {
+					return true
+				}
+				break
 			}
+			w.produceFrame(true)
 		}
 	}
-	if !w.closed && w.isModalBlocked() {
+	if activeBlocked() {
 		w.syncHostsForModalState(true, false)
-		if w.presented != nil && len(w.lastHosts) > 0 {
+		if activeBlocked() && w.presented != nil && len(w.lastHosts) > 0 {
 			w.markDirty()
 		}
 	}
+	return alive()
+}
+
+func (w *windowRuntime) suppressWindowForModal(hideGen uint64) bool {
+	alive := func() bool {
+		return !w.isClosingOrClosed() && !w.hidden && !w.frozenTrayPanel() && w.hideGeneration == hideGen
+	}
+	activeBlocked := func() bool {
+		return alive() && w.isModalBlocked() && w.app.gpuState != gpuStateFatal
+	}
+	if !activeBlocked() {
+		return alive()
+	}
+	if w.plat != nil {
+		w.plat.SetCursor(platform.CursorDefault)
+		if !activeBlocked() {
+			return alive()
+		}
+	}
+	w.leaveMenuBar()
+	if !activeBlocked() {
+		return alive()
+	}
+	w.closeFocusedCompletion()
+	if !activeBlocked() {
+		return alive()
+	}
+	w.cancelAllWebPopupsWhile(activeBlocked)
+	if !activeBlocked() {
+		return alive()
+	}
+	if activeBlocked() && w.plat != nil && w.keyCapture {
+		w.keyCapture = false
+		w.plat.SetKeyCapture(false)
+		if !activeBlocked() {
+			return alive()
+		}
+	}
+	w.leaveDateSegment(w.focusedNode(), "")
+	if !activeBlocked() {
+		return alive()
+	}
+	return w.convergeModalLayersAndHosts(hideGen, false)
+}
+
+func (w *windowRuntime) enterVisibleModalBlock(plan *teardownPlan, hideGen uint64) bool {
+	if !w.finishModalRetirement(plan, hideGen) {
+		return false
+	}
+	return w.suppressWindowForModal(hideGen)
+}
+
+// convergeModalDismiss completes layer dismissal and frame convergence after a
+// modal block interrupted an active input dispatch or frame production.
+func (w *windowRuntime) convergeModalDismiss() {
+	if w == nil {
+		return
+	}
+	w.pendingModalDismiss = false
+	if w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || !w.isModalBlocked() || w.app.gpuState == gpuStateFatal {
+		return
+	}
+	w.convergeModalLayersAndHosts(w.hideGeneration, true)
 }
 
 // restoreAfterModalUnblock re-enables native hosts and resynchronizes IME /
 // key-capture state immediately when w stops being modal-blocked.
 func (w *windowRuntime) restoreAfterModalUnblock() {
-	if w == nil || w.closed {
+	if w == nil || w.isClosingOrClosed() || w.isModalBlocked() {
 		return
 	}
+	w.pendingModalDismiss = false
 	w.syncHostsForModalState(false, false)
+	if w.isClosingOrClosed() || w.isModalBlocked() {
+		return
+	}
+	if w.hidden {
+		if w.presented != nil && len(w.lastHosts) > 0 {
+			w.markDirtyNoFrame()
+		}
+		return
+	}
 	if w.plat != nil && w.presented != nil {
 		w.syncTextInput(w.presented)
 		w.syncKeyCapture()
@@ -722,34 +1017,103 @@ func (w *windowRuntime) closeTree() {
 	w.closeRuntime()
 }
 
-func (w *windowRuntime) hideSelf() {
-	if w == nil || w.closed || w.hidden {
-		return
+type pendingHideWindow struct {
+	rt      *windowRuntime
+	hideGen uint64
+}
+
+func (w *windowRuntime) stillPendingHide(hideGen uint64) bool {
+	return w != nil && !w.isClosingOrClosed() && w.hidden && w.hideGeneration == hideGen
+}
+
+func (w *windowRuntime) stillEnteringHide(cascaded bool, beforeGen uint64) bool {
+	return !w.isClosingOrClosed() && !w.hidden && w.hideGeneration == beforeGen && (!cascaded || w.hiddenByParent)
+}
+
+func (w *windowRuntime) settleCompositionBeforeHide(cascaded bool) bool {
+	if !w.composing {
+		return true
 	}
-	cascaded := w.hiddenByParent
-	if w.composing {
-		if cc, ok := w.plat.(interface{ CommitComposition() }); ok {
-			cc.CommitComposition()
+	beforeGen := w.hideGeneration
+	if cc, ok := w.plat.(interface{ CommitComposition() }); ok {
+		w.runCommitComposition(cc)
+		if !w.stillEnteringHide(cascaded, beforeGen) {
+			return false
 		}
-		if !w.closed && !w.hidden && (!cascaded || w.hiddenByParent) {
-			w.leavePreedit("")
-		}
-		if w.closed || w.hidden || (cascaded && !w.hiddenByParent) {
-			return
-		}
+	}
+	w.leavePreedit("")
+	return w.stillEnteringHide(cascaded, beforeGen)
+}
+
+func (w *windowRuntime) prepareHideSelf() (uint64, bool) {
+	if w == nil || w.isClosingOrClosed() || w.hidden {
+		return 0, false
+	}
+	if !w.settleCompositionBeforeHide(w.hiddenByParent) {
+		return 0, false
 	}
 	w.hidden = true
-	w.externalDragLeave()
-	if w.closed {
-		return
+	w.pendingModalDismiss = false
+	w.invalidatePendingInputsForHide()
+	hideGen := w.hideGeneration
+	plan := w.retireAllInternal(retireHide)
+	w.applyTeardownPaintAndDirty(&plan)
+	if !w.stillPendingHide(hideGen) {
+		return 0, false
 	}
-	if captureID := w.releasePress(true); captureID != "" {
-		w.clearCaptureState(captureID)
+	for _, lv := range plan.frozenHoverLeaves {
+		if lv.onLeave == nil {
+			continue
+		}
+		lv.onLeave(w.targetContextDir(lv.owner, lv.dir, lv.th))
+		if !w.isClosingOrClosed() {
+			w.afterHandler(lv.owner, causeEvent, lv.id)
+		}
+		if !w.stillPendingHide(hideGen) {
+			return 0, false
+		}
 	}
 	w.pauseSurfaceRetry()
-	w.cancelAllWebPopups()
+	if len(w.hostOrder) > 0 {
+		w.cancelAllWebPopupsWhile(func() bool { return w.stillPendingHide(hideGen) })
+		if !w.stillPendingHide(hideGen) {
+			return 0, false
+		}
+	}
 	if w.hasWebCards() {
 		w.markDirty() // built-in WebView dialogs close (ADR-014 section 3.2)
+	}
+	if !w.stillPendingHide(hideGen) {
+		return 0, false
+	}
+	return hideGen, true
+}
+
+func (w *windowRuntime) prepareHideSubtree(pending []pendingHideWindow) []pendingHideWindow {
+	hideGen, ok := w.prepareHideSelf()
+	if !ok {
+		return pending
+	}
+	pending = append(pending, pendingHideWindow{rt: w, hideGen: hideGen})
+	if len(w.children) == 0 {
+		return pending
+	}
+	for _, c := range slices.Clone(w.children) {
+		if !w.stillPendingHide(hideGen) {
+			return pending
+		}
+		if c == nil || c.isClosingOrClosed() || c.hidden {
+			continue
+		}
+		c.hiddenByParent = true
+		pending = c.prepareHideSubtree(pending)
+	}
+	return pending
+}
+
+func (w *windowRuntime) finishHidePlatform(hideGen uint64) {
+	if !w.stillPendingHide(hideGen) {
+		return
 	}
 	if w.plat != nil {
 		w.plat.Hide()
@@ -758,6 +1122,9 @@ func (w *windowRuntime) hideSelf() {
 	w.headlessReqs = nil
 	if w.winState.value == WindowStateFullScreen {
 		w.applyWindowState(WindowStateNormal)
+		if !w.stillPendingHide(hideGen) {
+			return
+		}
 	}
 	w.platHidden = true
 	w.pauseFrameCallbacks()
@@ -769,36 +1136,31 @@ func (w *windowRuntime) hideSelf() {
 	w.setActive(false)
 }
 
-func (w *windowRuntime) hideChildrenCascade() {
-	if w.closed || !w.hidden {
-		return
-	}
-	for _, c := range slices.Clone(w.children) {
-		if w.closed || !w.hidden {
-			return
-		}
-		if c == nil || c.closed || c.hidden {
-			continue
-		}
-		c.hiddenByParent = true
-		c.hideSelf()
-		if !c.closed && c.hidden {
-			c.hideChildrenCascade()
-		}
-	}
-}
-
 func (w *windowRuntime) showSelfWithoutFocus() {
 	if w == nil || w.closed || !w.hidden {
 		return
 	}
 	w.hidden = false
+	w.interact.clearHostRetained()
+	w.interact.primary.downButtons = 0
+	if w.modalBlocked && w.isModalBlocked() && !w.isClosingOrClosed() && !w.frozenTrayPanel() && w.app.gpuState != gpuStateFatal {
+		hideGen := w.hideGeneration
+		w.revokeActiveInputForModal()
+		plan := w.retireModalStage1()
+		if !w.enterVisibleModalBlock(&plan, hideGen) || w.closed || w.hidden {
+			return
+		}
+	}
 	if w.hasWebCards() {
 		w.markDirty() // show alerts of WebViews answered while hidden
 	}
 	if w.plat != nil {
 		w.plat.Activate()
 		w.resumeSurfaceRetry()
+		if !w.isClosingOrClosed() && !w.hidden && !w.frozenTrayPanel() && !w.isModalBlocked() && w.presented != nil {
+			w.syncTextInput(w.presented)
+			w.syncKeyCapture()
+		}
 		return
 	}
 	w.platHidden = false

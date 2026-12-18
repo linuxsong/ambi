@@ -316,9 +316,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 		msgSetFrame(nsWin, sel("setFrame:display:"), desired, false)
 		w.reconcileNativeAttachment()
 	} else {
-		if panel == nil {
-			w.applyRestorePlacementBeforeShow(opts.Placement, false)
-		}
+		w.applyRestorePlacementBeforeShow(opts.Placement, false)
 		send(nsWin, "makeKeyAndOrderFront:", objc.ID(0))
 		activateApp(a.nsApp)
 		w.reconcileNativeAttachment()

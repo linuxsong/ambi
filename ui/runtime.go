@@ -1390,43 +1390,78 @@ func (w *windowRuntime) reportCommitErrors(errs ...error) bool {
 	return true
 }
 
-// commit publishes f as the logical state read by input and observers.
-func (w *windowRuntime) commit(f *frame) {
-	prevPhase := w.commitPhase
-	prevDepth := w.postCommitFocusDepth
-	var savedPostCommit []postCommitEvent
-	if prevPhase != phaseIdle {
-		savedPostCommit = w.postCommit
+type commitBatchFrame struct {
+	prevPhase uint8
+	prevDepth uint8
+	saved     []postCommitEvent
+}
+
+type commitBoundaryState struct {
+	actionErrs         []error
+	settlements        []*scrollSettlement
+	pendingHostLeaveID string
+	pendingHostLeaveSt *hostState
+	pendingHostIMEs    []pendingHostIME
+	hostPlan           hostCommitPlan
+}
+
+func (w *windowRuntime) pushCommitBatch() commitBatchFrame {
+	saved := commitBatchFrame{
+		prevPhase: w.commitPhase,
+		prevDepth: w.postCommitFocusDepth,
+	}
+	if saved.prevPhase != phaseIdle {
+		saved.saved = w.postCommit
 		w.postCommit = nil
 		w.postCommitFocusDepth = 0
 	}
 	w.commitPhase = phaseInternal
+	return saved
+}
+
+func (w *windowRuntime) restoreCommitBatch(saved commitBatchFrame) {
+	if saved.prevPhase == phaseIdle {
+		return
+	}
+	clear(w.postCommit)
+	w.postCommit = saved.saved
+	w.commitPhase = saved.prevPhase
+	w.postCommitFocusDepth = saved.prevDepth
+}
+
+func (w *windowRuntime) abortCommitBatch(saved commitBatchFrame) {
+	deferred := w.commitPhase&phaseDeferredFrame != 0
+	w.clearRemainingPostCommitBusy(0)
+	clear(w.postCommit)
+	if saved.prevPhase != phaseIdle {
+		w.postCommit = saved.saved
+		w.commitPhase = saved.prevPhase
+		w.postCommitFocusDepth = saved.prevDepth
+	} else {
+		w.postCommitFocusDepth = 0
+		if cap(w.postCommit) > postQueueShrinkCap {
+			w.postCommit = nil
+		} else {
+			w.postCommit = w.postCommit[:0]
+		}
+		w.commitPhase = phaseIdle
+	}
+	if deferred && !w.closed {
+		if w.commitPhase&phasePrePublish != 0 {
+			w.commitPhase |= phaseDeferredFrame
+		} else {
+			w.needsFrame = false
+		}
+	}
+}
+
+// commit publishes f as the logical state read by input and observers.
+func (w *windowRuntime) commit(f *frame) {
+	saved := w.pushCommitBatch()
 	finished := false
 	defer func() {
 		if !finished {
-			deferred := w.commitPhase&phaseDeferredFrame != 0
-			w.clearRemainingPostCommitBusy(0)
-			clear(w.postCommit)
-			if prevPhase != phaseIdle {
-				w.postCommit = savedPostCommit
-				w.commitPhase = prevPhase
-				w.postCommitFocusDepth = prevDepth
-			} else {
-				w.postCommitFocusDepth = 0
-				if cap(w.postCommit) > postQueueShrinkCap {
-					w.postCommit = nil
-				} else {
-					w.postCommit = w.postCommit[:0]
-				}
-				w.commitPhase = phaseIdle
-			}
-			if deferred && !w.closed {
-				if w.commitPhase&phasePrePublish != 0 {
-					w.commitPhase |= phaseDeferredFrame
-				} else {
-					w.needsFrame = false
-				}
-			}
+			w.abortCommitBatch(saved)
 		}
 	}()
 
@@ -1448,26 +1483,39 @@ func (w *windowRuntime) commit(f *frame) {
 	w.commitScrollbars(f)
 	w.armDelayWakeTimer()
 	if f.repainted {
-		w.commitValueReads()
-		// Repainted logical publication point: never call publishVersions(f).
-		if !w.hasRenderSurface() {
-			w.presentScrollbars(f)
-		}
-		// Nodes, layout and semantics are the previous frame's: nothing
-		// else to publish (and element states stay as they were seen),
-		// except the text input so IME/AX track any updated caret or state.
-		if w.interact.pointerIn && !w.closed {
-			w.updateHover(f, w.interact.pointerPos)
-		}
-		if !w.closed && w.plat != nil {
-			w.syncTextInput(f)
-		}
-		if !w.closed {
-			w.scheduleAnimation(f)
-		}
-		goto drain
+		w.commitRepaintFrame(f)
+	} else {
+		st := w.commitBoundary1Internal(prev, f, actionErrs)
+		w.commitBoundary2PublishAndOutbound(prev, f, st)
 	}
+	// [Boundary 3: Side-effect drain -> anti-oscillation -> phaseIdle -> resolveWaiters]
+	w.drainPostCommit()
+	w.restoreCommitBatch(saved)
+	finished = true
+	w.finishCommittedFrame(f, saved.prevPhase)
+}
 
+func (w *windowRuntime) commitRepaintFrame(f *frame) {
+	w.commitValueReads()
+	// Repainted logical publication point: never call publishVersions(f).
+	if !w.hasRenderSurface() {
+		w.presentScrollbars(f)
+	}
+	// Nodes, layout and semantics are the previous frame's: nothing
+	// else to publish (and element states stay as they were seen),
+	// except the text input so IME/AX track any updated caret or state.
+	if w.interact.pointerIn && !w.closed {
+		w.updateHover(f, w.interact.pointerPos)
+	}
+	if !w.closed && w.plat != nil {
+		w.syncTextInput(f)
+	}
+	if !w.closed {
+		w.scheduleAnimation(f)
+	}
+}
+
+func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []error) commitBoundaryState {
 	// [Boundary 1: Internal reconciliation (zero callbacks, zero outbound, zero Ref.ID publication)]
 	w.commitPhase |= phasePrePublish
 	if len(f.buildPostCommit) > 0 {
@@ -1475,370 +1523,432 @@ func (w *windowRuntime) commit(f *frame) {
 		clear(f.buildPostCommit)
 		f.buildPostCommit = nil
 	}
-	// A thumb grab is relative to the old physical track.
-	if w.interact.scroll.id != "" {
-		old, next := prev.byID.get(w.interact.scroll.id), f.byID.get(w.interact.scroll.id)
-		if old == nil || next == nil || next.isHidden() || next.isBusy() ||
-			(next.multilineField() && next.disabled) || f.blocked(next) ||
-			old.ts.layoutDirection != next.ts.layoutDirection ||
-			w.scrollbarDrag(f).id != w.interact.scroll.id {
-			w.interact.scroll = scrollbarDragState{}
-		}
-	}
+	w.reconcileCommitScrollbar(prev, f)
 	if prev == nil || prev.semHash != f.semHash {
 		w.semRev++
 	}
-	{
-		settlements := w.commitScrolls()
-		startFocus := focusState{w.focus, w.focusBefore, w.focusVisible}
-		w.commitForEaches()
-		// Snapshot transient capture state before commitLiveness prunes unloaded
-		// nodes so a cancelled DragEnd still sees the last requested drag values.
-		var cancelState *elemState
-		if capID := w.captureID(); capID != "" && f.byID.get(capID) == nil {
-			cancelState = w.states[capID]
+	st := commitBoundaryState{
+		actionErrs:  actionErrs,
+		settlements: w.commitScrolls(),
+	}
+	startFocus := focusState{w.focus, w.focusBefore, w.focusVisible}
+	w.commitForEaches()
+	// Snapshot transient capture state before commitLiveness prunes unloaded
+	// nodes so a cancelled DragEnd still sees the last requested drag values.
+	var cancelState *elemState
+	if capID := w.captureID(); capID != "" && f.byID.get(capID) == nil {
+		cancelState = w.states[capID]
+	}
+	w.commitLiveness(f)
+	w.commitAreas(f)
+	w.commitDecos(f)
+	w.commitCalendarReads(f.pass)
+	w.reconcileCommitSelection(f)
+	w.commitValueReads()
+	w.commitSkipSlots()
+	w.enqueuePostCommitErrors(f.reportErrs...)
+	w.enqueuePostCommitErrors(st.actionErrs...)
+	w.enqueuePostCommitErrors(f.radioErrors...)
+	w.enqueuePostCommitErrors(w.takeDeferredErrs()...)
+	w.commitPopoverWarnings(f)
+	w.commitToolbarWarnings()
+	w.reconcileCommitRequests(prev, f)
+	w.reconcileCommitHostTransient(f)
+	w.reconcileCommitFocusAndModal(prev, f, startFocus, &st.pendingHostIMEs)
+	if hh := w.interact.host.hoverID; hh != "" && w.compositedHostForwarder(f.byID.get(hh)) == nil {
+		st.pendingHostLeaveID, st.pendingHostLeaveSt = w.takeHostHoverLeave()
+	}
+	st.hostPlan = w.prepareHostsInternal(f)
+	f.hostSpecs = st.hostPlan.specs
+
+	// [Boundary 1.2: Read-only captures relying on prev parent chains (before publishVersions)]
+	w.reconcileCommitMiddleAndCapture(prev, f, cancelState)
+	w.notifyScroll(prev, f)
+	// Sizes the last build pass could not report before painting.
+	w.reportSizesTo(f.sizeWatch, true)
+	return st
+}
+
+func (w *windowRuntime) reconcileCommitScrollbar(prev, f *frame) {
+	// A thumb grab is relative to the old physical track.
+	if w.interact.scroll.id == "" {
+		return
+	}
+	old, next := prev.byID.get(w.interact.scroll.id), f.byID.get(w.interact.scroll.id)
+	if old == nil || next == nil || next.isHidden() || next.isBusy() ||
+		(next.multilineField() && next.disabled) || f.blocked(next) ||
+		old.ts.layoutDirection != next.ts.layoutDirection ||
+		w.scrollbarDrag(f).id != w.interact.scroll.id {
+		w.interact.scroll = scrollbarDragState{}
+	}
+}
+
+func (w *windowRuntime) reconcileCommitSelection(f *frame) {
+	id := w.selectionOwner
+	if id == "" {
+		return
+	}
+	n := f.byID.get(id)
+	if n == nil || !n.selectable || w.retainedTextSelection(n) == nil {
+		w.setSelectionOwner("")
+	}
+}
+
+func (w *windowRuntime) reconcileCommitRequests(prev, f *frame) {
+	if id := w.focusAsked; id != "" {
+		w.focusAsked = ""
+		switch n := f.byID.get(id); {
+		case n == nil:
+			w.enqueuePostCommitError(fmt.Errorf("ui: Focus: %s", f.noElement(id)))
+		case !n.focusable || n.isHidden() || n.disabled:
+			w.enqueuePostCommitError(fmt.Errorf("ui: Focus: %q cannot take focus (not focusable, hidden or disabled)", id))
 		}
-		w.commitLiveness(f)
-		w.commitAreas(f)
-		w.commitDecos(f)
-		w.commitCalendarReads(f.pass)
-		if id := w.selectionOwner; id != "" {
-			n := f.byID.get(id)
-			if n == nil || !n.selectable || w.retainedTextSelection(n) == nil {
-				w.setSelectionOwner("")
-			}
-		}
-		w.commitValueReads()
-		w.commitSkipSlots()
-		w.enqueuePostCommitErrors(f.reportErrs...)
-		w.enqueuePostCommitErrors(actionErrs...)
-		w.enqueuePostCommitErrors(f.radioErrors...)
-		w.enqueuePostCommitErrors(w.takeDeferredErrs()...)
-		w.commitPopoverWarnings(f)
-		w.commitToolbarWarnings()
-		if id := w.focusAsked; id != "" {
-			w.focusAsked = ""
-			switch n := f.byID.get(id); {
-			case n == nil:
-				w.enqueuePostCommitError(fmt.Errorf("ui: Focus: %s", f.noElement(id)))
-			case !n.focusable || n.isHidden() || n.disabled:
-				w.enqueuePostCommitError(fmt.Errorf("ui: Focus: %q cannot take focus (not focusable, hidden or disabled)", id))
-			}
-		}
-		w.commitRefFocus(prev, f)
-		if requests := w.scrollAsk; len(requests) > 0 {
-			w.scrollAsk = nil
-			for _, request := range requests {
-				if n := f.byID.get(request.id); n != nil {
-					w.scrollIntoView(n)
-				} else if !request.allowMissing {
-					w.enqueuePostCommitError(fmt.Errorf("ui: ScrollIntoView: %s", f.noElement(request.id)))
-				}
-			}
-		}
-		if id := w.focusWant; id != "" {
-			// The handler that asked for it may have closed the modal.
-			w.focusWant = ""
-			if n := f.byID.get(id); n != nil && !f.blocked(n) {
-				w.setFocus(id, true)
-			}
-		}
-		if w.revealFocus {
-			w.revealFocus = false
-			if n := f.byID.get(w.focus); n != nil {
+	}
+	w.commitRefFocus(prev, f)
+	if requests := w.scrollAsk; len(requests) > 0 {
+		w.scrollAsk = nil
+		for _, request := range requests {
+			if n := f.byID.get(request.id); n != nil {
 				w.scrollIntoView(n)
+			} else if !request.allowMissing {
+				w.enqueuePostCommitError(fmt.Errorf("ui: ScrollIntoView: %s", f.noElement(request.id)))
 			}
 		}
+	}
+	if id := w.focusWant; id != "" {
+		// The handler that asked for it may have closed the modal.
+		w.focusWant = ""
+		if n := f.byID.get(id); n != nil && !f.blocked(n) {
+			w.setFocus(id, true)
+		}
+	}
+	if w.revealFocus {
+		w.revealFocus = false
+		if n := f.byID.get(w.focus); n != nil {
+			w.scrollIntoView(n)
+		}
+	}
+}
 
-		var pendingHostIMEs []pendingHostIME
-		if hc := w.interact.host.captureID; hc != "" && w.compositedHostForwarder(f.byID.get(hc)) == nil {
-			w.interact.clearHostCapture()
+func (w *windowRuntime) reconcileCommitHostTransient(f *frame) {
+	if hc := w.interact.host.captureID; hc != "" && w.compositedHostForwarder(f.byID.get(hc)) == nil {
+		w.interact.clearHostCapture()
+	}
+	for i, id := range w.interact.host.scrollLatch {
+		if id == "" {
+			continue
 		}
-		for i, id := range w.interact.host.scrollLatch {
-			if id == "" {
-				continue
-			}
-			// prepareHostsInternal replaces the instance on a config change.
-			n, st := f.byID.get(id), w.hosts[id]
-			if w.compositedHostForwarder(n) == nil || st == nil || st.cfg != n.wv.config() {
-				w.interact.host.scrollLatch[i] = ""
-			}
+		// prepareHostsInternal replaces the instance on a config change.
+		n, st := f.byID.get(id), w.hosts[id]
+		if w.compositedHostForwarder(n) == nil || st == nil || st.cfg != n.wv.config() {
+			w.interact.host.scrollLatch[i] = ""
 		}
-		if r := w.tabClose; r.tabsID != "" {
-			w.tabClose = tabCloseRecord{}
-			w.commitTabClose(prev, f, r, &pendingHostIMEs)
-		}
-		if w.focus != "" {
-			if n := f.byID.get(w.focus); n == nil || n.disabled || n.isHidden() || !n.focusable {
-				w.endHostCompositionTo(w.focus, &pendingHostIMEs)
-				next := w.lostCollectionFocus(prev, f)
-				if next == "" {
-					next = w.lostToolbarFocus(prev, f, w.focus)
-				}
-				w.setFocusID(next)
-				w.clearComposition()
-				w.markDirty()
-			} else {
-				if n.list != nil && n.list.grid != nil && n.list.grid.state.editing {
-					// F2 requested a cell which needed to scroll into the published frame.
-					n.list.grid.state.editing = false
-					if cell := f.byID.get(n.list.grid.focusID); cell != nil {
-						w.enterGridCell(cell)
-					}
-				}
-				if cur := f.byID.get(w.focus); cur != nil && !w.composing {
-					w.relocateClippedToolbarFocus(f, cur)
-				}
-			}
-		}
-		w.closeGoneToolbarOverflowMenus(f)
-		if w.menuAfterIME != "" {
-			w.commitMenuFocusAfterIME()
-		}
-		// Focus stays trapped in a modal. The focus ring is shown only when the
-		// modal first appears, not when a click on blank space re-focuses it.
-		w.commitPopoverFocus(prev, f, startFocus)
-		newModal := f.modal != nil && (prev == nil || prev.modal == nil || prev.modal.id != f.modal.id)
-		// Revealing a parent again must not replace its original return target.
-		push := newModal && !slices.ContainsFunc(w.modalFocus, func(r modalReturn) bool { return r.modal == f.modal.id })
-		w.commitModalFocus(f, push, startFocus)
-		// A covered modal may disappear before the top one. Pass its return
-		// target through to the next modal if that one would return into it.
-		for i := 0; i+1 < len(w.modalFocus); {
-			r := w.modalFocus[i]
-			if m := f.byID.get(r.modal); m != nil && m.modal && !m.isHidden() {
-				i++
-				continue
-			}
-			if next := &w.modalFocus[i+1]; next.focus == "" || onOrIn(next.focus, r.modal) {
-				next.focus, next.visible = r.focus, r.visible
-			}
-			w.modalFocus = slices.Delete(w.modalFocus, i, i+1)
-		}
-		if f.modal != nil && (w.focus == "" || f.blocked(f.byID.get(w.focus))) {
-			// A Dialog's buttons take focus only when nothing else in it does.
-			next, def, first := "", "", ""
-			f.eachFocusWith(w.toolbarFocus, func(n *node) bool {
-				if n.dialogButton == dialogExplicitFocus {
-					return true
-				}
-				if first == "" {
-					first = n.id
-				}
-				switch n.dialogButton {
-				case 0:
-					next = n.id
-					return false
-				case 2:
-					if def == "" {
-						def = n.id
-					}
-				}
-				return true
-			})
-			if next == "" {
-				next = def
-			}
-			if next == "" {
-				next = first
-			}
-			// Only a change needs a frame: a modal without focusable elements
-			// would otherwise request frames forever.
-			if next != w.focus {
-				w.endHostCompositionTo(w.focus, &pendingHostIMEs)
-				w.clearComposition()
-				w.setFocusID(next)
-				w.focusVisible = next != "" && newModal
-				w.markDirty()
-			}
-		}
-		w.focusWebDialogs(f)
-		w.focusWebPopups(f, &pendingHostIMEs)
-		if w.focus != "" {
-			w.recordToolbarFocus(f, w.focus)
-		}
-		w.pruneToolbarFocus(f)
-		var pendingHostLeaveID string
-		var pendingHostLeaveSt *hostState
-		if hh := w.interact.host.hoverID; hh != "" && w.compositedHostForwarder(f.byID.get(hh)) == nil {
-			pendingHostLeaveID, pendingHostLeaveSt = w.takeHostHoverLeave()
-		}
-		hostPlan := w.prepareHostsInternal(f)
-		f.hostSpecs = hostPlan.specs
+	}
+}
 
-		// [Boundary 1.2: Read-only captures relying on prev parent chains (before publishVersions)]
-		if w.interact.middlePress != "" {
-			if n := f.byID.get(w.interact.middlePress); n == nil || n.disabled || n.isHidden() || n.isBusy() || n.onMiddle == nil {
-				w.interact.middlePress = ""
-			}
-		}
-		if capID := w.captureID(); capID != "" {
-			var old *node
-			if prev != nil {
-				old = prev.byID.get(capID)
-			}
-			nextNode := f.byID.get(capID)
-			if nextNode == nil || nextNode.disabled || nextNode.isHidden() || nextNode.isBusy() || f.blocked(nextNode) || (old != nil && sliderDragKind(old) != sliderDragKind(nextNode)) {
-				// The press is cancelled: no release will reach the element.
-				frozen, hasFrozen, needDirty, pressPaintID := w.retireCommitInvalidatedCaptureInternal(prev, nextNode, cancelState)
-				if pressPaintID != "" {
-					w.markPaintState(pressPaintID)
-				}
-				if needDirty {
-					w.markDirty()
-				}
-				if hasFrozen {
-					fc := frozen
-					w.postCommit = append(w.postCommit, postCommitEvent{
-						kind:   postCommitDragEnd,
-						id:     capID,
-						frozen: &fc,
-					})
-				} else {
-					w.clearCaptureState(capID)
-				}
-			} else if nextNode.onDrag == nil {
-				if st := w.states[capID]; st != nil {
-					st.clearSliderDrag()
-				}
-			}
-		}
-		w.notifyScroll(prev, f)
-		// Sizes the last build pass could not report before painting.
-		w.reportSizesTo(f.sizeWatch, true)
+func (w *windowRuntime) reconcileCommitFocusAndModal(prev, f *frame, startFocus focusState, pendingHostIMEs *[]pendingHostIME) {
+	if r := w.tabClose; r.tabsID != "" {
+		w.tabClose = tabCloseRecord{}
+		w.commitTabClose(prev, f, r, pendingHostIMEs)
+	}
+	w.reconcileFocusedNode(prev, f, pendingHostIMEs)
+	w.closeGoneToolbarOverflowMenus(f)
+	if w.menuAfterIME != "" {
+		w.commitMenuFocusAfterIME()
+	}
+	// Focus stays trapped in a modal. The focus ring is shown only when the
+	// modal first appears, not when a click on blank space re-focuses it.
+	w.commitPopoverFocus(prev, f, startFocus)
+	newModal := f.modal != nil && (prev == nil || prev.modal == nil || prev.modal.id != f.modal.id)
+	// Revealing a parent again must not replace its original return target.
+	push := newModal && !slices.ContainsFunc(w.modalFocus, func(r modalReturn) bool { return r.modal == f.modal.id })
+	w.commitModalFocus(f, push, startFocus)
+	w.pruneModalFocusStack(f)
+	w.trapModalFocus(f, newModal, pendingHostIMEs)
+	w.focusWebDialogs(f)
+	w.focusWebPopups(f, pendingHostIMEs)
+	if w.focus != "" {
+		w.recordToolbarFocus(f, w.focus)
+	}
+	w.pruneToolbarFocus(f)
+}
 
-		// [Boundary 2: Observable logical publication point]
-		// Until here f and prev each resolve their own parents.
-		w.publishVersions(f)
-		w.repaintBlocked = false
-		w.commitCompTx(f)
-		if t := f.verifyBuild; t != nil {
-			t.views = snapshotVerifyViews(w.views)
+func (w *windowRuntime) reconcileFocusedNode(prev, f *frame, pendingHostIMEs *[]pendingHostIME) {
+	if w.focus == "" {
+		return
+	}
+	n := f.byID.get(w.focus)
+	if n == nil || n.disabled || n.isHidden() || !n.focusable {
+		w.endHostCompositionTo(w.focus, pendingHostIMEs)
+		next := w.lostCollectionFocus(prev, f)
+		if next == "" {
+			next = w.lostToolbarFocus(prev, f, w.focus)
 		}
-		w.publishRefIDs(prev, f)
-		deferred := w.commitPhase&phaseDeferredFrame != 0
-		w.commitPhase &^= phasePrePublish | phaseDeferredFrame
-		if !w.hasRenderSurface() {
-			w.presentScrollbars(f)
+		w.setFocusID(next)
+		w.clearComposition()
+		w.markDirty()
+		return
+	}
+	if n.list != nil && n.list.grid != nil && n.list.grid.state.editing {
+		// F2 requested a cell which needed to scroll into the published frame.
+		n.list.grid.state.editing = false
+		if cell := f.byID.get(n.list.grid.focusID); cell != nil {
+			w.enterGridCell(cell)
 		}
-		for _, group := range settlements {
-			w.app.enqueueSettled(settledEntry{
-				w:      w,
-				target: group.target,
-				owner:  group.owner,
-				fn:     group.fn,
-			})
-		}
+	}
+	if cur := f.byID.get(w.focus); cur != nil && !w.composing {
+		w.relocateClippedToolbarFocus(f, cur)
+	}
+}
 
-		// Outbound platform mirrors and host synchronization (post-publication).
-		if deferred && !w.closed {
-			w.requestPlatformFrame()
-			if w.closed {
-				goto drain
+func (w *windowRuntime) pruneModalFocusStack(f *frame) {
+	// A covered modal may disappear before the top one. Pass its return
+	// target through to the next modal if that one would return into it.
+	for i := 0; i+1 < len(w.modalFocus); {
+		r := w.modalFocus[i]
+		if m := f.byID.get(r.modal); m != nil && m.modal && !m.isHidden() {
+			i++
+			continue
+		}
+		if next := &w.modalFocus[i+1]; next.focus == "" || onOrIn(next.focus, r.modal) {
+			next.focus, next.visible = r.focus, r.visible
+		}
+		w.modalFocus = slices.Delete(w.modalFocus, i, i+1)
+	}
+}
+
+func (w *windowRuntime) pickModalFocusTarget(f *frame) string {
+	// A Dialog's buttons take focus only when nothing else in it does.
+	next, def, first := "", "", ""
+	f.eachFocusWith(w.toolbarFocus, func(n *node) bool {
+		if n.dialogButton == dialogExplicitFocus {
+			return true
+		}
+		if first == "" {
+			first = n.id
+		}
+		switch n.dialogButton {
+		case 0:
+			next = n.id
+			return false
+		case 2:
+			if def == "" {
+				def = n.id
 			}
 		}
-		if w.plat != nil {
-			// A newly attached bridge or a new publication generation needs the
-			// whole tree even when the frame did not change it.
-			if f.ax != nil && (prev == nil || prev.ax == nil || prev.axHash != f.axHash || w.republishAX) {
-				w.plat.SetAccessibility(f.ax)
-				w.republishAX = false
-				if w.closed {
-					goto drain
-				}
-			}
-			w.syncTextInput(f)
-			if w.closed {
-				goto drain
-			}
-			w.syncKeyCapture()
-			if w.closed {
-				goto drain
+		return true
+	})
+	if next != "" {
+		return next
+	}
+	if def != "" {
+		return def
+	}
+	return first
+}
+
+func (w *windowRuntime) trapModalFocus(f *frame, newModal bool, pendingHostIMEs *[]pendingHostIME) {
+	if f.modal == nil || (w.focus != "" && !f.blocked(f.byID.get(w.focus))) {
+		return
+	}
+	next := w.pickModalFocusTarget(f)
+	// Only a change needs a frame: a modal without focusable elements
+	// would otherwise request frames forever.
+	if next == w.focus {
+		return
+	}
+	w.endHostCompositionTo(w.focus, pendingHostIMEs)
+	w.clearComposition()
+	w.setFocusID(next)
+	w.focusVisible = next != "" && newModal
+	w.markDirty()
+}
+
+func (w *windowRuntime) reconcileCommitMiddleAndCapture(prev, f *frame, cancelState *elemState) {
+	if w.interact.middlePress != "" {
+		if n := f.byID.get(w.interact.middlePress); n == nil || n.disabled || n.isHidden() || n.isBusy() || n.onMiddle == nil {
+			w.interact.middlePress = ""
+		}
+	}
+	capID := w.captureID()
+	if capID == "" {
+		return
+	}
+	var old *node
+	if prev != nil {
+		old = prev.byID.get(capID)
+	}
+	nextNode := f.byID.get(capID)
+	invalid := nextNode == nil || nextNode.disabled || nextNode.isHidden() || nextNode.isBusy() ||
+		f.blocked(nextNode) || (old != nil && sliderDragKind(old) != sliderDragKind(nextNode))
+	if !invalid {
+		if nextNode.onDrag == nil {
+			if st := w.states[capID]; st != nil {
+				st.clearSliderDrag()
 			}
 		}
-		if !w.visualStale && !w.platHidden {
-			w.syncTitleBarControls()
-			if w.closed {
-				goto drain
-			}
-		}
-		w.scheduleAnimation(f)
+		return
+	}
+	// The press is cancelled: no release will reach the element.
+	frozen, hasFrozen, needDirty, pressPaintID := w.retireCommitInvalidatedCaptureInternal(prev, nextNode, cancelState)
+	if pressPaintID != "" {
+		w.markPaintState(pressPaintID)
+	}
+	if needDirty {
+		w.markDirty()
+	}
+	if hasFrozen {
+		fc := frozen
+		w.postCommit = append(w.postCommit, postCommitEvent{
+			kind:   postCommitDragEnd,
+			id:     capID,
+			frozen: &fc,
+		})
+		return
+	}
+	w.clearCaptureState(capID)
+}
+
+func (w *windowRuntime) commitBoundary2PublishAndOutbound(prev, f *frame, st commitBoundaryState) {
+	// [Boundary 2: Observable logical publication point]
+	// Until here f and prev each resolve their own parents.
+	w.publishVersions(f)
+	w.repaintBlocked = false
+	w.commitCompTx(f)
+	if t := f.verifyBuild; t != nil {
+		t.views = snapshotVerifyViews(w.views)
+	}
+	w.publishRefIDs(prev, f)
+	deferred := w.commitPhase&phaseDeferredFrame != 0
+	w.commitPhase &^= phasePrePublish | phaseDeferredFrame
+	if !w.hasRenderSurface() {
+		w.presentScrollbars(f)
+	}
+	for _, group := range st.settlements {
+		w.app.enqueueSettled(settledEntry{
+			w:      w,
+			target: group.target,
+			owner:  group.owner,
+			fn:     group.fn,
+		})
+	}
+	w.commitOutboundMirrors(prev, f, st, deferred)
+}
+
+func (w *windowRuntime) commitOutboundMirrors(prev, f *frame, st commitBoundaryState, deferred bool) {
+	// Outbound platform mirrors and host synchronization (post-publication).
+	if deferred && !w.closed {
+		w.requestPlatformFrame()
 		if w.closed {
-			goto drain
+			return
 		}
-		if pendingHostLeaveID != "" && pendingHostLeaveSt != nil && w.plat != nil &&
-			!w.closedHosts[pendingHostLeaveID] && w.hosts[pendingHostLeaveID] == pendingHostLeaveSt && w.hostIsComposited(platform.HostWebView) {
-			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
-				fwd.HostPointer(pendingHostLeaveID, platform.PointerEvent{Kind: platform.PointerLeave})
-				if w.closed {
-					goto drain
-				}
-			}
-		}
-		for _, ime := range pendingHostIMEs {
-			if w.plat == nil {
-				break
-			}
-			if ime.st == nil || w.closedHosts[ime.id] || w.hosts[ime.id] != ime.st || !w.hostIsComposited(platform.HostWebView) {
-				continue
-			}
-			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
-				fwd.HostIME(ime.id, ime.ev)
-				if w.closed {
-					goto drain
-				}
-			}
-		}
-		if w.hosts != nil || hostPlan.hasRecreated || len(hostPlan.specs) > 0 || len(w.lastHosts) > 0 {
-			w.executeHostCommitPlan(f, hostPlan)
-			if w.closed {
-				goto drain
-			}
-		}
-		// Content may have moved under a still pointer (scrolling, layout):
-		// refresh hover so styles, cursor and tooltips follow. A press keeps
-		// its hover but still updates the cursor, so an ActiveStyle cursor
-		// (CursorGrabbing) shows before the pointer moves.
-		if w.interact.pointerIn && w.interact.scroll.id == "" {
-			if w.captureID() == "" && !w.interact.hasActiveHostCapture() {
-				w.updateHover(f, w.interact.pointerPos)
-			} else {
-				hit := f.hitTest(w.interact.pointerPos)
-				if hc := w.interact.host.captureID; hc != "" {
-					if cn := f.byID.get(hc); cn != nil && w.compositedHostForwarder(cn) != nil {
-						hit = cn
-					}
-				}
-				w.updateCursor(f, hit)
-			}
-			if w.closed {
-				goto drain
-			}
-		}
-		w.commitSourceImages(f, prev)
-		w.commitVectorIcons(f, prev)
 	}
+	if w.plat != nil {
+		// A newly attached bridge or a new publication generation needs the
+		// whole tree even when the frame did not change it.
+		if f.ax != nil && (prev == nil || prev.ax == nil || prev.axHash != f.axHash || w.republishAX) {
+			w.plat.SetAccessibility(f.ax)
+			w.republishAX = false
+			if w.closed {
+				return
+			}
+		}
+		w.syncTextInput(f)
+		if w.closed {
+			return
+		}
+		w.syncKeyCapture()
+		if w.closed {
+			return
+		}
+	}
+	if !w.visualStale && !w.platHidden {
+		w.syncTitleBarControls()
+		if w.closed {
+			return
+		}
+	}
+	w.scheduleAnimation(f)
+	if w.closed {
+		return
+	}
+	if w.commitPendingHostNotifications(st.pendingHostLeaveID, st.pendingHostLeaveSt, st.pendingHostIMEs) {
+		return
+	}
+	if w.hosts != nil || st.hostPlan.hasRecreated || len(st.hostPlan.specs) > 0 || len(w.lastHosts) > 0 {
+		w.executeHostCommitPlan(f, st.hostPlan)
+		if w.closed {
+			return
+		}
+	}
+	w.refreshHoverAfterCommit(f)
+	if w.closed {
+		return
+	}
+	w.commitSourceImages(f, prev)
+	w.commitVectorIcons(f, prev)
+}
 
-drain:
-	// [Boundary 3: Side-effect drain -> anti-oscillation -> phaseIdle -> resolveWaiters]
-	w.drainPostCommit()
-	if prevPhase != phaseIdle {
-		clear(w.postCommit)
-		w.postCommit = savedPostCommit
-		w.commitPhase = prevPhase
-		w.postCommitFocusDepth = prevDepth
+func (w *windowRuntime) commitPendingHostNotifications(leaveID string, leaveSt *hostState, imes []pendingHostIME) bool {
+	if w.plat == nil {
+		return false
 	}
-	finished = true
+	fwd, ok := w.plat.(platform.HostInputForwarder)
+	if !ok {
+		return false
+	}
+	if leaveID != "" && leaveSt != nil && !w.closedHosts[leaveID] &&
+		w.hosts[leaveID] == leaveSt && w.hostIsComposited(platform.HostWebView) {
+		fwd.HostPointer(leaveID, platform.PointerEvent{Kind: platform.PointerLeave})
+		if w.closed {
+			return true
+		}
+	}
+	for _, ime := range imes {
+		if ime.st == nil || w.closedHosts[ime.id] || w.hosts[ime.id] != ime.st || !w.hostIsComposited(platform.HostWebView) {
+			continue
+		}
+		fwd.HostIME(ime.id, ime.ev)
+		if w.closed {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *windowRuntime) refreshHoverAfterCommit(f *frame) {
+	// Content may have moved under a still pointer (scrolling, layout):
+	// refresh hover so styles, cursor and tooltips follow. A press keeps
+	// its hover but still updates the cursor, so an ActiveStyle cursor
+	// (CursorGrabbing) shows before the pointer moves.
+	if !w.interact.pointerIn || w.interact.scroll.id != "" {
+		return
+	}
+	if w.captureID() == "" && !w.interact.hasActiveHostCapture() {
+		w.updateHover(f, w.interact.pointerPos)
+		return
+	}
+	hit := f.hitTest(w.interact.pointerPos)
+	if hc := w.interact.host.captureID; hc != "" {
+		if cn := f.byID.get(hc); cn != nil && w.compositedHostForwarder(cn) != nil {
+			hit = cn
+		}
+	}
+	w.updateCursor(f, hit)
+}
+
+func (w *windowRuntime) finishCommittedFrame(f *frame, prevPhase uint8) {
 	if w.trayPanel != nil {
 		w.trayPanel.noteCommittedFitHeight(f)
 	}
-	if prevPhase == phaseIdle {
-		if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
-			w.runInputSafeExit()
-		} else {
-			w.resolveWaiters()
-		}
+	if prevPhase != phaseIdle {
+		return
 	}
+	if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
+		w.runInputSafeExit()
+		return
+	}
+	w.resolveWaiters()
 }
 
 type textInputSyncState struct {

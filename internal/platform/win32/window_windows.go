@@ -184,6 +184,12 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 		}
 		restorePlan, hasRestorePos = w.applyRestorePlacementBeforeShow(w.pendingPlacement, false)
 	} else {
+		if parent != nil && opts.Modal == platform.WindowModalityWindow {
+			w.restoreMinimizedOwners()
+			if w.closed {
+				return nil, errors.New("win32: window closed while opening")
+			}
+		}
 		restorePlan, hasRestorePos = w.applyRestorePlacementBeforeShow(opts.Placement, false)
 	}
 	r := clientRect(hwnd)
@@ -521,9 +527,9 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		w.completeNCDestroy(hwnd)
 		return 0
 	case wmSetCursor:
-		if win32ShouldBounceModalCursor(w.modalBlocked, w.p.dialog != 0, lParam) {
+		if win32ShouldBounceModalCursor(w.modalBlocked, w.ownsDialogOwner(), lParam) {
 			w.p.Post(func() {
-				if !w.closed && !w.destroyed && w.modalBlocked && w.p.dialog == 0 {
+				if w.isLive() && w.modalBlocked && !w.ownsDialogOwner() {
 					w.bounceModalClick()
 				}
 			})
@@ -567,10 +573,20 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		// Alt and F10 activate an installed menu bar. Alt+Space opens
 		// the system menu even on windows without a bar.
 		command := wParam & 0xfff0
+		if w.modalBlocked {
+			switch command {
+			case scMinimize, scMaximize, scMove, scSize:
+				return 0
+			case scRestore:
+				if call(procIsZoomed, w.hwnd) != 0 {
+					return 0
+				}
+			}
+		}
 		if command == scMaximize && !w.canMaximize() {
 			return 0
 		}
-		if command == scMinimize && (w.modalBlocked || w.style&wsMinimizeBox == 0) {
+		if command == scMinimize && w.style&wsMinimizeBox == 0 {
 			return 0
 		}
 		if command == scKeyMenu || command == scMouseMenu {
@@ -1283,8 +1299,8 @@ func (w *window) Activate() {
 	if w.closed {
 		return
 	}
-	if w.modality == platform.WindowModalityWindow {
-		w.restoreMinimizedModalAncestors()
+	if w.parent != nil {
+		w.restoreMinimizedOwners()
 		if w.closed {
 			return
 		}
@@ -1374,6 +1390,10 @@ func (w *window) Hide() {
 	if !initializing {
 		w.refreshPlacement()
 	}
+	w.restoreOwnerFocusBeforeHide(w.parent)
+	if w.closed || w.hidden {
+		return
+	}
 	call(procShowWindow, w.hwnd, swHide)
 	if !w.closed {
 		w.hidden = true
@@ -1435,6 +1455,9 @@ func (w *window) Close() {
 	w.p.enterUI()
 	w.h.Closed()
 	w.p.leaveUI()
+	if w.p.dialog != 0 && w.p.dialogOwner == w.hwnd {
+		w.p.dialog.closeDialog()
+	}
 	w.destroyPending = true
 	if !w.destroyed {
 		w.p.trackPendingDestroy(w)
@@ -1484,8 +1507,13 @@ func (w *window) completeNCDestroy(hwnd uintptr) {
 
 const maxDestroyWindowRetries = 8
 
+func (w *window) canDestroyNow() bool {
+	return w != nil && w.p != nil && !w.destroyed && !w.destroying && w.destroyPending &&
+		w.p.menuWindow != w && w.destroyHolds.Load() == 0 && !w.hasClosingChildPendingDestroy()
+}
+
 func (w *window) finishDestroy() bool {
-	if w == nil || w.p == nil || w.destroyed || w.destroying || !w.destroyPending || w.p.menuWindow == w || w.destroyHolds.Load() != 0 {
+	if !w.canDestroyNow() {
 		return false
 	}
 	p := w.p
@@ -1498,9 +1526,6 @@ func (w *window) finishDestroy() bool {
 		p.untrackPendingDestroy(w)
 		delete(p.windows, w.hwnd)
 		p.order = slices.DeleteFunc(p.order, func(o *window) bool { return o == w })
-		return false
-	}
-	if w.hasClosingChildPendingDestroy() {
 		return false
 	}
 	hwnd := w.hwnd

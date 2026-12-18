@@ -202,29 +202,83 @@ func TestWin32ResolveParentCenteredPlan(t *testing.T) {
 	})
 }
 
+func TestWin32ParentPlacementTarget(t *testing.T) {
+	displays := []win32Display{
+		{
+			device:  `\\.\DISPLAY1`,
+			primary: true,
+			bounds:  rect{0, 0, 1920, 1080},
+			work:    rect{0, 0, 1920, 1040},
+			dpi:     96,
+		},
+		{
+			device: `\\.\DISPLAY2`,
+			bounds: rect{1920, 0, 3840, 1080},
+			work:   rect{1920, 40, 3840, 1080},
+			dpi:    144,
+		},
+	}
+
+	t.Run("resolves secondary monitor and converts workspace rect to screen coords", func(t *testing.T) {
+		// Workspace coordinates shift by -(work.top - bounds.top) = -40 on DISPLAY2.
+		wsPos := rect{2100, 100, 2900, 600}
+		mon, anchor, ok := win32ParentPlacementTarget(wsPos, displays, 96)
+		if !ok {
+			t.Fatal("win32ParentPlacementTarget returned ok=false")
+		}
+		if mon.device != `\\.\DISPLAY2` || mon.dpi != 144 {
+			t.Fatalf("mon = %+v, want DISPLAY2 at 144 DPI", mon)
+		}
+		wantAnchor := rect{2100, 140, 2900, 640}
+		if anchor != wantAnchor {
+			t.Fatalf("anchor = %+v, want %+v", anchor, wantAnchor)
+		}
+	})
+
+	t.Run("rejects empty rect or empty displays and falls back zero DPI", func(t *testing.T) {
+		if _, _, ok := win32ParentPlacementTarget(rect{10, 10, 10, 20}, displays, 96); ok {
+			t.Fatal("empty rect unexpectedly succeeded")
+		}
+		if _, _, ok := win32ParentPlacementTarget(rect{0, 0, 400, 300}, nil, 96); ok {
+			t.Fatal("empty displays unexpectedly succeeded")
+		}
+		zeroDPI := []win32Display{{device: `\\.\DISPLAY1`, primary: true, bounds: rect{0, 0, 1280, 720}, work: rect{0, 0, 1280, 680}}}
+		mon, _, ok := win32ParentPlacementTarget(rect{100, 100, 500, 400}, zeroDPI, 120)
+		if !ok || mon.dpi != 120 {
+			t.Fatalf("fallback DPI = (%+v, %v), want 120", mon, ok)
+		}
+		mon96, _, ok := win32ParentPlacementTarget(rect{100, 100, 500, 400}, zeroDPI, 0)
+		if !ok || mon96.dpi != 96 {
+			t.Fatalf("default DPI = (%+v, %v), want 96", mon96, ok)
+		}
+	})
+}
+
 func win32CursorLParam(hit int16, msg uint32) uintptr {
 	return uintptr(msg)<<16 | uintptr(uint16(hit))
 }
 
 func TestWin32ShouldBounceModalCursor(t *testing.T) {
 	cases := []struct {
-		name         string
-		modalBlocked bool
-		dialogActive bool
-		lParam       uintptr
-		want         bool
+		name              string
+		modalBlocked      bool
+		ownedDialogActive bool
+		lParam            uintptr
+		want              bool
 	}{
 		{"blocked client left down", true, false, win32CursorLParam(htError, wmLButtonDown), true},
 		{"blocked non-client left down", true, false, win32CursorLParam(htError, wmNCLButtonDown), true},
+		{"blocked non-client left double click", true, false, win32CursorLParam(htError, wmNCLButtonDblClk), true},
 		{"not modal blocked", false, false, win32CursorLParam(htError, wmLButtonDown), false},
-		{"native file dialog active", true, true, win32CursorLParam(htError, wmLButtonDown), false},
+		{"native file dialog active on branch", true, true, win32CursorLParam(htError, wmLButtonDown), false},
+		{"native file dialog suppresses nc double click", true, true, win32CursorLParam(htError, wmNCLButtonDblClk), false},
 		{"hit client instead of error", true, false, win32CursorLParam(1, wmLButtonDown), false},
 		{"mouse move on disabled window", true, false, win32CursorLParam(htError, 0x0200), false},
 		{"right button down ignored", true, false, win32CursorLParam(htError, 0x0204), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := win32ShouldBounceModalCursor(tc.modalBlocked, tc.dialogActive, tc.lParam); got != tc.want {
+			if got := win32ShouldBounceModalCursor(tc.modalBlocked, tc.ownedDialogActive, tc.lParam); got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})

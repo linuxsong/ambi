@@ -7,9 +7,10 @@ import (
 )
 
 const (
-	htError         int16  = -2
-	wmNCLButtonDown uint32 = 0x00a1
-	wmLButtonDown   uint32 = 0x0201
+	htError           int16  = -2
+	wmNCLButtonDown   uint32 = 0x00a1
+	wmNCLButtonDblClk uint32 = 0x00a3
+	wmLButtonDown     uint32 = 0x0201
 )
 
 var (
@@ -80,16 +81,36 @@ func win32CenterRectOverParent(outerW, outerH int32, anchor rect, hasAnchor bool
 
 // win32ShouldBounceModalCursor reports whether WM_SETCURSOR's lParam represents
 // a primary mouse click on a disabled window blocked by an in-process modal
-// window (while no native COM file modal dialog owns input).
-func win32ShouldBounceModalCursor(modalBlocked, dialogActive bool, lParam uintptr) bool {
-	if !modalBlocked || dialogActive {
+// window (while no native COM file modal dialog owns input on its branch).
+func win32ShouldBounceModalCursor(modalBlocked, ownedDialogActive bool, lParam uintptr) bool {
+	if !modalBlocked || ownedDialogActive {
 		return false
 	}
 	if int16(lParam&0xffff) != htError {
 		return false
 	}
 	msg := uint32(lParam >> 16 & 0xffff)
-	return msg == wmLButtonDown || msg == wmNCLButtonDown
+	return msg == wmLButtonDown || msg == wmNCLButtonDown || msg == wmNCLButtonDblClk
+}
+
+// win32ParentPlacementTarget resolves the monitor and screen-space anchor rect
+// from a minimized or off-screen parent's workspace normalPosition.
+func win32ParentPlacementTarget(normalPos rect, displays []win32Display, fallbackDPI uint32) (win32Display, rect, bool) {
+	if normalPos.width() <= 0 || normalPos.height() <= 0 || len(displays) == 0 {
+		return win32Display{}, rect{}, false
+	}
+	idx := win32BestDisplayIndexForWorkspaceRect(normalPos, displays)
+	if idx < 0 || idx >= len(displays) {
+		return win32Display{}, rect{}, false
+	}
+	mon := displays[idx]
+	if mon.dpi == 0 {
+		mon.dpi = fallbackDPI
+	}
+	if mon.dpi == 0 {
+		mon.dpi = 96
+	}
+	return mon, win32WorkspaceToScreen(normalPos, mon.bounds, mon.work), true
 }
 
 // win32ResolveParentCenteredPlan builds a first-show placement plan centered

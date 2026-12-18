@@ -180,6 +180,217 @@ func TestWin32OwnerDialogAndUtilityWindowBehaviors(t *testing.T) {
 		})
 		h.do(func() { hiddenModal.Close() })
 		h.waitFor("hiddenModal destroyed", func() bool { return hiddenModal.destroyed })
+
+		// 6. Non-modal owned child restores minimized owner on Activate without revealing hidden ancestors.
+		ownedRestore := h.open(platform.WindowOptions{
+			Title: "Owned Restore", Width: 240, Height: 160, Parent: parent, Kind: platform.WindowKindUtility,
+		}, &recorder{})
+		h.do(func() { parent.Minimize() })
+		h.waitFor("parent minimized before non-modal Activate", func() bool {
+			return call(procIsIconic, parent.hwnd) != 0
+		})
+		h.activate(ownedRestore)
+		h.waitFor("non-modal owned Activate restored minimized parent", func() bool {
+			return call(procIsIconic, parent.hwnd) == 0 && holdsForeground(ownedRestore)
+		})
+		h.do(func() { ownedRestore.Close() })
+		h.waitFor("ownedRestore destroyed", func() bool { return ownedRestore.destroyed })
+
+		// Hidden ancestor stays hidden when a child activates.
+		hiddenRoot := h.open(platform.WindowOptions{Title: "Hidden Root", Width: 300, Height: 200, Hidden: true}, &recorder{})
+		childOfHidden := h.open(platform.WindowOptions{Title: "Child Of Hidden", Width: 220, Height: 140, Parent: hiddenRoot}, &recorder{})
+		h.activate(childOfHidden)
+		h.do(func() {
+			if !hiddenRoot.hidden || call(procIsWindowVisible, hiddenRoot.hwnd) != 0 {
+				h.t.Errorf("hidden ancestor was revealed by child Activate")
+			}
+			childOfHidden.Close()
+			hiddenRoot.Close()
+		})
+		h.waitFor("hiddenRoot tree destroyed", func() bool { return childOfHidden.destroyed && hiddenRoot.destroyed })
+
+		// 7. Root -> MidNone -> M1(WindowModalityWindow): bounce (including WM_NCLBUTTONDBLCLK) and minimize wake cross non-modal intermediate.
+		h.activate(parent)
+		midNone := h.open(platform.WindowOptions{Title: "Mid None", Width: 360, Height: 240, Parent: parent}, &recorder{})
+		h.place(midNone, 220, 160)
+		h.activate(midNone)
+		deepModal := h.open(platform.WindowOptions{
+			Title: "Deep Modal", Width: 220, Height: 140,
+			Parent: midNone, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+		}, &recorder{})
+		h.do(func() {
+			parent.SetModalBlocked(true)
+			midNone.SetModalBlocked(true)
+		})
+		h.activate(deepModal)
+
+		distractor := h.open(platform.WindowOptions{Title: "Distractor", Width: 200, Height: 140}, &recorder{})
+		h.place(distractor, 740, 120)
+		h.activate(distractor)
+		h.do(func() {
+			sendMessage(parent.hwnd, wmSetCursor, parent.hwnd, win32CursorLParam(htError, wmNCLButtonDblClk))
+		})
+		h.waitFor("Root -> MidNone -> M1 double-click bounce reactivates deepModal", func() bool {
+			return holdsForeground(deepModal)
+		})
+		h.do(func() { distractor.Close() })
+		h.waitFor("distractor destroyed", func() bool { return distractor.destroyed })
+
+		h.do(func() {
+			parent.SetModalBlocked(false)
+			midNone.SetModalBlocked(false)
+			parent.Minimize()
+		})
+		h.waitFor("parent minimized for multi-hop owner wake", func() bool {
+			return call(procIsIconic, parent.hwnd) != 0
+		})
+		h.activate(deepModal)
+		h.waitFor("deepModal Activate restored root across MidNone", func() bool {
+			return call(procIsIconic, parent.hwnd) == 0 && holdsForeground(deepModal)
+		})
+		h.do(func() {
+			deepModal.Close()
+			midNone.Close()
+		})
+		h.waitFor("deepModal and midNone destroyed", func() bool { return deepModal.destroyed && midNone.destroyed })
+
+		// 8. Non-hidden WindowModalityWindow opened while owner is minimized restores owner during NewWindow.
+		h.activate(parent)
+		h.do(func() { parent.Minimize() })
+		h.waitFor("parent minimized before visible modal NewWindow", func() bool {
+			return call(procIsIconic, parent.hwnd) != 0
+		})
+		visibleModal := h.open(platform.WindowOptions{
+			Title: "Visible Modal Wake", Width: 240, Height: 150,
+			Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+		}, &recorder{})
+		h.waitFor("non-hidden modal NewWindow restored minimized parent", func() bool {
+			return call(procIsIconic, parent.hwnd) == 0 && call(procIsWindowVisible, visibleModal.hwnd) != 0
+		})
+		h.do(func() { visibleModal.Close() })
+		h.waitFor("visibleModal destroyed", func() bool { return visibleModal.destroyed })
+
+		// 9. Dual sibling modals under one owner: closing top sibling transfers focus to remaining sibling.
+		h.activate(parent)
+		sib1 := h.open(platform.WindowOptions{
+			Title: "Sibling Modal 1", Width: 260, Height: 160,
+			Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+		}, &recorder{})
+		sib2 := h.open(platform.WindowOptions{
+			Title: "Sibling Modal 2", Width: 220, Height: 140,
+			Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+		}, &recorder{})
+		h.do(func() { parent.SetModalBlocked(true) })
+		h.activate(sib2)
+		h.do(func() { sib2.Close() })
+		h.waitFor("closing sib2 hands foreground to remaining sib1 while parent stays disabled", func() bool {
+			return sib2.destroyed && holdsForeground(sib1) && call(procIsWindowEnabled, parent.hwnd) == 0
+		})
+		h.do(func() {
+			parent.SetModalBlocked(false)
+			sib1.Close()
+		})
+		h.waitFor("closing sib1 returns foreground to parent", func() bool {
+			return sib1.destroyed && holdsForeground(parent)
+		})
+
+		// 10. Focused child Hide() hands foreground to direct visible owner, or skips hidden mid to root ancestor.
+		hideChild := h.open(platform.WindowOptions{Title: "Hide Child", Width: 240, Height: 150, Parent: parent}, &recorder{})
+		h.activate(hideChild)
+		h.do(func() { hideChild.Hide() })
+		h.waitFor("Hide hands foreground directly to parent", func() bool {
+			return hideChild.hidden && holdsForeground(parent)
+		})
+		h.do(func() { hideChild.Close() })
+		h.waitFor("hideChild destroyed", func() bool { return hideChild.destroyed })
+
+		midHide := h.open(platform.WindowOptions{Title: "Hidden Mid", Width: 260, Height: 160, Parent: parent, Hidden: true}, &recorder{})
+		leafHide := h.open(platform.WindowOptions{Title: "Leaf Hide", Width: 220, Height: 140, Parent: midHide}, &recorder{})
+		h.activate(leafHide)
+		h.do(func() { leafHide.Hide() })
+		h.waitFor("Hide skips hidden mid ancestor and hands foreground to parent", func() bool {
+			return leafHide.hidden && holdsForeground(parent)
+		})
+		h.do(func() {
+			leafHide.Close()
+			midHide.Close()
+		})
+		h.waitFor("leafHide and midHide destroyed", func() bool { return leafHide.destroyed && midHide.destroyed })
+	})
+}
+
+func TestWin32ModalBlockedStateAndMenuGuards(t *testing.T) {
+	runHarness(t, func(h *harness) {
+		h.useLayout(layoutUS)
+		w := h.open(platform.WindowOptions{
+			Title: "Guarded Owner", Width: 480, Height: 320, Resizable: true,
+			TitleBar: platform.TitleBarOverlay,
+		}, &recorder{})
+		h.place(w, 140, 120)
+		h.activate(w)
+
+		// Open system menu on overlay title bar, then verify SetModalBlocked(true) ends it.
+		h.do(func() { w.TitleBarGesture(platform.TitleBarSecondaryClick, 24, 12) })
+		h.waitFor("overlay system menu active", func() bool {
+			return h.p.menuWindow == w
+		})
+		h.do(func() { w.SetModalBlocked(true) })
+		h.waitFor("SetModalBlocked(true) closed native menu", func() bool {
+			return h.p.menuWindow == nil && !h.menuMode()
+		})
+
+		// While modalBlocked, menu opening, maximize, toggle, move/size, and entering full-screen are blocked.
+		h.do(func() {
+			if w.canOpenMenu() {
+				h.t.Errorf("canOpenMenu() = true while modalBlocked")
+			}
+			w.SetMaximized(true)
+			w.ToggleMaximize()
+			sendMessage(w.hwnd, wmSysCommand, scMaximize, 0)
+			if got := w.State(); got != platform.WindowStateNormal {
+				h.t.Errorf("State() after blocked maximize attempts = %v, want Normal", got)
+			}
+			w.SetFullScreen(true)
+			if got := w.State(); got != platform.WindowStateNormal {
+				h.t.Errorf("State() after blocked SetFullScreen(true) = %v, want Normal", got)
+			}
+		})
+
+		// Maximized window blocked by modal must reject SetMaximized(false) and SC_RESTORE.
+		h.do(func() {
+			w.SetModalBlocked(false)
+			w.SetMaximized(true)
+		})
+		h.waitFor("window maximized before blocking", func() bool {
+			return w.State() == platform.WindowStateMaximized
+		})
+		h.do(func() {
+			w.SetModalBlocked(true)
+			w.SetMaximized(false)
+			sendMessage(w.hwnd, wmSysCommand, scRestore, 0)
+			if got := w.State(); got != platform.WindowStateMaximized {
+				h.t.Errorf("blocked maximized window changed state to %v, want Maximized", got)
+			}
+			w.SetModalBlocked(false)
+			w.SetMaximized(false)
+		})
+		h.waitFor("window restored to Normal", func() bool {
+			return w.State() == platform.WindowStateNormal
+		})
+
+		// Full-screen window blocked by modal must still permit SetFullScreen(false).
+		h.do(func() { w.SetFullScreen(true) })
+		h.waitFor("window entered FullScreen", func() bool {
+			return w.State() == platform.WindowStateFullScreen
+		})
+		h.do(func() {
+			w.SetModalBlocked(true)
+			w.SetFullScreen(false)
+		})
+		h.waitFor("SetFullScreen(false) succeeded while modalBlocked", func() bool {
+			return w.State() == platform.WindowStateNormal
+		})
+		h.do(func() { w.SetModalBlocked(false) })
 	})
 }
 
@@ -237,6 +448,63 @@ func TestWin32FileDialogExplicitParentBinding(t *testing.T) {
 		h.waitFor("w1 enabled and active after SaveFile closes", func() bool {
 			return call(procIsWindowEnabled, w1.hwnd) != 0 &&
 				(holdsForeground(w1) || onWine())
+		})
+
+		// Unrelated COM file dialog on w2 must not suppress modal bounce on w1 -> modal1.
+		modal1 := h.open(platform.WindowOptions{
+			Title: "Doc 1 Modal", Width: 220, Height: 140,
+			Parent: w1, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+		}, &recorder{})
+		h.do(func() { w1.SetModalBlocked(true) })
+		h.activate(w2)
+		bc := h.openFiles(platform.OpenOptions{Title: "Doc 2 Dialog", Parent: w2})
+		h.waitWindow("doc2 open dialog", classDialog, w2.hwnd)
+		h.do(func() {
+			if w1.ownsDialogOwner() {
+				h.t.Errorf("w1 reported ownsDialogOwner=true for w2's file dialog")
+			}
+			sendMessage(w1.hwnd, wmSetCursor, w1.hwnd, win32CursorLParam(htError, wmLButtonDown))
+		})
+		h.waitFor("modal1 reactivated despite unrelated file dialog on w2", func() bool {
+			return holdsForeground(modal1)
+		})
+		h.dialogDo(func(d comObject) { d.closeDialog() })
+		if r := h.result(bc); r.err != nil {
+			t.Fatalf("doc2 OpenFiles cancel err = %v", r.err)
+		}
+		h.do(func() {
+			w1.SetModalBlocked(false)
+			modal1.Close()
+		})
+		h.waitFor("modal1 destroyed", func() bool { return modal1.destroyed })
+
+		// Parent==nil fallback must not attach a file dialog to a modalBlocked active window.
+		h.activate(w1)
+		h.do(func() { w1.SetModalBlocked(true) })
+		nc := h.openFiles(platform.OpenOptions{Title: "Fallback Unbound"})
+		nilDlg := h.waitWindow("fallback open dialog", classDialog, 0)
+		h.do(func() {
+			if got := call(procGetWindow, nilDlg, gwOwner); got == w1.hwnd {
+				h.t.Errorf("Parent==nil dialog attached to modalBlocked w1 %#x", w1.hwnd)
+			}
+		})
+		h.dialogDo(func(d comObject) { d.closeDialog() })
+		if r := h.result(nc); r.err != nil {
+			t.Fatalf("fallback OpenFiles cancel err = %v", r.err)
+		}
+		h.do(func() { w1.SetModalBlocked(false) })
+
+		// Closing an owner directly while a COM file dialog is bound to it cancels the dialog cleanly.
+		wClose := h.open(platform.WindowOptions{Title: "Closing Owner", Width: 300, Height: 200}, &recorder{})
+		h.activate(wClose)
+		cc := h.openFiles(platform.OpenOptions{Title: "Close Bound", Parent: wClose})
+		h.waitWindow("closing-owner dialog", classDialog, wClose.hwnd)
+		h.do(func() { wClose.Close() })
+		if r := h.result(cc); r.paths != nil || r.err != nil {
+			t.Fatalf("owner-close file dialog = (%q, %v), want canceled nil", r.paths, r.err)
+		}
+		h.waitFor("wClose destroyed after closing with active dialog", func() bool {
+			return wClose.destroyed
 		})
 	})
 }

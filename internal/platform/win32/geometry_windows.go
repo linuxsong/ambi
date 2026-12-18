@@ -97,7 +97,7 @@ func (w *window) State() platform.WindowState {
 
 // SetMaximized implements platform.GeometryWindow.
 func (w *window) SetMaximized(maximized bool) {
-	if w.closed || w.panel != nil || w.hidden || w.currentState() == platform.WindowStateMinimized {
+	if w.closed || w.panel != nil || w.hidden || w.modalBlocked || w.currentState() == platform.WindowStateMinimized {
 		return
 	}
 	if maximized {
@@ -132,7 +132,7 @@ func (w *window) SetFullScreen(fullScreen bool) {
 		return
 	}
 	if fullScreen {
-		if !w.canFullScreen() || w.geomPhase.fullScreenStyleActive() {
+		if w.modalBlocked || !w.canFullScreen() || w.geomPhase.fullScreenStyleActive() {
 			return
 		}
 		if w.geomPhase.exitingFullScreen() {
@@ -252,7 +252,7 @@ func (w *window) applyRestorePlacementBeforeShow(placementStr string, keepExisti
 		displays, w.dpi, w.outerForDPI,
 	)
 	if !plan.hasPosition && !w.hidden && !keepExistingPos && w.parent != nil {
-		if mon, anchor, hasAnchor, ok := w.parentCenterMonitorAndAnchor(); ok {
+		if mon, anchor, hasAnchor, ok := w.parentCenterMonitorAndAnchor(displays); ok {
 			plan = win32ResolveParentCenteredPlan(
 				w.normalWidth, w.normalHeight,
 				w.minWidth, w.minHeight, w.maxWidth, w.maxHeight,

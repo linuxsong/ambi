@@ -252,7 +252,6 @@ const (
 	wmNCActivate                  = 0x0086
 	wmNCMouseMove                 = 0x00a0
 	wmNCLButtonUp                 = 0x00a2
-	wmNCLButtonDblClk             = 0x00a3
 	wmNCRButtonDown               = 0x00a4
 	wmNCRButtonUp                 = 0x00a5
 	wmNCRButtonDblClk             = 0x00a6

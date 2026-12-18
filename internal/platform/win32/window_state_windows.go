@@ -8,7 +8,7 @@ func (w *window) Minimize() {
 }
 
 func (w *window) ToggleMaximize() {
-	if w.closed || w.hidden || w.geomPhase.fullScreenStyleActive() || !w.canMaximize() || call(procIsIconic, w.hwnd) != 0 {
+	if w.closed || w.hidden || w.modalBlocked || w.geomPhase.fullScreenStyleActive() || !w.canMaximize() || call(procIsIconic, w.hwnd) != 0 {
 		return
 	}
 	w.SetMaximized(call(procIsZoomed, w.hwnd) == 0)

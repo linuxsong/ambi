@@ -13,12 +13,24 @@ import (
 
 var _ platform.ModalWindow = (*window)(nil)
 
+func (w *window) isLive() bool {
+	return w != nil && !w.closed && !w.destroyed
+}
+
+func (w *window) isLiveVisible() bool {
+	return w.isLive() && !w.hidden
+}
+
+func (w *window) isLiveRegular() bool {
+	return w.isLive() && w.panel == nil
+}
+
 func validateWindowParent(p *plat, parent platform.Window) (*window, error) {
 	if parent == nil {
 		return nil, nil
 	}
 	pw, ok := parent.(*window)
-	if !ok || pw == nil || pw.p != p || pw.closed || pw.destroyed || pw.hwnd == 0 || pw.panel != nil {
+	if !ok || !pw.isLiveRegular() || pw.p != p || pw.hwnd == 0 {
 		return nil, errors.New("win32: invalid or closed parent window")
 	}
 	return pw, nil
@@ -48,6 +60,25 @@ func (w *window) isDescendantOf(anc *window) bool {
 	for cur, steps := w.parent, 0; cur != nil && steps < 1024; cur, steps = cur.parent, steps+1 {
 		if cur == anc {
 			return true
+		}
+	}
+	return false
+}
+
+func (w *window) isSelfOrDescendantOf(anc *window) bool {
+	return w != nil && anc != nil && (w == anc || w.isDescendantOf(anc))
+}
+
+func (w *window) hasHiddenModalAncestor() bool {
+	if w == nil {
+		return false
+	}
+	for p, steps := w.parent, 0; p != nil && steps < 1024; p, steps = p.parent, steps+1 {
+		if p.hidden {
+			return true
+		}
+		if p.modality != platform.WindowModalityWindow {
+			return false
 		}
 	}
 	return false
@@ -130,15 +161,18 @@ func postOrderWin32Windows(order []*window) []*window {
 
 // SetModalBlocked implements platform.ModalWindow.
 func (w *window) SetModalBlocked(blocked bool) {
-	if w == nil || w.closed || w.destroyed || w.panel != nil || w.modalBlocked == blocked {
+	if !w.isLiveRegular() || w.modalBlocked == blocked {
 		return
 	}
 	w.modalBlocked = blocked
+	if blocked && w.p != nil && w.p.menuWindow == w {
+		call(procEndMenu)
+	}
 	w.syncModalEnabled()
 }
 
 func (w *window) syncModalEnabled() {
-	if w == nil || w.closed || w.destroyed || w.hwnd == 0 || w.panel != nil {
+	if !w.isLiveRegular() || w.hwnd == 0 {
 		return
 	}
 	// While COM IModalWindow.Show owns an active file dialog on w.hwnd, it
@@ -161,7 +195,7 @@ func (w *window) syncModalEnabled() {
 
 // ModalAttention implements platform.ModalWindow.
 func (w *window) ModalAttention() {
-	if w == nil || w.closed || w.destroyed {
+	if !w.isLive() {
 		return
 	}
 	call(procMessageBeep, mbOK)
@@ -177,62 +211,103 @@ func (w *window) ModalAttention() {
 	call(procFlashWindowEx, uintptr(unsafe.Pointer(&fi)))
 }
 
-func (w *window) deepestVisibleWindowModalChild(depth int) *window {
-	if w == nil || depth >= 1024 {
+// ownsDialogOwner reports whether w or one of its descendants owns the active
+// native COM file dialog.
+func (w *window) ownsDialogOwner() bool {
+	if w == nil || w.p == nil || w.p.dialog == 0 || w.p.dialogOwner == 0 {
+		return false
+	}
+	if w.p.dialogOwner == w.hwnd {
+		return true
+	}
+	owner := w.p.windows[w.p.dialogOwner]
+	if owner == nil {
+		owner = w.p.pendingDestroyWindow(w.p.dialogOwner)
+	}
+	return owner != nil && owner.isDescendantOf(w)
+}
+
+func (p *plat) activeAppModal(exclude *window) *window {
+	if p == nil {
 		return nil
 	}
-	for i := len(w.children) - 1; i >= 0; i-- {
-		c := w.children[i]
-		if c == nil || c == w || c.closed || c.destroyed || c.hidden || c.modality != platform.WindowModalityWindow {
+	for i := len(p.order) - 1; i >= 0; i-- {
+		c := p.order[i]
+		if c != exclude && c.isLiveVisible() && c.modality == platform.WindowModalityApplication {
+			return c
+		}
+	}
+	return nil
+}
+
+func (w *window) directModalBlocker(exclude *window) *window {
+	if w == nil || w.p == nil {
+		return nil
+	}
+	for i := len(w.p.order) - 1; i >= 0; i-- {
+		cand := w.p.order[i]
+		if cand == w || cand == exclude || !cand.isLiveVisible() {
 			continue
 		}
-		if leaf := c.deepestVisibleWindowModalChild(depth + 1); leaf != nil {
-			return leaf
+		if cand.modality != platform.WindowModalityWindow || cand.hasHiddenModalAncestor() {
+			continue
 		}
-		return c
+		if cand.isDescendantOf(w) {
+			return cand
+		}
+	}
+	return nil
+}
+
+func (p *plat) topmostModalTarget(root, exclude *window) *window {
+	cur := root
+	for range 1024 {
+		next := cur.directModalBlocker(exclude)
+		if next == nil || next == cur {
+			return cur
+		}
+		cur = next
+	}
+	return cur
+}
+
+func (w *window) modalBounceTargetExcluding(exclude *window) *window {
+	if w == nil || w.p == nil {
+		return nil
+	}
+	if appModal := w.p.activeAppModal(exclude); appModal != nil && !w.isSelfOrDescendantOf(appModal) {
+		return w.p.topmostModalTarget(appModal, exclude)
+	}
+	if b := w.directModalBlocker(exclude); b != nil {
+		return w.p.topmostModalTarget(b, exclude)
 	}
 	return nil
 }
 
 func (w *window) modalBounceTarget() *window {
-	if w == nil || w.p == nil {
-		return nil
-	}
-	for i := len(w.p.order) - 1; i >= 0; i-- {
-		c := w.p.order[i]
-		if c == nil || c.closed || c.destroyed || c.hidden || c.modality != platform.WindowModalityApplication {
-			continue
-		}
-		if leaf := c.deepestVisibleWindowModalChild(0); leaf != nil && !leaf.modalBlocked {
-			return leaf
-		}
-		if !c.modalBlocked {
-			return c
-		}
-	}
-	return w.deepestVisibleWindowModalChild(0)
+	return w.modalBounceTargetExcluding(nil)
 }
 
 func (w *window) bounceModalClick() {
-	if w == nil || w.closed || w.destroyed || !w.modalBlocked {
-		return
-	}
-	if w.p != nil && w.p.dialog != 0 {
+	if !w.isLive() || !w.modalBlocked || w.ownsDialogOwner() {
 		return
 	}
 	target := w.modalBounceTarget()
-	if target == nil || target.closed || target.destroyed || target.hidden {
+	if !target.isLiveVisible() {
 		w.ModalAttention()
 		return
 	}
 	target.Activate()
-	if !target.closed && !target.destroyed && !target.hidden {
+	if target.isLiveVisible() {
 		target.ModalAttention()
 	}
 }
 
-func (w *window) restoreMinimizedModalAncestors() {
-	if w == nil || w.restoringAncestors || w.modality != platform.WindowModalityWindow {
+// restoreMinimizedOwners walks up the owner chain and restores any visible
+// minimized ancestor from top down, without revealing programmatically hidden
+// windows.
+func (w *window) restoreMinimizedOwners() {
+	if w == nil || w.restoringAncestors || w.parent == nil {
 		return
 	}
 	w.restoringAncestors = true
@@ -240,30 +315,52 @@ func (w *window) restoreMinimizedModalAncestors() {
 
 	var chain []*window
 	for p, steps := w.parent, 0; p != nil && steps < 1024; p, steps = p.parent, steps+1 {
-		if !p.closed && !p.destroyed {
+		if p.isLive() {
 			chain = append(chain, p)
-		}
-		if p.modality != platform.WindowModalityWindow {
-			break
 		}
 	}
 	for i := len(chain) - 1; i >= 0; i-- {
 		anc := chain[i]
-		if anc.closed || anc.destroyed || anc.hidden || anc.hwnd == 0 {
+		if !anc.isLiveVisible() || anc.hwnd == 0 {
 			continue
 		}
 		if call(procIsIconic, anc.hwnd) != 0 {
 			call(procShowWindow, anc.hwnd, swRestore)
-			if anc.geomPhase.isFullScreen() && !anc.closed && !anc.hidden {
+			if anc.geomPhase.isFullScreen() && anc.isLiveVisible() {
 				anc.syncFullScreenBounds()
 			}
 		}
 	}
 }
 
+func (w *window) canReceiveOwnerFocus() bool {
+	return w.isLiveVisible() && w.hwnd != 0 && w.panel == nil &&
+		call(procIsWindowVisible, w.hwnd) != 0 &&
+		call(procIsIconic, w.hwnd) == 0 &&
+		call(procIsWindowEnabled, w.hwnd) != 0
+}
+
+func (w *window) ownerFocusHandoffTarget(parent *window) *window {
+	if parent == nil {
+		return nil
+	}
+	if parent.isLiveVisible() && parent.hwnd != 0 && call(procIsWindowEnabled, parent.hwnd) == 0 {
+		if sibling := parent.modalBounceTargetExcluding(w); sibling != nil && sibling != w && sibling.canReceiveOwnerFocus() {
+			return sibling
+		}
+	}
+	for anc, steps := parent, 0; anc != nil && steps < 1024; anc, steps = anc.parent, steps+1 {
+		if anc != w && anc.canReceiveOwnerFocus() {
+			return anc
+		}
+	}
+	return nil
+}
+
 // restoreOwnerFocusBeforeHide transfers active/foreground ownership back to an
-// enabled, visible parent window before Close hides the child HWND so Windows
-// does not demote the parent behind unrelated windows in the meantime.
+// enabled, visible sibling modal or ancestor before Close or Hide hides the
+// child HWND so Windows does not demote the application behind unrelated
+// windows in the meantime.
 func (w *window) restoreOwnerFocusBeforeHide(parent *window) {
 	if w == nil || w.p == nil || parent == nil || w.hwnd == 0 {
 		return
@@ -271,25 +368,44 @@ func (w *window) restoreOwnerFocusBeforeHide(parent *window) {
 	if w.p.shuttingDown || w.p.quit.Load() {
 		return
 	}
-	if parent.closed || parent.destroyed || parent.hidden || parent.hwnd == 0 || parent.panel != nil {
-		return
-	}
-	if call(procIsWindowVisible, parent.hwnd) == 0 || call(procIsIconic, parent.hwnd) != 0 || call(procIsWindowEnabled, parent.hwnd) == 0 {
-		return
-	}
 	fg := call(procGetForegroundWindow)
 	act := call(procGetActiveWindow)
 	if fg != w.hwnd && act != w.hwnd && !w.focused {
 		return
 	}
-	call(procSetActiveWindow, parent.hwnd)
-	call(procSetForegroundWindow, parent.hwnd)
+	target := w.ownerFocusHandoffTarget(parent)
+	if target == nil {
+		return
+	}
+	call(procSetActiveWindow, target.hwnd)
+	if target.isLiveVisible() && target.hwnd != 0 && call(procGetForegroundWindow) != target.hwnd {
+		call(procSetForegroundWindow, target.hwnd)
+	}
 }
 
-func (w *window) parentCenterMonitorAndAnchor() (win32Display, rect, bool, bool) {
+func (w *window) parentCenterMonitorAndAnchor(displays []win32Display) (win32Display, rect, bool, bool) {
 	p := w.parent
-	if p == nil || p.closed || p.destroyed || p.hwnd == 0 {
+	if !p.isLive() || p.hwnd == 0 {
 		return win32Display{}, rect{}, false, false
+	}
+	fallbackDPI := p.dpi
+	if fallbackDPI == 0 {
+		fallbackDPI = w.dpi
+	}
+	if fallbackDPI == 0 {
+		fallbackDPI = 96
+	}
+	visibleUnminimized := call(procIsWindowVisible, p.hwnd) != 0 && call(procIsIconic, p.hwnd) == 0
+	if !visibleUnminimized && !p.hidden {
+		wp := windowPlacement{length: uint32(unsafe.Sizeof(windowPlacement{}))}
+		if call(procGetWindowPlacement, p.hwnd, uintptr(unsafe.Pointer(&wp))) != 0 {
+			if len(displays) == 0 {
+				displays = queryWin32Displays()
+			}
+			if mon, anchor, ok := win32ParentPlacementTarget(wp.normalPosition, displays, fallbackDPI); ok {
+				return mon, anchor, true, true
+			}
+		}
 	}
 	hmon := call(procMonitorFromWindow, p.hwnd, monitorNearest)
 	if hmon == 0 {
@@ -301,13 +417,7 @@ func (w *window) parentCenterMonitorAndAnchor() (win32Display, rect, bool, bool)
 	}
 	dpi := monitorEffectiveDPI(hmon)
 	if dpi == 0 {
-		dpi = p.dpi
-	}
-	if dpi == 0 {
-		dpi = w.dpi
-	}
-	if dpi == 0 {
-		dpi = 96
+		dpi = fallbackDPI
 	}
 	mon := win32Display{
 		device:  windows.UTF16ToString(mi.device[:]),
@@ -316,20 +426,11 @@ func (w *window) parentCenterMonitorAndAnchor() (win32Display, rect, bool, bool)
 		work:    mi.work,
 		dpi:     dpi,
 	}
-	var anchor rect
-	var hasAnchor bool
-	if call(procIsWindowVisible, p.hwnd) != 0 && call(procIsIconic, p.hwnd) == 0 {
+	if visibleUnminimized {
 		var pr rect
 		if call(procGetWindowRect, p.hwnd, uintptr(unsafe.Pointer(&pr))) != 0 && pr.width() > 0 && pr.height() > 0 {
-			anchor, hasAnchor = pr, true
-		}
-	} else if !p.hidden {
-		wp := windowPlacement{length: uint32(unsafe.Sizeof(windowPlacement{}))}
-		if call(procGetWindowPlacement, p.hwnd, uintptr(unsafe.Pointer(&wp))) != 0 &&
-			wp.normalPosition.width() > 0 && wp.normalPosition.height() > 0 {
-			anchor = win32WorkspaceToScreen(wp.normalPosition, mon.bounds, mon.work)
-			hasAnchor = true
+			return mon, pr, true, true
 		}
 	}
-	return mon, anchor, hasAnchor, true
+	return mon, rect{}, false, true
 }

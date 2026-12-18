@@ -194,34 +194,141 @@ func TestWin32PostOrderShutdownAndChildDeferredDestroy(t *testing.T) {
 }
 
 func TestWin32ModalBounceTargetResolution(t *testing.T) {
+	t.Run("nested window modal and hidden intermediate ancestor", func(t *testing.T) {
+		p := &plat{running: true, windows: make(map[uintptr]*window)}
+		root := &window{p: p, modalBlocked: true}
+		midNone := &window{p: p, modality: platform.WindowModalityNone, modalBlocked: true}
+		m1 := &window{p: p, modality: platform.WindowModalityWindow, modalBlocked: true}
+		m2 := &window{p: p, modality: platform.WindowModalityWindow}
+		midNone.attachToParentModel(root)
+		m1.attachToParentModel(midNone)
+		m2.attachToParentModel(m1)
+		p.order = []*window{root, midNone, m1, m2}
+
+		if got := root.modalBounceTarget(); got != m2 {
+			t.Fatalf("Root -> MidNone -> M1 -> M2 bounce = %p, want m2=%p", got, m2)
+		}
+		if got := midNone.modalBounceTarget(); got != m2 {
+			t.Fatalf("MidNone bounce = %p, want m2=%p", got, m2)
+		}
+		m2.hidden = true
+		if got := root.modalBounceTarget(); got != m1 {
+			t.Fatalf("hidden leaf fallback = %p, want m1=%p", got, m1)
+		}
+		// Hiding non-modal parent midNone hides the window-modal chain under it.
+		midNone.hidden = true
+		if got := root.modalBounceTarget(); got != nil {
+			t.Fatalf("hidden intermediate ancestor still returned %p, want nil", got)
+		}
+	})
+
+	t.Run("app modal subtree with non-modal bridge and multi-branch order", func(t *testing.T) {
+		p := &plat{running: true, windows: make(map[uintptr]*window)}
+		unrelated := &window{p: p, modalBlocked: true}
+		appModal := &window{p: p, modality: platform.WindowModalityApplication, modalBlocked: true}
+		c1 := &window{p: p, modality: platform.WindowModalityNone, modalBlocked: true}
+		m1 := &window{p: p, modality: platform.WindowModalityWindow}
+		m2 := &window{p: p, modality: platform.WindowModalityWindow}
+		c1.attachToParentModel(appModal)
+		m1.attachToParentModel(c1)
+		m2.attachToParentModel(appModal)
+		p.order = []*window{unrelated, appModal, c1, m1, m2}
+
+		// M2 was opened after M1, so AppModal and unrelated windows bounce to M2.
+		if got := unrelated.modalBounceTarget(); got != m2 {
+			t.Fatalf("unrelated bounce = %p, want newest branch m2=%p", got, m2)
+		}
+		if got := appModal.modalBounceTarget(); got != m2 {
+			t.Fatalf("appModal bounce = %p, want newest branch m2=%p", got, m2)
+		}
+		// C1 is inside appModal's subtree and blocked specifically by its descendant M1.
+		if got := c1.modalBounceTarget(); got != m1 {
+			t.Fatalf("c1 bounce = %p, want descendant m1=%p", got, m1)
+		}
+		// Excluding M2 (closing/hiding M2) resolves the remaining active sibling M1.
+		if got := appModal.modalBounceTargetExcluding(m2); got != m1 {
+			t.Fatalf("appModal excluding m2 = %p, want m1=%p", got, m1)
+		}
+		m2.closed = true
+		if got := unrelated.modalBounceTarget(); got != m1 {
+			t.Fatalf("unrelated after m2 closed = %p, want m1=%p", got, m1)
+		}
+		m1.closed = true
+		appModal.modalBlocked = false
+		if got := unrelated.modalBounceTarget(); got != appModal {
+			t.Fatalf("unrelated after subtree modals closed = %p, want appModal=%p", got, appModal)
+		}
+	})
+}
+
+func TestWin32ModalPredicatesDialogOwnershipAndEmptyFlush(t *testing.T) {
 	p := &plat{running: true, windows: make(map[uintptr]*window)}
-	root := &window{p: p, modalBlocked: true}
-	m1 := &window{p: p, modality: platform.WindowModalityWindow, modalBlocked: true}
-	m2 := &window{p: p, modality: platform.WindowModalityWindow}
-	m1.attachToParentModel(root)
-	m2.attachToParentModel(m1)
-	p.order = []*window{root, m1, m2}
+	p.setThread(windows.GetCurrentThreadId())
 
-	if got := root.modalBounceTarget(); got != m2 {
-		t.Fatalf("nested window-modal bounce = %p, want m2=%p", got, m2)
-	}
-	m2.hidden = true
-	if got := root.modalBounceTarget(); got != m1 {
-		t.Fatalf("hidden leaf fallback = %p, want m1=%p", got, m1)
+	docA := &window{p: p, hwnd: 0x4101}
+	childA := &window{p: p, hwnd: 0x4102}
+	grandA := &window{p: p, hwnd: 0x4103}
+	docB := &window{p: p, hwnd: 0x4201}
+	trayWin := &window{p: p, hwnd: 0x4301, panel: &trayPanel{}}
+	childA.attachToParentModel(docA)
+	grandA.attachToParentModel(childA)
+	for _, w := range []*window{docA, childA, grandA, docB, trayWin} {
+		p.windows[w.hwnd] = w
 	}
 
-	m2.hidden = false
-	appModal := &window{p: p, modality: platform.WindowModalityApplication, modalBlocked: true}
-	appChild := &window{p: p, modality: platform.WindowModalityWindow}
-	appChild.attachToParentModel(appModal)
-	p.order = append(p.order, appModal, appChild)
-
-	if got := root.modalBounceTarget(); got != appChild {
-		t.Fatalf("app-modal + window-modal bounce = %p, want appChild=%p", got, appChild)
+	// Named predicates.
+	if !docA.isLive() || !docA.isLiveVisible() || !docA.isLiveRegular() {
+		t.Fatal("open regular window failed live predicates")
 	}
-	appChild.closed = true
-	appModal.modalBlocked = false
-	if got := root.modalBounceTarget(); got != appModal {
-		t.Fatalf("closed appChild fallback = %p, want appModal=%p", got, appModal)
+	if !trayWin.isLive() || !trayWin.isLiveVisible() || trayWin.isLiveRegular() {
+		t.Fatal("tray window should be live/visible but not regular")
+	}
+	docA.hidden = true
+	if !docA.isLive() || docA.isLiveVisible() || !docA.isLiveRegular() {
+		t.Fatal("hidden window failed predicates")
+	}
+	docA.hidden = false
+
+	// Branch-scoped COM dialog ownership.
+	p.dialog = 99
+	p.dialogOwner = grandA.hwnd
+	if !grandA.ownsDialogOwner() || !childA.ownsDialogOwner() || !docA.ownsDialogOwner() {
+		t.Fatal("dialog owner and its ancestors must report ownsDialogOwner=true")
+	}
+	if docB.ownsDialogOwner() {
+		t.Fatal("unrelated document window must not report ownsDialogOwner=true")
+	}
+	p.dialog = 0
+	if docA.ownsDialogOwner() || grandA.ownsDialogOwner() {
+		t.Fatal("ownsDialogOwner must be false when no dialog is active")
+	}
+
+	// Empty pendingDestroys fast path allocates nothing and does not touch DestroyWindow.
+	destroyed := withStubDestroyWindow(t)
+	allocs := testing.AllocsPerRun(50, func() {
+		p.flushPendingDestroys()
+	})
+	if allocs != 0 || len(*destroyed) != 0 {
+		t.Fatalf("empty flushPendingDestroys allocs=%v destroyed=%v, want 0 / empty", allocs, *destroyed)
+	}
+
+	// canDestroyNow unifies menuWindow, destroyHolds, and child-pending checks.
+	docA.closed = true
+	docA.destroyPending = true
+	if !docA.canDestroyNow() {
+		t.Fatal("closed pending window without holds should be destroyable")
+	}
+	p.menuWindow = docA
+	if docA.canDestroyNow() {
+		t.Fatal("active menuWindow must not be destroyable")
+	}
+	p.menuWindow = nil
+	rel := childA.HoldDestroy()
+	if docA.canDestroyNow() {
+		t.Fatal("parent with held child must not be destroyable")
+	}
+	rel()
+	if !docA.canDestroyNow() {
+		t.Fatal("parent should be destroyable once child hold releases")
 	}
 }

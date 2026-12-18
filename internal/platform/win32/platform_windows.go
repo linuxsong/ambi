@@ -316,7 +316,7 @@ func (p *plat) pendingDestroyWindow(hwnd uintptr) *window {
 }
 
 func (p *plat) flushPendingDestroys() {
-	if p == nil || p.isDead() || !p.onUIThread() {
+	if p == nil || len(p.pendingDestroys) == 0 || p.isDead() || !p.onUIThread() {
 		return
 	}
 	attempted := make(map[*window]struct{}, len(p.pendingDestroys))
@@ -324,7 +324,7 @@ func (p *plat) flushPendingDestroys() {
 	for {
 		progressed := false
 		for _, w := range slices.Clone(p.pendingDestroys) {
-			if w == nil || w.destroyed || w.destroying || !w.destroyPending || p.menuWindow == w || w.destroyHolds.Load() != 0 || w.hasClosingChildPendingDestroy() {
+			if !w.canDestroyNow() {
 				continue
 			}
 			if _, seen := attempted[w]; seen {
@@ -386,7 +386,7 @@ func (p *plat) shutdown() {
 		}
 		ready := false
 		for _, w := range p.pendingDestroys {
-			if w != nil && !w.destroyed && w.destroyPending && p.menuWindow != w && w.destroyHolds.Load() == 0 && !w.hasClosingChildPendingDestroy() {
+			if w.canDestroyNow() {
 				ready = true
 				break
 			}
@@ -518,7 +518,7 @@ func (p *plat) runPosted() {
 	p.leaveUI()
 	if p.quit.Load() {
 		if p.dialog != 0 {
-			p.dialog.call(fileDialogClose, hrCancelled)
+			p.dialog.closeDialog()
 		}
 		if p.menuTray != nil || p.menuWindow != nil {
 			call(procEndMenu)

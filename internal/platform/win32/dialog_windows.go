@@ -27,6 +27,8 @@ var (
 		Data4: [8]byte{0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78, 0xab}}
 	iidShellItem = windows.GUID{Data1: 0x43826d1e, Data2: 0xe718, Data3: 0x42ee,
 		Data4: [8]byte{0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe}}
+	iidOleWindow = windows.GUID{Data1: 0x00000114,
+		Data4: [8]byte{0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
 )
 
 // Vtable indices of the methods used. IFileDialog derives from
@@ -52,6 +54,8 @@ const (
 
 	shellItemArrayGetCount  = 7
 	shellItemArrayGetItemAt = 8
+
+	oleWindowGetWindow = 3
 )
 
 // File dialog options (FILEOPENDIALOGOPTIONS) and other COM constants.
@@ -90,6 +94,24 @@ func (o comObject) path() (string, error) {
 		return "", hresultError("IShellItem.GetDisplayName", hr)
 	}
 	return taskString(name), nil
+}
+
+// closeDialog cancels an active COM file dialog. Because comdlg32 only honors
+// IFileDialog.Close in narrow event-callback contexts, also query IOleWindow
+// and post WM_CLOSE to the dialog HWND when available.
+func (o comObject) closeDialog() {
+	if o == 0 {
+		return
+	}
+	o.call(fileDialogClose, hrCancelled)
+	var oleWin comObject
+	if hr := o.call(unknownQueryInterface, uintptr(unsafe.Pointer(&iidOleWindow)), uintptr(unsafe.Pointer(&oleWin))); !failed(hr) && oleWin != 0 {
+		defer oleWin.release()
+		var dlgHWND uintptr
+		if hr := oleWin.call(oleWindowGetWindow, uintptr(unsafe.Pointer(&dlgHWND))); !failed(hr) && dlgHWND != 0 {
+			postMessage(dlgHWND, wmClose, 0, 0)
+		}
+	}
 }
 
 // OpenFiles implements platform.Platform with IFileOpenDialog. The dialog
@@ -293,15 +315,14 @@ func (p *plat) showOwned(ctx context.Context, d comObject, explicitParent *windo
 	var ownerW *window
 	var owner uintptr
 	if explicitParent != nil {
-		if explicitParent.closed || explicitParent.destroyed || explicitParent.hwnd == 0 ||
-			explicitParent.panel != nil || p.windows[explicitParent.hwnd] != explicitParent {
+		if !explicitParent.isLiveRegular() || explicitParent.hwnd == 0 || p.windows[explicitParent.hwnd] != explicitParent {
 			return nil, false, errors.New("win32: invalid or closed parent window")
 		}
 		ownerW = explicitParent
 		owner = explicitParent.hwnd
 	} else {
 		owner = call(procGetActiveWindow)
-		if w := p.windows[owner]; w == nil || w.closed || w.destroyed || w.panel != nil {
+		if w := p.windows[owner]; !w.isLiveRegular() || w.hidden || w.modalBlocked || call(procIsWindowVisible, owner) == 0 {
 			owner = 0
 		} else {
 			ownerW = w
@@ -309,7 +330,7 @@ func (p *plat) showOwned(ctx context.Context, d comObject, explicitParent *windo
 	}
 	if ctx != nil && ctx.Done() != nil {
 		stop := p.watchDialogCancel(ctx, func(active comObject) {
-			active.call(fileDialogClose, hrCancelled)
+			active.closeDialog()
 		})
 		defer stop()
 	}

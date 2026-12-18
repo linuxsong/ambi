@@ -224,8 +224,8 @@ func (s *source) historyItems(text string) []ui.Completion {
 			contains = append(contains, it)
 		}
 	}
-	items := append(prefix, contains...)
-	return items[:min(len(items), 5)]
+	prefix = append(prefix, contains...)
+	return prefix[:min(len(prefix), 5)]
 }
 
 func operatorItems(f Field, caret int) []ui.Completion {

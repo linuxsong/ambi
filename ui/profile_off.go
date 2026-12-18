@@ -34,3 +34,8 @@ func (*App) stopProfile()                                                       
 func (*App) profileWindow(*windowRuntime)                                             {}
 func (*App) profileImageDecode(imageCompletion, bool)                                 {}
 func (*windowRuntime) profileFirstSubmit(uint64, firstFrameStartupMetrics, time.Time) {}
+
+// Compile-time reference keeping the zero-sized build-tag stub type and field alive.
+var _ = func(a *App) {
+	_ = a.appProfile
+}

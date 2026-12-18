@@ -53,7 +53,6 @@ func (b *webgpuTestBackend) ensureQuota() *gpu.AbandonedQuota {
 	return b.quota
 }
 
-func (b *webgpuTestBackend) abandonedOverflow() bool  { return b.ensureQuota().Overflow() }
 func (b *webgpuTestBackend) abandonedExhausted() bool { return b.ensureQuota().Exhausted() }
 
 func (b *webgpuTestBackend) setRenderWatch(w *gpu.RenderWatch) {

@@ -30,7 +30,6 @@ func (f *countedFileHandle) Close() error {
 type occlusionSpyWindow struct {
 	frameSpyWindow
 	occludedNow bool
-	visualReqs  int
 }
 
 func (w *occlusionSpyWindow) Occluded() bool               { return w.occludedNow }

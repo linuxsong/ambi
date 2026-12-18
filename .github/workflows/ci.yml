@@ -21,6 +21,48 @@ defaults:
     shell: bash
 
 jobs:
+  lint:
+    name: Incremental golangci-lint and structcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.3'
+      - name: Install golangci-lint v2.16.0
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL -o "$tmp/golangci-lint.tar.gz" \
+            https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz
+          echo "9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758  $tmp/golangci-lint.tar.gz" | sha256sum --check
+          tar -xzf "$tmp/golangci-lint.tar.gz" -C "$tmp"
+          bin_dir="$(go env GOPATH)/bin"
+          mkdir -p "$bin_dir"
+          install -m 0755 "$tmp/golangci-lint-2.16.0-linux-amd64/golangci-lint" "$bin_dir/golangci-lint"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          "$bin_dir/golangci-lint" --version
+      - name: Incremental golangci-lint and structcheck
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          base=$(scripts/lint-diff.sh --resolve-ci-base)
+          if [[ -z "$base" ]]; then
+            echo "lint: initial commit or no incremental base revision; skipping"
+            exit 0
+          fi
+          echo "lint: incremental base revision $base"
+          golangci-lint run --new-from-rev="$base" ./...
+          golangci-lint run --build-tags=ambi_metrics --new-from-rev="$base" ./...
+          go run ./internal/cmd/structcheck --base-rev "$base"
+
   check:
     name: Vet, non-ui race tests, incremental verify, import rules
     runs-on: ubuntu-24.04
@@ -33,7 +75,7 @@ jobs:
         with:
           go-version: '1.27.3'
       - name: check
-        run: RACE=1 RACE_SCOPE=stage AMBI_CHECK_SKIP_MATRIX=1 AMBI_CHECK_SKIP_UI_RACE=1 scripts/check.sh
+        run: RACE=1 RACE_SCOPE=stage AMBI_CHECK_SKIP_MATRIX=1 AMBI_CHECK_SKIP_UI_RACE=1 AMBI_CHECK_SKIP_LINT=1 scripts/check.sh
 
   check-ui-race:
     name: UI race tests (${{ matrix.slice }})

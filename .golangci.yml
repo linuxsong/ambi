@@ -1,0 +1,156 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    # === Tier 1: correctness, bug prevention, and type safety (11) ===
+    - govet
+    - staticcheck
+    - errcheck
+    - errorlint
+    - nilerr
+    - nilnesserr
+    - asasalint
+    - durationcheck
+    - makezero
+    - gocheckcompilerdirectives
+    - iotamixing
+    # === Tier 1: concurrency, context, and resource handles (4) ===
+    - bodyclose
+    - fatcontext
+    - reassign
+    - recvcheck
+    # === Tier 1: dead code, ineffective assignments, and redundancy (5) ===
+    - ineffassign
+    - wastedassign
+    - unused
+    - unparam
+    - unconvert
+    # === Tier 1: structural hygiene guards (3) ===
+    # Function-level nesting ratchets and repeated compound-guard checks are
+    # enforced by internal/cmd/structcheck rather than gocognit/nestif, which
+    # cannot diff legacy complexity before vs. after a signature or branch edit.
+    - nolintlint
+    - copyloopvar
+    - predeclared
+    # === Tier 1: Go modernization and zero-allocation performance (4) ===
+    - modernize
+    - mirror
+    - gocritic
+    - usestdlibvars
+    # === Tier 2: curated high-signal linters (16) ===
+    - revive
+    - exhaustive
+    - gochecksumtype
+    - thelper
+    - tparallel
+    - usetesting
+    - gosec
+    - forcetypeassert
+    - sloglint
+    - errchkjson
+    - noctx
+    - perfsprint
+    - prealloc
+    - musttag
+    - bidichk
+    - asciicheck
+
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+    staticcheck:
+      checks:
+        - all
+        - -ST1000
+        - -ST1003
+        - -QF1001
+        - -QF1008
+    nolintlint:
+      require-specific: true
+      require-explanation: true
+      allow-unused: false
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - performance
+      disabled-checks:
+        - hugeParam
+        - ifElseChain
+        - commentedOutCode
+    revive:
+      rules:
+        - name: early-return
+        - name: indent-error-flow
+        - name: superfluous-else
+        - name: defer
+        - name: atomic
+        - name: waitgroup-by-value
+        - name: unconditional-recursion
+        - name: identical-branches
+        - name: empty-block
+        - name: unreachable-code
+        - name: bool-literal-in-expr
+        - name: duplicated-imports
+        - name: string-of-int
+    exhaustive:
+      default-signifies-exhaustive: true
+      ignore-types:
+        - "^reflect\\.Kind$"
+        - "^github\\.com/linuxsong/ambi/ui\\.KeyName$"
+    gosec:
+      excludes:
+        - G103
+        - G104
+        - G115
+        - G301
+        - G302
+        - G306
+        - G404
+    perfsprint:
+      err-error: false
+      strconcat: false
+    prealloc:
+      simple: true
+      range-loops: true
+      for-loops: false
+
+  exclusions:
+    presets:
+      - std-error-handling
+      - common-false-positives
+    rules:
+      # Production-only complexity and strict checks; exclude _test.go files.
+      - path: _test\.go
+        linters:
+          - forcetypeassert
+          - noctx
+          - gosec
+          - errcheck
+          - errchkjson
+          - perfsprint
+          - prealloc
+          - exhaustive
+      # Scope musttag to packages handling external JSON wire protocols.
+      - path-except: "^(agent|internal/nativedeps)/"
+        linters:
+          - musttag
+      # Exclude subprocess and path-taint false positives in CLI, packaging, and test-runner
+      # tools while keeping core library packages audited.
+      - path: "^(cmd|internal/cmd|scripts)/"
+        linters:
+          - gosec
+        text: "G(204|702|703):"
+      # Allow unused-directive exceptions for //nolint:unused and //nolint:unparam in shared
+      # files when another OS or build-tag matrix actually uses them.
+      - linters:
+          - nolintlint
+        text: 'is unused for linter "(unused|unparam)"'
+
+run:
+  timeout: 5m
+  tests: true
+  allow-parallel-runners: true

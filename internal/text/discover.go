@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"unsafe"
 
 	"github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
@@ -333,7 +332,7 @@ func walkFinder(roots []string) finder {
 	for _, root := range roots {
 		filepath.WalkDir(root, func(p string, d iofs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
-				return nil
+				return nil //nolint:nilerr // skip unreadable directory entries while indexing fonts
 			}
 			switch strings.ToLower(filepath.Ext(p)) {
 			case ".ttf", ".ttc", ".otf", ".otc":
@@ -581,11 +580,6 @@ const (
 	defaultFallbackMaxDepth = 8
 )
 
-// nativePtr converts a C/COM-allocated address received as uintptr to unsafe.Pointer.
-func nativePtr(addr uintptr) unsafe.Pointer {
-	return *(*unsafe.Pointer)(unsafe.Pointer(&addr))
-}
-
 func platformFallbackDirs() []string {
 	switch runtime.GOOS {
 	case "darwin":
@@ -722,7 +716,7 @@ func (fs *FontSystem) ensureFallbackIndex() {
 		baseDepth := strings.Count(root, string(filepath.Separator))
 		_ = filepath.WalkDir(root, func(p string, d iofs.DirEntry, err error) error {
 			if err != nil {
-				return nil
+				return nil //nolint:nilerr // skip unreadable directories during fallback font scan
 			}
 			if d.IsDir() {
 				if strings.Count(p, string(filepath.Separator))-baseDepth >= defaultFallbackMaxDepth {
@@ -739,36 +733,40 @@ func (fs *FontSystem) ensureFallbackIndex() {
 				return nil
 			}
 			scanned++
-			f, err := os.Open(p)
-			if err != nil {
-				return nil
-			}
-			lds, err := ot.NewLoaders(f)
-			if err != nil {
-				f.Close()
-				return nil
-			}
-			for i, ld := range lds {
-				var desc faceDesc
-				desc, buf = describeLoader(ld, buf)
-				if desc.family == "" {
-					continue
-				}
-				col := detectColorFormat(ld)
-				key := familyKey(desc.family)
-				recs := expandFaceRecs(desc, p, i)
-				for _, rec := range recs {
-					rec.color = col
-				}
-				fs.sysFallback[key] = append(fs.sysFallback[key], recs...)
-				if desc.legacyFam != "" {
-					if legKey := familyKey(desc.legacyFam); legKey != key {
-						fs.sysFallback[legKey] = append(fs.sysFallback[legKey], recs...)
-					}
-				}
-			}
-			f.Close()
+			buf = fs.indexFallbackFile(p, buf)
 			return nil
 		})
 	}
+}
+
+func (fs *FontSystem) indexFallbackFile(p string, buf []byte) []byte {
+	f, err := os.Open(p)
+	if err != nil {
+		return buf
+	}
+	defer f.Close()
+	lds, err := ot.NewLoaders(f)
+	if err != nil {
+		return buf
+	}
+	for i, ld := range lds {
+		var desc faceDesc
+		desc, buf = describeLoader(ld, buf)
+		if desc.family == "" {
+			continue
+		}
+		col := detectColorFormat(ld)
+		key := familyKey(desc.family)
+		recs := expandFaceRecs(desc, p, i)
+		for _, rec := range recs {
+			rec.color = col
+		}
+		fs.sysFallback[key] = append(fs.sysFallback[key], recs...)
+		if desc.legacyFam != "" {
+			if legKey := familyKey(desc.legacyFam); legKey != key {
+				fs.sysFallback[legKey] = append(fs.sysFallback[legKey], recs...)
+			}
+		}
+	}
+	return buf
 }

@@ -93,7 +93,6 @@ var (
 	nsPasteboardTypeTIFF                             objc.ID // NSString*
 	nsPasteboardTypeFileURL                          objc.ID // NSString*
 	nsPasteboardTypeURL                              objc.ID // NSString*
-	nsPasteboardURLReadingFileURLsOnlyKey            objc.ID // NSString*
 	nsAppearanceNameAqua                             objc.ID // NSString*
 	nsAppearanceNameDarkAqua                         objc.ID // NSString*
 	nsCurrentLocaleDidChange                         objc.ID // NSString* NSCurrentLocaleDidChangeNotification
@@ -291,10 +290,6 @@ func doLoadRuntime() error {
 		return err
 	}
 	nsPasteboardTypeURL = objc.ID(p)
-	if p, err = loadPointer(appKit, "NSPasteboardURLReadingFileURLsOnlyKey"); err != nil {
-		return err
-	}
-	nsPasteboardURLReadingFileURLsOnlyKey = objc.ID(p)
 	if p, err = loadPointer(appKit, "NSAppearanceNameAqua"); err != nil {
 		return err
 	}
@@ -443,12 +438,6 @@ func goString(str objc.ID) string {
 		return ""
 	}
 	return string(unsafe.Slice((*byte)(p), n))
-}
-
-// nsColor returns an autoreleased sRGB NSColor.
-func nsColor(c [4]float32) objc.ID {
-	return send(class("NSColor"), "colorWithSRGBRed:green:blue:alpha:",
-		float64(c[0]), float64(c[1]), float64(c[2]), float64(c[3]))
 }
 
 // applicationDefinedEvent returns an autoreleased NSEventTypeApplicationDefined

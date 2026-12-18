@@ -19,3 +19,8 @@ func (*renderPresentationGuard) cancelIfPrepared() {}
 func (*renderPresentationGuard) cancelUnpresented() {}
 
 func (*Surface) markPresentationPresented() {}
+
+// Compile-time reference keeping the zero-sized build-tag stub field alive.
+var _ = func(s *Surface) {
+	_ = s.surfacePresentationMetrics
+}

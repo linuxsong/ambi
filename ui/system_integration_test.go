@@ -138,16 +138,16 @@ func TestSingleInstanceColdStartActivationOrder(t *testing.T) {
 func TestWindowContextCanceledOnCloseAndDetached(t *testing.T) {
 	var renderCtx context.Context
 	h := NewHeadless(newView(func(cx *Cx) Element {
-		renderCtx = cx.WindowContext()
+		renderCtx = cx.WindowContext() //nolint:fatcontext // captures window context from render callback for post-Run assertions
 		return Div()
 	}), HeadlessOptions{})
 	t.Cleanup(h.Close)
 
 	var winCtx context.Context
-	var detachedCtx context.Context
+	var detachedErr error
 	h.Run(func(a *App) {
-		winCtx = h.Window().Context()
-		detachedCtx = (&Cx{w: a.appContext()}).WindowContext()
+		winCtx = h.Window().Context() //nolint:fatcontext // captures window context from Run callback for post-Run assertions
+		detachedErr = (&Cx{w: a.appContext()}).WindowContext().Err()
 	})
 	if winCtx == nil || renderCtx != winCtx {
 		t.Fatalf("WindowContext = %v, Window.Context = %v", renderCtx, winCtx)
@@ -155,8 +155,8 @@ func TestWindowContextCanceledOnCloseAndDetached(t *testing.T) {
 	if winCtx.Err() != nil {
 		t.Fatalf("open window context err = %v, want nil", winCtx.Err())
 	}
-	if !errors.Is(detachedCtx.Err(), context.Canceled) {
-		t.Fatalf("detached context err = %v, want Canceled", detachedCtx.Err())
+	if !errors.Is(detachedErr, context.Canceled) {
+		t.Fatalf("detached context err = %v, want Canceled", detachedErr)
 	}
 
 	if !h.RequestClose() {

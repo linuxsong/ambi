@@ -401,12 +401,14 @@ func TestIncrementalMemoListRowsAsPlaced(t *testing.T) {
 	defer h.Close()
 	noErrors(t, h)
 	first := weak.Make(presentedNode(h, "root/list"))
-	row := presentedNode(h, "root/list/0")
-	update(h, v, func() { side = 200 })
-	noErrors(t, h)
-	if presentedNode(h, "root/list/0").nodeBuild != row.nodeBuild {
-		t.Fatal("the first row was not reused")
-	}
+	func() {
+		row := presentedNode(h, "root/list/0")
+		update(h, v, func() { side = 200 })
+		noErrors(t, h)
+		if presentedNode(h, "root/list/0").nodeBuild != row.nodeBuild {
+			t.Fatal("the first row was not reused")
+		}
+	}()
 	vlCovered(t, h, len(items))
 	for range 4 {
 		h.do(func() {
@@ -417,7 +419,6 @@ func TestIncrementalMemoListRowsAsPlaced(t *testing.T) {
 		noErrors(t, h)
 	}
 	vlCovered(t, h, len(items))
-	row = nil
 	runtime.GC()
 	if first.Value() != nil {
 		t.Error("the first frame's list is still reachable")

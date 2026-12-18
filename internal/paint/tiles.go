@@ -255,7 +255,6 @@ func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.
 				if !t.tiles[i].done {
 					if sc == nil {
 						sc = scratches.Get().(*scratch)
-						defer putScratch(sc)
 					}
 					m := t.rasterizeTileMask(sc, nil, i, k, c)
 					if t.commitTileMask(i, m) {
@@ -267,6 +266,9 @@ func (t *Tiles) Draw(r image.Rectangle, fn func(i int, at image.Point, m *image.
 				}
 			}
 		}
+	}
+	if sc != nil {
+		putScratch(sc)
 	}
 	return rasterized
 }

@@ -58,15 +58,6 @@ func (d *spyAcquireDevice) acquiredIDs() []uint64 {
 	return slices.Clone(d.acquired)
 }
 
-func (d *spyAcquireDevice) lastAcquiredID() uint64 {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(d.acquired) == 0 {
-		return 0
-	}
-	return d.acquired[len(d.acquired)-1]
-}
-
 func TestPresentationBinderInlineAndThreadedPropagation(t *testing.T) {
 	t.Run("inline executor passes frame generation before acquire and resets on exit", func(t *testing.T) {
 		binder := &spyPresentationBinder{}

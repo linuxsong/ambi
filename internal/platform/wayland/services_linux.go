@@ -14,7 +14,7 @@ var _ platform.SystemPreferencesSource = (*Platform)(nil)
 
 func (p *Platform) startDesktopServices() {
 	p.Services = linuxdesktop.New("wayland", p.Post)
-	p.Services.ParentWindow = p.portalParentWindow
+	p.Services.ResolveParentWindow = p.resolvePortalParentWindow
 	p.Services.WatchATSPI(func(bool) { p.notifyPrefsChanged() })
 	p.Services.StartPortal(func(value linuxdesktop.PortalSettings) {
 		previous := p.settings
@@ -35,11 +35,6 @@ func (p *Platform) startDesktopServices() {
 		}
 	})
 }
-
-// portalParentWindow reserves the FileChooser parent_window hook on Wayland.
-// Returning "" omits parent anchoring until ADR-069 Stage 4 wires asynchronous
-// xdg_foreign (zxdg_exporter_v2) surface handle export.
-func (p *Platform) portalParentWindow() string { return "" }
 
 func (s *Platform) DarkAppearance() bool           { return s.settings.Dark }
 func (s *Platform) WatchAppearance(changed func()) { s.appearanceChanged = changed }

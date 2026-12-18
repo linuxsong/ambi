@@ -13,10 +13,9 @@ import (
 
 type fakeFileDialogPlatform struct {
 	platform.Platform
-	posted     []func()
-	openPaths  []string
-	savePath   string
-	openCancel bool
+	posted    []func()
+	openPaths []string
+	savePath  string
 }
 
 func (f *fakeFileDialogPlatform) Post(fn func()) {

@@ -41,3 +41,9 @@ func (*Tree) verifyFlexContainerBranch1Check(*flexItem, optF32, optF32, float32,
 }
 func (*Tree) verifyFlexContainerSkipCheck(*flexItem, optF32, optF32, float32) {}
 func (*Tree) verifyFlexResolveClampCheck(*flexItem, float32, optF32, float32) {}
+
+// Compile-time references keeping zero-sized build-tag stub types and fields alive.
+var _ = func(t *Tree, item *flexItem) {
+	_ = t.check
+	_ = item.check
+}

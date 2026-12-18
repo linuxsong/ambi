@@ -907,7 +907,6 @@ type trayPanelHookEvents struct {
 	anchors []platform.TrayAnchor
 	points  [][2]int32
 	opens   int
-	usePt   bool
 }
 
 func (h *trayPanelHookEvents) WithXdgActivationToken(token string, action func()) {

@@ -876,7 +876,8 @@ func appendStartupInfo(b []byte, p *profileSession) []byte {
 		{"startup_first_frame_wait_ms", winEnd, firstFrameStart},
 		{"startup_first_frame_ms", firstFrameStart, firstSubmit},
 	}
-	for _, seg := range segments {
+	for i := range segments {
+		seg := &segments[i]
 		if !seg.from.IsZero() && !seg.to.IsZero() {
 			writeLine(seg.key, seg.to.Sub(seg.from))
 		}

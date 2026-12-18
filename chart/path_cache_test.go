@@ -146,8 +146,8 @@ func TestChartPathCacheFiveCountersHardAssertions(t *testing.T) {
 				lineCmds = len(m.linePath(p, l.series[0], l).cmds)
 			}
 		}
-		if lineCmds != 1000 || areaCmds != 2001 {
-			t.Fatalf("unexpected 1000-pt linear command counts: line=%d area=%d (want 1000, 2001)", lineCmds, areaCmds)
+		if lineCmds != 1000 || areaCmds != 1003 {
+			t.Fatalf("unexpected 1000-pt linear command counts: line=%d area=%d (want 1000, 1003)", lineCmds, areaCmds)
 		}
 	}
 

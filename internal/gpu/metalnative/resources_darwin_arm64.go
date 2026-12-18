@@ -59,6 +59,11 @@ func (d *Device) CreateBuffer(desc webgpu.BufferDescriptor) webgpu.Buffer {
 	b := &bufferRes{mtlBuf: mtlBuf, size: desc.Size, usage: desc.Usage}
 	if opts == mtlResourceStorageModeShared {
 		b.contents = d.rt.msgPtr(mtlBuf, d.rt.selContents)
+		if b.contents == nil {
+			d.rt.release(mtlBuf)
+			d.recordFault(webgpu.StageDevice, fmt.Errorf("metal: shared buffer contents() returned nil (size=%d)", allocSize))
+			return 0
+		}
 	}
 	return webgpu.Buffer(d.registerLocked(b))
 }
@@ -180,6 +185,10 @@ func (d *Device) CreateShaderModule(desc webgpu.ShaderModuleDescriptor) webgpu.S
 	var compileErr string
 	d.rt.withAutoreleasePool(func() {
 		nsSrc := d.rt.newNSString(spec.msl)
+		if nsSrc == 0 {
+			compileErr = "invalid UTF-8 MSL source"
+			return
+		}
 		defer d.rt.release(nsSrc)
 		var nsErr uintptr
 		mtlLib = d.rt.msgID2PtrOutErr(d.device, d.rt.selNewLibraryWithSourceOptErr, nsSrc, 0, &nsErr)
@@ -310,6 +319,10 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 			if !bok {
 				return 0
 			}
+			if buf.mappedCount > 0 {
+				d.failValidation("CreateBindGroup binding %d buffer is currently mapped", e.Binding)
+				return 0
+			}
 			wantUsage := webgpu.BufferUsageUniform
 			if le.Buffer == webgpu.BufferBindingReadOnlyStorage {
 				wantUsage = webgpu.BufferUsageStorage
@@ -321,6 +334,7 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 			if _, rok := d.validateBufferRangeLocked("CreateBindGroup", buf.size, e.Offset, e.Size, false); !rok {
 				return 0
 			}
+			be.kind = bindingBuffer
 			be.mtlObj, be.offset, be.seqPtr = buf.mtlBuf, e.Offset, &buf.lastSubmitSeq
 
 		case le.TextureSample != webgpu.TextureSampleNone:
@@ -332,6 +346,7 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 				d.failValidation("CreateBindGroup binding %d texture lacks TextureUsageTextureBinding", e.Binding)
 				return 0
 			}
+			be.kind = bindingTexture
 			be.mtlObj, be.seqPtr = tv.mtlTex, &tv.tex.lastSubmitSeq
 
 		case le.Sampler != webgpu.SamplerBindingNone:
@@ -339,6 +354,7 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 			if !sok {
 				return 0
 			}
+			be.kind = bindingSampler
 			be.mtlObj, be.seqPtr = s.mtlSamp, &s.lastSubmitSeq
 		}
 		resolved = append(resolved, be)
@@ -361,24 +377,17 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 	if !ok {
 		return 0
 	}
-	var layout *pipelineLayoutRes
-	var inferredGroups [][]webgpu.BindGroupLayoutEntry
-	if desc.Layout != 0 {
-		layout, ok = lookup[*pipelineLayoutRes](d, uint64(desc.Layout), "CreateRenderPipeline")
-		if !ok {
-			return 0
-		}
-	} else {
-		if shader.spec.inferred == nil {
-			d.failValidation("CreateRenderPipeline cannot infer layout for shader module %d", desc.Module)
-			return 0
-		}
-		groups, iok := shader.spec.inferred(desc.VertexEntry, desc.FragmentEntry)
-		if !iok {
-			d.failValidation("CreateRenderPipeline unknown entry points (%q, %q)", desc.VertexEntry, desc.FragmentEntry)
-			return 0
-		}
-		inferredGroups = groups
+	if desc.Layout == 0 {
+		d.failValidation("CreateRenderPipeline requires explicit PipelineLayout")
+		return 0
+	}
+	layout, ok := lookup[*pipelineLayoutRes](d, uint64(desc.Layout), "CreateRenderPipeline")
+	if !ok {
+		return 0
+	}
+	if err := validateExplicitLayoutForShader(layout, &shader.spec, desc.VertexEntry, desc.FragmentEntry); err != nil {
+		d.failValidation("%v", err)
+		return 0
 	}
 
 	mtlFmt, _, ok := toMetalPixelFormat(desc.Format)
@@ -404,7 +413,7 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 		}
 		var seenLoc [32]bool
 		for _, a := range desc.Attributes {
-			if a.ShaderLocation >= 31 || seenLoc[a.ShaderLocation] || a.Offset%4 != 0 || a.Offset+16 > desc.ArrayStride {
+			if a.ShaderLocation >= 31 || seenLoc[a.ShaderLocation] || a.Offset%4 != 0 || desc.ArrayStride < 16 || a.Offset > desc.ArrayStride-16 {
 				d.failValidation("CreateRenderPipeline invalid attribute loc=%d offset=%d stride=%d", a.ShaderLocation, a.Offset, desc.ArrayStride)
 				return 0
 			}
@@ -417,6 +426,9 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 	d.rt.withAutoreleasePool(func() {
 		loadFn := func(name string) uintptr {
 			ns := d.rt.newNSString(name)
+			if ns == 0 {
+				return 0
+			}
 			defer d.rt.release(ns)
 			return d.rt.msgIDPtr(shader.mtlLib, d.rt.selNewFunctionWithName, ns)
 		}
@@ -494,10 +506,84 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 	}
 
 	return webgpu.RenderPipeline(d.registerLocked(&pipelineRes{
-		mtlPipe: mtlPipe, layout: layout, inferredGroups: inferredGroups, spec: shader.spec,
+		mtlPipe: mtlPipe, layout: layout, spec: shader.spec,
 		arrayStride: desc.ArrayStride, needsVertexBuffer: needsVBuf,
 		vertexBufferIndex: shader.spec.vertexBufferIndex, colorFormat: desc.Format,
 	}))
+}
+
+func validateExplicitLayoutForShader(layout *pipelineLayoutRes, spec *shaderModuleSpec, vertexEntry, fragmentEntry string) error {
+	if spec.required != nil {
+		wantGroups, ok := spec.required(vertexEntry, fragmentEntry)
+		if !ok {
+			return fmt.Errorf("CreateRenderPipeline unknown entry points (%q, %q)", vertexEntry, fragmentEntry)
+		}
+		if err := validateRequiredGroups(layout.groups, wantGroups); err != nil {
+			return err
+		}
+		return validateBindingsAgainstLayout(layout.groups, spec.bindings, false)
+	}
+	return validateBindingsAgainstLayout(layout.groups, spec.bindings, true)
+}
+
+func validateRequiredGroups(groups []*bindGroupLayoutRes, wantGroups [][]webgpu.BindGroupLayoutEntry) error {
+	if len(groups) < len(wantGroups) {
+		return fmt.Errorf("CreateRenderPipeline layout has %d bind groups, need at least %d", len(groups), len(wantGroups))
+	}
+	for g, wantEntries := range wantGroups {
+		for _, want := range wantEntries {
+			if err := validateRequiredEntry(g, groups[g].entries, want); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateRequiredEntry(group int, entries []webgpu.BindGroupLayoutEntry, want webgpu.BindGroupLayoutEntry) error {
+	idx := slices.IndexFunc(entries, func(e webgpu.BindGroupLayoutEntry) bool { return e.Binding == want.Binding })
+	if idx < 0 {
+		return fmt.Errorf("CreateRenderPipeline layout missing @group(%d) @binding(%d)", group, want.Binding)
+	}
+	got := entries[idx]
+	texOK := got.TextureSample == want.TextureSample ||
+		(want.TextureSample == webgpu.TextureSampleUnfilterableFloat && got.TextureSample == webgpu.TextureSampleFloat)
+	if got.Buffer != want.Buffer || !texOK || got.Sampler != want.Sampler {
+		return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) binding type mismatch", group, want.Binding)
+	}
+	if got.Visibility&want.Visibility != want.Visibility {
+		return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) visibility %#x missing required stage %#x",
+			group, want.Binding, uint64(got.Visibility), uint64(want.Visibility))
+	}
+	return nil
+}
+
+func validateBindingsAgainstLayout(groups []*bindGroupLayoutRes, targets []metalBindingTarget, requireAll bool) error {
+	for _, target := range targets {
+		if int(target.group) >= len(groups) {
+			if requireAll {
+				return fmt.Errorf("CreateRenderPipeline layout missing @group(%d) for shader binding %d", target.group, target.binding)
+			}
+			continue
+		}
+		entries := groups[target.group].entries
+		idx := slices.IndexFunc(entries, func(e webgpu.BindGroupLayoutEntry) bool { return e.Binding == target.binding })
+		if idx < 0 {
+			if requireAll {
+				return fmt.Errorf("CreateRenderPipeline layout missing @group(%d) @binding(%d)", target.group, target.binding)
+			}
+			continue
+		}
+		got := entries[idx]
+		if layoutEntryKind(got) != target.kind {
+			return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) kind mismatch with shader", target.group, target.binding)
+		}
+		if requireAll && got.Visibility&target.stages != target.stages {
+			return fmt.Errorf("CreateRenderPipeline @group(%d) @binding(%d) visibility %#x missing shader stage %#x",
+				target.group, target.binding, uint64(got.Visibility), uint64(target.stages))
+		}
+	}
+	return nil
 }
 
 func boolInt(b bool) int {

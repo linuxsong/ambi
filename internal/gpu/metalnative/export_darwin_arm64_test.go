@@ -4,7 +4,6 @@ package metalnative
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
 	"testing"
 	"unsafe"
 
@@ -95,8 +94,42 @@ func TestMetalABISizesAndConversions(t *testing.T) {
 		}
 	}
 
-	sum := sha256.Sum256([]byte(ambiMSLSource))
-	if got := hex.EncodeToString(sum[:]); got != ambiMSLSHA256 {
-		t.Fatalf("embedded MSL sha256 = %s, want %s", got, ambiMSLSHA256)
+	if got := EmbeddedMSLSHA256(); got != ExpectedMSLSHA256 {
+		t.Fatalf("embedded MSL sha256 = %s, want %s", got, ExpectedMSLSHA256)
+	}
+}
+
+func TestEncoderTouchInlineCapAndSlowPath(t *testing.T) {
+	var enc encoderRes
+	enc.touched = enc.inlineTouched[:0]
+	enc.touch(nil)
+	if len(enc.touched) != 0 || enc.touchedSet != nil {
+		t.Fatalf("touch(nil) mutated state: len=%d set=%v", len(enc.touched), enc.touchedSet != nil)
+	}
+
+	const inlineCap = len(enc.inlineTouched)
+	seqs := make([]uint64, inlineCap+4)
+	// Fill up to exact inline capacity (cap).
+	for i := 0; i < inlineCap; i++ {
+		enc.touch(&seqs[i])
+	}
+	// Duplicate touch inside inline fast path must not allocate touchedSet or grow touched.
+	enc.touch(&seqs[0])
+	enc.touch(&seqs[inlineCap-1])
+	if len(enc.touched) != inlineCap || enc.touchedSet != nil {
+		t.Fatalf("at inline cap: len=%d set=%v, want len=%d set=false", len(enc.touched), enc.touchedSet != nil, inlineCap)
+	}
+
+	// Touch cap+1 to spill into touchedSet slow path.
+	enc.touch(&seqs[inlineCap])
+	if len(enc.touched) != inlineCap+1 || len(enc.touchedSet) != inlineCap+1 {
+		t.Fatalf("at cap+1: len=%d setLen=%d, want %d", len(enc.touched), len(enc.touchedSet), inlineCap+1)
+	}
+	// Duplicate touch on slow path must deduplicate; additional unique touches must append.
+	enc.touch(&seqs[0])
+	enc.touch(&seqs[inlineCap])
+	enc.touch(&seqs[inlineCap+1])
+	if len(enc.touched) != inlineCap+2 || len(enc.touchedSet) != inlineCap+2 {
+		t.Fatalf("after slow-path dedup+append: len=%d setLen=%d, want %d", len(enc.touched), len(enc.touchedSet), inlineCap+2)
 	}
 }

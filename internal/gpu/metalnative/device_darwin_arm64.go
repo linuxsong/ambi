@@ -62,12 +62,31 @@ type pipelineLayoutRes struct {
 	groups []*bindGroupLayoutRes
 }
 
+const maxBindGroupEntries = 4
+
+var _ [maxBindGroupEntries]webgpu.BindGroupEntry = webgpu.BindGroupDescriptor{}.Entries
+
 type boundEntry struct {
 	binding    uint32
+	kind       bindingKind
 	visibility webgpu.ShaderStage
 	mtlObj     uintptr // retained MTLBuffer / MTLTexture / MTLSamplerState
 	offset     uint64
 	seqPtr     *uint64 // points to underlying buffer/texture/sampler lastSubmitSeq
+}
+
+type boundGroupSnapshot struct {
+	group   *bindGroupRes
+	layout  *bindGroupLayoutRes
+	entries [maxBindGroupEntries]boundEntry
+	count   uint8
+}
+
+func (s *boundGroupSnapshot) release(rt *mtlRuntime) {
+	for i := 0; i < int(s.count); i++ {
+		rt.release(s.entries[i].mtlObj)
+	}
+	*s = boundGroupSnapshot{}
 }
 
 type bindGroupRes struct {
@@ -79,7 +98,6 @@ type bindGroupRes struct {
 type pipelineRes struct {
 	mtlPipe           uintptr
 	layout            *pipelineLayoutRes
-	inferredGroups    [][]webgpu.BindGroupLayoutEntry
 	spec              shaderModuleSpec
 	arrayStride       uint64
 	needsVertexBuffer bool
@@ -134,6 +152,7 @@ func (e *encoderRes) closeActivePassLocked(d *Device) {
 		d.rt.release(rp.mtlEnc)
 		rp.mtlEnc = 0
 	}
+	rp.releaseBoundRefsLocked(d.rt)
 }
 
 type cmdBufRes struct {
@@ -151,8 +170,10 @@ type renderPassRes struct {
 	rtFormat          webgpu.TextureFormat
 
 	boundPipe     *pipelineRes
-	boundGroups   [2]*bindGroupRes
+	boundPipeObj  uintptr // retained MTLRenderPipelineState
+	boundGroups   [2]boundGroupSnapshot
 	boundVBuf     *bufferRes
+	boundVBufObj  uintptr // retained MTLBuffer
 	vbufOffset    uint64
 	vbufBoundSize uint64
 
@@ -160,6 +181,50 @@ type renderPassRes struct {
 	appliedGroups  [2]*bindGroupRes
 	appliedVBuf    *bufferRes
 	appliedVBufOff uint64
+}
+
+func (rp *renderPassRes) setPipelineLocked(rt *mtlRuntime, p *pipelineRes) {
+	nextObj := rt.retain(p.mtlPipe)
+	rt.release(rp.boundPipeObj)
+	rp.boundPipe = p
+	rp.boundPipeObj = nextObj
+}
+
+func (rp *renderPassRes) setVertexBufferLocked(rt *mtlRuntime, buf *bufferRes, offset, boundSize uint64) {
+	nextObj := rt.retain(buf.mtlBuf)
+	rt.release(rp.boundVBufObj)
+	rp.boundVBuf = buf
+	rp.boundVBufObj = nextObj
+	rp.vbufOffset = offset
+	rp.vbufBoundSize = boundSize
+}
+
+func (rp *renderPassRes) setBindGroupLocked(rt *mtlRuntime, index uint32, bg *bindGroupRes) {
+	next := boundGroupSnapshot{
+		group:  bg,
+		layout: bg.layout,
+		count:  uint8(len(bg.entries)),
+	}
+	for i := range bg.entries {
+		next.entries[i] = bg.entries[i]
+		rt.retain(next.entries[i].mtlObj)
+	}
+	rp.boundGroups[index].release(rt)
+	rp.boundGroups[index] = next
+	rp.appliedGroups[index] = nil
+}
+
+func (rp *renderPassRes) releaseBoundRefsLocked(rt *mtlRuntime) {
+	rt.release(rp.boundPipeObj)
+	rt.release(rp.boundVBufObj)
+	for i := range rp.boundGroups {
+		rp.boundGroups[i].release(rt)
+	}
+	rp.boundPipe, rp.boundPipeObj = nil, 0
+	rp.boundVBuf, rp.boundVBufObj = nil, 0
+	rp.vbufOffset, rp.vbufBoundSize = 0, 0
+	rp.appliedPipe, rp.appliedVBuf, rp.appliedVBufOff = nil, nil, 0
+	rp.appliedGroups = [2]*bindGroupRes{}
 }
 
 type mappedReadNode struct {
@@ -264,10 +329,10 @@ func (d *Device) recordFault(stage webgpu.Stage, err error) {
 	}
 	d.faultMu.Lock()
 	if stage == webgpu.StageDeviceLost {
-		d.lost.Store(true)
 		if d.fault == nil {
 			d.fault = webgpu.ForceStage(webgpu.StageDeviceLost, err)
 		}
+		d.lost.Store(true)
 	} else if d.fault == nil {
 		d.fault = webgpu.WrapStage(stage, err)
 	}

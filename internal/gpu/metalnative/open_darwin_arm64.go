@@ -5,7 +5,6 @@ package metalnative
 import (
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -42,11 +41,7 @@ func Open() (*Device, error) {
 // opts filtering, creates a command queue on the first matching hardware device,
 // and returns a diagnostic OpenReport alongside any error.
 func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
-	rawFilter := opts.AdapterOverride
-	if rawFilter == "" {
-		rawFilter = os.Getenv(AdapterEnv)
-	}
-	filter := parseAdapterFilter(rawFilter)
+	filter := resolveAdapterFilter(opts)
 	rep := &OpenReport{
 		FormatVersion: DiagnosticReportVersion,
 		Backend:       webgpu.BackendMetal,
@@ -175,6 +170,7 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 			continue
 		}
 		diags[idx].Status = "selected"
+		markUntriedCandidates(diags)
 		selInfo := candidates[idx].info
 		rep.Selected = &selInfo
 		releaseUnused(idx)

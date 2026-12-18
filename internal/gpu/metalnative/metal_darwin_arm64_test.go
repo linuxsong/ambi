@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -327,7 +328,7 @@ fragment float4 fs_storage(Out in [[stage_in]]) {
 		}
 	})
 
-	t.Run("InferredLayoutAndOffsetBinding", func(t *testing.T) {
+	t.Run("StorageBufferNonZeroOffsetAndCloseCleanup", func(t *testing.T) {
 		dev := openRequiredDevice(t)
 		defer dev.Close()
 
@@ -779,6 +780,7 @@ func TestCommandBufferErrorsDeviceLossAndConcurrentQueries(t *testing.T) {
 		defer dev.Close()
 
 		var wg sync.WaitGroup
+		var lostBeforeFault atomic.Bool
 		stop := make(chan struct{})
 		for i := 0; i < 4; i++ {
 			wg.Add(1)
@@ -789,8 +791,10 @@ func TestCommandBufferErrorsDeviceLossAndConcurrentQueries(t *testing.T) {
 					case <-stop:
 						return
 					default:
+						if dev.DeviceLost() && dev.Fault() == nil {
+							lostBeforeFault.Store(true)
+						}
 						_ = dev.Fault()
-						_ = dev.DeviceLost()
 					}
 				}
 			}()
@@ -805,6 +809,10 @@ func TestCommandBufferErrorsDeviceLossAndConcurrentQueries(t *testing.T) {
 		dev.WaitIdle()
 		close(stop)
 		wg.Wait()
+
+		if lostBeforeFault.Load() {
+			t.Fatal("observed DeviceLost()==true while Fault()==nil")
+		}
 
 		if !dev.DeviceLost() {
 			t.Fatal("expected DeviceLost after DeviceRemoved error")
@@ -900,6 +908,876 @@ func TestCommandBufferErrorsDeviceLossAndConcurrentQueries(t *testing.T) {
 		dev.ReleaseCommandEncoder(enc)
 		dev.ReleaseTextureView(tv)
 		dev.ReleaseTexture(tex)
+	})
+}
+
+func TestSubmitZeroFlushesWithoutFault(t *testing.T) {
+	dev := openRequiredDevice(t)
+	defer dev.Close()
+
+	before := dev.snapshot()
+	dev.Submit(0)
+	dev.Submit(0)
+	if dev.Fault() != nil {
+		t.Fatalf("Submit(0) on healthy device faulted: %v", dev.Fault())
+	}
+	if after := dev.snapshot(); after.nextSeq != before.nextSeq || after.hasPending {
+		t.Fatalf("Submit(0) mutated submission state: before=%+v after=%+v", before, after)
+	}
+
+	// Submit(0) while a real command buffer is in flight must stay healthy.
+	tex := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+		Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	defer dev.ReleaseTexture(tex)
+	tv := dev.CreateTextureView(tex)
+	defer dev.ReleaseTextureView(tv)
+
+	enc := dev.CreateCommandEncoder()
+	rp := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+		ColorAttachment: webgpu.RenderPassColorAttachment{
+			View:           tv,
+			LoadOperation:  webgpu.LoadOperationClear,
+			StoreOperation: webgpu.StoreOperationStore,
+			ClearValue:     webgpu.Color{Red: 0.5, Green: 0.25, Blue: 0.75, Alpha: 1},
+		},
+	})
+	dev.EndRenderPass(rp)
+	cb := dev.Finish(enc)
+	dev.ReleaseCommandEncoder(enc)
+	dev.Submit(cb)
+	dev.ReleaseCommandBuffer(cb)
+	dev.Submit(0)
+
+	if dev.Fault() != nil {
+		t.Fatalf("Submit(0) while pending faulted: %v", dev.Fault())
+	}
+	px := readBackRGBA(t, dev, tex, 4, 4)
+	if diffInt(px[0], 128) > 1 || diffInt(px[1], 64) > 1 || diffInt(px[2], 191) > 1 || px[3] != 255 {
+		t.Fatalf("pixel after Submit(0) = (%d,%d,%d,%d)", px[0], px[1], px[2], px[3])
+	}
+}
+
+func TestReleaseBoundResourcesBeforeDrawAndAcrossPipelineSwitch(t *testing.T) {
+	const testWGSL = `// release-bound-resources-test
+@group(0) @binding(0) var<uniform> tint: vec4<f32>;
+@vertex fn vs_main(@location(0) inst: vec4<f32>) -> @builtin(position) vec4<f32> { return inst + tint; }
+@fragment fn fs_a() -> @location(0) vec4<f32> { return tint; }
+@fragment fn fs_b() -> @location(0) vec4<f32> { return tint; }
+`
+	const testMSL = `
+#include <metal_stdlib>
+using namespace metal;
+struct VertIn {
+	float4 inst [[attribute(0)]];
+};
+struct VertOut {
+	float4 pos [[position]];
+	float4 col [[user(loc0)]];
+};
+vertex VertOut vs_main(uint vi [[vertex_id]], VertIn in [[stage_in]], constant float4& tint [[buffer(0)]]) {
+	float2 pts[6] = {
+		float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0),
+		float2(-1.0,  1.0), float2(1.0, -1.0), float2(1.0,  1.0)
+	};
+	VertOut o;
+	o.pos = float4(pts[vi], 0.0, 1.0);
+	o.col = in.inst * tint;
+	return o;
+}
+fragment float4 fs_a(VertOut in [[stage_in]]) { return in.col; }
+fragment float4 fs_b(VertOut in [[stage_in]]) { return float4(in.col.zyx, in.col.w); }
+`
+	registerTestShader(t, testWGSL, shaderModuleSpec{
+		msl:               testMSL,
+		vertexBufferIndex: 1,
+		bindings: []metalBindingTarget{
+			{group: 0, binding: 0, kind: bindingBuffer, index: 0, stages: webgpu.ShaderStageVertex},
+		},
+	})
+
+	packFloat4 := func(a, b, c, d float32) []byte {
+		var raw [16]byte
+		for i, v := range [4]float32{a, b, c, d} {
+			binary.LittleEndian.PutUint32(raw[i*4:], math.Float32bits(v))
+		}
+		return raw[:]
+	}
+
+	makeSetup := func(t *testing.T, dev *Device) (pipeA, pipeB webgpu.RenderPipeline, bg webgpu.BindGroup, vbuf, ubuf webgpu.Buffer, rtTex webgpu.Texture, rtView webgpu.TextureView) {
+		t.Helper()
+		sm := dev.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: testWGSL})
+		bgl := dev.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 1,
+			Entries: [4]webgpu.BindGroupLayoutEntry{
+				{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+			},
+		})
+		pl := dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+			BindGroupLayoutCount: 1,
+			BindGroupLayouts:     [2]webgpu.BindGroupLayout{bgl},
+		})
+		attrs := []webgpu.VertexAttribute{{Offset: 0, ShaderLocation: 0}}
+		pipeA = dev.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Layout: pl, Module: sm, VertexEntry: "vs_main", FragmentEntry: "fs_a",
+			ArrayStride: 16, Attributes: attrs, Format: webgpu.TextureFormatRGBA8Unorm,
+			SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+		})
+		pipeB = dev.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Layout: pl, Module: sm, VertexEntry: "vs_main", FragmentEntry: "fs_b",
+			ArrayStride: 16, Attributes: attrs, Format: webgpu.TextureFormatRGBA8Unorm,
+			SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+		})
+		dev.ReleasePipelineLayout(pl)
+		dev.ReleaseShaderModule(sm)
+
+		ubuf = dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 16})
+		dev.WriteBuffer(ubuf, 0, packFloat4(1.0, 0.5, 0.25, 1.0))
+		vbuf = dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination, Size: 16})
+		dev.WriteBuffer(vbuf, 0, packFloat4(0.8, 1.0, 1.0, 1.0))
+
+		bg = dev.CreateBindGroup(webgpu.BindGroupDescriptor{
+			Layout: bgl, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: ubuf, Offset: 0, Size: 16}},
+		})
+		dev.ReleaseBindGroupLayout(bgl)
+
+		rtTex = dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		rtView = dev.CreateTextureView(rtTex)
+		if dev.Fault() != nil {
+			t.Fatalf("setup failed: %v", dev.Fault())
+		}
+		return
+	}
+
+	t.Run("ReleaseAllBeforeDrawAndSelfRebind", func(t *testing.T) {
+		dev := openRequiredDevice(t)
+		pipeA, pipeB, bg, vbuf, ubuf, rtTex, rtView := makeSetup(t, dev)
+		dev.ReleaseRenderPipeline(pipeB)
+
+		enc := dev.CreateCommandEncoder()
+		rp := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: rtView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		// Rebind each handle twice to exercise self-assignment retain-before-release safety.
+		dev.SetPipeline(rp, pipeA)
+		dev.SetPipeline(rp, pipeA)
+		dev.SetBindGroup(rp, 0, bg)
+		dev.SetBindGroup(rp, 0, bg)
+		dev.SetVertexBuffer(rp, 0, vbuf, 0, 16)
+		dev.SetVertexBuffer(rp, 0, vbuf, 0, 16)
+
+		// Release every bound handle BEFORE Draw so only renderPassRes snapshots keep Metal objects alive.
+		dev.ReleaseRenderPipeline(pipeA)
+		dev.ReleaseBindGroup(bg)
+		dev.ReleaseBuffer(vbuf)
+		dev.ReleaseBuffer(ubuf)
+		dev.ReleaseTextureView(rtView)
+
+		dev.Draw(rp, 6, 1, 0, 0)
+		dev.EndRenderPass(rp)
+		cb := dev.Finish(enc)
+		dev.ReleaseCommandEncoder(enc)
+		dev.Submit(cb)
+		dev.ReleaseCommandBuffer(cb)
+
+		px := readBackRGBA(t, dev, rtTex, 4, 4)
+		dev.ReleaseTexture(rtTex)
+		if dev.Fault() != nil {
+			t.Fatalf("unexpected fault: %v", dev.Fault())
+		}
+		// Expected col = (0.8*1.0, 1.0*0.5, 1.0*0.25, 1.0) => ~(204, 128, 64, 255).
+		if diffInt(px[0], 204) > 1 || diffInt(px[1], 128) > 1 || diffInt(px[2], 64) > 1 || px[3] != 255 {
+			t.Fatalf("pixel = (%d,%d,%d,%d), want ~(204,128,64,255)", px[0], px[1], px[2], px[3])
+		}
+		dev.Close()
+		if snap := dev.snapshot(); snap.liveHandles != 0 || snap.deferred != 0 || snap.leakedOnClose != 0 {
+			t.Fatalf("close snapshot leaked: %+v", snap)
+		}
+	})
+
+	t.Run("ReleaseBindGroupThenSwitchPipelineAndRedraw", func(t *testing.T) {
+		dev := openRequiredDevice(t)
+		pipeA, pipeB, bg, vbuf, ubuf, rtTex, rtView := makeSetup(t, dev)
+
+		enc := dev.CreateCommandEncoder()
+		rp := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: rtView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		dev.SetPipeline(rp, pipeA)
+		dev.SetBindGroup(rp, 0, bg)
+		dev.SetVertexBuffer(rp, 0, vbuf, 0, 16)
+		// Release bg immediately; second Draw after switching to pipeB re-applies bg from pass snapshot.
+		dev.ReleaseBindGroup(bg)
+		dev.ReleaseBuffer(ubuf)
+
+		dev.Draw(rp, 6, 1, 0, 0)
+		dev.SetPipeline(rp, pipeB)
+		dev.ReleaseRenderPipeline(pipeA)
+		dev.ReleaseRenderPipeline(pipeB)
+		dev.ReleaseBuffer(vbuf)
+		dev.Draw(rp, 6, 1, 0, 0)
+		dev.EndRenderPass(rp)
+		cb := dev.Finish(enc)
+		dev.ReleaseCommandEncoder(enc)
+		dev.ReleaseTextureView(rtView)
+		dev.Submit(cb)
+		dev.ReleaseCommandBuffer(cb)
+
+		px := readBackRGBA(t, dev, rtTex, 4, 4)
+		dev.ReleaseTexture(rtTex)
+		if dev.Fault() != nil {
+			t.Fatalf("unexpected fault: %v", dev.Fault())
+		}
+		// fs_b draws (col.z, col.y, col.x, 1) with BlendFactorOne over fs_a (204,128,64) => saturated (255,255,255,255).
+		// Using ClearValue=0 and BlendFactorOne over alpha=1: dst_factor = 1-1 = 0, so output = fs_b = ~(64, 128, 204, 255).
+		if diffInt(px[0], 64) > 1 || diffInt(px[1], 128) > 1 || diffInt(px[2], 204) > 1 || px[3] != 255 {
+			t.Fatalf("post-switch pixel = (%d,%d,%d,%d), want ~(64,128,204,255)", px[0], px[1], px[2], px[3])
+		}
+		dev.Close()
+		if snap := dev.snapshot(); snap.liveHandles != 0 || snap.deferred != 0 || snap.leakedOnClose != 0 {
+			t.Fatalf("close snapshot leaked: %+v", snap)
+		}
+	})
+}
+
+func TestExplicitPipelineLayoutValidationMatchesShaderBindings(t *testing.T) {
+	const testWGSL = `// explicit-layout-validation-test
+@group(0) @binding(0) var<uniform> u: vec4<f32>;
+@vertex fn vs_v() -> @builtin(position) vec4<f32> { return u; }
+@fragment fn fs_v() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+`
+	const testMSL = `
+#include <metal_stdlib>
+using namespace metal;
+struct VOut { float4 pos [[position]]; float4 col [[user(loc0)]]; };
+vertex VOut vs_v(uint vi [[vertex_id]], constant float4& u [[buffer(0)]]) {
+	float2 pts[6] = {
+		float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0),
+		float2(-1.0,  1.0), float2(1.0, -1.0), float2(1.0,  1.0)
+	};
+	return VOut{float4(pts[vi], 0.0, 1.0), u};
+}
+fragment float4 fs_v(VOut in [[stage_in]]) { return in.col; }
+`
+	registerTestShader(t, testWGSL, shaderModuleSpec{
+		msl:               testMSL,
+		vertexBufferIndex: 1,
+		bindings: []metalBindingTarget{
+			{group: 0, binding: 0, kind: bindingBuffer, index: 0, stages: webgpu.ShaderStageVertex},
+		},
+	})
+
+	rejectCases := []struct {
+		name    string
+		nilPL   bool
+		entries []webgpu.BindGroupLayoutEntry
+	}{
+		{name: "ZeroPipelineLayout", nilPL: true},
+		{name: "EmptyPipelineLayout", entries: nil},
+		{
+			name: "MismatchedKindTextureInsteadOfBuffer",
+			entries: []webgpu.BindGroupLayoutEntry{
+				{Binding: 0, Visibility: webgpu.ShaderStageVertex, TextureSample: webgpu.TextureSampleFloat},
+			},
+		},
+		{
+			name: "MissingVertexVisibilityStage",
+			entries: []webgpu.BindGroupLayoutEntry{
+				{Binding: 0, Visibility: webgpu.ShaderStageFragment, Buffer: webgpu.BufferBindingUniform},
+			},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := openRequiredDevice(t)
+			defer dev.Close()
+			sm := dev.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: testWGSL})
+			defer dev.ReleaseShaderModule(sm)
+
+			var pl webgpu.PipelineLayout
+			if !tc.nilPL {
+				if len(tc.entries) == 0 {
+					pl = dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{})
+				} else {
+					var desc webgpu.BindGroupLayoutDescriptor
+					desc.EntryCount = uint32(len(tc.entries))
+					copy(desc.Entries[:], tc.entries)
+					bgl := dev.CreateBindGroupLayout(desc)
+					defer dev.ReleaseBindGroupLayout(bgl)
+					pl = dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+						BindGroupLayoutCount: 1,
+						BindGroupLayouts:     [2]webgpu.BindGroupLayout{bgl},
+					})
+				}
+				defer dev.ReleasePipelineLayout(pl)
+			}
+
+			pipe := dev.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+				Layout: pl, Module: sm, VertexEntry: "vs_v", FragmentEntry: "fs_v",
+				Format: webgpu.TextureFormatRGBA8Unorm, SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+			})
+			if pipe != 0 {
+				dev.ReleaseRenderPipeline(pipe)
+				t.Fatalf("case %s unexpectedly created pipeline", tc.name)
+			}
+			if st, ok := webgpu.StageOf(dev.Fault()); !ok || st != webgpu.StageDevice {
+				t.Fatalf("case %s fault stage = (%v, %v), want StageDevice (err=%v)", tc.name, st, ok, dev.Fault())
+			}
+		})
+	}
+
+	t.Run("SupersetVisibilityClampedToShaderStages", func(t *testing.T) {
+		dev := openRequiredDevice(t)
+		defer dev.Close()
+		sm := dev.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: testWGSL})
+		defer dev.ReleaseShaderModule(sm)
+		bgl := dev.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 1,
+			Entries: [4]webgpu.BindGroupLayoutEntry{
+				{Binding: 0, Visibility: webgpu.ShaderStageVertex | webgpu.ShaderStageFragment, Buffer: webgpu.BufferBindingUniform},
+			},
+		})
+		defer dev.ReleaseBindGroupLayout(bgl)
+		pl := dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+			BindGroupLayoutCount: 1,
+			BindGroupLayouts:     [2]webgpu.BindGroupLayout{bgl},
+		})
+		defer dev.ReleasePipelineLayout(pl)
+		pipe := dev.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Layout: pl, Module: sm, VertexEntry: "vs_v", FragmentEntry: "fs_v",
+			Format: webgpu.TextureFormatRGBA8Unorm, SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+		})
+		if pipe == 0 {
+			t.Fatalf("superset visibility layout rejected: %v", dev.Fault())
+		}
+		defer dev.ReleaseRenderPipeline(pipe)
+
+		ubuf := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 16})
+		defer dev.ReleaseBuffer(ubuf)
+		var raw [16]byte
+		for i, v := range [4]float32{0.2, 0.8, 0.4, 1.0} {
+			binary.LittleEndian.PutUint32(raw[i*4:], math.Float32bits(v))
+		}
+		dev.WriteBuffer(ubuf, 0, raw[:])
+		bg := dev.CreateBindGroup(webgpu.BindGroupDescriptor{
+			Layout: bgl, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: ubuf, Offset: 0, Size: 16}},
+		})
+		defer dev.ReleaseBindGroup(bg)
+
+		rtTex := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer dev.ReleaseTexture(rtTex)
+		rtView := dev.CreateTextureView(rtTex)
+		defer dev.ReleaseTextureView(rtView)
+
+		enc := dev.CreateCommandEncoder()
+		rp := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: rtView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		dev.SetPipeline(rp, pipe)
+		dev.SetBindGroup(rp, 0, bg)
+		dev.Draw(rp, 6, 1, 0, 0)
+		dev.EndRenderPass(rp)
+		cb := dev.Finish(enc)
+		dev.ReleaseCommandEncoder(enc)
+		dev.Submit(cb)
+		dev.ReleaseCommandBuffer(cb)
+
+		px := readBackRGBA(t, dev, rtTex, 2, 2)
+		if diffInt(px[0], 51) > 1 || diffInt(px[1], 204) > 1 || diffInt(px[2], 102) > 1 || px[3] != 255 {
+			t.Fatalf("superset pixel = (%d,%d,%d,%d), want ~(51,204,102,255)", px[0], px[1], px[2], px[3])
+		}
+	})
+
+	t.Run("RequiredLayoutCallbackValidation", func(t *testing.T) {
+		const reqWGSL = "// required-layout-validation-test"
+		registerTestShader(t, reqWGSL, shaderModuleSpec{
+			msl:               testMSL,
+			vertexBufferIndex: 1,
+			bindings: []metalBindingTarget{
+				{group: 0, binding: 0, kind: bindingBuffer, index: 0, stages: webgpu.ShaderStageVertex},
+				{group: 0, binding: 1, kind: bindingTexture, index: 0, stages: webgpu.ShaderStageFragment},
+			},
+			required: func(vs, fs string) ([][]webgpu.BindGroupLayoutEntry, bool) {
+				if vs != "vs_v" || fs != "fs_v" {
+					return nil, false
+				}
+				return [][]webgpu.BindGroupLayoutEntry{{
+					{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+					{Binding: 1, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
+				}}, true
+			},
+		})
+
+		cases := []struct {
+			name     string
+			fsEntry  string
+			entries  []webgpu.BindGroupLayoutEntry
+			wantFail bool
+		}{
+			{
+				name:     "UnknownEntryPoints",
+				fsEntry:  "fs_missing",
+				entries:  []webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform}},
+				wantFail: true,
+			},
+			{
+				name:     "TooFewGroups",
+				fsEntry:  "fs_v",
+				entries:  nil,
+				wantFail: true,
+			},
+			{
+				name:     "MissingRequiredBinding",
+				fsEntry:  "fs_v",
+				entries:  []webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform}},
+				wantFail: true,
+			},
+			{
+				name:    "MismatchedRequiredType",
+				fsEntry: "fs_v",
+				entries: []webgpu.BindGroupLayoutEntry{
+					{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+					{Binding: 1, Visibility: webgpu.ShaderStageFragment, Sampler: webgpu.SamplerBindingFiltering},
+				},
+				wantFail: true,
+			},
+			{
+				name:    "MissingRequiredStage",
+				fsEntry: "fs_v",
+				entries: []webgpu.BindGroupLayoutEntry{
+					{Binding: 0, Visibility: webgpu.ShaderStageFragment, Buffer: webgpu.BufferBindingUniform},
+					{Binding: 1, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
+				},
+				wantFail: true,
+			},
+			{
+				name:    "FilterableFloatSatisfiesUnfilterableRequirement",
+				fsEntry: "fs_v",
+				entries: []webgpu.BindGroupLayoutEntry{
+					{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+					{Binding: 1, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleFloat},
+				},
+				wantFail: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dev := openRequiredDevice(t)
+				defer dev.Close()
+				sm := dev.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: reqWGSL})
+				defer dev.ReleaseShaderModule(sm)
+
+				var pl webgpu.PipelineLayout
+				if len(tc.entries) == 0 {
+					pl = dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{})
+				} else {
+					var desc webgpu.BindGroupLayoutDescriptor
+					desc.EntryCount = uint32(len(tc.entries))
+					copy(desc.Entries[:], tc.entries)
+					bgl := dev.CreateBindGroupLayout(desc)
+					defer dev.ReleaseBindGroupLayout(bgl)
+					pl = dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+						BindGroupLayoutCount: 1,
+						BindGroupLayouts:     [2]webgpu.BindGroupLayout{bgl},
+					})
+				}
+				defer dev.ReleasePipelineLayout(pl)
+
+				pipe := dev.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+					Layout: pl, Module: sm, VertexEntry: "vs_v", FragmentEntry: tc.fsEntry,
+					Format: webgpu.TextureFormatRGBA8Unorm, SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+				})
+				if tc.wantFail {
+					if pipe != 0 || dev.Fault() == nil {
+						t.Fatalf("case %s expected rejection, got pipe=%d fault=%v", tc.name, pipe, dev.Fault())
+					}
+					return
+				}
+				if pipe == 0 || dev.Fault() != nil {
+					t.Fatalf("case %s expected success, got pipe=%d fault=%v", tc.name, pipe, dev.Fault())
+				}
+				dev.ReleaseRenderPipeline(pipe)
+			})
+		}
+	})
+}
+
+func TestCopyTextureToBufferMinSizeAndAlignmentValidation(t *testing.T) {
+	t.Run("MinimalWebGPUBuffer784BytesSucceeds", func(t *testing.T) {
+		dev := openRequiredDevice(t)
+		defer dev.Close()
+		tex := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer dev.ReleaseTexture(tex)
+		src := make([]byte, 4*4*4)
+		for i := range src {
+			src[i] = byte((i*13 + 7) & 0xff)
+		}
+		dev.WriteTexture(webgpu.TextureCopy{Texture: tex}, src,
+			webgpu.TextureDataLayout{BytesPerRow: 16, RowsPerImage: 4},
+			webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1})
+
+		// Exact WebGPU minimum size for 4x4 RGBA8 with bpr=256: 3*256 + 16 = 784 bytes.
+		const minSize = 3*256 + 16
+		buf := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+			Size:  minSize,
+		})
+		defer dev.ReleaseBuffer(buf)
+
+		enc := dev.CreateCommandEncoder()
+		dev.CopyTextureToBuffer(enc,
+			webgpu.TextureCopy{Texture: tex},
+			webgpu.BufferCopy{Buffer: buf, Layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: 4}},
+			webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+		)
+		cb := dev.Finish(enc)
+		dev.ReleaseCommandEncoder(enc)
+		dev.Submit(cb)
+		dev.ReleaseCommandBuffer(cb)
+
+		dev.MapRead(buf, 0, minSize, func(data []byte, err error) {
+			if err != nil {
+				t.Fatalf("MapRead 784B failed: %v", err)
+			}
+			for y := 0; y < 4; y++ {
+				gotRow := data[y*256 : y*256+16]
+				wantRow := src[y*16 : y*16+16]
+				for i := range wantRow {
+					if gotRow[i] != wantRow[i] {
+						t.Fatalf("row %d byte %d = %d, want %d", y, i, gotRow[i], wantRow[i])
+					}
+				}
+			}
+		})
+		if dev.Fault() != nil {
+			t.Fatalf("unexpected fault: %v", dev.Fault())
+		}
+	})
+
+	t.Run("SingleRowZeroBytesPerRowSucceeds", func(t *testing.T) {
+		dev := openRequiredDevice(t)
+		defer dev.Close()
+		tex := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer dev.ReleaseTexture(tex)
+		src := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+		dev.WriteTexture(webgpu.TextureCopy{Texture: tex}, src,
+			webgpu.TextureDataLayout{BytesPerRow: 16}, webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1})
+		buf := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+			Size:  16,
+		})
+		defer dev.ReleaseBuffer(buf)
+
+		enc := dev.CreateCommandEncoder()
+		dev.CopyTextureToBuffer(enc,
+			webgpu.TextureCopy{Texture: tex},
+			webgpu.BufferCopy{Buffer: buf, Layout: webgpu.TextureDataLayout{BytesPerRow: 0}},
+			webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1},
+		)
+		cb := dev.Finish(enc)
+		dev.ReleaseCommandEncoder(enc)
+		dev.Submit(cb)
+		dev.ReleaseCommandBuffer(cb)
+
+		dev.MapRead(buf, 0, 16, func(data []byte, err error) {
+			if err != nil {
+				t.Fatalf("MapRead single row failed: %v", err)
+			}
+			for i := range src {
+				if data[i] != src[i] {
+					t.Fatalf("byte %d = %d, want %d", i, data[i], src[i])
+				}
+			}
+		})
+	})
+
+	invalidCases := []struct {
+		name    string
+		height  uint32
+		bufSize uint64
+		layout  webgpu.TextureDataLayout
+	}{
+		{name: "UnalignedOffset1", height: 4, bufSize: 1024, layout: webgpu.TextureDataLayout{Offset: 1, BytesPerRow: 256, RowsPerImage: 4}},
+		{name: "UnalignedBPR18", height: 1, bufSize: 256, layout: webgpu.TextureDataLayout{BytesPerRow: 18}},
+		{name: "Non256ExplicitBPR16", height: 1, bufSize: 256, layout: webgpu.TextureDataLayout{BytesPerRow: 16}},
+		{name: "BufferOneByteTooShort", height: 4, bufSize: 783, layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: 4}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := openRequiredDevice(t)
+			defer dev.Close()
+			tex := dev.CreateTexture(webgpu.TextureDescriptor{
+				Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
+				Size:  webgpu.Extent3D{Width: 4, Height: tc.height, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+			})
+			defer dev.ReleaseTexture(tex)
+			buf := dev.CreateBuffer(webgpu.BufferDescriptor{
+				Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+				Size:  tc.bufSize,
+			})
+			defer dev.ReleaseBuffer(buf)
+
+			enc := dev.CreateCommandEncoder()
+			dev.CopyTextureToBuffer(enc,
+				webgpu.TextureCopy{Texture: tex},
+				webgpu.BufferCopy{Buffer: buf, Layout: tc.layout},
+				webgpu.Extent3D{Width: 4, Height: tc.height, DepthOrArrayLayers: 1},
+			)
+			dev.ReleaseCommandEncoder(enc)
+			if st, ok := webgpu.StageOf(dev.Fault()); !ok || st != webgpu.StageDevice {
+				t.Fatalf("case %s fault stage = (%v, %v), want StageDevice (err=%v)", tc.name, st, ok, dev.Fault())
+			}
+		})
+	}
+}
+
+func TestMapReadCallbackPanicAndReentrantBufferOpsRejected(t *testing.T) {
+	t.Run("ReentrantOpsWhileMappedRejected", func(t *testing.T) {
+		ops := []struct {
+			name string
+			act  func(dev *Device, buf webgpu.Buffer)
+		}{
+			{
+				name: "WriteBuffer",
+				act: func(dev *Device, buf webgpu.Buffer) {
+					dev.WriteBuffer(buf, 0, []byte{1, 2, 3, 4})
+				},
+			},
+			{
+				name: "CopyTextureToBuffer",
+				act: func(dev *Device, buf webgpu.Buffer) {
+					tex := dev.CreateTexture(webgpu.TextureDescriptor{
+						Usage: webgpu.TextureUsageCopySource, Size: webgpu.Extent3D{Width: 2, Height: 1, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+					})
+					defer dev.ReleaseTexture(tex)
+					enc := dev.CreateCommandEncoder()
+					dev.CopyTextureToBuffer(enc, webgpu.TextureCopy{Texture: tex},
+						webgpu.BufferCopy{Buffer: buf}, webgpu.Extent3D{Width: 2, Height: 1, DepthOrArrayLayers: 1})
+					dev.ReleaseCommandEncoder(enc)
+				},
+			},
+			{
+				name: "SetVertexBuffer",
+				act: func(dev *Device, buf webgpu.Buffer) {
+					tex := dev.CreateTexture(webgpu.TextureDescriptor{
+						Usage: webgpu.TextureUsageRenderAttachment, Size: webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+					})
+					defer dev.ReleaseTexture(tex)
+					tv := dev.CreateTextureView(tex)
+					defer dev.ReleaseTextureView(tv)
+					enc := dev.CreateCommandEncoder()
+					rp := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+						ColorAttachment: webgpu.RenderPassColorAttachment{View: tv, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+					})
+					dev.SetVertexBuffer(rp, 0, buf, 0, 16)
+					dev.EndRenderPass(rp)
+					dev.ReleaseCommandEncoder(enc)
+				},
+			},
+			{
+				name: "CreateBindGroup",
+				act: func(dev *Device, buf webgpu.Buffer) {
+					bgl := dev.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+						EntryCount: 1,
+						Entries:    [4]webgpu.BindGroupLayoutEntry{{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform}},
+					})
+					defer dev.ReleaseBindGroupLayout(bgl)
+					if bg := dev.CreateBindGroup(webgpu.BindGroupDescriptor{
+						Layout: bgl, EntryCount: 1, Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: buf, Size: 16}},
+					}); bg != 0 {
+						dev.ReleaseBindGroup(bg)
+					}
+				},
+			},
+		}
+
+		for _, op := range ops {
+			t.Run(op.name, func(t *testing.T) {
+				dev := openRequiredDevice(t)
+				defer dev.Close()
+				buf := dev.CreateBuffer(webgpu.BufferDescriptor{
+					Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination | webgpu.BufferUsageVertex | webgpu.BufferUsageUniform,
+					Size:  64,
+				})
+				defer dev.ReleaseBuffer(buf)
+
+				dev.MapRead(buf, 0, 16, func(_ []byte, err error) {
+					if err != nil {
+						t.Fatalf("MapRead failed: %v", err)
+					}
+					op.act(dev, buf)
+				})
+				if st, ok := webgpu.StageOf(dev.Fault()); !ok || st != webgpu.StageDevice {
+					t.Fatalf("%s while mapped fault stage = (%v, %v), want StageDevice (err=%v)", op.name, st, ok, dev.Fault())
+				}
+			})
+		}
+	})
+
+	t.Run("CallbackPanicCleansUpAndCloses", func(t *testing.T) {
+		dev := openRequiredDevice(t)
+		buf := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination,
+			Size:  16,
+		})
+
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			dev.MapRead(buf, 0, 16, func(_ []byte, err error) {
+				if err != nil {
+					t.Fatalf("MapRead failed: %v", err)
+				}
+				dev.ReleaseBuffer(buf)
+				dev.Close()
+				panic("mapread callback boom")
+			})
+		}()
+
+		if caught != "mapread callback boom" {
+			t.Fatalf("recovered panic = %v, want %q", caught, "mapread callback boom")
+		}
+		if snap := dev.snapshot(); !snap.closed || snap.closing || snap.liveHandles != 0 || snap.deferred != 0 || snap.leakedOnClose != 0 {
+			t.Fatalf("snapshot after panicking MapRead callback = %+v", snap)
+		}
+	})
+}
+
+func TestPipelineAttributeOverflowInvalidUTF8AndVertexAlignment(t *testing.T) {
+	const testWGSL = `// attr-overflow-and-utf8-test
+@vertex fn vs_ok() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+@fragment fn fs_ok() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+`
+	const testMSL = `
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 vs_ok(uint vi [[vertex_id]]) { return float4(0.0, 0.0, 0.0, 1.0); }
+fragment float4 fs_ok() { return float4(1.0, 0.0, 0.0, 1.0); }
+`
+	registerTestShader(t, testWGSL, shaderModuleSpec{msl: testMSL, vertexBufferIndex: 0})
+
+	t.Run("AttributeOffsetOverflowRejected", func(t *testing.T) {
+		dev := openRequiredDevice(t)
+		defer dev.Close()
+		sm := dev.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: testWGSL})
+		defer dev.ReleaseShaderModule(sm)
+		pl := dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{})
+		defer dev.ReleasePipelineLayout(pl)
+
+		pipe := dev.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Layout: pl, Module: sm, VertexEntry: "vs_ok", FragmentEntry: "fs_ok",
+			ArrayStride: 16,
+			Attributes:  []webgpu.VertexAttribute{{Offset: math.MaxUint64 - 7, ShaderLocation: 0}},
+			Format:      webgpu.TextureFormatRGBA8Unorm, SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+		})
+		if pipe != 0 {
+			dev.ReleaseRenderPipeline(pipe)
+			t.Fatal("expected uint64-wrapping attribute offset to be rejected")
+		}
+		if st, ok := webgpu.StageOf(dev.Fault()); !ok || st != webgpu.StageDevice {
+			t.Fatalf("fault stage = (%v, %v), want StageDevice (err=%v)", st, ok, dev.Fault())
+		}
+	})
+
+	t.Run("InvalidUTF8EntryAndMSLRejected", func(t *testing.T) {
+		dev := openRequiredDevice(t)
+		defer dev.Close()
+		sm := dev.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: testWGSL})
+		defer dev.ReleaseShaderModule(sm)
+		pl := dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{})
+		defer dev.ReleasePipelineLayout(pl)
+
+		pipe := dev.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Layout: pl, Module: sm, VertexEntry: "\xffbad_utf8", FragmentEntry: "fs_ok",
+			Format: webgpu.TextureFormatRGBA8Unorm, SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+		})
+		if pipe != 0 || dev.Fault() == nil {
+			t.Fatalf("expected invalid UTF-8 entry name to fail, pipe=%d fault=%v", pipe, dev.Fault())
+		}
+
+		const badMSLWGSL = "// invalid-utf8-msl-test"
+		registerTestShader(t, badMSLWGSL, shaderModuleSpec{msl: "\xff\xfeinvalid_utf8_msl"})
+		dev2 := openRequiredDevice(t)
+		defer dev2.Close()
+		if sm2 := dev2.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: badMSLWGSL}); sm2 != 0 || dev2.Fault() == nil {
+			t.Fatalf("expected invalid UTF-8 MSL to fail, sm=%d fault=%v", sm2, dev2.Fault())
+		}
+	})
+
+	t.Run("UnalignedVertexBufferOffsetRejectedAndZeroDrawNoop", func(t *testing.T) {
+		dev := openRequiredDevice(t)
+		defer dev.Close()
+		sm := dev.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: testWGSL})
+		defer dev.ReleaseShaderModule(sm)
+		pl := dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{})
+		defer dev.ReleasePipelineLayout(pl)
+		pipe := dev.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Layout: pl, Module: sm, VertexEntry: "vs_ok", FragmentEntry: "fs_ok",
+			Format: webgpu.TextureFormatRGBA8Unorm, SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+		})
+		defer dev.ReleaseRenderPipeline(pipe)
+
+		rtTex := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer dev.ReleaseTexture(rtTex)
+		rtView := dev.CreateTextureView(rtTex)
+		defer dev.ReleaseTextureView(rtView)
+
+		// Zero vertex/instance draws should exit cleanly after validation without changing clear color.
+		enc := dev.CreateCommandEncoder()
+		rp := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{
+				View: rtView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore,
+				ClearValue: webgpu.Color{Red: 0, Green: 0.5, Blue: 0, Alpha: 1},
+			},
+		})
+		dev.SetPipeline(rp, pipe)
+		dev.Draw(rp, 0, 1, 0, 0)
+		dev.Draw(rp, 6, 0, 0, 0)
+		dev.EndRenderPass(rp)
+		cb := dev.Finish(enc)
+		dev.ReleaseCommandEncoder(enc)
+		dev.Submit(cb)
+		dev.ReleaseCommandBuffer(cb)
+
+		px := readBackRGBA(t, dev, rtTex, 2, 2)
+		if px[0] != 0 || diffInt(px[1], 128) > 1 || px[2] != 0 || px[3] != 255 {
+			t.Fatalf("zero draw altered clear color: (%d,%d,%d,%d)", px[0], px[1], px[2], px[3])
+		}
+
+		// Now check unaligned SetVertexBuffer offset fails validation.
+		vbuf := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageVertex, Size: 32})
+		defer dev.ReleaseBuffer(vbuf)
+		enc2 := dev.CreateCommandEncoder()
+		rp2 := dev.BeginRenderPass(enc2, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: rtView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		dev.SetVertexBuffer(rp2, 0, vbuf, 2, 16)
+		dev.EndRenderPass(rp2)
+		dev.ReleaseCommandEncoder(enc2)
+		if st, ok := webgpu.StageOf(dev.Fault()); !ok || st != webgpu.StageDevice {
+			t.Fatalf("unaligned SetVertexBuffer fault stage = (%v, %v), want StageDevice (err=%v)", st, ok, dev.Fault())
+		}
 	})
 }
 

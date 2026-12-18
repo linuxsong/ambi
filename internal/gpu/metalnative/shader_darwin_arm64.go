@@ -4,20 +4,11 @@ package metalnative
 
 import (
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
 	"fmt"
 	"sync"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
-)
-
-//go:embed shader_ambi.metal
-var ambiMSLSource string
-
-const (
-	ambiWGSLSHA256 = "780c4572fc0a3060b16038c5d8cc80c141398ac824adcf4efe75b16aac377efe"
-	ambiMSLSHA256  = "5f16272426a217284aeac28ffed3053d5c2a5f660a8de67a3411961829a4acac"
 )
 
 type bindingKind uint8
@@ -40,7 +31,7 @@ type shaderModuleSpec struct {
 	msl               string
 	bindings          []metalBindingTarget
 	vertexBufferIndex uint32
-	inferred          func(vertexEntry, fragmentEntry string) ([][]webgpu.BindGroupLayoutEntry, bool)
+	required          func(vertexEntry, fragmentEntry string) ([][]webgpu.BindGroupLayoutEntry, bool)
 }
 
 var (
@@ -53,10 +44,8 @@ var (
 )
 
 func initAmbiSpec() {
-	sum := sha256.Sum256([]byte(ambiMSLSource))
-	got := hex.EncodeToString(sum[:])
-	if got != ambiMSLSHA256 {
-		ambiSpecErr = fmt.Errorf("gpu: embedded shader checksum mismatch: got %s, want %s", got, ambiMSLSHA256)
+	if got := EmbeddedMSLSHA256(); got != ExpectedMSLSHA256 {
+		ambiSpecErr = fmt.Errorf("gpu: embedded shader checksum mismatch: got %s, want %s", got, ExpectedMSLSHA256)
 		return
 	}
 	ambiSpecVal = shaderModuleSpec{
@@ -68,11 +57,11 @@ func initAmbiSpec() {
 			{group: 1, binding: 0, kind: bindingTexture, index: 1, stages: webgpu.ShaderStageFragment},
 			{group: 1, binding: 1, kind: bindingSampler, index: 0, stages: webgpu.ShaderStageFragment},
 		},
-		inferred: inferAmbiLayout,
+		required: requiredAmbiLayout,
 	}
 }
 
-func inferAmbiLayout(vertexEntry, fragmentEntry string) ([][]webgpu.BindGroupLayoutEntry, bool) {
+func requiredAmbiLayout(vertexEntry, fragmentEntry string) ([][]webgpu.BindGroupLayoutEntry, bool) {
 	g0Full := []webgpu.BindGroupLayoutEntry{
 		{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
 		{Binding: 1, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
@@ -103,6 +92,19 @@ func inferAmbiLayout(vertexEntry, fragmentEntry string) ([][]webgpu.BindGroupLay
 	}
 }
 
+func layoutEntryKind(e webgpu.BindGroupLayoutEntry) bindingKind {
+	switch {
+	case e.Buffer != webgpu.BufferBindingNone:
+		return bindingBuffer
+	case e.TextureSample != webgpu.TextureSampleNone:
+		return bindingTexture
+	case e.Sampler != webgpu.SamplerBindingNone:
+		return bindingSampler
+	default:
+		return 0
+	}
+}
+
 func lookupPrecompiledShader(wgslCode string) (shaderModuleSpec, error) {
 	ambiSpecOnce.Do(initAmbiSpec)
 	if ambiSpecErr != nil {
@@ -110,7 +112,7 @@ func lookupPrecompiledShader(wgslCode string) (shaderModuleSpec, error) {
 	}
 	sum := sha256.Sum256([]byte(wgslCode))
 	sumHex := hex.EncodeToString(sum[:])
-	if sumHex == ambiWGSLSHA256 {
+	if sumHex == ExpectedWGSLSHA256 {
 		return ambiSpecVal, nil
 	}
 	testShaderMu.RLock()

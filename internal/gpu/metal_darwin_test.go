@@ -3,6 +3,7 @@
 package gpu
 
 import (
+	"errors"
 	"image"
 	"image/color"
 	"math"
@@ -526,15 +527,14 @@ func TestMetalMultipleOffscreenCommitsSameContext(t *testing.T) {
 	}
 }
 
-func TestMetalInferredPipelineLayout(t *testing.T) {
+func TestMetalRejectsInferredPipelineLayout(t *testing.T) {
 	c := newMetalTestContext(t)
-	sm := c.draw.CreateShaderModule(webgpu.ShaderModuleDescriptor{Label: "inferred", Code: shaderSource})
+	sm := c.draw.CreateShaderModule(webgpu.ShaderModuleDescriptor{Label: "explicit_only", Code: shaderSource})
 	if sm == 0 {
 		t.Fatalf("CreateShaderModule failed: %v", c.DeviceError())
 	}
 	defer c.draw.ReleaseShaderModule(sm)
 
-	// Layout: 0 exercises shader-inferred bind group layout for vs_quad/fs_quad and vs_glyph/fs_atlas.
 	quadPipe := c.draw.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
 		Label: "inferred_quad", Module: sm, VertexEntry: "vs_quad", FragmentEntry: "fs_quad",
 		ArrayStride: quadStride, Format: webgpu.TextureFormatRGBA8Unorm, SourceFactor: webgpu.BlendFactorSourceAlpha, WriteMask: webgpu.ColorWriteAll,
@@ -543,20 +543,64 @@ func TestMetalInferredPipelineLayout(t *testing.T) {
 			{Offset: 48, ShaderLocation: 3}, {Offset: 64, ShaderLocation: 4}, {Offset: 80, ShaderLocation: 5},
 		},
 	})
-	if quadPipe == 0 {
-		t.Fatalf("CreateRenderPipeline(inferred quad) failed: %v", c.DeviceError())
+	if quadPipe != 0 {
+		c.draw.ReleaseRenderPipeline(quadPipe)
+		t.Fatal("CreateRenderPipeline with Layout==0 succeeded, want explicit layout rejection")
 	}
-	c.draw.ReleaseRenderPipeline(quadPipe)
+	if err := c.DeviceError(); err == nil {
+		t.Fatal("expected DeviceError after CreateRenderPipeline with Layout==0")
+	} else if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+		t.Fatalf("stage = (%v, %v), want StageDevice (err=%v)", st, ok, err)
+	}
+}
 
-	atlasPipe := c.draw.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
-		Label: "inferred_atlas", Module: sm, VertexEntry: "vs_glyph", FragmentEntry: "fs_atlas",
-		ArrayStride: glyphStride, Format: webgpu.TextureFormatR8Unorm, SourceFactor: webgpu.BlendFactorSourceAlpha, WriteMask: webgpu.ColorWriteAll,
-		Attributes: []webgpu.VertexAttribute{
-			{Offset: 0, ShaderLocation: 0}, {Offset: 16, ShaderLocation: 1}, {Offset: 32, ShaderLocation: 2},
-		},
+func TestMetalSceneContentErrorAfterUploadKeepsContextHealthy(t *testing.T) {
+	c := newMetalTestContext(t)
+	validTile := makeCheckerRGBA(8, 8, color.RGBA{240, 60, 40, 255}, color.RGBA{30, 120, 240, 255})
+
+	var bad scene.Scene
+	bad.Reset(32, 32, scene.Color{R: 0.1, G: 0.2, B: 0.3, A: 1})
+	bad.AddImage(scene.Image{
+		Bounds:  scene.Rect{X: 0, Y: 0, W: 8, H: 8},
+		Src:     validTile,
+		Key:     7001,
+		Version: 1,
+		Opacity: 1,
 	})
-	if atlasPipe == 0 {
-		t.Fatalf("CreateRenderPipeline(inferred atlas) failed: %v", c.DeviceError())
+	// Second image triggers ErrSceneContent after the first image already queued a texture upload,
+	// forcing Context.prepare to flush writes via Submit(0).
+	bad.AddImage(scene.Image{
+		Bounds:  scene.Rect{X: 10, Y: 0, W: 8, H: 8},
+		Src:     nil,
+		Key:     7002,
+		Version: 1,
+		Opacity: 1,
+	})
+
+	if _, err := c.RenderImage(&bad, nil); !errors.Is(err, ErrSceneContent) {
+		t.Fatalf("RenderImage(bad) err = %v, want ErrSceneContent", err)
 	}
-	c.draw.ReleaseRenderPipeline(atlasPipe)
+	if err := c.DeviceError(); err != nil {
+		t.Fatalf("Context faulted after ErrSceneContent write flush: %v", err)
+	}
+	if st := c.Stats(); st.WriteFlushes == 0 || st.ImageUploads == 0 {
+		t.Fatalf("expected ImageUploads > 0 and WriteFlushes > 0, got %+v", st)
+	}
+
+	var good scene.Scene
+	good.Reset(16, 16, scene.Color{R: 0.2, G: 0.4, B: 0.8, A: 1})
+	good.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: 2, Y: 2, W: 12, H: 12},
+		Fill:   scene.Color{R: 1, G: 0.5, B: 0.25, A: 1},
+	})
+	img, err := c.RenderImage(&good, nil)
+	if err != nil {
+		t.Fatalf("subsequent healthy RenderImage failed: %v", err)
+	}
+	if got := img.RGBAAt(8, 8); got.R < 250 || got.G < 120 || got.A != 255 {
+		t.Fatalf("subsequent healthy pixel = %+v, want ~(255,128,64,255)", got)
+	}
+	if err := c.DeviceError(); err != nil {
+		t.Fatalf("unexpected DeviceError after healthy recovery frame: %v", err)
+	}
 }

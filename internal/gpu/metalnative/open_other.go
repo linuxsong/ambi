@@ -27,7 +27,7 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 	rep := &OpenReport{
 		FormatVersion: DiagnosticReportVersion,
 		Backend:       webgpu.BackendMetal,
-		AdapterFilter: opts.AdapterOverride,
+		AdapterFilter: resolveAdapterFilter(opts).raw,
 		ErrorStage:    webgpu.StageAdapter,
 		Error:         err.Error(),
 	}

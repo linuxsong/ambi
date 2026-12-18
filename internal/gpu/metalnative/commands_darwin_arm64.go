@@ -96,6 +96,10 @@ func (d *Device) WriteBuffer(buffer webgpu.Buffer, offset uint64, data []byte) {
 	if !ok {
 		return
 	}
+	if buf.mappedCount > 0 {
+		d.failValidation("WriteBuffer buffer %d is currently mapped", buffer)
+		return
+	}
 	if buf.usage&webgpu.BufferUsageCopyDestination == 0 {
 		d.failValidation("WriteBuffer buffer %d lacks BufferUsageCopyDestination", buffer)
 		return
@@ -251,15 +255,34 @@ func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgp
 	if !ok {
 		return
 	}
+	if dstBuf.mappedCount > 0 {
+		d.failValidation("CopyTextureToBuffer buffer %d is currently mapped", destination.Buffer)
+		return
+	}
 	if srcTex.usage&webgpu.TextureUsageCopySource == 0 || dstBuf.usage&webgpu.BufferUsageCopyDestination == 0 {
 		d.failValidation("CopyTextureToBuffer missing CopySource/CopyDestination usage")
 		return
 	}
-	if !d.validateTexRegionLocked("CopyTextureToBuffer", srcTex, source.Origin, size) || size.Width == 0 || size.Height == 0 {
+	if !d.validateTexRegionLocked("CopyTextureToBuffer", srcTex, source.Origin, size) {
+		return
+	}
+	if destination.Layout.Offset%srcTex.bpp != 0 {
+		d.failValidation("CopyTextureToBuffer offset %d must be aligned to texel size %d", destination.Layout.Offset, srcTex.bpp)
+		return
+	}
+	if destination.Layout.BytesPerRow != 0 && destination.Layout.BytesPerRow%256 != 0 {
+		d.failValidation("CopyTextureToBuffer BytesPerRow %d must be a multiple of 256", destination.Layout.BytesPerRow)
+		return
+	}
+	if size.Width == 0 || size.Height == 0 {
 		return
 	}
 	bpr, ok := d.validateTexLayoutLocked("CopyTextureToBuffer", srcTex.bpp, size, destination.Layout, dstBuf.size)
 	if !ok {
+		return
+	}
+	if bpr%srcTex.bpp != 0 {
+		d.failValidation("CopyTextureToBuffer BytesPerRow %d must be aligned to texel size %d", bpr, srcTex.bpp)
 		return
 	}
 
@@ -269,7 +292,7 @@ func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgp
 		sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y)}
 		sSize := mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1}
 		d.rt.msgVoidCopyTexToBuf(blit, d.rt.selCopyFromTexToBuf,
-			srcTex.mtlTex, 0, 0, &sOrig, &sSize, dstBuf.mtlBuf, destination.Layout.Offset, bpr, bpr*uint64(size.Height))
+			srcTex.mtlTex, 0, 0, &sOrig, &sSize, dstBuf.mtlBuf, destination.Layout.Offset, bpr, 0)
 		runtime.KeepAlive(&sOrig)
 		runtime.KeepAlive(&sSize)
 	})
@@ -347,7 +370,7 @@ func (d *Device) SetPipeline(pass webgpu.RenderPassEncoder, pipeline webgpu.Rend
 		d.failValidation("SetPipeline format %d does not match render target format %d", p.colorFormat, rp.rtFormat)
 		return
 	}
-	rp.boundPipe = p
+	rp.setPipelineLocked(d.rt, p)
 	rp.enc.touch(&p.lastSubmitSeq)
 }
 
@@ -369,8 +392,7 @@ func (d *Device) SetBindGroup(pass webgpu.RenderPassEncoder, index uint32, group
 		d.failValidation("SetBindGroup index %d out of range", index)
 		return
 	}
-	rp.boundGroups[index] = bg
-	rp.appliedGroups[index] = nil
+	rp.setBindGroupLocked(d.rt, index, bg)
 	rp.enc.touch(&bg.lastSubmitSeq)
 	for i := range bg.entries {
 		rp.enc.touch(bg.entries[i].seqPtr)
@@ -395,15 +417,23 @@ func (d *Device) SetVertexBuffer(pass webgpu.RenderPassEncoder, slot uint32, buf
 		d.failValidation("SetVertexBuffer slot %d unsupported (only slot 0 supported)", slot)
 		return
 	}
+	if buf.mappedCount > 0 {
+		d.failValidation("SetVertexBuffer buffer %d is currently mapped", buffer)
+		return
+	}
 	if buf.usage&webgpu.BufferUsageVertex == 0 {
 		d.failValidation("SetVertexBuffer buffer %d lacks BufferUsageVertex", buffer)
+		return
+	}
+	if offset%4 != 0 {
+		d.failValidation("SetVertexBuffer offset %d must be 4-byte aligned", offset)
 		return
 	}
 	boundSize, ok := d.validateBufferRangeLocked("SetVertexBuffer", buf.size, offset, size, true)
 	if !ok {
 		return
 	}
-	rp.boundVBuf, rp.vbufOffset, rp.vbufBoundSize = buf, offset, boundSize
+	rp.setVertexBufferLocked(d.rt, buf, offset, boundSize)
 	rp.enc.touch(&buf.lastSubmitSeq)
 }
 
@@ -442,23 +472,15 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 		return
 	}
 
-	groupCount := len(p.inferredGroups)
-	if p.layout != nil {
-		groupCount = len(p.layout.groups)
-	}
+	groupCount := len(p.layout.groups)
 	for g := 0; g < groupCount; g++ {
-		bg := rp.boundGroups[g]
-		if bg == nil {
+		snap := &rp.boundGroups[g]
+		if snap.group == nil {
 			d.failValidation("Draw missing @group(%d) bind group", g)
 			return
 		}
-		if p.layout != nil {
-			if bg.layout != p.layout.groups[g] {
-				d.failValidation("Draw @group(%d) bind group layout mismatch", g)
-				return
-			}
-		} else if !entriesCompatible(bg.layout.entries, p.inferredGroups[g]) {
-			d.failValidation("Draw @group(%d) bind group incompatible with inferred pipeline layout", g)
+		if snap.layout != p.layout.groups[g] {
+			d.failValidation("Draw @group(%d) bind group layout mismatch", g)
 			return
 		}
 	}
@@ -477,37 +499,43 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 		}
 	}
 
+	if vertexCount == 0 || instanceCount == 0 {
+		return
+	}
+
 	pipeChanged := rp.appliedPipe != p
 	if pipeChanged {
-		d.rt.msgVoidPtr(rp.mtlEnc, d.rt.selSetRenderPipelineState, p.mtlPipe)
+		d.rt.msgVoidPtr(rp.mtlEnc, d.rt.selSetRenderPipelineState, rp.boundPipeObj)
 		rp.appliedPipe = p
 	}
 	for g := 0; g < groupCount; g++ {
-		if bg := rp.boundGroups[g]; pipeChanged || rp.appliedGroups[g] != bg {
-			d.applyBindGroupLocked(rp, p, uint32(g), bg)
-			rp.appliedGroups[g] = bg
+		snap := &rp.boundGroups[g]
+		if pipeChanged || rp.appliedGroups[g] != snap.group {
+			d.applyBindGroupLocked(rp, p, uint32(g), snap)
+			rp.appliedGroups[g] = snap.group
 		}
 	}
 	if p.needsVertexBuffer && (pipeChanged || rp.appliedVBuf != rp.boundVBuf || rp.appliedVBufOff != rp.vbufOffset) {
-		d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetVertexBufferOffAt, rp.boundVBuf.mtlBuf, rp.vbufOffset, uint64(p.vertexBufferIndex))
+		d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetVertexBufferOffAt, rp.boundVBufObj, rp.vbufOffset, uint64(p.vertexBufferIndex))
 		rp.appliedVBuf, rp.appliedVBufOff = rp.boundVBuf, rp.vbufOffset
-	}
-	if vertexCount == 0 || instanceCount == 0 {
-		return
 	}
 	d.rt.msgVoidDrawInstanced(rp.mtlEnc, d.rt.selDrawPrimitivesInstanced,
 		mtlPrimitiveTypeTriangle, uint64(firstVertex), uint64(vertexCount), uint64(instanceCount), uint64(firstInstance))
 }
 
-func (d *Device) applyBindGroupLocked(rp *renderPassRes, p *pipelineRes, group uint32, bg *bindGroupRes) {
-	for i := range bg.entries {
+func (d *Device) applyBindGroupLocked(rp *renderPassRes, p *pipelineRes, group uint32, bg *boundGroupSnapshot) {
+	for i := 0; i < int(bg.count); i++ {
 		e := &bg.entries[i]
 		target, ok := findMetalTarget(p.spec.bindings, group, e.binding)
-		if !ok {
+		if !ok || e.kind != target.kind {
+			continue
+		}
+		stages := e.visibility & target.stages
+		if stages == 0 {
 			continue
 		}
 		idx := uint64(target.index)
-		vs, fs := e.visibility&webgpu.ShaderStageVertex != 0, e.visibility&webgpu.ShaderStageFragment != 0
+		vs, fs := stages&webgpu.ShaderStageVertex != 0, stages&webgpu.ShaderStageFragment != 0
 		switch target.kind {
 		case bindingBuffer:
 			if vs {
@@ -541,25 +569,6 @@ func findMetalTarget(targets []metalBindingTarget, group, binding uint32) (metal
 		}
 	}
 	return metalBindingTarget{}, false
-}
-
-func entriesCompatible(actual, want []webgpu.BindGroupLayoutEntry) bool {
-	if len(actual) != len(want) {
-		return false
-	}
-	for _, w := range want {
-		matched := false
-		for _, a := range actual {
-			if a == w {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-	return true
 }
 
 func (d *Device) EndRenderPass(pass webgpu.RenderPassEncoder) {
@@ -632,6 +641,9 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.unusableLocked() {
+		return
+	}
+	if command == 0 {
 		return
 	}
 	cmd, ok := lookup[*cmdBufRes](d, uint64(command), "Submit")
@@ -716,19 +728,21 @@ func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]
 	d.reading = node
 	d.mu.Unlock()
 
-	done(view, nil)
+	defer func() {
+		d.mu.Lock()
+		d.removeMappedReadNodeLocked(node)
+		buf.mappedCount--
+		if buf.mappedCount == 0 && buf.released {
+			d.deferReleaseLocked(buf.mtlBuf, buf.lastSubmitSeq)
+			buf.mtlBuf, buf.contents = 0, nil
+		}
+		if d.closing && d.reading == nil {
+			d.finishCloseLocked()
+		}
+		d.mu.Unlock()
+	}()
 
-	d.mu.Lock()
-	d.removeMappedReadNodeLocked(node)
-	buf.mappedCount--
-	if buf.mappedCount == 0 && buf.released {
-		d.deferReleaseLocked(buf.mtlBuf, buf.lastSubmitSeq)
-		buf.mtlBuf, buf.contents = 0, nil
-	}
-	if d.closing && d.reading == nil {
-		d.finishCloseLocked()
-	}
-	d.mu.Unlock()
+	done(view, nil)
 }
 
 func (d *Device) removeMappedReadNodeLocked(target *mappedReadNode) {

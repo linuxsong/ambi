@@ -86,6 +86,14 @@ func parseHexU32(s string, requirePrefix bool) (uint32, bool) {
 	return uint32(v), err == nil
 }
 
+func resolveAdapterFilter(opts OpenOptions) adapterFilter {
+	raw := opts.AdapterOverride
+	if raw == "" {
+		raw = os.Getenv(AdapterEnv)
+	}
+	return parseAdapterFilter(raw)
+}
+
 func parseAdapterFilter(raw string) adapterFilter {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.EqualFold(trimmed, "auto") {
@@ -214,5 +222,13 @@ func (r *OpenReport) FormatDiagnosticReport(windowBackend string, environ []stri
 func emitDiagnosticReport(rep *OpenReport) {
 	if os.Getenv(InfoEnv) == "1" && rep != nil {
 		_, _ = fmt.Fprint(os.Stderr, rep.FormatDiagnosticReport("offscreen", os.Environ()))
+	}
+}
+
+func markUntriedCandidates(diags []CandidateDiagnostic) {
+	for i := range diags {
+		if diags[i].Status == "" {
+			diags[i].Status = "not_tried"
+		}
 	}
 }

@@ -75,7 +75,9 @@ func sliderDragKind(n *node) controlDragKind {
 		if n.role == RoleSeparator {
 			return controlDragSplit
 		}
-		return controlDragSlider
+		if n.slider.singleSlider {
+			return controlDragSlider
+		}
 	case n.role == RoleGroup && n.onDrag != nil:
 		for _, c := range n.children {
 			if c.slider != nil && c.slider.rangeThumb {

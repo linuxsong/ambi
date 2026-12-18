@@ -98,7 +98,6 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
 				h.w.setTooltip("root/aWrap")
 
-				// Open Sheet + Popover after wvA capture is armed so the initial press on wvA does not dismiss them.
 				sheetOpen = true
 				popOpen = true
 				sheetDismisses = 0
@@ -133,6 +132,45 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 						break
 					}
 				}
+				ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
+			})
+			if failMsg != "" {
+				t.Fatal(failMsg)
+			}
+			h.Settle()
+		}
+
+		// Same-host multi-button chords: Right/Middle on wvA while wvA owns Left capture must forward cleanly.
+		for _, btn := range []platform.MouseButton{platform.ButtonRight, platform.ButtonMiddle} {
+			var failMsg string
+			h.do(func() {
+				sheetOpen = false
+				popOpen = false
+				h.w.invalidate(v)
+				h.w.produceFrame(true)
+
+				ph := (*platformHandler)(h.w)
+				ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvAPt.X, Y: wvAPt.Y})
+				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
+				cw.resetForwarded()
+
+				ev := platform.PointerEvent{Kind: platform.PointerDown, Button: btn, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1}
+				plan := h.w.planPointerDown(h.w.presented, wvAPt, ev)
+				if plan.hostConflict {
+					failMsg = fmt.Sprintf("same-host btn=%v unexpectedly conflicted: %+v", btn, plan)
+					return
+				}
+				ph.Pointer(ev)
+				sawDown := false
+				for _, fwd := range cw.pointers {
+					if fwd.id == "root/aWrap/wvA" && fwd.ev.Kind == platform.PointerDown && fwd.ev.Button == btn {
+						sawDown = true
+					}
+				}
+				if !sawDown {
+					failMsg = fmt.Sprintf("same-host btn=%v did not forward to wvA: %+v", btn, cw.pointers)
+				}
+				ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: btn, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
 				ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
 			})
 			if failMsg != "" {
@@ -322,6 +360,277 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 		noErrors(t, h)
 	})
 
+	t.Run("HostStGenerationGuardOnLeftMiddleRight", func(t *testing.T) {
+		for _, btn := range []platform.MouseButton{platform.ButtonLeft, platform.ButtonMiddle, platform.ButtonRight} {
+			t.Run(fmt.Sprintf("btn_%d", btn), func(t *testing.T) {
+				cw := newHeadlessCompositedWindow()
+				popOpen := true
+				v := newView(func(*Cx) Element {
+					root := Div().ID("root").Width(300).Height(220).Column().Child(
+						WebView("wv").Width(240).Height(100),
+					)
+					if popOpen {
+						root.Child(Popover("pop").AnchorRect(Rect{X: 250, Y: 10, Width: 40, Height: 40}).
+							OnDismiss(func(cx *Cx) {
+								popOpen = false
+								// Simulate host state replacement while OnDismiss runs.
+								cx.w.hosts["root/wv"] = &hostState{id: "root/wv"}
+							}).
+							Content(Div().ID("pop-body").Width(40).Height(40)))
+					}
+					return root
+				})
+				h := NewHeadless(v, HeadlessOptions{Width: 300, Height: 220, compositedHost: cw})
+				defer h.Close()
+
+				wvPt := mustBounds(t, h, "root/wv").Center()
+				var fwdCount int
+				h.do(func() {
+					cw.resetForwarded()
+					(*platformHandler)(h.w).Pointer(platform.PointerEvent{
+						Kind: platform.PointerDown, Button: btn, X: wvPt.X, Y: wvPt.Y, Clicks: 1,
+					})
+					fwdCount = len(cw.pointers)
+				})
+				if popOpen || fwdCount != 0 {
+					t.Fatalf("replaced hostSt still forwarded press: popOpen=%v fwdCount=%d", popOpen, fwdCount)
+				}
+			})
+		}
+	})
+
+	t.Run("LeavePreeditGuardsAgainstRevokeCancelAndFrameSwap", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			btn    platform.MouseButton
+			action string
+		}{
+			{"LeftToField_Hide", platform.ButtonLeft, "hide"},
+			{"LeftToField_Close", platform.ButtonLeft, "close"},
+			{"LeftToField_Cancel", platform.ButtonLeft, "cancel"},
+			{"LeftToField_FrameSwap", platform.ButtonLeft, "frameswap"},
+			{"RightToHost_Hide", platform.ButtonRight, "hide"},
+			{"RightToHost_Cancel", platform.ButtonRight, "cancel"},
+			{"RightToHost_FrameSwap", platform.ButtonRight, "frameswap"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cw := newHeadlessCompositedWindow()
+				cw.commitsOnBlur = true
+				txt := ""
+				var modalWin *Window
+				v := newView(func(*Cx) Element {
+					return Div().ID("root").Width(320).Height(220).Column().Child(
+						TextField("tf", txt).Width(200).Height(32).OnChange(func(cx *Cx, s string) {
+							txt = s
+							switch tc.action {
+							case "hide":
+								cx.Window().Hide()
+							case "close":
+								cx.Window().Close()
+							case "cancel":
+								(*platformHandler)(cx.w).Pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: tc.btn})
+							case "frameswap":
+								next := *cx.w.presented
+								cx.w.presented = &next
+							}
+						}),
+						Button("other", "Other").Width(120).Height(32).OnClick(func(*Cx) {}),
+						WebView("wv").Width(240).Height(80),
+					)
+				})
+				h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 220, compositedHost: cw})
+				defer func() {
+					if modalWin != nil {
+						modalWin.Close()
+					}
+					if !h.w.closed {
+						h.Close()
+					}
+				}()
+
+				h.Focus("root/tf")
+				h.do(func() {
+					h.w.preeditInput("abc", 3)
+				})
+				targetID := "root/other"
+				if tc.btn == platform.ButtonRight {
+					targetID = "root/wv"
+				}
+				pt := mustBounds(t, h, targetID).Center()
+				var focusAfter string
+				var capAfter string
+				var fwdCount int
+				h.do(func() {
+					cw.resetForwarded()
+					(*platformHandler)(h.w).Pointer(platform.PointerEvent{
+						Kind: platform.PointerDown, Button: tc.btn, X: pt.X, Y: pt.Y, Clicks: 1,
+					})
+					focusAfter = h.w.focus
+					capAfter = h.w.captureID()
+					fwdCount = len(cw.pointers)
+				})
+				if focusAfter == targetID || capAfter != "" || fwdCount != 0 {
+					t.Fatalf("leavePreedit abort leaked setFocus/capture/forward: focus=%q cap=%q fwd=%d", focusAfter, capAfter, fwdCount)
+				}
+			})
+		}
+	})
+
+	t.Run("TitleBarDragSuppressedByTriggerDismiss", func(t *testing.T) {
+		var tbTrig Ref
+		popOpen := true
+		popDismisses := 0
+		v := newView(func(*Cx) Element {
+			root := Div().ID("root").Width(360).Height(200).Column().Child(
+				Div().ID("tb").Width(360).Height(40).Row().MovesWindow().Child(
+					Div().ID("tb-trig").Ref(&tbTrig).Width(80).Height(30).MovesWindow(),
+					Div().Grow(1),
+					WindowControlsRight(),
+				),
+			)
+			if popOpen {
+				root.Child(Popover("pop").Trigger(&tbTrig).AnchorRect(Rect{X: 10, Y: 50, Width: 120, Height: 60}).
+					OnDismiss(func(cx *Cx) {
+						popOpen = false
+						popDismisses++
+						cx.Notify()
+					}).
+					Content(Div().ID("pop-body").Width(100).Height(40)))
+			}
+			return root
+		})
+		h := NewHeadless(v, HeadlessOptions{
+			Width:               360,
+			Height:              200,
+			TitleBar:            TitleBarOverlay,
+			PlaceWindowControls: true,
+			TitleBarArea:        TitleBarArea{Height: 40},
+			titleBar: &headlessTitleBar{
+				controlStyle: platform.WindowControlStyleGNOME,
+				right:        []platform.WindowControl{platform.WindowControlClose},
+			},
+		})
+		defer h.Close()
+
+		trigPt := mustBounds(t, h, "root/tb/tb-trig").Center()
+		var moveArmedSuppressed, suppressFirst, moveArmedNormal bool
+		h.do(func() {
+			ph := (*platformHandler)(h.w)
+			ph.Pointer(platform.PointerEvent{
+				Kind: platform.PointerDown, Button: platform.ButtonLeft, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
+			})
+			moveArmedSuppressed = h.w.titleBar != nil && h.w.titleBar.moveArmed
+			suppressFirst = h.w.interact.primary.gesture.suppressPress
+			ph.Pointer(platform.PointerEvent{
+				Kind: platform.PointerUp, Button: platform.ButtonLeft, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
+			})
+
+			// Rebuild with popover closed: clicking the same trigger region now arms titlebar drag.
+			h.w.invalidate(v)
+			h.w.produceFrame(true)
+			ph.Pointer(platform.PointerEvent{
+				Kind: platform.PointerDown, Button: platform.ButtonLeft, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
+			})
+			moveArmedNormal = h.w.titleBar != nil && h.w.titleBar.moveArmed
+			ph.Pointer(platform.PointerEvent{
+				Kind: platform.PointerUp, Button: platform.ButtonLeft, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
+			})
+		})
+		if popOpen || popDismisses != 1 || !suppressFirst || moveArmedSuppressed || !moveArmedNormal {
+			t.Fatalf("suppressed titlebar trigger check failed: popOpen=%v dis=%d suppress=%v armedSup=%v armedNormal=%v",
+				popOpen, popDismisses, suppressFirst, moveArmedSuppressed, moveArmedNormal)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("WindowControlCancelDragGuardsBeforeCapturePress", func(t *testing.T) {
+		for _, action := range []string{"hide", "close", "modal", "cancel", "frameswap"} {
+			t.Run(action, func(t *testing.T) {
+				var modalWin *Window
+				leaveCalls := 0
+				v := newView(func(*Cx) Element {
+					return Div().ID("root").Width(360).Height(220).Column().Child(
+						Div().ID("tb").Width(360).Height(40).Row().MovesWindow().
+							Child(Div().Grow(1), WindowControlsRight()),
+						Div().ID("src").Width(120).Height(40).Draggable("item"),
+						Div().ID("dst").Width(120).Height(60).
+							OnDrop(func(*Cx, DropEvent) {}).
+							OnDragOver(func(cx *Cx, e DropEvent) {
+								if !e.Leave {
+									return
+								}
+								leaveCalls++
+								switch action {
+								case "hide":
+									cx.Window().Hide()
+								case "close":
+									cx.Window().Close()
+								case "modal":
+									modalWin = cx.App().OpenWindow(WindowOptions{
+										Title: "WCModal", Width: 160, Height: 100,
+										Kind: WindowKindDialog, Modal: WindowModalityApplication,
+									}, emptyView())
+								case "cancel":
+									(*platformHandler)(cx.w).Pointer(platform.PointerEvent{
+										Kind: platform.PointerCancel, Button: platform.ButtonLeft,
+									})
+								case "frameswap":
+									next := *cx.w.presented
+									cx.w.presented = &next
+								}
+							}),
+					)
+				})
+				h := NewHeadless(v, HeadlessOptions{
+					Width:               360,
+					Height:              220,
+					TitleBar:            TitleBarOverlay,
+					PlaceWindowControls: true,
+					TitleBarArea:        TitleBarArea{Height: 40},
+					titleBar: &headlessTitleBar{
+						controlStyle: platform.WindowControlStyleGNOME,
+						right:        []platform.WindowControl{platform.WindowControlClose},
+					},
+				})
+				defer func() {
+					if modalWin != nil {
+						modalWin.Close()
+					}
+					if !h.w.closed {
+						h.Close()
+					}
+				}()
+
+				srcPt := mustBounds(t, h, "root/src").Center()
+				dstPt := mustBounds(t, h, "root/dst").Center()
+				wcRect, ok := findNodeRect(h, func(n *node) bool { return n.windowControl == platform.WindowControlClose })
+				if !ok {
+					t.Fatal("missing close window control")
+				}
+				wcPt := wcRect.Center()
+
+				var capAfter, failMsg string
+				h.do(func() {
+					ph := (*platformHandler)(h.w)
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: srcPt.X, Y: srcPt.Y, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dstPt.X, Y: dstPt.Y})
+					if h.w.interact.dnd == nil || !h.w.interact.dnd.active || h.w.interact.dnd.over != "root/dst" {
+						failMsg = fmt.Sprintf("expected active drag over dst, got dnd=%+v", h.w.interact.dnd)
+						return
+					}
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wcPt.X, Y: wcPt.Y, Clicks: 1})
+					capAfter = h.w.captureID()
+				})
+				if failMsg != "" {
+					t.Fatal(failMsg)
+				}
+				if leaveCalls != 1 || capAfter != "" {
+					t.Fatalf("action=%s: leaveCalls=%d capAfter=%q (want 1, empty)", action, leaveCalls, capAfter)
+				}
+			})
+		}
+	})
+
 	t.Run("PlanPointerDownZeroAllocs", func(t *testing.T) {
 		cw := newHeadlessCompositedWindow()
 		v := newView(func(*Cx) Element {
@@ -355,41 +664,57 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 }
 
 func TestInputStage2ADismissLayersTruncationMatrix(t *testing.T) {
+	popoverDismissKindFor := func(w *windowRuntime, id string) popoverDismissKind {
+		for _, entry := range w.popoverFocus {
+			if entry.id == id {
+				return entry.dismissKind
+			}
+		}
+		return popoverDismissNone
+	}
+
 	cases := []struct {
 		name           string
 		btn            platform.MouseButton
 		action         string // "close", "hide", "revoke", "frameswap", "cancel", "cancelOther", "normal"
 		wantUnderCount int
+		wantTopKind    popoverDismissKind
+		wantUnderKind  popoverDismissKind
 	}{
-		{"CloseTopLeft", platform.ButtonLeft, "close", 0},
-		{"HideTopLeft", platform.ButtonLeft, "hide", 0},
-		{"RevokeTopLeft", platform.ButtonLeft, "revoke", 0},
-		{"FrameSwapTopLeft", platform.ButtonLeft, "frameswap", 0},
-		{"CancelSameButtonLeft", platform.ButtonLeft, "cancel", 0},
-		{"CancelOtherButtonLeft", platform.ButtonLeft, "cancelOther", 1},
-		{"NormalBothDismissLeft", platform.ButtonLeft, "normal", 1},
-		{"CloseTopRight", platform.ButtonRight, "close", 0},
-		{"HideTopRight", platform.ButtonRight, "hide", 0},
-		{"RevokeTopRight", platform.ButtonRight, "revoke", 0},
-		{"FrameSwapTopRight", platform.ButtonRight, "frameswap", 0},
-		{"CancelSameButtonRight", platform.ButtonRight, "cancel", 0},
-		{"CancelOtherButtonRight", platform.ButtonRight, "cancelOther", 1},
-		{"NormalBothDismissRight", platform.ButtonRight, "normal", 1},
+		{"CloseTopLeft", platform.ButtonLeft, "close", 0, popoverDismissNone, popoverDismissNone},
+		{"HideTopLeft", platform.ButtonLeft, "hide", 0, popoverDismissPointer, popoverDismissNone},
+		{"RevokeTopLeft", platform.ButtonLeft, "revoke", 0, popoverDismissPointer, popoverDismissNone},
+		{"FrameSwapTopLeft", platform.ButtonLeft, "frameswap", 0, popoverDismissPointer, popoverDismissNone},
+		{"CancelSameButtonLeft", platform.ButtonLeft, "cancel", 0, popoverDismissPointer, popoverDismissNone},
+		{"CancelOtherButtonLeft", platform.ButtonLeft, "cancelOther", 1, popoverDismissPointer, popoverDismissPointer},
+		{"NormalBothDismissLeft", platform.ButtonLeft, "normal", 1, popoverDismissPointer, popoverDismissPointer},
+		{"CloseTopRight", platform.ButtonRight, "close", 0, popoverDismissNone, popoverDismissNone},
+		{"HideTopRight", platform.ButtonRight, "hide", 0, popoverDismissPointer, popoverDismissNone},
+		{"RevokeTopRight", platform.ButtonRight, "revoke", 0, popoverDismissPointer, popoverDismissNone},
+		{"FrameSwapTopRight", platform.ButtonRight, "frameswap", 0, popoverDismissPointer, popoverDismissNone},
+		{"CancelSameButtonRight", platform.ButtonRight, "cancel", 0, popoverDismissPointer, popoverDismissNone},
+		{"CancelOtherButtonRight", platform.ButtonRight, "cancelOther", 1, popoverDismissPointer, popoverDismissPointer},
+		{"NormalBothDismissRight", platform.ButtonRight, "normal", 1, popoverDismissPointer, popoverDismissPointer},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			underDismisses := 0
 			topDismisses := 0
+			btnClicks := 0
+			ctxCalls := 0
 			underOpen := true
 			topOpen := true
 
 			v := newView(func(*Cx) Element {
-				root := Div().ID("root").Width(320).Height(240).Child(
-					Div().ID("outside").Width(80).Height(40),
+				root := Div().ID("root").Width(320).Height(240).Column().Child(
+					Button("targetBtn", "T").Width(100).Height(32).
+						OnClick(func(*Cx) { btnClicks++ }),
+					Div().ID("ctxTarget").Width(100).Height(32).
+						OnContextMenu(func(*Cx, float32, float32) { ctxCalls++ }),
 				)
 				if underOpen {
-					root.Child(Popover("under").AnchorRect(Rect{X: 120, Y: 20, Width: 80, Height: 60}).
+					root.Child(Popover("under").AnchorRect(Rect{X: 160, Y: 20, Width: 80, Height: 60}).
 						OnDismiss(func(*Cx) {
 							underOpen = false
 							underDismisses++
@@ -397,7 +722,7 @@ func TestInputStage2ADismissLayersTruncationMatrix(t *testing.T) {
 						Content(Div().ID("under-body").Width(80).Height(60)))
 				}
 				if topOpen {
-					root.Child(Popover("top").AnchorRect(Rect{X: 120, Y: 100, Width: 80, Height: 60}).
+					root.Child(Popover("top").AnchorRect(Rect{X: 160, Y: 100, Width: 80, Height: 60}).
 						OnDismiss(func(cx *Cx) {
 							topOpen = false
 							topDismisses++
@@ -440,22 +765,132 @@ func TestInputStage2ADismissLayersTruncationMatrix(t *testing.T) {
 				}
 			}()
 
-			outsidePt := mustBounds(t, h, "root/outside").Center()
+			hitID := "root/targetBtn"
+			if tc.btn == platform.ButtonRight {
+				hitID = "root/ctxTarget"
+			}
+			hitPt := mustBounds(t, h, hitID).Center()
+			var focusAfter, capAfter string
+			var gotTopKind, gotUnderKind popoverDismissKind
 			h.do(func() {
 				ph := (*platformHandler)(h.w)
 				ph.Pointer(platform.PointerEvent{
 					Kind:   platform.PointerDown,
 					Button: tc.btn,
-					X:      outsidePt.X,
-					Y:      outsidePt.Y,
+					X:      hitPt.X,
+					Y:      hitPt.Y,
 					Clicks: 1,
 				})
+				gotTopKind = popoverDismissKindFor(h.w, "root/top")
+				gotUnderKind = popoverDismissKindFor(h.w, "root/under")
+				if tc.action == "frameswap" && tc.btn == platform.ButtonLeft {
+					ph.Pointer(platform.PointerEvent{
+						Kind:   platform.PointerUp,
+						Button: tc.btn,
+						X:      hitPt.X,
+						Y:      hitPt.Y,
+						Clicks: 1,
+					})
+				}
+				focusAfter = h.w.focus
+				capAfter = h.w.captureID()
 			})
 			if topDismisses != 1 {
 				t.Fatalf("topDismisses = %d, want 1", topDismisses)
 			}
 			if underDismisses != tc.wantUnderCount {
 				t.Fatalf("underDismisses = %d, want %d", underDismisses, tc.wantUnderCount)
+			}
+			if gotTopKind != tc.wantTopKind || gotUnderKind != tc.wantUnderKind {
+				t.Fatalf("markPopoverDismiss mismatch: top=%v (want %v) under=%v (want %v)",
+					gotTopKind, tc.wantTopKind, gotUnderKind, tc.wantUnderKind)
+			}
+			if tc.action == "frameswap" && (btnClicks != 0 || ctxCalls != 0 || focusAfter != "" || capAfter != "") {
+				t.Fatalf("FrameSwap continued executing stale plan: clicks=%d ctx=%d focus=%q cap=%q",
+					btnClicks, ctxCalls, focusAfter, capAfter)
+			}
+		})
+	}
+
+	// Modal backdrop scrim on top of an earlier non-modal Popover must also truncate
+	// subsequent layers once scrim.OnDismiss triggers abort/cancel/close/hide/frameswap.
+	for _, tc := range []struct {
+		name      string
+		action    string
+		wantUnder int
+	}{
+		{"ScrimCloseTruncatesUnder", "close", 0},
+		{"ScrimHideTruncatesUnder", "hide", 0},
+		{"ScrimRevokeTruncatesUnder", "revoke", 0},
+		{"ScrimFrameSwapTruncatesUnder", "frameswap", 0},
+		{"ScrimCancelTruncatesUnder", "cancel", 0},
+		{"ScrimNormalFallsThroughToUnder", "normal", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scrimDismisses := 0
+			underDismisses := 0
+			dlgOpen := true
+			underOpen := true
+
+			v := newView(func(*Cx) Element {
+				root := Div().ID("root").Width(360).Height(260)
+				if underOpen {
+					root.Child(Anchored(Div().ID("under-body").Width(80).Height(40)).Position(20, 180).
+						OnDismiss(func(*Cx) {
+							underOpen = false
+							underDismisses++
+						}))
+				}
+				if dlgOpen {
+					root.Child(Dialog("dlg").Title("Base").DismissOnBackdrop(true).
+						Confirm("OK", nil).
+						OnDismiss(func(cx *Cx) {
+							dlgOpen = false
+							scrimDismisses++
+							cx.Notify()
+							switch tc.action {
+							case "close":
+								cx.Window().Close()
+							case "hide":
+								cx.Window().Hide()
+							case "revoke":
+								cx.w.activeDispatchAborted = true
+							case "frameswap":
+								next := *cx.w.presented
+								cx.w.presented = &next
+							case "cancel":
+								(*platformHandler)(cx.w).Pointer(platform.PointerEvent{
+									Kind:   platform.PointerCancel,
+									Button: platform.ButtonLeft,
+								})
+							}
+						}).
+						Content(Text("Modal Body")))
+				}
+				return root
+			})
+
+			h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 260})
+			defer func() {
+				if !h.w.closed {
+					h.Close()
+				}
+			}()
+
+			h.do(func() {
+				(*platformHandler)(h.w).Pointer(platform.PointerEvent{
+					Kind:   platform.PointerDown,
+					Button: platform.ButtonLeft,
+					X:      10,
+					Y:      10,
+					Clicks: 1,
+				})
+			})
+			if scrimDismisses != 1 {
+				t.Fatalf("scrimDismisses = %d, want 1", scrimDismisses)
+			}
+			if underDismisses != tc.wantUnder {
+				t.Fatalf("underDismisses = %d, want %d", underDismisses, tc.wantUnder)
 			}
 		})
 	}
@@ -469,14 +904,20 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 	)
 	type scenario string
 	const (
-		scSwapModal        scenario = "SwapNoMoveModal"
-		scSwapTrayFreeze   scenario = "SwapNoMoveTrayFreeze"
-		scSwapToNilModal   scenario = "SwapToNilNoMoveModal"
-		scSwapNormalEnd    scenario = "SwapNormalDragEnd"
-		scUnmountAfterSwap scenario = "UnmountAfterSwap"
-		scReplaceNonSlider scenario = "ReplaceWithNonSliderFallback"
-		scCandidatePanic   scenario = "CandidateBuildPanicPreservesCommitted"
-		scHideSilent       scenario = "WindowHideRemainsSilent"
+		scSwapModal             scenario = "SwapNoMoveModal"
+		scSwapTrayFreeze        scenario = "SwapNoMoveTrayFreeze"
+		scSwapMoveModal         scenario = "SwapDragMoveModal"
+		scSwapMoveUnmount       scenario = "SwapDragMoveUnmount"
+		scSwapToNilModal        scenario = "SwapToNilNoMoveModal"
+		scSwapNormalEnd         scenario = "SwapNormalDragEnd"
+		scUnmountAfterSwap      scenario = "UnmountAfterSwap"
+		scSwapThenDisable       scenario = "SwapThenDisableCommit"
+		scSwapAndDisableDirect  scenario = "SwapAndDisableSameCommit"
+		scReplaceRealColorPick  scenario = "ReplaceWithRealColorPicker"
+		scReplaceGroupWithDrag  scenario = "ReplaceRangeWithRoleGroupDrag"
+		scCandidatePanic        scenario = "CandidateBuildPanicPreservesCommitted"
+		scCandidatePanicThenEnd scenario = "CandidateBuildPanicThenNormalDragEnd"
+		scHideSilent            scenario = "WindowHideRemainsSilent"
 	)
 
 	var cases []struct {
@@ -485,10 +926,16 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 	}
 	for _, k := range []ctrlKind{kindSingle, kindRange} {
 		for _, sc := range []scenario{
-			scSwapModal, scSwapTrayFreeze, scSwapToNilModal, scSwapNormalEnd,
-			scUnmountAfterSwap, scReplaceNonSlider, scCandidatePanic, scHideSilent,
+			scSwapModal, scSwapTrayFreeze, scSwapMoveModal, scSwapMoveUnmount,
+			scSwapToNilModal, scSwapNormalEnd, scUnmountAfterSwap,
+			scSwapThenDisable, scSwapAndDisableDirect,
+			scReplaceRealColorPick, scReplaceGroupWithDrag,
+			scCandidatePanic, scCandidatePanicThenEnd, scHideSilent,
 		} {
-			if k == kindRange && sc == scReplaceNonSlider {
+			if k == kindRange && sc == scReplaceRealColorPick {
+				continue
+			}
+			if k == kindSingle && sc == scReplaceGroupWithDrag {
 				continue
 			}
 			cases = append(cases, struct {
@@ -500,30 +947,50 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(string(tc.kind)+"/"+string(tc.sc), func(t *testing.T) {
-			var v1Calls, v2Calls, vBadCalls int
+			var v1Calls, v2Calls, vBadCalls, fakeGroupDrags int
 			var errs []error
 			useV2 := false
 			useNil := false
 			useBad := false
+			disabled := false
 			panicBuild := false
 			unmount := false
 			replaceColor := false
+			replaceGroup := false
 			val := float32(25)
 			loVal, hiVal := float32(20), float32(70)
+			cpCol := RGB(0xff0000)
 
 			var modalWin *Window
+			panicSibling := newView(func(*Cx) Element {
+				if panicBuild {
+					panic("candidate build abort")
+				}
+				return Div().ID("sib").Width(10).Height(10)
+			})
+
 			v := newView(func(cx *Cx) Element {
 				if unmount {
-					return Div().ID("root").Width(280).Height(120)
+					return Div().ID("root").Width(280).Height(260)
 				}
 				if replaceColor {
-					d := Div().ID("sl").Width(220).Height(28).Role(RoleSlider)
-					d.slider = &sliderSpec{value: 10, min: 0, max: 100}
-					return Div().ID("root").Width(280).Height(120).Child(d)
+					return Div().ID("root").Width(280).Height(260).Child(
+						ColorPicker("cp", cpCol).OnChange(func(_ *Cx, c Color) { cpCol = c }),
+					)
+				}
+				if replaceGroup {
+					return Div().ID("root").Width(280).Height(260).Child(
+						Div().ID("sl").Width(220).Height(28).Role(RoleGroup).
+							OnDrag(func(*Cx, DragEvent) { fakeGroupDrags++ }),
+					)
 				}
 				var ctrl Element
 				if tc.kind == kindSingle {
-					sl := Slider("sl", val, 0, 100).Width(220).Height(28).
+					id := "sl"
+					if tc.sc == scReplaceRealColorPick {
+						id = "hue"
+					}
+					sl := Slider(id, val, 0, 100).Width(220).Height(28).Disabled(disabled).
 						OnChange(func(_ *Cx, next float32) { val = next })
 					switch {
 					case useBad:
@@ -537,7 +1004,7 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 					}
 					ctrl = sl
 				} else {
-					rs := RangeSlider("sl", loVal, hiVal, 0, 100).Width(220).Height(28).
+					rs := RangeSlider("sl", loVal, hiVal, 0, 100).Width(220).Height(28).Disabled(disabled).
 						OnChange(func(_ *Cx, s, e float32) { loVal, hiVal = s, e })
 					switch {
 					case useBad:
@@ -551,10 +1018,13 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 					}
 					ctrl = rs
 				}
-				if panicBuild {
-					panic("candidate build abort")
+				if tc.sc == scReplaceRealColorPick {
+					return Div().ID("root").Width(280).Height(260).Child(
+						Div().ID("cp").Width(240).Height(40).Child(ctrl),
+						Embed(panicSibling),
+					)
 				}
-				return Div().ID("root").Width(280).Height(120).Child(ctrl)
+				return Div().ID("root").Width(280).Height(260).Child(ctrl, Embed(panicSibling))
 			})
 
 			if tc.sc == scSwapTrayFreeze {
@@ -562,7 +1032,7 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 				defer app.shutdown()
 				tr, err := app.NewTray(TrayOptions{
 					Icon:  trayIcon(),
-					Panel: &TrayPanelOptions{Width: 280, Height: 120, FitContent: false, Root: v},
+					Panel: &TrayPanelOptions{Width: 280, Height: 260, FitContent: false, Root: v},
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -589,7 +1059,7 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 				return
 			}
 
-			h := NewHeadless(v, HeadlessOptions{Width: 280, Height: 120})
+			h := NewHeadless(v, HeadlessOptions{Width: 280, Height: 260})
 			h.app.OnError(func(err error) { errs = append(errs, err) })
 			defer func() {
 				if modalWin != nil {
@@ -598,8 +1068,13 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 				h.Close()
 			}()
 
-			slBounds := mustBounds(t, h, "root/sl")
+			targetID := "root/sl"
+			if tc.sc == scReplaceRealColorPick {
+				targetID = "root/cp/hue"
+			}
+			slBounds := mustBounds(t, h, targetID)
 			startPt := Point{X: slBounds.X + 40, Y: slBounds.Center().Y}
+			movePt := Point{X: slBounds.X + 90, Y: slBounds.Center().Y}
 			endPt := Point{X: slBounds.X + 120, Y: slBounds.Center().Y}
 			openModal := func() {
 				modalWin = h.app.OpenWindow(WindowOptions{
@@ -624,6 +1099,32 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 					h.w.invalidate(v)
 					h.w.produceFrame(true)
 					openModal()
+				case scSwapMoveModal:
+					useV2 = true
+					h.w.invalidate(v)
+					h.w.produceFrame(true)
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: movePt.X, Y: movePt.Y})
+					// Verify fallback freeze (prevFrame == nil) invokes the DragMove-refreshed callback (v2).
+					frozen, ok, handled := h.w.freezeDragEndForUnlock(targetID, h.w.interact.primary.gesture, nil, nil, false)
+					if !ok || !handled {
+						failMsg = fmt.Sprintf("expected fallback freeze after DragMove, got ok=%v handled=%v", ok, handled)
+						return
+					}
+					h.w.dispatchFrozenDragEnd(frozen, 0, false)
+					if v1Calls != 0 || v2Calls != 1 {
+						failMsg = fmt.Sprintf("DragMove fallback freeze invoked wrong callback: v1=%d v2=%d", v1Calls, v2Calls)
+						return
+					}
+					v2Calls = 0
+					openModal()
+				case scSwapMoveUnmount:
+					useV2 = true
+					h.w.invalidate(v)
+					h.w.produceFrame(true)
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: movePt.X, Y: movePt.Y})
+					unmount = true
+					h.w.invalidate(v)
+					h.w.produceFrame(true)
 				case scSwapToNilModal:
 					useNil = true
 					h.w.invalidate(v)
@@ -641,21 +1142,66 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 					unmount = true
 					h.w.invalidate(v)
 					h.w.produceFrame(true)
-				case scReplaceNonSlider:
+				case scSwapThenDisable:
+					useV2 = true
+					h.w.invalidate(v)
+					h.w.produceFrame(true)
+					disabled = true
+					h.w.invalidate(v)
+					h.w.produceFrame(true)
+				case scSwapAndDisableDirect:
+					useV2 = true
+					disabled = true
+					h.w.invalidate(v)
+					h.w.produceFrame(true)
+				case scReplaceRealColorPick:
+					useV2 = true
+					h.w.invalidate(v)
+					h.w.produceFrame(true)
 					replaceColor = true
 					h.w.invalidate(v)
 					h.w.produceFrame(true)
-					openModal()
-				case scCandidatePanic:
+					if h.w.captureID() != "" {
+						failMsg = fmt.Sprintf("ColorPicker replacement retained captureID %q", h.w.captureID())
+						return
+					}
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: movePt.X, Y: movePt.Y})
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: endPt.X, Y: endPt.Y, Clicks: 1})
+				case scReplaceGroupWithDrag:
+					useV2 = true
+					h.w.invalidate(v)
+					h.w.produceFrame(true)
+					replaceGroup = true
+					h.w.invalidate(v)
+					h.w.produceFrame(true)
+					if h.w.captureID() != "" {
+						failMsg = fmt.Sprintf("RoleGroup replacement retained captureID %q", h.w.captureID())
+						return
+					}
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: movePt.X, Y: movePt.Y})
+					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: endPt.X, Y: endPt.Y, Clicks: 1})
+				case scCandidatePanic, scCandidatePanicThenEnd:
 					useBad = true
 					panicBuild = true
 					h.w.invalidate(v)
+					h.w.invalidate(panicSibling)
 					h.w.produceFrame(true)
 					if len(errs) != 1 {
 						failMsg = fmt.Sprintf("expected 1 candidate panic error, got %v", errs)
 						return
 					}
-					openModal()
+					// Verify committed frame did not mutate to vBad during failed candidate lowerSlider/lowerRange.
+					n := h.w.presented.byID.get(targetID)
+					if tc.kind == kindSingle && n.slider.onEndSingle == nil {
+						failMsg = "missing committed slider.onEndSingle"
+						return
+					}
+					if tc.sc == scCandidatePanic {
+						openModal()
+					} else {
+						ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: movePt.X, Y: movePt.Y})
+						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: endPt.X, Y: endPt.Y, Clicks: 1})
+					}
 				case scHideSilent:
 					useV2 = true
 					h.w.invalidate(v)
@@ -668,15 +1214,17 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 			}
 
 			switch tc.sc {
-			case scSwapModal, scSwapNormalEnd, scUnmountAfterSwap:
-				if v1Calls != 0 || v2Calls != 1 || vBadCalls != 0 {
-					t.Fatalf("unexpected callback counts: v1=%d v2=%d vBad=%d (want 0, 1, 0)", v1Calls, v2Calls, vBadCalls)
+			case scSwapModal, scSwapMoveModal, scSwapMoveUnmount, scSwapNormalEnd,
+				scUnmountAfterSwap, scSwapThenDisable, scReplaceRealColorPick, scReplaceGroupWithDrag:
+				if v1Calls != 0 || v2Calls != 1 || vBadCalls != 0 || fakeGroupDrags != 0 {
+					t.Fatalf("unexpected callback counts: v1=%d v2=%d vBad=%d fakeGroup=%d (want 0, 1, 0, 0)",
+						v1Calls, v2Calls, vBadCalls, fakeGroupDrags)
 				}
 			case scSwapToNilModal, scHideSilent:
 				if v1Calls != 0 || v2Calls != 0 || vBadCalls != 0 {
 					t.Fatalf("expected suppressed callback, got v1=%d v2=%d vBad=%d", v1Calls, v2Calls, vBadCalls)
 				}
-			case scReplaceNonSlider, scCandidatePanic:
+			case scSwapAndDisableDirect, scCandidatePanic, scCandidatePanicThenEnd:
 				if v1Calls != 1 || v2Calls != 0 || vBadCalls != 0 {
 					t.Fatalf("expected preserved v1 callback, got v1=%d v2=%d vBad=%d", v1Calls, v2Calls, vBadCalls)
 				}

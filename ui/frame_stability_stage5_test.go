@@ -3305,11 +3305,20 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 		popBOpen := false
 		popADismisses, popBDismisses := 0, 0
 		sliderEnds, hoverLeaves := 0, 0
+		onSliderEnd := func(cx *Cx, _ float32) {
+			sliderEnds++
+			if modalWin == nil {
+				modalWin = cx.App().OpenWindow(WindowOptions{
+					Title: "CloseModal", Width: 180, Height: 100,
+					Kind: WindowKindDialog, Modal: WindowModalityApplication,
+				}, emptyView())
+			}
+		}
 
 		panelView := newView(func(*Cx) Element {
 			root := Div().ID("panel-root").Width(280).Height(220).Column().Child(
 				Button("trig", "T").Ref(&trig).Width(100).Height(32),
-				Slider("sl", 25, 0, 100).Width(220).Height(28),
+				Slider("sl", 25, 0, 100).Width(220).Height(28).OnChangeEnd(onSliderEnd),
 			)
 			if popAOpen {
 				root.Child(Popover("popA").Trigger(&trig).AnchorRect(Rect{X: 10, Y: 40, Width: 260, Height: 120}).
@@ -3326,17 +3335,9 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 								Button("run-btn", "Run").Width(120).Height(32).OnClick(func(cx *Cx) {
 									slNode := cx.w.presentedNode("panel-root/sl")
 									drag := &sliderDragState{
-										token:  cx.w.capturePress(slNode),
-										values: [2]float32{65, 0},
-										onEndSingle: func(cx *Cx, _ float32) {
-											sliderEnds++
-											if modalWin == nil {
-												modalWin = cx.App().OpenWindow(WindowOptions{
-													Title: "CloseModal", Width: 180, Height: 100,
-													Kind: WindowKindDialog, Modal: WindowModalityApplication,
-												}, emptyView())
-											}
-										},
+										token:       cx.w.capturePress(slNode),
+										values:      [2]float32{65, 0},
+										onEndSingle: onSliderEnd,
 									}
 									cx.w.state("panel-root/sl").comp = drag
 									cx.w.interact.primary.gesture.dragStarted = true

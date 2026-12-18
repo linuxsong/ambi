@@ -667,6 +667,7 @@ type pointerDownPlan struct {
 	focusTarget        *node
 	webDialog          *node
 	linkText           *node
+	hostSt             *hostState
 	scrollAxis         scrollbarAxis
 	titleBarDrag       bool
 	focusCheckBarTitle bool
@@ -715,8 +716,10 @@ func (w *windowRuntime) planPointerDown(f *frame, p Point, e platform.PointerEve
 			return plan
 		}
 		if w.compositedHostForwarder(hit) != nil {
+			st := w.hosts[hit.id]
 			plan.kind = downRightHostForward
-			plan.hostConflict = w.hostCaptureHeldByOther(hit.id, w.hosts[hit.id])
+			plan.hostSt = st
+			plan.hostConflict = w.hostCaptureHeldByOther(hit.id, st)
 			return plan
 		}
 		if region == windowDrag {
@@ -737,8 +740,10 @@ func (w *windowRuntime) planPointerDown(f *frame, p Point, e platform.PointerEve
 			return plan
 		}
 		if w.compositedHostForwarder(hit) != nil {
+			st := w.hosts[hit.id]
 			plan.kind = downMiddleHostForward
-			plan.hostConflict = w.hostCaptureHeldByOther(hit.id, w.hosts[hit.id])
+			plan.hostSt = st
+			plan.hostConflict = w.hostCaptureHeldByOther(hit.id, st)
 		}
 		return plan
 	}
@@ -774,9 +779,11 @@ func (w *windowRuntime) planPointerDown(f *frame, p Point, e platform.PointerEve
 		return plan
 	}
 	if w.compositedHostForwarder(hit) != nil {
+		st := w.hosts[hit.id]
 		plan.kind = downLeftHostForward
+		plan.hostSt = st
 		if !plan.titleBarDrag {
-			plan.hostConflict = w.hostCaptureHeldByOther(hit.id, w.hosts[hit.id])
+			plan.hostConflict = w.hostCaptureHeldByOther(hit.id, st)
 		}
 		return plan
 	}
@@ -800,8 +807,8 @@ func (w *windowRuntime) executePointerDown(f *frame, p Point, e platform.Pointer
 	}
 	w.hideTooltip()
 	suppress := w.dismissLayers(hit, p, e.Button)
-	// OnDismiss can open a modal and cancel the press on this stack.
-	if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f && w.presented.blocked(hit) {
+	// OnDismiss can open a modal, swap frames, or cancel the press on this stack.
+	if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
 		return
 	}
 	if primary {
@@ -818,6 +825,9 @@ func (w *windowRuntime) executePointerDown(f *frame, p Point, e platform.Pointer
 	if plan.kind == downWindowControl {
 		if primary {
 			w.cancelDrag()
+			if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+				return
+			}
 			w.capturePress(plan.regionNode)
 		}
 		return
@@ -834,12 +844,17 @@ func (w *windowRuntime) executePointerDown(f *frame, p Point, e platform.Pointer
 		return
 	case downRightHostForward:
 		if fwd := w.compositedHostForwarder(hit); fwd != nil {
-			origSt := w.hosts[hit.id]
 			if hit.focusable && hit.id != "" {
 				w.leavePreedit(hit.id)
+				if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+					return
+				}
 				w.setFocus(hit.id, false)
+				if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+					return
+				}
 			}
-			w.forwardHostPointerDown(f, hit, e, p, origSt, true)
+			w.forwardHostPointerDown(f, hit, e, p, plan.hostSt, true)
 		}
 		return
 	case downRightTitleBar:
@@ -861,7 +876,7 @@ func (w *windowRuntime) executePointerDown(f *frame, p Point, e platform.Pointer
 		return
 	case downMiddleHostForward:
 		if !w.interact.primary.gesture.suppressPress {
-			w.forwardHostPointerDown(f, hit, e, p, nil, false)
+			w.forwardHostPointerDown(f, hit, e, p, plan.hostSt, true)
 		}
 		return
 	case downLeftScrollbar:
@@ -893,11 +908,12 @@ func (w *windowRuntime) executePointerDown(f *frame, p Point, e platform.Pointer
 		return
 	case downLeftElement, downLeftHostForward, downLeftPassive:
 		wasFocused := w.focus
+		focusID, moveFocus := "", false
 		if plan.focusTarget != nil {
 			w.leavePreedit(plan.focusTarget.id)
 			// The title's activation moves focus after saving where it was.
 			if !plan.focusCheckBarTitle || plan.focusTarget.menuOpener != menuOpenerBarTitle {
-				w.setFocus(plan.focusTarget.id, false)
+				focusID, moveFocus = plan.focusTarget.id, true
 			}
 		} else if plan.webDialog != nil {
 			// A press on a WebView's built-in dialog or the page under it
@@ -905,13 +921,22 @@ func (w *windowRuntime) executePointerDown(f *frame, p Point, e platform.Pointer
 			if fo := f.byID.get(w.focus); fo == nil || !f.contains(plan.webDialog, fo) {
 				if wt := webDialogFocus(f, plan.webDialog); wt != nil {
 					w.leavePreedit(wt.id)
-					w.setFocus(wt.id, false)
+					focusID, moveFocus = wt.id, true
 				}
 			}
 		} else if fo := f.byID.get(w.focus); fo != nil && !f.contains(fo, hit) && !f.inToast(hit) {
 			// Toasts do not take focus, and clicking them keeps it.
 			w.leavePreedit("")
-			w.setFocus("", false)
+			moveFocus = true
+		}
+		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+			if w.focus != wasFocused {
+				w.refAsk.userMovedFocus()
+			}
+			return
+		}
+		if moveFocus {
+			w.setFocus(focusID, false)
 		}
 		if w.focus != wasFocused {
 			w.refAsk.userMovedFocus()
@@ -929,7 +954,7 @@ func (w *windowRuntime) executePointerDown(f *frame, p Point, e platform.Pointer
 		}
 		if plan.kind == downLeftHostForward {
 			if !w.interact.primary.gesture.suppressPress {
-				w.forwardHostPointerDown(f, hit, e, p, nil, false)
+				w.forwardHostPointerDown(f, hit, e, p, plan.hostSt, true)
 			}
 			return
 		}

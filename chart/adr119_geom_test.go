@@ -2,7 +2,10 @@ package chart
 
 import (
 	"bytes"
+	"fmt"
 	"math"
+	"math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 
@@ -257,42 +260,305 @@ func TestAreaFlatBaseVsAreaBaseZeroPixelDiff(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			wOpt, _ := headless(t, func() ui.Element { return tc.mk() }, 440, 260)
-			checkGPU, gpuSkipErr := probeChartGPU(t, wOpt)
-			if !checkGPU {
-				t.Skipf("GPU offscreen RGBA check skipped: %v", gpuSkipErr)
-			}
-
-			// Reference window builds identical layout and layers, but replaces
-			// kAreas/kLines with unshared shape.AreaBase + shape.Line via ui.Path.
-			mRef, err := tc.mk().resolve(ui.LightTheme())
-			if err != nil {
-				t.Fatal(err)
-			}
-			var plt *plot
-			wRef, _ := headless(t, func() ui.Element {
-				return ui.Canvas(func(p *ui.Painter) {
-					w, h := p.Size()
-					s := painterSurface{p}
-					if plt == nil || plt.w != w || plt.h != h {
-						plt = mRef.layout(s, w, h)
-					}
-					drawChartWithLegacyAreaBase(mRef, s, plt)
-				}).WidthFull().Height(220)
-			}, 440, 260)
-
-			imgOpt, err := wOpt.Screenshot()
-			if err != nil {
-				t.Fatal(err)
-			}
-			imgRef, err := wRef.Screenshot()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if imgOpt.Rect != imgRef.Rect || !bytes.Equal(imgOpt.Pix, imgRef.Pix) {
-				t.Fatalf("%s: AreaFlatBase+sharedTop diverged from legacy AreaBase+Line RGBA", tc.name)
-			}
+			assertChartMatchesLegacyRGBA(t, tc.name, tc.mk, 440, 260, 220)
 		})
+	}
+}
+
+func assertChartMatchesLegacyRGBA(t *testing.T, label string, mk func() *XYChart, winW, winH, chartH float32) {
+	t.Helper()
+	wOpt, _ := headless(t, func() ui.Element { return mk() }, winW, winH)
+	checkGPU, gpuSkipErr := probeChartGPU(t, wOpt)
+	if !checkGPU {
+		t.Skipf("GPU offscreen RGBA check skipped: %v", gpuSkipErr)
+	}
+
+	// Reference window builds identical layout and layers, but replaces
+	// kAreas/kLines with unshared, unsimplified shape.AreaBase + shape.Line via ui.Path.
+	mRef, err := mk().resolve(ui.LightTheme())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plt *plot
+	wRef, _ := headless(t, func() ui.Element {
+		return ui.Canvas(func(p *ui.Painter) {
+			w, h := p.Size()
+			s := painterSurface{p}
+			if plt == nil || plt.w != w || plt.h != h {
+				plt = mRef.layout(s, w, h)
+			}
+			drawChartWithLegacyAreaBase(mRef, s, plt)
+		}).WidthFull().Height(chartH)
+	}, winW, winH)
+
+	imgOpt, err := wOpt.Screenshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgRef, err := wRef.Screenshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if imgOpt.Rect != imgRef.Rect || !bytes.Equal(imgOpt.Pix, imgRef.Pix) {
+		for y := imgOpt.Rect.Min.Y; y < imgOpt.Rect.Max.Y; y++ {
+			for x := imgOpt.Rect.Min.X; x < imgOpt.Rect.Max.X; x++ {
+				if c1, c2 := imgOpt.RGBAAt(x, y), imgRef.RGBAAt(x, y); c1 != c2 {
+					t.Fatalf("%s: RGBA mismatch at (%d,%d): got=%v legacy=%v", label, x, y, c1, c2)
+				}
+			}
+		}
+		t.Fatalf("%s: RGBA buffer mismatch", label)
+	}
+}
+
+func TestHorizontalCollinearRulesAndGuards(t *testing.T) {
+	t.Run("sparse_10080_pts_compresses_plateaus_to_endpoints", func(t *testing.T) {
+		const n = 10080
+		vals := make([]float64, n)
+		// 10 single-point spikes in a zero plateau -> 2 + 10*3 = 32 retained points.
+		for k := 1; k <= 10; k++ {
+			vals[k*900] = float64(50 + k*10)
+		}
+		s := S("sparse", vals)
+		c := Area("sparse_10k", s).Curve(Monotone).Gradient()
+		r, _, m := render(t, c, 800, 240, drawState{index: -1})
+		strokes := r.of("stroke")
+		fills := r.of("gradient")
+		if len(strokes) != 1 || len(fills) != 1 {
+			t.Fatalf("got strokes=%d fills=%d", len(strokes), len(fills))
+		}
+		// 32 points produce 1 MoveTo + 31 CubicTo = 32 line commands; area adds 3 flat-base cmds.
+		if got := len(strokes[0].cmds); got != 32 {
+			t.Fatalf("sparse 10,080 line cmds = %d, want 32", got)
+		}
+		if got := len(fills[0].cmds); got != 35 {
+			t.Fatalf("sparse 10,080 area cmds = %d, want 35", got)
+		}
+		if len(m.series[0].values) != n {
+			t.Fatalf("original rseries.values mutated: len=%d, want %d", len(m.series[0].values), n)
+		}
+	})
+
+	t.Run("guards_raw_y_step_non_ascending_and_endpoints", func(t *testing.T) {
+		// 1. Nearly-equal rawY values that collapse to the exact same mapped pixel Y under a wide domain must NOT simplify.
+		nearVals := []float64{100.0, 100.0 + 1e-6, 100.0}
+		r, p, _ := render(t, Line("raw_y", S("a", nearVals)).YDomain(0, 1e16).Curve(Linear), 300, 160, drawState{index: -1})
+		if p.y.Map(nearVals[0]) != p.y.Map(nearVals[1]) {
+			t.Fatalf("expected mapped pixel Y to collide under wide YDomain")
+		}
+		if got := len(r.of("stroke")[0].cmds); got != 3 {
+			t.Fatalf("rawY distinct values unexpectedly simplified: cmds=%d, want 3", got)
+		}
+
+		// 2. Step curve must never simplify.
+		stepVals := []float64{5, 5, 5, 5, 20}
+		r, _, _ = render(t, Area("step", S("a", stepVals)).Curve(Step), 300, 160, drawState{index: -1})
+		// Step emits MoveTo + 2 LineTo per subsequent point = 9 line cmds, + 3 baseline cmds = 12.
+		if got := len(r.of("stroke")[0].cmds); got != 9 {
+			t.Fatalf("Step curve unexpectedly simplified: cmds=%d, want 9", got)
+		}
+
+		// 3. Duplicate or reversed X must fall back to full unsimplified path.
+		for _, tc := range []struct {
+			name string
+			xs   []float64
+		}{
+			{"duplicate_x", []float64{0, 1, 1, 2, 3}},
+			{"reversed_x", []float64{0, 2, 1, 3, 4}},
+			{"nan_x", []float64{0, 1, math.NaN(), 3, 4}},
+		} {
+			r, _, _ = render(t, Line(tc.name, S("a", []float64{10, 10, 10, 10, 10})).XValues(tc.xs).Curve(Linear), 300, 160, drawState{index: -1})
+			// nan_x produces 2 + 2 = 4 line cmds; duplicate/reversed produce 5 line cmds.
+			cmds := r.of("stroke")[0].cmds
+			if tc.name == "nan_x" && len(cmds) != 4 {
+				t.Fatalf("%s unexpectedly simplified: cmds=%d, want 4", tc.name, len(cmds))
+			}
+			if tc.name != "nan_x" && len(cmds) != 5 {
+				t.Fatalf("%s unexpectedly simplified: cmds=%d, want 5", tc.name, len(cmds))
+			}
+		}
+
+		// 4. All-constant series simplifies to 2 endpoints for both Linear and Monotone.
+		for _, cv := range []Curve{Linear, Monotone} {
+			r, _, _ = render(t, Area("const", S("a", []float64{7, 7, 7, 7, 7, 7})).Curve(cv), 300, 160, drawState{index: -1})
+			if got := len(r.of("stroke")[0].cmds); got != 2 {
+				t.Fatalf("curve=%v constant line cmds = %d, want 2", cv, got)
+			}
+			if got := len(r.of("fill")[0].cmds); got != 5 {
+				t.Fatalf("curve=%v constant area cmds = %d, want 5", cv, got)
+			}
+		}
+
+		// 5. Start/end plateaus and length 1..6 plateaus keep exact platform ends.
+		vals := []float64{5, 5, 5, 5, 20, 12, 12, 30, 8, 8, 8, 8, 8, 8, 25, 2, 2, 2}
+		r, _, _ = render(t, Line("plat", S("a", vals)).Curve(Linear), 400, 160, drawState{index: -1})
+		// Kept indices: [0,3] (start plat4), [4] (20), [5,6] (plat2), [7] (30), [8,13] (plat6), [14] (25), [15,17] (end plat3) => 11 pts.
+		if got := len(r.of("stroke")[0].cmds); got != 11 {
+			t.Fatalf("mixed plateau line cmds = %d, want 11", got)
+		}
+	})
+
+	t.Run("interaction_fidelity_dots_hover_tooltip_brush_and_summary", func(t *testing.T) {
+		vals := []float64{10, 10, 10, 10, 10, 40, math.NaN(), 25, math.NaN(), 15, 15, 15}
+		ts := times(t0, time.Minute, len(vals))
+		var brushed Range
+		s := S("s0", vals)
+		var ch *XYChart
+		w, _ := headless(t, func() ui.Element {
+			ch = XY("inter").XTime(ts).Curve(Monotone).Height(220).Layers(
+				Grid().Y(),
+				AxisLeft(),
+				AxisBottom().Rule(),
+				Areas(s).Gradient(),
+				Lines(s).Points(),
+				Highlight(),
+				Tooltip(),
+				Brush(),
+			).OnBrush(func(_ *ui.Cx, r Range) { brushed = r })
+			return ch
+		}, 520, 260)
+
+		// Recorder verifies drawDots still emits all 10 finite points (middle points included).
+		rec, plt, m := render(t, ch, 480, 220, drawState{index: -1})
+		if got := len(rec.of("circle")); got != 10 {
+			t.Fatalf("drawDots circles = %d, want 10 (all finite original points)", got)
+		}
+		if len(plt.px) != len(vals) {
+			t.Fatalf("plot.px len = %d, want %d", len(plt.px), len(vals))
+		}
+		if !strings.Contains(m.describe(), "12 points") {
+			t.Fatalf("describe() altered point count: %q", m.describe())
+		}
+
+		// Hover directly over skipped middle index 2: hit index, hover value, and tooltip must match original index 2.
+		plotNode := w.Find("root/inter/plot")
+		livePlot := ch.view.plot
+		midX := plotNode.Bounds[0] + livePlot.px[2]
+		midY := plotNode.Bounds[1] + float32(livePlot.y.Map(10))
+		w.HoverAt(midX, midY)
+		if !ch.view.hovering || ch.view.hoverIdx != 2 {
+			t.Fatalf("hover at skipped middle point: hovering=%v idx=%d, want true, 2", ch.view.hovering, ch.view.hoverIdx)
+		}
+		if h := ch.view.eff.hover(2); h.Values[0].Value != 10 {
+			t.Fatalf("hover value = %v, want 10", h.Values[0].Value)
+		}
+		tip := w.Find("root/inter/plot/tip")
+		if tip == nil {
+			t.Fatal("expected tooltip at skipped middle plateau point")
+		}
+
+		// Brush across skipped middle plateau points [1..4].
+		x1 := plotNode.Bounds[0] + livePlot.px[1]
+		x2 := plotNode.Bounds[0] + livePlot.px[4]
+		w.Drag(x1, midY, x2, midY)
+		if !(brushed.From < brushed.To) {
+			t.Fatalf("brush range invalid: %+v", brushed)
+		}
+	})
+}
+
+func TestHorizontalCollinear30FuzzZeroPixelDiff(t *testing.T) {
+	rng := rand.New(rand.NewPCG(11901, 20261218))
+	// Probe GPU once so non-GPU targets still run the deterministic path check, then skip GPU pixel loop cleanly.
+	probeWin, _ := headless(t, func() ui.Element {
+		return Area("probe", S("a", []float64{0, 1, 2, 3})).Height(180)
+	}, 360, 220)
+	hasGPU, gpuSkipErr := probeChartGPU(t, probeWin)
+
+	for trial := range 30 {
+		n := 24 + rng.IntN(48)
+		xs := make([]float64, n)
+		vals := make([]float64, n)
+		curX := float64(rng.IntN(10)) - 5
+		for i := range n {
+			// Non-uniform strictly ascending X.
+			curX += 0.25 + rng.Float64()*4.5
+			xs[i] = curX
+		}
+		// Build plateaus of length 1..6 (including start/end plateaus), negative values, NaN gaps, and isolated points.
+		idx := 0
+		for idx < n {
+			if idx > 0 && idx < n-1 && rng.IntN(7) == 0 {
+				vals[idx] = math.NaN()
+				idx++
+				continue
+			}
+			platLen := 1 + rng.IntN(6) // 1..6
+			if trial%5 == 0 && idx == 0 {
+				platLen = 3 + rng.IntN(4) // force start plateau
+			}
+			if idx+platLen > n {
+				platLen = n - idx
+			}
+			yVal := math.Round((rng.Float64()*140-40)*100) / 100 // negative to positive values
+			for k := range platLen {
+				vals[idx+k] = yVal
+			}
+			idx += platLen
+		}
+		// Force an end plateau on every 3rd trial.
+		if trial%3 == 0 && n >= 4 {
+			yEnd := vals[n-4]
+			if math.IsNaN(yEnd) {
+				yEnd = 12.5
+			}
+			vals[n-3], vals[n-2], vals[n-1] = yEnd, yEnd, yEnd
+		}
+
+		curve := Linear
+		if trial%2 == 1 {
+			curve = Monotone
+		}
+		useGrad := trial%3 != 0
+		gradInArea := trial%4 == 0
+		bottomBase := trial%5 == 0
+		useYMin := trial%6 == 0
+		noPoints := trial%7 == 0
+
+		mk := func() *XYChart {
+			s := S("fuzz", vals)
+			al := Areas(s).Curve(curve).FillOpacity(0.55)
+			if useGrad {
+				if gradInArea {
+					al.GradientInArea()
+				} else {
+					al.Gradient()
+				}
+			}
+			if bottomBase {
+				al.BaselineBottom()
+			}
+			ll := Lines(s).Curve(curve)
+			if noPoints {
+				ll.NoPoints()
+			}
+			c := XY(fmt.Sprintf("fuzz_%d", trial)).XValues(xs).Height(200).Layers(
+				Grid().Y(),
+				AxisLeft(),
+				AxisBottom().Rule(),
+				al,
+				ll,
+			)
+			if useYMin {
+				c.YMin(0)
+			}
+			return c
+		}
+
+		// Deterministic command validity sanity check (runs even without GPU).
+		r, _, _ := render(t, mk(), 400, 200, drawState{index: -1})
+		if len(r.of("stroke")) != 1 {
+			t.Fatalf("trial %d: missing stroke op", trial)
+		}
+
+		if hasGPU {
+			t.Run(fmt.Sprintf("trial_%02d", trial), func(t *testing.T) {
+				assertChartMatchesLegacyRGBA(t, fmt.Sprintf("fuzz_%02d", trial), mk, 440, 240, 200)
+			})
+		}
+	}
+	if !hasGPU {
+		t.Skipf("GPU offscreen Fuzz RGBA checks skipped: %v", gpuSkipErr)
 	}
 }
 

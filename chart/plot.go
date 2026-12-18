@@ -62,6 +62,7 @@ type plot struct {
 	left, top, right, bottom float32
 	edge                     float32 // room strokes and dots need outside the plot area
 	kind                     xKind
+	strictAscX               bool         // raw m.xs are finite and strictly ascending
 	xl                       scale.Linear // x values (numbers, Unix ms, indices) to px
 	band                     scale.Band
 	y                        scale.Linear
@@ -213,7 +214,13 @@ func (a *AxisLayer) tickCount(automatic int) int {
 // layout computes the plot for a canvas of size w×h, measuring labels with
 // s.
 func (m *model) layout(s surface, w, h float32) *plot {
-	p := &plot{w: w, h: h, kind: m.kind, paths: map[int][]*vpath{}}
+	p := &plot{
+		w:          w,
+		h:          h,
+		kind:       m.kind,
+		strictAscX: isStrictlyAscendingFinite(m.xs),
+		paths:      map[int][]*vpath{},
+	}
 	left, bottom := m.axes()
 	edge := m.edge()
 	p.edge = edge
@@ -577,9 +584,10 @@ type xyCoords struct {
 }
 
 type seriesPathBuilder struct {
-	coords    map[*rseries]xyCoords
-	sharedTop map[topEdgeKey]bool
-	topCmds   map[topEdgeKey][]shape.Cmd
+	coords     map[*rseries]xyCoords
+	simplified map[*rseries]xyCoords
+	sharedTop  map[topEdgeKey]bool
+	topCmds    map[topEdgeKey][]shape.Cmd
 }
 
 func (m *model) newSeriesPathBuilder() *seriesPathBuilder {
@@ -613,9 +621,10 @@ func (m *model) newSeriesPathBuilder() *seriesPathBuilder {
 		}
 	}
 	return &seriesPathBuilder{
-		coords:    make(map[*rseries]xyCoords),
-		sharedTop: shared,
-		topCmds:   make(map[topEdgeKey][]shape.Cmd),
+		coords:     make(map[*rseries]xyCoords),
+		simplified: make(map[*rseries]xyCoords),
+		sharedTop:  shared,
+		topCmds:    make(map[topEdgeKey][]shape.Cmd),
 	}
 }
 
@@ -654,6 +663,8 @@ func (m *model) lineDropsIsolated(sr *rseries, l rlayer) bool {
 }
 
 func (m *model) buildLinePath(p *plot, s *rseries, l rlayer, xs, ys []float64, shared *seriesPathBuilder) *vpath {
+	// Line layers always emit solid strokes (len(Dash)==0), so horizontal
+	// collinear simplification applies safely to Linear and Monotone curves.
 	if m.lineDropsIsolated(s, l) {
 		ysCopy := slices.Clone(ys)
 		for i, v := range s.values {
@@ -661,7 +672,8 @@ func (m *model) buildLinePath(p *plot, s *rseries, l rlayer, xs, ys []float64, s
 				ysCopy[i] = math.NaN()
 			}
 		}
-		return &vpath{cmds: shape.Line(xs, ysCopy, shapeCurve(l.curve)), sealable: true}
+		sx, sy := simplifyForSeries(p, s, l.curve, xs, ysCopy, nil)
+		return &vpath{cmds: shape.Line(sx, sy, shapeCurve(l.curve)), sealable: true}
 	}
 	if shared != nil {
 		k := topEdgeKey{s, l.curve}
@@ -669,12 +681,14 @@ func (m *model) buildLinePath(p *plot, s *rseries, l rlayer, xs, ys []float64, s
 			return &vpath{cmds: cmds, sealable: true}
 		}
 		if shared.sharedTop[k] {
-			cmds := shape.Line(xs, ys, shapeCurve(l.curve))
+			sx, sy := simplifyForSeries(p, s, l.curve, xs, ys, shared)
+			cmds := shape.Line(sx, sy, shapeCurve(l.curve))
 			shared.topCmds[k] = cmds
 			return &vpath{cmds: cmds, sealable: true}
 		}
 	}
-	return &vpath{cmds: shape.Line(xs, ys, shapeCurve(l.curve)), sealable: true}
+	sx, sy := simplifyForSeries(p, s, l.curve, xs, ys, shared)
+	return &vpath{cmds: shape.Line(sx, sy, shapeCurve(l.curve)), sealable: true}
 }
 
 func (p *plot) buildAreaPath(s *rseries, c Curve, bottom bool, xs, ys []float64, shared *seriesPathBuilder) *vpath {
@@ -685,13 +699,91 @@ func (p *plot) buildAreaPath(s *rseries, c Curve, bottom bool, xs, ys []float64,
 		if shared.sharedTop[k] {
 			cmds, ok := shared.topCmds[k]
 			if !ok {
-				cmds = shape.Line(xs, ys, shapeCurve(c))
+				sx, sy := simplifyForSeries(p, s, c, xs, ys, shared)
+				cmds = shape.Line(sx, sy, shapeCurve(c))
 				shared.topCmds[k] = cmds
 			}
 			return &vpath{cmds: shape.AreaFlatBaseFromTop(cmds, base), yBounds: bounds, sealable: true}
 		}
 	}
-	return &vpath{cmds: shape.AreaFlatBase(xs, ys, base, shapeCurve(c)), yBounds: bounds, sealable: true}
+	sx, sy := simplifyForSeries(p, s, c, xs, ys, shared)
+	return &vpath{cmds: shape.AreaFlatBase(sx, sy, base, shapeCurve(c)), yBounds: bounds, sealable: true}
+}
+
+func isStrictlyAscendingFinite(xs []float64) bool {
+	for i, x := range xs {
+		if !finite64(x) {
+			return false
+		}
+		if i > 0 && x <= xs[i-1] {
+			return false
+		}
+	}
+	return true
+}
+
+func finite64(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+func canSimplifyHorizontal(p *plot, c Curve, rawY, xs, ys []float64) bool {
+	return p.strictAscX &&
+		(c == Linear || c == Monotone) &&
+		len(rawY) >= 3 &&
+		len(xs) == len(rawY) &&
+		len(ys) == len(rawY)
+}
+
+func horizontalMiddleSkip(rawY, xs, ys []float64, i int) bool {
+	if i <= 0 || i+1 >= len(rawY) {
+		return false
+	}
+	y0, y1, y2 := rawY[i-1], rawY[i], rawY[i+1]
+	if y0 != y1 || y1 != y2 {
+		return false
+	}
+	return finite64(y0) &&
+		finite64(xs[i-1]) && finite64(ys[i-1]) &&
+		finite64(xs[i]) && finite64(ys[i]) &&
+		finite64(xs[i+1]) && finite64(ys[i+1])
+}
+
+func simplifyHorizontalCollinear(rawY, xs, ys []float64) (outX, outY []float64) {
+	firstSkip := -1
+	for i := 1; i+1 < len(rawY); i++ {
+		if horizontalMiddleSkip(rawY, xs, ys, i) {
+			firstSkip = i
+			break
+		}
+	}
+	if firstSkip < 0 {
+		return xs, ys
+	}
+	outX = make([]float64, firstSkip, len(xs)-1)
+	outY = make([]float64, firstSkip, len(ys)-1)
+	copy(outX, xs[:firstSkip])
+	copy(outY, ys[:firstSkip])
+	for i := firstSkip + 1; i < len(rawY); i++ {
+		if horizontalMiddleSkip(rawY, xs, ys, i) {
+			continue
+		}
+		outX = append(outX, xs[i])
+		outY = append(outY, ys[i])
+	}
+	return outX, outY
+}
+
+func simplifyForSeries(p *plot, s *rseries, c Curve, xs, ys []float64, shared *seriesPathBuilder) ([]float64, []float64) {
+	if !canSimplifyHorizontal(p, c, s.values, xs, ys) {
+		return xs, ys
+	}
+	if shared != nil {
+		if xy, ok := shared.simplified[s]; ok {
+			return xy.xs, xy.ys
+		}
+		sx, sy := simplifyHorizontalCollinear(s.values, xs, ys)
+		shared.simplified[s] = xyCoords{sx, sy}
+		return sx, sy
+	}
+	return simplifyHorizontalCollinear(s.values, xs, ys)
 }
 
 func (p *plot) areaBase(bottom bool) float64 {

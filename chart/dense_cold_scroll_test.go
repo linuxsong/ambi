@@ -165,11 +165,13 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 		}
 
 		wEn, _ := newDash()
-		wDis, _ := newDash()
-		uibridge.SetWindowDerivedCacheEnabled(wDis, false)
-		wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
-
 		checkGPU, gpuSkipErr := probeChartGPU(t, wEn)
+		var wDis *ui.Headless
+		if checkGPU {
+			wDis, _ = newDash()
+			uibridge.SetWindowDerivedCacheEnabled(wDis, false)
+			wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		}
 		verifiedFrames := 0
 		recordFrame := func(label string) {
 			t.Helper()
@@ -192,8 +194,10 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 			if err := wEn.Scroll("root/scroll", dy); err != nil {
 				t.Fatalf("step %d wEn scroll failed: %v", i+1, err)
 			}
-			if err := wDis.Scroll("root/scroll", dy); err != nil {
-				t.Fatalf("step %d wDis scroll failed: %v", i+1, err)
+			if wDis != nil {
+				if err := wDis.Scroll("root/scroll", dy); err != nil {
+					t.Fatalf("step %d wDis scroll failed: %v", i+1, err)
+				}
 			}
 			curRasters := wEn.PathRasterizations()
 			if curRasters < rastersPrev {
@@ -256,11 +260,13 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 		}
 
 		w := newMonotone()
-		wDis := newMonotone()
-		uibridge.SetWindowDerivedCacheEnabled(wDis, false)
-		wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
-
 		checkGPU, gpuSkipErr := probeChartGPU(t, w)
+		var wDis *ui.Headless
+		if checkGPU {
+			wDis = newMonotone()
+			uibridge.SetWindowDerivedCacheEnabled(wDis, false)
+			wDis.Run(func(app *ui.App) { app.SetTheme(ui.LightTheme()) })
+		}
 		totalPixels := 0
 		captureFrame := func(frameIdx int) {
 			t.Helper()
@@ -293,8 +299,10 @@ func TestChartNineGridColdScrollBaselineSHA256(t *testing.T) {
 			if err := w.Scroll("root/scroll", denseGridScrollStep); err != nil {
 				t.Fatalf("step %d scroll failed: %v", step+1, err)
 			}
-			if err := wDis.Scroll("root/scroll", denseGridScrollStep); err != nil {
-				t.Fatalf("step %d wDis scroll failed: %v", step+1, err)
+			if wDis != nil {
+				if err := wDis.Scroll("root/scroll", denseGridScrollStep); err != nil {
+					t.Fatalf("step %d wDis scroll failed: %v", step+1, err)
+				}
 			}
 			cur := w.PathRasterizations()
 			stepDeltas[step] = cur - prevRasters

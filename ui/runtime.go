@@ -2128,9 +2128,14 @@ func (w *Window) Hide() {
 	if rt.hidden {
 		return
 	}
-	rt.hideSelf()
-	rt.hideChildrenCascade()
+	// Pre-order logical hide, then unblock external ancestors before native
+	// hiding, then pre-order platform or headless hide completion.
+	var buf [4]pendingHideWindow
+	pending := rt.prepareHideSubtree(buf[:0])
 	rt.app.syncModalState()
+	for _, item := range pending {
+		item.rt.finishHidePlatform(item.hideGen)
+	}
 }
 
 // setActive updates the selection palette, WindowActive subscribers and

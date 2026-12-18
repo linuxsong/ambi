@@ -537,7 +537,7 @@ func (a *App) syncModalState() {
 		// In Headless mode, never leave a modal-blocked window marked active.
 		if a.plat == nil && a.gpuState != gpuStateFatal && (a.modalWindows > 0 || a.ownedModalFilePanels > 0) {
 			for _, w := range runtimes {
-				if w.closed || !w.winActive.value {
+				if w.closed || w.hidden || !w.winActive.value {
 					continue
 				}
 				blocker, ownFP := w.modalBlock()
@@ -951,21 +951,34 @@ func (w *windowRuntime) closeTree() {
 	w.closeRuntime()
 }
 
-func (w *windowRuntime) hideSelf() {
-	if w == nil || w.closed || w.hidden {
-		return
+type pendingHideWindow struct {
+	rt      *windowRuntime
+	hideGen uint64
+}
+
+func (w *windowRuntime) stillPendingHide(hideGen uint64) bool {
+	return w != nil && !w.closed && w.hidden && w.hideGeneration == hideGen
+}
+
+func (w *windowRuntime) settleCompositionBeforeHide(cascaded bool) bool {
+	if !w.composing {
+		return true
 	}
-	cascaded := w.hiddenByParent
-	if w.composing {
-		if cc, ok := w.plat.(interface{ CommitComposition() }); ok {
-			w.runCommitComposition(cc)
-		}
-		if !w.closed && !w.hidden && (!cascaded || w.hiddenByParent) {
-			w.leavePreedit("")
-		}
-		if w.closed || w.hidden || (cascaded && !w.hiddenByParent) {
-			return
-		}
+	if cc, ok := w.plat.(interface{ CommitComposition() }); ok {
+		w.runCommitComposition(cc)
+	}
+	if !w.closed && !w.hidden && (!cascaded || w.hiddenByParent) {
+		w.leavePreedit("")
+	}
+	return !w.closed && !w.hidden && (!cascaded || w.hiddenByParent)
+}
+
+func (w *windowRuntime) prepareHideSelf() (uint64, bool) {
+	if w == nil || w.closed || w.hidden {
+		return 0, false
+	}
+	if !w.settleCompositionBeforeHide(w.hiddenByParent) {
+		return 0, false
 	}
 	w.hidden = true
 	w.pendingModalDismiss = false
@@ -973,8 +986,8 @@ func (w *windowRuntime) hideSelf() {
 	hideGen := w.hideGeneration
 	plan := w.retireAllInternal(retireHide)
 	w.applyTeardownPaintAndDirty(&plan)
-	if w.closed || !w.hidden || w.hideGeneration != hideGen {
-		return
+	if !w.stillPendingHide(hideGen) {
+		return 0, false
 	}
 	for _, lv := range plan.frozenHoverLeaves {
 		if lv.onLeave == nil {
@@ -984,17 +997,49 @@ func (w *windowRuntime) hideSelf() {
 		if !w.closed {
 			w.afterHandler(lv.owner, causeEvent, lv.id)
 		}
-		if w.closed || !w.hidden || w.hideGeneration != hideGen {
-			return
+		if !w.stillPendingHide(hideGen) {
+			return 0, false
 		}
 	}
 	w.pauseSurfaceRetry()
 	w.cancelAllWebPopups()
-	if w.closed || !w.hidden || w.hideGeneration != hideGen {
-		return
+	if !w.stillPendingHide(hideGen) {
+		return 0, false
 	}
 	if w.hasWebCards() {
 		w.markDirty() // built-in WebView dialogs close (ADR-014 section 3.2)
+	}
+	if !w.stillPendingHide(hideGen) {
+		return 0, false
+	}
+	return hideGen, true
+}
+
+func (w *windowRuntime) prepareHideSubtree(pending []pendingHideWindow) []pendingHideWindow {
+	hideGen, ok := w.prepareHideSelf()
+	if !ok {
+		return pending
+	}
+	pending = append(pending, pendingHideWindow{rt: w, hideGen: hideGen})
+	if len(w.children) == 0 {
+		return pending
+	}
+	for _, c := range slices.Clone(w.children) {
+		if !w.stillPendingHide(hideGen) {
+			return pending
+		}
+		if c == nil || c.closed || c.hidden {
+			continue
+		}
+		c.hiddenByParent = true
+		pending = c.prepareHideSubtree(pending)
+	}
+	return pending
+}
+
+func (w *windowRuntime) finishHidePlatform(hideGen uint64) {
+	if !w.stillPendingHide(hideGen) {
+		return
 	}
 	if w.plat != nil {
 		w.plat.Hide()
@@ -1003,7 +1048,7 @@ func (w *windowRuntime) hideSelf() {
 	w.headlessReqs = nil
 	if w.winState.value == WindowStateFullScreen {
 		w.applyWindowState(WindowStateNormal)
-		if w.closed || !w.hidden || w.hideGeneration != hideGen {
+		if !w.stillPendingHide(hideGen) {
 			return
 		}
 	}
@@ -1015,26 +1060,6 @@ func (w *windowRuntime) hideSelf() {
 	w.animThrottledPending = false
 	w.app.reconcileAnimatedWakes()
 	w.setActive(false)
-}
-
-func (w *windowRuntime) hideChildrenCascade() {
-	if w.closed || !w.hidden {
-		return
-	}
-	hideGen := w.hideGeneration
-	for _, c := range slices.Clone(w.children) {
-		if w.closed || !w.hidden || w.hideGeneration != hideGen {
-			return
-		}
-		if c == nil || c.closed || c.hidden {
-			continue
-		}
-		c.hiddenByParent = true
-		c.hideSelf()
-		if !c.closed && c.hidden {
-			c.hideChildrenCascade()
-		}
-	}
 }
 
 func (w *windowRuntime) showSelfWithoutFocus() {

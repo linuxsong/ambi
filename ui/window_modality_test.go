@@ -41,26 +41,28 @@ type modalSaveCall struct {
 }
 
 type modalTestWindow struct {
-	plat         *modalTestPlatform
-	name         string
-	opts         platform.WindowOptions
-	handler      platform.Handler
-	width        float32
-	height       float32
-	closed       bool
-	hidden       bool
-	blockedCalls []bool
-	attentions   int
-	activates    int
-	minimizes    int
-	toggles      int
-	maxCalls     []bool
-	fullScreens  []bool
-	winState     platform.WindowState
-	syncedHosts  [][]platform.HostSpec
-	hostCmds     []platform.WebViewCommand
-	releaseLog   *[]string
-	holdDestroy  bool
+	plat              *modalTestPlatform
+	name              string
+	opts              platform.WindowOptions
+	handler           platform.Handler
+	width             float32
+	height            float32
+	closed            bool
+	hidden            bool
+	blockedCalls      []bool
+	attentions        int
+	activates         int
+	minimizes         int
+	toggles           int
+	maxCalls          []bool
+	fullScreens       []bool
+	winState          platform.WindowState
+	syncedHosts       [][]platform.HostSpec
+	hostCmds          []platform.WebViewCommand
+	releaseLog        *[]string
+	holdDestroy       bool
+	onHide            func()
+	onSetModalBlocked func(bool)
 }
 
 func (p *modalTestPlatform) Run(ready func()) error { return nil }
@@ -175,7 +177,15 @@ func (w *modalTestWindow) Activate() {
 	w.plat.events = append(w.plat.events, "activate:"+w.name)
 	w.plat.mu.Unlock()
 }
-func (w *modalTestWindow) Hide() { w.hidden = true }
+func (w *modalTestWindow) Hide() {
+	w.hidden = true
+	w.plat.mu.Lock()
+	w.plat.events = append(w.plat.events, "hide:"+w.name)
+	w.plat.mu.Unlock()
+	if w.onHide != nil {
+		w.onHide()
+	}
+}
 func (w *modalTestWindow) Minimize() {
 	w.minimizes++
 }
@@ -199,6 +209,9 @@ func (w *modalTestWindow) SetModalBlocked(blocked bool) {
 	w.plat.mu.Lock()
 	w.plat.events = append(w.plat.events, fmt.Sprintf("blocked:%s=%v", w.name, blocked))
 	w.plat.mu.Unlock()
+	if w.onSetModalBlocked != nil {
+		w.onSetModalBlocked(blocked)
+	}
 }
 func (w *modalTestWindow) ModalAttention() {
 	w.attentions++
@@ -785,6 +798,20 @@ func TestWindowModalPlatformModalWindowOrdering(t *testing.T) {
 		t.Fatalf("attention=%d modalActivates=%d, want 1/1", pWin.attentions, mWin.activates)
 	}
 
+	// Hiding modal must unblock parent (SetModalBlocked(false)) BEFORE hiding modal's native window,
+	// without unconditionally activating parent.
+	plat.events = nil
+	modal.Hide()
+	hideUnblockIdx := slices.Index(plat.events, "blocked:Parent=false")
+	hideIdx := slices.Index(plat.events, "hide:Modal")
+	if hideUnblockIdx < 0 || hideIdx < 0 || hideUnblockIdx >= hideIdx {
+		t.Fatalf("unexpected hide unblock ordering: %v", plat.events)
+	}
+	if slices.Contains(plat.events, "activate:Parent") {
+		t.Fatalf("Hide unexpectedly activated parent: %v", plat.events)
+	}
+	modal.Activate()
+
 	// Closing modal must unblock parent (SetModalBlocked(false)) BEFORE destroying modal's native window.
 	plat.events = nil
 	modal.Close()
@@ -794,6 +821,34 @@ func TestWindowModalPlatformModalWindowOrdering(t *testing.T) {
 	if unblockIdx < 0 || closeIdx < 0 || activateIdx < 0 || !(unblockIdx < closeIdx && closeIdx < activateIdx) {
 		t.Fatalf("unexpected Win32-safe close ordering: %v", plat.events)
 	}
+	parent.Close()
+
+	// Three-level chain: GrandParent -> Parent -> ModalChild; hiding Parent must unblock
+	// GrandParent before any native Hide, and keep pre-order native hiding (Parent < ModalChild).
+	plat.events = nil
+	grandParent := app.OpenWindow(WindowOptions{Title: "GrandParent"}, emptyView())
+	midParent := app.OpenWindow(WindowOptions{Title: "Parent", Parent: grandParent}, emptyView())
+	modalChild := app.OpenWindow(WindowOptions{
+		Title: "ModalChild", Parent: midParent, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	if !grandParent.rt.modalBlocked || !midParent.rt.modalBlocked {
+		t.Fatalf("ancestors not blocked before Hide: gp=%v parent=%v",
+			grandParent.rt.modalBlocked, midParent.rt.modalBlocked)
+	}
+	plat.events = nil
+	midParent.Hide()
+	gpUnblockIdx := slices.Index(plat.events, "blocked:GrandParent=false")
+	parentHideIdx := slices.Index(plat.events, "hide:Parent")
+	childHideIdx := slices.Index(plat.events, "hide:ModalChild")
+	if gpUnblockIdx < 0 || parentHideIdx < 0 || childHideIdx < 0 ||
+		gpUnblockIdx >= parentHideIdx || parentHideIdx >= childHideIdx {
+		t.Fatalf("unexpected 3-level hide ordering: %v", plat.events)
+	}
+	if grandParent.rt.isModalBlocked() || midParent.Visible() || modalChild.Visible() || !modalChild.rt.hiddenByParent {
+		t.Fatalf("unexpected 3-level hide state: gpBlocked=%v parentVis=%v childVis=%v childHBP=%v",
+			grandParent.rt.isModalBlocked(), midParent.Visible(), modalChild.Visible(), modalChild.rt.hiddenByParent)
+	}
+	grandParent.Close()
 }
 
 func TestWindowModalInputInterceptionAllChannels(t *testing.T) {
@@ -2884,4 +2939,468 @@ func TestWindowModalHiddenParentDeferredActivate(t *testing.T) {
 			pbPlat.hidden, pcPlat.hidden, pdPlat.hidden, pdPlat.activates)
 	}
 	p.Close()
+}
+
+func TestWindowModalHiddenFocusChangedIgnored(t *testing.T) {
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+
+	var parentActiveChanges, modalActiveChanges int
+	parent := app.OpenWindow(WindowOptions{
+		Title: "Doc",
+		OnActiveChange: func(*Cx) {
+			parentActiveChanges++
+		},
+	}, emptyView())
+	modal := app.OpenWindow(WindowOptions{
+		Title:  "Modal",
+		Parent: parent,
+		Kind:   WindowKindDialog,
+		Modal:  WindowModalityWindow,
+		OnActiveChange: func(*Cx) {
+			modalActiveChanges++
+		},
+	}, emptyView())
+
+	// Hide parent subtree, reset counters, then inject native FocusChanged(true).
+	parent.Hide()
+	parentActiveChanges = 0
+	modalActiveChanges = 0
+	pPlat := parent.rt.plat.(*modalTestWindow)
+	mPlat := modal.rt.plat.(*modalTestWindow)
+	pPlat.activates = 0
+	mPlat.activates = 0
+
+	(*platformHandler)(parent.rt).FocusChanged(true)
+	(*platformHandler)(modal.rt).FocusChanged(true)
+	if parent.Active() || modal.Active() || parentActiveChanges != 0 || modalActiveChanges != 0 {
+		t.Fatalf("FocusChanged(true) woke hidden windows: pAct=%v mAct=%v pCB=%d mCB=%d",
+			parent.Active(), modal.Active(), parentActiveChanges, modalActiveChanges)
+	}
+	if pPlat.activates != 0 || mPlat.activates != 0 {
+		t.Fatalf("FocusChanged(true) on hidden parent bounced to plat.Activate: p=%d m=%d",
+			pPlat.activates, mPlat.activates)
+	}
+
+	// Single standalone hidden window must also drop FocusChanged(true) with zero callbacks.
+	parent.Activate()
+	parent.Hide()
+	parentActiveChanges = 0
+	(*platformHandler)(parent.rt).FocusChanged(true)
+	if parent.Active() || parentActiveChanges != 0 {
+		t.Fatalf("standalone hidden window activated on FocusChanged(true): active=%v cb=%d",
+			parent.Active(), parentActiveChanges)
+	}
+
+	parent.Close()
+}
+
+func TestWindowModalHeadlessStackedAppModalHide(t *testing.T) {
+	h := NewHeadless(emptyView(), HeadlessOptions{Title: "Main"})
+	defer h.Close()
+
+	var events []string
+	var appModal0, appModal1 *Window
+	var m1PlatHiddenDuringBlur, m1FramePausedDuringBlur bool
+
+	h.Run(func(a *App) {
+		appModal0 = a.OpenWindow(WindowOptions{
+			Title: "AppModal0",
+			Kind:  WindowKindDialog,
+			Modal: WindowModalityApplication,
+			OnActiveChange: func(cx *Cx) {
+				events = append(events, fmt.Sprintf("AppModal0:%v", cx.Window().Active()))
+			},
+		}, emptyView())
+		appModal1 = a.OpenWindow(WindowOptions{
+			Title: "AppModal1",
+			Kind:  WindowKindDialog,
+			Modal: WindowModalityApplication,
+			OnActiveChange: func(cx *Cx) {
+				w := cx.Window()
+				events = append(events, fmt.Sprintf("AppModal1:%v", w.Active()))
+				if !w.Active() {
+					m1PlatHiddenDuringBlur = w.rt.platHidden
+					m1FramePausedDuringBlur = w.rt.frameCallbacks.paused
+				}
+			},
+		}, emptyView())
+	})
+
+	h.do(func() {
+		if appModal0.Active() || !appModal1.Active() {
+			t.Fatalf("precondition failed: appModal0.Active=%v appModal1.Active=%v",
+				appModal0.Active(), appModal1.Active())
+		}
+		// Arm frame callback, timers, and fullscreen state on AppModal1 to verify
+		// Step 3 headless teardown converges cleanly without Step 2 preempting AppModal0.
+		if appModal1.rt.presented == nil {
+			appModal1.rt.produceFrame(true)
+		}
+		appModal1.rt.frameCallbacks.entries = []*frameCallbackEntry{{view: appModal1.rt.root, fn: func(time.Time) {}}}
+		appModal1.rt.applyWindowState(WindowStateFullScreen)
+		appModal1.rt.scrollbarTimer = func() {}
+		appModal1.rt.delayWakeTimer = func() {}
+		appModal1.rt.animThrottleTimer = func() {}
+		appModal1.rt.animThrottledPending = true
+
+		events = nil
+		appModal1.Hide()
+	})
+
+	if appModal1.Visible() || appModal1.Active() || !appModal1.rt.platHidden {
+		t.Fatalf("AppModal1 did not hide cleanly: vis=%v act=%v platHidden=%v",
+			appModal1.Visible(), appModal1.Active(), appModal1.rt.platHidden)
+	}
+	if appModal0.Active() || appModal0.rt.isModalBlocked() {
+		t.Fatalf("AppModal0 state wrong after AppModal1.Hide: active=%v blocked=%v",
+			appModal0.Active(), appModal0.rt.isModalBlocked())
+	}
+	if slices.Contains(events, "AppModal0:true") {
+		t.Fatalf("Step 2 prematurely activated AppModal0: events=%v", events)
+	}
+	if !slices.Equal(events, []string{"AppModal1:false"}) {
+		t.Fatalf("unexpected active change events = %v, want [AppModal1:false]", events)
+	}
+	if !m1PlatHiddenDuringBlur || !m1FramePausedDuringBlur {
+		t.Fatalf("AppModal1 deactivated before headless teardown settled: platHidden=%v framePaused=%v",
+			m1PlatHiddenDuringBlur, m1FramePausedDuringBlur)
+	}
+	if appModal1.State() != WindowStateNormal ||
+		!appModal1.rt.frameCallbacks.paused ||
+		appModal1.rt.scrollbarTimer != nil ||
+		appModal1.rt.delayWakeTimer != nil ||
+		appModal1.rt.animThrottleTimer != nil ||
+		appModal1.rt.animThrottledPending {
+		t.Fatalf("AppModal1 headless timers/state leaked: state=%v paused=%v timers=(%v,%v,%v) throttled=%v",
+			appModal1.State(), appModal1.rt.frameCallbacks.paused,
+			appModal1.rt.scrollbarTimer != nil, appModal1.rt.delayWakeTimer != nil,
+			appModal1.rt.animThrottleTimer != nil, appModal1.rt.animThrottledPending)
+	}
+}
+
+type hideReenterMode uint8
+
+const (
+	hideReenterActivate hideReenterMode = iota
+	hideReenterClose
+	hideReenterABA
+)
+
+func (m hideReenterMode) String() string {
+	switch m {
+	case hideReenterActivate:
+		return "reenter_activate"
+	case hideReenterClose:
+		return "reenter_close"
+	case hideReenterABA:
+		return "reenter_aba"
+	default:
+		return "reenter_unknown"
+	}
+}
+
+func countModalTestEvent(events []string, target string) int {
+	n := 0
+	for _, ev := range events {
+		if ev == target {
+			n++
+		}
+	}
+	return n
+}
+
+func assertSingleModalHideReentrancy(t *testing.T, phase string, mode hideReenterMode, plat *modalTestPlatform, parent, modal *Window, checkOrder bool) {
+	t.Helper()
+	hideCount := countModalTestEvent(plat.events, "hide:Modal")
+	switch mode {
+	case hideReenterActivate:
+		if !modal.Visible() || !parent.rt.isModalBlocked() || hideCount != 0 {
+			t.Fatalf("activate in %s broken: vis=%v pBlk=%v hides=%d events=%v",
+				phase, modal.Visible(), parent.rt.isModalBlocked(), hideCount, plat.events)
+		}
+	case hideReenterClose:
+		if !modal.rt.closed || parent.rt.isModalBlocked() || hideCount != 0 {
+			t.Fatalf("close in %s broken: closed=%v pBlk=%v hides=%d events=%v",
+				phase, modal.rt.closed, parent.rt.isModalBlocked(), hideCount, plat.events)
+		}
+	case hideReenterABA:
+		if modal.Visible() || parent.rt.isModalBlocked() || hideCount != 1 {
+			t.Fatalf("ABA in %s broken: vis=%v pBlk=%v hides=%d events=%v",
+				phase, modal.Visible(), parent.rt.isModalBlocked(), hideCount, plat.events)
+		}
+		if checkOrder {
+			unblockIdx := slices.Index(plat.events, "blocked:Parent=false")
+			hideIdx := slices.Index(plat.events, "hide:Modal")
+			if unblockIdx < 0 || hideIdx < 0 || unblockIdx >= hideIdx {
+				t.Fatalf("ABA ordering in %s broken: events=%v", phase, plat.events)
+			}
+		}
+	}
+}
+
+func runHideStep1OnLeaveReentrancy(t *testing.T, mode hideReenterMode) {
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+
+	var parent, modal *Window
+	fired := false
+	parent = app.OpenWindow(WindowOptions{Title: "Parent"}, emptyView())
+	modal = app.OpenWindow(WindowOptions{
+		Title: "Modal", Parent: parent, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, newView(func(*Cx) Element {
+		return Div().ID("hov").Width(200).Height(200).OnPointerLeave(func(*Cx) {
+			if fired {
+				return
+			}
+			fired = true
+			triggerModalHideReentrancy(mode, modal)
+		})
+	}))
+	modal.rt.produceFrame(true)
+	(*platformHandler)(modal.rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 20, Y: 20})
+	if !modal.rt.isHovered("hov") {
+		t.Fatal("failed to arm hover target before Hide")
+	}
+
+	plat.events = nil
+	modal.Hide()
+	if !fired {
+		t.Fatal("OnPointerLeave was not triggered during Step 1")
+	}
+	assertSingleModalHideReentrancy(t, "OnLeave", mode, plat, parent, modal, true)
+	parent.Close()
+}
+
+func triggerModalHideReentrancy(mode hideReenterMode, target *Window) {
+	switch mode {
+	case hideReenterActivate:
+		target.Activate()
+	case hideReenterClose:
+		target.Close()
+	case hideReenterABA:
+		target.Activate()
+		target.Hide()
+	}
+}
+
+func runHideStep2SetModalBlockedReentrancy(t *testing.T, mode hideReenterMode) {
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+
+	parent := app.OpenWindow(WindowOptions{Title: "Parent"}, emptyView())
+	modal := app.OpenWindow(WindowOptions{
+		Title: "Modal", Parent: parent, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	pPlat := parent.rt.plat.(*modalTestWindow)
+	fired := false
+	pPlat.onSetModalBlocked = func(blocked bool) {
+		if blocked || fired {
+			return
+		}
+		fired = true
+		triggerModalHideReentrancy(mode, modal)
+	}
+
+	plat.events = nil
+	modal.Hide()
+	if !fired {
+		t.Fatal("onSetModalBlocked(false) was not triggered during Step 2")
+	}
+	assertSingleModalHideReentrancy(t, "SetModalBlocked", mode, plat, parent, modal, false)
+	parent.Close()
+}
+
+func assertHideStep3Reentrancy(t *testing.T, mode hideReenterMode, plat *modalTestPlatform, parent, child, grand *Window) {
+	t.Helper()
+	type expect struct {
+		parentVis, childVis, grandVis bool
+		childClosed, grandClosed      bool
+		parentBlk                     bool
+		childHides, grandHides        int
+	}
+	want := map[hideReenterMode]expect{
+		hideReenterActivate: {
+			parentVis: true, childVis: true, grandVis: true, parentBlk: true,
+		},
+		hideReenterClose: {
+			childClosed: true, grandClosed: true,
+		},
+		hideReenterABA: {
+			childHides: 1, grandHides: 1,
+		},
+	}[mode]
+	childHides := countModalTestEvent(plat.events, "hide:Child")
+	grandHides := countModalTestEvent(plat.events, "hide:Grand")
+	if parent.Visible() != want.parentVis || child.Visible() != want.childVis || grand.Visible() != want.grandVis ||
+		child.rt.closed != want.childClosed || grand.rt.closed != want.grandClosed ||
+		parent.rt.isModalBlocked() != want.parentBlk ||
+		childHides != want.childHides || grandHides != want.grandHides {
+		t.Fatalf("%s in plat.Hide broken: vis=%v/%v/%v closed=%v/%v pBlk=%v hides=%d/%d events=%v",
+			mode, parent.Visible(), child.Visible(), grand.Visible(),
+			child.rt.closed, grand.rt.closed, parent.rt.isModalBlocked(),
+			childHides, grandHides, plat.events)
+	}
+}
+
+func runHideStep3PlatformHideReentrancy(t *testing.T, mode hideReenterMode) {
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+
+	parent := app.OpenWindow(WindowOptions{Title: "Parent"}, emptyView())
+	child := app.OpenWindow(WindowOptions{
+		Title: "Child", Parent: parent, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	grand := app.OpenWindow(WindowOptions{
+		Title: "Grand", Parent: child, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+
+	pPlat := parent.rt.plat.(*modalTestWindow)
+	fired := false
+	pPlat.onHide = func() {
+		if fired {
+			return
+		}
+		fired = true
+		if mode == hideReenterClose {
+			child.Close()
+			return
+		}
+		triggerModalHideReentrancy(mode, parent)
+	}
+
+	plat.events = nil
+	parent.Hide()
+	if !fired {
+		t.Fatal("onHide was not triggered during Step 3")
+	}
+	assertHideStep3Reentrancy(t, mode, plat, parent, child, grand)
+	parent.Close()
+}
+
+func runSubtreeInlineCapAndSpill(t *testing.T, exact4 bool) {
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+
+	const (
+		titleOuter = "Outer"
+		titleRoot  = "Root"
+		titleC1    = "C1"
+		titleGC1   = "GC1"
+		titleC2    = "C2"
+		titleGC2   = "GC2"
+		titleModal = "C3Modal"
+	)
+
+	outer := app.OpenWindow(WindowOptions{Title: titleOuter}, emptyView())
+	root := app.OpenWindow(WindowOptions{Title: titleRoot, Parent: outer}, emptyView())
+	c1 := app.OpenWindow(WindowOptions{Title: titleC1, Parent: root, Kind: WindowKindUtility}, emptyView())
+	gc1 := app.OpenWindow(WindowOptions{Title: titleGC1, Parent: c1, Kind: WindowKindUtility}, emptyView())
+	wins := []*Window{root, c1, gc1}
+	names := []string{titleRoot, titleC1, titleGC1}
+	if !exact4 {
+		c2 := app.OpenWindow(WindowOptions{Title: titleC2, Parent: root, Kind: WindowKindUtility}, emptyView())
+		gc2 := app.OpenWindow(WindowOptions{Title: titleGC2, Parent: c2, Kind: WindowKindUtility}, emptyView())
+		wins = append(wins, c2, gc2)
+		names = append(names, titleC2, titleGC2)
+	}
+	c3Modal := app.OpenWindow(WindowOptions{
+		Title: titleModal, Parent: root, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+	wins = append(wins, c3Modal)
+	names = append(names, titleModal)
+
+	if !outer.rt.modalBlocked || !root.rt.modalBlocked {
+		t.Fatalf("expected outer and root blocked before Hide: outer=%v root=%v",
+			outer.rt.modalBlocked, root.rt.modalBlocked)
+	}
+
+	plat.events = nil
+	root.Hide()
+
+	unblockOuterIdx := slices.Index(plat.events, "blocked:"+titleOuter+"=false")
+	if unblockOuterIdx < 0 {
+		t.Fatalf("Outer not unblocked on root.Hide: %v", plat.events)
+	}
+	indices := make(map[string]int, len(names))
+	for i, name := range names {
+		if wins[i].Visible() {
+			t.Fatalf("%s remained visible after root.Hide", name)
+		}
+		if got := countModalTestEvent(plat.events, "hide:"+name); got != 1 {
+			t.Fatalf("hide:%s count = %d, want 1 (events=%v)", name, got, plat.events)
+		}
+		idx := slices.Index(plat.events, "hide:"+name)
+		if idx <= unblockOuterIdx {
+			t.Fatalf("hide:%s (%d) occurred before blocked:Outer=false (%d): %v",
+				name, idx, unblockOuterIdx, plat.events)
+		}
+		indices[name] = idx
+	}
+	if indices[titleRoot] >= indices[titleC1] || indices[titleC1] >= indices[titleGC1] ||
+		indices[titleRoot] >= indices[titleModal] {
+		t.Fatalf("native hides violated pre-order: %v", plat.events)
+	}
+	if !exact4 && (indices[titleRoot] >= indices[titleC2] || indices[titleC2] >= indices[titleGC2]) {
+		t.Fatalf("native hides violated pre-order across spilled branch: %v", plat.events)
+	}
+
+	root.Activate()
+	for i, w := range wins {
+		if !w.Visible() {
+			t.Fatalf("%s did not restore on root.Activate", names[i])
+		}
+	}
+	if !outer.rt.modalBlocked || !root.rt.modalBlocked {
+		t.Fatalf("modal block not restored on root.Activate: outer=%v root=%v",
+			outer.rt.modalBlocked, root.rt.modalBlocked)
+	}
+	outer.Close()
+}
+
+func TestWindowModalHideReentrancyAndSubtreeGrowth(t *testing.T) {
+	modes := []hideReenterMode{hideReenterActivate, hideReenterClose, hideReenterABA}
+
+	t.Run("Step1_OnLeave_Reentrancy", func(t *testing.T) {
+		for _, mode := range modes {
+			t.Run(mode.String(), func(t *testing.T) {
+				runHideStep1OnLeaveReentrancy(t, mode)
+			})
+		}
+	})
+
+	t.Run("Step2_SetModalBlocked_Reentrancy", func(t *testing.T) {
+		for _, mode := range modes {
+			t.Run(mode.String(), func(t *testing.T) {
+				runHideStep2SetModalBlockedReentrancy(t, mode)
+			})
+		}
+	})
+
+	t.Run("Step3_PlatformHide_Reentrancy", func(t *testing.T) {
+		for _, mode := range modes {
+			t.Run(mode.String(), func(t *testing.T) {
+				runHideStep3PlatformHideReentrancy(t, mode)
+			})
+		}
+	})
+
+	t.Run("Subtree_InlineCap_And_Spill", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			exact4 bool
+		}{
+			{name: "exact_cap_4", exact4: true},
+			{name: "spill_over_cap_6", exact4: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				runSubtreeInlineCapAndSpill(t, tc.exact4)
+			})
+		}
+	})
 }

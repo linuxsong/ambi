@@ -481,6 +481,9 @@ func (h *platformHandler) FocusChanged(focused bool) {
 			return
 		}
 	} else {
+		if w.hidden {
+			return
+		}
 		if blocker, ownFP := w.modalBlock(); blocker != nil || ownFP {
 			if blocker != nil && !blocker.closed && !blocker.hidden && blocker.handle != nil {
 				blocker.handle.Activate()

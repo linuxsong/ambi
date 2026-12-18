@@ -321,19 +321,20 @@ func (t *Tiles) DrawOrRebuild(r image.Rectangle, rebuild func() (*Shape, [][]Pt,
 	if t.shouldParallelDraw(k0, k1, c0, c1) {
 		return t.drawParallel(k0, k1, c0, c1, fn), rebuilt
 	}
+	return t.drawSerial(k0, k1, c0, c1, fn), rebuilt
+}
+
+func (t *Tiles) drawSerial(k0, k1 int, c0, c1 int32, fn func(i int, at image.Point, m *image.Alpha)) int {
 	var sc *scratch
+	rasterized := 0
 	for k := k0; k <= k1; k++ {
 		for _, sp := range t.spans[t.rows[k]:t.rows[k+1]] {
 			for c := max(sp.c0, c0); c <= min(sp.c1, c1); c++ {
 				i := sp.first + c - sp.c0
 				if !t.tiles[i].done {
-					if sc == nil {
-						sc = scratches.Get().(*scratch)
-					}
-					m := t.rasterizeTileMask(sc, nil, i, k, c)
-					if t.commitTileMask(i, m) {
-						rasterized++
-					}
+					var added int
+					sc, added = t.rasterizeColdTile(sc, i, k, c)
+					rasterized += added
 				}
 				if m := t.tiles[i].mask; m != nil {
 					fn(int(i), t.region.Min.Add(image.Pt(int(c)*TileSize, k*TileSize)), m)
@@ -344,7 +345,22 @@ func (t *Tiles) DrawOrRebuild(r image.Rectangle, rebuild func() (*Shape, [][]Pt,
 	if sc != nil {
 		putScratch(sc)
 	}
-	return rasterized, rebuilt
+	return rasterized
+}
+
+func (t *Tiles) rasterizeColdTile(sc *scratch, i int32, k int, c int32) (*scratch, int) {
+	if sc == nil {
+		var ok bool
+		sc, ok = scratches.Get().(*scratch)
+		if !ok {
+			sc = &scratch{}
+		}
+	}
+	m := t.rasterizeTileMask(sc, nil, i, k, c)
+	if t.commitTileMask(i, m) {
+		return sc, 1
+	}
+	return sc, 0
 }
 
 func (t *Tiles) hasColdTile(k0, k1 int, c0, c1 int32) bool {
@@ -385,7 +401,10 @@ func (t *Tiles) rebuildGeometry(s *Shape, clipPolys [][]Pt) bool {
 		t.release()
 	}
 	if tilesUseUnionGrid(s, cols, rows) {
-		g := unionGrids.Get().(*unionGrid)
+		g, ok := unionGrids.Get().(*unionGrid)
+		if !ok {
+			g = &unionGrid{}
+		}
 		g.build(s, t.region.Min.X, t.region.Min.Y, t.region.Dx(), t.region.Dy())
 		t.grid = g
 		t.shape = nil

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"image"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/scene"
@@ -27,8 +28,8 @@ func buildMonotoneAreaPoly(n int, x0, dx, baseY float64, ccw bool, stepY float64
 		return poly
 	}
 	poly = append(poly, botL, botR)
-	for i := len(top) - 1; i >= 0; i-- {
-		poly = append(poly, top[i])
+	for _, p := range slices.Backward(top) {
+		poly = append(poly, p)
 	}
 	return poly
 }

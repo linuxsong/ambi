@@ -889,7 +889,7 @@ func TestOperationKeyFloorAnchorAndRegionDecoupling(t *testing.T) {
 		c := NewPathDerivedCache()
 		var pA, pB Path
 		dx, dy := 43, -19
-		for i := 0; i < 60; i++ {
+		for i := range 60 {
 			// Dyadic coordinates keep float32 local deltas bit-identical across integer vertex shifts.
 			x := float32(16.25) + float32(i)*2.5
 			y := float32(-4.75) + float32((i%5)-2)*3.25

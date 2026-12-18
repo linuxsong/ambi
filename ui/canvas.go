@@ -2323,7 +2323,11 @@ func (c *pathCache) evictEntry(e *pathEntry) {
 
 func (c *pathCache) releaseStaleGrids() {
 	for el := c.gridLRU.Back(); el != nil; {
-		e := el.Value.(*pathEntry)
+		e, ok := el.Value.(*pathEntry)
+		if !ok {
+			el = el.Prev()
+			continue
+		}
 		idleExpired := c.frame-e.gridUsed >= pathCacheGridMaxIdle
 		overBudget := c.gridBytes > pathCacheGridBudget && e.gridUsed != c.frame
 		if !idleExpired && !overBudget {

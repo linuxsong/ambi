@@ -210,6 +210,9 @@ func (d *Device) CreateCommandEncoder() webgpu.CommandEncoder {
 	}
 	var cb uintptr
 	d.rt.withAutoreleasePool(func() {
+		// Shutdown cleanup drops Go-side deferred handles immediately on Close;
+		// GPU safety relies on default retained-references commandBuffer (never
+		// switch to commandBufferWithUnretainedReferences).
 		if cb = d.rt.msgID(d.queue, d.rt.selCommandBuffer); cb != 0 {
 			d.rt.retain(cb)
 		}
@@ -854,10 +857,13 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 		return
 	}
 
-	d.inFlight.mu.Lock()
-	ringFull := d.inFlight.count >= d.inFlight.cap
-	d.inFlight.mu.Unlock()
-	if ringFull {
+	for {
+		d.inFlight.mu.Lock()
+		ringFull := d.inFlight.count >= d.inFlight.cap
+		d.inFlight.mu.Unlock()
+		if !ringFull {
+			break
+		}
 		d.mu.Unlock()
 		ok := d.waitForRingSlot()
 		d.mu.Lock()
@@ -865,7 +871,11 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 			return
 		}
 		cmd, ok = lookup[*cmdBufRes](d, uint64(command), "Submit")
-		if !ok || cmd.submitted {
+		if !ok {
+			return
+		}
+		if cmd.submitted {
+			d.failValidation("Submit command buffer %d more than once", command)
 			return
 		}
 		if d.cmdReferencesMappedBufferLocked(cmd) {
@@ -875,6 +885,26 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 	}
 
 	seq := d.nextSeq
+	cb := d.rt.retain(cmd.mtlCmdBuf)
+	slot := inFlightSlot{
+		seq:        seq,
+		cb:         cb,
+		errCode:    d.testCmdErrCode,
+		hasTestErr: d.testCmdErrCode != 0,
+		dropped:    d.testDropNextCompletion,
+	}
+	if !slot.dropped && !d.rt.attachCompletionHandler(cb, d.id, d.epoch, seq) {
+		d.rt.release(cb)
+		d.failValidation("Submit command buffer %d failed to attach completion handler", command)
+		return
+	}
+
+	d.inFlight.mu.Lock()
+	if d.inFlight.closed || d.lost.Load() || d.hasFault.Load() {
+		d.inFlight.mu.Unlock()
+		d.rt.release(cb)
+		return
+	}
 	d.nextSeq++
 	cmd.submitted = true
 	cmd.lastSubmitSeq = seq
@@ -884,33 +914,15 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 		}
 	}
 	cmd.touched = nil
-
-	cb := d.rt.retain(cmd.mtlCmdBuf)
-	slot := inFlightSlot{seq: seq, cb: cb}
-	if d.testCmdErrCode != 0 {
-		slot.hasTestErr = true
-		slot.errCode = d.testCmdErrCode
-		d.testCmdErrCode = 0
-	}
-	if d.testDropNextCompletion {
-		slot.dropped = true
-		d.testDropNextCompletion = false
-	} else if !d.rt.attachCompletionHandler(cb, d.id, d.epoch, seq) {
-		d.rt.release(cb)
-		d.failValidation("Submit command buffer %d failed to attach completion handler", command)
-		return
-	}
-
-	d.inFlight.mu.Lock()
-	if d.inFlight.closed {
-		d.inFlight.mu.Unlock()
-		d.rt.release(cb)
-		return
-	}
+	d.testCmdErrCode = 0
+	d.testDropNextCompletion = false
 	d.inFlight.pushLocked(slot)
+	d.lastSubSeq.Store(seq)
 	d.inFlight.mu.Unlock()
 
-	d.lastSubSeq.Store(seq)
+	// Lock invariant: keep d.mu held through msgVoid(selCommit) so concurrent
+	// Close/ReleaseCommandBuffer cannot release cb mid-commit, while releasing
+	// inFlight.mu before selCommit to avoid synchronous-callback deadlocks.
 	d.rt.msgVoid(cb, d.rt.selCommit)
 }
 

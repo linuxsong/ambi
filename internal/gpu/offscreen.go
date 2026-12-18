@@ -21,81 +21,28 @@ func (c *Context) RenderImage(sc *scene.Scene, raster scene.GlyphRasterizer) (*i
 	return c.renderImage(sc, raster, webgpu.TextureFormatRGBA8Unorm)
 }
 
-func offscreenBufferStride(width int) int {
-	return (width*4 + 255) &^ 255
-}
-
-func copyRGBAFromMappedBytes(data []byte, width, height, stride int, format webgpu.TextureFormat) *image.RGBA {
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y := range height {
-		copy(img.Pix[y*img.Stride:y*img.Stride+width*4], data[y*stride:])
-	}
-	if format == webgpu.TextureFormatBGRA8Unorm {
-		for i := 0; i < len(img.Pix); i += 4 {
-			img.Pix[i], img.Pix[i+2] = img.Pix[i+2], img.Pix[i]
-		}
-	}
-	return img
-}
-
-func (c *Context) validateOffscreenScene(sc *scene.Scene) (int, int, error) {
-	if c.closed {
-		return 0, 0, ErrClosed
-	}
-	if err := c.fault(); err != nil {
-		return 0, 0, c.stageDeviceErr(err)
-	} else if c.draw != nil && c.draw.DeviceLost() {
-		return 0, 0, webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("gpu: device lost"))
-	}
-	if sc == nil {
-		return 0, 0, sceneContentErr(errors.New("gpu: nil scene"))
-	}
-	w, h := sc.Width, sc.Height
-	if w <= 0 || h <= 0 || w > maxImageSize || h > maxImageSize {
-		return 0, 0, sceneContentErr(fmt.Errorf("gpu: invalid image size %dx%d", w, h))
-	}
-	return w, h, nil
-}
-
-func (c *Context) prepareOffscreenScene(sc *scene.Scene, raster scene.GlyphRasterizer, w, h int, format webgpu.TextureFormat) error {
-	if err := c.prepare(sc, raster, w, h, format); err != nil {
-		if c.draw != nil && (c.draw.DeviceLost() || c.draw.Fault() != nil) {
-			return c.stageDeviceErr(err)
-		}
-		return err
-	}
-	return nil
-}
-
-func (c *Context) encodeAndSubmitOffscreen(sc *scene.Scene, tex webgpu.Texture, view webgpu.TextureView, format webgpu.TextureFormat, buf webgpu.Buffer, stride int) error {
-	w, h := sc.Width, sc.Height
-	size := webgpu.Extent3D{Width: uint32(w), Height: uint32(h), DepthOrArrayLayers: 1}
-	enc := c.draw.CreateCommandEncoder()
-	if enc == 0 {
-		return c.faultOr("gpu: command encoder creation failed")
-	}
-	defer c.draw.ReleaseCommandEncoder(enc)
-	if err := c.encode(enc, view, format, w, h, sc); err != nil {
-		return err
-	}
-	c.draw.CopyTextureToBuffer(enc,
-		webgpu.TextureCopy{Texture: tex},
-		webgpu.BufferCopy{Layout: webgpu.TextureDataLayout{BytesPerRow: uint32(stride), RowsPerImage: uint32(h)}, Buffer: buf},
-		size)
-	if err := c.submit(enc); err != nil {
-		return err
-	}
-	return c.fault()
-}
-
 // renderImage renders into a texture of format, RGBA8Unorm or BGRA8Unorm
 // (the usual surface format); BGRA pixels are swizzled back to RGBA.
 func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, format webgpu.TextureFormat) (*image.RGBA, error) {
-	w, h, err := c.validateOffscreenScene(sc)
-	if err != nil {
-		return nil, err
+	if c.closed {
+		return nil, ErrClosed
 	}
-	if err := c.prepareOffscreenScene(sc, raster, w, h, format); err != nil {
+	if err := c.fault(); err != nil {
+		return nil, c.stageDeviceErr(err)
+	} else if c.draw != nil && c.draw.DeviceLost() {
+		return nil, webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("gpu: device lost"))
+	}
+	if sc == nil {
+		return nil, sceneContentErr(errors.New("gpu: nil scene"))
+	}
+	w, h := sc.Width, sc.Height
+	if w <= 0 || h <= 0 || w > maxImageSize || h > maxImageSize {
+		return nil, sceneContentErr(fmt.Errorf("gpu: invalid image size %dx%d", w, h))
+	}
+	if err := c.prepare(sc, raster, w, h, format); err != nil {
+		if c.draw != nil && (c.draw.DeviceLost() || c.draw.Fault() != nil) {
+			return nil, c.stageDeviceErr(err)
+		}
 		return nil, err
 	}
 	submitted := false
@@ -122,7 +69,7 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 	defer c.draw.ReleaseTextureView(view)
 
 	// Buffer copies need 256-byte aligned rows.
-	stride := offscreenBufferStride(w)
+	stride := (w*4 + 255) &^ 255
 	bufSize := uint64(stride * h)
 	buf := c.draw.CreateBuffer(webgpu.BufferDescriptor{
 		Label: "readback", Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: bufSize,
@@ -132,10 +79,25 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 	}
 	defer c.draw.ReleaseBuffer(buf)
 
-	if err := c.encodeAndSubmitOffscreen(sc, tex, view, format, buf, stride); err != nil {
+	enc := c.draw.CreateCommandEncoder()
+	if enc == 0 {
+		return nil, c.faultOr("gpu: command encoder creation failed")
+	}
+	defer c.draw.ReleaseCommandEncoder(enc)
+	if err := c.encode(enc, view, format, w, h, sc); err != nil {
+		return nil, err
+	}
+	c.draw.CopyTextureToBuffer(enc,
+		webgpu.TextureCopy{Texture: tex},
+		webgpu.BufferCopy{Layout: webgpu.TextureDataLayout{BytesPerRow: uint32(stride), RowsPerImage: uint32(h)}, Buffer: buf},
+		size)
+	if err := c.submit(enc); err != nil {
 		return nil, err
 	}
 	submitted = true
+	if err := c.fault(); err != nil {
+		return nil, err
+	}
 
 	var img *image.RGBA
 	var mapError error
@@ -144,13 +106,21 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 		if err != nil {
 			return
 		}
-		img = copyRGBAFromMappedBytes(data, w, h, stride, format)
+		img = image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			copy(img.Pix[y*img.Stride:y*img.Stride+w*4], data[y*stride:])
+		}
 	})
 	if mapError != nil {
 		return nil, c.stageDeviceErr(mapError)
 	}
 	if img == nil {
 		return nil, errors.New("gpu: synchronous readback unavailable")
+	}
+	if format == webgpu.TextureFormatBGRA8Unorm {
+		for i := 0; i < len(img.Pix); i += 4 {
+			img.Pix[i], img.Pix[i+2] = img.Pix[i+2], img.Pix[i]
+		}
 	}
 	return img, c.fault()
 }

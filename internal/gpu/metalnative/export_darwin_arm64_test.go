@@ -4,9 +4,11 @@ package metalnative
 
 import (
 	"crypto/sha256"
+	"runtime"
 	"testing"
 	"unsafe"
 
+	"github.com/ebitengine/purego"
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 )
 
@@ -20,6 +22,7 @@ type deviceSnapshot struct {
 	maxInFlight   int
 	hasPending    bool
 	closed        bool
+	closedFlag    bool
 	closing       bool
 }
 
@@ -49,6 +52,7 @@ func (d *Device) snapshot() deviceSnapshot {
 		maxInFlight:   maxInFlight,
 		hasPending:    inFlight > 0,
 		closed:        closed,
+		closedFlag:    d.Closed(),
 		closing:       closing,
 	}
 }
@@ -129,6 +133,111 @@ func TestMetalABISizesAndConversions(t *testing.T) {
 
 	if got := EmbeddedMSLSHA256(); got != ExpectedMSLSHA256 {
 		t.Fatalf("embedded MSL sha256 = %s, want %s", got, ExpectedMSLSHA256)
+	}
+
+	// Verify ObjC block descriptor (32 B) and literal layout plus libSystem runtime inspection.
+	if got := unsafe.Sizeof(completionBlockDescriptor{}); got != 32 {
+		t.Fatalf("sizeof(completionBlockDescriptor) = %d, want 32", got)
+	}
+	if off := unsafe.Offsetof(completionBlockDescriptor{}.reserved); off != 0 {
+		t.Fatalf("offsetof(descriptor.reserved) = %d, want 0", off)
+	}
+	if off := unsafe.Offsetof(completionBlockDescriptor{}.size); off != 8 {
+		t.Fatalf("offsetof(descriptor.size) = %d, want 8", off)
+	}
+	if off := unsafe.Offsetof(completionBlockDescriptor{}.signature); off != 16 {
+		t.Fatalf("offsetof(descriptor.signature) = %d, want 16", off)
+	}
+	if off := unsafe.Offsetof(completionBlockDescriptor{}.layout); off != 24 {
+		t.Fatalf("offsetof(descriptor.layout) = %d, want 24", off)
+	}
+	if got := unsafe.Sizeof(completionBlockLiteral{}); got != 56 {
+		t.Fatalf("sizeof(completionBlockLiteral) = %d, want 56", got)
+	}
+	if off := unsafe.Offsetof(completionBlockLiteral{}.isa); off != 0 {
+		t.Fatalf("offsetof(literal.isa) = %d, want 0", off)
+	}
+	if off := unsafe.Offsetof(completionBlockLiteral{}.flags); off != 8 {
+		t.Fatalf("offsetof(literal.flags) = %d, want 8", off)
+	}
+	if off := unsafe.Offsetof(completionBlockLiteral{}.invoke); off != 16 {
+		t.Fatalf("offsetof(literal.invoke) = %d, want 16", off)
+	}
+	if off := unsafe.Offsetof(completionBlockLiteral{}.descriptor); off != 24 {
+		t.Fatalf("offsetof(literal.descriptor) = %d, want 24", off)
+	}
+	if off := unsafe.Offsetof(completionBlockLiteral{}.devID); off != 32 {
+		t.Fatalf("offsetof(literal.devID) = %d, want 32", off)
+	}
+
+	rt, err := loadMetalRuntime()
+	if err != nil {
+		t.Fatalf("loadMetalRuntime: %v", err)
+	}
+	libSystem, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatalf("Dlopen libSystem: %v", err)
+	}
+	var blockCopy func(unsafe.Pointer) uintptr
+	var blockRelease func(uintptr)
+	var blockSignature func(uintptr) unsafe.Pointer
+	var blockLayout func(uintptr) uintptr
+	var blockExtLayout func(uintptr) unsafe.Pointer
+	for _, s := range []struct {
+		dst any
+		nm  string
+	}{
+		{&blockCopy, "_Block_copy"},
+		{&blockRelease, "_Block_release"},
+		{&blockSignature, "_Block_signature"},
+		{&blockLayout, "_Block_layout"},
+		{&blockExtLayout, "_Block_extended_layout"},
+	} {
+		sym, derr := purego.Dlsym(libSystem, s.nm)
+		if derr != nil {
+			t.Fatalf("Dlsym %s: %v", s.nm, derr)
+		}
+		purego.RegisterFunc(s.dst, sym)
+	}
+
+	lit := completionBlockLiteral{
+		isa:        rt.blockStackISA,
+		flags:      objcBlockHasSignature | objcBlockHasExtendedLayout,
+		invoke:     rt.completionInvoke,
+		descriptor: rt.completionDescPtr,
+		devID:      1,
+		epoch:      1,
+		seq:        1,
+	}
+	copied := blockCopy(unsafe.Pointer(&lit))
+	runtime.KeepAlive(&lit)
+	if copied == 0 {
+		t.Fatal("_Block_copy returned 0")
+	}
+	defer blockRelease(copied)
+
+	sigPtr := blockSignature(copied)
+	if sigPtr == nil {
+		t.Fatal("_Block_signature returned nil")
+	}
+	sigBytes := unsafe.Slice((*byte)(sigPtr), 32)
+	var sigEnd int
+	for sigEnd < len(sigBytes) && sigBytes[sigEnd] != 0 {
+		sigEnd++
+	}
+	if gotSig := string(sigBytes[:sigEnd]); gotSig != "v16@?0@8" {
+		t.Fatalf("_Block_signature = %q, want %q", gotSig, "v16@?0@8")
+	}
+	if gotLayout := blockLayout(copied); gotLayout != 0 {
+		t.Fatalf("_Block_layout = %#x, want 0", gotLayout)
+	}
+	// Apple libclosure returns a non-nil pointer to an empty C string "" for extended layout when zero.
+	extPtr := blockExtLayout(copied)
+	if extPtr == nil {
+		t.Fatal("_Block_extended_layout returned nil, want non-nil pointer to empty C string")
+	}
+	if first := *(*byte)(extPtr); first != 0 {
+		t.Fatalf("_Block_extended_layout[0] = %#x, want 0", first)
 	}
 }
 

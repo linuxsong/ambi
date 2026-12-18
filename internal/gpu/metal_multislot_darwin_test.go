@@ -5,7 +5,6 @@ package gpu
 import (
 	"bytes"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/gpu/metalnative"
-	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
@@ -88,8 +86,6 @@ func configureDynamicCacheBudgets(c *Context) {
 }
 
 func registerDynamicGlyphGroups(f *fakeRaster) {
-	// 4 groups of 16x16 glyphs (64 glyphs total) to exercise atlas growth and eviction
-	// when atlas max is constrained to 64x64.
 	for gid := uint32(1); gid <= 64; gid++ {
 		m := image.NewAlpha(image.Rect(0, 0, 14, 14))
 		for y := range 14 {
@@ -110,7 +106,6 @@ func buildDynamicAlternatingFrame(imgs [8]*image.RGBA, frame, w, h int) *scene.S
 	}
 	sc.Reset(w, h, bg)
 
-	// Two-state background layout + transformed layer.
 	cardX := float32(12 + state*18)
 	sc.AddShadow(scene.Shadow{
 		Bounds: scene.Rect{X: cardX, Y: 14, W: float32(w) - 48, H: float32(h) - 28},
@@ -126,7 +121,6 @@ func buildDynamicAlternatingFrame(imgs [8]*image.RGBA, frame, w, h int) *scene.S
 		Radii:       scene.UniformRadii(10),
 	})
 
-	// 4 glyph groups cycling across frames to trigger atlas growth and eviction.
 	group := frame % 4
 	baseGlyph := uint32(group*16 + 1)
 	sc.PushClip(scene.Rect{X: cardX + 4, Y: 18, W: float32(w) - 56, H: float32(h) - 36})
@@ -140,13 +134,12 @@ func buildDynamicAlternatingFrame(imgs [8]*image.RGBA, frame, w, h int) *scene.S
 		})
 	}
 
-	// Same-frame multi-version images + cross-frame same-key updates (8 versions total).
 	vPrimary := frame % 8
 	vSecondary := (frame + 3) % 8
 	sc.AddImage(scene.Image{
 		Bounds:  scene.Rect{X: cardX + 10, Y: 54, W: 28, H: 28},
 		Src:     imgs[vPrimary],
-		Key:     100 + uint64(frame%2), // Same-key overwrite with same or updated dimensions.
+		Key:     100 + uint64(frame%2),
 		Radii:   scene.UniformRadii(4),
 		Opacity: 0.9,
 	})
@@ -157,7 +150,6 @@ func buildDynamicAlternatingFrame(imgs [8]*image.RGBA, frame, w, h int) *scene.S
 		Opacity: 0.85,
 	})
 
-	// Rotating mask keys so maskCache.maxIdle=1 evicts old masks and reuses slots.
 	maskVer := frame % 6
 	sc.AddMask(scene.Mask{
 		X:     cardX + 80,
@@ -168,7 +160,6 @@ func buildDynamicAlternatingFrame(imgs [8]*image.RGBA, frame, w, h int) *scene.S
 	})
 	sc.PopClip()
 
-	// Dynamic transformed overlay layer.
 	layerBounds := scene.Rect{X: cardX + 14, Y: float32(h) - 56, W: 64, H: 36}
 	sc.PushLayer(scene.Layer{
 		Bounds:   layerBounds,
@@ -194,8 +185,6 @@ func runAlternatingSequence(t *testing.T, c *Context, frames int) []*image.RGBA 
 
 	var imgs [8]*image.RGBA
 	for v := range 8 {
-		// Alternate sizes on odd/even versions so same-key updates exercise both
-		// in-place overwrite and resized texture replacement.
 		size := 24
 		if v >= 4 {
 			size = 32
@@ -214,17 +203,16 @@ func runAlternatingSequence(t *testing.T, c *Context, frames int) []*image.RGBA 
 func TestMetalMultiSlotAtlasImagesAndGlyphsConsistency(t *testing.T) {
 	const totalFrames = 36
 
-	wgpuCtx := newTestContext(t)
-	wgpuFrames := runAlternatingSequence(t, wgpuCtx, totalFrames)
-
 	k1Ctx, _ := newMetalContextWithInFlight(t, 1)
 	k1Frames := runAlternatingSequence(t, k1Ctx, totalFrames)
-	for i := range totalFrames {
-		assertChannelMaxDiff(t, fmt.Sprintf("K1 vs wgpu frame %d", i), k1Frames[i], wgpuFrames[i], 1)
+	if st := k1Ctx.Stats(); st.AtlasGrowths == 0 || st.AtlasEvictions == 0 || st.MaskEvictions == 0 {
+		t.Fatalf("K=1 baseline expected atlas growth, atlas eviction, and mask eviction; stats=%+v", st)
 	}
 
+	// Pure Metal multi-slot consistency checks (always execute without wgpu dependency).
+	multiFrames := make(map[int][]*image.RGBA, 2)
 	for _, k := range []int{3, 4} {
-		t.Run(fmt.Sprintf("K=%d", k), func(t *testing.T) {
+		t.Run(fmt.Sprintf("PureMetal_K=%d_vs_K1", k), func(t *testing.T) {
 			c, _ := newMetalContextWithInFlight(t, k)
 			got := runAlternatingSequence(t, c, totalFrames)
 			for i := range totalFrames {
@@ -232,14 +220,28 @@ func TestMetalMultiSlotAtlasImagesAndGlyphsConsistency(t *testing.T) {
 					pt, a, b := firstDifference(got[i], k1Frames[i])
 					t.Fatalf("K=%d frame %d differs from K=1 at %v: got=%v k1=%v", k, i, pt, a, b)
 				}
-				assertChannelMaxDiff(t, fmt.Sprintf("K=%d vs wgpu frame %d", k, i), got[i], wgpuFrames[i], 1)
 			}
 			st := c.Stats()
 			if st.AtlasGrowths == 0 || st.AtlasEvictions == 0 || st.MaskEvictions == 0 {
 				t.Fatalf("expected atlas growth, atlas eviction, and mask eviction; stats=%+v", st)
 			}
+			multiFrames[k] = got
 		})
 	}
+
+	// Optional wgpu comparison check (skips gracefully when wgpu native lib is unavailable unless AMBI_REQUIRE_GPU=1).
+	t.Run("MatchesWGPU", func(t *testing.T) {
+		wgpuCtx := newTestContext(t)
+		wgpuFrames := runAlternatingSequence(t, wgpuCtx, totalFrames)
+		for i := range totalFrames {
+			assertChannelMaxDiff(t, fmt.Sprintf("K=1 vs wgpu frame %d", i), k1Frames[i], wgpuFrames[i], 1)
+			for _, k := range []int{3, 4} {
+				if got := multiFrames[k]; got != nil {
+					assertChannelMaxDiff(t, fmt.Sprintf("K=%d vs wgpu frame %d", k, i), got[i], wgpuFrames[i], 1)
+				}
+			}
+		}
+	})
 }
 
 func verifyAtlasPixelGrid(t *testing.T, img *image.RGBA, ids []uint32) {
@@ -262,7 +264,6 @@ func runAtlasPixelSuites(t *testing.T, k int) [][]*image.RGBA {
 	t.Helper()
 	var snapshots [][]*image.RGBA
 
-	// 1. Atlas growth suite.
 	cGrow, _ := newMetalContextWithInFlight(t, k)
 	cGrow.atlas.initial, cGrow.atlas.max = 32, 256
 	f := newFakeRaster()
@@ -278,7 +279,6 @@ func runAtlasPixelSuites(t *testing.T, k int) [][]*image.RGBA {
 	}
 	snapshots = append(snapshots, growImgs)
 
-	// 2. Atlas eviction suite.
 	cEvictCtx, _ := newMetalContextWithInFlight(t, k)
 	cEvictCtx.atlas.initial, cEvictCtx.atlas.max = 32, 32
 	fEvict := newFakeRaster()
@@ -291,7 +291,6 @@ func runAtlasPixelSuites(t *testing.T, k int) [][]*image.RGBA {
 	}
 	snapshots = append(snapshots, []*image.RGBA{imgEvict})
 
-	// 3. Atlas scrolling suite across sliding windows.
 	cScroll, _ := newMetalContextWithInFlight(t, k)
 	cScroll.atlas.initial, cScroll.atlas.max = 64, 64
 	fScroll := newFakeRaster()
@@ -304,7 +303,6 @@ func runAtlasPixelSuites(t *testing.T, k int) [][]*image.RGBA {
 	}
 	snapshots = append(snapshots, scrollImgs)
 
-	// 4. Atlas reset suite clearing and rebuilding entries on an active context.
 	cReset, _ := newMetalContextWithInFlight(t, k)
 	cReset.atlas.initial, cReset.atlas.max = 32, 32
 	fReset := newFakeRaster()
@@ -502,180 +500,9 @@ func TestMetalMultiSlotAtlasAndBatchConsistency(t *testing.T) {
 	}
 }
 
-func submitSceneFrameReadback(t *testing.T, c *Context, dev *metalnative.Device, rq *metalnative.ReadbackQueue,
-	tex webgpu.Texture, view webgpu.TextureView, sc *scene.Scene, raster scene.GlyphRasterizer,
-	format webgpu.TextureFormat, frameID uint64, onDone func(metalnative.ReadbackResult)) *metalnative.ReadbackTicket {
+func runSyncContextLifetime(t *testing.T, k, w, h int, intermittent bool) [32]byte {
 	t.Helper()
-	w, h, err := c.validateOffscreenScene(sc)
-	if err != nil {
-		t.Fatalf("validateOffscreenScene frame %d: %v", frameID, err)
-	}
-	if err := c.prepareOffscreenScene(sc, raster, w, h, format); err != nil {
-		t.Fatalf("prepareOffscreenScene frame %d: %v", frameID, err)
-	}
-	spec := metalnative.ReadbackTargetSpec{
-		Width:    uint32(w),
-		Height:   uint32(h),
-		Format:   format,
-		PackRGBA: true,
-	}
-	tk, err := rq.Begin(frameID, spec, onDone)
-	if err != nil {
-		t.Fatalf("ReadbackQueue.Begin frame %d: %v", frameID, err)
-	}
-	if err := c.encodeAndSubmitOffscreen(sc, tex, view, format, tk.Buffer(), int(tk.BytesPerRow())); err != nil {
-		rq.Abort(tk, err)
-		t.Fatalf("encodeAndSubmitOffscreen frame %d: %v", frameID, err)
-	}
-	rq.Commit(tk, dev.LastSubmittedSeq())
-	return tk
-}
-
-func createRenderTargetRing(t *testing.T, dev *metalnative.Device, count, w, h int, format webgpu.TextureFormat) ([]webgpu.Texture, []webgpu.TextureView) {
-	t.Helper()
-	texs := make([]webgpu.Texture, count)
-	views := make([]webgpu.TextureView, count)
-	for i := range count {
-		texs[i] = dev.CreateTexture(webgpu.TextureDescriptor{
-			Label:  "multislot_target",
-			Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
-			Size:   webgpu.Extent3D{Width: uint32(w), Height: uint32(h), DepthOrArrayLayers: 1},
-			Format: format,
-		})
-		views[i] = dev.CreateTextureView(texs[i])
-	}
-	t.Cleanup(func() {
-		for i := range count {
-			dev.ReleaseTextureView(views[i])
-			dev.ReleaseTexture(texs[i])
-		}
-	})
-	return texs, views
-}
-
-func TestMetalContextContinuousAsyncReadback(t *testing.T) {
-	const totalBeats = 36
-	const cancelBeat = 19
-	const w, h = 160, 128
-
-	for _, tc := range []struct {
-		name   string
-		k      int
-		format webgpu.TextureFormat
-	}{
-		{name: "K3_RGBA8", k: 3, format: webgpu.TextureFormatRGBA8Unorm},
-		{name: "K4_BGRA8", k: 4, format: webgpu.TextureFormatBGRA8Unorm},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// Compute synchronous Context reference images for all frames.
-			refCtx, _ := newMetalContextWithInFlight(t, 1)
-			configureDynamicCacheBudgets(refCtx)
-			refRaster := newFakeRaster()
-			registerDynamicGlyphGroups(refRaster)
-			var imgs [8]*image.RGBA
-			for v := range 8 {
-				imgs[v] = dynamicImageVersion(28, 28, v)
-			}
-			wantDigests := make([][32]byte, totalBeats+1)
-			wantPixels := make([][]byte, totalBeats+1)
-			for beat := 1; beat <= totalBeats; beat++ {
-				sc := buildDynamicAlternatingFrame(imgs, beat-1, w, h)
-				img, err := refCtx.renderImage(sc, refRaster, tc.format)
-				if err != nil {
-					t.Fatalf("reference renderImage beat %d: %v", beat, err)
-				}
-				wantPixels[beat] = img.Pix
-				wantDigests[beat] = sha256.Sum256(img.Pix)
-			}
-
-			// Run continuous async readback with Context + ReadbackQueue on K in-flight slots.
-			c, dev := newMetalContextWithInFlight(t, tc.k)
-			configureDynamicCacheBudgets(c)
-			f := newFakeRaster()
-			registerDynamicGlyphGroups(f)
-
-			texs, views := createRenderTargetRing(t, dev, tc.k, w, h, tc.format)
-			rq := metalnative.NewReadbackQueue(dev, metalnative.ReadbackOptions{
-				Capacity:     tc.k,
-				Backpressure: metalnative.BackpressureWait,
-			})
-			t.Cleanup(rq.Close)
-
-			type captured struct {
-				res    metalnative.ReadbackResult
-				copyAt []byte
-			}
-			var delivered []captured
-			seenIDs := make(map[uint64]int)
-			deferRemaining := 0
-
-			for beat := 1; beat <= totalBeats; beat++ {
-				if beat%17 == 0 {
-					deferRemaining = 2
-				}
-				sc := buildDynamicAlternatingFrame(imgs, beat-1, w, h)
-				slot := (beat - 1) % tc.k
-				tk := submitSceneFrameReadback(t, c, dev, rq, texs[slot], views[slot], sc, f, tc.format, uint64(beat), func(res metalnative.ReadbackResult) {
-					seenIDs[res.RequestID]++
-					delivered = append(delivered, captured{
-						res:    res,
-						copyAt: append([]byte(nil), res.Data...),
-					})
-				})
-				if beat == cancelBeat {
-					if !rq.Cancel(tk.RequestID()) {
-						t.Fatalf("Cancel beat %d failed", beat)
-					}
-				}
-				if deferRemaining > 0 {
-					deferRemaining--
-					continue
-				}
-				rq.Poll()
-			}
-			// Drain tail without any next logical frame.
-			rq.Drain()
-
-			if len(delivered) != totalBeats {
-				t.Fatalf("delivered = %d, want %d", len(delivered), totalBeats)
-			}
-			var prevSeq uint64
-			for i, item := range delivered {
-				beat := i + 1
-				if item.res.FrameID != uint64(beat) || item.res.RequestID != uint64(beat) {
-					t.Fatalf("delivery %d out of order: got FrameID=%d ReqID=%d", i, item.res.FrameID, item.res.RequestID)
-				}
-				if seenIDs[item.res.RequestID] != 1 {
-					t.Fatalf("RequestID %d delivered %d times", item.res.RequestID, seenIDs[item.res.RequestID])
-				}
-				if item.res.SubmitSeq <= prevSeq {
-					t.Fatalf("non-monotonic SubmitSeq at %d: %d <= %d", i, item.res.SubmitSeq, prevSeq)
-				}
-				prevSeq = item.res.SubmitSeq
-				if beat == cancelBeat {
-					if !errors.Is(item.res.Err, metalnative.ErrReadbackCancelled) {
-						t.Fatalf("cancelled beat %d err = %v, want ErrReadbackCancelled", beat, item.res.Err)
-					}
-					continue
-				}
-				if item.res.Err != nil {
-					t.Fatalf("beat %d failed: %v", beat, item.res.Err)
-				}
-				if !bytes.Equal(item.copyAt, wantPixels[beat]) || !bytes.Equal(item.res.Data, wantPixels[beat]) {
-					t.Fatalf("beat %d async pixels diverged from sync RenderImage", beat)
-				}
-				if sha256.Sum256(item.res.Data) != wantDigests[beat] {
-					t.Fatalf("beat %d digest mismatch", beat)
-				}
-			}
-		})
-	}
-}
-
-func runLifetimeScenario(t *testing.T, k, w, h int, intermittent bool) {
-	t.Helper()
-	const totalFrames = 24
-	const format = webgpu.TextureFormatRGBA8Unorm
+	const totalFrames = 16
 
 	c, dev := newMetalContextWithInFlight(t, k)
 	configureDynamicCacheBudgets(c)
@@ -691,79 +518,57 @@ func runLifetimeScenario(t *testing.T, k, w, h int, intermittent bool) {
 		imgs[v] = dynamicImageVersion(size, size, v)
 	}
 
-	texs, views := createRenderTargetRing(t, dev, k, w, h, format)
-	rq := metalnative.NewReadbackQueue(dev, metalnative.ReadbackOptions{
-		Capacity:     k,
-		Backpressure: metalnative.BackpressureWait,
-	})
-	t.Cleanup(rq.Close)
-
-	var delivered int
-	for frame := 1; frame <= totalFrames; frame++ {
-		sc := buildDynamicAlternatingFrame(imgs, frame-1, w, h)
-		slot := (frame - 1) % k
-		submitSceneFrameReadback(t, c, dev, rq, texs[slot], views[slot], sc, f, format, uint64(frame), func(res metalnative.ReadbackResult) {
-			delivered++
-			if res.Err != nil {
-				t.Errorf("frame %d failed: %v", res.FrameID, res.Err)
-				return
+	var finalDigest [32]byte
+	for frame := range totalFrames {
+		sc := buildDynamicAlternatingFrame(imgs, frame, w, h)
+		img, err := c.RenderImage(sc, f)
+		if err != nil {
+			t.Fatalf("RenderImage frame %d failed: %v", frame, err)
+		}
+		if len(img.Pix) != w*h*4 {
+			t.Fatalf("frame %d pixel length = %d, want %d", frame, len(img.Pix), w*h*4)
+		}
+		if frame == totalFrames-1 {
+			finalDigest = sha256.Sum256(img.Pix)
+		}
+		if intermittent && (frame+1)%k == 0 {
+			time.Sleep(10 * time.Millisecond)
+			if dev.CompletedSeq() != dev.LastSubmittedSeq() {
+				t.Fatalf("after intermittent pause frame %d: completed=%d submitted=%d",
+					frame, dev.CompletedSeq(), dev.LastSubmittedSeq())
 			}
-			if len(res.Data) != w*h*4 {
-				t.Errorf("frame %d payload len = %d, want %d", res.FrameID, len(res.Data), w*h*4)
-			}
-		})
-		if intermittent && frame%k == 0 {
-			time.Sleep(15 * time.Millisecond)
-			rq.Poll()
 		}
 	}
 
-	// Independent drain with no subsequent frame.
-	rq.Drain()
-	if delivered != totalFrames {
-		t.Fatalf("delivered = %d, want %d", delivered, totalFrames)
+	if err := c.DeviceError(); err != nil {
+		t.Fatalf("unexpected device error: %v", err)
 	}
-	stAfterDrain := rq.Stats()
-	if stAfterDrain.Pending != 0 || stAfterDrain.PeakPooledStaging > rq.Capacity() ||
-		dev.CompletedSeq() != dev.LastSubmittedSeq() {
-		t.Fatalf("post-drain state invalid: stats=%+v completed=%d submitted=%d",
-			stAfterDrain, dev.CompletedSeq(), dev.LastSubmittedSeq())
+	if dev.CompletedSeq() != dev.LastSubmittedSeq() {
+		t.Fatalf("after loop completed=%d != submitted=%d", dev.CompletedSeq(), dev.LastSubmittedSeq())
 	}
-
-	// Stop readback, ensure pooled staging buffers release immediately, then continue normal rendering.
-	rq.Stop()
-	stAfterStop := rq.Stats()
-	if stAfterStop.PooledStaging != 0 || stAfterStop.StagingReleased != stAfterStop.StagingCreated {
-		t.Fatalf("Stop did not release all staging buffers: %+v", stAfterStop)
+	st := c.Stats()
+	t.Logf("sync context K=%d %dx%d intermittent=%v: frames=%d draws=%d atlasGrowths=%d atlasEvictions=%d maskEvictions=%d",
+		k, w, h, intermittent, st.Frames, st.Draws, st.AtlasGrowths, st.AtlasEvictions, st.MaskEvictions)
+	c.Close()
+	if !dev.Closed() {
+		t.Fatal("dev.Closed() must be true after Context.Close")
 	}
-	for frame := range 10 {
-		sc := buildDynamicAlternatingFrame(imgs, totalFrames+frame, w, h)
-		if _, err := c.RenderImage(sc, f); err != nil {
-			t.Fatalf("post-Stop RenderImage %d failed: %v", frame, err)
-		}
-	}
-
-	rq.Close()
-	dev.WaitIdle()
-	stClose := rq.Stats()
-	if stClose.PooledStaging != 0 || stClose.Pending != 0 || stClose.StagingReleased != stClose.StagingCreated {
-		t.Fatalf("post-Close readback leak: %+v", stClose)
-	}
-	t.Logf("K=%d %dx%d intermittent=%v: accepted=%d delivered=%d stagingCreated=%d stagingReused=%d stagingReleased=%d peakPool=%d",
-		k, w, h, intermittent, stClose.Accepted, stClose.Delivered, stClose.StagingCreated,
-		stClose.StagingReused, stClose.StagingReleased, stClose.PeakPooledStaging)
+	return finalDigest
 }
 
-func TestMetalMultiSlotLifetimeAndBalance(t *testing.T) {
+func TestMetalMultiSlotContextSyncLifetime(t *testing.T) {
 	resolutions := [][2]int{{1024, 640}, {2560, 1440}}
-	for _, k := range []int{1, 3, 4} {
-		for _, res := range resolutions {
-			for _, intermittent := range []bool{false, true} {
-				name := fmt.Sprintf("K=%d_%dx%d_intermittent=%v", k, res[0], res[1], intermittent)
-				t.Run(name, func(t *testing.T) {
-					runLifetimeScenario(t, k, res[0], res[1], intermittent)
-				})
-			}
+	for _, res := range resolutions {
+		for _, intermittent := range []bool{false, true} {
+			name := fmt.Sprintf("%dx%d_intermittent=%v", res[0], res[1], intermittent)
+			t.Run(name, func(t *testing.T) {
+				wantDigest := runSyncContextLifetime(t, 1, res[0], res[1], intermittent)
+				for _, k := range []int{3, 4} {
+					if digest := runSyncContextLifetime(t, k, res[0], res[1], intermittent); digest != wantDigest {
+						t.Fatalf("K=%d %s final digest differed from K=1", k, name)
+					}
+				}
+			})
 		}
 	}
 }

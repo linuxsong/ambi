@@ -266,6 +266,7 @@ type inFlightSlot struct {
 	cb             uintptr // retained MTLCommandBuffer
 	done           bool
 	faultRecording bool
+	faultReported  bool
 	status         uint64
 	errCode        int64
 	errDesc        string
@@ -274,24 +275,23 @@ type inFlightSlot struct {
 }
 
 type inFlightRing struct {
-	mu           sync.Mutex
-	cond         *sync.Cond
-	slots        [maxInFlightLimit]inFlightSlot
-	head         int
-	count        int
-	cap          int
-	completedSeq uint64
-	deferred     []deferredObj
-	closed       bool
-	wakeCh       chan struct{}
-	rbWakeCh     chan struct{}
+	mu              sync.Mutex
+	cond            *sync.Cond
+	slots           [maxInFlightLimit]inFlightSlot
+	head            int
+	count           int
+	cap             int
+	completedSeq    uint64
+	completedAtomic atomic.Uint64
+	deferred        []deferredObj
+	closed          bool
+	wakeCh          chan struct{}
 }
 
 func (r *inFlightRing) init(maxInFlight int) {
 	r.cap = normalizeMaxInFlight(maxInFlight)
 	r.cond = sync.NewCond(&r.mu)
 	r.wakeCh = make(chan struct{}, 1)
-	r.rbWakeCh = make(chan struct{}, 1)
 }
 
 func (r *inFlightRing) headDroppedLocked() bool {
@@ -321,6 +321,7 @@ func (r *inFlightRing) popHeadSlotLocked(toRelease *[]uintptr) {
 	}
 	if s.seq > r.completedSeq {
 		r.completedSeq = s.seq
+		r.completedAtomic.Store(s.seq)
 	}
 	r.slots[r.head] = inFlightSlot{}
 	r.head = (r.head + 1) % r.cap
@@ -380,6 +381,7 @@ type Device struct {
 
 	nextSeq        uint64
 	lastSubSeq     atomic.Uint64
+	closedFlag     atomic.Bool
 	inFlight       inFlightRing
 	reading        *mappedReadNode
 	activeHandlers sync.WaitGroup
@@ -430,15 +432,21 @@ func (d *Device) Epoch() uint64 {
 	return d.epoch
 }
 
-// CompletedSeq returns the contiguous completed command buffer sequence prefix.
+// CompletedSeq returns the contiguous completed command buffer sequence prefix
+// without locking.
 func (d *Device) CompletedSeq() uint64 {
 	if d == nil {
 		return 0
 	}
-	d.inFlight.mu.Lock()
-	seq := d.inFlight.completedSeq
-	d.inFlight.mu.Unlock()
-	return seq
+	return d.inFlight.completedAtomic.Load()
+}
+
+// Closed reports whether Close has been initiated on d (or d is nil) without locking.
+func (d *Device) Closed() bool {
+	if d == nil {
+		return true
+	}
+	return d.closedFlag.Load()
 }
 
 // LastSubmittedSeq returns the sequence number of the most recent non-zero submission.
@@ -450,7 +458,8 @@ func (d *Device) LastSubmittedSeq() uint64 {
 }
 
 // Wakeup returns a non-blocking notification channel signaled on GPU completions,
-// device faults, or device close.
+// device faults, or device close. It enforces a single-consumer contract: a single
+// owner must drain this channel and fan out notifications if multiple waiters exist.
 func (d *Device) Wakeup() <-chan struct{} {
 	if d == nil {
 		return nil
@@ -458,14 +467,7 @@ func (d *Device) Wakeup() <-chan struct{} {
 	return d.inFlight.wakeCh
 }
 
-func (d *Device) readbackWakeup() <-chan struct{} {
-	if d == nil {
-		return nil
-	}
-	return d.inFlight.rbWakeCh
-}
-
-func (d *Device) signalWakeups() {
+func (d *Device) signalWakeup() {
 	if d == nil {
 		return
 	}
@@ -473,20 +475,6 @@ func (d *Device) signalWakeups() {
 	case d.inFlight.wakeCh <- struct{}{}:
 	default:
 	}
-	select {
-	case d.inFlight.rbWakeCh <- struct{}{}:
-	default:
-	}
-}
-
-func (d *Device) isClosedOrClosing() bool {
-	if d == nil {
-		return true
-	}
-	d.inFlight.mu.Lock()
-	closed := d.inFlight.closed
-	d.inFlight.mu.Unlock()
-	return closed
 }
 
 // OpenReport returns the diagnostic snapshot captured when d was opened.
@@ -550,13 +538,10 @@ func (d *Device) recordFault(stage webgpu.Stage, err error) {
 	}
 	d.faultMu.Unlock()
 
-	if stage == webgpu.StageDeviceLost {
-		d.closeOnce.Do(func() { close(d.closeCh) })
-	}
 	d.inFlight.mu.Lock()
 	d.inFlight.cond.Broadcast()
 	d.inFlight.mu.Unlock()
-	d.signalWakeups()
+	d.signalWakeup()
 }
 
 func (d *Device) failValidation(format string, args ...any) {
@@ -784,7 +769,27 @@ func (d *Device) handleCompletion(epoch, seq, status uint64, errCode int64, errD
 		slot.errCode = errCode
 		slot.errDesc = errDesc
 	}
+	cf, failed := slotCompletionFault(slot)
+	promoteLost := failed && cf.stage == webgpu.StageDeviceLost
+	if promoteLost {
+		// Prevent concurrent threads from popping this slot until Device.fault
+		// and Device.lost are latched outside inFlight.mu.
+		slot.faultRecording = true
+	}
 	d.inFlight.mu.Unlock()
+
+	if promoteLost {
+		d.recordCompletionFault(cf)
+
+		d.inFlight.mu.Lock()
+		if !d.inFlight.closed {
+			if s := d.inFlight.findLocked(seq); s != nil {
+				s.faultRecording = false
+				s.faultReported = true
+			}
+		}
+		d.inFlight.mu.Unlock()
+	}
 
 	d.drainCompletedSlots()
 }
@@ -803,10 +808,10 @@ func (d *Device) drainCompletedSlots() {
 		fault, hasFault, popped := d.popReadySlotsLocked(&toRelease)
 		if popped {
 			advanced = true
+			d.inFlight.flushDeferredLocked(&toRelease)
 		}
 		if !hasFault {
 			if advanced {
-				d.inFlight.flushDeferredLocked(&toRelease)
 				d.inFlight.cond.Broadcast()
 			}
 			d.inFlight.mu.Unlock()
@@ -819,6 +824,7 @@ func (d *Device) drainCompletedSlots() {
 		d.inFlight.mu.Lock()
 		if d.consumeFaultedHeadLocked(&toRelease) {
 			advanced = true
+			d.inFlight.flushDeferredLocked(&toRelease)
 		}
 		d.inFlight.mu.Unlock()
 	}
@@ -827,7 +833,7 @@ func (d *Device) drainCompletedSlots() {
 		d.rt.release(obj)
 	}
 	if advanced {
-		d.signalWakeups()
+		d.signalWakeup()
 	}
 }
 
@@ -838,9 +844,11 @@ func (d *Device) popReadySlotsLocked(toRelease *[]uintptr) (fault completionFaul
 		if !s.done || s.faultRecording {
 			return completionFault{}, false, popped
 		}
-		if cf, failed := slotCompletionFault(s); failed {
-			s.faultRecording = true
-			return cf, true, popped
+		if !s.faultReported {
+			if cf, failed := slotCompletionFault(s); failed {
+				s.faultRecording = true
+				return cf, true, popped
+			}
 		}
 		r.popHeadSlotLocked(toRelease)
 		popped = true
@@ -895,8 +903,6 @@ func (d *Device) drainInFlight(closing bool) {
 	}
 	if closing {
 		d.inFlight.closed = true
-	}
-	if d.lost.Load() || d.inFlight.headDroppedLocked() || closing {
 		for d.inFlight.count > 0 {
 			s := &d.inFlight.slots[d.inFlight.head]
 			if s.cb != 0 {
@@ -906,10 +912,11 @@ func (d *Device) drainInFlight(closing bool) {
 			d.inFlight.head = (d.inFlight.head + 1) % d.inFlight.cap
 			d.inFlight.count--
 		}
-	}
-	if closing {
 		d.inFlight.flushAllDeferredLocked(&toRelease)
 	} else {
+		// On WaitIdle abort (device lost or dropped head completion), preserve
+		// incomplete in-flight slots so earlier healthy GPU submissions can still
+		// retire normally and flush their deferred releases.
 		d.inFlight.flushDeferredLocked(&toRelease)
 	}
 	d.inFlight.cond.Broadcast()
@@ -918,7 +925,7 @@ func (d *Device) drainInFlight(closing bool) {
 	for _, obj := range toRelease {
 		d.rt.release(obj)
 	}
-	d.signalWakeups()
+	d.signalWakeup()
 }
 
 func (d *Device) WaitIdle() {
@@ -944,9 +951,11 @@ func (d *Device) Close() {
 		return
 	}
 	d.closing, d.closed = true, true
+	d.closedFlag.Store(true)
 	d.mu.Unlock()
 
 	d.closeOnce.Do(func() { close(d.closeCh) })
+	d.signalWakeup()
 	d.drainInFlight(true)
 	unregisterDevice(d.id)
 	d.activeHandlers.Wait()

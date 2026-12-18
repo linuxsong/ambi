@@ -63,7 +63,8 @@ const (
 	mtlGPUFamilyApple3 uint64 = 1003
 	appleVendorID      uint32 = 0x106b
 
-	objcBlockHasSignature uint32 = 1 << 30
+	objcBlockHasSignature      uint32 = 1 << 30
+	objcBlockHasExtendedLayout uint32 = 1 << 31
 )
 
 type completionBlockDescriptor struct {
@@ -71,6 +72,7 @@ type completionBlockDescriptor struct {
 	reserved  uintptr
 	size      uintptr
 	signature uintptr
+	layout    uintptr
 }
 
 type completionBlockLiteral struct {
@@ -231,8 +233,8 @@ func initMetalRuntime() {
 		{libObjc, &mtlRT.objcGetClass, "objc_getClass"},
 		{libObjc, &mtlRT.objcAutoreleasePoolPush, "objc_autoreleasePoolPush"},
 		{libObjc, &mtlRT.objcAutoreleasePoolPop, "objc_autoreleasePoolPop"},
-		{libObjc, &mtlRT.blockCopy, "_Block_copy"},
-		{libObjc, &mtlRT.blockRelease, "_Block_release"},
+		{libSystem, &mtlRT.blockCopy, "_Block_copy"},
+		{libSystem, &mtlRT.blockRelease, "_Block_release"},
 		{libSystem, &mtlRT.cMalloc, "malloc"},
 		{libMetal, &mtlRT.mtlCopyAllDevices, "MTLCopyAllDevices"},
 	} {
@@ -243,14 +245,12 @@ func initMetalRuntime() {
 		}
 		purego.RegisterFunc(s.fn, addr)
 	}
-	if sym, serr := purego.Dlsym(libSystem, "_NSConcreteStackBlock"); serr == nil {
-		mtlRT.blockStackISA = sym
-	} else if cls := mtlRT.objcGetClass("__NSMallocBlock__"); cls != 0 {
-		mtlRT.blockStackISA = cls
-	} else {
-		mtlErr = fmt.Errorf("gpu: lookup block ISA: %w", serr)
+	sym, serr := purego.Dlsym(libSystem, "_NSConcreteStackBlock")
+	if serr != nil {
+		mtlErr = fmt.Errorf("gpu: lookup _NSConcreteStackBlock: %w", serr)
 		return
 	}
+	mtlRT.blockStackISA = sym
 	if err := initCompletionBlockTemplate(&mtlRT); err != nil {
 		mtlErr = err
 		return
@@ -451,6 +451,7 @@ func initCompletionBlockTemplate(rt *mtlRuntime) error {
 	*desc = completionBlockDescriptor{
 		size:      unsafe.Sizeof(completionBlockLiteral{}),
 		signature: uintptr(sigPtr),
+		layout:    0,
 	}
 	rt.completionDescPtr = uintptr(descMem)
 	rt.completionInvoke = purego.NewCallback(onCmdBufCompleted)
@@ -463,7 +464,7 @@ func (rt *mtlRuntime) attachCompletionHandler(cb uintptr, devID, epoch, seq uint
 	}
 	lit := completionBlockLiteral{
 		isa:        rt.blockStackISA,
-		flags:      objcBlockHasSignature,
+		flags:      objcBlockHasSignature | objcBlockHasExtendedLayout,
 		invoke:     rt.completionInvoke,
 		descriptor: rt.completionDescPtr,
 		devID:      devID,

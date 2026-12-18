@@ -833,3 +833,153 @@ func TestTextAreaMaxRowsAutoGrowth(t *testing.T) {
 		}
 	})
 }
+
+func TestEditorReadOnlyPostCommitFocusCompleteSuppressed(t *testing.T) {
+	run := func(t *testing.T, switchReadOnly bool, wantCalls int) {
+		readOnly := false
+		completeCalls := 0
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextField("prev", "x"),
+				Editor("ed", "alpha").
+					ReadOnly(readOnly).
+					Complete(func(_ *Cx, r *CompletionRequest) {
+						completeCalls++
+						r.Show([]Completion{{Label: "alphabet", From: 0, To: len(r.Text)}})
+					}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 180})
+		defer h.Close()
+
+		h.Focus("root/prev")
+		// Queue postCommitEditorComplete while the presented frame still has
+		// readOnly=false; the next frame commits before drainPostCommit runs.
+		h.do(func() {
+			if n := h.w.presented.byID.get("root/ed"); n == nil || n.tf.readOnly {
+				t.Fatalf("expected initial frame with readOnly=false, got %v", n)
+			}
+			if !h.w.setFocusCore("root/ed", true, false) {
+				t.Fatal("setFocusCore failed")
+			}
+			if len(h.w.postCommit) == 0 || h.w.postCommit[len(h.w.postCommit)-1].kind != postCommitEditorComplete {
+				t.Fatalf("expected queued postCommitEditorComplete, got %+v", h.w.postCommit)
+			}
+			if switchReadOnly {
+				readOnly = true
+			}
+			h.w.invalidateBy(root, causeEvent, "test")
+		})
+		h.do(func() {
+			if n := h.w.presented.byID.get("root/ed"); n == nil || n.tf.readOnly != switchReadOnly {
+				t.Fatalf("expected committed frame with readOnly=%v, got %v", switchReadOnly, n)
+			}
+			if len(h.w.postCommit) != 0 {
+				t.Fatalf("expected postCommit drained after commit, got %+v", h.w.postCommit)
+			}
+		})
+		noErrors(t, h)
+		if completeCalls != wantCalls {
+			t.Fatalf("post-commit focus completion calls=%d, want %d", completeCalls, wantCalls)
+		}
+	}
+	t.Run("editable_fires", func(t *testing.T) { run(t, false, 1) })
+	t.Run("switched_readonly_suppressed", func(t *testing.T) { run(t, true, 0) })
+}
+
+func TestTextKillBufferSourceResetAndOpenLineCR(t *testing.T) {
+	kill := platform.KeyEvent{Down: true, Key: "k", Mods: platform.ModCtrl, Command: platform.EditCommandKillToParagraphEnd}
+
+	t.Run("submit_on_enter_and_controlled_replace_reset_kill_append", func(t *testing.T) {
+		val := "first\nsecond\nthird"
+		submitted := 0
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				Editor("ed", val).Width(200).SubmitOnEnter().
+					OnSubmit(func(*Cx) { submitted++ }).
+					OnChange(func(_ *Cx, s string) { val = s }),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 180})
+		defer h.Close()
+
+		h.Focus("root/ed")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		sendPlatformKey(h, kill)
+		if h.app.killBuf != "first" || !h.app.killAppend {
+			t.Fatalf("initial kill: buf=%q append=%v", h.app.killBuf, h.app.killAppend)
+		}
+		must(t, h.Press("enter"))
+		if submitted != 1 || h.app.killAppend {
+			t.Fatalf("SubmitOnEnter did not reset killAppend: submitted=%d append=%v", submitted, h.app.killAppend)
+		}
+		sendPlatformKey(h, kill)
+		if h.app.killBuf != "\n" {
+			t.Fatalf("kill after submit appended instead of overwriting: buf=%q", h.app.killBuf)
+		}
+
+		// External controlled replacement reconciles edit state and resets killAppend.
+		update(h, root, func() { val = "replacement" })
+		h.do(func() { _ = h.w.fieldEdit(h.w.focusedNode()) })
+		if h.app.killAppend {
+			t.Fatal("external controlled replacement did not reset killAppend")
+		}
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		sendPlatformKey(h, kill)
+		if h.app.killBuf != "replacement" {
+			t.Fatalf("kill after external replace got %q, want %q", h.app.killBuf, "replacement")
+		}
+	})
+
+	t.Run("set_focus_id_and_retire_reasons_reset_kill_append", func(t *testing.T) {
+		val := "alpha beta"
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextArea("a", val).Width(200).OnChange(func(_ *Cx, s string) { val = s }),
+				TextField("other", ""),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 180})
+		defer h.Close()
+
+		h.Focus("root/a")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		sendPlatformKey(h, kill)
+		if !h.app.killAppend {
+			t.Fatal("expected killAppend=true after kill")
+		}
+		h.do(func() { h.w.setFocusID("root/other") })
+		if h.app.killAppend {
+			t.Fatal("setFocusID did not reset killAppend")
+		}
+
+		for _, reason := range []retireReason{retireModalBlock, retireHide, retireClose} {
+			h.app.killAppend = true
+			h.do(func() { _ = h.w.retireAllInternal(reason) })
+			if h.app.killAppend {
+				t.Fatalf("retireAllInternal(%d) did not reset killAppend", reason)
+			}
+		}
+	})
+
+	t.Run("open_line_after_lone_cr_avoids_splitting_crlf", func(t *testing.T) {
+		val := "a\rb"
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextArea("area", val).Width(200).OnChange(func(_ *Cx, s string) { val = s }),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 160})
+		defer h.Close()
+
+		h.Focus("root/area")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(2, false) })
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "o", Mods: platform.ModCtrl, Command: platform.EditCommandOpenLine})
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			if ed.text != "a\r\nb" || ed.caret != 1 || ed.anchor != 1 {
+				t.Fatalf("OpenLine after CR got (%q,%d,%d), want (%q,1,1)", ed.text, ed.caret, ed.anchor, "a\r\nb")
+			}
+		})
+	})
+}

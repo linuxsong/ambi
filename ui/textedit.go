@@ -20,7 +20,7 @@ type editState struct {
 	// typing, reset to strong by other moves.
 	affinity      text.Affinity
 	scrollX       float32 // physical pixels, from the paragraph's start edge
-	goalX         float32 // preserved horizontal target (physical px) across vertical moves
+	goalX         float32 // preserved horizontal target (logical px) across vertical moves
 	hasGoalX      bool
 	lastProp      string // controlled prop n.value the editor was last synchronized with
 	lastPropEpoch uint64 // boundary output generation of the last synchronized node
@@ -813,7 +813,7 @@ func (w *windowRuntime) editKey(n *node, e KeyEvent, cmd platform.EditCommand) b
 		return false
 	}
 	switch {
-	case ed.text != before && (e.Key == "backspace" || e.Key == "delete") && resolveEditCommand(e, cmd) != platform.EditCommandKillToParagraphEnd:
+	case ed.text != before && (e.Key == "backspace" || e.Key == "delete") && resolveEditCommand(e, cmd) == platform.EditCommandNone:
 		w.requestCompletion(n, ed, TriggerDeleting)
 	case ed.text != before || ed.caret != caret || ed.anchor != anchor || e.Key == "v" && e.Mods == modKey():
 		w.closeCompletion(n, ed)

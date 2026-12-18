@@ -1268,6 +1268,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 	w.interact.host.scrollLatch = [2]string{}
 
 	if reason == retireModalBlock || reason == retireClose || reason == retireHide {
+		w.app.resetKillAppend()
 		w.clearTitleBarGesture()
 	}
 

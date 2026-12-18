@@ -423,6 +423,7 @@ func (w *windowRuntime) reconcileEdit(n *node, ed *editState, prop string) {
 		ed.clearPending()
 		return
 	}
+	w.app.resetKillAppend()
 	w.discardFieldPreedit(n)
 	if isEditor(n) {
 		w.closeCompletion(n, ed)

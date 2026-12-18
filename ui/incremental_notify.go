@@ -212,6 +212,7 @@ func (w *windowRuntime) setFocusID(id string) {
 	if w.focus == id {
 		return
 	}
+	w.app.resetKillAppend()
 	w.imeCommitPending = false
 	old := w.focus
 	if st := w.states[old]; st != nil && st.edit != nil && !onOrIn(id, joinID(old, "menu")) {

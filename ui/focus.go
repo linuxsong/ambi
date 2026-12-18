@@ -195,7 +195,6 @@ func (w *windowRuntime) setFocusCore(id string, keyboard bool, inBuild bool) boo
 	if prev != nil && prev.tf != nil && prev.tf.combo != nil {
 		prev.tf.combo.state.close()
 	}
-	w.app.resetKillAppend()
 	w.setFocusID(id)
 	w.focusVisible = keyboard
 	if isEditor(prev) {

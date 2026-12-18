@@ -255,11 +255,11 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		}
 
 	case postCommitEditorComplete:
-		if w.closed || w.composing || w.focus != ev.id {
+		if w.focus != ev.id {
 			return
 		}
 		n := w.focusedNode()
-		if !isEditor(n) || n.disabled || n.tf.editor.complete == nil {
+		if !w.canComplete(n) {
 			return
 		}
 		st := w.states[ev.id]

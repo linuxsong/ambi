@@ -256,6 +256,7 @@ func withPreedit(ed *editState, pre string, preCaret int) (shown string, start, 
 }
 
 func (w *windowRuntime) submitField(n *node) {
+	w.app.resetKillAppend()
 	cx := w.nodeContext(n)
 	if isEditor(n) {
 		if ed := w.fieldEdit(n); ed != nil {

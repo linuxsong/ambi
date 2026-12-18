@@ -338,7 +338,11 @@ func (w *windowRuntime) openLineInArea(n *node, ed *editState) bool {
 	a, b := ed.selRange()
 	ed.record(editOther)
 	ed.replace(a, b, "\n")
-	ed.caret, ed.anchor, ed.affinity, ed.hasGoalX = a, a, text.AffinityStrong, false
+	caret := a
+	if caret > 0 && ed.text[caret-1] == '\r' {
+		caret--
+	}
+	ed.caret, ed.anchor, ed.affinity, ed.hasGoalX = caret, caret, text.AffinityStrong, false
 	w.fieldChanged(n, ed)
 	return true
 }

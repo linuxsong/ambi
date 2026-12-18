@@ -88,3 +88,33 @@ func TestDialogCommand(t *testing.T) {
 		t.Errorf("dialogPaths(nil) = %q", got)
 	}
 }
+
+func TestDialogAttachArguments(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux file choosers take POSIX paths")
+	}
+	only := func(name string) func(string) (string, error) {
+		return func(n string) (string, error) {
+			if n == name {
+				return "/usr/bin/" + n, nil
+			}
+			return "", errors.New("not found")
+		}
+	}
+	const xid = 0x2a00001 // 44040193
+	openOpts := platform.OpenOptions{Title: "Open"}
+	if _, args := dialogCommandWithAttach(openOpts, xid, only("zenity")); !reflect.DeepEqual(args, []string{"--file-selection", "--separator=\n", "--title=Open", "--attach=44040193"}) {
+		t.Errorf("zenity open attach = %q", args)
+	}
+	if _, args := dialogCommandWithAttach(openOpts, xid, only("kdialog")); !reflect.DeepEqual(args, []string{"--attach", "44040193", "--title", "Open", "--getopenfilename", "."}) {
+		t.Errorf("kdialog open attach = %q", args)
+	}
+
+	saveOpts := platform.SaveOptions{Title: "Save", Name: "out.csv", Directory: "/data/x"}
+	if _, args := saveDialogCommandWithAttach(saveOpts, xid, only("zenity")); !reflect.DeepEqual(args, []string{"--file-selection", "--save", "--confirm-overwrite", "--filename=/data/x/out.csv", "--title=Save", "--attach=44040193"}) {
+		t.Errorf("zenity save attach = %q", args)
+	}
+	if _, args := saveDialogCommandWithAttach(saveOpts, xid, only("kdialog")); !reflect.DeepEqual(args, []string{"--attach", "44040193", "--title", "Save", "--getsavefilename", "/data/x/out.csv"}) {
+		t.Errorf("kdialog save attach = %q", args)
+	}
+}

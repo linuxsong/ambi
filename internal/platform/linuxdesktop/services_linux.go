@@ -16,19 +16,29 @@ import (
 	"github.com/linuxsong/ambi/internal/platform/sni"
 )
 
+// ParentWindowResult carries a resolved Portal parent_window identifier, an
+// optional X11 XID for external chooser --attach fallback, and an optional
+// Release callback run on the UI thread after the file chooser completes.
+type ParentWindowResult struct {
+	PortalID    string
+	AttachX11ID uint64
+	Release     func()
+}
+
 // Services owns the running file choosers and status items of a desktop.
 type Services struct {
 	backend    string
 	post       func(func())
 	AppHandler platform.AppHandler
-	// ParentWindow returns an XDG Portal parent_window identifier on the UI
-	// thread before opening file chooser dialogs (e.g. "x11:<hex-XID>").
-	ParentWindow func() string
-	dialogs      []*os.Process
-	trayInit     bool
-	trayMonitor  *sni.Monitor
-	trayErr      error
-	trays        []*tray
+	// ResolveParentWindow resolves an optional parent window on the UI thread
+	// before opening file chooser dialogs, invoking done on the UI thread.
+	ResolveParentWindow func(ctx context.Context, parent platform.Window, done func(ParentWindowResult, error))
+	dialogs             []*os.Process
+	closed              bool
+	trayInit            bool
+	trayMonitor         *sni.Monitor
+	trayErr             error
+	trays               []*tray
 
 	cancelPortal  context.CancelFunc
 	dates         portalDatePreferences
@@ -66,16 +76,18 @@ func (p *Services) postUI(fn func()) {
 	p.post(fn)
 }
 
-func (p *Services) currentParentWindow() string {
-	if p.ParentWindow == nil {
-		return ""
+func (p *Services) resolveParent(ctx context.Context, parent platform.Window, done func(ParentWindowResult, error)) {
+	if parent == nil || p.ResolveParentWindow == nil {
+		done(ParentWindowResult{}, nil)
+		return
 	}
-	return p.ParentWindow()
+	p.ResolveParentWindow(ctx, parent, done)
 }
 
 // Close stops the settings watcher, notification bus connection, outstanding
 // dialogs and status items. It runs on the UI thread.
 func (p *Services) Close() {
+	p.closed = true
 	if p.cancelPortal != nil {
 		p.cancelPortal()
 	}
@@ -134,24 +146,20 @@ func (p *Services) OpenFiles(ctx context.Context, opts platform.OpenOptions, don
 	if done == nil {
 		return
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if p.closed || (ctx != nil && ctx.Err() != nil) {
 		p.post(func() { done(nil, platform.ErrCanceled) })
 		return
 	}
 	opts.AllowedSuffixes = slices.Clone(opts.AllowedSuffixes)
-	name, args := dialogCommand(opts, exec.LookPath)
-	parentWindow := p.currentParentWindow()
-	go func() {
-		if paths, handled, err := portalOpenFiles(ctx, parentWindow, opts); handled {
-			p.post(func() { done(paths, err) })
-			return
-		}
-		if ctx != nil && ctx.Err() != nil {
-			p.post(func() { done(nil, platform.ErrCanceled) })
-			return
-		}
-		p.post(func() { p.runDialog(ctx, name, args, done) })
-	}()
+	p.runFileChooser(ctx, opts.Parent,
+		func(attachX11ID uint64) (string, []string) {
+			return dialogCommandWithAttach(opts, attachX11ID, exec.LookPath)
+		},
+		func(parentWindow string) ([]string, bool, error) {
+			return portalOpenFiles(ctx, parentWindow, opts)
+		},
+		done,
+	)
 }
 
 // SaveFile implements platform.Platform like OpenFiles via XDG Desktop Portal
@@ -160,32 +168,87 @@ func (p *Services) SaveFile(ctx context.Context, opts platform.SaveOptions, done
 	if done == nil {
 		return
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if p.closed || (ctx != nil && ctx.Err() != nil) {
 		p.post(func() { done("", platform.ErrCanceled) })
 		return
 	}
 	opts.AllowedSuffixes = slices.Clone(opts.AllowedSuffixes)
-	name, args := saveDialogCommand(opts, exec.LookPath)
-	parentWindow := p.currentParentWindow()
-	go func() {
-		if path, handled, err := portalSaveFile(ctx, parentWindow, opts); handled {
-			p.post(func() { done(path, err) })
-			return
-		}
-		if ctx != nil && ctx.Err() != nil {
-			p.post(func() { done("", platform.ErrCanceled) })
-			return
-		}
-		p.post(func() {
-			p.runDialog(ctx, name, args, func(paths []string, err error) {
-				path := ""
-				if len(paths) > 0 {
-					path = paths[0]
+	p.runFileChooser(ctx, opts.Parent,
+		func(attachX11ID uint64) (string, []string) {
+			return saveDialogCommandWithAttach(opts, attachX11ID, exec.LookPath)
+		},
+		func(parentWindow string) ([]string, bool, error) {
+			path, handled, err := portalSaveFile(ctx, parentWindow, opts)
+			if path == "" {
+				return nil, handled, err
+			}
+			return []string{path}, handled, err
+		},
+		func(paths []string, err error) {
+			path := ""
+			if len(paths) > 0 {
+				path = paths[0]
+			}
+			done(path, err)
+		},
+	)
+}
+
+func (p *Services) runFileChooser(
+	ctx context.Context,
+	parent platform.Window,
+	buildFallback func(attachX11ID uint64) (string, []string),
+	runPortal func(parentWindow string) ([]string, bool, error),
+	done func([]string, error),
+) {
+	p.resolveParent(ctx, parent, func(res ParentWindowResult, err error) {
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				if res.Release != nil {
+					res.Release()
 				}
-				done(path, err)
 			})
-		})
-	}()
+		}
+		if err != nil {
+			release()
+			p.post(func() { done(nil, err) })
+			return
+		}
+		if p.closed || (ctx != nil && ctx.Err() != nil) {
+			release()
+			p.post(func() { done(nil, platform.ErrCanceled) })
+			return
+		}
+		name, args := buildFallback(res.AttachX11ID)
+		go func() {
+			if paths, handled, portalErr := runPortal(res.PortalID); handled {
+				p.post(func() {
+					release()
+					done(paths, portalErr)
+				})
+				return
+			}
+			if ctx != nil && ctx.Err() != nil {
+				p.post(func() {
+					release()
+					done(nil, platform.ErrCanceled)
+				})
+				return
+			}
+			p.post(func() {
+				if p.closed {
+					release()
+					done(nil, platform.ErrCanceled)
+					return
+				}
+				p.runDialog(ctx, name, args, func(paths []string, dlgErr error) {
+					release()
+					done(paths, dlgErr)
+				})
+			})
+		}()
+	})
 }
 
 // runDialog runs chooser name (empty: none installed) and posts the paths

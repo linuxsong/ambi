@@ -118,8 +118,12 @@ type window struct {
 	destroyPending, destroyed                                           bool
 	destroyHolds                                                        atomic.Int32
 	focused, publishAccessibility                                       bool
+	modalBlocked                                                        bool
 	titleBarRightToLeft                                                 bool
 	cursor                                                              platform.Cursor
+	parent                                                              *window
+	children                                                            []*window
+	appliedParent                                                       uintptr
 
 	minWidth, minHeight, maxWidth, maxHeight float32
 	width, height, normalWidth, normalHeight int32
@@ -195,6 +199,10 @@ func (p *Platform) newToplevelWindow(opts platform.WindowOptions, h platform.Han
 	if p.shuttingDown || p.dead || p.quit.Load() {
 		return nil, errors.New("wayland: NewWindow called when platform stopped")
 	}
+	parent, err := validateWindowCreationOptions(p, opts)
+	if err != nil {
+		return nil, err
+	}
 	minW, minH, maxW, maxH := platform.NormalizeSizeLimits(opts.MinWidth, opts.MinHeight, opts.MaxWidth, opts.MaxHeight)
 	cw, ch := platform.ClampContentSize(float32(max(1, int32(opts.Width))), float32(max(1, int32(opts.Height))), minW, minH, maxW, maxH)
 	initW, initH := max(1, int32(cw)), max(1, int32(ch))
@@ -247,6 +255,9 @@ func (p *Platform) newToplevelWindow(opts platform.WindowOptions, h platform.Han
 		w.destroyObjects()
 		return nil, p.err
 	}
+	if parent != nil {
+		w.attachToParentModel(parent)
+	}
 	if !w.hidden {
 		w.initialCommit()
 	}
@@ -267,6 +278,9 @@ func (w *window) createRole() bool {
 		w.top = p.create(w.xdg, 1, "xdg_toplevel", 0)
 	}
 	if w.top == 0 {
+		w.detachChildrenParentOnUnmap()
+		w.p.cancelWindowExports(w, false)
+		w.p.releaseWindowActiveExports(w)
 		w.destroyRole()
 		return false
 	}
@@ -298,6 +312,9 @@ func (w *window) createRole() bool {
 		}
 	}
 	if p.err != nil {
+		w.detachChildrenParentOnUnmap()
+		w.p.cancelWindowExports(w, false)
+		w.p.releaseWindowActiveExports(w)
 		w.destroyRole()
 		return false
 	}
@@ -311,6 +328,7 @@ func (w *window) destroyRole() {
 		}
 	}
 	w.initialSent = false
+	w.appliedParent = 0
 	initCSD := w.panel == nil && w.p.decorations == 0
 	w.staged = wlConfigureState{csd: initCSD}
 	w.current = wlConfigureState{csd: initCSD}
@@ -430,7 +448,8 @@ func (w *window) needsFullscreenLimitCommit() bool {
 
 func (w *window) hasPendingProtocolWork() bool {
 	return w.initialSent && !w.closed && !w.hidden && w.top != 0 &&
-		(w.desiredLimits() != w.sentLimits ||
+		(w.desiredParentToplevel() != w.appliedParent ||
+			w.desiredLimits() != w.sentLimits ||
 			w.fs.phase == wlFSEnterQueued || w.fs.phase == wlFSExitQueued ||
 			w.fs.phase == wlFSReenterQueued ||
 			w.maxIntent == wlMaxQueuedEnter || w.maxIntent == wlMaxQueuedExit ||
@@ -443,6 +462,7 @@ func (w *window) reconcile() {
 	if w.closed || w.top == 0 || !w.initialSent || w.hidden || w.inFlightPresents != 0 {
 		return
 	}
+	w.reconcileParent(true)
 	if w.panel == nil {
 		switch w.maxIntent {
 		case wlMaxQueuedEnter:
@@ -514,6 +534,7 @@ func (w *window) initialCommit() {
 			w.maxIntent = wlMaxNone
 		}
 	}
+	w.reconcileParent(false)
 	w.reconcileSizeLimits(false)
 	if w.panel == nil {
 		if wantMaximized {
@@ -528,6 +549,7 @@ func (w *window) initialCommit() {
 	w.setAppID()
 	w.p.send(w.surface, 6) // xdg-shell initial commit must have no buffer.
 	w.committedLimits = w.sentLimits
+	w.reattachVisibleChildren()
 	if newBar != oldBar && !w.closed {
 		w.handler.TitleBarChanged()
 		w.updateSize()
@@ -1052,6 +1074,9 @@ func (w *window) performUnmap() {
 			w.hasBuffer = false
 			w.contentLost = true
 		}
+		w.detachChildrenParentOnUnmap()
+		w.p.cancelWindowExports(w, false)
+		w.p.releaseWindowActiveExports(w)
 		w.destroyRole()
 		if trackFeedback {
 			w.p.send(w.surface, 6)
@@ -1116,13 +1141,15 @@ func (w *window) activateSurface() {
 }
 
 func (w *window) Minimize() {
-	if !w.hidden && !w.closed && w.top != 0 && w.supportsCapability(xdgCapabilityMinimize) {
+	if !w.hidden && !w.closed && !w.modalBlocked && w.options.Modal == platform.WindowModalityNone &&
+		w.options.Kind != platform.WindowKindDialog && w.options.Kind != platform.WindowKindUtility &&
+		w.top != 0 && w.supportsCapability(xdgCapabilityMinimize) {
 		w.p.send(w.top, 13)
 	}
 }
 
 func (w *window) ToggleMaximize() {
-	if w.hidden || w.closed || !w.options.Resizable ||
+	if w.hidden || w.closed || w.modalBlocked || !w.options.Resizable ||
 		w.options.Kind == platform.WindowKindDialog || w.options.Kind == platform.WindowKindUtility ||
 		w.current.fullscreen || w.top == 0 || !w.supportsCapability(xdgCapabilityMaximize) {
 		return
@@ -1191,7 +1218,7 @@ func (w *window) SetMaximized(maximized bool) {
 	if w.closed || w.hidden || w.panel != nil {
 		return
 	}
-	if maximized && (!w.options.Resizable || w.options.Kind == platform.WindowKindDialog || w.options.Kind == platform.WindowKindUtility) {
+	if maximized && (w.modalBlocked || !w.options.Resizable || w.options.Kind == platform.WindowKindDialog || w.options.Kind == platform.WindowKindUtility) {
 		return
 	}
 	if !w.supportsCapability(xdgCapabilityMaximize) {
@@ -1218,7 +1245,7 @@ func (w *window) SetFullScreen(fullScreen bool) {
 	if w.closed || w.hidden || w.panel != nil {
 		return
 	}
-	if fullScreen && (w.options.Kind == platform.WindowKindDialog || w.options.Kind == platform.WindowKindUtility) {
+	if fullScreen && (w.modalBlocked || w.options.Kind == platform.WindowKindDialog || w.options.Kind == platform.WindowKindUtility) {
 		return
 	}
 	if !w.supportsCapability(xdgCapabilityFullscreen) {
@@ -1277,6 +1304,9 @@ func (w *window) Close() {
 		return
 	}
 	w.closed = true
+	w.detachTreeOnClose()
+	w.p.cancelWindowExports(w, true)
+	w.p.releaseWindowActiveExports(w)
 	w.p.input.windowLeftDragForClose(w)
 	w.unmapDeferred = false
 	w.fs.deadline = time.Time{}
@@ -1378,6 +1408,8 @@ func (w *window) SetTitleBarDirection(rightToLeft bool) {
 func (w *window) DrawnControls() (left, right []platform.WindowControl, style platform.WindowControlStyle) {
 	if w.panel == nil && w.current.csd && !w.current.fullscreen {
 		left, right = w.p.settings.TitleBar.Controls(w.options.Resizable, w.titleBarRightToLeft)
+		left = linuxdesktop.FilterControlsForWindow(left, w.options.Kind, w.options.Modal)
+		right = linuxdesktop.FilterControlsForWindow(right, w.options.Kind, w.options.Modal)
 	}
 	return left, right, platform.WindowControlStyleGNOME
 }
@@ -1387,11 +1419,14 @@ func (*window) NativeControlBounds() (platform.Rect, platform.Rect) {
 }
 func (*window) PlaceControls(platform.Rect, platform.Rect) {}
 func (w *window) BeginMove() {
-	if w.pressSeat != 0 && w.top != 0 {
+	if !w.modalBlocked && w.pressSeat != 0 && w.top != 0 {
 		w.p.send(w.top, 5, w.pressSeat, uintptr(w.pressSerial))
 	}
 }
 func (w *window) TitleBarGesture(g platform.TitleBarGesture, x, y float32) {
+	if w.modalBlocked {
+		return
+	}
 	switch w.p.settings.TitleBar.Action(g) {
 	case linuxdesktop.TitleBarActionToggleMaximize:
 		w.ToggleMaximize()
@@ -1405,6 +1440,14 @@ func (w *window) TitleBarGesture(g platform.TitleBarGesture, x, y float32) {
 }
 func (w *window) pointerChrome(seat uintptr, serial uint32, e platform.PointerEvent, region platform.WindowRegion) bool {
 	if w.panel != nil || !w.current.csd {
+		return false
+	}
+	if w.modalBlocked {
+		if e.Kind == platform.PointerUp || e.Kind == platform.PointerLeave || e.Kind == platform.PointerDown {
+			if seat == w.pressSeat {
+				w.pressSeat = 0
+			}
+		}
 		return false
 	}
 	switch e.Kind {

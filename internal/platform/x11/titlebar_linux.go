@@ -138,7 +138,9 @@ func (p *plat) property32(w, prop, expectedType uint64) []uint64 {
 
 func (w *window) updateDecorationControls() {
 	d := w.decoration
-	d.left, d.right = w.p.titleBarSettings.Controls(w.resizable && !d.fullscreen, d.rightToLeft)
+	left, right := w.p.titleBarSettings.Controls(w.resizable && !d.fullscreen, d.rightToLeft)
+	d.left = linuxdesktop.FilterControlsForWindow(left, w.kind, w.modality)
+	d.right = linuxdesktop.FilterControlsForWindow(right, w.kind, w.modality)
 }
 
 func (w *window) SetTitleBarDirection(rightToLeft bool) {
@@ -377,7 +379,7 @@ func (w *window) syncDerivedState(capturePlacement bool) {
 
 func (w *window) BeginMove() {
 	d := w.decoration
-	if d == nil || w.closed || w.hidden || !d.primaryHeld || d.moveResize || d.fullscreen {
+	if d == nil || w.closed || w.hidden || w.modalBlocked || !d.primaryHeld || d.moveResize || d.fullscreen {
 		return
 	}
 	w.beginMoveResize(moveResizeMove)
@@ -395,7 +397,7 @@ func (w *window) beginMoveResize(direction int) {
 }
 
 func (w *window) TitleBarGesture(gesture platform.TitleBarGesture, x, y float32) {
-	if w.decoration == nil || w.closed || w.hidden || !w.isMapped() {
+	if w.decoration == nil || w.closed || w.hidden || w.modalBlocked || !w.isMapped() {
 		return
 	}
 	switch w.p.titleBarSettings.Action(gesture) {
@@ -437,7 +439,7 @@ func (w *window) showWindowMenu(x, y float32) {
 
 func (w *window) resizeEdgeAt(x, y float32) linuxdesktop.ResizeEdge {
 	d := w.decoration
-	if d == nil || !w.resizable || d.maximized || d.fullscreen {
+	if d == nil || w.modalBlocked || !w.resizable || d.maximized || d.fullscreen {
 		return 0
 	}
 	edge := linuxdesktop.ResizeEdgeAt(x, y, w.logical(int32(w.currentSize.w)), w.logical(int32(w.currentSize.h)))
@@ -455,6 +457,10 @@ func (w *window) decorationButton(event *xButtonEvent, x, y float32) bool {
 		return false
 	}
 	d := w.decoration
+	if event.Type == evButtonPress && w.modalBlocked {
+		d.primaryHeld = false
+		return false
+	}
 	d.primaryHeld = event.Type == evButtonPress
 	if !d.primaryHeld {
 		if d.moveResize {

@@ -508,12 +508,14 @@ func TestFrameExitRepaintLeaveReentrancyAndUnchangedCheckpoint(t *testing.T) {
 }
 
 func TestFrameExitInterPassHideActivateABAAndHiddenPresent(t *testing.T) {
-	p := &frameSpyPlatform{}
-	app := stage1NewApp(t, p)
+	plat := &pcTestPlatform{}
+	app := newApp(plat, pcTestFonts(t))
+	app.SetQuitOnLastWindowClosed(false)
 	defer app.shutdown()
 
 	pass := 0
-	leaves := 0
+	dragLeaves := 0
+	hoverLeaves := 0
 	win := app.OpenWindow(WindowOptions{Title: "ABA", Width: 240, Height: 160}, newView(func(*Cx) Element {
 		h := float32(40)
 		if pass == 1 {
@@ -521,12 +523,19 @@ func TestFrameExitInterPassHideActivateABAAndHiddenPresent(t *testing.T) {
 		}
 		return Div().ID("root").Width(240).Height(160).Child(
 			Div().ID("item").Width(120).Height(h).
-				OnPointerLeave(func(*Cx) { leaves++ }).
+				OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
+					if e.Leave {
+						dragLeaves++
+					}
+					return DropCopy
+				}).
+				OnPointerLeave(func(*Cx) { hoverLeaves++ }).
 				OnSizeChange(func(cx *Cx, _ Size) {
 					if pass == 1 {
 						pass = 2
 						cx.Window().Hide()
 						cx.Window().Activate()
+						cx.Window().Hide()
 					}
 				}),
 		)
@@ -537,16 +546,61 @@ func TestFrameExitInterPassHideActivateABAAndHiddenPresent(t *testing.T) {
 
 	pt := stage1ElementCenter(t, rt, "root/item")
 	rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+	rt.interact.dnd = &dndState{
+		active:     true,
+		external:   true,
+		over:       "root/item",
+		extFormats: DataFormatText,
+		extAllowed: DropCopy,
+	}
+	rt.state("root/item").setDragOver(true)
+	rt.pendingInputs = []pendingInput{{kind: pendingInputText, hideGen: rt.hideGeneration, text: "stale"}}
 
 	pass = 1
 	rt.invalidate(rt.root)
 	rt.produceFrame(true)
 
-	if rt.hidden {
-		t.Fatal("window should be visible after Hide -> Activate")
+	if !rt.hidden || !plat.windows[0].hidden {
+		t.Fatalf("expected hidden state after Hide -> Activate -> Hide: hidden=%v platHidden=%v", rt.hidden, plat.windows[0].hidden)
 	}
-	if leaves != 0 {
-		t.Fatalf("stale inter-pass Hide leave leaked after Activate: leaves=%d", leaves)
+	if len(rt.pendingInputs) != 0 {
+		t.Fatalf("stale pending input survived Hide -> Activate -> Hide: %+v", rt.pendingInputs)
+	}
+	if dragLeaves != 1 || hoverLeaves != 1 {
+		t.Fatalf("retired session leaves must fire once across Hide -> Activate -> Hide: drag=%d hover=%d", dragLeaves, hoverLeaves)
+	}
+
+	// Verify Activate after inter-pass Hide cancels stale platform hide while still pairing leave once.
+	win.Activate()
+	rt.produceFrame(true)
+	plat.windows[0].hidden = false
+	hoverLeaves = 0
+	rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+	rt.pendingInputs = nil
+	oldPass := pass
+	pass = 1
+	// Switch callback to Hide -> Activate only.
+	rt.root = newView(func(*Cx) Element {
+		h := float32(40)
+		if pass == 1 {
+			h = 96
+		}
+		return Div().ID("root").Width(240).Height(160).Child(
+			Div().ID("item").Width(120).Height(h).
+				OnPointerLeave(func(*Cx) { hoverLeaves++ }).
+				OnSizeChange(func(cx *Cx, _ Size) {
+					if pass == 1 {
+						pass = oldPass
+						cx.Window().Hide()
+						cx.Window().Activate()
+					}
+				}),
+		)
+	})
+	rt.invalidate(rt.root)
+	rt.produceFrame(true)
+	if rt.hidden || plat.windows[0].hidden || hoverLeaves != 1 {
+		t.Fatalf("Hide -> Activate mismatch: hidden=%v platHidden=%v hoverLeaves=%d", rt.hidden, plat.windows[0].hidden, hoverLeaves)
 	}
 
 	// hidden == true while platHidden == false must still allow GPU presentation.
@@ -805,34 +859,576 @@ func TestWaiterGatingStabilizeDerivedAndReentrantResolve(t *testing.T) {
 	})
 
 	t.Run("waiter_resolve_pass_cap_posts_continuation", func(t *testing.T) {
-		h := headless(t, newView(func(*Cx) Element { return Div().ID("root") }))
-		var total atomic.Int32
-		h.do(func() {
-			target := int32(maxWaiterResolvePasses + 3)
-			var chain func()
-			chain = func() {
-				if total.Add(1) < target {
-					h.w.addWaiter(&waiter{idle: false, done: func(uint64, bool) { chain() }}, 0)
+		for _, producing := range []bool{false, true} {
+			h := headless(t, newView(func(*Cx) Element { return Div().ID("root") }))
+			var total atomic.Int32
+			h.do(func() {
+				target := int32(maxWaiterResolvePasses + 3)
+				var chain func()
+				chain = func() {
+					if total.Add(1) < target {
+						h.w.addWaiter(&waiter{idle: false, done: func(uint64, bool) { chain() }}, 0)
+					}
 				}
+				h.w.producingFrame = producing
+				h.w.waiters = append(h.w.waiters, &waiter{idle: true, done: func(uint64, bool) { chain() }})
+				if producing {
+					h.w.resolveWaitersWith(true)
+				} else {
+					h.w.resolveWaiters()
+				}
+				if got := total.Load(); got != maxWaiterResolvePasses {
+					t.Fatalf("producing=%v sync resolved = %d, want pass cap %d", producing, got, maxWaiterResolvePasses)
+				}
+				if len(h.w.waiters) != 1 {
+					t.Fatalf("producing=%v expected 1 deferred waiter after pass cap, got %d", producing, len(h.w.waiters))
+				}
+				h.w.producingFrame = false
+			})
+			h.Settle()
+			if got, want := total.Load(), int32(maxWaiterResolvePasses+3); got != want {
+				t.Fatalf("producing=%v chained waiters resolved = %d, want %d", producing, got, want)
 			}
-			// Keep producingFrame true so inner addWaiter defers to the outer
-			// resolveWaitersWith(true) loop, forcing the pass cap continuation.
-			h.w.producingFrame = true
-			h.w.waiters = append(h.w.waiters, &waiter{idle: true, done: func(uint64, bool) { chain() }})
-			h.w.resolveWaitersWith(true)
-			if got := total.Load(); got != maxWaiterResolvePasses {
-				t.Fatalf("sync resolved = %d, want pass cap %d", got, maxWaiterResolvePasses)
-			}
-			if len(h.w.waiters) != 1 {
-				t.Fatalf("expected 1 deferred waiter after pass cap, got %d", len(h.w.waiters))
-			}
-			h.w.producingFrame = false
-		})
-		h.Settle()
-		if got, want := total.Load(), int32(maxWaiterResolvePasses+3); got != want {
-			t.Fatalf("chained waiters resolved = %d, want %d", got, want)
 		}
 	})
+
+	t.Run("reentrant_resolveWaiters_strict_fifo_panic_rollback_and_close_continuation", func(t *testing.T) {
+		// Strict FIFO across same-batch entries and newly added entries.
+		h := headless(t, newView(func(*Cx) Element { return Div().ID("root") }))
+		h.do(func() {
+			var order []string
+			h.w.needsFrame = true
+			h.w.addWaiter(&waiter{
+				idle: true,
+				done: func(uint64, bool) {
+					order = append(order, "wt0")
+					h.w.addWaiter(&waiter{
+						idle: true,
+						done: func(uint64, bool) { order = append(order, "wt2") },
+					}, 0)
+				},
+			}, 0)
+			h.w.addWaiter(&waiter{
+				idle: true,
+				done: func(uint64, bool) { order = append(order, "wt1") },
+			}, 0)
+			h.w.needsFrame = false
+			h.w.resolveWaiters()
+			if !slices.Equal(order, []string{"wt0", "wt1", "wt2"}) {
+				t.Fatalf("FIFO order = %v, want [wt0 wt1 wt2]", order)
+			}
+
+			// Panic in wt0 preserves wt1 in w.waiters (and overflow entries beyond 4) so all fire later.
+			var fired [6]int
+			h.w.needsFrame = true
+			for i := range fired {
+				idx := i
+				h.w.addWaiter(&waiter{
+					idle: true,
+					done: func(uint64, bool) {
+						fired[idx]++
+						if idx == 0 && fired[0] == 1 {
+							panic("waiter boom")
+						}
+					},
+				}, 0)
+			}
+			h.w.needsFrame = false
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				h.w.resolveWaiters()
+			}()
+			if recovered != "waiter boom" {
+				t.Fatalf("recovered = %v, want waiter boom", recovered)
+			}
+			if len(h.w.waiters) != 5 || h.w.waiters[0].resolved {
+				t.Fatalf("unfired waiters were lost on wt0 panic: waiters=%d", len(h.w.waiters))
+			}
+			h.w.resolveWaiters()
+			for i, n := range fired {
+				if n != 1 {
+					t.Fatalf("waiter[%d] fired %d times, want 1", i, n)
+				}
+			}
+			if len(h.w.waiters) != 0 {
+				t.Fatalf("left %d unresolved waiters after retry", len(h.w.waiters))
+			}
+		})
+
+		// Closing a window with >64 chained waiters must still deliver every waiter via continuation.
+		plat := &pcTestPlatform{}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+		win := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, emptyView())
+		rt := win.rt
+		rt.produceFrame(true)
+
+		var closedTotal atomic.Int32
+		target := int32(maxWaiterResolvePasses + 3)
+		var chain func()
+		chain = func() {
+			if closedTotal.Add(1) < target {
+				rt.addWaiter(&waiter{idle: true, afterRev: rt.semRev + 100, done: func(uint64, bool) { chain() }}, 0)
+			}
+		}
+		rt.addWaiter(&waiter{idle: true, afterRev: rt.semRev + 100, done: func(uint64, bool) { chain() }}, 0)
+		rt.closeRuntime()
+		for range 4 {
+			plat.runPosted()
+		}
+		if got := closedTotal.Load(); got != target {
+			t.Fatalf("closed chained waiters resolved = %d, want %d", got, target)
+		}
+	})
+}
+
+func TestFrameExitWaiterCallbacksDoNotStrandPostCommit(t *testing.T) {
+	for _, exit := range []string{"unchanged_repaint", "failed_build", "committed_frame"} {
+		t.Run(exit, func(t *testing.T) {
+			plat := &pcTestPlatform{}
+			a := newApp(plat, pcTestFonts(t))
+			a.SetQuitOnLastWindowClosed(false)
+			defer a.shutdown()
+
+			fail := false
+			blurCount := 0
+			leaveCount := 0
+			win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+				d := Div().ID("root").Column().Width(240).Height(160).Child(
+					withTextBlur(TextField("a", ""), func(*Cx) bool {
+						blurCount++
+						return false
+					}),
+					Button("b", "B"),
+					Div().ID("hover").Width(120).Height(40).
+						OnPointerLeave(func(*Cx) { leaveCount++ }),
+				)
+				if fail {
+					d.Child(Div().ID("dup"), Div().ID("dup"))
+				}
+				return d
+			}))
+			defer win.Close()
+			rt := win.rt
+			rt.produceFrame(true)
+
+			pt := stage1ElementCenter(t, rt, "root/hover")
+			rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+			rt.setFocus("root/a", false)
+			rt.produceFrame(true)
+
+			var followUp bool
+			rt.addWaiter(&waiter{
+				idle: true,
+				done: func(uint64, bool) {
+					rt.setFocus("root/b", false)
+					win.Hide()
+				},
+			}, 0)
+
+			switch exit {
+			case "unchanged_repaint":
+				rt.needsFrame = true
+				rt.repaint = true
+			case "failed_build":
+				fail = true
+				rt.invalidate(rt.root)
+			case "committed_frame":
+				rt.invalidate(rt.root)
+			}
+			rt.produceFrame(true)
+			fail = false
+
+			if len(rt.postCommit) != 0 || rt.producingFrame || rt.commitPhase != phaseIdle {
+				t.Fatalf("%s stranded state: postCommit=%d producing=%v phase=%d", exit, len(rt.postCommit), rt.producingFrame, rt.commitPhase)
+			}
+			if blurCount != 1 || leaveCount != 1 {
+				t.Fatalf("%s missed waiter callback effects: blur=%d leave=%d", exit, blurCount, leaveCount)
+			}
+			rt.needsFrame = false
+			if !rt.stable() || !rt.waitersReady(false) {
+				t.Fatalf("%s left window unstable: stable=%v ready=%v", exit, rt.stable(), rt.waitersReady(false))
+			}
+			rt.addWaiter(&waiter{idle: true, done: func(uint64, bool) { followUp = true }}, 0)
+			if !followUp {
+				t.Fatalf("%s blocked follow-up waiter", exit)
+			}
+		})
+	}
+}
+
+func TestFrameExitOuterQueueLenIsolation(t *testing.T) {
+	t.Run("top_level_geometry_panic_clears_postCommit_and_unblocks_waiters", func(t *testing.T) {
+		plat := &pcTestPlatform{}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		win := a.OpenWindow(WindowOptions{
+			Width:  240,
+			Height: 160,
+			OnGeometryChange: func(cx *Cx) {
+				cx.w.postCommit = append(cx.w.postCommit, postCommitEvent{
+					kind: postCommitScroll,
+					onScroll: func(*Cx, ScrollInfo) {
+						panic("should be discarded")
+					},
+				})
+				panic("geometry boom")
+			},
+		}, emptyView())
+		defer win.Close()
+		rt := win.rt
+		rt.produceFrame(true)
+
+		rt.geometryDirty = true
+		rt.needsFrame = true
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			rt.produceFrame(true)
+		}()
+		if recovered != "geometry boom" {
+			t.Fatalf("recovered = %v, want geometry boom", recovered)
+		}
+		if len(rt.postCommit) != 0 || rt.producingFrame || rt.commitPhase != phaseIdle {
+			t.Fatalf("top-level panic stranded queue: len=%d producing=%v phase=%d", len(rt.postCommit), rt.producingFrame, rt.commitPhase)
+		}
+		rt.needsFrame = false
+		var woke bool
+		rt.addWaiter(&waiter{idle: true, done: func(uint64, bool) { woke = true }}, 0)
+		if !woke {
+			t.Fatal("waiter blocked after top-level geometry panic")
+		}
+	})
+
+	t.Run("nested_interpass_entries_slice_into_inner_commit_and_truncate_on_panic", func(t *testing.T) {
+		var order []string
+		step := 0
+		h := headless(t, newView(func(*Cx) Element {
+			boxH := float32(30)
+			if step == 1 {
+				boxH = 64
+			}
+			return Div().ID("root").Column().Width(240).Height(160).Child(
+				Div().ID("sizer").Width(120).Height(boxH).OnSizeChange(func(cx *Cx, _ Size) {
+					if step == 1 {
+						step = 0
+						cx.w.postCommit = append(cx.w.postCommit, postCommitEvent{
+							kind:     postCommitScroll,
+							onScroll: func(*Cx, ScrollInfo) { order = append(order, "inner_interpass") },
+						})
+					}
+				}),
+			)
+		}))
+		h.Run(func(a *App) {
+			a.OnError(func(error) {
+				order = append(order, "inner_commit")
+			})
+		})
+		h.do(func() {
+			order = nil
+			h.w.commitPhase = phaseInternal
+			h.w.postCommit = append(h.w.postCommit,
+				postCommitEvent{
+					kind: postCommitScroll,
+					onScroll: func(*Cx, ScrollInfo) {
+						step = 1
+						h.w.focusAsked = "missing-for-inner-commit"
+						h.w.invalidate(h.w.root)
+						h.w.produceFrame(true)
+					},
+				},
+				postCommitEvent{
+					kind: postCommitScroll,
+					onScroll: func(*Cx, ScrollInfo) {
+						order = append(order, "outer_remaining")
+					},
+				},
+			)
+			h.w.drainPostCommit()
+		})
+		want := []string{"inner_interpass", "inner_commit", "outer_remaining"}
+		if !slices.Equal(order, want) {
+			t.Fatalf("nested commit order = %v, want %v", order, want)
+		}
+
+		// Now verify nested frame enqueue outside build recovery followed by panic
+		// truncates back to outerQueueLen.
+		h.do(func() {
+			order = nil
+			h.w.commitPhase = phaseDraining
+			h.w.postCommit = []postCommitEvent{
+				{kind: postCommitScroll, onScroll: func(*Cx, ScrollInfo) { order = append(order, "outer0") }},
+				{kind: postCommitScroll, onScroll: func(*Cx, ScrollInfo) { order = append(order, "outer1") }},
+			}
+			h.w.onGeometryChange = func(cx *Cx) {
+				cx.w.postCommit = append(cx.w.postCommit, postCommitEvent{
+					kind:     postCommitScroll,
+					onScroll: func(*Cx, ScrollInfo) { order = append(order, "leaked_inner") },
+				})
+				panic("nested geometry boom")
+			}
+			h.w.geometryDirty = true
+			h.w.needsFrame = true
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				h.w.produceFrame(true)
+			}()
+			h.w.onGeometryChange = nil
+			if recovered != "nested geometry boom" {
+				t.Fatalf("recovered = %v, want nested geometry boom", recovered)
+			}
+			if len(h.w.postCommit) != 2 {
+				t.Fatalf("outer queue length corrupted: got %d, want 2", len(h.w.postCommit))
+			}
+			h.w.drainPostCommit()
+			if !slices.Equal(order, []string{"outer0", "outer1"}) {
+				t.Fatalf("outer queue entries corrupted: %v", order)
+			}
+		})
+	})
+}
+
+func TestFrameExitDeferredInterPassIME(t *testing.T) {
+	t.Run("textfield_onChange_defers_across_exits_and_handles_activate", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			failNext bool
+			activate bool
+		}{
+			{"committed_exit", false, false},
+			{"failed_exit", true, false},
+			{"activate_inside_deferred_onChange", false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				plat := &pcTestPlatform{commitsOnBlur: true}
+				a := newApp(plat, pcTestFonts(t))
+				a.SetQuitOnLastWindowClosed(false)
+				defer a.shutdown()
+
+				pass := 0
+				var events []string
+				win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+					h := float32(30)
+					if pass == 1 {
+						h = 64
+					}
+					d := Div().ID("root").Column().Width(240).Height(160).Child(
+						TextField("tf", "").Height(30).OnChange(func(cx *Cx, s string) {
+							events = append(events, "change:"+s)
+							if tc.activate {
+								cx.Window().Activate()
+							}
+						}),
+						Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(cx *Cx, _ Size) {
+							if pass == 1 {
+								pass = 2
+								events = append(events, "size:hide")
+								cx.Window().Hide()
+								events = append(events, "size:after")
+							}
+						}),
+					)
+					if pass == 2 && tc.failNext {
+						d.Child(Div().ID("dup"), Div().ID("dup"))
+					}
+					return d
+				}))
+				defer win.Close()
+				rt := win.rt
+				rt.produceFrame(true)
+
+				rt.setFocusID("root/tf")
+				rt.composing = true
+				rt.preedit = "hi"
+				pass = 1
+				rt.invalidate(rt.root)
+				rt.produceFrame(true)
+
+				want := []string{"size:hide", "size:after", "change:hi"}
+				if !slices.Equal(events, want) {
+					t.Fatalf("events = %v, want %v", events, want)
+				}
+				if tc.activate {
+					if rt.hidden || plat.windows[0].hidden {
+						t.Fatalf("Activate in deferred OnChange failed: hidden=%v platHidden=%v", rt.hidden, plat.windows[0].hidden)
+					}
+				} else if !rt.hidden {
+					t.Fatal("expected window hidden after inter-pass Hide")
+				}
+			})
+		}
+	})
+
+	t.Run("unchanged_repaint_exit_drains_deferred_onChange", func(t *testing.T) {
+		plat := &pcTestPlatform{commitsOnBlur: true}
+		var events []string
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		hideOnGeom := false
+		win := a.OpenWindow(WindowOptions{
+			Width:  240,
+			Height: 160,
+			OnGeometryChange: func(cx *Cx) {
+				if hideOnGeom {
+					hideOnGeom = false
+					events = append(events, "geom:hide")
+					cx.Window().Hide()
+					events = append(events, "geom:after")
+				}
+			},
+		}, newView(func(*Cx) Element {
+			return Div().ID("root").Child(
+				TextField("tf", "").Height(30).OnChange(func(_ *Cx, s string) {
+					events = append(events, "change:"+s)
+				}),
+			)
+		}))
+		defer win.Close()
+		rt := win.rt
+		rt.produceFrame(true)
+
+		rt.setFocusID("root/tf")
+		rt.composing = true
+		rt.preedit = "np"
+		hideOnGeom = true
+		rt.geometryDirty = true
+		rt.needsFrame = true
+		rt.repaint = true
+		rt.produceFrame(true)
+
+		want := []string{"geom:hide", "geom:after", "change:np"}
+		if !slices.Equal(events, want) {
+			t.Fatalf("unchanged repaint IME events = %v, want %v", events, want)
+		}
+		if len(rt.postCommit) != 0 || !rt.hidden {
+			t.Fatalf("unchanged repaint IME left inconsistent state: queue=%d hidden=%v", len(rt.postCommit), rt.hidden)
+		}
+	})
+
+	t.Run("composited_webview_hostIME_defers_while_producingFrame", func(t *testing.T) {
+		plat := &pcTestPlatform{supportsHost: true, compositedHost: true, commitsOnBlur: true}
+		var imeLog []string
+		plat.onHostIME = func(id string, ev platform.HostIMEEvent) {
+			imeLog = append(imeLog, fmt.Sprintf("%s:%d:%s", id, ev.Kind, ev.Text))
+		}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Child(WebView("wv").Width(120).Height(60))
+		}))
+		defer win.Close()
+		rt := win.rt
+		rt.produceFrame(true)
+
+		rt.setFocusID("root/wv")
+		rt.composing = true
+		rt.preedit = "web"
+		rt.producingFrame = true
+		rt.leavePreeditTo("", nil)
+		if len(imeLog) != 0 || len(rt.postCommit) != 1 {
+			t.Fatalf("leavePreeditTo emitted HostIME synchronously while producingFrame: log=%v queue=%d", imeLog, len(rt.postCommit))
+		}
+		rt.producingFrame = false
+		rt.drainPostCommit()
+		if !slices.Equal(imeLog, []string{"root/wv:" + fmt.Sprint(platform.HostIMECommit) + ":web"}) {
+			t.Fatalf("deferred HostIME = %v", imeLog)
+		}
+	})
+}
+
+func TestFrameExitHostRecreateOldRepliesClosedInSetAX(t *testing.T) {
+	plat := &pcTestPlatform{supportsHost: true, compositedHost: true, publishesAX: true}
+	var wv1 *WebViewHandle
+	closeOnAX := false
+	var leaked []string
+
+	plat.onSetAX = func(*platform.AXNode) {
+		if closeOnAX {
+			closeOnAX = false
+			wv1.Close()
+		}
+	}
+	plat.onHostCommand = func(id string, cmd platform.WebViewCommand) {
+		if id == "root/wv1" && cmd.Kind == platform.WebViewCmdReply {
+			leaked = append(leaked, fmt.Sprintf("%s:%d", id, cmd.ReqID))
+		}
+	}
+
+	a := newApp(plat, pcTestFonts(t))
+	a.SetQuitOnLastWindowClosed(false)
+	defer a.shutdown()
+
+	label := "frame1"
+	script := "console.log(1);"
+	v := newView(func(cx *Cx) Element {
+		wv1 = cx.WebView("wv1")
+		return Div().ID("root").Column().
+			Child(Text(label)).
+			Child(WebView("wv1").Width(100).Height(50).Script(script)).
+			Child(WebView("wv2").Width(100).Height(50).URL("https://example.com/2"))
+	})
+	win := a.OpenWindow(WindowOptions{Width: 300, Height: 200}, v)
+	rt := win.rt
+	rt.produceFrame(true)
+
+	// Second frame resolves wv1 handle against mounted host registry.
+	label = "frame2"
+	rt.invalidate(v)
+	rt.produceFrame(true)
+
+	st1 := rt.hosts["root/wv1"]
+	if st1 == nil {
+		t.Fatal("missing host root/wv1")
+	}
+	st1.dialog = &WebDialog{Kind: WebDialogAlert, w: rt, st: st1, req: 42}
+
+	closeOnAX = true
+	label = "frame3"
+	script = "console.log(2);"
+	rt.invalidate(v)
+	rt.produceFrame(true)
+
+	if len(leaked) != 0 {
+		t.Fatalf("closed host received oldReplies HostCommand after SetAccessibility close: %v", leaked)
+	}
+	if rt.hosts["root/wv1"] != nil {
+		t.Fatal("closed host root/wv1 still registered")
+	}
+
+	// Normal recreate without Close delivers oldReplies while host remains in lastHosts,
+	// and skips oldReplies when absent from lastHosts even if closedHosts is empty.
+	st2 := rt.hosts["root/wv2"]
+	if st2 == nil {
+		t.Fatal("missing host root/wv2")
+	}
+	var gotWV2 []uint64
+	plat.onHostCommand = func(id string, cmd platform.WebViewCommand) {
+		if id == "root/wv2" && cmd.Kind == platform.WebViewCmdReply {
+			gotWV2 = append(gotWV2, cmd.ReqID)
+		}
+	}
+	rt.closedHosts = nil
+	rt.executeHostReplies([]pendingHostReply{{st: st2, cmd: platform.WebViewCommand{Kind: platform.WebViewCmdReply, ReqID: 9}}}, false)
+	if !slices.Equal(gotWV2, []uint64{9}) {
+		t.Fatalf("live oldReply skipped unexpectedly: %v", gotWV2)
+	}
+	savedLast := rt.lastHosts
+	rt.lastHosts = nil
+	rt.executeHostReplies([]pendingHostReply{{st: st2, cmd: platform.WebViewCommand{Kind: platform.WebViewCmdReply, ReqID: 10}}}, false)
+	rt.lastHosts = savedLast
+	if len(gotWV2) != 1 {
+		t.Fatalf("absent-from-lastHosts oldReply leaked: %v", gotWV2)
+	}
 }
 
 func TestThreeDimensionalInterruptScopes(t *testing.T) {
@@ -880,15 +1476,29 @@ func TestThreeDimensionalInterruptScopes(t *testing.T) {
 			t.Fatalf("host scope mismatch: hostHover=%q cap=%q", rt.interact.hostHoverID(), rt.captureID())
 		}
 
-		// Matching gesture scope retires active capture.
+		// Matching gesture scope retires active capture and matching normalUp.
+		rt.interact.normalUp = normalUpState{active: true, id: "root/a", token: tok}
 		rt.retireInterruptInternal(interruptRequest{
 			reason:   retireCaptureLost,
 			scope:    interruptScopeGesture,
 			delivery: interruptSilent,
 			token:    tok,
 		})
-		if rt.captureID() != "" {
-			t.Fatalf("matching gesture scope did not clear capture %q", rt.captureID())
+		if rt.captureID() != "" || rt.interact.normalUp.active {
+			t.Fatalf("matching gesture scope did not clear capture/normalUp: cap=%q normalUp=%+v", rt.captureID(), rt.interact.normalUp)
+		}
+
+		// Target scope clears matching normalUp without touching other tokens.
+		rt.interact.normalUp = normalUpState{active: true, id: "root/n", token: 77}
+		rt.retireInterruptInternal(interruptRequest{
+			reason:   retireCaptureLost,
+			scope:    interruptScopeTarget,
+			delivery: interruptSilent,
+			targetID: "root/n",
+			token:    77,
+		})
+		if rt.interact.normalUp.active {
+			t.Fatalf("matching target scope did not clear normalUp: %+v", rt.interact.normalUp)
 		}
 	})
 }

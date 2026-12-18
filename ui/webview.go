@@ -1286,38 +1286,40 @@ func (w *windowRuntime) executeHostCommitPlan(f *frame, plan hostCommitPlan) {
 }
 
 func (w *windowRuntime) executeHostReleasesAndLeaves(releases []hostReleasePlan, leaves []pendingHostLeave) bool {
+	if len(releases) == 0 && len(leaves) == 0 {
+		return !w.closed && w.hosts != nil
+	}
 	if w.plat == nil {
 		return !w.closed && w.hosts != nil
 	}
-	if _, ok := w.plat.(platform.HostInputForwarder); !ok {
-		return !w.closed && w.hosts != nil
-	}
-	alive := func() bool { return !w.closed && w.hosts != nil }
-	for _, rel := range releases {
-		if !alive() {
-			return false
-		}
-		if !w.hostInstanceLive(rel.id, rel.st) {
-			continue
-		}
-		w.deliverHostReleasePlanWhile(rel, alive)
-		if !alive() {
-			return false
-		}
-	}
 	fwd, ok := w.plat.(platform.HostInputForwarder)
 	if !ok {
-		return alive()
+		return !w.closed && w.hosts != nil
+	}
+	if len(releases) > 0 {
+		alive := func() bool { return !w.closed && w.hosts != nil }
+		for _, rel := range releases {
+			if !alive() {
+				return false
+			}
+			if !w.hostInstanceLive(rel.id, rel.st) {
+				continue
+			}
+			w.deliverHostReleasePlanWhile(rel, alive)
+			if !alive() {
+				return false
+			}
+		}
 	}
 	for _, lv := range leaves {
-		if !alive() {
+		if w.closed || w.hosts == nil {
 			return false
 		}
 		if !w.hostInstanceLive(lv.id, lv.st) {
 			continue
 		}
 		fwd.HostPointer(lv.id, platform.PointerEvent{Kind: platform.PointerLeave})
-		if !alive() {
+		if w.closed || w.hosts == nil {
 			return false
 		}
 	}
@@ -1325,7 +1327,7 @@ func (w *windowRuntime) executeHostReleasesAndLeaves(releases []hostReleasePlan,
 }
 
 func (w *windowRuntime) executeHostIMEs(imes []pendingHostIME) bool {
-	if w.plat == nil {
+	if len(imes) == 0 || w.plat == nil {
 		return !w.closed && w.hosts != nil
 	}
 	fwd, ok := w.plat.(platform.HostInputForwarder)
@@ -1347,6 +1349,15 @@ func (w *windowRuntime) executeHostIMEs(imes []pendingHostIME) bool {
 	return true
 }
 
+func (w *windowRuntime) hostInLastHosts(id string) bool {
+	for i := range w.lastHosts {
+		if w.lastHosts[i].ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *windowRuntime) executeHostReplies(replies []pendingHostReply, requireLive bool) bool {
 	for i := range replies {
 		rep := &replies[i]
@@ -1359,6 +1370,9 @@ func (w *windowRuntime) executeHostReplies(replies []pendingHostReply, requireLi
 			}
 			_ = w.sendHostCommand(rep.st.id, rep.cmd)
 		} else {
+			if w.closedHosts[rep.st.id] || !w.hostInLastHosts(rep.st.id) {
+				continue
+			}
 			_ = w.sendHostStateCommand(rep.st, rep.cmd)
 		}
 		if w.closed || w.hosts == nil {

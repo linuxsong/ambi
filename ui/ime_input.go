@@ -203,6 +203,15 @@ func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 			if st := w.hosts[fn.id]; st != nil {
 				*hostIMEs = append(*hostIMEs, pendingHostIME{id: fn.id, st: st, ev: ev})
 			}
+		} else if w.producingFrame || w.commitPhaseKind() == phaseInternal {
+			if st := w.hosts[fn.id]; st != nil {
+				ime := pendingHostIME{id: fn.id, st: st, ev: ev}
+				w.postCommit = append(w.postCommit, postCommitEvent{
+					kind:    postCommitHostIME,
+					id:      fn.id,
+					hostIME: &ime,
+				})
+			}
 		} else {
 			fwd.HostIME(fn.id, ev)
 		}
@@ -217,7 +226,7 @@ func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 	if ed := w.fieldEdit(fn); ed != nil {
 		ed.record(editTyping)
 		ed.insert(sanitizeFor(fn, pre))
-		if w.commitPhaseKind() == phaseInternal {
+		if w.commitPhaseKind() == phaseInternal || w.producingFrame {
 			w.fieldChangedTo(fn, ed, &w.postCommit)
 		} else {
 			w.fieldChanged(fn, ed)

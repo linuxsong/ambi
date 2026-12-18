@@ -1286,8 +1286,10 @@ func (w *windowRuntime) retireInterruptInternal(req interruptRequest) teardownPl
 		return w.retireButtonScopeInternal(req.button)
 	case interruptScopeGesture:
 		var plan teardownPlan
-		if req.token == 0 || w.interact.primary.gesture.token == req.token {
+		if req.token == 0 || w.interact.normalUp.token == req.token {
 			w.interact.normalUp = normalUpState{}
+		}
+		if req.token == 0 || w.interact.primary.gesture.token == req.token {
 			w.retirePrimaryGestureInternal(&plan, req.delivery == interruptDeliver, false, true)
 		}
 		return plan
@@ -1340,6 +1342,10 @@ func (w *windowRuntime) retireTargetScopeInternal(req interruptRequest) teardown
 	}
 	if w.interact.middlePress == req.targetID {
 		w.interact.middlePress = ""
+	}
+	if w.interact.normalUp.active && w.interact.normalUp.id == req.targetID &&
+		(req.token == 0 || w.interact.normalUp.token == req.token) {
+		w.interact.normalUp = normalUpState{}
 	}
 	if w.interact.primary.gesture.id == req.targetID && (req.token == 0 || w.interact.primary.gesture.token == req.token) {
 		w.interact.normalUp = normalUpState{}
@@ -1535,14 +1541,13 @@ func (w *windowRuntime) retireCloseOrCommitWindow(plan *teardownPlan, reason ret
 	w.interact.primary.active = false
 }
 
-func (w *windowRuntime) enqueueTeardownLeaves(plan *teardownPlan, source postCommitLeaveSource, hideGen uint64) {
+func (w *windowRuntime) enqueueTeardownLeaves(plan *teardownPlan, source postCommitLeaveSource) {
 	if plan.dragLeave != nil {
 		w.postCommit = append(w.postCommit, postCommitEvent{
 			kind:        postCommitDragLeave,
 			leaveSource: source,
 			id:          plan.dragLeave.id,
 			dragLeave:   plan.dragLeave,
-			hideGen:     hideGen,
 		})
 		plan.dragLeave = nil
 	}
@@ -1558,7 +1563,6 @@ func (w *windowRuntime) enqueueTeardownLeaves(plan *teardownPlan, source postCom
 			dir:         lv.dir,
 			th:          lv.th,
 			onSimple:    lv.onLeave,
-			hideGen:     hideGen,
 		})
 	}
 	plan.frozenHoverLeaves = nil

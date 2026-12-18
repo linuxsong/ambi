@@ -1,5 +1,7 @@
 package ui
 
+import "github.com/linuxsong/ambi/internal/platform"
+
 // Commit phase contract for the window's single post-commit effect queue:
 //   - phaseIdle: no commit or drain batch is active.
 //   - phaseInternal: internal reconciliation and publication are running; user
@@ -82,6 +84,7 @@ const (
 	postCommitImageCallback
 	postCommitVectorIconCallback
 	postCommitWebViewLoad
+	postCommitHostIME
 )
 
 type postCommitLeaveSource uint8
@@ -89,7 +92,6 @@ type postCommitLeaveSource uint8
 const (
 	leaveSourceNone postCommitLeaveSource = iota
 	leaveSourceHover
-	leaveSourceCommitInvalidation
 	leaveSourceHide
 	leaveSourceModalOrTray
 	leaveSourceDnDUnmount
@@ -110,6 +112,7 @@ type postCommitEvent struct {
 	cancelState *elemState
 	frozen      *frozenDragEnd
 	dragLeave   *frozenDragLeave
+	hostIME     *pendingHostIME
 	ed          *editState
 	onSimple    func(*Cx)
 	onBlur      func(*Cx) bool
@@ -131,7 +134,6 @@ type postCommitEvent struct {
 	textRev     uint64
 	reqSeq      uint64
 	frameGen    uint64
-	hideGen     uint64
 	caret       int
 }
 
@@ -343,9 +345,6 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		w.dispatchPostCommitDragEnd(ev)
 
 	case postCommitPointerLeave:
-		if ev.hideGen != 0 && !w.stillPendingHide(ev.hideGen) {
-			return
-		}
 		if ev.onSimple != nil {
 			ev.onSimple(w.targetContextDir(ev.owner, ev.dir, ev.th))
 			if !w.closed {
@@ -354,10 +353,18 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		}
 
 	case postCommitDragLeave:
-		if ev.dragLeave == nil || (ev.hideGen != 0 && !w.stillPendingHide(ev.hideGen)) {
+		if ev.dragLeave == nil {
 			return
 		}
 		w.dispatchFrozenDragLeave(ev.dragLeave)
+
+	case postCommitHostIME:
+		if ev.hostIME == nil || w.plat == nil || !w.hostInstanceLive(ev.hostIME.id, ev.hostIME.st) {
+			return
+		}
+		if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
+			fwd.HostIME(ev.hostIME.id, ev.hostIME.ev)
+		}
 
 	case postCommitScroll:
 		if ev.onScroll != nil {

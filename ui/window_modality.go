@@ -1061,7 +1061,7 @@ func (w *windowRuntime) prepareHideSelf() (uint64, bool) {
 		// Defer hide leaves to the enclosing frame exit or commit boundary 3
 		// so inter-pass callbacks never re-enter user handlers synchronously.
 		w.applyTeardownPaintOnly(&plan)
-		w.enqueueTeardownLeaves(&plan, leaveSourceHide, hideGen)
+		w.enqueueTeardownLeaves(&plan, leaveSourceHide)
 	} else {
 		w.applyTeardownPaintAndDirty(&plan)
 		if !w.stillPendingHide(hideGen) {

@@ -640,7 +640,7 @@ func (f *frame) eachFocusIn(n *node, filter rovingFilter, toolbarFocus map[strin
 	return true
 }
 
-// focusOrder returns the tab order (see eachFocus).
+// focusOrder returns the tab order (see eachFocusWith).
 func (f *frame) focusOrder() []*node {
 	return f.focusOrderWith(nil)
 }

@@ -12,7 +12,7 @@ import "slices"
 // only, whatever the number of their siblings.
 
 // pathTodo returns the positions in c.views of c's inner builds, in tree
-// order, when reusing c can rebuild the paths to them (see pathTo): c's
+// order, when reusing c can rebuild the paths to them (see pathToTopology): c's
 // subtree is the presented frame's, under the same parent (see canKeepView).
 func (b *builder) pathTodo(c *viewBuildCache, parent *node) ([]int, bool) {
 	if c.root == nil || (c.radio != nil && (c.radio.dep.used || len(c.radio.errs) != 0)) || !b.canKeepView(c, parent) || (c.hasFlag(viewBuildHasImages) && c.imageEpoch != imageResizes.Load()) {

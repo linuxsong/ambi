@@ -619,3 +619,87 @@ func drawChartWithLegacyAreaBase(m *model, s surface, p *plot) {
 		}
 	}
 }
+
+func TestBenchmarkDensePartialScrollGeometryAndDatasets(t *testing.T) {
+	v := &bareChartHost{mk: func() ui.Element { return makeDensePartialRoot(2016, false) }}
+	w := ui.NewHeadless(v, ui.HeadlessOptions{Width: densePartialWinW, Height: densePartialWinH, Scale: 2})
+	defer w.Close()
+
+	scrollNode := w.Find("root/scroll")
+	if scrollNode == nil {
+		t.Fatal("missing root/scroll node")
+	}
+	vpTop := scrollNode.Bounds[1]
+	vpBot := scrollNode.Bounds[1] + scrollNode.Bounds[3]
+
+	checkPartialNineVisible := func(step string) {
+		t.Helper()
+		visible := 0
+		for i := range densePartialRows * densePartialCols {
+			n := w.Find(fmt.Sprintf("root/scroll/card%d", i))
+			if n == nil {
+				t.Fatalf("%s: missing card%d", step, i)
+			}
+			top, bot := n.Bounds[1], n.Bounds[1]+n.Bounds[3]
+			if bot > vpTop && top < vpBot {
+				visible++
+			}
+			row := i / densePartialCols
+			switch row {
+			case 0:
+				if !(top < vpTop && bot > vpTop) {
+					t.Fatalf("%s: top row card%d bounds=[%v,%v] not partially clipped at vpTop=%v", step, i, top, bot, vpTop)
+				}
+			case 1:
+				if !(top >= vpTop && bot <= vpBot) {
+					t.Fatalf("%s: mid row card%d bounds=[%v,%v] not fully inside [%v,%v]", step, i, top, bot, vpTop, vpBot)
+				}
+			case 2:
+				if !(top < vpBot && bot > vpBot) {
+					t.Fatalf("%s: bottom row card%d bounds=[%v,%v] not partially clipped at vpBot=%v", step, i, top, bot, vpBot)
+				}
+			default:
+				if top < vpBot {
+					t.Fatalf("%s: offscreen row %d card%d top=%v intruded above vpBot=%v", step, row, i, top, vpBot)
+				}
+			}
+		}
+		if visible != 9 {
+			t.Fatalf("%s: visible panels = %d, want 9", step, visible)
+		}
+	}
+
+	if err := w.Scroll("root/scroll", densePartialInitScroll); err != nil {
+		t.Fatal(err)
+	}
+	checkPartialNineVisible("init_140")
+	if err := w.Scroll("root/scroll", 12); err != nil {
+		t.Fatal(err)
+	}
+	checkPartialNineVisible("oscillate_+12")
+	if err := w.Scroll("root/scroll", -12); err != nil {
+		t.Fatal(err)
+	}
+	checkPartialNineVisible("oscillate_-12")
+	for step := range densePartialSteps {
+		if err := w.Scroll("root/scroll", 4); err != nil {
+			t.Fatal(err)
+		}
+		checkPartialNineVisible(fmt.Sprintf("down_step_%d", step+1))
+	}
+
+	// Verify dataset characteristics: Sparse yields massive collinear compression; Saw stays dense.
+	sparse := densePartialValues(10080, 0, 0, false)
+	saw := densePartialValues(10080, 0, 0, true)
+	ts := times(t0, 5*time.Minute, 10080)
+	recSparse, _, _ := render(t, Area("sp", S("s0", sparse)).XTime(ts).Curve(Monotone).Gradient(), 460, 320, drawState{index: -1})
+	recSaw, _, _ := render(t, Area("sw", S("s0", saw)).XTime(ts).Curve(Monotone).Gradient(), 460, 320, drawState{index: -1})
+	sparseCmds := len(recSparse.of("stroke")[0].cmds)
+	sawCmds := len(recSaw.of("stroke")[0].cmds)
+	if sparseCmds >= 200 {
+		t.Fatalf("expected sparse 10,080 dataset to compress well below 200 cmds, got %d", sparseCmds)
+	}
+	if sawCmds != 10080 {
+		t.Fatalf("expected saw 10,080 dataset to retain all 10,080 line cmds, got %d", sawCmds)
+	}
+}

@@ -1638,7 +1638,6 @@ func TestCopyFromAncestorReselectionAndInherit(t *testing.T) {
 		t.Fatalf("Case 2 ClipMasks = %+v, want [dst0, copiedSrc0(Parent=0)]", dst.ClipMasks)
 	}
 	var qMasks []int32
-	curMask = dst.current().MaskIndex
 	curMask = -1
 	for _, c := range dst.Cmds {
 		switch c.Kind {

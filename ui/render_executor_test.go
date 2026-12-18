@@ -14,10 +14,6 @@ import (
 
 type observingExecutor func(renderSubmission, *gpu.RenderTiming) renderReceipt
 
-func (observingExecutor) render(s renderSubmission, timing *gpu.RenderTiming) renderReceipt {
-	return inlineRenderExecutor{}.render(s, timing)
-}
-
 func (run observingExecutor) submit(s renderSubmission, timing *gpu.RenderTiming) bool {
 	receipt := run(s, timing)
 	s.window.applyRenderReceipt(receipt, s.ownFrame)

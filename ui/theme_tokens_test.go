@@ -544,6 +544,7 @@ func TestThemeWCAGAAContrastAndFillRoleSeparation(t *testing.T) {
 		{"dark", DarkTheme()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			th := tc.th
 			fgColors := []struct {
 				name  string

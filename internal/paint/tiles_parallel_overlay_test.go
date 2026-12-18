@@ -75,6 +75,15 @@ func testOverlayMid(sc *scratch, tag string) {
 	}
 }
 
+// Compile-time references for hooks invoked only from AST-instrumented overlay code.
+var _ = []any{
+	testOverlayCheckAppend,
+	testOverlayHit,
+	testOverlayAlwaysHit,
+	testOverlayFail,
+	testOverlayMid,
+}
+
 func resetOverlayStats() {
 	overlayGrowthViolations.Store(0)
 	overlayHookMu.Lock()

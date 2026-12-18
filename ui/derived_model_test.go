@@ -131,8 +131,8 @@ func TestDerivedModelContractsAndGuards(t *testing.T) {
 	type cleanComp struct {
 		ComponentBase
 		Observed
-		f *FilteredModel[dmItem]
-		s *SortedModel[dmItem]
+		_ *FilteredModel[dmItem]
+		_ *SortedModel[dmItem]
 	}
 	if !observedPropPlanFor(reflect.TypeFor[*cleanComp]()).skippable {
 		t.Fatal("Observed component holding *FilteredModel / *SortedModel must be skippable")
@@ -2365,7 +2365,6 @@ func TestDerivedModelChangeRingAndUnsubscribeLifecycle(t *testing.T) {
 type dmPtrItem struct {
 	id    string
 	score int
-	group int
 }
 
 func dmSubCount(src *valueSource) int {
@@ -6200,7 +6199,6 @@ func TestDerivedModelCallbackPanicInvalidatesAndResets(t *testing.T) {
 		}
 
 		// Incremental updates resume after the Reset.
-		logSeq = c.notifier.logSeq
 		h.Run(func(*App) { m.SetByKey("b", dmItem{id: "b", score: 50}) })
 		noErrors(t, h)
 		if got := presentedNode(h, "root/keys").text; got != "new,c,a,b" {

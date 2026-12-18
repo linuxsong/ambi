@@ -283,7 +283,7 @@ func (b *builder) paintNodeBody(sc *scene.Scene, n *node, opacity float32) {
 	}
 	// Opacity fades the subtree as a composited group; opacity from
 	// enclosing lifted parents or scrim fades still scales direct draws.
-	own, group := float32(1), float32(1)
+	own := float32(1)
 	switch {
 	case dyn.animOpacity >= 0:
 		own = dyn.animOpacity
@@ -292,7 +292,7 @@ func (b *builder) paintNodeBody(sc *scene.Scene, n *node, opacity float32) {
 	case s.set[0]&sOpacity != 0:
 		own = s.opacity
 	}
-	group = own
+	group := own
 	fadeScrim := moving && n.layer != nil && n.layer.scrim
 	if moving && !fadeScrim {
 		group *= fx.alpha

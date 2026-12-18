@@ -237,7 +237,7 @@ func TestKeyedState(t *testing.T) {
 }
 
 func TestKeyedStateScopeAndRelease(t *testing.T) {
-	type st struct{ n int }
+	type st struct{ _ int } // non-zero size so distinct allocations have distinct addresses
 	var inChild, inRoot *st
 	c := newView(func(cx *Cx) Element {
 		inChild = KeyedState[st](cx, "s")

@@ -200,7 +200,7 @@ func (s *latencyStats) percentile(p uint64) string {
 		return "-"
 	}
 	rank := (s.count*p + 99) / 100
-	for i, n := range s.bins {
+	for i, n := range &s.bins {
 		if rank <= n {
 			if i == len(s.bins)-1 {
 				return ">=100ms"

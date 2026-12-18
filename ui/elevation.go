@@ -281,7 +281,7 @@ func (b *builder) emitBoxShadow(sc *scene.Scene, n *node, radii [4]float32, sh B
 
 //go:noinline
 func (b *builder) paintElevatedNode(sc *scene.Scene, n *node, s *Style, dyn paintNodeDyn, fadeScrim bool, fxAlpha, ls, opacity float32) {
-	hasDynBg := false
+	var hasDynBg bool
 	declStyle := s
 	if b.f.colorTargets != nil {
 		if target, ok := b.f.colorTargets[n]; ok {

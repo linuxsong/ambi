@@ -319,11 +319,6 @@ func textStyleFields(e *TextElement, disabled bool) stateFields {
 	return fields
 }
 
-func (b *builder) resolveTextStyle(e *TextElement, n *node, st *elemState) Style {
-	s, _ := b.resolveTextStyleWithMask(e, n, st)
-	return s
-}
-
 func (b *builder) resolveTextStyleWithMask(e *TextElement, n *node, st *elemState) (Style, uint64) {
 	if p, ok := b.w.paintStyles[n.id]; ok {
 		same := p.source.attrs != nil && p.source.attrs.textSource == e

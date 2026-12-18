@@ -19,7 +19,7 @@ func (comparableTestFetcher) FetchImage(context.Context, string) (io.ReadCloser,
 }
 
 type nonComparableTestFetcher struct {
-	fn func()
+	_ func()
 }
 
 func (nonComparableTestFetcher) FetchImage(context.Context, string) (io.ReadCloser, error) {

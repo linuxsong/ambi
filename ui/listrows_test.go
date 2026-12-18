@@ -295,7 +295,7 @@ func TestVariableListAnchorOnResize(t *testing.T) {
 	})
 	h := headless(t, v)
 	vlMust(t, h.Scroll("root/list", 3000))
-	first, last := vlVisible(h, items)
+	first, _ := vlVisible(h, items)
 	id := "root/list/" + rowKey(items[first])
 	before := vlBounds(t, h, id)
 	if h.Find("root/list/"+rowKey(items[first-1])) == nil {
@@ -306,7 +306,7 @@ func TestVariableListAnchorOnResize(t *testing.T) {
 	if got := vlBounds(t, h, id); got[1] != before[1] {
 		t.Fatalf("first visible row moved: %v -> %v", before, got)
 	}
-	_, last = vlVisible(h, items)
+	_, last := vlVisible(h, items)
 	if b := vlBounds(t, h, "root/list/"+rowKey(items[last-1])); b[3] != vlHeight(items[last-1].id)+30 {
 		t.Fatalf("row not re-measured: %v", b)
 	}

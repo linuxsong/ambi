@@ -12,7 +12,7 @@ import "slices"
 // only, whatever the number of their siblings.
 
 // pathTodo returns the positions in c.views of c's inner builds, in tree
-// order, when reusing c can rebuild the paths to them (see pathTo): c's
+// order, when reusing c can rebuild the paths to them (see pathToTopology): c's
 // subtree is the presented frame's, under the same parent (see canKeepView).
 func (b *builder) pathTodo(c *viewBuildCache, parent *node) ([]int, bool) {
 	if c.root == nil || (c.radio != nil && (c.radio.dep.used || len(c.radio.errs) != 0)) || !b.canKeepView(c, parent) || (c.hasFlag(viewBuildHasImages) && c.imageEpoch != imageResizes.Load()) {
@@ -69,20 +69,10 @@ func (b *builder) pathTodo(c *viewBuildCache, parent *node) ([]int, bool) {
 	return todo, true
 }
 
-// pathTo reports whether the path from c's root to that of d, an inner build
-// of c, can be rebuilt: d is the build of its view, within c alone, and its
-// root is the presented frame's, at its recorded index under a parent from
+// pathToTopology reports whether the path from c's root to that of d, an inner
+// build of c, can be rebuilt: d is the build of its view, within c alone, and
+// its root is the presented frame's, at its recorded index under a parent from
 // which the path up to c's root has pathNodes only.
-func (b *builder) pathTo(c, d *viewBuildCache) bool {
-	if !b.pathToTopology(c, d) {
-		return false
-	}
-	if s, ok := d.component.(*forEachSlot); ok {
-		return b.forEachSourceMatches(s)
-	}
-	return true
-}
-
 func (b *builder) pathToTopology(c, d *viewBuildCache) bool {
 	if _, ok := d.component.(*forEachSlot); ok {
 		return b.forEachPathToTopology(c, d)

@@ -935,7 +935,7 @@ func verifyEditsEqual(a, b *editState) bool {
 	// Completion items are immutable snapshots and can contain Info functions;
 	// DeepEqual would call unchanged function-bearing values unequal.
 	x.cmp.items, y.cmp.items = nil, nil
-	return reflect.DeepEqual(x, y) && len(a.cmp.items) == len(b.cmp.items) &&
+	return reflect.DeepEqual(x, y) && len(a.cmp.items) == len(b.cmp.items) && //nolint:govet // deepequalerrors: verifies editState snapshot equality across frames
 		reflect.ValueOf(a.cmp.items).Pointer() == reflect.ValueOf(b.cmp.items).Pointer()
 }
 

@@ -118,7 +118,8 @@ func TestScriptPropagatesExitAndStopsOnSIGTERM(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd = exec.Command(script, "-out", filepath.Join(tmp, "runs"))
-	cmd.Env = append(env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	env = append(env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Env = env
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

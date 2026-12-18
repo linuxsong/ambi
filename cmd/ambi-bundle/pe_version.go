@@ -117,13 +117,14 @@ func utf16Value(s string) []byte {
 // Every version block starts with its byte length, value length, value
 // type and UTF-16 key. The value and each child start on a DWORD boundary.
 func versionBlock(key string, valueType uint16, value []byte, children ...[]byte) []byte {
-	b := make([]byte, 6)
 	length := len(value)
 	if valueType == 1 {
 		length /= 2 // text length counts UTF-16 units including NUL
 	}
-	littleEndian.PutUint16(b[2:], uint16(length))
-	littleEndian.PutUint16(b[4:], valueType)
+	var b []byte
+	b = littleEndian.AppendUint16(b, 0) // filled below with total byte length
+	b = littleEndian.AppendUint16(b, uint16(length))
+	b = littleEndian.AppendUint16(b, valueType)
 	b = append(b, utf16Value(key)...)
 	if len(value) != 0 {
 		b = append(alignDWORD(b), value...)

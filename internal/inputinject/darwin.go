@@ -173,8 +173,8 @@ func attrText(el uintptr, name string) string {
 	if !mac.stringGet(v, buf[:], len(buf), 0x08000100) {
 		return ""
 	}
-	for i, c := range buf {
-		if c == 0 {
+	for i := range buf {
+		if buf[i] == 0 {
 			return string(buf[:i])
 		}
 	}

@@ -56,7 +56,7 @@ func TestObservedSkipRejectsPromotedMarkers(t *testing.T) {
 	}
 	type mixed struct {
 		Value[int]
-		label string
+		_ string
 	}
 	if isObservableKeyedStateType(reflect.TypeFor[mixed]()) || isObservableKeyedStateType(reflect.TypeFor[observedMixedState]()) {
 		t.Error("promoted marker bypassed the KeyedState field audit")

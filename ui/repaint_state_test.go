@@ -420,6 +420,19 @@ func snapshotRepaintFrame(f *frame) repaintFrameSnapshot {
 	return s
 }
 
+func sameSnapshotMap[K, V comparable](a, b map[K]V) bool {
+	return (a == nil) == (b == nil) && maps.Equal(a, b)
+}
+
+func sameSnapshotSlice[E comparable](a, b []E) bool {
+	return (a == nil) == (b == nil) && slices.Equal(a, b)
+}
+
+func sameNodeIndex(a, b nodeIndex) bool {
+	return a.n == b.n && a.dropped == b.dropped &&
+		sameSnapshotMap(a.base, b.base) && sameSnapshotMap(a.over, b.over)
+}
+
 func assertRepaintSnapshot(t *testing.T, s repaintFrameSnapshot) {
 	t.Helper()
 	f := s.original
@@ -427,15 +440,16 @@ func assertRepaintSnapshot(t *testing.T, s repaintFrameSnapshot) {
 		t.Error(err)
 	}
 	sem, _ := json.Marshal(f.sem)
-	if !slices.Equal(sem, s.semantic) || !reflect.DeepEqual(f.paintOverrides, s.copy.paintOverrides) ||
-		!reflect.DeepEqual(f.colorTargets, s.copy.colorTargets) || !reflect.DeepEqual(f.byID, s.copy.byID) ||
-		!reflect.DeepEqual(f.paintTextColors, s.copy.paintTextColors) || !reflect.DeepEqual(f.textColorLayers, s.copy.textColorLayers) ||
-		!reflect.DeepEqual(f.refs, s.copy.refs) || !slices.Equal(f.paintLiveSources, s.copy.paintLiveSources) {
+	if !slices.Equal(sem, s.semantic) || !sameSnapshotMap(f.paintOverrides, s.copy.paintOverrides) ||
+		!sameSnapshotMap(f.colorTargets, s.copy.colorTargets) || !sameNodeIndex(f.byID, s.copy.byID) ||
+		!sameSnapshotMap(f.paintTextColors, s.copy.paintTextColors) || !sameSnapshotMap(f.textColorLayers, s.copy.textColorLayers) ||
+		!sameSnapshotMap(f.refs, s.copy.refs) || !slices.Equal(f.paintLiveSources, s.copy.paintLiveSources) {
 		t.Error("later frames changed a retained frame's semantic/index/paint state")
 	}
 	for n, want := range s.nodes {
 		got := repaintNodeSnapshot{n.up, n.children, [2]subtreeFlags{n.sub, n.below}, n.style, n.ts, n.nodeFrame}
-		if !reflect.DeepEqual(got, want) {
+		if got.up != want.up || !sameSnapshotSlice(got.children, want.children) || got.sub != want.sub ||
+			got.style != want.style || got.text != want.text || !reflect.DeepEqual(got.frame, want.frame) {
 			t.Errorf("later frames mutated retained node %q", n.id)
 		}
 	}

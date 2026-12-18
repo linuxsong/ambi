@@ -117,7 +117,8 @@ func cellTexts(m *market) []string {
 	s := make([]string, cellCount)
 	s[cellClock] = formatMillis(m.clock)
 	for side := range m.books {
-		for k, l := range m.books[side] {
+		for k := range m.books[side] {
+			l := &m.books[side][k]
 			s[bookCell(side, k, levelPrice)] = formatPrice(l.price)
 			s[bookCell(side, k, levelSize)] = formatCount(l.size)
 			s[bookCell(side, k, levelTotal)] = formatCount(l.total)
@@ -151,7 +152,8 @@ func checkShown(t *testing.T, h *ui.Headless, m *market) {
 	want := map[string]string{"ws/header/clock": formatMillis(m.clock),
 		"ws/body/book/spread/last": formatPrice(m.last)}
 	for side, ids := range [][levels]string{sideAsks: askIDs, sideBids: bidIDs} {
-		for k, l := range m.books[side] {
+		for k := range m.books[side] {
+			l := &m.books[side][k]
 			row := "ws/body/book/" + ids[k] + "/"
 			want[row+"price"], want[row+"size"], want[row+"total"] = formatPrice(l.price), formatCount(l.size), formatCount(l.total)
 		}

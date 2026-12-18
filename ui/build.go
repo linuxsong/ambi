@@ -1056,6 +1056,7 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 		return w.buildPassUncheckedWithPending(final, noNodeReuse, buildPostCommit)
 	}
 	shadow := w.verificationClone()
+	defer shadow.discardPaths()
 	shadow.builtinTextMenus = slices.Clone(w.builtinTextMenus)
 	shadow.builtinTextMenusSynced = true
 	w.verify = newVerifyPass()

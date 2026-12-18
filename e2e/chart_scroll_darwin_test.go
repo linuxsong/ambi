@@ -715,9 +715,9 @@ func runDarwinChartScrollChild() error {
 							sp.name, yStart, minY, maxY)
 						return
 					}
-					if bHits != total || bMiss != 0 || bFall != 0 || kHits == 0 || kMiss == 0 || kHits >= total || scans == 0 {
-						runErrCh <- fmt.Errorf("%s partial clip expected full bounds hits, partial gradient key misses & non-zero scans, got total=%d bHit=%d kHit=%d kMiss=%d kTotal=%d scans=%d",
-							sp.name, total, bHits, kHits, kMiss, kTotal, scans)
+					if bHits != total || kHits != total || bMiss != 0 || bFall != 0 || kMiss != 0 || kFall != 0 || scans != 0 {
+						runErrCh <- fmt.Errorf("%s partial clip expected 100%% bounds & key hits with 0 misses, 0 fallbacks & 0 scans, got total=%d bHit=%d kHit=%d bMiss=%d bFb=%d kMiss=%d kFb=%d scans=%d",
+							sp.name, total, bHits, kHits, bMiss, bFall, kMiss, kFall, scans)
 						return
 					}
 				}
@@ -766,8 +766,8 @@ func runDarwinChartScrollChild() error {
 					runErrCh <- fmt.Errorf("%s expected >=99.9%% scan reduction, got %.2f%%", res.spec.name, scanRedPct)
 					return
 				}
-				if res.spec.expectPartialClip && scanRedPct < 80.0 {
-					runErrCh <- fmt.Errorf("%s expected >=80%% scan reduction, got %.2f%%", res.spec.name, scanRedPct)
+				if res.spec.expectPartialClip && scanRedPct < 99.9 {
+					runErrCh <- fmt.Errorf("%s expected >=99.9%% scan reduction, got %.2f%%", res.spec.name, scanRedPct)
 					return
 				}
 			}

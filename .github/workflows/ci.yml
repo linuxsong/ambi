@@ -21,6 +21,72 @@ defaults:
     shell: bash
 
 jobs:
+  lint:
+    name: Incremental golangci-lint and structcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.3'
+      - name: Install golangci-lint v2.16.0
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL -o "$tmp/golangci-lint.tar.gz" \
+            https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz
+          echo "9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758  $tmp/golangci-lint.tar.gz" | sha256sum --check
+          tar -xzf "$tmp/golangci-lint.tar.gz" -C "$tmp"
+          bin_dir="$(go env GOPATH)/bin"
+          mkdir -p "$bin_dir"
+          install -m 0755 "$tmp/golangci-lint-2.16.0-linux-amd64/golangci-lint" "$bin_dir/golangci-lint"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          "$bin_dir/golangci-lint" --version
+      - name: Incremental golangci-lint and structcheck
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          base=""
+          case "$EVENT_NAME" in
+            pull_request)
+              base="$PR_BASE_SHA"
+              ;;
+            push)
+              if [[ -n "$PUSH_BEFORE_SHA" && ! "$PUSH_BEFORE_SHA" =~ ^0+$ ]] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+                base="$PUSH_BEFORE_SHA"
+              elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+                base=$(git rev-parse --verify HEAD~1)
+              fi
+              ;;
+            *)
+              if git rev-parse --verify origin/main >/dev/null 2>&1; then
+                mb=$(git merge-base origin/main HEAD 2>/dev/null || true)
+                head_sha=$(git rev-parse HEAD)
+                if [[ -n "$mb" && "$mb" != "$head_sha" ]]; then
+                  base="$mb"
+                elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+                  base=$(git rev-parse --verify HEAD~1)
+                fi
+              elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+                base=$(git rev-parse --verify HEAD~1)
+              fi
+              ;;
+          esac
+          if [[ -z "$base" ]]; then
+            echo "lint: initial commit or no incremental base revision; skipping"
+            exit 0
+          fi
+          echo "lint: incremental base revision $base"
+          golangci-lint run --new-from-rev="$base" ./...
+          golangci-lint run --build-tags=ambi_metrics --new-from-rev="$base" ./...
+          go run ./internal/cmd/structcheck --base-rev "$base"
+
   check:
     name: Vet, non-ui race tests, incremental verify, import rules
     runs-on: ubuntu-24.04

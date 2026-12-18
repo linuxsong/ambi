@@ -22,13 +22,76 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 	scripts/check-docs.sh
 	(cd ui && go run ../internal/gen/stylegen -check -out style_gen.go)
 	go vet ./...
+	resolve_lint_base() {
+		if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1 || ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+			return 1
+		fi
+		if [[ -n ${AMBI_LINT_BASE:-} ]]; then
+			local base_sha
+			if ! base_sha=$(git merge-base "$AMBI_LINT_BASE" HEAD 2>/dev/null); then
+				echo "check.sh: invalid AMBI_LINT_BASE=$AMBI_LINT_BASE" >&2
+				return 2
+			fi
+			printf '%s\n' "$base_sha"
+			return 0
+		fi
+		local cand base_sha
+		for cand in origin/main main origin/master master; do
+			if git rev-parse --verify "${cand}^{commit}" >/dev/null 2>&1; then
+				if base_sha=$(git merge-base "$cand" HEAD 2>/dev/null); then
+					printf '%s\n' "$base_sha"
+					return 0
+				fi
+			fi
+		done
+		return 1
+	}
+	run_incremental_lint() {
+		if [[ -n ${AMBI_CHECK_SKIP_LINT:-} ]]; then
+			return 0
+		fi
+		local lint_base="" base_rc=0
+		lint_base=$(resolve_lint_base) || base_rc=$?
+		if [[ $base_rc -eq 2 ]]; then
+			return 1
+		fi
+		if [[ $base_rc -ne 0 || -z $lint_base ]]; then
+			echo "check.sh: skipping incremental lint (no git base ref found)"
+			return 0
+		fi
+
+		local lint_bin="" tool_msg=""
+		if [[ -x scripts/lint-diff.sh ]]; then
+			if lint_bin=$(scripts/lint-diff.sh --check-tool 2>&1); then
+				if [[ -n ${AMBI_CHECK_LINT_ALL:-} ]]; then
+					"$lint_bin" run --new-from-rev="$lint_base" ./...
+					"$lint_bin" run --build-tags=ambi_metrics --new-from-rev="$lint_base" ./...
+					go run ./internal/cmd/structcheck --base-rev "$lint_base"
+				else
+					scripts/lint-diff.sh --new-from-rev "$lint_base"
+				fi
+				return 0
+			fi
+			tool_msg=$lint_bin
+		else
+			tool_msg="scripts/lint-diff.sh not executable"
+		fi
+
+		if [[ -n ${AMBI_CHECK_REQUIRE_LINT:-} ]]; then
+			echo "check.sh: incremental linter check failed ($tool_msg)" >&2
+			return 1
+		fi
+		echo "check.sh: skipping golangci-lint ($tool_msg); running structcheck only (set AMBI_CHECK_REQUIRE_LINT=1 to require)" >&2
+		go run ./internal/cmd/structcheck --base-rev "$lint_base"
+	}
+	run_incremental_lint
 	run_gotest() {
 		(
 			# Keep offline unit tests hermetic and Go test cache reusable across
 			# changing host/sandbox proxy ports and ephemeral CA cert paths (D2096).
 			# Also strip check.sh matrix mode switches so unit tests invoking check.sh
 			# do not inherit CI split flags.
-			unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy SSL_CERT_FILE SSL_CERT_DIR AMBI_CHECK_SKIP_MATRIX AMBI_CHECK_ONLY_MATRIX AMBI_CHECK_TARGETS AMBI_CHECK_SKIP_UI_RACE AMBI_TEST_SHARD_SLICE
+			unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy SSL_CERT_FILE SSL_CERT_DIR AMBI_CHECK_SKIP_MATRIX AMBI_CHECK_ONLY_MATRIX AMBI_CHECK_TARGETS AMBI_CHECK_SKIP_UI_RACE AMBI_CHECK_SKIP_LINT AMBI_CHECK_REQUIRE_LINT AMBI_CHECK_LINT_ALL AMBI_LINT_BASE AMBI_TEST_SHARD_SLICE
 			scripts/test.sh gotest "$@"
 		)
 	}

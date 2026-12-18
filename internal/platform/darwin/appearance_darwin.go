@@ -295,8 +295,10 @@ func observeAppearance(_ objc.ID, _ objc.SEL, keyPath, _, _ objc.ID, _ uintptr) 
 		if !isMainThread() {
 			return
 		}
+		platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 		theApp.Post(theApp.handleAppearanceOrPrefsChange)
 	case voiceOverKeyPath:
+		platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 		if isMainThread() {
 			theApp.refreshVoiceOverEnabled()
 			theApp.Post(theApp.checkSystemPreferencesChanged)
@@ -324,6 +326,7 @@ func (a *app) checkSystemPreferencesChanged() {
 	if a.prefsChanged == nil {
 		return
 	}
+	platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 	next := a.SystemPreferences()
 	if !a.hasLastPref || next != a.lastPrefSnap {
 		a.lastPrefSnap = next

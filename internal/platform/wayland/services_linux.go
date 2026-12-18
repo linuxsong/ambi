@@ -95,6 +95,7 @@ func (p *Platform) notifyPrefsChanged() {
 	if p.prefsChanged == nil {
 		return
 	}
+	platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 	next := p.SystemPreferences()
 	if !p.hasLastPref || next != p.lastPrefSnap {
 		p.lastPrefSnap = next

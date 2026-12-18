@@ -791,12 +791,7 @@ func (f *frame) layerHasOwnedPopupList(layer, focusNode *node, includeLayerContr
 		if n.list != nil && n.list.popupMode && f.popupListOwnedBy(layer, n, focusNode, includeLayerControls) {
 			return true
 		}
-		for _, c := range n.children {
-			if walk(c) {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(n.children, walk)
 	}
 	return walk(layer)
 }

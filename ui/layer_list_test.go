@@ -10,6 +10,7 @@ import (
 )
 
 func inLayerListModes(t *testing.T, test func(t *testing.T, headless func(*testing.T, View) *Headless)) {
+	t.Helper()
 	for _, verify := range []bool{false, true} {
 		name := "plain"
 		if verify {
@@ -17,6 +18,7 @@ func inLayerListModes(t *testing.T, test func(t *testing.T, headless func(*testi
 		}
 		t.Run(name, func(t *testing.T) {
 			test(t, func(t *testing.T, v View) *Headless {
+				t.Helper()
 				h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 640, verifyIncremental: verify})
 				t.Cleanup(h.Close)
 				return h
@@ -47,6 +49,7 @@ func TestLayerListVirtualizationFixedAndVariableHeight(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+				t.Helper()
 				selected := -1
 				var trigRef Ref
 				listID := "root/trig/opts"
@@ -188,6 +191,7 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+					t.Helper()
 					open := true
 					selected := 1
 					items := makeLayerListItems(40)
@@ -387,6 +391,7 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 
 	t.Run("sibling-search-preedit-multiselect", func(t *testing.T) {
 		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			t.Helper()
 			query := ""
 			sel := &Selection{}
 			items := makeLayerListItems(30)
@@ -465,6 +470,7 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 
 	t.Run("outside-unrelated-focus-clears", func(t *testing.T) {
 		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			t.Helper()
 			items := makeLayerListItems(5)
 			v := newView(func(cx *Cx) Element {
 				layer := Anchored(List("opts", Slice(items, func(s string) string { return s }), func(_ *Cx, item string, _ int) Element {
@@ -488,6 +494,7 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 
 	t.Run("untriggered-popover-and-modal-blocked", func(t *testing.T) {
 		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			t.Helper()
 			items := makeLayerListItems(5)
 			phase := 0 // 0: untriggered Popover, 1: untriggered Anchored in Div, 2: modal-blocked Popover
 			v := newView(func(cx *Cx) Element {
@@ -567,6 +574,7 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 
 	t.Run("explicit-full-owner-cross-container-and-sibling-button", func(t *testing.T) {
 		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			t.Helper()
 			items := makeLayerListItems(6)
 			selected := 1
 			var trigRef Ref
@@ -638,6 +646,7 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 
 	t.Run("modal-popup-active-descendant-and-isolation", func(t *testing.T) {
 		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			t.Helper()
 			items := makeLayerListItems(5)
 			mode := 0 // 0: background only, 1: modal Dialog, 2: modal Sheet (FocusOnOpen false), 3: nested inner Dialog over outer modal
 			v := newView(func(cx *Cx) Element {
@@ -752,6 +761,7 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+					t.Helper()
 					items := makeLayerListItems(5)
 					var trigRef Ref
 					v := newView(func(cx *Cx) Element {
@@ -793,6 +803,7 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 
 	t.Run("popup-chrome-and-empty-area-preserves-focus", func(t *testing.T) {
 		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			t.Helper()
 			var emptyItems []string
 			var trigRef Ref
 			const trigID = "root/trig"
@@ -868,6 +879,7 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 
 func TestLayerListKeyboardFocusTargetAndModalSheet(t *testing.T) {
 	inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+		t.Helper()
 		items := []string{"One", "Two"}
 		v := newView(func(cx *Cx) Element {
 			return Div().ID("root").Width(640).Height(640).
@@ -900,6 +912,7 @@ func TestLayerListKeyboardFocusTargetAndModalSheet(t *testing.T) {
 func TestLayerListSemanticsListBoxAndOption(t *testing.T) {
 	t.Run("text-collection-and-live-binding", func(t *testing.T) {
 		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			t.Helper()
 			badge := Value[string]{value: "new"}
 			items := []string{"Alpha", "Beta"}
 			v := newView(func(cx *Cx) Element {
@@ -934,6 +947,7 @@ func TestLayerListSemanticsListBoxAndOption(t *testing.T) {
 
 	t.Run("option-count-virtualized-sectioned-and-inert-dynamic", func(t *testing.T) {
 		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			t.Helper()
 			// 1. 100-item virtualized selectable RoleListBox reports Count=100 on realized RoleOptions.
 			items100 := makeLayerListItems(100)
 			// 2. 25-item sectioned RoleListBox (header every 5 items -> 5 headers + 20 options) excludes headers from Count=20.

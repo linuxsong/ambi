@@ -1,14 +1,9 @@
 package ui
 
 import (
-	"errors"
-	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -145,12 +140,11 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	p := Point{e.X, e.Y}
 	w.interact.pointerMods = Modifiers(e.Mods)
 	defer func() { w.interact.pointerMods = 0 }()
-	var downHit, downRegionNode *node
-	var downRegion windowRegion
+	var downPlan pointerDownPlan
 	if e.Kind == platform.PointerDown {
-		downHit, downRegion, downRegionNode = f.windowHit(p)
-		if w.hostDownCaptureConflict(f, downHit, downRegion, downRegionNode, e, p) {
-			w.dismissLayers(downHit, p, e.Button == platform.ButtonLeft)
+		downPlan = w.planPointerDown(f, p, e)
+		if downPlan.hostConflict {
+			w.dismissLayers(downPlan.hit, p, e.Button)
 			return
 		}
 	}
@@ -240,220 +234,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			}
 		}
 	case platform.PointerDown:
-		w.cancelTextClick()
-		primary := e.Button == platform.ButtonLeft
-		if primary {
-			w.interact.primary.gesture.suppressPress = false
-			w.interact.primary.gesture.linkPressID = ""
-		}
-		hit, region, regionNode := downHit, downRegion, downRegionNode
-		w.updateHoverHit(f, hit)
-		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
-			return
-		}
-		w.hideTooltip()
-		suppress := w.dismissLayers(hit, p, primary)
-		// OnDismiss can open a modal and cancel the press on this stack.
-		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f && w.presented.blocked(hit) {
-			return
-		}
-		if primary {
-			w.interact.primary.gesture.suppressPress = suppress
-		}
-		if w.titleBar != nil {
-			if e.Button == platform.ButtonLeft {
-				w.titleBar.moveArmed = false
-			}
-			if region != windowDrag || w.interact.primary.gesture.suppressPress || e.Button != platform.ButtonLeft {
-				w.titleBar.firstPress = time.Time{}
-			}
-		}
-		if region == windowControl {
-			if e.Button == platform.ButtonLeft {
-				w.cancelDrag()
-				w.capturePress(regionNode)
-			}
-			return
-		}
-		if e.Button == platform.ButtonRight {
-			var fallback *node
-			for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
-				if n.menuOpener == menuOpenerBlockedTab {
-					return
-				}
-				if n.hasContextMenu() {
-					n.onContextMenu(w.nodeContext(n), p.X, p.Y)
-					w.afterHandler(n.owner, causeEvent, n.id)
-					return
-				}
-				if fallback == nil && n.hasBuiltinSelectableMenu() {
-					fallback = n
-				}
-				if n.kind == kindWebView && w.compositedHostForwarder(n) != nil {
-					break
-				}
-				if region == windowDrag && (n == regionNode || n.layer != nil || n.kind == kindWebView) {
-					break
-				}
-			}
-			if fallback != nil {
-				w.openSelectableTextMenu(fallback, p, false)
-				return
-			}
-			if fwd := w.compositedHostForwarder(hit); fwd != nil {
-				origSt := w.hosts[hit.id]
-				if hit.focusable && hit.id != "" {
-					w.leavePreedit(hit.id)
-					w.setFocus(hit.id, false)
-				}
-				w.forwardHostPointerDown(f, hit, e, p, origSt, true)
-				return
-			}
-			if region == windowDrag {
-				w.titleBarPress(e, p)
-			}
-			return
-		}
-		if region == windowDrag && !w.interact.primary.gesture.suppressPress {
-			w.titleBarPress(e, p)
-			return
-		}
-		if hit == nil {
-			return
-		}
-		if e.Button == platform.ButtonMiddle {
-			w.interact.middlePress = ""
-			if t := target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }); t != nil {
-				w.interact.middlePress = t.id
-				return
-			}
-			if !w.interact.primary.gesture.suppressPress {
-				w.forwardHostPointerDown(f, hit, e, p, nil, false)
-			}
-			return
-		}
-		if e.Button != platform.ButtonLeft {
-			return
-		}
-		if n, axis := f.scrollbarAt(hit, p, true); n != nil {
-			g := f.window(n)
-			q, vis := g.unmap(p), g.visible() // in n's space
-			var grab float32
-			if axis == scrollbarVertical {
-				th := n.thumb(vis)
-				grab = th.Height / 2
-				if th.Contains(q) {
-					grab = q.Y - th.Y
-				}
-			} else {
-				th := n.hThumb(vis)
-				grab = th.Width / 2
-				if th.Contains(q) {
-					grab = q.X - th.X
-				}
-			}
-			w.interact.nextToken++
-			w.interact.scroll = scrollbarDragState{
-				token:      w.interact.nextToken,
-				id:         n.id,
-				grab:       grab,
-				horizontal: axis == scrollbarHorizontal,
-			}
-			w.dragScrollbar(f, n, p)
-			return
-		}
-		linkText := f.richLinkParent(hit)
-		wasFocused := w.focus
-		fn := target(f, hit, func(n *node) bool { return n.focusable && n.id != "" })
-		if fn == hit && linkText != nil && linkText.selectable && e.Clicks >= 2 {
-			fn = linkText
-		}
-		if fn != nil {
-			w.leavePreedit(fn.id)
-			// The title's activation moves focus after saving where it was.
-			if fn.menuOpener != menuOpenerBarTitle {
-				w.setFocus(fn.id, false)
-			}
-		} else if c := labelTarget(f, hit); c != nil {
-			w.leavePreedit(c.id)
-			w.setFocus(c.id, false)
-		} else if card := webDialogOf(f, hit); card != nil {
-			// A press on a WebView's built-in dialog or the page under it
-			// moves focus into the dialog.
-			if fo := f.byID.get(w.focus); fo == nil || !f.contains(card, fo) {
-				if t := webDialogFocus(f, card); t != nil {
-					w.leavePreedit(t.id)
-					w.setFocus(t.id, false)
-				}
-			}
-		} else if fo := f.byID.get(w.focus); fo != nil && !f.contains(fo, hit) && !f.inToast(hit) {
-			// Toasts do not take focus, and clicking them keeps it.
-			w.leavePreedit("")
-			w.setFocus("", false)
-		}
-		if w.focus != wasFocused {
-			w.refAsk.userMovedFocus()
-		}
-		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
-			return
-		}
-		t := target(f, hit, pointerPressTarget)
-		if t == hit && linkText != nil {
-			if linkText.selectable && e.Clicks >= 2 {
-				t = linkText
-			} else if e.Clicks == 1 && !w.interact.primary.gesture.suppressPress {
-				w.interact.primary.gesture.linkPressID, w.interact.primary.gesture.linkPressAt = t.id, p
-			}
-		}
-		w.armDrag(hit, t, p)
-		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
-			return
-		}
-		if t == nil {
-			if !w.interact.primary.gesture.suppressPress {
-				w.forwardHostPointerDown(f, hit, e, p, nil, false)
-			}
-			return
-		}
-		if t.isBusy() {
-			return
-		}
-		tok := w.capturePress(t)
-		if d := w.interact.dnd; d != nil && !d.active && !d.external {
-			d.pressID, d.pressToken = t.id, tok
-		}
-		if t.onDrag != nil {
-			w.drag(t, DragStart, p)
-			if !w.canContinueGesture(tok) || w.presented != f {
-				return
-			}
-		}
-		if t.selectable {
-			w.setSelectionOwner(t.id)
-			w.interact.selectUnit = selectUnit{}
-			w.textPointer(t, p, e.Mods&platform.ModShift != 0)
-			if e.Clicks >= 2 {
-				w.interact.selectUnit = w.textSelection(t).selectClicks(e.Clicks, true, false)
-				w.interact.selectUnit.token = tok
-				w.interact.selectUnit.id = t.id
-			}
-			if t.hasTextClick() && t == hit && !w.interact.primary.gesture.suppressPress && e.Clicks == 1 && e.Mods == 0 {
-				w.beginTextClick(t, p, tok)
-			}
-		}
-		if t.kind == kindTextField {
-			w.setSelectionOwner("")
-			w.fieldPointer(t, p, e.Mods&platform.ModShift != 0)
-			w.interact.selectUnit = selectUnit{}
-			if ed := w.fieldEdit(t); ed != nil {
-				if e.Clicks >= 2 && t.tf != nil {
-					w.interact.selectUnit = ed.selectClicks(e.Clicks, t.tf.multiline, t.tf.secure)
-					w.interact.selectUnit.token = tok
-					w.interact.selectUnit.id = t.id
-				}
-				w.requestAreaCaret(t, ed, 0)
-			}
-		}
+		w.executePointerDown(f, p, e, downPlan)
 	case platform.PointerUp:
 		w.pointerUp(f, p, e, true)
 	case platform.PointerLeave:
@@ -859,1119 +640,436 @@ func (w *windowRuntime) dragScrollbar(f *frame, n *node, p Point) {
 	}
 }
 
-// press runs the default Agent/AX action. A collection can open an item
-// independently of the selection made by clicking it.
-func (w *windowRuntime) press(n *node) error {
-	if w.dismissForActivation(n) {
-		return nil
-	}
-	if n.hasTextClick() {
-		w.cancelTextClick()
-		anchor := w.textClickAnchor(n, nil)
-		center := anchor.Center()
-		w.runTextClick(n, TextClickEvent{X: center.X, Y: center.Y, Anchor: anchor})
-		return nil
-	}
-	if l, i := n.liveCollectionItem(); l != nil {
-		if i < 0 {
-			return errGridItemGone
-		}
-		if l.activate != nil {
-			l.activate(w.nodeContext(n), i)
-			w.afterHandler(n.owner, causeEvent, n.id)
-			return nil
-		}
-	}
-	return w.activate(n)
+type pointerDownKind uint8
+
+const (
+	downNone pointerDownKind = iota
+	downWindowControl
+	downRightBlocked
+	downRightContextMenu
+	downRightSelectableMenu
+	downRightHostForward
+	downRightTitleBar
+	downMiddleTarget
+	downMiddleHostForward
+	downLeftScrollbar
+	downLeftElement
+	downLeftHostForward
+	downLeftPassive
+)
+
+type pointerDownPlan struct {
+	kind               pointerDownKind
+	hit                *node
+	region             windowRegion
+	regionNode         *node
+	target             *node
+	focusTarget        *node
+	webDialog          *node
+	linkText           *node
+	hostSt             *hostState
+	scrollAxis         scrollbarAxis
+	titleBarDrag       bool
+	focusCheckBarTitle bool
+	hostConflict       bool
 }
 
-// activate runs a node's click action.
-func (w *windowRuntime) activate(n *node) error {
-	if n.role == RoleRadio && n.checked == 1 {
-		return nil
-	}
-	owner := n.owner
-	var radioTarget radioSelectTarget
-	if n.role == RoleRadio {
-		if g := w.presented.radioGroup(n); g != nil {
-			owner = g.owner
-			radioTarget = w.presented.radioTarget(g.nodeBuild)
-		}
-	}
-	cx := w.targetContext(owner, n)
-	cx.radioTarget = radioTarget
-	barItem := false
-	if isMenuItemRole(n.role) && n.expanded == 0 {
-		barItem = w.menuItemChosen(n) // closes its menu before the item runs
-	}
-	if n.toggle != nil {
-		n.toggle(cx)
-	}
-	if n.onClick != nil {
-		n.onClick(cx)
-	}
-	var err error
-	if n.action != nil {
-		if act, ok := n.action.(builtinTextMenuAction); ok {
-			act.run(w)
-		} else if barItem {
-			err = w.dispatchMenuItem(n.action)
-		} else {
-			err = w.dispatch(n, n.action)
-		}
-		if err != nil {
-			w.app.reportError(err)
-		} else if t, ok := n.action.(thenCall); ok && t.then != nil {
-			t.then(cx) // a Dialog's OnDismiss
-		}
-	}
-	w.afterHandler(owner, causeEvent, n.id)
-	return err
+func (w *windowRuntime) pointerDownAborted(f *frame, btn platform.MouseButton) bool {
+	return w.inputRevoked() || w.buttonCanceled(btn) || w.presented != f
 }
 
-// setNodeExpanded changes an expandable node through the same action as
-// its disclosure control.
-func (w *windowRuntime) setNodeExpanded(n *node, open bool) error {
-	if (n.expanded == 2) == open {
-		return nil
+// planPointerDown performs read-only hit classification, route arbitration,
+// and host capture conflict detection before pointerBody mutates pointer or
+// hover state.
+func (w *windowRuntime) planPointerDown(f *frame, p Point, e platform.PointerEvent) pointerDownPlan {
+	hit, region, regionNode := f.windowHit(p)
+	plan := pointerDownPlan{
+		hit:        hit,
+		region:     region,
+		regionNode: regionNode,
 	}
-	if n.hasTextClick() {
-		return w.press(n)
+	if region == windowControl {
+		plan.kind = downWindowControl
+		return plan
 	}
-	if w.dismissForActivation(n) {
-		return nil
+	if e.Button == platform.ButtonRight {
+		return w.planRightPointerDown(f, plan)
 	}
-	if list, index := n.collectionItem(); list != nil && list.tree != nil {
-		list.tree.expand(w.nodeContext(n), index, open)
-		w.afterHandler(n.owner, causeEvent, n.id)
-		return nil
+	if region == windowDrag {
+		plan.titleBarDrag = true
 	}
-	return w.activate(n)
-}
-
-// dispatch delivers an action along the ancestor chain starting at from,
-// then to application-level handlers.
-func (w *windowRuntime) dispatch(from *node, call ActionCall) error {
-	if call == nil {
-		return errors.New("ui: missing action")
+	if hit == nil {
+		return plan
 	}
-	if a, ok := call.(*Action); ok && a.actionMeta() == nil {
-		return errors.New("ui: invalid action")
-	}
-	name := call.actionName()
-	callMeta := actionMetaOfCall(call)
-	for n := from; n != nil; n = w.presented.parent(n) {
-		for _, h := range n.handlers {
-			if h.name == name && (callMeta == nil || h.meta == nil || h.meta == callMeta) {
-				err := h.run(w.targetContext(n.owner, from), call.actionArg())
-				w.afterHandler(n.owner, causeAction, name)
-				return err
-			}
-		}
-	}
-	if h, ok := w.app.handlers[name]; ok && (callMeta == nil || h.meta == nil || h.meta == callMeta) {
-		err := h.run(w.targetContext(w.root, from), call.actionArg())
-		w.afterHandler(w.root, causeAction, name)
-		return err
-	}
-	return ErrNoHandler{Action: name}
-}
-
-func (w *windowRuntime) focusedNode() *node {
-	if w.presented == nil {
-		return nil
-	}
-	if n := w.presented.byID.get(w.focus); n != nil && !n.isHidden() && !w.presented.blocked(n) {
-		return n
-	}
-	return nil
-}
-
-func (w *windowRuntime) dispatchFromFocus(call ActionCall, _ *node) error {
-	from := w.focusedNode()
-	if from == nil {
-		from = w.rootElement()
-	}
-	return w.dispatch(from, call)
-}
-
-// dispatchIndirect delivers an action that no element triggered (key
-// bindings, menu items, Agent invoke) from from. While a modal (either an
-// in-window modal layer or a cross-window modal) is active, it runs only if it
-// is handled inside the modal scope or bound to one of the modal's elements, so
-// shortcuts, menu bars, and Agents cannot escape into blocked content or
-// unrelated App-level handlers.
-func (w *windowRuntime) dispatchIndirect(from *node, call ActionCall) error {
-	if err := w.checkIndirect(from, call); err != nil {
-		return err
-	}
-	return w.dispatch(from, call)
-}
-
-func (w *windowRuntime) checkIndirect(from *node, call ActionCall) error {
-	name := call.actionName()
-	if w.isModalBlocked() {
-		return errModalBlocked{name}
-	}
-	crossModal := w.app.activeAppModal() != nil || w.modality != WindowModalityNone
-	if w.presented == nil {
-		if crossModal {
-			return errModalBlocked{name}
-		}
-		return nil
-	}
-	scope := w.presented.modal
-	if scope == nil && crossModal {
-		scope = w.presented.root
-	}
-	if scope != nil && !w.modalExposes(scope, from, name, actionMetaOfCall(call)) {
-		return errModalBlocked{name}
-	}
-	return nil
-}
-
-// errModalBlocked reports an indirect action withheld by a modal.
-type errModalBlocked struct{ action string }
-
-func (e errModalBlocked) Error() string {
-	return "ui: action " + e.action + " is not available while a modal dialog is shown"
-}
-
-func (w *windowRuntime) modalExposes(m, from *node, name string, callMeta *actionMeta) bool {
-	for n := from; n != nil; n = w.presented.parent(n) {
-		for _, h := range n.handlers {
-			if h.name == name && (callMeta == nil || h.meta == nil || h.meta == callMeta) {
-				return w.presented.contains(m, n) || w.presented.boundInMeta(m, name, callMeta)
-			}
-		}
-	}
-	if h, ok := w.app.handlers[name]; ok && (callMeta == nil || h.meta == nil || h.meta == callMeta) {
-		return w.presented.boundInMeta(m, name, callMeta)
-	}
-	return true // no handler: dispatch reports it
-}
-
-// Anchored layers are painted under the window root. Only their logical
-// parent chain can establish membership in an interactive modal scope.
-func (f *frame) boundInMeta(scope *node, name string, callMeta *actionMeta) bool {
-	if boundInSubtree(scope, name, callMeta) {
-		return true
-	}
-	for _, layer := range f.root.children {
-		if layer.layer == nil {
-			continue
-		}
-		for p := f.parent(layer); canExposeAction(p); p = f.parent(p) {
-			if p == scope {
-				if boundInSubtree(layer, name, callMeta) {
-					return true
-				}
-				break
-			}
-		}
-	}
-	return false
-}
-
-func canExposeAction(n *node) bool {
-	return n != nil && !n.isHidden() && !n.disabled && !n.isBusy() && (n.layer == nil || !n.layer.passThrough)
-}
-
-// boundIn reports whether an element in n's subtree triggers action name.
-func boundIn(n *node, name string) bool {
-	return boundInSubtree(n, name, nil)
-}
-
-func boundInSubtree(n *node, name string, callMeta *actionMeta) bool {
-	if !canExposeAction(n) {
-		return false
-	}
-	if n.action != nil && n.action.actionName() == name {
-		if m := actionMetaOfCall(n.action); callMeta == nil || m == nil || m == callMeta {
-			return true
-		}
-	}
-	for _, c := range n.children {
-		if c.layer == nil && boundInSubtree(c, name, callMeta) {
-			return true
-		}
-	}
-	return false
-}
-
-// rootElement is the dispatch origin when nothing has focus: the node of the
-// root view's element (or the window node when empty).
-func (w *windowRuntime) rootElement() *node {
-	if w.presented == nil {
-		return nil
-	}
-	if m := w.presented.modal; m != nil {
-		return m
-	}
-	if r := w.presented.root; len(r.children) > 0 {
-		return r.children[0]
-	}
-	return w.presented.root
-}
-
-// focusSemantic handles Agent/AX focus on a built item or control.
-func (w *windowRuntime) focusSemantic(n *node) error {
-	if !n.semanticFocusable() {
-		return errors.New("element is not focusable")
-	}
-	if n.focusesRow {
-		for row := w.presented.parent(n); row != nil; row = w.presented.parent(row) {
-			if l, _ := row.collectionItem(); l != nil {
-				n = row
-				break
-			}
-		}
-	}
-	switch l, i := n.liveCollectionItem(); {
-	case l != nil && l.grid != nil:
-		if i < 0 {
-			return errGridItemGone
-		}
-		if l.gridPick(w.nodeContext(n), i, n.gridItemKey(), pickMove, true) {
-			return nil
-		}
-		if _, i := n.liveCollectionItem(); i < 0 {
-			return errGridItemGone // dropped by a blur callback
-		}
-	case l != nil:
-		if i < 0 {
-			return errGridItemGone
-		}
-		if w.setFocus(l.id, true) {
-			l, i = n.liveCollectionItem()
-			if l == nil || i < 0 {
-				return errGridItemGone // dropped by a blur callback
-			}
-			l.moveTo(w.nodeContext(n), i, pickOnly)
-			w.afterHandler(n.owner, causeEvent, n.id)
-			return nil
-		}
-	case w.setFocus(n.id, true):
-		return nil
-	}
-	return errors.New("focus is held by IME composition")
-}
-
-func (w *windowRuntime) runInternalCommit(runSafeExit func() bool, fn func()) {
-	w.clearIdleIMEPending()
-	w.commitPhase = phaseInternal
-	drained, finished := false, false
-	defer func() {
-		if !drained {
-			w.finishDrainPostCommit(0)
-		}
-		if !finished && !w.inInputDispatch() && !w.producingFrame && !w.building && w.inputExitPhase == inputExitIdle {
-			w.clearDeferredSafeExitState()
-		}
-	}()
-	fn()
-	drained = true
-	w.drainPostCommit()
-	finished = true
-	if runSafeExit != nil && !runSafeExit() {
-		return
-	}
-	if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
-		w.runInputSafeExit()
-	} else if len(w.waiters) != 0 {
-		w.resolveWaiters()
-	}
-}
-
-// setFocus moves focus; IME composition blocks moving focus elsewhere.
-func (w *windowRuntime) setFocus(id string, keyboard bool) bool {
-	if w.building {
-		return w.setFocusCore(id, keyboard, true)
-	}
-	if w.commitPhase != phaseIdle {
-		return w.setFocusCore(id, keyboard, false)
-	}
-	var ok bool
-	w.runInternalCommit(nil, func() {
-		ok = w.setFocusCore(id, keyboard, false)
-	})
-	return ok
-}
-
-//go:noinline
-func discardPostCommitEvents() *[]postCommitEvent {
-	var discard []postCommitEvent
-	return &discard
-}
-
-func (w *windowRuntime) setFocusCore(id string, keyboard bool, inBuild bool) bool {
-	if w.rechecking {
-		return false
-	}
-	w.verifyMutation()
-	if id == w.focus {
-		w.focusWant = "" // the latest request wins
-		if keyboard && id != "" {
-			w.revealFocus = true // scrolled into view at the next commit
-		}
-		wasVisible := w.focusVisible
-		w.focusVisible = w.focusVisible || keyboard
-		if w.revealFocus && wasVisible && !w.building && !inBuild && w.commitPhase&phasePrePublish == 0 && !w.needsFrame && w.focusAsked == "" && w.presented != nil && (w.app == nil || !w.app.values.hasPendingDerived()) && !w.refAsk.pending() {
-			if n := w.presented.byID.get(id); n != nil {
-				w.revealFocus = false
-				w.scrollIntoView(n)
-				return true
-			}
-		}
-		if w.revealFocus && !w.building && !inBuild && w.commitPhase&phasePrePublish == 0 {
-			w.revealFocus = false
-			w.scrollCommands = append(w.scrollCommands, scrollCommand{id: id, kind: scrollCommandReveal, keyboard: true})
-			w.markDirty()
-		} else if !wasVisible && w.focusVisible || w.revealFocus {
-			w.markDirty()
-		}
-		return true
-	}
-	if w.composing {
-		return false
-	}
-	draining := !inBuild && w.commitPhaseKind() == phaseDraining
-	if draining && w.postCommitFocusDepth >= maxPostCommitFocusDepth {
-		// Do not let attachRef replay a rejected move on the next build.
-		if n := w.presentedRef(w.refAsk.focus); n != nil && n.id == id {
-			w.refAsk.clearFocus()
-		}
-		if !w.focusDepthWarned() {
-			w.markFocusDepthWarned()
-			w.enqueuePostCommitError(fmt.Errorf("ui: Focus reentrancy depth exceeded %d while draining post-commit callbacks; ignoring move to %q", maxPostCommitFocusDepth, id))
-		}
-		return false
-	}
-	if f := w.presented; f != nil && id != "" && f.blocked(f.byID.get(id)) {
-		w.focusWant = id // applied at the next frame if the modal is gone then
-		w.markDirty()
-		return false
-	}
-	w.focusWant = "" // the latest request wins
-	if keyboard && id != "" {
-		w.revealFocus = true // scrolled into view at the next commit
-	}
-	if draining {
-		w.postCommitFocusDepth++
-	}
-	dst := w.postCommitTarget(inBuild)
-	if dst == nil {
-		dst = discardPostCommitEvents()
-	}
-	if keyboard && w.presented != nil {
-		// Tab, cx.Focus, Agents and accessibility moving focus outside a
-		// popup close it, as a click outside does (D057), except Popover.
-		w.enqueueDismissFromFocus(w.presented.byID.get(id), dst)
-	}
-	prev := w.focusedNode()
-	w.leaveDateSegmentTo(prev, id, dst)
-	// Focus moving into the field's own menu is not a blur: the menu's Paste
-	// must find the text as the user left it.
-	if prev != nil && prev.kind == kindTextField && prev.tf.number != nil && !prev.tf.readOnly && !prev.disabled &&
-		!onOrIn(id, joinID(prev.id, "menu")) {
-		w.numberCommitTo(prev, dst) // on blur
-	}
-	if prev != nil && prev.kind == kindTextField && prev.tf.onBlur != nil && !prev.tf.readOnly && !prev.disabled &&
-		!onOrIn(id, joinID(prev.id, "menu")) {
-		*dst = append(*dst, postCommitEvent{
-			kind:   postCommitFocusBlur,
-			id:     prev.id,
-			owner:  prev.owner,
-			dir:    prev.ts.layoutDirection,
-			th:     w.nodeTheme(prev),
-			onBlur: prev.tf.onBlur,
-		})
-	}
-	// Focus coming back from the element's own popup menu (a text field's
-	// Copy) finds the field as the menu left it: selection and undo kept.
-	back := id != "" && onOrIn(w.focus, joinID(id, "menu"))
-	if prev != nil && prev.tf != nil && prev.tf.combo != nil {
-		prev.tf.combo.state.close()
-	}
-	w.setFocusID(id)
-	w.focusVisible = keyboard
-	if isEditor(prev) {
-		if st := w.states[prev.id]; st != nil && st.edit != nil {
-			w.closeCompletion(prev, st.edit)
-		}
-	}
-	if id != "" && !back {
-		if n := w.focusedNode(); n != nil && n.kind == kindTextField {
-			if ed := w.fieldEdit(n); ed != nil {
-				if isEditor(n) {
-					w.prepareFocusCompletion(n, ed, dst)
-				}
-			}
-		}
-	}
-	w.markDirty()
-	return true
-}
-
-func (w *windowRuntime) requestFocus(id string) { w.setFocus(id, true) }
-
-// focusState is the window's focus at some point: the focused ID, the one
-// before it and whether the ring shows.
-type focusState struct {
-	focus, before string
-	visible       bool
-}
-
-// modalReturn is where focus returns when a modal closes.
-type modalReturn struct {
-	modal, focus string
-	visible      bool
-}
-
-// commitModalFocus returns the focus to where it was when a modal that has
-// closed appeared, if the focus was lost with it (APG dialog pattern), and
-// remembers where it is when a modal appears; at is the focus at the start
-// of the commit. A Dialog or an Overlay closed by a button gives the focus
-// back to the element that opened it.
-func (w *windowRuntime) commitModalFocus(f *frame, newModal bool, at focusState) {
-	// Each Popover gets a fresh layer on a full build. Apply Escape's modal
-	// scope to pointer and non-pointer light dismissal, leaving menus alone.
-	if f.modal != nil {
-		for _, root := range f.root.children[1:] {
-			if a := root.layer; a != nil && a.popover && f.blocked(root) {
-				a.noBackdropDismiss = true
-			}
-		}
-	}
-
-	back, fallback := modalReturn{}, ""
-	var closed []string // modals closed in this commit
-	for len(w.modalFocus) > 0 {
-		top := w.modalFocus[len(w.modalFocus)-1]
-		if m := f.byID.get(top.modal); m != nil && m.modal && !m.isHidden() {
-			break
-		}
-		w.modalFocus = w.modalFocus[:len(w.modalFocus)-1]
-		closed = append(closed, top.modal)
-		if n := f.byID.get(top.focus); back.focus == "" && n != nil && n.focusable && !n.isHidden() && !n.disabled {
-			if f.blocked(n) {
-				// Under a modal that appeared meanwhile: it returns
-				// there when that one closes.
-				fallback = top.focus
-			} else {
-				back = top
-			}
-		}
-	}
-	if back.focus != "" && w.focus == "" {
-		w.setFocusID(back.focus)
-		w.focusVisible = back.visible
-		w.markDirty()
-	}
-	if !newModal || f.modal.id == "" {
-		return
-	}
-	saved := ""
-	for _, id := range [...]string{at.focus, at.before, fallback} {
-		// An element of a modal that closed meanwhile (a dialog replaced
-		// by another) is gone for good; one merely absent may come back.
-		inClosed := slices.ContainsFunc(closed, func(m string) bool { return onOrIn(id, m) })
-		if n := f.byID.get(id); id != "" && !inClosed && (n == nil || !f.contains(f.modal, n)) {
-			saved = id
-			break
-		}
-	}
-	w.modalFocus = append(w.modalFocus, modalReturn{modal: f.modal.id, focus: saved, visible: at.visible})
-}
-
-func (w *windowRuntime) moveFocus(delta int) {
-	f := w.presented
-	if f == nil {
-		return
-	}
-	// After the move: closing a popup on the way may ask for focus too.
-	defer w.refAsk.userMovedFocus()
-	if cell := f.gridCellOf(f.byID.get(w.focus), f.modal); cell != nil {
-		w.moveGridTab(cell, delta)
-		return
-	}
-	list := f.focusOrderWith(w.toolbarFocus)
-	if len(list) == 0 {
-		return
-	}
-	if fo := f.byID.get(w.focus); fo != nil {
-		// Tab cycles inside a WebView's built-in dialog.
-		if card := webDialogOf(f, fo); card != nil && f.contains(card, fo) {
-			inside := list[:0]
-			for _, n := range list {
-				if f.contains(card, n) {
-					inside = append(inside, n)
-				}
-			}
-			if list = inside; len(list) == 0 {
-				return
-			}
-		}
-	}
-	idx := -1
-	for i, n := range list {
-		if n.id == w.focus {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		if g := f.rovingTabOwner(f.byID.get(w.focus)); g != nil {
-			// Focus is on a non-stop item inside a roving group (e.g. an
-			// unselected radio): Tab moves on from the group's stop.
-			idx = slices.IndexFunc(list, func(n *node) bool { return f.rovingTabOwner(n) == g })
-		}
-	}
-	if !w.app.effectiveFullKeyboardAccess() {
-		start := idx
-		if start < 0 {
-			if delta > 0 {
-				start = len(list) - 1
-			} else {
-				start = 0
-			}
-		}
-		for step := 1; step <= len(list); step++ {
-			cand := (start + step*delta + len(list)) % len(list)
-			if partialKeyboardFocusTarget(list[cand]) {
-				w.moveFocusTo(list[cand])
-				return
-			}
-		}
-		return
-	}
-	switch {
-	case idx < 0 && delta > 0:
-		idx = 0
-	case idx < 0:
-		idx = len(list) - 1
+	switch e.Button {
+	case platform.ButtonMiddle:
+		return w.planMiddlePointerDown(f, plan)
+	case platform.ButtonLeft:
+		return w.planLeftPointerDown(f, p, e.Clicks, plan)
 	default:
-		idx = (idx + delta + len(list)) % len(list)
-	}
-	w.moveFocusTo(list[idx])
-}
-
-func (w *windowRuntime) focusTargetValid(id string) bool {
-	f := w.presented
-	if f == nil || id == "" {
-		return false
-	}
-	n := f.byID.get(id)
-	return n != nil && n.takesFocus() && !n.isHidden() && !f.blocked(n)
-}
-
-func (w *windowRuntime) moveFocusTo(target *node) {
-	if target == nil {
-		return
-	}
-	if target.id == w.focus {
-		w.setFocus(target.id, true)
-		return
-	}
-	if w.rechecking || w.composing {
-		return
-	}
-	if f := w.presented; f != nil && f.blocked(target) {
-		w.setFocus(target.id, true)
-		return
-	}
-	if w.presented != nil {
-		if w.commitPhase == phaseIdle && !w.building {
-			w.runInternalCommit(func() bool {
-				return w.closed || !w.focusTargetValid(target.id)
-			}, func() {
-				w.enqueueDismissFromFocus(target, &w.postCommit)
-			})
-		} else if dst := w.postCommitTarget(w.building); dst != nil {
-			w.enqueueDismissFromFocus(target, dst)
-		}
-	}
-	if w.closed || !w.focusTargetValid(target.id) {
-		return
-	}
-	w.setFocus(target.id, true)
-}
-
-func partialKeyboardFocusTarget(n *node) bool {
-	if n == nil {
-		return false
-	}
-	if n.tf != nil || n.kind == kindWebView || n.list != nil {
-		return true
-	}
-	switch n.role {
-	case RoleTextField, RoleSearchBox, RoleSpinButton, RoleList, RoleTable, RoleTree, RoleGrid:
-		return true
-	}
-	return false
-}
-
-func toKeyEvent(e platform.KeyEvent) KeyEvent {
-	return KeyEvent{Key: KeyName(e.Key), Text: e.Text, Mods: Modifiers(e.Mods), Repeat: e.Repeat}
-}
-
-// editableTextInputKey reports whether a field should keep the key for
-// text input. Some platforms deliver the text separately from the key.
-func editableTextInputKey(e platform.KeyEvent) bool {
-	if e.Mods&(platform.ModCmd|platform.ModCtrl) != 0 {
-		return false
-	}
-	if e.Mods&^platform.ModShift == 0 {
-		if e.Key == string(KeySpace) {
-			return true
-		}
-		r, size := utf8.DecodeRuneInString(e.Key)
-		if size == len(e.Key) && r != utf8.RuneError && unicode.IsPrint(r) {
-			return true
-		}
-	}
-	// Alt shortcuts can carry layout text even when only Option types it.
-	return e.TextInputCandidate && strings.IndexFunc(e.Text, unicode.IsPrint) >= 0
-}
-
-// keyRecorder returns the focused element or ancestor that records
-// keystrokes (DivElement.RecordKeys), not past a modal, or nil.
-func (w *windowRuntime) keyRecorder() *node {
-	for n := w.focusedNode(); n != nil && !w.presented.blocked(n); n = w.presented.parent(n) {
-		if n.recordKeys != nil && !n.disabled {
-			return n
-		}
-	}
-	return nil
-}
-
-// syncKeyCapture tells the platform whether a recorder has focus, so that
-// it also delivers keys it would otherwise handle itself (macOS menu
-// shortcuts).
-func (w *windowRuntime) syncKeyCapture() {
-	if on := !w.isModalBlocked() && w.keyRecorder() != nil; on != w.keyCapture {
-		w.keyCapture = on
-		w.plat.SetKeyCapture(on)
+		return plan
 	}
 }
 
-// key handles a key press or release; it returns true when consumed.
-func (w *windowRuntime) key(pe platform.KeyEvent) bool {
-	if w.isClosingOrClosed() || w.presented == nil {
-		return false
-	}
-	if w.isModalBlocked() {
-		return true
-	}
-	if !w.canAcceptSyncInput() {
-		return pe.Down
-	}
-	scope := w.enterInputDispatch(pe.Down)
-	defer w.abortInputDispatch(scope)
-	handled := w.keyBody(pe)
-	w.finishInputDispatch(scope)
-	return handled
-}
-
-func (w *windowRuntime) keyBody(pe platform.KeyEvent) bool {
-	if w.isClosingOrClosed() || w.presented == nil {
-		return false
-	}
-	if pe.Down {
-		marks, ok := w.prepareDiscreteInput()
-		w.lockInputAfterFlush()
-		if !ok {
-			return !w.isClosingOrClosed() && w.presented != nil && (w.hidden || w.frozenTrayPanel() || w.isModalBlocked())
-		}
-		defer w.markDiscreteInput(marks)
-		w.metricKeyReclassify(pe)
-	}
-	if w.isModalBlocked() {
-		return true
-	}
-	if !pe.Down {
-		if fn := w.focusedNode(); fn != nil {
-			if fwd := w.compositedHostForwarder(fn); fwd != nil {
-				return fwd.HostKey(fn.id, pe)
-			}
-		}
-		return false
-	}
-	e := toKeyEvent(pe)
-	if e.Key == KeyEscape && e.Mods == 0 {
-		w.cancelTextClick()
-	}
-	fn := w.focusedNode()
-	if w.composing && e.Mods == 0 && fn != nil &&
-		(fn.kind == kindTextField || (fn.kind == kindWebView && w.hostIsComposited(platform.HostWebView))) {
-		switch e.Key {
-		case KeyEnter, KeyEscape, KeyUp, KeyDown, KeyPageUp, KeyPageDown:
-			// The input method owns confirmation, cancellation and candidate
-			// navigation before any menu, layer or scroll container sees the key.
-			return true
-		}
-	}
-	if rec := w.keyRecorder(); rec != nil {
-		// Recording a shortcut: every key goes to the recorder, nothing
-		// else sees it.
-		if !e.Repeat && validKey(e.Key) {
-			rec.recordKeys(w.nodeContext(rec), e.Keystroke())
-			w.afterHandler(rec.owner, causeEvent, rec.id)
-		}
-		return true
-	}
-	// The grid owns F2 and Tab in cell interaction, even in a multiline
-	// editor that would otherwise insert a tab. Escape reaches the child first.
-	if (e.Key == KeyF2 && e.Mods == 0) || (e.Key == KeyTab && e.Mods&^ModShift == 0) {
-		if cell := w.presented.gridCellOf(fn, w.presented.modal); cell != nil && (e.Key != KeyF2 || fn.list == nil || fn.list.grid == nil) {
-			if e.Key == KeyF2 {
-				w.setFocus(cell.attrs.collection.id, true)
-			} else if e.Mods == ModShift {
-				w.moveGridTab(cell, -1)
-			} else {
-				w.moveGridTab(cell, 1)
-			}
-			return true
-		}
-	}
-	if fn != nil && fn.kind == kindWebView && fn.wv.spec.Mode == platform.HostLive && w.supportsHost(platform.HostWebView) {
-		if webViewExitKey(e.Keystroke()) {
-			delta := 1
-			if e.Mods&ModShift != 0 {
-				delta = -1
-			}
-			w.moveFocus(delta)
-			return true
-		}
-		if e.Mods&(ModCmd|ModCtrl) == 0 {
-			if fwd := w.compositedHostForwarder(fn); fwd != nil {
-				if e.Key == KeyEscape && e.Mods == 0 {
-					if w.interact.dnd != nil && w.interact.dnd.active {
-						w.cancelDrag()
-						return true
-					}
-					if w.escapeMenuBar() || w.dismissTopLayer() {
-						return true
-					}
-				}
-				return fwd.HostKey(fn.id, pe)
-			}
-			return false
-		}
-	}
-	if e.Key == "escape" && e.Mods == 0 && w.interact.dnd != nil && !w.interact.dnd.external && w.interact.dnd.active {
-		w.cancelDrag()
-		return true
-	}
-	if e.Key == "escape" && e.Mods == 0 && (w.escapeSearch(fn) || w.escapeRangeCalendar(fn) || w.escapeMenuBar() || w.dismissTopLayer()) {
-		return true
-	}
-	if fn != nil && fn.kind == kindTextField && !fn.disabled {
-		if isEditor(fn) {
-			// While composing, keys the input method let through (macOS
-			// command chords, Edit menu actions) must not edit the text
-			// under the composition.
-			if !w.composing && w.editorKey(fn, e) {
-				return true
-			}
-		} else if w.editKey(fn, e) {
-			return true
-		}
-	}
-	if fn != nil && w.selectableTextKey(fn, e) {
-		return true
-	}
-	from := fn
-	if from == nil {
-		from = w.rootElement()
-	}
-	if (e.Key == "enter" || e.Key == "space") && e.Mods == 0 && fn != nil && fn.isBusy() &&
-		fn.kind != kindTextField && (fn.role == RoleButton || fn.activatable() || fn.hasTextClick()) {
-		return true
-	}
-	// The focused element and its ancestors first (as keydown bubbles in a
-	// browser), then the application's key bindings.
-	if w.bubbleKeyDown(from, e) {
-		return true
-	}
-	if e.Key == KeyF10 && e.Mods == 0 && w.menuBarFocus != nil {
-		// The application can bind F10 to an action in the content
-		// which had focus before the menu bar received it.
-		from = w.focusBeforeMenuBar()
-		if from == nil {
-			from = w.rootElement()
-		}
-	}
-	// Skip both shortcut sources without consuming the key: the platform
-	// delivers committed text only after an unhandled key press.
-	editable := fn != nil && fn.kind == kindTextField && !fn.disabled && !fn.tf.readOnly
-	if !editable || !editableTextInputKey(pe) {
-		keys := e.Keystroke()
-		for _, b := range w.app.bindings {
-			if b.keys == keys && w.dispatchKeyAction(from, b.call) {
-				return true
-			}
-		}
-		for _, b := range w.app.menuBindings {
-			if b.keys != keys {
-				continue
-			}
-			if b.edit != MenuItemRoleNone {
-				if w.runEditMenuRole(b.edit) {
-					return true
-				}
-			} else if w.dispatchKeyAction(from, b.call) {
-				return true
-			}
-		}
-	}
-	switch {
-	case e.Key == "tab" && e.Mods == 0:
-		w.leaveMenuBar()
-		w.moveFocus(1)
-		return true
-	case e.Key == "tab" && e.Mods == ModShift:
-		w.leaveMenuBar()
-		w.moveFocus(-1)
-		return true
-	case e.Key == KeyF10 && e.Mods == 0:
-		return !e.Repeat && w.toggleMenuBarFromKey(true)
-	case e.Key == "alt" && e.Mods == 0 && !e.Repeat:
-		// Backends deliver an isolated Alt gesture as a bare key press.
-		return w.toggleMenuBarFromKey(false)
-	case (e.Key == "enter" || e.Key == "space") && e.Mods == 0 && fn != nil && fn.keyActivatable():
-		if fn.hasTextClick() {
-			w.press(fn)
-		} else if !w.dismissForActivation(fn) {
-			w.activate(fn)
-		}
-		return true
-	case e.Key == "escape" && e.Mods == 0 && w.trayPanel != nil:
-		w.trayPanel.tray.ClosePanel()
-		return true
-	case e.Key == "escape" && fn != nil && fn.kind != kindWebView:
-		w.setFocus("", false)
-		return true
-	case fn != nil && ((e.Key == "f10" && e.Mods == ModShift) || (e.Key == "menu" && e.Mods == 0)):
-		return w.openContextMenu(fn)
-	case e.Mods == 0 && fn != nil && !fn.disabled && fn.kind != kindTextField && fn.kind != kindWebView && w.rovingArrow(fn, e.Key):
-		return true
-	case e.Mods == 0 && fn != nil && fn.kind != kindTextField && fn.kind != kindWebView:
-		return w.keyScroll(fn, e.Key)
-	}
-	if fwd := w.compositedHostForwarder(fn); fwd != nil {
-		return fwd.HostKey(fn.id, pe)
-	}
-	return false
-}
-
-func (w *windowRuntime) dispatchKeyAction(from *node, call ActionCall) bool {
-	err := w.dispatchIndirect(from, call)
-	if err != nil {
-		var nh ErrNoHandler
-		var mb errModalBlocked
-		if errors.As(err, &nh) || errors.As(err, &mb) {
-			return false
-		}
-		w.app.reportError(err)
-	}
-	return true
-}
-
-// findContextMenu returns the first node in n's subtree with an explicit or
-// widget context menu, ignoring fallback selectable-text menus.
-func findContextMenu(n *node) *node {
-	if n.isHidden() {
-		return nil
-	}
-	if n.hasContextMenu() {
-		return n
-	}
-	for _, c := range n.children {
-		if m := findContextMenu(c); m != nil {
-			return m
-		}
-	}
-	return nil
-}
-
-// openContextMenu runs the context menu handler of n or its nearest
-// ancestor with one, at n's center (keyboard, Agents).
-func (f *frame) contextMenuTarget(n *node) (target, anchor *node, ok bool) {
-	if row := menuRow(n); row != nil {
-		if m := findContextMenu(row); m != nil {
-			n = m
-		}
-	}
-	if n.menuOpener == menuOpenerTabList {
-		for _, tab := range n.children {
-			if tab.selected && !tab.isHidden() && tab.hasContextMenu() {
-				n = tab
-				break
-			}
-		}
-	}
+func (w *windowRuntime) planRightPointerDown(f *frame, plan pointerDownPlan) pointerDownPlan {
+	hit := plan.hit
 	var fallback *node
-	// Not past a modal: its ancestors are the content behind the dialog.
-	for m := n; m != nil && !f.blocked(m); m = f.parent(m) {
-		if m.menuOpener == menuOpenerBlockedTab {
-			return nil, nil, true
+	for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
+		if n.menuOpener == menuOpenerBlockedTab {
+			plan.kind = downRightBlocked
+			return plan
 		}
-		if m.hasContextMenu() {
-			return m, n, true
+		if n.hasContextMenu() {
+			plan.kind = downRightContextMenu
+			plan.target = n
+			return plan
 		}
-		if fallback == nil && m.hasBuiltinSelectableMenu() {
-			fallback = m
+		if fallback == nil && n.hasBuiltinSelectableMenu() {
+			fallback = n
+		}
+		if n.kind == kindWebView && w.compositedHostForwarder(n) != nil {
+			break
+		}
+		if plan.region == windowDrag && (n == plan.regionNode || n.layer != nil || n.kind == kindWebView) {
+			break
 		}
 	}
-	return fallback, n, fallback != nil
+	if fallback != nil {
+		plan.kind = downRightSelectableMenu
+		plan.target = fallback
+		return plan
+	}
+	if w.compositedHostForwarder(hit) != nil {
+		st := w.hosts[hit.id]
+		plan.kind = downRightHostForward
+		plan.hostSt = st
+		plan.hostConflict = w.hostCaptureHeldByOther(hit.id, st)
+		return plan
+	}
+	if plan.region == windowDrag {
+		plan.kind = downRightTitleBar
+	}
+	return plan
 }
 
-func (w *windowRuntime) openContextMenu(n *node) bool {
-	target, anchor, ok := w.presented.contextMenuTarget(n)
-	if !ok || target == nil {
-		return ok
+func (w *windowRuntime) planMiddlePointerDown(f *frame, plan pointerDownPlan) pointerDownPlan {
+	hit := plan.hit
+	if t := target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }); t != nil {
+		plan.kind = downMiddleTarget
+		plan.target = t
+		return plan
 	}
-	p := w.presented.windowBounds(anchor).Center()
-	if target.hasContextMenu() {
-		w.dismissFrom(target) // a new menu closes other popups (D057)
-		w.menuByKey = true
-		target.onContextMenu(w.nodeContext(target), p.X, p.Y)
-		w.menuByKey = false
-		w.afterHandler(target.owner, causeEvent, target.id)
+	if w.compositedHostForwarder(hit) != nil {
+		st := w.hosts[hit.id]
+		plan.kind = downMiddleHostForward
+		plan.hostSt = st
+		plan.hostConflict = w.hostCaptureHeldByOther(hit.id, st)
+	}
+	return plan
+}
+
+func (w *windowRuntime) planLeftPointerDown(f *frame, p Point, clicks int, plan pointerDownPlan) pointerDownPlan {
+	hit := plan.hit
+	if n, axis := f.scrollbarAt(hit, p, true); n != nil {
+		plan.kind = downLeftScrollbar
+		plan.target = n
+		plan.scrollAxis = axis
+		return plan
+	}
+	plan.linkText = f.richLinkParent(hit)
+	fn := target(f, hit, func(n *node) bool { return n.focusable && n.id != "" })
+	if fn == hit && plan.linkText != nil && plan.linkText.selectable && clicks >= 2 {
+		fn = plan.linkText
+	}
+	if fn != nil {
+		plan.focusTarget = fn
+		plan.focusCheckBarTitle = true
+	} else if c := labelTarget(f, hit); c != nil {
+		plan.focusTarget = c
+	} else if card := webDialogOf(f, hit); card != nil {
+		plan.webDialog = card
+	}
+	t := target(f, hit, pointerPressTarget)
+	if t == hit && plan.linkText != nil && plan.linkText.selectable && clicks >= 2 {
+		t = plan.linkText
+	}
+	if t != nil {
+		plan.kind = downLeftElement
+		plan.target = t
+		return plan
+	}
+	if w.compositedHostForwarder(hit) != nil {
+		st := w.hosts[hit.id]
+		plan.kind = downLeftHostForward
+		plan.hostSt = st
+		if !plan.titleBarDrag {
+			plan.hostConflict = w.hostCaptureHeldByOther(hit.id, st)
+		}
+		return plan
+	}
+	plan.kind = downLeftPassive
+	return plan
+}
+
+// executePointerDown commits hover, layer dismissal, focus, capture, and
+// dispatch from a precomputed non-conflicting pointerDownPlan.
+func (w *windowRuntime) executePointerDown(f *frame, p Point, e platform.PointerEvent, plan pointerDownPlan) {
+	w.cancelTextClick()
+	primary := e.Button == platform.ButtonLeft
+	if primary {
+		w.interact.primary.gesture.suppressPress = false
+		w.interact.primary.gesture.linkPressID = ""
+	}
+	hit := plan.hit
+	w.updateHoverHit(f, hit)
+	if w.pointerDownAborted(f, e.Button) {
+		return
+	}
+	w.hideTooltip()
+	suppress := w.dismissLayers(hit, p, e.Button)
+	// OnDismiss can open a modal, swap frames, or cancel the press on this stack.
+	if w.pointerDownAborted(f, e.Button) {
+		return
+	}
+	if primary {
+		w.interact.primary.gesture.suppressPress = suppress
+	}
+	w.resetTitleBarPressState(plan.region, primary)
+	if plan.kind == downWindowControl {
+		w.executeWindowControlPointerDown(f, e.Button, plan.regionNode, primary)
+		return
+	}
+	if w.executeRightPointerDown(f, p, e, plan) {
+		return
+	}
+	if plan.titleBarDrag && !w.interact.primary.gesture.suppressPress {
+		w.titleBarPress(e, p)
+		return
+	}
+	if e.Button == platform.ButtonMiddle {
+		w.interact.middlePress = ""
+	}
+	switch plan.kind {
+	case downNone:
+		return
+	case downMiddleTarget:
+		w.interact.middlePress = plan.target.id
+	case downMiddleHostForward:
+		if !w.interact.primary.gesture.suppressPress {
+			w.forwardHostPointerDown(f, hit, e, p, plan.hostSt)
+		}
+	case downLeftScrollbar:
+		w.startScrollbarDrag(f, p, plan.target, plan.scrollAxis)
+	case downLeftElement, downLeftHostForward, downLeftPassive:
+		w.executeLeftPointerTarget(f, p, e, plan)
+	default:
+		return
+	}
+}
+
+func (w *windowRuntime) resetTitleBarPressState(region windowRegion, primary bool) {
+	if w.titleBar == nil {
+		return
+	}
+	if primary {
+		w.titleBar.moveArmed = false
+	}
+	if region != windowDrag || w.interact.primary.gesture.suppressPress || !primary {
+		w.titleBar.firstPress = time.Time{}
+	}
+}
+
+func (w *windowRuntime) executeWindowControlPointerDown(f *frame, btn platform.MouseButton, regionNode *node, primary bool) {
+	if !primary {
+		return
+	}
+	w.cancelDrag()
+	if w.pointerDownAborted(f, btn) {
+		return
+	}
+	w.capturePress(regionNode)
+}
+
+func (w *windowRuntime) executeRightPointerDown(f *frame, p Point, e platform.PointerEvent, plan pointerDownPlan) bool {
+	switch plan.kind {
+	case downRightBlocked:
 		return true
+	case downRightContextMenu:
+		plan.target.onContextMenu(w.nodeContext(plan.target), p.X, p.Y)
+		w.afterHandler(plan.target.owner, causeEvent, plan.target.id)
+		return true
+	case downRightSelectableMenu:
+		w.openSelectableTextMenu(plan.target, p, false)
+		return true
+	case downRightHostForward:
+		w.executeRightHostForward(f, p, e, plan)
+		return true
+	case downRightTitleBar:
+		w.titleBarPress(e, p)
+		return true
+	default:
+		return false
 	}
-	w.openSelectableTextMenu(target, p, true)
-	return true
 }
 
-// menuRow returns the row of selectable List n whose menu the keyboard
-// opens: the selected row or, with Selection, the row the keyboard is on.
-func menuRow(n *node) *node {
-	l := n.list
-	if l == nil || !l.selectable {
-		return nil
+func (w *windowRuntime) executeRightHostForward(f *frame, p Point, e platform.PointerEvent, plan pointerDownPlan) {
+	hit := plan.hit
+	if w.compositedHostForwarder(hit) == nil {
+		return
 	}
-	for _, c := range n.children {
-		for _, row := range c.children {
-			if l.multi == nil && row.selected {
-				return row
-			}
-			if a := row.attrs; l.multi != nil && a != nil && a.row && a.index == l.cursorRow {
-				return row
-			}
+	if hit.focusable && hit.id != "" {
+		w.leavePreedit(hit.id)
+		if w.pointerDownAborted(f, e.Button) {
+			return
+		}
+		w.setFocus(hit.id, false)
+		if w.pointerDownAborted(f, e.Button) {
+			return
 		}
 	}
-	return nil
+	w.forwardHostPointerDown(f, hit, e, p, plan.hostSt)
 }
 
-// leaveDateSegment commits a segment's edit before changing focus.
-func (w *windowRuntime) leaveDateSegment(n *node, next string) {
-	w.leaveDateSegmentTo(n, next, nil)
+func (w *windowRuntime) startScrollbarDrag(f *frame, p Point, n *node, axis scrollbarAxis) {
+	g := f.window(n)
+	q, vis := g.unmap(p), g.visible() // in n's space
+	var grab float32
+	if axis == scrollbarVertical {
+		th := n.thumb(vis)
+		grab = th.Height / 2
+		if th.Contains(q) {
+			grab = q.Y - th.Y
+		}
+	} else {
+		th := n.hThumb(vis)
+		grab = th.Width / 2
+		if th.Contains(q) {
+			grab = q.X - th.X
+		}
+	}
+	w.interact.nextToken++
+	w.interact.scroll = scrollbarDragState{
+		token:      w.interact.nextToken,
+		id:         n.id,
+		grab:       grab,
+		horizontal: axis == scrollbarHorizontal,
+	}
+	w.dragScrollbar(f, n, p)
 }
 
-func (w *windowRuntime) leaveDateSegmentTo(n *node, next string, dst *[]postCommitEvent) {
-	if n != nil && n.attrs != nil && n.attrs.dateSegment != nil && !n.disabled {
-		n.attrs.dateSegment.leave(w.nodeContext(n), next, dst)
+func (w *windowRuntime) commitLeftPointerFocus(f *frame, btn platform.MouseButton, plan pointerDownPlan) bool {
+	wasFocused := w.focus
+	var focusID string
+	var moveFocus bool
+	switch {
+	case plan.focusTarget != nil:
+		w.leavePreedit(plan.focusTarget.id)
+		// The title's activation moves focus after saving where it was.
+		if !plan.focusCheckBarTitle || plan.focusTarget.menuOpener != menuOpenerBarTitle {
+			focusID, moveFocus = plan.focusTarget.id, true
+		}
+	case plan.webDialog != nil:
+		// A press on a WebView's built-in dialog or the page under it
+		// moves focus into the dialog.
+		if fo := f.byID.get(w.focus); fo == nil || !f.contains(plan.webDialog, fo) {
+			if wt := webDialogFocus(f, plan.webDialog); wt != nil {
+				w.leavePreedit(wt.id)
+				focusID, moveFocus = wt.id, true
+			}
+		}
+	default:
+		if fo := f.byID.get(w.focus); fo != nil && !f.contains(fo, plan.hit) && !f.inToast(plan.hit) {
+			// Toasts do not take focus, and clicking them keeps it.
+			w.leavePreedit("")
+			moveFocus = true
+		}
+	}
+	if w.pointerDownAborted(f, btn) {
+		if w.focus != wasFocused {
+			w.refAsk.userMovedFocus()
+		}
+		return false
+	}
+	if moveFocus {
+		w.setFocus(focusID, false)
+	}
+	if w.focus != wasFocused {
+		w.refAsk.userMovedFocus()
+	}
+	return !w.pointerDownAborted(f, btn)
+}
+
+func (w *windowRuntime) executeLeftPointerTarget(f *frame, p Point, e platform.PointerEvent, plan pointerDownPlan) {
+	if !w.commitLeftPointerFocus(f, e.Button, plan) {
+		return
+	}
+	hit, t := plan.hit, plan.target
+	if t != nil && t == hit && plan.linkText != nil && e.Clicks == 1 && !w.interact.primary.gesture.suppressPress {
+		w.interact.primary.gesture.linkPressID, w.interact.primary.gesture.linkPressAt = t.id, p
+	}
+	w.armDrag(hit, t, p)
+	if w.pointerDownAborted(f, e.Button) {
+		return
+	}
+	if plan.kind == downLeftHostForward {
+		if !w.interact.primary.gesture.suppressPress {
+			w.forwardHostPointerDown(f, hit, e, p, plan.hostSt)
+		}
+		return
+	}
+	if t == nil || t.isBusy() {
+		return
+	}
+	tok := w.capturePress(t)
+	if d := w.interact.dnd; d != nil && !d.active && !d.external {
+		d.pressID, d.pressToken = t.id, tok
+	}
+	if t.onDrag != nil {
+		w.drag(t, DragStart, p)
+		if !w.canContinueGesture(tok) || w.presented != f {
+			return
+		}
+	}
+	if t.selectable {
+		w.beginSelectablePointerSelection(t, hit, p, e, tok)
+	}
+	if t.kind == kindTextField {
+		w.beginTextFieldPointerSelection(t, p, e, tok)
 	}
 }
 
-// textInput delivers committed text (typing or IME commit).
-func (w *windowRuntime) textInput(s string) {
-	if w.isClosingOrClosed() {
-		return
+func (w *windowRuntime) beginSelectablePointerSelection(t, hit *node, p Point, e platform.PointerEvent, tok gestureToken) {
+	w.setSelectionOwner(t.id)
+	w.interact.selectUnit = selectUnit{}
+	w.textPointer(t, p, e.Mods&platform.ModShift != 0)
+	if e.Clicks >= 2 {
+		w.interact.selectUnit = w.textSelection(t).selectClicks(e.Clicks, true, false)
+		w.interact.selectUnit.token = tok
+		w.interact.selectUnit.id = t.id
 	}
-	if !w.canAcceptSyncInput() && !w.inNativeIMETransaction() {
-		w.enqueuePendingText(s)
-		return
+	if t.hasTextClick() && t == hit && !w.interact.primary.gesture.suppressPress && e.Clicks == 1 && e.Mods == 0 {
+		w.beginTextClick(t, p, tok)
 	}
-	scope := w.enterIMEInputDispatch()
-	defer w.abortInputDispatch(scope)
-	w.textInputBody(s)
-	w.finishInputDispatch(scope)
 }
 
-func (w *windowRuntime) textInputBody(s string) {
-	w.imeCommitPending = false
-	if w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() {
-		return
-	}
-	if w.composing && w.menuAfterIME != "" {
-		// A commit can also arrive without a preceding empty preedit.
-		w.clearComposition()
-		w.markDirty()
-		w.discreteInputPending = true
-	}
-	fn := w.focusedNode()
-	if fwd := w.compositedHostForwarder(fn); fwd != nil {
-		w.clearComposition()
-		fwd.HostIME(fn.id, platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: s})
-		return
-	}
-	if fn == nil || fn.kind != kindTextField || fn.disabled || fn.tf.readOnly {
-		return
-	}
-	if a := fn.attrs; a != nil && a.dateSegment != nil {
-		a.dateSegment.text(w.nodeContext(fn), s)
-		w.afterHandler(fn.owner, causeEvent, fn.id)
-		return
-	}
-	ed := w.fieldEdit(fn)
+func (w *windowRuntime) beginTextFieldPointerSelection(t *node, p Point, e platform.PointerEvent, tok gestureToken) {
+	w.setSelectionOwner("")
+	w.fieldPointer(t, p, e.Mods&platform.ModShift != 0)
+	w.interact.selectUnit = selectUnit{}
+	ed := w.fieldEdit(t)
 	if ed == nil {
 		return
 	}
-	s = sanitizeFor(fn, s)
-	if s == "" && !ed.hasSelection() {
-		return
+	if e.Clicks >= 2 && t.tf != nil {
+		w.interact.selectUnit = ed.selectClicks(e.Clicks, t.tf.multiline, t.tf.secure)
+		w.interact.selectUnit.token = tok
+		w.interact.selectUnit.id = t.id
 	}
-	prev := ed.text
-	ed.record(editTyping)
-	ed.insert(s)
-	w.fieldChanged(fn, ed)
-	if isEditor(fn) && ed.text != prev {
-		w.requestCompletion(fn, ed, TriggerTyping)
-	}
+	w.requestAreaCaret(t, ed, 0)
 }
 
-func (w *windowRuntime) hostDownCaptureConflict(f *frame, hit *node, region windowRegion, regionNode *node, e platform.PointerEvent, p Point) bool {
-	if region == windowControl || hit == nil || hit.id == "" || w.compositedHostForwarder(hit) == nil {
-		return false
-	}
-	st := w.hosts[hit.id]
-	l := &w.interact
-	if st == nil || l.host.captureID == "" || (l.host.captureID == hit.id && l.host.captureSt == st) ||
-		l.host.captureSt == nil || w.hosts == nil || w.hosts[l.host.captureID] != l.host.captureSt || w.closedHosts[l.host.captureID] {
-		return false
-	}
-	switch e.Button {
-	case platform.ButtonRight:
-		for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
-			if n.menuOpener == menuOpenerBlockedTab || n.hasContextMenu() || n.hasBuiltinSelectableMenu() {
-				return false
-			}
-			if n.kind == kindWebView && w.compositedHostForwarder(n) != nil {
-				break
-			}
-			if region == windowDrag && (n == regionNode || n.layer != nil || n.kind == kindWebView) {
-				break
-			}
-		}
-		return true
-	case platform.ButtonMiddle:
-		return target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }) == nil
-	case platform.ButtonLeft:
-		if region == windowDrag || target(f, hit, pointerPressTarget) != nil {
-			return false
-		}
-		sb, _ := f.scrollbarAt(hit, p, true)
-		return sb == nil
-	default:
-		return false
-	}
-}
-
-func (w *windowRuntime) forwardHostPointerDown(f *frame, hit *node, e platform.PointerEvent, p Point, origSt *hostState, matchOrig bool) {
-	if hit == nil || hit.id == "" || w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+func (w *windowRuntime) forwardHostPointerDown(f *frame, hit *node, e platform.PointerEvent, p Point, origSt *hostState) {
+	if hit == nil || hit.id == "" || w.pointerDownAborted(f, e.Button) {
 		return
 	}
 	fwd := w.compositedHostForwarder(hit)
@@ -1979,7 +1077,7 @@ func (w *windowRuntime) forwardHostPointerDown(f *frame, hit *node, e platform.P
 		return
 	}
 	st := w.hosts[hit.id]
-	if st == nil || (matchOrig && st != origSt) {
+	if st == nil || st != origSt {
 		return
 	}
 	if !w.canAcquireHostCapture(hit.id, st) {
@@ -1990,258 +1088,4 @@ func (w *windowRuntime) forwardHostPointerDown(f *frame, hit *node, e platform.P
 	local := e
 	local.X, local.Y = hostLocalPoint(hit, p)
 	fwd.HostPointer(hit.id, local)
-}
-
-// preeditInput shows the input method's composition in the focused
-// self-drawn field; while it is not empty, focus cannot be moved
-// programmatically. The bound value only changes when text is committed.
-func (w *windowRuntime) preeditInput(s string, caret int) {
-	if w.isClosingOrClosed() {
-		return
-	}
-	scope := w.enterIMEInputDispatch()
-	defer w.abortInputDispatch(scope)
-	editScope := w.enterNativeEdit()
-	defer w.abortNativeEdit(editScope)
-	w.preeditInputBody(s, caret)
-	w.finishNativeEdit(editScope)
-	w.finishInputDispatch(scope)
-}
-
-func (w *windowRuntime) preeditInputBody(s string, caret int) {
-	if w.isClosingOrClosed() || w.hidden || w.isModalBlocked() {
-		w.imeCommitPending = false
-		if w.composing {
-			w.cancelComposition()
-		}
-		return
-	}
-	wasComposing := w.composing
-	if s == "" && w.composing && w.menuAfterIME != "" {
-		// Flush the handoff before a key arriving in the same platform turn.
-		w.discreteInputPending = true
-		w.markDirty()
-	}
-	fn := w.focusedNode()
-	caret = max(0, min(len(s), caret))
-	for caret > 0 && caret < len(s) && !utf8.RuneStart(s[caret]) {
-		caret--
-	}
-	if fwd := w.compositedHostForwarder(fn); fwd != nil {
-		if s == w.preedit && caret == w.preeditCaret && w.composing == (s != "") {
-			return
-		}
-		w.preedit, w.preeditCaret = s, caret
-		w.composing = s != ""
-		if w.composing {
-			w.imeCommitPending = false
-		} else if wasComposing {
-			w.imeCommitPending = true
-		}
-		w.compRevision++
-		fwd.HostIME(fn.id, platform.HostIMEEvent{Kind: platform.HostIMEPreedit, Text: s, Caret: caret})
-		return
-	}
-	validTarget := fn != nil && fn.kind == kindTextField && !fn.disabled && !fn.tf.readOnly && w.fieldEdit(fn) != nil
-	if !validTarget {
-		s, caret = "", 0
-	} else {
-		raw := s
-		s = sanitizeLine(raw)
-		if len(s) != len(raw) {
-			caret = len(sanitizeLine(raw[:caret]))
-		}
-	}
-	if s == w.preedit && caret == w.preeditCaret && w.composing == (s != "") {
-		if !validTarget {
-			w.imeCommitPending = false
-		}
-		return
-	}
-	w.preedit, w.preeditCaret = s, caret
-	w.composing = s != ""
-	if w.composing || !validTarget || !wasComposing {
-		w.imeCommitPending = false
-	} else {
-		w.imeCommitPending = true
-	}
-	w.compRevision++
-	if w.composing && isEditor(fn) {
-		w.closeCompletion(fn, w.fieldEdit(fn)) // the candidate window takes its place
-	}
-	if fn != nil && fn.kind == kindTextField {
-		w.requestAreaCaret(fn, w.fieldEdit(fn), 0)
-	}
-	w.markDirty()
-}
-
-// leavePreedit ends the composition of a self-drawn field when the user
-// clicks focus to id elsewhere: committed to the field where the platform
-// does that (macOS), dropped otherwise. The platform cancels it in the
-// input method when the focused field changes. Programmatic focus moves
-// stay blocked.
-func (w *windowRuntime) leavePreedit(id string) {
-	w.leavePreeditTo(id, nil)
-}
-
-func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
-	if !w.composing || id == w.focus {
-		return
-	}
-	fn := w.focusedNode()
-	if fwd := w.compositedHostForwarder(fn); fwd != nil {
-		pre := w.preedit
-		w.clearComposition()
-		ev := platform.HostIMEEvent{Kind: platform.HostIMEPreedit}
-		if pre != "" && w.plat != nil && w.plat.CommitsCompositionOnBlur() {
-			ev = platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: pre}
-		}
-		if hostIMEs != nil {
-			if st := w.hosts[fn.id]; st != nil {
-				*hostIMEs = append(*hostIMEs, pendingHostIME{id: fn.id, st: st, ev: ev})
-			}
-		} else {
-			fwd.HostIME(fn.id, ev)
-		}
-		return
-	}
-	pre := w.preedit
-	w.clearComposition()
-	w.markDirty()
-	if pre == "" || fn == nil || fn.kind != kindTextField || fn.disabled || w.plat == nil || !w.plat.CommitsCompositionOnBlur() {
-		return
-	}
-	if ed := w.fieldEdit(fn); ed != nil {
-		ed.record(editTyping)
-		ed.insert(sanitizeFor(fn, pre))
-		if w.commitPhaseKind() == phaseInternal {
-			w.fieldChangedTo(fn, ed, &w.postCommit)
-		} else {
-			w.fieldChanged(fn, ed)
-		}
-	}
-}
-
-// cancelComposition discards any active self-drawn IME composition and resets
-// the platform's text input state when hiding a tray panel.
-func (w *windowRuntime) cancelComposition() {
-	if w.composing {
-		w.endHostComposition(w.focus)
-		w.clearComposition()
-		w.markDirty()
-	}
-	if w.plat != nil && w.lastTextInput.active {
-		w.plat.SetTextInput(nil)
-		w.lastTextInput = textInputSyncState{}
-	}
-}
-
-// preeditIn returns the composition to show in field n and its caret.
-func (w *windowRuntime) preeditIn(n *node) (string, int) {
-	if !w.composing || w.preedit == "" || n.id == "" || w.focus != n.id {
-		return "", 0
-	}
-	return w.preedit, w.preeditCaret
-}
-
-// withPreedit returns the editor text with the composition pre in place of
-// the selection, the composition's start and the display caret.
-func withPreedit(ed *editState, pre string, preCaret int) (shown string, start, caret int) {
-	a, c := ed.selRange()
-	return ed.text[:a] + pre + ed.text[c:], a, a + preCaret
-}
-
-// selectableTextKey handles mod-a (select all) and mod-c (copy when a
-// selection exists) on a selectable text node.
-func (w *windowRuntime) selectableTextKey(fn *node, e KeyEvent) bool {
-	if !fn.selectable || e.Mods != modKey() {
-		return false
-	}
-	// mod-c copies a selection; without one it falls through so key
-	// bindings (for example an app-level copy action) still work.
-	sel := w.textSelection(fn)
-	switch {
-	case e.Key == "a":
-		w.cancelTextClick()
-		w.setSelectionOwner(fn.id)
-		sel.selectAll()
-		w.markDirty()
-		return true
-	case e.Key == "c" && sel.hasSelection():
-		w.app.writeClipboardText(sel.selected())
-		return true
-	}
-	return false
-}
-
-// bubbleKeyDown offers e to the OnKeyDown handlers of from and its
-// ancestors, nearest first, and reports whether one handled it. Not past a
-// modal: its ancestors are the content behind the dialog.
-func (w *windowRuntime) bubbleKeyDown(from *node, e KeyEvent) bool {
-	for n := from; n != nil && !w.presented.blocked(n); n = w.presented.parent(n) {
-		if n.onKeyDown != nil && !n.disabled && n.onKeyDown(w.targetContext(n.owner, from), e) {
-			w.afterHandler(n.owner, causeEvent, n.id)
-			return true
-		}
-	}
-	return false
-}
-
-func (w *windowRuntime) submitField(n *node) {
-	cx := w.nodeContext(n)
-	if isEditor(n) {
-		if ed := w.fieldEdit(n); ed != nil {
-			w.closeCompletion(n, ed)
-		}
-	}
-	if n.tf.onSubmit != nil {
-		n.tf.onSubmit(cx)
-	}
-	if n.action != nil {
-		if err := w.dispatch(n, n.action); err != nil {
-			w.app.reportError(err)
-		}
-	}
-	if n.role == RoleSearchBox && n.tf.combo != nil {
-		n.tf.combo.state.close()
-		w.markDirty()
-	}
-	w.afterHandler(n.owner, causeEvent, n.id)
-}
-
-// scrollIntoView adjusts scroll containers so n is visible.
-func (w *windowRuntime) scrollIntoView(n *node) {
-	box := n.bounds
-	changed := false
-	for f, c := w.presented, n; f.parent(c) != nil; c = f.parent(c) {
-		p := f.parent(c)
-		box = box.translate(f.toParentSpace(c)) // past a layer root: to its anchor's content
-		if p.scrollable {
-			box = box.translate(p.scrollShift()) // to p's own space
-			to, scrolled := w.scrollToShow(p, box)
-			changed = changed || scrolled
-			box.X -= (to.X - p.scroll.X) * p.zoom
-			box.Y -= (to.Y - p.scroll.Y) * p.zoom
-			if visible := box.Intersect(p.paddingBox()); !visible.Empty() {
-				box = visible
-			}
-		}
-	}
-	if changed {
-		w.markDirty()
-	}
-}
-
-// scrollToShow immediately scrolls p to reveal box, the bounds in p's own
-// space of a descendant after any inner containers are scrolled.
-func (w *windowRuntime) scrollToShow(p *node, box Rect) (Point, bool) {
-	st := w.state(p.id)
-	before := st.scroll
-	canceled := w.cancelScroll(p.id)
-	if canceled {
-		st.setScroll(p.scroll)
-	}
-	to := revealScrollTarget(p, box, st.scroll, w.presented.scale)
-	st.setScroll(to)
-	return to, canceled || to != before || to != p.scroll
 }

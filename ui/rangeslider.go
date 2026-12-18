@@ -153,6 +153,9 @@ func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
 				}
 				set(cx, i, v)
 			}, rangeThumb: true}
+		if i == 0 {
+			k.slider.onEndRange = s.onChangeEnd
+		}
 		k.onKeyDown = func(cx *Cx, e KeyEvent) bool {
 			// Home and End reach the other thumb at most (APG multi-thumb slider).
 			v, ok := sliderKey(e, cur[i], lo, hi, s.step, s.vertical, cx.LayoutDirection())
@@ -225,6 +228,7 @@ func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
 				return
 			}
 			dragState, tok = drag, drag.token
+			dragState.onEndRange = s.onChangeEnd
 			if st.thumb == rangeThumbUndecided && delta != 0 {
 				st.thumb = rangeThumbEnd
 				if delta < 0 {

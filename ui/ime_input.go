@@ -38,6 +38,23 @@ func (w *windowRuntime) leaveDateSegmentTo(n *node, next string, dst *[]postComm
 	}
 }
 
+func (w *windowRuntime) deferInterPassEffect() bool {
+	return w.producingFrame || w.commitPhaseKind() == phaseInternal
+}
+
+func (w *windowRuntime) enqueueHostIME(id string, ev platform.HostIMEEvent) {
+	st := w.hosts[id]
+	if st == nil {
+		return
+	}
+	ime := pendingHostIME{id: id, st: st, ev: ev}
+	w.postCommit = append(w.postCommit, postCommitEvent{
+		kind:    postCommitHostIME,
+		id:      id,
+		hostIME: &ime,
+	})
+}
+
 // textInput delivers committed text (typing or IME commit).
 func (w *windowRuntime) textInput(s string) {
 	if w.isClosingOrClosed() {
@@ -67,13 +84,33 @@ func (w *windowRuntime) textInputBody(s string) {
 	fn := w.focusedNode()
 	if fwd := w.compositedHostForwarder(fn); fwd != nil {
 		w.clearComposition()
-		fwd.HostIME(fn.id, platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: s})
+		ev := platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: s}
+		if w.deferInterPassEffect() {
+			w.enqueueHostIME(fn.id, ev)
+		} else {
+			fwd.HostIME(fn.id, ev)
+		}
 		return
 	}
 	if fn == nil || fn.kind != kindTextField || fn.disabled || fn.tf.readOnly {
 		return
 	}
 	if a := fn.attrs; a != nil && a.dateSegment != nil {
+		if w.deferInterPassEffect() {
+			if a.dateSegment.text != nil {
+				textFn, textArg := a.dateSegment.text, s
+				w.postCommit = append(w.postCommit, postCommitEvent{
+					kind:       postCommitDateChange,
+					id:         fn.id,
+					owner:      fn.owner,
+					dir:        fn.ts.layoutDirection,
+					th:         w.nodeTheme(fn),
+					afterEvent: true,
+					onSimple:   func(cx *Cx) { textFn(cx, textArg) },
+				})
+			}
+			return
+		}
 		a.dateSegment.text(w.nodeContext(fn), s)
 		w.afterHandler(fn.owner, causeEvent, fn.id)
 		return
@@ -89,6 +126,10 @@ func (w *windowRuntime) textInputBody(s string) {
 	prev := ed.text
 	ed.record(editTyping)
 	ed.insert(s)
+	if w.deferInterPassEffect() {
+		w.fieldChangedTo(fn, ed, &w.postCommit)
+		return
+	}
 	w.fieldChanged(fn, ed)
 	if isEditor(fn) && ed.text != prev {
 		w.requestCompletion(fn, ed, TriggerTyping)
@@ -142,7 +183,12 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 			w.imeCommitPending = true
 		}
 		w.compRevision++
-		fwd.HostIME(fn.id, platform.HostIMEEvent{Kind: platform.HostIMEPreedit, Text: s, Caret: caret})
+		ev := platform.HostIMEEvent{Kind: platform.HostIMEPreedit, Text: s, Caret: caret}
+		if w.deferInterPassEffect() {
+			w.enqueueHostIME(fn.id, ev)
+		} else {
+			fwd.HostIME(fn.id, ev)
+		}
 		return
 	}
 	validTarget := fn != nil && fn.kind == kindTextField && !fn.disabled && !fn.tf.readOnly && w.fieldEdit(fn) != nil
@@ -203,15 +249,8 @@ func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 			if st := w.hosts[fn.id]; st != nil {
 				*hostIMEs = append(*hostIMEs, pendingHostIME{id: fn.id, st: st, ev: ev})
 			}
-		} else if w.producingFrame || w.commitPhaseKind() == phaseInternal {
-			if st := w.hosts[fn.id]; st != nil {
-				ime := pendingHostIME{id: fn.id, st: st, ev: ev}
-				w.postCommit = append(w.postCommit, postCommitEvent{
-					kind:    postCommitHostIME,
-					id:      fn.id,
-					hostIME: &ime,
-				})
-			}
+		} else if w.deferInterPassEffect() {
+			w.enqueueHostIME(fn.id, ev)
 		} else {
 			fwd.HostIME(fn.id, ev)
 		}
@@ -226,7 +265,7 @@ func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 	if ed := w.fieldEdit(fn); ed != nil {
 		ed.record(editTyping)
 		ed.insert(sanitizeFor(fn, pre))
-		if w.commitPhaseKind() == phaseInternal || w.producingFrame {
+		if w.deferInterPassEffect() {
 			w.fieldChangedTo(fn, ed, &w.postCommit)
 		} else {
 			w.fieldChanged(fn, ed)

@@ -409,7 +409,7 @@ func (w *windowRuntime) syncEditWithNode(n *node, ed *editState) {
 			w.discardFieldPreedit(n)
 			ed.reset(prop)
 		}
-	} else if prop == ed.text || prop != ed.lastProp || epoch != ed.lastPropEpoch {
+	} else if prop == ed.text || prop != ed.lastProp || (epoch != ed.lastPropEpoch && ed.deferredTextChanges == 0) {
 		w.reconcileEdit(n, ed, prop)
 	}
 	ed.lastPropEpoch = epoch

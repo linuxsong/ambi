@@ -513,6 +513,10 @@ func (w *windowRuntime) endHostCompositionTo(id string, hostIMEs *[]pendingHostI
 		*hostIMEs = append(*hostIMEs, pendingHostIME{id: id, st: st, ev: ev})
 		return
 	}
+	if w.deferInterPassEffect() {
+		w.enqueueHostIME(id, ev)
+		return
+	}
 	if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
 		fwd.HostIME(id, ev)
 	}
@@ -1349,9 +1353,12 @@ func (w *windowRuntime) executeHostIMEs(imes []pendingHostIME) bool {
 	return true
 }
 
-func (w *windowRuntime) hostInLastHosts(id string) bool {
+func (w *windowRuntime) hostInLastHosts(st *hostState) bool {
+	if st == nil {
+		return false
+	}
 	for i := range w.lastHosts {
-		if w.lastHosts[i].ID == id {
+		if w.lastHosts[i].ID == st.id && w.lastHosts[i].Config == st.cfg {
 			return true
 		}
 	}
@@ -1370,7 +1377,7 @@ func (w *windowRuntime) executeHostReplies(replies []pendingHostReply, requireLi
 			}
 			_ = w.sendHostCommand(rep.st.id, rep.cmd)
 		} else {
-			if w.closedHosts[rep.st.id] || !w.hostInLastHosts(rep.st.id) {
+			if w.closedHosts[rep.st.id] || !w.hostInLastHosts(rep.st) {
 				continue
 			}
 			_ = w.sendHostStateCommand(rep.st, rep.cmd)

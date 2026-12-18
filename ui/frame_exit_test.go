@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
@@ -956,17 +957,24 @@ func TestWaiterGatingStabilizeDerivedAndReentrantResolve(t *testing.T) {
 			}
 		})
 
-		// Closing a window with >64 chained waiters must still deliver every waiter via continuation.
+		// Closing a window with >64 chained waiters under default quitOnLast=true
+		// must synchronously drain every waiter before onClosed runs.
 		plat := &pcTestPlatform{}
 		a := newApp(plat, pcTestFonts(t))
-		a.SetQuitOnLastWindowClosed(false)
 		defer a.shutdown()
-		win := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, emptyView())
+		var closeEvents []string
+		var closedTotal atomic.Int32
+		target := int32(70)
+		win := a.OpenWindow(WindowOptions{
+			Width:  200,
+			Height: 120,
+			OnClosed: func() {
+				closeEvents = append(closeEvents, fmt.Sprintf("onClosed:%d", closedTotal.Load()))
+			},
+		}, emptyView())
 		rt := win.rt
 		rt.produceFrame(true)
 
-		var closedTotal atomic.Int32
-		target := int32(maxWaiterResolvePasses + 3)
 		var chain func()
 		chain = func() {
 			if closedTotal.Add(1) < target {
@@ -975,12 +983,140 @@ func TestWaiterGatingStabilizeDerivedAndReentrantResolve(t *testing.T) {
 		}
 		rt.addWaiter(&waiter{idle: true, afterRev: rt.semRev + 100, done: func(uint64, bool) { chain() }}, 0)
 		rt.closeRuntime()
-		for range 4 {
-			plat.runPosted()
-		}
 		if got := closedTotal.Load(); got != target {
-			t.Fatalf("closed chained waiters resolved = %d, want %d", got, target)
+			t.Fatalf("closed chained waiters resolved = %d, want %d before onClosed", got, target)
 		}
+		if !slices.Equal(closeEvents, []string{fmt.Sprintf("onClosed:%d", target)}) {
+			t.Fatalf("closeEvents = %v, want onClosed after all waiters", closeEvents)
+		}
+
+		// Close inside wt0.done followed by panic still resolves wt1 and wtPending before onClosed.
+		plat2 := &pcTestPlatform{}
+		a2 := newApp(plat2, pcTestFonts(t))
+		a2.SetQuitOnLastWindowClosed(false)
+		defer a2.shutdown()
+		var panicCloseOrder []string
+		win2 := a2.OpenWindow(WindowOptions{
+			Width:  200,
+			Height: 120,
+			OnClosed: func() {
+				panicCloseOrder = append(panicCloseOrder, "onClosed")
+			},
+		}, emptyView())
+		rt2 := win2.rt
+		rt2.produceFrame(true)
+		rt2.needsFrame = true
+		rt2.addWaiter(&waiter{
+			idle: true,
+			done: func(uint64, bool) {
+				panicCloseOrder = append(panicCloseOrder, "wt0")
+				rt2.closeRuntime()
+				panic("close then panic")
+			},
+		}, 0)
+		rt2.addWaiter(&waiter{
+			idle: true,
+			done: func(uint64, bool) {
+				panicCloseOrder = append(panicCloseOrder, "wt1")
+			},
+		}, 0)
+		rt2.addWaiter(&waiter{
+			idle:     true,
+			afterRev: rt2.semRev + 50,
+			done: func(uint64, bool) {
+				panicCloseOrder = append(panicCloseOrder, "wtPending")
+			},
+		}, 0)
+		rt2.needsFrame = false
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			rt2.resolveWaiters()
+		}()
+		if rec != "close then panic" {
+			t.Fatalf("recovered = %v, want close then panic", rec)
+		}
+		if !slices.Equal(panicCloseOrder, []string{"wt0", "wt1", "wtPending", "onClosed"}) {
+			t.Fatalf("close+panic order = %v, want [wt0 wt1 wtPending onClosed]", panicCloseOrder)
+		}
+
+		// Closing wt1.session while wt0 registers wt2 and panics stops wt1's timer and keeps FIFO.
+		h2 := headless(t, newView(func(*Cx) Element { return Div().ID("root") }))
+		h2.do(func() {
+			var fifo []string
+			sess := &agentSession{}
+			h2.w.needsFrame = true
+			h2.w.addWaiter(&waiter{
+				idle: true,
+				done: func(uint64, bool) {
+					fifo = append(fifo, "wt0")
+					h2.w.addWaiter(&waiter{
+						idle: true,
+						done: func(uint64, bool) { fifo = append(fifo, "wt2") },
+					}, 0)
+					sess.closed.Store(true)
+					h2.w.removeSessionWaiters(sess)
+					panic("session panic")
+				},
+			}, 0)
+			wt1 := &waiter{
+				idle:    true,
+				session: sess,
+				done:    func(uint64, bool) { fifo = append(fifo, "wt1") },
+			}
+			h2.w.addWaiter(wt1, 5*time.Second)
+			h2.w.needsFrame = false
+			var rec2 any
+			func() {
+				defer func() { rec2 = recover() }()
+				h2.w.resolveWaiters()
+			}()
+			if rec2 != "session panic" {
+				t.Fatalf("recovered = %v, want session panic", rec2)
+			}
+			if !wt1.resolved || wt1.timer != nil {
+				t.Fatalf("wt1 timer leaked after session close + panic: resolved=%v timer=%v", wt1.resolved, wt1.timer)
+			}
+			h2.w.resolveWaiters()
+			if !slices.Equal(fifo, []string{"wt0", "wt2"}) {
+				t.Fatalf("session close + panic FIFO = %v, want [wt0 wt2]", fifo)
+			}
+		})
+
+		// Without closing wt1.session, panic after wt0 registers wt2 preserves wt1 -> wt2 FIFO.
+		h3 := headless(t, newView(func(*Cx) Element { return Div().ID("root") }))
+		h3.do(func() {
+			var fifo []string
+			h3.w.needsFrame = true
+			h3.w.addWaiter(&waiter{
+				idle: true,
+				done: func(uint64, bool) {
+					fifo = append(fifo, "wt0")
+					h3.w.addWaiter(&waiter{
+						idle: true,
+						done: func(uint64, bool) { fifo = append(fifo, "wt2") },
+					}, 0)
+					panic("keep fifo panic")
+				},
+			}, 0)
+			h3.w.addWaiter(&waiter{
+				idle: true,
+				done: func(uint64, bool) { fifo = append(fifo, "wt1") },
+			}, 0)
+			h3.w.needsFrame = false
+			var rec3 any
+			func() {
+				defer func() { rec3 = recover() }()
+				h3.w.resolveWaiters()
+			}()
+			if rec3 != "keep fifo panic" {
+				t.Fatalf("recovered = %v, want keep fifo panic", rec3)
+			}
+			h3.w.resolveWaiters()
+			if !slices.Equal(fifo, []string{"wt0", "wt1", "wt2"}) {
+				t.Fatalf("panic retry FIFO = %v, want [wt0 wt1 wt2]", fifo)
+			}
+		})
 	})
 }
 
@@ -1313,18 +1449,238 @@ func TestFrameExitDeferredInterPassIME(t *testing.T) {
 		}
 	})
 
+	t.Run("controlled_textfield_defers_without_premature_rollback_and_keeps_undo", func(t *testing.T) {
+		for _, accept := range []bool{true, false} {
+			name := "reject"
+			if accept {
+				name = "accept"
+			}
+			t.Run(name, func(t *testing.T) {
+				plat := &pcTestPlatform{commitsOnBlur: true}
+				a := newApp(plat, pcTestFonts(t))
+				a.SetQuitOnLastWindowClosed(false)
+				defer a.shutdown()
+
+				prop := ""
+				pass := 0
+				var events []string
+				win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+					h := float32(30)
+					if pass == 1 {
+						h = 64
+					}
+					return Div().ID("root").Column().Width(240).Height(160).Child(
+						TextField("tf", prop).Height(30).OnChange(func(cx *Cx, s string) {
+							events = append(events, "change:"+s)
+							if accept {
+								prop = s
+								cx.Notify()
+							}
+						}),
+						Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(cx *Cx, _ Size) {
+							if pass == 1 {
+								pass = 2
+								events = append(events, "size:hide")
+								cx.Window().Hide()
+								events = append(events, "size:after")
+							}
+						}),
+					)
+				}))
+				defer win.Close()
+				rt := win.rt
+				rt.produceFrame(true)
+
+				rt.setFocusID("root/tf")
+				rt.composing = true
+				rt.preedit = "hi"
+				pass = 1
+				rt.invalidate(rt.root)
+				rt.produceFrame(true)
+
+				want := []string{"size:hide", "size:after", "change:hi"}
+				if !slices.Equal(events, want) {
+					t.Fatalf("events = %v, want %v", events, want)
+				}
+				ed := rt.states["root/tf"].edit
+				if ed.deferredTextChanges != 0 {
+					t.Fatalf("deferredTextChanges leaked: %d", ed.deferredTextChanges)
+				}
+				if accept {
+					rt.produceFrame(true)
+					if ed.text != "hi" || len(ed.undo) == 0 {
+						t.Fatalf("accepted controlled edit lost text or undo: text=%q undo=%d", ed.text, len(ed.undo))
+					}
+				} else {
+					rt.produceFrame(true)
+					if ed.text != "" {
+						t.Fatalf("rejected controlled edit did not roll back after rebuild: text=%q", ed.text)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("commit_composition_defers_across_textfield_editor_and_webview", func(t *testing.T) {
+		for _, kind := range []string{"textfield", "editor", "webview"} {
+			t.Run(kind, func(t *testing.T) {
+				plat := &commitCompTestPlatform{pcTestPlatform: &pcTestPlatform{supportsHost: true, compositedHost: true}}
+				var events []string
+				plat.onHostIME = func(id string, ev platform.HostIMEEvent) {
+					events = append(events, fmt.Sprintf("hostIME:%s:%d:%s", id, ev.Kind, ev.Text))
+				}
+				a := newApp(plat, pcTestFonts(t))
+				a.SetQuitOnLastWindowClosed(false)
+				defer a.shutdown()
+
+				pass := 0
+				prop := ""
+				var rt *windowRuntime
+				plat.onCommitComp = func() {
+					rt.preeditInput("", 0)
+					rt.textInput("win")
+				}
+				win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+					h := float32(30)
+					if pass == 1 {
+						h = 64
+					}
+					var target Element
+					switch kind {
+					case "textfield":
+						target = TextField("tf", prop).Height(30).OnChange(func(cx *Cx, s string) {
+							events = append(events, "change:"+s)
+							prop = s
+							cx.Notify()
+						})
+					case "editor":
+						target = Editor("tf", prop).Height(40).
+							OnChange(func(cx *Cx, s string) {
+								events = append(events, "change:"+s)
+								prop = s
+								cx.Notify()
+							}).
+							Complete(func(*Cx, *CompletionRequest) {
+								events = append(events, "complete")
+							})
+					case "webview":
+						target = WebView("wv").Width(120).Height(60)
+					}
+					return Div().ID("root").Column().Width(240).Height(160).Child(
+						target,
+						Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(cx *Cx, _ Size) {
+							if pass == 1 {
+								pass = 2
+								events = append(events, "size:hide")
+								cx.Window().Hide()
+								events = append(events, "size:after")
+							}
+						}),
+					)
+				}))
+				defer win.Close()
+				rt = win.rt
+				rt.produceFrame(true)
+
+				targetID := "root/tf"
+				if kind == "webview" {
+					targetID = "root/wv"
+				}
+				rt.setFocusID(targetID)
+				rt.composing = true
+				rt.preedit = "win"
+				pass = 1
+				rt.invalidate(rt.root)
+				rt.produceFrame(true)
+
+				if len(events) < 3 || events[0] != "size:hide" || events[1] != "size:after" {
+					t.Fatalf("%s emitted callbacks before size handler returned: %v", kind, events)
+				}
+				if kind == "webview" {
+					want := fmt.Sprintf("hostIME:root/wv:%d:win", platform.HostIMECommit)
+					if !slices.Contains(events[2:], want) {
+						t.Fatalf("webview missing deferred HostIME commit %q: %v", want, events)
+					}
+				} else {
+					if !slices.Equal(events, []string{"size:hide", "size:after", "change:win"}) {
+						t.Fatalf("%s events = %v, want [size:hide size:after change:win]", kind, events)
+					}
+					if ed := rt.states["root/tf"].edit; ed.deferredTextChanges != 0 {
+						t.Fatalf("%s leaked deferredTextChanges=%d", kind, ed.deferredTextChanges)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("close_exit_discards_deferred_text_change_and_zeroes_counter", func(t *testing.T) {
+		plat := &pcTestPlatform{commitsOnBlur: true}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		pass := 0
+		changed := 0
+		var savedEd *editState
+		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			h := float32(30)
+			if pass == 1 {
+				h = 64
+			}
+			return Div().ID("root").Column().Width(240).Height(160).Child(
+				TextField("tf", "").Height(30).OnChange(func(*Cx, string) { changed++ }),
+				Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(cx *Cx, _ Size) {
+					if pass == 1 {
+						pass = 2
+						savedEd = cx.w.states["root/tf"].edit
+						cx.Window().Hide()
+						cx.Window().Close()
+					}
+				}),
+			)
+		}))
+		rt := win.rt
+		rt.produceFrame(true)
+
+		rt.setFocusID("root/tf")
+		rt.composing = true
+		rt.preedit = "drop"
+		pass = 1
+		rt.invalidate(rt.root)
+		rt.produceFrame(true)
+
+		if changed != 0 || savedEd == nil || savedEd.deferredTextChanges != 0 || len(rt.postCommit) != 0 {
+			t.Fatalf("close exit leaked deferred IME: changed=%d ed=%+v queue=%d", changed, savedEd, len(rt.postCommit))
+		}
+	})
+
 	t.Run("composited_webview_hostIME_defers_while_producingFrame", func(t *testing.T) {
 		plat := &pcTestPlatform{supportsHost: true, compositedHost: true, commitsOnBlur: true}
-		var imeLog []string
+		var events []string
 		plat.onHostIME = func(id string, ev platform.HostIMEEvent) {
-			imeLog = append(imeLog, fmt.Sprintf("%s:%d:%s", id, ev.Kind, ev.Text))
+			events = append(events, fmt.Sprintf("hostIME:%s:%d:%s", id, ev.Kind, ev.Text))
 		}
 		a := newApp(plat, pcTestFonts(t))
 		a.SetQuitOnLastWindowClosed(false)
 		defer a.shutdown()
 
+		pass := 0
 		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
-			return Div().ID("root").Child(WebView("wv").Width(120).Height(60))
+			h := float32(30)
+			if pass == 1 {
+				h = 64
+			}
+			return Div().ID("root").Column().Child(
+				WebView("wv").Width(120).Height(60),
+				Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(cx *Cx, _ Size) {
+					if pass == 1 {
+						pass = 2
+						events = append(events, "size:hide")
+						cx.Window().Hide()
+						events = append(events, "size:after")
+					}
+				}),
+			)
 		}))
 		defer win.Close()
 		rt := win.rt
@@ -1333,17 +1689,39 @@ func TestFrameExitDeferredInterPassIME(t *testing.T) {
 		rt.setFocusID("root/wv")
 		rt.composing = true
 		rt.preedit = "web"
-		rt.producingFrame = true
-		rt.leavePreeditTo("", nil)
-		if len(imeLog) != 0 || len(rt.postCommit) != 1 {
-			t.Fatalf("leavePreeditTo emitted HostIME synchronously while producingFrame: log=%v queue=%d", imeLog, len(rt.postCommit))
-		}
-		rt.producingFrame = false
-		rt.drainPostCommit()
-		if !slices.Equal(imeLog, []string{"root/wv:" + fmt.Sprint(platform.HostIMECommit) + ":web"}) {
-			t.Fatalf("deferred HostIME = %v", imeLog)
+		pass = 1
+		rt.invalidate(rt.root)
+		rt.produceFrame(true)
+
+		want := []string{"size:hide", "size:after", "hostIME:root/wv:" + fmt.Sprint(platform.HostIMECommit) + ":web"}
+		if !slices.Equal(events, want) {
+			t.Fatalf("end-to-end deferred HostIME = %v, want %v", events, want)
 		}
 	})
+}
+
+type commitCompTestPlatform struct {
+	*pcTestPlatform
+	onCommitComp func()
+}
+
+func (p *commitCompTestPlatform) NewWindow(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+	w, err := p.pcTestPlatform.NewWindow(opts, h)
+	if err != nil {
+		return nil, err
+	}
+	return &commitCompTestWindow{pcTestWindow: w.(*pcTestWindow), onCommitComp: p.onCommitComp}, nil
+}
+
+type commitCompTestWindow struct {
+	*pcTestWindow
+	onCommitComp func()
+}
+
+func (w *commitCompTestWindow) CommitComposition() {
+	if w.onCommitComp != nil {
+		w.onCommitComp()
+	}
 }
 
 func TestFrameExitHostRecreateOldRepliesClosedInSetAX(t *testing.T) {
@@ -1425,9 +1803,17 @@ func TestFrameExitHostRecreateOldRepliesClosedInSetAX(t *testing.T) {
 	savedLast := rt.lastHosts
 	rt.lastHosts = nil
 	rt.executeHostReplies([]pendingHostReply{{st: st2, cmd: platform.WebViewCommand{Kind: platform.WebViewCmdReply, ReqID: 10}}}, false)
+	mismatched := slices.Clone(savedLast)
+	for i := range mismatched {
+		if mismatched[i].ID == st2.id {
+			mismatched[i].Config = platform.WebViewConfig{Script: "different"}
+		}
+	}
+	rt.lastHosts = mismatched
+	rt.executeHostReplies([]pendingHostReply{{st: st2, cmd: platform.WebViewCommand{Kind: platform.WebViewCmdReply, ReqID: 11}}}, false)
 	rt.lastHosts = savedLast
 	if len(gotWV2) != 1 {
-		t.Fatalf("absent-from-lastHosts oldReply leaked: %v", gotWV2)
+		t.Fatalf("absent/mismatched-config oldReply leaked: %v", gotWV2)
 	}
 }
 

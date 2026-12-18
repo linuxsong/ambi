@@ -34,10 +34,13 @@ type waiter struct {
 	session  *agentSession
 	timer    *time.Timer
 	done     func(rev uint64, timedOut bool)
+	seq      uint64
 	resolved bool
 }
 
 func (w *windowRuntime) addWaiter(wt *waiter, timeout time.Duration) {
+	w.waiterSeq++
+	wt.seq = w.waiterSeq
 	w.waiters = append(w.waiters, wt)
 	w.resolveWaiters()
 	if wt.resolved || timeout <= 0 {
@@ -135,7 +138,10 @@ func (w *windowRuntime) stableWith(allowProducing bool) bool {
 				(!w.needsFrame || w.animOnly))
 }
 
-const maxWaiterResolvePasses = 64
+const (
+	maxWaiterResolvePasses = 64
+	maxClosedWaiterDrain   = 1024
+)
 
 func (w *windowRuntime) waitersReady(allowProducing bool) bool {
 	if w.closed {
@@ -158,66 +164,46 @@ func (wt *waiter) stopResolved() {
 	}
 }
 
-func (w *windowRuntime) detachReadyWaiters(allowProducing bool, buf *[4]*waiter) (int, []*waiter) {
+func (w *windowRuntime) popReadyWaiter(allowProducing bool, cutoff uint64) *waiter {
 	gated := !w.closed && w.waiterGated()
 	stable := w.stableWith(allowProducing)
 	idle := stable && (w.closed || w.busyTasks() == 0)
-	keep := w.waiters[:0]
-	n := 0
-	var overflow []*waiter
-	for _, wt := range w.waiters {
+	for i := 0; i < len(w.waiters); {
+		wt := w.waiters[i]
 		if wt.resolved {
+			w.waiters = slices.Delete(w.waiters, i, i+1)
 			continue
 		}
 		if wt.session != nil && wt.session.closed.Load() {
 			wt.stopResolved()
+			w.waiters = slices.Delete(w.waiters, i, i+1)
+			continue
+		}
+		if wt.seq > cutoff {
+			i++
 			continue
 		}
 		settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && stable) ||
 			(wt.afterGen > 0 && w.presented != nil && w.presented.gen >= wt.afterGen)
 		if w.closed || (!gated && (wt.afterRev == 0 || w.semRev > wt.afterRev) && settled) {
-			if n < len(buf) {
-				buf[n] = wt
-				n++
-			} else {
-				overflow = append(overflow, wt)
-			}
-			continue
+			w.waiters = slices.Delete(w.waiters, i, i+1)
+			return wt
 		}
-		keep = append(keep, wt)
+		i++
 	}
-	clear(w.waiters[len(keep):])
-	w.waiters = keep
-	return n, overflow
+	return nil
 }
 
-func (w *windowRuntime) restoreUnfiredWaiters(buf *[4]*waiter, n int, overflow []*waiter, from int) {
-	total := n + len(overflow)
-	for i := from; i < total; i++ {
-		if i < n {
-			w.waiters = append(w.waiters, buf[i])
-		} else {
-			w.waiters = append(w.waiters, overflow[i-n])
+// drainClosedWaiters synchronously resolves all waiters on a closed window in
+// FIFO order, bypassing reentrancy guards so callbacks run before windowClosed,
+// onClosed, and quit-on-last shutdown.
+func (w *windowRuntime) drainClosedWaiters() {
+	for range maxClosedWaiterDrain {
+		if len(w.waiters) == 0 {
+			return
 		}
-	}
-}
-
-func (w *windowRuntime) dispatchWaiterBatch(buf *[4]*waiter, n int, overflow []*waiter) {
-	total := n + len(overflow)
-	idx := 0
-	defer func() {
-		if idx < total {
-			w.restoreUnfiredWaiters(buf, n, overflow, idx)
-		}
-	}()
-	for idx < total {
-		var wt *waiter
-		if idx < n {
-			wt = buf[idx]
-		} else {
-			wt = overflow[idx-n]
-		}
-		idx++
+		wt := w.waiters[0]
+		w.waiters = slices.Delete(w.waiters, 0, 1)
 		if wt.resolved {
 			continue
 		}
@@ -228,6 +214,7 @@ func (w *windowRuntime) dispatchWaiterBatch(buf *[4]*waiter, n int, overflow []*
 		wt.stopResolved()
 		wt.done(w.semRev, false)
 	}
+	w.clearWaiters()
 }
 
 func (w *windowRuntime) resolveWaiters() {
@@ -239,18 +226,34 @@ func (w *windowRuntime) resolveWaitersWith(allowProducing bool) {
 		return
 	}
 	w.resolvingWaiters = true
-	defer func() { w.resolvingWaiters = false }()
+	defer func() {
+		w.resolvingWaiters = false
+		if w.closed && len(w.waiters) > 0 {
+			w.drainClosedWaiters()
+		}
+	}()
 
 	for range maxWaiterResolvePasses {
 		if len(w.waiters) == 0 || !w.waitersReady(allowProducing) {
 			return
 		}
-		var stackBuf [4]*waiter
-		n, overflow := w.detachReadyWaiters(allowProducing, &stackBuf)
-		if n == 0 {
+		cutoff := w.waiterSeq
+		dispatched := false
+		for {
+			if len(w.waiters) == 0 || !w.waitersReady(allowProducing) {
+				return
+			}
+			wt := w.popReadyWaiter(allowProducing, cutoff)
+			if wt == nil {
+				break
+			}
+			dispatched = true
+			wt.stopResolved()
+			wt.done(w.semRev, false)
+		}
+		if !dispatched {
 			return
 		}
-		w.dispatchWaiterBatch(&stackBuf, n, overflow)
 	}
 	if len(w.waiters) > 0 && w.app != nil {
 		w.app.post(func() {

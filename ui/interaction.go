@@ -1348,7 +1348,6 @@ func (w *windowRuntime) retireTargetScopeInternal(req interruptRequest) teardown
 		w.interact.normalUp = normalUpState{}
 	}
 	if w.interact.primary.gesture.id == req.targetID && (req.token == 0 || w.interact.primary.gesture.token == req.token) {
-		w.interact.normalUp = normalUpState{}
 		w.retirePrimaryGestureInternal(&plan, req.delivery == interruptDeliver, false, true)
 	}
 	return plan

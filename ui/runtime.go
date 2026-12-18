@@ -261,6 +261,7 @@ type windowRuntime struct {
 	frameCallbacks frameCallbackQueue
 
 	waiters              []*waiter
+	waiterSeq            uint64
 	commitPhase          uint8 // commitPhaseKind in low bits + pre-publish / depth flags
 	postCommitFocusDepth uint8
 	postCommit           []postCommitEvent
@@ -944,6 +945,7 @@ func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen int) {
 	if outerActive {
 		if len(w.postCommit) > outerQueueLen {
 			w.clearRemainingPostCommitBusy(outerQueueLen)
+			releasePostCommitTextCounts(w.postCommit[outerQueueLen:])
 			clear(w.postCommit[outerQueueLen:])
 			w.postCommit = w.postCommit[:outerQueueLen]
 		}
@@ -1332,8 +1334,7 @@ func (a *App) shutdown() {
 				w.surface.Close()
 				w.surface = nil
 			}
-			w.resolveWaiters()
-			w.clearWaiters()
+			w.drainClosedWaiters()
 			if w.onClosed != nil {
 				w.onClosed()
 			}
@@ -1498,6 +1499,7 @@ func (w *windowRuntime) restoreCommitBatch(saved commitBatchFrame) {
 func (w *windowRuntime) abortCommitBatch(saved commitBatchFrame) {
 	deferred := w.commitPhase&phaseDeferredFrame != 0
 	w.clearRemainingPostCommitBusy(0)
+	releasePostCommitTextCounts(w.postCommit)
 	clear(w.postCommit)
 	if saved.prevPhase != phaseIdle {
 		w.postCommit = saved.saved
@@ -2580,10 +2582,7 @@ func (w *windowRuntime) closeRuntime() {
 	if frameMetricsEnabled && (w.app.executor == nil || !w.app.executor.deferConfigure() || releaseDestroy == nil) {
 		w.metricCloseWindow()
 	}
-	w.resolveWaiters()
-	if !w.resolvingWaiters && len(w.waiters) == 0 {
-		w.clearWaiters()
-	}
+	w.drainClosedWaiters()
 	var notifyClosedTrayPanel *trayPanel
 	if p := w.trayPanel; p != nil && p.rt == w {
 		p.rt = nil

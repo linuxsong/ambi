@@ -219,6 +219,15 @@ func (w *windowRuntime) drainFrameExitEffects(outerActive bool) {
 	w.drainPostCommit()
 }
 
+func releasePostCommitTextCounts(events []postCommitEvent) {
+	for i := range events {
+		ev := &events[i]
+		if ev.kind == postCommitTextChange && ev.ed != nil && ev.ed.deferredTextChanges > 0 {
+			ev.ed.deferredTextChanges--
+		}
+	}
+}
+
 // discardQueuedPostCommit clears queued entries without executing user
 // callbacks while still honoring image/icon tail busy-clearing guards.
 func (w *windowRuntime) discardQueuedPostCommit() {
@@ -226,6 +235,7 @@ func (w *windowRuntime) discardQueuedPostCommit() {
 		return
 	}
 	w.clearRemainingPostCommitBusy(0)
+	releasePostCommitTextCounts(w.postCommit)
 	clear(w.postCommit)
 	if cap(w.postCommit) > postQueueShrinkCap {
 		w.postCommit = nil
@@ -264,6 +274,7 @@ func (w *windowRuntime) finishDrainPostCommit(done int) {
 	// image/icon reconciliations that observed zero active tasks.
 	if done < len(w.postCommit) {
 		w.clearRemainingPostCommitBusy(done)
+		releasePostCommitTextCounts(w.postCommit[done:])
 	}
 	clear(w.postCommit)
 	if cap(w.postCommit) > postQueueShrinkCap {
@@ -295,20 +306,7 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		}
 
 	case postCommitTextChange:
-		if ev.onText != nil {
-			ev.onText(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.text)
-		}
-		if !w.closed && ev.layer != nil && ev.ed != nil {
-			w.refreshField(ev.layer, causeEvent)
-			if (ev.ed.text != ev.ed.lastProp || ev.ed.pending.active) && !w.fieldBoundaryDirty(ev.layer) {
-				if isEditor(ev.layer) {
-					w.closeCompletion(ev.layer, ev.ed)
-				}
-				if !ev.ed.rollbackPending(ev.ed.lastProp) {
-					ev.ed.reset(ev.ed.lastProp)
-				}
-			}
-		}
+		w.dispatchPostCommitTextChange(ev)
 
 	case postCommitDateChange:
 		if ev.onSimple != nil {
@@ -448,6 +446,36 @@ func (w *windowRuntime) withTempCancelState(id string, st *elemState, fn func())
 		}
 	}()
 	fn()
+}
+
+func (w *windowRuntime) dispatchPostCommitTextChange(ev postCommitEvent) {
+	if ev.ed != nil && ev.ed.deferredTextChanges > 0 {
+		ev.ed.deferredTextChanges--
+	}
+	if ev.onText != nil {
+		ev.onText(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.text)
+	}
+	if w.closed || ev.ed == nil {
+		return
+	}
+	target := ev.layer
+	if w.presented != nil && ev.id != "" {
+		if cur := w.presented.byID.get(ev.id); cur != nil && cur.kind == kindTextField {
+			target = cur
+		}
+	}
+	if target == nil {
+		return
+	}
+	w.refreshField(target, causeEvent)
+	if (ev.ed.text != ev.ed.lastProp || ev.ed.pending.active) && !w.fieldBoundaryDirty(target) {
+		if isEditor(target) {
+			w.closeCompletion(target, ev.ed)
+		}
+		if !ev.ed.rollbackPending(ev.ed.lastProp) {
+			ev.ed.reset(ev.ed.lastProp)
+		}
+	}
 }
 
 func (w *windowRuntime) dispatchPostCommitDragEnd(ev postCommitEvent) {

@@ -25,12 +25,13 @@ type editState struct {
 	epoch         uint64 // unique per editState instance, set by windowRuntime
 	textRevision  uint64 // incremented whenever text or selection changes
 
-	lines      *editLines // initialized on the first multiline accessibility query
-	undo, redo []editStep
-	lastKind   editKind
-	recording  bool
-	pending    editPending // uncommitted edit snapshot for controlled rollback
-	diff       editDiff    // bounded O(1) mutation history for incremental paragraph updates
+	lines               *editLines // initialized on the first multiline accessibility query
+	undo, redo          []editStep
+	lastKind            editKind
+	recording           bool
+	pending             editPending // uncommitted edit snapshot for controlled rollback
+	diff                editDiff    // bounded O(1) mutation history for incremental paragraph updates
+	deferredTextChanges int         // queued postCommitTextChange count awaiting dispatch
 
 	cmp completionState // Editor
 }
@@ -1015,6 +1016,9 @@ func (w *windowRuntime) fieldChangedTo(n *node, ed *editState, dst *[]postCommit
 	w.requestAreaCaret(n, ed, 0)
 	ed.writeBinding(n.tf.bind, next)
 	if dst != nil && n.tf.onChange != nil {
+		if dst == &w.postCommit {
+			ed.deferredTextChanges++
+		}
 		*dst = append(*dst, postCommitEvent{
 			kind:   postCommitTextChange,
 			id:     n.id,

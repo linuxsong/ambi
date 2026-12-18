@@ -314,7 +314,30 @@ func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgp
 
 	enc.touch(&srcTex.lastSubmitSeq)
 	enc.touch(&dstBuf.lastSubmitSeq)
+	const metalMaxBlitBytesPerRowPixels = 32768
+	rowBytes := uint64(size.Width) * srcTex.bpp
+	maxBlitBPR := metalMaxBlitBytesPerRowPixels * srcTex.bpp
 	d.runBlitLocked(enc, func(blit uintptr) {
+		if size.Height == 1 {
+			sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y)}
+			sSize := mtlSize{Width: uint64(size.Width), Height: 1, Depth: 1}
+			d.rt.msgVoidCopyTexToBuf(blit, d.rt.selCopyFromTexToBuf,
+				srcTex.mtlTex, 0, 0, &sOrig, &sSize, dstBuf.mtlBuf, destination.Layout.Offset, rowBytes, 0)
+			runtime.KeepAlive(&sOrig)
+			runtime.KeepAlive(&sSize)
+			return
+		}
+		if bpr > maxBlitBPR {
+			sSize := mtlSize{Width: uint64(size.Width), Height: 1, Depth: 1}
+			for y := uint64(0); y < uint64(size.Height); y++ {
+				sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y) + y}
+				d.rt.msgVoidCopyTexToBuf(blit, d.rt.selCopyFromTexToBuf,
+					srcTex.mtlTex, 0, 0, &sOrig, &sSize, dstBuf.mtlBuf, destination.Layout.Offset+y*bpr, rowBytes, 0)
+				runtime.KeepAlive(&sOrig)
+			}
+			runtime.KeepAlive(&sSize)
+			return
+		}
 		sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y)}
 		sSize := mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1}
 		d.rt.msgVoidCopyTexToBuf(blit, d.rt.selCopyFromTexToBuf,
@@ -515,6 +538,15 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 		return
 	}
 
+	if vertexCount > 0 && uint64(firstVertex)+uint64(vertexCount) > math.MaxUint32 {
+		d.failValidation("Draw vertex range (%d+%d) exceeds uint32 limit", firstVertex, vertexCount)
+		return
+	}
+	if instanceCount > 0 && uint64(firstInstance)+uint64(instanceCount) > math.MaxUint32 {
+		d.failValidation("Draw instance range (%d+%d) exceeds uint32 limit", firstInstance, instanceCount)
+		return
+	}
+
 	if p.needsVertexBuffer {
 		if rp.boundVBuf == nil {
 			d.failValidation("Draw requires vertex buffer on slot 0")
@@ -522,7 +554,7 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 		}
 		if instanceCount > 0 {
 			total := uint64(firstInstance) + uint64(instanceCount)
-			if total > math.MaxUint32 || total > rp.vbufBoundSize/p.arrayStride {
+			if total > rp.vbufBoundSize/p.arrayStride {
 				d.failValidation("Draw instance range (%d+%d) with stride %d exceeds bound vertex size %d",
 					firstInstance, instanceCount, p.arrayStride, rp.vbufBoundSize)
 				return
@@ -534,19 +566,26 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 		return
 	}
 
-	pipeChanged := rp.appliedPipe != p
+	prevPipe := rp.appliedPipe
+	pipeChanged := prevPipe != p
 	if pipeChanged {
 		d.rt.msgVoidPtr(rp.mtlEnc, d.rt.selSetRenderPipelineState, rp.boundPipeObj)
 		rp.appliedPipe = p
 	}
 	for g := 0; g < groupCount; g++ {
 		snap := &rp.boundGroups[g]
-		if pipeChanged || rp.appliedGroups[g] != snap.group {
-			d.applyBindGroupLocked(rp, p, uint32(g), snap)
+		sameGroup := rp.appliedGroups[g] == snap.group
+		if !sameGroup || (pipeChanged && !bindingsMatchForGroup(prevPipe, p, uint32(g))) {
+			var prevForGroup *pipelineRes
+			if sameGroup {
+				prevForGroup = prevPipe
+			}
+			d.applyBindGroupLocked(rp, prevForGroup, p, uint32(g), snap)
 			rp.appliedGroups[g] = snap.group
 		}
 	}
-	if p.needsVertexBuffer && (pipeChanged || rp.appliedVBuf != rp.boundVBuf || rp.appliedVBufOff != rp.vbufOffset) {
+	vbufSlotChanged := prevPipe == nil || !prevPipe.needsVertexBuffer || prevPipe.vertexBufferIndex != p.vertexBufferIndex
+	if p.needsVertexBuffer && (vbufSlotChanged || rp.appliedVBuf != rp.boundVBuf || rp.appliedVBufOff != rp.vbufOffset) {
 		d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetVertexBufferOffAt, rp.boundVBufObj, rp.vbufOffset, uint64(p.vertexBufferIndex))
 		rp.appliedVBuf, rp.appliedVBufOff = rp.boundVBuf, rp.vbufOffset
 	}
@@ -573,7 +612,7 @@ func (d *Device) validateDrawBindingSizesLocked(rp *renderPassRes, p *pipelineRe
 	return true
 }
 
-func (d *Device) applyBindGroupLocked(rp *renderPassRes, p *pipelineRes, group uint32, bg *boundGroupSnapshot) {
+func (d *Device) applyBindGroupLocked(rp *renderPassRes, prev, p *pipelineRes, group uint32, bg *boundGroupSnapshot) {
 	for _, target := range p.bindings {
 		if target.group != group {
 			continue
@@ -582,7 +621,7 @@ func (d *Device) applyBindGroupLocked(rp *renderPassRes, p *pipelineRes, group u
 		if !ok || e.kind != target.kind {
 			continue
 		}
-		stages := e.visibility & target.stages
+		stages := (e.visibility & target.stages) &^ alreadyAppliedStages(prev, group, e.binding, target.kind, target.index, e.visibility)
 		if stages == 0 {
 			continue
 		}
@@ -612,6 +651,46 @@ func (d *Device) applyBindGroupLocked(rp *renderPassRes, p *pipelineRes, group u
 			}
 		}
 	}
+}
+
+func alreadyAppliedStages(prev *pipelineRes, group, binding uint32, kind bindingKind, index uint32, vis webgpu.ShaderStage) webgpu.ShaderStage {
+	if prev == nil {
+		return 0
+	}
+	var applied, overwritten webgpu.ShaderStage
+	for _, t := range prev.bindings {
+		if t.kind != kind || t.index != index {
+			continue
+		}
+		if t.group == group && t.binding == binding {
+			applied |= vis & t.stages
+		} else {
+			overwritten |= t.stages
+		}
+	}
+	return applied &^ overwritten
+}
+
+func bindingsMatchForGroup(a, b *pipelineRes, group uint32) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	var countA, countB int
+	for _, ta := range a.bindings {
+		if ta.group != group {
+			continue
+		}
+		countA++
+		if !slices.Contains(b.bindings, ta) {
+			return false
+		}
+	}
+	for _, tb := range b.bindings {
+		if tb.group == group {
+			countB++
+		}
+	}
+	return countA == countB
 }
 
 func findBoundEntry(bg *boundGroupSnapshot, binding uint32) (*boundEntry, bool) {

@@ -33,8 +33,18 @@ func TestPortalRequestPathAndSanitize(t *testing.T) {
 	if got := FormatWaylandParentWindow("bad\x00id"); got != "" {
 		t.Fatalf("FormatWaylandParentWindow(NUL) = %q, want empty", got)
 	}
-	if got := sanitizePortalParentWindow("bad\x00parent"); got != "" {
-		t.Fatalf("sanitizePortalParentWindow(NUL) = %q, want empty", got)
+	for _, bad := range []string{"wayland:", "bad\xffid", "wayland:\xff"} {
+		if got := FormatWaylandParentWindow(bad); got != "" {
+			t.Fatalf("FormatWaylandParentWindow(%q) = %q, want empty", bad, got)
+		}
+	}
+	for _, bad := range []string{"bad\x00parent", "wayland:", "x11:", "wayland:\xff"} {
+		if got := sanitizePortalParentWindow(bad); got != "" {
+			t.Fatalf("sanitizePortalParentWindow(%q) = %q, want empty", bad, got)
+		}
+	}
+	if got := sanitizePortalParentWindow("wayland:ok"); got != "wayland:ok" {
+		t.Fatalf("sanitizePortalParentWindow(valid) = %q, want wayland:ok", got)
 	}
 }
 

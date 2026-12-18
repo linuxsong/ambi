@@ -35,15 +35,18 @@ func (s TitleBarSettings) Controls(resizable, rightToLeft bool) (left, right []p
 	return left, right
 }
 
-// FilterControlsForKind omits minimize and maximize controls for Dialog and
-// Utility windows while preserving close controls.
-func FilterControlsForKind(controls []platform.WindowControl, kind platform.WindowKind) []platform.WindowControl {
-	if kind == platform.WindowKindRegular || len(controls) == 0 {
+// FilterControlsForWindow omits minimize and maximize controls for Dialog and
+// Utility windows, and omits minimize for modal windows, while preserving
+// close controls.
+func FilterControlsForWindow(controls []platform.WindowControl, kind platform.WindowKind, modal platform.WindowModality) []platform.WindowControl {
+	hideMaximize := kind != platform.WindowKindRegular
+	hideMinimize := kind != platform.WindowKindRegular || modal != platform.WindowModalityNone
+	if (!hideMaximize && !hideMinimize) || len(controls) == 0 {
 		return controls
 	}
 	out := make([]platform.WindowControl, 0, len(controls))
 	for _, c := range controls {
-		if c == platform.WindowControlMinimize || c == platform.WindowControlMaximize {
+		if (hideMinimize && c == platform.WindowControlMinimize) || (hideMaximize && c == platform.WindowControlMaximize) {
 			continue
 		}
 		out = append(out, c)

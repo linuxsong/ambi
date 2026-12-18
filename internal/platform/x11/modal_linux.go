@@ -49,12 +49,13 @@ func (w *window) detachTreeOnClose() {
 		return
 	}
 	p := w.p
+	skipNative := p == nil || p.x == nil || p.x.deleteProperty == nil || p.skipNativeCleanup()
 	for _, child := range w.children {
 		if child == nil {
 			continue
 		}
 		child.parent = nil
-		if !child.closed && !child.destroyed && child.id != 0 && p != nil && p.x != nil && p.x.deleteProperty != nil {
+		if !skipNative && !child.closed && !child.destroyed && child.id != 0 {
 			p.x.deleteProperty(p.dpy, child.id, xaWMTransientFor)
 		}
 	}
@@ -114,23 +115,50 @@ func (w *window) desiredStaticWMStates() []uint64 {
 	return states
 }
 
-func (w *window) centerOverParentBeforeMap(frame platform.FrameInsets) (x11Rect, bool) {
+func (w *window) canAnchorChildCenter() bool {
+	return !w.closed && !w.destroyed && !w.hidden && w.panel == nil &&
+		w.state != platform.WindowStateMinimized && !w.observed.wmHidden && !w.observed.icccmIconic &&
+		w.currentSize.w > 0 && w.currentSize.h > 0
+}
+
+func (w *window) parentCenterAnchor() (x11Rect, bool) {
 	parent := w.parent
-	if parent == nil || parent.closed || parent.destroyed || parent.hidden || parent.panel != nil ||
-		parent.state == platform.WindowStateMinimized || parent.observed.wmHidden || parent.observed.icccmIconic ||
-		parent.currentSize.w == 0 || parent.currentSize.h == 0 || w.p == nil || w.p.x == nil {
+	if parent == nil || !parent.canAnchorChildCenter() {
 		return x11Rect{}, false
 	}
-	po, ok := parent.outerOrigin()
-	if !ok {
+	var po x11Point
+	if parent.isMapped() {
+		var ok bool
+		po, ok = parent.outerOrigin()
+		if !ok {
+			return x11Rect{}, false
+		}
+	} else if parent.mapping.phase == x11MapMapping && parent.placement.hintActive {
+		po = x11Point{x: parent.placement.hintX, y: parent.placement.hintY}
+	} else {
 		return x11Rect{}, false
 	}
-	pExt, _ := parent.frameExtents()
-	parentOuter := x11Rect{
+	pExt, ok := parent.frameExtents()
+	if !ok && parent.decoration == nil && parent.placement.saved != "" {
+		if saved, valid := decodeX11Placement(parent.placement.saved); valid {
+			pExt = saved.frame
+		}
+	}
+	return x11Rect{
 		x:      po.x,
 		y:      po.y,
 		width:  int32(parent.currentSize.w) + int32(pExt.Left+pExt.Right),
 		height: int32(parent.currentSize.h) + int32(pExt.Top+pExt.Bottom),
+	}, true
+}
+
+func (w *window) centerOverParentBeforeMap(frame platform.FrameInsets) (x11Rect, bool) {
+	if w.p == nil || w.p.x == nil {
+		return x11Rect{}, false
+	}
+	parentOuter, ok := w.parentCenterAnchor()
+	if !ok {
+		return x11Rect{}, false
 	}
 	displays := w.p.queryDisplays()
 	var work x11Rect
@@ -152,7 +180,8 @@ func (w *window) centerOverParentBeforeMap(frame platform.FrameInsets) (x11Rect,
 
 func (w *window) fallbackFocusIfUnmanaged() {
 	p := w.p
-	if p == nil || p.x == nil || p.x.setInputFocus == nil || p.x.getWindowAttributes == nil || p.x.queryTree == nil {
+	if p == nil || p.x == nil || p.x.setInputFocus == nil || p.x.getWindowAttributes == nil ||
+		p.x.queryTree == nil || p.x.getWindowProperty == nil || p.atoms.netWMSupport == 0 {
 		return
 	}
 	if len(p.windowManagerSupport()) != 0 {

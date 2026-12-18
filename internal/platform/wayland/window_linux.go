@@ -240,9 +240,6 @@ func (p *Platform) newToplevelWindow(opts platform.WindowOptions, h platform.Han
 		w.destroyObjects()
 		return nil, p.err
 	}
-	if parent != nil {
-		w.attachToParentModel(parent)
-	}
 	if p.fractional != 0 && p.viewporter != 0 {
 		w.scale120 = 120
 		w.viewport = p.create(p.viewporter, 1, "wp_viewport", 0, w.surface)
@@ -257,6 +254,9 @@ func (p *Platform) newToplevelWindow(opts platform.WindowOptions, h platform.Han
 	if p.err != nil {
 		w.destroyObjects()
 		return nil, p.err
+	}
+	if parent != nil {
+		w.attachToParentModel(parent)
 	}
 	if !w.hidden {
 		w.initialCommit()
@@ -1305,7 +1305,7 @@ func (w *window) Close() {
 	}
 	w.closed = true
 	w.detachTreeOnClose()
-	w.p.cancelWindowExports(w, false)
+	w.p.cancelWindowExports(w, true)
 	w.p.releaseWindowActiveExports(w)
 	w.p.input.windowLeftDragForClose(w)
 	w.unmapDeferred = false
@@ -1408,8 +1408,8 @@ func (w *window) SetTitleBarDirection(rightToLeft bool) {
 func (w *window) DrawnControls() (left, right []platform.WindowControl, style platform.WindowControlStyle) {
 	if w.panel == nil && w.current.csd && !w.current.fullscreen {
 		left, right = w.p.settings.TitleBar.Controls(w.options.Resizable, w.titleBarRightToLeft)
-		left = linuxdesktop.FilterControlsForKind(left, w.options.Kind)
-		right = linuxdesktop.FilterControlsForKind(right, w.options.Kind)
+		left = linuxdesktop.FilterControlsForWindow(left, w.options.Kind, w.options.Modal)
+		right = linuxdesktop.FilterControlsForWindow(right, w.options.Kind, w.options.Modal)
 	}
 	return left, right, platform.WindowControlStyleGNOME
 }

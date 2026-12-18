@@ -911,7 +911,10 @@ var _ platform.Launcher = (*plat)(nil)
 var _ platform.ShellFiles = (*plat)(nil)
 var _ platform.ShareTarget = (*plat)(nil)
 
-func (p *plat) resolvePortalParentWindow(_ context.Context, parent platform.Window, done func(linuxdesktop.ParentWindowResult, error)) {
+func (p *plat) resolvePortalParentWindow(ctx context.Context, parent platform.Window, done func(linuxdesktop.ParentWindowResult, error)) {
+	if done == nil {
+		return
+	}
 	if parent == nil {
 		done(linuxdesktop.ParentWindowResult{}, nil)
 		return
@@ -919,6 +922,10 @@ func (p *plat) resolvePortalParentWindow(_ context.Context, parent platform.Wind
 	w, ok := parent.(*window)
 	if !ok || w == nil || w.p != p || w.closed || w.destroyed || w.id == 0 || w.panel != nil {
 		done(linuxdesktop.ParentWindowResult{}, errors.New("x11: invalid or closed parent window"))
+		return
+	}
+	if p.isDead() || p.shuttingDown || p.quit.Load() || (ctx != nil && ctx.Err() != nil) {
+		done(linuxdesktop.ParentWindowResult{}, platform.ErrCanceled)
 		return
 	}
 	if w.hidden {

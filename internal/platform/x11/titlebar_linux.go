@@ -139,8 +139,8 @@ func (p *plat) property32(w, prop, expectedType uint64) []uint64 {
 func (w *window) updateDecorationControls() {
 	d := w.decoration
 	left, right := w.p.titleBarSettings.Controls(w.resizable && !d.fullscreen, d.rightToLeft)
-	d.left = linuxdesktop.FilterControlsForKind(left, w.kind)
-	d.right = linuxdesktop.FilterControlsForKind(right, w.kind)
+	d.left = linuxdesktop.FilterControlsForWindow(left, w.kind, w.modality)
+	d.right = linuxdesktop.FilterControlsForWindow(right, w.kind, w.modality)
 }
 
 func (w *window) SetTitleBarDirection(rightToLeft bool) {
@@ -439,7 +439,7 @@ func (w *window) showWindowMenu(x, y float32) {
 
 func (w *window) resizeEdgeAt(x, y float32) linuxdesktop.ResizeEdge {
 	d := w.decoration
-	if d == nil || !w.resizable || d.maximized || d.fullscreen {
+	if d == nil || w.modalBlocked || !w.resizable || d.maximized || d.fullscreen {
 		return 0
 	}
 	edge := linuxdesktop.ResizeEdgeAt(x, y, w.logical(int32(w.currentSize.w)), w.logical(int32(w.currentSize.h)))
@@ -476,12 +476,10 @@ func (w *window) decorationButton(event *xButtonEvent, x, y float32) bool {
 	}
 	d.moveResize = false
 	d.pressX, d.pressY = event.XRoot, event.YRoot
-	if !w.modalBlocked {
-		if edge := w.resizeEdgeAt(x, y); edge != 0 {
-			w.clicks.reset()
-			w.beginMoveResize(resizeDirection(edge))
-			return true
-		}
+	if edge := w.resizeEdgeAt(x, y); edge != 0 {
+		w.clicks.reset()
+		w.beginMoveResize(resizeDirection(edge))
+		return true
 	}
 	return false
 }

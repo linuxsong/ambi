@@ -238,7 +238,8 @@ func TestX11ModalValidationAndStateUnit(t *testing.T) {
 		t.Fatalf("SetFullScreen(false) while blocked = %+v, want remove fullscreen", sentMsgs)
 	}
 
-	// Dialog & Utility CSD controls filter Minimize/Maximize while preserving Close.
+	// Dialog & Utility CSD controls filter Minimize/Maximize while preserving Close,
+	// and modal Regular windows omit Minimize while retaining Maximize and Close.
 	p.titleBarSettings.Layout = "icon:minimize,maximize,close"
 	csdDlg := &window{p: p, id: 201, kind: platform.WindowKindDialog, resizable: true, decoration: &windowDecoration{}}
 	csdDlg.updateDecorationControls()
@@ -250,6 +251,46 @@ func TestX11ModalValidationAndStateUnit(t *testing.T) {
 	}
 	if !slices.Equal(right, []platform.WindowControl{platform.WindowControlClose}) {
 		t.Fatalf("CSD dialog right controls = %v, want [Close]", right)
+	}
+	csdModalReg := &window{p: p, id: 202, kind: platform.WindowKindRegular, modality: platform.WindowModalityApplication, resizable: true, decoration: &windowDecoration{}}
+	csdModalReg.updateDecorationControls()
+	_, regRight, _ := csdModalReg.DrawnControls()
+	if !slices.Equal(regRight, []platform.WindowControl{platform.WindowControlMaximize, platform.WindowControlClose}) {
+		t.Fatalf("CSD modal Regular right controls = %v, want [Maximize Close]", regRight)
+	}
+
+	// resizeEdgeAt returns 0 while modalBlocked and resumes when unblocked.
+	p.scale = 1
+	parent.observed.wmFullscreen = false
+	parent.decoration.fullscreen = false
+	if edge := parent.resizeEdgeAt(1, 1); edge != 0 {
+		t.Fatalf("blocked parent resizeEdgeAt(1, 1) = %v, want 0", edge)
+	}
+	parent.SetModalBlocked(false)
+	if edge := parent.resizeEdgeAt(1, 1); edge == 0 {
+		t.Fatal("unblocked parent resizeEdgeAt(1, 1) = 0, want non-zero edge")
+	}
+	parent.SetModalBlocked(true)
+
+	// resolvePortalParentWindow nil callback, canceled context, and shuttingDown guards.
+	p.resolvePortalParentWindow(context.Background(), parent, nil)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var canceledErr error
+	p.resolvePortalParentWindow(canceledCtx, parent, func(_ linuxdesktop.ParentWindowResult, err error) {
+		canceledErr = err
+	})
+	if canceledErr != platform.ErrCanceled {
+		t.Fatalf("resolvePortalParentWindow(canceled) err = %v, want ErrCanceled", canceledErr)
+	}
+	p.shuttingDown = true
+	var shutdownErr error
+	p.resolvePortalParentWindow(context.Background(), parent, func(_ linuxdesktop.ParentWindowResult, err error) {
+		shutdownErr = err
+	})
+	p.shuttingDown = false
+	if shutdownErr != platform.ErrCanceled {
+		t.Fatalf("resolvePortalParentWindow(shuttingDown) err = %v, want ErrCanceled", shutdownErr)
 	}
 
 	parent.ModalAttention()
@@ -270,6 +311,13 @@ func TestX11ModalValidationAndStateUnit(t *testing.T) {
 		t.Fatalf("focusWin = %d, want %d when unmanaged and viewable", focusWin, child.id)
 	}
 	focusWin = 0
+	savedSupportAtom := p.atoms.netWMSupport
+	p.atoms.netWMSupport = 0
+	child.fallbackFocusIfUnmanaged()
+	p.atoms.netWMSupport = savedSupportAtom
+	if focusWin != 0 {
+		t.Fatalf("focusWin = %d, want 0 when netWMSupport atom is 0", focusWin)
+	}
 	wmSupported = []uint64{a.netWMState}
 	child.fallbackFocusIfUnmanaged()
 	if focusWin != 0 {
@@ -283,6 +331,106 @@ func TestX11ModalValidationAndStateUnit(t *testing.T) {
 	}
 	if !slices.Equal(deleteCalls, [][2]uint64{{200, xaWMTransientFor}}) {
 		t.Fatalf("deleteCalls = %v, want [[200 %d]]", deleteCalls, xaWMTransientFor)
+	}
+
+	// ShutdownSafety: renderAbandoned skips native XDeleteProperty while still detaching model links.
+	deleteCalls = nil
+	p2 := &plat{x: fakeX, dpy: 1, root: rootID, atoms: a}
+	p2.renderAbandoned.Store(true)
+	parent2 := &window{p: p2, h: &recorder{}, id: 300}
+	child2 := &window{p: p2, h: &recorder{}, id: 301}
+	child2.attachToParentModel(parent2)
+	parent2.retire()
+	if child2.parent != nil || len(parent2.children) != 0 {
+		t.Fatalf("ShutdownSafety retire did not detach model links: child2.parent=%v children=%d", child2.parent, len(parent2.children))
+	}
+	if len(deleteCalls) != 0 {
+		t.Fatalf("ShutdownSafety retire emitted XDeleteProperty: %v", deleteCalls)
+	}
+}
+
+func TestX11CenterOverParentPhaseGuards(t *testing.T) {
+	var moved [][2]int32
+	fakeX := &xlibAPI{
+		translateCoordinates: func(_ uintptr, _, _ uint64, _, _ int32, dx, dy *int32, _ *uint64) int32 {
+			*dx, *dy = 400, 300
+			return 1
+		},
+		moveWindow: func(_ uintptr, _ uint64, x, y int32) int32 {
+			moved = append(moved, [2]int32{x, y})
+			return 1
+		},
+	}
+	p := &plat{x: fakeX, dpy: 1, root: 1, scale: 1}
+
+	newPair := func(parentPhase x11MapPhase, hintActive bool, hintX, hintY int32, hidden bool, state platform.WindowState) (*window, *window) {
+		parent := &window{
+			p:           p,
+			id:          10,
+			currentSize: x11Size{w: 600, h: 400},
+			mapping:     x11MappingState{phase: parentPhase},
+			placement:   x11PlacementState{hintActive: hintActive, hintX: hintX, hintY: hintY},
+			hidden:      hidden,
+			state:       state,
+		}
+		child := &window{
+			p:           p,
+			id:          20,
+			currentSize: x11Size{w: 200, h: 100},
+		}
+		child.attachToParentModel(parent)
+		return parent, child
+	}
+
+	// 1. Mapped parent centers over outerOrigin().
+	moved = nil
+	_, cMapped := newPair(x11MapMapped, false, 0, 0, false, platform.WindowStateNormal)
+	if _, ok := cMapped.centerOverParentBeforeMap(platform.FrameInsets{}); !ok || !cMapped.placement.hintActive ||
+		cMapped.placement.hintX != 600 || cMapped.placement.hintY != 450 || len(moved) != 1 {
+		t.Fatalf("mapped parent center failed: hint=(%v,%d,%d) moved=%v",
+			cMapped.placement.hintActive, cMapped.placement.hintX, cMapped.placement.hintY, moved)
+	}
+
+	// 2. Same-frame parent in x11MapMapping without hintActive must NOT center over bogus (0,0).
+	moved = nil
+	_, cMappingNoHint := newPair(x11MapMapping, false, 0, 0, false, platform.WindowStateNormal)
+	if _, ok := cMappingNoHint.centerOverParentBeforeMap(platform.FrameInsets{}); ok || cMappingNoHint.placement.hintActive || len(moved) != 0 {
+		t.Fatalf("unmapped x11MapMapping without hint unexpectedly centered: ok=%v hint=%v moved=%v",
+			ok, cMappingNoHint.placement.hintActive, moved)
+	}
+
+	// 3. Restoring parent in x11MapMapping WITH hintActive centers over restored hint coordinates.
+	moved = nil
+	parentRestore, cMappingHint := newPair(x11MapMapping, true, 500, 200, false, platform.WindowStateNormal)
+	parentRestore.placement.saved = encodeX11Placement(x11SavedPlacement{
+		x: 500, y: 200, w: 600, h: 400,
+		frame:   platform.FrameInsets{Left: 10, Right: 10, Top: 30, Bottom: 10},
+		monitor: x11Rect{x: 0, y: 0, width: 1920, height: 1080},
+		scale:   1,
+	})
+	if _, ok := cMappingHint.centerOverParentBeforeMap(platform.FrameInsets{}); !ok || !cMappingHint.placement.hintActive ||
+		cMappingHint.placement.hintX != 710 || cMappingHint.placement.hintY != 370 || len(moved) != 1 {
+		t.Fatalf("restoring parent with hint failed: hint=(%v,%d,%d) moved=%v",
+			cMappingHint.placement.hintActive, cMappingHint.placement.hintX, cMappingHint.placement.hintY, moved)
+	}
+
+	// 4. Withdrawing, hidden, or minimized parent skips centering cleanly.
+	for _, tc := range []struct {
+		name   string
+		phase  x11MapPhase
+		hint   bool
+		hidden bool
+		state  platform.WindowState
+	}{
+		{name: "withdrawing", phase: x11MapWithdrawing, hint: true, state: platform.WindowStateNormal},
+		{name: "hidden", phase: x11MapHidden, hint: true, hidden: true, state: platform.WindowStateNormal},
+		{name: "minimized", phase: x11MapMapped, state: platform.WindowStateMinimized},
+	} {
+		moved = nil
+		_, c := newPair(tc.phase, tc.hint, 500, 200, tc.hidden, tc.state)
+		if _, ok := c.centerOverParentBeforeMap(platform.FrameInsets{}); ok || c.placement.hintActive || len(moved) != 0 {
+			t.Fatalf("%s parent unexpectedly centered: ok=%v hint=%v moved=%v", tc.name, ok, c.placement.hintActive, moved)
+		}
 	}
 }
 

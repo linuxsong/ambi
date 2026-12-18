@@ -62,6 +62,10 @@ func (w *window) attachToParentModel(parent *window) {
 	}
 }
 
+func (w *window) canSendProtocol() bool {
+	return w.p != nil && !w.p.skipNativeCleanup() && w.p.client != nil && w.p.client.marshal != nil
+}
+
 func (w *window) detachTreeOnClose() {
 	if w.parent != nil {
 		w.parent.children = slices.DeleteFunc(w.parent.children, func(c *window) bool { return c == w })
@@ -70,11 +74,16 @@ func (w *window) detachTreeOnClose() {
 	if len(w.children) == 0 {
 		return
 	}
+	skipNative := w.p == nil || w.p.skipNativeCleanup()
 	for _, child := range w.children {
 		if child == nil {
 			continue
 		}
 		child.parent = nil
+		if skipNative {
+			child.appliedParent = 0
+			continue
+		}
 		if !child.closed && !child.hidden && child.top != 0 && child.inFlightPresents == 0 {
 			child.reconcileParent(true)
 		}
@@ -94,7 +103,7 @@ func (w *window) desiredParentToplevel() uintptr {
 }
 
 func (w *window) reconcileParent(commit bool) {
-	if w.closed || w.panel != nil || w.top == 0 || w.inFlightPresents != 0 || w.p == nil || w.p.client == nil || w.p.client.marshal == nil {
+	if w.closed || w.panel != nil || w.top == 0 || w.inFlightPresents != 0 || !w.canSendProtocol() {
 		return
 	}
 	want := w.desiredParentToplevel()
@@ -105,11 +114,12 @@ func (w *window) reconcileParent(commit bool) {
 	w.appliedParent = want
 	if commit && w.canPureCommitIdle() {
 		w.p.send(w.surface, 6)
+		w.committedLimits = w.sentLimits
 	}
 }
 
 func (w *window) reattachVisibleChildren() {
-	if len(w.children) == 0 || w.closed || w.hidden || w.top == 0 || !w.initialSent || w.p == nil || w.p.client == nil || w.p.client.marshal == nil {
+	if len(w.children) == 0 || w.closed || w.hidden || w.top == 0 || !w.initialSent || !w.canSendProtocol() {
 		return
 	}
 	for _, child := range w.children {
@@ -129,13 +139,13 @@ func (w *window) detachChildrenParentOnUnmap() {
 		return
 	}
 	for _, child := range w.children {
-		if child == nil || child.closed || child.top == 0 {
+		if child == nil || child.closed || child.top == 0 || child.appliedParent == 0 {
 			continue
 		}
-		if child.appliedParent != 0 && child.inFlightPresents == 0 && !child.hidden &&
-			child.p != nil && child.p.client != nil && child.p.client.marshal != nil {
-			child.p.send(child.top, 1, 0) // clear before parent toplevel is destroyed
+		if child.inFlightPresents != 0 || child.hidden || !child.canSendProtocol() {
+			continue
 		}
+		child.p.send(child.top, 1, 0) // clear before parent toplevel is destroyed
 		child.appliedParent = 0
 	}
 }
@@ -149,6 +159,13 @@ func (w *window) SetModalBlocked(blocked bool) {
 	if blocked {
 		w.pressSeat = 0
 		w.pressSerial = 0
+	}
+	if w.p != nil && w.p.input != nil && !w.p.skipNativeCleanup() {
+		for _, s := range w.p.input.seats {
+			if s != nil && s.pointed == w {
+				s.applyCursor()
+			}
+		}
 	}
 }
 
@@ -229,16 +246,16 @@ func (r *xdgForeignExportRequest) finish(handle string, canceled bool) {
 		delete(p.pendingExports, r)
 	}
 	shuttingDown := p != nil && (p.shuttingDown || p.dead || p.quit.Load())
-	if canceled || shuttingDown {
+	winGone := r.w == nil || r.w.closed || r.w.destroyed
+	if canceled || shuttingDown || winGone {
 		r.destroyExported()
 		if r.onDone != nil {
 			r.onDone(linuxdesktop.ParentWindowResult{}, platform.ErrCanceled)
 		}
 		return
 	}
-	winClosed := r.w == nil || r.w.closed || r.w.destroyed || r.w.hidden || r.w.surface == 0
 	portalID := ""
-	if !winClosed && handle != "" {
+	if !r.w.hidden && r.w.surface != 0 && handle != "" {
 		portalID = linuxdesktop.FormatWaylandParentWindow(handle)
 	}
 	if portalID == "" || p == nil {
@@ -271,6 +288,9 @@ func (r *xdgForeignExportRequest) destroyExported() {
 			r.p.forget(r.exported)
 		} else if r.p.client != nil && r.p.client.marshal != nil {
 			r.p.release(r.exported, 0)
+			if r.p.display != 0 && r.p.client.flush != nil {
+				r.p.client.flush(r.p.display)
+			}
 		} else {
 			r.p.forget(r.exported)
 		}

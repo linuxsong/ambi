@@ -195,7 +195,7 @@ func (p *Platform) registryEvent(op uint32, args []uintptr) {
 				}
 				p.xdgExporter = 0
 				p.xdgExporterID = 0
-				p.cancelPendingExports()
+				p.cancelWindowExports(nil, false)
 			}
 		case "wp_fifo_manager_v1":
 			p.err = errors.New("wayland: compositor withdrew FIFO presentation support")

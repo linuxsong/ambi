@@ -124,21 +124,29 @@ func TestResizeEdgeAt(t *testing.T) {
 	}
 }
 
-func TestFilterControlsForKind(t *testing.T) {
+func TestFilterControlsForWindow(t *testing.T) {
 	all := []platform.WindowControl{
 		platform.WindowControlMinimize,
 		platform.WindowControlMaximize,
 		platform.WindowControlClose,
 	}
-	if got := FilterControlsForKind(all, platform.WindowKindRegular); !slices.Equal(got, all) {
-		t.Fatalf("Regular = %v, want %v", got, all)
+	if got := FilterControlsForWindow(all, platform.WindowKindRegular, platform.WindowModalityNone); !slices.Equal(got, all) {
+		t.Fatalf("Regular+None = %v, want %v", got, all)
 	}
-	for _, kind := range []platform.WindowKind{platform.WindowKindDialog, platform.WindowKindUtility} {
-		if got := FilterControlsForKind(all, kind); !slices.Equal(got, []platform.WindowControl{platform.WindowControlClose}) {
-			t.Fatalf("kind %d = %v, want [Close]", kind, got)
+	for _, modal := range []platform.WindowModality{platform.WindowModalityWindow, platform.WindowModalityApplication} {
+		want := []platform.WindowControl{platform.WindowControlMaximize, platform.WindowControlClose}
+		if got := FilterControlsForWindow(all, platform.WindowKindRegular, modal); !slices.Equal(got, want) {
+			t.Fatalf("Regular+modal(%d) = %v, want %v", modal, got, want)
 		}
 	}
-	if got := FilterControlsForKind(nil, platform.WindowKindDialog); got != nil {
+	for _, kind := range []platform.WindowKind{platform.WindowKindDialog, platform.WindowKindUtility} {
+		for _, modal := range []platform.WindowModality{platform.WindowModalityNone, platform.WindowModalityWindow, platform.WindowModalityApplication} {
+			if got := FilterControlsForWindow(all, kind, modal); !slices.Equal(got, []platform.WindowControl{platform.WindowControlClose}) {
+				t.Fatalf("kind %d modal %d = %v, want [Close]", kind, modal, got)
+			}
+		}
+	}
+	if got := FilterControlsForWindow(nil, platform.WindowKindDialog, platform.WindowModalityNone); got != nil {
 		t.Fatalf("empty = %v, want nil", got)
 	}
 }

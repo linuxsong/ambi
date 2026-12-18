@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -31,20 +32,26 @@ func FormatX11ParentWindow(xid uint64) string {
 }
 
 // FormatWaylandParentWindow encodes an exported xdg-foreign handle into the
-// XDG Desktop Portal parent_window identifier ("wayland:<handle>"). Empty or
-// NUL-containing handles return "".
+// XDG Desktop Portal parent_window identifier ("wayland:<handle>"). Empty,
+// bare-prefix, non-UTF-8, or NUL-containing handles return "".
 func FormatWaylandParentWindow(handle string) string {
-	if handle == "" || strings.ContainsRune(handle, 0) {
+	if handle == "" || !utf8.ValidString(handle) || strings.ContainsRune(handle, 0) {
 		return ""
 	}
-	if strings.HasPrefix(handle, "wayland:") {
+	if suffix, ok := strings.CutPrefix(handle, "wayland:"); ok {
+		if suffix == "" {
+			return ""
+		}
 		return handle
 	}
 	return "wayland:" + handle
 }
 
 func sanitizePortalParentWindow(parent string) string {
-	if parent == "" || strings.ContainsRune(parent, 0) {
+	if parent == "" || !utf8.ValidString(parent) || strings.ContainsRune(parent, 0) {
+		return ""
+	}
+	if parent == "wayland:" || parent == "x11:" {
 		return ""
 	}
 	return parent

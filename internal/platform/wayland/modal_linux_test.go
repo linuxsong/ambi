@@ -237,6 +237,7 @@ func newModalMockPlatform(t *testing.T, mc *modalMockClient) *Platform {
 		input:           &input{},
 		wake:            wake,
 	}
+	p.input.p = p
 	p.Services = linuxdesktop.New("wayland", p.Post)
 	p.Services.ResolveParentWindow = p.resolvePortalParentWindow
 	return p
@@ -310,7 +311,8 @@ func TestWaylandModalValidationAndSetParentProtocol(t *testing.T) {
 		t.Fatalf("set_parent(%d) before commit(%d) failed: calls=%+v", setParentIdx, commitIdx, calls)
 	}
 
-	// 3. Dialog & Utility filter out Minimize/Maximize controls in DrawnControls while preserving Close.
+	// 3. Dialog & Utility filter out Minimize/Maximize controls in DrawnControls while preserving Close,
+	// and modal Regular windows omit Minimize while retaining Maximize and Close.
 	p.settings.TitleBar.Layout = "icon:minimize,maximize,close"
 	left, right, _ := child.DrawnControls()
 	for _, c := range append(slices.Clone(left), right...) {
@@ -321,8 +323,22 @@ func TestWaylandModalValidationAndSetParentProtocol(t *testing.T) {
 	if !slices.Equal(right, []platform.WindowControl{platform.WindowControlClose}) {
 		t.Fatalf("dialog DrawnControls right = %v, want [Close]", right)
 	}
+	modalRegPW, err := p.NewWindow(platform.WindowOptions{
+		Title: "modal-regular", Width: 300, Height: 200, Resizable: true,
+		Kind: platform.WindowKindRegular, Modal: platform.WindowModalityApplication,
+		TitleBar: platform.TitleBarOverlay,
+	}, &modalMockHandler{})
+	if err != nil {
+		t.Fatalf("NewWindow(modal-regular) failed: %v", err)
+	}
+	modalReg := modalRegPW.(*window)
+	_, modalRegRight, _ := modalReg.DrawnControls()
+	if !slices.Equal(modalRegRight, []platform.WindowControl{platform.WindowControlMaximize, platform.WindowControlClose}) {
+		t.Fatalf("modal Regular DrawnControls right = %v, want [Maximize Close]", modalRegRight)
+	}
+	modalReg.Close()
 
-	// 4. Strategy I deferred attach when child has inFlightPresents > 0.
+	// 4. Strategy I deferred attach when child has inFlightPresents > 0, and single commit syncs committedLimits.
 	child.inFlightPresents = 1
 	mc.takeCalls()
 	parent.hasBuffer = true
@@ -334,6 +350,7 @@ func TestWaylandModalValidationAndSetParentProtocol(t *testing.T) {
 		t.Fatal("child.hasPendingProtocolWork() = false while appliedParent cleared under Strategy I")
 	}
 	child.inFlightPresents = 0
+	child.committedLimits = wlSizeLimits{} // force uncommitted sentLimits alongside set_parent
 	child.reconcile()
 	calls = mc.takeCalls()
 	if !slices.ContainsFunc(calls, func(c modalMockCall) bool {
@@ -341,6 +358,42 @@ func TestWaylandModalValidationAndSetParentProtocol(t *testing.T) {
 	}) {
 		t.Fatalf("reconcile() did not re-send set_parent: calls=%+v", calls)
 	}
+	commitCount := 0
+	for _, c := range calls {
+		if c.iface == "wl_surface" && c.proxy == child.surface && c.op == 6 {
+			commitCount++
+		}
+	}
+	if commitCount != 1 || child.committedLimits != child.sentLimits {
+		t.Fatalf("reconcile() commitCount=%d committedLimits==sentLimits:%v, want 1 and true (calls=%+v)",
+			commitCount, child.committedLimits == child.sentLimits, calls)
+	}
+
+	// 4b. Strategy I unmap detach keeps child.appliedParent non-zero when child.inFlightPresents > 0,
+	// so reconcile() sends set_parent(0) once child completes present (protects 3-level chains).
+	child.inFlightPresents = 1
+	mc.takeCalls()
+	parent.detachChildrenParentOnUnmap()
+	if calls := mc.takeCalls(); len(calls) != 0 {
+		t.Fatalf("detachChildrenParentOnUnmap wrote protocol while child inFlightPresents=1: %+v", calls)
+	}
+	if child.appliedParent != parent.top {
+		t.Fatalf("child.appliedParent = %d, want %d preserved while inFlightPresents=1", child.appliedParent, parent.top)
+	}
+	parent.hidden = true
+	if !child.hasPendingProtocolWork() {
+		t.Fatal("child.hasPendingProtocolWork() = false while stale appliedParent awaits reconcile")
+	}
+	child.inFlightPresents = 0
+	child.reconcile()
+	if calls := mc.takeCalls(); !slices.ContainsFunc(calls, func(c modalMockCall) bool {
+		return c.iface == "xdg_toplevel" && c.proxy == child.top && c.op == 1 && len(c.args) == 1 && c.args[0] == 0
+	}) || child.appliedParent != 0 {
+		t.Fatalf("deferred set_parent(0) failed: appliedParent=%d calls=%+v", child.appliedParent, calls)
+	}
+	parent.hidden = false
+	parent.reattachVisibleChildren()
+	mc.takeCalls()
 
 	// 5. Parent Hide() clears child parent before destroying role; Activate() re-binds new parent.top.
 	oldParentTop := parent.top
@@ -372,12 +425,33 @@ func TestWaylandModalValidationAndSetParentProtocol(t *testing.T) {
 		t.Fatalf("parent Activate did not re-bind child set_parent(%d): calls=%+v", parent.top, calls)
 	}
 
-	// 6. SetModalBlocked & ModalAttention guards + activation_linux.go recent serial window fallback.
+	// 6. SetModalBlocked & ModalAttention guards + resize cursor reset + activation_linux.go recent serial window fallback.
+	parent.current.csd = true
 	parent.pressSeat = 6
 	parent.pressSerial = 42
+	cursorSeat := &inputSeat{
+		input:      p.input,
+		proxy:      6,
+		pointer:    70,
+		pointed:    parent,
+		xPos:       1,
+		yPos:       1,
+		seatCursor: seatCursor{cursorDevice: 71},
+	}
+	p.input.seats = map[uint32]*inputSeat{1: cursorSeat}
+	cursorSeat.applyCursor()
+	if cursorSeat.appliedShape != edgeCursorShapes[linuxdesktop.ResizeEdgeTopLeft] {
+		t.Fatalf("pre-block edge cursor shape = %d, want resize top-left (%d)", cursorSeat.appliedShape, edgeCursorShapes[linuxdesktop.ResizeEdgeTopLeft])
+	}
 	parent.SetModalBlocked(true)
 	if parent.pressSeat != 0 {
 		t.Fatalf("SetModalBlocked(true) left pressSeat=%d", parent.pressSeat)
+	}
+	if edge := parent.resizeEdgeAt(1, 1); edge != linuxdesktop.ResizeEdgeNone {
+		t.Fatalf("blocked parent resizeEdgeAt(1, 1) = %v, want ResizeEdgeNone", edge)
+	}
+	if cursorSeat.appliedShape != platformCursorShape(parent.cursor) {
+		t.Fatalf("blocked parent cursor shape = %d, want default (%d)", cursorSeat.appliedShape, platformCursorShape(parent.cursor))
 	}
 	mc.takeCalls()
 	parent.pressSeat = 6
@@ -441,6 +515,56 @@ func TestWaylandModalValidationAndSetParentProtocol(t *testing.T) {
 	}
 	child.Close()
 	appDlg.Close()
+
+	// 8. Creation failure after createRole (viewporter returns 0) must not leak parent.children.
+	failMC := newModalMockClient()
+	failClient := failMC.client()
+	origMarshal := failClient.marshal
+	failClient.marshal = func(proxy uintptr, op uint32, iface *wlInterface, version, flags uint32, args *uintptr) uintptr {
+		if iface != nil && iface.name != nil && nativeString(uintptr(unsafe.Pointer(iface.name))) == "wp_viewport" {
+			return 0
+		}
+		return origMarshal(proxy, op, iface, version, flags, args)
+	}
+	pFail := newModalMockPlatform(t, failMC)
+	pFail.client = failClient
+	parentFailPW, err := pFail.NewWindow(platform.WindowOptions{Title: "owner", Width: 320, Height: 240}, &modalMockHandler{})
+	if err != nil {
+		t.Fatalf("NewWindow(owner) failed: %v", err)
+	}
+	parentFail := parentFailPW.(*window)
+	pFail.viewporter = 20
+	pFail.fractional = 21
+	if _, err := pFail.NewWindow(platform.WindowOptions{Title: "child-fail", Width: 200, Height: 120, Parent: parentFail}, &modalMockHandler{}); err == nil {
+		t.Fatal("expected NewWindow to fail when wp_viewport creation fails")
+	}
+	if len(parentFail.children) != 0 {
+		t.Fatalf("failed NewWindow leaked parent.children: %d", len(parentFail.children))
+	}
+
+	// 9. ShutdownSafety: renderAbandoned skips native set_parent/commit while clearing model links.
+	ssMC := newModalMockClient()
+	pSS := newModalMockPlatform(t, ssMC)
+	ssParentPW, err := pSS.NewWindow(platform.WindowOptions{Title: "ss-parent", Width: 400, Height: 300}, &modalMockHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssParent := ssParentPW.(*window)
+	ssChildPW, err := pSS.NewWindow(platform.WindowOptions{Title: "ss-child", Width: 200, Height: 120, Parent: ssParent}, &modalMockHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssChild := ssChildPW.(*window)
+	pSS.renderAbandoned.Store(true)
+	ssMC.takeCalls()
+	ssParent.Close()
+	if calls := ssMC.takeCalls(); len(calls) != 0 {
+		t.Fatalf("ShutdownSafety Close emitted protocol calls: %+v", calls)
+	}
+	if ssChild.parent != nil || ssChild.appliedParent != 0 || len(ssParent.children) != 0 {
+		t.Fatalf("ShutdownSafety Close did not detach tree: parent=%v applied=%d children=%d",
+			ssChild.parent, ssChild.appliedParent, len(ssParent.children))
+	}
 }
 
 func TestWaylandXDGForeignExportLifecycle(t *testing.T) {
@@ -572,19 +696,121 @@ func TestWaylandXDGForeignExportLifecycle(t *testing.T) {
 		t.Fatalf("ctx cancel = err:%v pending:%d, want ErrCanceled/0", cancelErr, len(p.pendingExports))
 	}
 
-	// 5. Global removal clears xdgExporter and cancels pending exports; shutdown releases active exports.
+	// 5. Global removal clears xdgExporter and gracefully degrades pending exports (err == nil, empty PortalID),
+	// whereas shutdown cancels pending exports with platform.ErrCanceled.
+	var globalRemovedRes linuxdesktop.ParentWindowResult
 	var globalRemovedErr error
-	p.resolvePortalParentWindow(context.Background(), parent, func(_ linuxdesktop.ParentWindowResult, err error) {
-		globalRemovedErr = err
+	globalRemovedCalled := false
+	p.resolvePortalParentWindow(context.Background(), parent, func(r linuxdesktop.ParentWindowResult, err error) {
+		globalRemovedCalled = true
+		globalRemovedRes, globalRemovedErr = r, err
 	})
 	p.registryEvent(1, []uintptr{9})
-	if p.xdgExporter != 0 || globalRemovedErr != platform.ErrCanceled || len(p.pendingExports) != 0 {
-		t.Fatalf("global_remove = exporter:%d err:%v pending:%d", p.xdgExporter, globalRemovedErr, len(p.pendingExports))
+	if !globalRemovedCalled || p.xdgExporter != 0 || globalRemovedErr != nil || globalRemovedRes.PortalID != "" || len(p.pendingExports) != 0 {
+		t.Fatalf("global_remove = called:%v exporter:%d res:%+v err:%v pending:%d",
+			globalRemovedCalled, p.xdgExporter, globalRemovedRes, globalRemovedErr, len(p.pendingExports))
 	}
 
-	// Restore exporter, export another handle, then confirm window.Close revokes active export.
+	// 6. Parent Close while export is in-flight returns platform.ErrCanceled (never launches orphan chooser);
+	// parent Hide while export is in-flight gracefully degrades to empty PortalID without error;
+	// shutdown cancels remaining pending exports with ErrCanceled.
 	mc = newModalMockClient()
 	p2 := newModalMockPlatform(t, mc)
+	wHidePW, err := p2.NewWindow(platform.WindowOptions{Title: "owner-hide", Width: 300, Height: 200}, &modalMockHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wHide := wHidePW.(*window)
+	var hideRes linuxdesktop.ParentWindowResult
+	var hideErr error
+	hideCalled := false
+	p2.resolvePortalParentWindow(context.Background(), wHide, func(r linuxdesktop.ParentWindowResult, err error) {
+		hideCalled = true
+		hideRes, hideErr = r, err
+	})
+	wHide.Hide()
+	if !hideCalled || hideErr != nil || hideRes.PortalID != "" || len(p2.pendingExports) != 0 {
+		t.Fatalf("parent Hide during export = called:%v res:%+v err:%v pending:%d",
+			hideCalled, hideRes, hideErr, len(p2.pendingExports))
+	}
+
+	wClosePW, err := p2.NewWindow(platform.WindowOptions{Title: "owner-close", Width: 300, Height: 200}, &modalMockHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wClose := wClosePW.(*window)
+	var closeErr error
+	var closeRes linuxdesktop.ParentWindowResult
+	closeCalled := false
+	p2.resolvePortalParentWindow(context.Background(), wClose, func(r linuxdesktop.ParentWindowResult, err error) {
+		closeCalled = true
+		closeRes, closeErr = r, err
+	})
+	wClose.Close()
+	if !closeCalled || closeErr != platform.ErrCanceled || closeRes.PortalID != "" || len(p2.pendingExports) != 0 {
+		t.Fatalf("parent Close during export = called:%v res:%+v err:%v pending:%d, want ErrCanceled",
+			closeCalled, closeRes, closeErr, len(p2.pendingExports))
+	}
+
+	// End-to-end via Services.OpenFiles: closing parent while export is in-flight cancels
+	// the chooser with platform.ErrCanceled instead of spawning an unparented dialog.
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	t.Setenv("PATH", t.TempDir())
+	wSvcPW, err := p2.NewWindow(platform.WindowOptions{Title: "owner-svc-close", Width: 300, Height: 200}, &modalMockHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wSvc := wSvcPW.(*window)
+	var svcErr error
+	p2.Services.OpenFiles(context.Background(), platform.OpenOptions{Parent: wSvc}, func(_ []string, err error) {
+		svcErr = err
+	})
+	wSvc.Close()
+	mc.pumpPosted(p2)
+	if svcErr != platform.ErrCanceled {
+		t.Fatalf("Services.OpenFiles after parent Close during export = %v, want ErrCanceled", svcErr)
+	}
+
+	// Late handle event after window is already marked closed also returns ErrCanceled and destroys proxy.
+	wLatePW, err := p2.NewWindow(platform.WindowOptions{Title: "owner-late-handle", Width: 300, Height: 200}, &modalMockHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wLate := wLatePW.(*window)
+	var lateErr error
+	p2.resolvePortalParentWindow(context.Background(), wLate, func(_ linuxdesktop.ParentWindowResult, err error) {
+		lateErr = err
+	})
+	var lateExported uintptr
+	for proxy, iface := range mc.proxyIface {
+		if iface == "zxdg_exported_v2" && !mc.destroyed[proxy] {
+			lateExported = proxy
+			break
+		}
+	}
+	wLate.closed = true
+	mc.emitString(lateExported, 0, "handle-too-late")
+	if lateErr != platform.ErrCanceled || !mc.destroyed[lateExported] || len(p2.activeExports) != 0 {
+		t.Fatalf("late handle on closed window = err:%v destroyed:%v active:%d", lateErr, mc.destroyed[lateExported], len(p2.activeExports))
+	}
+	wLate.closed = false
+	wLate.Close()
+
+	wShutPW, err := p2.NewWindow(platform.WindowOptions{Title: "owner-shut", Width: 300, Height: 200}, &modalMockHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wShut := wShutPW.(*window)
+	var shutErr error
+	p2.resolvePortalParentWindow(context.Background(), wShut, func(_ linuxdesktop.ParentWindowResult, err error) {
+		shutErr = err
+	})
+	p2.cancelPendingExports()
+	if shutErr != platform.ErrCanceled || len(p2.pendingExports) != 0 {
+		t.Fatalf("shutdown cancelPendingExports = err:%v pending:%d, want ErrCanceled/0", shutErr, len(p2.pendingExports))
+	}
+
+	// Active export is revoked when owner window closes.
 	w2PW, err := p2.NewWindow(platform.WindowOptions{Title: "owner2", Width: 300, Height: 200}, &modalMockHandler{})
 	if err != nil {
 		t.Fatal(err)
@@ -599,7 +825,7 @@ func TestWaylandXDGForeignExportLifecycle(t *testing.T) {
 	})
 	var secondExported uintptr
 	for proxy, iface := range mc.proxyIface {
-		if iface == "zxdg_exported_v2" {
+		if iface == "zxdg_exported_v2" && !mc.destroyed[proxy] {
 			secondExported = proxy
 			break
 		}

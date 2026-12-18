@@ -998,14 +998,31 @@ type pendingHostNavigation struct {
 	reload bool
 }
 
+type pendingHostLeave struct {
+	id string
+	st *hostState
+}
+
 type hostCommitPlan struct {
 	specs        []platform.HostSpec
 	without      []platform.HostSpec
 	hasRecreated bool
+	releases     []hostReleasePlan
+	leaves       []pendingHostLeave
+	imes         []pendingHostIME
 	oldReplies   []pendingHostReply
 	otherReplies []pendingHostReply
 	navigations  []pendingHostNavigation
 	finishEvals  func()
+}
+
+func (p hostCommitPlan) hasWork() bool {
+	return p.hasRecreated || len(p.specs) > 0 || len(p.releases) > 0 || len(p.leaves) > 0 ||
+		len(p.imes) > 0 || len(p.oldReplies) > 0 || len(p.otherReplies) > 0 || len(p.navigations) > 0
+}
+
+func (w *windowRuntime) hostInstanceLive(id string, st *hostState) bool {
+	return id != "" && st != nil && !w.closedHosts[id] && w.hosts[id] == st && w.hostIsComposited(platform.HostWebView)
 }
 
 // prepareHosts updates the window's host registry in pure memory during commit
@@ -1226,6 +1243,8 @@ func (w *windowRuntime) liveHostSpecs(specs []platform.HostSpec) []platform.Host
 // executeHostCommitPlan runs outbound host operations strictly after logical
 // publication (publishVersions), re-verifying !w.closed && w.hosts != nil and
 // host identity after every reentrant platform/policy call.
+// Order: releases -> leaves -> imes -> oldReplies -> syncHosts(without) ->
+// syncHosts(specs) -> otherReplies -> policy checks / navigations / reloads.
 func (w *windowRuntime) executeHostCommitPlan(f *frame, plan hostCommitPlan) {
 	if plan.finishEvals != nil {
 		defer plan.finishEvals()
@@ -1233,15 +1252,15 @@ func (w *windowRuntime) executeHostCommitPlan(f *frame, plan hostCommitPlan) {
 	if w.closed || w.hosts == nil {
 		return
 	}
+	if !w.executeHostReleasesAndLeaves(plan.releases, plan.leaves) {
+		return
+	}
+	if !w.executeHostIMEs(plan.imes) {
+		return
+	}
 	// (a) Old-host pending cancel replies (still bound to the old *hostState) -> recreated syncHosts(without).
-	for _, rep := range plan.oldReplies {
-		if w.closed || w.hosts == nil {
-			return
-		}
-		w.sendHostStateCommand(rep.st, rep.cmd)
-		if w.closed || w.hosts == nil {
-			return
-		}
+	if !w.executeHostReplies(plan.oldReplies, false) {
+		return
 	}
 	if plan.hasRecreated {
 		w.syncHosts(w.liveHostSpecs(plan.without))
@@ -1259,84 +1278,155 @@ func (w *windowRuntime) executeHostCommitPlan(f *frame, plan hostCommitPlan) {
 		return
 	}
 	// (c) Non-recreated pending popup/dialog cancel replies.
-	for _, rep := range plan.otherReplies {
-		if w.closed || w.hosts == nil {
-			return
-		}
-		if w.hosts[rep.st.id] != rep.st {
-			continue
-		}
-		w.sendHostCommand(rep.st.id, rep.cmd)
-		if w.closed || w.hosts == nil {
-			return
-		}
+	if !w.executeHostReplies(plan.otherReplies, true) {
+		return
 	}
 	// (d) Policy checks and navigation/reload commands, per surviving host.
-	for _, nav := range plan.navigations {
-		if w.closed || w.hosts == nil {
-			return
+	w.executeHostNavigations(plan.navigations)
+}
+
+func (w *windowRuntime) executeHostReleasesAndLeaves(releases []hostReleasePlan, leaves []pendingHostLeave) bool {
+	if w.plat == nil {
+		return !w.closed && w.hosts != nil
+	}
+	if _, ok := w.plat.(platform.HostInputForwarder); !ok {
+		return !w.closed && w.hosts != nil
+	}
+	alive := func() bool { return !w.closed && w.hosts != nil }
+	for _, rel := range releases {
+		if !alive() {
+			return false
 		}
-		if w.hosts[nav.st.id] != nav.st {
+		if !w.hostInstanceLive(rel.id, rel.st) {
 			continue
 		}
-		navigated := false
-		if nav.url != "" && nav.st.canNavigate(nav.url) {
-			if w.closed || w.hosts == nil {
-				return
-			}
-			if w.hosts[nav.st.id] != nav.st {
-				continue
-			}
-			w.cancelWebDialog(nav.st)
-			if w.closed || w.hosts == nil {
-				return
-			}
-			if w.hosts[nav.st.id] != nav.st {
-				continue
-			}
-			w.cancelWebPopups(nav.st)
-			if w.closed || w.hosts == nil {
-				return
-			}
-			if w.hosts[nav.st.id] != nav.st {
-				continue
-			}
-			navigated = true
-			w.sendWebNavigation(nav.st, platform.WebViewCommand{
-				Kind: platform.WebViewCmdNavigate,
-				URL:  nav.url,
-			})
-			if w.closed || w.hosts == nil {
-				return
-			}
-		}
-		if !navigated && nav.reload {
-			if w.closed || w.hosts == nil {
-				return
-			}
-			if w.hosts[nav.st.id] != nav.st {
-				continue
-			}
-			w.cancelWebDialog(nav.st)
-			if w.closed || w.hosts == nil {
-				return
-			}
-			if w.hosts[nav.st.id] != nav.st {
-				continue
-			}
-			w.cancelWebPopups(nav.st)
-			if w.closed || w.hosts == nil {
-				return
-			}
-			if w.hosts[nav.st.id] != nav.st {
-				continue
-			}
-			w.autoReloadHost(nav.st)
-			if w.closed || w.hosts == nil {
-				return
-			}
+		w.deliverHostReleasePlanWhile(rel, alive)
+		if !alive() {
+			return false
 		}
 	}
+	fwd, ok := w.plat.(platform.HostInputForwarder)
+	if !ok {
+		return alive()
+	}
+	for _, lv := range leaves {
+		if !alive() {
+			return false
+		}
+		if !w.hostInstanceLive(lv.id, lv.st) {
+			continue
+		}
+		fwd.HostPointer(lv.id, platform.PointerEvent{Kind: platform.PointerLeave})
+		if !alive() {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *windowRuntime) executeHostIMEs(imes []pendingHostIME) bool {
+	if w.plat == nil {
+		return !w.closed && w.hosts != nil
+	}
+	fwd, ok := w.plat.(platform.HostInputForwarder)
+	if !ok {
+		return !w.closed && w.hosts != nil
+	}
+	for _, ime := range imes {
+		if w.closed || w.hosts == nil {
+			return false
+		}
+		if !w.hostInstanceLive(ime.id, ime.st) {
+			continue
+		}
+		fwd.HostIME(ime.id, ime.ev)
+		if w.closed || w.hosts == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *windowRuntime) executeHostReplies(replies []pendingHostReply, requireLive bool) bool {
+	for _, rep := range replies {
+		if w.closed || w.hosts == nil {
+			return false
+		}
+		if requireLive {
+			if w.hosts[rep.st.id] != rep.st {
+				continue
+			}
+			w.sendHostCommand(rep.st.id, rep.cmd)
+		} else {
+			w.sendHostStateCommand(rep.st, rep.cmd)
+		}
+		if w.closed || w.hosts == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *windowRuntime) executeHostNavigations(navs []pendingHostNavigation) {
+	for _, nav := range navs {
+		if !w.executeOneHostNavigation(nav) {
+			return
+		}
+	}
+}
+
+func (w *windowRuntime) hostNavAlive(st *hostState) (ok, stop bool) {
+	if w.closed || w.hosts == nil {
+		return false, true
+	}
+	if w.hosts[st.id] != st {
+		return false, false
+	}
+	return true, false
+}
+
+func (w *windowRuntime) executeOneHostNavigation(nav pendingHostNavigation) bool {
+	ok, stop := w.hostNavAlive(nav.st)
+	if !ok {
+		return !stop
+	}
+	if nav.url != "" && nav.st.canNavigate(nav.url) {
+		ok, stop = w.hostNavAlive(nav.st)
+		if !ok {
+			return !stop
+		}
+		if !w.clearHostOverlaysForNav(nav.st) {
+			return !w.closed && w.hosts != nil
+		}
+		w.sendWebNavigation(nav.st, platform.WebViewCommand{
+			Kind: platform.WebViewCmdNavigate,
+			URL:  nav.url,
+		})
+		return !w.closed && w.hosts != nil
+	}
+	if !nav.reload {
+		return !w.closed && w.hosts != nil
+	}
+	ok, stop = w.hostNavAlive(nav.st)
+	if !ok {
+		return !stop
+	}
+	if !w.clearHostOverlaysForNav(nav.st) {
+		return !w.closed && w.hosts != nil
+	}
+	w.autoReloadHost(nav.st)
+	return !w.closed && w.hosts != nil
+}
+
+func (w *windowRuntime) clearHostOverlaysForNav(st *hostState) bool {
+	w.cancelWebDialog(st)
+	ok, _ := w.hostNavAlive(st)
+	if !ok {
+		return false
+	}
+	w.cancelWebPopups(st)
+	ok, _ = w.hostNavAlive(st)
+	return ok
 }
 
 func (f *frame) webFocusEligible(n *node, s platform.HostSpec) bool {

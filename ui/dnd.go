@@ -427,7 +427,7 @@ func (w *windowRuntime) queueUnloadedDragLeave(prev *frame, d *dndState) {
 	}
 	w.clearDragOverState(d)
 	w.postCommit = append(w.postCommit, postCommitEvent{
-		kind: postCommitPointerLeave, id: t.id, owner: t.owner, dir: t.ts.layoutDirection,
+		kind: postCommitPointerLeave, leaveSource: leaveSourceDnDUnmount, id: t.id, owner: t.owner, dir: t.ts.layoutDirection,
 		th: prev.effectiveTheme(t, w.app.theme), onSimple: leave,
 	})
 }

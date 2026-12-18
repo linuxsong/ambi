@@ -67,6 +67,7 @@ const (
 	postCommitEditorComplete
 	postCommitDragEnd
 	postCommitPointerLeave
+	postCommitDragLeave
 	postCommitScroll
 	postCommitSizeChange
 	postCommitImageCallback
@@ -74,11 +75,23 @@ const (
 	postCommitWebViewLoad
 )
 
+type postCommitLeaveSource uint8
+
+const (
+	leaveSourceNone postCommitLeaveSource = iota
+	leaveSourceHover
+	leaveSourceCommitInvalidation
+	leaveSourceHide
+	leaveSourceModalOrTray
+	leaveSourceDnDUnmount
+)
+
 type postCommitEvent struct {
 	kind        postCommitKind
 	dir         LayoutDirection
 	clearBusy   bool
 	afterEvent  bool
+	leaveSource postCommitLeaveSource
 	id          string
 	text        string
 	owner       View
@@ -87,6 +100,7 @@ type postCommitEvent struct {
 	layer       *node
 	cancelState *elemState
 	frozen      *frozenDragEnd
+	dragLeave   *frozenDragLeave
 	ed          *editState
 	onSimple    func(*Cx)
 	onBlur      func(*Cx) bool
@@ -108,6 +122,7 @@ type postCommitEvent struct {
 	textRev     uint64
 	reqSeq      uint64
 	frameGen    uint64
+	hideGen     uint64
 	caret       int
 }
 
@@ -313,10 +328,21 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		w.dispatchPostCommitDragEnd(ev)
 
 	case postCommitPointerLeave:
+		if ev.hideGen != 0 && !w.stillPendingHide(ev.hideGen) {
+			return
+		}
 		if ev.onSimple != nil {
 			ev.onSimple(w.targetContextDir(ev.owner, ev.dir, ev.th))
-			w.afterHandler(ev.owner, causeEvent, ev.id)
+			if !w.closed {
+				w.afterHandler(ev.owner, causeEvent, ev.id)
+			}
 		}
+
+	case postCommitDragLeave:
+		if ev.dragLeave == nil || (ev.hideGen != 0 && !w.stillPendingHide(ev.hideGen)) {
+			return
+		}
+		w.dispatchFrozenDragLeave(ev.dragLeave)
 
 	case postCommitScroll:
 		if ev.onScroll != nil {

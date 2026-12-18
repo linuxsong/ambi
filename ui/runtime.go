@@ -1430,12 +1430,9 @@ type commitBatchFrame struct {
 }
 
 type commitBoundaryState struct {
-	actionErrs         []error
-	settlements        []*scrollSettlement
-	pendingHostLeaveID string
-	pendingHostLeaveSt *hostState
-	pendingHostIMEs    []pendingHostIME
-	hostPlan           hostCommitPlan
+	actionErrs  []error
+	settlements []*scrollSettlement
+	hostPlan    hostCommitPlan
 }
 
 func (w *windowRuntime) pushCommitBatch() commitBatchFrame {
@@ -1587,11 +1584,20 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	w.commitToolbarWarnings()
 	w.reconcileCommitRequests(prev, f)
 	w.reconcileCommitHostTransient(f)
-	w.reconcileCommitFocusAndModal(prev, f, startFocus, &st.pendingHostIMEs)
+	var pendingHostIMEs []pendingHostIME
+	w.reconcileCommitFocusAndModal(prev, f, startFocus, &pendingHostIMEs)
+	var leaveID string
+	var leaveSt *hostState
 	if hh := w.interact.host.hoverID; hh != "" && w.compositedHostForwarder(f.byID.get(hh)) == nil {
-		st.pendingHostLeaveID, st.pendingHostLeaveSt = w.takeHostHoverLeave()
+		leaveID, leaveSt = w.takeHostHoverLeave()
 	}
 	st.hostPlan = w.prepareHostsInternal(f)
+	if leaveID != "" && leaveSt != nil {
+		st.hostPlan.leaves = append(st.hostPlan.leaves, pendingHostLeave{id: leaveID, st: leaveSt})
+	}
+	if len(pendingHostIMEs) > 0 {
+		st.hostPlan.imes = append(st.hostPlan.imes, pendingHostIMEs...)
+	}
 	f.hostSpecs = st.hostPlan.specs
 
 	// [Boundary 1.2: Read-only captures relying on prev parent chains (before publishVersions)]
@@ -1905,14 +1911,14 @@ func (w *windowRuntime) commitOutboundMirrors(prev, f *frame, st commitBoundaryS
 	if w.closed {
 		return
 	}
-	if w.commitPendingHostNotifications(st.pendingHostLeaveID, st.pendingHostLeaveSt, st.pendingHostIMEs) {
-		return
-	}
-	if w.hosts != nil || st.hostPlan.hasRecreated || len(st.hostPlan.specs) > 0 || len(w.lastHosts) > 0 {
+	if w.hosts != nil || st.hostPlan.hasWork() || len(w.lastHosts) > 0 {
 		w.executeHostCommitPlan(f, st.hostPlan)
 		if w.closed {
 			return
 		}
+	}
+	if w.presented != f {
+		return
 	}
 	w.refreshHoverAfterCommit(f)
 	if w.closed {
@@ -1920,33 +1926,6 @@ func (w *windowRuntime) commitOutboundMirrors(prev, f *frame, st commitBoundaryS
 	}
 	w.commitSourceImages(f, prev)
 	w.commitVectorIcons(f, prev)
-}
-
-func (w *windowRuntime) commitPendingHostNotifications(leaveID string, leaveSt *hostState, imes []pendingHostIME) bool {
-	if w.plat == nil {
-		return false
-	}
-	fwd, ok := w.plat.(platform.HostInputForwarder)
-	if !ok {
-		return false
-	}
-	if leaveID != "" && leaveSt != nil && !w.closedHosts[leaveID] &&
-		w.hosts[leaveID] == leaveSt && w.hostIsComposited(platform.HostWebView) {
-		fwd.HostPointer(leaveID, platform.PointerEvent{Kind: platform.PointerLeave})
-		if w.closed {
-			return true
-		}
-	}
-	for _, ime := range imes {
-		if ime.st == nil || w.closedHosts[ime.id] || w.hosts[ime.id] != ime.st || !w.hostIsComposited(platform.HostWebView) {
-			continue
-		}
-		fwd.HostIME(ime.id, ime.ev)
-		if w.closed {
-			return true
-		}
-	}
-	return false
 }
 
 func (w *windowRuntime) refreshHoverAfterCommit(f *frame) {

@@ -332,6 +332,7 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		parent:          w.parent,
 		children:        slices.Clone(w.children),
 		verifySource:    w,
+		debugLayout:     w.debugLayout,
 		kind:            w.kind,
 		modality:        w.modality,
 		modalFilePanels: w.modalFilePanels,

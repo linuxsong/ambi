@@ -2331,6 +2331,22 @@ On clean exit, `run.txt` records `startup_ms` from OS process creation to the fi
 All fields are in milliseconds; OS process spawn timestamps currently cover macOS, Linux, and Windows (gracefully keeping in-process buckets when unavailable).
 Run `go run ./internal/cmd/profile-summary <run-subdir>` to print the four-bucket summary, ordered timeline table, sum check, and other profile samples.
 
+### Layout Debug Overlay
+
+Default builds on platforms supporting process environment variables (desktop macOS/Linux/Windows and iOS Xcode Schemes) support overlaying layout bounds on top of the rendered scene via `AMBI_DEBUG_LAYOUT` (case-insensitive, trimmed), without rebuilding or changing layout, hit testing, semantics, or idle frame behavior:
+
+| Value | Effect |
+| --- | --- |
+| unset / `""` / `0` / `off` | Disabled (default, zero scene primitives added) |
+| `1` | Recommended preset: `bounds,clip,zero` |
+| `all` / `box` | Full box overlay: `bounds,clip,zero,padding` |
+| `bounds` | Outer 1 physical-pixel borders: cyan for `Div` containers, magenta for leaf nodes (`Text`/`Image`/`Icon`/`TextField`/`WebView`), amber for anchored layer roots. Coinciding anonymous zero-padding non-clipping `Div` wrappers are deduplicated, and `presentational` subtrees are dimmed |
+| `clip` | Orange viewport borders for scrollable and `OverflowHidden` containers |
+| `zero` | Red collapse markers (`4×4` px dot when both dimensions are `0`, `2 px` strip when one dimension is `0`) for non-hidden zero-size nodes |
+| `padding` | Translucent green 4-strip fills between each node's padding box and content box |
+
+Atomic flags can be combined with commas (for example, `AMBI_DEBUG_LAYOUT=bounds,padding go run ./examples/gallery`). Unknown or malformed tokens disable the overlay and report one diagnostic message listing valid values via `app.OnError` (stderr by default) without blocking startup. The overlay renders in live windows, `Headless.Screenshot()`, and Agent screenshots alike; `.Private()` elements draw only their own outer border and do not recurse into private descendants so redacted screenshots stay clean.
+
 ## 10. Agent
 
 Launch any ambi app with `AMBI_AGENT=stdio` (or `AMBI_AGENT=unix:/tmp/app.sock` to attach anytime; supported on macOS, Linux, and Windows `AF_UNIX` obeying directory DACLs) to drive it over JSON Lines; CLI helper: `go run ./cmd/ambi-agent -socket /tmp/app.sock tree` (or `windows` to list windows).
@@ -2360,6 +2376,7 @@ See full test examples in `e2e/e2e_test.go` and `examples/todo/todo_test.go`.
 | State changed but UI did not update | Mutated outside a handler: call `cx.Notify()` or use `Handle.Update`; run with `AMBI_VERIFY_NOTIFY=1` to catch missed views (Section 2) |
 | `chart "id": Curve has no effect: no Lines or Areas layer` | Chart-level option has no layer using it: remove it or add the corresponding layer (Section 6, "Charts") |
 | Blank window / `Find` locates nothing in tests | Frame error on first render (e.g., invalid chart option) left previous frame empty: inspect `w.Errors()` or stderr |
+| Layout overflows, clips unexpectedly, or collapses to `0 px` | Run with `AMBI_DEBUG_LAYOUT=1` (or `AMBI_DEBUG_LAYOUT=all` to include padding strips) to inspect container, leaf, clip-viewport, and zero-size markers (Section 9) |
 
 <a id="gpu-troubleshooting"></a>
 

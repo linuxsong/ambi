@@ -2532,6 +2532,22 @@ UI 线程执行。这类任务没完成时窗口算“忙”：`w.Settle()` 和 
 所有字段的单位均为毫秒，OS 进程创建时间当前支持 macOS、Linux、Windows（缺少 OS 创建时间时自动降级保留进程内分段）。
 `go run ./internal/cmd/profile-summary <运行子目录>` 输出四段归因汇总、时间线顺序表、求和校验及其他采样信息。
 
+### 布局调试框线叠加
+
+在支持进程环境变量的平台（桌面端 macOS/Linux/Windows 及 iOS Xcode Scheme）上，默认构建均支持通过 `AMBI_DEBUG_LAYOUT` 环境变量（不区分大小写、自动去除首尾空白）在窗口画面顶层叠加布局调试框线，无需重新编译，也不影响布局尺寸、命中测试、语义树与空闲 0 帧行为：
+
+| 取值 | 效果 |
+| --- | --- |
+| 未设置 / `""` / `0` / `off` | 关闭（默认，不增加任何场景图元） |
+| `1` | 默认推荐组合：`bounds,clip,zero` |
+| `all` / `box` | 完整盒调试组合：`bounds,clip,zero,padding` |
+| `bounds` | 1 物理像素内边框：容器（`Div`）青色、叶子节点（`Text`/`Image`/`Icon`/`TextField`/`WebView`）洋红、浮层根琥珀黄；自动跳过与父框重合、无内边距且非裁剪/滚动的匿名 `Div` 包装容器，并对控件内部 `presentational` 子树降淡显示 |
+| `clip` | 滚动容器与 `OverflowHidden` 裁剪容器的橙色视口框 |
+| `zero` | 未隐藏但宽或高为 `0` 的节点红色坍缩警示（双 0 为 `4×4` 物理像素红点，单维为 `0` 为 `2 px` 红条） |
+| `padding` | `paddingBox` 与 `contentBox` 之间的四边浅绿半透明填充带 |
+
+原子标志可用逗号自由组合（例如 `AMBI_DEBUG_LAYOUT=bounds,padding go run ./examples/gallery`）。遇到未知或非法值时关闭叠加，并通过 `app.OnError`（默认 stderr）去重告警一次（列出有效取值），不阻断窗口启动。实窗、`Headless.Screenshot()` 与 Agent 截图自动共享同一叠加结果；`.Private()` 元素仅绘制自身外框且不向子树递归，确保脱敏截图不泄露私有子元素结构。
+
 ## 10. Agent
 
 以 `AMBI_AGENT=stdio`（或 `AMBI_AGENT=unix:/tmp/app.sock`，可随时附着；macOS、Linux 及遵循目录 DACL 规则的 Windows `AF_UNIX` 均支持）启动任意 ambi 应用，
@@ -2574,6 +2590,7 @@ set_value / toggle / scroll_to / context_menu / select / deselect / expand / col
 | 修改了状态但界面没变 | 在事件之外改的：调用 `cx.Notify()` 或用 `Handle.Update`；用 `AMBI_VERIFY_NOTIFY=1` 运行找出漏掉的视图（第 2 节） |
 | `chart "id": Curve has no effect: no Lines or Areas layer` | 图表级样式选项没有图层用到：去掉它，或加上对应图层（第 6 节“图表”） |
 | 窗口空白 / 测试里 `Find` 找不到任何元素 | 第一帧有帧错误（例如无效的图表选项），旧帧为空：看 `w.Errors()` 或终端输出 |
+| 布局溢出、裁剪异常或元素坍缩为 `0 px` | 用 `AMBI_DEBUG_LAYOUT=1`（需要看内边距时用 `AMBI_DEBUG_LAYOUT=all`）运行，叠加查看容器、叶子、视口裁剪框与零尺寸警示（第 9 节） |
 
 <a id="gpu-troubleshooting"></a>
 

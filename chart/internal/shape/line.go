@@ -74,3 +74,87 @@ func AreaBase(xs, ys []float64, y0 float64, c Curve) []Cmd {
 	}
 	return Area(xs, base, ys, c)
 }
+
+// AreaFlatBase is like AreaBase but closes each contiguous finite run with a
+// single flat baseline segment instead of repeating intermediate x samples.
+func AreaFlatBase(xs, ys []float64, baseY float64, c Curve) []Cmd {
+	if !finite(baseY) {
+		return nil
+	}
+	p := &path{}
+	cv := newCurve(c, p)
+	n := min(len(xs), len(ys))
+	on := false
+	j := 0
+	for i := 0; i <= n; i++ {
+		defined := i < n && finite(xs[i]) && finite(ys[i])
+		if defined != on {
+			if on = defined; on {
+				j = i
+				cv.areaStart()
+				cv.lineStart()
+			} else {
+				cv.lineEnd()
+				closeFlatRun(p, xs[j], xs[i-1], baseY)
+				cv.areaEnd()
+			}
+		}
+		if on {
+			cv.point(xs[i], ys[i])
+		}
+	}
+	return p.cmds
+}
+
+func closeFlatRun(p *path, startX, endX, baseY float64) {
+	p.lineTo(endX, baseY)
+	if endX != startX {
+		p.lineTo(startX, baseY)
+	}
+	p.close()
+}
+
+// AreaFlatBaseFromTop constructs a flat-baseline area path by reusing
+// precomputed Line commands for the top edge.
+func AreaFlatBaseFromTop(topCmds []Cmd, baseY float64) []Cmd {
+	if !finite(baseY) || len(topCmds) == 0 {
+		return nil
+	}
+	out := make([]Cmd, 0, len(topCmds)+4)
+	var startX, curX float64
+	inRun := false
+	runLen := 0
+	flush := func() {
+		if !inRun {
+			return
+		}
+		out = append(out, Cmd{Op: LineTo, P: Point{curX, baseY}})
+		if curX != startX {
+			out = append(out, Cmd{Op: LineTo, P: Point{startX, baseY}})
+		}
+		out = append(out, Cmd{Op: Close})
+		inRun = false
+	}
+	for _, cmd := range topCmds {
+		switch cmd.Op {
+		case MoveTo:
+			flush()
+			startX, curX = cmd.P.X, cmd.P.X
+			inRun, runLen = true, 1
+			out = append(out, cmd)
+		case LineTo, CubicTo:
+			curX = cmd.P.X
+			runLen++
+			out = append(out, cmd)
+		case Close:
+			if inRun && runLen == 1 {
+				flush()
+			} else if inRun {
+				out = append(out, cmd)
+				inRun = false
+			}
+		}
+	}
+	flush()
+	return out
+}

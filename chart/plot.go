@@ -2,6 +2,7 @@ package chart
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	"github.com/linuxsong/ambi/chart/internal/scale"
@@ -557,28 +558,157 @@ func isolatedRadius(pointSize float32) float32 { return max(pointSize+1, 4) }
 // Otherwise a one-point subpath's round cap would leave a visible dot.
 func (m *model) linePath(p *plot, s *rseries, l rlayer) *vpath {
 	xs, ys := p.coords(s)
-	for i, v := range s.values {
-		if (l.noMarks || m.belowYMin(v)) && isolatedAt(s.values, i) {
-			ys[i] = math.NaN()
-		}
-	}
-	return &vpath{cmds: shape.Line(xs, ys, shapeCurve(l.curve)), sealable: true}
+	return m.buildLinePath(p, s, l, xs, ys, nil)
 }
 
 // areaPath returns the area between series s and the baseline.
 func (p *plot) areaPath(s *rseries, c Curve, bottom bool) *vpath {
 	xs, ys := p.coords(s)
-	base := p.baseline()
-	if bottom {
-		base = float64(p.bottom)
+	return p.buildAreaPath(s, c, bottom, xs, ys, nil)
+}
+
+type topEdgeKey struct {
+	series *rseries
+	curve  Curve
+}
+
+type xyCoords struct {
+	xs, ys []float64
+}
+
+type seriesPathBuilder struct {
+	coords    map[*rseries]xyCoords
+	sharedTop map[topEdgeKey]bool
+	topCmds   map[topEdgeKey][]shape.Cmd
+}
+
+func (m *model) newSeriesPathBuilder() *seriesPathBuilder {
+	type usage struct {
+		hasArea bool
+		hasLine bool
 	}
+	byKey := make(map[topEdgeKey]usage)
+	for _, l := range m.layers {
+		if l.kind != kAreas && l.kind != kLines {
+			continue
+		}
+		for _, sr := range l.series {
+			k := topEdgeKey{sr, l.curve}
+			u := byKey[k]
+			if l.kind == kAreas {
+				u.hasArea = true
+			} else if !m.lineDropsIsolated(sr, l) {
+				u.hasLine = true
+			}
+			byKey[k] = u
+		}
+	}
+	var shared map[topEdgeKey]bool
+	for k, u := range byKey {
+		if u.hasArea && u.hasLine {
+			if shared == nil {
+				shared = make(map[topEdgeKey]bool)
+			}
+			shared[k] = true
+		}
+	}
+	return &seriesPathBuilder{
+		coords:    make(map[*rseries]xyCoords),
+		sharedTop: shared,
+		topCmds:   make(map[topEdgeKey][]shape.Cmd),
+	}
+}
+
+func (b *seriesPathBuilder) getCoords(p *plot, s *rseries) ([]float64, []float64) {
+	if xy, ok := b.coords[s]; ok {
+		return xy.xs, xy.ys
+	}
+	xs, ys := p.coords(s)
+	b.coords[s] = xyCoords{xs, ys}
+	return xs, ys
+}
+
+func (m *model) buildLayerPaths(p *plot, l rlayer, shared *seriesPathBuilder) []*vpath {
+	paths := make([]*vpath, 0, len(l.series))
+	for _, sr := range l.series {
+		xs, ys := shared.getCoords(p, sr)
+		if l.kind == kLines {
+			paths = append(paths, m.buildLinePath(p, sr, l, xs, ys, shared))
+		} else {
+			paths = append(paths, p.buildAreaPath(sr, l.curve, l.bottomBase, xs, ys, shared))
+		}
+	}
+	return paths
+}
+
+func (m *model) lineDropsIsolated(sr *rseries, l rlayer) bool {
+	if !l.noMarks && (m.yDomain != nil || m.yMin == nil) {
+		return false
+	}
+	for i, v := range sr.values {
+		if (l.noMarks || m.belowYMin(v)) && isolatedAt(sr.values, i) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *model) buildLinePath(p *plot, s *rseries, l rlayer, xs, ys []float64, shared *seriesPathBuilder) *vpath {
+	if m.lineDropsIsolated(s, l) {
+		ysCopy := slices.Clone(ys)
+		for i, v := range s.values {
+			if (l.noMarks || m.belowYMin(v)) && isolatedAt(s.values, i) {
+				ysCopy[i] = math.NaN()
+			}
+		}
+		return &vpath{cmds: shape.Line(xs, ysCopy, shapeCurve(l.curve)), sealable: true}
+	}
+	if shared != nil {
+		k := topEdgeKey{s, l.curve}
+		if cmds, ok := shared.topCmds[k]; ok {
+			return &vpath{cmds: cmds, sealable: true}
+		}
+		if shared.sharedTop[k] {
+			cmds := shape.Line(xs, ys, shapeCurve(l.curve))
+			shared.topCmds[k] = cmds
+			return &vpath{cmds: cmds, sealable: true}
+		}
+	}
+	return &vpath{cmds: shape.Line(xs, ys, shapeCurve(l.curve)), sealable: true}
+}
+
+func (p *plot) buildAreaPath(s *rseries, c Curve, bottom bool, xs, ys []float64, shared *seriesPathBuilder) *vpath {
+	base := p.areaBase(bottom)
+	bounds := areaBounds(xs, ys, base)
+	if shared != nil {
+		k := topEdgeKey{s, c}
+		if shared.sharedTop[k] {
+			cmds, ok := shared.topCmds[k]
+			if !ok {
+				cmds = shape.Line(xs, ys, shapeCurve(c))
+				shared.topCmds[k] = cmds
+			}
+			return &vpath{cmds: shape.AreaFlatBaseFromTop(cmds, base), yBounds: bounds, sealable: true}
+		}
+	}
+	return &vpath{cmds: shape.AreaFlatBase(xs, ys, base, shapeCurve(c)), yBounds: bounds, sealable: true}
+}
+
+func (p *plot) areaBase(bottom bool) float64 {
+	if bottom {
+		return float64(p.bottom)
+	}
+	return p.baseline()
+}
+
+func areaBounds(xs, ys []float64, base float64) [2]float32 {
 	lo, hi := base, base
 	for i, y := range ys {
 		if !math.IsNaN(xs[i]) && !math.IsInf(xs[i], 0) && !math.IsNaN(y) && !math.IsInf(y, 0) {
 			lo, hi = min(lo, y), max(hi, y)
 		}
 	}
-	return &vpath{cmds: shape.AreaBase(xs, ys, base, shapeCurve(c)), yBounds: [2]float32{float32(lo), float32(hi)}, sealable: true}
+	return [2]float32{float32(lo), float32(hi)}
 }
 
 // baseline is the y coordinate of zero, clamped to the plot area.

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func multiColRows(n int) []tableRow {
@@ -431,6 +433,113 @@ func TestTableColumnReorderAndVisibility(t *testing.T) {
 			t.Fatalf("expected horizontal reveal scroll > 0 after moving focused header right, got %v", scrollX)
 		}
 		noErrors(t, h)
+	})
+
+	t.Run("keyboard_reorder_reveal_guards", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			onOrder     string // "nil", "reject", "focusID", "focusRef"
+			wantInstant bool
+			wantFocus   string
+		}{
+			{"observed_readonly_controlled_order", "nil", false, "t/header/a"},
+			{"observed_reject_controlled_order", "reject", true, "t/header/a"},
+			// cx.Focus sets revealFocus for the new target ("other") itself; shouldRevealMovedHeader still returns false.
+			{"callback_focuses_pending_id", "focusID", true, "other"},
+			{"callback_focuses_pending_ref", "focusRef", false, "other"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var otherRef Ref
+				showOther := false
+				order := []string{"a", "b", "c"}
+				calls := 0
+				v := &obsViewFunc{}
+				v.fn = func(*Cx) Element {
+					tb := Table("t", Slice(multiColRows(1), tableKey),
+						TextCol("a", "A", func(r tableRow) string { return r.name }).Width(100),
+						TextCol("b", "B", func(r tableRow) string { return r.name }).Width(100),
+						TextCol("c", "C", func(r tableRow) string { return r.name }).Width(100),
+					).Width(200).Height(120).
+						ReorderableColumns(true).
+						ColumnOrder(order)
+					if tc.onOrder != "nil" {
+						tb.OnColumnOrderChange(func(cx *Cx, _ []string) {
+							calls++
+							switch tc.onOrder {
+							case "focusID":
+								showOther = true
+								cx.Focus("other")
+								cx.Notify()
+							case "focusRef":
+								showOther = true
+								otherRef.Focus(cx)
+								cx.Notify()
+							}
+						})
+					}
+					root := Div().Column().Child(tb)
+					if showOther {
+						root.Child(Button("other", "Other").Ref(&otherRef))
+					}
+					return root
+				}
+				h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 200, ManualClock: true})
+				defer h.Close()
+
+				h.Focus("t/header/a")
+				var instantReveal, instantDirty bool
+				h.do(func() {
+					h.w.key(platform.KeyEvent{Down: true, Key: string(KeyRight), Mods: platform.Modifiers(ModAlt)})
+					instantReveal = h.w.revealFocus
+					instantDirty = h.w.needsFrame
+				})
+				if instantReveal != tc.wantInstant {
+					t.Fatalf("instant revealFocus = %v, want %v", instantReveal, tc.wantInstant)
+				}
+				if tc.wantInstant && !instantDirty {
+					t.Fatal("revealFocus set without matching markDirty()")
+				}
+				if tc.onOrder != "nil" && calls != 1 {
+					t.Fatalf("OnColumnOrderChange calls = %d, want 1", calls)
+				}
+				h.do(func() { h.w.produceFrame(true) })
+				var finalReveal, canPaint bool
+				h.do(func() {
+					finalReveal = h.w.revealFocus
+					canPaint = h.w.canPaintFrame()
+				})
+				if finalReveal || !canPaint {
+					t.Fatalf("after frame: revealFocus=%v canPaintFrame=%v, want false/true", finalReveal, canPaint)
+				}
+				if got := h.Focused(); got != tc.wantFocus {
+					t.Fatalf("focus = %q, want %q", got, tc.wantFocus)
+				}
+				noErrors(t, h)
+			})
+		}
+
+		// Directly verify every guard condition of shouldRevealMovedHeader.
+		var r Ref
+		ro := tableColumnEngine[tableRow]{columnOrder: []string{"a", "b"}}
+		rw := tableColumnEngine[tableRow]{columnOrder: []string{"a", "b"}, onOrderChange: func(*Cx, []string) {}}
+		if ro.shouldRevealMovedHeader(&windowRuntime{focus: "t/header/a"}, "t/header", "a") {
+			t.Fatal("readonly controlled ColumnOrder must not reveal")
+		}
+		for _, tc := range []struct {
+			name string
+			w    *windowRuntime
+			want bool
+		}{
+			{"match", &windowRuntime{focus: "t/header/a"}, true},
+			{"moved_focus", &windowRuntime{focus: "other"}, false},
+			{"focus_asked", &windowRuntime{focus: "t/header/a", focusAsked: "other"}, false},
+			{"focus_want", &windowRuntime{focus: "t/header/a", focusWant: "other"}, false},
+			{"ref_pending", &windowRuntime{focus: "t/header/a", refAsk: refRequests{focus: &r}}, false},
+		} {
+			if got := rw.shouldRevealMovedHeader(tc.w, "t/header", "a"); got != tc.want {
+				t.Fatalf("shouldRevealMovedHeader(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		}
 	})
 
 	t.Run("resize_press_without_move_keeps_width", func(t *testing.T) {

@@ -365,7 +365,7 @@ func visibleColumnOrderChanged[T any](before, after []string, byID map[string]*T
 			ai++
 		}
 		if bi == len(before) || ai == len(after) {
-			return bi != ai
+			return (bi == len(before)) != (ai == len(after))
 		}
 		if before[bi] != after[ai] {
 			return true
@@ -590,7 +590,7 @@ func (e *tableColumnEngine[T]) attachColumnDrag(h *DivElement, headerID string, 
 		}
 		after := columnDropAfter(ev.X, ev.Width, cx.LayoutDirection())
 		liveOrder := mergeColumnOrder(e.activeOrder(ts), layout.rawIDs)
-		next, moved := reorderDraggedColumnIDs(liveOrder, layout.byID, layout.hidden, drag.columnID, targetID, after)
+		next, moved := reorderDraggedColumnIDs(liveOrder, layout.byID, e.activeHidden(ts), drag.columnID, targetID, after)
 		if moved {
 			e.applyOrderChange(cx, ts, next)
 		}
@@ -618,8 +618,9 @@ func (e *tableColumnEngine[T]) handleHeaderKey(cx *Cx, headerID string, c *Table
 		}
 		if next, moved := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, c.id, dir); moved {
 			e.applyOrderChange(cx, ts, next)
-			if cx.w.focus == joinID(headerID, c.id) {
+			if e.shouldRevealMovedHeader(cx.w, headerID, c.id) {
 				cx.w.revealFocus = true
+				cx.w.markDirty()
 			}
 		}
 		return true
@@ -636,6 +637,13 @@ func (e *tableColumnEngine[T]) handleHeaderKey(cx *Cx, headerID string, c *Table
 	default:
 		return false
 	}
+}
+
+func (e *tableColumnEngine[T]) shouldRevealMovedHeader(w *windowRuntime, headerID, colID string) bool {
+	if e.columnOrder != nil && e.onOrderChange == nil {
+		return false
+	}
+	return w.focus == joinID(headerID, colID) && w.focusAsked == "" && w.focusWant == "" && !w.refAsk.pending()
 }
 
 func (e *tableColumnEngine[T]) handleHeaderPlainKey(cx *Cx, headerID string, c *TableColumn[T], navIDs []string, key KeyName) bool {

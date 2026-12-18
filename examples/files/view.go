@@ -164,8 +164,12 @@ func (b *Browser) listPane(cx *ui.Cx) ui.Element {
 			return muted(ui.Text(formatTime(e.Mod)))
 		}).Width(modifiedWidth).Sortable(),
 	).RowHeight(entryRowHeight).Grow(1).Border(1, ui.Transparent).FocusStyle(focusBorder(th)).Ref(&b.entryList).
-		Sort(slices.Index(columns, b.sortCol), b.sortDesc).
-		OnSort(func(cx *ui.Cx, col int, desc bool) { b.setSort(cx, columns[col], desc) }).
+		Sort(ui.TableSort{ColumnID: b.sortCol, Descending: b.sortDesc}).
+		OnSort(func(cx *ui.Cx, sorts []ui.TableSort) {
+			if len(sorts) > 0 {
+				b.setSort(cx, sorts[0].ColumnID, sorts[0].Descending)
+			}
+		}).
 		Selected(slices.IndexFunc(vis, func(e Entry) bool { return e.Name == b.selName })).
 		OnSelect(func(cx *ui.Cx, i int) { b.selectName(cx, vis[i].Name) }).
 		OnActivate(func(cx *ui.Cx, i int) { b.open(cx, vis[i]) }).

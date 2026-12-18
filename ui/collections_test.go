@@ -193,7 +193,7 @@ func testTableSelection(t *testing.T, headless func(*testing.T, View) *Headless)
 			Table("table", Slice(files, func(f file) string { return f.name }),
 				TextCol("name", "Name", func(f file) string { return f.name }),
 				TextCol("kind", "Kind", func(f file) string { return f.kind })).
-				Selection(&sel).OnCellClick(func(cx *Cx, row, column int) { cells++ }).Height(200),
+				Selection(&sel).OnCellClick(func(cx *Cx, row int, columnID string) { cells++ }).Height(200),
 		)
 	})
 	h := headless(t, v)

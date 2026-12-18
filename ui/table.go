@@ -17,19 +17,30 @@ const (
 	RoleSeparator    Role = "separator"
 )
 
+// TableSort identifies a sorted column by its stable column ID and direction.
+type TableSort struct {
+	ColumnID   string
+	Descending bool
+}
+
 // TableColumn describes one table column. Create it with Col or TextCol.
 type TableColumn[T any] struct {
-	id, title string
-	cell      func(cx *Cx, item T, index int) Element
-	text      func(item T) string
-	width     float32 // fixed width (flex == 0)
-	flex      float32 // share of the free width (> 0: flexible)
-	minW      float32
-	align     Align
-	sortable  bool
-	wrap      bool
-	maxLines  int
+	id, title   string
+	cell        func(cx *Cx, item T, index int) Element
+	text        func(item T) string
+	width       float32 // fixed width (flex == 0)
+	flex        float32 // share of the free width (> 0: flexible)
+	minW        float32
+	align       Align
+	sortable    bool
+	wrap        bool
+	nonMovable  bool
+	nonHideable bool
+	maxLines    int
 }
+
+func (c *TableColumn[T]) isMovable() bool  { return !c.nonMovable }
+func (c *TableColumn[T]) isHideable() bool { return !c.nonHideable }
 
 // Col returns a column whose cells are built by cell. id names the header
 // cell and the cell in every row (unique among the table's columns, no
@@ -76,28 +87,51 @@ func (c *TableColumn[T]) Wrap(maxLines int) *TableColumn[T] {
 // TableElement.OnSort).
 func (c *TableColumn[T]) Sortable() *TableColumn[T] { c.sortable = true; return c }
 
+// Movable controls whether the column may be reordered by drag or keyboard
+// (default true).
+func (c *TableColumn[T]) Movable(movable bool) *TableColumn[T] {
+	c.nonMovable = !movable
+	return c
+}
+
+// Hideable controls whether the column may be hidden through HiddenColumns or
+// the built-in column menu (default true).
+func (c *TableColumn[T]) Hideable(hideable bool) *TableColumn[T] {
+	c.nonHideable = !hideable
+	return c
+}
+
 // TableElement is a virtualized table with a fixed header. Create it with
 // Table().
 type TableElement[T any] struct {
 	base
-	model       ListModel[T]
-	cols        []*TableColumn[T]
-	rowH        float32
-	sortCol     int
-	sortDesc    bool
-	onSort      func(cx *Cx, column int, descending bool)
-	onResize    func(cx *Cx, column int, width float32)
-	selected    int
-	onSelect    func(cx *Cx, index int)
-	selection   *Selection
-	onSelChange func(cx *Cx)
-	onActivate  func(cx *Cx, index int)
-	onCellClick func(cx *Cx, row, column int)
-	onKeyDown   func(cx *Cx, e KeyEvent) bool
-	onContext   func(cx *Cx, x, y float32)
-	onRowMenu   func(cx *Cx, item T, index int, x, y float32)
-	rowMenu     func(cx *Cx, item T, index int) []MenuItem
-	typeahead   func(item T) string
+	model              ListModel[T]
+	cols               []*TableColumn[T]
+	rowH               float32
+	sorts              []TableSort
+	onSort             func(cx *Cx, sorts []TableSort)
+	disableMultiSort   bool
+	allowUnsort        bool
+	maxSortColumns     int
+	onResize           func(cx *Cx, columnID string, width float32)
+	reorderableColumns bool
+	columnOrder        []string
+	onOrderChange      func(cx *Cx, ids []string)
+	hiddenColumns      []string
+	onVisibilityChange func(cx *Cx, columnID string, visible bool)
+	columnMenu         bool
+	columnContextMenu  func(cx *Cx, columnID string) []MenuItem
+	selected           int
+	onSelect           func(cx *Cx, index int)
+	selection          *Selection
+	onSelChange        func(cx *Cx)
+	onActivate         func(cx *Cx, index int)
+	onCellClick        func(cx *Cx, row int, columnID string)
+	onKeyDown          func(cx *Cx, e KeyEvent) bool
+	onContext          func(cx *Cx, x, y float32)
+	onRowMenu          func(cx *Cx, item T, index int, x, y float32)
+	rowMenu            func(cx *Cx, item T, index int) []MenuItem
+	typeahead          func(item T) string
 }
 
 func (*TableElement[T]) isElement() {}
@@ -107,41 +141,116 @@ func (*TableElement[T]) isElement() {}
 // rows of table "t" are "t/rows/<key>" and a cell is
 // "t/rows/<key>/<column ID>"). When the columns are wider than the table,
 // header and rows scroll horizontally together. Give the table a height
-// (Grow or Height) like a List. Nil columns are skipped without changing
-// the indices of the other columns.
+// (Grow or Height) like a List. Nil columns are skipped.
 //
 // Selection, activation and keys work exactly like List; focus and scroll
 // the rows with their ID, for example cx.ScrollToIndex("t/rows", i, ScrollOptions{}).
 func Table[T any](id string, model ListModel[T], columns ...*TableColumn[T]) *TableElement[T] {
-	return &TableElement[T]{base: base{id: id}, model: model, cols: columns, sortCol: -1, selected: -1}
+	t := &TableElement[T]{model: model, cols: columns, selected: -1}
+	t.id = id
+	return t
 }
 
 // RowHeight sets the row height (default: the theme's ControlHeight): the
 // height of every row, or the least height when a column wraps.
 func (t *TableElement[T]) RowHeight(h float32) *TableElement[T] { t.rowH = h; return t }
 
-// Sort shows column (an index into the columns; -1: none) as the sort
-// column, ascending or descending. The table never sorts: sort the model
-// in OnSort.
-func (t *TableElement[T]) Sort(column int, descending bool) *TableElement[T] {
-	t.sortCol, t.sortDesc = column, descending
+// Sort shows the ordered sort state by stable column ID. The table never sorts
+// data itself: sort the model in OnSort and pass the updated state back.
+func (t *TableElement[T]) Sort(sorts ...TableSort) *TableElement[T] {
+	t.sorts = normalizeTableSorts(sorts)
 	return t
 }
 
 // OnSort runs fn when the user (or an Agent, with interact) activates a
-// Sortable column's header: the sort column toggles its direction, another
-// column sorts ascending. Sort the data and pass the new state to Sort.
-func (t *TableElement[T]) OnSort(fn func(cx *Cx, column int, descending bool)) *TableElement[T] {
+// Sortable column's header. Plain activation toggles a single primary sort
+// (ascending then descending, or clearing when AllowUnsort is true); Shift+Click
+// (or Shift+Enter/Space) appends, flips, or removes a secondary sort when
+// MultiSort is enabled.
+func (t *TableElement[T]) OnSort(fn func(cx *Cx, sorts []TableSort)) *TableElement[T] {
 	t.onSort = fn
 	return t
 }
 
+// MultiSort enables or disables Shift+Click / Shift+Enter / Shift+Space
+// secondary sorting (default true).
+func (t *TableElement[T]) MultiSort(enabled bool) *TableElement[T] {
+	t.disableMultiSort = !enabled
+	return t
+}
+
+// AllowUnsort lets plain activation cycle a single sorted column through
+// ascending, descending, and unsorted states (default false).
+func (t *TableElement[T]) AllowUnsort(allow bool) *TableElement[T] {
+	t.allowUnsort = allow
+	return t
+}
+
+// MaxSortColumns caps the number of active sort columns when multi-sorting.
+// Zero or negative values mean no limit.
+func (t *TableElement[T]) MaxSortColumns(n int) *TableElement[T] {
+	t.maxSortColumns = max(n, 0)
+	return t
+}
+
 // OnColumnResize makes column widths controlled: dragging a header
-// separator calls fn with the new width (at least the column's MinWidth)
-// and the application sets it with Column.Width. Without it the table
-// keeps resized widths itself, by table ID.
-func (t *TableElement[T]) OnColumnResize(fn func(cx *Cx, column int, width float32)) *TableElement[T] {
+// separator (or pressing mod+Left/Right on a focused header) calls fn with the
+// column ID and new width (at least the column's MinWidth), and the
+// application sets it with Column.Width. Without it the table keeps resized
+// widths itself, by table ID.
+func (t *TableElement[T]) OnColumnResize(fn func(cx *Cx, columnID string, width float32)) *TableElement[T] {
 	t.onResize = fn
+	return t
+}
+
+// ReorderableColumns enables dragging movable column headers and pressing
+// Alt+Left/Right (mirrored in RTL) to reorder columns.
+func (t *TableElement[T]) ReorderableColumns(enabled bool) *TableElement[T] {
+	t.reorderableColumns = enabled
+	return t
+}
+
+// ColumnOrder makes column order controlled by stable column ID. Unknown IDs
+// are ignored and newly introduced columns are appended in declaration order.
+func (t *TableElement[T]) ColumnOrder(ids []string) *TableElement[T] {
+	t.columnOrder = ids
+	return t
+}
+
+// OnColumnOrderChange runs when columns are reordered or reset through the
+// column menu.
+func (t *TableElement[T]) OnColumnOrderChange(fn func(cx *Cx, ids []string)) *TableElement[T] {
+	t.onOrderChange = fn
+	return t
+}
+
+// HiddenColumns makes column visibility controlled by stable column ID.
+// Columns marked Hideable(false) remain visible, and at least one column is
+// always kept visible.
+func (t *TableElement[T]) HiddenColumns(ids []string) *TableElement[T] {
+	t.hiddenColumns = ids
+	return t
+}
+
+// OnColumnVisibilityChange runs when a column's visibility changes or is reset
+// through the column menu.
+func (t *TableElement[T]) OnColumnVisibilityChange(fn func(cx *Cx, columnID string, visible bool)) *TableElement[T] {
+	t.onVisibilityChange = fn
+	return t
+}
+
+// ColumnMenu enables the built-in column management context menu on headers
+// (right-click, Shift-F10, or Menu key; default false).
+func (t *TableElement[T]) ColumnMenu(enabled bool) *TableElement[T] {
+	t.columnMenu = enabled
+	return t
+}
+
+// ColumnContextMenu supplies custom menu items for a column header's context
+// menu. When ColumnMenu is also enabled, custom items are appended after a
+// separator.
+func (t *TableElement[T]) ColumnContextMenu(fn func(cx *Cx, columnID string) []MenuItem) *TableElement[T] {
+	t.columnContextMenu = fn
 	return t
 }
 
@@ -181,10 +290,10 @@ func (t *TableElement[T]) OnActivate(fn func(cx *Cx, index int)) *TableElement[T
 }
 
 // OnCellClick makes body cells focusable and calls fn on a click, Enter
-// or Space on the focused cell, or Agent activation (Interact). Row and
-// column are zero-based indices into the current model and columns.
+// or Space on the focused cell, or Agent activation (Interact). Row is the
+// zero-based index into the current model and columnID is the column's stable ID.
 // A cell click also selects its row when OnSelect is set.
-func (t *TableElement[T]) OnCellClick(fn func(cx *Cx, row, column int)) *TableElement[T] {
+func (t *TableElement[T]) OnCellClick(fn func(cx *Cx, row int, columnID string)) *TableElement[T] {
 	t.onCellClick = fn
 	return t
 }
@@ -222,6 +331,8 @@ func (t *TableElement[T]) Label(label string) *TableElement[T] {
 type tableState struct {
 	widths map[string]float32 // resized column widths by column ID (uncontrolled)
 	drag   tableResize
+	order  []string        // uncontrolled column order by column ID
+	hidden map[string]bool // uncontrolled hidden column IDs (from column menu)
 }
 
 type tableResize struct {
@@ -241,9 +352,9 @@ type tableLowerable interface {
 func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 	th := b.th
 	id := joinID(scope, t.id)
-	ts := &tableState{widths: map[string]float32{}}
+	ts := &tableState{}
 	if t.id != "" { // without an ID the build reports an error
-		// Table dispatch disables reuse before consuming the internal column widths.
+		// Table dispatch disables reuse before consuming the internal column state.
 		st := b.w.state(id)
 		if st.table == nil {
 			st.table = ts
@@ -254,20 +365,26 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 	if rowH <= 0 {
 		rowH = th.ControlHeight * b.controlHeightScale(&t.style)
 	}
-
-	// Column sizes, shared by header and row cells.
-	// With wrapping columns, widthKey identifies the column widths (with
-	// the table width): the rows are measured again when it changes.
-	colLayout := resolveColumnSpecs(b, t.cols, ts, t.onResize != nil)
-	sizes, minTotal, wrap := colLayout.sizes, colLayout.minTotal, colLayout.wrap
-
-	header := Div().ID("header").Role(RoleRow).Row().Height(rowH).Shrink(0).Background(th.Surface).
-		TextColor(th.TextMuted).TextRole(TextRoleCaption).Bold()
-	for i, c := range colLayout.cols {
-		if c != nil {
-			header.Child(t.headerCell(b, id, i, c, ts, sizes[i]))
-		}
+	eng := tableColumnEngine[T]{
+		tableID:            id,
+		cols:               t.cols,
+		sorts:              t.sorts,
+		onSort:             t.onSort,
+		disableMultiSort:   t.disableMultiSort,
+		allowUnsort:        t.allowUnsort,
+		maxSortColumns:     t.maxSortColumns,
+		onResize:           t.onResize,
+		reorderableColumns: t.reorderableColumns,
+		columnOrder:        t.columnOrder,
+		onOrderChange:      t.onOrderChange,
+		hiddenColumns:      t.hiddenColumns,
+		onVisibilityChange: t.onVisibilityChange,
+		columnMenu:         t.columnMenu,
+		columnContextMenu:  t.columnContextMenu,
 	}
+	colLayout := eng.resolveColumns(b, ts)
+	sizes, minTotal, wrap := colLayout.sizes, colLayout.minTotal, colLayout.wrap
+	header := eng.buildHeaderRow(b, ts, colLayout, rowH)
 
 	rowsID := joinID(id, "rows")
 	cols, onRowMenu, rowMenu, tModel := colLayout.cols, t.onRowMenu, t.rowMenu, t.model
@@ -285,57 +402,7 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 			if c == nil {
 				continue
 			}
-			cell := Div().ID(c.id).Role(RoleCell).Row().AlignItems(Center).PaddingX(8).JustifyContent(c.align)
-			sizes[ci](cell)
-			cell.focusesRow = focusesRow
-			if onClick := t.onCellClick; onClick != nil {
-				cell.selectRow = true
-				cell.Focusable().Cursor(CursorPointer).
-					HoverStyle(func(s *Style) { s.Background(th.SurfaceHover) }).
-					FocusStyle(func(s *Style) { s.Border(1, th.Accent) }).
-					OnClick(func(cx *Cx) {
-						s, cur := resolveTableRow(cx, rowsID, tModel, rowKey, i)
-						if cur < 0 {
-							return
-						}
-						if s != nil && s.selectable {
-							s.click(cx, cur)
-							_, cur = resolveTableRow(cx, rowsID, tModel, rowKey, cur)
-							if cur < 0 {
-								return
-							}
-						}
-						onClick(cx, cur, ci)
-					})
-				if onActivate := t.onActivate; onActivate != nil {
-					cell.OnDoubleClick(func(cx *Cx) {
-						if _, cur := resolveTableRow(cx, rowsID, tModel, rowKey, i); cur >= 0 {
-							onActivate(cx, cur)
-						}
-					})
-				}
-			}
-			if onRowMenu != nil {
-				cell.OnContextMenu(func(cx *Cx, x, y float32) { onRowMenu(cx, item, i, x, y) })
-			}
-			if rowMenu != nil {
-				cell.ContextMenu(func(cx *Cx) []MenuItem { return rowMenu(cx, item, i) })
-			}
-			if c.cell != nil {
-				cell.Child(c.cell(cx, item, i))
-			} else if c.text != nil {
-				text := Text(c.text(item)).Grow(1).MinWidth(0).TextAlign(c.align)
-				if !c.wrap {
-					text.Truncate()
-				} else {
-					text.OverflowWrap(OverflowWrapAnywhere)
-					cell.PaddingY(4).OverflowHidden()
-					if c.maxLines > 0 {
-						text.MaxLines(c.maxLines)
-					}
-				}
-				cell.Child(text)
-			}
+			cell := buildTableRowCell(cx, th, rowsID, tModel, c, sizes[ci], item, i, rowKey, focusesRow, t.onCellClick, t.onActivate, onRowMenu, rowMenu)
 			r.Child(cell)
 		}
 		return r
@@ -354,7 +421,7 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 			list.OnSelect(t.onSelect)
 		}
 		list.Typeahead(t.typeahead)
-		for _, c := range t.cols {
+		for _, c := range cols {
 			if list.typeahead != nil {
 				break
 			}
@@ -426,36 +493,4 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 	d.children = []Element{Div().Column().Grow(1).MinWidth(minTotal).
 		Child(header).Child(Divider()).Child(list)}
 	return d
-}
-
-func (t *TableElement[T]) headerCell(b *builder, tableID string, i int, c *TableColumn[T], ts *tableState, size func(*DivElement)) *DivElement {
-	th := b.th
-	h := Div().ID(c.id).Role(RoleColumnHeader).Label(c.title).Row().AlignItems(Center).Gap(4).PaddingX(8).
-		JustifyContent(c.align).
-		Child(Text(c.title).Truncate().MinWidth(0))
-	size(h)
-	if t.sortCol == i {
-		icon, dir := IconChevronUp, semanticSortAscending
-		if t.sortDesc {
-			icon, dir = IconChevronDown, semanticSortDescending
-		}
-		h.attrs().sortDir = dir
-		h.Child(Icon(icon).FontSize(11).Shrink(0))
-	}
-	if c.sortable && t.onSort != nil {
-		onSort, desc := t.onSort, t.sortCol == i && !t.sortDesc
-		// Sorting changes no data: Agents may do it with interact.
-		h.selectRow = true
-		h.Cursor(CursorPointer).HoverStyle(func(s *Style) { s.Background(th.SurfaceHover) }).
-			OnClick(func(cx *Cx) { onSort(cx, i, desc) })
-	}
-	handleID := joinID(tableID, "header/"+c.id+"/resize")
-	minW, onResize := max(c.minW, 0), t.onResize
-	handle := Div().ID("resize").Role(RoleSeparator).Label(b.appStrings().ResizeColumn(c.title)).Absolute().Top(0).Bottom(0).InsetEnd(0).Width(6).
-		Cursor(CursorResizeEW).
-		Child(Div().Absolute().Top(6).Bottom(6).InsetEnd(0).Width(1).Background(th.Border)).
-		OnDrag(func(cx *Cx, e DragEvent) {
-			handleHeaderResizeDrag(cx, ts, c.id, handleID, minW, onResize, i, e)
-		})
-	return h.Child(handle)
 }

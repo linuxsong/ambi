@@ -64,19 +64,23 @@ func checkAligned(t *testing.T, h *Headless, key string) {
 func TestTableNilColumns(t *testing.T) {
 	var missing *TableColumn[tableRow]
 	cols := []*TableColumn[tableRow]{missing, TextCol("name", "Name", tableKey).Sortable(), nil}
-	sorted, clicked := -1, -1
+	sorted, clicked := "", ""
 	h := headless(t, newView(func(cx *Cx) Element {
 		return Table("t", Slice(tableRows(2), tableKey), cols...).Grow(1).
 			OnSelect(func(*Cx, int) {}).
-			OnSort(func(_ *Cx, i int, _ bool) { sorted = i }).
-			OnCellClick(func(_ *Cx, _, i int) { clicked = i })
+			OnSort(func(_ *Cx, sorts []TableSort) {
+				if len(sorts) > 0 {
+					sorted = sorts[0].ColumnID
+				}
+			}).
+			OnCellClick(func(_ *Cx, _ int, colID string) { clicked = colID })
 	}))
 	noErrors(t, h)
-	if err := h.Click("t/header/name"); err != nil || sorted != 1 {
-		t.Fatalf("sort: %v, column %d", err, sorted)
+	if err := h.Click("t/header/name"); err != nil || sorted != "name" {
+		t.Fatalf("sort: %v, column %q", err, sorted)
 	}
-	if err := h.Click("t/rows/file0/name"); err != nil || clicked != 1 {
-		t.Fatalf("click: %v, column %d", err, clicked)
+	if err := h.Click("t/rows/file0/name"); err != nil || clicked != "name" {
+		t.Fatalf("click: %v, column %q", err, clicked)
 	}
 	if cols[0] != nil || cols[1] == nil || cols[2] != nil {
 		t.Fatal("table changed the supplied columns")
@@ -157,12 +161,14 @@ func TestTableHorizontalScrollSync(t *testing.T) {
 }
 
 func TestTableSort(t *testing.T) {
-	col, desc := -1, false
+	var sorts []TableSort
 	var calls []string
 	h := headless(t, newView(func(cx *Cx) Element {
-		return testTable(tableRows(5)).Sort(col, desc).OnSort(func(cx *Cx, c int, d bool) {
-			calls = append(calls, fmt.Sprint(c, d))
-			col, desc = c, d
+		return testTable(tableRows(5)).Sort(sorts...).OnSort(func(cx *Cx, next []TableSort) {
+			if len(next) > 0 {
+				calls = append(calls, fmt.Sprintf("%s %t", next[0].ColumnID, next[0].Descending))
+			}
+			sorts = next
 		})
 	}))
 	if n := h.Find("t/header/size"); n.Value != "" || n.SortDirection != "" || len(n.Actions) == 0 {
@@ -198,7 +204,7 @@ func TestTableSort(t *testing.T) {
 	if _, err := c.Act(agent.ActParams{Rev: obs.Rev, Target: "t/header/name", Op: agent.OpActivate}); err != nil {
 		t.Fatal(err)
 	}
-	if got := fmt.Sprint(calls); got != "[1 false 1 true 0 false 0 true]" {
+	if got := fmt.Sprint(calls); got != "[size false size true name false name true]" {
 		t.Fatalf("sort calls %s", got)
 	}
 	if nameH, sizeH := h.Find("t/header/name"), h.Find("t/header/size"); nameH.SortDirection != "descending" || nameH.Value != "" || sizeH.SortDirection != "" || sizeH.Value != "" {
@@ -210,7 +216,7 @@ func TestTableSort(t *testing.T) {
 func TestTableColumnResize(t *testing.T) {
 	sorts := 0
 	h := headless(t, newView(func(cx *Cx) Element {
-		return testTable(tableRows(5)).OnSort(func(*Cx, int, bool) { sorts++ })
+		return testTable(tableRows(5)).OnSort(func(*Cx, []TableSort) { sorts++ })
 	}))
 	drag := func(id string, dx float32) {
 		p, err := h.center(id)
@@ -281,9 +287,9 @@ func TestTableControlledColumnWidths(t *testing.T) {
 		return Table("t", Slice(tableRows(3), tableKey),
 			TextCol("name", "Name", func(r tableRow) string { return r.name }).Width(width),
 			TextCol("size", "Size", func(r tableRow) string { return fmt.Sprint(r.size) }),
-		).Grow(1).OnColumnResize(func(cx *Cx, c int, w float32) {
+		).Grow(1).OnColumnResize(func(cx *Cx, colID string, w float32) {
 			got = append(got, w)
-			if c == 0 {
+			if colID == "name" {
 				width = w
 			}
 		})
@@ -300,18 +306,19 @@ func TestTableResizeColumnIdentityRTL(t *testing.T) {
 	for _, tc := range []struct {
 		name, before, after string
 		hidden, disabled    bool
-		endIndex            int
+		endCol              string
 	}{
-		{"delete middle", "abc", "ac", false, false, -1},
-		{"delete last", "ab", "a", false, false, -1},
-		{"hide and reorder", "abc", "bac", true, false, -1},
-		{"disable and reorder", "abc", "bac", false, true, -1},
-		{"reorder", "abc", "bac", false, false, 0},
-		{"release", "abc", "abc", false, false, 1},
+		{"delete middle", "abc", "ac", false, false, ""},
+		{"delete last", "ab", "a", false, false, ""},
+		{"hide and reorder", "abc", "bac", true, false, ""},
+		{"disable and reorder", "abc", "bac", false, true, ""},
+		{"reorder", "abc", "bac", false, false, "b"},
+		{"release", "abc", "abc", false, false, "b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			order, hidden, disabled := tc.before, false, false
-			var calls, column int
+			var calls int
+			var column string
 			var width float32
 			h := headless(t, newView(func(cx *Cx) Element {
 				var cols []*TableColumn[tableRow]
@@ -321,28 +328,28 @@ func TestTableResizeColumnIdentityRTL(t *testing.T) {
 				return Div().Disabled(disabled).ContentTransform(Transform{Scale: 2}).Child(
 					Table("t", Slice(tableRows(1), tableKey), cols...).Width(200).Height(120).
 						Hidden(hidden).LayoutDirection(LayoutDirectionRightToLeft).
-						OnColumnResize(func(_ *Cx, i int, w float32) {
+						OnColumnResize(func(_ *Cx, colID string, w float32) {
 							calls++
-							column, width = i, w
+							column, width = colID, w
 						}))
 			}))
 			p := mustBounds(t, h, "t/header/b/resize").Center()
 			h.PressAt(p.X, p.Y)
 			h.MoveAt(p.X-20, p.Y)
-			if calls != 1 || column != 1 || !near(width, 70) {
-				t.Fatalf("move: calls %d, column %d, width %v", calls, column, width)
+			if calls != 1 || column != "b" || !near(width, 70) {
+				t.Fatalf("move: calls %d, column %q, width %v", calls, column, width)
 			}
 			h.do(func() {
 				order, hidden, disabled = tc.after, tc.hidden, tc.disabled
 				h.w.invalidate(h.w.root)
 			})
 			h.ReleaseAt(p.X-30, p.Y)
-			if tc.endIndex < 0 {
+			if tc.endCol == "" {
 				if calls != 1 {
-					t.Fatalf("cancelled resize reported column %d width %v", column, width)
+					t.Fatalf("cancelled resize reported column %q width %v", column, width)
 				}
-			} else if calls != 2 || column != tc.endIndex || !near(width, 75) {
-				t.Fatalf("release: calls %d, column %d, width %v", calls, column, width)
+			} else if calls != 2 || column != tc.endCol || !near(width, 75) {
+				t.Fatalf("release: calls %d, column %q, width %v", calls, column, width)
 			}
 			noErrors(t, h)
 		})
@@ -453,7 +460,7 @@ func TestTableVirtualized(t *testing.T) {
 
 func TestTableSemantics(t *testing.T) {
 	h := headless(t, newView(func(cx *Cx) Element {
-		return Div().ID("root").Column().Child(testTable(tableRows(3)).Label("Files").Sort(1, true))
+		return Div().ID("root").Column().Child(testTable(tableRows(3)).Label("Files").Sort(TableSort{ColumnID: "size", Descending: true}))
 	}))
 	tbl := h.Find("root/t")
 	if tbl.Role != string(RoleTable) || tbl.Label != "Files" || len(tbl.Children) != 2 {
@@ -537,13 +544,13 @@ func TestTableScrollbars(t *testing.T) {
 }
 
 func TestTableCellClick(t *testing.T) {
-	var clicks [][2]int
+	var clicks []string
 	selected, activated := -1, -1
 	h := headless(t, newView(func(*Cx) Element {
 		return testTable(tableRows(100)).Selected(selected).
 			OnSelect(func(_ *Cx, row int) { selected = row }).
 			OnActivate(func(_ *Cx, row int) { activated = row }).
-			OnCellClick(func(_ *Cx, row, col int) { clicks = append(clicks, [2]int{row, col}) })
+			OnCellClick(func(_ *Cx, row int, colID string) { clicks = append(clicks, fmt.Sprintf("%d:%s", row, colID)) })
 	}))
 	const cell = "t/rows/file2/size"
 	if err := h.Click(cell); err != nil || h.Focused() != cell || selected != 2 {
@@ -570,7 +577,7 @@ func TestTableCellClick(t *testing.T) {
 	if _, err := c.Act(agent.ActParams{Rev: obs.Rev, Target: target, Op: agent.OpActivate}); err != nil {
 		t.Fatal(err)
 	}
-	if got := fmt.Sprint(clicks); got != "[[2 1] [2 1] [2 2] [3 0]]" {
+	if got := fmt.Sprint(clicks); got != "[2:size 2:size 2:notes 3:name]" {
 		t.Fatalf("cell calls: %s", got)
 	}
 	h.Focus("t/rows")
@@ -788,7 +795,7 @@ func testTableSelectMutatesModelBeforeCellClickAndActivate(t *testing.T, headles
 			model := NewModel(keyFn, tableRows(3)...) // file0, file1, file2
 			var sel Selection
 			selected := -1
-			var clicks [][2]int
+			var clicks []string
 			var activated []int
 			selectAction := "" // "swap", "remove-before", "remove-target"
 			cellClickAction := ""
@@ -822,8 +829,8 @@ func testTableSelectMutatesModelBeforeCellClickAndActivate(t *testing.T, headles
 						}
 						return false
 					}).
-					OnCellClick(func(_ *Cx, row, col int) {
-						clicks = append(clicks, [2]int{row, col})
+					OnCellClick(func(_ *Cx, row int, colID string) {
+						clicks = append(clicks, fmt.Sprintf("%d:%s", row, colID))
 						if cellClickAction == "swap" && model.Len() == 3 {
 							model.Swap(1, 2) // moves row 1 -> 2 before OnDoubleClick
 						} else if cellClickAction == "remove-target" && row >= 0 && row < model.Len() {
@@ -871,22 +878,22 @@ func testTableSelectMutatesModelBeforeCellClickAndActivate(t *testing.T, headles
 			// 0. Single click: OnSelect swaps file1 (1 -> 2), OnCellClick receives index 2.
 			reset("swap", "")
 			must(t, h.Click("t/rows/file1/size"))
-			if !slices.Equal(clicks, [][2]int{{2, 1}}) || len(activated) != 0 {
-				t.Fatalf("single click swap on select: clicks=%v activated=%v, want [[2 1]] []", clicks, activated)
+			if !slices.Equal(clicks, []string{"2:size"}) || len(activated) != 0 {
+				t.Fatalf("single click swap on select: clicks=%v activated=%v, want [2:size] []", clicks, activated)
 			}
 
 			// 1. OnSelect swaps file1 (1 -> 2): both OnCellClick and double-click OnActivate receive index 2.
 			reset("swap", "")
 			doubleClickAt("t/rows/file1/size")
-			if !slices.Equal(clicks, [][2]int{{2, 1}}) || !slices.Equal(activated, []int{2}) {
-				t.Fatalf("swap on select: clicks=%v activated=%v, want [[2 1]] [2]", clicks, activated)
+			if !slices.Equal(clicks, []string{"2:size"}) || !slices.Equal(activated, []int{2}) {
+				t.Fatalf("swap on select: clicks=%v activated=%v, want [2:size] [2]", clicks, activated)
 			}
 
 			// 2. OnSelect removes preceding row file0 (file1 moves 1 -> 0): both receive index 0.
 			reset("remove-before", "")
 			doubleClickAt("t/rows/file1/size")
-			if !slices.Equal(clicks, [][2]int{{0, 1}}) || !slices.Equal(activated, []int{0}) {
-				t.Fatalf("remove-before on select: clicks=%v activated=%v, want [[0 1]] [0]", clicks, activated)
+			if !slices.Equal(clicks, []string{"0:size"}) || !slices.Equal(activated, []int{0}) {
+				t.Fatalf("remove-before on select: clicks=%v activated=%v, want [0:size] [0]", clicks, activated)
 			}
 
 			// 3. OnSelect deletes target row file1: both OnCellClick and OnActivate are canceled (0 calls).
@@ -899,15 +906,15 @@ func testTableSelectMutatesModelBeforeCellClickAndActivate(t *testing.T, headles
 			// 4. OnCellClick deletes target row: OnCellClick runs once, double-click OnActivate is canceled.
 			reset("", "remove-target")
 			doubleClickAt("t/rows/file1/size")
-			if !slices.Equal(clicks, [][2]int{{1, 1}}) || len(activated) != 0 {
-				t.Fatalf("remove-target on cell click: clicks=%v activated=%v, want [[1 1]] []", clicks, activated)
+			if !slices.Equal(clicks, []string{"1:size"}) || len(activated) != 0 {
+				t.Fatalf("remove-target on cell click: clicks=%v activated=%v, want [1:size] []", clicks, activated)
 			}
 
 			// 5. OnCellClick swaps target row: double-click OnActivate receives relocated index 2.
 			reset("", "swap")
 			doubleClickAt("t/rows/file1/size")
-			if !slices.Equal(clicks, [][2]int{{1, 1}}) || !slices.Equal(activated, []int{2}) {
-				t.Fatalf("swap on cell click: clicks=%v activated=%v, want [[1 1]] [2]", clicks, activated)
+			if !slices.Equal(clicks, []string{"1:size"}) || !slices.Equal(activated, []int{2}) {
+				t.Fatalf("swap on cell click: clicks=%v activated=%v, want [1:size] [2]", clicks, activated)
 			}
 
 			// 6. Focused cell Enter after OnKeyDown removes/swaps row: canceled on delete, relocated on swap.
@@ -933,8 +940,8 @@ func testTableSelectMutatesModelBeforeCellClickAndActivate(t *testing.T, headles
 				return false
 			}
 			must(t, h.Press("enter"))
-			if !slices.Equal(clicks, [][2]int{{2, 1}}) {
-				t.Fatalf("focused cell Enter after keydown swap: clicks=%v, want [[2 1]]", clicks)
+			if !slices.Equal(clicks, []string{"2:size"}) {
+				t.Fatalf("focused cell Enter after keydown swap: clicks=%v, want [2:size]", clicks)
 			}
 			onTableKey = nil
 			noErrors(t, h)

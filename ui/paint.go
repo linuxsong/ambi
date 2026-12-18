@@ -87,6 +87,7 @@ func (b *builder) paint() {
 		return
 	}
 	b.paintDragGhost(sc)
+	b.paintColumnDragIndicator(sc)
 	if b.f.repainted && !b.paintNeedsRebuild {
 		b.checkRepaintBindingBoundaries()
 	}

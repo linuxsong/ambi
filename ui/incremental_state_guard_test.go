@@ -45,7 +45,7 @@ var incrementalStatePolicies = []struct {
 	{"open", "Select lowering consumes whether its option layer is open.", stateViewDependency, false, func(s *elemState) { s.open = true }, func(s *elemState) { s.setOpen(true) }},
 	{"edit", "Mutable editing text/selection is excluded by builder.state and field lowering.", stateBuildExclusion, false, func(s *elemState) { s.edit = &editState{} }, nil},
 	{"menu", "Mutable menu construction state is excluded by builder.state and menu lowering.", stateBuildExclusion, false, func(s *elemState) { s.menu = &menuState{} }, nil},
-	{"table", "Mutable column widths are excluded by builder.state and table dispatch.", stateBuildExclusion, false, func(s *elemState) { s.table = &tableState{} }, nil},
+	{"table", "Mutable column widths, order, and hidden flags are excluded by builder.state and table dispatch.", stateBuildExclusion, false, func(s *elemState) { s.table = &tableState{} }, nil},
 	{"comp", "Mutable component state and transient slider drag values are excluded by builder.state and control lowering.", stateBuildExclusion, false, func(s *elemState) { s.comp = &splitState{} }, nil},
 	{"rows", "Mutable row measurements are excluded by builder.state and List lowering.", stateBuildExclusion, false, func(s *elemState) { s.rows = &rowHeights{} }, nil},
 	{"anim", "Active color/opacity transitions exclude reuse; motionPass samples the layout and enter channels after construction, in reused subtrees too, without bumping ver.", stateBuildExclusion, true, func(s *elemState) { s.anim = &transitions{} }, nil},
@@ -171,7 +171,7 @@ var incrementalBuilderStateAccess = map[string]string{
 	"select.go:lowerSelect:b.w.state(full)":                "Select dispatch disables reuse before reading open, search state or retaining its handlers.",
 	"numberfield.go:lowerFrame:b.w.state(full)":            "frameLowerable dispatch disables reuse before reading the edit text.",
 	"split.go:lowerFrame:b.w.state(full)":                  "frameLowerable dispatch disables reuse before reading split drag state.",
-	"table.go:lowerTable:b.w.state(id)":                    "tableLowerable dispatch disables reuse before reading column widths.",
+	"table.go:lowerTable:b.w.state(id)":                    "tableLowerable dispatch disables reuse before reading column widths, order, and visibility.",
 	"tabs.go:revealTab:b.w.state(bar.id)":                  "Tabs dispatch disables reuse before reading tabs reveal state.",
 	"incremental_views.go:readState:b.w.state(id)":         "The dependency-registration wrapper itself must reach runtime state.",
 	"listrows.go:measureRows:b.w.states[l.id]":             "Post-layout measurement consumes List state; List construction is never reused.",
@@ -567,7 +567,8 @@ func TestIncrementalDirectStateConsumersWithReusableSibling(t *testing.T) {
 	})
 	tableView := newView(func(cx *Cx) Element {
 		return Table("table", Slice([]string{"row"}, func(s string) string { return s }),
-			TextCol("name", "Name", func(s string) string { return s }).Width(100)).Width(300).Height(80)
+			TextCol("name", "Name", func(s string) string { return s }).Width(100),
+			TextCol("kind", "Kind", func(s string) string { return s }).Width(80)).Width(300).Height(80)
 	})
 	linkView := newView(func(cx *Cx) Element {
 		return Rich(Span("Read "), Span("link").Link(func(*Cx) {})).ID("rich")
@@ -597,11 +598,28 @@ func TestIncrementalDirectStateConsumersWithReusableSibling(t *testing.T) {
 		t.Fatal("split lowering did not rebuild its controlled divider geometry")
 	}
 	h.do(func() {
-		h.w.states["table"].table.widths["name"] = 140
+		ts := h.w.states["table"].table
+		ts.setWidth("name", 140)
 		h.w.markDirty()
 	})
 	if mustBounds(t, h, "table/header/name").Width != 140 || mustBounds(t, h, "table/rows/row/name").Width != 140 {
 		t.Fatal("table lowering reused stale internal column widths")
+	}
+	h.do(func() {
+		ts := h.w.states["table"].table
+		ts.order = []string{"kind", "name"}
+		h.w.markDirty()
+	})
+	if mustBounds(t, h, "table/header/kind").X >= mustBounds(t, h, "table/header/name").X {
+		t.Fatal("table lowering reused stale internal column order")
+	}
+	h.do(func() {
+		ts := h.w.states["table"].table
+		ts.hidden = map[string]bool{"kind": true}
+		h.w.markDirty()
+	})
+	if h.Find("table/header/kind") != nil {
+		t.Fatal("table lowering reused stale internal hidden columns")
 	}
 	if err := h.Hover("rich/link0"); err != nil {
 		t.Fatal(err)

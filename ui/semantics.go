@@ -1108,9 +1108,13 @@ func (s *semBuilder) resolvePopupHost() {
 		return
 	}
 	focusNode := s.path[len(s.path)-1]
+	if f.blocked(focusNode) {
+		return
+	}
 	for i := len(f.root.children) - 1; i >= 1; i-- {
 		layer := f.root.children[i]
-		if !f.semanticNodeVisible(layer) || layer.layer == nil || layer.layer.passThrough || f.blocked(layer) {
+		if !f.semanticNodeVisible(layer) || layer.layer == nil || layer.layer.passThrough ||
+			(f.blocked(layer) && !f.contains(layer, f.modal)) {
 			continue
 		}
 		if activeID := f.matchPopupListActiveID(layer, layer, focusNode); activeID != "" {
@@ -1125,7 +1129,7 @@ func (f *frame) matchPopupListActiveID(layer, n, focusNode *node) string {
 	if !f.semanticNodeVisible(n) || n.presentational || (n != layer && n.layer != nil) {
 		return ""
 	}
-	if l := n.list; l != nil && l.popupMode && f.popupListOwnedBy(layer, n, focusNode, false) {
+	if l := n.list; l != nil && l.popupMode && !f.blocked(n) && f.popupListOwnedBy(layer, n, focusNode, false) {
 		if id := f.popupListActiveID(n); id != "" {
 			return id
 		}

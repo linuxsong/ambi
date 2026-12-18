@@ -38,11 +38,17 @@ func TestGUIAccessibilityListBoxAndOption(t *testing.T) {
 		opt1El := w.ax.nodes[axKey{id: "box/o1"}].el
 		opt2El := w.ax.nodes[axKey{id: "box/o2"}].el
 
-		// Sentinel verifies section headings never get AXIndex overwritten by Count/Index updates.
+		// Shallow copies bypass Ax node pointer-reuse fast path to verify sentinel 99 survives republishing.
 		send(h1El, "setAccessibilityIndex:", int64(99))
-		w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{emptyBox, box}})
+		h1Next := *h1
+		boxNext := *box
+		boxNext.Children = []*platform.AXNode{&h1Next, opt1, opt2}
+		w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{emptyBox, &boxNext}})
 		if got := int(send(h1El, "accessibilityIndex")); got != 99 {
 			t.Errorf("heading AXIndex = %d, sentinel 99 overwritten", got)
+		}
+		if send(h1El, "isAccessibilitySelected")&1 != 0 {
+			t.Error("heading unexpectedly reported selected")
 		}
 
 		if got := goString(send(boxEl, "accessibilityRole")); got != "AXList" {
@@ -58,15 +64,19 @@ func TestGUIAccessibilityListBoxAndOption(t *testing.T) {
 			name    string
 			el      objc.ID
 			wantIdx int
+			wantSel bool
 		}{
-			{"opt1", opt1El, 0},
-			{"opt2", opt2El, 1},
+			{"opt1", opt1El, 0, true},
+			{"opt2", opt2El, 1, false},
 		} {
 			if got := goString(send(tc.el, "accessibilityRole")); got != "AXRow" {
 				t.Errorf("%s role = %q, want AXRow", tc.name, got)
 			}
 			if got := int(send(tc.el, "accessibilityIndex")); got != tc.wantIdx {
 				t.Errorf("%s AXIndex = %d, want %d", tc.name, got, tc.wantIdx)
+			}
+			if sel := send(tc.el, "isAccessibilitySelected")&1 != 0; sel != tc.wantSel {
+				t.Errorf("%s selected = %v, want %v", tc.name, sel, tc.wantSel)
 			}
 		}
 		if got := axArray(send(boxEl, "accessibilitySelectedChildren")); len(got) != 1 || got[0] != opt1El {

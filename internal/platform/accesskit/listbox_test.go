@@ -64,8 +64,8 @@ func TestListBoxAndOptionRoles(t *testing.T) {
 	var m mapper
 	emptyBox := &platform.AXNode{ID: "empty-box", Role: "listbox", Label: "Empty", Checked: -1}
 	heading := &platform.AXNode{ID: "box/h", Role: "heading", Label: "Fruits", Checked: -1}
-	optA := &platform.AXNode{ID: "box/a", Role: "option", Label: "Apple", Index: new(0), Selected: false, Checked: -1, Actions: []string{"press", "select"}}
-	optB := &platform.AXNode{ID: "box/b", Role: "option", Label: "Banana", Index: new(1), Selected: true, Checked: -1, Actions: []string{"press", "select"}}
+	optA := &platform.AXNode{ID: "box/a", Role: "option", Label: "Apple", Index: new(0), Count: new(2), Selected: false, Checked: -1, Actions: []string{"press", "select"}}
+	optB := &platform.AXNode{ID: "box/b", Role: "option", Label: "Banana", Index: new(1), Count: new(2), Selected: true, Checked: -1, Actions: []string{"press", "select"}}
 	box := &platform.AXNode{
 		ID:       "box",
 		Role:     "listbox",
@@ -90,13 +90,15 @@ func TestListBoxAndOptionRoles(t *testing.T) {
 	}
 	gotA := nodeWithID(t, update, m.id("box/a"))
 	if gotA.role != roleListBoxOption || gotA.selected == nil || *gotA.selected ||
-		gotA.positionInSet == nil || *gotA.positionInSet != 0 || !slices.Contains(gotA.actions, actionClick) {
-		t.Fatalf("optA = %+v, want unselected roleListBoxOption index=0 click", gotA)
+		gotA.positionInSet == nil || *gotA.positionInSet != 0 ||
+		gotA.setSize == nil || *gotA.setSize != 2 || !slices.Contains(gotA.actions, actionClick) {
+		t.Fatalf("optA = %+v, want unselected roleListBoxOption index=0 setSize=2 click", gotA)
 	}
 	gotB := nodeWithID(t, update, m.id("box/b"))
 	if gotB.role != roleListBoxOption || gotB.selected == nil || !*gotB.selected ||
-		gotB.positionInSet == nil || *gotB.positionInSet != 1 {
-		t.Fatalf("optB = %+v, want selected roleListBoxOption index=1", gotB)
+		gotB.positionInSet == nil || *gotB.positionInSet != 1 ||
+		gotB.setSize == nil || *gotB.setSize != 2 {
+		t.Fatalf("optB = %+v, want selected roleListBoxOption index=1 setSize=2", gotB)
 	}
 	gotSolo := nodeWithID(t, update, m.id("solo-opt"))
 	if gotSolo.role != roleListBoxOption || gotSolo.selected == nil || *gotSolo.selected {

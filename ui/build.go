@@ -2528,12 +2528,24 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 	}
 	isHeader := spec.isHeader
 	itemIdx := 0
+	optionCount := -1
+	if n.role == RoleListBox {
+		optionCount = spec.n
+	}
 	if isHeader != nil {
 		beforeEnd := min(first, spec.n)
-		for i := range beforeEnd {
+		totalItems := 0
+		for i := range spec.n {
 			if !isHeader(i) {
-				itemIdx++
+				totalItems++
+				if i < beforeEnd {
+					itemIdx++
+				}
 			}
+		}
+		spec.itemCount = totalItems
+		if n.role == RoleListBox {
+			optionCount = totalItems
 		}
 	}
 	cx := b.buildNodeContext(n)
@@ -2541,7 +2553,7 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 	pinned := b.focusedCollectionRow(n, spec)
 	pinnedBefore := pinned >= 0 && pinned < first && pinned < spec.n
 	if pinnedBefore {
-		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, true)
+		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, optionCount, true)
 	}
 	for i := first; i <= last; i++ {
 		setIdx := -1
@@ -2549,22 +2561,10 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 			setIdx = itemIdx
 			itemIdx++
 		}
-		b.buildListRow(n, content, owner, ts, fl, cx, spec, i, setIdx, false)
+		b.buildListRow(n, content, owner, ts, fl, cx, spec, i, setIdx, optionCount, false)
 	}
 	if !pinnedBefore && pinned >= 0 && pinned > last && pinned < spec.n {
-		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, true)
-	}
-	if isHeader != nil {
-		afterStart := min(first, spec.n)
-		if first <= last {
-			afterStart = last + 1
-		}
-		for i := afterStart; i < spec.n; i++ {
-			if !isHeader(i) {
-				itemIdx++
-			}
-		}
-		spec.itemCount = itemIdx
+		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, optionCount, true)
 	}
 }
 
@@ -2592,7 +2592,7 @@ func (b *builder) focusedCollectionRow(n *node, spec *listSpec) int {
 	return spec.indexOf(rest, hint)
 }
 
-func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx int, pinned bool) {
+func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx, optionCount int, pinned bool) {
 	key := spec.key(i)
 	prevScope := b.enterLocalSub(outputListRow, "list", n.id, key)
 	defer b.restoreOutputScope(prevScope)
@@ -2693,6 +2693,9 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 				setIdx = spec.itemIndex(i)
 			}
 			a.hasSetIndex, a.setIndex = true, setIdx
+		}
+		if optionCount >= 0 {
+			a.hasSetCount, a.setCount = true, optionCount
 		}
 		if spec.selectable || spec.activate != nil || spec.tree != nil && spec.tree.expand != nil {
 			a.collection = spec // an inert row can be shared across frames

@@ -821,7 +821,7 @@ func (f *frame) popupListOwnedBy(layer, listNode, focusNode *node, includeLayerC
 	}
 	a := layer.layer
 	if trigger := f.layerTrigger(a); trigger != nil {
-		return f.contains(trigger, focusNode)
+		return f.sameLayerContains(trigger, focusNode)
 	}
 	if !a.popover && a.at == nil && a.anchorRect == nil && a.sheetEdge == 0 {
 		return f.parent(layer) == focusNode

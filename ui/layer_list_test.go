@@ -615,8 +615,16 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 				t.Fatalf("cross-container search AX = %+v, want ActiveDescendantID=%q", ax, listID+"/"+items[2])
 			}
 
+			// Search box with live IME preedit yields focus and exits preedit when clicking sibling focusable control.
+			h.do(func() { h.w.preeditInput("ni", 2) })
+			must(t, h.Click(clearID))
+			var composing bool
+			h.do(func() { composing = h.w.composing })
+			if h.Focused() != clearID || composing {
+				t.Fatalf("clicking sibling button from IME preedit: focused=%q composing=%v, want %q / false", h.Focused(), composing, clearID)
+			}
+
 			// Focusing same-layer auxiliary button preserves focus on click without receiving ActiveDescendantID.
-			h.Focus(clearID)
 			if ax := findAX(presentAX(t, h), clearID); ax == nil || ax.ActiveDescendantID != "" {
 				t.Fatalf("sibling clear button AX = %+v, want empty ActiveDescendantID", ax)
 			}
@@ -626,6 +634,161 @@ func TestLayerListPopupModeFocusAndSelection(t *testing.T) {
 			}
 			noErrors(t, h)
 		})
+	})
+
+	t.Run("modal-popup-active-descendant-and-isolation", func(t *testing.T) {
+		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			items := makeLayerListItems(5)
+			mode := 0 // 0: background only, 1: modal Dialog, 2: modal Sheet (FocusOnOpen false), 3: nested inner Dialog over outer modal
+			v := newView(func(cx *Cx) Element {
+				root := Div().ID("root").Width(640).Height(640).Column().Gap(8).
+					Child(TextField("bg-field", "")).
+					Child(Popover("bg-pop").Label("Bg").Content(
+						List("bg-opts", Slice(items, func(s string) string { return s }), func(_ *Cx, s string, _ int) Element {
+							return Text(s)
+						}).withPopupMode("root/bg-field").Role(RoleListBox).RowHeight(28).MaxHeight(100).Width(160).Selected(0).
+							OnSelect(func(*Cx, int) {}),
+					))
+				switch mode {
+				case 1:
+					root.Child(Dialog("dlg").Title("Pick").Content(
+						Div().Column().Gap(6).
+							Child(TextField("search", "")).
+							Child(List("opts", Slice(items, func(s string) string { return s }), func(_ *Cx, s string, _ int) Element {
+								return Text(s)
+							}).withPopupMode("root/dlg/body/search").Role(RoleListBox).RowHeight(28).MaxHeight(100).Width(180).Selected(1).
+								OnSelect(func(*Cx, int) {})),
+					))
+				case 2:
+					root.Child(Sheet("sh").Edge(SheetEdgeEnd).Size(240).Modal(true).FocusOnOpen(false).
+						Child(Div().Column().Gap(6).
+							Child(TextField("sh-search", "")).
+							Child(List("sh-opts", Slice(items, func(s string) string { return s }), func(_ *Cx, s string, _ int) Element {
+								return Text(s)
+							}).withPopupMode("root/sh/body/sh-search").Role(RoleListBox).RowHeight(28).MaxHeight(100).Width(180).Selected(0).
+								OnSelect(func(*Cx, int) {}))))
+				case 3:
+					root.Child(Dialog("outer").Title("Outer").Content(
+						Div().Column().
+							Child(List("outer-opts", Slice(items, func(s string) string { return s }), func(_ *Cx, s string, _ int) Element {
+								return Text(s)
+							}).withPopupMode("root/outer/body/inner/confirm").Role(RoleListBox).RowHeight(28).MaxHeight(100).Width(180).Selected(1).
+								OnSelect(func(*Cx, int) {})).
+							Child(Dialog("inner").Title("Inner").Confirm("OK", func(*Cx) {})),
+					))
+				}
+				return root
+			})
+			h := headless(t, v)
+
+			// 0. Baseline without modal: bg-field receives background ActiveDescendantID.
+			h.Focus("root/bg-field")
+			if cur := findAX(presentAX(t, h), "root/bg-field"); cur == nil || cur.ActiveDescendantID != "root/bg-pop/bg-opts/"+items[0] {
+				t.Fatalf("baseline bg-field AX = %+v, want ActiveDescendantID=%q", cur, "root/bg-pop/bg-opts/"+items[0])
+			}
+
+			// 1. Inside modal Dialog: sibling input receives ActiveDescendantID.
+			h.do(func() {
+				mode = 1
+				h.w.invalidate(v)
+			})
+			h.Focus("root/dlg/body/search")
+			if cur := findAX(presentAX(t, h), "root/dlg/body/search"); cur == nil || cur.ActiveDescendantID != "root/dlg/body/opts/"+items[1] {
+				t.Fatalf("modal Dialog search AX = %+v, want ActiveDescendantID=%q", cur, "root/dlg/body/opts/"+items[1])
+			}
+
+			// 2. Return to baseline focus on bg-field, then open modal Sheet (FocusOnOpen false):
+			// capture every published AX frame and verify blocked bg-field never receives background ActiveDescendantID.
+			h.do(func() {
+				mode = 0
+				h.w.invalidate(v)
+			})
+			h.Focus("root/bg-field")
+			if cur := findAX(presentAX(t, h), "root/bg-field"); cur == nil || cur.ActiveDescendantID != "root/bg-pop/bg-opts/"+items[0] {
+				t.Fatalf("restored bg-field AX = %+v", cur)
+			}
+			axPlat := &axWindow{}
+			h.do(func() {
+				h.w.plat, h.w.surface = axPlat, &countingSurface{}
+				mode = 2
+				h.w.invalidate(v)
+			})
+			h.Settle()
+			h.do(func() {
+				h.w.plat, h.w.surface = nil, nil
+			})
+			if len(axPlat.trees) == 0 {
+				t.Fatal("expected published AX trees across modal Sheet transition")
+			}
+			for idx, tree := range axPlat.trees {
+				if cur := findAX(tree, "root/bg-field"); cur != nil && cur.ActiveDescendantID != "" {
+					t.Fatalf("AX frame %d leaked blocked bg-field ActiveDescendantID: %+v", idx, cur)
+				}
+			}
+			// Also confirm sh-search receives its own ActiveDescendantID inside modal Sheet.
+			last := axPlat.trees[len(axPlat.trees)-1]
+			if cur := findAX(last, "root/sh/body/sh-search"); cur == nil || !cur.Focused || cur.ActiveDescendantID != "root/sh/body/sh-opts/"+items[0] {
+				t.Fatalf("modal Sheet search AX = %+v, want Focused=true ActiveDescendantID=%q", cur, "root/sh/body/sh-opts/"+items[0])
+			}
+
+			// 3. Outer modal's list cannot forward ActiveDescendantID when inner modal blocks it.
+			h.do(func() {
+				mode = 3
+				h.w.invalidate(v)
+			})
+			h.Focus("root/outer/body/inner/confirm")
+			if cur := findAX(presentAX(t, h), "root/outer/body/inner/confirm"); cur == nil || cur.ActiveDescendantID != "" {
+				t.Fatalf("inner modal got outer modal ActiveDescendantID = %+v", cur)
+			}
+			noErrors(t, h)
+		})
+	})
+
+	t.Run("nested-child-overlay-no-trigger-bleed", func(t *testing.T) {
+		for _, explicitOwner := range []string{"", "root/trig"} {
+			name := "auto-owner"
+			if explicitOwner != "" {
+				name = "explicit-owner"
+			}
+			t.Run(name, func(t *testing.T) {
+				inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+					items := makeLayerListItems(5)
+					var trigRef Ref
+					v := newView(func(cx *Cx) Element {
+						pop2Layer := Anchored(Div().Background(cx.Theme().Surface).Border(1, cx.Theme().Border).Padding(6).
+							Child(TextField("pop2-search", "")))
+						pop2Layer.noBackdropDismiss = true
+
+						pop1Layer := Anchored(Div().Background(cx.Theme().Surface).Border(1, cx.Theme().Border).Padding(6).Column().Gap(4).
+							Child(List("opts1", Slice(items, func(s string) string { return s }), func(_ *Cx, s string, _ int) Element {
+								return Div().Height(28).Child(Text(s))
+							}).withPopupMode(explicitOwner).Role(RoleListBox).RowHeight(28).MaxHeight(100).Width(180).Selected(0).
+								OnSelect(func(*Cx, int) {})).
+							Child(Div().ID("nested-host").Child(Text("Host")).Child(pop2Layer)))
+						pop1Layer.Trigger(&trigRef)
+						pop1Layer.noBackdropDismiss = true
+
+						return Div().ID("root").Width(640).Height(640).
+							Child(Div().ID("trig").Ref(&trigRef).Focusable().Padding(6).Child(Text("Trigger")).Child(pop1Layer))
+					})
+					h := headless(t, v)
+
+					const pop2Search = "root/trig/nested-host/pop2-search"
+					h.Focus(pop2Search)
+					h.do(func() { h.w.preeditInput("ab", 2) })
+					if cur := findAX(presentAX(t, h), pop2Search); cur == nil || cur.ActiveDescendantID != "" {
+						t.Fatalf("nested pop2 field hijacked pop1 ActiveDescendantID: %+v", cur)
+					}
+					must(t, h.Click("root/trig/opts1/"+items[1]))
+					var composing bool
+					h.do(func() { composing = h.w.composing })
+					if h.Focused() != "" || composing {
+						t.Fatalf("clicking pop1 did not clear nested pop2 focus/IME: focused=%q composing=%v", h.Focused(), composing)
+					}
+					noErrors(t, h)
+				})
+			})
+		}
 	})
 
 	t.Run("popup-chrome-and-empty-area-preserves-focus", func(t *testing.T) {
@@ -735,35 +898,92 @@ func TestLayerListKeyboardFocusTargetAndModalSheet(t *testing.T) {
 }
 
 func TestLayerListSemanticsListBoxAndOption(t *testing.T) {
-	inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
-		badge := Value[string]{value: "new"}
-		items := []string{"Alpha", "Beta"}
-		v := newView(func(cx *Cx) Element {
-			return Div().ID("root").Width(400).Height(300).Child(
-				Div().ID("trig").Focusable().Padding(4).Child(Text("Open")).Child(
-					Anchored(
-						List("opts", Slice(items, func(s string) string { return s }), func(_ *Cx, item string, i int) Element {
-							if i == 0 {
-								return Div().Row().Gap(4).Child(Text(item)).Child(TextFrom(&badge))
-							}
-							return Text(item)
-						}).withPopupMode("").Role(RoleListBox).RowHeight(30).MaxHeight(90).Width(180).Selected(0).
-							OnSelect(func(*Cx, int) {}),
+	t.Run("text-collection-and-live-binding", func(t *testing.T) {
+		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			badge := Value[string]{value: "new"}
+			items := []string{"Alpha", "Beta"}
+			v := newView(func(cx *Cx) Element {
+				return Div().ID("root").Width(400).Height(300).Child(
+					Div().ID("trig").Focusable().Padding(4).Child(Text("Open")).Child(
+						Anchored(
+							List("opts", Slice(items, func(s string) string { return s }), func(_ *Cx, item string, i int) Element {
+								if i == 0 {
+									return Div().Row().Gap(4).Child(Text(item)).Child(TextFrom(&badge))
+								}
+								return Text(item)
+							}).withPopupMode("").Role(RoleListBox).RowHeight(30).MaxHeight(90).Width(180).Selected(0).
+								OnSelect(func(*Cx, int) {}),
+						),
 					),
-				),
-			)
+				)
+			})
+			h := headless(t, v)
+			const listID = "root/trig/opts"
+			opt0 := findAX(presentAX(t, h), listID+"/Alpha")
+			if opt0 == nil || opt0.Role != string(RoleOption) || opt0.Label != "Alpha new" {
+				t.Fatalf("option 0 AX = %+v, want RoleOption label 'Alpha new'", opt0)
+			}
+			h.do(func() { badge.Set("updated") })
+			opt0Next := findAX(presentAX(t, h), listID+"/Alpha")
+			if opt0Next == nil || opt0Next.Label != "Alpha updated" {
+				t.Fatalf("updated option 0 AX = %+v, want label 'Alpha updated'", opt0Next)
+			}
+			noErrors(t, h)
 		})
-		h := headless(t, v)
-		const listID = "root/trig/opts"
-		opt0 := findAX(presentAX(t, h), listID+"/Alpha")
-		if opt0 == nil || opt0.Role != string(RoleOption) || opt0.Label != "Alpha new" {
-			t.Fatalf("option 0 AX = %+v, want RoleOption label 'Alpha new'", opt0)
-		}
-		h.do(func() { badge.Set("updated") })
-		opt0Next := findAX(presentAX(t, h), listID+"/Alpha")
-		if opt0Next == nil || opt0Next.Label != "Alpha updated" {
-			t.Fatalf("updated option 0 AX = %+v, want label 'Alpha updated'", opt0Next)
-		}
-		noErrors(t, h)
+	})
+
+	t.Run("option-count-virtualized-sectioned-and-inert-dynamic", func(t *testing.T) {
+		inLayerListModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+			// 1. 100-item virtualized selectable RoleListBox reports Count=100 on realized RoleOptions.
+			items100 := makeLayerListItems(100)
+			// 2. 25-item sectioned RoleListBox (header every 5 items -> 5 headers + 20 options) excludes headers from Count=20.
+			itemsSec := makeLayerListItems(25)
+			// 3. Read-only inert RoleListBox dynamically mutating 5 -> 8 -> 3 preserves accurate Count incrementally.
+			inertItems := makeLayerListItems(5)
+			v := newView(func(cx *Cx) Element {
+				return Div().ID("root").Width(640).Height(640).Column().Gap(8).
+					Child(List("virt", Slice(items100, func(s string) string { return s }), func(_ *Cx, s string, _ int) Element {
+						return Text(s)
+					}).Role(RoleListBox).RowHeight(30).Height(120).Width(180).Selected(0).OnSelect(func(*Cx, int) {})).
+					Child(List("sec", Slice(itemsSec, func(s string) string { return s }), func(_ *Cx, s string, i int) Element {
+						return Text(s)
+					}).Role(RoleListBox).RowHeight(30).Height(210).Width(180).SectionHeaders(func(i int) bool { return i%5 == 0 }).
+						Selected(1).OnSelect(func(*Cx, int) {})).
+					Child(List("inert", Slice(inertItems, func(s string) string { return s }), func(_ *Cx, s string, _ int) Element {
+						return Text(s)
+					}).Role(RoleListBox).RowHeight(30).Height(120).Width(180))
+			})
+			h := headless(t, v)
+			ax := presentAX(t, h)
+
+			if opt := findAX(ax, "root/virt/"+items100[0]); opt == nil || opt.Role != string(RoleOption) ||
+				opt.Count == nil || *opt.Count != 100 {
+				t.Fatalf("virtualized option 0 AX = %+v, want RoleOption Count=100", opt)
+			}
+			if hdr := findAX(ax, "root/sec/"+itemsSec[0]); hdr == nil || hdr.Role != string(RoleHeading) ||
+				hdr.Count != nil || hdr.Index != nil {
+				t.Fatalf("section header AX = %+v, want RoleHeading with nil Count and Index", hdr)
+			}
+			if opt := findAX(ax, "root/sec/"+itemsSec[1]); opt == nil || opt.Role != string(RoleOption) ||
+				opt.Count == nil || *opt.Count != 20 || opt.Index == nil || *opt.Index != 0 {
+				t.Fatalf("sectioned option 1 AX = %+v, want Count=20 Index=0", opt)
+			}
+			if opt := findAX(ax, "root/sec/"+itemsSec[6]); opt == nil || opt.Role != string(RoleOption) ||
+				opt.Count == nil || *opt.Count != 20 || opt.Index == nil || *opt.Index != 4 {
+				t.Fatalf("sectioned option 6 AX = %+v, want Count=20 Index=4", opt)
+			}
+			for _, wantN := range []int{5, 8, 3} {
+				h.do(func() {
+					inertItems = makeLayerListItems(wantN)
+					h.w.invalidate(v)
+				})
+				ax = presentAX(t, h)
+				if opt := findAX(ax, "root/inert/"+inertItems[0]); opt == nil || opt.Role != string(RoleOption) ||
+					opt.Count == nil || *opt.Count != wantN {
+					t.Fatalf("inert RoleListBox(%d) option 0 AX = %+v, want Count=%d", wantN, opt, wantN)
+				}
+			}
+			noErrors(t, h)
+		})
 	})
 }

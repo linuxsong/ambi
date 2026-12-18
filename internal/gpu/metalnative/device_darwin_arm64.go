@@ -163,6 +163,22 @@ type cmdBufRes struct {
 	lastSubmitSeq uint64
 }
 
+type appliedBufferSlot struct {
+	obj uintptr
+	off uint64
+}
+
+type encoderSlotState struct {
+	vsBuf      [32]appliedBufferSlot
+	fsBuf      [32]appliedBufferSlot
+	vsTex      [32]uintptr
+	fsTex      [32]uintptr
+	vsSamp     [16]uintptr
+	fsSamp     [16]uintptr
+	scissor    mtlScissorRect
+	hasScissor bool
+}
+
 type renderPassRes struct {
 	id                uint64
 	enc               *encoderRes
@@ -178,10 +194,10 @@ type renderPassRes struct {
 	vbufOffset    uint64
 	vbufBoundSize uint64
 
-	appliedPipe    *pipelineRes
-	appliedGroups  [2]*bindGroupRes
-	appliedVBuf    *bufferRes
-	appliedVBufOff uint64
+	appliedPipe   *pipelineRes
+	appliedGroups [2]*bindGroupRes
+	appliedSlots  encoderSlotState
+	vbufDirty     bool
 }
 
 func (rp *renderPassRes) setPipelineLocked(rt *mtlRuntime, p *pipelineRes) {
@@ -224,8 +240,10 @@ func (rp *renderPassRes) releaseBoundRefsLocked(rt *mtlRuntime) {
 	rp.boundPipe, rp.boundPipeObj = nil, 0
 	rp.boundVBuf, rp.boundVBufObj = nil, 0
 	rp.vbufOffset, rp.vbufBoundSize = 0, 0
-	rp.appliedPipe, rp.appliedVBuf, rp.appliedVBufOff = nil, nil, 0
+	rp.appliedPipe = nil
 	rp.appliedGroups = [2]*bindGroupRes{}
+	rp.appliedSlots = encoderSlotState{}
+	rp.vbufDirty = false
 }
 
 type mappedReadNode struct {
@@ -233,20 +251,122 @@ type mappedReadNode struct {
 	prev *mappedReadNode
 }
 
-// Device implements webgpu.RenderDevice over Apple Metal using a single in-flight
-// offscreen command submission slot without CGO.
+type completionFault struct {
+	stage   webgpu.Stage
+	errCode int64
+	errDesc string
+}
+
+type inFlightSlot struct {
+	seq            uint64
+	cb             uintptr // retained MTLCommandBuffer
+	done           bool
+	faultRecording bool
+	status         uint64
+	errCode        int64
+	errDesc        string
+	hasTestErr     bool
+	dropped        bool
+}
+
+type inFlightRing struct {
+	mu           sync.Mutex
+	cond         *sync.Cond
+	slots        [maxInFlightLimit]inFlightSlot
+	head         int
+	count        int
+	cap          int
+	completedSeq uint64
+	deferred     []deferredObj
+	closed       bool
+	wakeCh       chan struct{}
+	rbWakeCh     chan struct{}
+}
+
+func (r *inFlightRing) init(maxInFlight int) {
+	r.cap = normalizeMaxInFlight(maxInFlight)
+	r.cond = sync.NewCond(&r.mu)
+	r.wakeCh = make(chan struct{}, 1)
+	r.rbWakeCh = make(chan struct{}, 1)
+}
+
+func (r *inFlightRing) headDroppedLocked() bool {
+	return r.count > 0 && r.slots[r.head].dropped
+}
+
+func (r *inFlightRing) pushLocked(slot inFlightSlot) {
+	idx := (r.head + r.count) % r.cap
+	r.slots[idx] = slot
+	r.count++
+}
+
+func (r *inFlightRing) findLocked(seq uint64) *inFlightSlot {
+	for i := 0; i < r.count; i++ {
+		idx := (r.head + i) % r.cap
+		if r.slots[idx].seq == seq {
+			return &r.slots[idx]
+		}
+	}
+	return nil
+}
+
+func (r *inFlightRing) popHeadSlotLocked(toRelease *[]uintptr) {
+	s := &r.slots[r.head]
+	if s.cb != 0 {
+		*toRelease = append(*toRelease, s.cb)
+	}
+	if s.seq > r.completedSeq {
+		r.completedSeq = s.seq
+	}
+	r.slots[r.head] = inFlightSlot{}
+	r.head = (r.head + 1) % r.cap
+	r.count--
+}
+
+func (r *inFlightRing) flushDeferredLocked(toRelease *[]uintptr) {
+	kept := r.deferred[:0]
+	for _, item := range r.deferred {
+		if item.seq <= r.completedSeq {
+			*toRelease = append(*toRelease, item.obj)
+		} else {
+			kept = append(kept, item)
+		}
+	}
+	r.deferred = kept
+}
+
+func (r *inFlightRing) flushAllDeferredLocked(toRelease *[]uintptr) {
+	for _, item := range r.deferred {
+		*toRelease = append(*toRelease, item.obj)
+	}
+	r.deferred = nil
+}
+
+var deviceRegistry = struct {
+	mu      sync.RWMutex
+	nextID  atomic.Uint64
+	devices map[uint64]*Device
+}{
+	devices: make(map[uint64]*Device),
+}
+
+// Device implements webgpu.RenderDevice over Apple Metal using a configurable
+// bounded in-flight command submission ring without CGO.
 type Device struct {
 	mu     sync.Mutex
 	rt     *mtlRuntime
+	id     uint64
+	epoch  uint64
 	device uintptr
 	queue  uintptr
 	info   webgpu.AdapterInfo
 	report *OpenReport
 	maxBuf uint64
 
-	faultMu sync.RWMutex
-	fault   error
-	lost    atomic.Bool
+	faultMu  sync.RWMutex
+	fault    error
+	hasFault atomic.Bool
+	lost     atomic.Bool
 
 	closing bool
 	closed  bool
@@ -254,21 +374,25 @@ type Device struct {
 	nextHandle uint64
 	handles    map[uint64]any
 
-	nextSeq      uint64
-	completedSeq uint64
-	pending      uintptr // retained MTLCommandBuffer currently in flight
-	pendingSeq   uint64
+	nextSeq        uint64
+	lastSubSeq     atomic.Uint64
+	inFlight       inFlightRing
+	reading        *mappedReadNode
+	activeHandlers sync.WaitGroup
+	closeOnce      sync.Once
+	closeCh        chan struct{}
 
-	deferred []deferredObj
-	reading  *mappedReadNode
-
-	leakedOnClose  int
-	testCmdErrCode int64
+	leakedOnClose          int
+	testCmdErrCode         int64
+	testDropNextCompletion bool
 }
 
-func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, info webgpu.AdapterInfo, maxBuf uint64, rep *OpenReport) *Device {
-	return &Device{
+func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, info webgpu.AdapterInfo, maxBuf uint64, maxInFlight int, rep *OpenReport) *Device {
+	id := deviceRegistry.nextID.Add(1)
+	d := &Device{
 		rt:         rt,
+		id:         id,
+		epoch:      id,
 		device:     mtlDev,
 		queue:      queue,
 		info:       info,
@@ -277,7 +401,88 @@ func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, info webgpu.AdapterIn
 		nextHandle: 1,
 		handles:    make(map[uint64]any, 64),
 		nextSeq:    1,
+		closeCh:    make(chan struct{}),
 	}
+	d.inFlight.init(maxInFlight)
+	deviceRegistry.mu.Lock()
+	deviceRegistry.devices[id] = d
+	deviceRegistry.mu.Unlock()
+	return d
+}
+
+// MaxInFlight returns the configured in-flight command buffer limit.
+func (d *Device) MaxInFlight() int {
+	if d == nil {
+		return 0
+	}
+	return d.inFlight.cap
+}
+
+// Epoch returns the monotonically increasing instance epoch for this device.
+func (d *Device) Epoch() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.epoch
+}
+
+// CompletedSeq returns the contiguous completed command buffer sequence prefix.
+func (d *Device) CompletedSeq() uint64 {
+	if d == nil {
+		return 0
+	}
+	d.inFlight.mu.Lock()
+	seq := d.inFlight.completedSeq
+	d.inFlight.mu.Unlock()
+	return seq
+}
+
+// LastSubmittedSeq returns the sequence number of the most recent non-zero submission.
+func (d *Device) LastSubmittedSeq() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.lastSubSeq.Load()
+}
+
+// Wakeup returns a non-blocking notification channel signaled on GPU completions,
+// device faults, or device close.
+func (d *Device) Wakeup() <-chan struct{} {
+	if d == nil {
+		return nil
+	}
+	return d.inFlight.wakeCh
+}
+
+func (d *Device) readbackWakeup() <-chan struct{} {
+	if d == nil {
+		return nil
+	}
+	return d.inFlight.rbWakeCh
+}
+
+func (d *Device) signalWakeups() {
+	if d == nil {
+		return
+	}
+	select {
+	case d.inFlight.wakeCh <- struct{}{}:
+	default:
+	}
+	select {
+	case d.inFlight.rbWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Device) isClosedOrClosing() bool {
+	if d == nil {
+		return true
+	}
+	d.inFlight.mu.Lock()
+	closed := d.inFlight.closed
+	d.inFlight.mu.Unlock()
+	return closed
 }
 
 // OpenReport returns the diagnostic snapshot captured when d was opened.
@@ -333,11 +538,21 @@ func (d *Device) recordFault(stage webgpu.Stage, err error) {
 		if d.fault == nil {
 			d.fault = webgpu.ForceStage(webgpu.StageDeviceLost, err)
 		}
+		d.hasFault.Store(true)
 		d.lost.Store(true)
 	} else if d.fault == nil {
 		d.fault = webgpu.WrapStage(stage, err)
+		d.hasFault.Store(true)
 	}
 	d.faultMu.Unlock()
+
+	if stage == webgpu.StageDeviceLost {
+		d.closeOnce.Do(func() { close(d.closeCh) })
+	}
+	d.inFlight.mu.Lock()
+	d.inFlight.cond.Broadcast()
+	d.inFlight.mu.Unlock()
+	d.signalWakeups()
 }
 
 func (d *Device) failValidation(format string, args ...any) {
@@ -345,7 +560,7 @@ func (d *Device) failValidation(format string, args ...any) {
 }
 
 func (d *Device) unusableLocked() bool {
-	return d.closed || d.closing || d.lost.Load() || d.Fault() != nil
+	return d.closed || d.closing || d.lost.Load() || d.hasFault.Load()
 }
 
 func (d *Device) registerLocked(v any) uint64 {
@@ -378,23 +593,29 @@ func (d *Device) deferReleaseLocked(obj uintptr, seq uint64) {
 	if obj == 0 {
 		return
 	}
-	if seq > d.completedSeq && !d.closed {
-		d.deferred = append(d.deferred, deferredObj{seq: seq, obj: obj})
+	d.inFlight.mu.Lock()
+	if seq > d.inFlight.completedSeq && !d.inFlight.closed {
+		d.inFlight.deferred = append(d.inFlight.deferred, deferredObj{seq: seq, obj: obj})
+		d.inFlight.mu.Unlock()
 		return
 	}
+	d.inFlight.mu.Unlock()
 	d.rt.release(obj)
 }
 
-func (d *Device) flushDeferredLocked(force bool) {
-	kept := d.deferred[:0]
-	for _, item := range d.deferred {
-		if force || item.seq <= d.completedSeq {
-			d.rt.release(item.obj)
-		} else {
-			kept = append(kept, item)
-		}
+func (d *Device) flushDeferred(force bool) {
+	var stackRel [16]uintptr
+	toRelease := stackRel[:0]
+	d.inFlight.mu.Lock()
+	if force {
+		d.inFlight.flushAllDeferredLocked(&toRelease)
+	} else {
+		d.inFlight.flushDeferredLocked(&toRelease)
 	}
-	d.deferred = kept
+	d.inFlight.mu.Unlock()
+	for _, obj := range toRelease {
+		d.rt.release(obj)
+	}
 }
 
 func (d *Device) releaseResourceLocked(v any) {
@@ -466,48 +687,234 @@ func releaseTyped[T any](d *Device, id uint64) {
 	d.releaseResourceLocked(v)
 }
 
-func (d *Device) drainPendingLocked() {
-	if d.pending == 0 {
+var testCompletionGate atomic.Pointer[func(devID, epoch, seq uint64, abort <-chan struct{})]
+
+func retainActiveDevice(devID uint64) *Device {
+	deviceRegistry.mu.RLock()
+	d := deviceRegistry.devices[devID]
+	if d != nil {
+		d.activeHandlers.Add(1)
+	}
+	deviceRegistry.mu.RUnlock()
+	return d
+}
+
+func unregisterDevice(devID uint64) {
+	deviceRegistry.mu.Lock()
+	delete(deviceRegistry.devices, devID)
+	deviceRegistry.mu.Unlock()
+}
+
+func onCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
+	if block == nil {
 		return
 	}
-	cb, seq := d.pending, d.pendingSeq
-	d.pending, d.pendingSeq = 0, 0
+	devID, epoch, seq := block.devID, block.epoch, block.seq
 
-	d.rt.msgVoid(cb, d.rt.selWaitUntilCompleted)
-
-	status := d.rt.msgU64(cb, d.rt.selStatus)
-	var testCode int64
-	if d.testCmdErrCode != 0 {
-		testCode, d.testCmdErrCode, status = d.testCmdErrCode, 0, mtlCommandBufferStatusError
+	d := retainActiveDevice(devID)
+	if d == nil {
+		return
 	}
-	if status != mtlCommandBufferStatusCompleted {
-		errCode := testCode
-		var errDesc string
-		if testCode != 0 {
-			errDesc = "simulated command buffer error"
-		} else {
-			d.rt.withAutoreleasePool(func() {
-				if nsErr := d.rt.msgID(cb, d.rt.selError); nsErr != 0 {
-					errCode = d.rt.msgI64(nsErr, d.rt.selCode)
-					errDesc = d.rt.nsErrorString(nsErr)
-				}
-			})
+	defer d.activeHandlers.Done()
+
+	if gatePtr := testCompletionGate.Load(); gatePtr != nil && *gatePtr != nil {
+		(*gatePtr)(devID, epoch, seq, d.closeCh)
+	}
+
+	var status uint64
+	var errCode int64
+	var errDesc string
+	if mtlCmdBuf != 0 {
+		status = d.rt.msgU64(mtlCmdBuf, d.rt.selStatus)
+		if status != mtlCommandBufferStatusCompleted {
+			errCode, errDesc = d.rt.extractCmdBufferError(mtlCmdBuf)
 		}
-		if errDesc == "" {
-			errDesc = fmt.Sprintf("command buffer finished with status %d", status)
-		}
+	}
+	d.handleCompletion(epoch, seq, status, errCode, errDesc)
+}
+
+func slotCompletionFault(s *inFlightSlot) (completionFault, bool) {
+	if s.hasTestErr {
 		stage := webgpu.StageDevice
-		if errCode == int64(mtlCommandBufferErrorDeviceRemoved) {
+		if s.errCode == int64(mtlCommandBufferErrorDeviceRemoved) {
 			stage = webgpu.StageDeviceLost
 		}
-		d.recordFault(stage, fmt.Errorf("metal: GPU submission failed (code=%d): %s", errCode, errDesc))
+		return completionFault{
+			stage:   stage,
+			errCode: s.errCode,
+			errDesc: "simulated command buffer error",
+		}, true
+	}
+	if s.status == mtlCommandBufferStatusCompleted {
+		return completionFault{}, false
+	}
+	stage := webgpu.StageDevice
+	if s.errCode == int64(mtlCommandBufferErrorDeviceRemoved) {
+		stage = webgpu.StageDeviceLost
+	}
+	desc := s.errDesc
+	if desc == "" {
+		desc = fmt.Sprintf("command buffer finished with status %d", s.status)
+	}
+	return completionFault{stage: stage, errCode: s.errCode, errDesc: desc}, true
+}
+
+func (d *Device) recordCompletionFault(f completionFault) {
+	d.recordFault(f.stage, fmt.Errorf("metal: GPU submission failed (code=%d): %s", f.errCode, f.errDesc))
+}
+
+func (d *Device) handleCompletion(epoch, seq, status uint64, errCode int64, errDesc string) {
+	d.inFlight.mu.Lock()
+	if d.inFlight.closed || epoch != d.epoch {
+		d.inFlight.mu.Unlock()
+		return
+	}
+	slot := d.inFlight.findLocked(seq)
+	if slot == nil || slot.done {
+		d.inFlight.mu.Unlock()
+		return
+	}
+	slot.done = true
+	slot.status = status
+	if !slot.hasTestErr {
+		slot.errCode = errCode
+		slot.errDesc = errDesc
+	}
+	d.inFlight.mu.Unlock()
+
+	d.drainCompletedSlots()
+}
+
+func (d *Device) drainCompletedSlots() {
+	var stackRel [16]uintptr
+	toRelease := stackRel[:0]
+	var advanced bool
+
+	for {
+		d.inFlight.mu.Lock()
+		if d.inFlight.closed {
+			d.inFlight.mu.Unlock()
+			break
+		}
+		fault, hasFault, popped := d.popReadySlotsLocked(&toRelease)
+		if popped {
+			advanced = true
+		}
+		if !hasFault {
+			if advanced {
+				d.inFlight.flushDeferredLocked(&toRelease)
+				d.inFlight.cond.Broadcast()
+			}
+			d.inFlight.mu.Unlock()
+			break
+		}
+		d.inFlight.mu.Unlock()
+
+		d.recordCompletionFault(fault)
+
+		d.inFlight.mu.Lock()
+		if d.consumeFaultedHeadLocked(&toRelease) {
+			advanced = true
+		}
+		d.inFlight.mu.Unlock()
 	}
 
-	if seq > d.completedSeq {
-		d.completedSeq = seq
+	for _, obj := range toRelease {
+		d.rt.release(obj)
 	}
-	d.rt.release(cb)
-	d.flushDeferredLocked(false)
+	if advanced {
+		d.signalWakeups()
+	}
+}
+
+func (d *Device) popReadySlotsLocked(toRelease *[]uintptr) (fault completionFault, hasFault, popped bool) {
+	r := &d.inFlight
+	for r.count > 0 {
+		s := &r.slots[r.head]
+		if !s.done || s.faultRecording {
+			return completionFault{}, false, popped
+		}
+		if cf, failed := slotCompletionFault(s); failed {
+			s.faultRecording = true
+			return cf, true, popped
+		}
+		r.popHeadSlotLocked(toRelease)
+		popped = true
+	}
+	return completionFault{}, false, popped
+}
+
+func (d *Device) consumeFaultedHeadLocked(toRelease *[]uintptr) bool {
+	r := &d.inFlight
+	if r.count == 0 {
+		return false
+	}
+	s := &r.slots[r.head]
+	if !s.done || !s.faultRecording {
+		return false
+	}
+	r.popHeadSlotLocked(toRelease)
+	return true
+}
+
+func (d *Device) waitForRingSlot() bool {
+	d.inFlight.mu.Lock()
+	defer d.inFlight.mu.Unlock()
+	for d.inFlight.count >= d.inFlight.cap {
+		if d.inFlight.closed || d.lost.Load() || d.hasFault.Load() {
+			return false
+		}
+		d.inFlight.cond.Wait()
+	}
+	return !d.inFlight.closed && !d.lost.Load() && !d.hasFault.Load()
+}
+
+func (d *Device) waitForSeq(seq uint64) bool {
+	d.inFlight.mu.Lock()
+	defer d.inFlight.mu.Unlock()
+	for d.inFlight.completedSeq < seq {
+		if d.inFlight.closed || d.lost.Load() || d.hasFault.Load() {
+			return false
+		}
+		d.inFlight.cond.Wait()
+	}
+	return !d.inFlight.closed && !d.lost.Load() && !d.hasFault.Load()
+}
+
+func (d *Device) drainInFlight(closing bool) {
+	var stackRel [16]uintptr
+	toRelease := stackRel[:0]
+
+	d.inFlight.mu.Lock()
+	for d.inFlight.count > 0 && !d.lost.Load() && !d.inFlight.closed && !d.inFlight.headDroppedLocked() {
+		d.inFlight.cond.Wait()
+	}
+	if closing {
+		d.inFlight.closed = true
+	}
+	if d.lost.Load() || d.inFlight.headDroppedLocked() || closing {
+		for d.inFlight.count > 0 {
+			s := &d.inFlight.slots[d.inFlight.head]
+			if s.cb != 0 {
+				toRelease = append(toRelease, s.cb)
+			}
+			d.inFlight.slots[d.inFlight.head] = inFlightSlot{}
+			d.inFlight.head = (d.inFlight.head + 1) % d.inFlight.cap
+			d.inFlight.count--
+		}
+	}
+	if closing {
+		d.inFlight.flushAllDeferredLocked(&toRelease)
+	} else {
+		d.inFlight.flushDeferredLocked(&toRelease)
+	}
+	d.inFlight.cond.Broadcast()
+	d.inFlight.mu.Unlock()
+
+	for _, obj := range toRelease {
+		d.rt.release(obj)
+	}
+	d.signalWakeups()
 }
 
 func (d *Device) WaitIdle() {
@@ -515,12 +922,12 @@ func (d *Device) WaitIdle() {
 		return
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed && !d.closing {
+	closed := d.closed && !d.closing
+	d.mu.Unlock()
+	if closed {
 		return
 	}
-	d.drainPendingLocked()
-	d.flushDeferredLocked(false)
+	d.drainInFlight(false)
 }
 
 func (d *Device) Close() {
@@ -528,15 +935,23 @@ func (d *Device) Close() {
 		return
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.closed || d.closing {
+		d.mu.Unlock()
 		return
 	}
 	d.closing, d.closed = true, true
-	d.drainPendingLocked()
+	d.mu.Unlock()
+
+	d.closeOnce.Do(func() { close(d.closeCh) })
+	d.drainInFlight(true)
+	unregisterDevice(d.id)
+	d.activeHandlers.Wait()
+
+	d.mu.Lock()
 	if d.reading == nil {
 		d.finishCloseLocked()
 	}
+	d.mu.Unlock()
 }
 
 func (d *Device) finishCloseLocked() {
@@ -555,8 +970,7 @@ func (d *Device) finishCloseLocked() {
 		delete(d.handles, id)
 		d.releaseResourceLocked(v)
 	}
-	d.flushDeferredLocked(true)
-	d.deferred = nil
+	d.flushDeferred(true)
 	d.rt.release(d.queue)
 	d.rt.release(d.device)
 	d.queue, d.device, d.closing = 0, 0, false

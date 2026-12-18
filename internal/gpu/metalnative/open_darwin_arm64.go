@@ -42,10 +42,12 @@ func Open() (*Device, error) {
 // and returns a diagnostic OpenReport alongside any error.
 func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 	filter := resolveAdapterFilter(opts)
+	maxInFlight := normalizeMaxInFlight(opts.MaxInFlight)
 	rep := &OpenReport{
 		FormatVersion: DiagnosticReportVersion,
 		Backend:       webgpu.BackendMetal,
 		AdapterFilter: filter.raw,
+		MaxInFlight:   maxInFlight,
 	}
 	finishErr := func(stage webgpu.Stage, err error) (*Device, *OpenReport, error) {
 		tagged := webgpu.WrapStage(stage, err)
@@ -174,7 +176,7 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 		selInfo := candidates[idx].info
 		rep.Selected = &selInfo
 		releaseUnused(idx)
-		dev := newMetalDevice(rt, candidates[idx].mtlDev, queue, selInfo, candidates[idx].maxBufLen, rep)
+		dev := newMetalDevice(rt, candidates[idx].mtlDev, queue, selInfo, candidates[idx].maxBufLen, maxInFlight, rep)
 		emitDiagnosticReport(rep)
 		return dev, rep, nil
 	}

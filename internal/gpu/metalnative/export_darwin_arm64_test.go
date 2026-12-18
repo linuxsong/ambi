@@ -16,6 +16,8 @@ type deviceSnapshot struct {
 	leakedOnClose int
 	completedSeq  uint64
 	nextSeq       uint64
+	inFlight      int
+	maxInFlight   int
 	hasPending    bool
 	closed        bool
 	closing       bool
@@ -23,16 +25,31 @@ type deviceSnapshot struct {
 
 func (d *Device) snapshot() deviceSnapshot {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	live := len(d.handles)
+	leaked := d.leakedOnClose
+	nextSeq := d.nextSeq
+	closed := d.closed
+	closing := d.closing
+	d.mu.Unlock()
+
+	d.inFlight.mu.Lock()
+	defCount := len(d.inFlight.deferred)
+	compSeq := d.inFlight.completedSeq
+	inFlight := d.inFlight.count
+	maxInFlight := d.inFlight.cap
+	d.inFlight.mu.Unlock()
+
 	return deviceSnapshot{
-		liveHandles:   len(d.handles),
-		deferred:      len(d.deferred),
-		leakedOnClose: d.leakedOnClose,
-		completedSeq:  d.completedSeq,
-		nextSeq:       d.nextSeq,
-		hasPending:    d.pending != 0,
-		closed:        d.closed,
-		closing:       d.closing,
+		liveHandles:   live,
+		deferred:      defCount,
+		leakedOnClose: leaked,
+		completedSeq:  compSeq,
+		nextSeq:       nextSeq,
+		inFlight:      inFlight,
+		maxInFlight:   maxInFlight,
+		hasPending:    inFlight > 0,
+		closed:        closed,
+		closing:       closing,
 	}
 }
 
@@ -40,6 +57,22 @@ func (d *Device) injectNextCmdBufferError(code int64) {
 	d.mu.Lock()
 	d.testCmdErrCode = code
 	d.mu.Unlock()
+}
+
+func (d *Device) injectDropNextCompletion() {
+	d.mu.Lock()
+	d.testDropNextCompletion = true
+	d.mu.Unlock()
+}
+
+func setCompletionGateForTest(t *testing.T, fn func(devID, epoch, seq uint64, abort <-chan struct{})) {
+	t.Helper()
+	if fn == nil {
+		testCompletionGate.Store(nil)
+		return
+	}
+	testCompletionGate.Store(&fn)
+	t.Cleanup(func() { testCompletionGate.Store(nil) })
 }
 
 func registerTestShader(t *testing.T, wgsl string, spec shaderModuleSpec) {

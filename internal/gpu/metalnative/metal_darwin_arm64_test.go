@@ -557,6 +557,17 @@ func TestResourceLifecycleDeferredAndMapReadReentrancy(t *testing.T) {
 		dev := openRequiredDevice(t)
 		defer dev.Close()
 
+		gate := make(chan struct{})
+		setCompletionGateForTest(t, func(devID, _, _ uint64, abort <-chan struct{}) {
+			if devID != dev.id {
+				return
+			}
+			select {
+			case <-gate:
+			case <-abort:
+			}
+		})
+
 		src := dev.CreateTexture(webgpu.TextureDescriptor{
 			Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
 			Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
@@ -576,16 +587,18 @@ func TestResourceLifecycleDeferredAndMapReadReentrancy(t *testing.T) {
 		dev.ReleaseCommandEncoder(enc)
 		dev.Submit(cb)
 
-		// Release everything immediately while cb is still in flight.
+		// Release everything immediately while completion is held in flight.
 		dev.ReleaseCommandBuffer(cb)
 		dev.ReleaseTexture(src)
 		dev.ReleaseBuffer(buf)
 
 		snap := dev.snapshot()
-		if !snap.hasPending || snap.liveHandles != 0 {
+		if !snap.hasPending || snap.deferred == 0 || snap.liveHandles != 0 {
+			close(gate)
 			t.Fatalf("while pending: %+v", snap)
 		}
 
+		close(gate)
 		dev.WaitIdle()
 		snap = dev.snapshot()
 		if snap.hasPending || snap.deferred != 0 || snap.liveHandles != 0 {

@@ -2134,7 +2134,7 @@ func (w *Window) Hide() {
 	pending := rt.prepareHideSubtree(buf[:0])
 	if len(pending) > 0 && rt.app != nil && rt.app.syncingModal {
 		rt.app.pendingPlatformHides = append(rt.app.pendingPlatformHides, pending...)
-		rt.app.syncModalAgain = true
+		rt.app.syncModalState()
 		return
 	}
 	rt.app.syncModalState()

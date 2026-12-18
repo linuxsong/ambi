@@ -3627,78 +3627,86 @@ func (w *modalIMEWindow) CommitComposition() {
 	}
 }
 
-func TestWindowModalHideCompositionABAReentrancy(t *testing.T) {
-	for _, viaCommitComp := range []bool{true, false} {
-		name := "via_leavePreedit"
-		if viaCommitComp {
-			name = "via_CommitComposition"
+func runHideCompositionABAReentrancy(t *testing.T, viaCommitComp bool) {
+	plat := &modalTestPlatform{}
+	app := newApp(plat, testFonts(t))
+	app.SetQuitOnLastWindowClosed(false)
+
+	const (
+		imeTitle  = "IMEWin"
+		sampleIME = "测试"
+	)
+	var win *Window
+	tfText := ""
+	fired := false
+	win = app.OpenWindow(WindowOptions{Title: imeTitle}, newView(func(*Cx) Element {
+		return Div().ID("root").Child(
+			TextField("tf", tfText).Width(200).OnChange(func(cx *Cx, s string) {
+				tfText = s
+				if fired {
+					return
+				}
+				fired = true
+				cx.Window().Hide()
+				cx.Window().Activate()
+			}),
+		)
+	}))
+	basePlat := win.rt.plat.(*modalTestWindow)
+	imePlat := &modalIMEWindow{
+		modalTestWindow: basePlat,
+		commitsOnBlur:   true,
+	}
+	if viaCommitComp {
+		imePlat.onCommit = func() {
+			ph := (*platformHandler)(win.rt)
+			ph.Text(sampleIME)
+			ph.Preedit("", 0)
 		}
-		t.Run(name, func(t *testing.T) {
-			plat := &modalTestPlatform{}
-			app := newApp(plat, testFonts(t))
-			app.SetQuitOnLastWindowClosed(false)
-
-			const imeTitle = "IMEWin"
-			var win *Window
-			tfText := ""
-			fired := false
-			win = app.OpenWindow(WindowOptions{Title: imeTitle}, newView(func(*Cx) Element {
-				return Div().ID("root").Child(
-					TextField("tf", tfText).Width(200).OnChange(func(cx *Cx, s string) {
-						tfText = s
-						if fired {
-							return
-						}
-						fired = true
-						cx.Window().Hide()
-						cx.Window().Activate()
-					}),
-				)
-			}))
-			basePlat := win.rt.plat.(*modalTestWindow)
-			imePlat := &modalIMEWindow{
-				modalTestWindow: basePlat,
-				commitsOnBlur:   true,
-			}
-			const sampleIME = "测试"
-			if viaCommitComp {
-				imePlat.onCommit = func() {
-					ph := (*platformHandler)(win.rt)
-					ph.Text(sampleIME)
-					ph.Preedit("", 0)
-				}
-			}
-			win.rt.plat = imePlat
-			defer func() {
-				if win != nil && win.rt != nil && !win.rt.closed {
-					win.rt.plat = basePlat
-				}
-			}()
-
-			win.rt.produceFrame(true)
-			win.rt.setFocus("root/tf", false)
-			win.rt.preeditInput(sampleIME, len(sampleIME))
-			if !win.rt.composing {
-				t.Fatal("expected composing before Hide")
-			}
-
-			beforeGen := win.rt.hideGeneration
-			plat.events = nil
-			win.Hide()
-
-			if !fired || tfText != sampleIME {
-				t.Fatalf("OnChange did not fire with committed text: fired=%v text=%q", fired, tfText)
-			}
-			if !win.Visible() || basePlat.hidden || win.rt.composing || win.rt.hideGeneration <= beforeGen {
-				t.Fatalf("IME ABA hide left window hidden or stale: vis=%v platHidden=%v comp=%v gen=%d->%d",
-					win.Visible(), basePlat.hidden, win.rt.composing, beforeGen, win.rt.hideGeneration)
-			}
-			if got := countModalTestEvent(plat.events, "hide:"+imeTitle); got != 1 {
-				t.Fatalf("hide:%s count = %d, want 1 (outer Hide must not re-hide): events=%v",
-					imeTitle, got, plat.events)
-			}
+	}
+	win.rt.plat = imePlat
+	defer func() {
+		if win != nil && win.rt != nil && !win.rt.closed {
 			win.rt.plat = basePlat
-			win.Close()
+		}
+	}()
+
+	win.rt.produceFrame(true)
+	win.rt.setFocus("root/tf", false)
+	win.rt.preeditInput(sampleIME, len(sampleIME))
+	if !win.rt.composing {
+		t.Fatal("expected composing before Hide")
+	}
+
+	beforeGen := win.rt.hideGeneration
+	plat.events = nil
+	win.Hide()
+
+	if !fired || tfText != sampleIME {
+		t.Fatalf("OnChange did not fire with committed text: fired=%v text=%q", fired, tfText)
+	}
+	if !win.Visible() || basePlat.hidden || win.rt.composing || win.rt.hideGeneration <= beforeGen {
+		t.Fatalf("IME ABA hide left window hidden or stale: vis=%v platHidden=%v comp=%v gen=%d->%d",
+			win.Visible(), basePlat.hidden, win.rt.composing, beforeGen, win.rt.hideGeneration)
+	}
+	if got := countModalTestEvent(plat.events, "hide:"+imeTitle); got != 1 {
+		t.Fatalf("hide:%s count = %d, want 1 (outer Hide must not re-hide): events=%v",
+			imeTitle, got, plat.events)
+	}
+	win.rt.plat = basePlat
+	win.Close()
+}
+
+func TestWindowModalHideCompositionABAReentrancy(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		viaCommitComp bool
+	}{
+		{name: "via_CommitComposition", viaCommitComp: true},
+		{name: "via_leavePreedit", viaCommitComp: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runHideCompositionABAReentrancy(t, tc.viaCommitComp)
 		})
 	}
 }
@@ -3831,26 +3839,39 @@ func TestWindowModalHideCancelWebPopupsReentrancy(t *testing.T) {
 	}
 }
 
-func runSyncMaxIterChain17(t *testing.T) {
-	const pairCount = 17
-	plat := &modalTestPlatform{}
-	app := newApp(plat, nil)
-	app.SetQuitOnLastWindowClosed(false)
+type reverseChainSetup struct {
+	parents, modals []*Window
+	pNames, mNames  []string
+}
 
-	parents := make([]*Window, pairCount)
-	modals := make([]*Window, pairCount)
-	pNames := make([]string, pairCount)
-	mNames := make([]string, pairCount)
+func setupReverseChainPairs(app *App, pairCount int, prefix string, p1View View) reverseChainSetup {
+	s := reverseChainSetup{
+		parents: make([]*Window, pairCount),
+		modals:  make([]*Window, pairCount),
+		pNames:  make([]string, pairCount),
+		mNames:  make([]string, pairCount),
+	}
 	for i := range pairCount {
-		pNames[i] = fmt.Sprintf("ChainP%d", i)
-		mNames[i] = fmt.Sprintf("ChainM%d", i)
-		parents[i] = app.OpenWindow(WindowOptions{Title: pNames[i]}, emptyView())
-		modals[i] = app.OpenWindow(WindowOptions{
-			Title: mNames[i], Parent: parents[i], Kind: WindowKindDialog, Modal: WindowModalityWindow,
+		s.pNames[i] = fmt.Sprintf("%sP%d", prefix, i)
+		s.mNames[i] = fmt.Sprintf("%sM%d", prefix, i)
+		view := emptyView()
+		if i == 1 && p1View != nil {
+			view = p1View
+		}
+		s.parents[i] = app.OpenWindow(WindowOptions{Title: s.pNames[i]}, view)
+		if i == 1 && p1View != nil {
+			s.parents[i].rt.produceFrame(true)
+		}
+		s.modals[i] = app.OpenWindow(WindowOptions{
+			Title: s.mNames[i], Parent: s.parents[i], Kind: WindowKindDialog, Modal: WindowModalityWindow,
 		}, emptyView())
 	}
-	for i := range pairCount - 1 {
-		nextModal := modals[i+1]
+	return s
+}
+
+func wireReverseChainUnblockHides(parents, modals []*Window, startIdx int) {
+	for i := startIdx; i < len(parents); i++ {
+		prevModal := modals[i-1]
 		pPlat := parents[i].rt.plat.(*modalTestWindow)
 		fired := false
 		pPlat.onSetModalBlocked = func(blocked bool) {
@@ -3858,30 +3879,110 @@ func runSyncMaxIterChain17(t *testing.T) {
 				return
 			}
 			fired = true
-			nextModal.Hide()
+			prevModal.Hide()
 		}
 	}
+}
+
+func runSyncMaxIterChain18(t *testing.T) {
+	const pairCount = 18
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+
+	s := setupReverseChainPairs(app, pairCount, "Chain", nil)
+	wireReverseChainUnblockHides(s.parents, s.modals, 1)
 
 	plat.events = nil
-	modals[0].Hide()
+	s.modals[pairCount-1].Hide()
 
 	if app.modalWindows != 0 || len(app.pendingPlatformHides) != 0 || app.syncingModal {
-		t.Fatalf("17-pair chain left stale modal state: modalWindows=%d pending=%d syncing=%v",
+		t.Fatalf("18-pair reverse chain left stale modal state: modalWindows=%d pending=%d syncing=%v",
 			app.modalWindows, len(app.pendingPlatformHides), app.syncingModal)
 	}
 	for i := range pairCount {
-		if modals[i].Visible() || parents[i].rt.modalBlocked || parents[i].rt.isModalBlocked() {
+		if s.modals[i].Visible() || s.parents[i].rt.modalBlocked || s.parents[i].rt.isModalBlocked() {
 			t.Fatalf("pair %d did not settle: modalVis=%v pModalBlocked=%v pIsBlocked=%v",
-				i, modals[i].Visible(), parents[i].rt.modalBlocked, parents[i].rt.isModalBlocked())
+				i, s.modals[i].Visible(), s.parents[i].rt.modalBlocked, s.parents[i].rt.isModalBlocked())
 		}
-		unblockIdx := slices.Index(plat.events, "blocked:"+pNames[i]+"=false")
-		hideIdx := slices.Index(plat.events, "hide:"+mNames[i])
+		unblockIdx := slices.Index(plat.events, "blocked:"+s.pNames[i]+"=false")
+		hideIdx := slices.Index(plat.events, "hide:"+s.mNames[i])
 		if unblockIdx < 0 || hideIdx < 0 || unblockIdx >= hideIdx {
 			t.Fatalf("pair %d violated unblock-before-hide: unblock=%d hide=%d events=%v",
 				i, unblockIdx, hideIdx, plat.events)
 		}
 	}
-	for _, p := range parents {
+	for _, p := range s.parents {
+		p.Close()
+	}
+}
+
+func hasEnabledHostSync(synced [][]platform.HostSpec) bool {
+	for _, specs := range synced {
+		for i := range specs {
+			if !specs[i].Disabled {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func runSyncMaxIterChain18ReentrantReactivate(t *testing.T) {
+	const pairCount = 18
+	plat := &modalTestPlatform{}
+	app := newApp(plat, nil)
+	app.SetQuitOnLastWindowClosed(false)
+
+	s := setupReverseChainPairs(app, pairCount, "ReChain", newView(func(*Cx) Element {
+		return WebView("p1wv").Width(120).Height(80)
+	}))
+	p1Plat := s.parents[1].rt.plat.(*modalTestWindow)
+	p1Plat.syncedHosts = nil
+	s.parents[1].rt.needsFrame = false
+
+	wireReverseChainUnblockHides(s.parents, s.modals, 3)
+	p2Plat := s.parents[2].rt.plat.(*modalTestWindow)
+	firedP2 := false
+	p2Plat.onSetModalBlocked = func(blocked bool) {
+		if blocked || firedP2 {
+			return
+		}
+		firedP2 = true
+		s.modals[0].Hide()
+		s.modals[1].Hide()
+	}
+	p0Plat := s.parents[0].rt.plat.(*modalTestWindow)
+	firedP0 := false
+	p0Plat.onSetModalBlocked = func(blocked bool) {
+		if blocked || firedP0 {
+			return
+		}
+		firedP0 = true
+		s.modals[1].Activate()
+	}
+
+	plat.events = nil
+	s.modals[pairCount-1].Hide()
+
+	if !firedP2 || !firedP0 {
+		t.Fatalf("expected P2 and P0 callbacks to fire: p2=%v p0=%v", firedP2, firedP0)
+	}
+	if !s.modals[1].Visible() || app.modalWindows != 1 {
+		t.Fatalf("reactivated M1 state broken: m1Vis=%v modalWindows=%d", s.modals[1].Visible(), app.modalWindows)
+	}
+	if !s.parents[1].rt.modalBlocked || !s.parents[1].rt.isModalBlocked() {
+		t.Fatalf("P1 lost modal block after M1 reactivation: modalBlocked=%v isBlocked=%v",
+			s.parents[1].rt.modalBlocked, s.parents[1].rt.isModalBlocked())
+	}
+	if countModalTestEvent(plat.events, "blocked:ReChainP1=false") != 0 {
+		t.Fatalf("unexpected SetModalBlocked(false) sent to P1: events=%v", plat.events)
+	}
+	if hasEnabledHostSync(p1Plat.syncedHosts) || len(p1Plat.syncedHosts) > 0 || s.parents[1].rt.needsFrame {
+		t.Fatalf("restoreAfterModalUnblock falsely ran on P1: synced=%+v needsFrame=%v",
+			p1Plat.syncedHosts, s.parents[1].rt.needsFrame)
+	}
+	for _, p := range s.parents {
 		p.Close()
 	}
 }
@@ -3891,18 +3992,19 @@ func runSyncMaxIterOscillation(t *testing.T) {
 	app := newApp(plat, nil)
 	app.SetQuitOnLastWindowClosed(false)
 
-	winP := app.OpenWindow(WindowOptions{Title: "P"}, emptyView())
+	winP := app.OpenWindow(WindowOptions{Title: "OscP"}, newView(func(*Cx) Element {
+		return WebView("oscwv").Width(120).Height(80)
+	}))
+	winP.rt.produceFrame(true)
 	winM1 := app.OpenWindow(WindowOptions{
-		Title: "M1", Parent: winP, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+		Title: "OscM1", Parent: winP, Kind: WindowKindDialog, Modal: WindowModalityWindow,
 	}, emptyView())
 
 	pPlat := winP.rt.plat.(*modalTestWindow)
-	oscillations := 0
+	pPlat.syncedHosts = nil
+	callbacks := 0
 	pPlat.onSetModalBlocked = func(blocked bool) {
-		if oscillations >= 16 {
-			return
-		}
-		oscillations++
+		callbacks++
 		if !blocked {
 			winM1.Activate()
 			return
@@ -3913,38 +4015,28 @@ func runSyncMaxIterOscillation(t *testing.T) {
 	plat.events = nil
 	winM1.Hide()
 
-	if oscillations != 16 {
-		t.Fatalf("expected 16 oscillations to exhaust loop, got %d", oscillations)
+	if callbacks != 17 {
+		t.Fatalf("expected finite termination after 17 unblock/block callbacks, got %d", callbacks)
 	}
-	if app.modalWindows != 0 || len(app.pendingPlatformHides) != 0 || app.syncingModal {
+	if app.modalWindows != 1 || len(app.pendingPlatformHides) != 0 || app.syncingModal {
 		t.Fatalf("oscillation left stale app state: modalWindows=%d pending=%d syncing=%v",
 			app.modalWindows, len(app.pendingPlatformHides), app.syncingModal)
 	}
-	if winM1.Visible() || winP.rt.modalBlocked || winP.rt.isModalBlocked() {
-		t.Fatalf("oscillation left blocked ancestor or visible modal: m1=%v pBlk=%v pIsBlk=%v",
-			winM1.Visible(), winP.rt.modalBlocked, winP.rt.isModalBlocked())
+	if !winM1.Visible() || !winP.rt.isModalBlocked() || countModalTestEvent(plat.events, "hide:OscM1") != 0 {
+		t.Fatalf("oscillation end state wrong: m1Vis=%v pIsBlk=%v events=%v",
+			winM1.Visible(), winP.rt.isModalBlocked(), plat.events)
 	}
-	if lastIdx(plat.events, "blocked:P=false") < 0 ||
-		lastIdx(plat.events, "hide:M1") < 0 ||
-		lastIdx(plat.events, "blocked:P=false") >= lastIdx(plat.events, "hide:M1") ||
-		countModalTestEvent(plat.events, "hide:M1") != 1 {
-		t.Fatalf("final unblock did not precede final hide after exhaustion: events=%v", plat.events)
+	if hasEnabledHostSync(pPlat.syncedHosts) {
+		t.Fatalf("restoreAfterModalUnblock falsely re-enabled hosts while M1 active: synced=%+v", pPlat.syncedHosts)
 	}
+	pPlat.onSetModalBlocked = nil
 	winP.Close()
 }
 
-func lastIdx(items []string, target string) int {
-	for i := len(items) - 1; i >= 0; i-- {
-		if items[i] == target {
-			return i
-		}
-	}
-	return -1
-}
-
 func TestWindowModalHideSyncMaxIterFinalizeUnblocks(t *testing.T) {
-	t.Run("Chain17_FinalizesAllUnblocksBeforePlatformHide", runSyncMaxIterChain17)
-	t.Run("TwoWindowOscillationExhausts16_ConvergesCleanly", runSyncMaxIterOscillation)
+	t.Run("Chain18_ReverseHitsFinalizeUnblocks", runSyncMaxIterChain18)
+	t.Run("Chain18_ReverseReentrantReactivateKeepsSiblingBlocked", runSyncMaxIterChain18ReentrantReactivate)
+	t.Run("TwoWindowUnboundedOscillation_FiniteAndNoFalseRestore", runSyncMaxIterOscillation)
 }
 
 type drainModalSetup struct {

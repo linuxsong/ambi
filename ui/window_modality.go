@@ -363,6 +363,7 @@ func (a *App) syncModalState() {
 	}
 	if a.syncingModal {
 		a.syncModalAgain = true
+		a.recomputeModalCounts()
 		return
 	}
 	a.syncingModal = true
@@ -371,6 +372,7 @@ func (a *App) syncModalState() {
 		a.syncingModal = false
 		a.syncModalAgain = false
 		if !completed {
+			a.recomputeModalCounts()
 			clear(a.pendingPlatformHides)
 			a.pendingPlatformHides = nil
 		}
@@ -586,7 +588,11 @@ func (a *App) finalizeModalUnblocks() {
 		})
 		progressed := false
 		for _, w := range runtimes {
-			if w.closed || !w.modalBlocked || w.isModalBlocked() {
+			if w.closed || !w.modalBlocked {
+				continue
+			}
+			a.recomputeModalCounts()
+			if w.isModalBlocked() {
 				continue
 			}
 			progressed = true
@@ -594,6 +600,7 @@ func (a *App) finalizeModalUnblocks() {
 			if mw, ok := w.plat.(platform.ModalWindow); ok {
 				mw.SetModalBlocked(false)
 			}
+			a.recomputeModalCounts()
 			if !w.isClosingOrClosed() && !w.isModalBlocked() && a.gpuState != gpuStateFatal {
 				w.restoreAfterModalUnblock()
 			}

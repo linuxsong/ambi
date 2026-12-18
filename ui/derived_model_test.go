@@ -4369,7 +4369,7 @@ func TestDerivedModelLinearCondDepScale256Vs1024(t *testing.T) {
 	testexcl.Exclusive(t)
 	dmVerifyOff(t)
 
-	measureCompactionAndRolling := func(n int) (totalSteps int, totalDur time.Duration, compactSteps int, compactDur time.Duration) {
+	measureCompactionAndRolling := func(n int) (totalSteps int, totalMallocs uint64, totalDur time.Duration, compactSteps int, compactMallocs uint64, compactDur time.Duration) {
 		vals := make([]*Value[int], 0, 2*n+4)
 		mkItem := func(id string, weight int) sortKeyedValItem {
 			v := new(Value[int])
@@ -4408,6 +4408,8 @@ func TestDerivedModelLinearCondDepScale256Vs1024(t *testing.T) {
 		sm.core.stepCounter = &steps
 		runtime.GC()
 
+		var memTotal0, memCompact0, memEnd runtime.MemStats
+		runtime.ReadMemStats(&memTotal0)
 		tTotal0 := time.Now()
 		for b := range batches - 1 {
 			off := b * chunk
@@ -4425,6 +4427,7 @@ func TestDerivedModelLinearCondDepScale256Vs1024(t *testing.T) {
 		stepsBeforeCompact := steps
 		lastOff := (batches - 1) * chunk
 		lastSlice := rollingItems[lastOff : lastOff+chunk]
+		runtime.ReadMemStats(&memCompact0)
 		tCompact0 := time.Now()
 		h.Run(func(*App) {
 			m.notifier.Batch(func() {
@@ -4433,9 +4436,12 @@ func TestDerivedModelLinearCondDepScale256Vs1024(t *testing.T) {
 			})
 		})
 		compactDur = time.Since(tCompact0)
-		compactSteps = steps - stepsBeforeCompact
 		totalDur = time.Since(tTotal0)
+		runtime.ReadMemStats(&memEnd)
+		compactSteps = steps - stepsBeforeCompact
 		totalSteps = steps
+		compactMallocs = memEnd.Mallocs - memCompact0.Mallocs
+		totalMallocs = memEnd.Mallocs - memTotal0.Mallocs
 		noErrors(t, h)
 
 		if got := len(sm.core.condDeps); got != n {
@@ -4449,10 +4455,10 @@ func TestDerivedModelLinearCondDepScale256Vs1024(t *testing.T) {
 		if sm.core.sortChurnCount != 0 {
 			t.Fatalf("N=%d sortChurnCount = %d after compaction, want 0", n, sm.core.sortChurnCount)
 		}
-		return totalSteps, totalDur, compactSteps, compactDur
+		return totalSteps, totalMallocs, totalDur, compactSteps, compactMallocs, compactDur
 	}
 
-	measureSetByKeyLinear := func(n int) (steps int, dur time.Duration) {
+	measureSetByKeyLinear := func(n int) (steps int, mallocs uint64, dur time.Duration) {
 		items := make([]sortKeyedValItem, n)
 		keys := make([]string, n)
 		for i := range n {
@@ -4480,6 +4486,8 @@ func TestDerivedModelLinearCondDepScale256Vs1024(t *testing.T) {
 
 		sm.core.stepCounter = &steps
 		runtime.GC()
+		var mem0, mem1 runtime.MemStats
+		runtime.ReadMemStats(&mem0)
 		t0 := time.Now()
 		for i := range n {
 			it := repl[i]
@@ -4488,50 +4496,58 @@ func TestDerivedModelLinearCondDepScale256Vs1024(t *testing.T) {
 			})
 		}
 		dur = time.Since(t0)
+		runtime.ReadMemStats(&mem1)
+		mallocs = mem1.Mallocs - mem0.Mallocs
 		noErrors(t, h)
 		if got := len(sm.core.condDeps); got != n {
 			t.Fatalf("SetByKey N=%d len(condDeps) = %d, want %d", n, got, n)
 		}
-		return steps, dur
+		return steps, mallocs, dur
 	}
 
-	totSteps256, totDur256, cmpSteps256, cmpDur256 := measureCompactionAndRolling(256)
-	totSteps1024, totDur1024, cmpSteps1024, cmpDur1024 := measureCompactionAndRolling(1024)
+	totSteps256, totMallocs256, totDur256, cmpSteps256, cmpMallocs256, cmpDur256 := measureCompactionAndRolling(256)
+	totSteps1024, totMallocs1024, totDur1024, cmpSteps1024, cmpMallocs1024, cmpDur1024 := measureCompactionAndRolling(1024)
 
 	cmpStepRatio := float64(cmpSteps1024) / float64(max(cmpSteps256, 1))
 	totStepRatio := float64(totSteps1024) / float64(max(totSteps256, 1))
+	cmpMallocRatio := float64(cmpMallocs1024) / float64(max(cmpMallocs256, 1))
+	totMallocRatio := float64(totMallocs1024) / float64(max(totMallocs256, 1))
 	cmpDurRatio := float64(cmpDur1024) / float64(max(cmpDur256, time.Microsecond))
 	totDurRatio := float64(totDur1024) / float64(max(totDur256, time.Microsecond))
 
-	t.Logf("Rolling+Compact N=256: totSteps=%d totDur=%v compactSteps=%d compactDur=%v",
-		totSteps256, totDur256, cmpSteps256, cmpDur256)
-	t.Logf("Rolling+Compact N=1024: totSteps=%d totDur=%v compactSteps=%d compactDur=%v (ratios: cmpSteps=%.2fx totSteps=%.2fx cmpDur=%.2fx totDur=%.2fx)",
-		totSteps1024, totDur1024, cmpSteps1024, cmpDur1024, cmpStepRatio, totStepRatio, cmpDurRatio, totDurRatio)
+	t.Logf("Rolling+Compact N=256: totSteps=%d totMallocs=%d totDur=%v compactSteps=%d compactMallocs=%d compactDur=%v",
+		totSteps256, totMallocs256, totDur256, cmpSteps256, cmpMallocs256, cmpDur256)
+	t.Logf("Rolling+Compact N=1024: totSteps=%d totMallocs=%d totDur=%v compactSteps=%d compactMallocs=%d compactDur=%v (ratios: cmpSteps=%.2fx totSteps=%.2fx cmpMallocs=%.2fx totMallocs=%.2fx cmpDur=%.2fx totDur=%.2fx)",
+		totSteps1024, totMallocs1024, totDur1024, cmpSteps1024, cmpMallocs1024, cmpDur1024, cmpStepRatio, totStepRatio, cmpMallocRatio, totMallocRatio, cmpDurRatio, totDurRatio)
 
+	// Assert deterministic algorithmic step and allocation scaling rather than
+	// single-run wall-clock ratios, which fluctuate under single-threaded
+	// js/wasm GC pauses and shared CI hosts even when steps scale at 5.0x.
 	if cmpStepRatio > 5.0 || totStepRatio > 6.0 {
 		t.Fatalf("rolling+compaction steps scaled super-linearly: cmpRatio=%.2fx totRatio=%.2fx (256:%d/%d -> 1024:%d/%d)",
 			cmpStepRatio, totStepRatio, cmpSteps256, totSteps256, cmpSteps1024, totSteps1024)
 	}
-	if totDurRatio > 6.0 && totDur1024 > 50*time.Millisecond {
-		t.Fatalf("rolling+compaction duration scaled super-linearly: 256=%v -> 1024=%v (ratio=%.2fx)",
-			totDur256, totDur1024, totDurRatio)
+	if cmpMallocRatio > 6.5 || totMallocRatio > 6.5 {
+		t.Fatalf("rolling+compaction mallocs scaled super-linearly: cmpRatio=%.2fx totRatio=%.2fx (256:%d/%d -> 1024:%d/%d)",
+			cmpMallocRatio, totMallocRatio, cmpMallocs256, totMallocs256, cmpMallocs1024, totMallocs1024)
 	}
 
-	sbSteps256, sbDur256 := measureSetByKeyLinear(256)
-	sbSteps1024, sbDur1024 := measureSetByKeyLinear(1024)
+	sbSteps256, sbMallocs256, sbDur256 := measureSetByKeyLinear(256)
+	sbSteps1024, sbMallocs1024, sbDur1024 := measureSetByKeyLinear(1024)
 	sbStepRatio := float64(sbSteps1024) / float64(max(sbSteps256, 1))
+	sbMallocRatio := float64(sbMallocs1024) / float64(max(sbMallocs256, 1))
 	sbDurRatio := float64(sbDur1024) / float64(max(sbDur256, time.Microsecond))
 
-	t.Logf("SetByKey N=256: steps=%d dur=%v | N=1024: steps=%d dur=%v (ratios: steps=%.2fx dur=%.2fx)",
-		sbSteps256, sbDur256, sbSteps1024, sbDur1024, sbStepRatio, sbDurRatio)
+	t.Logf("SetByKey N=256: steps=%d mallocs=%d dur=%v | N=1024: steps=%d mallocs=%d dur=%v (ratios: steps=%.2fx mallocs=%.2fx dur=%.2fx)",
+		sbSteps256, sbMallocs256, sbDur256, sbSteps1024, sbMallocs1024, sbDur1024, sbStepRatio, sbMallocRatio, sbDurRatio)
 
 	if sbStepRatio > 6.0 {
 		t.Fatalf("SetByKey+compaction steps scaled super-linearly: 256=%d -> 1024=%d (ratio=%.2fx)",
 			sbSteps256, sbSteps1024, sbStepRatio)
 	}
-	if sbDurRatio > 6.0 && sbDur1024 > 50*time.Millisecond {
-		t.Fatalf("SetByKey+compaction duration scaled super-linearly: 256=%v -> 1024=%v (ratio=%.2fx)",
-			sbDur256, sbDur1024, sbDurRatio)
+	if sbMallocRatio > 6.5 {
+		t.Fatalf("SetByKey+compaction mallocs scaled super-linearly: 256=%d -> 1024=%d (ratio=%.2fx)",
+			sbMallocs256, sbMallocs1024, sbMallocRatio)
 	}
 }
 

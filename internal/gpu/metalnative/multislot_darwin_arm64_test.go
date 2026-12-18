@@ -1533,6 +1533,66 @@ func TestWaitSeqHealthyAcquireFaultChecksAndWriteBufferRemapValidation(t *testin
 			}
 		}
 		dev.mu.Unlock()
+
+		// Verify completed fast path on an explicit LoseDevice() device rejects operations
+		// with StageDeviceLost without mutating buffer contents.
+		devLost := openDeviceWithInFlight(t, 3)
+		defer devLost.Close()
+
+		texLost := devLost.CreateTexture(webgpu.TextureDescriptor{
+			Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+			Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		viewLost := devLost.CreateTextureView(texLost)
+		bufLost := devLost.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+			Size:  4 * 256,
+		})
+		defer devLost.ReleaseTextureView(viewLost)
+		defer devLost.ReleaseTexture(texLost)
+		defer devLost.ReleaseBuffer(bufLost)
+
+		seqLost := submitClearAndCopyToBuffer(t, devLost, texLost, viewLost, bufLost, 4, 4, 256, webgpu.Color{Red: 1, Alpha: 1})
+		waitUntilDoneOrFatal(t, "seqLost completion", func() bool { return devLost.CompletedSeq() >= seqLost })
+
+		devLost.mu.Lock()
+		resLostBefore, okLostBefore := lookup[*bufferRes](devLost, uint64(bufLost), "test")
+		var beforeLostBytes [4]byte
+		if okLostBefore && resLostBefore.contents != nil {
+			copy(beforeLostBytes[:], unsafe.Slice((*byte)(resLostBefore.contents), 4))
+		}
+		devLost.mu.Unlock()
+
+		devLost.LoseDevice()
+
+		var lostMapErr error
+		var lostMapBytes []byte
+		devLost.MapRead(bufLost, 0, 4, func(data []byte, err error) {
+			lostMapBytes = data
+			lostMapErr = err
+		})
+		if st, ok := webgpu.StageOf(lostMapErr); !ok || st != webgpu.StageDeviceLost || lostMapBytes != nil {
+			t.Fatalf("MapRead on lost device with completed seq = (%v, %v, stage=%v/%v), want (nil, StageDeviceLost)", lostMapBytes, lostMapErr, st, ok)
+		}
+
+		devLost.mu.Lock()
+		waitedLost, waitLostErr := devLost.waitSeqHealthyLocked(seqLost, "metal: MapRead on closed device")
+		devLost.mu.Unlock()
+		if st, ok := webgpu.StageOf(waitLostErr); waitedLost || !ok || st != webgpu.StageDeviceLost {
+			t.Fatalf("waitSeqHealthyLocked(completed, lost) = (%v, %v, stage=%v/%v), want (false, StageDeviceLost)", waitedLost, waitLostErr, st, ok)
+		}
+
+		devLost.WriteBuffer(bufLost, 0, []byte{5, 6, 7, 8})
+		devLost.mu.Lock()
+		resLostAfter, okLostAfter := lookup[*bufferRes](devLost, uint64(bufLost), "test")
+		if okLostAfter && resLostAfter.contents != nil {
+			if after := unsafe.Slice((*byte)(resLostAfter.contents), 4); !bytes.Equal(beforeLostBytes[:], after) {
+				devLost.mu.Unlock()
+				t.Fatalf("WriteBuffer modified contents after LoseDevice: %v -> %v", beforeLostBytes, after)
+			}
+		}
+		devLost.mu.Unlock()
 	})
 
 	t.Run("WriteBufferWakeupMappedBufferCallsFailValidation", func(t *testing.T) {
@@ -1559,6 +1619,10 @@ func TestWaitSeqHealthyAcquireFaultChecksAndWriteBufferRemapValidation(t *testin
 		_ = submitClearAndCopyToBuffer(t, dev, tex, view, buf, 4, 4, 256, webgpu.Color{Red: 1, Alpha: 1})
 		<-arrived1
 
+		var gate1Once sync.Once
+		releaseGate1 := func() { gate1Once.Do(func() { close(gate1) }) }
+		defer releaseGate1()
+
 		started := make(chan struct{})
 		writeDone := make(chan struct{})
 		go func() {
@@ -1567,34 +1631,64 @@ func TestWaitSeqHealthyAcquireFaultChecksAndWriteBufferRemapValidation(t *testin
 			close(writeDone)
 		}()
 		<-started
-		time.Sleep(15 * time.Millisecond)
 
-		// Wait until WriteBuffer releases d.mu inside waitForSeq, then simulate concurrent MapRead mapping buf before gate1 opens.
+		// Deterministically wait until WriteBuffer has passed entry validation, released d.mu,
+		// and is blocked inside waitForSeq's cond.Wait before mutating res.mappedCount.
 		waitUntilDoneOrFatal(t, "WriteBuffer blocked in waitForSeq", func() bool {
-			if !dev.mu.TryLock() {
-				return false
-			}
-			res := dev.handles[uint64(buf)].(*bufferRes)
-			res.mappedCount = 1
-			dev.mu.Unlock()
-			return true
+			return goroutineStackMatchesAll(
+				[]byte("(*Device).WriteBuffer("),
+				[]byte("(*Device).waitForSeq("),
+				[]byte("sync.(*Cond).Wait("),
+			)
 		})
 
-		close(gate1)
+		dev.mu.Lock()
+		res := dev.handles[uint64(buf)].(*bufferRes)
+		var beforeBytes [4]byte
+		if res.contents != nil {
+			copy(beforeBytes[:], unsafe.Slice((*byte)(res.contents), 4))
+		}
+		res.mappedCount = 1
+		dev.mu.Unlock()
+		defer func() {
+			dev.mu.Lock()
+			if r, ok := dev.handles[uint64(buf)].(*bufferRes); ok {
+				r.mappedCount = 0
+			}
+			dev.mu.Unlock()
+		}()
+
+		select {
+		case <-writeDone:
+			t.Fatal("WriteBuffer returned before gate1 opened")
+		default:
+		}
+		if err := dev.Fault(); err != nil {
+			t.Fatalf("unexpected early fault before wakeup: %v", err)
+		}
+
+		releaseGate1()
 		select {
 		case <-writeDone:
 		case <-time.After(2 * time.Second):
 			t.Fatal("WriteBuffer hung after gate1 opened")
 		}
 
-		dev.mu.Lock()
-		dev.handles[uint64(buf)].(*bufferRes).mappedCount = 0
-		dev.mu.Unlock()
-
 		if err := dev.Fault(); err == nil {
 			t.Fatal("expected Fault via failValidation when buffer became mapped after WriteBuffer wait")
 		} else if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
 			t.Fatalf("unexpected fault stage = (%v, %v), err=%v", st, ok, err)
+		}
+
+		dev.mu.Lock()
+		var afterBytes [4]byte
+		if res := dev.handles[uint64(buf)].(*bufferRes); res.contents != nil {
+			copy(afterBytes[:], unsafe.Slice((*byte)(res.contents), 4))
+		}
+		dev.mu.Unlock()
+		wantGPUBytes := [4]byte{255, 0, 0, 255}
+		if bytes.Equal(afterBytes[:], []byte{9, 9, 9, 9}) || (!bytes.Equal(afterBytes[:], beforeBytes[:]) && !bytes.Equal(afterBytes[:], wantGPUBytes[:])) {
+			t.Fatalf("WriteBuffer overwrote mapped buffer contents after wakeup: before=%v after=%v", beforeBytes, afterBytes)
 		}
 	})
 
@@ -1671,11 +1765,13 @@ func TestCloseLifecycleAwaitingReadsRaceSafety(t *testing.T) {
 		releaseRead := make(chan struct{})
 		readDone := make(chan error, 1)
 		go func() {
+			var readErr error
 			dev.MapRead(buf1, 0, 4, func(_ []byte, err error) {
 				close(enteredRead)
 				<-releaseRead
-				readDone <- err
+				readErr = err
 			})
+			readDone <- readErr
 		}()
 		<-enteredRead
 
@@ -1714,8 +1810,11 @@ func TestCloseLifecycleAwaitingReadsRaceSafety(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("Close hung after releasing gate2")
 		}
-		if s := dev.snapshot(); dev.closeStateValue() != deviceClosed || dev.queue != 0 || dev.device != 0 || s.liveHandles != 0 || s.deferred != 0 || s.inFlight != 0 {
-			t.Fatalf("unexpected post-Close state: closeState=%v snap=%+v", dev.closeStateValue(), s)
+		dev.mu.Lock()
+		csEnd, qEnd, dEnd := dev.closeStateValue(), dev.queue, dev.device
+		dev.mu.Unlock()
+		if s := dev.snapshot(); csEnd != deviceClosed || qEnd != 0 || dEnd != 0 || s.liveHandles != 0 || s.deferred != 0 || s.inFlight != 0 {
+			t.Fatalf("unexpected post-Close state: closeState=%v queue=%#x dev=%#x snap=%+v", csEnd, qEnd, dEnd, s)
 		}
 	})
 
@@ -1737,18 +1836,22 @@ func TestCloseLifecycleAwaitingReadsRaceSafety(t *testing.T) {
 		entered1, release1, done1 := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 		entered2, release2, done2 := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 		go func() {
+			var err1 error
 			dev.MapRead(buf1, 0, 4, func(_ []byte, err error) {
 				close(entered1)
 				<-release1
-				done1 <- err
+				err1 = err
 			})
+			done1 <- err1
 		}()
 		go func() {
+			var err2 error
 			dev.MapRead(buf2, 0, 4, func(_ []byte, err error) {
 				close(entered2)
 				<-release2
-				done2 <- err
+				err2 = err
 			})
+			done2 <- err2
 		}()
 		<-entered1
 		<-entered2
@@ -1795,8 +1898,36 @@ func TestCloseLifecycleAwaitingReadsRaceSafety(t *testing.T) {
 		if err := <-done2; err != nil {
 			t.Fatalf("MapRead 2 err = %v", err)
 		}
-		if s := dev.snapshot(); dev.closeStateValue() != deviceClosed || dev.queue != 0 || dev.device != 0 || s.liveHandles != 0 || s.deferred != 0 || s.inFlight != 0 {
-			t.Fatalf("after final MapRead exited: closeState=%v snap=%+v", dev.closeStateValue(), s)
+		dev.mu.Lock()
+		csEnd, qEnd, dEnd := dev.closeStateValue(), dev.queue, dev.device
+		dev.mu.Unlock()
+		if s := dev.snapshot(); csEnd != deviceClosed || qEnd != 0 || dEnd != 0 || s.liveHandles != 0 || s.deferred != 0 || s.inFlight != 0 {
+			t.Fatalf("after final MapRead exited: closeState=%v queue=%#x dev=%#x snap=%+v", csEnd, qEnd, dEnd, s)
 		}
 	})
+}
+
+func goroutineStackMatchesAll(patterns ...[]byte) bool {
+	var raw []byte
+	for size := 64 << 10; ; size *= 2 {
+		buf := make([]byte, size)
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			raw = buf[:n]
+			break
+		}
+	}
+	for _, g := range bytes.Split(raw, []byte("\n\ngoroutine ")) {
+		matched := true
+		for _, p := range patterns {
+			if !bytes.Contains(g, p) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
 }

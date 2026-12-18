@@ -802,7 +802,7 @@ func (d *Device) handleCompletion(epoch, seq, status uint64, errCode int64, errD
 	promoteLost := failed && cf.stage == webgpu.StageDeviceLost
 	if promoteLost {
 		// Prevent concurrent threads from popping this slot until Device.fault
-		// and Device.lost are latched outside inFlight.mu.
+		// and Device.healthState are latched outside inFlight.mu.
 		slot.faultRecording = true
 	}
 	d.inFlight.mu.Unlock()

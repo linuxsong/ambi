@@ -164,6 +164,16 @@ func TestTilesReleaseAndRebuildGeometry(t *testing.T) {
 			if nFailRebuild != 0 || didFailRebuild || tl.HasGeometry() {
 				t.Fatalf("failed rebuild unexpected state: n=%d rebuilt=%v hasGeom=%v", nFailRebuild, didFailRebuild, tl.HasGeometry())
 			}
+			// Guard invariant: empty shape cannot restore geometry, and HasGeometry <=> GeometryBytes() > 0.
+			if tl.rebuildGeometry(&Shape{}, tc.clips) || tl.HasGeometry() || tl.GeometryBytes() != 0 {
+				t.Fatalf("empty shape rebuild should fail cleanly: hasGeom=%v geomBytes=%d", tl.HasGeometry(), tl.GeometryBytes())
+			}
+			// Guard invariant: calling rebuildGeometry while already holding geometry replaces cleanly without leak.
+			if ref.HasGeometry() {
+				if !ref.rebuildGeometry(tc.shape, tc.clips) || !ref.HasGeometry() || ref.GeometryBytes() <= 0 {
+					t.Fatalf("replace-in-place rebuildGeometry broken: hasGeom=%v geomBytes=%d", ref.HasGeometry(), ref.GeometryBytes())
+				}
+			}
 
 			// Exposing full region with rebuild must rebuild once and rasterize ONLY cold tiles.
 			var refFull, tlFull []tileTraceEvent

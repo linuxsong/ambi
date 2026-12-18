@@ -325,17 +325,30 @@ func TestMonotoneSimpleFillGradientParity(t *testing.T) {
 }
 
 func TestMonotoneSimpleFillTilesWithBoxesParity(t *testing.T) {
-	seg1 := buildMonotoneAreaPoly(40, 10.25, 2.0, 96.5, false, 1.0)
-	seg2 := buildMonotoneAreaPoly(40, 180.5, 2.0, 96.5, false, 1.0)
-	sh := makeShapeFromPolys(FillNonZero, seg1, seg2)
+	// Strictly X-disjoint CW monotone polygons arranged around [0, TileSize]^2 so
+	// NewTiles keeps grid == nil (cols*rows == 1) and fillMonotoneSimple exercises
+	// every boxes[i] culling arm (x < ox-1, y < rMinY-1, in-box, y > rMaxY+1, x > rMaxX+1).
+	leftPoly := buildMonotoneAreaPoly(15, -60.5, 3.0, 50.0, false, 1.0)
+	abovePoly := buildMonotoneAreaPoly(15, 5.25, 1.0, -10.0, false, 1.0)
+	inPoly := buildMonotoneAreaPoly(15, 22.25, 2.5, 56.5, false, 1.0)
+	belowPoly := buildMonotoneAreaPoly(15, 65.5, 1.0, 110.0, false, 1.0)
+	rightPoly := buildMonotoneAreaPoly(15, 85.25, 3.0, 50.0, false, 1.0)
+
+	sh := makeShapeFromPolys(FillNonZero, leftPoly, abovePoly, inPoly, belowPoly, rightPoly)
 	if sign, ok := classifyMonotoneSimpleFill(sh); !ok || sign != -1 {
 		t.Fatalf("classify = (%d, %v), want (-1, true)", sign, ok)
 	}
-	r := image.Rect(0, 0, 270, 110)
+	r := image.Rect(0, 0, TileSize, TileSize)
 	tiles := NewTiles(sh, r)
 	if tiles == nil {
 		t.Fatalf("NewTiles returned nil")
 	}
+	defer tiles.Discard()
+	if tiles.grid != nil || len(tiles.boxes) != sh.Polygons() {
+		t.Fatalf("expected non-grid Tiles with boxes: grid=%v len(boxes)=%d want=%d",
+			tiles.grid != nil, len(tiles.boxes), sh.Polygons())
+	}
+
 	got := image.NewAlpha(r)
 	tiles.Draw(r, func(_ int, pt image.Point, mask *image.Alpha) {
 		for y := range mask.Rect.Dy() {

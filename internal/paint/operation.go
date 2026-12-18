@@ -438,41 +438,74 @@ func (o *Operation) key(r image.Rectangle, withPaint bool) uint64 {
 	c := o.DerivedCache
 	id := o.PathID
 	if c != nil && !c.disabled && id != 0 && len(o.Path.verbs) >= c.threshold() {
-		if scale, tx, ty, ok := o.derivedDynamicEligible(); ok {
-			scaleTag := uint8(scale)
-			slot, hit := c.lookup(id, scaleTag)
-			if hit && slot.qual == derivedQualDisqualified {
-				c.stats.KeyFallbacks++
-				c.stats.CommandScans += uint64(len(o.Path.verbs))
-				refX, refY, _, _, _ := o.firstFinitePointRef(t)
-				h, _ = o.hashPathH1(h, t, refX, refY, 0)
-				return o.keyFinishH2(h, r, refX, refY, ox, oy, withPaint)
-			}
-			if hit && slot.qual == derivedQualOK && slot.hasHash && slot.h0 == h0 {
-				c.stats.KeyHits++
-				refX := float64(slot.localRefX) + tx
-				refY := float64(slot.localRefY) + ty
-				return o.keyFinishH2(hasher(slot.h1), r, refX, refY, ox, oy, withPaint)
-			}
-			return o.keyColdAndCache(h, h0, r, ox, oy, withPaint, c, id, scaleTag, scale, slot, hit)
+		if k, done := o.keyWithDerivedCache(h, h0, r, ox, oy, withPaint, c, id); done {
+			return k
+		}
+	}
+
+	anchorX, anchorY := o.resolveKeyAnchor(t, ox, oy)
+	h, _ = o.hashPathH1(h, t, anchorX, anchorY, 0)
+	return o.keyFinishH2(h, r, anchorX, anchorY, ox, oy, withPaint)
+}
+
+const maxKeyRefSpan = 1e9
+
+func keyAnchorNearOrigin(refX, refY, ox, oy float64) bool {
+	return math.Abs(refX-ox) <= maxKeyRefSpan && math.Abs(refY-oy) <= maxKeyRefSpan
+}
+
+func (o *Operation) resolveKeyAnchor(t Transform, ox, oy float64) (float64, float64) {
+	refX, refY, _, _, _ := o.firstFinitePointRef(t)
+	if !keyAnchorNearOrigin(refX, refY, ox, oy) {
+		return ox, oy
+	}
+	return refX, refY
+}
+
+func (o *Operation) keyWithDerivedCache(
+	h hasher, h0 uint64, r image.Rectangle, ox, oy float64, withPaint bool,
+	c *PathDerivedCache, id uint64,
+) (uint64, bool) {
+	scale, tx, ty, ok := o.derivedDynamicEligible()
+	if !ok {
+		c.stats.KeyFallbacks++
+		c.stats.CommandScans += uint64(len(o.Path.verbs))
+		return 0, false
+	}
+	scaleTag := uint8(scale)
+	slot, hit := c.lookup(id, scaleTag)
+	if hit && slot.qual == derivedQualDisqualified {
+		c.stats.KeyFallbacks++
+		c.stats.CommandScans += uint64(len(o.Path.verbs))
+		return 0, false
+	}
+	if hit && slot.qual == derivedQualOK && slot.hasHash && slot.h0 == h0 {
+		refX := float64(slot.localRefX) + tx
+		refY := float64(slot.localRefY) + ty
+		if keyAnchorNearOrigin(refX, refY, ox, oy) {
+			c.stats.KeyHits++
+			return o.keyFinishH2(hasher(slot.h1), r, refX, refY, ox, oy, withPaint), true
 		}
 		c.stats.KeyFallbacks++
 		c.stats.CommandScans += uint64(len(o.Path.verbs))
+		return 0, false
 	}
-
-	refX, refY, _, _, _ := o.firstFinitePointRef(t)
-	h, _ = o.hashPathH1(h, t, refX, refY, 0)
-	return o.keyFinishH2(h, r, refX, refY, ox, oy, withPaint)
+	return o.keyColdAndCache(h, h0, r, ox, oy, withPaint, c, id, scaleTag, scale, slot, hit)
 }
 
 func (o *Operation) keyColdAndCache(
 	h hasher, h0 uint64, r image.Rectangle, ox, oy float64, withPaint bool,
 	c *PathDerivedCache, id uint64, scaleTag uint8, scale float64,
 	existing *derivedPathSlot, hit bool,
-) uint64 {
+) (uint64, bool) {
+	refX, refY, p0LocalX, p0LocalY, hasRef := o.firstFinitePointRef(o.Transform)
+	if !keyAnchorNearOrigin(refX, refY, ox, oy) {
+		c.stats.KeyFallbacks++
+		c.stats.CommandScans += uint64(len(o.Path.verbs))
+		return 0, false
+	}
 	c.stats.KeyMisses++
 	c.stats.CommandScans += uint64(len(o.Path.verbs))
-	refX, refY, p0LocalX, p0LocalY, hasRef := o.firstFinitePointRef(o.Transform)
 	var eligible bool
 	if hit && existing.qual == derivedQualOK {
 		h, _ = o.hashPathH1(h, o.Transform, refX, refY, 0)
@@ -483,11 +516,11 @@ func (o *Operation) keyColdAndCache(
 	if eligible && hasRef {
 		if localRefX, localRefY, ok := computeLocalRef(p0LocalX, p0LocalY, scale); ok {
 			c.recordHash(existing, id, scaleTag, derivedQualOK, h0, uint64(h), localRefX, localRefY)
-			return o.keyFinishH2(h, r, refX, refY, ox, oy, withPaint)
+			return o.keyFinishH2(h, r, refX, refY, ox, oy, withPaint), true
 		}
 	}
 	c.recordHash(existing, id, scaleTag, derivedQualDisqualified, 0, 0, 0, 0)
-	return o.keyFinishH2(h, r, refX, refY, ox, oy, withPaint)
+	return o.keyFinishH2(h, r, refX, refY, ox, oy, withPaint), true
 }
 
 func verbPointCount(v verb) int {
@@ -595,7 +628,8 @@ func (o *Operation) hashPathH1(h hasher, t Transform, refX, refY, validateScale 
 func (o *Operation) keyFinishH2(h hasher, r image.Rectangle, refX, refY, ox, oy float64, withPaint bool) uint64 {
 	// H2 suffix: region size, offset relative to the floor(p0) anchor,
 	// ClipPolys (relative to r.Min) and Paint/coverage tag.
-	h.word(uint64(r.Dx())<<32 | uint64(uint32(r.Dy())))
+	h.word(uint64(r.Dx()))
+	h.word(uint64(r.Dy()))
 	h.q(ox, refX)
 	h.q(oy, refY)
 	h.word(uint64(len(o.ClipPolys)))

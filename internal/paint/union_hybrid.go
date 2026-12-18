@@ -851,7 +851,7 @@ func (sc *scratch) rasterMonotoneRows(
 			yb := min(e.y1, fy1)
 			xt := act.xBot
 			var xb float64
-			if e.y1 < fy1 {
+			if e.y1 <= fy1 {
 				xb = e.x1
 			} else if e.badSlope {
 				xb = interpClamped(e.y0, e.x0, e.y1, e.x1, fy1)

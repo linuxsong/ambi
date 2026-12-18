@@ -375,6 +375,9 @@ func (t *Tiles) rebuildGeometry(s *Shape, clipPolys [][]Pt) bool {
 	if t == nil || t.todo == 0 || len(t.tiles) == 0 || s == nil {
 		return false
 	}
+	if t.HasGeometry() {
+		t.release()
+	}
 	cols, rows := ceilDiv(t.region.Dx()), ceilDiv(t.region.Dy())
 	if cols == 0 || rows == 0 {
 		return false
@@ -388,6 +391,9 @@ func (t *Tiles) rebuildGeometry(s *Shape, clipPolys [][]Pt) bool {
 		t.clips = clipPolys
 		t.fixed = g.bytes() + t.skeletonBytes()
 		return true
+	}
+	if s.Polygons() == 0 {
+		return false
 	}
 	boxes := make([]box, s.Polygons())
 	for i := range boxes {

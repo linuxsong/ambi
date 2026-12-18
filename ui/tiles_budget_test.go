@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"bytes"
 	"image"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/paint"
@@ -282,25 +284,28 @@ func TestPathCacheClipPolysRebuildOnScroll(t *testing.T) {
 	}
 	stroke := Stroke{Width: 3, Cap: CapRound, Join: JoinRound}
 
+	makeClipView := func(offset *float32) View {
+		return newView(func(cx *Cx) Element {
+			return Div().ID("root").Width(240).Height(200).OverflowHidden().Child(
+				Canvas(func(p *Painter) {
+					// Rotated ClipRect centered identically relative to the panned path
+					// so CoverageKey matches across integer shifts while ClipPolys != nil.
+					p.Save()
+					p.Translate(-*offset, 0)
+					p.Translate(180, 100)
+					p.Rotate(0.15)
+					p.ClipRect(-170, -80, 720, 160, func() {
+						p.Rotate(-0.15)
+						p.Translate(-180, -100)
+						p.StrokePath(polyPath, stroke, RGB(0x1e293b))
+					})
+					p.Restore()
+				}).Width(900).Height(200),
+			)
+		})
+	}
 	renderOffset := float32(0)
-	v := newView(func(cx *Cx) Element {
-		return Div().ID("root").Width(240).Height(200).OverflowHidden().Child(
-			Canvas(func(p *Painter) {
-				// Rotated ClipRect centered identically relative to the panned path
-				// so CoverageKey matches across integer shifts while ClipPolys != nil.
-				p.Save()
-				p.Translate(-renderOffset, 0)
-				p.Translate(180, 100)
-				p.Rotate(0.15)
-				p.ClipRect(-170, -80, 720, 160, func() {
-					p.Rotate(-0.15)
-					p.Translate(-180, -100)
-					p.StrokePath(polyPath, stroke, RGB(0x1e293b))
-				})
-				p.Restore()
-			}).Width(900).Height(200),
-		)
-	})
+	v := makeClipView(&renderOffset)
 	h := NewHeadless(v, HeadlessOptions{Width: 240, Height: 200, Scale: 2})
 	defer h.Close()
 
@@ -323,5 +328,46 @@ func TestPathCacheClipPolysRebuildOnScroll(t *testing.T) {
 	stRebuild := uibridge.WindowPathCacheStats(h)
 	if stRebuild.GridRebuilds == 0 || stRebuild.TileRasters <= stIdle.TileRasters {
 		t.Fatalf("expected GridRebuilds via shiftClipPolys on cold exposure: idle=%+v rebuild=%+v", stIdle, stRebuild)
+	}
+
+	// Render a fresh unshifted Headless window directly at renderOffset = 128 and
+	// verify scene commands, clip polygons, and tile mask pixels match byte-for-byte.
+	refOffset := float32(128)
+	hRef := NewHeadless(makeClipView(&refOffset), HeadlessOptions{Width: 240, Height: 200, Scale: 2})
+	defer hRef.Close()
+
+	var diff string
+	var maskCount int
+	h.do(func() {
+		scEn := h.w.presented.scene
+		hRef.do(func() {
+			scRef := hRef.w.presented.scene
+			maskCount = len(scEn.Masks)
+			switch {
+			case scEn.Width != scRef.Width || scEn.Height != scRef.Height || scEn.Clear != scRef.Clear:
+				diff = "scene header mismatch"
+			case !slices.Equal(scEn.Cmds, scRef.Cmds):
+				diff = "scene Cmds mismatch"
+			case !slices.Equal(scEn.Clips, scRef.Clips):
+				diff = "scene Clips mismatch"
+			case !slices.Equal(scEn.ClipMasks, scRef.ClipMasks):
+				diff = "scene ClipMasks mismatch"
+			case !slices.Equal(scEn.Quads, scRef.Quads):
+				diff = "scene Quads mismatch"
+			case len(scEn.Masks) != len(scRef.Masks):
+				diff = "scene Masks count mismatch"
+			default:
+				for i := range scEn.Masks {
+					a, b := scEn.Masks[i], scRef.Masks[i]
+					if a.X != b.X || a.Y != b.Y || a.Key != b.Key || a.Color != b.Color || a.Src.Rect != b.Src.Rect || !bytes.Equal(a.Src.Pix, b.Src.Pix) {
+						diff = "scene mask pixel/geometry mismatch after shiftClipPolys rebuild"
+						break
+					}
+				}
+			}
+		})
+	})
+	if diff != "" || maskCount == 0 {
+		t.Fatalf("clip-poly rebuild pixel parity failed (masks=%d): %s", maskCount, diff)
 	}
 }

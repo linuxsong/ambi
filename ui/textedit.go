@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/text"
 )
 
@@ -19,8 +20,10 @@ type editState struct {
 	// typing, reset to strong by other moves.
 	affinity      text.Affinity
 	scrollX       float32 // physical pixels, from the paragraph's start edge
-	lastProp      string  // controlled prop n.value the editor was last synchronized with
-	lastPropEpoch uint64  // boundary output generation of the last synchronized node
+	goalX         float32 // preserved horizontal target (physical px) across vertical moves
+	hasGoalX      bool
+	lastProp      string // controlled prop n.value the editor was last synchronized with
+	lastPropEpoch uint64 // boundary output generation of the last synchronized node
 	binding       editBinding
 	epoch         uint64 // unique per editState instance, set by windowRuntime
 	textRevision  uint64 // incremented whenever text or selection changes
@@ -541,6 +544,7 @@ func (e *editState) restore(from, to *[]editStep) bool {
 	}
 	e.pending.pushDelta(delta)
 	e.caret, e.anchor, e.affinity = selection.caret, selection.anchor, text.AffinityStrong
+	e.hasGoalX = false
 	e.lastKind = editNone
 	e.touch()
 	return true
@@ -557,7 +561,7 @@ func (e *editState) reset(v string) {
 	}
 	e.text, e.lastProp = v, v
 	e.caret, e.anchor, e.affinity = len(v), len(v), text.AffinityStrong
-	e.scrollX = 0
+	e.scrollX, e.hasGoalX = 0, false
 	e.undo, e.redo, e.lastKind, e.recording = nil, nil, editNone, false
 	e.clearPending()
 	e.cmp = completionState{seq: e.cmp.seq + 1, sel: -1}
@@ -591,6 +595,7 @@ func (e *editState) selected() string {
 func (e *editState) collapseAfter(at int) {
 	at = text.NextGrapheme(e.text, at-1)
 	e.caret, e.anchor, e.affinity = at, at, text.AffinityBefore
+	e.hasGoalX = false
 }
 
 // replaceRange accepts a completion or a range edit. An identical completion
@@ -656,6 +661,7 @@ func (e *editState) deleteForward() {
 
 func (e *editState) move(to int, extend bool) {
 	e.lastKind = editNone
+	e.hasGoalX = false
 	prevCaret, prevAnchor := e.caret, e.anchor
 	e.caret = max(0, min(len(e.text), to))
 	e.affinity = text.AffinityStrong
@@ -695,6 +701,7 @@ func (e *editState) right(extend bool) {
 func (e *editState) selectAll() {
 	prevCaret, prevAnchor := e.caret, e.anchor
 	e.anchor, e.caret, e.affinity = 0, len(e.text), text.AffinityStrong
+	e.hasGoalX = false
 	e.lastKind = editNone // typing over the selection is a new undo step
 	if e.caret != prevCaret || e.anchor != prevAnchor {
 		e.touch()
@@ -788,7 +795,7 @@ func secureIndex(s string, i int) int {
 }
 
 // editKey applies editing keys to a focused self-drawn field.
-func (w *windowRuntime) editKey(n *node, e KeyEvent) bool {
+func (w *windowRuntime) editKey(n *node, e KeyEvent, cmd platform.EditCommand) bool {
 	// The input method owns the selection until it commits or cancels.
 	if w.composing {
 		return false
@@ -798,11 +805,11 @@ func (w *windowRuntime) editKey(n *node, e KeyEvent) bool {
 		return false
 	}
 	if !isEditor(n) {
-		return w.applyEditKey(n, ed, e)
+		return w.applyEditKey(n, ed, e, cmd)
 	}
 	// Menu commands enter here directly, bypassing editorKey's shortcuts.
 	before, caret, anchor := ed.text, ed.caret, ed.anchor
-	if !w.applyEditKey(n, ed, e) {
+	if !w.applyEditKey(n, ed, e, cmd) {
 		return false
 	}
 	switch {
@@ -814,13 +821,20 @@ func (w *windowRuntime) editKey(n *node, e KeyEvent) bool {
 	return true
 }
 
-func (w *windowRuntime) applyEditKey(n *node, ed *editState, e KeyEvent) bool {
-	if n.tf.readOnly && editsText(n, e) {
+func (w *windowRuntime) applyEditKey(n *node, ed *editState, e KeyEvent, cmd platform.EditCommand) bool {
+	resolved := resolveEditCommand(e, cmd)
+	if n.tf.readOnly && editsText(n, e, resolved) {
 		// Not an edit here: OnKeyDown and key bindings may have it. Enter
 		// in a text area is text, though, so it does nothing.
 		return n.tf.multiline && e.Key == "enter" && e.Mods == 0
 	}
-	if n.tf.multiline && w.areaKey(n, ed, e) {
+	if resolved != platform.EditCommandKillToParagraphEnd {
+		w.app.resetKillAppend()
+	}
+	if resolved != platform.EditCommandNone {
+		return w.applyEditCommand(n, ed, resolved)
+	}
+	if n.tf.multiline && w.areaKey(n, ed, e, resolved) {
 		return true
 	}
 	if n.tf.number != nil && !n.tf.readOnly && e.Mods == 0 && w.numberKey(n, e) {
@@ -845,6 +859,20 @@ func (w *windowRuntime) applyEditKey(n *node, ed *editState, e KeyEvent) bool {
 		if ed.hasSelection() || (e.Key == "backspace" && ed.caret > 0) || (e.Key == "delete" && ed.caret < len(ed.text)) {
 			ed.record(editDeleting)
 			ed.deleteWord(e.Key == "delete", n.tf.secure)
+			w.fieldChanged(n, ed)
+		}
+		return true
+	case (e.Key == "backspace" || e.Key == "delete") && e.Mods == ModCmd:
+		target := 0
+		if e.Key == "delete" {
+			target = len(ed.text)
+		}
+		if ed.hasSelection() || target != ed.caret {
+			ed.record(editDeleting)
+			if !ed.hasSelection() {
+				ed.move(target, true)
+			}
+			ed.insert("")
 			w.fieldChanged(n, ed)
 		}
 		return true
@@ -967,8 +995,11 @@ func (w *windowRuntime) pasteHook(n *node) bool {
 }
 
 // editsText reports whether editKey would change field n's text for e
-// (deleting, cutting, pasting, undoing, a newline).
-func editsText(n *node, e KeyEvent) bool {
+// (deleting, cutting, pasting, undoing, a newline, tab indent, or editing command).
+func editsText(n *node, e KeyEvent, cmd platform.EditCommand) bool {
+	if isEditingCommand(resolveEditCommand(e, cmd)) {
+		return true
+	}
 	mod := modKey()
 	switch {
 	case e.Key == "backspace" || e.Key == "delete":
@@ -976,6 +1007,8 @@ func editsText(n *node, e KeyEvent) bool {
 	case (e.Key == "x" || e.Key == "v" || e.Key == "z") && e.Mods&^ModShift == mod:
 		return true
 	case e.Key == "y" && e.Mods == ModCtrl:
+		return true
+	case n.tf.multiline && n.tf.acceptsTab && e.Key == KeyTab && e.Mods&^ModShift == 0:
 		return true
 	}
 	return e.Key == "enter" && e.Mods == 0 && n.tf.multiline
@@ -1142,6 +1175,7 @@ func fieldShown(n *node, value string) (shown string, at func(int) int, placehol
 
 // fieldPointer places the caret at p.
 func (w *windowRuntime) fieldPointer(n *node, p Point, extend bool) {
+	w.app.resetKillAppend()
 	ed := w.fieldEdit(n)
 	if ed == nil || extend && w.staleUnit(n, ed) {
 		return

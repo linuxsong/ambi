@@ -1,0 +1,673 @@
+package ui
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func sendPlatformKey(h *Headless, pe platform.KeyEvent) bool {
+	var handled bool
+	h.do(func() { handled = h.w.key(pe) })
+	return handled
+}
+
+func TestTextAreaAndEditorAcceptsTab(t *testing.T) {
+	t.Run("default_moves_focus", func(t *testing.T) {
+		val := "hi"
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextArea("area", val).OnChange(func(_ *Cx, s string) { val = s }),
+				TextField("next", ""),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: true})
+		defer h.Close()
+		h.Focus("root/area")
+		must(t, h.Press("tab"))
+		if h.Focused() != "root/next" || val != "hi" {
+			t.Fatalf("focused=%q val=%q, want root/next and unchanged", h.Focused(), val)
+		}
+		must(t, h.Press("shift-tab"))
+		if h.Focused() != "root/area" {
+			t.Fatalf("focused=%q, want root/area", h.Focused())
+		}
+	})
+
+	t.Run("indent_unindent_undo_and_completion_close", func(t *testing.T) {
+		areaVal := "aa\nbb\ncc"
+		changes := 0
+		edVal := "foo"
+		edChanges := 0
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextArea("area", areaVal).AcceptsTab(true).OnChange(func(_ *Cx, s string) {
+					areaVal = s
+					changes++
+				}),
+				Editor("ed", edVal).AcceptsTab(true).
+					Complete(func(_ *Cx, r *CompletionRequest) {
+						r.Show([]Completion{{Label: "foobar", From: 0, To: len(r.Text)}})
+					}).
+					OnChange(func(_ *Cx, s string) {
+						edVal = s
+						edChanges++
+					}),
+				TextField("after", ""),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 260, verifyIncremental: true})
+		defer h.Close()
+
+		// Caret insert tab and undo.
+		h.Focus("root/area")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		must(t, h.Press("tab"))
+		if areaVal != "\taa\nbb\ncc" || changes != 1 {
+			t.Fatalf("single tab: val=%q changes=%d", areaVal, changes)
+		}
+		must(t, h.Press("mod-z"))
+		if areaVal != "aa\nbb\ncc" {
+			t.Fatalf("after undo: val=%q", areaVal)
+		}
+
+		// Multi-line selection ending at column 0 of line 2 indents line 1 only.
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.anchor, ed.caret = 0, len("aa\n")
+		})
+		must(t, h.Press("tab"))
+		if areaVal != "\taa\nbb\ncc" {
+			t.Fatalf("trailing col-0 selection indent: val=%q", areaVal)
+		}
+		// Shift-Tab removes leading tab; second Shift-Tab is a silent no-op.
+		prevChanges := changes
+		must(t, h.Press("shift-tab"))
+		if areaVal != "aa\nbb\ncc" || changes != prevChanges+1 || h.Focused() != "root/area" {
+			t.Fatalf("unindent: val=%q changes=%d focused=%q", areaVal, changes, h.Focused())
+		}
+		prevChanges = changes
+		must(t, h.Press("shift-tab"))
+		if areaVal != "aa\nbb\ncc" || changes != prevChanges || h.Focused() != "root/area" {
+			t.Fatalf("noop unindent: val=%q changes=%d focused=%q", areaVal, changes, h.Focused())
+		}
+
+		// Multi-line selection covering two lines indents and unindents in one undo step each.
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.anchor, ed.caret = 1, len("aa\nb")
+		})
+		must(t, h.Press("tab"))
+		if areaVal != "\taa\n\tbb\ncc" {
+			t.Fatalf("multi-line indent: val=%q", areaVal)
+		}
+		must(t, h.Press("mod-z"))
+		if areaVal != "aa\nbb\ncc" {
+			t.Fatalf("multi-line undo: val=%q", areaVal)
+		}
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.anchor, ed.caret = 1, len("aa\nb")
+		})
+		must(t, h.Press("tab"))
+		must(t, h.Press("shift-tab"))
+		if areaVal != "aa\nbb\ncc" {
+			t.Fatalf("multi-line unindent: val=%q", areaVal)
+		}
+
+		// Editor Tab closes open completion popup.
+		h.Focus("root/ed")
+		h.do(func() {
+			n := h.w.focusedNode()
+			if st := h.w.states[n.id]; st == nil || st.edit == nil || !st.edit.cmp.open {
+				t.Fatalf("expected completion list open on focus")
+			}
+		})
+		must(t, h.Press("tab"))
+		if edVal != "foo\t" || edChanges != 1 {
+			t.Fatalf("editor tab: val=%q changes=%d", edVal, edChanges)
+		}
+		h.do(func() {
+			n := h.w.focusedNode()
+			if st := h.w.states[n.id]; st != nil && st.edit != nil && st.edit.cmp.open {
+				t.Fatal("completion list stayed open after Tab indent")
+			}
+		})
+	})
+
+	t.Run("escape_chords_readonly_and_grid_priority", func(t *testing.T) {
+		val := "text"
+		outerHit := 0
+		intercept := true
+		bindHit := 0
+		nextTab := NewAction("test.next-tab", Mutate)
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().
+				OnKeyDown(func(_ *Cx, e KeyEvent) bool {
+					if intercept && e.Key == KeyTab && e.Mods == ModCtrl {
+						outerHit++
+						return true
+					}
+					return false
+				}).
+				On(nextTab.Handle(func(*Cx) error {
+					bindHit++
+					return nil
+				})).
+				Child(
+					TextArea("area", val).AcceptsTab(true).OnChange(func(_ *Cx, s string) { val = s }),
+					TextArea("ro", "readonly").AcceptsTab(true).ReadOnly(true),
+					TextField("after", ""),
+				)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		// Outer OnKeyDown sees Ctrl+Tab before fallback focus escape.
+		h.Focus("root/area")
+		must(t, h.Press("ctrl-tab"))
+		if outerHit != 1 || h.Focused() != "root/area" {
+			t.Fatalf("OnKeyDown Ctrl+Tab: outerHit=%d focused=%q", outerHit, h.Focused())
+		}
+		// Unhandled Ctrl+Tab falls through to app bindings.
+		intercept = false
+		h.Run(func(a *App) { must(t, a.BindKeys(Key("ctrl-tab", nextTab))) })
+		must(t, h.Press("ctrl-tab"))
+		if bindHit != 1 || h.Focused() != "root/area" {
+			t.Fatalf("app binding Ctrl+Tab: bindHit=%d focused=%q", bindHit, h.Focused())
+		}
+		// When neither consumes Ctrl+Tab/Ctrl+Shift+Tab, focus escapes.
+		h.app.bindings = nil
+		must(t, h.Press("ctrl-tab"))
+		if h.Focused() != "root/ro" {
+			t.Fatalf("Ctrl+Tab escape: focused=%q, want root/ro", h.Focused())
+		}
+		must(t, h.Press("ctrl-shift-tab"))
+		if h.Focused() != "root/area" {
+			t.Fatalf("Ctrl+Shift+Tab escape: focused=%q, want root/area", h.Focused())
+		}
+		// ReadOnly area with AcceptsTab(true) moves focus instead of modifying text.
+		h.Focus("root/ro")
+		must(t, h.Press("tab"))
+		if h.Focused() != "root/after" {
+			t.Fatalf("readonly AcceptsTab: focused=%q, want root/after", h.Focused())
+		}
+		// Non-editor composition guard ignores editKey while composing.
+		h.Focus("root/area")
+		h.do(func() { h.w.preeditInput("ni", 2) })
+		handled := sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "a", Mods: platform.ModCmd})
+		if handled {
+			t.Fatal("non-editor field handled ModCmd+A during active composition")
+		}
+		h.do(func() { h.w.preeditInput("", 0) })
+	})
+
+	t.Run("grid_cell_keeps_tab_priority", func(t *testing.T) {
+		val := "cell"
+		root := newView(func(*Cx) Element {
+			return GridView("grid", gridTestModel([]string{"item"}), func(_ *Cx, _ string, _ int) Element {
+				return Div().ID("cell").Child(
+					TextArea("area", val).AcceptsTab(true).OnChange(func(_ *Cx, s string) { val = s }),
+				)
+			}).Width(220).Height(140).CellSize(180, 80)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200})
+		defer h.Close()
+		var areaID string
+		h.do(func() {
+			var walk func(n *node)
+			walk = func(n *node) {
+				if n == nil || areaID != "" {
+					return
+				}
+				if n.tf != nil && n.tf.multiline {
+					areaID = n.id
+					return
+				}
+				for _, c := range n.children {
+					walk(c)
+				}
+			}
+			walk(h.w.presented.root)
+		})
+		if areaID == "" {
+			t.Fatal("missing TextArea inside GridView cell")
+		}
+		h.Focus(areaID)
+		must(t, h.Press("tab"))
+		if val != "cell" {
+			t.Fatalf("grid cell Tab modified TextArea: val=%q", val)
+		}
+	})
+}
+
+func TestTextEmacsCommandsAndKillBuffer(t *testing.T) {
+	t.Run("single_line_cmd_delete_and_ctrl_k", func(t *testing.T) {
+		val := "hello world"
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextField("f", val).Width(200).OnChange(func(_ *Cx, s string) { val = s }),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 120, verifyIncremental: true})
+		defer h.Close()
+		h.Focus("root/f")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(5, false) })
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "delete", Mods: platform.ModCmd})
+		if val != "hello" {
+			t.Fatalf("Cmd+Delete got %q, want %q", val, "hello")
+		}
+		must(t, h.Press("mod-z"))
+		if val != "hello world" {
+			t.Fatalf("undo Cmd+Delete got %q", val)
+		}
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(6, false) })
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "backspace", Mods: platform.ModCmd})
+		if val != "world" {
+			t.Fatalf("Cmd+Backspace got %q, want %q", val, "world")
+		}
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(2, false) })
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "delete", Mods: platform.ModCmd, Command: platform.EditCommandKillToParagraphEnd})
+		if val != "wo" {
+			t.Fatalf("single-line kill got %q, want %q", val, "wo")
+		}
+		if h.app.killBuf != "rld" {
+			t.Fatalf("killBuf=%q, want %q", h.app.killBuf, "rld")
+		}
+	})
+
+	t.Run("kill_buffer_append_interrupts_secure_and_clipboard_isolation", func(t *testing.T) {
+		aVal, bVal, secVal, roVal := "ab\ncd\nef", "", "secret", "locked"
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextArea("a", aVal).Width(200).OnChange(func(_ *Cx, s string) { aVal = s }),
+				TextField("b", bVal).Width(200).OnChange(func(_ *Cx, s string) { bVal = s }),
+				TextField("sec", secVal).Secure().Width(200).OnChange(func(_ *Cx, s string) { secVal = s }),
+				TextField("ro", roVal).ReadOnly(true).Width(200).OnChange(func(_ *Cx, s string) { roVal = s }),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 300, verifyIncremental: true})
+		defer h.Close()
+		h.app.writeClipboardText("CLIPBOARD")
+
+		h.Focus("root/a")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		kill := platform.KeyEvent{Down: true, Key: "delete", Mods: platform.ModCmd, Command: platform.EditCommandKillToParagraphEnd}
+		yank := platform.KeyEvent{Down: true, Key: "y", Mods: platform.ModCtrl, Command: platform.EditCommandYank}
+
+		// Three consecutive kills accumulate "ab\ncd".
+		sendPlatformKey(h, kill)
+		sendPlatformKey(h, kill)
+		sendPlatformKey(h, kill)
+		if aVal != "\nef" || h.app.killBuf != "ab\ncd" {
+			t.Fatalf("consecutive kills: val=%q killBuf=%q", aVal, h.app.killBuf)
+		}
+		if clip, ok := h.app.readClipboard(); !ok || clip != "CLIPBOARD" {
+			t.Fatalf("kill polluted clipboard: %q (ok=%v)", clip, ok)
+		}
+
+		// Cross-field yank sanitizes newline for single-line field, and focus switch resets killAppend.
+		h.Focus("root/b")
+		if h.app.killAppend {
+			t.Fatal("focus switch did not reset killAppend")
+		}
+		sendPlatformKey(h, yank)
+		if bVal != "ab cd" {
+			t.Fatalf("single-line yank=%q, want %q", bVal, "ab cd")
+		}
+
+		// Undo, deactivate, pointer click, and secure field kill all reset killAppend.
+		h.Focus("root/a")
+		sendPlatformKey(h, kill)
+		if !h.app.killAppend {
+			t.Fatal("expected killAppend=true after kill")
+		}
+		h.do(func() { h.w.setActive(false) })
+		if h.app.killAppend {
+			t.Fatal("setActive(false) did not reset killAppend")
+		}
+		h.do(func() { h.w.setActive(true) })
+
+		sendPlatformKey(h, kill)
+		h.do(func() {
+			n := h.w.focusedNode()
+			p := n.contentBox().Center()
+			h.w.fieldPointer(n, p, false)
+		})
+		if h.app.killAppend {
+			t.Fatal("fieldPointer did not reset killAppend")
+		}
+
+		// Secure field kill removes text without writing killBuf and clears killAppend.
+		prevKill := h.app.killBuf
+		h.Focus("root/sec")
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.anchor, ed.caret = 0, len(ed.text)
+		})
+		sendPlatformKey(h, kill)
+		if secVal != "" || h.app.killBuf != prevKill || h.app.killAppend {
+			t.Fatalf("secure kill leaked or kept append: secVal=%q killBuf=%q (want %q) append=%v",
+				secVal, h.app.killBuf, prevKill, h.app.killAppend)
+		}
+
+		// ReadOnly field blocks editing EditCommands.
+		h.Focus("root/ro")
+		for _, cmd := range []platform.EditCommand{
+			platform.EditCommandKillToParagraphEnd,
+			platform.EditCommandYank,
+			platform.EditCommandTranspose,
+			platform.EditCommandOpenLine,
+		} {
+			if sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "k", Mods: platform.ModCtrl, Command: cmd}) {
+				t.Fatalf("readonly field consumed editing command %d", cmd)
+			}
+		}
+		if roVal != "locked" {
+			t.Fatalf("readonly field modified: %q", roVal)
+		}
+	})
+
+	t.Run("paragraph_vs_visual_line_transpose_open_line_center_and_page", func(t *testing.T) {
+		wrapped := "one two three four five six seven eight nine ten\nsecond line here\n" + strings.Repeat("row content line\n", 18)
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextArea("area", wrapped).Width(140).Height(90).OnChange(func(_ *Cx, s string) { wrapped = s }),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 200, verifyIncremental: true})
+		defer h.Close()
+		h.Focus("root/area")
+
+		// Visual line (ModCmd+Left) differs from hard paragraph start on wrapped text.
+		paraEnd := strings.IndexByte(wrapped, '\n')
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(paraEnd-2, false) })
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "left", Mods: platform.ModCmd})
+		var visualStart int
+		h.do(func() { visualStart = h.w.fieldEdit(h.w.focusedNode()).caret })
+		if visualStart == 0 {
+			t.Fatalf("expected wrapped line visual start > 0, got %d", visualStart)
+		}
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "left", Mods: platform.ModCmd, Command: platform.EditCommandParagraphStart})
+		h.do(func() {
+			if got := h.w.fieldEdit(h.w.focusedNode()).caret; got != 0 {
+				t.Fatalf("ParagraphStart caret=%d, want 0", got)
+			}
+		})
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "right", Mods: platform.ModCmd | platform.ModShift, Command: platform.EditCommandParagraphEndSelect})
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			if ed.anchor != 0 || ed.caret != paraEnd {
+				t.Fatalf("ParagraphEndSelect = (%d,%d), want (0,%d)", ed.anchor, ed.caret, paraEnd)
+			}
+		})
+
+		// Transpose preserves UTF-8, combining marks, and ZWJ emoji clusters.
+		cases := []struct {
+			name, in, want string
+			caret          int
+			wantCaret      int
+		}{
+			{"ascii_mid", "abc", "bac", 1, 2},
+			{"ascii_end", "abc", "acb", 3, 3},
+			{"paragraph_end", "ab\ncd", "ba\ncd", 2, 2},
+			{"paragraph_start", "ab\ncd", "ab\ncd", 3, 3},
+			{"too_short", "a\nb", "a\nb", 1, 1},
+			{"combining_mark", "e\u0301a", "ae\u0301", len("e\u0301"), len("e\u0301a")},
+			{"zwj_emoji_end", "a👩‍👩‍👧‍👦", "👩‍👩‍👧‍👦a", len("a👩‍👩‍👧‍👦"), len("a👩‍👩‍👧‍👦")},
+			{"cjk_mid", "你好吗", "好你吗", len("你"), len("你好")},
+		}
+		for _, tc := range cases {
+			t.Run("transpose/"+tc.name, func(t *testing.T) {
+				update(h, root, func() { wrapped = tc.in })
+				h.do(func() {
+					ed := h.w.fieldEdit(h.w.focusedNode())
+					ed.move(tc.caret, false)
+				})
+				sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "t", Mods: platform.ModCtrl, Command: platform.EditCommandTranspose})
+				h.do(func() {
+					ed := h.w.fieldEdit(h.w.focusedNode())
+					if ed.text != tc.want || ed.caret != tc.wantCaret || ed.anchor != tc.wantCaret {
+						t.Fatalf("got (%q,%d,%d), want (%q,%d,%d)", ed.text, ed.caret, ed.anchor, tc.want, tc.wantCaret, tc.wantCaret)
+					}
+				})
+			})
+		}
+
+		// OpenLine inserts '\n' without advancing caret/anchor.
+		update(h, root, func() { wrapped = "hello world" })
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.move(5, false)
+		})
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "o", Mods: platform.ModCtrl, Command: platform.EditCommandOpenLine})
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			if ed.text != "hello\n world" || ed.caret != 5 || ed.anchor != 5 {
+				t.Fatalf("OpenLine got (%q,%d,%d), want (%q,5,5)", ed.text, ed.caret, ed.anchor, "hello\n world")
+			}
+		})
+
+		// PageDownMove moves caret and scrolls; CenterSelection centers caret line vertically.
+		long := strings.Repeat("0123456789\n", 40)
+		update(h, root, func() { wrapped = long })
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.move(0, false)
+		})
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "pagedown", Command: platform.EditCommandPageDownMove})
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			if ed.caret <= 0 {
+				t.Fatalf("PageDownMove did not advance caret: %d", ed.caret)
+			}
+		})
+		// Move near middle and verify CenterSelection places caret line near viewport center.
+		mid := len(long) / 2
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.move(mid, false)
+			h.w.markDirty()
+		})
+		sendPlatformKey(h, platform.KeyEvent{Down: true, Key: "l", Mods: platform.ModCtrl, Command: platform.EditCommandCenterSelection})
+		h.do(func() {
+			n := h.w.presented.byID.get("root/area")
+			ed := h.w.fieldEdit(n)
+			b := &builder{w: h.w, th: h.w.app.theme, fonts: h.w.app.fonts, scale: h.w.scale}
+			top, lh := b.areaCaretLine(n, ed)
+			vp := n.viewport(h.w.scale).Height
+			center := top + lh/2 - n.scroll.Y
+			if center < vp*0.3 || center > vp*0.7 {
+				t.Fatalf("CenterSelection caret center=%.1f not near viewport middle %.1f (scroll=%.1f)", center, vp/2, n.scroll.Y)
+			}
+		})
+	})
+
+	t.Run("vertical_goal_x_preserved_across_empty_line", func(t *testing.T) {
+		doc := "abcdefghij\n\nabcdefghij\n"
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextArea("area", doc).Width(240).Height(120).OnChange(func(_ *Cx, s string) { doc = s }),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200})
+		defer h.Close()
+		h.Focus("root/area")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(6, false) })
+		must(t, h.Press("down"))
+		must(t, h.Press("down"))
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			want := len("abcdefghij\n\n") + 6
+			if ed.caret != want {
+				t.Fatalf("after crossing empty line caret=%d, want %d", ed.caret, want)
+			}
+		})
+	})
+
+	t.Run("struct_size_guards", func(t *testing.T) {
+		if unsafe.Sizeof(uintptr(0)) != 8 || frameMetricsEnabled {
+			t.Skip("size guard targets normal 64-bit builds")
+		}
+		if got := unsafe.Sizeof(editorSpec{}); got != 40 {
+			t.Fatalf("editorSpec size = %d, want 40 (maxRows hoisted to textFieldSpec)", got)
+		}
+		if got := unsafe.Sizeof(EditorElement{}); got != 672 {
+			t.Fatalf("EditorElement size = %d, want 672 (zero growth)", got)
+		}
+		t.Logf("sizes: editorSpec=%d textFieldSpec=%d EditorElement=%d TextAreaElement=%d",
+			unsafe.Sizeof(editorSpec{}), unsafe.Sizeof(textFieldSpec{}),
+			unsafe.Sizeof(EditorElement{}), unsafe.Sizeof(TextAreaElement{}))
+	})
+}
+
+func TestEditorReadOnlyGuards(t *testing.T) {
+	val := "alpha beta"
+	readOnly := false
+	keyDownSeen := 0
+	submitted := 0
+	completeCalls := 0
+	asyncDone := make(chan struct{})
+	releaseAsync := make(chan struct{})
+
+	root := newView(func(*Cx) Element {
+		return Div().ID("root").Column().Child(
+			Editor("ed", val).
+				Width(220).
+				Rows(2).
+				SubmitOnEnter().
+				ReadOnly(readOnly).
+				Decorations(func(s string) []Decoration {
+					if len(s) >= 5 {
+						return []Decoration{Decorate(0, 5).Bold()}
+					}
+					return nil
+				}).
+				Complete(func(_ *Cx, r *CompletionRequest) {
+					completeCalls++
+					r.Go(func(ctx context.Context) []Completion {
+						select {
+						case <-releaseAsync:
+						case <-ctx.Done():
+							close(asyncDone)
+							return nil
+						}
+						return []Completion{{Label: "alphabet", From: 0, To: 5}}
+					})
+				}).
+				OnKeyDown(func(_ *Cx, e KeyEvent) bool {
+					if e.Key == KeySpace && e.Mods == ModCtrl {
+						keyDownSeen++
+						return true
+					}
+					return false
+				}).
+				OnSubmit(func(*Cx) { submitted++ }).
+				OnChange(func(_ *Cx, s string) { val = s }),
+		)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 220})
+	defer h.Close()
+
+	// Start an async completion request while editable, then toggle ReadOnly(true).
+	h.Focus("root/ed")
+	if completeCalls != 1 {
+		t.Fatalf("completeCalls=%d, want 1", completeCalls)
+	}
+	update(h, root, func() { readOnly = true })
+	select {
+	case <-asyncDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("async completion task was not cancelled when switching Editor to ReadOnly")
+	}
+	close(releaseAsync)
+	noErrors(t, h)
+
+	// Ctrl-Space must not trigger completion or swallow key before OnKeyDown.
+	must(t, h.Press("ctrl-space"))
+	if completeCalls != 1 || keyDownSeen != 1 {
+		t.Fatalf("readonly Ctrl-Space: completeCalls=%d keyDownSeen=%d, want 1/1", completeCalls, keyDownSeen)
+	}
+	// Shift-Enter must not insert newline; Enter still submits.
+	must(t, h.Press("shift-enter"))
+	if val != "alpha beta" {
+		t.Fatalf("readonly Shift-Enter modified text: %q", val)
+	}
+	must(t, h.Press("enter"))
+	if submitted != 1 {
+		t.Fatalf("readonly Enter submit count=%d, want 1", submitted)
+	}
+	// Select all and copy still work while decorations remain intact.
+	must(t, h.Press("mod-a"))
+	must(t, h.Press("mod-c"))
+	if clip, ok := h.app.readClipboard(); !ok || clip != "alpha beta" {
+		t.Fatalf("readonly copy got %q (ok=%v)", clip, ok)
+	}
+	h.do(func() {
+		n := h.w.presented.byID.get("root/ed")
+		if decos := h.w.editorDecorations(n, val); len(decos) == 0 {
+			t.Fatal("readonly Editor lost decorations")
+		}
+	})
+}
+
+func TestTextAreaMaxRowsAutoGrowth(t *testing.T) {
+	val := "one"
+	maxRows := 3
+	fixedH := float32(0)
+	root := newView(func(*Cx) Element {
+		area := TextArea("area", val).Width(160).Rows(1).MaxRows(maxRows).OnChange(func(_ *Cx, s string) { val = s })
+		if fixedH > 0 {
+			area.Height(fixedH)
+		}
+		return Div().ID("root").Column().AlignItems(Start).Child(area)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 260, verifyIncremental: true})
+	defer h.Close()
+
+	height := func() float32 { return h.Find("root/area").Bounds[3] }
+	h1 := height()
+
+	update(h, root, func() { val = "one\ntwo" })
+	h2 := height()
+	if !(h2 > h1) {
+		t.Fatalf("expected auto-growth from 1 to 2 rows: %.1f -> %.1f", h1, h2)
+	}
+
+	update(h, root, func() { val = "1\n2\n3\n4\n5\n6" })
+	h3 := height()
+	if !(h3 > h2) {
+		t.Fatalf("expected auto-growth to MaxRows(3): %.1f -> %.1f", h2, h3)
+	}
+	h.do(func() {
+		if n := h.w.presented.byID.get("root/area"); n.scrollMax.Y <= 0 {
+			t.Fatalf("expected vertical scroll range past MaxRows(3), got %v", n.scrollMax.Y)
+		}
+	})
+
+	update(h, root, func() { val = "one" })
+	if got := height(); got != h1 {
+		t.Fatalf("expected shrink back to Rows(1): %.1f, want %.1f", got, h1)
+	}
+
+	// MaxRows <= Rows disables auto-growth.
+	update(h, root, func() { maxRows = 1; val = "1\n2\n3\n4" })
+	if got := height(); got != h1 {
+		t.Fatalf("expected disabled auto-growth height %.1f, got %.1f", h1, got)
+	}
+
+	// Explicit fixed Height skips row measurement and clears cached rows.
+	update(h, root, func() { maxRows = 4; fixedH = 88 })
+	if got := height(); got != 88 {
+		t.Fatalf("fixed Height got %.1f, want 88", got)
+	}
+	h.do(func() {
+		if st := h.w.states["root/area"]; st != nil && st.area != nil && st.area.rowsValid {
+			t.Fatal("explicit fixed Height should not retain cached auto-growth rows")
+		}
+	})
+}

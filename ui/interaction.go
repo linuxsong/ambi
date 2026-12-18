@@ -1249,6 +1249,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		return plan
 
 	case retireDeactivate:
+		w.app.resetKillAppend()
 		w.interact.areaDrag = areaSelectionDrag{}
 		w.interact.wheelScrolled = false
 		w.clearTitleBarGesture()

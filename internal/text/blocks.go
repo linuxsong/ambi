@@ -474,6 +474,13 @@ func (b *Blocks) IndexAt(x, y float32, shift func(*Line) float32) (int, Affinity
 // the first line and to its end below the last.
 func (b *Blocks) Vertical(i int, a Affinity, dir int, shift func(*Line) float32) (int, Affinity) {
 	x, _ := b.Caret(i, a, shift)
+	return b.VerticalAt(i, a, dir, x, shift)
+}
+
+// VerticalAt moves the caret at byte offset i with affinity a by dir lines
+// toward the preserved horizontal target x (physical px): to the start of the
+// text above the first line and to its end below the last.
+func (b *Blocks) VerticalAt(i int, a Affinity, dir int, x float32, shift func(*Line) float32) (int, Affinity) {
 	k, li, virtual := b.LineOf(i, a)
 	if virtual {
 		li = len(b.paras[k].p.Lines)

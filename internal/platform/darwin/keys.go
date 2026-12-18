@@ -148,49 +148,60 @@ func printableText(s string) string {
 	return b.String()
 }
 
-// commandKeys maps the text-system commands an input context sends with
-// doCommandBySelector: to the ui key chord with the same meaning on macOS.
+// commandKeys maps text-system selectors from doCommandBySelector: to the
+// corresponding platform key event and optional EditCommand. Visual-line
+// selectors keep plain ModCmd chords; paragraph and Emacs selectors carry an
+// explicit EditCommand so they never collide with visual-line or scroll-only
+// PageUp/PageDown keys.
 var commandKeys = func() map[string]platform.KeyEvent {
-	const alt, cmd, shift = platform.ModAlt, platform.ModCmd, platform.ModShift
+	const alt, cmd, ctrl, shift = platform.ModAlt, platform.ModCmd, platform.ModCtrl, platform.ModShift
 	m := map[string]platform.KeyEvent{
 		"deleteBackward:": {Key: "backspace"},
 		"deleteBackwardByDecomposingPreviousCharacter:": {Key: "backspace"},
-		"deleteForward:":                {Key: "delete"},
-		"deleteWordBackward:":           {Key: "backspace", Mods: alt},
-		"deleteWordForward:":            {Key: "delete", Mods: alt},
-		"deleteToBeginningOfLine:":      {Key: "backspace", Mods: cmd},
-		"deleteToBeginningOfParagraph:": {Key: "backspace", Mods: cmd},
-		"deleteToEndOfLine:":            {Key: "delete", Mods: cmd},
-		"deleteToEndOfParagraph:":       {Key: "delete", Mods: cmd},
-		"insertNewline:":                {Key: "enter"},
-		"insertTab:":                    {Key: "tab"},
-		"insertBacktab:":                {Key: "tab", Mods: shift},
-		"cancelOperation:":              {Key: "escape"},
+		"deleteForward:":                    {Key: "delete"},
+		"deleteWordBackward:":               {Key: "backspace", Mods: alt},
+		"deleteWordForward:":                {Key: "delete", Mods: alt},
+		"deleteToBeginningOfLine:":          {Key: "backspace", Mods: cmd},
+		"deleteToBeginningOfParagraph:":     {Key: "backspace", Mods: cmd},
+		"deleteToEndOfLine:":                {Key: "delete", Mods: cmd},
+		"deleteToEndOfParagraph:":           {Key: "delete", Mods: cmd, Command: platform.EditCommandKillToParagraphEnd},
+		"insertNewline:":                    {Key: "enter"},
+		"insertNewlineIgnoringFieldEditor:": {Key: "o", Mods: ctrl, Command: platform.EditCommandOpenLine},
+		"insertTab:":                        {Key: "tab"},
+		"insertBacktab:":                    {Key: "tab", Mods: shift},
+		"cancelOperation:":                  {Key: "escape"},
+		"yank:":                             {Key: "y", Mods: ctrl, Command: platform.EditCommandYank},
+		"transpose:":                        {Key: "t", Mods: ctrl, Command: platform.EditCommandTranspose},
+		"centerSelectionInVisibleArea:":     {Key: "l", Mods: ctrl, Command: platform.EditCommandCenterSelection},
 		// Option-Escape and F5: the ui's explicit completion trigger.
-		"complete:": {Key: "space", Mods: platform.ModCtrl},
+		"complete:": {Key: "space", Mods: ctrl},
 	}
 	moves := []struct {
-		names []string
-		key   string
-		mods  platform.Modifiers
+		names     []string
+		key       string
+		mods      platform.Modifiers
+		cmd       platform.EditCommand
+		selectCmd platform.EditCommand
 	}{
-		{[]string{"moveLeft", "moveBackward"}, "left", 0},
-		{[]string{"moveRight", "moveForward"}, "right", 0},
-		{[]string{"moveUp"}, "up", 0},
-		{[]string{"moveDown"}, "down", 0},
-		{[]string{"moveWordLeft", "moveWordBackward"}, "left", alt},
-		{[]string{"moveWordRight", "moveWordForward"}, "right", alt},
-		{[]string{"moveToBeginningOfLine", "moveToLeftEndOfLine", "moveToBeginningOfParagraph"}, "left", cmd},
-		{[]string{"moveToEndOfLine", "moveToRightEndOfLine", "moveToEndOfParagraph"}, "right", cmd},
-		{[]string{"moveToBeginningOfDocument"}, "up", cmd},
-		{[]string{"moveToEndOfDocument"}, "down", cmd},
-		{[]string{"pageUp"}, "pageup", 0},
-		{[]string{"pageDown"}, "pagedown", 0},
+		{names: []string{"moveLeft", "moveBackward"}, key: "left"},
+		{names: []string{"moveRight", "moveForward"}, key: "right"},
+		{names: []string{"moveUp"}, key: "up"},
+		{names: []string{"moveDown"}, key: "down"},
+		{names: []string{"moveWordLeft", "moveWordBackward"}, key: "left", mods: alt},
+		{names: []string{"moveWordRight", "moveWordForward"}, key: "right", mods: alt},
+		{names: []string{"moveToBeginningOfLine", "moveToLeftEndOfLine"}, key: "left", mods: cmd},
+		{names: []string{"moveToEndOfLine", "moveToRightEndOfLine"}, key: "right", mods: cmd},
+		{names: []string{"moveToBeginningOfParagraph"}, key: "left", mods: cmd, cmd: platform.EditCommandParagraphStart, selectCmd: platform.EditCommandParagraphStartSelect},
+		{names: []string{"moveToEndOfParagraph"}, key: "right", mods: cmd, cmd: platform.EditCommandParagraphEnd, selectCmd: platform.EditCommandParagraphEndSelect},
+		{names: []string{"moveToBeginningOfDocument"}, key: "up", mods: cmd},
+		{names: []string{"moveToEndOfDocument"}, key: "down", mods: cmd},
+		{names: []string{"pageUp"}, key: "pageup", cmd: platform.EditCommandPageUpMove, selectCmd: platform.EditCommandPageUpSelect},
+		{names: []string{"pageDown"}, key: "pagedown", cmd: platform.EditCommandPageDownMove, selectCmd: platform.EditCommandPageDownSelect},
 	}
 	for _, mv := range moves {
 		for _, name := range mv.names {
-			m[name+":"] = platform.KeyEvent{Key: mv.key, Mods: mv.mods}
-			m[name+"AndModifySelection:"] = platform.KeyEvent{Key: mv.key, Mods: mv.mods | shift}
+			m[name+":"] = platform.KeyEvent{Key: mv.key, Mods: mv.mods, Command: mv.cmd}
+			m[name+"AndModifySelection:"] = platform.KeyEvent{Key: mv.key, Mods: mv.mods | shift, Command: mv.selectCmd}
 		}
 	}
 	return m
@@ -198,20 +209,22 @@ var commandKeys = func() map[string]platform.KeyEvent {
 
 // commandKey returns the key-down a self-drawn field reports for a
 // text-system command (doCommandBySelector:), given the key-down that
-// produced it, if any (raw). The key goes to the ui as typed (Shift-Return,
-// Option-Left, Escape ...) unless it was typed with Control: those are the
-// Emacs-style bindings (Control-A is moveToBeginningOfParagraph:), which
-// become the macOS chord with the same meaning. Commands without a key
-// event map the same way. complete: (Option-Escape, F5) is the ui's
-// explicit completion trigger, Control-Space. ok is false when a command
-// without a key event has no chord.
+// produced it, if any (raw). Selectors carrying an explicit EditCommand,
+// complete:, commands without a key event, and Control chords always use the
+// mapped event so custom bindings and Option-PageUp/Down retain their command
+// semantics. Other key-downs go to the ui as typed (Shift-Return, Option-Left,
+// Escape ...). ok is false when an unmapped command has no key event.
 func commandKey(name string, raw *platform.KeyEvent) (platform.KeyEvent, bool) {
 	e, mapped := commandKeys[name]
-	if raw != nil && name != "complete:" && (raw.Mods&platform.ModCtrl == 0 || !mapped) {
-		return *raw, true
-	}
 	if !mapped {
+		if raw != nil {
+			return *raw, true
+		}
 		return platform.KeyEvent{}, false
+	}
+	useMapped := raw == nil || name == "complete:" || e.Command != platform.EditCommandNone || raw.Mods&platform.ModCtrl != 0
+	if !useMapped {
+		return *raw, true
 	}
 	e.Down = true
 	if raw != nil {

@@ -392,7 +392,7 @@ func (w *windowRuntime) commitAreas(f *frame) {
 			continue
 		}
 		st.area.candidateRows = false
-		if ed := n.tf.editor; st.area.rowsValid && (ed == nil || ed.maxRows <= max(1, n.tf.rows) || w.resolvedFieldText(n) == "") {
+		if st.area.rowsValid && (n.tf.maxRows <= max(1, n.tf.rows) || n.style.height.kind == lenPx || w.resolvedFieldText(n) == "") {
 			st.area.rowsValid, st.area.rowsText, st.area.rowsSegs = false, "", nil
 		}
 		kept = append(kept, id)

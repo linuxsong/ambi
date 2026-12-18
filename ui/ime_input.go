@@ -87,6 +87,7 @@ func (w *windowRuntime) textInputBody(s string) {
 		return
 	}
 	prev := ed.text
+	w.app.resetKillAppend()
 	ed.record(editTyping)
 	ed.insert(s)
 	w.fieldChanged(fn, ed)

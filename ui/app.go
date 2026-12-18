@@ -242,9 +242,11 @@ type App struct {
 	// Clipboard (clipboard.go): clipMem is the headless clipboard,
 	// clipLast what this app last wrote, clipWork the image encodes and
 	// decodes in flight, which keep the windows busy.
-	clipMem  *memClipboard
-	clipLast DataPackage
-	clipWork atomic.Int32
+	clipMem    *memClipboard
+	clipLast   DataPackage
+	clipWork   atomic.Int32
+	killBuf    string // app-wide Emacs kill buffer, separate from the clipboard
+	killAppend bool
 
 	imagePaths imagePathBases
 	imageHTTP  ImageHTTPOptions

@@ -384,7 +384,7 @@ func (f *frame) subtreeMayHaveSemantics(n *node) bool {
 				continue
 			}
 			switch p.role {
-			case RoleButton, RoleCheckbox, RoleRadio, RoleCell, RoleGridCell, RoleColumnHeader, RoleHeading, RoleTreeItem:
+			case RoleButton, RoleCheckbox, RoleRadio, RoleCell, RoleGridCell, RoleColumnHeader, RoleHeading, RoleTreeItem, RoleOption:
 				return true
 			case RoleRow:
 				if p.attrs != nil && p.attrs.row {

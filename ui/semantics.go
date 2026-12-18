@@ -100,14 +100,11 @@ func (s *semBuilder) build(f *frame, focus string) semEntry {
 		f.metricCount(metricSemanticNodes, 1)
 	}
 	s.f = f
+	s.popupHost, s.popupActiveID = nil, ""
 	if f.paintDyn != nil && len(f.paintDyn.zeroOpacity) > 0 {
-		if s.dynOpacityPath == nil {
-			s.dynOpacityPath = make(map[*node]bool, len(f.paintDyn.zeroOpacity)*4)
-		}
+		hint := len(f.paintDyn.zeroOpacity) * 4
 		for n := range f.paintDyn.zeroOpacity {
-			for p := n; p != nil && !s.dynOpacityPath[p]; p = f.parent(p) {
-				s.dynOpacityPath[p] = true
-			}
+			s.markBypassPath(n, hint)
 		}
 	}
 	focus = f.effectiveFocus(focus)
@@ -123,6 +120,8 @@ func (s *semBuilder) build(f *frame, focus string) semEntry {
 			// record the focus.
 			clear(s.path)
 			s.path, s.uncached = s.path[:0], true // for this build
+		} else {
+			s.resolvePopupHost()
 		}
 	}
 	root := &agent.Node{Role: string(RoleWindow), Bounds: [4]float32{0, 0, f.width, f.height}}
@@ -131,9 +130,9 @@ func (s *semBuilder) build(f *frame, focus string) semEntry {
 	clear(s.stack[:s.high])
 	clear(s.path)
 	s.stack, s.path, s.uncached = s.stack[:0], s.path[:0], uncached
-	s.f, s.states = nil, nil
-	if len(s.dynOpacityPath) > 0 {
-		clear(s.dynOpacityPath)
+	s.f, s.states, s.popupHost, s.popupActiveID = nil, nil, nil, ""
+	if len(s.bypassPath) > 0 {
+		clear(s.bypassPath)
 	}
 	return e
 }
@@ -173,8 +172,10 @@ type semBuilder struct {
 	labelScope semLabelScope
 	// ax builds accessibility nodes too; an output without them is not
 	// reused (nor replaced: outputs are written once).
-	ax             bool
-	dynOpacityPath map[*node]bool
+	ax            bool
+	bypassPath    map[*node]bool
+	popupHost     *node
+	popupActiveID string
 	// stack holds the children of the semantic nodes being built; high is
 	// its greatest length.
 	stack []semEntry
@@ -220,7 +221,7 @@ func (s *semBuilder) out(n *node, depth int) *semOut {
 		key = s.focus
 	}
 	o := n.sem
-	bypass := len(s.dynOpacityPath) > 0 && s.dynOpacityPath[n]
+	bypass := len(s.bypassPath) > 0 && s.bypassPath[n]
 	if o != nil && !s.uncached && !bypass && (o == semNone || o.focus == key && (o.ax || !s.ax)) {
 		return o
 	}
@@ -343,8 +344,11 @@ func (s *semBuilder) compute(n *node, depth int, key string) *semOut {
 	activeDescendant := ""
 	if n.tf != nil && n.tf.combo != nil {
 		activeDescendant = n.tf.combo.activeDescendant
-	} else if sn.Focused && n.list != nil && n.list.grid == nil && n.list.selectable {
+	} else if sn.Focused && n.list != nil && !n.list.popupMode && n.list.grid == nil && n.list.selectable {
 		activeDescendant = activeCollectionDescendant(n.list, s.stack[start:])
+	}
+	if activeDescendant == "" && s.popupHost == n && sn.Focused {
+		activeDescendant = s.popupActiveID
 	}
 	o := &semOut{focus: key, ax: s.ax}
 	var flags axSemanticFlags
@@ -395,7 +399,7 @@ func (s *semBuilder) compute(n *node, depth int, key string) *semOut {
 // outputs are the ones it holds.
 func (s *semBuilder) scrollKids(n *node, depth int, key string) *semKids {
 	var st *elemState
-	if s.states != nil && !s.uncached && !s.dynOpacityPath[n] {
+	if s.states != nil && !s.uncached && !s.bypassPath[n] {
 		st = s.states[n.id]
 	}
 	if st != nil && st.scroller != nil {
@@ -512,7 +516,7 @@ func (s *semBuilder) control(n *node) *agent.Node {
 		Focused:  n.id != "" && n.id == s.focus,
 		Selected: n.selected,
 	}
-	if !n.hasLabel && (role == RoleButton || role == RoleCheckbox || role == RoleRadio || role == RoleCell || role == RoleGridCell || role == RoleColumnHeader || role == RoleHeading || role == RoleTreeItem || role == RoleRow && n.attrs != nil && n.attrs.row) {
+	if !n.hasLabel && (role == RoleButton || role == RoleCheckbox || role == RoleRadio || role == RoleCell || role == RoleGridCell || role == RoleColumnHeader || role == RoleHeading || role == RoleTreeItem || role == RoleOption || role == RoleRow && n.attrs != nil && n.attrs.row) {
 		// A label made of private text is private itself.
 		sn.Label, sn.Private = s.collectText(n)
 	}
@@ -1081,6 +1085,95 @@ func activeCollectionDescendant(l *listSpec, kids []semEntry) string {
 			return ""
 		}
 		sole = k.n.ID
+	}
+	return sole
+}
+
+func (s *semBuilder) markBypassPath(n *node, hint int) {
+	if s.bypassPath == nil {
+		s.bypassPath = make(map[*node]bool, max(4, hint))
+	}
+	for p := n; p != nil && !s.bypassPath[p]; p = s.f.parent(p) {
+		s.bypassPath[p] = true
+	}
+}
+
+func (f *frame) semanticNodeVisible(n *node) bool {
+	return n != nil && !n.isHidden() && !f.opacityZero(n) && (n.attrs == nil || n.attrs.exposure != semanticHidden)
+}
+
+func (s *semBuilder) resolvePopupHost() {
+	f := s.f
+	if len(s.path) == 0 || len(f.root.children) <= 1 {
+		return
+	}
+	focusNode := s.path[len(s.path)-1]
+	for i := len(f.root.children) - 1; i >= 1; i-- {
+		layer := f.root.children[i]
+		if !f.semanticNodeVisible(layer) || layer.layer == nil || layer.layer.passThrough {
+			continue
+		}
+		if activeID := f.matchPopupListActiveID(layer, layer, focusNode); activeID != "" {
+			s.popupHost, s.popupActiveID = focusNode, activeID
+			s.markBypassPath(focusNode, len(s.path))
+			return
+		}
+	}
+}
+
+func (f *frame) matchPopupListActiveID(layer, n, focusNode *node) string {
+	if !f.semanticNodeVisible(n) || n.presentational || (n != layer && n.layer != nil) {
+		return ""
+	}
+	if l := n.list; l != nil && l.popupMode && f.popupListOwnedBy(layer, n, focusNode, false) {
+		if id := f.popupListActiveID(n); id != "" {
+			return id
+		}
+	}
+	for _, c := range n.children {
+		if id := f.matchPopupListActiveID(layer, c, focusNode); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func (f *frame) popupListActiveID(listNode *node) string {
+	l := listNode.list
+	if l == nil || !l.popupMode || l.grid != nil || (!l.selectable && l.selected < 0) || len(listNode.children) == 0 {
+		return ""
+	}
+	rows := listNode.children[0].children
+	target := l.selected
+	if l.multi != nil {
+		target = l.cursorRow
+	}
+	if target >= 0 {
+		if l.isHeaderRow(target) {
+			return ""
+		}
+		for _, rn := range rows {
+			if !f.semanticNodeVisible(rn) || rn.attrs == nil || !rn.attrs.row {
+				continue
+			}
+			if rn.attrs.index == target {
+				return rn.id
+			}
+		}
+		return ""
+	}
+	if l.multi == nil || l.multi.s.cursor != "" {
+		return ""
+	}
+	sole := ""
+	for _, rn := range rows {
+		if !f.semanticNodeVisible(rn) || rn.attrs == nil || !rn.attrs.row || !rn.selected || rn.id == "" {
+			continue
+		}
+		if sole != "" {
+			return ""
+		}
+		sole = rn.id
 	}
 	return sole
 }

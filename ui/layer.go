@@ -297,7 +297,7 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			if L.el.sheetEdge != 0 && L.el.scrim && len(root.children) == 1 {
 				focusHost = root.children[0]
 			}
-			if (L.el.popover || L.el.sheetEdge != 0) && focusHost.id != "" && !hasFocusableDescendant(focusHost) {
+			if (L.el.popover || L.el.sheetEdge != 0) && focusHost.id != "" && !hasFocusableDescendant(focusHost) && !hasPopupModeList(focusHost) {
 				focusHost.focusable = true
 			}
 			rootTheme := b.f.effectiveRootTheme(nil)
@@ -436,14 +436,16 @@ func (b *builder) buildLayers(win *node, final bool) error {
 	return nil
 }
 
-// Measure variable-height rows while this layer's layout tree is current.
-// The frame's remaining layout passes rebuild the virtual row window.
+// Measure variable-height rows and synchronize layer list viewports while this
+// layer's layout tree is current. Remaining passes rebuild the virtual row window.
 func (b *builder) measureLayerLists(start int, final bool) {
 	for _, l := range b.lists[start:] {
-		if l.list.rows == nil || l.isHidden() {
+		if l.isHidden() || l.list.grid != nil {
 			continue
 		}
-		b.measureRows(l)
+		if l.list.rows != nil {
+			b.measureRows(l)
+		}
 		st, vp := b.state(l.id), l.viewport(b.scale)
 		if absDiff(st.viewport.Height, vp.Height) > 0.5 || absDiff(st.viewport.Width, vp.Width) > 0.5 {
 			st.setViewport(vp)
@@ -743,4 +745,79 @@ func (w *windowRuntime) dismissAllLayersWhile(keepGoing func() bool) bool {
 		}
 	}
 	return dismissed
+}
+
+func hasPopupModeList(n *node) bool {
+	if n == nil || n.isHidden() {
+		return false
+	}
+	if n.list != nil && n.list.popupMode {
+		return true
+	}
+	for _, c := range n.children {
+		if c.layer == nil && hasPopupModeList(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPopupInputOwner(n *node) bool {
+	return n.kind == kindTextField || n.role == RoleComboBox || n.role == RoleSearchBox
+}
+
+func (f *frame) sameLayerContains(layer, n *node) bool {
+	for p := n; p != nil; p = f.parent(p) {
+		if p == layer {
+			return true
+		}
+		if p.layer != nil {
+			return false
+		}
+	}
+	return false
+}
+
+// enclosingPopupList returns the enclosing popup-mode list and its overlay
+// layer root for hit, stopping at the layer boundary.
+func (f *frame) enclosingPopupList(hit *node) (listNode, layerNode *node) {
+	var list *node
+	for n := hit; n != nil; n = f.parent(n) {
+		if list == nil && n.list != nil && n.list.popupMode {
+			list = n
+		}
+		if n.layer != nil {
+			if list != nil {
+				return list, n
+			}
+			return nil, nil
+		}
+	}
+	return nil, nil
+}
+
+// popupListOwnedBy reports whether focusNode owns the popup-mode list inside
+// layer. When includeLayerControls is true, any focused control on the same
+// layer (such as a sibling search field or filter button) qualifies as an owner
+// so pointer presses inside the list preserve focus.
+func (f *frame) popupListOwnedBy(layer, listNode, focusNode *node, includeLayerControls bool) bool {
+	if layer == nil || layer.layer == nil || listNode == nil || listNode.list == nil || focusNode == nil {
+		return false
+	}
+	if ownerID := listNode.list.popupOwner; ownerID != "" {
+		return focusNode.id == ownerID
+	}
+	if f.sameLayerContains(layer, focusNode) {
+		return includeLayerControls || isPopupInputOwner(focusNode)
+	}
+	a := layer.layer
+	if trigger := f.layerTrigger(a); trigger != nil {
+		return f.contains(trigger, focusNode)
+	}
+	if a.at == nil && a.anchorRect == nil && a.sheetEdge == 0 {
+		if anchor := f.parent(layer); anchor != nil && anchor != f.root {
+			return f.contains(anchor, focusNode)
+		}
+	}
+	return false
 }

@@ -287,7 +287,7 @@ func (n *node) semanticFocusable() bool {
 		return true
 	}
 	l, _ := n.collectionItem()
-	return l != nil && (l.grid != nil || l.selectable || l.activate != nil)
+	return l != nil && !l.popupMode && (l.grid != nil || l.selectable || l.activate != nil)
 }
 
 // pressable reports the Agent/AX default action. A gridcell without

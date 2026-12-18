@@ -23,6 +23,8 @@ var roles = map[string]role{
 	"paragraph":        roleParagraph,
 	"blockquote":       roleBlockquote,
 	"code":             roleCode,
+	"listbox":          roleListBox,
+	"option":           roleListBoxOption,
 	"listitem":         roleListItem,
 	"tree":             roleTree,
 	"treeitem":         roleTreeItem,

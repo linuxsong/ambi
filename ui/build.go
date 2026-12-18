@@ -2648,7 +2648,11 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 		}
 		row.attrs().index = i
 	} else {
-		row = Div().ID(key).Column().Absolute().Left(0).Right(0).Role(RoleRow).Child(el)
+		rowRole := RoleRow
+		if n.role == RoleListBox {
+			rowRole = RoleOption
+		}
+		row = Div().ID(key).Column().Absolute().Left(0).Right(0).Role(rowRole).Child(el)
 	}
 	if fl.reverse {
 		row.Bottom(spec.rowTop(i))
@@ -2708,7 +2712,9 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 			}
 			row.selectRow = spec.selectable
 			row.OnClick(func(cx *Cx) {
-				cx.Focus(spec.id)
+				if !spec.popupMode {
+					cx.Focus(spec.id)
+				}
 				s := spec.liveInput()
 				if at := s.indexOf(key, i); at >= 0 && !s.isHeaderRow(at) {
 					s.click(cx, at)

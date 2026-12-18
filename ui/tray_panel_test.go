@@ -288,9 +288,9 @@ func TestTrayPanelStatePreservationAndCleanReset(t *testing.T) {
 	pw.do(func() {
 		scrollBefore = pw.rt().states["root/list"].scroll.Y
 		pw.rt().preeditInput("nihao", 5)
-		pw.rt().capture = "root/hold"
+		pw.rt().interact.primary.gesture.id = "root/hold"
 		pw.rt().state("root/hold").setPressed(true)
-		pw.rt().dnd = &dndState{src: "root/hold", active: true}
+		pw.rt().interact.dnd = &dndState{src: "root/hold", active: true}
 	})
 	if scrollBefore <= 0 {
 		t.Fatalf("expected non-zero scrollY, got %v", scrollBefore)
@@ -304,11 +304,11 @@ func TestTrayPanelStatePreservationAndCleanReset(t *testing.T) {
 		if rt.composing || rt.preedit != "" {
 			t.Errorf("preedit not cleared on close: composing=%v preedit=%q", rt.composing, rt.preedit)
 		}
-		if rt.capture != "" || rt.states["root/hold"].pressed {
-			t.Errorf("capture/pressed not cleared on close: capture=%q", rt.capture)
+		if rt.captureID() != "" || rt.states["root/hold"].pressed {
+			t.Errorf("capture/pressed not cleared on close: capture=%q", rt.captureID())
 		}
-		if rt.dnd != nil {
-			t.Errorf("dnd not cleared on close: %+v", rt.dnd)
+		if rt.interact.dnd != nil {
+			t.Errorf("dnd not cleared on close: %+v", rt.interact.dnd)
 		}
 	})
 	if popOpen || popDismisses != 1 || pw.Find("root/details") != nil {
@@ -3211,7 +3211,7 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 		}
 		// Start drag capture on dragger.
 		rt.capturePress(dragNode)
-		rt.dragStart = dragNode.bounds.Center()
+		rt.interact.primary.gesture.dragStart = dragNode.bounds.Center()
 		rt.drag(dragNode, DragStart, dragNode.bounds.Center())
 		// Scroll to arm auto-hide scrollbar timer.
 		listNode := rt.presented.byID.get("root/list")
@@ -3237,12 +3237,12 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 		if !slices.Equal(dragPhases, []DragPhase{DragStart, DragEnd}) {
 			t.Fatalf("onDrag phases = %v, want [DragStart DragEnd]", dragPhases)
 		}
-		if leaveCalls != 1 || rt.states["root/hoverer"].hovered || len(rt.hoverChain) != 0 || rt.tipCandidate != "" {
+		if leaveCalls != 1 || rt.states["root/hoverer"].hovered || len(rt.interact.hover.chain) != 0 || rt.tipCandidate != "" {
 			t.Fatalf("hover/tooltip not cleanly reset: leaveCalls=%d hovered=%v chain=%v tipCandidate=%q",
-				leaveCalls, rt.states["root/hoverer"].hovered, rt.hoverChain, rt.tipCandidate)
+				leaveCalls, rt.states["root/hoverer"].hovered, rt.interact.hover.chain, rt.tipCandidate)
 		}
-		if rt.capture != "" || rt.states["root/dragger"].pressed {
-			t.Fatalf("capture not cleared: capture=%q pressed=%v", rt.capture, rt.states["root/dragger"].pressed)
+		if rt.captureID() != "" || rt.states["root/dragger"].pressed {
+			t.Fatalf("capture not cleared: capture=%q pressed=%v", rt.captureID(), rt.states["root/dragger"].pressed)
 		}
 		if popOpen {
 			t.Fatal("popover not dismissed during close")
@@ -3339,7 +3339,7 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 			case "OnDragEnd":
 				dn := rt.presented.byID.get("root/dragger")
 				rt.capturePress(dn)
-				rt.dragStart = dn.bounds.Center()
+				rt.interact.primary.gesture.dragStart = dn.bounds.Center()
 				rt.drag(dn, DragStart, dn.bounds.Center())
 			}
 
@@ -3625,9 +3625,9 @@ func TestTrayPanelPrepareFitAndShowReentryGuards(t *testing.T) {
 		if !closedInCallback {
 			t.Fatal("OnSizeChange callback did not fire during open-state prepareFitBeforeShow")
 		}
-		if tr.PanelOpen() || !rt.hidden || !rt.platHidden || rt.needsFrame || rt.lastTextInput.active || rt.pendingTrayClose {
-			t.Fatalf("panel state broken after ClosePanel in prepareFitBeforeShow: open=%v hidden=%v platHidden=%v needsFrame=%v textInput=%v pendingClose=%v",
-				tr.PanelOpen(), rt.hidden, rt.platHidden, rt.needsFrame, rt.lastTextInput.active, rt.pendingTrayClose)
+		if tr.PanelOpen() || !rt.hidden || !rt.platHidden || rt.needsFrame || rt.lastTextInput.active || tr.panel.pendingClose != nil {
+			t.Fatalf("panel state broken after ClosePanel in prepareFitBeforeShow: open=%v hidden=%v platHidden=%v needsFrame=%v textInput=%v pendingClose=%+v",
+				tr.PanelOpen(), rt.hidden, rt.platHidden, rt.needsFrame, rt.lastTextInput.active, tr.panel.pendingClose)
 		}
 		if len(fp.shows) != 0 {
 			t.Fatalf("openAt called ShowAtTray after prepareFitBeforeShow closed panel: shows=%d", len(fp.shows))
@@ -4090,9 +4090,9 @@ func TestTrayPanelPrepareFitAndShowReentryGuards(t *testing.T) {
 		})
 		rt.produceFrame(true)
 
-		if !closedInScroll || tr.PanelOpen() || rt.pendingTrayClose || rt.needsFrame {
-			t.Fatalf("post-deferred-close state invalid: closedInScroll=%v open=%v pending=%v needsFrame=%v",
-				closedInScroll, tr.PanelOpen(), rt.pendingTrayClose, rt.needsFrame)
+		if !closedInScroll || tr.PanelOpen() || tr.panel.pendingClose != nil || rt.needsFrame {
+			t.Fatalf("post-deferred-close state invalid: closedInScroll=%v open=%v pending=%+v needsFrame=%v",
+				closedInScroll, tr.PanelOpen(), tr.panel.pendingClose, rt.needsFrame)
 		}
 		if popOpen || popDismisses != 1 || rt.presented.byID.get("root/pop") != nil {
 			t.Fatalf("popover became ghost layer after close during produceFrame: popOpen=%v dismisses=%d presentedPop=%v",
@@ -4198,9 +4198,9 @@ func TestTrayPanelPrepareFitAndShowReentryGuards(t *testing.T) {
 		})
 		rt.produceFrame(true)
 
-		if !bounced || !tr.PanelOpen() || rt.hidden || rt.platHidden || rt.pendingTrayClose {
-			t.Fatalf("close-then-reopen during produceFrame left wrong state: bounced=%v open=%v hidden=%v platHidden=%v pending=%v",
-				bounced, tr.PanelOpen(), rt.hidden, rt.platHidden, rt.pendingTrayClose)
+		if !bounced || !tr.PanelOpen() || rt.hidden || rt.platHidden || tr.panel.pendingClose != nil {
+			t.Fatalf("close-then-reopen during produceFrame left wrong state: bounced=%v open=%v hidden=%v platHidden=%v pending=%+v",
+				bounced, tr.PanelOpen(), rt.hidden, rt.platHidden, tr.panel.pendingClose)
 		}
 		if !popOpen || popDismisses != 0 {
 			t.Fatalf("deferred close was not cancelled after immediate reopen: popOpen=%v dismisses=%d",

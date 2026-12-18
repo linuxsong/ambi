@@ -1971,20 +1971,25 @@ func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
 	}
 	var mu sync.Mutex
 	active := make(map[*scratch]trackedT3, 64)
-	mainWorkers := make(map[*scratch]int, 32)
 	var prepMain, prepClip, putTotal, maxLive int
 	var errList []string
 
+	// Hold the first two workers at their one-time main-scratch preparation so a
+	// single fast worker cannot drain all 64 tiles before a peer starts.
+	entryBarrier := newParSyncBarrier(2)
+	defer entryBarrier.cancel()
+
 	defer func() { testParScratchHook = nil }()
 	testParScratchHook = func(stage parScratchStage, sc *scratch, isClip bool, _ int32) {
+		waitEntry := false
 		mu.Lock()
-		defer mu.Unlock()
 		switch stage {
 		case parStageAfterPrepare:
 			if isClip {
 				prepClip++
 			} else {
 				prepMain++
+				waitEntry = prepMain <= 2
 			}
 			active[sc] = trackedT3{
 				bytes: scratchCapBytes(sc),
@@ -1996,10 +2001,6 @@ func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
 			}
 			if sum > maxLive {
 				maxLive = sum
-			}
-		case parStageBeforeTile:
-			if !isClip {
-				mainWorkers[sc]++
 			}
 		case parStageAfterTile:
 			cur := snapshotScratchFields(sc)
@@ -2017,6 +2018,12 @@ func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
 			delete(active, sc)
 			putTotal++
 		}
+		mu.Unlock()
+		if waitEntry && !entryBarrier.await(5*time.Second, nil) {
+			mu.Lock()
+			errList = append(errList, "T3 parallel entry barrier timed out")
+			mu.Unlock()
+		}
 	}
 
 	parPix := make(map[image.Point][]byte, 64)
@@ -2028,11 +2035,10 @@ func TestTilesParallelT3MultiPolygonReuse(t *testing.T) {
 	if len(errList) > 0 {
 		t.Fatalf("T3 hook errors: %v", errList)
 	}
-	claimedWorkers := len(mainWorkers)
-	if nPar != 64 || claimedWorkers <= 1 || prepMain != claimedWorkers || prepClip != claimedWorkers ||
-		putTotal != 2*claimedWorkers || maxLive > maxParWorkspaceBytes {
-		t.Fatalf("T3 failed: n=%d claimedWorkers=%d prep=(%d,%d) put=%d maxLive=%d",
-			nPar, claimedWorkers, prepMain, prepClip, putTotal, maxLive)
+	if nPar != 64 || prepMain <= 1 || prepClip != prepMain ||
+		putTotal != 2*prepMain || len(active) != 0 || maxLive > maxParWorkspaceBytes {
+		t.Fatalf("T3 failed: n=%d prep=(%d,%d) put=%d active=%d maxLive=%d",
+			nPar, prepMain, prepClip, putTotal, len(active), maxLive)
 	}
 
 	runtime.GOMAXPROCS(1)

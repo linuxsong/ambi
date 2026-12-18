@@ -162,6 +162,7 @@ func TestIdleProbeSnapshotAndRecordingAllocateNothing(t *testing.T) {
 		idleProbeRecordProduceFrame()
 		idleProbeRecordWSIPresent()
 		idleProbeRecordExternal(idleExtPointer)
+		platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 	}); allocs != 0 {
 		t.Fatalf("idleProbeRecord* allocated %.2f times per run, want 0", allocs)
 	}
@@ -487,5 +488,28 @@ func TestIdleProbeTimerPostAndErrorCounters(t *testing.T) {
 	if d.TimerWakeups < 3 || d.PostWakeups < 1 || d.RuntimeErrors != 1 || idleProbeLastError() != "synthetic probe error" {
 		t.Fatalf("delta %+v, last error %q; want >=3 timer wakeups (manual, watchdog, wall clock), >=1 post, 1 error",
 			d, idleProbeLastError())
+	}
+}
+
+func TestIdleProbeRecordsPlatformFilteredExternalEvents(t *testing.T) {
+	resetIdleProbeForTest(t)
+
+	// Inactive probe ignores platform notifications.
+	platform.NoteExternalEvent(platform.ExternalEventSystemPref)
+	if got := idleProbeSnapshot().ExternalEvents; got != 0 {
+		t.Fatalf("inactive probe recorded %d external events, want 0", got)
+	}
+
+	idleProbeSetActive(true)
+	start := idleProbeSnapshot()
+	platform.NoteExternalEvent(platform.ExternalEventSystemPref)
+	platform.NoteExternalEvent(platform.ExternalEventAppLifecycle)
+	platform.NoteExternalEvent(platform.ExternalEventVisibility)
+	d := uibridge.DiffIdleProbeSnapshots(start, idleProbeSnapshot())
+
+	wantMask := uibridge.ExtEventSystemPref | uibridge.ExtEventAppLifecycle | uibridge.ExtEventVisibility
+	if d.ExternalEvents != 3 || uibridge.ExternalEventMask(d.ExternalEventMask) != wantMask {
+		t.Fatalf("delta external events = %d mask=%q, want 3 mask=%q",
+			d.ExternalEvents, d.ExternalEventNames, wantMask.String())
 	}
 }

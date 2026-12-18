@@ -184,40 +184,21 @@ type windowRuntime struct {
 	composing    bool
 	// preedit is the input method's composition in the focused self-drawn
 	// field (shown while composing), with its caret as a byte offset.
-	preedit       string
-	preeditCaret  int
-	compRevision  uint64
-	editEpochSeq  uint64
-	capture       string
-	dragStart     Point
-	areaDrag      areaSelectionDrag
-	textClick     pendingTextClick
-	textClickGen  uint64
-	suppressPress bool // the current primary press dismissed a layer from its trigger
-	linkPress     struct {
-		id string // Rich link eligible for activation on release
-		at Point
-	}
-	scrollDrag             string  // ID of a scroll container whose thumb is dragged
-	scrollGrab             float32 // pointer offset inside the thumb
-	scrollDragX            bool    // the horizontal scrollbar of scrollDrag is dragged
-	scrollbarTimer         func()  // one wake-up for the earliest idle cutoff
+	preedit                string
+	preeditCaret           int
+	compRevision           uint64
+	editEpochSeq           uint64
+	interact               interactionLedger
+	scrollbarTimer         func() // one wake-up for the earliest idle cutoff
 	scrollbarAt            time.Time
 	scrollbarVisualPending bool // a visual request that has not been presented
 	scrollbarVisualEpoch   uint64
 	scrollbarFlashes       []scrollbarFlash
-	scrollbarFlashesGen    uint64 // generation of the last frame that consumed scrollbarFlashes
-	hoverChain             []string
-	pointerPos             Point // last pointer position while inside the window
-	pointerIn              bool
-	pointerMods            Modifiers       // modifiers of the pointer event being handled
+	scrollbarFlashesGen    uint64          // generation of the last frame that consumed scrollbarFlashes
 	accessibleText         *fieldTextCache // allocated only on an accessibility text query
 	lastTextInput          textInputSyncState
 	keyCapture             bool      // the platform delivers every key (SetKeyCapture)
 	typed                  typeahead // letters typed to jump in the focused list or select
-	dnd                    *dndState // pressed or active Draggable drag
-	wheelLatch             [2]string // OnWheel element that took the trackpad scroll, pinch (wheel.go)
-	wheelScrolled          bool      // the trackpad scroll has scrolled a scroll container (wheel.go)
 	onCloseRequest         func(cx *Cx) bool
 	onClosed               func()
 	focusAsked             string // cx.Focus target, checked at the next commit
@@ -226,10 +207,7 @@ type windowRuntime struct {
 	scrollMotions          map[string]scrollMotion
 	scrollBuild            *scrollTrial
 	scrollAdvancing        bool
-	// selectUnit is what a double or triple press held in the captured
-	// field selects by.
-	selectUnit     selectUnit
-	selectionOwner string // full ID of the window's read-only text selection
+	selectionOwner         string // full ID of the window's read-only text selection
 	// refAsk holds Ref requests for the next frame (see ref.go).
 	refAsk refRequests
 	// paths caches rasterized Canvas paths (see canvas.go).
@@ -300,9 +278,8 @@ type windowRuntime struct {
 	shared               map[string]*sharedLayout // AnimateLayoutAs animations by key
 	released             *releasedDrag            // drag let go since the last frame
 
-	toasts      []*toastEntry // shown toasts, oldest first
-	toastSeq    int
-	middlePress string // ID of the element a middle button press started on
+	toasts   []*toastEntry // shown toasts, oldest first
+	toastSeq int
 
 	tooltip      string // ID whose tooltip is shown
 	tipCandidate string // ID under the pointer that has a tooltip
@@ -328,26 +305,37 @@ type windowRuntime struct {
 	builtinTextMenus       []string // opener IDs with an open built-in selectable text menu; nil when idle
 	builtinTextMenusSynced bool     // buildPass verification clone copied builtinTextMenus
 
-	visualGen               uint64 // generation last accepted by the surface
-	lastReceiptGen          uint64 // latest non-stale generation receipt seen on UI thread
-	visualStale             bool   // committed frame needs to be drawn
-	offThreadSurface        bool   // surface owned off-thread by threadedRenderExecutor
-	surfaceState            windowSurfaceState
-	surfaceGen              uint64
-	surfaceRetries          int
-	cancelSurfaceRetry      func()
-	awaitingRecoveryPresent bool
-	lastSurfaceErr          *GPUError
-	syncResizePending       bool
-	producingFrame          bool   // true while produceFrame is executing on the UI thread
-	reentrantFrameAsked     bool   // platform Frame arrived while produceFrame was running
-	pendingTrayClose        bool   // trayPanel.close() ran during produceFrame; finish reset on exit
-	pendingTrayCloseGen     uint64 // closeGen captured when pendingTrayClose was armed
-	retryPending            bool   // legacy retry for platforms without Occlusion
-	ownFrameAsked           bool   // a visual check is coalesced into the next Frame
-	discreteInputPending    bool   // discrete input completed without a commit yet (ADR-092)
-	fullDirtySeq            uint64 // monotonic count of non-paintOnly/non-animOnly dirty requests (ADR-092)
-	cancelOcclusionRetry    func()
+	visualGen                  uint64 // generation last accepted by the surface
+	lastReceiptGen             uint64 // latest non-stale generation receipt seen on UI thread
+	visualStale                bool   // committed frame needs to be drawn
+	offThreadSurface           bool   // surface owned off-thread by threadedRenderExecutor
+	surfaceState               windowSurfaceState
+	surfaceGen                 uint64
+	surfaceRetries             int
+	cancelSurfaceRetry         func()
+	awaitingRecoveryPresent    bool
+	lastSurfaceErr             *GPUError
+	syncResizePending          bool
+	producingFrame             bool           // true while produceFrame is executing on the UI thread
+	reentrantFrameAsked        bool           // platform Frame arrived while produceFrame was running
+	inputDispatchDepth         int            // nesting depth of synchronous raw input execution on this window
+	inputHitLocked             bool           // true after pre-hit discrete flush until outermost input completes
+	deferredInputFrame         bool           // platform RequestFrame or Frame arrived during input dispatch; flush at safe exit
+	pendingModalDismiss        bool           // modal block multi-layer dismiss deferred until safe exit / next frame
+	inputExitPhase             inputExitPhase // safe-exit convergence and FIFO replay state
+	hideGeneration             uint64         // increments whenever Hide or trayPanel.close commits hidden = true
+	pendingInputs              []pendingInput // cold FIFO of re-entrant raw inputs deferred while busy
+	pendingInputContinueQueued bool           // App.post continuation already armed for remaining FIFO items
+	committingCompositionDepth int            // nesting depth of Hide/IME synchronous CommitComposition
+	nativeEditDepth            int            // nesting depth of Preedit/ReplaceText/SelectText native edit batches
+	imeCommitPending           bool           // true between composition-clearing Preedit("", 0) and synchronous commit
+	activeCancelMask           uint8          // bitmask of pointer buttons synchronously canceled mid-dispatch
+	activeDispatchAborted      bool           // true when Hide or modal block invalidated active input dispatch
+	retryPending               bool           // legacy retry for platforms without Occlusion
+	ownFrameAsked              bool           // a visual check is coalesced into the next Frame
+	discreteInputPending       bool           // discrete input completed without a commit yet
+	fullDirtySeq               uint64         // monotonic count of non-paintOnly/non-animOnly dirty requests
+	cancelOcclusionRetry       func()
 
 	// hidden is Window.Hide (or WindowOptions.Hidden) until Activate;
 	// platHidden is whether the platform has hidden the window, which
@@ -371,10 +359,6 @@ type windowRuntime struct {
 	hostSpecHistory [][]platform.HostSpec
 	syncCalls       int
 	hostUnsupported bool
-	hostHover       string
-	hostCapture     string
-	hostCaptureBtn  platform.MouseButton
-	hostScrollLatch [2]string
 	trayPanel       *trayPanel
 	fitPanel        fitPanelLayout
 	fitPanelWant    float32
@@ -471,11 +455,11 @@ func newWindowRuntime(app *App, id string, opts WindowOptions, root View) *windo
 // state returns (creating) the element state for a full ID and marks it as
 // used by the frame being built.
 func (w *windowRuntime) isHovered(id string) bool {
-	return id != "" && slices.Contains(w.hoverChain, id)
+	return id != "" && slicesHoverChainContains(w.interact.hover.chain, id)
 }
 
 func (w *windowRuntime) isPressed(id string) bool {
-	return id != "" && w.capture == id
+	return w.interact.isCapturedID(id)
 }
 
 func (w *windowRuntime) state(id string) *elemState {
@@ -500,7 +484,7 @@ func (w *windowRuntime) state(id string) *elemState {
 // newHoverState creates missing state for an ID entering the hover chain.
 // It was not hovered, so only the single captured ID needs a full lookup.
 func (w *windowRuntime) newHoverState(id string) *elemState {
-	if w.capture == id {
+	if w.interact.isCapturedID(id) {
 		return w.state(id)
 	}
 	if w.rechecking {
@@ -518,15 +502,6 @@ func (w *windowRuntime) addState(id string, st *elemState) *elemState {
 		w.interPass.noteState(id, st)
 	}
 	return st
-}
-
-// clearCaptureState clears pressed and any transient slider drag state when
-// pointer capture ends or is cancelled without a completed DragEnd delivery.
-func (w *windowRuntime) clearCaptureState(id string) {
-	if st := w.states[id]; st != nil {
-		st.setPressed(false)
-		st.clearSliderDrag()
-	}
 }
 
 // invalidate marks a view for re-render and schedules a frame.
@@ -593,6 +568,10 @@ func (w *windowRuntime) requestPlatformFrame() {
 			w.commitPhase |= phaseDeferredFrame
 			return
 		}
+		if w.inInputDispatch() {
+			w.deferredInputFrame = true
+			return
+		}
 		if idleProbeEnabled {
 			idleProbeRecordFrameRequest()
 		}
@@ -600,16 +579,231 @@ func (w *windowRuntime) requestPlatformFrame() {
 	}
 }
 
+type inputDispatchScope struct {
+	entryDepth int
+	prevLocked bool
+	outer      bool
+	armed      bool
+}
+
+func (w *windowRuntime) inInputDispatch() bool {
+	return w != nil && w.inputDispatchDepth > 0
+}
+
+func (w *windowRuntime) isInputFrameLocked() bool {
+	return w != nil && w.inputDispatchDepth > 0 && w.inputHitLocked
+}
+
+func (w *windowRuntime) canProduceSyncFrame() bool {
+	return w != nil && !w.closed && !w.producingFrame && !w.building && !w.isInputFrameLocked()
+}
+
+func (w *windowRuntime) isBusyForAgent() bool {
+	return w != nil && (w.isClosingOrClosed() || w.producingFrame || w.building || w.commitPhase != phaseIdle ||
+		w.inInputDispatch() || w.inputExitPhase != inputExitIdle ||
+		len(w.pendingInputs) > 0 || w.hasPrioritySafeExitInterrupt() ||
+		(w.trayPanel != nil && w.trayPanel.transitionDepth > 0))
+}
+
+func (w *windowRuntime) deferInputOrFrame() {
+	if w == nil || w.closed {
+		return
+	}
+	if w.inInputDispatch() {
+		w.deferredInputFrame = true
+	} else if w.producingFrame {
+		w.reentrantFrameAsked = true
+	} else {
+		w.requestPlatformFrame()
+	}
+}
+
+func (w *windowRuntime) enterInputDispatch(allowPreHitFlush bool) inputDispatchScope {
+	return w.enterInputDispatchWith(allowPreHitFlush, true)
+}
+
+func (w *windowRuntime) enterIMEInputDispatch() inputDispatchScope {
+	return w.enterInputDispatchWith(false, false)
+}
+
+func (w *windowRuntime) enterInputDispatchWith(allowPreHitFlush, clearIMEPending bool) inputDispatchScope {
+	if w == nil {
+		return inputDispatchScope{}
+	}
+	if clearIMEPending {
+		w.imeCommitPending = false
+	}
+	outer := w.inputDispatchDepth == 0
+	prevLocked := w.inputHitLocked
+	w.inputDispatchDepth++
+	if outer {
+		w.inputHitLocked = !allowPreHitFlush
+		w.activeDispatchAborted = false
+		w.activeCancelMask = 0
+	} else if !allowPreHitFlush {
+		w.inputHitLocked = true
+	}
+	return inputDispatchScope{
+		entryDepth: w.inputDispatchDepth,
+		prevLocked: prevLocked,
+		outer:      outer,
+		armed:      true,
+	}
+}
+
+func (w *windowRuntime) lockInputAfterFlush() {
+	if w != nil && w.inputDispatchDepth > 0 {
+		w.inputHitLocked = true
+	}
+}
+
+func (w *windowRuntime) abortInputDispatch(scope inputDispatchScope) {
+	if w == nil || !scope.armed || w.inputDispatchDepth < scope.entryDepth {
+		return
+	}
+	w.inputDispatchDepth = scope.entryDepth - 1
+	if scope.outer {
+		w.inputHitLocked = false
+		w.clearDeferredSafeExitState()
+	} else {
+		w.inputHitLocked = scope.prevLocked
+	}
+}
+
+func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
+	if w == nil || !scope.armed {
+		return
+	}
+	if w.inputDispatchDepth >= scope.entryDepth {
+		w.inputDispatchDepth = scope.entryDepth - 1
+	}
+	if scope.outer {
+		w.inputHitLocked = false
+		w.activeDispatchAborted = false
+		w.activeCancelMask = 0
+		w.runInputSafeExit()
+		if w.inputExitPhase == inputExitIdle && !w.closed && len(w.waiters) > 0 {
+			w.resolveWaiters()
+		}
+	} else if w.producingFrame {
+		w.inputHitLocked = scope.prevLocked
+	}
+}
+
+func (w *windowRuntime) clearDeferredSafeExitState() {
+	w.deferredInputFrame = false
+	w.pendingModalDismiss = false
+	w.pendingInputContinueQueued = false
+	w.activeDispatchAborted = false
+	w.activeCancelMask = 0
+	w.imeCommitPending = false
+	w.dropPendingInputs()
+	if p := w.trayPanel; p != nil {
+		p.showPhase = trayShowIdle
+		p.pendingClose = nil
+	}
+}
+
+func (w *windowRuntime) abortInputSafeExit() {
+	if w == nil || w.inputExitPhase == inputExitIdle {
+		return
+	}
+	w.inputExitPhase = inputExitIdle
+	w.clearDeferredSafeExitState()
+}
+
+func (w *windowRuntime) finishInputSafeExit() {
+	w.inputExitPhase = inputExitIdle
+	if !w.closed && len(w.waiters) > 0 {
+		w.resolveWaiters()
+	}
+}
+
+func (w *windowRuntime) needsDelayedFrameRequest() bool {
+	if w == nil {
+		return false
+	}
+	hasDerived := w.app != nil && w.app.values != nil && w.app.values.hasPendingDerived()
+	return w.needsFrame || w.visualStale || w.animating || len(w.animViews) > 0 || hasDerived || (!w.platHidden && !w.occluded() && w.frameCallbacks.hasAny())
+}
+
+func (w *windowRuntime) hasPendingSafeExitWork() bool {
+	if w == nil {
+		return false
+	}
+	return w.deferredInputFrame || len(w.pendingInputs) > 0 || w.hasPrioritySafeExitInterrupt()
+}
+
+func (w *windowRuntime) drainPendingTrayCloses() {
+	if w == nil || w.trayPanel == nil {
+		return
+	}
+	if p := w.trayPanel; p != nil && p.pendingClose != nil {
+		p.withTransition(func() {
+			for range 8 {
+				p := w.trayPanel
+				if p == nil || p.pendingClose == nil {
+					break
+				}
+				settlement := p.pendingClose
+				p.pendingClose = nil
+				if !w.closed && w.trayPanelClosingGen(settlement.closeGen) {
+					w.resetForTrayPanelCloseWith(settlement.closeGen, settlement.plan)
+					if p.pendingClose == nil && p.showPhase != trayShowPendingOpen && w.trayPanelClosingGen(settlement.closeGen) {
+						w.freezeTrayPanelScheduling()
+					}
+				}
+			}
+			if p := w.trayPanel; p != nil && p.pendingClose != nil && (w.closed || !w.trayPanelClosingGen(p.pendingClose.closeGen)) {
+				p.pendingClose = nil
+			}
+		})
+	}
+}
+
+func (w *windowRuntime) runInputSafeExit() {
+	if w == nil || w.producingFrame || w.building || w.commitPhase != phaseIdle ||
+		w.inputExitPhase != inputExitIdle || !w.hasPendingSafeExitWork() {
+		return
+	}
+	w.inputExitPhase = inputExitSafeExit
+	defer w.abortInputSafeExit()
+	w.runInputSafeExitBody()
+	w.finishInputSafeExit()
+}
+
+func (w *windowRuntime) runInputSafeExitBody() {
+	w.drainPrioritySafeExitInterrupts()
+	w.drainPendingInputsAtSafeExit()
+	if !w.pendingInputContinueQueued && w.inputExitPhase != inputExitReplaying {
+		w.drainPrioritySafeExitInterrupts()
+	}
+	w.activeDispatchAborted = false
+	w.activeCancelMask = 0
+	if w.deferredInputFrame {
+		w.deferredInputFrame = false
+		if !w.closed && !w.frozenTrayPanel() && w.needsDelayedFrameRequest() {
+			w.requestPlatformFrame()
+		}
+	}
+}
+
 // markDirty schedules a new frame without re-rendering any view.
 func (w *windowRuntime) markDirty() {
+	if w.markDirtyNoFrame() && w.plat != nil {
+		w.requestPlatformFrame()
+	}
+}
+
+func (w *windowRuntime) markDirtyNoFrame() bool {
 	if w.rechecking {
-		return
+		return false
 	}
 	w.verifyMutation()
 	w.paintOnly, w.paintIDs = false, nil
 	w.animOnly, w.repaint = false, false
 	if w.closed {
-		return
+		return false
 	}
 	w.fullDirtySeq++
 	w.metricInvalidated()
@@ -619,10 +813,9 @@ func (w *windowRuntime) markDirty() {
 	if !w.needsFrame || w.animBackpressured {
 		w.animBackpressured = false
 		w.needsFrame = true
-		if w.plat != nil {
-			w.requestPlatformFrame()
-		}
+		return true
 	}
+	return false
 }
 
 var errSkipped = errors.New("ui: frame not presented")
@@ -658,14 +851,29 @@ func (w *windowRuntime) markDiscreteInput(before discreteInputMarks) {
 // prepareDiscreteInput flushes any stale logical state left by an earlier
 // discrete input and verifies the window remains open with a presented frame.
 func (w *windowRuntime) prepareDiscreteInput() (discreteInputMarks, bool) {
-	if w.presented == nil || w.closed {
-		return discreteInputMarks{}, false
+	marks, _, ok := w.preparePointerDiscreteInput()
+	return marks, ok
+}
+
+func (w *windowRuntime) preparePointerDiscreteInput() (discreteInputMarks, discreteFlushScope, bool) {
+	if w.presented == nil || w.isClosingOrClosed() {
+		return discreteInputMarks{}, discreteFlushScope{}, false
 	}
-	w.flushDiscreteInput()
-	if w.presented == nil || w.closed || w.hidden || w.frozenTrayPanel() {
-		return discreteInputMarks{}, false
+	var flushScope discreteFlushScope
+	if w.discreteInputPending && w.hasPendingDiscreteFlush() &&
+		!w.producingFrame && !w.building && !w.isInputFrameLocked() &&
+		!w.frozenTrayPanel() && !w.composing {
+		flushScope = w.captureDiscreteFlushScope()
+		prevFlush := w.interact.setInFlush(true)
+		func() {
+			defer w.interact.setInFlush(prevFlush)
+			w.flushDiscreteInput()
+		}()
 	}
-	return w.discreteFlushSnapshot(), true
+	if w.presented == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.activeDispatchAborted {
+		return discreteInputMarks{}, flushScope, false
+	}
+	return w.discreteFlushSnapshot(), flushScope, true
 }
 
 func (w *windowRuntime) hasPendingDiscreteFlush() bool {
@@ -680,7 +888,7 @@ func (w *windowRuntime) flushDiscreteInput() {
 	if !w.discreteInputPending || !w.hasPendingDiscreteFlush() {
 		return
 	}
-	if w.producingFrame || w.closed || w.frozenTrayPanel() || w.composing {
+	if w.producingFrame || w.building || w.isInputFrameLocked() || w.isClosingOrClosed() || w.frozenTrayPanel() || w.composing {
 		return
 	}
 	if frameMetricsEnabled {
@@ -702,32 +910,60 @@ func (w *windowRuntime) produceFrame(submit bool) {
 		w.reentrantFrameAsked = true
 		return
 	}
-	w.producingFrame = true
-	defer func() {
-		w.producingFrame = false
-		for range 8 {
-			if !w.pendingTrayClose {
-				break
-			}
-			gen := w.pendingTrayCloseGen
-			w.pendingTrayClose = false
-			w.pendingTrayCloseGen = 0
-			if !w.closed && w.trayPanelClosingGen(gen) {
-				w.resetForTrayPanelClose(gen)
-				if w.trayPanelClosingGen(gen) {
-					w.freezeTrayPanelScheduling()
-				}
-			}
+	if w.isInputFrameLocked() {
+		if !w.closed {
+			w.deferredInputFrame = true
 		}
-		w.pendingTrayClose = false
-		w.pendingTrayCloseGen = 0
-		if w.reentrantFrameAsked {
-			w.reentrantFrameAsked = false
-			if !w.closed && !w.frozenTrayPanel() && (w.needsFrame || w.visualStale || w.animating || len(w.animViews) > 0 || w.app.values.hasPendingDerived() || (!w.platHidden && !w.occluded() && w.frameCallbacks.hasAny())) {
+		return
+	}
+	w.producingFrame = true
+	defer w.abortProduceFrame()
+	w.produceFrameBody(submit)
+	w.finishProduceFrame()
+}
+
+func (w *windowRuntime) abortProduceFrame() {
+	if !w.producingFrame {
+		return
+	}
+	w.producingFrame = false
+	w.reentrantFrameAsked = false
+	if !w.inInputDispatch() {
+		w.clearDeferredSafeExitState()
+	} else if p := w.trayPanel; p != nil {
+		p.pendingClose = nil
+	}
+}
+
+func (w *windowRuntime) finishProduceFrame() {
+	w.producingFrame = false
+	if w.reentrantFrameAsked {
+		w.reentrantFrameAsked = false
+		if !w.inInputDispatch() && len(w.pendingInputs) == 0 && !w.hasPrioritySafeExitInterrupt() {
+			if !w.closed && !w.frozenTrayPanel() && w.needsDelayedFrameRequest() {
 				w.requestPlatformFrame()
 			}
+		} else if !w.closed {
+			w.deferredInputFrame = true
 		}
-	}()
+	}
+	if !w.inInputDispatch() && !w.closed && w.commitPhase == phaseIdle && !w.building {
+		if w.hasPendingSafeExitWork() {
+			w.runInputSafeExit()
+		} else if len(w.waiters) > 0 {
+			w.resolveWaiters()
+		}
+	}
+}
+
+func (w *windowRuntime) clearIdleIMEPending() {
+	if !w.inInputDispatch() && w.nativeEditDepth == 0 && w.committingCompositionDepth == 0 {
+		w.imeCommitPending = false
+	}
+}
+
+func (w *windowRuntime) produceFrameBody(submit bool) {
+	w.clearIdleIMEPending()
 	w.flushGeometryChange()
 	var signal time.Time
 	if frameMetricsEnabled && submit {
@@ -1013,6 +1249,7 @@ func (a *App) shutdown() {
 			leftoverWindows = append(leftoverWindows, w)
 			w.unblockingForClose = true
 			w.closing = true
+			w.retireAllInternal(retireClose)
 			w.cancelOwnedFilePanels()
 			w.cancelTasks(nil)
 			w.cancelContext()
@@ -1130,21 +1367,6 @@ func (w *windowRuntime) hasPresentedLayout(n *node) bool {
 		n.slot.lid == n.lid && w.tree.Generation() == w.presented.layoutGen
 }
 
-func sliderDragKind(n *node) uint8 {
-	switch {
-	case n == nil:
-	case n.slider != nil:
-		return 1
-	case n.role == RoleGroup && n.onDrag != nil:
-		for _, c := range n.children {
-			if c.slider != nil && c.slider.rangeThumb {
-				return 2
-			}
-		}
-	}
-	return 0
-}
-
 // reportCommitErrors reports non-nil errors to App.OnError outside commits or
 // queues them for post-commit drain while an internal commit phase is active.
 func (w *windowRuntime) reportCommitErrors(errs ...error) bool {
@@ -1216,7 +1438,7 @@ func (w *windowRuntime) commit(f *frame) {
 	if !f.repainted {
 		actionErrs = w.app.syncWindowActions(w, f.mountedActions)
 	}
-	if w.textClick.id != "" && w.textClickTarget(f) == nil {
+	if w.interact.textClick.id != "" && w.textClickTarget(f) == nil {
 		w.cancelTextClick()
 	}
 	w.commitScrollbars(f)
@@ -1230,8 +1452,8 @@ func (w *windowRuntime) commit(f *frame) {
 		// Nodes, layout and semantics are the previous frame's: nothing
 		// else to publish (and element states stay as they were seen),
 		// except the text input so IME/AX track any updated caret or state.
-		if w.pointerIn && !w.closed {
-			w.updateHover(f, w.pointerPos)
+		if w.interact.pointerIn && !w.closed {
+			w.updateHover(f, w.interact.pointerPos)
 		}
 		if !w.closed && w.plat != nil {
 			w.syncTextInput(f)
@@ -1250,10 +1472,13 @@ func (w *windowRuntime) commit(f *frame) {
 		f.buildPostCommit = nil
 	}
 	// A thumb grab is relative to the old physical track.
-	if w.scrollDrag != "" {
-		old, next := prev.byID.get(w.scrollDrag), f.byID.get(w.scrollDrag)
-		if next == nil || next.isHidden() || old.ts.layoutDirection != next.ts.layoutDirection {
-			w.scrollDrag = ""
+	if w.interact.scroll.id != "" {
+		old, next := prev.byID.get(w.interact.scroll.id), f.byID.get(w.interact.scroll.id)
+		if old == nil || next == nil || next.isHidden() || next.isBusy() ||
+			(next.multilineField() && next.disabled) || f.blocked(next) ||
+			old.ts.layoutDirection != next.ts.layoutDirection ||
+			w.scrollbarDrag(f).id != w.interact.scroll.id {
+			w.interact.scroll = scrollbarDragState{}
 		}
 	}
 	if prev == nil || prev.semHash != f.semHash {
@@ -1266,8 +1491,8 @@ func (w *windowRuntime) commit(f *frame) {
 		// Snapshot transient capture state before commitLiveness prunes unloaded
 		// nodes so a cancelled DragEnd still sees the last requested drag values.
 		var cancelState *elemState
-		if w.capture != "" && f.byID.get(w.capture) == nil {
-			cancelState = w.states[w.capture]
+		if capID := w.captureID(); capID != "" && f.byID.get(capID) == nil {
+			cancelState = w.states[capID]
 		}
 		w.commitLiveness(f)
 		w.commitAreas(f)
@@ -1322,17 +1547,17 @@ func (w *windowRuntime) commit(f *frame) {
 		}
 
 		var pendingHostIMEs []pendingHostIME
-		if w.hostCapture != "" && w.compositedHostForwarder(f.byID.get(w.hostCapture)) == nil {
-			w.hostCapture = ""
+		if hc := w.interact.host.captureID; hc != "" && w.compositedHostForwarder(f.byID.get(hc)) == nil {
+			w.interact.clearHostCapture()
 		}
-		for i, id := range w.hostScrollLatch {
+		for i, id := range w.interact.host.scrollLatch {
 			if id == "" {
 				continue
 			}
 			// prepareHostsInternal replaces the instance on a config change.
 			n, st := f.byID.get(id), w.hosts[id]
 			if w.compositedHostForwarder(n) == nil || st == nil || st.cfg != n.wv.config() {
-				w.hostScrollLatch[i] = ""
+				w.interact.host.scrollLatch[i] = ""
 			}
 		}
 		if r := w.tabClose; r.tabsID != "" {
@@ -1430,62 +1655,46 @@ func (w *windowRuntime) commit(f *frame) {
 		}
 		w.pruneToolbarFocus(f)
 		var pendingHostLeaveID string
-		if w.hostHover != "" && w.compositedHostForwarder(f.byID.get(w.hostHover)) == nil {
-			pendingHostLeaveID = w.takeHostHoverLeave()
+		var pendingHostLeaveSt *hostState
+		if hh := w.interact.host.hoverID; hh != "" && w.compositedHostForwarder(f.byID.get(hh)) == nil {
+			pendingHostLeaveID, pendingHostLeaveSt = w.takeHostHoverLeave()
 		}
 		hostPlan := w.prepareHostsInternal(f)
 		f.hostSpecs = hostPlan.specs
 
 		// [Boundary 1.2: Read-only captures relying on prev parent chains (before publishVersions)]
-		if w.middlePress != "" {
-			if n := f.byID.get(w.middlePress); n == nil || n.disabled || n.isHidden() || n.isBusy() || n.onMiddle == nil {
-				w.middlePress = ""
+		if w.interact.middlePress != "" {
+			if n := f.byID.get(w.interact.middlePress); n == nil || n.disabled || n.isHidden() || n.isBusy() || n.onMiddle == nil {
+				w.interact.middlePress = ""
 			}
 		}
-		if w.capture != "" {
+		if capID := w.captureID(); capID != "" {
 			var old *node
 			if prev != nil {
-				old = prev.byID.get(w.capture)
+				old = prev.byID.get(capID)
 			}
-			if n := f.byID.get(w.capture); n == nil || n.disabled || n.isHidden() || n.isBusy() || f.blocked(n) || (old != nil && sliderDragKind(old) != sliderDragKind(n)) {
+			nextNode := f.byID.get(capID)
+			if nextNode == nil || nextNode.disabled || nextNode.isHidden() || nextNode.isBusy() || f.blocked(nextNode) || (old != nil && sliderDragKind(old) != sliderDragKind(nextNode)) {
 				// The press is cancelled: no release will reach the element.
-				id := w.capture
-				w.capture = ""
-				if st := w.states[id]; st != nil {
-					st.setPressed(false)
+				frozen, hasFrozen, needDirty, pressPaintID := w.retireCommitInvalidatedCaptureInternal(prev, nextNode, cancelState)
+				if pressPaintID != "" {
+					w.markPaintState(pressPaintID)
 				}
-				if old != nil && old.onDrag != nil && !w.closed && !w.hidden && !w.frozenTrayPanel() {
-					var local Point
-					var size Size
-					if prev != nil {
-						local = prev.local(old, w.pointerPos)
-						size = old.localSize(prev.scale)
-					}
+				if needDirty {
+					w.markDirty()
+				}
+				if hasFrozen {
+					fc := frozen
 					w.postCommit = append(w.postCommit, postCommitEvent{
-						kind:        postCommitDragEnd,
-						id:          id,
-						owner:       old.owner,
-						dir:         old.ts.layoutDirection,
-						th:          w.nodeTheme(old),
-						cancelState: cancelState,
-						onDrag:      old.onDrag,
-						drag: DragEvent{
-							Phase:  DragEnd,
-							X:      w.pointerPos.X,
-							Y:      w.pointerPos.Y,
-							DX:     w.pointerPos.X - w.dragStart.X,
-							DY:     w.pointerPos.Y - w.dragStart.Y,
-							LocalX: local.X,
-							LocalY: local.Y,
-							Width:  size.Width,
-							Height: size.Height,
-						},
+						kind:   postCommitDragEnd,
+						id:     capID,
+						frozen: &fc,
 					})
 				} else {
-					w.clearCaptureState(id)
+					w.clearCaptureState(capID)
 				}
-			} else if n.onDrag == nil {
-				if st := w.states[w.capture]; st != nil {
+			} else if nextNode.onDrag == nil {
+				if st := w.states[capID]; st != nil {
 					st.clearSliderDrag()
 				}
 			}
@@ -1553,7 +1762,8 @@ func (w *windowRuntime) commit(f *frame) {
 		if w.closed {
 			goto drain
 		}
-		if pendingHostLeaveID != "" && w.plat != nil {
+		if pendingHostLeaveID != "" && pendingHostLeaveSt != nil && w.plat != nil &&
+			!w.closedHosts[pendingHostLeaveID] && w.hosts[pendingHostLeaveID] == pendingHostLeaveSt && w.hostIsComposited(platform.HostWebView) {
 			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
 				fwd.HostPointer(pendingHostLeaveID, platform.PointerEvent{Kind: platform.PointerLeave})
 				if w.closed {
@@ -1564,6 +1774,9 @@ func (w *windowRuntime) commit(f *frame) {
 		for _, ime := range pendingHostIMEs {
 			if w.plat == nil {
 				break
+			}
+			if ime.st == nil || w.closedHosts[ime.id] || w.hosts[ime.id] != ime.st || !w.hostIsComposited(platform.HostWebView) {
+				continue
 			}
 			if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
 				fwd.HostIME(ime.id, ime.ev)
@@ -1582,13 +1795,13 @@ func (w *windowRuntime) commit(f *frame) {
 		// refresh hover so styles, cursor and tooltips follow. A press keeps
 		// its hover but still updates the cursor, so an ActiveStyle cursor
 		// (CursorGrabbing) shows before the pointer moves.
-		if w.pointerIn && w.scrollDrag == "" {
-			if w.capture == "" && w.hostCapture == "" {
-				w.updateHover(f, w.pointerPos)
+		if w.interact.pointerIn && w.interact.scroll.id == "" {
+			if w.captureID() == "" && !w.interact.hasActiveHostCapture() {
+				w.updateHover(f, w.interact.pointerPos)
 			} else {
-				hit := f.hitTest(w.pointerPos)
-				if w.hostCapture != "" {
-					if cn := f.byID.get(w.hostCapture); cn != nil && w.compositedHostForwarder(cn) != nil {
+				hit := f.hitTest(w.interact.pointerPos)
+				if hc := w.interact.host.captureID; hc != "" {
+					if cn := f.byID.get(hc); cn != nil && w.compositedHostForwarder(cn) != nil {
 						hit = cn
 					}
 				}
@@ -1616,7 +1829,11 @@ drain:
 		w.trayPanel.noteCommittedFitHeight(f)
 	}
 	if prevPhase == phaseIdle {
-		w.resolveWaiters()
+		if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
+			w.runInputSafeExit()
+		} else {
+			w.resolveWaiters()
+		}
 	}
 }
 
@@ -1645,6 +1862,7 @@ func (w *windowRuntime) nextEditEpoch() uint64 {
 }
 
 func (w *windowRuntime) clearComposition() {
+	w.imeCommitPending = false
 	if w.composing || w.preedit != "" || w.preeditCaret != 0 {
 		w.composing, w.preedit, w.preeditCaret = false, "", 0
 		w.compRevision++
@@ -1654,8 +1872,8 @@ func (w *windowRuntime) clearComposition() {
 func (w *windowRuntime) syncTextInput(f *frame) {
 	var next textInputSyncState
 	var textStr string
-	// A modal-blocked window or read-only field gets no input method.
-	if w.isModalBlocked() {
+	// A modal-blocked window, frozen tray panel, or read-only field gets no input method.
+	if w.isModalBlocked() || w.frozenTrayPanel() {
 		if next != w.lastTextInput {
 			w.lastTextInput = next
 			w.plat.SetTextInput(nil)
@@ -1744,7 +1962,7 @@ func (w *windowRuntime) syncTextInput(f *frame) {
 
 // selectingCharacters reports a held press extending the selection by character.
 func (w *windowRuntime) selectingCharacters(id string) bool {
-	return w.capture == id && w.selectUnit.id != id
+	return w.interact.isCapturedID(id) && !w.interact.matchesSelectUnit(id)
 }
 
 // endSelecting follows the pointer letting go of id: if the platform was
@@ -1753,9 +1971,7 @@ func (w *windowRuntime) selectingCharacters(id string) bool {
 // letting go changes only paint state, and repainted frames still check
 // text input when dirty.
 func (w *windowRuntime) endSelecting(id string) {
-	w.selectUnit = selectUnit{}
-	w.areaDrag = areaSelectionDrag{}
-	if w.lastTextInput.active && w.lastTextInput.selecting && w.lastTextInput.id == id {
+	if w.endSelectingInternal(id) {
 		w.markDirty()
 	}
 }
@@ -1925,9 +2141,10 @@ func (w *windowRuntime) setActive(active bool) {
 	}
 	w.tipSuspended = !active
 	if !active {
+		w.imeCommitPending = false
 		w.scheduleTooltip("")
-		w.cancelTextClick()
-		w.areaDrag = areaSelectionDrag{}
+		plan := w.retireAllInternal(retireDeactivate)
+		w.applyTeardownPaintOnly(&plan)
 	}
 	if w.winActive.value == active {
 		return
@@ -2080,8 +2297,21 @@ func (w *windowRuntime) closeRuntime() {
 	}
 	w.geometryDirty = false
 	w.headlessReqs = nil
-	w.cancelDrag()
-	w.cancelTextClick()
+	w.dropPendingInputs()
+	w.pendingInputContinueQueued = false
+	w.imeCommitPending = false
+	w.activeCancelMask = 0
+	w.activeDispatchAborted = false
+	if p := w.trayPanel; p != nil {
+		p.showPhase = trayShowIdle
+		p.pendingClose = nil
+	}
+	plan := w.retireAllInternal(retireClose)
+	if plan.dragLeave != nil {
+		leave := plan.dragLeave
+		plan.dragLeave = nil
+		w.dispatchFrozenDragLeave(leave)
+	}
 	if len(w.lastHosts) > 0 {
 		w.syncHosts(nil)
 	}

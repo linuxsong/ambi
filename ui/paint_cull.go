@@ -326,7 +326,7 @@ func (b *builder) markForced() {
 		b.force(f.byID.get(old.rings.focus))
 		b.force(f.byID.get(old.rings.cursor))
 	}
-	if d := w.dnd; d != nil && d.active && !d.external {
+	if d := w.interact.dnd; d != nil && d.active && !d.external {
 		b.force(f.byID.get(d.src))
 	}
 	for key := range b.ghosts {

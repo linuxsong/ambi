@@ -89,10 +89,24 @@ const (
 )
 
 func (w *windowRuntime) wheelBlocked() bool {
-	return w.presented == nil || w.closed || w.hidden || w.isModalBlocked()
+	return w.presented == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.activeDispatchAborted || w.isModalBlocked()
 }
 
 func (w *windowRuntime) scrollEvent(e platform.ScrollEvent) {
+	if w.isClosingOrClosed() {
+		return
+	}
+	if !w.canAcceptSyncInput() {
+		w.enqueuePendingScroll(e)
+		return
+	}
+	scope := w.enterInputDispatch(false)
+	defer w.abortInputDispatch(scope)
+	w.scrollEventBody(e)
+	w.finishInputDispatch(scope)
+}
+
+func (w *windowRuntime) scrollEventBody(e platform.ScrollEvent) {
 	if w.wheelBlocked() {
 		return
 	}
@@ -109,29 +123,29 @@ func (w *windowRuntime) scrollEvent(e platform.ScrollEvent) {
 	edge := ev
 	edge.DeltaX, edge.DeltaY, edge.Zoom = 0, 0, 1
 	if e.Phase == platform.ScrollNoPhase || e.Phase == platform.ScrollBegin {
-		w.wheelLatch[kind] = ""
-		w.hostScrollLatch[kind] = ""
+		w.interact.wheelLatch[kind] = ""
+		w.interact.host.scrollLatch[kind] = ""
 		if kind == gestureScroll {
-			w.wheelScrolled = false
+			w.interact.wheelScrolled = false
 		}
 	}
-	if id := w.hostScrollLatch[kind]; id != "" {
+	if id := w.interact.host.scrollLatch[kind]; id != "" {
 		if n := w.presented.byID.get(id); n != nil {
 			if fwd := w.compositedHostForwarder(n); fwd != nil {
 				local := e
 				local.X, local.Y = hostLocalPoint(n, Point{e.X, e.Y})
 				fwd.HostScroll(n.id, local)
 				if e.Phase == platform.ScrollMomentumEnd || kind == gesturePinch && e.Phase == platform.ScrollEnd {
-					w.hostScrollLatch[kind] = ""
+					w.interact.host.scrollLatch[kind] = ""
 				}
 				return
 			}
 		}
-		w.hostScrollLatch[kind] = ""
+		w.interact.host.scrollLatch[kind] = ""
 	}
 	// Momentum continues the original host gesture across ScrollEnd. It
 	// must never acquire a new host after the old instance has gone away.
-	if w.wheelLatch[kind] == "" && e.Phase != platform.ScrollMomentum && e.Phase != platform.ScrollMomentumEnd {
+	if w.interact.wheelLatch[kind] == "" && e.Phase != platform.ScrollMomentum && e.Phase != platform.ScrollMomentumEnd {
 		if hit := w.presented.hitTest(Point{e.X, e.Y}); hit != nil {
 			if fwd := w.compositedHostForwarder(hit); fwd != nil {
 				local := e
@@ -142,7 +156,7 @@ func (w *windowRuntime) scrollEvent(e platform.ScrollEvent) {
 				}
 				if handled {
 					if e.Phase == platform.ScrollBegin || e.Phase == platform.ScrollUpdate {
-						w.hostScrollLatch[kind] = hit.id
+						w.interact.host.scrollLatch[kind] = hit.id
 					}
 					return
 				}
@@ -182,19 +196,19 @@ func (w *windowRuntime) wheel(kind int, ev WheelEvent, gesture bool) {
 		return
 	}
 	f := w.presented
-	if id := w.wheelLatch[kind]; id != "" {
+	if id := w.interact.wheelLatch[kind]; id != "" {
 		if n := f.byID.get(id); n != nil && n.onWheel != nil && !n.disabled && !n.isHidden() && !f.blocked(n) {
 			w.callWheel(n, ev)
 			return
 		}
-		w.wheelLatch[kind] = ""
+		w.interact.wheelLatch[kind] = ""
 	}
 	always := kind == gesturePinch || ev.Phase != WheelMove
 	for n := f.hitTest(Point{ev.X, ev.Y}); n != nil && !f.blocked(n); n = f.parent(n) {
 		// A disabled multi-line field passes the wheel outwards.
 		if !always && n.scrollable && (!n.multilineField() || !n.disabled) {
 			moved, done := w.scrollContainer(n, &ev.DeltaX, &ev.DeltaY)
-			w.wheelScrolled = w.wheelScrolled || moved && gesture
+			w.interact.wheelScrolled = w.interact.wheelScrolled || moved && gesture
 			if done {
 				return
 			}
@@ -202,7 +216,7 @@ func (w *windowRuntime) wheel(kind int, ev WheelEvent, gesture bool) {
 		if !always && ev.DeltaX == 0 && ev.DeltaY == 0 {
 			return
 		}
-		scrolled := gesture && kind == gestureScroll && w.wheelScrolled
+		scrolled := gesture && kind == gestureScroll && w.interact.wheelScrolled
 		if scrolled && !always {
 			continue // what scroll containers left goes on to scroll containers only
 		}
@@ -215,7 +229,7 @@ func (w *windowRuntime) wheel(kind int, ev WheelEvent, gesture bool) {
 		}
 		if handled {
 			if gesture && !scrolled {
-				w.wheelLatch[kind] = n.id
+				w.interact.wheelLatch[kind] = n.id
 			}
 			return
 		}

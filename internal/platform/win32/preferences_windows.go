@@ -262,6 +262,7 @@ func (p *plat) notifyPrefsChanged() {
 	if p.watchPrefs == nil {
 		return
 	}
+	platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 	next := p.SystemPreferences()
 	nextHC := p.HighContrastColors()
 	if !p.hasLastPref || next != p.lastPrefSnap || !p.hasLastHCPalette || nextHC != p.lastHCPalette {
@@ -350,6 +351,7 @@ func prefsRegistryChanged(_, _ uintptr, wait, _ uintptr) uintptr {
 	if w.stopped {
 		return 0
 	}
+	platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 	personalize := w.personalize != nil && w.personalize.wait == wait
 	switch {
 	case personalize:

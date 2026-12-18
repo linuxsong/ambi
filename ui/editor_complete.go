@@ -140,8 +140,11 @@ func (w *windowRuntime) showCompletions(r *CompletionRequest, items []Completion
 	// PointerUp resolves the pressed ID in the latest frame. A replacement
 	// reuses the row IDs, so also cancel any press on the previous list.
 	listID := joinID(n.id, "completions")
-	if w.capture != "" && onOrIn(w.capture, listID) {
-		w.releasePress(false)
+	if capID := w.captureID(); capID != "" && onOrIn(capID, listID) {
+		if tok := w.interact.activeTokenFor(capID); tok != 0 {
+			plan := w.retireAllInternal(retireCompletionReplace)
+			w.applyTeardownPaintOnly(&plan)
+		}
 	}
 	c.result++
 	c.items, c.text, c.sel, c.stale = items, r.Text, -1, false

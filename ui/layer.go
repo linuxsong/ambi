@@ -495,33 +495,50 @@ func layerHorizontal(ltr, rtl, width, left, right float32, rightToLeft bool) flo
 	return ltr
 }
 
+func (w *windowRuntime) canContinueLayerDismiss(f *frame, btn platform.MouseButton) bool {
+	return f != nil && w.presented == f && !w.inputRevoked() && !w.buttonCanceled(btn)
+}
+
 // dismissLayers handles a pointer press and reports whether it dismissed
 // a layer whose trigger contains hit, or a dialog backdrop scrim.
-func (w *windowRuntime) dismissLayers(hit *node, p Point, primary bool) (suppress bool) {
+func (w *windowRuntime) dismissLayers(hit *node, p Point, btn platform.MouseButton) (suppress bool) {
 	f := w.presented
+	if !w.canContinueLayerDismiss(f, btn) {
+		return false
+	}
 	dismissedAny := false
 	for i := len(f.root.children) - 1; i >= 1; i-- {
-		l := f.root.children[i]
-		if l.layer != nil && l.layer.scrim {
-			if primary && !dismissedAny && f.scrimPress(l, hit, p) && w.runDismiss(l) {
-				dismissedAny = true
-				suppress = true
-			}
+		if !w.canContinueLayerDismiss(f, btn) {
+			break
+		}
+		dismissed, trigger := w.dismissLayer(f, f.root.children[i], hit, p, btn, dismissedAny)
+		if !dismissed {
 			continue
 		}
-		if l.layer != nil && l.layer.sheetEdge != 0 && dismissedAny {
-			continue
-		}
-		dismiss, trigger := f.layerPress(l, hit)
-		if dismiss && w.runDismiss(l) {
-			dismissedAny = true
-			if l.layer != nil && l.layer.usesPopoverFocus() && l.id != "" {
-				w.markPopoverDismiss(l.id, popoverDismissPointer)
-			}
-			suppress = suppress || trigger
-		}
+		dismissedAny = true
+		suppress = suppress || trigger
 	}
 	return suppress
+}
+
+func (w *windowRuntime) dismissLayer(f *frame, l, hit *node, p Point, btn platform.MouseButton, dismissedAny bool) (dismissed, suppress bool) {
+	if l.layer != nil && l.layer.scrim {
+		if btn == platform.ButtonLeft && !dismissedAny && f.scrimPress(l, hit, p) && w.runDismiss(l) {
+			return true, true
+		}
+		return false, false
+	}
+	if l.layer != nil && l.layer.sheetEdge != 0 && dismissedAny {
+		return false, false
+	}
+	dismiss, trigger := f.layerPress(l, hit)
+	if !dismiss || !w.runDismiss(l) {
+		return false, false
+	}
+	if !w.closed && l.layer != nil && l.layer.usesPopoverFocus() && l.id != "" {
+		w.markPopoverDismiss(l.id, popoverDismissPointer)
+	}
+	return true, trigger
 }
 
 type dismissSource uint8
@@ -690,20 +707,28 @@ func (w *windowRuntime) dismissAllLayers() bool {
 	if w.closed {
 		return false
 	}
+	var keepGoing func() bool
+	if p := w.trayPanel; p != nil {
+		closeGen := p.closeGen
+		if !w.trayPanelClosingGen(closeGen) {
+			return false
+		}
+		keepGoing = func() bool { return w.trayPanelClosingGen(closeGen) }
+	}
+	return w.dismissAllLayersWhile(keepGoing)
+}
+
+func (w *windowRuntime) dismissAllLayersWhile(keepGoing func() bool) bool {
+	if w.closed || (keepGoing != nil && !keepGoing()) {
+		return false
+	}
 	f := w.presented
 	if f == nil {
 		return false
 	}
-	var closeGen uint64
-	if p := w.trayPanel; p != nil {
-		closeGen = p.closeGen
-		if !w.trayPanelClosingGen(closeGen) {
-			return false
-		}
-	}
 	dismissed := false
 	for i := len(f.root.children) - 1; i >= 1; i-- {
-		if w.closed || !w.trayPanelClosingGen(closeGen) {
+		if w.closed || (keepGoing != nil && !keepGoing()) {
 			break
 		}
 		l := f.root.children[i]
@@ -712,7 +737,7 @@ func (w *windowRuntime) dismissAllLayers() bool {
 				w.markPopoverDismiss(l.id, popoverDismissPointer)
 			}
 			dismissed = true
-			if w.closed || !w.trayPanelClosingGen(closeGen) {
+			if w.closed || (keepGoing != nil && !keepGoing()) {
 				break
 			}
 		}

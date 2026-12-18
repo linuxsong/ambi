@@ -348,7 +348,7 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, sub, ba
 			hov = i
 		}
 	}
-	if hov >= 0 && (ms.keyAt == nil || *ms.keyAt != w.pointerPos) {
+	if hov >= 0 && (ms.keyAt == nil || *ms.keyAt != w.interact.pointerPos) {
 		ms.keyAt = nil
 		*active = hov
 		if sub {
@@ -470,7 +470,7 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, sub, ba
 				a := Anchored(subList).Beside().Gap(4).OnDismiss(func(cx *Cx) {
 					ms.sub, ms.inSub = -1, false
 					// Escape dismisses the layer before menuKey sees it.
-					ms.keyAt = new(cx.w.pointerPos)
+					ms.keyAt = new(cx.w.interact.pointerPos)
 					cx.w.markDirty()
 				})
 				a.popup = true
@@ -552,7 +552,7 @@ func (w *windowRuntime) openMenu(openerID string, ms *menuState, at *Point, byKe
 	}
 	ms.active, ms.sub, ms.subActive, ms.inSub, ms.keyAt, ms.pick = -1, -1, -1, false, nil, 0
 	if byKey {
-		ms.pick, ms.keyAt = 1, &Point{w.pointerPos.X, w.pointerPos.Y}
+		ms.pick, ms.keyAt = 1, &Point{w.interact.pointerPos.X, w.interact.pointerPos.Y}
 	}
 	if w.composing {
 		w.menuAfterIME = menuID
@@ -679,7 +679,7 @@ func (ms *menuState) canOpenSubmenu(items []MenuItem) bool {
 func (w *windowRuntime) menuKey(ms *menuState, full string, items []MenuItem, e KeyEvent, bar bool) bool {
 	w.markDirty()
 	ms.byKey = true
-	ms.keyAt = &Point{w.pointerPos.X, w.pointerPos.Y}
+	ms.keyAt = &Point{w.interact.pointerPos.X, w.interact.pointerPos.Y}
 	ms.validateSubmenu(items)
 	list, cur, base := items, &ms.active, full
 	if ms.inSub && ms.sub >= 0 && ms.sub < len(items) {

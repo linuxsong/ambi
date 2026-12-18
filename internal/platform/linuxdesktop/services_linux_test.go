@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,33 +35,20 @@ func (f *testFileChooser) SaveFile(sender dbus.Sender, parent, title string, opt
 	return f.OpenFile(sender, parent, title, opts)
 }
 
-// The method RPC uses a child context. Once the chooser has been called,
-// callPortalRequest next checks the parent Done channel to wait for Response.
-type portalWaitContext struct {
-	context.Context
-	called  chan struct{}
-	waiting chan struct{}
-}
-
-func (c *portalWaitContext) Done() <-chan struct{} {
-	select {
-	case <-c.called:
-		close(c.waiting)
-	default:
-	}
-	return c.Context.Done()
-}
-
 func TestFileChooserDisconnectAfterRequest(t *testing.T) {
 	for _, method := range []string{"OpenFile", "SaveFile"} {
 		t.Run(method, func(t *testing.T) {
 			stopBus := startTestSessionBus(t)
 			conn := testBusConn(t)
-			ctx := &portalWaitContext{Context: context.Background(), called: make(chan struct{}, 1), waiting: make(chan struct{})}
+			waiting := make(chan struct{})
+			var waitOnce sync.Once
+			hook := func() { waitOnce.Do(func() { close(waiting) }) }
+			prev := testPortalBeforeWait.Swap(&hook)
+			t.Cleanup(func() { testPortalBeforeWait.Store(prev) })
 			hold := make(chan struct{})
 			defer close(hold)
 			chooser := &testFileChooser{
-				portal:  fakeOpenURIPortal{conn: conn, called: ctx.called, holdReply: hold},
+				portal:  fakeOpenURIPortal{conn: conn, holdReply: hold},
 				filters: make(chan dbus.Variant, 1),
 			}
 			exportTestService(t, conn, portalName, portalPath, fileChooserInterface, chooser, 3)
@@ -69,12 +57,12 @@ func TestFileChooserDisconnectAfterRequest(t *testing.T) {
 			svc := New("x11", func(fn func()) { posted <- fn })
 			var results []error
 			if method == "OpenFile" {
-				svc.OpenFiles(ctx, platform.OpenOptions{}, func(_ []string, err error) { results = append(results, err) })
+				svc.OpenFiles(context.Background(), platform.OpenOptions{}, func(_ []string, err error) { results = append(results, err) })
 			} else {
-				svc.SaveFile(ctx, platform.SaveOptions{}, func(_ string, err error) { results = append(results, err) })
+				svc.SaveFile(context.Background(), platform.SaveOptions{}, func(_ string, err error) { results = append(results, err) })
 			}
 			select {
-			case <-ctx.waiting:
+			case <-waiting:
 			case <-time.After(3 * time.Second):
 				t.Fatal("request did not reach the Portal response wait")
 			}

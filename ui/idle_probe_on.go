@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/uibridge"
 )
 
@@ -59,6 +60,18 @@ var idleProbe idleProbeState
 
 func init() {
 	uibridge.RegisterIdleProbe(idleProbeController{})
+	platform.RegisterExternalEventObserver(idleProbeRecordPlatformExternal)
+}
+
+func idleProbeRecordPlatformExternal(kind platform.ExternalEventKind) {
+	switch kind {
+	case platform.ExternalEventSystemPref:
+		idleProbeRecordExternal(idleExtSystemPref)
+	case platform.ExternalEventAppLifecycle:
+		idleProbeRecordExternal(idleExtAppLifecycle)
+	case platform.ExternalEventVisibility:
+		idleProbeRecordExternal(idleExtVisibility)
+	}
 }
 
 type idleProbeController struct{}

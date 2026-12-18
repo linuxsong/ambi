@@ -66,11 +66,16 @@ func (v *vpath) path() *ui.Path {
 }
 
 func (v *vpath) sealedPath() uibridge.SealedPath {
+	if v.sealed != nil {
+		return v.sealed
+	}
 	if !v.sealable || len(v.cmds) < uibridge.PathDerivedMinCommands() {
 		return nil
 	}
-	if v.sealed == nil {
-		v.sealed = uibridge.NewSealedPath(len(v.cmds), v.argsCap(), v.writeCommands)
+	v.sealed = uibridge.NewSealedPath(len(v.cmds), v.argsCap(), v.writeCommands)
+	if v.sealed != nil {
+		// Drop the float64 command slice once an immutable sealed path exists.
+		v.cmds = nil
 	}
 	return v.sealed
 }
@@ -162,6 +167,7 @@ func (m *model) draw(s surface, p *plot, st drawState) {
 		bottom = p.bottom
 	}
 	clip := func(draw func()) { s.ClipRect(p.left-ex, p.top-e, p.right-p.left+2*ex, bottom-p.top+e, draw) }
+	var shared *seriesPathBuilder
 	for li, l := range m.layers {
 		switch l.kind {
 		case kGrid:
@@ -171,13 +177,10 @@ func (m *model) draw(s surface, p *plot, st drawState) {
 		case kLines, kAreas:
 			paths := p.paths[li]
 			if paths == nil {
-				for _, sr := range l.series {
-					if l.kind == kLines {
-						paths = append(paths, m.linePath(p, sr, l))
-					} else {
-						paths = append(paths, p.areaPath(sr, l.curve, l.bottomBase))
-					}
+				if shared == nil {
+					shared = m.newSeriesPathBuilder()
 				}
+				paths = m.buildLayerPaths(p, l, shared)
 				p.paths[li] = paths
 			}
 			clip(func() { m.drawSeries(s, p, l, paths) })

@@ -417,6 +417,25 @@ var protocolSpecs = []interfaceSpec{
 	}, []messageSpec{
 		{"configure", "u", "-"},
 	}},
+	{"zxdg_exporter_v2", 1, []messageSpec{
+		{"destroy", "", ""},
+		{"export_toplevel", "no", "zxdg_exported_v2 wl_surface"},
+	}, []messageSpec{}},
+	{"zxdg_importer_v2", 1, []messageSpec{
+		{"destroy", "", ""},
+		{"import_toplevel", "ns", "zxdg_imported_v2 -"},
+	}, []messageSpec{}},
+	{"zxdg_exported_v2", 1, []messageSpec{
+		{"destroy", "", ""},
+	}, []messageSpec{
+		{"handle", "s", "-"},
+	}},
+	{"zxdg_imported_v2", 1, []messageSpec{
+		{"destroy", "", ""},
+		{"set_parent_of", "o", "wl_surface"},
+	}, []messageSpec{
+		{"destroyed", "", ""},
+	}},
 	{"xdg_wm_base", 7, []messageSpec{
 		{"destroy", "", ""},
 		{"create_positioner", "n", "xdg_positioner"},

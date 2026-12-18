@@ -228,7 +228,7 @@ type Counter struct{ count int }
 
 func (c *Counter) Render(cx *ui.Cx) ui.Element {
 	return ui.Div().Column().Gap(12).Padding(24).AlignItems(ui.Center).
-		Child(ui.Text(fmt.Sprintf("Count: %d", c.count)).FontSize(28).Bold()).
+		Child(ui.Text(fmt.Sprintf("Count: %d", c.count)).TextRole(ui.TextRoleDisplay)).
 		Child(ui.Button("inc", "Increment").Primary().OnClick(func(cx *ui.Cx) { c.count++ }))
 }
 

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"maps"
 	"runtime"
 	"slices"
 	"strconv"
@@ -149,6 +150,9 @@ func buildColumnLayout[T any](b *builder, cols []*TableColumn[T], ts *tableState
 }
 
 func appendColumnWidthKey[T any](dst []byte, c *TableColumn[T], w, flex, minW float32, encodeID bool) []byte {
+	if len(dst) > 0 {
+		dst = append(dst, ';')
+	}
 	if encodeID {
 		dst = strconv.AppendInt(dst, int64(len(c.id)), 10)
 		dst = append(append(dst, ':'), c.id...)
@@ -347,6 +351,38 @@ func reorderColumnIDs[T any](order []string, byID map[string]*TableColumn[T], so
 	return slices.Insert(next, insertIdx, sourceID), true
 }
 
+func isColumnHidden[T any](c *TableColumn[T], hidden map[string]bool) bool {
+	return c == nil || (c.isHideable() && hidden[c.id])
+}
+
+func visibleColumnOrderChanged[T any](before, after []string, byID map[string]*TableColumn[T], hidden map[string]bool) bool {
+	bi, ai := 0, 0
+	for {
+		for bi < len(before) && isColumnHidden(byID[before[bi]], hidden) {
+			bi++
+		}
+		for ai < len(after) && isColumnHidden(byID[after[ai]], hidden) {
+			ai++
+		}
+		if bi == len(before) || ai == len(after) {
+			return bi != ai
+		}
+		if before[bi] != after[ai] {
+			return true
+		}
+		bi++
+		ai++
+	}
+}
+
+func reorderDraggedColumnIDs[T any](order []string, byID map[string]*TableColumn[T], hidden map[string]bool, sourceID, targetID string, after bool) ([]string, bool) {
+	next, moved := reorderColumnIDs(order, byID, sourceID, targetID, after)
+	if !moved || !visibleColumnOrderChanged(order, next, byID, hidden) {
+		return nil, false
+	}
+	return next, true
+}
+
 func stepVisibleColumn[T any](visCols []*TableColumn[T], order []string, byID map[string]*TableColumn[T], colID string, dir int) ([]string, bool) {
 	if dir != -1 && dir != 1 {
 		return nil, false
@@ -535,12 +571,13 @@ func (e *tableColumnEngine[T]) attachColumnDrag(h *DivElement, headerID string, 
 		colID := c.id
 		orderSnap := layout.allOrder
 		byIDSnap := layout.byID
+		hiddenSnap := maps.Clone(layout.hidden)
 		h.Draggable(tableColDrag{
 			tableID:  e.tableID,
 			headerID: headerID,
 			columnID: colID,
 			canDrop: func(targetColID string, after bool) bool {
-				_, ok := reorderColumnIDs(orderSnap, byIDSnap, colID, targetColID, after)
+				_, ok := reorderDraggedColumnIDs(orderSnap, byIDSnap, hiddenSnap, colID, targetColID, after)
 				return ok
 			},
 		})
@@ -553,7 +590,7 @@ func (e *tableColumnEngine[T]) attachColumnDrag(h *DivElement, headerID string, 
 		}
 		after := columnDropAfter(ev.X, ev.Width, cx.LayoutDirection())
 		liveOrder := mergeColumnOrder(e.activeOrder(ts), layout.rawIDs)
-		next, moved := reorderColumnIDs(liveOrder, layout.byID, drag.columnID, targetID, after)
+		next, moved := reorderDraggedColumnIDs(liveOrder, layout.byID, layout.hidden, drag.columnID, targetID, after)
 		if moved {
 			e.applyOrderChange(cx, ts, next)
 		}
@@ -581,6 +618,9 @@ func (e *tableColumnEngine[T]) handleHeaderKey(cx *Cx, headerID string, c *Table
 		}
 		if next, moved := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, c.id, dir); moved {
 			e.applyOrderChange(cx, ts, next)
+			if cx.w.focus == joinID(headerID, c.id) {
+				cx.w.revealFocus = true
+			}
 		}
 		return true
 	case modKey():
@@ -664,8 +704,12 @@ func (e *tableColumnEngine[T]) buildColumnMenuItems(cx *Cx, colID string, ts *ta
 	if e.columnMenu {
 		s := cx.w.app.resolvedStrings()
 		if e.reorderableColumns {
-			leftNext, canLeft := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, colID, -1)
-			rightNext, canRight := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, colID, 1)
+			leftDir, rightDir := -1, 1
+			if cx.LayoutDirection() == LayoutDirectionRightToLeft {
+				leftDir, rightDir = 1, -1
+			}
+			leftNext, canLeft := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, colID, leftDir)
+			rightNext, canRight := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, colID, rightDir)
 			items = append(items,
 				MenuItem{
 					ID:       "move-left",
@@ -679,9 +723,9 @@ func (e *tableColumnEngine[T]) buildColumnMenuItems(cx *Cx, colID string, ts *ta
 					Disabled: !canRight,
 					OnSelect: func(cx *Cx) { e.applyOrderChange(cx, ts, rightNext) },
 				},
-				MenuSeparator,
 			)
 		}
+		var checks []MenuItem
 		visibleCount := len(layout.cols)
 		for _, col := range layout.rawCols {
 			if !col.isHideable() {
@@ -692,21 +736,27 @@ func (e *tableColumnEngine[T]) buildColumnMenuItems(cx *Cx, colID string, ts *ta
 			if visibleCount == 1 && layout.cols[0].id == cid {
 				visible = true
 			}
-			items = append(items, MenuCheckboxItem(visible, MenuItem{
+			checks = append(checks, MenuCheckboxItem(visible, MenuItem{
 				ID:       "col-" + cid,
 				Title:    col.title,
 				Disabled: visible && visibleCount <= 1,
 				OnSelect: func(cx *Cx) { e.applyVisibilityChange(cx, ts, cid, !visible, layout) },
 			}))
 		}
-		items = append(items,
-			MenuSeparator,
-			MenuItem{
-				ID:       "reset-columns",
-				Title:    s.ResetColumns,
-				OnSelect: func(cx *Cx) { e.applyResetColumns(cx, ts, layout) },
-			},
-		)
+		if len(checks) > 0 {
+			if len(items) > 0 {
+				items = append(items, MenuSeparator)
+			}
+			items = append(items, checks...)
+		}
+		if len(items) > 0 {
+			items = append(items, MenuSeparator)
+		}
+		items = append(items, MenuItem{
+			ID:       "reset-columns",
+			Title:    s.ResetColumns,
+			OnSelect: func(cx *Cx) { e.applyResetColumns(cx, ts, layout) },
+		})
 	}
 	if e.columnContextMenu != nil {
 		custom := e.columnContextMenu(cx, colID)
@@ -793,12 +843,17 @@ func handleHeaderResizeDrag(cx *Cx, ts *tableState, colID, handleID string, minW
 	n := f.parent(target)
 	if e.Phase == DragStart {
 		tok := cx.w.interact.activeTokenFor(handleID)
+		start := n.localSize(cx.w.scale).Width
+		preview, ok := ts.widths[colID]
+		if !ok {
+			preview = start
+		}
 		ts.drag = tableResize{
 			token:   tok,
 			column:  colID,
 			handle:  handleID,
-			start:   n.localSize(cx.w.scale).Width,
-			preview: ts.widths[colID],
+			start:   start,
+			preview: preview,
 		}
 		cx.w.interact.bindTableUnlock(tok, ts)
 		return

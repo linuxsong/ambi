@@ -325,8 +325,8 @@ func TestTableColumnReorderAndVisibility(t *testing.T) {
 		h := headless(t, newView(func(*Cx) Element {
 			return Table("t", Slice([]tableRow{{name: "r0", size: 1}}, tableKey),
 				TextCol("id", "ID", func(r tableRow) string { return r.name }).Width(60),
-				TextCol("msg", "Message", func(r tableRow) string { return strings.Repeat("wrapped words ", 12) }).Width(80).Wrap(0),
-				TextCol("extra", "Extra", func(r tableRow) string { return "x" }).Width(200).Hideable(true),
+				TextCol("msg", "Message", func(r tableRow) string { return strings.Repeat("wrapped words ", 12) }).Flex(1).MinWidth(80).Wrap(0),
+				TextCol("extra", "Extra", func(r tableRow) string { return "x" }).Width(140).Hideable(true),
 			).Width(300).Height(200).
 				ColumnOrder(order).
 				HiddenColumns(hidden)
@@ -335,24 +335,199 @@ func TestTableColumnReorderAndVisibility(t *testing.T) {
 		if got := columnIDsInOrder(t, h, "t"); len(got) != 1 || got[0] != "msg" {
 			t.Fatalf("fallback visible cols = %v, want [msg]", got)
 		}
-		longH := mustBounds(t, h, "t/rows/r0").Height
 		h.do(func() {
-			hidden = []string{"id"}
-			order = []string{"extra", "msg"}
+			hidden = nil
+			order = []string{"id", "msg", "extra"}
 			h.w.invalidate(h.w.root)
 		})
-		if got := columnIDsInOrder(t, h, "t"); !slices.Equal(got, []string{"extra", "msg"}) {
-			t.Fatalf("controlled order with extra+msg = %v", got)
+		if got := columnIDsInOrder(t, h, "t"); !slices.Equal(got, []string{"id", "msg", "extra"}) {
+			t.Fatalf("controlled order with all visible = %v", got)
 		}
-		// Widening msg via new order/visibility re-measures wrapped row height.
+		narrowH := mustBounds(t, h, "t/rows/r0").Height
+		// Keeping wrap enabled while hiding a sibling widens the flex wrap column and re-measures rows.
 		h.do(func() {
-			hidden = []string{"id", "msg"}
+			hidden = []string{"extra"}
 			h.w.invalidate(h.w.root)
 		})
-		if shortH := mustBounds(t, h, "t/rows/r0").Height; shortH >= longH {
-			t.Fatalf("hiding wrapped column did not shrink row height: %v -> %v", longH, shortH)
+		if wideH := mustBounds(t, h, "t/rows/r0").Height; wideH >= narrowH {
+			t.Fatalf("widening wrapped flex column by hiding sibling did not shrink row height: %v -> %v", narrowH, wideH)
 		}
 		noErrors(t, h)
+	})
+
+	t.Run("drag_noop_over_hidden_column_boundary", func(t *testing.T) {
+		var orders [][]string
+		h := headless(t, newView(func(*Cx) Element {
+			return Table("t", Slice(multiColRows(2), tableKey),
+				TextCol("a", "A", func(r tableRow) string { return r.name }).Width(90),
+				TextCol("b", "B", func(r tableRow) string { return r.name }).Width(90),
+				TextCol("c", "C", func(r tableRow) string { return r.name }).Width(90),
+			).Width(300).Height(120).
+				ReorderableColumns(true).
+				ColumnMenu(true).
+				OnColumnOrderChange(func(_ *Cx, ids []string) { orders = append(orders, ids) })
+		}))
+		// Hide middle column "b" so visible columns are [a, c].
+		must(t, h.RightClick("t/header/b"))
+		must(t, h.Click("t/header/b/menu/col-b"))
+		if got := columnIDsInOrder(t, h, "t"); !slices.Equal(got, []string{"a", "c"}) {
+			t.Fatalf("visible cols after hiding b = %v, want [a c]", got)
+		}
+		var savedHiddenOrder []string
+		h.do(func() { savedHiddenOrder = slices.Clone(h.w.states["t"].table.order) })
+
+		checkNoOpDrag := func(srcID, dstID string, dstX float32, dstH float32, dstY float32) {
+			t.Helper()
+			src := mustBounds(t, h, srcID).Center()
+			h.PressAt(src.X, src.Y)
+			h.MoveAt(dstX, dstY)
+			var sawIndicator bool
+			h.do(func() {
+				for _, q := range h.w.presented.scene.Quads {
+					if near(q.Bounds.W, 2) && near(q.Bounds.H, dstH) {
+						sawIndicator = true
+						break
+					}
+				}
+			})
+			h.ReleaseAt(dstX, dstY)
+			if sawIndicator {
+				t.Fatalf("unexpected insertion indicator for visual no-op drag %s -> %s", srcID, dstID)
+			}
+		}
+
+		// Drag "a" onto the left half of "c" and "c" onto the right half of "a".
+		cb := mustBounds(t, h, "t/header/c")
+		checkNoOpDrag("t/header/a", "t/header/c", cb.X+10, cb.Height, cb.Y+cb.Height/2)
+		ab := mustBounds(t, h, "t/header/a")
+		checkNoOpDrag("t/header/c", "t/header/a", ab.X+ab.Width-10, ab.Height, ab.Y+ab.Height/2)
+
+		if len(orders) != 0 {
+			t.Fatalf("visual no-op drags emitted OnColumnOrderChange: %v", orders)
+		}
+		var afterOrder []string
+		h.do(func() { afterOrder = slices.Clone(h.w.states["t"].table.order) })
+		if !slices.Equal(afterOrder, savedHiddenOrder) {
+			t.Fatalf("visual no-op drags mutated hidden column order: %v -> %v", savedHiddenOrder, afterOrder)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("keyboard_reorder_reveals_moved_header", func(t *testing.T) {
+		h := headless(t, newView(func(*Cx) Element {
+			return Table("t", Slice(multiColRows(2), tableKey),
+				TextCol("a", "A", func(r tableRow) string { return r.name }).Width(100),
+				TextCol("b", "B", func(r tableRow) string { return r.name }).Width(100),
+				TextCol("c", "C", func(r tableRow) string { return r.name }).Width(100),
+				TextCol("d", "D", func(r tableRow) string { return r.name }).Width(100),
+			).Width(180).Height(120).ReorderableColumns(true)
+		}))
+		h.Focus("t/header/b")
+		must(t, h.Press("alt-right"))
+		must(t, h.Press("alt-right"))
+		var scrollX float32
+		h.do(func() { scrollX = h.w.states["t"].scroll.X })
+		if scrollX <= 0 {
+			t.Fatalf("expected horizontal reveal scroll > 0 after moving focused header right, got %v", scrollX)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("resize_press_without_move_keeps_width", func(t *testing.T) {
+		h := headless(t, newView(func(*Cx) Element {
+			return Table("t", Slice(multiColRows(2), tableKey),
+				TextCol("fixed", "Fixed", func(r tableRow) string { return r.name }).Width(120).MinWidth(40).Sortable(),
+				TextCol("flex", "Flex", func(r tableRow) string { return r.name }).Flex(1).MinWidth(40).Sortable(),
+			).Width(320).Height(120).OnSort(func(*Cx, []TableSort) {})
+		}))
+		for _, id := range []string{"fixed", "flex"} {
+			w0 := mustBounds(t, h, "t/header/"+id).Width
+			hp := mustBounds(t, h, "t/header/"+id+"/resize").Center()
+			h.PressAt(hp.X, hp.Y)
+			wPress := mustBounds(t, h, "t/header/"+id).Width
+			h.ReleaseAt(hp.X, hp.Y)
+			if !near(wPress, w0) {
+				t.Fatalf("column %s shrank on handle PressAt before move: %v -> %v", id, w0, wPress)
+			}
+		}
+		noErrors(t, h)
+	})
+}
+
+func TestTableColumnMenuRTLAndSeparators(t *testing.T) {
+	t.Run("rtl_move_direction_and_bounds", func(t *testing.T) {
+		h := NewHeadless(newView(func(*Cx) Element {
+			return Table("t", Slice(multiColRows(1), tableKey),
+				TextCol("a", "Alpha", func(r tableRow) string { return r.name }).Width(100),
+				TextCol("b", "Beta", func(r tableRow) string { return r.name }).Width(100),
+				TextCol("c", "Gamma", func(r tableRow) string { return r.name }).Width(100),
+			).Width(320).Height(140).
+				LayoutDirection(LayoutDirectionRightToLeft).
+				ReorderableColumns(true).
+				ColumnMenu(true)
+		}), HeadlessOptions{Width: 340, Height: 160, LayoutDirection: LayoutDirectionRightToLeft, verifyIncremental: true})
+		defer h.Close()
+
+		// In RTL, logical first column "a" sits at the physical right edge:
+		// MoveRight (toward start) is disabled, MoveLeft (toward end) moves "a" leftwards.
+		must(t, h.RightClick("t/header/a"))
+		menuA := "t/header/a/menu"
+		if n := h.Find(menuA + "/move-right"); n == nil || !n.Disabled {
+			t.Fatalf("RTL first col move-right = %+v, want disabled", n)
+		}
+		if n := h.Find(menuA + "/move-left"); n == nil || n.Disabled {
+			t.Fatalf("RTL first col move-left = %+v, want enabled", n)
+		}
+		must(t, h.Click(menuA+"/move-left"))
+		if got := columnIDsInOrder(t, h, "t"); !slices.Equal(got, []string{"b", "a", "c"}) {
+			t.Fatalf("RTL after move-left on a: order = %v, want [b a c]", got)
+		}
+		must(t, h.RightClick("t/header/a"))
+		must(t, h.Click(menuA+"/move-right"))
+		if got := columnIDsInOrder(t, h, "t"); !slices.Equal(got, []string{"a", "b", "c"}) {
+			t.Fatalf("RTL after move-right on a: order = %v, want [a b c]", got)
+		}
+		// Logical last column "c" sits at the physical left edge: MoveLeft is disabled.
+		must(t, h.RightClick("t/header/c"))
+		if n := h.Find("t/header/c/menu/move-left"); n == nil || !n.Disabled {
+			t.Fatalf("RTL last col move-left = %+v, want disabled", n)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("no_orphan_or_double_separators_when_non_hideable", func(t *testing.T) {
+		for _, reorderable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("reorderable=%v", reorderable), func(t *testing.T) {
+				var items []MenuItem
+				e := tableColumnEngine[tableRow]{
+					tableID:            "t",
+					reorderableColumns: reorderable,
+					columnMenu:         true,
+				}
+				cA := TextCol("a", "A", func(r tableRow) string { return r.name }).Hideable(false)
+				cB := TextCol("b", "B", func(r tableRow) string { return r.name }).Hideable(false)
+				layout := tableColumnLayout[tableRow]{
+					rawCols:  []*TableColumn[tableRow]{cA, cB},
+					rawIDs:   []string{"a", "b"},
+					byID:     map[string]*TableColumn[tableRow]{"a": cA, "b": cB},
+					allOrder: []string{"a", "b"},
+					cols:     []*TableColumn[tableRow]{cA, cB},
+				}
+				h := headless(t, newView(func(*Cx) Element { return Div() }))
+				h.do(func() {
+					items = e.buildColumnMenuItems(&Cx{w: h.w}, "a", &tableState{}, layout)
+				})
+				if len(items) == 0 || items[0].Separator || items[len(items)-1].Separator {
+					t.Fatalf("orphan edge separator in items: %+v", items)
+				}
+				for i := 1; i < len(items); i++ {
+					if items[i].Separator && items[i-1].Separator {
+						t.Fatalf("double separator at index %d: %+v", i, items)
+					}
+				}
+				noErrors(t, h)
+			})
+		}
 	})
 }
 
@@ -485,7 +660,7 @@ func TestTableColumnsIncrementalRandom(t *testing.T) {
 	steps := 80
 	if raw := os.Getenv("AMBI_INCREMENTAL_STEPS"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			steps = min(n, 400)
+			steps = n
 		}
 	}
 	rng := rand.New(rand.NewSource(75))
@@ -523,7 +698,7 @@ func TestTableColumnsIncrementalRandom(t *testing.T) {
 	defer h.Close()
 
 	for step := range steps {
-		switch rng.Intn(5) {
+		switch rng.Intn(7) {
 		case 0:
 			col := allIDs[rng.Intn(len(allIDs))]
 			if h.Find("t/header/"+col) != nil {
@@ -576,6 +751,32 @@ func TestTableColumnsIncrementalRandom(t *testing.T) {
 				must(t, h.Press("alt-left"))
 			} else {
 				must(t, h.Press("alt-right"))
+			}
+		case 5:
+			ids := columnIDsInOrder(t, h, "t")
+			if len(ids) >= 2 {
+				srcID := ids[rng.Intn(len(ids))]
+				dstID := ids[rng.Intn(len(ids))]
+				src := mustBounds(t, h, "t/header/"+srcID).Center()
+				dstB := mustBounds(t, h, "t/header/"+dstID)
+				dstX := dstB.X + 10
+				if rng.Intn(2) == 0 {
+					dstX = dstB.X + dstB.Width - 10
+				}
+				h.Drag(src.X, src.Y, dstX, dstB.Y+dstB.Height/2)
+			}
+		case 6:
+			ids := columnIDsInOrder(t, h, "t")
+			pick := ids[rng.Intn(len(ids))]
+			menuID := "t/header/" + pick + "/menu"
+			must(t, h.RightClick("t/header/"+pick))
+			choices := []string{"move-left", "move-right", "col-a", "col-b", "col-c", "reset-columns"}
+			choice := choices[rng.Intn(len(choices))]
+			itemID := menuID + "/" + choice
+			if n := h.Find(itemID); n != nil && !n.Disabled {
+				must(t, h.Click(itemID))
+			} else {
+				must(t, h.Press("escape"))
 			}
 		}
 		if len(columnIDsInOrder(t, h, "t")) == 0 {

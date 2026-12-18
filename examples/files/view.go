@@ -165,6 +165,7 @@ func (b *Browser) listPane(cx *ui.Cx) ui.Element {
 		}).Width(modifiedWidth).Sortable(),
 	).RowHeight(entryRowHeight).Grow(1).Border(1, ui.Transparent).FocusStyle(focusBorder(th)).Ref(&b.entryList).
 		Sort(ui.TableSort{ColumnID: b.sortCol, Descending: b.sortDesc}).
+		MultiSort(false).
 		OnSort(func(cx *ui.Cx, sorts []ui.TableSort) {
 			if len(sorts) > 0 {
 				b.setSort(cx, sorts[0].ColumnID, sorts[0].Descending)

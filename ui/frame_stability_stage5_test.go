@@ -4063,7 +4063,7 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvAPt.X, Y: wvAPt.Y})
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
 			ph.Preedit("拼", 3)
-			h.w.dismissLayers(h.w.presented.byID.get("root/aWrap/wvA"), wvAPt, true)
+			h.w.dismissLayers(h.w.presented.byID.get("root/aWrap/wvA"), wvAPt, platform.ButtonLeft)
 			if popDismisses != 1 {
 				return
 			}
@@ -4322,8 +4322,8 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 			// Re-arm capture on closed A and verify PointerDown on B is neither conflict-blocked nor denied.
 			h.w.interact.setHostCapture("root/aWrap/wvA", h.w.hosts["root/aWrap/wvA"], platform.ButtonLeft)
 			cw.resetForwarded()
-			nodeB := h.w.presented.byID.get("root/bWrap/wvB")
-			conflictAfterClosed = h.w.hostDownCaptureConflict(h.w.presented, nodeB, windowContent, nil, platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft}, wvBPt)
+			plan := h.w.planPointerDown(h.w.presented, wvBPt, platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft})
+			conflictAfterClosed = plan.hostConflict || plan.kind != downLeftHostForward
 			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvBPt.X, Y: wvBPt.Y, Clicks: 1})
 			for _, ev := range cw.pointers {
 				if ev.id == "root/bWrap/wvB" && ev.ev.Kind == platform.PointerDown {

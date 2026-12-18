@@ -479,21 +479,30 @@ func (l *interactionLedger) setHostHover(id string, st *hostState) {
 	l.host.hoverSt = st
 }
 
-func (w *windowRuntime) canAcquireHostCapture(id string, st *hostState) bool {
+// hostCaptureHeldByOther reports whether another live, non-closed composited
+// host currently owns forwarded capture without mutating interact state.
+func (w *windowRuntime) hostCaptureHeldByOther(id string, st *hostState) bool {
 	if id == "" || st == nil {
 		return false
 	}
 	l := &w.interact
-	if l.host.captureID == "" {
-		return true
-	}
-	if l.host.captureID == id && l.host.captureSt == st {
-		return true
-	}
-	if l.host.captureSt != nil && w.hosts != nil && w.hosts[l.host.captureID] == l.host.captureSt && !w.closedHosts[l.host.captureID] {
+	if l.host.captureID == "" || (l.host.captureID == id && l.host.captureSt == st) {
 		return false
 	}
-	l.clearHostCapture()
+	return l.host.captureSt != nil && w.hosts != nil && w.hosts[l.host.captureID] == l.host.captureSt && !w.closedHosts[l.host.captureID]
+}
+
+func (w *windowRuntime) canAcquireHostCapture(id string, st *hostState) bool {
+	if id == "" || st == nil {
+		return false
+	}
+	if w.hostCaptureHeldByOther(id, st) {
+		return false
+	}
+	l := &w.interact
+	if l.host.captureID != "" && !(l.host.captureID == id && l.host.captureSt == st) {
+		l.clearHostCapture()
+	}
 	return true
 }
 
@@ -903,15 +912,19 @@ func (w *windowRuntime) freezeDragEndForUnlock(id string, gs gestureState, prevF
 			var owner View
 			var dir LayoutDirection
 			var th *Theme
+			onEnd := gs.unlock.slider.onEndSingle
 			if prevFrame != nil {
 				if old := prevFrame.byID.get(id); old != nil {
 					if reqDisabled && old.disabled {
 						return frozenDragEnd{}, false, true
 					}
 					owner, dir, th = old.owner, old.ts.layoutDirection, w.nodeTheme(old)
+					if old.slider != nil && !old.slider.rangeThumb && old.slider.singleSlider {
+						onEnd = old.slider.onEndSingle
+					}
 				}
 			}
-			if gs.unlock.slider.onEndSingle == nil {
+			if onEnd == nil {
 				return frozenDragEnd{}, false, true
 			}
 			return frozenDragEnd{
@@ -921,7 +934,7 @@ func (w *windowRuntime) freezeDragEndForUnlock(id string, gs gestureState, prevF
 				dir:          dir,
 				th:           th,
 				sliderValues: gs.unlock.slider.values,
-				onSliderEnd:  gs.unlock.slider.onEndSingle,
+				onSliderEnd:  onEnd,
 			}, true, true
 		}
 	case unlockRangeSlider:
@@ -929,15 +942,21 @@ func (w *windowRuntime) freezeDragEndForUnlock(id string, gs gestureState, prevF
 			var owner View
 			var dir LayoutDirection
 			var th *Theme
+			onEnd := gs.unlock.slider.onEndRange
 			if prevFrame != nil {
 				if old := prevFrame.byID.get(id); old != nil {
 					if reqDisabled && old.disabled {
 						return frozenDragEnd{}, false, true
 					}
 					owner, dir, th = old.owner, old.ts.layoutDirection, w.nodeTheme(old)
+					if old.role == RoleGroup && old.onDrag != nil {
+						if stThumb := prevFrame.byID.get(joinID(id, rangeThumbIDs[0])); stThumb != nil && stThumb.slider != nil && stThumb.slider.rangeThumb {
+							onEnd = stThumb.slider.onEndRange
+						}
+					}
 				}
 			}
-			if gs.unlock.slider.onEndRange == nil {
+			if onEnd == nil {
 				return frozenDragEnd{}, false, true
 			}
 			return frozenDragEnd{
@@ -947,7 +966,7 @@ func (w *windowRuntime) freezeDragEndForUnlock(id string, gs gestureState, prevF
 				dir:          dir,
 				th:           th,
 				sliderValues: gs.unlock.slider.values,
-				onRangeEnd:   gs.unlock.slider.onEndRange,
+				onRangeEnd:   onEnd,
 			}, true, true
 		}
 	case unlockTable:

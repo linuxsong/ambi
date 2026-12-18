@@ -140,12 +140,11 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	p := Point{e.X, e.Y}
 	w.interact.pointerMods = Modifiers(e.Mods)
 	defer func() { w.interact.pointerMods = 0 }()
-	var downHit, downRegionNode *node
-	var downRegion windowRegion
+	var downPlan pointerDownPlan
 	if e.Kind == platform.PointerDown {
-		downHit, downRegion, downRegionNode = f.windowHit(p)
-		if w.hostDownCaptureConflict(f, downHit, downRegion, downRegionNode, e, p) {
-			w.dismissLayers(downHit, p, e.Button == platform.ButtonLeft)
+		downPlan = w.planPointerDown(f, p, e)
+		if downPlan.hostConflict {
+			w.dismissLayers(downPlan.hit, p, e.Button)
 			return
 		}
 	}
@@ -235,220 +234,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			}
 		}
 	case platform.PointerDown:
-		w.cancelTextClick()
-		primary := e.Button == platform.ButtonLeft
-		if primary {
-			w.interact.primary.gesture.suppressPress = false
-			w.interact.primary.gesture.linkPressID = ""
-		}
-		hit, region, regionNode := downHit, downRegion, downRegionNode
-		w.updateHoverHit(f, hit)
-		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
-			return
-		}
-		w.hideTooltip()
-		suppress := w.dismissLayers(hit, p, primary)
-		// OnDismiss can open a modal and cancel the press on this stack.
-		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f && w.presented.blocked(hit) {
-			return
-		}
-		if primary {
-			w.interact.primary.gesture.suppressPress = suppress
-		}
-		if w.titleBar != nil {
-			if e.Button == platform.ButtonLeft {
-				w.titleBar.moveArmed = false
-			}
-			if region != windowDrag || w.interact.primary.gesture.suppressPress || e.Button != platform.ButtonLeft {
-				w.titleBar.firstPress = time.Time{}
-			}
-		}
-		if region == windowControl {
-			if e.Button == platform.ButtonLeft {
-				w.cancelDrag()
-				w.capturePress(regionNode)
-			}
-			return
-		}
-		if e.Button == platform.ButtonRight {
-			var fallback *node
-			for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
-				if n.menuOpener == menuOpenerBlockedTab {
-					return
-				}
-				if n.hasContextMenu() {
-					n.onContextMenu(w.nodeContext(n), p.X, p.Y)
-					w.afterHandler(n.owner, causeEvent, n.id)
-					return
-				}
-				if fallback == nil && n.hasBuiltinSelectableMenu() {
-					fallback = n
-				}
-				if n.kind == kindWebView && w.compositedHostForwarder(n) != nil {
-					break
-				}
-				if region == windowDrag && (n == regionNode || n.layer != nil || n.kind == kindWebView) {
-					break
-				}
-			}
-			if fallback != nil {
-				w.openSelectableTextMenu(fallback, p, false)
-				return
-			}
-			if fwd := w.compositedHostForwarder(hit); fwd != nil {
-				origSt := w.hosts[hit.id]
-				if hit.focusable && hit.id != "" {
-					w.leavePreedit(hit.id)
-					w.setFocus(hit.id, false)
-				}
-				w.forwardHostPointerDown(f, hit, e, p, origSt, true)
-				return
-			}
-			if region == windowDrag {
-				w.titleBarPress(e, p)
-			}
-			return
-		}
-		if region == windowDrag && !w.interact.primary.gesture.suppressPress {
-			w.titleBarPress(e, p)
-			return
-		}
-		if hit == nil {
-			return
-		}
-		if e.Button == platform.ButtonMiddle {
-			w.interact.middlePress = ""
-			if t := target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }); t != nil {
-				w.interact.middlePress = t.id
-				return
-			}
-			if !w.interact.primary.gesture.suppressPress {
-				w.forwardHostPointerDown(f, hit, e, p, nil, false)
-			}
-			return
-		}
-		if e.Button != platform.ButtonLeft {
-			return
-		}
-		if n, axis := f.scrollbarAt(hit, p, true); n != nil {
-			g := f.window(n)
-			q, vis := g.unmap(p), g.visible() // in n's space
-			var grab float32
-			if axis == scrollbarVertical {
-				th := n.thumb(vis)
-				grab = th.Height / 2
-				if th.Contains(q) {
-					grab = q.Y - th.Y
-				}
-			} else {
-				th := n.hThumb(vis)
-				grab = th.Width / 2
-				if th.Contains(q) {
-					grab = q.X - th.X
-				}
-			}
-			w.interact.nextToken++
-			w.interact.scroll = scrollbarDragState{
-				token:      w.interact.nextToken,
-				id:         n.id,
-				grab:       grab,
-				horizontal: axis == scrollbarHorizontal,
-			}
-			w.dragScrollbar(f, n, p)
-			return
-		}
-		linkText := f.richLinkParent(hit)
-		wasFocused := w.focus
-		fn := target(f, hit, func(n *node) bool { return n.focusable && n.id != "" })
-		if fn == hit && linkText != nil && linkText.selectable && e.Clicks >= 2 {
-			fn = linkText
-		}
-		if fn != nil {
-			w.leavePreedit(fn.id)
-			// The title's activation moves focus after saving where it was.
-			if fn.menuOpener != menuOpenerBarTitle {
-				w.setFocus(fn.id, false)
-			}
-		} else if c := labelTarget(f, hit); c != nil {
-			w.leavePreedit(c.id)
-			w.setFocus(c.id, false)
-		} else if card := webDialogOf(f, hit); card != nil {
-			// A press on a WebView's built-in dialog or the page under it
-			// moves focus into the dialog.
-			if fo := f.byID.get(w.focus); fo == nil || !f.contains(card, fo) {
-				if t := webDialogFocus(f, card); t != nil {
-					w.leavePreedit(t.id)
-					w.setFocus(t.id, false)
-				}
-			}
-		} else if fo := f.byID.get(w.focus); fo != nil && !f.contains(fo, hit) && !f.inToast(hit) {
-			// Toasts do not take focus, and clicking them keeps it.
-			w.leavePreedit("")
-			w.setFocus("", false)
-		}
-		if w.focus != wasFocused {
-			w.refAsk.userMovedFocus()
-		}
-		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
-			return
-		}
-		t := target(f, hit, pointerPressTarget)
-		if t == hit && linkText != nil {
-			if linkText.selectable && e.Clicks >= 2 {
-				t = linkText
-			} else if e.Clicks == 1 && !w.interact.primary.gesture.suppressPress {
-				w.interact.primary.gesture.linkPressID, w.interact.primary.gesture.linkPressAt = t.id, p
-			}
-		}
-		w.armDrag(hit, t, p)
-		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
-			return
-		}
-		if t == nil {
-			if !w.interact.primary.gesture.suppressPress {
-				w.forwardHostPointerDown(f, hit, e, p, nil, false)
-			}
-			return
-		}
-		if t.isBusy() {
-			return
-		}
-		tok := w.capturePress(t)
-		if d := w.interact.dnd; d != nil && !d.active && !d.external {
-			d.pressID, d.pressToken = t.id, tok
-		}
-		if t.onDrag != nil {
-			w.drag(t, DragStart, p)
-			if !w.canContinueGesture(tok) || w.presented != f {
-				return
-			}
-		}
-		if t.selectable {
-			w.setSelectionOwner(t.id)
-			w.interact.selectUnit = selectUnit{}
-			w.textPointer(t, p, e.Mods&platform.ModShift != 0)
-			if e.Clicks >= 2 {
-				w.interact.selectUnit = w.textSelection(t).selectClicks(e.Clicks, true, false)
-				w.interact.selectUnit.token = tok
-				w.interact.selectUnit.id = t.id
-			}
-			if t.hasTextClick() && t == hit && !w.interact.primary.gesture.suppressPress && e.Clicks == 1 && e.Mods == 0 {
-				w.beginTextClick(t, p, tok)
-			}
-		}
-		if t.kind == kindTextField {
-			w.setSelectionOwner("")
-			w.fieldPointer(t, p, e.Mods&platform.ModShift != 0)
-			w.interact.selectUnit = selectUnit{}
-			if ed := w.fieldEdit(t); ed != nil {
-				if e.Clicks >= 2 && t.tf != nil {
-					w.interact.selectUnit = ed.selectClicks(e.Clicks, t.tf.multiline, t.tf.secure)
-					w.interact.selectUnit.token = tok
-					w.interact.selectUnit.id = t.id
-				}
-				w.requestAreaCaret(t, ed, 0)
-			}
-		}
+		w.executePointerDown(f, p, e, downPlan)
 	case platform.PointerUp:
 		w.pointerUp(f, p, e, true)
 	case platform.PointerLeave:
@@ -854,21 +640,67 @@ func (w *windowRuntime) dragScrollbar(f *frame, n *node, p Point) {
 	}
 }
 
-func (w *windowRuntime) hostDownCaptureConflict(f *frame, hit *node, region windowRegion, regionNode *node, e platform.PointerEvent, p Point) bool {
-	if region == windowControl || hit == nil || hit.id == "" || w.compositedHostForwarder(hit) == nil {
-		return false
+type pointerDownKind uint8
+
+const (
+	downNone pointerDownKind = iota
+	downWindowControl
+	downRightBlocked
+	downRightContextMenu
+	downRightSelectableMenu
+	downRightHostForward
+	downRightTitleBar
+	downMiddleTarget
+	downMiddleHostForward
+	downLeftScrollbar
+	downLeftElement
+	downLeftHostForward
+	downLeftPassive
+)
+
+type pointerDownPlan struct {
+	kind               pointerDownKind
+	hit                *node
+	region             windowRegion
+	regionNode         *node
+	target             *node
+	focusTarget        *node
+	webDialog          *node
+	linkText           *node
+	scrollAxis         scrollbarAxis
+	titleBarDrag       bool
+	focusCheckBarTitle bool
+	hostConflict       bool
+}
+
+// planPointerDown performs read-only hit classification, route arbitration,
+// and host capture conflict detection before pointerBody mutates pointer or
+// hover state.
+func (w *windowRuntime) planPointerDown(f *frame, p Point, e platform.PointerEvent) pointerDownPlan {
+	hit, region, regionNode := f.windowHit(p)
+	plan := pointerDownPlan{
+		hit:        hit,
+		region:     region,
+		regionNode: regionNode,
 	}
-	st := w.hosts[hit.id]
-	l := &w.interact
-	if st == nil || l.host.captureID == "" || (l.host.captureID == hit.id && l.host.captureSt == st) ||
-		l.host.captureSt == nil || w.hosts == nil || w.hosts[l.host.captureID] != l.host.captureSt || w.closedHosts[l.host.captureID] {
-		return false
+	if region == windowControl {
+		plan.kind = downWindowControl
+		return plan
 	}
-	switch e.Button {
-	case platform.ButtonRight:
+	if e.Button == platform.ButtonRight {
+		var fallback *node
 		for n := hit; n != nil && !f.blocked(n); n = f.parent(n) {
-			if n.menuOpener == menuOpenerBlockedTab || n.hasContextMenu() || n.hasBuiltinSelectableMenu() {
-				return false
+			if n.menuOpener == menuOpenerBlockedTab {
+				plan.kind = downRightBlocked
+				return plan
+			}
+			if n.hasContextMenu() {
+				plan.kind = downRightContextMenu
+				plan.target = n
+				return plan
+			}
+			if fallback == nil && n.hasBuiltinSelectableMenu() {
+				fallback = n
 			}
 			if n.kind == kindWebView && w.compositedHostForwarder(n) != nil {
 				break
@@ -877,17 +709,269 @@ func (w *windowRuntime) hostDownCaptureConflict(f *frame, hit *node, region wind
 				break
 			}
 		}
-		return true
-	case platform.ButtonMiddle:
-		return target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }) == nil
-	case platform.ButtonLeft:
-		if region == windowDrag || target(f, hit, pointerPressTarget) != nil {
-			return false
+		if fallback != nil {
+			plan.kind = downRightSelectableMenu
+			plan.target = fallback
+			return plan
 		}
-		sb, _ := f.scrollbarAt(hit, p, true)
-		return sb == nil
-	default:
-		return false
+		if w.compositedHostForwarder(hit) != nil {
+			plan.kind = downRightHostForward
+			plan.hostConflict = w.hostCaptureHeldByOther(hit.id, w.hosts[hit.id])
+			return plan
+		}
+		if region == windowDrag {
+			plan.kind = downRightTitleBar
+		}
+		return plan
+	}
+	if region == windowDrag {
+		plan.titleBarDrag = true
+	}
+	if hit == nil {
+		return plan
+	}
+	if e.Button == platform.ButtonMiddle {
+		if t := target(f, hit, func(n *node) bool { return n.onMiddle != nil && n.id != "" }); t != nil {
+			plan.kind = downMiddleTarget
+			plan.target = t
+			return plan
+		}
+		if w.compositedHostForwarder(hit) != nil {
+			plan.kind = downMiddleHostForward
+			plan.hostConflict = w.hostCaptureHeldByOther(hit.id, w.hosts[hit.id])
+		}
+		return plan
+	}
+	if e.Button != platform.ButtonLeft {
+		return plan
+	}
+	if n, axis := f.scrollbarAt(hit, p, true); n != nil {
+		plan.kind = downLeftScrollbar
+		plan.target = n
+		plan.scrollAxis = axis
+		return plan
+	}
+	plan.linkText = f.richLinkParent(hit)
+	fn := target(f, hit, func(n *node) bool { return n.focusable && n.id != "" })
+	if fn == hit && plan.linkText != nil && plan.linkText.selectable && e.Clicks >= 2 {
+		fn = plan.linkText
+	}
+	if fn != nil {
+		plan.focusTarget = fn
+		plan.focusCheckBarTitle = true
+	} else if c := labelTarget(f, hit); c != nil {
+		plan.focusTarget = c
+	} else if card := webDialogOf(f, hit); card != nil {
+		plan.webDialog = card
+	}
+	t := target(f, hit, pointerPressTarget)
+	if t == hit && plan.linkText != nil && plan.linkText.selectable && e.Clicks >= 2 {
+		t = plan.linkText
+	}
+	if t != nil {
+		plan.kind = downLeftElement
+		plan.target = t
+		return plan
+	}
+	if w.compositedHostForwarder(hit) != nil {
+		plan.kind = downLeftHostForward
+		if !plan.titleBarDrag {
+			plan.hostConflict = w.hostCaptureHeldByOther(hit.id, w.hosts[hit.id])
+		}
+		return plan
+	}
+	plan.kind = downLeftPassive
+	return plan
+}
+
+// executePointerDown commits hover, layer dismissal, focus, capture, and
+// dispatch from a precomputed non-conflicting pointerDownPlan.
+func (w *windowRuntime) executePointerDown(f *frame, p Point, e platform.PointerEvent, plan pointerDownPlan) {
+	w.cancelTextClick()
+	primary := e.Button == platform.ButtonLeft
+	if primary {
+		w.interact.primary.gesture.suppressPress = false
+		w.interact.primary.gesture.linkPressID = ""
+	}
+	hit := plan.hit
+	w.updateHoverHit(f, hit)
+	if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+		return
+	}
+	w.hideTooltip()
+	suppress := w.dismissLayers(hit, p, e.Button)
+	// OnDismiss can open a modal and cancel the press on this stack.
+	if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f && w.presented.blocked(hit) {
+		return
+	}
+	if primary {
+		w.interact.primary.gesture.suppressPress = suppress
+	}
+	if w.titleBar != nil {
+		if primary {
+			w.titleBar.moveArmed = false
+		}
+		if plan.region != windowDrag || w.interact.primary.gesture.suppressPress || !primary {
+			w.titleBar.firstPress = time.Time{}
+		}
+	}
+	if plan.kind == downWindowControl {
+		if primary {
+			w.cancelDrag()
+			w.capturePress(plan.regionNode)
+		}
+		return
+	}
+	switch plan.kind {
+	case downRightBlocked:
+		return
+	case downRightContextMenu:
+		plan.target.onContextMenu(w.nodeContext(plan.target), p.X, p.Y)
+		w.afterHandler(plan.target.owner, causeEvent, plan.target.id)
+		return
+	case downRightSelectableMenu:
+		w.openSelectableTextMenu(plan.target, p, false)
+		return
+	case downRightHostForward:
+		if fwd := w.compositedHostForwarder(hit); fwd != nil {
+			origSt := w.hosts[hit.id]
+			if hit.focusable && hit.id != "" {
+				w.leavePreedit(hit.id)
+				w.setFocus(hit.id, false)
+			}
+			w.forwardHostPointerDown(f, hit, e, p, origSt, true)
+		}
+		return
+	case downRightTitleBar:
+		w.titleBarPress(e, p)
+		return
+	}
+	if plan.titleBarDrag && !w.interact.primary.gesture.suppressPress {
+		w.titleBarPress(e, p)
+		return
+	}
+	if e.Button == platform.ButtonMiddle {
+		w.interact.middlePress = ""
+	}
+	switch plan.kind {
+	case downNone:
+		return
+	case downMiddleTarget:
+		w.interact.middlePress = plan.target.id
+		return
+	case downMiddleHostForward:
+		if !w.interact.primary.gesture.suppressPress {
+			w.forwardHostPointerDown(f, hit, e, p, nil, false)
+		}
+		return
+	case downLeftScrollbar:
+		n, axis := plan.target, plan.scrollAxis
+		g := f.window(n)
+		q, vis := g.unmap(p), g.visible() // in n's space
+		var grab float32
+		if axis == scrollbarVertical {
+			th := n.thumb(vis)
+			grab = th.Height / 2
+			if th.Contains(q) {
+				grab = q.Y - th.Y
+			}
+		} else {
+			th := n.hThumb(vis)
+			grab = th.Width / 2
+			if th.Contains(q) {
+				grab = q.X - th.X
+			}
+		}
+		w.interact.nextToken++
+		w.interact.scroll = scrollbarDragState{
+			token:      w.interact.nextToken,
+			id:         n.id,
+			grab:       grab,
+			horizontal: axis == scrollbarHorizontal,
+		}
+		w.dragScrollbar(f, n, p)
+		return
+	case downLeftElement, downLeftHostForward, downLeftPassive:
+		wasFocused := w.focus
+		if plan.focusTarget != nil {
+			w.leavePreedit(plan.focusTarget.id)
+			// The title's activation moves focus after saving where it was.
+			if !plan.focusCheckBarTitle || plan.focusTarget.menuOpener != menuOpenerBarTitle {
+				w.setFocus(plan.focusTarget.id, false)
+			}
+		} else if plan.webDialog != nil {
+			// A press on a WebView's built-in dialog or the page under it
+			// moves focus into the dialog.
+			if fo := f.byID.get(w.focus); fo == nil || !f.contains(plan.webDialog, fo) {
+				if wt := webDialogFocus(f, plan.webDialog); wt != nil {
+					w.leavePreedit(wt.id)
+					w.setFocus(wt.id, false)
+				}
+			}
+		} else if fo := f.byID.get(w.focus); fo != nil && !f.contains(fo, hit) && !f.inToast(hit) {
+			// Toasts do not take focus, and clicking them keeps it.
+			w.leavePreedit("")
+			w.setFocus("", false)
+		}
+		if w.focus != wasFocused {
+			w.refAsk.userMovedFocus()
+		}
+		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+			return
+		}
+		t := plan.target
+		if t != nil && t == hit && plan.linkText != nil && e.Clicks == 1 && !w.interact.primary.gesture.suppressPress {
+			w.interact.primary.gesture.linkPressID, w.interact.primary.gesture.linkPressAt = t.id, p
+		}
+		w.armDrag(hit, t, p)
+		if w.inputRevoked() || w.buttonCanceled(e.Button) || w.presented != f {
+			return
+		}
+		if plan.kind == downLeftHostForward {
+			if !w.interact.primary.gesture.suppressPress {
+				w.forwardHostPointerDown(f, hit, e, p, nil, false)
+			}
+			return
+		}
+		if t == nil || t.isBusy() {
+			return
+		}
+		tok := w.capturePress(t)
+		if d := w.interact.dnd; d != nil && !d.active && !d.external {
+			d.pressID, d.pressToken = t.id, tok
+		}
+		if t.onDrag != nil {
+			w.drag(t, DragStart, p)
+			if !w.canContinueGesture(tok) || w.presented != f {
+				return
+			}
+		}
+		if t.selectable {
+			w.setSelectionOwner(t.id)
+			w.interact.selectUnit = selectUnit{}
+			w.textPointer(t, p, e.Mods&platform.ModShift != 0)
+			if e.Clicks >= 2 {
+				w.interact.selectUnit = w.textSelection(t).selectClicks(e.Clicks, true, false)
+				w.interact.selectUnit.token = tok
+				w.interact.selectUnit.id = t.id
+			}
+			if t.hasTextClick() && t == hit && !w.interact.primary.gesture.suppressPress && e.Clicks == 1 && e.Mods == 0 {
+				w.beginTextClick(t, p, tok)
+			}
+		}
+		if t.kind == kindTextField {
+			w.setSelectionOwner("")
+			w.fieldPointer(t, p, e.Mods&platform.ModShift != 0)
+			w.interact.selectUnit = selectUnit{}
+			if ed := w.fieldEdit(t); ed != nil {
+				if e.Clicks >= 2 && t.tf != nil {
+					w.interact.selectUnit = ed.selectClicks(e.Clicks, t.tf.multiline, t.tf.secure)
+					w.interact.selectUnit.token = tok
+					w.interact.selectUnit.id = t.id
+				}
+				w.requestAreaCaret(t, ed, 0)
+			}
+		}
 	}
 }
 

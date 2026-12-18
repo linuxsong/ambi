@@ -495,17 +495,31 @@ func layerHorizontal(ltr, rtl, width, left, right float32, rightToLeft bool) flo
 	return ltr
 }
 
+func (w *windowRuntime) canContinueLayerDismiss(f *frame, btn platform.MouseButton) bool {
+	return f != nil && w.presented == f && !w.inputRevoked() && !w.buttonCanceled(btn)
+}
+
 // dismissLayers handles a pointer press and reports whether it dismissed
 // a layer whose trigger contains hit, or a dialog backdrop scrim.
-func (w *windowRuntime) dismissLayers(hit *node, p Point, primary bool) (suppress bool) {
+func (w *windowRuntime) dismissLayers(hit *node, p Point, btn platform.MouseButton) (suppress bool) {
 	f := w.presented
+	if !w.canContinueLayerDismiss(f, btn) {
+		return false
+	}
+	primary := btn == platform.ButtonLeft
 	dismissedAny := false
 	for i := len(f.root.children) - 1; i >= 1; i-- {
+		if !w.canContinueLayerDismiss(f, btn) {
+			break
+		}
 		l := f.root.children[i]
 		if l.layer != nil && l.layer.scrim {
 			if primary && !dismissedAny && f.scrimPress(l, hit, p) && w.runDismiss(l) {
 				dismissedAny = true
 				suppress = true
+				if !w.canContinueLayerDismiss(f, btn) {
+					break
+				}
 			}
 			continue
 		}
@@ -515,10 +529,13 @@ func (w *windowRuntime) dismissLayers(hit *node, p Point, primary bool) (suppres
 		dismiss, trigger := f.layerPress(l, hit)
 		if dismiss && w.runDismiss(l) {
 			dismissedAny = true
-			if l.layer != nil && l.layer.usesPopoverFocus() && l.id != "" {
+			if !w.closed && l.layer != nil && l.layer.usesPopoverFocus() && l.id != "" {
 				w.markPopoverDismiss(l.id, popoverDismissPointer)
 			}
 			suppress = suppress || trigger
+			if !w.canContinueLayerDismiss(f, btn) {
+				break
+			}
 		}
 	}
 	return suppress

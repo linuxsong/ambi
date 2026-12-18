@@ -90,7 +90,7 @@ func (w *windowRuntime) setFocus(id string, keyboard bool) bool {
 	if w.building {
 		return w.setFocusCore(id, keyboard, true)
 	}
-	if w.commitPhase != phaseIdle {
+	if w.inFrameOrCommit() {
 		return w.setFocusCore(id, keyboard, false)
 	}
 	var ok bool
@@ -383,7 +383,7 @@ func (w *windowRuntime) moveFocusTo(target *node) {
 		return
 	}
 	if w.presented != nil {
-		if w.commitPhase == phaseIdle && !w.building {
+		if !w.inFrameOrCommit() && !w.building {
 			w.runInternalCommit(func() bool {
 				return w.closed || !w.focusTargetValid(target.id)
 			}, func() {

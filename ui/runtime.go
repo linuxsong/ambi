@@ -920,18 +920,24 @@ func (w *windowRuntime) produceFrame(submit bool) {
 		}
 		return
 	}
+	outerActive := w.commitPhase != phaseIdle
 	w.producingFrame = true
-	defer w.abortProduceFrame()
-	w.produceFrameBody(submit)
-	w.finishProduceFrame()
+	defer w.abortProduceFrame(outerActive)
+	w.produceFrameBody(submit, outerActive)
+	w.finishProduceFrame(outerActive)
 }
 
-func (w *windowRuntime) abortProduceFrame() {
+func (w *windowRuntime) abortProduceFrame(outerActive bool) {
 	if !w.producingFrame {
 		return
 	}
 	w.producingFrame = false
 	w.reentrantFrameAsked = false
+	// Preserve outer safe-exit inputs and pending tray state when a nested
+	// produceFrame inside an active drain batch unwinds.
+	if outerActive {
+		return
+	}
 	if !w.inInputDispatch() {
 		w.clearDeferredSafeExitState()
 	} else if p := w.trayPanel; p != nil {
@@ -939,7 +945,7 @@ func (w *windowRuntime) abortProduceFrame() {
 	}
 }
 
-func (w *windowRuntime) finishProduceFrame() {
+func (w *windowRuntime) finishProduceFrame(outerActive bool) {
 	w.producingFrame = false
 	if w.reentrantFrameAsked {
 		w.reentrantFrameAsked = false
@@ -951,12 +957,64 @@ func (w *windowRuntime) finishProduceFrame() {
 			w.deferredInputFrame = true
 		}
 	}
-	if !w.inInputDispatch() && !w.closed && w.commitPhase == phaseIdle && !w.building {
+	if !outerActive && !w.inInputDispatch() && !w.closed && w.commitPhase == phaseIdle && !w.building {
 		if w.hasPendingSafeExitWork() {
 			w.runInputSafeExit()
 		} else if len(w.waiters) > 0 {
 			w.resolveWaiters()
 		}
+	}
+}
+
+func (w *windowRuntime) finishNonCommitFrameExit(outerActive, resolve bool) {
+	if w.closed {
+		if !outerActive {
+			w.discardQueuedPostCommit()
+		}
+	} else {
+		w.drainFrameExitEffects(outerActive)
+		if w.closed && !outerActive {
+			w.discardQueuedPostCommit()
+		}
+	}
+	if resolve && !outerActive {
+		w.resolveWaitersAtFrameExit()
+	}
+}
+
+func (w *windowRuntime) finishFailedFrame(err error, paintIDs map[string]bool, wasDiscretePending, outerActive bool) {
+	w.imageFrameFailed()
+	w.iconFrameFailed()
+	if _, fullBuild := err.(frameBuildError); !fullBuild {
+		w.resetPathDerivedCache()
+	}
+	w.rollbackValueReads()
+	if !w.closed && !w.repaintBlocked && len(paintIDs) > 0 && (!w.needsFrame || w.paintOnly || w.repaint) {
+		if w.paintIDs == nil {
+			w.paintIDs = paintIDs
+		} else {
+			for id := range paintIDs {
+				w.paintIDs[id] = true
+			}
+		}
+	}
+	deferred := w.takeDeferredErrs()
+	if !w.closed {
+		w.enqueuePostCommitErrors(deferred...)
+		w.enqueuePostCommitError(err)
+	}
+	w.drainFrameExitEffects(outerActive)
+	if w.closed && !outerActive {
+		w.discardQueuedPostCommit()
+	}
+	if !w.closed && wasDiscretePending && w.hasPendingDiscreteFlush() {
+		w.discreteInputPending = true
+	}
+	if w.presented != nil && w.visualStale && !w.closed && !w.platHidden && w.hasRenderSurface() {
+		w.requestVisualFrame()
+	}
+	if !outerActive {
+		w.resolveWaitersAtFrameExit()
 	}
 }
 
@@ -966,7 +1024,7 @@ func (w *windowRuntime) clearIdleIMEPending() {
 	}
 }
 
-func (w *windowRuntime) produceFrameBody(submit bool) {
+func (w *windowRuntime) produceFrameBody(submit, outerActive bool) {
 	w.clearIdleIMEPending()
 	w.flushGeometryChange()
 	var signal time.Time
@@ -983,6 +1041,7 @@ func (w *windowRuntime) produceFrameBody(submit bool) {
 		w.discreteInputPending = false
 	}
 	if !w.needsFrame || w.closed || (!submit && (w.paintOnly || w.animOnly)) {
+		w.finishNonCommitFrameExit(outerActive, false)
 		if frameMetricsEnabled {
 			w.clearDerivedMetrics()
 		}
@@ -990,6 +1049,7 @@ func (w *windowRuntime) produceFrameBody(submit bool) {
 	}
 	if submit && w.animOnly && w.presented != nil && w.hasRenderSurface() && !w.platHidden && w.app.executor.pendingFull(w) {
 		w.animBackpressured = true
+		w.finishNonCommitFrameExit(outerActive, false)
 		if frameMetricsEnabled {
 			w.clearDerivedMetrics()
 		}
@@ -1049,7 +1109,7 @@ func (w *windowRuntime) produceFrameBody(submit bool) {
 			// without painting or presenting (D202). A stale frame that
 			// could be presented now was never shown, so repaint it (D601).
 			w.scheduleAnimation(p)
-			w.resolveWaiters()
+			w.finishNonCommitFrameExit(outerActive, true)
 			if frameMetricsEnabled {
 				w.metricFrameEnd()
 			}
@@ -1084,38 +1144,7 @@ func (w *windowRuntime) produceFrameBody(submit bool) {
 		w.app.fonts.NextFrame()
 	}
 	if err != nil {
-		w.imageFrameFailed()
-		w.iconFrameFailed()
-		if _, fullBuild := err.(frameBuildError); !fullBuild {
-			w.resetPathDerivedCache()
-		}
-		w.rollbackValueReads()
-		if !w.closed && !w.repaintBlocked && len(paintIDs) > 0 && (!w.needsFrame || w.paintOnly || w.repaint) {
-			if w.paintIDs == nil {
-				w.paintIDs = paintIDs
-			} else {
-				for id := range paintIDs {
-					w.paintIDs[id] = true
-				}
-			}
-		}
-		deferred := w.takeDeferredErrs()
-		for _, derr := range deferred {
-			if w.closed {
-				break
-			}
-			w.app.reportError(derr)
-		}
-		if !w.closed {
-			w.app.reportError(err)
-		}
-		if !w.closed && wasDiscretePending && w.hasPendingDiscreteFlush() {
-			w.discreteInputPending = true
-		}
-		if w.presented != nil && w.visualStale && !w.closed && !w.platHidden && w.hasRenderSurface() {
-			w.requestVisualFrame()
-		}
-		w.resolveWaiters()
+		w.finishFailedFrame(err, paintIDs, wasDiscretePending, outerActive)
 		if frameMetricsEnabled {
 			w.metricFrameEnd()
 		}
@@ -1123,7 +1152,10 @@ func (w *windowRuntime) produceFrameBody(submit bool) {
 	}
 	if w.closed || f == nil {
 		w.takeDeferredErrs()
-		w.resolveWaiters()
+		if !outerActive {
+			w.discardQueuedPostCommit()
+			w.resolveWaitersAtFrameExit()
+		}
 		if frameMetricsEnabled {
 			w.metricFrameEnd()
 		}
@@ -1144,6 +1176,7 @@ func (w *windowRuntime) produceFrameBody(submit bool) {
 			w.verifyNotifyReuse(f)
 		}
 	}
+	w.finishNonCommitFrameExit(outerActive, false)
 }
 
 func (w *windowRuntime) canSubmitFrame(f *frame, first bool) bool {
@@ -1948,7 +1981,7 @@ func (w *windowRuntime) finishCommittedFrame(f *frame, prevPhase uint8) {
 		w.runInputSafeExit()
 		return
 	}
-	w.resolveWaiters()
+	w.resolveWaitersAtFrameExit()
 }
 
 type textInputSyncState struct {

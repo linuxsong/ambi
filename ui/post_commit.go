@@ -17,6 +17,13 @@ func (w *windowRuntime) commitPhaseKind() uint8 {
 	return w.commitPhase & phaseMask
 }
 
+// inFrameOrCommit reports whether a frame production or commit/drain phase
+// is currently active on this window. Callers must defer side effects into
+// the active post-commit batch instead of starting a nested internal commit.
+func (w *windowRuntime) inFrameOrCommit() bool {
+	return w != nil && (w.producingFrame || w.commitPhase != phaseIdle)
+}
+
 func (w *windowRuntime) setCommitPhase(p uint8) {
 	w.commitPhase = (w.commitPhase &^ phaseMask) | (p & phaseMask)
 }
@@ -170,6 +177,36 @@ func (w *windowRuntime) drainPostCommit() {
 		i++
 		w.dispatchPostCommit(ev)
 	}
+}
+
+// drainFrameExitEffects drains queued effects at a non-commit or post-submit
+// frame exit when no outer commit/drain batch is active. Inside a nested frame
+// production, effects stay appended to the outer batch tail so the outer loop
+// drains them strictly in order without recursive re-entry.
+func (w *windowRuntime) drainFrameExitEffects(outerActive bool) {
+	if outerActive || w == nil || w.closed || len(w.postCommit) == 0 {
+		return
+	}
+	w.drainPostCommit()
+}
+
+// discardQueuedPostCommit clears queued entries without executing user
+// callbacks while still honoring image/icon tail busy-clearing guards.
+func (w *windowRuntime) discardQueuedPostCommit() {
+	if w == nil || len(w.postCommit) == 0 {
+		return
+	}
+	w.clearRemainingPostCommitBusy(0)
+	clear(w.postCommit)
+	if cap(w.postCommit) > postQueueShrinkCap {
+		w.postCommit = nil
+	} else {
+		w.postCommit = w.postCommit[:0]
+	}
+}
+
+func (w *windowRuntime) resolveWaitersAtFrameExit() {
+	w.resolveWaiters()
 }
 
 func (w *windowRuntime) clearRemainingPostCommitBusy(start int) {

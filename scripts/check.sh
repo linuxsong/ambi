@@ -56,6 +56,10 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 			return 1
 		fi
 		if [[ $base_rc -ne 0 || -z $lint_base ]]; then
+			if [[ -n ${AMBI_CHECK_REQUIRE_LINT:-} ]]; then
+				echo "check.sh: incremental lint baseline not found (AMBI_CHECK_REQUIRE_LINT=1)" >&2
+				return 1
+			fi
 			echo "check.sh: skipping incremental lint (no git base ref found)"
 			return 0
 		fi

@@ -363,11 +363,12 @@ func guards(a, b, c, d bool, p *node, items []int) {
 	if !a && b {
 		_ = 5
 	}
-	// Pointer dereference precedence must remain distinguishable from *p.ready.
+	// Pointer dereference precedence must remain distinguishable from *p.ready,
+	// while double parens around (*p) unwrap cleanly to (*p).
 	if (*p).ready && p.count > 0 && len(items) > 0 {
 		_ = 6
 	}
-	if (*p).ready && (p.count > 0) && (len(items) > 0) {
+	if ((*p)).ready && (p.count > 0) && (len(items) > 0) {
 		_ = 7
 	}
 	// Negated 3-atom guard in for loop and tagless switch.
@@ -433,7 +434,7 @@ func check(a, b, c bool, x, y, z int) {
 	if (x - y) + z > 0 && a && b {
 		_ = 5
 	}
-	if (x-y)+z > 0 && a && b {
+	if x - y + z > 0 && a && b {
 		_ = 55
 	}
 	if x - (y + z) > 0 && a && b {
@@ -447,12 +448,44 @@ func check(a, b, c bool, x, y, z int) {
 	if g := fa.guards["a || b || c"]; len(g.sites) != 2 {
 		t.Fatalf("a || b || c sites = %d, want 2", len(g.sites))
 	}
-	// Subtraction non-associativity must preserve distinction between (x-y)+z and x-(y+z),
-	// while ignoring spacing differences.
-	if g := fa.guards["(x-y)+z > 0 && a && b"]; len(g.sites) != 2 {
-		t.Fatalf("(x-y)+z sites = %d, want 2 (guards: %v)", len(g.sites), fa.guards)
+	// Go binary operators are left-associative: (x - y) + z merges with x - y + z,
+	// while x - (y + z) stays distinct.
+	if g := fa.guards["x-y+z > 0 && a && b"]; len(g.sites) != 2 {
+		t.Fatalf("x-y+z sites = %d, want 2 (guards: %v)", len(g.sites), fa.guards)
 	}
 	if g := fa.guards["x-(y+z) > 0 && a && b"]; len(g.sites) != 1 {
 		t.Fatalf("x-(y+z) sites = %d, want 1 (guards: %v)", len(g.sites), fa.guards)
+	}
+}
+
+func TestVarGroupSpecsSplitIndependently(t *testing.T) {
+	src := `package p
+var (
+	other = 1
+	first = func(a bool) {
+		if a {
+			_ = a
+		}
+	}
+	second, third = func(a bool) {
+		if a {
+			if a {
+				_ = a
+			}
+		}
+	}, func() {}
+)`
+	fa := mustAnalyze(t, src)
+	f1 := findFuncStat(t, fa, "var:first")
+	f2 := findFuncStat(t, fa, "var:second")
+	f3 := findFuncStat(t, fa, "var:third")
+	if len(f1.closures) != 1 || f1.closures[0].maxDepth != 1 {
+		t.Fatalf("var:first closures = %+v, want depth 1", f1.closures)
+	}
+	if len(f2.closures) != 1 || f2.closures[0].maxDepth != 2 {
+		t.Fatalf("var:second closures = %+v, want depth 2", f2.closures)
+	}
+	if len(f3.closures) != 1 || f3.closures[0].maxDepth != 0 {
+		t.Fatalf("var:third closures = %+v, want depth 0", f3.closures)
 	}
 }

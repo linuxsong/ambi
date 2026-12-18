@@ -12,34 +12,50 @@ Options:
   --base <ref>          Git ref for merge-base comparison (default: origin/main)
   --new-from-rev <rev>  Explicit git commit revision for incremental baseline
   --check-tool          Verify golangci-lint v2 (>= v2.13.0) availability and exit
+  --resolve-ci-base     Resolve incremental base commit for CI push/pull_request events
   -h, --help            Show this help message
 EOF
 }
 
 find_golangci_lint() {
-	local bin=""
 	if command -v golangci-lint >/dev/null 2>&1; then
-		bin=$(command -v golangci-lint)
-	elif [[ -n ${GOPATH:-} && -x ${GOPATH}/bin/golangci-lint ]]; then
-		bin="${GOPATH}/bin/golangci-lint"
-	else
-		local gopath
-		gopath=$(go env GOPATH 2>/dev/null || true)
-		if [[ -n $gopath && -x $gopath/bin/golangci-lint ]]; then
-			bin="$gopath/bin/golangci-lint"
-		fi
+		command -v golangci-lint
+		return 0
 	fi
-	if [[ -z $bin ]]; then
-		return 1
+
+	local gobin=""
+	gobin=$(go env GOBIN 2>/dev/null || true)
+	if [[ -n $gobin && -f $gobin/golangci-lint && -x $gobin/golangci-lint ]]; then
+		printf '%s\n' "$gobin/golangci-lint"
+		return 0
 	fi
-	printf '%s\n' "$bin"
+
+	local raw_gopaths=()
+	[[ -n ${GOPATH:-} ]] && raw_gopaths[${#raw_gopaths[@]}]=$GOPATH
+	local env_gopath=""
+	env_gopath=$(go env GOPATH 2>/dev/null || true)
+	[[ -n $env_gopath ]] && raw_gopaths[${#raw_gopaths[@]}]=$env_gopath
+
+	local gp entry old_ifs=$IFS
+	for gp in "${raw_gopaths[@]}"; do
+		IFS=:
+		for entry in $gp; do
+			if [[ -n $entry && -f $entry/bin/golangci-lint && -x $entry/bin/golangci-lint ]]; then
+				IFS=$old_ifs
+				printf '%s\n' "$entry/bin/golangci-lint"
+				return 0
+			fi
+		done
+		IFS=$old_ifs
+	done
+	return 1
 }
 
 check_golangci_lint_version() {
 	local bin=$1
 	local ver_out
 	ver_out=$("$bin" --version 2>&1 || true)
-	if ! [[ $ver_out =~ ([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+	if ! [[ $ver_out =~ version[[:space:]]+v?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
 		echo "lint-diff: unable to parse golangci-lint version from: $ver_out" >&2
 		return 1
 	fi
@@ -53,16 +69,93 @@ check_golangci_lint_version() {
 	return 0
 }
 
+find_ci_default_ref() {
+	local default_branch=${DEFAULT_BRANCH:-main}
+	local cand
+	for cand in "origin/$default_branch" "origin/main"; do
+		if git rev-parse --verify "${cand}^{commit}" >/dev/null 2>&1; then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
+resolve_ci_base() {
+	local event_name=${EVENT_NAME:-}
+	local pr_base=${PR_BASE_SHA:-}
+	local push_before=${PUSH_BEFORE_SHA:-}
+	local default_ref=""
+	default_ref=$(find_ci_default_ref || true)
+
+	case $event_name in
+	pull_request)
+		[[ -z $pr_base ]] && return 0
+		git merge-base "$pr_base" HEAD 2>/dev/null || printf '%s\n' "$pr_base"
+		;;
+	push)
+		local head_sha mb=""
+		head_sha=$(git rev-parse HEAD)
+		if [[ -n $default_ref ]]; then
+			mb=$(git merge-base "$default_ref" HEAD 2>/dev/null || true)
+			if [[ -n $mb && $mb != "$head_sha" ]]; then
+				printf '%s\n' "$mb"
+				return 0
+			fi
+		fi
+		if [[ -n $push_before && ! $push_before =~ ^0+$ ]] && git merge-base --is-ancestor "$push_before" HEAD 2>/dev/null; then
+			printf '%s\n' "$push_before"
+			return 0
+		fi
+		if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+			git rev-parse --verify HEAD~1
+		fi
+		;;
+	*)
+		local head_sha mb=""
+		head_sha=$(git rev-parse HEAD)
+		if [[ -n $default_ref ]]; then
+			mb=$(git merge-base "$default_ref" HEAD 2>/dev/null || true)
+			if [[ -n $mb && $mb != "$head_sha" ]]; then
+				printf '%s\n' "$mb"
+				return 0
+			fi
+		fi
+		if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+			git rev-parse --verify HEAD~1
+		fi
+		;;
+	esac
+}
+
+list_host_buildable_dirs() {
+	local mod_path imp
+	mod_path=$(go list -m -f '{{.Path}}')
+	while IFS= read -r imp; do
+		[[ -n $imp ]] || continue
+		if [[ $imp == "$mod_path" ]]; then
+			printf '.\n'
+		elif [[ $imp == "$mod_path"/* ]]; then
+			printf './%s\n' "${imp#"$mod_path"/}"
+		fi
+	done < <(go list -f '{{if or (gt (len .GoFiles) 0) (gt (len .TestGoFiles) 0) (gt (len .XTestGoFiles) 0)}}{{.ImportPath}}{{end}}' ./...)
+}
+
 base_ref="origin/main"
 base_set=0
 rev=""
 check_tool=0
+resolve_ci=0
 pkgs=()
 
 while [[ $# -gt 0 ]]; do
 	case $1 in
 	--check-tool)
 		check_tool=1
+		shift
+		;;
+	--resolve-ci-base)
+		resolve_ci=1
 		shift
 		;;
 	--base)
@@ -119,9 +212,18 @@ if [[ $base_set -eq 1 && -n $rev ]]; then
 	exit 2
 fi
 
+if [[ $resolve_ci -eq 1 ]]; then
+	if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+		echo "lint-diff: not inside a git work tree" >&2
+		exit 1
+	fi
+	resolve_ci_base
+	exit 0
+fi
+
 if [[ $check_tool -eq 1 ]]; then
 	if ! golangci_bin=$(find_golangci_lint); then
-		echo "lint-diff: golangci-lint v2 (>= v2.13.0) not found in PATH or GOPATH/bin" >&2
+		echo "lint-diff: golangci-lint v2 (>= v2.13.0) not found in PATH, GOBIN, or GOPATH/bin" >&2
 		exit 1
 	fi
 	check_golangci_lint_version "$golangci_bin"
@@ -151,6 +253,7 @@ if [[ ${#pkgs[@]} -gt 0 ]]; then
 	explicit_targets=1
 fi
 
+lint_pkgs=()
 if [[ $explicit_targets -eq 0 ]]; then
 	changed_files=()
 	while IFS= read -r -d '' f; do
@@ -176,33 +279,28 @@ if [[ $explicit_targets -eq 0 ]]; then
 	done
 
 	while IFS= read -r dir; do
-		[[ -n $dir && -d $dir ]] || continue
-		has_go=0
-		for gf in "$dir"/*.go; do
-			if [[ -e $gf ]]; then
-				has_go=1
-				break
-			fi
-		done
-		if [[ $has_go -eq 1 ]]; then
-			pkgs[${#pkgs[@]}]=$dir
-		fi
-	done < <(printf '%s\n' "${raw_dirs[@]}" | LC_ALL=C sort -u)
-
-	if [[ ${#pkgs[@]} -eq 0 ]]; then
-		echo "lint-diff: no remaining Go packages with source files against $baseline_desc"
-		exit 0
-	fi
+		[[ -n $dir ]] && lint_pkgs[${#lint_pkgs[@]}]=$dir
+	done < <(
+		LC_ALL=C comm -12 \
+			<(printf '%s\n' "${raw_dirs[@]}" | LC_ALL=C sort -u) \
+			<(list_host_buildable_dirs | LC_ALL=C sort -u)
+	)
+else
+	lint_pkgs=("${pkgs[@]}")
 fi
 
 if ! golangci_bin=$(find_golangci_lint); then
-	echo "lint-diff: golangci-lint v2 (>= v2.13.0) not found in PATH or GOPATH/bin" >&2
+	echo "lint-diff: golangci-lint v2 (>= v2.13.0) not found in PATH, GOBIN, or GOPATH/bin" >&2
 	exit 1
 fi
 check_golangci_lint_version "$golangci_bin"
 
-echo "lint-diff: running golangci-lint ($lint_flag) on ${#pkgs[@]} package(s): ${pkgs[*]}"
-"$golangci_bin" run "$lint_flag" "${pkgs[@]}"
+if [[ ${#lint_pkgs[@]} -gt 0 ]]; then
+	echo "lint-diff: running golangci-lint ($lint_flag) on ${#lint_pkgs[@]} package(s): ${lint_pkgs[*]}"
+	"$golangci_bin" run "$lint_flag" "${lint_pkgs[@]}"
+else
+	echo "lint-diff: no host-buildable Go packages touched; skipping golangci-lint"
+fi
 
 echo "lint-diff: running structcheck (${struct_args[*]})"
 if [[ $explicit_targets -eq 1 ]]; then

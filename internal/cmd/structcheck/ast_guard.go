@@ -174,7 +174,8 @@ func stripRedundantParens(expr ast.Expr, parentPrec int, isRight bool) ast.Expr 
 	}
 	switch e := expr.(type) {
 	case *ast.ParenExpr:
-		inner := stripRedundantParens(e.X, parentPrec, isRight)
+		unwrapped := unwrapAllParens(e)
+		inner := stripRedundantParens(unwrapped, parentPrec, isRight)
 		if canUnwrapParen(inner, parentPrec, isRight) {
 			return inner
 		}
@@ -228,18 +229,16 @@ func canUnwrapParen(inner ast.Expr, parentPrec int, isRight bool) bool {
 		if prec > parentPrec {
 			return true
 		}
-		return prec == parentPrec && !isRight && isAssociativeOp(x.Op)
+		// Go binary operators are left-associative, so equal precedence on the
+		// left operand does not require parentheses.
+		return prec == parentPrec && !isRight
 	case *ast.UnaryExpr, *ast.StarExpr:
 		return parentPrec < token.UnaryPrec
-	case *ast.Ident, *ast.BasicLit, *ast.SelectorExpr, *ast.CallExpr, *ast.IndexExpr, *ast.CompositeLit, *ast.TypeAssertExpr:
+	case *ast.ParenExpr, *ast.Ident, *ast.BasicLit, *ast.SelectorExpr, *ast.CallExpr, *ast.IndexExpr, *ast.CompositeLit, *ast.TypeAssertExpr:
 		return true
 	default:
 		return parentPrec < token.HighestPrec
 	}
-}
-
-func isAssociativeOp(op token.Token) bool {
-	return op == token.ADD || op == token.MUL || op == token.AND || op == token.OR || op == token.XOR || op == token.LAND || op == token.LOR
 }
 
 func formatGuardSites(sites []guardSite) string {

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -49,6 +50,10 @@ func (f *targetFilter) match(relPath string) bool {
 	return false
 }
 
+func cLocaleEnv() []string {
+	return append(os.Environ(), "LC_ALL=C")
+}
+
 func runGit(ctx context.Context, repoRoot string, args ...string) ([]byte, error) {
 	cmdArgs := make([]string, 0, len(args)+2)
 	if repoRoot != "" {
@@ -57,6 +62,7 @@ func runGit(ctx context.Context, repoRoot string, args ...string) ([]byte, error
 	cmdArgs = append(cmdArgs, args...)
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, "git", cmdArgs...)
+	cmd.Env = cLocaleEnv()
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -129,8 +135,16 @@ func listModifiedGoFiles(ctx context.Context, repoRoot, baseSHA string, filter *
 	return filtered, nil
 }
 
+func hasPathSegment(relPath, segment string) bool {
+	return slices.Contains(strings.Split(relPath, "/"), segment)
+}
+
+func isNonProductionGoPath(relPath string) bool {
+	return strings.HasSuffix(relPath, "_test.go") || hasPathSegment(relPath, "testdata")
+}
+
 func isCandidateProductionGo(relPath string, filter *targetFilter) bool {
-	if !strings.HasSuffix(relPath, ".go") || strings.HasSuffix(relPath, "_test.go") {
+	if !strings.HasSuffix(relPath, ".go") || isNonProductionGoPath(relPath) {
 		return false
 	}
 	return filter.match(relPath)
@@ -156,7 +170,7 @@ func parseDiffNameStatus(data []byte) []fileCandidate {
 			out = append(out, fileCandidate{
 				beforePath: oldPath,
 				afterPath:  newPath,
-				hasBefore:  kind == 'R',
+				hasBefore:  kind == 'R' && !isNonProductionGoPath(oldPath),
 			})
 			continue
 		}
@@ -175,24 +189,20 @@ func parseDiffNameStatus(data []byte) []fileCandidate {
 }
 
 func readFileAtCommit(ctx context.Context, repoRoot, rev, relPath string) ([]byte, bool, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "show", rev+":"+relPath)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if isMissingGitObject(msg) {
-			return nil, false, nil
+	spec := rev + ":" + relPath
+	existsCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "cat-file", "-e", spec)
+	existsCmd.Env = cLocaleEnv()
+	if err := existsCmd.Run(); err != nil {
+		if _, revErr := runGit(ctx, repoRoot, "cat-file", "-e", rev+"^{commit}"); revErr != nil {
+			return nil, false, revErr
 		}
-		return nil, false, fmt.Errorf("git show %s:%s: %s", rev, relPath, msg)
+		return nil, false, nil
 	}
-	return stdout.Bytes(), true, nil
-}
-
-func isMissingGitObject(stderr string) bool {
-	return strings.Contains(stderr, "does not exist") ||
-		strings.Contains(stderr, "exists on disk, but not in") ||
-		strings.Contains(stderr, "Path '")
+	blob, err := runGit(ctx, repoRoot, "cat-file", "blob", spec)
+	if err != nil {
+		return nil, false, err
+	}
+	return blob, true, nil
 }
 
 func buildTargetFilter(ctx context.Context, repoRoot, cwd string, targets []string) (*targetFilter, error) {
@@ -220,17 +230,7 @@ func buildTargetFilter(ctx context.Context, repoRoot, cwd string, targets []stri
 
 func addTargetPattern(tf *targetFilter, repoRoot, cwd, raw string, pkgPatterns *[]string) error {
 	if strings.HasSuffix(raw, "/...") || raw == "..." {
-		trimmed := strings.TrimSuffix(raw, "/...")
-		if trimmed == "..." || trimmed == "." || trimmed == "" {
-			tf.treeDirs["."] = true
-			return nil
-		}
-		rel, err := toRepoRel(repoRoot, cwd, trimmed)
-		if err == nil {
-			tf.treeDirs[rel] = true
-		}
-		*pkgPatterns = append(*pkgPatterns, raw)
-		return nil
+		return addTreePattern(tf, repoRoot, cwd, raw, pkgPatterns)
 	}
 
 	abs := raw
@@ -257,34 +257,82 @@ func addTargetPattern(tf *targetFilter, repoRoot, cwd, raw string, pkgPatterns *
 	return nil
 }
 
+func addTreePattern(tf *targetFilter, repoRoot, cwd, raw string, pkgPatterns *[]string) error {
+	trimmed := strings.TrimSuffix(raw, "/...")
+	if trimmed == "..." || trimmed == "." || trimmed == "" {
+		rel, err := toRepoRel(repoRoot, cwd, ".")
+		if err != nil {
+			return err
+		}
+		tf.treeDirs[rel] = true
+		return nil
+	}
+	absDir := trimmed
+	if !filepath.IsAbs(absDir) {
+		absDir = filepath.Join(cwd, trimmed)
+	}
+	if info, err := os.Stat(absDir); err == nil && info.IsDir() {
+		rel, relErr := toRepoRel(repoRoot, cwd, trimmed)
+		if relErr != nil {
+			return relErr
+		}
+		tf.treeDirs[rel] = true
+	}
+	*pkgPatterns = append(*pkgPatterns, raw)
+	return nil
+}
+
+func isBuildExclusionError(errMsg string) bool {
+	return strings.Contains(errMsg, "build constraints exclude all Go files") ||
+		strings.Contains(errMsg, "no Go files")
+}
+
 func expandGoPackageDirs(ctx context.Context, tf *targetFilter, repoRoot, cwd string, patterns []string) error {
-	args := make([]string, 0, len(patterns)+3)
-	args = append(args, "list", "-e", "-f", "{{.Dir}}")
+	args := make([]string, 0, len(patterns)+4)
+	args = append(args, "list", "-e", "-f", "{{.Dir}}\t{{if .Error}}{{.Error.Err}}{{end}}")
 	args = append(args, patterns...)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = cwd
+	cmd.Env = cLocaleEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		if len(tf.treeDirs) > 0 || len(tf.exactDirs) > 0 || len(tf.exactFiles) > 0 {
-			return nil
-		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
-			return err
+			return fmt.Errorf("resolve targets %v: %w", patterns, err)
 		}
 		return fmt.Errorf("resolve targets %v: %s", patterns, msg)
 	}
+	stderrStr := strings.TrimSpace(stderr.String())
+	if strings.Contains(stderrStr, "matched no packages") {
+		return fmt.Errorf("resolve targets %v: %s", patterns, stderrStr)
+	}
+
+	resolvedCount := 0
 	for line := range strings.SplitSeq(stdout.String(), "\n") {
-		dir := strings.TrimSpace(line)
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			continue
+		}
+		dir, errMsg, _ := strings.Cut(line, "\t")
+		if errMsg != "" {
+			if dir == "" || !isBuildExclusionError(errMsg) {
+				return fmt.Errorf("resolve targets %v: %s", patterns, errMsg)
+			}
+		}
 		if dir == "" {
 			continue
 		}
 		rel, err := toRepoRel(repoRoot, cwd, dir)
-		if err == nil {
-			tf.exactDirs[rel] = true
+		if err != nil {
+			return err
 		}
+		tf.exactDirs[rel] = true
+		resolvedCount++
+	}
+	if resolvedCount == 0 && len(tf.treeDirs) == 0 {
+		return fmt.Errorf("resolve targets %v: no packages resolved", patterns)
 	}
 	return nil
 }

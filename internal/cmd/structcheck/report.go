@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"go/scanner"
+	"go/token"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,9 +15,10 @@ import (
 )
 
 const (
-	maxAllowedNesting = 4
-	minGuardAtoms     = 3
-	maxAllowedGuards  = 2
+	maxAllowedNesting    = 4
+	minGuardAtoms        = 3
+	maxAllowedGuards     = 2
+	minClosureSimilarity = 0.4
 )
 
 type funcRow struct {
@@ -44,7 +47,6 @@ type guardRow struct {
 type analysisReport struct {
 	baseSHA      string
 	scannedFiles int
-	touchedFiles int
 	funcRows     []funcRow
 	guardRows    []guardRow
 	failures     int
@@ -93,19 +95,15 @@ func analyzeCandidate(ctx context.Context, repoRoot, baseSHA string, c fileCandi
 				return err
 			}
 			if before.generated {
-				return nil
+				// Treat files converted from generated to hand-written as new production code.
+				before = nil
 			}
 		}
 	}
 
 	rep.scannedFiles++
-	beforeFuncs := len(rep.funcRows)
-	beforeGuards := len(rep.guardRows)
 	compareFuncs(c.afterPath, before, after, rep)
 	compareGuards(c.afterPath, before, after, rep)
-	if len(rep.funcRows) > beforeFuncs || len(rep.guardRows) > beforeGuards {
-		rep.touchedFiles++
-	}
 	return nil
 }
 
@@ -148,6 +146,10 @@ func (r *analysisReport) addFuncRow(row funcRow) {
 	r.funcRows = append(r.funcRows, row)
 }
 
+func shouldSkipTrivialClosure(cl closureStat) bool {
+	return cl.branches == 0 && cl.maxDepth <= maxAllowedNesting
+}
+
 func buildAddedFuncRow(relPath string, fn funcStat) funcRow {
 	failed := fn.maxDepth > maxAllowedNesting
 	verdict := "PASS"
@@ -183,6 +185,40 @@ func buildModifiedFuncRow(relPath string, before, after funcStat) funcRow {
 	}
 }
 
+func buildAddedClosureRow(relPath, name string, cl closureStat) funcRow {
+	failed := cl.maxDepth > maxAllowedNesting
+	verdict := "PASS"
+	if failed {
+		verdict = fmt.Sprintf("FAIL (closure depth >= %d)", maxAllowedNesting+1)
+	}
+	return funcRow{
+		file:          relPath,
+		name:          name,
+		line:          cl.line,
+		status:        "ADDED",
+		afterDepth:    cl.maxDepth,
+		afterBranches: cl.branches,
+		verdict:       verdict,
+		failed:        failed,
+	}
+}
+
+func buildModifiedClosureRow(relPath, name string, before, after closureStat) funcRow {
+	failed := after.maxDepth > maxAllowedNesting && after.maxDepth > before.maxDepth
+	return funcRow{
+		file:           relPath,
+		name:           name,
+		line:           after.line,
+		status:         "MODIFIED",
+		beforeDepth:    before.maxDepth,
+		afterDepth:     after.maxDepth,
+		beforeBranches: before.branches,
+		afterBranches:  after.branches,
+		verdict:        modifiedVerdict(before.maxDepth, after.maxDepth, failed),
+		failed:         failed,
+	}
+}
+
 func modifiedVerdict(beforeDepth, afterDepth int, failed bool) string {
 	switch {
 	case failed:
@@ -200,25 +236,11 @@ func modifiedVerdict(beforeDepth, afterDepth int, failed bool) string {
 
 func compareAddedClosures(relPath, hostKey string, closures []closureStat, rep *analysisReport) {
 	for i, cl := range closures {
-		if cl.branches == 0 && cl.maxDepth <= maxAllowedNesting {
+		if shouldSkipTrivialClosure(cl) {
 			continue
 		}
 		name := fmt.Sprintf("%s$func%d", hostKey, i+1)
-		failed := cl.maxDepth > maxAllowedNesting
-		verdict := "PASS"
-		if failed {
-			verdict = fmt.Sprintf("FAIL (closure depth >= %d)", maxAllowedNesting+1)
-		}
-		rep.addFuncRow(funcRow{
-			file:          relPath,
-			name:          name,
-			line:          cl.line,
-			status:        "ADDED",
-			afterDepth:    cl.maxDepth,
-			afterBranches: cl.branches,
-			verdict:       verdict,
-			failed:        failed,
-		})
+		rep.addFuncRow(buildAddedClosureRow(relPath, name, cl))
 	}
 }
 
@@ -226,8 +248,7 @@ func compareClosures(relPath, hostKey string, before, after []closureStat, rep *
 	matchedBefore := make([]bool, len(before))
 	matchedAfter := make([]bool, len(after))
 
-	// First pass: pair unchanged closure bodies by canonical text so shifting
-	// line numbers or inserting sibling closures never causes false diffs.
+	// Pass 1: exact canonical matches keep line shifts and sibling insertions silent.
 	for i, a := range after {
 		for j, b := range before {
 			if !matchedBefore[j] && a.canonical == b.canonical {
@@ -238,53 +259,172 @@ func compareClosures(relPath, hostKey string, before, after []closureStat, rep *
 		}
 	}
 
-	var remBefore []closureStat
-	for j, b := range before {
-		if !matchedBefore[j] {
-			remBefore = append(remBefore, b)
-		}
-	}
-
-	remIdx := 0
+	pairOf := pairRemainingClosures(before, after, matchedBefore, matchedAfter)
 	for i, a := range after {
 		if matchedAfter[i] {
 			continue
 		}
 		name := fmt.Sprintf("%s$func%d", hostKey, i+1)
-		if remIdx < len(remBefore) {
-			b := remBefore[remIdx]
-			remIdx++
-			failed := a.maxDepth > maxAllowedNesting && a.maxDepth > b.maxDepth
-			rep.addFuncRow(funcRow{
-				file:           relPath,
-				name:           name,
-				line:           a.line,
-				status:         "MODIFIED",
-				beforeDepth:    b.maxDepth,
-				afterDepth:     a.maxDepth,
-				beforeBranches: b.branches,
-				afterBranches:  a.branches,
-				verdict:        modifiedVerdict(b.maxDepth, a.maxDepth, failed),
-				failed:         failed,
-			})
+		if j := pairOf[i]; j >= 0 {
+			rep.addFuncRow(buildModifiedClosureRow(relPath, name, before[j], a))
 			continue
 		}
-		failed := a.maxDepth > maxAllowedNesting
-		verdict := "PASS"
-		if failed {
-			verdict = fmt.Sprintf("FAIL (closure depth >= %d)", maxAllowedNesting+1)
+		if shouldSkipTrivialClosure(a) {
+			continue
 		}
-		rep.addFuncRow(funcRow{
-			file:          relPath,
-			name:          name,
-			line:          a.line,
-			status:        "ADDED",
-			afterDepth:    a.maxDepth,
-			afterBranches: a.branches,
-			verdict:       verdict,
-			failed:        failed,
+		rep.addFuncRow(buildAddedClosureRow(relPath, name, a))
+	}
+}
+
+type closureCandidatePair struct {
+	afterIdx  int
+	beforeIdx int
+	score     float64
+	lineDiff  int
+}
+
+type tokenBag struct {
+	counts map[string]int
+	total  int
+}
+
+func pairRemainingClosures(before, after []closureStat, matchedBefore, matchedAfter []bool) []int {
+	pairOf := make([]int, len(after))
+	for i := range pairOf {
+		pairOf[i] = -1
+	}
+
+	usedBefore := slices.Clone(matchedBefore)
+	usedAfter := slices.Clone(matchedAfter)
+	greedyMatchSimilarClosures(before, after, usedBefore, usedAfter, pairOf)
+
+	remBeforeIdx := 0
+	for i := range after {
+		if usedAfter[i] {
+			continue
+		}
+		for remBeforeIdx < len(before) && usedBefore[remBeforeIdx] {
+			remBeforeIdx++
+		}
+		if remBeforeIdx >= len(before) {
+			break
+		}
+		pairOf[i] = remBeforeIdx
+		usedBefore[remBeforeIdx] = true
+		usedAfter[i] = true
+	}
+	return pairOf
+}
+
+func greedyMatchSimilarClosures(before, after []closureStat, usedBefore, usedAfter []bool, pairOf []int) {
+	beforeBags := make([]tokenBag, len(before))
+	for j, b := range before {
+		if !usedBefore[j] {
+			beforeBags[j] = tokenizeCanonical(b.canonical)
+		}
+	}
+	afterBags := make([]tokenBag, len(after))
+	for i, a := range after {
+		if !usedAfter[i] {
+			afterBags[i] = tokenizeCanonical(a.canonical)
+		}
+	}
+
+	var pairs []closureCandidatePair
+	for i, a := range after {
+		if usedAfter[i] {
+			continue
+		}
+		pairs = appendClosureCandidatePairs(pairs, i, a, before, usedBefore, afterBags[i], beforeBags)
+	}
+
+	slices.SortFunc(pairs, func(a, b closureCandidatePair) int {
+		return cmp.Or(
+			cmp.Compare(b.score, a.score),
+			cmp.Compare(a.lineDiff, b.lineDiff),
+			cmp.Compare(a.afterIdx, b.afterIdx),
+			cmp.Compare(a.beforeIdx, b.beforeIdx),
+		)
+	})
+	for _, p := range pairs {
+		if usedAfter[p.afterIdx] || usedBefore[p.beforeIdx] {
+			continue
+		}
+		pairOf[p.afterIdx] = p.beforeIdx
+		usedAfter[p.afterIdx] = true
+		usedBefore[p.beforeIdx] = true
+	}
+}
+
+func appendClosureCandidatePairs(
+	pairs []closureCandidatePair,
+	afterIdx int,
+	a closureStat,
+	before []closureStat,
+	usedBefore []bool,
+	afterBag tokenBag,
+	beforeBags []tokenBag,
+) []closureCandidatePair {
+	for j, b := range before {
+		if usedBefore[j] {
+			continue
+		}
+		score := tokenDiceSimilarity(afterBag, beforeBags[j])
+		if score < minClosureSimilarity {
+			continue
+		}
+		pairs = append(pairs, closureCandidatePair{
+			afterIdx:  afterIdx,
+			beforeIdx: j,
+			score:     score,
+			lineDiff:  absInt(a.line - b.line),
 		})
 	}
+	return pairs
+}
+
+func tokenizeCanonical(src string) tokenBag {
+	bag := tokenBag{counts: make(map[string]int)}
+	fset := token.NewFileSet()
+	file := fset.AddFile("", fset.Base(), len(src))
+	var sc scanner.Scanner
+	sc.Init(file, []byte(src), nil, 0)
+	for {
+		_, tok, lit := sc.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok == token.COMMENT || (tok == token.SEMICOLON && lit == "\n") {
+			continue
+		}
+		key := tok.String()
+		if lit != "" {
+			key += ":" + lit
+		}
+		bag.counts[key]++
+		bag.total++
+	}
+	return bag
+}
+
+func tokenDiceSimilarity(a, b tokenBag) float64 {
+	if a.total == 0 || b.total == 0 {
+		return 0
+	}
+	common := 0
+	for tok, ca := range a.counts {
+		if cb := b.counts[tok]; cb > 0 {
+			common += min(ca, cb)
+		}
+	}
+	return 2.0 * float64(common) / float64(a.total+b.total)
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func compareGuards(relPath string, before, after *fileAnalysis, rep *analysisReport) {

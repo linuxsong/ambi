@@ -57,10 +57,9 @@ func parseAndAnalyzeFile(relPath string, src []byte) (*fileAnalysis, error) {
 				res.funcs = append(res.funcs, *stat)
 			}
 		case *ast.GenDecl:
-			stat := analyzeGenDeclClosures(fset, d, nameCounts)
-			if stat != nil {
+			for _, stat := range analyzeGenDeclClosures(fset, d, nameCounts) {
 				res.funcByKey[stat.key] = len(res.funcs)
-				res.funcs = append(res.funcs, *stat)
+				res.funcs = append(res.funcs, stat)
 			}
 		}
 	}
@@ -93,42 +92,61 @@ func analyzeFuncDecl(fset *token.FileSet, fn *ast.FuncDecl, nameCounts map[strin
 	}
 }
 
-func analyzeGenDeclClosures(fset *token.FileSet, gd *ast.GenDecl, nameCounts map[string]int) *funcStat {
+func analyzeGenDeclClosures(fset *token.FileSet, gd *ast.GenDecl, nameCounts map[string]int) []funcStat {
 	if gd.Tok != token.VAR {
 		return nil
 	}
-	var closures []closureStat
+	var out []funcStat
 	for _, spec := range gd.Specs {
 		vs, ok := spec.(*ast.ValueSpec)
 		if !ok {
 			continue
 		}
-		for _, val := range vs.Values {
-			w := &depthWalker{fset: fset}
-			w.collectExprClosures(val)
-			closures = append(closures, w.closures...)
-		}
+		out = append(out, analyzeValueSpecClosures(fset, vs, nameCounts)...)
 	}
-	if len(closures) == 0 {
+	return out
+}
+
+func analyzeValueSpecClosures(fset *token.FileSet, vs *ast.ValueSpec, nameCounts map[string]int) []funcStat {
+	if len(vs.Names) == len(vs.Values) && len(vs.Names) > 0 {
+		var out []funcStat
+		for i, name := range vs.Names {
+			specNode := &ast.ValueSpec{
+				Names:  []*ast.Ident{name},
+				Type:   vs.Type,
+				Values: []ast.Expr{vs.Values[i]},
+			}
+			if stat := collectSpecClosures(fset, name.Name, vs.Values[i].Pos(), []ast.Expr{vs.Values[i]}, specNode, nameCounts); stat != nil {
+				out = append(out, *stat)
+			}
+		}
+		return out
+	}
+	if stat := collectSpecClosures(fset, valueSpecLabel(vs), vs.Pos(), vs.Values, vs, nameCounts); stat != nil {
+		return []funcStat{*stat}
+	}
+	return nil
+}
+
+func collectSpecClosures(fset *token.FileSet, label string, pos token.Pos, values []ast.Expr, canonicalNode any, nameCounts map[string]int) *funcStat {
+	w := &depthWalker{fset: fset}
+	for _, val := range values {
+		w.collectExprClosures(val)
+	}
+	if len(w.closures) == 0 {
 		return nil
 	}
-	label := genDeclLabel(gd)
-	key := uniqueFuncKey("var:"+label, nameCounts)
-	copied := *gd
-	copied.Doc = nil
 	return &funcStat{
-		key:       key,
-		line:      fset.Position(gd.Pos()).Line,
-		canonical: printCanonical(&copied),
-		closures:  closures,
+		key:       uniqueFuncKey("var:"+label, nameCounts),
+		line:      fset.Position(pos).Line,
+		canonical: printCanonical(canonicalNode),
+		closures:  w.closures,
 	}
 }
 
-func genDeclLabel(gd *ast.GenDecl) string {
-	for _, spec := range gd.Specs {
-		if vs, ok := spec.(*ast.ValueSpec); ok && len(vs.Names) > 0 {
-			return vs.Names[0].Name
-		}
+func valueSpecLabel(vs *ast.ValueSpec) string {
+	if len(vs.Names) > 0 {
+		return vs.Names[0].Name
 	}
 	return "init"
 }

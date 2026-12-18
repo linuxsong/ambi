@@ -51,33 +51,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          base=""
-          case "$EVENT_NAME" in
-            pull_request)
-              base="$PR_BASE_SHA"
-              ;;
-            push)
-              if [[ -n "$PUSH_BEFORE_SHA" && ! "$PUSH_BEFORE_SHA" =~ ^0+$ ]] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
-                base="$PUSH_BEFORE_SHA"
-              elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-                base=$(git rev-parse --verify HEAD~1)
-              fi
-              ;;
-            *)
-              if git rev-parse --verify origin/main >/dev/null 2>&1; then
-                mb=$(git merge-base origin/main HEAD 2>/dev/null || true)
-                head_sha=$(git rev-parse HEAD)
-                if [[ -n "$mb" && "$mb" != "$head_sha" ]]; then
-                  base="$mb"
-                elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-                  base=$(git rev-parse --verify HEAD~1)
-                fi
-              elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-                base=$(git rev-parse --verify HEAD~1)
-              fi
-              ;;
-          esac
+          base=$(scripts/lint-diff.sh --resolve-ci-base)
           if [[ -z "$base" ]]; then
             echo "lint: initial commit or no incremental base revision; skipping"
             exit 0
@@ -99,7 +75,7 @@ jobs:
         with:
           go-version: '1.27.3'
       - name: check
-        run: RACE=1 RACE_SCOPE=stage AMBI_CHECK_SKIP_MATRIX=1 AMBI_CHECK_SKIP_UI_RACE=1 scripts/check.sh
+        run: RACE=1 RACE_SCOPE=stage AMBI_CHECK_SKIP_MATRIX=1 AMBI_CHECK_SKIP_UI_RACE=1 AMBI_CHECK_SKIP_LINT=1 scripts/check.sh
 
   check-ui-race:
     name: UI race tests (${{ matrix.slice }})

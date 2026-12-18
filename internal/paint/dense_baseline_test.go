@@ -29,6 +29,14 @@ func baselineHashFeedAlpha(h hash.Hash, tag string, idx int, at image.Point, m *
 	return w * ht
 }
 
+func baselineHashQuantizeCoord(v float64) uint64 {
+	// Quantize to 1e-8 px so cross-architecture FMA rounding differences
+	// (~1 ULP in stroke flattening between arm64 FMADD and amd64/wasm) do not
+	// perturb the input digest while preserving 1e-6 px near-coincident offsets
+	// and catching any real geometry or corpus parameter change.
+	return uint64(int64(math.Round(v * 1e8)))
+}
+
 func baselineHashFeedShape(h hash.Hash, tag string, r image.Rectangle, clips [][]Pt, s *Shape) {
 	h.Write([]byte(tag))
 	var b [24]byte
@@ -50,8 +58,8 @@ func baselineHashFeedShape(h hash.Hash, tag string, r image.Rectangle, clips [][
 	}
 	for _, pt := range s.Pts {
 		var pb [16]byte
-		binary.LittleEndian.PutUint64(pb[0:8], math.Float64bits(pt.X))
-		binary.LittleEndian.PutUint64(pb[8:16], math.Float64bits(pt.Y))
+		binary.LittleEndian.PutUint64(pb[0:8], baselineHashQuantizeCoord(pt.X))
+		binary.LittleEndian.PutUint64(pb[8:16], baselineHashQuantizeCoord(pt.Y))
 		h.Write(pb[:])
 	}
 	for _, poly := range clips {
@@ -60,8 +68,8 @@ func baselineHashFeedShape(h hash.Hash, tag string, r image.Rectangle, clips [][
 		h.Write(pb[:])
 		for _, pt := range poly {
 			var xy [16]byte
-			binary.LittleEndian.PutUint64(xy[0:8], math.Float64bits(pt.X))
-			binary.LittleEndian.PutUint64(xy[8:16], math.Float64bits(pt.Y))
+			binary.LittleEndian.PutUint64(xy[0:8], baselineHashQuantizeCoord(pt.X))
+			binary.LittleEndian.PutUint64(xy[8:16], baselineHashQuantizeCoord(pt.Y))
 			h.Write(xy[:])
 		}
 	}
@@ -452,7 +460,7 @@ func TestDenseCorpus6049MasksBaselineSHA256(t *testing.T) {
 		wantCorpusMasks     = 6049
 		minCorpusPixels     = 4_470_000
 		wantCorpusPixels    = 7742464
-		wantCorpusInputSHA  = "715fcf01f0330bac1f1106133b2054061bf7154ddf8bd39a53af1e607fbf3198"
+		wantCorpusInputSHA  = "932927c1d40ff5cc17f7c5c96aa5d7d108c6d664cbe086c3b616da7b3a237bc8"
 		wantCorpusOutputSHA = "195df5b0e90ce3089e90bc85f1c2f26bc138b134fdb07b32c9b84b0045ff25a4"
 	)
 
@@ -725,7 +733,7 @@ func TestDenseManifest6049FixedBaselineSHA256(t *testing.T) {
 		wantPart2Pixels   = 434_176
 		wantTotalMasks    = 6049
 		wantTotalPixels   = 4_471_376
-		wantManifestInSHA = "d539fd4fd11cff8ad33ccbfab71f7e4b7087fbae681c6c5e000f5273ef15b174"
+		wantManifestInSHA = "032e49133368be7a30a3af6fbd5cfa3d257c72f4b5cc7626266a1f31977f16f3"
 		wantPart1OutSHA   = "b4b5ad8c3ef886f5b108bc1c7f2ca37a4cf4d9b1349956d2d0adc0567b9fac04"
 		wantPart2OutSHA   = "1e256f807894f5ce2efcc9cc6bcc56e2149d6e5e68e628fa730d2828e8e64d9f"
 		wantTotalOutSHA   = "62ca87d54403e1b4b9bdad167a32beb7ee4439d3eea6dbd9db594445f9c1a0ac"

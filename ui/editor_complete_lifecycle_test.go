@@ -36,8 +36,8 @@ func TestEditorCompletionReplacementCancelsPress(t *testing.T) {
 	h.do(func() {
 		oldClick = h.w.presentedNode(row).onClick
 		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Clicks: 1})
-		if h.w.capture != row {
-			t.Errorf("captured %q, want %q", h.w.capture, row)
+		if h.w.captureID() != row {
+			t.Errorf("captured %q, want %q", h.w.captureID(), row)
 		}
 	})
 	close(release)

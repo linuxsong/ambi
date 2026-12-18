@@ -176,13 +176,13 @@ func (f *frame) scrollbarAt(hit *node, p Point, visibleOnly bool) (*node, scroll
 }
 
 func (w *windowRuntime) scrollbarHover(f *frame) scrollbarTarget {
-	if !w.pointerIn || f.root == nil || f.root.sub&subScroll == 0 {
+	if !w.interact.pointerIn || f.root == nil || f.root.sub&subScroll == 0 {
 		return scrollbarTarget{}
 	}
 	// All currently supported PointerEvents come from hover-capable desktop
 	// devices. A touch host should keep contact events off this path.
-	if hit, region, _ := f.windowHit(w.pointerPos); region == windowContent {
-		if n, axis := f.scrollbarAt(hit, w.pointerPos, false); n != nil {
+	if hit, region, _ := f.windowHit(w.interact.pointerPos); region == windowContent {
+		if n, axis := f.scrollbarAt(hit, w.interact.pointerPos, false); n != nil {
 			return scrollbarTarget{n.id, axis}
 		}
 	}
@@ -190,18 +190,18 @@ func (w *windowRuntime) scrollbarHover(f *frame) scrollbarTarget {
 }
 
 func (w *windowRuntime) scrollbarDrag(f *frame) scrollbarTarget {
-	if w.scrollDrag == "" {
+	if w.interact.scroll.id == "" {
 		return scrollbarTarget{}
 	}
-	n := f.byID.get(w.scrollDrag)
-	if n == nil || n.isHidden() || n.multilineField() && n.disabled || f.blocked(n) {
+	n := f.byID.get(w.interact.scroll.id)
+	if n == nil || n.isHidden() || n.isBusy() || n.multilineField() && n.disabled || f.blocked(n) {
 		return scrollbarTarget{}
 	}
 	if prior := w.presentedNode(n.id); prior != nil && prior.ts.layoutDirection != n.ts.layoutDirection {
 		return scrollbarTarget{} // the grab belonged to the old physical track
 	}
 	axis := scrollbarVertical
-	if w.scrollDragX {
+	if w.interact.scroll.horizontal {
 		axis = scrollbarHorizontal
 	}
 	g := f.window(n)
@@ -216,7 +216,7 @@ func (b *builder) prepareScrollbars() {
 	w := b.w
 	auto := w.app.scrollbarPreference == platform.ScrollbarAutoHide
 	count := len(w.scrollbarFlashes)
-	if count == 0 && !auto && (!w.app.scrollbarPolicyKnown || !w.pointerIn && w.scrollDrag == "") {
+	if count == 0 && !auto && (!w.app.scrollbarPolicyKnown || !w.interact.pointerIn && w.interact.scroll.id == "") {
 		return
 	}
 	var hover, drag scrollbarTarget
@@ -424,8 +424,8 @@ func (w *windowRuntime) scrollbarPointerChanged(f *frame) {
 }
 
 func (w *windowRuntime) commitScrollbars(f *frame) {
-	if w.scrollDrag != "" && w.scrollbarDrag(f).id == "" {
-		w.scrollDrag = ""
+	if w.interact.scroll.id != "" && w.scrollbarDrag(f).id == "" {
+		w.interact.scroll = scrollbarDragState{}
 	}
 	if f.autoHideScrollbars() || w.scrollbarTimer != nil {
 		w.armScrollbarTimer()

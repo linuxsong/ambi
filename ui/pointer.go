@@ -40,10 +40,10 @@ func (d *DivElement) OnPointerLeave(fn func(cx *Cx)) *DivElement { d.onPointerLe
 // of the hovered elements (innermost first).
 func (w *windowRuntime) pointerMoved(f *frame, p Point, mods Modifiers) {
 	var capt *node
-	if w.capture != "" {
-		capt = f.byID.get(w.capture)
+	if capID := w.captureID(); capID != "" {
+		capt = f.byID.get(capID)
 	}
-	for _, id := range w.hoverChain {
+	for _, id := range w.interact.hover.chain {
 		n := f.byID.get(id)
 		if n == nil || n.onPointerMove == nil || n.disabled {
 			continue
@@ -55,6 +55,9 @@ func (w *windowRuntime) pointerMoved(f *frame, p Point, mods Modifiers) {
 		n.onPointerMove(w.nodeContext(n), PointerEvent{X: p.X, Y: p.Y, LocalX: l.X, LocalY: l.Y,
 			Width: s.Width, Height: s.Height, Mods: mods})
 		w.afterHandler(n.owner, causeEvent, n.id)
+		if w.pointerFrameAborted(f) {
+			return
+		}
 	}
 }
 

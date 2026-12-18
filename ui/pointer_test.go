@@ -35,12 +35,12 @@ func TestHoverDeepChainChanges(t *testing.T) {
 		f.byID.base[id] = &node{nodeBuild: &nodeBuild{id: id, buildFlags: nodeHoverStyle}}
 	}
 	w.setHoverChain(old)
-	w.capture = entered[1]
+	w.interact.primary.gesture.id = entered[1]
 	w.setHoverChain(next)
 	w.setHoverChain(next)
 	for _, id := range entered {
 		st := w.states[id]
-		if st == nil || st.seen != w.gen || st.pressed != (id == w.capture) || st.ver != 1 {
+		if st == nil || st.seen != w.gen || st.pressed != (id == w.captureID()) || st.ver != 1 {
 			t.Fatalf("incorrect initial state for %s", id)
 		}
 	}
@@ -64,7 +64,7 @@ func BenchmarkHoverDeepChainSwitch(b *testing.B) {
 	for _, depth := range []int{512, 1024, 2048} {
 		b.Run(strconv.Itoa(depth), func(b *testing.B) {
 			first, second := deepHoverBranches(depth)
-			w := &windowRuntime{presented: &frame{}, hoverChain: first}
+			w := &windowRuntime{presented: &frame{}, interact: interactionLedger{hover: hoverOwnership{chain: first}}}
 			b.ReportAllocs()
 			for b.Loop() {
 				w.setHoverChain(second)

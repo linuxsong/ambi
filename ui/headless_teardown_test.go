@@ -209,7 +209,7 @@ func TestHeadlessTeardownStopsWindowTimersAndAppShutdown(t *testing.T) {
 		h.do(func() {
 			w := h.w
 			w.scrollbarTimer = w.app.after(time.Hour, func() { sbFired.Store(true) })
-			w.textClick = pendingTextClick{
+			w.interact.textClick = pendingTextClick{
 				id:   "txt",
 				stop: w.app.after(time.Hour, func() { tcFired.Store(true) }),
 			}
@@ -225,10 +225,10 @@ func TestHeadlessTeardownStopsWindowTimersAndAppShutdown(t *testing.T) {
 		if got := h.app.pendingAfterTimerCount(); got != 0 {
 			t.Fatalf("pending timers after Close = %d, want 0", got)
 		}
-		if h.w.scrollbarTimer != nil || h.w.textClick.id != "" || h.w.textClick.stop != nil ||
+		if h.w.scrollbarTimer != nil || h.w.interact.textClick.id != "" || h.w.interact.textClick.stop != nil ||
 			h.w.cancelOcclusionRetry != nil || h.w.cancelSurfaceRetry != nil || len(h.w.scrollCommands) != 0 {
 			t.Fatalf("window timers/commands not cleared on Close: sb=%v tc=%q/%v occ=%v surf=%v cmds=%d",
-				h.w.scrollbarTimer != nil, h.w.textClick.id, h.w.textClick.stop != nil,
+				h.w.scrollbarTimer != nil, h.w.interact.textClick.id, h.w.interact.textClick.stop != nil,
 				h.w.cancelOcclusionRetry != nil, h.w.cancelSurfaceRetry != nil, len(h.w.scrollCommands))
 		}
 		if sbFired.Load() || tcFired.Load() || occFired.Load() || surfFired.Load() {

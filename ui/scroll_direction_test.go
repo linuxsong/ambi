@@ -314,8 +314,8 @@ func TestDirectionalAutoHideTrack(t *testing.T) {
 	h.do(func() { h.Window().SetLayoutDirection(LayoutDirectionLeftToRight) })
 	h.do(func() {
 		s := h.w.presented.scrollbars
-		if h.w.scrollDrag != "" || s.drag.id != "" || s.axes["s"].vertical.held {
-			t.Errorf("new track retained old grab: %+v, snapshot %+v", h.w.scrollDrag, s)
+		if h.w.interact.scroll.id != "" || s.drag.id != "" || s.axes["s"].vertical.held {
+			t.Errorf("new track retained old grab: %+v, snapshot %+v", h.w.interact.scroll.id, s)
 		}
 	})
 	check(4, scrollbarHorizontal, false)

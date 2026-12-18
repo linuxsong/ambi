@@ -67,7 +67,7 @@ func (h *Headless) StartDrag(id string) error {
 	h.do(func() { threshold = h.w.dragThreshold() })
 	h.pointerAt(platform.PointerMove, Point{p.X, p.Y + 2*threshold})
 	var active bool
-	h.do(func() { active = h.w.dnd != nil && h.w.dnd.active })
+	h.do(func() { active = h.w.interact.dnd != nil && h.w.interact.dnd.active })
 	if !active {
 		h.pointerAt(platform.PointerUp, p)
 		return fmt.Errorf("ui: %q is not inside a Draggable element", id)
@@ -98,7 +98,7 @@ func (h *Headless) DragOverAt(id string, x, y float32) error {
 // Drop releases the button where the drag is.
 func (h *Headless) Drop() {
 	var p Point
-	h.do(func() { p = h.w.pointerPos })
+	h.do(func() { p = h.w.interact.pointerPos })
 	h.pointerAt(platform.PointerUp, p)
 }
 

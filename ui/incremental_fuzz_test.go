@@ -2853,7 +2853,7 @@ func TestIncrementalColorRepaintRandom(t *testing.T) {
 			current = rng.Intn(len(rows))
 			// Layout changes can move a different row under the stationary
 			// pointer. Choose against the actual chain, not the last target.
-			if slices.Contains(h.w.hoverChain, fmt.Sprint("root/b", current)) {
+			if slices.Contains(h.w.interact.hover.chain, fmt.Sprint("root/b", current)) {
 				current = (current + 1) % len(rows)
 			}
 		})
@@ -3157,7 +3157,7 @@ func TestIncrementalRandomHostChanges(t *testing.T) {
 				case 0:
 					id := "root/a"
 					h.do(func() {
-						if slices.Contains(h.w.hoverChain, id) {
+						if slices.Contains(h.w.interact.hover.chain, id) {
 							id = "root/b"
 						}
 					})
@@ -3388,7 +3388,7 @@ func testIncrementalRandomCompositedHostsWithSteps(t *testing.T, seed int64, ste
 			if !showModal {
 				id := "root/a"
 				h.do(func() {
-					if slices.Contains(h.w.hoverChain, id) {
+					if slices.Contains(h.w.interact.hover.chain, id) {
 						id = "root/b"
 					}
 				})

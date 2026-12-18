@@ -491,8 +491,11 @@ type elemState struct {
 // sliderDragState records the active pointer drag's last requested values for
 // Slider ([0]) and RangeSlider ([0..1]), stored in elemState.comp during a drag.
 type sliderDragState struct {
+	token       gestureToken
 	values      [2]float32
 	rangeSlider bool
+	onEndSingle func(*Cx, float32)
+	onEndRange  func(*Cx, float32, float32)
 }
 
 // clearSliderDrag clears any active slider drag state stored in comp without

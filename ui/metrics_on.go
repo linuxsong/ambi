@@ -1568,7 +1568,7 @@ func (w *windowRuntime) metricPaintBlocked() {
 		w.metricFallback(fallbackPendingRequest)
 	case len(f.colorTargets) > maxPaintOverrides:
 		w.metricFallback(fallbackCapacity)
-	case len(w.animViews) != 0 || w.autoScrolling() || (w.dnd != nil && w.dnd.active) || len(f.exitGhosts()) != 0:
+	case len(w.animViews) != 0 || w.autoScrolling() || (w.interact.dnd != nil && w.interact.dnd.active) || len(f.exitGhosts()) != 0:
 		w.metricFallback(fallbackMotion)
 	default:
 		// Fixed priority keeps totals exclusive when a frame has several

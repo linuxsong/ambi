@@ -44,6 +44,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "structcheck: --base and --base-rev are mutually exclusive")
 		return 2
 	}
+	if seenBase && *baseRef == "" {
+		_, _ = fmt.Fprintln(stderr, "structcheck: --base must not be empty")
+		return 2
+	}
+	if seenRev && *baseRev == "" {
+		_, _ = fmt.Fprintln(stderr, "structcheck: --base-rev must not be empty")
+		return 2
+	}
 
 	cwd, err := os.Getwd()
 	if err != nil {

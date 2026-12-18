@@ -42,7 +42,7 @@ cp "$repo_root/scripts/lint-diff.sh" "$t1_repo/scripts/"
 # GOBIN lookup when not on PATH.
 gobin_dir="$work/gobin"
 write_stub_lint "$gobin_dir/golangci-lint" "golangci-lint has version 2.13.0 built with go1.27.0"
-got_bin=$(PATH="$bin_empty" GOBIN="$gobin_dir" GOPATH="" bash "$t1_repo/scripts/lint-diff.sh" --check-tool)
+got_bin=$(PATH="$bin_empty" GOBIN="$gobin_dir" GOPATH="" "$BASH" "$t1_repo/scripts/lint-diff.sh" --check-tool)
 if [[ $got_bin != "$gobin_dir/golangci-lint" ]]; then
 	echo "expected GOBIN discovery, got: $got_bin" >&2
 	exit 1
@@ -53,7 +53,7 @@ gp1="$work/gp1"
 gp2="$work/gp2"
 mkdir -p "$gp1/bin"
 write_stub_lint "$gp2/bin/golangci-lint" "golangci-lint has version v2.16.0 built with go1.27.4"
-got_bin=$(PATH="$bin_empty" GOBIN="" GOPATH="$gp1:$gp2" bash "$t1_repo/scripts/lint-diff.sh" --check-tool)
+got_bin=$(PATH="$bin_empty" GOBIN="" GOPATH="$gp1:$gp2" "$BASH" "$t1_repo/scripts/lint-diff.sh" --check-tool)
 if [[ $got_bin != "$gp2/bin/golangci-lint" ]]; then
 	echo "expected multi-entry GOPATH discovery, got: $got_bin" >&2
 	exit 1
@@ -66,11 +66,59 @@ for bad_ver in \
 	"golangci-lint has version 2.12.9 built with go1.27.0" \
 	"golangci-lint has version 1.64.8 built with go1.24.0"; do
 	write_stub_lint "$bad_bin_dir/golangci-lint" "$bad_ver"
-	if PATH="$bad_bin_dir:$bin_empty" GOBIN="" GOPATH="" bash "$t1_repo/scripts/lint-diff.sh" --check-tool >"$work/ver.out" 2>&1; then
+	if PATH="$bad_bin_dir:$bin_empty" GOBIN="" GOPATH="" "$BASH" "$t1_repo/scripts/lint-diff.sh" --check-tool >"$work/ver.out" 2>&1; then
 		echo "expected version check failure for: $bad_ver" >&2
 		exit 1
 	fi
 done
+
+# Empty GOPATH / colon / glob-like entries must not trigger bash 3.2 unbound variable or glob errors.
+empty_home="$work/empty_home"
+mkdir -p "$empty_home"
+for gp_val in "" ":" "/no*such*gopath*"; do
+	rc=0
+	HOME="$empty_home" PATH="$bin_empty" GOBIN="" GOPATH="$gp_val" "$BASH" "$t1_repo/scripts/lint-diff.sh" --check-tool >"$work/gp.out" 2>&1 || rc=$?
+	if [[ $rc -ne 1 ]] || ! grep -q "not found" "$work/gp.out"; then
+		echo "unexpected result for GOPATH=$gp_val: rc=$rc out=$(cat "$work/gp.out")" >&2
+		exit 1
+	fi
+done
+
+# Explicitly verify empty raw_gopaths when go env GOPATH also prints empty.
+empty_go_bin="$work/empty_go_bin"
+mkdir -p "$empty_go_bin"
+printf '#!/bin/sh\nexit 0\n' >"$empty_go_bin/go"
+chmod +x "$empty_go_bin/go"
+rc=0
+HOME="$empty_home" PATH="$empty_go_bin:$bin_empty" GOBIN="" GOPATH="" "$BASH" "$t1_repo/scripts/lint-diff.sh" --check-tool >"$work/gp_empty.out" 2>&1 || rc=$?
+if [[ $rc -ne 1 ]] || ! grep -q "not found" "$work/gp_empty.out"; then
+	echo "unexpected result for completely empty GOPATH: rc=$rc out=$(cat "$work/gp_empty.out")" >&2
+	exit 1
+fi
+
+# Empty --base / --new-from-rev values must exit 2; combining --base and empty --new-from-rev stays mutually exclusive.
+for flag_pair in "--base=" "--new-from-rev="; do
+	rc=0
+	"$BASH" "$t1_repo/scripts/lint-diff.sh" "$flag_pair" >"$work/emptyflag.out" 2>&1 || rc=$?
+	if [[ $rc -ne 2 ]] || ! grep -q "must not be empty" "$work/emptyflag.out"; then
+		echo "expected exit 2 for $flag_pair, got rc=$rc out=$(cat "$work/emptyflag.out")" >&2
+		exit 1
+	fi
+done
+for flag_name in "--base" "--new-from-rev"; do
+	rc=0
+	"$BASH" "$t1_repo/scripts/lint-diff.sh" "$flag_name" "" >"$work/emptyflag2.out" 2>&1 || rc=$?
+	if [[ $rc -ne 2 ]] || ! grep -q "must not be empty" "$work/emptyflag2.out"; then
+		echo "expected exit 2 for $flag_name '', got rc=$rc out=$(cat "$work/emptyflag2.out")" >&2
+		exit 1
+	fi
+done
+rc=0
+"$BASH" "$t1_repo/scripts/lint-diff.sh" --base main --new-from-rev="" >"$work/mutex.out" 2>&1 || rc=$?
+if [[ $rc -ne 2 ]] || ! grep -q "mutually exclusive" "$work/mutex.out"; then
+	echo "expected exit 2 mutual exclusion for --base main --new-from-rev='': rc=$rc out=$(cat "$work/mutex.out")" >&2
+	exit 1
+fi
 
 echo "=== 2. Filter non-host-buildable / nested go.mod packages while still running structcheck ==="
 t2_repo="$work/t2_repo"
@@ -152,7 +200,7 @@ lint_log="$work/lint_args.log"
 stub_dir="$work/stub_ok"
 write_stub_lint "$stub_dir/golangci-lint" "golangci-lint has version 2.16.0 built with go1.27.0" "$lint_log"
 : >"$lint_log"
-if PATH="$stub_dir:$PATH" bash "$t2_repo/scripts/lint-diff.sh" --base origin/main >"$work/t2a.out" 2>&1; then
+if PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main >"$work/t2a.out" 2>&1; then
 	echo "expected structcheck failure on non-host OS depth-5 file, got 0:" >&2
 	cat "$work/t2a.out" >&2
 	exit 1
@@ -189,7 +237,7 @@ func ok(a bool) {
 }
 EOF
 : >"$lint_log"
-PATH="$stub_dir:$PATH" bash "$t2_repo/scripts/lint-diff.sh" --base origin/main >"$work/t2b.out"
+PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main >"$work/t2b.out"
 got_args=$(cat "$lint_log")
 if [[ $got_args != "run --new-from-merge-base=origin/main ./okpkg" ]]; then
 	echo "expected golangci-lint args 'run --new-from-merge-base=origin/main ./okpkg', got: $got_args" >&2
@@ -200,6 +248,17 @@ if ! grep -q "winonly/win.go" "$work/t2b.out" || ! grep -q "okpkg/ok.go" "$work/
 	cat "$work/t2b.out" >&2
 	exit 1
 fi
+
+# Case 2c: Package loading error (mismatched package names) must fail non-zero and never skip cleanly.
+cat >"$t2_repo/okpkg/bad_test.go" <<'EOF'
+package wrongpkg
+EOF
+if PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main >"$work/t2c.out" 2>&1; then
+	echo "expected lint-diff.sh to fail on go list package conflict, got 0:" >&2
+	cat "$work/t2c.out" >&2
+	exit 1
+fi
+rm -f "$t2_repo/okpkg/bad_test.go"
 
 echo "=== 3. CI base resolution 5 scenarios ==="
 ci_remote="$work/ci_remote.git"
@@ -243,7 +302,7 @@ EOF
 	pr_head=$(git rev-parse HEAD)
 	git checkout -q --detach "$m1"
 	git merge -q --no-ff "$pr_head" -m "Merge PR"
-	got=$(EVENT_NAME=pull_request PR_BASE_SHA="$m1" DEFAULT_BRANCH=main bash scripts/lint-diff.sh --resolve-ci-base)
+	got=$(EVENT_NAME=pull_request PR_BASE_SHA="$m1" DEFAULT_BRANCH=main "$BASH" scripts/lint-diff.sh --resolve-ci-base)
 	if [[ $got != "$m1" ]]; then
 		echo "scenario 3.1 PR merge base mismatch: got=$got want=$m1" >&2
 		exit 1
@@ -279,7 +338,7 @@ EOF
 	git commit -q -m "F2"
 	f2=$(git rev-parse HEAD)
 	git push -q -u origin feat
-	got=$(EVENT_NAME=push PUSH_BEFORE_SHA=0000000000000000000000000000000000000000 DEFAULT_BRANCH=main bash scripts/lint-diff.sh --resolve-ci-base)
+	got=$(EVENT_NAME=push PUSH_BEFORE_SHA=0000000000000000000000000000000000000000 DEFAULT_BRANCH=main "$BASH" scripts/lint-diff.sh --resolve-ci-base)
 	if [[ $got != "$m1" ]]; then
 		echo "scenario 3.2 initial branch multi-commit push mismatch: got=$got want=$m1" >&2
 		exit 1
@@ -294,7 +353,7 @@ EOF
 	git add p/f3.go
 	git commit -q -m "F3"
 	git push -q origin feat
-	got=$(EVENT_NAME=push PUSH_BEFORE_SHA="$f2" DEFAULT_BRANCH=main bash scripts/lint-diff.sh --resolve-ci-base)
+	got=$(EVENT_NAME=push PUSH_BEFORE_SHA="$f2" DEFAULT_BRANCH=main "$BASH" scripts/lint-diff.sh --resolve-ci-base)
 	if [[ $got != "$m1" ]]; then
 		echo "scenario 3.3 second push mismatch: got=$got want=$m1" >&2
 		exit 1
@@ -319,7 +378,7 @@ func fRebased() {}
 EOF
 	git add p/f_rebased.go
 	git commit -q -m "F rebased"
-	got=$(EVENT_NAME=push PUSH_BEFORE_SHA="$old_tip" DEFAULT_BRANCH=main bash scripts/lint-diff.sh --resolve-ci-base)
+	got=$(EVENT_NAME=push PUSH_BEFORE_SHA="$old_tip" DEFAULT_BRANCH=main "$BASH" scripts/lint-diff.sh --resolve-ci-base)
 	if [[ $got != "$m1" ]]; then
 		echo "scenario 3.4a feature force-push mismatch: got=$got want=$m1" >&2
 		exit 1
@@ -336,7 +395,7 @@ EOF
 	git commit -q -m "Rewritten M2"
 	rewritten_head=$(git rev-parse HEAD)
 	git push -q --force origin main
-	got=$(EVENT_NAME=push PUSH_BEFORE_SHA="$m1" DEFAULT_BRANCH=main bash scripts/lint-diff.sh --resolve-ci-base)
+	got=$(EVENT_NAME=push PUSH_BEFORE_SHA="$m1" DEFAULT_BRANCH=main "$BASH" scripts/lint-diff.sh --resolve-ci-base)
 	want_parent=$(git rev-parse "${rewritten_head}~1")
 	if [[ $got != "$want_parent" ]]; then
 		echo "scenario 3.4b main non-ancestor force-push mismatch: got=$got want=$want_parent" >&2
@@ -350,7 +409,7 @@ EOF
 	echo "// m4" >>p/p.go
 	git commit -am "M4" -q
 	git push -q origin main
-	got=$(EVENT_NAME=push PUSH_BEFORE_SHA="$before_ff" DEFAULT_BRANCH=main bash scripts/lint-diff.sh --resolve-ci-base)
+	got=$(EVENT_NAME=push PUSH_BEFORE_SHA="$before_ff" DEFAULT_BRANCH=main "$BASH" scripts/lint-diff.sh --resolve-ci-base)
 	if [[ $got != "$before_ff" ]]; then
 		echo "scenario 3.5 main fast-forward mismatch: got=$got want=$before_ff" >&2
 		exit 1
@@ -372,7 +431,7 @@ printf '#!/bin/sh\nexit 0\n' >"$t4_bin/gofmt"
 chmod +x "$t4_bin/go" "$t4_bin/gofmt"
 
 # Non-git directory with AMBI_CHECK_REQUIRE_LINT=1 must fail.
-if (cd "$t4_repo" && PATH="$t4_bin:$bin_empty" AMBI_CHECK_SKIP_MATRIX=1 AMBI_CHECK_REQUIRE_LINT=1 bash scripts/check.sh >"$work/t4a.out" 2>&1); then
+if (cd "$t4_repo" && HOME="$empty_home" GOBIN="" GOPATH="" PATH="$t4_bin:$bin_empty" AMBI_CHECK_SKIP_MATRIX=1 AMBI_CHECK_REQUIRE_LINT=1 "$BASH" scripts/check.sh >"$work/t4a.out" 2>&1); then
 	echo "expected check.sh to fail when AMBI_CHECK_REQUIRE_LINT=1 and no git base exists" >&2
 	exit 1
 fi
@@ -383,7 +442,7 @@ if ! grep -q "incremental lint baseline not found" "$work/t4a.out"; then
 fi
 
 # Non-git directory without AMBI_CHECK_REQUIRE_LINT skips cleanly.
-(cd "$t4_repo" && PATH="$t4_bin:$bin_empty" AMBI_CHECK_SKIP_MATRIX=1 bash scripts/check.sh >"$work/t4b.out" 2>&1)
+(cd "$t4_repo" && HOME="$empty_home" GOBIN="" GOPATH="" PATH="$t4_bin:$bin_empty" AMBI_CHECK_SKIP_MATRIX=1 "$BASH" scripts/check.sh >"$work/t4b.out" 2>&1)
 if ! grep -q "skipping incremental lint (no git base ref found)" "$work/t4b.out"; then
 	echo "expected clean skip without AMBI_CHECK_REQUIRE_LINT:" >&2
 	cat "$work/t4b.out" >&2
@@ -391,6 +450,56 @@ if ! grep -q "skipping incremental lint (no git base ref found)" "$work/t4b.out"
 fi
 
 # AMBI_CHECK_SKIP_LINT=1 bypasses lint even when AMBI_CHECK_REQUIRE_LINT=1.
-(cd "$t4_repo" && PATH="$t4_bin:$bin_empty" AMBI_CHECK_SKIP_MATRIX=1 AMBI_CHECK_SKIP_LINT=1 AMBI_CHECK_REQUIRE_LINT=1 bash scripts/check.sh >"$work/t4c.out" 2>&1)
+(cd "$t4_repo" && HOME="$empty_home" GOBIN="" GOPATH="" PATH="$t4_bin:$bin_empty" AMBI_CHECK_SKIP_MATRIX=1 AMBI_CHECK_SKIP_LINT=1 AMBI_CHECK_REQUIRE_LINT=1 "$BASH" scripts/check.sh >"$work/t4c.out" 2>&1)
+
+# Git repo with AMBI_TEST_BASE fallback when AMBI_LINT_BASE is unset.
+t4_go_log="$work/t4_go.log"
+cat >"$t4_bin/go" <<EOF
+#!/bin/sh
+if [ "\$1" = "run" ] && [ "\$2" = "./internal/cmd/structcheck" ]; then
+	printf '%s\n' "\$*" >>"$t4_go_log"
+fi
+exit 0
+EOF
+chmod +x "$t4_bin/go"
+(
+	cd "$t4_repo"
+	git init -q -b dev
+	git config user.name "Test User"
+	git config user.email "test@example.com"
+	touch a.go
+	git add -A
+	git commit -q -m "c1"
+	c1=$(git rev-parse HEAD)
+	echo "// c2" >>a.go
+	git commit -am "c2" -q
+	c2=$(git rev-parse HEAD)
+
+	# AMBI_TEST_BASE resolves merge-base when AMBI_LINT_BASE is unset.
+	: >"$t4_go_log"
+	HOME="$empty_home" GOBIN="" GOPATH="" PATH="$t4_bin:$bin_empty" AMBI_CHECK_SKIP_MATRIX=1 AMBI_TEST_BASE="$c1" "$BASH" scripts/check.sh >"$work/t4d.out" 2>&1
+	if ! grep -Fxq "run ./internal/cmd/structcheck --base-rev $c1" "$t4_go_log"; then
+		echo "expected check.sh to fall back to AMBI_TEST_BASE=$c1, log=$(cat "$t4_go_log")" >&2
+		exit 1
+	fi
+
+	# Invalid AMBI_TEST_BASE returns non-zero when AMBI_LINT_BASE is unset.
+	if HOME="$empty_home" GOBIN="" GOPATH="" PATH="$t4_bin:$bin_empty" AMBI_CHECK_SKIP_MATRIX=1 AMBI_TEST_BASE="no_such_ref" "$BASH" scripts/check.sh >"$work/t4e.out" 2>&1; then
+		echo "expected invalid AMBI_TEST_BASE to fail check.sh" >&2
+		exit 1
+	fi
+	if ! grep -q "invalid AMBI_TEST_BASE=no_such_ref" "$work/t4e.out"; then
+		echo "unexpected error for invalid AMBI_TEST_BASE: $(cat "$work/t4e.out")" >&2
+		exit 1
+	fi
+
+	# AMBI_LINT_BASE takes precedence over AMBI_TEST_BASE.
+	: >"$t4_go_log"
+	HOME="$empty_home" GOBIN="" GOPATH="" PATH="$t4_bin:$bin_empty" AMBI_CHECK_SKIP_MATRIX=1 AMBI_LINT_BASE="$c2" AMBI_TEST_BASE="no_such_ref" "$BASH" scripts/check.sh >"$work/t4f.out" 2>&1
+	if ! grep -Fxq "run ./internal/cmd/structcheck --base-rev $c2" "$t4_go_log"; then
+		echo "expected AMBI_LINT_BASE to override AMBI_TEST_BASE, log=$(cat "$t4_go_log")" >&2
+		exit 1
+	fi
+)
 
 echo "lint-diff gate tests: ok"

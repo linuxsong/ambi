@@ -103,8 +103,7 @@ linters:
       default-signifies-exhaustive: true
       ignore-types:
         - "^reflect\\.Kind$"
-        - "^github\\.com/linuxsong/ambi/ui\\.Key$"
-        - "^github\\.com/linuxsong/ambi/internal/platform\\.Key$"
+        - "^github\\.com/linuxsong/ambi/ui\\.KeyName$"
     gosec:
       excludes:
         - G103

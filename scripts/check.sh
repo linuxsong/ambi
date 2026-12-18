@@ -26,10 +26,18 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 		if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1 || ! git rev-parse --verify HEAD >/dev/null 2>&1; then
 			return 1
 		fi
+		local explicit_base="" explicit_var=""
 		if [[ -n ${AMBI_LINT_BASE:-} ]]; then
+			explicit_base=$AMBI_LINT_BASE
+			explicit_var="AMBI_LINT_BASE"
+		elif [[ -n ${AMBI_TEST_BASE:-} ]]; then
+			explicit_base=$AMBI_TEST_BASE
+			explicit_var="AMBI_TEST_BASE"
+		fi
+		if [[ -n $explicit_base ]]; then
 			local base_sha
-			if ! base_sha=$(git merge-base "$AMBI_LINT_BASE" HEAD 2>/dev/null); then
-				echo "check.sh: invalid AMBI_LINT_BASE=$AMBI_LINT_BASE" >&2
+			if ! base_sha=$(git merge-base "$explicit_base" HEAD 2>/dev/null); then
+				echo "check.sh: invalid $explicit_var=$explicit_base" >&2
 				return 2
 			fi
 			printf '%s\n' "$base_sha"

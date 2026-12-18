@@ -277,6 +277,7 @@ func addTreePattern(tf *targetFilter, repoRoot, cwd, raw string, pkgPatterns *[]
 			return relErr
 		}
 		tf.treeDirs[rel] = true
+		return nil
 	}
 	*pkgPatterns = append(*pkgPatterns, raw)
 	return nil

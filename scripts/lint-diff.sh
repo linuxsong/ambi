@@ -36,17 +36,18 @@ find_golangci_lint() {
 	env_gopath=$(go env GOPATH 2>/dev/null || true)
 	[[ -n $env_gopath ]] && raw_gopaths[${#raw_gopaths[@]}]=$env_gopath
 
-	local gp entry old_ifs=$IFS
+	[[ ${#raw_gopaths[@]} -gt 0 ]] || return 1
+
+	local gp entry entries=()
 	for gp in "${raw_gopaths[@]}"; do
-		IFS=:
-		for entry in $gp; do
+		IFS=: read -r -a entries <<<"$gp"
+		[[ ${#entries[@]} -gt 0 ]] || continue
+		for entry in "${entries[@]}"; do
 			if [[ -n $entry && -f $entry/bin/golangci-lint && -x $entry/bin/golangci-lint ]]; then
-				IFS=$old_ifs
 				printf '%s\n' "$entry/bin/golangci-lint"
 				return 0
 			fi
 		done
-		IFS=$old_ifs
 	done
 	return 1
 }
@@ -95,7 +96,7 @@ resolve_ci_base() {
 		;;
 	push)
 		local head_sha mb=""
-		head_sha=$(git rev-parse HEAD)
+		head_sha=$(git rev-parse HEAD) || return $?
 		if [[ -n $default_ref ]]; then
 			mb=$(git merge-base "$default_ref" HEAD 2>/dev/null || true)
 			if [[ -n $mb && $mb != "$head_sha" ]]; then
@@ -113,7 +114,7 @@ resolve_ci_base() {
 		;;
 	*)
 		local head_sha mb=""
-		head_sha=$(git rev-parse HEAD)
+		head_sha=$(git rev-parse HEAD) || return $?
 		if [[ -n $default_ref ]]; then
 			mb=$(git merge-base "$default_ref" HEAD 2>/dev/null || true)
 			if [[ -n $mb && $mb != "$head_sha" ]]; then
@@ -129,8 +130,9 @@ resolve_ci_base() {
 }
 
 list_host_buildable_dirs() {
-	local mod_path imp
-	mod_path=$(go list -m -f '{{.Path}}')
+	local mod_path imp pkg_list
+	mod_path=$(go list -m -f '{{.Path}}') || return $?
+	pkg_list=$(go list -f '{{if or (gt (len .GoFiles) 0) (gt (len .TestGoFiles) 0) (gt (len .XTestGoFiles) 0)}}{{.ImportPath}}{{end}}' ./...) || return $?
 	while IFS= read -r imp; do
 		[[ -n $imp ]] || continue
 		if [[ $imp == "$mod_path" ]]; then
@@ -138,12 +140,13 @@ list_host_buildable_dirs() {
 		elif [[ $imp == "$mod_path"/* ]]; then
 			printf './%s\n' "${imp#"$mod_path"/}"
 		fi
-	done < <(go list -f '{{if or (gt (len .GoFiles) 0) (gt (len .TestGoFiles) 0) (gt (len .XTestGoFiles) 0)}}{{.ImportPath}}{{end}}' ./...)
+	done <<<"$pkg_list"
 }
 
 base_ref="origin/main"
 base_set=0
 rev=""
+rev_set=0
 check_tool=0
 resolve_ci=0
 pkgs=()
@@ -178,10 +181,12 @@ while [[ $# -gt 0 ]]; do
 			exit 2
 		}
 		rev=$2
+		rev_set=1
 		shift 2
 		;;
 	--new-from-rev=*)
 		rev=${1#*=}
+		rev_set=1
 		shift
 		;;
 	-h | --help)
@@ -207,8 +212,16 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
-if [[ $base_set -eq 1 && -n $rev ]]; then
+if [[ $base_set -eq 1 && $rev_set -eq 1 ]]; then
 	echo "lint-diff: --base and --new-from-rev are mutually exclusive" >&2
+	exit 2
+fi
+if [[ $base_set -eq 1 && -z $base_ref ]]; then
+	echo "lint-diff: --base must not be empty" >&2
+	exit 2
+fi
+if [[ $rev_set -eq 1 && -z $rev ]]; then
+	echo "lint-diff: --new-from-rev must not be empty" >&2
 	exit 2
 fi
 
@@ -278,13 +291,15 @@ if [[ $explicit_targets -eq 0 ]]; then
 		raw_dirs[${#raw_dirs[@]}]=$dir
 	done
 
-	while IFS= read -r dir; do
-		[[ -n $dir ]] && lint_pkgs[${#lint_pkgs[@]}]=$dir
-	done < <(
-		LC_ALL=C comm -12 \
-			<(printf '%s\n' "${raw_dirs[@]}" | LC_ALL=C sort -u) \
-			<(list_host_buildable_dirs | LC_ALL=C sort -u)
-	)
+	host_dirs=$(list_host_buildable_dirs)
+	if [[ -n $host_dirs ]]; then
+		raw_sorted=$(printf '%s\n' "${raw_dirs[@]}" | LC_ALL=C sort -u)
+		host_sorted=$(printf '%s\n' "$host_dirs" | LC_ALL=C sort -u)
+		matched_dirs=$(LC_ALL=C comm -12 <(printf '%s\n' "$raw_sorted") <(printf '%s\n' "$host_sorted"))
+		while IFS= read -r dir; do
+			[[ -n $dir ]] && lint_pkgs[${#lint_pkgs[@]}]=$dir
+		done <<<"$matched_dirs"
+	fi
 else
 	lint_pkgs=("${pkgs[@]}")
 fi

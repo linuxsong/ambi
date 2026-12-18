@@ -1,3 +1,5 @@
+//go:build !js
+
 package main
 
 import (
@@ -492,10 +494,25 @@ package winonly
 			t.Fatalf("./... from subdir pkgb should scope to pkgb: code=%d stderr=%s stdout=\n%s", code, stderr, stdout)
 		}
 
-		// Cross-OS build-excluded package passed explicitly must still run AST audit.
-		code, stdout, stderr = repo.runCLI("--base", "main", "./winonly")
-		if code != 1 || !strings.Contains(stdout, "winonly/w.go") {
-			t.Fatalf("explicit ./winonly should fail on depth 5: code=%d stderr=%s stdout=\n%s", code, stderr, stdout)
+		// Cross-OS build-excluded package passed explicitly must still run AST audit,
+		// both as a package directory and as a recursive ./... tree pattern.
+		for _, winTarget := range []string{"./winonly", "./winonly/..."} {
+			code, stdout, stderr = repo.runCLI("--base", "main", winTarget)
+			if code != 1 || !strings.Contains(stdout, "winonly/w.go") {
+				t.Fatalf("explicit %s should fail on depth 5: code=%d stderr=%s stdout=\n%s", winTarget, code, stderr, stdout)
+			}
+		}
+
+		// Empty --base / --base-rev values must fail with exit code 2.
+		for _, badArgs := range [][]string{{"--base", ""}, {"--base-rev", ""}} {
+			code, _, stderr = repo.runCLI(badArgs...)
+			if code != 2 || !strings.Contains(stderr, "must not be empty") {
+				t.Fatalf("empty flag %v should exit 2: code=%d stderr=%s", badArgs, code, stderr)
+			}
+		}
+		code, _, stderr = repo.runCLI("--base", "main", "--base-rev", "")
+		if code != 2 || !strings.Contains(stderr, "mutually exclusive") {
+			t.Fatalf("--base with empty --base-rev should still report mutual exclusion: code=%d stderr=%s", code, stderr)
 		}
 
 		// Invalid package patterns or missing paths must return non-zero error.

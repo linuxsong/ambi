@@ -26,9 +26,10 @@ linters:
     - unused
     - unparam
     - unconvert
-    # === Tier 1: structural complexity and anti-decay guards (5) ===
-    - gocognit
-    - nestif
+    # === Tier 1: structural hygiene guards (3) ===
+    # Function-level nesting ratchets and repeated compound-guard checks are
+    # enforced by internal/cmd/structcheck rather than gocognit/nestif, which
+    # cannot diff legacy complexity before vs. after a signature or branch edit.
     - nolintlint
     - copyloopvar
     - predeclared
@@ -68,10 +69,6 @@ linters:
         - -ST1003
         - -QF1001
         - -QF1008
-    gocognit:
-      min-complexity: 25
-    nestif:
-      min-complexity: 7
     nolintlint:
       require-specific: true
       require-explanation: true
@@ -129,8 +126,6 @@ linters:
       # Production-only complexity and strict checks; exclude _test.go files.
       - path: _test\.go
         linters:
-          - gocognit
-          - nestif
           - forcetypeassert
           - noctx
           - gosec

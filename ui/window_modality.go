@@ -363,35 +363,29 @@ func (a *App) syncModalState() {
 	}
 	if a.syncingModal {
 		a.syncModalAgain = true
+		a.recomputeModalCounts()
 		return
 	}
 	a.syncingModal = true
+	completed := false
 	defer func() {
 		a.syncingModal = false
 		a.syncModalAgain = false
+		if !completed {
+			a.recomputeModalCounts()
+			clear(a.pendingPlatformHides)
+			a.pendingPlatformHides = nil
+		}
 	}()
 
+	converged := false
 	var replay map[*windowRuntime]bool
 	for range 16 {
 		a.syncModalAgain = false
 		pendingReplay := replay
 		replay = nil
 
-		modalCount := 0
-		ownedFileCount := 0
-		for _, w := range a.windows {
-			if w.isClosingOrClosed() {
-				continue
-			}
-			if !w.hidden && w.modality != WindowModalityNone && !(w.modality == WindowModalityWindow && w.hasHiddenModalAncestor()) {
-				modalCount++
-			}
-			if w.modalFilePanels > 0 {
-				ownedFileCount += w.modalFilePanels
-			}
-		}
-		a.modalWindows = modalCount
-		a.ownedModalFilePanels = ownedFileCount
+		a.recomputeModalCounts()
 
 		type modalRevoked struct {
 			w       *windowRuntime
@@ -537,7 +531,7 @@ func (a *App) syncModalState() {
 		// In Headless mode, never leave a modal-blocked window marked active.
 		if a.plat == nil && a.gpuState != gpuStateFatal && (a.modalWindows > 0 || a.ownedModalFilePanels > 0) {
 			for _, w := range runtimes {
-				if w.closed || !w.winActive.value {
+				if w.closed || w.hidden || !w.winActive.value {
 					continue
 				}
 				blocker, ownFP := w.modalBlock()
@@ -552,7 +546,79 @@ func (a *App) syncModalState() {
 		}
 
 		if !a.syncModalAgain && len(replay) == 0 {
+			converged = true
 			break
+		}
+	}
+	if !converged {
+		a.finalizeModalUnblocks()
+	}
+	completed = true
+	a.syncingModal = false
+	a.syncModalAgain = false
+	a.drainPendingPlatformHides()
+}
+
+func (a *App) recomputeModalCounts() {
+	modalCount := 0
+	ownedFileCount := 0
+	for _, w := range a.windows {
+		if w.isClosingOrClosed() {
+			continue
+		}
+		if !w.hidden && w.modality != WindowModalityNone && (w.modality != WindowModalityWindow || !w.hasHiddenModalAncestor()) {
+			modalCount++
+		}
+		if w.modalFilePanels > 0 {
+			ownedFileCount += w.modalFilePanels
+		}
+	}
+	a.modalWindows = modalCount
+	a.ownedModalFilePanels = ownedFileCount
+}
+
+func (a *App) finalizeModalUnblocks() {
+	for {
+		a.recomputeModalCounts()
+		var runtimes []*windowRuntime
+		a.eachRuntime(func(w *windowRuntime) {
+			if !w.closed {
+				runtimes = append(runtimes, w)
+			}
+		})
+		progressed := false
+		for _, w := range runtimes {
+			if w.closed || !w.modalBlocked {
+				continue
+			}
+			a.recomputeModalCounts()
+			if w.isModalBlocked() {
+				continue
+			}
+			progressed = true
+			w.modalBlocked = false
+			if mw, ok := w.plat.(platform.ModalWindow); ok {
+				mw.SetModalBlocked(false)
+			}
+			a.recomputeModalCounts()
+			if !w.isClosingOrClosed() && !w.isModalBlocked() && a.gpuState != gpuStateFatal {
+				w.restoreAfterModalUnblock()
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	a.recomputeModalCounts()
+}
+
+func (a *App) drainPendingPlatformHides() {
+	for len(a.pendingPlatformHides) > 0 {
+		batch := a.pendingPlatformHides
+		a.pendingPlatformHides = nil
+		for i, item := range batch {
+			batch[i] = pendingHideWindow{}
+			item.rt.finishHidePlatform(item.hideGen)
 		}
 	}
 }
@@ -951,21 +1017,40 @@ func (w *windowRuntime) closeTree() {
 	w.closeRuntime()
 }
 
-func (w *windowRuntime) hideSelf() {
-	if w == nil || w.closed || w.hidden {
-		return
+type pendingHideWindow struct {
+	rt      *windowRuntime
+	hideGen uint64
+}
+
+func (w *windowRuntime) stillPendingHide(hideGen uint64) bool {
+	return w != nil && !w.isClosingOrClosed() && w.hidden && w.hideGeneration == hideGen
+}
+
+func (w *windowRuntime) stillEnteringHide(cascaded bool, beforeGen uint64) bool {
+	return !w.isClosingOrClosed() && !w.hidden && w.hideGeneration == beforeGen && (!cascaded || w.hiddenByParent)
+}
+
+func (w *windowRuntime) settleCompositionBeforeHide(cascaded bool) bool {
+	if !w.composing {
+		return true
 	}
-	cascaded := w.hiddenByParent
-	if w.composing {
-		if cc, ok := w.plat.(interface{ CommitComposition() }); ok {
-			w.runCommitComposition(cc)
+	beforeGen := w.hideGeneration
+	if cc, ok := w.plat.(interface{ CommitComposition() }); ok {
+		w.runCommitComposition(cc)
+		if !w.stillEnteringHide(cascaded, beforeGen) {
+			return false
 		}
-		if !w.closed && !w.hidden && (!cascaded || w.hiddenByParent) {
-			w.leavePreedit("")
-		}
-		if w.closed || w.hidden || (cascaded && !w.hiddenByParent) {
-			return
-		}
+	}
+	w.leavePreedit("")
+	return w.stillEnteringHide(cascaded, beforeGen)
+}
+
+func (w *windowRuntime) prepareHideSelf() (uint64, bool) {
+	if w == nil || w.isClosingOrClosed() || w.hidden {
+		return 0, false
+	}
+	if !w.settleCompositionBeforeHide(w.hiddenByParent) {
+		return 0, false
 	}
 	w.hidden = true
 	w.pendingModalDismiss = false
@@ -973,28 +1058,62 @@ func (w *windowRuntime) hideSelf() {
 	hideGen := w.hideGeneration
 	plan := w.retireAllInternal(retireHide)
 	w.applyTeardownPaintAndDirty(&plan)
-	if w.closed || !w.hidden || w.hideGeneration != hideGen {
-		return
+	if !w.stillPendingHide(hideGen) {
+		return 0, false
 	}
 	for _, lv := range plan.frozenHoverLeaves {
 		if lv.onLeave == nil {
 			continue
 		}
 		lv.onLeave(w.targetContextDir(lv.owner, lv.dir, lv.th))
-		if !w.closed {
+		if !w.isClosingOrClosed() {
 			w.afterHandler(lv.owner, causeEvent, lv.id)
 		}
-		if w.closed || !w.hidden || w.hideGeneration != hideGen {
-			return
+		if !w.stillPendingHide(hideGen) {
+			return 0, false
 		}
 	}
 	w.pauseSurfaceRetry()
-	w.cancelAllWebPopups()
-	if w.closed || !w.hidden || w.hideGeneration != hideGen {
-		return
+	if len(w.hostOrder) > 0 {
+		w.cancelAllWebPopupsWhile(func() bool { return w.stillPendingHide(hideGen) })
+		if !w.stillPendingHide(hideGen) {
+			return 0, false
+		}
 	}
 	if w.hasWebCards() {
 		w.markDirty() // built-in WebView dialogs close (ADR-014 section 3.2)
+	}
+	if !w.stillPendingHide(hideGen) {
+		return 0, false
+	}
+	return hideGen, true
+}
+
+func (w *windowRuntime) prepareHideSubtree(pending []pendingHideWindow) []pendingHideWindow {
+	hideGen, ok := w.prepareHideSelf()
+	if !ok {
+		return pending
+	}
+	pending = append(pending, pendingHideWindow{rt: w, hideGen: hideGen})
+	if len(w.children) == 0 {
+		return pending
+	}
+	for _, c := range slices.Clone(w.children) {
+		if !w.stillPendingHide(hideGen) {
+			return pending
+		}
+		if c == nil || c.isClosingOrClosed() || c.hidden {
+			continue
+		}
+		c.hiddenByParent = true
+		pending = c.prepareHideSubtree(pending)
+	}
+	return pending
+}
+
+func (w *windowRuntime) finishHidePlatform(hideGen uint64) {
+	if !w.stillPendingHide(hideGen) {
+		return
 	}
 	if w.plat != nil {
 		w.plat.Hide()
@@ -1003,7 +1122,7 @@ func (w *windowRuntime) hideSelf() {
 	w.headlessReqs = nil
 	if w.winState.value == WindowStateFullScreen {
 		w.applyWindowState(WindowStateNormal)
-		if w.closed || !w.hidden || w.hideGeneration != hideGen {
+		if !w.stillPendingHide(hideGen) {
 			return
 		}
 	}
@@ -1015,26 +1134,6 @@ func (w *windowRuntime) hideSelf() {
 	w.animThrottledPending = false
 	w.app.reconcileAnimatedWakes()
 	w.setActive(false)
-}
-
-func (w *windowRuntime) hideChildrenCascade() {
-	if w.closed || !w.hidden {
-		return
-	}
-	hideGen := w.hideGeneration
-	for _, c := range slices.Clone(w.children) {
-		if w.closed || !w.hidden || w.hideGeneration != hideGen {
-			return
-		}
-		if c == nil || c.closed || c.hidden {
-			continue
-		}
-		c.hiddenByParent = true
-		c.hideSelf()
-		if !c.closed && c.hidden {
-			c.hideChildrenCascade()
-		}
-	}
 }
 
 func (w *windowRuntime) showSelfWithoutFocus() {

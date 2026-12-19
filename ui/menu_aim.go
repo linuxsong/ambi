@@ -248,7 +248,8 @@ func (w *windowRuntime) shouldHoldAimCone(ms *menuState, hoverDepth, itemIdx int
 		w.cancelMenuTimer(ms)
 		return false
 	}
-	if allowAim && lvl.triggerRect.Contains(prevP) && menuAimProtected(ms, hoverDepth, prevP, p, prevP, rtl) {
+	child := ms.level(hoverDepth + 1)
+	if allowAim && child != nil && child.triggerRect.Contains(prevP) && menuAimProtected(ms, hoverDepth, prevP, p, prevP, rtl) {
 		st.aimActive = true
 		st.aimDepth = hoverDepth
 		st.aimOrigin = prevP

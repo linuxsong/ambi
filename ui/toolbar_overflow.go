@@ -35,20 +35,22 @@ const (
 )
 
 type toolbarButtonMeta struct {
-	id         string
-	text       string
-	label      string
-	hasLabel   bool
-	private    bool
-	disabled   bool
-	loading    bool
-	isToggle   bool
-	checked    bool
-	hasSubMenu bool
-	action     ActionCall
-	onClick    func(*Cx)
-	onToggle   func(*Cx, bool)
-	subMenu    []MenuItem
+	id          string
+	text        string
+	label       string
+	hasLabel    bool
+	icon        IconSource
+	destructive bool
+	private     bool
+	disabled    bool
+	loading     bool
+	isToggle    bool
+	checked     bool
+	hasSubMenu  bool
+	action      ActionCall
+	onClick     func(*Cx)
+	onToggle    func(*Cx, bool)
+	subMenu     []MenuItem
 }
 
 func (m toolbarButtonMeta) hasTitle() bool {
@@ -183,18 +185,20 @@ func (s *toolbarItemMeta) layoutItemKind(forcePinned bool) (layout.ToolbarItemKi
 
 func snapshotButtonMeta(b *ButtonElement) toolbarButtonMeta {
 	bm := toolbarButtonMeta{
-		id:       b.id,
-		text:     b.text,
-		label:    b.label,
-		hasLabel: b.hasLabel,
-		private:  b.private,
-		disabled: b.disabled,
-		loading:  b.loading,
-		isToggle: b.isToggle,
-		checked:  b.checked,
-		action:   b.action,
-		onClick:  b.onClick,
-		onToggle: b.onToggle,
+		id:          b.id,
+		text:        b.text,
+		label:       b.label,
+		hasLabel:    b.hasLabel,
+		icon:        b.icon,
+		destructive: b.destructive,
+		private:     b.private,
+		disabled:    b.disabled,
+		loading:     b.loading,
+		isToggle:    b.isToggle,
+		checked:     b.checked,
+		action:      b.action,
+		onClick:     b.onClick,
+		onToggle:    b.onToggle,
 	}
 	if ms := b.menuSpec(); ms != nil {
 		bm.hasSubMenu = true
@@ -634,11 +638,13 @@ func projectButtonMetaToMenuItem(tbID string, idx int, bm toolbarButtonMeta, tbD
 		id = ""
 	}
 	item := MenuItem{
-		ID:       id,
-		Title:    title,
-		Disabled: bm.disabled || bm.loading || tbDisabled,
-		busy:     bm.loading,
-		private:  bm.private,
+		ID:          id,
+		Title:       title,
+		Icon:        bm.icon,
+		Destructive: bm.destructive,
+		Disabled:    bm.disabled || bm.loading || tbDisabled,
+		busy:        bm.loading,
+		private:     bm.private,
 	}
 	if bm.hasSubMenu {
 		item.Items = slices.Clone(bm.subMenu)

@@ -533,7 +533,7 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, depth i
 	}
 	active := st.levels[depth].active
 
-	checks := menuHasChecks(items)
+	checks, icons := menuColumns(items)
 	list := Div().ID("menu").Column().PaddingY(4).MinWidth(160).MaxHeight(max(80, b.layerBounds().Height-16)).OverflowYScroll().
 		Background(th.Surface).Border(1, th.Border).Radius(th.Radius).Shadow(shadowMdPreset).TextColor(th.Text).TextRole(TextRoleBody).
 		Role(RoleMenu)
@@ -546,7 +546,8 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, depth i
 			curGroup, groupDiv = nil, nil
 		}
 	}
-	for i, it := range items {
+	for i := range items {
+		it := &items[i]
 		if it.radioGroup != curGroup {
 			flushGroup()
 			curGroup, groupDiv = startMenuRadioGroup(it)
@@ -555,7 +556,11 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, depth i
 			list.Child(Div().Height(1).MarginY(4).Shrink(0).Background(th.Border))
 			continue
 		}
-		row := b.menuRow(ms, full, items, i, active, checks, depth, bar)
+		if it.section {
+			list.Child(b.menuSectionRow(it.Title, i == 0))
+			continue
+		}
+		row := b.menuRow(ms, full, items, i, active, checks, icons, depth, bar)
 		if groupDiv != nil {
 			groupDiv.Child(row)
 		} else {
@@ -566,16 +571,26 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, depth i
 	return list
 }
 
-func menuHasChecks(items []MenuItem) bool {
+func menuColumns(items []MenuItem) (checks, icons bool) {
 	for i := range items {
-		if items[i].kind == menuItemCheckbox || items[i].kind == menuItemRadio {
-			return true
+		it := &items[i]
+		if it.Separator || it.section {
+			continue
+		}
+		if it.kind == menuItemCheckbox || it.kind == menuItemRadio {
+			checks = true
+		}
+		if normalizeIconSource(it.Icon) != nil {
+			icons = true
+		}
+		if checks && icons {
+			return true, true
 		}
 	}
-	return false
+	return checks, icons
 }
 
-func startMenuRadioGroup(it MenuItem) (*menuRadioGroup, *DivElement) {
+func startMenuRadioGroup(it *MenuItem) (*menuRadioGroup, *DivElement) {
 	if it.radioGroup == nil {
 		return nil, nil
 	}
@@ -585,27 +600,65 @@ func startMenuRadioGroup(it MenuItem) (*menuRadioGroup, *DivElement) {
 	return it.radioGroup, groupDiv
 }
 
-func (b *builder) menuCheckMark(it MenuItem) *DivElement {
-	mark := Div().Width(14).Height(14).Shrink(0).AlignItems(Center).JustifyContent(Center)
+func (b *builder) menuSectionRow(title string, first bool) *DivElement {
+	row := Div().PaddingX(10).Shrink(0).Role(RoleHeading).Label(title)
+	if first {
+		row.PaddingY(2)
+	} else {
+		row.PaddingTop(8).PaddingBottom(2)
+	}
+	row.Child(Text(title).FontSize(max(10, b.th.FontSize-2)).TextColor(b.th.TextMuted).Bold().Truncate())
+	return row
+}
+
+func (b *builder) menuCheckMark(it *MenuItem, fg Color) *DivElement {
+	mark := Div().Width(16).Height(16).Shrink(0).AlignItems(Center).JustifyContent(Center)
 	if !it.checked {
 		return mark
 	}
 	switch it.kind {
 	case menuItemCheckbox:
-		mark.Child(Icon(IconCheck).FontSize(13))
+		mark.Child(Icon(IconCheck).FontSize(13).TextColor(fg))
 	case menuItemRadio:
-		dotColor := b.th.Text
-		if it.Disabled {
-			dotColor = b.th.TextMuted
-		}
-		mark.Child(Div().Size(6).Radius(pillRadius).Background(dotColor))
+		mark.Child(Div().Size(6).Radius(pillRadius).Background(fg))
 	case menuItemNormal, menuItemRadioGroup:
 	}
 	return mark
 }
 
-func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i, active int, checks bool, depth int, bar bool) *DivElement {
-	it := items[i]
+func (b *builder) menuIconSlot(it *MenuItem, fg Color) *DivElement {
+	slot := Div().Width(16).Height(16).Shrink(0).AlignItems(Center).JustifyContent(Center)
+	if src := normalizeIconSource(it.Icon); src != nil {
+		slot.Child(Icon(src).FontSize(14).TextColor(fg))
+	}
+	return slot
+}
+
+func menuRowColors(th *Theme, it *MenuItem, enabled, highlighted bool) (fg, subtitle, trailing Color) {
+	if !enabled {
+		return th.TextMuted, th.TextMuted, th.TextMuted
+	}
+	if it.Destructive {
+		if highlighted {
+			return th.DangerText, th.DangerText, th.DangerText
+		}
+		return th.Danger, th.TextMuted, th.Danger
+	}
+	return th.Text, th.TextMuted, th.TextMuted
+}
+
+func menuRowTitle(title, subtitle string, th *Theme, subtitleColor Color) Element {
+	if subtitle == "" {
+		return Text(title).Truncate().Grow(1)
+	}
+	return Column().Grow(1).MinWidth(0).Gap(1).Child(
+		Text(title).Truncate(),
+		Text(subtitle).FontSize(max(10, th.FontSize-2)).TextColor(subtitleColor).Truncate(),
+	)
+}
+
+func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i, active int, checks, icons bool, depth int, bar bool) *DivElement {
+	it := &items[i]
 	relID := menuItemID(items, i)
 	rowID := relID
 	if it.radioGroup != nil {
@@ -617,12 +670,19 @@ func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i, activ
 	if bar && !sub {
 		title = menuItemTitleText(it.Title, it.Role, b.appStrings(), b.w.app.macAppName())
 	}
+	enabled := choosable(*it)
+	highlighted := enabled && i == active
+	fg, subtitleColor, trailingColor := menuRowColors(b.th, it, enabled, highlighted)
 	row := Div().ID(rowID).Row().AlignItems(Center).Gap(8).MinHeight(28).PaddingX(10).Shrink(0).
 		Role(role).Label(title)
+	if it.Subtitle != "" {
+		row.PaddingY(4)
+		row.attrs().description = it.Subtitle
+	}
 	if it.private {
 		row.Private()
 	}
-	if choosable(it) {
+	if enabled {
 		row.flags |= divHoverFullFrame
 	}
 	if it.busy {
@@ -633,9 +693,12 @@ func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i, activ
 		ra.hasSetIndex, ra.setIndex = true, it.radioIndex
 	}
 	if checks {
-		row.Child(b.menuCheckMark(it))
+		row.Child(b.menuCheckMark(it, fg))
 	}
-	row.Child(Text(title).Truncate().Grow(1))
+	if icons {
+		row.Child(b.menuIconSlot(it, fg))
+	}
+	row.Child(menuRowTitle(title, it.Subtitle, b.th, subtitleColor))
 	if it.kind == menuItemCheckbox || it.kind == menuItemRadio {
 		row.checkState = 1
 		if it.checked {
@@ -643,14 +706,19 @@ func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i, activ
 		}
 	}
 	if it.Items != nil && depth+1 < maxMenuDepth {
-		b.wireMenuRowSubmenu(row, ms, full, relID, it, i, depth, bar)
+		b.wireMenuRowSubmenu(row, ms, full, relID, it, i, depth, bar, trailingColor)
 	} else {
-		b.wireMenuRowLeaf(row, it, sub, bar)
+		b.wireMenuRowLeaf(row, it, sub, bar, trailingColor)
 	}
-	if !choosable(it) {
-		row.Disabled(true).TextColor(b.th.TextMuted)
-	} else if i == active {
+	switch {
+	case !enabled:
+		row.Disabled(true).TextColor(fg)
+	case highlighted && it.Destructive:
+		row.Background(b.th.DangerFill).TextColor(fg).Selected(true)
+	case highlighted:
 		row.Background(b.th.SurfaceHover).Selected(true) // the highlighted item, for Agents and tests
+	case it.Destructive:
+		row.TextColor(fg)
 	}
 	return row
 }
@@ -666,13 +734,13 @@ func menuItemRole(kind menuItemKind) Role {
 	}
 }
 
-func (b *builder) wireMenuRowSubmenu(row *DivElement, ms *menuState, full, relID string, it MenuItem, i, depth int, bar bool) {
+func (b *builder) wireMenuRowSubmenu(row *DivElement, ms *menuState, full, relID string, it *MenuItem, i, depth int, bar bool, trailing Color) {
 	childMenuID := joinID(joinID(full, relID), "menu")
 	isOpen := false
 	if lvl := ms.level(depth); lvl != nil && lvl.openSub == i && len(ms.stack.levels) > depth+1 {
 		isOpen = true
 	}
-	row.Child(Icon(IconChevronForward).FontSize(12).TextColor(b.th.TextMuted).MarginStart(16))
+	row.Child(Icon(IconChevronForward).FontSize(12).TextColor(trailing).MarginStart(16))
 	row.Expanded(isOpen)
 	row.selectRow = true // opening a submenu changes no data
 	row.OnClick(func(cx *Cx) {
@@ -707,9 +775,9 @@ func (b *builder) wireMenuRowSubmenu(row *DivElement, ms *menuState, full, relID
 	row.Child(a)
 }
 
-func (b *builder) wireMenuRowLeaf(row *DivElement, it MenuItem, sub, bar bool) {
+func (b *builder) wireMenuRowLeaf(row *DivElement, it *MenuItem, sub, bar bool, trailing Color) {
 	if it.Keys != "" {
-		row.Child(Text(keyHint(b.w.app, it.Keys)).TextColor(b.th.TextMuted).MarginStart(16).Shrink(0))
+		row.Child(Text(keyHint(b.w.app, it.Keys)).TextColor(trailing).MarginStart(16).Shrink(0))
 	}
 	if it.OnSelect != nil {
 		row.OnClick(it.OnSelect)

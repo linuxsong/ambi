@@ -2494,9 +2494,13 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 				MenuCheckboxItem(wrap, MenuItem{ID: "wrap", Title: "Wrap", OnSelect: func(*Cx) { wrap = !wrap }}),
 				MenuSeparator,
 				buildGroup(),
-				MenuItem{ID: "sub", Title: "Sub", Items: []MenuItem{
-					MenuCheckboxItem(!wrap, MenuItem{ID: "subwrap", Title: "Sub Wrap", OnSelect: func(*Cx) { wrap = !wrap }}),
+				MenuItem{ID: "sub", Title: "Sub", Icon: IconSettings, Items: []MenuItem{
+					MenuSection("Sub Options"),
+					MenuCheckboxItem(!wrap, MenuItem{ID: "subwrap", Title: "Sub Wrap", Subtitle: "Toggle wrap", OnSelect: func(*Cx) { wrap = !wrap }}),
 					buildGroup(),
+					MenuSubmenu("Deep",
+						MenuItem{ID: "deepLeaf", Title: "Delete", Icon: IconTrash, Destructive: true, OnSelect: func(*Cx) { wrap = !wrap }},
+					),
 				}},
 			),
 			Div().ID("ctx").Width(120).Height(32).ContextMenu(func(*Cx) []MenuItem {
@@ -2598,7 +2602,7 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 		}
 
 		// Mutual exclusion invariant: at most one option in a group is checked, even with duplicates.
-		for _, menuID := range []string{"root/owner/btn/menu", "root/owner/btn/menu/sub/menu", "root/owner/ctx/menu"} {
+		for _, menuID := range []string{"root/owner/btn/menu", "root/owner/btn/menu/sub/menu", "root/owner/btn/menu/sub/menu/item3/menu", "root/owner/ctx/menu"} {
 			if c := checkedCount(menuID); c > 1 {
 				t.Fatalf("step %d: %s has %d checked radio options", step, menuID, c)
 			}

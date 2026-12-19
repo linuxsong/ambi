@@ -47,6 +47,7 @@ func (h *platformHandler) Frame(info platform.FrameInfo) {
 	if w.producingFrame {
 		if info.ContentLost {
 			w.visualStale = true
+			w.frameSched.noteContentLost()
 		}
 		w.reentrantFrameAsked = true
 		return
@@ -54,6 +55,7 @@ func (h *platformHandler) Frame(info platform.FrameInfo) {
 	if w.inInputDispatch() {
 		if info.ContentLost {
 			w.visualStale = true
+			w.frameSched.noteContentLost()
 		}
 		w.deferredInputFrame = true
 		return
@@ -110,6 +112,7 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	if w.inInputDispatch() || w.producingFrame {
 		if info.ContentLost {
 			w.visualStale = true
+			w.frameSched.noteContentLost()
 		}
 		w.deferInputOrFrame()
 		return
@@ -130,8 +133,13 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	if w.inInputDispatch() || w.producingFrame {
 		if info.ContentLost {
 			w.visualStale = true
+			w.frameSched.noteContentLost()
 		}
 		w.deferInputOrFrame()
+		return
+	}
+	if w.shouldSkipBackloggedFrame() {
+		w.requestPlatformFrame()
 		return
 	}
 	if w.needsFrame || w.presented == nil {
@@ -177,6 +185,7 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	if w.inInputDispatch() || w.producingFrame {
 		if info.ContentLost {
 			w.visualStale = true
+			w.frameSched.noteContentLost()
 		}
 		w.deferInputOrFrame()
 		return
@@ -808,6 +817,9 @@ func (h *platformHandler) Presented(feedback platform.PresentationFeedback) {
 	w := h.rt()
 	if w.closed {
 		return
+	}
+	if w.trayPanel == nil {
+		w.frameSched.onPresented(feedback, w.wallNow())
 	}
 	w.metricPresentationFeedback(feedback)
 }

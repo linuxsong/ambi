@@ -10,17 +10,25 @@ import (
 // time its frame is expected on screen, fixed for the whole frame, instead
 // of whenever a builder happens to read the clock.
 
-// beginFrameClock fixes the frame clock of a frame being produced.
+// beginFrameClock fixes both the presentation clock and the wall-clock snapshot
+// of a frame being produced so incremental and full verification builds observe
+// identical timestamps.
 func (w *windowRuntime) beginFrameClock() {
-	w.frameTime = w.nextFrameTime(w.app.now())
+	wall := w.wallNow()
+	w.frameSched.frameWallTime = wall
+	w.frameTime = w.nextFrameTime(wall)
 	w.frameFixed = true
 }
 
-func (w *windowRuntime) endFrameClock() { w.frameFixed = false }
+func (w *windowRuntime) endFrameClock() {
+	w.frameFixed = false
+	w.frameSched.frameWallTime = time.Time{}
+}
 
 func (w *windowRuntime) endFrameClockIf(owned bool) {
 	if owned {
 		w.frameFixed = false
+		w.frameSched.frameWallTime = time.Time{}
 	}
 }
 
@@ -34,12 +42,14 @@ func (w *windowRuntime) recordPrediction(info platform.FrameInfo) {
 	if info.ResetPrediction || !info.Target.IsZero() {
 		w.display = info
 	}
+	w.frameSched.onDisplayInfo(info)
 }
 
-// nextFrameTime returns the frame clock of a frame produced at now: the
-// platform's latest display time prediction moved onto the first refresh
-// at or after now (frames without a prediction of their own reuse it), or
-// now without a usable one. It is never before the previous frame's clock.
+// nextFrameTime returns the presentation clock of a frame produced at now: the
+// platform's latest display time prediction moved onto the first refresh at or
+// after now, shifted by the smoothed presentation latency when available (or
+// now without a usable prediction). It is never before the previous frame's
+// presentation clock.
 func (w *windowRuntime) nextFrameTime(now time.Time) time.Time {
 	t := now
 	if d := w.display; !d.Target.IsZero() && d.Target.Sub(now) <= maxFrameLead {
@@ -52,6 +62,9 @@ func (w *windowRuntime) nextFrameTime(now time.Time) time.Time {
 				t = now
 			}
 		}
+		if lat := w.frameSched.smoothedLatency(); lat > 0 {
+			t = t.Add(lat)
+		}
 	}
 	if t.Before(w.frameTime) {
 		t = w.frameTime
@@ -59,9 +72,31 @@ func (w *windowRuntime) nextFrameTime(now time.Time) time.Time {
 	return t
 }
 
-// now returns the window's frame clock (Cx.Now): fixed while a frame is
-// produced, otherwise the current time but never before the last frame's
-// clock, so it does not go backwards. A manual clock overrides both.
+// wallNow returns the window's monotonic wall clock for events and timers,
+// completely decoupled from any future-leading presentation frame clock. A
+// manual clock overrides it.
+func (w *windowRuntime) wallNow() time.Time {
+	if w != nil && w.app != nil && w.app.clock != nil {
+		return *w.app.clock
+	}
+	return w.frameSched.monotonicWallNow(time.Now())
+}
+
+// frameWallNow returns the wall-clock snapshot frozen for the frame being
+// produced, falling back to wallNow outside frames. A manual clock overrides it.
+func (w *windowRuntime) frameWallNow() time.Time {
+	if w != nil && w.app != nil && w.app.clock != nil {
+		return *w.app.clock
+	}
+	if w.frameFixed && !w.frameSched.frameWallTime.IsZero() {
+		return w.frameSched.frameWallTime
+	}
+	return w.wallNow()
+}
+
+// now returns the window's presentation clock while a frame is produced, and
+// the monotonic wall clock outside frames (never clamped up to Target+latency).
+// A manual clock overrides both.
 func (w *windowRuntime) now() time.Time {
 	if w.app.clock != nil {
 		return *w.app.clock
@@ -69,8 +104,5 @@ func (w *windowRuntime) now() time.Time {
 	if w.frameFixed {
 		return w.frameTime
 	}
-	if t := time.Now(); t.After(w.frameTime) {
-		return t
-	}
-	return w.frameTime
+	return w.wallNow()
 }

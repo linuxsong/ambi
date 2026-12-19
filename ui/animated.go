@@ -267,13 +267,14 @@ func (a *Animated[T]) AnimateTo(cx *Cx, target T, t Timing) *Animated[T] {
 	if !a.loop && to == a.ch.to || !finiteVec(to) {
 		return a
 	}
-	now := cx.Now()
-	from, vel := a.current(now)
+	sampleNow := cx.Now()
+	wallNow := cx.w.frameWallNow()
+	from, vel := a.current(sampleNow)
 	tm := t.resolve(cx.Theme())
 	if a.instant(cx.w.app.animationMode(), false) {
 		tm = timing{}
 	}
-	a.ch.retarget(from, vel, to, now, tm, relativeEps(from, to))
+	a.ch.retarget(from, vel, to, wallNow, tm, relativeEps(from, to))
 	a.keys, a.loop = nil, false
 	a.started(cx)
 	a.notifyChange(cx)
@@ -307,7 +308,7 @@ func (a *Animated[T]) keyframes(cx *Cx, t Timing, loop bool, values []T) *Animat
 		return a
 	}
 	tm := t.resolve(cx.Theme())
-	now := cx.Now()
+	wallNow := cx.w.frameWallNow()
 	themeTime := t.Duration <= 0
 	if loop && a.sameLoop(values, tm, themeTime) {
 		return a
@@ -328,7 +329,7 @@ func (a *Animated[T]) keyframes(cx *Cx, t Timing, loop bool, values []T) *Animat
 			v = keys[0]
 		}
 		sameSnap := !a.loop && a.keys == nil && a.ch.init && a.ch.from == v && a.ch.to == v
-		a.ch.snap(v, now)
+		a.ch.snap(v, wallNow)
 		a.keys, a.loop = nil, false
 		if loop {
 			a.stopped()
@@ -346,7 +347,7 @@ func (a *Animated[T]) keyframes(cx *Cx, t Timing, loop bool, values []T) *Animat
 	if cv.ease.resolve().kind == easeKindSpring {
 		cv.ease = EaseInOut
 	}
-	start := now.Add(tm.delay)
+	start := wallNow.Add(tm.delay)
 	a.ch = channel{from: keys[0], to: keys[len(keys)-1], start: start, end: start.Add(seg * time.Duration(len(keys)-1)), cv: cv, init: true}
 	a.keys, a.tm, a.loop, a.loopThemeTime = keys, tm, loop, themeTime
 	if loop {

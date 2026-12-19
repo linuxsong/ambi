@@ -502,6 +502,9 @@ func (w *windowRuntime) applyRenderReceipt(receipt renderReceipt, ownFrame bool)
 		}
 	}
 	if receipt.deviceEpoch != 0 && w.app != nil && receipt.deviceEpoch != w.app.deviceEpoch {
+		if w.trayPanel == nil && receipt.submitID != 0 {
+			w.frameSched.cancelSubmit(receipt.submitID)
+		}
 		w.discardHostFrame(receipt.generation)
 		return
 	}
@@ -523,6 +526,9 @@ func (w *windowRuntime) applyRenderReceipt(receipt renderReceipt, ownFrame bool)
 		w.app.handleSurfaceReady(w, receipt.surfaceGen, receipt.deviceEpoch)
 		return
 	}
+	if receipt.outcome != renderPresented && w.trayPanel == nil && receipt.submitID != 0 {
+		w.frameSched.cancelSubmit(receipt.submitID)
+	}
 	if receipt.outcome == renderFailed {
 		if isHealthySceneContentReceipt(w.app, receipt) {
 			if receipt.generation != 0 && w.presented != nil && receipt.generation == w.presented.gen &&
@@ -541,6 +547,9 @@ func (w *windowRuntime) applyRenderReceipt(receipt renderReceipt, ownFrame bool)
 	if receipt.generation != 0 && !receipt.surfaceReady &&
 		receipt.outcome == renderPresented && receipt.err == nil &&
 		(receipt.surfaceGen == 0 || w.surfaceGen == 0 || receipt.surfaceGen == w.surfaceGen) {
+		if w.trayPanel == nil {
+			w.frameSched.notePresentedReceipt(receipt.submitID, receipt.acquireStalled, w.expectsPresentationFeedback(), w.wallNow())
+		}
 		if w.surfaceState != surfaceRecovering && w.surfaceState != surfaceFailed {
 			w.noteSurfacePresented()
 		}

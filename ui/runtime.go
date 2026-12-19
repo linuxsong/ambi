@@ -258,6 +258,7 @@ type windowRuntime struct {
 	display        platform.FrameInfo // the platform's latest prediction with a Target
 	frameTime      time.Time          // clock of the frame being produced, or of the last one
 	frameFixed     bool               // a frame is being produced: frameTime is its clock
+	frameSched     frameScheduler
 	frameCallbacks frameCallbackQueue
 
 	waiters              []*waiter
@@ -1193,7 +1194,13 @@ func (w *windowRuntime) submitPresentedFrame(f *frame, submit, first, ownFrame b
 			timing = w.metricRenderTiming()
 		}
 	}
+	if w.trayPanel == nil && sub.submitID != 0 {
+		w.frameSched.recordSubmit(sub.submitID, f.gen, sub.target, w.wallNow(), w.display.Interval)
+	}
 	accepted := w.app.executor.submit(sub, timing)
+	if !accepted && w.trayPanel == nil && sub.submitID != 0 {
+		w.frameSched.cancelSubmit(sub.submitID)
+	}
 	if frameMetricsEnabled && measure {
 		if !accepted {
 			w.metricSubmissionRejected()

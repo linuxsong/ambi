@@ -243,13 +243,13 @@ func (b *builder) prepareScrollbars() {
 			}
 		}
 	}
-	b.gatherScrollbars(b.f.root, w.presented, flashes)
+	b.gatherScrollbars(b.f.root, w.presented, flashes, w.frameWallNow())
 	if s.moving && !w.platHidden && !verifyPureValue(w, "scrollbar occlusion", w.occluded) {
 		b.paintMoving = true
 	}
 }
 
-func (b *builder) gatherScrollbars(n *node, prev *frame, flashes map[string]bool) {
+func (b *builder) gatherScrollbars(n *node, prev *frame, flashes map[string]bool, wallNow time.Time) {
 	if n == nil || n.isHidden() || n.sub&subScroll == 0 {
 		return
 	}
@@ -261,16 +261,16 @@ func (b *builder) gatherScrollbars(n *node, prev *frame, flashes map[string]bool
 		}
 	}
 	if n.scrollable {
-		b.sampleScrollbars(n, prev, flashes[n.id])
+		b.sampleScrollbars(n, prev, flashes[n.id], wallNow)
 	}
 	if n.below&subScroll != 0 {
 		for _, ch := range n.children {
-			b.gatherScrollbars(ch, prev, flashes)
+			b.gatherScrollbars(ch, prev, flashes, wallNow)
 		}
 	}
 }
 
-func (b *builder) sampleScrollbars(n *node, prev *frame, flash bool) {
+func (b *builder) sampleScrollbars(n *node, prev *frame, flash bool, wallNow time.Time) {
 	s := b.f.scrollbars
 	delta, old := b.f.scrollDelta(prev, n)
 	var previous scrollbarPair
@@ -282,12 +282,12 @@ func (b *builder) sampleScrollbars(n *node, prev *frame, flash bool) {
 	if n.scrollSpanY() > 0 && n.style.scrollbarVisibilityAt(scrollbarVertical) == ScrollbarVisibilityAutomatic {
 		track, ok := n.scrollbar(g.visible())
 		drawable := ok && g.shows(track)
-		pair.vertical = b.sampleScrollbar(previous.vertical, delta.Y != 0 || flash && drawable, s.held(n.id, scrollbarVertical), drawable)
+		pair.vertical = b.sampleScrollbar(previous.vertical, delta.Y != 0 || flash && drawable, s.held(n.id, scrollbarVertical), drawable, wallNow)
 	}
 	if n.scrollSpanX() > 0 && n.style.scrollbarVisibilityAt(scrollbarHorizontal) == ScrollbarVisibilityAutomatic {
 		track, ok := n.hScrollbar(g.visible())
 		drawable := ok && g.shows(track)
-		pair.horizontal = b.sampleScrollbar(previous.horizontal, delta.X != 0 || flash && drawable, s.held(n.id, scrollbarHorizontal), drawable)
+		pair.horizontal = b.sampleScrollbar(previous.horizontal, delta.X != 0 || flash && drawable, s.held(n.id, scrollbarHorizontal), drawable, wallNow)
 	}
 	if pair != (scrollbarPair{}) {
 		if s.axes == nil {
@@ -297,13 +297,13 @@ func (b *builder) sampleScrollbars(n *node, prev *frame, flash bool) {
 	}
 }
 
-func (b *builder) sampleScrollbar(s scrollbarAxisFrame, moved, held, drawable bool) scrollbarAxisFrame {
+func (b *builder) sampleScrollbar(s scrollbarAxisFrame, moved, held, drawable bool, wallNow time.Time) scrollbarAxisFrame {
 	now, instant := b.now, b.motionMode == platform.MotionInstant
 	if !s.fade.init {
 		// Newly overflowing and previously always-visible axes flash at
-		// full opacity, then begin the normal idle wait.
+		// full opacity, then begin the normal idle wait on the wall clock.
 		s.fade.snap(vec4{1}, now)
-		s.deadline = now.Add(scrollbarIdle)
+		s.deadline = wallNow.Add(scrollbarIdle)
 	} else if held || moved {
 		if s.fade.to[0] != 1 {
 			if current, _, _ := s.fade.value(now); current[0] == 1 {
@@ -313,13 +313,13 @@ func (b *builder) sampleScrollbar(s scrollbarAxisFrame, moved, held, drawable bo
 			}
 		}
 		if !held {
-			s.deadline = now.Add(scrollbarIdle)
+			s.deadline = wallNow.Add(scrollbarIdle)
 		}
 	} else if s.held {
-		s.deadline = now.Add(scrollbarIdle)
-	} else if !s.deadline.IsZero() && !now.Before(s.deadline) {
-		// Anchor the fade to its actual cutoff so a frame after suspension
-		// or a rejected presentation catches up to the same clock.
+		s.deadline = wallNow.Add(scrollbarIdle)
+	} else if !s.deadline.IsZero() && !wallNow.Before(s.deadline) {
+		// Anchor the fade to its actual wall-clock cutoff so a frame after
+		// suspension or a rejected presentation catches up to the same clock.
 		s.fade.update(vec4{}, s.deadline, timing{curve: curve{ease: b.th.EasingExit, dur: b.th.durationSlow()}}, colorEps)
 		s.deadline = time.Time{}
 	}

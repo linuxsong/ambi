@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -11,7 +13,9 @@ const (
 	frameSchedBacklogConfirmNeed = 2
 	frameSchedMaxConsecutiveSkip = 2
 	frameSchedCooldownIntervals  = 4
-	frameSchedFeedbackTimeoutMul = 4
+	frameSchedFeedbackTimeoutMul = 8
+	frameSchedMinFeedbackTimeout = 120 * time.Millisecond
+	frameSchedOrphanTimeout      = 2 * time.Second
 	frameSchedMissingFallback    = 4
 	frameSchedMaxLatencyMul      = 5
 	frameSchedSmoothOldWeight    = 5
@@ -21,22 +25,44 @@ const (
 	frameSchedDefaultInterval    = time.Second / 60
 )
 
+var nextPresentationSubmitSeq atomic.Uint32
+
+// nextNonZeroSubmitSeq returns a process-global monotonic uint32 sequence
+// skipping zero so zero always represents "no submission ID".
+func nextNonZeroSubmitSeq() uint32 {
+	for {
+		cur := nextPresentationSubmitSeq.Load()
+		next := cur + 1
+		if next == 0 {
+			next = 1
+		}
+		if nextPresentationSubmitSeq.CompareAndSwap(cur, next) {
+			return next
+		}
+	}
+}
+
+// seqAfter reports whether a is strictly newer than b in wraparound uint32 space.
+func seqAfter(a, b uint32) bool {
+	return a != 0 && b != 0 && int32(a-b) > 0
+}
+
 type inFlightFrame struct {
-	submitID     uint64
+	submitSeq    uint32
 	gen          uint64
 	target       time.Time
 	enqueuedAt   time.Time
+	presentedAt  time.Time
 	interval     time.Duration
-	afterSkip    bool
-	presented    bool
+	syncResize   bool
 	feedbackDone bool
 	timedOut     bool
 }
 
 // frameScheduler encapsulates presentation-feedback backlog recovery, smoothed
-// presentation latency, and monotonic wall-clock tracking for one window.
-// All fields are value types with a fixed-capacity in-flight ring so steady-state
-// scheduling never allocates on the heap.
+// presentation latency, content-lost tracking, and monotonic wall-clock state
+// for one window. All fields are value types with a fixed-capacity in-flight
+// ring so steady-state scheduling never allocates on the heap.
 type frameScheduler struct {
 	ring          [frameSchedRingCap]inFlightFrame
 	head          int
@@ -49,23 +75,33 @@ type frameScheduler struct {
 	latency     time.Duration
 	hasLatency  bool
 
-	lastPresentedID       uint64
+	lastSubmitSeq         uint32
+	lastPresentedSeq      uint32
 	lastPresentedAt       time.Time
 	lastPresentedTarget   time.Time
 	lastPresentedEnqueued time.Time
 
-	highStreak             int
-	backlogPending         bool
-	awaitingPostSkipSubmit bool
-	cooldownFrameID        uint64
-	cooldownUntil          time.Time
-	consecutiveSkips       int
-	missingStreak          int
-	fallbackActive         bool
-	contentLostPending     bool
+	highStreak         int
+	backlogPending     bool
+	skipCutoffSeq      uint32
+	cooldownUntil      time.Time
+	consecutiveSkips   int
+	missingStreak      int
+	fallbackActive     bool
+	contentLostPending bool
+	contentLostCutoff  uint32
 
 	lastWallNow   time.Time
 	frameWallTime time.Time
+	freshTarget   time.Time
+}
+
+func (s *frameScheduler) setFreshTarget(target time.Time) {
+	s.freshTarget = target
+}
+
+func (s *frameScheduler) clearFreshTarget() {
+	s.freshTarget = time.Time{}
 }
 
 func (s *frameScheduler) monotonicWallNow(raw time.Time) time.Time {
@@ -85,11 +121,18 @@ func (s *frameScheduler) smoothedLatency() time.Duration {
 
 func (s *frameScheduler) noteContentLost() {
 	s.contentLostPending = true
+	s.contentLostCutoff = s.lastSubmitSeq
+}
+
+func (s *frameScheduler) noteSubmitSeq(seq uint32) {
+	if seq != 0 {
+		s.lastSubmitSeq = seq
+	}
 }
 
 func (s *frameScheduler) onDisplayInfo(info platform.FrameInfo) {
 	if info.ContentLost {
-		s.contentLostPending = true
+		s.noteContentLost()
 	}
 	if info.ResetPrediction {
 		s.resetLink()
@@ -125,14 +168,13 @@ func (s *frameScheduler) resetLink() {
 	s.hasBaseline = false
 	s.latency = 0
 	s.hasLatency = false
-	s.lastPresentedID = 0
+	s.lastPresentedSeq = 0
 	s.lastPresentedAt = time.Time{}
 	s.lastPresentedTarget = time.Time{}
 	s.lastPresentedEnqueued = time.Time{}
 	s.highStreak = 0
 	s.backlogPending = false
-	s.awaitingPostSkipSubmit = false
-	s.cooldownFrameID = 0
+	s.skipCutoffSeq = 0
 	s.cooldownUntil = time.Time{}
 	s.consecutiveSkips = 0
 	s.missingStreak = 0
@@ -157,25 +199,44 @@ func (s *frameScheduler) effectiveCooldown() time.Duration {
 	return iv * frameSchedCooldownIntervals
 }
 
+func (s *frameScheduler) feedbackTimeout(iv time.Duration) time.Duration {
+	if iv <= 0 {
+		return frameSchedMinFeedbackTimeout
+	}
+	return max(iv*frameSchedFeedbackTimeoutMul, frameSchedMinFeedbackTimeout)
+}
+
 func (s *frameScheduler) inCooldown(now time.Time) bool {
-	if s.cooldownUntil.IsZero() && s.cooldownFrameID == 0 {
+	if s.cooldownUntil.IsZero() {
 		return false
 	}
-	if !s.cooldownUntil.IsZero() && !now.Before(s.cooldownUntil) {
+	if !now.Before(s.cooldownUntil) {
 		s.cooldownUntil = time.Time{}
-		s.cooldownFrameID = 0
 		return false
 	}
 	return true
 }
 
-func (s *frameScheduler) findIndex(submitID uint64) int {
-	if submitID == 0 {
+func (s *frameScheduler) isPreSkipSeq(seq uint32) bool {
+	return s.skipCutoffSeq != 0 && !seqAfter(seq, s.skipCutoffSeq)
+}
+
+func (s *frameScheduler) clearLastPresentedIfNotNewer(seq uint32) {
+	if !seqAfter(s.lastPresentedSeq, seq) {
+		s.lastPresentedSeq = 0
+		s.lastPresentedAt = time.Time{}
+		s.lastPresentedTarget = time.Time{}
+		s.lastPresentedEnqueued = time.Time{}
+	}
+}
+
+func (s *frameScheduler) findIndex(submitSeq uint32) int {
+	if submitSeq == 0 {
 		return -1
 	}
 	for i := 0; i < s.count; i++ {
 		idx := (s.head + i) % len(s.ring)
-		if s.ring[idx].submitID == submitID {
+		if !s.ring[idx].feedbackDone && s.ring[idx].submitSeq == submitSeq {
 			return idx
 		}
 	}
@@ -197,52 +258,47 @@ func (s *frameScheduler) compactHead() {
 	}
 }
 
-func (s *frameScheduler) recordSubmit(submitID, gen uint64, target, enqueuedAt time.Time, interval time.Duration) {
-	if submitID == 0 {
+func (s *frameScheduler) recordSubmit(submitSeq uint32, gen uint64, target, enqueuedAt time.Time, interval time.Duration, syncResize bool) {
+	if submitSeq == 0 {
 		return
 	}
-	s.expireMissing(enqueuedAt)
+	s.noteSubmitSeq(submitSeq)
+	s.expireMissingExcept(enqueuedAt, 0)
 	if s.count == len(s.ring) {
 		s.evictOldest()
 	}
 	if interval <= 0 {
 		interval = s.interval
 	}
-	entry := inFlightFrame{
-		submitID:   submitID,
+	idx := (s.head + s.count) % len(s.ring)
+	s.ring[idx] = inFlightFrame{
+		submitSeq:  submitSeq,
 		gen:        gen,
 		target:     target,
 		enqueuedAt: enqueuedAt,
 		interval:   interval,
+		syncResize: syncResize,
 	}
-	if s.awaitingPostSkipSubmit {
-		entry.afterSkip = true
-		s.cooldownFrameID = submitID
-		s.awaitingPostSkipSubmit = false
-	}
-	idx := (s.head + s.count) % len(s.ring)
-	s.ring[idx] = entry
 	s.count++
 }
 
-func (s *frameScheduler) cancelSubmit(submitID uint64) {
-	idx := s.findIndex(submitID)
+func (s *frameScheduler) cancelSubmit(submitSeq uint32) {
+	idx := s.findIndex(submitSeq)
 	if idx < 0 {
 		return
-	}
-	if s.ring[idx].afterSkip && s.cooldownFrameID == submitID {
-		s.cooldownFrameID = 0
-		s.awaitingPostSkipSubmit = true
 	}
 	s.ring[idx].feedbackDone = true
 	s.compactHead()
 }
 
-func (s *frameScheduler) notePresentedReceipt(submitID uint64, acquireStalled, expectsFeedback bool, now time.Time) {
-	s.contentLostPending = false
+func (s *frameScheduler) notePresentedReceipt(submitSeq uint32, acquireStalled, expectsFeedback bool, now time.Time) {
+	if s.contentLostPending && (s.contentLostCutoff == 0 || seqAfter(submitSeq, s.contentLostCutoff)) {
+		s.contentLostPending = false
+		s.contentLostCutoff = 0
+	}
 	if expectsFeedback {
-		if idx := s.findIndex(submitID); idx >= 0 {
-			s.ring[idx].presented = true
+		if idx := s.findIndex(submitSeq); idx >= 0 && s.ring[idx].presentedAt.IsZero() {
+			s.ring[idx].presentedAt = now
 		}
 		return
 	}
@@ -274,65 +330,65 @@ func (s *frameScheduler) noteMissingFeedback() {
 	s.hasLatency = false
 }
 
-func (s *frameScheduler) expireMissing(now time.Time) {
+func (s *frameScheduler) expireMissingExcept(now time.Time, keepSeq uint32) {
 	if now.IsZero() || s.count == 0 {
 		return
 	}
 	for i := 0; i < s.count; i++ {
 		e := &s.ring[(s.head+i)%len(s.ring)]
-		if e.feedbackDone || e.timedOut || e.enqueuedAt.IsZero() {
+		if e.feedbackDone || e.timedOut || (keepSeq != 0 && e.submitSeq == keepSeq) {
+			continue
+		}
+		if e.presentedAt.IsZero() {
+			// Reclaim entries whose receipt never arrived without penalizing
+			// the feedback link health.
+			if !e.enqueuedAt.IsZero() && now.Sub(e.enqueuedAt) >= frameSchedOrphanTimeout {
+				e.feedbackDone = true
+			}
 			continue
 		}
 		iv := s.effectiveInterval(e.interval, 0)
-		if iv <= 0 {
-			continue
-		}
-		if now.Before(e.enqueuedAt.Add(iv * frameSchedFeedbackTimeoutMul)) {
+		if now.Before(e.presentedAt.Add(s.feedbackTimeout(iv))) {
 			continue
 		}
 		e.timedOut = true
 		e.feedbackDone = true
-		if e.submitID == s.cooldownFrameID {
-			s.cooldownFrameID = 0
-			s.cooldownUntil = time.Time{}
-		}
-		s.lastPresentedID = 0
-		s.lastPresentedAt = time.Time{}
+		s.clearLastPresentedIfNotNewer(e.submitSeq)
 		s.noteMissingFeedback()
 	}
 	s.compactHead()
 }
 
 func (s *frameScheduler) onPresented(fb platform.PresentationFeedback, now time.Time) {
-	if fb.FrameID == 0 {
+	if fb.FrameID == 0 || fb.FrameID > math.MaxUint32 {
 		return
 	}
-	s.expireMissing(now)
-	idx := s.findIndex(fb.FrameID)
+	seq := uint32(fb.FrameID)
+	s.expireMissingExcept(now, seq)
+	idx := s.findIndex(seq)
 	if idx < 0 {
 		return
 	}
 	entry := s.ring[idx]
 	s.ring[idx].feedbackDone = true
-	if fb.FrameID == s.cooldownFrameID {
-		s.cooldownFrameID = 0
-		s.cooldownUntil = time.Time{}
-	}
 	if fb.Discarded || fb.PresentedAt.IsZero() {
-		if !entry.timedOut {
-			s.noteMissingFeedback()
-		}
-		s.lastPresentedID = 0
-		s.lastPresentedAt = time.Time{}
+		s.clearLastPresentedIfNotNewer(seq)
+		s.noteMissingFeedback()
 		s.compactHead()
 		return
 	}
 	s.missingStreak = 0
 	s.fallbackActive = false
+	if s.lastPresentedSeq != 0 && !seqAfter(entry.submitSeq, s.lastPresentedSeq) {
+		s.compactHead()
+		return
+	}
+	if s.skipCutoffSeq != 0 && seqAfter(entry.submitSeq, s.skipCutoffSeq) {
+		s.cooldownUntil = time.Time{}
+	}
 	iv := s.effectiveInterval(entry.interval, fb.RefreshInterval)
 	if !s.updateLatencyAndBaseline(entry, fb.PresentedAt, iv, now) {
-		s.lastPresentedID = 0
-		s.lastPresentedAt = time.Time{}
+		s.clearLastPresentedIfNotNewer(entry.submitSeq)
 		s.compactHead()
 		return
 	}
@@ -361,8 +417,11 @@ func (s *frameScheduler) updateLatencyAndBaseline(entry inFlightFrame, presented
 		s.consecutiveSkips = 0
 		return true
 	}
+	if s.isPreSkipSeq(entry.submitSeq) || s.inCooldown(now) {
+		return true
+	}
 	s.highStreak++
-	if !s.inCooldown(now) && s.highStreak >= frameSchedBacklogConfirmNeed {
+	if s.highStreak >= frameSchedBacklogConfirmNeed {
 		s.backlogPending = true
 	}
 	return true
@@ -382,21 +441,20 @@ func (s *frameScheduler) updateSmoothedLatency(sample, iv time.Duration) {
 }
 
 func (s *frameScheduler) detectPresentationGap(entry inFlightFrame, presentedAt time.Time, iv time.Duration, now time.Time) {
-	canCompare := !entry.timedOut && !entry.afterSkip && !s.lastPresentedAt.IsZero() &&
-		entry.submitID > s.lastPresentedID && presentedAt.After(s.lastPresentedAt) && iv > 0
-	if canCompare {
+	postSkipBoundary := s.skipCutoffSeq != 0 && !seqAfter(s.lastPresentedSeq, s.skipCutoffSeq)
+	canCompare := !entry.syncResize && !postSkipBoundary && !s.lastPresentedAt.IsZero() &&
+		seqAfter(entry.submitSeq, s.lastPresentedSeq) && presentedAt.After(s.lastPresentedAt) && iv > 0
+	if canCompare && !s.isPreSkipSeq(entry.submitSeq) && !s.inCooldown(now) {
 		delta := s.submissionSpacing(entry)
 		continuous := delta >= 0 && delta <= iv*5/4
-		if continuous && presentedAt.Sub(s.lastPresentedAt) >= iv*3/2 && !s.inCooldown(now) {
+		if continuous && presentedAt.Sub(s.lastPresentedAt) >= iv*3/2 {
 			s.backlogPending = true
 		}
 	}
-	if !entry.timedOut && entry.submitID > s.lastPresentedID {
-		s.lastPresentedID = entry.submitID
-		s.lastPresentedAt = presentedAt
-		s.lastPresentedTarget = entry.target
-		s.lastPresentedEnqueued = entry.enqueuedAt
-	}
+	s.lastPresentedSeq = entry.submitSeq
+	s.lastPresentedAt = presentedAt
+	s.lastPresentedTarget = entry.target
+	s.lastPresentedEnqueued = entry.enqueuedAt
 }
 
 func (s *frameScheduler) submissionSpacing(entry inFlightFrame) time.Duration {
@@ -412,20 +470,20 @@ func (s *frameScheduler) skipBlocked(now time.Time, firstFrame bool) bool {
 }
 
 func (s *frameScheduler) shouldSkipFrame(now time.Time, firstFrame bool) bool {
-	s.expireMissing(now)
+	s.expireMissingExcept(now, 0)
 	if s.skipBlocked(now, firstFrame) || !s.backlogPending {
 		return false
 	}
 	s.backlogPending = false
 	s.highStreak = 0
 	s.consecutiveSkips++
-	s.awaitingPostSkipSubmit = true
+	s.skipCutoffSeq = s.lastSubmitSeq
 	s.cooldownUntil = now.Add(s.effectiveCooldown())
 	return true
 }
 
 func (w *windowRuntime) shouldSkipBackloggedFrame() bool {
-	if w.trayPanel != nil || !w.needsFrame || w.presented == nil {
+	if w.trayPanel != nil || !w.needsFrame || w.presented == nil || w.awaitingRecoveryPresent || w.syncResizePending {
 		return false
 	}
 	if w.closed || w.platHidden || w.occluded() || !w.hasRenderSurface() {

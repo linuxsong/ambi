@@ -43,6 +43,11 @@ func (w *windowRuntime) recordPrediction(info platform.FrameInfo) {
 		w.display = info
 	}
 	w.frameSched.onDisplayInfo(info)
+	if !info.Target.IsZero() && info.Target.Sub(w.wallNow()) <= maxFrameLead {
+		w.frameSched.setFreshTarget(info.Target)
+	} else {
+		w.frameSched.clearFreshTarget()
+	}
 }
 
 // nextFrameTime returns the presentation clock of a frame produced at now: the
@@ -72,12 +77,19 @@ func (w *windowRuntime) nextFrameTime(now time.Time) time.Time {
 	return t
 }
 
+func (w *windowRuntime) manualClockNow() (time.Time, bool) {
+	if w != nil && w.app != nil && w.app.clock != nil {
+		return *w.app.clock, true
+	}
+	return time.Time{}, false
+}
+
 // wallNow returns the window's monotonic wall clock for events and timers,
 // completely decoupled from any future-leading presentation frame clock. A
 // manual clock overrides it.
 func (w *windowRuntime) wallNow() time.Time {
-	if w != nil && w.app != nil && w.app.clock != nil {
-		return *w.app.clock
+	if now, ok := w.manualClockNow(); ok {
+		return now
 	}
 	return w.frameSched.monotonicWallNow(time.Now())
 }
@@ -85,8 +97,8 @@ func (w *windowRuntime) wallNow() time.Time {
 // frameWallNow returns the wall-clock snapshot frozen for the frame being
 // produced, falling back to wallNow outside frames. A manual clock overrides it.
 func (w *windowRuntime) frameWallNow() time.Time {
-	if w != nil && w.app != nil && w.app.clock != nil {
-		return *w.app.clock
+	if now, ok := w.manualClockNow(); ok {
+		return now
 	}
 	if w.frameFixed && !w.frameSched.frameWallTime.IsZero() {
 		return w.frameSched.frameWallTime
@@ -94,12 +106,45 @@ func (w *windowRuntime) frameWallNow() time.Time {
 	return w.wallNow()
 }
 
+// presentationNow returns the presentation clock used to sample animations.
+// Inside a frame it returns w.frameTime; outside a frame it stays at
+// max(w.frameTime, wallNow) so sampled animations never step backwards. A
+// manual clock overrides it.
+func (w *windowRuntime) presentationNow() time.Time {
+	if now, ok := w.manualClockNow(); ok {
+		return now
+	}
+	if w.frameFixed {
+		return w.frameTime
+	}
+	wall := w.wallNow()
+	if w.frameTime.After(wall) {
+		return w.frameTime
+	}
+	return wall
+}
+
+// presentationToWall converts a timestamp in the presentation clock domain into
+// the corresponding wall-clock timestamp relative to (refPresent, refWall).
+func (w *windowRuntime) presentationToWall(presentAt, refPresent, refWall time.Time) time.Time {
+	if presentAt.IsZero() {
+		return time.Time{}
+	}
+	if _, ok := w.manualClockNow(); ok {
+		return presentAt
+	}
+	if refPresent.IsZero() || refWall.IsZero() {
+		return presentAt
+	}
+	return refWall.Add(presentAt.Sub(refPresent))
+}
+
 // now returns the window's presentation clock while a frame is produced, and
 // the monotonic wall clock outside frames (never clamped up to Target+latency).
 // A manual clock overrides both.
 func (w *windowRuntime) now() time.Time {
-	if w.app.clock != nil {
-		return *w.app.clock
+	if now, ok := w.manualClockNow(); ok {
+		return now
 	}
 	if w.frameFixed {
 		return w.frameTime

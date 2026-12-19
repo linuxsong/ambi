@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -24,52 +25,54 @@ func TestFrameSchedulerRingCapAndWraparound(t *testing.T) {
 	s.onDisplayInfo(platform.FrameInfo{Interval: iv})
 
 	// Fill exactly up to ring capacity: no eviction yet.
-	for i := uint64(1); i <= frameSchedRingCap; i++ {
+	for i := uint32(1); i <= frameSchedRingCap; i++ {
 		at := base.Add(time.Duration(i) * time.Millisecond)
-		s.recordSubmit(i, i, at, at, iv)
+		s.recordSubmit(i, uint64(i), at, at, iv, false)
 	}
 	if s.count != frameSchedRingCap || s.ringEvictions != 0 {
 		t.Fatalf("at cap: count=%d evictions=%d, want count=%d evictions=0", s.count, s.ringEvictions, frameSchedRingCap)
 	}
 
-	// Submitting cap+1 wraps and evicts the oldest entry (submitID 1).
+	// Submitting cap+1 wraps and evicts the oldest entry (submitSeq 1).
 	at := base.Add((frameSchedRingCap + 1) * time.Millisecond)
-	s.recordSubmit(frameSchedRingCap+1, frameSchedRingCap+1, at, at, iv)
+	s.recordSubmit(frameSchedRingCap+1, frameSchedRingCap+1, at, at, iv, false)
 	if s.count != frameSchedRingCap || s.ringEvictions != 1 {
 		t.Fatalf("at cap+1: count=%d evictions=%d, want count=%d evictions=1", s.count, s.ringEvictions, frameSchedRingCap)
 	}
 	if got := s.findIndex(1); got != -1 {
-		t.Fatalf("evicted submitID 1 remained in ring at index %d", got)
+		t.Fatalf("evicted submitSeq 1 remained in ring at index %d", got)
 	}
-	for i := uint64(2); i <= frameSchedRingCap+1; i++ {
+	for i := uint32(2); i <= frameSchedRingCap+1; i++ {
 		if got := s.findIndex(i); got < 0 {
-			t.Fatalf("submitID %d missing after wraparound", i)
+			t.Fatalf("submitSeq %d missing after wraparound", i)
 		}
 	}
 
-	// Zero submitID and unknown ID lookups are no-ops.
-	s.recordSubmit(0, 99, at, at, iv)
+	// Zero submitSeq and unknown ID lookups are no-ops.
+	s.recordSubmit(0, 99, at, at, iv, false)
 	s.cancelSubmit(0)
 	s.cancelSubmit(999)
 	s.onPresented(platform.PresentationFeedback{FrameID: 0}, at)
 	s.onPresented(platform.PresentationFeedback{FrameID: 999}, at)
+	s.onPresented(platform.PresentationFeedback{FrameID: math.MaxUint32 + 1}, at)
 	if s.count != frameSchedRingCap {
 		t.Fatalf("count changed after ignored operations: %d", s.count)
 	}
 
-	// Verify steady-state submit + feedback incurs zero heap allocations.
+	// Verify steady-state submit + receipt + feedback incurs zero heap allocations.
 	var allocSched frameScheduler
 	allocSched.onDisplayInfo(platform.FrameInfo{Interval: iv})
-	id := uint64(1)
+	seq := uint32(1)
 	allocs := testing.AllocsPerRun(100, func() {
-		now := base.Add(time.Duration(id) * time.Millisecond)
-		allocSched.recordSubmit(id, id, now, now, iv)
+		now := base.Add(time.Duration(seq) * time.Millisecond)
+		allocSched.recordSubmit(seq, uint64(seq), now, now, iv, false)
+		allocSched.notePresentedReceipt(seq, false, true, now.Add(time.Millisecond))
 		allocSched.onPresented(platform.PresentationFeedback{
-			FrameID:         id,
+			FrameID:         uint64(seq),
 			PresentedAt:     now.Add(25 * time.Millisecond),
 			RefreshInterval: iv,
 		}, now.Add(25*time.Millisecond))
-		id++
+		seq++
 	})
 	if allocs != 0 {
 		t.Fatalf("frameScheduler steady-state allocated %.1f allocs/run, want 0", allocs)
@@ -86,40 +89,40 @@ func TestFrameSchedulerBaselineAndGapTriggers(t *testing.T) {
 		s.onDisplayInfo(platform.FrameInfo{Interval: iv})
 
 		// Seed baseline at 25ms.
-		s.recordSubmit(1, 1, ms(0), ms(0), iv)
+		s.recordSubmit(1, 1, ms(0), ms(0), iv, false)
 		s.onPresented(platform.PresentationFeedback{FrameID: 1, PresentedAt: ms(25)}, ms(25))
 		// Gradual +3ms drift stays below 1.5T gap (13ms < 15ms) and below +0.5T excess.
-		s.recordSubmit(2, 2, ms(10), ms(10), iv)
+		s.recordSubmit(2, 2, ms(10), ms(10), iv, false)
 		s.onPresented(platform.PresentationFeedback{FrameID: 2, PresentedAt: ms(38)}, ms(38))
 		if s.backlogPending || s.highStreak != 0 {
 			t.Fatalf("below-threshold drift triggered: pending=%v streak=%d", s.backlogPending, s.highStreak)
 		}
 		// Single +6ms excess (delay 31ms, gap 13ms < 15ms) must not trigger backlog alone.
-		s.recordSubmit(3, 3, ms(20), ms(20), iv)
+		s.recordSubmit(3, 3, ms(20), ms(20), iv, false)
 		s.onPresented(platform.PresentationFeedback{FrameID: 3, PresentedAt: ms(51)}, ms(51))
 		if s.backlogPending || s.highStreak != 1 {
 			t.Fatalf("single high-latency frame triggered or missed streak: pending=%v streak=%d", s.backlogPending, s.highStreak)
 		}
 		// Back near baseline clears streak; negative and >1s samples are ignored.
-		s.recordSubmit(4, 4, ms(30), ms(30), iv)
+		s.recordSubmit(4, 4, ms(30), ms(30), iv, false)
 		s.onPresented(platform.PresentationFeedback{FrameID: 4, PresentedAt: ms(57)}, ms(57))
 		if s.highStreak != 0 {
 			t.Fatalf("highStreak = %d, want 0", s.highStreak)
 		}
-		s.recordSubmit(5, 5, ms(40), ms(40), iv)
+		s.recordSubmit(5, 5, ms(40), ms(40), iv, false)
 		s.onPresented(platform.PresentationFeedback{FrameID: 5, PresentedAt: ms(39)}, ms(58))
-		s.recordSubmit(6, 6, ms(50), ms(50), iv)
+		s.recordSubmit(6, 6, ms(50), ms(50), iv, false)
 		s.onPresented(platform.PresentationFeedback{FrameID: 6, PresentedAt: ms(1200)}, ms(59))
 
 		// Ramp back up with sub-1.5T spacing, then sustain two consecutive >=0.5T samples.
-		s.recordSubmit(7, 7, ms(60), ms(60), iv)
+		s.recordSubmit(7, 7, ms(60), ms(60), iv, false)
 		s.onPresented(platform.PresentationFeedback{FrameID: 7, PresentedAt: ms(88)}, ms(70))
-		s.recordSubmit(8, 8, ms(70), ms(70), iv)
+		s.recordSubmit(8, 8, ms(70), ms(70), iv, false)
 		s.onPresented(platform.PresentationFeedback{FrameID: 8, PresentedAt: ms(101)}, ms(80))
 		if s.backlogPending || s.highStreak != 1 {
 			t.Fatalf("first sustained high sample state: pending=%v streak=%d", s.backlogPending, s.highStreak)
 		}
-		s.recordSubmit(9, 9, ms(80), ms(80), iv)
+		s.recordSubmit(9, 9, ms(80), ms(80), iv, false)
 		s.onPresented(platform.PresentationFeedback{FrameID: 9, PresentedAt: ms(111)}, ms(90))
 		if !s.backlogPending {
 			t.Fatal("two consecutive >=0.5T samples must trigger backlog")
@@ -129,40 +132,47 @@ func TestFrameSchedulerBaselineAndGapTriggers(t *testing.T) {
 		}
 	})
 
-	t.Run("presented gap triggers only for continuous submissions and ignores post-skip gap", func(t *testing.T) {
+	t.Run("presented gap triggers only for continuous non-resize submissions and ignores post-skip gap", func(t *testing.T) {
 		var s frameScheduler
 		s.onDisplayInfo(platform.FrameInfo{Interval: iv})
 
-		s.recordSubmit(1, 1, ms(0), ms(0), iv)
+		s.recordSubmit(1, 1, ms(0), ms(0), iv, false)
 		s.onPresented(platform.PresentationFeedback{FrameID: 1, PresentedAt: ms(25)}, ms(25))
 
 		// Idle gap (target delta 30ms > 1.25T) must not trigger.
-		s.recordSubmit(2, 2, ms(30), ms(30), iv)
+		s.recordSubmit(2, 2, ms(30), ms(30), iv, false)
 		s.onPresented(platform.PresentationFeedback{FrameID: 2, PresentedAt: ms(55)}, ms(55))
 		if s.backlogPending {
 			t.Fatal("idle gap triggered presentation gap detector")
 		}
 
+		// SyncResize frame gap (2T) is exempt from gap detection.
+		s.recordSubmit(3, 3, ms(40), ms(40), iv, true)
+		s.onPresented(platform.PresentationFeedback{FrameID: 3, PresentedAt: ms(75)}, ms(60))
+		if s.backlogPending {
+			t.Fatal("syncResize frame triggered presentation gap detector")
+		}
+
 		// Continuous submission with presented spacing 15ms == 1.5T triggers.
-		s.recordSubmit(3, 3, ms(40), ms(40), iv)
-		s.onPresented(platform.PresentationFeedback{FrameID: 3, PresentedAt: ms(70)}, ms(60))
+		s.recordSubmit(4, 4, ms(50), ms(50), iv, false)
+		s.onPresented(platform.PresentationFeedback{FrameID: 4, PresentedAt: ms(90)}, ms(70))
 		if !s.backlogPending {
 			t.Fatal("continuous 1.5T presentation gap failed to trigger backlog")
 		}
-		if !s.shouldSkipFrame(ms(61), false) {
+		if !s.shouldSkipFrame(ms(71), false) {
 			t.Fatal("expected skip after presentation gap")
 		}
 
 		// Post-skip submission naturally produces a 2T gap and must NOT re-trigger.
-		s.recordSubmit(4, 4, ms(50), ms(50), iv)
-		s.onPresented(platform.PresentationFeedback{FrameID: 4, PresentedAt: ms(90)}, ms(75))
+		s.recordSubmit(5, 5, ms(60), ms(60), iv, false)
+		s.onPresented(platform.PresentationFeedback{FrameID: 5, PresentedAt: ms(110)}, ms(85))
 		if s.backlogPending {
 			t.Fatal("post-skip frame gap falsely re-triggered backlog")
 		}
 
-		// Zero target falls back to enqueuedAt spacing (60ms - 50ms == 10ms <= 1.25T).
-		s.recordSubmit(5, 5, time.Time{}, ms(60), 0)
-		s.onPresented(platform.PresentationFeedback{FrameID: 5, PresentedAt: ms(105), RefreshInterval: iv}, ms(90))
+		// Zero target falls back to enqueuedAt spacing (70ms - 60ms == 10ms <= 1.25T).
+		s.recordSubmit(6, 6, time.Time{}, ms(70), 0, false)
+		s.onPresented(platform.PresentationFeedback{FrameID: 6, PresentedAt: ms(125), RefreshInterval: iv}, ms(95))
 		if !s.backlogPending {
 			t.Fatal("enqueuedAt-based 1.5T gap failed to trigger backlog")
 		}
@@ -176,7 +186,7 @@ func TestFrameSchedulerCooldownConsecutiveCapAndGuards(t *testing.T) {
 
 	var s frameScheduler
 	s.onDisplayInfo(platform.FrameInfo{Interval: iv})
-	s.recordSubmit(1, 1, ms(0), ms(0), iv)
+	s.recordSubmit(1, 1, ms(0), ms(0), iv, false)
 	s.onPresented(platform.PresentationFeedback{FrameID: 1, PresentedAt: ms(20)}, ms(10))
 
 	// First frame and content-lost recovery are never skipped.
@@ -188,38 +198,46 @@ func TestFrameSchedulerCooldownConsecutiveCapAndGuards(t *testing.T) {
 	if s.shouldSkipFrame(ms(10), false) {
 		t.Fatal("content-lost recovery frame must never be skipped")
 	}
+	// Pre-cutoff receipt (seq 1 <= cutoff 1) must not clear contentLostPending.
 	s.notePresentedReceipt(1, false, true, ms(10))
+	if !s.contentLostPending {
+		t.Fatal("stale receipt cleared contentLostPending")
+	}
+	// Post-cutoff receipt (seq 2 > cutoff 1) clears contentLostPending.
+	s.recordSubmit(2, 1, ms(10), ms(10), iv, false)
+	s.notePresentedReceipt(2, false, true, ms(12))
+	if s.contentLostPending {
+		t.Fatal("post-cutoff receipt failed to clear contentLostPending")
+	}
+	s.onPresented(platform.PresentationFeedback{FrameID: 2, PresentedAt: ms(30)}, ms(15))
 
-	// Skip #1 enters cooldown (4T) and tracks the first post-skip submission.
+	// Skip #1 enters cooldown (4T) with skipCutoffSeq == lastSubmitSeq (2).
 	if !s.shouldSkipFrame(ms(20), false) {
 		t.Fatal("expected skip #1")
 	}
-	s.recordSubmit(2, 2, ms(30), ms(30), iv) // pre-skip/canceled frame
-	s.cancelSubmit(2)
-	if !s.awaitingPostSkipSubmit || s.cooldownFrameID != 0 {
-		t.Fatalf("cancelSubmit of post-skip frame failed to re-arm awaitingPostSkipSubmit: %+v", s)
-	}
-	s.recordSubmit(3, 3, ms(35), ms(35), iv)
-	if s.cooldownFrameID != 3 {
-		t.Fatalf("cooldownFrameID = %d, want 3", s.cooldownFrameID)
+	if s.skipCutoffSeq != 2 {
+		t.Fatalf("skipCutoffSeq = %d, want 2", s.skipCutoffSeq)
 	}
 
-	// Stale high-latency feedback for an earlier frame during cooldown cannot trigger skip #2.
-	s.recordSubmit(4, 4, ms(40), ms(40), iv)
-	s.onPresented(platform.PresentationFeedback{FrameID: 4, PresentedAt: ms(75)}, ms(45))
+	// Canceled post-skip frame does not release cooldown.
+	s.recordSubmit(3, 3, ms(30), ms(30), iv, false)
+	s.cancelSubmit(3)
+	s.recordSubmit(4, 4, ms(35), ms(35), iv, false)
+
+	// Pre-skip feedback (<= cutoff 2) cannot release cooldown or re-trigger skip.
 	s.backlogPending = true
 	if s.shouldSkipFrame(ms(45), false) {
-		t.Fatal("cooldown failed to suppress skip from stale feedback")
+		t.Fatal("cooldown failed to suppress skip before post-skip feedback")
 	}
 
-	// Feedback for cooldownFrameID releases cooldown immediately.
-	s.onPresented(platform.PresentationFeedback{FrameID: 3, PresentedAt: ms(65)}, ms(46))
+	// First post-skip feedback (seq 4 > cutoff 2) releases cooldown immediately.
+	s.onPresented(platform.PresentationFeedback{FrameID: 4, PresentedAt: ms(65)}, ms(46))
 	s.backlogPending = true
 	if !s.shouldSkipFrame(ms(47), false) {
 		t.Fatal("expected skip #2 once post-skip frame feedback arrived")
 	}
 
-	// 4T cooldown timeout also releases cooldown even without post-skip feedback.
+	// 4T cooldown timeout also releases cooldown, then consecutive skip cap (2) blocks skip #3.
 	s.backlogPending = true
 	if s.shouldSkipFrame(ms(86), false) {
 		t.Fatal("expected cooldown to remain active before 4T")
@@ -229,7 +247,7 @@ func TestFrameSchedulerCooldownConsecutiveCapAndGuards(t *testing.T) {
 	}
 
 	// Healthy feedback clears consecutiveSkips so future recovery works.
-	s.recordSubmit(5, 5, ms(90), ms(90), iv)
+	s.recordSubmit(5, 5, ms(90), ms(90), iv, false)
 	s.onPresented(platform.PresentationFeedback{FrameID: 5, PresentedAt: ms(110)}, ms(95))
 	if s.consecutiveSkips != 0 {
 		t.Fatalf("consecutiveSkips = %d after healthy sample, want 0", s.consecutiveSkips)
@@ -245,51 +263,178 @@ func TestFrameSchedulerMissingTimeoutAndFallback(t *testing.T) {
 	const iv = 10 * time.Millisecond
 	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
 
-	var s frameScheduler
-	s.onDisplayInfo(platform.FrameInfo{Interval: iv})
-	s.recordSubmit(1, 1, ms(0), ms(0), iv)
-	s.onPresented(platform.PresentationFeedback{FrameID: 1, PresentedAt: ms(25)}, ms(10))
+	t.Run("orphan without receipt is reclaimed without missingStreak penalty", func(t *testing.T) {
+		var s frameScheduler
+		s.onDisplayInfo(platform.FrameInfo{Interval: iv})
+		s.recordSubmit(1, 1, ms(0), ms(0), iv, false)
+		s.expireMissingExcept(ms(2500), 0)
+		if s.count != 0 || s.missingStreak != 0 || s.fallbackActive {
+			t.Fatalf("orphan reclamation state: count=%d missing=%d fallback=%v", s.count, s.missingStreak, s.fallbackActive)
+		}
+	})
 
-	// Timeout of cooldown frame clears cooldown and increments missing streak once.
-	s.backlogPending = true
-	if !s.shouldSkipFrame(ms(10), false) {
-		t.Fatal("expected initial skip")
-	}
-	s.recordSubmit(2, 2, ms(20), ms(20), iv)
-	s.expireMissing(ms(60)) // 4T timeout for frame 2
-	if s.missingStreak != 1 || s.fallbackActive || s.cooldownFrameID != 0 {
-		t.Fatalf("after 1 timeout: missing=%d fallback=%v cooldownID=%d", s.missingStreak, s.fallbackActive, s.cooldownFrameID)
-	}
-	// Late Discarded for already timed-out frame must not double count.
-	s.recordSubmit(3, 3, ms(60), ms(60), iv)
-	s.onPresented(platform.PresentationFeedback{FrameID: 2, Discarded: true}, ms(61))
-	// Frame 2 was compacted on timeout, so missingStreak stays 1.
-	if s.missingStreak != 1 {
-		t.Fatalf("late discard double-counted missingStreak: %d", s.missingStreak)
-	}
+	t.Run("four missing timeouts then healthy fifth frame avoids fallback and preserves lastPresentedSeq", func(t *testing.T) {
+		var s frameScheduler
+		s.onDisplayInfo(platform.FrameInfo{Interval: iv})
+		s.recordSubmit(1, 1, ms(0), ms(0), iv, false)
+		s.notePresentedReceipt(1, false, true, ms(2))
+		s.onPresented(platform.PresentationFeedback{FrameID: 1, PresentedAt: ms(20)}, ms(10))
 
-	// Three more missing/discarded frames hit fallback threshold (4).
-	s.onPresented(platform.PresentationFeedback{FrameID: 3, Discarded: true}, ms(62))
-	s.recordSubmit(4, 4, ms(70), ms(70), iv)
-	s.onPresented(platform.PresentationFeedback{FrameID: 4}, ms(72)) // zero PresentedAt (unknown)
-	s.recordSubmit(5, 5, ms(80), ms(80), iv)
-	s.expireMissing(ms(120))
-	if !s.fallbackActive || s.hasLatency || s.smoothedLatency() != 0 {
-		t.Fatalf("expected fallbackActive with zero latency: fallback=%v hasLat=%v lat=%v",
-			s.fallbackActive, s.hasLatency, s.smoothedLatency())
-	}
-	s.backlogPending = true
-	if s.shouldSkipFrame(ms(121), false) {
-		t.Fatal("fallback mode must never skip frames")
-	}
+		// Submit 4 frames whose receipts arrived at t=10..13ms, plus a 5th frame arriving healthy at timeout boundary.
+		for seq := uint32(2); seq <= 5; seq++ {
+			at := ms(int(seq) * 5)
+			s.recordSubmit(seq, uint64(seq), at, at, iv, false)
+			s.notePresentedReceipt(seq, false, true, at.Add(time.Millisecond))
+		}
+		// Feedback timeout is max(8*10ms, 120ms) = 120ms from presentedAt.
+		s.recordSubmit(6, 6, ms(100), ms(100), iv, false)
+		s.notePresentedReceipt(6, false, true, ms(101))
+		// At ms(200), frames 2..5 have all timed out (>=120ms since presentedAt).
+		s.onPresented(platform.PresentationFeedback{FrameID: 6, PresentedAt: ms(120)}, ms(200))
+		if s.fallbackActive || s.missingStreak != 0 {
+			t.Fatalf("healthy 5th frame after 4 timeouts entered fallback: fallback=%v missing=%d", s.fallbackActive, s.missingStreak)
+		}
+		if s.lastPresentedSeq != 6 {
+			t.Fatalf("lastPresentedSeq = %d, want 6", s.lastPresentedSeq)
+		}
 
-	// Valid feedback restores normal scheduling.
-	s.recordSubmit(6, 6, ms(130), ms(130), iv)
-	s.onPresented(platform.PresentationFeedback{FrameID: 6, PresentedAt: ms(155)}, ms(140))
-	if s.fallbackActive || s.missingStreak != 0 || !s.hasLatency {
-		t.Fatalf("valid feedback failed to exit fallback: fallback=%v missing=%d hasLat=%v",
-			s.fallbackActive, s.missingStreak, s.hasLatency)
-	}
+		// Also verify keepSeq exempts the arriving frame itself even past its own deadline.
+		s.recordSubmit(7, 7, ms(200), ms(200), iv, false)
+		s.notePresentedReceipt(7, false, true, ms(201))
+		s.onPresented(platform.PresentationFeedback{FrameID: 7, PresentedAt: ms(220)}, ms(400))
+		if s.fallbackActive || s.missingStreak != 0 || s.lastPresentedSeq != 7 {
+			t.Fatalf("arriving frame past deadline was evicted by expireMissingExcept: fallback=%v missing=%d last=%d",
+				s.fallbackActive, s.missingStreak, s.lastPresentedSeq)
+		}
+	})
+
+	t.Run("timeout and discard hit fallback then valid feedback recovers", func(t *testing.T) {
+		var s frameScheduler
+		s.onDisplayInfo(platform.FrameInfo{Interval: iv})
+		s.recordSubmit(1, 1, ms(0), ms(0), iv, false)
+		s.notePresentedReceipt(1, false, true, ms(2))
+		s.onPresented(platform.PresentationFeedback{FrameID: 1, PresentedAt: ms(25)}, ms(10))
+
+		// Frame 2 receipt at ms(20) times out at ms(140) (120ms min timeout).
+		s.recordSubmit(2, 2, ms(20), ms(20), iv, false)
+		s.notePresentedReceipt(2, false, true, ms(20))
+		s.expireMissingExcept(ms(139), 0)
+		if s.missingStreak != 0 {
+			t.Fatalf("expired before 120ms timeout: missing=%d", s.missingStreak)
+		}
+		s.expireMissingExcept(ms(140), 0)
+		if s.missingStreak != 1 || s.fallbackActive {
+			t.Fatalf("after 1 timeout: missing=%d fallback=%v", s.missingStreak, s.fallbackActive)
+		}
+		// Late Discarded for already timed-out frame must not double count.
+		s.onPresented(platform.PresentationFeedback{FrameID: 2, Discarded: true}, ms(141))
+		if s.missingStreak != 1 {
+			t.Fatalf("late discard double-counted missingStreak: %d", s.missingStreak)
+		}
+
+		// Three more missing/discarded frames hit fallback threshold (4).
+		s.recordSubmit(3, 3, ms(145), ms(145), iv, false)
+		s.onPresented(platform.PresentationFeedback{FrameID: 3, Discarded: true}, ms(146))
+		s.recordSubmit(4, 4, ms(150), ms(150), iv, false)
+		s.onPresented(platform.PresentationFeedback{FrameID: 4}, ms(152)) // zero PresentedAt
+		s.recordSubmit(5, 5, ms(160), ms(160), iv, false)
+		s.notePresentedReceipt(5, false, true, ms(160))
+		s.expireMissingExcept(ms(280), 0)
+		if !s.fallbackActive || s.hasLatency || s.smoothedLatency() != 0 {
+			t.Fatalf("expected fallbackActive with zero latency: fallback=%v hasLat=%v lat=%v",
+				s.fallbackActive, s.hasLatency, s.smoothedLatency())
+		}
+		s.backlogPending = true
+		if s.shouldSkipFrame(ms(281), false) {
+			t.Fatal("fallback mode must never skip frames")
+		}
+
+		// Valid feedback restores normal scheduling.
+		s.recordSubmit(6, 6, ms(290), ms(290), iv, false)
+		s.onPresented(platform.PresentationFeedback{FrameID: 6, PresentedAt: ms(315)}, ms(300))
+		if s.fallbackActive || s.missingStreak != 0 || !s.hasLatency {
+			t.Fatalf("valid feedback failed to exit fallback: fallback=%v missing=%d hasLat=%v",
+				s.fallbackActive, s.missingStreak, s.hasLatency)
+		}
+	})
+}
+
+func TestFrameSchedulerOutOfOrderAndSeqWraparound(t *testing.T) {
+	base := time.Unix(4500, 0)
+	const iv = 10 * time.Millisecond
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+
+	t.Run("out-of-order late feedback does not pollute latency, highStreak, or consecutiveSkips", func(t *testing.T) {
+		var s frameScheduler
+		s.onDisplayInfo(platform.FrameInfo{Interval: iv})
+		s.recordSubmit(1, 1, ms(0), ms(0), iv, false)
+		s.recordSubmit(2, 2, ms(10), ms(10), iv, false)
+
+		// Frame 2 presents healthy first.
+		s.onPresented(platform.PresentationFeedback{FrameID: 2, PresentedAt: ms(30)}, ms(25))
+		latAfter2 := s.smoothedLatency()
+		s.highStreak = 0
+		s.consecutiveSkips = 1
+
+		// Stale frame 1 arrives late with huge latency (40ms excess) and missing/fallback cleared only.
+		s.missingStreak = 2
+		s.fallbackActive = true
+		s.onPresented(platform.PresentationFeedback{FrameID: 1, PresentedAt: ms(80)}, ms(26))
+		if s.missingStreak != 0 || s.fallbackActive {
+			t.Fatalf("late valid feedback failed to clear missing/fallback: missing=%d fallback=%v", s.missingStreak, s.fallbackActive)
+		}
+		if s.smoothedLatency() != latAfter2 || s.highStreak != 0 || s.consecutiveSkips != 1 || s.backlogPending {
+			t.Fatalf("out-of-order frame polluted scheduler: lat=%v(want %v) highStreak=%d skips=%d pending=%v",
+				s.smoothedLatency(), latAfter2, s.highStreak, s.consecutiveSkips, s.backlogPending)
+		}
+	})
+
+	t.Run("uint32 submitSeq wraps across MaxUint32 to 1 skipping zero", func(t *testing.T) {
+		saved := nextPresentationSubmitSeq.Load()
+		defer nextPresentationSubmitSeq.Store(saved)
+
+		nextPresentationSubmitSeq.Store(math.MaxUint32 - 1)
+		s1 := nextNonZeroSubmitSeq()
+		s2 := nextNonZeroSubmitSeq()
+		s3 := nextNonZeroSubmitSeq()
+		if s1 != math.MaxUint32 || s2 != 1 || s3 != 2 {
+			t.Fatalf("wrap sequence = [%d %d %d], want [%d 1 2]", s1, s2, s3, uint32(math.MaxUint32))
+		}
+		if !seqAfter(s2, s1) || seqAfter(s1, s2) || seqAfter(0, s1) || seqAfter(s1, 0) {
+			t.Fatalf("seqAfter wrap checks failed for s1=%d s2=%d", s1, s2)
+		}
+
+		var s frameScheduler
+		s.onDisplayInfo(platform.FrameInfo{Interval: iv})
+		s.recordSubmit(s1, 1, ms(0), ms(0), iv, false)
+		s.onPresented(platform.PresentationFeedback{FrameID: uint64(s1), PresentedAt: ms(20)}, ms(10))
+
+		// ContentLost at MaxUint32 is not cleared by MaxUint32, and IS cleared by 1.
+		s.noteContentLost()
+		s.notePresentedReceipt(s1, false, true, ms(11))
+		if !s.contentLostPending {
+			t.Fatal("pre-wrap receipt cleared contentLostPending")
+		}
+		s.recordSubmit(s2, 1, ms(10), ms(10), iv, false)
+		s.notePresentedReceipt(s2, false, true, ms(12))
+		if s.contentLostPending {
+			t.Fatal("post-wrap receipt failed to clear contentLostPending")
+		}
+
+		// Cooldown cutoff at MaxUint32 treats 1 as strictly newer.
+		s.backlogPending = true
+		s.lastSubmitSeq = s1
+		if !s.shouldSkipFrame(ms(15), false) {
+			t.Fatal("expected skip across wrap boundary")
+		}
+		if !s.isPreSkipSeq(s1) || s.isPreSkipSeq(s2) {
+			t.Fatalf("isPreSkipSeq wrap check failed: cutoff=%d", s.skipCutoffSeq)
+		}
+		s.onPresented(platform.PresentationFeedback{FrameID: uint64(s2), PresentedAt: ms(35)}, ms(20))
+		if !s.cooldownUntil.IsZero() {
+			t.Fatalf("post-wrap feedback failed to release cooldown: %v", s.cooldownUntil)
+		}
+	})
 }
 
 func TestFrameSchedulerLinkResetAndLatencySmoothing(t *testing.T) {
@@ -300,7 +445,7 @@ func TestFrameSchedulerLinkResetAndLatencySmoothing(t *testing.T) {
 	var s frameScheduler
 	s.onDisplayInfo(platform.FrameInfo{Interval: iv120})
 	// Latency sample clamped at 5T.
-	s.recordSubmit(1, 1, base, base, iv120)
+	s.recordSubmit(1, 1, base, base, iv120, false)
 	s.onPresented(platform.PresentationFeedback{FrameID: 1, PresentedAt: base.Add(8 * iv120)}, base.Add(iv120))
 	if got, want := s.smoothedLatency(), 5*iv120; got != want {
 		t.Fatalf("clamped initial latency = %v, want %v", got, want)
@@ -313,7 +458,7 @@ func TestFrameSchedulerLinkResetAndLatencySmoothing(t *testing.T) {
 	}
 
 	// Switch to 60Hz (>5%) then back to 120Hz (>5%) resets link state and drops in-flight frames.
-	s.recordSubmit(2, 2, base.Add(iv120), base.Add(iv120), iv120)
+	s.recordSubmit(2, 2, base.Add(iv120), base.Add(iv120), iv120, false)
 	s.onDisplayInfo(platform.FrameInfo{Interval: iv60})
 	if s.hasBaseline || s.hasLatency || s.count != 0 {
 		t.Fatalf("refresh switch failed to reset state: baseline=%v latency=%v count=%d", s.hasBaseline, s.hasLatency, s.count)
@@ -328,26 +473,26 @@ func TestFrameSchedulerLinkResetAndLatencySmoothing(t *testing.T) {
 		t.Fatalf("effectiveInterval(0,0) = %v, want %v", got, iv60)
 	}
 
-	// ResetPrediction resets state even with zero Interval.
-	s.recordSubmit(3, 3, base, base, iv60)
+	// ResetPrediction resets state even when refresh interval stays identical.
+	s.recordSubmit(3, 3, base, base, iv60, false)
 	s.onPresented(platform.PresentationFeedback{FrameID: 3, PresentedAt: base.Add(3 * iv60)}, base.Add(iv60))
-	s.onDisplayInfo(platform.FrameInfo{ResetPrediction: true})
-	if s.hasBaseline || s.hasLatency || s.interval != 0 {
-		t.Fatalf("ResetPrediction failed to reset state: %+v", s)
+	s.onDisplayInfo(platform.FrameInfo{ResetPrediction: true, Interval: iv60})
+	if s.hasBaseline || s.hasLatency || s.interval != iv60 {
+		t.Fatalf("same-refresh ResetPrediction failed to reset baseline/latency: %+v", s)
 	}
 
 	// Verify GTK 4 smoothing (5*old + 3*new)/8 during 4T -> 3T drop keeps dt > 0 every frame.
 	w := &windowRuntime{}
 	w.frameSched.onDisplayInfo(platform.FrameInfo{Interval: iv120})
-	w.frameSched.recordSubmit(10, 10, base, base, iv120)
+	w.frameSched.recordSubmit(10, 10, base, base, iv120, false)
 	w.frameSched.onPresented(platform.PresentationFeedback{FrameID: 10, PresentedAt: base.Add(4 * iv120)}, base.Add(iv120))
 	prev := w.nextFrameTime(base)
-	for i := 1; i <= 8; i++ {
+	for i := uint32(1); i <= 8; i++ {
 		target := base.Add(time.Duration(i) * iv120)
 		w.display = platform.FrameInfo{Target: target, Interval: iv120}
-		id := uint64(10 + i)
-		w.frameSched.recordSubmit(id, id, target, target, iv120)
-		w.frameSched.onPresented(platform.PresentationFeedback{FrameID: id, PresentedAt: target.Add(3 * iv120)}, target.Add(iv120))
+		id := 10 + i
+		w.frameSched.recordSubmit(id, uint64(id), target, target, iv120, false)
+		w.frameSched.onPresented(platform.PresentationFeedback{FrameID: uint64(id), PresentedAt: target.Add(3 * iv120)}, target.Add(iv120))
 		cur := w.nextFrameTime(target)
 		dt := cur.Sub(prev)
 		if dt <= 0 {
@@ -377,7 +522,7 @@ func TestFrameSchedulerLinkResetAndLatencySmoothing(t *testing.T) {
 	}
 }
 
-func TestFrameSchedulerFrameBodySkipAndDiscreteFlush(t *testing.T) {
+func TestFrameSchedulerFrameBodySkipDiscreteFlushAndContentLost(t *testing.T) {
 	binder := &spyPresentationBinder{}
 	dev := &spyAcquireDevice{Device: webgputest.New(), binder: binder}
 	backend := newWebGPUTestBackend(dev)
@@ -444,14 +589,31 @@ func TestFrameSchedulerFrameBodySkipAndDiscreteFlush(t *testing.T) {
 			t.Fatalf("discrete clicks lost during skip: count=%d, want 2", count)
 		}
 
-		// ContentLost overrides skip (and survives re-entrant noteContentLost).
+		// Same-gen ContentLost resubmission must not be cleared by an older receipt.
+		oldSeq := w.frameSched.lastSubmitSeq
+		if oldSeq == 0 {
+			t.Fatal("expected non-zero lastSubmitSeq after first frame")
+		}
+		w.frameSched.noteContentLost()
+		w.applyRenderReceipt(renderReceipt{
+			window:     w,
+			generation: w.presented.gen,
+			submitSeq:  oldSeq,
+			outcome:    renderPresented,
+		}, false)
+		if !w.frameSched.contentLostPending {
+			t.Fatal("old receipt for same gen cleared contentLostPending")
+		}
 		w.frameSched.backlogPending = true
 		w.frameSched.cooldownUntil = time.Time{}
-		w.frameSched.cooldownFrameID = 0
+		w.frameSched.skipCutoffSeq = 0
 		w.markDirty()
 		ph.Frame(platform.FrameInfo{Target: start.Add(3 * iv), Interval: iv, ContentLost: true})
 		if w.renders <= rendersAfterFirst {
 			t.Fatal("ContentLost frame was skipped")
+		}
+		if w.frameSched.contentLostPending {
+			t.Fatal("new ContentLost frame submission receipt did not clear contentLostPending")
 		}
 
 		// Tray panel Presented callbacks never touch the window scheduler.
@@ -465,7 +627,7 @@ func TestFrameSchedulerFrameBodySkipAndDiscreteFlush(t *testing.T) {
 	})
 }
 
-func TestFrameSchedulerAcquireStalledFallback(t *testing.T) {
+func TestFrameSchedulerAcquireStalledFallbackAndContentLostNoBinder(t *testing.T) {
 	base := time.Unix(6000, 0)
 	const iv = 10 * time.Millisecond
 	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
@@ -474,32 +636,45 @@ func TestFrameSchedulerAcquireStalledFallback(t *testing.T) {
 	var s frameScheduler
 	s.onDisplayInfo(platform.FrameInfo{Interval: iv})
 	for i := range 10 {
-		s.notePresentedReceipt(0, false, false, ms(i*10))
+		s.notePresentedReceipt(uint32(i+1), false, false, ms(i*10))
 	}
 	if s.fallbackActive || s.missingStreak != 0 || s.smoothedLatency() != 0 {
 		t.Fatalf("fallback backend triggered feedback timeout: %+v", s)
 	}
 
-	s.notePresentedReceipt(0, true, false, ms(100))
+	// Same-gen ContentLost without Binder tracks lastSubmitSeq via noteSubmitSeq.
+	s.noteSubmitSeq(10)
+	s.noteContentLost()
+	s.notePresentedReceipt(10, false, false, ms(95))
+	if !s.contentLostPending {
+		t.Fatal("no-binder old receipt cleared contentLostPending")
+	}
+	s.noteSubmitSeq(11)
+	s.notePresentedReceipt(11, false, false, ms(98))
+	if s.contentLostPending {
+		t.Fatal("no-binder new receipt failed to clear contentLostPending")
+	}
+
+	s.notePresentedReceipt(12, true, false, ms(100))
 	if !s.shouldSkipFrame(ms(101), false) {
 		t.Fatal("acquireStalled did not trigger skip #1")
 	}
 	// During 4T cooldown, repeated acquireStalled receipts do not trigger skip #2.
-	s.notePresentedReceipt(0, true, false, ms(110))
+	s.notePresentedReceipt(13, true, false, ms(110))
 	if s.shouldSkipFrame(ms(120), false) {
 		t.Fatal("cooldown failed to suppress acquireStalled skip #2")
 	}
 	// After cooldown, a second stalled receipt triggers skip #2, then cap blocks #3.
-	s.notePresentedReceipt(0, true, false, ms(150))
+	s.notePresentedReceipt(14, true, false, ms(150))
 	if !s.shouldSkipFrame(ms(151), false) {
 		t.Fatal("expected acquireStalled skip #2 after cooldown")
 	}
-	s.notePresentedReceipt(0, true, false, ms(200))
+	s.notePresentedReceipt(15, true, false, ms(200))
 	if s.shouldSkipFrame(ms(201), false) {
 		t.Fatal("consecutive skip cap failed to block acquireStalled skip #3")
 	}
 	// Healthy receipt after cooldown clears consecutiveSkips.
-	s.notePresentedReceipt(0, false, false, ms(250))
+	s.notePresentedReceipt(16, false, false, ms(250))
 	if s.consecutiveSkips != 0 {
 		t.Fatalf("consecutiveSkips = %d after healthy fallback receipt, want 0", s.consecutiveSkips)
 	}
@@ -531,7 +706,7 @@ func TestFrameDualClockDomainSeparation(t *testing.T) {
 			now := time.Now()
 			target := now.Add(10 * time.Millisecond)
 			w.frameSched.onDisplayInfo(platform.FrameInfo{Interval: iv})
-			w.frameSched.recordSubmit(1, 1, target, now, iv)
+			w.frameSched.recordSubmit(1, 1, target, now, iv, false)
 			// Seed 30ms smoothed presentation latency (~3T).
 			w.frameSched.onPresented(platform.PresentationFeedback{
 				FrameID:     1,
@@ -557,11 +732,13 @@ func TestFrameDualClockDomainSeparation(t *testing.T) {
 		})
 	})
 
-	t.Run("Animated Delay and OnSettled use wall clock while sampling uses presentation clock", func(t *testing.T) {
+	t.Run("Animated full loop uses presentation sampling, wall wakes, no after(0) storm, and snaps on settled", func(t *testing.T) {
 		var anim Animated[float32]
-		var sampled float32
+		var settledVal float32
+		var settledAnimating bool
+		settledCh := make(chan struct{}, 1)
 		v := newView(func(cx *Cx) Element {
-			sampled = anim.Value(cx)
+			_ = anim.Value(cx)
 			return Div().Size(80)
 		})
 		h := NewHeadless(v, HeadlessOptions{})
@@ -572,42 +749,79 @@ func TestFrameDualClockDomainSeparation(t *testing.T) {
 			w := h.w
 			w.app.instantHeadless = false
 			wallStart := time.Now()
-			// Simulate frame fixed 30ms ahead of wall clock.
+			// Simulate presentation clock fixed 30ms ahead of wall clock.
 			w.frameTime = wallStart.Add(30 * time.Millisecond)
+			w.frameSched.frameWallTime = wallStart
 			w.frameFixed = true
-			cx := &Cx{w: w, view: v}
-			anim.AnimateTo(cx, 100, Timing{Duration: 200 * time.Millisecond, Delay: 50 * time.Millisecond, Easing: Linear})
+			cx := &Cx{w: w, view: v, valuePhase: valueRender}
+			anim.AnimateTo(cx, 100, Timing{Duration: 150 * time.Millisecond, Delay: 50 * time.Millisecond, Easing: Linear})
+			// Immediately sampling in the same frame starts at 0 and schedules wake on wall clock (~50ms, not 80ms).
+			startVal := anim.Value(cx)
+			wakeWall := anim.wakeAt
 			w.frameFixed = false
+			w.frameSched.frameWallTime = time.Time{}
 
-			if diff := anim.ch.start.Sub(wallStart.Add(50 * time.Millisecond)); diff < -10*time.Millisecond || diff > 10*time.Millisecond {
-				t.Fatalf("Animated Delay start skewed from wall clock by %v (expected ~0ms, not +30ms)", diff)
+			if startVal != 0 {
+				t.Fatalf("initial in-frame Value = %v, want 0", startVal)
 			}
-			if diff := anim.ch.end.Sub(wallStart.Add(250 * time.Millisecond)); diff < -10*time.Millisecond || diff > 10*time.Millisecond {
-				t.Fatalf("Animated end skewed from wall clock by %v (expected ~0ms, not +30ms)", diff)
+			if diff := wakeWall.Sub(wallStart.Add(50 * time.Millisecond)); diff < -10*time.Millisecond || diff > 10*time.Millisecond {
+				t.Fatalf("Animated wakeAt skewed from wall clock by %v (want ~50ms)", diff)
+			}
+			if diff := anim.settleAt.Sub(wallStart.Add(200 * time.Millisecond)); diff < -10*time.Millisecond || diff > 10*time.Millisecond {
+				t.Fatalf("Animated settleAt skewed from wall clock by %v (want ~200ms)", diff)
 			}
 
-			// Keyframes also anchors start/end on wall clock.
+			// Outside-frame read must not step backwards into Delay or trigger a zero-delay wake storm.
+			if got := anim.Value(cx); got != 0 {
+				t.Fatalf("outside-frame Value during delay = %v, want 0", got)
+			}
+			if !anim.wakeAt.After(wallStart.Add(40 * time.Millisecond)) {
+				t.Fatalf("outside-frame read collapsed wakeAt to %v (wallStart=%v)", anim.wakeAt, wallStart)
+			}
+
+			// Simulate latency dropping to 0 before OnSettled runs: callback must still observe Target and !Animating.
+			anim.OnSettled(func(scx *Cx) {
+				settledVal = anim.Value(scx)
+				settledAnimating = anim.Animating(scx)
+				settledCh <- struct{}{}
+			})
+			w.frameTime = wallStart
+			w.frameFixed = false
+			anim.settled()
+		})
+		select {
+		case <-settledCh:
+		default:
+			t.Fatal("OnSettled did not invoke callback")
+		}
+		if settledVal != 100 || settledAnimating {
+			t.Fatalf("inside OnSettled: value=%v animating=%v, want 100/false", settledVal, settledAnimating)
+		}
+
+		// Also verify Keyframes anchors settleAt on wall clock and samples progress on presentation clock.
+		h.do(func() {
+			w := h.w
 			wallK := time.Now()
 			w.frameTime = wallK.Add(30 * time.Millisecond)
+			w.frameSched.frameWallTime = wallK
 			w.frameFixed = true
+			cx := &Cx{w: w, view: v, valuePhase: valueRender}
 			anim.Keyframes(cx, Timing{Duration: 120 * time.Millisecond}, 0, 50, 100)
-			w.frameFixed = false
-			if diff := anim.ch.end.Sub(wallK.Add(120 * time.Millisecond)); diff < -10*time.Millisecond || diff > 10*time.Millisecond {
-				t.Fatalf("Keyframes end skewed from wall clock by %v", diff)
+			if diff := anim.settleAt.Sub(wallK.Add(120 * time.Millisecond)); diff < -10*time.Millisecond || diff > 10*time.Millisecond {
+				t.Fatalf("Keyframes settleAt skewed from wall clock by %v", diff)
 			}
-
-			// Sampling with presentation clock at wallK+30ms reports non-zero visual progress.
-			w.frameTime = wallK.Add(30 * time.Millisecond)
-			w.frameFixed = true
-			sampled = anim.Value(cx)
+			// Advance presentation clock by +30ms (still inside frame): non-zero progress.
+			w.frameTime = wallK.Add(60 * time.Millisecond)
+			got := anim.Value(cx)
 			w.frameFixed = false
-			if sampled <= 0 {
-				t.Fatalf("presentation-clock sampling at +30ms = %v, want > 0", sampled)
+			w.frameSched.frameWallTime = time.Time{}
+			if got <= 0 {
+				t.Fatalf("Keyframes presentation-clock sample = %v, want > 0", got)
 			}
 		})
 	})
 
-	t.Run("scrollbar auto-hide deadline uses wall clock (800ms) instead of 800ms+3T", func(t *testing.T) {
+	t.Run("Style.Delay wakes on wall clock and scrollbar fade avoids first-frame jump", func(t *testing.T) {
 		v := newView(func(*Cx) Element {
 			return Div().ID("scroll").Column().Width(100).Height(100).Shrink(0).OverflowYScroll().Child(Div().Width(100).Height(400).Shrink(0))
 		})
@@ -630,6 +844,28 @@ func TestFrameDualClockDomainSeparation(t *testing.T) {
 				t.Fatalf("expected auto-hide scrollbar state on presented frame (presented=%v errors=%v)", w.presented != nil, h.Errors())
 			}
 			deadline = w.presented.scrollbars.axes["scroll"].vertical.deadline
+
+			// Verify builder.noteDelayWake converts presentation-domain wake into wall-clock delayWakeAt.
+			var wf frame
+			b := &builder{w: w, f: &wf, now: wallBefore.Add(30 * time.Millisecond)}
+			w.frameSched.frameWallTime = wallBefore
+			w.frameFixed = true
+			b.noteDelayWake(wallBefore.Add(110 * time.Millisecond))
+			w.frameFixed = false
+			w.frameSched.frameWallTime = time.Time{}
+			wantWake := wallBefore.Add(80 * time.Millisecond)
+			if !wf.delayWakeAt.Equal(wantWake) {
+				t.Fatalf("delayWakeAt = %v, want wall-clock %v", wf.delayWakeAt, wantWake)
+			}
+
+			// Verify scrollbar fade start at wallNow == deadline with presentation clock +30ms starts at opacity 1 (no jump).
+			sf := frame{scrollbars: &scrollbarFrame{}}
+			sb := &builder{w: w, f: &sf, th: w.app.theme, now: deadline.Add(30 * time.Millisecond), motionMode: platform.MotionFull}
+			prevAxis := w.presented.scrollbars.axes["scroll"].vertical
+			faded := sb.sampleScrollbar(prevAxis, false, false, true, deadline)
+			if faded.opacity < 0.99 {
+				t.Fatalf("scrollbar fade first frame jumped to opacity=%v, want >= 0.99", faded.opacity)
+			}
 		})
 		minWant := wallBefore.Add(scrollbarIdle)
 		maxWant := wallAfter.Add(scrollbarIdle)

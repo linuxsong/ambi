@@ -212,7 +212,7 @@ func TestIdleProbeFirstPresentAndSettledGates(t *testing.T) {
 	idleProbeOnFirstPresent(func() { notified.Add(1) })
 	app, w := newIdleProbeSurfaceWindow(t)
 
-	w.applyRenderReceipt(renderReceipt{window: w, surfaceGen: 1, deviceEpoch: app.deviceEpoch, surfaceReady: true, outcome: renderPresented}, false)
+	w.applyRenderReceipt(renderReceipt{window: w, surfaceGen: 1, deviceEpoch: app.deviceEpoch, flags: receiptSurfaceReady, outcome: renderPresented}, false)
 	w.produceFrame(true)
 	if w.presented == nil {
 		t.Fatal("produceFrame committed no frame")

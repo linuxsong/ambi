@@ -318,9 +318,12 @@ func (b *builder) sampleScrollbar(s scrollbarAxisFrame, moved, held, drawable bo
 	} else if s.held {
 		s.deadline = wallNow.Add(scrollbarIdle)
 	} else if !s.deadline.IsZero() && !wallNow.Before(s.deadline) {
-		// Anchor the fade to its actual wall-clock cutoff so a frame after
-		// suspension or a rejected presentation catches up to the same clock.
-		s.fade.update(vec4{}, s.deadline, timing{curve: curve{ease: b.th.EasingExit, dur: b.th.durationSlow()}}, colorEps)
+		// Anchor the fade to its actual wall-clock cutoff shifted into the
+		// presentation clock domain so the first fade frame does not jump ahead.
+		var tm timing
+		tm.ease = b.th.EasingExit
+		tm.dur = b.th.durationSlow()
+		s.fade.update(vec4{}, now.Add(s.deadline.Sub(wallNow)), tm, colorEps)
 		s.deadline = time.Time{}
 	}
 	s.held = held

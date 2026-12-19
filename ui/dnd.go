@@ -208,6 +208,7 @@ func axisEdgeVelocity(pos, start, size float32) float32 {
 }
 
 func (w *windowRuntime) updateAutoScroll(d *dndState, scrollY, scrollX *node, p Point) {
+	wasScrolling := d.scroll != "" || d.scrollX != ""
 	d.scroll, d.velocity = "", 0
 	d.scrollX, d.velocityX = "", 0
 	if scrollY != nil {
@@ -225,7 +226,11 @@ func (w *windowRuntime) updateAutoScroll(d *dndState, scrollY, scrollX *node, p 
 		}
 	}
 	if d.scroll != "" || d.scrollX != "" {
-		d.lastStep = w.now()
+		if !wasScrolling || d.lastStep.IsZero() {
+			d.lastStep = w.frameWallNow()
+		}
+	} else {
+		d.lastStep = time.Time{}
 	}
 }
 
@@ -378,8 +383,8 @@ func (w *windowRuntime) autoScroll() {
 	if d == nil || !d.active || (d.scroll == "" && d.scrollX == "") || w.presented == nil {
 		return
 	}
-	now := w.now()
-	dt := min(float32(now.Sub(d.lastStep).Seconds()), 0.05)
+	now := w.frameWallNow()
+	dt := clampf(float32(now.Sub(d.lastStep).Seconds()), 0, 0.05)
 	d.lastStep = now
 	w.stepDragAutoScroll(&d.scroll, d.velocity, dt, false)
 	w.stepDragAutoScroll(&d.scrollX, d.velocityX, dt, true)

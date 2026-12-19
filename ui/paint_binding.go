@@ -610,7 +610,7 @@ func (b *builder) evalPaintBindings(n *node, baseStyle *Style, dst *Style) (res 
 			if moving {
 				b.paintMoving = true
 			} else if !wakeAt.IsZero() {
-				b.f.noteDelayWake(wakeAt)
+				b.noteDelayWake(wakeAt)
 			}
 			curScale, curRot := dst.effectTransform()
 			if curScale != targetScale || curRot != targetRot {

@@ -498,6 +498,9 @@ func windowDelegateMethods() []objc.MethodDef {
 		{Cmd: sel("windowDidResize:"), Fn: windowIMP(func(w *window, _ objc.ID) { w.handleResize() })},
 		{Cmd: sel("windowDidChangeBackingProperties:"), Fn: windowIMP(func(w *window, _ objc.ID) { w.handleResize() })},
 		{Cmd: sel("windowDidChangeScreen:"), Fn: windowIMP(func(w *window, _ objc.ID) {
+			if w.live() && w.panel == nil {
+				w.pendingResetPrediction = true
+			}
 			if w.live() && w.panel == nil && !w.isFullScreenTransition() && w.phase != phaseInitializing {
 				if w.phase != phaseFullScreen {
 					w.applySizeLimits()

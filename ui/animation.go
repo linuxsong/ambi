@@ -1088,8 +1088,8 @@ func (b *builder) motionPass() {
 		}
 	}
 	for _, pc := range b.pendingColors {
-		if (f.delayWakeAt.IsZero() || pc.wakeAt.Before(f.delayWakeAt)) && f.onScreen(pc.n) {
-			f.delayWakeAt = pc.wakeAt
+		if f.onScreen(pc.n) {
+			b.noteDelayWake(pc.wakeAt)
 		}
 	}
 	if s := b.motionStage; s != nil {
@@ -1278,7 +1278,7 @@ func (b *builder) sampleMotion(prev *frame, still bool) {
 			if moving {
 				nodeWake = time.Time{}
 			}
-			f.setMotion(n, fx, prev, moving, nodeWake)
+			b.setMotion(n, fx, prev, moving, nodeWake)
 		}
 	}
 	if f.exiting != nil {
@@ -1296,12 +1296,13 @@ func (b *builder) sampleMotion(prev *frame, still bool) {
 			if k := motionScale(from); k != 1 {
 				fx.scale = k + (1-k)*p
 			}
-			f.setMotion(n, fx, prev, rs == channelMoving, wRet)
+			b.setMotion(n, fx, prev, rs == channelMoving, wRet)
 		}
 	}
 }
 
-func (f *frame) setMotion(n *node, fx motionFx, prev *frame, moving bool, wakeAt time.Time) {
+func (b *builder) setMotion(n *node, fx motionFx, prev *frame, moving bool, wakeAt time.Time) {
+	f := b.f
 	if f.motion == nil {
 		// Sized like the previous frame's: motion mostly goes on.
 		hint := 0
@@ -1315,8 +1316,8 @@ func (f *frame) setMotion(n *node, fx motionFx, prev *frame, moving bool, wakeAt
 		if !f.motionAnimating && f.onScreen(n) {
 			f.motionAnimating = true
 		}
-	} else if !wakeAt.IsZero() && (f.delayWakeAt.IsZero() || wakeAt.Before(f.delayWakeAt)) && f.onScreen(n) {
-		f.delayWakeAt = wakeAt
+	} else if !wakeAt.IsZero() && f.onScreen(n) {
+		b.noteDelayWake(wakeAt)
 	}
 }
 
@@ -1547,8 +1548,8 @@ func (b *builder) sampleGhost(g exitGhost) {
 		if !b.f.motionAnimating && !r.Intersect(clip).Empty() {
 			b.f.motionAnimating = true
 		}
-	} else if (b.f.delayWakeAt.IsZero() || g.ch.start.Before(b.f.delayWakeAt)) && !r.Intersect(clip).Empty() {
-		b.f.delayWakeAt = g.ch.start
+	} else if !r.Intersect(clip).Empty() {
+		b.noteDelayWake(g.ch.start)
 	}
 }
 
@@ -1733,8 +1734,11 @@ func (a *App) now() time.Time {
 
 // Now returns the frame clock (use it for custom animations). While a frame
 // is built it is the time the frame is expected on screen, the same for the
-// whole frame; elsewhere it is the current time. It does not go backwards.
-func (cx *Cx) Now() time.Time { return cx.frameTime() }
+// whole frame; elsewhere it is the monotonic wall clock. It does not go backwards.
+func (cx *Cx) Now() time.Time {
+	checkDerivedFrameTime(cx.w.app.values)
+	return cx.w.now()
+}
 
 // RequestAnimationFrame re-renders the current view at the next display
 // refresh; call it from Render while a custom animation is running.
@@ -1871,6 +1875,13 @@ func (w *windowRuntime) stepAnimation() {
 type pendingColorNode struct {
 	n      *node
 	wakeAt time.Time
+}
+
+func (b *builder) noteDelayWake(wakeAt time.Time) {
+	if wakeAt.IsZero() {
+		return
+	}
+	b.f.noteDelayWake(b.w.presentationToWall(wakeAt, b.now, b.w.frameWallNow()))
 }
 
 func (f *frame) noteDelayWake(at time.Time) {

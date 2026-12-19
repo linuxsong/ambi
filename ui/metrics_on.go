@@ -12,6 +12,7 @@ import (
 	"runtime/trace"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/gpu"
@@ -172,18 +173,24 @@ func (m *renderMetricsSubmit) applyAsyncPrepare(prepared renderMetricsSubmit) {
 	m.traceCtx = prepared.traceCtx
 }
 
+var nextMetricsSubmitID atomic.Uint64
+
+func (w *windowRuntime) metricsActive() bool {
+	return w != nil && (w.metricsState.recorder != nil || os.Getenv("AMBI_PRESENT_PROBE") != "")
+}
+
 func (w *windowRuntime) metricSubmissionWithID(submitID uint64) renderMetricsSubmit {
-	if w == nil || (w.metricsState.recorder == nil && os.Getenv("AMBI_PRESENT_PROBE") == "") {
+	if !w.metricsActive() {
 		return renderMetricsSubmit{}
 	}
 	return renderMetricsSubmit{submitID: submitID}
 }
 
 func (w *windowRuntime) metricSubmissionInit() renderMetricsSubmit {
-	if w == nil || (w.metricsState.recorder == nil && os.Getenv("AMBI_PRESENT_PROBE") == "") {
+	if !w.metricsActive() {
 		return renderMetricsSubmit{}
 	}
-	return renderMetricsSubmit{submitID: nextPresentationSubmitID.Add(1)}
+	return renderMetricsSubmit{submitID: nextMetricsSubmitID.Add(1)}
 }
 
 func (w *windowRuntime) metricRevokeSubmission(gen uint64, m renderMetricsSubmit, outcome renderOutcome) {

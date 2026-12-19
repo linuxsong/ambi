@@ -638,7 +638,7 @@ func TestThreadedRenderMultiWindowScheduling(t *testing.T) {
 	}
 
 	// 3. syncResize overrides both Target and starvation.
-	s3.pending.syncResize = true
+	s3.pending.setFlag(submitSyncResize, true)
 	if got := exec.pickNextSlotLocked(); got != s3 {
 		t.Fatalf("picked %s, want syncResize s3", got.window.id)
 	}
@@ -889,7 +889,7 @@ func BenchmarkThreadedFrameHandoff(b *testing.B) {
 				generation:  f.gen,
 				deviceEpoch: exec.deviceEpoch,
 				outcome:     renderPresented,
-				slotFreed:   true,
+				flags:       receiptSlotFreed,
 			})
 			exec.mu.Unlock()
 			app.post(exec.postDrain)
@@ -922,7 +922,7 @@ func BenchmarkThreadedFrameHandoff(b *testing.B) {
 				generation:  f.gen,
 				deviceEpoch: exec.deviceEpoch,
 				outcome:     renderPresented,
-				slotFreed:   true,
+				flags:       receiptSlotFreed,
 			})
 			exec.mu.Unlock()
 			if needWake {
@@ -3288,7 +3288,7 @@ func TestThreadedRenderHasFrameActiveOcclusionAndSyncResize(t *testing.T) {
 			exec.mu.Lock()
 			defer exec.mu.Unlock()
 			slot := exec.slots[h.w]
-			return slot != nil && slot.hasPending && slot.pending.syncResize
+			return slot != nil && slot.hasPending && slot.pending.syncResize()
 		})
 
 		select {
@@ -4161,7 +4161,7 @@ func TestThreadedRenderInitialConfigurePositiveAndNegativeControls(t *testing.T)
 					exec := app.executor.(*threadedRenderExecutor)
 					exec.mu.Lock()
 					exec.afterReceiptPushLocked = func(r renderReceipt) {
-						if r.surfaceReady && !sawReady.Swap(true) {
+						if r.surfaceReady() && !sawReady.Swap(true) {
 							cfgAtReady.Store(dev.cfgCount.Load())
 							slot := exec.slots[win.rt]
 							surfReady.Store(slot != nil && slot.surface != nil && !slot.configured)
@@ -4260,7 +4260,7 @@ func TestThreadedRenderInitialConfigurePositiveAndNegativeControls(t *testing.T)
 								exec := app.executor.(*threadedRenderExecutor)
 								exec.mu.Lock()
 								exec.afterReceiptPushLocked = func(r renderReceipt) {
-									if r.surfaceReady && !sawReady.Swap(true) {
+									if r.surfaceReady() && !sawReady.Swap(true) {
 										cfgAtReady.Store(dev.cfgCount.Load())
 										slot := exec.slots[win.rt]
 										surfReady.Store(slot != nil && slot.surface != nil && !slot.configured)

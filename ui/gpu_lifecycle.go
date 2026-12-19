@@ -248,13 +248,12 @@ func (a *App) beginWindowSurfaceOpen(w *windowRuntime, target platform.SurfaceTa
 	}
 	if err != nil {
 		receipt := renderReceipt{
-			window:            w,
-			surfaceGen:        gen,
-			deviceEpoch:       a.deviceEpoch,
-			outcome:           renderFailed,
-			deviceFailed:      a.gpu.failed(),
-			abandonedOverflow: a.backendAbandonedOverflow(),
-			err:               wrapGPUError(GPUStageSurface, err),
+			window:      w,
+			surfaceGen:  gen,
+			deviceEpoch: a.deviceEpoch,
+			outcome:     renderFailed,
+			flags:       failureReceiptFlags(a.gpu.failed(), a.backendAbandonedOverflow()),
+			err:         wrapGPUError(GPUStageSurface, err),
 		}
 		// Dispatch asynchronously through App.Post so inline mode shares the
 		// exact same Bootstrapping state machine as threaded mode (including
@@ -411,8 +410,8 @@ func isHealthySceneContentReceipt(a *App, receipt renderReceipt) bool {
 		return false
 	}
 	inline := a == nil || a.executor == nil || !a.executor.deferConfigure()
-	rawDeviceFailed := receipt.deviceFailed || (inline && a != nil && a.gpu != nil && a.gpu.failed())
-	abandonedOverflow := receipt.abandonedOverflow || (inline && a != nil && a.backendAbandonedOverflow())
+	rawDeviceFailed := receipt.deviceFailed() || (inline && a != nil && a.gpu != nil && a.gpu.failed())
+	abandonedOverflow := receipt.abandonedOverflow() || (inline && a != nil && a.backendAbandonedOverflow())
 	if rawDeviceFailed || abandonedOverflow {
 		return false
 	}
@@ -440,21 +439,21 @@ func (w *windowRuntime) handleRenderError(receipt renderReceipt) {
 		return
 	}
 	if isHealthySceneContentReceipt(a, receipt) {
-		if a.abandonedExhaustedFatal(nil, receipt.alreadyReported) {
+		if a.abandonedExhaustedFatal(nil, receipt.alreadyReported()) {
 			return
 		}
 		if receipt.surfaceGen != 0 && w.surfaceGen != 0 && receipt.surfaceGen != w.surfaceGen {
 			return
 		}
-		if !receipt.alreadyReported {
+		if !receipt.alreadyReported() {
 			a.reportError(receipt.err)
 		}
 		return
 	}
 
 	inline := a.executor == nil || !a.executor.deferConfigure()
-	rawDeviceFailed := receipt.deviceFailed || (inline && a.gpu != nil && a.gpu.failed())
-	abandonedOverflow := receipt.abandonedOverflow || (inline && a.backendAbandonedOverflow())
+	rawDeviceFailed := receipt.deviceFailed() || (inline && a.gpu != nil && a.gpu.failed())
+	abandonedOverflow := receipt.abandonedOverflow() || (inline && a.backendAbandonedOverflow())
 	defaultStage := GPUStageSurface
 	if rawDeviceFailed {
 		defaultStage = GPUStageDeviceLost
@@ -468,14 +467,14 @@ func (w *windowRuntime) handleRenderError(receipt renderReceipt) {
 		return
 	}
 
-	if a.abandonedExhaustedFatal(gpuErr, receipt.alreadyReported) {
+	if a.abandonedExhaustedFatal(gpuErr, receipt.alreadyReported()) {
 		return
 	}
 
 	// Bootstrapping state machine for platform-backed runs (desktop / tray first window).
 	if a.gpuState == gpuStateBootstrapping && a.plat != nil && w.surfaceState != surfaceNone {
 		if isGlobalStartupStage(gpuErr.Stage) {
-			a.triggerFatalGPU(gpuErr, receipt.alreadyReported)
+			a.triggerFatalGPU(gpuErr, receipt.alreadyReported())
 			return
 		}
 		w.surfaceState = surfaceFailed
@@ -486,17 +485,17 @@ func (w *windowRuntime) handleRenderError(receipt renderReceipt) {
 		if a.hasOtherOpeningOrReadyWindow(w) {
 			// Parallel multi-window startup: report this window's Surface error
 			// without killing healthy or still-opening sibling windows.
-			if !receipt.alreadyReported {
+			if !receipt.alreadyReported() {
 				a.reportError(gpuErr)
 			}
 			return
 		}
 		// All opening windows failed at Surface stage -> fatal startup failure.
-		a.triggerFatalGPU(gpuErr, receipt.alreadyReported)
+		a.triggerFatalGPU(gpuErr, receipt.alreadyReported())
 		return
 	}
 
-	if !receipt.alreadyReported {
+	if !receipt.alreadyReported() {
 		epoch := a.deviceEpoch
 		a.reportError(gpuErr)
 		if a.gpuState == gpuStateFatal || a.quitting || a.shutdownPending || a.deviceEpoch != epoch {
@@ -547,6 +546,7 @@ func (w *windowRuntime) scheduleSurfaceRecreate(cause *GPUError) {
 	w.surfaceState = surfaceRecovering
 	w.awaitingRecoveryPresent = true
 	w.stopSurfaceRetry()
+	w.frameSched.resetLink()
 	if a.executor != nil && a.executor.deferConfigure() {
 		w.offThreadSurface = false
 		if re, ok := a.executor.(surfaceRecreatingExecutor); ok {
@@ -633,13 +633,12 @@ func (w *windowRuntime) runSurfaceRecreate(scheduledGen uint64) {
 	}
 	if err != nil {
 		w.handleRenderError(renderReceipt{
-			window:            w,
-			surfaceGen:        scheduledGen,
-			deviceEpoch:       a.deviceEpoch,
-			outcome:           renderFailed,
-			deviceFailed:      a.gpu.failed(),
-			abandonedOverflow: a.backendAbandonedOverflow(),
-			err:               wrapGPUError(GPUStageSurface, err),
+			window:      w,
+			surfaceGen:  scheduledGen,
+			deviceEpoch: a.deviceEpoch,
+			outcome:     renderFailed,
+			flags:       failureReceiptFlags(a.gpu.failed(), a.backendAbandonedOverflow()),
+			err:         wrapGPUError(GPUStageSurface, err),
 		})
 		return
 	}
@@ -739,14 +738,14 @@ func (a *App) handleDeviceRecoveryFailure(receipt renderReceipt) {
 	}
 	a.gpuRecovering = false
 	defaultStage := GPUStageSurface
-	if receipt.deviceFailed {
+	if receipt.deviceFailed() {
 		defaultStage = GPUStageDeviceLost
 	}
 	gpuErr := wrapGPUError(defaultStage, receipt.err)
-	if a.abandonedExhaustedFatal(gpuErr, receipt.alreadyReported) {
+	if a.abandonedExhaustedFatal(gpuErr, receipt.alreadyReported()) {
 		return
 	}
-	if !receipt.alreadyReported {
+	if !receipt.alreadyReported() {
 		a.reportError(gpuErr)
 	}
 	if a.gpuState == gpuStateFatal || a.quitting || a.shutdownPending || !a.hasRecoverableRuntime() {
@@ -764,6 +763,7 @@ func (a *App) dispatchDeviceRecovery(opts gpuOpenOptions) {
 	recoveryEpoch := a.deviceEpoch
 	a.eachRuntime(func(w *windowRuntime) {
 		w.stopSurfaceRetry()
+		w.frameSched.resetLink()
 	})
 
 	if a.executor != nil && a.executor.deferConfigure() {

@@ -17,7 +17,7 @@ import (
 
 func profileBenchmark(*testing.B, *Headless) func() { return func() {} }
 
-func currentPresentationSubmitID() uint64 { return nextPresentationSubmitID.Load() }
+func currentPresentationSubmitID() uint64 { return uint64(nextPresentationSubmitSeq.Load()) }
 
 func enableMetricsForPresentationTest(*windowRuntime) {}
 
@@ -84,34 +84,27 @@ func TestDefaultBuildOmitsPresentationHotPathOverhead(t *testing.T) {
 	type submissionNoMetrics struct {
 		_ *windowRuntime             // window
 		_ uint64                     // generation
-		_ uint64                     // submitID
-		_ time.Duration              // acquireStallThreshold
 		_ *scene.Scene               // scene
 		_ []platform.HostSpec        // hosts
 		_ int                        // width
 		_ int                        // height
 		_ time.Time                  // target
-		_ bool                       // syncResize
-		_ bool                       // hasExitGhosts
-		_ bool                       // ownFrame
+		_ submitFlags                // flags (1 B)
+		_ uint8                      // padding (1 B)
+		_ uint16                     // acquireStall100us (2 B)
+		_ uint32                     // submitSeq (4 B)
 		_ time.Time                  // signal
 		_ platform.PresentationFrame // presentFrame
 	}
 	type receiptNoMetrics struct {
 		_ *windowRuntime             // window
 		_ uint64                     // generation
-		_ uint64                     // submitID
 		_ uint64                     // surfaceGen
 		_ uint64                     // deviceEpoch
 		_ renderOutcome              // outcome (1 B)
-		_ bool                       // surfaceReady
-		_ bool                       // ownFrame
-		_ bool                       // slotFreed
-		_ bool                       // deviceFailed
-		_ bool                       // abandonedOverflow
-		_ bool                       // alreadyReported
-		_ bool                       // windowClosed (outcome + 7 bools fill 8 B tightly)
-		_ bool                       // acquireStalled (no trailing bool padding byte existed)
+		_ uint8                      // padding (1 B)
+		_ receiptFlags               // flags (2 B)
+		_ uint32                     // submitSeq (4 B)
 		_ error                      // err
 		_ platform.PresentationFrame // presentFrame
 		_ func()                     // releaseDestroy
@@ -120,12 +113,12 @@ func TestDefaultBuildOmitsPresentationHotPathOverhead(t *testing.T) {
 		_ *image.RGBA                // shotImage
 		_ error                      // shotErr
 	}
-	if unsafe.Sizeof(renderSubmission{}) != unsafe.Sizeof(submissionNoMetrics{}) {
-		t.Fatalf("renderSubmission size = %d, want %d (zero diagnostic overhead)",
-			unsafe.Sizeof(renderSubmission{}), unsafe.Sizeof(submissionNoMetrics{}))
+	if got := unsafe.Sizeof(renderSubmission{}); got != 136 || got != unsafe.Sizeof(submissionNoMetrics{}) {
+		t.Fatalf("renderSubmission size = %d, want 136 (layout match %d)",
+			got, unsafe.Sizeof(submissionNoMetrics{}))
 	}
-	if unsafe.Sizeof(renderReceipt{}) != unsafe.Sizeof(receiptNoMetrics{}) {
-		t.Fatalf("renderReceipt size = %d, want %d (zero diagnostic overhead)",
-			unsafe.Sizeof(renderReceipt{}), unsafe.Sizeof(receiptNoMetrics{}))
+	if got := unsafe.Sizeof(renderReceipt{}); got != 120 || got != unsafe.Sizeof(receiptNoMetrics{}) {
+		t.Fatalf("renderReceipt size = %d, want 120 (layout match %d)",
+			got, unsafe.Sizeof(receiptNoMetrics{}))
 	}
 }

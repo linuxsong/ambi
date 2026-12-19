@@ -112,13 +112,14 @@ const (
 	causeValueSet                             // an observable write; the ID identifies the source within this process
 	causeDerived                              // a derived result changed
 	causeSystemPreferences                    // Render or Paint read a system preference source and it changed
+	causeWindowDisplay                        // Render or Paint read Window.DisplaySource or Cx.Display and it changed
 	causeCount
 )
 
 var causeNames = [causeCount]string{
 	"other", "new", "event", "action", "agent", "notify", "notify-view", "handle", "task", "animation",
 	"window-size", "window-state", "window-active", "scale", "direction", "theme", "title-bar", "menu-bar", "app", "window", "nil-output", "retry",
-	"owner", "scope", "uncached", "value-set", "derived", "system-preferences",
+	"owner", "scope", "uncached", "value-set", "derived", "system-preferences", "window-display",
 }
 
 func (c renderCause) String() string { return causeNames[c] }

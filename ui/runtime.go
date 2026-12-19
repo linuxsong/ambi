@@ -229,6 +229,7 @@ type windowRuntime struct {
 	preFullScreenState        WindowState
 	pendingInitialState       WindowState
 	placement                 string
+	env                       *windowEnvValues
 	onGeometryChange          func(*Cx)
 	onActiveChange            func(*Cx)
 	geometryDirty             bool
@@ -451,6 +452,7 @@ func newWindowRuntime(app *App, id string, opts WindowOptions, root View) *windo
 			}
 		}
 	}
+	w.env = newWindowEnvValues(app)
 	w.handle = &Window{rt: w}
 	w.needsFrame = true
 	return w

@@ -111,11 +111,15 @@ type App struct {
 	sysPrefsWatched  bool
 	startupTextScale float32
 	hcColors         platform.SystemHighContrastColors
-	sysPrefs         SystemPreferences
-	prefValues       *appPrefValues
-	onSysPrefs       func(SystemPreferences)
-	textScaleMin     float32
-	textScaleMax     float32
+	sysPrefs             SystemPreferences
+	prefValues           *appPrefValues
+	onSysPrefs           func(SystemPreferences)
+	textScaleMin         float32
+	textScaleMax         float32
+	displaysWatched      bool
+	displayRefreshQueued bool
+	displays             []DisplayInfo
+	onDisplaysChange     func([]DisplayInfo)
 
 	fonts             *text.FontSystem
 	gpu               gpuBackend
@@ -435,6 +439,7 @@ func runWithPlatformStartup(
 		app.watchSystemPreferences()
 		app.watchScrollbarPreference()
 		app.watchLocale()
+		app.watchDisplays()
 		if err := app.startAgent(os.Getenv("AMBI_AGENT")); err != nil {
 			app.reportError(err)
 		}
@@ -532,6 +537,7 @@ func (a *App) OpenWindow(opts WindowOptions, root View) *Window {
 			w.normalWidth, w.normalHeight = w.width, w.height
 			w.placement = ""
 		}
+		w.initDisplayFromPlatform()
 		if titleBar, ok := pw.(platform.TitleBarWindow); ok {
 			if _, standard := titleBar.(platform.StandardTitleBarWindow); standard || opts.TitleBar == TitleBarOverlay {
 				w.setTitleBar(titleBar)

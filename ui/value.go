@@ -269,7 +269,7 @@ func (s *valueSource) changedWithCause(cause renderCause) {
 func (s *valueSource) notifyChanged(cause renderCause) {
 	s.version++
 	id := ""
-	if frameMetricsEnabled && cause != causeWindowState && cause != causeWindowActive && cause != causeSystemPreferences {
+	if frameMetricsEnabled && cause != causeWindowState && cause != causeWindowActive && cause != causeSystemPreferences && cause != causeWindowDisplay {
 		id = valueCauseID(s)
 	}
 	if s.first != nil {
@@ -1090,4 +1090,5 @@ func (w *windowRuntime) closeValues() {
 	w.repaintBlocked = false
 	w.closeCanvasImages()
 	w.clearComponentLifecycleOnClose()
+	w.closeWindowEnv()
 }

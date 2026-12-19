@@ -265,6 +265,16 @@ func (h *platformHandler) Moved() {
 	h.rt().moved()
 }
 
+func (h *platformHandler) DisplayChanged(displayID string) {
+	if a, prev := h.enterPlatformUI(); a != nil {
+		defer a.leaveUIThread(prev)
+	}
+	if idleProbeEnabled {
+		idleProbeRecordExternal(idleExtSystemPref)
+	}
+	h.rt().handleDisplayChanged(displayID)
+}
+
 func (h *platformHandler) TitleBarChanged() {
 	if a, prev := h.enterPlatformUI(); a != nil {
 		defer a.leaveUIThread(prev)

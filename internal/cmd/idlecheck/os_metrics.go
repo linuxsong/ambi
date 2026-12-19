@@ -15,6 +15,8 @@ import (
 type threadOSMetrics struct {
 	Available                  bool    `json:"available"`
 	TID                        uint64  `json:"tid,omitempty"`
+	CPUAvailable               bool    `json:"cpu_available,omitempty"`
+	CPUSplitAvailable          bool    `json:"cpu_split_available,omitempty"`
 	UserMS                     float64 `json:"user_ms,omitempty"`
 	SysMS                      float64 `json:"sys_ms,omitempty"`
 	TotalMS                    float64 `json:"total_ms,omitempty"`
@@ -33,6 +35,7 @@ type threadOSMetrics struct {
 // include Go runtime background threads such as sysmon.
 type processOSMetrics struct {
 	Available                  bool    `json:"available"`
+	CPUAvailable               bool    `json:"cpu_available,omitempty"`
 	UserMS                     float64 `json:"user_ms,omitempty"`
 	SysMS                      float64 `json:"sys_ms,omitempty"`
 	TotalMS                    float64 `json:"total_ms,omitempty"`
@@ -93,8 +96,10 @@ type osThreadSample struct {
 	available       bool
 	tid             uint64
 	cpuAvailable    bool
+	cpuSplitAvail   bool
 	userCPU         time.Duration
 	sysCPU          time.Duration
+	totalCPU        time.Duration
 	cyclesAvailable bool
 	cycles          uint64
 	cswAvailable    bool
@@ -132,6 +137,33 @@ func subDurationClamp(start, end time.Duration) time.Duration {
 	return 0
 }
 
+// filetimeDuration converts an unsigned Windows FILETIME duration (100 ns
+// ticks, as returned by GetProcessTimes/GetThreadTimes) to time.Duration,
+// saturating at math.MaxInt64 instead of overflowing or applying the 1601
+// epoch offset used for wall-clock timestamps.
+func filetimeDuration(low, high uint32) time.Duration {
+	ticks := (uint64(high) << 32) | uint64(low)
+	if ticks > math.MaxInt64/100 {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(ticks * 100)
+}
+
+const (
+	linuxMaxThreadClockTID = 1 << 29
+	linuxCPUClockPerThread = 4 // CPUCLOCK_PERTHREAD_MASK
+	linuxCPUClockSched     = 2 // CPUCLOCK_SCHED
+)
+
+// makeLinuxThreadCPUClock encodes the stable Linux kernel clockid_t for
+// per-thread CPU time (MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)).
+func makeLinuxThreadCPUClock(tid uint64) (int32, bool) {
+	if tid == 0 || tid >= linuxMaxThreadClockTID {
+		return 0, false
+	}
+	return int32((^uint32(tid))<<3) | (linuxCPUClockPerThread | linuxCPUClockSched), true
+}
+
 func diffContextSwitches(startVol, endVol, startInvol, endInvol uint64, hasTotal32 bool, start32, end32 uint32, hasTotal64 bool, start64, end64 uint64) (vol, invol, total uint64) {
 	vol = subUint64Clamp(startVol, endVol)
 	invol = subUint64Clamp(startInvol, endInvol)
@@ -161,6 +193,7 @@ func computeProcessOSMetrics(start, end osProcessSample) processOSMetrics {
 	if start.cpuAvailable && end.cpuAvailable {
 		user := subDurationClamp(start.userCPU, end.userCPU)
 		sys := subDurationClamp(start.sysCPU, end.sysCPU)
+		out.CPUAvailable = true
 		out.UserMS = msOf(user)
 		out.SysMS = msOf(sys)
 		out.TotalMS = msOf(user + sys)
@@ -203,11 +236,17 @@ func computeThreadOSMetrics(start, end osThreadSample) threadOSMetrics {
 	}
 	out.Available = true
 	if start.cpuAvailable && end.cpuAvailable {
-		user := subDurationClamp(start.userCPU, end.userCPU)
-		sys := subDurationClamp(start.sysCPU, end.sysCPU)
-		out.UserMS = msOf(user)
-		out.SysMS = msOf(sys)
-		out.TotalMS = msOf(user + sys)
+		out.CPUAvailable = true
+		if start.cpuSplitAvail && end.cpuSplitAvail {
+			user := subDurationClamp(start.userCPU, end.userCPU)
+			sys := subDurationClamp(start.sysCPU, end.sysCPU)
+			out.CPUSplitAvailable = true
+			out.UserMS = msOf(user)
+			out.SysMS = msOf(sys)
+			out.TotalMS = msOf(user + sys)
+		} else {
+			out.TotalMS = msOf(subDurationClamp(start.totalCPU, end.totalCPU))
+		}
 	}
 	if start.cyclesAvailable && end.cyclesAvailable {
 		out.CyclesAvailable = true
@@ -259,8 +298,8 @@ func computeOSMetricsReport(cfg config, windowNano int64, start, end osSample) o
 		return rep
 	}
 	cpuLimitMS := rep.ThreadCPUWarnMS
-	if (rep.UIThread.Available && rep.UIThread.TotalMS > cpuLimitMS) ||
-		(rep.RenderThread.Available && rep.RenderThread.TotalMS > cpuLimitMS) {
+	if (rep.UIThread.CPUAvailable && rep.UIThread.TotalMS > cpuLimitMS) ||
+		(rep.RenderThread.CPUAvailable && rep.RenderThread.TotalMS > cpuLimitMS) {
 		rep.ThreadCPUWarn = true
 	}
 	if cswThresh > 0 {
@@ -448,8 +487,10 @@ func writeOSMetricsReport(w io.Writer, m osMetricsReport) {
 	}
 	p := m.Process
 	if p.Available {
-		fmt.Fprintf(w, "  os.process[%s]: cpu=%.3f ms (user %.3f, sys %.3f)",
-			m.Platform, p.TotalMS, p.UserMS, p.SysMS)
+		fmt.Fprintf(w, "  os.process[%s]:", m.Platform)
+		if p.CPUAvailable {
+			fmt.Fprintf(w, " cpu=%.3f ms (user %.3f, sys %.3f)", p.TotalMS, p.UserMS, p.SysMS)
+		}
 		if p.WakeupsAvailable {
 			fmt.Fprintf(w, " pkg_idle_wkups=%d intr_wkups=%d timer_bin1=%d timer_bin2=%d",
 				p.PkgIdleWakeups, p.InterruptWakeups, p.TimerWakeupsBin1, p.TimerWakeupsBin2)
@@ -480,8 +521,14 @@ func writeThreadOSMetricsLine(w io.Writer, label string, tm threadOSMetrics) {
 		}
 		return
 	}
-	fmt.Fprintf(w, "  %s[tid=%d]: cpu=%.3f ms (user %.3f, sys %.3f)",
-		label, tm.TID, tm.TotalMS, tm.UserMS, tm.SysMS)
+	fmt.Fprintf(w, "  %s[tid=%d]:", label, tm.TID)
+	if tm.CPUAvailable {
+		if tm.CPUSplitAvailable {
+			fmt.Fprintf(w, " cpu=%.3f ms (user %.3f, sys %.3f)", tm.TotalMS, tm.UserMS, tm.SysMS)
+		} else {
+			fmt.Fprintf(w, " cpu=%.3f ms", tm.TotalMS)
+		}
+	}
 	if tm.ContextSwitchesAvailable {
 		fmt.Fprintf(w, " csw=%d (vol %d, invol %d)",
 			tm.TotalContextSwitches, tm.VoluntaryContextSwitches, tm.InvoluntaryContextSwitches)

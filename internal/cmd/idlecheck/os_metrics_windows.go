@@ -4,7 +4,7 @@ package main
 
 import (
 	"os"
-	"time"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -38,35 +38,15 @@ type osSampler struct {
 	renderHandle windows.Handle
 	renderErr    string
 
-	hasThreadTimes  bool
-	hasProcCycles   bool
-	hasThreadCycles bool
-	hasNtQuery      bool
-	ntBuf           []byte
+	addrGetThreadTimes     uintptr
+	addrQueryProcessCycles uintptr
+	addrQueryThreadCycles  uintptr
+	addrNtQuerySystemInfo  uintptr
+	ntBuf                  []byte
 
-	// Preallocated scratch storage keeps out-of-window Win32 calls allocation-free.
-	args       [5]uintptr
 	ftScratch  [4]windows.Filetime
 	u64Scratch uint64
 	u32Scratch uint32
-}
-
-func (s *osSampler) call2(proc *windows.LazyProc, a0, a1 uintptr) (uintptr, error) {
-	s.args[0], s.args[1] = a0, a1
-	r1, _, err := proc.Call(s.args[:2]...)
-	return r1, err
-}
-
-func (s *osSampler) call4(proc *windows.LazyProc, a0, a1, a2, a3 uintptr) (uintptr, error) {
-	s.args[0], s.args[1], s.args[2], s.args[3] = a0, a1, a2, a3
-	r1, _, err := proc.Call(s.args[:4]...)
-	return r1, err
-}
-
-func (s *osSampler) call5(proc *windows.LazyProc, a0, a1, a2, a3, a4 uintptr) (uintptr, error) {
-	s.args[0], s.args[1], s.args[2], s.args[3], s.args[4] = a0, a1, a2, a3, a4
-	r1, _, err := proc.Call(s.args[:5]...)
-	return r1, err
 }
 
 func (s *osSampler) warm() {
@@ -77,20 +57,24 @@ func (s *osSampler) warm() {
 	s.pid = uint64(os.Getpid())
 
 	// Warm documented Win32 APIs before entering the idle window.
-	var created, exited, kernel, user windows.Filetime
-	_ = windows.GetProcessTimes(windows.CurrentProcess(), &created, &exited, &kernel, &user)
+	_ = windows.GetProcessTimes(windows.CurrentProcess(), &s.ftScratch[0], &s.ftScratch[1], &s.ftScratch[2], &s.ftScratch[3])
 
-	s.hasThreadTimes = procGetThreadTimes.Find() == nil
-	s.hasProcCycles = procQueryProcessCycles.Find() == nil
-	s.hasThreadCycles = procQueryThreadCycles.Find() == nil
-	if s.hasProcCycles {
+	if procGetThreadTimes.Find() == nil {
+		s.addrGetThreadTimes = procGetThreadTimes.Addr()
+	}
+	if procQueryProcessCycles.Find() == nil {
+		s.addrQueryProcessCycles = procQueryProcessCycles.Addr()
 		s.u64Scratch = 0
-		_, _ = s.call2(procQueryProcessCycles, uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&s.u64Scratch)))
+		_, _, _ = syscall.SyscallN(s.addrQueryProcessCycles, uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&s.u64Scratch)))
+	}
+	if procQueryThreadCycles.Find() == nil {
+		s.addrQueryThreadCycles = procQueryThreadCycles.Addr()
 	}
 
-	// Optional undocumented diagnostic; gracefully disabled if unavailable.
-	if procNtQuerySystemInfo.Find() == nil {
-		s.hasNtQuery = true
+	// Optional undocumented diagnostic; only enabled on 64-bit targets where
+	// SYSTEM_PROCESS_INFORMATION / SYSTEM_THREAD_INFORMATION offsets match.
+	if unsafe.Sizeof(uintptr(0)) == 8 && procNtQuerySystemInfo.Find() == nil {
+		s.addrNtQuerySystemInfo = procNtQuerySystemInfo.Addr()
 		s.ntBuf = make([]byte, winInitialNTQueryBufferBytes)
 		_, _ = s.queryOptionalContextSwitches()
 	}
@@ -152,12 +136,12 @@ func (s *osSampler) sampleProcess(cswSnap winSystemCswSnapshot, cswOK bool) osPr
 	if err := windows.GetProcessTimes(windows.CurrentProcess(), &s.ftScratch[0], &s.ftScratch[1], &s.ftScratch[2], &s.ftScratch[3]); err == nil {
 		out.available = true
 		out.cpuAvailable = true
-		out.userCPU = time.Duration(s.ftScratch[3].Nanoseconds())
-		out.sysCPU = time.Duration(s.ftScratch[2].Nanoseconds())
+		out.userCPU = filetimeDuration(s.ftScratch[3].LowDateTime, s.ftScratch[3].HighDateTime)
+		out.sysCPU = filetimeDuration(s.ftScratch[2].LowDateTime, s.ftScratch[2].HighDateTime)
 	}
-	if s.hasProcCycles {
+	if s.addrQueryProcessCycles != 0 {
 		s.u64Scratch = 0
-		r1, _ := s.call2(procQueryProcessCycles, uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&s.u64Scratch)))
+		r1, _, _ := syscall.SyscallN(s.addrQueryProcessCycles, uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&s.u64Scratch)))
 		if r1 != 0 {
 			out.available = true
 			out.cyclesAvailable = true
@@ -197,9 +181,9 @@ func (s *osSampler) sampleThread(tid uint64, handle windows.Handle, openErr stri
 }
 
 func (s *osSampler) sampleThreadWin32(handle windows.Handle, out *osThreadSample) {
-	if s.hasThreadTimes {
-		r1, err := s.call5(
-			procGetThreadTimes,
+	if s.addrGetThreadTimes != 0 {
+		r1, _, err := syscall.SyscallN(
+			s.addrGetThreadTimes,
 			uintptr(handle),
 			uintptr(unsafe.Pointer(&s.ftScratch[0])),
 			uintptr(unsafe.Pointer(&s.ftScratch[1])),
@@ -209,15 +193,16 @@ func (s *osSampler) sampleThreadWin32(handle windows.Handle, out *osThreadSample
 		if r1 != 0 {
 			out.available = true
 			out.cpuAvailable = true
-			out.userCPU = time.Duration(s.ftScratch[3].Nanoseconds())
-			out.sysCPU = time.Duration(s.ftScratch[2].Nanoseconds())
-		} else if out.err == "" && err != nil {
+			out.cpuSplitAvail = true
+			out.userCPU = filetimeDuration(s.ftScratch[3].LowDateTime, s.ftScratch[3].HighDateTime)
+			out.sysCPU = filetimeDuration(s.ftScratch[2].LowDateTime, s.ftScratch[2].HighDateTime)
+		} else if out.err == "" && err != 0 {
 			out.err = err.Error()
 		}
 	}
-	if s.hasThreadCycles {
+	if s.addrQueryThreadCycles != 0 {
 		s.u64Scratch = 0
-		r1, _ := s.call2(procQueryThreadCycles, uintptr(handle), uintptr(unsafe.Pointer(&s.u64Scratch)))
+		r1, _, _ := syscall.SyscallN(s.addrQueryThreadCycles, uintptr(handle), uintptr(unsafe.Pointer(&s.u64Scratch)))
 		if r1 != 0 {
 			out.available = true
 			out.cyclesAvailable = true
@@ -227,13 +212,13 @@ func (s *osSampler) sampleThreadWin32(handle windows.Handle, out *osThreadSample
 }
 
 func (s *osSampler) queryOptionalContextSwitches() (winSystemCswSnapshot, bool) {
-	if !s.hasNtQuery || len(s.ntBuf) == 0 {
+	if unsafe.Sizeof(uintptr(0)) != 8 || s.addrNtQuerySystemInfo == 0 || len(s.ntBuf) == 0 {
 		return winSystemCswSnapshot{}, false
 	}
 	for range winMaxNTQueryRetries {
 		s.u32Scratch = 0
-		r1, _ := s.call4(
-			procNtQuerySystemInfo,
+		r1, _, _ := syscall.SyscallN(
+			s.addrNtQuerySystemInfo,
 			winSystemProcessInformation,
 			uintptr(unsafe.Pointer(&s.ntBuf[0])),
 			uintptr(len(s.ntBuf)),

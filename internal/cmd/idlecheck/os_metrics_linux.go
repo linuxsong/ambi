@@ -70,8 +70,26 @@ func (s *osSampler) sampleThread(tid uint64) osThreadSample {
 	}
 	out := osThreadSample{
 		tid:    tid,
-		source: "/proc/self/task/status",
+		source: "/proc/self/task/status+clock_gettime",
 	}
+	s.sampleThreadContextSwitches(tid, &out)
+	if clk, ok := makeLinuxThreadCPUClock(tid); ok {
+		var ts unix.Timespec
+		if err := unix.ClockGettime(clk, &ts); err == nil {
+			out.available = true
+			out.cpuAvailable = true
+			out.totalCPU = time.Duration(ts.Sec)*time.Second + time.Duration(ts.Nsec)
+		}
+	}
+	if out.cswAvailable && !out.cpuAvailable {
+		out.source = "/proc/self/task/status"
+	} else if !out.cswAvailable && out.cpuAvailable {
+		out.source = "clock_gettime"
+	}
+	return out
+}
+
+func (s *osSampler) sampleThreadContextSwitches(tid uint64, out *osThreadSample) {
 	path := formatProcTaskStatusPath(s.pathBuf[:0], tid)
 	dirfd := unix.AT_FDCWD
 	fd, _, errno := unix.Syscall6(
@@ -84,24 +102,23 @@ func (s *osSampler) sampleThread(tid uint64) osThreadSample {
 	runtime.KeepAlive(s)
 	if errno != 0 {
 		out.err = errno.Error()
-		return out
+		return
 	}
 	n, err := readAllIntoBuffer(int(fd), s.readBuf[:])
 	_ = unix.Close(int(fd))
 	if err != nil {
 		out.err = err.Error()
-		return out
+		return
 	}
 	vol, invol, ok := parseLinuxProcTaskStatus(s.readBuf[:n])
 	if !ok {
 		out.err = "missing ctxt_switches fields in /proc task status"
-		return out
+		return
 	}
 	out.available = true
 	out.cswAvailable = true
 	out.voluntaryCsw = vol
 	out.involuntaryCsw = invol
-	return out
 }
 
 func readAllIntoBuffer(fd int, buf []byte) (int, error) {

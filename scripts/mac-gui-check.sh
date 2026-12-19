@@ -57,6 +57,7 @@ accesskit_tests="^($accesskit_list)$"
 (cd internal/platform/darwin && AMBI_ACCESSKIT=0 "$bin" -test.v -test.skip "$accesskit_tests") || exit 1
 if [[ $accesskit_missing -eq 0 ]]; then
   (cd internal/platform/darwin && "$bin" -test.v -test.run "$accesskit_tests") || exit 1
+  go test -tags ambi_metrics -count=1 ./internal/platform/darwin -run '^TestAccessKitExternalEventNotification$' || exit 1
 fi
 # On a desktop, outside events can disturb the idle-window check; its subtests
 # then skip, and this script reports attention (exit 2) instead of a pass.

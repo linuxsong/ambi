@@ -517,12 +517,56 @@ func TestIdleProbeRecordsPlatformFilteredExternalEvents(t *testing.T) {
 
 func TestIdleProbeAppStateReportsThreadIDs(t *testing.T) {
 	resetIdleProbeForTest(t)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	app, _ := newIdleProbeSurfaceWindow(t)
-	st := idleProbeAppState(app)
-	if (runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows") && st.UIThreadID == 0 {
-		t.Fatalf("idleProbeAppState reported UIThreadID=0 on %s", runtime.GOOS)
+	exec, ok := app.executor.(*threadedRenderExecutor)
+	if !ok {
+		t.Fatalf("expected *threadedRenderExecutor, got %T", app.executor)
 	}
-	if st.ExecutorMode == "inline" && st.RenderThreadID != 0 {
-		t.Fatalf("inline executor reported non-zero RenderThreadID=%d", st.RenderThreadID)
+	started := make(chan struct{})
+	exec.onRenderThreadStart = func() { close(started) }
+	exec.mu.Lock()
+	exec.startLocked()
+	exec.mu.Unlock()
+	<-started
+
+	desktop := runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows"
+	st := idleProbeAppState(app)
+	if st.ExecutorMode != "threaded" {
+		t.Fatalf("ExecutorMode = %q, want threaded", st.ExecutorMode)
+	}
+	if desktop {
+		if st.UIThreadID == 0 || st.RenderThreadID == 0 || st.RenderThreadID == st.UIThreadID {
+			t.Fatalf("threaded thread IDs = (ui=%d, render=%d), want distinct non-zero IDs on %s",
+				st.UIThreadID, st.RenderThreadID, runtime.GOOS)
+		}
+	}
+
+	exec.shutdown(nil)
+	if after := idleProbeAppState(app); after.RenderThreadID != 0 {
+		t.Fatalf("after threaded shutdown RenderThreadID = %d, want 0", after.RenderThreadID)
+	}
+
+	// Verify CAS clear does not clobber a different render thread ID.
+	const sentinelTID uint64 = 0x12345678
+	idleProbeSetRenderThreadID(sentinelTID)
+	idleProbeClearRenderThreadID(sentinelTID + 1)
+	if got := idleProbe.renderThreadID.Load(); got != sentinelTID {
+		t.Fatalf("CAS clear with mismatched TID changed renderThreadID to %d, want %d", got, sentinelTID)
+	}
+	idleProbeClearRenderThreadID(sentinelTID)
+	if got := idleProbe.renderThreadID.Load(); got != 0 {
+		t.Fatalf("CAS clear with matching TID left renderThreadID = %d, want 0", got)
+	}
+
+	app.executor = inlineRenderExecutor{}
+	inlineSt := idleProbeAppState(app)
+	if inlineSt.ExecutorMode != "inline" || inlineSt.RenderThreadID != 0 {
+		t.Fatalf("inline state = %+v, want ExecutorMode=inline and RenderThreadID=0", inlineSt)
+	}
+	if desktop && inlineSt.UIThreadID == 0 {
+		t.Fatalf("inline state reported UIThreadID=0 on %s", runtime.GOOS)
 	}
 }

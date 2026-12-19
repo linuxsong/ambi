@@ -228,6 +228,46 @@ func TestUnsignedDeltaHelpers(t *testing.T) {
 	}
 }
 
+func TestFiletimeDuration(t *testing.T) {
+	const maxTicks = uint64(math.MaxInt64 / 100)
+	const overflowTicks = maxTicks + 1
+	for _, tc := range []struct {
+		name string
+		low  uint32
+		high uint32
+		want time.Duration
+	}{
+		{name: "zero", low: 0, high: 0, want: 0},
+		{name: "normal 15.625ms", low: 156250, high: 0, want: 156250 * 100 * time.Nanosecond},
+		{name: "high word non-zero", low: 5, high: 1, want: time.Duration(((uint64(1) << 32) | 5) * 100)},
+		{name: "exact max int64 ticks", low: uint32(maxTicks & 0xffffffff), high: uint32(maxTicks >> 32), want: time.Duration(maxTicks * 100)},
+		{name: "one tick over saturates", low: uint32(overflowTicks & 0xffffffff), high: uint32(overflowTicks >> 32), want: time.Duration(math.MaxInt64)},
+		{name: "max uint64 saturates", low: math.MaxUint32, high: math.MaxUint32, want: time.Duration(math.MaxInt64)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := filetimeDuration(tc.low, tc.high); got != tc.want {
+				t.Fatalf("filetimeDuration(%#x, %#x) = %v, want %v", tc.low, tc.high, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMakeLinuxThreadCPUClock(t *testing.T) {
+	if _, ok := makeLinuxThreadCPUClock(0); ok {
+		t.Fatal("expected tid=0 rejected")
+	}
+	if _, ok := makeLinuxThreadCPUClock(1 << 29); ok {
+		t.Fatal("expected tid=1<<29 rejected")
+	}
+	clk, ok := makeLinuxThreadCPUClock(1)
+	if !ok || clk != -10 {
+		t.Fatalf("makeLinuxThreadCPUClock(1) = (%d, %v), want (-10, true)", clk, ok)
+	}
+	if _, ok := makeLinuxThreadCPUClock((1 << 29) - 1); !ok {
+		t.Fatal("expected max valid tid accepted")
+	}
+}
+
 func TestComputeOSMetricsReportSeparatesProcessAndThreads(t *testing.T) {
 	cfg := config{
 		threadCPUWarnPer10s: 10 * time.Millisecond,
@@ -256,24 +296,26 @@ func TestComputeOSMetricsReportSeparatesProcessAndThreads(t *testing.T) {
 			source:          "proc_pid_rusage+task_info+getrusage",
 		},
 		uiThread: osThreadSample{
-			available:    true,
-			tid:          1001,
-			cpuAvailable: true,
-			userCPU:      12 * time.Millisecond,
-			sysCPU:       3 * time.Millisecond,
-			cswAvailable: true,
-			voluntaryCsw: 20,
-			source:       "thread",
+			available:     true,
+			tid:           1001,
+			cpuAvailable:  true,
+			cpuSplitAvail: true,
+			userCPU:       12 * time.Millisecond,
+			sysCPU:        3 * time.Millisecond,
+			cswAvailable:  true,
+			voluntaryCsw:  20,
+			source:        "thread",
 		},
 		renderThread: osThreadSample{
-			available:    true,
-			tid:          1002,
-			cpuAvailable: true,
-			userCPU:      8 * time.Millisecond,
-			sysCPU:       2 * time.Millisecond,
-			cswAvailable: true,
-			voluntaryCsw: 10,
-			source:       "thread",
+			available:     true,
+			tid:           1002,
+			cpuAvailable:  true,
+			cpuSplitAvail: true,
+			userCPU:       8 * time.Millisecond,
+			sysCPU:        2 * time.Millisecond,
+			cswAvailable:  true,
+			voluntaryCsw:  10,
+			source:        "thread",
 		},
 	}
 	end := start
@@ -334,5 +376,73 @@ func TestComputeOSMetricsReportSeparatesProcessAndThreads(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Errorf("formatted report missing %q:\n%s", want, s)
 		}
+	}
+}
+
+func TestThreadCPUAvailabilityThreeStates(t *testing.T) {
+	cfg := config{
+		threadCPUWarnPer10s: 5 * time.Millisecond,
+		threadCswWarnPer10s: 20,
+	}
+
+	// 1. CPU unavailable: cpu= omitted from text output and ThreadCPUWarn stays false.
+	sNoCPU := osSample{
+		available: true,
+		platform:  "linux",
+		process:   osProcessSample{available: true, cswAvailable: true, voluntaryCsw: 10},
+		uiThread:  osThreadSample{available: true, tid: 10, cswAvailable: true, voluntaryCsw: 1},
+	}
+	eNoCPU := sNoCPU
+	eNoCPU.process.voluntaryCsw = 20
+	eNoCPU.uiThread.voluntaryCsw = 2
+	repNoCPU := computeOSMetricsReport(cfg, int64(10*time.Second), sNoCPU, eNoCPU)
+	if repNoCPU.Process.CPUAvailable || repNoCPU.UIThread.CPUAvailable || repNoCPU.UIThread.CPUSplitAvailable || repNoCPU.ThreadCPUWarn {
+		t.Fatalf("unexpected CPU availability/warn when CPU was not sampled: %+v", repNoCPU)
+	}
+	var bufNoCPU bytes.Buffer
+	writeOSMetricsReport(&bufNoCPU, repNoCPU)
+	if strings.Contains(bufNoCPU.String(), "cpu=") {
+		t.Fatalf("expected cpu= omitted when CPUAvailable=false, got:\n%s", bufNoCPU.String())
+	}
+
+	// 2. Total-only thread CPU (Linux clock_gettime): CPUAvailable=true, CPUSplitAvailable=false.
+	sTotal := osSample{
+		available: true,
+		platform:  "linux",
+		process:   osProcessSample{available: true, cpuAvailable: true, userCPU: time.Millisecond},
+		uiThread:  osThreadSample{available: true, tid: 11, cpuAvailable: true, totalCPU: 2 * time.Millisecond},
+	}
+	eTotal := sTotal
+	eTotal.process.userCPU = 3 * time.Millisecond
+	eTotal.uiThread.totalCPU = 9 * time.Millisecond
+	repTotal := computeOSMetricsReport(cfg, int64(10*time.Second), sTotal, eTotal)
+	if !repTotal.UIThread.CPUAvailable || repTotal.UIThread.CPUSplitAvailable || repTotal.UIThread.TotalMS != 7 || !repTotal.ThreadCPUWarn {
+		t.Fatalf("unexpected total-only thread CPU report: %+v", repTotal)
+	}
+	var bufTotal bytes.Buffer
+	writeOSMetricsReport(&bufTotal, repTotal)
+	outTotal := bufTotal.String()
+	if !strings.Contains(outTotal, "os.ui_thread[tid=11]: cpu=7.000 ms\n") || strings.Contains(outTotal, "os.ui_thread[tid=11]: cpu=7.000 ms (user") {
+		t.Fatalf("unexpected total-only formatting:\n%s", outTotal)
+	}
+
+	// 3. Split thread CPU (Darwin/Windows): CPUAvailable=true, CPUSplitAvailable=true.
+	sSplit := osSample{
+		available: true,
+		platform:  "darwin",
+		process:   osProcessSample{available: true, cpuAvailable: true},
+		uiThread:  osThreadSample{available: true, tid: 12, cpuAvailable: true, cpuSplitAvail: true, userCPU: time.Millisecond, sysCPU: time.Millisecond},
+	}
+	eSplit := sSplit
+	eSplit.uiThread.userCPU = 3 * time.Millisecond
+	eSplit.uiThread.sysCPU = 2 * time.Millisecond
+	repSplit := computeOSMetricsReport(cfg, int64(10*time.Second), sSplit, eSplit)
+	if !repSplit.UIThread.CPUAvailable || !repSplit.UIThread.CPUSplitAvailable || repSplit.UIThread.UserMS != 2 || repSplit.UIThread.SysMS != 1 || repSplit.UIThread.TotalMS != 3 {
+		t.Fatalf("unexpected split thread CPU report: %+v", repSplit)
+	}
+	var bufSplit bytes.Buffer
+	writeOSMetricsReport(&bufSplit, repSplit)
+	if !strings.Contains(bufSplit.String(), "os.ui_thread[tid=12]: cpu=3.000 ms (user 2.000, sys 1.000)") {
+		t.Fatalf("unexpected split formatting:\n%s", bufSplit.String())
 	}
 }

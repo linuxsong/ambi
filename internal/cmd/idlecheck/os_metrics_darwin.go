@@ -5,7 +5,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"runtime"
 	"time"
 	"unsafe"
 
@@ -75,35 +74,12 @@ type osSampler struct {
 	symProcPIDInfo   uintptr
 	symTaskInfo      uintptr
 
-	// Preallocated scratch structs keep SyscallN calls zero-allocation.
-	args          [6]uintptr
 	ruScratch     unix.Rusage
 	riScratch     darwinRusageInfoV4Struct
 	evScratch     darwinTaskEventsInfoStruct
 	pwScratch     darwinTaskPowerInfoStruct
 	threadScratch darwinProcThreadInfo
 	countScratch  uint32
-}
-
-func (s *osSampler) call3(sym, a0, a1, a2 uintptr) uintptr {
-	s.args[0], s.args[1], s.args[2] = a0, a1, a2
-	r1, _, _ := purego.SyscallN(sym, s.args[:3]...)
-	runtime.KeepAlive(s)
-	return r1
-}
-
-func (s *osSampler) call4(sym, a0, a1, a2, a3 uintptr) uintptr {
-	s.args[0], s.args[1], s.args[2], s.args[3] = a0, a1, a2, a3
-	r1, _, _ := purego.SyscallN(sym, s.args[:4]...)
-	runtime.KeepAlive(s)
-	return r1
-}
-
-func (s *osSampler) call5(sym, a0, a1, a2, a3, a4 uintptr) uintptr {
-	s.args[0], s.args[1], s.args[2], s.args[3], s.args[4] = a0, a1, a2, a3, a4
-	r1, _, _ := purego.SyscallN(sym, s.args[:5]...)
-	runtime.KeepAlive(s)
-	return r1
 }
 
 func (s *osSampler) warm() {
@@ -182,7 +158,7 @@ func (s *osSampler) sampleProcess() osProcessSample {
 
 	if s.symProcPIDRusage != 0 {
 		s.riScratch = darwinRusageInfoV4Struct{}
-		rc := s.call3(
+		rc, _, _ := purego.SyscallN(
 			s.symProcPIDRusage,
 			uintptr(s.pid),
 			uintptr(darwinRusageInfoV4),
@@ -203,7 +179,7 @@ func (s *osSampler) sampleProcess() osProcessSample {
 	if s.symTaskInfo != 0 && s.taskSelf != 0 {
 		s.evScratch = darwinTaskEventsInfoStruct{}
 		s.countScratch = darwinTaskEventsCount
-		kr := s.call4(
+		kr, _, _ := purego.SyscallN(
 			s.symTaskInfo,
 			uintptr(s.taskSelf),
 			uintptr(darwinTaskEventsInfo),
@@ -218,7 +194,7 @@ func (s *osSampler) sampleProcess() osProcessSample {
 		}
 		s.pwScratch = darwinTaskPowerInfoStruct{}
 		s.countScratch = darwinTaskPowerInfoCount
-		kr = s.call4(
+		kr, _, _ = purego.SyscallN(
 			s.symTaskInfo,
 			uintptr(s.taskSelf),
 			uintptr(darwinTaskPowerInfo),
@@ -253,7 +229,7 @@ func (s *osSampler) sampleThread(tid uint64) osThreadSample {
 	}
 	s.threadScratch = darwinProcThreadInfo{}
 	size := int32(unsafe.Sizeof(s.threadScratch))
-	got := s.call5(
+	got, _, _ := purego.SyscallN(
 		s.symProcPIDInfo,
 		uintptr(s.pid),
 		uintptr(darwinProcPIDThreadID64),
@@ -267,6 +243,7 @@ func (s *osSampler) sampleThread(tid uint64) osThreadSample {
 	}
 	out.available = true
 	out.cpuAvailable = true
+	out.cpuSplitAvail = true
 	out.userCPU = time.Duration(s.threadScratch.userTime)
 	out.sysCPU = time.Duration(s.threadScratch.systemTime)
 	return out

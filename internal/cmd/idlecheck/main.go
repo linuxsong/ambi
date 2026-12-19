@@ -344,15 +344,20 @@ func measure(cfg config, appReady <-chan *ui.App, firstPresent <-chan struct{}, 
 	if cfg.fault != "none" {
 		first = inject
 	}
+	// Sample OS-level process and pinned-thread counters strictly outside the
+	// idle snapshot boundaries so the window itself stays zero-allocation.
+	// Warm bound thread queries and take osStart before rec.begin(), pause
+	// profiling via rec.stop() before osEnd, and run rec.end() (which invokes
+	// runtime.GC) only after osEnd so out-of-window SyscallN allocations never
+	// appear in alloc_stacks and GC never inflates osEnd.
+	sampler.bindThreads(last.UIThreadID, last.RenderThreadID)
+	_ = sampler.sample()
+	osStart := sampler.sample()
 	var rec *allocRecorder
 	if cfg.allocStacks {
 		rec = &allocRecorder{}
 		rec.begin()
 	}
-	// Sample OS-level process and pinned-thread counters strictly outside the
-	// idle snapshot boundaries so the window itself stays zero-allocation.
-	sampler.bindThreads(last.UIThreadID, last.RenderThreadID)
-	osStart := sampler.sample()
 	start, _ := uibridge.IdleProbeSnapshotNow()
 	ok := pause(first)
 	if ok && cfg.fault != "none" {
@@ -371,6 +376,9 @@ func measure(cfg config, appReady <-chan *ui.App, firstPresent <-chan struct{}, 
 		ok = pause(cfg.duration - inject)
 	}
 	end, _ := uibridge.IdleProbeSnapshotNow()
+	if rec != nil {
+		rec.stop()
+	}
 	osEnd := sampler.sample()
 	windowNano := end.TimestampNano - start.TimestampNano
 	cpu := computeCPUReport(cfg, windowNano,

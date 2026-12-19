@@ -3,12 +3,10 @@
 package darwin
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/ebitengine/purego/objc"
-
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/accesskit"
 )
 
@@ -26,15 +24,10 @@ func TestAccessKitMissingLibraryDegradesSafely(t *testing.T) {
 	})
 }
 
+// TestAccessKitIdleZeroWakeupsWithoutExternalProbe exercises the synthetic
+// AccessKit window state without loading libaccesskit.dylib, creating an
+// NSWindow, or mutating AMBI_ACCESSKIT.
 func TestAccessKitIdleZeroWakeupsWithoutExternalProbe(t *testing.T) {
-	if err := loadRuntime(); err != nil {
-		t.Fatalf("loadRuntime: %v", err)
-	}
-	if err := registerClasses(); err != nil {
-		t.Fatalf("registerClasses: %v", err)
-	}
-	useDefaultAccessibility(t)
-
 	onAnyMain(t, func() {
 		a := &app{}
 		pubChanged := 0
@@ -81,75 +74,63 @@ func TestAccessKitIdleZeroWakeupsWithoutExternalProbe(t *testing.T) {
 		if pubChanged != 1 {
 			t.Errorf("closed window activateAccessKit triggered handler: pubChanged=%d, want 1", pubChanged)
 		}
+	})
+}
 
-		// When the pinned AccessKit dylib is available, verify the live
-		// NSView + adapter path stays quiet with zero external queries until
-		// the first accessibilityChildren probe arrives.
-		lib := loadWindowAccessKit()
-		if lib == nil {
-			if os.Getenv("AMBI_ACCESSKIT_LIB") != "" || os.Getenv("AMBI_GUI_TESTS") == "1" {
-				t.Error("loadWindowAccessKit returned nil when AccessKit library is expected")
-			}
+// TestGUIAccessKitIdleZeroWakeupsWithoutExternalProbe verifies on a real
+// Hidden NSWindow with the pinned AccessKit dylib that an unprobed window
+// stays inactive with zero queued wakeups until the first external query.
+func TestGUIAccessKitIdleZeroWakeupsWithoutExternalProbe(t *testing.T) {
+	requireGUIAccessKit(t)
+
+	pubChanged := 0
+	h := &darwinAccessKitTestHandler{
+		darwinLifecycleStubHandler: &darwinLifecycleStubHandler{},
+		onPubChanged: func() {
+			pubChanged++
+		},
+	}
+	var w *window
+	onMain(t, func() {
+		pw, err := gui.NewWindow(platform.WindowOptions{Title: "AccessKit idle check", Width: 200, Height: 120, Hidden: true}, h)
+		if err != nil {
+			t.Errorf("NewWindow: %v", err)
 			return
 		}
-		var nsApp, nsWin, view objc.ID
-		rect := nsRect{Size: nsSize{W: 200, H: 120}}
-		withPool(func() {
-			nsApp = send(class("NSApplication"), "sharedApplication")
-			nsWin = send(send(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:",
-				rect, uint64(styleTitled), uint64(backingBuffered), false)
-			send(nsWin, "setReleasedWhenClosed:", false)
-			view = send(send(objc.ID(clsAccessKitView), "alloc"), "initWithFrame:", rect)
-			send(nsWin, "setContentView:", view)
-			send(nsWin, "makeFirstResponder:", view)
-		})
-		liveApp := &app{nsApp: nsApp}
-		livePub := 0
-		liveH := &darwinAccessKitTestHandler{
-			darwinLifecycleStubHandler: &darwinLifecycleStubHandler{},
-			onPubChanged: func() {
-				livePub++
-			},
-		}
-		liveWin := &window{
-			app:           liveApp,
-			h:             liveH,
-			nsWindow:      nsWin,
-			view:          view,
-			hidden:        true,
-			ready:         true,
-			scale:         1,
-			focusReported: true,
-			accessKit:     &accessKitWindow{},
-		}
-		viewWindows[view] = liveWin
-		liveWin.accessKit.adapter = lib.NewAdapter(uintptr(view), false, 1, liveH, liveApp.Post, liveWin.activateAccessKit)
-		defer func() {
-			liveWin.closed = true
-			liveWin.accessKit.adapter.Close()
-			delete(viewWindows, view)
-			withPool(func() {
-				send(nsWin, "setContentView:", objc.ID(0))
-				send(view, "release")
-				send(nsWin, "close")
-				send(nsWin, "release")
-			})
-		}()
+		w = pw.(*window)
+	})
+	if w == nil {
+		return
+	}
+	t.Cleanup(func() { onMain(t, w.Close) })
 
-		liveWin.flushAccessKit()
-		liveApp.mu.Lock()
-		liveQueued := len(liveApp.queue)
-		liveApp.mu.Unlock()
-		if liveWin.PublishesAccessibility() || livePub != 0 || liveQueued != 0 {
-			t.Errorf("unprobed live adapter: publishes=%v pubChanged=%d queued=%d, want false/0/0",
-				liveWin.PublishesAccessibility(), livePub, liveQueued)
+	onMain(t, func() {
+		if w.accessKit == nil {
+			t.Error("expected live AccessKit backend on window")
+			return
+		}
+		// Flush any startup focus staging before checking steady-state idle.
+		w.flushAccessKit()
+		w.app.mu.Lock()
+		beforeQueue := len(w.app.queue)
+		w.app.mu.Unlock()
+
+		w.rescheduleAccessKitIfPending()
+		w.flushAccessKit()
+		w.app.mu.Lock()
+		afterQueue := len(w.app.queue)
+		w.app.mu.Unlock()
+
+		if w.PublishesAccessibility() || pubChanged != 0 || afterQueue != beforeQueue {
+			t.Errorf("unprobed live window: publishes=%v pubChanged=%d queueDelta=%d, want false/0/0",
+				w.PublishesAccessibility(), pubChanged, afterQueue-beforeQueue)
 		}
 
 		// First external probe lazily activates once.
-		_ = send(view, "accessibilityChildren")
-		if !liveWin.PublishesAccessibility() || livePub != 1 {
+		_ = send(w.view, "accessibilityChildren")
+		if !w.PublishesAccessibility() || pubChanged != 1 {
 			t.Errorf("after first accessibilityChildren probe: publishes=%v pubChanged=%d, want true/1",
-				liveWin.PublishesAccessibility(), livePub)
+				w.PublishesAccessibility(), pubChanged)
 		}
 	})
 }

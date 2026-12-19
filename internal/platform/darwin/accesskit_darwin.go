@@ -103,7 +103,6 @@ func (w *window) activateAccessKit() {
 	if !w.live() || w.accessKit == nil {
 		return
 	}
-	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	if notifier, ok := w.h.(interface{ AccessibilityPublicationChanged() }); ok {
 		notifier.AccessibilityPublicationChanged()
 		if w.live() && !w.inFrame && w.app.pasteboardReads == 0 && isMainThread() &&
@@ -174,22 +173,16 @@ func accessKitWebVisible(spec *platform.HostSpec) bool {
 	return webInteractive(spec) && !spec.Clip.Empty()
 }
 
-func (w *window) noteActiveExternalAccessKitQuery() {
-	if w.accessKit.adapter != nil && w.accessKit.adapter.Publishes() {
-		platform.NoteExternalEvent(platform.ExternalEventAccessibility)
-	}
-}
-
 func accessKitChildren(self objc.ID, _ objc.SEL) objc.ID {
 	w := viewWindow(self)
 	if w == nil || !w.live() || w.accessKit == nil {
 		return 0
 	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	if a := w.app; a != nil {
 		a.enterCallback()
 		defer a.leaveCallback()
 	}
-	w.noteActiveExternalAccessKitQuery()
 	children := objc.ID(w.accessKit.adapter.Children())
 	if !w.live() || w.accessKit == nil {
 		return 0
@@ -215,6 +208,7 @@ func accessKitFocused(self objc.ID, _ objc.SEL) objc.ID {
 	if w == nil || !w.live() || w.accessKit == nil {
 		return 0
 	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	if a := w.app; a != nil {
 		a.enterCallback()
 		defer a.leaveCallback()
@@ -230,7 +224,6 @@ func accessKitFocused(self objc.ID, _ objc.SEL) objc.ID {
 	if !w.viewFocused() {
 		return 0
 	}
-	w.noteActiveExternalAccessKitQuery()
 	focused := objc.ID(w.accessKit.adapter.Focus())
 	w.rescheduleAccessKitIfPending()
 	return focused
@@ -241,6 +234,7 @@ func accessKitHitTest(self objc.ID, cmd objc.SEL, screen nsPoint) objc.ID {
 	if w == nil || !w.live() || w.accessKit == nil {
 		return 0
 	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	if a := w.app; a != nil {
 		a.enterCallback()
 		defer a.leaveCallback()
@@ -268,7 +262,6 @@ func accessKitHitTest(self objc.ID, cmd objc.SEL, screen nsPoint) objc.ID {
 	}
 	// AccessKit's method takes the original AppKit screen point and
 	// handles the window/view conversion and backing scale itself.
-	w.noteActiveExternalAccessKitQuery()
 	hit := objc.ID(w.accessKit.adapter.HitTest(screen.X, screen.Y))
 	w.rescheduleAccessKitIfPending()
 	return hit

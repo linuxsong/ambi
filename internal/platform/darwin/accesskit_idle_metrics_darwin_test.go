@@ -3,7 +3,6 @@
 package darwin
 
 import (
-	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -48,48 +47,64 @@ func TestAccessKitExternalEventNotification(t *testing.T) {
 		}
 	})
 
-	// 2. Synthetic window verifies zero events at idle and NoteExternalEvent
-	// on lazy activation even when libaccesskit.dylib is not installed.
-	t.Run("ActivateNotesExternalEvent", func(t *testing.T) {
+	// 2. Synthetic callback test exercises all three exported AX query entry
+	// points without requiring libaccesskit.dylib, including early return on
+	// unfocused windows and suppression once closed.
+	t.Run("QueryCallbacksNoteExternalEvent", func(t *testing.T) {
 		onAnyMain(t, func() {
+			const fakeView = objc.ID(1)
 			a := &app{}
 			h := &darwinAccessKitTestHandler{darwinLifecycleStubHandler: &darwinLifecycleStubHandler{}}
 			w := &window{
-				app:       a,
-				h:         h,
-				ready:     true,
-				scale:     1,
-				accessKit: &accessKitWindow{adapter: &accesskit.Adapter{}},
+				app:           a,
+				h:             h,
+				view:          fakeView,
+				ready:         true,
+				scale:         1,
+				focusReported: false, // avoids sending ObjC messages to fakeView
+				accessKit:     &accessKitWindow{adapter: &accesskit.Adapter{}},
 			}
+			viewWindows[fakeView] = w
+			defer delete(viewWindows, fakeView)
+
 			before := axEvents.Load()
 			w.rescheduleAccessKitIfPending()
 			if got := axEvents.Load() - before; got != 0 {
 				t.Errorf("idle window emitted %d external AX events, want 0", got)
 			}
 
-			w.activateAccessKit()
+			_ = accessKitChildren(fakeView, 0)
 			if got := axEvents.Load() - before; got != 1 {
-				t.Errorf("activateAccessKit emitted %d external AX events, want 1", got)
+				t.Errorf("accessKitChildren emitted %d external AX events, want 1", got)
+			}
+			_ = accessKitFocused(fakeView, 0)
+			if got := axEvents.Load() - before; got != 2 {
+				t.Errorf("accessKitFocused emitted %d external AX events, want 2", got)
+			}
+			_ = accessKitHitTest(fakeView, 0, nsPoint{})
+			if got := axEvents.Load() - before; got != 3 {
+				t.Errorf("accessKitHitTest emitted %d external AX events, want 3", got)
 			}
 
 			w.closed = true
-			w.activateAccessKit()
-			if got := axEvents.Load() - before; got != 1 {
-				t.Errorf("closed activateAccessKit emitted extra events: got %d, want 1", got)
+			_ = accessKitChildren(fakeView, 0)
+			_ = accessKitFocused(fakeView, 0)
+			_ = accessKitHitTest(fakeView, 0, nsPoint{})
+			if got := axEvents.Load() - before; got != 3 {
+				t.Errorf("closed window AX queries emitted extra events: got %d, want 3", got)
 			}
 		})
 	})
 
 	// 3. With a real AccessKit library, verify zero events before external
-	// queries, exactly 1 event on first lazy activation, and continued
-	// reporting on subsequent external queries.
+	// queries, exactly 1 event on first lazy activation, and exactly 4 events
+	// across 4 total external probes.
 	t.Run("LiveAdapterProbes", func(t *testing.T) {
+		requireAccessKit(t)
 		onAnyMain(t, func() {
 			lib := loadWindowAccessKit()
 			if lib == nil {
-				if os.Getenv("AMBI_ACCESSKIT_LIB") != "" || os.Getenv("AMBI_GUI_TESTS") == "1" {
-					t.Error("loadWindowAccessKit returned nil when AccessKit library is expected")
-				}
+				t.Error("loadWindowAccessKit returned nil after requireAccessKit succeeded")
 				return
 			}
 			var nsApp, nsWin, view objc.ID
@@ -154,8 +169,8 @@ func TestAccessKitExternalEventNotification(t *testing.T) {
 			_ = send(view, "accessibilityChildren")
 			_ = send(view, "accessibilityFocusedUIElement")
 			_ = send(view, "accessibilityHitTest:", nsPoint{X: 10, Y: 10})
-			if got := axEvents.Load() - before; got < 3 || pubChanged != 1 {
-				t.Errorf("subsequent external probes: axEvents=%d pubChanged=%d, want >=3 and 1",
+			if got := axEvents.Load() - before; got != 4 || pubChanged != 1 {
+				t.Errorf("subsequent external probes: axEvents=%d pubChanged=%d, want 4 and 1",
 					got, pubChanged)
 			}
 		})

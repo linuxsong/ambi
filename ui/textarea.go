@@ -462,7 +462,7 @@ func (w *windowRuntime) trackAreaSelection(n *node, p Point) (Point, bool) {
 		return p, false
 	}
 	if w.interact.areaDrag.lastStep.IsZero() {
-		w.interact.areaDrag.lastStep = w.now()
+		w.interact.areaDrag.lastStep = w.frameWallNow()
 	}
 	w.interact.areaDrag.token = w.interact.activeTokenFor(n.id)
 	w.interact.areaDrag.pointer = p
@@ -507,7 +507,7 @@ func (w *windowRuntime) scrollAreaSelection() {
 		w.interact.areaDrag = areaSelectionDrag{}
 		return
 	}
-	now := w.now()
+	now := w.frameWallNow()
 	dt := clampf(float32(now.Sub(w.interact.areaDrag.lastStep).Seconds()), 0, 0.05)
 	w.interact.areaDrag.lastStep = now
 	if dt == 0 {

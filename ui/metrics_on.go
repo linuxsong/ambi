@@ -156,30 +156,6 @@ func histogramCount(h *metrics.Float64Histogram) uint64 {
 	return n
 }
 
-var nextPresentationSubmitID atomic.Uint64
-
-type frameIDSurface interface {
-	SetNextFrame(uint64)
-}
-
-func metricBeginSurfaceFrame(surf any, m renderMetricsSubmit) frameIDSurface {
-	if m.submitID == 0 {
-		return nil
-	}
-	fs, ok := surf.(frameIDSurface)
-	if !ok {
-		return nil
-	}
-	fs.SetNextFrame(m.submitID)
-	return fs
-}
-
-func metricEndSurfaceFrame(fs frameIDSurface) {
-	if fs != nil {
-		fs.SetNextFrame(0)
-	}
-}
-
 type renderMetricsSubmit struct {
 	submitID uint64
 	measure  bool
@@ -197,11 +173,24 @@ func (m *renderMetricsSubmit) applyAsyncPrepare(prepared renderMetricsSubmit) {
 	m.traceCtx = prepared.traceCtx
 }
 
-func (w *windowRuntime) metricSubmissionInit() renderMetricsSubmit {
-	if w == nil || (w.metricsState.recorder == nil && os.Getenv("AMBI_PRESENT_PROBE") == "") {
+var nextMetricsSubmitID atomic.Uint64
+
+func (w *windowRuntime) metricsActive() bool {
+	return w != nil && (w.metricsState.recorder != nil || os.Getenv("AMBI_PRESENT_PROBE") != "")
+}
+
+func (w *windowRuntime) metricSubmissionWithID(submitID uint64) renderMetricsSubmit {
+	if !w.metricsActive() {
 		return renderMetricsSubmit{}
 	}
-	return renderMetricsSubmit{submitID: nextPresentationSubmitID.Add(1)}
+	return renderMetricsSubmit{submitID: submitID}
+}
+
+func (w *windowRuntime) metricSubmissionInit() renderMetricsSubmit {
+	if !w.metricsActive() {
+		return renderMetricsSubmit{}
+	}
+	return renderMetricsSubmit{submitID: nextMetricsSubmitID.Add(1)}
 }
 
 func (w *windowRuntime) metricRevokeSubmission(gen uint64, m renderMetricsSubmit, outcome renderOutcome) {
@@ -648,7 +637,7 @@ func (w *windowRuntime) metricFrameOutput(f *frame) {
 	}
 	if sc := f.scene; sc != nil {
 		m.OutputQuads, m.OutputGlyphs, m.OutputShadows = len(sc.Quads), len(sc.Glyphs), len(sc.Shadows)
-		m.OutputImages, m.OutputMasks, m.OutputLayers = len(sc.Images), len(sc.Masks), len(sc.Layers)
+		m.OutputImages, m.OutputMasks, m.OutputLayers = len(sc.Images), len(sc.Masks)+len(sc.GradMasks), len(sc.Layers)
 		m.OutputClips, m.OutputCommands = len(sc.Clips), len(sc.Cmds)
 	}
 }
@@ -1050,10 +1039,6 @@ func (w *windowRuntime) metricFrameReceipt(gen, submitID uint64, outcome renderO
 		w.scheduleFeedbackExpireTimer()
 	}
 	return presented
-}
-
-func (w *windowRuntime) expectsPresentationFeedback() bool {
-	return w != nil && w.plat != nil && w.plat.Target().Binder != nil
 }
 
 func (w *windowRuntime) nowForMetrics() time.Time {

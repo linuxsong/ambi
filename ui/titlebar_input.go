@@ -65,7 +65,7 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 		// delivered to the drag region, excluding layer dismissals.
 		at := e.Time
 		if at.IsZero() {
-			at = w.now()
+			at = w.wallNow()
 		}
 		dismissed := w.dismissedIn == w.presented && len(w.dismissed) > 0
 		if e.Clicks == 2 && !dismissed && !first.IsZero() && !at.Before(first) && at.Sub(first) <= w.app.doubleClickInterval() {

@@ -420,13 +420,13 @@ func TestDisplayBlockedRefreshEdgeWakeAndCoalescing(t *testing.T) {
 	}
 	// If the window becomes busy again before the posted callback runs,
 	// flushPendingDisplayRefresh must park without self-reposting.
-	w.producingFrame = true
+	w.framePhase = framePreCommit
 	plat.posted[0]()
 	if len(plat.posted) != 1 || !app.displayRefreshPending || app.displayRefreshQueued || changes != 0 {
 		t.Fatalf("blocked flush self-reposted: posted=%d pending=%v queued=%v changes=%d",
 			len(plat.posted), app.displayRefreshPending, app.displayRefreshQueued, changes)
 	}
-	w.finishProduceFrame()
+	w.finishProduceFrame(false)
 	if len(plat.posted) != 2 || !app.displayRefreshQueued {
 		t.Fatalf("after finishProduceFrame: posted=%d queued=%v, want 2/true", len(plat.posted), app.displayRefreshQueued)
 	}
@@ -596,10 +596,10 @@ func TestDisplayWakeOnCommitPanicAndCrossDomainDerived(t *testing.T) {
 	plat.posted[2]()
 
 	plat.displays = []platform.DisplayInfo{{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 110}}
-	w.producingFrame = true
+	w.framePhase = framePreCommit
 	plat.changed()
 	w.closed = true
-	w.abortProduceFrame()
+	w.abortProduceFrame(false, 0, 0)
 	w.closed = false
 	if len(plat.posted) != 4 || !app.displayRefreshQueued {
 		t.Fatalf("after abortProduceFrame (closed): posted=%d queued=%v, want 4/true", len(plat.posted), app.displayRefreshQueued)
@@ -653,7 +653,7 @@ func TestDisplayWakeOnCommitPanicAndCrossDomainDerived(t *testing.T) {
 
 	// 4. Busy closingTrayPanels block display commits until they return to idle.
 	tray := newWindowRuntime(app, "tray", WindowOptions{Width: 100, Height: 100}, &displayUnrelatedView{})
-	tray.producingFrame = true
+	tray.framePhase = framePreCommit
 	app.closingTrayPanels = []*windowRuntime{tray}
 	plat.displays = []platform.DisplayInfo{{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 240}}
 	plat.changed()
@@ -661,7 +661,7 @@ func TestDisplayWakeOnCommitPanicAndCrossDomainDerived(t *testing.T) {
 		t.Fatalf("busy closingTrayPanels did not block commit: posted=%d pending=%v queued=%v",
 			len(plat.posted), app.displayRefreshPending, app.displayRefreshQueued)
 	}
-	tray.finishProduceFrame()
+	tray.finishProduceFrame(false)
 	if len(plat.posted) != 7 || !app.displayRefreshQueued {
 		t.Fatalf("closingTrayPanels idle did not wake: posted=%d queued=%v, want 7/true", len(plat.posted), app.displayRefreshQueued)
 	}

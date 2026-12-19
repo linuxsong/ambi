@@ -1,14 +1,17 @@
-//go:build ambi_metrics
-
 package gpu
 
-import "github.com/linuxsong/ambi/internal/platform"
+import (
+	"time"
 
-const presentationMetricsEnabled = true
+	"github.com/linuxsong/ambi/internal/platform"
+)
 
-type surfacePresentationMetrics struct {
-	nextFrame       uint64
-	activePresented bool
+type surfacePresentation struct {
+	nextFrame             uint64
+	activePresented       bool
+	acquireStallThreshold time.Duration
+	acquireDur            time.Duration
+	acquireStalled        bool
 }
 
 // markPresentationPresented marks the active render pass as successfully
@@ -22,6 +25,32 @@ func (s *Surface) markPresentationPresented() {
 // cancels any unpresented binding or hardware callback slot on exit/retry.
 func (s *Surface) SetNextFrame(frame uint64) {
 	s.nextFrame = frame
+}
+
+// SetAcquireStallThreshold installs a one-shot CurrentTexture duration limit
+// used to detect acquisition backpressure on backends without presentation
+// feedback. Passing zero disables default-path acquire timing overhead.
+func (s *Surface) SetAcquireStallThreshold(threshold time.Duration) {
+	if threshold < 0 {
+		threshold = 0
+	}
+	s.acquireStallThreshold = threshold
+}
+
+// AcquireStalled reports whether the latest Render call exceeded its installed
+// CurrentTexture acquisition threshold.
+func (s *Surface) AcquireStalled() bool {
+	return s.acquireStalled
+}
+
+func (s *Surface) recordAcquireDuration(d time.Duration) {
+	if s.acquireStallThreshold <= 0 || d <= 0 {
+		return
+	}
+	s.acquireDur += d
+	if s.acquireDur > s.acquireStallThreshold {
+		s.acquireStalled = true
+	}
 }
 
 func cancelPresentationBinding(binder platform.PresentationBinder, submitID uint64) {
@@ -41,6 +70,8 @@ func (s *Surface) takePresentationGuard() renderPresentationGuard {
 	nextFrame := s.nextFrame
 	s.nextFrame = 0
 	s.activePresented = false
+	s.acquireDur = 0
+	s.acquireStalled = false
 	return renderPresentationGuard{
 		s:         s,
 		binder:    s.target.Binder,
@@ -63,6 +94,9 @@ func (g *renderPresentationGuard) cancelIfPrepared() {
 }
 
 func (g *renderPresentationGuard) cancelUnpresented() {
+	if g.s != nil {
+		g.s.acquireStallThreshold = 0
+	}
 	if g.prepared && (g.s == nil || !g.s.activePresented) {
 		cancelPresentationBinding(g.binder, g.nextFrame)
 	}

@@ -605,7 +605,11 @@ func (w *window) flushDisplayOwnershipSync() {
 }
 
 func (w *window) handleScreenChanged() {
-	if !w.live() || w.panel != nil || w.isFullScreenTransition() || w.phase == phaseInitializing {
+	if !w.live() || w.panel != nil {
+		return
+	}
+	w.pendingResetPrediction = true
+	if w.isFullScreenTransition() || w.phase == phaseInitializing {
 		return
 	}
 	if w.phase != phaseFullScreen {

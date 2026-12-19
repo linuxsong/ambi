@@ -77,6 +77,7 @@ func (w *windowRuntime) startOcclusionRetries() {
 
 func (w *windowRuntime) noteOccluded(ownFrame bool) {
 	w.visualStale = true
+	w.frameSched.resetLink()
 	if w.occluded() {
 		w.resumeDelayWake()
 		w.app.reconcileAnimatedWakes()

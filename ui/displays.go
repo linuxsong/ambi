@@ -238,7 +238,7 @@ func (a *App) stopDisplayWatching() {
 }
 
 func (w *windowRuntime) blocksDisplayCommit() bool {
-	return w != nil && (w.producingFrame || w.building || w.inInputDispatch() || w.commitPhase != phaseIdle)
+	return w != nil && (w.inProduceFrame() || w.building || w.inInputDispatch() || w.commitPhase != phaseIdle)
 }
 
 func (a *App) canCommitDisplayState() bool {

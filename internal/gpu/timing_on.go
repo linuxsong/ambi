@@ -44,12 +44,20 @@ func (s *Surface) currentTexture(timing *RenderTiming) (texture webgpu.Texture, 
 	defer s.c.leaveWatch()
 	h := s.nativeHandle()
 	if timing == nil {
-		return s.c.surface.CurrentTexture(h)
+		if s.acquireStallThreshold <= 0 {
+			return s.c.surface.CurrentTexture(h)
+		}
+		start := time.Now()
+		texture, status = s.c.surface.CurrentTexture(h)
+		s.recordAcquireDuration(time.Since(start))
+		return texture, status
 	}
 	traceRenderPhase(timing, "acquire", func() {
 		start := time.Now()
 		texture, status = s.c.surface.CurrentTexture(h)
-		timing.Acquire += time.Since(start)
+		d := time.Since(start)
+		timing.Acquire += d
+		s.recordAcquireDuration(d)
 	})
 	return texture, status
 }

@@ -180,13 +180,13 @@ func TestGPURedTeamP0_SyncWaitDefersRenderFailedReceipt(t *testing.T) {
 
 		exec.mu.Lock()
 		exec.receipts = append(exec.receipts, renderReceipt{
-			window:       w,
-			generation:   targetGen,
-			surfaceGen:   w.surfaceGen,
-			deviceEpoch:  h.app.deviceEpoch,
-			outcome:      renderFailed,
-			deviceFailed: true,
-			err:          webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("lost during sync resize")),
+			window:      w,
+			generation:  targetGen,
+			surfaceGen:  w.surfaceGen,
+			deviceEpoch: h.app.deviceEpoch,
+			outcome:     renderFailed,
+			flags:       receiptDeviceFailed,
+			err:         webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("lost during sync resize")),
 		})
 		exec.mu.Unlock()
 
@@ -423,13 +423,12 @@ func TestGPURedTeamP1_DeviceFailedAndAbandonedOverflowBypassSurfaceGenFilter(t *
 			h.app.gpuState = gpuStateReady
 
 			w.handleRenderError(renderReceipt{
-				window:            w,
-				surfaceGen:        1, // intentionally stale surfaceGen
-				deviceEpoch:       h.app.deviceEpoch,
-				outcome:           renderFailed,
-				deviceFailed:      tc.deviceFailed,
-				abandonedOverflow: tc.abandonedOverflow,
-				err:               errors.New("fatal condition"),
+				window:      w,
+				surfaceGen:  1, // intentionally stale surfaceGen
+				deviceEpoch: h.app.deviceEpoch,
+				outcome:     renderFailed,
+				flags:       failureReceiptFlags(tc.deviceFailed, tc.abandonedOverflow),
+				err:         errors.New("fatal condition"),
 			})
 			gpu.mu.Lock()
 			resets := gpu.resets
@@ -825,13 +824,12 @@ func TestGPURedTeamR2_P0_DeferredWindowSurfaceFailureSurvivesNewerPresentedGen(t
 		// Push a window-scoped (deviceFailed: false) renderFailed receipt for oldGen.
 		exec.mu.Lock()
 		exec.receipts = append(exec.receipts, renderReceipt{
-			window:       w,
-			generation:   oldGen,
-			surfaceGen:   w.surfaceGen,
-			deviceEpoch:  h.app.deviceEpoch,
-			outcome:      renderFailed,
-			deviceFailed: false,
-			err:          webgpu.WrapStage(webgpu.StageSurface, errors.New("swapchain outdated during sync resize")),
+			window:      w,
+			generation:  oldGen,
+			surfaceGen:  w.surfaceGen,
+			deviceEpoch: h.app.deviceEpoch,
+			outcome:     renderFailed,
+			err:         webgpu.WrapStage(webgpu.StageSurface, errors.New("swapchain outdated during sync resize")),
 		})
 		exec.mu.Unlock()
 

@@ -16,7 +16,7 @@ type observingExecutor func(renderSubmission, *gpu.RenderTiming) renderReceipt
 
 func (run observingExecutor) submit(s renderSubmission, timing *gpu.RenderTiming) bool {
 	receipt := run(s, timing)
-	s.window.applyRenderReceipt(receipt, s.ownFrame)
+	s.window.applyRenderReceipt(receipt, s.ownFrame())
 	return true
 }
 

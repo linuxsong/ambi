@@ -20,17 +20,17 @@ type metricsHitTimer struct{}
 type renderMetricsSubmit struct{}
 type renderMetricsReceipt struct{}
 type executorMetricsState struct{}
-type frameIDSurface struct{}
 
 func (renderMetricsSubmit) submitIDValue() uint64                  { return 0 }
 func (renderMetricsReceipt) submitIDValue() uint64                 { return 0 }
 func (renderMetricsSubmit) revokeReceipt() renderMetricsReceipt    { return renderMetricsReceipt{} }
 func (*renderMetricsSubmit) applyAsyncPrepare(renderMetricsSubmit) {}
-func (*windowRuntime) metricSubmissionInit() renderMetricsSubmit   { return renderMetricsSubmit{} }
+func (*windowRuntime) metricSubmissionWithID(uint64) renderMetricsSubmit {
+	return renderMetricsSubmit{}
+}
+func (*windowRuntime) metricSubmissionInit() renderMetricsSubmit { return renderMetricsSubmit{} }
 func (*windowRuntime) metricRevokeSubmission(uint64, renderMetricsSubmit, renderOutcome) {
 }
-func metricBeginSurfaceFrame(any, renderMetricsSubmit) frameIDSurface { return frameIDSurface{} }
-func metricEndSurfaceFrame(frameIDSurface)                            {}
 
 func (*windowRuntime) metricCount(metricKind, int)  {}
 func (*windowRuntime) metricFrameStart(bool)        {}

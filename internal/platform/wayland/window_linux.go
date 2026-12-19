@@ -163,7 +163,7 @@ type window struct {
 	callback         uintptr
 	feedback         map[uintptr]bool
 	feedbackDisabled bool // guarded by p.feedbackMu
-	windowPresentationMetrics
+	windowPresentationFeedback
 
 	pressSeat   uintptr
 	pressSerial uint32

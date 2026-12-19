@@ -7891,31 +7891,31 @@ func (e *EditorElement) Ref(r *Ref) *EditorElement {
 }
 
 // Hidden removes the element from layout and painting (display: none).
-func (e *SelectElement) Hidden(hidden bool) *SelectElement {
+func (e *SelectElement[T]) Hidden(hidden bool) *SelectElement[T] {
 	e.styleRef().Hidden(hidden)
 	return e
 }
 
 // Row lays children out horizontally (flex-direction: row, the default).
-func (e *SelectElement) Row() *SelectElement {
+func (e *SelectElement[T]) Row() *SelectElement[T] {
 	e.styleRef().Row()
 	return e
 }
 
 // Column lays children out vertically (flex-direction: column).
-func (e *SelectElement) Column() *SelectElement {
+func (e *SelectElement[T]) Column() *SelectElement[T] {
 	e.styleRef().Column()
 	return e
 }
 
 // RowReverse is flex-direction: row-reverse.
-func (e *SelectElement) RowReverse() *SelectElement {
+func (e *SelectElement[T]) RowReverse() *SelectElement[T] {
 	e.styleRef().RowReverse()
 	return e
 }
 
 // ColumnReverse is flex-direction: column-reverse.
-func (e *SelectElement) ColumnReverse() *SelectElement {
+func (e *SelectElement[T]) ColumnReverse() *SelectElement[T] {
 	e.styleRef().ColumnReverse()
 	return e
 }
@@ -7923,7 +7923,7 @@ func (e *SelectElement) ColumnReverse() *SelectElement {
 // GridColumn places the element at 0-based column index from the start edge of
 // its grid container (ignored outside a grid). Negative or out-of-range indexes
 // report a frame build error; use GridColumnAuto to restore automatic placement.
-func (e *SelectElement) GridColumn(index int) *SelectElement {
+func (e *SelectElement[T]) GridColumn(index int) *SelectElement[T] {
 	e.styleRef().GridColumn(index)
 	return e
 }
@@ -7931,579 +7931,579 @@ func (e *SelectElement) GridColumn(index int) *SelectElement {
 // GridRow places the element at 0-based row index from the top edge of its grid
 // container (ignored outside a grid). Negative or out-of-range indexes report a
 // frame build error; use GridRowAuto to restore automatic placement.
-func (e *SelectElement) GridRow(index int) *SelectElement {
+func (e *SelectElement[T]) GridRow(index int) *SelectElement[T] {
 	e.styleRef().GridRow(index)
 	return e
 }
 
 // GridColumnAuto restores automatic column placement for the element, overriding
 // any earlier GridColumn declaration.
-func (e *SelectElement) GridColumnAuto() *SelectElement {
+func (e *SelectElement[T]) GridColumnAuto() *SelectElement[T] {
 	e.styleRef().GridColumnAuto()
 	return e
 }
 
 // GridRowAuto restores automatic row placement for the element, overriding any
 // earlier GridRow declaration.
-func (e *SelectElement) GridRowAuto() *SelectElement {
+func (e *SelectElement[T]) GridRowAuto() *SelectElement[T] {
 	e.styleRef().GridRowAuto()
 	return e
 }
 
 // GridColumnSpan makes the element span n columns in its grid container
 // (ignored outside a grid). n <= 0 or n > 10000 reports a frame build error.
-func (e *SelectElement) GridColumnSpan(n int) *SelectElement {
+func (e *SelectElement[T]) GridColumnSpan(n int) *SelectElement[T] {
 	e.styleRef().GridColumnSpan(n)
 	return e
 }
 
 // GridRowSpan makes the element span n rows in its grid container (ignored
 // outside a grid). n <= 0 or n > 10000 reports a frame build error.
-func (e *SelectElement) GridRowSpan(n int) *SelectElement {
+func (e *SelectElement[T]) GridRowSpan(n int) *SelectElement[T] {
 	e.styleRef().GridRowSpan(n)
 	return e
 }
 
 // JustifySelf overrides the grid container's JustifyItems for this element on
 // the inline axis (ignored outside a grid). Baseline behaves as Start.
-func (e *SelectElement) JustifySelf(a Align) *SelectElement {
+func (e *SelectElement[T]) JustifySelf(a Align) *SelectElement[T] {
 	e.styleRef().JustifySelf(a)
 	return e
 }
 
 // LayoutDirection sets the writing direction of this box and its children.
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
-func (e *SelectElement) LayoutDirection(d LayoutDirection) *SelectElement {
+func (e *SelectElement[T]) LayoutDirection(d LayoutDirection) *SelectElement[T] {
 	e.styleRef().LayoutDirection(d)
 	return e
 }
 
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
-func (e *SelectElement) FlexWrap() *SelectElement {
+func (e *SelectElement[T]) FlexWrap() *SelectElement[T] {
 	e.styleRef().FlexWrap()
 	return e
 }
 
 // Gap sets the space between children in both directions.
-func (e *SelectElement) Gap(v float32) *SelectElement {
+func (e *SelectElement[T]) Gap(v float32) *SelectElement[T] {
 	e.styleRef().Gap(v)
 	return e
 }
 
 // GapX sets the horizontal space between children (column-gap).
-func (e *SelectElement) GapX(v float32) *SelectElement {
+func (e *SelectElement[T]) GapX(v float32) *SelectElement[T] {
 	e.styleRef().GapX(v)
 	return e
 }
 
 // GapY sets the vertical space between children (row-gap).
-func (e *SelectElement) GapY(v float32) *SelectElement {
+func (e *SelectElement[T]) GapY(v float32) *SelectElement[T] {
 	e.styleRef().GapY(v)
 	return e
 }
 
 // Padding sets padding on all sides.
-func (e *SelectElement) Padding(v float32) *SelectElement {
+func (e *SelectElement[T]) Padding(v float32) *SelectElement[T] {
 	e.styleRef().Padding(v)
 	return e
 }
 
 // PaddingX sets left and right padding.
-func (e *SelectElement) PaddingX(v float32) *SelectElement {
+func (e *SelectElement[T]) PaddingX(v float32) *SelectElement[T] {
 	e.styleRef().PaddingX(v)
 	return e
 }
 
 // PaddingY sets top and bottom padding.
-func (e *SelectElement) PaddingY(v float32) *SelectElement {
+func (e *SelectElement[T]) PaddingY(v float32) *SelectElement[T] {
 	e.styleRef().PaddingY(v)
 	return e
 }
 
 // PaddingTop sets top padding.
-func (e *SelectElement) PaddingTop(v float32) *SelectElement {
+func (e *SelectElement[T]) PaddingTop(v float32) *SelectElement[T] {
 	e.styleRef().PaddingTop(v)
 	return e
 }
 
 // PaddingRight sets right padding.
-func (e *SelectElement) PaddingRight(v float32) *SelectElement {
+func (e *SelectElement[T]) PaddingRight(v float32) *SelectElement[T] {
 	e.styleRef().PaddingRight(v)
 	return e
 }
 
 // PaddingBottom sets bottom padding.
-func (e *SelectElement) PaddingBottom(v float32) *SelectElement {
+func (e *SelectElement[T]) PaddingBottom(v float32) *SelectElement[T] {
 	e.styleRef().PaddingBottom(v)
 	return e
 }
 
 // PaddingLeft sets left padding.
-func (e *SelectElement) PaddingLeft(v float32) *SelectElement {
+func (e *SelectElement[T]) PaddingLeft(v float32) *SelectElement[T] {
 	e.styleRef().PaddingLeft(v)
 	return e
 }
 
 // PaddingStart sets the padding on the logical start side of this box.
-func (e *SelectElement) PaddingStart(v float32) *SelectElement {
+func (e *SelectElement[T]) PaddingStart(v float32) *SelectElement[T] {
 	e.styleRef().PaddingStart(v)
 	return e
 }
 
 // PaddingEnd sets the padding on the logical end side of this box.
-func (e *SelectElement) PaddingEnd(v float32) *SelectElement {
+func (e *SelectElement[T]) PaddingEnd(v float32) *SelectElement[T] {
 	e.styleRef().PaddingEnd(v)
 	return e
 }
 
 // Margin sets margin on all sides.
-func (e *SelectElement) Margin(v float32) *SelectElement {
+func (e *SelectElement[T]) Margin(v float32) *SelectElement[T] {
 	e.styleRef().Margin(v)
 	return e
 }
 
 // MarginX sets left and right margin.
-func (e *SelectElement) MarginX(v float32) *SelectElement {
+func (e *SelectElement[T]) MarginX(v float32) *SelectElement[T] {
 	e.styleRef().MarginX(v)
 	return e
 }
 
 // MarginY sets top and bottom margin.
-func (e *SelectElement) MarginY(v float32) *SelectElement {
+func (e *SelectElement[T]) MarginY(v float32) *SelectElement[T] {
 	e.styleRef().MarginY(v)
 	return e
 }
 
 // MarginTop sets top margin.
-func (e *SelectElement) MarginTop(v float32) *SelectElement {
+func (e *SelectElement[T]) MarginTop(v float32) *SelectElement[T] {
 	e.styleRef().MarginTop(v)
 	return e
 }
 
 // MarginRight sets right margin.
-func (e *SelectElement) MarginRight(v float32) *SelectElement {
+func (e *SelectElement[T]) MarginRight(v float32) *SelectElement[T] {
 	e.styleRef().MarginRight(v)
 	return e
 }
 
 // MarginBottom sets bottom margin.
-func (e *SelectElement) MarginBottom(v float32) *SelectElement {
+func (e *SelectElement[T]) MarginBottom(v float32) *SelectElement[T] {
 	e.styleRef().MarginBottom(v)
 	return e
 }
 
 // MarginLeft sets left margin.
-func (e *SelectElement) MarginLeft(v float32) *SelectElement {
+func (e *SelectElement[T]) MarginLeft(v float32) *SelectElement[T] {
 	e.styleRef().MarginLeft(v)
 	return e
 }
 
 // MarginStart sets the margin on the logical start side of this box.
-func (e *SelectElement) MarginStart(v float32) *SelectElement {
+func (e *SelectElement[T]) MarginStart(v float32) *SelectElement[T] {
 	e.styleRef().MarginStart(v)
 	return e
 }
 
 // MarginEnd sets the margin on the logical end side of this box.
-func (e *SelectElement) MarginEnd(v float32) *SelectElement {
+func (e *SelectElement[T]) MarginEnd(v float32) *SelectElement[T] {
 	e.styleRef().MarginEnd(v)
 	return e
 }
 
 // Width sets a fixed width.
-func (e *SelectElement) Width(v float32) *SelectElement {
+func (e *SelectElement[T]) Width(v float32) *SelectElement[T] {
 	e.styleRef().Width(v)
 	return e
 }
 
 // Height sets a fixed height.
-func (e *SelectElement) Height(v float32) *SelectElement {
+func (e *SelectElement[T]) Height(v float32) *SelectElement[T] {
 	e.styleRef().Height(v)
 	return e
 }
 
 // WidthAuto restores automatic width sizing (CSS width: auto), overriding any
 // earlier fixed or percentage width declaration.
-func (e *SelectElement) WidthAuto() *SelectElement {
+func (e *SelectElement[T]) WidthAuto() *SelectElement[T] {
 	e.styleRef().WidthAuto()
 	return e
 }
 
 // HeightAuto restores automatic height sizing (CSS height: auto), overriding
 // any earlier fixed or percentage height declaration.
-func (e *SelectElement) HeightAuto() *SelectElement {
+func (e *SelectElement[T]) HeightAuto() *SelectElement[T] {
 	e.styleRef().HeightAuto()
 	return e
 }
 
 // Size sets a fixed width and height.
-func (e *SelectElement) Size(v float32) *SelectElement {
+func (e *SelectElement[T]) Size(v float32) *SelectElement[T] {
 	e.styleRef().Size(v)
 	return e
 }
 
 // WidthPercent sets the width as a percentage (0-100) of the parent.
-func (e *SelectElement) WidthPercent(p float32) *SelectElement {
+func (e *SelectElement[T]) WidthPercent(p float32) *SelectElement[T] {
 	e.styleRef().WidthPercent(p)
 	return e
 }
 
 // HeightPercent sets the height as a percentage (0-100) of the parent.
-func (e *SelectElement) HeightPercent(p float32) *SelectElement {
+func (e *SelectElement[T]) HeightPercent(p float32) *SelectElement[T] {
 	e.styleRef().HeightPercent(p)
 	return e
 }
 
 // WidthFull makes the element as wide as its parent's content box.
-func (e *SelectElement) WidthFull() *SelectElement {
+func (e *SelectElement[T]) WidthFull() *SelectElement[T] {
 	e.styleRef().WidthFull()
 	return e
 }
 
 // HeightFull makes the element as tall as its parent's content box.
-func (e *SelectElement) HeightFull() *SelectElement {
+func (e *SelectElement[T]) HeightFull() *SelectElement[T] {
 	e.styleRef().HeightFull()
 	return e
 }
 
 // SizeFull fills the parent's content box.
-func (e *SelectElement) SizeFull() *SelectElement {
+func (e *SelectElement[T]) SizeFull() *SelectElement[T] {
 	e.styleRef().SizeFull()
 	return e
 }
 
 // MinWidth sets the minimum width.
-func (e *SelectElement) MinWidth(v float32) *SelectElement {
+func (e *SelectElement[T]) MinWidth(v float32) *SelectElement[T] {
 	e.styleRef().MinWidth(v)
 	return e
 }
 
 // MinHeight sets the minimum height.
-func (e *SelectElement) MinHeight(v float32) *SelectElement {
+func (e *SelectElement[T]) MinHeight(v float32) *SelectElement[T] {
 	e.styleRef().MinHeight(v)
 	return e
 }
 
 // MaxWidth sets the maximum width.
-func (e *SelectElement) MaxWidth(v float32) *SelectElement {
+func (e *SelectElement[T]) MaxWidth(v float32) *SelectElement[T] {
 	e.styleRef().MaxWidth(v)
 	return e
 }
 
 // MaxHeight sets the maximum height.
-func (e *SelectElement) MaxHeight(v float32) *SelectElement {
+func (e *SelectElement[T]) MaxHeight(v float32) *SelectElement[T] {
 	e.styleRef().MaxHeight(v)
 	return e
 }
 
 // MaxWidthNone removes any maximum width limit (CSS max-width: none),
 // overriding earlier MaxWidth declarations such as control defaults.
-func (e *SelectElement) MaxWidthNone() *SelectElement {
+func (e *SelectElement[T]) MaxWidthNone() *SelectElement[T] {
 	e.styleRef().MaxWidthNone()
 	return e
 }
 
 // MaxHeightNone removes any maximum height limit (CSS max-height: none),
 // overriding earlier MaxHeight declarations such as control defaults.
-func (e *SelectElement) MaxHeightNone() *SelectElement {
+func (e *SelectElement[T]) MaxHeightNone() *SelectElement[T] {
 	e.styleRef().MaxHeightNone()
 	return e
 }
 
 // Grow sets flex-grow.
-func (e *SelectElement) Grow(v float32) *SelectElement {
+func (e *SelectElement[T]) Grow(v float32) *SelectElement[T] {
 	e.styleRef().Grow(v)
 	return e
 }
 
 // Shrink sets flex-shrink (default 1).
-func (e *SelectElement) Shrink(v float32) *SelectElement {
+func (e *SelectElement[T]) Shrink(v float32) *SelectElement[T] {
 	e.styleRef().Shrink(v)
 	return e
 }
 
 // Basis sets flex-basis.
-func (e *SelectElement) Basis(v float32) *SelectElement {
+func (e *SelectElement[T]) Basis(v float32) *SelectElement[T] {
 	e.styleRef().Basis(v)
 	return e
 }
 
 // Flex1 is flex: 1 1 0 — share the remaining space equally.
-func (e *SelectElement) Flex1() *SelectElement {
+func (e *SelectElement[T]) Flex1() *SelectElement[T] {
 	e.styleRef().Flex1()
 	return e
 }
 
 // AlignItems sets how children are aligned on the cross axis.
-func (e *SelectElement) AlignItems(a Align) *SelectElement {
+func (e *SelectElement[T]) AlignItems(a Align) *SelectElement[T] {
 	e.styleRef().AlignItems(a)
 	return e
 }
 
 // AlignSelf overrides the parent's AlignItems for this element.
-func (e *SelectElement) AlignSelf(a Align) *SelectElement {
+func (e *SelectElement[T]) AlignSelf(a Align) *SelectElement[T] {
 	e.styleRef().AlignSelf(a)
 	return e
 }
 
 // AlignContent sets how wrapped lines are distributed on the cross axis.
-func (e *SelectElement) AlignContent(a Align) *SelectElement {
+func (e *SelectElement[T]) AlignContent(a Align) *SelectElement[T] {
 	e.styleRef().AlignContent(a)
 	return e
 }
 
 // JustifyContent sets how children are distributed on the main axis.
-func (e *SelectElement) JustifyContent(a Align) *SelectElement {
+func (e *SelectElement[T]) JustifyContent(a Align) *SelectElement[T] {
 	e.styleRef().JustifyContent(a)
 	return e
 }
 
 // Absolute takes the element out of flow; position it with Inset/Top/...
 // relative to the parent's padding box.
-func (e *SelectElement) Absolute() *SelectElement {
+func (e *SelectElement[T]) Absolute() *SelectElement[T] {
 	e.styleRef().Absolute()
 	return e
 }
 
 // Inset sets top, right, bottom and left offsets.
-func (e *SelectElement) Inset(v float32) *SelectElement {
+func (e *SelectElement[T]) Inset(v float32) *SelectElement[T] {
 	e.styleRef().Inset(v)
 	return e
 }
 
 // Top sets the top offset of an absolutely positioned element.
-func (e *SelectElement) Top(v float32) *SelectElement {
+func (e *SelectElement[T]) Top(v float32) *SelectElement[T] {
 	e.styleRef().Top(v)
 	return e
 }
 
 // Right sets the right offset of an absolutely positioned element.
-func (e *SelectElement) Right(v float32) *SelectElement {
+func (e *SelectElement[T]) Right(v float32) *SelectElement[T] {
 	e.styleRef().Right(v)
 	return e
 }
 
 // Bottom sets the bottom offset of an absolutely positioned element.
-func (e *SelectElement) Bottom(v float32) *SelectElement {
+func (e *SelectElement[T]) Bottom(v float32) *SelectElement[T] {
 	e.styleRef().Bottom(v)
 	return e
 }
 
 // Left sets the left offset of an absolutely positioned element.
-func (e *SelectElement) Left(v float32) *SelectElement {
+func (e *SelectElement[T]) Left(v float32) *SelectElement[T] {
 	e.styleRef().Left(v)
 	return e
 }
 
 // TopPercent sets the top offset of an absolutely positioned element as
 // a percentage (0-100) of the height of the parent's padding box.
-func (e *SelectElement) TopPercent(p float32) *SelectElement {
+func (e *SelectElement[T]) TopPercent(p float32) *SelectElement[T] {
 	e.styleRef().TopPercent(p)
 	return e
 }
 
 // RightPercent sets the right offset of an absolutely positioned element as
 // a percentage (0-100) of the width of the parent's padding box.
-func (e *SelectElement) RightPercent(p float32) *SelectElement {
+func (e *SelectElement[T]) RightPercent(p float32) *SelectElement[T] {
 	e.styleRef().RightPercent(p)
 	return e
 }
 
 // BottomPercent sets the bottom offset of an absolutely positioned element as
 // a percentage (0-100) of the height of the parent's padding box.
-func (e *SelectElement) BottomPercent(p float32) *SelectElement {
+func (e *SelectElement[T]) BottomPercent(p float32) *SelectElement[T] {
 	e.styleRef().BottomPercent(p)
 	return e
 }
 
 // LeftPercent sets the left offset of an absolutely positioned element as
 // a percentage (0-100) of the width of the parent's padding box.
-func (e *SelectElement) LeftPercent(p float32) *SelectElement {
+func (e *SelectElement[T]) LeftPercent(p float32) *SelectElement[T] {
 	e.styleRef().LeftPercent(p)
 	return e
 }
 
 // InsetStart sets the offset from the start side of the containing block.
-func (e *SelectElement) InsetStart(v float32) *SelectElement {
+func (e *SelectElement[T]) InsetStart(v float32) *SelectElement[T] {
 	e.styleRef().InsetStart(v)
 	return e
 }
 
 // InsetStartPercent sets the offset from the start side of the containing block as a percentage (0-100) of its width.
-func (e *SelectElement) InsetStartPercent(v float32) *SelectElement {
+func (e *SelectElement[T]) InsetStartPercent(v float32) *SelectElement[T] {
 	e.styleRef().InsetStartPercent(v)
 	return e
 }
 
 // InsetEnd sets the offset from the end side of the containing block.
-func (e *SelectElement) InsetEnd(v float32) *SelectElement {
+func (e *SelectElement[T]) InsetEnd(v float32) *SelectElement[T] {
 	e.styleRef().InsetEnd(v)
 	return e
 }
 
 // InsetEndPercent sets the offset from the end side of the containing block as a percentage (0-100) of its width.
-func (e *SelectElement) InsetEndPercent(v float32) *SelectElement {
+func (e *SelectElement[T]) InsetEndPercent(v float32) *SelectElement[T] {
 	e.styleRef().InsetEndPercent(v)
 	return e
 }
 
 // OverflowHidden clips children, and overflowing Text/Rich content, to the padding box.
-func (e *SelectElement) OverflowHidden() *SelectElement {
+func (e *SelectElement[T]) OverflowHidden() *SelectElement[T] {
 	e.styleRef().OverflowHidden()
 	return e
 }
 
 // OverflowYScroll clips children and scrolls vertically.
-func (e *SelectElement) OverflowYScroll() *SelectElement {
+func (e *SelectElement[T]) OverflowYScroll() *SelectElement[T] {
 	e.styleRef().OverflowYScroll()
 	return e
 }
 
 // OverflowXScroll clips children and scrolls horizontally.
-func (e *SelectElement) OverflowXScroll() *SelectElement {
+func (e *SelectElement[T]) OverflowXScroll() *SelectElement[T] {
 	e.styleRef().OverflowXScroll()
 	return e
 }
 
 // OverflowScroll clips children and scrolls in both directions.
-func (e *SelectElement) OverflowScroll() *SelectElement {
+func (e *SelectElement[T]) OverflowScroll() *SelectElement[T] {
 	e.styleRef().OverflowScroll()
 	return e
 }
 
 // ScrollbarVisibility sets the scrollbar visibility on both axes.
-func (e *SelectElement) ScrollbarVisibility(v ScrollbarVisibility) *SelectElement {
+func (e *SelectElement[T]) ScrollbarVisibility(v ScrollbarVisibility) *SelectElement[T] {
 	e.styleRef().ScrollbarVisibility(v)
 	return e
 }
 
 // ScrollbarVisibilityX sets the horizontal scrollbar visibility.
-func (e *SelectElement) ScrollbarVisibilityX(v ScrollbarVisibility) *SelectElement {
+func (e *SelectElement[T]) ScrollbarVisibilityX(v ScrollbarVisibility) *SelectElement[T] {
 	e.styleRef().ScrollbarVisibilityX(v)
 	return e
 }
 
 // ScrollbarVisibilityY sets the vertical scrollbar visibility.
-func (e *SelectElement) ScrollbarVisibilityY(v ScrollbarVisibility) *SelectElement {
+func (e *SelectElement[T]) ScrollbarVisibilityY(v ScrollbarVisibility) *SelectElement[T] {
 	e.styleRef().ScrollbarVisibilityY(v)
 	return e
 }
 
 // Background sets the background color.
-func (e *SelectElement) Background(c Color) *SelectElement {
+func (e *SelectElement[T]) Background(c Color) *SelectElement[T] {
 	e.styleRef().Background(c)
 	return e
 }
 
 // Border sets a uniform inside border.
-func (e *SelectElement) Border(width float32, c Color) *SelectElement {
+func (e *SelectElement[T]) Border(width float32, c Color) *SelectElement[T] {
 	e.styleRef().Border(width, c)
 	return e
 }
 
 // BorderColor sets only the border color.
-func (e *SelectElement) BorderColor(c Color) *SelectElement {
+func (e *SelectElement[T]) BorderColor(c Color) *SelectElement[T] {
 	e.styleRef().BorderColor(c)
 	return e
 }
 
 // BorderWidth sets only the border width.
-func (e *SelectElement) BorderWidth(w float32) *SelectElement {
+func (e *SelectElement[T]) BorderWidth(w float32) *SelectElement[T] {
 	e.styleRef().BorderWidth(w)
 	return e
 }
 
 // BorderTopWidth sets the top border width.
-func (e *SelectElement) BorderTopWidth(v float32) *SelectElement {
+func (e *SelectElement[T]) BorderTopWidth(v float32) *SelectElement[T] {
 	e.styleRef().BorderTopWidth(v)
 	return e
 }
 
 // BorderRightWidth sets the right border width.
-func (e *SelectElement) BorderRightWidth(v float32) *SelectElement {
+func (e *SelectElement[T]) BorderRightWidth(v float32) *SelectElement[T] {
 	e.styleRef().BorderRightWidth(v)
 	return e
 }
 
 // BorderBottomWidth sets the bottom border width.
-func (e *SelectElement) BorderBottomWidth(v float32) *SelectElement {
+func (e *SelectElement[T]) BorderBottomWidth(v float32) *SelectElement[T] {
 	e.styleRef().BorderBottomWidth(v)
 	return e
 }
 
 // BorderLeftWidth sets the left border width.
-func (e *SelectElement) BorderLeftWidth(v float32) *SelectElement {
+func (e *SelectElement[T]) BorderLeftWidth(v float32) *SelectElement[T] {
 	e.styleRef().BorderLeftWidth(v)
 	return e
 }
 
 // BorderStartWidth sets the logical start border width.
-func (e *SelectElement) BorderStartWidth(v float32) *SelectElement {
+func (e *SelectElement[T]) BorderStartWidth(v float32) *SelectElement[T] {
 	e.styleRef().BorderStartWidth(v)
 	return e
 }
 
 // BorderEndWidth sets the logical end border width.
-func (e *SelectElement) BorderEndWidth(v float32) *SelectElement {
+func (e *SelectElement[T]) BorderEndWidth(v float32) *SelectElement[T] {
 	e.styleRef().BorderEndWidth(v)
 	return e
 }
 
 // Radius sets a uniform corner radius on all four physical corners.
 // Negative and NaN values are treated as 0; +Inf yields a pill or circle.
-func (e *SelectElement) Radius(r float32) *SelectElement {
+func (e *SelectElement[T]) Radius(r float32) *SelectElement[T] {
 	e.styleRef().Radius(r)
 	return e
 }
 
 // RadiusTopLeft sets the top-left corner radius in logical pixels.
-func (e *SelectElement) RadiusTopLeft(r float32) *SelectElement {
+func (e *SelectElement[T]) RadiusTopLeft(r float32) *SelectElement[T] {
 	e.styleRef().RadiusTopLeft(r)
 	return e
 }
 
 // RadiusTopRight sets the top-right corner radius in logical pixels.
-func (e *SelectElement) RadiusTopRight(r float32) *SelectElement {
+func (e *SelectElement[T]) RadiusTopRight(r float32) *SelectElement[T] {
 	e.styleRef().RadiusTopRight(r)
 	return e
 }
 
 // RadiusBottomRight sets the bottom-right corner radius in logical pixels.
-func (e *SelectElement) RadiusBottomRight(r float32) *SelectElement {
+func (e *SelectElement[T]) RadiusBottomRight(r float32) *SelectElement[T] {
 	e.styleRef().RadiusBottomRight(r)
 	return e
 }
 
 // RadiusBottomLeft sets the bottom-left corner radius in logical pixels.
-func (e *SelectElement) RadiusBottomLeft(r float32) *SelectElement {
+func (e *SelectElement[T]) RadiusBottomLeft(r float32) *SelectElement[T] {
 	e.styleRef().RadiusBottomLeft(r)
 	return e
 }
 
 // RadiusTopStart sets the top-start corner radius, resolved against the box's
 // own layout direction (top-left in LTR, top-right in RTL).
-func (e *SelectElement) RadiusTopStart(r float32) *SelectElement {
+func (e *SelectElement[T]) RadiusTopStart(r float32) *SelectElement[T] {
 	e.styleRef().RadiusTopStart(r)
 	return e
 }
 
 // RadiusTopEnd sets the top-end corner radius, resolved against the box's own
 // layout direction (top-right in LTR, top-left in RTL).
-func (e *SelectElement) RadiusTopEnd(r float32) *SelectElement {
+func (e *SelectElement[T]) RadiusTopEnd(r float32) *SelectElement[T] {
 	e.styleRef().RadiusTopEnd(r)
 	return e
 }
 
 // RadiusBottomEnd sets the bottom-end corner radius, resolved against the box's
 // own layout direction (bottom-right in LTR, bottom-left in RTL).
-func (e *SelectElement) RadiusBottomEnd(r float32) *SelectElement {
+func (e *SelectElement[T]) RadiusBottomEnd(r float32) *SelectElement[T] {
 	e.styleRef().RadiusBottomEnd(r)
 	return e
 }
 
 // RadiusBottomStart sets the bottom-start corner radius, resolved against the
 // box's own layout direction (bottom-left in LTR, bottom-right in RTL).
-func (e *SelectElement) RadiusBottomStart(r float32) *SelectElement {
+func (e *SelectElement[T]) RadiusBottomStart(r float32) *SelectElement[T] {
 	e.styleRef().RadiusBottomStart(r)
 	return e
 }
@@ -8511,7 +8511,7 @@ func (e *SelectElement) RadiusBottomStart(r float32) *SelectElement {
 // Opacity fades the element and its descendants as one composited group (CSS
 // opacity). Single-primitive and narrow disjoint subtrees avoid an offscreen
 // render target automatically in Scene.PopLayer.
-func (e *SelectElement) Opacity(a float32) *SelectElement {
+func (e *SelectElement[T]) Opacity(a float32) *SelectElement[T] {
 	e.styleRef().Opacity(a)
 	return e
 }
@@ -8525,7 +8525,7 @@ func (e *SelectElement) Opacity(a float32) *SelectElement {
 // ActiveStyle. A WebView or a text field other than an Editor cannot be
 // drawn scaled: one inside an element with a ScaleEffect other than 1 is a
 // build error, though not while the scale animates.
-func (e *SelectElement) ScaleEffect(scale float32) *SelectElement {
+func (e *SelectElement[T]) ScaleEffect(scale float32) *SelectElement[T] {
 	e.styleRef().ScaleEffect(scale)
 	return e
 }
@@ -8537,7 +8537,7 @@ func (e *SelectElement) ScaleEffect(scale float32) *SelectElement {
 // turn) and cannot turn a WebView or a text field other than an Editor.
 // The element is drawn offscreen and then composited, which costs a
 // texture while it is turned.
-func (e *SelectElement) RotationEffect(radians float32) *SelectElement {
+func (e *SelectElement[T]) RotationEffect(radians float32) *SelectElement[T] {
 	e.styleRef().RotationEffect(radians)
 	return e
 }
@@ -8547,31 +8547,31 @@ func (e *SelectElement) RotationEffect(radians float32) *SelectElement {
 // box: (0, 0) is the top left corner, (1, 1) the bottom right, and values
 // may lie outside. The default is the center, (0.5, 0.5); NaN and infinite
 // values are taken as 0.5.
-func (e *SelectElement) EffectOrigin(x float32, y float32) *SelectElement {
+func (e *SelectElement[T]) EffectOrigin(x float32, y float32) *SelectElement[T] {
 	e.styleRef().EffectOrigin(x, y)
 	return e
 }
 
 // TextColor sets the text color (inherited by descendants).
-func (e *SelectElement) TextColor(c Color) *SelectElement {
+func (e *SelectElement[T]) TextColor(c Color) *SelectElement[T] {
 	e.styleRef().TextColor(c)
 	return e
 }
 
 // FontSize sets the font size in logical pixels (inherited).
-func (e *SelectElement) FontSize(v float32) *SelectElement {
+func (e *SelectElement[T]) FontSize(v float32) *SelectElement[T] {
 	e.styleRef().FontSize(v)
 	return e
 }
 
 // FontWeight sets the font weight (inherited).
-func (e *SelectElement) FontWeight(w Weight) *SelectElement {
+func (e *SelectElement[T]) FontWeight(w Weight) *SelectElement[T] {
 	e.styleRef().FontWeight(w)
 	return e
 }
 
 // Bold is FontWeight(Bold).
-func (e *SelectElement) Bold() *SelectElement {
+func (e *SelectElement[T]) Bold() *SelectElement[T] {
 	e.styleRef().Bold()
 	return e
 }
@@ -8581,21 +8581,21 @@ func (e *SelectElement) Bold() *SelectElement {
 // earlier FontFamily or Mono on this Style); use FontFamilies(FontSansSerif)
 // to reset to the default proportional family. Mono is equivalent to
 // FontFamily(FontFamilies(FontMonospace)); the later call wins.
-func (e *SelectElement) FontFamily(f FontFamily) *SelectElement {
+func (e *SelectElement[T]) FontFamily(f FontFamily) *SelectElement[T] {
 	e.styleRef().FontFamily(f)
 	return e
 }
 
 // Mono selects the monospace font family (inherited), equivalent to
 // FontFamily(FontFamilies(FontMonospace)); the later call wins.
-func (e *SelectElement) Mono() *SelectElement {
+func (e *SelectElement[T]) Mono() *SelectElement[T] {
 	e.styleRef().Mono()
 	return e
 }
 
 // OverflowWrap sets whether an unbreakable word wraps when it overflows the
 // line width (inherited).
-func (e *SelectElement) OverflowWrap(w OverflowWrap) *SelectElement {
+func (e *SelectElement[T]) OverflowWrap(w OverflowWrap) *SelectElement[T] {
 	e.styleRef().OverflowWrap(w)
 	return e
 }
@@ -8603,7 +8603,7 @@ func (e *SelectElement) OverflowWrap(w OverflowWrap) *SelectElement {
 // TextScaleFixed controls whether text within this subtree ignores (true) or
 // follows (false) system TextScale (inherited). Passing false re-enables
 // system text scaling inside a fixed ancestor.
-func (e *SelectElement) TextScaleFixed(fixed bool) *SelectElement {
+func (e *SelectElement[T]) TextScaleFixed(fixed bool) *SelectElement[T] {
 	e.styleRef().TextScaleFixed(fixed)
 	return e
 }
@@ -8614,32 +8614,32 @@ func (e *SelectElement) TextScaleFixed(fixed bool) *SelectElement {
 // Passing TextRoleInherit clears any lower-layer TextRole declaration so the
 // element inherits typography from its parent (or falls back to the control's
 // own default typography layer when one exists).
-func (e *SelectElement) TextRole(r TextRole) *SelectElement {
+func (e *SelectElement[T]) TextRole(r TextRole) *SelectElement[T] {
 	e.styleRef().TextRole(r)
 	return e
 }
 
 // TextAlign aligns lines of text: Start, Center or End (inherited).
-func (e *SelectElement) TextAlign(a Align) *SelectElement {
+func (e *SelectElement[T]) TextAlign(a Align) *SelectElement[T] {
 	e.styleRef().TextAlign(a)
 	return e
 }
 
 // LineHeight sets the line height as a multiple of the font size (inherited).
-func (e *SelectElement) LineHeight(multiple float32) *SelectElement {
+func (e *SelectElement[T]) LineHeight(multiple float32) *SelectElement[T] {
 	e.styleRef().LineHeight(multiple)
 	return e
 }
 
 // MaxLines limits wrapped text to n lines, ending with an ellipsis (inherited).
-func (e *SelectElement) MaxLines(n int) *SelectElement {
+func (e *SelectElement[T]) MaxLines(n int) *SelectElement[T] {
 	e.styleRef().MaxLines(n)
 	return e
 }
 
 // Truncate keeps text on one line and ends it with an ellipsis when it does
 // not fit (inherited). The full text stays available to Agents and AX.
-func (e *SelectElement) Truncate() *SelectElement {
+func (e *SelectElement[T]) Truncate() *SelectElement[T] {
 	e.styleRef().Truncate()
 	return e
 }
@@ -8653,13 +8653,13 @@ func (e *SelectElement) Truncate() *SelectElement {
 // language than the app, such as a Japanese name in a Chinese UI; "" goes
 // back to the system's preferred languages. Use TextSpan.Lang for part of a
 // rich text.
-func (e *SelectElement) Lang(tag string) *SelectElement {
+func (e *SelectElement[T]) Lang(tag string) *SelectElement[T] {
 	e.styleRef().Lang(tag)
 	return e
 }
 
 // Cursor sets the pointer shape shown while hovering.
-func (e *SelectElement) Cursor(c Cursor) *SelectElement {
+func (e *SelectElement[T]) Cursor(c Cursor) *SelectElement[T] {
 	e.styleRef().Cursor(c)
 	return e
 }
@@ -8677,7 +8677,7 @@ func (e *SelectElement) Cursor(c Cursor) *SelectElement {
 // With reduced motion, macOS and iOS keep color and opacity transitions and
 // the fades of Enter and Exit. On other platforms animations complete
 // immediately.
-func (e *SelectElement) Transition(d time.Duration) *SelectElement {
+func (e *SelectElement[T]) Transition(d time.Duration) *SelectElement[T] {
 	e.styleRef().Transition(d)
 	return e
 }
@@ -8691,7 +8691,7 @@ func (e *SelectElement) Transition(d time.Duration) *SelectElement {
 // in a state style applies to animations into that state. For a staggered
 // list, delay row i by time.Duration(i) * step. Negative durations are
 // normalized to 0.
-func (e *SelectElement) Delay(d time.Duration) *SelectElement {
+func (e *SelectElement[T]) Delay(d time.Duration) *SelectElement[T] {
 	e.styleRef().Delay(d)
 	return e
 }
@@ -8699,7 +8699,7 @@ func (e *SelectElement) Delay(d time.Duration) *SelectElement {
 // Ease selects the curve of the element's animations: EaseOut (the
 // default), EaseIn, EaseInOut, Linear, Spring, or a CubicBezier or
 // SpringBounce curve.
-func (e *SelectElement) Ease(curve Easing) *SelectElement {
+func (e *SelectElement[T]) Ease(curve Easing) *SelectElement[T] {
 	e.styleRef().Ease(curve)
 	return e
 }
@@ -8707,7 +8707,7 @@ func (e *SelectElement) Ease(curve Easing) *SelectElement {
 // EnterTiming sets the complete timing of Enter, instead of Transition,
 // Delay and Ease: fields left zero take Timing's defaults rather than the
 // element's.
-func (e *SelectElement) EnterTiming(t Timing) *SelectElement {
+func (e *SelectElement[T]) EnterTiming(t Timing) *SelectElement[T] {
 	e.styleRef().EnterTiming(t)
 	return e
 }
@@ -8715,7 +8715,7 @@ func (e *SelectElement) EnterTiming(t Timing) *SelectElement {
 // ExitTiming sets the complete timing of Exit, instead of Transition,
 // Delay and Ease: fields left zero take Timing's defaults rather than the
 // element's.
-func (e *SelectElement) ExitTiming(t Timing) *SelectElement {
+func (e *SelectElement[T]) ExitTiming(t Timing) *SelectElement[T] {
 	e.styleRef().ExitTiming(t)
 	return e
 }
@@ -8724,7 +8724,7 @@ func (e *SelectElement) ExitTiming(t Timing) *SelectElement {
 // position and size instead of jumping there: after reordering, insertion
 // or removal of siblings, or a size change. Only painting moves; layout,
 // hit testing and semantics use the final position at once.
-func (e *SelectElement) AnimateLayout() *SelectElement {
+func (e *SelectElement[T]) AnimateLayout() *SelectElement[T] {
 	e.styleRef().AnimateLayout()
 	return e
 }
@@ -8734,7 +8734,7 @@ func (e *SelectElement) AnimateLayout() *SelectElement {
 // card moved to another column), it glides from where the element with
 // the same key was, above everything else, instead of exiting there and
 // entering here.
-func (e *SelectElement) AnimateLayoutAs(key string) *SelectElement {
+func (e *SelectElement[T]) AnimateLayoutAs(key string) *SelectElement[T] {
 	e.styleRef().AnimateLayoutAs(key)
 	return e
 }
@@ -8743,7 +8743,7 @@ func (e *SelectElement) AnimateLayoutAs(key string) *SelectElement {
 // element that was already shown: from m (Fade, or an offset such as
 // Motion{Y: 8}) to its normal look. Elements present in the first frame
 // do not animate in.
-func (e *SelectElement) Enter(m Motion) *SelectElement {
+func (e *SelectElement[T]) Enter(m Motion) *SelectElement[T] {
 	e.styleRef().Enter(m)
 	return e
 }
@@ -8752,7 +8752,7 @@ func (e *SelectElement) Enter(m Motion) *SelectElement {
 // hidden: a painted copy of its last frame moves to m and fades away. The
 // copy is inert: it does not take input or focus and is not in the
 // semantic tree.
-func (e *SelectElement) Exit(m Motion) *SelectElement {
+func (e *SelectElement[T]) Exit(m Motion) *SelectElement[T] {
 	e.styleRef().Exit(m)
 	return e
 }
@@ -8760,7 +8760,7 @@ func (e *SelectElement) Exit(m Motion) *SelectElement {
 // Shadow draws a box shadow with the given parameters (CSS box-shadow).
 // Passing BoxShadow{} explicitly clears any inherited or previously set shadow
 // (equivalent to CSS box-shadow: none) while keeping the declaration bit set.
-func (e *SelectElement) Shadow(sh BoxShadow) *SelectElement {
+func (e *SelectElement[T]) Shadow(sh BoxShadow) *SelectElement[T] {
 	e.styleRef().Shadow(sh)
 	return e
 }
@@ -8775,67 +8775,67 @@ func (e *SelectElement) Shadow(sh BoxShadow) *SelectElement {
 // keeping the declaration bit set. Explicit Background/BackgroundFrom overrides the surface fill
 // color, explicit Shadow (including Shadow(BoxShadow{})) overrides the shadow,
 // and any active border suppresses the elevation inner highlight.
-func (e *SelectElement) Elevation(level Elevation) *SelectElement {
+func (e *SelectElement[T]) Elevation(level Elevation) *SelectElement[T] {
 	e.styleRef().Elevation(level)
 	return e
 }
 
 // HoverStyle refines the style while the pointer is over the element.
-func (e *SelectElement) HoverStyle(fn func(s *Style)) *SelectElement {
+func (e *SelectElement[T]) HoverStyle(fn func(s *Style)) *SelectElement[T] {
 	e.states().hover = append(e.states().hover, fn)
 	return e
 }
 
 // ActiveStyle refines the style while the element is pressed.
-func (e *SelectElement) ActiveStyle(fn func(s *Style)) *SelectElement {
+func (e *SelectElement[T]) ActiveStyle(fn func(s *Style)) *SelectElement[T] {
 	e.states().active = append(e.states().active, fn)
 	return e
 }
 
 // FocusStyle refines the style while the element has keyboard focus.
-func (e *SelectElement) FocusStyle(fn func(s *Style)) *SelectElement {
+func (e *SelectElement[T]) FocusStyle(fn func(s *Style)) *SelectElement[T] {
 	e.states().focus = append(e.states().focus, fn)
 	return e
 }
 
 // DisabledStyle refines the style while the element is disabled.
-func (e *SelectElement) DisabledStyle(fn func(s *Style)) *SelectElement {
+func (e *SelectElement[T]) DisabledStyle(fn func(s *Style)) *SelectElement[T] {
 	e.states().disabled = append(e.states().disabled, fn)
 	return e
 }
 
 // BackgroundFrom binds the element's background color to src, evaluated when painted without rebuilding the tree.
-func (e *SelectElement) BackgroundFrom(src Source[Color]) *SelectElement {
+func (e *SelectElement[T]) BackgroundFrom(src Source[Color]) *SelectElement[T] {
 	e.baseRef().bindBg(src)
 	return e
 }
 
 // BorderColorFrom binds the element's border color to src, evaluated when painted without rebuilding the tree.
-func (e *SelectElement) BorderColorFrom(src Source[Color]) *SelectElement {
+func (e *SelectElement[T]) BorderColorFrom(src Source[Color]) *SelectElement[T] {
 	e.baseRef().bindBorderColor(src)
 	return e
 }
 
 // TextColorFrom binds the element's text color to src, evaluated when painted without rebuilding the tree.
-func (e *SelectElement) TextColorFrom(src Source[Color]) *SelectElement {
+func (e *SelectElement[T]) TextColorFrom(src Source[Color]) *SelectElement[T] {
 	e.baseRef().bindTextColor(src)
 	return e
 }
 
 // OpacityFrom binds the element's opacity to src, evaluated when painted without rebuilding the tree.
-func (e *SelectElement) OpacityFrom(src Source[float32]) *SelectElement {
+func (e *SelectElement[T]) OpacityFrom(src Source[float32]) *SelectElement[T] {
 	e.baseRef().bindOpacity(src)
 	return e
 }
 
 // ScaleEffectFrom binds the element's scale transform to src, evaluated when painted without rebuilding the tree.
-func (e *SelectElement) ScaleEffectFrom(src Source[float32]) *SelectElement {
+func (e *SelectElement[T]) ScaleEffectFrom(src Source[float32]) *SelectElement[T] {
 	e.baseRef().bindScaleEffect(src)
 	return e
 }
 
 // RotationEffectFrom binds the element's rotation transform in radians to src, evaluated when painted without rebuilding the tree.
-func (e *SelectElement) RotationEffectFrom(src Source[float32]) *SelectElement {
+func (e *SelectElement[T]) RotationEffectFrom(src Source[float32]) *SelectElement[T] {
 	e.baseRef().bindRotationEffect(src)
 	return e
 }
@@ -8844,7 +8844,7 @@ func (e *SelectElement) RotationEffectFrom(src Source[float32]) *SelectElement {
 // Opacity, ScaleEffect, RotationEffect, Underline) when the element is painted,
 // without rebuilding or laying out the tree. Setting any other style property
 // fails the frame.
-func (e *SelectElement) PaintStyle(fn func(at FrameClock, s *Style)) *SelectElement {
+func (e *SelectElement[T]) PaintStyle(fn func(at FrameClock, s *Style)) *SelectElement[T] {
 	e.baseRef().addPaintStyle(fn)
 	return e
 }
@@ -8854,7 +8854,7 @@ func (e *SelectElement) PaintStyle(fn func(at FrameClock, s *Style)) *SelectElem
 // (including anchored layers) without labels and values, keeping roles,
 // IDs, bounds and actions, and their screenshots show its bounds as an
 // opaque block. The window, accessibility and headless tests are unaffected.
-func (e *SelectElement) Private() *SelectElement {
+func (e *SelectElement[T]) Private() *SelectElement[T] {
 	e.markPrivate()
 	return e
 }
@@ -8863,7 +8863,7 @@ func (e *SelectElement) Private() *SelectElement {
 // r.Focus(cx), r.ScrollIntoView(cx, ScrollOptions{}) and so on, and tests can read its full
 // ID with r.ID(), without building the full ID from every ancestor. The
 // element needs an ID; a Ref names one element per frame (see Ref).
-func (e *SelectElement) Ref(r *Ref) *SelectElement {
+func (e *SelectElement[T]) Ref(r *Ref) *SelectElement[T] {
 	e.setRef(r)
 	return e
 }
@@ -38963,6 +38963,973 @@ func (e *TreeElement[T]) Private() *TreeElement[T] {
 // ID with r.ID(), without building the full ID from every ancestor. The
 // element needs an ID; a Ref names one element per frame (see Ref).
 func (e *TreeElement[T]) Ref(r *Ref) *TreeElement[T] {
+	e.setRef(r)
+	return e
+}
+
+// Hidden removes the element from layout and painting (display: none).
+func (e *TreeTableElement[T]) Hidden(hidden bool) *TreeTableElement[T] {
+	e.styleRef().Hidden(hidden)
+	return e
+}
+
+// Row lays children out horizontally (flex-direction: row, the default).
+func (e *TreeTableElement[T]) Row() *TreeTableElement[T] {
+	e.styleRef().Row()
+	return e
+}
+
+// Column lays children out vertically (flex-direction: column).
+func (e *TreeTableElement[T]) Column() *TreeTableElement[T] {
+	e.styleRef().Column()
+	return e
+}
+
+// RowReverse is flex-direction: row-reverse.
+func (e *TreeTableElement[T]) RowReverse() *TreeTableElement[T] {
+	e.styleRef().RowReverse()
+	return e
+}
+
+// ColumnReverse is flex-direction: column-reverse.
+func (e *TreeTableElement[T]) ColumnReverse() *TreeTableElement[T] {
+	e.styleRef().ColumnReverse()
+	return e
+}
+
+// GridColumn places the element at 0-based column index from the start edge of
+// its grid container (ignored outside a grid). Negative or out-of-range indexes
+// report a frame build error; use GridColumnAuto to restore automatic placement.
+func (e *TreeTableElement[T]) GridColumn(index int) *TreeTableElement[T] {
+	e.styleRef().GridColumn(index)
+	return e
+}
+
+// GridRow places the element at 0-based row index from the top edge of its grid
+// container (ignored outside a grid). Negative or out-of-range indexes report a
+// frame build error; use GridRowAuto to restore automatic placement.
+func (e *TreeTableElement[T]) GridRow(index int) *TreeTableElement[T] {
+	e.styleRef().GridRow(index)
+	return e
+}
+
+// GridColumnAuto restores automatic column placement for the element, overriding
+// any earlier GridColumn declaration.
+func (e *TreeTableElement[T]) GridColumnAuto() *TreeTableElement[T] {
+	e.styleRef().GridColumnAuto()
+	return e
+}
+
+// GridRowAuto restores automatic row placement for the element, overriding any
+// earlier GridRow declaration.
+func (e *TreeTableElement[T]) GridRowAuto() *TreeTableElement[T] {
+	e.styleRef().GridRowAuto()
+	return e
+}
+
+// GridColumnSpan makes the element span n columns in its grid container
+// (ignored outside a grid). n <= 0 or n > 10000 reports a frame build error.
+func (e *TreeTableElement[T]) GridColumnSpan(n int) *TreeTableElement[T] {
+	e.styleRef().GridColumnSpan(n)
+	return e
+}
+
+// GridRowSpan makes the element span n rows in its grid container (ignored
+// outside a grid). n <= 0 or n > 10000 reports a frame build error.
+func (e *TreeTableElement[T]) GridRowSpan(n int) *TreeTableElement[T] {
+	e.styleRef().GridRowSpan(n)
+	return e
+}
+
+// JustifySelf overrides the grid container's JustifyItems for this element on
+// the inline axis (ignored outside a grid). Baseline behaves as Start.
+func (e *TreeTableElement[T]) JustifySelf(a Align) *TreeTableElement[T] {
+	e.styleRef().JustifySelf(a)
+	return e
+}
+
+// LayoutDirection sets the writing direction of this box and its children.
+// LayoutDirectionAutomatic restores the direction inherited from its parent.
+func (e *TreeTableElement[T]) LayoutDirection(d LayoutDirection) *TreeTableElement[T] {
+	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
+func (e *TreeTableElement[T]) FlexWrap() *TreeTableElement[T] {
+	e.styleRef().FlexWrap()
+	return e
+}
+
+// Gap sets the space between children in both directions.
+func (e *TreeTableElement[T]) Gap(v float32) *TreeTableElement[T] {
+	e.styleRef().Gap(v)
+	return e
+}
+
+// GapX sets the horizontal space between children (column-gap).
+func (e *TreeTableElement[T]) GapX(v float32) *TreeTableElement[T] {
+	e.styleRef().GapX(v)
+	return e
+}
+
+// GapY sets the vertical space between children (row-gap).
+func (e *TreeTableElement[T]) GapY(v float32) *TreeTableElement[T] {
+	e.styleRef().GapY(v)
+	return e
+}
+
+// Padding sets padding on all sides.
+func (e *TreeTableElement[T]) Padding(v float32) *TreeTableElement[T] {
+	e.styleRef().Padding(v)
+	return e
+}
+
+// PaddingX sets left and right padding.
+func (e *TreeTableElement[T]) PaddingX(v float32) *TreeTableElement[T] {
+	e.styleRef().PaddingX(v)
+	return e
+}
+
+// PaddingY sets top and bottom padding.
+func (e *TreeTableElement[T]) PaddingY(v float32) *TreeTableElement[T] {
+	e.styleRef().PaddingY(v)
+	return e
+}
+
+// PaddingTop sets top padding.
+func (e *TreeTableElement[T]) PaddingTop(v float32) *TreeTableElement[T] {
+	e.styleRef().PaddingTop(v)
+	return e
+}
+
+// PaddingRight sets right padding.
+func (e *TreeTableElement[T]) PaddingRight(v float32) *TreeTableElement[T] {
+	e.styleRef().PaddingRight(v)
+	return e
+}
+
+// PaddingBottom sets bottom padding.
+func (e *TreeTableElement[T]) PaddingBottom(v float32) *TreeTableElement[T] {
+	e.styleRef().PaddingBottom(v)
+	return e
+}
+
+// PaddingLeft sets left padding.
+func (e *TreeTableElement[T]) PaddingLeft(v float32) *TreeTableElement[T] {
+	e.styleRef().PaddingLeft(v)
+	return e
+}
+
+// PaddingStart sets the padding on the logical start side of this box.
+func (e *TreeTableElement[T]) PaddingStart(v float32) *TreeTableElement[T] {
+	e.styleRef().PaddingStart(v)
+	return e
+}
+
+// PaddingEnd sets the padding on the logical end side of this box.
+func (e *TreeTableElement[T]) PaddingEnd(v float32) *TreeTableElement[T] {
+	e.styleRef().PaddingEnd(v)
+	return e
+}
+
+// Margin sets margin on all sides.
+func (e *TreeTableElement[T]) Margin(v float32) *TreeTableElement[T] {
+	e.styleRef().Margin(v)
+	return e
+}
+
+// MarginX sets left and right margin.
+func (e *TreeTableElement[T]) MarginX(v float32) *TreeTableElement[T] {
+	e.styleRef().MarginX(v)
+	return e
+}
+
+// MarginY sets top and bottom margin.
+func (e *TreeTableElement[T]) MarginY(v float32) *TreeTableElement[T] {
+	e.styleRef().MarginY(v)
+	return e
+}
+
+// MarginTop sets top margin.
+func (e *TreeTableElement[T]) MarginTop(v float32) *TreeTableElement[T] {
+	e.styleRef().MarginTop(v)
+	return e
+}
+
+// MarginRight sets right margin.
+func (e *TreeTableElement[T]) MarginRight(v float32) *TreeTableElement[T] {
+	e.styleRef().MarginRight(v)
+	return e
+}
+
+// MarginBottom sets bottom margin.
+func (e *TreeTableElement[T]) MarginBottom(v float32) *TreeTableElement[T] {
+	e.styleRef().MarginBottom(v)
+	return e
+}
+
+// MarginLeft sets left margin.
+func (e *TreeTableElement[T]) MarginLeft(v float32) *TreeTableElement[T] {
+	e.styleRef().MarginLeft(v)
+	return e
+}
+
+// MarginStart sets the margin on the logical start side of this box.
+func (e *TreeTableElement[T]) MarginStart(v float32) *TreeTableElement[T] {
+	e.styleRef().MarginStart(v)
+	return e
+}
+
+// MarginEnd sets the margin on the logical end side of this box.
+func (e *TreeTableElement[T]) MarginEnd(v float32) *TreeTableElement[T] {
+	e.styleRef().MarginEnd(v)
+	return e
+}
+
+// Width sets a fixed width.
+func (e *TreeTableElement[T]) Width(v float32) *TreeTableElement[T] {
+	e.styleRef().Width(v)
+	return e
+}
+
+// Height sets a fixed height.
+func (e *TreeTableElement[T]) Height(v float32) *TreeTableElement[T] {
+	e.styleRef().Height(v)
+	return e
+}
+
+// WidthAuto restores automatic width sizing (CSS width: auto), overriding any
+// earlier fixed or percentage width declaration.
+func (e *TreeTableElement[T]) WidthAuto() *TreeTableElement[T] {
+	e.styleRef().WidthAuto()
+	return e
+}
+
+// HeightAuto restores automatic height sizing (CSS height: auto), overriding
+// any earlier fixed or percentage height declaration.
+func (e *TreeTableElement[T]) HeightAuto() *TreeTableElement[T] {
+	e.styleRef().HeightAuto()
+	return e
+}
+
+// Size sets a fixed width and height.
+func (e *TreeTableElement[T]) Size(v float32) *TreeTableElement[T] {
+	e.styleRef().Size(v)
+	return e
+}
+
+// WidthPercent sets the width as a percentage (0-100) of the parent.
+func (e *TreeTableElement[T]) WidthPercent(p float32) *TreeTableElement[T] {
+	e.styleRef().WidthPercent(p)
+	return e
+}
+
+// HeightPercent sets the height as a percentage (0-100) of the parent.
+func (e *TreeTableElement[T]) HeightPercent(p float32) *TreeTableElement[T] {
+	e.styleRef().HeightPercent(p)
+	return e
+}
+
+// WidthFull makes the element as wide as its parent's content box.
+func (e *TreeTableElement[T]) WidthFull() *TreeTableElement[T] {
+	e.styleRef().WidthFull()
+	return e
+}
+
+// HeightFull makes the element as tall as its parent's content box.
+func (e *TreeTableElement[T]) HeightFull() *TreeTableElement[T] {
+	e.styleRef().HeightFull()
+	return e
+}
+
+// SizeFull fills the parent's content box.
+func (e *TreeTableElement[T]) SizeFull() *TreeTableElement[T] {
+	e.styleRef().SizeFull()
+	return e
+}
+
+// MinWidth sets the minimum width.
+func (e *TreeTableElement[T]) MinWidth(v float32) *TreeTableElement[T] {
+	e.styleRef().MinWidth(v)
+	return e
+}
+
+// MinHeight sets the minimum height.
+func (e *TreeTableElement[T]) MinHeight(v float32) *TreeTableElement[T] {
+	e.styleRef().MinHeight(v)
+	return e
+}
+
+// MaxWidth sets the maximum width.
+func (e *TreeTableElement[T]) MaxWidth(v float32) *TreeTableElement[T] {
+	e.styleRef().MaxWidth(v)
+	return e
+}
+
+// MaxHeight sets the maximum height.
+func (e *TreeTableElement[T]) MaxHeight(v float32) *TreeTableElement[T] {
+	e.styleRef().MaxHeight(v)
+	return e
+}
+
+// MaxWidthNone removes any maximum width limit (CSS max-width: none),
+// overriding earlier MaxWidth declarations such as control defaults.
+func (e *TreeTableElement[T]) MaxWidthNone() *TreeTableElement[T] {
+	e.styleRef().MaxWidthNone()
+	return e
+}
+
+// MaxHeightNone removes any maximum height limit (CSS max-height: none),
+// overriding earlier MaxHeight declarations such as control defaults.
+func (e *TreeTableElement[T]) MaxHeightNone() *TreeTableElement[T] {
+	e.styleRef().MaxHeightNone()
+	return e
+}
+
+// Grow sets flex-grow.
+func (e *TreeTableElement[T]) Grow(v float32) *TreeTableElement[T] {
+	e.styleRef().Grow(v)
+	return e
+}
+
+// Shrink sets flex-shrink (default 1).
+func (e *TreeTableElement[T]) Shrink(v float32) *TreeTableElement[T] {
+	e.styleRef().Shrink(v)
+	return e
+}
+
+// Basis sets flex-basis.
+func (e *TreeTableElement[T]) Basis(v float32) *TreeTableElement[T] {
+	e.styleRef().Basis(v)
+	return e
+}
+
+// Flex1 is flex: 1 1 0 — share the remaining space equally.
+func (e *TreeTableElement[T]) Flex1() *TreeTableElement[T] {
+	e.styleRef().Flex1()
+	return e
+}
+
+// AlignItems sets how children are aligned on the cross axis.
+func (e *TreeTableElement[T]) AlignItems(a Align) *TreeTableElement[T] {
+	e.styleRef().AlignItems(a)
+	return e
+}
+
+// AlignSelf overrides the parent's AlignItems for this element.
+func (e *TreeTableElement[T]) AlignSelf(a Align) *TreeTableElement[T] {
+	e.styleRef().AlignSelf(a)
+	return e
+}
+
+// AlignContent sets how wrapped lines are distributed on the cross axis.
+func (e *TreeTableElement[T]) AlignContent(a Align) *TreeTableElement[T] {
+	e.styleRef().AlignContent(a)
+	return e
+}
+
+// JustifyContent sets how children are distributed on the main axis.
+func (e *TreeTableElement[T]) JustifyContent(a Align) *TreeTableElement[T] {
+	e.styleRef().JustifyContent(a)
+	return e
+}
+
+// Absolute takes the element out of flow; position it with Inset/Top/...
+// relative to the parent's padding box.
+func (e *TreeTableElement[T]) Absolute() *TreeTableElement[T] {
+	e.styleRef().Absolute()
+	return e
+}
+
+// Inset sets top, right, bottom and left offsets.
+func (e *TreeTableElement[T]) Inset(v float32) *TreeTableElement[T] {
+	e.styleRef().Inset(v)
+	return e
+}
+
+// Top sets the top offset of an absolutely positioned element.
+func (e *TreeTableElement[T]) Top(v float32) *TreeTableElement[T] {
+	e.styleRef().Top(v)
+	return e
+}
+
+// Right sets the right offset of an absolutely positioned element.
+func (e *TreeTableElement[T]) Right(v float32) *TreeTableElement[T] {
+	e.styleRef().Right(v)
+	return e
+}
+
+// Bottom sets the bottom offset of an absolutely positioned element.
+func (e *TreeTableElement[T]) Bottom(v float32) *TreeTableElement[T] {
+	e.styleRef().Bottom(v)
+	return e
+}
+
+// Left sets the left offset of an absolutely positioned element.
+func (e *TreeTableElement[T]) Left(v float32) *TreeTableElement[T] {
+	e.styleRef().Left(v)
+	return e
+}
+
+// TopPercent sets the top offset of an absolutely positioned element as
+// a percentage (0-100) of the height of the parent's padding box.
+func (e *TreeTableElement[T]) TopPercent(p float32) *TreeTableElement[T] {
+	e.styleRef().TopPercent(p)
+	return e
+}
+
+// RightPercent sets the right offset of an absolutely positioned element as
+// a percentage (0-100) of the width of the parent's padding box.
+func (e *TreeTableElement[T]) RightPercent(p float32) *TreeTableElement[T] {
+	e.styleRef().RightPercent(p)
+	return e
+}
+
+// BottomPercent sets the bottom offset of an absolutely positioned element as
+// a percentage (0-100) of the height of the parent's padding box.
+func (e *TreeTableElement[T]) BottomPercent(p float32) *TreeTableElement[T] {
+	e.styleRef().BottomPercent(p)
+	return e
+}
+
+// LeftPercent sets the left offset of an absolutely positioned element as
+// a percentage (0-100) of the width of the parent's padding box.
+func (e *TreeTableElement[T]) LeftPercent(p float32) *TreeTableElement[T] {
+	e.styleRef().LeftPercent(p)
+	return e
+}
+
+// InsetStart sets the offset from the start side of the containing block.
+func (e *TreeTableElement[T]) InsetStart(v float32) *TreeTableElement[T] {
+	e.styleRef().InsetStart(v)
+	return e
+}
+
+// InsetStartPercent sets the offset from the start side of the containing block as a percentage (0-100) of its width.
+func (e *TreeTableElement[T]) InsetStartPercent(v float32) *TreeTableElement[T] {
+	e.styleRef().InsetStartPercent(v)
+	return e
+}
+
+// InsetEnd sets the offset from the end side of the containing block.
+func (e *TreeTableElement[T]) InsetEnd(v float32) *TreeTableElement[T] {
+	e.styleRef().InsetEnd(v)
+	return e
+}
+
+// InsetEndPercent sets the offset from the end side of the containing block as a percentage (0-100) of its width.
+func (e *TreeTableElement[T]) InsetEndPercent(v float32) *TreeTableElement[T] {
+	e.styleRef().InsetEndPercent(v)
+	return e
+}
+
+// OverflowHidden clips children, and overflowing Text/Rich content, to the padding box.
+func (e *TreeTableElement[T]) OverflowHidden() *TreeTableElement[T] {
+	e.styleRef().OverflowHidden()
+	return e
+}
+
+// OverflowYScroll clips children and scrolls vertically.
+func (e *TreeTableElement[T]) OverflowYScroll() *TreeTableElement[T] {
+	e.styleRef().OverflowYScroll()
+	return e
+}
+
+// OverflowXScroll clips children and scrolls horizontally.
+func (e *TreeTableElement[T]) OverflowXScroll() *TreeTableElement[T] {
+	e.styleRef().OverflowXScroll()
+	return e
+}
+
+// OverflowScroll clips children and scrolls in both directions.
+func (e *TreeTableElement[T]) OverflowScroll() *TreeTableElement[T] {
+	e.styleRef().OverflowScroll()
+	return e
+}
+
+// ScrollbarVisibility sets the scrollbar visibility on both axes.
+func (e *TreeTableElement[T]) ScrollbarVisibility(v ScrollbarVisibility) *TreeTableElement[T] {
+	e.styleRef().ScrollbarVisibility(v)
+	return e
+}
+
+// ScrollbarVisibilityX sets the horizontal scrollbar visibility.
+func (e *TreeTableElement[T]) ScrollbarVisibilityX(v ScrollbarVisibility) *TreeTableElement[T] {
+	e.styleRef().ScrollbarVisibilityX(v)
+	return e
+}
+
+// ScrollbarVisibilityY sets the vertical scrollbar visibility.
+func (e *TreeTableElement[T]) ScrollbarVisibilityY(v ScrollbarVisibility) *TreeTableElement[T] {
+	e.styleRef().ScrollbarVisibilityY(v)
+	return e
+}
+
+// Background sets the background color.
+func (e *TreeTableElement[T]) Background(c Color) *TreeTableElement[T] {
+	e.styleRef().Background(c)
+	return e
+}
+
+// Border sets a uniform inside border.
+func (e *TreeTableElement[T]) Border(width float32, c Color) *TreeTableElement[T] {
+	e.styleRef().Border(width, c)
+	return e
+}
+
+// BorderColor sets only the border color.
+func (e *TreeTableElement[T]) BorderColor(c Color) *TreeTableElement[T] {
+	e.styleRef().BorderColor(c)
+	return e
+}
+
+// BorderWidth sets only the border width.
+func (e *TreeTableElement[T]) BorderWidth(w float32) *TreeTableElement[T] {
+	e.styleRef().BorderWidth(w)
+	return e
+}
+
+// BorderTopWidth sets the top border width.
+func (e *TreeTableElement[T]) BorderTopWidth(v float32) *TreeTableElement[T] {
+	e.styleRef().BorderTopWidth(v)
+	return e
+}
+
+// BorderRightWidth sets the right border width.
+func (e *TreeTableElement[T]) BorderRightWidth(v float32) *TreeTableElement[T] {
+	e.styleRef().BorderRightWidth(v)
+	return e
+}
+
+// BorderBottomWidth sets the bottom border width.
+func (e *TreeTableElement[T]) BorderBottomWidth(v float32) *TreeTableElement[T] {
+	e.styleRef().BorderBottomWidth(v)
+	return e
+}
+
+// BorderLeftWidth sets the left border width.
+func (e *TreeTableElement[T]) BorderLeftWidth(v float32) *TreeTableElement[T] {
+	e.styleRef().BorderLeftWidth(v)
+	return e
+}
+
+// BorderStartWidth sets the logical start border width.
+func (e *TreeTableElement[T]) BorderStartWidth(v float32) *TreeTableElement[T] {
+	e.styleRef().BorderStartWidth(v)
+	return e
+}
+
+// BorderEndWidth sets the logical end border width.
+func (e *TreeTableElement[T]) BorderEndWidth(v float32) *TreeTableElement[T] {
+	e.styleRef().BorderEndWidth(v)
+	return e
+}
+
+// Radius sets a uniform corner radius on all four physical corners.
+// Negative and NaN values are treated as 0; +Inf yields a pill or circle.
+func (e *TreeTableElement[T]) Radius(r float32) *TreeTableElement[T] {
+	e.styleRef().Radius(r)
+	return e
+}
+
+// RadiusTopLeft sets the top-left corner radius in logical pixels.
+func (e *TreeTableElement[T]) RadiusTopLeft(r float32) *TreeTableElement[T] {
+	e.styleRef().RadiusTopLeft(r)
+	return e
+}
+
+// RadiusTopRight sets the top-right corner radius in logical pixels.
+func (e *TreeTableElement[T]) RadiusTopRight(r float32) *TreeTableElement[T] {
+	e.styleRef().RadiusTopRight(r)
+	return e
+}
+
+// RadiusBottomRight sets the bottom-right corner radius in logical pixels.
+func (e *TreeTableElement[T]) RadiusBottomRight(r float32) *TreeTableElement[T] {
+	e.styleRef().RadiusBottomRight(r)
+	return e
+}
+
+// RadiusBottomLeft sets the bottom-left corner radius in logical pixels.
+func (e *TreeTableElement[T]) RadiusBottomLeft(r float32) *TreeTableElement[T] {
+	e.styleRef().RadiusBottomLeft(r)
+	return e
+}
+
+// RadiusTopStart sets the top-start corner radius, resolved against the box's
+// own layout direction (top-left in LTR, top-right in RTL).
+func (e *TreeTableElement[T]) RadiusTopStart(r float32) *TreeTableElement[T] {
+	e.styleRef().RadiusTopStart(r)
+	return e
+}
+
+// RadiusTopEnd sets the top-end corner radius, resolved against the box's own
+// layout direction (top-right in LTR, top-left in RTL).
+func (e *TreeTableElement[T]) RadiusTopEnd(r float32) *TreeTableElement[T] {
+	e.styleRef().RadiusTopEnd(r)
+	return e
+}
+
+// RadiusBottomEnd sets the bottom-end corner radius, resolved against the box's
+// own layout direction (bottom-right in LTR, bottom-left in RTL).
+func (e *TreeTableElement[T]) RadiusBottomEnd(r float32) *TreeTableElement[T] {
+	e.styleRef().RadiusBottomEnd(r)
+	return e
+}
+
+// RadiusBottomStart sets the bottom-start corner radius, resolved against the
+// box's own layout direction (bottom-left in LTR, bottom-right in RTL).
+func (e *TreeTableElement[T]) RadiusBottomStart(r float32) *TreeTableElement[T] {
+	e.styleRef().RadiusBottomStart(r)
+	return e
+}
+
+// Opacity fades the element and its descendants as one composited group (CSS
+// opacity). Single-primitive and narrow disjoint subtrees avoid an offscreen
+// render target automatically in Scene.PopLayer.
+func (e *TreeTableElement[T]) Opacity(a float32) *TreeTableElement[T] {
+	e.styleRef().Opacity(a)
+	return e
+}
+
+// ScaleEffect draws the element and its descendants scaled by scale about
+// the EffectOrigin: 1 is unscaled, and 0 or less draws nothing; NaN and
+// infinite values are taken as 1. It changes painting only: layout, hit
+// testing, focus and semantics keep the unscaled box (ContentTransform
+// scales those too). It applies after the ContentTransforms of ancestors.
+// The value animates with Transition, for example ScaleEffect(0.97) in an
+// ActiveStyle. A WebView or a text field other than an Editor cannot be
+// drawn scaled: one inside an element with a ScaleEffect other than 1 is a
+// build error, though not while the scale animates.
+func (e *TreeTableElement[T]) ScaleEffect(scale float32) *TreeTableElement[T] {
+	e.styleRef().ScaleEffect(scale)
+	return e
+}
+
+// RotationEffect draws the element and its descendants turned clockwise by
+// radians about the EffectOrigin (y points down, as for Canvas Arc); values
+// that are not finite are taken as 0. Like ScaleEffect it changes painting
+// only, animates with Transition (numerically: from 0 to 2π is a full
+// turn) and cannot turn a WebView or a text field other than an Editor.
+// The element is drawn offscreen and then composited, which costs a
+// texture while it is turned.
+func (e *TreeTableElement[T]) RotationEffect(radians float32) *TreeTableElement[T] {
+	e.styleRef().RotationEffect(radians)
+	return e
+}
+
+// EffectOrigin sets the point that ScaleEffect, RotationEffect and
+// Motion.Scale scale and turn about, as fractions of the element's border
+// box: (0, 0) is the top left corner, (1, 1) the bottom right, and values
+// may lie outside. The default is the center, (0.5, 0.5); NaN and infinite
+// values are taken as 0.5.
+func (e *TreeTableElement[T]) EffectOrigin(x float32, y float32) *TreeTableElement[T] {
+	e.styleRef().EffectOrigin(x, y)
+	return e
+}
+
+// TextColor sets the text color (inherited by descendants).
+func (e *TreeTableElement[T]) TextColor(c Color) *TreeTableElement[T] {
+	e.styleRef().TextColor(c)
+	return e
+}
+
+// FontSize sets the font size in logical pixels (inherited).
+func (e *TreeTableElement[T]) FontSize(v float32) *TreeTableElement[T] {
+	e.styleRef().FontSize(v)
+	return e
+}
+
+// FontWeight sets the font weight (inherited).
+func (e *TreeTableElement[T]) FontWeight(w Weight) *TreeTableElement[T] {
+	e.styleRef().FontWeight(w)
+	return e
+}
+
+// Bold is FontWeight(Bold).
+func (e *TreeTableElement[T]) Bold() *TreeTableElement[T] {
+	e.styleRef().Bold()
+	return e
+}
+
+// FontFamily sets the ordered list of font families to try before system
+// fallback (inherited). Passing the zero FontFamily inherits (and clears an
+// earlier FontFamily or Mono on this Style); use FontFamilies(FontSansSerif)
+// to reset to the default proportional family. Mono is equivalent to
+// FontFamily(FontFamilies(FontMonospace)); the later call wins.
+func (e *TreeTableElement[T]) FontFamily(f FontFamily) *TreeTableElement[T] {
+	e.styleRef().FontFamily(f)
+	return e
+}
+
+// Mono selects the monospace font family (inherited), equivalent to
+// FontFamily(FontFamilies(FontMonospace)); the later call wins.
+func (e *TreeTableElement[T]) Mono() *TreeTableElement[T] {
+	e.styleRef().Mono()
+	return e
+}
+
+// OverflowWrap sets whether an unbreakable word wraps when it overflows the
+// line width (inherited).
+func (e *TreeTableElement[T]) OverflowWrap(w OverflowWrap) *TreeTableElement[T] {
+	e.styleRef().OverflowWrap(w)
+	return e
+}
+
+// TextScaleFixed controls whether text within this subtree ignores (true) or
+// follows (false) system TextScale (inherited). Passing false re-enables
+// system text scaling inside a fixed ancestor.
+func (e *TreeTableElement[T]) TextScaleFixed(fixed bool) *TreeTableElement[T] {
+	e.styleRef().TextScaleFixed(fixed)
+	return e
+}
+
+// TextAlign aligns lines of text: Start, Center or End (inherited).
+func (e *TreeTableElement[T]) TextAlign(a Align) *TreeTableElement[T] {
+	e.styleRef().TextAlign(a)
+	return e
+}
+
+// LineHeight sets the line height as a multiple of the font size (inherited).
+func (e *TreeTableElement[T]) LineHeight(multiple float32) *TreeTableElement[T] {
+	e.styleRef().LineHeight(multiple)
+	return e
+}
+
+// MaxLines limits wrapped text to n lines, ending with an ellipsis (inherited).
+func (e *TreeTableElement[T]) MaxLines(n int) *TreeTableElement[T] {
+	e.styleRef().MaxLines(n)
+	return e
+}
+
+// Truncate keeps text on one line and ends it with an ellipsis when it does
+// not fit (inherited). The full text stays available to Agents and AX.
+func (e *TreeTableElement[T]) Truncate() *TreeTableElement[T] {
+	e.styleRef().Truncate()
+	return e
+}
+
+// Lang sets the language of the element's text as a BCP 47 tag such as
+// "ja", "ko", "zh-Hans", "zh-Hant", "zh-HK" or "en" (inherited). Han
+// characters shared by Chinese, Japanese and Korean are drawn in the
+// convention of the language, and fonts and glyph variants follow it.
+// Text without a language uses App.SetLang, else the system's
+// preferred languages, so set Lang only where content is in another
+// language than the app, such as a Japanese name in a Chinese UI; "" goes
+// back to the system's preferred languages. Use TextSpan.Lang for part of a
+// rich text.
+func (e *TreeTableElement[T]) Lang(tag string) *TreeTableElement[T] {
+	e.styleRef().Lang(tag)
+	return e
+}
+
+// Cursor sets the pointer shape shown while hovering.
+func (e *TreeTableElement[T]) Cursor(c Cursor) *TreeTableElement[T] {
+	e.styleRef().Cursor(c)
+	return e
+}
+
+// Transition animates changes of background, border and text color,
+// opacity, ScaleEffect and RotationEffect over d. It also sets the duration
+// of AnimateLayout, Enter and Exit (which default to Theme.DurationMedium,
+// 200 ms, when Transition is omitted) and the response of a Spring.
+//
+// Passing 0 or a negative duration (normalized to 0) explicitly disables
+// transitions for this element so property changes snap immediately with zero
+// timers—unlike [Timing], where a zero Duration falls back to
+// Theme.DurationMedium (see [Timing] and docs/GUIDE.md).
+//
+// With reduced motion, macOS and iOS keep color and opacity transitions and
+// the fades of Enter and Exit. On other platforms animations complete
+// immediately.
+func (e *TreeTableElement[T]) Transition(d time.Duration) *TreeTableElement[T] {
+	e.styleRef().Transition(d)
+	return e
+}
+
+// Delay postpones the start of the element's animations by d (CSS
+// transition-delay): its Transition, the glide of AnimateLayout, Enter and
+// Exit. Meanwhile the value stays where it was, and a target that changes
+// again starts a new delay from there; a Spring starts at rest. Instant
+// changes skip the delay, including those made instant by reduced motion.
+// A dragged element's return also skips the delay. Like Transition, a Delay
+// in a state style applies to animations into that state. For a staggered
+// list, delay row i by time.Duration(i) * step. Negative durations are
+// normalized to 0.
+func (e *TreeTableElement[T]) Delay(d time.Duration) *TreeTableElement[T] {
+	e.styleRef().Delay(d)
+	return e
+}
+
+// Ease selects the curve of the element's animations: EaseOut (the
+// default), EaseIn, EaseInOut, Linear, Spring, or a CubicBezier or
+// SpringBounce curve.
+func (e *TreeTableElement[T]) Ease(curve Easing) *TreeTableElement[T] {
+	e.styleRef().Ease(curve)
+	return e
+}
+
+// EnterTiming sets the complete timing of Enter, instead of Transition,
+// Delay and Ease: fields left zero take Timing's defaults rather than the
+// element's.
+func (e *TreeTableElement[T]) EnterTiming(t Timing) *TreeTableElement[T] {
+	e.styleRef().EnterTiming(t)
+	return e
+}
+
+// ExitTiming sets the complete timing of Exit, instead of Transition,
+// Delay and Ease: fields left zero take Timing's defaults rather than the
+// element's.
+func (e *TreeTableElement[T]) ExitTiming(t Timing) *TreeTableElement[T] {
+	e.styleRef().ExitTiming(t)
+	return e
+}
+
+// AnimateLayout makes the element (it needs an ID) glide to a new layout
+// position and size instead of jumping there: after reordering, insertion
+// or removal of siblings, or a size change. Only painting moves; layout,
+// hit testing and semantics use the final position at once.
+func (e *TreeTableElement[T]) AnimateLayout() *TreeTableElement[T] {
+	e.styleRef().AnimateLayout()
+	return e
+}
+
+// AnimateLayoutAs is AnimateLayout following key, unique in the window,
+// instead of the element ID: when the element moves to another parent (a
+// card moved to another column), it glides from where the element with
+// the same key was, above everything else, instead of exiting there and
+// entering here.
+func (e *TreeTableElement[T]) AnimateLayoutAs(key string) *TreeTableElement[T] {
+	e.styleRef().AnimateLayoutAs(key)
+	return e
+}
+
+// Enter animates the element (it needs an ID) in when it appears inside an
+// element that was already shown: from m (Fade, or an offset such as
+// Motion{Y: 8}) to its normal look. Elements present in the first frame
+// do not animate in.
+func (e *TreeTableElement[T]) Enter(m Motion) *TreeTableElement[T] {
+	e.styleRef().Enter(m)
+	return e
+}
+
+// Exit animates the element (it needs an ID) out when it is removed or
+// hidden: a painted copy of its last frame moves to m and fades away. The
+// copy is inert: it does not take input or focus and is not in the
+// semantic tree.
+func (e *TreeTableElement[T]) Exit(m Motion) *TreeTableElement[T] {
+	e.styleRef().Exit(m)
+	return e
+}
+
+// Shadow draws a box shadow with the given parameters (CSS box-shadow).
+// Passing BoxShadow{} explicitly clears any inherited or previously set shadow
+// (equivalent to CSS box-shadow: none) while keeping the declaration bit set.
+func (e *TreeTableElement[T]) Shadow(sh BoxShadow) *TreeTableElement[T] {
+	e.styleRef().Shadow(sh)
+	return e
+}
+
+// Elevation sets the semantic visual depth of a surface above its backdrop,
+// coordinating shadow, dark-mode tonal surface brightening, and 1 px
+// visual-only inner highlight or high-contrast outline according to Theme
+// without altering layout box dimensions.
+//
+// Passing ElevationNone explicitly clears any inherited or default elevation
+// (equivalent to flat, falling back to any built-in surface color) while
+// keeping the declaration bit set. Explicit Background/BackgroundFrom overrides the surface fill
+// color, explicit Shadow (including Shadow(BoxShadow{})) overrides the shadow,
+// and any active border suppresses the elevation inner highlight.
+func (e *TreeTableElement[T]) Elevation(level Elevation) *TreeTableElement[T] {
+	e.styleRef().Elevation(level)
+	return e
+}
+
+// HoverStyle refines the style while the pointer is over the element.
+func (e *TreeTableElement[T]) HoverStyle(fn func(s *Style)) *TreeTableElement[T] {
+	e.states().hover = append(e.states().hover, fn)
+	return e
+}
+
+// ActiveStyle refines the style while the element is pressed.
+func (e *TreeTableElement[T]) ActiveStyle(fn func(s *Style)) *TreeTableElement[T] {
+	e.states().active = append(e.states().active, fn)
+	return e
+}
+
+// FocusStyle refines the style while the element has keyboard focus.
+func (e *TreeTableElement[T]) FocusStyle(fn func(s *Style)) *TreeTableElement[T] {
+	e.states().focus = append(e.states().focus, fn)
+	return e
+}
+
+// DisabledStyle refines the style while the element is disabled.
+func (e *TreeTableElement[T]) DisabledStyle(fn func(s *Style)) *TreeTableElement[T] {
+	e.states().disabled = append(e.states().disabled, fn)
+	return e
+}
+
+// BackgroundFrom binds the element's background color to src, evaluated when painted without rebuilding the tree.
+func (e *TreeTableElement[T]) BackgroundFrom(src Source[Color]) *TreeTableElement[T] {
+	e.baseRef().bindBg(src)
+	return e
+}
+
+// BorderColorFrom binds the element's border color to src, evaluated when painted without rebuilding the tree.
+func (e *TreeTableElement[T]) BorderColorFrom(src Source[Color]) *TreeTableElement[T] {
+	e.baseRef().bindBorderColor(src)
+	return e
+}
+
+// TextColorFrom binds the element's text color to src, evaluated when painted without rebuilding the tree.
+func (e *TreeTableElement[T]) TextColorFrom(src Source[Color]) *TreeTableElement[T] {
+	e.baseRef().bindTextColor(src)
+	return e
+}
+
+// OpacityFrom binds the element's opacity to src, evaluated when painted without rebuilding the tree.
+func (e *TreeTableElement[T]) OpacityFrom(src Source[float32]) *TreeTableElement[T] {
+	e.baseRef().bindOpacity(src)
+	return e
+}
+
+// ScaleEffectFrom binds the element's scale transform to src, evaluated when painted without rebuilding the tree.
+func (e *TreeTableElement[T]) ScaleEffectFrom(src Source[float32]) *TreeTableElement[T] {
+	e.baseRef().bindScaleEffect(src)
+	return e
+}
+
+// RotationEffectFrom binds the element's rotation transform in radians to src, evaluated when painted without rebuilding the tree.
+func (e *TreeTableElement[T]) RotationEffectFrom(src Source[float32]) *TreeTableElement[T] {
+	e.baseRef().bindRotationEffect(src)
+	return e
+}
+
+// PaintStyle refines paint-only style properties (Background, BorderColor, TextColor,
+// Opacity, ScaleEffect, RotationEffect, Underline) when the element is painted,
+// without rebuilding or laying out the tree. Setting any other style property
+// fails the frame.
+func (e *TreeTableElement[T]) PaintStyle(fn func(at FrameClock, s *Style)) *TreeTableElement[T] {
+	e.baseRef().addPaintStyle(fn)
+	return e
+}
+
+// Private marks the element's content as private to the user: Agent
+// sessions without the Sensitive capability observe it and its subtree
+// (including anchored layers) without labels and values, keeping roles,
+// IDs, bounds and actions, and their screenshots show its bounds as an
+// opaque block. The window, accessibility and headless tests are unaffected.
+func (e *TreeTableElement[T]) Private() *TreeTableElement[T] {
+	e.markPrivate()
+	return e
+}
+
+// Ref attaches r to the element, so handlers can focus or scroll it with
+// r.Focus(cx), r.ScrollIntoView(cx, ScrollOptions{}) and so on, and tests can read its full
+// ID with r.ID(), without building the full ID from every ancestor. The
+// element needs an ID; a Ref names one element per frame (see Ref).
+func (e *TreeTableElement[T]) Ref(r *Ref) *TreeTableElement[T] {
 	e.setRef(r)
 	return e
 }

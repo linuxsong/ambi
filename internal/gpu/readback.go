@@ -286,10 +286,20 @@ func (q *ReadbackQueue) Closed() bool {
 	return q == nil || q.closed
 }
 
+// AsyncPolling reports whether q is open and backed by a device implementing
+// webgpu.SubmissionTracker so Poll checks GPU completion without blocking.
+func (q *ReadbackQueue) AsyncPolling() bool {
+	return q != nil && !q.closed && q.tracker != nil
+}
+
 // Wakeup returns the underlying backend completion notification channel when
 // available, allowing callers to drive Poll without waiting for a next frame.
+// Because the underlying channel is a single-consumer buffered(1) channel,
+// callers running multiple ReadbackQueues on one Context must use
+// Context.ReadbackWakeup and Context.PollReadbacks rather than reading
+// per-queue Wakeup channels competitively.
 func (q *ReadbackQueue) Wakeup() <-chan struct{} {
-	if q == nil || q.closed || q.tracker == nil {
+	if !q.AsyncPolling() {
 		return nil
 	}
 	return q.tracker.Wakeup()
@@ -314,7 +324,7 @@ func (q *ReadbackQueue) TrimPool() {
 // and done will not be called. On success, done is guaranteed to be called
 // exactly once with a deterministic terminal ReadbackResult.
 func (q *ReadbackQueue) Enqueue(sc *scene.Scene, raster scene.GlyphRasterizer, frameID uint64, done func(ReadbackResult)) (uint64, error) {
-	if err := q.validateEnqueueState(); err != nil {
+	if err := q.deviceFailureErr(); err != nil {
 		return 0, err
 	}
 	w, h, err := validateReadbackScene(sc)
@@ -375,13 +385,6 @@ func (q *ReadbackQueue) Enqueue(sc *scene.Scene, raster scene.GlyphRasterizer, f
 	return seq, nil
 }
 
-func (q *ReadbackQueue) validateEnqueueState() error {
-	if q == nil || q.closed || q.ctx == nil || q.ctx.closed {
-		return ErrClosed
-	}
-	return q.deviceFailureErr()
-}
-
 func validateReadbackScene(sc *scene.Scene) (int, int, error) {
 	if sc == nil {
 		return 0, 0, sceneContentErr(errors.New("gpu: nil scene"))
@@ -401,7 +404,10 @@ func (q *ReadbackQueue) encodeAndSubmit(sc *scene.Scene, target readbackTarget) 
 	defer q.ctx.draw.ReleaseCommandEncoder(enc)
 
 	if err := q.ctx.encode(enc, target.view, target.format, target.width, target.height, sc); err != nil {
-		return err
+		if errors.Is(err, ErrSceneContent) {
+			return err
+		}
+		return q.ctx.stageDeviceErr(err)
 	}
 	size := webgpu.Extent3D{Width: uint32(target.width), Height: uint32(target.height), DepthOrArrayLayers: 1}
 	q.ctx.draw.CopyTextureToBuffer(enc,
@@ -411,7 +417,10 @@ func (q *ReadbackQueue) encodeAndSubmit(sc *scene.Scene, target readbackTarget) 
 			Buffer: target.buffer,
 		},
 		size)
-	return q.ctx.submit(enc)
+	if err := q.ctx.submit(enc); err != nil {
+		return q.ctx.stageDeviceErr(err)
+	}
+	return nil
 }
 
 func (q *ReadbackQueue) postSubmitCheck(prevSubmitSeq uint64) error {
@@ -436,7 +445,7 @@ func (q *ReadbackQueue) epochMismatch() bool {
 }
 
 func (q *ReadbackQueue) deviceFailureErr() error {
-	if q.closed || q.ctx == nil || q.ctx.closed {
+	if q == nil || q.closed || q.ctx == nil || q.ctx.closed {
 		return ErrClosed
 	}
 	if q.epochMismatch() {
@@ -564,23 +573,54 @@ func (q *ReadbackQueue) releaseTarget(t readbackTarget) {
 }
 
 // Cancel marks the queued readback identified by sequence as canceled without
-// invoking user callbacks inline. Its terminal ReadbackCanceled result is
-// delivered in strict FIFO order on the next Poll, Drain, or Close.
+// invoking user callbacks inline. Requests still pending delivery—whether
+// submitted, mapping, or already copied into an undelivered result—transition
+// to ReadbackCanceled and clear any copied image and MappedAt timestamp.
+// Requests that have already reached ReadbackCanceled or ReadbackFailed return
+// false so prior failure errors are preserved. The terminal result is delivered
+// in strict FIFO order on the next Poll, Drain, or Close.
 func (q *ReadbackQueue) Cancel(sequence uint64) bool {
 	if q == nil || q.closed || sequence == 0 {
 		return false
 	}
+	if canceled, found := q.cancelReady(sequence); found {
+		return canceled
+	}
+	return q.cancelSlot(sequence)
+}
+
+func (q *ReadbackQueue) cancelReady(sequence uint64) (canceled, found bool) {
+	for i := q.readyHead; i < len(q.ready); i++ {
+		res := &q.ready[i].result
+		if res.Sequence != sequence {
+			continue
+		}
+		if res.Outcome != ReadbackCompleted {
+			return false, true
+		}
+		res.Outcome = ReadbackCanceled
+		res.Image = nil
+		res.Err = ErrReadbackCanceled
+		res.MappedAt = time.Time{}
+		return true, true
+	}
+	return false, false
+}
+
+func (q *ReadbackQueue) cancelSlot(sequence uint64) bool {
 	for i := range q.count {
 		idx := (q.head + i) % len(q.slots)
 		slot := &q.slots[idx]
 		if slot.seq != sequence {
 			continue
 		}
-		if slot.state.isTerminal() {
+		if slot.state == readbackCanceled || slot.state == readbackFailed {
 			return false
 		}
 		slot.state = readbackCanceled
 		slot.err = ErrReadbackCanceled
+		slot.img = nil
+		slot.mappedAt = time.Time{}
 		// Never pool canceled targets: the GPU copy may still be in flight.
 		// Releasing lets the backend defer destruction safely until completion.
 		q.releaseTarget(slot.target)
@@ -590,20 +630,28 @@ func (q *ReadbackQueue) Cancel(sequence uint64) bool {
 	return false
 }
 
-// Poll advances ready queue entries without blocking on incomplete GPU work
-// and invokes completion callbacks in strict FIFO order. It returns the number
-// of requests delivered.
+// Poll advances queue entries from the head and invokes completion callbacks in
+// strict FIFO order, returning the number of requests delivered. On backends
+// implementing webgpu.SubmissionTracker (AsyncPolling() == true), Poll does not
+// block on incomplete GPU work and maps a head entry only once CompletedSeq
+// reaches its submission sequence. On synchronous MapRead backends without
+// SubmissionTracker (such as wgpu), Poll maps via MapRead and waits for that
+// submission to finish. Reentrant calls from inside a completion callback return
+// 0 so the outer loop preserves FIFO order.
 func (q *ReadbackQueue) Poll() int {
 	if q == nil || q.delivering {
 		return 0
 	}
 	q.advance()
-	return q.dispatchReady(false)
+	return q.dispatchReady()
 }
 
-// Drain actively advances and waits for all currently queued readbacks to reach
-// a terminal state without requiring subsequent frame submissions. It returns
-// the total number of requests delivered.
+// Drain actively advances and waits for queued readbacks to reach terminal
+// states without requiring subsequent frame submissions, returning the total
+// number of requests delivered. If called reentrantly from a completion
+// callback, or when the head entry awaits an externally driven same-thread
+// asynchronous MapRead that WaitIdle cannot advance, Drain returns the count
+// delivered so far without blocking indefinitely.
 func (q *ReadbackQueue) Drain() int {
 	if q == nil || q.delivering {
 		return 0
@@ -611,7 +659,7 @@ func (q *ReadbackQueue) Drain() int {
 	delivered := 0
 	for {
 		q.advance()
-		delivered += q.dispatchReady(false)
+		delivered += q.dispatchReady()
 		if q.count == 0 || q.closed {
 			return delivered
 		}
@@ -623,7 +671,7 @@ func (q *ReadbackQueue) Drain() int {
 		prevHead, prevCount, prevState := q.head, q.count, head.state
 		q.ctx.draw.WaitIdle()
 		q.advance()
-		n := q.dispatchReady(false)
+		n := q.dispatchReady()
 		delivered += n
 		if q.count == 0 || q.closed {
 			return delivered
@@ -636,8 +684,14 @@ func (q *ReadbackQueue) Drain() int {
 }
 
 // Close rejects new Enqueue calls, releases all GPU staging targets, and
-// delivers deterministic terminal results for every remaining accepted request
-// in strict FIFO order. Close is idempotent.
+// ensures every remaining accepted request receives a deterministic terminal
+// result in strict FIFO order. When called outside a completion callback, all
+// remaining callbacks run before Close returns. When called reentrantly from
+// inside a completion callback (including via Context.Close), Close freezes the
+// queue, unregisters it, releases all GPU targets, and appends the remaining
+// terminal results so the active outer Poll/Drain loop delivers them
+// non-recursively in strict FIFO order once the current callback returns.
+// Close is idempotent.
 func (q *ReadbackQueue) Close() {
 	if q == nil {
 		return
@@ -650,11 +704,11 @@ func (q *ReadbackQueue) Close() {
 		q.finishAllForClose()
 		q.TrimPool()
 	}
-	q.dispatchReady(true)
+	q.dispatchReady()
 }
 
-// advance performs pure state transitions and non-blocking MapRead initiation
-// from the head of the ring without invoking user callbacks.
+// advance performs pure state transitions and MapRead initiation from the head
+// of the ring without invoking user callbacks.
 func (q *ReadbackQueue) advance() {
 	for q.stepHead() {
 	}
@@ -688,10 +742,14 @@ func (q *ReadbackQueue) stepHead() bool {
 	if slot.state == readbackMapping {
 		return false
 	}
-	if devErr := q.deviceFailureErr(); slot.state == readbackReady && devErr != nil {
-		slot.img = nil
-		slot.err = devErr
-		slot.state = readbackFailed
+	if devErr := q.deviceFailureErr(); devErr != nil {
+		if slot.state == readbackReady {
+			slot.img = nil
+			slot.err = devErr
+			slot.mappedAt = time.Time{}
+			slot.state = readbackFailed
+		}
+		q.TrimPool()
 	}
 	q.retireHead()
 	return true
@@ -700,7 +758,6 @@ func (q *ReadbackQueue) stepHead() bool {
 func (q *ReadbackQueue) beginHeadMap() {
 	slotIdx := q.head
 	slot := &q.slots[slotIdx]
-	expectedEpoch := q.deviceEpoch
 	expectedSeq := slot.seq
 	width, height := slot.target.width, slot.target.height
 	stride, format := slot.target.stride, slot.target.format
@@ -708,19 +765,31 @@ func (q *ReadbackQueue) beginHeadMap() {
 
 	slot.state = readbackMapping
 	q.ctx.draw.MapRead(buf, 0, bufSize, func(data []byte, err error) {
-		q.handleMapComplete(expectedEpoch, expectedSeq, slotIdx, width, height, stride, format, data, err)
+		q.handleMapComplete(expectedSeq, slotIdx, width, height, stride, format, data, err)
 	})
 }
 
-func (q *ReadbackQueue) handleMapComplete(expectedEpoch, expectedSeq uint64, slotIdx, width, height, stride int, format webgpu.TextureFormat, data []byte, err error) {
-	if q.closed || q.deviceEpoch != expectedEpoch || slotIdx >= len(q.slots) {
-		return
+func (q *ReadbackQueue) acceptsMapSlot(expectedSeq uint64, slotIdx int) (*readbackSlot, bool) {
+	if q.closed || slotIdx < 0 || slotIdx >= len(q.slots) {
+		return nil, false
 	}
 	slot := &q.slots[slotIdx]
 	if slot.seq != expectedSeq || slot.state != readbackMapping {
+		return nil, false
+	}
+	return slot, true
+}
+
+func (q *ReadbackQueue) handleMapComplete(expectedSeq uint64, slotIdx, width, height, stride int, format webgpu.TextureFormat, data []byte, err error) {
+	slot, ok := q.acceptsMapSlot(expectedSeq, slotIdx)
+	if !ok {
 		return
 	}
-	slot.mappedAt = q.now()
+	if devErr := q.deviceFailureErr(); devErr != nil {
+		slot.err = devErr
+		slot.state = readbackFailed
+		return
+	}
 	if err != nil {
 		slot.err = q.ctx.stageDeviceErr(err)
 		slot.state = readbackFailed
@@ -732,6 +801,17 @@ func (q *ReadbackQueue) handleMapComplete(expectedEpoch, expectedSeq uint64, slo
 		slot.state = readbackFailed
 		return
 	}
+	mappedAt := q.now()
+	slot, ok = q.acceptsMapSlot(expectedSeq, slotIdx)
+	if !ok {
+		return
+	}
+	if devErr := q.deviceFailureErr(); devErr != nil {
+		slot.err = devErr
+		slot.state = readbackFailed
+		return
+	}
+	slot.mappedAt = mappedAt
 	slot.img = img
 	slot.state = readbackReady
 }
@@ -797,16 +877,16 @@ func (q *ReadbackQueue) retireHead() {
 }
 
 // dispatchReady invokes user callbacks in strict FIFO order outside all queue
-// state mutation loops. When allowReentrant is false, nested Poll/Drain calls
-// return immediately so outer delivery preserves strict FIFO order.
-func (q *ReadbackQueue) dispatchReady(allowReentrant bool) int {
-	if !allowReentrant && q.delivering {
+// state mutation loops. Reentrant calls while delivering return immediately so
+// the outer loop delivers any newly appended items non-recursively in FIFO
+// order.
+func (q *ReadbackQueue) dispatchReady() int {
+	if q.delivering {
 		return 0
 	}
-	prevDelivering := q.delivering
 	q.delivering = true
 	defer func() {
-		q.delivering = prevDelivering
+		q.delivering = false
 	}()
 
 	delivered := 0

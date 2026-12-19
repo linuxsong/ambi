@@ -75,6 +75,51 @@ func TestMetalReadbackDeterministicStressMultiSlot(t *testing.T) {
 	}
 }
 
+func readMetalTextureSync(t *testing.T, c *Context, tex webgpu.Texture, width, height int) *image.RGBA {
+	t.Helper()
+	stride := readbackStride(width)
+	bufSize := uint64(stride * height)
+	buf := c.draw.CreateBuffer(webgpu.BufferDescriptor{
+		Label: "winTex verify staging",
+		Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination,
+		Size:  bufSize,
+	})
+	if buf == 0 {
+		t.Fatalf("CreateBuffer failed: %v", c.DeviceError())
+	}
+	defer c.draw.ReleaseBuffer(buf)
+
+	enc := c.draw.CreateCommandEncoder()
+	if enc == 0 {
+		t.Fatalf("CreateCommandEncoder failed: %v", c.DeviceError())
+	}
+	defer c.draw.ReleaseCommandEncoder(enc)
+	c.draw.CopyTextureToBuffer(enc,
+		webgpu.TextureCopy{Texture: tex},
+		webgpu.BufferCopy{
+			Layout: webgpu.TextureDataLayout{BytesPerRow: uint32(stride), RowsPerImage: uint32(height)},
+			Buffer: buf,
+		},
+		webgpu.Extent3D{Width: uint32(width), Height: uint32(height), DepthOrArrayLayers: 1})
+	if err := c.submit(enc); err != nil {
+		t.Fatalf("submit winTex copy: %v", err)
+	}
+
+	var img *image.RGBA
+	var mapErr error
+	c.draw.MapRead(buf, 0, bufSize, func(data []byte, err error) {
+		if err != nil {
+			mapErr = err
+			return
+		}
+		img, mapErr = copyReadbackRGBA(data, width, height, stride, webgpu.TextureFormatRGBA8Unorm)
+	})
+	if mapErr != nil {
+		t.Fatalf("winTex MapRead: %v", mapErr)
+	}
+	return img
+}
+
 func TestMetalReadbackSharedContextInterleavedWithNormalFrames(t *testing.T) {
 	const width, height = 128, 96
 	c, dev, wrapped := openCountingMetalContext(t, 3)
@@ -82,7 +127,7 @@ func TestMetalReadbackSharedContextInterleavedWithNormalFrames(t *testing.T) {
 	// Persistent render target simulating a window's regular frames on the same shared Context.
 	winTex := c.draw.CreateTexture(webgpu.TextureDescriptor{
 		Label:  "shared regular target",
-		Usage:  webgpu.TextureUsageRenderAttachment,
+		Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
 		Size:   webgpu.Extent3D{Width: width, Height: height, DepthOrArrayLayers: 1},
 		Format: webgpu.TextureFormatRGBA8Unorm,
 	})
@@ -112,9 +157,12 @@ func TestMetalReadbackSharedContextInterleavedWithNormalFrames(t *testing.T) {
 	if q.DeviceEpoch() != dev.Epoch() {
 		t.Fatalf("DeviceEpoch = %d, want %d", q.DeviceEpoch(), dev.Epoch())
 	}
-	if q.Wakeup() == nil {
-		t.Fatal("expected non-nil Wakeup channel on native Metal")
+	if !q.AsyncPolling() || q.Wakeup() == nil || c.ReadbackWakeup() == nil {
+		t.Fatal("expected AsyncPolling() and non-nil Wakeup channels on native Metal")
 	}
+
+	// Independent reference Metal context to verify winTex pixels remain uncorrupted.
+	refCtx, _, _ := openCountingMetalContext(t, 1)
 
 	type shotRecord struct {
 		res    ReadbackResult
@@ -140,19 +188,29 @@ func TestMetalReadbackSharedContextInterleavedWithNormalFrames(t *testing.T) {
 			expectedSeqs = append(expectedSeqs, seq)
 		}
 		if frame%3 == 0 {
-			q.Poll()
+			c.PollReadbacks()
+		}
+		if frame%6 == 0 {
+			gotWin := readMetalTextureSync(t, c, winTex, width, height)
+			wantWin, refErr := refCtx.RenderImage(sc, nil)
+			if refErr != nil {
+				t.Fatalf("ref RenderImage(frame=%d): %v", frame, refErr)
+			}
+			if !bytes.Equal(gotWin.Pix, wantWin.Pix) {
+				t.Fatalf("regular target winTex frame %d differs from independent reference", frame)
+			}
 		}
 	}
 
-	// No next frame: drive remaining completions via Wakeup + Poll.
+	// No next frame: drive remaining completions via Context.ReadbackWakeup + PollReadbacks.
 	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()
 	for q.Pending() > 0 {
-		if q.Poll() > 0 {
+		if c.PollReadbacks() > 0 {
 			continue
 		}
 		select {
-		case <-q.Wakeup():
+		case <-c.ReadbackWakeup():
 		case <-deadline.C:
 			t.Fatalf("timed out waiting for Metal Wakeup with %d pending readbacks", q.Pending())
 		}
@@ -246,6 +304,7 @@ func TestMetalReadbackDeviceLossAndCloseDrainZeroLeak(t *testing.T) {
 
 	t.Run("close_with_in_flight_delivers_deterministic_terminal_and_zero_leaks", func(t *testing.T) {
 		c, _, wrapped := openCountingMetalContext(t, 3)
+		baseSnap := wrapped.balance.snapshot()
 		q, err := c.NewReadbackQueue(ReadbackOptions{Capacity: 4, MaxPooledTargets: 2})
 		if err != nil {
 			t.Fatalf("NewReadbackQueue: %v", err)
@@ -289,6 +348,11 @@ func TestMetalReadbackDeviceLossAndCloseDrainZeroLeak(t *testing.T) {
 		if q.PooledTargets() != 0 || q.Pending() != 0 {
 			t.Fatalf("after Close: pooled=%d pending=%d", q.PooledTargets(), q.Pending())
 		}
-		_ = wrapped
+		afterClose := wrapped.balance.snapshot()
+		if afterClose.readbackLiveBuffers != baseSnap.readbackLiveBuffers ||
+			afterClose.readbackLiveTextures != baseSnap.readbackLiveTextures ||
+			afterClose.readbackLiveViews != baseSnap.readbackLiveViews {
+			t.Fatalf("readback resources leaked immediately after q.Close: after=%+v base=%+v", afterClose, baseSnap)
+		}
 	})
 }

@@ -1229,11 +1229,42 @@ func TestReadbackFailuresEpochChangeDeviceLossAndClose(t *testing.T) {
 			rec.stallNextSubmit = true
 			if _, err := q.Enqueue(buildTransparentStressScene(1, 16, 16), nil, 1, nil); err == nil {
 				t.Fatal("expected error when Submit did not advance sequence")
+			} else if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+				t.Fatalf("stalled submit stage = (%v, %v), want StageDevice", st, ok)
 			}
 			// Injected submission fault.
 			rec.FailSubmission = rec.Submissions + 1
 			if _, err := q.Enqueue(buildTransparentStressScene(2, 16, 16), nil, 2, nil); err == nil {
 				t.Fatal("expected error on injected submission failure")
+			} else if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+				t.Fatalf("submit failure stage = (%v, %v), want StageDevice", st, ok)
+			}
+			// Finish returning 0 handle must return a GPU-staged error.
+			baseFin := webgputest.New()
+			baseFin.Strict = true
+			finDev := &zeroHandleDevice{Device: baseFin, failMethod: "Finish"}
+			cFin, err := NewContext(finDev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cFin.RenderImage(buildTransparentStressScene(1, 16, 16), nil); err != nil {
+				t.Fatal(err)
+			}
+			qFin, err := cFin.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			finDev.armed = true
+			if _, err := qFin.Enqueue(buildTransparentStressScene(2, 16, 16), nil, 2, nil); err == nil {
+				t.Fatal("expected submit error when Finish returns 0")
+			} else if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+				t.Fatalf("Finish=0 submit stage = (%v, %v), want StageDevice", st, ok)
+			}
+			finDev.armed = false
+			qFin.Close()
+			cFin.Close()
+			if len(baseFin.Violations) > 0 {
+				t.Fatalf("Finish=0 violations: %v", baseFin.Violations)
 			}
 			// Invalid scene inputs on healthy context.
 			c2, _ := recordingContext(t)
@@ -1274,12 +1305,20 @@ func TestReadbackFailuresEpochChangeDeviceLossAndClose(t *testing.T) {
 
 		var results []ReadbackResult
 		sc := buildTransparentStressScene(1, 16, 16)
+		// Warm one pooled target so we verify the final failing MapRead trims the pool.
+		if _, err := q.Enqueue(sc, nil, 10, nil); err != nil {
+			t.Fatal(err)
+		}
+		if n := q.Poll(); n != 1 || q.PooledTargets() != 1 {
+			t.Fatalf("warmup Poll=%d pooled=%d, want 1/1", n, q.PooledTargets())
+		}
+
 		mapErr := errors.New("simulated map error")
 		rec.nextMapErr = mapErr
 		if _, err := q.Enqueue(sc, nil, 1, func(r ReadbackResult) { results = append(results, r) }); err != nil {
 			t.Fatal(err)
 		}
-		if n := q.Poll(); n != 1 || results[0].Outcome != ReadbackFailed || !errors.Is(results[0].Err, mapErr) {
+		if n := q.Poll(); n != 1 || results[0].Outcome != ReadbackFailed || !errors.Is(results[0].Err, mapErr) || !results[0].MappedAt.IsZero() {
 			t.Fatalf("map failure result = %+v", results)
 		}
 
@@ -1288,19 +1327,33 @@ func TestReadbackFailuresEpochChangeDeviceLossAndClose(t *testing.T) {
 		if _, err := q.Enqueue(sc, nil, 2, func(r ReadbackResult) { results = append(results, r) }); err != nil {
 			t.Fatal(err)
 		}
-		if n := q.Poll(); n != 1 || results[1].Outcome != ReadbackFailed || results[1].Err == nil {
+		if n := q.Poll(); n != 1 || results[1].Outcome != ReadbackFailed || results[1].Err == nil || !results[1].MappedAt.IsZero() {
 			t.Fatalf("short buffer result = %+v", results)
 		}
 
-		// Fault injected inside MapRead after data copy downgrades ready result to failed.
+		// Re-warm pool so we prove last-entry MapRead fault trims idle pooled targets.
+		if _, err := q.Enqueue(sc, nil, 20, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.Enqueue(sc, nil, 21, nil); err != nil {
+			t.Fatal(err)
+		}
+		if n := q.Poll(); n != 2 || q.PooledTargets() != 2 {
+			t.Fatalf("re-warm Poll=%d pooled=%d, want 2/2", n, q.PooledTargets())
+		}
+
+		// Fault injected inside MapRead on the final item must downgrade and TrimPool.
 		rec.onBeforeMapRead = func(webgpu.Buffer) {
 			rec.InjectFault(errors.New("late fault during map"))
 		}
 		if _, err := q.Enqueue(sc, nil, 3, func(r ReadbackResult) { results = append(results, r) }); err != nil {
 			t.Fatal(err)
 		}
-		if n := q.Poll(); n != 1 || results[2].Outcome != ReadbackFailed || results[2].Image != nil {
+		if n := q.Poll(); n != 1 || results[2].Outcome != ReadbackFailed || results[2].Image != nil || !results[2].MappedAt.IsZero() {
 			t.Fatalf("post-map fault result = %+v", results)
+		}
+		if q.PooledTargets() != 0 {
+			t.Fatalf("PooledTargets after failing last MapRead = %d, want 0", q.PooledTargets())
 		}
 	})
 
@@ -1436,9 +1489,90 @@ func TestReadbackFailuresEpochChangeDeviceLossAndClose(t *testing.T) {
 }
 
 func TestReadbackReentrantCallbackSafety(t *testing.T) {
-	t.Run("reentrant_poll_drain_enqueue_and_close_preserve_fifo", func(t *testing.T) {
+	t.Run("reentrant_close_before_recording_is_non_recursive_fifo", func(t *testing.T) {
+		for _, mode := range []string{"poll", "drain"} {
+			t.Run(mode, func(t *testing.T) {
+				rec := newAsyncRecordDevice(4)
+				rec.autoComplete = true
+				wrapped := newCountingTrackedDevice(rec)
+				c, err := newContext(wrapped, nil, NewAbandonedQuota())
+				if err != nil {
+					t.Fatal(err)
+				}
+				q, err := c.NewReadbackQueue(ReadbackOptions{Capacity: 4})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var order []uint64
+				var outcomes []ReadbackOutcome
+				inCallback := false
+				sc := buildTransparentStressScene(1, 24, 24)
+				sharedDone := func(r ReadbackResult) {
+					if inCallback {
+						t.Errorf("recursive reentrant delivery detected on seq %d", r.Sequence)
+					}
+					inCallback = true
+					defer func() { inCallback = false }()
+
+					if r.Sequence == 1 {
+						// Nested Poll and Drain must be no-ops to preserve FIFO ordering.
+						if q.Poll() != 0 || q.Drain() != 0 {
+							t.Error("nested Poll/Drain unexpectedly delivered reentrantly")
+						}
+						// Enqueue a 4th item during delivery before calling Close.
+						if _, err := q.Enqueue(sc, nil, 4, nil); err != nil {
+							t.Errorf("reentrant Enqueue: %v", err)
+						}
+						// Close BEFORE recording seq 1: remaining items must run non-recursively
+						// after this callback returns so order stays strictly [1 2 3].
+						q.Close()
+					}
+					order = append(order, r.Sequence)
+					outcomes = append(outcomes, r.Outcome)
+				}
+
+				for i := 1; i <= 3; i++ {
+					if _, err := q.Enqueue(sc, nil, uint64(i), sharedDone); err != nil {
+						t.Fatalf("Enqueue %d: %v", i, err)
+					}
+				}
+
+				var delivered int
+				if mode == "poll" {
+					delivered = q.Poll()
+				} else {
+					delivered = q.Drain()
+				}
+				if delivered != 4 {
+					t.Fatalf("%s delivered = %d, want 4", mode, delivered)
+				}
+				wantOrder := []uint64{1, 2, 3}
+				if len(order) != len(wantOrder) {
+					t.Fatalf("order = %v, want %v", order, wantOrder)
+				}
+				for i := range wantOrder {
+					if order[i] != wantOrder[i] {
+						t.Fatalf("order = %v, want %v", order, wantOrder)
+					}
+				}
+				if outcomes[0] != ReadbackCompleted || outcomes[1] != ReadbackCompleted || outcomes[2] != ReadbackCompleted {
+					t.Fatalf("outcomes = %v, want all completed for already-ready items 1..3", outcomes)
+				}
+				c.Close()
+				if len(rec.Violations) > 0 {
+					t.Fatalf("violations: %v", rec.Violations)
+				}
+				if snap := wrapped.balance.snapshot(); snap.liveBuffers != 0 || snap.liveTextures != 0 || snap.liveTextureViews != 0 {
+					t.Fatalf("leaked resources after reentrant Close: %+v", snap)
+				}
+			})
+		}
+	})
+
+	t.Run("reentrant_context_close_with_pending_failures_and_panic_recovery", func(t *testing.T) {
 		rec := newAsyncRecordDevice(4)
-		rec.autoComplete = true
+		rec.autoComplete = false
 		wrapped := newCountingTrackedDevice(rec)
 		c, err := newContext(wrapped, nil, NewAbandonedQuota())
 		if err != nil {
@@ -1451,59 +1585,82 @@ func TestReadbackReentrantCallbackSafety(t *testing.T) {
 
 		var order []uint64
 		var outcomes []ReadbackOutcome
+		var errs []error
+		inCallback := false
 		sc := buildTransparentStressScene(1, 24, 24)
-		if _, err := q.Enqueue(sc, nil, 1, func(r ReadbackResult) {
-			order = append(order, r.Sequence)
-			outcomes = append(outcomes, r.Outcome)
-			// Nested Poll and Drain must be no-ops to preserve FIFO ordering.
-			if q.Poll() != 0 || q.Drain() != 0 {
-				t.Error("nested Poll/Drain unexpectedly delivered reentrantly")
+		sharedDone := func(r ReadbackResult) {
+			if inCallback {
+				t.Errorf("recursive delivery during Context.Close on seq %d", r.Sequence)
 			}
-			// Enqueueing a 4th item during delivery is valid before Close.
-			if _, err := q.Enqueue(sc, nil, 4, func(r4 ReadbackResult) {
-				order = append(order, r4.Sequence)
-				outcomes = append(outcomes, r4.Outcome)
-			}); err != nil {
-				t.Errorf("reentrant Enqueue: %v", err)
+			inCallback = true
+			defer func() { inCallback = false }()
+			if r.Sequence == 1 {
+				// Close the entire Context BEFORE recording seq 1.
+				c.Close()
 			}
-			// Closing inside callback drains remaining items 2, 3, 4 in strict order.
-			q.Close()
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := q.Enqueue(sc, nil, 2, func(r ReadbackResult) {
 			order = append(order, r.Sequence)
 			outcomes = append(outcomes, r.Outcome)
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := q.Enqueue(sc, nil, 3, func(r ReadbackResult) {
-			order = append(order, r.Sequence)
-			outcomes = append(outcomes, r.Outcome)
-		}); err != nil {
-			t.Fatal(err)
+			errs = append(errs, r.Err)
 		}
 
-		q.Poll()
-		wantOrder := []uint64{1, 2, 3, 4}
-		if len(order) != len(wantOrder) {
-			t.Fatalf("order = %v, want %v", order, wantOrder)
-		}
-		for i := range wantOrder {
-			if order[i] != wantOrder[i] {
-				t.Fatalf("order = %v, want %v", order, wantOrder)
+		for i := 1; i <= 3; i++ {
+			if _, err := q.Enqueue(sc, nil, uint64(i), sharedDone); err != nil {
+				t.Fatalf("Enqueue %d: %v", i, err)
 			}
 		}
-		if outcomes[0] != ReadbackCompleted || outcomes[3] != ReadbackFailed {
-			t.Fatalf("outcomes = %v, want [completed ... failed]", outcomes)
+		// Only seq 1 is completed; seq 2 and 3 remain in-flight and must fail with ErrClosed.
+		rec.CompleteUpTo(1)
+		if n := q.Drain(); n != 3 {
+			t.Fatalf("Drain delivered = %d, want 3", n)
 		}
-		c.Close()
-		if len(rec.Violations) > 0 {
-			t.Fatalf("violations: %v", rec.Violations)
+		if len(order) != 3 || order[0] != 1 || order[1] != 2 || order[2] != 3 {
+			t.Fatalf("order = %v, want [1 2 3]", order)
+		}
+		if outcomes[0] != ReadbackCompleted || outcomes[1] != ReadbackFailed || outcomes[2] != ReadbackFailed {
+			t.Fatalf("outcomes = %v, want [completed failed failed]", outcomes)
+		}
+		if !errors.Is(errs[1], ErrClosed) || !errors.Is(errs[2], ErrClosed) {
+			t.Fatalf("errs = %v, want ErrClosed for seq 2 and 3", errs)
 		}
 		if snap := wrapped.balance.snapshot(); snap.liveBuffers != 0 || snap.liveTextures != 0 || snap.liveTextureViews != 0 {
-			t.Fatalf("leaked resources after reentrant Close: %+v", snap)
+			t.Fatalf("leaked resources after reentrant Context.Close: %+v", snap)
 		}
+
+		// Callback panic must reset delivering so defer q.Close() still drains remaining items.
+		rec2 := newAsyncRecordDevice(2)
+		rec2.autoComplete = true
+		c2, err := newContext(rec2, nil, NewAbandonedQuota())
+		if err != nil {
+			t.Fatal(err)
+		}
+		q2, err := c2.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seq2Delivered := false
+		if _, err := q2.Enqueue(sc, nil, 1, func(ReadbackResult) {
+			panic("boom")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q2.Enqueue(sc, nil, 2, func(ReadbackResult) {
+			seq2Delivered = true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Error("expected panic from seq 1 callback")
+				}
+			}()
+			defer q2.Close()
+			q2.Poll()
+		}()
+		if !seq2Delivered {
+			t.Fatal("defer q2.Close() failed to deliver seq 2 after callback panic")
+		}
+		c2.Close()
 	})
 }
 
@@ -1729,10 +1886,12 @@ func TestReadbackAdditionalEdgePaths(t *testing.T) {
 			t.Fatalf("oversized image prepare error = %v, want ErrSceneContent", err)
 		}
 
-		// Encode failure (BeginRenderPass returns 0) fails cleanly with zero leak.
+		// Encode failure (BeginRenderPass returns 0) fails cleanly with StageDevice and zero leak.
 		dev.armed = true
 		if _, err := q1.Enqueue(buildTransparentStressScene(2, 16, 16), nil, 2, nil); err == nil {
 			t.Fatal("expected encode failure when BeginRenderPass returns 0")
+		} else if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+			t.Fatalf("encode failure stage = (%v, %v), want StageDevice", st, ok)
 		}
 		dev.armed = false
 
@@ -1843,6 +2002,13 @@ func (d *zeroHandleDevice) BeginRenderPass(encoder webgpu.CommandEncoder, pass w
 	return d.Device.BeginRenderPass(encoder, pass)
 }
 
+func (d *zeroHandleDevice) Finish(encoder webgpu.CommandEncoder) webgpu.CommandBuffer {
+	if d.armed && d.failMethod == "Finish" {
+		return 0
+	}
+	return d.Device.Finish(encoder)
+}
+
 type closeDuringMapDevice struct {
 	*webgputest.Device
 	onMap func()
@@ -1856,5 +2022,558 @@ func (d *closeDuringMapDevice) MapRead(buffer webgpu.Buffer, offset, size uint64
 			fn()
 		}
 		done(data, err)
+	})
+}
+
+func TestReadbackDeferredMapFailureEpochAndLostOnly(t *testing.T) {
+	t.Run("epoch_change_before_late_deferred_flush", func(t *testing.T) {
+		rec := newAsyncRecordDevice(2)
+		rec.DeferredReads = true
+		rec.autoComplete = true
+		wrapped := newCountingTrackedDevice(rec)
+		c, err := newContext(wrapped, nil, NewAbandonedQuota())
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := c.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var got ReadbackResult
+		if _, err := q.Enqueue(buildTransparentStressScene(1, 16, 16), nil, 1, func(r ReadbackResult) {
+			got = r
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Start deferred MapRead -> slot enters readbackMapping.
+		if n := q.Poll(); n != 0 {
+			t.Fatalf("Poll starting deferred map = %d, want 0", n)
+		}
+		// Epoch advances before Flush delivers a stale success (data != nil, err == nil).
+		rec.epoch.Store(2)
+		rec.Flush()
+		if n := q.Poll(); n != 1 {
+			t.Fatalf("Poll after epoch change + Flush = %d, want 1", n)
+		}
+		if st, ok := webgpu.StageOf(got.Err); got.Outcome != ReadbackFailed || !ok || st != webgpu.StageDeviceLost || got.Image != nil || !got.MappedAt.IsZero() {
+			t.Fatalf("got = %+v (stage=%v,%v), want ReadbackFailed(StageDeviceLost) with nil Image and zero MappedAt", got, st, ok)
+		}
+		q.Close()
+		c.Close()
+		if len(rec.Violations) > 0 {
+			t.Fatalf("violations: %v", rec.Violations)
+		}
+		if snap := wrapped.balance.snapshot(); snap.liveBuffers != 0 || snap.liveTextures != 0 || snap.liveTextureViews != 0 {
+			t.Fatalf("leaked resources: %+v", snap)
+		}
+	})
+
+	t.Run("lost_only_device_without_fault_before_late_deferred_flush", func(t *testing.T) {
+		base := webgputest.New()
+		base.Strict = true
+		base.DeferredReads = true
+		lostDev := &lostOnlyDevice{Device: base}
+		wrapped := &countingRenderDevice{RenderDevice: lostDev}
+		c, err := newContext(wrapped, nil, NewAbandonedQuota())
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := c.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var got ReadbackResult
+		if _, err := q.Enqueue(buildTransparentStressScene(1, 16, 16), nil, 1, func(r ReadbackResult) {
+			got = r
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if n := q.Poll(); n != 0 {
+			t.Fatalf("Poll starting deferred map = %d, want 0", n)
+		}
+		// DeviceLost becomes true while Fault() stays nil; Flush still returns (data, nil).
+		lostDev.lost = true
+		if lostDev.Fault() != nil {
+			t.Fatalf("expected nil Fault on lostOnlyDevice, got %v", lostDev.Fault())
+		}
+		base.Flush()
+		if n := q.Poll(); n != 1 {
+			t.Fatalf("Poll after lostOnlyDevice + Flush = %d, want 1", n)
+		}
+		if st, ok := webgpu.StageOf(got.Err); got.Outcome != ReadbackFailed || !ok || st != webgpu.StageDeviceLost || got.Image != nil || !got.MappedAt.IsZero() {
+			t.Fatalf("got = %+v (stage=%v,%v), want ReadbackFailed(StageDeviceLost) with nil Image and zero MappedAt", got, st, ok)
+		}
+		lostDev.lost = false
+		q.Close()
+		c.Close()
+		if len(base.Violations) > 0 {
+			t.Fatalf("violations: %v", base.Violations)
+		}
+		if snap := wrapped.balance.snapshot(); snap.liveBuffers != 0 || snap.liveTextures != 0 || snap.liveTextureViews != 0 {
+			t.Fatalf("leaked resources: %+v", snap)
+		}
+	})
+}
+
+func TestReadbackNowHookReentrancy(t *testing.T) {
+	for _, action := range []string{"cancel", "close", "lose"} {
+		t.Run("now_hook_"+action, func(t *testing.T) {
+			rec := newAsyncRecordDevice(2)
+			rec.autoComplete = true
+			wrapped := newCountingTrackedDevice(rec)
+			c, err := newContext(wrapped, nil, NewAbandonedQuota())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var q *ReadbackQueue
+			var seq uint64
+			fired := false
+			q, err = c.NewReadbackQueue(ReadbackOptions{
+				Capacity: 2,
+				Now: func() time.Time {
+					if !fired && seq != 0 {
+						fired = true
+						switch action {
+						case "cancel":
+							q.Cancel(seq)
+						case "close":
+							q.Close()
+						case "lose":
+							rec.LoseDevice()
+						}
+					}
+					return time.Unix(1700000000, 0)
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var got ReadbackResult
+			var calls int
+			seq, err = q.Enqueue(buildTransparentStressScene(1, 16, 16), nil, 1, func(r ReadbackResult) {
+				calls++
+				got = r
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			q.Poll()
+			if calls != 1 {
+				t.Fatalf("calls = %d, want 1", calls)
+			}
+			if got.Image != nil || !got.MappedAt.IsZero() {
+				t.Fatalf("Now() hook %s leaked image or MappedAt: %+v", action, got)
+			}
+			switch action {
+			case "cancel":
+				if got.Outcome != ReadbackCanceled || !errors.Is(got.Err, ErrReadbackCanceled) {
+					t.Fatalf("cancel hook got = %+v", got)
+				}
+			case "close":
+				if got.Outcome != ReadbackFailed || !errors.Is(got.Err, ErrClosed) {
+					t.Fatalf("close hook got = %+v", got)
+				}
+			case "lose":
+				if st, ok := webgpu.StageOf(got.Err); got.Outcome != ReadbackFailed || !ok || st != webgpu.StageDeviceLost {
+					t.Fatalf("lose hook got = %+v (stage=%v,%v)", got, st, ok)
+				}
+			}
+			q.Close()
+			c.Close()
+			if len(rec.Violations) > 0 {
+				t.Fatalf("violations: %v", rec.Violations)
+			}
+			if snap := wrapped.balance.snapshot(); snap.liveBuffers != 0 || snap.liveTextures != 0 || snap.liveTextureViews != 0 {
+				t.Fatalf("leaked resources after Now() hook %s: %+v", action, snap)
+			}
+		})
+	}
+}
+
+func TestReadbackCancelAllPhasesConsistency(t *testing.T) {
+	t.Run("cancel_slots_readbackReady_before_poll", func(t *testing.T) {
+		base := webgputest.New()
+		base.Strict = true
+		base.DeferredReads = true
+		wrapped := &countingRenderDevice{RenderDevice: base}
+		c, err := newContext(wrapped, nil, NewAbandonedQuota())
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := c.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got ReadbackResult
+		seq, err := q.Enqueue(buildTransparentStressScene(1, 16, 16), nil, 1, func(r ReadbackResult) {
+			got = r
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := q.Poll(); n != 0 {
+			t.Fatalf("Poll starting deferred map = %d, want 0", n)
+		}
+		// Flush moves head slot to readbackReady without retiring or delivering it yet.
+		base.Flush()
+		if !q.Cancel(seq) {
+			t.Fatal("Cancel on slots[readbackReady] = false, want true")
+		}
+		if q.Cancel(seq) {
+			t.Fatal("second Cancel on slots[readbackCanceled] = true, want false")
+		}
+		if n := q.Poll(); n != 1 {
+			t.Fatalf("Poll after canceling slots[readbackReady] = %d, want 1", n)
+		}
+		if got.Outcome != ReadbackCanceled || !errors.Is(got.Err, ErrReadbackCanceled) || got.Image != nil || !got.MappedAt.IsZero() {
+			t.Fatalf("got = %+v, want ReadbackCanceled with nil Image and zero MappedAt", got)
+		}
+		q.Close()
+		c.Close()
+		if len(base.Violations) > 0 {
+			t.Fatalf("violations: %v", base.Violations)
+		}
+		if snap := wrapped.balance.snapshot(); snap.liveBuffers != 0 || snap.liveTextures != 0 || snap.liveTextureViews != 0 {
+			t.Fatalf("leaked resources: %+v", snap)
+		}
+	})
+
+	t.Run("cancel_ready_queue_entry_during_callback_preserves_fifo", func(t *testing.T) {
+		rec := newAsyncRecordDevice(4)
+		rec.autoComplete = true
+		c, err := newContext(rec, nil, NewAbandonedQuota())
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := c.NewReadbackQueue(ReadbackOptions{Capacity: 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var seq2 uint64
+		var results []ReadbackResult
+		sc := buildTransparentStressScene(1, 16, 16)
+		if _, err := q.Enqueue(sc, nil, 1, func(r ReadbackResult) {
+			results = append(results, r)
+			if !q.Cancel(seq2) {
+				t.Error("Cancel(seq2) in q.ready returned false, want true")
+			}
+			// Second Cancel on already-canceled q.ready entry returns false.
+			if q.Cancel(seq2) {
+				t.Error("duplicate Cancel(seq2) in q.ready returned true, want false")
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		seq2, err = q.Enqueue(sc, nil, 2, func(r ReadbackResult) {
+			results = append(results, r)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.Enqueue(sc, nil, 3, func(r ReadbackResult) {
+			results = append(results, r)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if n := q.Poll(); n != 3 {
+			t.Fatalf("Poll = %d, want 3", n)
+		}
+		if len(results) != 3 ||
+			results[0].Sequence != 1 || results[0].Outcome != ReadbackCompleted ||
+			results[1].Sequence != 2 || results[1].Outcome != ReadbackCanceled || results[1].Image != nil || !results[1].MappedAt.IsZero() || !errors.Is(results[1].Err, ErrReadbackCanceled) ||
+			results[2].Sequence != 3 || results[2].Outcome != ReadbackCompleted {
+			t.Fatalf("results = %+v", results)
+		}
+		q.Close()
+		c.Close()
+	})
+
+	t.Run("cancel_preserves_prior_ReadbackFailed_in_slots_and_ready", func(t *testing.T) {
+		// 1) slots[readbackFailed] after deferred Flush error.
+		base := webgputest.New()
+		base.Strict = true
+		base.DeferredReads = true
+		c, err := NewContext(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := c.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var slotFailRes ReadbackResult
+		seq, err := q.Enqueue(buildTransparentStressScene(1, 16, 16), nil, 1, func(r ReadbackResult) {
+			slotFailRes = r
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := q.Poll(); n != 0 {
+			t.Fatalf("Poll starting deferred map = %d, want 0", n)
+		}
+		faultCause := errors.New("deferred map fault")
+		base.InjectFault(faultCause)
+		base.Flush() // moves slot to readbackFailed
+		if q.Cancel(seq) {
+			t.Fatal("Cancel on slots[readbackFailed] = true, want false")
+		}
+		if n := q.Poll(); n != 1 || slotFailRes.Outcome != ReadbackFailed || !errors.Is(slotFailRes.Err, faultCause) {
+			t.Fatalf("slots[readbackFailed] Poll=%d res=%+v, want faultCause preserved", n, slotFailRes)
+		}
+		q.Close()
+		c.Close()
+
+		// 2) q.ready[ReadbackFailed] when seq1 callback tries to cancel already-failed seq2.
+		rec := newAsyncRecordDevice(3)
+		rec.autoComplete = true
+		c2, err := newContext(rec, nil, NewAbandonedQuota())
+		if err != nil {
+			t.Fatal(err)
+		}
+		q2, err := c2.NewReadbackQueue(ReadbackOptions{Capacity: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seq2 uint64
+		var seq2Res ReadbackResult
+		sc := buildTransparentStressScene(1, 16, 16)
+		mapErr := errors.New("seq2 map error")
+		var mapCalls int
+		rec.onBeforeMapRead = func(webgpu.Buffer) {
+			mapCalls++
+			if mapCalls == 2 {
+				rec.nextMapErr = mapErr
+			}
+		}
+		if _, err := q2.Enqueue(sc, nil, 1, func(ReadbackResult) {
+			if q2.Cancel(seq2) {
+				t.Error("Cancel on q.ready[ReadbackFailed] returned true, want false")
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		seq2, err = q2.Enqueue(sc, nil, 2, func(r ReadbackResult) {
+			seq2Res = r
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := q2.Poll(); n != 2 || seq2Res.Outcome != ReadbackFailed || !errors.Is(seq2Res.Err, mapErr) {
+			t.Fatalf("q.ready[ReadbackFailed] Poll=%d res=%+v, want mapErr preserved", n, seq2Res)
+		}
+		q2.Close()
+		c2.Close()
+	})
+}
+
+func TestReadbackContextFanOutAndReverseCloseOrder(t *testing.T) {
+	for _, queueCount := range []int{defaultReadbackInlineCap, defaultReadbackInlineCap + 1} {
+		t.Run("fanout_queues", func(t *testing.T) {
+			rec := newAsyncRecordDevice(4)
+			rec.autoComplete = false
+			wrapped := newCountingTrackedDevice(rec)
+			c, err := newContext(wrapped, nil, NewAbandonedQuota())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.ReadbackWakeup() == nil {
+				t.Fatal("Context.ReadbackWakeup() = nil, want non-nil")
+			}
+			queues := make([]*ReadbackQueue, queueCount)
+			delivered := make([]int, queueCount)
+			sc := buildTransparentStressScene(1, 24, 24)
+			for i := range queueCount {
+				q, err := c.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !q.AsyncPolling() {
+					t.Fatalf("queue %d AsyncPolling = false, want true", i)
+				}
+				queues[i] = q
+				idx := i
+				if _, err := q.Enqueue(sc, nil, uint64(i+1), func(r ReadbackResult) {
+					if r.Outcome != ReadbackCompleted {
+						t.Errorf("queue %d outcome = %v, want completed", idx, r.Outcome)
+					}
+					delivered[idx]++
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if n := c.PollReadbacks(); n != 0 {
+				t.Fatalf("PollReadbacks before completion = %d, want 0", n)
+			}
+			rec.CompleteAll()
+			select {
+			case <-c.ReadbackWakeup():
+			default:
+				t.Fatal("expected signal on Context.ReadbackWakeup()")
+			}
+			if n := c.PollReadbacks(); n != queueCount {
+				t.Fatalf("PollReadbacks(%d queues) = %d, want %d", queueCount, n, queueCount)
+			}
+			for i, d := range delivered {
+				if d != 1 {
+					t.Fatalf("queue %d delivered = %d, want 1", i, d)
+				}
+			}
+			for _, q := range queues {
+				q.Close()
+			}
+			c.Close()
+			if len(rec.Violations) > 0 {
+				t.Fatalf("violations: %v", rec.Violations)
+			}
+			if snap := wrapped.balance.snapshot(); snap.liveBuffers != 0 || snap.liveTextures != 0 || snap.liveTextureViews != 0 {
+				t.Fatalf("leaked resources: %+v", snap)
+			}
+		})
+	}
+
+	t.Run("poll_readbacks_callback_mutates_queue_list_and_context_close", func(t *testing.T) {
+		rec := newAsyncRecordDevice(4)
+		rec.autoComplete = true
+		wrapped := newCountingTrackedDevice(rec)
+		c, err := newContext(wrapped, nil, NewAbandonedQuota())
+		if err != nil {
+			t.Fatal(err)
+		}
+		q0, _ := c.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+		q1, _ := c.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+		q2, _ := c.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+		var qAdded *ReadbackQueue
+		var hits [3]int
+		sc := buildTransparentStressScene(1, 16, 16)
+
+		// q0 closes itself and q1, and registers a new queue qAdded during PollReadbacks.
+		if _, err := q0.Enqueue(sc, nil, 1, func(ReadbackResult) {
+			hits[0]++
+			q0.Close()
+			q1.Close()
+			qAdded, err = c.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+			if err != nil {
+				t.Errorf("NewReadbackQueue during PollReadbacks: %v", err)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q1.Enqueue(sc, nil, 2, func(r ReadbackResult) {
+			hits[1]++
+			if !errors.Is(r.Err, ErrClosed) {
+				t.Errorf("q1 closed by q0 callback got err=%v, want ErrClosed", r.Err)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// q2 was at the tail and gets swapped into index 0/1 when q0/q1 unregister;
+		// snapshot iteration must still poll q2 without skipping it.
+		if _, err := q2.Enqueue(sc, nil, 3, func(r ReadbackResult) {
+			hits[2]++
+			if r.Outcome != ReadbackCompleted {
+				t.Errorf("q2 outcome = %v, want completed", r.Outcome)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// q0 delivers 1, q1 was already closed & drained inside q0's callback (so q1.Poll()=0), q2 delivers 1 -> total 2.
+		if n := c.PollReadbacks(); n != 2 {
+			t.Fatalf("PollReadbacks with mutations = %d, want 2", n)
+		}
+		if hits != [3]int{1, 1, 1} || qAdded == nil {
+			t.Fatalf("hits=%v qAdded=%v, want [1 1 1] and non-nil qAdded", hits, qAdded)
+		}
+		// Also cover c.closed break inside PollReadbacks loop.
+		q3, _ := c.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+		if _, err := qAdded.Enqueue(sc, nil, 4, func(ReadbackResult) {
+			c.Close()
+		}); err != nil {
+			t.Fatal(err)
+		}
+		q3Closed := false
+		if _, err := q3.Enqueue(sc, nil, 5, func(r ReadbackResult) {
+			q3Closed = errors.Is(r.Err, ErrClosed)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c.PollReadbacks()
+		if !q3Closed || !qAdded.Closed() || !q3.Closed() {
+			t.Fatalf("Context.Close inside PollReadbacks: q3Closed=%v qAdded.Closed=%v q3.Closed=%v", q3Closed, qAdded.Closed(), q3.Closed())
+		}
+		if snap := wrapped.balance.snapshot(); snap.liveBuffers != 0 || snap.liveTextures != 0 || snap.liveTextureViews != 0 {
+			t.Fatalf("leaked resources: %+v", snap)
+		}
+	})
+
+	t.Run("reverse_close_order_and_sync_device_accessors", func(t *testing.T) {
+		// Nil Context and plain non-tracking device accessors.
+		var nilCtx *Context
+		if nilCtx.ReadbackWakeup() != nil || nilCtx.PollReadbacks() != 0 {
+			t.Fatal("nil Context ReadbackWakeup/PollReadbacks returned non-zero")
+		}
+		cSync, _ := recordingContext(t)
+		if cSync.ReadbackWakeup() != nil || cSync.PollReadbacks() != 0 {
+			t.Fatal("plain Context ReadbackWakeup/PollReadbacks returned non-zero")
+		}
+		qSync, err := cSync.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if qSync.AsyncPolling() {
+			t.Fatal("plain device AsyncPolling = true, want false")
+		}
+		var nilQ *ReadbackQueue
+		if nilQ.AsyncPolling() {
+			t.Fatal("nil ReadbackQueue AsyncPolling = true, want false")
+		}
+
+		// Close Context first, then invoke every method on the attached ReadbackQueue and Context.
+		rec := newAsyncRecordDevice(2)
+		wrapped := newCountingTrackedDevice(rec)
+		c, err := newContext(wrapped, nil, NewAbandonedQuota())
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := c.NewReadbackQueue(ReadbackOptions{Capacity: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var closeErr error
+		if _, err := q.Enqueue(buildTransparentStressScene(1, 16, 16), nil, 1, func(r ReadbackResult) {
+			closeErr = r.Err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+
+		if !errors.Is(closeErr, ErrClosed) {
+			t.Fatalf("in-flight callback on Context.Close err = %v, want ErrClosed", closeErr)
+		}
+		if c.ReadbackWakeup() != nil || c.PollReadbacks() != 0 {
+			t.Fatal("closed Context ReadbackWakeup/PollReadbacks returned non-zero")
+		}
+		if !q.Closed() || q.AsyncPolling() || q.Wakeup() != nil || q.Pending() != 0 || q.PooledTargets() != 0 {
+			t.Fatalf("post-Context.Close queue state invalid: closed=%v async=%v wake=%v pending=%d pooled=%d",
+				q.Closed(), q.AsyncPolling(), q.Wakeup(), q.Pending(), q.PooledTargets())
+		}
+		if seq, err := q.Enqueue(buildTransparentStressScene(2, 16, 16), nil, 2, nil); !errors.Is(err, ErrClosed) || seq != 0 {
+			t.Fatalf("post-Context.Close Enqueue = (%d, %v), want (0, ErrClosed)", seq, err)
+		}
+		if q.Cancel(1) || q.Poll() != 0 || q.Drain() != 0 {
+			t.Fatal("post-Context.Close Cancel/Poll/Drain returned non-zero")
+		}
+		q.TrimPool()
+		q.Close()
+		qSync.Close()
+		if snap := wrapped.balance.snapshot(); snap.liveBuffers != 0 || snap.liveTextures != 0 || snap.liveTextureViews != 0 {
+			t.Fatalf("leaked resources after reverse close: %+v", snap)
+		}
 	})
 }

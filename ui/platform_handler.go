@@ -732,7 +732,7 @@ func (w *windowRuntime) selectFromAX(n *node, selected bool) {
 			}
 			list, index = n.liveCollectionItem()
 		}
-		if list == nil || !list.selectable || index < 0 || list.isHeaderRow(index) {
+		if list == nil || !list.selectable || index < 0 || list.isHeaderRow(index) || list.isRowDisabled(index) {
 			return
 		}
 		if list.multi == nil {
@@ -743,7 +743,7 @@ func (w *windowRuntime) selectFromAX(n *node, selected bool) {
 		list.moveTo(cx, index, pickMove)
 		list, index = n.liveCollectionItem()
 	}
-	if list == nil || !list.selectable || index < 0 || list.isHeaderRow(index) {
+	if list == nil || !list.selectable || index < 0 || list.isHeaderRow(index) || list.isRowDisabled(index) {
 		return
 	}
 	if list.multi == nil {

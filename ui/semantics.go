@@ -1144,13 +1144,16 @@ func (f *frame) matchPopupListActiveID(layer, n, focusNode *node) string {
 
 func (f *frame) popupListActiveID(listNode *node) string {
 	l := listNode.list
-	if l == nil || !l.popupMode || l.grid != nil || (!l.selectable && l.selected < 0) || len(listNode.children) == 0 {
+	if l == nil || !l.popupMode || l.grid != nil || (!l.selectable && l.selected < 0 && (l.popup == nil || !l.popup.hasActiveRow)) || len(listNode.children) == 0 {
 		return ""
 	}
 	rows := listNode.children[0].children
-	target := l.selected
-	if l.multi != nil {
-		target = l.cursorRow
+	target, explicit := l.activeDescendantRow()
+	if !explicit {
+		target = l.selected
+		if l.multi != nil {
+			target = l.cursorRow
+		}
 	}
 	if target >= 0 {
 		for _, rn := range rows {
@@ -1163,7 +1166,7 @@ func (f *frame) popupListActiveID(listNode *node) string {
 		}
 		return ""
 	}
-	if l.multi == nil || l.multi.s.cursor != "" {
+	if explicit || l.multi == nil || l.multi.s.cursor != "" {
 		return ""
 	}
 	sole := ""

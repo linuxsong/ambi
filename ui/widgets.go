@@ -1,6 +1,9 @@
 package ui
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 type buttonEmphasis uint8
 
@@ -601,8 +604,8 @@ type ListElement[T any] struct {
 	stick       bool
 	focusable   bool
 	tableRows   bool // this List owns the vertical axis of its Table
-	popupMode   bool // rendered in an overlay without stealing focus
-	popupOwner  string
+	popupMode bool // rendered in an overlay without stealing focus
+	popup     *popupListSpec
 	// layoutKey changes when the row layout changes without the list
 	// width changing (a table's column widths): measured heights are
 	// dropped then.
@@ -745,8 +748,65 @@ func (l *ListElement[T]) Label(label string) *ListElement[T] {
 // never steal focus from ownerID. ownerID must be a full resolved node ID; an
 // empty ownerID resolves the owning control from the enclosing overlay layer.
 func (l *ListElement[T]) withPopupMode(ownerID string) *ListElement[T] {
-	l.popupMode, l.popupOwner = true, ownerID
+	l.popupMode = true
+	if ownerID != "" {
+		l.popup = &popupListSpec{ownerID: ownerID}
+	} else {
+		l.popup = nil
+	}
 	return l
+}
+
+func (l *ListElement[T]) withPopupSpec(p *popupListSpec) *ListElement[T] {
+	l.popupMode = true
+	l.popup = p
+	return l
+}
+
+// popupSectionCache caches non-header counts and prefix indices for a sectioned
+// popup list. It is reused across frames only when backed by an observable
+// model whose notifier version matches; otherwise it serves the current build.
+type popupSectionCache struct {
+	valid        bool
+	notifier     *ModelNotifier
+	structVer    uint64
+	keyChangeVer uint64
+	n            int
+	itemCount    int
+	prefix       []int32 // len == n+1; prefix[i] counts non-header rows in [0, i)
+}
+
+func (c *popupSectionCache) clone() *popupSectionCache {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.prefix = slices.Clone(c.prefix)
+	return &cp
+}
+
+func (c *popupSectionCache) matches(n int, notifier *ModelNotifier) bool {
+	if c == nil || !c.valid || c.n != n || len(c.prefix) != n+1 {
+		return false
+	}
+	return notifier != nil && c.notifier == notifier &&
+		c.structVer == notifier.structVer &&
+		c.keyChangeVer == notifier.keyChangeVer
+}
+
+// popupListSpec holds cold configuration for popup-companion virtual lists so
+// listSpec keeps its compact hot layout.
+type popupListSpec struct {
+	ownerID        string                         // full owner ID when specified explicitly
+	activeRow      int                            // highlighted option index (-1 for none)
+	hasActiveRow   bool                           // decouples activeRow from committed selected
+	customRowStyle bool                           // caller manages row selection/hover visuals
+	isDisabled     func(i int) bool               // row-level disabled predicate for options
+	rowID          func(i int, key string) string // opaque row node ID builder (nil uses key)
+	resolveRowID   func(rowID string) string      // maps opaque row ID back to logical key
+	rowLabel       func(i int) string             // explicit semantic label for option rows
+	onOptionClick  func(cx *Cx, i int, key string)
+	sectionCache   *popupSectionCache
 }
 
 type listSpec struct {
@@ -776,9 +836,9 @@ type listSpec struct {
 	// cursorRow is the keyboard cursor for multiple selection or navigation
 	// without selection. Paint rings the row if it is built.
 	cursorRow  int
-	id         string // full list ID and rows per page, set by the build
-	page       int
-	popupOwner string // full owner ID when set explicitly via withPopupMode
+	id    string // full list ID and rows per page, set by the build
+	page  int
+	popup *popupListSpec
 	// heightChanged is set when measurement updated the prefixes after
 	// this pass's row boxes were placed.
 	heightChanged bool
@@ -817,9 +877,9 @@ func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 		tree:       l.tree,
 		isHeader:   l.isHeader,
 		cursorRow:  -1,
-		tableRows:  l.tableRows,
-		popupOwner: l.popupOwner,
-		popupMode:  l.popupMode,
+		tableRows: l.tableRows,
+		popup:     l.popup,
+		popupMode: l.popupMode,
 	}
 	d.list = spec
 	if l.selection != nil {

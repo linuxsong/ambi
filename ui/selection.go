@@ -168,6 +168,38 @@ func (s *listSpec) indexOf(key string, hint int) int {
 	return modelIndexOf(s.n, s.key, s.model, key, hint)
 }
 
+func (s *listSpec) popupOwnerID() string {
+	if s == nil || s.popup == nil {
+		return ""
+	}
+	return s.popup.ownerID
+}
+
+func (s *listSpec) activeDescendantRow() (int, bool) {
+	if s == nil || s.popup == nil || !s.popup.hasActiveRow {
+		return -1, false
+	}
+	return s.popup.activeRow, true
+}
+
+func (s *listSpec) isRowDisabled(i int) bool {
+	return s != nil && s.popup != nil && s.popup.isDisabled != nil && i >= 0 && i < s.n && s.popup.isDisabled(i)
+}
+
+func (s *listSpec) rowNodeID(i int, key string) string {
+	if s != nil && s.popup != nil && s.popup.rowID != nil {
+		return s.popup.rowID(i, key)
+	}
+	return key
+}
+
+func (s *listSpec) keyFromRowID(rowID string) string {
+	if s != nil && s.popup != nil && s.popup.resolveRowID != nil {
+		return s.popup.resolveRowID(rowID)
+	}
+	return rowID
+}
+
 func (s *listSpec) isHeaderRow(i int) bool {
 	return s.isHeader != nil && i >= 0 && i < s.n && s.isHeader(i)
 }
@@ -188,6 +220,10 @@ func (s *listSpec) itemIndex(i int) int {
 	}
 	if s.isHeader(i) {
 		return -1
+	}
+	if s.popup != nil && s.popup.sectionCache != nil && s.popup.sectionCache.valid &&
+		s.popup.sectionCache.n == s.n && i < len(s.popup.sectionCache.prefix) {
+		return int(s.popup.sectionCache.prefix[i])
 	}
 	idx := 0
 	for j := range i {
@@ -269,7 +305,7 @@ func (s *listSpec) cursor() int {
 // click selects row i as a click with the current modifiers does.
 func (s *listSpec) click(cx *Cx, i int) {
 	s = s.liveInput()
-	if i < 0 || i >= s.n || s.isHeaderRow(i) {
+	if i < 0 || i >= s.n || s.isHeaderRow(i) || s.isRowDisabled(i) {
 		return
 	}
 	if s.multi == nil {
@@ -292,7 +328,7 @@ func (s *listSpec) click(cx *Cx, i int) {
 // selection by mode.
 func (s *listSpec) moveTo(cx *Cx, i int, mode pickMode) {
 	s = s.liveInput()
-	if i < 0 || i >= s.n || s.isHeaderRow(i) {
+	if i < 0 || i >= s.n || s.isHeaderRow(i) || s.isRowDisabled(i) {
 		return
 	}
 	if s.multi == nil {
@@ -391,7 +427,7 @@ func (s *listSpec) selectAll(cx *Cx) {
 // select and deselect); nothing happens when it is already so.
 func (s *listSpec) setSelected(cx *Cx, i int, on bool) {
 	s = s.liveInput()
-	if i < 0 || i >= s.n || s.isHeaderRow(i) {
+	if i < 0 || i >= s.n || s.isHeaderRow(i) || s.isRowDisabled(i) {
 		return
 	}
 	m, key := s.multi, s.key(i)

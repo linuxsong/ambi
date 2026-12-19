@@ -2534,16 +2534,8 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 		optionCount = spec.n
 	}
 	if isHeader != nil {
-		beforeEnd := min(first, spec.n)
-		totalItems := 0
-		for i := range spec.n {
-			if !isHeader(i) {
-				totalItems++
-				if i < beforeEnd {
-					itemIdx++
-				}
-			}
-		}
+		totalItems, startIdx := b.syncSectionCounts(spec, min(first, spec.n))
+		itemIdx = startIdx
 		spec.itemCount = totalItems
 		if n.role == RoleListBox {
 			optionCount = totalItems
@@ -2569,11 +2561,69 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 	}
 }
 
+// syncSectionCounts computes total non-header items and the starting ordinal
+// at beforeEnd, caching prefix counts when spec provides a popup sectionCache.
+func (b *builder) syncSectionCounts(spec *listSpec, beforeEnd int) (totalItems, startIdx int) {
+	if spec.popup != nil && spec.popup.sectionCache != nil {
+		cache := spec.popup.sectionCache
+		var notifier *ModelNotifier
+		if om, ok := spec.model.(observableListModel); ok {
+			notifier = om.modelNotifier()
+		}
+		if cache.matches(spec.n, notifier) {
+			return cache.itemCount, int(cache.prefix[beforeEnd])
+		}
+		if cap(cache.prefix) < spec.n+1 {
+			cache.prefix = make([]int32, spec.n+1)
+		} else {
+			cache.prefix = cache.prefix[:spec.n+1]
+		}
+		count := 0
+		for i := range spec.n {
+			cache.prefix[i] = int32(count)
+			if !spec.isHeader(i) {
+				count++
+			}
+		}
+		cache.prefix[spec.n] = int32(count)
+		cache.itemCount = count
+		cache.n = spec.n
+		cache.notifier = notifier
+		if notifier != nil {
+			cache.structVer = notifier.structVer
+			cache.keyChangeVer = notifier.keyChangeVer
+		} else {
+			cache.structVer, cache.keyChangeVer = 0, 0
+		}
+		cache.valid = true
+		return count, int(cache.prefix[beforeEnd])
+	}
+	for i := range spec.n {
+		if !spec.isHeader(i) {
+			totalItems++
+			if i < beforeEnd {
+				startIdx++
+			}
+		}
+	}
+	return totalItems, startIdx
+}
+
 // focusedCollectionRow returns the row index holding the window's focused
-// control inside this collection, or -1 when focus is absent or elsewhere.
+// control inside this collection, or the highlighted active row of an owned
+// popup listbox, or -1 when focus is absent or elsewhere.
 func (b *builder) focusedCollectionRow(n *node, spec *listSpec) int {
 	focus := b.w.focus
-	if focus == "" || n.id == "" || len(focus) <= len(n.id)+1 ||
+	if focus == "" || n.id == "" {
+		return -1
+	}
+	if activeRow, explicit := spec.activeDescendantRow(); explicit {
+		if ownerID := spec.popupOwnerID(); ownerID != "" && focus == ownerID && activeRow >= 0 && activeRow < spec.n {
+			return activeRow
+		}
+		return -1
+	}
+	if len(focus) <= len(n.id)+1 ||
 		focus[len(n.id)] != '/' || !strings.HasPrefix(focus, n.id) {
 		return -1
 	}
@@ -2590,70 +2640,22 @@ func (b *builder) focusedCollectionRow(n *node, spec *listSpec) int {
 			hint = row.attrs.index
 		}
 	}
-	return spec.indexOf(rest, hint)
+	return spec.indexOf(spec.keyFromRowID(rest), hint)
 }
 
 func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx, optionCount int, pinned bool) {
 	key := spec.key(i)
-	prevScope := b.enterLocalSub(outputListRow, "list", n.id, key)
+	rowID := spec.rowNodeID(i, key)
+	prevScope := b.enterLocalSub(outputListRow, "list", n.id, rowID)
 	defer b.restoreOutputScope(prevScope)
-	el := verifyValue(b.w, "List row:"+n.id+":"+key, func() Element { return spec.row(cx, i) })
+	el := verifyValue(b.w, "List row:"+n.id+":"+rowID, func() Element { return spec.row(cx, i) })
 	header := spec.isHeader != nil && spec.isHeader(i)
+	rowDisabled := !header && spec.isRowDisabled(i)
 	var row *DivElement
 	if header {
-		row = Div().ID(key).Column().Absolute().Left(0).Right(0).JustifyContent(Center)
-		if d, ok := el.(*DivElement); ok && (d.preset == divPresetSectionHeader || d.id == "" && (d.role == RoleHeading || d.role == RoleNone && d.headingLevel() > 0)) {
-			inner := *d
-			if inner.preset == divPresetSectionHeader {
-				inner.preset = divPresetListSectionHeader
-			}
-			if inner.id == "" && !inner.modal && (inner.role == RoleHeading || inner.role == RoleNone) {
-				row.Role(RoleHeading)
-				row.private = inner.private
-				row.disabled = inner.disabled
-				if inner.style.set[0]&sDisplay != 0 && inner.style.hidden {
-					row.Hidden(true)
-				}
-				if inner.style.set[0]&sOpacity != 0 && inner.style.opacity <= 0 {
-					row.Opacity(0)
-				}
-				if inner.sem != nil && inner.sem.exposure == semanticHidden {
-					row.attrs().exposure = semanticHidden
-				}
-				if inner.hasLabel {
-					row.Label(inner.label)
-				}
-				if inner.sem != nil && (inner.sem.headingLevel != 0 || inner.sem.live != semanticLiveUnset || inner.sem.liveAtomic) {
-					own := inner.ownAttrs()
-					dst := row.attrs()
-					if own.headingLevel != 0 {
-						dst.headingLevel = own.headingLevel
-						own.headingLevel = 0
-					}
-					if own.live != semanticLiveUnset {
-						dst.live = own.live
-						own.live = semanticLiveUnset
-					}
-					if own.liveAtomic {
-						dst.liveAtomic = true
-						own.liveAtomic = false
-					}
-				}
-				inner.role = RoleNone
-			} else if inner.id != "" {
-				row.Role(RoleHeading)
-			}
-			row.Child(&inner)
-		} else {
-			row.Role(RoleHeading).Child(el)
-		}
-		row.attrs().index = i
+		row = buildListHeaderRow(rowID, i, el)
 	} else {
-		rowRole := RoleRow
-		if n.role == RoleListBox {
-			rowRole = RoleOption
-		}
-		row = Div().ID(key).Column().Absolute().Left(0).Right(0).Role(rowRole).Child(el)
+		row = b.buildListItemRow(n, rowID, key, i, setIdx, optionCount, rowDisabled, spec, el)
 	}
 	if fl.reverse {
 		row.Bottom(spec.rowTop(i))
@@ -2673,73 +2675,154 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 	if spec.rows == nil {
 		row.Height(spec.rowH)
 	}
-	if !header {
-		selected := i == spec.selected
-		if m := spec.multi; m != nil {
-			selected = m.s.Has(key)
-			if key == m.s.cursor {
-				spec.cursorRow, m.hint = i, i
-			}
-		}
-		if spec.selectable || spec.selected >= 0 {
-			row.Selected(selected)
-			if selected {
-				row.Background(b.th.Selection)
-			}
-		}
-		a := row.attrs()
-		a.row, a.index, a.selectable, a.multi = true, i, spec.selectable, spec.multi != nil
-		if spec.isHeader != nil {
-			if setIdx < 0 {
-				setIdx = spec.itemIndex(i)
-			}
-			a.hasSetIndex, a.setIndex = true, setIdx
-		}
-		if optionCount >= 0 {
-			a.hasSetCount, a.setCount = true, optionCount
-		}
-		if spec.selectable || spec.activate != nil || spec.tree != nil && spec.tree.expand != nil {
-			a.collection = spec // an inert row can be shared across frames
-		}
-		if t := spec.tree; t != nil {
-			r := t.rows[i]
-			row.role, a.level = RoleTreeItem, r.level
-			if r.branch {
-				row.Expanded(r.open)
-				a.expandable = t.expand != nil
-			}
-		}
-		if spec.selectable || spec.activate != nil {
-			if spec.selectable && !selected {
-				hoverBg := b.th.SurfaceHover
-				row.HoverStyle(func(s *Style) { s.Background(hoverBg) })
-			}
-			row.selectRow = spec.selectable
-			row.OnClick(func(cx *Cx) {
-				if !spec.popupMode {
-					cx.Focus(spec.id)
-				}
-				s := spec.liveInput()
-				if at := s.indexOf(key, i); at >= 0 && !s.isHeaderRow(at) {
-					s.click(cx, at)
-				}
-			})
-			if spec.activate != nil {
-				row.OnDoubleClick(func(cx *Cx) {
-					s := spec.liveInput()
-					if at := s.indexOf(key, i); at >= 0 && !s.isHeaderRow(at) {
-						s.activate(cx, at)
-					}
-				})
-			}
-		}
-	}
-	if rn := b.build(row, content, owner, n.scope, ts, n.disabled); rn != nil {
+	if rn := b.build(row, content, owner, n.scope, ts, n.disabled || rowDisabled); rn != nil {
 		content.children = append(content.children, rn)
 		if spec.rows != nil {
 			spec.built = append(spec.built, builtRow{i: i, c: len(content.children) - 1, key: key})
 		}
 	}
+}
+
+func buildListHeaderRow(rowID string, i int, el Element) *DivElement {
+	row := Div().ID(rowID).Column().Absolute().Left(0).Right(0).JustifyContent(Center)
+	if d, ok := el.(*DivElement); ok && (d.preset == divPresetSectionHeader || d.id == "" && (d.role == RoleHeading || d.role == RoleNone && d.headingLevel() > 0)) {
+		inner := *d
+		if inner.preset == divPresetSectionHeader {
+			inner.preset = divPresetListSectionHeader
+		}
+		if inner.id == "" && !inner.modal && (inner.role == RoleHeading || inner.role == RoleNone) {
+			copyListHeaderSemantics(row, &inner)
+		} else if inner.id != "" {
+			row.Role(RoleHeading)
+		}
+		row.Child(&inner)
+	} else {
+		row.Role(RoleHeading).Child(el)
+	}
+	row.attrs().index = i
+	return row
+}
+
+func copyListHeaderSemantics(row, inner *DivElement) {
+	row.Role(RoleHeading)
+	row.private = inner.private
+	row.disabled = inner.disabled
+	if inner.style.set[0]&sDisplay != 0 && inner.style.hidden {
+		row.Hidden(true)
+	}
+	if inner.style.set[0]&sOpacity != 0 && inner.style.opacity <= 0 {
+		row.Opacity(0)
+	}
+	if inner.sem != nil && inner.sem.exposure == semanticHidden {
+		row.attrs().exposure = semanticHidden
+	}
+	if inner.hasLabel {
+		row.Label(inner.label)
+	}
+	if inner.sem != nil && (inner.sem.headingLevel != 0 || inner.sem.live != semanticLiveUnset || inner.sem.liveAtomic) {
+		own := inner.ownAttrs()
+		dst := row.attrs()
+		if own.headingLevel != 0 {
+			dst.headingLevel = own.headingLevel
+			own.headingLevel = 0
+		}
+		if own.live != semanticLiveUnset {
+			dst.live = own.live
+			own.live = semanticLiveUnset
+		}
+		if own.liveAtomic {
+			dst.liveAtomic = true
+			own.liveAtomic = false
+		}
+	}
+	inner.role = RoleNone
+}
+
+func (b *builder) buildListItemRow(n *node, rowID, key string, i, setIdx, optionCount int, rowDisabled bool, spec *listSpec, el Element) *DivElement {
+	rowRole := RoleRow
+	if n.role == RoleListBox {
+		rowRole = RoleOption
+	}
+	row := Div().ID(rowID).Column().Absolute().Left(0).Right(0).Role(rowRole).Child(el)
+	if spec.popup != nil && spec.popup.rowLabel != nil {
+		row.Label(spec.popup.rowLabel(i))
+	}
+	if d, ok := el.(*DivElement); ok && d.presentational {
+		// Keep presentational content outside the semantic tree while letting
+		// row.Label supply the option's accessible name.
+		row.presentational = true
+	}
+	selected := i == spec.selected
+	if m := spec.multi; m != nil {
+		selected = m.s.Has(key)
+		if key == m.s.cursor {
+			spec.cursorRow, m.hint = i, i
+		}
+	}
+	customStyle := spec.popup != nil && spec.popup.customRowStyle
+	if spec.selectable || spec.selected >= 0 {
+		row.Selected(selected)
+		if selected && !customStyle {
+			row.Background(b.th.Selection)
+		}
+	}
+	if rowDisabled {
+		row.disabled = true
+	}
+	a := row.attrs()
+	a.row, a.index, a.selectable, a.multi = true, i, spec.selectable, spec.multi != nil
+	if spec.isHeader != nil {
+		if setIdx < 0 {
+			setIdx = spec.itemIndex(i)
+		}
+		a.hasSetIndex, a.setIndex = true, setIdx
+	}
+	if optionCount >= 0 {
+		a.hasSetCount, a.setCount = true, optionCount
+	}
+	if spec.selectable || spec.activate != nil || spec.tree != nil && spec.tree.expand != nil {
+		a.collection = spec // an inert row can be shared across frames
+	}
+	if t := spec.tree; t != nil {
+		r := t.rows[i]
+		row.role, a.level = RoleTreeItem, r.level
+		if r.branch {
+			row.Expanded(r.open)
+			a.expandable = t.expand != nil
+		}
+	}
+	if rowDisabled || (!spec.selectable && spec.activate == nil) {
+		return row
+	}
+	if spec.selectable && !selected && !customStyle {
+		hoverBg := b.th.SurfaceHover
+		row.HoverStyle(func(s *Style) { s.Background(hoverBg) })
+	}
+	row.selectRow = spec.selectable
+	row.OnClick(func(cx *Cx) {
+		if !spec.popupMode {
+			cx.Focus(spec.id)
+		}
+		s := spec.liveInput()
+		at := s.indexOf(key, i)
+		if at < 0 || s.isHeaderRow(at) || s.isRowDisabled(at) {
+			return
+		}
+		if s.popup != nil && s.popup.onOptionClick != nil {
+			s.popup.onOptionClick(cx, at, key)
+			return
+		}
+		s.click(cx, at)
+	})
+	if spec.activate != nil {
+		row.OnDoubleClick(func(cx *Cx) {
+			s := spec.liveInput()
+			if at := s.indexOf(key, i); at >= 0 && !s.isHeaderRow(at) && !s.isRowDisabled(at) {
+				s.activate(cx, at)
+			}
+		})
+	}
+	return row
 }
 
 func (b *builder) buildText(e *TextElement, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {

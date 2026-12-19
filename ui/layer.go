@@ -804,7 +804,7 @@ func (f *frame) popupListOwnedBy(layer, listNode, focusNode *node, includeLayerC
 	if layer == nil || layer.layer == nil || listNode == nil || listNode.list == nil || focusNode == nil {
 		return false
 	}
-	ownerID := listNode.list.popupOwner
+	ownerID := listNode.list.popupOwnerID()
 	if ownerID != "" && focusNode.id == ownerID {
 		return true
 	}

@@ -72,6 +72,100 @@ type DisplayInfo struct {
 	HDR bool
 }
 
+// DisplayManager is optionally implemented by Platform backends that enumerate
+// connected displays and report topology or work-area changes. Backends
+// implementing WatchDisplays must invoke changed on the UI thread; passing nil
+// stops watching and is idempotent.
+type DisplayManager interface {
+	Displays() []DisplayInfo
+	WatchDisplays(changed func())
+}
+
+// WindowDisplay is optionally implemented by Window backends that report the
+// canonical ID of the display currently hosting the window, or "" when unknown.
+type WindowDisplay interface {
+	DisplayID() string
+}
+
+// DisplayHandler is optionally implemented by Handler values to receive display
+// ownership changes on the UI thread. An empty displayID means unknown.
+type DisplayHandler interface {
+	DisplayChanged(displayID string)
+}
+
+// NormalizeDisplayInfo sanitizes one display descriptor for public topology
+// reporting. Empty IDs are rejected because "" is reserved for unknown ownership.
+func NormalizeDisplayInfo(d DisplayInfo) (DisplayInfo, bool) {
+	if d.ID == "" {
+		return DisplayInfo{}, false
+	}
+	if d.HasBounds && rectFinite(d.Bounds) && !d.Bounds.Empty() {
+		d.Bounds = Rect{
+			X: d.Bounds.X,
+			Y: d.Bounds.Y,
+			W: nonNegFinite32(d.Bounds.W),
+			H: nonNegFinite32(d.Bounds.H),
+		}
+	} else {
+		d.HasBounds = false
+		d.Bounds = Rect{
+			W: nonNegFinite32(d.Bounds.W),
+			H: nonNegFinite32(d.Bounds.H),
+		}
+	}
+	if d.HasWorkArea && rectFinite(d.WorkArea) && !d.WorkArea.Empty() {
+		d.WorkArea = Rect{
+			X: d.WorkArea.X,
+			Y: d.WorkArea.Y,
+			W: nonNegFinite32(d.WorkArea.W),
+			H: nonNegFinite32(d.WorkArea.H),
+		}
+	} else {
+		d.HasWorkArea = false
+		d.WorkArea = d.Bounds
+	}
+	if !isFinite32(d.Scale) || d.Scale <= 0 {
+		d.Scale = 1
+	}
+	if !isFinite32(d.RefreshRateHz) || d.RefreshRateHz < 0 {
+		d.RefreshRateHz = 0
+	}
+	return d, true
+}
+
+// NormalizeDisplays sanitizes a display snapshot for public topology reporting,
+// dropping empty and duplicate canonical IDs and keeping at most one Primary.
+func NormalizeDisplays(raw []DisplayInfo) []DisplayInfo {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]DisplayInfo, 0, len(raw))
+	hasPrimary := false
+	for _, item := range raw {
+		norm, ok := NormalizeDisplayInfo(item)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[norm.ID]; dup {
+			continue
+		}
+		seen[norm.ID] = struct{}{}
+		if norm.Primary {
+			if hasPrimary {
+				norm.Primary = false
+			} else {
+				hasPrimary = true
+			}
+		}
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // SavedPlacement is the platform-neutral restoration input to ClampPlacement.
 type SavedPlacement struct {
 	// ContentWidth and ContentHeight are the saved normal content dimensions.
@@ -228,32 +322,17 @@ func ClampMinToWorkArea(minW, minH float32, work Rect, hasWork bool, insets Fram
 }
 
 // PickDisplayForRect selects the display covering outer's center or largest
-// overlap, or the primary/first display when fallbackPrimary is true.
+// overlap using half-open [X, X+W) x [Y, Y+H) bounds and a deterministic
+// tie-break (center containment, overlap area, Primary, canonical ID, index).
+// When no display intersects outer, it returns the primary or first display
+// if fallbackPrimary is true, or -1 otherwise.
 func PickDisplayForRect(outer Rect, displays []DisplayInfo, fallbackPrimary bool) int {
 	if len(displays) == 0 {
 		return -1
 	}
 	if rectFinite(outer) && !outer.Empty() {
-		cx, cy := outer.X+outer.W/2, outer.Y+outer.H/2
-		bestArea, bestIdx := float64(0), -1
-		for i, d := range displays {
-			b := d.Bounds
-			if !d.HasBounds || !rectFinite(b) || b.Empty() {
-				continue
-			}
-			if cx >= b.X && cx <= b.X+b.W && cy >= b.Y && cy <= b.Y+b.H {
-				return i
-			}
-			x0, y0 := max(outer.X, b.X), max(outer.Y, b.Y)
-			x1, y1 := min(outer.X+outer.W, b.X+b.W), min(outer.Y+outer.H, b.Y+b.H)
-			if x1 > x0 && y1 > y0 {
-				if area := float64(x1-x0) * float64(y1-y0); area > bestArea {
-					bestArea, bestIdx = area, i
-				}
-			}
-		}
-		if bestIdx >= 0 {
-			return bestIdx
+		if idx := pickIntersectingDisplay(outer, displays); idx >= 0 {
+			return idx
 		}
 	}
 	if !fallbackPrimary {
@@ -265,6 +344,76 @@ func PickDisplayForRect(outer Rect, displays []DisplayInfo, fallbackPrimary bool
 		}
 	}
 	return 0
+}
+
+type displayCandidate struct {
+	idx            int
+	containsCenter bool
+	area           float64
+	primary        bool
+	id             string
+}
+
+func pickIntersectingDisplay(outer Rect, displays []DisplayInfo) int {
+	cx := float64(outer.X) + float64(outer.W)/2
+	cy := float64(outer.Y) + float64(outer.H)/2
+	best := displayCandidate{idx: -1}
+	for i, d := range displays {
+		cand, ok := evalDisplayCandidate(outer, cx, cy, i, d)
+		if !ok {
+			continue
+		}
+		if best.idx < 0 || betterDisplayCandidate(cand, best) {
+			best = cand
+		}
+	}
+	return best.idx
+}
+
+func evalDisplayCandidate(outer Rect, cx, cy float64, idx int, d DisplayInfo) (displayCandidate, bool) {
+	b := d.Bounds
+	if !d.HasBounds || !rectFinite(b) || b.Empty() {
+		return displayCandidate{}, false
+	}
+	bx, by, bw, bh := float64(b.X), float64(b.Y), float64(b.W), float64(b.H)
+	contains := cx >= bx && cx < bx+bw && cy >= by && cy < by+bh
+	x0 := max(float64(outer.X), bx)
+	y0 := max(float64(outer.Y), by)
+	x1 := min(float64(outer.X)+float64(outer.W), bx+bw)
+	y1 := min(float64(outer.Y)+float64(outer.H), by+bh)
+	var area float64
+	if x1 > x0 && y1 > y0 {
+		area = (x1 - x0) * (y1 - y0)
+	}
+	if !contains && area <= 0 {
+		return displayCandidate{}, false
+	}
+	return displayCandidate{
+		idx:            idx,
+		containsCenter: contains,
+		area:           area,
+		primary:        d.Primary,
+		id:             d.ID,
+	}, true
+}
+
+func betterDisplayCandidate(a, b displayCandidate) bool {
+	if a.containsCenter != b.containsCenter {
+		return a.containsCenter
+	}
+	if a.area != b.area {
+		return a.area > b.area
+	}
+	if a.primary != b.primary {
+		return a.primary
+	}
+	if a.id != b.id {
+		if a.id == "" || b.id == "" {
+			return a.id != ""
+		}
+		return a.id < b.id
+	}
+	return a.idx < b.idx
 }
 
 func matchDisplay(id string, bounds Rect, displays []DisplayInfo) int {

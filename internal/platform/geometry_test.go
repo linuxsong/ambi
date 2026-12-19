@@ -463,3 +463,134 @@ func TestClampMinToWorkAreaAndPickDisplay(t *testing.T) {
 		t.Fatalf("fallbackPrimary without Primary flag = %d, want 0", idx)
 	}
 }
+
+func TestPickDisplayForRectHalfOpenAndTieBreaks(t *testing.T) {
+	// Center exactly on the vertical seam (x=1000) belongs to the right half-open display.
+	seam := []DisplayInfo{
+		{ID: "a-left", Bounds: Rect{X: 0, Y: 0, W: 1000, H: 800}, HasBounds: true},
+		{ID: "b-right", Bounds: Rect{X: 1000, Y: 0, W: 1000, H: 800}, HasBounds: true},
+	}
+	if idx := PickDisplayForRect(Rect{X: 800, Y: 100, W: 400, H: 200}, seam, false); idx != 1 {
+		t.Fatalf("vertical seam center = %d, want 1 (half-open right)", idx)
+	}
+	// Reversing slice order must still pick b-right on the seam.
+	seamRev := []DisplayInfo{seam[1], seam[0]}
+	if idx := PickDisplayForRect(Rect{X: 800, Y: 100, W: 400, H: 200}, seamRev, false); idx != 0 {
+		t.Fatalf("reversed vertical seam center = %d, want 0 (half-open right)", idx)
+	}
+
+	// Center exactly on the bottom-right seam belongs to the bottom-right quadrant.
+	quad := []DisplayInfo{
+		{ID: "q0", Bounds: Rect{X: 0, Y: 0, W: 1000, H: 500}, HasBounds: true},
+		{ID: "q1", Bounds: Rect{X: 1000, Y: 500, W: 1000, H: 500}, HasBounds: true},
+	}
+	if idx := PickDisplayForRect(Rect{X: 900, Y: 400, W: 200, H: 200}, quad, false); idx != 1 {
+		t.Fatalf("corner seam center = %d, want 1", idx)
+	}
+
+	// Overlapping displays with equal area prefer Primary regardless of slice order.
+	overlapPrimary := []DisplayInfo{
+		{ID: "a", Primary: false, Bounds: Rect{X: 0, Y: 0, W: 1000, H: 800}, HasBounds: true},
+		{ID: "z", Primary: true, Bounds: Rect{X: 0, Y: 0, W: 1000, H: 800}, HasBounds: true},
+	}
+	if idx := PickDisplayForRect(Rect{X: 100, Y: 100, W: 200, H: 200}, overlapPrimary, false); idx != 1 {
+		t.Fatalf("overlap primary tiebreak = %d, want 1", idx)
+	}
+
+	// Overlapping non-primary displays with equal area prefer canonical ID lexicographic order.
+	overlapID := []DisplayInfo{
+		{ID: "DP-2", Bounds: Rect{X: 0, Y: 0, W: 1000, H: 800}, HasBounds: true},
+		{ID: "DP-1", Bounds: Rect{X: 0, Y: 0, W: 1000, H: 800}, HasBounds: true},
+	}
+	if idx := PickDisplayForRect(Rect{X: 100, Y: 100, W: 200, H: 200}, overlapID, false); idx != 1 {
+		t.Fatalf("overlap ID tiebreak = %d, want 1 (DP-1)", idx)
+	}
+
+	// Center containment wins over larger area on another overlapping display.
+	overlapArea := []DisplayInfo{
+		{ID: "big", Bounds: Rect{X: 0, Y: 0, W: 180, H: 300}, HasBounds: true},
+		{ID: "small", Bounds: Rect{X: 180, Y: 100, W: 40, H: 100}, HasBounds: true},
+	}
+	if idx := PickDisplayForRect(Rect{X: 100, Y: 100, W: 200, H: 100}, overlapArea, false); idx != 1 {
+		t.Fatalf("center containment should beat larger overlap: got %d, want 1", idx)
+	}
+
+	// Equal-area overlap without center containment (center in gap) breaks ties by Primary then ID.
+	gap := []DisplayInfo{
+		{ID: "b", Bounds: Rect{X: 0, Y: 0, W: 100, H: 100}, HasBounds: true},
+		{ID: "a", Bounds: Rect{X: 200, Y: 0, W: 100, H: 100}, HasBounds: true},
+	}
+	if idx := PickDisplayForRect(Rect{X: 50, Y: 0, W: 200, H: 100}, gap, false); idx != 1 {
+		t.Fatalf("gap equal-overlap ID tiebreak = %d, want 1 (a)", idx)
+	}
+	gap[0].Primary = true
+	if idx := PickDisplayForRect(Rect{X: 50, Y: 0, W: 200, H: 100}, gap, false); idx != 0 {
+		t.Fatalf("gap equal-overlap Primary tiebreak = %d, want 0 (primary)", idx)
+	}
+	// Non-empty ID beats empty ID when otherwise tied.
+	emptyID := []DisplayInfo{
+		{ID: "", Bounds: Rect{X: 0, Y: 0, W: 100, H: 100}, HasBounds: true},
+		{ID: "x", Bounds: Rect{X: 200, Y: 0, W: 100, H: 100}, HasBounds: true},
+	}
+	if idx := PickDisplayForRect(Rect{X: 50, Y: 0, W: 200, H: 100}, emptyID, false); idx != 1 {
+		t.Fatalf("non-empty ID tiebreak = %d, want 1", idx)
+	}
+}
+
+func TestNormalizeDisplays(t *testing.T) {
+	nan32, inf32 := float32(math.NaN()), float32(math.Inf(1))
+	got := NormalizeDisplays([]DisplayInfo{
+		{ID: "", Name: "ignored"},
+		{
+			ID:            "DP-1",
+			Name:          "Main",
+			Primary:       true,
+			Bounds:        Rect{X: 0, Y: 0, W: 1920, H: 1080},
+			HasBounds:     true,
+			WorkArea:      Rect{X: 0, Y: 24, W: 1920, H: 1056},
+			HasWorkArea:   true,
+			Scale:         0,
+			RefreshRateHz: -60,
+		},
+		{
+			ID:   "DP-1",
+			Name: "Duplicate ignored",
+		},
+		{
+			ID:            "DP-2",
+			Primary:       true, // second primary normalized to false
+			Bounds:        Rect{X: 100, Y: 200, W: 1280, H: 720},
+			HasBounds:     false,
+			WorkArea:      Rect{X: 10, Y: 10, W: 100, H: 100},
+			HasWorkArea:   false,
+			Scale:         nan32,
+			RefreshRateHz: inf32,
+		},
+		{
+			ID:          "DP-3",
+			Bounds:      Rect{X: 0, Y: 0, W: inf32, H: 720},
+			HasBounds:   true,
+			WorkArea:    Rect{X: 0, Y: 0, W: 0, H: 720},
+			HasWorkArea: true,
+			Scale:       1.5,
+		},
+	})
+	if len(got) != 3 {
+		t.Fatalf("len(NormalizeDisplays) = %d, want 3: %+v", len(got), got)
+	}
+	if got[0].ID != "DP-1" || !got[0].Primary || got[0].Scale != 1 || got[0].RefreshRateHz != 0 {
+		t.Fatalf("got[0] = %+v", got[0])
+	}
+	if got[1].ID != "DP-2" || got[1].Primary || got[1].Bounds != (Rect{W: 1280, H: 720}) || got[1].WorkArea != got[1].Bounds || got[1].Scale != 1 || got[1].RefreshRateHz != 0 {
+		t.Fatalf("got[1] = %+v", got[1])
+	}
+	if got[2].ID != "DP-3" || got[2].HasBounds || got[2].HasWorkArea || got[2].Bounds != (Rect{W: 0, H: 720}) || got[2].WorkArea != got[2].Bounds || got[2].Scale != 1.5 {
+		t.Fatalf("got[2] = %+v", got[2])
+	}
+	if NormalizeDisplays(nil) != nil {
+		t.Fatal("NormalizeDisplays(nil) should return nil")
+	}
+	if NormalizeDisplays([]DisplayInfo{{ID: ""}}) != nil {
+		t.Fatal("NormalizeDisplays with only empty ID should return nil")
+	}
+}

@@ -810,3 +810,142 @@ func TestTabsWheelAxisRouting(t *testing.T) {
 	}
 	noErrors(t, h)
 }
+
+func TestTabsOverflowScrollMenu(t *testing.T) {
+	width := float32(600)
+	selected := "t0"
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", selected).Overflow(TabOverflowScrollMenu).Width(width).
+			OnSelect(func(_ *Cx, key string) { selected = key })
+		for i := range 8 {
+			tab := Tab(fmt.Sprint("t", i), fmt.Sprintf("D%d", i))
+			if i == 5 {
+				tab.Disabled(true)
+			}
+			bar.Add(tab)
+		}
+		return Div().ID("root").Column().Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 240, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+	s := DefaultStrings()
+	s.AllTabs = "All open tabs"
+	h.Run(func(a *App) { a.SetStrings(s) })
+
+	// Wide bar does not show the overflow button.
+	if n := h.Find("root/tabs/overflow"); n != nil {
+		t.Fatalf("wide TabOverflowScrollMenu unexpectedly showed overflow button: %+v", n)
+	}
+
+	// Narrowing reveals the sibling overflow button outside RoleTabList.
+	update(h, v, func() { width = 220 })
+	ov := h.Find("root/tabs/overflow")
+	if ov == nil {
+		t.Fatal("narrow TabOverflowScrollMenu did not reveal overflow button")
+	}
+	if ov.Label != "All open tabs" || ov.HasPopup != "menu" || ov.Expanded == nil || *ov.Expanded {
+		t.Fatalf("overflow button semantics = %+v", ov)
+	}
+	if bar := h.Find("root/tabs"); len(bar.Children) != 8 {
+		t.Fatalf("RoleTabList child count = %d, want 8 (overflow button must be sibling)", len(bar.Children))
+	}
+
+	// Open overflow menu and pick another tab.
+	must(t, h.Click("root/tabs/overflow"))
+	ov = h.Find("root/tabs/overflow")
+	if ov.Expanded == nil || !*ov.Expanded {
+		t.Fatalf("overflow button not expanded after click: %+v", ov)
+	}
+	if dis := h.Find("root/tabs/overflow/menu/t5"); dis == nil || !dis.Disabled {
+		t.Fatalf("disabled tab in overflow menu = %+v", dis)
+	}
+	must(t, h.Click("root/tabs/overflow/menu/t7"))
+	if selected != "t7" {
+		t.Fatalf("selected after overflow menu pick = %q, want t7", selected)
+	}
+
+	// Widening hides the overflow button again.
+	update(h, v, func() { width = 620 })
+	if n := h.Find("root/tabs/overflow"); n != nil {
+		t.Fatalf("widened TabOverflowScrollMenu kept overflow button: %+v", n)
+	}
+	noErrors(t, h)
+}
+
+func TestTabsOverflowMenuAndPinned(t *testing.T) {
+	width, height := float32(260), float32(110)
+	selected := "t5"
+	vertical := false
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", selected).Overflow(TabOverflowMenu).
+			OnSelect(func(_ *Cx, key string) { selected = key })
+		if vertical {
+			bar.Vertical().Width(140).Height(height)
+		} else {
+			bar.Width(width)
+		}
+		for i := range 7 {
+			tab := Tab(fmt.Sprint("t", i), fmt.Sprintf("Tab %d", i))
+			if i == 0 || i == 1 {
+				tab.Pinned(true)
+			}
+			bar.Add(tab)
+		}
+		return Div().ID("root").Column().Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 300, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+	s := DefaultStrings()
+	s.MoreTabs = "More open tabs"
+	h.Run(func(a *App) { a.SetStrings(s) })
+
+	// Pinned tabs (t0, t1) and selected tab (t5) remain visible; trailing normal tabs collapse.
+	ov := h.Find("root/tabs/overflow")
+	if ov == nil || ov.Label != "More open tabs" || ov.HasPopup != "menu" {
+		t.Fatalf("TabOverflowMenu trigger = %+v", ov)
+	}
+	if h.Find("root/tabs/t0") == nil || h.Find("root/tabs/t1") == nil || h.Find("root/tabs/t5") == nil {
+		t.Fatal("pinned or selected tab collapsed into overflow menu")
+	}
+	bar := h.Find("root/tabs")
+	if len(bar.Children) >= 7 {
+		t.Fatalf("expected collapsed tabs, got %d visible", len(bar.Children))
+	}
+	must(t, h.Click("root/tabs/overflow"))
+	if h.Find("root/tabs/overflow/menu/t6") == nil {
+		t.Fatal("expected trailing tab t6 inside More tabs menu")
+	}
+	must(t, h.Click("root/tabs/overflow/menu/t6"))
+	if selected != "t6" {
+		t.Fatalf("selected = %q, want t6", selected)
+	}
+	if h.Find("root/tabs/t6") == nil {
+		t.Fatal("newly selected tab t6 was not promoted back into visible bar")
+	}
+
+	// Widening restores all tabs and removes the overflow button.
+	update(h, v, func() { width = 620 })
+	if h.Find("root/tabs/overflow") != nil || len(h.Find("root/tabs").Children) != 7 {
+		t.Fatalf("widened TabOverflowMenu did not restore all tabs: visible=%d overflow=%v",
+			len(h.Find("root/tabs").Children), h.Find("root/tabs/overflow"))
+	}
+
+	// Vertical TabOverflowMenu collapses on height and keeps pinned + selected visible.
+	update(h, v, func() { vertical = true; height = 110; selected = "t6" })
+	if h.Find("root/tabs/overflow") == nil || h.Find("root/tabs/t0") == nil || h.Find("root/tabs/t1") == nil || h.Find("root/tabs/t6") == nil {
+		t.Fatalf("vertical TabOverflowMenu state unexpected: visible=%d", len(h.Find("root/tabs").Children))
+	}
+	noErrors(t, h)
+
+	// Explicit error when a tab key collides with the reserved "overflow" button ID.
+	bad := newView(func(*Cx) Element {
+		return Div().ID("root").Child(
+			Tabs("tabs", "overflow").Overflow(TabOverflowScrollMenu).Tab("overflow", "Clash"),
+		)
+	})
+	bh := NewHeadless(bad, HeadlessOptions{Width: 300, Height: 120})
+	defer bh.Close()
+	if errs := bh.Errors(); len(errs) == 0 || !strings.Contains(errs[0].Error(), "overflow") {
+		t.Fatalf("expected explicit ID conflict error for key 'overflow', got %v", errs)
+	}
+}

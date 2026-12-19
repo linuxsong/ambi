@@ -409,6 +409,7 @@ type builder struct {
 	reservedOverflowIDs          []string
 	toolbars                     []builtToolbar
 	tabReveals                   []tabReveal
+	tabsMeasures                 []tabsMeasureTask
 	// relayout is set when list rows were built for a viewport or scroll
 	// offset that layout then changed.
 	relayout bool
@@ -1289,6 +1290,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		}
 	}
 	b.measureRangeCalendars(final)
+	b.measureTabsOverflow(final)
 	if frameMetricsEnabled {
 		w.metricLap(phaseLayout)
 	}
@@ -1711,6 +1713,8 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		return n
 	case *TabsElement:
 		return b.buildTabs(e, parent, owner, scope, ts, disabled)
+	case scopedElement:
+		return b.build(e.el, parent, owner, e.scope, ts, disabled)
 	case *FieldElement:
 		if d := e.lowerField(b, scope); d != nil {
 			return b.buildDiv(d, parent, owner, scope, ts, disabled)

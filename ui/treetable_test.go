@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math/rand"
 	"runtime"
 	"slices"
 	"strconv"
@@ -33,8 +34,8 @@ func newCountingTreeModel(roots []*ttItem) *countingTreeModel {
 	}
 }
 
-func (m *countingTreeModel) Roots() []*ttItem         { return m.roots }
-func (m *countingTreeModel) Key(item *ttItem) string  { return item.key }
+func (m *countingTreeModel) Roots() []*ttItem           { return m.roots }
+func (m *countingTreeModel) Key(item *ttItem) string    { return item.key }
 func (m *countingTreeModel) HasChildren(i *ttItem) bool { return i.branch || len(i.children) > 0 }
 func (m *countingTreeModel) Children(item *ttItem) []*ttItem {
 	m.childrenHits[item.key]++
@@ -702,7 +703,11 @@ func TestTreeTableIncrementalVerify(t *testing.T) {
 		func() { expanded["rootA"] = true },
 		func() { expanded["a1"] = true; sorts = []TableSort{{ColumnID: "name"}} },
 		func() { hidden = []string{"kind"}; wrap = true },
-		func() { hidden = nil; pins = map[string]ColumnPin{"kind": ColumnPinStart}; order = []string{"name", "size", "kind"} },
+		func() {
+			hidden = nil
+			pins = map[string]ColumnPin{"kind": ColumnPinStart}
+			order = []string{"name", "size", "kind"}
+		},
 		func() { expanded["rootA"] = false; pins = nil },
 	}
 	for _, fn := range steps {
@@ -711,6 +716,160 @@ func TestTreeTableIncrementalVerify(t *testing.T) {
 			h.w.invalidate(v)
 			h.w.produceFrame(true)
 		})
+	}
+	noErrors(t, h)
+}
+
+func testIncrementalTreeTableWithSteps(t *testing.T, seed int64, steps int) {
+	t.Helper()
+	rng := rand.New(rand.NewSource(seed))
+	allIDs := []string{"name", "kind", "size", "extra"}
+	expanded := map[string]bool{"rootA": true}
+	var order, hidden []string
+	var pins map[string]ColumnPin
+	var sorts []TableSort
+	var sel Selection
+	selected := ""
+	multi := false
+	wrap := false
+	rtl := false
+	indent := float32(16)
+	vpW := float32(300)
+	scale := float32(1)
+	model := newCountingTreeModel(sampleTreeRoots())
+	v := newView(func(*Cx) Element {
+		dir := LayoutDirectionLeftToRight
+		if rtl {
+			dir = LayoutDirectionRightToLeft
+		}
+		nameCol := TextCol("name", "Name", func(i *ttItem) string {
+			if wrap {
+				return strings.Repeat(i.name+" wrap ", 4)
+			}
+			return i.name
+		}).Width(100).Pin(ColumnPinStart).Sortable()
+		kindCol := TextCol("kind", "Kind", func(i *ttItem) string { return i.kind }).Width(90).Sortable()
+		sizeCol := TextCol("size", "Size", func(i *ttItem) string { return strconv.Itoa(i.size) }).Width(80).Sortable()
+		extraCol := TextCol("extra", "Extra", func(i *ttItem) string { return "extra-" + i.key }).Width(90).Pin(ColumnPinEnd)
+		if wrap {
+			nameCol.Wrap(2)
+		}
+		tt := TreeTable("tt", model, nameCol, kindCol, sizeCol, extraCol).
+			Width(vpW).Height(180).RowHeight(24).Indent(indent).LayoutDirection(dir).
+			Expanded(func(key string) bool { return expanded[key] }).
+			OnExpand(func(_ *Cx, key string, open bool) { expanded[key] = open }).
+			Sort(sorts...).OnSort(func(_ *Cx, next []TableSort) { sorts = next }).
+			ReorderableColumns(true).ColumnMenu(true).
+			OnCellClick(func(*Cx, string, string) {})
+		if multi {
+			tt.Selection(&sel)
+		} else {
+			tt.Selected(selected).OnSelect(func(_ *Cx, key string) { selected = key })
+		}
+		if order != nil {
+			tt.ColumnOrder(order)
+		}
+		if hidden != nil {
+			tt.HiddenColumns(hidden)
+		}
+		if pins != nil {
+			tt.ColumnPins(pins)
+		}
+		if scale == 1 {
+			return tt
+		}
+		return Div().SizeFull().OverflowHidden().ContentTransform(Transform{Scale: scale}).Child(tt)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 460, Height: 240, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	branchKeys := []string{"rootA", "a1", "rootB"}
+	rowKeys := []string{"", "rootA", "a0", "a1", "a1x", "rootB", "leafC"}
+	pinChoices := []ColumnPin{ColumnPinNone, ColumnPinStart, ColumnPinEnd}
+	widths := []float32{220, 260, 320, 420}
+	indents := []float32{8, 16, 28}
+	scales := []float32{1, 1, 0.75, 1.25}
+
+	for range steps {
+		switch rng.Intn(8) {
+		case 0:
+			h.do(func() {
+				k := branchKeys[rng.Intn(len(branchKeys))]
+				expanded[k] = !expanded[k]
+				h.w.invalidate(v)
+			})
+		case 1:
+			h.do(func() {
+				if rng.Intn(3) == 0 {
+					pins = nil
+				} else {
+					next := make(map[string]ColumnPin, len(allIDs))
+					for _, id := range allIDs {
+						if rng.Intn(2) == 0 {
+							next[id] = pinChoices[rng.Intn(len(pinChoices))]
+						}
+					}
+					pins = next
+				}
+				h.w.invalidate(v)
+			})
+		case 2:
+			h.do(func() {
+				perm := slices.Clone(allIDs)
+				rng.Shuffle(len(perm), func(i, j int) { perm[i], perm[j] = perm[j], perm[i] })
+				if rng.Intn(3) == 0 {
+					order = nil
+				} else {
+					order = perm
+				}
+				if rng.Intn(3) == 0 {
+					hidden = nil
+				} else {
+					hidden = []string{allIDs[1+rng.Intn(len(allIDs)-1)]}
+				}
+				h.w.invalidate(v)
+			})
+		case 3:
+			h.do(func() {
+				wrap = rng.Intn(2) == 0
+				indent = indents[rng.Intn(len(indents))]
+				h.w.invalidate(v)
+			})
+		case 4:
+			h.do(func() {
+				rtl = !rtl
+				h.Window().SetLayoutDirection(map[bool]LayoutDirection{false: LayoutDirectionLeftToRight, true: LayoutDirectionRightToLeft}[rtl])
+				h.w.invalidate(v)
+			})
+		case 5:
+			h.do(func() {
+				vpW = widths[rng.Intn(len(widths))]
+				scale = scales[rng.Intn(len(scales))]
+				multi = rng.Intn(2) == 0
+				selected = rowKeys[rng.Intn(len(rowKeys))]
+				h.w.invalidate(v)
+			})
+		case 6:
+			h.do(func() {
+				if rng.Intn(3) == 0 {
+					sorts = nil
+				} else {
+					sorts = []TableSort{{ColumnID: allIDs[rng.Intn(3)], Descending: rng.Intn(2) == 0}}
+				}
+				h.w.invalidate(v)
+			})
+		case 7:
+			h.do(func() {
+				n := h.w.presented.byID.get("tt")
+				if n != nil && n.scrollMax.X > n.scrollMin.X {
+					frac := float32(rng.Intn(5)) / 4
+					st := h.w.state("tt")
+					st.setScrollX(n.scrollMin.X + (n.scrollMax.X-n.scrollMin.X)*frac)
+					h.w.markDirty()
+				}
+			})
+		}
+		h.do(func() { h.w.produceFrame(true) })
 	}
 	noErrors(t, h)
 }

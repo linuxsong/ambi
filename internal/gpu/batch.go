@@ -37,6 +37,7 @@ const (
 	batchShadow
 	batchGlyph
 	batchMask
+	batchGradMask
 	batchImage
 	batchLayer
 	batchKindCount
@@ -130,8 +131,9 @@ type batcher struct {
 	sortedGlyphData  []glyphInstance
 	sortedShadowData []shadowInstance
 	sortedImageData  []imageInstance
-	sortedMaskData   []glyphInstance
-	sortedLayerData  []layerInstance
+	sortedMaskData     []glyphInstance
+	sortedGradMaskData []gradMaskInstance
+	sortedLayerData    []layerInstance
 
 	uploaded     [batchKindCount]uint32
 	usedSorted   [batchKindCount]bool
@@ -477,8 +479,9 @@ func (b *batcher) compact(c *Context) {
 		batchQuad:   uint32(len(c.quadData)),
 		batchShadow: uint32(len(c.shadowData)),
 		batchGlyph:  uint32(len(c.glyphData)),
-		batchMask:   uint32(len(c.maskData)),
-		batchImage:  uint32(len(c.imageData)),
+		batchMask:     uint32(len(c.maskData)),
+		batchGradMask: uint32(len(c.gradMaskData)),
+		batchImage:    uint32(len(c.imageData)),
 		batchLayer:  uint32(len(c.layerData)),
 	}
 
@@ -501,6 +504,7 @@ func (b *batcher) compact(c *Context) {
 	b.sortedShadowData = reserveSorted(b, batchShadow, b.sortedShadowData)
 	b.sortedGlyphData = reserveSorted(b, batchGlyph, b.sortedGlyphData)
 	b.sortedMaskData = reserveSorted(b, batchMask, b.sortedMaskData)
+	b.sortedGradMaskData = reserveSorted(b, batchGradMask, b.sortedGradMaskData)
 	b.sortedImageData = reserveSorted(b, batchImage, b.sortedImageData)
 	b.sortedLayerData = reserveSorted(b, batchLayer, b.sortedLayerData)
 
@@ -525,6 +529,9 @@ func (b *batcher) compact(c *Context) {
 		case batchMask:
 			db.start, b.sortedMaskData = appendCompactRuns(b.sortedMaskData, c.maskData, runs)
 			db.end = uint32(len(b.sortedMaskData))
+		case batchGradMask:
+			db.start, b.sortedGradMaskData = appendCompactRuns(b.sortedGradMaskData, c.gradMaskData, runs)
+			db.end = uint32(len(b.sortedGradMaskData))
 		case batchImage:
 			db.start, b.sortedImageData = appendCompactRuns(b.sortedImageData, c.imageData, runs)
 			db.end = uint32(len(b.sortedImageData))
@@ -579,6 +586,11 @@ func (b *batcher) uploadBytes(c *Context, kind batchKind) []byte {
 			return bytesOf(b.sortedMaskData)
 		}
 		return bytesOf(c.maskData)
+	case batchGradMask:
+		if b.usedSorted[batchGradMask] {
+			return bytesOf(b.sortedGradMaskData)
+		}
+		return bytesOf(c.gradMaskData)
 	case batchImage:
 		if b.usedSorted[batchImage] {
 			return bytesOf(b.sortedImageData)

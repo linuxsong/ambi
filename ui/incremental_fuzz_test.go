@@ -2489,11 +2489,14 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 		return item
 	}
 	buildGroup := func() MenuItem { return buildNamedGroup("choices") }
-	deepSub := MenuSubmenu("Deep",
-		MenuItem{ID: "deepLeaf", Title: "Delete", Icon: IconTrash, Destructive: true, OnSelect: func(*Cx) { wrap = !wrap }},
-		buildNamedGroup("deepChoices"),
-	)
-	deepSub.ID = "deep"
+	buildDeepSub := func() MenuItem {
+		s := MenuSubmenu("Deep",
+			MenuItem{ID: "deepLeaf", Title: "Delete", Icon: IconTrash, Destructive: true, OnSelect: func(*Cx) { wrap = !wrap }},
+			buildNamedGroup("deepChoices"),
+		)
+		s.ID = "deep"
+		return s
+	}
 	menuOwner := newView(func(*Cx) Element {
 		return Div().ID("owner").Column().Gap(6).Child(
 			Button("btn", "Menu").Menu(
@@ -2504,7 +2507,7 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 					MenuSection("Sub Options"),
 					MenuCheckboxItem(!wrap, MenuItem{ID: "subwrap", Title: "Sub Wrap", Subtitle: "Toggle wrap", OnSelect: func(*Cx) { wrap = !wrap }}),
 					buildGroup(),
-					deepSub,
+					buildDeepSub(),
 				}},
 			),
 			Div().ID("ctx").Width(120).Height(32).ContextMenu(func(*Cx) []MenuItem {

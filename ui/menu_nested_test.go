@@ -833,6 +833,75 @@ func TestMenuDepthAndCycleGuards(t *testing.T) {
 			t.Fatalf("empty submenu beyond max depth = %+v errs=%v, want Disabled=true Items=nil err", cur, errs)
 		}
 	})
+
+	t.Run("SetMenus enforces max depth and breaks cycles", func(t *testing.T) {
+		cycle := []MenuItem{{ID: "cyc", Title: "Cycle"}}
+		cycle[0].Items = cycle
+		sepCycle := []MenuItem{MenuSeparator}
+		sepCycle[0].Items = sepCycle
+		emptyDeep := MenuSubmenu("EmptyLeaf")
+		for range maxMenuDepth - 1 {
+			emptyDeep = MenuItem{Title: "L", Items: []MenuItem{emptyDeep}}
+		}
+		var app App
+		err := app.SetMenus(Menu{
+			Title: "File",
+			Items: []MenuItem{cycle[0], sepCycle[0], emptyDeep},
+		})
+		if err == nil || !strings.Contains(err.Error(), "maximum depth") {
+			t.Fatalf("SetMenus err = %v, want maximum depth", err)
+		}
+		got := app.menus[0].Items
+		curCycle := got[0]
+		for range maxMenuDepth - 1 {
+			if len(curCycle.Items) == 0 {
+				t.Fatalf("SetMenus cycle truncated too early: %+v", got[0])
+			}
+			curCycle = curCycle.Items[0]
+		}
+		if curCycle.Items != nil {
+			t.Fatalf("SetMenus cycle leaf kept Items at max depth: %+v", curCycle)
+		}
+		if !got[1].Separator || got[1].Items != nil {
+			t.Fatalf("SetMenus separator cycle = %+v, want separator without Items", got[1])
+		}
+		curEmpty := got[2]
+		for range maxMenuDepth - 1 {
+			if len(curEmpty.Items) == 0 {
+				t.Fatalf("SetMenus emptyDeep truncated too early: %+v", got[2])
+			}
+			curEmpty = curEmpty.Items[0]
+		}
+		if !curEmpty.Disabled || curEmpty.Items != nil {
+			t.Fatalf("SetMenus empty submenu at max depth = %+v, want Disabled=true Items=nil", curEmpty)
+		}
+	})
+}
+
+func TestMenuSectionIgnoredByKeymap(t *testing.T) {
+	sec := MenuSection("Heading")
+	sec.Keys = "mod-k"
+	sec.Action = NewAction("section.ignored", Interact)
+	normal := MenuItem{
+		Title:  "Run",
+		Keys:   "mod-k",
+		Action: NewAction("normal.run", Interact),
+	}
+	var app App
+	if err := app.SetMenus(Menu{Title: "File", Items: []MenuItem{sec, normal}}); err != nil {
+		t.Fatalf("SetMenus err = %v", err)
+	}
+	modK, err := ParseKeystroke("mod-k")
+	if err != nil {
+		t.Fatalf("ParseKeystroke err = %v", err)
+	}
+	uses := app.KeyUses(modK)
+	if len(uses) != 1 || uses[0].Menu != "File > Run" {
+		t.Fatalf("KeyUses(mod-k) = %+v, want single entry for File > Run", uses)
+	}
+	if conflicts := app.KeyConflicts(); len(conflicts) != 0 {
+		t.Fatalf("KeyConflicts() = %v, want empty", conflicts)
+	}
 }
 
 func TestMenuSectionPrivacyAndDedup(t *testing.T) {
@@ -907,18 +976,60 @@ func TestMenuAimConeEdgeAndLifecycle(t *testing.T) {
 		h := NewHeadless(root, HeadlessOptions{Width: 640, Height: 360, ManualClock: true, verifyIncremental: true})
 		defer h.Close()
 
-		h.Focus("root/btn")
-		must(t, h.Press("enter")) // sets ms.keyAt
+		must(t, h.Click("root/btn"))
+		must(t, h.Hover("root/btn/menu/p1"))
+		p1 := mustBounds(t, h, "root/btn/menu/p1")
+		sib := mustBounds(t, h, "root/btn/menu/sib")
+		// Set keyAt in place at p1.Center() without moving the pointer.
+		must(t, h.Press("down"))
+		must(t, h.Press("up"))
+		h.do(func() {
+			ms := h.w.states["root/btn"].menu
+			if ms.keyAt == nil || *ms.keyAt != p1.Center() {
+				t.Fatalf("expected keyAt at p1 center %v, got %v", p1.Center(), ms.keyAt)
+			}
+		})
+		// In-place click must clear keyAt via OnClick rather than pointer motion.
 		must(t, h.Click("root/btn/menu/p1"))
+		h.do(func() {
+			ms := h.w.states["root/btn"].menu
+			if ms.keyAt != nil {
+				t.Fatalf("in-place pointer click left keyAt set: %v", ms.keyAt)
+			}
+		})
 		if h.Find("root/btn/menu/p1/menu") == nil {
 			t.Fatal("click did not open p1 submenu")
 		}
-		p1 := mustBounds(t, h, "root/btn/menu/p1")
-		sib := mustBounds(t, h, "root/btn/menu/sib")
 		h.HoverAt(p1.X+p1.Width-12, sib.Center().Y)
+		h.do(func() {
+			ms := h.w.states["root/btn"].menu
+			if !ms.stack.aimActive || h.w.menuAim.cancel == nil {
+				t.Fatalf("expected active aiming cone after in-place click: stack=%+v", ms.stack)
+			}
+		})
 		if h.Find("root/btn/menu/p1/menu") == nil {
-			t.Fatal("pointer click opening submenu failed to clear keyAt for aiming cone")
+			t.Fatal("pointer click opening submenu failed to keep aiming cone active")
 		}
+		// Non-Escape submenu dismissal (clicking outside the submenu) leaves keyAt nil.
+		must(t, h.Hover("root/btn/menu/p1"))
+		must(t, h.Press("right"))
+		h.do(func() {
+			ms := h.w.states["root/btn"].menu
+			if ms.keyAt == nil {
+				t.Fatal("expected keyboard submenu entry to set keyAt")
+			}
+		})
+		menuBox := mustBounds(t, h, "root/btn/menu")
+		h.ClickAt(menuBox.X+menuBox.Width/2, menuBox.Y+2)
+		if h.Find("root/btn/menu/p1/menu") != nil {
+			t.Fatal("clicking parent padding did not dismiss submenu")
+		}
+		h.do(func() {
+			ms := h.w.states["root/btn"].menu
+			if ms.keyAt != nil {
+				t.Fatalf("non-Escape submenu dismissal left keyAt set: %v", ms.keyAt)
+			}
+		})
 		noErrors(t, h)
 	})
 

@@ -886,37 +886,40 @@ func TestTreeTableDoubleClickAfterRowInsert(t *testing.T) {
 		{key: "rootA", name: "rootA", kind: "Folder", size: 10},
 		{key: "rootB", name: "rootB", kind: "Folder", size: 20},
 	}
-	selected := ""
-	inserted := false
 	var activated []string
 	h := headless(t, newView(func(*Cx) Element {
 		return TreeTable("tt", newCountingTreeModel(roots), sampleTreeColumns()...).
 			Height(240).RowHeight(24).
-			Selected(selected).
-			OnSelect(func(_ *Cx, key string) {
-				selected = key
-				if !inserted {
-					inserted = true
-					// Prepend two rows so rootA moves from index 0 to index 2 (>= old len 2).
-					roots = append([]*ttItem{
-						{key: "pre0", name: "pre0", kind: "File", size: 1},
-						{key: "pre1", name: "pre1", kind: "File", size: 2},
-					}, roots...)
-				}
-			}).
+			OnSelect(func(*Cx, string) {}).
 			OnCellClick(func(*Cx, string, string) {}).
 			OnActivate(func(_ *Cx, key string) { activated = append(activated, key) })
 	}))
-	p, err := h.center("tt/rows/rootA/kind")
-	if err != nil {
-		t.Fatal(err)
-	}
+	var staleCellDbl, staleRowDbl func(*Cx)
+	var targetNode *node
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
+		cell := h.w.presented.byID.get("tt/rows/rootA/kind")
+		row := h.w.presented.byID.get("tt/rows/rootA")
+		if cell == nil || cell.onDoubleClick == nil || row == nil || row.onDoubleClick == nil {
+			t.Fatalf("missing double-click handlers: cell=%v row=%v", cell, row)
+		}
+		staleCellDbl = cell.onDoubleClick
+		staleRowDbl = row.onDoubleClick
+		targetNode = cell
 	})
-	if !slices.Equal(activated, []string{"rootA"}) {
-		t.Fatalf("double-click after prepend activated %v, want [rootA]", activated)
+	// Prepend two rows and rebuild so live presented has 4 rows and rootA moves to index 2 (>= old len 2).
+	h.do(func() {
+		roots = append([]*ttItem{
+			{key: "pre0", name: "pre0", kind: "File", size: 1},
+			{key: "pre1", name: "pre1", kind: "File", size: 2},
+		}, roots...)
+		h.w.invalidate(h.w.root)
+		h.w.produceFrame(true)
+		cx := h.w.nodeContext(targetNode)
+		staleCellDbl(cx)
+		staleRowDbl(cx)
+	})
+	if !slices.Equal(activated, []string{"rootA", "rootA"}) {
+		t.Fatalf("stale double-click after prepend activated %v, want [rootA rootA]", activated)
 	}
 	noErrors(t, h)
 }
@@ -1076,6 +1079,75 @@ func TestTreeTableMultiSelectActiveDescendantSoleFallback(t *testing.T) {
 	})
 	if got := findAX(presentAX(t, h), "tt/rows"); got == nil || got.ActiveDescendantID != "" {
 		t.Fatalf("multi-select with two items and empty cursor must clear ActiveDescendantID, got %+v", got)
+	}
+	noErrors(t, h)
+}
+
+func TestTreeTableNestedRealGridViewKeyIsolation(t *testing.T) {
+	var outerClicks []string
+	var innerActivated []int
+	innerItems := []string{"tile0", "tile1"}
+	h := headless(t, newView(func(*Cx) Element {
+		cols := []*TableColumn[*ttItem]{
+			TextCol("name", "Name", func(i *ttItem) string { return i.name }).Width(100),
+			Col("nested", "Nested", func(_ *Cx, _ *ttItem, _ int) Element {
+				return GridView("inner", Slice(innerItems, func(s string) string { return s }),
+					func(_ *Cx, s string, _ int) Element { return Text(s) }).
+					CellSize(48, 24).Width(120).Height(36).
+					OnSelect(func(*Cx, int) {}).
+					OnActivate(func(_ *Cx, i int) { innerActivated = append(innerActivated, i) })
+			}).Width(150),
+		}
+		return TreeTable("tt", newCountingTreeModel(sampleTreeRoots()[:1]), cols...).
+			Height(160).RowHeight(48).
+			OnSelect(func(*Cx, string) {}).
+			OnCellClick(func(_ *Cx, key, colID string) { outerClicks = append(outerClicks, key+":"+colID) })
+	}))
+	must(t, h.Click("tt/rows/rootA/nested/inner/tile0"))
+	must(t, h.Press("enter"))
+	if len(outerClicks) != 0 || !slices.Equal(innerActivated, []int{0}) {
+		t.Fatalf("nested GridView Enter wrong: outer=%v inner=%v", outerClicks, innerActivated)
+	}
+	must(t, h.Press("escape"))
+	if h.Focused() == "tt/rows" {
+		t.Fatal("outer TreeTable intercepted nested GridView Escape")
+	}
+	noErrors(t, h)
+}
+
+func TestTreeTableStaleRowDoubleClickWithoutCellClick(t *testing.T) {
+	roots := []*ttItem{
+		{key: "rootA", name: "rootA", kind: "Folder", branch: true, children: []*ttItem{{key: "a0", name: "a0"}}},
+		{key: "rootB", name: "rootB", kind: "Folder"},
+	}
+	expandHits := 0
+	activateHits := 0
+	h := headless(t, newView(func(*Cx) Element {
+		return TreeTable("tt", newCountingTreeModel(roots), sampleTreeColumns()...).
+			Height(200).RowHeight(24).
+			Expanded(func(string) bool { return false }).
+			OnExpand(func(*Cx, string, bool) { expandHits++ }).
+			ExpandOnDoubleClick(true).
+			OnActivate(func(*Cx, string) { activateHits++ })
+	}))
+	var staleRowDbl func(*Cx)
+	var targetNode *node
+	h.do(func() {
+		row := h.w.presented.byID.get("tt/rows/rootA")
+		if row == nil || row.onDoubleClick == nil {
+			t.Fatalf("missing row double-click handler: %v", row)
+		}
+		staleRowDbl = row.onDoubleClick
+		targetNode = row
+	})
+	h.do(func() {
+		roots = roots[1:]
+		h.w.invalidate(h.w.root)
+		h.w.produceFrame(true)
+		staleRowDbl(h.w.nodeContext(targetNode))
+	})
+	if expandHits != 0 || activateHits != 0 {
+		t.Fatalf("stale row double-click fired after deletion: expand=%d activate=%d", expandHits, activateHits)
 	}
 	noErrors(t, h)
 }

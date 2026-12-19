@@ -558,7 +558,10 @@ func attachListRowDoubleClick(row *DivElement, spec *listSpec, key string, i int
 	if !hasExpandDbl && spec.activate == nil {
 		return
 	}
+	rowsID := spec.id
 	row.OnDoubleClick(func(cx *Cx) {
-		spec.doubleClickRow(cx, key, i)
+		if n := cx.w.presented.byID.get(rowsID); n != nil && n.list != nil {
+			n.list.doubleClickRow(cx, key, i)
+		}
 	})
 }

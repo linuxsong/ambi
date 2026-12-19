@@ -192,7 +192,7 @@ func describe(id uint64, source *platform.AXNode, b rect, collection collectionC
 		case roleListBoxOption, roleRow, roleTreeItem, roleTab:
 			n.selected = boolValues[0]
 		case roleGridCell:
-			if collection.gridView {
+			if collection.role == roleGrid || source.GridView {
 				n.selected = boolValues[0]
 			}
 		}

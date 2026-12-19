@@ -459,6 +459,35 @@ func TestTreeGridMapping(t *testing.T) {
 	}
 }
 
+func TestCalendarAndNestedTreeGridCellSelection(t *testing.T) {
+	// Calendar-style plain grid (GridView=false) keeps selected=false on unselected gridcells.
+	calCell := &platform.AXNode{ID: "day1", Role: "gridcell", Label: "1"}
+	calRow := &platform.AXNode{ID: "week1", Role: "row", Children: []*platform.AXNode{calCell}}
+	calGrid := &platform.AXNode{ID: "cal", Role: "grid", Children: []*platform.AXNode{calRow}}
+
+	// Nested TreeTable inside a GridView cell must clear outer gridView so its gridcells omit selected=false.
+	innerCell := &platform.AXNode{ID: "inner-cell", Role: "gridcell", Label: "leaf"}
+	innerRow := &platform.AXNode{ID: "inner-row", Role: "row", Children: []*platform.AXNode{innerCell}}
+	innerRows := &platform.AXNode{ID: "inner-rows", Role: "list", Children: []*platform.AXNode{innerRow}}
+	innerTG := &platform.AXNode{ID: "inner-tg", Role: "treegrid", Children: []*platform.AXNode{innerRows}}
+	outerTile := &platform.AXNode{ID: "tile", Role: "gridcell", GridView: true, Children: []*platform.AXNode{innerTG}}
+	outerRow := &platform.AXNode{ID: "outer-row", Role: "row", Children: []*platform.AXNode{outerTile}}
+	outerGrid := &platform.AXNode{ID: "outer-grid", Role: "grid", GridView: true, Children: []*platform.AXNode{outerRow}}
+
+	var m mapper
+	u := m.update(windowTree(calGrid, outerGrid), nil)
+
+	if got := nodeWithID(t, u, m.id("day1")); got.role != roleGridCell || got.selected == nil || *got.selected {
+		t.Fatalf("calendar gridcell must publish selected=false, got %+v", got)
+	}
+	if got := nodeWithID(t, u, m.id("tile")); got.role != roleGridCell || got.selected == nil || *got.selected {
+		t.Fatalf("outer GridView cell must publish selected=false, got %+v", got)
+	}
+	if got := nodeWithID(t, u, m.id("inner-cell")); got.role != roleGridCell || got.selected != nil {
+		t.Fatalf("nested TreeTable gridcell must not inherit outer gridView selected=false, got %+v", got)
+	}
+}
+
 func TestGridViewProperties(t *testing.T) {
 	cell := &platform.AXNode{ID: "print", Role: "gridcell", GridView: true, Index: new(11),
 		RowIndex: new(2), ColumnIndex: new(0), Selected: true, Focused: true,

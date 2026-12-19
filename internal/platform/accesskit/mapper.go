@@ -468,14 +468,18 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 	e.collection = collection
 	switch n.role {
 	case roleTable, roleTreeGrid:
-		collection.role = n.role
+		collection = collectionContext{role: n.role, headers: collection.headers}
 	case roleGrid:
 		collection = collectionContext{role: roleGrid, gridView: n.gridView}
 	case roleList, roleListBox:
 		collection = collectionContext{role: n.role}
 	case roleRow:
-		// Clear table/treegrid role and headers for cells while keeping gridView.
-		collection = collectionContext{gridView: n.gridView}
+		// Clear table/treegrid role and headers; keep roleGrid context for grid cells.
+		if collection.role == roleGrid {
+			collection = collectionContext{role: roleGrid, gridView: n.gridView}
+		} else {
+			collection = collectionContext{}
+		}
 	case roleCell, roleGridCell, roleColumnHeader, roleListItem, roleListBoxOption:
 		// A collection inside a cell or item has its own semantics.
 		collection = collectionContext{}

@@ -215,6 +215,9 @@ const (
 )
 
 func (a *App) valueDomain() *valueDomain {
+	if a == nil {
+		return nil
+	}
 	if a.values == nil {
 		a.values = &valueDomain{app: weak.Make(a)}
 	} else if a.values.app.Value() == nil {

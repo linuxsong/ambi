@@ -160,6 +160,7 @@ type window struct {
 	frameRequested       bool
 	contentLost          bool // a completed Expose batch awaits frame delivery
 	resizePending        bool
+	displaySyncPending   bool
 	lastDisplayID        string
 	publishAccessibility bool
 	nextFrame            time.Time     // when a requested frame may be delivered (see nextFrameDue)
@@ -1616,7 +1617,9 @@ func (w *window) handle(ev *xEvent) {
 		}
 		w.reconcileHints()
 		w.refreshPlacement(false)
-		w.refreshDisplayOwnership(p.Displays(), false)
+		if w.isLiveRegularWindow() {
+			w.displaySyncPending = true
+		}
 		w.maybeFlushPendingMappingState()
 		if w.closed {
 			return

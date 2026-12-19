@@ -202,7 +202,7 @@ func (p *Platform) bindXDGOutput(proxy uintptr, o *output) {
 		return
 	}
 	gen := o.entry.gen
-	xo := p.create(p.outputManager, 1, "zxdg_output_v1", proxy)
+	xo := p.create(p.outputManager, 1, "zxdg_output_v1", 0, proxy)
 	if xo == 0 {
 		return
 	}

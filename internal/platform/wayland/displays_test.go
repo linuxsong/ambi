@@ -108,8 +108,8 @@ func TestWaylandOutputBufferingTransformAndSelection(t *testing.T) {
 		t.Fatalf("v1 committed displayInfo = (%+v, %v)", d1, ok)
 	}
 
-	// Same canonical ID resolves deterministically by highest generation, then global ID.
-	stale := newWLOutputEntry(3, 4, 5)
+	// Same canonical ID resolves deterministically by highest generation before global ID.
+	stale := newWLOutputEntry(10, 4, 5)
 	stale.applyName("DP-DUP")
 	stale.applyMode(1, 1024, 768, 60000)
 	stale.commitWL()

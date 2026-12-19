@@ -461,9 +461,14 @@ func (p *plat) pumpEvents() {
 			lw, lh, s := w.Size()
 			w.h.Resized(lw, lh, s)
 		}
-		if w.placement.movePending && w.panel == nil && !w.hidden && w.isMapped() {
+		movePending := w.placement.movePending
+		syncDisplay := w.displaySyncPending
+		if (movePending || syncDisplay) && w.isLiveRegularWindow() && !w.hidden && w.isMapped() {
 			w.placement.movePending = false
-			w.refreshPlacement(true)
+			w.displaySyncPending = false
+			if movePending {
+				w.refreshPlacement(true)
+			}
 			if !p.displaysDirty {
 				w.refreshDisplayOwnership(p.Displays(), true)
 			}

@@ -439,6 +439,7 @@ func TestDisplayBlockedRefreshEdgeWakeAndCoalescing(t *testing.T) {
 	// 2. Updates during withDerivedClock park cleanly and wake once on unwind.
 	plat.displays = []platform.DisplayInfo{
 		{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 144},
+		{ID: "d2", Name: "Two", Primary: false, Scale: 2, RefreshRateHz: 60},
 	}
 	clock := &derivedClock{domain: app.valueDomain()}
 	withDerivedClock(clock, func() {
@@ -450,14 +451,22 @@ func TestDisplayBlockedRefreshEdgeWakeAndCoalescing(t *testing.T) {
 	if len(plat.posted) != 3 || !app.displayRefreshQueued {
 		t.Fatalf("after derived unwind: posted=%d queued=%v, want 3/true", len(plat.posted), app.displayRefreshQueued)
 	}
-	// handleDisplayChanged while a refresh is already queued coalesces into it.
-	w.handleDisplayChanged("d1")
+	// handleDisplayChanged while a topology refresh is already queued must
+	// coalesce without posting again or exposing the new display prematurely.
+	pw.displayID = "d2"
+	w.handleDisplayChanged("d2")
 	if len(plat.posted) != 3 {
 		t.Fatalf("handleDisplayChanged failed to coalesce: posted=%d, want 3", len(plat.posted))
 	}
+	if d, ok := w.handle.Display(); !ok || d.ID != "d1" || d.RefreshRateHz != 120 {
+		t.Fatalf("display updated before queued flush: (%+v, %v), want d1@120Hz", d, ok)
+	}
 	plat.posted[2]()
-	if changes != 2 || w.env.display.value.RefreshRateHz != 144 {
-		t.Fatalf("after derived flush: changes=%d hz=%v", changes, w.env.display.value.RefreshRateHz)
+	if changes != 2 {
+		t.Fatalf("after derived flush: changes=%d, want 2", changes)
+	}
+	if d, ok := w.handle.Display(); !ok || d.ID != "d2" || d.RefreshRateHz != 60 {
+		t.Fatalf("after derived flush display = (%+v, %v), want d2@60Hz", d, ok)
 	}
 
 	// 3. Unknown display ID without a DisplayManager clears ownership directly.
@@ -527,5 +536,137 @@ func TestDisplayIncrementalVerifyAndZeroBuildPaintBinding(t *testing.T) {
 	h.Close()
 	if src.v == nil || src.v.value != (DisplayInfo{}) {
 		t.Fatalf("DisplaySource backing slot after Headless.Close = %+v, want zero", src.v)
+	}
+}
+
+func TestDisplayWakeOnCommitPanicAndCrossDomainDerived(t *testing.T) {
+	var nilApp *App
+	if nilApp.valueDomain() != nil {
+		t.Fatal("nil App.valueDomain() must return nil")
+	}
+
+	plat := &fakeDisplayPlatform{
+		displays: []platform.DisplayInfo{
+			{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 60},
+		},
+	}
+	app := newApp(plat, nil)
+	app.watchDisplays()
+	w := newWindowRuntime(app, "w1", WindowOptions{Width: 400, Height: 300}, &displayUnrelatedView{})
+	w.plat = &fakeDisplayWindow{displayID: "d1"}
+	app.windows = []*windowRuntime{w}
+	w.initDisplayFromPlatform()
+
+	// 1. runInternalCommit wakes on normal exit and on panic unwind.
+	plat.displays = []platform.DisplayInfo{{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 75}}
+	w.runInternalCommit(nil, func() {
+		plat.changed()
+		if len(plat.posted) != 0 || !app.displayRefreshPending {
+			t.Fatalf("inside runInternalCommit: posted=%d pending=%v", len(plat.posted), app.displayRefreshPending)
+		}
+	})
+	if len(plat.posted) != 1 || !app.displayRefreshQueued {
+		t.Fatalf("after runInternalCommit: posted=%d queued=%v, want 1/true", len(plat.posted), app.displayRefreshQueued)
+	}
+	plat.posted[0]()
+
+	plat.displays = []platform.DisplayInfo{{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 90}}
+	func() {
+		defer func() { _ = recover() }()
+		w.runInternalCommit(nil, func() {
+			plat.changed()
+			panic("boom-internal")
+		})
+	}()
+	if len(plat.posted) != 2 || !app.displayRefreshQueued {
+		t.Fatalf("after runInternalCommit panic: posted=%d queued=%v, want 2/true", len(plat.posted), app.displayRefreshQueued)
+	}
+	plat.posted[1]()
+
+	// 2. abortInputDispatch, abortProduceFrame, and commit panic wake even when w.closed is set.
+	plat.displays = []platform.DisplayInfo{{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 100}}
+	scope := w.enterInputDispatch(false)
+	plat.changed()
+	w.closed = true
+	w.abortInputDispatch(scope)
+	w.closed = false
+	if len(plat.posted) != 3 || !app.displayRefreshQueued {
+		t.Fatalf("after abortInputDispatch (closed): posted=%d queued=%v, want 3/true", len(plat.posted), app.displayRefreshQueued)
+	}
+	plat.posted[2]()
+
+	plat.displays = []platform.DisplayInfo{{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 110}}
+	w.producingFrame = true
+	plat.changed()
+	w.closed = true
+	w.abortProduceFrame()
+	w.closed = false
+	if len(plat.posted) != 4 || !app.displayRefreshQueued {
+		t.Fatalf("after abortProduceFrame (closed): posted=%d queued=%v, want 4/true", len(plat.posted), app.displayRefreshQueued)
+	}
+	plat.posted[3]()
+
+	plat.displays = []platform.DisplayInfo{{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 144}}
+	w.commitPhase = phaseIdle
+	app.displayRefreshPending = true
+	app.displayRefreshQueued = false
+	w.closed = true
+	func() {
+		defer func() { _ = recover() }()
+		w.commit(nil)
+	}()
+	w.closed = false
+	if len(plat.posted) != 5 || !app.displayRefreshQueued {
+		t.Fatalf("after commit panic (closed): posted=%d queued=%v, want 5/true", len(plat.posted), app.displayRefreshQueued)
+	}
+	plat.posted[4]()
+
+	// 3. Another goroutine holding derivedComputations > 0 on a separate App
+	//    must not block this App's withDerivedClock exit wakeup.
+	otherApp := newApp(&fakeDisplayPlatform{}, nil)
+	otherClock := &derivedClock{domain: otherApp.valueDomain()}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		withDerivedClock(otherClock, func() {
+			close(entered)
+			<-release
+		})
+	}()
+	<-entered
+	plat.displays = []platform.DisplayInfo{{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 165}}
+	myClock := &derivedClock{domain: app.valueDomain()}
+	withDerivedClock(myClock, func() {
+		plat.changed()
+		if len(plat.posted) != 5 || !app.displayRefreshPending {
+			t.Fatalf("during local derived compute: posted=%d pending=%v", len(plat.posted), app.displayRefreshPending)
+		}
+	})
+	if len(plat.posted) != 6 || !app.displayRefreshQueued {
+		t.Fatalf("cross-domain derived blocked wakeup: posted=%d queued=%v, want 6/true", len(plat.posted), app.displayRefreshQueued)
+	}
+	plat.posted[5]()
+	close(release)
+	<-done
+
+	// 4. Busy closingTrayPanels block display commits until they return to idle.
+	tray := newWindowRuntime(app, "tray", WindowOptions{Width: 100, Height: 100}, &displayUnrelatedView{})
+	tray.producingFrame = true
+	app.closingTrayPanels = []*windowRuntime{tray}
+	plat.displays = []platform.DisplayInfo{{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 240}}
+	plat.changed()
+	if len(plat.posted) != 6 || !app.displayRefreshPending || app.displayRefreshQueued {
+		t.Fatalf("busy closingTrayPanels did not block commit: posted=%d pending=%v queued=%v",
+			len(plat.posted), app.displayRefreshPending, app.displayRefreshQueued)
+	}
+	tray.finishProduceFrame()
+	if len(plat.posted) != 7 || !app.displayRefreshQueued {
+		t.Fatalf("closingTrayPanels idle did not wake: posted=%d queued=%v, want 7/true", len(plat.posted), app.displayRefreshQueued)
+	}
+	plat.posted[6]()
+	if d, ok := w.handle.Display(); !ok || d.RefreshRateHz != 240 {
+		t.Fatalf("final display = (%+v, %v), want 240Hz", d, ok)
 	}
 }

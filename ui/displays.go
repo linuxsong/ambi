@@ -245,10 +245,7 @@ func (a *App) canCommitDisplayState() bool {
 	if !a.displayActive() {
 		return false
 	}
-	if a.values != nil && a.values.phase != valueAppIdle {
-		return false
-	}
-	if computingDerived(a.values) {
+	if a.values != nil && (a.values.phase != valueAppIdle || a.values.computing != nil) {
 		return false
 	}
 	busy := false

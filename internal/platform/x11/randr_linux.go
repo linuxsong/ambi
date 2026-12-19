@@ -3,7 +3,7 @@
 package x11
 
 import (
-	"strconv"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -178,6 +178,7 @@ func (p *plat) initRandR() {
 	}
 	r.selectInput(p.dpy, p.root, rrScreenChangeNotifyMask|rrCrtcChangeNotifyMask|rrOutputChangeNotifyMask)
 	p.rr, p.rrEventBase = r, eventBase
+	p.rrMajor, p.rrMinor = major, minor
 }
 
 // randrEvent handles RandR events on the root window: the CRTCs may have
@@ -362,7 +363,7 @@ func (p *plat) randrMonitors() []x11Monitor {
 }
 
 func (p *plat) queryRandR15Monitors() []x11Monitor {
-	if p.rr == nil || p.rr.getMonitors == nil || p.rr.freeMonitors == nil {
+	if p.rr == nil || !x11RandR15VersionSupported(p.rrMajor, p.rrMinor) || p.rr.getMonitors == nil || p.rr.freeMonitors == nil {
 		return nil
 	}
 	var count int32
@@ -376,23 +377,35 @@ func (p *plat) queryRandR15Monitors() []x11Monitor {
 	defer p.rr.freeMonitors(list)
 	items := unsafe.Slice(list, count)
 	out := make([]x11Monitor, 0, len(items))
-	for i, m := range items {
+	var res *xrrScreenResources
+	var primaryOut uint64
+	resLoaded := false
+	defer func() {
+		if res != nil {
+			p.rr.freeScreenResources(res)
+		}
+	}()
+	for _, m := range items {
 		if m.width <= 0 || m.height <= 0 {
 			continue
 		}
-		name := p.atomName(m.name)
-		id := name
-		if id == "" && m.outputs != nil && m.noutput > 0 {
-			firstOut := *m.outputs
-			id = "xrr:out:" + strconv.FormatUint(firstOut, 10)
-		}
-		if id == "" {
-			id = "xrr:mon:" + strconv.Itoa(i)
-		}
-		if name == "" {
-			name = id
-		}
 		bounds := x11Rect{x: m.x, y: m.y, width: m.width, height: m.height}
+		atomName := p.atomName(m.name)
+		var refs []x11OutputRef
+		if atomName == "" && m.outputs != nil && m.noutput > 0 {
+			if !resLoaded {
+				resLoaded = true
+				res = p.rr.getScreenResourcesCurrent(p.dpy, p.root)
+				if p.rr.getOutputPrimary != nil {
+					primaryOut = p.rr.getOutputPrimary(p.dpy, p.root)
+				}
+			}
+			refs = p.randr15OutputRefs(res, primaryOut, unsafe.Slice(m.outputs, m.noutput))
+		}
+		id, name := x11ResolveRandR15MonitorID(atomName, refs, p.crtcs, bounds)
+		if id == "" {
+			continue
+		}
 		out = append(out, x11Monitor{
 			id:      id,
 			name:    name,
@@ -402,6 +415,31 @@ func (p *plat) queryRandR15Monitors() []x11Monitor {
 		})
 	}
 	return out
+}
+
+func (p *plat) randr15OutputRefs(res *xrrScreenResources, primaryOut uint64, outIDs []uint64) []x11OutputRef {
+	refs := make([]x11OutputRef, 0, len(outIDs))
+	for _, outID := range outIDs {
+		if outID == 0 {
+			continue
+		}
+		var name string
+		primary := primaryOut != 0 && outID == primaryOut
+		for _, c := range p.crtcs {
+			if c.outputID == outID {
+				name = c.outputName
+				if c.primary {
+					primary = true
+				}
+				break
+			}
+		}
+		if name == "" && res != nil {
+			name = p.rr.outputName(p.dpy, res, outID)
+		}
+		refs = append(refs, x11OutputRef{id: outID, name: name, primary: primary})
+	}
+	return refs
 }
 
 func matchCRTCRefreshHz(crtcs []crtcRate, bounds x11Rect, id string) float32 {
@@ -454,7 +492,7 @@ func (p *plat) flushDisplayChanges() {
 	p.displaysDirty = false
 	displays := p.Displays()
 	hasWatcher := p.watchDisplays != nil
-	for _, w := range p.order {
+	for _, w := range slices.Clone(p.order) {
 		if !w.isLiveRegularWindow() {
 			continue
 		}

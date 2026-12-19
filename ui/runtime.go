@@ -671,6 +671,7 @@ func (w *windowRuntime) abortInputDispatch(scope inputDispatchScope) {
 	if scope.outer {
 		w.inputHitLocked = false
 		w.clearDeferredSafeExitState()
+		w.app.maybeSchedulePendingDisplayRefresh()
 	} else {
 		w.inputHitLocked = scope.prevLocked
 	}
@@ -691,6 +692,7 @@ func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
 		if w.inputExitPhase == inputExitIdle && !w.closed && len(w.waiters) > 0 {
 			w.resolveWaiters()
 		}
+		w.app.maybeSchedulePendingDisplayRefresh()
 	} else if w.producingFrame {
 		w.inputHitLocked = scope.prevLocked
 	}
@@ -939,6 +941,7 @@ func (w *windowRuntime) abortProduceFrame() {
 	} else if p := w.trayPanel; p != nil {
 		p.pendingClose = nil
 	}
+	w.app.maybeSchedulePendingDisplayRefresh()
 }
 
 func (w *windowRuntime) finishProduceFrame() {
@@ -960,6 +963,7 @@ func (w *windowRuntime) finishProduceFrame() {
 			w.resolveWaiters()
 		}
 	}
+	w.app.maybeSchedulePendingDisplayRefresh()
 }
 
 func (w *windowRuntime) clearIdleIMEPending() {
@@ -1221,6 +1225,7 @@ func (a *App) shutdown() {
 		return
 	}
 	a.inShutdown = true
+	a.stopDisplayWatching()
 	a.pendingActivations.clear()
 	a.stopImages()
 	a.stopIcons()
@@ -1422,6 +1427,7 @@ func (w *windowRuntime) commit(f *frame) {
 					w.postCommit = w.postCommit[:0]
 				}
 				w.commitPhase = phaseIdle
+				w.app.maybeSchedulePendingDisplayRefresh()
 			}
 			if deferred && !w.closed {
 				if w.commitPhase&phasePrePublish != 0 {
@@ -1836,6 +1842,7 @@ drain:
 		w.trayPanel.noteCommittedFitHeight(f)
 	}
 	if prevPhase == phaseIdle {
+		w.app.maybeSchedulePendingDisplayRefresh()
 		if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
 			w.runInputSafeExit()
 		} else {

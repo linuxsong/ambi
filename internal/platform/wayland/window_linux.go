@@ -669,22 +669,27 @@ func (w *window) outputLeft(proxy uintptr) {
 		w.outputChanged()
 	}
 }
-func (w *window) outputChanged() {
+func (w *window) outputClockChanged() {
 	w.clock.changeOutputs(w.outputs, w.p.outputs)
 	w.updateSize()
-	w.refreshDisplayOwnership(true)
+}
+
+func (w *window) outputChanged() {
+	w.outputClockChanged()
+	notify := !w.p.displayDirty || w.p.watchDisplays == nil
+	w.refreshDisplayOwnership(notify)
 }
 
 // DisplayID implements platform.WindowDisplay.
 func (w *window) DisplayID() string {
-	if w == nil || w.closed {
+	if w == nil || w.closed || w.panel != nil {
 		return ""
 	}
 	return w.lastDisplayID
 }
 
 func (w *window) refreshDisplayOwnership(notify bool) {
-	if w == nil || w.closed || w.p == nil {
+	if w == nil || w.closed || w.panel != nil || w.p == nil {
 		return
 	}
 	var entries []wlOutputEntry

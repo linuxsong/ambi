@@ -63,10 +63,36 @@ func TestX11LogicalDisplayProjectionAndCanonicalIDs(t *testing.T) {
 		t.Fatalf("x11BuildDisplays without workarea = %+v, want nil", clamped)
 	}
 
-	// No RandR with _NET_WORKAREA falls back to x11:root with HasBounds=false.
+	// No RandR with _NET_WORKAREA falls back to x11:root with both HasBounds and HasWorkArea false.
 	rootOnly := x11LogicalDisplays(nil, &x11Rect{x: 0, y: 32, width: 2560, height: 1408}, 2)
-	if len(rootOnly) != 1 || rootOnly[0].ID != "x11:root" || rootOnly[0].HasBounds || !rootOnly[0].HasWorkArea || rootOnly[0].WorkArea != (platform.Rect{X: 0, Y: 16, W: 1280, H: 704}) {
+	if len(rootOnly) != 1 || rootOnly[0].ID != "x11:root" || rootOnly[0].HasBounds || rootOnly[0].HasWorkArea ||
+		rootOnly[0].Bounds != (platform.Rect{W: 1280, H: 704}) || rootOnly[0].WorkArea != rootOnly[0].Bounds {
 		t.Fatalf("rootOnly = %+v", rootOnly)
+	}
+
+	// RandR 1.5 version gate rejects 1.4 and accepts 1.5 / 2.0.
+	if x11RandR15VersionSupported(1, 4) || !x11RandR15VersionSupported(1, 5) || !x11RandR15VersionSupported(2, 0) {
+		t.Fatal("unexpected x11RandR15VersionSupported result")
+	}
+
+	// Unnamed RandR 1.5 monitor filters outID==0 and prefers non-zero IDs.
+	_, id, _, outID = x11CanonicalCRTCOutput([]x11OutputRef{{id: 0}, {id: 55}}, 0)
+	if id != "xrr:out:55" || outID != 55 {
+		t.Fatalf("non-zero output preference = (%q, %d), want (xrr:out:55, 55)", id, outID)
+	}
+	crtcs := []crtcRate{
+		{x: 0, y: 0, width: 1920, height: 1080, crtcID: 101},
+		{x: 1920, y: 0, width: 1920, height: 1080, crtcID: 201},
+		{x: 1920, y: 0, width: 1920, height: 1080, crtcID: 202},
+	}
+	if id, name := x11ResolveRandR15MonitorID("", []x11OutputRef{{id: 0}}, crtcs, x11Rect{x: 0, y: 0, width: 1920, height: 1080}); id != "xrr:crtc:101" || name != "xrr:crtc:101" {
+		t.Fatalf("unique CRTC fallback = (%q, %q), want (xrr:crtc:101, xrr:crtc:101)", id, name)
+	}
+	if id, name := x11ResolveRandR15MonitorID("", nil, crtcs, x11Rect{x: 1920, y: 0, width: 1920, height: 1080}); id != "" || name != "" {
+		t.Fatalf("ambiguous CRTC fallback = (%q, %q), want empty (no index fallback)", id, name)
+	}
+	if id, name := x11ResolveRandR15MonitorID("", []x11OutputRef{{id: 0}, {id: 77, name: "DP-2"}}, crtcs, x11Rect{}); id != "DP-2" || name != "DP-2" {
+		t.Fatalf("named output after filtering zero ID = (%q, %q), want (DP-2, DP-2)", id, name)
 	}
 
 	// Hidden retention keeps existing display and clears unplugged display.

@@ -175,7 +175,7 @@ func (w *Window) Display() (DisplayInfo, bool) {
 // DisplaySource returns a read-only reactive source for the window's current
 // display. It yields the zero DisplayInfo when ownership is unknown or after close.
 func (w *Window) DisplaySource() ReadSource[DisplayInfo] {
-	if w == nil || w.rt == nil {
+	if w == nil || w.rt == nil || w.rt.detached {
 		return readOnlyValue[DisplayInfo]{}
 	}
 	return readOnlyValue[DisplayInfo]{v: &w.rt.ensureEnv().display}
@@ -226,6 +226,7 @@ func (a *App) stopDisplayWatching() {
 	if a == nil {
 		return
 	}
+	a.displayRefreshPending = false
 	a.displayRefreshQueued = false
 	if !a.displaysWatched || a.plat == nil {
 		return
@@ -234,6 +235,10 @@ func (a *App) stopDisplayWatching() {
 	if dm, ok := a.plat.(platform.DisplayManager); ok {
 		dm.WatchDisplays(nil)
 	}
+}
+
+func (w *windowRuntime) blocksDisplayCommit() bool {
+	return w != nil && (w.producingFrame || w.building || w.inInputDispatch() || w.commitPhase != phaseIdle)
 }
 
 func (a *App) canCommitDisplayState() bool {
@@ -246,8 +251,17 @@ func (a *App) canCommitDisplayState() bool {
 	if computingDerived(a.values) {
 		return false
 	}
-	for _, w := range a.windows {
-		if w.producingFrame || w.building || w.inInputDispatch() || w.commitPhase != phaseIdle {
+	busy := false
+	a.eachRuntime(func(w *windowRuntime) {
+		if w.blocksDisplayCommit() {
+			busy = true
+		}
+	})
+	if busy {
+		return false
+	}
+	for _, w := range a.closingTrayPanels {
+		if w.blocksDisplayCommit() {
 			return false
 		}
 	}
@@ -258,11 +272,20 @@ func (a *App) scheduleDisplayRefresh() {
 	if !a.displayActive() {
 		return
 	}
-	if a.canCommitDisplayState() && !a.displayRefreshQueued {
-		a.syncDisplaysFromPlatform(true)
+	if !a.canCommitDisplayState() {
+		a.displayRefreshPending = true
 		return
 	}
 	if a.displayRefreshQueued {
+		a.displayRefreshPending = true
+		return
+	}
+	a.displayRefreshPending = false
+	a.syncDisplaysFromPlatform(true)
+}
+
+func (a *App) maybeSchedulePendingDisplayRefresh() {
+	if a == nil || !a.displayRefreshPending || a.displayRefreshQueued || !a.canCommitDisplayState() {
 		return
 	}
 	a.displayRefreshQueued = true
@@ -270,14 +293,19 @@ func (a *App) scheduleDisplayRefresh() {
 }
 
 func (a *App) flushPendingDisplayRefresh() {
-	if !a.displayActive() {
-		return
-	}
-	if !a.canCommitDisplayState() {
-		a.post(a.flushPendingDisplayRefresh)
+	if a == nil {
 		return
 	}
 	a.displayRefreshQueued = false
+	if !a.displayActive() {
+		a.displayRefreshPending = false
+		return
+	}
+	if !a.canCommitDisplayState() {
+		a.displayRefreshPending = true
+		return
+	}
+	a.displayRefreshPending = false
 	a.syncDisplaysFromPlatform(true)
 }
 
@@ -323,13 +351,15 @@ func (a *App) applyDisplays(next []DisplayInfo, notify bool) {
 
 func (w *windowRuntime) stageDisplayFromTopology(displays []DisplayInfo) bool {
 	env := w.ensureEnv()
+	hasWindowDisplay := false
 	if w.plat != nil {
 		if wd, ok := w.plat.(platform.WindowDisplay); ok {
 			env.displayID = wd.DisplayID()
+			hasWindowDisplay = true
 		}
 	}
 	info, ok := findDisplayByID(displays, env.displayID)
-	if !ok && w.plat == nil {
+	if !ok && !hasWindowDisplay {
 		env.displayID = ""
 	}
 	return w.stageWindowDisplay(info)
@@ -369,11 +399,11 @@ func (w *windowRuntime) initDisplayFromPlatform() {
 }
 
 func (w *windowRuntime) handleDisplayChanged(displayID string) {
-	if w == nil || w.closed || w.app == nil || w.app.quitting || w.app.inShutdown {
+	if w == nil || w.closed || !w.app.displayActive() {
 		return
 	}
 	env := w.ensureEnv()
-	if !w.app.canCommitDisplayState() {
+	if !w.app.canCommitDisplayState() || w.app.displayRefreshPending || w.app.displayRefreshQueued {
 		env.displayID = displayID
 		w.app.scheduleDisplayRefresh()
 		return
@@ -385,8 +415,13 @@ func (w *windowRuntime) handleDisplayChanged(displayID string) {
 	}
 	info, ok := findDisplayByID(w.app.displays, displayID)
 	if !ok {
-		// Topology change may not have arrived yet; refresh snapshot atomically.
-		w.app.scheduleDisplayRefresh()
+		if _, hasDM := w.app.plat.(platform.DisplayManager); hasDM {
+			// Topology change may not have arrived yet; refresh snapshot atomically.
+			w.app.scheduleDisplayRefresh()
+			return
+		}
+		env.displayID = ""
+		w.commitWindowDisplay(DisplayInfo{})
 		return
 	}
 	w.commitWindowDisplay(info)
@@ -409,11 +444,11 @@ func (h *Headless) SetDisplays(displays []DisplayInfo) {
 // App.Displays, or clears ownership to unknown for "" or unrecognized IDs,
 // without altering window size, scale, or placement.
 func (h *Headless) SetWindowDisplay(displayID string) {
-	if h == nil || h.w == nil || h.w.closed {
+	if h == nil || h.app == nil || h.w == nil {
 		return
 	}
 	h.do(func() {
-		if h.w.closed {
+		if !h.app.displayActive() || h.w.closed {
 			return
 		}
 		info, ok := findDisplayByID(h.app.displays, displayID)

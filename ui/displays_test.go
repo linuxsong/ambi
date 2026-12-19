@@ -40,6 +40,7 @@ type fakeDisplayWindow struct {
 }
 
 func (w *fakeDisplayWindow) DisplayID() string { return w.displayID }
+func (w *fakeDisplayWindow) Close()            {}
 
 type displayReaderView struct {
 	builds int
@@ -327,28 +328,29 @@ func TestDisplayAtomicCommitReentrancyAndQuitBarrier(t *testing.T) {
 		t.Fatalf("initial snapshot called OnDisplaysChange %d times", changes)
 	}
 
-	// Simulate an update firing during valueAppFrame: commit must be deferred via app.post.
+	// Simulate an update firing during valueAppFrame: park pending without spinning posts,
+	// then schedule exactly one flush when valueDomain restores to valueAppIdle.
 	plat.displays = []platform.DisplayInfo{
 		{ID: "d2", Name: "Two", Primary: true, Scale: 2, RefreshRateHz: 144},
 	}
 	pw1.displayID = "d2"
 	pw2.displayID = "d2"
-	app.values.phase = valueAppFrame
+	prevPhase := app.values.enter(valueAppFrame)
 	plat.changed()
-	if changes != 0 {
-		t.Fatalf("callback ran during valueAppFrame: %d", changes)
+	if changes != 0 || !app.displayRefreshPending || len(plat.posted) != 0 {
+		t.Fatalf("during valueAppFrame: changes=%d pending=%v posted=%d", changes, app.displayRefreshPending, len(plat.posted))
 	}
-	if len(plat.posted) != 1 {
-		t.Fatalf("deferred post count = %d, want 1", len(plat.posted))
-	}
-	// Duplicate notifications before idle coalesce into a single posted refresh.
+	// Duplicate notifications before idle stay coalesced.
 	plat.changed()
-	if len(plat.posted) != 1 {
-		t.Fatalf("coalesced post count = %d, want 1", len(plat.posted))
+	if len(plat.posted) != 0 || !app.displayRefreshPending {
+		t.Fatalf("duplicate during valueAppFrame: posted=%d pending=%v", len(plat.posted), app.displayRefreshPending)
 	}
 
-	// Flush after returning to idle: both windows update before OnDisplaysChange runs.
-	app.values.phase = valueAppIdle
+	// Restoring to idle schedules a single flush; both windows update before OnDisplaysChange runs.
+	app.values.restore(prevPhase)
+	if len(plat.posted) != 1 || !app.displayRefreshQueued {
+		t.Fatalf("after restore to idle: posted=%d queued=%v, want 1/true", len(plat.posted), app.displayRefreshQueued)
+	}
 	closeInCallback = true
 	plat.posted[0]()
 	if changes != 1 || !sawBothUpdated {
@@ -380,5 +382,150 @@ func TestDisplayAtomicCommitReentrancyAndQuitBarrier(t *testing.T) {
 	staleCB()
 	if len(app.Displays()) != 1 {
 		t.Fatalf("snapshot changed after beginQuit: %+v", app.Displays())
+	}
+}
+
+func TestDisplayBlockedRefreshEdgeWakeAndCoalescing(t *testing.T) {
+	plat := &fakeDisplayPlatform{
+		displays: []platform.DisplayInfo{
+			{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 60},
+		},
+	}
+	app := newApp(plat, nil)
+	app.watchDisplays()
+	w := newWindowRuntime(app, "w1", WindowOptions{Width: 400, Height: 300}, &displayUnrelatedView{})
+	pw := &fakeDisplayWindow{displayID: "d1"}
+	w.plat = pw
+	app.windows = []*windowRuntime{w}
+	w.initDisplayFromPlatform()
+
+	var changes int
+	app.OnDisplaysChange(func([]DisplayInfo) { changes++ })
+
+	// 1. Display updates during input dispatch must NOT spin-post while blocked,
+	//    and must schedule exactly one flush when the outer input dispatch exits.
+	plat.displays = []platform.DisplayInfo{
+		{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 120},
+	}
+	scope := w.enterInputDispatch(false)
+	plat.changed()
+	plat.changed()
+	if len(plat.posted) != 0 || !app.displayRefreshPending || app.displayRefreshQueued || changes != 0 {
+		t.Fatalf("during input dispatch: posted=%d pending=%v queued=%v changes=%d",
+			len(plat.posted), app.displayRefreshPending, app.displayRefreshQueued, changes)
+	}
+	w.finishInputDispatch(scope)
+	if len(plat.posted) != 1 || !app.displayRefreshQueued {
+		t.Fatalf("after input exit: posted=%d queued=%v, want 1/true", len(plat.posted), app.displayRefreshQueued)
+	}
+	// If the window becomes busy again before the posted callback runs,
+	// flushPendingDisplayRefresh must park without self-reposting.
+	w.producingFrame = true
+	plat.posted[0]()
+	if len(plat.posted) != 1 || !app.displayRefreshPending || app.displayRefreshQueued || changes != 0 {
+		t.Fatalf("blocked flush self-reposted: posted=%d pending=%v queued=%v changes=%d",
+			len(plat.posted), app.displayRefreshPending, app.displayRefreshQueued, changes)
+	}
+	w.finishProduceFrame()
+	if len(plat.posted) != 2 || !app.displayRefreshQueued {
+		t.Fatalf("after finishProduceFrame: posted=%d queued=%v, want 2/true", len(plat.posted), app.displayRefreshQueued)
+	}
+	plat.posted[1]()
+	if changes != 1 || app.displayRefreshPending || app.displayRefreshQueued {
+		t.Fatalf("after second flush: changes=%d pending=%v queued=%v",
+			changes, app.displayRefreshPending, app.displayRefreshQueued)
+	}
+
+	// 2. Updates during withDerivedClock park cleanly and wake once on unwind.
+	plat.displays = []platform.DisplayInfo{
+		{ID: "d1", Name: "One", Primary: true, Scale: 1, RefreshRateHz: 144},
+	}
+	clock := &derivedClock{domain: app.valueDomain()}
+	withDerivedClock(clock, func() {
+		plat.changed()
+		if len(plat.posted) != 2 || !app.displayRefreshPending {
+			t.Fatalf("during derived compute: posted=%d pending=%v", len(plat.posted), app.displayRefreshPending)
+		}
+	})
+	if len(plat.posted) != 3 || !app.displayRefreshQueued {
+		t.Fatalf("after derived unwind: posted=%d queued=%v, want 3/true", len(plat.posted), app.displayRefreshQueued)
+	}
+	// handleDisplayChanged while a refresh is already queued coalesces into it.
+	w.handleDisplayChanged("d1")
+	if len(plat.posted) != 3 {
+		t.Fatalf("handleDisplayChanged failed to coalesce: posted=%d, want 3", len(plat.posted))
+	}
+	plat.posted[2]()
+	if changes != 2 || w.env.display.value.RefreshRateHz != 144 {
+		t.Fatalf("after derived flush: changes=%d hz=%v", changes, w.env.display.value.RefreshRateHz)
+	}
+
+	// 3. Unknown display ID without a DisplayManager clears ownership directly.
+	app.plat = nil
+	w.handleDisplayChanged("unknown")
+	if d, ok := w.handle.Display(); ok || d != (DisplayInfo{}) || w.env.displayID != "" {
+		t.Fatalf("unknown display without DisplayManager = (%+v, %v, id=%q)", d, ok, w.env.displayID)
+	}
+
+	// 4. App.shutdown stops watching and clears pending/queued flags.
+	app.plat = plat
+	app.displaysWatched = true
+	app.displayRefreshPending = true
+	app.displayRefreshQueued = true
+	app.shutdown()
+	if app.displaysWatched || app.displayRefreshPending || app.displayRefreshQueued {
+		t.Fatalf("shutdown left display state active: watched=%v pending=%v queued=%v",
+			app.displaysWatched, app.displayRefreshPending, app.displayRefreshQueued)
+	}
+}
+
+func TestDisplayIncrementalVerifyAndZeroBuildPaintBinding(t *testing.T) {
+	var renderBuilds int
+	var derivedRuns int
+	var label *Derived[string]
+	var h *Headless
+	root := newView(func(cx *Cx) Element {
+		if !cx.w.rechecking {
+			renderBuilds++
+		}
+		if label == nil {
+			src := cx.Window().DisplaySource()
+			label = Derive(func(at ReadContext) string {
+				derivedRuns++
+				return src.Get(at).Name
+			})
+		}
+		return TextFrom(label).ID("disp-name")
+	})
+	h = NewHeadless(root, HeadlessOptions{Width: 320, Height: 200, verifyIncremental: true})
+	defer h.Close()
+
+	h.SetDisplays([]DisplayInfo{{ID: "d1", Name: "Primary", Primary: true, Scale: 1}})
+	h.SetWindowDisplay("d1")
+	noErrors(t, h)
+
+	var verifyNotify bool
+	h.do(func() { verifyNotify = h.w.verifyNotify })
+	baseRender := renderBuilds
+	baseDerived := derivedRuns
+
+	// Metadata change updates TextFrom(Derive(DisplaySource)) with zero Render rebuilds.
+	h.SetDisplays([]DisplayInfo{{ID: "d1", Name: "Renamed", Primary: true, Scale: 1}})
+	noErrors(t, h)
+	if !verifyNotify && renderBuilds != baseRender {
+		t.Fatalf("DisplaySource TextFrom caused Render rebuild: %d -> %d", baseRender, renderBuilds)
+	}
+	if derivedRuns <= baseDerived {
+		t.Fatalf("Derived display name did not recompute: %d -> %d", baseDerived, derivedRuns)
+	}
+	if n := presentedNode(h, "disp-name"); n == nil || n.text != "Renamed" {
+		t.Fatalf("disp-name text = %+v, want Renamed", n)
+	}
+
+	// Headless.Close zeroes the backing display slot in place.
+	src := h.Window().DisplaySource().(readOnlyValue[DisplayInfo])
+	h.Close()
+	if src.v == nil || src.v.value != (DisplayInfo{}) {
+		t.Fatalf("DisplaySource backing slot after Headless.Close = %+v, want zero", src.v)
 	}
 }

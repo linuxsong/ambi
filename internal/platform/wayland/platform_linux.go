@@ -162,6 +162,7 @@ func newConnection() (*Platform, error) {
 	if p.compositor == 0 || p.shell == 0 {
 		return nil, errors.New("wl_compositor and xdg_wm_base are required")
 	}
+	p.displayDirty = false
 	ok = true
 	return p, nil
 }

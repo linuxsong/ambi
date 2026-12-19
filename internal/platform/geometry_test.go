@@ -587,6 +587,18 @@ func TestNormalizeDisplays(t *testing.T) {
 	if got[2].ID != "DP-3" || got[2].HasBounds || got[2].HasWorkArea || got[2].Bounds != (Rect{W: 0, H: 720}) || got[2].WorkArea != got[2].Bounds || got[2].Scale != 1.5 {
 		t.Fatalf("got[2] = %+v", got[2])
 	}
+	noBoundsWithWork := NormalizeDisplays([]DisplayInfo{{
+		ID:          "NB-1",
+		Bounds:      Rect{X: 10, Y: 20, W: 1280, H: 720},
+		HasBounds:   false,
+		WorkArea:    Rect{X: 10, Y: 44, W: 1280, H: 696},
+		HasWorkArea: true,
+		Scale:       1,
+	}})
+	if len(noBoundsWithWork) != 1 || noBoundsWithWork[0].HasBounds || noBoundsWithWork[0].HasWorkArea ||
+		noBoundsWithWork[0].Bounds != (Rect{W: 1280, H: 720}) || noBoundsWithWork[0].WorkArea != noBoundsWithWork[0].Bounds {
+		t.Fatalf("noBoundsWithWork = %+v, want HasWorkArea cleared and WorkArea==Bounds", noBoundsWithWork)
+	}
 	if NormalizeDisplays(nil) != nil {
 		t.Fatal("NormalizeDisplays(nil) should return nil")
 	}

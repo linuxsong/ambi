@@ -3,7 +3,9 @@
 package wayland
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -168,29 +170,30 @@ func (p *Platform) handleWLOutputEvent(proxy uintptr, o *output, op uint32, a []
 	if p.outputs[proxy] != o {
 		return
 	}
+	wlChanged := false
 	switch op {
 	case 0:
-		o.entry.applyGeometry(nativeString(a[5]), nativeString(a[6]), int32(a[7]))
+		wlChanged = o.entry.applyGeometry(nativeString(a[5]), nativeString(a[6]), int32(a[7]))
 	case 1:
 		flags := uint32(a[0])
-		o.entry.applyMode(flags, int32(a[1]), int32(a[2]), int32(a[3]))
+		wlChanged = o.entry.applyMode(flags, int32(a[1]), int32(a[2]), int32(a[3]))
 		if flags&1 != 0 {
 			o.nextRefresh = int32(a[3])
 		}
 	case 2:
-		p.commitOutput(proxy, o)
+		p.commitWLOutput(proxy, o)
 		return
 	case 3:
 		factor := max(1, int32(a[0]))
 		o.nextScale = factor
-		o.entry.applyScale(factor)
+		wlChanged = o.entry.applyScale(factor)
 	case 4:
 		o.entry.applyName(nativeString(a[0]))
 	case 5:
 		o.entry.applyDescription(nativeString(a[0]))
 	}
-	if o.version <= 1 {
-		p.commitOutput(proxy, o)
+	if o.version <= 1 && wlChanged {
+		p.commitWLOutput(proxy, o)
 	}
 }
 
@@ -204,42 +207,69 @@ func (p *Platform) bindXDGOutput(proxy uintptr, o *output) {
 		return
 	}
 	o.xdgOutput = xo
+	if p.client != nil && p.client.version != nil {
+		if ver := p.client.version(xo); ver > 0 {
+			o.entry.xdgVersion = ver
+		}
+	}
 	p.listen(xo, func(op uint32, a []uintptr) {
-		cur := p.outputs[proxy]
-		if cur != o || cur.entry.gen != gen {
-			return
-		}
-		switch op {
-		case 1:
-			o.entry.applyXDGLogicalSize(int32(a[0]), int32(a[1]))
-		case 2:
-			p.commitOutput(proxy, o)
-		case 3:
-			o.entry.applyXDGName(nativeString(a[0]))
-		case 4:
-			o.entry.applyXDGDescription(nativeString(a[0]))
-		}
+		p.handleXDGOutputEvent(proxy, o, gen, op, a)
 	})
 }
 
-func (p *Platform) commitOutput(proxy uintptr, o *output) {
+func (p *Platform) handleXDGOutputEvent(proxy uintptr, o *output, gen uint64, op uint32, a []uintptr) {
+	cur := p.outputs[proxy]
+	if cur != o || cur.entry.gen != gen {
+		return
+	}
+	xdgChanged := false
+	switch op {
+	case 1:
+		xdgChanged = o.entry.applyXDGLogicalSize(int32(a[0]), int32(a[1]))
+	case 2:
+		// Always commit only XDG state on xdg_output.done so both strict v3
+		// compositors and transitional v3 compositors that still send done stay idempotent.
+		p.commitXDGOutput(o)
+		return
+	case 3:
+		xdgChanged = o.entry.applyXDGName(nativeString(a[0]))
+	case 4:
+		xdgChanged = o.entry.applyXDGDescription(nativeString(a[0]))
+	}
+	if o.version <= 1 && o.entry.xdgVersion >= 3 && xdgChanged {
+		p.commitXDGOutput(o)
+	}
+}
+
+func (p *Platform) commitWLOutput(proxy uintptr, o *output) {
 	clockChanged := o.scale != o.nextScale || o.refresh != o.nextRefresh
-	metaChanged := o.entry.commit()
+	metaChanged := o.entry.commitWL()
+	if o.entry.xdgVersion >= 3 {
+		metaChanged = o.entry.commitXDG() || metaChanged
+	}
 	if clockChanged {
 		o.scale, o.refresh = o.nextScale, o.nextRefresh
-	}
-	if !clockChanged && !metaChanged {
-		return
 	}
 	if metaChanged {
 		p.displayDirty = true
 		platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 	}
+	if !clockChanged {
+		return
+	}
 	for _, w := range p.windows {
 		if w.outputs[proxy] {
-			w.outputChanged()
+			w.outputClockChanged()
 		}
 	}
+}
+
+func (p *Platform) commitXDGOutput(o *output) {
+	if !o.entry.commitXDG() {
+		return
+	}
+	p.displayDirty = true
+	platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 }
 
 // Displays implements platform.DisplayManager with logical sizes from
@@ -248,13 +278,11 @@ func (p *Platform) Displays() []platform.DisplayInfo {
 	if p == nil || len(p.outputs) == 0 {
 		return nil
 	}
-	raw := make([]platform.DisplayInfo, 0, len(p.outputs))
+	entries := make([]wlOutputEntry, 0, len(p.outputs))
 	for _, o := range p.outputs {
-		if info, ok := o.entry.displayInfo(); ok {
-			raw = append(raw, info)
-		}
+		entries = append(entries, o.entry)
 	}
-	return platform.NormalizeDisplays(raw)
+	return wlNormalizeOutputDisplays(entries)
 }
 
 // WatchDisplays implements platform.DisplayManager. Passing nil stops notifying
@@ -274,8 +302,15 @@ func (p *Platform) flushDisplayChanges() {
 		return
 	}
 	p.displayDirty = false
-	hasWatcher := p.watchDisplays != nil
+	wins := make([]*window, 0, len(p.windows))
 	for _, w := range p.windows {
+		wins = append(wins, w)
+	}
+	slices.SortFunc(wins, func(a, b *window) int {
+		return cmp.Compare(a.surface, b.surface)
+	})
+	hasWatcher := p.watchDisplays != nil
+	for _, w := range wins {
 		w.refreshDisplayOwnership(!hasWatcher)
 	}
 	if hasWatcher {

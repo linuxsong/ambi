@@ -113,7 +113,7 @@ func NormalizeDisplayInfo(d DisplayInfo) (DisplayInfo, bool) {
 			H: nonNegFinite32(d.Bounds.H),
 		}
 	}
-	if d.HasWorkArea && rectFinite(d.WorkArea) && !d.WorkArea.Empty() {
+	if d.HasBounds && d.HasWorkArea && rectFinite(d.WorkArea) && !d.WorkArea.Empty() {
 		d.WorkArea = Rect{
 			X: d.WorkArea.X,
 			Y: d.WorkArea.Y,

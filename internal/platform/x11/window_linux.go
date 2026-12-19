@@ -1616,6 +1616,7 @@ func (w *window) handle(ev *xEvent) {
 		}
 		w.reconcileHints()
 		w.refreshPlacement(false)
+		w.refreshDisplayOwnership(p.Displays(), false)
 		w.maybeFlushPendingMappingState()
 		if w.closed {
 			return

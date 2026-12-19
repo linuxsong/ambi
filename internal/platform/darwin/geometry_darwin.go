@@ -5,6 +5,7 @@ package darwin
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/ebitengine/purego/objc"
 
@@ -154,6 +155,7 @@ func (w *window) syncAfterControlledGeometry(reportResize bool) {
 		w.normalWidth, w.normalHeight = width, height
 	}
 	w.refreshPlacement()
+	w.queueDisplayOwnershipSync()
 	w.reportStateIfChanged()
 	if w.closed {
 		return
@@ -519,11 +521,15 @@ func (a *app) handleScreenParametersChanged() {
 		return
 	}
 	hasWatcher := a.displaysChanged != nil
-	for _, w := range a.windows {
-		if w.panel != nil || w.closed {
+	for _, w := range slices.Clone(a.windows) {
+		if !w.live() || !w.hasRegularNSWindow() {
 			continue
 		}
-		w.refreshDisplayOwnership(!hasWatcher)
+		if hasWatcher {
+			w.refreshDisplayOwnership(false)
+		} else {
+			w.queueDisplayOwnershipSync()
+		}
 	}
 	if hasWatcher {
 		a.displaysChanged()
@@ -579,6 +585,25 @@ func (w *window) refreshDisplayOwnership(notify bool) {
 	}
 }
 
+func (w *window) queueDisplayOwnershipSync() {
+	if !w.live() || !w.hasRegularNSWindow() || w.app == nil || w.app.shuttingDown || w.displaySyncQueued {
+		return
+	}
+	w.displaySyncQueued = true
+	w.app.Post(w.flushDisplayOwnershipSync)
+}
+
+func (w *window) flushDisplayOwnershipSync() {
+	if w == nil {
+		return
+	}
+	w.displaySyncQueued = false
+	if !w.live() || !w.hasRegularNSWindow() || w.app == nil || w.app.shuttingDown {
+		return
+	}
+	w.refreshDisplayOwnership(true)
+}
+
 func (w *window) handleScreenChanged() {
 	if !w.live() || w.panel != nil || w.isFullScreenTransition() || w.phase == phaseInitializing {
 		return
@@ -587,7 +612,7 @@ func (w *window) handleScreenChanged() {
 		w.applySizeLimits()
 	}
 	w.refreshPlacement()
-	w.refreshDisplayOwnership(true)
+	w.queueDisplayOwnershipSync()
 }
 
 func (w *window) handleWindowMoved() {
@@ -600,7 +625,7 @@ func (w *window) handleWindowMoved() {
 		return
 	}
 	w.refreshPlacement()
-	w.refreshDisplayOwnership(true)
+	w.queueDisplayOwnershipSync()
 	w.h.Moved()
 }
 
@@ -772,6 +797,7 @@ func (w *window) didDeminiaturize() {
 	}
 	w.wakeForOcclusion()
 	w.updateTitleBar()
+	w.queueDisplayOwnershipSync()
 	w.reportStateIfChanged()
 }
 

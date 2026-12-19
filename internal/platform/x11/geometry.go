@@ -409,7 +409,57 @@ func x11BetterOutputRef(a, b x11OutputRef) bool {
 	if a.name != b.name {
 		return a.name < b.name
 	}
+	if (a.id != 0) != (b.id != 0) {
+		return a.id != 0
+	}
 	return a.id < b.id
+}
+
+func x11RandR15VersionSupported(major, minor int32) bool {
+	return major > 1 || (major == 1 && minor >= 5)
+}
+
+func x11MatchUniqueCRTCForBounds(crtcs []crtcRate, bounds x11Rect) uint64 {
+	var matched uint64
+	count := 0
+	for _, c := range crtcs {
+		if c.width == 0 || c.height == 0 || c.crtcID == 0 {
+			continue
+		}
+		if c.x == bounds.x && c.y == bounds.y && int32(c.width) == bounds.width && int32(c.height) == bounds.height {
+			matched = c.crtcID
+			count++
+		}
+	}
+	if count == 1 {
+		return matched
+	}
+	return 0
+}
+
+func x11ResolveRandR15MonitorID(atomName string, outputs []x11OutputRef, crtcs []crtcRate, bounds x11Rect) (id, name string) {
+	if atomName != "" {
+		return atomName, atomName
+	}
+	var valid []x11OutputRef
+	for _, o := range outputs {
+		if o.id == 0 {
+			continue
+		}
+		valid = append(valid, o)
+	}
+	matchedCRTC := x11MatchUniqueCRTCForBounds(crtcs, bounds)
+	if len(valid) == 0 && matchedCRTC == 0 {
+		return "", ""
+	}
+	_, resolvedID, resolvedName, _ := x11CanonicalCRTCOutput(valid, matchedCRTC)
+	if resolvedID == "" {
+		return "", ""
+	}
+	if resolvedName == "" {
+		resolvedName = resolvedID
+	}
+	return resolvedID, resolvedName
 }
 
 func x11MonitorsFromCRTCs(crtcs []crtcRate) []x11Monitor {
@@ -462,9 +512,7 @@ func x11LogicalDisplays(monitors []x11Monitor, netWorkArea *x11Rect, scale float
 		if netWorkArea == nil || netWorkArea.empty() {
 			return nil
 		}
-		work := platform.Rect{
-			X: float32(netWorkArea.x) / scale,
-			Y: float32(netWorkArea.y) / scale,
+		bounds := platform.Rect{
 			W: float32(netWorkArea.width) / scale,
 			H: float32(netWorkArea.height) / scale,
 		}
@@ -472,10 +520,10 @@ func x11LogicalDisplays(monitors []x11Monitor, netWorkArea *x11Rect, scale float
 			ID:          "x11:root",
 			Name:        "x11:root",
 			Primary:     true,
-			Bounds:      platform.Rect{W: work.W, H: work.H},
+			Bounds:      bounds,
 			HasBounds:   false,
-			WorkArea:    work,
-			HasWorkArea: true,
+			WorkArea:    bounds,
+			HasWorkArea: false,
 			Scale:       scale,
 			HDR:         false,
 		}})

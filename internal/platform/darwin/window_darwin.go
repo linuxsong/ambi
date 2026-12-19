@@ -60,6 +60,7 @@ type window struct {
 	pendingPlacement          string // validated opaque placement awaiting first show when created Hidden
 	savedPlacement            string // latest normal-state opaque placement (empty until first shown)
 	lastDisplayID             string // latest canonical display ID reported for this window
+	displaySyncQueued         bool
 
 	width, height, scale float64 // last reported logical size and scale
 	titleBar             *overlayTitleBar
@@ -599,6 +600,7 @@ func (w *window) Activate() {
 			return
 		}
 		w.syncOcclusion()
+		w.queueDisplayOwnershipSync()
 		if w.attach == attachSheetActive {
 			w.reportStateIfChanged()
 		}
@@ -661,7 +663,7 @@ func (w *window) Activate() {
 			w.pendingPlacement = ""
 		}
 		w.refreshPlacement()
-		w.refreshDisplayOwnership(true)
+		w.queueDisplayOwnershipSync()
 		w.syncOcclusion()
 		w.h.VisibilityChanged(true)
 		if w.live() && !w.hidden {
@@ -786,7 +788,7 @@ func (w *window) finishHide() {
 func (w *window) fullScreenEntered() {
 	w.phase = phaseFullScreen
 	w.updateTitleBar()
-	w.refreshDisplayOwnership(true)
+	w.queueDisplayOwnershipSync()
 	w.reportStateIfChanged()
 	if !w.live() {
 		return
@@ -867,7 +869,6 @@ func (w *window) finishFullScreenExit() {
 	}
 	w.phase = phaseIdle
 	w.syncAfterControlledGeometry(true)
-	w.refreshDisplayOwnership(true)
 	switch act {
 	case pendingHide:
 		w.finishHide()
@@ -920,7 +921,6 @@ func (w *window) fullScreenEnterFailed() {
 		return
 	}
 	w.syncAfterControlledGeometry(true)
-	w.refreshDisplayOwnership(true)
 	if !w.live() || w.hidden {
 		return
 	}
@@ -937,7 +937,7 @@ func (w *window) fullScreenExitFailed() {
 	w.phase = phaseFullScreen
 	w.pendingAction = pendingNone
 	w.updateTitleBar()
-	w.refreshDisplayOwnership(true)
+	w.queueDisplayOwnershipSync()
 	w.reportStateIfChanged()
 	w.reconcileNativeAttachment()
 	w.reconcileChildAttachments()

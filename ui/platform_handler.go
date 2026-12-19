@@ -9,6 +9,8 @@ import (
 // platformHandler adapts a windowRuntime to platform.Handler.
 type platformHandler windowRuntime
 
+var _ platform.DisplayHandler = (*platformHandler)(nil)
+
 func (h *platformHandler) rt() *windowRuntime { return (*windowRuntime)(h) }
 
 func (h *platformHandler) enterPlatformUI() (*App, uint64) {

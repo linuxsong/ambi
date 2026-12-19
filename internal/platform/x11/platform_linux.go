@@ -131,6 +131,8 @@ type plat struct {
 	// Refresh rates (randr_linux.go); rr is nil without RandR 1.3.
 	rr            *randrAPI
 	rrEventBase   int32
+	rrMajor       int32
+	rrMinor       int32
 	crtcs         []crtcRate
 	crtcsValid    bool
 	watchDisplays func()
@@ -462,7 +464,9 @@ func (p *plat) pumpEvents() {
 		if w.placement.movePending && w.panel == nil && !w.hidden && w.isMapped() {
 			w.placement.movePending = false
 			w.refreshPlacement(true)
-			w.refreshDisplayOwnership(p.Displays(), true)
+			if !p.displaysDirty {
+				w.refreshDisplayOwnership(p.Displays(), true)
+			}
 		}
 		w.maybeFlushPendingMappingState()
 	}

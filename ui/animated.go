@@ -24,7 +24,7 @@ func (*Cx) readContextMarker() {}
 
 func (cx *Cx) frameTime() time.Time {
 	checkDerivedFrameTime(cx.w.app.values)
-	return cx.w.now()
+	return cx.w.presentationNow()
 }
 
 func checkDerivedFrameTime(domain *valueDomain) {
@@ -140,11 +140,12 @@ type Animated[T float32 | Point | Size | Color | Rect] struct {
 	motionVersion uint64
 	// armed reports that the latest animation, started in view of w, can
 	// still get a completion callback: fn, run by the timer cancel stops.
-	armed  bool
-	w      *windowRuntime
-	view   View
-	fn     func(cx *Cx)
-	cancel func()
+	armed    bool
+	w        *windowRuntime
+	view     View
+	fn       func(cx *Cx)
+	cancel   func()
+	settleAt time.Time
 	// Pending Delay wake timer (same mechanism as OnSettled): arms a single
 	// one-shot wake at ch.start instead of driving display-link frames while delayed.
 	wakePending bool
@@ -256,8 +257,9 @@ func (a *Animated[T]) Animating(at FrameClock) bool {
 // target or Set value, the last Keyframes value or the first Loop value.
 func (a *Animated[T]) Target() T { return fromVec[T](a.ch.to) }
 
-// AnimateTo animates from the current value to target with t, starting at
-// cx.Now() plus t.Delay; a spring keeps the current velocity. Asking for
+// AnimateTo animates from the current value to target with t, starting at the
+// animation clock plus t.Delay while scheduling Delay wakes and OnSettled on
+// the monotonic wall clock; a spring keeps the current velocity. Asking for
 // the current target again does nothing, so it can be called from Render
 // every time; it stops a Loop. With reduced motion the value jumps to
 // target, except Color on macOS and iOS. Values with NaN or infinite
@@ -267,13 +269,19 @@ func (a *Animated[T]) AnimateTo(cx *Cx, target T, t Timing) *Animated[T] {
 	if !a.loop && to == a.ch.to || !finiteVec(to) {
 		return a
 	}
-	now := cx.Now()
-	from, vel := a.current(now)
+	anchor := cx.w.presentationNow()
+	wallNow := cx.w.frameWallNow()
+	from, vel := a.current(anchor)
 	tm := t.resolve(cx.Theme())
 	if a.instant(cx.w.app.animationMode(), false) {
 		tm = timing{}
 	}
-	a.ch.retarget(from, vel, to, now, tm, relativeEps(from, to))
+	a.ch.retarget(from, vel, to, anchor, tm, relativeEps(from, to))
+	if a.ch.end.After(anchor) {
+		a.settleAt = wallNow.Add(a.ch.end.Sub(anchor))
+	} else {
+		a.settleAt = wallNow
+	}
 	a.keys, a.loop = nil, false
 	a.started(cx)
 	a.notifyChange(cx)
@@ -307,7 +315,8 @@ func (a *Animated[T]) keyframes(cx *Cx, t Timing, loop bool, values []T) *Animat
 		return a
 	}
 	tm := t.resolve(cx.Theme())
-	now := cx.Now()
+	anchor := cx.w.presentationNow()
+	wallNow := cx.w.frameWallNow()
 	themeTime := t.Duration <= 0
 	if loop && a.sameLoop(values, tm, themeTime) {
 		return a
@@ -328,12 +337,14 @@ func (a *Animated[T]) keyframes(cx *Cx, t Timing, loop bool, values []T) *Animat
 			v = keys[0]
 		}
 		sameSnap := !a.loop && a.keys == nil && a.ch.init && a.ch.from == v && a.ch.to == v
-		a.ch.snap(v, now)
+		a.ch.snap(v, anchor)
 		a.keys, a.loop = nil, false
 		if loop {
+			a.settleAt = time.Time{}
 			a.stopped()
 			a.w = nil
 		} else {
+			a.settleAt = wallNow
 			a.started(cx)
 		}
 		if !sameSnap {
@@ -346,15 +357,17 @@ func (a *Animated[T]) keyframes(cx *Cx, t Timing, loop bool, values []T) *Animat
 	if cv.ease.resolve().kind == easeKindSpring {
 		cv.ease = EaseInOut
 	}
-	start := now.Add(tm.delay)
+	start := anchor.Add(tm.delay)
 	a.ch = channel{from: keys[0], to: keys[len(keys)-1], start: start, end: start.Add(seg * time.Duration(len(keys)-1)), cv: cv, init: true}
 	a.keys, a.tm, a.loop, a.loopThemeTime = keys, tm, loop, themeTime
 	if loop {
 		a.ch.to = keys[0]
+		a.settleAt = time.Time{}
 		a.stopped()
 		a.w = cx.w
 		a.motionVersion = a.restrictionVersion()
 	} else {
+		a.settleAt = wallNow.Add(a.ch.end.Sub(anchor))
 		a.started(cx)
 	}
 	a.notifyChange(cx)
@@ -387,6 +400,7 @@ func (a *Animated[T]) Set(v T) {
 	unchanged := !a.loop && a.keys == nil && !a.armed && a.ch.init && a.ch.from == to && a.ch.to == to
 	a.ch = channel{from: to, to: to, init: true}
 	a.keys, a.loop = nil, false
+	a.settleAt = time.Time{}
 	a.stopped()
 	a.w = nil
 	if !unchanged {
@@ -413,7 +427,11 @@ func (a *Animated[T]) OnSettled(fn func(cx *Cx)) {
 	a.fn = fn
 	if a.cancel == nil {
 		app := a.w.app
-		delay := max(0, a.ch.end.Sub(app.now()))
+		settleAt := a.settleAt
+		if settleAt.IsZero() {
+			settleAt = a.ch.end
+		}
+		delay := max(0, settleAt.Sub(app.now()))
 		if a.motionSuppressed() {
 			delay = 0
 		}
@@ -451,19 +469,20 @@ func (a *Animated[T]) scheduleWake(at FrameClock, wakeAt time.Time) {
 	if a.wakeApp != nil && a.wakeApp != app {
 		a.cancelWake()
 	}
+	wallWake := w.presentationToWall(wakeAt, at.frameTime(), w.frameWallNow())
 	a.wakePending = true
-	a.wakeAt = wakeAt
+	a.wakeAt = wallWake
 	a.wakeApp = app
 	a.trackWake(app)
 	if !w.delayWakePaused() {
-		if a.wakeCancel == nil || a.wakeWindow.delayWakePaused() || !a.wakeTimerAt.Equal(wakeAt) {
-			a.armWakeTimer(w, wakeAt)
+		if a.wakeCancel == nil || a.wakeWindow.delayWakePaused() || !a.wakeTimerAt.Equal(wallWake) {
+			a.armWakeTimer(w, wallWake)
 		}
 		return
 	}
 	if other := a.source.firstActiveWindow(); other != nil {
-		if a.wakeCancel == nil || a.wakeWindow.delayWakePaused() || !a.wakeTimerAt.Equal(wakeAt) {
-			a.armWakeTimer(other, wakeAt)
+		if a.wakeCancel == nil || a.wakeWindow.delayWakePaused() || !a.wakeTimerAt.Equal(wallWake) {
+			a.armWakeTimer(other, wallWake)
 		}
 		return
 	}
@@ -587,11 +606,17 @@ func (a *App) reconcileAnimatedWakes() {
 }
 
 func (a *Animated[T]) settled() {
-	fn, w, view := a.fn, a.w, a.view
+	fn, w, view, wasArmed := a.fn, a.w, a.view, a.armed
 	a.untrackSettlement()
 	a.armed, a.fn, a.cancel = false, nil, nil
 	if fn == nil || w.closed {
 		return
+	}
+	if !a.loop && wasArmed && a.ch.init {
+		if pnow := w.presentationNow(); pnow.Before(a.ch.end) {
+			a.ch.snap(a.ch.to, pnow)
+			a.keys = nil
+		}
 	}
 	fn(&Cx{w: w, view: view})
 	w.afterHandler(view, causeAnimation, "")

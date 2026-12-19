@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64) && ambi_metrics
+//go:build linux && !android && (amd64 || arm64)
 
 package wayland
 
@@ -9,11 +9,11 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-type windowPresentationMetrics struct {
+type windowPresentationFeedback struct {
 	binder presentBinder
 }
 
-type framePresentationMetrics struct {
+type framePresentationFeedback struct {
 	feedbackProxy atomic.Uintptr
 	frameID       atomic.Uint64
 }
@@ -50,19 +50,19 @@ func (w *window) targetBinder() platform.PresentationBinder {
 	return nil
 }
 
-func (f *waylandPresentFrame) prepareBeforePresentMetrics(w *window) {
+func (f *waylandPresentFrame) prepareBeforePresentFeedback(w *window) {
 	f.frameID.Store(w.binder.takePending())
 }
 
-func (f *waylandPresentFrame) trackFeedbackProxyMetrics(fb uintptr) {
+func (f *waylandPresentFrame) trackFeedbackProxy(fb uintptr) {
 	f.feedbackProxy.Store(fb)
 }
 
-func (f *waylandPresentFrame) clearFeedbackProxyMetrics(fb uintptr) {
+func (f *waylandPresentFrame) clearFeedbackProxy(fb uintptr) {
 	f.feedbackProxy.CompareAndSwap(fb, 0)
 }
 
-func (f *waylandPresentFrame) deliverPresentedMetrics(w *window, at time.Time, refresh time.Duration, ok bool) {
+func (f *waylandPresentFrame) deliverPresentedFeedback(w *window, at time.Time, refresh time.Duration, ok bool) {
 	if fid := f.frameID.Load(); fid != 0 && w.panel == nil {
 		if ph, hasPH := w.handler.(platform.PresentationHandler); hasPH {
 			fb := platform.PresentationFeedback{FrameID: fid, RefreshInterval: refresh}
@@ -74,7 +74,7 @@ func (f *waylandPresentFrame) deliverPresentedMetrics(w *window, at time.Time, r
 	}
 }
 
-func (f *waylandPresentFrame) deliverDiscardedMetrics(w *window) {
+func (f *waylandPresentFrame) deliverDiscardedFeedback(w *window) {
 	if fid := f.frameID.Load(); fid != 0 && w.panel == nil {
 		if ph, hasPH := w.handler.(platform.PresentationHandler); hasPH {
 			ph.Presented(platform.PresentationFeedback{
@@ -85,7 +85,7 @@ func (f *waylandPresentFrame) deliverDiscardedMetrics(w *window) {
 	}
 }
 
-func (w *window) abortPresentationMetrics(f *waylandPresentFrame) {
+func (w *window) abortPresentationFeedback(f *waylandPresentFrame) {
 	if fid := f.frameID.Load(); fid != 0 {
 		w.binder.CancelAcquire(fid)
 	}

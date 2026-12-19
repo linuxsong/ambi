@@ -47,6 +47,7 @@ func (h *platformHandler) Frame(info platform.FrameInfo) {
 	if w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
+			w.frameSched.noteContentLost()
 		}
 		w.reentrantFrameAsked = true
 		return
@@ -54,6 +55,7 @@ func (h *platformHandler) Frame(info platform.FrameInfo) {
 	if w.inInputDispatch() {
 		if info.ContentLost {
 			w.visualStale = true
+			w.frameSched.noteContentLost()
 		}
 		w.deferredInputFrame = true
 		return
@@ -64,6 +66,7 @@ func (h *platformHandler) Frame(info platform.FrameInfo) {
 	}
 	w.syncHostVisibility()
 	w.recordPrediction(info)
+	defer w.frameSched.clearFreshTarget()
 	if info.ContentLost {
 		w.visualStale = true
 	}
@@ -80,6 +83,9 @@ func (h *platformHandler) frameWithCallbacks(info platform.FrameInfo) {
 	defer func() {
 		w.endFrameClockIf(clockFixed)
 		w.scheduleFrameCallbacks()
+		// When frameBody skips a backlogged frame it already requests the next
+		// frame while keeping w.needsFrame set; only re-request here if
+		// callbacks exited before frameBody ran.
 		if !bodyRan && !w.closed && !w.frozenTrayPanel() && !w.platHidden && !w.occluded() && w.needsFrame {
 			w.requestPlatformFrame()
 		}
@@ -110,6 +116,7 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	if w.inInputDispatch() || w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
+			w.frameSched.noteContentLost()
 		}
 		w.deferInputOrFrame()
 		return
@@ -130,8 +137,13 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	if w.inInputDispatch() || w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
+			w.frameSched.noteContentLost()
 		}
 		w.deferInputOrFrame()
+		return
+	}
+	if w.shouldSkipBackloggedFrame() {
+		w.requestPlatformFrame()
 		return
 	}
 	if w.needsFrame || w.presented == nil {
@@ -177,6 +189,7 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	if w.inInputDispatch() || w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
+			w.frameSched.noteContentLost()
 		}
 		w.deferInputOrFrame()
 		return
@@ -546,6 +559,7 @@ func (h *platformHandler) VisibilityChanged(visible bool) {
 	if !visible {
 		w.pauseFrameCallbacks()
 		w.app.executor.revokeWindow(w)
+		w.frameSched.resetLink()
 		w.stopScrollbarTimer()
 		w.stopDelayWakeTimer()
 		w.app.reconcileAnimatedWakes()
@@ -836,6 +850,9 @@ func (h *platformHandler) Presented(feedback platform.PresentationFeedback) {
 	w := h.rt()
 	if w.closed {
 		return
+	}
+	if w.trayPanel == nil {
+		w.frameSched.onPresented(feedback, w.wallNow())
 	}
 	w.metricPresentationFeedback(feedback)
 }

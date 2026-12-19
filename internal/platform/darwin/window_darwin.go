@@ -63,14 +63,15 @@ type window struct {
 	width, height, scale float64 // last reported logical size and scale
 	titleBar             *overlayTitleBar
 
-	frameRequested  bool
-	inFrame         bool
-	cachedOcclusion atomic.Uint64
-	occlusionArgs   [2]uintptr // reusable receiver and selector for SyscallN
-	link            objc.ID    // CADisplayLink from -[NSView displayLinkWithTarget:selector:]
-	linkPaused      bool
-	linkFiring      bool    // display link ticked since last pause/fallback
-	timer           objc.ID // one-shot NSTimer when no display link is available
+	frameRequested         bool
+	inFrame                bool
+	pendingResetPrediction bool
+	cachedOcclusion        atomic.Uint64
+	occlusionArgs          [2]uintptr // reusable receiver and selector for SyscallN
+	link                   objc.ID    // CADisplayLink from -[NSView displayLinkWithTarget:selector:]
+	linkPaused             bool
+	linkFiring             bool    // display link ticked since last pause/fallback
+	timer                  objc.ID // one-shot NSTimer when no display link is available
 
 	cursor        platform.Cursor
 	pointerInside bool
@@ -1236,6 +1237,10 @@ func (w *window) deliverFrame(info platform.FrameInfo) {
 	if w.app.pasteboardReads > 0 {
 		w.pauseFrames() // the request stays; readPasteboard schedules it
 		return
+	}
+	if w.pendingResetPrediction {
+		info.ResetPrediction = true
+		w.pendingResetPrediction = false
 	}
 	w.frameRequested = false
 	w.inFrame = true

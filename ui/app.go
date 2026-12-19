@@ -674,13 +674,12 @@ func (w *windowRuntime) configureSurface() {
 	}
 	if err := w.applySurfaceSize(w.surfaceSize()); err != nil {
 		receipt := renderReceipt{
-			window:            w,
-			surfaceGen:        w.surfaceGen,
-			deviceEpoch:       w.app.deviceEpoch,
-			outcome:           renderFailed,
-			deviceFailed:      w.app.gpu != nil && w.app.gpu.failed(),
-			abandonedOverflow: w.app.backendAbandonedOverflow(),
-			err:               wrapGPUError(GPUStageSurface, err),
+			window:      w,
+			surfaceGen:  w.surfaceGen,
+			deviceEpoch: w.app.deviceEpoch,
+			outcome:     renderFailed,
+			flags:       failureReceiptFlags(w.app.gpu != nil && w.app.gpu.failed(), w.app.backendAbandonedOverflow()),
+			err:         wrapGPUError(GPUStageSurface, err),
 		}
 		if w.app != nil && (computingDerived(w.app.values) || (w.app.values != nil && w.app.values.phase != valueAppIdle)) {
 			if w.app.executor != nil {

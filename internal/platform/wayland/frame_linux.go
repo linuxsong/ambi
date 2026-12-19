@@ -366,7 +366,7 @@ type waylandPresentFrame struct {
 	limits          wlSizeLimits
 
 	callbackProxy atomic.Uintptr
-	framePresentationMetrics
+	framePresentationFeedback
 	ran atomic.Bool
 }
 
@@ -421,7 +421,7 @@ func (w *window) PreparePresent() platform.PresentationFrame {
 func (f *waylandPresentFrame) BeforePresent() {
 	w := f.w
 	p := w.p
-	f.prepareBeforePresentMetrics(w)
+	f.prepareBeforePresentFeedback(w)
 	if f.xdg != 0 {
 		if f.ackPending {
 			p.feedbackMu.Lock()
@@ -472,8 +472,8 @@ func (f *waylandPresentFrame) BeforePresent() {
 }
 
 // registerPresentationFeedbackLocked registers wp_presentation_feedback under
-// p.feedbackMu to update outputClock timing and, under ambi_metrics, forward
-// per-frame presentation metrics.
+// p.feedbackMu to update outputClock timing and forward per-frame presentation
+// feedback.
 func (f *waylandPresentFrame) registerPresentationFeedbackLocked(w *window, p *Platform) {
 	if f.presentation == 0 {
 		return
@@ -504,29 +504,25 @@ func (f *waylandPresentFrame) registerPresentationFeedbackLocked(w *window, p *P
 					phase = time.Time{}
 				}
 				w.clock.presentedAt(syncOutput, uint32(a[3]), phase, w.outputs)
-				f.deliverPresentedMetrics(w, at, refresh, ok)
+				f.deliverPresentedFeedback(w, at, refresh, ok)
 			}
 		case 2:
 			if !w.closed {
 				w.clock.discarded()
-				f.deliverDiscardedMetrics(w)
+				f.deliverDiscardedFeedback(w)
 			}
 		}
-		f.clearFeedbackProxyMetrics(fb)
+		f.clearFeedbackProxy(fb)
 		p.feedbackMu.Lock()
 		delete(w.feedback, fb)
 		p.destroyFeedbackLocked(fb)
 		p.feedbackMu.Unlock()
 	}) {
-		f.trackFeedbackProxyMetrics(fb)
+		f.trackFeedbackProxy(fb)
 		w.feedback[fb] = true
 	} else {
 		p.client.destroyProxy(fb)
 	}
-}
-
-func (w *window) abortPresentationFeedback(f *waylandPresentFrame) {
-	w.abortPresentationMetrics(f)
 }
 
 // CompletePresent implements platform.PresentationController on the UI thread.

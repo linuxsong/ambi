@@ -46,7 +46,7 @@ func (b *builder) keepControlMotion(id string, motion controlMotion, moving bool
 	if moving {
 		b.paintMoving = true
 	} else {
-		b.f.noteDelayWake(wakeAt)
+		b.noteDelayWake(wakeAt)
 	}
 }
 

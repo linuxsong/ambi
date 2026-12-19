@@ -1,7 +1,5 @@
 package ui
 
-import "github.com/linuxsong/ambi/internal/platform"
-
 // Commit phase contract for the window's single post-commit effect queue:
 //   - phaseIdle: no commit or drain batch is active.
 //   - phaseInternal: internal reconciliation and publication are running; user
@@ -84,8 +82,25 @@ const (
 	postCommitImageCallback
 	postCommitVectorIconCallback
 	postCommitWebViewLoad
-	postCommitHostIME
+	postCommitDeferredIME
 )
+
+type deferredIMEOp uint8
+
+const (
+	deferredIMEText deferredIMEOp = iota + 1
+	deferredIMEReplace
+	deferredIMELeave
+)
+
+type deferredIMEAction struct {
+	id      string
+	text    string
+	start   int
+	end     int
+	op      deferredIMEOp
+	settled bool
+}
 
 type postCommitLeaveSource uint8
 
@@ -112,7 +127,7 @@ type postCommitEvent struct {
 	cancelState *elemState
 	frozen      *frozenDragEnd
 	dragLeave   *frozenDragLeave
-	hostIME     *pendingHostIME
+	deferredIME *deferredIMEAction
 	ed          *editState
 	onSimple    func(*Cx)
 	onBlur      func(*Cx) bool
@@ -208,24 +223,13 @@ func (w *windowRuntime) drainPostCommit() {
 	}
 }
 
-// drainFrameExitEffects drains queued effects at a non-commit or post-submit
-// frame exit when no outer commit/drain batch is active. Inside a nested frame
-// production, effects stay appended to the outer batch tail so the outer loop
-// drains them strictly in order without recursive re-entry.
-func (w *windowRuntime) drainFrameExitEffects(outerActive bool) {
-	if outerActive || w == nil || w.closed || len(w.postCommit) == 0 {
-		return
-	}
-	w.drainPostCommit()
-}
-
-func releasePostCommitTextCounts(events []postCommitEvent) {
-	for i := range events {
-		ev := &events[i]
-		if ev.kind == postCommitTextChange && ev.ed != nil && ev.ed.deferredTextChanges > 0 {
-			ev.ed.deferredTextChanges--
-		}
-	}
+func (w *windowRuntime) enqueueDeferredIME(act deferredIMEAction) {
+	copyAct := act
+	w.postCommit = append(w.postCommit, postCommitEvent{
+		kind:        postCommitDeferredIME,
+		id:          act.id,
+		deferredIME: &copyAct,
+	})
 }
 
 // discardQueuedPostCommit clears queued entries without executing user
@@ -235,7 +239,6 @@ func (w *windowRuntime) discardQueuedPostCommit() {
 		return
 	}
 	w.clearRemainingPostCommitBusy(0)
-	releasePostCommitTextCounts(w.postCommit)
 	clear(w.postCommit)
 	if cap(w.postCommit) > postQueueShrinkCap {
 		w.postCommit = nil
@@ -248,7 +251,7 @@ func (w *windowRuntime) discardQueuedPostCommit() {
 // checkpoints after effects drain and FitHeight settles, allowing the caller's
 // own producingFrame flag while keeping all other stability gates active.
 func (w *windowRuntime) resolveWaitersAtFrameExit() {
-	w.resolveWaitersWith(true)
+	w.drainWaiters(true, false)
 }
 
 func (w *windowRuntime) clearRemainingPostCommitBusy(start int) {
@@ -274,7 +277,6 @@ func (w *windowRuntime) finishDrainPostCommit(done int) {
 	// image/icon reconciliations that observed zero active tasks.
 	if done < len(w.postCommit) {
 		w.clearRemainingPostCommitBusy(done)
-		releasePostCommitTextCounts(w.postCommit[done:])
 	}
 	clear(w.postCommit)
 	if cap(w.postCommit) > postQueueShrinkCap {
@@ -356,13 +358,8 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		}
 		w.dispatchFrozenDragLeave(ev.dragLeave)
 
-	case postCommitHostIME:
-		if ev.hostIME == nil || w.plat == nil || !w.hostInstanceLive(ev.hostIME.id, ev.hostIME.st) {
-			return
-		}
-		if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
-			fwd.HostIME(ev.hostIME.id, ev.hostIME.ev)
-		}
+	case postCommitDeferredIME:
+		w.dispatchPostCommitDeferredIME(ev)
 
 	case postCommitScroll:
 		if ev.onScroll != nil {
@@ -448,10 +445,89 @@ func (w *windowRuntime) withTempCancelState(id string, st *elemState, fn func())
 	fn()
 }
 
-func (w *windowRuntime) dispatchPostCommitTextChange(ev postCommitEvent) {
-	if ev.ed != nil && ev.ed.deferredTextChanges > 0 {
-		ev.ed.deferredTextChanges--
+func (w *windowRuntime) dispatchPostCommitDeferredIME(ev postCommitEvent) {
+	act := ev.deferredIME
+	if act == nil || w.closed || w.presented == nil {
+		return
 	}
+	if !act.settled && (w.focus != act.id || w.hidden || w.frozenTrayPanel() || w.isModalBlocked()) {
+		return
+	}
+	n := w.presented.byID.get(act.id)
+	if n == nil || n.kind != kindTextField || n.disabled || n.tf.readOnly {
+		return
+	}
+	switch act.op {
+	case deferredIMELeave:
+		if ed := w.fieldEdit(n); ed != nil {
+			ed.record(editTyping)
+			ed.insert(sanitizeFor(n, act.text))
+			w.fieldChanged(n, ed)
+		}
+	case deferredIMEReplace:
+		w.applyDeferredIMEReplace(n, act)
+	default:
+		w.applyDeferredIMEText(n, act)
+	}
+}
+
+func (w *windowRuntime) applyDeferredIMEText(n *node, act *deferredIMEAction) {
+	if a := n.attrs; a != nil && a.dateSegment != nil {
+		if a.dateSegment.text != nil {
+			a.dateSegment.text(w.nodeContext(n), act.text)
+			w.afterHandler(n.owner, causeEvent, n.id)
+		}
+		return
+	}
+	ed := w.fieldEdit(n)
+	if ed == nil {
+		return
+	}
+	s := sanitizeFor(n, act.text)
+	if s == "" && !ed.hasSelection() {
+		return
+	}
+	prev := ed.text
+	ed.record(editTyping)
+	ed.insert(s)
+	w.fieldChanged(n, ed)
+	if isEditor(n) && ed.text != prev {
+		w.requestCompletion(n, ed, TriggerTyping)
+	}
+}
+
+func (w *windowRuntime) applyDeferredIMEReplace(n *node, act *deferredIMEAction) {
+	if w.composing {
+		return
+	}
+	ed := w.fieldEdit(n)
+	if ed == nil {
+		return
+	}
+	t := ed.text
+	if act.start < 0 || act.end < act.start || act.end > len(t) ||
+		runeFloor(t, act.start) != act.start || runeFloor(t, act.end) != act.end {
+		return
+	}
+	if a := n.attrs; a != nil && a.dateSegment != nil {
+		if a.dateSegment.text != nil {
+			a.dateSegment.text(w.nodeContext(n), act.text)
+			w.afterHandler(n.owner, causeEvent, n.id)
+		}
+		return
+	}
+	s := sanitizeFor(n, act.text)
+	if t[act.start:act.end] == s {
+		return
+	}
+	ed.replaceRange(editTyping, act.start, act.end, s)
+	w.fieldChanged(n, ed)
+	if isEditor(n) && ed.text != t {
+		w.requestCompletion(n, ed, TriggerTyping)
+	}
+}
+
+func (w *windowRuntime) dispatchPostCommitTextChange(ev postCommitEvent) {
 	if ev.onText != nil {
 		ev.onText(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.text)
 	}

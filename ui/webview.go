@@ -513,8 +513,8 @@ func (w *windowRuntime) endHostCompositionTo(id string, hostIMEs *[]pendingHostI
 		*hostIMEs = append(*hostIMEs, pendingHostIME{id: id, st: st, ev: ev})
 		return
 	}
-	if w.deferInterPassEffect() {
-		w.enqueueHostIME(id, ev)
+	if w.deferHostIME() {
+		w.stashHostIME(id, ev)
 		return
 	}
 	if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
@@ -1328,6 +1328,35 @@ func (w *windowRuntime) executeHostReleasesAndLeaves(releases []hostReleasePlan,
 		}
 	}
 	return true
+}
+
+func (w *windowRuntime) clearPendingHostIMEs() {
+	if len(w.pendingHostIMEs) == 0 {
+		return
+	}
+	clear(w.pendingHostIMEs)
+	if cap(w.pendingHostIMEs) > postQueueShrinkCap {
+		w.pendingHostIMEs = nil
+	} else {
+		w.pendingHostIMEs = w.pendingHostIMEs[:0]
+	}
+}
+
+func (w *windowRuntime) flushPendingHostIMEs() {
+	for len(w.pendingHostIMEs) > 0 {
+		if w.closed || w.hosts == nil || w.plat == nil {
+			w.clearPendingHostIMEs()
+			return
+		}
+		imes := w.pendingHostIMEs
+		w.pendingHostIMEs = nil
+		ok := w.executeHostIMEs(imes)
+		clear(imes)
+		if !ok {
+			w.clearPendingHostIMEs()
+			return
+		}
+	}
 }
 
 func (w *windowRuntime) executeHostIMEs(imes []pendingHostIME) bool {

@@ -261,7 +261,6 @@ type windowRuntime struct {
 	frameCallbacks frameCallbackQueue
 
 	waiters              []*waiter
-	waiterSeq            uint64
 	commitPhase          uint8 // commitPhaseKind in low bits + pre-publish / depth flags
 	postCommitFocusDepth uint8
 	postCommit           []postCommitEvent
@@ -345,8 +344,8 @@ type windowRuntime struct {
 	// platHidden window are committed but not presented.
 	hidden, platHidden bool
 	// detached marks App.appContext's runtime, which is no window.
-	detached         bool
-	resolvingWaiters bool
+	detached    bool
+	waiterDrain uint8
 
 	// Native hosts (webview.go).
 	hosts           map[string]*hostState
@@ -355,6 +354,7 @@ type windowRuntime struct {
 	hostImages      []uint64
 	nextHostImages  []uint64
 	hostFrames      [2]pendingHostFrame
+	pendingHostIMEs []pendingHostIME
 	hostLatestGen   uint64
 	hostSyncEpoch   uint64
 	closedHosts     map[string]bool
@@ -924,16 +924,18 @@ func (w *windowRuntime) produceFrame(submit bool) {
 	}
 	outerActive := w.commitPhase != phaseIdle
 	outerQueueLen := 0
+	outerHostIMELen := 0
 	if outerActive {
 		outerQueueLen = len(w.postCommit)
+		outerHostIMELen = len(w.pendingHostIMEs)
 	}
 	w.producingFrame = true
-	defer w.abortProduceFrame(outerActive, outerQueueLen)
+	defer w.abortProduceFrame(outerActive, outerQueueLen, outerHostIMELen)
 	w.produceFrameBody(submit, outerActive, outerQueueLen)
 	w.finishProduceFrame(outerActive)
 }
 
-func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen int) {
+func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen, outerHostIMELen int) {
 	if !w.producingFrame {
 		return
 	}
@@ -945,12 +947,16 @@ func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen int) {
 	if outerActive {
 		if len(w.postCommit) > outerQueueLen {
 			w.clearRemainingPostCommitBusy(outerQueueLen)
-			releasePostCommitTextCounts(w.postCommit[outerQueueLen:])
 			clear(w.postCommit[outerQueueLen:])
 			w.postCommit = w.postCommit[:outerQueueLen]
 		}
+		if len(w.pendingHostIMEs) > outerHostIMELen {
+			clear(w.pendingHostIMEs[outerHostIMELen:])
+			w.pendingHostIMEs = w.pendingHostIMEs[:outerHostIMELen]
+		}
 		return
 	}
+	w.clearPendingHostIMEs()
 	w.discardQueuedPostCommit()
 	if !w.inInputDispatch() {
 		w.clearDeferredSafeExitState()
@@ -975,14 +981,7 @@ func (w *windowRuntime) finishProduceFrame(outerActive bool) {
 		return
 	}
 	// Guarantee len(w.postCommit) == 0 on normal top-level produceFrame exit.
-	if w.closed {
-		w.discardQueuedPostCommit()
-	} else if w.commitPhase == phaseIdle && !w.building && len(w.postCommit) > 0 {
-		w.drainPostCommit()
-		if w.closed {
-			w.discardQueuedPostCommit()
-		}
-	}
+	w.settleFrameExitEffects()
 	if w.closed {
 		if len(w.waiters) > 0 {
 			w.resolveWaiters()
@@ -998,17 +997,29 @@ func (w *windowRuntime) finishProduceFrame(outerActive bool) {
 	}
 }
 
-func (w *windowRuntime) finishNonCommitFrameExit(outerActive bool) {
+func (w *windowRuntime) settleFrameExitEffects() {
 	if w.closed {
-		if !outerActive {
-			w.discardQueuedPostCommit()
-		}
+		w.clearPendingHostIMEs()
+		w.discardQueuedPostCommit()
 		return
 	}
-	w.drainFrameExitEffects(outerActive)
-	if w.closed && !outerActive {
-		w.discardQueuedPostCommit()
+	w.flushPendingHostIMEs()
+	if w.commitPhase == phaseIdle && !w.building && len(w.postCommit) > 0 {
+		w.drainPostCommit()
 	}
+	if w.closed {
+		w.clearPendingHostIMEs()
+		w.discardQueuedPostCommit()
+		return
+	}
+	w.flushPendingHostIMEs()
+}
+
+func (w *windowRuntime) finishNonCommitFrameExit(outerActive bool) {
+	if outerActive {
+		return
+	}
+	w.settleFrameExitEffects()
 }
 
 func (w *windowRuntime) finishFailedFrame(err error, paintIDs map[string]bool, wasDiscretePending, outerActive bool) {
@@ -1032,10 +1043,7 @@ func (w *windowRuntime) finishFailedFrame(err error, paintIDs map[string]bool, w
 		w.enqueuePostCommitErrors(deferred...)
 		w.enqueuePostCommitError(err)
 	}
-	w.drainFrameExitEffects(outerActive)
-	if w.closed && !outerActive {
-		w.discardQueuedPostCommit()
-	}
+	w.finishNonCommitFrameExit(outerActive)
 	if !w.closed && wasDiscretePending && w.hasPendingDiscreteFlush() {
 		w.discreteInputPending = true
 	}
@@ -1179,6 +1187,11 @@ func (w *windowRuntime) produceFrameBody(submit, outerActive bool, outerQueueLen
 	if w.closed || f == nil {
 		w.takeDeferredErrs()
 		if !outerActive {
+			if w.closed {
+				w.clearPendingHostIMEs()
+			} else {
+				w.flushPendingHostIMEs()
+			}
 			w.discardQueuedPostCommit()
 		}
 		if frameMetricsEnabled {
@@ -1334,7 +1347,8 @@ func (a *App) shutdown() {
 				w.surface.Close()
 				w.surface = nil
 			}
-			w.drainClosedWaiters()
+			w.clearPendingHostIMEs()
+			w.drainWaiters(false, true)
 			if w.onClosed != nil {
 				w.onClosed()
 			}
@@ -1499,7 +1513,6 @@ func (w *windowRuntime) restoreCommitBatch(saved commitBatchFrame) {
 func (w *windowRuntime) abortCommitBatch(saved commitBatchFrame) {
 	deferred := w.commitPhase&phaseDeferredFrame != 0
 	w.clearRemainingPostCommitBusy(0)
-	releasePostCommitTextCounts(w.postCommit)
 	clear(w.postCommit)
 	if saved.prevPhase != phaseIdle {
 		w.postCommit = saved.saved
@@ -1560,6 +1573,9 @@ func (w *windowRuntime) commitWithOuterLen(f *frame, outerQueueLen int) {
 		st := w.commitBoundary1Internal(prev, f, actionErrs)
 		w.commitBoundary2PublishAndOutbound(prev, f, st)
 	}
+	if !w.closed {
+		w.flushPendingHostIMEs()
+	}
 	// [Boundary 3: Side-effect drain -> anti-oscillation -> phaseIdle -> resolveWaiters]
 	w.drainPostCommit()
 	w.restoreCommitBatch(saved)
@@ -1584,6 +1600,9 @@ func (w *windowRuntime) commitRepaintFrame(f *frame) {
 	}
 	if !w.closed {
 		w.scheduleAnimation(f)
+	}
+	if !w.closed {
+		w.flushPendingHostIMEs()
 	}
 }
 
@@ -1626,8 +1645,7 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	w.commitToolbarWarnings()
 	w.reconcileCommitRequests(prev, f)
 	w.reconcileCommitHostTransient(f)
-	var pendingHostIMEs []pendingHostIME
-	w.reconcileCommitFocusAndModal(prev, f, startFocus, &pendingHostIMEs)
+	w.reconcileCommitFocusAndModal(prev, f, startFocus, &w.pendingHostIMEs)
 	var leaveID string
 	var leaveSt *hostState
 	if hh := w.interact.host.hoverID; hh != "" && w.compositedHostForwarder(f.byID.get(hh)) == nil {
@@ -1637,8 +1655,9 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	if leaveID != "" && leaveSt != nil {
 		st.hostPlan.leaves = append(st.hostPlan.leaves, pendingHostLeave{id: leaveID, st: leaveSt})
 	}
-	if len(pendingHostIMEs) > 0 {
-		st.hostPlan.imes = append(st.hostPlan.imes, pendingHostIMEs...)
+	if len(w.pendingHostIMEs) > 0 {
+		st.hostPlan.imes = append(st.hostPlan.imes, w.pendingHostIMEs...)
+		w.clearPendingHostIMEs()
 	}
 	f.hostSpecs = st.hostPlan.specs
 
@@ -2005,14 +2024,7 @@ func (w *windowRuntime) finishCommittedFrame(f *frame, prevPhase uint8) {
 	w.resolveWaitersAtFrameExit()
 	// Drain any effects enqueued by waiter callbacks while producingFrame is
 	// still true so postCommit is empty before GPU submission proceeds.
-	if w.closed {
-		w.discardQueuedPostCommit()
-	} else if len(w.postCommit) > 0 {
-		w.drainFrameExitEffects(false)
-		if w.closed {
-			w.discardQueuedPostCommit()
-		}
-	}
+	w.settleFrameExitEffects()
 }
 
 type textInputSyncState struct {
@@ -2507,6 +2519,7 @@ func (w *windowRuntime) closeRuntime() {
 		w.releaseHostImages(w.hostImages)
 	}
 	w.clearHostFrames()
+	w.clearPendingHostIMEs()
 	w.hostImages, w.nextHostImages = nil, nil
 	w.hosts = nil
 	w.hostOrder = nil
@@ -2582,7 +2595,7 @@ func (w *windowRuntime) closeRuntime() {
 	if frameMetricsEnabled && (w.app.executor == nil || !w.app.executor.deferConfigure() || releaseDestroy == nil) {
 		w.metricCloseWindow()
 	}
-	w.drainClosedWaiters()
+	w.drainWaiters(false, true)
 	var notifyClosedTrayPanel *trayPanel
 	if p := w.trayPanel; p != nil && p.rt == w {
 		p.rt = nil

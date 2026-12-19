@@ -34,13 +34,10 @@ type waiter struct {
 	session  *agentSession
 	timer    *time.Timer
 	done     func(rev uint64, timedOut bool)
-	seq      uint64
 	resolved bool
 }
 
 func (w *windowRuntime) addWaiter(wt *waiter, timeout time.Duration) {
-	w.waiterSeq++
-	wt.seq = w.waiterSeq
 	w.waiters = append(w.waiters, wt)
 	w.resolveWaiters()
 	if wt.resolved || timeout <= 0 {
@@ -141,6 +138,10 @@ func (w *windowRuntime) stableWith(allowProducing bool) bool {
 const (
 	maxWaiterResolvePasses = 64
 	maxClosedWaiterDrain   = 1024
+
+	waiterDrainIdle   uint8 = 0
+	waiterDrainNormal uint8 = 1
+	waiterDrainClosed uint8 = 2
 )
 
 func (w *windowRuntime) waitersReady(allowProducing bool) bool {
@@ -164,40 +165,50 @@ func (wt *waiter) stopResolved() {
 	}
 }
 
-func (w *windowRuntime) popReadyWaiter(allowProducing bool, cutoff uint64) *waiter {
-	gated := !w.closed && w.waiterGated()
-	stable := w.stableWith(allowProducing)
-	idle := stable && (w.closed || w.busyTasks() == 0)
-	for i := 0; i < len(w.waiters); {
-		wt := w.waiters[i]
-		if wt.resolved {
-			w.waiters = slices.Delete(w.waiters, i, i+1)
-			continue
-		}
-		if wt.session != nil && wt.session.closed.Load() {
-			wt.stopResolved()
-			w.waiters = slices.Delete(w.waiters, i, i+1)
-			continue
-		}
-		if wt.seq > cutoff {
-			i++
-			continue
-		}
-		settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && stable) ||
-			(wt.afterGen > 0 && w.presented != nil && w.presented.gen >= wt.afterGen)
-		if w.closed || (!gated && (wt.afterRev == 0 || w.semRev > wt.afterRev) && settled) {
-			w.waiters = slices.Delete(w.waiters, i, i+1)
-			return wt
-		}
-		i++
+func (w *windowRuntime) waiterReadyNow(wt *waiter, allowProducing bool) bool {
+	if w.closed {
+		return true
 	}
-	return nil
+	if w.waiterGated() {
+		return false
+	}
+	stable := w.stableWith(allowProducing)
+	idle := stable && w.busyTasks() == 0
+	settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && stable) ||
+		(wt.afterGen > 0 && w.presented != nil && w.presented.gen >= wt.afterGen)
+	return (wt.afterRev == 0 || w.semRev > wt.afterRev) && settled
 }
 
-// drainClosedWaiters synchronously resolves all waiters on a closed window in
-// FIFO order, bypassing reentrancy guards so callbacks run before windowClosed,
-// onClosed, and quit-on-last shutdown.
-func (w *windowRuntime) drainClosedWaiters() {
+func (w *windowRuntime) resolveWaiters() {
+	w.drainWaiters(false, false)
+}
+
+// drainWaiters resolves ready waiters in FIFO order using a single monotonic
+// reentrancy state. Deferred restoration never invokes user callbacks on unwind.
+func (w *windowRuntime) drainWaiters(allowProducing, onClose bool) {
+	prev := w.waiterDrain
+	if !onClose && prev != waiterDrainIdle {
+		return
+	}
+	if onClose && prev == waiterDrainClosed {
+		return
+	}
+	if onClose || w.closed {
+		w.waiterDrain = waiterDrainClosed
+	} else {
+		w.waiterDrain = waiterDrainNormal
+	}
+	defer func() { w.waiterDrain = prev }()
+
+	if w.waiterDrain == waiterDrainClosed {
+		w.drainWaitersClosed()
+		return
+	}
+	w.drainWaitersNormal(allowProducing)
+}
+
+func (w *windowRuntime) drainWaitersClosed() {
+	w.waiterDrain = waiterDrainClosed
 	for range maxClosedWaiterDrain {
 		if len(w.waiters) == 0 {
 			return
@@ -217,49 +228,65 @@ func (w *windowRuntime) drainClosedWaiters() {
 	w.clearWaiters()
 }
 
-func (w *windowRuntime) resolveWaiters() {
-	w.resolveWaitersWith(false)
-}
-
-func (w *windowRuntime) resolveWaitersWith(allowProducing bool) {
-	if w.resolvingWaiters {
+func (w *windowRuntime) drainWaitersNormal(allowProducing bool) {
+	for range maxWaiterResolvePasses {
+		if len(w.waiters) == 0 {
+			return
+		}
+		if w.closed {
+			w.drainWaitersClosed()
+			return
+		}
+		if !w.waitersReady(allowProducing) {
+			return
+		}
+		if !w.runWaiterRound(allowProducing) {
+			return
+		}
+	}
+	if w.closed {
+		w.drainWaitersClosed()
 		return
 	}
-	w.resolvingWaiters = true
-	defer func() {
-		w.resolvingWaiters = false
-		if w.closed && len(w.waiters) > 0 {
-			w.drainClosedWaiters()
-		}
-	}()
-
-	for range maxWaiterResolvePasses {
-		if len(w.waiters) == 0 || !w.waitersReady(allowProducing) {
-			return
-		}
-		cutoff := w.waiterSeq
-		dispatched := false
-		for {
-			if len(w.waiters) == 0 || !w.waitersReady(allowProducing) {
-				return
-			}
-			wt := w.popReadyWaiter(allowProducing, cutoff)
-			if wt == nil {
-				break
-			}
-			dispatched = true
-			wt.stopResolved()
-			wt.done(w.semRev, false)
-		}
-		if !dispatched {
-			return
-		}
-	}
 	if len(w.waiters) > 0 && w.app != nil {
-		w.app.post(func() {
-			w.resolveWaiters()
-		})
+		w.app.post(w.resolveWaiters)
 	}
+}
+
+func (w *windowRuntime) runWaiterRound(allowProducing bool) bool {
+	roundEnd := len(w.waiters)
+	dispatched := false
+	for i := 0; i < roundEnd; {
+		if w.closed || !w.waitersReady(allowProducing) {
+			return true
+		}
+		roundEnd = min(roundEnd, len(w.waiters))
+		if i >= roundEnd {
+			break
+		}
+		wt := w.waiters[i]
+		if wt.resolved {
+			w.waiters = slices.Delete(w.waiters, i, i+1)
+			roundEnd--
+			continue
+		}
+		if wt.session != nil && wt.session.closed.Load() {
+			wt.stopResolved()
+			w.waiters = slices.Delete(w.waiters, i, i+1)
+			roundEnd--
+			continue
+		}
+		if !w.waiterReadyNow(wt, allowProducing) {
+			i++
+			continue
+		}
+		w.waiters = slices.Delete(w.waiters, i, i+1)
+		roundEnd--
+		dispatched = true
+		wt.stopResolved()
+		wt.done(w.semRev, false)
+	}
+	return dispatched
 }
 
 // waitTimeout describes what a wait that timed out was still waiting for.

@@ -239,6 +239,17 @@ func (w *windowRuntime) replaceTextBody(start, end int, s string) {
 	if start < 0 || end < start || end > len(t) || runeFloor(t, start) != start || runeFloor(t, end) != end {
 		return
 	}
+	if w.inInterPass() {
+		w.enqueueDeferredIME(deferredIMEAction{
+			id:      n.id,
+			text:    s,
+			start:   start,
+			end:     end,
+			op:      deferredIMEReplace,
+			settled: w.committingCompositionDepth > 0,
+		})
+		return
+	}
 	if a := n.attrs; a != nil && a.dateSegment != nil {
 		a.dateSegment.text(w.nodeContext(n), s)
 		w.afterHandler(n.owner, causeEvent, n.id)

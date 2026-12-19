@@ -642,3 +642,171 @@ func TestTabsMiddlePressRevokedAcrossFrame(t *testing.T) {
 		noErrors(t, h)
 	})
 }
+
+func TestTabsVerticalOrientationIndicatorAndKeys(t *testing.T) {
+	selected := "a"
+	dir := LayoutDirectionLeftToRight
+	pos := TabIndicatorEnd
+	explicitPos := false
+	contentWidth := false
+	var closed []string
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", selected).Vertical().Width(280).
+			Add(
+				Tab("a", "A very long vertical tab label that exceeds 220 logical pixels easily").Closable(true),
+				Tab("b", "Short").Icon(IconFile).Content(Div().Width(20).Height(14).Background(blue)).Closable(true),
+				Tab("c", "Disabled").Disabled(true),
+				Tab("d", "Last").Closable(false),
+			).
+			OnSelect(func(_ *Cx, key string) { selected = key }).
+			OnClose(func(_ *Cx, key string) { closed = append(closed, key) }).
+			MiddleClickClose(false).
+			TabStyle(PartStyle{
+				Base:     func(s *Style) { s.Background(RGB(0xf0f0f0)) },
+				Selected: func(s *Style) { s.Background(RGB(0xddeeff)) },
+			}).
+			TabCloseStyle(PartStyle{
+				Base: func(s *Style) { s.Radius(4) },
+			})
+		if explicitPos {
+			bar.IndicatorPosition(pos)
+		}
+		if contentWidth {
+			bar.IndicatorWidth(TabIndicatorContentWidth)
+		}
+		return Div().ID("root").LayoutDirection(dir).Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 260, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+	theme := LightTheme()
+	theme.EasingStandard, theme.DurationMedium = Linear, 160*time.Millisecond
+	h.Run(func(a *App) { a.SetTheme(theme) })
+
+	// Orientation exported as vertical and tab width stretches past horizontal MaxWidth(220).
+	sem := h.Find("root/tabs")
+	if sem.Orientation != "vertical" {
+		t.Fatalf("Orientation = %q, want vertical", sem.Orientation)
+	}
+	tabA := presentedNode(h, "root/tabs/a")
+	if tabA.bounds.Width != 280 {
+		t.Fatalf("vertical tab width = %g, want full bar width 280 (no MaxWidth 220 cap)", tabA.bounds.Width)
+	}
+	if tabA.style.bg != RGB(0xddeeff) {
+		t.Fatalf("TabStyle.Selected bg = %v, want #ddeeff", tabA.style.bg)
+	}
+	// Close button is aligned at the trailing edge of the stretched vertical tab.
+	closeA := presentedNode(h, "root/tabs/a/close")
+	if closeA.bounds.X+closeA.bounds.Width < tabA.bounds.X+tabA.bounds.Width-12 {
+		t.Fatalf("vertical close button not trailing: close=%v tab=%v", closeA.bounds, tabA.bounds)
+	}
+	// MiddleClickClose(false) disables middle click closing on vertical tabs too.
+	must(t, h.MiddleClick("root/tabs/a"))
+	if len(closed) != 0 {
+		t.Fatalf("MiddleClickClose(false) closed vertical tab: %v", closed)
+	}
+
+	// Default indicator in LTR is TabIndicatorEnd (right edge).
+	ind := quadOf(t, h, theme.Accent).Bounds
+	if !close01(ind.X, tabA.bounds.X+tabA.bounds.Width-2) || !close01(ind.W, 2) || !close01(ind.H, tabA.bounds.Height) {
+		t.Fatalf("default vertical LTR indicator = %+v, tab = %+v", ind, tabA.bounds)
+	}
+
+	// RTL mirrors default TabIndicatorEnd to the left edge.
+	update(h, v, func() { dir = LayoutDirectionRightToLeft })
+	tabA = presentedNode(h, "root/tabs/a")
+	ind = quadOf(t, h, theme.Accent).Bounds
+	if !close01(ind.X, tabA.bounds.X) || !close01(ind.W, 2) {
+		t.Fatalf("default vertical RTL indicator = %+v, tab = %+v", ind, tabA.bounds)
+	}
+
+	// Explicit TabIndicatorStart in RTL sits on the right edge.
+	update(h, v, func() { explicitPos, pos = true, TabIndicatorStart })
+	ind = quadOf(t, h, theme.Accent).Bounds
+	if !close01(ind.X, tabA.bounds.X+tabA.bounds.Width-2) {
+		t.Fatalf("RTL TabIndicatorStart = %+v, tab = %+v", ind, tabA.bounds)
+	}
+
+	// Explicit TabIndicatorBottom(0) overrides vertical default End.
+	update(h, v, func() { dir = LayoutDirectionLeftToRight; pos = TabIndicatorBottom })
+	ind = quadOf(t, h, theme.Accent).Bounds
+	if !close01(ind.Y, tabA.bounds.Y+tabA.bounds.Height-2) || !close01(ind.W, tabA.bounds.Width) || !close01(ind.H, 2) {
+		t.Fatalf("explicit vertical TabIndicatorBottom = %+v, tab = %+v", ind, tabA.bounds)
+	}
+
+	// Up/Down/Home/End navigation skips disabled tabs and does not mirror in RTL.
+	h.Focus("root/tabs")
+	update(h, v, func() { dir = LayoutDirectionRightToLeft; pos = TabIndicatorEnd; contentWidth = false })
+	must(t, h.Press("down"))
+	if selected != "b" {
+		t.Fatalf("Down selected %q, want b", selected)
+	}
+	// Indicator animates vertically via paint-only control motion.
+	startY := quadOf(t, h, theme.Accent).Bounds.Y
+	must(t, h.Press("down")) // skips disabled c -> d
+	if selected != "d" {
+		t.Fatalf("Down skipped disabled? selected %q, want d", selected)
+	}
+	h.Advance(80 * time.Millisecond)
+	midY := quadOf(t, h, theme.Accent).Bounds.Y
+	destY := presentedNode(h, "root/tabs/d").bounds.Y
+	if !(midY > startY && midY < destY) {
+		t.Fatalf("vertical indicator did not interpolate: start=%g mid=%g dest=%g", startY, midY, destY)
+	}
+	h.Advance(120 * time.Millisecond)
+	must(t, h.Press("up"))
+	if selected != "b" {
+		t.Fatalf("Up selected %q, want b", selected)
+	}
+	must(t, h.Press("home"))
+	if selected != "a" {
+		t.Fatalf("Home selected %q, want a", selected)
+	}
+	must(t, h.Press("end"))
+	if selected != "d" {
+		t.Fatalf("End selected %q, want d", selected)
+	}
+
+	// ContentWidth spans only non-button content height on vertical tabs.
+	update(h, v, func() { selected = "b"; contentWidth = true })
+	h.Advance(200 * time.Millisecond)
+	tabB := presentedNode(h, "root/tabs/b")
+	ind = quadOf(t, h, theme.Accent).Bounds
+	if ind.H <= 0 || ind.H >= tabB.bounds.Height {
+		t.Fatalf("vertical content-width indicator = %+v, tab = %+v", ind, tabB.bounds)
+	}
+	noErrors(t, h)
+}
+
+func TestTabsWheelAxisRouting(t *testing.T) {
+	v := newView(func(*Cx) Element {
+		vbar := Tabs("vtabs", "v0").Vertical().Width(120).Height(80)
+		hbar := Tabs("htabs", "h0").Width(120)
+		for i := range 8 {
+			vbar.Tab(fmt.Sprint("v", i), fmt.Sprintf("Vertical Tab %d", i))
+			hbar.Tab(fmt.Sprint("h", i), fmt.Sprintf("Horizontal Tab %d", i))
+		}
+		return Div().ID("root").Column().Gap(10).Child(vbar, hbar)
+	})
+	h := headless(t, v)
+
+	must(t, h.Scroll("root/vtabs", 40))
+	var vx, vy float32
+	h.do(func() {
+		st := h.w.states["root/vtabs"]
+		vx, vy = st.scroll.X, st.scroll.Y
+	})
+	if vx != 0 || vy <= 0 {
+		t.Fatalf("vertical Tabs wheel scroll = (%v, %v), want (0, >0)", vx, vy)
+	}
+
+	must(t, h.Scroll("root/htabs", 40))
+	var hx, hy float32
+	h.do(func() {
+		st := h.w.states["root/htabs"]
+		hx, hy = st.scroll.X, st.scroll.Y
+	})
+	if hx <= 0 || hy != 0 {
+		t.Fatalf("horizontal Tabs wheel scroll = (%v, %v), want (>0, 0)", hx, hy)
+	}
+	noErrors(t, h)
+}

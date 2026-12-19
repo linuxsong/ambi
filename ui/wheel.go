@@ -248,7 +248,7 @@ func (w *windowRuntime) scrollContainer(n *node, dx, dy *float32) (moved, done b
 	}
 	st := w.state(n.id)
 	k := n.zoom
-	if *dx == 0 && n.role == RoleTabList {
+	if *dx == 0 && n.role == RoleTabList && n.scrollSpanX() > 0 && n.scrollSpanY() <= 0 {
 		// A vertical wheel scrolls a tab bar sideways.
 		w.interruptScroll(n, st)
 		old := st.scroll

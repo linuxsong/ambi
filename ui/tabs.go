@@ -31,6 +31,7 @@ type TabsElement struct {
 
 	parts                   *tabsParts
 	indicator               tabIndicatorOptions
+	vertical                bool
 	disableMiddleClickClose bool
 }
 
@@ -165,6 +166,13 @@ func (t *TabsElement) MiddleClickClose(enabled bool) *TabsElement {
 	return t
 }
 
+// Vertical lays out the tab bar vertically with Up/Down navigation, full-width
+// tabs, vertical orientation semantics, and a default TabIndicatorEnd bar.
+func (t *TabsElement) Vertical() *TabsElement {
+	t.vertical = true
+	return t
+}
+
 // Disabled makes the tab bar non-interactive. The bar fades as a whole: its
 // tabs add no opacity of their own, though TabStyle's Disabled callback still
 // applies to tabs disabled individually.
@@ -216,8 +224,10 @@ func (t *TabsElement) TabCloseStyle(style PartStyle) *TabsElement {
 type TabIndicatorPosition uint8
 
 const (
-	TabIndicatorBottom TabIndicatorPosition = iota // default
+	TabIndicatorBottom TabIndicatorPosition = iota // default for horizontal tabs
 	TabIndicatorTop
+	TabIndicatorStart // vertical tabs: leading edge (left in LTR, right in RTL)
+	TabIndicatorEnd   // vertical tabs: trailing edge (right in LTR, left in RTL); default for vertical tabs
 )
 
 // TabIndicatorWidth controls which part of a tab the indicator spans.
@@ -229,16 +239,18 @@ const (
 )
 
 type tabIndicatorOptions struct {
-	color                          Color
-	thickness, radius              float32
-	position                       TabIndicatorPosition
-	width                          TabIndicatorWidth
-	hasColor, hasThickness, hidden bool
+	color                                       Color
+	thickness, radius                           float32
+	position                                    TabIndicatorPosition
+	width                                       TabIndicatorWidth
+	hasColor, hasThickness, hasPosition, hidden bool
+	vertical                                    bool
 }
 
-// IndicatorPosition places the selection indicator at the bottom (default) or top.
+// IndicatorPosition places the selection indicator at the bottom (default for
+// horizontal tabs), top, start, or end (default for vertical tabs).
 func (t *TabsElement) IndicatorPosition(position TabIndicatorPosition) *TabsElement {
-	t.indicator.position = position
+	t.indicator.position, t.indicator.hasPosition = position, true
 	return t
 }
 
@@ -280,30 +292,85 @@ type tabsState struct {
 	direction LayoutDirection
 }
 
-// inherited reports whether an ancestor disables the bar.
-func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivElement, int) {
-	th := b.th
-	d := &DivElement{base: t.base, focusable: true}
-	d.role = RoleTabList
-	def := &Style{}
-	def.Row().AlignItems(Stretch).Gap(2).Shrink(0).OverflowXScroll().MinHeight(th.ControlHeight + 2).
-		TextColor(th.TextMuted).applyBodyDefaults(th).ScrollbarVisibilityX(ScrollbarVisibilityHidden)
-	d.defaults = def
-	d.defStates = stateStyles{disabled: []func(*Style){func(s *Style) { s.Opacity(0.5) }}}
+func (t *TabsElement) effectiveIndicator() tabIndicatorOptions {
+	opt := t.indicator
+	if t.vertical {
+		opt.vertical = true
+		if !opt.hasPosition {
+			opt.position = TabIndicatorEnd
+		}
+	}
+	return opt
+}
 
-	sel := -1
-	for i, tab := range t.tabs {
-		if tab.key == t.selected {
-			sel = i
+type tabResolvedStyles struct {
+	normalStyle, selectedStyle       Style
+	normal, selected                 *Style
+	closableNormal, closableSelected *Style
+	closeDef                         *Style
+	closeDefStates                   stateStyles
+	closePart                        preparedPartStyle
+	tabStates                        stateStyles
+	hover, disabled                  []func(*Style)
+	menuOpener                       menuOpenerKind
+}
+
+func (t *TabsElement) lowerTabStyles(b *builder, id string, sel int, barDisabled bool) tabResolvedStyles {
+	th := b.th
+	var tabPS, closePS PartStyle
+	var tabStates, closeStates stateStyles
+	if t.parts != nil {
+		tabPS, closePS = t.parts.tab, t.parts.close
+		tabStates, closeStates = t.parts.tabStates, t.parts.closeStates
+	}
+	res := tabResolvedStyles{
+		tabStates:  tabStates,
+		menuOpener: menuOpenerTab,
+		hover:      []func(*Style){func(s *Style) { s.Background(th.SurfaceHover).TextColor(th.Text) }},
+		disabled:   []func(*Style){func(s *Style) { s.Opacity(0.5).Cursor(CursorDefault) }},
+	}
+	if barDisabled {
+		res.menuOpener = menuOpenerBlockedTab
+		// The bar fades as a whole: its tabs only drop the pointer.
+		res.disabled = []func(*Style){func(s *Style) { s.Cursor(CursorDefault) }}
+	}
+	if tabPS.Base != nil || (sel >= 0 && tabPS.Selected != nil) {
+		res.normalStyle = evalPartStyle(b.w, "tab style:"+id, Style{}, tabPS.Base)
+		res.selectedStyle = res.normalStyle
+		if sel >= 0 {
+			res.selectedStyle = evalPartStyle(b.w, "selected tab style:"+id, res.normalStyle, tabPS.Selected)
 		}
 	}
-	onSelect, onClose, tabs, barID := t.onSelect, t.onClose, t.tabs, t.id
-	pick := func(cx *Cx, i int) {
-		if onSelect != nil && i != sel && !tabs[i].disabled() {
-			onSelect(cx, tabs[i].key)
+	normal, selected := &Style{}, &Style{}
+	normal.Row().AlignItems(Center).Gap(4).PaddingStart(12).PaddingEnd(12).Shrink(0).Cursor(CursorPointer)
+	if t.vertical {
+		normal.MinHeight(th.ControlHeight)
+	} else {
+		normal.MaxWidth(220)
+	}
+	*selected = *normal
+	selected.Background(th.Surface).TextColor(th.Text)
+	res.normal, res.selected = normal, selected
+	if t.onClose == nil {
+		return res
+	}
+	base, active := *normal, *selected
+	res.closableNormal, res.closableSelected = base.PaddingEnd(6), active.PaddingEnd(6)
+	res.closeDef = &Style{}
+	res.closeDef.Size(18).Shrink(0).Radius(th.RadiusSmall).AlignItems(Center).JustifyContent(Center)
+	res.closeDefStates.hover = []func(*Style){func(s *Style) { s.Background(th.SurfaceActive) }}
+	if !closePS.isZero() {
+		res.closePart = preparedPartStyle{
+			base:   evalPartStyle(b.w, "tab close style:"+id, Style{}, closePS.Base),
+			states: closeStates,
 		}
 	}
-	d.onKeyDown = func(cx *Cx, e KeyEvent) bool {
+	return res
+}
+
+func (t *TabsElement) lowerTabsKeyDown(scope string, sel int, pick func(*Cx, int)) func(*Cx, KeyEvent) bool {
+	onClose, tabs, barID, vertical := t.onClose, t.tabs, t.id, t.vertical
+	return func(cx *Cx, e KeyEvent) bool {
 		n := len(tabs)
 		if e.Mods != 0 || n == 0 {
 			return false
@@ -322,16 +389,24 @@ func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivE
 			return true
 		}
 		i, step := sel, 1
-		switch cx.LayoutDirection().logicalHorizontalKey(e.Key) {
-		case KeyLeft:
+		key := e.Key
+		if !vertical {
+			key = cx.LayoutDirection().logicalHorizontalKey(key)
+		}
+		prevKey, nextKey := KeyLeft, KeyRight
+		if vertical {
+			prevKey, nextKey = KeyUp, KeyDown
+		}
+		switch key {
+		case prevKey:
 			step = -1
 			if i < 0 {
 				i = n
 			}
-		case KeyRight:
-		case "home":
+		case nextKey:
+		case KeyHome:
 			i = -1
-		case "end":
+		case KeyEnd:
 			i, step = n, -1
 		default:
 			return false
@@ -345,115 +420,115 @@ func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivE
 		}
 		return true
 	}
+}
 
-	var tabPS, closePS PartStyle
-	var tabStates, closeStates stateStyles
-	if t.parts != nil {
-		tabPS, closePS = t.parts.tab, t.parts.close
-		tabStates, closeStates = t.parts.tabStates, t.parts.closeStates
+func (t *TabsElement) lowerTabItem(b *builder, i, sel int, tab tabItem, rs *tabResolvedStyles, barDisabled bool, pick func(*Cx, int)) *DivElement {
+	key := tab.key
+	onClose := t.onClose
+	closable := onClose != nil && (tab.custom == nil || !tab.custom.fixed)
+	el := Div().ID(key).Role(RoleTab).Label(tab.title).Selected(i == sel).Disabled(tab.disabled()).
+		OnClick(func(cx *Cx) { pick(cx, i) })
+	el.selectRow = true // selecting a tab changes no data: Agents need Interact only
+	if t.tabMenu != nil {
+		tabMenu := t.tabMenu
+		el.ContextMenu(func(cx *Cx) []MenuItem { return tabMenu(cx, key) })
+		el.menu.opener = rs.menuOpener
 	}
-	id := joinID(scope, t.id)
-	var normalStyle, selectedStyle Style
-	if tabPS.Base != nil || (sel >= 0 && tabPS.Selected != nil) {
-		normalStyle = evalPartStyle(b.w, "tab style:"+id, Style{}, tabPS.Base)
-		selectedStyle = normalStyle
-		if sel >= 0 {
-			selectedStyle = evalPartStyle(b.w, "selected tab style:"+id, normalStyle, tabPS.Selected)
-		}
-	}
-	normal, selected := &Style{}, &Style{}
-	normal.Row().AlignItems(Center).Gap(4).PaddingStart(12).PaddingEnd(12).MaxWidth(220).
-		Shrink(0).Cursor(CursorPointer)
-	*selected = *normal
-	selected.Background(th.Surface).TextColor(th.Text)
-	var closableNormal, closableSelected, closeDef *Style
-	var closeDefStates stateStyles
-	var closePart preparedPartStyle
-	if onClose != nil {
-		base, active := *normal, *selected
-		closableNormal, closableSelected = base.PaddingEnd(6), active.PaddingEnd(6)
-		closeDef = &Style{}
-		closeDef.Size(18).Shrink(0).Radius(th.RadiusSmall).AlignItems(Center).JustifyContent(Center)
-		closeDefStates.hover = []func(*Style){func(s *Style) { s.Background(th.SurfaceActive) }}
-		if !closePS.isZero() {
-			closePart = preparedPartStyle{
-				base:   evalPartStyle(b.w, "tab close style:"+id, Style{}, closePS.Base),
-				states: closeStates,
-			}
-		}
-	}
-	hover := []func(*Style){func(s *Style) { s.Background(th.SurfaceHover).TextColor(th.Text) }}
-	disabled := []func(*Style){func(s *Style) { s.Opacity(0.5).Cursor(CursorDefault) }}
-	barDisabled := inherited || t.disabled
-	if barDisabled {
-		// The bar fades as a whole: its tabs only drop the pointer.
-		disabled = []func(*Style){func(s *Style) { s.Cursor(CursorDefault) }}
-	}
-	tabMenu := t.tabMenu
-	menuOpener := menuOpenerTab
-	if barDisabled {
-		menuOpener = menuOpenerBlockedTab
-	}
-
-	for i, tab := range t.tabs {
-		i, key := i, tab.key
-		closable := onClose != nil && (tab.custom == nil || !tab.custom.fixed)
-		el := Div().ID(key).Role(RoleTab).Label(tab.title).Selected(i == sel).Disabled(tab.disabled()).
-			OnClick(func(cx *Cx) { pick(cx, i) })
-		el.selectRow = true // selecting a tab changes no data: Agents need Interact only
-		if tabMenu != nil {
-			el.ContextMenu(func(cx *Cx) []MenuItem { return tabMenu(cx, key) })
-			el.menu.opener = menuOpener
-		}
-		if i == sel {
-			el.defaults, el.style = selected, selectedStyle
-			if closable {
-				el.defaults = closableSelected
-			}
-		} else {
-			el.defaults, el.style = normal, normalStyle
-			if closable {
-				el.defaults = closableNormal
-			}
-			el.defStates.hover = hover
-			el.st.hover = tabStates.hover
-		}
-		el.st.active = tabStates.active
-		el.st.focus = tabStates.focus
-		if el.disabled || barDisabled {
-			el.defStates.disabled = disabled
-		}
-		if el.disabled {
-			el.st.disabled = tabStates.disabled
-		}
-		if custom := tab.custom; custom != nil {
-			el.Tooltip(custom.tooltip)
-			if custom.icon != nil {
-				el.Child(Icon(custom.icon).Shrink(0))
-			}
-		}
-		if tab.custom != nil && tab.custom.content != nil {
-			content := Div().Row().AlignItems(Center).AlignSelf(Stretch).Shrink(1).MinWidth(0).
-				OverflowHidden().Child(tab.custom.content)
-			content.presentational = true
-			el.Child(content)
-		} else {
-			el.Child(Text(tab.title).Truncate())
-		}
+	if i == sel {
+		el.defaults, el.style = rs.selected, rs.selectedStyle
 		if closable {
-			if !t.disableMiddleClickClose {
-				el.onMiddle = func(cx *Cx) { onClose(cx, key) }
-			}
-			closeBtn := Div().ID("close").
-				Role(RoleButton).Label(b.appStrings().CloseTab(tab.title)).
-				OnClick(func(cx *Cx) { onClose(cx, key) }).
-				Child(Icon(IconClose).FontSize(12))
-			closeBtn.defaults = closeDef
-			closeBtn.defStates = closeDefStates
-			closePart.applyTo(closeBtn)
-			el.Child(closeBtn)
+			el.defaults = rs.closableSelected
 		}
-		d.children = append(d.children, el)
+	} else {
+		el.defaults, el.style = rs.normal, rs.normalStyle
+		if closable {
+			el.defaults = rs.closableNormal
+		}
+		el.defStates.hover = rs.hover
+		el.st.hover = rs.tabStates.hover
+	}
+	el.st.active = rs.tabStates.active
+	el.st.focus = rs.tabStates.focus
+	if el.disabled || barDisabled {
+		el.defStates.disabled = rs.disabled
+	}
+	if el.disabled {
+		el.st.disabled = rs.tabStates.disabled
+	}
+	if custom := tab.custom; custom != nil {
+		el.Tooltip(custom.tooltip)
+		if custom.icon != nil {
+			el.Child(Icon(custom.icon).Shrink(0))
+		}
+	}
+	if tab.custom != nil && tab.custom.content != nil {
+		content := Div().Row().AlignItems(Center).Shrink(1).MinWidth(0).
+			OverflowHidden().Child(tab.custom.content)
+		if t.vertical {
+			content.Grow(1)
+		} else {
+			content.AlignSelf(Stretch)
+		}
+		content.presentational = true
+		el.Child(content)
+	} else {
+		label := Text(tab.title).Truncate()
+		if t.vertical {
+			label.Grow(1).MinWidth(0)
+		}
+		el.Child(label)
+	}
+	if closable {
+		if !t.disableMiddleClickClose {
+			el.onMiddle = func(cx *Cx) { onClose(cx, key) }
+		}
+		closeBtn := Div().ID("close").
+			Role(RoleButton).Label(b.appStrings().CloseTab(tab.title)).
+			OnClick(func(cx *Cx) { onClose(cx, key) }).
+			Child(Icon(IconClose).FontSize(12))
+		closeBtn.defaults = rs.closeDef
+		closeBtn.defStates = rs.closeDefStates
+		rs.closePart.applyTo(closeBtn)
+		el.Child(closeBtn)
+	}
+	return el
+}
+
+// inherited reports whether an ancestor disables the bar.
+func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivElement, int) {
+	th := b.th
+	d := &DivElement{base: t.base, focusable: true}
+	d.role = RoleTabList
+	def := &Style{}
+	if t.vertical {
+		def.Column().AlignItems(Stretch).Gap(2).Shrink(0).OverflowYScroll().
+			TextColor(th.TextMuted).applyBodyDefaults(th).ScrollbarVisibilityY(ScrollbarVisibilityHidden)
+		d.ownAttrs().orientation = semanticOrientationVertical
+	} else {
+		def.Row().AlignItems(Stretch).Gap(2).Shrink(0).OverflowXScroll().MinHeight(th.ControlHeight + 2).
+			TextColor(th.TextMuted).applyBodyDefaults(th).ScrollbarVisibilityX(ScrollbarVisibilityHidden)
+	}
+	d.defaults = def
+	d.defStates = stateStyles{disabled: []func(*Style){func(s *Style) { s.Opacity(0.5) }}}
+
+	sel := -1
+	for i, tab := range t.tabs {
+		if tab.key == t.selected {
+			sel = i
+		}
+	}
+	onSelect, tabs := t.onSelect, t.tabs
+	pick := func(cx *Cx, i int) {
+		if onSelect != nil && i != sel && !tabs[i].disabled() {
+			onSelect(cx, tabs[i].key)
+		}
+	}
+	d.onKeyDown = t.lowerTabsKeyDown(scope, sel, pick)
+	id := joinID(scope, t.id)
+	barDisabled := inherited || t.disabled
+	rs := t.lowerTabStyles(b, id, sel, barDisabled)
+	for i, tab := range t.tabs {
+		d.children = append(d.children, t.lowerTabItem(b, i, sel, tab, &rs, barDisabled, pick))
 	}
 	return d, sel
 }
@@ -468,13 +543,14 @@ func (b *builder) buildTabs(e *TabsElement, parent *node, owner View, scope stri
 	if e.tabMenu != nil {
 		n.menuOpener = menuOpenerTabList
 	}
-	if !e.indicator.hidden {
+	ind := e.effectiveIndicator()
+	if !ind.hidden {
 		n.decoration = decorationTabIndicator
-		if e.indicator != (tabIndicatorOptions{}) {
+		if ind != (tabIndicatorOptions{}) {
 			if b.f.tabIndicators == nil {
 				b.f.tabIndicators = make(map[*nodeBuild]tabIndicatorOptions)
 			}
-			b.f.tabIndicators[n.nodeBuild] = e.indicator
+			b.f.tabIndicators[n.nodeBuild] = ind
 		}
 	}
 	if selected >= 0 {

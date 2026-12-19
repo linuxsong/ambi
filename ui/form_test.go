@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/linuxsong/ambi/agent"
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
@@ -754,5 +756,286 @@ func TestCardSurfaceElevationInteractiveAndClick(t *testing.T) {
 	defer hBad.Close()
 	if errs := hBad.Errors(); len(errs) == 0 || !strings.Contains(errs[0].Error(), "needs an ID") {
 		t.Fatalf("OnClick Card without ID errors = %v, want ID error", errs)
+	}
+
+	// Interactive(true) Card without ID also reports a build error.
+	badInt := newView(func(cx *Cx) Element {
+		return Div().ID("root").Child(Card().Interactive(true))
+	})
+	hBadInt := NewHeadless(badInt, HeadlessOptions{Width: 300, Height: 200})
+	defer hBadInt.Close()
+	if errs := hBadInt.Errors(); len(errs) == 0 || !strings.Contains(errs[0].Error(), "needs an ID") {
+		t.Fatalf("Interactive Card without ID errors = %v, want ID error", errs)
+	}
+
+	// Active press feedback on interactive Card switches border to AccentActive.
+	var clickCenter Point
+	var wantActive Color
+	h.do(func() {
+		cc := h.w.presented.byID.get("root/click-card")
+		clickCenter = cc.bounds.Center()
+		wantActive = h.w.app.theme.AccentActive
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: clickCenter.X, Y: clickCenter.Y})
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: clickCenter.X, Y: clickCenter.Y, Button: platform.ButtonLeft, Clicks: 1})
+	})
+	h.Advance(250 * time.Millisecond)
+	noErrors(t, h)
+	var activeBorder Color
+	h.do(func() {
+		f := h.w.presented
+		cc := f.byID.get("root/click-card")
+		s := cc.style
+		if ov, ok := f.paintOverrides[cc]; ok {
+			s = ov
+		}
+		activeBorder = s.borderC
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: clickCenter.X, Y: clickCenter.Y, Button: platform.ButtonLeft, Clicks: 1})
+	})
+	if activeBorder != wantActive {
+		t.Fatalf("pressed interactive Card borderC=%+v, want AccentActive=%+v", activeBorder, wantActive)
+	}
+}
+
+func TestFormReadOnlyAllInputControlsSemanticsAndAX(t *testing.T) {
+	readOnly := false
+	selIdx := 0
+	chkVal := true
+	swVal := false
+	radVal := 0
+	segVal := "a"
+	segMulti := []string{"x"}
+	sldVal := float32(40)
+	rsStart, rsEnd := float32(20), float32(80)
+
+	root := newView(func(cx *Cx) Element {
+		return Div().ID("root").Column().Gap(6).Child(
+			Form("f").Label("Prefs").ReadOnly(readOnly).Child(
+				Select("sel", []string{"One", "Two"}, selIdx).OnChange(func(_ *Cx, i int) { selIdx = i }),
+				Checkbox("chk", chkVal).Text("Accept").OnToggle(func(_ *Cx, v bool) { chkVal = v }),
+				Checkbox("sw", swVal).Switch().Text("Notify").OnToggle(func(_ *Cx, v bool) { swVal = v }),
+				RadioGroup("rg", radVal).Label("Tier").OnSelect(func(_ *Cx, v int) { radVal = v }).Child(
+					Radio("r0", 0).Text("Free"),
+					Radio("r1", 1).Text("Pro"),
+				),
+				Segmented("seg", segVal).Option("a", "A").Option("b", "B").
+					OnSelect(func(_ *Cx, k string) { segVal = k }),
+				Segmented("segm", "").SelectedKeys(segMulti).
+					Option("x", "X").Option("y", "Y").
+					OnToggle(func(_ *Cx, k string, on bool) {
+						if on {
+							segMulti = append(segMulti, k)
+						}
+					}),
+				Slider("sld", sldVal, 0, 100).Width(160).OnChange(func(_ *Cx, v float32) { sldVal = v }),
+				RangeSlider("rs", rsStart, rsEnd, 0, 100).Width(160).OnChange(func(_ *Cx, a, b float32) { rsStart, rsEnd = a, b }),
+			),
+		)
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 480, Height: 600, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	// Open Select dropdown first, then switch Form to ReadOnly(true): open dropdown closes.
+	must(t, h.Click("root/f/sel"))
+	noErrors(t, h)
+	if presentedNode(h, "root/f/sel/options/opt0") == nil {
+		t.Fatal("Select dropdown did not open before ReadOnly")
+	}
+
+	update(h, root, func() { readOnly = true })
+	noErrors(t, h)
+
+	if presentedNode(h, "root/f/sel/options/opt0") != nil {
+		t.Fatal("ReadOnly Select kept option popup open")
+	}
+
+	// Visual & structural checks: CursorDefault, no chevron on Select, not disabled.
+	h.do(func() {
+		f := h.w.presented
+		sel := f.byID.get("root/f/sel")
+		if sel.disabled || sel.style.cursor != CursorDefault || len(sel.children) != 1 || sel.value != "One" {
+			t.Errorf("ReadOnly Select: disabled=%v cursor=%v children=%d value=%q", sel.disabled, sel.style.cursor, len(sel.children), sel.value)
+		}
+		for _, id := range []string{"root/f/chk", "root/f/sw", "root/f/rg/r0", "root/f/seg/b", "root/f/segm/y", "root/f/sld", "root/f/rs"} {
+			n := f.byID.get(id)
+			if n == nil || n.disabled || n.style.cursor != CursorDefault {
+				t.Errorf("%s expected enabled read-only with CursorDefault: %+v", id, n)
+			}
+		}
+	})
+
+	// Interactions must not mutate any of the 7 controls while Radio arrows still inspect focus.
+	must(t, h.Click("root/f/sel"))
+	h.Focus("root/f/sel")
+	h.Press("down")
+	must(t, h.Click("root/f/chk"))
+	must(t, h.Click("root/f/sw"))
+	must(t, h.Click("root/f/rg/r1"))
+	h.Focus("root/f/rg/r0")
+	h.Press("down")
+	if h.Focused() != "root/f/rg/r1" {
+		t.Fatalf("ReadOnly Radio arrow navigation focused %q, want root/f/rg/r1", h.Focused())
+	}
+	must(t, h.Click("root/f/seg/b"))
+	must(t, h.Click("root/f/segm/y"))
+	must(t, h.Click("root/f/sld"))
+	h.Focus("root/f/sld")
+	h.Press("right")
+	h.Focus("root/f/rs/start")
+	h.Press("right")
+	// AX increment/decrement on read-only Slider & RangeSlider must not panic or mutate.
+	h.do(func() {
+		(*platformHandler)(h.w).AXAction("root/f/sld", "increment")
+		(*platformHandler)(h.w).AXAction("root/f/sld", "decrement")
+		(*platformHandler)(h.w).AXAction("root/f/rs/start", "increment")
+		(*platformHandler)(h.w).AXAction("root/f/rs/end", "decrement")
+	})
+	if selIdx != 0 || !chkVal || swVal || radVal != 0 || segVal != "a" || len(segMulti) != 1 || sldVal != 40 || rsStart != 20 || rsEnd != 80 {
+		t.Fatalf("ReadOnly Form mutated state: sel=%d chk=%v sw=%v rad=%d seg=%q segm=%v sld=%g rs=[%g,%g]",
+			selIdx, chkVal, swVal, radVal, segVal, segMulti, sldVal, rsStart, rsEnd)
+	}
+
+	// Semantics & AccessKit AXNode checks: ReadOnly=true, no set_value / Options on Select, slider keeps Min/Max.
+	selSem := h.Find("root/f/sel")
+	if selSem == nil || !selSem.ReadOnly || selSem.Value != "One" || len(selSem.Options) != 0 || slices.Contains(selSem.Actions, agent.OpSetValue) {
+		t.Fatalf("ReadOnly Select semantics = %+v", selSem)
+	}
+	sldSem := h.Find("root/f/sld")
+	if sldSem == nil || !sldSem.ReadOnly || sldSem.Min == nil || sldSem.Max == nil || slices.Contains(sldSem.Actions, agent.OpSetValue) {
+		t.Fatalf("ReadOnly Slider semantics = %+v", sldSem)
+	}
+	axRoot := presentAX(t, h)
+	for _, id := range []string{
+		"root/f/sel", "root/f/chk", "root/f/sw", "root/f/rg", "root/f/rg/r0",
+		"root/f/seg", "root/f/seg/a", "root/f/segm", "root/f/segm/x",
+		"root/f/sld", "root/f/rs/start", "root/f/rs/end",
+	} {
+		ax := findAX(axRoot, id)
+		if ax == nil || !ax.ReadOnly {
+			t.Errorf("AXNode %s expected ReadOnly=true: %+v", id, ax)
+		}
+	}
+}
+
+func TestFormLayerLayoutAndCrossLayerSubmitBoundaries(t *testing.T) {
+	// 1a. FormLayoutHorizontal with ID inside Dialog (400px card - 40px padding = 360px < 420px) collapses to vertical.
+	vDlgLayout := newView(func(cx *Cx) Element {
+		return Div().ID("root").Child(
+			Dialog("dlg").Title("Edit").
+				Content(Form("df").Layout(FormLayoutHorizontal).Child(
+					Field("Title", TextField("title", "hello")),
+				)).
+				Confirm("OK", nil),
+		)
+	})
+	hDlgLayout := NewHeadless(vDlgLayout, HeadlessOptions{Width: 800, Height: 600, verifyIncremental: true})
+	defer hDlgLayout.Close()
+	noErrors(t, hDlgLayout)
+	hDlgLayout.do(func() {
+		f := hDlgLayout.w.presented
+		tf := f.byID.get("root/dlg/body/df/title")
+		fieldDiv := f.parent(tf)
+		if tf == nil || fieldDiv == nil || tf.bounds.Y <= fieldDiv.children[0].bounds.Y {
+			t.Errorf("Dialog narrow Horizontal Form did not collapse to vertical: tf=%+v", tf)
+		}
+	})
+
+	// 1b. Unnamed Form("") inside Dialog submits on Enter instead of confirming Dialog.
+	dlgFormSubmits := 0
+	dlgConfirms := 0
+	vDlg := newView(func(cx *Cx) Element {
+		return Div().ID("root").Child(
+			Dialog("dlg").Title("Edit").
+				Content(Form("").OnSubmit(func(*Cx) { dlgFormSubmits++ }).Child(
+					Field("Title", TextField("title", "hello")),
+				)).
+				Confirm("OK", func(*Cx) { dlgConfirms++ }),
+		)
+	})
+	hDlg := NewHeadless(vDlg, HeadlessOptions{Width: 800, Height: 600, verifyIncremental: true})
+	defer hDlg.Close()
+	noErrors(t, hDlg)
+	hDlg.Focus("root/dlg/body/title")
+	hDlg.Press("enter")
+	if dlgFormSubmits != 1 || dlgConfirms != 0 {
+		t.Fatalf("unnamed Form inside Dialog Enter: form=%d dlg=%d, want 1/0", dlgFormSubmits, dlgConfirms)
+	}
+
+	// 2. FormLayoutHorizontal inside narrow Sheet collapses to vertical.
+	vSheet := newView(func(cx *Cx) Element {
+		return Div().ID("root").Child(
+			Sheet("sh").Open(true).Title("Panel").Size(340).Child(
+				Form("sf").Layout(FormLayoutHorizontal).Child(
+					Field("Name", TextField("name", "ada")),
+				),
+			),
+		)
+	})
+	hSheet := NewHeadless(vSheet, HeadlessOptions{Width: 900, Height: 600, verifyIncremental: true})
+	defer hSheet.Close()
+	noErrors(t, hSheet)
+	hSheet.do(func() {
+		f := hSheet.w.presented
+		tf := f.byID.get("root/sh/body/sf/name")
+		fieldDiv := f.parent(tf)
+		if tf == nil || fieldDiv == nil || tf.bounds.Y <= fieldDiv.children[0].bounds.Y {
+			t.Errorf("narrow Sheet Horizontal Form did not collapse to vertical: tf=%+v", tf)
+		}
+	})
+
+	// 3. FormLayoutHorizontal inside Popover().MaxWidth(600) stays horizontal (does not false-collapse).
+	vPop := newView(func(cx *Cx) Element {
+		return Div().ID("root").Child(
+			Popover("pop").MaxWidth(600).Content(
+				Form("pf").Layout(FormLayoutHorizontal).Child(
+					Field("Email", TextField("email", "a@b.com")),
+				),
+			),
+		)
+	})
+	hPop := NewHeadless(vPop, HeadlessOptions{Width: 900, Height: 600, verifyIncremental: true})
+	defer hPop.Close()
+	noErrors(t, hPop)
+	hPop.do(func() {
+		f := hPop.w.presented
+		tf := f.byID.get("root/pop/pf/email")
+		if tf == nil || tf.bounds.X < 120 {
+			t.Errorf("Popover.MaxWidth(600) Horizontal Form false-collapsed: tf=%+v", tf)
+		}
+	})
+
+	// 4. Non-modal Popover input Enter must NOT bubble to enclosing named or unnamed Form;
+	// SearchField without OnSubmit must NOT submit Form; typed-nil children must NOT panic.
+	namedSubmits := 0
+	unnamedSubmits := 0
+	var typedNil *DivElement
+	vCross := newView(func(cx *Cx) Element {
+		return Div().ID("root").Column().Gap(8).Child(
+			Form("named").OnSubmit(func(*Cx) { namedSubmits++ }).Child(
+				typedNil,
+				SearchField("bare-search", "q"),
+				Popover("npop").Content(TextField("npop-in", "x")),
+			),
+			Form("").OnSubmit(func(*Cx) { unnamedSubmits++ }).Child(
+				typedNil,
+				Popover("upop").Content(TextField("upop-in", "y")),
+			),
+			GroupBox("SafeGB").Child(typedNil, Text("ok")),
+			Card().ID("safe-card").Child(typedNil, Text("ok")),
+		)
+	})
+	hCross := NewHeadless(vCross, HeadlessOptions{Width: 640, Height: 480, verifyIncremental: true})
+	defer hCross.Close()
+	noErrors(t, hCross)
+
+	hCross.Focus("root/named/bare-search")
+	hCross.Press("enter")
+	hCross.Focus("root/named/npop/npop-in")
+	hCross.Press("enter")
+	hCross.Focus("root/upop/upop-in")
+	hCross.Press("enter")
+	if namedSubmits != 0 || unnamedSubmits != 0 {
+		t.Fatalf("cross-layer Popover or bare SearchField submitted Form: named=%d unnamed=%d", namedSubmits, unnamedSubmits)
 	}
 }

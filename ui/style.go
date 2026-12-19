@@ -878,6 +878,11 @@ func (s *Style) LayoutDirection(d LayoutDirection) *Style {
 // ControlSize sets the local control density for this element, its subtree,
 // and derived popup layers. ControlSizeInherit restores inheritance from the
 // enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
 func (s *Style) ControlSize(size ControlSize) *Style {
 	if size > ControlSizeLarge {
 		size = ControlSizeInherit

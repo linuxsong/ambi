@@ -1613,8 +1613,8 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 			return b.buildToolbarItemNode(el, parent, owner, scope, ts, disabled)
 		}
 	}
-	if prevCtx, pushed := b.pushElementControlSize(el); pushed {
-		defer func() { b.ctx = prevCtx }()
+	if prevCtx, pushed := b.pushElementControlSize(el, parent); pushed {
+		defer b.popElementControlSize(prevCtx)
 	}
 	switch e := el.(type) {
 	case nil:
@@ -1680,7 +1680,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 				wrapBoxH = m.switchHeight
 			}
 		}
-		lowered := e.lowerWithMetrics(b.th, m)
+		lowered := e.lowerWithMetrics(b.th, m, b.formReadOnly())
 		b.fixedTextScale = prevFixedTS
 		n := b.buildContainerWrapped(lowered, parent, owner, scope, ts, disabled, false, wrapBoxH)
 		if e.isSwitch && n != nil && len(n.children) != 0 {
@@ -1726,7 +1726,10 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	case *GroupBoxElement:
 		return b.buildDiv(e.lowerGroupBox(b), parent, owner, scope, ts, disabled)
 	case *CardElement:
-		return b.buildDiv(e.lowerCard(b), parent, owner, scope, ts, disabled)
+		if d := e.lowerCard(b); d != nil {
+			return b.buildDiv(d, parent, owner, scope, ts, disabled)
+		}
+		return nil
 	case *DisclosureElement:
 		prevFixedTS := b.fixedTextScale
 		b.fixedTextScale = ts.fixedTextScale
@@ -1818,7 +1821,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	case *SegmentedElement:
 		prevFixedTS := b.fixedTextScale
 		b.fixedTextScale = ts.fixedTextScale
-		lowered := e.lowerSegmentedMetrics(b.th, disabled, b.controlMetrics(&e.style))
+		lowered := e.lowerSegmentedMetrics(b.th, disabled, b.formReadOnly(), b.controlMetrics(&e.style))
 		b.fixedTextScale = prevFixedTS
 		return b.buildDiv(lowered, parent, owner, scope, ts, disabled)
 	case lowerable:
@@ -2158,7 +2161,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 	}
 	b.registerStyleRead(n, st, res.styleReads, noShrink)
 	b.trackMotion(n)
-	if prevCtx, pushed := b.pushStyleControlSize(&n.style); pushed {
+	if prevCtx, pushed := b.applyContainerControlSize(parent, &n.style); pushed {
 		defer func() { b.ctx = prevCtx }()
 	}
 

@@ -565,7 +565,7 @@ func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope strin
 		}
 
 		pop := Popover(dateRangePopupDialog).Label(popLabel).FocusOnOpen(true).
-			TextRole(TextRoleBody).
+			FontSize(m.fontSize).FontWeight(Regular).LineHeight(0).
 			OnDismiss(func(cx *Cx) {
 				closePopup(cx, false)
 			}).

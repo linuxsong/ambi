@@ -420,11 +420,11 @@ func inputFocusStates(th *Theme, invalid bool, hover, disabled []func(*Style)) s
 }
 
 func (c *CheckboxElement) lower(th *Theme) *DivElement {
-	return c.lowerWithMetrics(th, effectiveMetrics(th, ControlSizeRegular, 1))
+	return c.lowerWithMetrics(th, effectiveMetrics(th, ControlSizeRegular, 1), false)
 }
 
-func (c *CheckboxElement) lowerWithMetrics(th *Theme, m controlMetrics) *DivElement {
-	d := &DivElement{base: c.base, action: c.action, focusable: true}
+func (c *CheckboxElement) lowerWithMetrics(th *Theme, m controlMetrics, readOnly bool) *DivElement {
+	d := &DivElement{base: c.base, focusable: true}
 	d.role = RoleCheckbox
 	mixed := c.mixed && !c.isSwitch
 	d.checkState = 1
@@ -434,16 +434,23 @@ func (c *CheckboxElement) lowerWithMetrics(th *Theme, m controlMetrics) *DivElem
 	case c.checked:
 		d.checkState = 2
 	}
-	// Without OnToggle the checkbox is driven by its Action alone (and
-	// Agents need only that action's capability).
-	if next, onToggle := !(c.checked && !mixed), c.onToggle; onToggle != nil {
-		d.toggle = func(cx *Cx) { onToggle(cx, next) }
+	cursor := CursorPointer
+	if readOnly {
+		cursor = CursorDefault
+		d.ownAttrs().semReadOnly = true
+	} else {
+		d.action = c.action
+		// Without OnToggle the checkbox is driven by its Action alone (and
+		// Agents need only that action's capability).
+		if next, onToggle := !(c.checked && !mixed), c.onToggle; onToggle != nil {
+			d.toggle = func(cx *Cx) { onToggle(cx, next) }
+		}
 	}
 	if !d.hasLabel && c.text != "" {
 		d.label, d.hasLabel = c.text, true
 	}
 	def := &Style{}
-	def.Row().AlignItems(Center).Gap(m.gap + 2).MinHeight(m.checkboxMinH).Cursor(CursorPointer).TextColor(th.Text).applyControlBodyDefaults(m.fontSize)
+	def.Row().AlignItems(Center).Gap(m.gap + 2).MinHeight(m.checkboxMinH).Cursor(cursor).TextColor(th.Text).applyControlBodyDefaults(m.fontSize)
 	if c.wrap && c.text != "" {
 		def.AlignItems(Start)
 	}

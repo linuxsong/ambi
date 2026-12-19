@@ -1349,7 +1349,7 @@ func (e *ColorFieldElement) lowerControl(b *builder, _ View, scope string, _ Lay
 	m := b.controlMetrics(&e.style)
 	def := &Style{}
 	if e.compact {
-		def.Row().AlignItems(Center).JustifyContent(Center).Size(28).Padding(3).Shrink(0).
+		def.Row().AlignItems(Center).JustifyContent(Center).Size(max(m.baseHeight-2, 22)).Padding(3).Shrink(0).
 			Radius(m.radius).Border(1, border).Background(th.Surface).Cursor(CursorPointer)
 	} else {
 		def.Row().AlignItems(Center).Gap(m.gap+2).Height(m.minHeight).PaddingX(m.fieldPadX).
@@ -1500,7 +1500,7 @@ func (e *ColorFieldElement) lowerControl(b *builder, _ View, scope string, _ Lay
 				Child(Icon(IconClose).FontSize(12).TextColor(th.TextMuted))
 			root.Child(clearBtn)
 		}
-		root.Child(Icon(IconChevronDown).ID("chevron").FontSize(14).TextColor(th.TextMuted).Shrink(0))
+		root.Child(Icon(IconChevronDown).ID("chevron").FontSize(m.fontSize).TextColor(th.TextMuted).Shrink(0))
 	}
 
 	if open {
@@ -1527,7 +1527,7 @@ func (e *ColorFieldElement) lowerControl(b *builder, _ View, scope string, _ Lay
 			))
 		}
 		pop := Popover("popover").Label(popLabel).FocusOnOpen(true).
-			TextRole(TextRoleBody).
+			FontSize(m.fontSize).FontWeight(Regular).LineHeight(0).
 			OnDismiss(func(cx *Cx) {
 				st.open = false
 				cx.w.markDirty()

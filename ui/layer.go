@@ -291,6 +291,11 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			if root == nil {
 				clear(b.toolbars[tbStart:])
 				b.toolbars = b.toolbars[:tbStart]
+				clear(b.rangeCalendars[rcStart:])
+				b.rangeCalendars = b.rangeCalendars[:rcStart]
+				b.truncateFormLayouts(flStart)
+				clear(b.lists[listStart:])
+				b.lists = b.lists[:listStart]
 				continue
 			}
 			root.layer = L.el

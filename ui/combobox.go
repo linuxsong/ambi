@@ -303,7 +303,7 @@ func (b *builder) comboLayer(n *node, owner View) {
 	}
 	n.expanded = 2 // Publish expanded only when this frame actually shows the list.
 	th, full := b.th, n.id
-	m := b.controlMetrics(nil)
+	m := b.controlMetricsForNode(n)
 	list := Div().ID("suggestions").Column().PaddingY(4).Background(th.Surface).Border(1, th.Border).Radius(m.radius).
 		Shadow(shadowMdPreset).MaxHeight(comboRows*m.menuRowMinH+10).OverflowYScroll().Role(RoleList).Label(b.appStrings().Suggestions).
 		Enter(popupEnter).EffectOrigin(0.5, 0).

@@ -16,6 +16,7 @@ type CalendarElement struct {
 	locale             *Locale
 	firstWeekday       *time.Weekday
 	readOnly, disabled bool
+	controlSize        ControlSize
 	unavailable        func(Date) bool
 	dayContent         func(*Cx, Date, DayState) Element
 	onChange           func(*Cx, Date)
@@ -88,6 +89,16 @@ func (c *CalendarElement) ReadOnly(readOnly bool) *CalendarElement { c.readOnly 
 
 // Disabled disables all interaction.
 func (c *CalendarElement) Disabled(disabled bool) *CalendarElement { c.disabled = disabled; return c }
+
+// ControlSize sets the local control density for the calendar and its controls.
+// ControlSizeInherit restores inheritance from the enclosing ancestor.
+func (c *CalendarElement) ControlSize(size ControlSize) *CalendarElement {
+	if size > ControlSizeLarge {
+		size = ControlSizeInherit
+	}
+	c.controlSize = size
+	return c
+}
 
 // DayState describes a calendar cell passed to DayContent.
 type DayState struct {
@@ -179,6 +190,11 @@ func (c *CalendarElement) lowerControl(b *builder, owner View, scope string, dir
 		local.readOnly = true
 		c = &local
 	}
+	if c.controlSize != ControlSizeInherit {
+		prevCtx := b.ctx
+		b.ctx = b.withControlSize(c.controlSize)
+		defer func() { b.ctx = prevCtx }()
+	}
 	today := b.calendarToday(owner)
 	w, th := b.w, b.th
 	full := joinID(scope, c.id)
@@ -238,6 +254,9 @@ func (c *CalendarElement) lowerControl(b *builder, owner View, scope string, dir
 	root := Div().ID(c.id).Role(RoleGroup).Label(label).Disabled(disabled).
 		Column().Width(cellSize*7 + 16).Padding(8).Gap(4).AlignSelf(Start).
 		Background(th.Surface).TextColor(th.Text).Radius(m.radius)
+	if c.controlSize != ControlSizeInherit {
+		root.ControlSize(c.controlSize)
+	}
 	root.defaults = new(Style).applyControlBodyDefaults(m.fontSize)
 
 	pickYear := Button(calendarTitleID, title).Grow(1).MinWidth(0).

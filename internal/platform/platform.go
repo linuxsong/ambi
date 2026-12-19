@@ -1274,6 +1274,7 @@ type AXNode struct {
 	Scroller       bool
 	Checked        int8 // -1 not checkable, 0 unchecked, 1 checked, 2 mixed
 	Disabled       bool
+	ReadOnly       bool
 	Focused        bool
 	Selected       bool
 	Secure         bool // password field (role textfield); Value and ValueText are empty

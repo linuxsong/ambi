@@ -46,13 +46,21 @@ func (e *CardElement) OnClick(fn func(cx *Cx)) *CardElement {
 	return e
 }
 
-// Child appends child elements to the card.
+// Child appends child elements to the card; nil elements are skipped.
 func (e *CardElement) Child(children ...Element) *CardElement {
-	e.children = append(e.children, children...)
+	for _, c := range children {
+		if c != nil && !isNilElement(c) {
+			e.children = append(e.children, c)
+		}
+	}
 	return e
 }
 
 func (e *CardElement) lowerCard(b *builder) *DivElement {
+	if (e.onClick != nil || e.interactive) && e.id == "" {
+		b.errorf("interactive Card needs an ID")
+		return nil
+	}
 	th := b.th
 	d := &DivElement{base: e.base, onClick: e.onClick}
 	def := &Style{}
@@ -71,6 +79,7 @@ func (e *CardElement) lowerCard(b *builder) *DivElement {
 		d.defStates = stateStyles{
 			hover:    []func(*Style){func(s *Style) { s.BorderColor(th.Accent) }},
 			focus:    []func(*Style){func(s *Style) { s.BorderColor(th.Accent) }},
+			active:   []func(*Style){func(s *Style) { s.BorderColor(th.AccentActive) }},
 			disabled: []func(*Style){func(s *Style) { s.Opacity(0.5).Cursor(CursorDefault) }},
 		}
 	}

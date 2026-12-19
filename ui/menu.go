@@ -254,7 +254,10 @@ func (b *builder) addMenuLayer(n *node, ms *menuState, items []MenuItem) {
 
 func (b *builder) menuLayer(n *node, ms *menuState, items []MenuItem) deferredLayer {
 	openerID, menuID, bar := n.id, joinID(n.id, "menu"), n.menuOpener == menuOpenerBarTitle
+	prevFixedTS := b.fixedTextScale
+	b.fixedTextScale = n.ts.fixedTextScale
 	list := b.menuList(ms, menuID, items, false, bar)
+	b.fixedTextScale = prevFixedTS
 	list.Focusable()
 	list.onKeyDown = func(cx *Cx, e KeyEvent) bool {
 		w := cx.w

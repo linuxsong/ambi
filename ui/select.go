@@ -141,7 +141,14 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 			st.comp = ss
 		}
 	}
-	searching := s.searchable && st != nil && st.open && !s.disabled
+	readOnly := b.formReadOnly()
+	if readOnly && st != nil && st.open {
+		st.setOpen(false)
+		if w.focus != full && onOrIn(w.focus, full) {
+			w.setFocus(full, false)
+		}
+	}
+	searching := !readOnly && s.searchable && st != nil && st.open && !s.disabled
 	// closeList closes the list; focus inside it (the search field) returns
 	// to the trigger.
 	closeList := func(keyboard bool) {
@@ -153,63 +160,74 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 	}
 	d := &DivElement{base: s.base, focusable: true}
 	d.role = RoleComboBox
-	d.sel = &selectSpec{options: s.options, onChange: s.onChange}
-	if st != nil {
-		d.Expanded(st.open && !s.disabled)
-		d.sel.close = func() { closeList(false) }
-		d.onClick = func(cx *Cx) {
-			if st.open {
-				closeList(false)
-				return
-			}
-			st.setOpen(true)
-			w.markDirty()
-			if ss != nil {
-				ss.query, ss.active = "", s.selected
-				cx.Focus(joinID(full, "search"))
-			}
-		}
-	}
-	// Up/Down and letters change the selection directly, like a native
-	// popup button.
-	cur, n, onChange, options := s.selected, len(s.options), s.onChange, s.options
-	d.onKeyDown = func(cx *Cx, e KeyEvent) bool {
-		if cx.w.focus != full || onChange == nil || n == 0 {
-			return false // keys typed in the search field bubble here
-		}
-		var next int
-		switch {
-		case e.Mods == 0 && (e.Key == "up" || e.Key == "down"):
-			next = cur + 1
-			if e.Key == "up" {
-				next = cur - 1
-			}
-		default:
-			i, ok := cx.w.typeahead(full, e, n, cur, func(i int) string { return options[i] })
-			if !ok {
-				return false
-			}
-			next = i
-		}
-		if next >= 0 && next < n && next != cur {
-			onChange(cx, next)
-			if st != nil && st.open && !s.searchable {
-				cx.ScrollIntoView(joinID(full, "options/opt"+strconv.Itoa(next)), ScrollOptions{})
+	if readOnly {
+		d.ownAttrs().semReadOnly = true
+	} else {
+		d.sel = &selectSpec{options: s.options, onChange: s.onChange}
+		if st != nil {
+			d.Expanded(st.open && !s.disabled)
+			d.sel.close = func() { closeList(false) }
+			d.onClick = func(cx *Cx) {
+				if st.open {
+					closeList(false)
+					return
+				}
+				st.setOpen(true)
+				w.markDirty()
+				if ss != nil {
+					ss.query, ss.active = "", s.selected
+					cx.Focus(joinID(full, "search"))
+				}
 			}
 		}
-		return true
+		// Up/Down and letters change the selection directly, like a native
+		// popup button.
+		cur, n, onChange, options := s.selected, len(s.options), s.onChange, s.options
+		d.onKeyDown = func(cx *Cx, e KeyEvent) bool {
+			if cx.w.focus != full || onChange == nil || n == 0 {
+				return false // keys typed in the search field bubble here
+			}
+			var next int
+			switch {
+			case e.Mods == 0 && (e.Key == "up" || e.Key == "down"):
+				next = cur + 1
+				if e.Key == "up" {
+					next = cur - 1
+				}
+			default:
+				i, ok := cx.w.typeahead(full, e, n, cur, func(i int) string { return options[i] })
+				if !ok {
+					return false
+				}
+				next = i
+			}
+			if next >= 0 && next < n && next != cur {
+				onChange(cx, next)
+				if st != nil && st.open && !s.searchable {
+					cx.ScrollIntoView(joinID(full, "options/opt"+strconv.Itoa(next)), ScrollOptions{})
+				}
+			}
+			return true
+		}
 	}
 	invalid := s.isInvalid()
 	metrics := b.controlMetrics(&s.style)
+	cursor := CursorPointer
+	var hoverStates []func(*Style)
+	if readOnly {
+		cursor = CursorDefault
+	} else {
+		hoverStates = []func(*Style){func(s *Style) { s.Background(th.SurfaceHover) }}
+	}
 	def := &Style{}
 	def.Row().AlignItems(Center).JustifyContent(SpaceBetween).Gap(metrics.gap+2).Height(metrics.minHeight).PaddingX(metrics.selectPadX).Radius(metrics.radius).
-		Border(1, invalidBorderColor(th, invalid)).Background(th.Surface).TextColor(th.Text).applyControlBodyDefaults(metrics.fontSize).Cursor(CursorPointer).
+		Border(1, invalidBorderColor(th, invalid)).Background(th.Surface).TextColor(th.Text).applyControlBodyDefaults(metrics.fontSize).Cursor(cursor).
 		MinWidth(80)
 	th.fastTransition(def)
 	d.defaults = def
 	d.flags |= divSingleLineTextControl
 	d.defStates = inputFocusStates(th, invalid,
-		[]func(*Style){func(s *Style) { s.Background(th.SurfaceHover) }},
+		hoverStates,
 		[]func(*Style){func(s *Style) { s.Opacity(0.5).Cursor(CursorDefault) }},
 	)
 	// The value's box follows the control's start edge, while the text
@@ -233,7 +251,11 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 	} else {
 		value = (&TextElement{text: s.current()}).Truncate().MinWidth(0)
 	}
-	d.children = []Element{value, Icon(IconChevronDown).FontSize(14).TextColor(th.TextMuted).Shrink(0)}
+	if readOnly {
+		d.children = []Element{value}
+		return d
+	}
+	d.children = []Element{value, Icon(IconChevronDown).FontSize(metrics.fontSize).TextColor(th.TextMuted).Shrink(0)}
 	if st == nil || !st.open || s.disabled {
 		return d
 	}

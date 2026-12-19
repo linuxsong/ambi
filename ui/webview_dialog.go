@@ -341,10 +341,12 @@ func (b *builder) buildWebDialogs() error {
 		if w.verifying() {
 			b.tree.Reset()
 		}
-		prevTh := b.th
+		prevTh, prevCtx, prevFixedTS := b.th, b.ctx, b.fixedTextScale
 		b.th = b.f.effectiveTheme(n, prevTh)
+		b.ctx = b.withStoredControlSize(b.f.effectiveControlSize(n))
+		b.fixedTextScale = n.ts.fixedTextScale
 		card := b.build(webDialogElement(n.id, st.card, b.th, b.appStrings(), vis), n, n.owner, n.id, n.ts, false)
-		b.th = prevTh
+		b.th, b.ctx, b.fixedTextScale = prevTh, prevCtx, prevFixedTS
 		if len(b.errs) > 0 {
 			return b.errs[0]
 		}

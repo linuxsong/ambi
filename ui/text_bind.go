@@ -17,20 +17,23 @@ type fieldBoundary struct {
 // tracking and frame-end reconciliation on windowRuntime, keeping builder
 // compact and avoiding per-frame slice allocations on steady frames.
 type fieldBuildScratch struct {
-	boundaries     []fieldBoundary
-	fieldNodes     []*node
-	boundaryCache  []fieldBoundary // immutable snapshot of boundaries; cleared on stack mutations
-	formLayouts    []formLayoutTask
-	inDynamicLower bool
+	boundaries        []fieldBoundary
+	fieldNodes        []*node
+	boundaryCache     []fieldBoundary // immutable snapshot of boundaries; cleared on stack mutations
+	formLayouts       []formLayoutTask
+	outerControlSizes []elemOuterControlSize
+	inDynamicLower    bool
 }
 
 func (s *fieldBuildScratch) reset() {
 	clear(s.boundaries)
 	clear(s.fieldNodes)
 	clear(s.formLayouts)
+	clear(s.outerControlSizes)
 	s.boundaries = s.boundaries[:0]
 	s.fieldNodes = s.fieldNodes[:0]
 	s.formLayouts = s.formLayouts[:0]
+	s.outerControlSizes = s.outerControlSizes[:0]
 	s.boundaryCache = nil
 	s.inDynamicLower = false
 }

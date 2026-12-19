@@ -373,13 +373,15 @@ func (b *builder) completionLayer(n *node, owner View) {
 		return
 	}
 	th := b.th
+	m := b.controlMetricsForNode(n)
+	rowH := m.completionRowMinH
 	id := n.id
 	key, result := completionID{id, st.edit.epoch, c.seq}, c.result
 	custom := n.tf.editor.completionRow
 	cx := b.buildNodeContext(n)
 	list := Div().ID("completions").Column().PaddingY(completionPadding).Background(th.Surface).Border(1, th.Border).
-		Radius(th.Radius).Shadow(shadowMdPreset).MinWidth(180).MaxWidth(480).
-		MaxHeight(completionRows*completionRowH + 2*completionPadding + 2).OverflowYScroll().
+		Radius(m.radius).Shadow(shadowMdPreset).MinWidth(180).MaxWidth(480).
+		MaxHeight(completionRows*rowH + 2*completionPadding + 2).OverflowYScroll().
 		Role(RoleList).Label(b.appStrings().Completions)
 	if c.stale {
 		list.Opacity(0.6)
@@ -405,7 +407,7 @@ func (b *builder) completionLayer(n *node, owner View) {
 	}
 	for i, it := range c.items {
 		i := i
-		row := Div().ID(strconv.Itoa(i)).PaddingX(8).MinHeight(completionRowH).Shrink(0).
+		row := Div().ID(strconv.Itoa(i)).PaddingX(m.fieldPadX).MinHeight(rowH).Shrink(0).
 			Role(RoleRow).Label(it.Label).Selected(i == c.sel).Cursor(CursorPointer).
 			HoverStyle(func(s *Style) { s.Background(th.SurfaceHover) }).
 			OnClick(func(*Cx) {
@@ -431,14 +433,14 @@ func (b *builder) completionLayer(n *node, owner View) {
 	content := Div().Row().AlignItems(Start).Gap(4).Child(list)
 	if c.sel >= 0 && c.items[c.sel].Info != nil {
 		content.Child(Div().ID("completion-info").Column().Padding(10).Background(th.Surface).Border(1, th.Border).
-			Radius(th.Radius).Shadow(shadowMdPreset).MaxWidth(360).localChild(verifyValue(w, "completion info:"+id, c.items[c.sel].Info)))
+			Radius(m.radius).Shadow(shadowMdPreset).MaxWidth(360).localChild(verifyValue(w, "completion info:"+id, c.items[c.sel].Info)))
 	}
 	layer := Anchored(content).Gap(2).OnDismiss(func(*Cx) {
 		if n, ed := w.requestEditor(key); ed != nil {
 			w.closeCompletion(n, ed)
 		}
 	})
-	ts := textStyle{color: th.Text, size: th.FontSize, weight: Regular, family: th.FontFamily.id, layoutDirection: n.ts.layoutDirection, lang: n.ts.lang, fixedTextScale: n.ts.fixedTextScale}
+	ts := textStyle{color: th.Text, size: m.fontSize, weight: Regular, family: th.FontFamily.id, layoutDirection: n.ts.layoutDirection, lang: n.ts.lang, fixedTextScale: n.ts.fixedTextScale}
 	b.deferLayer(deferredLayer{el: layer, anchor: n, owner: owner, scope: n.id, ts: ts, atCaret: true})
 }
 

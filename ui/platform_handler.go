@@ -726,7 +726,7 @@ func (h *platformHandler) axActionBody(id, action string) {
 		} else if n.kind == kindTextField && n.tf.number != nil && !n.tf.readOnly {
 			w.dismissFrom(n)
 			w.numberStep(n, float64(steps))
-		} else if sp := n.slider; sp != nil {
+		} else if sp := n.slider; sp != nil && sp.set != nil && (n.attrs == nil || !n.attrs.semReadOnly) {
 			w.dismissFrom(n)
 			sp.set(w.nodeContext(n), float32(steps), true)
 			w.afterHandler(n.owner, causeEvent, n.id)

@@ -569,23 +569,28 @@ func (b *builder) enqueueOpenToolbarOverflowLayers(start, layerStart int) {
 		items = expandMenuItems(items, menuID, menuExpandPopup, true, func(err error) {
 			b.f.reportErrs = append(b.f.reportErrs, err)
 		})
-		prevTh, prevCtx := b.th, b.ctx
+		prevTh, prevCtx, prevFixedTS := b.th, b.ctx, b.fixedTextScale
 		layerTh := b.f.effectiveTheme(moreNode, prevTh)
 		if slot >= 0 {
 			if b.layers[slot].theme != nil {
 				layerTh = b.layers[slot].theme
 			}
 			b.ctx = b.layers[slot].ctx
+		} else {
+			b.ctx = b.withStoredControlSize(b.f.effectiveControlSize(moreNode))
 		}
 		b.th = layerTh
+		b.fixedTextScale = moreNode.ts.fixedTextScale
 		dl := b.menuLayer(moreNode, ms, items)
-		b.th, b.ctx = prevTh, prevCtx
 		end := slot
 		if slot >= 0 {
 			dl.ctx, dl.theme = b.layers[slot].ctx, b.layers[slot].theme
 			dl.setDeclScope(b.layers[slot].declScope())
 		} else {
 			dl.ctx, dl.theme = b.withTheme(layerTh), layerTh
+		}
+		b.th, b.ctx, b.fixedTextScale = prevTh, prevCtx, prevFixedTS
+		if slot < 0 {
 			end = len(b.layers)
 			b.deferFrameworkLayer(dl)
 			dl = b.layers[end]

@@ -7,22 +7,25 @@ const defaultFormLabelWidth float32 = 120
 // controlMetrics holds density-derived default dimensions for built-in controls
 // under a resolved Theme, ControlSize, and TextScale.
 type controlMetrics struct {
-	baseHeight       float32
-	minHeight        float32
-	fontSize         float32
-	buttonPadX       float32
-	subtlePadX       float32
-	fieldPadX        float32
-	selectPadX       float32
-	gap              float32
-	radius           float32
-	checkboxSize     float32
-	switchWidth      float32
-	switchHeight     float32
-	checkboxMinH     float32
-	menuRowMinH      float32
-	calendarCellSize float32
-	scale            float32
+	baseHeight        float32
+	minHeight         float32
+	fontSize          float32
+	buttonPadX        float32
+	subtlePadX        float32
+	fieldPadX         float32
+	selectPadX        float32
+	gap               float32
+	radius            float32
+	checkboxSize      float32
+	switchWidth       float32
+	switchHeight      float32
+	sliderKnob        float32
+	sliderCross       float32
+	checkboxMinH      float32
+	menuRowMinH       float32
+	completionRowMinH float32
+	calendarCellSize  float32
+	scale             float32
 }
 
 func roundControlPx(v float32) float32 {
@@ -37,16 +40,16 @@ func effectiveMetrics(th *Theme, sz ControlSize, textScale float32) controlMetri
 		th = LightTheme()
 	}
 	baseH := th.ControlHeight
-	if !(baseH > 0) || nan(baseH) || math.IsInf(float64(baseH), 0) {
+	if !(baseH > 0) || !finite(baseH) {
 		baseH = 30
 	}
 	baseFont := resolveThemeFontSize(th)
 	baseRadius := th.Radius
-	if baseRadius < 0 || nan(baseRadius) || math.IsInf(float64(baseRadius), 0) {
+	if baseRadius < 0 || !finite(baseRadius) {
 		baseRadius = 0
 	}
 	scale := float32(1)
-	if textScale > 1 && !nan(textScale) && !math.IsInf(float64(textScale), 0) {
+	if textScale > 1 && finite(textScale) {
 		scale = textScale
 	}
 	var m controlMetrics
@@ -68,8 +71,11 @@ func effectiveMetrics(th *Theme, sz ControlSize, textScale float32) controlMetri
 		m.checkboxSize = 14
 		m.switchWidth = 28
 		m.switchHeight = 16
+		m.sliderKnob = 14
+		m.sliderCross = 18
 		m.checkboxMinH = roundControlPx(18 * scale)
 		m.menuRowMinH = roundControlPx(24 * scale)
+		m.completionRowMinH = roundControlPx(20 * scale)
 		m.calendarCellSize = roundControlPx(max(m.baseHeight, 24) * scale)
 	case ControlSizeLarge:
 		m.baseHeight = baseH + 8
@@ -83,8 +89,11 @@ func effectiveMetrics(th *Theme, sz ControlSize, textScale float32) controlMetri
 		m.checkboxSize = 18
 		m.switchWidth = 36
 		m.switchHeight = 20
+		m.sliderKnob = 18
+		m.sliderCross = 24
 		m.checkboxMinH = roundControlPx(24 * scale)
 		m.menuRowMinH = roundControlPx(34 * scale)
+		m.completionRowMinH = roundControlPx(30 * scale)
 		m.calendarCellSize = roundControlPx(max(m.baseHeight, 38) * scale)
 	default: // ControlSizeInherit, ControlSizeRegular
 		m.baseHeight = baseH
@@ -98,8 +107,11 @@ func effectiveMetrics(th *Theme, sz ControlSize, textScale float32) controlMetri
 		m.checkboxSize = 16
 		m.switchWidth = 32
 		m.switchHeight = 18
+		m.sliderKnob = 16
+		m.sliderCross = 20
 		m.checkboxMinH = roundControlPx(20 * scale)
 		m.menuRowMinH = roundControlPx(28 * scale)
+		m.completionRowMinH = roundControlPx(completionRowH * scale)
 		m.calendarCellSize = roundControlPx(max(m.baseHeight, 30) * scale)
 	}
 	m.minHeight = roundControlPx(m.baseHeight * scale)
@@ -111,6 +123,33 @@ func (b *builder) controlMetrics(s *Style) controlMetrics {
 		return effectiveMetrics(nil, s.controlSizeValue(), 1)
 	}
 	return effectiveMetrics(b.th, b.resolveControlSize(s), b.controlHeightScale(s))
+}
+
+func (b *builder) controlMetricsForNode(n *node) controlMetrics {
+	if b == nil {
+		return effectiveMetrics(nil, ControlSizeRegular, 1)
+	}
+	prevFixed := b.fixedTextScale
+	if n != nil {
+		b.fixedTextScale = n.ts.fixedTextScale
+	}
+	m := b.controlMetrics(nil)
+	b.fixedTextScale = prevFixed
+	return m
+}
+
+// effectiveControlSize resolves the inherited ControlSize for n by walking its
+// logical ancestor chain, mirroring effectiveTheme for late-built popups.
+func (f *frame) effectiveControlSize(n *node) ControlSize {
+	if f == nil {
+		return ControlSizeInherit
+	}
+	for cur := n; cur != nil; cur = f.parent(cur) {
+		if sz := cur.style.controlSizeValue(); sz != ControlSizeInherit {
+			return sz
+		}
+	}
+	return ControlSizeInherit
 }
 
 func normalizeStoredControlSize(sz ControlSize) ControlSize {
@@ -212,10 +251,7 @@ func normalizeBuildContext(next buildContext, sc *buildContextSet) *buildContext
 	return new(next)
 }
 
-func (b *builder) withControlSize(sz ControlSize) *buildContext {
-	if sz == ControlSizeInherit {
-		return b.ctx
-	}
+func (b *builder) withStoredControlSize(sz ControlSize) *buildContext {
 	stored := normalizeStoredControlSize(sz)
 	var cur ControlSize
 	if b.ctx != nil {
@@ -235,12 +271,19 @@ func (b *builder) withControlSize(sz ControlSize) *buildContext {
 	return normalizeBuildContext(next, sc)
 }
 
+func (b *builder) withControlSize(sz ControlSize) *buildContext {
+	if sz == ControlSizeInherit {
+		return b.ctx
+	}
+	return b.withStoredControlSize(sz)
+}
+
 func (b *builder) withFormContext(layout FormLayout, labelWidth float32, readOnly bool) *buildContext {
 	if layout != FormLayoutHorizontal {
 		layout = FormLayoutVertical
 	}
 	storedWidth := float32(0)
-	if layout == FormLayoutHorizontal && labelWidth > 0 && !nan(labelWidth) && !math.IsInf(float64(labelWidth), 0) && labelWidth != defaultFormLabelWidth {
+	if layout == FormLayoutHorizontal && labelWidth > 0 && finite(labelWidth) && labelWidth != defaultFormLabelWidth {
 		storedWidth = labelWidth
 	}
 	var curLayout FormLayout
@@ -273,17 +316,62 @@ func (b *builder) withoutFormContext() *buildContext {
 	return b.withFormContext(FormLayoutVertical, 0, false)
 }
 
+type elemOuterControlSize struct {
+	parent   *node
+	outer    ControlSize
+	consumed bool
+}
+
 // pushElementControlSize applies an explicit ControlSize declared on a
-// non-Div element before lowering it so derived children and layers inherit it.
-func (b *builder) pushElementControlSize(el Element) (*buildContext, bool) {
-	if _, isDiv := el.(*DivElement); isDiv {
+// non-container element before lowering it so derived children and layers
+// inherit it, while recording the enclosing density so active state styles
+// resetting ControlSize back to ControlSizeInherit restore the ancestor value.
+func (b *builder) pushElementControlSize(el Element, parent *node) (*buildContext, bool) {
+	switch el.(type) {
+	case *DivElement, *FormElement, *GroupBoxElement, *CardElement:
 		return b.ctx, false
 	}
 	bo, ok := el.(baseOf)
 	if !ok || isNilElement(el) {
 		return b.ctx, false
 	}
-	return b.pushStyleControlSize(&bo.baseRef().style)
+	prev, pushed := b.pushStyleControlSize(&bo.baseRef().style)
+	if !pushed {
+		return prev, false
+	}
+	var outer ControlSize
+	if prev != nil {
+		outer = prev.controlSize
+	}
+	s := b.fieldScratch()
+	s.outerControlSizes = append(s.outerControlSizes, elemOuterControlSize{parent: parent, outer: outer})
+	return prev, true
+}
+
+func (b *builder) popElementControlSize(prev *buildContext) {
+	b.ctx = prev
+	if b.fields != nil && len(b.fields.outerControlSizes) > 0 {
+		last := len(b.fields.outerControlSizes) - 1
+		b.fields.outerControlSizes[last] = elemOuterControlSize{}
+		b.fields.outerControlSizes = b.fields.outerControlSizes[:last]
+	}
+}
+
+func (b *builder) applyContainerControlSize(parent *node, s *Style) (*buildContext, bool) {
+	if b.fields == nil || len(b.fields.outerControlSizes) == 0 {
+		return b.pushStyleControlSize(s)
+	}
+	top := &b.fields.outerControlSizes[len(b.fields.outerControlSizes)-1]
+	if top.consumed || top.parent != parent {
+		return b.pushStyleControlSize(s)
+	}
+	top.consumed = true
+	if s.controlSizeValue() != ControlSizeInherit {
+		return b.pushStyleControlSize(s)
+	}
+	prev := b.ctx
+	b.ctx = b.withStoredControlSize(top.outer)
+	return prev, b.ctx != prev
 }
 
 func (b *builder) pushStyleControlSize(s *Style) (*buildContext, bool) {

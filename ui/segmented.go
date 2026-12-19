@@ -157,13 +157,16 @@ var (
 	segDisabledInheritedStyles = []func(*Style){func(s *Style) { s.Cursor(CursorDefault) }}
 )
 
-func (s *SegmentedElement) lowerSegmentedMetrics(th *Theme, inherited bool, m controlMetrics) *DivElement {
+func (s *SegmentedElement) lowerSegmentedMetrics(th *Theme, inherited, readOnly bool, m controlMetrics) *DivElement {
 	d := &DivElement{base: s.base}
 	if s.multi {
 		d.role = RoleGroup
 		d.ownAttrs().roving = rovingAttrGroup
 	} else {
 		d.role = RoleRadioGroup
+	}
+	if readOnly {
+		d.ownAttrs().semReadOnly = true
 	}
 	def := &Style{}
 	def.Row().AlignItems(Stretch).Gap(2).Padding(2).Shrink(0).Height(m.minHeight).
@@ -194,6 +197,10 @@ func (s *SegmentedElement) lowerSegmentedMetrics(th *Theme, inherited bool, m co
 
 	hover := []func(*Style){func(s *Style) { s.Background(th.SurfaceHover) }}
 	selected, onSelect, onToggle := s.selected, s.onSelect, s.onToggle
+	segCursor := CursorPointer
+	if readOnly {
+		segCursor = CursorDefault
+	}
 	for _, o := range s.options {
 		key := o.key
 		label := o.title
@@ -204,7 +211,7 @@ func (s *SegmentedElement) lowerSegmentedMetrics(th *Theme, inherited bool, m co
 		}
 		iconOnly := o.icon != nil && o.title == ""
 		seg := Div().ID(key).Row().AlignItems(Center).JustifyContent(Center).Shrink(0).
-			Radius(th.RadiusSmall).Cursor(CursorPointer).Label(label)
+			Radius(th.RadiusSmall).Cursor(segCursor).Label(label)
 		if iconOnly {
 			seg.PaddingX(m.gap).MinWidth(m.baseHeight)
 		} else {
@@ -233,11 +240,14 @@ func (s *SegmentedElement) lowerSegmentedMetrics(th *Theme, inherited bool, m co
 		}
 		seg.focusable, seg.presentational = true, true
 		seg.checkState = 1
+		if readOnly {
+			seg.ownAttrs().semReadOnly = true
+		}
 		var isSelected bool
 		if s.multi {
 			seg.role = RoleButton
 			isSelected = active[key]
-			if onToggle != nil && !segDisabled {
+			if onToggle != nil && !segDisabled && !readOnly {
 				// Read-only snapshot keeps nodeBuild immutable when an Observed/Memo view refuses an update.
 				cur := isSelected
 				canTurnOff := allowEmpty || len(active) > 1
@@ -251,7 +261,7 @@ func (s *SegmentedElement) lowerSegmentedMetrics(th *Theme, inherited bool, m co
 		} else {
 			seg.role = RoleRadio
 			isSelected = key == selected
-			if onSelect != nil && !segDisabled {
+			if onSelect != nil && !segDisabled && !readOnly {
 				seg.onClick = func(cx *Cx) {
 					if key != selected {
 						onSelect(cx, key)
@@ -263,7 +273,7 @@ func (s *SegmentedElement) lowerSegmentedMetrics(th *Theme, inherited bool, m co
 		if isSelected {
 			seg.checkState = 2
 			seg.Background(th.AccentFill).TextColor(th.AccentText)
-		} else if !segDisabled {
+		} else if !segDisabled && !readOnly {
 			seg.defStates.hover = hover
 		}
 

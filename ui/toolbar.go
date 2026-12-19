@@ -366,7 +366,10 @@ func (b *builder) buildToolbarItemNode(el Element, parent *node, owner View, sco
 
 func (b *builder) appendToolbarOverflowButton(tbNode *node, owner View, scope string, ts textStyle, disabled bool, moreLabel string) {
 	btnEl := Button("overflow", "").Icon(IconMore).Label(moreLabel)
-	d := btnEl.lowerButton(b.th, true)
+	prevFixedTS := b.fixedTextScale
+	b.fixedTextScale = ts.fixedTextScale
+	d := btnEl.lowerButtonMetrics(b.th, true, b.controlMetrics(&btnEl.style))
+	b.fixedTextScale = prevFixedTS
 
 	prevInItem := b.inToolbarItem
 	b.inToolbarItem = true

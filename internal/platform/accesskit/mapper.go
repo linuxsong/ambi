@@ -441,7 +441,7 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 		n.value = n.label
 	}
 	if m.textFields != nil && n.role == roleEditableComboBox {
-		n.readOnly = !hasAction(source, "set_value")
+		n.readOnly = source.ReadOnly || !hasAction(source, "set_value")
 		// Install text editing actions with the focused snapshot.
 		n.actions = slices.DeleteFunc(n.actions, func(a action) bool { return a == actionSetValue })
 	}

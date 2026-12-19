@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func TestControlSizeBitLayoutAndZeroBloat(t *testing.T) {
@@ -134,17 +136,17 @@ func TestControlSizeTiersAndStandardControls(t *testing.T) {
 				}
 				for _, id := range []string{"root/df", "root/tm", "root/drf"} {
 					n := f.byID.get(id)
-					if n.bounds.Height < tc.height || n.ts.size != tc.font {
-						t.Errorf("%s: h=%g font=%g, want h>=%g font=%g", id, n.bounds.Height, n.ts.size, tc.height, tc.font)
+					if n.bounds.Height != tc.height || n.ts.size != tc.font {
+						t.Errorf("%s: h=%g font=%g, want h=%g font=%g", id, n.bounds.Height, n.ts.size, tc.height, tc.font)
 					}
 				}
 				tabs := f.byID.get("root/tabs")
-				if tabs.bounds.Height < tc.height+2 || tabs.ts.size != tc.font {
-					t.Errorf("tabs: h=%g font=%g, want h>=%g font=%g", tabs.bounds.Height, tabs.ts.size, tc.height+2, tc.font)
+				if tabs.bounds.Height != tc.height+2 || tabs.ts.size != tc.font {
+					t.Errorf("tabs: h=%g font=%g, want h=%g font=%g", tabs.bounds.Height, tabs.ts.size, tc.height+2, tc.font)
 				}
 				discTitle := f.byID.get("root/disc/title")
-				if discTitle.bounds.Height < tc.height || discTitle.ts.size != tc.font {
-					t.Errorf("disclosure title: h=%g font=%g, want h>=%g font=%g", discTitle.bounds.Height, discTitle.ts.size, tc.height, tc.font)
+				if discTitle.bounds.Height != tc.height || discTitle.ts.size != tc.font {
+					t.Errorf("disclosure title: h=%g font=%g, want h=%g font=%g", discTitle.bounds.Height, discTitle.ts.size, tc.height, tc.font)
 				}
 				chk := f.byID.get("root/chk")
 				if chk.ts.size != tc.font || chk.children[0].bounds.Width != tc.cbSize || chk.children[0].bounds.Height != tc.cbSize {
@@ -545,6 +547,7 @@ func TestControlSizeStylegenCoverage(t *testing.T) {
 		&TabsElement{},
 		&DisclosureElement{},
 		&FieldElement{},
+		&CalendarElement{},
 		&FormElement{},
 		&GroupBoxElement{},
 		&CardElement{},
@@ -558,6 +561,461 @@ func TestControlSizeStylegenCoverage(t *testing.T) {
 		}
 		if m.Type.NumIn() != 2 || m.Type.In(1) != wantSig.In(0) || m.Type.NumOut() != 1 || m.Type.Out(0) != rt {
 			t.Errorf("%s.ControlSize signature = %s, want func(ControlSize) %s", rt, m.Type, rt)
+		}
+	}
+}
+
+func TestControlSizeHoverInheritRestoresAncestor(t *testing.T) {
+	gbDisabled := false
+	root := newView(func(cx *Cx) Element {
+		return Div().ID("root").Column().Gap(8).ControlSize(ControlSizeCompact).Child(
+			Form("frm").ControlSize(ControlSizeLarge).
+				HoverStyle(func(s *Style) { s.ControlSize(ControlSizeInherit) }).
+				Child(Button("frm-btn", "FormBtn")),
+			Div().ID("gb-host").Disabled(gbDisabled).Child(
+				GroupBox("GB").ControlSize(ControlSizeLarge).
+					DisabledStyle(func(s *Style) { s.ControlSize(ControlSizeInherit) }).
+					Child(Button("gb-btn", "GBBtn")),
+			),
+			Card().ID("crd").ControlSize(ControlSizeLarge).
+				HoverStyle(func(s *Style) { s.ControlSize(ControlSizeInherit) }).
+				Child(Button("crd-btn", "CardBtn")),
+			RadioGroup("rg", 0).ControlSize(ControlSizeLarge).
+				HoverStyle(func(s *Style) { s.ControlSize(ControlSizeInherit) }).
+				Child(Radio("r0", 0).Text("Choice")),
+		)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 480, Height: 600, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	checkBtn := func(id string, wantH, wantFont float32) {
+		t.Helper()
+		n := presentedNode(h, id)
+		if n == nil || n.bounds.Height != wantH || n.ts.size != wantFont {
+			t.Fatalf("%s = %+v, want h=%g font=%g", id, n, wantH, wantFont)
+		}
+	}
+	checkRadio := func(wantDot, wantFont float32) {
+		t.Helper()
+		var gotDot, gotFont float32
+		var rgSz ControlSize
+		var rgHov bool
+		h.do(func() {
+			f := h.w.presented
+			if rg := f.byID.get("root/rg"); rg != nil {
+				rgSz = rg.style.controlSizeValue()
+			}
+			if st := h.w.states["root/rg"]; st != nil {
+				rgHov = st.hovered
+			}
+			r := f.byID.get("root/rg/r0")
+			if r != nil && len(r.children) > 0 {
+				gotDot, gotFont = r.children[0].bounds.Width, r.ts.size
+			}
+		})
+		if gotDot != wantDot || gotFont != wantFont {
+			t.Fatalf("radio dot=%g font=%g (rgSz=%v rgHov=%v), want %g/%g", gotDot, gotFont, rgSz, rgHov, wantDot, wantFont)
+		}
+	}
+
+	// Initially all four containers override outer Compact to Large.
+	checkBtn("root/frm/frm-btn", 38, 15)
+	checkBtn("root/gb-host/gb-btn", 38, 15)
+	checkBtn("root/crd/crd-btn", 38, 15)
+	checkRadio(18, 15)
+
+	// Hovering Form resets ControlSize back to outer Compact.
+	must(t, h.Hover("root/frm"))
+	noErrors(t, h)
+	checkBtn("root/frm/frm-btn", 24, 12)
+	h.HoverAt(479, 599)
+	noErrors(t, h)
+	checkBtn("root/frm/frm-btn", 38, 15)
+
+	// Active DisabledStyle on GroupBox (which has no ID) resets ControlSize back to outer Compact.
+	update(h, root, func() { gbDisabled = true })
+	noErrors(t, h)
+	checkBtn("root/gb-host/gb-btn", 24, 12)
+
+	// Hovering Card resets ControlSize back to outer Compact.
+	must(t, h.Hover("root/crd"))
+	noErrors(t, h)
+	checkBtn("root/crd/crd-btn", 24, 12)
+	h.HoverAt(479, 599)
+	noErrors(t, h)
+	checkBtn("root/crd/crd-btn", 38, 15)
+
+	// Hovering RadioGroup resets ControlSize back to outer Compact.
+	must(t, h.Hover("root/rg"))
+	noErrors(t, h)
+	checkRadio(14, 12)
+}
+
+func TestControlSizeCalendarAndRangeCalendar(t *testing.T) {
+	cases := []struct {
+		name   string
+		size   ControlSize
+		navH   float32
+		cell   float32
+		font   float32
+		radius float32
+	}{
+		{"compact", ControlSizeCompact, 24, 24, 12, 4},
+		{"regular", ControlSizeRegular, 30, 30, 14, 6},
+		{"large", ControlSizeLarge, 38, 38, 15, 8},
+	}
+	day := DateOf(2026, time.December, 15)
+	rng := DateRange{Start: DateOf(2026, time.December, 5), End: DateOf(2026, time.December, 12)}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newView(func(cx *Cx) Element {
+				return Div().ID("root").Column().Gap(8).Child(
+					Calendar("cal", day).ControlSize(tc.size),
+					RangeCalendar("rc", rng).Months(1).ControlSize(tc.size),
+				)
+			})
+			h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 760, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+			h.do(func() {
+				f := h.w.presented
+				cal := f.byID.get("root/cal")
+				calPrev := f.byID.get("root/cal/previous")
+				calMonth := f.byID.get("root/cal/month")
+				calDay := f.byID.get("root/cal/grid/2026-12-15")
+				if cal.style.radii[0] != tc.radius || cal.ts.size != tc.font {
+					t.Errorf("Calendar root r=%g font=%g, want %g/%g", cal.style.radii[0], cal.ts.size, tc.radius, tc.font)
+				}
+				if calPrev.bounds.Height != tc.navH || calPrev.bounds.Width != tc.cell {
+					t.Errorf("Calendar prev = %gx%g, want %gx%g", calPrev.bounds.Width, calPrev.bounds.Height, tc.cell, tc.navH)
+				}
+				if calMonth.bounds.Height != tc.navH || calMonth.ts.size != tc.font {
+					t.Errorf("Calendar month h=%g font=%g, want %g/%g", calMonth.bounds.Height, calMonth.ts.size, tc.navH, tc.font)
+				}
+				if calDay.bounds.Width != tc.cell || calDay.bounds.Height != tc.cell {
+					t.Errorf("Calendar day cell = %gx%g, want %gx%g", calDay.bounds.Width, calDay.bounds.Height, tc.cell, tc.cell)
+				}
+				rc := f.byID.get("root/rc")
+				rcPrev := f.byID.get("root/rc/previous")
+				rcMonth := f.byID.get("root/rc/month")
+				rcDay := f.byID.get("root/rc/grid/2026-12-05")
+				if rc.style.radii[0] != tc.radius || rc.ts.size != tc.font {
+					t.Errorf("RangeCalendar root r=%g font=%g, want %g/%g", rc.style.radii[0], rc.ts.size, tc.radius, tc.font)
+				}
+				if rcPrev.bounds.Height != tc.navH || rcPrev.bounds.Width != tc.cell {
+					t.Errorf("RangeCalendar prev = %gx%g, want %gx%g", rcPrev.bounds.Width, rcPrev.bounds.Height, tc.cell, tc.navH)
+				}
+				if rcMonth.bounds.Height != tc.navH || rcMonth.ts.size != tc.font {
+					t.Errorf("RangeCalendar month h=%g font=%g, want %g/%g", rcMonth.bounds.Height, rcMonth.ts.size, tc.navH, tc.font)
+				}
+				if rcDay.bounds.Width != tc.cell || rcDay.bounds.Height != tc.cell {
+					t.Errorf("RangeCalendar day cell = %gx%g, want %gx%g", rcDay.bounds.Width, rcDay.bounds.Height, tc.cell, tc.cell)
+				}
+			})
+		})
+	}
+}
+
+func TestControlSizeSliderAndRangeSliderGeometryAndDrag(t *testing.T) {
+	cases := []struct {
+		name  string
+		size  ControlSize
+		knob  float32
+		cross float32
+	}{
+		{"compact", ControlSizeCompact, 14, 18},
+		{"regular", ControlSizeRegular, 16, 20},
+		{"large", ControlSizeLarge, 18, 24},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			val := float32(25)
+			start, end := float32(20), float32(80)
+			v := newView(func(cx *Cx) Element {
+				return Div().ID("root").Column().Gap(12).Padding(10).ControlSize(tc.size).Child(
+					Slider("sld", val, 0, 100).Width(200+tc.knob).OnChange(func(_ *Cx, x float32) { val = x }),
+					RangeSlider("rs", start, end, 0, 100).Width(200+tc.knob).OnChange(func(_ *Cx, a, b float32) { start, end = a, b }),
+				)
+			})
+			h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 200, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+
+			var sldRect, rsRect Rect
+			h.do(func() {
+				f := h.w.presented
+				sld := f.byID.get("root/sld")
+				sldRect = sld.bounds
+				knob := sld.children[1]
+				if sld.bounds.Height != tc.cross || knob.bounds.Width != tc.knob || knob.bounds.Height != tc.knob {
+					t.Errorf("Slider cross=%g knob=%gx%g, want %g / %gx%g", sld.bounds.Height, knob.bounds.Width, knob.bounds.Height, tc.cross, tc.knob, tc.knob)
+				}
+				rs := f.byID.get("root/rs")
+				rsRect = rs.bounds
+				stThumb := f.byID.get("root/rs/start")
+				enThumb := f.byID.get("root/rs/end")
+				if rs.bounds.Height != tc.cross || stThumb.bounds.Width != tc.knob || enThumb.bounds.Width != tc.knob {
+					t.Errorf("RangeSlider cross=%g thumbs=%g/%g, want %g / %g", rs.bounds.Height, stThumb.bounds.Width, enThumb.bounds.Width, tc.cross, tc.knob)
+				}
+				if enThumb.style.margin[3] != -tc.knob {
+					t.Errorf("RangeSlider end thumb marginStart=%g, want %g", enThumb.style.margin[3], -tc.knob)
+				}
+			})
+
+			// Drag Slider to 0%, 50%, 100% along track span = 200.
+			dragSliderTo := func(r Rect, frac float32) {
+				x := r.X + tc.knob/2 + frac*200
+				y := r.Y + r.Height/2
+				h.do(func() {
+					h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x, Y: y, Button: platform.ButtonLeft, Clicks: 1})
+					h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: x, Y: y, Button: platform.ButtonLeft, Clicks: 1})
+				})
+			}
+			for _, want := range []float32{0, 50, 100} {
+				dragSliderTo(sldRect, want/100)
+				if absDiff(val, want) > 0.5 {
+					t.Fatalf("Slider drag to %g%% got %g", want, val)
+				}
+			}
+
+			// Drag RangeSlider start thumb to 0% and end thumb to 100%.
+			dragSliderTo(rsRect, 0)
+			if absDiff(start, 0) > 0.5 {
+				t.Fatalf("RangeSlider start drag to 0%% got %g", start)
+			}
+			dragSliderTo(rsRect, 1)
+			if absDiff(end, 100) > 0.5 {
+				t.Fatalf("RangeSlider end drag to 100%% got %g", end)
+			}
+		})
+	}
+}
+
+func TestControlSizePopupsTextScaleFixedAndTextRoleIsolation(t *testing.T) {
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("root").Column().Gap(6).ControlSize(ControlSizeCompact).TextScaleFixed(true).Child(
+			Combobox("combo", "a", []string{"alpha", "apricot"}),
+			Button("menu-btn", "Menu").Menu(MenuItem{ID: "m1", Title: "Item 1"}),
+			Editor("ed", "hi").Height(60).Complete(func(_ *Cx, r *CompletionRequest) {
+				r.Show([]Completion{{Label: "hello"}})
+			}),
+			Text("clickable text").ID("txt-menu").AlignSelf(Start).Selectable().Menu(func(*Cx) []MenuItem {
+				return []MenuItem{{ID: "tm1", Title: "Copy"}}
+			}),
+			Text("selectable text").ID("txt-sel").Selectable(),
+			Toolbar("tb").Width(90).Child(
+				Button("tb1", "Long One"),
+				Button("tb2", "Long Two"),
+			),
+			WebView("wv").Size(160).URL("https://example.com"),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 720, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+	h.SetSystemPreferences(SystemPreferences{TextScale: 2.0, FullKeyboardAccess: true, CaretBlinkInterval: 530 * time.Millisecond})
+	noErrors(t, h)
+
+	// 1. Combobox suggestion row stays Compact (24px, not 48px).
+	h.Focus("root/combo")
+	h.Press("down")
+	noErrors(t, h)
+	if n := presentedNode(h, "root/combo/suggestions/0"); n == nil || n.bounds.Height != 24 {
+		t.Fatalf("TextScaleFixed Combobox row = %+v, want h=24", n)
+	}
+	h.Press("escape")
+
+	// 2. Button.Menu popup row stays Compact (24px).
+	must(t, h.Click("root/menu-btn"))
+	noErrors(t, h)
+	if n := presentedNode(h, "root/menu-btn/menu/m1"); n == nil || n.bounds.Height != 24 {
+		t.Fatalf("TextScaleFixed Button.Menu item = %+v, want h=24", n)
+	}
+	h.Press("escape")
+
+	// 3. Editor completion row stays Compact (20px, font 12).
+	h.Focus("root/ed")
+	noErrors(t, h)
+	if n := presentedNode(h, "root/ed/completions/0"); n == nil || n.bounds.Height != 20 || n.ts.size != 12 {
+		t.Fatalf("TextScaleFixed Editor completion row = %+v, want h=20 font=12", n)
+	}
+	h.Press("escape")
+
+	// 4. Text.Menu popup row stays Compact (24px).
+	must(t, h.Click("root/txt-menu"))
+	h.Advance(platform.DefaultDoubleClickInterval + time.Millisecond)
+	noErrors(t, h)
+	if n := presentedNode(h, "root/txt-menu/menu/tm1"); n == nil || n.bounds.Height != 24 {
+		t.Fatalf("TextScaleFixed Text.Menu item = %+v, want h=24", n)
+	}
+	h.Press("escape")
+
+	// 5. Built-in selectable text context menu inherits Compact + TextScaleFixed (24px).
+	var selCenter Point
+	h.do(func() {
+		selCenter = h.w.presented.byID.get("root/txt-sel").bounds.Center()
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: selCenter.X, Y: selCenter.Y, Button: platform.ButtonRight, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: selCenter.X, Y: selCenter.Y, Button: platform.ButtonRight, Clicks: 1})
+	})
+	noErrors(t, h)
+	h.do(func() {
+		menu := h.w.presented.byID.get("root/txt-sel/menu")
+		if menu == nil || len(menu.children) == 0 || menu.children[0].bounds.Height != 24 || menu.ts.size != 12 {
+			t.Errorf("TextScaleFixed selectable text menu = %+v, want item h=24 font=12", menu)
+		}
+	})
+	h.Press("escape")
+
+	// 6. Toolbar overflow button and menu inherit Compact + TextScaleFixed (24px).
+	if ovBtn := presentedNode(h, "root/tb/overflow"); ovBtn == nil || ovBtn.bounds.Height != 24 {
+		t.Fatalf("TextScaleFixed Toolbar overflow button = %+v, want h=24", ovBtn)
+	}
+	must(t, h.Click("root/tb/overflow"))
+	noErrors(t, h)
+	if n := presentedNode(h, "root/tb/overflow/menu/tb2"); n == nil || n.bounds.Height != 24 {
+		t.Fatalf("TextScaleFixed Toolbar overflow item = %+v, want h=24", n)
+	}
+	h.Press("escape")
+
+	// 7. WebView option popup inherits Compact + TextScaleFixed (24px, font 12).
+	h.Focus("root/wv")
+	h.emitHostEvent("root/wv", platform.WebViewEvent{
+		Kind:  platform.WebViewEventOptionMenu,
+		ReqID: 1,
+		OptionMenu: &platform.WebViewOptionMenu{
+			Anchor: platform.Rect{X: 8, Y: 8, W: 120, H: 24},
+			Items: []platform.WebViewOptionItem{
+				{Label: "Group", Group: true},
+				{Label: "Apple"},
+			},
+		},
+	})
+	h.nextFrame()
+	noErrors(t, h)
+	if n := presentedNode(h, "root/wv/options/opt1"); n == nil || n.bounds.Height != 24 || n.ts.size != 12 {
+		t.Fatalf("TextScaleFixed WebView option item = %+v, want h=24 font=12", n)
+	}
+	h.Press("escape")
+
+	// DateRangeField and ColorField popups under TextRoleTitle do not leak 18px Bold
+	// and scale across Compact/Regular/Large; ColorField.Compact swatch & chevron scale too.
+	for _, tc := range []struct {
+		name       string
+		size       ControlSize
+		wantFont   float32
+		wantSwatch float32
+	}{
+		{"compact", ControlSizeCompact, 12, 22},
+		{"regular", ControlSizeRegular, 14, 28},
+		{"large", ControlSizeLarge, 15, 36},
+	} {
+		t.Run("textrole-"+tc.name, func(t *testing.T) {
+			rng := DateRange{Start: DateOf(2026, time.December, 1), End: DateOf(2026, time.December, 5)}
+			v2 := newView(func(cx *Cx) Element {
+				return Div().ID("root").Column().Gap(8).TextRole(TextRoleTitle).ControlSize(tc.size).Child(
+					DateRangeField("drf", rng),
+					ColorField("cf", RGB(0x336699)),
+					ColorField("cf-compact", RGB(0x336699)).Compact(true),
+				)
+			})
+			h2 := NewHeadless(v2, HeadlessOptions{Width: 640, Height: 600, verifyIncremental: true})
+			defer h2.Close()
+			noErrors(t, h2)
+
+			if sw := presentedNode(h2, "root/cf-compact"); sw == nil || sw.bounds.Width != tc.wantSwatch || sw.bounds.Height != tc.wantSwatch {
+				t.Fatalf("ColorField.Compact = %+v, want %gx%g", sw, tc.wantSwatch, tc.wantSwatch)
+			}
+			if ch := presentedNode(h2, "root/cf/chevron"); ch == nil || ch.ts.size != tc.wantFont {
+				t.Fatalf("ColorField chevron = %+v, want font=%g", ch, tc.wantFont)
+			}
+
+			must(t, h2.Click("root/drf/choose-range"))
+			noErrors(t, h2)
+			h2.do(func() {
+				pop := h2.w.presented.byID.get("root/drf/popover")
+				if pop == nil || pop.ts.size != tc.wantFont || pop.ts.weight != Regular {
+					t.Errorf("DateRangeField popup ts = %+v, want %g Regular", pop, tc.wantFont)
+				}
+			})
+			h2.Press("escape")
+
+			must(t, h2.Click("root/cf"))
+			noErrors(t, h2)
+			h2.do(func() {
+				pop := h2.w.presented.byID.get("root/cf/popover")
+				if pop == nil || pop.ts.size != tc.wantFont || pop.ts.weight != Regular {
+					t.Errorf("ColorField popup ts = %+v, want %g Regular", pop, tc.wantFont)
+				}
+			})
+			h2.Press("escape")
+		})
+	}
+}
+
+func TestControlSizeMinHeightOverridesRadioGroupAndSquareTheme(t *testing.T) {
+	// 1. Explicit MinHeight(48) on single-line controls holds across all 3 tiers;
+	// MinHeight(0) clears defaults on Checkbox and DateField.
+	for _, sz := range []ControlSize{ControlSizeCompact, ControlSizeRegular, ControlSizeLarge} {
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Gap(4).ControlSize(sz).Child(
+				Button("btn", "Tall").MinHeight(48),
+				TextField("tf", "Tall").MinHeight(48),
+				Select("sel", []string{"Tall"}, 0).MinHeight(48),
+				Checkbox("chk", true).Text("Zero").MinHeight(0),
+				DateField("df", DateOf(2026, time.December, 19)).MinHeight(0),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 480, Height: 400, verifyIncremental: true})
+		noErrors(t, h)
+		for _, id := range []string{"root/btn", "root/tf", "root/sel"} {
+			if n := presentedNode(h, id); n == nil || n.bounds.Height != 48 {
+				t.Errorf("size=%v %s height = %+v, want 48", sz, id, n)
+			}
+		}
+		h.do(func() {
+			if chk := h.w.presented.byID.get("root/chk"); chk.style.set[0]&sMinH != 0 && chk.style.minH.v != 0 {
+				t.Errorf("Checkbox MinHeight(0) not respected: %+v", chk.style.minH)
+			}
+			if df := h.w.presented.byID.get("root/df"); df.style.set[0]&sMinH != 0 && df.style.minH.v != 0 {
+				t.Errorf("DateField MinHeight(0) not respected: %+v", df.style.minH)
+			}
+		})
+		h.Close()
+	}
+
+	// 2. RadioGroup does not mutate caller defaults, preserves TextRoleTitle inheritance,
+	// and updates descendant Radio font size across an intermediate density container.
+	rg := RadioGroup("rg", 0).TextRole(TextRoleTitle).Child(
+		Radio("r-title", 0).Text("Title Radio"),
+		Div().ID("inner-compact").ControlSize(ControlSizeCompact).Child(
+			Radio("r-compact", 1).Text("Compact Radio"),
+		),
+	)
+	vRadio := newView(func(cx *Cx) Element { return Div().ID("root").Column().Child(rg) })
+	hRadio := NewHeadless(vRadio, HeadlessOptions{Width: 400, Height: 240, verifyIncremental: true})
+	defer hRadio.Close()
+	noErrors(t, hRadio)
+	if rg.div.defaults != nil {
+		t.Fatal("RadioGroup build mutated caller g.div.defaults")
+	}
+	hRadio.do(func() {
+		f := hRadio.w.presented
+		if rt := f.byID.get("root/rg/r-title"); rt.ts.size != 18 || rt.ts.weight != Bold {
+			t.Errorf("RadioGroup TextRoleTitle radio ts = %+v, want 18 Bold", rt.ts)
+		}
+		if rc := f.byID.get("root/rg/inner-compact/r-compact"); rc.ts.size != 12 {
+			t.Errorf("Radio across intermediate Compact Div font = %g, want 12", rc.ts.size)
+		}
+	})
+
+	// 3. Square/small-radius themes preserve Radius 0 and 2 under Compact without bumping to 4.
+	for _, r := range []float32{0, 2} {
+		th := LightTheme()
+		th.Radius = r
+		m := effectiveMetrics(th, ControlSizeCompact, 1)
+		if m.radius != r {
+			t.Fatalf("theme Radius=%g under Compact got %g, want %g", r, m.radius, r)
 		}
 	}
 }

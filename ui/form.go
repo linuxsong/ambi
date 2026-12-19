@@ -1,7 +1,5 @@
 package ui
 
-import "math"
-
 const formHorizontalBreakpoint float32 = 420
 
 // FormLayout controls how Field elements inside a Form arrange their labels and controls.
@@ -79,22 +77,29 @@ func (e *FormElement) ReadOnly(readOnly bool) *FormElement {
 }
 
 // OnSubmit runs fn when an unmodified Enter from a single-line input inside
-// the form triggers implicit submission.
+// the form (excluding SearchField, multiline editors, buttons, and inputs
+// with an open popup or their own submit handler) triggers implicit submission.
 func (e *FormElement) OnSubmit(fn func(cx *Cx)) *FormElement {
 	e.onSubmit = fn
 	return e
 }
 
 // SubmitAction dispatches call when an unmodified Enter from a single-line
-// input inside the form triggers implicit submission.
+// input inside the form (excluding SearchField, multiline editors, buttons,
+// and inputs with an open popup or their own submit handler) triggers implicit
+// submission.
 func (e *FormElement) SubmitAction(call ActionCall) *FormElement {
 	e.submitAction = call
 	return e
 }
 
-// Child appends child elements to the form.
+// Child appends child elements to the form; nil elements are skipped.
 func (e *FormElement) Child(children ...Element) *FormElement {
-	e.children = append(e.children, children...)
+	for _, c := range children {
+		if c != nil && !isNilElement(c) {
+			e.children = append(e.children, c)
+		}
+	}
 	return e
 }
 
@@ -139,10 +144,15 @@ func (b *builder) buildForm(e *FormElement, parent *node, owner View, scope stri
 	d.defaults = def
 	d.children = e.children
 
+	inLayer := b.layoutAnchor != nil
+	formFullID := ""
+	if e.id != "" {
+		formFullID = joinID(scope, e.id)
+	}
 	if e.onSubmit != nil || e.submitAction != nil {
 		onSubmit, submitAction := e.onSubmit, e.submitAction
 		d.onKeyDown = func(cx *Cx, ev KeyEvent) bool {
-			return handleFormKeyDown(cx, ev, onSubmit, submitAction)
+			return handleFormKeyDown(cx, ev, formFullID, inLayer, onSubmit, submitAction)
 		}
 	}
 
@@ -151,9 +161,9 @@ func (b *builder) buildForm(e *FormElement, parent *node, owner View, scope stri
 	if effLayout == FormLayoutHorizontal {
 		if formExplicitNarrow(&e.style) {
 			effLayout = FormLayoutVertical
-		} else if e.id != "" {
+		} else if formFullID != "" {
 			b.noViewReuse()
-			storage = b.state(joinID(scope, e.id))
+			storage = b.state(formFullID)
 			fs, ok := storage.comp.(formLayoutState)
 			if !ok {
 				fs.narrow = b.formInitialAvailWidth() < formHorizontalBreakpoint
@@ -168,7 +178,7 @@ func (b *builder) buildForm(e *FormElement, parent *node, owner View, scope stri
 	}
 
 	labelW := defaultFormLabelWidth
-	if e.hasLabelWidth && e.labelWidth > 0 && !nan(e.labelWidth) && !math.IsInf(float64(e.labelWidth), 0) {
+	if e.hasLabelWidth && e.labelWidth > 0 && finite(e.labelWidth) {
 		labelW = e.labelWidth
 	}
 	effReadOnly := b.formReadOnly() || e.readOnly
@@ -235,38 +245,46 @@ func (b *builder) measureFormLayoutsRange(start int, final bool) {
 		}
 		availW := formAvailWidth(b, fn, task.parent, task.inLayer)
 		wantNarrow := availW < formHorizontalBreakpoint
-		if wantNarrow != st.narrow && !final && st.relayoutCnt < 2 {
+		if wantNarrow != st.narrow && st.relayoutCnt < 2 {
 			st.narrow = wantNarrow
 			st.relayoutCnt++
 			task.storage.comp = st
-			b.relayout = true
+			if final {
+				b.w.markDirty()
+			} else {
+				b.relayout = true
+			}
 		}
 	}
 }
 
 func formAvailWidth(b *builder, fn, parent *node, inLayer bool) float32 {
-	var explicitW float32
-	if fn.style.set[0]&sWidth != 0 && fn.style.width.kind == lenPx {
-		explicitW = fn.style.width.v
+	if fn.style.set[0]&sWidth != 0 && fn.style.width.kind == lenPx && fn.style.width.v > 0 {
+		return fn.style.width.v
 	}
-	if explicitW > 0 {
-		return explicitW
+	if !inLayer {
+		return rangeCalendarAvailWidth(b, fn, parent, 0)
 	}
-	if inLayer {
-		avail := b.popupAvailableWidth()
-		if parent != nil && parent.lid != 0 {
-			pW := b.tree.Layout(parent.lid).Size.Width
-			pInner := max(0, pW-parent.style.padding[1]-parent.style.padding[3]-parent.style.borderW[1]-parent.style.borderW[3])
-			if pInner > 0 && (parent.style.set[0]&sWidth != 0 || parent.style.set[0]&sMaxW != 0) && pInner < avail {
-				avail = pInner
-			}
+	avail := b.popupAvailableWidth()
+	capped := avail
+	chrome := fn.style.margin[1] + fn.style.margin[3]
+	for cur := parent; cur != nil; cur = b.f.parent(cur) {
+		chrome += cur.style.padding[1] + cur.style.padding[3] + cur.style.borderW[1] + cur.style.borderW[3]
+		if cur.style.set[0]&sWidth != 0 && cur.style.width.kind == lenPx && cur.lid != 0 {
+			capped = min(capped, max(0, b.tree.Layout(cur.lid).Size.Width-chrome))
+		} else if cur.style.set[0]&sMaxW != 0 && cur.style.maxW.kind == lenPx {
+			capped = min(capped, max(0, cur.style.maxW.v-chrome))
 		}
-		if fn.style.set[0]&sMaxW != 0 && fn.style.maxW.kind == lenPx && fn.style.maxW.v < avail {
-			avail = max(0, fn.style.maxW.v)
+		if cur.layer != nil {
+			break
 		}
-		return avail
+		chrome += cur.style.margin[1] + cur.style.margin[3]
 	}
-	return rangeCalendarAvailWidth(b, fn, parent, 0)
+	avail = min(capped, max(0, avail-chrome))
+	if fn.style.set[0]&sMaxW != 0 && fn.style.maxW.kind == lenPx && fn.style.maxW.v < avail {
+		avail = max(0, fn.style.maxW.v)
+	}
+	return avail
 }
 
 func isFormImplicitSubmitControl(n *node) bool {
@@ -309,12 +327,36 @@ func hasOpenPopupAboveNode(f *frame, target *node) bool {
 	return false
 }
 
-func handleFormKeyDown(cx *Cx, ev KeyEvent, onSubmit func(cx *Cx), submitAction ActionCall) bool {
+func formContainsFocusInSameLayer(f *frame, fn *node, formFullID string, inLayer bool) bool {
+	fnLayer := f.enclosingLayer(fn)
+	if formFullID != "" {
+		formNode := f.byID.get(formFullID)
+		return formNode != nil && fnLayer == f.enclosingLayer(formNode)
+	}
+	if !inLayer {
+		return fnLayer == nil
+	}
+	if fnLayer == nil {
+		return false
+	}
+	for cur := fn; cur != nil; cur = f.parent(cur) {
+		if cur.role == RoleForm && cur.onKeyDown != nil {
+			return true
+		}
+		if cur == fnLayer {
+			break
+		}
+	}
+	return false
+}
+
+func handleFormKeyDown(cx *Cx, ev KeyEvent, formFullID string, inLayer bool, onSubmit func(cx *Cx), submitAction ActionCall) bool {
 	if ev.Key != KeyEnter || ev.Mods != 0 || cx == nil || cx.w == nil || cx.w.composing || cx.w.presented == nil {
 		return false
 	}
+	f := cx.w.presented
 	fn := cx.w.focusedNode()
-	if !isFormImplicitSubmitControl(fn) || hasOpenPopupAboveNode(cx.w.presented, fn) {
+	if !isFormImplicitSubmitControl(fn) || !formContainsFocusInSameLayer(f, fn, formFullID, inLayer) || hasOpenPopupAboveNode(f, fn) {
 		return false
 	}
 	if onSubmit != nil {

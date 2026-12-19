@@ -62,9 +62,13 @@ func (e *GroupBoxElement) Footer(text string) *GroupBoxElement {
 	return e
 }
 
-// Child appends elements into the GroupBox body.
+// Child appends elements into the GroupBox body; nil elements are skipped.
 func (e *GroupBoxElement) Child(children ...Element) *GroupBoxElement {
-	e.children = append(e.children, children...)
+	for _, c := range children {
+		if c != nil && !isNilElement(c) {
+			e.children = append(e.children, c)
+		}
+	}
 	return e
 }
 

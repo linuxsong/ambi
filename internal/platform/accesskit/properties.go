@@ -198,8 +198,8 @@ func describe(id uint64, source *platform.AXNode, b rect, collection role) node 
 			n.value = source.Value
 		}
 	}
-	n.readOnly = (isTextInput(source.Role) || n.role == roleSpinButton || n.role == roleDateInput ||
-		n.role == roleTimeInput || n.role == roleColorWell || source.Role == "daterangefield") && !hasAction(source, "set_value")
+	n.readOnly = source.ReadOnly || ((isTextInput(source.Role) || n.role == roleSpinButton || n.role == roleDateInput ||
+		n.role == roleTimeInput || n.role == roleColorWell || source.Role == "daterangefield") && !hasAction(source, "set_value"))
 	if !source.Disabled {
 		n.actions = nodeActions(source)
 	}

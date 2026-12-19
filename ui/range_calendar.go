@@ -401,8 +401,8 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	if !root.hasLabel {
 		root.Label(str.Calendar)
 	}
-	m := b.controlMetrics(&e.style)
-	cellSize := m.calendarCellSize
+	metrics := b.controlMetrics(&e.style)
+	cellSize := metrics.calendarCellSize
 
 	if e.id == "" {
 		b.errorf("RangeCalendar needs an ID")
@@ -534,7 +534,7 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	effMonths := state.effMonths
 	def := &Style{}
 	def.Column().Width(rangeCalendarWidth(effMonths, cellSize)).Padding(rangeCalendarPadding).Gap(6).
-		AlignSelf(Start).Shrink(0).Background(th.Surface).TextColor(th.Text).Radius(th.Radius).applyBodyDefaults(th)
+		AlignSelf(Start).Shrink(0).Background(th.Surface).TextColor(th.Text).Radius(metrics.radius).applyControlBodyDefaults(metrics.fontSize)
 	root.defaults = def
 
 	if !e.readOnly && !disabled {
@@ -575,9 +575,8 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	if e.pageByVisible {
 		navStep = effMonths
 	}
-	navScale := b.controlHeightScale(&e.style)
 	navBtn := func(label, id string, icon IconName, enabled bool, delta int) *ButtonElement {
-		return Button(id, "").Icon(icon).Label(label).Width(cellSize).Height(th.ControlHeight * navScale).Shrink(0).
+		return Button(id, "").Icon(icon).Label(label).Width(cellSize).Height(metrics.minHeight).Shrink(0).
 			Disabled(!enabled).
 			OnClick(func(cx *Cx) {
 				st := storage.comp.(rangeCalendarState)
@@ -665,7 +664,7 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 					targetMonth = st.focusedDay
 				}
 				cx.ScrollToIndex(yID, targetMonth.Year()-years.min, ScrollOptions{})
-			}).lowerButtonScaled(th, false, b.controlHeightScale(&e.style))
+			}).lowerButtonMetrics(th, false, metrics)
 		titleBtn.Expanded(state.pickYear && state.pickMonthIdx == idx)
 		titleBtn.attrs().live = semanticLivePolite
 		headerRow.Child(titleBtn)

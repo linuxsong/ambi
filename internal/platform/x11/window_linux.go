@@ -105,6 +105,8 @@ type x11PlacementState struct {
 	movePending  bool
 }
 
+var _ platform.WindowDisplay = (*window)(nil)
+
 type window struct {
 	p  *plat
 	h  platform.Handler
@@ -158,6 +160,7 @@ type window struct {
 	frameRequested       bool
 	contentLost          bool // a completed Expose batch awaits frame delivery
 	resizePending        bool
+	lastDisplayID        string
 	publishAccessibility bool
 	nextFrame            time.Time     // when a requested frame may be delivered (see nextFrameDue)
 	interval             time.Duration // frame interval at the display's refresh rate

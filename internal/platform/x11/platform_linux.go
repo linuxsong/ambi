@@ -129,10 +129,12 @@ type plat struct {
 	xi *xInput
 
 	// Refresh rates (randr_linux.go); rr is nil without RandR 1.3.
-	rr          *randrAPI
-	rrEventBase int32
-	crtcs       []crtcRate
-	crtcsValid  bool
+	rr            *randrAPI
+	rrEventBase   int32
+	crtcs         []crtcRate
+	crtcsValid    bool
+	watchDisplays func()
+	displaysDirty bool
 
 	// Selection ownership notifications (xfixes_linux.go); nil if unavailable.
 	xfixes          *xFixesAPI
@@ -144,6 +146,7 @@ type plat struct {
 
 var _ platform.ShutdownSafety = (*plat)(nil)
 var _ platform.FatalMessageBox = (*plat)(nil)
+var _ platform.DisplayManager = (*plat)(nil)
 
 // MarkRenderThreadAbandoned implements platform.ShutdownSafety.
 func (p *plat) MarkRenderThreadAbandoned() {
@@ -459,9 +462,11 @@ func (p *plat) pumpEvents() {
 		if w.placement.movePending && w.panel == nil && !w.hidden && w.isMapped() {
 			w.placement.movePending = false
 			w.refreshPlacement(true)
+			w.refreshDisplayOwnership(p.Displays(), true)
 		}
 		w.maybeFlushPendingMappingState()
 	}
+	p.flushDisplayChanges()
 }
 
 func (p *plat) dispatch(ev *xEvent) {
@@ -495,7 +500,8 @@ func (p *plat) dispatch(ev *xEvent) {
 		}
 		return
 	case evPropertyNotify:
-		if p.incrEvent(eventAs[xPropertyEvent](ev)) {
+		pe := eventAs[xPropertyEvent](ev)
+		if p.rootPropertyEvent(pe) || p.incrEvent(pe) {
 			return
 		}
 	case evMappingNotify:
@@ -712,6 +718,7 @@ func (p *plat) skipNativeCleanup() bool {
 // and the display.
 func (p *plat) shutdown() {
 	p.shuttingDown = true
+	p.WatchDisplays(nil)
 	p.Services.Close()
 	for _, w := range slices.Clone(p.order) {
 		w.Close()

@@ -158,6 +158,7 @@ type window struct {
 	unmapDeferred    bool
 
 	clock            outputClock
+	lastDisplayID    string
 	pacing           framePacing
 	callback         uintptr
 	feedback         map[uintptr]bool
@@ -172,6 +173,7 @@ var (
 	_ platform.PresentationController = (*window)(nil)
 	_ platform.DeferredDestroy        = (*window)(nil)
 	_ platform.GeometryWindow         = (*window)(nil)
+	_ platform.WindowDisplay          = (*window)(nil)
 )
 
 func (p *Platform) NewWindow(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
@@ -670,6 +672,38 @@ func (w *window) outputLeft(proxy uintptr) {
 func (w *window) outputChanged() {
 	w.clock.changeOutputs(w.outputs, w.p.outputs)
 	w.updateSize()
+	w.refreshDisplayOwnership(true)
+}
+
+// DisplayID implements platform.WindowDisplay.
+func (w *window) DisplayID() string {
+	if w == nil || w.closed {
+		return ""
+	}
+	return w.lastDisplayID
+}
+
+func (w *window) refreshDisplayOwnership(notify bool) {
+	if w == nil || w.closed || w.p == nil {
+		return
+	}
+	var entries []wlOutputEntry
+	for proxy := range w.outputs {
+		if o := w.p.outputs[proxy]; o != nil {
+			entries = append(entries, o.entry)
+		}
+	}
+	nextID := wlSelectOutputDisplayID(entries, w.lastDisplayID)
+	if nextID == w.lastDisplayID {
+		return
+	}
+	w.lastDisplayID = nextID
+	if !notify {
+		return
+	}
+	if dh, ok := w.handler.(platform.DisplayHandler); ok {
+		dh.DisplayChanged(nextID)
+	}
 }
 
 func (w *window) toplevelEvent(op uint32, a []uintptr) {

@@ -44,15 +44,18 @@ type Platform struct {
 	err             error
 	running         bool
 
-	compositor, shell, viewporter                   uintptr
+	compositor, shell, viewporter, outputManager    uintptr
 	fractional, decorations, presentation           uintptr
 	textInputManager, gestureManager, tabletManager uintptr
 	fifo, imeTrace                                  bool
 
-	globals map[uint32]string
-	outputs map[uintptr]*output
-	windows map[uintptr]*window
-	input   *input
+	globals       map[uint32]string
+	outputs       map[uintptr]*output
+	outputGenSeq  uint64
+	watchDisplays func()
+	displayDirty  bool
+	windows       map[uintptr]*window
+	input         *input
 
 	proxies map[uintptr]struct{}
 	tokens  map[uintptr]uintptr
@@ -78,6 +81,7 @@ type Platform struct {
 
 var _ platform.ShutdownSafety = (*Platform)(nil)
 var _ platform.FatalMessageBox = (*Platform)(nil)
+var _ platform.DisplayManager = (*Platform)(nil)
 
 // MarkRenderThreadAbandoned implements platform.ShutdownSafety.
 func (p *Platform) MarkRenderThreadAbandoned() {
@@ -196,8 +200,14 @@ func (p *Platform) removeOutputGlobal(id uint32) {
 			continue
 		}
 		delete(p.outputs, proxy)
+		p.displayDirty = true
+		platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 		for _, w := range p.windows {
 			w.outputLeft(proxy)
+		}
+		if o.xdgOutput != 0 && !p.skipNativeCleanup() {
+			p.release(o.xdgOutput, 0)
+			o.xdgOutput = 0
 		}
 		if o.version >= 3 {
 			p.release(proxy, 0)
@@ -278,6 +288,11 @@ func (p *Platform) handleRegistryGlobal(id uint32, name string, version uint32) 
 		p.bindPresentationGlobal(id, name, version)
 	case "wl_output":
 		p.addOutput(id, version)
+	case "zxdg_output_manager_v1":
+		p.outputManager = p.bind(id, name, version)
+		for proxy, o := range p.outputs {
+			p.bindXDGOutput(proxy, o)
+		}
 	case "wl_seat":
 		p.input.addSeat(id, p.bind(id, name, version), min(version, uint32(descriptions().interfaces[name].version)))
 	}
@@ -397,6 +412,7 @@ func (p *Platform) iterate() {
 		p.err = p.connectionError()
 		return
 	}
+	p.flushDisplayChanges()
 	for _, fn := range q {
 		fn()
 	}
@@ -560,6 +576,7 @@ func (p *Platform) skipNativeCleanup() bool {
 
 func (p *Platform) shutdown() {
 	p.shuttingDown = true
+	p.WatchDisplays(nil)
 	if p.Services != nil {
 		p.Services.Close()
 	}

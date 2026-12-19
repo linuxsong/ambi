@@ -7,6 +7,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
@@ -208,23 +209,67 @@ func TestAtlasResetPixels(t *testing.T) {
 	checkGrid(t, render(t, c, a, f), 0, 9)
 }
 
-type toneRaster struct {
-	fakeRaster
-	buckets bool
+func TestAtlasToneBucketsMixedFaces(t *testing.T) {
+	c := newTestContext(t)
+	c.atlas.initial, c.atlas.max = 64, 128
+	base := newFakeRaster()
+	base.solid(1, 8, 8, 255)
+	r := &toneRaster{
+		fakeRaster: base,
+		allowFace:  map[uint32]bool{1: true},
+	}
+	sc := scene.Scene{}
+	sc.Reset(100, 100, scene.Color{})
+	// Face 1 allows tone buckets: black (0) and white (3) occupy distinct slots.
+	sc.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 1, Size: 16}, X: 10, Y: 20, Color: scene.Color{R: 0, G: 0, B: 0, A: 1}})
+	sc.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 1, Size: 16}, X: 20, Y: 20, Color: scene.Color{R: 1, G: 1, B: 1, A: 1}})
+	// Face 2 disallows tone buckets: black and white share Tone=0.
+	sc.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 1, Size: 16}, X: 30, Y: 20, Color: scene.Color{R: 0, G: 0, B: 0, A: 1}})
+	sc.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 1, Size: 16}, X: 40, Y: 20, Color: scene.Color{R: 1, G: 1, B: 1, A: 1}})
+	if err := c.prepare(&sc, r, 100, 100, webgpu.TextureFormatBGRA8Unorm); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if len(c.atlas.entries) != 3 {
+		t.Fatalf("atlas entries = %d, want 3 (face1 tone 0+3, face2 tone 0): %+v", len(c.atlas.entries), c.atlas.entries)
+	}
+	kF1T0 := scene.GlyphKey{Face: 1, Glyph: 1, Size: 16, Tone: 0}
+	kF1T3 := scene.GlyphKey{Face: 1, Glyph: 1, Size: 16, Tone: 3}
+	kF2T0 := scene.GlyphKey{Face: 2, Glyph: 1, Size: 16, Tone: 0}
+	for _, k := range []scene.GlyphKey{kF1T0, kF1T3, kF2T0} {
+		if _, ok := c.atlas.entries[k]; !ok {
+			t.Fatalf("missing expected atlas entry %+v", k)
+		}
+	}
+	// Add a stale glyph and force eviction using the same mixed bucketizer.
+	stale := scene.GlyphKey{Face: 1, Glyph: 99, Size: 16, Tone: 3}
+	c.atlas.entries[stale] = atlasEntry{w: 16, h: 16, ink: true, used: c.cache.frame - 1}
+	c.atlas.size = 32
+	c.cache.frame++
+	if err := c.evictGlyphsMode(&sc, r); err != nil {
+		t.Fatalf("evictGlyphsMode: %v", err)
+	}
+	if _, ok := c.atlas.entries[kF1T3]; !ok {
+		t.Fatal("evictGlyphsMode dropped active Tone=3 entry")
+	}
+	if _, ok := c.atlas.entries[kF2T0]; !ok {
+		t.Fatal("evictGlyphsMode dropped active Tone=0 disallowed-face entry")
+	}
 }
 
-func (r *toneRaster) GlyphToneBuckets() bool { return r.buckets }
+type toneRaster struct {
+	*fakeRaster
+	allowFace map[uint32]bool
+}
+
+func (r *toneRaster) GlyphToneBuckets(face uint32) bool {
+	return r.allowFace[face]
+}
 
 func TestGlyphKeyToneBuckets(t *testing.T) {
-	if usesGlyphToneBuckets(newFakeRaster()) {
+	if bucketizer, ok := scene.GlyphRasterizer(newFakeRaster()).(scene.GlyphToneBucketizer); ok && bucketizer.GlyphToneBuckets(1) {
 		t.Fatal("default rasterizer unexpectedly enabled tone buckets")
 	}
-	if usesGlyphToneBuckets(&toneRaster{buckets: false}) {
-		t.Fatal("disabled tone rasterizer reported true")
-	}
-	if !usesGlyphToneBuckets(&toneRaster{buckets: true}) {
-		t.Fatal("enabled tone rasterizer reported false")
-	}
+	bucketizer := &toneRaster{allowFace: map[uint32]bool{1: true}}
 
 	nan := float32(math.NaN())
 	negInf := float32(math.Inf(-1))
@@ -249,14 +294,19 @@ func TestGlyphKeyToneBuckets(t *testing.T) {
 		{"overbright_and_inf", scene.Color{R: 2, G: posInf, B: 3, A: 1}, 3},
 	}
 	for _, tc := range cases {
-		g := &scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 7, Size: 16, Tone: 2}, X: 3.25, Color: tc.color}
-		off, _ := glyphKey(g, false)
+		gOff := &scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 7, Size: 16, Tone: 2}, X: 3.25, Color: tc.color}
+		off, _ := glyphKey(gOff, bucketizer)
 		if off.Tone != 0 {
-			t.Errorf("%s: toneBuckets=false produced Tone=%d, want 0", tc.name, off.Tone)
+			t.Errorf("%s: disallowed face produced Tone=%d, want 0", tc.name, off.Tone)
 		}
-		on, _ := glyphKey(g, true)
+		gNil, _ := glyphKey(gOff, nil)
+		if gNil.Tone != 0 {
+			t.Errorf("%s: nil bucketizer produced Tone=%d, want 0", tc.name, gNil.Tone)
+		}
+		gOn := &scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 7, Size: 16, Tone: 2}, X: 3.25, Color: tc.color}
+		on, _ := glyphKey(gOn, bucketizer)
 		if on.Tone != tc.want {
-			t.Errorf("%s: toneBuckets=true produced Tone=%d, want %d", tc.name, on.Tone, tc.want)
+			t.Errorf("%s: allowed face produced Tone=%d, want %d", tc.name, on.Tone, tc.want)
 		}
 		if on.SubX != 1 {
 			t.Errorf("%s: SubX=%d, want 1", tc.name, on.SubX)

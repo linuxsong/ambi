@@ -2699,6 +2699,39 @@ func TestThreadedRenderExecutorClosesGlyphRasterizer(t *testing.T) {
 		}
 	})
 
+	t.Run("multiWindowCloseKeepsRasterizerUntilShutdown", func(t *testing.T) {
+		spy := &spyClosableRasterizer{}
+		exec := &threadedRenderExecutor{
+			raster: spy,
+			signal: newChanSignal(),
+			slots:  make(map[*windowRuntime]*renderWindowSlot),
+		}
+		exec.cond = sync.NewCond(&exec.mu)
+		w1 := &windowRuntime{id: "w1"}
+		w2 := &windowRuntime{id: "w2"}
+		exec.mu.Lock()
+		exec.ensureSlotLocked(w1)
+		exec.ensureSlotLocked(w2)
+		exec.startLocked()
+		doneCh := exec.done
+		exec.mu.Unlock()
+
+		var released atomic.Bool
+		exec.closeWindow(w1, func() { released.Store(true) })
+		waitForCond(t, "first window close", 2*time.Second, func() bool {
+			exec.drainReceipts()
+			return released.Load()
+		})
+		if got := spy.closed.Load(); got != 0 {
+			t.Fatalf("closing first window prematurely closed rasterizer %d time(s)", got)
+		}
+		exec.shutdown(nil)
+		<-doneCh
+		if got := spy.closed.Load(); got != 1 {
+			t.Fatalf("shutdown Close calls = %d, want 1", got)
+		}
+	})
+
 	t.Run("textRasterizerIdempotent", func(t *testing.T) {
 		fs, err := text.NewFontSystem(text.Options{})
 		if err != nil {

@@ -197,14 +197,21 @@ func TestDWriteShapeMatchesFullFont(t *testing.T) {
 			t.Fatalf("shapingFont(%s[%d]): %v", tgt.file, tgt.index, err)
 		}
 		if tgt.variable {
+			ref := dw.tryRetain()
+			if ref == nil {
+				dw.close()
+				t.Fatalf("%s: failed to retain DirectWrite ref", tgt.file)
+			}
 			var ff5 uintptr
-			hr := int32(comCall(dw.face, dwSlotQueryInterface, uintptr(unsafe.Pointer(&iidIDWriteFontFace5)), uintptr(unsafe.Pointer(&ff5))))
+			hr := int32(comCall(ref.face.Load(), dwSlotQueryInterface, uintptr(unsafe.Pointer(&iidIDWriteFontFace5)), uintptr(unsafe.Pointer(&ff5))))
 			if hr < 0 || ff5 == 0 {
+				ref.release()
 				dw.close()
 				t.Fatalf("%s: expected IDWriteFontFace5 support, hr=0x%08x", tgt.file, uint32(hr))
 			}
 			hasVar := uint32(comCall(ff5, dwSlotFontFace5HasVariations))
 			comRelease(ff5)
+			ref.release()
 			if hasVar == 0 {
 				dw.close()
 				t.Fatalf("%s: IDWriteFontFace5::HasVariations returned false", tgt.file)
@@ -240,21 +247,25 @@ func TestDWriteShapeMatchesFullFont(t *testing.T) {
 				}
 				// Verify unhinted design extents match go-text (non-variable faces;
 				// variable design extents are verified against the instantiated dw face).
-				if !tgt.variable {
-					extFull, okFull := fullFace.GlyphExtents(infoA[i].Glyph)
-					extDW, okDW := dw.extents(infoA[i].Glyph)
-					hasInkFull := okFull && extFull.Width != 0 && extFull.Height != 0
-					if hasInkFull != okDW {
-						dw.close()
-						t.Fatalf("%s/%s gid=%d: extents ok full=%v(hasInk=%v ext=%+v) dw=%v", tgt.file, sc.label, infoA[i].Glyph, okFull, hasInkFull, extFull, okDW)
-					}
-					if hasInkFull && (math.Abs(float64(extFull.XBearing-extDW.XBearing)) > 0.01 ||
-						math.Abs(float64(extFull.YBearing-extDW.YBearing)) > 0.01 ||
-						math.Abs(float64(extFull.Width-extDW.Width)) > 0.01 ||
-						math.Abs(float64(extFull.Height-extDW.Height)) > 0.01) {
-						dw.close()
-						t.Fatalf("%s/%s gid=%d: extents full=%+v dw=%+v", tgt.file, sc.label, infoA[i].Glyph, extFull, extDW)
-					}
+				// Verify unhinted design extents match go-text for both static and
+				// variable faces (go-text ignores SetVariations on non-variable faces).
+				extFull, okFull := fullFace.GlyphExtents(infoA[i].Glyph)
+				extDW, okDW := dw.extents(infoA[i].Glyph)
+				hasInkFull := okFull && extFull.Width != 0 && extFull.Height != 0
+				if hasInkFull != okDW {
+					dw.close()
+					t.Fatalf("%s/%s gid=%d: extents ok full=%v(hasInk=%v ext=%+v) dw=%v", tgt.file, sc.label, infoA[i].Glyph, okFull, hasInkFull, extFull, okDW)
+				}
+				if hasInkFull && !tgt.variable && (math.Abs(float64(extFull.XBearing-extDW.XBearing)) > 0.01 ||
+					math.Abs(float64(extFull.YBearing-extDW.YBearing)) > 0.01 ||
+					math.Abs(float64(extFull.Width-extDW.Width)) > 0.01 ||
+					math.Abs(float64(extFull.Height-extDW.Height)) > 0.01) {
+					dw.close()
+					t.Fatalf("%s/%s gid=%d: extents full=%+v dw=%+v", tgt.file, sc.label, infoA[i].Glyph, extFull, extDW)
+				}
+				if hasInkFull && tgt.variable && (extDW.Width <= 0 || extDW.Height >= 0) {
+					dw.close()
+					t.Fatalf("%s/%s gid=%d: variable extents invalid dw=%+v", tgt.file, sc.label, infoA[i].Glyph, extDW)
 				}
 			}
 		}
@@ -396,14 +407,9 @@ func TestDWriteRasterizeSubpixelAndBounds(t *testing.T) {
 	rast := fs.NewGlyphRasterizer()
 	defer rast.Close()
 
+	// Trigger lazy loading of the default system face before picking a base face.
+	_ = fs.Layout("H", Style{Size: 16}, LayoutOptions{})
 	// Verify synthetic bold preserves shaping advance strictly.
-	for _, s := range []string{"Hello WAV fjord 1/7", "中文排版测试"} {
-		reg := fs.Layout(s, Style{Size: 16, Weight: WeightRegular}, LayoutOptions{}).Lines[0]
-		synth := fs.Layout(s, Style{Size: 16, Weight: WeightRegular, BoldText: true, Family: FormatFamilies("Microsoft YaHei UI")}, LayoutOptions{}).Lines[0]
-		if len(reg.Glyphs) == len(synth.Glyphs) && s == "中文排版测试" && reg.Width != synth.Width {
-			t.Logf("note: YaHei bold face matched real bold width reg=%v bold=%v", reg.Width, synth.Width)
-		}
-	}
 	fs.mu.Lock()
 	var baseRec *faceRec
 	for _, r := range fs.faces {
@@ -419,60 +425,139 @@ func TestDWriteRasterizeSubpixelAndBounds(t *testing.T) {
 	}
 	fs.mu.Unlock()
 	if baseRec == nil || twinRec == nil || twinRec.dw == nil {
-		t.Fatal("failed to create DirectWrite synthetic bold twin")
+		t.Fatalf("failed to create DirectWrite synthetic bold twin: base=%v twin=%v", baseRec != nil, twinRec != nil && twinRec.dw != nil)
 	}
-	if baseRec.face.HorizontalAdvance(gidH) != twinRec.face.HorizontalAdvance(gidH) {
-		t.Fatalf("synthetic bold altered advance: base=%v twin=%v",
-			baseRec.face.HorizontalAdvance(gidH), twinRec.face.HorizontalAdvance(gidH))
+	baseGID, ok := baseRec.face.NominalGlyph('H')
+	if !ok {
+		t.Fatal("base DirectWrite face missing glyph 'H'")
+	}
+	baseAdv := baseRec.face.HorizontalAdvance(baseGID)
+	twinAdv := twinRec.face.HorizontalAdvance(baseGID)
+	if baseAdv <= 0 || baseAdv != twinAdv {
+		t.Fatalf("synthetic bold altered advance: base=%v twin=%v", baseAdv, twinAdv)
+	}
+	for _, s := range []string{"Hello WAV fjord 1/7", "中文排版测试"} {
+		reg := fs.Layout(s, Style{Size: 16, Weight: WeightRegular}, LayoutOptions{}).Lines[0]
+		synth := fs.Layout(s, Style{Size: 16, Weight: WeightRegular, BoldText: true, Family: FormatFamilies(baseRec.family)}, LayoutOptions{}).Lines[0]
+		if len(reg.Glyphs) == 0 || len(synth.Glyphs) == 0 {
+			t.Fatalf("%q: unexpected empty layout", s)
+		}
+		if len(reg.Glyphs) == len(synth.Glyphs) && reg.Glyphs[0].Face == baseRec.id && synth.Glyphs[0].Face == twinRec.id && reg.Width != synth.Width {
+			t.Fatalf("%q: synthetic bold layout width %v != regular %v", s, synth.Width, reg.Width)
+		}
 	}
 
-	styles := []Style{
-		{Size: 12},
-		{Size: 13},
-		{Size: 14},
-		{Size: 16, Italic: true},
-		{Size: 20, Weight: WeightBold},
-		{Size: 28, Weight: WeightBold, Italic: true},
+	styles := []struct {
+		style  Style
+		bold   bool
+		sample string
+	}{
+		{style: Style{Size: 12}},
+		{style: Style{Size: 13}},
+		{style: Style{Size: 14}},
+		{style: Style{Size: 16, Italic: true}},
+		{style: Style{Size: 20, Weight: WeightBold}},
+		{style: Style{Size: 28, Weight: WeightBold, Italic: true}},
+		{style: Style{Size: 12, Weight: WeightSemiBold, Family: FormatFamilies("Microsoft YaHei UI")}, bold: true},
+		{style: Style{Size: 14, Weight: WeightSemiBold, Family: FormatFamilies("Microsoft YaHei UI")}, bold: true},
+		{style: Style{Size: 16, Weight: WeightSemiBold, Family: FormatFamilies("Microsoft YaHei UI")}, bold: true},
+		{style: Style{Size: 12, Weight: WeightBold, Family: FormatFamilies("Segoe UI Symbol")}, bold: true, sample: "★▲●→§©"},
+		{style: Style{Size: 14, Weight: WeightBold, Family: FormatFamilies("Segoe UI Symbol")}, bold: true, sample: "★▲●→§©"},
+		{style: Style{Size: 16, Weight: WeightBold, Family: FormatFamilies("Segoe UI Symbol")}, bold: true, sample: "★▲●→§©"},
 	}
-	for _, st := range styles {
-		for _, text := range []string{"Hello WAV fjord 1/7", "中文排版测试 123"} {
+	checked := 0
+	synthBoldChecked := 0
+	var maxLeftOver, maxRightOver, maxTopOver, maxBotOver float64
+	var maxSBLeft, maxSBRight, maxSBTop, maxSBBot float64
+	origins := []float32{0, 0.1, 0.3, 0.55, 0.8, 0.95}
+	for _, tc := range styles {
+		st := tc.style
+		texts := []string{"Hello WAV fjord 1/7", "中文排版测试 123"}
+		if tc.sample != "" {
+			texts = []string{tc.sample}
+		}
+		for _, text := range texts {
 			line := fs.Layout(text, st, LayoutOptions{}).Lines[0]
 			for _, g := range line.Glyphs {
 				if fs.ColorFormat(g.Face) != NoColor {
 					continue
 				}
-				for sub := range uint8(scene.SubpixelPhases) {
-					key := scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size, SubX: sub}
-					mask, ox, oy, ok := rast.RasterizeGlyph(key)
+				// Phase 0 check: whole-pixel and raw origins stay inside [InkLeft, InkRight].
+				m0, ox0, oy0, ok0 := rast.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size, SubX: 0})
+				if !ok0 || m0 == nil {
+					if g.Advance > 0 {
+						continue // spaces have no ink
+					}
+					t.Fatalf("size=%g %q face=%d gid=%d: unexpected empty non-advancing glyph", st.Size, text, g.Face, g.ID)
+				}
+				checked++
+				for _, x := range []float32{g.X, float32(math.Round(float64(g.X)))} {
+					left, right := x+float32(ox0), x+float32(ox0+m0.Bounds().Dx())
+					if left < line.InkLeft || right > line.InkRight {
+						t.Errorf("size=%g %q face=%d gid=%d sub=0: mask [%.2f, %.2f] outside ink [%.2f, %.2f]",
+							st.Size, text, g.Face, g.ID, left, right, line.InkLeft, line.InkRight)
+					}
+				}
+				// Arbitrary subpixel origins: every mask pixel center stays within +/-1/8 px.
+				for _, origin := range origins {
+					whole, sub := scene.SnapGlyphX(origin + g.X)
+					mask, ox, oy, ok := rast.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size, SubX: sub})
 					if !ok || mask == nil {
+						t.Errorf("size=%g %q face=%d gid=%d sub=%d: inked glyph returned empty", st.Size, text, g.Face, g.ID, sub)
 						continue
 					}
-					shift := float32(sub) / scene.SubpixelPhases
-					const hintMargin = 2.0
-					for _, x := range []float32{g.X, float32(math.Round(float64(g.X)))} {
-						left := x - shift + float32(ox)
-						right := x - shift + float32(ox+mask.Bounds().Dx())
-						if left < line.InkLeft-hintMargin || right > line.InkRight+hintMargin {
-							t.Errorf("size=%g %q face=%d gid=%d sub=%d: mask [%.2f, %.2f] outside ink [%.2f, %.2f] +/- %.0fpx",
-								st.Size, text, g.Face, g.ID, sub, left, right, line.InkLeft, line.InkRight, hintMargin)
-						}
+					lo, hi := origin+line.InkLeft+0.125-1e-3, origin+line.InkRight-0.125+1e-3
+					leftCenter := whole + float32(ox) + 0.5
+					rightCenter := whole + float32(ox+mask.Bounds().Dx()) - 0.5
+					if leftCenter < lo || rightCenter > hi {
+						t.Errorf("size=%g %q face=%d gid=%d origin=%.2f sub=%d: centers [%.3f, %.3f] outside [%.3f, %.3f]",
+							st.Size, text, g.Face, g.ID, origin, sub, leftCenter, rightCenter, lo, hi)
 					}
 					fs.mu.Lock()
 					rec := fs.faces[g.Face-1]
 					var ub box
 					var hasUB bool
+					var isSynthBold bool
 					if rec != nil {
-						ub, hasUB = glyphBox(rec, font.GID(g.ID), float64(g.Size), float64(shift))
+						ub, hasUB = glyphBox(rec, font.GID(g.ID), float64(g.Size), float64(sub)/scene.SubpixelPhases)
+						isSynthBold = rec.syntheticBold
 					}
 					fs.mu.Unlock()
-					if hasUB && (oy < ub.y0-int(hintMargin) || oy+mask.Bounds().Dy() > ub.y1+int(hintMargin)) {
-						t.Errorf("size=%g %q face=%d gid=%d sub=%d: mask y=[%d, %d] outside unhinted y=[%d, %d] +/- %.0fpx",
-							st.Size, text, g.Face, g.ID, sub, oy, oy+mask.Bounds().Dy(), ub.y0, ub.y1, hintMargin)
+					if isSynthBold {
+						synthBoldChecked++
+						if hasUB {
+							maxSBLeft = max(maxSBLeft, float64(ub.x0-ox))
+							maxSBRight = max(maxSBRight, float64(ox+mask.Bounds().Dx()-ub.x1))
+							maxSBTop = max(maxSBTop, float64(ub.y0-oy))
+							maxSBBot = max(maxSBBot, float64(oy+mask.Bounds().Dy()-ub.y1))
+						}
+					} else if hasUB {
+						maxLeftOver = max(maxLeftOver, float64(ub.x0-ox))
+						maxRightOver = max(maxRightOver, float64(ox+mask.Bounds().Dx()-ub.x1))
+						maxTopOver = max(maxTopOver, float64(ub.y0-oy))
+						maxBotOver = max(maxBotOver, float64(oy+mask.Bounds().Dy()-ub.y1))
+					}
+					yMargin := 1
+					if isSynthBold || tc.bold {
+						yMargin = 2
+					}
+					if hasUB && (oy < ub.y0-yMargin || oy+mask.Bounds().Dy() > ub.y1+yMargin) {
+						t.Errorf("size=%g %q face=%d gid=%d sub=%d: mask y=[%d, %d] outside unhinted y=[%d, %d] +/- %dpx",
+							st.Size, text, g.Face, g.ID, sub, oy, oy+mask.Bounds().Dy(), ub.y0, ub.y1, yMargin)
 					}
 				}
+				_ = oy0
 			}
 		}
 	}
+	if checked == 0 {
+		t.Fatal("bounds matrix checked 0 inked glyphs")
+	}
+	if synthBoldChecked == 0 {
+		t.Fatal("bounds matrix checked 0 synthetic-bold glyphs")
+	}
+	t.Logf("bounds matrix checked=%d normalMaxOver(L=%.0f R=%.0f T=%.0f B=%.0f) synthBoldHits=%d synthBoldMaxOver(L=%.0f R=%.0f T=%.0f B=%.0f) px",
+		checked, maxLeftOver, maxRightOver, maxTopOver, maxBotOver, synthBoldChecked, maxSBLeft, maxSBRight, maxSBTop, maxSBBot)
 }
 
 func countIsolatedDarkInterior(m *image.Alpha) (interior255, darkIsolated int) {
@@ -843,6 +928,7 @@ func TestDWriteMemoryComparison(t *testing.T) {
 		rast.Close()
 		fs.Close()
 		runtime.GC()
+		runtime.GC()
 		return int64(live.HeapAlloc) - int64(base.HeapAlloc),
 			int64(after.TotalAlloc - base.TotalAlloc),
 			after.Mallocs - base.Mallocs,
@@ -871,8 +957,9 @@ func TestDWriteToneBuckets(t *testing.T) {
 	defer fsGo.Close()
 	rastGo := fsGo.NewGlyphRasterizer()
 	defer rastGo.Close()
-	if fsGo.GlyphToneBuckets() || rastGo.GlyphToneBuckets() {
-		t.Fatal("AMBI_TEXT_ENGINE=gotext must report GlyphToneBuckets() == false")
+	gGo := fsGo.Layout("O", Style{Size: 32}, LayoutOptions{}).Lines[0].Glyphs[0]
+	if fsGo.GlyphToneBuckets(gGo.Face) || rastGo.GlyphToneBuckets(gGo.Face) {
+		t.Fatal("AMBI_TEXT_ENGINE=gotext must report GlyphToneBuckets(face) == false")
 	}
 
 	fsHeadless, err := NewFontSystem(Options{System: false})
@@ -880,8 +967,9 @@ func TestDWriteToneBuckets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fsHeadless.Close()
-	if fsHeadless.GlyphToneBuckets() || fsHeadless.NewGlyphRasterizer().GlyphToneBuckets() {
-		t.Fatal("Options{System: false} must report GlyphToneBuckets() == false")
+	gHeadless := fsHeadless.Layout("O", Style{Size: 16}, LayoutOptions{}).Lines[0].Glyphs[0]
+	if fsHeadless.GlyphToneBuckets(gHeadless.Face) || fsHeadless.NewGlyphRasterizer().GlyphToneBuckets(gHeadless.Face) {
+		t.Fatal("Options{System: false} must report GlyphToneBuckets(face) == false")
 	}
 
 	t.Setenv(dwTextEngineEnv, "")
@@ -889,16 +977,32 @@ func TestDWriteToneBuckets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fsDW.Close()
 	rastDW := fsDW.NewGlyphRasterizer()
-	defer rastDW.Close()
-	if !fsDW.GlyphToneBuckets() || !rastDW.GlyphToneBuckets() {
-		t.Fatal("active DirectWrite engine must report GlyphToneBuckets() == true")
+	names, err := fsDW.RegisterFont(goregular.TTF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gDW := fsDW.Layout("O", Style{Size: 32}, LayoutOptions{}).Lines[0].Glyphs[0]
+	gMem := fsDW.Layout("O", Style{Size: 16, Family: FormatFamilies(names...)}, LayoutOptions{}).Lines[0].Glyphs[0]
+	gEmoji := fsDW.Layout("😀", Style{Size: 32}, LayoutOptions{}).Lines[0].Glyphs[0]
+	if !fsDW.GlyphToneBuckets(gDW.Face) || !rastDW.GlyphToneBuckets(gDW.Face) {
+		t.Fatal("active DirectWrite face must report GlyphToneBuckets(face) == true")
+	}
+	for name, face := range map[string]uint32{
+		"zero":       0,
+		"max_uint32": math.MaxUint32,
+		"icon":       IconFace,
+		"caption":    CaptionIconFace,
+		"mem":        gMem.Face,
+		"colrv0":     gEmoji.Face,
+	} {
+		if fsDW.GlyphToneBuckets(face) || rastDW.GlyphToneBuckets(face) {
+			t.Fatalf("non-DirectWrite face %s (%d) reported GlyphToneBuckets == true", name, face)
+		}
 	}
 
-	g := fsDW.Layout("O", Style{Size: 32}, LayoutOptions{}).Lines[0].Glyphs[0]
-	m0, ox0, oy0, ok0 := rastDW.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size, Tone: 0})
-	m3, ox3, oy3, ok3 := rastDW.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size, Tone: 3})
+	m0, ox0, oy0, ok0 := rastDW.RasterizeGlyph(scene.GlyphKey{Face: gDW.Face, Glyph: gDW.ID, Size: gDW.Size, Tone: 0})
+	m3, ox3, oy3, ok3 := rastDW.RasterizeGlyph(scene.GlyphKey{Face: gDW.Face, Glyph: gDW.ID, Size: gDW.Size, Tone: 3})
 	if !ok0 || !ok3 || m0 == nil || m3 == nil {
 		t.Fatal("failed to rasterize tone 0 / tone 3 glyph")
 	}
@@ -918,8 +1022,148 @@ func TestDWriteToneBuckets(t *testing.T) {
 	if lifted == 0 {
 		t.Fatal("expected tone 3 to lift at least one antialiased edge pixel")
 	}
+	// Retained DirectWrite face stays bucketized after FontSystem.Close until rastDW.Close.
+	fsDW.Close()
+	if !rastDW.GlyphToneBuckets(gDW.Face) {
+		t.Fatal("retained DirectWrite face lost GlyphToneBuckets after FontSystem.Close")
+	}
 	rastDW.Close()
-	if rastDW.GlyphToneBuckets() {
-		t.Fatal("closed GlyphRasterizer must report GlyphToneBuckets() == false")
+	if rastDW.GlyphToneBuckets(gDW.Face) {
+		t.Fatal("closed GlyphRasterizer must report GlyphToneBuckets == false")
+	}
+}
+
+func growStackAndRasterize(ref *dwReleaseRefs, gid font.GID, depth int) (*image.Alpha, bool) {
+	var pad [2048]byte
+	pad[0] = byte(depth)
+	if depth > 0 {
+		return growStackAndRasterize(ref, gid, depth-1)
+	}
+	m, _, _, ok := rasterizeDW(ref, gid, 32, 0.25, true, false, 0, nil)
+	return m, ok && pad[0] == 0
+}
+
+func TestDWriteStackGrowthOblique(t *testing.T) {
+	find := dirFinder(windowsFontDirs())
+	segoePath := requireSystemFontPath(t, find, "segoeui.ttf")
+	dw, err := newDWFace(segoePath, 0, false, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dw.close()
+	ft, err := dw.shapingFont()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gid, ok := ft.NominalGlyph('H')
+	if !ok {
+		t.Fatal("missing glyph H")
+	}
+	ref := dw.tryRetain()
+	if ref == nil {
+		t.Fatal("tryRetain returned nil")
+	}
+	defer ref.release()
+	for _, depth := range []int{4, 16, 48} {
+		m, ok := growStackAndRasterize(ref, gid, depth)
+		if !ok || m == nil {
+			t.Fatalf("stack depth %d oblique rasterizeDW failed", depth)
+		}
+	}
+}
+
+func TestDWriteRasterizeEdges(t *testing.T) {
+	fs, err := NewFontSystem(Options{System: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	rast := fs.NewGlyphRasterizer()
+	defer rast.Close()
+
+	// Invalid/high face IDs (excluding reserved built-in icon IDs) must return ok=false without panicking.
+	for _, face := range []uint32{0, gnomeCaptionIconFace - 1} {
+		if _, _, _, ok := rast.RasterizeGlyph(scene.GlyphKey{Face: face, Glyph: 1, Size: 16}); ok {
+			t.Fatalf("face %d unexpectedly rasterized", face)
+		}
+	}
+	p := fs.Layout("H ", Style{Size: 16}, LayoutOptions{})
+	gH := p.Lines[0].Glyphs[0]
+	gSpace := p.Lines[0].Glyphs[1]
+	if _, _, _, ok := rast.RasterizeGlyph(scene.GlyphKey{Face: gSpace.Face, Glyph: gSpace.ID, Size: 16}); ok {
+		t.Fatal("space glyph unexpectedly returned ok=true")
+	}
+	fs.mu.Lock()
+	ref := fs.faces[gH.Face-1].dw.tryRetain()
+	fs.mu.Unlock()
+	if ref == nil {
+		t.Fatal("expected DirectWrite ref")
+	}
+	defer ref.release()
+
+	nan := float32(math.NaN())
+	inf := float32(math.Inf(1))
+	for _, tc := range []struct {
+		name  string
+		gid   font.GID
+		size  float32
+		shift float32
+	}{
+		{"gid_overflow", font.GID(math.MaxUint16) + 1, 16, 0},
+		{"size_zero", font.GID(gH.ID), 0, 0},
+		{"size_neg", font.GID(gH.ID), -12, 0},
+		{"size_nan", font.GID(gH.ID), nan, 0},
+		{"size_inf", font.GID(gH.ID), inf, 0},
+		{"size_over_max", font.GID(gH.ID), maxFontSize + 1, 0},
+		{"shift_nan", font.GID(gH.ID), 16, nan},
+		{"shift_inf", font.GID(gH.ID), 16, inf},
+	} {
+		if m, _, _, ok := rasterizeDW(ref, tc.gid, tc.size, tc.shift, false, false, 0, nil); ok || m != nil {
+			t.Fatalf("%s: expected failure, got ok=%v mask=%v", tc.name, ok, m != nil)
+		}
+	}
+}
+
+func TestDWriteConcurrentCloseRace(t *testing.T) {
+	for _, retainFirst := range []bool{false, true} {
+		name := "unretained"
+		if retainFirst {
+			name = "retained"
+		}
+		t.Run(name, func(t *testing.T) {
+			for range 20 {
+				fs, err := NewFontSystem(Options{System: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				g := fs.Layout("Hello 中文", Style{Size: 16}, LayoutOptions{}).Lines[0].Glyphs[0]
+				key := scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size}
+				rast := fs.NewGlyphRasterizer()
+				if retainFirst {
+					if _, _, _, ok := rast.RasterizeGlyph(key); !ok {
+						t.Fatal("initial retain rasterize failed")
+					}
+				}
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					<-start
+					fs.Close()
+				}()
+				go func() {
+					defer wg.Done()
+					<-start
+					for range 16 {
+						_, _, _, _ = rast.RasterizeGlyph(key)
+						_ = rast.GlyphToneBuckets(key.Face)
+					}
+				}()
+				close(start)
+				wg.Wait()
+				rast.Close()
+			}
+		})
 	}
 }

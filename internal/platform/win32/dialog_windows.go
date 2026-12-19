@@ -27,6 +27,8 @@ var (
 		Data4: [8]byte{0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78, 0xab}}
 	iidShellItem = windows.GUID{Data1: 0x43826d1e, Data2: 0xe718, Data3: 0x42ee,
 		Data4: [8]byte{0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe}}
+	iidOleWindow = windows.GUID{Data1: 0x00000114,
+		Data4: [8]byte{0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
 )
 
 // Vtable indices of the methods used. IFileDialog derives from
@@ -52,6 +54,8 @@ const (
 
 	shellItemArrayGetCount  = 7
 	shellItemArrayGetItemAt = 8
+
+	oleWindowGetWindow = 3
 )
 
 // File dialog options (FILEOPENDIALOGOPTIONS) and other COM constants.
@@ -92,9 +96,28 @@ func (o comObject) path() (string, error) {
 	return taskString(name), nil
 }
 
+// closeDialog cancels an active COM file dialog. Because comdlg32 only honors
+// IFileDialog.Close in narrow event-callback contexts, also query IOleWindow
+// and post WM_CLOSE to the dialog HWND when available.
+func (o comObject) closeDialog() {
+	if o == 0 {
+		return
+	}
+	o.call(fileDialogClose, hrCancelled)
+	var oleWin comObject
+	if hr := o.call(unknownQueryInterface, uintptr(unsafe.Pointer(&iidOleWindow)), uintptr(unsafe.Pointer(&oleWin))); !failed(hr) && oleWin != 0 {
+		defer oleWin.release()
+		var dlgHWND uintptr
+		if hr := oleWin.call(oleWindowGetWindow, uintptr(unsafe.Pointer(&dlgHWND))); !failed(hr) && dlgHWND != 0 {
+			postMessage(dlgHWND, wmClose, 0, 0)
+		}
+	}
+}
+
 // OpenFiles implements platform.Platform with IFileOpenDialog. The dialog
-// is modal to the active window of the application, if any; one file
-// dialog is shown at a time.
+// is modal to opts.Parent (or the active window of the application when Parent
+// is nil), if any; one file dialog is shown at a time. An invalid or closed
+// non-nil Parent fails with an error reported through done.
 func (p *plat) OpenFiles(ctx context.Context, opts platform.OpenOptions, done func(paths []string, err error)) {
 	opts.AllowedSuffixes = slices.Clone(opts.AllowedSuffixes)
 	if ctx != nil && ctx.Err() != nil {
@@ -103,17 +126,25 @@ func (p *plat) OpenFiles(ctx context.Context, opts platform.OpenOptions, done fu
 		}
 		return
 	}
-	p.requestDialog(ctx, func(quitting bool) func() {
+	parent, err := validateWindowParent(p, opts.Parent)
+	if err != nil {
+		if done != nil {
+			p.Post(func() { done(nil, err) })
+		}
+		return
+	}
+	p.requestDialog(ctx, parent, func(quitting bool) (func(), *window) {
+		var owner *window
 		var paths []string
 		var err error
 		if !quitting {
-			paths, err = p.showOpenDialog(ctx, opts)
+			owner, paths, err = p.showOpenDialog(ctx, opts, parent)
 		}
 		return func() {
 			if done != nil {
 				done(paths, err)
 			}
-		}
+		}, owner
 	}, func(err error) {
 		if done != nil {
 			done(nil, err)
@@ -124,7 +155,8 @@ func (p *plat) OpenFiles(ctx context.Context, opts platform.OpenOptions, done fu
 // SaveFile implements platform.Platform with IFileSaveDialog, like
 // OpenFiles. The dialog confirms replacing an existing file and creates
 // none; with suffixes it appends the first one to a name without a
-// suffix.
+// suffix. An invalid or closed non-nil Parent fails with an error reported
+// through done.
 func (p *plat) SaveFile(ctx context.Context, opts platform.SaveOptions, done func(path string, err error)) {
 	opts.AllowedSuffixes = slices.Clone(opts.AllowedSuffixes)
 	if ctx != nil && ctx.Err() != nil {
@@ -133,17 +165,25 @@ func (p *plat) SaveFile(ctx context.Context, opts platform.SaveOptions, done fun
 		}
 		return
 	}
-	p.requestDialog(ctx, func(quitting bool) func() {
+	parent, err := validateWindowParent(p, opts.Parent)
+	if err != nil {
+		if done != nil {
+			p.Post(func() { done("", err) })
+		}
+		return
+	}
+	p.requestDialog(ctx, parent, func(quitting bool) (func(), *window) {
+		var owner *window
 		var path string
 		var err error
 		if !quitting {
-			path, err = p.showSaveDialog(ctx, opts)
+			owner, path, err = p.showSaveDialog(ctx, opts, parent)
 		}
 		return func() {
 			if done != nil {
 				done(path, err)
 			}
-		}
+		}, owner
 	}, func(err error) {
 		if done != nil {
 			done("", err)
@@ -158,7 +198,7 @@ func (p *plat) SaveFile(ctx context.Context, opts platform.SaveOptions, done fun
 // functions after it in the batch would wait for the dialog while newer
 // ones ran inside it. While a dialog is requested or shown, fail reports
 // errDialogShown instead.
-func (p *plat) requestDialog(ctx context.Context, show func(quitting bool) (report func()), fail func(error)) {
+func (p *plat) requestDialog(ctx context.Context, parent *window, show func(quitting bool) (report func(), owner *window), fail func(error)) {
 	switch {
 	case p.dialogBusy:
 		p.Post(func() { fail(errDialogShown) })
@@ -167,18 +207,21 @@ func (p *plat) requestDialog(ctx context.Context, show func(quitting bool) (repo
 	default:
 		p.dialogGen++
 		p.dialogBusy = true
-		p.dialogRequest = func(quitting bool) func() {
+		p.dialogRequest = func(quitting bool) (func(), *window) {
 			if ctx != nil && ctx.Err() != nil {
-				return func() { fail(platform.ErrCanceled) }
+				return func() { fail(platform.ErrCanceled) }, parent
 			}
-			report := show(quitting)
+			report, owner := show(quitting)
+			if owner == nil {
+				owner = parent
+			}
 			return func() {
 				if ctx != nil && ctx.Err() != nil {
 					fail(platform.ErrCanceled)
 					return
 				}
 				report()
-			}
+			}, owner
 		}
 		if !postMessage(p.helper, wmAmbiDialog, 0, 0) {
 			p.dialogBusy, p.dialogRequest = false, nil
@@ -195,10 +238,13 @@ func (p *plat) runDialog() {
 	if show == nil {
 		return
 	}
-	report := show(p.quit.Load())
+	report, owner := show(p.quit.Load())
 	p.dialogBusy = false
 	p.enterUI()
 	report()
+	if owner != nil {
+		owner.syncModalEnabled()
+	}
 	p.leaveUI()
 }
 
@@ -255,39 +301,67 @@ func (p *plat) watchDialogCancel(ctx context.Context, closeDialog func(comObject
 }
 
 // show shows d, modal to the active window of the application if there
-// is one, and reports whether the user chose something. The dialog runs a
-// message loop, in which posted functions and frames go on; Quit closes
-// the dialog (runPosted).
+// is one, and reports whether the user chose something.
 func (p *plat) show(ctx context.Context, d comObject) (bool, error) {
-	owner := call(procGetActiveWindow)
-	if w := p.windows[owner]; w == nil || w.closed {
-		owner = 0
+	_, chosen, err := p.showOwned(ctx, d, nil)
+	return chosen, err
+}
+
+// showOwned shows d, modal to explicitParent (when non-nil) or the active
+// application window otherwise, and reports the resolved owner window and
+// whether the user chose something. The dialog runs a message loop, in which
+// posted functions and frames go on; Quit closes the dialog (runPosted).
+func (p *plat) showOwned(ctx context.Context, d comObject, explicitParent *window) (*window, bool, error) {
+	var ownerW *window
+	var owner uintptr
+	if explicitParent != nil {
+		if !explicitParent.isLiveRegular() || explicitParent.hwnd == 0 || p.windows[explicitParent.hwnd] != explicitParent {
+			return nil, false, errors.New("win32: invalid or closed parent window")
+		}
+		ownerW = explicitParent
+		owner = explicitParent.hwnd
+	} else {
+		owner = call(procGetActiveWindow)
+		if w := p.windows[owner]; !w.isLiveRegular() || w.hidden || w.modalBlocked || call(procIsWindowVisible, owner) == 0 {
+			owner = 0
+		} else {
+			ownerW = w
+		}
 	}
 	if ctx != nil && ctx.Done() != nil {
 		stop := p.watchDialogCancel(ctx, func(active comObject) {
-			active.call(fileDialogClose, hrCancelled)
+			active.closeDialog()
 		})
 		defer stop()
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return false, platform.ErrCanceled
+		return ownerW, false, platform.ErrCanceled
+	}
+	// COM IModalWindow.Show skips re-enabling and restoring focus to an owner
+	// HWND that was already disabled on entry (e.g. when modalBlocked was set
+	// beforehand). Temporarily ensure it is enabled so COM owns both transitions
+	// atomically; runDialog re-syncs ownerW.modalBlocked after completion.
+	if owner != 0 && ownerW != nil && call(procIsWindowEnabled, owner) == 0 {
+		call(procEnableWindow, owner, 1)
 	}
 	p.dialog = d
+	p.dialogOwner = owner
 	hr := d.call(modalWindowShow, owner)
 	p.dialog = 0
+	p.dialogOwner = 0
 	switch {
 	case hr == hrCancelled || p.quit.Load():
-		return false, nil
+		return ownerW, false, nil
 	case failed(hr):
-		return false, hresultError("IModalWindow.Show", hr)
+		return ownerW, false, hresultError("IModalWindow.Show", hr)
 	}
-	return true, nil
+	return ownerW, true, nil
 }
 
-func (p *plat) showOpenDialog(ctx context.Context, opts platform.OpenOptions) ([]string, error) {
+func (p *plat) showOpenDialog(ctx context.Context, opts platform.OpenOptions, explicitParent *window) (*window, []string, error) {
 	d, err := p.createDialog(&clsidFileOpenDialog, &iidFileOpenDialog)
 	if err != nil {
-		return nil, err
+		return explicitParent, nil, err
 	}
 	defer d.release()
 	options := uint32(fosPathMustExist | fosFileMustExist)
@@ -301,45 +375,46 @@ func (p *plat) showOpenDialog(ctx context.Context, opts platform.OpenOptions) ([
 		options |= fosAllowMultiSelect
 	}
 	if err := d.setup(options, opts.Title, patterns); err != nil {
-		return nil, err
+		return explicitParent, nil, err
 	}
-	if chosen, err := p.show(ctx, d); !chosen {
-		return nil, err
+	owner, chosen, err := p.showOwned(ctx, d, explicitParent)
+	if !chosen {
+		return owner, nil, err
 	}
 	var items comObject
 	if hr := d.call(fileOpenDialogGetResults, uintptr(unsafe.Pointer(&items))); failed(hr) {
-		return nil, hresultError("IFileOpenDialog.GetResults", hr)
+		return owner, nil, hresultError("IFileOpenDialog.GetResults", hr)
 	}
 	defer items.release()
 	var n uint32
 	if hr := items.call(shellItemArrayGetCount, uintptr(unsafe.Pointer(&n))); failed(hr) {
-		return nil, hresultError("IShellItemArray.GetCount", hr)
+		return owner, nil, hresultError("IShellItemArray.GetCount", hr)
 	}
 	paths := make([]string, 0, n)
 	for i := range n {
 		var item comObject
 		if hr := items.call(shellItemArrayGetItemAt, uintptr(i), uintptr(unsafe.Pointer(&item))); failed(hr) {
-			return nil, hresultError("IShellItemArray.GetItemAt", hr)
+			return owner, nil, hresultError("IShellItemArray.GetItemAt", hr)
 		}
 		path, err := item.path()
 		item.release()
 		if err != nil {
-			return nil, err
+			return owner, nil, err
 		}
 		paths = append(paths, path)
 	}
-	return paths, nil
+	return owner, paths, nil
 }
 
-func (p *plat) showSaveDialog(ctx context.Context, opts platform.SaveOptions) (string, error) {
+func (p *plat) showSaveDialog(ctx context.Context, opts platform.SaveOptions, explicitParent *window) (*window, string, error) {
 	d, err := p.createDialog(&clsidFileSaveDialog, &iidFileSaveDialog)
 	if err != nil {
-		return "", err
+		return explicitParent, "", err
 	}
 	defer d.release()
 	patterns := filePatterns(opts.AllowedSuffixes)
 	if err := d.setup(fosOverwritePrompt|fosPathMustExist|fosNoTestFileCreate, opts.Title, patterns); err != nil {
-		return "", err
+		return explicitParent, "", err
 	}
 	if len(patterns) > 0 {
 		d.call(fileDialogSetDefaultExtension, uintptr(unsafe.Pointer(utf16Ptr(strings.TrimPrefix(patterns[0], "*.")))))
@@ -356,13 +431,15 @@ func (p *plat) showSaveDialog(ctx context.Context, opts platform.SaveOptions) (s
 	if opts.Name != "" {
 		d.call(fileDialogSetFileName, uintptr(unsafe.Pointer(utf16Ptr(opts.Name))))
 	}
-	if chosen, err := p.show(ctx, d); !chosen {
-		return "", err
+	owner, chosen, err := p.showOwned(ctx, d, explicitParent)
+	if !chosen {
+		return owner, "", err
 	}
 	var item comObject
 	if hr := d.call(fileDialogGetResult, uintptr(unsafe.Pointer(&item))); failed(hr) {
-		return "", hresultError("IFileDialog.GetResult", hr)
+		return owner, "", hresultError("IFileDialog.GetResult", hr)
 	}
 	defer item.release()
-	return item.path()
+	path, err := item.path()
+	return owner, path, err
 }

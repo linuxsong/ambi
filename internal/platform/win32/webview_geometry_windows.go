@@ -26,7 +26,6 @@ var (
 	procCreateRoundRectRgn  = gdi32.NewProc("CreateRoundRectRgn")
 	procCombineRgn          = gdi32.NewProc("CombineRgn")
 	procSetWindowRgn        = user32.NewProc("SetWindowRgn")
-	procEnableWindow        = user32.NewProc("EnableWindow")
 	procBeginDeferWindowPos = user32.NewProc("BeginDeferWindowPos")
 	procDeferWindowPos      = user32.NewProc("DeferWindowPos")
 	procEndDeferWindowPos   = user32.NewProc("EndDeferWindowPos")

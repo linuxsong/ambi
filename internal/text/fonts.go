@@ -158,8 +158,9 @@ type faceRec struct {
 	spec   *rasterFaceSpec // published to rasterSpecs on successful load
 	cmap   *cmapEntry      // character map of the file for coverage checks (see coverage)
 	colr   *colrTable      // COLRv0 data, loaded with the face
-	ct     *ctFace         // CoreText face of a macOS font (ADR-005); nil for Go fonts and on Linux
-	ink    inkCache        // ink extents from ct (see extents; under fs.mu)
+	ct     *ctFace         // CoreText face of a macOS font; nil for Go fonts and other platforms
+	dw     *dwFace         // DirectWrite face of a Windows system disk font; nil elsewhere
+	ink    inkCache        // ink extents from ct or dw (see extents; under fs.mu)
 	hb     *harfbuzz.Font  // created on first use (see shapeRun)
 	upem   float64
 	// asc, desc, gap are font units; desc is positive.
@@ -409,6 +410,11 @@ func (fs *FontSystem) load(r *faceRec) *font.Face {
 			r.ct = ct
 		}
 	}
+	if fs.directWrite && r.data == nil && r.source == nil && r.path != "" && !strings.HasPrefix(r.path, "go:") && r.color == NoColor {
+		if dw, err := newDWFace(r.path, r.index, r.variable, r.wght, r.opszValue()); err == nil {
+			r.dw = dw
+		}
+	}
 	ft, err := fs.parse(r, data)
 	if err != nil {
 		r.err = err
@@ -440,6 +446,7 @@ func (fs *FontSystem) load(r *faceRec) *font.Face {
 	spec := &rasterFaceSpec{
 		ft:            face.Font,
 		ct:            r.ct,
+		dw:            r.dw,
 		colr:          r.colr,
 		upem:          r.upem,
 		wght:          r.wght,
@@ -590,7 +597,7 @@ func (fs *FontSystem) parse(r *faceRec, tempData []byte) (*font.Font, error) {
 	}
 	k := fontKey{r.path, r.index}
 	p := fs.fonts[k]
-	if r.ct != nil {
+	if r.ct != nil || r.dw != nil {
 		if p != nil && (p.shapingFt != nil || p.shapingErr != nil) {
 			return p.shapingFt, p.shapingErr
 		}
@@ -641,6 +648,9 @@ func parseFont(r *faceRec) (*font.Font, error) {
 func parseFontWithTemp(r *faceRec, tempData []byte) (*font.Font, error) {
 	if r.ct != nil {
 		return r.ct.shapingFont()
+	}
+	if r.dw != nil {
+		return r.dw.shapingFont()
 	}
 	data := r.data
 	if tempData != nil {

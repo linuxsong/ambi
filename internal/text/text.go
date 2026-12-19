@@ -446,6 +446,8 @@ type FontSystem struct {
 	bidiText []rune
 	// coreText loads system font faces through CoreText (ADR-005, macOS).
 	coreText bool
+	// directWrite loads system disk font faces through DirectWrite on Windows.
+	directWrite bool
 
 	shapes  *lru[shapeKey, *shaped]
 	layouts *lru[layoutKey, *Paragraph]
@@ -480,6 +482,7 @@ func NewFontSystem(opts Options) (*FontSystem, error) {
 			fs.langs = SystemLanguages()
 		}
 		fs.coreText = coreTextAvailable()
+		fs.directWrite = dwriteAvailable()
 		fs.discoverSystem()
 	}
 	fs.sansI = fs.italicOr(fs.sansI, fs.sans)
@@ -508,8 +511,13 @@ func (fs *FontSystem) Close() {
 				continue
 			}
 			for i := range page.specs {
-				if spec := page.specs[i].Load(); spec != nil && spec.ct != nil {
-					spec.ct.close()
+				if spec := page.specs[i].Load(); spec != nil {
+					if spec.ct != nil {
+						spec.ct.close()
+					}
+					if spec.dw != nil {
+						spec.dw.close()
+					}
 				}
 			}
 		}
@@ -517,15 +525,29 @@ func (fs *FontSystem) Close() {
 	fs.rasterSpecs.pages.Store(nil)
 	fs.colorTable.pages.Store(nil)
 	for _, r := range fs.faces {
-		if r != nil && r.ct != nil {
+		if r == nil {
+			continue
+		}
+		if r.ct != nil {
 			r.ct.close()
 			r.ct = nil
 		}
+		if r.dw != nil {
+			r.dw.close()
+			r.dw = nil
+		}
 	}
 	for _, r := range fs.recs {
-		if r != nil && r.ct != nil {
+		if r == nil {
+			continue
+		}
+		if r.ct != nil {
 			r.ct.close()
 			r.ct = nil
+		}
+		if r.dw != nil {
+			r.dw.close()
+			r.dw = nil
 		}
 	}
 	for _, ch := range fs.chains {

@@ -291,8 +291,14 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 				run: r.style}
 			if b, ok := glyphInkBox(rec, g.Glyph, size); ok {
 				x := x0 + int64(sg.xoff)
-				sg.inkL = x + int64(b.x0)*64 - 32
-				sg.inkR = x + int64(b.x1)*64 + 32
+				pad := int64(32)
+				if rec.dw != nil {
+					// DirectWrite hinted masks can expand beyond unhinted design
+					// bounds by up to 1 px per edge plus subpixel phase shift.
+					pad = 128
+				}
+				sg.inkL = x + int64(b.x0)*64 - pad
+				sg.inkR = x + int64(b.x1)*64 + pad
 			}
 			sh.glyphs = append(sh.glyphs, sg)
 		}

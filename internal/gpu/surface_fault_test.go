@@ -115,7 +115,7 @@ func TestPresentAfterDeviceLoss(t *testing.T) {
 		destroyDevice(t, c)
 		if reported {
 			// A queue write reports the loss as a validation error.
-			c.draw.WriteBuffer(c.viewport, 0, make([]byte, 16))
+			c.draw.WriteBuffer(c.activeSlot().viewport, 0, make([]byte, 16))
 			if c.DeviceError() == nil {
 				t.Fatal("queue write on a lost device reported nothing")
 			}
@@ -243,7 +243,7 @@ func TestSurfaceCurrentTextureDeviceLostBeforeNativeAcquire(t *testing.T) {
 
 	s.SetNextValidator(func() bool {
 		destroyDevice(t, c)
-		c.draw.WriteBuffer(c.viewport, 0, make([]byte, 16))
+		c.draw.WriteBuffer(c.activeSlot().viewport, 0, make([]byte, 16))
 		return true
 	})
 

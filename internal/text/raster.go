@@ -135,6 +135,18 @@ func (fs *FontSystem) NewGlyphRasterizer() *GlyphRasterizer {
 	return &GlyphRasterizer{specs: &fs.rasterSpecs}
 }
 
+// Close releases any native rasterizer resources retained by r and clears its
+// caches. Calling Close more than once is safe; after Close, RasterizeGlyph
+// returns ok=false for font faces. Callers must not invoke Close concurrently
+// with RasterizeGlyph.
+func (r *GlyphRasterizer) Close() {
+	if r == nil {
+		return
+	}
+	r.specs = nil
+	r.states = nil
+}
+
 // RasterizeGlyph implements scene.GlyphRasterizer without locking FontSystem.mu.
 // Unknown or not-yet-loaded face IDs return ok=false rather than loading files.
 func (r *GlyphRasterizer) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool) {

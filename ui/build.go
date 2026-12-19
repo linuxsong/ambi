@@ -125,6 +125,7 @@ type frame struct {
 	verifyBuild     *verifyBuildTape
 	verifyStyles    map[string][]verifyCall
 	buildPostCommit []postCommitEvent
+	navStacks       *navStackFrame
 }
 
 // buildContext holds low-frequency, inherited build-pass context using
@@ -1483,7 +1484,7 @@ func (w *windowRuntime) repaintFrame(fallback *repaintFallback) (f *frame, accep
 	}()
 	p := w.presented
 	rf := *p
-	rf.repainted, rf.exits, rf.exiting = true, nil, nil
+	rf.repainted, rf.exits, rf.exiting, rf.navStacks = true, nil, nil, nil
 	rf.indNodes, rf.indParts = nil, nil // painted again
 	rf.delayWakeAt = time.Time{}
 	rf.hasBuildStyleAnim = false
@@ -1787,6 +1788,8 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		return b.buildWebView(e, parent, owner, scope, ts, disabled)
 	case contextLowerable:
 		return b.buildContextLowerable(e, parent, owner, scope, ts, disabled)
+	case navStackLowerable:
+		return e.buildNavigationStack(b, parent, owner, scope, ts, disabled)
 	case frameLowerable:
 		return b.buildFrameLowerable(e, parent, owner, scope, ts, disabled)
 	case *ToolbarElement:

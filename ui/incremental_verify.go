@@ -625,6 +625,8 @@ func cloneVerifyState(v *elemState) *elemState {
 		s := *c
 		s.panes = maps.Clone(c.panes)
 		x.comp = &s
+	case *navStackState:
+		x.comp = cloneNavStackState(c)
 	case *numberState:
 		s := *c
 		x.comp = &s

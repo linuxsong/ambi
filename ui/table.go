@@ -33,25 +33,55 @@ type TableSort struct {
 	Descending bool
 }
 
-// TableColumn describes one table column. Create it with Col or TextCol.
-type TableColumn[T any] struct {
-	id, title   string
-	cell        func(cx *Cx, item T, index int) Element
-	text        func(item T) string
-	width       float32 // fixed width (flex == 0)
-	flex        float32 // share of the free width (> 0: flexible)
-	minW        float32
-	align       Align
-	pin         ColumnPin
-	sortable    bool
-	wrap        bool
-	nonMovable  bool
-	nonHideable bool
-	maxLines    int
+const (
+	columnLockDefault uint8 = iota
+	columnLockFalse
+	columnLockTrue
+)
+
+func columnLockValue(v bool) uint8 {
+	if v {
+		return columnLockTrue
+	}
+	return columnLockFalse
 }
 
-func (c *TableColumn[T]) isMovable() bool  { return !c.nonMovable }
-func (c *TableColumn[T]) isHideable() bool { return !c.nonHideable }
+// TableColumn describes one table column. Create it with Col or TextCol.
+type TableColumn[T any] struct {
+	id, title     string
+	cell          func(cx *Cx, item T, index int) Element
+	text          func(item T) string
+	width         float32 // fixed width (flex == 0)
+	flex          float32 // share of the free width (> 0: flexible)
+	minW          float32
+	align         Align
+	pin           ColumnPin
+	sortable      bool
+	wrap          bool
+	movableState  uint8
+	hideableState uint8
+	maxLines      int
+}
+
+func columnIsMovable[T any](c *TableColumn[T], treeColID string) bool {
+	if c == nil {
+		return false
+	}
+	if c.movableState != columnLockDefault {
+		return c.movableState == columnLockTrue
+	}
+	return treeColID == "" || c.id != treeColID
+}
+
+func columnIsHideable[T any](c *TableColumn[T], treeColID string) bool {
+	if c == nil {
+		return false
+	}
+	if c.hideableState != columnLockDefault {
+		return c.hideableState == columnLockTrue
+	}
+	return treeColID == "" || c.id != treeColID
+}
 
 // Col returns a column whose cells are built by cell. id names the header
 // cell and the cell in every row (unique among the table's columns, no
@@ -101,7 +131,7 @@ func (c *TableColumn[T]) Sortable() *TableColumn[T] { c.sortable = true; return 
 // Movable controls whether the column may be reordered by drag or keyboard
 // (default true).
 func (c *TableColumn[T]) Movable(movable bool) *TableColumn[T] {
-	c.nonMovable = !movable
+	c.movableState = columnLockValue(movable)
 	return c
 }
 
@@ -116,7 +146,7 @@ func (c *TableColumn[T]) Pin(pin ColumnPin) *TableColumn[T] {
 // Hideable controls whether the column may be hidden through HiddenColumns or
 // the built-in column menu (default true).
 func (c *TableColumn[T]) Hideable(hideable bool) *TableColumn[T] {
-	c.nonHideable = !hideable
+	c.hideableState = columnLockValue(hideable)
 	return c
 }
 
@@ -391,12 +421,7 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 	id := joinID(scope, t.id)
 	ts := &tableState{}
 	if t.id != "" { // without an ID the build reports an error
-		// Table dispatch disables reuse before consuming the internal column state.
-		st := b.w.state(id)
-		if st.table == nil {
-			st.table = ts
-		}
-		ts = st.table
+		ts = tableStateFor(b, id)
 	}
 	rowH := t.rowH
 	if rowH <= 0 {

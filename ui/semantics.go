@@ -305,16 +305,12 @@ func (s *semBuilder) compute(n *node, depth int, key string) *semOut {
 	default:
 		spliced := n.role == RoleNone && (n.id == "" || n.attrs != nil && n.attrs.exposure == semanticChildrenOnly)
 		scope, uncached := s.labelScope, s.uncached
-		switch n.role {
-		case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
-			RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		if isLabelTextControlRole(n.role) {
 			s.labelScope = semLabelControl
-		default:
-			if scope == semLabelControl && semanticLabelBoundary(n) {
-				// A memoized descendant can move across this boundary without
-				// its labelText bit changing. Keep its cached label output intact.
-				s.labelScope, s.uncached = semLabelBody, true
-			}
+		} else if scope == semLabelControl && semanticLabelBoundary(n) {
+			// A memoized descendant can move across this boundary without
+			// its labelText bit changing. Keep its cached label output intact.
+			s.labelScope, s.uncached = semLabelBody, true
 		}
 		var only *semOut
 		switch {

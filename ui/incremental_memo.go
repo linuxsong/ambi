@@ -95,9 +95,7 @@ func (b *builder) memoInput(parent *node, ts textStyle, disabled bool) memoInput
 		in.fill = parent.up == nil || parent.fillChild
 	}
 	for p := parent; p != nil; p = b.f.parent(p) {
-		switch p.role {
-		case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
-			RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		if isLabelTextControlRole(p.role) {
 			in.labelText = true
 			return in
 		}

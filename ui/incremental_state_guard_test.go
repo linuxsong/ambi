@@ -171,7 +171,7 @@ var incrementalBuilderStateAccess = map[string]string{
 	"select.go:lowerSelect:b.w.state(full)":                "Select dispatch disables reuse before reading open, search state or retaining its handlers.",
 	"numberfield.go:lowerFrame:b.w.state(full)":            "frameLowerable dispatch disables reuse before reading the edit text.",
 	"split.go:lowerFrame:b.w.state(full)":                  "frameLowerable dispatch disables reuse before reading split drag state.",
-	"table.go:lowerTable:b.w.state(id)":                    "tableLowerable dispatch disables reuse before reading column widths, order, visibility, and pins.",
+	"table_columns.go:tableStateFor:b.w.state(id)":         "tableLowerable dispatch disables reuse before reading column widths, order, visibility, and pins.",
 	"tabs.go:revealTab:b.w.state(bar.id)":                  "Tabs dispatch disables reuse before reading tabs reveal state.",
 	"incremental_views.go:readState:b.w.state(id)":         "The dependency-registration wrapper itself must reach runtime state.",
 	"listrows.go:measureRows:b.w.states[l.id]":             "Post-layout measurement consumes List state; List construction is never reused.",

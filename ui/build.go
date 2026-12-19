@@ -2358,9 +2358,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 			b.appendStaticToolbarOverflowButton(n, owner, n.scope, n.ts, n.disabled, staticOverflow)
 		}
 	}
-	switch n.role {
-	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
-		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+	if isLabelTextControlRole(n.role) {
 		markLabelText(n)
 	}
 	if (d.preset == divPresetSectionHeader || d.preset == divPresetListSectionHeader) &&
@@ -2416,6 +2414,18 @@ func (b *builder) setPrivate(n *node, own bool) {
 	if p := b.f.parent(n); own || p != nil && p.private {
 		n.private = true
 		b.markPrivate()
+	}
+}
+
+// isLabelTextControlRole reports whether role marks descendant text as its label
+// rather than independent static text nodes.
+func isLabelTextControlRole(role Role) bool {
+	switch role {
+	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
+		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		return true
+	default:
+		return false
 	}
 }
 

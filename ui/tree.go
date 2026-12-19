@@ -159,8 +159,9 @@ type treeSpec struct {
 }
 
 type treeInfo struct {
-	level, parent int  // depth from 1; the parent's row, -1 for a top-level item
-	branch, open  bool // has children; expanded
+	level, parent      int  // depth from 1; the parent's row, -1 for a top-level item
+	setIndex, setCount int  // zero-based sibling index and sibling group size
+	branch, open       bool // has children; expanded
 }
 
 type treeRow[T any] struct {
@@ -179,7 +180,7 @@ func (t *TreeElement[T]) lowerList(b *builder, scope string) *DivElement {
 	if prev := b.w.presentedNode(joinID(scope, t.id)); prev != nil && prev.list != nil && prev.list.tree != nil {
 		hint = prev.list.n
 	}
-	rows, info, selected := t.flatten(hint)
+	rows, info, selected := flattenTree(t.model, t.expanded, t.selected, hint)
 	spec := &treeSpec{rows: info}
 	if onExpand := t.onExpand; onExpand != nil {
 		spec.expand = func(cx *Cx, i int, open bool) { onExpand(cx, rows[i].key, open) }
@@ -223,10 +224,9 @@ func (t *TreeElement[T]) lowerList(b *builder, scope string) *DivElement {
 	return l.lowerList(b, scope)
 }
 
-// flatten writes each visible item and its hierarchy metadata directly
+// flattenTree writes each visible item and its hierarchy metadata directly
 // to their final slices, reserving space for a whole sibling group.
-func (t *TreeElement[T]) flatten(hint int) ([]treeRow[T], []treeInfo, int) {
-	m, expanded := t.model, t.expanded
+func flattenTree[T any](m TreeModel[T], expanded func(string) bool, selectedKey string, hint int) ([]treeRow[T], []treeInfo, int) {
 	if m == nil {
 		return nil, nil, -1
 	}
@@ -239,11 +239,15 @@ func (t *TreeElement[T]) flatten(hint int) ([]treeRow[T], []treeInfo, int) {
 	walk = func(items []T, level, parent int) {
 		rows = slices.Grow(rows, len(items))
 		info = slices.Grow(info, len(items))
-		for _, item := range items {
+		for idx, item := range items {
 			key := m.Key(item)
-			r := treeInfo{level: level, parent: parent, branch: m.HasChildren(item)}
+			r := treeInfo{
+				level: level, parent: parent,
+				setIndex: idx, setCount: len(items),
+				branch: m.HasChildren(item),
+			}
 			r.open = r.branch && expanded != nil && expanded(key)
-			if t.selected != "" && key == t.selected {
+			if selectedKey != "" && key == selectedKey {
 				selected = len(rows)
 			}
 			rows = append(rows, treeRow[T]{item, key})

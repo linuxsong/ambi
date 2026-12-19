@@ -12,6 +12,7 @@ import (
 // tableColumnEngine holds the column configuration shared by tabular widgets.
 type tableColumnEngine[T any] struct {
 	tableID            string
+	treeColumnID       string
 	cols               []*TableColumn[T]
 	sorts              []TableSort
 	onSort             func(cx *Cx, sorts []TableSort)
@@ -28,6 +29,23 @@ type tableColumnEngine[T any] struct {
 	onPinChange        func(cx *Cx, columnID string, pin ColumnPin)
 	columnMenu         bool
 	columnContextMenu  func(cx *Cx, columnID string) []MenuItem
+}
+
+func tableStateFor(b *builder, id string) *tableState {
+	// Table dispatch disables reuse before consuming the internal column state.
+	st := b.w.state(id)
+	if st.table == nil {
+		st.table = &tableState{}
+	}
+	return st.table
+}
+
+func (e *tableColumnEngine[T]) isMovable(c *TableColumn[T]) bool {
+	return columnIsMovable(c, e.treeColumnID)
+}
+
+func (e *tableColumnEngine[T]) isHideable(c *TableColumn[T]) bool {
+	return columnIsHideable(c, e.treeColumnID)
 }
 
 type tableColDrag struct {
@@ -185,7 +203,7 @@ func (e *tableColumnEngine[T]) resolveColumns(b *builder, ts *tableState) tableC
 	allOrder := mergeColumnOrder(e.activeOrder(ts), rawIDs)
 	hidden := e.activeHidden(ts)
 	pins := e.resolveEffectivePins(ts, rawCols)
-	visCols, startCount, endCount := partitionColumnsByPin(resolveVisibleColumns(allOrder, byID, hidden), pins)
+	visCols, startCount, endCount := partitionColumnsByPin(resolveVisibleColumns(allOrder, byID, hidden, e.treeColumnID), pins)
 	layout := buildColumnLayout(b, visCols, ts, e.onResize != nil, true)
 	layout.rawCols = rawCols
 	layout.rawIDs = rawIDs
@@ -285,7 +303,7 @@ func mergeColumnOrder(preferred, rawIDs []string) []string {
 	return order
 }
 
-func resolveVisibleColumns[T any](order []string, byID map[string]*TableColumn[T], hidden map[string]bool) []*TableColumn[T] {
+func resolveVisibleColumns[T any](order []string, byID map[string]*TableColumn[T], hidden map[string]bool, treeColID string) []*TableColumn[T] {
 	if len(order) == 0 {
 		return nil
 	}
@@ -295,13 +313,18 @@ func resolveVisibleColumns[T any](order []string, byID map[string]*TableColumn[T
 		if c == nil {
 			continue
 		}
-		if c.isHideable() && hidden[id] {
+		if columnIsHideable(c, treeColID) && hidden[id] {
 			continue
 		}
 		vis = append(vis, c)
 	}
-	// Never hide every column; keep at least the first column in order.
+	// Never hide every column; prefer keeping the tree column, else the first in order.
 	if len(vis) == 0 {
+		if treeColID != "" {
+			if c := byID[treeColID]; c != nil {
+				return []*TableColumn[T]{c}
+			}
+		}
 		for _, id := range order {
 			if c := byID[id]; c != nil {
 				return []*TableColumn[T]{c}
@@ -395,12 +418,12 @@ func columnDropAfter(localX, width float32, dir LayoutDirection) bool {
 	return localX >= width/2
 }
 
-func canMoveColumnRange[T any](order []string, byID map[string]*TableColumn[T], fromIdx, insertIdx int) bool {
+func canMoveColumnRange[T any](order []string, byID map[string]*TableColumn[T], fromIdx, insertIdx int, treeColID string) bool {
 	if fromIdx < 0 || fromIdx >= len(order) || insertIdx < 0 || insertIdx > len(order) {
 		return false
 	}
 	src := byID[order[fromIdx]]
-	if src == nil || !src.isMovable() {
+	if !columnIsMovable(src, treeColID) {
 		return false
 	}
 	lo, hi := insertIdx, fromIdx
@@ -408,14 +431,14 @@ func canMoveColumnRange[T any](order []string, byID map[string]*TableColumn[T], 
 		lo, hi = fromIdx+1, insertIdx
 	}
 	for i := lo; i < hi; i++ {
-		if c := byID[order[i]]; c != nil && !c.isMovable() {
+		if c := byID[order[i]]; c != nil && !columnIsMovable(c, treeColID) {
 			return false
 		}
 	}
 	return true
 }
 
-func reorderColumnIDs[T any](order []string, byID map[string]*TableColumn[T], sourceID, targetID string, after bool) ([]string, bool) {
+func reorderColumnIDs[T any](order []string, byID map[string]*TableColumn[T], sourceID, targetID string, after bool, treeColID string) ([]string, bool) {
 	if sourceID == "" || targetID == "" || sourceID == targetID {
 		return nil, false
 	}
@@ -428,7 +451,7 @@ func reorderColumnIDs[T any](order []string, byID map[string]*TableColumn[T], so
 	if after {
 		insertIdx++
 	}
-	if !canMoveColumnRange(order, byID, fromIdx, insertIdx) {
+	if !canMoveColumnRange(order, byID, fromIdx, insertIdx, treeColID) {
 		return nil, false
 	}
 	if fromIdx < insertIdx {
@@ -443,17 +466,17 @@ func reorderColumnIDs[T any](order []string, byID map[string]*TableColumn[T], so
 	return slices.Insert(next, insertIdx, sourceID), true
 }
 
-func isColumnHidden[T any](c *TableColumn[T], hidden map[string]bool) bool {
-	return c == nil || (c.isHideable() && hidden[c.id])
+func isColumnHidden[T any](c *TableColumn[T], hidden map[string]bool, treeColID string) bool {
+	return c == nil || (columnIsHideable(c, treeColID) && hidden[c.id])
 }
 
-func visibleColumnOrderChanged[T any](before, after []string, byID map[string]*TableColumn[T], hidden map[string]bool) bool {
+func visibleColumnOrderChanged[T any](before, after []string, byID map[string]*TableColumn[T], hidden map[string]bool, treeColID string) bool {
 	bi, ai := 0, 0
 	for {
-		for bi < len(before) && isColumnHidden(byID[before[bi]], hidden) {
+		for bi < len(before) && isColumnHidden(byID[before[bi]], hidden, treeColID) {
 			bi++
 		}
-		for ai < len(after) && isColumnHidden(byID[after[ai]], hidden) {
+		for ai < len(after) && isColumnHidden(byID[after[ai]], hidden, treeColID) {
 			ai++
 		}
 		if bi == len(before) || ai == len(after) {
@@ -467,9 +490,9 @@ func visibleColumnOrderChanged[T any](before, after []string, byID map[string]*T
 	}
 }
 
-func reorderDraggedColumnIDs[T any](order []string, byID map[string]*TableColumn[T], hidden map[string]bool, sourceID, targetID string, after bool) ([]string, bool) {
-	next, moved := reorderColumnIDs(order, byID, sourceID, targetID, after)
-	if !moved || !visibleColumnOrderChanged(order, next, byID, hidden) {
+func reorderDraggedColumnIDs[T any](order []string, byID map[string]*TableColumn[T], hidden map[string]bool, sourceID, targetID string, after bool, treeColID string) ([]string, bool) {
+	next, moved := reorderColumnIDs(order, byID, sourceID, targetID, after, treeColID)
+	if !moved || !visibleColumnOrderChanged(order, next, byID, hidden, treeColID) {
 		return nil, false
 	}
 	return next, true
@@ -484,9 +507,9 @@ func pinForID(pins map[string]ColumnPin, colID string) ColumnPin {
 
 // reorderColumnInZone restricts drag reordering to columns sharing the same pin
 // zone (start, center, or end), keeping all other zones in their existing slots.
-func reorderColumnInZone[T any](order []string, byID map[string]*TableColumn[T], hidden map[string]bool, pins map[string]ColumnPin, sourceID, targetID string, after bool) ([]string, bool) {
+func reorderColumnInZone[T any](order []string, byID map[string]*TableColumn[T], hidden map[string]bool, pins map[string]ColumnPin, sourceID, targetID string, after bool, treeColID string) ([]string, bool) {
 	if len(pins) == 0 {
-		return reorderDraggedColumnIDs(order, byID, hidden, sourceID, targetID, after)
+		return reorderDraggedColumnIDs(order, byID, hidden, sourceID, targetID, after, treeColID)
 	}
 	zonePin := pinForID(pins, sourceID)
 	if zonePin != pinForID(pins, targetID) {
@@ -498,7 +521,7 @@ func reorderColumnInZone[T any](order []string, byID map[string]*TableColumn[T],
 			zone = append(zone, id)
 		}
 	}
-	nextZone, moved := reorderDraggedColumnIDs(zone, byID, hidden, sourceID, targetID, after)
+	nextZone, moved := reorderDraggedColumnIDs(zone, byID, hidden, sourceID, targetID, after, treeColID)
 	if !moved {
 		return nil, false
 	}
@@ -513,7 +536,7 @@ func reorderColumnInZone[T any](order []string, byID map[string]*TableColumn[T],
 	return out, true
 }
 
-func stepVisibleColumnInZone[T any](visCols []*TableColumn[T], order []string, byID map[string]*TableColumn[T], pins map[string]ColumnPin, colID string, dir int) ([]string, bool) {
+func stepVisibleColumnInZone[T any](visCols []*TableColumn[T], order []string, byID map[string]*TableColumn[T], pins map[string]ColumnPin, colID string, dir int, treeColID string) ([]string, bool) {
 	if dir != -1 && dir != 1 {
 		return nil, false
 	}
@@ -526,16 +549,16 @@ func stepVisibleColumnInZone[T any](visCols []*TableColumn[T], order []string, b
 		return nil, false
 	}
 	cur, neighbor := visCols[idx], visCols[neighborIdx]
-	if cur == nil || neighbor == nil || !cur.isMovable() || !neighbor.isMovable() {
+	if !columnIsMovable(cur, treeColID) || !columnIsMovable(neighbor, treeColID) {
 		return nil, false
 	}
 	if pinForID(pins, cur.id) != pinForID(pins, neighbor.id) {
 		return nil, false
 	}
 	if len(pins) == 0 {
-		return reorderColumnIDs(order, byID, colID, neighbor.id, dir > 0)
+		return reorderColumnIDs(order, byID, colID, neighbor.id, dir > 0, treeColID)
 	}
-	return reorderColumnInZone(order, byID, nil, pins, colID, neighbor.id, dir > 0)
+	return reorderColumnInZone(order, byID, nil, pins, colID, neighbor.id, dir > 0, treeColID)
 }
 
 func (e *tableColumnEngine[T]) emitSort(cx *Cx, columnID string, shift bool) {
@@ -561,7 +584,7 @@ func (e *tableColumnEngine[T]) applyOrderChange(cx *Cx, ts *tableState, next []s
 
 func (e *tableColumnEngine[T]) applyVisibilityChange(cx *Cx, ts *tableState, colID string, visible bool, layout tableColumnLayout[T]) {
 	c := layout.byID[colID]
-	if c == nil || !c.isHideable() {
+	if !e.isHideable(c) {
 		return
 	}
 	if !visible && len(layout.cols) <= 1 {
@@ -609,7 +632,7 @@ func (e *tableColumnEngine[T]) applyResetColumns(cx *Cx, ts *tableState, layout 
 	var revealIDs []string
 	if e.onVisibilityChange != nil {
 		for _, c := range layout.rawCols {
-			if c.isHideable() && layout.hidden[c.id] {
+			if e.isHideable(c) && layout.hidden[c.id] {
 				revealIDs = append(revealIDs, c.id)
 			}
 		}
@@ -749,7 +772,8 @@ func (e *tableColumnEngine[T]) applyHeaderSortIndicator(b *builder, h *DivElemen
 }
 
 func (e *tableColumnEngine[T]) attachColumnDrag(h *DivElement, headerID string, c *TableColumn[T], ts *tableState, layout tableColumnLayout[T]) {
-	if c.isMovable() {
+	treeColID := e.treeColumnID
+	if e.isMovable(c) {
 		colID := c.id
 		orderSnap := layout.allOrder
 		byIDSnap := layout.byID
@@ -760,7 +784,7 @@ func (e *tableColumnEngine[T]) attachColumnDrag(h *DivElement, headerID string, 
 			headerID: headerID,
 			columnID: colID,
 			canDrop: func(targetColID string, after bool) bool {
-				_, ok := reorderColumnInZone(orderSnap, byIDSnap, hiddenSnap, pinsSnap, colID, targetColID, after)
+				_, ok := reorderColumnInZone(orderSnap, byIDSnap, hiddenSnap, pinsSnap, colID, targetColID, after, treeColID)
 				return ok
 			},
 		})
@@ -774,7 +798,7 @@ func (e *tableColumnEngine[T]) attachColumnDrag(h *DivElement, headerID string, 
 		after := columnDropAfter(ev.X, ev.Width, cx.LayoutDirection())
 		liveOrder := mergeColumnOrder(e.activeOrder(ts), layout.rawIDs)
 		livePins := e.resolveEffectivePins(ts, layout.rawCols)
-		next, moved := reorderColumnInZone(liveOrder, layout.byID, e.activeHidden(ts), livePins, drag.columnID, targetID, after)
+		next, moved := reorderColumnInZone(liveOrder, layout.byID, e.activeHidden(ts), livePins, drag.columnID, targetID, after, treeColID)
 		if moved {
 			e.applyOrderChange(cx, ts, next)
 		}
@@ -800,7 +824,7 @@ func (e *tableColumnEngine[T]) handleHeaderKey(cx *Cx, headerID string, c *Table
 		if key == KeyLeft {
 			dir = -1
 		}
-		if next, moved := stepVisibleColumnInZone(layout.cols, layout.allOrder, layout.byID, layout.pins, c.id, dir); moved {
+		if next, moved := stepVisibleColumnInZone(layout.cols, layout.allOrder, layout.byID, layout.pins, c.id, dir, e.treeColumnID); moved {
 			e.applyOrderChange(cx, ts, next)
 			if e.shouldRevealMovedHeader(cx.w, headerID, c.id) {
 				cx.w.revealFocus = true
@@ -952,8 +976,8 @@ func (e *tableColumnEngine[T]) buildMoveMenuItems(cx *Cx, s *Strings, colID stri
 	if cx.LayoutDirection() == LayoutDirectionRightToLeft {
 		leftDir, rightDir = 1, -1
 	}
-	leftNext, canLeft := stepVisibleColumnInZone(layout.cols, layout.allOrder, layout.byID, layout.pins, colID, leftDir)
-	rightNext, canRight := stepVisibleColumnInZone(layout.cols, layout.allOrder, layout.byID, layout.pins, colID, rightDir)
+	leftNext, canLeft := stepVisibleColumnInZone(layout.cols, layout.allOrder, layout.byID, layout.pins, colID, leftDir, e.treeColumnID)
+	rightNext, canRight := stepVisibleColumnInZone(layout.cols, layout.allOrder, layout.byID, layout.pins, colID, rightDir, e.treeColumnID)
 	return []MenuItem{
 		{
 			ID:       "move-left",
@@ -974,7 +998,7 @@ func (e *tableColumnEngine[T]) buildVisibilityMenuItems(_ *Strings, ts *tableSta
 	var checks []MenuItem
 	visibleCount := len(layout.cols)
 	for _, col := range layout.rawCols {
-		if !col.isHideable() {
+		if !e.isHideable(col) {
 			continue
 		}
 		cid := col.id

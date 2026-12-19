@@ -57,6 +57,11 @@ func buildAllResourcesScene() (*scene.Scene, *fakeRaster) {
 	sc.AddGlyph(scene.Glyph{Key: key('A'), X: 16, Y: 28, Color: black})
 	sc.AddImage(scene.Image{Bounds: scene.Rect{X: 80, Y: 10, W: 24, H: 24}, Src: pixels, Key: 1, Opacity: 1})
 	sc.AddMask(scene.Mask{X: 112, Y: 10, Src: mask, Key: 2, Color: blue})
+	sc.AddGradMask(scene.GradMask{
+		X: 128, Y: 10, Src: mask, Key: 2,
+		T0: 0, GX: 0.125, Opacity: 0.9,
+		C0: scene.Color{R: 1, A: 1}, C1: scene.Color{B: 1, A: 1},
+	})
 	// Two overlapping primitives prevent single-primitive layer elision so
 	// layer pages, layerViews, and slot @group(0) bind groups are all exercised.
 	sc.PushLayer(plainLayer(scene.Rect{X: 12, Y: 60, W: 120, H: 44}, 0.8))
@@ -145,6 +150,7 @@ type slotHandleSnapshot struct {
 	shadows     webgpu.Buffer
 	images      webgpu.Buffer
 	masks       webgpu.Buffer
+	gradMasks   webgpu.Buffer
 	layers      webgpu.Buffer
 	layerViews  webgpu.Buffer
 	maskTex     webgpu.Texture
@@ -165,6 +171,7 @@ func snapshotSlotHandles(s *frameUploadSlot) slotHandleSnapshot {
 		shadows:     s.shadows.buffer,
 		images:      s.images.buffer,
 		masks:       s.masks.buffer,
+		gradMasks:   s.gradMasks.buffer,
 		layers:      s.layers.buffer,
 		layerViews:  s.layerViews.buffer,
 		maskTex:     s.maskTex,
@@ -177,7 +184,7 @@ func snapshotSlotHandles(s *frameUploadSlot) slotHandleSnapshot {
 func assertSnapshotAllNonZero(t *testing.T, idx int, snap slotHandleSnapshot) {
 	t.Helper()
 	if snap.viewport == 0 || snap.quads == 0 || snap.glyphs == 0 || snap.shadows == 0 ||
-		snap.images == 0 || snap.masks == 0 || snap.layers == 0 || snap.layerViews == 0 ||
+		snap.images == 0 || snap.masks == 0 || snap.gradMasks == 0 || snap.layers == 0 || snap.layerViews == 0 ||
 		snap.maskTex == 0 || snap.maskTexView == 0 || snap.mainGroup == 0 || snap.slotGroup0 == 0 {
 		t.Fatalf("slot %d missing handle in snapshot: %+v", idx, snap)
 	}
@@ -186,7 +193,7 @@ func assertSnapshotAllNonZero(t *testing.T, idx int, snap slotHandleSnapshot) {
 func assertSnapshotsDisjoint(t *testing.T, i, j int, a, b slotHandleSnapshot) {
 	t.Helper()
 	if a.viewport == b.viewport || a.quads == b.quads || a.glyphs == b.glyphs ||
-		a.shadows == b.shadows || a.images == b.images || a.masks == b.masks ||
+		a.shadows == b.shadows || a.images == b.images || a.masks == b.masks || a.gradMasks == b.gradMasks ||
 		a.layers == b.layers || a.layerViews == b.layerViews ||
 		a.maskTex == b.maskTex || a.maskTexView == b.maskTexView ||
 		a.mainGroup == b.mainGroup || a.slotGroup0 == b.slotGroup0 {
@@ -875,6 +882,11 @@ func TestUploadSlotsZeroAllocsSteadyState(t *testing.T) {
 	mixed.Reset(256, 256, black)
 	mixed.AddImage(scene.Image{Bounds: scene.Rect{X: 10, Y: 10, W: 16, H: 16}, Src: img, Key: 1, Opacity: 1})
 	mixed.AddMask(scene.Mask{X: 40, Y: 10, Src: mask, Key: 2, Color: white})
+	mixed.AddGradMask(scene.GradMask{
+		X: 50, Y: 10, Src: mask, Key: 2,
+		T0: 0, GX: 0.25, Opacity: 0.8,
+		C0: scene.Color{R: 1, A: 1}, C1: scene.Color{B: 1, A: 1},
+	})
 	mixed.AddQuad(scene.Quad{Bounds: scene.Rect{X: 70, Y: 10, W: 16, H: 16}, Fill: white})
 	assertZeroFullFrame("mixed-materials", &mixed, nil)
 }

@@ -299,6 +299,7 @@ func abs32(v float32) float32 {
 }
 
 func finite64(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+func finite32(v float32) bool { return finite64(float64(v)) }
 
 // MaskSize is the largest side of a Mask in pixels.
 const MaskSize = 64
@@ -318,6 +319,26 @@ type Mask struct {
 	Key uint64
 	// Color is straight alpha; coverage multiplies Color.A.
 	Color Color
+}
+
+// GradMask draws a coverage mask filled with a 2-stop linear gradient in
+// premultiplied RGBA space, one mask pixel per target pixel: mask pixel (0, 0)
+// lands on the pixel at (X, Y) rounded to whole pixels. T0 is the normalized
+// gradient parameter at (X, Y), and (GX, GY) are its per-pixel steps.
+type GradMask struct {
+	X, Y float32
+	// Src holds the coverage, at most MaskSize pixels a side, and gives the
+	// mask its size; AddGradMask skips masks without it. The renderer reads
+	// its pixels only when Key is not cached.
+	Src *image.Alpha
+	// Key identifies the coverage in Src, sharing cache space with Mask.
+	Key uint64
+	// T0, GX, GY define t(lx, ly) = T0 + lx*GX + ly*GY in tile-local pixels.
+	T0, GX, GY float32
+	// Opacity is straight alpha in [0, 1].
+	Opacity float32
+	// C0 and C1 are premultiplied RGBA endpoints (R, G, B multiplied by A).
+	C0, C1 Color
 }
 
 // GlyphKey identifies one rasterized glyph image. Face values are assigned by
@@ -385,6 +406,8 @@ const (
 	CmdImages
 	// CmdMasks draws Masks[Start:End].
 	CmdMasks
+	// CmdGradMasks draws GradMasks[Start:End].
+	CmdGradMasks
 	// CmdLayer begins layer Layers[Start]: the commands up to the matching
 	// CmdLayerEnd draw into it, and it is composited at CmdLayerEnd under
 	// the clip selected before the CmdLayer.
@@ -611,6 +634,13 @@ func (s *Scene) drawnExtent(i int) Rect {
 				}
 				add(Rect{m.X, m.Y, float32(m.Src.Rect.Dx()), float32(m.Src.Rect.Dy())})
 			}
+		case CmdGradMasks:
+			for _, m := range s.GradMasks[c.Start:c.End] {
+				if m.Src == nil {
+					continue
+				}
+				add(Rect{m.X, m.Y, float32(m.Src.Rect.Dx()), float32(m.Src.Rect.Dy())})
+			}
 		case CmdLayer:
 			add(s.Layers[c.Start].composited(s.layerTransform(c.Start)))
 			for depth := 1; depth > 0; {
@@ -653,6 +683,7 @@ const (
 	elideQuad elidePrimKind = iota
 	elideImage
 	elideMask
+	elideGradMask
 )
 
 type elidePrim struct {
@@ -674,6 +705,7 @@ type Scene struct {
 	Shadows     []Shadow
 	Images      []Image
 	Masks       []Mask
+	GradMasks   []GradMask
 	Clips       []Clip
 	ClipMasks   []ClipMask
 	Layers      []Layer
@@ -749,6 +781,7 @@ func (s *Scene) Clone() *Scene {
 	c.Shadows = slices.Clone(s.Shadows)
 	c.Images = slices.Clone(s.Images)
 	c.Masks = slices.Clone(s.Masks)
+	c.GradMasks = slices.Clone(s.GradMasks)
 	c.Clips = slices.Clone(s.Clips)
 	c.ClipMasks = slices.Clone(s.ClipMasks)
 	c.Layers = slices.Clone(s.Layers)
@@ -769,8 +802,9 @@ func (s *Scene) Reset(width, height int, clearColor Color) {
 	// Drop pixel references held by the reused storage.
 	clear(s.Images)
 	clear(s.Masks)
+	clear(s.GradMasks)
 	s.borderEdges = s.borderEdges[:0]
-	s.Quads, s.Glyphs, s.Shadows, s.Images, s.Masks = s.Quads[:0], s.Glyphs[:0], s.Shadows[:0], s.Images[:0], s.Masks[:0]
+	s.Quads, s.Glyphs, s.Shadows, s.Images, s.Masks, s.GradMasks = s.Quads[:0], s.Glyphs[:0], s.Shadows[:0], s.Images[:0], s.Masks[:0], s.GradMasks[:0]
 	s.Clips, s.ClipMasks, s.Layers, s.Cmds = s.Clips[:0], s.ClipMasks[:0], s.Layers[:0], s.Cmds[:0]
 	s.LayerTransforms = s.LayerTransforms[:0]
 	s.layerRanges = s.layerRanges[:0]
@@ -983,6 +1017,32 @@ func (s *Scene) AddMask(m Mask) {
 	}
 	s.Masks = append(s.Masks, m)
 	s.extend(CmdMasks, len(s.Masks))
+}
+
+// AddGradMask appends a linear-gradient mask, skipping invisible, empty,
+// non-finite, or fully clipped masks. The transform moves it without scaling
+// its pixels or altering its tile-local gradient parameters.
+func (s *Scene) AddGradMask(m GradMask) {
+	t := s.Transform()
+	m.X, m.Y = m.X*t.Scale+t.X, m.Y*t.Scale+t.Y
+	if !(m.Opacity > 0) || m.Src == nil {
+		return
+	}
+	if !(m.C0.A > 0 || m.C1.A > 0) {
+		return
+	}
+	if !finite32(m.X) || !finite32(m.Y) ||
+		!finite32(m.T0) || !finite32(m.GX) || !finite32(m.GY) || !finite32(m.Opacity) ||
+		!finite32(m.C0.R) || !finite32(m.C0.G) || !finite32(m.C0.B) || !finite32(m.C0.A) ||
+		!finite32(m.C1.R) || !finite32(m.C1.G) || !finite32(m.C1.B) || !finite32(m.C1.A) {
+		return
+	}
+	w, h := m.Src.Rect.Dx(), m.Src.Rect.Dy()
+	if w <= 0 || h <= 0 || (Rect{m.X, m.Y, float32(w), float32(h)}).Intersect(s.current().Rect).Empty() {
+		return
+	}
+	s.GradMasks = append(s.GradMasks, m)
+	s.extend(CmdGradMasks, len(s.GradMasks))
 }
 
 // PushClip intersects the current clip with r until the matching PopClip.
@@ -1229,6 +1289,14 @@ func pixelFootprint(r Rect) Rect {
 	return Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 }
 
+func snappedMaskBox(x, y float32, src *image.Alpha, activeClip Rect) Rect {
+	// Match renderer whole-pixel rounding so abutting canvas tiles stay
+	// disjoint while subpixel-rounded overlaps fall back to a layer.
+	rx := float32(math.Floor(float64(x) + 0.5))
+	ry := float32(math.Floor(float64(y) + 0.5))
+	return (Rect{rx, ry, float32(src.Rect.Dx()), float32(src.Rect.Dy())}).Intersect(activeClip)
+}
+
 func (s *Scene) collectElidePrimitives(o openLayer, bounds Rect, prims *[maxElidePrimitives]elidePrim) (int, bool) {
 	nPrims := 0
 	addPrim := func(kind elidePrimKind, index int, box Rect) bool {
@@ -1287,12 +1355,17 @@ func (s *Scene) collectElidePrimitives(o openLayer, bounds Rect, prims *[maxElid
 				if m.Src == nil {
 					return 0, false
 				}
-				// Match renderer whole-pixel rounding so abutting canvas tiles stay
-				// disjoint while subpixel-rounded overlaps fall back to a layer.
-				rx := float32(math.Floor(float64(m.X) + 0.5))
-				ry := float32(math.Floor(float64(m.Y) + 0.5))
-				box := (Rect{rx, ry, float32(m.Src.Rect.Dx()), float32(m.Src.Rect.Dy())}).Intersect(activeClip)
-				if !addPrim(elideMask, mi, box) {
+				if !addPrim(elideMask, mi, snappedMaskBox(m.X, m.Y, m.Src, activeClip)) {
+					return 0, false
+				}
+			}
+		case CmdGradMasks:
+			for mi := c.Start; mi < c.End; mi++ {
+				m := s.GradMasks[mi]
+				if m.Src == nil || !(m.Opacity >= 0 && m.Opacity <= 1) {
+					return 0, false
+				}
+				if !addPrim(elideGradMask, mi, snappedMaskBox(m.X, m.Y, m.Src, activeClip)) {
 					return 0, false
 				}
 			}
@@ -1353,6 +1426,8 @@ func (s *Scene) tryElideLayer(o openLayer) bool {
 			s.Images[p.index].Opacity *= alpha
 		case elideMask:
 			s.Masks[p.index].Color.A *= alpha
+		case elideGradMask:
+			s.GradMasks[p.index].Opacity *= alpha
 		}
 	}
 	outer := Clip{Rect: Rect{W: float32(s.Width), H: float32(s.Height)}, MaskIndex: -1}
@@ -1498,7 +1573,7 @@ func (s *Scene) Redacted() *Scene {
 // Pos is a position in the display list: the start or end of a range for
 // CopyFrom and CopyTranslated.
 type Pos struct {
-	cmds, quads, glyphs, shadows, images, masks, clips, clipMasks, layers int
+	cmds, quads, glyphs, shadows, images, masks, gradMasks, clips, clipMasks, layers int
 }
 
 // Mark is a position that Rewind can return to: Pos and what the scene
@@ -1560,7 +1635,8 @@ func (s *Scene) end() Pos {
 	return Pos{
 		cmds: len(s.Cmds), quads: len(s.Quads), glyphs: len(s.Glyphs),
 		shadows: len(s.Shadows), images: len(s.Images), masks: len(s.Masks),
-		clips: len(s.Clips), clipMasks: len(s.ClipMasks), layers: len(s.Layers),
+		gradMasks: len(s.GradMasks),
+		clips:     len(s.Clips), clipMasks: len(s.ClipMasks), layers: len(s.Layers),
 	}
 }
 
@@ -1582,7 +1658,7 @@ func (s *Scene) position() Mark {
 // Drawn reports whether a primitive was added since p.
 func (s *Scene) Drawn(p Pos) bool {
 	return len(s.Quads) != p.quads || len(s.Glyphs) != p.glyphs || len(s.Shadows) != p.shadows ||
-		len(s.Images) != p.images || len(s.Masks) != p.masks
+		len(s.Images) != p.images || len(s.Masks) != p.masks || len(s.GradMasks) != p.gradMasks
 }
 
 // Rewind drops what was added since mark m and restores the display list,
@@ -1603,6 +1679,7 @@ func (s *Scene) rewind(m Mark) {
 	}
 	clear(s.Images[p.images:])
 	clear(s.Masks[p.masks:])
+	clear(s.GradMasks[p.gradMasks:])
 	// Entries popped since m are logged when a mark saw them, the first pop
 	// of each at least; restoring the log backwards leaves the oldest. Layer
 	// bounds are restored before Layers is cut.
@@ -1634,7 +1711,7 @@ func (s *Scene) rewind(m Mark) {
 	s.LayerTransforms = s.LayerTransforms[:m.layerTransforms]
 	s.layerRanges = s.layerRanges[:p.layers]
 	s.Quads, s.Glyphs, s.Shadows = s.Quads[:p.quads], s.Glyphs[:p.glyphs], s.Shadows[:p.shadows]
-	s.Images, s.Masks = s.Images[:p.images], s.Masks[:p.masks]
+	s.Images, s.Masks, s.GradMasks = s.Images[:p.images], s.Masks[:p.masks], s.GradMasks[:p.gradMasks]
 	// A trailing primitive command may have been extended in place by
 	// extendRange, and a trailing CmdClip pointed at a newer entry by
 	// setClip; its entry at m is the last one (setClip keeps it).
@@ -1651,6 +1728,8 @@ func (s *Scene) rewind(m Mark) {
 			last.End = min(last.End, len(s.Images))
 		case CmdMasks:
 			last.End = min(last.End, len(s.Masks))
+		case CmdGradMasks:
+			last.End = min(last.End, len(s.GradMasks))
 		case CmdClip:
 			last.Start, last.End = p.clips-1, p.clips
 		}
@@ -1879,6 +1958,19 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, outerM
 				m := src.Masks[j]
 				m.X, m.Y, m.Color = m.X+dx, m.Y+dy, mul(m.Color)
 				s.AddMask(m)
+			}
+		case CmdGradMasks:
+			a, b := span(c, from.gradMasks, to.gradMasks)
+			if a < b {
+				flushClip()
+			}
+			for j := a; j < b; j++ {
+				m := src.GradMasks[j]
+				m.X, m.Y = m.X+dx, m.Y+dy
+				if groups == 0 {
+					m.Opacity = min(1, m.Opacity*alpha)
+				}
+				s.AddGradMask(m)
 			}
 		case CmdClip:
 			if first+i < from.cmds && c.Start < from.clips {

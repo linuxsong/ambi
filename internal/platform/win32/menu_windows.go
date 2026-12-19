@@ -17,7 +17,7 @@ var _ platform.NativeMenuBarWindow = (*window)(nil)
 func (w *window) HasNativeMenuBar() bool { return !w.noMenuBar }
 
 func (w *window) canOpenMenu() bool {
-	return !w.closed && !w.hidden &&
+	return !w.closed && !w.hidden && !w.modalBlocked &&
 		call(procIsWindowVisible, w.hwnd) != 0 &&
 		call(procWebGetForeground) == w.hwnd
 }

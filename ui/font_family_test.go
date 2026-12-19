@@ -1657,14 +1657,13 @@ func TestTextAreaAndEditorOverflowWrap(t *testing.T) {
 
 	// 1. Default (unset & uninherited) is OverflowWrapAnywhere.
 	checkWrap(OverflowWrapAnywhere, true)
-	hOneRow := float32(0)
 	hMultiRow := h.Find("root/wrap/ed").Bounds[3]
 
 	// 2. Inherited OverflowWrapNormal stops mid-word breaking (including Editor MaxRows).
 	update(h, v, func() { parentSet = true; parentWrap = OverflowWrapNormal })
 	noErrors(t, h)
 	checkWrap(OverflowWrapNormal, false)
-	hOneRow = h.Find("root/wrap/ed").Bounds[3]
+	hOneRow := h.Find("root/wrap/ed").Bounds[3]
 	if !(hMultiRow > hOneRow) {
 		t.Fatalf("Editor MaxRows height should shrink under inherited OverflowWrapNormal: multi=%v one=%v", hMultiRow, hOneRow)
 	}

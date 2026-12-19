@@ -407,7 +407,7 @@ func partialKeyboardFocusTarget(n *node) bool {
 		return true
 	}
 	switch n.role {
-	case RoleTextField, RoleSearchBox, RoleSpinButton, RoleList, RoleTable, RoleTree, RoleGrid:
+	case RoleTextField, RoleSearchBox, RoleSpinButton, RoleList, RoleListBox, RoleTable, RoleTree, RoleGrid:
 		return true
 	}
 	return false

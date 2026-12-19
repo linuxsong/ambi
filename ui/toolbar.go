@@ -269,20 +269,17 @@ func (t *ToolbarElement) buildToolbar(b *builder, parent *node, owner View, scop
 func (b *builder) buildToolbarItemNode(el Element, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
 	if wrap, ok := el.(*ToolbarItemElement); ok {
 		ch := wrap.child
-		unwrapped := false
-		for {
-			tsEl, ok := ch.(*themeScopeEl)
-			if !ok || tsEl.theme != nil {
-				break
+		if tsEl, ok := ch.(*themeScopeEl); ok && tsEl.theme == nil {
+			prevScope := b.enterLocal(0, "toolbar-theme", scope)
+			defer b.restoreOutputScope(prevScope)
+			for {
+				ch = b.evalThemeScope(tsEl, owner, scope, ts.layoutDirection, b.th)
+				next, ok := ch.(*themeScopeEl)
+				if !ok || next.theme != nil {
+					break
+				}
+				tsEl = next
 			}
-			if !unwrapped {
-				prevScope := b.enterLocal(0, "toolbar-theme", scope)
-				defer b.restoreOutputScope(prevScope)
-			}
-			ch = b.evalThemeScope(tsEl, owner, scope, ts.layoutDirection, b.th)
-			unwrapped = true
-		}
-		if unwrapped {
 			wrapCopy := *wrap
 			wrapCopy.child = ch
 			el = &wrapCopy

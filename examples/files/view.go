@@ -250,7 +250,7 @@ func (b *Browser) previewPane(cx *ui.Cx) ui.Element {
 
 func (b *Browser) statusBar(cx *ui.Cx) ui.Element {
 	th := cx.Theme()
-	msg := ""
+	var msg string
 	switch {
 	case b.loading[b.cur] != 0:
 		msg = "Loading " + b.cur + "…"

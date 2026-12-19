@@ -15,6 +15,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-alpha.6] - 2026-12-19
+
+Windows native windowing & modality, dense chart & path rendering optimizations, virtualized overlay lists, and cross-platform reliability alpha pre-release with zero breaking API changes relative to `v0.1.0-alpha.5`.
+
+### Added
+
+- **Windows Parent-Child Windows, Window Modality & Native File Dialog Ownership**:
+  - Full Windows support for parent-child window hierarchies, dialog and utility window roles, window-level and application-level modal blocking with click bounce and focus handoff, cross-DPI parent-centered placement, and attaching native file dialogs to their owning window (completing desktop parity with macOS and Linux).
+- **Virtualized Lists in Overlays & Listbox Accessibility Roles**:
+  - Added support for embedding virtualized `List` views inside popovers and dropdown overlays, along with `RoleListBox` and `RoleOption` accessibility roles across desktop platforms.
+
+### Performance
+
+- **Dense Chart & Vector Path Rendering**:
+  - Reduced geometry overhead and retained memory for large area charts via shared curves, flat baselines, and lossless collinear simplification with zero visual difference.
+  - Added bounded tile-index memory eviction with lazy rebuild, decoupled path cache lookup from partial viewport clipping for zero command rescans while scrolling, and introduced a fast single-pass rasterization path for monotone area fills.
+- **macOS Native Metal Multi-Slot Foundations**:
+  - Extended the native macOS Metal offscreen backend with multi-slot in-flight command completion tracking toward higher GPU throughput (default runtime backend behavior remains unchanged).
+
+### Fixed & Improved
+
+- **Modal Window Hide Ordering**:
+  - Fixed modal unblocking and owner focus restoration order when hiding active modal windows.
+- **Repository-Wide Code Quality & Stability**:
+  - Cleaned up static-analysis defects, wasted allocations, and unreachable code across packages.
+
 ## [0.1.0-alpha.5] - 2026-12-18
 
 Linux windowing & modality, visual layout debugging, macOS native Metal backend foundations, and interaction reliability alpha pre-release with zero breaking API changes relative to `v0.1.0-alpha.4`.

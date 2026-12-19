@@ -1,7 +1,6 @@
 package paint
 
 import (
-	"image"
 	"math"
 	"unsafe"
 )
@@ -42,31 +41,15 @@ type derivedPathSlot struct {
 	rawHiX float64
 	rawHiY float64
 
-	h0      uint64
-	h1      uint64
-	relMinX int32
-	relMinY int32
-	relW    int32
-	relH    int32
+	h0        uint64
+	h1        uint64
+	localRefX int32
+	localRefY int32
 
 	scale     uint8
 	qual      uint8
 	hasBounds bool
 	hasHash   bool
-}
-
-func (s *derivedPathSlot) matchesRel(rel image.Rectangle) bool {
-	return int(s.relMinX) == rel.Min.X &&
-		int(s.relMinY) == rel.Min.Y &&
-		int(s.relW) == rel.Dx() &&
-		int(s.relH) == rel.Dy()
-}
-
-func (s *derivedPathSlot) setRel(rel image.Rectangle) {
-	s.relMinX = int32(rel.Min.X)
-	s.relMinY = int32(rel.Min.Y)
-	s.relW = int32(rel.Dx())
-	s.relH = int32(rel.Dy())
 }
 
 // DerivedCacheStats reports counters and residency metrics for PathDerivedCache.
@@ -254,7 +237,7 @@ func (c *PathDerivedCache) recordBounds(existing *derivedPathSlot, id uint64, sc
 	sl.hasBounds = true
 }
 
-func (c *PathDerivedCache) recordHash(existing *derivedPathSlot, id uint64, scaleTag uint8, qual uint8, h0, h1 uint64, rel image.Rectangle) {
+func (c *PathDerivedCache) recordHash(existing *derivedPathSlot, id uint64, scaleTag uint8, qual uint8, h0, h1 uint64, localRefX, localRefY int32) {
 	sl := existing
 	if sl == nil {
 		sl = c.allocSlot(id, scaleTag)
@@ -271,7 +254,8 @@ func (c *PathDerivedCache) recordHash(existing *derivedPathSlot, id uint64, scal
 	sl.qual = derivedQualOK
 	sl.h0 = h0
 	sl.h1 = h1
-	sl.setRel(rel)
+	sl.localRefX = localRefX
+	sl.localRefY = localRefY
 	sl.hasHash = true
 }
 
@@ -295,10 +279,6 @@ func coordInSafeGrid(orig, scaled float64) bool {
 
 func isSafeIntCoord(v float64) bool {
 	return finite(v) && math.Trunc(v) == v && math.Abs(v) <= derivedCacheMaxCoord
-}
-
-func fitsInt32(v int) bool {
-	return v >= math.MinInt32 && v <= math.MaxInt32
 }
 
 // NoteFallback records an external fallback (such as an operation forced

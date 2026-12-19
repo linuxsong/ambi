@@ -37,9 +37,11 @@ var (
 	procDrawMenuBar                   = user32.NewProc("DrawMenuBar")
 	procEmptyClipboard                = user32.NewProc("EmptyClipboard")
 	procEnableMenuItem                = user32.NewProc("EnableMenuItem")
+	procEnableWindow                  = user32.NewProc("EnableWindow")
 	procEndMenu                       = user32.NewProc("EndMenu")
 	procEnumDisplayMonitors           = user32.NewProc("EnumDisplayMonitors")
 	procEnumDisplaySettingsW          = user32.NewProc("EnumDisplaySettingsW")
+	procFlashWindowEx                 = user32.NewProc("FlashWindowEx")
 	procGetActiveWindow               = user32.NewProc("GetActiveWindow")
 	procGetAncestor                   = user32.NewProc("GetAncestor")
 	procGetCapture                    = user32.NewProc("GetCapture")
@@ -51,6 +53,7 @@ var (
 	procGetDoubleClickTime            = user32.NewProc("GetDoubleClickTime")
 	procGetDpiForSystem               = user32.NewProc("GetDpiForSystem")
 	procGetDpiForWindow               = user32.NewProc("GetDpiForWindow")
+	procGetForegroundWindow           = user32.NewProc("GetForegroundWindow")
 	procGetGUIThreadInfo              = user32.NewProc("GetGUIThreadInfo")
 	procGetKeyState                   = user32.NewProc("GetKeyState")
 	procGetKeyboardLayout             = user32.NewProc("GetKeyboardLayout")
@@ -61,17 +64,20 @@ var (
 	procGetSystemMenu                 = user32.NewProc("GetSystemMenu")
 	procGetSysColor                   = user32.NewProc("GetSysColor")
 	procGetSystemMetricsForDpi        = user32.NewProc("GetSystemMetricsForDpi")
+	procGetWindow                     = user32.NewProc("GetWindow")
 	procGetWindowLongPtrW             = user32.NewProc("GetWindowLongPtrW")
 	procGetWindowPlacement            = user32.NewProc("GetWindowPlacement")
 	procGetWindowRect                 = user32.NewProc("GetWindowRect")
 	procInsertMenuItemW               = user32.NewProc("InsertMenuItemW")
 	procIsClipboardFormatAvailable    = user32.NewProc("IsClipboardFormatAvailable")
 	procIsIconic                      = user32.NewProc("IsIconic")
+	procIsWindowEnabled               = user32.NewProc("IsWindowEnabled")
 	procIsWindowVisible               = user32.NewProc("IsWindowVisible")
 	procIsZoomed                      = user32.NewProc("IsZoomed")
 	procLoadCursorW                   = user32.NewProc("LoadCursorW")
 	procLoadImageW                    = user32.NewProc("LoadImageW")
 	procMapVirtualKeyW                = user32.NewProc("MapVirtualKeyW")
+	procMessageBeep                   = user32.NewProc("MessageBeep")
 	procMonitorFromPoint              = user32.NewProc("MonitorFromPoint")
 	procMonitorFromRect               = user32.NewProc("MonitorFromRect")
 	procMonitorFromWindow             = user32.NewProc("MonitorFromWindow")
@@ -84,6 +90,7 @@ var (
 	procReleaseCapture                = user32.NewProc("ReleaseCapture")
 	procScreenToClient                = user32.NewProc("ScreenToClient")
 	procSendMessageW                  = user32.NewProc("SendMessageW")
+	procSetActiveWindow               = user32.NewProc("SetActiveWindow")
 	procSetCapture                    = user32.NewProc("SetCapture")
 	procSetCaretPos                   = user32.NewProc("SetCaretPos")
 	procSetClipboardData              = user32.NewProc("SetClipboardData")
@@ -166,14 +173,14 @@ var (
 var requiredProcs = []*windows.LazyProc{
 	procAdjustWindowRectExForDpi, procChangeWindowMessageFilterEx, procClientToScreen,
 	procCloseClipboard, procCreateCaret, procCreateIcon, procCreateMenu, procCreatePopupMenu, procCreateWindowExW, procDefWindowProcW,
-	procDestroyCaret, procDestroyIcon, procDestroyMenu, procDestroyWindow, procDispatchMessageW, procDrawMenuBar, procEmptyClipboard, procEnableMenuItem, procEndMenu, procEnumDisplayMonitors, procEnumDisplaySettingsW,
+	procDestroyCaret, procDestroyIcon, procDestroyMenu, procDestroyWindow, procDispatchMessageW, procDrawMenuBar, procEmptyClipboard, procEnableMenuItem, procEnableWindow, procEndMenu, procEnumDisplayMonitors, procEnumDisplaySettingsW, procFlashWindowEx,
 	procGetActiveWindow, procGetAncestor, procGetCapture, procGetCaretBlinkTime, procGetClassNameW, procGetClientRect, procGetClipboardData, procGetCursorPos,
-	procGetDoubleClickTime, procGetDpiForSystem, procGetDpiForWindow, procGetGUIThreadInfo, procGetKeyState, procGetKeyboardLayout, procGetMessageTime,
-	procGetMessageW, procGetMonitorInfoW, procGetSysColor, procGetSystemMenu, procGetSystemMetricsForDpi, procGetWindowLongPtrW, procGetWindowPlacement, procGetWindowRect, procInsertMenuItemW,
+	procGetDoubleClickTime, procGetDpiForSystem, procGetDpiForWindow, procGetForegroundWindow, procGetGUIThreadInfo, procGetKeyState, procGetKeyboardLayout, procGetMessageTime,
+	procGetMessageW, procGetMonitorInfoW, procGetSysColor, procGetSystemMenu, procGetSystemMetricsForDpi, procGetWindow, procGetWindowLongPtrW, procGetWindowPlacement, procGetWindowRect, procInsertMenuItemW,
 	procIsClipboardFormatAvailable,
-	procIsIconic, procIsWindowVisible, procIsZoomed, procLoadCursorW, procLoadImageW, procMapVirtualKeyW, procMonitorFromPoint, procMonitorFromRect, procMonitorFromWindow, procMsgWaitForMultipleObjectsEx, procOpenClipboard,
+	procIsIconic, procIsWindowEnabled, procIsWindowVisible, procIsZoomed, procLoadCursorW, procLoadImageW, procMapVirtualKeyW, procMessageBeep, procMonitorFromPoint, procMonitorFromRect, procMonitorFromWindow, procMsgWaitForMultipleObjectsEx, procOpenClipboard,
 	procPeekMessageW, procPostMessageW, procPostQuitMessage, procRegisterClassExW,
-	procRegisterWindowMessageW, procReleaseCapture, procScreenToClient, procSendMessageW, procSetCapture, procSetCaretPos, procSetClipboardData,
+	procRegisterWindowMessageW, procReleaseCapture, procScreenToClient, procSendMessageW, procSetActiveWindow, procSetCapture, procSetCaretPos, procSetClipboardData,
 	procSetCursor, procSetForegroundWindow, procSetMenu, procSetProcessDpiAwarenessContext, procSetWinEventHook,
 	procSetWindowLongPtrW, procSetWindowPlacement, procSetWindowPos, procSetWindowTextW, procShowWindow, procSystemParametersInfoW, procTrackMouseEvent,
 	procTrackPopupMenuEx, procTranslateMessage, procUnhookWinEvent, procValidateRect, procWindowFromPoint,
@@ -244,9 +251,7 @@ const (
 	wmNCHitTest                   = 0x0084
 	wmNCActivate                  = 0x0086
 	wmNCMouseMove                 = 0x00a0
-	wmNCLButtonDown               = 0x00a1
 	wmNCLButtonUp                 = 0x00a2
-	wmNCLButtonDblClk             = 0x00a3
 	wmNCRButtonDown               = 0x00a4
 	wmNCRButtonUp                 = 0x00a5
 	wmNCRButtonDblClk             = 0x00a6
@@ -268,7 +273,6 @@ const (
 	wmSysCommand                  = 0x0112
 	wmMenuChar                    = 0x0120
 	wmMouseMove                   = 0x0200
-	wmLButtonDown                 = 0x0201
 	wmLButtonUp                   = 0x0202
 	wmRButtonDown                 = 0x0204
 	wmRButtonUp                   = 0x0205
@@ -370,9 +374,11 @@ const (
 const (
 	wsPopup          = 0x80000000
 	wsExTopmost      = 0x00000008
-	wsExToolWindow   = 0x00000080
 	gwlStyle         = ^uintptr(15) // GWL_STYLE (-16)
+	gwlExStyle       = ^uintptr(19) // GWL_EXSTYLE (-20)
+	gwOwner          = 4
 	waInactive       = 0
+	flashwCaption    = 0x00000001
 	hwndTop          = 0
 	hwndTopmost      = ^uintptr(0) // HWND_TOPMOST (-1)
 	cwUseDefault     = 0x80000000
@@ -506,6 +512,15 @@ type imeCharPosition struct {
 	pt            point
 	lineHeight    uint32
 	document      rect
+}
+
+// flashWInfo is FLASHWINFO.
+type flashWInfo struct {
+	size    uint32
+	hwnd    uintptr
+	flags   uint32
+	count   uint32
+	timeout uint32
 }
 
 // addrPointer converts an address the system returned (a locked global

@@ -1181,3 +1181,135 @@ func TestGUIAccessKitOnDemandActivation(t *testing.T) {
 		})
 	})
 }
+
+func TestGUIAccessKitExplicitListBoxAndOption(t *testing.T) {
+	requireGUIAccessKit(t)
+	w := openWindow(t, platform.WindowOptions{Title: "AccessKit listbox and option", Width: 360, Height: 280, Hidden: true}, &recorder{})
+	emptyBox := &platform.AXNode{ID: "empty", Role: "listbox", Label: "Empty Choices", Checked: -1, X: 10, Y: 10, W: 140, H: 24}
+	trig := &platform.AXNode{
+		ID: "trig", Role: "button", Label: "Choose", Focused: true, HasPopup: "listbox", Expanded: new(true),
+		ActiveDescendantID: "box/o2", Checked: -1, X: 10, Y: 40, W: 140, H: 28, Actions: []string{"press", "focus"},
+	}
+	h1 := &platform.AXNode{ID: "box/h1", Role: "heading", Label: "Group", Checked: -1, X: 10, Y: 72, W: 200, H: 24}
+	o1 := &platform.AXNode{ID: "box/o1", Role: "option", Label: "Alpha", Index: new(0), Count: new(2), Selected: true, Checked: -1, X: 10, Y: 96, W: 200, H: 28, Actions: []string{"press", "select", "deselect"}}
+	o2 := &platform.AXNode{ID: "box/o2", Role: "option", Label: "Beta", Index: new(1), Count: new(2), Selected: false, Checked: -1, X: 10, Y: 124, W: 200, H: 28, Actions: []string{"press", "select", "deselect"}}
+	box := &platform.AXNode{
+		ID: "box", Role: "listbox", Label: "Choices", Multiselectable: true, Count: new(2), Checked: -1,
+		X: 10, Y: 72, W: 200, H: 80, Children: []*platform.AXNode{h1, o1, o2},
+	}
+
+	onMain(t, func() {
+		w.SetAccessibility(&platform.AXNode{ID: "root", Role: "window", Checked: -1, W: 360, H: 280, Children: []*platform.AXNode{emptyBox, trig, box}})
+	})
+	exerciseAccessKitFocus(t, w)
+	onMain(t, func() {
+		byName := map[string]objc.ID{}
+		var walk func(objc.ID)
+		walk = func(parent objc.ID) {
+			for _, child := range axArray(send(parent, "accessibilityChildren")) {
+				name := goString(send(child, "accessibilityTitle"))
+				if name == "" {
+					name = goString(send(child, "accessibilityLabel"))
+				}
+				if name == "" {
+					if v := send(child, "accessibilityValue"); v != 0 {
+						name = goString(v)
+					}
+				}
+				if name != "" {
+					byName[name] = child
+				}
+				walk(child)
+			}
+		}
+		walk(w.view)
+
+		emptyEl := byName["Empty Choices"]
+		boxEl := byName["Choices"]
+		groupEl := byName["Group"]
+		alpha := byName["Alpha"]
+		beta := byName["Beta"]
+		trigEl := byName["Choose"]
+		if emptyEl == 0 || boxEl == 0 || groupEl == 0 || alpha == 0 || beta == 0 || trigEl == 0 {
+			t.Fatalf("missing AccessKit listbox nodes: %v", byName)
+		}
+		if got := goString(send(emptyEl, "accessibilityRole")); got != "AXList" {
+			t.Errorf("empty listbox role = %q, want AXList", got)
+		}
+		if got := goString(send(boxEl, "accessibilityRole")); got != "AXList" {
+			t.Errorf("listbox role = %q, want AXList", got)
+		}
+		if role := goString(send(groupEl, "accessibilityRole")); role != "AXHeading" && role != "Heading" {
+			t.Errorf("section heading role = %q, want AXHeading or Heading", role)
+		}
+		if send(groupEl, "isAccessibilitySelected")&1 != 0 {
+			t.Error("section heading reported selected")
+		}
+		for _, tc := range []struct {
+			name string
+			el   objc.ID
+			sel  bool
+		}{
+			{"Alpha", alpha, true},
+			{"Beta", beta, false},
+		} {
+			if got := goString(send(tc.el, "accessibilityRole")); got != "AXStaticText" {
+				t.Errorf("%s role = %q, want AXStaticText", tc.name, got)
+			}
+			if got := send(tc.el, "isAccessibilitySelected")&1 != 0; got != tc.sel {
+				t.Errorf("%s selected = %v, want %v", tc.name, got, tc.sel)
+			}
+		}
+		if sel := axArray(send(boxEl, "accessibilitySelectedChildren")); len(sel) != 1 || sel[0] != alpha {
+			t.Errorf("AccessKit listbox AXSelectedChildren = %v, want [%#x (Alpha)]", sel, alpha)
+		}
+		if focused := send(w.view, "accessibilityFocusedUIElement"); focused != beta {
+			t.Errorf("AccessKit focused element with active descendant = %#x, want Beta %#x", focused, beta)
+		}
+	})
+
+	// Multi-select update and clearing ActiveDescendantID.
+	onMain(t, func() {
+		o2Multi := *o2
+		o2Multi.Selected = true
+		boxMulti := *box
+		boxMulti.Children = []*platform.AXNode{h1, o1, &o2Multi}
+		trigCleared := *trig
+		trigCleared.ActiveDescendantID = ""
+		w.SetAccessibility(&platform.AXNode{ID: "root", Role: "window", Checked: -1, W: 360, H: 280, Children: []*platform.AXNode{emptyBox, &trigCleared, &boxMulti}})
+	})
+	onMain(t, func() {
+		var boxEl, alpha, beta objc.ID
+		var walk func(objc.ID)
+		walk = func(parent objc.ID) {
+			for _, child := range axArray(send(parent, "accessibilityChildren")) {
+				name := goString(send(child, "accessibilityTitle"))
+				if name == "" {
+					name = goString(send(child, "accessibilityLabel"))
+				}
+				if name == "" {
+					if v := send(child, "accessibilityValue"); v != 0 {
+						name = goString(v)
+					}
+				}
+				switch name {
+				case "Choices":
+					boxEl = child
+				case "Alpha":
+					alpha = child
+				case "Beta":
+					beta = child
+				}
+				walk(child)
+			}
+		}
+		walk(w.view)
+		if sel := axArray(send(boxEl, "accessibilitySelectedChildren")); len(sel) != 2 || sel[0] != alpha || sel[1] != beta {
+			t.Errorf("AccessKit multiselect AXSelectedChildren = %v, want [%#x, %#x]", sel, alpha, beta)
+		}
+		focused := send(w.view, "accessibilityFocusedUIElement")
+		if got := goString(send(focused, "accessibilityTitle")); got != "Choose" {
+			t.Errorf("AccessKit focused element after clearing active descendant = %#x (%q), want Choose", focused, got)
+		}
+	})
+}

@@ -791,32 +791,34 @@ func TestShadowMinimumPhysicalExtent(t *testing.T) {
 func TestElevationShadowFringeSurvivesClip(t *testing.T) {
 	// Only the top fringe of the shadow intersects the 40 px viewport.
 	for _, elevated := range []bool{false, true} {
-		top := float32(40)
-		v := newView(func(*Cx) Element {
-			card := Div().Absolute().Top(top).Left(5).Size(10).Opacity(0.5).
-				Shadow(BoxShadow{Offset: Point{Y: 0.125}, Spread: -0.25, Color: Black})
-			if elevated {
-				card.Elevation(ElevationRaised)
+		func() {
+			top := float32(40)
+			v := newView(func(*Cx) Element {
+				card := Div().Absolute().Top(top).Left(5).Size(10).Opacity(0.5).
+					Shadow(BoxShadow{Offset: Point{Y: 0.125}, Spread: -0.25, Color: Black})
+				if elevated {
+					card.Elevation(ElevationRaised)
+				}
+				return Div().Size(40).OverflowHidden().Child(card)
+			})
+			h := NewHeadless(v, HeadlessOptions{Width: 40, Height: 40, verifyIncremental: true})
+			defer h.Close()
+			noErrors(t, h)
+			var sc *scene.Scene
+			h.do(func() { sc = h.w.presented.scene.Clone() })
+			if len(sc.Shadows) != 1 || absDiff(sc.Shadows[0].Extent().Y, 39.775) > 1e-5 {
+				t.Fatalf("elevated=%v: shadows=%+v", elevated, sc.Shadows)
 			}
-			return Div().Size(40).OverflowHidden().Child(card)
-		})
-		h := NewHeadless(v, HeadlessOptions{Width: 40, Height: 40, verifyIncremental: true})
-		defer h.Close()
-		noErrors(t, h)
-		var sc *scene.Scene
-		h.do(func() { sc = h.w.presented.scene.Clone() })
-		if len(sc.Shadows) != 1 || absDiff(sc.Shadows[0].Extent().Y, 39.775) > 1e-5 {
-			t.Fatalf("elevated=%v: shadows=%+v", elevated, sc.Shadows)
-		}
-		// drawnExtent adds a pixel for filtering above the 0.225 px fringe.
-		if len(sc.Layers) != 1 || absDiff(sc.Layers[0].Bounds.H, 1.225) > 1e-5 {
-			t.Fatalf("elevated=%v: layers=%+v", elevated, sc.Layers)
-		}
-		update(h, v, func() { top = 50 })
-		noErrors(t, h)
-		if got := layerCount(h); got != 0 {
-			t.Fatalf("fully clipped shadow retained %d layers", got)
-		}
+			// drawnExtent adds a pixel for filtering above the 0.225 px fringe.
+			if len(sc.Layers) != 1 || absDiff(sc.Layers[0].Bounds.H, 1.225) > 1e-5 {
+				t.Fatalf("elevated=%v: layers=%+v", elevated, sc.Layers)
+			}
+			update(h, v, func() { top = 50 })
+			noErrors(t, h)
+			if got := layerCount(h); got != 0 {
+				t.Fatalf("fully clipped shadow retained %d layers", got)
+			}
+		}()
 	}
 }
 

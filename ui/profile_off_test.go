@@ -88,38 +88,39 @@ func TestDefaultBuildOmitsPresentationHotPathOverhead(t *testing.T) {
 		t.Fatal("default !ambi_metrics renderReceipt must not contain submitID field")
 	}
 	type submissionNoMetrics struct {
-		window        *windowRuntime
-		generation    uint64
-		scene         *scene.Scene
-		hosts         []platform.HostSpec
-		width, height int
-		target        time.Time
-		syncResize    bool
-		hasExitGhosts bool
-		ownFrame      bool
-		signal        time.Time
-		presentFrame  platform.PresentationFrame
+		_ *windowRuntime             // window
+		_ uint64                     // generation
+		_ *scene.Scene               // scene
+		_ []platform.HostSpec        // hosts
+		_ int                        // width
+		_ int                        // height
+		_ time.Time                  // target
+		_ bool                       // syncResize
+		_ bool                       // hasExitGhosts
+		_ bool                       // ownFrame
+		_ time.Time                  // signal
+		_ platform.PresentationFrame // presentFrame
 	}
 	type receiptNoMetrics struct {
-		window            *windowRuntime
-		generation        uint64
-		surfaceGen        uint64
-		deviceEpoch       uint64
-		outcome           renderOutcome
-		surfaceReady      bool
-		ownFrame          bool
-		slotFreed         bool
-		deviceFailed      bool
-		abandonedOverflow bool
-		alreadyReported   bool
-		windowClosed      bool
-		err               error
-		presentFrame      platform.PresentationFrame
-		releaseDestroy    func()
-		onShutdownDone    func()
-		onShotDone        func(*image.RGBA, error)
-		shotImage         *image.RGBA
-		shotErr           error
+		_ *windowRuntime             // window
+		_ uint64                     // generation
+		_ uint64                     // surfaceGen
+		_ uint64                     // deviceEpoch
+		_ renderOutcome              // outcome
+		_ bool                       // surfaceReady
+		_ bool                       // ownFrame
+		_ bool                       // slotFreed
+		_ bool                       // deviceFailed
+		_ bool                       // abandonedOverflow
+		_ bool                       // alreadyReported
+		_ bool                       // windowClosed
+		_ error                      // err
+		_ platform.PresentationFrame // presentFrame
+		_ func()                     // releaseDestroy
+		_ func()                     // onShutdownDone
+		_ func(*image.RGBA, error)   // onShotDone
+		_ *image.RGBA                // shotImage
+		_ error                      // shotErr
 	}
 	if unsafe.Sizeof(renderSubmission{}) != unsafe.Sizeof(submissionNoMetrics{}) {
 		t.Fatalf("renderSubmission size = %d, want %d (zero diagnostic overhead)",

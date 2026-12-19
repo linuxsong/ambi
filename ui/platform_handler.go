@@ -481,6 +481,9 @@ func (h *platformHandler) FocusChanged(focused bool) {
 			return
 		}
 	} else {
+		if w.hidden {
+			return
+		}
 		if blocker, ownFP := w.modalBlock(); blocker != nil || ownFP {
 			if blocker != nil && !blocker.closed && !blocker.hidden && blocker.handle != nil {
 				blocker.handle.Activate()
@@ -722,10 +725,13 @@ func (w *windowRuntime) selectFromAX(n *node, selected bool) {
 			return
 		}
 		list, index = n.liveCollectionItem()
-	} else if !w.setFocus(list.id, true) {
-		return
 	} else {
-		list, index = n.liveCollectionItem()
+		if !list.popupMode {
+			if !w.setFocus(list.id, true) {
+				return
+			}
+			list, index = n.liveCollectionItem()
+		}
 		if list == nil || !list.selectable || index < 0 || list.isHeaderRow(index) {
 			return
 		}

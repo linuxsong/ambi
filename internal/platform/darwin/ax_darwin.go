@@ -101,7 +101,7 @@ func axCollectionOf(n *platform.AXNode) axCollection {
 	if n.Index != nil {
 		c.index = *n.Index + 1
 	}
-	if n.Count != nil && !n.GridView && (n.Role == "list" || n.Role == "tree" || n.Role == "table" || n.Role == "grid") { // AXCollectionList uses linear item indices
+	if n.Count != nil && !n.GridView && (n.Role == "list" || n.Role == "listbox" || n.Role == "tree" || n.Role == "table" || n.Role == "grid") { // AXCollectionList uses linear item indices
 		c.count = *n.Count + 1
 	}
 	return c
@@ -171,7 +171,9 @@ var axRoles = map[string]string{
 	"statictext": "AXStaticText",
 	"heading":    "AXHeading",
 	"list":       "AXList",
+	"listbox":    "AXList",
 	"row":        "AXRow",
+	"option":     "AXRow",
 	"grid":       "AXTable",
 	"gridcell":   "AXCell",
 	"tree":       "AXOutline",
@@ -707,7 +709,7 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	if changed || el != prev.el && len(kids) > 0 {
 		send(el, "setAccessibilityChildren:", axKidsArray(kids))
 	}
-	if n.Role == "list" || n.Role == "tree" || n.Role == "scrollarea" || n.GridView && n.Role == "grid" || prev.selectedChildren {
+	if n.Role == "list" || n.Role == "listbox" || n.Role == "tree" || n.Role == "scrollarea" || n.GridView && n.Role == "grid" || prev.selectedChildren {
 		selected := send(class("NSMutableArray"), "array")
 		for i, c := range children {
 			if k := kids[i]; c != nil && c.Selected && c.ID != "" && k.el != 0 && !k.standIn {

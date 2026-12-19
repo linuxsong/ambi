@@ -38,6 +38,20 @@ type PathDerivedStats struct {
 	IDExhausted     bool
 }
 
+// PathCacheStats reports pixel and geometry-index cache diagnostics for a window.
+type PathCacheStats struct {
+	Outlines        int
+	PathRasters     int
+	GradientRasters int
+	TileRasters     int
+	PixelBytes      int
+	GridBytes       int
+	Entries         int
+	Evictions       int
+	GridReleases    int
+	GridRebuilds    int
+}
+
 // SealedPathOps holds the callbacks registered by ui for sealed path creation,
 // drawing, and window-level derived cache inspection.
 type SealedPathOps struct {
@@ -47,6 +61,7 @@ type SealedPathOps struct {
 	StrokeSealedColor            func(painter any, path SealedPath, width float32, lineCap, lineJoin uint8, color SealedColor)
 	SetWindowDerivedCacheEnabled func(h any, enabled bool)
 	WindowDerivedCacheStats      func(h any) PathDerivedStats
+	WindowPathCacheStats         func(h any) PathCacheStats
 	WindowResetDerivedCache      func(h any)
 	DerivedMinCommands           int
 }
@@ -122,6 +137,15 @@ func WindowDerivedCacheStats(h any) PathDerivedStats {
 		return PathDerivedStats{}
 	}
 	return ops.WindowDerivedCacheStats(h)
+}
+
+// WindowPathCacheStats returns a snapshot of the window's path pixel/tile cache stats.
+func WindowPathCacheStats(h any) PathCacheStats {
+	ops := currentSealedPathOps()
+	if ops.WindowPathCacheStats == nil {
+		return PathCacheStats{}
+	}
+	return ops.WindowPathCacheStats(h)
 }
 
 // WindowResetDerivedCache invokes resetPathDerivedCache on a window or Headless harness.

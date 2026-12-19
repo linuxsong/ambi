@@ -668,6 +668,7 @@ type pointerDownPlan struct {
 	webDialog          *node
 	linkText           *node
 	hostSt             *hostState
+	popupLayer         *node
 	scrollAxis         scrollbarAxis
 	titleBarDrag       bool
 	focusCheckBarTitle bool
@@ -788,6 +789,8 @@ func (w *windowRuntime) planLeftPointerDown(f *frame, p Point, clicks int, plan 
 		plan.focusTarget = c
 	} else if card := webDialogOf(f, hit); card != nil {
 		plan.webDialog = card
+	} else {
+		plan.popupLayer = f.enclosingLayer(hit)
 	}
 	t := target(f, hit, pointerPressTarget)
 	if t == hit && plan.linkText != nil && plan.linkText.selectable && clicks >= 2 {
@@ -978,8 +981,9 @@ func (w *windowRuntime) commitLeftPointerFocus(f *frame, btn platform.MouseButto
 			}
 		}
 	default:
-		if fo := f.byID.get(w.focus); fo != nil && !f.contains(fo, plan.hit) && !f.inToast(plan.hit) {
-			// Toasts do not take focus, and clicking them keeps it.
+		if fo := f.byID.get(w.focus); fo != nil && !f.contains(fo, plan.hit) && !f.inToast(plan.hit) &&
+			!f.layerHasOwnedPopupList(plan.popupLayer, fo, true) {
+			// Toasts and overlays hosting an owned popup-mode list preserve focus on their owner.
 			w.leavePreedit("")
 			moveFocus = true
 		}

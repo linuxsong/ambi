@@ -145,7 +145,7 @@ func TestCoreTextInkCache(t *testing.T) {
 	}
 }
 
-type cgSize struct{ w, h float64 }
+type cgSize struct{ w, _ float64 }
 
 var ctFontGetAdvancesForGlyphs func(font uintptr, orientation uint32, glyphs *uint16, advances *cgSize, n int) float64
 
@@ -1077,20 +1077,21 @@ func TestCoreTextReleaseCleanupAndClose(t *testing.T) {
 	cfRelease(rawFont)
 
 	// Oblique ctFace: draw != font must both be released via runtime.AddCleanup on GC.
-	oblique, err := newCTFace(sample.path, sample.index, sample.variable, sample.wght, sample.opszValue(), true)
-	if err != nil {
-		t.Fatalf("newCTFace oblique: %v", err)
-	}
-	if oblique.draw == oblique.font {
-		oblique.close()
-		t.Fatalf("expected oblique draw != font")
-	}
-	fRef, dRef := oblique.font, oblique.draw
-	oRefs := oblique.refs
-	cfRetain(fRef)
-	cfRetain(dRef)
-	beforeF, beforeD := cfGetRetainCount(fRef), cfGetRetainCount(dRef)
-	oblique = nil
+	fRef, dRef, oRefs, beforeF, beforeD := func() (uintptr, uintptr, *cfReleaseRefs, int64, int64) {
+		oblique, err := newCTFace(sample.path, sample.index, sample.variable, sample.wght, sample.opszValue(), true)
+		if err != nil {
+			t.Fatalf("newCTFace oblique: %v", err)
+		}
+		if oblique.draw == oblique.font {
+			oblique.close()
+			t.Fatalf("expected oblique draw != font")
+		}
+		fRef, dRef := oblique.font, oblique.draw
+		oRefs := oblique.refs
+		cfRetain(fRef)
+		cfRetain(dRef)
+		return fRef, dRef, oRefs, cfGetRetainCount(fRef), cfGetRetainCount(dRef)
+	}()
 	waitForCleanup := func(done func() bool) {
 		t.Helper()
 		for range 50 {
@@ -1117,15 +1118,16 @@ func TestCoreTextReleaseCleanupAndClose(t *testing.T) {
 	cfRelease(dRef)
 
 	// ctQuery: released via runtime.AddCleanup on GC.
-	q := newCTQuery(WeightRegular, false, 14)
-	if q == nil {
-		t.Fatal("newCTQuery returned nil")
-	}
-	qFont := q.font
-	qRefs := q.refs
-	cfRetain(qFont)
-	beforeQ := cfGetRetainCount(qFont)
-	q = nil
+	qFont, qRefs, beforeQ := func() (uintptr, *cfReleaseRefs, int64) {
+		q := newCTQuery(WeightRegular, false, 14)
+		if q == nil {
+			t.Fatal("newCTQuery returned nil")
+		}
+		qFont := q.font
+		qRefs := q.refs
+		cfRetain(qFont)
+		return qFont, qRefs, cfGetRetainCount(qFont)
+	}()
 	waitForCleanup(qRefs.released)
 	if qRefs.a != 0 {
 		t.Errorf("ctQuery ref not zeroed: %+v", qRefs)

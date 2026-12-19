@@ -28,6 +28,7 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 		FormatVersion: DiagnosticReportVersion,
 		Backend:       webgpu.BackendMetal,
 		AdapterFilter: resolveAdapterFilter(opts).raw,
+		MaxInFlight:   normalizeMaxInFlight(opts.MaxInFlight),
 		ErrorStage:    webgpu.StageAdapter,
 		Error:         err.Error(),
 	}

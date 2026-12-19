@@ -300,10 +300,10 @@ func TestDragAutoScrollRefreshesStationaryHover(t *testing.T) {
 			if len(events) != 1 || events[0] != want {
 				t.Fatalf("initial events = %v", events)
 			}
-			for _, ms := range []time.Duration{10, 50, 50} {
+			for _, step := range []time.Duration{10 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond} {
 				events = nil
 				previous := want.id
-				h.Advance(ms * time.Millisecond)
+				h.Advance(step)
 				h.do(func() {
 					f := h.w.presented
 					n := f.hitTest(p)

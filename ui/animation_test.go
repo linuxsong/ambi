@@ -393,8 +393,8 @@ func TestDelay(t *testing.T) {
 		for _, c := range []struct {
 			step time.Duration
 			y    float32
-		}{{0, 0}, {50, 0}, {50, 20}, {50, 40}} {
-			h.Advance(c.step * time.Millisecond)
+		}{{0, 0}, {50 * time.Millisecond, 0}, {50 * time.Millisecond, 20}, {50 * time.Millisecond, 40}} {
+			h.Advance(c.step)
 			noErrors(t, h)
 			if q := quadOf(t, h, red); !close01(q.Bounds.Y, c.y) {
 				t.Fatalf("red at y=%v, want %v", q.Bounds.Y, c.y)

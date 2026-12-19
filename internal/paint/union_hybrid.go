@@ -440,8 +440,163 @@ func addUnionAnalyticFP(rowDiff []int64, ox float64, w int, dy, x0, x1, dir floa
 	return cMin, cMax
 }
 
-// coverageNonZero dispatches to either direct single-region rasterization or
-// the 64×64 spatial grid according to unionGridThreshold.
+const minSimpleFillPts = 64
+
+// classifyMonotoneSimpleFill reports whether s is a non-zero fill made solely of
+// one or more strictly X-disjoint, Y-separated X-monotone simple contours
+// sharing one winding sign (+1 CCW, -1 CW), inspected purely on the unclipped
+// shape.
+func classifyMonotoneSimpleFill(s *Shape) (int8, bool) {
+	if s == nil || s.FillRule != FillNonZero || s.Polygons() == 0 || len(s.Pts) < minSimpleFillPts {
+		return 0, false
+	}
+	var globalSign int8
+	var prevMaxX float64
+	hasPrev := false
+	for i := range s.Polygons() {
+		polySign, xMin, xMax, ok := classifyPolygonMonotone(s.Polygon(i))
+		if !ok {
+			return 0, false
+		}
+		if hasPrev && xMin <= prevMaxX {
+			return 0, false
+		}
+		prevMaxX = xMax
+		hasPrev = true
+		if polySign != 0 {
+			if globalSign != 0 && globalSign != polySign {
+				return 0, false
+			}
+			globalSign = polySign
+		}
+	}
+	if globalSign == 0 {
+		return 0, false
+	}
+	return globalSign, true
+}
+
+func classifyPolygonMonotone(poly []Pt) (polySign int8, xMin, xMax float64, ok bool) {
+	m := len(poly)
+	if m < 3 {
+		return 0, 0, 0, false
+	}
+	xMin, xMax = math.Inf(1), math.Inf(-1)
+	for _, pt := range poly {
+		if !finite(pt.X) || !finite(pt.Y) {
+			return 0, 0, 0, false
+		}
+		xMin = min(xMin, pt.X)
+		xMax = max(xMax, pt.X)
+	}
+	if xMin == xMax {
+		return 0, xMin, xMax, true
+	}
+
+	lStart := -1
+	for k := range m {
+		prev := (k + m - 1) % m
+		if poly[k].X == xMin && poly[prev].X > xMin {
+			lStart = k
+			break
+		}
+	}
+	if lStart < 0 {
+		return 0, 0, 0, false
+	}
+
+	lEnd, stepsL, lUp, lDown := stepVerticalCap(poly, lStart, xMin)
+	rStart, stepsF, fMinY, fMaxY, okF := walkMonotoneChain(poly, lEnd, m-stepsL, 1, func(idx int) bool {
+		return poly[idx].X == xMax
+	})
+	if !okF {
+		return 0, 0, 0, false
+	}
+	rEnd, stepsR, rUp, rDown := stepVerticalCap(poly, rStart, xMax)
+	endB, stepsB, bMinY, bMaxY, okB := walkMonotoneChain(poly, rEnd, m-stepsL-stepsF-stepsR, -1, func(idx int) bool {
+		return idx == lStart
+	})
+	if !okB || endB != lStart || stepsL+stepsF+stepsR+stepsB != m {
+		return 0, 0, 0, false
+	}
+
+	if fMaxY <= bMinY && fMinY < bMaxY {
+		return -1, xMin, xMax, lUp && rDown
+	}
+	if fMinY >= bMaxY && fMaxY > bMinY {
+		return 1, xMin, xMax, lDown && rUp
+	}
+	if fMinY == fMaxY && bMinY == bMaxY && fMinY == bMinY {
+		return 0, xMin, xMax, true
+	}
+	return 0, 0, 0, false
+}
+
+func stepVerticalCap(poly []Pt, start int, targetX float64) (end, steps int, monoUp, monoDown bool) {
+	m := len(poly)
+	cur := start
+	monoUp, monoDown = true, true
+	for steps < m {
+		nxt := (cur + 1) % m
+		if poly[nxt].X != targetX {
+			break
+		}
+		if poly[nxt].Y > poly[cur].Y {
+			monoUp = false
+		}
+		if poly[nxt].Y < poly[cur].Y {
+			monoDown = false
+		}
+		cur = nxt
+		steps++
+	}
+	return cur, steps, monoUp, monoDown
+}
+
+func walkMonotoneChain(poly []Pt, start, stepBudget, dirX int, stop func(int) bool) (end, steps int, minY, maxY float64, ok bool) {
+	m := len(poly)
+	cur := start
+	minY, maxY = poly[cur].Y, poly[cur].Y
+	sameXDir := 0
+	for !stop(cur) {
+		if steps >= stepBudget {
+			return 0, 0, 0, 0, false
+		}
+		nxt := (cur + 1) % m
+		dx := poly[nxt].X - poly[cur].X
+		if (dirX > 0 && dx < 0) || (dirX < 0 && dx > 0) {
+			return 0, 0, 0, 0, false
+		}
+		var vertOK bool
+		sameXDir, vertOK = advanceSameXMonotone(dx, poly[cur].Y, poly[nxt].Y, sameXDir)
+		if !vertOK {
+			return 0, 0, 0, 0, false
+		}
+		cur = nxt
+		minY = min(minY, poly[cur].Y)
+		maxY = max(maxY, poly[cur].Y)
+		steps++
+	}
+	return cur, steps, minY, maxY, true
+}
+
+func advanceSameXMonotone(dx, curY, nxtY float64, sameXDir int) (int, bool) {
+	if dx != 0 {
+		return 0, true
+	}
+	dy := nxtY - curY
+	if dy > 0 {
+		return 1, sameXDir >= 0
+	}
+	if dy < 0 {
+		return -1, sameXDir <= 0
+	}
+	return sameXDir, true
+}
+
+// coverageNonZero dispatches to either the one-pass O(E) monotone fill fast
+// path, direct single-region rasterization, or the 64x64 spatial grid according
+// to unionGridThreshold.
 func (sc *scratch) coverageNonZero(s *Shape, boxes []box, iox, ioy, w, h int) *image.Alpha {
 	mask := &sc.mask
 	n := w * h
@@ -449,12 +604,297 @@ func (sc *scratch) coverageNonZero(s *Shape, boxes []box, iox, ioy, w, h int) *i
 		mask.Pix = make([]byte, n)
 	}
 	mask.Pix, mask.Stride, mask.Rect = mask.Pix[:n], w, image.Rect(0, 0, w, h)
+	if sign, ok := classifyMonotoneSimpleFill(s); ok {
+		sc.fillMonotoneSimple(s, boxes, iox, ioy, w, h, sign, mask.Pix, mask.Stride)
+		return mask
+	}
 	if w > unionGridThreshold || h > unionGridThreshold {
 		sc.fillUnionGrid(s, image.Rect(iox, ioy, iox+w, ioy+h), mask, nil, scene.Color{})
 	} else {
 		sc.fillUnionSingle(s, boxes, iox, ioy, w, h, mask.Pix, mask.Stride)
 	}
 	return mask
+}
+
+// fillMonotoneSimple rasterizes a non-overlapping X-monotone simple contour
+// fill in a single O(E + H) pass without slab splitting or sorting.
+func (sc *scratch) fillMonotoneSimple(s *Shape, boxes []box, iox, ioy, w, h int, sign int8, dstPix []byte, dstStride int) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	if cap(sc.uRowDiff) < w+2 {
+		sc.uRowDiff = make([]int64, w+2)
+	}
+	clear(sc.uRowDiff[:w+2])
+
+	if cap(sc.uBuckets) < h {
+		sc.uBuckets = make([]int32, h)
+	}
+	buckets := sc.uBuckets[:h]
+	for i := range buckets {
+		buckets[i] = -1
+	}
+
+	if cap(sc.wLeftDelta) < h+1 {
+		sc.wLeftDelta = make([]int, h+1)
+	}
+	leftFullDelta := sc.wLeftDelta[:h+1]
+	clear(leftFullDelta)
+
+	if cap(sc.wSnapDiff) < h {
+		sc.wSnapDiff = make([]int64, h)
+	}
+	leftFrac := sc.wSnapDiff[:h]
+	clear(leftFrac)
+
+	edges, next, hasLeft := sc.collectMonotoneEdges(s, boxes, iox, ioy, w, h, sign, buckets, leftFullDelta, leftFrac)
+	sc.uEdges, sc.uNext = edges, next
+	if len(edges) == 0 && !hasLeft {
+		clearAlphaRect(dstPix, dstStride, w, h)
+		return
+	}
+	sc.rasterMonotoneRows(edges, next, buckets, leftFullDelta, leftFrac, iox, ioy, w, h, sign, dstPix, dstStride)
+}
+
+func clearAlphaRect(pix []byte, stride, w, h int) {
+	if stride == w {
+		clear(pix[:h*w])
+		return
+	}
+	for y := range h {
+		clear(pix[y*stride : y*stride+w])
+	}
+}
+
+func addMonotoneLeftSpan(leftFullDelta []int, leftFrac []int64, oy, rMinY, rMaxY float64, h int, y0, y1 float64, wEdge int) bool {
+	ya := max(y0, rMinY)
+	yb := min(y1, rMaxY)
+	if !(ya < yb) {
+		return false
+	}
+	r0 := clampInt(math.Floor(ya-oy), 0, h-1)
+	r1 := clampInt(math.Floor(yb-oy), 0, h-1)
+	if r0 == r1 {
+		leftFrac[r0] += unionFPRound(float64(wEdge) * (yb - ya) * float64(unionFPOne))
+		return true
+	}
+	midStart := r0
+	if ya > oy+float64(r0) {
+		dy0 := oy + float64(r0+1) - ya
+		leftFrac[r0] += unionFPRound(float64(wEdge) * dy0 * float64(unionFPOne))
+		midStart = r0 + 1
+	}
+	midEnd := r1
+	dy1 := yb - (oy + float64(r1))
+	if dy1 == 1.0 && r1 == h-1 {
+		midEnd = h
+	} else if dy1 > 0 {
+		leftFrac[r1] += unionFPRound(float64(wEdge) * dy1 * float64(unionFPOne))
+	}
+	if midStart < midEnd {
+		leftFullDelta[midStart] += wEdge
+		leftFullDelta[midEnd] -= wEdge
+	}
+	return true
+}
+
+func clipMonotoneEdgeLeft(a, b Pt, wEdge int, ox, oy, rMinY, rMaxY float64, h int, leftFullDelta []int, leftFrac []int64) (na, nb Pt, anyLeft, keep bool) {
+	if a.X <= ox && b.X <= ox {
+		anyLeft = addMonotoneLeftSpan(leftFullDelta, leftFrac, oy, rMinY, rMaxY, h, a.Y, b.Y, wEdge)
+		return Pt{}, Pt{}, anyLeft, false
+	}
+	if a.X >= ox && b.X >= ox {
+		return a, b, false, true
+	}
+	yCross := interpClamped(a.X, a.Y, b.X, b.Y, ox)
+	if a.X < ox {
+		anyLeft = addMonotoneLeftSpan(leftFullDelta, leftFrac, oy, rMinY, rMaxY, h, a.Y, yCross, wEdge)
+		a = Pt{ox, yCross}
+	} else {
+		anyLeft = addMonotoneLeftSpan(leftFullDelta, leftFrac, oy, rMinY, rMaxY, h, yCross, b.Y, wEdge)
+		b = Pt{ox, yCross}
+	}
+	return a, b, anyLeft, a.Y < b.Y && b.Y > rMinY && a.Y < rMaxY
+}
+
+func clipMonotoneEdgeRight(a, b Pt, rMaxX, rMinY, rMaxY float64) (na, nb Pt, keep bool) {
+	if max(a.X, b.X) <= rMaxX {
+		return a, b, true
+	}
+	yRight := interpClamped(a.X, a.Y, b.X, b.Y, rMaxX)
+	if a.X > rMaxX {
+		a = Pt{rMaxX, yRight}
+	} else {
+		b = Pt{rMaxX, yRight}
+	}
+	return a, b, a.Y < b.Y && b.Y > rMinY && a.Y < rMaxY
+}
+
+func (sc *scratch) collectMonotoneEdges(
+	s *Shape, boxes []box, iox, ioy, w, h int, sign int8,
+	buckets []int32, leftFullDelta []int, leftFrac []int64,
+) ([]unionHybridEdge, []int32, bool) {
+	ox, oy := float64(iox), float64(ioy)
+	rMinY, rMaxY := oy, oy+float64(h)
+	rMaxX := ox + float64(w)
+	edges := sc.uEdges[:0]
+	next := sc.uNext[:0]
+	hasLeft := false
+	for i := range s.Polygons() {
+		if boxes != nil {
+			b := boxes[i]
+			if b.x0 > rMaxX+1 || b.x1 < ox-1 || b.y1 < rMinY-1 || b.y0 > rMaxY+1 {
+				continue
+			}
+		}
+		var polyLeft bool
+		edges, next, polyLeft = appendMonotonePolyEdges(
+			s.Polygon(i), sign, ox, oy, rMinY, rMaxY, rMaxX, h,
+			edges, next, buckets, leftFullDelta, leftFrac,
+		)
+		if polyLeft {
+			hasLeft = true
+		}
+	}
+	return edges, next, hasLeft
+}
+
+func appendMonotonePolyEdges(
+	poly []Pt, sign int8, ox, oy, rMinY, rMaxY, rMaxX float64, h int,
+	edges []unionHybridEdge, next []int32, buckets []int32, leftFullDelta []int, leftFrac []int64,
+) ([]unionHybridEdge, []int32, bool) {
+	hasLeft := false
+	prev := poly[len(poly)-1]
+	for _, cur := range poly {
+		a, b := prev, cur
+		prev = cur
+		dir := int8(1)
+		if a.Y > b.Y {
+			a, b, dir = b, a, -1
+		}
+		if a.Y == b.Y || b.Y <= rMinY || a.Y >= rMaxY {
+			continue
+		}
+		dxdy := (b.X - a.X) / (b.Y - a.Y)
+		badSlope := !finite(dxdy) || !finite(b.Y-a.Y)
+		wEdge := int(sign) * int(dir)
+		var anyLeft, keep bool
+		a, b, anyLeft, keep = clipMonotoneEdgeLeft(a, b, wEdge, ox, oy, rMinY, rMaxY, h, leftFullDelta, leftFrac)
+		if anyLeft {
+			hasLeft = true
+		}
+		if !keep || min(a.X, b.X) >= rMaxX {
+			continue
+		}
+		a, b, keep = clipMonotoneEdgeRight(a, b, rMaxX, rMinY, rMaxY)
+		if !keep {
+			continue
+		}
+		idx := int32(len(edges))
+		edges = append(edges, unionHybridEdge{
+			x0: a.X, y0: a.Y, x1: b.X, y1: b.Y,
+			dxdy: dxdy, dir: dir, badSlope: badSlope,
+		})
+		row0 := clampInt(math.Floor(a.Y-oy), 0, h-1)
+		for row0+1 < h && a.Y >= oy+float64(row0+1) {
+			row0++
+		}
+		for row0 > 0 && a.Y < oy+float64(row0) {
+			row0--
+		}
+		next = append(next, buckets[row0])
+		buckets[row0] = idx
+	}
+	return edges, next, hasLeft
+}
+
+func emitMonotoneSegment(rowDiff []int64, ox float64, w int, dy, xt, xb, weight float64, minDirty, maxDirty int) (int, int) {
+	c0, c1 := addUnionAnalyticFP(rowDiff, ox, w, dy, xt, xb, weight)
+	if c0 < minDirty {
+		minDirty = c0
+	}
+	if c1 > maxDirty {
+		maxDirty = c1
+	}
+	return minDirty, maxDirty
+}
+
+func (sc *scratch) rasterMonotoneRows(
+	edges []unionHybridEdge, next []int32, buckets []int32,
+	leftFullDelta []int, leftFrac []int64,
+	iox, ioy, w, h int, sign int8, dstPix []byte, dstStride int,
+) {
+	ox := float64(iox)
+	rowDiff := sc.uRowDiff[:w+2]
+	active := sc.uActive[:0]
+	leftWind := 0
+
+	for y := range h {
+		leftWind += leftFullDelta[y]
+		leftFP := int64(leftWind)*unionFPOne + leftFrac[y]
+		fy := float64(ioy + y)
+		fy1 := fy + 1
+		minDirty, maxDirty := w+1, -1
+		if leftFP != 0 {
+			rowDiff[0] += leftFP
+			minDirty = 0
+			maxDirty = 0
+		}
+
+		keep := 0
+		for i := range active {
+			act := active[i]
+			e := &edges[act.idx]
+			if e.y1 <= fy {
+				continue
+			}
+			yb := min(e.y1, fy1)
+			xt := act.xBot
+			var xb float64
+			if e.y1 <= fy1 {
+				xb = e.x1
+			} else if e.badSlope {
+				xb = interpClamped(e.y0, e.x0, e.y1, e.x1, fy1)
+			} else {
+				xb = e.x0 + float64((fy1-e.y0)*e.dxdy)
+			}
+			minDirty, maxDirty = emitMonotoneSegment(rowDiff, ox, w, yb-fy, xt, xb, float64(int(sign)*int(e.dir)), minDirty, maxDirty)
+			if e.y1 > fy1 {
+				act.xBot = xb
+				active[keep] = act
+				keep++
+			}
+		}
+		active = active[:keep]
+
+		for idx := buckets[y]; idx != -1; idx = next[idx] {
+			e := &edges[idx]
+			if e.y1 <= fy {
+				continue
+			}
+			ya := max(e.y0, fy)
+			yb := min(e.y1, fy1)
+			if !(ya < yb) {
+				continue
+			}
+			xt := e.x0
+			if e.y0 <= fy {
+				xt = e.xAt(fy)
+			}
+			xb := e.x1
+			if e.y1 >= fy1 {
+				xb = e.xAt(fy1)
+			}
+			minDirty, maxDirty = emitMonotoneSegment(rowDiff, ox, w, yb-ya, xt, xb, float64(int(sign)*int(e.dir)), minDirty, maxDirty)
+			if e.y1 > fy1 {
+				active = append(active, unionActive{idx: idx, xBot: xb})
+			}
+		}
+
+		dst := dstPix[y*dstStride : y*dstStride+w]
+		flushUnionRow(dst, rowDiff, w, minDirty, maxDirty)
+	}
+	sc.uActive = active
 }
 
 // rasterizeSolidUnion writes a non-clipped solid-color non-zero shape directly

@@ -436,94 +436,96 @@ func TestDialogThreeButtonOrderAndRTL(t *testing.T) {
 		dialogConfirmFirst = confirmFirst
 		for _, dir := range []LayoutDirection{LayoutDirectionLeftToRight, LayoutDirectionRightToLeft} {
 			for _, secDestructive := range []bool{false, true} {
-				v := newView(func(cx *Cx) Element {
-					d := Dialog("dlg").Title("Unsaved changes").Message("Save before closing?").
-						Confirm("Save", nil).
-						Secondary("Don't Save", nil).
-						Cancel("Cancel", nil)
+				func() {
+					v := newView(func(cx *Cx) Element {
+						d := Dialog("dlg").Title("Unsaved changes").Message("Save before closing?").
+							Confirm("Save", nil).
+							Secondary("Don't Save", nil).
+							Cancel("Cancel", nil)
+						if secDestructive {
+							d.SecondaryDestructive()
+						}
+						return Div().ID("root").Child(d)
+					})
+					h := NewHeadless(v, HeadlessOptions{Width: 600, Height: 400, LayoutDirection: dir, verifyIncremental: true})
+					defer h.Close()
+					noErrors(t, h)
+
+					card := h.Find("root/dlg")
+					confirm := h.Find("root/dlg/confirm")
+					secondary := h.Find("root/dlg/secondary")
+					cancel := h.Find("root/dlg/cancel")
+					if card == nil || confirm == nil || secondary == nil || cancel == nil {
+						t.Fatalf("confirmFirst=%v dir=%v secDestructive=%v: missing nodes", confirmFirst, dir, secDestructive)
+					}
+					if secondary.Role != "button" || secondary.Label != "Don't Save" {
+						t.Fatalf("secondary semantics = %+v", secondary)
+					}
+					secNode := presentedNode(h, "root/dlg/secondary")
+					wantColor := LightTheme().Text
 					if secDestructive {
-						d.SecondaryDestructive()
+						wantColor = LightTheme().Danger
 					}
-					return Div().ID("root").Child(d)
-				})
-				h := NewHeadless(v, HeadlessOptions{Width: 600, Height: 400, LayoutDirection: dir, verifyIncremental: true})
-				defer h.Close()
-				noErrors(t, h)
+					if secNode.ts.color != wantColor {
+						t.Errorf("secDestructive=%v: secondary color = %+v, want %+v", secDestructive, secNode.ts.color, wantColor)
+					}
 
-				card := h.Find("root/dlg")
-				confirm := h.Find("root/dlg/confirm")
-				secondary := h.Find("root/dlg/secondary")
-				cancel := h.Find("root/dlg/cancel")
-				if card == nil || confirm == nil || secondary == nil || cancel == nil {
-					t.Fatalf("confirmFirst=%v dir=%v secDestructive=%v: missing nodes", confirmFirst, dir, secDestructive)
-				}
-				if secondary.Role != "button" || secondary.Label != "Don't Save" {
-					t.Fatalf("secondary semantics = %+v", secondary)
-				}
-				secNode := presentedNode(h, "root/dlg/secondary")
-				wantColor := LightTheme().Text
-				if secDestructive {
-					wantColor = LightTheme().Danger
-				}
-				if secNode.ts.color != wantColor {
-					t.Errorf("secDestructive=%v: secondary color = %+v, want %+v", secDestructive, secNode.ts.color, wantColor)
-				}
+					leftEdge := card.Bounds[0] + 20
+					rightEdge := card.Bounds[0] + card.Bounds[2] - 20
+					rtl := dir == LayoutDirectionRightToLeft
 
-				leftEdge := card.Bounds[0] + 20
-				rightEdge := card.Bounds[0] + card.Bounds[2] - 20
-				rtl := dir == LayoutDirectionRightToLeft
+					// Expected left-to-right visual order of the three buttons.
+					var wantOrder [3]*SemNode
+					switch {
+					case confirmFirst && !rtl:
+						wantOrder = [3]*SemNode{confirm, secondary, cancel}
+					case confirmFirst && rtl:
+						wantOrder = [3]*SemNode{cancel, secondary, confirm}
+					case !confirmFirst && !rtl:
+						wantOrder = [3]*SemNode{secondary, cancel, confirm}
+					default: // !confirmFirst && rtl
+						wantOrder = [3]*SemNode{confirm, cancel, secondary}
+					}
+					if !(wantOrder[0].Bounds[0] < wantOrder[1].Bounds[0] && wantOrder[1].Bounds[0] < wantOrder[2].Bounds[0]) {
+						t.Errorf("confirmFirst=%v dir=%v secDestructive=%v: visual X = [%v, %v, %v], want ascending",
+							confirmFirst, dir, secDestructive, wantOrder[0].Bounds[0], wantOrder[1].Bounds[0], wantOrder[2].Bounds[0])
+					}
 
-				// Expected left-to-right visual order of the three buttons.
-				var wantOrder [3]*SemNode
-				switch {
-				case confirmFirst && !rtl:
-					wantOrder = [3]*SemNode{confirm, secondary, cancel}
-				case confirmFirst && rtl:
-					wantOrder = [3]*SemNode{cancel, secondary, confirm}
-				case !confirmFirst && !rtl:
-					wantOrder = [3]*SemNode{secondary, cancel, confirm}
-				default: // !confirmFirst && rtl
-					wantOrder = [3]*SemNode{confirm, cancel, secondary}
-				}
-				if !(wantOrder[0].Bounds[0] < wantOrder[1].Bounds[0] && wantOrder[1].Bounds[0] < wantOrder[2].Bounds[0]) {
-					t.Errorf("confirmFirst=%v dir=%v secDestructive=%v: visual X = [%v, %v, %v], want ascending",
-						confirmFirst, dir, secDestructive, wantOrder[0].Bounds[0], wantOrder[1].Bounds[0], wantOrder[2].Bounds[0])
-				}
-
-				separated := !confirmFirst && secDestructive
-				if separated {
-					if !rtl {
-						if secondary.Bounds[0] != leftEdge {
-							t.Errorf("LTR separated secondary X = %v, want %v", secondary.Bounds[0], leftEdge)
-						}
-						if end := confirm.Bounds[0] + confirm.Bounds[2]; end != rightEdge {
-							t.Errorf("LTR separated confirm end = %v, want %v", end, rightEdge)
-						}
-						if gap := cancel.Bounds[0] - (secondary.Bounds[0] + secondary.Bounds[2]); gap <= 20 {
-							t.Errorf("LTR separated gap = %v, want > 20", gap)
+					separated := !confirmFirst && secDestructive
+					if separated {
+						if !rtl {
+							if secondary.Bounds[0] != leftEdge {
+								t.Errorf("LTR separated secondary X = %v, want %v", secondary.Bounds[0], leftEdge)
+							}
+							if end := confirm.Bounds[0] + confirm.Bounds[2]; end != rightEdge {
+								t.Errorf("LTR separated confirm end = %v, want %v", end, rightEdge)
+							}
+							if gap := cancel.Bounds[0] - (secondary.Bounds[0] + secondary.Bounds[2]); gap <= 20 {
+								t.Errorf("LTR separated gap = %v, want > 20", gap)
+							}
+						} else {
+							if end := secondary.Bounds[0] + secondary.Bounds[2]; end != rightEdge {
+								t.Errorf("RTL separated secondary end = %v, want %v", end, rightEdge)
+							}
+							if confirm.Bounds[0] != leftEdge {
+								t.Errorf("RTL separated confirm X = %v, want %v", confirm.Bounds[0], leftEdge)
+							}
+							if gap := secondary.Bounds[0] - (cancel.Bounds[0] + cancel.Bounds[2]); gap <= 20 {
+								t.Errorf("RTL separated gap = %v, want > 20", gap)
+							}
 						}
 					} else {
-						if end := secondary.Bounds[0] + secondary.Bounds[2]; end != rightEdge {
-							t.Errorf("RTL separated secondary end = %v, want %v", end, rightEdge)
-						}
-						if confirm.Bounds[0] != leftEdge {
-							t.Errorf("RTL separated confirm X = %v, want %v", confirm.Bounds[0], leftEdge)
-						}
-						if gap := secondary.Bounds[0] - (cancel.Bounds[0] + cancel.Bounds[2]); gap <= 20 {
-							t.Errorf("RTL separated gap = %v, want > 20", gap)
-						}
-					}
-				} else {
-					if !rtl {
-						if end := wantOrder[2].Bounds[0] + wantOrder[2].Bounds[2]; end != rightEdge {
-							t.Errorf("confirmFirst=%v LTR end = %v, want %v", confirmFirst, end, rightEdge)
-						}
-					} else {
-						if wantOrder[0].Bounds[0] != leftEdge {
-							t.Errorf("confirmFirst=%v RTL start = %v, want %v", confirmFirst, wantOrder[0].Bounds[0], leftEdge)
+						if !rtl {
+							if end := wantOrder[2].Bounds[0] + wantOrder[2].Bounds[2]; end != rightEdge {
+								t.Errorf("confirmFirst=%v LTR end = %v, want %v", confirmFirst, end, rightEdge)
+							}
+						} else {
+							if wantOrder[0].Bounds[0] != leftEdge {
+								t.Errorf("confirmFirst=%v RTL start = %v, want %v", confirmFirst, wantOrder[0].Bounds[0], leftEdge)
+							}
 						}
 					}
-				}
+				}()
 			}
 		}
 	}

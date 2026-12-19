@@ -165,32 +165,8 @@ func (b *builder) paintTabIndicator(sc *scene.Scene, bar *node, opacity float32)
 		return
 	}
 	value := target
-	prev := b.w.presented
-	if prev != nil && b.motionMode == platform.MotionFull {
-		motion, active := prev.controlMotions[bar.id]
-		old := prev.byID.get(bar.id)
-		if old != nil && old.ts.layoutDirection == bar.ts.layoutDirection &&
-			(active || old != bar) && prev.tabIndicators[old.nodeBuild] == options {
-			if from, found := tabIndicatorTarget(old, options); found && (active || from != target) &&
-				prev.onScreen(old) && b.visibleDecoration(sc, bar.bounds) {
-				if !active {
-					motion.geometry.snap(from, b.now)
-				}
-				tm := b.decorationTiming(&bar.style, b.th.durationMedium())
-				var st channelState
-				value, st = motion.geometry.update(target, b.now, tm, layoutEps)
-				if st != channelIdle {
-					sweep := tabIndicatorBox(bar, value).union(tabIndicatorBox(bar, target))
-					if b.visibleDecoration(sc, sweep) {
-						var wakeAt time.Time
-						if st == channelDelayed {
-							wakeAt = motion.geometry.start
-						}
-						b.keepControlMotion(bar.id, motion, st == channelMoving, wakeAt)
-					}
-				}
-			}
-		}
+	if prev := b.w.presented; prev != nil && b.motionMode == platform.MotionFull {
+		value = b.stepTabIndicatorMotion(sc, bar, prev, options, target)
 	}
 	color := b.th.Accent
 	if options.hasColor {
@@ -198,6 +174,36 @@ func (b *builder) paintTabIndicator(sc *scene.Scene, bar *node, opacity float32)
 	}
 	sc.AddQuad(scene.Quad{Bounds: b.phys(tabIndicatorBox(bar, value)), Fill: toSceneColor(color, opacity),
 		Radii: scene.UniformRadii(options.radius * bar.zoom * b.scale)})
+}
+
+func (b *builder) stepTabIndicatorMotion(sc *scene.Scene, bar *node, prev *frame, options tabIndicatorOptions, target vec4) vec4 {
+	motion, active := prev.controlMotions[bar.id]
+	old := prev.byID.get(bar.id)
+	if old == nil || old.ts.layoutDirection != bar.ts.layoutDirection ||
+		(!active && old == bar) || prev.tabIndicators[old.nodeBuild] != options {
+		return target
+	}
+	from, found := tabIndicatorTarget(old, options)
+	if !found || (!active && from == target) || !prev.onScreen(old) || !b.visibleDecoration(sc, bar.bounds) {
+		return target
+	}
+	if !active {
+		motion.geometry.snap(from, b.now)
+	}
+	tm := b.decorationTiming(&bar.style, b.th.durationMedium())
+	value, st := motion.geometry.update(target, b.now, tm, layoutEps)
+	if st == channelIdle {
+		return value
+	}
+	sweep := tabIndicatorBox(bar, value).union(tabIndicatorBox(bar, target))
+	if b.visibleDecoration(sc, sweep) {
+		var wakeAt time.Time
+		if st == channelDelayed {
+			wakeAt = motion.geometry.start
+		}
+		b.keepControlMotion(bar.id, motion, st == channelMoving, wakeAt)
+	}
+	return value
 }
 
 // tabIndicatorBox maps a tabIndicatorTarget value to the bar's own space.

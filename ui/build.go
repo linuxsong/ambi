@@ -1709,27 +1709,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		}
 		return n
 	case *TabsElement:
-		b.noViewReuse()
-		d, selected := e.lowerTabs(b, scope, disabled)
-		n := b.buildDiv(d, parent, owner, scope, ts, disabled)
-		if n != nil {
-			if e.tabMenu != nil {
-				n.menuOpener = menuOpenerTabList
-			}
-			if !e.indicator.hidden {
-				n.decoration = decorationTabIndicator
-				if e.indicator != (tabIndicatorOptions{}) {
-					if b.f.tabIndicators == nil {
-						b.f.tabIndicators = make(map[*nodeBuild]tabIndicatorOptions)
-					}
-					b.f.tabIndicators[n.nodeBuild] = e.indicator
-				}
-			}
-			if selected >= 0 {
-				b.tabReveals = append(b.tabReveals, tabReveal{bar: n, selected: e.selected})
-			}
-		}
-		return n
+		return b.buildTabs(e, parent, owner, scope, ts, disabled)
 	case *FieldElement:
 		if d := e.lowerField(b, scope); d != nil {
 			return b.buildDiv(d, parent, owner, scope, ts, disabled)

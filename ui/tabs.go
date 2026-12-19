@@ -458,6 +458,31 @@ func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivE
 	return d, sel
 }
 
+func (b *builder) buildTabs(e *TabsElement, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
+	b.noViewReuse()
+	d, selected := e.lowerTabs(b, scope, disabled)
+	n := b.buildDiv(d, parent, owner, scope, ts, disabled)
+	if n == nil {
+		return nil
+	}
+	if e.tabMenu != nil {
+		n.menuOpener = menuOpenerTabList
+	}
+	if !e.indicator.hidden {
+		n.decoration = decorationTabIndicator
+		if e.indicator != (tabIndicatorOptions{}) {
+			if b.f.tabIndicators == nil {
+				b.f.tabIndicators = make(map[*nodeBuild]tabIndicatorOptions)
+			}
+			b.f.tabIndicators[n.nodeBuild] = e.indicator
+		}
+	}
+	if selected >= 0 {
+		b.tabReveals = append(b.tabReveals, tabReveal{bar: n, selected: e.selected})
+	}
+	return n
+}
+
 func (t tabItem) disabled() bool { return t.custom != nil && t.custom.disabled }
 
 // revealTab queues a reveal after the bar's state styles and placement have resolved.

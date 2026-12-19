@@ -29,6 +29,7 @@ var roles = map[string]role{
 	"tree":             roleTree,
 	"treeitem":         roleTreeItem,
 	"table":            roleTable,
+	"treegrid":         roleTreeGrid,
 	"grid":             roleGrid,
 	"gridcell":         roleGridCell,
 	"searchbox":        roleSearchInput,
@@ -70,6 +71,14 @@ func isTextInput(role string) bool {
 	return role == "textfield" || role == "searchbox"
 }
 
+func isTableCollectionRole(r role) bool {
+	return r == roleTable || r == roleTreeGrid
+}
+
+func isTableCellRole(r string) bool {
+	return r == "cell" || r == "gridcell" || r == "columnheader"
+}
+
 func nodeRole(n *platform.AXNode, collection role) role {
 	switch n.Role {
 	case "textfield":
@@ -87,7 +96,7 @@ func nodeRole(n *platform.AXNode, collection role) role {
 		}
 		return roleComboBox
 	case "list":
-		if collection == roleTable {
+		if isTableCollectionRole(collection) {
 			return roleGenericContainer
 		}
 		for _, c := range n.Children {

@@ -425,7 +425,7 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 	if index := explicitCoordinate(source.ColumnIndex); index != nil {
 		position.column = index
 	}
-	if e.node.role == roleTable && source.Role == "table" {
+	if isTableCollectionRole(e.node.role) && e.node.role == roles[source.Role] {
 		// A nested table has its own headers. Reuse the previous ones so
 		// pointer equality can keep unchanged parts of its tree.
 		collection.headers = e.collection.headers
@@ -449,11 +449,11 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 		// Keep the old relation until update resolves the new target.
 		n.activeDescendant = e.node.activeDescendant
 	}
-	tableRow := n.role == roleRow && collection.role == roleTable
+	tableRow := n.role == roleRow && isTableCollectionRole(collection.role)
 	n.gridView = source.GridView || n.role == roleRow && collection.gridView
 	rowCount, columnCount := explicitCoordinate(source.RowCount), explicitCoordinate(source.ColumnCount)
 	switch {
-	case n.role == roleTable:
+	case isTableCollectionRole(n.role):
 		var layout tableLayout
 		layout.scan(source.Children)
 		collection.headers = layout.headers.reuse(collection.headers)
@@ -467,8 +467,8 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 	sameContext := e.source != nil && e.collection == collection && e.node.role == n.role && e.node.gridView == n.gridView
 	e.collection = collection
 	switch n.role {
-	case roleTable:
-		collection.role = roleTable
+	case roleTable, roleTreeGrid:
+		collection.role = n.role
 	case roleGrid:
 		collection = collectionContext{role: roleGrid, gridView: n.gridView}
 	case roleList, roleListBox:
@@ -481,10 +481,10 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 	if source.Focused {
 		e.focus = n.id
 	}
-	trackSelection := source.Focused && source.ActiveDescendantID == "" && source.Role == "list" && e.collection.role == roleTable && !source.Multiselectable
+	trackSelection := source.Focused && source.ActiveDescendantID == "" && source.Role == "list" && isTableCollectionRole(e.collection.role) && !source.Multiselectable
 	if source.Scroller {
 		m.content++
-		if axis, ok := m.edgeAxis(e, source, b, sameContext && !tableRow && !trackSelection && n.role != roleTable); ok {
+		if axis, ok := m.edgeAxis(e, source, b, sameContext && !tableRow && !trackSelection && !isTableCollectionRole(n.role)); ok {
 			m.visitEdges(e, source, b, axis, collection, labelAsValue, result, removed)
 			m.content--
 			n.children = e.node.children
@@ -503,7 +503,7 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 		}
 		child := m.child(n.id, i, c)
 		var childPosition tablePosition
-		if tableRow && (c.Role == "cell" || c.Role == "columnheader") {
+		if tableRow && isTableCellRole(c.Role) {
 			childPosition = tablePosition{row: position.row, column: new(column)}
 			column++
 		}
@@ -660,7 +660,7 @@ func (l *tableLayout) scan(children []*platform.AXNode) {
 				switch part.Role {
 				case "columnheader":
 					headings++
-				case "cell":
+				case "cell", "gridcell":
 					cells++
 				}
 			}

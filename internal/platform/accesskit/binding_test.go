@@ -208,6 +208,8 @@ func TestBindingTableCoordinates(t *testing.T) {
 	}{
 		{"row_count", roleTable, &tableProperties{rowCount: new(10000)}, 10000},
 		{"column_count", roleTable, &tableProperties{columnCount: new(4)}, 4},
+		{"row_count", roleTreeGrid, &tableProperties{rowCount: new(42)}, 42},
+		{"column_count", roleTreeGrid, &tableProperties{columnCount: new(5)}, 5},
 		{"row_index", roleRow, &tableProperties{rowIndex: new(511)}, 511},
 		{"row_index", roleCell, &tableProperties{rowIndex: new(0), columnIndex: new(3)}, 0},
 		{"column_index", roleCell, &tableProperties{columnIndex: new(0)}, 0},
@@ -218,7 +220,7 @@ func TestBindingTableCoordinates(t *testing.T) {
 		}
 		n := lib.common.makeNode(node{role: tc.role, table: tc.properties})
 		wantRole := tc.role
-		if runtime.GOOS == "darwin" && wantRole == roleTable {
+		if runtime.GOOS == "darwin" && isTableCollectionRole(wantRole) {
 			wantRole = roleGroup
 		}
 		if got := nativeRole(n); got != wantRole {
@@ -258,6 +260,13 @@ func TestBindingTableCoordinates(t *testing.T) {
 		t.Errorf("first level = %v, want 0", got)
 	}
 	free(first)
+
+	// Verify the pinned library accepts roleTreeGrid (130) directly as well as its fallback role.
+	rawTreeGrid := lib.common.nodeNew(roleTreeGrid)
+	if got := nativeRole(rawTreeGrid); got != roleTreeGrid {
+		t.Errorf("native roleTreeGrid = %v, want %v (130)", got, roleTreeGrid)
+	}
+	free(rawTreeGrid)
 
 	nested := lib.common.makeNode(node{role: roleTreeItem, level: 2, positionInSet: new(5)})
 	if got := readPos(nested); got != (optionalIndex{true, 5}) {

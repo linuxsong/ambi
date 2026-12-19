@@ -106,6 +106,8 @@ func TestRoles(t *testing.T) {
 		{node: platform.AXNode{Role: "row"}, collection: roleList, want: roleListItem},
 		{node: platform.AXNode{Role: "row"}, collection: roleListBox, want: roleListBoxOption},
 		{node: platform.AXNode{Role: "row"}, collection: roleTable, want: roleRow},
+		{node: platform.AXNode{Role: "row"}, collection: roleTreeGrid, want: roleRow},
+		{node: platform.AXNode{Role: "list"}, collection: roleTreeGrid, want: roleGenericContainer},
 		{node: platform.AXNode{Role: "list"}, want: roleList},
 		{node: platform.AXNode{Role: "list", Children: []*platform.AXNode{{Role: "listitem", Children: []*platform.AXNode{{Role: "button", Actions: []string{"press"}}}}}}, want: roleList},
 		{node: platform.AXNode{Role: "list", Children: []*platform.AXNode{{Role: "listitem", Selected: true, Actions: []string{"press", "select"}}}}, want: roleList},
@@ -113,6 +115,7 @@ func TestRoles(t *testing.T) {
 		{node: platform.AXNode{Role: "tree"}, want: roleTree},
 		{node: platform.AXNode{Role: "treeitem"}, want: roleTreeItem},
 		{node: platform.AXNode{Role: "table"}, want: roleTable},
+		{node: platform.AXNode{Role: "treegrid"}, want: roleTreeGrid},
 		{node: platform.AXNode{Role: "cell"}, want: roleCell},
 		{node: platform.AXNode{Role: "columnheader"}, want: roleColumnHeader},
 		{node: platform.AXNode{Role: "group"}, want: roleGenericContainer},
@@ -396,6 +399,56 @@ func TestTableColumnCountWithoutHeaders(t *testing.T) {
 	table := nodeWithID(t, u, m.id("table"))
 	if !sameTable(table.table, &tableProperties{rowCount: new(50), columnCount: new(3)}) {
 		t.Fatalf("headerless table has incorrect dimensions: %+v", table.table)
+	}
+}
+
+func TestTreeGridMapping(t *testing.T) {
+	hName := &platform.AXNode{ID: "hname", Role: "columnheader", Label: "Name", ColumnIndex: new(0), SortDirection: "ascending"}
+	hSize := &platform.AXNode{ID: "hsize", Role: "columnheader", Label: "Size", ColumnIndex: new(1)}
+	header := &platform.AXNode{ID: "header", Role: "row", RowIndex: new(0), Children: []*platform.AXNode{hName, hSize}}
+	c1 := &platform.AXNode{ID: "r1n", Role: "gridcell", Label: "docs", RowIndex: new(1), ColumnIndex: new(0)}
+	c2 := &platform.AXNode{ID: "r1s", Role: "gridcell", Label: "10", RowIndex: new(1), ColumnIndex: new(1)}
+	branch := &platform.AXNode{
+		ID: "r1", Role: "row", Label: "docs", RowIndex: new(1), Index: new(0), Count: new(2),
+		Level: 1, Expanded: new(true), Selected: true, Actions: []string{"select", "expand", "collapse"},
+		Children: []*platform.AXNode{c1, c2},
+	}
+	leaf := &platform.AXNode{
+		ID: "r2", Role: "row", Label: "readme", RowIndex: new(2), Index: new(0), Count: new(1),
+		Level: 2, Actions: []string{"select"},
+		Children: []*platform.AXNode{
+			{ID: "r2n", Role: "gridcell", Label: "readme"},
+			{ID: "r2s", Role: "gridcell", Label: "2"},
+		},
+	}
+	rows := &platform.AXNode{ID: "rows", Role: "list", Count: new(2), Focused: true, Children: []*platform.AXNode{branch, leaf}}
+	root := &platform.AXNode{
+		ID: "tt", Role: "treegrid", Label: "Project",
+		Children: []*platform.AXNode{{Role: "group", Children: []*platform.AXNode{header, rows}}},
+	}
+	var m mapper
+	u := m.update(windowTree(root), nil)
+	grid := nodeWithID(t, u, m.id("tt"))
+	if grid.role != roleTreeGrid || !sameTable(grid.table, &tableProperties{rowCount: new(3), columnCount: new(2)}) {
+		t.Fatalf("treegrid = %+v", grid)
+	}
+	mappedHeaderCol := nodeWithID(t, u, m.id("hname"))
+	if mappedHeaderCol.sortDirection == nil || *mappedHeaderCol.sortDirection != sortDirectionAscending {
+		t.Fatalf("hname sortDirection = %v, want ascending", mappedHeaderCol.sortDirection)
+	}
+	mappedRows := nodeWithID(t, u, m.id("rows"))
+	if mappedRows.role != roleGenericContainer || mappedRows.activeDescendant != m.id("r1") {
+		t.Fatalf("rows role=%v activeDescendant=%v, want generic container + r1", mappedRows.role, mappedRows.activeDescendant)
+	}
+	mappedBranch := nodeWithID(t, u, m.id("r1"))
+	if mappedBranch.role != roleRow || mappedBranch.level != 1 || mappedBranch.expanded == nil || !*mappedBranch.expanded ||
+		!sameOptional(mappedBranch.positionInSet, new(0)) || !sameOptional(mappedBranch.setSize, new(2)) ||
+		!sameTable(mappedBranch.table, &tableProperties{rowIndex: new(1)}) {
+		t.Fatalf("branch = %+v", mappedBranch)
+	}
+	mappedLeafCell := nodeWithID(t, u, m.id("r2s"))
+	if mappedLeafCell.role != roleGridCell || !sameTable(mappedLeafCell.table, &tableProperties{rowIndex: new(2), columnIndex: new(1)}) {
+		t.Fatalf("r2s = %+v", mappedLeafCell)
 	}
 }
 

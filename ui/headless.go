@@ -458,15 +458,20 @@ func (h *Headless) pump() {
 			busy := false
 			h.eachLiveRuntime(func(w *windowRuntime) {
 				if w.canDrainModalQueueAtSafeExit() && !w.inInputDispatch() {
-					if ran, truncated := w.drainModalQueueAtSafeExit(); ran && !truncated {
+					ran, truncated := w.drainModalQueueAtSafeExit()
+					if truncated {
+						return
+					}
+					if ran {
 						busy = true
 					}
 				}
 				if w.canRunPendingModalDismiss() && !w.inInputDispatch() {
 					w.pendingModalDismiss = false
-					if !w.convergeModalDismiss() {
-						busy = true
+					if w.convergeModalDismiss() {
+						return
 					}
+					busy = true
 				}
 				if !w.frozenTrayPanel() && w.canProduceSyncFrame() && ((w.needsFrame && !w.animBackpressured) || w.app.values.hasPendingDerived()) {
 					w.produceFrame(true)
@@ -1033,6 +1038,9 @@ func (h *Headless) SetWindowActive(active bool) {
 			return
 		}
 		if !active {
+			if h.app.modalSync.pendingHeadlessActivate == h.w {
+				h.app.modalSync.pendingHeadlessActivate = nil
+			}
 			(*platformHandler)(h.w).FocusChanged(false)
 			return
 		}
@@ -1049,7 +1057,7 @@ func (h *Headless) SetWindowActive(active bool) {
 			}
 			return
 		}
-		h.app.activateRuntime(h.w)
+		h.app.activateHeadlessRuntime(h.w)
 	})
 }
 

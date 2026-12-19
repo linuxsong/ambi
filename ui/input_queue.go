@@ -593,10 +593,20 @@ func (w *windowRuntime) abortDrainPendingInputs(prevPhase inputExitPhase) {
 	w.dropPendingInputs()
 }
 
-func (w *windowRuntime) drainPrioritySafeExitInterrupts() bool {
+func (w *windowRuntime) drainPrioritySafeExitInterrupts() (truncated bool) {
 	if w == nil {
 		return false
 	}
+	var scope modalBurstScope
+	if w.app != nil {
+		scope.enter(w.app)
+	}
+	completed := false
+	defer func() {
+		if scope.exit(completed) {
+			truncated = true
+		}
+	}()
 	for range 8 {
 		progressed := false
 		if w.canDrainModalQueueAtSafeExit() {
@@ -605,6 +615,7 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() bool {
 				progressed = true
 			}
 			if capped {
+				completed = true
 				return true
 			}
 		}
@@ -632,18 +643,21 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() bool {
 		if w.canRunPendingModalDismiss() {
 			w.pendingModalDismiss = false
 			if w.convergeModalDismiss() {
+				completed = true
 				return true
 			}
 			progressed = true
 		}
 		if w.app != nil && w.app.modalBurstCapped() {
+			completed = true
 			return true
 		}
 		if !progressed {
 			break
 		}
 	}
-	return false
+	completed = true
+	return w.app != nil && w.app.modalBurstCapped()
 }
 
 func (w *windowRuntime) drainPendingInputsAtSafeExit() bool {

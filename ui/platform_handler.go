@@ -116,8 +116,7 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	}
 	if w.canRunPendingModalDismiss() {
 		w.pendingModalDismiss = false
-		w.convergeModalDismiss()
-		if w.closed || w.frozenTrayPanel() {
+		if w.convergeModalDismiss() || w.closed || w.frozenTrayPanel() {
 			return
 		}
 	}

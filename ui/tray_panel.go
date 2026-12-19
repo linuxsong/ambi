@@ -832,7 +832,7 @@ func (p *trayPanel) openAtBody(anchor *platform.TrayAnchor, forceRefit bool) {
 		if p.plat != nil {
 			p.plat.ShowAtTray(anchor)
 		} else if p.rt != nil {
-			p.tray.app.activateRuntime(p.rt)
+			p.tray.app.activateHeadlessRuntime(p.rt)
 		}
 		return
 	}
@@ -930,7 +930,7 @@ func (p *trayPanel) openAtBody(anchor *platform.TrayAnchor, forceRefit bool) {
 	if p.plat != nil {
 		p.plat.ShowAtTray(anchor)
 	} else {
-		p.tray.app.activateRuntime(w)
+		p.tray.app.activateHeadlessRuntime(w)
 	}
 	if !p.open || p.openGen != openGen || p.destroyed || p.tray.closed || p.tray.panel != p || w.closed {
 		return

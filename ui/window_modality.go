@@ -679,7 +679,7 @@ func (a *App) prepareModalQueuesOnPanic() {
 	if a == nil {
 		return
 	}
-	needFallback := a.hasPendingHeadlessActivationOnApp()
+	needFallback := len(a.pendingPlatformHides) > 0 || a.hasPendingHeadlessActivationOnApp()
 	a.eachRuntime(func(w *windowRuntime) {
 		if w.retainModalQueueOnPanic() {
 			needFallback = true
@@ -715,24 +715,30 @@ func (a *App) syncModalState() (truncated bool) {
 		a.modalSync.phaseBActive = true
 	}
 
+	var hides []pendingHideWindow
 	completed := false
 	defer func() {
 		if ownsPhaseB {
 			a.modalSync.phaseBActive = false
+		}
+		if !completed && len(hides) > 0 {
+			a.pendingPlatformHides = append(a.pendingPlatformHides, hides...)
+			hides = nil
 		}
 		if scope.exit(completed) {
 			truncated = true
 		}
 	}()
 
-	hides := a.runModalPhaseA()
+	hides = a.runModalPhaseA()
 	if capped {
 		a.handleModalBurstCap(hides)
+		hides = nil
 		completed = true
 		return true
 	}
 	if !ownsPhaseB {
-		a.finishPendingPlatformHides(hides)
+		a.finishPendingPlatformHides(&hides)
 		completed = true
 		return a.modalBurstCapped()
 	}
@@ -743,10 +749,11 @@ func (a *App) syncModalState() (truncated bool) {
 	ownsPhaseB = false
 	if cappedAfterB {
 		a.handleModalBurstCap(hides)
+		hides = nil
 		completed = true
 		return true
 	}
-	a.finishPendingPlatformHides(hides)
+	a.finishPendingPlatformHides(&hides)
 	if a.modalBurstCapped() {
 		a.handleModalBurstCap(nil)
 		completed = true
@@ -1147,34 +1154,30 @@ func (w *windowRuntime) dispatchPostCommitModalStep() {
 			}
 		}
 	}()
-	for !a.modalBurstCapped() {
-		tw := a.nextReadyTrayModalWindow()
-		if tw == nil {
-			break
+	for !w.closed && len(w.modalSync.queue) > 0 && !a.modalBurstCapped() {
+		if tw := a.nextReadyTrayModalWindow(); tw != nil {
+			if ev, ok := tw.popModalEffect(); ok {
+				tw.executeModalEffect(ev)
+				continue
+			}
 		}
-		ev, ok := tw.popModalEffect()
+		ev, ok := w.popModalEffect()
 		if !ok {
 			break
 		}
-		tw.executeModalEffect(ev)
+		w.executeModalEffect(ev)
 	}
 	if a.modalBurstCapped() {
 		a.handleModalBurstCap(nil)
 		completed = true
 		return
 	}
-	if !w.closed {
-		if ev, ok := w.popModalEffect(); ok {
-			w.executeModalEffect(ev)
-		}
-	}
 	if ownsPhaseB {
-		if !a.modalBurstCapped() {
-			a.runModalPhaseB()
-		}
+		a.runModalPhaseB()
+		cappedAfterB := a.modalBurstCapped()
 		a.modalSync.phaseBActive = false
 		ownsPhaseB = false
-		if a.modalBurstCapped() {
+		if cappedAfterB {
 			a.handleModalBurstCap(nil)
 		} else {
 			a.settleModalPostPhaseB()
@@ -1360,11 +1363,14 @@ func (a *App) takePendingPlatformHides() []pendingHideWindow {
 	return batch
 }
 
-func (a *App) finishPendingPlatformHides(batch []pendingHideWindow) {
-	for i, item := range batch {
-		batch[i] = pendingHideWindow{}
+func (a *App) finishPendingPlatformHides(batch *[]pendingHideWindow) {
+	for len(*batch) > 0 {
+		item := (*batch)[0]
+		(*batch)[0] = pendingHideWindow{}
+		*batch = (*batch)[1:]
 		item.rt.finishHidePlatform(item.hideGen)
 	}
+	*batch = nil
 }
 
 func (w *windowRuntime) retireModalStage1() teardownPlan {
@@ -1589,7 +1595,7 @@ func (w *windowRuntime) convergeModalDismiss() (truncated bool) {
 			truncated = true
 		}
 	}()
-	w.convergeModalLayersAndHosts(w.hideGeneration, 0, true)
+	w.convergeModalLayersAndHosts(w.hideGeneration, w.modalSync.epoch, true)
 	completed = true
 	return w.app.modalBurstCapped()
 }

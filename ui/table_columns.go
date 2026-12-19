@@ -711,71 +711,76 @@ func (e *tableColumnEngine[T]) buildColumnMenuItems(cx *Cx, colID string, ts *ta
 	var items []MenuItem
 	if e.columnMenu {
 		s := cx.w.app.resolvedStrings()
-		if e.reorderableColumns {
-			leftDir, rightDir := -1, 1
-			if cx.LayoutDirection() == LayoutDirectionRightToLeft {
-				leftDir, rightDir = 1, -1
-			}
-			leftNext, canLeft := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, colID, leftDir)
-			rightNext, canRight := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, colID, rightDir)
-			items = append(items,
-				MenuItem{
-					ID:       "move-left",
-					Title:    s.MoveLeft,
-					Disabled: !canLeft,
-					OnSelect: func(cx *Cx) { e.applyOrderChange(cx, ts, leftNext) },
-				},
-				MenuItem{
-					ID:       "move-right",
-					Title:    s.MoveRight,
-					Disabled: !canRight,
-					OnSelect: func(cx *Cx) { e.applyOrderChange(cx, ts, rightNext) },
-				},
-			)
-		}
-		var checks []MenuItem
-		visibleCount := len(layout.cols)
-		for _, col := range layout.rawCols {
-			if !col.isHideable() {
-				continue
-			}
-			cid := col.id
-			visible := !layout.hidden[cid]
-			if visibleCount == 1 && layout.cols[0].id == cid {
-				visible = true
-			}
-			checks = append(checks, MenuCheckboxItem(visible, MenuItem{
-				ID:       "col-" + cid,
-				Title:    col.title,
-				Disabled: visible && visibleCount <= 1,
-				OnSelect: func(cx *Cx) { e.applyVisibilityChange(cx, ts, cid, !visible, layout) },
-			}))
-		}
-		if len(checks) > 0 {
-			if len(items) > 0 {
-				items = append(items, MenuSeparator)
-			}
-			items = append(items, checks...)
-		}
-		if len(items) > 0 {
-			items = append(items, MenuSeparator)
-		}
-		items = append(items, MenuItem{
+		items = appendMenuSection(items, e.buildMoveMenuItems(cx, s, colID, ts, layout))
+		items = appendMenuSection(items, e.buildVisibilityMenuItems(s, ts, layout))
+		items = appendMenuSection(items, []MenuItem{{
 			ID:       "reset-columns",
 			Title:    s.ResetColumns,
 			OnSelect: func(cx *Cx) { e.applyResetColumns(cx, ts, layout) },
-		})
+		}})
 	}
 	if e.columnContextMenu != nil {
-		custom := e.columnContextMenu(cx, colID)
-		if len(custom) > 0 {
-			if len(items) > 0 {
-				items = append(items, MenuSeparator)
-			}
-			items = append(items, custom...)
-		}
+		items = appendMenuSection(items, e.columnContextMenu(cx, colID))
 	}
 	return items
+}
+
+func appendMenuSection(dst, section []MenuItem) []MenuItem {
+	if len(section) == 0 {
+		return dst
+	}
+	if len(dst) > 0 {
+		dst = append(dst, MenuSeparator)
+	}
+	return append(dst, section...)
+}
+
+func (e *tableColumnEngine[T]) buildMoveMenuItems(cx *Cx, s *Strings, colID string, ts *tableState, layout tableColumnLayout[T]) []MenuItem {
+	if !e.reorderableColumns {
+		return nil
+	}
+	leftDir, rightDir := -1, 1
+	if cx.LayoutDirection() == LayoutDirectionRightToLeft {
+		leftDir, rightDir = 1, -1
+	}
+	leftNext, canLeft := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, colID, leftDir)
+	rightNext, canRight := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, colID, rightDir)
+	return []MenuItem{
+		{
+			ID:       "move-left",
+			Title:    s.MoveLeft,
+			Disabled: !canLeft,
+			OnSelect: func(cx *Cx) { e.applyOrderChange(cx, ts, leftNext) },
+		},
+		{
+			ID:       "move-right",
+			Title:    s.MoveRight,
+			Disabled: !canRight,
+			OnSelect: func(cx *Cx) { e.applyOrderChange(cx, ts, rightNext) },
+		},
+	}
+}
+
+func (e *tableColumnEngine[T]) buildVisibilityMenuItems(_ *Strings, ts *tableState, layout tableColumnLayout[T]) []MenuItem {
+	var checks []MenuItem
+	visibleCount := len(layout.cols)
+	for _, col := range layout.rawCols {
+		if !col.isHideable() {
+			continue
+		}
+		cid := col.id
+		visible := !layout.hidden[cid]
+		if visibleCount == 1 && layout.cols[0].id == cid {
+			visible = true
+		}
+		checks = append(checks, MenuCheckboxItem(visible, MenuItem{
+			ID:       "col-" + cid,
+			Title:    col.title,
+			Disabled: visible && visibleCount <= 1,
+			OnSelect: func(cx *Cx) { e.applyVisibilityChange(cx, ts, cid, !visible, layout) },
+		}))
+	}
+	return checks
 }
 
 func (ts *tableState) setWidth(columnID string, width float32) {

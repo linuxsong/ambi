@@ -698,48 +698,23 @@ func (p *trayPanel) openAt(anchor *platform.TrayAnchor) {
 	p.openAtImpl(anchor, false)
 }
 
-func (p *trayPanel) withTransition(fn func()) {
+func (p *trayPanel) beginTransition() {
 	if p == nil {
-		fn()
 		return
 	}
 	p.transitionDepth++
-	completed := false
-	defer func() {
-		p.transitionDepth--
-		if p.transitionDepth != 0 {
-			return
-		}
-		if p.destroyed || p.rt == nil || p.rt.closed {
-			return
-		}
-		w := p.rt
-		if completed {
-			// Only settle pending global Derived when the panel has finished
-			// closing into frozen idle outside any input/frame/commit phase.
-			if w.frozenTrayPanel() && p.pendingClose == nil &&
-				!w.inInputDispatch() && !w.inProduceFrame() && !w.building &&
-				w.commitPhase == phaseIdle &&
-				w.app != nil && w.app.values != nil && w.app.values.hasPendingDerived() {
-				w.stabilizeDerived()
-			}
-			if !w.closed {
-				w.resolveWaiters()
-			}
-			// If the panel froze while an outer input/frame/pendingClose still
-			// gates waiters and that outer callback later panics (e.g.
-			// ClosePanel(); panic()), schedule one bounded async waiter check
-			// without changing abortInputDispatch's existing panic contract.
-			if !w.closed && w.frozenTrayPanel() && len(w.waiters) > 0 && w.waiterGated() &&
-				p.tray != nil && p.tray.app != nil {
-				p.tray.app.post(func() {
-					if !w.closed {
-						w.resolveWaiters()
-					}
-				})
-			}
-			return
-		}
+}
+
+func (p *trayPanel) endTransition(completed bool) {
+	if p == nil || p.transitionDepth <= 0 {
+		return
+	}
+	p.transitionDepth--
+	if p.transitionDepth != 0 || p.destroyed || p.rt == nil || p.rt.closed {
+		return
+	}
+	w := p.rt
+	if !completed {
 		// Panic unwind: only schedule async waiter check when waiters exist
 		// so zero-value nil-Platform spy tests keep their original panic intact.
 		if len(w.waiters) > 0 && p.tray != nil && p.tray.app != nil {
@@ -749,6 +724,42 @@ func (p *trayPanel) withTransition(fn func()) {
 				}
 			})
 		}
+		return
+	}
+	// Only settle pending global Derived when the panel has finished
+	// closing into frozen idle outside any input/frame/commit phase.
+	if w.frozenTrayPanel() && p.pendingClose == nil &&
+		!w.inInputDispatch() && !w.inProduceFrame() && !w.building &&
+		w.commitPhase == phaseIdle &&
+		w.app != nil && w.app.values != nil && w.app.values.hasPendingDerived() {
+		w.stabilizeDerived()
+	}
+	if !w.closed {
+		w.resolveWaiters()
+	}
+	// If the panel froze while an outer input/frame/pendingClose still
+	// gates waiters and that outer callback later panics (e.g.
+	// ClosePanel(); panic()), schedule one bounded async waiter check
+	// without changing abortInputDispatch's existing panic contract.
+	if !w.closed && w.frozenTrayPanel() && len(w.waiters) > 0 && w.waiterGated() &&
+		p.tray != nil && p.tray.app != nil {
+		p.tray.app.post(func() {
+			if !w.closed {
+				w.resolveWaiters()
+			}
+		})
+	}
+}
+
+func (p *trayPanel) withTransition(fn func()) {
+	if p == nil {
+		fn()
+		return
+	}
+	p.beginTransition()
+	completed := false
+	defer func() {
+		p.endTransition(completed)
 	}()
 	fn()
 	completed = true
@@ -1018,8 +1029,19 @@ func (p *trayPanel) closeBody() {
 			return
 		}
 	}
-	if !p.open {
+	gen, settlement, ok := p.freezeForClosePhaseA()
+	if !ok {
 		return
+	}
+	p.finishClosePhaseB(gen, settlement)
+}
+
+// freezeForClosePhaseA executes the callback-free, outbound-free in-memory
+// freeze portion of closing an open tray panel. Callers must hold
+// p.beginTransition()/p.endTransition across Phase A -> Phase B.
+func (p *trayPanel) freezeForClosePhaseA() (uint64, *trayCloseSettlement, bool) {
+	if p == nil || p.destroyed || !p.open {
+		return 0, nil, false
 	}
 	p.open = false
 	p.showPhase = trayShowIdle
@@ -1028,12 +1050,6 @@ func (p *trayPanel) closeBody() {
 	p.fitPendingHeights = nil
 	w := p.rt
 	var settlement *trayCloseSettlement
-	handedOff := false
-	defer func() {
-		if !handedOff && settlement != nil && p.pendingClose == settlement {
-			p.pendingClose = nil
-		}
-	}()
 	if w != nil && !w.closed {
 		// Mark hidden, stop background timers, and complete Stage 1 pure-memory
 		// retirement before HidePanel/callbacks so frozenTrayPanel() is immediately
@@ -1043,7 +1059,7 @@ func (p *trayPanel) closeBody() {
 		w.pendingModalDismiss = false
 		w.invalidatePendingInputsForHide()
 		plan := w.retireAllInternal(retireTrayFreeze)
-		w.applyTeardownPaintOnly(&plan)
+		w.commitModalDirtyOnly(&plan)
 		settlement = &trayCloseSettlement{closeGen: gen, plan: plan}
 		p.pendingClose = settlement
 		w.pauseFrameCallbacks()
@@ -1052,42 +1068,68 @@ func (p *trayPanel) closeBody() {
 		w.delayWakePending = false
 		w.stopOccludedAnimTimer()
 		w.animThrottledPending = false
-		w.app.reconcileAnimatedWakes()
 		w.stopOcclusionRetries()
+		w.invalidateHostFrames()
 		if w.app != nil && w.app.executor != nil {
 			w.app.executor.revokeWindow(w)
 		}
 	}
-	if p.plat != nil {
+	return gen, settlement, true
+}
+
+// finishClosePhaseB executes platform HidePanel, deactivation, layer/plan
+// settlement, and OnOpenChange(false) outside Phase A.
+func (p *trayPanel) finishClosePhaseB(gen uint64, settlement *trayCloseSettlement) {
+	if p == nil {
+		return
+	}
+	w := p.rt
+	handedOff := false
+	defer func() {
+		if !handedOff && settlement != nil && p.pendingClose == settlement {
+			p.pendingClose = nil
+		}
+	}()
+	if w != nil && w.app != nil {
+		w.app.reconcileAnimatedWakes()
+	}
+	if p.plat != nil && !p.destroyed && !p.open && p.closeGen == gen {
 		p.plat.HidePanel()
 	}
 	if w != nil && w.trayPanelClosingGen(gen) {
 		w.setActive(false)
 	}
-	if w != nil && w.trayPanelClosingGen(gen) && p.pendingClose != nil && p.pendingClose.closeGen == gen {
-		if !w.canProduceSyncFrame() || p.showPhase == trayShowPendingOpen {
-			// Defer synchronous reset/flush and freeze until the outer
-			// input dispatch or produceFrame() exits so resetForTrayPanelCloseWith()
-			// can flush dismissed layers and pending state changes cleanly.
-			handedOff = true
-			w.deferInputOrFrame()
-		} else {
-			cur := p.pendingClose
-			p.pendingClose = nil
-			handedOff = true
-			w.resetForTrayPanelCloseWith(cur.closeGen, cur.plan)
-			if p.pendingClose == nil && p.showPhase != trayShowPendingOpen && w.trayPanelClosingGen(gen) {
-				w.freezeTrayPanelScheduling()
-			}
-		}
-	} else if p.pendingClose != nil && p.pendingClose.closeGen == gen && !w.trayPanelClosingGen(gen) {
-		p.pendingClose = nil
-	}
+	p.settleClosePhaseB(w, gen, &handedOff)
 	if !p.open && p.closeGen == gen && p.opts.OnOpenChange != nil {
 		p.opts.OnOpenChange(false)
-		if !p.tray.app.quitting {
+		if p.tray != nil && p.tray.app != nil && !p.tray.app.quitting {
 			p.tray.app.invalidateRoots()
 		}
+	}
+}
+
+func (p *trayPanel) settleClosePhaseB(w *windowRuntime, gen uint64, handedOff *bool) {
+	if p.pendingClose == nil || p.pendingClose.closeGen != gen {
+		return
+	}
+	if w == nil || !w.trayPanelClosingGen(gen) {
+		p.pendingClose = nil
+		return
+	}
+	if !w.canProduceSyncFrame() || p.showPhase == trayShowPendingOpen {
+		// Defer synchronous reset/flush and freeze until the outer
+		// input dispatch or produceFrame() exits so resetForTrayPanelCloseWith()
+		// can flush dismissed layers and pending state changes cleanly.
+		*handedOff = true
+		w.deferInputOrFrame()
+		return
+	}
+	cur := p.pendingClose
+	p.pendingClose = nil
+	*handedOff = true
+	w.resetForTrayPanelCloseWith(cur.closeGen, cur.plan)
+	if p.pendingClose == nil && p.showPhase != trayShowPendingOpen && w.trayPanelClosingGen(gen) {
+		w.freezeTrayPanelScheduling()
 	}
 }
 

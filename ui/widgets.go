@@ -10,6 +10,14 @@ const (
 	buttonEmphasisPrimary
 )
 
+// buttonExtra holds infrequently used ButtonElement fields so ButtonElement
+// stays at 632 bytes (640 B size class) with tooltip still inline.
+type buttonExtra struct {
+	menu    menuSpec
+	hasMenu bool
+	content Element
+}
+
 // ButtonElement is a push button. Create it with Button().
 type ButtonElement struct {
 	base
@@ -18,7 +26,7 @@ type ButtonElement struct {
 	action  ActionCall
 	tooltip string
 	icon    IconSource
-	menu    *menuSpec // Menu
+	extra   *buttonExtra // Menu, Content
 
 	onToggle          func(cx *Cx, checked bool)
 	emphasis          buttonEmphasis
@@ -29,7 +37,28 @@ type ButtonElement struct {
 
 func (*ButtonElement) isElement() {}
 
-func (b *ButtonElement) namedByContent() bool { return b.text != "" }
+func (b *ButtonElement) ensureExtra() *buttonExtra {
+	if b.extra == nil {
+		b.extra = &buttonExtra{}
+	}
+	return b.extra
+}
+
+func (b *ButtonElement) menuSpec() *menuSpec {
+	if b.extra == nil || !b.extra.hasMenu {
+		return nil
+	}
+	return &b.extra.menu
+}
+
+func (b *ButtonElement) contentElement() Element {
+	if b.extra == nil {
+		return nil
+	}
+	return b.extra.content
+}
+
+func (b *ButtonElement) namedByContent() bool { return b.text != "" || b.contentElement() != nil }
 
 // Button returns a button with the given ID and label.
 func Button(id, label string) *ButtonElement {
@@ -50,6 +79,22 @@ func (b *ButtonElement) Disabled(disabled bool) *ButtonElement { b.disabled = di
 // is a square icon button; give it a Label for Agents and accessibility.
 func (b *ButtonElement) Icon(source IconSource) *ButtonElement {
 	b.icon = normalizeIconSource(source)
+	return b
+}
+
+// Content sets a display-only element shown in place of the default icon and
+// label text. It replaces any previous content. Pass nil (or a typed nil) to
+// restore the default icon and text. The button keeps its RoleButton semantics,
+// focus, click, toggle, and menu behavior; supply Label when the content has no
+// visible text. Content must not contain interactive elements or input handlers.
+func (b *ButtonElement) Content(content Element) *ButtonElement {
+	if isNilElement(content) {
+		if b.extra != nil {
+			b.extra.content = nil
+		}
+		return b
+	}
+	b.ensureExtra().content = content
 	return b
 }
 
@@ -110,23 +155,29 @@ func (b *ButtonElement) lowerButton(th *Theme, inToolbar bool) *DivElement {
 }
 
 func (b *ButtonElement) lowerButtonScaled(th *Theme, inToolbar bool, heightScale float32) *DivElement {
+	content := b.contentElement()
 	d := &DivElement{base: b.base, onClick: b.onClick, action: b.action, focusable: true, tooltip: b.tooltip}
 	d.role = RoleButton
-	if !d.hasLabel {
+	if !d.hasLabel && (b.text != "" || content == nil) {
 		d.label, d.hasLabel = b.text, true
 	}
 	subtle := b.emphasis == buttonEmphasisSubtle || (inToolbar && b.emphasis == buttonEmphasisDefault && !b.destructive)
 	solidPrimary := b.emphasis == buttonEmphasisPrimary && !b.destructive
 	ctrlScale := max(1, heightScale)
-	if b.icon != nil && b.text == "" {
+	if content == nil && b.icon != nil && b.text == "" {
 		ctrlScale = 1
 	}
 	def := &Style{}
-	def.Row().AlignItems(Center).JustifyContent(Center).Height(th.ControlHeight * ctrlScale).
+	def.Row().AlignItems(Center).JustifyContent(Center).
 		Radius(th.Radius).TextColor(th.Text).applyBodyDefaults(th).
 		Cursor(CursorPointer).Shrink(0)
-	if !(b.icon != nil && b.text == "") {
-		d.flags |= divSingleLineTextControl
+	if content != nil {
+		def.MinHeight(th.ControlHeight * ctrlScale)
+	} else {
+		def.Height(th.ControlHeight * ctrlScale)
+		if !(b.icon != nil && b.text == "") {
+			d.flags |= divSingleLineTextControl
+		}
 	}
 	if subtle {
 		def.PaddingX(8)
@@ -204,26 +255,37 @@ func (b *ButtonElement) lowerButtonScaled(th *Theme, inToolbar bool, heightScale
 		return sp
 	}
 	d.children = nil
-	if b.icon != nil {
-		def.Gap(6)
-		if b.text == "" {
-			def.PaddingX(0).Width(th.ControlHeight)
-		}
+	overlaySpinner := b.loading && (content != nil || b.icon == nil)
+	if content != nil {
+		wrap := Div().Row().AlignItems(Center).AlignSelf(Stretch).Shrink(1).MinWidth(0).
+			OverflowHidden().Child(content)
+		wrap.presentational = true
 		if b.loading {
-			d.children = append(d.children, loadingSpinner())
-		} else {
-			d.children = append(d.children, Icon(b.icon).FontSize(th.FontSize+2))
+			wrap.Opacity(0)
+		}
+		d.children = append(d.children, wrap)
+	} else {
+		if b.icon != nil {
+			def.Gap(6)
+			if b.text == "" {
+				def.PaddingX(0).Width(th.ControlHeight)
+			}
+			if b.loading {
+				d.children = append(d.children, loadingSpinner())
+			} else {
+				d.children = append(d.children, Icon(b.icon).FontSize(th.FontSize+2))
+			}
+		}
+		if b.text != "" || b.icon == nil {
+			txt := (&TextElement{text: b.text}).Truncate()
+			if overlaySpinner {
+				txt.Opacity(0)
+			}
+			d.children = append(d.children, txt)
 		}
 	}
-	if b.text != "" || b.icon == nil {
-		txt := (&TextElement{text: b.text}).Truncate()
-		if b.loading && b.icon == nil {
-			txt.Opacity(0)
-		}
-		d.children = append(d.children, txt)
-	}
-	if b.menu != nil {
-		d.menu = b.menu
+	if ms := b.menuSpec(); ms != nil {
+		d.menu = ms
 		if b.text != "" {
 			def.Gap(6)
 			chevron := Icon(IconChevronDown).FontSize(th.FontSize - 1)
@@ -232,13 +294,13 @@ func (b *ButtonElement) lowerButtonScaled(th *Theme, inToolbar bool, heightScale
 			} else {
 				chevron.TextColor(th.TextMuted)
 			}
-			if b.loading && b.icon == nil {
+			if overlaySpinner {
 				chevron.Opacity(0)
 			}
 			d.children = append(d.children, chevron)
 		}
 	}
-	if b.loading && b.icon == nil {
+	if overlaySpinner {
 		overlay := Div().Absolute().Inset(0).AlignItems(Center).JustifyContent(Center).Child(loadingSpinner())
 		overlay.attrs().exposure = semanticHidden
 		d.children = append(d.children, overlay)

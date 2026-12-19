@@ -2092,8 +2092,8 @@ ui.InfoBar("sync-err", ui.InfoBarError).Title("Sync failed").
   加入按钮等接收输入的元素，或挂 Radio 内容同样禁止的处理器，会让构建报错并保留旧帧。
   要用 `Absolute().Top(0)` 贴到标签上边，在容纳标记的元素上设 `AlignSelf(ui.Stretch)`。
 - 标签栏获得焦点后 Left/Right（循环）/Home/End 切换；放不下时横向滚动（滚轮也可以），选中的标签自动滚到可见。
-  `Tab.Disabled(true)` 让鼠标、键盘和 Agent 跳过该项，也禁用关闭操作；应用仍可把它设为选中。`Closable(false)` 同时移除该项的关闭按钮和中键关闭。
-  整栏禁用（`Tabs.Disabled` 或祖先禁用）时只有栏变淡，标签不再叠加透明；`TabDisabledStyle` 仍作用于单独禁用的标签。
+  `Tab.Disabled(true)` 让鼠标、键盘和 Agent 跳过该项，也禁用关闭操作；应用仍可把它设为选中。`Closable(false)` 同时移除该项的关闭按钮和中键关闭。`MiddleClickClose(false)` 仅禁用中键关闭，保留关闭按钮和键盘关闭（Delete，macOS 上也含 Backspace）。
+  整栏禁用（`Tabs.Disabled` 或祖先禁用）时只有栏变淡，标签不再叠加透明；`TabStyle` 的 `Disabled` 回调仍作用于单独禁用的标签。
   栏获得焦点时，不带修饰键按 Delete 关闭选中的可关闭标签（macOS 上 Backspace 也行，即键盘上标着 delete 的那个键），
   调用 `OnClose`。键盘关闭后栏里还有可用标签时，焦点留在栏上并显示焦点环；栏空了或被移除时，焦点移到其后第一个可聚焦元素，
   没有就移到其前最近的一个，都没有就清空（栏在工具栏里时留在工具栏的相邻项）。应用拦下关闭（标签还在）时焦点不动；
@@ -2112,14 +2112,20 @@ ui.InfoBar("sync-err", ui.InfoBarError).Title("Sync failed").
   通用规则同样适用于其他控件：显式 `Height` 或 `Width`（含百分比、`HeightFull`、`WidthFull` 和 `Size`）让对应轴的默认最小值让位。
   显式最小值仍优先；只有显式最大值时，它会截低默认最小值。父容器拉伸和状态样式不清除默认最小值，可用 `MinHeight(0)` 或 `MinWidth(0)` 清除。
 - 选中指示条默认在底边，与标签同宽，厚 2 个逻辑像素，颜色取 `Theme.Accent`。下例把它移到顶边并缩到内容宽度。
-  `TabStyle` 设置所有标签的样式，其后可用 `TabSelectedStyle`、`TabHoverStyle`（只用于未选中项）、`TabDisabledStyle`（只用于单独禁用项）覆盖。
-  用 `IndicatorHidden(true)` 隐藏指示条，再用 `TabSelectedStyle` 加选中背景，可做卡片式标签。
+  `TabStyle` 与 `TabCloseStyle` 接收 `PartStyle`：`Base` 覆盖默认样式，`Selected` 在 `Base` 后细化选中标签，
+  `Hover`（标签仅作用于未选中项）、`Active`、`Focus` 与 `Disabled`（标签仅作用于单独禁用项）挂到状态样式上，切换时不重建视图。
+  用 `IndicatorHidden(true)` 隐藏指示条，再用 `TabStyle(ui.PartStyle{Selected: ...})` 加选中背景，可做卡片式标签。
 
 ```go
 tabs.IndicatorPosition(ui.TabIndicatorTop).IndicatorWidth(ui.TabIndicatorContentWidth).
 	IndicatorThickness(3).IndicatorColor(ui.RGB(0x3377aa)).IndicatorRadius(1.5).
-	TabStyle(func(s *ui.Style) { s.PaddingX(10) }).
-	TabSelectedStyle(func(s *ui.Style) { s.Background(ui.RGB(0xe9f3ff)) })
+	TabStyle(ui.PartStyle{
+		Base:     func(s *ui.Style) { s.PaddingX(10) },
+		Selected: func(s *ui.Style) { s.Background(ui.RGB(0xe9f3ff)) },
+	}).
+	TabCloseStyle(ui.PartStyle{
+		Hover: func(s *ui.Style) { s.Background(ui.RGB(0xdce6f2)) },
+	})
 
 tabs.TabContextMenu(func(cx *ui.Cx, key string) []ui.MenuItem {
 	return []ui.MenuItem{

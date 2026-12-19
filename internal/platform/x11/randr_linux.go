@@ -211,38 +211,73 @@ func (r *randrAPI) crtcRates(dpy uintptr, root uint64) []crtcRate {
 	}
 	var out []crtcRate
 	for _, id := range ids {
-		c := r.getCrtcInfo(dpy, res, id)
-		if c == nil {
-			continue
-		}
-		if c.mode != 0 && c.width > 0 && c.height > 0 {
-			rate := crtcRate{x: c.x, y: c.y, width: c.width, height: c.height}
-			for i := range modes {
-				if m := &modes[i]; m.id == c.mode {
-					rate.hz = modeRefresh(m.dotClock, m.hTotal, m.vTotal, m.modeFlags)
-					break
-				}
-			}
-			if c.outputs != nil && c.noutput > 0 {
-				for _, outID := range unsafe.Slice(c.outputs, c.noutput) {
-					if primaryOut != 0 && outID == primaryOut {
-						rate.primary = true
-					}
-					if rate.outputName == "" && r.getOutputInfo != nil && r.freeOutputInfo != nil {
-						if oi := r.getOutputInfo(dpy, res, outID); oi != nil {
-							if oi.name != nil && oi.nameLen > 0 {
-								rate.outputName = string(unsafe.Slice(oi.name, oi.nameLen))
-							}
-							r.freeOutputInfo(oi)
-						}
-					}
-				}
-			}
+		if rate, ok := r.activeCrtcRate(dpy, res, id, modes, primaryOut); ok {
 			out = append(out, rate)
 		}
-		r.freeCrtcInfo(c)
 	}
 	return out
+}
+
+func (r *randrAPI) activeCrtcRate(dpy uintptr, res *xrrScreenResources, id uint64, modes []xrrModeInfo, primaryOut uint64) (crtcRate, bool) {
+	c := r.getCrtcInfo(dpy, res, id)
+	if c == nil {
+		return crtcRate{}, false
+	}
+	defer r.freeCrtcInfo(c)
+	if c.mode == 0 || c.width == 0 || c.height == 0 {
+		return crtcRate{}, false
+	}
+	primary, name := r.crtcOutputMeta(dpy, res, c, primaryOut)
+	return crtcRate{
+		x:          c.x,
+		y:          c.y,
+		width:      c.width,
+		height:     c.height,
+		hz:         modeRefreshForID(modes, c.mode),
+		primary:    primary,
+		outputName: name,
+	}, true
+}
+
+func modeRefreshForID(modes []xrrModeInfo, modeID uint64) float64 {
+	for i := range modes {
+		if m := &modes[i]; m.id == modeID {
+			return modeRefresh(m.dotClock, m.hTotal, m.vTotal, m.modeFlags)
+		}
+	}
+	return 0
+}
+
+func (r *randrAPI) crtcOutputMeta(dpy uintptr, res *xrrScreenResources, c *xrrCrtcInfo, primaryOut uint64) (bool, string) {
+	if c.outputs == nil || c.noutput <= 0 {
+		return false, ""
+	}
+	var primary bool
+	var name string
+	for _, outID := range unsafe.Slice(c.outputs, c.noutput) {
+		if primaryOut != 0 && outID == primaryOut {
+			primary = true
+		}
+		if name == "" {
+			name = r.outputName(dpy, res, outID)
+		}
+	}
+	return primary, name
+}
+
+func (r *randrAPI) outputName(dpy uintptr, res *xrrScreenResources, outID uint64) string {
+	if r.getOutputInfo == nil || r.freeOutputInfo == nil {
+		return ""
+	}
+	oi := r.getOutputInfo(dpy, res, outID)
+	if oi == nil {
+		return ""
+	}
+	defer r.freeOutputInfo(oi)
+	if oi.name == nil || oi.nameLen <= 0 {
+		return ""
+	}
+	return string(unsafe.Slice(oi.name, oi.nameLen))
 }
 
 func (p *plat) queryDisplays() []x11Display {

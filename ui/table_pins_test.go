@@ -52,11 +52,7 @@ func pinnedWindowBounds(t *testing.T, h *Headless, id string) Rect {
 
 func capturePinnedScreenshot(t *testing.T, h *Headless) *image.RGBA {
 	t.Helper()
-	img, err := h.Screenshot()
-	if err != nil {
-		t.Fatalf("offscreen GPU screenshot failed: %v", err)
-	}
-	return img
+	return renderHeadlessOffscreen(t, h)
 }
 
 func colorDiffMax(a, b [3]uint8) int {

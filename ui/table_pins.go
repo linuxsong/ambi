@@ -143,21 +143,19 @@ func tableStructureNodes(n *node) (header, rows *node, ok bool) {
 	return header, rows, true
 }
 
-func (b *builder) enterTablePinContext(n *node) *tablePinContext {
-	saved := b.activeTablePin
+func (b *builder) enterTablePinContext(n *node, current *tablePinContext) *tablePinContext {
 	if !n.plainScroller() || n.isHidden() {
-		return saved
+		return current
 	}
 	header, rows, ok := tableStructureNodes(n)
 	if !ok {
-		return saved
+		return current
 	}
 	pin := b.computeTablePinLayout(n, header)
 	if pin == nil {
-		return saved
+		return current
 	}
-	b.activeTablePin = &tablePinContext{table: n, header: header, rows: rows, pin: pin}
-	return saved
+	return &tablePinContext{table: n, header: header, rows: rows, pin: pin}
 }
 
 func (b *builder) computeTablePinLayout(table, header *node) *tablePinLayout {
@@ -243,8 +241,7 @@ func intersectRectX(r Rect, x0, x1 float32) Rect {
 	return Rect{X: l, Y: r.Y, Width: hi - l, Height: r.Height}
 }
 
-func (b *builder) placeTablePinRow(n *node, co Point, cz float32, childClip Rect, collapsed bool) bool {
-	ctx := b.activeTablePin
+func (b *builder) placeTablePinRow(n *node, co Point, cz float32, childClip Rect, collapsed bool, ctx *tablePinContext) bool {
 	if ctx == nil || !ctx.matchesRowContainer(b.f, n) {
 		return false
 	}
@@ -252,12 +249,10 @@ func (b *builder) placeTablePinRow(n *node, co Point, cz float32, childClip Rect
 		b.f.tablePins = make(map[*nodeBuild]*tablePinLayout)
 	}
 	b.f.tablePins[n.nodeBuild] = ctx.pin
-	// Clear active context before placing cells so nested containers or tables stay isolated.
-	b.activeTablePin = nil
-	defer func() { b.activeTablePin = ctx }()
 	pin := ctx.pin
+	// Pass nil pin context when placing cells so nested containers or tables stay isolated.
 	if !pin.active() {
-		b.placeChildren(n, co, cz, childClip, collapsed)
+		b.placeChildren(n, co, cz, childClip, collapsed, nil)
 		return true
 	}
 	centerClip := intersectRectX(childClip, pin.centerClip.X, pin.centerClip.X+pin.centerClip.Width)
@@ -272,26 +267,26 @@ func (b *builder) placeTablePinRow(n *node, co Point, cz float32, childClip Rect
 			origin.X += pin.dxEnd
 		}
 		for i := lo; i < hi; i++ {
-			b.placeChildAt(n, i, origin, cz, clip, collapsed)
+			b.placeChildAt(n, i, origin, cz, clip, collapsed, nil)
 		}
 		return true
 	})
 	return true
 }
 
-func (b *builder) placeChildren(n *node, co Point, cz float32, childClip Rect, collapsed bool) {
+func (b *builder) placeChildren(n *node, co Point, cz float32, childClip Rect, collapsed bool, pinCtx *tablePinContext) {
 	for i := range n.children {
-		b.placeChildAt(n, i, co, cz, childClip, collapsed)
+		b.placeChildAt(n, i, co, cz, childClip, collapsed, pinCtx)
 	}
 }
 
-func (b *builder) placeChildAt(parent *node, i int, co Point, cz float32, childClip Rect, collapsed bool) {
+func (b *builder) placeChildAt(parent *node, i int, co Point, cz float32, childClip Rect, collapsed bool, pinCtx *tablePinContext) {
 	c := parent.children[i]
 	if c.born != b.w.passSeq {
-		b.placeShared(parent, i, co, cz, childClip, collapsed)
+		b.placeShared(parent, i, co, cz, childClip, collapsed, pinCtx)
 		return
 	}
-	b.placeNode(c, co, cz, childClip, collapsed)
+	b.placeNodeWithPin(c, co, cz, childClip, collapsed, pinCtx)
 }
 
 func (f *frame) activeTablePinFor(n *node) *tablePinLayout {

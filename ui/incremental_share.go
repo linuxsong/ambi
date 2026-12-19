@@ -13,22 +13,22 @@ import (
 // placeShared places the shared child i of parent. It keeps the subtree's
 // geometry when place would compute the same, applying place's state
 // effects and frame lists, and otherwise places a copy.
-func (b *builder) placeShared(parent *node, i int, origin Point, zoom float32, clip Rect, collapsed bool) {
+func (b *builder) placeShared(parent *node, i int, origin Point, zoom float32, clip Rect, collapsed bool, pinCtx *tablePinContext) {
 	n := parent.children[i]
 	b.scrollBuf, b.sizeBuf = b.scrollBuf[:0], b.sizeBuf[:0]
-	same := n.collapsed == (collapsed || b.tree.Collapsed(n.lid)) && b.keepsPlacement(n, origin, zoom, clip)
+	same := n.collapsed == (collapsed || b.tree.Collapsed(n.lid)) && b.keepsPlacement(n, origin, zoom, clip, pinCtx)
 	if same {
 		if frameMetricsEnabled {
 			b.w.metricCount(metricPlaceSkipped, 1)
 		}
 		if b.w.verifyIncremental {
-			b.verifyKeptPlacement(n, origin, zoom, clip, collapsed)
+			b.verifyKeptPlacement(n, origin, zoom, clip, collapsed, pinCtx)
 		}
 	} else {
 		if frameMetricsEnabled {
 			b.w.metricCount(metricRechecked, 1)
 		}
-		same = b.samePlacement(n, origin, zoom, clip, collapsed)
+		same = b.samePlacement(n, origin, zoom, clip, collapsed, pinCtx)
 	}
 	if same {
 		for _, s := range b.scrollBuf {
@@ -43,7 +43,7 @@ func (b *builder) placeShared(parent *node, i int, origin Point, zoom float32, c
 	cp := b.copyShared(nil, n)
 	b.ownChildren(parent)
 	parent.children[i] = cp
-	b.placeNode(cp, origin, zoom, clip, collapsed)
+	b.placeNodeWithPin(cp, origin, zoom, clip, collapsed, pinCtx)
 }
 
 // keepsPlacement reports, without visiting n's subtree, that place would
@@ -58,8 +58,8 @@ func (b *builder) placeShared(parent *node, i int, origin Point, zoom float32, c
 // in the layer tree, whose layouts are not stamped against the frame's.
 // Verification's reference builds share no nodes, and a current node's
 // layout handle is its slot's, in the frame's tree (see verifyFrameIndex).
-func (b *builder) keepsPlacement(n *node, origin Point, zoom float32, clip Rect) bool {
-	if b.activeTablePin != nil {
+func (b *builder) keepsPlacement(n *node, origin Point, zoom float32, clip Rect, pinCtx *tablePinContext) bool {
+	if pinCtx != nil {
 		return false
 	}
 	w := b.w
@@ -115,9 +115,9 @@ func (b *builder) addSizeWatchers(n *node) {
 
 // verifyKeptPlacement checks a subtree keepsPlacement kept against
 // samePlacement, which visits every node.
-func (b *builder) verifyKeptPlacement(n *node, origin Point, zoom float32, clip Rect, collapsed bool) {
+func (b *builder) verifyKeptPlacement(n *node, origin Point, zoom float32, clip Rect, collapsed bool, pinCtx *tablePinContext) {
 	kept, sized := len(b.scrollBuf), len(b.sizeBuf)
-	if !b.samePlacement(n, origin, zoom, clip, collapsed) {
+	if !b.samePlacement(n, origin, zoom, clip, collapsed, pinCtx) {
 		b.errorf("internal: placement of %s kept, but it changed", describeNode(n))
 	} else if !slices.Equal(b.scrollBuf[:kept], b.scrollBuf[kept:]) {
 		b.errorf("internal: placement of %s kept with scroll containers %d, not %d", describeNode(n), kept, len(b.scrollBuf)-kept)
@@ -136,8 +136,8 @@ func (b *builder) verifyKeptPlacement(n *node, origin Point, zoom float32, clip 
 // children summary lists (childSummary.effects). It reports false, having
 // changed nothing, when one of their scroll containers would change, or n
 // has no summary for its children.
-func (b *builder) keepChildren(n *node, origin Point, zoom float32) bool {
-	if b.activeTablePin != nil && b.activeTablePin.table == n || b.f.hasPinnedTable(n) {
+func (b *builder) keepChildren(n *node, origin Point, zoom float32, pinCtx *tablePinContext) bool {
+	if pinCtx != nil && pinCtx.table == n || b.f.hasPinnedTable(n) {
 		return false
 	}
 	w := b.w
@@ -174,7 +174,7 @@ func (b *builder) keepChildren(n *node, origin Point, zoom float32) bool {
 		b.w.metricCount(metricPlaceSkipped, len(n.children))
 	}
 	if w.verifyIncremental {
-		b.verifyKeptChildren(n, origin, zoom)
+		b.verifyKeptChildren(n, origin, zoom, pinCtx)
 	}
 	for _, s := range b.scrollBuf {
 		st := b.state(s.id)
@@ -189,10 +189,10 @@ func (b *builder) keepChildren(n *node, origin Point, zoom float32) bool {
 
 // verifyKeptChildren checks the children keepChildren kept against
 // samePlacement, which visits every node.
-func (b *builder) verifyKeptChildren(n *node, origin Point, zoom float32) {
+func (b *builder) verifyKeptChildren(n *node, origin Point, zoom float32, pinCtx *tablePinContext) {
 	kept, sized := len(b.scrollBuf), len(b.sizeBuf)
 	for _, c := range n.children {
-		if !b.samePlacement(c, origin, zoom, contentClip, n.collapsed) {
+		if !b.samePlacement(c, origin, zoom, contentClip, n.collapsed, pinCtx) {
 			b.errorf("internal: placement of the children of %s kept, but %s changed", describeNode(n), describeNode(c))
 			break
 		}
@@ -229,8 +229,8 @@ func (b *builder) keptOverflow(n *node) *node {
 // samePlacement reports whether place would compute n's current geometry. It
 // collects the scroll containers whose state place would write and the
 // elements with OnSizeChange place would list.
-func (b *builder) samePlacement(n *node, origin Point, zoom float32, clip Rect, collapsed bool) bool {
-	if b.activeTablePin != nil {
+func (b *builder) samePlacement(n *node, origin Point, zoom float32, clip Rect, collapsed bool, pinCtx *tablePinContext) bool {
+	if pinCtx != nil {
 		return false
 	}
 	nodeCollapsed := collapsed || b.tree.Collapsed(n.lid)
@@ -255,7 +255,7 @@ func (b *builder) samePlacement(n *node, origin Point, zoom float32, clip Rect, 
 	}
 	co, cz := n.childOrigin(b.scale)
 	for _, c := range n.children {
-		if !b.samePlacement(c, co, cz, childClip, nodeCollapsed) {
+		if !b.samePlacement(c, co, cz, childClip, nodeCollapsed, nil) {
 			return false
 		}
 	}

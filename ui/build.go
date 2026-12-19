@@ -491,9 +491,6 @@ type builder struct {
 
 	// Frame-local accumulator for focus callbacks triggered while w.building == true.
 	buildPostCommit []postCommitEvent
-
-	// Active pinned-table context while placing descendants of a pinned table.
-	activeTablePin *tablePinContext
 }
 
 // radioBuildScratch holds reusable build-pass stacks for RadioGroup contexts
@@ -3165,6 +3162,10 @@ func (b *builder) place(n *node, origin Point, zoom float32, clip Rect) {
 }
 
 func (b *builder) placeNode(n *node, origin Point, zoom float32, clip Rect, collapsed bool) {
+	b.placeNodeWithPin(n, origin, zoom, clip, collapsed, nil)
+}
+
+func (b *builder) placeNodeWithPin(n *node, origin Point, zoom float32, clip Rect, collapsed bool, pinCtx *tablePinContext) {
 	if frameMetricsEnabled {
 		b.w.metricCount(metricPlaced, 1)
 	}
@@ -3229,15 +3230,12 @@ func (b *builder) placeNode(n *node, origin Point, zoom float32, clip Rect, coll
 		return
 	}
 	co, cz := n.childOrigin(b.scale)
-	savedPin := b.enterTablePinContext(n)
-	if savedPin != b.activeTablePin {
-		defer func() { b.activeTablePin = savedPin }()
-	}
-	if b.placeTablePinRow(n, co, cz, childClip, collapsed) {
+	childPin := b.enterTablePinContext(n, pinCtx)
+	if b.placeTablePinRow(n, co, cz, childClip, collapsed, childPin) {
 		return
 	}
-	if !n.plainScroller() || !b.keepChildren(n, co, cz) {
-		b.placeChildren(n, co, cz, childClip, collapsed)
+	if !n.plainScroller() || !b.keepChildren(n, co, cz, childPin) {
+		b.placeChildren(n, co, cz, childClip, collapsed, childPin)
 	}
 }
 

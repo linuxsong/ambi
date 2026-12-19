@@ -100,17 +100,35 @@ func (t *TableElement[T]) RowContextMenu(fn func(cx *Cx, item T, index int) []Me
 	return t
 }
 
+// menuLevel holds the open state and resolved geometry of one popup menu level.
+type menuLevel struct {
+	menuID      string // full element ID of this level's menu list
+	parentID    string // full element ID of the parent row (empty for root)
+	active      int    // highlighted item index (-1: none)
+	openSub     int    // item index whose child submenu is open (-1: none)
+	openSubID   string // parent item relative ID when openSub was opened
+	triggerRect Rect   // parent row bounds in window coordinates
+	panelRect   Rect   // popup bounds in window coordinates
+	flipped     bool   // opened opposite to the logical trailing side
+}
+
+// menuStack stores the active submenu chain and aiming-cone state for an open menu.
+// Timers live on windowRuntime so menuState stays comparable and free of handles.
+type menuStack struct {
+	levels      []menuLevel // depth 0 = root, 1..maxMenuDepth-1 = nested submenus
+	focusDepth  int         // level currently receiving keyboard navigation
+	aimOrigin   Point       // pointer position where aiming cone started
+	aimActive   bool        // aiming cone locks levels[aimDepth] -> aimDepth+1
+	aimDepth    int
+	aimTimerSeq uint64 // debounce timer generation
+}
+
 // menuState is the open state of the popup menu of one element.
 type menuState struct {
 	open            bool
 	at              *Point // window position (context menus)
 	anchor          *Rect  // activated line in window coordinates (text menus)
 	pick            int8   // at the next build highlight the first (1) or last (2) item
-	active          int    // highlighted item (-1: none)
-	sub             int    // item whose submenu is open (-1: none)
-	subID           string // parent item ID at the time the submenu opened
-	subActive       int    // highlighted submenu item
-	inSub           bool   // the keyboard navigates the submenu
 	byKey           bool   // driven by the keyboard: focus returns with a ring
 	builtinText     bool   // lazily attached built-in selectable text menu
 	toolbarOverflow bool   // lazily attached toolbar overflow menu
@@ -119,6 +137,7 @@ type menuState struct {
 	keyAt    *Point
 	returnTo string // focus when the menu closes
 	opening  *menuFocus
+	stack    *menuStack // allocated only while the menu is open
 }
 
 // menuFocus is the focus to restore if a new context menu has no items.
@@ -127,9 +146,146 @@ type menuFocus struct {
 	visible bool
 }
 
-// newMenuState creates a closed menuState with empty selection and submenu indices.
+// newMenuState creates a closed menuState with zero heap allocation.
 func newMenuState() *menuState {
-	return &menuState{active: -1, sub: -1}
+	return &menuState{}
+}
+
+func (ms *menuState) ensureStack(rootMenuID string) *menuStack {
+	if ms.stack == nil {
+		ms.stack = &menuStack{
+			levels: []menuLevel{{menuID: rootMenuID, active: -1, openSub: -1}},
+		}
+		return ms.stack
+	}
+	if len(ms.stack.levels) == 0 {
+		ms.stack.levels = []menuLevel{{menuID: rootMenuID, active: -1, openSub: -1}}
+		ms.stack.focusDepth = 0
+		return ms.stack
+	}
+	if rootMenuID != "" && ms.stack.levels[0].menuID == "" {
+		ms.stack.levels[0].menuID = rootMenuID
+	}
+	return ms.stack
+}
+
+func (ms *menuState) level(depth int) *menuLevel {
+	if ms == nil || ms.stack == nil || depth < 0 || depth >= len(ms.stack.levels) {
+		return nil
+	}
+	return &ms.stack.levels[depth]
+}
+
+func (ms *menuState) menuListStack(full string, depth int) *menuStack {
+	if depth == 0 {
+		return ms.ensureStack(full)
+	}
+	return ms.stack
+}
+
+func (ms *menuState) rootActive() int {
+	if lvl := ms.level(0); lvl != nil {
+		return lvl.active
+	}
+	return -1
+}
+
+func (ms *menuState) hasOpenSubmenu() bool {
+	return ms != nil && ms.stack != nil && len(ms.stack.levels) > 1
+}
+
+func (ms *menuState) resetStack() {
+	if ms != nil {
+		ms.stack = nil
+	}
+}
+
+func (ms *menuState) clearAim() {
+	if ms == nil || ms.stack == nil {
+		return
+	}
+	ms.stack.aimActive = false
+	ms.stack.aimDepth = 0
+	ms.stack.aimOrigin = Point{}
+}
+
+func (ms *menuState) truncate(keepLevels int) {
+	if ms == nil || ms.stack == nil || len(ms.stack.levels) == 0 {
+		return
+	}
+	if keepLevels < 1 {
+		keepLevels = 1
+	}
+	st := ms.stack
+	if len(st.levels) > keepLevels {
+		clear(st.levels[keepLevels:])
+		st.levels = st.levels[:keepLevels]
+	}
+	last := &st.levels[keepLevels-1]
+	last.openSub = -1
+	last.openSubID = ""
+	if st.focusDepth >= keepLevels {
+		st.focusDepth = keepLevels - 1
+	}
+	if st.aimActive && st.aimDepth >= keepLevels-1 {
+		ms.clearAim()
+	}
+}
+
+func (ms *menuState) openChild(depth, itemIdx int, itemID, childMenuID string, focusChild bool, firstActive int) {
+	if ms == nil || ms.stack == nil || depth < 0 || depth >= len(ms.stack.levels) || depth+1 >= maxMenuDepth {
+		return
+	}
+	st := ms.stack
+	parentMenuID := st.levels[depth].menuID
+	if len(st.levels) > depth+1 && st.levels[depth].openSub == itemIdx && st.levels[depth].openSubID == itemID {
+		st.levels[depth+1].menuID = childMenuID
+		if focusChild {
+			st.focusDepth = depth + 1
+			if st.levels[depth+1].active < 0 {
+				st.levels[depth+1].active = firstActive
+			}
+		}
+		return
+	}
+	ms.truncate(depth + 1)
+	st.levels[depth].openSub = itemIdx
+	st.levels[depth].openSubID = itemID
+	st.levels = append(st.levels, menuLevel{
+		menuID:   childMenuID,
+		parentID: joinID(parentMenuID, itemID),
+		active:   firstActive,
+		openSub:  -1,
+	})
+	if focusChild {
+		st.focusDepth = depth + 1
+	}
+}
+
+func (ms *menuState) popDeepest() bool {
+	if !ms.hasOpenSubmenu() {
+		return false
+	}
+	ms.truncate(len(ms.stack.levels) - 1)
+	return true
+}
+
+func (ms *menuState) focusedLevel(rootItems []MenuItem, rootMenuID string) (depth int, items []MenuItem, menuID string) {
+	st := ms.ensureStack(rootMenuID)
+	ms.validatePath(rootItems)
+	depth = min(max(st.focusDepth, 0), len(st.levels)-1)
+	st.focusDepth = depth
+	items, menuID = rootItems, rootMenuID
+	for d := range depth {
+		idx := st.levels[d].openSub
+		if idx < 0 || idx >= len(items) || items[idx].Items == nil {
+			ms.truncate(d + 1)
+			return d, items, menuID
+		}
+		menuID = joinID(joinID(menuID, menuItemID(items, idx)), "menu")
+		items = items[idx].Items
+	}
+	return depth, items, menuID
 }
 
 // buildMenu wires the popup menu of node n (built from a Div with
@@ -259,7 +415,7 @@ func (b *builder) addMenuLayer(n *node, ms *menuState, items []MenuItem) {
 
 func (b *builder) menuLayer(n *node, ms *menuState, items []MenuItem) deferredLayer {
 	openerID, menuID, bar := n.id, joinID(n.id, "menu"), n.menuOpener == menuOpenerBarTitle
-	list := b.menuList(ms, menuID, items, false, bar)
+	list := b.menuList(ms, menuID, items, 0, bar)
 	list.Focusable()
 	list.onKeyDown = func(cx *Cx, e KeyEvent) bool {
 		w := cx.w
@@ -269,11 +425,11 @@ func (b *builder) menuLayer(n *node, ms *menuState, items []MenuItem) deferredLa
 			case KeyF10, "alt":
 				return false // let the window handle menu-bar entry keys
 			case KeyLeft:
-				if !ms.inSub {
+				if ms.stack == nil || ms.stack.focusDepth == 0 {
 					return w.moveMenuBarTitle(openerID, e.Key, true)
 				}
 			case KeyRight:
-				if !ms.canOpenSubmenu(items) {
+				if !ms.canOpenSubmenuAtFocus(items, menuID) {
 					return w.moveMenuBarTitle(openerID, e.Key, true)
 				}
 			}
@@ -283,6 +439,7 @@ func (b *builder) menuLayer(n *node, ms *menuState, items []MenuItem) deferredLa
 	}
 	a := Anchored(list).OnDismiss(func(cx *Cx) { cx.w.closeMenu(ms, menuID) })
 	a.popup = true
+	a.menuHook = &menuLayerHook{ms: ms, depth: 0}
 	switch {
 	case n.kind == kindText && ms.anchor != nil:
 		a.anchorRect, a.triggerID = ms.anchor, openerID
@@ -317,35 +474,50 @@ func choosable(it MenuItem) bool {
 	return !it.Separator && !it.section && !it.Disabled && (it.Items == nil || len(it.Items) > 0)
 }
 
-// A dynamic menu can remove a submenu or replace its parent at the same index.
-func (ms *menuState) validateSubmenu(items []MenuItem) {
-	if i := ms.sub; i >= 0 && (i >= len(items) || !choosable(items[i]) || items[i].Items == nil ||
-		ms.subID != "" && ms.subID != menuItemID(items, i)) {
-		ms.sub, ms.subActive, ms.inSub = -1, -1, false
+// validatePath truncates any open submenu levels invalidated by a dynamic menu update.
+func (ms *menuState) validatePath(rootItems []MenuItem) {
+	if ms == nil || ms.stack == nil || len(ms.stack.levels) <= 1 {
+		return
+	}
+	st := ms.stack
+	cur := rootItems
+	for d := 0; d < len(st.levels)-1; d++ {
+		i := st.levels[d].openSub
+		if d+1 >= maxMenuDepth || i < 0 || i >= len(cur) || !choosable(cur[i]) || cur[i].Items == nil ||
+			(st.levels[d].openSubID != "" && st.levels[d].openSubID != menuItemID(cur, i)) {
+			ms.truncate(d + 1)
+			return
+		}
+		cur = cur[i].Items
 	}
 }
 
 // menuList returns the menu (or submenu) element with ID "menu" for items;
 // full is its full ID.
-func (b *builder) menuList(ms *menuState, full string, items []MenuItem, sub, bar bool) *DivElement {
+func (b *builder) menuList(ms *menuState, full string, items []MenuItem, depth int, bar bool) *DivElement {
 	th, w := b.th, b.w
-	active := &ms.active
-	if sub {
-		active = &ms.subActive
-	} else {
-		ms.validateSubmenu(items)
+	st := ms.menuListStack(full, depth)
+	if st == nil {
+		return Div().ID("menu").Role(RoleMenu)
 	}
-	switch ms.pick {
-	case 1:
-		*active = menuStep(items, -1, 1)
-	case 2:
-		*active = menuStep(items, len(items), -1)
+	if depth == 0 {
+		st.levels[0].menuID = full
+		ms.validatePath(items)
 	}
-	if !sub {
+	if depth >= len(st.levels) {
+		return Div().ID("menu").Role(RoleMenu)
+	}
+	if depth == 0 {
+		switch ms.pick {
+		case 1:
+			st.levels[0].active = menuStep(items, -1, 1)
+		case 2:
+			st.levels[0].active = menuStep(items, len(items), -1)
+		}
 		ms.pick = 0
 	}
-	// The pointer highlights the item under it, once it moved after the
-	// last key.
+	// Highlight the item under a resting pointer only outside keyboard mode
+	// and when no aiming cone is locking this level.
 	hov := -1
 	for i, it := range items {
 		if !choosable(it) {
@@ -355,20 +527,11 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, sub, ba
 			hov = i
 		}
 	}
-	if hov >= 0 && (ms.keyAt == nil || *ms.keyAt != w.interact.pointerPos) {
+	if hov >= 0 && (ms.keyAt == nil || *ms.keyAt != w.interact.pointerPos) && !(st.aimActive && st.aimDepth <= depth) {
 		ms.keyAt = nil
-		*active = hov
-		if sub {
-			ms.inSub = true
-		} else if items[hov].Items != nil {
-			if bar && ms.sub != hov {
-				ms.subActive, ms.inSub = -1, false
-			}
-			ms.sub, ms.subID = hov, menuItemID(items, hov)
-		} else {
-			ms.sub, ms.inSub = -1, false
-		}
+		st.levels[depth].active = hov
 	}
+	active := st.levels[depth].active
 
 	checks := menuHasChecks(items)
 	list := Div().ID("menu").Column().PaddingY(4).MinWidth(160).MaxHeight(max(80, b.layerBounds().Height-16)).OverflowYScroll().
@@ -392,7 +555,7 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, sub, ba
 			list.Child(Div().Height(1).MarginY(4).Shrink(0).Background(th.Border))
 			continue
 		}
-		row := b.menuRow(ms, full, items, i, active, checks, sub, bar)
+		row := b.menuRow(ms, full, items, i, active, checks, depth, bar)
 		if groupDiv != nil {
 			groupDiv.Child(row)
 		} else {
@@ -441,7 +604,7 @@ func (b *builder) menuCheckMark(it MenuItem) *DivElement {
 	return mark
 }
 
-func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i int, active *int, checks, sub, bar bool) *DivElement {
+func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i, active int, checks bool, depth int, bar bool) *DivElement {
 	it := items[i]
 	relID := menuItemID(items, i)
 	rowID := relID
@@ -450,6 +613,7 @@ func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i int, a
 	}
 	role := menuItemRole(it.kind)
 	title := it.Title
+	sub := depth > 0
 	if bar && !sub {
 		title = menuItemTitleText(it.Title, it.Role, b.appStrings(), b.w.app.macAppName())
 	}
@@ -478,14 +642,14 @@ func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i int, a
 			row.checkState = 2
 		}
 	}
-	if it.Items != nil && !sub {
-		b.wireMenuRowSubmenu(row, ms, full, relID, it, i, bar)
+	if it.Items != nil && depth+1 < maxMenuDepth {
+		b.wireMenuRowSubmenu(row, ms, full, relID, it, i, depth, bar)
 	} else {
 		b.wireMenuRowLeaf(row, it, sub, bar)
 	}
 	if !choosable(it) {
 		row.Disabled(true).TextColor(b.th.TextMuted)
-	} else if i == *active {
+	} else if i == active {
 		row.Background(b.th.SurfaceHover).Selected(true) // the highlighted item, for Agents and tests
 	}
 	return row
@@ -502,31 +666,44 @@ func menuItemRole(kind menuItemKind) Role {
 	}
 }
 
-func (b *builder) wireMenuRowSubmenu(row *DivElement, ms *menuState, full, relID string, it MenuItem, i int, bar bool) {
+func (b *builder) wireMenuRowSubmenu(row *DivElement, ms *menuState, full, relID string, it MenuItem, i, depth int, bar bool) {
+	childMenuID := joinID(joinID(full, relID), "menu")
+	isOpen := false
+	if lvl := ms.level(depth); lvl != nil && lvl.openSub == i && len(ms.stack.levels) > depth+1 {
+		isOpen = true
+	}
 	row.Child(Icon(IconChevronForward).FontSize(12).TextColor(b.th.TextMuted).MarginStart(16))
-	row.Expanded(ms.sub == i)
+	row.Expanded(isOpen)
 	row.selectRow = true // opening a submenu changes no data
 	row.OnClick(func(cx *Cx) {
+		cx.w.cancelMenuTimer(ms)
+		ms.clearAim()
+		lvl := ms.level(depth)
+		if lvl == nil {
+			return
+		}
 		// A menu bar click also opens a submenu already shown by hover.
-		if ms.sub == i && !bar {
-			ms.sub, ms.inSub = -1, false
+		if lvl.openSub == i && len(ms.stack.levels) > depth+1 && !bar {
+			ms.truncate(depth + 1)
 		} else {
-			ms.active, ms.sub, ms.inSub, ms.subActive = i, i, false, -1
-			ms.subID = relID
+			lvl.active = i
+			ms.openChild(depth, i, relID, childMenuID, false, -1)
 		}
 		cx.w.markDirty()
 	})
-	if ms.sub != i || it.Disabled {
+	if !isOpen || it.Disabled || depth+1 >= maxMenuDepth {
 		return
 	}
-	subList := b.menuList(ms, joinID(joinID(full, relID), "menu"), it.Items, true, bar)
-	a := Anchored(subList).Beside().Gap(4).OnDismiss(func(cx *Cx) {
-		ms.sub, ms.inSub = -1, false
+	subList := b.menuList(ms, childMenuID, it.Items, depth+1, bar)
+	a := Anchored(subList).Beside().Gap(2).OnDismiss(func(cx *Cx) {
+		cx.w.cancelMenuTimer(ms)
+		ms.truncate(depth + 1)
 		// Escape dismisses the layer before menuKey sees it.
 		ms.keyAt = new(cx.w.interact.pointerPos)
 		cx.w.markDirty()
 	})
 	a.popup = true
+	a.menuHook = &menuLayerHook{ms: ms, depth: depth + 1}
 	row.Child(a)
 }
 
@@ -586,11 +763,14 @@ func (w *windowRuntime) openMenu(openerID string, ms *menuState, at *Point, byKe
 			}
 		}
 	}
+	w.clearMenuPointerState(ms)
 	ms.open, ms.at, ms.byKey = true, at, byKey
 	if at != nil {
 		ms.anchor = nil
 	}
-	ms.active, ms.sub, ms.subActive, ms.inSub, ms.keyAt, ms.pick = -1, -1, -1, false, nil, 0
+	ms.keyAt, ms.pick = nil, 0
+	ms.resetStack()
+	ms.ensureStack(menuID)
 	if byKey {
 		ms.pick, ms.keyAt = 1, &Point{w.interact.pointerPos.X, w.interact.pointerPos.Y}
 	}
@@ -648,7 +828,9 @@ func (w *windowRuntime) closeMenu(ms *menuState, menuID string) {
 	} else if !ms.open {
 		return
 	}
-	ms.open, ms.sub, ms.inSub, ms.opening = false, -1, false, nil
+	w.clearMenuPointerState(ms)
+	ms.open, ms.opening = false, nil
+	ms.resetStack()
 	ms.at, ms.anchor = nil, nil
 	if w.focusIn(menuID) {
 		to := ms.returnTo
@@ -708,23 +890,29 @@ func (w *windowRuntime) menuItemChosen(n *node) bool {
 	return false
 }
 
-// canOpenSubmenu reports whether the highlighted item opens a submenu.
-func (ms *menuState) canOpenSubmenu(items []MenuItem) bool {
-	return !ms.inSub && ms.active >= 0 && ms.active < len(items) &&
-		items[ms.active].Items != nil && choosable(items[ms.active])
+// canOpenSubmenuAtFocus reports whether the focused level's highlighted item opens a submenu.
+func (ms *menuState) canOpenSubmenuAtFocus(rootItems []MenuItem, rootMenuID string) bool {
+	if ms == nil || ms.stack == nil {
+		return false
+	}
+	depth, list, _ := ms.focusedLevel(rootItems, rootMenuID)
+	if depth+1 >= maxMenuDepth {
+		return false
+	}
+	active := ms.stack.levels[depth].active
+	return active >= 0 && active < len(list) && list[active].Items != nil && choosable(list[active])
 }
 
 // menuKey handles keys while the menu full has focus. Every key is
 // consumed: shortcuts of the content behind an open menu do not run.
 func (w *windowRuntime) menuKey(ms *menuState, full string, items []MenuItem, e KeyEvent, bar bool) bool {
 	w.markDirty()
+	w.cancelMenuTimer(ms)
+	ms.clearAim()
 	ms.byKey = true
 	ms.keyAt = &Point{w.interact.pointerPos.X, w.interact.pointerPos.Y}
-	ms.validateSubmenu(items)
-	list, cur, base := items, &ms.active, full
-	if ms.inSub && ms.sub >= 0 && ms.sub < len(items) {
-		list, cur, base = items[ms.sub].Items, &ms.subActive, joinID(joinID(full, menuItemID(items, ms.sub)), "menu")
-	}
+	depth, list, base := ms.focusedLevel(items, full)
+	cur := ms.stack.levels[depth].active
 	if e.Key == "tab" && (e.Mods == 0 || e.Mods == ModShift) {
 		// Leave the menu for the element after (before) its opener.
 		w.closeMenu(ms, full)
@@ -747,10 +935,12 @@ func (w *windowRuntime) menuKey(ms *menuState, full string, items []MenuItem, e 
 		return true
 	}
 	openSub := func() {
-		if ms.canOpenSubmenu(items) {
-			ms.sub, ms.inSub, ms.subActive = ms.active, true, menuStep(items[ms.active].Items, -1, 1)
-			ms.subID = menuItemID(items, ms.active)
+		if depth+1 >= maxMenuDepth || cur < 0 || cur >= len(list) || list[cur].Items == nil || !choosable(list[cur]) {
+			return
 		}
+		relID := menuItemID(list, cur)
+		childID := joinID(joinID(base, relID), "menu")
+		ms.openChild(depth, cur, relID, childID, true, menuStep(list[cur].Items, -1, 1))
 	}
 	moved := false
 	switch e.Key {
@@ -759,58 +949,64 @@ func (w *windowRuntime) menuKey(ms *menuState, full string, items []MenuItem, e 
 		if e.Key == "up" {
 			d = -1
 		}
-		start := *cur
+		start := cur
 		if start < 0 && d < 0 {
 			start = len(list)
 		}
-		*cur, moved = menuStep(list, start, d), true
+		cur, moved = menuStep(list, start, d), true
 	case "home":
-		*cur, moved = menuStep(list, -1, 1), true
+		cur, moved = menuStep(list, -1, 1), true
 	case "end":
-		*cur, moved = menuStep(list, len(list), -1), true
+		cur, moved = menuStep(list, len(list), -1), true
 	case "right":
 		openSub()
 	case "left":
-		if ms.inSub {
-			ms.sub, ms.inSub = -1, false
+		if depth > 0 {
+			ms.truncate(depth)
 		}
 	case "enter", "space":
-		if *cur < 0 || *cur >= len(list) {
+		if cur < 0 || cur >= len(list) {
 			break
 		}
-		if list[*cur].Items != nil && !ms.inSub {
+		if list[cur].Items != nil {
 			openSub()
 			break
 		}
-		if n := w.presented.byID.get(joinID(base, menuItemID(list, *cur))); n != nil && !n.disabled && n.activatable() {
+		if n := w.presented.byID.get(joinID(base, menuItemID(list, cur))); n != nil && !n.disabled && n.activatable() {
 			w.activate(n)
 		}
 	default:
 		// Type-ahead: the next item starting with the letters typed.
-		i, _ := w.typeahead(base, e, len(list), *cur, func(i int) string {
-			if !choosable(list[i]) {
-				return ""
-			}
-			if bar && list[i].Title == "" {
-				// The presented row already has the localized role title.
-				if row := w.presented.byID.get(joinID(base, menuItemID(list, i))); row != nil {
-					return row.label
-				}
-			}
-			return list[i].Title
+		i, _ := w.typeahead(base, e, len(list), cur, func(i int) string {
+			return menuTypeaheadTitle(w, base, list, i, bar)
 		})
 		if i >= 0 {
-			*cur, moved = i, true
+			cur, moved = i, true
 		}
 	}
-	if moved && !ms.inSub && ms.sub != *cur {
-		ms.sub = -1
+	if moved && depth < len(ms.stack.levels) {
+		ms.stack.levels[depth].active = cur
+		if ms.stack.levels[depth].openSub != cur {
+			ms.truncate(depth + 1)
+		}
 	}
-	if moved && *cur >= 0 {
+	if moved && cur >= 0 {
 		// Another key can close the menu bar before its next frame.
-		w.scrollAsk = append(w.scrollAsk, scrollRequest{id: joinID(base, menuItemID(list, *cur)), allowMissing: bar})
+		w.scrollAsk = append(w.scrollAsk, scrollRequest{id: joinID(base, menuItemID(list, cur)), allowMissing: bar})
 	}
 	return true
+}
+
+func menuTypeaheadTitle(w *windowRuntime, base string, list []MenuItem, i int, bar bool) string {
+	if !choosable(list[i]) {
+		return ""
+	}
+	if bar && list[i].Title == "" {
+		if row := w.presented.byID.get(joinID(base, menuItemID(list, i))); row != nil {
+			return row.label
+		}
+	}
+	return list[i].Title
 }
 
 // keyHint formats a menu item's keystroke for display (App.KeystrokeLabel),

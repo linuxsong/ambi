@@ -102,7 +102,7 @@ func (w *windowRuntime) webContextMenuEvent(st *hostState, ev platform.WebViewEv
 	}
 	w.cancelAllWebPopups()
 	ms := newMenuState()
-	ms.open, ms.subActive, ms.returnTo = true, -1, st.id
+	ms.open, ms.returnTo = true, st.id
 	st.ctxMenu = &webContextPopup{
 		reqID:        ev.ReqID,
 		menu:         ev.ContextMenu,
@@ -176,9 +176,9 @@ func (w *windowRuntime) answerWebContextPopupWhile(st *hostState, cp *webContext
 	}
 	cp.answered = true
 	if cp.ms != nil {
+		w.clearMenuPointerState(cp.ms)
 		cp.ms.open = false
-		cp.ms.sub = -1
-		cp.ms.inSub = false
+		cp.ms.resetStack()
 	}
 	if st.ctxMenu == cp {
 		st.ctxMenu = nil
@@ -439,7 +439,7 @@ func (b *builder) addWebContextMenuLayer(n *node, st *hostState, cp *webContextP
 		return
 	}
 
-	list := b.menuList(cp.ms, menuID, items, false, false)
+	list := b.menuList(cp.ms, menuID, items, 0, false)
 	list.Focusable()
 	list.onKeyDown = func(cx *Cx, e KeyEvent) bool {
 		e.Key = cx.LayoutDirection().logicalHorizontalKey(e.Key)
@@ -455,6 +455,7 @@ func (b *builder) addWebContextMenuLayer(n *node, st *hostState, cp *webContextP
 		cx.w.answerWebContextPopup(st, cp, false, 0, true)
 	})
 	a.popup = true
+	a.menuHook = &menuLayerHook{ms: cp.ms, depth: 0}
 	a.at, a.atContextMenu = &at, true
 	b.deferFrameworkLayer(deferredLayer{
 		el:       a,

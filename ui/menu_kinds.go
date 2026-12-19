@@ -326,6 +326,10 @@ const (
 )
 
 func menuNeedsExpand(items []MenuItem, recursive bool) bool {
+	return menuNeedsExpandAt(items, recursive, 0)
+}
+
+func menuNeedsExpandAt(items []MenuItem, recursive bool, depth int) bool {
 	for i := range items {
 		it := &items[i]
 		if it.kind == menuItemRadioGroup || it.buildErr != "" {
@@ -334,7 +338,7 @@ func menuNeedsExpand(items []MenuItem, recursive bool) bool {
 		if it.kind == menuItemCheckbox && (it.Items != nil || it.Separator || it.section || it.Role != MenuItemRoleNone) {
 			return true
 		}
-		if recursive && it.Items != nil && menuNeedsExpand(it.Items, true) {
+		if recursive && it.Items != nil && (depth+1 >= maxMenuDepth || menuNeedsExpandAt(it.Items, true, depth+1)) {
 			return true
 		}
 	}
@@ -342,11 +346,15 @@ func menuNeedsExpand(items []MenuItem, recursive bool) bool {
 }
 
 // expandMenuItems flattens any MenuRadioGroup entries into individual radio
-// items and reports construction errors through report. When items contains no
-// radio groups or construction errors, it returns items unchanged without
-// allocating.
+// items, enforces maxMenuDepth, and reports construction errors through report.
+// When items needs no expansion or truncation, it returns items unchanged
+// without allocating.
 func expandMenuItems(items []MenuItem, path string, mode menuExpandMode, recursive bool, report func(error)) []MenuItem {
-	if !menuNeedsExpand(items, recursive) {
+	return expandMenuItemsAt(items, path, mode, recursive, 0, report)
+}
+
+func expandMenuItemsAt(items []MenuItem, path string, mode menuExpandMode, recursive bool, depth int, report func(error)) []MenuItem {
+	if !menuNeedsExpandAt(items, recursive, depth) {
 		return items
 	}
 	reportf := func(format string, args ...any) {
@@ -434,7 +442,12 @@ func expandMenuItems(items []MenuItem, path string, mode menuExpandMode, recursi
 			if path != "" {
 				subPath = path + " > " + it.Title
 			}
-			it.Items = expandMenuItems(it.Items, subPath, mode, true, report)
+			if depth+1 >= maxMenuDepth {
+				reportf("submenu %q: submenu nesting exceeds maximum depth of %d", subPath, maxMenuDepth)
+				it.Items = nil
+			} else {
+				it.Items = expandMenuItemsAt(it.Items, subPath, mode, true, depth+1, report)
+			}
 		}
 		out = append(out, it)
 	}

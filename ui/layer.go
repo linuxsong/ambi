@@ -38,6 +38,7 @@ type AnchoredElement struct {
 	popover      bool  // non-modal Popover layer (placement, focus order, warnings)
 	focusOnOpen  bool  // focus first focusable descendant (or card) when popover opens
 	declareIndex int32 // child index in parent where a triggerless popover was declared
+	menuHook     *menuLayerHook
 }
 
 func (*AnchoredElement) isElement() {}
@@ -330,6 +331,7 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			w, h := l.Size.Width, l.Size.Height
 			rtl := L.ts.layoutDirection == LayoutDirectionRightToLeft
 			var x, y float32
+			var flipped bool
 			if L.el.sheetEdge != 0 && !L.el.scrim {
 				sheetRTL := root.ts.layoutDirection == LayoutDirectionRightToLeft
 				switch resolveSheetPhysicalEdge(SheetEdge(L.el.sheetEdge-1), sheetRTL) {
@@ -344,13 +346,19 @@ func (b *builder) buildLayers(win *node, final bool) error {
 				}
 			} else if L.el.at != nil {
 				x, y = L.el.at.X, L.el.at.Y
-				x = layerHorizontal(x, x-w, w, bound.X, right, L.el.atContextMenu && rtl)
+				x, flipped = layerHorizontalEdge(x, x-w, w, bound.X, right, L.el.atContextMenu && rtl, false)
 				if y+h > bottom && y-h >= bound.Y {
 					y -= h
 				}
 			} else if L.el.beside {
 				a := anchor
-				x = layerHorizontal(a.X+a.Width+L.el.gap, a.X-w-L.el.gap, w, bound.X, right, rtl)
+				preferOpposite := false
+				if mh := L.el.menuHook; mh != nil && mh.depth > 0 {
+					if parentLvl := mh.ms.level(mh.depth - 1); parentLvl != nil {
+						preferOpposite = parentLvl.flipped
+					}
+				}
+				x, flipped = layerHorizontalEdge(a.X+a.Width+L.el.gap, a.X-w-L.el.gap, w, bound.X, right, rtl, preferOpposite)
 				y = a.Y - L.el.gap
 			} else {
 				a := anchor
@@ -394,6 +402,13 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			// Too large: the top left stays in bound.
 			x = clampf(x, bound.X, max(bound.X, right-w))
 			y = clampf(y, bound.Y, max(bound.Y, bottom-h))
+			if mh := L.el.menuHook; mh != nil {
+				if lvl := mh.ms.level(mh.depth); lvl != nil {
+					lvl.triggerRect = anchor
+					lvl.panelRect = Rect{x, y, w, h}
+					lvl.flipped = flipped
+				}
+			}
 			b.placeNode(root, Point{x - l.Location.X, y - l.Location.Y}, 1, full, false)
 			// Layer lists and grids missed the main tree's viewport and
 			// row-measurement pass.
@@ -477,13 +492,30 @@ func (f *frame) orderModalLayers(layers []*node) {
 // layerHorizontal chooses the preferred edge, using the opposite edge
 // when it fits and the preferred one does not. The caller clamps the result.
 func layerHorizontal(ltr, rtl, width, left, right float32, rightToLeft bool) float32 {
+	x, _ := layerHorizontalEdge(ltr, rtl, width, left, right, rightToLeft, false)
+	return x
+}
+
+// layerHorizontalEdge chooses the horizontal edge and reports whether it
+// flipped relative to the logical trailing side.
+func layerHorizontalEdge(ltr, rtl, width, left, right float32, rightToLeft, preferOpposite bool) (x float32, flipped bool) {
+	first, second := ltr, rtl
 	if rightToLeft {
-		ltr, rtl = rtl, ltr
+		first, second = rtl, ltr
 	}
-	if (ltr < left || ltr+width > right) && rtl >= left && rtl+width <= right {
-		return rtl
+	if preferOpposite {
+		if second >= left && second+width <= right {
+			return second, true
+		}
+		if first >= left && first+width <= right {
+			return first, false
+		}
+		return second, true
 	}
-	return ltr
+	if (first < left || first+width > right) && second >= left && second+width <= right {
+		return second, true
+	}
+	return first, false
 }
 
 func (w *windowRuntime) canContinueLayerDismiss(f *frame, btn platform.MouseButton) bool {

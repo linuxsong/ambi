@@ -303,6 +303,16 @@ type windowRuntime struct {
 	menuByKey              bool   // a context menu is being opened by the keyboard or an Agent
 	menuAfterIME           string // menu ID waiting for composition to end
 	menuBarFocus           *menuBarFocus
+	menuTimerCancel        func()
+	menuTimerMS            *menuState
+	menuTimerKind          menuTimerKind
+	menuTimerDepth         int
+	menuTimerItem          string
+	menuTimerSeq           uint64
+	menuLastPointerMS      *menuState
+	menuLastPointerDepth   int
+	menuPrevPointerPos     Point
+	menuHasPrevPointer     bool
 	builtinTextMenus       []string // opener IDs with an open built-in selectable text menu; nil when idle
 	builtinTextMenusSynced bool     // buildPass verification clone copied builtinTextMenus
 
@@ -2158,6 +2168,7 @@ func (w *windowRuntime) setActive(active bool) {
 	if !active {
 		w.imeCommitPending = false
 		w.scheduleTooltip("")
+		w.clearMenuPointerState(nil)
 		plan := w.retireAllInternal(retireDeactivate)
 		w.applyTeardownPaintOnly(&plan)
 	}
@@ -2341,6 +2352,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.dropVectorIcons()
 	w.cancelTasks(nil)
 	w.cancelContext()
+	w.clearMenuPointerState(nil)
 	w.closed = true
 	w.resetPathDerivedCache()
 	w.discardPaths()

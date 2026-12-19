@@ -905,7 +905,7 @@ func TestMenuRichItemConstructorsAndValidation(t *testing.T) {
 	barItems := menuBarItems([]MenuItem{
 		{Title: "Sec", Role: MenuItemRoleAbout, section: true},
 		{Title: "Open", Subtitle: "Open file", Icon: IconFile, Destructive: true},
-	}, "File", false, map[MenuItemRole]bool{}, report)
+	}, "File", 0, map[MenuItemRole]bool{}, report)
 	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "menu role") {
 		t.Fatalf("menuBarItems section role errs = %v", errs)
 	}

@@ -1678,7 +1678,7 @@ var MenuSeparator = MenuItem{Separator: true}
 // Use MenuCheckboxItem for checkable items and MenuRadioGroup with Action for
 // mutually exclusive choices; a radio group using OnSelect in SetMenus is
 // reported as an error and its callbacks are dropped.
-// Invalid Keys, roles, submenu nesting beyond one level and invalid checkbox
+// Invalid Keys, roles, submenu nesting beyond 8 levels and invalid checkbox
 // or radio group items are returned as errors and reported to OnError. Invalid
 // bindings, roles, deeper Items and invalid group fields are ignored. An item
 // with an invalid role keeps its original placement.
@@ -1717,7 +1717,7 @@ func (a *App) SetMenus(menus ...Menu) error {
 			}
 		}
 		menuTitle := menuTitleText(m.Title, m.Role, str)
-		items := menuBarItems(m.Items, menuTitle, false, seenItemRoles, report)
+		items := menuBarItems(m.Items, menuTitle, 0, seenItemRoles, report)
 		a.validateMenuActions(items, seenMenuActions, report)
 		m.Items = items
 		native := a.prepareMenuItems(items, menuTitle, fmt.Sprintf("m%d", i), false, str, appName, isMacHost, calls, editRoles, report)

@@ -218,6 +218,32 @@ func validateSceneContent(sc *scene.Scene) error {
 // uploading misses), images through the texture cache and masks through the
 // mask pages, and uploads all instance data. It touches no target, so it runs before a surface texture
 // is acquired.
+type instanceUpload struct {
+	buf  *growBuffer
+	data []byte
+}
+
+func (c *Context) frameUploads(s *frameUploadSlot) [6]instanceUpload {
+	if c.batch.active {
+		return [6]instanceUpload{
+			{&s.quads, c.batch.uploadBytes(c, batchQuad)},
+			{&s.glyphs, c.batch.uploadBytes(c, batchGlyph)},
+			{&s.shadows, c.batch.uploadBytes(c, batchShadow)},
+			{&s.images, c.batch.uploadBytes(c, batchImage)},
+			{&s.masks, c.batch.uploadBytes(c, batchMask)},
+			{&s.layers, c.batch.uploadBytes(c, batchLayer)},
+		}
+	}
+	return [6]instanceUpload{
+		{&s.quads, bytesOf(c.quadData)},
+		{&s.glyphs, bytesOf(c.glyphData)},
+		{&s.shadows, bytesOf(c.shadowData)},
+		{&s.images, bytesOf(c.imageData)},
+		{&s.masks, bytesOf(c.maskData)},
+		{&s.layers, bytesOf(c.layerData)},
+	}
+}
+
 func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, height int, format webgpu.TextureFormat) (err error) {
 	if c.closed {
 		return ErrClosed
@@ -275,42 +301,17 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	if !disableBatching {
 		c.batch.finalize(c, width, height)
 	}
-	var uploads [6]struct {
-		buf  *growBuffer
-		data []byte
-	}
-	if c.batch.active {
-		uploads = [6]struct {
-			buf  *growBuffer
-			data []byte
-		}{
-			{&c.quads, c.batch.uploadBytes(c, batchQuad)},
-			{&c.glyphs, c.batch.uploadBytes(c, batchGlyph)},
-			{&c.shadows, c.batch.uploadBytes(c, batchShadow)},
-			{&c.images, c.batch.uploadBytes(c, batchImage)},
-			{&c.masks, c.batch.uploadBytes(c, batchMask)},
-			{&c.layers, c.batch.uploadBytes(c, batchLayer)},
-		}
-	} else {
-		uploads = [6]struct {
-			buf  *growBuffer
-			data []byte
-		}{
-			{&c.quads, bytesOf(c.quadData)},
-			{&c.glyphs, bytesOf(c.glyphData)},
-			{&c.shadows, bytesOf(c.shadowData)},
-			{&c.images, bytesOf(c.imageData)},
-			{&c.masks, bytesOf(c.maskData)},
-			{&c.layers, bytesOf(c.layerData)},
-		}
-	}
+	// Resolve active slot after evictGlyphs/redrawAtlas so a mid-frame atlas
+	// redraw submission has already rotated uploads onto the next slot.
+	s := c.activeSlot()
+	uploads := c.frameUploads(s)
 	// Check every limit, then create every resource, then queue the writes,
 	// so a failure leaves no partial frame in the queue.
 	if err := c.checkMaskTexture(); err != nil {
 		return err
 	}
 	if len(c.pages) > 0 {
-		if err := c.layerViews.checkSize(uint64(len(c.pages)) * layerSlotSize); err != nil {
+		if err := s.layerViews.checkSize(uint64(len(c.pages)) * layerSlotSize); err != nil {
 			return err
 		}
 	}
@@ -865,7 +866,7 @@ func (c *Context) encode(enc webgpu.CommandEncoder, view webgpu.TextureView, for
 	if err != nil {
 		return err
 	}
-	main := c.mainGroup
+	main := c.activeSlot().mainGroup
 	if main == 0 {
 		return c.faultOr("gpu: viewport bind group not prepared")
 	}
@@ -884,8 +885,9 @@ func (c *Context) encode(enc webgpu.CommandEncoder, view webgpu.TextureView, for
 
 // writeViewport writes the shared 16-byte uniform from persistent storage.
 func (c *Context) writeViewport(width, height int) {
+	s := c.activeSlot()
 	c.viewportData[0], c.viewportData[1] = float32(width), float32(height)
-	c.draw.WriteBuffer(c.viewport, 0, bytesOf(c.viewportData[:]))
+	c.draw.WriteBuffer(s.viewport, 0, bytesOf(c.viewportData[:]))
 }
 
 // resolveBatchGroups resolves the shared @group(1) material bind group of
@@ -972,6 +974,7 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 		c.draw.EndRenderPass(rp)
 		return nil
 	}
+	slot := c.activeSlot()
 	const (
 		layoutGroup0 uint8 = iota
 		layoutGroup01Tex
@@ -1025,17 +1028,17 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 		)
 		switch r.kind {
 		case scene.CmdQuads:
-			targetPipeline, targetVBuf, targetLayout1 = p.quad, c.quads.buffer, layoutGroup0
+			targetPipeline, targetVBuf, targetLayout1 = p.quad, slot.quads.buffer, layoutGroup0
 		case scene.CmdGlyphs:
-			targetPipeline, targetVBuf, targetLayout1 = p.glyph, c.glyphs.buffer, layoutGroup01Tex
+			targetPipeline, targetVBuf, targetLayout1 = p.glyph, slot.glyphs.buffer, layoutGroup01Tex
 		case scene.CmdShadows:
-			targetPipeline, targetVBuf, targetLayout1 = p.shadow, c.shadows.buffer, layoutGroup0
+			targetPipeline, targetVBuf, targetLayout1 = p.shadow, slot.shadows.buffer, layoutGroup0
 		case scene.CmdImages:
-			targetPipeline, targetVBuf, targetLayout1 = p.image, c.images.buffer, layoutGroup01TexSampler
+			targetPipeline, targetVBuf, targetLayout1 = p.image, slot.images.buffer, layoutGroup01TexSampler
 		case scene.CmdMasks:
-			targetPipeline, targetVBuf, targetLayout1 = p.glyph, c.masks.buffer, layoutGroup01Tex
+			targetPipeline, targetVBuf, targetLayout1 = p.glyph, slot.masks.buffer, layoutGroup01Tex
 		case cmdComposite:
-			targetPipeline, targetVBuf, targetLayout1 = p.layer, c.layers.buffer, layoutGroup01TexSampler
+			targetPipeline, targetVBuf, targetLayout1 = p.layer, slot.layers.buffer, layoutGroup01TexSampler
 		}
 		if targetPipeline != curPipeline {
 			c.draw.SetPipeline(rp, targetPipeline)
@@ -1100,6 +1103,7 @@ func (c *Context) renderPassBatches(rp webgpu.RenderPassEncoder, pass uint16, gr
 	if pr[1] <= pr[0] {
 		return
 	}
+	slot := c.activeSlot()
 	const (
 		layoutGroup0 uint8 = iota
 		layoutGroup01Tex
@@ -1135,17 +1139,17 @@ func (c *Context) renderPassBatches(rp webgpu.RenderPassEncoder, pass uint16, gr
 		)
 		switch db.kind {
 		case batchQuad:
-			targetPipeline, targetVBuf, targetLayout1 = p.quad, c.quads.buffer, layoutGroup0
+			targetPipeline, targetVBuf, targetLayout1 = p.quad, slot.quads.buffer, layoutGroup0
 		case batchShadow:
-			targetPipeline, targetVBuf, targetLayout1 = p.shadow, c.shadows.buffer, layoutGroup0
+			targetPipeline, targetVBuf, targetLayout1 = p.shadow, slot.shadows.buffer, layoutGroup0
 		case batchGlyph:
-			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.glyph, c.glyphs.buffer, layoutGroup01Tex, c.glyphTex, true
+			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.glyph, slot.glyphs.buffer, layoutGroup01Tex, c.glyphTex, true
 		case batchMask:
-			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.glyph, c.masks.buffer, layoutGroup01Tex, b.batchGroups[batchIdx], true
+			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.glyph, slot.masks.buffer, layoutGroup01Tex, b.batchGroups[batchIdx], true
 		case batchImage:
-			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.image, c.images.buffer, layoutGroup01TexSampler, b.batchGroups[batchIdx], true
+			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.image, slot.images.buffer, layoutGroup01TexSampler, b.batchGroups[batchIdx], true
 		case batchLayer:
-			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.layer, c.layers.buffer, layoutGroup01TexSampler, b.batchGroups[batchIdx], true
+			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.layer, slot.layers.buffer, layoutGroup01TexSampler, b.batchGroups[batchIdx], true
 		}
 		if targetPipeline != curPipeline {
 			c.draw.SetPipeline(rp, targetPipeline)
@@ -1201,6 +1205,7 @@ func (c *Context) submit(enc webgpu.CommandEncoder) error {
 	if err := c.submitCommands(cmd); err != nil {
 		return err
 	}
+	c.advanceUploadSlot()
 	c.stats.Frames++
 	return nil
 }

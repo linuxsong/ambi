@@ -17,7 +17,7 @@ import (
 
 func profileBenchmark(*testing.B, *Headless) func() { return func() {} }
 
-func currentPresentationSubmitID() uint64 { return 0 }
+func currentPresentationSubmitID() uint64 { return nextPresentationSubmitID.Load() }
 
 func enableMetricsForPresentationTest(*windowRuntime) {}
 
@@ -81,15 +81,11 @@ func TestDefaultBuildOmitsPresentationHotPathOverhead(t *testing.T) {
 		t.Fatalf("expected zero-sized diagnostic structs in !ambi_metrics, got state=%d submit=%d receipt=%d",
 			unsafe.Sizeof(metricsState{}), unsafe.Sizeof(renderMetricsSubmit{}), unsafe.Sizeof(renderMetricsReceipt{}))
 	}
-	if hasUIStructFieldNamed(reflect.TypeOf(renderSubmission{}), "submitID") {
-		t.Fatal("default !ambi_metrics renderSubmission must not contain submitID field")
-	}
-	if hasUIStructFieldNamed(reflect.TypeOf(renderReceipt{}), "submitID") {
-		t.Fatal("default !ambi_metrics renderReceipt must not contain submitID field")
-	}
 	type submissionNoMetrics struct {
 		_ *windowRuntime             // window
 		_ uint64                     // generation
+		_ uint64                     // submitID
+		_ time.Duration              // acquireStallThreshold
 		_ *scene.Scene               // scene
 		_ []platform.HostSpec        // hosts
 		_ int                        // width
@@ -104,16 +100,18 @@ func TestDefaultBuildOmitsPresentationHotPathOverhead(t *testing.T) {
 	type receiptNoMetrics struct {
 		_ *windowRuntime             // window
 		_ uint64                     // generation
+		_ uint64                     // submitID
 		_ uint64                     // surfaceGen
 		_ uint64                     // deviceEpoch
-		_ renderOutcome              // outcome
+		_ renderOutcome              // outcome (1 B)
 		_ bool                       // surfaceReady
 		_ bool                       // ownFrame
 		_ bool                       // slotFreed
 		_ bool                       // deviceFailed
 		_ bool                       // abandonedOverflow
 		_ bool                       // alreadyReported
-		_ bool                       // windowClosed
+		_ bool                       // windowClosed (outcome + 7 bools fill 8 B tightly)
+		_ bool                       // acquireStalled (no trailing bool padding byte existed)
 		_ error                      // err
 		_ platform.PresentationFrame // presentFrame
 		_ func()                     // releaseDestroy

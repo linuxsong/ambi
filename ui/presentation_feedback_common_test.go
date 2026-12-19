@@ -18,6 +18,18 @@ type spyPresentationBinder struct {
 	cancels []uint64
 }
 
+func (w *testGPUSurface) SetNextFrame(frame uint64) {
+	w.s.SetNextFrame(frame)
+}
+
+func (w *testGPUSurface) SetAcquireStallThreshold(threshold time.Duration) {
+	w.s.SetAcquireStallThreshold(threshold)
+}
+
+func (w *testGPUSurface) AcquireStalled() bool {
+	return w.s.AcquireStalled()
+}
+
 func (b *spyPresentationBinder) PrepareAcquire(frameID uint64) {
 	b.mu.Lock()
 	b.pending = frameID
@@ -86,29 +98,20 @@ func TestPresentationBinderInlineAndThreadedPropagation(t *testing.T) {
 		binder.mu.Lock()
 		defer binder.mu.Unlock()
 		acquired := dev.acquiredIDs()
-		if frameMetricsEnabled {
-			wantID := beforeSubmit + 1
-			if !slices.Equal(acquired, []uint64{wantID}) {
-				t.Fatalf("acquired frame IDs = %v, want [%d]", acquired, wantID)
-			}
-			wantCalls := []uint64{wantID}
-			if !slices.Equal(binder.calls, wantCalls) {
-				t.Fatalf("PrepareAcquire calls = %v, want %v", binder.calls, wantCalls)
-			}
-			if len(binder.cancels) != 0 {
-				t.Fatalf("unexpected CancelAcquire calls = %v", binder.cancels)
-			}
-		} else {
-			if !slices.Equal(acquired, []uint64{0}) {
-				t.Fatalf("default build acquired frame IDs = %v, want [0]", acquired)
-			}
-			if len(binder.calls) != 0 || len(binder.cancels) != 0 {
-				t.Fatalf("default build touched binder: calls=%v cancels=%v", binder.calls, binder.cancels)
-			}
+		wantID := beforeSubmit + 1
+		if !slices.Equal(acquired, []uint64{wantID}) {
+			t.Fatalf("acquired frame IDs = %v, want [%d]", acquired, wantID)
+		}
+		wantCalls := []uint64{wantID}
+		if !slices.Equal(binder.calls, wantCalls) {
+			t.Fatalf("PrepareAcquire calls = %v, want %v", binder.calls, wantCalls)
+		}
+		if len(binder.cancels) != 0 {
+			t.Fatalf("unexpected CancelAcquire calls = %v", binder.cancels)
 		}
 	})
 
-	t.Run("default build strips surface binder during open and zero-allocates on feedback", func(t *testing.T) {
+	t.Run("default build keeps surface binder active and zero-allocates on feedback", func(t *testing.T) {
 		binder := &spyPresentationBinder{}
 		dev := &spyAcquireDevice{Device: webgputest.New(), binder: binder}
 		backend := newWebGPUTestBackend(dev)
@@ -135,19 +138,12 @@ func TestPresentationBinderInlineAndThreadedPropagation(t *testing.T) {
 
 		binder.mu.Lock()
 		calls := slices.Clone(binder.calls)
-		cancels := slices.Clone(binder.cancels)
 		binder.mu.Unlock()
-		if frameMetricsEnabled {
-			if len(calls) != 1 || calls[0] == 0 {
-				t.Fatalf("metrics build binder calls = %v, want [id]", calls)
-			}
-		} else {
-			if len(calls) != 0 || len(cancels) != 0 {
-				t.Fatalf("default build kept binder active: calls=%v cancels=%v", calls, cancels)
-			}
-			if allocs != 0 {
-				t.Fatalf("Presented in default build allocated %.1f allocs/run, want 0", allocs)
-			}
+		if len(calls) != 1 || calls[0] == 0 {
+			t.Fatalf("binder calls = %v, want [id]", calls)
+		}
+		if !frameMetricsEnabled && allocs != 0 {
+			t.Fatalf("Presented in default build allocated %.1f allocs/run, want 0", allocs)
 		}
 	})
 
@@ -186,29 +182,20 @@ func TestPresentationBinderInlineAndThreadedPropagation(t *testing.T) {
 		binder.mu.Lock()
 		defer binder.mu.Unlock()
 		acquired := dev.acquiredIDs()
-		if frameMetricsEnabled {
-			wantID := beforeSubmit + 1
-			if !slices.Equal(acquired, []uint64{wantID}) {
-				t.Fatalf("threaded acquired frame IDs = %v, want [%d]", acquired, wantID)
-			}
-			wantCalls := []uint64{wantID}
-			if !slices.Equal(binder.calls, wantCalls) {
-				t.Fatalf("threaded PrepareAcquire calls = %v, want %v", binder.calls, wantCalls)
-			}
-			if len(binder.cancels) != 0 {
-				t.Fatalf("unexpected threaded CancelAcquire calls = %v", binder.cancels)
-			}
-		} else {
-			if !slices.Equal(acquired, []uint64{0}) {
-				t.Fatalf("default threaded acquired frame IDs = %v, want [0]", acquired)
-			}
-			if len(binder.calls) != 0 || len(binder.cancels) != 0 {
-				t.Fatalf("default threaded touched binder: calls=%v cancels=%v", binder.calls, binder.cancels)
-			}
+		wantID := beforeSubmit + 1
+		if !slices.Equal(acquired, []uint64{wantID}) {
+			t.Fatalf("threaded acquired frame IDs = %v, want [%d]", acquired, wantID)
+		}
+		wantCalls := []uint64{wantID}
+		if !slices.Equal(binder.calls, wantCalls) {
+			t.Fatalf("threaded PrepareAcquire calls = %v, want %v", binder.calls, wantCalls)
+		}
+		if len(binder.cancels) != 0 {
+			t.Fatalf("unexpected threaded CancelAcquire calls = %v", binder.cancels)
 		}
 	})
 
-	t.Run("metrics build skips binder when neither profiler nor present probe is active", func(t *testing.T) {
+	t.Run("non-panel window binds submitID without profiler or probe while tray panel skips binder", func(t *testing.T) {
 		t.Setenv("AMBI_PRESENT_PROBE", "")
 		binder := &spyPresentationBinder{}
 		dev := &spyAcquireDevice{Device: webgputest.New(), binder: binder}
@@ -226,16 +213,24 @@ func TestPresentationBinderInlineAndThreadedPropagation(t *testing.T) {
 		}
 		defer w.surface.Close()
 
+		beforeSubmit := currentPresentationSubmitID()
 		w.markDirty()
 		w.produceFrame(true)
 
+		// Tray panel surface must not acquire a submitID or invoke Binder.
+		w.trayPanel = &trayPanel{}
+		w.markDirty()
+		w.produceFrame(true)
+		w.trayPanel = nil
+
 		binder.mu.Lock()
 		defer binder.mu.Unlock()
-		if acquired := dev.acquiredIDs(); !slices.Equal(acquired, []uint64{0}) {
-			t.Fatalf("unprofiled acquired frame IDs = %v, want [0]", acquired)
+		wantID := beforeSubmit + 1
+		if acquired := dev.acquiredIDs(); !slices.Equal(acquired, []uint64{wantID, 0}) {
+			t.Fatalf("acquired frame IDs = %v, want [%d 0]", acquired, wantID)
 		}
-		if len(binder.calls) != 0 || len(binder.cancels) != 0 {
-			t.Fatalf("unprofiled build touched binder: calls=%v cancels=%v", binder.calls, binder.cancels)
+		if !slices.Equal(binder.calls, []uint64{wantID}) || len(binder.cancels) != 0 {
+			t.Fatalf("unexpected binder calls=%v cancels=%v", binder.calls, binder.cancels)
 		}
 	})
 }

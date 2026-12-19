@@ -52,10 +52,6 @@ func (s *revokeOnConfigureSurface) Render(*scene.Scene, scene.GlyphRasterizer) e
 
 func (*revokeOnConfigureSurface) Close() {}
 
-func (w *testGPUSurface) SetNextFrame(frame uint64) {
-	w.s.SetNextFrame(frame)
-}
-
 func setupFeedbackMetricsWindow(t *testing.T, withBinder bool) (*Headless, *platformHandler, *spyAcquireDevice, *spyPresentationBinder) {
 	t.Helper()
 	return setupFeedbackMetricsView(t, withBinder, newView(func(*Cx) Element { return Div().ID("root").Size(320) }))

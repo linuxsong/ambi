@@ -201,21 +201,14 @@ func (w *windowRuntime) resumeSurfaceRetry() {
 	w.scheduleSurfaceRecreate(w.lastSurfaceErr)
 }
 
-func sanitizeMetricsTarget(target platform.SurfaceTarget) platform.SurfaceTarget {
-	if !frameMetricsEnabled {
-		target.Binder = nil
-	}
-	return target
-}
-
 func (w *windowRuntime) refreshSurfaceTarget() platform.SurfaceTarget {
 	if w == nil || w.plat == nil {
 		return platform.SurfaceTarget{}
 	}
 	if ref, ok := w.plat.(surfaceTargetRefresher); ok {
-		return sanitizeMetricsTarget(ref.RefreshTarget())
+		return ref.RefreshTarget()
 	}
-	return sanitizeMetricsTarget(w.plat.Target())
+	return w.plat.Target()
 }
 
 // beginWindowSurfaceOpen opens a window surface through the unified backend
@@ -228,7 +221,6 @@ func (a *App) beginWindowSurfaceOpen(w *windowRuntime, target platform.SurfaceTa
 	if w.surfaceState != surfaceNone || w.surface != nil {
 		return
 	}
-	target = sanitizeMetricsTarget(target)
 	threaded := a.executor != nil && a.executor.deferConfigure()
 	w.surfaceGen++
 	gen := w.surfaceGen

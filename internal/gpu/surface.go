@@ -45,7 +45,7 @@ type Surface struct {
 	abandonedQuota *AbandonedQuota // fixed at NewSurface; avoids reading s.c across Context.Close
 	target         platform.SurfaceTarget
 	nextPresent    platform.PresentationFrame
-	surfacePresentationMetrics
+	surfacePresentation
 	nextValid     func() bool
 	format        webgpu.TextureFormat
 	alphaMode     webgpu.AlphaMode
@@ -360,11 +360,8 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 	s.nextPresent = nil
 	nextValid := s.nextValid
 	s.nextValid = nil
-	var presGuard renderPresentationGuard
-	if presentationMetricsEnabled {
-		presGuard = s.takePresentationGuard()
-		defer presGuard.cancelUnpresented()
-	}
+	presGuard := s.takePresentationGuard()
+	defer presGuard.cancelUnpresented()
 	if _, err := s.liveHandle(); err != nil {
 		return err
 	}
@@ -431,15 +428,11 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 		if c.draw.DeviceLost() {
 			return webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost before surface acquisition"))
 		}
-		if presentationMetricsEnabled {
-			presGuard.prepareAcquire()
-		}
+		presGuard.prepareAcquire()
 		texture, status := s.currentTexture(timing)
 		action, err := s.recovery.next(status)
 		if action != actionPresent && action != actionPresentReconfigure {
-			if presentationMetricsEnabled {
-				presGuard.cancelIfPrepared()
-			}
+			presGuard.cancelIfPrepared()
 			if texture != 0 {
 				c.draw.ReleaseTexture(texture)
 				texture = 0
@@ -589,9 +582,7 @@ func (s *Surface) presentFrameChecked(texture webgpu.Texture, sc *scene.Scene, t
 		texture = 0
 		return s.abandonedErr(fmt.Sprintf("gpu: surface present failed (status %d)", status))
 	}
-	if presentationMetricsEnabled {
-		s.markPresentationPresented()
-	}
+	s.markPresentationPresented()
 	release()
 	return c.stageSurfaceErr(c.fault())
 }

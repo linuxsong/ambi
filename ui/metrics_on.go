@@ -12,7 +12,6 @@ import (
 	"runtime/trace"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/gpu"
@@ -156,30 +155,6 @@ func histogramCount(h *metrics.Float64Histogram) uint64 {
 	return n
 }
 
-var nextPresentationSubmitID atomic.Uint64
-
-type frameIDSurface interface {
-	SetNextFrame(uint64)
-}
-
-func metricBeginSurfaceFrame(surf any, m renderMetricsSubmit) frameIDSurface {
-	if m.submitID == 0 {
-		return nil
-	}
-	fs, ok := surf.(frameIDSurface)
-	if !ok {
-		return nil
-	}
-	fs.SetNextFrame(m.submitID)
-	return fs
-}
-
-func metricEndSurfaceFrame(fs frameIDSurface) {
-	if fs != nil {
-		fs.SetNextFrame(0)
-	}
-}
-
 type renderMetricsSubmit struct {
 	submitID uint64
 	measure  bool
@@ -195,6 +170,13 @@ func (m renderMetricsSubmit) revokeReceipt() renderMetricsReceipt {
 func (m *renderMetricsSubmit) applyAsyncPrepare(prepared renderMetricsSubmit) {
 	m.measure = prepared.measure
 	m.traceCtx = prepared.traceCtx
+}
+
+func (w *windowRuntime) metricSubmissionWithID(submitID uint64) renderMetricsSubmit {
+	if w == nil || (w.metricsState.recorder == nil && os.Getenv("AMBI_PRESENT_PROBE") == "") {
+		return renderMetricsSubmit{}
+	}
+	return renderMetricsSubmit{submitID: submitID}
 }
 
 func (w *windowRuntime) metricSubmissionInit() renderMetricsSubmit {
@@ -1050,10 +1032,6 @@ func (w *windowRuntime) metricFrameReceipt(gen, submitID uint64, outcome renderO
 		w.scheduleFeedbackExpireTimer()
 	}
 	return presented
-}
-
-func (w *windowRuntime) expectsPresentationFeedback() bool {
-	return w != nil && w.plat != nil && w.plat.Target().Binder != nil
 }
 
 func (w *windowRuntime) nowForMetrics() time.Time {

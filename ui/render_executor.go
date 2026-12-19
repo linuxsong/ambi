@@ -4,6 +4,7 @@ import (
 	"errors"
 	"image"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/gpu"
@@ -12,18 +13,20 @@ import (
 )
 
 type renderSubmission struct {
-	window        *windowRuntime
-	generation    uint64
-	metrics       renderMetricsSubmit
-	scene         *scene.Scene
-	hosts         []platform.HostSpec
-	width, height int
-	target        time.Time
-	syncResize    bool
-	hasExitGhosts bool
-	ownFrame      bool
-	signal        time.Time
-	presentFrame  platform.PresentationFrame
+	window                *windowRuntime
+	generation            uint64
+	submitID              uint64
+	acquireStallThreshold time.Duration
+	metrics               renderMetricsSubmit
+	scene                 *scene.Scene
+	hosts                 []platform.HostSpec
+	width, height         int
+	target                time.Time
+	syncResize            bool
+	hasExitGhosts         bool
+	ownFrame              bool
+	signal                time.Time
+	presentFrame          platform.PresentationFrame
 }
 
 type renderOutcome uint8
@@ -40,6 +43,7 @@ const (
 type renderReceipt struct {
 	window            *windowRuntime
 	generation        uint64
+	submitID          uint64
 	metrics           renderMetricsReceipt
 	surfaceGen        uint64
 	deviceEpoch       uint64
@@ -51,6 +55,7 @@ type renderReceipt struct {
 	abandonedOverflow bool
 	alreadyReported   bool
 	windowClosed      bool
+	acquireStalled    bool
 	err               error
 	presentFrame      platform.PresentationFrame
 	releaseDestroy    func()
@@ -101,6 +106,74 @@ type imageReleaser interface {
 	releaseImages([]uint64)
 }
 
+type frameIDSurface interface {
+	SetNextFrame(uint64)
+}
+
+type acquireStallSurface interface {
+	SetAcquireStallThreshold(time.Duration)
+	AcquireStalled() bool
+}
+
+var nextPresentationSubmitID atomic.Uint64
+
+func beginSurfaceFrameID(surf any, submitID uint64) frameIDSurface {
+	if submitID == 0 {
+		return nil
+	}
+	fs, ok := surf.(frameIDSurface)
+	if !ok {
+		return nil
+	}
+	fs.SetNextFrame(submitID)
+	return fs
+}
+
+func endSurfaceFrameID(fs frameIDSurface) {
+	if fs != nil {
+		fs.SetNextFrame(0)
+	}
+}
+
+func beginSurfaceAcquireTrack(surf any, threshold time.Duration) acquireStallSurface {
+	if threshold <= 0 {
+		return nil
+	}
+	as, ok := surf.(acquireStallSurface)
+	if !ok {
+		return nil
+	}
+	as.SetAcquireStallThreshold(threshold)
+	return as
+}
+
+func finishSurfaceAcquireTrack(as acquireStallSurface) bool {
+	if as == nil {
+		return false
+	}
+	stalled := as.AcquireStalled()
+	as.SetAcquireStallThreshold(0)
+	return stalled
+}
+
+func (w *windowRuntime) expectsPresentationFeedback() bool {
+	return w != nil && w.trayPanel == nil && w.plat != nil && w.plat.Target().Binder != nil
+}
+
+func (w *windowRuntime) nextSubmitID() uint64 {
+	if !w.expectsPresentationFeedback() {
+		return 0
+	}
+	return nextPresentationSubmitID.Add(1)
+}
+
+func (w *windowRuntime) acquireStallThreshold() time.Duration {
+	if w == nil || w.trayPanel != nil || w.plat == nil || w.display.Interval <= 0 || w.expectsPresentationFeedback() {
+		return 0
+	}
+	return w.display.Interval / 2
+}
+
 var errRevoked = errors.New("ui: presentation revoked")
 
 func surfaceRenderError(err error) error {
@@ -123,12 +196,20 @@ func (w *windowRuntime) submission(f *frame) renderSubmission {
 	if !w.display.Target.IsZero() {
 		target = w.display.Target
 	}
+	submitID := w.nextSubmitID()
+	acquireThreshold := w.acquireStallThreshold()
 	var metrics renderMetricsSubmit
 	if frameMetricsEnabled {
-		metrics = w.metricSubmissionInit()
+		if submitID != 0 {
+			metrics = w.metricSubmissionWithID(submitID)
+		} else {
+			metrics = w.metricSubmissionInit()
+			submitID = metrics.submitIDValue()
+		}
 	}
 	return renderSubmission{
-		window: w, generation: f.gen, metrics: metrics, scene: f.scene, hosts: f.hostSpecs,
+		window: w, generation: f.gen, submitID: submitID, acquireStallThreshold: acquireThreshold,
+		metrics: metrics, scene: f.scene, hosts: f.hostSpecs,
 		width: width, height: height, target: target, syncResize: w.syncResizePending,
 		hasExitGhosts: len(f.exitGhosts()) != 0,
 	}
@@ -142,7 +223,7 @@ func (inlineRenderExecutor) render(s renderSubmission, timing *gpu.RenderTiming)
 	if w.app != nil {
 		epoch = w.app.deviceEpoch
 	}
-	receipt := renderReceipt{window: w, generation: s.generation, metrics: s.metrics.revokeReceipt(), surfaceGen: w.surfaceGen, deviceEpoch: epoch, ownFrame: s.ownFrame}
+	receipt := renderReceipt{window: w, generation: s.generation, submitID: s.submitID, metrics: s.metrics.revokeReceipt(), surfaceGen: w.surfaceGen, deviceEpoch: epoch, ownFrame: s.ownFrame}
 	if w.surfaceConfigPending {
 		if err := w.applySurfaceSize(s.width, s.height); err != nil {
 			receipt.err = err
@@ -171,14 +252,11 @@ func (inlineRenderExecutor) render(s renderSubmission, timing *gpu.RenderTiming)
 			endHosts = syncer.BeginHostFrame(w.hostSpecsForFrame(s.hosts))
 		}
 	}
-	var fs frameIDSurface
-	if frameMetricsEnabled {
-		fs = metricBeginSurfaceFrame(w.surface, s.metrics)
-	}
+	fs := beginSurfaceFrameID(w.surface, s.submitID)
+	as := beginSurfaceAcquireTrack(w.surface, s.acquireStallThreshold)
 	receipt.err = w.renderHostScene(s, timing)
-	if frameMetricsEnabled {
-		metricEndSurfaceFrame(fs)
-	}
+	receipt.acquireStalled = finishSurfaceAcquireTrack(as)
+	endSurfaceFrameID(fs)
 	receipt.outcome = outcomeForError(receipt.err)
 	if idleProbeEnabled && receipt.outcome == renderPresented {
 		idleProbeRecordWSIPresent()
@@ -221,7 +299,7 @@ func (e inlineRenderExecutor) submit(s renderSubmission, timing *gpu.RenderTimin
 		if rejected {
 			s.window.metricSubmissionRejected()
 		}
-		s.window.metricSurfaceEnd(timing, s.metrics.submitIDValue(), s.signal, receipt.err)
+		s.window.metricSurfaceEnd(timing, s.submitID, s.signal, receipt.err)
 		receipt.metrics = s.window.metricInlineReceipt(timing, s.metrics, receipt.outcome)
 	}
 	s.window.applyRenderReceipt(receipt, s.ownFrame)
@@ -404,8 +482,12 @@ func (w *windowRuntime) applyRenderReceipt(receipt renderReceipt, ownFrame bool)
 	}
 	var presentedMetrics firstFrameStartupMetrics
 	if frameMetricsEnabled {
-		if receipt.generation != 0 || receipt.metrics.submitIDValue() != 0 {
-			presentedMetrics = w.metricFrameReceipt(receipt.generation, receipt.metrics.submitIDValue(), receipt.outcome, receipt.metrics)
+		metricSubmitID := receipt.metrics.submitIDValue()
+		if metricSubmitID == 0 {
+			metricSubmitID = receipt.submitID
+		}
+		if receipt.generation != 0 || metricSubmitID != 0 {
+			presentedMetrics = w.metricFrameReceipt(receipt.generation, metricSubmitID, receipt.outcome, receipt.metrics)
 		}
 		if receipt.releaseDestroy != nil || receipt.windowClosed {
 			w.metricCloseWindow()

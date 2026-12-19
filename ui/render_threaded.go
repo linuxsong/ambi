@@ -363,7 +363,6 @@ func (e *threadedRenderExecutor) registerWindow(w *windowRuntime, target platfor
 	if w == nil {
 		return
 	}
-	target = sanitizeMetricsTarget(target)
 	if w.surfaceState == surfaceNone && w.app != nil && w.app.plat != nil {
 		w.surfaceGen++
 		w.surfaceState = surfaceOpening
@@ -408,7 +407,6 @@ func (e *threadedRenderExecutor) recreateSurface(w *windowRuntime, surfaceGen ui
 	if w == nil {
 		return
 	}
-	target = sanitizeMetricsTarget(target)
 	w.offThreadSurface = true
 	if owner, ok := w.plat.(platform.OffThreadSurfaceOwner); ok {
 		owner.SetOffThreadSurface(true)
@@ -478,6 +476,7 @@ func (e *threadedRenderExecutor) suspendSurface(w *windowRuntime, nextSurfaceGen
 		needWake = e.pushReceiptLocked(renderReceipt{
 			window:       revoked.window,
 			generation:   revoked.generation,
+			submitID:     revoked.submitID,
 			metrics:      revoked.metrics.revokeReceipt(),
 			deviceEpoch:  e.deviceEpoch,
 			outcome:      renderRevoked,
@@ -574,6 +573,7 @@ func (e *threadedRenderExecutor) revokePendingReceiptLocked(slot *renderWindowSl
 	return e.pushReceiptLocked(renderReceipt{
 		window:       revoked.window,
 		generation:   revoked.generation,
+		submitID:     revoked.submitID,
 		metrics:      revoked.metrics.revokeReceipt(),
 		deviceEpoch:  epoch,
 		outcome:      renderRevoked,
@@ -674,6 +674,7 @@ func (e *threadedRenderExecutor) submit(s renderSubmission, _ *gpu.RenderTiming)
 		needWake = e.pushReceiptLocked(renderReceipt{
 			window:       replaced.window,
 			generation:   replaced.generation,
+			submitID:     replaced.submitID,
 			metrics:      replaced.metrics.revokeReceipt(),
 			deviceEpoch:  e.deviceEpoch,
 			outcome:      renderReplaced,
@@ -726,6 +727,7 @@ func (e *threadedRenderExecutor) revokeWindow(w *windowRuntime) {
 		needWake = e.pushReceiptLocked(renderReceipt{
 			window:       revoked.window,
 			generation:   revoked.generation,
+			submitID:     revoked.submitID,
 			metrics:      revoked.metrics.revokeReceipt(),
 			deviceEpoch:  e.deviceEpoch,
 			outcome:      renderRevoked,
@@ -795,6 +797,7 @@ func (e *threadedRenderExecutor) closeWindow(w *windowRuntime, releaseDestroy fu
 		needWake = e.pushReceiptLocked(renderReceipt{
 			window:       revoked.window,
 			generation:   revoked.generation,
+			submitID:     revoked.submitID,
 			metrics:      revoked.metrics.revokeReceipt(),
 			deviceEpoch:  e.deviceEpoch,
 			outcome:      renderRevoked,
@@ -1206,6 +1209,7 @@ func (e *threadedRenderExecutor) stopWindowBounded(w *windowRuntime, timeout tim
 		needWake = e.pushReceiptLocked(renderReceipt{
 			window:       revoked.window,
 			generation:   revoked.generation,
+			submitID:     revoked.submitID,
 			metrics:      revoked.metrics.revokeReceipt(),
 			deviceEpoch:  e.deviceEpoch,
 			outcome:      renderRevoked,
@@ -1863,6 +1867,7 @@ func (e *threadedRenderExecutor) executeCommand(cmd renderCommand) (stop bool) {
 				pendingReceipts = append(pendingReceipts, renderReceipt{
 					window:       revoked.window,
 					generation:   revoked.generation,
+					submitID:     revoked.submitID,
 					metrics:      revoked.metrics.revokeReceipt(),
 					deviceEpoch:  e.deviceEpoch,
 					outcome:      renderRevoked,
@@ -2003,6 +2008,7 @@ func (e *threadedRenderExecutor) executeFrame(slot *renderWindowSlot, sub render
 		renderErr         error
 		deviceFailed      bool
 		abandonedOverflow bool
+		acquireStalled    bool
 		metricsRec        renderMetricsReceipt
 	)
 	e.mu.Lock()
@@ -2064,15 +2070,12 @@ func (e *threadedRenderExecutor) executeFrame(slot *renderWindowSlot, sub render
 			if hasVS && slot.validFn != nil {
 				vs.SetNextValidator(slot.validFn)
 			}
-			var fs frameIDSurface
-			if frameMetricsEnabled {
-				fs = metricBeginSurfaceFrame(surf, sub.metrics)
-			}
+			fs := beginSurfaceFrameID(surf, sub.submitID)
+			as := beginSurfaceAcquireTrack(surf, sub.acquireStallThreshold)
 			renderErr = e.renderSceneMeasured(slot, surf, sub.scene, sub.hasExitGhosts, sub.metrics)
 			flushRenderTransaction()
-			if frameMetricsEnabled {
-				metricEndSurfaceFrame(fs)
-			}
+			acquireStalled = finishSurfaceAcquireTrack(as)
+			endSurfaceFrameID(fs)
 			if hasVS && slot.validFn != nil {
 				vs.SetNextValidator(nil)
 			}
@@ -2108,6 +2111,7 @@ func (e *threadedRenderExecutor) executeFrame(slot *renderWindowSlot, sub render
 	needWake := e.pushReceiptLocked(renderReceipt{
 		window:            sub.window,
 		generation:        sub.generation,
+		submitID:          sub.submitID,
 		metrics:           metricsRec,
 		surfaceGen:        slotGen,
 		deviceEpoch:       epoch,
@@ -2116,6 +2120,7 @@ func (e *threadedRenderExecutor) executeFrame(slot *renderWindowSlot, sub render
 		slotFreed:         slotFreed,
 		deviceFailed:      deviceFailed,
 		abandonedOverflow: abandonedOverflow,
+		acquireStalled:    acquireStalled,
 		err:               renderErr,
 		presentFrame:      sub.presentFrame,
 	})

@@ -14,8 +14,8 @@ func TestBuiltinPopupMotion(t *testing.T) {
 		name, popup, item, itemRole string
 	}{
 		{"menu", "menu", "menu/item0", string(RoleMenuItem)},
-		{"select", "options", "options/opt0", string(RoleButton)},
-		{"searchable select", "/select-popup", "options/opt0", string(RoleButton)},
+		{"select", "options", "options/o0", string(RoleOption)},
+		{"searchable select", "/select-popup", "options/o0", string(RoleOption)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chosen, behind := 0, 0
@@ -26,8 +26,8 @@ func TestBuiltinPopupMotion(t *testing.T) {
 					trigger = Button("trigger", "Choose").Absolute().Bottom(4).Left(10).Width(100).
 						Menu(MenuItem{Title: "One", OnSelect: func(*Cx) { chosen++ }})
 				default:
-					selectControl := Select("trigger", []string{"One", "Two"}, 1).Absolute().Bottom(4).Left(10).Width(100).Transition(0).
-						OnChange(func(*Cx, int) { chosen++ })
+					selectControl := SelectStrings("trigger", []string{"One", "Two"}).SelectedKey("Two").Absolute().Bottom(4).Left(10).Width(100).Transition(0).
+						OnSelect(func(*Cx, string, string) { chosen++ })
 					if tc.name == "searchable select" {
 						selectControl.Searchable()
 					}

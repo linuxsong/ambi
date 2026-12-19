@@ -209,7 +209,9 @@ func (w *windowRuntime) openSelectableTextMenu(n *node, p Point, byKey bool) {
 	menuID := joinID(n.id, "menu")
 	st := w.state(n.id)
 	if st.menu == nil {
-		st.menu = &menuState{active: -1, sub: -1, builtinText: true}
+		ms := newMenuState()
+		ms.builtinText = true
+		st.menu = ms
 	}
 	ms := st.menu
 	ms.builtinText = true

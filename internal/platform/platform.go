@@ -555,8 +555,8 @@ type PresentationFrame interface {
 
 // PresentationFeedback reports when the compositor showed a submitted frame
 // (ADR-080). Platforms deliver it on the UI thread through
-// PresentationHandler. In ADR-080 stage 1 only the ambi_metrics build wires
-// it, for frames.csv; elsewhere SurfaceTarget.Binder is nil.
+// PresentationHandler in default builds as well as ambi_metrics builds so the
+// frame scheduler can track presentation latency and backlog recovery.
 //
 // Per platform (ADR-080 section 7):
 //   - macOS: the AmbiMetalLayer drawable's addPresentedHandler:

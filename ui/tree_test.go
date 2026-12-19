@@ -41,7 +41,7 @@ func TestTreeExpandedStorage(t *testing.T) {
 	tree, build := expandedTreeFixture()
 	const count = 10001
 	for _, hint := range []int{0, count - 1, count} {
-		rows, meta, selected := tree.flatten(hint)
+		rows, meta, selected := flattenTree(tree.model, tree.expanded, tree.selected, hint)
 		if len(rows) != count || len(meta) != count || selected != count-1 || rows[selected].key != "9999" ||
 			!meta[0].open || meta[selected].parent != 0 || meta[selected].level != 2 {
 			t.Fatalf("hint %d: rows %d, metadata %d, selected %d", hint, len(rows), len(meta), selected)

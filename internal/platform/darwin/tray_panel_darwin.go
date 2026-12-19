@@ -321,22 +321,16 @@ type screenInfo struct {
 }
 
 func queryAppKitScreens() ([]screenInfo, float64) {
-	nsScreens := send(class("NSScreen"), "screens")
-	count := int(send(nsScreens, "count"))
-	if count == 0 {
+	displays, primaryH, _ := queryMacDisplays(0)
+	if len(displays) == 0 {
 		return nil, 0
 	}
-	first := send(nsScreens, "objectAtIndex:", uint64(0))
-	primaryH := msgRect(first, sel("frame")).Size.H
-	out := make([]screenInfo, 0, count)
-	for i := 0; i < count; i++ {
-		s := send(nsScreens, "objectAtIndex:", uint64(i))
-		f := msgRect(s, sel("frame"))
-		v := msgRect(s, sel("visibleFrame"))
-		out = append(out, screenInfo{
-			frame:   appKitRectToTopLeft(f, primaryH),
-			visible: appKitRectToTopLeft(v, primaryH),
-		})
+	out := make([]screenInfo, len(displays))
+	for i, d := range displays {
+		out[i] = screenInfo{
+			frame:   d.Bounds,
+			visible: d.WorkArea,
+		}
 	}
 	return out, primaryH
 }

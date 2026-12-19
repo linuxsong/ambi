@@ -42,7 +42,7 @@ func isEditor(n *node) bool { return n != nil && n.tf != nil && n.tf.editor != n
 
 func (w *windowRuntime) canComplete(n *node) bool {
 	return isEditor(n) && n.tf.editor.complete != nil && !n.disabled && !n.tf.readOnly && !n.isHidden() &&
-		!w.closed && !w.composing && w.focus == n.id
+		!w.closed && !w.hidden && !w.composing && w.focus == n.id
 }
 
 // requestCompletion asks editor n's Complete function for completions.

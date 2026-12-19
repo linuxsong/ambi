@@ -207,6 +207,7 @@ func (a *App) beginQuit() {
 		return
 	}
 	a.quitting = true
+	a.stopDisplayWatching()
 	if a.onQuit != nil {
 		a.onQuit()
 	}

@@ -115,10 +115,10 @@ func TestListSectionHeadersSizes(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 || frameMetricsEnabled {
 		t.Skip("size guard targets normal 64-bit builds")
 	}
-	// Relax low-frequency listSpec upper bound per D3160/D3341 while keeping
-	// per-row structs (rowMeasure and builtRow) strictly locked.
-	if s, rm, br := unsafe.Sizeof(listSpec{}), unsafe.Sizeof(rowMeasure{}), unsafe.Sizeof(builtRow{}); s > 256 || rm != 24 || br != 32 {
-		t.Fatalf("listSpec/rowMeasure/builtRow sizes = %d/%d/%d, want <=256/24/32", s, rm, br)
+	// Keep listSpec at <= 240 B via cold popupListSpec pointer while locking
+	// per-row structs (rowMeasure and builtRow).
+	if s, rm, br := unsafe.Sizeof(listSpec{}), unsafe.Sizeof(rowMeasure{}), unsafe.Sizeof(builtRow{}); s > 240 || rm != 24 || br != 32 {
+		t.Fatalf("listSpec/rowMeasure/builtRow sizes = %d/%d/%d, want <=240/24/32", s, rm, br)
 	}
 }
 

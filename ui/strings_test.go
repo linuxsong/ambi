@@ -240,8 +240,14 @@ func TestSetStringsUpdatesLabels(t *testing.T) {
 				Button("toastBtn", "Toast").OnClick(func(cx *Cx) {
 					toastID = cx.Toast(Toast{Text: "Saved", Duration: -1})
 				}),
-				Select("sel", []string{"Apple", "Banana"}, selIdx).Width(180).Searchable().
-					OnChange(func(_ *Cx, i int) { selIdx = i }),
+				SelectStrings("sel", []string{"Apple", "Banana"}).SelectedKey([]string{"Apple", "Banana"}[selIdx]).Width(180).Searchable().
+					OnSelect(func(_ *Cx, _ string, item string) {
+						if item == "Banana" {
+							selIdx = 1
+						} else {
+							selIdx = 0
+						}
+					}),
 				Combobox("cb", cbVal, []string{"Alpha", "Beta"}).OnChange(func(_ *Cx, s string) { cbVal = s }).Width(180),
 				Editor("ed", edVal).OnChange(func(_ *Cx, s string) { edVal = s }).Width(220).Height(80).Complete(func(_ *Cx, r *CompletionRequest) {
 					r.Show([]Completion{{Label: "GROUP BY", To: r.Caret}})

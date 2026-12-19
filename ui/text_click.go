@@ -54,7 +54,7 @@ func (b *builder) buildTextMenu(n *node, spec *menuSpec) {
 		st.menu = nil
 	}
 	if st.menu == nil {
-		st.menu = &menuState{active: -1, sub: -1}
+		st.menu = newMenuState()
 	}
 	ms := st.menu
 	n.expanded, n.selectRow = 1, true // opening a menu needs Interact

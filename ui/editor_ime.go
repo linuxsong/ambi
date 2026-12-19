@@ -220,6 +220,10 @@ func (w *windowRuntime) replaceText(start, end int, s string) {
 	if w.isClosingOrClosed() {
 		return
 	}
+	if w.shouldDeferIMEInput() {
+		w.enqueuePendingReplaceText(start, end, s)
+		return
+	}
 	scope := w.enterInputDispatch(false)
 	defer w.abortInputDispatch(scope)
 	editScope := w.enterNativeEdit()
@@ -261,6 +265,10 @@ func (w *windowRuntime) replaceTextBody(start, end int, s string) {
 // end.
 func (w *windowRuntime) selectText(start, end int) {
 	if w.isClosingOrClosed() {
+		return
+	}
+	if w.shouldDeferIMEInput() {
+		w.enqueuePendingSelectText(start, end)
 		return
 	}
 	scope := w.enterInputDispatch(false)

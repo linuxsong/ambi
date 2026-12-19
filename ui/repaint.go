@@ -256,8 +256,8 @@ func (w *windowRuntime) tryPaintFrame(ids map[string]bool, fallback *repaintFall
 				if !rf.animating && rf.onScreen(n) {
 					rf.animating = true
 				}
-			} else if (rf.delayWakeAt.IsZero() || wakeAt.Before(rf.delayWakeAt)) && rf.onScreen(n) {
-				rf.delayWakeAt = wakeAt
+			} else if rf.onScreen(n) {
+				b.noteDelayWake(wakeAt)
 			}
 		}
 	}

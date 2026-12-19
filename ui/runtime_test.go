@@ -805,7 +805,9 @@ func TestSelectPopoverAndDismiss(t *testing.T) {
 	sel := 0
 	v := newView(func(cx *Cx) Element {
 		return Div().ID("root").Column().Gap(8).Padding(10).
-			Child(Select("prio", options, sel).Width(120).OnChange(func(cx *Cx, i int) { sel = i })).
+			Child(SelectStrings("prio", options).SelectedKey(options[sel]).Width(120).OnSelect(func(cx *Cx, _ string, item string) {
+				sel = slices.Index(options, item)
+			})).
 			Child(Button("other", "Other").OnClick(func(cx *Cx) {}))
 	})
 	h := headless(t, v)
@@ -815,15 +817,16 @@ func TestSelectPopoverAndDismiss(t *testing.T) {
 	if err := h.Click("root/prio"); err != nil {
 		t.Fatal(err)
 	}
-	opt := h.Find("root/prio/options/opt2")
-	if opt == nil {
+	optsNode := h.Find("root/prio/options")
+	if optsNode == nil || len(optsNode.Children) != 3 {
 		t.Fatal("options not shown")
 	}
+	opt := optsNode.Children[2]
 	// The popover is above the other button (layer) and at least as wide as the select.
 	if opt.Bounds[2] < 118 {
 		t.Fatalf("option width %v", opt.Bounds[2])
 	}
-	if err := h.Click("root/prio/options/opt2"); err != nil {
+	if err := h.Click(opt.ID); err != nil {
 		t.Fatal(err)
 	}
 	if sel != 2 || h.Find("root/prio/options") != nil || h.Find("root/prio").Value != "High" {
@@ -1160,7 +1163,9 @@ func TestMissingIDSuggestsScopedPath(t *testing.T) {
 }
 
 func TestSelectListsOptions(t *testing.T) {
-	v := newView(func(cx *Cx) Element { return Div().ID("r").Child(Select("s", []string{"A", "B"}, 1)) })
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("r").Child(SelectStrings("s", []string{"A", "B"}).SelectedKey("B"))
+	})
 	h := headless(t, v)
 	n := h.Find("r/s")
 	if n == nil || strings.Join(n.Options, ",") != "A,B" || n.Value != "B" {
@@ -1454,12 +1459,17 @@ func TestNativeMenuSubmenus(t *testing.T) {
 	p.handler.Frame(platform.FrameInfo{})
 	p.handler.FocusChanged(true)
 
+	deepLeaf := MenuItem{Title: "DeepLeaf", Keys: "ctrl-i", Action: action.With("deeper"), Items: []MenuItem{
+		{Title: "Ignored", Keys: "invalid-ignored-key"},
+	}}
+	deep := []MenuItem{deepLeaf}
+	for range maxMenuDepth - 3 {
+		deep = []MenuItem{{Title: "Level", Items: deep}}
+	}
 	err := app.SetMenus(Menu{Title: "File", Items: []MenuItem{
 		{Title: "Recent", Keys: "invalid-parent-key", Action: action.With("parent"), Items: []MenuItem{
 			MenuCheckboxItem(true, MenuItem{Title: "Open", ID: "custom", Keys: "ctrl-o", Action: action.With("open")}),
-			{Title: "Item", Keys: "ctrl-i", Action: action.With("deeper"), Items: []MenuItem{
-				{Title: "Ignored", Keys: "invalid-ignored-key"},
-			}},
+			{Title: "Nested", Items: deep},
 			{Title: "Disabled", Disabled: true, Keys: "invalid-disabled-key", Action: action.With("disabled")},
 		}},
 		{Title: "Locked", Disabled: true, Items: []MenuItem{
@@ -1471,7 +1481,7 @@ func TestNativeMenuSubmenus(t *testing.T) {
 	if err == nil || len(reported) != 3 {
 		t.Fatalf("SetMenus error = %v, reported = %v", err, reported)
 	}
-	for _, path := range []string{"File > Recent > Item", "File > Recent > Disabled", "File > Locked > Invalid"} {
+	for _, path := range []string{"DeepLeaf", "File > Recent > Disabled", "File > Locked > Invalid"} {
 		if !strings.Contains(err.Error(), path) || !slices.ContainsFunc(reported, func(e error) bool {
 			return strings.Contains(e.Error(), path)
 		}) {
@@ -1489,10 +1499,17 @@ func TestNativeMenuSubmenus(t *testing.T) {
 	if !locked.Disabled || !locked.Items[0].Disabled || !empty.Disabled || len(empty.Items) != 0 {
 		t.Errorf("disabled and empty submenus: locked=%+v empty=%+v", locked, empty)
 	}
-	open, deeper, disabled := recent.Items[0], recent.Items[1], recent.Items[2]
+	open, nested, disabled := recent.Items[0], recent.Items[1], recent.Items[2]
+	deeper := nested
+	for range maxMenuDepth - 2 {
+		if len(deeper.Items) != 1 {
+			t.Fatalf("expected nested level before max depth, got %+v", deeper)
+		}
+		deeper = deeper.Items[0]
+	}
 	if open.ID != "m0.0.0" || open.Kind != platform.MenuItemCheckbox || !open.Checked || open.Key != "ctrl-o" || open.KeyLabel == "" ||
 		deeper.Items != nil || deeper.Key != "ctrl-i" || !disabled.Disabled {
-		t.Errorf("native submenu items = %+v", recent.Items)
+		t.Errorf("native submenu items = %+v (deeper=%+v)", recent.Items, deeper)
 	}
 	for _, it := range []platform.MenuItem{open, deeper, disabled, locked.Items[0]} {
 		p.selectItem(it.ID)

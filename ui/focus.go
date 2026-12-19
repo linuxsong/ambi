@@ -29,25 +29,28 @@ func (w *windowRuntime) focusSemantic(n *node) error {
 			}
 		}
 	}
-	switch l, i := n.liveCollectionItem(); {
+	switch l, i, status := n.liveCollectionItemState(); {
 	case l != nil && l.grid != nil:
-		if i < 0 {
-			return errGridItemGone
+		if err := collectionStatusError(status); err != nil {
+			return err
 		}
 		if l.gridPick(w.nodeContext(n), i, n.gridItemKey(), pickMove, true) {
 			return nil
 		}
-		if _, i := n.liveCollectionItem(); i < 0 {
-			return errGridItemGone // dropped by a blur callback
+		if _, _, st := n.liveCollectionItemState(); st != collectionItemOK {
+			return collectionStatusError(st) // dropped or disabled by a blur callback
 		}
 	case l != nil:
-		if i < 0 {
-			return errGridItemGone
+		if err := collectionStatusError(status); err != nil {
+			return err
 		}
 		if w.setFocus(l.id, true) {
-			l, i = n.liveCollectionItem()
-			if l == nil || i < 0 {
+			l, i, status = n.liveCollectionItemState()
+			if l == nil {
 				return errGridItemGone // dropped by a blur callback
+			}
+			if err := collectionStatusError(status); err != nil {
+				return err
 			}
 			l.moveTo(w.nodeContext(n), i, pickOnly)
 			w.afterHandler(n.owner, causeEvent, n.id)
@@ -59,26 +62,39 @@ func (w *windowRuntime) focusSemantic(n *node) error {
 	return errors.New("focus is held by IME composition")
 }
 
+// runInternalCommit executes fn under phaseInternal, drains the resulting
+// post-commit batch, and settles safe-exit work or waiters unless runSafeExit
+// cancels tail settlement.
 func (w *windowRuntime) runInternalCommit(runSafeExit func() bool, fn func()) {
 	w.clearIdleIMEPending()
 	w.commitPhase = phaseInternal
 	drained, finished := false, false
 	defer func() {
 		if !drained {
+			w.clearPendingHostIMEs()
 			w.finishDrainPostCommit(0)
 		}
-		if !finished && !w.inInputDispatch() && !w.producingFrame && !w.building && w.inputExitPhase == inputExitIdle {
+		if !finished && !w.inInputDispatch() && !w.inProduceFrame() && !w.building && w.inputExitPhase == inputExitIdle {
 			w.clearDeferredSafeExitState()
+		}
+		if w.commitPhase == phaseIdle {
+			w.app.maybeSchedulePendingDisplayRefresh()
 		}
 	}()
 	fn()
+	w.setCommitPhase(phaseDraining)
+	if w.closed {
+		w.clearPendingHostIMEs()
+	} else {
+		w.flushPendingHostIMEs()
+	}
 	drained = true
 	w.drainPostCommit()
 	finished = true
 	if runSafeExit != nil && !runSafeExit() {
 		return
 	}
-	if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
+	if !w.inInputDispatch() && !w.inProduceFrame() && !w.building && !w.closed && w.hasPendingSafeExitWork() {
 		w.runInputSafeExit()
 	} else if len(w.waiters) != 0 {
 		w.resolveWaiters()
@@ -90,7 +106,7 @@ func (w *windowRuntime) setFocus(id string, keyboard bool) bool {
 	if w.building {
 		return w.setFocusCore(id, keyboard, true)
 	}
-	if w.commitPhase != phaseIdle {
+	if w.inFrameOrCommit() {
 		return w.setFocusCore(id, keyboard, false)
 	}
 	var ok bool
@@ -383,7 +399,7 @@ func (w *windowRuntime) moveFocusTo(target *node) {
 		return
 	}
 	if w.presented != nil {
-		if w.commitPhase == phaseIdle && !w.building {
+		if !w.inFrameOrCommit() && !w.building {
 			w.runInternalCommit(func() bool {
 				return w.closed || !w.focusTargetValid(target.id)
 			}, func() {
@@ -407,7 +423,7 @@ func partialKeyboardFocusTarget(n *node) bool {
 		return true
 	}
 	switch n.role {
-	case RoleTextField, RoleSearchBox, RoleSpinButton, RoleList, RoleListBox, RoleTable, RoleTree, RoleGrid:
+	case RoleTextField, RoleSearchBox, RoleSpinButton, RoleList, RoleListBox, RoleTable, RoleTree, RoleTreeGrid, RoleGrid:
 		return true
 	}
 	return false

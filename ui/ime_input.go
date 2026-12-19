@@ -38,12 +38,22 @@ func (w *windowRuntime) leaveDateSegmentTo(n *node, next string, dst *[]postComm
 	}
 }
 
+func (w *windowRuntime) deferHostIME() bool {
+	return w.inInternalOrPreCommit()
+}
+
+func (w *windowRuntime) stashHostIME(id string, ev platform.HostIMEEvent) {
+	if st := w.hosts[id]; st != nil && !w.closedHosts[id] {
+		w.pendingHostIMEs = append(w.pendingHostIMEs, pendingHostIME{id: id, st: st, ev: ev})
+	}
+}
+
 // textInput delivers committed text (typing or IME commit).
 func (w *windowRuntime) textInput(s string) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	if !w.canAcceptSyncInput() && !w.inNativeIMETransaction() {
+	if !w.canAcceptSyncText() {
 		w.enqueuePendingText(s)
 		return
 	}
@@ -67,10 +77,19 @@ func (w *windowRuntime) textInputBody(s string) {
 	fn := w.focusedNode()
 	if fwd := w.compositedHostForwarder(fn); fwd != nil {
 		w.clearComposition()
-		fwd.HostIME(fn.id, platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: s})
+		ev := platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: s}
+		if w.deferHostIME() {
+			w.stashHostIME(fn.id, ev)
+		} else {
+			fwd.HostIME(fn.id, ev)
+		}
 		return
 	}
 	if fn == nil || fn.kind != kindTextField || fn.disabled || fn.tf.readOnly {
+		return
+	}
+	if w.inInternalOrPreCommit() {
+		w.enqueueHideIMECommit(fn, s)
 		return
 	}
 	w.bumpKillSeq()
@@ -101,6 +120,10 @@ func (w *windowRuntime) textInputBody(s string) {
 // programmatically. The bound value only changes when text is committed.
 func (w *windowRuntime) preeditInput(s string, caret int) {
 	if w.isClosingOrClosed() {
+		return
+	}
+	if w.shouldDeferPreedit(s) {
+		w.enqueuePendingPreedit(s, caret)
 		return
 	}
 	scope := w.enterIMEInputDispatch()
@@ -142,11 +165,16 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 		w.composing = s != ""
 		if w.composing {
 			w.imeCommitPending = false
-		} else if wasComposing {
+		} else if wasComposing && !w.settingTextInput {
 			w.imeCommitPending = true
 		}
 		w.compRevision++
-		fwd.HostIME(fn.id, platform.HostIMEEvent{Kind: platform.HostIMEPreedit, Text: s, Caret: caret})
+		ev := platform.HostIMEEvent{Kind: platform.HostIMEPreedit, Text: s, Caret: caret}
+		if w.deferHostIME() {
+			w.stashHostIME(fn.id, ev)
+		} else {
+			fwd.HostIME(fn.id, ev)
+		}
 		return
 	}
 	validTarget := fn != nil && fn.kind == kindTextField && !fn.disabled && !fn.tf.readOnly && w.fieldEdit(fn) != nil
@@ -167,7 +195,7 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 	}
 	w.preedit, w.preeditCaret = s, caret
 	w.composing = s != ""
-	if w.composing || !validTarget || !wasComposing {
+	if w.composing || !validTarget || !wasComposing || w.settingTextInput {
 		w.imeCommitPending = false
 	} else {
 		w.imeCommitPending = true
@@ -188,10 +216,6 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 // input method when the focused field changes. Programmatic focus moves
 // stay blocked.
 func (w *windowRuntime) leavePreedit(id string) {
-	w.leavePreeditTo(id, nil)
-}
-
-func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 	if !w.composing || id == w.focus {
 		return
 	}
@@ -203,10 +227,8 @@ func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 		if pre != "" && w.plat != nil && w.plat.CommitsCompositionOnBlur() {
 			ev = platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: pre}
 		}
-		if hostIMEs != nil {
-			if st := w.hosts[fn.id]; st != nil {
-				*hostIMEs = append(*hostIMEs, pendingHostIME{id: fn.id, st: st, ev: ev})
-			}
+		if w.deferHostIME() {
+			w.stashHostIME(fn.id, ev)
 		} else {
 			fwd.HostIME(fn.id, ev)
 		}
@@ -218,14 +240,17 @@ func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 	if pre == "" || fn == nil || fn.kind != kindTextField || fn.disabled || w.plat == nil || !w.plat.CommitsCompositionOnBlur() {
 		return
 	}
+	if w.inInternalOrPreCommit() {
+		if fn.tf.readOnly {
+			return
+		}
+		w.enqueueHideIMECommit(fn, pre)
+		return
+	}
 	if ed := w.fieldEdit(fn); ed != nil {
 		ed.record(editTyping)
 		ed.insert(sanitizeFor(fn, pre))
-		if w.commitPhaseKind() == phaseInternal {
-			w.fieldChangedTo(fn, ed, &w.postCommit)
-		} else {
-			w.fieldChanged(fn, ed)
-		}
+		w.fieldChanged(fn, ed)
 	}
 }
 
@@ -238,7 +263,7 @@ func (w *windowRuntime) cancelComposition() {
 		w.markDirty()
 	}
 	if w.plat != nil && w.lastTextInput.active {
-		w.plat.SetTextInput(nil)
+		w.setPlatTextInput(nil)
 		w.lastTextInput = textInputSyncState{}
 	}
 }

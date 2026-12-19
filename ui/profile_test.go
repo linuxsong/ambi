@@ -819,11 +819,11 @@ func TestProfileStartupThreadedReceiptMetrics(t *testing.T) {
 
 		// W2-B openSlotSurface emits {surfaceReady: true, outcome: renderPresented, generation: 0}.
 		w.applyRenderReceipt(renderReceipt{
-			window:       w,
-			surfaceGen:   1,
-			deviceEpoch:  app.deviceEpoch,
-			surfaceReady: true,
-			outcome:      renderPresented,
+			window:      w,
+			surfaceGen:  1,
+			deviceEpoch: app.deviceEpoch,
+			flags:       receiptSurfaceReady,
+			outcome:     renderPresented,
 		}, false)
 		if w.surfaceState != surfaceReady {
 			t.Fatalf("surfaceState = %v, want surfaceReady", w.surfaceState)

@@ -148,21 +148,21 @@ func (w *windowRuntime) externalDragMoveBody(p Point, formats DataFormat, allowe
 	d.last = p
 	d.extFormats = formats
 	d.extAllowed = allowed
-	op, scroll := w.externalDragHover(d, moved || enteredFormats)
+	op, scrollY, scrollX := w.externalDragHover(d, moved || enteredFormats)
 	if w.interact.dnd == d && !w.externalDragBlocked() {
-		w.updateAutoScroll(d, scroll, nil, p)
-		if d.scroll != "" {
+		w.updateAutoScroll(d, scrollY, scrollX, p)
+		if d.scroll != "" || d.scrollX != "" {
 			w.markDirty()
 		}
 	}
 	return op
 }
 
-func (w *windowRuntime) externalDragHover(d *dndState, changed bool) (DropOperation, *node) {
+func (w *windowRuntime) externalDragHover(d *dndState, changed bool) (DropOperation, *node, *node) {
 	f, p := w.presented, d.last
 	formats, allowed := d.extFormats, d.extAllowed
 	var over string
-	var scroll *node
+	var scrollY, scrollX *node
 	hit := f.hitTest(p)
 	for n := hit; n != nil; n = f.parent(n) {
 		if n.disabled || f.blocked(n) {
@@ -173,15 +173,18 @@ func (w *windowRuntime) externalDragHover(d *dndState, changed bool) (DropOperat
 				over = n.id
 			}
 		}
-		if scroll == nil && n.scrollable && n.scrollSpanY() > 0 {
-			scroll = n
+		if scrollY == nil && n.scrollable && n.scrollSpanY() > 0 {
+			scrollY = n
+		}
+		if scrollX == nil && n.scrollable && n.scrollSpanX() > 0 {
+			scrollX = n
 		}
 	}
 	entered := over != d.over
 	w.setDragOver(over)
 	if w.externalDragBlocked() || w.interact.dnd != d {
 		w.externalDragLeaveBody()
-		return DropNone, nil
+		return DropNone, nil, nil
 	}
 	f = w.presented
 
@@ -201,7 +204,7 @@ func (w *windowRuntime) externalDragHover(d *dndState, changed bool) (DropOperat
 				d.extMarks = w.discreteFlushSnapshot()
 				if w.externalDragBlocked() || w.interact.dnd != d {
 					w.externalDragLeaveBody()
-					return DropNone, nil
+					return DropNone, nil, nil
 				}
 			} else {
 				op = d.extOp
@@ -214,7 +217,7 @@ func (w *windowRuntime) externalDragHover(d *dndState, changed bool) (DropOperat
 		d.extOp = DropNone
 	}
 
-	return op, scroll
+	return op, scrollY, scrollX
 }
 
 func (w *windowRuntime) externalDragLeave() {

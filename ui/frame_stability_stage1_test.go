@@ -707,10 +707,10 @@ func TestFrameStabilityFrozenTrayAgentBusyReject(t *testing.T) {
 		var needsFrame bool
 		th.do(func() {
 			beforeGen = w.gen
-			w.producingFrame = true
+			w.framePhase = framePreCommit
 			w.needsFrame = true
 			resp = invokeSyncAct(w)
-			w.producingFrame = false
+			w.framePhase = frameIdle
 			afterGen = w.gen
 			needsFrame = w.needsFrame
 		})

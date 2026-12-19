@@ -60,7 +60,7 @@ func TestObservedControlState(t *testing.T) {
 	options := []string{"One", "Two"}
 	v := &observedTestView{viewFunc: newView(func(*Cx) Element {
 		return Div().Column().Child(
-			Select("choice", options, 0),
+			SelectStrings("choice", options).SelectedKey(options[0]),
 			TextField("field", "").Bind(&value),
 			NumberField("number", 5),
 		)
@@ -68,11 +68,13 @@ func TestObservedControlState(t *testing.T) {
 	h := headless(t, v)
 	before := h.Renders()
 	must(t, h.Click("choice"))
-	if h.Find("choice/options/opt1") == nil {
+	opts := h.Find("choice/options")
+	if opts == nil || len(opts.Children) < 2 {
 		t.Fatal("select did not open")
 	}
-	must(t, h.Click("choice/options/opt1"))
-	if h.Find("choice/options/opt1") != nil {
+	opt1ID := opts.Children[1].ID
+	must(t, h.Click(opt1ID))
+	if h.Find(opt1ID) != nil {
 		t.Fatal("select did not close")
 	}
 	if h.Renders() != before {

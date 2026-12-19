@@ -5,6 +5,7 @@ package darwin
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/ebitengine/purego/objc"
 
@@ -12,6 +13,7 @@ import (
 )
 
 var _ platform.GeometryWindow = (*window)(nil)
+var _ platform.WindowDisplay = (*window)(nil)
 
 const (
 	collectionFullScreenPrimary = uint64(1 << 7) // NSWindowCollectionBehaviorFullScreenPrimary
@@ -153,6 +155,7 @@ func (w *window) syncAfterControlledGeometry(reportResize bool) {
 		w.normalWidth, w.normalHeight = width, height
 	}
 	w.refreshPlacement()
+	w.queueDisplayOwnershipSync()
 	w.reportStateIfChanged()
 	if w.closed {
 		return
@@ -387,8 +390,64 @@ func macScreenUUID(displayID uint32) string {
 	return fmt.Sprintf("cg:%d", displayID)
 }
 
+func macScreenDisplayID(s objc.ID) string {
+	if s == 0 {
+		return ""
+	}
+	desc := send(s, "deviceDescription")
+	if desc == 0 {
+		return ""
+	}
+	num := send(desc, "objectForKey:", nsString("NSScreenNumber"))
+	if num == 0 {
+		return ""
+	}
+	return macScreenUUID(uint32(send(num, "unsignedIntValue")))
+}
+
+func macDisplayInfoFromScreen(s objc.ID, primaryH float64, primary bool) platform.DisplayInfo {
+	bounds := appKitRectToTopLeft(msgRect(s, sel("frame")), primaryH)
+	work := appKitRectToTopLeft(msgRect(s, sel("visibleFrame")), primaryH)
+	scale := float32(msgF64(s, sel("backingScaleFactor")))
+	if scale <= 0 {
+		scale = 1
+	}
+	var hz float32
+	if sendBool(s, "respondsToSelector:", sel("maximumFramesPerSecond")) {
+		if fps := int64(send(s, "maximumFramesPerSecond")); fps > 0 {
+			hz = float32(fps)
+		}
+	}
+	// AppKit exposes headroom rather than a stable HDR-enabled mode toggle,
+	// so HDR stays conservatively false.
+	return platform.DisplayInfo{
+		ID:            macScreenDisplayID(s),
+		Name:          goString(send(s, "localizedName")),
+		Primary:       primary,
+		Bounds:        bounds,
+		HasBounds:     !bounds.Empty(),
+		WorkArea:      work,
+		HasWorkArea:   !work.Empty(),
+		Scale:         scale,
+		RefreshRateHz: hz,
+		HDR:           false,
+	}
+}
+
+func displayIndexByID(displays []platform.DisplayInfo, id string) int {
+	if id == "" {
+		return -1
+	}
+	for i, d := range displays {
+		if d.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
 func queryMacDisplays(matchScreen objc.ID) (displays []platform.DisplayInfo, primaryH float64, matchedIdx int) {
-	matchedIdx = -1
+	var matchedID string
 	withPool(func() {
 		nsScreens := send(class("NSScreen"), "screens")
 		count := int(send(nsScreens, "count"))
@@ -400,46 +459,178 @@ func queryMacDisplays(matchScreen objc.ID) (displays []platform.DisplayInfo, pri
 		if primaryH <= 0 {
 			return
 		}
-		displays = make([]platform.DisplayInfo, 0, count)
+		raw := make([]platform.DisplayInfo, 0, count)
 		for i := 0; i < count; i++ {
 			s := send(nsScreens, "objectAtIndex:", uint64(i))
+			info := macDisplayInfoFromScreen(s, primaryH, i == 0)
 			if s == matchScreen && matchScreen != 0 {
-				matchedIdx = len(displays)
+				matchedID = info.ID
 			}
-			f := msgRect(s, sel("frame"))
-			v := msgRect(s, sel("visibleFrame"))
-			bounds := appKitRectToTopLeft(f, primaryH)
-			work := appKitRectToTopLeft(v, primaryH)
-			var dispID uint32
-			if desc := send(s, "deviceDescription"); desc != 0 {
-				if num := send(desc, "objectForKey:", nsString("NSScreenNumber")); num != 0 {
-					dispID = uint32(send(num, "unsignedIntValue"))
-				}
+			raw = append(raw, info)
+		}
+		displays = platform.NormalizeDisplays(raw)
+	})
+	return displays, primaryH, displayIndexByID(displays, matchedID)
+}
+
+func (w *window) hasRegularNSWindow() bool {
+	return !w.closed && w.panel == nil && w.nsWindow != 0
+}
+
+// Displays implements platform.DisplayManager using NSScreen.
+func (a *app) Displays() []platform.DisplayInfo {
+	assertMain("Displays")
+	displays, _, _ := queryMacDisplays(0)
+	return displays
+}
+
+// WatchDisplays implements platform.DisplayManager. Passing nil stops observing
+// NSApplicationDidChangeScreenParametersNotification and is idempotent.
+func (a *app) WatchDisplays(changed func()) {
+	assertMain("WatchDisplays")
+	a.displaysChanged = changed
+	if changed == nil {
+		if !a.observingDisplays {
+			return
+		}
+		a.observingDisplays = false
+		withPool(func() {
+			nc := send(class("NSNotificationCenter"), "defaultCenter")
+			if nc != 0 {
+				send(nc, "removeObserver:name:object:", a.delegate,
+					nsString("NSApplicationDidChangeScreenParametersNotification"), objc.ID(0))
 			}
-			scale := float32(msgF64(s, sel("backingScaleFactor")))
-			if scale <= 0 {
-				scale = 1
-			}
-			var hz float32
-			if sendBool(s, "respondsToSelector:", sel("maximumFramesPerSecond")) {
-				if fps := int64(send(s, "maximumFramesPerSecond")); fps > 0 {
-					hz = float32(fps)
-				}
-			}
-			displays = append(displays, platform.DisplayInfo{
-				ID:            macScreenUUID(dispID),
-				Name:          goString(send(s, "localizedName")),
-				Primary:       i == 0,
-				Bounds:        bounds,
-				HasBounds:     !bounds.Empty(),
-				WorkArea:      work,
-				HasWorkArea:   !work.Empty(),
-				Scale:         scale,
-				RefreshRateHz: hz,
-			})
+		})
+		return
+	}
+	if a.observingDisplays {
+		return
+	}
+	a.observingDisplays = true
+	withPool(func() {
+		nc := send(class("NSNotificationCenter"), "defaultCenter")
+		if nc != 0 {
+			send(nc, "addObserver:selector:name:object:", a.delegate, sel("screenParametersDidChange:"),
+				nsString("NSApplicationDidChangeScreenParametersNotification"), objc.ID(0))
 		}
 	})
-	return displays, primaryH, matchedIdx
+}
+
+func (a *app) handleScreenParametersChanged() {
+	if a.shuttingDown {
+		return
+	}
+	hasWatcher := a.displaysChanged != nil
+	for _, w := range slices.Clone(a.windows) {
+		if !w.live() || !w.hasRegularNSWindow() {
+			continue
+		}
+		if hasWatcher {
+			w.refreshDisplayOwnership(false)
+		} else {
+			w.queueDisplayOwnershipSync()
+		}
+	}
+	if hasWatcher {
+		a.displaysChanged()
+	}
+}
+
+// DisplayID implements platform.WindowDisplay.
+func (w *window) DisplayID() string {
+	assertMain("Window.DisplayID")
+	if w.closed || w.panel != nil {
+		return ""
+	}
+	return w.lastDisplayID
+}
+
+func (w *window) resolveCurrentDisplayID() string {
+	if !w.hasRegularNSWindow() {
+		return ""
+	}
+	var id string
+	withPool(func() {
+		if s := send(w.nsWindow, "screen"); s != 0 {
+			id = macScreenDisplayID(s)
+		}
+	})
+	if id != "" {
+		return id
+	}
+	if w.lastDisplayID == "" || (!w.hidden && !sendBool(w.nsWindow, "isMiniaturized")) {
+		return ""
+	}
+	displays, _, _ := queryMacDisplays(0)
+	if displayIndexByID(displays, w.lastDisplayID) >= 0 {
+		return w.lastDisplayID
+	}
+	return ""
+}
+
+func (w *window) refreshDisplayOwnership(notify bool) {
+	if !w.hasRegularNSWindow() {
+		return
+	}
+	nextID := w.resolveCurrentDisplayID()
+	if nextID == w.lastDisplayID {
+		return
+	}
+	w.lastDisplayID = nextID
+	if !notify || !w.ready {
+		return
+	}
+	if dh, ok := w.h.(platform.DisplayHandler); ok {
+		dh.DisplayChanged(nextID)
+	}
+}
+
+func (w *window) queueDisplayOwnershipSync() {
+	if !w.live() || !w.hasRegularNSWindow() || w.app == nil || w.app.shuttingDown || w.displaySyncQueued {
+		return
+	}
+	w.displaySyncQueued = true
+	w.app.Post(w.flushDisplayOwnershipSync)
+}
+
+func (w *window) flushDisplayOwnershipSync() {
+	if w == nil {
+		return
+	}
+	w.displaySyncQueued = false
+	if !w.live() || !w.hasRegularNSWindow() || w.app == nil || w.app.shuttingDown {
+		return
+	}
+	w.refreshDisplayOwnership(true)
+}
+
+func (w *window) handleScreenChanged() {
+	if !w.live() || w.panel != nil {
+		return
+	}
+	w.pendingResetPrediction = true
+	if w.isFullScreenTransition() || w.phase == phaseInitializing {
+		return
+	}
+	if w.phase != phaseFullScreen {
+		w.applySizeLimits()
+	}
+	w.refreshPlacement()
+	w.queueDisplayOwnershipSync()
+}
+
+func (w *window) handleWindowMoved() {
+	w.refreshAXFrames()
+	w.invalidateWebIME()
+	if !w.live() || w.panel != nil || w.isFullScreenTransition() || w.phase == phaseApplyingZoom || w.phase == phaseInitializing {
+		return
+	}
+	if sendBool(w.nsWindow, "isMiniaturized") {
+		return
+	}
+	w.refreshPlacement()
+	w.queueDisplayOwnershipSync()
+	w.h.Moved()
 }
 
 func (w *window) frameInsets() platform.FrameInsets {
@@ -610,6 +801,7 @@ func (w *window) didDeminiaturize() {
 	}
 	w.wakeForOcclusion()
 	w.updateTitleBar()
+	w.queueDisplayOwnershipSync()
 	w.reportStateIfChanged()
 }
 

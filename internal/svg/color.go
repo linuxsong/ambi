@@ -101,7 +101,8 @@ func parseHexColor(h string) (scene.Color, error) {
 		b, ok2 := hexDigit(lo)
 		return a<<4 | b, ok1 && ok2
 	}
-	var r, g, b, a uint8 = 0, 0, 0, 255
+	var r, g, b uint8
+	a := uint8(255)
 	switch len(h) {
 	case 3:
 		r1, ok1 := hexDigit(h[0])

@@ -267,10 +267,10 @@ func buildSyntheticMorxChains(chains []struct {
 	subs     [][]byte
 }) []byte {
 	be := binary.BigEndian
-	out := make([]byte, 8)
-	be.PutUint16(out[0:2], 2)
-	be.PutUint16(out[2:4], 0)
-	be.PutUint32(out[4:8], uint32(len(chains)))
+	var out []byte
+	out = be.AppendUint16(out, 2)
+	out = be.AppendUint16(out, 0)
+	out = be.AppendUint32(out, uint32(len(chains)))
 
 	for _, ch := range chains {
 		featLen := 12 * len(ch.features)

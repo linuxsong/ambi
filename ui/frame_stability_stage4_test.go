@@ -267,7 +267,7 @@ func TestStage4TableResizeTokenIsolationAndTerminalStates(t *testing.T) {
 				TextCol("b", "B", tableKey).Width(100),
 			}
 			return Table("t", Slice(tableRows(1), tableKey), cols...).Width(260).Height(120).
-				OnColumnResize(func(_ *Cx, _ int, w float32) {
+				OnColumnResize(func(_ *Cx, _ string, w float32) {
 					resized = append(resized, w)
 					if replaceDuringOnResize {
 						replaceDuringOnResize = false

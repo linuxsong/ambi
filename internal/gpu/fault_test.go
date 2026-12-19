@@ -78,14 +78,15 @@ func TestNativeEncodingValidation(t *testing.T) {
 // frame must fail cleanly instead.
 func TestInstanceBufferLimit(t *testing.T) {
 	c := newTestContext(t)
-	if err := c.quads.ensure(c, maxBufferSize+1); err == nil {
+	s := c.activeSlot()
+	if err := s.quads.ensure(c, maxBufferSize+1); err == nil {
 		t.Fatal("no error for an instance buffer above maxBufferSize")
 	}
-	if c.quads.buffer != 0 {
+	if s.quads.buffer != 0 {
 		t.Fatal("a buffer was created")
 	}
 	// The largest allowed buffer is fine and the Context keeps working.
-	if err := c.glyphs.ensure(c, maxBufferSize); err != nil {
+	if err := s.glyphs.ensure(c, maxBufferSize); err != nil {
 		t.Fatal(err)
 	}
 	var sc scene.Scene

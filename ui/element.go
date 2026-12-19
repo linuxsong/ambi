@@ -24,7 +24,9 @@ const (
 	RoleText       Role = "statictext"
 	RoleHeading    Role = "heading"
 	RoleList       Role = "list"
+	RoleListBox    Role = "listbox"
 	RoleRow        Role = "row"
+	RoleOption     Role = "option"
 	RoleScrollArea Role = "scrollarea"
 	RoleWindow     Role = "window"
 	RoleDialog     Role = "dialog"
@@ -104,8 +106,8 @@ type semAttrs struct {
 	// Collection items retain their frame's list and model position.
 	row, multi, selectable, expandable bool
 	unavailable                        bool // focusable, with no default semantic action
-	// [90] reserved for ADR-075 stickyPin; [91] sortDir; [92] headingLevel; [93] liveAtomic; [94..95] 2B padding.
-	_              uint8
+	// [90] stickyPin; [91] sortDir; [92] headingLevel; [93] liveAtomic; [94..95] 2B padding.
+	stickyPin      uint8 // ColumnPinNone, ColumnPinStart, ColumnPinEnd
 	sortDir        uint8 // semanticSortUnset, semanticSortAscending, semanticSortDescending
 	headingLevel   uint8 // 0 unset, 1..6 heading level, headingLevelInvalid (> 6)
 	liveAtomic     bool

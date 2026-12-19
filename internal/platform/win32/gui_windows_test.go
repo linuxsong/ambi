@@ -39,7 +39,6 @@ func requireGUI(t *testing.T) {
 // Functions and constants only the tests use.
 var (
 	procGetCursor           = user32.NewProc("GetCursor")
-	procGetForegroundWindow = user32.NewProc("GetForegroundWindow")
 	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
 	procGetWindowTextW      = user32.NewProc("GetWindowTextW")
 	procIsWindow            = user32.NewProc("IsWindow")

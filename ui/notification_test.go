@@ -5,7 +5,9 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -400,7 +402,7 @@ func TestNotificationPendingIconDismissal(t *testing.T) {
 				if all {
 					want["two"][0] = ErrCanceled
 				}
-				if !reflect.DeepEqual(results, want) || (all && len(p.sent) != 0) ||
+				if !maps.EqualFunc(results, want, func(a, b []error) bool { return slices.EqualFunc(a, b, errors.Is) }) || (all && len(p.sent) != 0) ||
 					(!all && (len(p.sent) != 1 || p.sent[0].ID != "two")) {
 					t.Fatalf("callbacks=%v sent=%v", results, p.sent)
 				}

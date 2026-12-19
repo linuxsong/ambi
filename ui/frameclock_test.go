@@ -22,6 +22,7 @@ func TestNextFrameTime(t *testing.T) {
 		{"future target", platform.FrameInfo{Target: ms(7), Interval: interval}, time.Time{}, base, ms(7)},
 		{"target now", platform.FrameInfo{Target: base, Interval: interval}, time.Time{}, base, base},
 		{"late rounds up to the next refresh", platform.FrameInfo{Target: base, Interval: interval}, time.Time{}, ms(25), ms(30)},
+		{"late across multiple intervals", platform.FrameInfo{Target: base, Interval: interval}, time.Time{}, ms(42), ms(50)},
 		{"late on a refresh", platform.FrameInfo{Target: base, Interval: interval}, time.Time{}, ms(20), ms(20)},
 		{"late without interval", platform.FrameInfo{Target: base}, time.Time{}, ms(25), ms(25)},
 		{"target too far ahead", platform.FrameInfo{Target: ms(1001), Interval: interval}, time.Time{}, base, base},

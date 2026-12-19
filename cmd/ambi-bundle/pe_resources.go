@@ -95,7 +95,17 @@ func resourceSection(groups []resourceGroup) (data []byte, fixups []uint32) {
 	typeTable := directory + entry*len(groups)
 	nameTable := typeTable + directory*len(groups) + entry*count
 	dataEntry := nameTable + (directory+entry)*count
-	data = make([]byte, dataEntry+16*count)
+	payloadPos := dataEntry + 16*count
+	totalSize := payloadPos
+	for _, group := range groups {
+		for _, item := range group.items {
+			totalSize = (totalSize + 3) &^ 3
+			totalSize += len(item)
+		}
+	}
+	totalSize = (totalSize + 3) &^ 3
+	data = make([]byte, totalSize)
+	fixups = make([]uint32, 0, count)
 
 	littleEndian.PutUint16(data[14:], uint16(len(groups)))
 	putEntry := func(offset int, id, target uint32) {
@@ -110,17 +120,18 @@ func resourceSection(groups []resourceGroup) (data []byte, fixups []uint32) {
 			littleEndian.PutUint16(data[nameTable+14:], 1)
 			putEntry(nameTable+directory, 0, uint32(dataEntry))
 
-			data = alignDWORD(data)
-			littleEndian.PutUint32(data[dataEntry:], uint32(len(data)))
+			payloadPos = (payloadPos + 3) &^ 3
+			littleEndian.PutUint32(data[dataEntry:], uint32(payloadPos))
 			littleEndian.PutUint32(data[dataEntry+4:], uint32(len(item)))
 			fixups = append(fixups, uint32(dataEntry))
-			data = append(data, item...)
+			copy(data[payloadPos:], item)
+			payloadPos += len(item)
 			nameTable += directory + entry
 			dataEntry += 16
 		}
 		typeTable += directory + entry*len(group.items)
 	}
-	return alignDWORD(data), fixups
+	return data, fixups
 }
 
 func alignDWORD(b []byte) []byte {

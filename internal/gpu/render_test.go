@@ -381,8 +381,8 @@ func TestInstanceBuffersGrow(t *testing.T) {
 		{0, 0}: rgba(black), {63, 31}: rgba(red), {21, 31}: {85, 0, 0, 255},
 		{63, 47}: rgba(green), {42, 47}: {0, 170, 0, 255}, {10, 48}: rgba(black),
 	})
-	if c.quads.size < 2048*quadStride || c.glyphs.size < 1024*glyphStride {
-		t.Errorf("buffer sizes %d/%d", c.quads.size, c.glyphs.size)
+	if s := c.activeSlot(); s.quads.size < 2048*quadStride || s.glyphs.size < 1024*glyphStride {
+		t.Errorf("buffer sizes %d/%d", s.quads.size, s.glyphs.size)
 	}
 }
 

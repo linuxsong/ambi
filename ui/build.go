@@ -87,7 +87,10 @@ type frame struct {
 	// Only bars with non-default indicators need a table entry. The build
 	// record is stable when placement makes a new version of a node.
 	tabIndicators map[*nodeBuild]tabIndicatorOptions
-	focusRings    focusRingFrame
+	// Only tables with pinned columns populate this side table for placement,
+	// dual-pass painting, culling, hit testing, and scroll reveal.
+	tablePins  map[*nodeBuild]*tablePinLayout
+	focusRings focusRingFrame
 	// RadioGroup non-fatal build errors (reported to OnError on commit) and
 	// per-frame OnSelect targets so reused child views invoke the latest handler.
 	radioErrors  []error
@@ -1056,6 +1059,7 @@ func (w *windowRuntime) buildPassWithPending(final, noNodeReuse bool, buildPostC
 		return w.buildPassUncheckedWithPending(final, noNodeReuse, buildPostCommit)
 	}
 	shadow := w.verificationClone()
+	defer shadow.discardPaths()
 	shadow.builtinTextMenus = slices.Clone(w.builtinTextMenus)
 	shadow.builtinTextMenusSynced = true
 	w.verify = newVerifyPass()
@@ -1807,7 +1811,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		b.fixedTextScale = ts.fixedTextScale
 		n := b.buildDiv(e.lowerButtonScaled(b.th, b.toolbarContext() != toolbarNone, b.controlHeightScale(&e.style)), parent, owner, scope, ts, disabled)
 		b.fixedTextScale = prevFixedTS
-		if e.loading && e.icon == nil && n != nil && len(n.children) != 0 {
+		if e.loading && (e.contentElement() != nil || e.icon == nil) && n != nil && len(n.children) != 0 {
 			n.children[len(n.children)-1].decoration = decorationButtonSpinner
 		}
 		return n
@@ -2528,12 +2532,24 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 	}
 	isHeader := spec.isHeader
 	itemIdx := 0
+	optionCount := -1
+	if n.role == RoleListBox {
+		optionCount = spec.n
+	}
 	if isHeader != nil {
 		beforeEnd := min(first, spec.n)
-		for i := range beforeEnd {
+		totalItems := 0
+		for i := range spec.n {
 			if !isHeader(i) {
-				itemIdx++
+				totalItems++
+				if i < beforeEnd {
+					itemIdx++
+				}
 			}
+		}
+		spec.itemCount = totalItems
+		if n.role == RoleListBox {
+			optionCount = totalItems
 		}
 	}
 	cx := b.buildNodeContext(n)
@@ -2541,7 +2557,7 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 	pinned := b.focusedCollectionRow(n, spec)
 	pinnedBefore := pinned >= 0 && pinned < first && pinned < spec.n
 	if pinnedBefore {
-		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, true)
+		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, optionCount, true)
 	}
 	for i := first; i <= last; i++ {
 		setIdx := -1
@@ -2549,22 +2565,10 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 			setIdx = itemIdx
 			itemIdx++
 		}
-		b.buildListRow(n, content, owner, ts, fl, cx, spec, i, setIdx, false)
+		b.buildListRow(n, content, owner, ts, fl, cx, spec, i, setIdx, optionCount, false)
 	}
 	if !pinnedBefore && pinned >= 0 && pinned > last && pinned < spec.n {
-		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, true)
-	}
-	if isHeader != nil {
-		afterStart := min(first, spec.n)
-		if first <= last {
-			afterStart = last + 1
-		}
-		for i := afterStart; i < spec.n; i++ {
-			if !isHeader(i) {
-				itemIdx++
-			}
-		}
-		spec.itemCount = itemIdx
+		b.buildListRow(n, content, owner, ts, fl, cx, spec, pinned, -1, optionCount, true)
 	}
 }
 
@@ -2592,7 +2596,7 @@ func (b *builder) focusedCollectionRow(n *node, spec *listSpec) int {
 	return spec.indexOf(rest, hint)
 }
 
-func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx int, pinned bool) {
+func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx, optionCount int, pinned bool) {
 	key := spec.key(i)
 	prevScope := b.enterLocalSub(outputListRow, "list", n.id, key)
 	defer b.restoreOutputScope(prevScope)
@@ -2648,7 +2652,11 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 		}
 		row.attrs().index = i
 	} else {
-		row = Div().ID(key).Column().Absolute().Left(0).Right(0).Role(RoleRow).Child(el)
+		rowRole := RoleRow
+		if n.role == RoleListBox {
+			rowRole = RoleOption
+		}
+		row = Div().ID(key).Column().Absolute().Left(0).Right(0).Role(rowRole).Child(el)
 	}
 	if fl.reverse {
 		row.Bottom(spec.rowTop(i))
@@ -2690,6 +2698,9 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 			}
 			a.hasSetIndex, a.setIndex = true, setIdx
 		}
+		if optionCount >= 0 {
+			a.hasSetCount, a.setCount = true, optionCount
+		}
 		if spec.selectable || spec.activate != nil || spec.tree != nil && spec.tree.expand != nil {
 			a.collection = spec // an inert row can be shared across frames
 		}
@@ -2708,7 +2719,9 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 			}
 			row.selectRow = spec.selectable
 			row.OnClick(func(cx *Cx) {
-				cx.Focus(spec.id)
+				if !spec.popupMode {
+					cx.Focus(spec.id)
+				}
 				s := spec.liveInput()
 				if at := s.indexOf(key, i); at >= 0 && !s.isHeaderRow(at) {
 					s.click(cx, at)
@@ -3149,6 +3162,10 @@ func (b *builder) place(n *node, origin Point, zoom float32, clip Rect) {
 }
 
 func (b *builder) placeNode(n *node, origin Point, zoom float32, clip Rect, collapsed bool) {
+	b.placeNodeWithPin(n, origin, zoom, clip, collapsed, nil)
+}
+
+func (b *builder) placeNodeWithPin(n *node, origin Point, zoom float32, clip Rect, collapsed bool, pinCtx *tablePinContext) {
 	if frameMetricsEnabled {
 		b.w.metricCount(metricPlaced, 1)
 	}
@@ -3213,14 +3230,12 @@ func (b *builder) placeNode(n *node, origin Point, zoom float32, clip Rect, coll
 		return
 	}
 	co, cz := n.childOrigin(b.scale)
-	if !n.plainScroller() || !b.keepChildren(n, co, cz) {
-		for i, c := range n.children {
-			if c.born != b.w.passSeq {
-				b.placeShared(n, i, co, cz, childClip, collapsed)
-				continue
-			}
-			b.placeNode(c, co, cz, childClip, collapsed)
-		}
+	childPin := b.enterTablePinContext(n, pinCtx)
+	if b.placeTablePinRow(n, co, cz, childClip, collapsed, childPin) {
+		return
+	}
+	if !n.plainScroller() || !b.keepChildren(n, co, cz, childPin) {
+		b.placeChildren(n, co, cz, childClip, collapsed, childPin)
 	}
 }
 

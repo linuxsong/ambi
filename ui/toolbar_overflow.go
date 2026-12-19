@@ -196,9 +196,9 @@ func snapshotButtonMeta(b *ButtonElement) toolbarButtonMeta {
 		onClick:  b.onClick,
 		onToggle: b.onToggle,
 	}
-	if b.menu != nil {
+	if ms := b.menuSpec(); ms != nil {
 		bm.hasSubMenu = true
-		bm.subMenu = slices.Clone(b.menu.button)
+		bm.subMenu = slices.Clone(ms.button)
 	}
 	return bm
 }
@@ -609,7 +609,7 @@ func overflowMenuHasID(items []MenuItem, id string) bool {
 }
 
 func projectButtonMetaToMenuItem(tbID string, idx int, bm toolbarButtonMeta, tbDisabled bool, existing []MenuItem, warn func(kind toolbarWarnKind, item, msg string)) MenuItem {
-	title := ""
+	var title string
 	switch {
 	case bm.hasLabel && bm.label != "":
 		title = bm.label

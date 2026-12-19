@@ -342,7 +342,7 @@ func (o *outliner) dot(p, tangent Pt) {
 func (o *outliner) dashed(pts []Pt, closed bool, pat []float64, offset float64, budget int) int {
 	walk := pts
 	if closed {
-		walk = append(pts, pts[0])
+		walk = append(walk, pts[0])
 		o.pts = walk
 	}
 	var total, period float64

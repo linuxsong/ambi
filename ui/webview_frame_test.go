@@ -182,9 +182,9 @@ func TestOcclusionRetriesAreBounded(t *testing.T) {
 				if !w.visualStale || w.retryPending {
 					t.Error("expected stale visuals without the legacy poll")
 				}
-				for i, delta := range []time.Duration{100, 150, 250, 500} {
+				for i, delta := range []time.Duration{100 * time.Millisecond, 150 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond} {
 					requests := p.requests
-					advance((delta - 1) * time.Millisecond)
+					advance(delta - time.Millisecond)
 					if p.requests != requests {
 						t.Errorf("retry %d ran early", i+1)
 					}

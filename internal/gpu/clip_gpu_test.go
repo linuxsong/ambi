@@ -548,8 +548,8 @@ func TestRenderAlternatingTargetsAndClips(t *testing.T) {
 			}
 		}
 	}
-	if c.maskTexHeight < 2 {
-		t.Fatalf("mask table height %d: the frames did not grow it", c.maskTexHeight)
+	if s := c.activeSlot(); s.maskTexHeight < 2 {
+		t.Fatalf("mask table height %d: the frames did not grow it", s.maskTexHeight)
 	}
 }
 

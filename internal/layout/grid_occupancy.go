@@ -41,10 +41,6 @@ func (ti *trackIntervals) isEmpty() bool {
 	return ti.n == 0
 }
 
-func (ti *trackIntervals) len() int {
-	return ti.n
-}
-
 func (ti *trackIntervals) slice() []occupiedInterval {
 	if ti.extra != nil {
 		return ti.extra[:ti.n]

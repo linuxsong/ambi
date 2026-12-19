@@ -151,7 +151,6 @@ func (m MinTrackSizingFunction) validate(name string) error {
 }
 
 func (m MinTrackSizingFunction) isAuto() bool       { return m.Kind == MinTrackAuto }
-func (m MinTrackSizingFunction) isMinContent() bool { return m.Kind == MinTrackMinContent }
 func (m MinTrackSizingFunction) isMaxContent() bool { return m.Kind == MinTrackMaxContent }
 func (m MinTrackSizingFunction) isMinOrMaxContent() bool {
 	return m.Kind == MinTrackMinContent || m.Kind == MinTrackMaxContent
@@ -254,7 +253,6 @@ func (m MaxTrackSizingFunction) validate(name string) error {
 
 func (m MaxTrackSizingFunction) isAuto() bool       { return m.Kind == MaxTrackAuto }
 func (m MaxTrackSizingFunction) isMinContent() bool { return m.Kind == MaxTrackMinContent }
-func (m MaxTrackSizingFunction) isMaxContent() bool { return m.Kind == MaxTrackMaxContent }
 func (m MaxTrackSizingFunction) isFr() bool         { return m.Kind == MaxTrackFlex }
 func (m MaxTrackSizingFunction) isFitContent() bool {
 	return m.Kind == MaxTrackFitContentLength || m.Kind == MaxTrackFitContentPercent

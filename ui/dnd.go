@@ -85,10 +85,12 @@ type dndState struct {
 	extMarks   discreteInputMarks // invalidations covered by the last hover
 	last       Point              // pointer at the last move
 	over       string             // drop target under the pointer
-	// Auto-scroll of the scroll container under the pointer near its edge.
-	scroll   string
-	velocity float32 // px/s, negative scrolls up
-	lastStep time.Time
+	// Auto-scroll of scroll containers under the pointer near their edges.
+	scroll    string  // vertical scroll container ID
+	velocity  float32 // vertical px/s, negative scrolls up
+	scrollX   string  // horizontal scroll container ID
+	velocityX float32 // horizontal px/s, negative scrolls left
+	lastStep  time.Time
 }
 
 // armDrag remembers a press on (or inside) a Draggable element.
@@ -145,18 +147,18 @@ func (w *windowRuntime) dragMove(p Point) bool {
 	}
 	moved := p != d.last
 	d.last = p
-	scroll := w.dragHover(d, src, moved)
+	scrollY, scrollX := w.dragHover(d, src, moved)
 	if w.interact.dnd == d && !w.inputRevoked() {
-		w.updateAutoScroll(d, scroll, p)
+		w.updateAutoScroll(d, scrollY, scrollX, p)
 		w.markDirty()
 	}
 	return true
 }
 
-func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) *node {
+func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) (*node, *node) {
 	f, p := w.presented, d.last
 	over := ""
-	var scroll *node
+	var scrollY, scrollX *node
 	hit := f.hitTest(p)
 	// Over the dragged element itself nothing is a target: releasing
 	// there puts it back.
@@ -168,41 +170,62 @@ func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) *node {
 		if over == "" && !onSource && n.onDrop != nil && n.id != "" {
 			over = n.id
 		}
-		if scroll == nil && n.scrollable && n.scrollSpanY() > 0 {
-			scroll = n
+		if scrollY == nil && n.scrollable && n.scrollSpanY() > 0 {
+			scrollY = n
+		}
+		if scrollX == nil && n.scrollable && n.scrollSpanX() > 0 {
+			scrollX = n
 		}
 	}
 	entered := over != d.over
 	w.setDragOver(over)
 	if w.interact.dnd != d || w.inputRevoked() || w.presented == nil {
-		return nil
+		return nil, nil
 	}
 	if t := w.presented.byID.get(over); t != nil && t.onDragOver != nil && (moved || entered) {
 		t.onDragOver(w.nodeContext(t), w.presented.dropEventFor(d, t, p, false))
 		w.afterHandler(t.owner, causeEvent, t.id)
 		if w.interact.dnd != d || w.inputRevoked() {
-			return nil
+			return nil, nil
 		}
 	}
-	return scroll
+	return scrollY, scrollX
 }
 
-func (w *windowRuntime) updateAutoScroll(d *dndState, scroll *node, p Point) {
+func axisEdgeVelocity(pos, start, size float32) float32 {
+	edge := min(float32(autoScrollEdge), size/4)
+	if edge <= 0 {
+		return 0
+	}
+	switch {
+	case pos < start+edge:
+		return -autoScrollMax * (start + edge - pos) / edge
+	case pos > start+size-edge:
+		return autoScrollMax * (pos - (start + size - edge)) / edge
+	default:
+		return 0
+	}
+}
+
+func (w *windowRuntime) updateAutoScroll(d *dndState, scrollY, scrollX *node, p Point) {
 	d.scroll, d.velocity = "", 0
-	if scroll != nil {
-		p := w.presented.window(scroll).unmap(p) // to scroll's space
-		vp := scroll.paddingBox()
-		edge := min(float32(autoScrollEdge), vp.Height/4)
-		switch {
-		case p.Y < vp.Y+edge:
-			d.velocity = -autoScrollMax * (vp.Y + edge - p.Y) / edge
-		case p.Y > vp.Y+vp.Height-edge:
-			d.velocity = autoScrollMax * (p.Y - (vp.Y + vp.Height - edge)) / edge
+	d.scrollX, d.velocityX = "", 0
+	if scrollY != nil {
+		local := w.presented.window(scrollY).unmap(p)
+		vp := scrollY.paddingBox()
+		if v := axisEdgeVelocity(local.Y, vp.Y, vp.Height); v != 0 {
+			d.scroll, d.velocity = scrollY.id, v
 		}
-		if d.velocity != 0 {
-			d.scroll = scroll.id
-			d.lastStep = w.now()
+	}
+	if scrollX != nil {
+		local := w.presented.window(scrollX).unmap(p)
+		vp := scrollX.paddingBox()
+		if v := axisEdgeVelocity(local.X, vp.X, vp.Width); v != 0 {
+			d.scrollX, d.velocityX = scrollX.id, v
 		}
+	}
+	if d.scroll != "" || d.scrollX != "" {
+		d.lastStep = w.now()
 	}
 }
 
@@ -310,6 +333,7 @@ func (w *windowRuntime) endDrag(notify bool) {
 	}
 	prev := w.clearDragOverState(d)
 	d.scroll, d.velocity = "", 0
+	d.scrollX, d.velocityX = "", 0
 	if !d.external {
 		if st := w.states[d.src]; st != nil {
 			st.setDragging(false)
@@ -339,7 +363,7 @@ func (w *windowRuntime) endDrag(notify bool) {
 // edge or a text selection is dragged beyond a multi-line field; frames
 // then keep coming like for an animation.
 func (w *windowRuntime) autoScrolling() bool {
-	if d := w.interact.dnd; d != nil && d.active && d.scroll != "" {
+	if d := w.interact.dnd; d != nil && d.active && (d.scroll != "" || d.scrollX != "") {
 		return true
 	}
 	n, _, _ := w.areaSelectionTarget()
@@ -351,20 +375,55 @@ func (w *windowRuntime) autoScrolling() bool {
 func (w *windowRuntime) autoScroll() {
 	w.scrollAreaSelection()
 	d := w.interact.dnd
-	if d == nil || !d.active || d.scroll == "" || w.presented == nil {
-		return
-	}
-	n := w.presented.byID.get(d.scroll)
-	if n == nil || n.isHidden() || n.disabled || w.presented.blocked(n) {
-		d.scroll = ""
+	if d == nil || !d.active || (d.scroll == "" && d.scrollX == "") || w.presented == nil {
 		return
 	}
 	now := w.now()
 	dt := min(float32(now.Sub(d.lastStep).Seconds()), 0.05)
 	d.lastStep = now
+	w.stepDragAutoScroll(&d.scroll, d.velocity, dt, false)
+	w.stepDragAutoScroll(&d.scrollX, d.velocityX, dt, true)
+}
+
+func (w *windowRuntime) stepDragAutoScroll(targetID *string, velocity float32, dt float32, horizontal bool) {
+	if *targetID == "" {
+		return
+	}
+	n := w.presented.byID.get(*targetID)
+	if n == nil || n.isHidden() || n.disabled || w.presented.blocked(n) {
+		*targetID = ""
+		return
+	}
 	st := w.state(n.id)
 	w.interruptScroll(n, st)
-	st.setScrollY(clampf(st.scroll.Y+d.velocity*dt, n.scrollMin.Y, n.scrollMax.Y))
+	if horizontal {
+		st.setScrollX(clampf(st.scroll.X+velocity*dt, n.scrollMin.X, n.scrollMax.X))
+		return
+	}
+	st.setScrollY(clampf(st.scroll.Y+velocity*dt, n.scrollMin.Y, n.scrollMax.Y))
+}
+
+func (w *windowRuntime) checkDragScrollAxis(prev, f *frame, targetID *string, velocity float32, horizontal bool) (string, bool) {
+	if *targetID == "" {
+		return "", false
+	}
+	n := f.byID.get(*targetID)
+	if n == nil || n.isHidden() || n.disabled || f.blocked(n) {
+		*targetID = ""
+		return "", false
+	}
+	if horizontal {
+		if (velocity < 0 && n.scroll.X == n.scrollMin.X) || (velocity > 0 && n.scroll.X == n.scrollMax.X) {
+			*targetID = ""
+		}
+		delta, _ := f.scrollDelta(prev, n)
+		return n.id, delta.X != 0
+	}
+	if (velocity < 0 && n.scroll.Y == n.scrollMin.Y) || (velocity > 0 && n.scroll.Y == n.scrollMax.Y) {
+		*targetID = ""
+	}
+	delta, _ := f.scrollDelta(prev, n)
+	return n.id, delta.Y != 0
 }
 
 // notifyDragScroll observes the final placed offset even for containers
@@ -372,19 +431,17 @@ func (w *windowRuntime) autoScroll() {
 // so the target at the edge also gets a hover update.
 func (w *windowRuntime) notifyDragScroll(prev, f *frame) {
 	d := w.interact.dnd
-	if d == nil || !d.active || d.scroll == "" {
+	if d == nil || !d.active || (d.scroll == "" && d.scrollX == "") {
 		return
 	}
-	n := f.byID.get(d.scroll)
-	if n == nil || n.isHidden() || n.disabled || f.blocked(n) {
-		d.scroll = ""
+	yID, yMoved := w.checkDragScrollAxis(prev, f, &d.scroll, d.velocity, false)
+	xID, xMoved := w.checkDragScrollAxis(prev, f, &d.scrollX, d.velocityX, true)
+	if !yMoved && !xMoved {
 		return
 	}
-	if (d.velocity < 0 && n.scroll.Y == n.scrollMin.Y) || (d.velocity > 0 && n.scroll.Y == n.scrollMax.Y) {
-		d.scroll = "" // reached the end
-	}
-	if delta, _ := f.scrollDelta(prev, n); delta.Y == 0 {
-		return
+	id := yID
+	if !yMoved {
+		id = xID
 	}
 	if d.over != "" && f.byID.get(d.over) == nil {
 		w.queueUnloadedDragLeave(prev, d)
@@ -394,7 +451,7 @@ func (w *windowRuntime) notifyDragScroll(prev, f *frame) {
 	p := d.last
 	w.postCommit = append(w.postCommit, postCommitEvent{
 		kind: postCommitScroll,
-		id:   n.id,
+		id:   id,
 		onScroll: func(*Cx, ScrollInfo) {
 			if w.interact.dnd != d || w.presented != f || d.last != p || w.hidden || w.isModalBlocked() {
 				return

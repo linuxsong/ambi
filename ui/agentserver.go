@@ -1187,9 +1187,6 @@ func (w *windowRuntime) applyNodeValue(n *node, value nodeValue) *agent.Error {
 		if w.closed {
 			return &agent.Error{Code: agent.ErrNotFound, Message: "no presented window"}
 		}
-		if n.sel.close != nil {
-			n.sel.close()
-		}
 		if n.sel.apply != nil {
 			if ok, errCode := n.sel.apply(w.nodeContext(n), value.key, value.clear); !ok {
 				switch errCode {

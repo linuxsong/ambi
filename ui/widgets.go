@@ -859,6 +859,19 @@ func (c *popupSectionCache) matches(n int, notifier *ModelNotifier) bool {
 		c.keyChangeVer == notifier.keyChangeVer
 }
 
+func (c *popupSectionCache) equal(other *popupSectionCache) bool {
+	if c == nil || other == nil {
+		return c == other
+	}
+	return c.valid == other.valid &&
+		c.notifier == other.notifier &&
+		c.structVer == other.structVer &&
+		c.keyChangeVer == other.keyChangeVer &&
+		c.n == other.n &&
+		c.itemCount == other.itemCount &&
+		slices.Equal(c.prefix, other.prefix)
+}
+
 // popupListSpec holds cold configuration for popup-companion virtual lists so
 // listSpec keeps its compact hot layout.
 type popupListSpec struct {

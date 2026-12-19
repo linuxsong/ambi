@@ -87,6 +87,8 @@ type frame struct {
 	// Only bars with non-default indicators need a table entry. The build
 	// record is stable when placement makes a new version of a node.
 	tabIndicators map[*nodeBuild]tabIndicatorOptions
+	// Only bars with OnReorder populate this side table.
+	tabReorders map[*nodeBuild]*tabReorderSpec
 	// Only tables with pinned columns populate this side table for placement,
 	// dual-pass painting, culling, hit testing, and scroll reveal.
 	tablePins  map[*nodeBuild]*tablePinLayout
@@ -408,7 +410,7 @@ type builder struct {
 	reservedOverflowBuf          [2]string
 	reservedOverflowIDs          []string
 	toolbars                     []builtToolbar
-	tabReveals                   []tabReveal
+	tabsBuild                    *tabsBuildState
 	// relayout is set when list rows were built for a viewport or scroll
 	// offset that layout then changed.
 	relayout bool
@@ -1289,6 +1291,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		}
 	}
 	b.measureRangeCalendars(final)
+	b.measureTabsOverflow(final)
 	if frameMetricsEnabled {
 		w.metricLap(phaseLayout)
 	}
@@ -1335,8 +1338,11 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	if res := b.resolveScrolls(final); res != passDone {
 		return nil, res, nil, b.buildPostCommit, nil
 	}
-	if !final && (b.relayout || b.focusMoved) {
-		return nil, passRelayout, nil, b.buildPostCommit, nil
+	if b.relayout || b.focusMoved {
+		if !final {
+			return nil, passRelayout, nil, b.buildPostCommit, nil
+		}
+		w.markDirty()
 	}
 	if !final && w.sizeChanged(b.f.sizeWatch) {
 		// Report the sizes before painting and build again (OnSizeChange).
@@ -1362,9 +1368,10 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		}
 	}
 	w.frameNodes = b.nodes.hint()
-	if d := w.interact.dnd; d != nil && d.active && !d.external {
+	if d := w.interact.dnd; d.isActiveInternal() {
 		if src := b.f.byID.get(d.src); src != nil && !src.isHidden() {
-			b.f.dragPreview = Rect{w.interact.pointerPos.X - d.grab.X, w.interact.pointerPos.Y - d.grab.Y, src.bounds.Width, src.bounds.Height}
+			origin := d.previewOrigin(w.interact.pointerPos)
+			b.f.dragPreview = Rect{origin.X, origin.Y, src.bounds.Width, src.bounds.Height}
 		}
 	}
 	if len(b.f.hosts) > 0 {
@@ -1709,27 +1716,9 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		}
 		return n
 	case *TabsElement:
-		b.noViewReuse()
-		d, selected := e.lowerTabs(b, scope, disabled)
-		n := b.buildDiv(d, parent, owner, scope, ts, disabled)
-		if n != nil {
-			if e.tabMenu != nil {
-				n.menuOpener = menuOpenerTabList
-			}
-			if !e.indicator.hidden {
-				n.decoration = decorationTabIndicator
-				if e.indicator != (tabIndicatorOptions{}) {
-					if b.f.tabIndicators == nil {
-						b.f.tabIndicators = make(map[*nodeBuild]tabIndicatorOptions)
-					}
-					b.f.tabIndicators[n.nodeBuild] = e.indicator
-				}
-			}
-			if selected >= 0 {
-				b.tabReveals = append(b.tabReveals, tabReveal{bar: n, selected: e.selected})
-			}
-		}
-		return n
+		return b.buildTabs(e, parent, owner, scope, ts, disabled)
+	case scopedElement:
+		return b.build(e.el, parent, owner, e.scope, ts, disabled)
 	case *FieldElement:
 		if d := e.lowerField(b, scope); d != nil {
 			return b.buildDiv(d, parent, owner, scope, ts, disabled)
@@ -2072,6 +2061,9 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 	var buildFlags nodeBuildFlags
 	if inMemo {
 		buildFlags |= nodeMemoBuilt
+	}
+	if d.flags&divDragIgnore != 0 {
+		buildFlags |= nodeDragIgnore
 	}
 	n := b.newNode(nodeBuild{kind: kindDiv, owner: owner, checked: -1, sourceDiv: src, buildFlags: buildFlags, sourceImage: imageAlternative, toolbarOverflowMore: isMore}, parent)
 	if !b.register(n, scope, d.id) || !b.attachRef(n, d.ref, scope) {

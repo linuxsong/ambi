@@ -416,6 +416,10 @@ func cloneVerifyInteract(src interactionLedger, origHosts, clonedHosts map[strin
 	}
 	if src.dnd != nil {
 		d := *src.dnd
+		if src.dnd.preview != nil {
+			p := *src.dnd.preview
+			d.preview = &p
+		}
 		out.dnd = &d
 	}
 	out.host.hoverSt = cloneVerifyHostPtr(src.host.hoverID, src.host.hoverSt, origHosts, clonedHosts)

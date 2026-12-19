@@ -121,41 +121,90 @@ func tabIndicatorTarget(bar *node, options tabIndicatorOptions) (vec4, bool) {
 	if bar == nil || bar.isHidden() || bar.decoration != decorationTabIndicator {
 		return vec4{}, false
 	}
+	pos := options.position
+	if !options.hasPosition {
+		if options.vertical {
+			pos = TabIndicatorEnd
+		} else {
+			pos = TabIndicatorBottom
+		}
+	}
 	for _, tab := range bar.children {
 		if !tab.selected || tab.isHidden() {
 			continue
 		}
-		box := tab.bounds
-		thickness := float32(2)
-		if options.hasThickness {
-			thickness = options.thickness
+		if pos == TabIndicatorTop || pos == TabIndicatorBottom {
+			return tabIndicatorHorizontalTarget(bar, tab, options, pos)
 		}
-		thickness = min(thickness, box.Height/bar.zoom)
-		if thickness <= 0 {
-			return vec4{}, false
-		}
-		if options.width == TabIndicatorContentWidth {
-			inner := tab.contentBox()
-			left, right := inner.X+inner.Width, inner.X
-			for _, part := range tab.children {
-				if !part.isHidden() && part.role != RoleButton && part.bounds.Width > 0 {
-					left = min(left, part.bounds.X)
-					right = max(right, part.bounds.X+part.bounds.Width)
-				}
-			}
-			box.X = max(inner.X, left)
-			box.Width = min(inner.X+inner.Width, right) - box.X
-		}
-		if box.Width <= 0 {
-			return vec4{}, false
-		}
-		y := (box.Y - bar.bounds.Y) / bar.zoom
-		if options.position != TabIndicatorTop {
-			y = (box.Y+box.Height-bar.bounds.Y)/bar.zoom - thickness
-		}
-		return vec4{(box.X - bar.bounds.X) / bar.zoom, box.Width / bar.zoom, y, thickness}, true
+		return tabIndicatorVerticalTarget(bar, tab, options, pos)
 	}
 	return vec4{}, false
+}
+
+func tabIndicatorHorizontalTarget(bar, tab *node, options tabIndicatorOptions, pos TabIndicatorPosition) (vec4, bool) {
+	box := tab.bounds
+	thickness := float32(2)
+	if options.hasThickness {
+		thickness = options.thickness
+	}
+	thickness = min(thickness, box.Height/bar.zoom)
+	if thickness <= 0 {
+		return vec4{}, false
+	}
+	if options.width == TabIndicatorContentWidth {
+		inner := tab.contentBox()
+		left, right := inner.X+inner.Width, inner.X
+		for _, part := range tab.children {
+			if !part.isHidden() && part.role != RoleButton && part.bounds.Width > 0 {
+				left = min(left, part.bounds.X)
+				right = max(right, part.bounds.X+part.bounds.Width)
+			}
+		}
+		box.X = max(inner.X, left)
+		box.Width = min(inner.X+inner.Width, right) - box.X
+	}
+	if box.Width <= 0 {
+		return vec4{}, false
+	}
+	y := (box.Y - bar.bounds.Y) / bar.zoom
+	if pos != TabIndicatorTop {
+		y = (box.Y+box.Height-bar.bounds.Y)/bar.zoom - thickness
+	}
+	return vec4{(box.X - bar.bounds.X) / bar.zoom, box.Width / bar.zoom, y, thickness}, true
+}
+
+func tabIndicatorVerticalTarget(bar, tab *node, options tabIndicatorOptions, pos TabIndicatorPosition) (vec4, bool) {
+	box := tab.bounds
+	thickness := float32(2)
+	if options.hasThickness {
+		thickness = options.thickness
+	}
+	thickness = min(thickness, box.Width/bar.zoom)
+	if thickness <= 0 {
+		return vec4{}, false
+	}
+	if options.width == TabIndicatorContentWidth {
+		inner := tab.contentBox()
+		top, bottom := inner.Y+inner.Height, inner.Y
+		for _, part := range tab.children {
+			if !part.isHidden() && part.role != RoleButton && part.bounds.Height > 0 {
+				top = min(top, part.bounds.Y)
+				bottom = max(bottom, part.bounds.Y+part.bounds.Height)
+			}
+		}
+		box.Y = max(inner.Y, top)
+		box.Height = min(inner.Y+inner.Height, bottom) - box.Y
+	}
+	if box.Height <= 0 {
+		return vec4{}, false
+	}
+	isRTL := bar.ts.layoutDirection == LayoutDirectionRightToLeft
+	onRight := (pos == TabIndicatorEnd) != isRTL
+	x := (box.X - bar.bounds.X) / bar.zoom
+	if onRight {
+		x = (box.X+box.Width-bar.bounds.X)/bar.zoom - thickness
+	}
+	return vec4{x, thickness, (box.Y - bar.bounds.Y) / bar.zoom, box.Height / bar.zoom}, true
 }
 
 func (b *builder) paintTabIndicator(sc *scene.Scene, bar *node, opacity float32) {
@@ -165,32 +214,8 @@ func (b *builder) paintTabIndicator(sc *scene.Scene, bar *node, opacity float32)
 		return
 	}
 	value := target
-	prev := b.w.presented
-	if prev != nil && b.motionMode == platform.MotionFull {
-		motion, active := prev.controlMotions[bar.id]
-		old := prev.byID.get(bar.id)
-		if old != nil && old.ts.layoutDirection == bar.ts.layoutDirection &&
-			(active || old != bar) && prev.tabIndicators[old.nodeBuild] == options {
-			if from, found := tabIndicatorTarget(old, options); found && (active || from != target) &&
-				prev.onScreen(old) && b.visibleDecoration(sc, bar.bounds) {
-				if !active {
-					motion.geometry.snap(from, b.now)
-				}
-				tm := b.decorationTiming(&bar.style, b.th.durationMedium())
-				var st channelState
-				value, st = motion.geometry.update(target, b.now, tm, layoutEps)
-				if st != channelIdle {
-					sweep := tabIndicatorBox(bar, value).union(tabIndicatorBox(bar, target))
-					if b.visibleDecoration(sc, sweep) {
-						var wakeAt time.Time
-						if st == channelDelayed {
-							wakeAt = motion.geometry.start
-						}
-						b.keepControlMotion(bar.id, motion, st == channelMoving, wakeAt)
-					}
-				}
-			}
-		}
+	if prev := b.w.presented; prev != nil && b.motionMode == platform.MotionFull {
+		value = b.stepTabIndicatorMotion(sc, bar, prev, options, target)
 	}
 	color := b.th.Accent
 	if options.hasColor {
@@ -198,6 +223,36 @@ func (b *builder) paintTabIndicator(sc *scene.Scene, bar *node, opacity float32)
 	}
 	sc.AddQuad(scene.Quad{Bounds: b.phys(tabIndicatorBox(bar, value)), Fill: toSceneColor(color, opacity),
 		Radii: scene.UniformRadii(options.radius * bar.zoom * b.scale)})
+}
+
+func (b *builder) stepTabIndicatorMotion(sc *scene.Scene, bar *node, prev *frame, options tabIndicatorOptions, target vec4) vec4 {
+	motion, active := prev.controlMotions[bar.id]
+	old := prev.byID.get(bar.id)
+	if old == nil || old.ts.layoutDirection != bar.ts.layoutDirection ||
+		(!active && old == bar) || prev.tabIndicators[old.nodeBuild] != options {
+		return target
+	}
+	from, found := tabIndicatorTarget(old, options)
+	if !found || (!active && from == target) || !prev.onScreen(old) || !b.visibleDecoration(sc, bar.bounds) {
+		return target
+	}
+	if !active {
+		motion.geometry.snap(from, b.now)
+	}
+	tm := b.decorationTiming(&bar.style, b.th.durationMedium())
+	value, st := motion.geometry.update(target, b.now, tm, layoutEps)
+	if st == channelIdle {
+		return value
+	}
+	sweep := tabIndicatorBox(bar, value).union(tabIndicatorBox(bar, target))
+	if b.visibleDecoration(sc, sweep) {
+		var wakeAt time.Time
+		if st == channelDelayed {
+			wakeAt = motion.geometry.start
+		}
+		b.keepControlMotion(bar.id, motion, st == channelMoving, wakeAt)
+	}
+	return value
 }
 
 // tabIndicatorBox maps a tabIndicatorTarget value to the bar's own space.

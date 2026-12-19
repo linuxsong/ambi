@@ -274,6 +274,7 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			tbStart := len(b.toolbars)
 			rcStart := len(b.rangeCalendars)
 			listStart := len(b.lists)
+			tabsStart := b.tabsMeasureLen()
 			b.ctx = L.ctx
 			if L.theme != nil {
 				b.th = L.theme
@@ -292,6 +293,7 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			if root == nil {
 				clear(b.toolbars[tbStart:])
 				b.toolbars = b.toolbars[:tbStart]
+				b.resetTabsMeasures(tabsStart)
 				continue
 			}
 			root.layer = L.el
@@ -415,6 +417,8 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			b.toolbars = b.toolbars[:tbStart]
 			b.measureRangeCalendarsRange(rcStart, final)
 			b.rangeCalendars = b.rangeCalendars[:rcStart]
+			b.measureTabsOverflowRange(tabsStart, final)
+			b.resetTabsMeasures(tabsStart)
 			win.children = append(win.children, root)
 			enqueueBeforeScrim(i + 1)
 		}
@@ -450,9 +454,6 @@ func (b *builder) measureLayerLists(start int, final bool) {
 			l.list.grid != nil && st.viewport != vp {
 			st.setViewport(vp)
 			b.relayout = true
-		}
-		if final && b.relayout {
-			b.w.markDirty()
 		}
 	}
 }

@@ -355,9 +355,7 @@ func (b *builder) viewInput(parent *node, scope string, ts textStyle, disabled b
 		in.flexDirection = uint8(parent.style.direction)
 	}
 	for p := parent; p != nil; p = b.f.parent(p) {
-		switch p.role {
-		case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
-			RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		if isLabelTextControlRole(p.role) {
 			flags |= viewFlagLabelText
 		}
 	}

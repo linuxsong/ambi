@@ -130,6 +130,7 @@ type frameUploadSlot struct {
 	shadows       growBuffer
 	images        growBuffer
 	masks         growBuffer
+	gradMasks     growBuffer
 	layers        growBuffer // composite instances
 	layerViews    growBuffer // page viewports, one layerSlotSize slot per page
 	maskTex       webgpu.Texture
@@ -168,22 +169,25 @@ type Context struct {
 	maskCache              maskCache
 
 	// Per-frame scratch, reused to avoid allocations.
-	quadData     []quadInstance
-	glyphData    []glyphInstance
-	shadowData   []shadowInstance
-	imageData    []imageInstance
-	imageRefs    []imageRef         // texture and filter of each imageData instance
-	imageGroups  []webgpu.BindGroup // @group(1) bind group of each imageData instance
-	maskData     []glyphInstance
-	maskRefs     []*maskPage              // page of each maskData instance
-	maskGroups   []webgpu.BindGroup       // @group(1) bind group of each maskData instance
-	clipMasks    []clipMaskGPU            // the frame's clip mask table; see clip.go
-	clipMaskData []float32                // staging floats uploaded into maskTex
-	clipElems    []clipElement            // clip chains selected in the open targets
-	clipNodes    map[clipNodeKey]int32    // clipMasks entry of each (target, mask, parent)
-	clipChains   map[clipChainKey]float32 // chain index of each (target, head, kept masks)
-	ranges       []cmdRange
-	batch        batcher
+	quadData       []quadInstance
+	glyphData      []glyphInstance
+	shadowData     []shadowInstance
+	imageData      []imageInstance
+	imageRefs      []imageRef         // texture and filter of each imageData instance
+	imageGroups    []webgpu.BindGroup // @group(1) bind group of each imageData instance
+	maskData       []glyphInstance
+	maskRefs       []*maskPage        // page of each maskData instance
+	maskGroups     []webgpu.BindGroup // @group(1) bind group of each maskData instance
+	gradMaskData   []gradMaskInstance
+	gradMaskRefs   []*maskPage              // page of each gradMaskData instance
+	gradMaskGroups []webgpu.BindGroup       // @group(1) bind group of each gradMaskData instance
+	clipMasks      []clipMaskGPU            // the frame's clip mask table; see clip.go
+	clipMaskData   []float32                // staging floats uploaded into maskTex
+	clipElems      []clipElement            // clip chains selected in the open targets
+	clipNodes      map[clipNodeKey]int32    // clipMasks entry of each (target, mask, parent)
+	clipChains     map[clipChainKey]float32 // chain index of each (target, head, kept masks)
+	ranges         []cmdRange
+	batch          batcher
 
 	// Compositing layers; see layer.go.
 	layerPlans  []layerPlan // placement of each scene layer
@@ -219,7 +223,7 @@ type Stats struct {
 	MaskUploads     uint64 // masks written to mask pages (one QueueWriteTexture each)
 	MaskBytes       uint64 // coverage bytes of uploaded masks (width*height)
 	MaskEvictions   uint64 // cached masks dropped by the page budget or idle policy
-	InstanceBytes   uint64 // quad, glyph, shadow, image, mask and layer instance bytes written with QueueWriteBuffer
+	InstanceBytes   uint64 // quad, glyph, shadow, image, mask, gradient mask and layer instance bytes written with QueueWriteBuffer
 	WriteFlushes    uint64 // empty submissions running the writes of surface frames prepared but not presented
 	AtlasGrowths    uint64 // atlas texture reallocations to a larger size
 	AtlasEvictions  uint64 // rebuilds of the full maximum-size atlas keeping only the frame's and recently used glyphs
@@ -338,6 +342,7 @@ func (c *Context) initUploadSlots() error {
 		s.shadows = growBuffer{label: "shadows", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
 		s.images = growBuffer{label: "images", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
 		s.masks = growBuffer{label: "masks", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+		s.gradMasks = growBuffer{label: "gradMasks", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
 		s.layers = growBuffer{label: "layers", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
 		s.layerViews = growBuffer{label: "layer viewports", usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination}
 	}
@@ -364,6 +369,7 @@ func (c *Context) releaseUploadSlotResources() {
 		s.shadows.release(c)
 		s.images.release(c)
 		s.masks.release(c)
+		s.gradMasks.release(c)
 		s.layers.release(c)
 		s.layerViews.release(c)
 		s.releaseMaskTexture(c)

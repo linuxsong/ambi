@@ -116,8 +116,8 @@ func elementID(el Element) string {
 		return e.id
 	case *CheckboxElement:
 		return e.id
-	case *SelectElement:
-		return e.id
+	case selectLowerable:
+		return e.selectID()
 	case *SliderElement:
 		return e.id
 	case *RangeSliderElement:

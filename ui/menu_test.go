@@ -62,7 +62,13 @@ func (v *menuView) Render(cx *Cx) Element {
 		Child(canvas).
 		Child(Button("more", "More").Menu(v.items(cx)...)).
 		Child(Button("other", "Other").OnClick(func(cx *Cx) { v.log = append(v.log, "other") })).
-		Child(Select("sel", []string{"a", "b"}, v.sel).OnChange(func(cx *Cx, i int) { v.sel = i })).
+		Child(SelectStrings("sel", []string{"a", "b"}).SelectedKey([]string{"a", "b"}[v.sel]).OnSelect(func(cx *Cx, _ string, item string) {
+			if item == "b" {
+				v.sel = 1
+			} else {
+				v.sel = 0
+			}
+		})).
 		Child(TextField("name", v.name).OnChange(func(_ *Cx, s string) { v.name = s })).
 		Child(editor)
 	if v.modal {

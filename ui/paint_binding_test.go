@@ -57,7 +57,7 @@ func TestPaintBindingAll32ElementMethods(t *testing.T) {
 	SearchField("sf", textVal).OnChange(func(_ *Cx, s string) { textVal = s }).BackgroundFrom(&c).BorderColorFrom(&c).TextColorFrom(&c).OpacityFrom(&f).ScaleEffectFrom(&f).RotationEffectFrom(&f).PaintStyle(ps)
 	TextArea("ta", textVal).OnChange(func(_ *Cx, s string) { textVal = s }).BackgroundFrom(&c).BorderColorFrom(&c).TextColorFrom(&c).OpacityFrom(&f).ScaleEffectFrom(&f).RotationEffectFrom(&f).PaintStyle(ps)
 	Editor("ed", textVal).OnChange(func(_ *Cx, s string) { textVal = s }).BackgroundFrom(&c).BorderColorFrom(&c).TextColorFrom(&c).OpacityFrom(&f).ScaleEffectFrom(&f).RotationEffectFrom(&f).PaintStyle(ps)
-	Select("sel", comboOpts, selectedIdx).BackgroundFrom(&c).BorderColorFrom(&c).TextColorFrom(&c).OpacityFrom(&f).ScaleEffectFrom(&f).RotationEffectFrom(&f).PaintStyle(ps)
+	SelectStrings("sel", comboOpts).SelectedKey(comboOpts[selectedIdx]).BackgroundFrom(&c).BorderColorFrom(&c).TextColorFrom(&c).OpacityFrom(&f).ScaleEffectFrom(&f).RotationEffectFrom(&f).PaintStyle(ps)
 	Image(img).BackgroundFrom(&c).BorderColorFrom(&c).TextColorFrom(&c).OpacityFrom(&f).ScaleEffectFrom(&f).RotationEffectFrom(&f).PaintStyle(ps)
 	Icon(IconSearch).BackgroundFrom(&c).BorderColorFrom(&c).TextColorFrom(&c).OpacityFrom(&f).ScaleEffectFrom(&f).RotationEffectFrom(&f).PaintStyle(ps)
 	Radio("r", 1).BackgroundFrom(&c).BorderColorFrom(&c).TextColorFrom(&c).OpacityFrom(&f).ScaleEffectFrom(&f).RotationEffectFrom(&f).PaintStyle(ps)

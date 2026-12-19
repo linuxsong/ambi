@@ -9,6 +9,7 @@ import (
 	"go/types"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -171,7 +172,7 @@ var incrementalBuilderStateAccess = map[string]string{
 	"select.go:lowerSelect:b.w.state(full)":                "Select dispatch disables reuse before reading open, search state or retaining its handlers.",
 	"numberfield.go:lowerFrame:b.w.state(full)":            "frameLowerable dispatch disables reuse before reading the edit text.",
 	"split.go:lowerFrame:b.w.state(full)":                  "frameLowerable dispatch disables reuse before reading split drag state.",
-	"table.go:lowerTable:b.w.state(id)":                    "tableLowerable dispatch disables reuse before reading column widths, order, visibility, and pins.",
+	"table_columns.go:tableStateFor:b.w.state(id)":         "tableLowerable dispatch disables reuse before reading column widths, order, visibility, and pins.",
 	"tabs.go:revealTab:b.w.state(bar.id)":                  "Tabs dispatch disables reuse before reading tabs reveal state.",
 	"incremental_views.go:readState:b.w.state(id)":         "The dependency-registration wrapper itself must reach runtime state.",
 	"listrows.go:measureRows:b.w.states[l.id]":             "Post-layout measurement consumes List state; List construction is never reused.",
@@ -455,18 +456,21 @@ func builderRuntimeSelector(sel *ast.SelectorExpr, name string, builders map[str
 }
 
 func TestIncrementalStatefulLoweringsRejectReuse(t *testing.T) {
-	for _, kind := range []string{"select", "split", "table", "tabs", "rows", "deco"} {
+	for _, kind := range []string{"select", "split", "table", "treetable", "tabs", "rows", "deco"} {
 		t.Run(kind, func(t *testing.T) {
 			value, builds, stableBuilds := "editor text", 0, 0
 			affected := newView(func(cx *Cx) Element {
 				var el Element
 				switch kind {
 				case "select":
-					el = Select("widget", []string{"A", "B"}, 0)
+					el = SelectStrings("widget", []string{"A", "B"}).SelectedKey("A")
 				case "split":
 					el = Split("widget", Pane("a", Text("A")).Size(80), Pane("b", Text("B"))).Height(40)
 				case "table":
 					el = Table("widget", Slice([]string{"row"}, func(s string) string { return s }),
+						TextCol("name", "Name", func(s string) string { return s }).Width(100)).Height(80)
+				case "treetable":
+					el = TreeTable("widget", TreeOf([]string{"row"}, func(s string) string { return s }, func(string) []string { return nil }),
 						TextCol("name", "Name", func(s string) string { return s }).Width(100)).Height(80)
 				case "tabs":
 					el = Tabs("widget", "a").Tab("a", "A").Tab("b", "B")
@@ -555,8 +559,9 @@ func TestIncrementalAnimationStateConditionalReuse(t *testing.T) {
 func TestIncrementalDirectStateConsumersWithReusableSibling(t *testing.T) {
 	selected, position, stableBuilds := 0, float32(80), 0
 	selectView := newView(func(cx *Cx) Element {
-		return Select("select", []string{"A", "B"}, selected).
-			OnChange(func(cx *Cx, index int) { selected = index })
+		opts := []string{"A", "B"}
+		return SelectStrings("select", opts).SelectedKey(opts[selected]).
+			OnSelect(func(cx *Cx, _ string, item string) { selected = slices.Index(opts, item) })
 	})
 	splitView := newView(func(cx *Cx) Element {
 		return Split("split",
@@ -584,7 +589,11 @@ func TestIncrementalDirectStateConsumersWithReusableSibling(t *testing.T) {
 	if err := h.Click("select"); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Click("select/options/opt1"); err != nil {
+	opts := h.Find("select/options")
+	if opts == nil || len(opts.Children) < 2 {
+		t.Fatal("select did not open")
+	}
+	if err := h.Click(opts.Children[1].ID); err != nil {
 		t.Fatal(err)
 	}
 	if selected != 1 {

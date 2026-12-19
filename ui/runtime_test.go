@@ -805,7 +805,9 @@ func TestSelectPopoverAndDismiss(t *testing.T) {
 	sel := 0
 	v := newView(func(cx *Cx) Element {
 		return Div().ID("root").Column().Gap(8).Padding(10).
-			Child(Select("prio", options, sel).Width(120).OnChange(func(cx *Cx, i int) { sel = i })).
+			Child(SelectStrings("prio", options).SelectedKey(options[sel]).Width(120).OnSelect(func(cx *Cx, _ string, item string) {
+				sel = slices.Index(options, item)
+			})).
 			Child(Button("other", "Other").OnClick(func(cx *Cx) {}))
 	})
 	h := headless(t, v)
@@ -815,15 +817,16 @@ func TestSelectPopoverAndDismiss(t *testing.T) {
 	if err := h.Click("root/prio"); err != nil {
 		t.Fatal(err)
 	}
-	opt := h.Find("root/prio/options/opt2")
-	if opt == nil {
+	optsNode := h.Find("root/prio/options")
+	if optsNode == nil || len(optsNode.Children) != 3 {
 		t.Fatal("options not shown")
 	}
+	opt := optsNode.Children[2]
 	// The popover is above the other button (layer) and at least as wide as the select.
 	if opt.Bounds[2] < 118 {
 		t.Fatalf("option width %v", opt.Bounds[2])
 	}
-	if err := h.Click("root/prio/options/opt2"); err != nil {
+	if err := h.Click(opt.ID); err != nil {
 		t.Fatal(err)
 	}
 	if sel != 2 || h.Find("root/prio/options") != nil || h.Find("root/prio").Value != "High" {
@@ -1160,7 +1163,9 @@ func TestMissingIDSuggestsScopedPath(t *testing.T) {
 }
 
 func TestSelectListsOptions(t *testing.T) {
-	v := newView(func(cx *Cx) Element { return Div().ID("r").Child(Select("s", []string{"A", "B"}, 1)) })
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("r").Child(SelectStrings("s", []string{"A", "B"}).SelectedKey("B"))
+	})
 	h := headless(t, v)
 	n := h.Find("r/s")
 	if n == nil || strings.Join(n.Options, ",") != "A,B" || n.Value != "B" {

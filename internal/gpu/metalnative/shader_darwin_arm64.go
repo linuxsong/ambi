@@ -97,7 +97,8 @@ func resolveAmbiBindings(vertexEntry, fragmentEntry string) ([]metalBindingTarge
 	case (vertexEntry == "vs_quad" && fragmentEntry == "fs_quad") ||
 		(vertexEntry == "vs_shadow" && fragmentEntry == "fs_shadow"):
 		return []metalBindingTarget{viewport, maskTex}, true
-	case vertexEntry == "vs_glyph" && fragmentEntry == "fs_glyph":
+	case (vertexEntry == "vs_glyph" && fragmentEntry == "fs_glyph") ||
+		(vertexEntry == "vs_grad_mask" && fragmentEntry == "fs_grad_mask"):
 		return []metalBindingTarget{viewport, maskTex, glyphTex}, true
 	case vertexEntry == "vs_glyph" && fragmentEntry == "fs_atlas":
 		return []metalBindingTarget{viewport, glyphTex}, true

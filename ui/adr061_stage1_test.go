@@ -263,7 +263,7 @@ func TestADR061Stage1OrthogonalInvalidAllControls(t *testing.T) {
 			Combobox("cb", cb, []string{"a", "b"}).OnChange(func(_ *Cx, s string) { cb = s }).Label("CB").Invalid(invalidFlag),
 			DateField("df", dv).Label("DF").Invalid(invalidFlag),
 			TimeField("tmf", tv).Label("TMF").Invalid(invalidFlag),
-			Select("sel", []string{"One", "Two"}, sel).Label("SEL").Invalid(invalidFlag),
+			SelectStrings("sel", []string{"One", "Two"}).SelectedKey([]string{"One", "Two"}[sel]).Label("SEL").Invalid(invalidFlag),
 			Checkbox("chk", chk).Text("Agree").Invalid(invalidFlag),
 			Checkbox("sw", sw).Switch().Text("Wifi").Invalid(invalidFlag),
 			RadioGroup("rg", rg).Label("RG").Invalid(invalidFlag).Child(
@@ -343,11 +343,11 @@ func TestADR061Stage1InvalidVisualsFocusAndBorderOverride(t *testing.T) {
 			Combobox("cb", cb, []string{"a"}).OnChange(func(_ *Cx, s string) { cb = s }).Label("CB").Invalid(true),
 			DateField("df", dv).Label("DF").Invalid(true),
 			TimeField("tmf", tv).Label("TMF").Invalid(true),
-			Select("sel", []string{"One"}, 0).Label("SEL").Invalid(true),
+			SelectStrings("sel", []string{"One"}).SelectedKey("One").Label("SEL").Invalid(true),
 
 			// Explicit border colors must beat invalid defaults (including DateField/TimeField).
 			TextField("tf-ov", tf).OnChange(func(_ *Cx, s string) { tf = s }).Label("TFOV").Invalid(true).BorderColor(customBorder),
-			Select("sel-ov", []string{"One"}, 0).Label("SELOV").Invalid(true).BorderColor(customBorder),
+			SelectStrings("sel-ov", []string{"One"}).SelectedKey("One").Label("SELOV").Invalid(true).BorderColor(customBorder),
 			DateField("df-ov", dv).Label("DFOV").Invalid(true).BorderColor(customBorder),
 			TimeField("tmf-ov", tv).Label("TMFOV").Invalid(true).BorderColor(customBorder),
 

@@ -566,7 +566,7 @@ func (p *trayPanel) handleFitResize(targetH float32) bool {
 	if p.fitBurstCount >= trayPanelFitMaxResizesPerBurst {
 		p.fitOscillationLocked = true
 		err := errors.New("ui: tray panel FitContent height did not stabilize; keeping current height")
-		if w.building || w.interPass != nil || w.producingFrame {
+		if w.building || w.interPass != nil || w.inProduceFrame() {
 			w.deferError(err)
 		} else {
 			w.app.reportError(err)
@@ -718,7 +718,7 @@ func (p *trayPanel) withTransition(fn func()) {
 			// Only settle pending global Derived when the panel has finished
 			// closing into frozen idle outside any input/frame/commit phase.
 			if w.frozenTrayPanel() && p.pendingClose == nil &&
-				!w.inInputDispatch() && !w.producingFrame && !w.building &&
+				!w.inInputDispatch() && !w.inProduceFrame() && !w.building &&
 				w.commitPhase == phaseIdle &&
 				w.app != nil && w.app.values != nil && w.app.values.hasPendingDerived() {
 				w.stabilizeDerived()
@@ -1207,7 +1207,7 @@ func (w *windowRuntime) freezeTrayPanelScheduling() {
 	w.app.reconcileAnimatedWakes()
 	w.stopOcclusionRetries()
 	if w.plat != nil && w.lastTextInput.active {
-		w.plat.SetTextInput(nil)
+		w.setPlatTextInput(nil)
 		w.lastTextInput = textInputSyncState{}
 	}
 	w.needsFrame = false

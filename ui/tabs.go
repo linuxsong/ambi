@@ -505,7 +505,7 @@ type tabCloseRecord struct {
 // nothing changes; a bar that still has an enabled tab keeps the focus;
 // otherwise the focus moves to the next focus stop after the bar, else the
 // one before it, else nowhere.
-func (w *windowRuntime) commitTabClose(prev, f *frame, r tabCloseRecord, hostIMEs *[]pendingHostIME) {
+func (w *windowRuntime) commitTabClose(prev, f *frame, r tabCloseRecord) {
 	if w.focus != r.tabsID {
 		return
 	}
@@ -521,7 +521,7 @@ func (w *windowRuntime) commitTabClose(prev, f *frame, r tabCloseRecord, hostIME
 		// The modal or popover holding the bar closed: dropping the focus
 		// lets commitModalFocus or commitPopoverFocus return it to the
 		// element that opened the layer.
-		w.endHostCompositionTo(w.focus, hostIMEs)
+		w.endHostComposition(w.focus)
 		w.setFocusID("")
 		w.clearComposition()
 		w.markDirty()
@@ -584,7 +584,7 @@ func (w *windowRuntime) commitTabClose(prev, f *frame, r tabCloseRecord, hostIME
 	if next == w.focus {
 		return
 	}
-	w.endHostCompositionTo(w.focus, hostIMEs)
+	w.endHostComposition(w.focus)
 	w.setFocusID(next)
 	w.clearComposition()
 	w.focusVisible = next != ""

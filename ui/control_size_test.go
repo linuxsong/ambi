@@ -31,7 +31,7 @@ func TestControlDefaultMinimums(t *testing.T) {
 		{"text-area", func(id string) styledControl {
 			return TextArea(id, value).OnChange(func(_ *Cx, s string) { value = s })
 		}, 60, 0},
-		{"select", func(id string) styledControl { return Select(id, []string{"One"}, 0) }, 80, 0},
+		{"select", func(id string) styledControl { return SelectStrings(id, []string{"One"}).SelectedKey("One") }, 80, 0},
 	}
 	type sizing struct {
 		name                string

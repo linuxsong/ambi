@@ -203,16 +203,16 @@ func (v *sealedHarnessView) Render(cx *Cx) Element {
 func assertScenesEqual(t *testing.T, label string, hEn, hDis *Headless, wantNonEmpty bool) {
 	t.Helper()
 	var enMasks, disMasks int
-	var enImages, disImages int
+	var enGradMasks, disGradMasks int
 	var diff string
 	hEn.do(func() {
 		scEn := hEn.w.presented.scene
 		enMasks = len(scEn.Masks)
-		enImages = len(scEn.Images)
+		enGradMasks = len(scEn.GradMasks)
 		hDis.do(func() {
 			scDis := hDis.w.presented.scene
 			disMasks = len(scDis.Masks)
-			disImages = len(scDis.Images)
+			disGradMasks = len(scDis.GradMasks)
 			if scEn.Width != scDis.Width || scEn.Height != scDis.Height || scEn.Clear != scDis.Clear {
 				diff = fmt.Sprintf("scene header mismatch: (%dx%d,%v) vs (%dx%d,%v)", scEn.Width, scEn.Height, scEn.Clear, scDis.Width, scDis.Height, scDis.Clear)
 				return
@@ -260,6 +260,20 @@ func assertScenesEqual(t *testing.T, label string, hEn, hDis *Headless, wantNonE
 					return
 				}
 			}
+			if len(scEn.GradMasks) != len(scDis.GradMasks) {
+				diff = fmt.Sprintf("gradMask count %d vs %d", len(scEn.GradMasks), len(scDis.GradMasks))
+				return
+			}
+			for i := range scEn.GradMasks {
+				a, b := scEn.GradMasks[i], scDis.GradMasks[i]
+				if a.X != b.X || a.Y != b.Y || a.Key != b.Key ||
+					a.T0 != b.T0 || a.GX != b.GX || a.GY != b.GY || a.Opacity != b.Opacity ||
+					a.C0 != b.C0 || a.C1 != b.C1 ||
+					a.Src.Rect != b.Src.Rect || !bytes.Equal(a.Src.Pix, b.Src.Pix) {
+					diff = fmt.Sprintf("gradMask[%d] mismatch: key=(%#x vs %#x) pos=((%v,%v) vs (%v,%v))", i, a.Key, b.Key, a.X, a.Y, b.X, b.Y)
+					return
+				}
+			}
 			if len(scEn.Images) != len(scDis.Images) {
 				diff = fmt.Sprintf("image count %d vs %d", len(scEn.Images), len(scDis.Images))
 				return
@@ -276,11 +290,11 @@ func assertScenesEqual(t *testing.T, label string, hEn, hDis *Headless, wantNonE
 	if diff != "" {
 		t.Fatalf("%s: %s", label, diff)
 	}
-	if wantNonEmpty && (enMasks == 0 || enImages == 0 || disMasks == 0 || disImages == 0) {
-		t.Fatalf("%s: expected non-zero path masks and images: en=(%d,%d) dis=(%d,%d)", label, enMasks, enImages, disMasks, disImages)
+	if wantNonEmpty && (enMasks == 0 || enGradMasks == 0 || disMasks == 0 || disGradMasks == 0) {
+		t.Fatalf("%s: expected non-zero path masks and gradMasks: en=(%d,%d) dis=(%d,%d)", label, enMasks, enGradMasks, disMasks, disGradMasks)
 	}
-	if !wantNonEmpty && (enMasks != 0 || enImages != 0 || disMasks != 0 || disImages != 0) {
-		t.Fatalf("%s: expected fully culled offscreen path (0,0), got en=(%d,%d) dis=(%d,%d)", label, enMasks, enImages, disMasks, disImages)
+	if !wantNonEmpty && (enMasks != 0 || enGradMasks != 0 || disMasks != 0 || disGradMasks != 0) {
+		t.Fatalf("%s: expected fully culled offscreen path (0,0), got en=(%d,%d) dis=(%d,%d)", label, enMasks, enGradMasks, disMasks, disGradMasks)
 	}
 }
 
@@ -792,12 +806,38 @@ func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 			vEn.rounded, vDis.rounded = true, true
 			hEn.Run(func(a *App) { a.SetTheme(LightTheme()) })
 			hDis.Run(func(a *App) { a.SetTheme(LightTheme()) })
+			gradSpanHeight := func(sc *scene.Scene) float32 {
+				var clip scene.Rect
+				minY, maxY := float32(math.Inf(1)), float32(math.Inf(-1))
+				for _, cmd := range sc.Cmds {
+					switch cmd.Kind {
+					case scene.CmdClip:
+						clip = sc.Clips[cmd.Start].Rect
+					case scene.CmdGradMasks:
+						for _, gm := range sc.GradMasks[cmd.Start:cmd.End] {
+							if gm.Src == nil {
+								continue
+							}
+							r := (scene.Rect{X: gm.X, Y: gm.Y, W: float32(gm.Src.Rect.Dx()), H: float32(gm.Src.Rect.Dy())}).Intersect(clip)
+							if r.Empty() {
+								continue
+							}
+							minY = min(minY, r.Y)
+							maxY = max(maxY, r.Y+r.H)
+						}
+					}
+				}
+				if minY > maxY {
+					return 0
+				}
+				return maxY - minY
+			}
 			var fullGradH float32
 			hEn.do(func() {
-				if len(hEn.w.presented.scene.Images) != 1 {
-					t.Fatalf("expected 1 gradient image before partial clip, got %d", len(hEn.w.presented.scene.Images))
+				if len(hEn.w.presented.scene.GradMasks) == 0 {
+					t.Fatalf("expected tiled gradient masks before partial clip, got 0")
 				}
-				fullGradH = hEn.w.presented.scene.Images[0].Bounds.H
+				fullGradH = gradSpanHeight(hEn.w.presented.scene)
 			})
 			for _, step := range []struct {
 				name     string
@@ -822,13 +862,13 @@ func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 				if step.name == "rounded_partial_clip" {
 					var partGradH float32
 					hEn.do(func() {
-						if len(hEn.w.presented.scene.Images) != 1 {
-							t.Fatalf("rounded_partial_clip expected 1 shortened gradient image, got %d", len(hEn.w.presented.scene.Images))
+						if len(hEn.w.presented.scene.GradMasks) == 0 {
+							t.Fatalf("rounded_partial_clip expected tiled gradient masks, got 0")
 						}
-						partGradH = hEn.w.presented.scene.Images[0].Bounds.H
+						partGradH = gradSpanHeight(hEn.w.presented.scene)
 					})
 					if !(partGradH > 0 && partGradH < fullGradH) {
-						t.Fatalf("rounded_partial_clip expected shortened gradient height < %v, got %v", fullGradH, partGradH)
+						t.Fatalf("rounded_partial_clip expected shortened visible gradient height < %v, got %v", fullGradH, partGradH)
 					}
 					partAfter := uibridge.WindowDerivedCacheStats(hEn)
 					if partAfter.BoundsHits <= partBefore.BoundsHits ||

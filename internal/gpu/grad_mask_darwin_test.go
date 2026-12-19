@@ -17,10 +17,10 @@ func TestGradMaskRenderMetalAndCrossBackend(t *testing.T) {
 			mUnbatched := renderWithBatchMode(t, metalCtx, tc.sc, true)
 			assertImagesByteEqual(t, fmt.Sprintf("metal %s batched vs unbatched", tc.name), mBatched, mUnbatched)
 			if tc.ref != nil {
-				assertChannelMaxDiff(t, fmt.Sprintf("metal %s vs cpu", tc.name), mBatched, tc.ref, 1)
+				assertGradMaskChannelMaxDiff(t, fmt.Sprintf("metal %s vs cpu", tc.name), mBatched, tc.ref, 1)
 			}
 			wBatched := renderWithBatchMode(t, wgpuCtx, tc.sc, false)
-			assertChannelMaxDiff(t, fmt.Sprintf("metal vs wgpu %s", tc.name), mBatched, wBatched, 1)
+			assertGradMaskChannelMaxDiff(t, fmt.Sprintf("metal vs wgpu %s", tc.name), mBatched, wBatched, 1)
 		})
 	}
 }

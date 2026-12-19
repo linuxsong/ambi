@@ -1295,6 +1295,7 @@ func (p *Painter) draw(o *paint.Operation) {
 	}
 	plan := paint.LinearGradientTilePlan(o.Paint.Gradient)
 	switch plan.Kind {
+	case paint.LinearGradientTileFallback:
 	case paint.LinearGradientTileSkip:
 		return
 	case paint.LinearGradientTileSolid:

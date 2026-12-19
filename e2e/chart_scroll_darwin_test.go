@@ -534,8 +534,8 @@ func runDarwinChartScrollChild() error {
 				maxY          float32
 				maxScrollY    float32
 				events        int
-				tileRasters   uint64
-				gradRasters   uint64
+				tileRasters   int
+				gradRasters   int
 				p95           time.Duration
 			}
 			results := make([]phaseResult, 0, len(specs))

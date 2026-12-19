@@ -169,25 +169,25 @@ type Context struct {
 	maskCache              maskCache
 
 	// Per-frame scratch, reused to avoid allocations.
-	quadData     []quadInstance
-	glyphData    []glyphInstance
-	shadowData   []shadowInstance
-	imageData    []imageInstance
-	imageRefs    []imageRef         // texture and filter of each imageData instance
-	imageGroups  []webgpu.BindGroup // @group(1) bind group of each imageData instance
+	quadData       []quadInstance
+	glyphData      []glyphInstance
+	shadowData     []shadowInstance
+	imageData      []imageInstance
+	imageRefs      []imageRef         // texture and filter of each imageData instance
+	imageGroups    []webgpu.BindGroup // @group(1) bind group of each imageData instance
 	maskData       []glyphInstance
 	maskRefs       []*maskPage        // page of each maskData instance
 	maskGroups     []webgpu.BindGroup // @group(1) bind group of each maskData instance
 	gradMaskData   []gradMaskInstance
-	gradMaskRefs   []*maskPage        // page of each gradMaskData instance
-	gradMaskGroups []webgpu.BindGroup // @group(1) bind group of each gradMaskData instance
-	clipMasks    []clipMaskGPU            // the frame's clip mask table; see clip.go
-	clipMaskData []float32                // staging floats uploaded into maskTex
-	clipElems    []clipElement            // clip chains selected in the open targets
-	clipNodes    map[clipNodeKey]int32    // clipMasks entry of each (target, mask, parent)
-	clipChains   map[clipChainKey]float32 // chain index of each (target, head, kept masks)
-	ranges       []cmdRange
-	batch        batcher
+	gradMaskRefs   []*maskPage              // page of each gradMaskData instance
+	gradMaskGroups []webgpu.BindGroup       // @group(1) bind group of each gradMaskData instance
+	clipMasks      []clipMaskGPU            // the frame's clip mask table; see clip.go
+	clipMaskData   []float32                // staging floats uploaded into maskTex
+	clipElems      []clipElement            // clip chains selected in the open targets
+	clipNodes      map[clipNodeKey]int32    // clipMasks entry of each (target, mask, parent)
+	clipChains     map[clipChainKey]float32 // chain index of each (target, head, kept masks)
+	ranges         []cmdRange
+	batch          batcher
 
 	// Compositing layers; see layer.go.
 	layerPlans  []layerPlan // placement of each scene layer

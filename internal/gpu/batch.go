@@ -127,10 +127,10 @@ type batcher struct {
 	drawBatches []drawBatch
 	batchGroups []webgpu.BindGroup
 
-	sortedQuadData   []quadInstance
-	sortedGlyphData  []glyphInstance
-	sortedShadowData []shadowInstance
-	sortedImageData  []imageInstance
+	sortedQuadData     []quadInstance
+	sortedGlyphData    []glyphInstance
+	sortedShadowData   []shadowInstance
+	sortedImageData    []imageInstance
 	sortedMaskData     []glyphInstance
 	sortedGradMaskData []gradMaskInstance
 	sortedLayerData    []layerInstance
@@ -476,13 +476,13 @@ func (b *batcher) compact(c *Context) {
 	}
 
 	rawLens := [batchKindCount]uint32{
-		batchQuad:   uint32(len(c.quadData)),
-		batchShadow: uint32(len(c.shadowData)),
-		batchGlyph:  uint32(len(c.glyphData)),
+		batchQuad:     uint32(len(c.quadData)),
+		batchShadow:   uint32(len(c.shadowData)),
+		batchGlyph:    uint32(len(c.glyphData)),
 		batchMask:     uint32(len(c.maskData)),
 		batchGradMask: uint32(len(c.gradMaskData)),
 		batchImage:    uint32(len(c.imageData)),
-		batchLayer:  uint32(len(c.layerData)),
+		batchLayer:    uint32(len(c.layerData)),
 	}
 
 	var zeroCopy [batchKindCount]bool

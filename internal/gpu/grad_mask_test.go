@@ -179,6 +179,28 @@ func assertImagesByteEqual(t *testing.T, label string, got, want *image.RGBA) {
 	}
 }
 
+func assertGradMaskChannelMaxDiff(t *testing.T, label string, got, want *image.RGBA, maxTol int) {
+	t.Helper()
+	if got.Bounds() != want.Bounds() {
+		t.Fatalf("%s bounds mismatch: got=%v want=%v", label, got.Bounds(), want.Bounds())
+	}
+	abs := func(v int) int {
+		if v < 0 {
+			return -v
+		}
+		return v
+	}
+	b := got.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			a, w := got.RGBAAt(x, y), want.RGBAAt(x, y)
+			if max(abs(int(a.R)-int(w.R)), abs(int(a.G)-int(w.G)), abs(int(a.B)-int(w.B)), abs(int(a.A)-int(w.A))) > maxTol {
+				t.Fatalf("%s channel diff > %d at (%d,%d): got=%v want=%v", label, maxTol, x, y, a, w)
+			}
+		}
+	}
+}
+
 func TestGradMaskPipelineStrictAndRetrySafety(t *testing.T) {
 	if gradMaskStride != 80 || unsafe.Sizeof(gradMaskInstance{}) != 80 {
 		t.Fatalf("gradMaskStride = %d, want 80", gradMaskStride)
@@ -265,7 +287,7 @@ func TestGradMaskRenderWGPU(t *testing.T) {
 			unbatched := renderWithBatchMode(t, c, tc.sc, true)
 			assertImagesByteEqual(t, fmt.Sprintf("wgpu %s batched vs unbatched", tc.name), batched, unbatched)
 			if tc.ref != nil {
-				assertChannelMaxDiff(t, fmt.Sprintf("wgpu %s vs cpu", tc.name), batched, tc.ref, 1)
+				assertGradMaskChannelMaxDiff(t, fmt.Sprintf("wgpu %s vs cpu", tc.name), batched, tc.ref, 1)
 			}
 		})
 	}

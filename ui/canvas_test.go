@@ -776,8 +776,7 @@ func shadeGradMaskPixel(gm scene.GradMask, lx, ly int) (r, g, b, a uint8, ok boo
 }
 
 func gradMaskColorAt(masks []scene.GradMask, px, py int) (r, g, b, a uint8, ok bool) {
-	for i := len(masks) - 1; i >= 0; i-- {
-		gm := masks[i]
+	for _, gm := range slices.Backward(masks) {
 		if gm.Src == nil {
 			continue
 		}
@@ -790,11 +789,12 @@ func gradMaskColorAt(masks []scene.GradMask, px, py int) (r, g, b, a uint8, ok b
 	return 0, 0, 0, 0, false
 }
 
-func rasterColorAt(sc *scene.Scene, px, py int) (r, g, b, a uint8, ok bool) {
-	if r, g, b, a, ok := gradMaskColorAt(sc.GradMasks, px, py); ok {
-		return r, g, b, a, true
+func rasterColorAt(sc *scene.Scene, px, py int) (r, b, a uint8, ok bool) {
+	if r, _, b, a, ok := gradMaskColorAt(sc.GradMasks, px, py); ok {
+		return r, b, a, true
 	}
-	return imageColorAt(sc.Images, px, py)
+	r, _, b, a, ok = imageColorAt(sc.Images, px, py)
+	return r, b, a, ok
 }
 
 func TestCanvasRotatedSquareDot(t *testing.T) {
@@ -2237,8 +2237,8 @@ func TestCanvasR2HighAspectPartialRoundAndFlatEllipse(t *testing.T) {
 			h := NewHeadless(v, HeadlessOptions{Width: 64, Height: 64})
 			defer h.Close()
 			sc := sceneOf(h)
-			rTop, _, bTop, aTop, okTop := rasterColorAt(sc, 32, 8)
-			rBot, _, bBot, aBot, okBot := rasterColorAt(sc, 32, 56)
+			rTop, bTop, aTop, okTop := rasterColorAt(sc, 32, 8)
+			rBot, bBot, aBot, okBot := rasterColorAt(sc, 32, 56)
 			if !okTop || !okBot || aTop != 255 || aBot != 255 || rTop <= 150 || bTop >= 100 || bBot <= 150 || rBot >= 100 {
 				t.Fatalf("%s high-aspect gradient failed: (32,8)=(%d,*,%d,%d ok=%v) (32,56)=(%d,*,%d,%d ok=%v)",
 					tc.name, rTop, bTop, aTop, okTop, rBot, bBot, aBot, okBot)

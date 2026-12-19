@@ -436,7 +436,7 @@ func TestPopGroupPreservesLayerForGradMaskDuringExit(t *testing.T) {
 			var sc scene.Scene
 			sc.Reset(64, 64, scene.Color{})
 			b := &builder{scale: 1, exitDepth: 1, groupAlpha: 1}
-			n := &node{nodeFrame: nodeFrame{bounds: Rect{0, 0, 32, 32}}}
+			n := &node{bounds: Rect{0, 0, 32, 32}}
 			saved := b.pushGroup(&sc, n, &Style{}, 0.5, 1, 0)
 			if tc.addQuad {
 				sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 0, Y: 0, W: 8, H: 8}, Fill: scene.Color{R: 1, A: 1}})

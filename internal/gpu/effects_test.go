@@ -295,8 +295,8 @@ func TestRenderDeepNestedRoundedClips(t *testing.T) {
 		sc.PopClip()
 
 		img := render(t, c, &sc, nil)
-		if c.maskTexHeight < 2 {
-			t.Fatalf("maskTexHeight = %d, want >= 2 after >%d clip masks", c.maskTexHeight, clipMasksPerRow)
+		if s := c.activeSlot(); s.maskTexHeight < 2 {
+			t.Fatalf("maskTexHeight = %d, want >= 2 after >%d clip masks", s.maskTexHeight, clipMasksPerRow)
 		}
 		expect(t, img, 0, map[[2]int]color.RGBA{
 			{48, 48}: W, {80, 16}: W, {16, 80}: W,

@@ -507,44 +507,47 @@ func (c *Context) samplerFor(nearest bool) (webgpu.Sampler, error) {
 	return ic.sampler, nil
 }
 
-// slotOffset is the offset of the viewport of the pass in c.layerViews.
+// slotOffset is the offset of the viewport of the pass in the active slot's layerViews.
 func slotOffset(pass uint16) uint64 { return uint64(pass-1) * layerSlotSize }
 
 // slotGroup0 returns the shared @group(0) bind group of page pass pass.
 func (c *Context) slotGroup0(pass uint16) (webgpu.BindGroup, error) {
-	if c.slotBuffer != c.layerViews.buffer {
-		c.releaseSlots()
-		c.slotBuffer = c.layerViews.buffer
+	s := c.activeSlot()
+	if s.slotBuffer != s.layerViews.buffer {
+		s.releaseSlots(c)
+		s.slotBuffer = s.layerViews.buffer
 	}
-	for len(c.slots) < int(pass) {
-		c.slots = append(c.slots, slotGroup{})
+	for len(s.slots) < int(pass) {
+		s.slots = append(s.slots, slotGroup{})
 	}
-	s := &c.slots[pass-1]
-	if s.group == 0 || s.maskGen != c.maskTexGen {
-		g, err := c.sharedBindGroup0(c.layerViews.buffer, slotOffset(pass))
+	sg := &s.slots[pass-1]
+	if sg.group == 0 || sg.maskGen != s.maskTexGen {
+		g, err := c.sharedBindGroup0(s, s.layerViews.buffer, slotOffset(pass))
 		if err != nil {
 			return 0, err
 		}
-		if s.group != 0 {
-			c.draw.ReleaseBindGroup(s.group)
+		if sg.group != 0 {
+			c.draw.ReleaseBindGroup(sg.group)
 		}
-		s.group, s.maskGen = g, c.maskTexGen
+		sg.group, sg.maskGen = g, s.maskTexGen
 	}
-	return s.group, nil
+	return sg.group, nil
 }
 
-func (c *Context) releaseSlots() {
-	for _, s := range c.slots {
-		if s.group != 0 {
-			c.draw.ReleaseBindGroup(s.group)
+func (s *frameUploadSlot) releaseSlots(c *Context) {
+	for _, sg := range s.slots {
+		if sg.group != 0 {
+			c.draw.ReleaseBindGroup(sg.group)
 		}
 	}
-	c.slots = c.slots[:0]
+	s.slots = s.slots[:0]
+	s.slotBuffer = 0
 }
 
 // prepareLayers assigns page textures, ensures the layer viewport buffer and
 // creates shared @group(0) bind groups without issuing queue writes yet.
 func (c *Context) prepareLayers(format webgpu.TextureFormat) error {
+	s := c.activeSlot()
 	for i := range c.pages {
 		pg := &c.pages[i]
 		t, err := c.layerTexture(format, pg.width, pg.height)
@@ -554,7 +557,7 @@ func (c *Context) prepareLayers(format webgpu.TextureFormat) error {
 		pg.tex = t
 	}
 	c.trimLayerBudget()
-	if err := c.layerViews.ensure(c, uint64(len(c.pages))*layerSlotSize); err != nil {
+	if err := s.layerViews.ensure(c, uint64(len(c.pages))*layerSlotSize); err != nil {
 		return err
 	}
 	// Each slot's viewport is the size of the page texture it draws into.
@@ -576,7 +579,8 @@ func (c *Context) prepareLayers(format webgpu.TextureFormat) error {
 }
 
 func (c *Context) uploadLayerViews() {
-	c.draw.WriteBuffer(c.layerViews.buffer, 0, bytesOf(c.slotData))
+	s := c.activeSlot()
+	c.draw.WriteBuffer(s.layerViews.buffer, 0, bytesOf(c.slotData))
 }
 
 // compositeGroup returns the shared @group(1) bind group compositing page texture t.
@@ -604,5 +608,4 @@ func (c *Context) releaseLayers() {
 		c.releaseLayerTexture(t)
 	}
 	c.layerPool = nil
-	c.layerViews.release(c)
 }

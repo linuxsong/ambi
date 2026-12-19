@@ -64,7 +64,7 @@ func TestDeviceLayerFrameBindings(t *testing.T) {
 		for _, call := range d.Calls {
 			switch call.Method {
 			case "WriteBuffer":
-				if call.Handle != uint64(c.layerViews.buffer) {
+				if call.Handle != uint64(c.activeSlot().layerViews.buffer) {
 					continue
 				}
 				if len(call.Data) != 2*layerSlotSize {
@@ -83,8 +83,8 @@ func TestDeviceLayerFrameBindings(t *testing.T) {
 			case "CreateBindGroup":
 				g := call.Descriptor.(webgpu.BindGroupDescriptor)
 				if g.EntryCount >= 1 && g.Entries[0].Buffer != 0 {
-					if g.EntryCount != 2 || g.Entries[1].TextureView != c.maskTexView {
-						t.Fatalf("frame %d: @group(0) entries = %+v, want buffer + maskTexView %d", iteration, g.Entries[:g.EntryCount], c.maskTexView)
+					if g.EntryCount != 2 || g.Entries[1].TextureView != c.activeSlot().maskTexView {
+						t.Fatalf("frame %d: @group(0) entries = %+v, want buffer + maskTexView %d", iteration, g.Entries[:g.EntryCount], c.activeSlot().maskTexView)
 					}
 					k := group0Key{buffer: g.Entries[0].Buffer, offset: g.Entries[0].Offset}
 					group0[k] = append(group0[k], call.Handle)
@@ -113,11 +113,11 @@ func TestDeviceLayerFrameBindings(t *testing.T) {
 				t.Fatalf("frame 0: created0=%d created1=%d released=%d, want 3/4/0", created0, created1, released)
 			}
 			for _, off := range []uint64{0, layerSlotSize} {
-				if got := len(group0[group0Key{c.layerViews.buffer, off}]); got != 1 {
+				if got := len(group0[group0Key{c.activeSlot().layerViews.buffer, off}]); got != 1 {
 					t.Fatalf("layer slot offset %d created %d groups, want 1", off, got)
 				}
 			}
-			if got := len(group0[group0Key{c.viewport, 0}]); got != 1 {
+			if got := len(group0[group0Key{c.activeSlot().viewport, 0}]); got != 1 {
 				t.Fatalf("main viewport created %d groups, want 1", got)
 			}
 		} else if created0 != 0 || created1 != 0 || released != 0 {
@@ -125,7 +125,7 @@ func TestDeviceLayerFrameBindings(t *testing.T) {
 		}
 		for page := range 2 {
 			pass := passes[1-page]
-			slotKey := group0Key{c.layerViews.buffer, uint64(page) * layerSlotSize}
+			slotKey := group0Key{c.activeSlot().layerViews.buffer, uint64(page) * layerSlotSize}
 			bound0 := used[passGroup{pass: pass, index: 0}]
 			if len(bound0) != 1 {
 				t.Fatalf("frame %d page %d bound @group(0) %d times, want 1", iteration, page, len(bound0))
@@ -147,7 +147,7 @@ func TestDeviceLayerFrameBindings(t *testing.T) {
 		}
 		mainPass := passes[2]
 		bound0 := used[passGroup{pass: mainPass, index: 0}]
-		if len(bound0) != 1 || group0Of[bound0[0]] != (group0Key{c.viewport, 0}) {
+		if len(bound0) != 1 || group0Of[bound0[0]] != (group0Key{c.activeSlot().viewport, 0}) {
 			t.Fatalf("frame %d main pass @group(0) = %v, want single main viewport binding", iteration, bound0)
 		}
 		if h := group1[c.pages[0].tex.view]; h == 0 || !slices.Contains(used[passGroup{pass: mainPass, index: 1}], h) {
@@ -172,7 +172,7 @@ func TestDeviceClipMaskGrowthRebindsGroup0(t *testing.T) {
 	if err := s.Render(&frame, nil); err != nil {
 		t.Fatal(err)
 	}
-	oldView := c.maskTexView
+	oldView := c.activeSlot().maskTexView
 	var oldGroup0 []uint64
 	var oldGroup1 []uint64
 	for _, call := range d.Calls {
@@ -205,7 +205,7 @@ func TestDeviceClipMaskGrowthRebindsGroup0(t *testing.T) {
 	if err := s.Render(&frame, nil); err != nil {
 		t.Fatal(err)
 	}
-	if c.maskTexView == oldView {
+	if c.activeSlot().maskTexView == oldView {
 		t.Fatalf("maskTexView did not grow across >%d masks", clipMasksPerRow)
 	}
 	released := map[uint64]bool{}
@@ -217,8 +217,8 @@ func TestDeviceClipMaskGrowthRebindsGroup0(t *testing.T) {
 		case "CreateBindGroup":
 			g := call.Descriptor.(webgpu.BindGroupDescriptor)
 			if g.EntryCount >= 1 && g.Entries[0].Buffer != 0 {
-				if g.Entries[1].TextureView != c.maskTexView {
-					t.Fatalf("new @group(0) bound view %d, want %d", g.Entries[1].TextureView, c.maskTexView)
+				if g.Entries[1].TextureView != c.activeSlot().maskTexView {
+					t.Fatalf("new @group(0) bound view %d, want %d", g.Entries[1].TextureView, c.activeSlot().maskTexView)
 				}
 				newGroup0++
 			} else if g.EntryCount >= 1 && g.Entries[0].TextureView != 0 {
@@ -303,8 +303,9 @@ func TestDeviceClipMaskGrowthInvalidatesAllFormatsAndIdleSlots(t *testing.T) {
 	}
 
 	var tracked []webgpu.BindGroup
-	tracked = append(tracked, c.mainGroup)
-	for _, sl := range c.slots {
+	slot := c.activeSlot()
+	tracked = append(tracked, slot.mainGroup)
+	for _, sl := range slot.slots {
 		tracked = append(tracked, sl.group)
 	}
 	if len(tracked) != 3 {
@@ -326,9 +327,9 @@ func TestDeviceClipMaskGrowthInvalidatesAllFormatsAndIdleSlots(t *testing.T) {
 	if len(c.pageGroups) != 0 {
 		t.Fatalf("c.pageGroups not cleared on maskTex growth: len=%d", len(c.pageGroups))
 	}
-	if c.mainGroup == tracked[0] || c.mainGen != c.maskTexGen || len(c.slots) != 0 {
+	if slot.mainGroup == tracked[0] || slot.mainGen != slot.maskTexGen || len(slot.slots) != 0 {
 		t.Fatalf("Context retained stale main/slots after resize: main=%d (old %d) gen=%d/%d slots=%d",
-			c.mainGroup, tracked[0], c.mainGen, c.maskTexGen, len(c.slots))
+			slot.mainGroup, tracked[0], slot.mainGen, slot.maskTexGen, len(slot.slots))
 	}
 	released := map[uint64]bool{}
 	for _, call := range d.Calls {
@@ -378,12 +379,13 @@ func TestDeviceClipMaskGrowthFailurePreservesOldBindings(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			oldTex := c.maskTex
-			oldView := c.maskTexView
-			oldH := c.maskTexHeight
-			oldGen := c.maskTexGen
-			oldMain := c.mainGroup
-			oldSlotCount := len(c.slots)
+			slot := c.activeSlot()
+			oldTex := slot.maskTex
+			oldView := slot.maskTexView
+			oldH := slot.maskTexHeight
+			oldGen := slot.maskTexGen
+			oldMain := slot.mainGroup
+			oldSlotCount := len(slot.slots)
 
 			base.Calls = nil
 			fd.failCreateTexture = tc.failTex
@@ -400,13 +402,13 @@ func TestDeviceClipMaskGrowthFailurePreservesOldBindings(t *testing.T) {
 				t.Fatal("expected prepare error on injected clip mask failure")
 			}
 
-			if c.maskTex != oldTex || c.maskTexView != oldView || c.maskTexHeight != oldH || c.maskTexGen != oldGen {
+			if slot.maskTex != oldTex || slot.maskTexView != oldView || slot.maskTexHeight != oldH || slot.maskTexGen != oldGen {
 				t.Fatalf("failed resize corrupted old maskTex state: got (%d,%d,%d,%d) want (%d,%d,%d,%d)",
-					c.maskTex, c.maskTexView, c.maskTexHeight, c.maskTexGen, oldTex, oldView, oldH, oldGen)
+					slot.maskTex, slot.maskTexView, slot.maskTexHeight, slot.maskTexGen, oldTex, oldView, oldH, oldGen)
 			}
-			if c.mainGroup != oldMain || len(c.slots) != oldSlotCount {
+			if slot.mainGroup != oldMain || len(slot.slots) != oldSlotCount {
 				t.Fatalf("failed resize dropped existing bind groups: main=%d/%d slots=%d/%d",
-					c.mainGroup, oldMain, len(c.slots), oldSlotCount)
+					slot.mainGroup, oldMain, len(slot.slots), oldSlotCount)
 			}
 			for _, call := range base.Calls {
 				if call.Method == "ReleaseBindGroup" {
@@ -464,12 +466,13 @@ func TestDeviceClipMaskGrowthFaultHandleReleasedAndPreservesOldBindings(t *testi
 				t.Fatal(err)
 			}
 
-			oldTex := c.maskTex
-			oldView := c.maskTexView
-			oldH := c.maskTexHeight
-			oldGen := c.maskTexGen
-			oldMain := c.mainGroup
-			oldSlotCount := len(c.slots)
+			slot := c.activeSlot()
+			oldTex := slot.maskTex
+			oldView := slot.maskTexView
+			oldH := slot.maskTexHeight
+			oldGen := slot.maskTexGen
+			oldMain := slot.mainGroup
+			oldSlotCount := len(slot.slots)
 
 			d.Calls = nil
 			d.FailCreation = d.Creations + tc.offset
@@ -485,13 +488,13 @@ func TestDeviceClipMaskGrowthFaultHandleReleasedAndPreservesOldBindings(t *testi
 				t.Fatal("expected prepare error when FailCreation injects Fault with non-zero handle")
 			}
 
-			if c.maskTex != oldTex || c.maskTexView != oldView || c.maskTexHeight != oldH || c.maskTexGen != oldGen {
+			if slot.maskTex != oldTex || slot.maskTexView != oldView || slot.maskTexHeight != oldH || slot.maskTexGen != oldGen {
 				t.Fatalf("faulted resize corrupted old maskTex state: got (%d,%d,%d,%d) want (%d,%d,%d,%d)",
-					c.maskTex, c.maskTexView, c.maskTexHeight, c.maskTexGen, oldTex, oldView, oldH, oldGen)
+					slot.maskTex, slot.maskTexView, slot.maskTexHeight, slot.maskTexGen, oldTex, oldView, oldH, oldGen)
 			}
-			if c.mainGroup != oldMain || len(c.slots) != oldSlotCount {
+			if slot.mainGroup != oldMain || len(slot.slots) != oldSlotCount {
 				t.Fatalf("faulted resize dropped old bindings: main=%d/%d slots=%d/%d",
-					c.mainGroup, oldMain, len(c.slots), oldSlotCount)
+					slot.mainGroup, oldMain, len(slot.slots), oldSlotCount)
 			}
 
 			var faultedHandle uint64
@@ -604,7 +607,7 @@ func TestDeviceSharedLayoutsAndRenderPassStateDeduplication(t *testing.T) {
 				vertexBuffers = append(vertexBuffers, lastVBuf)
 			case "Draw":
 				draws++
-				if lastVBuf == uint64(c.glyphs.buffer) {
+				if lastVBuf == uint64(c.activeSlot().glyphs.buffer) {
 					glyphDrawStarts = append(glyphDrawStarts, call.Arguments[3])
 				}
 			}
@@ -629,14 +632,15 @@ func TestDeviceSharedLayoutsAndRenderPassStateDeduplication(t *testing.T) {
 		if setPipelines != 6 || glyphMaskPipelines != 2 {
 			t.Fatalf("SetPipeline count = %d (glyph=%d), want 6 (glyph=2)", setPipelines, glyphMaskPipelines)
 		}
+		slot := c.activeSlot()
 		wantVBufs := []uint64{
-			uint64(c.quads.buffer),
-			uint64(c.glyphs.buffer),
-			uint64(c.quads.buffer),
-			uint64(c.glyphs.buffer),
-			uint64(c.masks.buffer),
-			uint64(c.images.buffer),
-			uint64(c.shadows.buffer),
+			uint64(slot.quads.buffer),
+			uint64(slot.glyphs.buffer),
+			uint64(slot.quads.buffer),
+			uint64(slot.glyphs.buffer),
+			uint64(slot.masks.buffer),
+			uint64(slot.images.buffer),
+			uint64(slot.shadows.buffer),
 		}
 		if !slices.Equal(vertexBuffers, wantVBufs) {
 			t.Fatalf("SetVertexBuffer = %v, want %v", vertexBuffers, wantVBufs)

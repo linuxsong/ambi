@@ -255,12 +255,14 @@ func TestDiscreteInputPatchedControlsAndClosure(t *testing.T) {
 			}
 
 			h.Focus("root/sel")
+			must(t, h.Press("enter"))
 			h.do(func() {
 				sendDiscreteKey(h.w, "down", 0, false)
 				sendDiscreteKey(h.w, "down", 0, false)
+				sendDiscreteKey(h.w, "enter", 0, false)
 			})
-			if sel != 2 || !slices.Equal(selCalls, []int{1, 2}) {
-				t.Fatalf("select down+down: sel=%d calls=%v", sel, selCalls)
+			if sel != 2 || !slices.Equal(selCalls, []int{2}) {
+				t.Fatalf("select down+down+enter: sel=%d calls=%v", sel, selCalls)
 			}
 
 			h.Focus("root/list")
@@ -2216,7 +2218,9 @@ func TestDiscreteInputTable3ObservedRejectedMutations(t *testing.T) {
 
 			h.Focus("root/c1/sel")
 			mustDo(h.Press("down"))
+			mustDo(h.Press("enter"))
 			mustDo(h.Press("down"))
+			mustDo(h.Press("enter"))
 			if !slices.Equal(selCalls, []int{1, 1}) {
 				t.Fatalf("Select across-frame rejected = %v, want [1 1]", selCalls)
 			}
@@ -2283,7 +2287,7 @@ func TestDiscreteInputTable3ObservedRejectedMutations(t *testing.T) {
 			}
 
 			// 2. Same-frame burst when Observed rejects mutation also sees display values.
-			cbCalls, tbCalls, selCalls, listCalls = nil, nil, nil, nil
+			cbCalls, tbCalls, selCalls, taCalls, listCalls = nil, nil, nil, nil, nil
 			sliderCalls, sliderEnds, splitChanges, splitEnds = nil, nil, nil, nil
 			rangeCalls, rangeEnds = nil, nil
 			h.do(func() {
@@ -2293,9 +2297,10 @@ func TestDiscreteInputTable3ObservedRejectedMutations(t *testing.T) {
 				tbPt := elementCenter(t, h.w, "root/c1/tb")
 				sendDiscreteClick(h.w, tbPt)
 				sendDiscreteClick(h.w, tbPt)
-				h.w.setFocus("root/c1/sel", true)
-				sendDiscreteKey(h.w, "down", 0, false)
-				sendDiscreteKey(h.w, "down", 0, false)
+				h.w.typed = typeahead{}
+				h.w.setFocus("root/c1/ta", true)
+				h.w.key(platform.KeyEvent{Down: true, Key: "a", Text: "a"})
+				h.w.key(platform.KeyEvent{Down: true, Key: "a", Text: "a"})
 				h.w.setFocus("root/c2/sl", true)
 				sendDiscreteKey(h.w, "right", 0, false)
 				sendDiscreteKey(h.w, "right", 0, false)
@@ -2311,13 +2316,13 @@ func TestDiscreteInputTable3ObservedRejectedMutations(t *testing.T) {
 			})
 			if !slices.Equal(cbCalls, []bool{true, true}) ||
 				!slices.Equal(tbCalls, []bool{true, true}) ||
-				!slices.Equal(selCalls, []int{1, 1}) ||
+				!slices.Equal(taCalls, []int{1, 1}) ||
 				!slices.Equal(sliderCalls, []float32{60, 60}) ||
 				!slices.Equal(rangeCalls, [][2]float32{{30, 80}, {30, 80}}) ||
 				!slices.Equal(listCalls, []int{1, 1}) ||
 				!slices.Equal(splitChanges, []float32{110, 110}) {
-				t.Fatalf("Observed same-frame rejected mismatch: cb=%v tb=%v sel=%v sl=%v rs=%v list=%v sp=%v",
-					cbCalls, tbCalls, selCalls, sliderCalls, rangeCalls, listCalls, splitChanges)
+				t.Fatalf("Observed same-frame rejected mismatch: cb=%v tb=%v ta=%v sl=%v rs=%v list=%v sp=%v",
+					cbCalls, tbCalls, taCalls, sliderCalls, rangeCalls, listCalls, splitChanges)
 			}
 			noErrors(t, h)
 		})
@@ -2402,7 +2407,9 @@ func TestDiscreteInputTable3ObservedRejectedMutations(t *testing.T) {
 			}
 			hs.Focus("box/sel")
 			hs.Press("down")
+			hs.Press("enter")
 			hs.Press("down")
+			hs.Press("enter")
 			hs.Focus("box/list")
 			hs.Press("down")
 			hs.Press("down")

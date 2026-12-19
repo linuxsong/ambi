@@ -980,6 +980,39 @@ func TestSelectArchitectureRegressions(t *testing.T) {
 		noErrors(t, h)
 	})
 
+	t.Run("parent-disabled-plain-field-rebuilds-after-post-commit-reset", func(t *testing.T) {
+		type plainState struct {
+			query    string
+			disabled bool
+		}
+		state := &plainState{}
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Padding(8).Child(
+				Text("q="+state.query).ID("status"),
+				Div().Disabled(state.disabled).Child(
+					SelectStrings("lang", []string{"Go", "Rust"}).
+						Searchable().Width(200).
+						OnSearchChange(func(_ *Cx, q string) {
+							// Plain struct field mutation with no manual Notify/MarkDirty.
+							state.query = q
+						}),
+				),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
+		defer h.Close()
+		must(t, h.Click("root/lang"))
+		h.Type("g")
+		if state.query != "g" || !slices.Contains(texts(h.Tree()), "q=g") {
+			t.Fatalf("before disable: query=%q texts=%v", state.query, texts(h.Tree()))
+		}
+		update(h, v, func() { state.disabled = true })
+		if state.query != "" || !slices.Contains(texts(h.Tree()), "q=") || slices.Contains(texts(h.Tree()), "q=g") {
+			t.Fatalf("after disable without manual Notify: query=%q texts=%v", state.query, texts(h.Tree()))
+		}
+		noErrors(t, h)
+	})
+
 	t.Run("set-value-selects-filtered-out-item-and-closes", func(t *testing.T) {
 		selKey := "go"
 		v := newView(func(*Cx) Element {

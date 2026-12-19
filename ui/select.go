@@ -1199,13 +1199,14 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 		if hadQuery && s.hasExternalSearch() {
 			if dst := w.postCommitTarget(true); dst != nil {
 				*dst = append(*dst, postCommitEvent{
-					kind:   postCommitTextChange,
-					owner:  owner,
-					dir:    dir,
-					th:     th,
-					id:     full,
-					text:   "",
-					onText: s.extra.onSearchChange,
+					kind:       postCommitTextChange,
+					afterEvent: true,
+					owner:      owner,
+					dir:        dir,
+					th:         th,
+					id:         full,
+					text:       "",
+					onText:     s.extra.onSearchChange,
 				})
 			}
 		}

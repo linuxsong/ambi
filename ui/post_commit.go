@@ -239,6 +239,8 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 					ev.ed.reset(ev.ed.lastProp)
 				}
 			}
+		} else if ev.afterEvent && !w.closed {
+			w.afterHandler(ev.owner, causeEvent, ev.id)
 		}
 
 	case postCommitDateChange:

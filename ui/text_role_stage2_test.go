@@ -548,7 +548,7 @@ func TestTextRoleCompositeControlsAndSlots(t *testing.T) {
 		// Open custom OptionContent Select popup: selected row keeps Bold preference without forcing TextRoleBody onto OptionContent.
 		must(t, h.Click("root/selCustom"))
 		h.do(func() {
-			cust := findTextExact(h.w.presented.root, "CustomSlot-0")
+			cust := findTextExact(h.w.presented.root, "CustomSlot-CustomItem")
 			if cust == nil {
 				t.Fatal("custom Select OptionContent row not mounted")
 			}

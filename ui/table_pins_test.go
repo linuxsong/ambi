@@ -1,9 +1,11 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"math/rand"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -52,7 +54,17 @@ func pinnedWindowBounds(t *testing.T, h *Headless, id string) Rect {
 
 func capturePinnedScreenshot(t *testing.T, h *Headless) *image.RGBA {
 	t.Helper()
-	return renderHeadlessOffscreen(t, h)
+	img, err := h.Screenshot()
+	if errors.Is(err, ErrNoRenderer) {
+		if os.Getenv("AMBI_REQUIRE_GPU") != "" {
+			t.Fatalf("AMBI_REQUIRE_GPU is set, but GPU renderer unavailable: %v", err)
+		}
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatalf("offscreen GPU screenshot failed: %v", err)
+	}
+	return img
 }
 
 func colorDiffMax(a, b [3]uint8) int {

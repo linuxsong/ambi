@@ -314,7 +314,7 @@ func menuItemID(items []MenuItem, i int) string {
 }
 
 func choosable(it MenuItem) bool {
-	return !it.Separator && !it.Disabled && (it.Items == nil || len(it.Items) > 0)
+	return !it.Separator && !it.section && !it.Disabled && (it.Items == nil || len(it.Items) > 0)
 }
 
 // A dynamic menu can remove a submenu or replace its parent at the same index.

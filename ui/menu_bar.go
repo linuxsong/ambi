@@ -114,7 +114,7 @@ func menuBarItems(items []MenuItem, path string, submenu bool, seenRoles map[Men
 			switch {
 			case !it.Role.valid():
 				reason = fmt.Sprintf("unknown menu role %d", it.Role)
-			case submenu || it.Separator || it.Items != nil || it.kind != menuItemNormal:
+			case submenu || it.Separator || it.section || it.Items != nil || it.kind != menuItemNormal:
 				reason = "menu role requires a direct ordinary leaf item of a top-level menu"
 			case seenRoles[it.Role]:
 				reason = "duplicate menu role " + role

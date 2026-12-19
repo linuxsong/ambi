@@ -80,10 +80,27 @@ func menuRadioHasInterfaceType[T comparable]() bool {
 	return res
 }
 
+// MenuSection returns a non-interactive section heading inside a menu.
+// It cannot be focused or activated and is skipped by keyboard navigation.
+func MenuSection(title string) MenuItem {
+	return MenuItem{Title: title, section: true}
+}
+
+// MenuSubmenu returns a submenu item containing items. Nesting deeper than
+// the maximum supported menu depth reports a non-fatal error and truncates the
+// deeper items.
+func MenuSubmenu(title string, items ...MenuItem) MenuItem {
+	if items == nil {
+		items = []MenuItem{}
+	}
+	return MenuItem{Title: title, Items: items}
+}
+
 // MenuCheckboxItem returns a checkable menu item with the given checked state.
-// Actions, callbacks, shortcuts, titles, IDs and Disabled are set on item.
-// Submenus (Items), separators and MenuItemRole cannot be checkable: supplying
-// Items or Separator reports a build error and drops the checkable state, and
+// Actions, callbacks, shortcuts, titles, subtitles, icons, destructive flags,
+// IDs and Disabled are set on item. Submenus (Items), separators, section
+// headers and MenuItemRole cannot be checkable: supplying Items, Separator or
+// a section header reports a build error and drops the checkable state, and
 // supplying Role reports a build error and drops the role.
 func MenuCheckboxItem(checked bool, item MenuItem) MenuItem {
 	switch item.kind {
@@ -101,6 +118,11 @@ func MenuCheckboxItem(checked bool, item MenuItem) MenuItem {
 	}
 	if item.Separator {
 		item.buildErr = appendBuildErr(item.buildErr, "MenuCheckboxItem cannot be a separator")
+		item.kind, item.checked = menuItemNormal, false
+		return item
+	}
+	if item.section {
+		item.buildErr = appendBuildErr(item.buildErr, "MenuCheckboxItem cannot be a section header")
 		item.kind, item.checked = menuItemNormal, false
 		return item
 	}
@@ -210,6 +232,10 @@ func (g *MenuRadioGroupBuilder[T]) Item(value T, item MenuItem) *MenuRadioGroupB
 		addErr("options cannot be separators")
 		item.Separator = false
 	}
+	if item.section {
+		addErr("options cannot be section headers")
+		item.section = false
+	}
 	if item.Role != MenuItemRoleNone {
 		addErr("options cannot have a MenuItemRole")
 		item.Role = MenuItemRoleNone
@@ -305,7 +331,7 @@ func menuNeedsExpand(items []MenuItem, recursive bool) bool {
 		if it.kind == menuItemRadioGroup || it.buildErr != "" {
 			return true
 		}
-		if it.kind == menuItemCheckbox && (it.Items != nil || it.Separator || it.Role != MenuItemRoleNone) {
+		if it.kind == menuItemCheckbox && (it.Items != nil || it.Separator || it.section || it.Role != MenuItemRoleNone) {
 			return true
 		}
 		if recursive && it.Items != nil && menuNeedsExpand(it.Items, true) {
@@ -341,13 +367,17 @@ func expandMenuItems(items []MenuItem, path string, mode menuExpandMode, recursi
 			it.buildErr = ""
 		}
 		if it.kind == menuItemCheckbox {
-			if it.Separator {
+			switch {
+			case it.Separator:
 				reportf("item %q: MenuCheckboxItem cannot be a separator", menuItemDesc(it, srcIdx))
 				it.kind, it.checked = menuItemNormal, false
-			} else if it.Items != nil {
+			case it.section:
+				reportf("item %q: MenuCheckboxItem cannot be a section header", menuItemDesc(it, srcIdx))
+				it.kind, it.checked = menuItemNormal, false
+			case it.Items != nil:
 				reportf("item %q: MenuCheckboxItem cannot have a submenu", menuItemDesc(it, srcIdx))
 				it.kind, it.checked = menuItemNormal, false
-			} else if it.Role != MenuItemRoleNone {
+			case it.Role != MenuItemRoleNone:
 				reportf("item %q: MenuCheckboxItem cannot have a MenuItemRole", menuItemDesc(it, srcIdx))
 				it.Role = MenuItemRoleNone
 			}
@@ -425,6 +455,15 @@ func checkGroupItemFields(it MenuItem, grpID string, reportf func(string, ...any
 	if it.Title != "" {
 		reportf("menu radio group %q: group item Title must be empty", grpID)
 	}
+	if it.Subtitle != "" {
+		reportf("menu radio group %q: group item Subtitle must be empty", grpID)
+	}
+	if normalizeIconSource(it.Icon) != nil {
+		reportf("menu radio group %q: group item Icon must be nil", grpID)
+	}
+	if it.Destructive {
+		reportf("menu radio group %q: group item Destructive must be false", grpID)
+	}
 	if it.Keys != "" {
 		reportf("menu radio group %q: group item Keys must be empty", grpID)
 	}
@@ -436,6 +475,9 @@ func checkGroupItemFields(it MenuItem, grpID string, reportf func(string, ...any
 	}
 	if it.Separator {
 		reportf("menu radio group %q: group item Separator must be false", grpID)
+	}
+	if it.section {
+		reportf("menu radio group %q: group item cannot be a section header", grpID)
 	}
 	if it.OnSelect != nil {
 		reportf("menu radio group %q: group item OnSelect must be nil", grpID)

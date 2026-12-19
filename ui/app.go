@@ -1608,29 +1608,34 @@ const (
 // MenuItem is an entry of the menu bar (SetMenus), of a popup menu
 // (DivElement.ContextMenu, ButtonElement.Menu, TextElement.Menu) or of a
 // tray menu (TrayOptions.Menu).
-// Use MenuCheckboxItem for a checkable item and MenuRadioGroup for a
-// mutually exclusive group of choices.
+// Use MenuCheckboxItem for a checkable item, MenuRadioGroup for a mutually
+// exclusive group of choices, MenuSection for a non-interactive section
+// heading, and MenuSubmenu to construct a submenu concisely.
 // Choosing an item of the native menu bar dispatches Action from the
 // focused element of the active window. MenuBar dispatches it from the
 // focused element of its own window. Shortcuts also work in windows
 // without a menu bar. Use MenuSeparator for a separator.
 type MenuItem struct {
-	Title     string
-	Keys      string       // shortcut, e.g. "mod-n"; display only in popup menus; hint and native menu shortcut only in tray menus (not a global/window key binding)
-	Action    ActionCall   // dispatched when chosen (from the opener in popup menus)
-	Role      MenuItemRole // standard role in the native menu bar and MenuBar
-	Separator bool         // a separator line instead of an item
+	Title       string
+	Subtitle    string       // secondary description line (self-drawn menus; exposed as semantic description)
+	Keys        string       // shortcut, e.g. "mod-n"; display only in popup menus; hint and native menu shortcut only in tray menus (not a global/window key binding)
+	Icon        IconSource   // optional leading icon (self-drawn menus; IconName implements IconSource directly)
+	Action      ActionCall   // dispatched when chosen (from the opener in popup menus)
+	Role        MenuItemRole // standard role in the native menu bar and MenuBar
+	Separator   bool         // a separator line instead of an item
+	Destructive bool         // danger emphasis (self-drawn menus)
 
 	OnSelect func(cx *Cx) // popup menus only (Agents need Mutate, like OnClick)
 	Disabled bool         // shown dimmed; cannot be chosen
-	Items    []MenuItem   // a submenu instead of an action (one level in menu bars and popup menus)
+	Items    []MenuItem   // a submenu instead of an action (nested up to 8 levels)
 	ID       string       // drawn menu element ID (default "item<N>", N the list index)
 
-	// Unexported state for projected items and radio groups.
+	// Unexported state for projected items, section headers and radio groups.
 	kind         menuItemKind
 	checked      bool
 	busy         bool
 	private      bool
+	section      bool
 	buildErr     string
 	group        *menuRadioGroup // unexpanded MenuRadioGroup entry
 	radioGroup   *menuRadioGroup // expanded radio item's owning group identity
@@ -1759,7 +1764,7 @@ func (a *App) SetMenus(menus ...Menu) error {
 func (a *App) validateMenuActions(items []MenuItem, seen map[string]*actionMeta, report func(error)) {
 	for i := range items {
 		it := &items[i]
-		if it.Separator {
+		if it.Separator || it.section {
 			continue
 		}
 		if it.group != nil {
@@ -1807,9 +1812,9 @@ func (a *App) prepareMenuItems(items []MenuItem, path, prefix string, disabled b
 		if isMacHost && it.Role != MenuItemRoleNone && it.Action == nil {
 			entryID = ""
 		}
-		entry := platform.MenuItem{ID: entryID, Title: itemTitle, Kind: it.platformKind(), Separator: it.Separator, Disabled: disabled || it.Disabled, Checked: it.checked, Role: it.Role.platformRole()}
+		entry := platform.MenuItem{ID: entryID, Title: itemTitle, Kind: it.platformKind(), Separator: it.Separator, Disabled: disabled || it.Disabled || it.section, Checked: it.checked, Role: it.Role.platformRole()}
 		switch {
-		case it.Separator:
+		case it.Separator || it.section:
 		case it.Items != nil:
 			entry.Items = a.prepareMenuItems(it.Items, itemPath, id, entry.Disabled, str, appName, isMacHost, calls, editRoles, report)
 		default:

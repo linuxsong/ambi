@@ -310,8 +310,12 @@ func (b *trayMenuBuilder) level(items []MenuItem, prefix string, disabled bool) 
 			Title:     it.Title,
 			Kind:      it.platformKind(),
 			Separator: it.Separator,
-			Disabled:  disabled || it.Disabled,
+			Disabled:  disabled || it.Disabled || it.section,
 			Checked:   it.checked,
+		}
+		if it.section {
+			out[i] = entry
+			continue
 		}
 		if it.Items != nil {
 			out[i] = entry

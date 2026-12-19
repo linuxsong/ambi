@@ -41,6 +41,10 @@ var (
 	procEndMenu                       = user32.NewProc("EndMenu")
 	procEnumDisplayMonitors           = user32.NewProc("EnumDisplayMonitors")
 	procEnumDisplaySettingsW          = user32.NewProc("EnumDisplaySettingsW")
+	// Optional DisplayConfig queries (loaded lazily; omitted from mustFind).
+	procGetDisplayConfigBufferSizes   = user32.NewProc("GetDisplayConfigBufferSizes")
+	procQueryDisplayConfig            = user32.NewProc("QueryDisplayConfig")
+	procDisplayConfigGetDeviceInfo    = user32.NewProc("DisplayConfigGetDeviceInfo")
 	procFlashWindowEx                 = user32.NewProc("FlashWindowEx")
 	procGetActiveWindow               = user32.NewProc("GetActiveWindow")
 	procGetAncestor                   = user32.NewProc("GetAncestor")
@@ -239,6 +243,9 @@ const (
 	wmSettingChange               = 0x001a
 	wmSysColorChange              = 0x0015
 	wmDisplayChange               = 0x007e
+	wmWindowPosChanged            = 0x0047
+	wmDeviceChange                = 0x0219
+	dbtDevnodesChanged            = 0x0007
 	wmThemeChanged                = 0x031a
 	wmDwmColorizationColorChanged = 0x0320
 	wmCancelMode                  = 0x001f
@@ -365,6 +372,7 @@ const (
 	colorBtnFace                  = 15
 	colorBtnText                  = 18
 	spiGetClientAreaAnimation     = 0x1042
+	spiSetWorkArea                = 0x002f
 	spiSetClientAreaAnimation     = 0x1043
 	msgfltAllow                   = 1
 	ptTouchpad                    = 5 // POINTER_INPUT_TYPE::PT_TOUCHPAD

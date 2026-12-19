@@ -1188,6 +1188,94 @@ func evalStops(st []Stop, cols []premul, t float64) premul {
 	return cols[len(cols)-1]
 }
 
+// LinearGradientTileKind classifies how a gradient maps onto tiled coverage masks.
+type LinearGradientTileKind uint8
+
+const (
+	// LinearGradientTileFallback routes the gradient to CPU RGBA rasterization
+	// (radial, >= 3 stops, zero-span hard step, or excessively steep slope).
+	LinearGradientTileFallback LinearGradientTileKind = iota
+	// LinearGradientTileSkip indicates the gradient produces no visible pixels.
+	LinearGradientTileSkip
+	// LinearGradientTileSolid collapses the gradient to a single straight-alpha color.
+	LinearGradientTileSolid
+	// LinearGradientTileLinear enables 2-stop premultiplied linear shading per tile.
+	LinearGradientTileLinear
+)
+
+// MaxLinearGradientTileSlope caps |gx|+|gy| (normalized t step per pixel) for
+// GPU f32 tile shading; steeper gradients fall back to CPU f64 rasterization.
+const MaxLinearGradientTileSlope = 64
+
+// LinearGradientPlan holds normalized parameters for orthogonal tiled rendering.
+type LinearGradientPlan struct {
+	Kind       LinearGradientTileKind
+	Solid      scene.Color // straight-alpha color when Kind == LinearGradientTileSolid
+	C0, C1     scene.Color // premultiplied RGBA endpoints when Kind == LinearGradientTileLinear
+	X0, Y0     float64     // origin in physical pixels
+	GX, GY     float64     // normalized t step per physical pixel
+	BaseOffset float64     // st[0].Offset
+	Span       float64     // st[1].Offset - st[0].Offset
+}
+
+// LinearGradientTilePlan classifies g for orthogonal tiled rendering, reusing
+// prepareStops, premulOf, and linearGradientStep so callers never duplicate
+// stop sorting or affine gradient projection.
+func LinearGradientTilePlan(g *Gradient) LinearGradientPlan {
+	if g == nil || g.Radial {
+		return LinearGradientPlan{Kind: LinearGradientTileFallback}
+	}
+	var inline [inlineGradientStops]Stop
+	st := prepareStops(g, &inline)
+	if len(st) == 0 {
+		return LinearGradientPlan{Kind: LinearGradientTileSkip}
+	}
+	solidOf := func(c scene.Color) LinearGradientPlan {
+		c.A = max(0, min(1, c.A))
+		if !(c.A > 0) {
+			return LinearGradientPlan{Kind: LinearGradientTileSkip}
+		}
+		return LinearGradientPlan{Kind: LinearGradientTileSolid, Solid: c}
+	}
+	if len(st) == 1 {
+		return solidOf(st[0].Color)
+	}
+	gx, gy, ok := linearGradientStep(g)
+	if !ok {
+		// Degenerate linear gradients extend the final sorted stop.
+		return solidOf(st[len(st)-1].Color)
+	}
+	if len(st) != 2 {
+		return LinearGradientPlan{Kind: LinearGradientTileFallback}
+	}
+	if st[0].Color == st[1].Color {
+		return solidOf(st[0].Color)
+	}
+	span := st[1].Offset - st[0].Offset
+	if !(span > 0) || !finite(span) {
+		return LinearGradientPlan{Kind: LinearGradientTileFallback}
+	}
+	ngx, ngy := gx/span, gy/span
+	if !finite(ngx) || !finite(ngy) || math.Abs(ngx)+math.Abs(ngy) > MaxLinearGradientTileSlope {
+		return LinearGradientPlan{Kind: LinearGradientTileFallback}
+	}
+	c0, c1 := premulOf(st[0].Color), premulOf(st[1].Color)
+	if !(c0[3] > 0 || c1[3] > 0) {
+		return LinearGradientPlan{Kind: LinearGradientTileSkip}
+	}
+	return LinearGradientPlan{
+		Kind:       LinearGradientTileLinear,
+		C0:         scene.Color{R: c0[0], G: c0[1], B: c0[2], A: c0[3]},
+		C1:         scene.Color{R: c1[0], G: c1[1], B: c1[2], A: c1[3]},
+		X0:         g.X0,
+		Y0:         g.Y0,
+		GX:         ngx,
+		GY:         ngy,
+		BaseOffset: st[0].Offset,
+		Span:       span,
+	}
+}
+
 func shadeGradient(dst *image.RGBA, mask *image.Alpha, g *Gradient, ox, oy float64) {
 	var inlineStops [inlineGradientStops]Stop
 	st := prepareStops(g, &inlineStops)

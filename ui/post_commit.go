@@ -1,5 +1,13 @@
 package ui
 
+// Commit phase contract for the window's single post-commit effect queue:
+//   - phaseIdle: no commit or drain batch is active.
+//   - phaseInternal: internal reconciliation and publication are running; user
+//     callbacks, outbound effects, and waiter resolution must wait.
+//   - phaseDraining: the active batch cursor is executing FIFO effects.
+//
+// Outer batches may be saved on the call stack by commit for nested commits,
+// and non-commit exits append into an active outer batch without recursing.
 const (
 	phaseIdle     uint8 = 0
 	phaseInternal uint8 = 1
@@ -13,8 +21,16 @@ const (
 	maxPostCommitFocusDepth = 16
 )
 
+// commitPhaseKind returns the active phase bits without flag bits.
 func (w *windowRuntime) commitPhaseKind() uint8 {
 	return w.commitPhase & phaseMask
+}
+
+// inFrameOrCommit reports whether a frame production or commit/drain phase
+// is currently active on this window. Callers must defer side effects into
+// the active post-commit batch instead of starting a nested internal commit.
+func (w *windowRuntime) inFrameOrCommit() bool {
+	return w != nil && (w.inProduceFrame() || w.commitPhase != phaseIdle)
 }
 
 func (w *windowRuntime) setCommitPhase(p uint8) {
@@ -60,50 +76,67 @@ const (
 	postCommitEditorComplete
 	postCommitDragEnd
 	postCommitPointerLeave
+	postCommitDragLeave
 	postCommitScroll
 	postCommitSizeChange
 	postCommitImageCallback
 	postCommitVectorIconCallback
 	postCommitWebViewLoad
+	postCommitHideIMECommit
+)
+
+type postCommitLeaveSource uint8
+
+const (
+	leaveSourceNone postCommitLeaveSource = iota
+	leaveSourceHover
+	leaveSourceHide
+	leaveSourceModalOrTray
+	leaveSourceDnDUnmount
 )
 
 type postCommitEvent struct {
-	kind        postCommitKind
-	dir         LayoutDirection
-	clearBusy   bool
-	afterEvent  bool
-	id          string
-	text        string
-	owner       View
-	th          *Theme
-	err         error
-	layer       *node
-	cancelState *elemState
-	frozen      *frozenDragEnd
-	ed          *editState
-	onSimple    func(*Cx)
-	onBlur      func(*Cx) bool
-	onNumber    func(*Cx, float64)
-	onText      func(*Cx, string)
-	onDrag      func(*Cx, DragEvent)
-	onScroll    func(*Cx, ScrollInfo)
-	onSize      func(*Cx, Size)
-	onImageLoad func(*Cx, ImageLoad)
-	onErr       func(*Cx, error)
-	onWebLoad   func(*Context, WebLoad)
-	numberVal   float64
-	drag        DragEvent
-	scroll      ScrollInfo
-	size        Size
-	imageLoad   ImageLoad
-	webLoad     WebLoad
-	editEpoch   uint64
-	textRev     uint64
-	reqSeq      uint64
-	frameGen    uint64
-	caret       int
+	kind          postCommitKind
+	dir           LayoutDirection
+	clearBusy     bool
+	afterEvent    bool
+	isDateSegment bool
+	leaveSource   postCommitLeaveSource
+	id            string
+	text          string
+	owner         View
+	th            *Theme
+	err           error
+	layer         *node
+	cancelState   *elemState
+	frozen        *frozenDragEnd
+	dragLeave     *frozenDragLeave
+	ed            *editState
+	onSimple      func(*Cx)
+	onBlur        func(*Cx) bool
+	onNumber      func(*Cx, float64)
+	onText        func(*Cx, string)
+	onDrag        func(*Cx, DragEvent)
+	onScroll      func(*Cx, ScrollInfo)
+	onSize        func(*Cx, Size)
+	onImageLoad   func(*Cx, ImageLoad)
+	onErr         func(*Cx, error)
+	onWebLoad     func(*Context, WebLoad)
+	numberVal     float64
+	drag          DragEvent
+	scroll        ScrollInfo
+	size          Size
+	imageLoad     ImageLoad
+	webLoad       WebLoad
+	editEpoch     uint64
+	textRev       uint64
+	reqSeq        uint64
+	frameGen      uint64
+	caret         int
 }
 
+// enqueuePostCommitError appends err to the window's active post-commit batch
+// without dispatching it synchronously.
 func (w *windowRuntime) enqueuePostCommitError(err error) {
 	if err == nil {
 		return
@@ -114,6 +147,7 @@ func (w *windowRuntime) enqueuePostCommitError(err error) {
 	})
 }
 
+// enqueuePostCommitErrors appends all non-nil errors to the active batch in order.
 func (w *windowRuntime) enqueuePostCommitErrors(errs ...error) {
 	for _, err := range errs {
 		w.enqueuePostCommitError(err)
@@ -172,6 +206,58 @@ func (w *windowRuntime) drainPostCommit() {
 	}
 }
 
+func (w *windowRuntime) enqueueHideIMECommit(fn *node, s string) {
+	if w.composing {
+		w.clearComposition()
+		w.markDirty()
+	}
+	ed := w.fieldEdit(fn)
+	if ed == nil {
+		return
+	}
+	if fn.attrs != nil && fn.attrs.dateSegment != nil {
+		w.postCommit = append(w.postCommit, postCommitEvent{
+			kind:          postCommitHideIMECommit,
+			id:            fn.id,
+			text:          s,
+			editEpoch:     ed.epoch,
+			isDateSegment: true,
+		})
+		return
+	}
+	if sanitizeFor(fn, s) == "" && !ed.hasSelection() {
+		return
+	}
+	w.postCommit = append(w.postCommit, postCommitEvent{
+		kind:      postCommitHideIMECommit,
+		id:        fn.id,
+		text:      s,
+		editEpoch: ed.epoch,
+	})
+}
+
+// discardQueuedPostCommit clears queued entries without executing user
+// callbacks while still honoring image/icon tail busy-clearing guards.
+func (w *windowRuntime) discardQueuedPostCommit() {
+	if w == nil || len(w.postCommit) == 0 {
+		return
+	}
+	w.clearRemainingPostCommitBusy(0)
+	clear(w.postCommit)
+	if cap(w.postCommit) > postQueueShrinkCap {
+		w.postCommit = nil
+	} else {
+		w.postCommit = w.postCommit[:0]
+	}
+}
+
+// resolveWaitersAtFrameExit resolves waiters from produceFrame/commit exit
+// checkpoints after effects drain and FitHeight settles, allowing framePostCommit
+// while keeping all other stability gates active.
+func (w *windowRuntime) resolveWaitersAtFrameExit() {
+	w.drainWaiters(true, false)
+}
+
 func (w *windowRuntime) clearRemainingPostCommitBusy(start int) {
 	for i := start; i < len(w.postCommit); i++ {
 		rem := w.postCommit[i]
@@ -226,20 +312,7 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		}
 
 	case postCommitTextChange:
-		if ev.onText != nil {
-			ev.onText(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.text)
-		}
-		if !w.closed && ev.layer != nil && ev.ed != nil {
-			w.refreshField(ev.layer, causeEvent)
-			if (ev.ed.text != ev.ed.lastProp || ev.ed.pending.active) && !w.fieldBoundaryDirty(ev.layer) {
-				if isEditor(ev.layer) {
-					w.closeCompletion(ev.layer, ev.ed)
-				}
-				if !ev.ed.rollbackPending(ev.ed.lastProp) {
-					ev.ed.reset(ev.ed.lastProp)
-				}
-			}
-		}
+		w.dispatchPostCommitTextChange(ev)
 
 	case postCommitDateChange:
 		if ev.onSimple != nil {
@@ -255,11 +328,11 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		}
 
 	case postCommitEditorComplete:
-		if w.closed || w.composing || w.focus != ev.id {
+		if w.focus != ev.id || w.isModalBlocked() || w.presented == nil {
 			return
 		}
 		n := w.focusedNode()
-		if !isEditor(n) || n.disabled || n.tf.editor.complete == nil {
+		if !w.canComplete(n) || w.presented.blocked(n) {
 			return
 		}
 		st := w.states[ev.id]
@@ -278,8 +351,19 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 	case postCommitPointerLeave:
 		if ev.onSimple != nil {
 			ev.onSimple(w.targetContextDir(ev.owner, ev.dir, ev.th))
-			w.afterHandler(ev.owner, causeEvent, ev.id)
+			if !w.closed {
+				w.afterHandler(ev.owner, causeEvent, ev.id)
+			}
 		}
+
+	case postCommitDragLeave:
+		if ev.dragLeave == nil {
+			return
+		}
+		w.dispatchFrozenDragLeave(ev.dragLeave)
+
+	case postCommitHideIMECommit:
+		w.dispatchPostCommitHideIMECommit(ev)
 
 	case postCommitScroll:
 		if ev.onScroll != nil {
@@ -363,6 +447,68 @@ func (w *windowRuntime) withTempCancelState(id string, st *elemState, fn func())
 		}
 	}()
 	fn()
+}
+
+func (w *windowRuntime) dispatchPostCommitHideIMECommit(ev postCommitEvent) {
+	if w.closed || w.presented == nil || w.frozenTrayPanel() || w.isModalBlocked() {
+		return
+	}
+	n := w.presented.byID.get(ev.id)
+	if n == nil || n.kind != kindTextField || n.disabled || n.tf.readOnly || n.isHidden() || w.presented.blocked(n) {
+		return
+	}
+	hasDateSegment := n.attrs != nil && n.attrs.dateSegment != nil
+	if hasDateSegment != ev.isDateSegment {
+		return
+	}
+	ed := w.fieldEdit(n)
+	if ed == nil || ed.epoch != ev.editEpoch {
+		return
+	}
+	if ev.isDateSegment {
+		if n.attrs.dateSegment.text != nil {
+			n.attrs.dateSegment.text(w.nodeContext(n), ev.text)
+			w.afterHandler(n.owner, causeEvent, n.id)
+		}
+		return
+	}
+	s := sanitizeFor(n, ev.text)
+	if s == "" && !ed.hasSelection() {
+		return
+	}
+	ed.record(editTyping)
+	ed.insert(s)
+	w.fieldChanged(n, ed)
+}
+
+func (w *windowRuntime) dispatchPostCommitTextChange(ev postCommitEvent) {
+	if ev.onText != nil {
+		ev.onText(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.text)
+	}
+	if w.closed {
+		return
+	}
+	target := ev.layer
+	if w.presented != nil && ev.id != "" {
+		if cur := w.presented.byID.get(ev.id); cur != nil && cur.kind == kindTextField {
+			target = cur
+		}
+	}
+	if ev.ed == nil || target == nil {
+		if ev.afterEvent {
+			w.afterHandler(ev.owner, causeEvent, ev.id)
+		}
+		return
+	}
+	w.refreshField(target, causeEvent)
+	if (ev.ed.text != ev.ed.lastProp || ev.ed.pending.active) && !w.fieldBoundaryDirty(target) {
+		if isEditor(target) {
+			w.closeCompletion(target, ev.ed)
+		}
+		if !ev.ed.rollbackPending(ev.ed.lastProp) {
+			ev.ed.reset(ev.ed.lastProp)
+		}
+	}
 }
 
 func (w *windowRuntime) dispatchPostCommitDragEnd(ev postCommitEvent) {

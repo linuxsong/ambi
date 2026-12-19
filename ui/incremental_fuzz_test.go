@@ -695,6 +695,15 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			})
 		}
 	})
+	t.Run("treetable", func(t *testing.T) {
+		t.Parallel()
+		for _, seed := range append([]int64{2026121902}, extraIncrementalSeeds(t)...) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				testIncrementalTreeTableWithSteps(t, seed, steps)
+			})
+		}
+	})
 }
 
 type threadedRandomStats struct {
@@ -951,10 +960,16 @@ func runIncrementalRandomChanges(t *testing.T, seed int64, steps int, threaded b
 				tabs.Tab("extra", "Extra")
 			}
 		}
-		picker := Select("select", options, selectIndex).Searchable().
-			OnChange(func(_ *Cx, index int) { selectIndex = index })
+		picker := SelectStrings("select", options).SelectedKey(options[selectIndex]).Searchable().
+			OnSelect(func(_ *Cx, _ string, item string) {
+				if i := slices.Index(options, item); i >= 0 {
+					selectIndex = i
+				}
+			})
 		if selectContent != 0 {
-			picker.OptionContent(optionContent)
+			picker.OptionContent(func(cx *Cx, item string, state OptionState) Element {
+				return optionContent(cx, max(0, slices.Index(options, item)), state)
+			})
 		}
 		return Div().ID("control-motion").Row().Gap(6).Shrink(0).AlignItems(Center).Child(
 			Checkbox("switch", checked).Switch().Label("Switch").OnToggle(func(_ *Cx, value bool) { checked = value }),
@@ -1569,10 +1584,11 @@ func runIncrementalRandomChanges(t *testing.T, seed int64, steps int, threaded b
 						}
 						submenuDirectionChanges++
 					} else {
-						if h.Find(id+"/options") == nil {
+						optsNode := h.Find(id + "/options")
+						if optsNode == nil || len(optsNode.Children) == 0 {
 							t.Fatalf("step %d: select did not open for direction change", step)
 						}
-						if got := presentedNode(h, id+"/options/opt0/caption") != nil; got != (selectContent != 0) {
+						if got := presentedNode(h, optsNode.Children[0].ID+"/caption") != nil; got != (selectContent != 0) {
 							t.Fatalf("step %d: select custom content shown=%v, mode=%d", step, got, selectContent)
 						}
 						selectContentModes[selectContent].Add(1)
@@ -2503,8 +2519,8 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 	sibling := newView(func(*Cx) Element {
 		return Button("sibling", fmt.Sprintf("Sibling %d", siblingTick))
 	})
-	buildGroup := func() MenuItem {
-		g := MenuRadioGroup("choices", selected)
+	buildNamedGroup := func(id string) MenuItem {
+		g := MenuRadioGroup(id, selected)
 		for i, v := range opts {
 			g.Item(v, MenuItem{ID: fmt.Sprintf("o%d", i), Title: fmt.Sprintf("Choice %d", v)})
 		}
@@ -2515,15 +2531,26 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 		item.Disabled = groupDisabled
 		return item
 	}
+	buildGroup := func() MenuItem { return buildNamedGroup("choices") }
+	buildDeepSub := func() MenuItem {
+		s := MenuSubmenu("Deep",
+			MenuItem{ID: "deepLeaf", Title: "Delete", Icon: IconTrash, Destructive: true, OnSelect: func(*Cx) { wrap = !wrap }},
+			buildNamedGroup("deepChoices"),
+		)
+		s.ID = "deep"
+		return s
+	}
 	menuOwner := newView(func(*Cx) Element {
 		return Div().ID("owner").Column().Gap(6).Child(
 			Button("btn", "Menu").Menu(
 				MenuCheckboxItem(wrap, MenuItem{ID: "wrap", Title: "Wrap", OnSelect: func(*Cx) { wrap = !wrap }}),
 				MenuSeparator,
 				buildGroup(),
-				MenuItem{ID: "sub", Title: "Sub", Items: []MenuItem{
-					MenuCheckboxItem(!wrap, MenuItem{ID: "subwrap", Title: "Sub Wrap", OnSelect: func(*Cx) { wrap = !wrap }}),
+				MenuItem{ID: "sub", Title: "Sub", Icon: IconSettings, Items: []MenuItem{
+					MenuSection("Sub Options"),
+					MenuCheckboxItem(!wrap, MenuItem{ID: "subwrap", Title: "Sub Wrap", Subtitle: "Toggle wrap", OnSelect: func(*Cx) { wrap = !wrap }}),
 					buildGroup(),
+					buildDeepSub(),
 				}},
 			),
 			Div().ID("ctx").Width(120).Height(32).ContextMenu(func(*Cx) []MenuItem {
@@ -2540,10 +2567,10 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 	h := NewHeadless(root, HeadlessOptions{Width: 480, Height: 360, ManualClock: true, verifyIncremental: true})
 	defer h.Close()
 
-	checkedCount := func(menuID string) int {
-		grp := h.Find(menuID + "/choices")
+	checkedCount := func(menuID, groupID string) (int, bool) {
+		grp := h.Find(menuID + "/" + groupID)
 		if grp == nil {
-			return 0
+			return 0, false
 		}
 		n := 0
 		for _, c := range grp.Children {
@@ -2551,7 +2578,7 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 				n++
 			}
 		}
-		return n
+		return n, true
 	}
 
 	errCount := 0
@@ -2625,9 +2652,21 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 		}
 
 		// Mutual exclusion invariant: at most one option in a group is checked, even with duplicates.
-		for _, menuID := range []string{"root/owner/btn/menu", "root/owner/btn/menu/sub/menu", "root/owner/ctx/menu"} {
-			if c := checkedCount(menuID); c > 1 {
-				t.Fatalf("step %d: %s has %d checked radio options", step, menuID, c)
+		for _, target := range []struct{ menuID, groupID string }{
+			{"root/owner/btn/menu", "choices"},
+			{"root/owner/btn/menu/sub/menu", "choices"},
+			{"root/owner/btn/menu/sub/menu/deep/menu", "deepChoices"},
+			{"root/owner/ctx/menu", "choices"},
+		} {
+			if h.Find(target.menuID) == nil {
+				continue
+			}
+			c, ok := checkedCount(target.menuID, target.groupID)
+			if len(opts) > 0 && !ok {
+				t.Fatalf("step %d: open menu %s missing expected radio group %q", step, target.menuID, target.groupID)
+			}
+			if c > 1 {
+				t.Fatalf("step %d: %s/%s has %d checked radio options", step, target.menuID, target.groupID, c)
 			}
 		}
 		errs := h.Errors()
@@ -4590,7 +4629,9 @@ func testIncrementalRandomToolbarsWithSteps(t *testing.T, seed int64, steps int)
 			Divider().ID("dyn-div").Disabled(itemDisabled).DisabledStyle(func(s *Style) { s.Hidden(true) }),
 			Spacer(),
 			ToolbarItem(Button("trig", "Pop").Ref(&trigRef).OnClick(func(*Cx) { popOpen = !popOpen })).Pin(),
-			ToolbarItem(Select("tb-sel", []string{"OptA", "OptB"}, selVal).OnChange(func(_ *Cx, i int) { selVal = i })).
+			ToolbarItem(SelectStrings("tb-sel", []string{"OptA", "OptB"}).SelectedKey([]string{"OptA", "OptB"}[selVal]).OnSelect(func(_ *Cx, _ string, item string) {
+				selVal = slices.Index([]string{"OptA", "OptB"}, item)
+			})).
 				Priority(ToolbarPriorityHigh).Overflow(MenuItem{ID: "m_sel", Title: "Select"}),
 			ToolbarItem(TextField("tb-tf", tfVal).Width(72).OnChange(func(_ *Cx, s string) { tfVal = s })).
 				Priority(ToolbarPriorityDefault).Overflow(MenuItem{ID: "m_tf", Title: "Input"}),
@@ -4906,8 +4947,10 @@ func testIncrementalRandomSheetsWithSteps(t *testing.T, seed int64, steps int) {
 				MenuItem{ID: "m1", Title: "One", OnSelect: func(*Cx) { panelTick++ }},
 				MenuItem{ID: "m2", Title: "Two", OnSelect: func(*Cx) { panelTick++ }},
 			),
-			Select("in-sel", []string{"Alpha", "Beta", "Gamma"}, selIdx).
-				OnChange(func(_ *Cx, i int) { selIdx = i }),
+			SelectStrings("in-sel", []string{"Alpha", "Beta", "Gamma"}).SelectedKey([]string{"Alpha", "Beta", "Gamma"}[selIdx]).
+				OnSelect(func(_ *Cx, _ string, item string) {
+					selIdx = slices.Index([]string{"Alpha", "Beta", "Gamma"}, item)
+				}),
 			TextField("in-edit", sheetInput).OnChange(func(_ *Cx, s string) { sheetInput = s }),
 		)
 		if inPopOpen {
@@ -7808,10 +7851,12 @@ func testIncrementalRandomWithThemeWithSteps(t *testing.T, seed int64, steps int
 					return Div().ID("fm-box").Background(mc.Theme().Accent).Child(Text("m"))
 				}),
 				Button("fbtn", "Act").OnClick(func(cc *Cx) { _ = cc.Theme() }),
-				Select("fsel", []string{"A", "B", "C"}, selectIdx).
-					OptionContent(func(sc *Cx, i int, _ OptionState) Element {
-						return Div().ID(fmt.Sprintf("o%d", i)).Background(sc.Theme().Surface).Child(Text("Opt"))
-					}).OnChange(func(_ *Cx, i int) { selectIdx = i }),
+				SelectStrings("fsel", []string{"A", "B", "C"}).SelectedKey([]string{"A", "B", "C"}[selectIdx]).
+					OptionContent(func(sc *Cx, item string, _ OptionState) Element {
+						return Div().ID("o" + item).Background(sc.Theme().Surface).Child(Text("Opt"))
+					}).OnSelect(func(_ *Cx, _ string, item string) {
+					selectIdx = slices.Index([]string{"A", "B", "C"}, item)
+				}),
 				List("flist", listItems, func(_ *Cx, s string, _ int) Element {
 					return Text(s)
 				}).RowHeight(22).Height(46).Selected(listSel).OnSelect(func(_ *Cx, i int) { listSel = i }),

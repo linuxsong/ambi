@@ -273,6 +273,36 @@ const (
 	retireCompletionReplace
 )
 
+type interruptScopeKind uint8
+
+const (
+	interruptScopeWindow interruptScopeKind = iota
+	interruptScopeButton
+	interruptScopeGesture
+	interruptScopeHost
+	interruptScopeTarget
+)
+
+type interruptDelivery uint8
+
+const (
+	interruptDeliver interruptDelivery = iota
+	interruptSilent
+	interruptRetainPhysicalRelease
+)
+
+// interruptRequest captures the orthogonal reason, target scope, and delivery
+// policy of an ownership teardown request.
+type interruptRequest struct {
+	reason   retireReason
+	scope    interruptScopeKind
+	delivery interruptDelivery
+	button   platform.MouseButton
+	token    gestureToken
+	hostID   string
+	targetID string
+}
+
 // interactionLedger owns per-window pointer, capture, gesture unlock, drag,
 // text-click, scroll-drag, hover, and composited host session state.
 type interactionLedger struct {
@@ -848,12 +878,13 @@ func (w *windowRuntime) dispatchFrozenHoverLeavesWhile(leaves []frozenPointerLea
 		}
 		if deferLeave {
 			w.postCommit = append(w.postCommit, postCommitEvent{
-				kind:     postCommitPointerLeave,
-				id:       lv.id,
-				owner:    lv.owner,
-				dir:      lv.dir,
-				th:       lv.th,
-				onSimple: lv.onLeave,
+				kind:        postCommitPointerLeave,
+				leaveSource: leaveSourceModalOrTray,
+				id:          lv.id,
+				owner:       lv.owner,
+				dir:         lv.dir,
+				th:          lv.th,
+				onSimple:    lv.onLeave,
 			})
 			continue
 		}
@@ -1192,6 +1223,89 @@ func (w *windowRuntime) retireCommitInvalidatedCaptureInternal(prev *frame, next
 // single canceled pointer button without dispatching user callbacks or outbound
 // host forwarding.
 func (w *windowRuntime) retireButtonCaptureInternal(btn platform.MouseButton) teardownPlan {
+	return w.retireInterruptInternal(interruptRequest{
+		reason:   retireCaptureLost,
+		scope:    interruptScopeButton,
+		delivery: interruptSilent,
+		button:   btn,
+	})
+}
+
+func (w *windowRuntime) defaultWindowDelivery(reason retireReason) interruptDelivery {
+	switch reason {
+	case retireModalBlock, retireTrayFreeze, retireTitleBarTakeover:
+		return interruptDeliver
+	case retireClose:
+		if w.app == nil || !w.app.inShutdown {
+			return interruptDeliver
+		}
+		return interruptSilent
+	case retireHide:
+		if !w.interact.inputCtx.inFlush {
+			return interruptDeliver
+		}
+		if w.hideRetainMask() != 0 {
+			return interruptRetainPhysicalRelease
+		}
+		return interruptSilent
+	default:
+		return interruptSilent
+	}
+}
+
+func (w *windowRuntime) hideRetainMask() buttonMask {
+	if w.interact.host.captureID == "" {
+		return 0
+	}
+	var triggerMask buttonMask
+	if w.interact.inputCtx.hasTrigger {
+		triggerMask = buttonBit(w.interact.inputCtx.triggerBtn)
+	}
+	btns := w.interact.host.buttons
+	if btns == 0 {
+		btns = buttonBit(w.interact.host.captureBtn)
+	}
+	return btns & w.interact.primary.downButtons &^ triggerMask
+}
+
+// retireAllInternal executes strictly callback-free, outbound-free, and
+// frame-schedule-free Stage 1 retirement for teardown boundaries.
+func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
+	return w.retireInterruptInternal(interruptRequest{
+		reason:   reason,
+		scope:    interruptScopeWindow,
+		delivery: w.defaultWindowDelivery(reason),
+	})
+}
+
+// retireInterruptInternal dispatches pure-memory Stage 1 ownership retirement
+// according to the three-dimensional interrupt request (reason x scope x delivery).
+func (w *windowRuntime) retireInterruptInternal(req interruptRequest) teardownPlan {
+	switch req.scope {
+	case interruptScopeButton:
+		return w.retireButtonScopeInternal(req.button)
+	case interruptScopeGesture:
+		var plan teardownPlan
+		if req.token == 0 || w.interact.normalUp.token == req.token {
+			w.interact.normalUp = normalUpState{}
+		}
+		if req.token == 0 || w.interact.primary.gesture.token == req.token {
+			w.retirePrimaryGestureInternal(&plan, req.delivery == interruptDeliver, false, true)
+		}
+		return plan
+	case interruptScopeHost:
+		if req.hostID != "" {
+			w.interact.clearHostSessionForID(req.hostID)
+		}
+		return teardownPlan{}
+	case interruptScopeTarget:
+		return w.retireTargetScopeInternal(req)
+	default:
+		return w.retireWindowScopeInternal(req.reason, req.delivery)
+	}
+}
+
+func (w *windowRuntime) retireButtonScopeInternal(btn platform.MouseButton) teardownPlan {
 	var plan teardownPlan
 	w.interact.matchHostUp(btn)
 	switch btn {
@@ -1217,10 +1331,31 @@ func (w *windowRuntime) retireButtonCaptureInternal(btn platform.MouseButton) te
 	return plan
 }
 
-// retireAllInternal executes strictly callback-free, outbound-free, and
-// frame-schedule-free Stage 1 retirement for teardown boundaries.
-func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
+func (w *windowRuntime) retireTargetScopeInternal(req interruptRequest) teardownPlan {
 	var plan teardownPlan
+	if req.targetID == "" {
+		return plan
+	}
+	if w.interact.scroll.id == req.targetID {
+		w.interact.scroll = scrollbarDragState{}
+		plan.needDirty = true
+	}
+	if w.interact.middlePress == req.targetID {
+		w.interact.middlePress = ""
+	}
+	if w.interact.normalUp.active && w.interact.normalUp.id == req.targetID &&
+		(req.token == 0 || w.interact.normalUp.token == req.token) {
+		w.interact.normalUp = normalUpState{}
+	}
+	if w.interact.primary.gesture.id == req.targetID && (req.token == 0 || w.interact.primary.gesture.token == req.token) {
+		w.retirePrimaryGestureInternal(&plan, req.delivery == interruptDeliver, false, true)
+	}
+	return plan
+}
+
+func (w *windowRuntime) retireWindowScopeInternal(reason retireReason, delivery interruptDelivery) teardownPlan {
+	var plan teardownPlan
+	deliver := delivery == interruptDeliver
 	w.interact.normalUp = normalUpState{}
 	w.cancelTextClickInternal()
 
@@ -1234,7 +1369,7 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		if w.interact.scroll.id != "" {
 			w.interact.scroll = scrollbarDragState{}
 		}
-		leave, dragDirty := w.retireDragInternal(true, true)
+		leave, dragDirty := w.retireDragInternal(true, deliver)
 		plan.dragLeave = leave
 		if dragDirty {
 			plan.needDirty = true
@@ -1244,17 +1379,19 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 
 	case retireCaptureLost:
 		if w.interact.primary.gesture.id != "" {
-			w.retirePrimaryGestureInternal(&plan, false, false, true)
+			w.retirePrimaryGestureInternal(&plan, deliver, false, true)
 		}
 		return plan
 
 	case retireDeactivate:
+		w.clearMenuPointerState(nil)
 		w.interact.areaDrag = areaSelectionDrag{}
 		w.interact.wheelScrolled = false
 		w.clearTitleBarGesture()
 		return plan
 	}
 
+	w.clearMenuPointerState(nil)
 	if w.interact.scroll.id != "" {
 		w.interact.scroll = scrollbarDragState{}
 		if reason == retireModalBlock {
@@ -1272,117 +1409,164 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 
 	switch reason {
 	case retireModalBlock:
-		w.retireCompositionInternal(&plan)
-		w.interact.pointerIn = false
-		leave, dragDirty := w.retireDragInternal(true, true)
-		plan.dragLeave = leave
-		if dragDirty {
-			plan.needDirty = true
-		}
-		if w.interact.host.captureID != "" {
-			id, st, btns, btn := w.interact.host.captureID, w.interact.host.captureSt, w.interact.host.buttons, w.interact.host.captureBtn
-			w.interact.clearHostCapture()
-			w.interact.clearHostRetained()
-			if btns == 0 {
-				btns = buttonBit(btn)
-			}
-			if st == nil {
-				st = w.hosts[id]
-			}
-			if st != nil && w.hosts[id] == st && !w.closedHosts[id] {
-				var x, y float32
-				if w.presented != nil {
-					if n := w.presented.byID.get(id); n != nil && n.wv != nil {
-						x, y = hostLocalPoint(n, w.interact.pointerPos)
-					}
-				}
-				plan.hostRelease = hostReleasePlan{id: id, st: st, buttons: btns, x: x, y: y}
-			}
-		} else {
-			w.interact.clearHostRetained()
-		}
-		w.retireHostHoverInternal(&plan)
-		w.retirePrimaryGestureInternal(&plan, true, false, true)
-		hoverLeft := w.retireHoverInternal()
-		plan.hoverLeft = hoverLeft
-		plan.frozenHoverLeaves = w.freezeHoverLeaves(hoverLeft)
-
+		w.retireModalBlockWindow(&plan, deliver)
 	case retireTrayFreeze:
-		w.retireCompositionInternal(&plan)
-		w.interact.pointerIn = false
-		w.interact.clearHostCapture()
-		w.interact.clearHostRetained()
-		w.retireHostHoverInternal(&plan)
-		leave, dragDirty := w.retireDragInternal(true, true)
-		plan.dragLeave = leave
-		if dragDirty {
-			plan.needDirty = true
-		}
-		w.retirePrimaryGestureInternal(&plan, true, true, true)
-		hoverLeft := w.retireHoverInternal()
-		plan.hoverLeft = hoverLeft
-		plan.frozenHoverLeaves = w.freezeHoverLeaves(hoverLeft)
-
+		w.retireTrayFreezeWindow(&plan, deliver)
 	case retireHide:
-		inFlush := w.interact.inputCtx.inFlush
-		w.interact.pointerIn = false
-		w.interact.host.hoverID = ""
-		w.interact.host.hoverSt = nil
-		d := w.interact.dnd
-		freezeLeave := d != nil && (d.external || !inFlush)
-		leave, dragDirty := w.retireDragInternal(false, freezeLeave)
-		plan.dragLeave = leave
-		if dragDirty {
-			plan.needDirty = true
-		}
-		// Retain only non-trigger physically held host buttons during flush-abort hide.
-		if w.interact.host.captureID != "" {
-			slot := &w.interact.primary
-			var triggerMask buttonMask
-			if w.interact.inputCtx.hasTrigger {
-				triggerMask = buttonBit(w.interact.inputCtx.triggerBtn)
-			}
-			btns := w.interact.host.buttons
-			if btns == 0 {
-				btns = buttonBit(w.interact.host.captureBtn)
-			}
-			keepMask := btns & slot.downButtons &^ triggerMask
-			if inFlush && keepMask != 0 {
-				w.interact.host.retainedID = w.interact.host.captureID
-				w.interact.host.retainedSt = w.interact.host.captureSt
-				w.interact.host.retainedBtn = firstButtonInMask(keepMask)
-				w.interact.host.retainedMask = keepMask
-				w.interact.clearHostCapture()
-			} else {
-				w.interact.clearHostCapture()
-				w.interact.clearHostRetained()
-			}
-		} else if !inFlush {
-			w.interact.clearHostRetained()
-		}
-		w.retirePrimaryGestureInternal(&plan, false, false, true)
-		hoverLeft := w.retireHoverInternal()
-		plan.hoverLeft = hoverLeft
-		if !inFlush {
-			plan.frozenHoverLeaves = w.freezeHoverLeaves(hoverLeft)
-		}
-
+		w.retireHideWindow(&plan, delivery)
 	case retireClose, retireCommitInvalidation:
-		w.clearComposition()
-		w.interact.pointerIn = false
-		w.interact.clearAllHostSessions()
-		freezeLeave := reason == retireClose && (w.app == nil || !w.app.inShutdown)
-		leave, dragDirty := w.retireDragInternal(false, freezeLeave)
-		plan.dragLeave = leave
-		if dragDirty {
-			plan.needDirty = true
-		}
-		w.retirePrimaryGestureInternal(&plan, false, false, false)
-		w.retireHoverInternal()
-		w.interact.primary.downButtons = 0
-		w.interact.primary.active = false
+		w.retireCloseOrCommitWindow(&plan, reason, deliver)
 	}
 	return plan
+}
+
+func (w *windowRuntime) retireModalBlockWindow(plan *teardownPlan, deliver bool) {
+	w.retireCompositionInternal(plan)
+	w.interact.pointerIn = false
+	leave, dragDirty := w.retireDragInternal(true, deliver)
+	plan.dragLeave = leave
+	if dragDirty {
+		plan.needDirty = true
+	}
+	w.retireModalHostCapture(plan, deliver)
+	w.retireHostHoverInternal(plan)
+	w.retirePrimaryGestureInternal(plan, deliver, false, true)
+	hoverLeft := w.retireHoverInternal()
+	plan.hoverLeft = hoverLeft
+	if deliver {
+		plan.frozenHoverLeaves = w.freezeHoverLeaves(hoverLeft)
+	}
+}
+
+func (w *windowRuntime) retireModalHostCapture(plan *teardownPlan, deliver bool) {
+	if w.interact.host.captureID == "" {
+		w.interact.clearHostRetained()
+		return
+	}
+	id, st, btns, btn := w.interact.host.captureID, w.interact.host.captureSt, w.interact.host.buttons, w.interact.host.captureBtn
+	w.interact.clearHostCapture()
+	w.interact.clearHostRetained()
+	if !deliver {
+		return
+	}
+	if btns == 0 {
+		btns = buttonBit(btn)
+	}
+	if st == nil {
+		st = w.hosts[id]
+	}
+	if st == nil || w.hosts[id] != st || w.closedHosts[id] {
+		return
+	}
+	var x, y float32
+	if w.presented != nil {
+		if n := w.presented.byID.get(id); n != nil && n.wv != nil {
+			x, y = hostLocalPoint(n, w.interact.pointerPos)
+		}
+	}
+	plan.hostRelease = hostReleasePlan{id: id, st: st, buttons: btns, x: x, y: y}
+}
+
+func (w *windowRuntime) retireTrayFreezeWindow(plan *teardownPlan, deliver bool) {
+	w.retireCompositionInternal(plan)
+	w.interact.pointerIn = false
+	w.interact.clearHostCapture()
+	w.interact.clearHostRetained()
+	w.retireHostHoverInternal(plan)
+	leave, dragDirty := w.retireDragInternal(true, deliver)
+	plan.dragLeave = leave
+	if dragDirty {
+		plan.needDirty = true
+	}
+	w.retirePrimaryGestureInternal(plan, deliver, true, true)
+	hoverLeft := w.retireHoverInternal()
+	plan.hoverLeft = hoverLeft
+	if deliver {
+		plan.frozenHoverLeaves = w.freezeHoverLeaves(hoverLeft)
+	}
+}
+
+func (w *windowRuntime) retireHideWindow(plan *teardownPlan, delivery interruptDelivery) {
+	deliver := delivery == interruptDeliver
+	retain := delivery == interruptRetainPhysicalRelease
+	w.interact.pointerIn = false
+	w.interact.host.hoverID = ""
+	w.interact.host.hoverSt = nil
+	d := w.interact.dnd
+	freezeLeave := d != nil && (d.external || deliver)
+	leave, dragDirty := w.retireDragInternal(false, freezeLeave)
+	plan.dragLeave = leave
+	if dragDirty {
+		plan.needDirty = true
+	}
+	// Retain only non-trigger physically held host buttons during flush-abort hide.
+	if w.interact.host.captureID != "" {
+		keepMask := buttonMask(0)
+		if retain {
+			keepMask = w.hideRetainMask()
+		}
+		if retain && keepMask != 0 {
+			w.interact.host.retainedID = w.interact.host.captureID
+			w.interact.host.retainedSt = w.interact.host.captureSt
+			w.interact.host.retainedBtn = firstButtonInMask(keepMask)
+			w.interact.host.retainedMask = keepMask
+			w.interact.clearHostCapture()
+		} else {
+			w.interact.clearHostCapture()
+			w.interact.clearHostRetained()
+		}
+	} else if deliver {
+		w.interact.clearHostRetained()
+	}
+	w.retirePrimaryGestureInternal(plan, false, false, true)
+	hoverLeft := w.retireHoverInternal()
+	plan.hoverLeft = hoverLeft
+	if deliver {
+		plan.frozenHoverLeaves = w.freezeHoverLeaves(hoverLeft)
+	}
+}
+
+func (w *windowRuntime) retireCloseOrCommitWindow(plan *teardownPlan, reason retireReason, deliver bool) {
+	w.clearComposition()
+	w.interact.pointerIn = false
+	w.interact.clearAllHostSessions()
+	freezeLeave := reason == retireClose && deliver
+	leave, dragDirty := w.retireDragInternal(false, freezeLeave)
+	plan.dragLeave = leave
+	if dragDirty {
+		plan.needDirty = true
+	}
+	w.retirePrimaryGestureInternal(plan, false, false, false)
+	w.retireHoverInternal()
+	w.interact.primary.downButtons = 0
+	w.interact.primary.active = false
+}
+
+func (w *windowRuntime) enqueueTeardownLeaves(plan *teardownPlan, source postCommitLeaveSource) {
+	if plan.dragLeave != nil {
+		w.postCommit = append(w.postCommit, postCommitEvent{
+			kind:        postCommitDragLeave,
+			leaveSource: source,
+			id:          plan.dragLeave.id,
+			dragLeave:   plan.dragLeave,
+		})
+		plan.dragLeave = nil
+	}
+	for _, lv := range plan.frozenHoverLeaves {
+		if lv.onLeave == nil {
+			continue
+		}
+		w.postCommit = append(w.postCommit, postCommitEvent{
+			kind:        postCommitPointerLeave,
+			leaveSource: source,
+			id:          lv.id,
+			owner:       lv.owner,
+			dir:         lv.dir,
+			th:          lv.th,
+			onSimple:    lv.onLeave,
+		})
+	}
+	plan.frozenHoverLeaves = nil
 }
 
 // applyTeardownPaintOnly commits irreversible in-memory dirty/paint
@@ -1445,7 +1629,7 @@ func (w *windowRuntime) deliverTeardownHostIMEAndTextInputWhile(plan *teardownPl
 		plan.clearTextInput = false
 		if w.plat != nil && w.lastTextInput.active {
 			w.lastTextInput = textInputSyncState{}
-			w.plat.SetTextInput(nil)
+			w.setPlatTextInput(nil)
 		}
 	}
 }

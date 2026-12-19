@@ -6,31 +6,63 @@ import (
 	"strings"
 )
 
-var errGridItemGone = errors.New("grid cell is no longer in the model")
+var (
+	errGridItemGone           = errors.New("grid cell is no longer in the model")
+	errCollectionItemDisabled = errors.New("collection item is disabled")
+)
 
-// collectionItemKey extracts the item's stable key from a built item node ID.
-func (n *node) collectionItemKey(s *listSpec) string {
-	if s != nil && s.id != "" && len(n.id) > len(s.id)+1 && n.id[len(s.id)] == '/' && strings.HasPrefix(n.id, s.id) {
-		return n.id[len(s.id)+1:]
+type collectionItemStatus uint8
+
+const (
+	collectionItemOK collectionItemStatus = iota
+	collectionItemGone
+	collectionItemDisabled
+)
+
+func collectionStatusError(status collectionItemStatus) error {
+	switch status {
+	case collectionItemGone:
+		return errGridItemGone
+	case collectionItemDisabled:
+		return errCollectionItemDisabled
+	default:
+		return nil
 	}
-	return n.id[strings.LastIndexByte(n.id, '/')+1:]
+}
+
+// collectionItemKey extracts the item's logical key from a built item node ID.
+func (n *node) collectionItemKey(s *listSpec) string {
+	var raw string
+	if s != nil && s.id != "" && len(n.id) > len(s.id)+1 && n.id[len(s.id)] == '/' && strings.HasPrefix(n.id, s.id) {
+		raw = n.id[len(s.id)+1:]
+	} else {
+		raw = n.id[strings.LastIndexByte(n.id, '/')+1:]
+	}
+	return s.keyFromRowID(raw)
 }
 
 // A published cell still names the same item after a live model reorder.
 func (n *node) gridItemKey() string { return n.collectionItemKey(nil) }
 
-func (n *node) liveCollectionItem() (*listSpec, int) {
+func (n *node) liveCollectionItemState() (*listSpec, int, collectionItemStatus) {
 	s, i := n.collectionItem()
-	if s != nil {
-		if s.model != nil {
-			s = s.liveInput()
-			i = s.indexOf(n.collectionItemKey(s), i)
-		}
-		if s.isHeaderRow(i) {
-			i = -1
-		}
+	if s == nil {
+		return nil, -1, collectionItemGone
 	}
-	return s, i
+	if s.model != nil {
+		s = s.liveInput()
+		i = s.indexOf(n.collectionItemKey(s), i)
+	}
+	if i < 0 || i >= s.n || s.isHeaderRow(i) {
+		return s, -1, collectionItemGone
+	}
+	if r, ok := s.model.(liveRowResolver); ok && !r.liveResolveRow(i) {
+		return s, -1, collectionItemGone
+	}
+	if s.isRowDisabled(i) {
+		return s, i, collectionItemDisabled
+	}
+	return s, i, collectionItemOK
 }
 
 // restoreGridFocus follows a key across model changes. A grid that has never

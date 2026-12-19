@@ -69,7 +69,7 @@ func (b *builder) buildMenuBar(parent *node, owner View, ts textStyle, disabled 
 		full := joinID(menuBarID, id)
 		st := b.state(full)
 		if st.menu == nil {
-			st.menu = &menuState{}
+			st.menu = newMenuState()
 		}
 		open := st.menu.open && shown
 		titleText := menuTitleText(menu.Title, menu.Role, str)
@@ -102,7 +102,7 @@ func (b *builder) buildMenuBar(parent *node, owner View, ts textStyle, disabled 
 // menuBarItems snapshots the items used by SetMenus and MenuBar. It expands
 // radio groups, removes popup-only callbacks and normalizes submenu depth and
 // roles.
-func menuBarItems(items []MenuItem, path string, submenu bool, seenRoles map[MenuItemRole]bool, report func(error)) []MenuItem {
+func menuBarItems(items []MenuItem, path string, depth int, seenRoles map[MenuItemRole]bool, report func(error)) []MenuItem {
 	expanded := expandMenuItems(items, path, menuExpandBar, false, report)
 	out := slices.Clone(expanded)
 	for i := range out {
@@ -114,7 +114,7 @@ func menuBarItems(items []MenuItem, path string, submenu bool, seenRoles map[Men
 			switch {
 			case !it.Role.valid():
 				reason = fmt.Sprintf("unknown menu role %d", it.Role)
-			case submenu || it.Separator || it.Items != nil || it.kind != menuItemNormal:
+			case depth > 0 || it.Separator || it.section || it.Items != nil || it.kind != menuItemNormal:
 				reason = "menu role requires a direct ordinary leaf item of a top-level menu"
 			case seenRoles[it.Role]:
 				reason = "duplicate menu role " + role
@@ -126,16 +126,23 @@ func menuBarItems(items []MenuItem, path string, submenu bool, seenRoles map[Men
 				seenRoles[it.Role] = true
 			}
 		}
+		if it.Separator || it.section {
+			it.Items = nil
+			continue
+		}
 		if it.Items == nil {
 			continue
 		}
 		itemPath := path + " > " + it.Title
-		if submenu {
-			report(fmt.Errorf("ui: menu item %q: only one level of submenus is supported", itemPath))
+		if depth+1 >= maxMenuDepth {
+			if len(it.Items) == 0 {
+				it.Disabled = true
+			}
+			report(fmt.Errorf("ui: menu item %q: submenu nesting exceeds maximum depth of %d", itemPath, maxMenuDepth))
 			it.Items = nil
 		} else {
 			it.Keys, it.Action = "", nil
-			it.Items = menuBarItems(it.Items, itemPath, true, seenRoles, report)
+			it.Items = menuBarItems(it.Items, itemPath, depth+1, seenRoles, report)
 			it.Disabled = it.Disabled || len(it.Items) == 0
 		}
 	}
@@ -148,7 +155,9 @@ func (w *windowRuntime) trackMenuBarFocus(id string) {
 			// A focus change can overtake a popup before it is presented,
 			// or move to a modal that just appeared.
 			if st := w.states[strings.TrimSuffix(w.focus, "/menu")]; st != nil && st.menu != nil {
-				st.menu.open, st.menu.sub, st.menu.inSub = false, -1, false
+				w.clearMenuPointerState(st.menu)
+				st.menu.open = false
+				st.menu.resetStack()
 			}
 			w.menuBarFocus = nil
 		}
@@ -236,8 +245,10 @@ func (w *windowRuntime) toggleMenuBarFromKey(open bool) bool {
 func (w *windowRuntime) escapeMenuBar() bool {
 	if title := w.focusedMenuBarTitle(); title != nil {
 		if ms := w.states[title.id].menu; ms.open {
-			if ms.sub >= 0 {
-				ms.sub, ms.inSub = -1, false
+			if ms.hasOpenSubmenu() {
+				w.cancelMenuTimer(ms)
+				ms.clearAim()
+				ms.popDeepest()
 				ms.keyAt = &Point{w.interact.pointerPos.X, w.interact.pointerPos.Y}
 				w.markDirty()
 			} else {

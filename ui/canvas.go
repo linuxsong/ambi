@@ -1290,8 +1290,28 @@ func (p *Painter) draw(o *paint.Operation) {
 		p.b.w.paths = c
 	}
 	if o.Paint.Gradient == nil {
-		p.drawTiles(c, o, lo, hi, vis)
+		p.drawTiles(c, o, lo, hi, vis, o.Paint.Color)
 		return
+	}
+	plan := paint.LinearGradientTilePlan(o.Paint.Gradient)
+	switch plan.Kind {
+	case paint.LinearGradientTileFallback:
+	case paint.LinearGradientTileSkip:
+		return
+	case paint.LinearGradientTileSolid:
+		if !(p.opacity > 0) || !(plan.Solid.A > 0) {
+			return
+		}
+		p.drawTiles(c, o, lo, hi, vis, plan.Solid)
+		return
+	case paint.LinearGradientTileLinear:
+		if !(p.opacity > 0) {
+			return
+		}
+		if _, ok := paint.TileRegion(lo, hi); ok {
+			p.drawLinearGradientTiles(c, o, lo, hi, vis, plan)
+			return
+		}
 	}
 	if vis.Dx() > paint.MaxSize || vis.Dy() > paint.MaxSize {
 		return
@@ -1368,8 +1388,9 @@ func rebuildTilesGeometry(o *paint.Operation, shift image.Point) (*paint.Shape, 
 	return s, clips, true
 }
 
-// drawTiles draws the visible tiles of a solid fill or stroke.
-func (p *Painter) drawTiles(c *pathCache, o *paint.Operation, lo, hi paint.Pt, vis image.Rectangle) {
+// drawTilesWith resolves cached coverage tiles for o and calls emit for each
+// visible tile placed at whole-pixel physical coordinates.
+func (p *Painter) drawTilesWith(c *pathCache, o *paint.Operation, lo, hi paint.Pt, vis image.Rectangle, emit func(key uint64, i int, at image.Point, m *image.Alpha)) {
 	anchor, ok := paint.TileRegion(lo, hi)
 	if !ok {
 		// Too large to tile whole: tile the visible region, which moves
@@ -1389,13 +1410,10 @@ func (p *Painter) drawTiles(c *pathCache, o *paint.Operation, lo, hi paint.Pt, v
 	// The tiles may have been made for the outline at another whole-pixel
 	// position.
 	d := anchor.Min.Sub(e.tiles.Region().Min)
-	col := o.Paint.Color
-	col.A *= p.opacity
 	n, rebuilt := e.tiles.DrawOrRebuild(vis.Sub(d), func() (*paint.Shape, [][]paint.Pt, bool) {
 		return rebuildTilesGeometry(o, d)
 	}, func(i int, at image.Point, m *image.Alpha) {
-		at = at.Add(d)
-		p.sc.AddMask(scene.Mask{X: float32(at.X), Y: float32(at.Y), Src: m, Key: paint.TileKey(key, i), Color: col})
+		emit(key, i, at.Add(d), m)
 	})
 	if rebuilt {
 		c.outlines++
@@ -1409,6 +1427,56 @@ func (p *Painter) drawTiles(c *pathCache, o *paint.Operation, lo, hi paint.Pt, v
 		c.touchGrid(e)
 		c.resize(e)
 	}
+}
+
+// drawTiles draws the visible tiles of a solid fill, stroke, or degenerate gradient.
+func (p *Painter) drawTiles(c *pathCache, o *paint.Operation, lo, hi paint.Pt, vis image.Rectangle, col scene.Color) {
+	col.A *= p.opacity
+	p.drawTilesWith(c, o, lo, hi, vis, func(key uint64, i int, at image.Point, m *image.Alpha) {
+		p.sc.AddMask(scene.Mask{X: float32(at.X), Y: float32(at.Y), Src: m, Key: paint.TileKey(key, i), Color: col})
+	})
+}
+
+// drawLinearGradientTiles emits 2-stop linear gradient tiles sharing the
+// coverage cache with solid paths, clamping each tile's affine range in f64.
+func (p *Painter) drawLinearGradientTiles(c *pathCache, o *paint.Operation, lo, hi paint.Pt, vis image.Rectangle, plan paint.LinearGradientPlan) {
+	baseT := plan.BaseOffset / plan.Span
+	p.drawTilesWith(c, o, lo, hi, vis, func(key uint64, i int, at image.Point, m *image.Alpha) {
+		w, h := m.Rect.Dx(), m.Rect.Dy()
+		if w <= 0 || h <= 0 {
+			return
+		}
+		t00 := (float64(at.X)-plan.X0)*plan.GX + (float64(at.Y)-plan.Y0)*plan.GY - baseT
+		dxMin, dxMax := 0.5*plan.GX, (float64(w)-0.5)*plan.GX
+		if dxMin > dxMax {
+			dxMin, dxMax = dxMax, dxMin
+		}
+		dyMin, dyMax := 0.5*plan.GY, (float64(h)-0.5)*plan.GY
+		if dyMin > dyMax {
+			dyMin, dyMax = dyMax, dyMin
+		}
+		tMin := t00 + dxMin + dyMin
+		tMax := t00 + dxMax + dyMax
+		gm := scene.GradMask{
+			X: float32(at.X), Y: float32(at.Y), Src: m, Key: paint.TileKey(key, i),
+			Opacity: p.opacity, C0: plan.C0, C1: plan.C1,
+		}
+		switch {
+		case tMax <= 0:
+			if !(plan.C0.A > 0) {
+				return
+			}
+			gm.T0 = 0
+		case tMin >= 1:
+			if !(plan.C1.A > 0) {
+				return
+			}
+			gm.T0 = 1
+		default:
+			gm.T0, gm.GX, gm.GY = float32(t00), float32(plan.GX), float32(plan.GY)
+		}
+		p.sc.AddGradMask(gm)
+	})
 }
 
 // ClipRect restricts what draw paints to the rectangle (x, y, w, h) in the

@@ -734,7 +734,7 @@ func TestTextMenuSwitchFromClosedBuiltinTextUntracksCleanly(t *testing.T) {
 		// stale entry in builtinTextMenus must symmetrically untrack it in buildTextMenu.
 		h.do(func() {
 			st := h.w.state(id)
-			st.menu = &menuState{open: false, builtinText: true, active: -1, sub: -1}
+			st.menu = &menuState{open: false, builtinText: true}
 			h.w.trackBuiltinTextMenu(id)
 			customMenu = true
 			h.w.invalidate(root)

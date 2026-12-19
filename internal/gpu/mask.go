@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"errors"
 	"fmt"
+	"image"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 
@@ -60,30 +61,35 @@ type maskCache struct {
 // mask returns the slot of m, uploading its pixels on a miss, and marks it
 // used by the current frame. It returns nil for empty masks.
 func (c *Context) mask(m *scene.Mask) (*maskEntry, error) {
+	return c.resolveMask(m.Key, m.Src)
+}
+
+// resolveMask looks up or uploads a coverage mask into the shared R8 mask
+// cache, returning nil for empty masks.
+func (c *Context) resolveMask(key uint64, src *image.Alpha) (*maskEntry, error) {
 	mc := &c.maskCache
 	frame := c.cache.frame
-	if e := mc.entries[m.Key]; e != nil {
+	if e := mc.entries[key]; e != nil {
 		if e.used != frame {
 			e.used = frame
 			mc.lru.MoveToFront(e.elem)
 		}
 		return e, nil
 	}
-	src := m.Src
 	if src == nil {
-		return nil, sceneContentErr(fmt.Errorf("gpu: mask key %#x is not cached and has no pixels", m.Key))
+		return nil, sceneContentErr(fmt.Errorf("gpu: mask key %#x is not cached and has no pixels", key))
 	}
 	w, h := src.Rect.Dx(), src.Rect.Dy()
 	if w <= 0 || h <= 0 {
 		return nil, nil
 	}
 	if w > scene.MaskSize || h > scene.MaskSize {
-		return nil, sceneContentErr(fmt.Errorf("gpu: mask key %#x is %dx%d, larger than %d pixels per side", m.Key, w, h, scene.MaskSize))
+		return nil, sceneContentErr(fmt.Errorf("gpu: mask key %#x is %dx%d, larger than %d pixels per side", key, w, h, scene.MaskSize))
 	}
 	start := src.PixOffset(src.Rect.Min.X, src.Rect.Min.Y)
 	size := (h-1)*src.Stride + w
 	if start < 0 || src.Stride < w || start+size > len(src.Pix) {
-		return nil, sceneContentErr(fmt.Errorf("gpu: mask key %#x: malformed image.Alpha", m.Key))
+		return nil, sceneContentErr(fmt.Errorf("gpu: mask key %#x: malformed image.Alpha", key))
 	}
 	page, slot, err := c.maskSlot()
 	if err != nil {
@@ -95,9 +101,9 @@ func (c *Context) mask(m *scene.Mask) (*maskEntry, error) {
 	dst := webgpu.TextureCopy{Texture: page.texture, Origin: webgpu.Origin3D{X: x, Y: y}}
 	layout := webgpu.TextureDataLayout{BytesPerRow: uint32(src.Stride), RowsPerImage: uint32(h)}
 	c.draw.WriteTexture(dst, src.Pix[start:start+size], layout, webgpu.Extent3D{Width: uint32(w), Height: uint32(h), DepthOrArrayLayers: 1})
-	e := &maskEntry{key: m.Key, page: page, slot: slot, w: uint8(w), h: uint8(h), used: frame}
+	e := &maskEntry{key: key, page: page, slot: slot, w: uint8(w), h: uint8(h), used: frame}
 	e.elem = mc.lru.PushFront(e)
-	mc.entries[m.Key] = e
+	mc.entries[key] = e
 	c.stats.MaskUploads++
 	c.stats.MaskBytes += uint64(w * h)
 	return e, nil

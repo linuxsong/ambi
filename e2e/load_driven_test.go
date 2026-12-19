@@ -469,14 +469,20 @@ func TestLoadDiscrete(t *testing.T) {
 		check("clicking Rename", "dialog", false)
 
 		click(t, r, d, "select")
-		if warm {
-			// The panel opens below the field, unscrolled, wherever the
-			// chosen option is.
-			for i := range shownOptions {
-				pos(t, r, fmt.Sprintf("select/options/opt%d", i))
+		optID := ""
+		if opts := r.app.observe(t).Tree.Find("select/options"); opts != nil && len(opts.Children) >= shownOptions {
+			if warm {
+				// The panel opens below the field, unscrolled, wherever the
+				// chosen option is.
+				for i := range shownOptions {
+					pos(t, r, opts.Children[i].ID)
+				}
 			}
+			optID = opts.Children[(pass+1)%shownOptions].ID
+		} else {
+			t.Fatalf("discrete: select/options missing on pass %d", pass)
 		}
-		click(t, r, d, fmt.Sprintf("select/options/opt%d", (pass+1)%shownOptions))
+		click(t, r, d, optID)
 		check("choosing an option", "select/options", false)
 		click(t, r, d, "select")
 		check("opening the dropdown", "select/options", true)

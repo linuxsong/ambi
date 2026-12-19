@@ -142,6 +142,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	defer func() { w.interact.pointerMods = 0 }()
 	var downPlan pointerDownPlan
 	if e.Kind == platform.PointerDown {
+		w.bumpKillSeq()
 		downPlan = w.planPointerDown(f, p, e)
 		if downPlan.hostConflict {
 			w.dismissLayers(downPlan.hit, p, e.Button)

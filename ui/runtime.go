@@ -198,6 +198,7 @@ type windowRuntime struct {
 	scrollbarFlashesGen    uint64          // generation of the last frame that consumed scrollbarFlashes
 	accessibleText         *fieldTextCache // allocated only on an accessibility text query
 	lastTextInput          textInputSyncState
+	killSeq                uint64    // monotonic sequence guarding consecutive kills in this window
 	keyCapture             bool      // the platform delivers every key (SetKeyCapture)
 	typed                  typeahead // letters typed to jump in the focused list or select
 	onCloseRequest         func(cx *Cx) bool

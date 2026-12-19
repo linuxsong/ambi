@@ -118,6 +118,7 @@ func (w *windowRuntime) runEditMenuRole(role MenuItemRole) bool {
 	if w.closed || w.isModalBlocked() {
 		return false
 	}
+	w.bumpKillSeq()
 	ev, ok := editRoleKey(role)
 	if !ok {
 		return false

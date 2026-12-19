@@ -272,7 +272,6 @@ func (w *windowRuntime) acceptCompletion(n *node, ed *editState, i int) bool {
 		ins = it.Label
 	}
 	ins = sanitizeFor(n, ins)
-	w.app.resetKillAppend()
 	changed := ed.replaceRange(editOther, it.From, it.To, ins)
 	ed.lastKind = editNone
 	w.closeCompletion(n, ed)
@@ -355,7 +354,6 @@ func (w *windowRuntime) editorKey(n *node, e KeyEvent, cmd platform.EditCommand)
 			if n.tf.readOnly {
 				return false
 			}
-			w.app.resetKillAppend()
 			ed.record(editTyping)
 			ed.insert("\n")
 			w.closeCompletion(n, ed)

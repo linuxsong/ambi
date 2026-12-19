@@ -316,8 +316,8 @@ func TestTextEmacsCommandsAndKillBuffer(t *testing.T) {
 		if val != "wo" {
 			t.Fatalf("single-line kill got %q, want %q", val, "wo")
 		}
-		if h.app.killBuf != "rld" {
-			t.Fatalf("killBuf=%q, want %q", h.app.killBuf, "rld")
+		if h.app.kill.buf != "rld" {
+			t.Fatalf("kill.buf=%q, want %q", h.app.kill.buf, "rld")
 		}
 	})
 
@@ -345,56 +345,62 @@ func TestTextEmacsCommandsAndKillBuffer(t *testing.T) {
 		sendPlatformKey(h, kill)
 		sendPlatformKey(h, kill)
 		sendPlatformKey(h, kill)
-		if aVal != "\nef" || h.app.killBuf != "ab\ncd" {
-			t.Fatalf("consecutive kills: val=%q killBuf=%q", aVal, h.app.killBuf)
+		if aVal != "\nef" || h.app.kill.buf != "ab\ncd" {
+			t.Fatalf("consecutive kills: val=%q kill.buf=%q", aVal, h.app.kill.buf)
 		}
 		if clip, ok := h.app.readClipboard(); !ok || clip != "CLIPBOARD" {
 			t.Fatalf("kill polluted clipboard: %q (ok=%v)", clip, ok)
 		}
 
-		// Cross-field yank sanitizes newline for single-line field, and focus switch resets killAppend.
+		// Cross-field yank sanitizes newline for single-line field, and focus switch breaks appending.
 		h.Focus("root/b")
-		if h.app.killAppend {
-			t.Fatal("focus switch did not reset killAppend")
-		}
 		sendPlatformKey(h, yank)
 		if bVal != "ab cd" {
 			t.Fatalf("single-line yank=%q, want %q", bVal, "ab cd")
 		}
 
-		// Undo, deactivate, pointer click, and secure field kill all reset killAppend.
+		// Focus switch, deactivate, pointer click, and real undo each cause the next kill to overwrite.
 		h.Focus("root/a")
 		sendPlatformKey(h, kill)
-		if !h.app.killAppend {
-			t.Fatal("expected killAppend=true after kill")
+		if h.app.kill.buf != "\n" {
+			t.Fatalf("kill after focus switch appended: kill.buf=%q, want %q", h.app.kill.buf, "\n")
 		}
 		h.do(func() { h.w.setActive(false) })
-		if h.app.killAppend {
-			t.Fatal("setActive(false) did not reset killAppend")
-		}
 		h.do(func() { h.w.setActive(true) })
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "ef" {
+			t.Fatalf("kill after deactivate appended: kill.buf=%q, want %q", h.app.kill.buf, "ef")
+		}
 
+		update(h, root, func() { aVal = "one\ntwo" })
+		h.Focus("root/a")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
 		sendPlatformKey(h, kill)
 		h.do(func() {
 			n := h.w.focusedNode()
-			p := n.contentBox().Center()
-			h.w.fieldPointer(n, p, false)
+			b := n.contentBox()
+			h.w.fieldPointer(n, Point{X: b.X + 2, Y: b.Y + 2}, false)
 		})
-		if h.app.killAppend {
-			t.Fatal("fieldPointer did not reset killAppend")
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "\n" {
+			t.Fatalf("kill after fieldPointer appended: kill.buf=%q, want %q", h.app.kill.buf, "\n")
 		}
 
-		// Real mod-z undo resets killAppend; yank with identical selected text skips undo/OnChange.
+		// Real mod-z undo breaks appending; yank with identical selected text skips undo/OnChange.
 		update(h, root, func() { aVal = "xy\nzz" })
 		h.Focus("root/a")
 		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
 		sendPlatformKey(h, kill)
-		if aVal != "\nzz" || !h.app.killAppend {
-			t.Fatalf("expected kill before undo: aVal=%q killAppend=%v", aVal, h.app.killAppend)
+		if aVal != "\nzz" || h.app.kill.buf != "xy" {
+			t.Fatalf("expected kill before undo: aVal=%q kill.buf=%q", aVal, h.app.kill.buf)
 		}
 		must(t, h.Press("mod-z"))
-		if aVal != "xy\nzz" || h.app.killAppend {
-			t.Fatalf("mod-z undo failed or kept killAppend: aVal=%q killAppend=%v", aVal, h.app.killAppend)
+		if aVal != "xy\nzz" {
+			t.Fatalf("mod-z undo failed: aVal=%q", aVal)
+		}
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "xy" {
+			t.Fatalf("kill after undo appended: kill.buf=%q, want %q", h.app.kill.buf, "xy")
 		}
 		update(h, root, func() { bVal = "ab cd" })
 		bChanges = 0
@@ -403,7 +409,7 @@ func TestTextEmacsCommandsAndKillBuffer(t *testing.T) {
 			ed := h.w.fieldEdit(h.w.focusedNode())
 			ed.anchor, ed.caret = 0, len(ed.text)
 		})
-		h.app.killBuf = "ab cd"
+		h.app.kill.buf = "ab cd"
 		var bUndoBefore int
 		h.do(func() { bUndoBefore = len(h.w.fieldEdit(h.w.focusedNode()).undo) })
 		sendPlatformKey(h, yank)
@@ -413,17 +419,17 @@ func TestTextEmacsCommandsAndKillBuffer(t *testing.T) {
 			}
 		})
 
-		// Secure field kill removes text without writing killBuf and clears killAppend.
-		prevKill := h.app.killBuf
+		// Secure field kill removes text without writing kill.buf and breaks appending.
+		prevKill := h.app.kill.buf
 		h.Focus("root/sec")
 		h.do(func() {
 			ed := h.w.fieldEdit(h.w.focusedNode())
 			ed.anchor, ed.caret = 0, len(ed.text)
 		})
 		sendPlatformKey(h, kill)
-		if secVal != "" || h.app.killBuf != prevKill || h.app.killAppend {
-			t.Fatalf("secure kill leaked or kept append: secVal=%q killBuf=%q (want %q) append=%v",
-				secVal, h.app.killBuf, prevKill, h.app.killAppend)
+		if secVal != "" || h.app.kill.buf != prevKill || h.app.kill.win != nil {
+			t.Fatalf("secure kill leaked or kept token: secVal=%q kill.buf=%q (want %q) win=%v",
+				secVal, h.app.kill.buf, prevKill, h.app.kill.win)
 		}
 
 		// ReadOnly field blocks editing EditCommands.
@@ -538,8 +544,8 @@ func TestTextEmacsCommandsAndKillBuffer(t *testing.T) {
 		killCmd := platform.KeyEvent{Down: true, Key: "k", Mods: platform.ModCtrl, Command: platform.EditCommandKillToParagraphEnd}
 		sendPlatformKey(h, killCmd)
 		sendPlatformKey(h, killCmd)
-		if wrapped != "cd\r\nef" || h.app.killBuf != "ab\r\n" {
-			t.Fatalf("CRLF kills: val=%q killBuf=%q", wrapped, h.app.killBuf)
+		if wrapped != "cd\r\nef" || h.app.kill.buf != "ab\r\n" {
+			t.Fatalf("CRLF kills: val=%q kill.buf=%q", wrapped, h.app.kill.buf)
 		}
 
 		// Bare PageDown scrolls without moving caret on macOS, while EditCommandPageDownMove moves caret.
@@ -836,6 +842,7 @@ func TestTextAreaMaxRowsAutoGrowth(t *testing.T) {
 
 func TestEditorReadOnlyPostCommitFocusCompleteSuppressed(t *testing.T) {
 	run := func(t *testing.T, switchReadOnly bool, wantCalls int) {
+		t.Helper()
 		readOnly := false
 		completeCalls := 0
 		root := newView(func(*Cx) Element {
@@ -890,53 +897,11 @@ func TestEditorReadOnlyPostCommitFocusCompleteSuppressed(t *testing.T) {
 func TestTextKillBufferSourceResetAndOpenLineCR(t *testing.T) {
 	kill := platform.KeyEvent{Down: true, Key: "k", Mods: platform.ModCtrl, Command: platform.EditCommandKillToParagraphEnd}
 
-	t.Run("submit_on_enter_and_controlled_replace_reset_kill_append", func(t *testing.T) {
-		val := "first\nsecond\nthird"
-		submitted := 0
-		root := newView(func(*Cx) Element {
-			return Div().ID("root").Column().Child(
-				Editor("ed", val).Width(200).SubmitOnEnter().
-					OnSubmit(func(*Cx) { submitted++ }).
-					OnChange(func(_ *Cx, s string) { val = s }),
-			)
-		})
-		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 180})
-		defer h.Close()
-
-		h.Focus("root/ed")
-		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
-		sendPlatformKey(h, kill)
-		if h.app.killBuf != "first" || !h.app.killAppend {
-			t.Fatalf("initial kill: buf=%q append=%v", h.app.killBuf, h.app.killAppend)
-		}
-		must(t, h.Press("enter"))
-		if submitted != 1 || h.app.killAppend {
-			t.Fatalf("SubmitOnEnter did not reset killAppend: submitted=%d append=%v", submitted, h.app.killAppend)
-		}
-		sendPlatformKey(h, kill)
-		if h.app.killBuf != "\n" {
-			t.Fatalf("kill after submit appended instead of overwriting: buf=%q", h.app.killBuf)
-		}
-
-		// External controlled replacement reconciles edit state and resets killAppend.
-		update(h, root, func() { val = "replacement" })
-		h.do(func() { _ = h.w.fieldEdit(h.w.focusedNode()) })
-		if h.app.killAppend {
-			t.Fatal("external controlled replacement did not reset killAppend")
-		}
-		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
-		sendPlatformKey(h, kill)
-		if h.app.killBuf != "replacement" {
-			t.Fatalf("kill after external replace got %q, want %q", h.app.killBuf, "replacement")
-		}
-	})
-
-	t.Run("set_focus_id_and_retire_reasons_reset_kill_append", func(t *testing.T) {
-		val := "alpha beta"
+	t.Run("bare_modifier_keys_preserve_consecutive_kills", func(t *testing.T) {
+		val := "aa\nbb\ncc"
 		root := newView(func(*Cx) Element {
 			return Div().ID("root").Column().Child(
 				TextArea("a", val).Width(200).OnChange(func(_ *Cx, s string) { val = s }),
-				TextField("other", ""),
 			)
 		})
 		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 180})
@@ -945,20 +910,187 @@ func TestTextKillBufferSourceResetAndOpenLineCR(t *testing.T) {
 		h.Focus("root/a")
 		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
 		sendPlatformKey(h, kill)
-		if !h.app.killAppend {
-			t.Fatal("expected killAppend=true after kill")
+		// Simulate macOS flagsChanged bare modifier presses between consecutive kills.
+		for _, modKey := range []string{"ctrl", "shift", "alt", "cmd", "capslock", "fn"} {
+			sendPlatformKey(h, platform.KeyEvent{Down: true, Key: modKey, Mods: platform.ModCtrl})
 		}
-		h.do(func() { h.w.setFocusID("root/other") })
-		if h.app.killAppend {
-			t.Fatal("setFocusID did not reset killAppend")
+		sendPlatformKey(h, kill)
+		sendPlatformKey(h, kill)
+		if val != "\ncc" || h.app.kill.buf != "aa\nbb" {
+			t.Fatalf("consecutive kills interrupted by modifiers: val=%q buf=%q", val, h.app.kill.buf)
+		}
+	})
+
+	t.Run("unrelated_field_window_and_verify_do_not_interrupt_kills", func(t *testing.T) {
+		val, side := "aa\nbb\ncc", "old"
+		num := 1.0
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextArea("a", val).Width(200).OnChange(func(_ *Cx, s string) { val = s }),
+				TextField("side", side).Width(160).OnChange(func(_ *Cx, s string) { side = s }),
+				NumberField("num", num).Width(160).OnChange(func(_ *Cx, v float64) { num = v }),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 220, verifyIncremental: true})
+		defer h.Close()
+
+		root2 := newView(func(*Cx) Element {
+			return Div().ID("w2").Column().Child(TextField("x", ""), TextField("y", ""))
+		})
+		var w2 *Window
+		h.Run(func(a *App) { w2 = a.OpenWindow(WindowOptions{Hidden: true, Width: 200, Height: 120}, root2) })
+		defer w2.Close()
+
+		h.Focus("root/a")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "aa" {
+			t.Fatalf("initial kill buf=%q, want %q", h.app.kill.buf, "aa")
 		}
 
-		for _, reason := range []retireReason{retireModalBlock, retireHide, retireClose} {
-			h.app.killAppend = true
-			h.do(func() { _ = h.w.retireAllInternal(reason) })
-			if h.app.killAppend {
-				t.Fatalf("retireAllInternal(%d) did not reset killAppend", reason)
+		// Non-focused sibling reconcileEdit, NumberField external reset, verifying() replay,
+		// and sibling window setFocusID / retireHide must leave W1's kill chain intact.
+		update(h, root, func() { side = "new"; num = 42 })
+		h.do(func() {
+			if n := h.w.presented.byID.get("root/side"); n != nil {
+				_ = h.w.fieldEdit(n)
 			}
+			if n := h.w.presented.byID.get("root/num"); n != nil {
+				_ = h.w.fieldEdit(n)
+			}
+			w2.rt.setFocusID("w2/y")
+			_ = w2.rt.retireAllInternal(retireHide)
+			seqBefore := h.w.killSeq
+			h.w.verify = &verifyPass{replaying: true}
+			h.w.bumpKillSeq()
+			h.w.verify = nil
+			if h.w.killSeq != seqBefore {
+				t.Fatalf("verifying() mutated killSeq: %d -> %d", seqBefore, h.w.killSeq)
+			}
+		})
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "aa\n" {
+			t.Fatalf("unrelated updates interrupted kill chain: buf=%q, want %q", h.app.kill.buf, "aa\n")
+		}
+	})
+
+	t.Run("completion_search_clear_ime_submit_wall_and_click_interrupt_kills", func(t *testing.T) {
+		val, query := "first\nsecond\nthird", "abc"
+		submitted := 0
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				Editor("ed", val).Width(200).SubmitOnEnter().
+					Complete(func(_ *Cx, r *CompletionRequest) {
+						r.Show([]Completion{{Label: "one", From: 0, To: 0}, {Label: "two", From: 0, To: 0}})
+					}).
+					OnSubmit(func(*Cx) { submitted++ }).
+					OnChange(func(_ *Cx, s string) { val = s }),
+				SearchField("q", query).Width(160).OnChange(func(_ *Cx, s string) { query = s }),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 240})
+		defer h.Close()
+
+		resetDoc := func() {
+			update(h, root, func() { val = "first\nsecond\nthird" })
+			h.Focus("root/ed")
+			h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		}
+
+		// SubmitOnEnter breaks appending.
+		resetDoc()
+		sendPlatformKey(h, kill)
+		must(t, h.Press("enter"))
+		if submitted != 1 {
+			t.Fatalf("expected submit, got %d", submitted)
+		}
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "\n" {
+			t.Fatalf("kill after SubmitOnEnter appended: buf=%q", h.app.kill.buf)
+		}
+
+		// Completion list navigation breaks appending.
+		resetDoc()
+		sendPlatformKey(h, kill)
+		must(t, h.Press("ctrl-space"))
+		must(t, h.Press("down"))
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "\n" {
+			t.Fatalf("kill after completion navigation appended: buf=%q", h.app.kill.buf)
+		}
+
+		// Left arrow hitting start wall breaks appending.
+		resetDoc()
+		sendPlatformKey(h, kill)
+		must(t, h.Press("left"))
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "\n" {
+			t.Fatalf("kill after wall arrow appended: buf=%q", h.app.kill.buf)
+		}
+
+		// In-place pointer click breaks appending.
+		resetDoc()
+		sendPlatformKey(h, kill)
+		var px, py float32
+		h.do(func() {
+			b := h.w.presented.byID.get("root/ed").contentBox()
+			px, py = b.X, b.Y
+		})
+		h.ClickAt(px+2, py+2)
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "\n" {
+			t.Fatalf("kill after in-place click appended: buf=%q", h.app.kill.buf)
+		}
+
+		// IME preedit cancelled with Escape breaks appending.
+		resetDoc()
+		sendPlatformKey(h, kill)
+		h.do(func() { h.w.preeditInput("ni", 2) })
+		must(t, h.Press("escape"))
+		h.do(func() { h.w.preeditInput("", 0) })
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "\n" {
+			t.Fatalf("kill after IME preedit cancel appended: buf=%q", h.app.kill.buf)
+		}
+
+		// SearchField clear button click breaks appending.
+		resetDoc()
+		sendPlatformKey(h, kill)
+		must(t, h.Click("root/q/clear"))
+		h.Focus("root/ed")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "\n" {
+			t.Fatalf("kill after SearchField clear appended: buf=%q", h.app.kill.buf)
+		}
+	})
+
+	t.Run("controlled_rejection_does_not_pollute_kill_buf", func(t *testing.T) {
+		val := "keep me"
+		reject := true
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextArea("a", val).Width(200).OnChange(func(_ *Cx, s string) {
+					if !reject {
+						val = s
+					}
+				}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 180})
+		defer h.Close()
+
+		h.app.kill.buf = "previous"
+		h.Focus("root/a")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		sendPlatformKey(h, kill)
+		if val != "keep me" || h.app.kill.buf != "previous" {
+			t.Fatalf("controlled rejection polluted kill buffer: val=%q buf=%q", val, h.app.kill.buf)
+		}
+		reject = false
+		sendPlatformKey(h, kill)
+		if val != "" || h.app.kill.buf != "keep me" {
+			t.Fatalf("accepted kill after rejection got val=%q buf=%q", val, h.app.kill.buf)
 		}
 	})
 

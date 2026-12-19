@@ -419,16 +419,24 @@ func (w *windowRuntime) syncEditWithNode(n *node, ed *editState) {
 // while an external replacement (including formatting) starts fresh.
 func (w *windowRuntime) reconcileEdit(n *node, ed *editState, prop string) {
 	if prop == ed.text {
+		w.app.commitPendingKill(w, n.id, ed)
 		ed.lastProp = prop
 		ed.clearPending()
 		return
 	}
-	w.app.resetKillAppend()
 	w.discardFieldPreedit(n)
 	if isEditor(n) {
 		w.closeCompletion(n, ed)
 	}
-	if !ed.rollbackPending(prop) {
+	pendingKill := w.app.matchesPendingKill(w, n.id, ed)
+	if ed.rollbackPending(prop) {
+		if pendingKill {
+			w.app.rollbackPendingKill()
+		}
+	} else {
+		if pendingKill {
+			w.app.commitPendingKill(w, n.id, ed)
+		}
 		ed.reset(prop)
 	}
 	ed.lastProp = prop

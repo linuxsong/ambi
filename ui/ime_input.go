@@ -87,7 +87,6 @@ func (w *windowRuntime) textInputBody(s string) {
 		return
 	}
 	prev := ed.text
-	w.app.resetKillAppend()
 	ed.record(editTyping)
 	ed.insert(s)
 	w.fieldChanged(fn, ed)
@@ -119,6 +118,9 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 			w.cancelComposition()
 		}
 		return
+	}
+	if s != "" || w.composing {
+		w.bumpKillSeq()
 	}
 	wasComposing := w.composing
 	if s == "" && w.composing && w.menuAfterIME != "" {
@@ -256,7 +258,6 @@ func withPreedit(ed *editState, pre string, preCaret int) (shown string, start, 
 }
 
 func (w *windowRuntime) submitField(n *node) {
-	w.app.resetKillAppend()
 	cx := w.nodeContext(n)
 	if isEditor(n) {
 		if ed := w.fieldEdit(n); ed != nil {

@@ -1223,6 +1223,11 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 	var plan teardownPlan
 	w.interact.normalUp = normalUpState{}
 	w.cancelTextClickInternal()
+	switch reason {
+	case retireDeactivate, retireModalBlock, retireClose, retireHide, retireTrayFreeze:
+		w.bumpKillSeq()
+	default:
+	}
 
 	switch reason {
 	case retireCompletionReplace:
@@ -1249,7 +1254,6 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 		return plan
 
 	case retireDeactivate:
-		w.app.resetKillAppend()
 		w.interact.areaDrag = areaSelectionDrag{}
 		w.interact.wheelScrolled = false
 		w.clearTitleBarGesture()
@@ -1268,7 +1272,6 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 	w.interact.host.scrollLatch = [2]string{}
 
 	if reason == retireModalBlock || reason == retireClose || reason == retireHide {
-		w.app.resetKillAppend()
 		w.clearTitleBarGesture()
 	}
 

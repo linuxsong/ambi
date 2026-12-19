@@ -8,26 +8,100 @@ import (
 	"github.com/linuxsong/ambi/internal/text"
 )
 
-func (a *App) resetKillAppend() {
-	if a != nil {
-		a.killAppend = false
+// killBuffer holds the app-wide Emacs kill text together with the exact
+// window, field, edit epoch, document revision, and window sequence token
+// required to append consecutive kill commands.
+type killBuffer struct {
+	buf       string
+	prev      string // snapshot before unconfirmed controlled kills (for rollback)
+	pending   bool
+	win       *windowRuntime
+	fieldID   string
+	editEpoch uint64
+	textRev   uint64
+	seq       uint64
+}
+
+func isModifierKey(k KeyName) bool {
+	switch strings.ToLower(string(k)) {
+	case "shift", "ctrl", "control", "alt", "option", "cmd", "command", "meta", "super", "capslock", "fn":
+		return true
+	default:
+		return false
 	}
 }
 
-func (a *App) storeKill(killed string, secure bool) {
+func (w *windowRuntime) bumpKillSeq() {
+	if !w.verifying() {
+		w.killSeq++
+	}
+}
+
+func (a *App) canAppendKill(w *windowRuntime, fieldID string, ed *editState) bool {
+	return a != nil && w != nil && ed != nil &&
+		a.kill.win == w && a.kill.fieldID == fieldID &&
+		a.kill.editEpoch == ed.epoch && a.kill.textRev == ed.textRevision &&
+		a.kill.seq == w.killSeq
+}
+
+func (a *App) matchesPendingKill(w *windowRuntime, fieldID string, ed *editState) bool {
+	return a != nil && w != nil && ed != nil && a.kill.pending &&
+		a.kill.win == w && a.kill.fieldID == fieldID &&
+		a.kill.editEpoch == ed.epoch && a.kill.textRev == ed.textRevision
+}
+
+func (a *App) commitPendingKill(w *windowRuntime, fieldID string, ed *editState) {
+	if a.matchesPendingKill(w, fieldID, ed) {
+		a.kill.prev = ""
+		a.kill.pending = false
+	}
+}
+
+func (a *App) rollbackPendingKill() {
+	if a == nil || !a.kill.pending {
+		return
+	}
+	a.kill.buf = a.kill.prev
+	a.kill.prev = ""
+	a.kill.pending = false
+	a.kill.win = nil
+}
+
+func (a *App) recordKill(w *windowRuntime, fieldID string, ed *editState, killed string, secure, appendKill bool) {
 	if a == nil {
 		return
 	}
 	if secure {
-		a.killAppend = false
+		a.kill.win = nil
+		a.kill.prev = ""
+		a.kill.pending = false
 		return
 	}
-	if a.killAppend {
-		a.killBuf += killed
-	} else {
-		a.killBuf = killed
+	prev, pending := "", false
+	if ed.pending.active {
+		pending = true
+		if a.kill.pending && appendKill {
+			prev = a.kill.prev
+		} else {
+			prev = a.kill.buf
+		}
 	}
-	a.killAppend = true
+	if appendKill {
+		a.kill.buf += killed
+	} else {
+		a.kill.buf = killed
+	}
+	w.killSeq++
+	a.kill = killBuffer{
+		buf:       a.kill.buf,
+		prev:      prev,
+		pending:   pending,
+		win:       w,
+		fieldID:   fieldID,
+		editEpoch: ed.epoch,
+		textRev:   ed.textRevision,
+		seq:       w.killSeq,
+	}
 }
 
 // resolveEditCommand returns cmd when provided by the platform, or maps direct
@@ -270,17 +344,22 @@ func (w *windowRuntime) killToParagraphEnd(n *node, ed *editState) {
 			return
 		}
 	}
-	w.app.storeKill(ed.text[start:end], n.tf.secure)
+	killed := ed.text[start:end]
+	appendKill := w.app.canAppendKill(w, n.id, ed)
 	ed.record(editDeleting)
 	ed.replace(start, end, "")
+	revAfter := ed.textRevision
 	w.fieldChanged(n, ed)
+	if ed.textRevision == revAfter {
+		w.app.recordKill(w, n.id, ed, killed, n.tf.secure, appendKill)
+	}
 }
 
 func (w *windowRuntime) yankKillBuffer(n *node, ed *editState) {
-	if w.app == nil || w.app.killBuf == "" {
+	if w.app == nil || w.app.kill.buf == "" {
 		return
 	}
-	s := sanitizeFor(n, w.app.killBuf)
+	s := sanitizeFor(n, w.app.kill.buf)
 	if ed.selected() == s {
 		return
 	}

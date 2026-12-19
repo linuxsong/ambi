@@ -319,6 +319,14 @@ func (w *windowRuntime) keyBody(pe platform.KeyEvent) bool {
 		return false
 	}
 	e := toKeyEvent(pe)
+	if !isModifierKey(e.Key) {
+		seq := w.killSeq
+		defer func() {
+			if w.killSeq == seq {
+				w.bumpKillSeq()
+			}
+		}()
+	}
 	if e.Key == KeyEscape && e.Mods == 0 {
 		w.cancelTextClick()
 	}

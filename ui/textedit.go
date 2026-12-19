@@ -828,9 +828,6 @@ func (w *windowRuntime) applyEditKey(n *node, ed *editState, e KeyEvent, cmd pla
 		// in a text area is text, though, so it does nothing.
 		return n.tf.multiline && e.Key == "enter" && e.Mods == 0
 	}
-	if resolved != platform.EditCommandKillToParagraphEnd {
-		w.app.resetKillAppend()
-	}
 	if resolved != platform.EditCommandNone {
 		return w.applyEditCommand(n, ed, resolved)
 	}
@@ -1080,7 +1077,6 @@ func (w *windowRuntime) commitFieldText(n *node, value string, cause renderCause
 	v := sanitizeFor(n, value)
 	ed := w.fieldEdit(n)
 	if ed != nil {
-		w.app.resetKillAppend()
 		if isEditor(n) {
 			w.closeCompletion(n, ed)
 		}
@@ -1176,7 +1172,7 @@ func fieldShown(n *node, value string) (shown string, at func(int) int, placehol
 
 // fieldPointer places the caret at p.
 func (w *windowRuntime) fieldPointer(n *node, p Point, extend bool) {
-	w.app.resetKillAppend()
+	w.bumpKillSeq()
 	ed := w.fieldEdit(n)
 	if ed == nil || extend && w.staleUnit(n, ed) {
 		return

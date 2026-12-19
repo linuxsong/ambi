@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 type dndList struct {
@@ -462,4 +464,296 @@ func TestDragPreviewKeepsGrabPointAcrossReflowAndScroll(t *testing.T) {
 		t.Errorf("return glide started at %v, want the preview's origin", q.Bounds)
 	}
 	noErrors(t, h)
+}
+
+func TestDragIgnorePreventsAncestorDrag(t *testing.T) {
+	var drops, ignoredClicks, nestedDrops int
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Column().Gap(8).Child(
+			Div().ID("card").Row().Width(220).Height(40).Draggable("card").
+				Child(
+					Button("plain", "Plain").Width(60).Height(30),
+					Div().ID("guard").DragIgnore().Row().Gap(4).Child(
+						Button("close", "Close").Width(60).Height(30).OnClick(func(*Cx) { ignoredClicks++ }),
+						Div().ID("inner").Width(50).Height(30).Draggable("inner"),
+					),
+				),
+			Div().ID("target").Width(220).Height(60).
+				OnDrop(func(_ *Cx, e DropEvent) {
+					switch e.Source {
+					case "root/card":
+						drops++
+					case "root/card/guard/inner":
+						nestedDrops++
+					}
+				}),
+		)
+	})
+	h := headless(t, v)
+
+	// Pressing and dragging from a DragIgnore descendant does not arm the ancestor drag,
+	// so StartDrag's release completes the button click normally.
+	if err := h.StartDrag("root/card/guard/close"); err == nil {
+		t.Fatal("StartDrag on DragIgnore child unexpectedly armed ancestor drag")
+	}
+	if ignoredClicks != 1 {
+		t.Fatalf("clicks after un-armed drag release on DragIgnore button = %d, want 1", ignoredClicks)
+	}
+	if err := h.Click("root/card/guard/close"); err != nil || ignoredClicks != 2 {
+		t.Fatalf("click on DragIgnore button: err=%v clicks=%d", err, ignoredClicks)
+	}
+
+	// A plain child button without DragIgnore still starts the ancestor drag.
+	if err := h.DragTo("root/card/plain", "root/target"); err != nil {
+		t.Fatal(err)
+	}
+	if drops != 1 {
+		t.Fatalf("drops from plain child button = %d, want 1", drops)
+	}
+
+	// A Draggable nested inside a DragIgnore container still drags independently.
+	if err := h.DragTo("root/card/guard/inner", "root/target"); err != nil {
+		t.Fatal(err)
+	}
+	if nestedDrops != 1 {
+		t.Fatalf("nestedDrops = %d, want 1", nestedDrops)
+	}
+	noErrors(t, h)
+}
+
+func TestDragAutoScroll2DNestedAndRTL(t *testing.T) {
+	// Nested horizontal outer scroller and vertical inner scroller scroll on both axes.
+	t.Run("nested_xy", func(t *testing.T) {
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Child(
+				Div().ID("xscroll").Row().Width(140).Height(120).OverflowXScroll().Child(
+					Div().ID("yscroll").Column().Width(320).Height(120).Shrink(0).OverflowYScroll().Child(
+						Div().ID("src").Width(320).Height(30).Shrink(0).Draggable("src"),
+						Div().Width(320).Height(260).Shrink(0),
+					),
+				),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 220, Height: 180, ManualClock: true})
+		defer h.Close()
+		must(t, h.StartDrag("root/xscroll/yscroll/src"))
+		must(t, h.DragOverAt("root/xscroll", 138, 118))
+		for range 8 {
+			h.Advance(50 * time.Millisecond)
+		}
+		var sx, sy float32
+		h.do(func() {
+			sx = h.w.states["root/xscroll"].scroll.X
+			sy = h.w.states["root/xscroll/yscroll"].scroll.Y
+		})
+		if sx <= 0 || sy <= 0 {
+			t.Fatalf("nested auto-scroll = (%v, %v), want both > 0", sx, sy)
+		}
+		h.Drop()
+		noErrors(t, h)
+	})
+
+	// RTL horizontal container auto-scrolls toward negative X at its leading (left) edge.
+	t.Run("rtl_x", func(t *testing.T) {
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").LayoutDirection(LayoutDirectionRightToLeft).Child(
+				Div().ID("strip").Row().Width(140).Height(40).OverflowXScroll().Child(
+					Div().ID("item0").Width(100).Height(40).Shrink(0).Draggable("0"),
+					Div().ID("item1").Width(100).Height(40).Shrink(0),
+					Div().ID("item2").Width(100).Height(40).Shrink(0),
+				),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 80, ManualClock: true})
+		defer h.Close()
+		must(t, h.StartDrag("root/strip/item0"))
+		must(t, h.DragOverAt("root/strip", 2, 20))
+		for range 6 {
+			h.Advance(50 * time.Millisecond)
+		}
+		var sx float32
+		h.do(func() { sx = h.w.states["root/strip"].scroll.X })
+		if sx >= 0 {
+			t.Fatalf("RTL auto-scroll X = %v, want < 0", sx)
+		}
+		h.Drop()
+		noErrors(t, h)
+	})
+
+	// External OS drag hovering near the right edge auto-scrolls X.
+	t.Run("external_x", func(t *testing.T) {
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Child(
+				Div().ID("strip").Row().Width(140).Height(60).OverflowXScroll().
+					OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }).
+					Child(Div().Width(360).Height(60).Shrink(0)),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 100, ManualClock: true})
+		defer h.Close()
+		h.DragExternalAt(138, 30, DataFormatText, DropCopy)
+		for range 8 {
+			h.Advance(50 * time.Millisecond)
+		}
+		var sx float32
+		h.do(func() { sx = h.w.states["root/strip"].scroll.X })
+		if sx <= 0 {
+			t.Fatalf("external drag auto-scroll X = %v, want > 0", sx)
+		}
+		h.do(func() { h.w.externalDragLeave() })
+		noErrors(t, h)
+	})
+}
+
+func TestDragPreviewCapsuleAndIndicatorOverlay(t *testing.T) {
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Column().Child(
+			Div().ID("src").Width(80).Height(30).Background(blue).Draggable("src"),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 200, ManualClock: true})
+	defer h.Close()
+	customCountCalled := 0
+	s := DefaultStrings()
+	s.DragItemsCount = func(n int) string {
+		customCountCalled++
+		return fmt.Sprintf("%d selected", n)
+	}
+	h.Run(func(a *App) { a.SetStrings(s) })
+	theme := LightTheme()
+	h.Run(func(a *App) { a.SetTheme(theme) })
+
+	must(t, h.StartDrag("root/src"))
+	h.do(func() {
+		d := h.w.interact.dnd
+		d.preview = &dragPreview{label: "Dragged item", count: 3}
+		d.axisLock = dragAxisX
+		d.indicator = dragIndicator{
+			active:   true,
+			kind:     indicatorLine,
+			rect:     Rect{X: 120, Y: 0, Width: 2, Height: 30},
+			clip:     Rect{X: 0, Y: 0, Width: 300, Height: 100},
+			startDot: true,
+			vertical: true,
+		}
+		if got := d.previewOrigin(Point{X: 160, Y: 90}); got.Y != d.start.Y-d.grab.Y {
+			t.Fatalf("axisLock X did not lock Y: got %v, start %v, grab %v", got, d.start, d.grab)
+		}
+		d.axisLock = dragAxisY
+		if got := d.previewOrigin(Point{X: 160, Y: 90}); got.X != d.start.X-d.grab.X {
+			t.Fatalf("axisLock Y did not lock X: got %v, start %v, grab %v", got, d.start, d.grab)
+		}
+		d.axisLock = dragAxisNone
+		h.w.markDirty()
+	})
+	h.Advance(0)
+	if customCountCalled == 0 {
+		t.Fatal("capsule preview did not call Strings.DragItemsCount")
+	}
+	var hasBadge, hasIndicator, hasGlyphs bool
+	h.do(func() {
+		sc := h.w.presented.scene
+		hasGlyphs = len(sc.Glyphs) > 0
+		for _, q := range sc.Quads {
+			if q.Fill == toSceneColor(theme.AccentFill, 1) {
+				hasBadge = true
+			}
+			if q.Fill == toSceneColor(theme.Accent, 1) {
+				hasIndicator = true
+			}
+		}
+	})
+	if !hasBadge || !hasIndicator || !hasGlyphs {
+		t.Fatalf("overlay missing: badge=%v indicator=%v glyphs=%v", hasBadge, hasIndicator, hasGlyphs)
+	}
+
+	// Verify indicatorRing overlay.
+	h.do(func() {
+		h.w.interact.dnd.indicator = dragIndicator{
+			active: true,
+			kind:   indicatorRing,
+			rect:   Rect{X: 10, Y: 40, Width: 100, Height: 24},
+		}
+		h.w.markDirty()
+	})
+	h.Advance(0)
+	hasRing := false
+	h.do(func() {
+		for _, q := range h.w.presented.scene.Quads {
+			if q.BorderColor == toSceneColor(theme.Accent, 1) && q.BorderWidth > 0 {
+				hasRing = true
+			}
+		}
+	})
+	if !hasRing {
+		t.Fatal("indicatorRing border quad missing")
+	}
+	h.Drop()
+	noErrors(t, h)
+}
+
+func TestDragDesktopCancelPathsDoNotDrop(t *testing.T) {
+	cases := []struct {
+		name   string
+		cancel func(h *Headless)
+	}{
+		{"escape", func(h *Headless) { must(t, h.Press("escape")) }},
+		{"focus_lost", func(h *Headless) {
+			h.do(func() {
+				(*platformHandler)(h.w).FocusChanged(false)
+			})
+		}},
+		{"hide", func(h *Headless) {
+			h.do(func() {
+				plan := h.w.retireAllInternal(retireHide)
+				h.w.applyTeardownPaintOnly(&plan)
+			})
+		}},
+		{"modal_block", func(h *Headless) {
+			h.do(func() {
+				plan := h.w.retireAllInternal(retireModalBlock)
+				h.w.applyTeardownPaintOnly(&plan)
+			})
+		}},
+		{"button_canceled", func(h *Headless) {
+			h.do(func() {
+				prev := h.w.activeCancelMask
+				h.w.activeCancelMask |= buttonBitMask(platform.ButtonLeft)
+				defer func() { h.w.activeCancelMask = prev }()
+				h.w.dragRelease(h.w.interact.pointerPos)
+			})
+		}},
+		{"input_revoked", func(h *Headless) {
+			h.do(func() {
+				h.w.hidden = true
+				defer func() { h.w.hidden = false }()
+				h.w.dragRelease(h.w.interact.pointerPos)
+			})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			drops := 0
+			v := newView(func(*Cx) Element {
+				return Div().ID("root").Column().Gap(8).Child(
+					Div().ID("src").Width(80).Height(30).Draggable("src"),
+					Div().ID("dst").Width(80).Height(30).OnDrop(func(*Cx, DropEvent) { drops++ }),
+				)
+			})
+			h := headless(t, v)
+			must(t, h.StartDrag("root/src"))
+			must(t, h.DragOver("root/dst"))
+			tc.cancel(h)
+			h.Drop()
+			if drops != 0 {
+				t.Fatalf("%s unexpectedly fired OnDrop (%d)", tc.name, drops)
+			}
+			var active bool
+			h.do(func() { active = h.w.interact.dnd != nil })
+			if active {
+				t.Fatalf("%s left dndState active", tc.name)
+			}
+			noErrors(t, h)
+		})
+	}
 }

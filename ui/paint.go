@@ -86,6 +86,7 @@ func (b *builder) paint() {
 	if b.styleEffectRestart {
 		return
 	}
+	b.paintDragIndicator(sc)
 	b.paintDragGhost(sc)
 	b.paintColumnDragIndicator(sc)
 	if b.f.repainted && !b.paintNeedsRebuild {
@@ -188,12 +189,61 @@ func (b *builder) effectMoving(n *node) bool {
 	return b.f.movingEffects[n]
 }
 
-// paintDragGhost draws the dragged element again under the pointer, lifted
-// by a shadow and at 90% opacity whatever its DraggingStyle.
-func (b *builder) paintDragGhost(sc *scene.Scene) {
-	g := b.ghost
+// paintDragIndicator draws the active drop insertion line or target highlight
+// box before the drag ghost overlay.
+func (b *builder) paintDragIndicator(sc *scene.Scene) {
 	d := b.w.interact.dnd
-	if g.node == nil || d == nil || !d.active || g.opacity <= 0 {
+	if !d.isActiveInternal() || !d.indicator.active {
+		return
+	}
+	ind := d.indicator
+	bar := ind.rect
+	if !ind.clip.Empty() {
+		bar = bar.Intersect(ind.clip)
+	}
+	if bar.Empty() {
+		return
+	}
+	accent := b.th.Accent
+	switch ind.kind {
+	case indicatorNone:
+		return
+	case indicatorLine:
+		sc.AddQuad(scene.Quad{Bounds: b.phys(bar), Fill: toSceneColor(accent, 1)})
+		if !ind.startDot {
+			return
+		}
+		const dotSize float32 = 6
+		dot := Rect{X: bar.X + (bar.Width-dotSize)/2, Y: bar.Y - dotSize/2, Width: dotSize, Height: dotSize}
+		if !ind.vertical {
+			dot = Rect{X: bar.X - dotSize/2, Y: bar.Y + (bar.Height-dotSize)/2, Width: dotSize, Height: dotSize}
+		}
+		sc.AddQuad(scene.Quad{Bounds: b.phys(dot), Fill: toSceneColor(accent, 1), Radii: scene.UniformRadii(pillRadius)})
+	case indicatorRing:
+		sc.AddQuad(scene.Quad{
+			Bounds:      b.phys(bar),
+			Fill:        toSceneColor(accent, 0.12),
+			BorderColor: toSceneColor(accent, 1),
+			BorderWidth: 2 * b.scale,
+		})
+	}
+}
+
+// paintDragGhost draws the dragged element again under the pointer, lifted
+// by a shadow and at 90% opacity whatever its DraggingStyle. When a drag
+// preview snapshot is set and either the source left the frame or multiple
+// items are dragged, it draws a capsule preview with an item count badge.
+func (b *builder) paintDragGhost(sc *scene.Scene) {
+	d := b.w.interact.dnd
+	if !d.isActiveInternal() {
+		return
+	}
+	g := b.ghost
+	if d.preview != nil && (g.node == nil || g.opacity <= 0 || d.preview.count > 1) {
+		b.paintDragPreviewCapsule(sc, d)
+		return
+	}
+	if g.node == nil || g.opacity <= 0 {
 		return
 	}
 	r := b.phys(b.f.dragPreview)
@@ -201,6 +251,81 @@ func (b *builder) paintDragGhost(sc *scene.Scene) {
 	sc.AddShadow(scene.Shadow{Bounds: r, Radii: scaleStyleRadii(g.node.style.radii, ls), Blur: 16 * ls,
 		Spread: -2 * ls, Color: scene.Color{A: 0.25}})
 	sc.CopyTranslated(g.from, g.to, r.X-g.origin.X, r.Y-g.origin.Y, 0.9/g.opacity)
+}
+
+func (b *builder) layoutCapsuleLine(s string, size float32, weight text.Weight, maxW float32) (*text.Paragraph, float32) {
+	if s == "" || b.fonts == nil {
+		return nil, 0
+	}
+	st := text.Style{Size: size * b.scale, Weight: weight, Scale: b.scale, Family: b.th.FontFamily.id.String()}
+	opt := text.LayoutOptions{MaxLines: 1}
+	if maxW > 0 {
+		opt.Ellipsis, opt.MaxWidth = true, maxW*b.scale
+	}
+	para := b.fonts.Layout(s, st, opt)
+	if len(para.Lines) == 0 {
+		return para, 0
+	}
+	return para, para.Lines[0].Width / b.scale
+}
+
+func (b *builder) paintDragPreviewCapsule(sc *scene.Scene, d *dndState) {
+	preview := d.preview
+	if preview == nil {
+		return
+	}
+	fontSize := b.th.FontSize
+	if fontSize <= 0 {
+		fontSize = 14
+	}
+	countText := ""
+	if preview.count > 1 || preview.label == "" {
+		countText = b.appStrings().DragItemsCount(max(1, preview.count))
+	}
+	labelPara, labelW := b.layoutCapsuleLine(preview.label, fontSize, text.WeightMedium, 220)
+	badgeSize := max(11, fontSize-2)
+	badgePara, badgeW := b.layoutCapsuleLine(countText, badgeSize, text.WeightSemiBold, 0)
+	const padX, padY, badgePadX float32 = 10, 6, 6
+	var gap, badgeTotal float32
+	if countText != "" {
+		badgeTotal = badgeW + badgePadX*2
+		if preview.label != "" {
+			gap = 6
+		}
+	}
+	textH := fontSize * 1.4
+	if labelPara != nil && labelPara.LineHeight > 0 {
+		textH = max(textH, labelPara.LineHeight/b.scale)
+	}
+	origin := d.previewOrigin(d.last)
+	rect := Rect{X: origin.X, Y: origin.Y, Width: padX*2 + labelW + gap + badgeTotal, Height: padY*2 + textH}
+	r := b.phys(rect)
+	rad := b.th.Radius
+	if rad <= 0 {
+		rad = 6
+	}
+	radii := scene.UniformRadii(rad * b.scale)
+	sc.AddShadow(scene.Shadow{Bounds: r, Radii: radii, Blur: 14 * b.scale, Spread: -2 * b.scale, Color: scene.Color{A: 0.22}})
+	sc.AddQuad(scene.Quad{
+		Bounds:      r,
+		Fill:        toSceneColor(b.th.Surface, 0.94),
+		BorderColor: toSceneColor(b.th.Border, 0.94),
+		BorderWidth: b.scale,
+		Radii:       radii,
+	})
+	x := origin.X + padX
+	if labelPara != nil && len(labelPara.Lines) > 0 {
+		baseline := r.Y + (r.H-labelPara.LineHeight)/2 + labelPara.Baseline
+		b.addGlyphs(sc, &labelPara.Lines[0], x*b.scale, baseline, fontSize*b.scale, 1, toSceneColor(b.th.Text, 0.96))
+		x += labelW + gap
+	}
+	if badgePara != nil && len(badgePara.Lines) > 0 {
+		badgeRect := Rect{X: x, Y: origin.Y + padY - 1, Width: badgeTotal, Height: textH + 2}
+		sc.AddQuad(scene.Quad{Bounds: b.phys(badgeRect), Fill: toSceneColor(b.th.AccentFill, 1), Radii: scene.UniformRadii(pillRadius)})
+		br := b.phys(badgeRect)
+		baseline := br.Y + (br.H-badgePara.LineHeight)/2 + badgePara.Baseline
+		b.addGlyphs(sc, &badgePara.Lines[0], (badgeRect.X+badgePadX)*b.scale, baseline, badgeSize*b.scale, 1, toSceneColor(b.th.AccentText, 1))
+	}
 }
 
 type paintNodeDyn struct {

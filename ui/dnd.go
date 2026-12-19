@@ -56,6 +56,14 @@ func (d *DivElement) DraggingStyle(fn func(s *Style)) *DivElement {
 	return d
 }
 
+// DragIgnore prevents a press on this element or its descendants from arming
+// an ancestor's Draggable drag (for example a close button inside a draggable
+// tab). It does not prevent dragging a Draggable nested inside this element.
+func (d *DivElement) DragIgnore() *DivElement {
+	d.flags |= divDragIgnore
+	return d
+}
+
 // DragOverStyle refines the style of a drop target while a drag is over it
 // (for example an insertion line as a top border).
 func (d *DivElement) DragOverStyle(fn func(s *Style)) *DivElement {
@@ -68,12 +76,49 @@ const (
 	autoScrollMax  = 900 // logical px per second at the very edge
 )
 
+type dragAxisLock uint8
+
+const (
+	dragAxisNone dragAxisLock = iota
+	dragAxisX
+	dragAxisY
+)
+
+// dragPreview holds a lightweight capsule snapshot so a drag preview stays
+// visible when its virtualized or scrolled source leaves the frame, or when
+// dragging multiple items.
+type dragPreview struct {
+	label string
+	count int
+}
+
+type indicatorKind uint8
+
+const (
+	indicatorNone indicatorKind = iota
+	indicatorLine
+	indicatorRing
+)
+
+// dragIndicator describes an insertion line or drop-target highlight box drawn
+// in the overlay pass after the main tree and before the drag ghost.
+type dragIndicator struct {
+	active   bool
+	kind     indicatorKind
+	rect     Rect
+	clip     Rect
+	startDot bool
+	vertical bool
+}
+
 // dndState is a pressed or active drag of a Draggable element, or an active
 // external OS drag hovering over the window.
 type dndState struct {
 	src        string
 	pressID    string
 	pressToken gestureToken
+	pointerID  pointerID
+	axisLock   dragAxisLock
 	data       any
 	start      Point
 	grab       Point // pointer offset from the source origin at press, in window pixels
@@ -85,12 +130,55 @@ type dndState struct {
 	extMarks   discreteInputMarks // invalidations covered by the last hover
 	last       Point              // pointer at the last move
 	over       string             // drop target under the pointer
+	preview    *dragPreview
+	indicator  dragIndicator
 	// Auto-scroll of scroll containers under the pointer near their edges.
 	scroll    string  // vertical scroll container ID
 	velocity  float32 // vertical px/s, negative scrolls up
 	scrollX   string  // horizontal scroll container ID
 	velocityX float32 // horizontal px/s, negative scrolls left
 	lastStep  time.Time
+}
+
+func (d *dndState) isActiveInternal() bool {
+	return d != nil && d.active && !d.external
+}
+
+func (w *windowRuntime) dragStillActive(d *dndState) bool {
+	return w.interact.dnd == d && !w.inputRevoked()
+}
+
+func (d *dndState) previewOrigin(p Point) Point {
+	x, y := p.X-d.grab.X, p.Y-d.grab.Y
+	switch d.axisLock {
+	case dragAxisNone:
+	case dragAxisX:
+		y = d.start.Y - d.grab.Y
+	case dragAxisY:
+		x = d.start.X - d.grab.X
+	}
+	return Point{X: x, Y: y}
+}
+
+func (d *dndState) clearTransient() {
+	d.scroll, d.velocity = "", 0
+	d.scrollX, d.velocityX = "", 0
+	d.indicator = dragIndicator{}
+	d.preview = nil
+}
+
+// dragSourceBeforeIgnore walks from hit toward the root and returns the
+// nearest drag source unless a closer non-source descendant is marked DragIgnore.
+func dragSourceBeforeIgnore(f *frame, hit *node) *node {
+	for n := hit; n != nil; n = f.parent(n) {
+		if dragSourceTarget(n) {
+			return n
+		}
+		if n.dragIgnore() {
+			return nil
+		}
+	}
+	return nil
 }
 
 // armDrag remembers a press on (or inside) a Draggable element.
@@ -102,12 +190,17 @@ func (w *windowRuntime) armDrag(hit, pressed *node, p Point) {
 		(pressed != nil && (pressed.kind == kindTextField || pressed.onDrag != nil || pressed.selectable)) {
 		return
 	}
-	src := target(f, hit, dragSourceTarget)
+	src := dragSourceBeforeIgnore(f, hit)
 	if src == nil || src.disabled || f.blocked(src) {
 		return
 	}
 	r := f.windowBounds(src)
-	w.interact.dnd = &dndState{src: src.id, start: p, grab: Point{p.X - r.X, p.Y - r.Y}}
+	w.interact.dnd = &dndState{
+		src:       src.id,
+		pointerID: primaryPointerID,
+		start:     p,
+		grab:      Point{p.X - r.X, p.Y - r.Y},
+	}
 }
 
 // dragMove updates a drag; it reports whether the pointer move belongs to
@@ -148,7 +241,7 @@ func (w *windowRuntime) dragMove(p Point) bool {
 	moved := p != d.last
 	d.last = p
 	scrollY, scrollX := w.dragHover(d, src, moved)
-	if w.interact.dnd == d && !w.inputRevoked() {
+	if w.dragStillActive(d) {
 		w.updateAutoScroll(d, scrollY, scrollX, p)
 		w.markDirty()
 	}
@@ -179,13 +272,13 @@ func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) (*node, *n
 	}
 	entered := over != d.over
 	w.setDragOver(over)
-	if w.interact.dnd != d || w.inputRevoked() || w.presented == nil {
+	if !w.dragStillActive(d) || w.presented == nil {
 		return nil, nil
 	}
 	if t := w.presented.byID.get(over); t != nil && t.onDragOver != nil && (moved || entered) {
 		t.onDragOver(w.nodeContext(t), w.presented.dropEventFor(d, t, p, false))
 		w.afterHandler(t.owner, causeEvent, t.id)
-		if w.interact.dnd != d || w.inputRevoked() {
+		if !w.dragStillActive(d) {
 			return nil, nil
 		}
 	}
@@ -291,7 +384,7 @@ func (w *windowRuntime) dragRelease(p Point) bool {
 	// Hit-test again even if the pointer did not move: auto-scroll may
 	// have moved another target under it.
 	w.dragMove(p)
-	if w.interact.dnd != d || w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) {
+	if !w.dragStillActive(d) || w.buttonCanceled(platform.ButtonLeft) {
 		if w.interact.dnd == d {
 			w.cancelDrag()
 		}
@@ -332,8 +425,7 @@ func (w *windowRuntime) endDrag(notify bool) {
 		return
 	}
 	prev := w.clearDragOverState(d)
-	d.scroll, d.velocity = "", 0
-	d.scrollX, d.velocityX = "", 0
+	d.clearTransient()
 	if !d.external {
 		if st := w.states[d.src]; st != nil {
 			st.setDragging(false)

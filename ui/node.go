@@ -213,6 +213,8 @@ const (
 	nodeHoverFullFrame
 	// nodePressStyle marks a presented node whose press state repaints or styles it.
 	nodePressStyle
+	// nodeDragIgnore prevents presses on a subtree from arming an ancestor drag.
+	nodeDragIgnore
 )
 
 func (n *node) memoBuilt() bool {
@@ -226,6 +228,9 @@ func (n *node) hoverFullFrame() bool {
 }
 func (n *node) pressStyle() bool {
 	return n != nil && n.nodeBuild != nil && n.buildFlags&nodePressStyle != 0
+}
+func (n *node) dragIgnore() bool {
+	return n != nil && n.nodeBuild != nil && n.buildFlags&nodeDragIgnore != 0
 }
 
 // activatable reports whether a click or Enter activates the node. A text

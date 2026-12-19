@@ -499,6 +499,9 @@ func (h *platformHandler) FocusChanged(focused bool) {
 	if !focused {
 		w.imeCommitPending = false
 		w.closeFocusedCompletion() // like a browser blur
+		if w.interact.dnd != nil && !w.interact.dnd.external {
+			w.cancelDrag()
+		}
 	}
 	if focused {
 		w.wakeVisual()

@@ -1865,7 +1865,7 @@ func (b *builder) buildSelect(e selectLowerable, parent *node, owner View, scope
 	b.noViewReuse()
 	prevFixedTS := b.fixedTextScale
 	b.fixedTextScale = ts.fixedTextScale
-	lowered, value := e.lowerSelect(b, owner, scope, ts.layoutDirection)
+	lowered, value := e.lowerSelect(b, owner, scope, ts.layoutDirection, disabled)
 	b.fixedTextScale = prevFixedTS
 	n := b.buildDiv(lowered, parent, owner, scope, ts, disabled)
 	if n != nil {
@@ -2567,6 +2567,11 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 // syncSectionCounts computes total non-header items and the starting ordinal
 // at beforeEnd, caching prefix counts when spec provides a popup sectionCache.
 func (b *builder) syncSectionCounts(spec *listSpec, beforeEnd int) (totalItems, startIdx int) {
+	if pm, ok := spec.model.(precomputedSectionModel); ok {
+		if total, prefix := pm.sectionCounts(); len(prefix) == spec.n+1 {
+			return total, int(prefix[beforeEnd])
+		}
+	}
 	if spec.popup != nil && spec.popup.sectionCache != nil {
 		cache := spec.popup.sectionCache
 		var notifier *ModelNotifier
@@ -2797,9 +2802,14 @@ func (b *builder) buildListItemRow(n *node, rowID, key string, i, setIdx, option
 	if rowDisabled || (!spec.selectable && spec.activate == nil) {
 		return row
 	}
-	if spec.selectable && !selected {
-		hoverBg := b.th.SurfaceHover
-		row.HoverStyle(func(s *Style) { s.Background(hoverBg) })
+	if spec.selectable {
+		highlighted := customStyle && spec.popup.hasActiveRow && i == spec.popup.activeRow
+		if highlighted {
+			row.Background(b.th.SurfaceHover)
+		} else if customStyle || !selected {
+			hoverBg := b.th.SurfaceHover
+			row.HoverStyle(func(s *Style) { s.Background(hoverBg) })
+		}
 	}
 	row.selectRow = spec.selectable
 	row.OnClick(func(cx *Cx) {
@@ -2808,11 +2818,11 @@ func (b *builder) buildListItemRow(n *node, rowID, key string, i, setIdx, option
 		}
 		s := spec.liveInput()
 		at := s.indexOf(key, i)
-		if at < 0 || s.isHeaderRow(at) || s.isRowDisabled(at) {
+		if !s.isSelectableRow(at) {
 			return
 		}
-		if s.popup != nil && s.popup.onOptionClick != nil {
-			s.popup.onOptionClick(cx, at, key)
+		if s.popup != nil && s.popup.onSelect != nil {
+			s.commitRowSelect(cx, at, true)
 			return
 		}
 		s.click(cx, at)

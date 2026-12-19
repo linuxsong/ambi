@@ -290,7 +290,7 @@ func (s *SelectElement[T]) popupMinWidth() float32 {
 
 type selectLowerable interface {
 	selectID() string
-	lowerSelect(b *builder, owner View, scope string, direction LayoutDirection) (*DivElement, string)
+	lowerSelect(b *builder, owner View, scope string, direction LayoutDirection, disabled bool) (*DivElement, string)
 }
 
 type selectKeyedModel interface {
@@ -849,7 +849,8 @@ func selectIndexOfProj[T any](proj selectProjectedModel[T], key string, hint int
 }
 
 // lowerSelect builds the trigger button and, when open, the virtualized option layer.
-func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, direction LayoutDirection) (*DivElement, string) {
+func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, direction LayoutDirection, disabled bool) (*DivElement, string) {
+	_ = disabled
 	th, w := b.th, b.w
 	full := joinID(scope, s.id)
 	var st *elemState
@@ -1289,7 +1290,8 @@ func (s *SelectElement[T]) buildPopupLayer(
 		popup, popupStyle = box, box.styleRef()
 	}
 	popupMotionStyle(popupStyle, th)
-	layer := Anchored(popup).MatchWidth().OnDismiss(func(*Cx) { closeList(true) })
+	layer := Anchored(popup).MatchWidth().OnDismiss(func(*Cx) { closeList(false) })
+	layer.onDismissByKey = func(_ *Cx, keyboard bool) { closeList(keyboard) }
 	layer.popup, layer.triggerID = true, full
 	if wrapPopup {
 		layer.motionID = "select-popup"
@@ -1355,11 +1357,6 @@ func (s *SelectElement[T]) buildPopupList(
 	} else {
 		listEl.RowHeight(rowH)
 	}
-	listEl.OnSelect(func(cx *Cx, projIdx int) {
-		if projIdx >= 0 && projIdx < proj.Len() {
-			chooseKey(cx, proj.Key(projIdx), false)
-		}
-	})
 	ps := &popupListSpec{
 		ownerID:        ownerID,
 		activeRow:      activeProjIdx,
@@ -1368,8 +1365,12 @@ func (s *SelectElement[T]) buildPopupList(
 		rowID:          func(_ int, key string) string { return ss.opaqueID(key) },
 		resolveRowID:   ss.resolveOpaqueID,
 		rowLabel:       func(projIdx int) string { return s.labelOf(proj.base.Item(proj.origIndex(projIdx))) },
-		onOptionClick:  func(cx *Cx, _ int, key string) { chooseKey(cx, key, false) },
-		sectionCache:   ss.ensureSectionCache(),
+		onSelect: func(cx *Cx, _ int, key string, want bool) {
+			if want {
+				chooseKey(cx, key, false)
+			}
+		},
+		sectionCache: ss.ensureSectionCache(),
 	}
 	if s.extra != nil && s.extra.optionDisabled != nil {
 		ps.isDisabled = func(projIdx int) bool {
@@ -1392,9 +1393,6 @@ func (s *SelectElement[T]) buildOptionContent(
 		row.Cursor(CursorPointer)
 	} else {
 		row.Opacity(0.5).Cursor(CursorDefault)
-	}
-	if highlighted && !disabled {
-		row.Background(th.SurfaceHover)
 	}
 	if optFn != nil {
 		row.presentational = true

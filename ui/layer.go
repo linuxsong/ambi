@@ -14,15 +14,16 @@ import (
 // its parent's layout and is not clipped by its ancestors; actions from
 // inside it still bubble through its parent.
 type AnchoredElement struct {
-	child      Element
-	at         *Point
-	anchorRect *Rect
-	above      bool
-	gap        float32
-	matchWidth bool
-	onDismiss  func(cx *Cx)
-	trigger    *Ref
-	triggerID  string // full ID of a framework popup's trigger
+	child          Element
+	at             *Point
+	anchorRect     *Rect
+	above          bool
+	gap            float32
+	matchWidth     bool
+	onDismiss      func(cx *Cx)
+	onDismissByKey func(cx *Cx, keyboard bool)
+	trigger        *Ref
+	triggerID      string // full ID of a framework popup's trigger
 	// passThrough layers (tooltips) are painted but take no pointer input.
 	passThrough       bool
 	beside            bool
@@ -584,7 +585,7 @@ func (w *windowRuntime) dismissFromInputTo(n *node, source dismissSource, dst *[
 		}
 		if trigger := f.layerTrigger(l.layer); trigger != nil {
 			if f.contains(trigger, n) {
-				if activation && l.layer.trigger != nil && w.enqueueOrRunDismiss(l, dst) {
+				if activation && l.layer.trigger != nil && w.enqueueOrRunDismiss(l, dst, false) {
 					consumed = true
 				}
 				continue
@@ -592,7 +593,7 @@ func (w *windowRuntime) dismissFromInputTo(n *node, source dismissSource, dst *[
 		} else if f.contains(f.parent(l), n) {
 			continue
 		}
-		w.enqueueOrRunDismiss(l, dst)
+		w.enqueueOrRunDismiss(l, dst, false)
 	}
 	return consumed
 }
@@ -669,10 +670,14 @@ func (w *windowRuntime) pressDismissesLayer(hit *node, p Point) bool {
 // runDismiss calls the OnDismiss of layer root l once per presented frame
 // (dismissals may nest: closing a menu moves focus).
 func (w *windowRuntime) runDismiss(l *node) bool {
-	return w.enqueueOrRunDismiss(l, nil)
+	return w.enqueueOrRunDismiss(l, nil, false)
 }
 
-func (w *windowRuntime) enqueueOrRunDismiss(l *node, dst *[]postCommitEvent) bool {
+func (w *windowRuntime) runDismissKey(l *node, keyboard bool) bool {
+	return w.enqueueOrRunDismiss(l, nil, keyboard)
+}
+
+func (w *windowRuntime) enqueueOrRunDismiss(l *node, dst *[]postCommitEvent, keyboard bool) bool {
 	if w.dismissedIn != w.presented {
 		w.dismissed, w.dismissedIn = map[*node]bool{}, w.presented
 	}
@@ -681,7 +686,11 @@ func (w *windowRuntime) enqueueOrRunDismiss(l *node, dst *[]postCommitEvent) boo
 	}
 	w.dismissed[l] = true
 	if dst == nil {
-		l.layer.onDismiss(w.nodeContext(l))
+		if l.layer.onDismissByKey != nil {
+			l.layer.onDismissByKey(w.nodeContext(l), keyboard)
+		} else {
+			l.layer.onDismiss(w.nodeContext(l))
+		}
 		w.afterHandler(l.owner, causeEvent, l.id)
 		return true
 	}
@@ -701,7 +710,7 @@ func (w *windowRuntime) dismissTopLayer() bool {
 	f := w.presented
 	for i := len(f.root.children) - 1; i >= 1; i-- {
 		l := f.root.children[i]
-		if l.layer != nil && l.layer.onDismiss != nil && !l.layer.scrim && !l.layer.noEscapeDismiss && !f.blocked(l) && w.runDismiss(l) {
+		if l.layer != nil && l.layer.onDismiss != nil && !l.layer.scrim && !l.layer.noEscapeDismiss && !f.blocked(l) && w.runDismissKey(l, true) {
 			if l.layer.usesPopoverFocus() && l.id != "" {
 				w.markPopoverDismiss(l.id, popoverDismissEsc)
 			}

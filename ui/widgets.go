@@ -870,7 +870,7 @@ type popupListSpec struct {
 	rowID          func(i int, key string) string // opaque row node ID builder (nil uses key)
 	resolveRowID   func(rowID string) string      // maps opaque row ID back to logical key
 	rowLabel       func(i int) string             // explicit semantic label for option rows
-	onOptionClick  func(cx *Cx, i int, key string)
+	onSelect       func(cx *Cx, i int, key string, want bool)
 	sectionCache   *popupSectionCache
 }
 
@@ -947,16 +947,17 @@ func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 		popupMode: l.popupMode,
 	}
 	d.list = spec
+	hasPopupSelect := l.popup != nil && l.popup.onSelect != nil
 	if l.selection != nil {
 		spec.multi = &multiSelect{s: l.selection, change: l.onSelChange, hint: -1}
 		spec.selected = -1
-	} else if onSelect := l.onSelect; onSelect != nil || spec.activate != nil || l.focusable && spec.tree != nil && spec.tree.expand != nil {
+	} else if onSelect := l.onSelect; onSelect != nil || hasPopupSelect || spec.activate != nil || l.focusable && spec.tree != nil && spec.tree.expand != nil {
 		cur := l.selected
 		if spec.isHeaderRow(cur) {
 			cur = -1
 		}
 		var cursor *listCursor
-		if onSelect == nil {
+		if onSelect == nil && !hasPopupSelect {
 			st := b.state(joinID(scope, l.id))
 			cursor, _ = st.comp.(*listCursor)
 			if cursor == nil {
@@ -977,7 +978,11 @@ func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 				return
 			}
 			i = max(0, min(s.n-1, i))
-			if s.isHeaderRow(i) {
+			if !s.isSelectableRow(i) {
+				return
+			}
+			if s.popup != nil && s.popup.onSelect != nil {
+				s.commitRowSelect(cx, i, true)
 				return
 			}
 			// Resolve the key after OnSelect rebuilds the model. Queue first
@@ -995,7 +1000,7 @@ func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 			}
 		}
 	}
-	spec.selectable = spec.multi != nil || l.onSelect != nil
+	spec.selectable = spec.multi != nil || l.onSelect != nil || hasPopupSelect
 	if !l.popupMode && (spec.multi != nil || spec.sel != nil) {
 		d.focusable = true
 		appKeys, typeahead := l.onKeyDown, l.typeahead

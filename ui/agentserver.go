@@ -1009,15 +1009,15 @@ func (f *frame) actOpError(n *node, target, op string) *agent.Error {
 	return nil
 }
 
-func (n *node) liveSelection() (*listSpec, int, bool) {
-	list, i := n.liveCollectionItem()
-	if list == nil || i < 0 {
-		return nil, -1, false
+func (n *node) liveSelectionState() (*listSpec, int, bool, collectionItemStatus) {
+	list, i, status := n.liveCollectionItemState()
+	if status != collectionItemOK {
+		return list, i, false, status
 	}
 	if list.multi != nil {
-		return list, i, list.multi.s.Has(list.key(i))
+		return list, i, list.multi.s.Has(list.key(i)), collectionItemOK
 	}
-	return list, i, list.selected == i
+	return list, i, list.selected == i, collectionItemOK
 }
 
 func (s *agentSession) act(w *windowRuntime, p agent.ActParams) (uint64, *agent.Error) {
@@ -1045,9 +1045,12 @@ func (s *agentSession) act(w *windowRuntime, p agent.ActParams) (uint64, *agent.
 		}
 	case agent.OpSelect, agent.OpDeselect:
 		want := p.Op == agent.OpSelect
-		if list, _, selected := n.liveSelection(); list == nil {
-			return 0, actionError(errGridItemGone)
-		} else if selected == want {
+		list, _, selected, status := n.liveSelectionState()
+		if err := collectionStatusError(status); err != nil {
+			return 0, actionError(err)
+		}
+		isSinglePopup := want && list.popup != nil && list.popup.onSelect != nil && list.multi == nil
+		if selected == want && !isSinglePopup {
 			return nextGen, nil
 		}
 		w.dismissFrom(n)
@@ -1055,19 +1058,16 @@ func (s *agentSession) act(w *windowRuntime, p agent.ActParams) (uint64, *agent.
 		if w.closed {
 			return 0, &agent.Error{Code: agent.ErrNotFound, Message: "no presented window"}
 		}
-		list, i, selected := n.liveSelection()
-		if list == nil {
-			return 0, actionError(errGridItemGone)
+		list, i, selected, status := n.liveSelectionState()
+		if err := collectionStatusError(status); err != nil {
+			return 0, actionError(err)
 		}
-		if selected == want {
+		isSinglePopup = want && list.popup != nil && list.popup.onSelect != nil && list.multi == nil
+		if selected == want && !isSinglePopup {
 			return nextGen, nil
 		}
 		cx := w.nodeContext(n)
-		if list.multi != nil {
-			list.setSelected(cx, i, want)
-		} else {
-			list.sel(cx, list, i)
-		}
+		list.commitRowSelect(cx, i, want)
 		w.afterHandler(n.owner, causeAgent, n.id)
 	case agent.OpExpand, agent.OpCollapse:
 		if err := w.setNodeExpanded(n, p.Op == agent.OpExpand); err != nil {
@@ -1335,6 +1335,9 @@ func actionError(err error) *agent.Error {
 	var nh ErrNoHandler
 	if errors.As(err, &nh) || errors.Is(err, errGridItemGone) {
 		return &agent.Error{Code: agent.ErrNotFound, Message: err.Error()}
+	}
+	if errors.Is(err, errCollectionItemDisabled) {
+		return &agent.Error{Code: agent.ErrDisabled, Message: err.Error()}
 	}
 	var mb errModalBlocked
 	if errors.As(err, &mb) {

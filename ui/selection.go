@@ -104,7 +104,7 @@ func modelIndexOf(n int, keyAt func(int) string, model any, key string, hint int
 	if hint >= 0 && hint < n && keyAt(hint) == key {
 		return hint
 	}
-	if km, ok := model.(keyedVersionModel); ok {
+	if km, ok := model.(keyedIndexModel); ok {
 		if i := km.indexByRowKey(key, hint); i >= 0 && i < n && keyAt(i) == key {
 			return i
 		}
@@ -225,6 +225,11 @@ func (s *listSpec) itemIndex(i int) int {
 	if s.isHeader(i) {
 		return -1
 	}
+	if pm, ok := s.model.(precomputedSectionModel); ok {
+		if _, prefix := pm.sectionCounts(); i < len(prefix) {
+			return int(prefix[i])
+		}
+	}
 	if s.popup != nil && s.popup.sectionCache != nil && s.popup.sectionCache.valid &&
 		s.popup.sectionCache.n == s.n && i < len(s.popup.sectionCache.prefix) {
 		return int(s.popup.sectionCache.prefix[i])
@@ -304,6 +309,29 @@ func (s *listSpec) cursor() int {
 		return -1
 	}
 	return cur
+}
+
+// commitRowSelect is the single selection exit for pointer clicks, Agent
+// select/deselect, and accessibility actions on collection rows.
+func (s *listSpec) commitRowSelect(cx *Cx, i int, want bool) {
+	s = s.liveInput()
+	if !s.isSelectableRow(i) {
+		return
+	}
+	if r, ok := s.model.(liveRowResolver); ok && !r.liveResolveRow(i) {
+		return
+	}
+	if s.popup != nil && s.popup.onSelect != nil {
+		s.popup.onSelect(cx, i, s.key(i), want)
+		return
+	}
+	if s.multi != nil {
+		s.setSelected(cx, i, want)
+		return
+	}
+	if s.sel != nil {
+		s.sel(cx, s, i)
+	}
 }
 
 // click selects row i as a click with the current modifiers does.

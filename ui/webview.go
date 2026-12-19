@@ -276,7 +276,7 @@ func (h *WebViewHandle) Close() {
 	h.w.closedHosts[h.id] = true
 	if h.w.plat != nil && h.w.lastTextInput.active && h.w.lastTextInput.id == h.id {
 		h.w.lastTextInput = textInputSyncState{}
-		h.w.plat.SetTextInput(nil)
+		h.w.setPlatTextInput(nil)
 		if h.w.closed {
 			st.cancelEvals()
 			return

@@ -2318,18 +2318,21 @@ func TestInterPassDeferredIMEAtomicCommit(t *testing.T) {
 						pass = 2
 						events = append(events, "size:before")
 						ph := (*platformHandler)(rt)
-						// With no pending IME input, empty Preedit clears composition synchronously.
+						// External empty Preedit must enqueue with the rest of the batch instead of clearing early.
 						ph.Preedit("", 0)
 						ph.Preedit("z", 1)
 						ph.Preedit("", 0)
 						ph.Text("z")
 						ph.ReplaceText(0, 2, "ab")
 						ph.SelectText(1, 3)
+						if !rt.composing {
+							t.Errorf("external empty Preedit cleared composition prematurely during inter-pass")
+						}
 						if got := rt.states["root/tf"].edit.text; got != "xy" {
 							t.Errorf("external IME mutated text synchronously during inter-pass: %q", got)
 						}
-						if len(rt.pendingInputs) != 5 {
-							t.Errorf("expected 5 queued IME inputs, got %d", len(rt.pendingInputs))
+						if len(rt.pendingInputs) != 6 {
+							t.Errorf("expected 6 queued IME inputs, got %d", len(rt.pendingInputs))
 						}
 						events = append(events, "size:after")
 					}
@@ -2514,6 +2517,319 @@ func TestInterPassDeferredIMEAtomicCommit(t *testing.T) {
 		if rec != "internal boom" || len(rt.pendingHostIMEs) != 0 || len(rt.postCommit) != 0 || rt.commitPhase != phaseIdle {
 			t.Fatalf("runInternalCommit panic leaked state: rec=%v hostIME=%d postCommit=%d phase=%d",
 				rec, len(rt.pendingHostIMEs), len(rt.postCommit), rt.commitPhase)
+		}
+	})
+}
+
+func TestIMESourceConvergenceGuards(t *testing.T) {
+	t.Run("inter_pass_external_preedit_clear_and_text_enqueue_whole_batch", func(t *testing.T) {
+		// Subcase A: TextField keeps composition intact for same-turn Hide settlement.
+		plat := &pcTestPlatform{commitsOnBlur: true}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		pass := 0
+		var events []string
+		var rt *windowRuntime
+		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			h := float32(30)
+			if pass == 1 {
+				h = 64
+			}
+			return Div().ID("root").Column().Width(240).Height(160).Child(
+				TextField("tf", "").Height(30).OnChange(func(_ *Cx, s string) {
+					events = append(events, "change:"+s)
+				}),
+				Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(cx *Cx, _ Size) {
+					if pass == 1 {
+						pass = 2
+						ph := (*platformHandler)(rt)
+						ph.Preedit("", 0)
+						ph.Text("你")
+						if !rt.composing || len(rt.pendingInputs) != 2 {
+							t.Errorf("external IME batch split: composing=%v pending=%d", rt.composing, len(rt.pendingInputs))
+						}
+						cx.Window().Hide()
+					}
+				}),
+			)
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+
+		rt.setFocusID("root/tf")
+		rt.composing = true
+		rt.preedit = "old"
+		pass = 1
+		rt.invalidate(rt.root)
+		rt.produceFrame(true)
+
+		if !slices.Equal(events, []string{"change:old"}) {
+			t.Fatalf("same-turn Hide after queued external clear lost composition: %v", events)
+		}
+
+		// Subcase B: Composited WebView keeps Preedit("", 0) and Text("你") in the same pendingInputs queue.
+		platWV := &pcTestPlatform{supportsHost: true, compositedHost: true}
+		var hostOrder []string
+		platWV.onHostIME = func(id string, ev platform.HostIMEEvent) {
+			hostOrder = append(hostOrder, fmt.Sprintf("%s:%d:%s", id, ev.Kind, ev.Text))
+		}
+		aWV := newApp(platWV, pcTestFonts(t))
+		aWV.SetQuitOnLastWindowClosed(false)
+		defer aWV.shutdown()
+
+		passWV := 0
+		var rtWV *windowRuntime
+		winWV := aWV.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			h := float32(30)
+			if passWV == 1 {
+				h = 64
+			}
+			return Div().ID("root").Column().Width(240).Height(160).Child(
+				WebView("wv").Width(120).Height(60),
+				Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(*Cx, Size) {
+					if passWV == 1 {
+						passWV = 2
+						ph := (*platformHandler)(rtWV)
+						ph.Preedit("", 0)
+						ph.Text("你")
+						if len(rtWV.pendingInputs) != 2 || len(rtWV.pendingHostIMEs) != 0 {
+							t.Errorf("composited WebView IME split across queues: inputs=%d hostIMEs=%d", len(rtWV.pendingInputs), len(rtWV.pendingHostIMEs))
+						}
+					}
+				}),
+			)
+		}))
+		defer winWV.Close()
+		rtWV = winWV.rt
+		rtWV.produceFrame(true)
+
+		rtWV.setFocusID("root/wv")
+		rtWV.composing = true
+		rtWV.preedit = "old"
+		passWV = 1
+		rtWV.invalidate(rtWV.root)
+		rtWV.produceFrame(true)
+
+		wantWV := []string{
+			fmt.Sprintf("root/wv:%d:", platform.HostIMEPreedit),
+			fmt.Sprintf("root/wv:%d:你", platform.HostIMECommit),
+		}
+		if !slices.Equal(hostOrder, wantWV) {
+			t.Fatalf("composited WebView replayed HostIME order = %v, want %v", hostOrder, wantWV)
+		}
+	})
+
+	t.Run("internal_setPlatTextInput_preedit_clear_bypasses_pending_queue", func(t *testing.T) {
+		plat := &pcTestPlatform{}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		var rt *windowRuntime
+		reentered := false
+		plat.onSetTextInput = func(ti *platform.TextInput) {
+			if ti == nil && rt != nil && rt.composing {
+				reentered = true
+				(*platformHandler)(rt).Preedit("", 0)
+			}
+		}
+		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Child(TextField("tf", "").Height(30))
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+
+		rt.setFocusID("root/tf")
+		rt.composing = true
+		rt.preedit = "comp"
+		rt.framePhase = framePreCommit
+		rt.enqueuePendingText("queued")
+		rt.setPlatTextInput(nil)
+		rt.framePhase = frameIdle
+
+		if !reentered || rt.composing || len(rt.pendingInputs) != 1 || rt.pendingInputs[0].text != "queued" {
+			t.Fatalf("internal SetTextInput clear misrouted: reentered=%v composing=%v pending=%+v",
+				reentered, rt.composing, rt.pendingInputs)
+		}
+	})
+
+	t.Run("commit_composition_defers_replace_and_select_text", func(t *testing.T) {
+		plat := &commitCompTestPlatform{pcTestPlatform: &pcTestPlatform{commitsOnBlur: true}}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		var events []string
+		var rt *windowRuntime
+		plat.onCommitComp = func() {
+			ph := (*platformHandler)(rt)
+			ph.ReplaceText(0, 2, "zz")
+			ph.SelectText(0, 1)
+			if len(events) != 0 {
+				t.Errorf("CommitComposition ran ReplaceText/SelectText synchronously: %v", events)
+			}
+			if len(rt.pendingInputs) != 2 {
+				t.Errorf("expected ReplaceText and SelectText queued, got %d", len(rt.pendingInputs))
+			}
+		}
+		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Child(
+				Editor("tf", "xy").Height(40).
+					OnChange(func(_ *Cx, s string) { events = append(events, "change:"+s) }).
+					Complete(func(*Cx, *CompletionRequest) { events = append(events, "complete") }),
+			)
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+
+		rt.setFocusID("root/tf")
+		rt.composing = true
+		rt.preedit = "old"
+		rt.framePhase = framePreCommit
+		rt.settleCompositionBeforeHide(false)
+		rt.framePhase = frameIdle
+
+		if len(events) != 0 || rt.states["root/tf"].edit.text != "xy" {
+			t.Fatalf("ReplaceText/SelectText during CommitComposition mutated synchronously: events=%v text=%q",
+				events, rt.states["root/tf"].edit.text)
+		}
+	})
+
+	t.Run("b3_with_pending_ime_preserves_fifo_without_preempting", func(t *testing.T) {
+		plat := &pcTestPlatform{}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		prop := ""
+		var events []string
+		var rt *windowRuntime
+		inject := false
+		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Child(
+				TextField("tf", prop).Height(30).OnChange(func(cx *Cx, s string) {
+					events = append(events, "change:"+s)
+					prop = s
+					cx.Notify()
+					if inject {
+						inject = false
+						ph := (*platformHandler)(rt)
+						ph.Preedit("2", 1)
+						ph.Preedit("", 0)
+						ph.Text("2")
+						ph.ReplaceText(0, 1, "9")
+						ph.SelectText(0, 2)
+						if len(rt.pendingInputs) != 6 {
+							t.Errorf("B3 IME preempted pending queue: len=%d", len(rt.pendingInputs))
+						}
+					}
+				}),
+			)
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+
+		rt.setFocusID("root/tf")
+		rt.framePhase = framePostCommit
+		rt.commitPhase = phaseDraining
+		rt.enqueuePendingText("1")
+		inject = true
+		rt.postCommit = append(rt.postCommit, postCommitEvent{
+			kind:   postCommitTextChange,
+			id:     "root/tf",
+			owner:  rt.root,
+			onText: rt.presented.byID.get("root/tf").tf.onChange,
+		})
+		rt.drainPostCommit()
+		rt.framePhase = frameIdle
+		rt.runInputSafeExit()
+
+		want := []string{"change:", "change:1", "change:12", "change:92"}
+		if !slices.Equal(events, want) {
+			t.Fatalf("B3 FIFO IME events = %v, want %v", events, want)
+		}
+		ed := rt.states["root/tf"].edit
+		if ed.text != "92" || ed.anchor != 0 || ed.caret != 2 {
+			t.Fatalf("B3 FIFO final state = text:%q sel:[%d,%d], want 92 [0,2]", ed.text, ed.anchor, ed.caret)
+		}
+	})
+
+	t.Run("date_segment_leave_preedit_and_remount_epoch_guard", func(t *testing.T) {
+		plat := &pcTestPlatform{commitsOnBlur: true}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		show := true
+		var got []string
+		var rt *windowRuntime
+		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			d := Div().ID("root").Width(240).Height(160)
+			if show {
+				d.Child(TextField("seg", "01").Height(30))
+			}
+			return d
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+
+		attach := func() *editState {
+			t.Helper()
+			rt.setFocusID("root/seg")
+			n := rt.presented.byID.get("root/seg")
+			n.attrs = &semAttrs{dateSegment: &dateSegmentInput{
+				text: func(_ *Cx, s string) { got = append(got, s) },
+			}}
+			return rt.fieldEdit(n)
+		}
+
+		// Live dateSegment commits via leavePreedit -> enqueueHideIMECommit.
+		attach()
+		rt.composing = true
+		rt.preedit = "07"
+		rt.framePhase = framePreCommit
+		rt.leavePreedit("")
+		rt.framePhase = frameIdle
+		rt.drainPostCommit()
+		if !slices.Equal(got, []string{"07"}) {
+			t.Fatalf("live dateSegment leavePreedit got %v, want [07]", got)
+		}
+
+		// Unmount + remount under same ID advances editEpoch and drops stale hide IME commit.
+		got = nil
+		attach()
+		rt.composing = true
+		rt.preedit = "99"
+		rt.framePhase = framePreCommit
+		rt.leavePreedit("")
+		rt.framePhase = frameIdle
+		if len(rt.postCommit) != 1 {
+			t.Fatalf("expected 1 queued hide IME commit, got %d", len(rt.postCommit))
+		}
+		staleEv := rt.postCommit[0]
+		rt.postCommit = nil
+
+		show = false
+		rt.invalidate(rt.root)
+		rt.produceFrame(true)
+		show = true
+		rt.invalidate(rt.root)
+		rt.produceFrame(true)
+		newEd := attach()
+		if newEd.epoch == staleEv.editEpoch {
+			t.Fatalf("remounted dateSegment reused stale editEpoch %d", newEd.epoch)
+		}
+
+		rt.dispatchPostCommitHideIMECommit(staleEv)
+		if len(got) != 0 {
+			t.Fatalf("stale hide IME commit leaked to remounted dateSegment: %v", got)
 		}
 	})
 }

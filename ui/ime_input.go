@@ -39,7 +39,7 @@ func (w *windowRuntime) leaveDateSegmentTo(n *node, next string, dst *[]postComm
 }
 
 func (w *windowRuntime) deferHostIME() bool {
-	return w.inPreCommitFrame() || w.commitPhaseKind() == phaseInternal
+	return w.inInternalOrPreCommit()
 }
 
 func (w *windowRuntime) stashHostIME(id string, ev platform.HostIMEEvent) {
@@ -121,7 +121,7 @@ func (w *windowRuntime) preeditInput(s string, caret int) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	if w.inInternalOrPreCommit() && w.committingCompositionDepth == 0 && (s != "" || w.hasPendingIMEInput()) {
+	if w.shouldDeferPreedit(s) {
 		w.enqueuePendingPreedit(s, caret)
 		return
 	}
@@ -240,14 +240,7 @@ func (w *windowRuntime) leavePreedit(id string) {
 		if fn.tf.readOnly {
 			return
 		}
-		if ed := w.fieldEdit(fn); ed != nil {
-			w.postCommit = append(w.postCommit, postCommitEvent{
-				kind:      postCommitHideIMECommit,
-				id:        fn.id,
-				text:      pre,
-				editEpoch: ed.epoch,
-			})
-		}
+		w.enqueueHideIMECommit(fn, pre)
 		return
 	}
 	if ed := w.fieldEdit(fn); ed != nil {
@@ -266,7 +259,7 @@ func (w *windowRuntime) cancelComposition() {
 		w.markDirty()
 	}
 	if w.plat != nil && w.lastTextInput.active {
-		w.plat.SetTextInput(nil)
+		w.setPlatTextInput(nil)
 		w.lastTextInput = textInputSyncState{}
 	}
 }

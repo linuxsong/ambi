@@ -415,6 +415,13 @@ func (h *platformHandler) Preedit(s string, caret int) {
 		idleProbeRecordExternal(idleExtKey)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if w.shouldDeferPreedit(s) {
+		w.enqueuePendingPreedit(s, caret)
+		return
+	}
 	in := w.metricTextInputBegin()
 	w.preeditInput(s, caret)
 	w.metricInputEnd(in)
@@ -428,6 +435,13 @@ func (h *platformHandler) ReplaceText(start, end int, s string) {
 		idleProbeRecordExternal(idleExtKey)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if w.shouldDeferIMEInput() {
+		w.enqueuePendingReplaceText(start, end, s)
+		return
+	}
 	in := w.metricTextInputBegin()
 	w.replaceText(start, end, s)
 	w.metricInputEnd(in)
@@ -440,6 +454,13 @@ func (h *platformHandler) SelectText(start, end int) {
 		idleProbeRecordExternal(idleExtKey)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if w.shouldDeferIMEInput() {
+		w.enqueuePendingSelectText(start, end)
+		return
+	}
 	in := w.metricTextInputBegin()
 	w.selectText(start, end)
 	w.metricInputEnd(in)

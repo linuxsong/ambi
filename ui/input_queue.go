@@ -80,12 +80,23 @@ func (w *windowRuntime) canAcceptSyncInput() bool {
 		!w.hasPrioritySafeExitInterrupt()
 }
 
+func (w *windowRuntime) shouldDeferIMEInput() bool {
+	return w.inInternalOrPreCommit() || (w.inFrameOrCommit() && w.hasPendingIMEInput())
+}
+
+func (w *windowRuntime) shouldDeferPreedit(s string) bool {
+	return w.shouldDeferIMEInput() && w.committingCompositionDepth == 0 && !(w.settingTextInput && s == "")
+}
+
 func (w *windowRuntime) canAcceptSyncText() bool {
 	if w.canAcceptSyncInput() {
 		return true
 	}
 	if w.inInternalOrPreCommit() {
 		return w.committingCompositionDepth > 0
+	}
+	if w.inFrameOrCommit() && w.hasPendingIMEInput() {
+		return false
 	}
 	return w.inNativeIMETransaction()
 }

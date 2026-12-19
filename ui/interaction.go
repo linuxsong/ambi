@@ -1627,7 +1627,7 @@ func (w *windowRuntime) deliverTeardownHostIMEAndTextInputWhile(plan *teardownPl
 		plan.clearTextInput = false
 		if w.plat != nil && w.lastTextInput.active {
 			w.lastTextInput = textInputSyncState{}
-			w.plat.SetTextInput(nil)
+			w.setPlatTextInput(nil)
 		}
 	}
 }

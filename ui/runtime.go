@@ -344,8 +344,9 @@ type windowRuntime struct {
 	// platHidden window are committed but not presented.
 	hidden, platHidden bool
 	// detached marks App.appContext's runtime, which is no window.
-	detached    bool
-	waiterDrain uint8
+	detached         bool
+	waiterDrain      uint8
+	settingTextInput bool
 
 	// Native hosts (webview.go).
 	hosts           map[string]*hostState
@@ -611,10 +612,6 @@ func (w *windowRuntime) isInputFrameLocked() bool {
 
 func (w *windowRuntime) inProduceFrame() bool {
 	return w != nil && w.framePhase != frameIdle
-}
-
-func (w *windowRuntime) inPreCommitFrame() bool {
-	return w != nil && w.framePhase == framePreCommit
 }
 
 func (w *windowRuntime) inInternalOrPreCommit() bool {
@@ -1389,6 +1386,7 @@ func (a *App) shutdown() {
 				w.surface = nil
 			}
 			w.clearPendingHostIMEs()
+			w.discardQueuedPostCommit()
 			w.drainWaiters(false, true)
 			if w.onClosed != nil {
 				w.onClosed()
@@ -2112,6 +2110,16 @@ func (w *windowRuntime) clearComposition() {
 	}
 }
 
+func (w *windowRuntime) setPlatTextInput(ti *platform.TextInput) {
+	if w == nil || w.plat == nil {
+		return
+	}
+	prev := w.settingTextInput
+	w.settingTextInput = true
+	defer func() { w.settingTextInput = prev }()
+	w.plat.SetTextInput(ti)
+}
+
 func (w *windowRuntime) syncTextInput(f *frame) {
 	var next textInputSyncState
 	var textStr string
@@ -2119,7 +2127,7 @@ func (w *windowRuntime) syncTextInput(f *frame) {
 	if w.isModalBlocked() || w.frozenTrayPanel() {
 		if next != w.lastTextInput {
 			w.lastTextInput = next
-			w.plat.SetTextInput(nil)
+			w.setPlatTextInput(nil)
 		}
 		return
 	}
@@ -2182,10 +2190,10 @@ func (w *windowRuntime) syncTextInput(f *frame) {
 	}
 	w.lastTextInput = next
 	if !next.active {
-		w.plat.SetTextInput(nil)
+		w.setPlatTextInput(nil)
 		return
 	}
-	w.plat.SetTextInput(&platform.TextInput{
+	w.setPlatTextInput(&platform.TextInput{
 		ID:        next.id,
 		X:         next.x,
 		Y:         next.y,

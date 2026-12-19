@@ -220,7 +220,7 @@ func (w *windowRuntime) replaceText(start, end int, s string) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	if w.inInternalOrPreCommit() && w.committingCompositionDepth == 0 {
+	if w.shouldDeferIMEInput() {
 		w.enqueuePendingReplaceText(start, end, s)
 		return
 	}
@@ -266,7 +266,7 @@ func (w *windowRuntime) selectText(start, end int) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	if w.inInternalOrPreCommit() && w.committingCompositionDepth == 0 {
+	if w.shouldDeferIMEInput() {
 		w.enqueuePendingSelectText(start, end)
 		return
 	}

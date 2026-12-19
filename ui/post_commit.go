@@ -211,17 +211,21 @@ func (w *windowRuntime) enqueueHideIMECommit(fn *node, s string) {
 		w.clearComposition()
 		w.markDirty()
 	}
+	ed := w.fieldEdit(fn)
+	if ed == nil {
+		return
+	}
 	if fn.attrs != nil && fn.attrs.dateSegment != nil {
 		w.postCommit = append(w.postCommit, postCommitEvent{
 			kind:          postCommitHideIMECommit,
 			id:            fn.id,
 			text:          s,
+			editEpoch:     ed.epoch,
 			isDateSegment: true,
 		})
 		return
 	}
-	ed := w.fieldEdit(fn)
-	if ed == nil || (sanitizeFor(fn, s) == "" && !ed.hasSelection()) {
+	if sanitizeFor(fn, s) == "" && !ed.hasSelection() {
 		return
 	}
 	w.postCommit = append(w.postCommit, postCommitEvent{
@@ -457,15 +461,15 @@ func (w *windowRuntime) dispatchPostCommitHideIMECommit(ev postCommitEvent) {
 	if hasDateSegment != ev.isDateSegment {
 		return
 	}
+	ed := w.fieldEdit(n)
+	if ed == nil || ed.epoch != ev.editEpoch {
+		return
+	}
 	if ev.isDateSegment {
 		if n.attrs.dateSegment.text != nil {
 			n.attrs.dateSegment.text(w.nodeContext(n), ev.text)
 			w.afterHandler(n.owner, causeEvent, n.id)
 		}
-		return
-	}
-	ed := w.fieldEdit(n)
-	if ed == nil || ed.epoch != ev.editEpoch {
 		return
 	}
 	s := sanitizeFor(n, ev.text)

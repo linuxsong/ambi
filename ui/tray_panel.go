@@ -1207,7 +1207,7 @@ func (w *windowRuntime) freezeTrayPanelScheduling() {
 	w.app.reconcileAnimatedWakes()
 	w.stopOcclusionRetries()
 	if w.plat != nil && w.lastTextInput.active {
-		w.plat.SetTextInput(nil)
+		w.setPlatTextInput(nil)
 		w.lastTextInput = textInputSyncState{}
 	}
 	w.needsFrame = false

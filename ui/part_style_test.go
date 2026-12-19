@@ -35,6 +35,39 @@ func TestPartStyleLayoutAndZeroAlloc(t *testing.T) {
 	if !tabs.parts.tab.isZero() {
 		t.Fatal("zero PartStyle did not clear previous tab style")
 	}
+
+	// TabStyle/TabCloseStyle pre-build state slices once so repeated lowerings share backing arrays.
+	hoverFn := func(s *Style) { s.Background(green) }
+	tabs.TabStyle(PartStyle{Hover: hoverFn}).TabCloseStyle(PartStyle{Hover: hoverFn}).OnClose(func(*Cx, string) {})
+	if len(tabs.parts.tabStates.hover) != 1 || len(tabs.parts.closeStates.hover) != 1 {
+		t.Fatal("TabStyle/TabCloseStyle did not pre-populate state slices")
+	}
+	b := &builder{th: LightTheme()}
+	tabs.Tab("b", "Two")
+	d1, _ := tabs.lowerTabs(b, "", false)
+	d2, _ := tabs.lowerTabs(b, "", false)
+	tab1 := d1.children[1].(*DivElement)
+	tab2 := d2.children[1].(*DivElement)
+	if &tab1.st.hover[0] != &tab2.st.hover[0] {
+		t.Fatal("repeated lowerTabs calls did not reuse pre-built tab hover slice")
+	}
+	close1 := tab1.children[len(tab1.children)-1].(*DivElement)
+	close2 := tab2.children[len(tab2.children)-1].(*DivElement)
+	if &close1.st.hover[0] != &close2.st.hover[0] {
+		t.Fatal("repeated lowerTabs calls did not reuse pre-built close hover slice")
+	}
+
+	// appendStateSlice clamps capacity when adopting a shared slice into empty dst.
+	src := make([]func(*Style), 1, 4)
+	src[0] = hoverFn
+	out := appendStateSlice(nil, src)
+	if cap(out) != len(src) {
+		t.Fatalf("appendStateSlice cap = %d, want %d", cap(out), len(src))
+	}
+	out = append(out, func(s *Style) { s.Background(red) })
+	if len(out) != 2 || src[:2][1] != nil {
+		t.Fatal("appending to slice returned by appendStateSlice mutated shared backing array")
+	}
 }
 
 func TestApplyPartStyleOrderAndStates(t *testing.T) {

@@ -1256,33 +1256,39 @@ func (s *semBuilder) collectText(n *node) (string, bool) {
 	var first string
 	var parts []string
 	private := false
-	var walk func(*node)
-	walk = func(c *node) {
-		if c != n && (c.isHidden() || s.f.opacityZero(c) || c.attrs != nil && c.attrs.exposure == semanticHidden || semanticLabelBoundary(c)) {
+	loadingButton := n.role == RoleButton && n.isBusy()
+	var walk func(*node, bool)
+	walk = func(c *node, parentIsLoadingButton bool) {
+		// A loading button fades its direct presentational content wrapper to
+		// opacity 0 beneath the spinner; keep collecting visible text inside it
+		// while still skipping nodes hidden by the caller.
+		skipOpacity := s.f.opacityZero(c) && !(parentIsLoadingButton && c.presentational)
+		if c != n && (c.isHidden() || skipOpacity || c.attrs != nil && c.attrs.exposure == semanticHidden || semanticLabelBoundary(c)) {
 			return
 		}
-		var s string
+		var label string
 		if c.kind == kindText {
-			s, _ = projectTextSemantics(c, false)
-			if c.hasLabel || s != "" {
+			label, _ = projectTextSemantics(c, false)
+			if c.hasLabel || label != "" {
 				private = private || c.private
 			}
 		}
-		if s != "" {
+		if label != "" {
 			switch {
 			case parts != nil:
-				parts = append(parts, s)
+				parts = append(parts, label)
 			case first == "":
-				first = s
+				first = label
 			default:
-				parts = []string{first, s}
+				parts = []string{first, label}
 			}
 		}
+		childParentLoading := c == n && loadingButton
 		for _, k := range c.children {
-			walk(k)
+			walk(k, childParentLoading)
 		}
 	}
-	walk(n)
+	walk(n, false)
 	if parts != nil {
 		return strings.Join(parts, " "), private
 	}

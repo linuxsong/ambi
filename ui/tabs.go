@@ -14,8 +14,10 @@ const (
 )
 
 type tabsParts struct {
-	tab   PartStyle
-	close PartStyle
+	tab         PartStyle
+	close       PartStyle
+	tabStates   stateStyles
+	closeStates stateStyles
 }
 
 // TabsElement is a tab bar. Create it with Tabs().
@@ -185,11 +187,13 @@ func (t *TabsElement) ensureParts() *tabsParts {
 func (t *TabsElement) TabStyle(style PartStyle) *TabsElement {
 	if style.isZero() {
 		if t.parts != nil {
-			t.parts.tab = PartStyle{}
+			t.parts.tab, t.parts.tabStates = PartStyle{}, stateStyles{}
 		}
 		return t
 	}
-	t.ensureParts().tab = style
+	p := t.ensureParts()
+	p.tab = style
+	p.tabStates = preparePartStates(style, 0)
 	return t
 }
 
@@ -198,11 +202,13 @@ func (t *TabsElement) TabStyle(style PartStyle) *TabsElement {
 func (t *TabsElement) TabCloseStyle(style PartStyle) *TabsElement {
 	if style.isZero() {
 		if t.parts != nil {
-			t.parts.close = PartStyle{}
+			t.parts.close, t.parts.closeStates = PartStyle{}, stateStyles{}
 		}
 		return t
 	}
-	t.ensureParts().close = style
+	p := t.ensureParts()
+	p.close = style
+	p.closeStates = preparePartStates(style, 0)
 	return t
 }
 
@@ -341,8 +347,10 @@ func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivE
 	}
 
 	var tabPS, closePS PartStyle
+	var tabStates, closeStates stateStyles
 	if t.parts != nil {
 		tabPS, closePS = t.parts.tab, t.parts.close
+		tabStates, closeStates = t.parts.tabStates, t.parts.closeStates
 	}
 	id := joinID(scope, t.id)
 	var normalStyle, selectedStyle Style
@@ -353,7 +361,6 @@ func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivE
 			selectedStyle = evalPartStyle(b.w, "selected tab style:"+id, normalStyle, tabPS.Selected)
 		}
 	}
-	tabStates := preparePartStates(tabPS, 0)
 	normal, selected := &Style{}, &Style{}
 	normal.Row().AlignItems(Center).Gap(4).PaddingStart(12).PaddingEnd(12).MaxWidth(220).
 		Shrink(0).Cursor(CursorPointer)
@@ -369,7 +376,10 @@ func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivE
 		closeDef.Size(18).Shrink(0).Radius(th.RadiusSmall).AlignItems(Center).JustifyContent(Center)
 		closeDefStates.hover = []func(*Style){func(s *Style) { s.Background(th.SurfaceActive) }}
 		if !closePS.isZero() {
-			closePart = preparePartStyle(b.w, "tab close style:"+id, closePS, 0)
+			closePart = preparedPartStyle{
+				base:   evalPartStyle(b.w, "tab close style:"+id, Style{}, closePS.Base),
+				states: closeStates,
+			}
 		}
 	}
 	hover := []func(*Style){func(s *Style) { s.Background(th.SurfaceHover).TextColor(th.Text) }}

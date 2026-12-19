@@ -1032,6 +1032,8 @@ ui.Button("save", "Save").Primary().Action(Save)           // 或 .OnClick(func(
 ui.Button("del", "Delete").Destructive().OnClick(…)         // 实心危险填充（Toolbar 内亦保持实心）；配 .Subtle().Destructive() 为轻量红字
 ui.Button("submit", "Submit").Loading(v.submitting)         // 加载态：纯文字 0 px 防抖居中 Spinner，有图标原地替换，保留焦点与语义 Busy，屏蔽点击/快捷键/Menu/悬停跳变
 ui.Button("add", "Add").Icon(ui.IconPlus)                   // 图标 + 文字；只要图标：Button("del", "").Icon(ui.IconTrash).Label("Delete")
+ui.Button("deploy", "Deploy").Content(ui.Row(ui.Icon(ui.IconFile), ui.Text("Deploy")).Gap(6))
+// ↑ 自定义纯展示内容（传 nil 恢复默认图标/文字，默认改用 MinHeight 可随内容增高；放入可交互子元素会让构建报错并保留旧帧）。内容无文字时请设 Label；Menu 下拉箭头仍仅在构造标签非空时显示，可溢出 Toolbar 的菜单标题取构造标签或 Label。
 ui.Button("bold", "B").Label("Bold").Checked(v.bold).OnToggle(func(cx *ui.Cx, on bool) { v.bold = on })
 // ↑ 切换按钮：语义是带 checked 的 button（macOS AXCheckBox/AXToggle），Agent 用 toggle。几个独立切换放进
 //   ui.Div().Role(ui.RoleGroup).Label("Format")
@@ -2113,7 +2115,8 @@ ui.InfoBar("sync-err", ui.InfoBarError).Title("Sync failed").
   显式最小值仍优先；只有显式最大值时，它会截低默认最小值。父容器拉伸和状态样式不清除默认最小值，可用 `MinHeight(0)` 或 `MinWidth(0)` 清除。
 - 选中指示条默认在底边，与标签同宽，厚 2 个逻辑像素，颜色取 `Theme.Accent`。下例把它移到顶边并缩到内容宽度。
   `TabStyle` 与 `TabCloseStyle` 接收 `PartStyle`：`Base` 覆盖默认样式，`Selected` 在 `Base` 后细化选中标签，
-  `Hover`（标签仅作用于未选中项）、`Active`、`Focus` 与 `Disabled`（标签仅作用于单独禁用项）挂到状态样式上，切换时不重建视图。
+  `Hover`（标签仅作用于未选中项）、`Active` 与 `Disabled`（标签仅作用于单独禁用项）挂到状态样式上，切换时不重建视图。
+  `Tabs` 采用整栏单 Tab 停靠点，单个标签与关闭钮不单独获焦，因此 `TabStyle`/`TabCloseStyle` 的 `Focus` 不会触发。
   用 `IndicatorHidden(true)` 隐藏指示条，再用 `TabStyle(ui.PartStyle{Selected: ...})` 加选中背景，可做卡片式标签。
 
 ```go

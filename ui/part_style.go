@@ -1,5 +1,7 @@
 package ui
 
+import "slices"
+
 // PartStyle customizes a named internal part of a built-in control.
 // Nil callbacks leave framework defaults intact.
 // Data and semantic states (Base, Checked, Selected, Highlighted) apply during
@@ -99,7 +101,7 @@ func appendStateSlice(dst, src []func(*Style)) []func(*Style) {
 		return dst
 	}
 	if len(dst) == 0 {
-		return src
+		return slices.Clip(src)
 	}
 	return append(dst, src...)
 }

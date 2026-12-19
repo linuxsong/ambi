@@ -86,7 +86,10 @@ func (b *ButtonElement) Icon(source IconSource) *ButtonElement {
 // label text. It replaces any previous content. Pass nil (or a typed nil) to
 // restore the default icon and text. The button keeps its RoleButton semantics,
 // focus, click, toggle, and menu behavior; supply Label when the content has no
-// visible text. Content must not contain interactive elements or input handlers.
+// visible text. A Menu button's chevron is still shown only when the constructor
+// label is non-empty, and overflow Toolbar menus use the constructor label or
+// Label as the item title. Content must not contain interactive elements or
+// input handlers.
 func (b *ButtonElement) Content(content Element) *ButtonElement {
 	if isNilElement(content) {
 		if b.extra != nil {

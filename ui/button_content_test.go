@@ -73,6 +73,20 @@ func TestButtonContentRenderingSemanticsAndStates(t *testing.T) {
 		t.Fatalf("implicit label from Content = %q, want %q", sem.Label, "Upload 2 files")
 	}
 
+	// Loading with empty text/Label keeps visible Content text while still filtering caller-hidden text.
+	update(h, v, func() {
+		loading = true
+		content = Row(
+			Text("Upload"),
+			Text("Hidden").Opacity(0),
+			Div().Opacity(0).Child(Text("Secret")),
+		)
+	})
+	if sem = h.Find("root/action"); !sem.Busy || sem.Label != "Upload" {
+		t.Fatalf("loading implicit label = %q (busy=%v), want %q (busy=true)", sem.Label, sem.Busy, "Upload")
+	}
+	update(h, v, func() { loading = false })
+
 	// Explicit Label overrides collected text.
 	update(h, v, func() { label = "Custom action" })
 	if sem = h.Find("root/action"); sem.Label != "Custom action" {
@@ -140,17 +154,47 @@ func TestButtonContentRejectsInteractiveDescendants(t *testing.T) {
 	}{
 		{"nested", Button("nested", "Inner")},
 		{"click", Div().ID("click").OnClick(func(*Cx) {})},
+		{"dbl", Div().ID("dbl").OnDoubleClick(func(*Cx) {})},
+		{"ctx", Div().ID("ctx").ContextMenu(func(*Cx) []MenuItem { return nil })},
 		{"focus", Div().ID("focus").Focusable()},
 		{"keys", Div().ID("keys").OnKeyDown(func(*Cx, KeyEvent) bool { return true })},
 		{"wheel", Div().ID("wheel").OnWheel(func(*Cx, WheelEvent) bool { return true })},
 		{"field", TextField("field", "")},
+		{"memo-btn", Memo("memo", func(*Cx) Element { return Button("memo-btn", "Inner") })},
+		{"row-click", ForEach(Slice([]string{"row"}, func(s string) string { return s }), func(*Cx, string) Element {
+			return Div().ID("row-click").OnClick(func(*Cx) {})
+		})},
 	} {
 		update(h, v, func() { injected = tc.el })
 		errs := h.Errors()
 		want := fmt.Sprintf(`contains "root/btn/%s", which takes input`, tc.id)
+		if tc.id == "row-click" {
+			want = `contains "root/btn/row/row-click", which takes input`
+		}
 		if len(errs) == 0 || !strings.Contains(errs[len(errs)-1].Error(), want) || presentedNode(h, "root/btn") != before {
 			t.Fatalf("case %s did not fail build and preserve old frame: errs=%v", tc.id, errs)
 		}
+	}
+
+	// Indirect embedded View: safe on frame 1, dynamically inserts an interactive child on frame 2.
+	embedInteractive := false
+	childView := newView(func(*Cx) Element {
+		if embedInteractive {
+			return Button("embed-btn", "Inner")
+		}
+		return Text("Safe embedded")
+	})
+	embedRoot := newView(func(*Cx) Element {
+		return Div().ID("root").Child(Button("btn", "Outer").Content(Embed(childView)))
+	})
+	hEmbed := NewHeadless(embedRoot, HeadlessOptions{Width: 300, Height: 120, verifyIncremental: true})
+	defer hEmbed.Close()
+	noErrors(t, hEmbed)
+	beforeEmbed := presentedNode(hEmbed, "root/btn")
+	update(hEmbed, childView, func() { embedInteractive = true })
+	errs := hEmbed.Errors()
+	if len(errs) == 0 || !strings.Contains(errs[len(errs)-1].Error(), `contains "root/btn/embed-btn", which takes input`) || presentedNode(hEmbed, "root/btn") != beforeEmbed {
+		t.Fatalf("embedded View dynamic interactive child did not fail build and preserve old frame: errs=%v", errs)
 	}
 }
 

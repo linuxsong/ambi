@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/ui"
 )
@@ -437,7 +438,7 @@ func TestTitleBarExampleSidebarDirections(t *testing.T) {
 }
 
 func TestVisualsPopups(t *testing.T) {
-	w := ui.NewHeadless(NewGallery(), ui.HeadlessOptions{Width: 920, Height: 680})
+	w := ui.NewHeadless(NewGallery(), ui.HeadlessOptions{Width: 920, Height: 680, ManualClock: true})
 	defer w.Close()
 	if err := w.Click("gallery/nav/visuals"); err != nil {
 		t.Fatal(err)
@@ -493,6 +494,7 @@ func TestVisualsPopups(t *testing.T) {
 		t.Fatal("export not disabled")
 	}
 	must(t, w.Hover(pg+"view/menu/zoom"))
+	w.Advance(100 * time.Millisecond)
 	must(t, w.Click(pg+"view/menu/zoom/menu/level/125"))
 	if status() != "Last command: Zoom 125%" {
 		t.Fatalf("status %q", status())

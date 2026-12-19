@@ -477,10 +477,11 @@ func (d *dwFace) extents(gid font.GID) (font.GlyphExtents, bool) {
 
 // rasterizeDW renders gid with DirectWrite NATURAL_SYMMETRIC grayscale AA
 // (DWRITE_TEXTURE_ALIASED_1x1, 17-level linear coverage in 8-bit pixels) using
-// a retained reference whose face stays alive for the duration of the call.
+// a retained reference whose face stays alive for the duration of the call,
+// then applies the foreground luminance tone LUT in place when tone > 0.
 // Returned offsets (offsetX, offsetY) are the hinted texture bounds relative
 // to the baseline pen position (y down).
-func rasterizeDW(ref *dwReleaseRefs, gid font.GID, emSize, shift float32, oblique, bold bool, scratch *[]byte) (*image.Alpha, int, int, bool) {
+func rasterizeDW(ref *dwReleaseRefs, gid font.GID, emSize, shift float32, oblique, bold bool, tone uint8, scratch *[]byte) (*image.Alpha, int, int, bool) {
 	if ref == nil || gid > math.MaxUint16 || !(emSize > 0) {
 		return nil, 0, 0, false
 	}
@@ -541,6 +542,7 @@ func rasterizeDW(ref *dwReleaseRefs, gid font.GID, emSize, shift float32, obliqu
 		if hrTex < 0 {
 			return nil, 0, 0, false
 		}
+		applyGlyphTone(mask.Pix, tone)
 		return mask, int(bounds.left), int(bounds.top), true
 	}
 
@@ -568,6 +570,7 @@ func rasterizeDW(ref *dwReleaseRefs, gid font.GID, emSize, shift float32, obliqu
 	}
 	mask := image.NewAlpha(image.Rect(0, 0, outW, outH))
 	dilateMask(mask.Pix, src, w, h, outW, radius, pad)
+	applyGlyphTone(mask.Pix, tone)
 	return mask, int(bounds.left) - pad, int(bounds.top) - pad, true
 }
 

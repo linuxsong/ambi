@@ -278,7 +278,7 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	if err == nil && full {
 		// The atlas is full at its maximum size: evict the least recently
 		// used glyphs this frame does not draw and build again.
-		if err = c.evictGlyphs(sc); err == nil {
+		if err = c.evictGlyphsMode(sc, usesGlyphToneBuckets(raster)); err == nil {
 			full, err = buildFrame()
 		}
 		if err == nil && full {
@@ -377,12 +377,48 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 const minShadowSigma = 0.2
 
 // glyphKey returns the atlas key of g, with the subpixel phase of g.X in
-// SubX (any SubX set by the scene producer is replaced), and the whole-pixel
-// x that the mask offset is relative to.
-func glyphKey(g *scene.Glyph) (scene.GlyphKey, float32) {
+func usesGlyphToneBuckets(raster scene.GlyphRasterizer) bool {
+	b, ok := raster.(scene.GlyphToneBucketizer)
+	return ok && b.GlyphToneBuckets()
+}
+
+func clampUnit(v float32) float64 {
+	if !(v > 0) { // also handles NaN and -Inf
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return float64(v)
+}
+
+func glyphTone(c scene.Color) uint8 {
+	// Rec. 709 sRGB perceptual luminance quantized into four buckets (0..3).
+	lum := 0.2126*clampUnit(c.R) + 0.7152*clampUnit(c.G) + 0.0722*clampUnit(c.B)
+	switch {
+	case lum < 0.25:
+		return 0
+	case lum < 0.50:
+		return 1
+	case lum < 0.75:
+		return 2
+	default:
+		return 3
+	}
+}
+
+// SubX (any SubX set by the scene producer is replaced), Tone (only when
+// toneBuckets is true, otherwise forced to 0), and the whole-pixel x that the
+// mask offset is relative to.
+func glyphKey(g *scene.Glyph, toneBuckets bool) (scene.GlyphKey, float32) {
 	x, sub := scene.SnapGlyphX(g.X)
 	k := g.Key
 	k.SubX = sub
+	if toneBuckets {
+		k.Tone = glyphTone(g.Color)
+	} else {
+		k.Tone = 0
+	}
 	return k, x
 }
 
@@ -392,6 +428,7 @@ func glyphKey(g *scene.Glyph) (scene.GlyphKey, float32) {
 // composited where it ends (see layer.go). It reports full when the glyph
 // atlas ran out of space at its maximum size.
 func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, width, height int) (full bool, err error) {
+	toneBuckets := usesGlyphToneBuckets(raster)
 	c.quadData = c.quadData[:0]
 	c.glyphData = c.glyphData[:0]
 	c.shadowData = c.shadowData[:0]
@@ -638,7 +675,7 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, w
 			segBarrier := false
 			for i := cmd.Start; i < cmd.End; i++ {
 				g := &sc.Glyphs[i]
-				k, x := glyphKey(g)
+				k, x := glyphKey(g, toneBuckets)
 				e, err := c.glyph(k, raster)
 				if errors.Is(err, errAtlasFull) {
 					return true, nil

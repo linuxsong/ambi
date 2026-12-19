@@ -270,6 +270,10 @@ type keptGlyph struct {
 // rest. Kept glyphs are neither rasterized nor uploaded again, and the free
 // half spreads the cost of the copy over many new glyphs.
 func (c *Context) evictGlyphs(sc *scene.Scene) error {
+	return c.evictGlyphsMode(sc, false)
+}
+
+func (c *Context) evictGlyphsMode(sc *scene.Scene, toneBuckets bool) error {
 	a := &c.atlas
 	frame := c.cache.frame
 	// buildCommands stopped at the first glyph that did not fit; mark the
@@ -279,7 +283,7 @@ func (c *Context) evictGlyphs(sc *scene.Scene) error {
 			continue
 		}
 		for i := cmd.Start; i < cmd.End; i++ {
-			k, _ := glyphKey(&sc.Glyphs[i])
+			k, _ := glyphKey(&sc.Glyphs[i], toneBuckets)
 			if e, ok := a.entries[k]; ok && e.used != frame {
 				e.used = frame
 				a.entries[k] = e

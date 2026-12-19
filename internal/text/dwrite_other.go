@@ -38,6 +38,6 @@ func (*dwRasterRefs) add(*dwReleaseRefs) bool { return false }
 
 func (*dwRasterRefs) releaseAll() {}
 
-func rasterizeDW(*dwReleaseRefs, font.GID, float32, float32, bool, bool, *[]byte) (*image.Alpha, int, int, bool) {
+func rasterizeDW(*dwReleaseRefs, font.GID, float32, float32, bool, bool, uint8, *[]byte) (*image.Alpha, int, int, bool) {
 	return nil, 0, 0, false
 }

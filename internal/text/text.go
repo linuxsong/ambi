@@ -496,9 +496,35 @@ func NewFontSystem(opts Options) (*FontSystem, error) {
 	return fs, nil
 }
 
+func closeSpecNative(spec *rasterFaceSpec) {
+	if spec == nil {
+		return
+	}
+	if spec.ct != nil {
+		spec.ct.close()
+	}
+	if spec.dw != nil {
+		spec.dw.close()
+	}
+}
+
+func closeFaceRec(r *faceRec) {
+	if r == nil {
+		return
+	}
+	if r.ct != nil {
+		r.ct.close()
+		r.ct = nil
+	}
+	if r.dw != nil {
+		r.dw.close()
+		r.dw = nil
+	}
+}
+
 // Close releases system resources owned by fs (such as CoreText font
-// handles on macOS). Calling Close more than once is safe; fs must not be
-// used after Close.
+// handles on macOS and DirectWrite font faces on Windows). Calling Close more
+// than once is safe; fs must not be used after Close.
 func (fs *FontSystem) Close() {
 	if fs == nil {
 		return
@@ -511,44 +537,17 @@ func (fs *FontSystem) Close() {
 				continue
 			}
 			for i := range page.specs {
-				if spec := page.specs[i].Load(); spec != nil {
-					if spec.ct != nil {
-						spec.ct.close()
-					}
-					if spec.dw != nil {
-						spec.dw.close()
-					}
-				}
+				closeSpecNative(page.specs[i].Load())
 			}
 		}
 	}
 	fs.rasterSpecs.pages.Store(nil)
 	fs.colorTable.pages.Store(nil)
 	for _, r := range fs.faces {
-		if r == nil {
-			continue
-		}
-		if r.ct != nil {
-			r.ct.close()
-			r.ct = nil
-		}
-		if r.dw != nil {
-			r.dw.close()
-			r.dw = nil
-		}
+		closeFaceRec(r)
 	}
 	for _, r := range fs.recs {
-		if r == nil {
-			continue
-		}
-		if r.ct != nil {
-			r.ct.close()
-			r.ct = nil
-		}
-		if r.dw != nil {
-			r.dw.close()
-			r.dw = nil
-		}
+		closeFaceRec(r)
 	}
 	for _, ch := range fs.chains {
 		if ch != nil && ch.query != nil {

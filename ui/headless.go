@@ -453,6 +453,11 @@ func (h *Headless) pump() {
 			}
 			busy := false
 			h.eachLiveRuntime(func(w *windowRuntime) {
+				if !w.frozenTrayPanel() && w.canRunSafeExitStep() && !w.inInputDispatch() && w.pendingModalDismiss {
+					w.pendingModalDismiss = false
+					w.convergeModalDismiss()
+					busy = true
+				}
 				if !w.frozenTrayPanel() && w.canProduceSyncFrame() && ((w.needsFrame && !w.animBackpressured) || w.app.values.hasPendingDerived()) {
 					w.produceFrame(true)
 					busy = true

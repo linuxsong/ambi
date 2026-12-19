@@ -213,9 +213,10 @@ type App struct {
 	modalWindows           int  // open, visible, non-closing modal windows (O(1) fast path)
 	ownedModalFilePanels   int  // active native file panels bound to a Parent window
 	unownedModalFilePanels int  // active native file panels without a Parent window
-	syncingModal           bool // reentrancy guard for syncModalState
+	syncingModal           bool // reentrancy guard for syncModalState Phase A
 	syncModalAgain         bool
 	pendingPlatformHides   []pendingHideWindow
+	modalSync              appModalSyncState
 	closingUtilities       bool // reentrancy guard for closeRemainingUtilityWindows
 	onTrayAvailable        func(bool)
 	trayUnavailable        bool
@@ -563,6 +564,10 @@ func (a *App) OpenWindow(opts WindowOptions, root View) *Window {
 		// Window modality does not take focus away from an independent
 		// tray panel. An explicit Activate still performs a normal blur.
 		if active := a.activeRuntime(); w.modality == WindowModalityWindow && active != nil && active.trayPanel != nil {
+			return w.handle
+		}
+		if active := a.activeRuntime(); active != nil && active != w && active.inFrameBuildOrCommit() {
+			active.enqueueModalHeadlessDeactivate(w)
 			return w.handle
 		}
 		a.activateRuntime(w)

@@ -83,6 +83,7 @@ const (
 	postCommitVectorIconCallback
 	postCommitWebViewLoad
 	postCommitHideIMECommit
+	postCommitModalStep
 )
 
 type postCommitLeaveSource uint8
@@ -364,6 +365,9 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 
 	case postCommitHideIMECommit:
 		w.dispatchPostCommitHideIMECommit(ev)
+
+	case postCommitModalStep:
+		w.dispatchPostCommitModalStep()
 
 	case postCommitScroll:
 		if ev.onScroll != nil {

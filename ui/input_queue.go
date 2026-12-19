@@ -149,7 +149,7 @@ func (w *windowRuntime) hasPrioritySafeExitInterrupt() bool {
 	if w == nil {
 		return false
 	}
-	if w.pendingModalDismiss {
+	if w.pendingModalDismiss || w.hasPendingModalSync() {
 		return true
 	}
 	if p := w.trayPanel; p != nil && !p.destroyed {
@@ -619,6 +619,11 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() bool {
 				} else {
 					p.showPhase = trayShowIdle
 				}
+			}
+		}
+		if w.hasPendingModalSync() && w.canRunSafeExitStep() && w.app != nil && !w.app.syncingModal && !w.app.modalSync.phaseBActive {
+			if w.drainModalQueueAtSafeExit() {
+				progressed = true
 			}
 		}
 		if w.pendingModalDismiss && w.canRunSafeExitStep() && !w.frozenTrayPanel() {

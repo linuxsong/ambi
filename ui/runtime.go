@@ -379,6 +379,7 @@ type windowRuntime struct {
 	filePanelSeq       int
 	filePanelCancels   map[int]func()
 	modalBlocked       bool
+	modalSync          windowModalState
 	hiddenByParent     bool
 	closing            bool
 	unblockingForClose bool
@@ -614,6 +615,10 @@ func (w *windowRuntime) inProduceFrame() bool {
 	return w != nil && w.framePhase != frameIdle
 }
 
+func (w *windowRuntime) inFrameBuildOrCommit() bool {
+	return w != nil && (w.inProduceFrame() || w.building || w.commitPhase != phaseIdle)
+}
+
 func (w *windowRuntime) inInternalOrPreCommit() bool {
 	return w != nil && (w.framePhase == framePreCommit || w.framePhase == frameCommitting || w.commitPhaseKind() == phaseInternal)
 }
@@ -722,6 +727,9 @@ func (w *windowRuntime) clearDeferredSafeExitState() {
 	w.activeCancelMask = 0
 	w.imeCommitPending = false
 	w.dropPendingInputs()
+	if w.app == nil || !w.app.modalSync.phaseBActive {
+		w.clearModalQueue(true)
+	}
 	if p := w.trayPanel; p != nil {
 		p.showPhase = trayShowIdle
 		p.pendingClose = nil
@@ -976,6 +984,9 @@ func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen, outer
 	}
 	w.clearPendingHostIMEs()
 	w.discardQueuedPostCommit()
+	if w.app == nil || !w.app.modalSync.phaseBActive {
+		w.clearModalQueue(true)
+	}
 	if !w.inInputDispatch() {
 		w.clearDeferredSafeExitState()
 	} else if p := w.trayPanel; p != nil {
@@ -1388,6 +1399,7 @@ func (a *App) shutdown() {
 			w.dropPendingInputs()
 			w.clearPendingHostIMEs()
 			w.discardQueuedPostCommit()
+			w.clearModalQueue(false)
 			w.drainWaiters(false, true)
 			if w.onClosed != nil {
 				w.onClosed()
@@ -1400,6 +1412,10 @@ func (a *App) shutdown() {
 	a.modalWindows = 0
 	a.ownedModalFilePanels = 0
 	a.unownedModalFilePanels = 0
+	a.syncingModal = false
+	a.syncModalAgain = false
+	a.pendingPlatformHides = nil
+	a.modalSync = appModalSyncState{}
 	a.reconcileAnimatedWakes()
 	a.clearSettled()
 	a.drainAgentSessions()
@@ -2583,6 +2599,8 @@ func (w *windowRuntime) closeRuntime() {
 	w.clearHostFrames()
 	w.clearPendingHostIMEs()
 	w.discardQueuedPostCommit()
+	w.clearModalQueue(false)
+	w.pendingModalDismiss = false
 	w.hostImages, w.nextHostImages = nil, nil
 	w.hosts = nil
 	w.hostOrder = nil

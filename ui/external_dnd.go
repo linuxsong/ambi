@@ -150,7 +150,7 @@ func (w *windowRuntime) externalDragMoveBody(p Point, formats DataFormat, allowe
 	d.extAllowed = allowed
 	op, scroll := w.externalDragHover(d, moved || enteredFormats)
 	if w.interact.dnd == d && !w.externalDragBlocked() {
-		w.updateAutoScroll(d, scroll, p)
+		w.updateAutoScroll(d, scroll, nil, p)
 		if d.scroll != "" {
 			w.markDirty()
 		}

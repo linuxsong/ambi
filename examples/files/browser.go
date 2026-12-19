@@ -34,9 +34,6 @@ const (
 	colModified = "modified"
 )
 
-// columns are the entry table's columns in order.
-var columns = []string{colName, colSize, colModified}
-
 // Browser is the root view: folder tree, entry list and preview.
 type Browser struct {
 	root string

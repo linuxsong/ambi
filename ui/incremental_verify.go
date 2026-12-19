@@ -556,6 +556,17 @@ func cloneMenuState(src *menuState) *menuState {
 	return &m
 }
 
+func cloneTableState(src *tableState) *tableState {
+	if src == nil {
+		return nil
+	}
+	t := *src
+	t.widths = maps.Clone(src.widths)
+	t.order = slices.Clone(src.order)
+	t.hidden = maps.Clone(src.hidden)
+	return &t
+}
+
 func cloneVerifyState(v *elemState) *elemState {
 	if v == nil {
 		return nil
@@ -588,9 +599,7 @@ func cloneVerifyState(v *elemState) *elemState {
 		x.menu = cloneMenuState(v.menu)
 	}
 	if v.table != nil {
-		t := *v.table
-		t.widths = maps.Clone(t.widths)
-		x.table = &t
+		x.table = cloneTableState(v.table)
 	}
 	if v.rows != nil {
 		r := *v.rows
@@ -983,9 +992,9 @@ func applyVerifyState(dst, before, after *elemState) {
 	}
 	if !reflect.DeepEqual(before.table, after.table) {
 		if dst.table != nil && x.table != nil {
-			*dst.table = *x.table
+			*dst.table = *cloneTableState(x.table)
 		} else {
-			dst.table = x.table
+			dst.table = cloneTableState(x.table)
 		}
 	}
 	if !reflect.DeepEqual(before.rows, after.rows) {

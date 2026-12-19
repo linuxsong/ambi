@@ -156,7 +156,7 @@ func TestDeviceLayerFrameBindings(t *testing.T) {
 	}
 }
 
-// Growing the clip mask table replaces c.maskTexView and bumps maskTexGen,
+// Growing the clip mask table replaces the active slot's maskTexView and bumps maskTexGen,
 // which must release and rebuild cached @group(0) bind groups while keeping
 // @group(1) texture bind groups intact.
 func TestDeviceClipMaskGrowthRebindsGroup0(t *testing.T) {
@@ -451,7 +451,7 @@ func TestDeviceClipMaskGrowthFaultHandleReleasedAndPreservesOldBindings(t *testi
 			s := recordingSurface(t, c, 300, 300)
 
 			// Frame 1: pre-size quad buffer for clipMasksPerRow+2 quads (without growing maskTex),
-			// plus two offscreen layers to populate c.slots[0..1].
+			// plus two offscreen layers to populate the active slot's slots[0..1].
 			var frame scene.Scene
 			frame.Reset(300, 300, black)
 			frame.PushLayer(plainLayer(scene.Rect{W: 100, H: 100}, 0.8))

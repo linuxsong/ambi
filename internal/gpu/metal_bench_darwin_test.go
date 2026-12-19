@@ -25,8 +25,8 @@ func runMetalMultiSlotBenchmark(b *testing.B, k, width, height int, frame *scene
 	for range b.N {
 		draw(frame, raster)
 	}
-	b.StopTimer()
 	c.draw.WaitIdle()
+	b.StopTimer()
 }
 
 // BenchmarkMetalRenderFrameMultiSlot measures continuous native Metal frame

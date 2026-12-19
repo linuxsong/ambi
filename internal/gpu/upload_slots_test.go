@@ -389,6 +389,93 @@ func TestUploadSlotsRedrawAtlasAdvancesSlot(t *testing.T) {
 			t.Fatalf("failed redrawAtlas advanced slotIdx to %d, want 0", c.slotIdx)
 		}
 	})
+
+	t.Run("post_write_failure_flushes_and_retry_reuses_slot", func(t *testing.T) {
+		base := webgputest.New()
+		base.Strict = true
+		fd := &failNextEncoderZeroDevice{Device: base, maxInFlight: 3}
+		c, err := NewContext(fd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			c.Close()
+			if len(base.Violations) > 0 {
+				t.Errorf("strict violations: %v", base.Violations)
+			}
+		})
+		c.atlas.initial, c.atlas.max = 32, 32
+		f := newFakeRaster()
+		f.solid(1, 8, 8, 255)
+		if _, err := c.glyph(key(1), f); err != nil {
+			t.Fatal(err)
+		}
+		e := c.atlas.entries[key(1)]
+		c.glyphData = append(c.glyphData[:0], glyphInstance{
+			rect: [4]float32{0, 0, float32(e.w), float32(e.h)},
+			uv:   [4]float32{float32(e.x), float32(e.y), 0, 0},
+		})
+		base.Calls = nil
+		flushesBefore := c.Stats().WriteFlushes
+		fd.failNextEncoder = true
+		if err := c.redrawAtlas(); err == nil {
+			t.Fatal("expected redrawAtlas post-write encoder failure")
+		}
+		if c.DeviceError() != nil {
+			t.Fatalf("healthy post-write encoder failure faulted device: %v", c.DeviceError())
+		}
+		if c.slotIdx != 0 {
+			t.Fatalf("post-write failed redrawAtlas advanced slotIdx to %d, want 0", c.slotIdx)
+		}
+		if c.Stats().WriteFlushes != flushesBefore+1 {
+			t.Fatalf("WriteFlushes = %d, want %d", c.Stats().WriteFlushes, flushesBefore+1)
+		}
+		var sawEmptySubmit bool
+		for _, call := range base.Calls {
+			if call.Method == "Submit" {
+				if call.Handle != 0 {
+					t.Fatalf("failed redrawAtlas issued non-empty Submit(%d)", call.Handle)
+				}
+				sawEmptySubmit = true
+			}
+		}
+		if !sawEmptySubmit {
+			t.Fatal("expected flushWrites empty Submit(0) after healthy post-write failure")
+		}
+		slot0Glyphs := c.uploadSlots[0].glyphs.buffer
+		slot0Viewport := c.uploadSlots[0].viewport
+		if slot0Glyphs == 0 {
+			t.Fatal("expected slot 0 glyphs buffer to exist after WriteBuffer")
+		}
+
+		// Retrying on the healthy device reuses slot 0 and advances to slot 1 only on success.
+		base.Calls = nil
+		if err := c.redrawAtlas(); err != nil {
+			t.Fatalf("retry redrawAtlas failed: %v", err)
+		}
+		if c.slotIdx != 1 {
+			t.Fatalf("retry redrawAtlas slotIdx = %d, want 1", c.slotIdx)
+		}
+		if c.uploadSlots[0].glyphs.buffer != slot0Glyphs || c.uploadSlots[0].viewport != slot0Viewport {
+			t.Fatal("retry redrawAtlas did not reuse slot 0 buffers")
+		}
+	})
+}
+
+type failNextEncoderZeroDevice struct {
+	*webgputest.Device
+	maxInFlight     int
+	failNextEncoder bool
+}
+
+func (d *failNextEncoderZeroDevice) MaxInFlight() int { return d.maxInFlight }
+
+func (d *failNextEncoderZeroDevice) CreateCommandEncoder() webgpu.CommandEncoder {
+	if d.failNextEncoder {
+		d.failNextEncoder = false
+		return 0
+	}
+	return d.Device.CreateCommandEncoder()
 }
 
 type multiSlotFailAtlasDevice struct {
@@ -421,7 +508,17 @@ func TestUploadSlotsNonSubmitsDoNotAdvanceSlot(t *testing.T) {
 		t.Fatalf("failed prepare advanced slotIdx to %d, want 0", c.slotIdx)
 	}
 
-	// 3. ErrSkipped / ErrOccluded frames calling flushWrites() (Submit(0)) must not advance slotIdx.
+	// 3. RenderImage invalid/empty scenes must not advance slotIdx.
+	for _, sc := range []*scene.Scene{nil, {Width: 0, Height: 1}} {
+		if _, err := c.RenderImage(sc, nil); err == nil {
+			t.Fatalf("expected RenderImage(%v) error", sc)
+		}
+		if c.slotIdx != 0 {
+			t.Fatalf("RenderImage(%v) advanced slotIdx to %d, want 0", sc, c.slotIdx)
+		}
+	}
+
+	// 4. ErrSkipped / ErrOccluded frames calling flushWrites() (Submit(0)) must not advance slotIdx.
 	s := recordingSurface(t, c, 64, 64)
 	var sc scene.Scene
 	sc.Reset(64, 64, black)
@@ -443,14 +540,66 @@ func TestUploadSlotsNonSubmitsDoNotAdvanceSlot(t *testing.T) {
 		t.Fatalf("expected WriteFlushes > 0 for skipped/occluded frames")
 	}
 
-	// 4. First real Surface.Render submit advances slotIdx from 0 to 1.
+	// 5. Surface.Render revoked before submit must not advance slotIdx.
 	d.Acquisitions = nil
+	s.SetNextValidator(func() bool { return false })
+	if err := s.Render(&sc, nil); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("pre-submit revoked Render err = %v, want ErrRevoked", err)
+	}
+	if c.slotIdx != 0 {
+		t.Fatalf("pre-submit ErrRevoked advanced slotIdx to %d, want 0", c.slotIdx)
+	}
+
+	// 6. First real Surface.Render submit advances slotIdx from 0 to 1.
 	if err := s.Render(&sc, nil); err != nil {
 		t.Fatalf("healthy Render: %v", err)
 	}
 	if c.slotIdx != 1 {
 		t.Fatalf("healthy Render slotIdx = %d, want 1", c.slotIdx)
 	}
+
+	// 7. Surface.Render revoked after submit (before Present) must have advanced slotIdx.
+	checks := 0
+	s.SetNextValidator(func() bool {
+		checks++
+		return checks < 3
+	})
+	if err := s.Render(&sc, nil); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("post-submit revoked Render err = %v, want ErrRevoked", err)
+	}
+	if checks != 3 || c.slotIdx != 2 {
+		t.Fatalf("post-submit ErrRevoked checks=%d slotIdx=%d, want 3 and 2", checks, c.slotIdx)
+	}
+
+	// 8. RenderImage readback failure occurs after submit succeeds, so slotIdx advances.
+	c.setDeviceForTest(readbackErrorDevice{Device: d, err: errors.New("map failed")})
+	_, err := c.RenderImage(&sc, nil)
+	c.setDeviceForTest(d)
+	if err == nil {
+		t.Fatal("expected RenderImage readback failure")
+	}
+	if c.slotIdx != 0 {
+		t.Fatalf("post-submit readback failure slotIdx = %d, want 0 (wrapped from 2)", c.slotIdx)
+	}
+
+	t.Run("submit_failure_does_not_advance_slot", func(t *testing.T) {
+		fc, fd := newStrictMultiSlotContext(t, 3)
+		var frame scene.Scene
+		frame.Reset(32, 32, black)
+		frame.AddQuad(scene.Quad{Bounds: scene.Rect{W: 8, H: 8}, Fill: white})
+		if err := fc.prepare(&frame, nil, 32, 32, webgpu.TextureFormatRGBA8Unorm); err != nil {
+			t.Fatal(err)
+		}
+		enc := fd.CreateCommandEncoder()
+		defer fd.ReleaseCommandEncoder(enc)
+		fd.InjectFault(errors.New("pre-submit fault"))
+		if err := fc.submit(enc); err == nil {
+			t.Fatal("expected submit failure on faulted device")
+		}
+		if fc.slotIdx != 0 {
+			t.Fatalf("failed submit advanced slotIdx to %d, want 0", fc.slotIdx)
+		}
+	})
 }
 
 func TestUploadSlotsMaskTexLazyCreateAndScopedInvalidation(t *testing.T) {
@@ -588,36 +737,70 @@ func TestUploadSlotsInitAndResizeFailureRollback(t *testing.T) {
 		})
 	}
 
-	t.Run("resize_failure_preserves_other_slots", func(t *testing.T) {
-		c, d := newStrictMultiSlotContext(t, 3)
-		sc, raster := buildAllResourcesScene()
-		for range 3 {
+	for _, tc := range []struct {
+		name        string
+		offset      int
+		wantCreate  string
+		wantRelease string
+	}{
+		{name: "CreateTextureFails", offset: 1, wantCreate: "CreateTexture", wantRelease: "ReleaseTexture"},
+		{name: "CreateTextureViewFails", offset: 2, wantCreate: "CreateTextureView", wantRelease: "ReleaseTextureView"},
+	} {
+		t.Run("resize_failure_preserves_other_slots/"+tc.name, func(t *testing.T) {
+			c, d := newStrictMultiSlotContext(t, 3)
+			sc, raster := buildAllResourcesScene()
+			for range 3 {
+				submitPreparedFrame(t, c, d, sc, raster)
+			}
+			// Advance to slot 1.
 			submitPreparedFrame(t, c, d, sc, raster)
-		}
-		// Advance to slot 1.
-		submitPreparedFrame(t, c, d, sc, raster)
-		snap0 := snapshotSlotHandles(&c.uploadSlots[0])
-		snap1 := snapshotSlotHandles(&c.uploadSlots[1])
-		snap2 := snapshotSlotHandles(&c.uploadSlots[2])
+			snap0 := snapshotSlotHandles(&c.uploadSlots[0])
+			snap1 := snapshotSlotHandles(&c.uploadSlots[1])
+			snap2 := snapshotSlotHandles(&c.uploadSlots[2])
 
-		var big scene.Scene
-		big.Reset(256, 256, black)
-		for range clipMasksPerRow + 2 {
-			x := float32(10)
-			big.PushRoundedClip(scene.Rect{X: x, Y: 0, W: 20, H: 20}, [4]float32{4, 4, 4, 4})
-			big.AddQuad(scene.Quad{Bounds: scene.Rect{X: x, Y: 0, W: 20, H: 20}, Fill: white})
-			big.PopClip()
-		}
-		d.FailCreation = d.Creations + 1
-		if err := c.prepare(&big, nil, big.Width, big.Height, webgpu.TextureFormatRGBA8Unorm); err == nil {
-			t.Fatal("expected prepare failure on maskTex growth fault")
-		}
-		if snapshotSlotHandles(&c.uploadSlots[0]) != snap0 ||
-			snapshotSlotHandles(&c.uploadSlots[1]) != snap1 ||
-			snapshotSlotHandles(&c.uploadSlots[2]) != snap2 {
-			t.Fatalf("failed resize altered slot handles")
-		}
-	})
+			var big scene.Scene
+			big.Reset(256, 256, black)
+			for range clipMasksPerRow + 2 {
+				x := float32(10)
+				big.PushRoundedClip(scene.Rect{X: x, Y: 0, W: 20, H: 20}, [4]float32{4, 4, 4, 4})
+				big.AddQuad(scene.Quad{Bounds: scene.Rect{X: x, Y: 0, W: 20, H: 20}, Fill: white})
+				big.PopClip()
+			}
+			d.Calls = nil
+			d.FailCreation = d.Creations + tc.offset
+			if err := c.prepare(&big, nil, big.Width, big.Height, webgpu.TextureFormatRGBA8Unorm); err == nil {
+				t.Fatal("expected prepare failure on maskTex growth fault")
+			}
+			if snapshotSlotHandles(&c.uploadSlots[0]) != snap0 ||
+				snapshotSlotHandles(&c.uploadSlots[1]) != snap1 ||
+				snapshotSlotHandles(&c.uploadSlots[2]) != snap2 {
+				t.Fatalf("failed resize altered slot handles")
+			}
+			var faultedHandle, tempTex uint64
+			releasedFaulted, releasedTempTex := false, false
+			for _, call := range d.Calls {
+				if call.Method == "CreateTexture" && call.Handle != 0 {
+					tempTex = call.Handle
+				}
+				if call.Method == tc.wantCreate && call.Handle != 0 {
+					faultedHandle = call.Handle
+				}
+				if faultedHandle != 0 && call.Method == tc.wantRelease && call.Handle == faultedHandle {
+					releasedFaulted = true
+				}
+				if tempTex != 0 && call.Method == "ReleaseTexture" && call.Handle == tempTex {
+					releasedTempTex = true
+				}
+			}
+			if faultedHandle == 0 || !releasedFaulted {
+				t.Fatalf("expected faulted %s handle (%d) to be immediately released via %s",
+					tc.wantCreate, faultedHandle, tc.wantRelease)
+			}
+			if tc.offset == 2 && (tempTex == 0 || !releasedTempTex) {
+				t.Fatalf("expected temporary texture (%d) to be released when CreateTextureView faults", tempTex)
+			}
+		})
+	}
 }
 
 func TestUploadSlotsZeroAllocsSteadyState(t *testing.T) {

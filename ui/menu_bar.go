@@ -69,7 +69,7 @@ func (b *builder) buildMenuBar(parent *node, owner View, ts textStyle, disabled 
 		full := joinID(menuBarID, id)
 		st := b.state(full)
 		if st.menu == nil {
-			st.menu = &menuState{}
+			st.menu = newMenuState()
 		}
 		open := st.menu.open && shown
 		titleText := menuTitleText(menu.Title, menu.Role, str)

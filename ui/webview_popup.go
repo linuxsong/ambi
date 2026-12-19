@@ -101,16 +101,12 @@ func (w *windowRuntime) webContextMenuEvent(st *hostState, ev platform.WebViewEv
 		return
 	}
 	w.cancelAllWebPopups()
+	ms := newMenuState()
+	ms.open, ms.subActive, ms.returnTo = true, -1, st.id
 	st.ctxMenu = &webContextPopup{
-		reqID: ev.ReqID,
-		menu:  ev.ContextMenu,
-		ms: &menuState{
-			open:      true,
-			active:    -1,
-			sub:       -1,
-			subActive: -1,
-			returnTo:  st.id,
-		},
+		reqID:        ev.ReqID,
+		menu:         ev.ContextMenu,
+		ms:           ms,
 		focusPending: true,
 	}
 	w.markDirty()

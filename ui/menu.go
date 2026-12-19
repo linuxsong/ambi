@@ -127,6 +127,11 @@ type menuFocus struct {
 	visible bool
 }
 
+// newMenuState creates a closed menuState with empty selection and submenu indices.
+func newMenuState() *menuState {
+	return &menuState{active: -1, sub: -1}
+}
+
 // buildMenu wires the popup menu of node n (built from a Div with
 // ContextMenu or a Button with Menu) and adds the menu layer while it is
 // open.
@@ -149,7 +154,7 @@ func (b *builder) buildMenu(n *node, spec *menuSpec, owner View) bool {
 		st.menu = nil
 	}
 	if st.menu == nil {
-		st.menu = &menuState{active: -1, sub: -1}
+		st.menu = newMenuState()
 	}
 	ms := st.menu
 	n.menuOpener = spec.opener
@@ -365,13 +370,7 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, sub, ba
 		}
 	}
 
-	checks := false
-	for _, it := range items {
-		if it.kind == menuItemCheckbox || it.kind == menuItemRadio {
-			checks = true
-			break
-		}
-	}
+	checks := menuHasChecks(items)
 	list := Div().ID("menu").Column().PaddingY(4).MinWidth(160).MaxHeight(max(80, b.layerBounds().Height-16)).OverflowYScroll().
 		Background(th.Surface).Border(1, th.Border).Radius(th.Radius).Shadow(shadowMdPreset).TextColor(th.Text).TextRole(TextRoleBody).
 		Role(RoleMenu)
@@ -387,119 +386,13 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, sub, ba
 	for i, it := range items {
 		if it.radioGroup != curGroup {
 			flushGroup()
-			if it.radioGroup != nil {
-				curGroup = it.radioGroup
-				groupDiv = Div().ID(it.radioGroupID).Column().Shrink(0).Role(RoleGroup)
-				ga := groupDiv.attrs()
-				ga.hasSetCount, ga.setCount = true, it.radioCount
-			}
+			curGroup, groupDiv = startMenuRadioGroup(it)
 		}
 		if it.Separator {
 			list.Child(Div().Height(1).MarginY(4).Shrink(0).Background(th.Border))
 			continue
 		}
-		i, relID := i, menuItemID(items, i)
-		rowID := relID
-		if it.radioGroup != nil {
-			rowID = it.radioOptionID()
-		}
-		role := RoleMenuItem
-		switch it.kind {
-		case menuItemCheckbox:
-			role = RoleMenuItemCheckbox
-		case menuItemRadio:
-			role = RoleMenuItemRadio
-		}
-		title := it.Title
-		if bar && !sub {
-			title = menuItemTitleText(it.Title, it.Role, b.appStrings(), b.w.app.macAppName())
-		}
-		row := Div().ID(rowID).Row().AlignItems(Center).Gap(8).MinHeight(28).PaddingX(10).Shrink(0).
-			Role(role).Label(title)
-		if it.private {
-			row.Private()
-		}
-		if choosable(it) {
-			row.flags |= divHoverFullFrame
-		}
-		if it.busy {
-			row.attrs().busy = true
-		}
-		if it.radioGroup != nil {
-			ra := row.attrs()
-			ra.hasSetIndex, ra.setIndex = true, it.radioIndex
-		}
-		if checks {
-			mark := Div().Width(14).Height(14).Shrink(0).AlignItems(Center).JustifyContent(Center)
-			if it.checked {
-				switch it.kind {
-				case menuItemCheckbox:
-					mark.Child(Icon(IconCheck).FontSize(13))
-				case menuItemRadio:
-					dotColor := th.Text
-					if it.Disabled {
-						dotColor = th.TextMuted
-					}
-					mark.Child(Div().Size(6).Radius(pillRadius).Background(dotColor))
-				}
-			}
-			row.Child(mark)
-		}
-		row.Child(Text(title).Truncate().Grow(1))
-		if it.kind == menuItemCheckbox || it.kind == menuItemRadio {
-			row.checkState = 1
-			if it.checked {
-				row.checkState = 2
-			}
-		}
-		switch {
-		case it.Items != nil && !sub:
-			row.Child(Icon(IconChevronForward).FontSize(12).TextColor(th.TextMuted).MarginStart(16))
-			row.Expanded(ms.sub == i)
-			row.selectRow = true // opening a submenu changes no data
-			row.OnClick(func(cx *Cx) {
-				// A menu bar click also opens a submenu already shown by hover.
-				if ms.sub == i && !bar {
-					ms.sub, ms.inSub = -1, false
-				} else {
-					ms.active, ms.sub, ms.inSub, ms.subActive = i, i, false, -1
-					ms.subID = relID
-				}
-				cx.w.markDirty()
-			})
-			if ms.sub == i && !it.Disabled {
-				subList := b.menuList(ms, joinID(joinID(full, relID), "menu"), it.Items, true, bar)
-				a := Anchored(subList).Beside().Gap(4).OnDismiss(func(cx *Cx) {
-					ms.sub, ms.inSub = -1, false
-					// Escape dismisses the layer before menuKey sees it.
-					ms.keyAt = new(cx.w.interact.pointerPos)
-					cx.w.markDirty()
-				})
-				a.popup = true
-				row.Child(a)
-			}
-		default:
-			if it.Keys != "" {
-				row.Child(Text(keyHint(b.w.app, it.Keys)).TextColor(th.TextMuted).MarginStart(16).Shrink(0))
-			}
-			if it.OnSelect != nil {
-				row.OnClick(it.OnSelect)
-			}
-			if it.Action != nil {
-				act := it.Action
-				if bar {
-					act = menuBarActionCall{act}
-				}
-				row.Action(act)
-			} else if bar && !sub && it.OnSelect == nil && it.Role.isEditRole() {
-				row.Action(builtinTextMenuAction{role: it.Role, need: Mutate})
-			}
-		}
-		if !choosable(it) {
-			row.Disabled(true).TextColor(th.TextMuted)
-		} else if i == *active {
-			row.Background(th.SurfaceHover).Selected(true) // the highlighted item, for Agents and tests
-		}
+		row := b.menuRow(ms, full, items, i, active, checks, sub, bar)
 		if groupDiv != nil {
 			groupDiv.Child(row)
 		} else {
@@ -508,6 +401,151 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, sub, ba
 	}
 	flushGroup()
 	return list
+}
+
+func menuHasChecks(items []MenuItem) bool {
+	for i := range items {
+		if items[i].kind == menuItemCheckbox || items[i].kind == menuItemRadio {
+			return true
+		}
+	}
+	return false
+}
+
+func startMenuRadioGroup(it MenuItem) (*menuRadioGroup, *DivElement) {
+	if it.radioGroup == nil {
+		return nil, nil
+	}
+	groupDiv := Div().ID(it.radioGroupID).Column().Shrink(0).Role(RoleGroup)
+	ga := groupDiv.attrs()
+	ga.hasSetCount, ga.setCount = true, it.radioCount
+	return it.radioGroup, groupDiv
+}
+
+func (b *builder) menuCheckMark(it MenuItem) *DivElement {
+	mark := Div().Width(14).Height(14).Shrink(0).AlignItems(Center).JustifyContent(Center)
+	if !it.checked {
+		return mark
+	}
+	switch it.kind {
+	case menuItemCheckbox:
+		mark.Child(Icon(IconCheck).FontSize(13))
+	case menuItemRadio:
+		dotColor := b.th.Text
+		if it.Disabled {
+			dotColor = b.th.TextMuted
+		}
+		mark.Child(Div().Size(6).Radius(pillRadius).Background(dotColor))
+	case menuItemNormal, menuItemRadioGroup:
+	}
+	return mark
+}
+
+func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i int, active *int, checks, sub, bar bool) *DivElement {
+	it := items[i]
+	relID := menuItemID(items, i)
+	rowID := relID
+	if it.radioGroup != nil {
+		rowID = it.radioOptionID()
+	}
+	role := menuItemRole(it.kind)
+	title := it.Title
+	if bar && !sub {
+		title = menuItemTitleText(it.Title, it.Role, b.appStrings(), b.w.app.macAppName())
+	}
+	row := Div().ID(rowID).Row().AlignItems(Center).Gap(8).MinHeight(28).PaddingX(10).Shrink(0).
+		Role(role).Label(title)
+	if it.private {
+		row.Private()
+	}
+	if choosable(it) {
+		row.flags |= divHoverFullFrame
+	}
+	if it.busy {
+		row.attrs().busy = true
+	}
+	if it.radioGroup != nil {
+		ra := row.attrs()
+		ra.hasSetIndex, ra.setIndex = true, it.radioIndex
+	}
+	if checks {
+		row.Child(b.menuCheckMark(it))
+	}
+	row.Child(Text(title).Truncate().Grow(1))
+	if it.kind == menuItemCheckbox || it.kind == menuItemRadio {
+		row.checkState = 1
+		if it.checked {
+			row.checkState = 2
+		}
+	}
+	if it.Items != nil && !sub {
+		b.wireMenuRowSubmenu(row, ms, full, relID, it, i, bar)
+	} else {
+		b.wireMenuRowLeaf(row, it, sub, bar)
+	}
+	if !choosable(it) {
+		row.Disabled(true).TextColor(b.th.TextMuted)
+	} else if i == *active {
+		row.Background(b.th.SurfaceHover).Selected(true) // the highlighted item, for Agents and tests
+	}
+	return row
+}
+
+func menuItemRole(kind menuItemKind) Role {
+	switch kind {
+	case menuItemCheckbox:
+		return RoleMenuItemCheckbox
+	case menuItemRadio:
+		return RoleMenuItemRadio
+	default:
+		return RoleMenuItem
+	}
+}
+
+func (b *builder) wireMenuRowSubmenu(row *DivElement, ms *menuState, full, relID string, it MenuItem, i int, bar bool) {
+	row.Child(Icon(IconChevronForward).FontSize(12).TextColor(b.th.TextMuted).MarginStart(16))
+	row.Expanded(ms.sub == i)
+	row.selectRow = true // opening a submenu changes no data
+	row.OnClick(func(cx *Cx) {
+		// A menu bar click also opens a submenu already shown by hover.
+		if ms.sub == i && !bar {
+			ms.sub, ms.inSub = -1, false
+		} else {
+			ms.active, ms.sub, ms.inSub, ms.subActive = i, i, false, -1
+			ms.subID = relID
+		}
+		cx.w.markDirty()
+	})
+	if ms.sub != i || it.Disabled {
+		return
+	}
+	subList := b.menuList(ms, joinID(joinID(full, relID), "menu"), it.Items, true, bar)
+	a := Anchored(subList).Beside().Gap(4).OnDismiss(func(cx *Cx) {
+		ms.sub, ms.inSub = -1, false
+		// Escape dismisses the layer before menuKey sees it.
+		ms.keyAt = new(cx.w.interact.pointerPos)
+		cx.w.markDirty()
+	})
+	a.popup = true
+	row.Child(a)
+}
+
+func (b *builder) wireMenuRowLeaf(row *DivElement, it MenuItem, sub, bar bool) {
+	if it.Keys != "" {
+		row.Child(Text(keyHint(b.w.app, it.Keys)).TextColor(b.th.TextMuted).MarginStart(16).Shrink(0))
+	}
+	if it.OnSelect != nil {
+		row.OnClick(it.OnSelect)
+	}
+	if it.Action != nil {
+		act := it.Action
+		if bar {
+			act = menuBarActionCall{act}
+		}
+		row.Action(act)
+	} else if bar && !sub && it.OnSelect == nil && it.Role.isEditRole() {
+		row.Action(builtinTextMenuAction{role: it.Role, need: Mutate})
+	}
 }
 
 // menuStep returns the next choosable item from i in direction dir

@@ -749,7 +749,9 @@ func (w *windowRuntime) openToolbarOverflowMenu(openerID string, byKey bool, pic
 		st.menu = nil
 	}
 	if st.menu == nil {
-		st.menu = &menuState{active: -1, sub: -1, toolbarOverflow: true}
+		ms := newMenuState()
+		ms.toolbarOverflow = true
+		st.menu = ms
 	}
 	ms := st.menu
 	ms.toolbarOverflow = true

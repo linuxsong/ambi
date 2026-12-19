@@ -207,3 +207,59 @@ func TestAtlasResetPixels(t *testing.T) {
 	}
 	checkGrid(t, render(t, c, a, f), 0, 9)
 }
+
+type toneRaster struct {
+	fakeRaster
+	buckets bool
+}
+
+func (r *toneRaster) GlyphToneBuckets() bool { return r.buckets }
+
+func TestGlyphKeyToneBuckets(t *testing.T) {
+	if usesGlyphToneBuckets(newFakeRaster()) {
+		t.Fatal("default rasterizer unexpectedly enabled tone buckets")
+	}
+	if usesGlyphToneBuckets(&toneRaster{buckets: false}) {
+		t.Fatal("disabled tone rasterizer reported true")
+	}
+	if !usesGlyphToneBuckets(&toneRaster{buckets: true}) {
+		t.Fatal("enabled tone rasterizer reported false")
+	}
+
+	nan := float32(math.NaN())
+	negInf := float32(math.Inf(-1))
+	posInf := float32(math.Inf(1))
+	cases := []struct {
+		name  string
+		color scene.Color
+		want  uint8
+	}{
+		{"black", scene.Color{R: 0, G: 0, B: 0, A: 1}, 0},
+		{"below_0.25", scene.Color{R: 0.24, G: 0.24, B: 0.24, A: 1}, 0},
+		{"at_0.25", scene.Color{R: 0.25, G: 0.25, B: 0.25, A: 1}, 1},
+		{"below_0.50", scene.Color{R: 0.49, G: 0.49, B: 0.49, A: 1}, 1},
+		{"at_0.50", scene.Color{R: 0.50, G: 0.50, B: 0.50, A: 1}, 2},
+		{"below_0.75", scene.Color{R: 0.74, G: 0.74, B: 0.74, A: 1}, 2},
+		{"at_0.75", scene.Color{R: 0.75, G: 0.75, B: 0.75, A: 1}, 3},
+		{"white", scene.Color{R: 1, G: 1, B: 1, A: 1}, 3},
+		{"red_0.2126", scene.Color{R: 1, G: 0, B: 0, A: 1}, 0},
+		{"green_0.7152", scene.Color{R: 0, G: 1, B: 0, A: 1}, 2},
+		{"blue_0.0722", scene.Color{R: 0, G: 0, B: 1, A: 1}, 0},
+		{"negative_and_nan", scene.Color{R: -1, G: nan, B: negInf, A: 1}, 0},
+		{"overbright_and_inf", scene.Color{R: 2, G: posInf, B: 3, A: 1}, 3},
+	}
+	for _, tc := range cases {
+		g := &scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 7, Size: 16, Tone: 2}, X: 3.25, Color: tc.color}
+		off, _ := glyphKey(g, false)
+		if off.Tone != 0 {
+			t.Errorf("%s: toneBuckets=false produced Tone=%d, want 0", tc.name, off.Tone)
+		}
+		on, _ := glyphKey(g, true)
+		if on.Tone != tc.want {
+			t.Errorf("%s: toneBuckets=true produced Tone=%d, want %d", tc.name, on.Tone, tc.want)
+		}
+		if on.SubX != 1 {
+			t.Errorf("%s: SubX=%d, want 1", tc.name, on.SubX)
+		}
+	}
+}

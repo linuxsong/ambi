@@ -2636,6 +2636,84 @@ func TestFallbackToInlineTimeoutOrphansExecutorAndIsolatesGPU(t *testing.T) {
 	fonts.Close()
 }
 
+type spyClosableRasterizer struct {
+	closed atomic.Int32
+	onDone func()
+}
+
+func (s *spyClosableRasterizer) RasterizeGlyph(scene.GlyphKey) (*image.Alpha, int, int, bool) {
+	return nil, 0, 0, false
+}
+
+func (s *spyClosableRasterizer) Close() {
+	s.closed.Add(1)
+	if s.onDone != nil {
+		s.onDone()
+	}
+}
+
+func TestThreadedRenderExecutorClosesGlyphRasterizer(t *testing.T) {
+	t.Run("unstarted", func(t *testing.T) {
+		spy := &spyClosableRasterizer{}
+		exec := &threadedRenderExecutor{
+			raster: spy,
+			signal: newChanSignal(),
+			slots:  make(map[*windowRuntime]*renderWindowSlot),
+		}
+		exec.cond = sync.NewCond(&exec.mu)
+		exec.shutdown(nil)
+		if got := spy.closed.Load(); got != 1 {
+			t.Fatalf("unstarted shutdown Close calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("started", func(t *testing.T) {
+		var closedBeforeDone atomic.Bool
+		var doneCh chan struct{}
+		spy := &spyClosableRasterizer{
+			onDone: func() {
+				select {
+				case <-doneCh:
+				default:
+					closedBeforeDone.Store(true)
+				}
+			},
+		}
+		exec := &threadedRenderExecutor{
+			raster: spy,
+			signal: newChanSignal(),
+			slots:  make(map[*windowRuntime]*renderWindowSlot),
+		}
+		exec.cond = sync.NewCond(&exec.mu)
+		exec.mu.Lock()
+		exec.startLocked()
+		doneCh = exec.done
+		exec.mu.Unlock()
+		exec.shutdown(nil)
+		<-doneCh
+		if got := spy.closed.Load(); got != 1 {
+			t.Fatalf("started shutdown Close calls = %d, want 1", got)
+		}
+		if !closedBeforeDone.Load() {
+			t.Fatal("GlyphRasterizer.Close did not complete before executor done channel closed")
+		}
+	})
+
+	t.Run("textRasterizerIdempotent", func(t *testing.T) {
+		fs, err := text.NewFontSystem(text.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fs.Close()
+		r := fs.NewGlyphRasterizer()
+		r.Close()
+		r.Close()
+		if _, _, _, ok := r.RasterizeGlyph(scene.GlyphKey{Face: 1, Glyph: 3, Size: 14}); ok {
+			t.Fatal("closed text.GlyphRasterizer returned ok=true")
+		}
+	})
+}
+
 type blockingPresentWindow struct {
 	fakeThreadedWindow
 	completed []bool

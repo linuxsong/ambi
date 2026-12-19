@@ -87,6 +87,8 @@ type frame struct {
 	// Only bars with non-default indicators need a table entry. The build
 	// record is stable when placement makes a new version of a node.
 	tabIndicators map[*nodeBuild]tabIndicatorOptions
+	// Only bars with OnReorder populate this side table.
+	tabReorders map[*nodeBuild]*tabReorderSpec
 	// Only tables with pinned columns populate this side table for placement,
 	// dual-pass painting, culling, hit testing, and scroll reveal.
 	tablePins  map[*nodeBuild]*tablePinLayout

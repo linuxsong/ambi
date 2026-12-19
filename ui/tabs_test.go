@@ -949,3 +949,231 @@ func TestTabsOverflowMenuAndPinned(t *testing.T) {
 		t.Fatalf("expected explicit ID conflict error for key 'overflow', got %v", errs)
 	}
 }
+
+func TestTabsDragAndKeyboardReorder(t *testing.T) {
+	type tabDef struct {
+		key, title string
+		pinned     bool
+	}
+	moveTab := func(items []tabDef, key string, to int) []tabDef {
+		from := slices.IndexFunc(items, func(it tabDef) bool { return it.key == key })
+		if from < 0 || to < 0 || to >= len(items) {
+			return items
+		}
+		it := items[from]
+		items = slices.Delete(items, from, from+1)
+		return slices.Insert(items, to, it)
+	}
+	orderOf := func(items []tabDef) string {
+		keys := make([]string, len(items))
+		for i, it := range items {
+			keys[i] = it.key
+		}
+		return strings.Join(keys, ",")
+	}
+
+	items := []tabDef{
+		{key: "p0", title: "Pin 0", pinned: true},
+		{key: "p1", title: "Pin 1", pinned: true},
+		{key: "a", title: "Alpha"},
+		{key: "b", title: "Beta"},
+		{key: "c", title: "Gamma"},
+	}
+	selected := "a"
+	vertical := false
+	dir := LayoutDirectionLeftToRight
+	var closed []string
+	var reorders []string
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", selected).
+			OnSelect(func(_ *Cx, key string) { selected = key }).
+			OnClose(func(_ *Cx, key string) { closed = append(closed, key) }).
+			OnReorder(func(_ *Cx, key string, toIndex int) {
+				reorders = append(reorders, fmt.Sprintf("%s->%d", key, toIndex))
+				items = moveTab(items, key, toIndex)
+			})
+		if vertical {
+			bar.Vertical().Width(180)
+		}
+		for _, it := range items {
+			bar.Add(Tab(it.key, it.title).Pinned(it.pinned))
+		}
+		return Div().ID("root").LayoutDirection(dir).Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 300, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+	s := DefaultStrings()
+	s.MovedItemAnnouncement = func(label string, pos, total int) string {
+		return fmt.Sprintf("MOVED %s %d/%d", label, pos, total)
+	}
+	h.Run(func(a *App) { a.SetStrings(s) })
+
+	// Close button is marked DragIgnore: dragging from it does not arm reorder.
+	if err := h.StartDrag("root/tabs/a/close"); err == nil {
+		t.Fatal("dragging from tab close button unexpectedly armed reorder drag")
+	}
+	if len(reorders) != 0 || !slices.Equal(closed, []string{"a"}) {
+		t.Fatalf("close button drag: reorders=%v closed=%v", reorders, closed)
+	}
+	closed = nil
+
+	// Forward horizontal drag: drag "a" (idx 2) to trailing half of "c" (idx 4) -> final index 4.
+	must(t, h.StartDrag("root/tabs/a"))
+	cBounds := h.Find("root/tabs/c").Bounds
+	must(t, h.DragOverAt("root/tabs/c", cBounds[2]-4, cBounds[3]/2))
+	var axis dragAxisLock
+	var hasIndicator bool
+	var preview *dragPreview
+	h.do(func() {
+		d := h.w.interact.dnd
+		axis, hasIndicator, preview = d.axisLock, d.indicator.active, d.preview
+	})
+	if axis != dragAxisX || !hasIndicator || preview == nil || preview.label != "Alpha" || preview.count != 1 {
+		t.Fatalf("mid-drag state: axis=%v indicator=%v preview=%+v", axis, hasIndicator, preview)
+	}
+	h.Drop()
+	if got := orderOf(items); got != "p0,p1,b,c,a" {
+		t.Fatalf("after dragging a past c: order=%s reorders=%v", got, reorders)
+	}
+
+	// Backward horizontal drag: drag "a" (idx 4) to leading half of "b" (idx 2) -> final index 2.
+	must(t, h.StartDrag("root/tabs/a"))
+	bBounds := h.Find("root/tabs/b").Bounds
+	must(t, h.DragOverAt("root/tabs/b", 4, bBounds[3]/2))
+	h.Drop()
+	if got := orderOf(items); got != "p0,p1,a,b,c" {
+		t.Fatalf("after dragging a before b: order=%s reorders=%v", got, reorders)
+	}
+
+	// Pinned isolation: dragging normal tab over pinned tab hides indicator and ignores drop.
+	reorders = nil
+	must(t, h.StartDrag("root/tabs/a"))
+	must(t, h.DragOver("root/tabs/p0"))
+	h.do(func() { hasIndicator = h.w.interact.dnd.indicator.active })
+	if hasIndicator {
+		t.Fatal("cross-zone drag over pinned tab showed indicator")
+	}
+	h.Drop()
+	if len(reorders) != 0 || orderOf(items) != "p0,p1,a,b,c" {
+		t.Fatalf("pinned isolation violated: reorders=%v order=%s", reorders, orderOf(items))
+	}
+
+	// Pinned tabs reorder within pinned zone.
+	must(t, h.StartDrag("root/tabs/p0"))
+	p1Bounds := h.Find("root/tabs/p1").Bounds
+	must(t, h.DragOverAt("root/tabs/p1", p1Bounds[2]-4, p1Bounds[3]/2))
+	h.Drop()
+	if got := orderOf(items); got != "p1,p0,a,b,c" {
+		t.Fatalf("pinned reorder failed: order=%s", got)
+	}
+
+	// Escape and focus loss cancel without firing OnReorder.
+	reorders = nil
+	must(t, h.StartDrag("root/tabs/a"))
+	must(t, h.DragOver("root/tabs/c"))
+	must(t, h.Press("escape"))
+	h.Drop()
+	must(t, h.StartDrag("root/tabs/a"))
+	must(t, h.DragOver("root/tabs/c"))
+	h.do(func() { (*platformHandler)(h.w).FocusChanged(false) })
+	h.Drop()
+	if len(reorders) != 0 {
+		t.Fatalf("cancelled tab drag fired OnReorder: %v", reorders)
+	}
+
+	// Keyboard Alt+Right/Left in LTR (and mirrored in RTL) + polite announcement.
+	h.Focus("root/tabs")
+	must(t, h.Press("alt-right"))
+	if got := orderOf(items); got != "p1,p0,b,a,c" {
+		t.Fatalf("Alt+Right order = %s, want p1,p0,b,a,c", got)
+	}
+	// Alt+Left in RTL moves forward (+1).
+	update(h, v, func() { dir = LayoutDirectionRightToLeft })
+	must(t, h.Press("alt-left"))
+	if got := orderOf(items); got != "p1,p0,b,c,a" {
+		t.Fatalf("RTL Alt+Left order = %s, want p1,p0,b,c,a", got)
+	}
+	// Alt+Left at pinned boundary cannot cross into pinned zone.
+	update(h, v, func() { dir = LayoutDirectionLeftToRight; selected = "b" })
+	reorders = nil
+	must(t, h.Press("alt-left"))
+	if len(reorders) != 0 {
+		t.Fatalf("Alt+Left crossed pinned boundary: %v", reorders)
+	}
+
+	// Vertical drag locks Y axis and Alt+Up/Down reorders vertically.
+	update(h, v, func() { vertical = true; selected = "b" })
+	must(t, h.StartDrag("root/tabs/b"))
+	cBounds = h.Find("root/tabs/c").Bounds
+	must(t, h.DragOverAt("root/tabs/c", cBounds[2]/2, cBounds[3]-4))
+	h.do(func() {
+		axis = h.w.interact.dnd.axisLock
+		hasIndicator = h.w.interact.dnd.indicator.active
+	})
+	if axis != dragAxisY || !hasIndicator {
+		t.Fatalf("vertical drag state: axis=%v indicator=%v", axis, hasIndicator)
+	}
+	h.Drop()
+	if got := orderOf(items); got != "p1,p0,c,b,a" {
+		t.Fatalf("vertical drag order = %s, want p1,p0,c,b,a", got)
+	}
+	h.Focus("root/tabs")
+	must(t, h.Press("alt-down"))
+	if got := orderOf(items); got != "p1,p0,c,a,b" {
+		t.Fatalf("vertical Alt+Down order = %s, want p1,p0,c,a,b", got)
+	}
+	must(t, h.Press("alt-up"))
+	if got := orderOf(items); got != "p1,p0,c,b,a" {
+		t.Fatalf("vertical Alt+Up order = %s, want p1,p0,c,b,a", got)
+	}
+
+	gotAnn := h.Announcements()
+	if len(gotAnn) == 0 || gotAnn[0] != (Announcement{Message: "MOVED Alpha 4/5", Politeness: LivePolite}) {
+		t.Fatalf("reorder announcements = %+v", gotAnn)
+	}
+	noErrors(t, h)
+}
+
+func TestTabsDragAutoScrollLongBar(t *testing.T) {
+	items := make([]string, 18)
+	for i := range items {
+		items[i] = fmt.Sprintf("tab%02d", i)
+	}
+	var moved string
+	var movedTo int
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", items[0]).Width(200).
+			OnReorder(func(_ *Cx, key string, to int) {
+				moved, movedTo = key, to
+			})
+		for _, k := range items {
+			bar.Tab(k, "Tab "+k)
+		}
+		return Div().ID("root").Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 120, ManualClock: true})
+	defer h.Close()
+	must(t, h.StartDrag("root/tabs/tab00"))
+	must(t, h.DragOverAt("root/tabs", 196, 15))
+	for range 12 {
+		h.Advance(50 * time.Millisecond)
+	}
+	var sx float32
+	var srcGone bool
+	var preview *dragPreview
+	h.do(func() {
+		sx = h.w.states["root/tabs"].scroll.X
+		srcGone = h.w.presented.byID.get("root/tabs/tab00") == nil
+		if h.w.interact.dnd != nil {
+			preview = h.w.interact.dnd.preview
+		}
+	})
+	if sx <= 0 || preview == nil || preview.label != "Tab tab00" {
+		t.Fatalf("tab drag auto-scroll sx=%v srcGone=%v preview=%+v", sx, srcGone, preview)
+	}
+	h.Drop()
+	if moved != "tab00" || movedTo <= 0 {
+		t.Fatalf("tab drag reorder after auto-scroll: moved=%q to=%d", moved, movedTo)
+	}
+	noErrors(t, h)
+}

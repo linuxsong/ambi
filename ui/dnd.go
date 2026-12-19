@@ -230,6 +230,13 @@ func (w *windowRuntime) dragMove(p Point) bool {
 			return false
 		}
 		d.active, d.data = true, src.dragData
+		if drag, ok := d.data.(tabDragData); ok {
+			d.axisLock = dragAxisX
+			if drag.vertical {
+				d.axisLock = dragAxisY
+			}
+			d.preview = &dragPreview{label: drag.label, count: 1}
+		}
 		// The press turns into a drag: nothing gets clicked.
 		var plan teardownPlan
 		w.retirePrimaryGestureInternal(&plan, false, false, true)
@@ -253,6 +260,7 @@ func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) (*node, *n
 	over := ""
 	var scrollY, scrollX *node
 	hit := f.hitTest(p)
+	tabDrag, isTabDrag := d.data.(tabDragData)
 	// Over the dragged element itself nothing is a target: releasing
 	// there puts it back.
 	onSource := hit != nil && f.contains(src, hit)
@@ -260,7 +268,7 @@ func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) (*node, *n
 		if f.contains(src, n) || n.disabled || f.blocked(n) {
 			continue
 		}
-		if over == "" && !onSource && n.onDrop != nil && n.id != "" {
+		if !isTabDrag && over == "" && !onSource && n.onDrop != nil && n.id != "" {
 			over = n.id
 		}
 		if scrollY == nil && n.scrollable && n.scrollSpanY() > 0 {
@@ -269,6 +277,9 @@ func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) (*node, *n
 		if scrollX == nil && n.scrollable && n.scrollSpanX() > 0 {
 			scrollX = n
 		}
+	}
+	if isTabDrag {
+		w.updateTabDragIndicator(d, tabDrag, hit, p)
 	}
 	entered := over != d.over
 	w.setDragOver(over)
@@ -384,6 +395,9 @@ func (w *windowRuntime) dragRelease(p Point) bool {
 	// Hit-test again even if the pointer did not move: auto-scroll may
 	// have moved another target under it.
 	w.dragMove(p)
+	if drag, ok := d.data.(tabDragData); ok {
+		return w.finishTabDragRelease(d, drag, p)
+	}
 	if !w.dragStillActive(d) || w.buttonCanceled(platform.ButtonLeft) {
 		if w.interact.dnd == d {
 			w.cancelDrag()

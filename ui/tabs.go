@@ -3,6 +3,8 @@ package ui
 import (
 	"runtime"
 	"slices"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // Roles of Tabs. RoleTabPanel is for the panel the application shows for
@@ -23,11 +25,12 @@ type tabsParts struct {
 // TabsElement is a tab bar. Create it with Tabs().
 type TabsElement struct {
 	base
-	tabs     []tabItem
-	selected string
-	onSelect func(cx *Cx, key string)
-	onClose  func(cx *Cx, key string)
-	tabMenu  func(cx *Cx, key string) []MenuItem
+	tabs      []tabItem
+	selected  string
+	onSelect  func(cx *Cx, key string)
+	onClose   func(cx *Cx, key string)
+	onReorder func(cx *Cx, key string, toIndex int)
+	tabMenu   func(cx *Cx, key string) []MenuItem
 
 	parts                   *tabsParts
 	indicator               tabIndicatorOptions
@@ -173,6 +176,14 @@ func (t *TabsElement) TabContextMenu(fn func(cx *Cx, key string) []MenuItem) *Ta
 // app-level shortcut, bind your own action (for example mod-w) that closes the
 // selected tab.
 func (t *TabsElement) OnClose(fn func(cx *Cx, key string)) *TabsElement { t.onClose = fn; return t }
+
+// OnReorder enables dragging tabs and Alt+arrow keyboard reordering.
+// toIndex is the tab's final 0-based index after removing it from its old
+// slot, so callers can delete then insert at toIndex without adjustment.
+func (t *TabsElement) OnReorder(fn func(cx *Cx, key string, toIndex int)) *TabsElement {
+	t.onReorder = fn
+	return t
+}
 
 // MiddleClickClose controls whether middle-clicking a closable tab invokes
 // OnClose. It defaults to true. Setting it to false keeps the close button and
@@ -546,8 +557,11 @@ func (t *TabsElement) lowerTabStyles(b *builder, id string, sel int, barDisabled
 }
 
 func (t *TabsElement) lowerTabsKeyDown(scope string, sel int, visible []int, pick func(*Cx, int)) func(*Cx, KeyEvent) bool {
-	onClose, tabs, barID, vertical := t.onClose, t.tabs, t.id, t.vertical
+	onClose, onReorder, tabs, barID, vertical := t.onClose, t.onReorder, t.tabs, t.id, t.vertical
 	return func(cx *Cx, e KeyEvent) bool {
+		if e.Mods == ModAlt {
+			return tryTabKeyReorder(cx, e, scope, barID, tabs, sel, vertical, onReorder)
+		}
 		n := len(visible)
 		if e.Mods != 0 || n == 0 {
 			return false
@@ -600,13 +614,22 @@ func (t *TabsElement) lowerTabsKeyDown(scope string, sel int, visible []int, pic
 	}
 }
 
-func (t *TabsElement) lowerTabItem(b *builder, i, sel int, tab tabItem, rs *tabResolvedStyles, barDisabled bool, pick func(*Cx, int)) *DivElement {
+func (t *TabsElement) lowerTabItem(b *builder, barID string, i, sel int, tab tabItem, rs *tabResolvedStyles, barDisabled bool, pick func(*Cx, int)) *DivElement {
 	key := tab.key
 	onClose := t.onClose
 	closable := onClose != nil && (tab.custom == nil || !tab.custom.fixed)
 	el := Div().ID(key).Role(RoleTab).Label(tab.title).Selected(i == sel).Disabled(tab.disabled()).
 		OnClick(func(cx *Cx) { pick(cx, i) })
 	el.selectRow = true // selecting a tab changes no data: Agents need Interact only
+	if t.onReorder != nil && !barDisabled && !tab.disabled() && t.id != "" {
+		el.Draggable(tabDragData{
+			tabsID:   barID,
+			key:      key,
+			label:    tab.title,
+			vertical: t.vertical,
+			pinned:   tab.pinned(),
+		})
+	}
 	if t.tabMenu != nil {
 		tabMenu := t.tabMenu
 		el.ContextMenu(func(cx *Cx) []MenuItem { return tabMenu(cx, key) })
@@ -660,7 +683,7 @@ func (t *TabsElement) lowerTabItem(b *builder, i, sel int, tab tabItem, rs *tabR
 		if !t.disableMiddleClickClose {
 			el.onMiddle = func(cx *Cx) { onClose(cx, key) }
 		}
-		closeBtn := Div().ID("close").
+		closeBtn := Div().ID("close").DragIgnore().
 			Role(RoleButton).Label(b.appStrings().CloseTab(tab.title)).
 			OnClick(func(cx *Cx) { onClose(cx, key) }).
 			Child(Icon(IconClose).FontSize(12))
@@ -730,9 +753,184 @@ func (t *TabsElement) lowerTabsWithIndices(b *builder, scope string, inherited b
 	barDisabled := inherited || t.disabled
 	rs := t.lowerTabStyles(b, id, sel, barDisabled)
 	for _, i := range visible {
-		d.children = append(d.children, t.lowerTabItem(b, i, sel, t.tabs[i], &rs, barDisabled, pick))
+		d.children = append(d.children, t.lowerTabItem(b, id, i, sel, t.tabs[i], &rs, barDisabled, pick))
 	}
 	return d, sel
+}
+
+type tabReorderEntry struct {
+	key    string
+	pinned bool
+}
+
+type tabReorderSpec struct {
+	vertical  bool
+	tabs      []tabReorderEntry
+	onReorder func(cx *Cx, key string, toIndex int)
+}
+
+type tabDragData struct {
+	tabsID   string
+	key      string
+	label    string
+	vertical bool
+	pinned   bool
+}
+
+func tabReorderIndex(entries []tabReorderEntry, key string) int {
+	for i := range entries {
+		if entries[i].key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+func findTabInBar(f *frame, bar, hit *node) *node {
+	for n := hit; n != nil && n != bar; n = f.parent(n) {
+		if n.role == RoleTab && f.parent(n) == bar {
+			return n
+		}
+	}
+	return nil
+}
+
+func tabInsertionIndicator(r, clip Rect, vertical, after bool, dir LayoutDirection) dragIndicator {
+	if vertical {
+		y := r.Y
+		if after {
+			y = r.Y + r.Height
+		}
+		return dragIndicator{
+			active:   true,
+			kind:     indicatorLine,
+			rect:     Rect{X: r.X, Y: y - 1, Width: r.Width, Height: 2},
+			clip:     clip,
+			startDot: true,
+			vertical: false,
+		}
+	}
+	x := r.X
+	if (dir == LayoutDirectionRightToLeft) != after {
+		x = r.X + r.Width
+	}
+	return dragIndicator{
+		active:   true,
+		kind:     indicatorLine,
+		rect:     Rect{X: x - 1, Y: r.Y, Width: 2, Height: r.Height},
+		clip:     clip,
+		startDot: true,
+		vertical: true,
+	}
+}
+
+func (w *windowRuntime) resolveTabReorder(f *frame, drag tabDragData, hit *node, p Point) (*tabReorderSpec, int, int, dragIndicator, bool) {
+	bar := f.byID.get(drag.tabsID)
+	if bar == nil || bar.isHidden() || bar.disabled || f.blocked(bar) {
+		return nil, 0, 0, dragIndicator{}, false
+	}
+	spec := f.tabReorders[bar.nodeBuild]
+	if spec == nil || spec.onReorder == nil {
+		return nil, 0, 0, dragIndicator{}, false
+	}
+	targetTab := findTabInBar(f, bar, hit)
+	if targetTab == nil || targetTab.isHidden() {
+		return nil, 0, 0, dragIndicator{}, false
+	}
+	fromIdx := tabReorderIndex(spec.tabs, drag.key)
+	targetIdx := tabReorderIndex(spec.tabs, lastIDSegment(targetTab.id))
+	if fromIdx < 0 || targetIdx < 0 || spec.tabs[targetIdx].pinned != drag.pinned {
+		return nil, 0, 0, dragIndicator{}, false
+	}
+	local := f.local(targetTab, p)
+	sz := targetTab.localSize(f.scale)
+	after := columnDropAfter(local.X, sz.Width, targetTab.ts.layoutDirection)
+	if drag.vertical {
+		after = local.Y >= sz.Height/2
+	}
+	rawSlot := targetIdx
+	if after {
+		rawSlot++
+	}
+	toIdx := rawSlot
+	if fromIdx < rawSlot {
+		toIdx--
+	}
+	clip := f.windowBounds(bar).Intersect(f.window(bar).clip)
+	ind := tabInsertionIndicator(f.windowBounds(targetTab), clip, drag.vertical, after, targetTab.ts.layoutDirection)
+	return spec, fromIdx, toIdx, ind, true
+}
+
+func (w *windowRuntime) updateTabDragIndicator(d *dndState, drag tabDragData, hit *node, p Point) {
+	if w.presented == nil {
+		d.indicator = dragIndicator{}
+		return
+	}
+	_, fromIdx, toIdx, ind, ok := w.resolveTabReorder(w.presented, drag, hit, p)
+	if !ok || toIdx == fromIdx {
+		d.indicator = dragIndicator{}
+		return
+	}
+	d.indicator = ind
+}
+
+func (w *windowRuntime) finishTabDragRelease(d *dndState, drag tabDragData, p Point) bool {
+	if !w.dragStillActive(d) || w.buttonCanceled(platform.ButtonLeft) || w.presented == nil {
+		if w.interact.dnd == d {
+			w.cancelDrag()
+		}
+		return true
+	}
+	f := w.presented
+	spec, fromIdx, toIdx, _, ok := w.resolveTabReorder(f, drag, f.hitTest(p), p)
+	w.cancelDrag()
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) || !ok || toIdx == fromIdx {
+		return true
+	}
+	bar := f.byID.get(drag.tabsID)
+	if bar == nil {
+		return true
+	}
+	if ts := readTabsState(w, drag.tabsID); ts != nil {
+		ts.revealed = ""
+	}
+	spec.onReorder(w.nodeContext(bar), drag.key, toIdx)
+	w.afterHandler(bar.owner, causeEvent, bar.id)
+	return true
+}
+
+func tryTabKeyReorder(cx *Cx, e KeyEvent, scope, barID string, tabs []tabItem, sel int, vertical bool, onReorder func(*Cx, string, int)) bool {
+	if onReorder == nil || sel < 0 || barID == "" || tabs[sel].disabled() {
+		return false
+	}
+	key := e.Key
+	if !vertical {
+		key = cx.LayoutDirection().logicalHorizontalKey(key)
+	}
+	prevKey, nextKey := KeyLeft, KeyRight
+	if vertical {
+		prevKey, nextKey = KeyUp, KeyDown
+	}
+	var delta int
+	switch key {
+	case prevKey:
+		delta = -1
+	case nextKey:
+		delta = 1
+	default:
+		return false
+	}
+	to := sel + delta
+	if to < 0 || to >= len(tabs) || tabs[to].pinned() != tabs[sel].pinned() {
+		return true
+	}
+	fullID := joinID(scope, barID)
+	if ts := readTabsState(cx.w, fullID); ts != nil {
+		ts.revealed = ""
+	}
+	onReorder(cx, tabs[sel].key, to)
+	cx.w.announce(cx.w.app.resolvedStrings().MovedItemAnnouncement(tabs[sel].title, to+1, len(tabs)), LivePolite)
+	return true
 }
 
 func (b *builder) attachTabsMetadata(e *TabsElement, bar *node, selected int) {
@@ -747,6 +945,20 @@ func (b *builder) attachTabsMetadata(e *TabsElement, bar *node, selected int) {
 				b.f.tabIndicators = make(map[*nodeBuild]tabIndicatorOptions)
 			}
 			b.f.tabIndicators[bar.nodeBuild] = ind
+		}
+	}
+	if e.onReorder != nil && bar.id != "" && !bar.disabled {
+		entries := make([]tabReorderEntry, len(e.tabs))
+		for i, tab := range e.tabs {
+			entries[i] = tabReorderEntry{key: tab.key, pinned: tab.pinned()}
+		}
+		if b.f.tabReorders == nil {
+			b.f.tabReorders = make(map[*nodeBuild]*tabReorderSpec)
+		}
+		b.f.tabReorders[bar.nodeBuild] = &tabReorderSpec{
+			vertical:  e.vertical,
+			tabs:      entries,
+			onReorder: e.onReorder,
 		}
 	}
 	if selected >= 0 {

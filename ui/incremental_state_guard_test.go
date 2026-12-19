@@ -168,20 +168,21 @@ func TestIncrementalElemStateClassification(t *testing.T) {
 // construction. Exact expression counts catch a second read in the same helper.
 // An added read must register a dependency or justify its own exception here.
 var incrementalBuilderStateAccess = map[string]string{
-	"select.go:lowerSelect:b.w.state(full)":                "Select dispatch disables reuse before reading open, search state or retaining its handlers.",
-	"numberfield.go:lowerFrame:b.w.state(full)":            "frameLowerable dispatch disables reuse before reading the edit text.",
-	"split.go:lowerFrame:b.w.state(full)":                  "frameLowerable dispatch disables reuse before reading split drag state.",
-	"table.go:lowerTable:b.w.state(id)":                    "tableLowerable dispatch disables reuse before reading column widths, order, visibility, and pins.",
-	"tabs.go:revealTab:b.w.state(bar.id)":                  "Tabs dispatch disables reuse before reading tabs reveal state.",
-	"incremental_views.go:readState:b.w.state(id)":         "The dependency-registration wrapper itself must reach runtime state.",
-	"listrows.go:measureRows:b.w.states[l.id]":             "Post-layout measurement consumes List state; List construction is never reused.",
-	"textarea.go:areaState:b.w.states[n.id]":               "Placement, scroll resolution and multi-line layout caching read elemState without creating it; field construction already excludes reuse.",
-	"text_bind.go:syncFieldEdits:b.w.states[n.id]":         "Post-layout pre-paint controlled field reconciliation reads editState; field construction already excludes reuse.",
-	"incremental_share.go:sameScroll:b.w.states[n.id]":     "Post-layout dry run of place reads scroll state without creating it; placeShared applies place's writes through builder.state.",
-	"incremental_memo.go:verifyMemoReads:b.w.states[r.id]": "Verification only: a reused memo's states are the ones it read.",
-	"paint_binding.go:evalPaintBindings:b.w.states[n.id]":  "Paint evaluates transitions for paint-bound elements; build already created and registered elemState and commitBindingAnims commits anim transactionally.",
-	"state_style.go:detachNodeBuild:b.w.states[n.id]":      "Moves a style reader's registration to the copied construction data; reads no state field, so builder.state would wrongly subscribe the build (ADR-095).",
-	"incremental_share.go:keepChildren:b.w.states[n.id]":   "Post-layout place reads a scroll container's children summary cache (ADR-096) without creating state; construction does not read the cache.",
+	"select.go:lowerSelect:b.w.state(full)":                 "Select dispatch disables reuse before reading open, search state or retaining its handlers.",
+	"numberfield.go:lowerFrame:b.w.state(full)":             "frameLowerable dispatch disables reuse before reading the edit text.",
+	"split.go:lowerFrame:b.w.state(full)":                   "frameLowerable dispatch disables reuse before reading split drag state.",
+	"table.go:lowerTable:b.w.state(id)":                     "tableLowerable dispatch disables reuse before reading column widths, order, visibility, and pins.",
+	"tabs.go:revealTab:b.w.state(bar.id)":                   "Tabs dispatch disables reuse before reading tabs reveal state.",
+	"tabs.go:measureOneTabsOverflow:b.w.state(task.fullID)": "Post-layout measurement updates Tabs overflow state; Tabs dispatch disables reuse.",
+	"incremental_views.go:readState:b.w.state(id)":          "The dependency-registration wrapper itself must reach runtime state.",
+	"listrows.go:measureRows:b.w.states[l.id]":              "Post-layout measurement consumes List state; List construction is never reused.",
+	"textarea.go:areaState:b.w.states[n.id]":                "Placement, scroll resolution and multi-line layout caching read elemState without creating it; field construction already excludes reuse.",
+	"text_bind.go:syncFieldEdits:b.w.states[n.id]":          "Post-layout pre-paint controlled field reconciliation reads editState; field construction already excludes reuse.",
+	"incremental_share.go:sameScroll:b.w.states[n.id]":      "Post-layout dry run of place reads scroll state without creating it; placeShared applies place's writes through builder.state.",
+	"incremental_memo.go:verifyMemoReads:b.w.states[r.id]":  "Verification only: a reused memo's states are the ones it read.",
+	"paint_binding.go:evalPaintBindings:b.w.states[n.id]":   "Paint evaluates transitions for paint-bound elements; build already created and registered elemState and commitBindingAnims commits anim transactionally.",
+	"state_style.go:detachNodeBuild:b.w.states[n.id]":       "Moves a style reader's registration to the copied construction data; reads no state field, so builder.state would wrongly subscribe the build (ADR-095).",
+	"incremental_share.go:keepChildren:b.w.states[n.id]":    "Post-layout place reads a scroll container's children summary cache (ADR-096) without creating state; construction does not read the cache.",
 }
 
 func TestIncrementalBuilderStateAccessAudit(t *testing.T) {

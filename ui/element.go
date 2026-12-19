@@ -264,6 +264,7 @@ const (
 	divPresetDivider
 	divPresetSectionHeader
 	divPresetListSectionHeader
+	divPresetMenuSectionHeader
 	divPresetOverlay
 )
 

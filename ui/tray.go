@@ -30,9 +30,10 @@ type TrayOptions struct {
 	Tooltip  string // Windows shows at most 127 UTF-16 code units
 	// Menu is the tray menu. Items dispatch their Action to the
 	// application-level handlers (App.On), not to a window. Title, Keys,
-	// Action, Separator, Disabled, Items (submenus), ID, MenuCheckboxItem
-	// and MenuRadioGroup (with Action) are used; OnSelect and Role are
-	// not used. Keys displays a shortcut hint on leaf items and populates
+	// Action, Separator, Disabled, Items (submenus nested up to 8 levels),
+	// ID, MenuCheckboxItem, MenuRadioGroup (with Action) and MenuSection
+	// (mapped as a disabled heading item in native tray menus) are used;
+	// OnSelect, Role, Subtitle, Icon and Destructive are not used. Keys displays a shortcut hint on leaf items and populates
 	// native tray menu shortcut attributes (macOS key equivalents, Windows
 	// shortcut labels, Linux dbusmenu shortcut); it does not register an
 	// application-wide or global key binding and does not intercept keys
@@ -275,7 +276,7 @@ func (a *App) trayMenuFiltered(items []MenuItem, prefix string, t *Tray, seenMet
 	if t != nil {
 		b.prefix = trayMenuPrefix(t.menuRevision + 1)
 	}
-	menu, err := b.level(items, prefix, false)
+	menu, err := b.level(items, prefix, false, 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -285,7 +286,7 @@ func (a *App) trayMenuFiltered(items []MenuItem, prefix string, t *Tray, seenMet
 	return menu, b.calls, nil
 }
 
-func (b *trayMenuBuilder) level(items []MenuItem, prefix string, disabled bool) ([]platform.MenuItem, error) {
+func (b *trayMenuBuilder) level(items []MenuItem, prefix string, disabled bool, depth int) ([]platform.MenuItem, error) {
 	var expandErr error
 	expanded := expandMenuItems(items, prefix, menuExpandTray, false, func(err error) {
 		if expandErr == nil {
@@ -313,17 +314,23 @@ func (b *trayMenuBuilder) level(items []MenuItem, prefix string, disabled bool) 
 			Disabled:  disabled || it.Disabled || it.section,
 			Checked:   it.checked,
 		}
-		if it.section {
+		if it.Separator || it.section {
 			out[i] = entry
 			continue
 		}
 		if it.Items != nil {
+			if depth+1 >= maxMenuDepth {
+				return nil, fmt.Errorf("menu item %q: submenu nesting exceeds maximum depth of %d", id, maxMenuDepth)
+			}
 			out[i] = entry
-			sub, err := b.level(it.Items, id, entry.Disabled || entry.Separator)
+			sub, err := b.level(it.Items, id, entry.Disabled, depth+1)
 			if err != nil {
 				return nil, err
 			}
 			out[i].Items = sub
+			if len(sub) == 0 {
+				out[i].Disabled = true
+			}
 			continue
 		}
 		if !it.Separator && it.Keys != "" {

@@ -2476,8 +2476,8 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 	sibling := newView(func(*Cx) Element {
 		return Button("sibling", fmt.Sprintf("Sibling %d", siblingTick))
 	})
-	buildGroup := func() MenuItem {
-		g := MenuRadioGroup("choices", selected)
+	buildNamedGroup := func(id string) MenuItem {
+		g := MenuRadioGroup(id, selected)
 		for i, v := range opts {
 			g.Item(v, MenuItem{ID: fmt.Sprintf("o%d", i), Title: fmt.Sprintf("Choice %d", v)})
 		}
@@ -2488,6 +2488,12 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 		item.Disabled = groupDisabled
 		return item
 	}
+	buildGroup := func() MenuItem { return buildNamedGroup("choices") }
+	deepSub := MenuSubmenu("Deep",
+		MenuItem{ID: "deepLeaf", Title: "Delete", Icon: IconTrash, Destructive: true, OnSelect: func(*Cx) { wrap = !wrap }},
+		buildNamedGroup("deepChoices"),
+	)
+	deepSub.ID = "deep"
 	menuOwner := newView(func(*Cx) Element {
 		return Div().ID("owner").Column().Gap(6).Child(
 			Button("btn", "Menu").Menu(
@@ -2498,9 +2504,7 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 					MenuSection("Sub Options"),
 					MenuCheckboxItem(!wrap, MenuItem{ID: "subwrap", Title: "Sub Wrap", Subtitle: "Toggle wrap", OnSelect: func(*Cx) { wrap = !wrap }}),
 					buildGroup(),
-					MenuSubmenu("Deep",
-						MenuItem{ID: "deepLeaf", Title: "Delete", Icon: IconTrash, Destructive: true, OnSelect: func(*Cx) { wrap = !wrap }},
-					),
+					deepSub,
 				}},
 			),
 			Div().ID("ctx").Width(120).Height(32).ContextMenu(func(*Cx) []MenuItem {
@@ -2517,10 +2521,10 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 	h := NewHeadless(root, HeadlessOptions{Width: 480, Height: 360, ManualClock: true, verifyIncremental: true})
 	defer h.Close()
 
-	checkedCount := func(menuID string) int {
-		grp := h.Find(menuID + "/choices")
+	checkedCount := func(menuID, groupID string) (int, bool) {
+		grp := h.Find(menuID + "/" + groupID)
 		if grp == nil {
-			return 0
+			return 0, false
 		}
 		n := 0
 		for _, c := range grp.Children {
@@ -2528,7 +2532,7 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 				n++
 			}
 		}
-		return n
+		return n, true
 	}
 
 	errCount := 0
@@ -2602,9 +2606,21 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 		}
 
 		// Mutual exclusion invariant: at most one option in a group is checked, even with duplicates.
-		for _, menuID := range []string{"root/owner/btn/menu", "root/owner/btn/menu/sub/menu", "root/owner/btn/menu/sub/menu/item3/menu", "root/owner/ctx/menu"} {
-			if c := checkedCount(menuID); c > 1 {
-				t.Fatalf("step %d: %s has %d checked radio options", step, menuID, c)
+		for _, target := range []struct{ menuID, groupID string }{
+			{"root/owner/btn/menu", "choices"},
+			{"root/owner/btn/menu/sub/menu", "choices"},
+			{"root/owner/btn/menu/sub/menu/deep/menu", "deepChoices"},
+			{"root/owner/ctx/menu", "choices"},
+		} {
+			if h.Find(target.menuID) == nil {
+				continue
+			}
+			c, ok := checkedCount(target.menuID, target.groupID)
+			if len(opts) > 0 && !ok {
+				t.Fatalf("step %d: open menu %s missing expected radio group %q", step, target.menuID, target.groupID)
+			}
+			if c > 1 {
+				t.Fatalf("step %d: %s/%s has %d checked radio options", step, target.menuID, target.groupID, c)
 			}
 		}
 		errs := h.Errors()

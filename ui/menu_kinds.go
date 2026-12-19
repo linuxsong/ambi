@@ -182,10 +182,11 @@ func MenuRadioGroup[T comparable](id string, selected T) *MenuRadioGroupBuilder[
 }
 
 // Item adds a radio choice with value to the group. Choices may set ID, Title,
-// Keys and Disabled; setting Action, OnSelect, Items, Separator or Role,
-// nesting a checkbox item or radio group, or repeating a value reports a build
-// error and ignores the invalid field (duplicate values leave only the first
-// choice eligible for checking and shortcuts).
+// Subtitle, Icon, Keys, Destructive and Disabled; setting Action, OnSelect,
+// Items, Separator, section headers or Role, nesting a checkbox item or radio
+// group, or repeating a value reports a build error and ignores the invalid
+// field (duplicate values leave only the first choice eligible for checking
+// and shortcuts).
 func (g *MenuRadioGroupBuilder[T]) Item(value T, item MenuItem) *MenuRadioGroupBuilder[T] {
 	if g == nil {
 		return nil
@@ -338,6 +339,12 @@ func menuNeedsExpandAt(items []MenuItem, recursive bool, depth int) bool {
 		if it.kind == menuItemCheckbox && (it.Items != nil || it.Separator || it.section || it.Role != MenuItemRoleNone) {
 			return true
 		}
+		if it.Separator || it.section {
+			if it.Items != nil {
+				return true
+			}
+			continue
+		}
 		if recursive && it.Items != nil && (depth+1 >= maxMenuDepth || menuNeedsExpandAt(it.Items, true, depth+1)) {
 			return true
 		}
@@ -437,12 +444,20 @@ func expandMenuItemsAt(items []MenuItem, path string, mode menuExpandMode, recur
 		if it.srcIndex == 0 {
 			it.srcIndex = srcIdx + 1
 		}
+		if it.Separator || it.section {
+			it.Items = nil
+			out = append(out, it)
+			continue
+		}
 		if recursive && it.Items != nil {
 			subPath := it.Title
 			if path != "" {
 				subPath = path + " > " + it.Title
 			}
 			if depth+1 >= maxMenuDepth {
+				if len(it.Items) == 0 {
+					it.Disabled = true
+				}
 				reportf("submenu %q: submenu nesting exceeds maximum depth of %d", subPath, maxMenuDepth)
 				it.Items = nil
 			} else {

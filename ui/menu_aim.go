@@ -21,9 +21,34 @@ const (
 	menuTimerAimGrace
 )
 
+type menuAimRuntime struct {
+	cancel           func()
+	timerMS          *menuState
+	timerKind        menuTimerKind
+	timerDepth       int
+	timerItem        string
+	timerSeq         uint64
+	lastPointerMS    *menuState
+	lastPointerDepth int
+}
+
 type menuLayerHook struct {
 	ms    *menuState
 	depth int
+}
+
+func (mh *menuLayerHook) parentFlipped() bool {
+	if mh == nil || mh.depth <= 0 {
+		return false
+	}
+	if parent := mh.ms.level(mh.depth - 1); parent != nil {
+		return parent.flipped
+	}
+	return false
+}
+
+func (w *windowRuntime) menuTimerAllowed() bool {
+	return !w.isClosingOrClosed() && !w.hidden && !w.frozenTrayPanel() && !w.isModalBlocked()
 }
 
 // cancelMenuTimer stops any pending submenu open or aiming-cone grace timer.
@@ -32,70 +57,83 @@ func (w *windowRuntime) cancelMenuTimer(ms *menuState) {
 	if w.verifying() || w.rechecking {
 		return
 	}
-	if ms != nil && w.menuTimerMS != ms {
+	a := &w.menuAim
+	if ms != nil && a.timerMS != ms {
 		return
 	}
-	prev := w.menuTimerMS
-	if w.menuTimerCancel != nil {
-		w.menuTimerCancel()
-		w.menuTimerCancel = nil
+	prev := a.timerMS
+	if a.cancel != nil {
+		a.cancel()
+		a.cancel = nil
 	}
-	w.menuTimerMS = nil
-	w.menuTimerKind = menuTimerNone
-	w.menuTimerDepth = 0
-	w.menuTimerItem = ""
-	w.menuTimerSeq++
+	a.timerMS = nil
+	a.timerKind = menuTimerNone
+	a.timerDepth = 0
+	a.timerItem = ""
+	a.timerSeq++
 	if prev != nil && prev.stack != nil {
 		prev.stack.aimTimerSeq++
-	}
-	if ms != nil && ms != prev && ms.stack != nil {
-		ms.stack.aimTimerSeq++
 	}
 }
 
 func (w *windowRuntime) clearMenuPointerState(ms *menuState) {
+	if w.verifying() || w.rechecking {
+		return
+	}
+	prevTimerMS := w.menuAim.timerMS
+	prevLastMS := w.menuAim.lastPointerMS
 	w.cancelMenuTimer(ms)
-	if ms == nil || w.menuLastPointerMS == ms {
-		w.menuLastPointerMS = nil
-		w.menuLastPointerDepth = -1
-		w.menuHasPrevPointer = false
+	if ms != nil {
+		ms.clearAim()
+	} else {
+		prevTimerMS.clearAim()
+		prevLastMS.clearAim()
+		if active := w.activePopupMenu(w.presented); active != nil {
+			active.clearAim()
+		}
+	}
+	if ms == nil || w.menuAim.lastPointerMS == ms {
+		w.menuAim.lastPointerMS = nil
+		w.menuAim.lastPointerDepth = -1
 	}
 }
 
 func (w *windowRuntime) menuTimerCurrent(ms *menuState, st *menuStack, winSeq, seq uint64) bool {
-	return !w.closed && w.menuTimerSeq == winSeq && w.menuTimerMS == ms &&
+	a := &w.menuAim
+	return w.menuTimerAllowed() && a.timerSeq == winSeq && a.timerMS == ms &&
 		ms.open && ms.stack == st && st.aimTimerSeq == seq
 }
 
 func (w *windowRuntime) scheduleMenuOpen(ms *menuState, depth, itemIdx int, itemID, parentMenuID, childMenuID string) {
-	if w.verifying() || w.rechecking || w.closed || ms == nil || !ms.open || ms.stack == nil {
+	if w.verifying() || w.rechecking || !w.menuTimerAllowed() || ms == nil || !ms.open || ms.stack == nil {
 		return
 	}
 	if depth+1 >= maxMenuDepth {
 		return
 	}
-	if w.menuTimerKind == menuTimerOpen && w.menuTimerMS == ms && w.menuTimerDepth == depth && w.menuTimerItem == childMenuID {
+	a := &w.menuAim
+	if a.timerKind == menuTimerOpen && a.timerMS == ms && a.timerDepth == depth && a.timerItem == childMenuID {
 		return
 	}
 	w.cancelMenuTimer(nil)
 	st := ms.stack
 	st.aimTimerSeq++
 	seq := st.aimTimerSeq
-	w.menuTimerSeq++
-	winSeq := w.menuTimerSeq
-	w.menuTimerMS = ms
-	w.menuTimerKind = menuTimerOpen
-	w.menuTimerDepth = depth
-	w.menuTimerItem = childMenuID
-	w.menuTimerCancel = w.app.after(menuSubOpenDelay, func() {
+	a.timerSeq++
+	winSeq := a.timerSeq
+	a.timerMS = ms
+	a.timerKind = menuTimerOpen
+	a.timerDepth = depth
+	a.timerItem = childMenuID
+	a.cancel = w.app.after(menuSubOpenDelay, func() {
 		if !w.menuTimerCurrent(ms, st, winSeq, seq) {
 			return
 		}
-		w.menuTimerCancel = nil
-		w.menuTimerMS = nil
-		w.menuTimerKind = menuTimerNone
-		w.menuTimerDepth = 0
-		w.menuTimerItem = ""
+		a.cancel = nil
+		a.timerMS = nil
+		a.timerKind = menuTimerNone
+		a.timerDepth = 0
+		a.timerItem = ""
 		if ms.keyAt != nil || st.aimActive {
 			return
 		}
@@ -109,28 +147,29 @@ func (w *windowRuntime) scheduleMenuOpen(ms *menuState, depth, itemIdx int, item
 }
 
 func (w *windowRuntime) scheduleMenuAimGrace(ms *menuState) {
-	if w.verifying() || w.rechecking || w.closed || ms == nil || !ms.open || ms.stack == nil || !ms.stack.aimActive {
+	if w.verifying() || w.rechecking || !w.menuTimerAllowed() || ms == nil || !ms.open || ms.stack == nil || !ms.stack.aimActive {
 		return
 	}
 	w.cancelMenuTimer(nil)
+	a := &w.menuAim
 	st := ms.stack
 	st.aimTimerSeq++
 	seq := st.aimTimerSeq
-	w.menuTimerSeq++
-	winSeq := w.menuTimerSeq
-	w.menuTimerMS = ms
-	w.menuTimerKind = menuTimerAimGrace
-	w.menuTimerDepth = st.aimDepth
-	w.menuTimerItem = ""
-	w.menuTimerCancel = w.app.after(menuAimGrace, func() {
+	a.timerSeq++
+	winSeq := a.timerSeq
+	a.timerMS = ms
+	a.timerKind = menuTimerAimGrace
+	a.timerDepth = st.aimDepth
+	a.timerItem = ""
+	a.cancel = w.app.after(menuAimGrace, func() {
 		if !w.menuTimerCurrent(ms, st, winSeq, seq) {
 			return
 		}
-		w.menuTimerCancel = nil
-		w.menuTimerMS = nil
-		w.menuTimerKind = menuTimerNone
-		w.menuTimerDepth = 0
-		w.menuTimerItem = ""
+		a.cancel = nil
+		a.timerMS = nil
+		a.timerKind = menuTimerNone
+		a.timerDepth = 0
+		a.timerItem = ""
 		st.aimActive = false
 		if f := w.presented; f != nil {
 			p := w.interact.pointerPos
@@ -185,18 +224,16 @@ func (w *windowRuntime) applyMenuPointerAt(f *frame, hit *node, p, prevP Point, 
 	hoverDepth := menuPanelDepthAt(st, p)
 	rtl := f.directionAtMenu(st.levels[0].menuID)
 	if hoverDepth < 0 {
-		if st.aimActive && menuAimProtected(ms, st.aimDepth, st.aimOrigin, p, prevP, rtl) {
+		if allowAim && st.aimActive && menuAimProtected(ms, st.aimDepth, st.aimOrigin, p, prevP, rtl) {
 			w.scheduleMenuAimGrace(ms)
-			w.recordMenuPointer(ms, hoverDepth, p)
 			return
 		}
 		ms.clearAim()
 		w.cancelMenuTimer(ms)
-		w.recordMenuPointer(ms, -1, p)
 		return
 	}
 
-	if st.aimActive && hoverDepth > st.aimDepth {
+	if st.aimActive && hoverDepth != st.aimDepth {
 		ms.clearAim()
 		w.cancelMenuTimer(ms)
 	}
@@ -204,31 +241,30 @@ func (w *windowRuntime) applyMenuPointerAt(f *frame, hit *node, p, prevP Point, 
 	itemIdx, relID, itemChoosable, hasSub := findMenuHoverItem(f, hit, lvl.menuID)
 	if w.shouldHoldAimCone(ms, hoverDepth, itemIdx, p, prevP, rtl, allowAim, fromGrace) {
 		w.scheduleMenuAimGrace(ms)
-		w.recordMenuPointer(ms, hoverDepth, p)
+		w.recordMenuPointer(ms, hoverDepth)
 		return
 	}
 	w.updateMenuHoverTarget(ms, hoverDepth, itemIdx, relID, itemChoosable, hasSub, p)
-	w.recordMenuPointer(ms, hoverDepth, p)
+	w.recordMenuPointer(ms, hoverDepth)
 }
 
-func (w *windowRuntime) recordMenuPointer(ms *menuState, depth int, p Point) {
-	w.menuLastPointerMS = ms
-	w.menuLastPointerDepth = depth
-	w.menuPrevPointerPos = p
-	w.menuHasPrevPointer = true
+func (w *windowRuntime) recordMenuPointer(ms *menuState, depth int) {
+	w.menuAim.lastPointerMS = ms
+	w.menuAim.lastPointerDepth = depth
 }
 
 func (w *windowRuntime) shouldHoldAimCone(ms *menuState, hoverDepth, itemIdx int, p, prevP Point, rtl, allowAim, fromGrace bool) bool {
+	if fromGrace || !allowAim {
+		ms.clearAim()
+		w.cancelMenuTimer(ms)
+		return false
+	}
 	st := ms.stack
 	if hoverDepth >= len(st.levels)-1 {
 		return false
 	}
 	lvl := &st.levels[hoverDepth]
-	if fromGrace {
-		ms.clearAim()
-		return false
-	}
-	returnedFromChild := w.menuLastPointerMS == ms && w.menuLastPointerDepth > hoverDepth
+	returnedFromChild := w.menuAim.lastPointerMS == ms && w.menuAim.lastPointerDepth > hoverDepth
 	if returnedFromChild {
 		ms.clearAim()
 		w.cancelMenuTimer(ms)
@@ -249,7 +285,7 @@ func (w *windowRuntime) shouldHoldAimCone(ms *menuState, hoverDepth, itemIdx int
 		return false
 	}
 	child := ms.level(hoverDepth + 1)
-	if allowAim && child != nil && child.triggerRect.Contains(prevP) && menuAimProtected(ms, hoverDepth, prevP, p, prevP, rtl) {
+	if child != nil && child.triggerRect.Contains(prevP) && menuAimProtected(ms, hoverDepth, prevP, p, prevP, rtl) {
 		st.aimActive = true
 		st.aimDepth = hoverDepth
 		st.aimOrigin = prevP
@@ -262,7 +298,7 @@ func (w *windowRuntime) updateMenuHoverTarget(ms *menuState, hoverDepth, itemIdx
 	st := ms.stack
 	lvl := &st.levels[hoverDepth]
 	if itemIdx < 0 || !itemChoosable {
-		if w.menuTimerKind == menuTimerOpen && w.menuTimerMS == ms {
+		if w.menuAim.timerKind == menuTimerOpen && w.menuAim.timerMS == ms {
 			w.cancelMenuTimer(ms)
 		}
 		return
@@ -391,6 +427,9 @@ func menuAimProtected(ms *menuState, depth int, origin, p, prevP Point, rtl bool
 		return false
 	}
 	edgeX, childOnRight := aimChildSide(parent.panelRect, child.panelRect, rtl, child.flipped)
+	if (childOnRight && origin.X >= edgeX) || (!childOnRight && origin.X <= edgeX) {
+		return false
+	}
 	if movingAwayFromChild(p, prevP, childOnRight) {
 		return false
 	}
@@ -402,6 +441,9 @@ func menuAimProtected(ms *menuState, depth int, origin, p, prevP Point, rtl bool
 func pointInTriangle(p, a, b, c Point) bool {
 	cross := func(u, v, w Point) float32 {
 		return (u.X-w.X)*(v.Y-w.Y) - (v.X-w.X)*(u.Y-w.Y)
+	}
+	if cross(a, b, c) == 0 {
+		return false
 	}
 	d1 := cross(p, a, b)
 	d2 := cross(p, b, c)

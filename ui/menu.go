@@ -372,11 +372,14 @@ func (b *builder) buildMenu(n *node, spec *menuSpec, owner View) bool {
 		if n.menuOpener == menuOpenerTab || n.menuOpener == menuOpenerBlockedTab || (n.isBusy() && n.allowsContextMenu() && !n.isHidden()) {
 			b.closeBuiltMenu(ms, menuID)
 		} else {
+			w.clearMenuPointerState(ms)
 			ms.open, ms.opening, ms.at, ms.anchor = false, nil, nil, nil
+			ms.keyAt, ms.pick = nil, 0
+			ms.resetStack()
 		}
 	}
 	if !n.hidden && len(spec.button) > 0 {
-		b.mountMenuItems(spec.button)
+		b.mountMenuItems(spec.button, 0)
 	}
 	if !ms.open {
 		return true
@@ -557,7 +560,7 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, depth i
 			continue
 		}
 		if it.section {
-			list.Child(b.menuSectionRow(it.Title, i == 0))
+			list.Child(b.menuSectionRow(it, menuItemID(items, i), i == 0))
 			continue
 		}
 		row := b.menuRow(ms, full, items, i, active, checks, icons, depth, bar)
@@ -600,14 +603,18 @@ func startMenuRadioGroup(it *MenuItem) (*menuRadioGroup, *DivElement) {
 	return it.radioGroup, groupDiv
 }
 
-func (b *builder) menuSectionRow(title string, first bool) *DivElement {
-	row := Div().PaddingX(10).Shrink(0).Role(RoleHeading).Label(title)
+func (b *builder) menuSectionRow(it *MenuItem, relID string, first bool) *DivElement {
+	row := Div().ID(relID).PaddingX(10).Shrink(0).Role(RoleHeading).Label(it.Title)
+	row.preset = divPresetMenuSectionHeader
+	if it.private {
+		row.Private()
+	}
 	if first {
 		row.PaddingY(2)
 	} else {
 		row.PaddingTop(8).PaddingBottom(2)
 	}
-	row.Child(Text(title).FontSize(max(10, b.th.FontSize-2)).TextColor(b.th.TextMuted).Bold().Truncate())
+	row.Child(Text(it.Title).FontSize(max(10, b.th.FontSize-2)).TextColor(b.th.TextMuted).Bold().Truncate())
 	return row
 }
 
@@ -746,6 +753,7 @@ func (b *builder) wireMenuRowSubmenu(row *DivElement, ms *menuState, full, relID
 	row.OnClick(func(cx *Cx) {
 		cx.w.cancelMenuTimer(ms)
 		ms.clearAim()
+		ms.keyAt = nil
 		lvl := ms.level(depth)
 		if lvl == nil {
 			return
@@ -765,9 +773,8 @@ func (b *builder) wireMenuRowSubmenu(row *DivElement, ms *menuState, full, relID
 	subList := b.menuList(ms, childMenuID, it.Items, depth+1, bar)
 	a := Anchored(subList).Beside().Gap(2).OnDismiss(func(cx *Cx) {
 		cx.w.cancelMenuTimer(ms)
+		ms.clearAim()
 		ms.truncate(depth + 1)
-		// Escape dismisses the layer before menuKey sees it.
-		ms.keyAt = new(cx.w.interact.pointerPos)
 		cx.w.markDirty()
 	})
 	a.popup = true
@@ -1104,8 +1111,9 @@ func (w *windowRuntime) clearMovedMenuKeyAt(f *frame, p Point, leftWindow bool) 
 		}
 	}
 	for i := 1; i < len(f.root.children); i++ {
-		if openerID, ok := strings.CutSuffix(f.root.children[i].id, "/menu"); ok {
-			clearOpener(openerID)
+		l := f.root.children[i]
+		if l.layer != nil && l.layer.menuHook != nil {
+			clearAt(l.layer.menuHook.ms)
 		}
 	}
 	if openerID, ok := strings.CutSuffix(w.focus, "/menu"); ok {

@@ -383,7 +383,7 @@ func memoDiv(d *DivElement) bool {
 		d.dragData == nil && d.extDnd == nil && d.defaults == nil && noStateStyles(&d.defStates) && d.toggle == nil &&
 		d.tf == nil && d.list == nil && d.sel == nil && d.onContext == nil && d.menu == nil &&
 		d.onMiddle == nil && d.canvas == nil && d.onPointerMove == nil && d.onPointerLeave == nil && d.onWheel == nil &&
-		d.ind == nil && d.preset != divPresetSectionHeader && d.preset != divPresetListSectionHeader
+		d.ind == nil && d.preset != divPresetSectionHeader && d.preset != divPresetListSectionHeader && d.preset != divPresetMenuSectionHeader
 }
 
 func memoText(t *TextElement) bool {

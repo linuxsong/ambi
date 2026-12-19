@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/linuxsong/ambi/agent"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func buildNestedMenuItems(depth int, onLeaf func(*Cx)) []MenuItem {
@@ -321,11 +322,21 @@ func TestMenuSafeTriangleAimingCone(t *testing.T) {
 		must(t, h.Click("root/btn"))
 		must(t, h.Hover("root/btn/menu/parent"))
 		h.Advance(menuSubOpenDelay)
-		must(t, h.Hover("root/btn/menu/parent/menu/c2"))
+		parent := mustBounds(t, h, "root/btn/menu/parent")
+		child := mustBounds(t, h, "root/btn/menu/parent/menu")
 		sib := mustBounds(t, h, "root/btn/menu/sib1")
+		// Enter child submenu, traverse the 2px gap without wiping lastPointerDepth,
+		// then return to sib1 along a path inside the original triangle.
+		must(t, h.Hover("root/btn/menu/parent/menu/c2"))
+		h.HoverAt((parent.X+parent.Width+child.X)/2, child.Y+20)
+		h.do(func() {
+			if h.w.menuAim.lastPointerDepth != 1 {
+				t.Fatalf("crossing 2px gap overwrote lastPointerDepth=%d, want 1", h.w.menuAim.lastPointerDepth)
+			}
+		})
 		h.HoverAt(sib.X+sib.Width-12, sib.Center().Y)
 		if h.Find("root/btn/menu/parent/menu") != nil {
-			t.Fatal("returning from child submenu did not immediately cancel aiming cone")
+			t.Fatal("returning from child submenu across gap did not immediately cancel aiming cone")
 		}
 		noErrors(t, h)
 	})
@@ -392,12 +403,16 @@ func TestMenuSafeTriangleAimingCone(t *testing.T) {
 
 	t.Run("keyboard mode disables aiming cone", func(t *testing.T) {
 		h := newAimTest(t, LayoutDirectionLeftToRight, 40)
-		h.Focus("root/btn")
-		must(t, h.Press("enter"))
+		must(t, h.Click("root/btn"))
+		must(t, h.Hover("root/btn/menu/parent"))
+		// Pointer is genuinely inside parent triggerRect with pointerIn=true,
+		// then keyboard opens the submenu before the pointer moves diagonally into sib1.
 		must(t, h.Press("right"))
+		if h.Find("root/btn/menu/parent/menu") == nil {
+			t.Fatal("keyboard Right did not open submenu")
+		}
 		parent := mustBounds(t, h, "root/btn/menu/parent")
 		sib := mustBounds(t, h, "root/btn/menu/sib1")
-		// First pointer move out of keyboard mode must not lock aiming cone.
 		h.HoverAt(parent.X+parent.Width-12, sib.Center().Y)
 		if h.Find("root/btn/menu/parent/menu") != nil {
 			t.Fatal("aiming cone engaged on exit from keyboard navigation")
@@ -410,13 +425,13 @@ func TestMenuSafeTriangleAimingCone(t *testing.T) {
 		must(t, h.Click("root/btn"))
 		must(t, h.Hover("root/btn/menu/parent"))
 		h.do(func() {
-			if h.w.menuTimerCancel == nil {
+			if h.w.menuAim.cancel == nil {
 				t.Fatal("expected pending hover-open timer")
 			}
 		})
 		must(t, h.Press("escape"))
 		h.do(func() {
-			if h.w.menuTimerCancel != nil {
+			if h.w.menuAim.cancel != nil {
 				t.Fatal("closing menu leaked pending menu timer")
 			}
 		})
@@ -427,7 +442,7 @@ func TestMenuSafeTriangleAimingCone(t *testing.T) {
 		must(t, h.Hover("root/btn/menu/parent"))
 		h.do(func() {
 			h.w.closeRuntime()
-			if h.w.menuTimerCancel != nil {
+			if h.w.menuAim.cancel != nil {
 				t.Fatal("closing window leaked pending menu timer")
 			}
 		})
@@ -696,6 +711,382 @@ func TestToolbarOverflowRichProjection(t *testing.T) {
 	must(t, h.Click("root/tb/overflow/menu/nested/menu/item0/menu/item0"))
 	if leaf := h.Find("root/tb/overflow/menu/nested/menu/item0/menu/item0/menu/leaf"); leaf == nil || leaf.Label != "Deep V2" {
 		t.Fatalf("updated projected leaf = %+v, want Deep V2", leaf)
+	}
+	noErrors(t, h)
+}
+
+func TestMenuDepthAndCycleGuards(t *testing.T) {
+	t.Run("all menu entries enforce max depth and break cycles", func(t *testing.T) {
+		cycle := []MenuItem{{ID: "cyc", Title: "Cycle"}}
+		cycle[0].Items = cycle
+		sepCycle := []MenuItem{MenuSeparator}
+		sepCycle[0].Items = sepCycle
+
+		// ContextMenu & Button.Menu (including mountMenuItems with self-referential cycle).
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				Button("btn", "Btn").Menu(cycle[0], sepCycle[0]),
+				Div().ID("ctx").Width(60).Height(30).ContextMenu(func(*Cx) []MenuItem {
+					return []MenuItem{cycle[0], sepCycle[0]}
+				}),
+				Toolbar("tb").Width(90).Child(
+					Button("keep", "Keep"),
+					Button("ov", "Ov").Menu(cycle[0], sepCycle[0]),
+				),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 1000, Height: 480, ManualClock: true, verifyIncremental: true})
+		defer h.Close()
+
+		h.Focus("root/btn")
+		must(t, h.Press("enter"))
+		if !slices.ContainsFunc(h.Errors(), func(err error) bool { return strings.Contains(err.Error(), "maximum depth") }) {
+			t.Fatalf("Button.Menu cycle missing max-depth error: %v", h.Errors())
+		}
+		path := "root/btn/menu"
+		for d := 1; d < maxMenuDepth; d++ {
+			must(t, h.Press("right"))
+			path += "/cyc/menu"
+		}
+		if leaf := h.Find(path + "/cyc"); leaf == nil || leaf.HasPopup != "" {
+			t.Fatalf("Button.Menu truncated leaf = %+v", leaf)
+		}
+		for range maxMenuDepth {
+			must(t, h.Press("escape"))
+		}
+
+		must(t, h.RightClick("root/ctx"))
+		if h.Find("root/ctx/menu/cyc") == nil {
+			t.Fatal("ContextMenu cycle did not open")
+		}
+		must(t, h.Press("escape"))
+
+		must(t, h.Click("root/tb/overflow"))
+		if h.Find("root/tb/overflow/menu/ov") == nil {
+			t.Fatal("Toolbar overflow cycle did not project")
+		}
+		must(t, h.Press("escape"))
+	})
+
+	t.Run("tray rejects cycle and disables empty submenu", func(t *testing.T) {
+		var app App
+		cycle := []MenuItem{{ID: "cyc", Title: "Cycle"}}
+		cycle[0].Items = cycle
+		if _, _, err := app.trayMenu(cycle, "tray"); err == nil || !strings.Contains(err.Error(), "maximum depth") {
+			t.Fatalf("trayMenu cycle err = %v, want maximum depth", err)
+		}
+
+		sepCycle := []MenuItem{MenuSeparator}
+		sepCycle[0].Items = sepCycle
+		items, _, err := app.trayMenu([]MenuItem{
+			sepCycle[0],
+			MenuSubmenu("Empty"),
+		}, "tray")
+		if err != nil {
+			t.Fatalf("trayMenu sepCycle+empty err = %v", err)
+		}
+		if !items[0].Separator || len(items[0].Items) != 0 {
+			t.Fatalf("trayMenu separator cycle = %+v", items[0])
+		}
+		if !items[1].Disabled || len(items[1].Items) != 0 {
+			t.Fatalf("trayMenu empty submenu should be disabled: %+v", items[1])
+		}
+	})
+
+	t.Run("webview context menu truncates cycle without hanging", func(t *testing.T) {
+		webCycle := []platform.WebViewContextMenuItem{{Action: 1, Label: "Loop"}}
+		webCycle[0].Submenu = webCycle
+		if hasWebContextLeaf(webCycle, 0) {
+			t.Fatal("hasWebContextLeaf should return false when only cycle beyond max depth exists")
+		}
+
+		var wv *WebViewElement
+		root := newView(func(*Cx) Element {
+			wv = WebView("wv").Width(200).Height(120)
+			return Div().ID("root").Child(wv)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200})
+		defer h.Close()
+		var got []MenuItem
+		h.do(func() {
+			b := &builder{w: h.w}
+			got = b.webContextMenuItems(h.w.hosts["root/wv"], &webContextPopup{}, webCycle, 0)
+		})
+		if len(got) != 0 {
+			t.Fatalf("webContextMenuItems should match hasWebContextLeaf and drop pure cycle, got %+v", got)
+		}
+	})
+
+	t.Run("empty submenu beyond max depth is disabled", func(t *testing.T) {
+		empty := MenuSubmenu("EmptyLeaf")
+		items := []MenuItem{empty}
+		for range maxMenuDepth - 1 {
+			items = []MenuItem{{Title: "L", Items: items}}
+		}
+		var errs []error
+		out := expandMenuItems(items, "m", menuExpandPopup, true, func(err error) { errs = append(errs, err) })
+		cur := out[0]
+		for range maxMenuDepth - 1 {
+			cur = cur.Items[0]
+		}
+		if !cur.Disabled || cur.Items != nil || len(errs) == 0 {
+			t.Fatalf("empty submenu beyond max depth = %+v errs=%v, want Disabled=true Items=nil err", cur, errs)
+		}
+	})
+}
+
+func TestMenuSectionPrivacyAndDedup(t *testing.T) {
+	sec := MenuSection("Secret Section")
+	sec.ID = "sec"
+	sec.private = true
+	root := newView(func(*Cx) Element {
+		return Div().ID("root").Child(Button("btn", "Open").Menu(
+			sec,
+			MenuItem{ID: "item", Title: "Action"},
+		))
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 400, Height: 260, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	must(t, h.Click("root/btn"))
+	menuSem := h.Find("root/btn/menu")
+	if menuSem == nil || len(menuSem.Children) != 2 {
+		t.Fatalf("menu children = %+v", menuSem)
+	}
+	heading := menuSem.Children[0]
+	if heading.ID != "root/btn/menu/sec" || heading.Role != string(RoleHeading) || heading.Label != "Secret Section" || len(heading.Children) != 0 {
+		t.Fatalf("section heading semantic node = %+v (want stable ID, RoleHeading, zero duplicate children)", heading)
+	}
+	if !heading.Private {
+		t.Fatalf("section heading missing Private flag: %+v", heading)
+	}
+	h.do(func() {
+		redacted := redactSem(heading)
+		if redacted.Label != "" {
+			t.Fatalf("private section heading leaked label after redaction: %q", redacted.Label)
+		}
+	})
+	noErrors(t, h)
+}
+
+func TestMenuAimConeEdgeAndLifecycle(t *testing.T) {
+	t.Run("vertex tolerance pad and degenerate guards", func(t *testing.T) {
+		parent := Rect{X: 40, Y: 50, Width: 120, Height: 120}
+		child := Rect{X: 162, Y: 50, Width: 120, Height: 100}
+		ms := &menuState{open: true, stack: &menuStack{levels: []menuLevel{
+			{panelRect: parent},
+			{panelRect: child},
+		}}}
+		origin := Point{X: 100, Y: 64}
+		// Near the expanded top edge (child.Y - menuAimPad = 46) at edgeX.
+		if !menuAimProtected(ms, 0, origin, Point{X: 162, Y: 46}, origin, false) {
+			t.Fatal("point on expanded top tolerance edge should be protected")
+		}
+		if menuAimProtected(ms, 0, origin, Point{X: 162, Y: 45.5}, origin, false) {
+			t.Fatal("point outside expanded top tolerance edge must not be protected")
+		}
+		// Reverse degenerate origin past child edge must return false.
+		if menuAimProtected(ms, 0, Point{X: 170, Y: 64}, Point{X: 165, Y: 64}, Point{X: 160, Y: 64}, false) {
+			t.Fatal("origin past target edge must return false")
+		}
+		// Collinear triangle must return false.
+		if pointInTriangle(Point{X: 5, Y: 5}, Point{X: 0, Y: 0}, Point{X: 10, Y: 10}, Point{X: 20, Y: 20}) {
+			t.Fatal("collinear triangle must return false")
+		}
+	})
+
+	t.Run("pointer click switch keeps aiming cone active", func(t *testing.T) {
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Child(
+				Button("btn", "Open").Absolute().Left(40).Top(20).Width(120).Menu(
+					MenuItem{ID: "p1", Title: "Parent 1", Items: []MenuItem{{ID: "c1", Title: "C1"}, {ID: "c2", Title: "C2"}, {ID: "c3", Title: "C3"}}},
+					MenuItem{ID: "sib", Title: "Sibling"},
+				),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 640, Height: 360, ManualClock: true, verifyIncremental: true})
+		defer h.Close()
+
+		h.Focus("root/btn")
+		must(t, h.Press("enter")) // sets ms.keyAt
+		must(t, h.Click("root/btn/menu/p1"))
+		if h.Find("root/btn/menu/p1/menu") == nil {
+			t.Fatal("click did not open p1 submenu")
+		}
+		p1 := mustBounds(t, h, "root/btn/menu/p1")
+		sib := mustBounds(t, h, "root/btn/menu/sib")
+		h.HoverAt(p1.X+p1.Width-12, sib.Center().Y)
+		if h.Find("root/btn/menu/p1/menu") == nil {
+			t.Fatal("pointer click opening submenu failed to clear keyAt for aiming cone")
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("escape clears aiming cone in 3-level menu and holds resting pointer", func(t *testing.T) {
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Child(
+				Button("btn", "Open").Absolute().Left(40).Top(20).Width(120).Menu(
+					MenuItem{ID: "p1", Title: "Parent 1", Items: []MenuItem{
+						{ID: "p2", Title: "Parent 2", Items: []MenuItem{
+							{ID: "c1", Title: "C1"},
+							{ID: "c2", Title: "C2"},
+							{ID: "c3", Title: "C3"},
+						}},
+						{ID: "sib2", Title: "Sibling 2"},
+					}},
+				),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 800, Height: 400, ManualClock: true, verifyIncremental: true})
+		defer h.Close()
+
+		must(t, h.Click("root/btn"))
+		must(t, h.Hover("root/btn/menu/p1"))
+		h.Advance(menuSubOpenDelay)
+		must(t, h.Hover("root/btn/menu/p1/menu/p2"))
+		h.Advance(menuSubOpenDelay)
+		p2 := mustBounds(t, h, "root/btn/menu/p1/menu/p2")
+		sib2 := mustBounds(t, h, "root/btn/menu/p1/menu/sib2")
+		h.HoverAt(p2.X+p2.Width-12, sib2.Center().Y)
+		h.do(func() {
+			ms := h.w.states["root/btn"].menu
+			if !ms.stack.aimActive || h.w.menuAim.cancel == nil {
+				t.Fatalf("expected active aiming cone before Escape: stack=%+v", ms.stack)
+			}
+		})
+		must(t, h.Press("escape"))
+		h.do(func() {
+			ms := h.w.states["root/btn"].menu
+			if ms.stack.aimActive || h.w.menuAim.cancel != nil {
+				t.Fatalf("Escape left aiming cone or timer active: stack=%+v cancel=%v", ms.stack, h.w.menuAim.cancel != nil)
+			}
+			if ms.keyAt == nil {
+				t.Fatal("Escape did not suppress resting pointer reopening submenu")
+			}
+		})
+		if h.Find("root/btn/menu/p1/menu/p2/menu") != nil || highlighted(h, "root/btn/menu/p1/menu") != "root/btn/menu/p1/menu/p2" {
+			t.Fatalf("Escape did not unwind to p2: open=%v highlight=%q", h.Find("root/btn/menu/p1/menu/p2/menu") != nil, highlighted(h, "root/btn/menu/p1/menu"))
+		}
+		h.Advance(menuSubOpenDelay + menuAimGrace)
+		if h.Find("root/btn/menu/p1/menu/p2/menu") != nil {
+			t.Fatal("resting pointer reopened submenu after Escape")
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("deactivate hide and modal block clear timer and aiming cone", func(t *testing.T) {
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Child(
+				Button("btn", "Open").Absolute().Left(40).Top(20).Width(120).Menu(
+					MenuItem{ID: "p1", Title: "Parent 1", Items: []MenuItem{{ID: "c1", Title: "C1"}, {ID: "c2", Title: "C2"}}},
+					MenuItem{ID: "sib", Title: "Sibling"},
+				),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 640, Height: 360, ManualClock: true})
+		defer h.Close()
+
+		armAim := func() {
+			t.Helper()
+			must(t, h.Click("root/btn"))
+			must(t, h.Hover("root/btn/menu/p1"))
+			h.Advance(menuSubOpenDelay)
+			p1 := mustBounds(t, h, "root/btn/menu/p1")
+			sib := mustBounds(t, h, "root/btn/menu/sib")
+			h.HoverAt(p1.X+p1.Width-12, sib.Center().Y)
+			h.do(func() {
+				if !h.w.states["root/btn"].menu.stack.aimActive || h.w.menuAim.cancel == nil {
+					t.Fatal("expected armed aiming cone")
+				}
+			})
+		}
+
+		// Deactivate -> reactivate must not resurrect aiming cone.
+		armAim()
+		h.do(func() { h.w.setActive(false) })
+		h.do(func() {
+			if h.w.menuAim.cancel != nil || h.w.states["root/btn"].menu.stack.aimActive {
+				t.Fatal("deactivate left timer or aiming cone active")
+			}
+			h.w.setActive(true)
+		})
+		h.Advance(menuAimGrace)
+		if h.Find("root/btn/menu/p1/menu") == nil {
+			t.Fatal("submenu unexpectedly closed by stale timer after deactivate")
+		}
+		must(t, h.Press("escape"))
+		must(t, h.Press("escape"))
+
+		// Hide clears timer and aiming cone.
+		armAim()
+		h.do(func() {
+			plan := h.w.retireAllInternal(retireHide)
+			h.w.applyTeardownPaintOnly(&plan)
+			if h.w.menuAim.cancel != nil || h.w.states["root/btn"].menu.stack.aimActive {
+				t.Fatal("retireHide left timer or aiming cone active")
+			}
+		})
+		must(t, h.Press("escape"))
+		must(t, h.Press("escape"))
+
+		// Window-level modal block clears timer and aiming cone via retireModalBlock.
+		armAim()
+		var modalWin *Window
+		h.Run(func(a *App) {
+			modalWin = a.OpenWindow(WindowOptions{Parent: h.Window(), Modal: WindowModalityWindow}, newView(func(*Cx) Element {
+				return Text("Modal")
+			}))
+		})
+		h.do(func() {
+			if h.w.menuAim.cancel != nil || (h.w.states["root/btn"].menu.stack != nil && h.w.states["root/btn"].menu.stack.aimActive) {
+				t.Fatal("modal block left timer or aiming cone active")
+			}
+		})
+		h.Run(func(*App) { modalWin.Close() })
+		noErrors(t, h)
+	})
+}
+
+func TestMenuRichSubtitleNarrowAndDisabledDestructive(t *testing.T) {
+	root := newView(func(*Cx) Element {
+		return Div().ID("root").Width(200).Child(
+			Button("btn", "Open").Menu(
+				MenuItem{ID: "sub", Title: "Export", Subtitle: "Very long secondary description text that should truncate cleanly"},
+				MenuItem{ID: "dis", Title: "Locked Delete", Destructive: true, Disabled: true, Icon: IconTrash},
+			),
+			Toolbar("tb").Width(90).Child(
+				Button("keep", "Keep"),
+				Button("rich", "Actions").Icon(IconSettings).Destructive().Menu(
+					MenuSection("Group"),
+					MenuItem{ID: "act", Title: "Purge", Subtitle: "Clear cached items", Icon: IconTrash, Destructive: true},
+				),
+			),
+		)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 300, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	must(t, h.Click("root/btn"))
+	subBounds := mustBounds(t, h, "root/btn/menu/sub")
+	disBounds := mustBounds(t, h, "root/btn/menu/dis")
+	if subBounds.Height <= disBounds.Height {
+		t.Fatalf("subtitle row height (%g) should exceed single-line row height (%g)", subBounds.Height, disBounds.Height)
+	}
+	disNode := presentedNode(h, "root/btn/menu/dis")
+	if disNode.ts.color != LightTheme().TextMuted || !disNode.disabled {
+		t.Fatalf("disabled destructive row = %+v, want muted disabled", disNode)
+	}
+	must(t, h.Press("escape"))
+
+	must(t, h.Click("root/tb/overflow"))
+	must(t, h.Click("root/tb/overflow/menu/rich"))
+	act := h.Find("root/tb/overflow/menu/rich/menu/act")
+	if act == nil || act.Description != "Clear cached items" {
+		t.Fatalf("overflow nested rich item = %+v", act)
+	}
+	actNode := presentedNode(h, "root/tb/overflow/menu/rich/menu/act")
+	if actNode.ts.color != LightTheme().Danger {
+		t.Fatalf("overflow nested destructive color = %v, want %v", actNode.ts.color, LightTheme().Danger)
 	}
 	noErrors(t, h)
 }

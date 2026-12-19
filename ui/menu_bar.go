@@ -126,11 +126,18 @@ func menuBarItems(items []MenuItem, path string, depth int, seenRoles map[MenuIt
 				seenRoles[it.Role] = true
 			}
 		}
+		if it.Separator || it.section {
+			it.Items = nil
+			continue
+		}
 		if it.Items == nil {
 			continue
 		}
 		itemPath := path + " > " + it.Title
 		if depth+1 >= maxMenuDepth {
+			if len(it.Items) == 0 {
+				it.Disabled = true
+			}
 			report(fmt.Errorf("ui: menu item %q: submenu nesting exceeds maximum depth of %d", itemPath, maxMenuDepth))
 			it.Items = nil
 		} else {
@@ -240,6 +247,7 @@ func (w *windowRuntime) escapeMenuBar() bool {
 		if ms := w.states[title.id].menu; ms.open {
 			if ms.hasOpenSubmenu() {
 				w.cancelMenuTimer(ms)
+				ms.clearAim()
 				ms.popDeepest()
 				ms.keyAt = &Point{w.interact.pointerPos.X, w.interact.pointerPos.Y}
 				w.markDirty()

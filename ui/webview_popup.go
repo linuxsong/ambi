@@ -41,13 +41,16 @@ func (w *windowRuntime) webPopupAllowed(st *hostState) bool {
 	return true
 }
 
-func hasWebContextLeaf(items []platform.WebViewContextMenuItem) bool {
+func hasWebContextLeaf(items []platform.WebViewContextMenuItem, depth int) bool {
 	for _, it := range items {
 		if it.Separator {
 			continue
 		}
 		if len(it.Submenu) > 0 {
-			if hasWebContextLeaf(it.Submenu) {
+			if depth+1 >= maxMenuDepth {
+				continue
+			}
+			if hasWebContextLeaf(it.Submenu, depth+1) {
 				return true
 			}
 			continue
@@ -90,7 +93,7 @@ func (w *windowRuntime) webOptionMenuEvent(st *hostState, ev platform.WebViewEve
 }
 
 func (w *windowRuntime) webContextMenuEvent(st *hostState, ev platform.WebViewEvent) {
-	if !w.webPopupAllowed(st) || ev.ContextMenu == nil || !hasWebContextLeaf(ev.ContextMenu.Items) {
+	if !w.webPopupAllowed(st) || ev.ContextMenu == nil || !hasWebContextLeaf(ev.ContextMenu.Items, 0) {
 		if st != nil {
 			w.sendHostCommand(st.id, platform.WebViewCommand{
 				Kind:  platform.WebViewCmdContextAction,
@@ -267,7 +270,9 @@ func (w *windowRuntime) endWebPopups(st *hostState) {
 	if cp := st.ctxMenu; cp != nil {
 		cp.answered = true
 		if cp.ms != nil {
+			w.clearMenuPointerState(cp.ms)
 			cp.ms.open = false
+			cp.ms.resetStack()
 		}
 		st.ctxMenu = nil
 		if onOrIn(w.focus, joinID(st.id, "menu")) {
@@ -431,7 +436,7 @@ func (b *builder) addWebOptionMenuLayer(n *node, st *hostState, op *webOptionPop
 
 func (b *builder) addWebContextMenuLayer(n *node, st *hostState, cp *webContextPopup, cb Rect) {
 	menuID := joinID(n.id, "menu")
-	items := b.webContextMenuItems(st, cp, cp.menu.Items)
+	items := b.webContextMenuItems(st, cp, cp.menu.Items, 0)
 	items = expandMenuItems(items, menuID, menuExpandPopup, true, func(err error) {
 		b.f.reportErrs = append(b.f.reportErrs, err)
 	})
@@ -467,7 +472,7 @@ func (b *builder) addWebContextMenuLayer(n *node, st *hostState, cp *webContextP
 	})
 }
 
-func (b *builder) webContextMenuItems(st *hostState, cp *webContextPopup, src []platform.WebViewContextMenuItem) []MenuItem {
+func (b *builder) webContextMenuItems(st *hostState, cp *webContextPopup, src []platform.WebViewContextMenuItem, depth int) []MenuItem {
 	out := make([]MenuItem, 0, len(src))
 	for _, it := range src {
 		if it.Separator {
@@ -477,7 +482,10 @@ func (b *builder) webContextMenuItems(st *hostState, cp *webContextPopup, src []
 			continue
 		}
 		if len(it.Submenu) > 0 {
-			sub := b.webContextMenuItems(st, cp, it.Submenu)
+			if depth+1 >= maxMenuDepth {
+				continue
+			}
+			sub := b.webContextMenuItems(st, cp, it.Submenu, depth+1)
 			if len(sub) == 0 {
 				continue
 			}

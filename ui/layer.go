@@ -352,12 +352,7 @@ func (b *builder) buildLayers(win *node, final bool) error {
 				}
 			} else if L.el.beside {
 				a := anchor
-				preferOpposite := false
-				if mh := L.el.menuHook; mh != nil && mh.depth > 0 {
-					if parentLvl := mh.ms.level(mh.depth - 1); parentLvl != nil {
-						preferOpposite = parentLvl.flipped
-					}
-				}
+				preferOpposite := L.el.menuHook.parentFlipped()
 				x, flipped = layerHorizontalEdge(a.X+a.Width+L.el.gap, a.X-w-L.el.gap, w, bound.X, right, rtl, preferOpposite)
 				y = a.Y - L.el.gap
 			} else {
@@ -715,6 +710,9 @@ func (w *windowRuntime) dismissTopLayer() bool {
 	for i := len(f.root.children) - 1; i >= 1; i-- {
 		l := f.root.children[i]
 		if l.layer != nil && l.layer.onDismiss != nil && !l.layer.scrim && !l.layer.noEscapeDismiss && !f.blocked(l) && w.runDismiss(l) {
+			if mh := l.layer.menuHook; mh != nil && mh.depth > 0 && mh.ms != nil && mh.ms.open {
+				mh.ms.keyAt = &Point{w.interact.pointerPos.X, w.interact.pointerPos.Y}
+			}
 			if l.layer.usesPopoverFocus() && l.id != "" {
 				w.markPopoverDismiss(l.id, popoverDismissEsc)
 			}

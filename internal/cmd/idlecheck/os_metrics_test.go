@@ -253,18 +253,20 @@ func TestFiletimeDuration(t *testing.T) {
 }
 
 func TestMakeLinuxThreadCPUClock(t *testing.T) {
-	if _, ok := makeLinuxThreadCPUClock(0); ok {
-		t.Fatal("expected tid=0 rejected")
+	for _, badTID := range []uint64{0, 1 << 28, (1 << 29) - 1, 1 << 29} {
+		if clk, ok := makeLinuxThreadCPUClock(badTID); ok {
+			t.Fatalf("makeLinuxThreadCPUClock(%d) = (%d, true), want rejected", badTID, clk)
+		}
 	}
-	if _, ok := makeLinuxThreadCPUClock(1 << 29); ok {
-		t.Fatal("expected tid=1<<29 rejected")
-	}
-	clk, ok := makeLinuxThreadCPUClock(1)
-	if !ok || clk != -10 {
-		t.Fatalf("makeLinuxThreadCPUClock(1) = (%d, %v), want (-10, true)", clk, ok)
-	}
-	if _, ok := makeLinuxThreadCPUClock((1 << 29) - 1); !ok {
-		t.Fatal("expected max valid tid accepted")
+	for _, tid := range []uint64{1, 42, 65535, (1 << 28) - 1} {
+		clk, ok := makeLinuxThreadCPUClock(tid)
+		if !ok {
+			t.Fatalf("makeLinuxThreadCPUClock(%d) rejected, want accepted", tid)
+		}
+		if clk >= 0 || ^(clk>>3) != int32(tid) || clk&7 != 6 {
+			t.Fatalf("makeLinuxThreadCPUClock(%d) = %d (%#x): want clk<0, ^(clk>>3)==%d, clk&7==6",
+				tid, clk, uint32(clk), tid)
+		}
 	}
 }
 

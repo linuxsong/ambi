@@ -150,7 +150,10 @@ func filetimeDuration(low, high uint32) time.Duration {
 }
 
 const (
-	linuxMaxThreadClockTID = 1 << 29
+	// Linux encodes dynamic per-thread CPU clocks as negative int32 values
+	// (~(tid << 3) | 6) and decodes them with arithmetic right shift
+	// ~(clk >> 3), so bit 28 must remain 0 to keep clk < 0.
+	linuxMaxThreadClockTID = 1 << 28
 	linuxCPUClockPerThread = 4 // CPUCLOCK_PERTHREAD_MASK
 	linuxCPUClockSched     = 2 // CPUCLOCK_SCHED
 )

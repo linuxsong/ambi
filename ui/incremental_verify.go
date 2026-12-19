@@ -322,6 +322,7 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 		frameSched:   frameScheduler{frameWallTime: w.frameSched.frameWallTime},
 		restoreState: w.restoreState, preFullScreenState: w.preFullScreenState,
 		placement: w.placement,
+		env:       cloneWindowEnv(w.env),
 		titleBar:  cloneVerifyTitleBar(w.titleBar), placeWindowControls: w.placeWindowControls,
 		plat: w.plat, closed: w.closed, visible: w.visible, hidden: w.hidden,
 		animating: w.animating, animOnly: w.animOnly, repaint: w.repaint,

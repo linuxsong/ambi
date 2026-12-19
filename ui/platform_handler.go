@@ -9,6 +9,8 @@ import (
 // platformHandler adapts a windowRuntime to platform.Handler.
 type platformHandler windowRuntime
 
+var _ platform.DisplayHandler = (*platformHandler)(nil)
+
 func (h *platformHandler) rt() *windowRuntime { return (*windowRuntime)(h) }
 
 func (h *platformHandler) enterPlatformUI() (*App, uint64) {
@@ -276,6 +278,16 @@ func (h *platformHandler) Moved() {
 		idleProbeRecordExternal(idleExtResizeMove)
 	}
 	h.rt().moved()
+}
+
+func (h *platformHandler) DisplayChanged(displayID string) {
+	if a, prev := h.enterPlatformUI(); a != nil {
+		defer a.leaveUIThread(prev)
+	}
+	if idleProbeEnabled {
+		idleProbeRecordExternal(idleExtSystemPref)
+	}
+	h.rt().handleDisplayChanged(displayID)
 }
 
 func (h *platformHandler) TitleBarChanged() {

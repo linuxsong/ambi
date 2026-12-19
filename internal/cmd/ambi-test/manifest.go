@@ -217,7 +217,7 @@ var (
 		`ui/gpu_(backend|dialog(|_other)|error|lifecycle|none|profile_wgpu|wgpu(|_metrics|_present))\.go$`,
 		`ui/render_(executor|scope_other|threaded|watchdog)\.go$`,
 		`ui/screenshot_wgpu\.go$`,
-		`ui/(notification|clipboard|dialog|shell|system_integration|appearance|locale|preferences)\.go$`,
+		`ui/(notification|clipboard|dialog|shell|system_integration|appearance|locale|preferences|displays)\.go$`,
 		`scripts/lib/`,
 		`scripts/fetch-`,
 		`ui/gpu_wgpu_metrics_on\.go$`,

@@ -229,6 +229,7 @@ type windowRuntime struct {
 	preFullScreenState        WindowState
 	pendingInitialState       WindowState
 	placement                 string
+	env                       *windowEnvValues
 	onGeometryChange          func(*Cx)
 	onActiveChange            func(*Cx)
 	geometryDirty             bool
@@ -465,6 +466,7 @@ func newWindowRuntime(app *App, id string, opts WindowOptions, root View) *windo
 			}
 		}
 	}
+	w.env = newWindowEnvValues(app)
 	w.handle = &Window{rt: w}
 	w.needsFrame = true
 	return w
@@ -691,6 +693,7 @@ func (w *windowRuntime) abortInputDispatch(scope inputDispatchScope) {
 	if scope.outer {
 		w.inputHitLocked = false
 		w.clearDeferredSafeExitState()
+		w.app.maybeSchedulePendingDisplayRefresh()
 	} else {
 		w.inputHitLocked = scope.prevLocked
 	}
@@ -711,6 +714,7 @@ func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
 		if w.inputExitPhase == inputExitIdle && !w.closed && len(w.waiters) > 0 {
 			w.resolveWaiters()
 		}
+		w.app.maybeSchedulePendingDisplayRefresh()
 	} else if w.inProduceFrame() {
 		w.inputHitLocked = scope.prevLocked
 	}
@@ -983,6 +987,7 @@ func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen, outer
 	} else if p := w.trayPanel; p != nil {
 		p.pendingClose = nil
 	}
+	w.app.maybeSchedulePendingDisplayRefresh()
 }
 
 func (w *windowRuntime) finishProduceFrame(outerActive bool) {
@@ -1006,6 +1011,7 @@ func (w *windowRuntime) finishProduceFrame(outerActive bool) {
 		if len(w.waiters) > 0 {
 			w.resolveWaiters()
 		}
+		w.app.maybeSchedulePendingDisplayRefresh()
 		return
 	}
 	if !w.inInputDispatch() && w.commitPhase == phaseIdle && !w.building {
@@ -1015,6 +1021,7 @@ func (w *windowRuntime) finishProduceFrame(outerActive bool) {
 			w.resolveWaiters()
 		}
 	}
+	w.app.maybeSchedulePendingDisplayRefresh()
 }
 
 func (w *windowRuntime) settleFrameExitEffects() {
@@ -1338,6 +1345,7 @@ func (a *App) shutdown() {
 		return
 	}
 	a.inShutdown = true
+	a.stopDisplayWatching()
 	a.pendingActivations.clear()
 	a.stopImages()
 	a.stopIcons()
@@ -1597,6 +1605,9 @@ func (w *windowRuntime) abortCommitBatch(saved commitBatchFrame) {
 		} else {
 			w.needsFrame = false
 		}
+	}
+	if saved.prevPhase == phaseIdle {
+		w.app.maybeSchedulePendingDisplayRefresh()
 	}
 }
 
@@ -2080,6 +2091,7 @@ func (w *windowRuntime) finishCommittedFrame(f *frame, prevPhase uint8) {
 	if prevPhase != phaseIdle {
 		return
 	}
+	w.app.maybeSchedulePendingDisplayRefresh()
 	if !w.inInputDispatch() && !w.inProduceFrame() && !w.building && !w.closed && w.hasPendingSafeExitWork() {
 		w.runInputSafeExit()
 		return

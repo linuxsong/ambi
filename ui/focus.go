@@ -77,6 +77,9 @@ func (w *windowRuntime) runInternalCommit(runSafeExit func() bool, fn func()) {
 		if !finished && !w.inInputDispatch() && !w.inProduceFrame() && !w.building && w.inputExitPhase == inputExitIdle {
 			w.clearDeferredSafeExitState()
 		}
+		if w.commitPhase == phaseIdle {
+			w.app.maybeSchedulePendingDisplayRefresh()
+		}
 	}()
 	fn()
 	w.setCommitPhase(phaseDraining)

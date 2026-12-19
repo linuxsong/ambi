@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/singleinstance"
@@ -106,16 +107,21 @@ type App struct {
 
 	// windowAppearance is the value passed to SetWindowAppearance (see
 	// window_appearance.go).
-	windowAppearance WindowAppearance
-	customTheme      bool
-	sysPrefsWatched  bool
-	startupTextScale float32
-	hcColors         platform.SystemHighContrastColors
-	sysPrefs         SystemPreferences
-	prefValues       *appPrefValues
-	onSysPrefs       func(SystemPreferences)
-	textScaleMin     float32
-	textScaleMax     float32
+	windowAppearance      WindowAppearance
+	customTheme           bool
+	sysPrefsWatched       bool
+	startupTextScale      float32
+	hcColors              platform.SystemHighContrastColors
+	sysPrefs              SystemPreferences
+	prefValues            *appPrefValues
+	onSysPrefs            func(SystemPreferences)
+	textScaleMin          float32
+	textScaleMax          float32
+	displaysWatched       bool
+	displayRefreshPending bool
+	displayRefreshQueued  bool
+	displays              []DisplayInfo
+	onDisplaysChange      func([]DisplayInfo)
 
 	fonts             *text.FontSystem
 	gpu               gpuBackend
@@ -257,12 +263,13 @@ func newApp(plat platform.Platform, fonts *text.FontSystem) *App {
 	p := defaultSystemPreferences()
 	a := &App{
 		autoDirection: LayoutDirectionLeftToRight, plat: plat, theme: normalizeTheme(ThemeForPreferences(p)),
-		values: new(valueDomain), startupTextScale: readStartupTextScaleFactor(plat),
+		values: &valueDomain{}, startupTextScale: readStartupTextScaleFactor(plat),
 		hcColors: readPlatformHighContrastPalette(plat), sysPrefs: p, fonts: fonts, executor: inlineRenderExecutor{},
 		handlers: map[string]ActionHandler{}, agentMax: Mutate, agentHiddenMax: defaultAgentHiddenCapability,
 		name: appName(), wake: make(chan struct{}, 1), quitOnLast: true, deviceEpoch: 1,
 		imagePaths: startupImagePaths(),
 	}
+	a.values.app = weak.Make(a)
 	a.prefValues = newAppPrefValues(a)
 	a.drainOneSettledFn = a.runNextSettled
 	return a
@@ -435,6 +442,7 @@ func runWithPlatformStartup(
 		app.watchSystemPreferences()
 		app.watchScrollbarPreference()
 		app.watchLocale()
+		app.watchDisplays()
 		if err := app.startAgent(os.Getenv("AMBI_AGENT")); err != nil {
 			app.reportError(err)
 		}
@@ -532,6 +540,7 @@ func (a *App) OpenWindow(opts WindowOptions, root View) *Window {
 			w.normalWidth, w.normalHeight = w.width, w.height
 			w.placement = ""
 		}
+		w.initDisplayFromPlatform()
 		if titleBar, ok := pw.(platform.TitleBarWindow); ok {
 			if _, standard := titleBar.(platform.StandardTitleBarWindow); standard || opts.TitleBar == TitleBarOverlay {
 				w.setTitleBar(titleBar)

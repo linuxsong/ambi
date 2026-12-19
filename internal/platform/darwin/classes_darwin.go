@@ -497,17 +497,7 @@ func windowDelegateMethods() []objc.MethodDef {
 		{Cmd: sel("windowDidEndLiveResize:"), Fn: windowIMP(func(w *window, _ objc.ID) { w.endLiveResize() })},
 		{Cmd: sel("windowDidResize:"), Fn: windowIMP(func(w *window, _ objc.ID) { w.handleResize() })},
 		{Cmd: sel("windowDidChangeBackingProperties:"), Fn: windowIMP(func(w *window, _ objc.ID) { w.handleResize() })},
-		{Cmd: sel("windowDidChangeScreen:"), Fn: windowIMP(func(w *window, _ objc.ID) {
-			if w.live() && w.panel == nil {
-				w.pendingResetPrediction = true
-			}
-			if w.live() && w.panel == nil && !w.isFullScreenTransition() && w.phase != phaseInitializing {
-				if w.phase != phaseFullScreen {
-					w.applySizeLimits()
-				}
-				w.refreshPlacement()
-			}
-		})},
+		{Cmd: sel("windowDidChangeScreen:"), Fn: windowIMP(func(w *window, _ objc.ID) { w.handleScreenChanged() })},
 		{Cmd: sel("windowShouldZoom:toFrame:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID, newFrame nsRect) bool {
 			if w := delegateWindow(self); w != nil {
 				if a := w.app; a != nil {
@@ -520,14 +510,7 @@ func windowDelegateMethods() []objc.MethodDef {
 		}},
 		{Cmd: sel("observeValueForKeyPath:ofObject:change:context:"), Fn: observeWindowValue},
 		{Cmd: sel("titleBarFrameChanged:"), Fn: windowIMP(func(w *window, _ objc.ID) { w.scheduleTitleBarUpdate() })},
-		{Cmd: sel("windowDidMove:"), Fn: windowIMP(func(w *window, _ objc.ID) {
-			w.refreshAXFrames()
-			w.invalidateWebIME()
-			if w.live() && w.panel == nil && !w.isFullScreenTransition() && w.phase != phaseApplyingZoom && w.phase != phaseInitializing && !sendBool(w.nsWindow, "isMiniaturized") {
-				w.refreshPlacement()
-				w.h.Moved()
-			}
-		})},
+		{Cmd: sel("windowDidMove:"), Fn: windowIMP(func(w *window, _ objc.ID) { w.handleWindowMoved() })},
 		{Cmd: sel("windowDidChangeOcclusionState:"), Fn: windowIMP(func(w *window, _ objc.ID) { w.occlusionChanged() })},
 		{Cmd: sel("windowDidMiniaturize:"), Fn: windowIMP(func(w *window, _ objc.ID) { w.didMiniaturize() })},
 		{Cmd: sel("windowDidDeminiaturize:"), Fn: windowIMP(func(w *window, _ objc.ID) { w.didDeminiaturize() })},
@@ -713,6 +696,12 @@ func appDelegateMethods() []objc.MethodDef {
 			platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 			if a := theApp; a != nil {
 				a.Post(a.checkSystemPreferencesChanged)
+			}
+		}},
+		{Cmd: sel("screenParametersDidChange:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
+			platform.NoteExternalEvent(platform.ExternalEventSystemPref)
+			if a := theApp; a != nil {
+				a.Post(a.handleScreenParametersChanged)
 			}
 		}},
 		// NSCurrentLocaleDidChangeNotification (WatchLocale).

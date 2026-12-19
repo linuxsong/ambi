@@ -440,6 +440,105 @@ func win32DisplayInfoList(displays []win32Display) []platform.DisplayInfo {
 	return out
 }
 
+// win32DisplayMeta holds optional display metadata merged into public topology
+// snapshots without altering physical placement clamping inputs.
+type win32DisplayMeta struct {
+	friendlyName  string
+	refreshRateHz float32
+	hdr           bool
+}
+
+func win32DisplaysUniformDPI(displays []win32Display) (uint32, bool) {
+	if len(displays) == 0 {
+		return 0, false
+	}
+	common := displays[0].dpi
+	if common == 0 {
+		common = 96
+	}
+	for _, d := range displays[1:] {
+		dpi := d.dpi
+		if dpi == 0 {
+			dpi = 96
+		}
+		if dpi != common {
+			return 0, false
+		}
+	}
+	return common, true
+}
+
+// win32LogicalDisplays projects physical Win32 monitor descriptors into public
+// logical DisplayInfo values. Uniform-DPI setups preserve global coordinates;
+// mixed-DPI setups omit global origins and work areas so independent per-screen
+// scaling never fabricates overlapping virtual desktop coordinates.
+func win32LogicalDisplays(displays []win32Display, meta map[string]win32DisplayMeta) []platform.DisplayInfo {
+	if len(displays) == 0 {
+		return nil
+	}
+	_, uniform := win32DisplaysUniformDPI(displays)
+	raw := make([]platform.DisplayInfo, 0, len(displays))
+	for _, d := range displays {
+		scale := scaleForDPI(d.dpi)
+		if scale <= 0 {
+			scale = 1
+		}
+		m := meta[d.device]
+		name := m.friendlyName
+		if name == "" {
+			name = d.device
+		}
+		bw := float32(d.bounds.width()) / scale
+		bh := float32(d.bounds.height()) / scale
+		var bounds, work platform.Rect
+		var hasBounds, hasWork bool
+		if uniform {
+			bounds = platform.Rect{
+				X: float32(d.bounds.left) / scale,
+				Y: float32(d.bounds.top) / scale,
+				W: bw,
+				H: bh,
+			}
+			work = platform.Rect{
+				X: float32(d.work.left) / scale,
+				Y: float32(d.work.top) / scale,
+				W: float32(d.work.width()) / scale,
+				H: float32(d.work.height()) / scale,
+			}
+			hasBounds = d.bounds.width() > 0 && d.bounds.height() > 0
+			hasWork = d.work.width() > 0 && d.work.height() > 0
+		} else {
+			bounds = platform.Rect{W: bw, H: bh}
+			work = bounds
+		}
+		raw = append(raw, platform.DisplayInfo{
+			ID:            d.device,
+			Name:          name,
+			Primary:       d.primary,
+			Bounds:        bounds,
+			HasBounds:     hasBounds,
+			WorkArea:      work,
+			HasWorkArea:   hasWork,
+			Scale:         scale,
+			RefreshRateHz: m.refreshRateHz,
+			HDR:           m.hdr,
+		})
+	}
+	return platform.NormalizeDisplays(raw)
+}
+
+func win32KeepOrClearHiddenDisplay(currentID string, displays []win32Display) string {
+	if currentID == "" {
+		return ""
+	}
+	for _, d := range displays {
+		if d.device == currentID {
+			return currentID
+		}
+	}
+	return ""
+}
+
 func win32MatchDisplayIndex(saved win32SavedPlacement, displays []win32Display) (matchIdx, targetIdx int) {
 	matchIdx = -1
 	if saved.device != "" {

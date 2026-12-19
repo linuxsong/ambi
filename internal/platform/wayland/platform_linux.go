@@ -44,15 +44,18 @@ type Platform struct {
 	err             error
 	running         bool
 
-	compositor, shell, viewporter                   uintptr
+	compositor, shell, viewporter, outputManager    uintptr
 	fractional, decorations, presentation           uintptr
 	textInputManager, gestureManager, tabletManager uintptr
 	fifo, imeTrace                                  bool
 
-	globals map[uint32]string
-	outputs map[uintptr]*output
-	windows map[uintptr]*window
-	input   *input
+	globals       map[uint32]string
+	outputs       map[uintptr]*output
+	outputGenSeq  uint64
+	watchDisplays func()
+	displayDirty  bool
+	windows       map[uintptr]*window
+	input         *input
 
 	proxies map[uintptr]struct{}
 	tokens  map[uintptr]uintptr
@@ -78,6 +81,7 @@ type Platform struct {
 
 var _ platform.ShutdownSafety = (*Platform)(nil)
 var _ platform.FatalMessageBox = (*Platform)(nil)
+var _ platform.DisplayManager = (*Platform)(nil)
 
 // MarkRenderThreadAbandoned implements platform.ShutdownSafety.
 func (p *Platform) MarkRenderThreadAbandoned() {
@@ -158,6 +162,7 @@ func newConnection() (*Platform, error) {
 	if p.compositor == 0 || p.shell == 0 {
 		return nil, errors.New("wl_compositor and xdg_wm_base are required")
 	}
+	p.displayDirty = false
 	ok = true
 	return p, nil
 }
@@ -170,41 +175,63 @@ func (p *Platform) bind(id uint32, name string, version uint32) uintptr {
 func (p *Platform) registryEvent(op uint32, args []uintptr) {
 	id := uint32(args[0])
 	if op == 1 {
-		switch p.globals[id] {
-		case "wl_seat":
-			p.input.removeSeat(id)
-		case "wl_output":
-			for proxy, o := range p.outputs {
-				if o.id == id {
-					delete(p.outputs, proxy)
-					for _, w := range p.windows {
-						w.outputLeft(proxy)
-					}
-					if o.version >= 3 {
-						p.release(proxy, 0)
-					} else {
-						p.destroy(proxy)
-					}
-					break
-				}
-			}
-		case "zxdg_exporter_v2":
-			if p.xdgExporterID == id {
-				if p.xdgExporter != 0 && !p.skipNativeCleanup() {
-					p.release(p.xdgExporter, 0)
-				}
-				p.xdgExporter = 0
-				p.xdgExporterID = 0
-				p.cancelWindowExports(nil, false)
-			}
-		case "wp_fifo_manager_v1":
-			p.err = errors.New("wayland: compositor withdrew FIFO presentation support")
-		}
-		delete(p.globals, id)
+		p.handleRegistryRemove(id)
 		return
 	}
-	name := nativeString(args[1])
-	version := uint32(args[2])
+	p.handleRegistryGlobal(id, nativeString(args[1]), uint32(args[2]))
+}
+
+func (p *Platform) handleRegistryRemove(id uint32) {
+	switch p.globals[id] {
+	case "wl_seat":
+		p.input.removeSeat(id)
+	case "wl_output":
+		p.removeOutputGlobal(id)
+	case "zxdg_exporter_v2":
+		p.removeExporterGlobal(id)
+	case "wp_fifo_manager_v1":
+		p.err = errors.New("wayland: compositor withdrew FIFO presentation support")
+	}
+	delete(p.globals, id)
+}
+
+func (p *Platform) removeOutputGlobal(id uint32) {
+	for proxy, o := range p.outputs {
+		if o.id != id {
+			continue
+		}
+		delete(p.outputs, proxy)
+		p.displayDirty = true
+		platform.NoteExternalEvent(platform.ExternalEventSystemPref)
+		for _, w := range p.windows {
+			w.outputLeft(proxy)
+		}
+		if o.xdgOutput != 0 && !p.skipNativeCleanup() {
+			p.release(o.xdgOutput, 0)
+			o.xdgOutput = 0
+		}
+		if o.version >= 3 {
+			p.release(proxy, 0)
+		} else {
+			p.destroy(proxy)
+		}
+		return
+	}
+}
+
+func (p *Platform) removeExporterGlobal(id uint32) {
+	if p.xdgExporterID != id {
+		return
+	}
+	if p.xdgExporter != 0 && !p.skipNativeCleanup() {
+		p.release(p.xdgExporter, 0)
+	}
+	p.xdgExporter = 0
+	p.xdgExporterID = 0
+	p.cancelWindowExports(nil, false)
+}
+
+func (p *Platform) handleRegistryGlobal(id uint32, name string, version uint32) {
 	p.globals[id] = name
 	switch name {
 	case "zwp_tablet_manager_v2":
@@ -259,21 +286,31 @@ func (p *Platform) registryEvent(op uint32, args []uintptr) {
 		p.xdgExporterID = id
 		p.xdgExporter = p.bind(id, name, 1)
 	case "wp_presentation":
-		p.presentation = p.bind(id, name, version)
-		if p.presentation != 0 {
-			p.listen(p.presentation, func(op uint32, a []uintptr) {
-				if op == 0 {
-					p.presentationClockID = int32(uint32(a[0]))
-					p.hasPresentationClockID = true
-				}
-			})
-			p.presentationWrapper = p.newWrapper(p.presentation)
-		}
+		p.bindPresentationGlobal(id, name, version)
 	case "wl_output":
 		p.addOutput(id, version)
+	case "zxdg_output_manager_v1":
+		p.outputManager = p.bind(id, name, version)
+		for proxy, o := range p.outputs {
+			p.bindXDGOutput(proxy, o)
+		}
 	case "wl_seat":
 		p.input.addSeat(id, p.bind(id, name, version), min(version, uint32(descriptions().interfaces[name].version)))
 	}
+}
+
+func (p *Platform) bindPresentationGlobal(id uint32, name string, version uint32) {
+	p.presentation = p.bind(id, name, version)
+	if p.presentation == 0 {
+		return
+	}
+	p.listen(p.presentation, func(op uint32, a []uintptr) {
+		if op == 0 {
+			p.presentationClockID = int32(uint32(a[0]))
+			p.hasPresentationClockID = true
+		}
+	})
+	p.presentationWrapper = p.newWrapper(p.presentation)
 }
 func (p *Platform) connectionError() error {
 	if n := p.client.displayError(p.display); n != 0 {
@@ -376,6 +413,7 @@ func (p *Platform) iterate() {
 		p.err = p.connectionError()
 		return
 	}
+	p.flushDisplayChanges()
 	for _, fn := range q {
 		fn()
 	}
@@ -539,6 +577,7 @@ func (p *Platform) skipNativeCleanup() bool {
 
 func (p *Platform) shutdown() {
 	p.shuttingDown = true
+	p.WatchDisplays(nil)
 	if p.Services != nil {
 		p.Services.Close()
 	}

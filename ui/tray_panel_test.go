@@ -3889,9 +3889,9 @@ func TestTrayPanelPrepareFitAndShowReentryGuards(t *testing.T) {
 				if maxRenderDepth > 1 {
 					t.Fatalf("produceFrame/Render re-entered synchronously: maxDepth=%d", maxRenderDepth)
 				}
-				if rt.producingFrame || rt.reentrantFrameAsked {
-					t.Fatalf("frame guard flags leaked: producing=%v reentrantAsked=%v",
-						rt.producingFrame, rt.reentrantFrameAsked)
+				if rt.inProduceFrame() || rt.reentrantFrameAsked {
+					t.Fatalf("frame guard flags leaked: framePhase=%d reentrantAsked=%v",
+						rt.framePhase, rt.reentrantFrameAsked)
 				}
 				if rt.height != 210 || tr.panel.fitConstrained || rt.presented == nil || rt.presented.fitHeight != 210 {
 					t.Fatalf("final fitted state wrong: h=%v constrained=%v presented=%v",

@@ -9,6 +9,7 @@ import (
 	"go/types"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -462,7 +463,7 @@ func TestIncrementalStatefulLoweringsRejectReuse(t *testing.T) {
 				var el Element
 				switch kind {
 				case "select":
-					el = Select("widget", []string{"A", "B"}, 0)
+					el = SelectStrings("widget", []string{"A", "B"}).SelectedKey("A")
 				case "split":
 					el = Split("widget", Pane("a", Text("A")).Size(80), Pane("b", Text("B"))).Height(40)
 				case "table":
@@ -558,8 +559,9 @@ func TestIncrementalAnimationStateConditionalReuse(t *testing.T) {
 func TestIncrementalDirectStateConsumersWithReusableSibling(t *testing.T) {
 	selected, position, stableBuilds := 0, float32(80), 0
 	selectView := newView(func(cx *Cx) Element {
-		return Select("select", []string{"A", "B"}, selected).
-			OnChange(func(cx *Cx, index int) { selected = index })
+		opts := []string{"A", "B"}
+		return SelectStrings("select", opts).SelectedKey(opts[selected]).
+			OnSelect(func(cx *Cx, _ string, item string) { selected = slices.Index(opts, item) })
 	})
 	splitView := newView(func(cx *Cx) Element {
 		return Split("split",
@@ -587,7 +589,11 @@ func TestIncrementalDirectStateConsumersWithReusableSibling(t *testing.T) {
 	if err := h.Click("select"); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Click("select/options/opt1"); err != nil {
+	opts := h.Find("select/options")
+	if opts == nil || len(opts.Children) < 2 {
+		t.Fatal("select did not open")
+	}
+	if err := h.Click(opts.Children[1].ID); err != nil {
 		t.Fatal(err)
 	}
 	if selected != 1 {

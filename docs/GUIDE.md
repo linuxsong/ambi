@@ -1462,10 +1462,12 @@ ui.Image(avatar).Size(48).Radius(24).Fit(ui.FitCover).Label("Ada") // Circular a
 ui.Icon(ui.IconSearch).FontSize(16).TextColor(th.TextMuted)  // Built-in vector icon: sized by FontSize, tinted by TextColor; status icons include IconInfo / IconWarning / IconError / IconCheck
 ui.Div().Background(th.Surface).Radius(10).Shadow(ui.BoxShadow{Offset: ui.Point{Y: 4}, Blur: 12, Color: ui.RGBA(0x000000, 0.16)}) // Card shadow (Shadow(ui.BoxShadow{}) clears explicitly)
 ui.Div().Radius(12).OverflowHidden().Child(...)              // Rounded clip for children
-ui.Select("size", []string{"S", "M", "L"}, v.size).OnChange(func(cx *ui.Cx, i int) { v.size = i }) // Semantic combobox, expanded indicates open state
-ui.Select("country", countries, v.country).Searchable().OnChange(...) // Long list: opens with a focused search box at top (country/search),
-// filters options case-insensitively by substring (bolding matches, showing "No matches" if empty); ↑/↓ highlight, Enter/click select, Esc closes,
-// Tab closes and advances focus; focus returns to the select afterward. Typing letters while closed still jumps directly without opening search
+ui.SelectStrings("size", []string{"S", "M", "L"}).SelectedKey(v.size).OnSelect(func(cx *ui.Cx, key, item string) { v.size = key }) // Semantic combobox with RoleListBox/RoleOption popup, expanded indicates open state
+ui.Select("country", countryModel, func(c Country) string { return c.Name }).SelectedKey(v.country).Searchable().OnSelect(...) // Generic virtualized list: opens with a focused search box at top (country/search),
+// filters options case-insensitively by substring (bolding matches, showing "No matches" if empty, hiding empty section headers); ↑/↓/Home/End/PageUp/PageDown highlight, Enter/Space/click select, Esc closes,
+// Tab closes and advances focus; focus returns to the select afterward. Typing letters while closed still jumps directly without opening search.
+// Popup option node IDs are opaque (never leaking logical keys or private values); Agent Node.Options lists at most 200 normal items (omitted beyond that, while set_value still matches exact key or label).
+// OptionContent and ValueContent are display-only; accessible names and values continue to come from the label function.
 ui.Button("help", "?").Tooltip("Shows help")                // Tooltip acts as semantic description when labeled, or name for icon-only controls
 ui.Div().ID("swatch").Child(ui.Anchored(card).OnDismiss(func(cx *ui.Cx) { v.open = false })) // Custom overlay (use Menu components below for menus)
 ui.Div().ID("split").Width(6).Cursor(ui.CursorResizeEW).OnDrag(func(cx *ui.Cx, e ui.DragEvent) { ... })

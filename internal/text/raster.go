@@ -3,6 +3,7 @@ package text
 import (
 	"image"
 	"math"
+	"runtime"
 	"sync/atomic"
 
 	"github.com/go-text/typesetting/font"
@@ -17,8 +18,10 @@ import (
 const maxMask = 4096
 
 var (
-	_ scene.GlyphRasterizer = (*FontSystem)(nil)
-	_ scene.GlyphRasterizer = (*GlyphRasterizer)(nil)
+	_ scene.GlyphRasterizer     = (*FontSystem)(nil)
+	_ scene.GlyphRasterizer     = (*GlyphRasterizer)(nil)
+	_ scene.GlyphToneBucketizer = (*FontSystem)(nil)
+	_ scene.GlyphToneBucketizer = (*GlyphRasterizer)(nil)
 )
 
 // obliqueSkew is the horizontal slant of synthetic obliques: x moves right
@@ -37,6 +40,7 @@ const (
 type rasterFaceSpec struct {
 	ft            *font.Font
 	ct            *ctFace
+	dw            *dwFace
 	colr          *colrTable
 	upem          float64
 	wght          float32
@@ -115,8 +119,11 @@ func (t *rasterSpecTable) get(id uint32) *rasterFaceSpec {
 }
 
 type rasterFaceState struct {
-	face *font.Face
-	ink  inkCache
+	face          *font.Face
+	dw            *dwReleaseRefs
+	oblique       bool
+	syntheticBold bool
+	ink           inkCache
 }
 
 // GlyphRasterizer renders 8-bit glyph coverage masks without acquiring
@@ -125,14 +132,63 @@ type rasterFaceState struct {
 // font.Face and ink-extents caches backed by FontSystem's immutable face
 // descriptors.
 type GlyphRasterizer struct {
-	specs  *rasterSpecTable
-	states []rasterFaceState // indexed by Face ID - 1
+	specs       *rasterSpecTable
+	states      []rasterFaceState // indexed by Face ID - 1
+	dwRefs      *dwRasterRefs
+	dwCleanup   runtime.Cleanup
+	scratch     []byte
+	toneBuckets bool
 }
 
 // NewGlyphRasterizer returns an independent, lock-free GlyphRasterizer backed
 // by fs's published read-only face descriptors.
 func (fs *FontSystem) NewGlyphRasterizer() *GlyphRasterizer {
-	return &GlyphRasterizer{specs: &fs.rasterSpecs}
+	return &GlyphRasterizer{specs: &fs.rasterSpecs, toneBuckets: fs.directWrite}
+}
+
+// GlyphToneBuckets implements scene.GlyphToneBucketizer. It returns true only
+// for faces backed by DirectWrite rasterization on Windows.
+func (fs *FontSystem) GlyphToneBuckets(face uint32) bool {
+	if fs == nil || !fs.directWrite {
+		return false
+	}
+	spec := fs.rasterSpecs.get(face)
+	return spec != nil && spec.dw != nil
+}
+
+// GlyphToneBuckets implements scene.GlyphToneBucketizer. It returns true only
+// for faces backed by DirectWrite rasterization on Windows, staying consistent
+// with retained DirectWrite faces after FontSystem.Close.
+func (r *GlyphRasterizer) GlyphToneBuckets(face uint32) bool {
+	if r == nil || !r.toneBuckets || face == 0 || uint64(face) > uint64(math.MaxInt) {
+		return false
+	}
+	if r.specs != nil {
+		if spec := r.specs.get(face); spec != nil {
+			return spec.dw != nil
+		}
+	}
+	idx := int(face - 1)
+	return idx >= 0 && idx < len(r.states) && r.states[idx].dw != nil
+}
+
+// Close releases any native rasterizer resources retained by r and clears its
+// caches. Calling Close more than once is safe; after Close, RasterizeGlyph
+// returns ok=false for font faces. Callers must not invoke Close concurrently
+// with RasterizeGlyph.
+func (r *GlyphRasterizer) Close() {
+	if r == nil {
+		return
+	}
+	if r.dwRefs != nil {
+		r.dwCleanup.Stop()
+		r.dwRefs.releaseAll()
+		r.dwRefs = nil
+	}
+	r.scratch = nil
+	r.specs = nil
+	r.states = nil
+	r.toneBuckets = false
 }
 
 // RasterizeGlyph implements scene.GlyphRasterizer without locking FontSystem.mu.
@@ -141,22 +197,53 @@ func (r *GlyphRasterizer) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha,
 	if mask, offsetX, offsetY, ok, handled := rasterizeBuiltinIcon(key); handled {
 		return mask, offsetX, offsetY, ok
 	}
-	if r == nil || r.specs == nil {
+	if r == nil || r.specs == nil || key.Face == 0 || uint64(key.Face) > uint64(math.MaxInt) {
 		return nil, 0, 0, false
 	}
 	spec := r.specs.get(key.Face)
+	idx := int(key.Face - 1)
 	if spec == nil {
+		// Retain already-acquired DirectWrite handles across FontSystem.Close so
+		// an in-flight GlyphRasterizer stays usable until its own Close call.
+		if idx >= 0 && idx < len(r.states) && r.states[idx].dw != nil {
+			st := &r.states[idx]
+			return rasterizeDWKey(st.dw, st.oblique, st.syntheticBold, &r.scratch, key)
+		}
 		return nil, 0, 0, false
 	}
-	idx := int(key.Face - 1)
 	if idx >= len(r.states) {
 		r.states = append(r.states, make([]rasterFaceState, idx+1-len(r.states))...)
 	}
 	st := &r.states[idx]
+	if spec.dw != nil {
+		if st.dw == nil {
+			if !r.retainDW(st, spec) {
+				return nil, 0, 0, false
+			}
+		}
+		return rasterizeDWKey(st.dw, st.oblique, st.syntheticBold, &r.scratch, key)
+	}
 	if spec.ct == nil && st.face == nil {
 		st.face = spec.newFace()
 	}
 	return rasterizeSpec(spec, st.face, &st.ink, key)
+}
+
+func (r *GlyphRasterizer) retainDW(st *rasterFaceState, spec *rasterFaceSpec) bool {
+	ref := spec.dw.tryRetain()
+	if ref == nil {
+		return false
+	}
+	st.dw = ref
+	st.oblique = spec.oblique
+	st.syntheticBold = spec.syntheticBold
+	if r.dwRefs == nil {
+		r.dwRefs = &dwRasterRefs{}
+	}
+	if r.dwRefs.add(ref) {
+		r.dwCleanup = runtime.AddCleanup(r, (*dwRasterRefs).releaseAll, r.dwRefs)
+	}
+	return true
 }
 
 // box is the integer pixel rectangle of a glyph mask relative to the pen
@@ -231,13 +318,21 @@ func glyphInkBox(r *faceRec, gid font.GID, size float64) (box, bool) {
 // outline extents; CoreText measures on every call (about 0.3 µs, once per
 // shaped glyph), so its results are cached here.
 func (r *faceRec) extents(gid font.GID) (font.GlyphExtents, bool) {
-	if r.ct == nil {
+	if r.ct == nil && r.dw == nil {
 		return r.face.GlyphExtents(gid)
 	}
 	if e := r.ink.get(gid); e != nil {
 		return e.ext, e.ok
 	}
-	ext, ok := r.ct.extents(gid)
+	var (
+		ext font.GlyphExtents
+		ok  bool
+	)
+	if r.ct != nil {
+		ext, ok = r.ct.extents(gid)
+	} else {
+		ext, ok = r.dw.extents(gid)
+	}
 	r.ink.set(gid, ext, ok)
 	return ext, ok
 }
@@ -315,6 +410,9 @@ func (fs *FontSystem) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha, off
 		// Face was evicted from the 32-slot LRU after its spec was published;
 		// rasterize directly from the immutable spec so in-flight frames never miss.
 		if spec := fs.rasterSpecs.get(key.Face); spec != nil {
+			if spec.dw != nil {
+				return rasterizeSpecDW(spec, key)
+			}
 			face := spec.newFace()
 			var ink inkCache
 			return rasterizeSpec(spec, face, &ink, key)
@@ -325,7 +423,25 @@ func (fs *FontSystem) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha, off
 	if face == nil || r.spec == nil {
 		return nil, 0, 0, false
 	}
+	if r.spec.dw != nil {
+		return rasterizeSpecDW(r.spec, key)
+	}
 	return rasterizeSpec(r.spec, face, &r.ink, key)
+}
+
+func rasterizeSpecDW(spec *rasterFaceSpec, key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool) {
+	ref := spec.dw.tryRetain()
+	if ref == nil {
+		return nil, 0, 0, false
+	}
+	defer ref.release()
+	return rasterizeDWKey(ref, spec.oblique, spec.syntheticBold, nil, key)
+}
+
+func rasterizeDWKey(ref *dwReleaseRefs, oblique, syntheticBold bool, scratch *[]byte, key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool) {
+	size := Style{Size: key.Size}.normalize().Size
+	sub := float32(key.SubX%scene.SubpixelPhases) / scene.SubpixelPhases
+	return rasterizeDW(ref, font.GID(key.Glyph), size, sub, oblique, syntheticBold, key.Tone, scratch)
 }
 
 func rasterizeSpec(spec *rasterFaceSpec, face *font.Face, ink *inkCache, key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool) {

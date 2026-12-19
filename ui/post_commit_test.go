@@ -3428,7 +3428,7 @@ func TestPostCommitDrainingReentrantProduceFrameIsolation(t *testing.T) {
 		win.rt.reportCommitErrors(errors.New("sync-in-draining"))
 		win.rt.pointerLeft([]string{"root/box"}, nil)
 		win.rt.hostEvent("root/wv", platform.WebViewEvent{Kind: platform.WebViewEventLoad, URL: "https://sync.example"})
-		win.rt.leavePreeditTo("root", nil)
+		win.rt.leavePreedit("root")
 		win.rt.commitPhase = phaseIdle
 
 		if len(errGot) != 1 || errGot[0] != "sync-in-draining" {

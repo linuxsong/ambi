@@ -403,6 +403,9 @@ func (h *Headless) pump() {
 			if frameMetricsEnabled {
 				w.metricCloseWindow()
 			}
+			w.dropPendingInputs()
+			w.clearPendingHostIMEs()
+			w.discardQueuedPostCommit()
 			w.clearWaiters()
 		})
 		h.app.clearSettled()
@@ -469,7 +472,7 @@ func (h *Headless) pump() {
 		// the current set on the UI thread, after their updates have run.
 		settled := true
 		h.app.eachRuntime(func(w *windowRuntime) {
-			if !w.closed && (w.busyTasks() != 0 || w.waiterGated() || w.hasPendingSafeExitWork() || !w.frozenTrayPanel() && !w.stable()) {
+			if !w.closed && (w.busyTasks() != 0 || w.waiterGated() || w.hasPendingSafeExitWork() || !w.waitersReady(false) || !w.frozenTrayPanel() && !w.stable()) {
 				settled = false
 			}
 		})

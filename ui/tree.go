@@ -324,7 +324,7 @@ func (s *listSpec) doubleClickRow(cx *Cx, rowKey string, hint int) {
 	}
 	live := s.liveInput()
 	at := live.indexOf(rowKey, hint)
-	if at < 0 || live.isHeaderRow(at) {
+	if !live.isSelectableRow(at) {
 		return
 	}
 	if live.tree != nil && live.tree.expandOnDoubleClick && live.tree.expand != nil &&

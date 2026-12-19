@@ -175,6 +175,8 @@ func validateSceneContent(sc *scene.Scene) error {
 			n = len(sc.Images)
 		case scene.CmdMasks:
 			n = len(sc.Masks)
+		case scene.CmdGradMasks:
+			n = len(sc.GradMasks)
 		case scene.CmdClip:
 			if cmd.Start < 0 || cmd.Start >= len(sc.Clips) {
 				return fmt.Errorf("gpu: scene cmd %d: clip index %d out of range", i, cmd.Start)
@@ -223,23 +225,25 @@ type instanceUpload struct {
 	data []byte
 }
 
-func (c *Context) frameUploads(s *frameUploadSlot) [6]instanceUpload {
+func (c *Context) frameUploads(s *frameUploadSlot) [7]instanceUpload {
 	if c.batch.active {
-		return [6]instanceUpload{
+		return [7]instanceUpload{
 			{&s.quads, c.batch.uploadBytes(c, batchQuad)},
 			{&s.glyphs, c.batch.uploadBytes(c, batchGlyph)},
 			{&s.shadows, c.batch.uploadBytes(c, batchShadow)},
 			{&s.images, c.batch.uploadBytes(c, batchImage)},
 			{&s.masks, c.batch.uploadBytes(c, batchMask)},
+			{&s.gradMasks, c.batch.uploadBytes(c, batchGradMask)},
 			{&s.layers, c.batch.uploadBytes(c, batchLayer)},
 		}
 	}
-	return [6]instanceUpload{
+	return [7]instanceUpload{
 		{&s.quads, bytesOf(c.quadData)},
 		{&s.glyphs, bytesOf(c.glyphData)},
 		{&s.shadows, bytesOf(c.shadowData)},
 		{&s.images, bytesOf(c.imageData)},
 		{&s.masks, bytesOf(c.maskData)},
+		{&s.gradMasks, bytesOf(c.gradMaskData)},
 		{&s.layers, bytesOf(c.layerData)},
 	}
 }
@@ -267,10 +271,11 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	if len(c.pages) > maxLayerPages {
 		return sceneContentErr(fmt.Errorf("gpu: scene layers need %d pages, more than %d", len(c.pages), maxLayerPages))
 	}
+	bucketizer, _ := raster.(scene.GlyphToneBucketizer)
 	buildFrame := func() (bool, error) {
-		f, bErr := c.buildCommands(sc, raster, width, height)
+		f, bErr := c.buildCommands(sc, raster, bucketizer, width, height)
 		if errors.Is(bErr, errMaskPagesFull) && c.trimMaskCache(true) {
-			f, bErr = c.buildCommands(sc, raster, width, height)
+			f, bErr = c.buildCommands(sc, raster, bucketizer, width, height)
 		}
 		return f, bErr
 	}
@@ -278,7 +283,7 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	if err == nil && full {
 		// The atlas is full at its maximum size: evict the least recently
 		// used glyphs this frame does not draw and build again.
-		if err = c.evictGlyphs(sc); err == nil {
+		if err = c.evictGlyphsMode(sc, bucketizer); err == nil {
 			full, err = buildFrame()
 		}
 		if err == nil && full {
@@ -376,13 +381,44 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 // only anti-aliases the edge.
 const minShadowSigma = 0.2
 
-// glyphKey returns the atlas key of g, with the subpixel phase of g.X in
-// SubX (any SubX set by the scene producer is replaced), and the whole-pixel
-// x that the mask offset is relative to.
-func glyphKey(g *scene.Glyph) (scene.GlyphKey, float32) {
+func clampUnit(v float32) float64 {
+	if !(v > 0) { // also handles NaN and -Inf
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return float64(v)
+}
+
+func glyphTone(c scene.Color) uint8 {
+	// Rec. 709 sRGB luma quantized into four buckets (0..3).
+	lum := 0.2126*clampUnit(c.R) + 0.7152*clampUnit(c.G) + 0.0722*clampUnit(c.B)
+	switch {
+	case lum < 0.25:
+		return 0
+	case lum < 0.50:
+		return 1
+	case lum < 0.75:
+		return 2
+	default:
+		return 3
+	}
+}
+
+// glyphKey returns the atlas key of g with the subpixel phase of g.X in SubX
+// (any SubX set by the scene producer is replaced), Tone set only when
+// bucketizer reports true for g.Key.Face (otherwise forced to 0), and the
+// whole-pixel x that the mask offset is relative to.
+func glyphKey(g *scene.Glyph, bucketizer scene.GlyphToneBucketizer) (scene.GlyphKey, float32) {
 	x, sub := scene.SnapGlyphX(g.X)
 	k := g.Key
 	k.SubX = sub
+	if bucketizer != nil && bucketizer.GlyphToneBuckets(k.Face) {
+		k.Tone = glyphTone(g.Color)
+	} else {
+		k.Tone = 0
+	}
 	return k, x
 }
 
@@ -391,7 +427,7 @@ func glyphKey(g *scene.Glyph) (scene.GlyphKey, float32) {
 // a layer go to its page pass, moved into the page; the layer is
 // composited where it ends (see layer.go). It reports full when the glyph
 // atlas ran out of space at its maximum size.
-func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, width, height int) (full bool, err error) {
+func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer, width, height int) (full bool, err error) {
 	c.quadData = c.quadData[:0]
 	c.glyphData = c.glyphData[:0]
 	c.shadowData = c.shadowData[:0]
@@ -401,6 +437,9 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, w
 	c.maskData = c.maskData[:0]
 	clear(c.maskRefs)
 	c.maskRefs = c.maskRefs[:0]
+	c.gradMaskData = c.gradMaskData[:0]
+	clear(c.gradMaskRefs)
+	c.gradMaskRefs = c.gradMaskRefs[:0]
 	c.resetClips()
 	c.ranges = c.ranges[:0]
 	c.scissors = c.scissors[:0]
@@ -628,6 +667,10 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, w
 			if disableBatching {
 				c.ranges = append(c.ranges, cmdRange{kind: scene.CmdMasks, pass: t.pass, start: uint32(start), end: uint32(len(c.maskData))})
 			}
+		case scene.CmdGradMasks:
+			if err := c.buildGradMaskCmd(sc, &t, cmd, width, height); err != nil {
+				return false, err
+			}
 		case scene.CmdGlyphs:
 			if cmd.End > cmd.Start && raster == nil {
 				return false, sceneContentErr(errors.New("gpu: scene has glyphs but no GlyphRasterizer"))
@@ -638,7 +681,7 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, w
 			segBarrier := false
 			for i := cmd.Start; i < cmd.End; i++ {
 				g := &sc.Glyphs[i]
-				k, x := glyphKey(g)
+				k, x := glyphKey(g, bucketizer)
 				e, err := c.glyph(k, raster)
 				if errors.Is(err, errAtlasFull) {
 					return true, nil
@@ -697,6 +740,66 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, w
 		}
 	}
 	return false, nil
+}
+
+func gradMaskFinite(m *scene.GradMask) bool {
+	return !math.IsNaN(float64(m.T0)) && !math.IsInf(float64(m.T0), 0) &&
+		!math.IsNaN(float64(m.GX)) && !math.IsInf(float64(m.GX), 0) &&
+		!math.IsNaN(float64(m.GY)) && !math.IsInf(float64(m.GY), 0) &&
+		!math.IsNaN(float64(m.Opacity)) && !math.IsInf(float64(m.Opacity), 0) &&
+		!math.IsNaN(float64(m.C0.R)) && !math.IsInf(float64(m.C0.R), 0) &&
+		!math.IsNaN(float64(m.C0.G)) && !math.IsInf(float64(m.C0.G), 0) &&
+		!math.IsNaN(float64(m.C0.B)) && !math.IsInf(float64(m.C0.B), 0) &&
+		!math.IsNaN(float64(m.C0.A)) && !math.IsInf(float64(m.C0.A), 0) &&
+		!math.IsNaN(float64(m.C1.R)) && !math.IsInf(float64(m.C1.R), 0) &&
+		!math.IsNaN(float64(m.C1.G)) && !math.IsInf(float64(m.C1.G), 0) &&
+		!math.IsNaN(float64(m.C1.B)) && !math.IsInf(float64(m.C1.B), 0) &&
+		!math.IsNaN(float64(m.C1.A)) && !math.IsInf(float64(m.C1.A), 0)
+}
+
+func (c *Context) buildGradMaskCmd(sc *scene.Scene, t *drawTarget, cmd scene.Cmd, width, height int) error {
+	start := len(c.gradMaskData)
+	for i := cmd.Start; i < cmd.End; i++ {
+		m := &sc.GradMasks[i]
+		if !(m.Opacity > 0) || !(m.C0.A > 0 || m.C1.A > 0) || !gradMaskFinite(m) {
+			continue
+		}
+		e, err := c.resolveMask(m.Key, m.Src)
+		if err != nil {
+			return err
+		}
+		if e == nil {
+			continue
+		}
+		// Whole pixels, so mask texels map 1:1 like solid masks and glyphs.
+		x, y := math.Floor(float64(m.X)+0.5), math.Floor(float64(m.Y)+0.5)
+		sx, sy := maskSlotOrigin(e.slot)
+		rect := [4]float32{float32(x) + t.dx, float32(y) + t.dy, float32(e.w), float32(e.h)}
+		if !disableBatching && rectHasNaN(rect) {
+			continue
+		}
+		x0, y0, x1, y1, barrier := rectBoundsAndBarrier(rect)
+		clipIndex, shown := c.clipForBatch(t, rectBox(rect[0], rect[1], rect[2], rect[3], 0), 0, barrier, width, height)
+		if !shown {
+			continue
+		}
+		idx := uint32(len(c.gradMaskData))
+		c.gradMaskData = append(c.gradMaskData, gradMaskInstance{
+			rect: rect,
+			uv:   [4]float32{float32(sx), float32(sy), clipIndex, 0},
+			grad: [4]float32{m.T0, m.GX, m.GY, min(m.Opacity, 1)},
+			c0:   [4]float32{m.C0.R, m.C0.G, m.C0.B, m.C0.A},
+			c1:   [4]float32{m.C1.R, m.C1.G, m.C1.B, m.C1.A},
+		})
+		c.gradMaskRefs = append(c.gradMaskRefs, e.page)
+		if !disableBatching {
+			c.batch.addItem(t.pass, batchGradMask, 0, t.physScissor, uint64(e.page.texture), idx, idx+1, [4]float64{x0, y0, x1, y1}, 0, barrier)
+		}
+	}
+	if disableBatching {
+		c.ranges = append(c.ranges, cmdRange{kind: scene.CmdGradMasks, pass: t.pass, start: uint32(start), end: uint32(len(c.gradMaskData))})
+	}
+	return nil
 }
 
 func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disableBatching bool) (inst imageInstance, batchBox, clipBoxMask clipBox, extraSlack float64, barrier, ok bool) {
@@ -905,6 +1008,8 @@ func (c *Context) resolveBatchGroups() error {
 			g, err = c.imageBindGroup(ref.entry, ref.filter)
 		case batchMask:
 			g, err = c.maskBindGroup(c.maskRefs[db.refIndex])
+		case batchGradMask:
+			g, err = c.maskBindGroup(c.gradMaskRefs[db.refIndex])
 		case batchLayer:
 			g, err = c.compositeGroup(c.pages[c.layerRefs[db.refIndex]].tex)
 		default:
@@ -923,10 +1028,11 @@ func (c *Context) resolveBatchGroups() error {
 func (c *Context) instanceGroups() error {
 	c.imageGroups = slices.Grow(c.imageGroups[:0], len(c.imageRefs))[:len(c.imageRefs)]
 	c.maskGroups = slices.Grow(c.maskGroups[:0], len(c.maskRefs))[:len(c.maskRefs)]
+	c.gradMaskGroups = slices.Grow(c.gradMaskGroups[:0], len(c.gradMaskRefs))[:len(c.gradMaskRefs)]
 	c.layerGroups = slices.Grow(c.layerGroups[:0], len(c.layerRefs))[:len(c.layerRefs)]
 	for _, r := range c.ranges {
 		switch r.kind {
-		case scene.CmdImages, scene.CmdMasks, cmdComposite:
+		case scene.CmdImages, scene.CmdMasks, scene.CmdGradMasks, cmdComposite:
 		default:
 			continue
 		}
@@ -939,6 +1045,8 @@ func (c *Context) instanceGroups() error {
 				g, err = c.imageBindGroup(ref.entry, ref.filter)
 			case scene.CmdMasks:
 				g, err = c.maskBindGroup(c.maskRefs[i])
+			case scene.CmdGradMasks:
+				g, err = c.maskBindGroup(c.gradMaskRefs[i])
 			default:
 				g, err = c.compositeGroup(c.pages[c.layerRefs[i]].tex)
 			}
@@ -950,6 +1058,8 @@ func (c *Context) instanceGroups() error {
 				c.imageGroups[i] = g
 			case scene.CmdMasks:
 				c.maskGroups[i] = g
+			case scene.CmdGradMasks:
+				c.gradMaskGroups[i] = g
 			default:
 				c.layerGroups[i] = g
 			}
@@ -1037,6 +1147,8 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 			targetPipeline, targetVBuf, targetLayout1 = p.image, slot.images.buffer, layoutGroup01TexSampler
 		case scene.CmdMasks:
 			targetPipeline, targetVBuf, targetLayout1 = p.glyph, slot.masks.buffer, layoutGroup01Tex
+		case scene.CmdGradMasks:
+			targetPipeline, targetVBuf, targetLayout1 = p.gradMask, slot.gradMasks.buffer, layoutGroup01Tex
 		case cmdComposite:
 			targetPipeline, targetVBuf, targetLayout1 = p.layer, slot.layers.buffer, layoutGroup01TexSampler
 		}
@@ -1066,6 +1178,8 @@ func (c *Context) renderPass(enc webgpu.CommandEncoder, view webgpu.TextureView,
 			groups = c.imageGroups
 		case scene.CmdMasks:
 			groups = c.maskGroups
+		case scene.CmdGradMasks:
+			groups = c.gradMaskGroups
 		case cmdComposite:
 			groups = c.layerGroups
 			c.stats.Layers += uint64(r.end - r.start)
@@ -1146,6 +1260,8 @@ func (c *Context) renderPassBatches(rp webgpu.RenderPassEncoder, pass uint16, gr
 			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.glyph, slot.glyphs.buffer, layoutGroup01Tex, c.glyphTex, true
 		case batchMask:
 			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.glyph, slot.masks.buffer, layoutGroup01Tex, b.batchGroups[batchIdx], true
+		case batchGradMask:
+			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.gradMask, slot.gradMasks.buffer, layoutGroup01Tex, b.batchGroups[batchIdx], true
 		case batchImage:
 			targetPipeline, targetVBuf, targetLayout1, targetGroup1, hasGroup1 = p.image, slot.images.buffer, layoutGroup01TexSampler, b.batchGroups[batchIdx], true
 		case batchLayer:

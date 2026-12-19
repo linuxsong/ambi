@@ -19,9 +19,9 @@ func (w *windowRuntime) press(n *node) error {
 		w.runTextClick(n, TextClickEvent{X: center.X, Y: center.Y, Anchor: anchor})
 		return nil
 	}
-	if l, i := n.liveCollectionItem(); l != nil {
-		if i < 0 {
-			return errGridItemGone
+	if l, i, status := n.liveCollectionItemState(); l != nil {
+		if err := collectionStatusError(status); err != nil {
+			return err
 		}
 		if l.activate != nil {
 			l.activate(w.nodeContext(n), i)

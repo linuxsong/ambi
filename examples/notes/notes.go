@@ -249,12 +249,14 @@ func (n *Notes) editor(cx *ui.Cx) ui.Element {
 	th := cx.Theme()
 	note := n.find(n.selected)
 	pane := ui.Div().ID("editor").Column().Grow(1).Gap(10).Padding(16)
-	themeSel := ui.Select("theme", []string{"Light", "Dark"}, n.theme).Width(110).
-		OnChange(func(cx *ui.Cx, i int) {
-			n.theme = i
-			if i == 1 {
+	themes := []string{"Light", "Dark"}
+	themeSel := ui.SelectStrings("theme", themes).SelectedKey(themes[n.theme]).Width(110).
+		OnSelect(func(cx *ui.Cx, _ string, item string) {
+			if item == "Dark" {
+				n.theme = 1
 				cx.App().SetTheme(ui.DarkTheme())
 			} else {
+				n.theme = 0
 				cx.App().SetTheme(ui.LightTheme())
 			}
 		})

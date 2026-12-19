@@ -31,7 +31,7 @@ var targets = []struct{ name, typeParams string }{
 	{"SearchFieldElement", ""},
 	{"TextAreaElement", ""},
 	{"EditorElement", ""},
-	{"SelectElement", ""},
+	{"SelectElement", "T"},
 	{"ImageElement", ""},
 	{"IconElement", ""},
 	{"RadioElement", "T"},

@@ -45,19 +45,23 @@ func TestGalleryAppearance(t *testing.T) {
 			t.Errorf("Dark mode checkbox = %+v, want checked %v", n, dark)
 		}
 	}
-	choose := func(index string) {
+	choose := func(index int) {
 		t.Helper()
 		must(t, w.Click(selectID))
-		must(t, w.Click(selectID+"/options/opt"+index))
+		opts := w.Find(selectID + "/options")
+		if opts == nil || index >= len(opts.Children) {
+			t.Fatalf("appearance options missing for index %d: %+v", index, opts)
+		}
+		must(t, w.Click(opts.Children[index].ID))
 	}
 
 	check(ui.WindowAppearanceLight, false)
-	choose("2")
+	choose(2)
 	check(ui.WindowAppearanceDark, true)
 	w.SetSystemPreferences(ui.SystemPreferences{Appearance: ui.AppearanceDark})
 	w.SetSystemPreferences(ui.SystemPreferences{Appearance: ui.AppearanceLight})
 	check(ui.WindowAppearanceDark, true)
-	choose("0")
+	choose(0)
 	check(ui.WindowAppearanceSystem, false)
 	w.SetSystemPreferences(ui.SystemPreferences{Appearance: ui.AppearanceDark})
 	check(ui.WindowAppearanceSystem, true)
@@ -65,7 +69,7 @@ func TestGalleryAppearance(t *testing.T) {
 	check(ui.WindowAppearanceLight, false)
 	must(t, w.Click(checkbox))
 	check(ui.WindowAppearanceDark, true)
-	choose("1")
+	choose(1)
 	check(ui.WindowAppearanceLight, false)
 }
 
@@ -441,7 +445,11 @@ func TestVisualsPopups(t *testing.T) {
 	if err := w.Click("gallery/page/visuals/size"); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Click("gallery/page/visuals/size/options/opt3"); err != nil {
+	sizeOpts := w.Find("gallery/page/visuals/size/options")
+	if sizeOpts == nil || len(sizeOpts.Children) < 4 {
+		t.Fatalf("size options missing: %+v", sizeOpts)
+	}
+	if err := w.Click(sizeOpts.Children[3].ID); err != nil {
 		t.Fatal(err)
 	}
 	if got := w.Find("gallery/page/visuals/size").Value; got != "Extra large" {

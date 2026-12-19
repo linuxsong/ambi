@@ -516,6 +516,9 @@ func (s *semBuilder) control(n *node) *agent.Node {
 		// A label made of private text is private itself.
 		sn.Label, sn.Private = s.collectText(n)
 	}
+	if n.sel != nil && n.sel.placeholder != "" && n.sel.placeholder != sn.Label {
+		sn.Placeholder = n.sel.placeholder
+	}
 	if n.kind == kindTextField {
 		if n.tf.secure {
 			sn.Value, sn.Secure = "", true // for every session and accessibility
@@ -1152,13 +1155,16 @@ func (f *frame) matchPopupListActiveID(layer, n, focusNode *node) string {
 
 func (f *frame) popupListActiveID(listNode *node) string {
 	l := listNode.list
-	if l == nil || !l.popupMode || l.grid != nil || (!l.selectable && l.selected < 0) || len(listNode.children) == 0 {
+	if l == nil || !l.popupMode || l.grid != nil || (!l.selectable && l.selected < 0 && (l.popup == nil || !l.popup.hasActiveRow)) || len(listNode.children) == 0 {
 		return ""
 	}
 	rows := listNode.children[0].children
-	target := l.selected
-	if l.multi != nil {
-		target = l.cursorRow
+	target, explicit := l.activeDescendantRow()
+	if !explicit {
+		target = l.selected
+		if l.multi != nil {
+			target = l.cursorRow
+		}
 	}
 	if target >= 0 {
 		for _, rn := range rows {
@@ -1171,7 +1177,7 @@ func (f *frame) popupListActiveID(listNode *node) string {
 		}
 		return ""
 	}
-	if l.multi == nil || l.multi.s.cursor != "" {
+	if explicit || l.multi == nil || l.multi.s.cursor != "" {
 		return ""
 	}
 	sole := ""

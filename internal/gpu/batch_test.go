@@ -402,7 +402,7 @@ func TestBatchNumericSafetyAndScissorNormalization(t *testing.T) {
 	}
 
 	// 2. NaN primitives are dropped, +/-1e10 & perspective layers trigger conservative barriers,
-	// and all 6 primitive kinds hit compaction slow path cleanly.
+	// and all primitive kinds hit compaction slow path cleanly.
 	c, d := recordingContext(t)
 	s := recordingSurface(t, c, 256, 256)
 	f := newFakeRaster()
@@ -418,6 +418,7 @@ func TestBatchNumericSafetyAndScissorNormalization(t *testing.T) {
 	sc.AddGlyph(scene.Glyph{Key: key('A'), X: nan, Y: 20, Color: white})
 	sc.AddImage(scene.Image{Bounds: scene.Rect{X: nan, Y: 10, W: 10, H: 10}, Src: imgA, Key: 1, Opacity: 1})
 	sc.AddMask(scene.Mask{X: nan, Y: 10, Src: maskA, Key: 2, Color: white})
+	sc.AddGradMask(scene.GradMask{X: nan, Y: 10, Src: maskA, Key: 2, Opacity: 1, C0: white, C1: red})
 
 	sc.PushClip(scene.Rect{X: 10, Y: 10, W: 230, H: 230})
 	sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: -1e10, Y: -1e10, W: 2e10, H: 2e10}, Fill: red})
@@ -428,6 +429,7 @@ func TestBatchNumericSafetyAndScissorNormalization(t *testing.T) {
 		sc.AddShadow(scene.Shadow{Bounds: scene.Rect{X: 34, Y: y, W: 12, H: 12}, Blur: 2, Color: black})
 		sc.AddGlyph(scene.Glyph{Key: key('A'), X: 64, Y: y + 10, Color: white})
 		sc.AddMask(scene.Mask{X: 84, Y: y, Src: maskA, Key: 2, Color: white})
+		sc.AddGradMask(scene.GradMask{X: 158, Y: y, Src: maskA, Key: 2, T0: 0, GX: 0.25, Opacity: 1, C0: white, C1: red})
 		sc.AddImage(scene.Image{Bounds: scene.Rect{X: 104, Y: y, W: 12, H: 12}, Src: imgA, Key: 1, Opacity: 1})
 		sc.PushLayer(plainLayer(scene.Rect{X: 130, Y: y, W: 16, H: 16}, 0.8))
 		sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 132, Y: y + 2, W: 8, H: 8}, Fill: green})

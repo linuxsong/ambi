@@ -295,7 +295,7 @@ func TestTextRoleStylegenSkipMatrix(t *testing.T) {
 		&SearchFieldElement{},
 		&TextAreaElement{},
 		&EditorElement{},
-		&SelectElement{},
+		&SelectElement[string]{},
 		&RadioElement[int]{},
 		&RadioGroupElement[int]{},
 		&TabsElement{},

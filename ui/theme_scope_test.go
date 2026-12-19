@@ -850,12 +850,18 @@ func TestWithThemeControlsOverlaysMotionEventsAndMeasureText(t *testing.T) {
 				}).OnActivate(func(lc *Cx, i int) {
 					rowActivateTheme = lc.Theme()
 				}),
-				Select("dsel", []string{"One", "Two"}, selIdx).
-					OptionContent(func(scx *Cx, i int, st OptionState) Element {
+				SelectStrings("dsel", []string{"One", "Two"}).SelectedKey([]string{"One", "Two"}[selIdx]).
+					OptionContent(func(scx *Cx, item string, st OptionState) Element {
 						selectOptThemes = append(selectOptThemes, scx.Theme())
-						return Div().ID(fmt.Sprintf("opt-%d", i)).Background(scx.Theme().Surface).Child(Text("O"))
+						return Div().ID("opt-" + item).Background(scx.Theme().Surface).Child(Text("O"))
 					}).
-					OnChange(func(_ *Cx, i int) { selIdx = i }),
+					OnSelect(func(_ *Cx, _ string, item string) {
+						if item == "Two" {
+							selIdx = 1
+						} else {
+							selIdx = 0
+						}
+					}),
 				Div().ID("dscroll").Height(40).OverflowYScroll().Child(Div().Height(200)),
 			)
 			if inLeft {
@@ -1469,12 +1475,12 @@ func TestWithThemeR1Regressions(t *testing.T) {
 			return Div().ID("panel").Child(
 				WithTheme(&dark, func(*Cx) Element {
 					return Div().ID("card").Column().Gap(8).Child(
-						Select("sel", []string{"A", "B"}, 0).
-							ValueContent(func(cx *Cx, i int, _ OptionState) Element {
+						SelectStrings("sel", []string{"A", "B"}).SelectedKey("A").
+							ValueContent(func(cx *Cx, selected []string) Element {
 								valID = cx.ID("peer")
 								return Text("A")
 							}).
-							OptionContent(func(cx *Cx, i int, _ OptionState) Element {
+							OptionContent(func(cx *Cx, item string, _ OptionState) Element {
 								optID = cx.ID("peer")
 								optTh = cx.Theme()
 								return Text("A")

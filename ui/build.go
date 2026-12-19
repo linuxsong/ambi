@@ -1690,7 +1690,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 			b.deferLayer(deferredLayer{el: layerEl, anchor: parent, owner: owner, scope: scope, ts: ts})
 		}
 		return nil
-	case *SelectElement:
+	case selectLowerable:
 		return b.buildSelect(e, parent, owner, scope, ts, disabled)
 	case *CheckboxElement:
 		var wrapBoxH float32
@@ -1858,15 +1858,15 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	return nil
 }
 
-func (b *builder) buildSelect(e *SelectElement, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
+func (b *builder) buildSelect(e selectLowerable, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
 	b.noViewReuse()
 	prevFixedTS := b.fixedTextScale
 	b.fixedTextScale = ts.fixedTextScale
-	lowered := e.lowerSelect(b, owner, scope, ts.layoutDirection)
+	lowered, value := e.lowerSelect(b, owner, scope, ts.layoutDirection)
 	b.fixedTextScale = prevFixedTS
 	n := b.buildDiv(lowered, parent, owner, scope, ts, disabled)
 	if n != nil {
-		n.value = e.current()
+		n.value = value
 	}
 	return n
 }
@@ -2794,7 +2794,7 @@ func (b *builder) buildListItemRow(n *node, rowID, key string, i, setIdx, option
 	if rowDisabled || (!spec.selectable && spec.activate == nil) {
 		return row
 	}
-	if spec.selectable && !selected && !customStyle {
+	if spec.selectable && !selected {
 		hoverBg := b.th.SurfaceHover
 		row.HoverStyle(func(s *Style) { s.Background(hoverBg) })
 	}

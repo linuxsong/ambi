@@ -629,6 +629,10 @@ func cloneVerifyState(v *elemState) *elemState {
 		x.comp = &s
 	case *selectState:
 		s := *c
+		s.filtered = slices.Clone(c.filtered)
+		s.opaqueByKey = maps.Clone(c.opaqueByKey)
+		s.keyByOpaque = maps.Clone(c.keyByOpaque)
+		s.sections = c.sections.clone()
 		x.comp = &s
 	case *comboState:
 		s := *c

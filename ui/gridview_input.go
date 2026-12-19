@@ -8,12 +8,15 @@ import (
 
 var errGridItemGone = errors.New("grid cell is no longer in the model")
 
-// collectionItemKey extracts the item's stable key from a built item node ID.
+// collectionItemKey extracts the item's logical key from a built item node ID.
 func (n *node) collectionItemKey(s *listSpec) string {
+	var raw string
 	if s != nil && s.id != "" && len(n.id) > len(s.id)+1 && n.id[len(s.id)] == '/' && strings.HasPrefix(n.id, s.id) {
-		return n.id[len(s.id)+1:]
+		raw = n.id[len(s.id)+1:]
+	} else {
+		raw = n.id[strings.LastIndexByte(n.id, '/')+1:]
 	}
-	return n.id[strings.LastIndexByte(n.id, '/')+1:]
+	return s.keyFromRowID(raw)
 }
 
 // A published cell still names the same item after a live model reorder.

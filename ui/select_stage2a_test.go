@@ -1,0 +1,767 @@
+package ui
+
+import (
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/linuxsong/ambi/agent"
+)
+
+type stage2aItem struct {
+	key      string
+	label    string
+	section  bool
+	disabled bool
+	tags     []string // uncomparable field to verify no value equality is used
+}
+
+func makeStage2aItems(n int) []stage2aItem {
+	items := make([]stage2aItem, n)
+	for i := range n {
+		items[i] = stage2aItem{
+			key:   fmt.Sprintf("k%d", i),
+			label: fmt.Sprintf("Item %04d", i),
+		}
+	}
+	return items
+}
+
+func countRoleOptions(n *node) int {
+	if n == nil || n.isHidden() {
+		return 0
+	}
+	count := 0
+	if n.role == RoleOption {
+		count++
+	}
+	for _, c := range n.children {
+		count += countRoleOptions(c)
+	}
+	return count
+}
+
+func TestSelect10kVirtualization(t *testing.T) {
+	items := makeStage2aItems(10000)
+	model := NewModel(func(it stage2aItem) string { return it.key }, items...)
+	selectedKey := "k0"
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Width(640).Height(640).Padding(12).Child(
+			Select("big", model, func(it stage2aItem) string { return it.label }).
+				SelectedKey(selectedKey).
+				Width(240).
+				Label("Big").
+				OnSelect(func(_ *Cx, key string, _ stage2aItem) { selectedKey = key }),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 640, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	// Closed state omits Options when count > 200.
+	if trig := h.Find("root/big"); trig == nil || trig.Options != nil || trig.HasPopup != "listbox" || trig.Expanded == nil || *trig.Expanded {
+		t.Fatalf("closed 10k select = %+v, want nil Options and collapsed listbox", trig)
+	}
+
+	// Opening builds strictly < 30 RoleOption nodes.
+	must(t, h.Click("root/big"))
+	h.Advance(time.Second)
+	var built int
+	h.do(func() {
+		built = countRoleOptions(h.w.presented.byID.get("root/big/options"))
+	})
+	if built == 0 || built >= 30 {
+		t.Fatalf("10k open RoleOption count = %d, want 1..29", built)
+	}
+	if trig := findAX(presentAX(t, h), "root/big"); trig == nil || trig.ActiveDescendantID == "" {
+		t.Fatalf("10k open trigger AX missing ActiveDescendantID: %+v", trig)
+	}
+
+	// Scrolling to the bottom builds only the trailing window (< 30 RoleOption nodes).
+	must(t, h.Scroll("root/big/options", 1_000_000))
+	var bottomBuilt int
+	hasLast, hasMid := false, false
+	h.do(func() {
+		opts := h.w.presented.byID.get("root/big/options")
+		bottomBuilt = countRoleOptions(opts)
+	})
+	if opts := h.Find("root/big/options"); opts != nil {
+		for _, c := range opts.Children {
+			switch c.Label {
+			case "Item 9999":
+				hasLast = true
+			case "Item 5000":
+				hasMid = true
+			}
+		}
+	}
+	if bottomBuilt == 0 || bottomBuilt >= 30 || !hasLast || hasMid {
+		t.Fatalf("10k bottom window: built=%d hasLast=%v hasMid=%v", bottomBuilt, hasLast, hasMid)
+	}
+
+	// Reopening with a deep selected key scrolls it into view immediately.
+	must(t, h.Press("escape"))
+	update(h, v, func() { selectedKey = "k9000" })
+	must(t, h.Click("root/big"))
+	h.Advance(time.Second)
+	ax := findAX(presentAX(t, h), "root/big")
+	if ax == nil || ax.ActiveDescendantID == "" {
+		t.Fatalf("reopen deep selection missing ActiveDescendantID: %+v", ax)
+	}
+	if active := h.Find(ax.ActiveDescendantID); active == nil || active.Label != "Item 9000" {
+		t.Fatalf("reopen deep active option = %+v, want Item 9000", active)
+	}
+	noErrors(t, h)
+}
+
+func TestSelectSlashDuplicateEmptyAndPrivateOpaqueIDs(t *testing.T) {
+	t.Run("slash-duplicate-empty-strings", func(t *testing.T) {
+		options := []string{"America/New_York", "UTF-8 / BOM", "Dup", "", "Dup"}
+		selKey := "America/New_York"
+		var pickedKeys, pickedItems []string
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Padding(8).Child(
+				SelectStrings("tz", options).SelectedKey(selKey).Width(220).
+					Placeholder("None").
+					OnSelect(func(_ *Cx, key, item string) {
+						selKey = key
+						pickedKeys = append(pickedKeys, key)
+						pickedItems = append(pickedItems, item)
+					}),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
+		defer h.Close()
+
+		if got := h.Find("root/tz").Value; got != "America/New_York" {
+			t.Fatalf("initial value = %q, want America/New_York", got)
+		}
+		must(t, h.Click("root/tz"))
+		opts := h.Find("root/tz/options")
+		if opts == nil || len(opts.Children) != len(options) {
+			t.Fatalf("options = %+v, want %d items", opts, len(options))
+		}
+		seenIDs := make(map[string]bool)
+		for i, c := range opts.Children {
+			seg := c.ID[strings.LastIndexByte(c.ID, '/')+1:]
+			if seg == "" || strings.Contains(seg, "/") || seenIDs[c.ID] {
+				t.Fatalf("invalid/colliding row ID at %d: %q", i, c.ID)
+			}
+			if strings.Contains(seg, "America") || strings.Contains(seg, "BOM") || strings.Contains(seg, "Dup") {
+				t.Fatalf("row ID %q leaked option plaintext", c.ID)
+			}
+			seenIDs[c.ID] = true
+		}
+		// Selecting empty-string entry gives a non-empty key distinct from unselected "".
+		must(t, h.Click(opts.Children[3].ID))
+		if selKey == "" || pickedItems[len(pickedItems)-1] != "" {
+			t.Fatalf("empty option key=%q item=%q, want non-empty key and empty item", selKey, pickedItems[len(pickedItems)-1])
+		}
+		// Selecting second "Dup" gives a distinct occurrence key from first "Dup".
+		must(t, h.Click("root/tz"))
+		opts = h.Find("root/tz/options")
+		must(t, h.Click(opts.Children[2].ID))
+		firstDupKey := selKey
+		must(t, h.Click("root/tz"))
+		opts = h.Find("root/tz/options")
+		must(t, h.Click(opts.Children[4].ID))
+		secondDupKey := selKey
+		if firstDupKey != "Dup" || secondDupKey == firstDupKey || secondDupKey == "" {
+			t.Fatalf("duplicate occurrence keys: first=%q second=%q", firstDupKey, secondDupKey)
+		}
+		if got := pickedKeys[len(pickedKeys)-1]; got != secondDupKey {
+			t.Fatalf("picked key mismatch: %q vs %q", got, secondDupKey)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("private-opaque-ids-zero-leak", func(t *testing.T) {
+		secret := "eu-SECRET-west"
+		model := NewModel(func(s string) string { return s }, secret, "us-SECRET-east")
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Padding(8).Child(
+				Select("region", model, func(s string) string { return s }).
+					SelectedKey(secret).Private().Width(220),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
+		defer h.Close()
+		must(t, h.Click("root/region"))
+		c, rev := agentHello(t, h, agent.CapMutate)
+		obs, err := c.Observe(agent.ObserveParams{})
+		must(t, err)
+		raw, _ := json.Marshal(obs)
+		body := string(raw)
+		for _, needle := range []string{
+			"SECRET",
+			hex.EncodeToString([]byte(secret)),
+			base64.StdEncoding.EncodeToString([]byte(secret)),
+		} {
+			if strings.Contains(body, needle) {
+				t.Fatalf("low-capability observe leaked %q: %s", needle, body)
+			}
+		}
+		opts := obs.Tree.Find("root/region/options")
+		if opts == nil || len(opts.Children) != 2 {
+			t.Fatalf("private options = %+v", opts)
+		}
+		for _, child := range opts.Children {
+			if child.Role != string(RoleOption) || !child.Private {
+				t.Fatalf("private option node = %+v", child)
+			}
+		}
+		_, err = c.Act(agent.ActParams{
+			Rev:    rev,
+			Target: "root/region",
+			Op:     agent.OpSetValue,
+			Value:  json.RawMessage(`"wrong-SECRET-token"`),
+		})
+		if agent.ErrorCode(err) != agent.ErrBadRequest || strings.Contains(err.Error(), "wrong-SECRET-token") {
+			t.Fatalf("private invalid set_value err = %v", err)
+		}
+		noErrors(t, h)
+	})
+}
+
+func TestSelectSectionsAndDisabled(t *testing.T) {
+	items := []stage2aItem{
+		{key: "h1", label: "Fruits", section: true},
+		{key: "a", label: "Apple"},
+		{key: "b", label: "Banana", disabled: true},
+		{key: "h2", label: "EmptyGroup", section: true},
+		{key: "h3", label: "Citrus", section: true},
+		{key: "c", label: "Orange"},
+		{key: "d", label: "Lemon"},
+		{key: "h4", label: "TailEmpty", section: true},
+	}
+	model := NewModel(func(it stage2aItem) string { return it.key }, items...)
+	selectedKey := "a"
+	var picked []string
+	var customEmpty bool
+	v := newView(func(*Cx) Element {
+		s := Select("food", model, func(it stage2aItem) string { return it.label }).
+			SelectedKey(selectedKey).Searchable().Width(220).
+			Sections(func(it stage2aItem, _ int) bool { return it.section }).
+			OptionDisabled(func(it stage2aItem, _ int) bool { return it.disabled }).
+			OnSelect(func(_ *Cx, key string, _ stage2aItem) {
+				selectedKey = key
+				picked = append(picked, key)
+			})
+		if customEmpty {
+			s.EmptyContent(Text("Nothing here").ID("custom-empty"))
+		}
+		return Div().ID("root").Padding(8).Child(s)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 480, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	// Closed typeahead skips headers and disabled items.
+	h.Focus("root/food")
+	must(t, h.Press("b"))
+	if selectedKey != "a" {
+		t.Fatalf("typeahead selected disabled Banana: %q", selectedKey)
+	}
+	h.Advance(2 * time.Second)
+	must(t, h.Press("l"))
+	if selectedKey != "d" {
+		t.Fatalf("typeahead failed to jump to Lemon: %q", selectedKey)
+	}
+
+	// Open and verify RoleHeading, RoleOption Count/Index (4 normal items), and disabled Banana.
+	must(t, h.Press("enter"))
+	h.Advance(time.Second)
+	opts := h.Find("root/food/options")
+	if opts == nil || len(opts.Children) != len(items) {
+		t.Fatalf("options = %+v", opts)
+	}
+	if h0 := opts.Children[0]; h0.Role != string(RoleHeading) || h0.Count != nil || h0.Index != nil || slices.Contains(h0.Actions, agent.OpSelect) {
+		t.Fatalf("section header semantics = %+v", h0)
+	}
+	if opt1 := opts.Children[1]; opt1.Role != string(RoleOption) || opt1.Count == nil || *opt1.Count != 4 || opt1.Index == nil || *opt1.Index != 0 {
+		t.Fatalf("Apple option semantics = %+v", opt1)
+	}
+	if dis := opts.Children[2]; dis.Role != string(RoleOption) || !dis.Disabled || slices.Contains(dis.Actions, agent.OpSelect) {
+		t.Fatalf("disabled Banana semantics = %+v", dis)
+	}
+	// Clicking disabled option does not select or close popup.
+	must(t, h.Click(opts.Children[2].ID))
+	if selectedKey != "d" || h.Find("root/food/options") == nil {
+		t.Fatalf("clicking disabled option mutated state: key=%q", selectedKey)
+	}
+
+	// Keyboard Home/Down skips headers and disabled Banana (Apple -> Orange).
+	must(t, h.Press("home"))
+	if active := h.Find(findAX(presentAX(t, h), "root/food/search").ActiveDescendantID); active == nil || active.Label != "Apple" {
+		t.Fatalf("Home active = %+v, want Apple", active)
+	}
+	must(t, h.Press("down"))
+	if active := h.Find(findAX(presentAX(t, h), "root/food/search").ActiveDescendantID); active == nil || active.Label != "Orange" {
+		t.Fatalf("Down skipped header+disabled failed: active = %+v, want Orange", active)
+	}
+
+	// Filtering hides empty section headers ("Fruits" and "EmptyGroup" and "TailEmpty" disappear).
+	h.Type("lem")
+	opts = h.Find("root/food/options")
+	if opts == nil || len(opts.Children) != 2 || opts.Children[0].Label != "Citrus" || opts.Children[1].Label != "Lemon" {
+		t.Fatalf("filtered sectioned options = %+v, want [Citrus, Lemon]", opts)
+	}
+	// Unmatched search shows default Strings.NoMatches, then custom EmptyContent override.
+	h.Type("zzz")
+	if !slices.Contains(texts(h.Tree()), "No matches") {
+		t.Fatalf("missing default NoMatches: %v", texts(h.Tree()))
+	}
+	update(h, v, func() { customEmpty = true })
+	if !slices.Contains(texts(h.Tree()), "Nothing here") {
+		t.Fatalf("missing custom EmptyContent: %v", texts(h.Tree()))
+	}
+	// Reopen without query and select option via Agent OpSelect to verify opaque row ID resolution.
+	must(t, h.Press("escape"))
+	must(t, h.Press("enter"))
+	h.Advance(time.Second)
+	c, rev := agentHello(t, h, agent.CapInteract)
+	opts = h.Find("root/food/options")
+	if opts == nil || len(opts.Children) < 2 {
+		t.Fatalf("reopened options missing: %+v", opts)
+	}
+	if _, err := c.Act(agent.ActParams{Rev: rev, Target: opts.Children[1].ID, Op: agent.OpSelect}); err != nil {
+		t.Fatalf("Agent OpSelect on opaque option failed: %v", err)
+	}
+	if selectedKey != "a" || h.Find("root/food/options") != nil {
+		t.Fatalf("Agent OpSelect state: key=%q options=%v", selectedKey, h.Find("root/food/options"))
+	}
+	noErrors(t, h)
+}
+
+func TestSelectAPGKeyboardAndSearchFilter(t *testing.T) {
+	t.Run("non-searchable-apg-keys", func(t *testing.T) {
+		options := make([]string, 30)
+		for i := range options {
+			options[i] = fmt.Sprintf("Opt %02d", i)
+		}
+		selKey := "Opt 02"
+		changes := 0
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Padding(8).Child(
+				Button("before", "Before"),
+				SelectStrings("pick", options).SelectedKey(selKey).Width(200).PopupMaxHeight(140).
+					OnSelect(func(_ *Cx, key, _ string) {
+						selKey = key
+						changes++
+					}),
+				Button("after", "After"),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 480, ManualClock: true, verifyIncremental: true})
+		defer h.Close()
+
+		activeLabel := func() string {
+			t.Helper()
+			ax := findAX(presentAX(t, h), "root/pick")
+			if ax == nil || ax.ActiveDescendantID == "" {
+				return ""
+			}
+			n := h.Find(ax.ActiveDescendantID)
+			if n == nil {
+				return ""
+			}
+			return n.Label
+		}
+
+		// Alt+Down opens without committing.
+		h.Focus("root/pick")
+		must(t, h.Press("alt-down"))
+		if h.Find("root/pick/options") == nil || changes != 0 || activeLabel() != "Opt 02" {
+			t.Fatalf("Alt+Down: changes=%d active=%q", changes, activeLabel())
+		}
+		// PageDown, End, Home, PageUp move highlight without committing.
+		must(t, h.Press("pagedown"))
+		if activeLabel() != "Opt 06" || changes != 0 {
+			t.Fatalf("PageDown: active=%q changes=%d", activeLabel(), changes)
+		}
+		must(t, h.Press("end"))
+		if activeLabel() != "Opt 29" || changes != 0 {
+			t.Fatalf("End: active=%q changes=%d", activeLabel(), changes)
+		}
+		must(t, h.Press("home"))
+		if activeLabel() != "Opt 00" || changes != 0 {
+			t.Fatalf("Home: active=%q changes=%d", activeLabel(), changes)
+		}
+		// Space confirms in non-searchable mode and restores trigger focus.
+		must(t, h.Press("down"))
+		must(t, h.Press("space"))
+		if selKey != "Opt 01" || changes != 1 || h.Find("root/pick/options") != nil || h.Focused() != "root/pick" {
+			t.Fatalf("Space confirm: key=%q changes=%d focus=%q", selKey, changes, h.Focused())
+		}
+		// Closed Up opens on previous option without committing; Escape cancels.
+		must(t, h.Press("up"))
+		if activeLabel() != "Opt 00" || changes != 1 {
+			t.Fatalf("closed Up: active=%q changes=%d", activeLabel(), changes)
+		}
+		must(t, h.Press("escape"))
+		if selKey != "Opt 01" || changes != 1 || h.Find("root/pick/options") != nil || h.Focused() != "root/pick" {
+			t.Fatalf("Escape cancel: key=%q changes=%d focus=%q", selKey, changes, h.Focused())
+		}
+		// Tab and Shift+Tab close and advance focus.
+		must(t, h.Press("enter"))
+		must(t, h.Press("tab"))
+		if h.Focused() != "root/after" || h.Find("root/pick/options") != nil {
+			t.Fatalf("Tab: focused=%q", h.Focused())
+		}
+		h.Focus("root/pick")
+		must(t, h.Press("enter"))
+		must(t, h.Press("shift-tab"))
+		if h.Focused() != "root/before" || h.Find("root/pick/options") != nil {
+			t.Fatalf("Shift+Tab: focused=%q", h.Focused())
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("custom-match-external-search-and-filter-model", func(t *testing.T) {
+		source := NewModel(func(it stage2aItem) string { return it.key },
+			stage2aItem{key: "go", label: "Go Lang"},
+			stage2aItem{key: "rs", label: "Rust Lang"},
+			stage2aItem{key: "py", label: "Python"},
+		)
+		var qVal Value[string]
+		filtered := FilterModel(source, func(at ReadContext, it stage2aItem) bool {
+			q := strings.ToLower(qVal.Get(at))
+			return q == "" || strings.Contains(strings.ToLower(it.label), q)
+		})
+		var seenQueries []string
+		var externalCalls []string
+		useExternal := false
+		matchCalls := 0
+		v := newView(func(*Cx) Element {
+			s := Select("lang", filtered, func(it stage2aItem) string { return it.label }).
+				Searchable().Width(200).
+				Match(func(it stage2aItem, q string) bool {
+					matchCalls++
+					return strings.HasPrefix(strings.ToLower(it.label), strings.ToLower(q))
+				}).
+				OptionContent(func(_ *Cx, it stage2aItem, st OptionState) Element {
+					seenQueries = append(seenQueries, st.Query)
+					return Text(it.label)
+				})
+			if useExternal {
+				s.OnSearchChange(func(_ *Cx, q string) {
+					externalCalls = append(externalCalls, q)
+					qVal.Set(q)
+				})
+			}
+			return Div().ID("root").Padding(8).Child(s)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
+		defer h.Close()
+
+		// Built-in custom Match (prefix only: "lang" matches none) + OptionState.Query.
+		must(t, h.Click("root/lang"))
+		h.Type("ru")
+		if opts := h.Find("root/lang/options"); opts == nil || len(opts.Children) != 1 || opts.Children[0].Label != "Rust Lang" {
+			t.Fatalf("custom prefix match = %+v", opts)
+		}
+		if !slices.Contains(seenQueries, "ru") {
+			t.Fatalf("OptionState.Query missing 'ru': %v", seenQueries)
+		}
+		must(t, h.Press("escape"))
+
+		// External OnSearchChange mode disables built-in Match and drives FilterModel.
+		update(h, v, func() { useExternal = true })
+		must(t, h.Click("root/lang"))
+		matchBefore := matchCalls
+		h.Type("lang")
+		if matchCalls != matchBefore {
+			t.Fatalf("external OnSearchChange still invoked built-in Match (%d -> %d)", matchBefore, matchCalls)
+		}
+		if opts := h.Find("root/lang/options"); opts == nil || len(opts.Children) != 2 {
+			t.Fatalf("FilterModel external search options = %+v, want 2 ('Go Lang', 'Rust Lang')", opts)
+		}
+		if len(externalCalls) == 0 || externalCalls[len(externalCalls)-1] != "lang" {
+			t.Fatalf("externalCalls = %v", externalCalls)
+		}
+		noErrors(t, h)
+	})
+}
+
+func TestSelectExtrasClearableAndAgent(t *testing.T) {
+	t.Run("clearable-open-exempt-from-suppress-and-extras", func(t *testing.T) {
+		items := []stage2aItem{
+			{key: "a", label: "Alpha", tags: []string{"t1"}},
+			{key: "b", label: "Beta", tags: []string{"t2"}},
+		}
+		selKey := "a"
+		clears := 0
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Padding(8).Child(
+				Select("pick", Slice(items, func(it stage2aItem) string { return it.key }), func(it stage2aItem) string { return it.label }).
+					SelectedKey(selKey).
+					Placeholder("Choose one").
+					Clearable(true).
+					PopupMinWidth(320).
+					EstimatedRowHeight(36).
+					Loading(true).
+					Width(160).
+					OnSelect(func(_ *Cx, key string, _ stage2aItem) {
+						selKey = key
+						if key == "" {
+							clears++
+						}
+					}),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 480, Height: 400, verifyIncremental: true})
+		defer h.Close()
+
+		// Open popup, verify PopupMinWidth and click Clear button without suppressPress swallowing it.
+		must(t, h.Click("root/pick"))
+		if opts := h.Find("root/pick/options"); opts == nil || opts.Bounds[2] < 318 {
+			t.Fatalf("PopupMinWidth not applied: %+v", opts)
+		}
+		must(t, h.Click("root/pick/clear"))
+		if selKey != "" || clears != 1 || h.Find("root/pick/options") != nil {
+			t.Fatalf("open clear button failed: key=%q clears=%d options=%v", selKey, clears, h.Find("root/pick/options"))
+		}
+		if h.Find("root/pick").Placeholder != "Choose one" || h.Find("root/pick").Value != "" {
+			t.Fatalf("placeholder missing after clear: value=%q placeholder=%q", h.Find("root/pick").Value, h.Find("root/pick").Placeholder)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("agent-set-value-and-options-cap", func(t *testing.T) {
+		items200 := makeStage2aItems(200)
+		items201 := makeStage2aItems(201)
+		selKey := "k0"
+		clears := 0
+		clearable := false
+		use201 := false
+		withHeader := false
+		v := newView(func(*Cx) Element {
+			list := items200
+			if use201 {
+				list = items201
+			}
+			el := Select("pick", Slice(list, func(it stage2aItem) string { return it.key }), func(it stage2aItem) string { return it.label }).
+				SelectedKey(selKey).
+				Clearable(clearable).
+				OptionDisabled(func(it stage2aItem, _ int) bool { return it.key == "k1" }).
+				OnSelect(func(_ *Cx, key string, _ stage2aItem) {
+					selKey = key
+					if key == "" {
+						clears++
+					}
+				})
+			if withHeader {
+				el.Sections(func(_ stage2aItem, i int) bool { return i == 0 })
+			}
+			return Div().ID("root").Padding(8).Child(el)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
+		defer h.Close()
+		if got := len(h.Find("root/pick").Options); got != 200 {
+			t.Fatalf("200 items Options len = %d, want 200", got)
+		}
+		// Sectioned: 199 normal items + 1 header fits within cap.
+		update(h, v, func() { withHeader = true })
+		if got := len(h.Find("root/pick").Options); got != 199 {
+			t.Fatalf("sectioned 199 options len = %d, want 199", got)
+		}
+		update(h, v, func() { withHeader = false; use201 = true })
+		if got := h.Find("root/pick").Options; got != nil {
+			t.Fatalf("201 items Options len = %d, want nil", len(got))
+		}
+		c, rev := agentHello(t, h, agent.CapMutate)
+		// Exact key works even when Options is truncated (> 200).
+		_, err := c.Act(agent.ActParams{Rev: rev, Target: "root/pick", Op: agent.OpSetValue, Value: json.RawMessage(`"k199"`)})
+		must(t, err)
+		if selKey != "k199" {
+			t.Fatalf("set_value by key failed: %q", selKey)
+		}
+		rev = h.Rev()
+		// Exact label works beyond 200.
+		_, err = c.Act(agent.ActParams{Rev: rev, Target: "root/pick", Op: agent.OpSetValue, Value: json.RawMessage(`"Item 0200"`)})
+		must(t, err)
+		if selKey != "k200" {
+			t.Fatalf("set_value by label failed: %q", selKey)
+		}
+		rev = h.Rev()
+		// Disabled option returns ErrDisabled.
+		if _, err := c.Act(agent.ActParams{Rev: rev, Target: "root/pick", Op: agent.OpSetValue, Value: json.RawMessage(`"k1"`)}); agent.ErrorCode(err) != agent.ErrDisabled {
+			t.Fatalf("disabled set_value err = %v, want ErrDisabled", err)
+		}
+		// Empty string rejects when Clearable(false), clears when Clearable(true).
+		if _, err := c.Act(agent.ActParams{Rev: rev, Target: "root/pick", Op: agent.OpSetValue, Value: json.RawMessage(`""`)}); agent.ErrorCode(err) != agent.ErrBadRequest {
+			t.Fatalf("non-clearable empty set_value err = %v, want ErrBadRequest", err)
+		}
+		update(h, v, func() { clearable = true })
+		rev = h.Rev()
+		_, err = c.Act(agent.ActParams{Rev: rev, Target: "root/pick", Op: agent.OpSetValue, Value: json.RawMessage(`""`)})
+		must(t, err)
+		if selKey != "" || clears != 1 {
+			t.Fatalf("clearable empty set_value: key=%q clears=%d", selKey, clears)
+		}
+		// Idempotent second clear does not invoke OnSelect again.
+		rev = h.Rev()
+		_, err = c.Act(agent.ActParams{Rev: rev, Target: "root/pick", Op: agent.OpSetValue, Value: json.RawMessage(`""`)})
+		must(t, err)
+		if clears != 1 {
+			t.Fatalf("idempotent clear fired OnSelect twice: %d", clears)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("zero-extra-alloc-and-struct-sizes", func(t *testing.T) {
+		el := SelectStrings("s", []string{"A"})
+		if el.extra != nil {
+			t.Fatal("default SelectStrings allocated selectExtra")
+		}
+		if unsafe.Sizeof(uintptr(0)) == 8 && !frameMetricsEnabled {
+			if got := unsafe.Sizeof(SelectElement[string]{}); got > 600 {
+				t.Fatalf("SelectElement[string] size = %d, want <= 600", got)
+			}
+			if got := unsafe.Sizeof(listSpec{}); got != 240 {
+				t.Fatalf("listSpec size = %d, want 240", got)
+			}
+		}
+	})
+
+	t.Run("observable-model-reactivity-and-on-dismiss-recheck", func(t *testing.T) {
+		items := makeStage2aItems(250) // > 200 so closed state only tracks len + selectedKey
+		model := NewModel(func(it stage2aItem) string { return it.key }, items...)
+		selKey := "k5"
+		renders := 0
+		var trigRef Ref
+		showPop := false
+		v := newView(func(cx *Cx) Element {
+			if !cx.w.verifying() && !cx.w.rechecking {
+				renders++
+			}
+			root := Div().ID("root").Padding(8).Child(
+				Button("pop-trig", "Pop").Ref(&trigRef),
+				Select("big", model, func(it stage2aItem) string { return it.label }).
+					SelectedKey(selKey).Width(200).
+					OnSelect(func(_ *Cx, key string, _ stage2aItem) { selKey = key }),
+			)
+			if showPop {
+				root.Child(Popover("pop").Label("Info").Trigger(&trigRef).
+					OnDismiss(func(*Cx) {
+						showPop = false
+						// Mutate model during OnDismiss to verify live re-check cancels OpSetValue.
+						if idx := model.IndexOf("k10"); idx >= 0 {
+							model.Remove(idx, 1)
+						}
+					}).Content(Text("hi")))
+			}
+			return root
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400})
+		defer h.Close()
+
+		// Updating an unrelated row while closed (> 200 items) does not rerender the view.
+		before := renders
+		h.do(func() { model.Set(20, stage2aItem{key: "k20", label: "Changed 20"}) })
+		h.Settle()
+		if renders != before {
+			t.Fatalf("closed 250-item Select rerendered on unrelated row update: %d -> %d", before, renders)
+		}
+		// Updating the selected row rerenders and refreshes semantic Value.
+		h.do(func() { model.Set(5, stage2aItem{key: "k5", label: "Renamed 5"}) })
+		h.Settle()
+		if got := h.Find("root/big").Value; got != "Renamed 5" {
+			t.Fatalf("selected row update not reflected: value=%q", got)
+		}
+		// Removing the target row inside OnDismiss cancels Agent OpSetValue with ErrNotFound.
+		update(h, v, func() { showPop = true })
+		c, rev := agentHello(t, h, agent.CapMutate)
+		if _, err := c.Act(agent.ActParams{Rev: rev, Target: "root/big", Op: agent.OpSetValue, Value: json.RawMessage(`"k10"`)}); agent.ErrorCode(err) != agent.ErrNotFound {
+			t.Fatalf("OnDismiss removed target OpSetValue err = %v, want ErrNotFound", err)
+		}
+		if selKey != "k5" {
+			t.Fatalf("canceled OpSetValue mutated selKey to %q", selKey)
+		}
+		noErrors(t, h)
+	})
+}
+
+func BenchmarkSelect10kOpen(b *testing.B) {
+	items := makeStage2aItems(10000)
+	model := NewModel(func(it stage2aItem) string { return it.key }, items...)
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Width(640).Height(640).Padding(12).Child(
+			Select("big", model, func(it stage2aItem) string { return it.label }).
+				SelectedKey("k0").Width(240),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 640, ManualClock: true})
+	defer h.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := h.Click("root/big"); err != nil {
+			b.Fatal(err)
+		}
+		h.Press("escape")
+	}
+}
+
+func BenchmarkSelect10kScroll(b *testing.B) {
+	items := makeStage2aItems(10000)
+	model := NewModel(func(it stage2aItem) string { return it.key }, items...)
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Width(640).Height(640).Padding(12).Child(
+			Select("big", model, func(it stage2aItem) string { return it.label }).
+				SelectedKey("k0").Width(240),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 640, ManualClock: true})
+	defer h.Close()
+	if err := h.Click("root/big"); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	step := float32(280)
+	for b.Loop() {
+		if err := h.Scroll("root/big/options", step); err != nil {
+			b.Fatal(err)
+		}
+		step = -step
+	}
+}
+
+func BenchmarkSelect10kFilter(b *testing.B) {
+	items := makeStage2aItems(10000)
+	model := NewModel(func(it stage2aItem) string { return it.key }, items...)
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Width(640).Height(640).Padding(12).Child(
+			Select("big", model, func(it stage2aItem) string { return it.label }).
+				SelectedKey("k0").Searchable().Width(240),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 640, ManualClock: true})
+	defer h.Close()
+	if err := h.Click("root/big"); err != nil {
+		b.Fatal(err)
+	}
+	queries := []string{"99", "123", "50", "Item", "9999"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	i := 0
+	for b.Loop() {
+		q := queries[i%len(queries)]
+		i++
+		h.do(func() {
+			if st := h.w.states["root/big"]; st != nil {
+				if ss, ok := st.comp.(*selectState); ok {
+					ss.query = q
+					ss.activeKey = ""
+				}
+			}
+			h.w.invalidate(v)
+		})
+		h.Settle()
+	}
+}

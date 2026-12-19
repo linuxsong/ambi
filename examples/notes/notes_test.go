@@ -205,7 +205,11 @@ func TestNotesSplitterAndTheme(t *testing.T) {
 		t.Fatalf("sidebar %v -> %v", before, got)
 	}
 	must(t, w.Click("notes/editor/theme"))
-	must(t, w.Click("notes/editor/theme/options/opt1"))
+	themeOpts := w.Find("notes/editor/theme/options")
+	if themeOpts == nil || len(themeOpts.Children) < 2 {
+		t.Fatalf("theme options missing: %+v", themeOpts)
+	}
+	must(t, w.Click(themeOpts.Children[1].ID))
 	if n.theme != 1 || w.Find("notes/editor/theme").Value != "Dark" {
 		t.Fatal("theme not switched")
 	}

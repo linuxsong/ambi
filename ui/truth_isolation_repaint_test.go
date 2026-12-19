@@ -739,7 +739,7 @@ func TestDelayedLayerPaintStylesRejectsUpdatedComponentOutput(t *testing.T) {
 							viewRenders++
 						}
 						return Div().ID("root").Column().AlignItems(Start).Child(
-							Select("helper", []string{"x"}, 0).Width(120).ValueContent(func(cx *Cx, _ int, _ OptionState) Element {
+							SelectStrings("helper", []string{"x"}).SelectedKey("x").Width(120).ValueContent(func(cx *Cx, _ []string) Element {
 								lastVer = ver.Get(cx)
 								return Text("x")
 							}),
@@ -3555,9 +3555,9 @@ func TestLocalContentCallbackNestedForEachUpdates(t *testing.T) {
 
 					root := newView(func(cx *Cx) Element {
 						tag := hostTag.Get(cx)
-						sel := Select("sel", []string{"One", "Two"}, 0).Width(240).
-							OptionContent(func(cx *Cx, i int, _ OptionState) Element {
-								if !withValueContent && i == 0 {
+						sel := SelectStrings("sel", []string{"One", "Two"}).SelectedKey("One").Width(240).
+							OptionContent(func(cx *Cx, item string, _ OptionState) Element {
+								if !withValueContent && item == "One" {
 									lastValVer = ver.Get(cx)
 									return Div().ID("opt-wrap").Row().AlignItems(Center).Gap(4).Child(
 										ForEach(innerItems, func(_ *Cx, k string) Element {
@@ -3566,7 +3566,7 @@ func TestLocalContentCallbackNestedForEachUpdates(t *testing.T) {
 										triggerPop,
 									)
 								}
-								if i == 0 {
+								if item == "One" {
 									lastOptVer = optVer.Get(cx)
 									return Div().ID("opt-wrap").Row().AlignItems(Center).Gap(4).Child(
 										ForEach(innerItems, func(_ *Cx, k string) Element {
@@ -3578,7 +3578,7 @@ func TestLocalContentCallbackNestedForEachUpdates(t *testing.T) {
 								return Text("Two")
 							})
 						if withValueContent {
-							sel.ValueContent(func(cx *Cx, _ int, _ OptionState) Element {
+							sel.ValueContent(func(cx *Cx, _ []string) Element {
 								lastValVer = ver.Get(cx)
 								return Div().ID("val-wrap").Row().AlignItems(Center).Gap(4).Child(
 									ForEach(innerItems, func(_ *Cx, k string) Element {
@@ -3639,12 +3639,17 @@ func TestLocalContentCallbackNestedForEachUpdates(t *testing.T) {
 					optCalls = nil
 					h.Click("root/sel")
 					noErrors(t, h)
-					optFeID := "root/sel/options/opt0/opt-wrap/fe/item/lbl"
+					opts := h.Find("root/sel/options")
+					if opts == nil || len(opts.Children) == 0 {
+						t.Fatal("missing options")
+					}
+					optRowID := opts.Children[0].ID
+					optFeID := optRowID + "/opt-wrap/fe/item/lbl"
 					if withValueContent {
 						if n := truthFindNode(h, optFeID); n == nil || n.text != "opt:t2:item" {
 							t.Fatalf("dropdown OptionContent ForEach node = %+v, want opt:t2:item", n)
 						}
-						optPopID := "root/sel/options/opt0/opt-wrap/opt-pop"
+						optPopID := optRowID + "/opt-wrap/opt-pop"
 						h.do(func() {
 							h.w.state(optPopID).setHovered(true)
 							h.w.markPaintState(optPopID)
@@ -4538,8 +4543,8 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		hoverCalls := 0
 		root := newView(func(cx *Cx) Element {
 			return Div().ID("root").Column().Child(
-				Select("sel", []string{"one"}, -1).
-					ValueContent(func(*Cx, int, OptionState) Element {
+				SelectStrings("sel", []string{"one"}).
+					ValueContent(func(*Cx, []string) Element {
 						valCalls++
 						return Text("custom")
 					}).
@@ -4574,12 +4579,12 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		hoverCalls := 0
 		root := newView(func(cx *Cx) Element {
 			return Div().ID("root").Column().Child(
-				Select("sel", []string{"one", "two"}, 0).
-					ValueContent(func(cx *Cx, i int, _ OptionState) Element {
+				SelectStrings("sel", []string{"one", "two"}).SelectedKey("one").
+					ValueContent(func(cx *Cx, selected []string) Element {
 						if !cx.w.verifying() && !cx.w.rechecking {
 							valCalls++
 						}
-						return Text(fmt.Sprintf("pick:%d", i)).ID("val-lbl")
+						return Text("pick:" + selected[0]).ID("val-lbl")
 					}).
 					HoverStyle(func(s *Style) {
 						hoverCalls++
@@ -4613,13 +4618,13 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		root := newView(func(cx *Cx) Element {
 			tStr := tag.Get(cx)
 			return Div().ID("root").Column().Child(
-				Select("sel", []string{"alpha", "beta"}, 0).
-					OptionContent(func(_ *Cx, i int, st OptionState) Element {
+				SelectStrings("sel", []string{"alpha", "beta"}).SelectedKey("alpha").
+					OptionContent(func(_ *Cx, item string, st OptionState) Element {
 						bg := RGB(0x223344)
 						if st.Highlighted {
 							bg = RGB(0x556677)
 						}
-						return Div().ID(fmt.Sprintf("opt-%d", i)).Background(bg).Child(Text(tStr + ":" + []string{"alpha", "beta"}[i]))
+						return Div().ID("opt-" + item).Background(bg).Child(Text(tStr + ":" + item))
 					}),
 			)
 		})
@@ -4630,13 +4635,18 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 		noErrors(t, h)
-		if n := truthFindAnyNode(h, "root/sel/options/opt0/opt-0"); n == nil || len(n.children) == 0 || n.children[0].text != "v1:alpha" {
+		opts := h.Find("root/sel/options")
+		if opts == nil || len(opts.Children) == 0 {
+			t.Fatal("missing options")
+		}
+		rowID := opts.Children[0].ID + "/opt-alpha"
+		if n := truthFindAnyNode(h, rowID); n == nil || len(n.children) == 0 || n.children[0].text != "v1:alpha" {
 			t.Fatalf("option 0 initial = %+v", n)
 		}
 		h.do(func() { tag.Set("v2") })
 		h.Settle()
 		noErrors(t, h)
-		if n := truthFindAnyNode(h, "root/sel/options/opt0/opt-0"); n == nil || len(n.children) == 0 || n.children[0].text != "v2:alpha" {
+		if n := truthFindAnyNode(h, rowID); n == nil || len(n.children) == 0 || n.children[0].text != "v2:alpha" {
 			t.Fatalf("option 0 updated = %+v, want v2:alpha", n)
 		}
 	})

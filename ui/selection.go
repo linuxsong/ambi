@@ -204,6 +204,10 @@ func (s *listSpec) isHeaderRow(i int) bool {
 	return s.isHeader != nil && i >= 0 && i < s.n && s.isHeader(i)
 }
 
+func (s *listSpec) isSelectableRow(i int) bool {
+	return i >= 0 && i < s.n && !s.isHeaderRow(i) && !s.isRowDisabled(i)
+}
+
 func (s *listSpec) count() int {
 	if s.isHeader != nil {
 		return s.itemCount
@@ -305,7 +309,7 @@ func (s *listSpec) cursor() int {
 // click selects row i as a click with the current modifiers does.
 func (s *listSpec) click(cx *Cx, i int) {
 	s = s.liveInput()
-	if i < 0 || i >= s.n || s.isHeaderRow(i) || s.isRowDisabled(i) {
+	if !s.isSelectableRow(i) {
 		return
 	}
 	if s.multi == nil {
@@ -328,7 +332,7 @@ func (s *listSpec) click(cx *Cx, i int) {
 // selection by mode.
 func (s *listSpec) moveTo(cx *Cx, i int, mode pickMode) {
 	s = s.liveInput()
-	if i < 0 || i >= s.n || s.isHeaderRow(i) || s.isRowDisabled(i) {
+	if !s.isSelectableRow(i) {
 		return
 	}
 	if s.multi == nil {
@@ -427,7 +431,7 @@ func (s *listSpec) selectAll(cx *Cx) {
 // select and deselect); nothing happens when it is already so.
 func (s *listSpec) setSelected(cx *Cx, i int, on bool) {
 	s = s.liveInput()
-	if i < 0 || i >= s.n || s.isHeaderRow(i) || s.isRowDisabled(i) {
+	if !s.isSelectableRow(i) {
 		return
 	}
 	m, key := s.multi, s.key(i)

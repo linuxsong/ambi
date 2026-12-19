@@ -520,6 +520,9 @@ func (s *semBuilder) control(n *node) *agent.Node {
 		// A label made of private text is private itself.
 		sn.Label, sn.Private = s.collectText(n)
 	}
+	if n.sel != nil && n.sel.placeholder != "" {
+		sn.Placeholder = n.sel.placeholder
+	}
 	if n.kind == kindTextField {
 		if n.tf.secure {
 			sn.Value, sn.Secure = "", true // for every session and accessibility

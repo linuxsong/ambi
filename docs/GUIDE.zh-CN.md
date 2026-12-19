@@ -1481,9 +1481,9 @@ ui.Image(avatar).Size(48).Radius(24).Fit(ui.FitCover).Label("Ada") // 圆形头�
 ui.Icon(ui.IconSearch).FontSize(16).TextColor(th.TextMuted)  // 内置矢量图标：大小取 FontSize，颜色取 TextColor；状态图标另有 IconInfo / IconWarning / IconError / IconCheck
 ui.Div().Background(th.Surface).Radius(10).Shadow(ui.BoxShadow{Offset: ui.Point{Y: 4}, Blur: 12, Color: ui.RGBA(0x000000, 0.16)}) // 卡片阴影（Shadow(ui.BoxShadow{}) 显式清除）
 ui.Div().Radius(12).OverflowHidden().Child(…)                // 圆角裁剪子元素
-ui.Select("size", []string{"S", "M", "L"}, v.size).OnChange(func(cx *ui.Cx, i int) { v.size = i }) // 语义 combobox，expanded 表示打开
-ui.Select("country", countries, v.country).Searchable().OnChange(…) // 长列表：打开时顶部有搜索框（country/search，拿到焦点），
-// 输入按“包含、忽略大小写”过滤选项（匹配部分加粗，没有时显示 "No matches"），↑/↓ 移动高亮，Enter 或点击选择，Esc 关闭，
+ui.SelectStrings("size", []string{"S", "M", "L"}).SelectedKey(v.size).OnSelect(func(cx *ui.Cx, key, item string) { v.size = key }) // 语义 combobox，弹层为虚拟化 RoleListBox/RoleOption，expanded 表示打开
+ui.Select("country", countryModel, func(c Country) string { return c.Name }).SelectedKey(v.country).Searchable().OnSelect(…) // 泛型虚拟化长列表：打开时顶部有搜索框（country/search，拿到焦点），
+// 输入按“包含、忽略大小写”过滤选项（匹配部分加粗，空结果默认显示 "No matches"，无命中分组自动隐藏标题），↑/↓/Home/End/PageUp/PageDown 移动高亮，Enter/Space 或点击选择，Esc 关闭，
 // Tab 关闭并移到下一个元素；之后焦点回到下拉框。关闭时按字母仍直接选择（不打开搜索）
 ui.Button("help", "?").Tooltip("Shows help")                // 有名称时提示是语义 description；没有名称（只有图标）时是名称
 ui.Div().ID("swatch").Child(ui.Anchored(card).OnDismiss(func(cx *ui.Cx) { v.open = false })) // 自己画的浮层（菜单用下面的组件）

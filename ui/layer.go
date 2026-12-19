@@ -623,9 +623,28 @@ func (f *frame) layerPress(l, hit *node) (dismiss, onTrigger bool) {
 		return false, false
 	}
 	if trigger := f.layerTrigger(a); trigger != nil {
-		return true, f.contains(trigger, hit)
+		onTrigger := f.contains(trigger, hit)
+		if onTrigger && f.selectTriggerAction(trigger, hit) {
+			return false, false
+		}
+		return true, onTrigger
 	}
 	return a.at != nil || a.anchorRect != nil || a.sheetEdge != 0 || !f.contains(f.parent(l), hit), false
+}
+
+// selectTriggerAction reports whether hit (known to be inside trigger) lands
+// on an interactive sub-control inside a Select trigger (such as the clear
+// button) so layer dismissal does not suppress its click handler.
+func (f *frame) selectTriggerAction(trigger, hit *node) bool {
+	if trigger == nil || trigger.sel == nil || hit == nil || hit == trigger {
+		return false
+	}
+	for p := hit; p != nil && p != trigger; p = f.parent(p) {
+		if p.activatable() {
+			return true
+		}
+	}
+	return false
 }
 
 // pressDismissesLayer reports, without side effects, whether a pointer

@@ -225,7 +225,8 @@ func TestDiscreteInputPatchedControlsAndClosure(t *testing.T) {
 						checked = on
 						cbCalls = append(cbCalls, on)
 					}),
-					Select("sel", []string{"Zero", "One", "Two"}, sel).OnChange(func(_ *Cx, i int) {
+					SelectStrings("sel", []string{"Zero", "One", "Two"}).SelectedKey([]string{"Zero", "One", "Two"}[sel]).OnSelect(func(_ *Cx, _ string, item string) {
+						i := slices.Index([]string{"Zero", "One", "Two"}, item)
 						sel = i
 						selCalls = append(selCalls, i)
 					}),
@@ -2124,8 +2125,8 @@ func (c *discreteTable3SelectListComp) Build(cx *Cx) Element {
 		log.selBuilds++
 	}
 	return Div().Column().Gap(4).Child(
-		Select("sel", []string{"Zero", "One", "Two"}, c.Selected).OnChange(func(_ *Cx, i int) {
-			log.selCalls = append(log.selCalls, i)
+		SelectStrings("sel", []string{"Zero", "One", "Two"}).SelectedKey([]string{"Zero", "One", "Two"}[c.Selected]).OnSelect(func(_ *Cx, _ string, item string) {
+			log.selCalls = append(log.selCalls, slices.Index([]string{"Zero", "One", "Two"}, item))
 		}),
 		List("list", Slice([]string{"i0", "i1", "i2"}, func(s string) string { return s }), func(_ *Cx, s string, _ int) Element {
 			return Text(s)
@@ -2161,11 +2162,11 @@ func TestDiscreteInputTable3ObservedRejectedMutations(t *testing.T) {
 						Button("tb", "Mute").Checked(false).OnToggle(func(_ *Cx, b bool) {
 							tbCalls = append(tbCalls, b)
 						}),
-						Select("sel", []string{"Zero", "One", "Two"}, 0).OnChange(func(_ *Cx, i int) {
-							selCalls = append(selCalls, i)
+						SelectStrings("sel", []string{"Zero", "One", "Two"}).SelectedKey("Zero").OnSelect(func(_ *Cx, _ string, item string) {
+							selCalls = append(selCalls, slices.Index([]string{"Zero", "One", "Two"}, item))
 						}),
-						Select("ta", []string{"apple", "apricot", "cherry"}, 0).OnChange(func(_ *Cx, i int) {
-							taCalls = append(taCalls, i)
+						SelectStrings("ta", []string{"apple", "apricot", "cherry"}).SelectedKey("apple").OnSelect(func(_ *Cx, _ string, item string) {
+							taCalls = append(taCalls, slices.Index([]string{"apple", "apricot", "cherry"}, item))
 						}),
 					),
 					Div().ID("c2").Column().Gap(4).Width(218).Child(

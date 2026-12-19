@@ -604,8 +604,8 @@ type ListElement[T any] struct {
 	stick       bool
 	focusable   bool
 	tableRows   bool // this List owns the vertical axis of its Table
-	popupMode bool // rendered in an overlay without stealing focus
-	popup     *popupListSpec
+	popupMode   bool // rendered in an overlay without stealing focus
+	popup       *popupListSpec
 	// layoutKey changes when the row layout changes without the list
 	// width changing (a table's column widths): measured heights are
 	// dropped then.
@@ -835,10 +835,10 @@ type listSpec struct {
 	itemCount   int
 	// cursorRow is the keyboard cursor for multiple selection or navigation
 	// without selection. Paint rings the row if it is built.
-	cursorRow  int
-	id    string // full list ID and rows per page, set by the build
-	page  int
-	popup *popupListSpec
+	cursorRow int
+	id        string // full list ID and rows per page, set by the build
+	page      int
+	popup     *popupListSpec
 	// heightChanged is set when measurement updated the prefixes after
 	// this pass's row boxes were placed.
 	heightChanged bool
@@ -864,19 +864,19 @@ func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 		n = verifyPureValue(b.w, "List length:"+joinID(scope, l.id), m.Len)
 	}
 	spec := &listSpec{
-		n:          n,
-		model:      m,
-		key:        func(i int) string { return m.Key(i) }, // m may be nil (no rows)
-		row:        func(cx *Cx, i int) Element { return row(cx, m.Item(i), i) },
-		rowH:       rowH,
-		est:        l.est,
-		layoutKey:  l.layoutKey,
-		src:        l,
-		selected:   l.selected,
-		activate:   l.onActivate,
-		tree:       l.tree,
-		isHeader:   l.isHeader,
-		cursorRow:  -1,
+		n:         n,
+		model:     m,
+		key:       func(i int) string { return m.Key(i) }, // m may be nil (no rows)
+		row:       func(cx *Cx, i int) Element { return row(cx, m.Item(i), i) },
+		rowH:      rowH,
+		est:       l.est,
+		layoutKey: l.layoutKey,
+		src:       l,
+		selected:  l.selected,
+		activate:  l.onActivate,
+		tree:      l.tree,
+		isHeader:  l.isHeader,
+		cursorRow: -1,
 		tableRows: l.tableRows,
 		popup:     l.popup,
 		popupMode: l.popupMode,

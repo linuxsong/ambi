@@ -1112,7 +1112,8 @@ func (n *node) staticSetValueError() string {
 type nodeValue struct {
 	text   string
 	number float64
-	option int
+	key    string
+	clear  bool
 }
 
 // parseNodeValue validates built-in formats without dismissing a layer or
@@ -1134,10 +1135,17 @@ func (n *node) parseNodeValue(v string) (nodeValue, *agent.Error) {
 		}
 		value.number = f
 	case n.sel != nil:
-		value.option = slices.Index(n.sel.options, v)
-		if value.option < 0 {
+		key, clearSel, errCode := n.sel.resolve(v)
+		if errCode == "disabled" {
+			return value, &agent.Error{Code: agent.ErrDisabled, Message: "option is disabled on " + n.id}
+		}
+		if errCode != "" {
+			if n.private {
+				return value, &agent.Error{Code: agent.ErrBadRequest, Message: "value is not a valid option of " + n.id}
+			}
 			return value, &agent.Error{Code: agent.ErrBadRequest, Message: fmt.Sprintf("%q is not an option of %s", v, n.id)}
 		}
+		value.key, value.clear = key, clearSel
 	}
 	return value, nil
 }
@@ -1176,11 +1184,23 @@ func (w *windowRuntime) applyNodeValue(n *node, value nodeValue) *agent.Error {
 		return nil
 	}
 	if n.sel != nil {
+		if w.closed {
+			return &agent.Error{Code: agent.ErrNotFound, Message: "no presented window"}
+		}
 		if n.sel.close != nil {
 			n.sel.close()
 		}
-		if n.sel.onChange != nil {
-			n.sel.onChange(w.nodeContext(n), value.option)
+		if n.sel.apply != nil {
+			if ok, errCode := n.sel.apply(w.nodeContext(n), value.key, value.clear); !ok {
+				switch errCode {
+				case "disabled":
+					return &agent.Error{Code: agent.ErrDisabled, Message: "option is disabled on " + n.id}
+				case "not_found":
+					return &agent.Error{Code: agent.ErrNotFound, Message: "option is no longer available"}
+				default:
+					return &agent.Error{Code: agent.ErrBadRequest, Message: "value is not a valid option of " + n.id}
+				}
+			}
 		}
 		w.afterHandler(n.owner, causeAgent, n.id)
 		return nil

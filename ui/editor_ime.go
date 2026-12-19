@@ -235,6 +235,7 @@ func (w *windowRuntime) replaceTextBody(start, end int, s string) {
 	if ed == nil || w.composing || n.tf.readOnly {
 		return
 	}
+	w.bumpKillSeq()
 	t := ed.text
 	if start < 0 || end < start || end > len(t) || runeFloor(t, start) != start || runeFloor(t, end) != end {
 		return
@@ -276,6 +277,7 @@ func (w *windowRuntime) selectTextBody(start, end int) {
 	if ed == nil || w.composing {
 		return
 	}
+	w.bumpKillSeq()
 	t := ed.text
 	if start < 0 || end < 0 || start > len(t) || end > len(t) || runeFloor(t, start) != start || runeFloor(t, end) != end {
 		return

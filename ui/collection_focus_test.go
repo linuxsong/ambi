@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/agent"
-	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func TestCollectionSemanticFocus(t *testing.T) {
@@ -2077,7 +2076,7 @@ func TestFocusCollectionMultiLinePagingAccumulatesCaret(t *testing.T) {
 			h.do(func() {
 				n := h.w.presented.byID.get("root/area")
 				ed := h.w.fieldEdit(n)
-				if !h.w.areaKey(n, ed, KeyEvent{Key: KeyPageDown, Mods: mods}, platform.EditCommandNone) {
+				if !h.w.areaKey(n, ed, KeyEvent{Key: KeyPageDown, Mods: mods}) {
 					t.Fatal("first PageDown not handled by areaKey")
 				}
 				if len(h.w.scrollCommands) != 1 || h.w.scrollCommands[0].kind != scrollCommandCaret {
@@ -2087,7 +2086,7 @@ func TestFocusCollectionMultiLinePagingAccumulatesCaret(t *testing.T) {
 				if y1 < 50 {
 					t.Fatalf("first page target too small: %v", y1)
 				}
-				if !h.w.areaKey(n, ed, KeyEvent{Key: KeyPageDown, Mods: mods}, platform.EditCommandNone) {
+				if !h.w.areaKey(n, ed, KeyEvent{Key: KeyPageDown, Mods: mods}) {
 					t.Fatal("second PageDown not handled by areaKey")
 				}
 				if len(h.w.scrollCommands) != 2 || h.w.scrollCommands[1].kind != scrollCommandCaret {

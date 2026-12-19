@@ -828,10 +828,10 @@ func (w *windowRuntime) applyEditKey(n *node, ed *editState, e KeyEvent, cmd pla
 		// in a text area is text, though, so it does nothing.
 		return n.tf.multiline && e.Key == "enter" && e.Mods == 0
 	}
-	if resolved != platform.EditCommandNone {
+	if resolved != platform.EditCommandNone && (n.attrs == nil || n.attrs.dateSegment == nil) {
 		return w.applyEditCommand(n, ed, resolved)
 	}
-	if n.tf.multiline && w.areaKey(n, ed, e, resolved) {
+	if n.tf.multiline && w.areaKey(n, ed, e) {
 		return true
 	}
 	if n.tf.number != nil && !n.tf.readOnly && e.Mods == 0 && w.numberKey(n, e) {

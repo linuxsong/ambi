@@ -13,8 +13,6 @@ import (
 // required to append consecutive kill commands.
 type killBuffer struct {
 	buf       string
-	prev      string // snapshot before unconfirmed controlled kills (for rollback)
-	pending   bool
 	win       *windowRuntime
 	fieldID   string
 	editEpoch uint64
@@ -23,7 +21,7 @@ type killBuffer struct {
 }
 
 func isModifierKey(k KeyName) bool {
-	switch strings.ToLower(string(k)) {
+	switch k {
 	case "shift", "ctrl", "control", "alt", "option", "cmd", "command", "meta", "super", "capslock", "fn":
 		return true
 	default:
@@ -44,58 +42,28 @@ func (a *App) canAppendKill(w *windowRuntime, fieldID string, ed *editState) boo
 		a.kill.seq == w.killSeq
 }
 
-func (a *App) matchesPendingKill(w *windowRuntime, fieldID string, ed *editState) bool {
-	return a != nil && w != nil && ed != nil && a.kill.pending &&
-		a.kill.win == w && a.kill.fieldID == fieldID &&
-		a.kill.editEpoch == ed.epoch && a.kill.textRev == ed.textRevision
-}
-
-func (a *App) commitPendingKill(w *windowRuntime, fieldID string, ed *editState) {
-	if a.matchesPendingKill(w, fieldID, ed) {
-		a.kill.prev = ""
-		a.kill.pending = false
+func (a *App) releaseKillWindow(w *windowRuntime) {
+	if a != nil && a.kill.win == w {
+		a.kill.win = nil
 	}
-}
-
-func (a *App) rollbackPendingKill() {
-	if a == nil || !a.kill.pending {
-		return
-	}
-	a.kill.buf = a.kill.prev
-	a.kill.prev = ""
-	a.kill.pending = false
-	a.kill.win = nil
 }
 
 func (a *App) recordKill(w *windowRuntime, fieldID string, ed *editState, killed string, secure, appendKill bool) {
-	if a == nil {
+	if a == nil || w == nil || ed == nil {
 		return
 	}
 	if secure {
 		a.kill.win = nil
-		a.kill.prev = ""
-		a.kill.pending = false
 		return
-	}
-	prev, pending := "", false
-	if ed.pending.active {
-		pending = true
-		if a.kill.pending && appendKill {
-			prev = a.kill.prev
-		} else {
-			prev = a.kill.buf
-		}
 	}
 	if appendKill {
 		a.kill.buf += killed
 	} else {
 		a.kill.buf = killed
 	}
-	w.killSeq++
+	w.bumpKillSeq()
 	a.kill = killBuffer{
 		buf:       a.kill.buf,
-		prev:      prev,
-		pending:   pending,
 		win:       w,
 		fieldID:   fieldID,
 		editEpoch: ed.epoch,
@@ -348,11 +316,8 @@ func (w *windowRuntime) killToParagraphEnd(n *node, ed *editState) {
 	appendKill := w.app.canAppendKill(w, n.id, ed)
 	ed.record(editDeleting)
 	ed.replace(start, end, "")
-	revAfter := ed.textRevision
+	w.app.recordKill(w, n.id, ed, killed, n.tf.secure, appendKill)
 	w.fieldChanged(n, ed)
-	if ed.textRevision == revAfter {
-		w.app.recordKill(w, n.id, ed, killed, n.tf.secure, appendKill)
-	}
 }
 
 func (w *windowRuntime) yankKillBuffer(n *node, ed *editState) {

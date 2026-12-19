@@ -73,6 +73,7 @@ func (w *windowRuntime) textInputBody(s string) {
 	if fn == nil || fn.kind != kindTextField || fn.disabled || fn.tf.readOnly {
 		return
 	}
+	w.bumpKillSeq()
 	if a := fn.attrs; a != nil && a.dateSegment != nil {
 		a.dateSegment.text(w.nodeContext(fn), s)
 		w.afterHandler(fn.owner, causeEvent, fn.id)

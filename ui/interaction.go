@@ -1224,7 +1224,10 @@ func (w *windowRuntime) retireAllInternal(reason retireReason) teardownPlan {
 	w.interact.normalUp = normalUpState{}
 	w.cancelTextClickInternal()
 	switch reason {
-	case retireDeactivate, retireModalBlock, retireClose, retireHide, retireTrayFreeze:
+	case retireClose:
+		w.bumpKillSeq()
+		w.app.releaseKillWindow(w)
+	case retireDeactivate, retireModalBlock, retireHide, retireTrayFreeze:
 		w.bumpKillSeq()
 	default:
 	}

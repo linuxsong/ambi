@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
@@ -542,7 +541,7 @@ func (w *windowRuntime) scrollAreaSelection() {
 
 // areaKey handles keys that differ for multi-line fields; it reports
 // whether the key was consumed.
-func (w *windowRuntime) areaKey(n *node, ed *editState, e KeyEvent, cmd platform.EditCommand) bool {
+func (w *windowRuntime) areaKey(n *node, ed *editState, e KeyEvent) bool {
 	shift := e.Mods&ModShift != 0
 	plain := e.Mods&^ModShift == 0
 	page := e.Key == KeyPageUp || e.Key == KeyPageDown
@@ -563,7 +562,7 @@ func (w *windowRuntime) areaKey(n *node, ed *editState, e KeyEvent, cmd platform
 		ed.record(editTyping)
 		ed.insert("\n")
 		w.fieldChanged(n, ed)
-	case cmd == platform.EditCommandNone && macTextKeys && e.Mods == 0 && (page || e.Key == KeyHome || e.Key == KeyEnd):
+	case macTextKeys && e.Mods == 0 && (page || e.Key == KeyHome || e.Key == KeyEnd):
 		// macOS: PageUp/PageDown and Home/End scroll the text without
 		// moving the caret (scrollPageUp:, scrollToBeginningOfDocument:).
 		base, keyboard := w.keyboardScrollTarget(n)

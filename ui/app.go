@@ -710,6 +710,7 @@ func (w *windowRuntime) logWindowSize() {
 }
 
 func (a *App) windowClosed(w *windowRuntime) {
+	a.releaseKillWindow(w)
 	w.clearToasts()
 	a.removeWindowActions(w)
 	if w.trayPanel != nil {

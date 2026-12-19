@@ -1065,32 +1065,292 @@ func TestTextKillBufferSourceResetAndOpenLineCR(t *testing.T) {
 		}
 	})
 
-	t.Run("controlled_rejection_does_not_pollute_kill_buf", func(t *testing.T) {
-		val := "keep me"
-		reject := true
+	t.Run("controlled_rejection_rolls_back_and_breaks_append", func(t *testing.T) {
+		syncVal := "line1\nline2"
+		asyncVal := "first\nsecond"
 		root := newView(func(*Cx) Element {
 			return Div().ID("root").Column().Child(
-				TextArea("a", val).Width(200).OnChange(func(_ *Cx, s string) {
-					if !reject {
-						val = s
-					}
+				TextArea("sync", syncVal).Width(200),
+				TextArea("async", asyncVal).Width(200).OnChange(func(cx *Cx, _ string) {
+					cx.Notify()
 				}),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 220})
+		defer h.Close()
+
+		// Synchronous rejection restores text and undo stack, and bumps textRevision so the next kill overwrites.
+		h.Focus("root/sync")
+		var syncRevBefore uint64
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.move(0, false)
+			syncRevBefore = ed.textRevision
+		})
+		sendPlatformKey(h, kill)
+		var syncRevAfter uint64
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			syncRevAfter = ed.textRevision
+			if ed.text != "line1\nline2" || len(ed.undo) != 0 {
+				t.Fatalf("sync rejection did not restore: text=%q undo=%d", ed.text, len(ed.undo))
+			}
+			if syncRevAfter <= syncRevBefore {
+				t.Fatalf("sync rejection did not advance textRevision: %d -> %d", syncRevBefore, syncRevAfter)
+			}
+		})
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "line1" {
+			t.Fatalf("kill after sync rejection appended: buf=%q, want %q", h.app.kill.buf, "line1")
+		}
+
+		// Cross-frame controlled rejection restores text and undo stack, and breaks appending.
+		h.Focus("root/async")
+		var asyncRevBefore uint64
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			ed.move(0, false)
+			asyncRevBefore = ed.textRevision
+		})
+		sendPlatformKey(h, kill)
+		var asyncRevAfter uint64
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			asyncRevAfter = ed.textRevision
+			if ed.text != "first\nsecond" || len(ed.undo) != 0 || asyncVal != "first\nsecond" {
+				t.Fatalf("async rejection did not restore: val=%q text=%q undo=%d", asyncVal, ed.text, len(ed.undo))
+			}
+			if asyncRevAfter <= asyncRevBefore {
+				t.Fatalf("async rejection did not advance textRevision: %d -> %d", asyncRevBefore, asyncRevAfter)
+			}
+		})
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "first" {
+			t.Fatalf("kill after async rejection appended: buf=%q, want %q", h.app.kill.buf, "first")
+		}
+	})
+
+	t.Run("window_close_releases_kill_window_and_keeps_buf", func(t *testing.T) {
+		yank := platform.KeyEvent{Down: true, Key: "y", Mods: platform.ModCtrl, Command: platform.EditCommandYank}
+		dstVal := ""
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextField("dst", dstVal).Width(200).OnChange(func(_ *Cx, s string) { dstVal = s }),
 			)
 		})
 		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 180})
 		defer h.Close()
 
-		h.app.kill.buf = "previous"
+		checkYank := func(want string) {
+			t.Helper()
+			if h.app.kill.win != nil || h.app.kill.buf != want {
+				t.Fatalf("after close: kill.win=%v kill.buf=%q, want nil and %q", h.app.kill.win, h.app.kill.buf, want)
+			}
+			update(h, root, func() { dstVal = "" })
+			h.Focus("root/dst")
+			sendPlatformKey(h, yank)
+			if dstVal != want {
+				t.Fatalf("cross-window yank got %q, want %q", dstVal, want)
+			}
+		}
+
+		// Regular window close.
+		w2Val := "from-w2"
+		root2 := newView(func(*Cx) Element {
+			return Div().ID("w2").Child(TextArea("a", w2Val).Width(200).OnChange(func(_ *Cx, s string) { w2Val = s }))
+		})
+		var w2 *Window
+		h.Run(func(a *App) { w2 = a.OpenWindow(WindowOptions{Width: 240, Height: 120}, root2) })
+		h2 := h.Windows()[len(h.Windows())-1]
+		h2.Focus("w2/a")
+		h2.do(func() { h2.w.fieldEdit(h2.w.focusedNode()).move(0, false) })
+		sendPlatformKey(h2, kill)
+		if h.app.kill.win != w2.rt || h.app.kill.buf != "from-w2" {
+			t.Fatalf("setup w2 kill: win=%v buf=%q", h.app.kill.win, h.app.kill.buf)
+		}
+		h.Run(func(*App) { w2.Close() })
+		checkYank("from-w2")
+
+		// Synchronous Close inside OnChange.
+		w3Val := "from-onchange"
+		var w3 *Window
+		root3 := newView(func(*Cx) Element {
+			return Div().ID("w3").Child(TextArea("a", w3Val).Width(200).OnChange(func(_ *Cx, s string) {
+				w3Val = s
+				w3.Close()
+			}))
+		})
+		h.Run(func(a *App) { w3 = a.OpenWindow(WindowOptions{Width: 240, Height: 120}, root3) })
+		h3 := h.Windows()[len(h.Windows())-1]
+		h3.Focus("w3/a")
+		h3.do(func() { h3.w.fieldEdit(h3.w.focusedNode()).move(0, false) })
+		sendPlatformKey(h3, kill)
+		checkYank("from-onchange")
+
+		// Tray panel close (ClosePanel freezes and breaks kill append; Close destroys and releases win).
+		panelVal := "from-panel"
+		var tr *Tray
+		h.Run(func(a *App) {
+			var err error
+			tr, err = a.NewTray(TrayOptions{
+				Icon:    trayIcon(),
+				Tooltip: "Kill",
+				Panel: &TrayPanelOptions{
+					Width: 260, Height: 160,
+					Root: newView(func(*Cx) Element {
+						return Div().ID("tp").Child(TextArea("a", panelVal).Width(200).OnChange(func(_ *Cx, s string) { panelVal = s }))
+					}),
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		must(t, h.OpenTrayPanel(0))
+		pw, err := h.TrayPanelWindow(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pw.Focus("tp/a")
+		pw.do(func() { pw.w.fieldEdit(pw.w.focusedNode()).move(0, false) })
+		sendPlatformKey(pw, kill)
+		if h.app.kill.win != pw.w || h.app.kill.buf != "from-panel" {
+			t.Fatalf("setup tray panel kill: win=%v buf=%q", h.app.kill.win, h.app.kill.buf)
+		}
+		must(t, h.CloseTrayPanel(0))
+		pw.do(func() {
+			if h.app.kill.seq == pw.w.killSeq {
+				t.Fatalf("CloseTrayPanel did not advance killSeq to break consecutive kills")
+			}
+		})
+		h.Run(func(*App) { tr.Close() })
+		checkYank("from-panel")
+
+		// Headless.Close releases win while preserving kill.buf.
+		hCloseVal := "from-headless"
+		hClose := NewHeadless(newView(func(*Cx) Element {
+			return Div().ID("hc").Child(TextArea("a", hCloseVal).Width(200).OnChange(func(_ *Cx, s string) { hCloseVal = s }))
+		}), HeadlessOptions{Width: 240, Height: 120})
+		appClose := hClose.app
+		hClose.Focus("hc/a")
+		hClose.do(func() { hClose.w.fieldEdit(hClose.w.focusedNode()).move(0, false) })
+		sendPlatformKey(hClose, kill)
+		if appClose.kill.win != hClose.w || appClose.kill.buf != "from-headless" {
+			t.Fatalf("setup headless kill: win=%v buf=%q", appClose.kill.win, appClose.kill.buf)
+		}
+		hClose.Close()
+		if appClose.kill.win != nil || appClose.kill.buf != "from-headless" {
+			t.Fatalf("after Headless.Close: win=%v buf=%q, want nil and %q", appClose.kill.win, appClose.kill.buf, "from-headless")
+		}
+	})
+
+	t.Run("date_segment_ignores_edit_commands", func(t *testing.T) {
+		yank := platform.KeyEvent{Down: true, Key: "y", Mods: platform.ModCtrl, Command: platform.EditCommandYank}
+		date := DateOf(2026, time.May, 10)
+		clock := TimeOf(14, 34, 0)
+		root := newView(func(*Cx) Element {
+			return Column(
+				DateField("date", date).Locale(Locale{RegionalFormat: "en-US"}).
+					OnChange(func(_ *Cx, v Date) { date = v }),
+				TimeField("clock", clock).HourCycle(HourCycle24).
+					OnChange(func(_ *Cx, v TimeOfDay) { clock = v }),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 180})
+		defer h.Close()
+
+		h.app.kill.buf = "sentinel"
+		for _, id := range []string{"date/year", "clock/hour"} {
+			h.Focus(id)
+			var segBefore string
+			h.do(func() { segBefore = h.w.fieldEdit(h.w.focusedNode()).text })
+			for _, ev := range []platform.KeyEvent{
+				kill,
+				yank,
+				{Down: true, Key: "t", Mods: platform.ModCtrl, Command: platform.EditCommandTranspose},
+			} {
+				sendPlatformKey(h, ev)
+			}
+			var segAfter string
+			h.do(func() { segAfter = h.w.fieldEdit(h.w.focusedNode()).text })
+			if segAfter != segBefore || h.app.kill.buf != "sentinel" {
+				t.Fatalf("segment %s reacted to edit command: seg %q->%q buf=%q", id, segBefore, segAfter, h.app.kill.buf)
+			}
+		}
+		if date != DateOf(2026, time.May, 10) || clock != TimeOf(14, 34, 0) {
+			t.Fatalf("date/time changed: date=%v clock=%v", date, clock)
+		}
+	})
+
+	t.Run("inplace_select_field_menu_and_onchange_interrupt_kills", func(t *testing.T) {
+		val := "one\ntwo\nthree"
+		switchFocus := false
+		rewrite := false
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextArea("a", val).Width(200).OnChange(func(cx *Cx, s string) {
+					val = s
+					if switchFocus {
+						cx.w.setFocusID("root/other")
+					} else if rewrite {
+						val = "rewritten\nnext"
+						cx.Notify()
+					}
+				}),
+				TextField("other", "x").Width(160),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200})
+		defer h.Close()
+
+		resetDoc := func() {
+			switchFocus, rewrite = false, false
+			update(h, root, func() { val = "one\ntwo\nthree" })
+			h.Focus("root/a")
+			h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
+		}
+
+		// In-place selectText (early exit with identical range) breaks appending.
+		resetDoc()
+		sendPlatformKey(h, kill)
+		h.do(func() {
+			ed := h.w.fieldEdit(h.w.focusedNode())
+			h.w.selectText(ed.anchor, ed.caret)
+		})
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "\n" {
+			t.Fatalf("kill after in-place selectText appended: buf=%q", h.app.kill.buf)
+		}
+
+		// fieldMenuCommand hitting the focused field breaks appending.
+		resetDoc()
+		sendPlatformKey(h, kill)
+		h.do(func() { h.w.fieldMenuCommand("root/a", "c") })
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "\n" {
+			t.Fatalf("kill after fieldMenuCommand appended: buf=%q", h.app.kill.buf)
+		}
+
+		// Synchronous focus switch inside OnChange breaks appending.
+		resetDoc()
+		switchFocus = true
+		sendPlatformKey(h, kill)
+		switchFocus = false
 		h.Focus("root/a")
+		sendPlatformKey(h, kill)
+		if h.app.kill.buf != "\n" {
+			t.Fatalf("kill after OnChange focus switch appended: buf=%q", h.app.kill.buf)
+		}
+
+		// Synchronous external rewrite inside OnChange breaks appending.
+		resetDoc()
+		rewrite = true
+		sendPlatformKey(h, kill)
+		rewrite = false
 		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(0, false) })
 		sendPlatformKey(h, kill)
-		if val != "keep me" || h.app.kill.buf != "previous" {
-			t.Fatalf("controlled rejection polluted kill buffer: val=%q buf=%q", val, h.app.kill.buf)
-		}
-		reject = false
-		sendPlatformKey(h, kill)
-		if val != "" || h.app.kill.buf != "keep me" {
-			t.Fatalf("accepted kill after rejection got val=%q buf=%q", val, h.app.kill.buf)
+		if h.app.kill.buf != "rewritten" {
+			t.Fatalf("kill after OnChange rewrite appended: buf=%q, want %q", h.app.kill.buf, "rewritten")
 		}
 	})
 

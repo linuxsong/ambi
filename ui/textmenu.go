@@ -63,6 +63,7 @@ func (w *windowRuntime) fieldMenuCommand(id string, key KeyName) {
 		return
 	}
 	if n := w.focusedTextNode(); n != nil && n.kind == kindTextField {
+		w.bumpKillSeq()
 		w.editMenuKey(n, KeyEvent{Key: key, Mods: modKey()})
 	}
 }

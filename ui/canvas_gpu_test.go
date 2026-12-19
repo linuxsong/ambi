@@ -139,8 +139,8 @@ func TestCanvasScreenshot(t *testing.T) {
 	check(shot())
 	h.Run(func(a *App) {
 		if c, ok := a.offscreen.(*gpu.Context); ok {
-			// The gradient is an image; the fill and stroke are mask tiles.
-			if s := c.Stats(); s.ImageUploads != 1 || s.MaskUploads < 2 {
+			// The 2-stop linear gradient, fill, and stroke all share mask tiles.
+			if s := c.Stats(); s.ImageUploads != 0 || s.MaskUploads < 3 {
 				t.Errorf("%d image and %d mask uploads", s.ImageUploads, s.MaskUploads)
 			}
 			c.Close()
@@ -536,8 +536,8 @@ func TestCanvasStrokeQuadMatchesPathGPU(t *testing.T) {
 							t.Fatalf("%s: expected Quad fast path (rasters=%d masks=%d quads=%d)", label, rasters(h), len(sc.Masks), len(sc.Quads))
 						}
 					} else if checkFallback {
-						if rasters(h) == 0 || (len(sc.Masks) == 0 && len(sc.Images) == 0) || len(sc.Quads) > 1 {
-							t.Fatalf("%s: expected StrokePath fallback (rasters=%d masks=%d images=%d quads=%d)", label, rasters(h), len(sc.Masks), len(sc.Images), len(sc.Quads))
+						if rasters(h) == 0 || (len(sc.Masks) == 0 && len(sc.GradMasks) == 0 && len(sc.Images) == 0) || len(sc.Quads) > 1 {
+							t.Fatalf("%s: expected StrokePath fallback (rasters=%d masks=%d gradMasks=%d images=%d quads=%d)", label, rasters(h), len(sc.Masks), len(sc.GradMasks), len(sc.Images), len(sc.Quads))
 						}
 					}
 					return renderHeadlessOffscreen(t, h)

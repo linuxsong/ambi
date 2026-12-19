@@ -419,6 +419,10 @@ func cloneVerifyInteract(src interactionLedger, origHosts, clonedHosts map[strin
 	}
 	if src.dnd != nil {
 		d := *src.dnd
+		if src.dnd.preview != nil {
+			p := *src.dnd.preview
+			d.preview = &p
+		}
 		out.dnd = &d
 	}
 	out.host.hoverSt = cloneVerifyHostPtr(src.host.hoverID, src.host.hoverSt, origHosts, clonedHosts)
@@ -539,6 +543,15 @@ func sameScrollSettlement(a, b *scrollSettlement) bool {
 	return a.gen == b.gen && a.order == b.order && a.owner == b.owner && a.target == b.target
 }
 
+func cloneMenuStack(src *menuStack) *menuStack {
+	if src == nil {
+		return nil
+	}
+	s := *src
+	s.levels = slices.Clone(src.levels)
+	return &s
+}
+
 func cloneMenuState(src *menuState) *menuState {
 	if src == nil {
 		return nil
@@ -556,6 +569,11 @@ func cloneMenuState(src *menuState) *menuState {
 		p := *m.keyAt
 		m.keyAt = &p
 	}
+	if m.opening != nil {
+		o := *m.opening
+		m.opening = &o
+	}
+	m.stack = cloneMenuStack(src.stack)
 	return &m
 }
 
@@ -633,6 +651,8 @@ func cloneVerifyState(v *elemState) *elemState {
 		x.comp = &s
 	case *selectState:
 		s := *c
+		s.opaque = c.opaque.clone()
+		s.sections = c.sections.clone()
 		x.comp = &s
 	case *comboState:
 		s := *c
@@ -937,7 +957,32 @@ func verifyStatesEqual(a, b *elemState) bool {
 	return verifyEditsEqual(a.edit, b.edit) && reflect.DeepEqual(a.deco, b.deco) &&
 		reflect.DeepEqual(a.anim, b.anim) && reflect.DeepEqual(a.menu, b.menu) &&
 		reflect.DeepEqual(a.table, b.table) && reflect.DeepEqual(a.rows, b.rows) &&
-		reflect.DeepEqual(a.comp, b.comp)
+		verifyCompEqual(a.comp, b.comp)
+}
+
+func verifyCompEqual(a, b any) bool {
+	sa, okA := a.(*selectState)
+	sb, okB := b.(*selectState)
+	if !okA && !okB {
+		return reflect.DeepEqual(a, b)
+	}
+	if !okA || !okB {
+		return false
+	}
+	if sa == nil || sb == nil {
+		return sa == sb
+	}
+	return sa.query == sb.query &&
+		sa.activeKey == sb.activeKey &&
+		sa.snapshot == sb.snapshot &&
+		sa.snapshotNotifier == sb.snapshotNotifier &&
+		sa.snapshotStruct == sb.snapshotStruct &&
+		sa.snapshotKeyVer == sb.snapshotKeyVer &&
+		sa.snapshotLen == sb.snapshotLen &&
+		sa.snapshotQuery == sb.snapshotQuery &&
+		sa.snapshotOwner == sb.snapshotOwner &&
+		sa.opaque.equal(sb.opaque) &&
+		sa.sections.equal(sb.sections)
 }
 
 func verifyEditsEqual(a, b *editState) bool {
@@ -1008,7 +1053,7 @@ func applyVerifyState(dst, before, after *elemState) {
 			dst.rows = x.rows
 		}
 	}
-	if !reflect.DeepEqual(before.comp, after.comp) {
+	if !verifyCompEqual(before.comp, after.comp) {
 		dst.comp = x.comp
 	}
 }

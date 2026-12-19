@@ -487,9 +487,9 @@ func TestStage5CoreCompositionCounterexamples(t *testing.T) {
 			th.w.inputDispatchDepth = 0
 
 			// Also verify Agent reject during producingFrame before any action/flush.
-			th.w.producingFrame = true
+			th.w.framePhase = framePreCommit
 			respDuringFrame = stage5InvokeAgentAct(th.w, "t-root/act-btn")
-			th.w.producingFrame = false
+			th.w.framePhase = frameIdle
 		})
 
 		if respDuringInput.Error == nil || respDuringInput.Error.Code != agent.ErrFailed {
@@ -622,9 +622,9 @@ func TestStage5MatrixIntegration(t *testing.T) {
 
 		// Verify producingFrame and hit-locked reentrancy guards defer cleanly without swapping frame.
 		beforeGen := rt.gen
-		rt.producingFrame = true
+		rt.framePhase = framePreCommit
 		rt.produceFrame(true)
-		rt.producingFrame = false
+		rt.framePhase = frameIdle
 		if !rt.reentrantFrameAsked || rt.gen != beforeGen {
 			t.Fatalf("producingFrame guard failed: reentrant=%v gen=%d->%d", rt.reentrantFrameAsked, beforeGen, rt.gen)
 		}
@@ -4666,7 +4666,7 @@ func TestStage5CloseSettlementAndRefitCounterexamples(t *testing.T) {
 			set   func()
 			clear func()
 		}{
-			{name: "producingFrame", set: func() { rt.producingFrame = true }, clear: func() { rt.producingFrame = false }},
+			{name: "producingFrame", set: func() { rt.framePhase = framePreCommit }, clear: func() { rt.framePhase = frameIdle }},
 			{name: "building", set: func() { rt.building = true }, clear: func() { rt.building = false }},
 			{name: "phasePrePublish", set: func() { rt.commitPhase = phasePrePublish }, clear: func() { rt.commitPhase = phaseIdle }},
 		} {
@@ -5676,7 +5676,7 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 			wokeDuringBuild := true
 
 			panelView := newView(func(cx *Cx) Element {
-				if rt != nil && rt.producingFrame && rt.frozenTrayPanel() {
+				if rt != nil && rt.inProduceFrame() && rt.frozenTrayPanel() {
 					stableDuringProduce = rt.stable()
 					rt.resolveWaiters()
 					wokeDuringBuild = woke
@@ -5703,12 +5703,12 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 			if woke {
 				t.Fatal("afterRev waiter resolved before frozen produceFrame")
 			}
-			rt.producingFrame = true
+			rt.framePhase = framePreCommit
 			stableNonBuild := rt.stable()
 			wokeNonBuild := false
 			rt.addWaiter(&waiter{afterRev: 0, idle: true, done: func(uint64, bool) { wokeNonBuild = true }}, 0)
 			rt.resolveWaiters()
-			rt.producingFrame = false
+			rt.framePhase = frameIdle
 			if stableNonBuild || wokeNonBuild {
 				t.Fatalf("producingFrame=true && !building leaked stable/waiter: stable=%v woke=%v", stableNonBuild, wokeNonBuild)
 			}
@@ -5930,9 +5930,10 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 					moves++
 					if moves == maxPendingInputsPerTurn && armPreeditOnLast {
 						armPreeditOnLast = false
-						ph := (*platformHandler)(rt)
-						ph.Preedit("py", 2)
-						ph.Preedit("", 0)
+						// New platform Preedit calls arriving during safe-exit replay defer into
+						// the FIFO queue instead of running inline; set imeCommitPending directly
+						// to exercise turn-budget clearing when the turn stops before item 65.
+						rt.imeCommitPending = true
 					}
 				}),
 			)

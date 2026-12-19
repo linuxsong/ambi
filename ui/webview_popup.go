@@ -41,13 +41,16 @@ func (w *windowRuntime) webPopupAllowed(st *hostState) bool {
 	return true
 }
 
-func hasWebContextLeaf(items []platform.WebViewContextMenuItem) bool {
+func hasWebContextLeaf(items []platform.WebViewContextMenuItem, depth int) bool {
 	for _, it := range items {
 		if it.Separator {
 			continue
 		}
 		if len(it.Submenu) > 0 {
-			if hasWebContextLeaf(it.Submenu) {
+			if depth+1 >= maxMenuDepth {
+				continue
+			}
+			if hasWebContextLeaf(it.Submenu, depth+1) {
 				return true
 			}
 			continue
@@ -90,7 +93,7 @@ func (w *windowRuntime) webOptionMenuEvent(st *hostState, ev platform.WebViewEve
 }
 
 func (w *windowRuntime) webContextMenuEvent(st *hostState, ev platform.WebViewEvent) {
-	if !w.webPopupAllowed(st) || ev.ContextMenu == nil || !hasWebContextLeaf(ev.ContextMenu.Items) {
+	if !w.webPopupAllowed(st) || ev.ContextMenu == nil || !hasWebContextLeaf(ev.ContextMenu.Items, 0) {
 		if st != nil {
 			w.sendHostCommand(st.id, platform.WebViewCommand{
 				Kind:  platform.WebViewCmdContextAction,
@@ -101,16 +104,12 @@ func (w *windowRuntime) webContextMenuEvent(st *hostState, ev platform.WebViewEv
 		return
 	}
 	w.cancelAllWebPopups()
+	ms := newMenuState()
+	ms.open, ms.returnTo = true, st.id
 	st.ctxMenu = &webContextPopup{
-		reqID: ev.ReqID,
-		menu:  ev.ContextMenu,
-		ms: &menuState{
-			open:      true,
-			active:    -1,
-			sub:       -1,
-			subActive: -1,
-			returnTo:  st.id,
-		},
+		reqID:        ev.ReqID,
+		menu:         ev.ContextMenu,
+		ms:           ms,
 		focusPending: true,
 	}
 	w.markDirty()
@@ -180,9 +179,9 @@ func (w *windowRuntime) answerWebContextPopupWhile(st *hostState, cp *webContext
 	}
 	cp.answered = true
 	if cp.ms != nil {
+		w.clearMenuPointerState(cp.ms)
 		cp.ms.open = false
-		cp.ms.sub = -1
-		cp.ms.inSub = false
+		cp.ms.resetStack()
 	}
 	if st.ctxMenu == cp {
 		st.ctxMenu = nil
@@ -271,7 +270,9 @@ func (w *windowRuntime) endWebPopups(st *hostState) {
 	if cp := st.ctxMenu; cp != nil {
 		cp.answered = true
 		if cp.ms != nil {
+			w.clearMenuPointerState(cp.ms)
 			cp.ms.open = false
+			cp.ms.resetStack()
 		}
 		st.ctxMenu = nil
 		if onOrIn(w.focus, joinID(st.id, "menu")) {
@@ -435,7 +436,7 @@ func (b *builder) addWebOptionMenuLayer(n *node, st *hostState, op *webOptionPop
 
 func (b *builder) addWebContextMenuLayer(n *node, st *hostState, cp *webContextPopup, cb Rect) {
 	menuID := joinID(n.id, "menu")
-	items := b.webContextMenuItems(st, cp, cp.menu.Items)
+	items := b.webContextMenuItems(st, cp, cp.menu.Items, 0)
 	items = expandMenuItems(items, menuID, menuExpandPopup, true, func(err error) {
 		b.f.reportErrs = append(b.f.reportErrs, err)
 	})
@@ -443,7 +444,7 @@ func (b *builder) addWebContextMenuLayer(n *node, st *hostState, cp *webContextP
 		return
 	}
 
-	list := b.menuList(cp.ms, menuID, items, false, false)
+	list := b.menuList(cp.ms, menuID, items, 0, false)
 	list.Focusable()
 	list.onKeyDown = func(cx *Cx, e KeyEvent) bool {
 		e.Key = cx.LayoutDirection().logicalHorizontalKey(e.Key)
@@ -459,6 +460,7 @@ func (b *builder) addWebContextMenuLayer(n *node, st *hostState, cp *webContextP
 		cx.w.answerWebContextPopup(st, cp, false, 0, true)
 	})
 	a.popup = true
+	a.menuHook = &menuLayerHook{ms: cp.ms, depth: 0}
 	a.at, a.atContextMenu = &at, true
 	b.deferFrameworkLayer(deferredLayer{
 		el:       a,
@@ -470,7 +472,7 @@ func (b *builder) addWebContextMenuLayer(n *node, st *hostState, cp *webContextP
 	})
 }
 
-func (b *builder) webContextMenuItems(st *hostState, cp *webContextPopup, src []platform.WebViewContextMenuItem) []MenuItem {
+func (b *builder) webContextMenuItems(st *hostState, cp *webContextPopup, src []platform.WebViewContextMenuItem, depth int) []MenuItem {
 	out := make([]MenuItem, 0, len(src))
 	for _, it := range src {
 		if it.Separator {
@@ -480,7 +482,10 @@ func (b *builder) webContextMenuItems(st *hostState, cp *webContextPopup, src []
 			continue
 		}
 		if len(it.Submenu) > 0 {
-			sub := b.webContextMenuItems(st, cp, it.Submenu)
+			if depth+1 >= maxMenuDepth {
+				continue
+			}
+			sub := b.webContextMenuItems(st, cp, it.Submenu, depth+1)
 			if len(sub) == 0 {
 				continue
 			}
@@ -512,7 +517,7 @@ func (b *builder) webContextMenuItems(st *hostState, cp *webContextPopup, src []
 
 // focusWebPopups moves keyboard focus into newly opened WebView option menus
 // or context menus so keyboard navigation works immediately.
-func (w *windowRuntime) focusWebPopups(f *frame, hostIMEs *[]pendingHostIME) {
+func (w *windowRuntime) focusWebPopups(f *frame) {
 	for _, n := range f.hosts {
 		st := w.hosts[n.id]
 		if st == nil {
@@ -521,14 +526,14 @@ func (w *windowRuntime) focusWebPopups(f *frame, hostIMEs *[]pendingHostIME) {
 		if op := st.optMenu; op != nil && op.focusPending {
 			if target := f.byID.get(joinID(n.id, "options")); target != nil && !f.blocked(target) {
 				op.focusPending = false
-				w.leavePreeditTo(target.id, hostIMEs)
+				w.leavePreedit(target.id)
 				w.setFocus(target.id, false)
 			}
 		}
 		if cp := st.ctxMenu; cp != nil && cp.focusPending {
 			if target := f.byID.get(joinID(n.id, "menu")); target != nil && !f.blocked(target) {
 				cp.focusPending = false
-				w.leavePreeditTo(target.id, hostIMEs)
+				w.leavePreedit(target.id)
 				w.setFocus(target.id, false)
 			}
 		}

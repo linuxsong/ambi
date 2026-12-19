@@ -926,6 +926,12 @@ func (e *threadedRenderExecutor) renderScreenshot(w *windowRuntime, sc *scene.Sc
 	e.mu.Unlock()
 }
 
+func closeGlyphRasterizer(r scene.GlyphRasterizer) {
+	if c, ok := r.(interface{ Close() }); ok {
+		c.Close()
+	}
+}
+
 func (e *threadedRenderExecutor) shutdown(onDone func()) {
 	e.mu.Lock()
 	if !e.started {
@@ -935,6 +941,7 @@ func (e *threadedRenderExecutor) shutdown(onDone func()) {
 		if e.backend != nil {
 			e.backend.reset()
 		}
+		closeGlyphRasterizer(e.raster)
 		if e.signal != nil {
 			e.signal.Close()
 		}
@@ -1309,6 +1316,7 @@ func (e *threadedRenderExecutor) loop() {
 	defer runtime.UnlockOSThread()
 	defer e.watchdog.stop()
 	defer close(e.done)
+	defer closeGlyphRasterizer(e.raster)
 
 	if e.onRenderThreadStart != nil {
 		e.onRenderThreadStart()

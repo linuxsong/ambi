@@ -55,7 +55,11 @@ func BenchmarkDiscrete(b *testing.B) {
 			if i%2 == 0 {
 				click(b, h, "select")
 			} else {
-				click(b, h, "select/options/opt"+strconv.Itoa(i/2%shownOptions))
+				opts := h.Find("select/options")
+				if opts == nil || len(opts.Children) < shownOptions {
+					b.Fatalf("select options missing: %+v", opts)
+				}
+				click(b, h, opts.Children[i/2%shownOptions].ID)
 			}
 		}},
 	} {
@@ -156,7 +160,13 @@ func TestPanel(t *testing.T) {
 	}
 
 	step("open the dropdown", func() { click(t, h, "select") })
-	step("choose an option", func() { click(t, h, "select/options/opt5") })
+	step("choose an option", func() {
+		opts := h.Find("select/options")
+		if opts == nil || len(opts.Children) <= 5 {
+			t.Fatalf("select options missing: %+v", opts)
+		}
+		click(t, h, opts.Children[5].ID)
+	})
 	step("open the dropdown", func() { click(t, h, "select") })
 	step("close it with Escape", func() { press(t, h, "escape") })
 	if h.Find("select/options") != nil || p.option != 5 || p.changes != 1 || status() != p.options[5] {

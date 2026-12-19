@@ -44,7 +44,7 @@ func (h *platformHandler) Frame(info platform.FrameInfo) {
 	if w.frozenTrayPanel() {
 		return
 	}
-	if w.producingFrame {
+	if w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
 			w.frameSched.noteContentLost()
@@ -113,7 +113,7 @@ func (w *windowRuntime) stabilizeDerivedForFrame() {
 func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	w := h.rt()
 	w.clearIdleIMEPending()
-	if w.inInputDispatch() || w.producingFrame {
+	if w.inInputDispatch() || w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
 			w.frameSched.noteContentLost()
@@ -134,7 +134,7 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	w.app.reconcileAnimatedWakes()
 	w.stabilizeDerivedForFrame()
 	w.metricDerivedSettled()
-	if w.inInputDispatch() || w.producingFrame {
+	if w.inInputDispatch() || w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
 			w.frameSched.noteContentLost()
@@ -186,7 +186,7 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	} else if frameMetricsEnabled {
 		w.metricNoteResubmit(w.presented.gen)
 	}
-	if w.inInputDispatch() || w.producingFrame {
+	if w.inInputDispatch() || w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
 			w.frameSched.noteContentLost()
@@ -411,7 +411,7 @@ func (h *platformHandler) Text(s string) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	if !w.canAcceptSyncInput() && !w.inNativeIMETransaction() {
+	if !w.canAcceptSyncText() {
 		w.enqueuePendingText(s)
 		return
 	}
@@ -428,6 +428,13 @@ func (h *platformHandler) Preedit(s string, caret int) {
 		idleProbeRecordExternal(idleExtKey)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if w.shouldDeferPreedit(s) {
+		w.enqueuePendingPreedit(s, caret)
+		return
+	}
 	in := w.metricTextInputBegin()
 	w.preeditInput(s, caret)
 	w.metricInputEnd(in)
@@ -441,6 +448,13 @@ func (h *platformHandler) ReplaceText(start, end int, s string) {
 		idleProbeRecordExternal(idleExtKey)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if w.shouldDeferIMEInput() {
+		w.enqueuePendingReplaceText(start, end, s)
+		return
+	}
 	in := w.metricTextInputBegin()
 	w.replaceText(start, end, s)
 	w.metricInputEnd(in)
@@ -453,6 +467,13 @@ func (h *platformHandler) SelectText(start, end int) {
 		idleProbeRecordExternal(idleExtKey)
 	}
 	w := h.rt()
+	if w.isClosingOrClosed() {
+		return
+	}
+	if w.shouldDeferIMEInput() {
+		w.enqueuePendingSelectText(start, end)
+		return
+	}
 	in := w.metricTextInputBegin()
 	w.selectText(start, end)
 	w.metricInputEnd(in)
@@ -512,6 +533,9 @@ func (h *platformHandler) FocusChanged(focused bool) {
 	if !focused {
 		w.imeCommitPending = false
 		w.closeFocusedCompletion() // like a browser blur
+		if w.interact.dnd != nil && !w.interact.dnd.external {
+			w.cancelDrag()
+		}
 	}
 	if focused {
 		w.wakeVisual()
@@ -729,8 +753,8 @@ func (h *platformHandler) axActionBody(id, action string) {
 
 // selectFromAX moves the collection cursor and applies a requested selection.
 func (w *windowRuntime) selectFromAX(n *node, selected bool) {
-	list, index := n.liveCollectionItem()
-	if list == nil || !list.selectable || index < 0 || !selected && list.multi == nil {
+	list, index, status := n.liveCollectionItemState()
+	if status != collectionItemOK || list == nil || !list.selectable || !selected && list.multi == nil {
 		return
 	}
 	cx := w.nodeContext(n)
@@ -738,30 +762,34 @@ func (w *windowRuntime) selectFromAX(n *node, selected bool) {
 		if !list.gridPick(cx, index, n.gridItemKey(), pickMove, true) {
 			return
 		}
-		list, index = n.liveCollectionItem()
+		list, index, status = n.liveCollectionItemState()
 	} else {
 		if !list.popupMode {
 			if !w.setFocus(list.id, true) {
 				return
 			}
-			list, index = n.liveCollectionItem()
+			list, index, status = n.liveCollectionItemState()
 		}
-		if list == nil || !list.selectable || index < 0 || list.isHeaderRow(index) {
+		if status != collectionItemOK || list == nil || !list.selectable {
 			return
 		}
 		if list.multi == nil {
-			list.moveTo(cx, index, pickOnly)
+			if list.popup != nil && list.popup.onSelect != nil {
+				list.commitRowSelect(cx, index, selected)
+			} else {
+				list.moveTo(cx, index, pickOnly)
+			}
 			w.afterHandler(n.owner, causeEvent, n.id)
 			return
 		}
 		list.moveTo(cx, index, pickMove)
-		list, index = n.liveCollectionItem()
+		list, index, status = n.liveCollectionItemState()
 	}
-	if list == nil || !list.selectable || index < 0 || list.isHeaderRow(index) {
+	if status != collectionItemOK || list == nil || !list.selectable {
 		return
 	}
 	if list.multi == nil {
-		list.sel(cx, list, index)
+		list.commitRowSelect(cx, index, selected)
 		w.afterHandler(n.owner, causeEvent, n.id)
 		return
 	}

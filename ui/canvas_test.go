@@ -254,8 +254,8 @@ func TestCanvasHoverDoesNotRasterize(t *testing.T) {
 		t.Errorf("hover frames rasterized %d images and tiles in total, want still %d", n, first)
 	}
 	sc := sceneOf(h)
-	if len(sc.Images) != 1 || sc.Images[0].Src == nil || len(sc.Masks) != first-1 {
-		t.Fatalf("%d images, %d masks", len(sc.Images), len(sc.Masks))
+	if len(sc.Images) != 0 || len(sc.GradMasks) == 0 || len(sc.Masks)+len(sc.GradMasks) != first {
+		t.Fatalf("%d images, %d masks, %d gradMasks (want total %d)", len(sc.Images), len(sc.Masks), len(sc.GradMasks), first)
 	}
 	found := false
 	for _, q := range sc.Quads {
@@ -756,6 +756,47 @@ func imageColorAt(imgs []scene.Image, px, py int) (r, g, b, a uint8, ok bool) {
 	return 0, 0, 0, 0, false
 }
 
+func shadeGradMaskPixel(gm scene.GradMask, lx, ly int) (r, g, b, a uint8, ok bool) {
+	if gm.Src == nil {
+		return 0, 0, 0, 0, false
+	}
+	if lx < 0 || lx >= gm.Src.Rect.Dx() || ly < 0 || ly >= gm.Src.Rect.Dy() {
+		return 0, 0, 0, 0, false
+	}
+	cov := float64(gm.Src.AlphaAt(gm.Src.Rect.Min.X+lx, gm.Src.Rect.Min.Y+ly).A) / 255.0
+	t := float64(gm.T0) + (float64(lx)+0.5)*float64(gm.GX) + (float64(ly)+0.5)*float64(gm.GY)
+	t = max(0, min(1, t))
+	w := cov * float64(gm.Opacity)
+	to8 := func(v float64) uint8 { return uint8(math.Round(max(0, min(1, v)) * 255)) }
+	return to8((float64(gm.C0.R) + (float64(gm.C1.R)-float64(gm.C0.R))*t) * w),
+		to8((float64(gm.C0.G) + (float64(gm.C1.G)-float64(gm.C0.G))*t) * w),
+		to8((float64(gm.C0.B) + (float64(gm.C1.B)-float64(gm.C0.B))*t) * w),
+		to8((float64(gm.C0.A) + (float64(gm.C1.A)-float64(gm.C0.A))*t) * w),
+		true
+}
+
+func gradMaskColorAt(masks []scene.GradMask, px, py int) (r, g, b, a uint8, ok bool) {
+	for _, gm := range slices.Backward(masks) {
+		if gm.Src == nil {
+			continue
+		}
+		x0 := int(math.Floor(float64(gm.X) + 0.5))
+		y0 := int(math.Floor(float64(gm.Y) + 0.5))
+		if r, g, b, a, hit := shadeGradMaskPixel(gm, px-x0, py-y0); hit {
+			return r, g, b, a, true
+		}
+	}
+	return 0, 0, 0, 0, false
+}
+
+func rasterColorAt(sc *scene.Scene, px, py int) (r, b, a uint8, ok bool) {
+	if r, _, b, a, ok := gradMaskColorAt(sc.GradMasks, px, py); ok {
+		return r, b, a, true
+	}
+	r, _, b, a, ok = imageColorAt(sc.Images, px, py)
+	return r, b, a, ok
+}
+
 func TestCanvasRotatedSquareDot(t *testing.T) {
 	v := newView(func(*Cx) Element {
 		return Canvas(func(p *Painter) {
@@ -819,17 +860,25 @@ func TestCanvasFillEvenOdd(t *testing.T) {
 	if a := maskAlphaAt(eoMasks, 70, 20); a != 0 {
 		t.Errorf("evenodd center (70,20) = %d, want 0", a)
 	}
-	// Gradient images: NonZero vs EvenOdd must have distinct cache keys and distinct center pixels.
-	if len(sc.Images) != 2 {
-		t.Fatalf("got %d gradient images, want 2", len(sc.Images))
+	// Gradient masks: NonZero vs EvenOdd must have distinct cache keys and distinct center pixels.
+	var nzGrad, eoGrad []scene.GradMask
+	for _, gm := range sc.GradMasks {
+		if gm.X < 150 {
+			nzGrad = append(nzGrad, gm)
+		} else {
+			eoGrad = append(eoGrad, gm)
+		}
 	}
-	if sc.Images[0].Key == sc.Images[1].Key {
-		t.Errorf("FillPath and FillPathEvenOdd collided on cache key %#x", sc.Images[0].Key)
+	if len(sc.Images) != 0 || len(nzGrad) == 0 || len(eoGrad) == 0 {
+		t.Fatalf("got %d images, %d nzGrad, %d eoGrad", len(sc.Images), len(nzGrad), len(eoGrad))
 	}
-	if _, _, _, a, ok := imageColorAt(sc.Images[:1], 120, 20); !ok || a != 255 {
+	if nzGrad[0].Key == eoGrad[0].Key {
+		t.Errorf("FillPath and FillPathEvenOdd collided on cache key %#x", nzGrad[0].Key)
+	}
+	if _, _, _, a, ok := gradMaskColorAt(nzGrad, 120, 20); !ok || a != 255 {
 		t.Errorf("nonzero gradient center ok=%v a=%d, want 255", ok, a)
 	}
-	if _, _, _, a, ok := imageColorAt(sc.Images[1:2], 170, 20); ok && a != 0 {
+	if _, _, _, a, ok := gradMaskColorAt(eoGrad, 170, 20); ok && a != 0 {
 		t.Errorf("evenodd gradient center alpha = %d, want 0", a)
 	}
 }
@@ -1125,23 +1174,29 @@ func TestCanvasLinearGradientAffine(t *testing.T) {
 	red, blue := RGB(0xff0000), RGB(0x0000ff)
 	grad := LinearGradient(0, 0, 10, 10, Stop(0, red), Stop(1, blue))
 
+	var ranges [3][2]int
 	v := newView(func(cx *Cx) Element {
 		return Canvas(func(p *Painter) {
 			// 1. Scale(4, 1): user (10, 0) -> phys (40, 0) has t = 0.5, not 0.941.
+			ranges[0][0] = len(p.sc.GradMasks)
 			p.Save()
 			p.Scale(4, 1)
 			p.FillPath(rectPath(0, 0, 20, 20), grad)
 			p.Restore()
+			ranges[0][1] = len(p.sc.GradMasks)
 
 			// 2. Rotate(pi/4) + Scale(2, 1) around (120, 20).
+			ranges[1][0] = len(p.sc.GradMasks)
 			p.Save()
 			p.Translate(120, 20)
 			p.Rotate(math.Pi / 4)
 			p.Scale(2, 1)
 			p.FillPath(rectPath(0, 0, 20, 20), LinearGradient(0, 0, 20, 0, Stop(0, red), Stop(1, blue)))
 			p.Restore()
+			ranges[1][1] = len(p.sc.GradMasks)
 
 			// 3. Shear via Rotate(pi/4) -> Scale(3, 1) -> Rotate(-pi/4) around (10, 40).
+			ranges[2][0] = len(p.sc.GradMasks)
 			p.Save()
 			p.Translate(10, 40)
 			p.Rotate(math.Pi / 4)
@@ -1149,6 +1204,7 @@ func TestCanvasLinearGradientAffine(t *testing.T) {
 			p.Rotate(-math.Pi / 4)
 			p.FillPath(rectPath(-10, -10, 40, 40), LinearGradient(0, 0, 20, 0, Stop(0, red), Stop(1, blue)))
 			p.Restore()
+			ranges[2][1] = len(p.sc.GradMasks)
 		}).Width(220).Height(120)
 	})
 	h := NewHeadless(v, HeadlessOptions{Width: 220, Height: 120})
@@ -1157,30 +1213,30 @@ func TestCanvasLinearGradientAffine(t *testing.T) {
 		t.Fatal(errs)
 	}
 	sc := sceneOf(h)
-	if len(sc.Images) != 3 {
-		t.Fatalf("got %d gradient images, want 3", len(sc.Images))
+	if len(sc.Images) != 0 || len(sc.GradMasks) < 3 {
+		t.Fatalf("got %d images and %d gradMasks, want 0 and >=3", len(sc.Images), len(sc.GradMasks))
 	}
-	// Image 0: Scale(4,1) at phys (40, 0) -> user (10, 0) -> t=0.5 (50/50 red+blue).
-	if r, _, b, a, ok := imageColorAt(sc.Images[0:1], 40, 1); !ok || a != 255 || r < 105 || r > 150 || b < 105 || b > 150 {
+	// Region 0: Scale(4,1) at phys (40, 0) -> user (10, 0) -> t=0.5 (50/50 red+blue).
+	if r, _, b, a, ok := gradMaskColorAt(sc.GradMasks[ranges[0][0]:ranges[0][1]], 40, 1); !ok || a != 255 || r < 105 || r > 150 || b < 105 || b > 150 {
 		t.Errorf("Scale(4,1) linear gradient at phys(40,1) = (%d,%d,%d) ok=%v, want ~50/50 blend", r, b, a, ok)
 	}
-	if r, _, b, a, ok := imageColorAt(sc.Images[0:1], 40, 10); !ok || a != 255 || b < 245 || r > 10 {
+	if r, _, b, a, ok := gradMaskColorAt(sc.GradMasks[ranges[0][0]:ranges[0][1]], 40, 10); !ok || a != 255 || b < 245 || r > 10 {
 		t.Errorf("Scale(4,1) linear gradient at phys(40,10) = (%d,%d,%d) ok=%v, want blue (t=1)", r, b, a, ok)
 	}
 
-	// Image 1: Rotate(pi/4)+Scale(2,1) user (10, 10) -> phys(120 + 20*cos - 10*sin, 20 + 20*sin + 10*cos) -> t=0.5.
+	// Region 1: Rotate(pi/4)+Scale(2,1) user (10, 10) -> phys(120 + 20*cos - 10*sin, 20 + 20*sin + 10*cos) -> t=0.5.
 	sn, cs := math.Sincos(math.Pi / 4)
 	px1 := int(math.Round(120 + 20*cs - 10*sn))
 	py1 := int(math.Round(20 + 20*sn + 10*cs))
-	if r, _, b, a, ok := imageColorAt(sc.Images[1:2], px1, py1); !ok || a != 255 || r < 110 || r > 145 || b < 110 || b > 145 {
+	if r, _, b, a, ok := gradMaskColorAt(sc.GradMasks[ranges[1][0]:ranges[1][1]], px1, py1); !ok || a != 255 || r < 110 || r > 145 || b < 110 || b > 145 {
 		t.Errorf("Rotate+Scale linear gradient at (%d,%d) = (%d,%d,%d) ok=%v, want ~50/50 blend", px1, py1, r, b, a, ok)
 	}
 
-	// Image 2: Shear matrix M = R(pi/4)*diag(3,1)*R(-pi/4) = [[2, 1], [1, 2]].
+	// Region 2: Shear matrix M = R(pi/4)*diag(3,1)*R(-pi/4) = [[2, 1], [1, 2]].
 	// User isoline u_x = 10 (t=0.5) inside rect [-10..30]x[-10..30]:
 	// user(10, -5)->phys(25, 40), user(10, 0)->phys(30, 50), user(10, 5)->phys(35, 60).
 	for _, pt := range []image.Point{{25, 40}, {30, 50}, {35, 60}} {
-		if r, _, b, a, ok := imageColorAt(sc.Images[2:3], pt.X, pt.Y); !ok || a != 255 || r < 110 || r > 145 || b < 110 || b > 145 {
+		if r, _, b, a, ok := gradMaskColorAt(sc.GradMasks[ranges[2][0]:ranges[2][1]], pt.X, pt.Y); !ok || a != 255 || r < 110 || r > 145 || b < 110 || b > 145 {
 			t.Errorf("Sheared linear gradient at %v = (%d,%d,%d) ok=%v, want ~50/50 blend (t=0.5)", pt, r, b, a, ok)
 		}
 	}
@@ -1731,9 +1787,9 @@ func TestCanvasBrushAndFiveVerbs(t *testing.T) {
 	if scPtr.Quads[1].Radii != (scene.UniformRadii(0)) {
 		t.Errorf("FillRoundedRect(r<=0) Radii = %v, want 0", scPtr.Quads[1].Radii)
 	}
-	// Images expected: FillPath(grad), FillPathEvenOdd(grad), StrokePath(grad) = 3 gradient images.
-	if len(scPtr.Images) != 3 {
-		t.Fatalf("got %d images, want 3", len(scPtr.Images))
+	// GradMasks expected: FillPath(grad), FillPathEvenOdd(grad), StrokePath(grad) = 3 gradient masks.
+	if len(scPtr.Images) != 0 || len(scPtr.GradMasks) != 3 {
+		t.Fatalf("got %d images and %d gradMasks, want 0 and 3", len(scPtr.Images), len(scPtr.GradMasks))
 	}
 	if len(scPtr.Glyphs) == 0 {
 		t.Error("DrawText produced no glyphs")
@@ -1948,12 +2004,17 @@ func TestCanvasStrokeQuadFastPathRules(t *testing.T) {
 		t.Fatalf("tiny scale errors: %v", errs)
 	}
 	scTiny := sceneOf(hTiny)
-	if len(scTiny.Masks) == 0 || len(scTiny.Images) < 3 {
-		t.Fatalf("tiny scale expected non-empty masks and gradient images, got masks=%d images=%d", len(scTiny.Masks), len(scTiny.Images))
+	if len(scTiny.Masks) == 0 || len(scTiny.Images) < 1 || len(scTiny.GradMasks) < 2 {
+		t.Fatalf("tiny scale expected non-empty masks, radial images, and linear gradMasks, got masks=%d images=%d gradMasks=%d", len(scTiny.Masks), len(scTiny.Images), len(scTiny.GradMasks))
 	}
 	for _, im := range scTiny.Images {
 		if !allFinite(im.Bounds.X, im.Bounds.Y, im.Bounds.W, im.Bounds.H) || im.Src == nil {
 			t.Fatalf("invalid tiny scale image: %+v", im)
+		}
+	}
+	for _, gm := range scTiny.GradMasks {
+		if !allFinite(gm.X, gm.Y, gm.T0, gm.GX, gm.GY, gm.Opacity) || gm.Src == nil {
+			t.Fatalf("invalid tiny scale gradMask: %+v", gm)
 		}
 	}
 	// Verify heterogeneous gradients produced distinct RGB colors at full-coverage pixels (A==255)
@@ -1988,6 +2049,32 @@ func TestCanvasStrokeQuadFastPathRules(t *testing.T) {
 		}
 		if !haveFirst || !varied {
 			t.Errorf("tiny-scale gradient image[%d] collapsed or lacked full-coverage RGB variation (haveFirst=%v varied=%v)", idx, haveFirst, varied)
+		}
+	}
+	for idx, gm := range scTiny.GradMasks {
+		var first [3]uint8
+		haveFirst, varied := false, false
+		b := gm.Src.Bounds()
+		for y := range b.Dy() {
+			for x := range b.Dx() {
+				r, g, bl, a, ok := shadeGradMaskPixel(gm, x, y)
+				if !ok || a != 255 {
+					continue
+				}
+				cur := [3]uint8{r, g, bl}
+				if !haveFirst {
+					first, haveFirst = cur, true
+				} else if rgbDist(cur, first) >= 20 {
+					varied = true
+					break
+				}
+			}
+			if varied {
+				break
+			}
+		}
+		if !haveFirst || !varied {
+			t.Errorf("tiny-scale gradient mask[%d] collapsed or lacked full-coverage RGB variation (haveFirst=%v varied=%v)", idx, haveFirst, varied)
 		}
 	}
 }
@@ -2150,9 +2237,8 @@ func TestCanvasR2HighAspectPartialRoundAndFlatEllipse(t *testing.T) {
 			h := NewHeadless(v, HeadlessOptions{Width: 64, Height: 64})
 			defer h.Close()
 			sc := sceneOf(h)
-			_, _, _, _, okTop := imageColorAt(sc.Images, 32, 8)
-			rTop, _, bTop, aTop, _ := imageColorAt(sc.Images, 32, 8)
-			rBot, _, bBot, aBot, okBot := imageColorAt(sc.Images, 32, 56)
+			rTop, bTop, aTop, okTop := rasterColorAt(sc, 32, 8)
+			rBot, bBot, aBot, okBot := rasterColorAt(sc, 32, 56)
 			if !okTop || !okBot || aTop != 255 || aBot != 255 || rTop <= 150 || bTop >= 100 || bBot <= 150 || rBot >= 100 {
 				t.Fatalf("%s high-aspect gradient failed: (32,8)=(%d,*,%d,%d ok=%v) (32,56)=(%d,*,%d,%d ok=%v)",
 					tc.name, rTop, bTop, aTop, okTop, rBot, bBot, aBot, okBot)
@@ -2200,7 +2286,7 @@ func TestCanvasR2HighAspectPartialRoundAndFlatEllipse(t *testing.T) {
 			h := NewHeadless(v, HeadlessOptions{Width: 120, Height: 120})
 			defer h.Close()
 			sc := sceneOf(h)
-			if len(sc.Masks) == 0 && len(sc.Images) == 0 {
+			if len(sc.Masks) == 0 && len(sc.GradMasks) == 0 && len(sc.Images) == 0 {
 				t.Fatal("flat ellipse emitted no rasterized primitives")
 			}
 			for _, m := range sc.Masks {
@@ -2273,11 +2359,12 @@ func TestCanvasR3BlockingAndEdgeCases(t *testing.T) {
 			defer h.Close()
 			sc := sceneOf(h)
 			if tc.grad {
-				if _, _, _, aCenter, ok := imageColorAt(sc.Images, 40, 40); ok && aCenter != 0 {
+				// sameBlueGrad collapses to the solid Masks path.
+				if aCenter := maskAlphaAt(sc.Masks, 40, 40); aCenter != 0 {
 					t.Errorf("aniso ring center (40,40) unexpectedly filled alpha=%d", aCenter)
 				}
-				if _, _, _, aRing, ok := imageColorAt(sc.Images, 56, 40); !ok || aRing == 0 {
-					t.Errorf("aniso ring edge (56,40) missing ink: ok=%v alpha=%d", ok, aRing)
+				if aRing := maskAlphaAt(sc.Masks, 56, 40); aRing == 0 {
+					t.Errorf("aniso ring edge (56,40) missing ink: alpha=%d", aRing)
 				}
 			} else {
 				if a := maskAlphaAt(sc.Masks, 40, 40); a != 0 {
@@ -2318,14 +2405,14 @@ func TestCanvasR3BlockingAndEdgeCases(t *testing.T) {
 				defer h.Close()
 				sc := sceneOf(h)
 				if grad {
-					if _, _, _, aC, ok := imageColorAt(sc.Images, 40, 40); !ok || aC != 255 {
-						t.Errorf("center (40,40) ok=%v a=%d, want 255", ok, aC)
+					if a := maskAlphaAt(sc.Masks, 40, 40); a != 255 {
+						t.Errorf("center (40,40) a=%d, want 255", a)
 					}
-					if _, _, _, aE, ok := imageColorAt(sc.Images, 55, 40); !ok || aE == 0 {
-						t.Errorf("disc edge (55,40) ok=%v a=%d, want >0", ok, aE)
+					if a := maskAlphaAt(sc.Masks, 55, 40); a == 0 {
+						t.Errorf("disc edge (55,40) a=%d, want >0", a)
 					}
-					if _, _, _, aOut, ok := imageColorAt(sc.Images, 52, 52); ok && aOut != 0 {
-						t.Errorf("corner outside r=16 disc (52,52) alpha=%d, want 0 (not square cap)", aOut)
+					if a := maskAlphaAt(sc.Masks, 52, 52); a != 0 {
+						t.Errorf("corner outside r=16 disc (52,52) alpha=%d, want 0 (not square cap)", a)
 					}
 				} else {
 					if a := maskAlphaAt(sc.Masks, 40, 40); a != 255 {
@@ -2357,12 +2444,12 @@ func TestCanvasR3BlockingAndEdgeCases(t *testing.T) {
 	hGrad := NewHeadless(vGrad, HeadlessOptions{Width: 128, Height: 128, Scale: 1})
 	defer hGrad.Close()
 	scGrad := sceneOf(hGrad)
-	rMid, gMid, bMid, aMid, okMid := imageColorAt(scGrad.Images, 24, 64)
+	rMid, gMid, bMid, aMid, okMid := gradMaskColorAt(scGrad.GradMasks, 24, 64)
 	if !okMid || aMid != 255 || gMid != 0 || rMid < 100 || rMid > 155 || bMid < 100 || bMid > 155 {
 		t.Fatalf("composite linear gradient (24,64) = (%d,%d,%d,%d ok=%v), want ~0.51 red/blue mix", rMid, gMid, bMid, aMid, okMid)
 	}
-	rLeft, _, bLeft, aLeft, okLeft := imageColorAt(scGrad.Images, 8, 64)
-	rRight, _, bRight, aRight, okRight := imageColorAt(scGrad.Images, 40, 64)
+	rLeft, _, bLeft, aLeft, okLeft := gradMaskColorAt(scGrad.GradMasks, 8, 64)
+	rRight, _, bRight, aRight, okRight := gradMaskColorAt(scGrad.GradMasks, 40, 64)
 	if !okLeft || !okRight || aLeft != 255 || aRight != 255 || !(rLeft > bLeft && bRight > rRight) {
 		t.Fatalf("composite gradient directional check failed: left=(%d,*,%d) right=(%d,*,%d)", rLeft, bLeft, rRight, bRight)
 	}
@@ -2447,11 +2534,12 @@ func TestCanvasR4UnifiedConvergenceCases(t *testing.T) {
 			defer h.Close()
 			sc := sceneOf(h)
 			if tc.grad {
-				if _, _, _, aC, ok := imageColorAt(sc.Images, 40, 40); ok && aC != 0 {
+				// sameBlueGrad collapses to the solid Masks path.
+				if aC := maskAlphaAt(sc.Masks, 40, 40); aC != 0 {
 					t.Errorf("center (40,40) filled alpha=%d, want 0", aC)
 				}
-				if _, _, _, aR, ok := imageColorAt(sc.Images, 24, 40); !ok || aR == 0 {
-					t.Errorf("ring (24,40) missing ink: ok=%v alpha=%d", ok, aR)
+				if aR := maskAlphaAt(sc.Masks, 24, 40); aR == 0 {
+					t.Errorf("ring (24,40) missing ink: alpha=%d", aR)
 				}
 			} else {
 				if a := maskAlphaAt(sc.Masks, 40, 40); a != 0 {
@@ -2488,11 +2576,11 @@ func TestCanvasR4UnifiedConvergenceCases(t *testing.T) {
 			defer h.Close()
 			sc := sceneOf(h)
 			if grad {
-				if _, _, _, aIn, ok := imageColorAt(sc.Images, 40, 49); !ok || aIn == 0 {
-					t.Errorf("oval bottom edge (40,49) missing: ok=%v a=%d", ok, aIn)
+				if a := maskAlphaAt(sc.Masks, 40, 49); a == 0 {
+					t.Errorf("oval bottom edge (40,49) missing: a=%d", a)
 				}
-				if _, _, _, aOut, ok := imageColorAt(sc.Images, 40, 53); ok && aOut != 0 {
-					t.Errorf("outside oval Y=50 at (40,53) filled alpha=%d, want 0", aOut)
+				if a := maskAlphaAt(sc.Masks, 40, 53); a != 0 {
+					t.Errorf("outside oval Y=50 at (40,53) filled alpha=%d, want 0", a)
 				}
 			} else {
 				if a := maskAlphaAt(sc.Masks, 40, 49); a == 0 {
@@ -2573,7 +2661,7 @@ func TestCanvasR5FinalConvergenceHeadless(t *testing.T) {
 			defer h.Close()
 			sc := sceneOf(h)
 			if useGrad {
-				if _, _, _, aC, ok := imageColorAt(sc.Images, 40, 40); !ok || aC != 255 {
+				if _, _, _, aC, ok := gradMaskColorAt(sc.GradMasks, 40, 40); !ok || aC != 255 {
 					t.Errorf("T01 grad center (40,40) ok=%v a=%d, want 255", ok, aC)
 				}
 			} else {
@@ -2670,7 +2758,7 @@ func TestCanvasR5FinalConvergenceHeadless(t *testing.T) {
 							if q := sc.Quads[0].Bounds; math.Abs(float64(q.X+q.W)-float64(tc.wantRight)) > 0.5 {
 								t.Fatalf("%s quad right edge = %v, want ~%v", label, q.X+q.W, tc.wantRight)
 							}
-						} else if _, _, _, aOut, ok := imageColorAt(sc.Images, int(tc.wantRight+4), 40); ok && aOut != 0 {
+						} else if _, _, _, aOut, ok := gradMaskColorAt(sc.GradMasks, int(tc.wantRight+4), 40); ok && aOut != 0 {
 							t.Fatalf("%s slow (%v,40) alpha=%d, want 0", label, tc.wantRight+4, aOut)
 						}
 					} else {
@@ -2682,9 +2770,9 @@ func TestCanvasR5FinalConvergenceHeadless(t *testing.T) {
 							if q := sc.Quads[0].Bounds; math.Abs(float64(q.X+q.W)-wantScaledRight) > 0.5 {
 								t.Fatalf("%s ScaleEffect(2) quad right edge = %v, want ~%v", label, q.X+q.W, wantScaledRight)
 							}
-						} else if _, _, _, aIn, ok := imageColorAt(sc.Images, tc.inPt[0], tc.inPt[1]); !ok || aIn == 0 {
+						} else if _, _, _, aIn, ok := gradMaskColorAt(sc.GradMasks, tc.inPt[0], tc.inPt[1]); !ok || aIn == 0 {
 							t.Fatalf("%s ScaleEffect(2) slow %v ok=%v a=%d, want >0", label, tc.inPt, ok, aIn)
-						} else if _, _, _, aOut, okO := imageColorAt(sc.Images, tc.outPt[0], tc.outPt[1]); okO && aOut != 0 {
+						} else if _, _, _, aOut, okO := gradMaskColorAt(sc.GradMasks, tc.outPt[0], tc.outPt[1]); okO && aOut != 0 {
 							t.Fatalf("%s ScaleEffect(2) slow %v a=%d, want 0", label, tc.outPt, aOut)
 						}
 					}
@@ -2796,12 +2884,12 @@ func TestCanvasR5FinalConvergenceHeadless(t *testing.T) {
 			defer hC.Close()
 			hG := NewHeadless(vG, HeadlessOptions{Width: 80, Height: 80, Scale: 1})
 			defer hG.Close()
-			_, _, _, aG, okG := imageColorAt(sceneOf(hG).Images, 40, 20)
+			_, _, _, aG, okG := gradMaskColorAt(sceneOf(hG).GradMasks, 40, 20)
 			if join == JoinMiter || join == JoinRound {
 				if !okG || aG != 255 {
 					t.Errorf("T16 grad end (40,20) ok=%v a=%d, want 255", okG, aG)
 				}
-			} else if _, _, _, aC, _ := imageColorAt(sceneOf(hG).Images, 40, 24); aC != 255 || maskAlphaAt(sceneOf(hC).Masks, 40, 24) != 255 {
+			} else if _, _, _, aC, _ := gradMaskColorAt(sceneOf(hG).GradMasks, 40, 24); aC != 255 || maskAlphaAt(sceneOf(hC).Masks, 40, 24) != 255 {
 				t.Errorf("T16 JoinBevel center missing coverage")
 			}
 		})

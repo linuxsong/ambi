@@ -26,6 +26,14 @@ type glyphInstance struct {
 	color [4]float32
 }
 
+type gradMaskInstance struct {
+	rect [4]float32 // x, y, w, h (whole pixels; also the mask texel size)
+	uv   [4]float32 // mask page x, y in texels, clipIndex, unused
+	grad [4]float32 // tOrigin, gx, gy, opacity
+	c0   [4]float32 // premultiplied RGBA stop 0
+	c1   [4]float32 // premultiplied RGBA stop 1
+}
+
 type shadowInstance struct {
 	rect   [4]float32 // casting rectangle after spread: x, y, w, h
 	color  [4]float32
@@ -43,10 +51,11 @@ type imageInstance struct {
 }
 
 const (
-	quadStride   = uint64(unsafe.Sizeof(quadInstance{}))
-	glyphStride  = uint64(unsafe.Sizeof(glyphInstance{}))
-	shadowStride = uint64(unsafe.Sizeof(shadowInstance{}))
-	imageStride  = uint64(unsafe.Sizeof(imageInstance{}))
+	quadStride     = uint64(unsafe.Sizeof(quadInstance{}))
+	glyphStride    = uint64(unsafe.Sizeof(glyphInstance{}))
+	gradMaskStride = uint64(unsafe.Sizeof(gradMaskInstance{}))
+	shadowStride   = uint64(unsafe.Sizeof(shadowInstance{}))
+	imageStride    = uint64(unsafe.Sizeof(imageInstance{}))
 )
 
 // shaderSource holds every pipeline. All rendering pipelines bind the viewport
@@ -396,6 +405,42 @@ fn fs_atlas(in: GlyphOut) -> @location(0) vec4<f32> {
 	return vec4<f32>(textureLoad(tex, vec2<i32>(floor(in.uv)), 0).r, 0.0, 0.0, 1.0);
 }
 
+struct GradMaskOut {
+	@builtin(position) pos: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+	@location(1) local: vec2<f32>,
+	@location(2) @interpolate(flat) grad: vec4<f32>,
+	@location(3) @interpolate(flat) c0: vec4<f32>,
+	@location(4) @interpolate(flat) c1: vec4<f32>,
+	@location(5) @interpolate(flat) clip_idx: f32,
+};
+
+@vertex
+fn vs_grad_mask(@builtin(vertex_index) vi: u32,
+	@location(0) rect: vec4<f32>, @location(1) uv: vec4<f32>,
+	@location(2) grad: vec4<f32>, @location(3) c0: vec4<f32>,
+	@location(4) c1: vec4<f32>) -> GradMaskOut {
+	let c = corner(vi);
+	var o: GradMaskOut;
+	o.local = c * rect.zw;
+	o.pos = to_clip(rect.xy + o.local);
+	o.uv = uv.xy + o.local;
+	o.grad = grad;
+	o.c0 = c0;
+	o.c1 = c1;
+	o.clip_idx = uv.z;
+	return o;
+}
+
+@fragment
+fn fs_grad_mask(in: GradMaskOut) -> @location(0) vec4<f32> {
+	let coverage = textureLoad(tex, vec2<i32>(floor(in.uv)), 0).r;
+	let t = clamp(in.grad.x + in.local.x * in.grad.y + in.local.y * in.grad.z, 0.0, 1.0);
+	let pm = mix(in.c0, in.c1, t);
+	let weight = coverage * in.grad.w * clip_mask_chain(in.pos.xy, in.clip_idx);
+	return pm * weight;
+}
+
 struct ShadowOut {
 	@builtin(position) pos: vec4<f32>,
 	@location(0) @interpolate(flat) rect: vec4<f32>,
@@ -646,12 +691,13 @@ fn fs_layer(in: LayerOut) -> @location(0) vec4<f32> {
 
 // pipelineSet holds the pipelines for one target format.
 type pipelineSet struct {
-	format webgpu.TextureFormat
-	quad   webgpu.RenderPipeline
-	glyph  webgpu.RenderPipeline
-	shadow webgpu.RenderPipeline
-	image  webgpu.RenderPipeline
-	layer  webgpu.RenderPipeline // composites layer pages
+	format   webgpu.TextureFormat
+	quad     webgpu.RenderPipeline
+	glyph    webgpu.RenderPipeline
+	gradMask webgpu.RenderPipeline
+	shadow   webgpu.RenderPipeline
+	image    webgpu.RenderPipeline
+	layer    webgpu.RenderPipeline // composites layer pages
 }
 
 // shaderModule compiles shaderSource once.
@@ -856,10 +902,11 @@ func (c *Context) pipelines(format webgpu.TextureFormat) (*pipelineSet, error) {
 	p := &pipelineSet{format: format}
 	p.quad = c.createPipeline(format, "vs_quad", "fs_quad", quadStride, false, c.layout0)
 	p.glyph = c.createPipeline(format, "vs_glyph", "fs_glyph", glyphStride, false, c.layout01Tex)
+	p.gradMask = c.createPipeline(format, "vs_grad_mask", "fs_grad_mask", gradMaskStride, true, c.layout01Tex)
 	p.shadow = c.createPipeline(format, "vs_shadow", "fs_shadow", shadowStride, false, c.layout0)
 	p.image = c.createPipeline(format, "vs_image", "fs_image", imageStride, true, c.layout01TexSamp)
 	p.layer = c.createPipeline(format, "vs_layer", "fs_layer", layerStride, true, c.layout01TexSamp)
-	if p.quad == 0 || p.glyph == 0 || p.shadow == 0 || p.image == 0 || p.layer == 0 {
+	if p.quad == 0 || p.glyph == 0 || p.gradMask == 0 || p.shadow == 0 || p.image == 0 || p.layer == 0 {
 		c.releaseSet(p)
 		return nil, c.faultOr("gpu: render pipeline creation failed")
 	}
@@ -993,7 +1040,7 @@ func (c *Context) releaseGlyphBindGroup() {
 }
 
 func (c *Context) releaseSet(p *pipelineSet) {
-	for _, pl := range []webgpu.RenderPipeline{p.quad, p.glyph, p.shadow, p.image, p.layer} {
+	for _, pl := range []webgpu.RenderPipeline{p.quad, p.glyph, p.gradMask, p.shadow, p.image, p.layer} {
 		if pl != 0 {
 			c.draw.ReleaseRenderPipeline(pl)
 		}

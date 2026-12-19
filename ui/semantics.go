@@ -305,16 +305,12 @@ func (s *semBuilder) compute(n *node, depth int, key string) *semOut {
 	default:
 		spliced := n.role == RoleNone && (n.id == "" || n.attrs != nil && n.attrs.exposure == semanticChildrenOnly)
 		scope, uncached := s.labelScope, s.uncached
-		switch n.role {
-		case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
-			RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		if isLabelTextControlRole(n.role) {
 			s.labelScope = semLabelControl
-		default:
-			if scope == semLabelControl && semanticLabelBoundary(n) {
-				// A memoized descendant can move across this boundary without
-				// its labelText bit changing. Keep its cached label output intact.
-				s.labelScope, s.uncached = semLabelBody, true
-			}
+		} else if scope == semLabelControl && semanticLabelBoundary(n) {
+			// A memoized descendant can move across this boundary without
+			// its labelText bit changing. Keep its cached label output intact.
+			s.labelScope, s.uncached = semLabelBody, true
 		}
 		var only *semOut
 		switch {
@@ -331,7 +327,7 @@ func (s *semBuilder) compute(n *node, depth int, key string) *semOut {
 		sn = s.control(n)
 	}
 	switch {
-	case n.menuOpener == menuOpenerButton || n.kind == kindText && n.expanded != 0:
+	case n.menuOpener == menuOpenerButton || (n.role == RoleMenuItem && n.expanded != 0) || n.kind == kindText && n.expanded != 0:
 		sn.HasPopup = "menu"
 	case n.sel != nil && n.expanded != 0:
 		sn.HasPopup = "listbox"
@@ -520,6 +516,9 @@ func (s *semBuilder) control(n *node) *agent.Node {
 		// A label made of private text is private itself.
 		sn.Label, sn.Private = s.collectText(n)
 	}
+	if n.sel != nil && n.sel.placeholder != "" && n.sel.placeholder != sn.Label {
+		sn.Placeholder = n.sel.placeholder
+	}
 	if n.kind == kindTextField {
 		if n.tf.secure {
 			sn.Value, sn.Secure = "", true // for every session and accessibility
@@ -553,6 +552,9 @@ func (s *semBuilder) control(n *node) *agent.Node {
 		sn.Disabled = sn.Disabled || a.unavailable
 		if g := a.grid; g != nil {
 			sn.RowCount, sn.ColumnCount, sn.RowIndex, sn.ColumnIndex = g.rowCount, g.columnCount, g.rowIndex, g.columnIndex
+		}
+		if role == RoleTreeGrid && a.multi {
+			sn.Multiselectable = true
 		}
 		if a.row {
 			i := a.index
@@ -1061,7 +1063,16 @@ func activeCollectionDescendant(l *listSpec, kids []semEntry) string {
 	if l.multi != nil {
 		target = l.cursorRow
 	}
-	if target >= 0 {
+	if target >= 0 && target < l.n {
+		if l.tree != nil && l.tree.gridRows {
+			wantID := joinID(l.id, l.key(target))
+			for _, k := range kids {
+				if k.n.ID == wantID {
+					return k.n.ID
+				}
+			}
+			return ""
+		}
 		want := l.itemIndex(target)
 		if want < 0 {
 			return ""
@@ -1144,13 +1155,16 @@ func (f *frame) matchPopupListActiveID(layer, n, focusNode *node) string {
 
 func (f *frame) popupListActiveID(listNode *node) string {
 	l := listNode.list
-	if l == nil || !l.popupMode || l.grid != nil || (!l.selectable && l.selected < 0) || len(listNode.children) == 0 {
+	if l == nil || !l.popupMode || l.grid != nil || (!l.selectable && l.selected < 0 && (l.popup == nil || !l.popup.hasActiveRow)) || len(listNode.children) == 0 {
 		return ""
 	}
 	rows := listNode.children[0].children
-	target := l.selected
-	if l.multi != nil {
-		target = l.cursorRow
+	target, explicit := l.activeDescendantRow()
+	if !explicit {
+		target = l.selected
+		if l.multi != nil {
+			target = l.cursorRow
+		}
 	}
 	if target >= 0 {
 		for _, rn := range rows {
@@ -1163,7 +1177,7 @@ func (f *frame) popupListActiveID(listNode *node) string {
 		}
 		return ""
 	}
-	if l.multi == nil || l.multi.s.cursor != "" {
+	if explicit || l.multi == nil || l.multi.s.cursor != "" {
 		return ""
 	}
 	sole := ""

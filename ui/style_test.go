@@ -22,9 +22,9 @@ func TestStyleSizesAndBands(t *testing.T) {
 		}{
 			{"Style", unsafe.Sizeof(Style{}), 312},
 			{"textStyle", unsafe.Sizeof(textStyle{}), 48},
-			{"DivElement", unsafe.Sizeof(DivElement{}), 992},       // ADR-057 (+16B radii); 992+8=1000B <= 1024B class
-			{"TextElement", unsafe.Sizeof(TextElement{}), 600},     // 600+8=608B <= 640B class
-			{"SelectElement", unsafe.Sizeof(SelectElement{}), 600}, // 600+8=608B <= 640B class
+			{"DivElement", unsafe.Sizeof(DivElement{}), 992},                       // ADR-057 (+16B radii); 992+8=1000B <= 1024B class
+			{"TextElement", unsafe.Sizeof(TextElement{}), 600},                     // 600+8=608B <= 640B class
+			{"SelectElement[string]", unsafe.Sizeof(SelectElement[string]{}), 600}, // 600+8=608B <= 640B class
 			{"CheckboxElement", unsafe.Sizeof(CheckboxElement{}), 592},
 			{"ButtonElement", unsafe.Sizeof(ButtonElement{}), 632}, // 632+8=640B exact fit in 640B class
 			{"ImageElement", unsafe.Sizeof(ImageElement{}), 560},

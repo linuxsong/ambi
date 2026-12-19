@@ -62,7 +62,13 @@ func (v *menuView) Render(cx *Cx) Element {
 		Child(canvas).
 		Child(Button("more", "More").Menu(v.items(cx)...)).
 		Child(Button("other", "Other").OnClick(func(cx *Cx) { v.log = append(v.log, "other") })).
-		Child(Select("sel", []string{"a", "b"}, v.sel).OnChange(func(cx *Cx, i int) { v.sel = i })).
+		Child(SelectStrings("sel", []string{"a", "b"}).SelectedKey([]string{"a", "b"}[v.sel]).OnSelect(func(cx *Cx, _ string, item string) {
+			if item == "b" {
+				v.sel = 1
+			} else {
+				v.sel = 0
+			}
+		})).
 		Child(TextField("name", v.name).OnChange(func(_ *Cx, s string) { v.name = s })).
 		Child(editor)
 	if v.modal {
@@ -75,8 +81,13 @@ func (v *menuView) Render(cx *Cx) Element {
 
 func newMenuTest(t *testing.T) (*menuView, *Headless) {
 	t.Helper()
+	return newMenuTestWithClock(t, false)
+}
+
+func newMenuTestWithClock(t *testing.T, manualClock bool) (*menuView, *Headless) {
+	t.Helper()
 	v := &menuView{}
-	h := NewHeadless(v, HeadlessOptions{Width: 600, Height: 500})
+	h := NewHeadless(v, HeadlessOptions{Width: 600, Height: 500, ManualClock: manualClock})
 	t.Cleanup(h.Close)
 	return v, h
 }
@@ -149,16 +160,23 @@ func TestMenuOpenByRightClickAndChoose(t *testing.T) {
 	if n := h.Find("canvas/menu/item0"); n.Checked != nil {
 		t.Fatal("ordinary items report no checked state")
 	}
-	// Hovering a submenu item opens the submenu; choosing in it closes all.
-	must(t, h.Hover("canvas/menu/item4"))
-	must(t, h.Click("canvas/menu/item4/menu/print"))
-	if !slices.Equal(v.log, []string{"copy", "wrap", "print"}) || h.Find("canvas/menu") != nil {
+	// Hovering a submenu item opens the submenu after the open delay; choosing in it closes all.
+	hm := NewHeadless(v, HeadlessOptions{Width: 600, Height: 500, ManualClock: true})
+	defer hm.Close()
+	must(t, hm.RightClick("canvas"))
+	must(t, hm.Hover("canvas/menu/item4"))
+	if hm.Find("canvas/menu/item4/menu") != nil {
+		t.Fatal("hover opened submenu before delay")
+	}
+	hm.Advance(menuSubOpenDelay)
+	must(t, hm.Click("canvas/menu/item4/menu/print"))
+	if !slices.Equal(v.log, []string{"copy", "wrap", "print"}) || hm.Find("canvas/menu") != nil {
 		t.Fatalf("log %v", v.log)
 	}
 }
 
 func TestMenuEscapeAfterHoverSubmenu(t *testing.T) {
-	_, h := newMenuTest(t)
+	_, h := newMenuTestWithClock(t, true)
 	h.Focus("canvas")
 	must(t, h.RightClick("canvas"))
 	const parent = "canvas/menu/item4"
@@ -167,6 +185,7 @@ func TestMenuEscapeAfterHoverSubmenu(t *testing.T) {
 			must(t, h.Hover("canvas/menu/item0"))
 		}
 		must(t, h.Hover(parent))
+		h.Advance(menuSubOpenDelay)
 		if h.Find(parent+"/menu") == nil {
 			t.Fatalf("hover %d did not open the submenu", i+1)
 		}

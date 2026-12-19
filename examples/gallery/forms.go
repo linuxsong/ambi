@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -177,22 +178,31 @@ func (p *formsPage) Render(cx *ui.Cx) ui.Element {
 	}
 	colors := []string{"Blue", "Blue Gray", "Blue Violet", "Amber", "Moss"}
 	swatches := []uint32{0x2563EB, 0x64748B, 0x7C3AED, 0xD97706, 0x3F6212}
-	accent := ui.Select("accent-color", colors, p.accentColor).Searchable().Width(220).
-		OptionContent(func(cx *ui.Cx, index int, state ui.OptionState) ui.Element {
+	accent := ui.SelectStrings("accent-color", colors).SelectedKey(colors[p.accentColor]).Searchable().Width(220).
+		OptionContent(func(cx *ui.Cx, item string, state ui.OptionState) ui.Element {
+			index := max(0, slices.Index(colors, item))
 			row := ui.Row(
 				ui.Div().Size(12).Shrink(0).Radius(3).Background(ui.RGB(swatches[index])),
-				ui.Text(colors[index]).Truncate(),
+				ui.Text(item).Truncate(),
 			).Gap(8)
 			if state.Highlighted {
 				row.Child(ui.Text(fmt.Sprintf("#%06X", swatches[index])).TextColor(cx.Theme().TextMuted))
 			}
 			return row
 		}).
-		OnChange(func(_ *ui.Cx, index int) { p.accentColor = index })
+		OnSelect(func(_ *ui.Cx, _ string, item string) {
+			if i := slices.Index(colors, item); i >= 0 {
+				p.accentColor = i
+			}
+		})
 	pickers := card("Pickers",
 		ui.Div().Row().Gap(16).FlexWrap().
-			Child(ui.Field("Country", ui.Select("country", countries, p.country).Searchable().Width(220).
-				OnChange(func(cx *ui.Cx, i int) { p.country = i }))).
+			Child(ui.Field("Country", ui.SelectStrings("country", countries).SelectedKey(countries[p.country]).Searchable().Width(220).
+				OnSelect(func(cx *ui.Cx, _ string, item string) {
+					if i := slices.Index(countries, item); i >= 0 {
+						p.country = i
+					}
+				}))).
 			Child(ui.Field("Language", ui.Combobox("language", p.language, suggestions).
 				OnChange(func(_ *ui.Cx, s string) { p.language = s }).
 				Placeholder("Start typing…").Width(220))).

@@ -95,9 +95,7 @@ func (b *builder) memoInput(parent *node, ts textStyle, disabled bool) memoInput
 		in.fill = parent.up == nil || parent.fillChild
 	}
 	for p := parent; p != nil; p = b.f.parent(p) {
-		switch p.role {
-		case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
-			RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		if isLabelTextControlRole(p.role) {
 			in.labelText = true
 			return in
 		}
@@ -383,7 +381,7 @@ func memoDiv(d *DivElement) bool {
 		d.dragData == nil && d.extDnd == nil && d.defaults == nil && noStateStyles(&d.defStates) && d.toggle == nil &&
 		d.tf == nil && d.list == nil && d.sel == nil && d.onContext == nil && d.menu == nil &&
 		d.onMiddle == nil && d.canvas == nil && d.onPointerMove == nil && d.onPointerLeave == nil && d.onWheel == nil &&
-		d.ind == nil && d.preset != divPresetSectionHeader && d.preset != divPresetListSectionHeader
+		d.ind == nil && d.preset != divPresetSectionHeader && d.preset != divPresetListSectionHeader && d.preset != divPresetMenuSectionHeader
 }
 
 func memoText(t *TextElement) bool {

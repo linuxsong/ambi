@@ -1493,6 +1493,9 @@ func (b *builder) updateGhosts(prev *frame, still bool) {
 		return
 	}
 	for _, g := range prev.exitGhosts() {
+		if ov, ok := b.f.exitMotionOverride(g.anchor); ok && ov.suppress {
+			continue
+		}
 		if n := b.f.byID.get(g.id); n == nil || (n.isHidden() && !n.collapsed) {
 			b.sampleGhost(*g)
 		}

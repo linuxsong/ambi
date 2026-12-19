@@ -43,6 +43,18 @@ const (
 )
 
 // NavigationPage describes a single rendered route inside a NavigationStack.
+//
+// Inside NavigationStack's render callback, cx.ID(rel) resolves inside the
+// page's isolated scope (<stackID>/p<entryID>, or <stackID>/c<gen>p<entryID>
+// after rebinding the stack to a different NavigationHistory instance).
+// Optional HeaderActions are placed under <stackID>/header/actions.
+//
+// As with ForEach and Component callbacks, event callbacks (such as OnClick,
+// OnNavigate, and OnSystemBack) receive a *Cx scoped to the enclosing View;
+// use a Ref or capture cx.ID(...) during render to reference page descendants
+// from callbacks. Cx.Task lifecycles are likewise owned by the enclosing View,
+// so pages that need background tasks canceled or independent KeyedState
+// reclaimed immediately on pop should render through Embed(pageView).
 type NavigationPage struct {
 	// Title is shown in the built-in navigation header (RoleHeading) and cached
 	// as the back-button hint for the following page.
@@ -50,7 +62,8 @@ type NavigationPage struct {
 	// Content is the page body element rendered inside the page's isolated ID
 	// scope (<stackID>/p<entryID>).
 	Content Element
-	// HeaderActions is an optional trailing element placed in the built-in header.
+	// HeaderActions is an optional trailing element placed in the built-in header
+	// under <stackID>/header/actions.
 	HeaderActions Element
 	// CanPop controls whether built-in back UI and shortcuts may pop this page.
 	// A nil pointer defaults to true.
@@ -81,12 +94,23 @@ type NavigationStackElement[T any] struct {
 func (*NavigationStackElement[T]) isElement() {}
 
 // NavigationStack returns a drill-down stack container bound to history.
-// Each history entry receives a stable isolated ID scope <id>/p<entryID>, so
-// pushing equal route values multiple times never collides on descendant IDs.
+//
+// Each history entry receives a stable isolated ID scope <id>/p<entryID> (or
+// <id>/c<gen>p<entryID> after rebinding the same stack ID to a different
+// NavigationHistory instance), so pushing equal route values multiple times or
+// swapping controllers never collides on descendant IDs. Inside render,
+// cx.ID(rel) resolves within that page scope.
 //
 // When the built-in header is shown, it has ID <id>/header, its back button
 // has ID <id>/header/back, its heading has ID <id>/header/title, and optional
 // HeaderActions are placed under <id>/header/actions.
+//
+// As with ForEach and Component callbacks, event callbacks (OnClick,
+// OnNavigate, OnSystemBack) receive a *Cx scoped to the enclosing View; use a
+// Ref or capture cx.ID(...) during render to address page descendants from
+// callbacks. Cx.Task lifecycles belong to the enclosing View; embed a child
+// View via Embed(pageView) when a page needs tasks canceled or independent
+// KeyedState released automatically on pop.
 //
 // NavigationStack subscribes automatically to history.CurrentSource(), so
 // mutations on history refresh the stack even inside an Observed view without
@@ -144,7 +168,8 @@ func (e *NavigationStackElement[T]) PopOnEscape(pop bool) *NavigationStackElemen
 }
 
 // OnNavigate registers a callback invoked after a frame commits with a new
-// active history entry. It is not called on the stack's initial mount.
+// active history entry (or after rebinding to a different NavigationHistory).
+// It is not called on the stack's initial mount.
 func (e *NavigationStackElement[T]) OnNavigate(fn func(cx *Cx, route T)) *NavigationStackElement[T] {
 	e.onNavigate = fn
 	return e
@@ -170,19 +195,30 @@ type navPageSnapshot struct {
 	focusVisible         bool
 	scrollID             string
 	scroll               Point
+	scrollLastMaxY       float32
 	hasScroll            bool
 	keepAlive            bool
 	hasKeepAliveOverride bool
 }
 
 type navStackState struct {
-	initialized  bool
-	lastNavByKey bool
-	lastRev      uint64
-	lastEntryID  uint64
-	lastDir      navTransitionDir
-	lastWidth    float32
-	pages        map[uint64]navPageSnapshot
+	initialized   bool
+	lastNavByKey  bool
+	historyRef    any
+	controllerGen uint64
+	lastRev       uint64
+	lastEntryID   uint64
+	lastDir       navTransitionDir
+	lastWidth     float32
+	pages         map[uint64]navPageSnapshot
+}
+
+func (ns *navStackState) reboundFrom(historyRef any) bool {
+	return ns.initialized && ns.historyRef != historyRef
+}
+
+func (ns *navStackState) entryChanged(historyRef any, entryID uint64) bool {
+	return ns.initialized && (ns.historyRef != historyRef || (ns.lastEntryID != 0 && ns.lastEntryID != entryID))
 }
 
 func cloneNavStackState(src *navStackState) *navStackState {
@@ -200,8 +236,23 @@ type exitMotionOverride struct {
 	suppress bool
 }
 
+type navScrollRestoreTarget struct {
+	scroll   Point
+	lastMaxY float32
+}
+
+type navAncestorMeta struct {
+	entryID         uint64
+	title           string
+	keepAlive       bool
+	hasKeepOverride bool
+}
+
 type navStackCommit struct {
 	id                    string
+	rebound               bool
+	historyRef            any
+	controllerGen         uint64
 	activeEntryID         uint64
 	activePageID          string
 	activeTitle           string
@@ -211,6 +262,7 @@ type navStackCommit struct {
 	dir                   navTransitionDir
 	enterDir              navTransitionDir
 	liveEntryIDs          []uint64
+	ancestors             []navAncestorMeta
 	rootNode              *node
 	onNavigate            func(*Cx)
 	owner                 View
@@ -219,8 +271,9 @@ type navStackCommit struct {
 }
 
 type navStackFrame struct {
-	stacks        []navStackCommit
-	exitOverrides map[string]exitMotionOverride
+	stacks         []navStackCommit
+	exitOverrides  map[string]exitMotionOverride
+	scrollRestores map[string]navScrollRestoreTarget
 }
 
 func (f *frame) ensureNavStacks() *navStackFrame {
@@ -244,6 +297,22 @@ func (f *frame) exitMotionOverride(anchorID string) (exitMotionOverride, bool) {
 	}
 	ov, ok := f.navStacks.exitOverrides[anchorID]
 	return ov, ok
+}
+
+func (f *frame) addNavScrollRestore(scrollID string, target navScrollRestoreTarget) {
+	nf := f.ensureNavStacks()
+	if nf.scrollRestores == nil {
+		nf.scrollRestores = make(map[string]navScrollRestoreTarget)
+	}
+	nf.scrollRestores[scrollID] = target
+}
+
+func (f *frame) navScrollRestore(scrollID string) (navScrollRestoreTarget, bool) {
+	if f == nil || f.navStacks == nil || len(f.navStacks.scrollRestores) == 0 {
+		return navScrollRestoreTarget{}, false
+	}
+	target, ok := f.navStacks.scrollRestores[scrollID]
+	return target, ok
 }
 
 type navKeyAction uint8
@@ -299,17 +368,73 @@ func classifyDesktopNavStackKey(ev KeyEvent, rtl bool) navKeyAction {
 	return navKeyNone
 }
 
-func navPageSegment(entryID uint64) string {
-	return "p" + strconv.FormatUint(entryID, 10)
+func navStackBlockedByPopup(cx *Cx, stackID string) bool {
+	if cx == nil || cx.w == nil || cx.w.presented == nil {
+		return false
+	}
+	f := cx.w.presented
+	stackRoot := f.byID.get(stackID)
+	if stackRoot == nil {
+		return false
+	}
+	if focused := cx.w.focusedNode(); focused != nil && focused != stackRoot {
+		if hasLayerBetween(f, focused, stackRoot) {
+			return true
+		}
+	}
+	for i := 1; i < len(f.root.children); i++ {
+		if isBlockingStackPopupLayer(f, stackRoot, f.root.children[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLayerBetween(f *frame, start, stop *node) bool {
+	for p := start; p != nil && p != stop; p = f.parent(p) {
+		if p.layer != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isBlockingStackPopupLayer(f *frame, stackRoot, l *node) bool {
+	if l == nil || l.layer == nil || l.isHidden() || l.layer.passThrough {
+		return false
+	}
+	// A persistent non-modal Sheet (no scrim, no backdrop dismiss) lets the main
+	// page keep handling navigation shortcuts while focus is outside the sheet.
+	if l.layer.sheetEdge != 0 && !l.layer.scrim && l.layer.noBackdropDismiss {
+		return false
+	}
+	if parent := f.parent(l); parent != nil && f.contains(stackRoot, parent) {
+		return true
+	}
+	if trig := f.layerTrigger(l.layer); trig != nil && f.contains(stackRoot, trig) {
+		return true
+	}
+	return false
+}
+
+func navPageSegment(controllerGen, entryID uint64) string {
+	idStr := strconv.FormatUint(entryID, 10)
+	if controllerGen == 0 {
+		return "p" + idStr
+	}
+	return "c" + strconv.FormatUint(controllerGen, 10) + "p" + idStr
 }
 
 func pageCanPop(p NavigationPage) bool {
 	return p.CanPop == nil || *p.CanPop
 }
 
-func resolveNavMotionDirs(ns *navStackState, curID uint64, histDir navTransitionDir) (transDir, enterDir navTransitionDir) {
+func resolveNavMotionDirs(ns *navStackState, historyRef any, curID uint64, histDir navTransitionDir) (transDir, enterDir navTransitionDir) {
 	if !ns.initialized || ns.lastEntryID == 0 {
 		return navDirNone, navDirReplace
+	}
+	if ns.reboundFrom(historyRef) {
+		return navDirReplace, navDirReplace
 	}
 	if ns.lastEntryID == curID {
 		if ns.lastDir == navDirNone {
@@ -330,8 +455,8 @@ func (e *NavigationStackElement[T]) effectiveMaxCachedPages() int {
 	return defaultNavStackMaxCachedPages
 }
 
-func (e *NavigationStackElement[T]) shouldKeepAncestor(ns *navStackState, entryID uint64) bool {
-	snap, visited := ns.pages[entryID]
+func (e *NavigationStackElement[T]) shouldKeepAncestor(pages map[uint64]navPageSnapshot, entryID uint64) bool {
+	snap, visited := pages[entryID]
 	if !visited {
 		return false
 	}
@@ -346,21 +471,63 @@ type navAncestorPlan struct {
 	entryID uint64
 }
 
-func (e *NavigationStackElement[T]) selectKeptAncestors(ns *navStackState, curIdx int) []navAncestorPlan {
+type renderedNavAncestor struct {
+	entryID uint64
+	seg     string
+	content Element
+}
+
+func (e *NavigationStackElement[T]) selectKeptAncestors(pages map[uint64]navPageSnapshot, curIdx int) []navAncestorPlan {
 	limit := e.effectiveMaxCachedPages()
-	if limit <= 0 || curIdx <= 0 {
+	if limit <= 0 || curIdx <= 0 || len(pages) == 0 {
 		return nil
 	}
 	kept := make([]navAncestorPlan, 0, min(curIdx, limit))
 	for i := curIdx - 1; i >= 0 && len(kept) < limit; i-- {
 		id, ok := e.history.EntryID(i)
-		if !ok || !e.shouldKeepAncestor(ns, id) {
+		if !ok || !e.shouldKeepAncestor(pages, id) {
 			continue
 		}
 		kept = append(kept, navAncestorPlan{index: i, entryID: id})
 	}
 	slices.Reverse(kept)
 	return kept
+}
+
+func (e *NavigationStackElement[T]) renderKeptAncestors(b *builder, owner View, full string, resolvedDir LayoutDirection, controllerGen uint64, plans []navAncestorPlan) ([]renderedNavAncestor, []navAncestorMeta) {
+	if len(plans) == 0 {
+		return nil, nil
+	}
+	rendered := make([]renderedNavAncestor, 0, len(plans))
+	metas := make([]navAncestorMeta, 0, len(plans))
+	for _, anc := range plans {
+		route, ok := e.history.At(anc.index)
+		if !ok {
+			continue
+		}
+		ancSeg := navPageSegment(controllerGen, anc.entryID)
+		ancFullID := joinID(full, ancSeg)
+		ancPage := e.renderPage(b, owner, ancFullID, resolvedDir, route)
+		meta := navAncestorMeta{
+			entryID:         anc.entryID,
+			title:           ancPage.Title,
+			hasKeepOverride: ancPage.KeepAlive != nil,
+		}
+		keepNow := e.retention == NavigationRetentionKeepStack
+		if ancPage.KeepAlive != nil {
+			meta.keepAlive = *ancPage.KeepAlive
+			keepNow = *ancPage.KeepAlive
+		}
+		metas = append(metas, meta)
+		if keepNow {
+			rendered = append(rendered, renderedNavAncestor{
+				entryID: anc.entryID,
+				seg:     ancSeg,
+				content: ancPage.Content,
+			})
+		}
+	}
+	return rendered, metas
 }
 
 func (e *NavigationStackElement[T]) showHeader(page NavigationPage) bool {
@@ -507,17 +674,27 @@ func (e *NavigationStackElement[T]) buildNavigationStack(b *builder, parent *nod
 		es.comp = ns
 	}
 
+	historyRef := any(e.history)
+	rebound := ns.reboundFrom(historyRef)
+	controllerGen := ns.controllerGen
+	effPages := ns.pages
+	if rebound {
+		controllerGen++
+		effPages = nil
+	}
+
 	curIdx := e.history.Index()
 	curID := e.history.CurrentID()
-	transDir, enterDir := resolveNavMotionDirs(ns, curID, e.history.lastDir)
-	activeSeg := navPageSegment(curID)
+	transDir, enterDir := resolveNavMotionDirs(ns, historyRef, curID, e.history.lastDir)
+	activeSeg := navPageSegment(controllerGen, curID)
 	activeFullID := joinID(full, activeSeg)
 
-	restoreUnmountedScroll(b, ns, curID, activeFullID)
+	queueUnmountedScrollRestore(b, effPages, rebound, curID, activeFullID)
 
 	activePage := e.renderPage(b, owner, activeFullID, resolvedDir, curRoute)
 	activeCanPop := pageCanPop(activePage)
-	keptAncestors := e.selectKeptAncestors(ns, curIdx)
+	ancestorPlans := e.selectKeptAncestors(effPages, curIdx)
+	renderedAncestors, ancestorMetas := e.renderKeptAncestors(b, owner, full, resolvedDir, controllerGen, ancestorPlans)
 
 	slideWidth := ns.lastWidth
 	if slideWidth <= 0 && b.w.width > 0 {
@@ -530,6 +707,7 @@ func (e *NavigationStackElement[T]) buildNavigationStack(b *builder, parent *nod
 
 	tryBack := e.makeBackHandler(activeCanPop)
 	tryForward := e.makeForwardHandler()
+	history := e.history
 
 	rootDiv := &DivElement{
 		base:     e.base,
@@ -538,35 +716,31 @@ func (e *NavigationStackElement[T]) buildNavigationStack(b *builder, parent *nod
 	// Pointer back/forward buttons will hook into tryBack/tryForward once
 	// platform pointer-button support lands.
 	rootDiv.onKeyDown = func(cx *Cx, ev KeyEvent) bool {
-		if handleNavStackKey(cx, ev, rtl, e.popOnEscape, tryBack, tryForward) {
-			ns.lastNavByKey = true
-			return true
+		revBefore := history.rev
+		if !handleNavStackKey(cx, full, ev, rtl, e.popOnEscape, tryBack, tryForward) {
+			return false
 		}
-		return false
+		if cx != nil && cx.w != nil && !cx.w.closed && history.rev != revBefore {
+			ns.lastNavByKey = true
+		}
+		return true
 	}
 
 	if e.showHeader(activePage) {
-		prevTitle := prevNavPageTitle(ns, e.history, curIdx)
+		prevTitle := prevNavPageTitle(effPages, ancestorMetas, e.history, curIdx)
 		hdr := buildNavStackHeader(b.th, b.appStrings(), activePage, e.history.CanGoBack() && activeCanPop, prevTitle, tryBack)
 		rootDiv.Child(hdr)
 	}
 
 	viewport := Div().Column().Grow(1).Shrink(1).MinHeight(0).MinWidth(0).OverflowHidden()
-	for _, anc := range keptAncestors {
-		route, ok := e.history.At(anc.index)
-		if !ok {
-			continue
-		}
-		ancSeg := navPageSegment(anc.entryID)
-		ancFullID := joinID(full, ancSeg)
-		ancPage := e.renderPage(b, owner, ancFullID, resolvedDir, route)
-		ancDiv := Div().ID(ancSeg).Column().Grow(1).Shrink(1).MinHeight(0).MinWidth(0).Hidden(true)
+	for _, anc := range renderedAncestors {
+		ancDiv := Div().ID(anc.seg).Column().Grow(1).Shrink(1).MinHeight(0).MinWidth(0).Hidden(true)
 		if e.animateTransitions {
 			// Keep the enter marker so sampleMotion resets a.enter.init while
 			// hidden and replays the return slide when popped back.
 			ancDiv.Enter(Fade)
 		}
-		ancDiv.Child(ancPage.Content)
+		ancDiv.Child(anc.content)
 		viewport.Child(ancDiv)
 	}
 
@@ -591,6 +765,9 @@ func (e *NavigationStackElement[T]) buildNavigationStack(b *builder, parent *nod
 
 	commit := navStackCommit{
 		id:                    full,
+		rebound:               rebound,
+		historyRef:            historyRef,
+		controllerGen:         controllerGen,
 		activeEntryID:         curID,
 		activePageID:          activeFullID,
 		activeTitle:           activePage.Title,
@@ -599,6 +776,7 @@ func (e *NavigationStackElement[T]) buildNavigationStack(b *builder, parent *nod
 		dir:                   transDir,
 		enterDir:              enterDir,
 		liveEntryIDs:          collectLiveEntryIDs(e.history),
+		ancestors:             ancestorMetas,
 		rootNode:              n,
 		owner:                 owner,
 		layoutDir:             resolvedDir,
@@ -607,7 +785,7 @@ func (e *NavigationStackElement[T]) buildNavigationStack(b *builder, parent *nod
 	if activePage.KeepAlive != nil {
 		commit.activeKeepAlive = *activePage.KeepAlive
 	}
-	if ns.initialized && ns.lastEntryID != 0 && ns.lastEntryID != curID && e.onNavigate != nil {
+	if ns.entryChanged(historyRef, curID) && e.onNavigate != nil {
 		onNav, route := e.onNavigate, curRoute
 		commit.onNavigate = func(cx *Cx) { onNav(cx, route) }
 	}
@@ -636,11 +814,21 @@ func (e *NavigationStackElement[T]) makeBackHandler(activeCanPop bool) func(cx *
 	history := e.history
 	onSystemBack := e.onSystemBack
 	return func(cx *Cx) bool {
+		revBefore := history.rev
 		if onSystemBack != nil && onSystemBack(cx) {
 			return true
 		}
-		if !activeCanPop || !history.CanGoBack() {
+		if cx != nil && cx.w != nil && cx.w.closed {
+			return true
+		}
+		if history.rev != revBefore {
+			return true
+		}
+		if !history.CanGoBack() {
 			return false
+		}
+		if !activeCanPop {
+			return true
 		}
 		return history.Pop()
 	}
@@ -656,26 +844,39 @@ func (e *NavigationStackElement[T]) makeForwardHandler() func(cx *Cx) bool {
 	}
 }
 
-func handleNavStackKey(cx *Cx, ev KeyEvent, rtl, popOnEscape bool, tryBack, tryForward func(*Cx) bool) bool {
-	switch classifyNavStackKey(ev, runtime.GOOS, rtl, popOnEscape) {
+func handleNavStackKey(cx *Cx, stackID string, ev KeyEvent, rtl, popOnEscape bool, tryBack, tryForward func(*Cx) bool) bool {
+	action := classifyNavStackKey(ev, runtime.GOOS, rtl, popOnEscape)
+	if action == navKeyNone || navStackBlockedByPopup(cx, stackID) {
+		return false
+	}
+	switch action {
 	case navKeyBack, navKeyEscape:
 		return tryBack(cx)
 	case navKeyForward:
 		return tryForward(cx)
-	default:
+	case navKeyNone:
 		return false
 	}
+	return false
 }
 
-func prevNavPageTitle[T any](ns *navStackState, history *NavigationHistory[T], curIdx int) string {
-	if curIdx <= 0 || ns == nil {
+func prevNavPageTitle[T any](pages map[uint64]navPageSnapshot, ancestors []navAncestorMeta, history *NavigationHistory[T], curIdx int) string {
+	if curIdx <= 0 {
 		return ""
 	}
 	prevID, ok := history.EntryID(curIdx - 1)
 	if !ok {
 		return ""
 	}
-	return ns.pages[prevID].title
+	for _, anc := range slices.Backward(ancestors) {
+		if anc.entryID == prevID {
+			return anc.title
+		}
+	}
+	if pages == nil {
+		return ""
+	}
+	return pages[prevID].title
 }
 
 func buildNavStackHeader(th *Theme, strs *Strings, page NavigationPage, showBack bool, prevTitle string, tryBack func(*Cx) bool) *DivElement {
@@ -726,16 +927,18 @@ func collectLiveEntryIDs[T any](h *NavigationHistory[T]) []uint64 {
 	return ids
 }
 
-func restoreUnmountedScroll(b *builder, ns *navStackState, entryID uint64, pageFullID string) {
-	if b.w.presented == nil || b.w.presented.byID.get(pageFullID) != nil {
+func queueUnmountedScrollRestore(b *builder, pages map[uint64]navPageSnapshot, rebound bool, entryID uint64, pageFullID string) {
+	if rebound || b.w.presented == nil || b.w.presented.byID.get(pageFullID) != nil {
 		return
 	}
-	snap, ok := ns.pages[entryID]
-	if !ok || !snap.hasScroll || snap.scrollID == "" || b.w.states[snap.scrollID] != nil {
+	snap, ok := pages[entryID]
+	if !ok || !snap.hasScroll || snap.scrollID == "" {
 		return
 	}
-	scrollSt := b.w.state(snap.scrollID)
-	scrollSt.setScroll(snap.scroll)
+	b.f.addNavScrollRestore(snap.scrollID, navScrollRestoreTarget{
+		scroll:   snap.scroll,
+		lastMaxY: snap.scrollLastMaxY,
+	})
 }
 
 func isValidNavFocusTarget(f *frame, n *node) bool {
@@ -847,10 +1050,22 @@ func (w *windowRuntime) commitNavStackState(prev, f *frame, sc *navStackCommit, 
 		ns.pages = make(map[uint64]navPageSnapshot)
 	}
 
-	if ns.initialized && ns.lastEntryID != 0 && ns.lastEntryID != sc.activeEntryID {
-		w.snapshotLeavingNavPage(prev, f, ns, sc, startFocus)
+	if sc.rebound {
+		clear(ns.pages)
+	} else {
+		if ns.entryChanged(sc.historyRef, sc.activeEntryID) {
+			w.snapshotLeavingNavPage(prev, f, ns, sc, startFocus)
+		}
+		w.snapshotEvictedNavAncestors(prev, f, ns, sc)
 	}
-	w.snapshotEvictedNavAncestors(prev, f, ns, sc)
+
+	for _, anc := range sc.ancestors {
+		snap := ns.pages[anc.entryID]
+		snap.title = anc.title
+		snap.hasKeepAliveOverride = anc.hasKeepOverride
+		snap.keepAlive = anc.keepAlive
+		ns.pages[anc.entryID] = snap
+	}
 
 	activeSnap := ns.pages[sc.activeEntryID]
 	activeSnap.title = sc.activeTitle
@@ -883,7 +1098,7 @@ func (w *windowRuntime) snapshotLeavingNavPage(prev, f *frame, ns *navStackState
 	if !containsEntryID(sc.liveEntryIDs, prevID) {
 		return
 	}
-	prevPageID := joinID(sc.id, navPageSegment(prevID))
+	prevPageID := joinID(sc.id, navPageSegment(ns.controllerGen, prevID))
 	snap := ns.pages[prevID]
 	if startFocus.focus != "" && onOrIn(startFocus.focus, prevPageID) {
 		snap.focusID = startFocus.focus
@@ -903,7 +1118,7 @@ func (w *windowRuntime) snapshotEvictedNavAncestors(prev, f *frame, ns *navStack
 		if entryID == sc.activeEntryID || entryID == ns.lastEntryID {
 			continue
 		}
-		pageID := joinID(sc.id, navPageSegment(entryID))
+		pageID := joinID(sc.id, navPageSegment(ns.controllerGen, entryID))
 		if f.byID.get(pageID) != nil {
 			continue
 		}
@@ -928,12 +1143,13 @@ func (w *windowRuntime) captureNavPageScroll(pageNode *node, snap *navPageSnapsh
 	}
 	snap.scrollID = scroller.id
 	snap.scroll = scrollSt.scroll
+	snap.scrollLastMaxY = scrollSt.lastMaxY
 	snap.hasScroll = true
 }
 
 // commitNavStackFocus saves and restores or migrates focus across active page
-// transitions inside each NavigationStack in f, and finalizes committed stack
-// revision/entry tracking.
+// transitions inside each NavigationStack in f, and atomically finalizes
+// committed stack controller/revision/entry tracking.
 func (w *windowRuntime) commitNavStackFocus(f *frame, startFocus focusState) {
 	stacks := f.navStackCommits()
 	for i := range stacks {
@@ -950,11 +1166,13 @@ func (w *windowRuntime) reconcileNavStackFocus(f *frame, sc *navStackCommit, sta
 	if ns == nil {
 		return
 	}
-	changed := ns.initialized && ns.lastEntryID != 0 && ns.lastEntryID != sc.activeEntryID
+	changed := ns.entryChanged(sc.historyRef, sc.activeEntryID)
 	navByKey := ns.lastNavByKey
 	defer func() {
 		ns.initialized = true
 		ns.lastNavByKey = false
+		ns.historyRef = sc.historyRef
+		ns.controllerGen = sc.controllerGen
 		ns.lastRev = sc.rev
 		ns.lastEntryID = sc.activeEntryID
 		ns.lastDir = sc.enterDir
@@ -963,8 +1181,12 @@ func (w *windowRuntime) reconcileNavStackFocus(f *frame, sc *navStackCommit, sta
 		return
 	}
 	// Preserve explicit focus moves that already landed inside the active page,
-	// or focus owned outside this stack.
+	// moved to another valid target outside this stack (or cleared focus), or
+	// focus originally owned outside this stack.
 	if w.focus != "" && onOrIn(w.focus, sc.activePageID) && isValidNavFocusTarget(f, f.byID.get(w.focus)) {
+		return
+	}
+	if w.focus != startFocus.focus && (w.focus == "" || isValidNavFocusTarget(f, f.byID.get(w.focus))) {
 		return
 	}
 	if startFocus.focus == "" || !onOrIn(startFocus.focus, sc.id) {

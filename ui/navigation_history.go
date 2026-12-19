@@ -64,11 +64,26 @@ type navEntry[T any] struct {
 //	h.Replace("/home")
 //	h.Push("/settings")
 //	h.Back() // true, Current() == "/home"
+type navHistorySource[T any] struct {
+	h *NavigationHistory[T]
+}
+
+func (s navHistorySource[T]) Get(at ReadContext) T {
+	if s.h == nil {
+		var zero T
+		return zero
+	}
+	_ = s.h.revValue().Get(at)
+	return s.h.Current()
+}
+
+func (s navHistorySource[T]) readSource(at FrameClock) T { return s.Get(at) }
+
 type NavigationHistory[T any] struct {
 	_          noCopy // first field so the zero-size guard adds no trailing padding
 	entries    []navEntry[T]
 	removals   []bool // scratch reserved by Push for allocation-free RemoveFunc
-	current    *Value[T]
+	revSource  *Value[uint64]
 	index      int
 	maxEntries int // <= 0 means unlimited; > 0 caps len(entries)
 	nextID     uint64
@@ -93,32 +108,43 @@ func (h *NavigationHistory[T]) allocID() uint64 {
 	return h.nextID
 }
 
+func (h *NavigationHistory[T]) canWrite() bool {
+	if h.revSource != nil {
+		return h.revSource.source.canWrite()
+	}
+	if computingDerived(nil) {
+		panic("Value write during Derived computation")
+	}
+	if valueChecks.Load() != 0 && inValueCheck() {
+		return false
+	}
+	return true
+}
+
 func (h *NavigationHistory[T]) recordChange(dir navTransitionDir) {
 	h.rev++
 	h.lastDir = dir
-	if h.current != nil && h.current.source.canWrite() {
-		h.current.value = h.Current()
-		h.current.source.changed()
+	if h.revSource != nil {
+		h.revSource.value = h.rev
+		h.revSource.source.changed()
 	}
 }
 
-func (h *NavigationHistory[T]) currentValue() *Value[T] {
-	if h.current == nil {
-		h.current = &Value[T]{value: h.Current()}
+func (h *NavigationHistory[T]) revValue() *Value[uint64] {
+	if h.revSource == nil {
+		h.revSource = &Value[uint64]{value: h.rev}
 	}
-	return h.current
+	return h.revSource
 }
 
 // CurrentSource returns a read-only observable source of the current history
 // entry. Reading it from a view, component, Derived computation, or text/paint
-// binding invalidates that subscriber whenever navigation changes the history.
+// binding invalidates that subscriber whenever navigation changes the history,
+// including when T is a non-comparable type or equal values are pushed.
 // Calling CurrentSource on a nil NavigationHistory returns an inert source
 // producing the zero value of T.
 func (h *NavigationHistory[T]) CurrentSource() ReadSource[T] {
-	if h == nil {
-		return readOnlyValue[T]{}
-	}
-	return readOnlyValue[T]{v: h.currentValue()}
+	return navHistorySource[T]{h: h}
 }
 
 // Current returns the active history entry, or the zero value of T on an
@@ -162,6 +188,9 @@ func (h *NavigationHistory[T]) EntryID(index int) (uint64, bool) {
 // consecutive values are pushed without deduplication. When SetMaxEntries has
 // capped the history length, the oldest entry is dropped once full.
 func (h *NavigationHistory[T]) Push(v T) {
+	if !h.canWrite() {
+		return
+	}
 	id := h.allocID()
 	if len(h.entries) == 0 {
 		if h.maxEntries == 1 {
@@ -204,7 +233,7 @@ func (h *NavigationHistory[T]) Push(v T) {
 // forward entries, clearing vacated slots so discarded values can be garbage
 // collected. It returns false without modifying h when CanGoBack() is false.
 func (h *NavigationHistory[T]) Pop() bool {
-	if h.index == 0 {
+	if !h.canWrite() || h.index == 0 {
 		return false
 	}
 	keep := h.index
@@ -219,7 +248,7 @@ func (h *NavigationHistory[T]) Pop() bool {
 // discards every entry after it, clearing vacated slots. It returns false
 // without modifying h when index is out of range or not before Index().
 func (h *NavigationHistory[T]) PopTo(index int) bool {
-	if index < 0 || index >= h.index {
+	if !h.canWrite() || index < 0 || index >= h.index {
 		return false
 	}
 	keep := index + 1
@@ -239,6 +268,9 @@ func (h *NavigationHistory[T]) PopToRoot() bool {
 // Replace replaces the current entry with v while keeping all back and
 // forward entries intact. The replacement receives a new entry ID.
 func (h *NavigationHistory[T]) Replace(v T) {
+	if !h.canWrite() {
+		return
+	}
 	id := h.allocID()
 	if len(h.entries) == 0 {
 		h.entries = []navEntry[T]{{value: v, id: id}}
@@ -253,6 +285,9 @@ func (h *NavigationHistory[T]) Replace(v T) {
 // Reset clears the back and forward stacks and sets the current entry to
 // initial with a fresh entry ID. Any limit set by SetMaxEntries is preserved.
 func (h *NavigationHistory[T]) Reset(initial T) {
+	if !h.canWrite() {
+		return
+	}
 	id := h.allocID()
 	clear(h.entries)
 	h.entries = []navEntry[T]{{value: initial, id: id}}
@@ -267,6 +302,9 @@ func (h *NavigationHistory[T]) Reset(initial T) {
 // entries are dropped first, followed by the farthest forward entries if
 // needed, always keeping Current().
 func (h *NavigationHistory[T]) SetMaxEntries(n int) {
+	if !h.canWrite() {
+		return
+	}
 	if n <= 0 {
 		h.maxEntries = 0
 		return
@@ -288,7 +326,7 @@ func (h *NavigationHistory[T]) SetMaxEntries(n int) {
 // Back moves to the previous entry and reports whether the current entry
 // changed. When CanGoBack() is false, Back returns false without modifying h.
 func (h *NavigationHistory[T]) Back() bool {
-	if h.index == 0 {
+	if !h.canWrite() || h.index == 0 {
 		return false
 	}
 	h.index--
@@ -300,7 +338,7 @@ func (h *NavigationHistory[T]) Back() bool {
 // changed. When CanGoForward() is false, Forward returns false without
 // modifying h.
 func (h *NavigationHistory[T]) Forward() bool {
-	if h.index+1 >= len(h.entries) {
+	if !h.canWrite() || h.index+1 >= len(h.entries) {
 		return false
 	}
 	h.index++
@@ -377,7 +415,7 @@ func (h *NavigationHistory[T]) MaxEntries() int {
 // discarding any back or forward entries. It returns false without modifying h
 // if index is out of range or already equal to Index().
 func (h *NavigationHistory[T]) GoTo(index int) bool {
-	if index < 0 || index >= h.Len() || index == h.index {
+	if !h.canWrite() || index < 0 || index >= h.Len() || index == h.index {
 		return false
 	}
 	dir := navDirPop
@@ -394,7 +432,7 @@ func (h *NavigationHistory[T]) GoTo(index int) bool {
 // positive deltas move forward. It returns false without modifying h if
 // delta == 0 or Index()+delta would fall outside [0, Len()).
 func (h *NavigationHistory[T]) Go(delta int) bool {
-	if delta == 0 {
+	if !h.canWrite() || delta == 0 {
 		return false
 	}
 	if delta < 0 {
@@ -423,7 +461,7 @@ func (h *NavigationHistory[T]) Go(delta int) bool {
 // entry (Index()-1); removing Current() at index 0 advances to the following
 // entry at index 0. Any vacated trailing slot is cleared to release references.
 func (h *NavigationHistory[T]) RemoveAt(index int) bool {
-	if len(h.entries) <= 1 || index < 0 || index >= len(h.entries) {
+	if !h.canWrite() || len(h.entries) <= 1 || index < 0 || index >= len(h.entries) {
 		return false
 	}
 	oldIndex := h.index
@@ -461,7 +499,7 @@ func (h *NavigationHistory[T]) RemoveAt(index int) bool {
 //
 // Callers must not mutate h inside match.
 func (h *NavigationHistory[T]) RemoveFunc(match func(T) bool) int {
-	if match == nil || len(h.entries) <= 1 {
+	if !h.canWrite() || match == nil || len(h.entries) <= 1 {
 		return 0
 	}
 	oldLen := len(h.entries)

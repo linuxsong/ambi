@@ -513,6 +513,9 @@ func (w *windowRuntime) dismissLayers(hit *node, p Point, btn platform.MouseButt
 }
 
 func (w *windowRuntime) dismissLayer(f *frame, l, hit *node, p Point, btn platform.MouseButton, dismissedAny bool) (dismissed, suppress bool) {
+	if l.isHidden() {
+		return false, false
+	}
 	if l.layer != nil && l.layer.scrim {
 		if btn == platform.ButtonLeft && !dismissedAny && f.scrimPress(l, hit, p) && w.runDismiss(l) {
 			return true, true
@@ -576,7 +579,7 @@ func (w *windowRuntime) dismissFromInputTo(n *node, source dismissSource, dst *[
 	activation := source == dismissActivation
 	for i := len(f.root.children) - 1; i >= 1; i-- {
 		l := f.root.children[i]
-		if l.layer == nil || l.layer.onDismiss == nil || l.layer.scrim || l.layer.noBackdropDismiss || f.contains(l, n) {
+		if l.isHidden() || l.layer == nil || l.layer.onDismiss == nil || l.layer.scrim || l.layer.noBackdropDismiss || f.contains(l, n) {
 			continue
 		}
 		if source == dismissFocus && l.layer.usesPopoverFocus() {
@@ -634,6 +637,9 @@ func (w *windowRuntime) pressDismissesLayer(hit *node, p Point) bool {
 	f := w.presented
 	for i := len(f.root.children) - 1; i >= 1; i-- {
 		l := f.root.children[i]
+		if l.isHidden() {
+			continue
+		}
 		if l.layer != nil && l.layer.scrim {
 			if f.scrimPress(l, hit, p) && (w.dismissedIn != f || !w.dismissed[l]) {
 				return true
@@ -682,7 +688,7 @@ func (w *windowRuntime) dismissTopLayer() bool {
 	f := w.presented
 	for i := len(f.root.children) - 1; i >= 1; i-- {
 		l := f.root.children[i]
-		if l.layer != nil && l.layer.onDismiss != nil && !l.layer.scrim && !l.layer.noEscapeDismiss && !f.blocked(l) && w.runDismiss(l) {
+		if !l.isHidden() && l.layer != nil && l.layer.onDismiss != nil && !l.layer.scrim && !l.layer.noEscapeDismiss && !f.blocked(l) && w.runDismiss(l) {
 			if l.layer.usesPopoverFocus() && l.id != "" {
 				w.markPopoverDismiss(l.id, popoverDismissEsc)
 			}
@@ -723,7 +729,7 @@ func (w *windowRuntime) dismissAllLayersWhile(keepGoing func() bool) bool {
 			break
 		}
 		l := f.root.children[i]
-		if l.layer != nil && l.layer.onDismiss != nil && !l.layer.scrim && w.runDismiss(l) {
+		if !l.isHidden() && l.layer != nil && l.layer.onDismiss != nil && !l.layer.scrim && w.runDismiss(l) {
 			if !w.closed && l.layer.usesPopoverFocus() && l.id != "" {
 				w.markPopoverDismiss(l.id, popoverDismissPointer)
 			}

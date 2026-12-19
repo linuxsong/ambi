@@ -1116,3 +1116,1087 @@ func BenchmarkNavigationStackPushPop(b *testing.B) {
 		h.Run(func(*App) { nav.Pop() })
 	}
 }
+
+func BenchmarkNavigationStackFrame(b *testing.B) {
+	nav := NewNavigationHistory(0)
+	nav.Push(1)
+	nav.Push(2)
+	tick := 0
+	v := newView(func(_ *Cx) Element {
+		return Div().ID("root").SizeFull().Child(
+			NavigationStack("stack", nav, func(_ *Cx, route int) NavigationPage {
+				return NavigationPage{
+					Title: fmt.Sprintf("Page %d", route),
+					Content: Div().ID("body").Column().Gap(4).Child(
+						Text(fmt.Sprintf("Content %d tick %d", route, tick)).ID("txt"),
+						Button("next", "Next"),
+					),
+				}
+			}).AnimateTransitions(false).Grow(1),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 300})
+	defer h.Close()
+
+	// Warm up kept ancestors.
+	h.do(func() {
+		tick++
+		h.w.invalidate(v)
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		h.do(func() {
+			tick++
+			h.w.invalidate(v)
+		})
+	}
+}
+
+type rebindNavStackView struct {
+	Observed
+	nav        Value[*NavigationHistory[string]]
+	draftA     Value[string]
+	draftB     Value[string]
+	onNavigate func(*Cx, string)
+}
+
+func (v *rebindNavStackView) Render(cx *Cx) Element {
+	curNav := v.nav.Get(cx)
+	return Div().ID("root").Column().SizeFull().Child(
+		NavigationStack("stack", curNav, func(cx *Cx, route string) NavigationPage {
+			draftVal := &v.draftA
+			if strings.HasPrefix(route, "B") {
+				draftVal = &v.draftB
+			}
+			sc := Div().ID("sc").Height(80).Width(200).OverflowYScroll().Column()
+			for i := range 20 {
+				sc.Child(Div().Height(24).Shrink(0).Child(Text(fmt.Sprintf("%s-%d", route, i))))
+			}
+			return NavigationPage{
+				Title: route,
+				Content: Div().Column().Gap(4).Child(
+					TextField("draft", draftVal.Get(cx)).OnChange(func(_ *Cx, s string) { draftVal.Set(s) }).Width(180),
+					sc,
+				),
+			}
+		}).AnimateTransitions(false).OnNavigate(v.onNavigate).Grow(1),
+	)
+}
+
+func TestNavigationStackControllerRebindIsolation(t *testing.T) {
+	eachVerifyMode(t, func(t *testing.T, verify bool) {
+		t.Helper()
+		navA := NewNavigationHistory("A1")
+		navB := NewNavigationHistory("B1")
+		if navA.CurrentID() != 1 || navB.CurrentID() != 1 {
+			t.Fatalf("expected both controllers to start at entryID 1, got A=%d B=%d", navA.CurrentID(), navB.CurrentID())
+		}
+		var navigated []string
+		v := &rebindNavStackView{
+			onNavigate: func(_ *Cx, route string) {
+				navigated = append(navigated, route)
+			},
+		}
+		v.nav.Set(navA)
+		v.draftA.Set("draft-A")
+		v.draftB.Set("draft-B")
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify, verifyNotify: true})
+		defer h.Close()
+
+		// Mutate TextField draft + scroll offset on navA's p1 page.
+		const aPage = "root/stack/p1"
+		h.Focus(aPage + "/draft")
+		must(t, h.Press("end"))
+		h.Type(" edited")
+		if txt, _, _ := h.FieldText(aPage + "/draft"); txt != "draft-A edited" {
+			t.Fatalf("navA draft = %q, want %q", txt, "draft-A edited")
+		}
+		h.do(func() {
+			h.w.state(aPage + "/sc").setScroll(Point{Y: 110})
+			h.w.markDirty()
+		})
+		if got := h.w.states[aPage+"/sc"].scroll.Y; got != 110 {
+			t.Fatalf("navA scroll = %v, want 110", got)
+		}
+
+		// Rebind the same stack ID to navB (also at entryID == 1).
+		h.Run(func(*App) { v.nav.Set(navB) })
+		const bPage = "root/stack/c1p1"
+		if h.Find(bPage+"/draft") == nil {
+			t.Fatalf("rebound page scope %s missing", bPage)
+		}
+		if h.Find(aPage+"/draft") != nil {
+			t.Fatal("old controller scope remained visible after rebind")
+		}
+		if txt, _, _ := h.FieldText(bPage + "/draft"); txt != "draft-B" {
+			t.Fatalf("rebound TextField leaked old draft: got %q, want %q", txt, "draft-B")
+		}
+		if got := h.w.states[bPage+"/sc"].scroll; got != (Point{}) {
+			t.Fatalf("rebound scroll leaked old offset: got %+v, want zero", got)
+		}
+		if h.w.states[aPage+"/sc"] != nil || h.w.states[aPage+"/draft"] != nil {
+			t.Fatal("old controller page elemStates were not reclaimed on rebind")
+		}
+		if got := h.Focused(); got != bPage+"/draft" {
+			t.Fatalf("focus after rebind = %q, want %q", got, bPage+"/draft")
+		}
+		if len(navigated) != 1 || navigated[0] != "B1" {
+			t.Fatalf("OnNavigate after rebind = %v, want [B1]", navigated)
+		}
+
+		// Push/Pop on navB stay under controllerGen 1; rebinding back to navA bumps to controllerGen 2.
+		h.Run(func(*App) { navB.Push("B2") })
+		if h.Find("root/stack/c1p2/draft") == nil {
+			t.Fatal("expected pushed page under controllerGen 1 scope c1p2")
+		}
+		h.Run(func(*App) { navB.Pop() })
+		if h.Find(bPage+"/draft") == nil {
+			t.Fatal("Pop did not return to c1p1")
+		}
+
+		h.Run(func(*App) { v.nav.Set(navA) })
+		const aPage2 = "root/stack/c2p1"
+		if h.Find(aPage2+"/draft") == nil {
+			t.Fatalf("second rebind scope %s missing", aPage2)
+		}
+		if h.w.states[bPage+"/sc"] != nil {
+			t.Fatal("navB page elemState was not reclaimed on second rebind")
+		}
+		if len(navigated) != 4 || navigated[3] != "A1" {
+			t.Fatalf("OnNavigate history = %v, want last A1 (len 4)", navigated)
+		}
+		noErrors(t, h)
+	})
+}
+
+func TestNavigationStackUnmountScrollRestoreEdgeCases(t *testing.T) {
+	t.Run("failed frame retry preserves scroll snapshot", func(t *testing.T) {
+		nav := NewNavigationHistory("first")
+		injectErr := false
+		v := &navStackObservedView{
+			nav:        nav,
+			retention:  NavigationRetentionUnmount,
+			headerMode: NavigationHeaderNever,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				sc := Div().ID("sc").Height(80).Width(200).OverflowYScroll().Column()
+				for i := range 20 {
+					sc.Child(Div().Height(24).Shrink(0).Child(Text(fmt.Sprintf("%s-%d", route, i))))
+				}
+				if route == "first" && injectErr {
+					sc.Child(Div().ID("invalid/slash"))
+				}
+				return NavigationPage{Content: sc}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 240})
+		defer h.Close()
+
+		firstID := nav.CurrentID()
+		firstScrollID := fmt.Sprintf("root/stack/p%d/sc", firstID)
+		h.do(func() {
+			h.w.state(firstScrollID).setScroll(Point{Y: 120})
+			h.w.markDirty()
+		})
+		wantScroll := h.w.states[firstScrollID].scroll
+
+		h.Run(func(*App) { nav.Push("second") })
+		if h.w.states[firstScrollID] != nil {
+			t.Fatal("expected first page to unmount")
+		}
+		ns := h.w.states["root/stack"].comp.(*navStackState)
+		if !ns.pages[firstID].hasScroll {
+			t.Fatal("expected scroll snapshot to be recorded on unmount")
+		}
+
+		// Return frame fails during build: snapshot must survive rollback.
+		injectErr = true
+		h.Run(func(*App) { nav.Pop() })
+		if len(h.Errors()) == 0 {
+			t.Fatal("expected injected build error on failed return frame")
+		}
+		if !ns.pages[firstID].hasScroll {
+			t.Fatal("failed return frame cleared scroll snapshot before commit")
+		}
+
+		// Clear error condition and retry: scroll offset restores cleanly.
+		injectErr = false
+		h.do(func() { h.w.markDirty() })
+		if got := h.w.states[firstScrollID].scroll; got != wantScroll {
+			t.Fatalf("scroll after retry = %+v, want %+v", got, wantScroll)
+		}
+		if ns.pages[firstID].hasScroll {
+			t.Fatal("scroll snapshot should clear after successful return commit")
+		}
+	})
+
+	t.Run("virtualized List converges in single frame across relayout", func(t *testing.T) {
+		nav := NewNavigationHistory("list")
+		rows := make([]string, 100)
+		for i := range rows {
+			rows[i] = fmt.Sprintf("row-%d", i)
+		}
+		v := &navStackObservedView{
+			nav:        nav,
+			retention:  NavigationRetentionUnmount,
+			headerMode: NavigationHeaderNever,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				if route == "list" {
+					list := List("items", Slice(rows, func(s string) string { return s }), func(_ *Cx, s string, _ int) Element {
+						return Text(s).Height(24)
+					}).RowHeight(24).Height(96).Width(200)
+					return NavigationPage{Content: list}
+				}
+				return NavigationPage{Content: Text("Detail").ID("detail")}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		listPrefix := fmt.Sprintf("root/stack/p%d", nav.CurrentID())
+		listID := listPrefix + "/items"
+		h.do(func() {
+			h.w.state(listID).setScroll(Point{Y: 720})
+			h.w.markDirty()
+		})
+		wantScroll := h.w.states[listID].scroll
+		if wantScroll.Y < 700 {
+			t.Fatalf("setup list scroll = %+v, want Y >= 700", wantScroll)
+		}
+		if h.Find(listID+"/row-30") == nil || h.Find(listID+"/row-0") != nil {
+			t.Fatalf("expected virtual window around row-30 before Push (row-30=%v row-0=%v)",
+				h.Find(listID+"/row-30") != nil, h.Find(listID+"/row-0") != nil)
+		}
+
+		h.Run(func(*App) { nav.Push("detail") })
+		if h.w.states[listID] != nil {
+			t.Fatal("expected virtualized List to unmount")
+		}
+
+		// Single Pop must converge offset and visible virtual rows within the same frame.
+		h.Run(func(*App) { nav.Pop() })
+		if got := h.w.states[listID].scroll; got != wantScroll {
+			t.Fatalf("restored List scroll = %+v, want %+v", got, wantScroll)
+		}
+		if h.Find(listID+"/row-30") == nil || h.Find(listID+"/row-0") != nil {
+			t.Fatalf("restored virtual window did not converge on Pop (row-30=%v row-0=%v)",
+				h.Find(listID+"/row-30") != nil, h.Find(listID+"/row-0") != nil)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("StickToBottom scrolled away from bottom does not snap back", func(t *testing.T) {
+		nav := NewNavigationHistory("log")
+		itemCount := 30
+		v := &navStackObservedView{
+			nav:        nav,
+			retention:  NavigationRetentionUnmount,
+			headerMode: NavigationHeaderNever,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				if route == "log" {
+					log := Div().ID("log").Height(100).Width(200).OverflowYScroll().StickToBottom().Column()
+					for i := range itemCount {
+						log.Child(Div().Height(24).Shrink(0).Child(Text(fmt.Sprintf("Line %d", i))))
+					}
+					return NavigationPage{Content: log}
+				}
+				return NavigationPage{Content: Text("Detail")}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		logID := fmt.Sprintf("root/stack/p%d/log", nav.CurrentID())
+		initialBottom := h.w.states[logID].scroll.Y
+		if initialBottom < 600 {
+			t.Fatalf("StickToBottom did not start at bottom: Y=%v", initialBottom)
+		}
+
+		// Scroll away from bottom before pushing.
+		h.do(func() {
+			h.w.state(logID).setScroll(Point{Y: 180})
+			h.w.markDirty()
+		})
+		if got := h.w.states[logID].scroll.Y; got != 180 {
+			t.Fatalf("scrolled-away Y = %v, want 180", got)
+		}
+
+		h.Run(func(*App) { nav.Push("detail") })
+		if h.w.states[logID] != nil {
+			t.Fatal("expected StickToBottom container to unmount")
+		}
+		h.Run(func(*App) { nav.Pop() })
+		if got := h.w.states[logID].scroll.Y; got != 180 {
+			t.Fatalf("StickToBottom snapped back after unmount restore: got Y=%v, want 180", got)
+		}
+
+		// Control check: when at bottom before Push, returning still follows new bottom.
+		h.do(func() {
+			h.w.state(logID).setScroll(Point{Y: initialBottom})
+			h.w.markDirty()
+		})
+		h.Run(func(*App) { nav.Push("detail") })
+		itemCount = 35
+		h.Run(func(*App) { nav.Pop() })
+		if got := h.w.states[logID].scroll.Y; got <= initialBottom {
+			t.Fatalf("StickToBottom at bottom failed to follow growth on return: got %v, prev bottom %v", got, initialBottom)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("explicit cx.ScrollTo wins over unmount snapshot", func(t *testing.T) {
+		nav := NewNavigationHistory("home")
+		var homeScrollID string
+		v := &navStackObservedView{
+			nav:        nav,
+			retention:  NavigationRetentionUnmount,
+			headerMode: NavigationHeaderNever,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				if route == "home" {
+					sc := Div().ID("sc").Height(80).Width(200).OverflowYScroll().Column()
+					for i := range 20 {
+						sc.Child(Div().Height(24).Shrink(0).Child(Text(fmt.Sprintf("Home %d", i))))
+					}
+					return NavigationPage{Content: sc}
+				}
+				return NavigationPage{
+					Content: Button("back-top", "Back To 40").OnClick(func(cx *Cx) {
+						nav.Pop()
+						cx.ScrollTo(homeScrollID, 40, ScrollOptions{})
+					}),
+				}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		homeScrollID = fmt.Sprintf("root/stack/p%d/sc", nav.CurrentID())
+		h.do(func() {
+			h.w.state(homeScrollID).setScroll(Point{Y: 160})
+			h.w.markDirty()
+		})
+		if got := h.w.states[homeScrollID].scroll.Y; got != 160 {
+			t.Fatalf("setup scroll = %v, want 160", got)
+		}
+
+		h.Run(func(*App) { nav.Push("detail") })
+		detailBtn := fmt.Sprintf("root/stack/p%d/back-top", nav.CurrentID())
+		must(t, h.Click(detailBtn))
+
+		if got := h.w.states[homeScrollID].scroll.Y; got != 40 {
+			t.Fatalf("explicit cx.ScrollTo overridden by snapshot: got Y=%v, want 40", got)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("structural change removing old scroller leaves no orphan elemState", func(t *testing.T) {
+		nav := NewNavigationHistory("home")
+		renamed := false
+		v := &navStackObservedView{
+			nav:        nav,
+			retention:  NavigationRetentionUnmount,
+			headerMode: NavigationHeaderNever,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				if route == "home" {
+					id := "sc-old"
+					if renamed {
+						id = "sc-new"
+					}
+					sc := Div().ID(id).Height(80).Width(200).OverflowYScroll().Column()
+					for i := range 20 {
+						sc.Child(Div().Height(24).Shrink(0).Child(Text(fmt.Sprintf("Row %d", i))))
+					}
+					return NavigationPage{Content: sc}
+				}
+				return NavigationPage{Content: Text("Detail")}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		homeID := nav.CurrentID()
+		oldScrollID := fmt.Sprintf("root/stack/p%d/sc-old", homeID)
+		newScrollID := fmt.Sprintf("root/stack/p%d/sc-new", homeID)
+		h.do(func() {
+			h.w.state(oldScrollID).setScroll(Point{Y: 120})
+			h.w.markDirty()
+		})
+
+		h.Run(func(*App) { nav.Push("detail") })
+		renamed = true
+		h.Run(func(*App) { nav.Pop() })
+
+		if h.w.states[oldScrollID] != nil {
+			t.Fatalf("orphan elemState created or leaked for removed scroller %s", oldScrollID)
+		}
+		if h.w.states[newScrollID] == nil || h.w.states[newScrollID].scroll.Y != 0 {
+			t.Fatalf("new scroller state = %+v, want present with Y=0", h.w.states[newScrollID])
+		}
+		ns := h.w.states["root/stack"].comp.(*navStackState)
+		if ns.pages[homeID].hasScroll {
+			t.Fatal("stale scroll snapshot remained armed after return")
+		}
+		noErrors(t, h)
+	})
+}
+
+func TestNavigationStackHiddenAncestorPopupsDoNotEscape(t *testing.T) {
+	cases := []string{"Dialog", "Popover", "Sheet", "Select", "Combobox", "Tooltip"}
+	for _, kind := range cases {
+		t.Run(kind, func(t *testing.T) {
+			nav := NewNavigationHistory("home")
+			var trig Ref
+			comboVal := ""
+			selIdx := 0
+			dismisses := 0
+			nextClicks := 0
+			v := &navStackObservedView{
+				nav:        nav,
+				retention:  NavigationRetentionKeepStack,
+				headerMode: NavigationHeaderNever,
+				animate:    false,
+				renderPage: func(_ *Cx, route string) NavigationPage {
+					if route == "next" {
+						return NavigationPage{
+							Content: Button("next-btn", "Next Action").OnClick(func(*Cx) { nextClicks++ }),
+						}
+					}
+					switch kind {
+					case "Dialog":
+						return NavigationPage{
+							Content: Div().Column().Child(
+								Text("Home"),
+								Dialog("dlg").Title("Hidden Dialog").OnDismiss(func(*Cx) { dismisses++ }).Confirm("OK", nil),
+							),
+						}
+					case "Popover":
+						return NavigationPage{
+							Content: Div().Column().Child(
+								Button("trig", "Open").Ref(&trig),
+								Popover("pop").Trigger(&trig).Label("Hidden Popover").
+									OnDismiss(func(*Cx) { dismisses++ }).
+									Content(Text("Pop Body").ID("pop-body")),
+							),
+						}
+					case "Sheet":
+						return NavigationPage{
+							Content: Div().Column().Child(
+								Text("Home"),
+								Sheet("sh").Open(true).Title("Hidden Sheet").
+									OnDismiss(func(*Cx) { dismisses++ }).
+									Child(Text("Sheet Body").ID("sheet-body")),
+							),
+						}
+					case "Select":
+						return NavigationPage{
+							Content: Select("sel", []string{"Alpha", "Beta"}, selIdx).
+								OnChange(func(_ *Cx, i int) { selIdx = i }).Width(160),
+						}
+					case "Combobox":
+						return NavigationPage{
+							Content: Combobox("combo", comboVal, []string{"Alpha", "Beta"}).
+								OnChange(func(_ *Cx, s string) { comboVal = s }).Width(160),
+						}
+					default: // Tooltip
+						return NavigationPage{
+							Content: Button("tip-btn", "Hover Me").Tooltip("Hidden Tip").Width(120).Height(32),
+						}
+					}
+				},
+			}
+			h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 260, ManualClock: true, verifyIncremental: true})
+			defer h.Close()
+
+			homePrefix := fmt.Sprintf("root/stack/p%d", nav.CurrentID())
+			switch kind {
+			case "Select":
+				must(t, h.Click(homePrefix+"/sel"))
+				h.Advance(defaultDurationFast)
+			case "Combobox":
+				h.Focus(homePrefix + "/combo")
+				must(t, h.Press("down"))
+			case "Tooltip":
+				must(t, h.Hover(homePrefix+"/tip-btn"))
+				h.Advance(tooltipDelay + defaultDurationFast)
+			}
+
+			// Anti-false-green: verify the popup layer actually mounted before Push.
+			if got := len(h.w.presented.root.children); got <= 1 {
+				t.Fatalf("%s layer did not open before Push (root children = %d)", kind, got)
+			}
+
+			// Push a new page while keeping the ancestor mounted with Hidden(true).
+			h.Run(func(*App) { nav.Push("next") })
+			if got := len(h.w.presented.root.children); got != 1 {
+				t.Fatalf("%s layer escaped from hidden ancestor page (root children = %d, want 1)", kind, got)
+			}
+			nextBtnID := fmt.Sprintf("root/stack/p%d/next-btn", nav.CurrentID())
+			must(t, h.Click(nextBtnID))
+			if nextClicks != 1 {
+				t.Fatalf("%s blocked clicks on active page: clicks=%d", kind, nextClicks)
+			}
+			dismissesBeforeEsc := dismisses
+			must(t, h.Press("escape"))
+			if dismisses != dismissesBeforeEsc {
+				t.Fatalf("Escape dismissed hidden ancestor %s (%d -> %d)", kind, dismissesBeforeEsc, dismisses)
+			}
+			if kind == "Tooltip" && h.w.presented.byID.get(homePrefix+"/tip-btn//tooltip") != nil {
+				t.Fatal("hidden ancestor tooltip node still present after Push")
+			}
+			noErrors(t, h)
+		})
+	}
+}
+
+func TestNavigationStackPopupShortcutMatrix(t *testing.T) {
+	backShortcut, fwdShortcut := "alt-left", "alt-right"
+	if runtime.GOOS == "darwin" {
+		backShortcut, fwdShortcut = "mod-[", "mod-]"
+	}
+
+	makeHistoryAtMiddle := func() *NavigationHistory[string] {
+		nav := NewNavigationHistory("home")
+		nav.Push("page1")
+		nav.Push("page2")
+		nav.Back() // at page1 with both back (home) and forward (page2)
+		return nav
+	}
+
+	t.Run("Combobox open blocks shortcuts", func(t *testing.T) {
+		nav := makeHistoryAtMiddle()
+		val := ""
+		v := &navStackObservedView{
+			nav:        nav,
+			headerMode: NavigationHeaderNever,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				if route == "page1" {
+					return NavigationPage{
+						Content: Combobox("combo", val, []string{"Alpha", "Beta"}).
+							OnChange(func(_ *Cx, s string) { val = s }).Width(160),
+					}
+				}
+				return NavigationPage{Content: Button("btn", route)}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		comboID := fmt.Sprintf("root/stack/p%d/combo", nav.CurrentID())
+		h.Focus(comboID)
+		must(t, h.Press("down"))
+		if len(h.w.presented.root.children) <= 1 || h.Find(comboID+"/suggestions") == nil {
+			t.Fatal("Combobox suggestions layer did not open")
+		}
+		must(t, h.Press(backShortcut))
+		if nav.Current() != "page1" {
+			t.Fatalf("back shortcut bypassed open Combobox: cur=%q", nav.Current())
+		}
+		must(t, h.Press(fwdShortcut))
+		if nav.Current() != "page1" {
+			t.Fatalf("forward shortcut bypassed open Combobox: cur=%q", nav.Current())
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("Select open blocks shortcuts", func(t *testing.T) {
+		nav := makeHistoryAtMiddle()
+		sel := 0
+		v := &navStackObservedView{
+			nav:        nav,
+			headerMode: NavigationHeaderNever,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				if route == "page1" {
+					return NavigationPage{
+						Content: Select("sel", []string{"One", "Two"}, sel).
+							OnChange(func(_ *Cx, i int) { sel = i }).Width(160),
+					}
+				}
+				return NavigationPage{Content: Button("btn", route)}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		selID := fmt.Sprintf("root/stack/p%d/sel", nav.CurrentID())
+		must(t, h.Click(selID))
+		if len(h.w.presented.root.children) <= 1 || h.Find(selID+"/options") == nil {
+			t.Fatal("Select options layer did not open")
+		}
+		must(t, h.Press(backShortcut))
+		if nav.Current() != "page1" {
+			t.Fatalf("back shortcut bypassed open Select: cur=%q", nav.Current())
+		}
+		must(t, h.Press(fwdShortcut))
+		if nav.Current() != "page1" {
+			t.Fatalf("forward shortcut bypassed open Select: cur=%q", nav.Current())
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("Popover open blocks shortcuts", func(t *testing.T) {
+		nav := makeHistoryAtMiddle()
+		var trig Ref
+		v := &navStackObservedView{
+			nav:        nav,
+			headerMode: NavigationHeaderNever,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				if route == "page1" {
+					return NavigationPage{
+						Content: Div().Column().Child(
+							Button("main", "Main").Ref(&trig),
+							Popover("pop").Trigger(&trig).Label("Menu").
+								OnDismiss(func(*Cx) {}).
+								Content(Button("pop-btn", "Inside")),
+						),
+					}
+				}
+				return NavigationPage{Content: Button("btn", route)}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		if len(h.w.presented.root.children) <= 1 {
+			t.Fatal("Popover layer did not open")
+		}
+		page1Prefix := fmt.Sprintf("root/stack/p%d", nav.CurrentID())
+		for _, target := range []string{page1Prefix + "/pop/pop-btn", page1Prefix + "/main"} {
+			h.Focus(target)
+			must(t, h.Press(backShortcut))
+			if nav.Current() != "page1" {
+				t.Fatalf("back shortcut bypassed open Popover (focus=%s): cur=%q", target, nav.Current())
+			}
+			must(t, h.Press(fwdShortcut))
+			if nav.Current() != "page1" {
+				t.Fatalf("forward shortcut bypassed open Popover (focus=%s): cur=%q", target, nav.Current())
+			}
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("hovered Tooltip does not block shortcuts", func(t *testing.T) {
+		nav := makeHistoryAtMiddle()
+		v := &navStackObservedView{
+			nav:        nav,
+			headerMode: NavigationHeaderNever,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				return NavigationPage{
+					Content: Button("tip-btn", route).Tooltip("Helpful tip").Width(120).Height(32),
+				}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 240, ManualClock: true, verifyIncremental: true})
+		defer h.Close()
+
+		p1Btn := fmt.Sprintf("root/stack/p%d/tip-btn", nav.CurrentID())
+		h.Focus(p1Btn)
+		must(t, h.Hover(p1Btn))
+		h.Advance(tooltipDelay + defaultDurationFast)
+		if len(h.w.presented.root.children) <= 1 || h.w.presented.byID.get(p1Btn+"//tooltip") == nil {
+			t.Fatal("Tooltip layer did not appear")
+		}
+
+		must(t, h.Press(fwdShortcut))
+		if nav.Current() != "page2" {
+			t.Fatalf("Tooltip blocked forward shortcut: cur=%q", nav.Current())
+		}
+		h.Run(func(*App) { nav.Back() })
+		h.Focus(p1Btn)
+		must(t, h.Hover(p1Btn))
+		h.Advance(tooltipDelay + defaultDurationFast)
+		if h.w.presented.byID.get(p1Btn+"//tooltip") == nil {
+			t.Fatal("Tooltip did not reappear before back shortcut")
+		}
+		must(t, h.Press(backShortcut))
+		if nav.Current() != "home" {
+			t.Fatalf("Tooltip blocked back shortcut: cur=%q", nav.Current())
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("non-modal Sheet blocks inside sheet and allows on main page", func(t *testing.T) {
+		nav := makeHistoryAtMiddle()
+		v := &navStackObservedView{
+			nav:        nav,
+			headerMode: NavigationHeaderNever,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				if route == "page1" {
+					return NavigationPage{
+						Content: Div().Column().Child(
+							Button("main-btn", "Main"),
+							Sheet("inspector").Edge(SheetEdgeEnd).Modal(false).Open(true).Title("Inspector").
+								Child(Button("sheet-btn", "Sheet Action")),
+						),
+					}
+				}
+				return NavigationPage{Content: Button("btn", route)}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 480, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		if len(h.w.presented.root.children) <= 1 {
+			t.Fatal("non-modal Sheet layer did not open")
+		}
+		p1Prefix := fmt.Sprintf("root/stack/p%d", nav.CurrentID())
+
+		// Focus inside non-modal Sheet: shortcuts blocked.
+		sheetBtnID := p1Prefix + "/inspector/body/sheet-btn"
+		h.Focus(sheetBtnID)
+		if got := h.Focused(); got != sheetBtnID {
+			t.Fatalf("failed to focus button inside non-modal Sheet: got %q, want %q", got, sheetBtnID)
+		}
+		must(t, h.Press(backShortcut))
+		if nav.Current() != "page1" {
+			t.Fatalf("back shortcut fired while focused inside non-modal Sheet: cur=%q", nav.Current())
+		}
+		must(t, h.Press(fwdShortcut))
+		if nav.Current() != "page1" {
+			t.Fatalf("forward shortcut fired while focused inside non-modal Sheet: cur=%q", nav.Current())
+		}
+
+		// Focus on main page while persistent non-modal Sheet is open: shortcuts work.
+		mainBtnID := p1Prefix + "/main-btn"
+		h.Focus(mainBtnID)
+		if got := h.Focused(); got != mainBtnID {
+			t.Fatalf("failed to focus main page button: got %q, want %q", got, mainBtnID)
+		}
+		must(t, h.Press(fwdShortcut))
+		if nav.Current() != "page2" {
+			t.Fatalf("persistent non-modal Sheet blocked forward shortcut from main page: cur=%q", nav.Current())
+		}
+		h.Run(func(*App) { nav.Back() })
+		h.Focus(mainBtnID)
+		must(t, h.Press(backShortcut))
+		if nav.Current() != "home" {
+			t.Fatalf("persistent non-modal Sheet blocked back shortcut from main page: cur=%q", nav.Current())
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("NavigationStack embedded inside Sheet handles shortcuts", func(t *testing.T) {
+		nav := makeHistoryAtMiddle()
+		v := newView(func(_ *Cx) Element {
+			return Div().ID("root").SizeFull().Child(
+				Text("Host"),
+				Sheet("drawer").Edge(SheetEdgeEnd).Open(true).Title("Drawer").Child(
+					NavigationStack("inner", nav, func(_ *Cx, route string) NavigationPage {
+						return NavigationPage{Content: Button("btn", route)}
+					}).HeaderMode(NavigationHeaderNever).AnimateTransitions(false).Grow(1),
+				),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 480, Height: 280, verifyIncremental: true})
+		defer h.Close()
+
+		// Anti-false-green: verify stackRoot is genuinely inside a Sheet layer.
+		const innerStackID = "root/drawer/body/inner"
+		stackRoot := h.w.presented.byID.get(innerStackID)
+		if stackRoot == nil || len(h.w.presented.root.children) <= 1 || !h.w.presented.contains(h.w.presented.root.children[1], stackRoot) {
+			t.Fatalf("expected inner stack inside Sheet layer (root=%v layers=%d)", stackRoot != nil, len(h.w.presented.root.children)-1)
+		}
+
+		p1Btn := fmt.Sprintf("%s/p%d/btn", innerStackID, nav.CurrentID())
+		h.Focus(p1Btn)
+		if got := h.Focused(); got != p1Btn {
+			t.Fatalf("failed to focus embedded stack button: got %q, want %q", got, p1Btn)
+		}
+		must(t, h.Press(fwdShortcut))
+		if nav.Current() != "page2" {
+			t.Fatalf("Sheet ancestor wrongly blocked embedded stack forward shortcut: cur=%q", nav.Current())
+		}
+		h.Focus(fmt.Sprintf("%s/p%d/btn", innerStackID, nav.CurrentID()))
+		must(t, h.Press(backShortcut))
+		if nav.Current() != "page1" {
+			t.Fatalf("Sheet ancestor wrongly blocked embedded stack back shortcut: cur=%q", nav.Current())
+		}
+		must(t, h.Press(backShortcut))
+		if nav.Current() != "home" {
+			t.Fatalf("second back shortcut inside Sheet failed: cur=%q", nav.Current())
+		}
+		noErrors(t, h)
+	})
+}
+
+func TestNavigationStackNestedAndSystemBackEdgeCases(t *testing.T) {
+	backShortcut := "alt-left"
+	if runtime.GOOS == "darwin" {
+		backShortcut = "mod-["
+	}
+
+	outerNav := NewNavigationHistory("outer-root")
+	outerNav.Push("outer-host")
+	innerNav := NewNavigationHistory("inner-root")
+	innerNav.Push("inner-locked")
+
+	innerCanPop := false
+	var innerOnSystemBack func(*Cx) bool
+
+	v := newView(func(_ *Cx) Element {
+		return Div().ID("root").Column().SizeFull().Child(
+			Button("outside", "Outside"),
+			NavigationStack("outer", outerNav, func(_ *Cx, outerRoute string) NavigationPage {
+				if outerRoute == "outer-root" {
+					return NavigationPage{
+						Title:   "Outer Root",
+						Content: Button("outer-btn", "Outer"),
+					}
+				}
+				return NavigationPage{
+					Title: "Outer Host",
+					Content: NavigationStack("inner", innerNav, func(_ *Cx, innerRoute string) NavigationPage {
+						page := NavigationPage{
+							Title: innerRoute,
+							Content: Div().Column().Child(
+								Button("inner-btn", innerRoute),
+								Button("focus-out", "Focus Out").OnClick(func(cx *Cx) {
+									innerNav.Push("after-focus-out")
+									cx.Focus("root/outside")
+								}),
+							),
+						}
+						if innerRoute == "inner-locked" {
+							page.CanPop = new(innerCanPop)
+						}
+						return page
+					}).HeaderMode(NavigationHeaderAuto).AnimateTransitions(false).PopOnEscape(true).
+						OnSystemBack(func(cx *Cx) bool {
+							if innerOnSystemBack != nil {
+								return innerOnSystemBack(cx)
+							}
+							return false
+						}).Grow(1),
+				}
+			}).HeaderMode(NavigationHeaderAuto).AnimateTransitions(false).PopOnEscape(true).Grow(1),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 420, Height: 300, verifyIncremental: true})
+	defer h.Close()
+
+	outerHostPrefix := fmt.Sprintf("root/outer/p%d", outerNav.CurrentID())
+	innerStackID := outerHostPrefix + "/inner"
+	lockedBtnID := fmt.Sprintf("%s/p%d/inner-btn", innerStackID, innerNav.CurrentID())
+
+	// 1. Non-root inner page with CanPop=false blocks back shortcut and Escape without leaking to outer stack.
+	must(t, h.Click(lockedBtnID))
+	if h.w.focusVisible {
+		t.Fatal("mouse click unexpectedly enabled focusVisible")
+	}
+	must(t, h.Press(backShortcut))
+	if innerNav.Current() != "inner-locked" || outerNav.Current() != "outer-host" {
+		t.Fatalf("CanPop=false leaked to outer stack: inner=%q outer=%q", innerNav.Current(), outerNav.Current())
+	}
+	must(t, h.Press("escape"))
+	if innerNav.Current() != "inner-locked" || outerNav.Current() != "outer-host" {
+		t.Fatalf("Escape on CanPop=false leaked to outer stack: inner=%q outer=%q", innerNav.Current(), outerNav.Current())
+	}
+
+	// 2. Rejected CanPop=false shortcut must not pollute lastNavByKey for a subsequent mouse click back.
+	innerNS := h.w.states[innerStackID].comp.(*navStackState)
+	if innerNS.lastNavByKey {
+		t.Fatal("rejected CanPop=false back shortcut polluted lastNavByKey")
+	}
+	innerCanPop = true
+	h.do(func() { h.w.invalidate(v) })
+	must(t, h.Click(innerStackID+"/header/back"))
+	if innerNav.Current() != "inner-root" {
+		t.Fatalf("clicking header back after unlocking did not pop: inner=%q", innerNav.Current())
+	}
+	if h.w.focusVisible {
+		t.Fatal("mouse click back inherited stale focusVisible from rejected keyboard shortcut")
+	}
+
+	// 3. Inner stack at root bubbles back shortcut up to outer stack.
+	innerRootBtn := fmt.Sprintf("%s/p%d/inner-btn", innerStackID, innerNav.CurrentID())
+	h.Focus(innerRootBtn)
+	must(t, h.Press(backShortcut))
+	if innerNav.Current() != "inner-root" || outerNav.Current() != "outer-root" {
+		t.Fatalf("inner root back did not bubble to outer stack: inner=%q outer=%q", innerNav.Current(), outerNav.Current())
+	}
+
+	// 4. OnSystemBack returning false after mutating history itself (Back) must not double-Pop or bubble to outer.
+	h.Run(func(*App) {
+		outerNav.Push("outer-host")
+		innerNav.Push("step1")
+		innerNav.Push("step2")
+	})
+	outerHost2Prefix := fmt.Sprintf("root/outer/p%d", outerNav.CurrentID())
+	innerStack2ID := outerHost2Prefix + "/inner"
+	innerOnSystemBack = func(*Cx) bool {
+		innerNav.Back()
+		return false
+	}
+	h.Focus(fmt.Sprintf("%s/p%d/inner-btn", innerStack2ID, innerNav.CurrentID()))
+	must(t, h.Press(backShortcut))
+	if innerNav.Current() != "step1" || !innerNav.CanGoForward() || outerNav.Current() != "outer-host" {
+		t.Fatalf("self-mutating OnSystemBack double-popped or bubbled: inner=%q canFwd=%v outer=%q",
+			innerNav.Current(), innerNav.CanGoForward(), outerNav.Current())
+	}
+	innerOnSystemBack = nil
+
+	// 5. Explicit cx.Focus to a valid target outside the stack during transition is preserved.
+	focusOutBtn := fmt.Sprintf("%s/p%d/focus-out", innerStack2ID, innerNav.CurrentID())
+	must(t, h.Click(focusOutBtn))
+	if got := h.Focused(); got != "root/outside" {
+		t.Fatalf("explicit focus outside stack was overridden: got %q, want root/outside", got)
+	}
+	noErrors(t, h)
+}
+
+func TestNavigationStackDynamicAncestorUpdatesAndMidFlightDisable(t *testing.T) {
+	t.Run("kept ancestor Title update reflects in header back same frame", func(t *testing.T) {
+		nav := NewNavigationHistory("home")
+		homeTitle := "Inbox (1)"
+		v := &navStackObservedView{
+			nav:        nav,
+			retention:  NavigationRetentionKeepStack,
+			headerMode: NavigationHeaderAuto,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				if route == "home" {
+					return NavigationPage{Title: homeTitle, Content: Text("Home")}
+				}
+				return NavigationPage{Title: "Message", Content: Text("Detail")}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		backVisibleText := func() string {
+			t.Helper()
+			back := h.w.presented.byID.get("root/stack/header/back")
+			if back == nil || len(back.children) < 2 {
+				t.Fatalf("unexpected header/back node: %+v", back)
+			}
+			return back.children[1].text
+		}
+
+		h.Run(func(*App) { nav.Push("detail") })
+		if got := backVisibleText(); got != "Inbox (1)" {
+			t.Fatalf("initial header/back text = %q, want %q", got, "Inbox (1)")
+		}
+
+		// Update ancestor title and re-render a single frame: header/back must update with 0-frame lag.
+		homeTitle = "Inbox (5)"
+		h.do(func() { h.w.invalidate(v) })
+		if got := backVisibleText(); got != "Inbox (5)" {
+			t.Fatalf("same-frame header/back text = %q, want %q", got, "Inbox (5)")
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("kept ancestor toggled to KeepAlive false unmounts same frame and preserves scroll", func(t *testing.T) {
+		nav := NewNavigationHistory("home")
+		dropHome := false
+		v := &navStackObservedView{
+			nav:        nav,
+			retention:  NavigationRetentionKeepStack,
+			headerMode: NavigationHeaderNever,
+			animate:    false,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				if route == "home" {
+					sc := Div().ID("sc").Height(80).Width(200).OverflowYScroll().Column()
+					for i := range 20 {
+						sc.Child(Button(fmt.Sprintf("btn-%d", i), fmt.Sprintf("Row %d", i)).Height(24))
+					}
+					page := NavigationPage{Title: "Home", Content: sc}
+					if dropHome {
+						page.KeepAlive = new(false)
+					}
+					return page
+				}
+				return NavigationPage{Title: "Detail", Content: Text("Detail")}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 240, verifyIncremental: true})
+		defer h.Close()
+
+		homeID := nav.CurrentID()
+		homePageID := fmt.Sprintf("root/stack/p%d", homeID)
+		homeScrollID := homePageID + "/sc"
+		// btn-5 sits at [120, 144], fully inside the [104, 184] scroll viewport,
+		// so focus restoration does not need to adjust the restored scroll offset.
+		homeBtnID := homeScrollID + "/btn-5"
+		h.Focus(homeBtnID)
+		h.do(func() {
+			h.w.state(homeScrollID).setScroll(Point{Y: 104})
+			h.w.markDirty()
+		})
+		wantScroll := h.w.states[homeScrollID].scroll
+
+		h.Run(func(*App) { nav.Push("detail") })
+		if h.w.presented.byID.get(homePageID) == nil || h.w.states[homeScrollID] == nil {
+			t.Fatal("expected home ancestor to stay mounted under KeepStack before toggle")
+		}
+
+		// Toggle KeepAlive=false on the hidden ancestor: must unmount in the same frame and snapshot scroll.
+		dropHome = true
+		h.do(func() { h.w.invalidate(v) })
+		if h.w.presented.byID.get(homePageID) != nil {
+			t.Fatal("ancestor toggled to KeepAlive=false stayed mounted in viewport")
+		}
+		if h.w.states[homeScrollID] != nil {
+			t.Fatal("ancestor toggled to KeepAlive=false leaked elemState")
+		}
+
+		// Returning restores both focus and snapshotted scroll offset.
+		h.Run(func(*App) { nav.Pop() })
+		if got := h.w.states[homeScrollID].scroll; got != wantScroll {
+			t.Fatalf("restored scroll after dynamic KeepAlive=false = %+v, want %+v", got, wantScroll)
+		}
+		if got := h.Focused(); got != homeBtnID {
+			t.Fatalf("restored focus after dynamic KeepAlive=false = %q, want %q", got, homeBtnID)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("disabling AnimateTransitions mid-flight clears active exit ghosts", func(t *testing.T) {
+		nav := NewNavigationHistory("home")
+		v := &navStackObservedView{
+			nav:        nav,
+			headerMode: NavigationHeaderNever,
+			animate:    true,
+			renderPage: func(_ *Cx, route string) NavigationPage {
+				return NavigationPage{
+					Content: Div().SizeFull().Background(RGB(0xeeeeee)).Child(Text(route).ID("lbl")),
+				}
+			},
+		}
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 200, ManualClock: true, verifyIncremental: true})
+		defer h.Close()
+		setTestMotionMode(h, platform.MotionFull)
+
+		h.Run(func(*App) { nav.Push("detail") })
+		if got := len(h.w.presented.exitGhosts()); got != 1 || !h.w.presented.animating {
+			t.Fatalf("expected active exit ghost on Push: ghosts=%d animating=%v", got, h.w.presented.animating)
+		}
+
+		// Advance into mid-flight and confirm ghost is still flying.
+		h.Advance(60 * time.Millisecond)
+		if got := len(h.w.presented.exitGhosts()); got != 1 || !h.w.presented.animating {
+			t.Fatalf("expected exit ghost mid-flight at 60ms: ghosts=%d animating=%v", got, h.w.presented.animating)
+		}
+
+		// Disable transitions mid-flight without changing route: ghost must disappear immediately.
+		v.animate = false
+		h.do(func() { h.w.invalidate(v) })
+		if got := len(h.w.presented.exitGhosts()); got != 0 {
+			t.Fatalf("exit ghosts survived AnimateTransitions(false) mid-flight: got %d, want 0", got)
+		}
+		if h.w.presented.animating {
+			t.Fatal("stack remained animating after AnimateTransitions(false) mid-flight")
+		}
+		noErrors(t, h)
+	})
+}

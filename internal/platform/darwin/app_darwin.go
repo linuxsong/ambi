@@ -67,6 +67,9 @@ type app struct {
 	// localeChanged is the WatchLocale function.
 	localeChanged   func()
 	observingLocale bool
+	// displaysChanged is the WatchDisplays function.
+	displaysChanged   func()
+	observingDisplays bool
 	// scrollbarPreferenceChanged is subscribed on the main thread.
 	scrollbarPreferenceChanged func()
 
@@ -104,6 +107,7 @@ var (
 
 var _ platform.Platform = (*app)(nil)
 var _ platform.SystemPreferencesSource = (*app)(nil)
+var _ platform.DisplayManager = (*app)(nil)
 var _ platform.IdentityPlatform = (*app)(nil)
 var _ platform.ActivationPlatform = (*app)(nil)
 var _ platform.Launcher = (*app)(nil)
@@ -211,6 +215,7 @@ func (a *app) Run(ready func()) error {
 	defer func() { a.running = false }()
 	defer a.WatchScrollbarPreference(nil)
 	defer a.WatchSystemPreferences(nil)
+	defer a.WatchDisplays(nil)
 	if a.launched {
 		// A second Run does not finish launching again; deliver ready from
 		// the loop instead.

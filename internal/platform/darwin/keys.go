@@ -229,7 +229,7 @@ func commandKey(name string, raw *platform.KeyEvent) (platform.KeyEvent, bool) {
 	if raw != nil && e.Command != platform.EditCommandNone {
 		out := *raw
 		out.Down = true
-		out.Command = e.Command
+		out.Command = resolveRawShiftCommand(e.Command, raw)
 		return out, true
 	}
 	useMapped := raw == nil || name == "complete:" || raw.Mods&platform.ModCtrl != 0
@@ -242,6 +242,23 @@ func commandKey(name string, raw *platform.KeyEvent) (platform.KeyEvent, bool) {
 		e.Time = raw.Time
 	}
 	return e, true
+}
+
+// resolveRawShiftCommand promotes non-selecting page commands when AppKit falls
+// back from Option+Shift+PageUp/PageDown (absent from StandardKeyBinding.dict)
+// to pageUp:/pageDown: while the physical key event still carries ModShift.
+func resolveRawShiftCommand(cmd platform.EditCommand, raw *platform.KeyEvent) platform.EditCommand {
+	if raw.Mods&platform.ModShift == 0 {
+		return cmd
+	}
+	switch {
+	case cmd == platform.EditCommandPageUpMove && raw.Key == "pageup":
+		return platform.EditCommandPageUpSelect
+	case cmd == platform.EditCommandPageDownMove && raw.Key == "pagedown":
+		return platform.EditCommandPageDownSelect
+	default:
+		return cmd
+	}
 }
 
 // Self-drawn fields describe text with UTF-8 byte offsets, input methods

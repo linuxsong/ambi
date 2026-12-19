@@ -337,6 +337,9 @@ func TestCommandKey(t *testing.T) {
 		// Non-Control bindings and EditCommand selectors preserve physical Key/Mods/Text/Repeat/Time/TextInputCandidate.
 		{"pageUp:", &platform.KeyEvent{Down: true, Key: "pageup", Mods: alt, Time: ts}, platform.KeyEvent{Down: true, Key: "pageup", Mods: alt, Time: ts, Command: platform.EditCommandPageUpMove}, true},
 		{"pageDown:", &platform.KeyEvent{Down: true, Key: "pagedown", Mods: alt, Time: ts}, platform.KeyEvent{Down: true, Key: "pagedown", Mods: alt, Time: ts, Command: platform.EditCommandPageDownMove}, true},
+		// Option+Shift+PageUp/PageDown fall back to pageUp:/pageDown: in StandardKeyBinding.dict; preserve Shift selection.
+		{"pageUp:", &platform.KeyEvent{Down: true, Key: "pageup", Mods: alt | shift, Time: ts}, platform.KeyEvent{Down: true, Key: "pageup", Mods: alt | shift, Time: ts, Command: platform.EditCommandPageUpSelect}, true},
+		{"pageDown:", &platform.KeyEvent{Down: true, Key: "pagedown", Mods: alt | shift, Time: ts}, platform.KeyEvent{Down: true, Key: "pagedown", Mods: alt | shift, Time: ts, Command: platform.EditCommandPageDownSelect}, true},
 		{"yank:", &platform.KeyEvent{Down: true, Key: "y", Text: "y", Mods: alt, Repeat: true, TextInputCandidate: true, Time: ts}, platform.KeyEvent{Down: true, Key: "y", Text: "y", Mods: alt, Repeat: true, TextInputCandidate: true, Time: ts, Command: platform.EditCommandYank}, true},
 		// Visual-line selectors remain plain ModCmd chords.
 		{"moveToBeginningOfLine:", key("left", cmd), *key("left", cmd), true},

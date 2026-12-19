@@ -134,8 +134,9 @@ func (s *SelectElement[T]) OptionDisabled(fn func(item T, index int) bool) *Sele
 	return s
 }
 
-// OptionContent customizes how each option row (and the selected trigger value
-// when ValueContent is unset) is rendered.
+// OptionContent customizes display-only rendering for each option row (and the
+// selected trigger value when ValueContent is unset). The outer option node
+// keeps interaction handling, hover/highlight visuals, and accessible labels.
 func (s *SelectElement[T]) OptionContent(fn func(cx *Cx, item T, state OptionState) Element) *SelectElement[T] {
 	if fn == nil && s.extra == nil {
 		return s
@@ -144,7 +145,8 @@ func (s *SelectElement[T]) OptionContent(fn func(cx *Cx, item T, state OptionSta
 	return s
 }
 
-// ValueContent customizes how the selected value inside the trigger is rendered.
+// ValueContent customizes display-only rendering for the selected value inside
+// the trigger. Accessible value text continues to come from the label function.
 func (s *SelectElement[T]) ValueContent(fn func(cx *Cx, items []T) Element) *SelectElement[T] {
 	if fn == nil && s.extra == nil {
 		return s
@@ -169,7 +171,8 @@ func (s *SelectElement[T]) Match(fn func(item T, query string) bool) *SelectElem
 }
 
 // OnSearchChange switches Searchable to external filtering and notifies fn when
-// the search query changes (including reset to "" when the popup closes).
+// the search query changes (including reset to "" when the popup closes, or
+// after the frame commits when disabled while open).
 func (s *SelectElement[T]) OnSearchChange(fn func(cx *Cx, query string)) *SelectElement[T] {
 	if fn == nil && s.extra == nil {
 		return s
@@ -619,10 +622,13 @@ func (p selectProjection[T]) selectableAt(s *SelectElement[T], i int) bool {
 	}
 	orig := p.origIndex(i)
 	it, ok := s.baseItemAt(orig)
-	if !ok {
+	if !ok || s.isHeaderItem(it, orig) || s.isDisabledItem(it, orig) {
 		return false
 	}
-	return !s.isHeaderItem(it, orig) && !s.isDisabledItem(it, orig)
+	if p.snap != nil {
+		return s.matchesFilter(it, p.snap.query, p.snap.lowerQ)
+	}
+	return true
 }
 
 func (p selectProjection[T]) indexOfKey(key string, hint int) int {
@@ -1105,7 +1111,7 @@ func (m *selectSession[T]) closePopup(cx *Cx, restoreFocus, restoreIfEmpty, keyb
 	}
 }
 
-func (m *selectSession[T]) commitSelection(cx *Cx, key string, clearSel, fromPopup, keyboard bool) (bool, string) {
+func (m *selectSession[T]) commitSelection(cx *Cx, key string, clearSel, closeLayer, checkFilter, keyboard bool) (bool, string) {
 	if closedCx(cx) {
 		return false, "not_found"
 	}
@@ -1116,7 +1122,7 @@ func (m *selectSession[T]) commitSelection(cx *Cx, key string, clearSel, fromPop
 		if !m.sel.clearable {
 			return false, "bad_request"
 		}
-		if fromPopup {
+		if closeLayer {
 			m.closePopup(cx, true, m.sel.searchable, keyboard)
 		}
 		if cx.w.closed {
@@ -1140,7 +1146,7 @@ func (m *selectSession[T]) commitSelection(cx *Cx, key string, clearSel, fromPop
 	if m.sel.isDisabledItem(it, idx) {
 		return false, "disabled"
 	}
-	if fromPopup && !m.sel.hasExternalSearch() {
+	if checkFilter && !m.sel.hasExternalSearch() {
 		if query := m.sel.activeQuery(m.st != nil && m.st.open, m.ss); query != "" {
 			if !m.sel.matchesFilter(it, query, strings.ToLower(query)) {
 				return false, "not_found"
@@ -1149,7 +1155,7 @@ func (m *selectSession[T]) commitSelection(cx *Cx, key string, clearSel, fromPop
 	}
 	// Close and reset search before firing OnSelect, passing the captured item
 	// so a synchronous OnSearchChange(cx, "") mutation cannot invalidate it.
-	if fromPopup {
+	if closeLayer {
 		m.closePopup(cx, true, m.sel.searchable, keyboard)
 	}
 	if cx.w.closed {
@@ -1179,14 +1185,30 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 	var st *elemState
 	var ss *selectState
 	if s.id != "" {
-		st = w.state(full)
+		st = b.w.state(full)
 		ss, _ = st.comp.(*selectState)
 	}
+	dir := s.style.layoutDirection.resolve(direction)
 	effectiveDisabled := disabled || s.disabled
 	if effectiveDisabled && st != nil && st.open {
-		// Silently collapse on build-time disable without firing callbacks or focus changes.
+		hadQuery := ss != nil && ss.query != ""
+		// Collapse silently during build; defer external search reset to post-commit
+		// so build stays free of synchronous callbacks and verification passes skip it.
 		st.setOpen(false)
 		ss.resetPopup()
+		if hadQuery && s.hasExternalSearch() {
+			if dst := w.postCommitTarget(true); dst != nil {
+				*dst = append(*dst, postCommitEvent{
+					kind:   postCommitTextChange,
+					owner:  owner,
+					dir:    dir,
+					th:     th,
+					id:     full,
+					text:   "",
+					onText: s.extra.onSearchChange,
+				})
+			}
+		}
 	}
 	open := st != nil && st.open && !effectiveDisabled
 	if open && ss == nil {
@@ -1197,7 +1219,6 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 	if ss != nil && (notifier == nil || !s.hasSections()) {
 		ss.sections = nil
 	}
-	dir := s.style.layoutDirection.resolve(direction)
 	readCx := b.scopedCallbackContext(owner, "", dir, th, false)
 	if notifier != nil {
 		notifier.syncBeforeRead(readCx)
@@ -1245,7 +1266,7 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 			return s.resolveAgentValue(v)
 		},
 		apply: func(cx *Cx, key string, clearSel bool) (bool, string) {
-			return sess.commitSelection(cx, key, clearSel, true, false)
+			return sess.commitSelection(cx, key, clearSel, true, false, false)
 		},
 	}
 	if !open {
@@ -1313,7 +1334,7 @@ func (s *SelectElement[T]) buildTrigger(
 			HoverStyle(func(st *Style) { st.Background(th.SurfaceHover) }).
 			ActiveStyle(func(st *Style) { st.Background(th.SurfaceActive) }).
 			OnClick(func(cx *Cx) {
-				sess.commitSelection(cx, "", true, true, false)
+				sess.commitSelection(cx, "", true, true, false, false)
 			}).
 			Child(Icon(IconClose).FontSize(12).TextColor(th.TextMuted))
 		d.children = append(d.children, clearBtn)
@@ -1391,7 +1412,7 @@ func (s *SelectElement[T]) makeClosedKeyHandler(sess *selectSession[T]) func(*Cx
 				return false
 			}
 			if i >= 0 {
-				sess.commitSelection(cx, fullProj.keyAt(i), false, false, true)
+				sess.commitSelection(cx, fullProj.keyAt(i), false, false, false, true)
 			}
 			return true
 		}
@@ -1449,7 +1470,7 @@ func (s *SelectElement[T]) makeOpenKeyHandler(sess *selectSession[T]) func(*Cx, 
 			proj, selIdx := sess.syncLive(cx)
 			cur := s.resolveActive(sess.ss, proj, selIdx)
 			if cur >= 0 && proj.selectableAt(s, cur) {
-				sess.commitSelection(cx, proj.keyAt(cur), false, true, true)
+				sess.commitSelection(cx, proj.keyAt(cur), false, true, true, true)
 			}
 			return true
 		case KeySpace:
@@ -1459,7 +1480,7 @@ func (s *SelectElement[T]) makeOpenKeyHandler(sess *selectSession[T]) func(*Cx, 
 			proj, selIdx := sess.syncLive(cx)
 			cur := s.resolveActive(sess.ss, proj, selIdx)
 			if cur >= 0 && proj.selectableAt(s, cur) {
-				sess.commitSelection(cx, proj.keyAt(cur), false, true, true)
+				sess.commitSelection(cx, proj.keyAt(cur), false, true, true, true)
 			}
 			return true
 		default:
@@ -1648,6 +1669,7 @@ func (s *SelectElement[T]) buildPopupList(
 		if proj.isHeader(s, projIdx) {
 			lbl := s.labelOf(item)
 			hdr := Div().Row().AlignItems(Center).PaddingX(10).MinHeight(rowH).
+				Role(RoleHeading).
 				TextRole(TextRoleCaption).TextColor(th.TextMuted).Bold().
 				Label(lbl).
 				Child(Text(lbl).Truncate())
@@ -1688,7 +1710,7 @@ func (s *SelectElement[T]) buildPopupList(
 		},
 		onSelect: func(cx *Cx, _ int, key string, want bool) {
 			if want {
-				sess.commitSelection(cx, key, false, true, false)
+				sess.commitSelection(cx, key, false, true, true, false)
 			}
 		},
 	}

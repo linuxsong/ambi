@@ -1486,7 +1486,9 @@ ui.Div().Radius(12).OverflowHidden().Child(…)                // 圆角裁剪�
 ui.SelectStrings("size", []string{"S", "M", "L"}).SelectedKey(v.size).OnSelect(func(cx *ui.Cx, key, item string) { v.size = key }) // 语义 combobox，弹层为虚拟化 RoleListBox/RoleOption，expanded 表示打开
 ui.Select("country", countryModel, func(c Country) string { return c.Name }).SelectedKey(v.country).Searchable().OnSelect(…) // 泛型虚拟化长列表：打开时顶部有搜索框（country/search，拿到焦点），
 // 输入按“包含、忽略大小写”过滤选项（匹配部分加粗，空结果默认显示 "No matches"，无命中分组自动隐藏标题），↑/↓/Home/End/PageUp/PageDown 移动高亮，Enter/Space 或点击选择，Esc 关闭，
-// Tab 关闭并移到下一个元素；之后焦点回到下拉框。关闭时按字母仍直接选择（不打开搜索）
+// Tab 关闭并移到下一个元素；之后焦点回到下拉框。关闭时按字母仍直接选择（不打开搜索）。
+// 弹层选项节点 ID 为不透明标识（不泄漏逻辑键或私密值）；Agent Node.Options 最多列出 200 个普通项（超过省略，仍可用 set_value 精确匹配键或标签）。
+// OptionContent 与 ValueContent 仅用于展示；语义名称与值仍由 label 函数提供。
 ui.Button("help", "?").Tooltip("Shows help")                // 有名称时提示是语义 description；没有名称（只有图标）时是名称
 ui.Div().ID("swatch").Child(ui.Anchored(card).OnDismiss(func(cx *ui.Cx) { v.open = false })) // 自己画的浮层（菜单用下面的组件）
 ui.Div().ID("split").Width(6).Cursor(ui.CursorResizeEW).OnDrag(func(cx *ui.Cx, e ui.DragEvent) { … })

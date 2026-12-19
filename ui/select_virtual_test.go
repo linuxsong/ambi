@@ -924,24 +924,87 @@ func TestSelectArchitectureRegressions(t *testing.T) {
 		noErrors(t, h)
 	})
 
-	t.Run("parent-disabled-silently-collapses-without-onsearchchange", func(t *testing.T) {
+	t.Run("parent-disabled-collapses-and-resets-search-post-commit", func(t *testing.T) {
+		source := NewModel(func(it selectTestItem) string { return it.key },
+			selectTestItem{key: "go", label: "Go"},
+			selectTestItem{key: "rs", label: "Rust"},
+		)
+		var qVal Value[string]
+		filtered := FilterModel(source, func(at ReadContext, it selectTestItem) bool {
+			q := strings.ToLower(qVal.Get(at))
+			return q == "" || strings.Contains(strings.ToLower(it.label), q)
+		})
 		parentDisabled := false
-		searchCalls := 0
+		inRender := false
+		syncCallDuringBuild := false
+		var resetCalls []string
 		v := newView(func(*Cx) Element {
+			inRender = true
+			defer func() { inRender = false }()
 			return Div().ID("root").Padding(8).Disabled(parentDisabled).Child(
-				SelectStrings("lang", []string{"Go", "Rust"}).
+				Select("lang", filtered, func(it selectTestItem) string { return it.label }).
 					Searchable().Width(200).
-					OnSearchChange(func(*Cx, string) { searchCalls++ }),
+					OnSearchChange(func(_ *Cx, q string) {
+						if inRender {
+							syncCallDuringBuild = true
+						}
+						resetCalls = append(resetCalls, q)
+						qVal.Set(q)
+					}),
 			)
 		})
 		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
 		defer h.Close()
 		must(t, h.Click("root/lang"))
 		h.Type("g")
-		before := searchCalls
+		resetCalls = nil
 		update(h, v, func() { parentDisabled = true })
-		if h.Find("root/lang/options") != nil || searchCalls != before {
-			t.Fatalf("parent disable: open=%v searchCalls %d->%d", h.Find("root/lang/options") != nil, before, searchCalls)
+		if h.Find("root/lang/options") != nil {
+			t.Fatal("parent disable did not close popup")
+		}
+		if syncCallDuringBuild {
+			t.Fatal("OnSearchChange ran synchronously during build")
+		}
+		if !slices.Equal(resetCalls, []string{""}) {
+			t.Fatalf("post-commit OnSearchChange calls = %v, want [\"\"]", resetCalls)
+		}
+		// Re-enabling must see the full model and an empty search box in sync.
+		update(h, v, func() { parentDisabled = false })
+		must(t, h.Click("root/lang"))
+		if search := h.Find("root/lang/search"); search == nil || search.Value != "" {
+			t.Fatalf("search box after re-enable = %+v, want empty value", search)
+		}
+		if opts := h.Find("root/lang/options"); opts == nil || len(opts.Children) != 2 {
+			t.Fatalf("options after re-enable = %+v, want 2 unfiltered items", opts)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("set-value-selects-filtered-out-item-and-closes", func(t *testing.T) {
+		selKey := "go"
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Padding(8).Child(
+				SelectStrings("lang", []string{"go", "rust", "python"}).
+					SelectedKey(selKey).Searchable().Width(200).
+					OnSelect(func(cx *Cx, key, _ string) {
+						selKey = key
+						cx.Notify()
+					}),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
+		defer h.Close()
+		must(t, h.Click("root/lang"))
+		h.Type("go")
+		if opts := h.Find("root/lang/options"); opts == nil || len(opts.Children) != 1 || opts.Children[0].Label != "go" {
+			t.Fatalf("filtered options = %+v, want [go]", opts)
+		}
+		c, rev := agentHello(t, h, agent.CapMutate)
+		if _, err := c.Act(agent.ActParams{Rev: rev, Target: "root/lang", Op: agent.OpSetValue, Value: json.RawMessage(`"python"`)}); err != nil {
+			t.Fatalf("trigger OpSetValue for filtered-out valid item failed: %v", err)
+		}
+		if selKey != "python" || h.Find("root/lang/options") != nil {
+			t.Fatalf("trigger OpSetValue state: key=%q open=%v", selKey, h.Find("root/lang/options") != nil)
 		}
 		noErrors(t, h)
 	})

@@ -190,10 +190,15 @@ func (w *windowRuntime) enqueueOrRunDateChange(cx *Cx, fullID string, dst *[]pos
 // same batch, then clears and shrinks the queue and restores phaseIdle. It never
 // calls resolveWaiters directly so callers preserve noteCommittedFitHeight and
 // waiter-gating order.
-func (w *windowRuntime) drainPostCommit() {
+func (w *windowRuntime) drainPostCommit() (truncated bool) {
 	w.setCommitPhase(phaseDraining)
 	i := 0
+	var modalScope modalBurstScope
+	completed := false
 	defer func() {
+		if modalScope.exit(completed) {
+			truncated = true
+		}
 		w.finishDrainPostCommit(i)
 	}()
 	for i < len(w.postCommit) {
@@ -203,8 +208,13 @@ func (w *windowRuntime) drainPostCommit() {
 		ev := w.postCommit[i]
 		w.postCommit[i] = postCommitEvent{}
 		i++
+		if ev.kind == postCommitModalStep && !modalScope.active && w.app != nil {
+			modalScope.enter(w.app)
+		}
 		w.dispatchPostCommit(ev)
 	}
+	completed = true
+	return modalScope.active && w.app != nil && w.app.modalBurstCapped()
 }
 
 func (w *windowRuntime) enqueueHideIMECommit(fn *node, s string) {

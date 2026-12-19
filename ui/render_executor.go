@@ -72,6 +72,7 @@ type renderExecutor interface {
 	hasFrameActive(w *windowRuntime, gen uint64, width, height int) bool
 	promoteSyncResize(w *windowRuntime, gen uint64, width, height int)
 	updateWindowSize(w *windowRuntime, width, height int)
+	disallowWindowPresent(w *windowRuntime)
 	revokeWindow(w *windowRuntime)
 	deferConfigure() bool
 	registerWindow(w *windowRuntime, target platform.SurfaceTarget)
@@ -232,6 +233,7 @@ func (inlineRenderExecutor) pendingFull(*windowRuntime) bool                    
 func (inlineRenderExecutor) hasFrameActive(*windowRuntime, uint64, int, int) bool  { return false }
 func (inlineRenderExecutor) promoteSyncResize(*windowRuntime, uint64, int, int)    {}
 func (inlineRenderExecutor) updateWindowSize(*windowRuntime, int, int)             {}
+func (inlineRenderExecutor) disallowWindowPresent(*windowRuntime)                  {}
 func (inlineRenderExecutor) revokeWindow(*windowRuntime)                           {}
 func (inlineRenderExecutor) deferConfigure() bool                                  { return false }
 func (inlineRenderExecutor) registerWindow(*windowRuntime, platform.SurfaceTarget) {}

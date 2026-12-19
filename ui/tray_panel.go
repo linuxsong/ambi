@@ -843,9 +843,14 @@ func (p *trayPanel) openAtBody(anchor *platform.TrayAnchor, forceRefit bool) {
 	if !p.ensureRuntime() {
 		return
 	}
+	if p.rt != nil && p.rt.app != nil && p.rt.app.syncingModal {
+		p.showPhase = trayShowPendingOpen
+		p.rt.deferInputOrFrame()
+		return
+	}
 	if p.opts.FitContent {
 		if p.pendingClose != nil && p.rt != nil && !p.rt.closed {
-			if !p.rt.canProduceSyncFrame() {
+			if !p.rt.canProduceSyncFrame() || !p.rt.canSettleTrayCloseNow() {
 				p.showPhase = trayShowPendingOpen
 				p.rt.deferInputOrFrame()
 				return
@@ -894,6 +899,11 @@ func (p *trayPanel) openAtBody(anchor *platform.TrayAnchor, forceRefit bool) {
 	}
 	p.showPhase = trayShowIdle
 	if p.pendingClose != nil && !w.closed {
+		if !w.canSettleTrayCloseNow() {
+			p.showPhase = trayShowPendingOpen
+			w.deferInputOrFrame()
+			return
+		}
 		settlement := p.pendingClose
 		p.pendingClose = nil
 		openGen, closeGen := p.openGen, p.closeGen
@@ -995,7 +1005,7 @@ func (p *trayPanel) settlePendingCloseForModal() {
 	if p.pendingClose == nil || p.rt == nil || p.rt.closed {
 		return
 	}
-	if p.rt.canProduceSyncFrame() {
+	if p.rt.canProduceSyncFrame() && p.rt.canSettleTrayCloseNow() {
 		p.rt.drainPendingTrayCloses()
 	} else {
 		p.rt.deferInputOrFrame()
@@ -1071,7 +1081,7 @@ func (p *trayPanel) freezeForClosePhaseA() (uint64, *trayCloseSettlement, bool) 
 		w.stopOcclusionRetries()
 		w.invalidateHostFrames()
 		if w.app != nil && w.app.executor != nil {
-			w.app.executor.revokeWindow(w)
+			w.app.executor.disallowWindowPresent(w)
 		}
 	}
 	return gen, settlement, true
@@ -1090,6 +1100,9 @@ func (p *trayPanel) finishClosePhaseB(gen uint64, settlement *trayCloseSettlemen
 			p.pendingClose = nil
 		}
 	}()
+	if w != nil && w.trayPanelClosingGen(gen) && w.app != nil && w.app.executor != nil {
+		w.app.executor.revokeWindow(w)
+	}
 	if w != nil && w.app != nil {
 		w.app.reconcileAnimatedWakes()
 	}

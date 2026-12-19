@@ -366,18 +366,18 @@ const (
 	modalEffectUnblock
 	modalEffectTrayClose
 	modalEffectTrayCancelPendingOpen
-	modalEffectHeadlessDeactivate
 )
 
 type modalEffect struct {
-	kind       modalEffectKind
-	epoch      uint64
-	hideGen    uint64
-	closeGen   uint64
-	plan       *teardownPlan
-	tray       *trayPanel
-	settlement *trayCloseSettlement
-	target     *windowRuntime
+	kind               modalEffectKind
+	holdsTransition    bool
+	planDirtyCommitted bool
+	epoch              uint64
+	hideGen            uint64
+	closeGen           uint64
+	plan               *teardownPlan
+	tray               *trayPanel
+	settlement         *trayCloseSettlement
 }
 
 type windowModalState struct {
@@ -386,12 +386,56 @@ type windowModalState struct {
 }
 
 type appModalSyncState struct {
-	burstDepth   int
-	burstSteps   int
-	phaseBActive bool
-	burstWarned  bool
-	drainPosted  bool
-	heldTrays    []*trayPanel
+	burstDepth              int
+	burstSteps              int
+	phaseBActive            bool
+	burstCapped             bool
+	burstWarned             bool
+	drainPosted             bool
+	pendingHeadlessActivate *windowRuntime
+}
+
+type modalBurstScope struct {
+	app       *App
+	outermost bool
+	active    bool
+}
+
+func (s *modalBurstScope) enter(a *App) {
+	if a == nil || s.active {
+		return
+	}
+	s.app = a
+	s.outermost = a.modalSync.burstDepth == 0
+	if s.outermost {
+		a.modalSync.burstSteps = 0
+		a.modalSync.burstCapped = false
+		a.modalSync.burstWarned = false
+	}
+	a.modalSync.burstDepth++
+	s.active = true
+}
+
+func (s *modalBurstScope) exit(completed bool) bool {
+	if !s.active || s.app == nil {
+		return false
+	}
+	a := s.app
+	s.active = false
+	truncated := a.modalBurstCapped()
+	a.modalSync.burstDepth--
+	if !completed {
+		a.recomputeModalCounts()
+		if !a.modalSync.phaseBActive {
+			a.prepareModalQueuesOnPanic()
+		}
+	}
+	if s.outermost {
+		a.modalSync.burstSteps = 0
+		a.modalSync.burstCapped = false
+		a.modalSync.burstWarned = false
+	}
+	return truncated
 }
 
 func (plan *teardownPlan) hasModalRetirementWork() bool {
@@ -410,29 +454,81 @@ func (plan *teardownPlan) hasModalRetirementWork() bool {
 		len(plan.frozenHoverLeaves) > 0
 }
 
+func (w *windowRuntime) hasLiveApp() bool {
+	return w != nil && !w.closed && w.app != nil
+}
+
 func (w *windowRuntime) modalAlive(hideGen uint64) bool {
 	return w != nil && !w.isClosingOrClosed() && !w.hidden && !w.frozenTrayPanel() && w.hideGeneration == hideGen
 }
 
 func (a *App) modalBurstCapped() bool {
-	return a != nil && (a.modalSync.burstWarned ||
-		a.modalSync.burstSteps > maxModalBurstSteps ||
-		a.modalSync.burstDepth > maxModalSyncDepth)
+	return a != nil && (a.modalSync.burstCapped || a.modalSync.burstWarned || a.modalSync.burstDepth > maxModalSyncDepth)
 }
 
-func (w *windowRuntime) modalActiveBlocked(hideGen uint64) bool {
+func (a *App) tryConsumeModalBurstStep() bool {
+	if a == nil {
+		return false
+	}
+	if a.modalBurstCapped() || a.modalSync.burstSteps >= maxModalBurstSteps {
+		a.modalSync.burstCapped = true
+		return false
+	}
+	a.modalSync.burstSteps++
+	return true
+}
+
+func (w *windowRuntime) modalActiveBlocked(hideGen, expectedEpoch uint64) bool {
 	return w.modalAlive(hideGen) && w.isModalBlocked() &&
+		(expectedEpoch == 0 || w.modalSync.epoch == expectedEpoch) &&
 		w.app != nil && w.app.gpuState != gpuStateFatal && !w.app.modalBurstCapped()
 }
 
+func (w *windowRuntime) canSettleTrayCloseNow() bool {
+	return w != nil && !w.closed && !w.hasPendingModalSync() &&
+		(w.app == nil || (!w.app.syncingModal && !w.app.modalBurstCapped()))
+}
+
 func (w *windowRuntime) canRunPendingModalDismiss() bool {
-	return w != nil && !w.closed && w.pendingModalDismiss &&
+	return w != nil && !w.closed && w.pendingModalDismiss && !w.hasPendingModalSync() &&
 		w.canRunSafeExitStep() && !w.frozenTrayPanel() &&
 		(w.app == nil || (!w.app.syncingModal && !w.app.modalBurstCapped()))
 }
 
+func (w *windowRuntime) hasPendingHeadlessActivation() bool {
+	if !w.hasLiveApp() || w.app.plat != nil || w.app.gpuState == gpuStateFatal {
+		return false
+	}
+	a := w.app
+	if t := a.modalSync.pendingHeadlessActivate; t != nil && !t.isClosingOrClosed() && !t.hidden && !t.isModalBlocked() {
+		if t == w || w.winActive.value {
+			return true
+		}
+	}
+	return (a.modalWindows > 0 || a.ownedModalFilePanels > 0) && !w.hidden && w.winActive.value && w.isModalBlocked()
+}
+
+func (a *App) hasPendingHeadlessActivationOnApp() bool {
+	if a == nil || a.plat != nil || a.gpuState == gpuStateFatal {
+		return false
+	}
+	if t := a.modalSync.pendingHeadlessActivate; t != nil && !t.isClosingOrClosed() && !t.hidden && !t.isModalBlocked() {
+		return true
+	}
+	if a.modalWindows == 0 && a.ownedModalFilePanels == 0 {
+		return false
+	}
+	found := false
+	a.eachRuntime(func(w *windowRuntime) {
+		if !found && w != nil && !w.closed && !w.hidden && w.winActive.value && w.isModalBlocked() {
+			found = true
+		}
+	})
+	return found
+}
+
 func (w *windowRuntime) canDrainModalQueueAtSafeExit() bool {
-	return w.hasDrainableModalQueue() && w.canRunSafeExitStep() &&
+	return (w.hasDrainableModalQueue() || w.hasPendingHeadlessActivation()) && w.canRunSafeExitStep() &&
 		!w.app.syncingModal && !w.app.modalSync.phaseBActive && !w.app.modalBurstCapped()
 }
 
@@ -445,7 +541,7 @@ func (w *windowRuntime) hasPendingModalSync() bool {
 }
 
 func (w *windowRuntime) hasDrainableModalQueue() bool {
-	return w != nil && !w.closed && w.app != nil && len(w.modalSync.queue) > 0
+	return w.hasLiveApp() && len(w.modalSync.queue) > 0
 }
 
 func (w *windowRuntime) readyForModalPhaseB() bool {
@@ -483,55 +579,74 @@ func (w *windowRuntime) popModalEffect() (modalEffect, bool) {
 	return ev, true
 }
 
-func (w *windowRuntime) clearModalQueue(commitDirty bool) {
-	if w == nil || len(w.modalSync.queue) == 0 {
-		return
+func (w *windowRuntime) trayCloseReferencedByModalQueue(settlement *trayCloseSettlement) bool {
+	if w == nil || settlement == nil {
+		return false
 	}
 	for i := range w.modalSync.queue {
 		ev := &w.modalSync.queue[i]
-		if commitDirty && ev.kind == modalEffectRetire && ev.plan != nil && !w.isClosingOrClosed() {
-			w.commitModalDirtyOnly(ev.plan)
+		if ev.kind == modalEffectTrayClose && ev.settlement == settlement {
+			return true
 		}
-		if ev.kind == modalEffectTrayClose && ev.tray != nil && ev.settlement != nil && ev.tray.pendingClose == ev.settlement {
-			ev.tray.pendingClose = nil
+	}
+	return false
+}
+
+func (w *windowRuntime) clearModalQueue() {
+	if w == nil || len(w.modalSync.queue) == 0 {
+		return
+	}
+	var heldTrays []*trayPanel
+	for i := range w.modalSync.queue {
+		ev := &w.modalSync.queue[i]
+		if ev.kind == modalEffectTrayClose && ev.tray != nil {
+			if ev.settlement != nil && ev.tray.pendingClose == ev.settlement {
+				ev.tray.pendingClose = nil
+			}
+			if ev.holdsTransition {
+				heldTrays = append(heldTrays, ev.tray)
+			}
 		}
 	}
 	clear(w.modalSync.queue)
 	w.modalSync.queue = nil
+	for _, p := range heldTrays {
+		p.endTransition(false)
+	}
 }
 
-func (w *windowRuntime) enqueueModalHeadlessDeactivate(target *windowRuntime) {
-	if w == nil || w.closed {
-		return
+func (w *windowRuntime) retainModalQueueOnPanic() bool {
+	if w == nil {
+		return false
 	}
-	epoch := w.modalSync.epoch
-	for i := range w.modalSync.queue {
-		ev := &w.modalSync.queue[i]
-		if ev.kind == modalEffectHeadlessDeactivate && ev.epoch == epoch {
-			if ev.target == target {
-				return
-			}
-			if ev.target == nil && target != nil {
-				ev.target = target
-				return
+	if w.closed {
+		w.clearModalQueue()
+		return false
+	}
+	hasWork := w.pendingModalDismiss
+	if len(w.modalSync.queue) > 0 {
+		hasWork = true
+		for i := range w.modalSync.queue {
+			ev := &w.modalSync.queue[i]
+			if ev.kind == modalEffectRetire && !ev.planDirtyCommitted && ev.plan != nil && !w.isClosingOrClosed() {
+				w.commitModalDirtyOnly(ev.plan)
+				ev.planDirtyCommitted = true
 			}
 		}
 	}
-	w.enqueueModalEffect(modalEffect{
-		kind:   modalEffectHeadlessDeactivate,
-		epoch:  epoch,
-		target: target,
-	})
+	return hasWork
 }
 
 func (a *App) activateHeadlessRuntime(target *windowRuntime) {
-	if a == nil || target == nil {
+	if a == nil || target == nil || target.isClosingOrClosed() || target.hidden {
 		return
 	}
-	if old := a.activeRuntime(); old != nil && old != target && old.inFrameBuildOrCommit() {
-		old.enqueueModalHeadlessDeactivate(target)
+	old := a.activeRuntime()
+	if a.modalBurstCapped() || target.inFrameBuildOrCommit() || (old != nil && old != target && old.inFrameBuildOrCommit()) {
+		a.modalSync.pendingHeadlessActivate = target
 		return
 	}
+	a.modalSync.pendingHeadlessActivate = nil
 	a.activateRuntime(target)
 }
 
@@ -545,52 +660,33 @@ func (a *App) liveModalRuntimes() []*windowRuntime {
 	return runtimes
 }
 
-func (a *App) holdTrayTransitionForModal(p *trayPanel) {
-	if p == nil {
+func (a *App) postDeferredModalFallback() {
+	if a == nil || a.modalSync.drainPosted || a.closingOrFatal() {
 		return
 	}
-	p.beginTransition()
-	a.modalSync.heldTrays = append(a.modalSync.heldTrays, p)
+	a.modalSync.drainPosted = true
+	posted := false
+	defer func() {
+		if !posted {
+			a.modalSync.drainPosted = false
+		}
+	}()
+	a.post(a.drainDeferredModalWork)
+	posted = true
 }
 
-func (a *App) releaseHeldModalTraysFrom(start int, completed bool) {
-	if start >= len(a.modalSync.heldTrays) {
+func (a *App) prepareModalQueuesOnPanic() {
+	if a == nil {
 		return
 	}
-	trays := slices.Clone(a.modalSync.heldTrays[start:])
-	clear(a.modalSync.heldTrays[start:])
-	a.modalSync.heldTrays = a.modalSync.heldTrays[:start]
-	for _, p := range trays {
-		p.endTransition(completed)
-	}
-}
-
-func (a *App) discardModalQueuesOnPanic() {
+	needFallback := a.hasPendingHeadlessActivationOnApp()
 	a.eachRuntime(func(w *windowRuntime) {
-		if w != nil && !w.closed {
-			w.clearModalQueue(true)
+		if w.retainModalQueueOnPanic() {
+			needFallback = true
 		}
 	})
-}
-
-func (a *App) finishModalSyncScope(outermost, ownsPhaseB bool, heldBase int, completed bool) {
-	a.modalSync.burstDepth--
-	if !completed {
-		if ownsPhaseB {
-			a.modalSync.phaseBActive = false
-			a.releaseHeldModalTraysFrom(0, false)
-			a.discardModalQueuesOnPanic()
-		} else {
-			a.releaseHeldModalTraysFrom(heldBase, false)
-		}
-		a.recomputeModalCounts()
-	} else if ownsPhaseB {
-		a.modalSync.phaseBActive = false
-		a.releaseHeldModalTraysFrom(0, true)
-	}
-	if outermost {
-		a.modalSync.burstSteps = 0
-		a.modalSync.burstWarned = false
+	if needFallback {
+		a.postDeferredModalFallback()
 	}
 }
 
@@ -599,63 +695,66 @@ func (a *App) finishModalSyncScope(outermost, ownsPhaseB bool, heldBase int, com
 // under a.syncingModal with a minimal non-reentrant allowlist and appends
 // serialized effects onto per-window FIFO queues; Phase B drains those queues
 // outside a.syncingModal in strict tray -> window -> headless activation order.
-func (a *App) syncModalState() {
+// It reports whether this burst hit the step or depth cap and deferred remaining
+// convergence asynchronously.
+func (a *App) syncModalState() (truncated bool) {
 	if a == nil {
-		return
+		return false
 	}
 	if a.syncingModal {
 		a.syncModalAgain = true
 		a.recomputeModalCounts()
-		return
+		return a.modalBurstCapped()
 	}
 
-	outermost := a.modalSync.burstDepth == 0
-	if outermost {
-		a.modalSync.burstSteps = 0
-		a.modalSync.burstWarned = false
-	}
-	a.modalSync.burstDepth++
-	step := a.modalSync.burstSteps
-	a.modalSync.burstSteps++
-	capped := a.modalBurstCapped() || step >= maxModalBurstSteps
+	var scope modalBurstScope
+	scope.enter(a)
+	capped := !a.tryConsumeModalBurstStep()
 	ownsPhaseB := !capped && !a.modalSync.phaseBActive
 	if ownsPhaseB {
 		a.modalSync.phaseBActive = true
 	}
-	heldBase := len(a.modalSync.heldTrays)
 
 	completed := false
 	defer func() {
-		a.finishModalSyncScope(outermost, ownsPhaseB, heldBase, completed)
+		if ownsPhaseB {
+			a.modalSync.phaseBActive = false
+		}
+		if scope.exit(completed) {
+			truncated = true
+		}
 	}()
 
 	hides := a.runModalPhaseA()
 	if capped {
 		a.handleModalBurstCap(hides)
 		completed = true
-		return
+		return true
 	}
 	if !ownsPhaseB {
-		completed = true
 		a.finishPendingPlatformHides(hides)
-		return
+		completed = true
+		return a.modalBurstCapped()
 	}
 
 	a.runModalPhaseB()
 	cappedAfterB := a.modalBurstCapped()
 	a.modalSync.phaseBActive = false
 	ownsPhaseB = false
-	a.releaseHeldModalTraysFrom(0, true)
 	if cappedAfterB {
-		if len(hides) > 0 {
-			a.pendingPlatformHides = append(a.pendingPlatformHides, hides...)
-		}
+		a.handleModalBurstCap(hides)
 		completed = true
-		return
+		return true
 	}
 	a.finishPendingPlatformHides(hides)
+	if a.modalBurstCapped() {
+		a.handleModalBurstCap(nil)
+		completed = true
+		return true
+	}
 	a.settleModalPostPhaseB()
 	completed = true
+	return a.modalBurstCapped()
 }
 
 func (a *App) runModalPhaseA() []pendingHideWindow {
@@ -691,6 +790,39 @@ func (a *App) runModalPhaseA() []pendingHideWindow {
 	return a.takePendingPlatformHides()
 }
 
+func (a *App) freezeSingleTrayPhaseA(p *trayPanel) {
+	if p == nil || p.destroyed || !p.open || p.rt == nil || p.rt.closed {
+		return
+	}
+	p.beginTransition()
+	handedOff := false
+	var settlement *trayCloseSettlement
+	defer func() {
+		if handedOff {
+			return
+		}
+		if settlement != nil && p.pendingClose == settlement {
+			p.pendingClose = nil
+		}
+		p.endTransition(false)
+	}()
+	gen, s, ok := p.freezeForClosePhaseA()
+	settlement = s
+	if !ok || p.rt == nil || p.rt.closed {
+		return
+	}
+	p.rt.modalSync.epoch++
+	p.rt.enqueueModalEffect(modalEffect{
+		kind:            modalEffectTrayClose,
+		holdsTransition: true,
+		epoch:           p.rt.modalSync.epoch,
+		closeGen:        gen,
+		tray:            p,
+		settlement:      settlement,
+	})
+	handedOff = true
+}
+
 func (a *App) freezeOpenTraysPhaseA() {
 	for _, t := range slices.Clone(a.trays) {
 		if a.activeAppModal() == nil {
@@ -713,19 +845,7 @@ func (a *App) freezeOpenTraysPhaseA() {
 		if !p.open {
 			continue
 		}
-		a.holdTrayTransitionForModal(p)
-		gen, settlement, ok := p.freezeForClosePhaseA()
-		if !ok || p.rt == nil || p.rt.closed {
-			continue
-		}
-		p.rt.modalSync.epoch++
-		p.rt.enqueueModalEffect(modalEffect{
-			kind:       modalEffectTrayClose,
-			epoch:      p.rt.modalSync.epoch,
-			closeGen:   gen,
-			tray:       p,
-			settlement: settlement,
-		})
+		a.freezeSingleTrayPhaseA(p)
 	}
 }
 
@@ -829,15 +949,20 @@ func (w *windowRuntime) commitModalTransitionPhaseA(nowBlocked bool) {
 	})
 }
 
-func (a *App) runModalPhaseB() {
+func (a *App) runModalPhaseB() bool {
+	ranAny := false
 	for {
 		if a.modalBurstCapped() {
 			a.handleModalBurstCap(nil)
-			return
+			return ranAny
 		}
 		if !a.stepModalPhaseB() {
-			return
+			if a.modalBurstCapped() {
+				a.handleModalBurstCap(nil)
+			}
+			return ranAny
 		}
+		ranAny = true
 	}
 }
 
@@ -878,8 +1003,35 @@ func (a *App) nextReadyRegularModalWindow() *windowRuntime {
 	return nil
 }
 
+func (a *App) stepPendingHeadlessActivation() (handled, stop bool) {
+	t := a.modalSync.pendingHeadlessActivate
+	if t == nil {
+		return false, false
+	}
+	if t.isClosingOrClosed() || t.hidden || t.isModalBlocked() {
+		a.modalSync.pendingHeadlessActivate = nil
+		return false, false
+	}
+	old := a.activeRuntime()
+	if t.inFrameBuildOrCommit() || (old != nil && old != t && old.inFrameBuildOrCommit()) {
+		return false, true
+	}
+	if !a.tryConsumeModalBurstStep() {
+		return false, true
+	}
+	a.modalSync.pendingHeadlessActivate = nil
+	a.activateRuntime(t)
+	return true, false
+}
+
 func (a *App) stepHeadlessModalActivation() bool {
-	if a.plat != nil || a.gpuState == gpuStateFatal || (a.modalWindows == 0 && a.ownedModalFilePanels == 0) {
+	if a.plat != nil || a.gpuState == gpuStateFatal {
+		return false
+	}
+	if handled, stop := a.stepPendingHeadlessActivation(); handled || stop {
+		return handled
+	}
+	if a.modalWindows == 0 && a.ownedModalFilePanels == 0 {
 		return false
 	}
 	for _, w := range a.liveModalRuntimes() {
@@ -887,17 +1039,22 @@ func (a *App) stepHeadlessModalActivation() bool {
 			continue
 		}
 		blocker, ownFP := w.modalBlock()
-		if blocker == nil && !ownFP {
+		if (blocker == nil && !ownFP) || w.inFrameBuildOrCommit() {
 			continue
 		}
-		if w.inFrameBuildOrCommit() {
-			w.enqueueModalHeadlessDeactivate(nil)
-			continue
-		}
-		a.modalSync.burstSteps++
 		if blocker.canActivateAsModalBlocker() {
+			if !a.tryConsumeModalBurstStep() {
+				return false
+			}
 			a.activateRuntime(blocker)
 			return true
+		}
+		if blocker != nil && !blocker.closed && !blocker.hidden && !blocker.isModalBlocked() && blocker.inFrameBuildOrCommit() {
+			a.modalSync.pendingHeadlessActivate = blocker
+			return false
+		}
+		if !a.tryConsumeModalBurstStep() {
+			return false
 		}
 		w.setActive(false)
 		return true
@@ -906,7 +1063,19 @@ func (a *App) stepHeadlessModalActivation() bool {
 }
 
 func (w *windowRuntime) executeModalEffect(ev modalEffect) {
-	if w == nil || w.closed || w.app == nil {
+	if ev.kind == modalEffectTrayClose && ev.holdsTransition && ev.tray != nil {
+		completed := false
+		defer func() {
+			ev.tray.endTransition(completed)
+		}()
+		if !w.hasLiveApp() {
+			return
+		}
+		ev.tray.finishClosePhaseB(ev.closeGen, ev.settlement)
+		completed = true
+		return
+	}
+	if !w.hasLiveApp() {
 		return
 	}
 	switch ev.kind {
@@ -914,25 +1083,21 @@ func (w *windowRuntime) executeModalEffect(ev modalEffect) {
 		if w.app.gpuState == gpuStateFatal {
 			return
 		}
-		w.finishModalRetirement(ev.plan, ev.hideGen)
+		w.finishModalRetirement(ev.plan, ev.hideGen, ev.planDirtyCommitted)
 	case modalEffectSuppress:
 		w.executeModalSuppress(ev)
 	case modalEffectUnblock:
 		if w.canDeliverModalOutbound() && w.modalSync.epoch == ev.epoch && !w.isModalBlocked() {
-			w.restoreAfterModalUnblock()
+			w.restoreAfterModalUnblock(ev.epoch)
 		}
 	case modalEffectTrayClose:
 		if ev.tray != nil {
-			ev.tray.withTransition(func() {
-				ev.tray.finishClosePhaseB(ev.closeGen, ev.settlement)
-			})
+			ev.tray.finishClosePhaseB(ev.closeGen, ev.settlement)
 		}
 	case modalEffectTrayCancelPendingOpen:
 		if p := ev.tray; p != nil && !p.destroyed && !p.open && p.pendingClose != nil && !w.closed {
 			w.deferInputOrFrame()
 		}
-	case modalEffectHeadlessDeactivate:
-		w.executeHeadlessModalDeactivate(ev)
 	}
 }
 
@@ -944,10 +1109,8 @@ func (w *windowRuntime) executeModalSuppress(ev modalEffect) {
 		w.syncHiddenBlockedHosts()
 		return
 	}
-	if w.frozenTrayPanel() {
-		return
-	}
-	if !w.suppressWindowForModal(w.hideGeneration) && w.canDeliverModalOutbound() && w.isModalBlocked() && w.hidden {
+	if !w.suppressWindowForModal(w.hideGeneration, ev.epoch) &&
+		w.canDeliverModalOutbound() && w.modalSync.epoch == ev.epoch && w.isModalBlocked() && w.hidden {
 		w.syncHiddenBlockedHosts()
 	}
 }
@@ -959,123 +1122,120 @@ func (w *windowRuntime) syncHiddenBlockedHosts() {
 	}
 }
 
-func (w *windowRuntime) executeHeadlessModalDeactivate(ev modalEffect) {
-	if w == nil || w.closed || w.hidden || !w.winActive.value || w.app == nil || w.app.plat != nil || w.app.gpuState == gpuStateFatal {
-		return
-	}
-	if w.modalSync.epoch != ev.epoch {
-		return
-	}
-	if ev.target != nil {
-		if !ev.target.isClosingOrClosed() && !ev.target.hidden && !ev.target.isModalBlocked() {
-			w.app.activateRuntime(ev.target)
-		}
-		return
-	}
-	blocker, ownFP := w.modalBlock()
-	if blocker.canActivateAsModalBlocker() {
-		w.app.activateRuntime(blocker)
-		return
-	}
-	if blocker != nil || ownFP {
-		w.setActive(false)
-	}
-}
-
 func (w *windowRuntime) dispatchPostCommitModalStep() {
-	if !w.hasDrainableModalQueue() {
+	if !w.hasDrainableModalQueue() || w.app.syncingModal {
 		return
 	}
 	a := w.app
-	if a.syncingModal {
+	if a.modalBurstCapped() {
+		a.handleModalBurstCap(nil)
 		return
 	}
-	outermost := a.modalSync.burstDepth == 0
-	if outermost {
-		a.modalSync.burstSteps = 0
-		a.modalSync.burstWarned = false
+	ownsPhaseB := !a.modalSync.phaseBActive
+	if ownsPhaseB {
+		a.modalSync.phaseBActive = true
 	}
-	a.modalSync.burstDepth++
-	capped := a.modalBurstCapped()
-	heldBase := len(a.modalSync.heldTrays)
 	completed := false
 	defer func() {
-		a.finishModalSyncScope(outermost, false, heldBase, completed)
+		if ownsPhaseB {
+			a.modalSync.phaseBActive = false
+		}
+		if !completed {
+			a.recomputeModalCounts()
+			if !a.modalSync.phaseBActive {
+				a.prepareModalQueuesOnPanic()
+			}
+		}
 	}()
-	if capped {
+	for !a.modalBurstCapped() {
+		tw := a.nextReadyTrayModalWindow()
+		if tw == nil {
+			break
+		}
+		ev, ok := tw.popModalEffect()
+		if !ok {
+			break
+		}
+		tw.executeModalEffect(ev)
+	}
+	if a.modalBurstCapped() {
 		a.handleModalBurstCap(nil)
 		completed = true
 		return
 	}
-	ev, ok := w.popModalEffect()
-	if !ok {
-		completed = true
-		return
+	if !w.closed {
+		if ev, ok := w.popModalEffect(); ok {
+			w.executeModalEffect(ev)
+		}
 	}
-	w.executeModalEffect(ev)
+	if ownsPhaseB {
+		if !a.modalBurstCapped() {
+			a.runModalPhaseB()
+		}
+		a.modalSync.phaseBActive = false
+		ownsPhaseB = false
+		if a.modalBurstCapped() {
+			a.handleModalBurstCap(nil)
+		} else {
+			a.settleModalPostPhaseB()
+		}
+	}
 	completed = true
 }
 
-func (w *windowRuntime) drainModalQueueAtSafeExit() bool {
-	if !w.hasDrainableModalQueue() {
-		return false
+func (w *windowRuntime) drainModalQueueAtSafeExit() (ran, truncated bool) {
+	if !w.hasLiveApp() || (!w.hasDrainableModalQueue() && !w.hasPendingHeadlessActivation()) {
+		return false, false
 	}
 	a := w.app
 	if a.syncingModal || a.modalSync.phaseBActive {
-		return false
+		return false, a.modalBurstCapped()
 	}
-	outermost := a.modalSync.burstDepth == 0
-	if outermost {
-		a.modalSync.burstSteps = 0
-		a.modalSync.burstWarned = false
-	}
-	a.modalSync.burstDepth++
+	var scope modalBurstScope
+	scope.enter(a)
 	capped := a.modalBurstCapped()
 	ownsPhaseB := !capped
 	if ownsPhaseB {
 		a.modalSync.phaseBActive = true
 	}
-	heldBase := len(a.modalSync.heldTrays)
 	completed := false
 	defer func() {
-		a.finishModalSyncScope(outermost, ownsPhaseB, heldBase, completed)
+		if ownsPhaseB {
+			a.modalSync.phaseBActive = false
+		}
+		if scope.exit(completed) {
+			truncated = true
+		}
 	}()
 	if capped {
 		a.handleModalBurstCap(nil)
 		completed = true
-		return false
+		return false, true
 	}
-	ran := false
-	for !w.closed && !w.inFrameBuildOrCommit() && len(w.modalSync.queue) > 0 {
-		if a.modalBurstCapped() {
-			a.handleModalBurstCap(nil)
-			completed = true
-			return ran
-		}
-		ev, ok := w.popModalEffect()
-		if !ok {
-			break
-		}
-		ran = true
-		w.executeModalEffect(ev)
-	}
-	a.runModalPhaseB()
+	ran = a.runModalPhaseB()
+	cappedAfterB := a.modalBurstCapped()
 	a.modalSync.phaseBActive = false
 	ownsPhaseB = false
-	a.releaseHeldModalTraysFrom(0, true)
+	if cappedAfterB {
+		a.handleModalBurstCap(nil)
+		completed = true
+		return ran, true
+	}
+	a.settleModalPostPhaseB()
 	completed = true
-	return ran
+	return ran, a.modalBurstCapped()
 }
 
 func (a *App) handleModalBurstCap(hides []pendingHideWindow) {
+	a.modalSync.burstCapped = true
 	if len(hides) > 0 {
 		a.pendingPlatformHides = append(a.pendingPlatformHides, hides...)
 	}
+	a.scheduleModalFallbackConvergence()
 	if !a.modalSync.burstWarned {
 		a.modalSync.burstWarned = true
 		a.reportError(fmt.Errorf("ui: modal state sync exceeded %d steps in one burst; deferring remaining convergence", maxModalBurstSteps))
 	}
-	a.scheduleModalFallbackConvergence()
 }
 
 func (a *App) scheduleModalFallbackConvergence() {
@@ -1094,10 +1254,7 @@ func (a *App) scheduleModalFallbackConvergence() {
 			w.markDirtyNoFrame()
 		}
 	})
-	if !a.modalSync.drainPosted && !a.closingOrFatal() {
-		a.modalSync.drainPosted = true
-		a.post(a.drainDeferredModalWork)
-	}
+	a.postDeferredModalFallback()
 }
 
 func (a *App) drainDeferredModalWork() {
@@ -1108,13 +1265,30 @@ func (a *App) drainDeferredModalWork() {
 	if a.closingOrFatal() {
 		return
 	}
-	a.syncModalState()
-	a.eachRuntime(func(w *windowRuntime) {
+	if a.syncModalState() {
+		return
+	}
+	for _, w := range a.liveModalRuntimes() {
 		if w.canRunPendingModalDismiss() && !w.inInputDispatch() {
 			w.pendingModalDismiss = false
-			w.convergeModalDismiss()
+			if w.convergeModalDismiss() || a.modalBurstCapped() {
+				return
+			}
 		}
-	})
+	}
+}
+
+func (w *windowRuntime) hasPendingModalPostSettleWork() bool {
+	if w == nil || w.closed {
+		return false
+	}
+	if w.deferredInputFrame || len(w.pendingInputs) > 0 || w.pendingModalDismiss || w.hasPendingModalSync() || w.hasPendingHeadlessActivation() {
+		return true
+	}
+	if p := w.trayPanel; p != nil && !p.destroyed {
+		return p.showPhase == trayShowPendingOpen || (p.showPhase == trayShowPendingRefit && p.open)
+	}
+	return false
 }
 
 func (a *App) settleModalPostPhaseB() {
@@ -1122,10 +1296,13 @@ func (a *App) settleModalPostPhaseB() {
 		return
 	}
 	for _, w := range a.liveModalRuntimes() {
+		if a.modalBurstCapped() {
+			return
+		}
 		if w == nil || w.closed || w.inInputDispatch() || w.inFrameBuildOrCommit() {
 			continue
 		}
-		if len(w.pendingInputs) > 0 {
+		if w.hasPendingModalPostSettleWork() {
 			w.runInputSafeExit()
 		} else if len(w.waiters) > 0 {
 			w.resolveWaiters()
@@ -1210,7 +1387,7 @@ func (w *windowRuntime) commitModalDirtyOnly(plan *teardownPlan) {
 	}
 }
 
-func (w *windowRuntime) finishModalRetirement(plan *teardownPlan, hideGen uint64) bool {
+func (w *windowRuntime) finishModalRetirement(plan *teardownPlan, hideGen uint64, dirtyCommitted bool) bool {
 	alive := func() bool {
 		return w.modalAlive(hideGen)
 	}
@@ -1222,6 +1399,12 @@ func (w *windowRuntime) finishModalRetirement(plan *teardownPlan, hideGen uint64
 	}
 	if w == nil || plan == nil || !alive() {
 		return abort()
+	}
+	if dirtyCommitted && w.needsFrame && !w.hidden && !w.frozenTrayPanel() {
+		w.requestPlatformFrame()
+		if !alive() {
+			return abort()
+		}
 	}
 	hadClearTextInput := plan.clearTextInput
 	w.deliverTeardownHostIMEAndTextInputWhile(plan, alive)
@@ -1276,28 +1459,7 @@ func (w *windowRuntime) finishModalRetirement(plan *teardownPlan, hideGen uint64
 	return true
 }
 
-func (w *windowRuntime) convergeModalLayersAndHosts(hideGen uint64, flushInitial bool) bool {
-	alive := func() bool {
-		return w.modalAlive(hideGen)
-	}
-	activeBlocked := func() bool {
-		return w.modalActiveBlocked(hideGen)
-	}
-	if !activeBlocked() {
-		return alive()
-	}
-	if flushInitial && w.presented != nil && (w.needsFrame || w.app.values.hasPendingDerived()) {
-		if !w.canProduceSyncFrame() {
-			w.pendingModalDismiss = true
-			w.deferInputOrFrame()
-			return true
-		}
-		w.produceFrame(true)
-		if !activeBlocked() {
-			return alive()
-		}
-	}
-	dismissedAny := false
+func (w *windowRuntime) dismissModalLayersCascade(activeBlocked func() bool, flushInitial bool) (dismissedAny, earlyReturn bool) {
 	for range 8 {
 		if !activeBlocked() {
 			break
@@ -1313,21 +1475,56 @@ func (w *windowRuntime) convergeModalLayersAndHosts(hideGen uint64, flushInitial
 			if !w.canProduceSyncFrame() {
 				w.pendingModalDismiss = true
 				w.deferInputOrFrame()
-				if flushInitial {
-					return true
-				}
-				break
+				return dismissedAny, flushInitial
 			}
 			w.produceFrame(true)
 		}
 	}
+	return dismissedAny, false
+}
+
+func (w *windowRuntime) convergeModalLayersAndHosts(hideGen, expectedEpoch uint64, flushInitial bool) bool {
+	alive := func() bool {
+		return w.modalAlive(hideGen)
+	}
+	activeBlocked := func() bool {
+		return w.modalActiveBlocked(hideGen, expectedEpoch)
+	}
+	if !activeBlocked() {
+		return alive()
+	}
+	if flushInitial && w.presented != nil && (w.needsFrame || w.app.values.hasPendingDerived()) {
+		if !w.canProduceSyncFrame() {
+			w.pendingModalDismiss = true
+			w.deferInputOrFrame()
+			return true
+		}
+		w.produceFrame(true)
+		if !activeBlocked() {
+			return alive()
+		}
+	}
+	dismissedAny, earlyReturn := w.dismissModalLayersCascade(activeBlocked, flushInitial)
+	if earlyReturn {
+		return true
+	}
 	// When no layers exist on the current presented frame yet, a pending dirty
-	// frame or derived recomputation may reveal one once the active input or
-	// frame completes. Mark pendingModalDismiss so safe exit converges it.
+	// frame or derived recomputation may reveal one. Flush synchronously only
+	// when a full rebuild/derived flush is pending outside input/frame locks;
+	// otherwise defer to safe exit.
 	if !flushInitial && !dismissedAny && activeBlocked() && w.presented != nil &&
-		(w.needsFrame || w.app.values.hasPendingDerived()) && !w.canProduceSyncFrame() {
-		w.pendingModalDismiss = true
-		w.deferInputOrFrame()
+		(w.needsFrame || w.app.values.hasPendingDerived()) {
+		if w.canProduceSyncFrame() && w.commitPhase == phaseIdle && !w.inInputDispatch() {
+			if w.hasPendingDiscreteFlush() {
+				w.produceFrame(true)
+				if activeBlocked() {
+					w.dismissModalLayersCascade(activeBlocked, false)
+				}
+			}
+		} else {
+			w.pendingModalDismiss = true
+			w.deferInputOrFrame()
+		}
 	}
 	if activeBlocked() {
 		w.syncHostsForModalState(true, false)
@@ -1338,12 +1535,12 @@ func (w *windowRuntime) convergeModalLayersAndHosts(hideGen uint64, flushInitial
 	return alive()
 }
 
-func (w *windowRuntime) suppressWindowForModal(hideGen uint64) bool {
+func (w *windowRuntime) suppressWindowForModal(hideGen, expectedEpoch uint64) bool {
 	alive := func() bool {
 		return w.modalAlive(hideGen)
 	}
 	activeBlocked := func() bool {
-		return w.modalActiveBlocked(hideGen)
+		return w.modalActiveBlocked(hideGen, expectedEpoch)
 	}
 	if !activeBlocked() {
 		return alive()
@@ -1371,31 +1568,45 @@ func (w *windowRuntime) suppressWindowForModal(hideGen uint64) bool {
 	if !activeBlocked() {
 		return alive()
 	}
-	return w.convergeModalLayersAndHosts(hideGen, false)
+	return w.convergeModalLayersAndHosts(hideGen, expectedEpoch, false)
 }
 
 // convergeModalDismiss completes layer dismissal and frame convergence after a
 // modal block interrupted an active input dispatch or frame production.
-func (w *windowRuntime) convergeModalDismiss() {
+func (w *windowRuntime) convergeModalDismiss() (truncated bool) {
 	if w == nil || (w.app != nil && (w.app.syncingModal || w.app.modalBurstCapped())) {
-		return
+		return w != nil && w.app != nil && w.app.modalBurstCapped()
 	}
 	w.pendingModalDismiss = false
 	if w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || !w.isModalBlocked() || w.app.gpuState == gpuStateFatal {
-		return
+		return false
 	}
-	w.convergeModalLayersAndHosts(w.hideGeneration, true)
+	var scope modalBurstScope
+	scope.enter(w.app)
+	completed := false
+	defer func() {
+		if scope.exit(completed) {
+			truncated = true
+		}
+	}()
+	w.convergeModalLayersAndHosts(w.hideGeneration, 0, true)
+	completed = true
+	return w.app.modalBurstCapped()
 }
 
 // restoreAfterModalUnblock re-enables native hosts and resynchronizes IME /
 // key-capture state immediately when w stops being modal-blocked.
-func (w *windowRuntime) restoreAfterModalUnblock() {
-	if w == nil || w.isClosingOrClosed() || w.isModalBlocked() {
+func (w *windowRuntime) restoreAfterModalUnblock(expectedEpoch uint64) {
+	stillUnblocked := func() bool {
+		return w != nil && !w.isClosingOrClosed() && !w.isModalBlocked() &&
+			(expectedEpoch == 0 || w.modalSync.epoch == expectedEpoch)
+	}
+	if !stillUnblocked() {
 		return
 	}
 	w.pendingModalDismiss = false
 	w.syncHostsForModalState(false, false)
-	if w.isClosingOrClosed() || w.isModalBlocked() {
+	if !stillUnblocked() {
 		return
 	}
 	if w.hidden {
@@ -1406,7 +1617,13 @@ func (w *windowRuntime) restoreAfterModalUnblock() {
 	}
 	if w.plat != nil && w.presented != nil {
 		w.syncTextInput(w.presented)
+		if !stillUnblocked() || w.hidden {
+			return
+		}
 		w.syncKeyCapture()
+		if !stillUnblocked() || w.hidden {
+			return
+		}
 	}
 	if w.presented != nil && len(w.lastHosts) > 0 {
 		w.markDirty()
@@ -1617,6 +1834,9 @@ func (w *windowRuntime) prepareHideSelf() (uint64, bool) {
 		return 0, false
 	}
 	w.hidden = true
+	if w.app != nil && w.app.modalSync.pendingHeadlessActivate == w {
+		w.app.modalSync.pendingHeadlessActivate = nil
+	}
 	w.pendingModalDismiss = false
 	w.invalidatePendingInputsForHide()
 	hideGen := w.hideGeneration
@@ -1728,23 +1948,19 @@ func (w *windowRuntime) suppressNewlyShownModalWindow() bool {
 }
 
 func (a *App) drainModalWindowForShow(w *windowRuntime) bool {
-	outermost := a.modalSync.burstDepth == 0
-	if outermost {
-		a.modalSync.burstSteps = 0
-		a.modalSync.burstWarned = false
-	}
-	a.modalSync.burstDepth++
-	step := a.modalSync.burstSteps
-	a.modalSync.burstSteps++
-	capped := a.modalBurstCapped() || step >= maxModalBurstSteps
+	var scope modalBurstScope
+	scope.enter(a)
+	capped := !a.tryConsumeModalBurstStep()
 	ownsPhaseB := !capped && !a.modalSync.phaseBActive
 	if ownsPhaseB {
 		a.modalSync.phaseBActive = true
 	}
-	heldBase := len(a.modalSync.heldTrays)
 	completed := false
 	defer func() {
-		a.finishModalSyncScope(outermost, ownsPhaseB, heldBase, completed)
+		if ownsPhaseB {
+			a.modalSync.phaseBActive = false
+		}
+		scope.exit(completed)
 	}()
 
 	if capped {
@@ -1752,11 +1968,32 @@ func (a *App) drainModalWindowForShow(w *windowRuntime) bool {
 		completed = true
 		return !w.closed && !w.hidden
 	}
+	if ownsPhaseB {
+		a.runModalPhaseB()
+		cappedAfterB := a.modalBurstCapped()
+		a.modalSync.phaseBActive = false
+		ownsPhaseB = false
+		if cappedAfterB {
+			a.handleModalBurstCap(nil)
+		} else {
+			a.settleModalPostPhaseB()
+		}
+		completed = true
+		return !w.closed && !w.hidden
+	}
+	// Outer Phase B is active; drain ready trays first and then w's own FIFO
+	// head so newly shown blocked windows suppress before platform Activate.
 	for !w.closed && !w.hidden && !w.inFrameBuildOrCommit() && len(w.modalSync.queue) > 0 {
 		if a.modalBurstCapped() {
 			a.handleModalBurstCap(nil)
 			completed = true
 			return !w.closed && !w.hidden
+		}
+		if tw := a.nextReadyTrayModalWindow(); tw != nil {
+			if ev, ok := tw.popModalEffect(); ok {
+				tw.executeModalEffect(ev)
+				continue
+			}
 		}
 		ev, ok := w.popModalEffect()
 		if !ok {
@@ -1764,15 +2001,8 @@ func (a *App) drainModalWindowForShow(w *windowRuntime) bool {
 		}
 		w.executeModalEffect(ev)
 	}
-	if ownsPhaseB {
-		a.runModalPhaseB()
-		cappedAfterB := a.modalBurstCapped()
-		a.modalSync.phaseBActive = false
-		ownsPhaseB = false
-		a.releaseHeldModalTraysFrom(0, true)
-		if !cappedAfterB {
-			a.settleModalPostPhaseB()
-		}
+	if a.modalBurstCapped() {
+		a.handleModalBurstCap(nil)
 	}
 	completed = true
 	return !w.closed && !w.hidden

@@ -406,6 +406,10 @@ func (h *Headless) pump() {
 			w.dropPendingInputs()
 			w.clearPendingHostIMEs()
 			w.discardQueuedPostCommit()
+			w.clearModalQueue()
+			if h.app.modalSync.pendingHeadlessActivate == w {
+				h.app.modalSync.pendingHeadlessActivate = nil
+			}
 			w.clearWaiters()
 		})
 		h.app.clearSettled()
@@ -453,10 +457,16 @@ func (h *Headless) pump() {
 			}
 			busy := false
 			h.eachLiveRuntime(func(w *windowRuntime) {
+				if w.canDrainModalQueueAtSafeExit() && !w.inInputDispatch() {
+					if ran, truncated := w.drainModalQueueAtSafeExit(); ran && !truncated {
+						busy = true
+					}
+				}
 				if w.canRunPendingModalDismiss() && !w.inInputDispatch() {
 					w.pendingModalDismiss = false
-					w.convergeModalDismiss()
-					busy = true
+					if !w.convergeModalDismiss() {
+						busy = true
+					}
 				}
 				if !w.frozenTrayPanel() && w.canProduceSyncFrame() && ((w.needsFrame && !w.animBackpressured) || w.app.values.hasPendingDerived()) {
 					w.produceFrame(true)

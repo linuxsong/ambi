@@ -24,6 +24,7 @@ func (observingExecutor) pendingFull(*windowRuntime) bool                       
 func (observingExecutor) hasFrameActive(*windowRuntime, uint64, int, int) bool  { return false }
 func (observingExecutor) promoteSyncResize(*windowRuntime, uint64, int, int)    {}
 func (observingExecutor) updateWindowSize(*windowRuntime, int, int)             {}
+func (observingExecutor) disallowWindowPresent(*windowRuntime)                  {}
 func (observingExecutor) revokeWindow(*windowRuntime)                           {}
 func (observingExecutor) deferConfigure() bool                                  { return false }
 func (observingExecutor) registerWindow(*windowRuntime, platform.SurfaceTarget) {}

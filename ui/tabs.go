@@ -13,6 +13,13 @@ const (
 	RoleTabPanel Role = "tabpanel"
 )
 
+type tabsParts struct {
+	tab         PartStyle
+	close       PartStyle
+	tabStates   stateStyles
+	closeStates stateStyles
+}
+
 // TabsElement is a tab bar. Create it with Tabs().
 type TabsElement struct {
 	base
@@ -22,11 +29,9 @@ type TabsElement struct {
 	onClose  func(cx *Cx, key string)
 	tabMenu  func(cx *Cx, key string) []MenuItem
 
-	tabStyle         func(*Style)
-	tabSelectedStyle func(*Style)
-	tabHoverStyle    func(*Style)
-	tabDisabledStyle func(*Style)
-	indicator        tabIndicatorOptions
+	parts                   *tabsParts
+	indicator               tabIndicatorOptions
+	disableMiddleClickClose bool
 }
 
 type tabItem struct {
@@ -138,43 +143,72 @@ func (t *TabsElement) TabContextMenu(fn func(cx *Cx, key string) []MenuItem) *Ta
 }
 
 // OnClose makes tabs closable unless they opt out with Closable(false).
-// Closable tabs get a close button (ID "close" inside the tab) and close on
-// a middle click. While the bar has focus, Delete (and Backspace on macOS)
-// closes the selected tab if it is closable and enabled. fn runs with the
-// tab's key: remove the tab from your data and, if it was selected, select
-// another tab, usually the one that followed it, else the one before it.
-// fn can run again with a key it already removed (Delete pressed twice
-// before the next frame, for example) and must ignore it.
-// Tabs never changes the selection by itself. After Delete the bar keeps the
-// focus while it has an enabled tab; otherwise the focus moves to the next
-// focusable element after the bar, else the one before it. For an app-level
-// shortcut, bind your own action (for example mod-w) that closes the
+// Closable tabs get a close button (ID "close" inside the tab) and, unless
+// MiddleClickClose(false) is set, close on a middle click. While the bar has
+// focus, Delete (and Backspace on macOS) closes the selected tab if it is
+// closable and enabled. fn runs with the tab's key: remove the tab from your
+// data and, if it was selected, select another tab, usually the one that
+// followed it, else the one before it. fn can run again with a key it already
+// removed (Delete pressed twice before the next frame, for example) and must
+// ignore it. Tabs never changes the selection by itself. After Delete the bar
+// keeps the focus while it has an enabled tab; otherwise the focus moves to the
+// next focusable element after the bar, else the one before it. For an
+// app-level shortcut, bind your own action (for example mod-w) that closes the
 // selected tab.
 func (t *TabsElement) OnClose(fn func(cx *Cx, key string)) *TabsElement { t.onClose = fn; return t }
 
+// MiddleClickClose controls whether middle-clicking a closable tab invokes
+// OnClose. It defaults to true. Setting it to false keeps the close button and
+// keyboard close shortcut (Delete, and Backspace on macOS) enabled.
+func (t *TabsElement) MiddleClickClose(enabled bool) *TabsElement {
+	t.disableMiddleClickClose = !enabled
+	return t
+}
+
 // Disabled makes the tab bar non-interactive. The bar fades as a whole: its
-// tabs add no opacity of their own, though TabDisabledStyle still applies to
-// tabs disabled individually.
+// tabs add no opacity of their own, though TabStyle's Disabled callback still
+// applies to tabs disabled individually.
 func (t *TabsElement) Disabled(disabled bool) *TabsElement { t.disabled = disabled; return t }
 
 // Label sets the semantic label of the tab list.
 func (t *TabsElement) Label(label string) *TabsElement { t.label, t.hasLabel = label, true; return t }
 
-// TabStyle sets the application style shared by all tab shells.
-func (t *TabsElement) TabStyle(fn func(*Style)) *TabsElement { t.tabStyle = fn; return t }
+func (t *TabsElement) ensureParts() *tabsParts {
+	if t.parts == nil {
+		t.parts = &tabsParts{}
+	}
+	return t.parts
+}
 
-// TabSelectedStyle adds overrides for the selected tab after TabStyle.
-func (t *TabsElement) TabSelectedStyle(fn func(*Style)) *TabsElement {
-	t.tabSelectedStyle = fn
+// TabStyle sets PartStyle overrides for tab shells. Base applies to all tabs,
+// Selected refines the active tab after Base, Hover applies to unselected
+// enabled tabs, and Disabled applies to tabs disabled individually with
+// TabElement.Disabled. Interaction callbacks run on the style-only path.
+func (t *TabsElement) TabStyle(style PartStyle) *TabsElement {
+	if style.isZero() {
+		if t.parts != nil {
+			t.parts.tab, t.parts.tabStates = PartStyle{}, stateStyles{}
+		}
+		return t
+	}
+	p := t.ensureParts()
+	p.tab = style
+	p.tabStates = preparePartStates(style, 0)
 	return t
 }
 
-// TabHoverStyle adds overrides while the pointer hovers an unselected, enabled tab.
-func (t *TabsElement) TabHoverStyle(fn func(*Style)) *TabsElement { t.tabHoverStyle = fn; return t }
-
-// TabDisabledStyle adds overrides for tabs disabled individually with TabElement.Disabled.
-func (t *TabsElement) TabDisabledStyle(fn func(*Style)) *TabsElement {
-	t.tabDisabledStyle = fn
+// TabCloseStyle sets PartStyle overrides for each tab's close button.
+// Interaction callbacks run on the style-only path.
+func (t *TabsElement) TabCloseStyle(style PartStyle) *TabsElement {
+	if style.isZero() {
+		if t.parts != nil {
+			t.parts.close, t.parts.closeStates = PartStyle{}, stateStyles{}
+		}
+		return t
+	}
+	p := t.ensureParts()
+	p.close = style
+	p.closeStates = preparePartStates(style, 0)
 	return t
 }
 
@@ -312,23 +346,19 @@ func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivE
 		return true
 	}
 
+	var tabPS, closePS PartStyle
+	var tabStates, closeStates stateStyles
+	if t.parts != nil {
+		tabPS, closePS = t.parts.tab, t.parts.close
+		tabStates, closeStates = t.parts.tabStates, t.parts.closeStates
+	}
+	id := joinID(scope, t.id)
 	var normalStyle, selectedStyle Style
-	if t.tabStyle != nil || sel >= 0 && t.tabSelectedStyle != nil {
-		id := joinID(scope, t.id)
-		if t.tabStyle != nil {
-			normalStyle = verifyPureValue(b.w, "tab style:"+id, func() Style {
-				var s Style
-				t.tabStyle(&s)
-				return s
-			})
-		}
+	if tabPS.Base != nil || (sel >= 0 && tabPS.Selected != nil) {
+		normalStyle = evalPartStyle(b.w, "tab style:"+id, Style{}, tabPS.Base)
 		selectedStyle = normalStyle
-		if sel >= 0 && t.tabSelectedStyle != nil {
-			selectedStyle = verifyPureValue(b.w, "selected tab style:"+id, func() Style {
-				s := normalStyle
-				t.tabSelectedStyle(&s)
-				return s
-			})
+		if sel >= 0 {
+			selectedStyle = evalPartStyle(b.w, "selected tab style:"+id, normalStyle, tabPS.Selected)
 		}
 	}
 	normal, selected := &Style{}, &Style{}
@@ -336,10 +366,21 @@ func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivE
 		Shrink(0).Cursor(CursorPointer)
 	*selected = *normal
 	selected.Background(th.Surface).TextColor(th.Text)
-	var closableNormal, closableSelected *Style
+	var closableNormal, closableSelected, closeDef *Style
+	var closeDefStates stateStyles
+	var closePart preparedPartStyle
 	if onClose != nil {
 		base, active := *normal, *selected
 		closableNormal, closableSelected = base.PaddingEnd(6), active.PaddingEnd(6)
+		closeDef = &Style{}
+		closeDef.Size(18).Shrink(0).Radius(th.RadiusSmall).AlignItems(Center).JustifyContent(Center)
+		closeDefStates.hover = []func(*Style){func(s *Style) { s.Background(th.SurfaceActive) }}
+		if !closePS.isZero() {
+			closePart = preparedPartStyle{
+				base:   evalPartStyle(b.w, "tab close style:"+id, Style{}, closePS.Base),
+				states: closeStates,
+			}
+		}
 	}
 	hover := []func(*Style){func(s *Style) { s.Background(th.SurfaceHover).TextColor(th.Text) }}
 	disabled := []func(*Style){func(s *Style) { s.Opacity(0.5).Cursor(CursorDefault) }}
@@ -375,15 +416,15 @@ func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivE
 				el.defaults = closableNormal
 			}
 			el.defStates.hover = hover
-			if t.tabHoverStyle != nil {
-				el.HoverStyle(t.tabHoverStyle)
-			}
+			el.st.hover = tabStates.hover
 		}
+		el.st.active = tabStates.active
+		el.st.focus = tabStates.focus
 		if el.disabled || barDisabled {
 			el.defStates.disabled = disabled
 		}
-		if el.disabled && t.tabDisabledStyle != nil {
-			el.DisabledStyle(t.tabDisabledStyle)
+		if el.disabled {
+			el.st.disabled = tabStates.disabled
 		}
 		if custom := tab.custom; custom != nil {
 			el.Tooltip(custom.tooltip)
@@ -400,12 +441,17 @@ func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivE
 			el.Child(Text(tab.title).Truncate())
 		}
 		if closable {
-			el.onMiddle = func(cx *Cx) { onClose(cx, key) }
-			el.Child(Div().ID("close").Size(18).Shrink(0).Radius(th.RadiusSmall).AlignItems(Center).JustifyContent(Center).
+			if !t.disableMiddleClickClose {
+				el.onMiddle = func(cx *Cx) { onClose(cx, key) }
+			}
+			closeBtn := Div().ID("close").
 				Role(RoleButton).Label(b.appStrings().CloseTab(tab.title)).
-				HoverStyle(func(s *Style) { s.Background(th.SurfaceActive) }).
 				OnClick(func(cx *Cx) { onClose(cx, key) }).
-				Child(Icon(IconClose).FontSize(12)))
+				Child(Icon(IconClose).FontSize(12))
+			closeBtn.defaults = closeDef
+			closeBtn.defStates = closeDefStates
+			closePart.applyTo(closeBtn)
+			el.Child(closeBtn)
 		}
 		d.children = append(d.children, el)
 	}

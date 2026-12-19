@@ -135,7 +135,9 @@ func TestTabContent(t *testing.T) {
 		return Div().Column().Child(Tabs("tabs", selected).Add(first).Tab("plain", "Plain").Add(second).
 			OnSelect(func(_ *Cx, key string) { selected = key }).
 			OnClose(func(_ *Cx, key string) { closed = append(closed, key) }).
-			TabSelectedStyle(func(s *Style) { s.TextColor(blue).FontSize(17) }))
+			TabStyle(PartStyle{
+				Selected: func(s *Style) { s.TextColor(blue).FontSize(17) },
+			}))
 	})
 	h := headless(t, v)
 	bar := h.Find("tabs")
@@ -352,10 +354,12 @@ func TestTabIndicatorAcrossHeights(t *testing.T) {
 		return Div().Column().ContentTransform(Transform{Scale: 1.5}).Child(
 			Tabs("tabs", selected).Width(180).Height(44).
 				Tab("a", "Short").Tab("b", "Tall").
-				TabSelectedStyle(func(s *Style) {
-					if selected == "a" {
-						s.Height(20)
-					}
+				TabStyle(PartStyle{
+					Selected: func(s *Style) {
+						if selected == "a" {
+							s.Height(20)
+						}
+					},
 				}).
 				IndicatorThickness(4).IndicatorColor(red))
 	})
@@ -387,15 +391,17 @@ func TestTabsAppearance(t *testing.T) {
 			v := newView(func(*Cx) Element {
 				return Div().Column().Child(Tabs("tabs", selected).Disabled(barDisabled).
 					Tab("a", "Selected").Tab("b", "Hover").Add(Tab("c", "Disabled").Disabled(true)).
-					TabStyle(func(s *Style) { s.Background(red).Width(90).Radius(3) }).
-					TabSelectedStyle(func(s *Style) { s.Background(blue).Width(245) }).
-					TabHoverStyle(func(s *Style) {
-						s.Background(White)
-						if changeLayout {
-							s.Width(245).MaxWidth(235)
-						}
-					}).
-					TabDisabledStyle(func(s *Style) { s.Background(Black).Opacity(0.3) }))
+					TabStyle(PartStyle{
+						Base:     func(s *Style) { s.Background(red).Width(90).Radius(3) },
+						Selected: func(s *Style) { s.Background(blue).Width(245) },
+						Hover: func(s *Style) {
+							s.Background(White)
+							if changeLayout {
+								s.Width(245).MaxWidth(235)
+							}
+						},
+						Disabled: func(s *Style) { s.Background(Black).Opacity(0.3) },
+					}))
 			})
 			h := NewHeadless(v, HeadlessOptions{Width: 700, Height: 100, ManualClock: true, verifyIncremental: true})
 			defer h.Close()
@@ -426,7 +432,7 @@ func TestTabsAppearance(t *testing.T) {
 			}
 			update(h, v, func() { barDisabled = true })
 			if c := presentedNode(h, "tabs/c"); c.style.bg != Black || c.style.opacity != 0.3 {
-				t.Fatalf("TabDisabledStyle in a disabled bar: background=%v, opacity=%g", c.style.bg, c.style.opacity)
+				t.Fatalf("TabStyle.Disabled in a disabled bar: background=%v, opacity=%g", c.style.bg, c.style.opacity)
 			}
 			noErrors(t, h)
 		})

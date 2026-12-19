@@ -352,11 +352,12 @@ func (c *Context) checkMaskTexture() error {
 // The old texture and the bind groups using it stay valid until the new one
 // exists.
 func (c *Context) prepareMaskTexture(needMasks int) error {
+	s := c.activeSlot()
 	needRows := max(1, (needMasks+clipMasksPerRow-1)/clipMasksPerRow)
-	if c.maskTex != 0 && needRows <= c.maskTexHeight {
+	if s.maskTex != 0 && needRows <= s.maskTexHeight {
 		return nil
 	}
-	h := max(1, c.maskTexHeight)
+	h := max(1, s.maskTexHeight)
 	for h < needRows {
 		h = min(h*2, maxImageSize)
 	}
@@ -383,10 +384,10 @@ func (c *Context) prepareMaskTexture(needMasks int) error {
 		c.draw.ReleaseTexture(tex)
 		return err
 	}
-	c.releaseMaskTexture()
-	c.maskTex, c.maskTexView, c.maskTexHeight = tex, view, h
-	c.maskTexGen++
-	c.invalidateMaskBindGroups()
+	s.releaseMaskTexture(c)
+	s.maskTex, s.maskTexView, s.maskTexHeight = tex, view, h
+	s.maskTexGen++
+	c.invalidateMaskBindGroups(s)
 	return nil
 }
 
@@ -396,6 +397,7 @@ func (c *Context) uploadMaskTexture() {
 	if n == 0 {
 		return
 	}
+	s := c.activeSlot()
 	rows := (n + clipMasksPerRow - 1) / clipMasksPerRow
 	floats := rows * clipMaskRowFloats
 	c.clipMaskData = slices.Grow(c.clipMaskData[:0], floats)[:floats]
@@ -408,34 +410,34 @@ func (c *Context) uploadMaskTexture() {
 	}
 	clear(c.clipMaskData[n*clipMaskItemFloat : floats])
 	c.draw.WriteTexture(
-		webgpu.TextureCopy{Texture: c.maskTex},
+		webgpu.TextureCopy{Texture: s.maskTex},
 		bytesOf(c.clipMaskData),
 		webgpu.TextureDataLayout{BytesPerRow: clipMaskRowFloats * 4, RowsPerImage: uint32(rows)},
 		webgpu.Extent3D{Width: clipMaskTexWidth, Height: uint32(rows), DepthOrArrayLayers: 1},
 	)
 }
 
-func (c *Context) releaseMaskTexture() {
-	if c.maskTexView != 0 {
-		c.draw.ReleaseTextureView(c.maskTexView)
-		c.maskTexView = 0
+func (s *frameUploadSlot) releaseMaskTexture(c *Context) {
+	if s.maskTexView != 0 {
+		c.draw.ReleaseTextureView(s.maskTexView)
+		s.maskTexView = 0
 	}
-	if c.maskTex != 0 {
-		c.draw.ReleaseTexture(c.maskTex)
-		c.maskTex = 0
+	if s.maskTex != 0 {
+		c.draw.ReleaseTexture(s.maskTex)
+		s.maskTex = 0
 	}
-	c.maskTexHeight = 0
+	s.maskTexHeight = 0
 }
 
-// invalidateMaskBindGroups releases every shared @group(0) bind group holding the
-// replaced mask table view (main target and all idle page slots), so none keeps
-// the old texture alive.
-func (c *Context) invalidateMaskBindGroups() {
+// invalidateMaskBindGroups releases only slot s's shared @group(0) bind groups
+// holding the replaced mask table view (main target and page slots), leaving
+// other potentially in-flight upload slots untouched.
+func (c *Context) invalidateMaskBindGroups(s *frameUploadSlot) {
 	c.pageGroups = c.pageGroups[:0]
-	if c.mainGroup != 0 {
-		c.draw.ReleaseBindGroup(c.mainGroup)
-		c.mainGroup = 0
+	if s.mainGroup != 0 {
+		c.draw.ReleaseBindGroup(s.mainGroup)
+		s.mainGroup = 0
 	}
-	c.mainGen = 0
-	c.releaseSlots()
+	s.mainGen = 0
+	s.releaseSlots(c)
 }

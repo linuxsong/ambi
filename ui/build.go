@@ -87,7 +87,10 @@ type frame struct {
 	// Only bars with non-default indicators need a table entry. The build
 	// record is stable when placement makes a new version of a node.
 	tabIndicators map[*nodeBuild]tabIndicatorOptions
-	focusRings    focusRingFrame
+	// Only tables with pinned columns populate this side table for placement,
+	// dual-pass painting, culling, hit testing, and scroll reveal.
+	tablePins  map[*nodeBuild]*tablePinLayout
+	focusRings focusRingFrame
 	// RadioGroup non-fatal build errors (reported to OnError on commit) and
 	// per-frame OnSelect targets so reused child views invoke the latest handler.
 	radioErrors  []error
@@ -1808,7 +1811,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		b.fixedTextScale = ts.fixedTextScale
 		n := b.buildDiv(e.lowerButtonScaled(b.th, b.toolbarContext() != toolbarNone, b.controlHeightScale(&e.style)), parent, owner, scope, ts, disabled)
 		b.fixedTextScale = prevFixedTS
-		if e.loading && e.icon == nil && n != nil && len(n.children) != 0 {
+		if e.loading && (e.contentElement() != nil || e.icon == nil) && n != nil && len(n.children) != 0 {
 			n.children[len(n.children)-1].decoration = decorationButtonSpinner
 		}
 		return n
@@ -3242,6 +3245,10 @@ func (b *builder) place(n *node, origin Point, zoom float32, clip Rect) {
 }
 
 func (b *builder) placeNode(n *node, origin Point, zoom float32, clip Rect, collapsed bool) {
+	b.placeNodeWithPin(n, origin, zoom, clip, collapsed, nil)
+}
+
+func (b *builder) placeNodeWithPin(n *node, origin Point, zoom float32, clip Rect, collapsed bool, pinCtx *tablePinContext) {
 	if frameMetricsEnabled {
 		b.w.metricCount(metricPlaced, 1)
 	}
@@ -3306,14 +3313,12 @@ func (b *builder) placeNode(n *node, origin Point, zoom float32, clip Rect, coll
 		return
 	}
 	co, cz := n.childOrigin(b.scale)
-	if !n.plainScroller() || !b.keepChildren(n, co, cz) {
-		for i, c := range n.children {
-			if c.born != b.w.passSeq {
-				b.placeShared(n, i, co, cz, childClip, collapsed)
-				continue
-			}
-			b.placeNode(c, co, cz, childClip, collapsed)
-		}
+	childPin := b.enterTablePinContext(n, pinCtx)
+	if b.placeTablePinRow(n, co, cz, childClip, collapsed, childPin) {
+		return
+	}
+	if !n.plainScroller() || !b.keepChildren(n, co, cz, childPin) {
+		b.placeChildren(n, co, cz, childClip, collapsed, childPin)
 	}
 }
 

@@ -564,6 +564,7 @@ func cloneTableState(src *tableState) *tableState {
 	t.widths = maps.Clone(src.widths)
 	t.order = slices.Clone(src.order)
 	t.hidden = maps.Clone(src.hidden)
+	t.pins = maps.Clone(src.pins)
 	return &t
 }
 

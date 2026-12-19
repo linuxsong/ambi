@@ -422,7 +422,7 @@ func (w *windowRuntime) scrollIntoView(n *node) {
 		box = box.translate(f.toParentSpace(c)) // past a layer root: to its anchor's content
 		if p.scrollable {
 			box = box.translate(p.scrollShift()) // to p's own space
-			to, scrolled := w.scrollToShow(p, box)
+			to, scrolled := w.scrollToShowTarget(p, box, n)
 			changed = changed || scrolled
 			box.X -= (to.X - p.scroll.X) * p.zoom
 			box.Y -= (to.Y - p.scroll.Y) * p.zoom
@@ -439,13 +439,18 @@ func (w *windowRuntime) scrollIntoView(n *node) {
 // scrollToShow immediately scrolls p to reveal box, the bounds in p's own
 // space of a descendant after any inner containers are scrolled.
 func (w *windowRuntime) scrollToShow(p *node, box Rect) (Point, bool) {
+	return w.scrollToShowTarget(p, box, nil)
+}
+
+func (w *windowRuntime) scrollToShowTarget(p *node, box Rect, target *node) (Point, bool) {
 	st := w.state(p.id)
 	before := st.scroll
 	canceled := w.cancelScroll(p.id)
 	if canceled {
 		st.setScroll(p.scroll)
 	}
-	to := revealScrollTarget(p, box, st.scroll, w.presented.scale)
+	leftInset, rightInset, skipX := w.presented.tablePinRevealInsets(p, target)
+	to := revealScrollTargetWithInsets(p, box, st.scroll, w.presented.scale, leftInset, rightInset, skipX)
 	st.setScroll(to)
 	return to, canceled || to != before || to != p.scroll
 }

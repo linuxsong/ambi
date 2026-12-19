@@ -360,7 +360,7 @@ func TestWidthAutoAndHeightAuto(t *testing.T) {
 		return Div().WidthFull().Child(
 			Tabs("tabs", "a").
 				Add(Tab("a", longLabel)).
-				TabStyle(func(s *Style) { s.WidthAuto() }),
+				TabStyle(PartStyle{Base: func(s *Style) { s.WidthAuto() }}),
 		)
 	})
 	th := NewHeadless(tabView, HeadlessOptions{Width: 600, Height: 100, verifyIncremental: true})
@@ -399,7 +399,7 @@ func TestMaxWidthNoneAndMaxHeightNone(t *testing.T) {
 		return Div().WidthFull().Child(
 			Tabs("tabs", "a").
 				Add(Tab("a", longLabel)).
-				TabStyle(func(s *Style) { s.MaxWidthNone() }),
+				TabStyle(PartStyle{Base: func(s *Style) { s.MaxWidthNone() }}),
 		)
 	})
 	th := NewHeadless(tabView, HeadlessOptions{Width: 800, Height: 100, verifyIncremental: true})

@@ -82,6 +82,11 @@ func compareFrames(got, want *frame) error {
 		if got.tabIndicators[a.nodeBuild] != want.tabIndicators[b.nodeBuild] || a.decoration != b.decoration {
 			return fmt.Errorf("ui: incremental verification: %s.decoration: differs", path)
 		}
+		if got.tablePins != nil || want.tablePins != nil {
+			if !got.tablePins[a.nodeBuild].equalValues(want.tablePins[b.nodeBuild]) {
+				return fmt.Errorf("ui: incremental verification: %s.tablePin: differs", path)
+			}
+		}
 		// Text color is paint-only, including for offscreen consumers that
 		// contribute no primitive to the scene in this frame.
 		if a.kind == kindText || a.kind == kindIcon || a.kind == kindCaptionIcon || a.kind == kindTextField {
@@ -126,6 +131,7 @@ func compareFrames(got, want *frame) error {
 			{"controlGroup", a.controlGroup, b.controlGroup}, {"menuOpener", a.menuOpener, b.menuOpener},
 			{"radioFlags", a.radioFlags(), b.radioFlags()},
 			{"roving", a.rovingMode(), b.rovingMode()},
+			{"stickyPin", a.stickyPinMode(), b.stickyPinMode()},
 			{"layoutDirection", a.ts.layoutDirection, b.ts.layoutDirection},
 			{"kind", a.kind, b.kind}, {"bounds", a.bounds, b.bounds}, {"zoom", a.zoom, b.zoom},
 			{"clip", a.clip, b.clip}, {"hidden", a.hidden, b.hidden}, {"collapsed", a.collapsed, b.collapsed},

@@ -15,6 +15,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-alpha.7] - 2026-12-19
+
+Advanced table column management and pinning, unified component part styling, and higher-throughput native macOS Metal rendering alpha pre-release.
+
+### Breaking Changes
+
+- **Breaking:** `Table` column callbacks and sorting now identify columns by string column ID (`TableColumn.ID`, `Table.Sort`, `OnSort`, `OnColumnResize`, `OnCellClick`) instead of positional integer indices so column reordering and visibility changes remain stable. Migrate callers to pass string column IDs (or rely on explicit `.ID(...)` / title defaults).
+- **Breaking:** Consolidated `Tabs`' four flat style methods (`TabStyle`, `TabSelectedStyle`, `TabHoverStyle`, `TabDisabledStyle`) into `TabStyle(PartStyle)` and added `TabCloseStyle(PartStyle)`. Migrate callers to pass a `PartStyle{Base, Hover, Active, Selected, Focus, Disabled}` value.
+
+### Added
+
+- **Advanced Table Column Management & Pinning**:
+  - Added multi-column sorting (`Shift` click or keyboard), drag-and-drop and keyboard (`Alt+Left`/`Alt+Right`) column reordering, column visibility toggles, and built-in column menus.
+  - Added start/end column pinning (`ColumnPinStart`, `ColumnPinEnd`, `TableColumn.Pin`, `Table.ColumnPins`, `OnColumnPinChange`) with RTL support, horizontal scroll clipping, scroll-into-view reveal compensation, and automatic suspension in narrow viewports.
+- **Component Customization Foundations**:
+  - Added `PartStyle` for consistent multi-state component part styling.
+  - Added `Button.Content(Element)` for custom button body layouts while keeping standard button behavior and accessibility semantics.
+  - Added `Tabs.MiddleClickClose(bool)` to independently configure middle-click tab closing.
+
+### Performance
+
+- **Higher-Throughput Native macOS Metal Rendering**:
+  - Added multi-slot per-frame upload rotation for the native macOS Metal offscreen backend, improving continuous multi-frame rendering throughput by roughly 46%–68% with zero extra steady-state allocations (default runtime backend behavior remains unchanged).
+
 ## [0.1.0-alpha.6] - 2026-12-19
 
 Windows native windowing & modality, dense chart & path rendering optimizations, virtualized overlay lists, and cross-platform reliability alpha pre-release with zero breaking API changes relative to `v0.1.0-alpha.5`.

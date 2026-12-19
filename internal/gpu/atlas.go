@@ -366,6 +366,7 @@ func (c *Context) evictGlyphs(sc *scene.Scene) error {
 // writes queued earlier this frame reach the old texture before the draw.
 func (c *Context) redrawAtlas() error {
 	a := &c.atlas
+	s := c.activeSlot()
 	pipe, err := c.atlasPipeline()
 	if err != nil {
 		return err
@@ -382,7 +383,7 @@ func (c *Context) redrawAtlas() error {
 		releaseTarget()
 		return c.faultOr(msg)
 	}
-	group0, err := c.sharedViewportBindGroup0()
+	group0, err := c.sharedViewportBindGroup0(s)
 	if err != nil {
 		releaseTarget()
 		return err
@@ -394,10 +395,10 @@ func (c *Context) redrawAtlas() error {
 		return err
 	}
 	defer c.draw.ReleaseBindGroup(group1)
-	// The glyph buffer and viewport are rewritten for the frame later; queue
-	// order keeps this pass on the values written here.
+	// Rotate upload slots once this pass is submitted so the following main
+	// draw of the same frame writes into an independent glyph buffer and viewport.
 	n := uint64(len(c.glyphData))
-	if err := c.glyphs.ensure(c, n*glyphStride); err != nil {
+	if err := s.glyphs.ensure(c, n*glyphStride); err != nil {
 		releaseTarget()
 		return err
 	}
@@ -407,7 +408,7 @@ func (c *Context) redrawAtlas() error {
 			c.flushWrites()
 		}
 	}()
-	c.draw.WriteBuffer(c.glyphs.buffer, 0, bytesOf(c.glyphData))
+	c.draw.WriteBuffer(s.glyphs.buffer, 0, bytesOf(c.glyphData))
 	c.writeViewport(a.size, a.size)
 	wroteQueue = true
 
@@ -434,7 +435,7 @@ func (c *Context) redrawAtlas() error {
 	c.draw.SetPipeline(pass, pipe)
 	c.draw.SetBindGroup(pass, 0, group0)
 	c.draw.SetBindGroup(pass, 1, group1)
-	c.draw.SetVertexBuffer(pass, 0, c.glyphs.buffer, 0, webgpu.WholeSize)
+	c.draw.SetVertexBuffer(pass, 0, s.glyphs.buffer, 0, webgpu.WholeSize)
 	c.draw.Draw(pass, 6, uint32(n), 0, 0)
 	c.draw.EndRenderPass(pass)
 	cmd := c.draw.Finish(enc)
@@ -447,6 +448,7 @@ func (c *Context) redrawAtlas() error {
 		releaseTarget()
 		return err
 	}
+	c.advanceUploadSlot()
 	c.releaseGlyphBindGroup()
 	c.draw.ReleaseTextureView(a.view)
 	c.draw.ReleaseTexture(a.texture)

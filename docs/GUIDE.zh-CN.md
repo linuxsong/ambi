@@ -1032,6 +1032,8 @@ ui.Button("save", "Save").Primary().Action(Save)           // 或 .OnClick(func(
 ui.Button("del", "Delete").Destructive().OnClick(…)         // 实心危险填充（Toolbar 内亦保持实心）；配 .Subtle().Destructive() 为轻量红字
 ui.Button("submit", "Submit").Loading(v.submitting)         // 加载态：纯文字 0 px 防抖居中 Spinner，有图标原地替换，保留焦点与语义 Busy，屏蔽点击/快捷键/Menu/悬停跳变
 ui.Button("add", "Add").Icon(ui.IconPlus)                   // 图标 + 文字；只要图标：Button("del", "").Icon(ui.IconTrash).Label("Delete")
+ui.Button("deploy", "Deploy").Content(ui.Row(ui.Icon(ui.IconFile), ui.Text("Deploy")).Gap(6))
+// ↑ 自定义纯展示内容（传 nil 恢复默认图标/文字，默认改用 MinHeight 可随内容增高；放入可交互子元素会让构建报错并保留旧帧）。内容无文字时请设 Label；Menu 下拉箭头仍仅在构造标签非空时显示，可溢出 Toolbar 的菜单标题取构造标签或 Label。
 ui.Button("bold", "B").Label("Bold").Checked(v.bold).OnToggle(func(cx *ui.Cx, on bool) { v.bold = on })
 // ↑ 切换按钮：语义是带 checked 的 button（macOS AXCheckBox/AXToggle），Agent 用 toggle。几个独立切换放进
 //   ui.Div().Role(ui.RoleGroup).Label("Format")
@@ -2092,8 +2094,8 @@ ui.InfoBar("sync-err", ui.InfoBarError).Title("Sync failed").
   加入按钮等接收输入的元素，或挂 Radio 内容同样禁止的处理器，会让构建报错并保留旧帧。
   要用 `Absolute().Top(0)` 贴到标签上边，在容纳标记的元素上设 `AlignSelf(ui.Stretch)`。
 - 标签栏获得焦点后 Left/Right（循环）/Home/End 切换；放不下时横向滚动（滚轮也可以），选中的标签自动滚到可见。
-  `Tab.Disabled(true)` 让鼠标、键盘和 Agent 跳过该项，也禁用关闭操作；应用仍可把它设为选中。`Closable(false)` 同时移除该项的关闭按钮和中键关闭。
-  整栏禁用（`Tabs.Disabled` 或祖先禁用）时只有栏变淡，标签不再叠加透明；`TabDisabledStyle` 仍作用于单独禁用的标签。
+  `Tab.Disabled(true)` 让鼠标、键盘和 Agent 跳过该项，也禁用关闭操作；应用仍可把它设为选中。`Closable(false)` 同时移除该项的关闭按钮和中键关闭。`MiddleClickClose(false)` 仅禁用中键关闭，保留关闭按钮和键盘关闭（Delete，macOS 上也含 Backspace）。
+  整栏禁用（`Tabs.Disabled` 或祖先禁用）时只有栏变淡，标签不再叠加透明；`TabStyle` 的 `Disabled` 回调仍作用于单独禁用的标签。
   栏获得焦点时，不带修饰键按 Delete 关闭选中的可关闭标签（macOS 上 Backspace 也行，即键盘上标着 delete 的那个键），
   调用 `OnClose`。键盘关闭后栏里还有可用标签时，焦点留在栏上并显示焦点环；栏空了或被移除时，焦点移到其后第一个可聚焦元素，
   没有就移到其前最近的一个，都没有就清空（栏在工具栏里时留在工具栏的相邻项）。应用拦下关闭（标签还在）时焦点不动；
@@ -2112,14 +2114,21 @@ ui.InfoBar("sync-err", ui.InfoBarError).Title("Sync failed").
   通用规则同样适用于其他控件：显式 `Height` 或 `Width`（含百分比、`HeightFull`、`WidthFull` 和 `Size`）让对应轴的默认最小值让位。
   显式最小值仍优先；只有显式最大值时，它会截低默认最小值。父容器拉伸和状态样式不清除默认最小值，可用 `MinHeight(0)` 或 `MinWidth(0)` 清除。
 - 选中指示条默认在底边，与标签同宽，厚 2 个逻辑像素，颜色取 `Theme.Accent`。下例把它移到顶边并缩到内容宽度。
-  `TabStyle` 设置所有标签的样式，其后可用 `TabSelectedStyle`、`TabHoverStyle`（只用于未选中项）、`TabDisabledStyle`（只用于单独禁用项）覆盖。
-  用 `IndicatorHidden(true)` 隐藏指示条，再用 `TabSelectedStyle` 加选中背景，可做卡片式标签。
+  `TabStyle` 与 `TabCloseStyle` 接收 `PartStyle`：`Base` 覆盖默认样式，`Selected` 在 `Base` 后细化选中标签，
+  `Hover`（标签仅作用于未选中项）、`Active` 与 `Disabled`（标签仅作用于单独禁用项）挂到状态样式上，切换时不重建视图。
+  `Tabs` 采用整栏单 Tab 停靠点，单个标签与关闭钮不单独获焦，因此 `TabStyle`/`TabCloseStyle` 的 `Focus` 不会触发。
+  用 `IndicatorHidden(true)` 隐藏指示条，再用 `TabStyle(ui.PartStyle{Selected: ...})` 加选中背景，可做卡片式标签。
 
 ```go
 tabs.IndicatorPosition(ui.TabIndicatorTop).IndicatorWidth(ui.TabIndicatorContentWidth).
 	IndicatorThickness(3).IndicatorColor(ui.RGB(0x3377aa)).IndicatorRadius(1.5).
-	TabStyle(func(s *ui.Style) { s.PaddingX(10) }).
-	TabSelectedStyle(func(s *ui.Style) { s.Background(ui.RGB(0xe9f3ff)) })
+	TabStyle(ui.PartStyle{
+		Base:     func(s *ui.Style) { s.PaddingX(10) },
+		Selected: func(s *ui.Style) { s.Background(ui.RGB(0xe9f3ff)) },
+	}).
+	TabCloseStyle(ui.PartStyle{
+		Hover: func(s *ui.Style) { s.Background(ui.RGB(0xdce6f2)) },
+	})
 
 tabs.TabContextMenu(func(cx *ui.Cx, key string) []ui.MenuItem {
 	return []ui.MenuItem{

@@ -196,9 +196,9 @@ func snapshotButtonMeta(b *ButtonElement) toolbarButtonMeta {
 		onClick:  b.onClick,
 		onToggle: b.onToggle,
 	}
-	if b.menu != nil {
+	if ms := b.menuSpec(); ms != nil {
 		bm.hasSubMenu = true
-		bm.subMenu = slices.Clone(b.menu.button)
+		bm.subMenu = slices.Clone(ms.button)
 	}
 	return bm
 }

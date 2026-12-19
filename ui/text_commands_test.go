@@ -1374,4 +1374,34 @@ func TestTextKillBufferSourceResetAndOpenLineCR(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("vertical_goalX_sweeps_across_soft_wrapped_lines", func(t *testing.T) {
+		val := strings.Repeat("123456789 ", 12) + "42"
+		root := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Child(
+				TextArea("area", val).Mono().Width(240).Rows(4).OnChange(func(_ *Cx, s string) { val = s }),
+			)
+		})
+		h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 200})
+		defer h.Close()
+
+		h.Focus("root/area")
+		h.do(func() { h.w.fieldEdit(h.w.focusedNode()).move(len(val), false) })
+		prev := len(val)
+		steps := 0
+		for prev > 0 && steps < 20 {
+			if err := h.Press("up"); err != nil {
+				t.Fatal(err)
+			}
+			_, cur, _ := h.FieldText("root/area")
+			if cur >= prev {
+				t.Fatalf("Up step %d stalled: prev=%d cur=%d", steps, prev, cur)
+			}
+			prev = cur
+			steps++
+		}
+		if prev != 0 || steps < 3 {
+			t.Fatalf("Up sweep ended at %d in %d steps, want 0 in >= 3 steps", prev, steps)
+		}
+	})
 }

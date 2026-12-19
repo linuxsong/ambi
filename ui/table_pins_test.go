@@ -496,12 +496,12 @@ func TestTablePinnedOffscreenGPUPixels(t *testing.T) {
 			}).Width(100),
 			TextCol("act", "Act", func(r tableRow) string { return "" }).Width(80).Pin(ColumnPinEnd),
 		}
-		return Table("t", Slice(multiColRows(3), tableKey), cols...).
+		return Table("t", Slice(multiColRows(12), tableKey), cols...).
 			Width(300).Height(160).RowHeight(28).
 			LayoutDirection(dir).
 			Selected(selected).
 			OnSelect(func(*Cx, int) {})
-	}), HeadlessOptions{Width: 320, Height: 180, Scale: 1, LayoutDirection: dir})
+	}), HeadlessOptions{Width: 320, Height: 180, Scale: 1, LayoutDirection: dir, verifyIncremental: true})
 	defer h.Close()
 
 	th := h.App().theme
@@ -555,15 +555,43 @@ func TestTablePinnedOffscreenGPUPixels(t *testing.T) {
 	checkPixel(imgSel, 232, sampleY, selectedRGB, "selected end cell background")
 	checkNoRed(imgSel, pinnedWindowBounds(t, h, "t/rows/item0/id"), "selected start cell")
 
-	// Hovered unselected row uses SurfaceHover with zero red bleed.
+	// Hovered unselected row uses SurfaceHover with zero red bleed and hits paint-only repaint.
 	h.do(func() { selected = -1; h.w.invalidate(h.w.root); h.w.produceFrame(true) })
 	row1 := pinnedWindowBounds(t, h, "t/rows/item1")
+	rendersBeforeHover := h.Renders()
 	h.MoveAt(150, row1.Y+row1.Height/2)
+	var repainted bool
+	h.do(func() { repainted = h.w.presented.repainted })
+	if h.Renders() != rendersBeforeHover || !repainted {
+		t.Fatalf("row hover did not take paint-only repaint: renders %d->%d repainted=%v", rendersBeforeHover, h.Renders(), repainted)
+	}
 	imgHover := capturePinnedScreenshot(t, h)
 	hoverY := int(row1.Y + row1.Height - 4)
 	checkPixel(imgHover, 68, hoverY, hoverRGB, "hovered start cell background")
 	checkPixel(imgHover, 232, hoverY, hoverRGB, "hovered end cell background")
 	checkNoRed(imgHover, pinnedWindowBounds(t, h, "t/rows/item1/id"), "hovered start cell")
+
+	// Vertical scroll inside rows keeps pinned cells opaque and dividers intact.
+	h.MoveAt(310, 170)
+	h.do(func() {
+		st := h.w.state("t/rows")
+		st.setScrollY(56)
+		h.w.markDirty()
+		h.w.produceFrame(true)
+	})
+	imgVScroll := capturePinnedScreenshot(t, h)
+	rowV := pinnedWindowBounds(t, h, "t/rows/item3")
+	vY := int(rowV.Y + rowV.Height/2)
+	checkPixel(imgVScroll, 79, vY, borderRGB, "vertically scrolled start divider")
+	checkPixel(imgVScroll, 220, vY, borderRGB, "vertically scrolled end divider")
+	checkNoRed(imgVScroll, pinnedWindowBounds(t, h, "t/rows/item3/id"), "vertically scrolled start cell")
+	checkNoRed(imgVScroll, pinnedWindowBounds(t, h, "t/rows/item3/act"), "vertically scrolled end cell")
+	h.do(func() {
+		st := h.w.state("t/rows")
+		st.setScrollY(0)
+		h.w.markDirty()
+		h.w.produceFrame(true)
+	})
 
 	// Wrap tall row: move pointer off the rows first, then verify bottom of pinned cell remains opaque and separator spans full height.
 	h.MoveAt(310, 170)
@@ -575,7 +603,7 @@ func TestTablePinnedOffscreenGPUPixels(t *testing.T) {
 	checkPixel(imgWrap, 68, tallBottomY, surfaceRGB, "wrapped row start cell opaque at bottom")
 	checkNoRed(imgWrap, pinnedWindowBounds(t, h, "t/rows/item0/id"), "wrapped row start cell")
 
-	// RTL mirrored edges and zero bleed.
+	// RTL mirrored edges and zero bleed at sx=0 and sx=-80.
 	h.do(func() {
 		dir = LayoutDirectionRightToLeft
 		wrapTall = false
@@ -595,6 +623,14 @@ func TestTablePinnedOffscreenGPUPixels(t *testing.T) {
 	checkPixel(imgRTL, rtlEndInnerX, rtlY, borderRGB, "RTL sx=0 end edge has divider")
 	checkNoRed(imgRTL, pinnedWindowBounds(t, h, "t/rows/item0/id"), "RTL sx=0 start cell")
 	checkNoRed(imgRTL, pinnedWindowBounds(t, h, "t/rows/item0/act"), "RTL sx=0 end cell")
+
+	// In RTL at sx=-80: both start and end dividers appear.
+	scrollTableX(t, h, -80)
+	imgRTLMid := capturePinnedScreenshot(t, h)
+	checkPixel(imgRTLMid, rtlStartInnerX, rtlY, borderRGB, "RTL sx=-80 start edge has divider")
+	checkPixel(imgRTLMid, rtlEndInnerX, rtlY, borderRGB, "RTL sx=-80 end edge has divider")
+	checkNoRed(imgRTLMid, pinnedWindowBounds(t, h, "t/rows/item0/id"), "RTL sx=-80 start cell")
+	checkNoRed(imgRTLMid, pinnedWindowBounds(t, h, "t/rows/item0/act"), "RTL sx=-80 end cell")
 	noErrors(t, h)
 }
 
@@ -762,4 +798,179 @@ func testIncrementalTablePinsWithSteps(t *testing.T, seed int64, steps int) {
 			t.Fatalf("step %d (seed=%d): %v", step, seed, errs[0])
 		}
 	}
+}
+
+func TestTablePinnedUnpinAllDefaultAndReset(t *testing.T) {
+	var pinEvents []string
+	var controlledPins map[string]ColumnPin
+	h := NewHeadless(newView(func(*Cx) Element {
+		tb := Table("t", Slice(multiColRows(2), tableKey),
+			TextCol("a", "A", func(r tableRow) string { return r.name }).Width(80).Pin(ColumnPinStart),
+			TextCol("b", "B", func(r tableRow) string { return r.name }).Width(80),
+			TextCol("c", "C", func(r tableRow) string { return r.name }).Width(80),
+		).Width(200).Height(140).RowHeight(24).
+			ColumnMenu(true).
+			OnColumnPinChange(func(_ *Cx, id string, pin ColumnPin) {
+				pinEvents = append(pinEvents, fmt.Sprintf("%s=%d", id, pin))
+			})
+		if controlledPins != nil {
+			tb.ColumnPins(controlledPins)
+		}
+		return tb
+	}), HeadlessOptions{Width: 320, Height: 380, verifyIncremental: true})
+	defer h.Close()
+
+	// Unpin the only default pinned column through ColumnMenu.
+	must(t, h.RightClick("t/header/a"))
+	menuA := "t/header/a/menu"
+	must(t, h.Click(menuA+"/unpin"))
+
+	// Reopening the menu must reflect ColumnPinNone (Pin to Start enabled, Unpin disabled).
+	must(t, h.RightClick("t/header/a"))
+	if n := h.Find(menuA + "/pin-start"); n == nil || n.Disabled {
+		t.Fatalf("after unpinning all default pins, pin-start = %+v, want enabled", n)
+	}
+	if n := h.Find(menuA + "/unpin"); n == nil || !n.Disabled {
+		t.Fatalf("after unpinning all default pins, unpin = %+v, want disabled", n)
+	}
+
+	// ResetColumns must restore default ColumnPinStart and emit OnColumnPinChange.
+	must(t, h.Click(menuA+"/reset-columns"))
+	if !slices.Equal(pinEvents, []string{"a=0", "a=1"}) {
+		t.Fatalf("pinEvents = %v, want [a=0 a=1]", pinEvents)
+	}
+	must(t, h.RightClick("t/header/a"))
+	if n := h.Find(menuA + "/pin-start"); n == nil || !n.Disabled {
+		t.Fatalf("after reset, pin-start = %+v, want disabled", n)
+	}
+	must(t, h.Press("escape"))
+
+	// Controlled ColumnPins clearing the only default pin must match the same menu state.
+	h.do(func() {
+		controlledPins = map[string]ColumnPin{"a": ColumnPinNone}
+		h.w.invalidate(h.w.root)
+		h.w.produceFrame(true)
+	})
+	must(t, h.RightClick("t/header/a"))
+	if n := h.Find(menuA + "/pin-start"); n == nil || n.Disabled {
+		t.Fatalf("controlled unpin-all pin-start = %+v, want enabled", n)
+	}
+	if n := h.Find(menuA + "/unpin"); n == nil || !n.Disabled {
+		t.Fatalf("controlled unpin-all unpin = %+v, want disabled", n)
+	}
+	noErrors(t, h)
+}
+
+func TestTablePinnedWithPaddingAndBorder(t *testing.T) {
+	const padX = float32(16)
+	const borderW = float32(2)
+	const colW = float32(80)
+	// startW + endW + 80 = 240; with horizontal padding+border = 36, outer width 276 stays active and 275 suspends.
+	for _, rtl := range []bool{false, true} {
+		t.Run(directionName(rtl), func(t *testing.T) {
+			dir := LayoutDirectionLeftToRight
+			if rtl {
+				dir = LayoutDirectionRightToLeft
+			}
+			width := float32(276)
+			v := newView(func(*Cx) Element {
+				return Table("t", Slice(multiColRows(3), tableKey), pinnedTestCols(colW)...).
+					Width(width).Height(140).RowHeight(24).
+					PaddingX(padX).Border(borderW, RGB(0x444444)).
+					LayoutDirection(dir).
+					OnCellClick(func(*Cx, int, string) {})
+			})
+			h := NewHeadless(v, HeadlessOptions{Width: 340, Height: 180, LayoutDirection: dir, verifyIncremental: true})
+			defer h.Close()
+
+			var pin *tablePinLayout
+			var contentBox Rect
+			var scrollX float32
+			h.do(func() {
+				tbl := h.w.presented.byID.get("t")
+				hdr := h.w.presented.byID.get("t/header")
+				pin = h.w.presented.tablePins[hdr.nodeBuild]
+				contentBox = tbl.contentBox()
+				scrollX = tbl.scroll.X
+			})
+			if pin == nil || pin.suspended {
+				t.Fatalf("at outer width=276 (content=240), expected active pins, got %+v", pin)
+			}
+			wantCenterX := contentBox.X + colW + scrollX
+			if !near(pin.centerClip.X, wantCenterX) || !near(pin.centerClip.Width, colW) {
+				t.Fatalf("centerClip = %v, want x=%v w=%v (contentBox=%v)", pin.centerClip, wantCenterX, colW, contentBox)
+			}
+
+			// Focusing a hidden middle column must reveal it strictly within contentBox minus pinned widths.
+			h.Focus("t/rows/item0/c3")
+			h.do(func() { h.w.produceFrame(true) })
+			c3 := pinnedWindowBounds(t, h, "t/rows/item0/c3")
+			bandLeft, bandRight := contentBox.X+colW, contentBox.X+contentBox.Width-colW
+			if c3.X < bandLeft-0.5 || c3.X+c3.Width > bandRight+0.5 {
+				t.Fatalf("focused c3 %v not inside padded unpinned band [%v, %v]", c3, bandLeft, bandRight)
+			}
+
+			// Shrinking outer width by 1px drops content width to 239 and suspends pinning.
+			update(h, v, func() { width = 275 })
+			h.do(func() {
+				hdr := h.w.presented.byID.get("t/header")
+				pin = h.w.presented.tablePins[hdr.nodeBuild]
+			})
+			if pin == nil || !pin.suspended {
+				t.Fatalf("at outer width=275 (content=239), expected suspended pins, got %+v", pin)
+			}
+			noErrors(t, h)
+		})
+	}
+}
+
+func TestTablePinnedOuterScaleEffect(t *testing.T) {
+	h := NewHeadless(newView(func(*Cx) Element {
+		return Div().SizeFull().ScaleEffect(0.5).Child(
+			Table("t", Slice(multiColRows(4), tableKey),
+				TextCol("id", "ID", func(tableRow) string { return "" }).Width(80).Pin(ColumnPinStart),
+				TextCol("c1", "C1", func(r tableRow) string { return "one-" + r.name }).Width(100),
+				TextCol("c2", "C2", func(r tableRow) string { return "two-" + r.name }).Width(100),
+				TextCol("c3", "C3", func(r tableRow) string { return "three-" + r.name }).Width(100),
+				TextCol("act", "Act", func(tableRow) string { return "" }).Width(80).Pin(ColumnPinEnd),
+			).Width(280).Height(160).RowHeight(24),
+		)
+	}), HeadlessOptions{Width: 420, Height: 260, verifyIncremental: true})
+	defer h.Close()
+
+	for _, sx := range []float32{0, 60, 120, 200} {
+		scrollTableX(t, h, sx)
+		noErrors(t, h)
+	}
+}
+
+func TestTablePinnedNestedReveal(t *testing.T) {
+	h := NewHeadless(newView(func(*Cx) Element {
+		return Table("outer", Slice([]tableRow{{name: "r0", size: 1}}, tableKey),
+			TextCol("oid", "OID", func(r tableRow) string { return r.name }).Width(80).Pin(ColumnPinStart),
+			TextCol("o1", "O1", func(r tableRow) string { return "pad" }).Width(160),
+			Col("nested", "Nested", func(_ *Cx, _ tableRow, _ int) Element {
+				return Table("inner", Slice([]tableRow{{name: "i0", size: 1}}, tableKey),
+					TextCol("iid", "IID", func(r tableRow) string { return r.name }).Width(60).Pin(ColumnPinStart),
+					TextCol("i1", "I1", func(r tableRow) string { return "val" }).Width(120),
+					TextCol("iend", "IEND", func(r tableRow) string { return "end" }).Width(60).Pin(ColumnPinEnd),
+				).Width(200).Height(60).RowHeight(24).OnCellClick(func(*Cx, int, string) {})
+			}).Width(220),
+			TextCol("oend", "OEND", func(r tableRow) string { return "end" }).Width(80).Pin(ColumnPinEnd),
+		).Width(280).Height(120).RowHeight(72)
+	}), HeadlessOptions{Width: 320, Height: 160, verifyIncremental: true})
+	defer h.Close()
+
+	// Focusing the inner table's pinned cell must still scroll the outer table
+	// horizontally to reveal the outer table's center column.
+	var beforeX float32
+	h.do(func() { beforeX = h.w.states["outer"].scroll.X })
+	h.Focus("outer/rows/r0/nested/inner/rows/i0/iid")
+	h.do(func() { h.w.produceFrame(true) })
+	var afterX float32
+	h.do(func() { afterX = h.w.states["outer"].scroll.X })
+	if afterX <= beforeX {
+		t.Fatalf("outer table did not scroll to reveal nested pinned cell: before=%v after=%v", beforeX, afterX)
+	}
+	noErrors(t, h)
 }

@@ -64,13 +64,7 @@ func normalizeColumnPin(pin ColumnPin) ColumnPin {
 }
 
 func (l *tableColumnLayout[T]) pinOf(colID string) ColumnPin {
-	if l.pins != nil {
-		return normalizeColumnPin(l.pins[colID])
-	}
-	if c := l.byID[colID]; c != nil {
-		return normalizeColumnPin(c.pin)
-	}
-	return ColumnPinNone
+	return pinForID(l.pins, colID)
 }
 
 func (e *tableColumnEngine[T]) hasDefaultPins() bool {

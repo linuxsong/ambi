@@ -179,9 +179,9 @@ func (b *builder) computeTablePinLayout(table, header *node) *tablePinLayout {
 	for i := len(kids) - endCount; i < len(kids); i++ {
 		endW += b.tree.Layout(kids[i].lid).Size.Width
 	}
-	pb := table.paddingBox()
+	cb := table.contentBox()
 	k := table.zoom
-	vpW := pb.Width / k
+	vpW := cb.Width / k
 	rtl := header.ts.layoutDirection == LayoutDirectionRightToLeft
 	sx, minSX, maxSX := table.scroll.X, table.scrollMin.X, table.scrollMax.X
 	hasOverflow := maxSX-minSX > 0.001
@@ -216,9 +216,9 @@ func (b *builder) computeTablePinLayout(table, header *node) *tablePinLayout {
 		pin.showStartEdge = startCount > 0 && sx > minSX+0.01
 		pin.showEndEdge = endCount > 0 && sx < maxSX-0.01
 	}
-	left := pb.X + leftInset
-	right := pb.X + pb.Width - rightInset
-	pin.centerClip = Rect{X: left + sx*k, Y: pb.Y, Width: max(0, right-left), Height: pb.Height}
+	left := cb.X + leftInset
+	right := cb.X + cb.Width - rightInset
+	pin.centerClip = Rect{X: left + sx*k, Y: cb.Y + table.scroll.Y*k, Width: max(0, right-left), Height: cb.Height}
 	return pin
 }
 
@@ -333,14 +333,18 @@ func (f *frame) tablePinRevealInsets(table, target *node) (leftInset, rightInset
 		return 0, 0, false
 	}
 	for c := target; c != nil && c != table; c = f.parent(c) {
-		if c.stickyPinMode() != ColumnPinNone {
+		if c.stickyPinMode() == ColumnPinNone {
+			continue
+		}
+		if p := f.parent(c); p != nil && f.tablePins[p.nodeBuild] == pin {
 			return 0, 0, true
 		}
 	}
+	padL, padR := table.style.padding[3], table.style.padding[1]
 	if pin.rtl {
-		return pin.endW, pin.startW, false
+		return padL + pin.endW, padR + pin.startW, false
 	}
-	return pin.startW, pin.endW, false
+	return padL + pin.startW, padR + pin.endW, false
 }
 
 func (b *builder) effectiveNodeBg(n *node) Color {
@@ -475,7 +479,7 @@ func (b *builder) paintPinnedChildren(sc *scene.Scene, n *node, pin *tablePinLay
 			if !b.uncull && !(slow && c.order&orderForced != 0) && !passClip.overlaps(c.ink) {
 				continue
 			}
-			if pass != tablePinPassCenter && !b.uncull {
+			if pass != tablePinPassCenter {
 				if !baseReady {
 					baseBg = b.resolvePinnedRowBg(n, pin)
 					baseReady = true
@@ -511,9 +515,20 @@ func (b *builder) checkPinnedCulled(sc *scene.Scene, n *node, pin *tablePinLayou
 	var mismatch bool
 	pin.visitPasses(len(kids), false, func(pass tablePinPass, lo, hi int) bool {
 		passClip := outerClip
+		var clipMark scene.Mark
+		pushed := false
 		if pass == tablePinPassCenter {
-			passClip = intersectClipExtent(outerClip, pin.centerClip)
+			clipMark = sc.Mark()
+			sc.PushClip(b.phys(pin.centerClip))
+			pushed = true
+			passClip = b.cullRect(sc)
 		}
+		defer func() {
+			if pushed {
+				sc.PopClip()
+				sc.Rewind(clipMark)
+			}
+		}()
 		for i := lo; i < hi; i++ {
 			c := kids[i]
 			if c.order&orderForced != 0 || passClip.overlaps(c.ink) {
@@ -526,13 +541,7 @@ func (b *builder) checkPinnedCulled(sc *scene.Scene, n *node, pin *tablePinLayou
 				continue
 			}
 			m := sc.Mark()
-			if pass == tablePinPassCenter {
-				sc.PushClip(b.phys(pin.centerClip))
-			}
 			b.verifyCulledChild(sc, c, opacity)
-			if pass == tablePinPassCenter {
-				sc.PopClip()
-			}
 			if sc.Drawn(m.Pos()) {
 				b.errorf("incremental verification: paint of %s: culled child %d (%s) paints", describeNode(n), i, describeNode(c))
 			}
@@ -543,22 +552,6 @@ func (b *builder) checkPinnedCulled(sc *scene.Scene, n *node, pin *tablePinLayou
 	if !mismatch && listed && j != len(painted) {
 		b.errorf("incremental verification: paint of %s: %d children painted, %d expected", describeNode(n), len(painted), j)
 	}
-}
-
-func intersectClipExtent(outer hitExtent, r Rect) hitExtent {
-	if r.Empty() || outer.empty() {
-		return noInk
-	}
-	e := hitExtent{
-		x0: max(outer.x0, r.X),
-		y0: max(outer.y0, r.Y),
-		x1: min(outer.x1, r.X+r.Width),
-		y1: min(outer.y1, r.Y+r.Height),
-	}
-	if e.x0 > e.x1 || e.y0 > e.y1 {
-		return noInk
-	}
-	return e
 }
 
 func hitPinnedChildren(n *node, pin *tablePinLayout, q Point, tablePins map[*nodeBuild]*tablePinLayout, timer metricsHitTimer) *node {

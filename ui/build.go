@@ -2358,9 +2358,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 			b.appendStaticToolbarOverflowButton(n, owner, n.scope, n.ts, n.disabled, staticOverflow)
 		}
 	}
-	switch n.role {
-	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
-		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+	if isLabelTextControlRole(n.role) {
 		markLabelText(n)
 	}
 	if (d.preset == divPresetSectionHeader || d.preset == divPresetListSectionHeader) &&
@@ -2416,6 +2414,18 @@ func (b *builder) setPrivate(n *node, own bool) {
 	if p := b.f.parent(n); own || p != nil && p.private {
 		n.private = true
 		b.markPrivate()
+	}
+}
+
+// isLabelTextControlRole reports whether role marks descendant text as its label
+// rather than independent static text nodes.
+func isLabelTextControlRole(role Role) bool {
+	switch role {
+	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleGridCell, RoleColumnHeader, RoleTab,
+		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -2794,49 +2804,39 @@ func (b *builder) buildListItemRow(n *node, rowID, key string, i, setIdx, option
 		a.collection = spec // an inert row can be shared across frames
 	}
 	if t := spec.tree; t != nil {
-		r := t.rows[i]
-		row.role, a.level = RoleTreeItem, r.level
-		if r.branch {
-			row.Expanded(r.open)
-			a.expandable = t.expand != nil
-		}
+		applyTreeRowSemantics(row, a, t, i)
 	}
-	if rowDisabled || (!spec.selectable && spec.activate == nil) {
+	if rowDisabled {
 		return row
 	}
-	if spec.selectable {
-		highlighted := customStyle && spec.popup.hasActiveRow && i == spec.popup.activeRow
-		if highlighted {
-			row.Background(b.th.SurfaceHover)
-		} else if customStyle || !selected {
-			hoverBg := b.th.SurfaceHover
-			row.HoverStyle(func(s *Style) { s.Background(hoverBg) })
-		}
-	}
-	row.selectRow = spec.selectable
-	row.OnClick(func(cx *Cx) {
-		if !spec.popupMode {
-			cx.Focus(spec.id)
-		}
-		s := spec.liveInput()
-		at := s.indexOf(key, i)
-		if !s.isSelectableRow(at) {
-			return
-		}
-		if s.popup != nil && s.popup.onSelect != nil {
-			s.commitRowSelect(cx, at, true)
-			return
-		}
-		s.click(cx, at)
-	})
-	if spec.activate != nil {
-		row.OnDoubleClick(func(cx *Cx) {
-			s := spec.liveInput()
-			if at := s.indexOf(key, i); s.isSelectableRow(at) {
-				s.activate(cx, at)
+	if spec.selectable || spec.activate != nil {
+		if spec.selectable {
+			highlighted := customStyle && spec.popup.hasActiveRow && i == spec.popup.activeRow
+			if highlighted {
+				row.Background(b.th.SurfaceHover)
+			} else if customStyle || !selected {
+				hoverBg := b.th.SurfaceHover
+				row.HoverStyle(func(s *Style) { s.Background(hoverBg) })
 			}
+		}
+		row.selectRow = spec.selectable
+		row.OnClick(func(cx *Cx) {
+			if !spec.popupMode {
+				cx.Focus(spec.id)
+			}
+			s := spec.liveInput()
+			at := s.indexOf(key, i)
+			if !s.isSelectableRow(at) {
+				return
+			}
+			if s.popup != nil && s.popup.onSelect != nil {
+				s.commitRowSelect(cx, at, true)
+				return
+			}
+			s.click(cx, at)
 		})
 	}
+	attachListRowDoubleClick(row, spec, key, i)
 	return row
 }
 

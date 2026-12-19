@@ -63,6 +63,7 @@ var targets = []struct{ name, typeParams string }{
 	{"GridViewElement", "T"},
 	{"TableElement", "T"},
 	{"TreeElement", "T"},
+	{"TreeTableElement", "T"},
 }
 
 // stateMethods are the state refinement setters added to every target.

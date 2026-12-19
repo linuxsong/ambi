@@ -23,6 +23,16 @@ type treeNode struct {
 	children []*treeNode
 }
 
+type treeTableEntry struct {
+	key      string
+	name     string
+	kind     string
+	size     int
+	modified string
+	owner    string
+	children []*treeTableEntry
+}
+
 type printTile struct {
 	name  string
 	image *ui.ImageData
@@ -68,6 +78,10 @@ type collectionsPage struct {
 	roots     []*treeNode
 	expanded  map[string]bool
 	treeSel   ui.Selection
+	ttRoots   []*treeTableEntry
+	ttOpen    map[string]bool
+	ttSel     ui.Selection
+	ttSorts   []ui.TableSort
 	prints    []printTile
 	printSel  ui.Selection
 	printGrid ui.Ref
@@ -96,7 +110,29 @@ func newCollectionsPage() *collectionsPage {
 			leaf("go.mod"), leaf("README.md"),
 		},
 		expanded: map[string]bool{"docs": true},
-		status:   "Double-click or press Enter to open an item.",
+		ttRoots: []*treeTableEntry{
+			{
+				key: "core", name: "core", kind: "Folder", size: 420, modified: "2026-12-18", owner: "platform",
+				children: []*treeTableEntry{
+					{key: "core-layout", name: "layout.go", kind: "Go", size: 120, modified: "2026-12-18", owner: "platform"},
+					{key: "core-paint", name: "paint.go", kind: "Go", size: 185, modified: "2026-12-17", owner: "graphics"},
+					{key: "core-tree", name: "treetable.go", kind: "Go", size: 115, modified: "2026-12-19", owner: "widgets"},
+				},
+			},
+			{
+				key: "docs-dir", name: "docs", kind: "Folder", size: 96, modified: "2026-12-15", owner: "docs",
+				children: []*treeTableEntry{
+					{key: "docs-guide", name: "GUIDE.md", kind: "Markdown", size: 64, modified: "2026-12-14", owner: "docs"},
+					{key: "docs-notes", name: "NOTES.md", kind: "Markdown", size: 32, modified: "2026-12-15", owner: "docs"},
+				},
+			},
+			{key: "mod-file", name: "go.mod", kind: "Module", size: 4, modified: "2026-12-10", owner: "build"},
+		},
+		ttOpen: map[string]bool{"core": true},
+		ttSorts: []ui.TableSort{
+			{ColumnID: "name"},
+		},
+		status: "Double-click or press Enter to open an item.",
 	}
 }
 
@@ -161,6 +197,22 @@ func (p *collectionsPage) Render(cx *ui.Cx) ui.Element {
 		Selection(&p.treeSel).Typeahead(func(n *treeNode) string { return n.name }).
 		OnActivate(func(cx *ui.Cx, key string) { p.status = "Opened " + key })
 
+	ttModel := ui.TreeOf(p.ttRoots, func(e *treeTableEntry) string { return e.key }, func(e *treeTableEntry) []*treeTableEntry { return e.children })
+	treeFiles := ui.TreeTable("tree-files", ttModel,
+		ui.TextCol("name", "Name", func(e *treeTableEntry) string { return e.name }).MinWidth(160).Pin(ui.ColumnPinStart).Sortable(),
+		ui.TextCol("kind", "Kind", func(e *treeTableEntry) string { return e.kind }).Width(90).Sortable(),
+		ui.TextCol("size", "Size", func(e *treeTableEntry) string { return fmt.Sprintf("%d KB", e.size) }).Align(ui.End).Width(84).Sortable(),
+		ui.TextCol("modified", "Modified", func(e *treeTableEntry) string { return e.modified }).Width(110).Sortable(),
+		ui.TextCol("owner", "Owner", func(e *treeTableEntry) string { return e.owner }).Width(96).Pin(ui.ColumnPinEnd)).
+		Label("Project tree table").RowHeight(28).Height(220).
+		Border(1, th.Border).Radius(8).Background(th.Background).
+		Expanded(func(key string) bool { return p.ttOpen[key] }).
+		OnExpand(func(_ *ui.Cx, key string, open bool) { p.ttOpen[key] = open }).
+		Selection(&p.ttSel).Typeahead(func(e *treeTableEntry) string { return e.name }).
+		Sort(p.ttSorts...).OnSort(func(_ *ui.Cx, next []ui.TableSort) { p.ttSorts = next }).
+		ReorderableColumns(true).ColumnMenu(true).
+		OnActivate(func(_ *ui.Cx, key string) { p.status = "Opened " + key })
+
 	printName := func(p printTile) string { return p.name }
 	prints := ui.GridView("prints", ui.Slice(p.prints, printName), func(cx *ui.Cx, tile printTile, _ int) ui.Element {
 		return ui.Div().Column().Padding(4).Gap(2).
@@ -192,7 +244,9 @@ func (p *collectionsPage) Render(cx *ui.Cx) ui.Element {
 			muted("keys", fmt.Sprintf("Click selects a row, %[1]s-click adds or removes one, Shift-click and Shift-arrows select a range, "+
 				"Space toggles the row with the focus ring, %[1]s-A selects all. Right-click a fruit or a file, or press Shift-F10, for its menu.",
 				modName())),
-			ui.Text(p.status).ID("status")))
+			ui.Text(p.status).ID("status"))).
+		Child(card("TreeTable", treeFiles, muted("tree-files-status", summary(&p.ttSel)),
+			muted("tree-files-help", "Pinned Name/Owner columns, Shift-click multi-sort, Alt+Left/Right reorder, and right-click header menu.")))
 }
 
 // menuTargets returns the keys a row's context menu acts on: the selection

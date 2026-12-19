@@ -155,3 +155,38 @@ func TestLandscapePrintGrid(t *testing.T) {
 	}
 
 }
+
+func TestGalleryTreeTable(t *testing.T) {
+	page := newCollectionsPage()
+	w := ui.NewHeadless(page, ui.HeadlessOptions{Width: 720, Height: 1700})
+	defer w.Close()
+	const tt = "collections/tree-files"
+	root := w.Find(tt)
+	if root == nil || root.Role != string(ui.RoleTreeGrid) || !root.Multiselectable {
+		t.Fatalf("tree-files root = %+v, want multiselectable treegrid", root)
+	}
+	if err := w.Click(tt + "/rows/docs-dir/name/disclosure"); err != nil {
+		t.Fatal(err)
+	}
+	if w.Find(tt+"/rows/docs-guide") == nil {
+		t.Fatal("docs-dir did not expand")
+	}
+	if err := w.ClickWith(tt+"/header/size", ui.ModShift); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.Find(tt + "/header/size").SortDirection; got != "ascending" {
+		t.Fatalf("size SortDirection = %q, want ascending", got)
+	}
+	if err := w.Click(tt + "/header/kind"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Press("shift-f10"); err != nil {
+		t.Fatal(err)
+	}
+	if w.Find(tt+"/header/kind/menu/col-kind") == nil {
+		t.Fatal("missing column visibility menu item for kind")
+	}
+	if errs := w.Errors(); len(errs) > 0 {
+		t.Fatal(errs)
+	}
+}

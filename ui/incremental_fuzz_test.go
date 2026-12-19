@@ -668,6 +668,15 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			})
 		}
 	})
+	t.Run("treetable", func(t *testing.T) {
+		t.Parallel()
+		for _, seed := range append([]int64{2026121902}, extraIncrementalSeeds(t)...) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				testIncrementalTreeTableWithSteps(t, seed, steps)
+			})
+		}
+	})
 }
 
 type threadedRandomStats struct {

@@ -305,16 +305,12 @@ func (s *semBuilder) compute(n *node, depth int, key string) *semOut {
 	default:
 		spliced := n.role == RoleNone && (n.id == "" || n.attrs != nil && n.attrs.exposure == semanticChildrenOnly)
 		scope, uncached := s.labelScope, s.uncached
-		switch n.role {
-		case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
-			RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		if isLabelTextControlRole(n.role) {
 			s.labelScope = semLabelControl
-		default:
-			if scope == semLabelControl && semanticLabelBoundary(n) {
-				// A memoized descendant can move across this boundary without
-				// its labelText bit changing. Keep its cached label output intact.
-				s.labelScope, s.uncached = semLabelBody, true
-			}
+		} else if scope == semLabelControl && semanticLabelBoundary(n) {
+			// A memoized descendant can move across this boundary without
+			// its labelText bit changing. Keep its cached label output intact.
+			s.labelScope, s.uncached = semLabelBody, true
 		}
 		var only *semOut
 		switch {
@@ -556,6 +552,9 @@ func (s *semBuilder) control(n *node) *agent.Node {
 		sn.Disabled = sn.Disabled || a.unavailable
 		if g := a.grid; g != nil {
 			sn.RowCount, sn.ColumnCount, sn.RowIndex, sn.ColumnIndex = g.rowCount, g.columnCount, g.rowIndex, g.columnIndex
+		}
+		if role == RoleTreeGrid && a.multi {
+			sn.Multiselectable = true
 		}
 		if a.row {
 			i := a.index
@@ -1064,7 +1063,16 @@ func activeCollectionDescendant(l *listSpec, kids []semEntry) string {
 	if l.multi != nil {
 		target = l.cursorRow
 	}
-	if target >= 0 {
+	if target >= 0 && target < l.n {
+		if l.tree != nil && l.tree.gridRows {
+			wantID := joinID(l.id, l.key(target))
+			for _, k := range kids {
+				if k.n.ID == wantID {
+					return k.n.ID
+				}
+			}
+			return ""
+		}
 		want := l.itemIndex(target)
 		if want < 0 {
 			return ""

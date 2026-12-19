@@ -321,6 +321,7 @@ func TestTextRoleStylegenSkipMatrix(t *testing.T) {
 		&GridViewElement[int]{},
 		&TableElement[int]{},
 		&TreeElement[int]{},
+		&TreeTableElement[int]{},
 		&SplitElement{},
 		&ImageElement{},
 		&IconElement{},

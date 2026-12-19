@@ -154,13 +154,16 @@ func (t *TreeElement[T]) Label(label string) *TreeElement[T] {
 // treeSpec is a Tree's part of its rows List: where the visible rows are
 // in the hierarchy (D1045).
 type treeSpec struct {
-	rows   []treeInfo
-	expand func(cx *Cx, i int, open bool) // OnExpand; nil without
+	rows                []treeInfo
+	expand              func(cx *Cx, i int, open bool) // OnExpand; nil without
+	gridRows            bool                           // TreeTable: keep RoleRow and sibling positions
+	expandOnDoubleClick bool                           // toggle branches on double click
 }
 
 type treeInfo struct {
-	level, parent int  // depth from 1; the parent's row, -1 for a top-level item
-	branch, open  bool // has children; expanded
+	level, parent      int32 // depth from 1; the parent's row, -1 for a top-level item
+	setIndex, setCount int32 // zero-based sibling index and sibling group size
+	branch, open       bool  // has children; expanded
 }
 
 type treeRow[T any] struct {
@@ -179,7 +182,7 @@ func (t *TreeElement[T]) lowerList(b *builder, scope string) *DivElement {
 	if prev := b.w.presentedNode(joinID(scope, t.id)); prev != nil && prev.list != nil && prev.list.tree != nil {
 		hint = prev.list.n
 	}
-	rows, info, selected := t.flatten(hint)
+	rows, info, selected := flattenTree(t.model, t.expanded, t.selected, hint)
 	spec := &treeSpec{rows: info}
 	if onExpand := t.onExpand; onExpand != nil {
 		spec.expand = func(cx *Cx, i int, open bool) { onExpand(cx, rows[i].key, open) }
@@ -223,10 +226,9 @@ func (t *TreeElement[T]) lowerList(b *builder, scope string) *DivElement {
 	return l.lowerList(b, scope)
 }
 
-// flatten writes each visible item and its hierarchy metadata directly
+// flattenTree writes each visible item and its hierarchy metadata directly
 // to their final slices, reserving space for a whole sibling group.
-func (t *TreeElement[T]) flatten(hint int) ([]treeRow[T], []treeInfo, int) {
-	m, expanded := t.model, t.expanded
+func flattenTree[T any](m TreeModel[T], expanded func(string) bool, selectedKey string, hint int) ([]treeRow[T], []treeInfo, int) {
 	if m == nil {
 		return nil, nil, -1
 	}
@@ -239,11 +241,15 @@ func (t *TreeElement[T]) flatten(hint int) ([]treeRow[T], []treeInfo, int) {
 	walk = func(items []T, level, parent int) {
 		rows = slices.Grow(rows, len(items))
 		info = slices.Grow(info, len(items))
-		for _, item := range items {
+		for idx, item := range items {
 			key := m.Key(item)
-			r := treeInfo{level: level, parent: parent, branch: m.HasChildren(item)}
+			r := treeInfo{
+				level: int32(level), parent: int32(parent),
+				setIndex: int32(idx), setCount: int32(len(items)),
+				branch: m.HasChildren(item),
+			}
 			r.open = r.branch && expanded != nil && expanded(key)
-			if t.selected != "" && key == t.selected {
+			if selectedKey != "" && key == selectedKey {
 				selected = len(rows)
 			}
 			rows = append(rows, treeRow[T]{item, key})
@@ -285,7 +291,7 @@ func (s *listSpec) treeKey(cx *Cx, e KeyEvent, cur int) bool {
 			t.expand(cx, cur, true)
 		}
 	case key == KeyRight && r.open:
-		if cur+1 < len(t.rows) && t.rows[cur+1].parent == cur {
+		if cur+1 < len(t.rows) && t.rows[cur+1].parent == int32(cur) {
 			s.moveTo(cx, cur+1, pickOnly)
 		}
 	case key == KeyLeft && r.open:
@@ -293,7 +299,40 @@ func (s *listSpec) treeKey(cx *Cx, e KeyEvent, cur int) bool {
 			t.expand(cx, cur, false)
 		}
 	case key == KeyLeft && r.parent >= 0:
-		s.moveTo(cx, r.parent, pickOnly)
+		s.moveTo(cx, int(r.parent), pickOnly)
 	}
 	return true
+}
+
+func (s *listSpec) toggleTreeBranch(cx *Cx, rowKey string, hint int) bool {
+	if s == nil {
+		return false
+	}
+	live := s.liveInput()
+	at := live.indexOf(rowKey, hint)
+	if at < 0 || live.isHeaderRow(at) || live.tree == nil || live.tree.expand == nil ||
+		at >= len(live.tree.rows) || !live.tree.rows[at].branch {
+		return false
+	}
+	live.tree.expand(cx, at, !live.tree.rows[at].open)
+	return true
+}
+
+func (s *listSpec) doubleClickRow(cx *Cx, rowKey string, hint int) {
+	if s == nil {
+		return
+	}
+	live := s.liveInput()
+	at := live.indexOf(rowKey, hint)
+	if !live.isSelectableRow(at) {
+		return
+	}
+	if live.tree != nil && live.tree.expandOnDoubleClick && live.tree.expand != nil &&
+		at < len(live.tree.rows) && live.tree.rows[at].branch {
+		live.tree.expand(cx, at, !live.tree.rows[at].open)
+		return
+	}
+	if live.activate != nil {
+		live.activate(cx, at)
+	}
 }

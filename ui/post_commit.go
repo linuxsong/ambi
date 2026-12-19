@@ -485,7 +485,7 @@ func (w *windowRuntime) dispatchPostCommitTextChange(ev postCommitEvent) {
 	if ev.onText != nil {
 		ev.onText(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.text)
 	}
-	if w.closed || ev.ed == nil {
+	if w.closed {
 		return
 	}
 	target := ev.layer
@@ -494,7 +494,10 @@ func (w *windowRuntime) dispatchPostCommitTextChange(ev postCommitEvent) {
 			target = cur
 		}
 	}
-	if target == nil {
+	if ev.ed == nil || target == nil {
+		if ev.afterEvent {
+			w.afterHandler(ev.owner, causeEvent, ev.id)
+		}
 		return
 	}
 	w.refreshField(target, causeEvent)

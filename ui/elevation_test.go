@@ -114,7 +114,7 @@ func TestElevationStylegenLeafExclusionAndShadowPreserved(t *testing.T) {
 		{"DialogElement", reflect.TypeFor[*DialogElement]()},
 		{"PopoverElement", reflect.TypeFor[*PopoverElement]()},
 		{"SheetElement", reflect.TypeFor[*SheetElement]()},
-		{"SelectElement", reflect.TypeFor[*SelectElement]()},
+		{"SelectElement[string]", reflect.TypeFor[*SelectElement[string]]()},
 	}
 	for _, tc := range included {
 		if _, ok := tc.typ.MethodByName("Elevation"); !ok {

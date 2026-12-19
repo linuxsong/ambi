@@ -736,8 +736,8 @@ func (h *platformHandler) axActionBody(id, action string) {
 
 // selectFromAX moves the collection cursor and applies a requested selection.
 func (w *windowRuntime) selectFromAX(n *node, selected bool) {
-	list, index := n.liveCollectionItem()
-	if list == nil || !list.selectable || index < 0 || !selected && list.multi == nil {
+	list, index, status := n.liveCollectionItemState()
+	if status != collectionItemOK || list == nil || !list.selectable || !selected && list.multi == nil {
 		return
 	}
 	cx := w.nodeContext(n)
@@ -745,30 +745,34 @@ func (w *windowRuntime) selectFromAX(n *node, selected bool) {
 		if !list.gridPick(cx, index, n.gridItemKey(), pickMove, true) {
 			return
 		}
-		list, index = n.liveCollectionItem()
+		list, index, status = n.liveCollectionItemState()
 	} else {
 		if !list.popupMode {
 			if !w.setFocus(list.id, true) {
 				return
 			}
-			list, index = n.liveCollectionItem()
+			list, index, status = n.liveCollectionItemState()
 		}
-		if list == nil || !list.selectable || index < 0 || list.isHeaderRow(index) {
+		if status != collectionItemOK || list == nil || !list.selectable {
 			return
 		}
 		if list.multi == nil {
-			list.moveTo(cx, index, pickOnly)
+			if list.popup != nil && list.popup.onSelect != nil {
+				list.commitRowSelect(cx, index, selected)
+			} else {
+				list.moveTo(cx, index, pickOnly)
+			}
 			w.afterHandler(n.owner, causeEvent, n.id)
 			return
 		}
 		list.moveTo(cx, index, pickMove)
-		list, index = n.liveCollectionItem()
+		list, index, status = n.liveCollectionItemState()
 	}
-	if list == nil || !list.selectable || index < 0 || list.isHeaderRow(index) {
+	if status != collectionItemOK || list == nil || !list.selectable {
 		return
 	}
 	if list.multi == nil {
-		list.sel(cx, list, index)
+		list.commitRowSelect(cx, index, selected)
 		w.afterHandler(n.owner, causeEvent, n.id)
 		return
 	}

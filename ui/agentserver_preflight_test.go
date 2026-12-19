@@ -20,7 +20,7 @@ func TestAgentValuePreflightBeforeDismiss(t *testing.T) {
 			TextField("text", text).OnChange(func(_ *Cx, v string) { text = v; changes++ }),
 			NumberField("number", 3).OnChange(func(*Cx, float64) { changes++ }),
 			Slider("slider", 3, 0, 10).OnChange(func(*Cx, float32) { changes++ }),
-			Select("choice", []string{"A"}, 0).OnChange(func(*Cx, int) { changes++ }),
+			SelectStrings("choice", []string{"A"}).SelectedKey("A").OnSelect(func(*Cx, string, string) { changes++ }),
 		)
 	}))
 	h.Focus("trigger")

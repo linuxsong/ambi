@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 
@@ -138,7 +139,11 @@ func (p *motionPage) controls() ui.Element {
 		ui.Div().Row().FlexWrap().Gap(8).Child(
 			ui.Button("tooltip", "Hover for a tip").Tooltip("This tip fades in and out."),
 			ui.Button("menu", "Fruit menu").Menu(items...),
-			ui.Select("select", fruit, p.selectedFruit).OnChange(func(_ *ui.Cx, index int) { p.selectedFruit = index }),
+			ui.SelectStrings("select", fruit).SelectedKey(fruit[p.selectedFruit]).OnSelect(func(_ *ui.Cx, _ string, item string) {
+				if i := slices.Index(fruit, item); i >= 0 {
+					p.selectedFruit = i
+				}
+			}),
 			ui.Button("open", "Open dialog").OnClick(func(*ui.Cx) { p.controlDialog = true }),
 		),
 	)

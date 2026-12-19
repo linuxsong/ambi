@@ -34,7 +34,7 @@ func TestStyleAndTextStyleExactLayout(t *testing.T) {
 		{"textStyle", unsafe.Sizeof(textStyle{}), 48},
 		{"DivElement", unsafe.Sizeof(DivElement{}), 992},
 		{"TextElement", unsafe.Sizeof(TextElement{}), 600},
-		{"SelectElement", unsafe.Sizeof(SelectElement{}), 600},
+		{"SelectElement[string]", unsafe.Sizeof(SelectElement[string]{}), 600},
 		{"CheckboxElement", unsafe.Sizeof(CheckboxElement{}), 592},
 		{"ButtonElement", unsafe.Sizeof(ButtonElement{}), 632},
 		{"ImageElement", unsafe.Sizeof(ImageElement{}), 560},

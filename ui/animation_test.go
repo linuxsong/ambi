@@ -1159,13 +1159,13 @@ func TestBuiltinPopupsEnter(t *testing.T) {
 	})
 	t.Run("select", func(t *testing.T) {
 		v := newView(func(cx *Cx) Element {
-			return Div().ID("root").Column().Child(Select("fruit", []string{"Apple", "Banana", "Cherry"}, 0))
+			return Div().ID("root").Column().Child(SelectStrings("fruit", []string{"Apple", "Banana", "Cherry"}).SelectedKey("Apple"))
 		})
 		h := NewHeadless(v, HeadlessOptions{Width: 600, Height: 400, ManualClock: true, verifyIncremental: true})
 		defer h.Close()
 		must(t, h.Click("root/fruit"))
 		noErrors(t, h)
-		if h.Find("root/fruit/options/opt1") == nil {
+		if h.Find("root/fruit/options") == nil || len(h.Find("root/fruit/options").Children) != 3 {
 			t.Fatal("the select did not open")
 		}
 		h.Advance(50 * time.Millisecond)

@@ -471,16 +471,16 @@ func TestTextRoleCompositeControlsAndSlots(t *testing.T) {
 		v := newView(func(cx *Cx) Element {
 			return Div().ID("root").Column().SizeFull().Padding(10).Gap(6).Child(
 				Div().TextRole(TextRoleDisplay).Column().Gap(4).Child(
-					Select("selIso", []string{"OptOne", "OptTwo"}, 0),
+					SelectStrings("selIso", []string{"OptOne", "OptTwo"}).SelectedKey("OptOne"),
 					Combobox("cbIso", "Hi", []string{"Hi", "Hello"}),
 					Radio("soloRadio", 1).Text("SoloRadio"),
 					RadioGroup("rgIso", 1).Child(Radio("inIso", 1).Text("InIso")),
 					ColorPicker("cp", RGB(0xff4020)).Format(ColorFormatRGB),
 					ColorField("cf", RGB(0x0080ff)).Format(ColorFormatRGB).TextRole(TextRoleTitle),
 				),
-				Select("selRole", []string{"Alpha", "Beta"}, 1).TextRole(TextRoleTitle).Searchable(),
-				Select("selCustom", []string{"CustomItem"}, 0).TextRole(TextRoleTitle).OptionContent(func(cx *Cx, i int, st OptionState) Element {
-					return Div().Child(Text(fmt.Sprintf("CustomSlot-%d", i)))
+				SelectStrings("selRole", []string{"Alpha", "Beta"}).SelectedKey("Beta").TextRole(TextRoleTitle).Searchable(),
+				SelectStrings("selCustom", []string{"CustomItem"}).SelectedKey("CustomItem").TextRole(TextRoleTitle).OptionContent(func(cx *Cx, item string, st OptionState) Element {
+					return Div().Child(Text("CustomSlot-" + item))
 				}),
 				Combobox("cbRole", cbVal, []string{"Hi", "Hello"}).OnChange(func(_ *Cx, s string) { cbVal = s }).TextRole(TextRoleTitle),
 				RadioGroup("rgRole", 1).TextRole(TextRoleTitle).Child(
@@ -548,7 +548,7 @@ func TestTextRoleCompositeControlsAndSlots(t *testing.T) {
 		// Open custom OptionContent Select popup: selected row keeps Bold preference without forcing TextRoleBody onto OptionContent.
 		must(t, h.Click("root/selCustom"))
 		h.do(func() {
-			cust := findTextExact(h.w.presented.root, "CustomSlot-0")
+			cust := findTextExact(h.w.presented.root, "CustomSlot-CustomItem")
 			if cust == nil {
 				t.Fatal("custom Select OptionContent row not mounted")
 			}

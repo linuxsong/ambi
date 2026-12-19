@@ -29,25 +29,28 @@ func (w *windowRuntime) focusSemantic(n *node) error {
 			}
 		}
 	}
-	switch l, i := n.liveCollectionItem(); {
+	switch l, i, status := n.liveCollectionItemState(); {
 	case l != nil && l.grid != nil:
-		if i < 0 {
-			return errGridItemGone
+		if err := collectionStatusError(status); err != nil {
+			return err
 		}
 		if l.gridPick(w.nodeContext(n), i, n.gridItemKey(), pickMove, true) {
 			return nil
 		}
-		if _, i := n.liveCollectionItem(); i < 0 {
-			return errGridItemGone // dropped by a blur callback
+		if _, _, st := n.liveCollectionItemState(); st != collectionItemOK {
+			return collectionStatusError(st) // dropped or disabled by a blur callback
 		}
 	case l != nil:
-		if i < 0 {
-			return errGridItemGone
+		if err := collectionStatusError(status); err != nil {
+			return err
 		}
 		if w.setFocus(l.id, true) {
-			l, i = n.liveCollectionItem()
-			if l == nil || i < 0 {
+			l, i, status = n.liveCollectionItemState()
+			if l == nil {
 				return errGridItemGone // dropped by a blur callback
+			}
+			if err := collectionStatusError(status); err != nil {
+				return err
 			}
 			l.moveTo(w.nodeContext(n), i, pickOnly)
 			w.afterHandler(n.owner, causeEvent, n.id)

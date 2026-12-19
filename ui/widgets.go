@@ -833,6 +833,7 @@ func (l *ListElement[T]) withPopupSpec(p *popupListSpec) *ListElement[T] {
 // model whose notifier version matches; otherwise it serves the current build.
 type popupSectionCache struct {
 	valid        bool
+	owner        any
 	notifier     *ModelNotifier
 	structVer    uint64
 	keyChangeVer uint64
@@ -850,8 +851,8 @@ func (c *popupSectionCache) clone() *popupSectionCache {
 	return &cp
 }
 
-func (c *popupSectionCache) matches(n int, notifier *ModelNotifier) bool {
-	if c == nil || !c.valid || c.n != n || len(c.prefix) != n+1 {
+func (c *popupSectionCache) matches(owner any, n int, notifier *ModelNotifier) bool {
+	if c == nil || !c.valid || c.owner != owner || c.n != n || len(c.prefix) != n+1 {
 		return false
 	}
 	return notifier != nil && c.notifier == notifier &&
@@ -864,6 +865,7 @@ func (c *popupSectionCache) equal(other *popupSectionCache) bool {
 		return c == other
 	}
 	return c.valid == other.valid &&
+		c.owner == other.owner &&
 		c.notifier == other.notifier &&
 		c.structVer == other.structVer &&
 		c.keyChangeVer == other.keyChangeVer &&
@@ -884,6 +886,7 @@ type popupListSpec struct {
 	resolveRowID   func(rowID string) string      // maps opaque row ID back to logical key
 	rowLabel       func(i int) string             // explicit semantic label for option rows
 	onSelect       func(cx *Cx, i int, key string, want bool)
+	cacheOwner     any
 	sectionCache   *popupSectionCache
 }
 

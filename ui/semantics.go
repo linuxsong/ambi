@@ -520,7 +520,7 @@ func (s *semBuilder) control(n *node) *agent.Node {
 		// A label made of private text is private itself.
 		sn.Label, sn.Private = s.collectText(n)
 	}
-	if n.sel != nil && n.sel.placeholder != "" {
+	if n.sel != nil && n.sel.placeholder != "" && n.sel.placeholder != sn.Label {
 		sn.Placeholder = n.sel.placeholder
 	}
 	if n.kind == kindTextField {

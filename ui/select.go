@@ -422,7 +422,10 @@ type selectFilterEntry struct {
 // per query/model version. It deliberately does not implement observableListModel
 // so rowHeights tracks snapshot pointer identity without aliasing the base model.
 type selectFilterSnapshot[T any] struct {
+	sel        *SelectElement[T]
 	base       ListModel[T]
+	query      string
+	lowerQ     string
 	entries    []selectFilterEntry
 	prefix     []int32 // len == len(entries)+1; prefix[i] counts non-header rows in [0, i)
 	itemCount  int
@@ -464,7 +467,21 @@ func (m *selectFilterSnapshot[T]) resolveOrig(i int) int {
 }
 
 func (m *selectFilterSnapshot[T]) liveResolveRow(i int) bool {
-	return m.resolveOrig(i) >= 0
+	orig := m.resolveOrig(i)
+	if orig < 0 {
+		return false
+	}
+	if m.sel == nil {
+		return true
+	}
+	it, ok := m.sel.baseItemAt(orig)
+	if !ok {
+		return false
+	}
+	if !m.entries[i].isHeader {
+		return !m.sel.isHeaderItem(it, orig) && m.sel.matchesFilter(it, m.query, m.lowerQ)
+	}
+	return true
 }
 
 func (m *selectFilterSnapshot[T]) Item(i int) T {
@@ -497,15 +514,19 @@ func (m *selectFilterSnapshot[T]) indexByRowKey(key string, hint int) int {
 	return -1
 }
 
+func (s *SelectElement[T]) matchesFilter(it T, query, lowerQ string) bool {
+	if s.extra != nil && s.extra.match != nil {
+		return s.extra.match(it, query)
+	}
+	_, matched := optionMatch(s.labelOf(it), lowerQ)
+	return matched
+}
+
 func buildSelectFilterSnapshot[T any](s *SelectElement[T], baseLen int, query string) *selectFilterSnapshot[T] {
-	snap := &selectFilterSnapshot[T]{base: s.model, prefix: []int32{0}}
+	lowerQ := strings.ToLower(query)
+	snap := &selectFilterSnapshot[T]{sel: s, base: s.model, query: query, lowerQ: lowerQ, prefix: []int32{0}}
 	if s.model == nil || baseLen == 0 {
 		return snap
-	}
-	lowerQ := strings.ToLower(query)
-	var matchFn func(T, string) bool
-	if s.extra != nil {
-		matchFn = s.extra.match
 	}
 	var entries []selectFilterEntry
 	prefix := make([]int32, 1, 16)
@@ -519,13 +540,7 @@ func buildSelectFilterSnapshot[T any](s *SelectElement[T], baseLen int, query st
 			pendingHeaderKey = s.model.Key(i)
 			continue
 		}
-		var matched bool
-		if matchFn != nil {
-			matched = matchFn(it, query)
-		} else {
-			_, matched = optionMatch(s.labelOf(it), lowerQ)
-		}
-		if !matched {
+		if !s.matchesFilter(it, query, lowerQ) {
 			continue
 		}
 		if pendingHeader >= 0 {
@@ -574,16 +589,11 @@ func (p selectProjection[T]) keyAt(i int) string {
 }
 
 func (p selectProjection[T]) isHeader(s *SelectElement[T], i int) bool {
-	if i < 0 || i >= p.n {
-		return false
-	}
 	if p.snap != nil {
-		return p.snap.entries[i].isHeader
+		return i >= 0 && i < len(p.snap.entries) && p.snap.entries[i].isHeader
 	}
-	if s.model == nil || i >= s.model.Len() {
-		return false
-	}
-	return s.isHeaderItem(s.model.Item(i), i)
+	it, ok := s.baseItemAt(i)
+	return ok && s.isHeaderItem(it, i)
 }
 
 func (s *SelectElement[T]) baseItemAt(orig int) (T, bool) {
@@ -691,14 +701,13 @@ type selectState struct {
 	query     string
 	activeKey string
 
-	snapshot            any // *selectFilterSnapshot[T] when built-in filtering is active
-	snapshotNotifier    *ModelNotifier
-	snapshotStruct      uint64
-	snapshotKeyVer      uint64
-	snapshotLen         int
-	snapshotQuery       string
-	snapshotHasSections bool
-	snapshotHasMatch    bool
+	snapshot         any // *selectFilterSnapshot[T] when built-in filtering is active
+	snapshotOwner    any // *SelectElement[T] declaring pointer for closure/model identity
+	snapshotNotifier *ModelNotifier
+	snapshotStruct   uint64
+	snapshotKeyVer   uint64
+	snapshotLen      int
+	snapshotQuery    string
 
 	opaque   *selectOpaqueMap
 	sections *popupSectionCache
@@ -725,14 +734,14 @@ func (ss *selectState) resetPopup() {
 	ss.query = ""
 	ss.activeKey = ""
 	ss.snapshot = nil
+	ss.snapshotOwner = nil
 	ss.snapshotNotifier = nil
 	ss.snapshotStruct = 0
 	ss.snapshotKeyVer = 0
 	ss.snapshotLen = 0
 	ss.snapshotQuery = ""
-	ss.snapshotHasSections = false
-	ss.snapshotHasMatch = false
 	ss.opaque = nil
+	ss.sections = nil
 }
 
 func closedCx(cx *Cx) bool {
@@ -774,9 +783,6 @@ func selectModelNotifier[T any](m ListModel[T]) *ModelNotifier {
 func selectIndexOfKey[T any](m ListModel[T], n int, key string, hint int) int {
 	if m == nil || key == "" || n == 0 {
 		return -1
-	}
-	if km, ok := any(m).(keyedIndexModel); ok {
-		return km.indexByRowKey(key, hint)
 	}
 	return modelIndexOf(n, m.Key, m, key, hint)
 }
@@ -901,28 +907,24 @@ func (s *SelectElement[T]) liveProjection(ss *selectState, notifier *ModelNotifi
 	if query == "" || s.hasExternalSearch() || s.model == nil || n == 0 {
 		return selectProjection[T]{model: s.model, n: n}
 	}
-	hasSections := s.hasSections()
-	hasMatch := s.hasMatchFn()
 	if ss != nil && notifier != nil &&
+		ss.snapshotOwner == any(s) &&
 		ss.snapshotNotifier == notifier &&
 		ss.snapshotStruct == notifier.structVer &&
 		ss.snapshotKeyVer == notifier.keyChangeVer &&
 		ss.snapshotLen == n &&
-		ss.snapshotQuery == query &&
-		ss.snapshotHasSections == hasSections &&
-		ss.snapshotHasMatch == hasMatch {
-		if snap, ok := ss.snapshot.(*selectFilterSnapshot[T]); ok && snap != nil && snap.base == s.model {
+		ss.snapshotQuery == query {
+		if snap, ok := ss.snapshot.(*selectFilterSnapshot[T]); ok && snap != nil {
 			return selectProjection[T]{model: snap, snap: snap, n: snap.Len()}
 		}
 	}
 	snap := buildSelectFilterSnapshot(s, n, query)
 	if ss != nil {
 		ss.snapshot = snap
+		ss.snapshotOwner = any(s)
 		ss.snapshotNotifier = notifier
 		ss.snapshotLen = n
 		ss.snapshotQuery = query
-		ss.snapshotHasSections = hasSections
-		ss.snapshotHasMatch = hasMatch
 		if notifier != nil {
 			ss.snapshotStruct = notifier.structVer
 			ss.snapshotKeyVer = notifier.keyChangeVer
@@ -1087,7 +1089,11 @@ func (m *selectSession[T]) closePopup(cx *Cx, restoreFocus, restoreIfEmpty, keyb
 	m.st.setOpen(false)
 	m.ss.resetPopup()
 	m.w.markDirty()
-	// Step 2: restore focus before firing user callbacks.
+	// Step 2: end active composition before restoring focus so focus.go does
+	// not block the move and leavePreedit cannot write stale text back.
+	if m.w.composing && onOrIn(m.w.focus, m.full) {
+		m.w.cancelComposition()
+	}
 	if restoreFocus && m.w.focus != m.full && onOrIn(m.w.focus, m.full) {
 		m.w.setFocus(m.full, keyboard)
 	} else if restoreIfEmpty && m.w.focus == "" {
@@ -1133,6 +1139,13 @@ func (m *selectSession[T]) commitSelection(cx *Cx, key string, clearSel, fromPop
 	}
 	if m.sel.isDisabledItem(it, idx) {
 		return false, "disabled"
+	}
+	if fromPopup && !m.sel.hasExternalSearch() {
+		if query := m.sel.activeQuery(m.st != nil && m.st.open, m.ss); query != "" {
+			if !m.sel.matchesFilter(it, query, strings.ToLower(query)) {
+				return false, "not_found"
+			}
+		}
 	}
 	// Close and reset search before firing OnSelect, passing the captured item
 	// so a synchronous OnSearchChange(cx, "") mutation cannot invalidate it.
@@ -1225,7 +1238,12 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 		options:     agentOpts,
 		placeholder: placeholder,
 		clearable:   s.clearable,
-		resolve:     s.resolveAgentValue,
+		resolve: func(v string) (string, bool, string) {
+			if sess.notifier != nil {
+				sess.notifier.syncBeforeRead(nil)
+			}
+			return s.resolveAgentValue(v)
+		},
 		apply: func(cx *Cx, key string, clearSel bool) (bool, string) {
 			return sess.commitSelection(cx, key, clearSel, true, false)
 		},
@@ -1241,7 +1259,16 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 	}
 	activeProjIdx := s.resolveActive(ss, proj, selProjIdx)
 	openKey := s.makeOpenKeyHandler(sess)
-	d.onKeyDown = openKey
+	if !s.searchable {
+		d.onKeyDown = openKey
+	} else {
+		d.onKeyDown = func(cx *Cx, e KeyEvent) bool {
+			if cx.w.focus != sess.full {
+				return false
+			}
+			return openKey(cx, e)
+		}
+	}
 	layer := s.buildPopupLayer(b, th, sess, query, rowH, maxH, proj, selProjIdx, activeProjIdx, openKey)
 	d.children = append(d.children, layer)
 	return d, valueText
@@ -1327,7 +1354,7 @@ func (s *SelectElement[T]) buildTriggerValue(
 
 func (s *SelectElement[T]) makeClosedKeyHandler(sess *selectSession[T]) func(*Cx, KeyEvent) bool {
 	return func(cx *Cx, e KeyEvent) bool {
-		if cx.w.focus != sess.full {
+		if cx.w.focus != sess.full || cx.w.composing || (sess.st != nil && sess.st.open) {
 			return false
 		}
 		switch {
@@ -1373,6 +1400,9 @@ func (s *SelectElement[T]) makeClosedKeyHandler(sess *selectSession[T]) func(*Cx
 
 func (s *SelectElement[T]) makeOpenKeyHandler(sess *selectSession[T]) func(*Cx, KeyEvent) bool {
 	return func(cx *Cx, e KeyEvent) bool {
+		if sess.st == nil || !sess.st.open || cx.w.composing {
+			return false
+		}
 		if e.Key == KeyTab && e.Mods&^ModShift == 0 {
 			sess.closePopup(cx, true, false, true)
 			cx.w.tabFromSelect(sess.full, e.Mods == ModShift)
@@ -1386,23 +1416,27 @@ func (s *SelectElement[T]) makeOpenKeyHandler(sess *selectSession[T]) func(*Cx, 
 			}
 			return false
 		}
-		proj, selIdx := sess.syncLive(cx)
-		cur := s.resolveActive(sess.ss, proj, selIdx)
 		switch e.Key {
 		case KeyDown, KeyUp:
+			proj, selIdx := sess.syncLive(cx)
+			cur := s.resolveActive(sess.ss, proj, selIdx)
 			s.handleOpenArrow(cx, sess, proj, cur, e.Key == KeyUp)
 			return true
 		case KeyHome:
+			proj, _ := sess.syncLive(cx)
 			if first := s.nextEnabled(proj, -1, 1); first >= 0 {
 				sess.moveActive(cx, proj, first)
 			}
 			return true
 		case KeyEnd:
+			proj, _ := sess.syncLive(cx)
 			if last := s.nextEnabled(proj, proj.n, -1); last >= 0 {
 				sess.moveActive(cx, proj, last)
 			}
 			return true
 		case KeyPageDown, KeyPageUp:
+			proj, selIdx := sess.syncLive(cx)
+			cur := s.resolveActive(sess.ss, proj, selIdx)
 			dir := 1
 			if e.Key == KeyPageUp {
 				dir = -1
@@ -1412,6 +1446,8 @@ func (s *SelectElement[T]) makeOpenKeyHandler(sess *selectSession[T]) func(*Cx, 
 			}
 			return true
 		case KeyEnter:
+			proj, selIdx := sess.syncLive(cx)
+			cur := s.resolveActive(sess.ss, proj, selIdx)
 			if cur >= 0 && proj.selectableAt(s, cur) {
 				sess.commitSelection(cx, proj.keyAt(cur), false, true, true)
 			}
@@ -1420,6 +1456,8 @@ func (s *SelectElement[T]) makeOpenKeyHandler(sess *selectSession[T]) func(*Cx, 
 			if s.searchable {
 				return false
 			}
+			proj, selIdx := sess.syncLive(cx)
+			cur := s.resolveActive(sess.ss, proj, selIdx)
 			if cur >= 0 && proj.selectableAt(s, cur) {
 				sess.commitSelection(cx, proj.keyAt(cur), false, true, true)
 			}
@@ -1428,6 +1466,8 @@ func (s *SelectElement[T]) makeOpenKeyHandler(sess *selectSession[T]) func(*Cx, 
 			if s.searchable {
 				return false
 			}
+			proj, selIdx := sess.syncLive(cx)
+			cur := s.resolveActive(sess.ss, proj, selIdx)
 			return s.handleOpenTypeahead(cx, sess, proj, cur, e)
 		}
 	}
@@ -1529,13 +1569,19 @@ func (s *SelectElement[T]) buildPopupLayer(
 		if s.searchable {
 			tf := &TextFieldElement{value: sess.ss.query, placeholder: str.SearchPlaceholder,
 				onChange: func(cx *Cx, v string) {
+					if sess.st == nil || !sess.st.open {
+						return
+					}
 					state := sess.ensureState()
+					if v == state.query {
+						return
+					}
 					state.query = v
 					state.activeKey = ""
+					cx.w.markDirty()
 					if s.hasExternalSearch() {
 						s.extra.onSearchChange(cx, v)
 					}
-					cx.w.markDirty()
 				}}
 			tf.id = "search"
 			search := tf.lowerWithScaled(th, sess.ss.query, nil, b.controlHeightScale(&s.style))
@@ -1600,9 +1646,13 @@ func (s *SelectElement[T]) buildPopupList(
 			sess.notifier.trackRowKey(rowCx, rowKey, nil)
 		}
 		if proj.isHeader(s, projIdx) {
-			return Div().Row().AlignItems(Center).PaddingX(10).MinHeight(rowH).
+			lbl := s.labelOf(item)
+			hdr := Div().Row().AlignItems(Center).PaddingX(10).MinHeight(rowH).
 				TextRole(TextRoleCaption).TextColor(th.TextMuted).Bold().
-				Child(Text(s.labelOf(item)).Truncate())
+				Label(lbl).
+				Child(Text(lbl).Truncate())
+			hdr.presentational = true
+			return hdr
 		}
 		selected := projIdx == selProjIdx
 		highlighted := projIdx == activeProjIdx
@@ -1643,6 +1693,7 @@ func (s *SelectElement[T]) buildPopupList(
 		},
 	}
 	if proj.snap == nil && s.hasSections() && sess.notifier != nil {
+		ps.cacheOwner = any(s)
 		ps.sectionCache = sess.ss.ensureSectionCache()
 	}
 	if s.extra != nil && s.extra.optionDisabled != nil {
@@ -1674,6 +1725,7 @@ func (s *SelectElement[T]) buildOptionContent(
 			return optFn(cx, item, state)
 		}))
 	} else {
+		row.presentational = true
 		var label Element = Text(optText).Truncate()
 		if lowerQ != "" {
 			if m, ok := optionMatch(optText, lowerQ); ok && m.End > m.Start {

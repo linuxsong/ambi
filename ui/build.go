@@ -2578,7 +2578,7 @@ func (b *builder) syncSectionCounts(spec *listSpec, beforeEnd int) (totalItems, 
 		if om, ok := spec.model.(observableListModel); ok {
 			notifier = om.modelNotifier()
 		}
-		if cache.matches(spec.n, notifier) {
+		if cache.matches(spec.popup.cacheOwner, spec.n, notifier) {
 			return cache.itemCount, int(cache.prefix[beforeEnd])
 		}
 		if cap(cache.prefix) < spec.n+1 {
@@ -2596,6 +2596,7 @@ func (b *builder) syncSectionCounts(spec *listSpec, beforeEnd int) (totalItems, 
 		cache.prefix[spec.n] = int32(count)
 		cache.itemCount = count
 		cache.n = spec.n
+		cache.owner = spec.popup.cacheOwner
 		cache.notifier = notifier
 		if notifier != nil {
 			cache.structVer = notifier.structVer
@@ -2713,6 +2714,7 @@ func buildListHeaderRow(rowID string, i int, el Element) *DivElement {
 
 func copyListHeaderSemantics(row, inner *DivElement) {
 	row.Role(RoleHeading)
+	row.presentational = inner.presentational
 	row.private = inner.private
 	row.disabled = inner.disabled
 	if inner.style.set[0]&sDisplay != 0 && inner.style.hidden {
@@ -2830,7 +2832,7 @@ func (b *builder) buildListItemRow(n *node, rowID, key string, i, setIdx, option
 	if spec.activate != nil {
 		row.OnDoubleClick(func(cx *Cx) {
 			s := spec.liveInput()
-			if at := s.indexOf(key, i); at >= 0 && !s.isHeaderRow(at) && !s.isRowDisabled(at) {
+			if at := s.indexOf(key, i); s.isSelectableRow(at) {
 				s.activate(cx, at)
 			}
 		})

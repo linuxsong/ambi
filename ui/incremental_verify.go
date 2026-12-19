@@ -959,8 +959,7 @@ func verifyCompEqual(a, b any) bool {
 		sa.snapshotKeyVer == sb.snapshotKeyVer &&
 		sa.snapshotLen == sb.snapshotLen &&
 		sa.snapshotQuery == sb.snapshotQuery &&
-		sa.snapshotHasSections == sb.snapshotHasSections &&
-		sa.snapshotHasMatch == sb.snapshotHasMatch &&
+		sa.snapshotOwner == sb.snapshotOwner &&
 		sa.opaque.equal(sb.opaque) &&
 		sa.sections.equal(sb.sections)
 }

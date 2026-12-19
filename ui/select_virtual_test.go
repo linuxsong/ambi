@@ -686,6 +686,49 @@ func TestSelectExtrasClearableAndAgent(t *testing.T) {
 	})
 }
 
+type uncomparableObservableModel struct {
+	notifier *ModelNotifier
+	items    []selectTestItem // slice field makes the struct uncomparable at runtime
+}
+
+func (m uncomparableObservableModel) Len() int                      { return len(m.items) }
+func (m uncomparableObservableModel) Key(i int) string              { return m.items[i].key }
+func (m uncomparableObservableModel) Item(i int) selectTestItem     { return m.items[i] }
+func (m uncomparableObservableModel) modelNotifier() *ModelNotifier { return m.notifier }
+
+type selectReversedModel struct {
+	*Model[selectTestItem]
+}
+
+func (m selectReversedModel) Key(i int) string {
+	return m.Model.Key(m.Model.Len() - 1 - i)
+}
+
+func (m selectReversedModel) Item(i int) selectTestItem {
+	return m.Model.Item(m.Model.Len() - 1 - i)
+}
+
+type selectPrefixedModel struct {
+	*Model[selectTestItem]
+	prefix selectTestItem
+}
+
+func (m selectPrefixedModel) Len() int { return m.Model.Len() + 1 }
+
+func (m selectPrefixedModel) Key(i int) string {
+	if i == 0 {
+		return m.prefix.key
+	}
+	return m.Model.Key(i - 1)
+}
+
+func (m selectPrefixedModel) Item(i int) selectTestItem {
+	if i == 0 {
+		return m.prefix
+	}
+	return m.Model.Item(i - 1)
+}
+
 func TestSelectArchitectureRegressions(t *testing.T) {
 	t.Run("dynamic-disabled-returns-err-disabled", func(t *testing.T) {
 		items := []selectTestItem{
@@ -1103,6 +1146,299 @@ func TestSelectArchitectureRegressions(t *testing.T) {
 			if _, err := c.Act(agent.ActParams{Rev: rev, Target: id, Op: agent.OpSetValue, Value: json.RawMessage(`""`)}); err != nil {
 				t.Fatalf("%s clearable empty set_value failed: %v", id, err)
 			}
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("uncomparable-value-observable-model-filter", func(t *testing.T) {
+		var notifier ModelNotifier
+		model := uncomparableObservableModel{
+			notifier: &notifier,
+			items: []selectTestItem{
+				{key: "go", label: "Go Lang"},
+				{key: "rs", label: "Rust Lang"},
+				{key: "py", label: "Python"},
+			},
+		}
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Padding(8).Child(
+				Select("lang", model, func(it selectTestItem) string { return it.label }).
+					Searchable().Width(200),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400})
+		defer h.Close()
+		must(t, h.Click("root/lang"))
+		h.Type("la")
+		must(t, h.Press("down"))
+		if opts := h.Find("root/lang/options"); opts == nil || len(opts.Children) != 2 {
+			t.Fatalf("filtered uncomparable model options = %+v, want 2", opts)
+		}
+		// Re-render with the same notifier version hits snapshotOwner cache without comparing model values.
+		update(h, v, func() {})
+		if opts := h.Find("root/lang/options"); opts == nil || len(opts.Children) != 2 {
+			t.Fatalf("re-rendered uncomparable model options = %+v, want 2", opts)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("wrapped-models-reversed-and-prefixed", func(t *testing.T) {
+		base := NewModel(func(it selectTestItem) string { return it.key },
+			selectTestItem{key: "a", label: "Alpha"},
+			selectTestItem{key: "b", label: "Beta"},
+			selectTestItem{key: "c", label: "Gamma"},
+		)
+		revModel := selectReversedModel{Model: base}
+		prefModel := selectPrefixedModel{Model: base, prefix: selectTestItem{key: "all", label: "All Items"}}
+		revKey, prefKey := "c", "all"
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Column().Gap(8).Padding(8).Child(
+				Select("rev", revModel, func(it selectTestItem) string { return it.label }).
+					SelectedKey(revKey).Width(200).
+					OnSelect(func(cx *Cx, key string, _ selectTestItem) { revKey = key; cx.Notify() }),
+				Select("pref", prefModel, func(it selectTestItem) string { return it.label }).
+					SelectedKey(prefKey).Width(200).
+					OnSelect(func(cx *Cx, key string, _ selectTestItem) { prefKey = key; cx.Notify() }),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
+		defer h.Close()
+		if got := h.Find("root/rev").Value; got != "Gamma" {
+			t.Fatalf("reversed initial value = %q, want Gamma", got)
+		}
+		if got := h.Find("root/pref").Value; got != "All Items" {
+			t.Fatalf("prefixed initial value = %q, want All Items", got)
+		}
+		must(t, h.Click("root/rev"))
+		revOpts := h.Find("root/rev/options")
+		if revOpts == nil || len(revOpts.Children) != 3 || revOpts.Children[0].Label != "Gamma" || revOpts.Children[2].Label != "Alpha" {
+			t.Fatalf("reversed options = %+v", revOpts)
+		}
+		must(t, h.Click(revOpts.Children[2].ID))
+		if revKey != "a" || h.Find("root/rev").Value != "Alpha" {
+			t.Fatalf("reversed click selected key=%q value=%q", revKey, h.Find("root/rev").Value)
+		}
+		c, rev := agentHello(t, h, agent.CapMutate)
+		if _, err := c.Act(agent.ActParams{Rev: rev, Target: "root/pref", Op: agent.OpSetValue, Value: json.RawMessage(`"b"`)}); err != nil {
+			t.Fatalf("prefixed set_value failed: %v", err)
+		}
+		if prefKey != "b" || h.Find("root/pref").Value != "Beta" {
+			t.Fatalf("prefixed set_value key=%q value=%q", prefKey, h.Find("root/pref").Value)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("dynamic-closure-switch-invalidates-caches", func(t *testing.T) {
+		model := NewModel(func(it selectTestItem) string { return it.key },
+			selectTestItem{key: "h0", label: "Group A"},
+			selectTestItem{key: "a1", label: "Apple"},
+			selectTestItem{key: "h1", label: "Group B"},
+			selectTestItem{key: "b1", label: "Apricot"},
+		)
+		mode := 0
+		prefixMatch := false
+		upperLabel := false
+		v := newView(func(*Cx) Element {
+			sel := Select("dyn", model, func(it selectTestItem) string {
+				if upperLabel {
+					return strings.ToUpper(it.label)
+				}
+				return it.label
+			}).Searchable().Width(220)
+			if mode == 0 {
+				sel.Sections(func(_ selectTestItem, i int) bool { return i == 0 })
+			} else {
+				sel.Sections(func(_ selectTestItem, i int) bool { return i == 0 || i == 2 })
+			}
+			if prefixMatch {
+				sel.Match(func(it selectTestItem, q string) bool {
+					return strings.HasPrefix(strings.ToLower(it.label), "ap") && strings.Contains(strings.ToLower(it.label), strings.ToLower(q))
+				})
+			}
+			return Div().ID("root").Padding(8).Child(sel)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
+		defer h.Close()
+		must(t, h.Click("root/dyn"))
+		// Switch Sections closure without changing model version; every RoleOption must satisfy Index < Count.
+		update(h, v, func() { mode = 1 })
+		opts := h.Find("root/dyn/options")
+		if opts == nil || len(opts.Children) != 4 {
+			t.Fatalf("sectioned options = %+v", opts)
+		}
+		for _, ch := range opts.Children {
+			if ch.Role == string(RoleOption) {
+				if ch.Index == nil || ch.Count == nil || *ch.Index >= *ch.Count || *ch.Count != 2 {
+					t.Fatalf("bad ARIA Index/Count after Sections closure switch: %+v", ch)
+				}
+				if len(ch.Children) != 0 {
+					t.Fatalf("default RoleOption emitted redundant child nodes: %+v", ch.Children)
+				}
+			} else if ch.Role == string(RoleHeading) && len(ch.Children) != 0 {
+				t.Fatalf("section RoleHeading emitted redundant child nodes: %+v", ch.Children)
+			}
+		}
+		// Switch Match and labelFn closures while filtered; snapshotOwner invalidates immediately.
+		h.Type("p")
+		update(h, v, func() { prefixMatch = true; upperLabel = true })
+		opts = h.Find("root/dyn/options")
+		foundUpper := false
+		for _, ch := range opts.Children {
+			if ch.Label == "APPLE" {
+				foundUpper = true
+			}
+			if strings.EqualFold(ch.Label, "Group A") && ch.Label != "GROUP A" {
+				t.Fatalf("labelFn switch kept stale label %q", ch.Label)
+			}
+		}
+		if !foundUpper {
+			t.Fatalf("Match/labelFn closure switch did not refresh filtered options: %+v", opts)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("filtered-dynamic-header-or-unmatched-returns-not-found", func(t *testing.T) {
+		model := NewModel(func(it selectTestItem) string { return it.key },
+			selectTestItem{key: "a", label: "Alpha"},
+			selectTestItem{key: "b", label: "Beta"},
+		)
+		turnBetaHeader := false
+		selKey := "a"
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Padding(8).Child(
+				Select("pick", model, func(it selectTestItem) string { return it.label }).
+					SelectedKey(selKey).Searchable().Width(200).
+					Sections(func(it selectTestItem, _ int) bool { return turnBetaHeader && it.key == "b" }).
+					OnSelect(func(cx *Cx, key string, _ selectTestItem) { selKey = key; cx.Notify() }),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
+		defer h.Close()
+		must(t, h.Click("root/pick"))
+		h.Type("be")
+		betaID := h.Find("root/pick/options").Children[0].ID
+		// Dynamic filter mismatch without rebuilding the presented frame.
+		h.do(func() { model.Set(1, selectTestItem{key: "b", label: "Zeta"}) })
+		c, rev := agentHello(t, h, agent.CapInteract)
+		if _, err := c.Act(agent.ActParams{Rev: rev, Target: betaID, Op: agent.OpSelect}); agent.ErrorCode(err) != agent.ErrNotFound {
+			t.Fatalf("unmatched filtered row OpSelect err = %v, want ErrNotFound", err)
+		}
+		if _, err := c.Act(agent.ActParams{Rev: rev, Target: betaID, Op: agent.OpActivate}); agent.ErrorCode(err) != agent.ErrNotFound {
+			t.Fatalf("unmatched filtered row OpActivate err = %v, want ErrNotFound", err)
+		}
+		// Restore matching label and turn the row into a section header dynamically.
+		h.do(func() { model.Set(1, selectTestItem{key: "b", label: "Beta"}) })
+		h.Settle()
+		betaID = h.Find("root/pick/options").Children[0].ID
+		turnBetaHeader = true
+		rev = h.Rev()
+		if _, err := c.Act(agent.ActParams{Rev: rev, Target: betaID, Op: agent.OpSelect}); agent.ErrorCode(err) != agent.ErrNotFound {
+			t.Fatalf("dynamically headerized filtered row OpSelect err = %v, want ErrNotFound", err)
+		}
+		if selKey != "a" || h.Find("root/pick/options") == nil {
+			t.Fatalf("ineligible filtered row mutated state: selKey=%q", selKey)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("searchable-same-value-set-value-keeps-highlight-and-no-search-change", func(t *testing.T) {
+		searchCalls := 0
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Padding(8).Child(
+				SelectStrings("pick", []string{"alpha-1", "alpha-2", "beta"}).
+					Searchable().Width(200).
+					OnSearchChange(func(*Cx, string) { searchCalls++ }),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
+		defer h.Close()
+		must(t, h.Click("root/pick"))
+		h.Type("alpha")
+		must(t, h.Press("down"))
+		activeBefore := findAX(presentAX(t, h), "root/pick/search").ActiveDescendantID
+		callsBefore := searchCalls
+		c, rev := agentHello(t, h, agent.CapMutate)
+		if _, err := c.Act(agent.ActParams{Rev: rev, Target: "root/pick/search", Op: agent.OpSetValue, Value: json.RawMessage(`"alpha"`)}); err != nil {
+			t.Fatalf("same-value OpSetValue on search failed: %v", err)
+		}
+		if searchCalls != callsBefore {
+			t.Fatalf("same-value OpSetValue fired OnSearchChange: %d -> %d", callsBefore, searchCalls)
+		}
+		if activeAfter := findAX(presentAX(t, h), "root/pick/search").ActiveDescendantID; activeAfter != activeBefore {
+			t.Fatalf("same-value OpSetValue reset highlight: %q -> %q", activeBefore, activeAfter)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("composition-blur-closes-and-restores-focus-cleanly", func(t *testing.T) {
+		searchQueries := []string{}
+		selKey := "alpha"
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Row().Gap(24).Padding(8).Child(
+				SelectStrings("pick", []string{"alpha", "beta"}).
+					SelectedKey(selKey).Searchable().Width(180).
+					Placeholder("Pick").Label("Pick").
+					OnSearchChange(func(_ *Cx, q string) { searchQueries = append(searchQueries, q) }).
+					OnSelect(func(cx *Cx, key, _ string) { selKey = key; cx.Notify() }),
+				Div().ID("outside").Width(120).Height(40),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400})
+		defer h.Close()
+		h.w.plat = &fakeWindow{}
+
+		// Placeholder equal to Label must be deduplicated on semantics.
+		if trig := h.Find("root/pick"); trig == nil || trig.Placeholder != "" {
+			t.Fatalf("placeholder duplicating label was not deduplicated: %+v", trig)
+		}
+
+		// Outside click while composing closes popup without writing preedit into query.
+		must(t, h.Click("root/pick"))
+		h.do(func() { h.w.preeditInput("ni", 2) })
+		must(t, h.Click("root/outside"))
+		if h.w.composing || h.Find("root/pick/options") != nil || len(searchQueries) != 0 {
+			t.Fatalf("outside click during IME: composing=%v open=%v queries=%v", h.w.composing, h.Find("root/pick/options") != nil, searchQueries)
+		}
+
+		// Option click while composing selects, closes, clears composition, and restores focus to trigger.
+		must(t, h.Click("root/pick"))
+		betaID := h.Find("root/pick/options").Children[1].ID
+		h.do(func() { h.w.preeditInput("ni", 2) })
+		must(t, h.Click(betaID))
+		if h.w.composing || h.Find("root/pick/options") != nil || selKey != "beta" || h.Focused() != "root/pick" || len(searchQueries) != 0 {
+			t.Fatalf("option click during IME: composing=%v open=%v key=%q focus=%q queries=%v",
+				h.w.composing, h.Find("root/pick/options") != nil, selKey, h.Focused(), searchQueries)
+		}
+		noErrors(t, h)
+	})
+
+	t.Run("dirty-derived-model-agent-set-value-first-try", func(t *testing.T) {
+		source := NewModel(func(it selectTestItem) string { return it.key },
+			selectTestItem{key: "a", label: "Alpha"},
+			selectTestItem{key: "b", label: "Beta"},
+		)
+		var allowB Value[bool]
+		derived := FilterModel(source, func(at ReadContext, it selectTestItem) bool {
+			return it.key != "b" || allowB.Get(at)
+		})
+		selKey := "a"
+		v := newView(func(*Cx) Element {
+			return Div().ID("root").Padding(8).Child(
+				Select("pick", derived, func(it selectTestItem) string { return it.label }).
+					SelectedKey(selKey).Width(200).
+					OnSelect(func(cx *Cx, key string, _ selectTestItem) { selKey = key; cx.Notify() }),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 400})
+		defer h.Close()
+		// Flip allowB directly without calling Settle so derived model is dirty when Agent resolves OpSetValue.
+		h.do(func() { allowB.Set(true) })
+		c, rev := agentHello(t, h, agent.CapMutate)
+		if _, err := c.Act(agent.ActParams{Rev: rev, Target: "root/pick", Op: agent.OpSetValue, Value: json.RawMessage(`"b"`)}); err != nil {
+			t.Fatalf("dirty derived model OpSetValue failed on first try: %v", err)
+		}
+		if selKey != "b" {
+			t.Fatalf("dirty derived model OpSetValue selKey = %q, want b", selKey)
 		}
 		noErrors(t, h)
 	})

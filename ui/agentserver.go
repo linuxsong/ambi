@@ -236,8 +236,12 @@ func (w *windowRuntime) drainWaitersClosed() {
 			wt.done(w.semRev, false)
 		}
 	}
-	if len(w.waiters) > 0 && w.app != nil {
-		w.app.post(w.resolveWaiters)
+	if len(w.waiters) > 0 {
+		if w.app != nil && !w.app.inShutdown {
+			w.app.post(w.resolveWaiters)
+		} else {
+			w.clearWaiters()
+		}
 	}
 }
 
@@ -261,8 +265,12 @@ func (w *windowRuntime) drainWaitersNormal(allowProducing bool) {
 		w.drainWaitersClosed()
 		return
 	}
-	if len(w.waiters) > 0 && w.app != nil {
-		w.app.post(w.resolveWaiters)
+	if len(w.waiters) > 0 {
+		if w.app != nil && !w.app.inShutdown {
+			w.app.post(w.resolveWaiters)
+		} else {
+			w.clearWaiters()
+		}
 	}
 }
 

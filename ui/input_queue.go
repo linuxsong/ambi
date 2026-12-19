@@ -108,26 +108,27 @@ func (w *windowRuntime) pendingIMETarget() (string, uint64) {
 		return "", 0
 	}
 	if n := w.focusedNode(); n != nil && n.kind == kindTextField {
-		if ed := w.fieldEdit(n); ed != nil {
-			return n.id, ed.epoch
+		if st := w.states[n.id]; st != nil && st.edit != nil {
+			return n.id, st.edit.epoch
 		}
 	}
 	return w.focus, 0
 }
 
 func (w *windowRuntime) canReplayPendingIME(item pendingInput) bool {
-	if !w.canReplayPendingInput(item.hideGen) {
+	if !w.canReplayPendingInput(item.hideGen) || item.targetID == "" {
 		return false
 	}
-	if item.targetID == "" {
-		return true
-	}
-	if w.focus != item.targetID || w.focusedNode() == nil {
+	n := w.focusedNode()
+	if w.focus != item.targetID || n == nil {
 		return false
 	}
 	if item.editEpoch != 0 {
-		ed := w.fieldEdit(w.focusedNode())
-		return ed != nil && ed.epoch == item.editEpoch
+		if n.kind != kindTextField {
+			return false
+		}
+		st := w.states[n.id]
+		return st != nil && st.edit != nil && st.edit.epoch == item.editEpoch
 	}
 	return true
 }
@@ -717,7 +718,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		w.finishInputDispatch(scope)
 		return true
 	case pendingInputText:
-		if !w.canReplayPendingIME(item) {
+		if !w.canReplayPendingInput(item.hideGen) {
 			return false
 		}
 		in := w.metricTextInputBegin()

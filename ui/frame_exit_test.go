@@ -3013,13 +3013,16 @@ func TestIMESourceConvergenceGuards(t *testing.T) {
 			t.Fatalf("stale SelectText leaked across focus change: sel=[%d,%d]", edB.anchor, edB.caret)
 		}
 
-		// Remount A under the same ID: stale queued ReplaceText/Preedit/SelectText with old editEpoch must be discarded.
+		// Remount A under the same ID while input dispatch keeps pendingInputs intact:
+		// stale queued ReplaceText/Preedit/SelectText with old editEpoch must be discarded.
 		rt.setFocusID("root/a")
+		oldEpoch := rt.states["root/a"].edit.epoch
 		rt.framePhase = framePreCommit
 		ph.Preedit("qq", 2)
 		ph.ReplaceText(0, 2, "YY")
 		ph.SelectText(0, 1)
 		rt.framePhase = frameIdle
+		scope := rt.enterInputDispatch(true)
 		showA = false
 		rt.invalidate(rt.root)
 		rt.produceFrame(true)
@@ -3027,12 +3030,42 @@ func TestIMESourceConvergenceGuards(t *testing.T) {
 		rt.invalidate(rt.root)
 		rt.produceFrame(true)
 		rt.setFocusID("root/a")
-		rt.runInputSafeExit()
+		newEd := rt.fieldEdit(rt.focusedNode())
+		wantAnchor, wantCaret := newEd.anchor, newEd.caret
+		if len(rt.pendingInputs) != 3 || newEd.epoch == oldEpoch || rt.focus != "root/a" {
+			rt.finishInputDispatch(scope)
+			t.Fatalf("remount test precondition failed: pending=%d oldEpoch=%d newEpoch=%d focus=%q",
+				len(rt.pendingInputs), oldEpoch, newEd.epoch, rt.focus)
+		}
+		rt.finishInputDispatch(scope)
 		if gotA := rt.states["root/a"].edit.text; gotA != "AA" {
 			t.Fatalf("stale pending IME mutated remounted A: %q", gotA)
 		}
 		if rt.composing || rt.preedit != "" {
 			t.Fatalf("stale Preedit leaked to remounted A: composing=%v preedit=%q", rt.composing, rt.preedit)
+		}
+		if edA := rt.states["root/a"].edit; edA.anchor != wantAnchor || edA.caret != wantCaret {
+			t.Fatalf("stale SelectText leaked to remounted A: sel=[%d,%d], want [%d,%d]",
+				edA.anchor, edA.caret, wantAnchor, wantCaret)
+		}
+
+		// Offset/composition IME enqueued with no focus must be dropped when B gains focus later.
+		rt.setFocusID("")
+		rt.framePhase = framePreCommit
+		ph.Preedit("nf", 2)
+		ph.ReplaceText(0, 2, "ZZ")
+		ph.SelectText(0, 1)
+		rt.framePhase = frameIdle
+		if len(rt.pendingInputs) != 3 || rt.pendingInputs[0].targetID != "" {
+			t.Fatalf("expected 3 focusless pending IME inputs, got %+v", rt.pendingInputs)
+		}
+		rt.setFocusID("root/b")
+		edB := rt.states["root/b"].edit
+		wantBText, wantBAnchor, wantBCaret := edB.text, edB.anchor, edB.caret
+		rt.runInputSafeExit()
+		if edB.text != wantBText || edB.anchor != wantBAnchor || edB.caret != wantBCaret || rt.composing || rt.preedit != "" {
+			t.Fatalf("focusless pending IME leaked to B: text=%q sel=[%d,%d] composing=%v preedit=%q",
+				edB.text, edB.anchor, edB.caret, rt.composing, rt.preedit)
 		}
 	})
 }

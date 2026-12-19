@@ -1177,3 +1177,326 @@ func TestTabsDragAutoScrollLongBar(t *testing.T) {
 	}
 	noErrors(t, h)
 }
+
+func TestTabsCloseButtonKeepsFocusAndMiddleClick(t *testing.T) {
+	items := []string{"a", "b", "c"}
+	selected := "a"
+	var closed []string
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", selected).
+			OnSelect(func(_ *Cx, key string) { selected = key }).
+			OnClose(func(_ *Cx, key string) { closed = append(closed, key) })
+		for _, k := range items {
+			bar.Tab(k, "Tab "+k)
+		}
+		return Div().ID("root").Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 120, verifyIncremental: true})
+	defer h.Close()
+
+	h.Focus("root/tabs")
+	must(t, h.Click("root/tabs/b/close"))
+	if h.Focused() != "root/tabs" {
+		t.Fatalf("clicking DragIgnore close button blurred Tabs: focus=%q", h.Focused())
+	}
+	if !slices.Equal(closed, []string{"b"}) {
+		t.Fatalf("close click closed=%v, want [b]", closed)
+	}
+	closed = nil
+	must(t, h.MiddleClick("root/tabs/c/close"))
+	if !slices.Equal(closed, []string{"c"}) {
+		t.Fatalf("middle-clicking close button closed=%v, want [c]", closed)
+	}
+	noErrors(t, h)
+}
+
+func TestTabsOverflowInLayerAndFinalPass(t *testing.T) {
+	width := float32(180)
+	selected := "t0"
+	v := newView(func(*Cx) Element {
+		bar := Tabs("ptabs", selected).Overflow(TabOverflowScrollMenu).Width(width).
+			OnSelect(func(_ *Cx, key string) { selected = key })
+		for i := range 6 {
+			bar.Tab(fmt.Sprint("t", i), fmt.Sprintf("Layer %d", i))
+		}
+		return Div().ID("root").Child(
+			Anchored(Div().ID("pop").Width(width + 20).Child(bar)),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 300, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+	if h.Find("root/pop/ptabs/overflow") == nil {
+		t.Fatal("overflowing Tabs inside Anchored layer did not show overflow button")
+	}
+	// Simulate a final pass observing a stale overflow state: it must still
+	// persist the update, set relayout, and schedule a follow-up frame via markDirty.
+	h.do(func() {
+		bar := h.w.presented.byID.get("root/pop/ptabs")
+		wrap := h.w.presented.parent(bar)
+		st := ensureTabsState(h.w.state("root/pop/ptabs"))
+		st.overflowing = false
+		st.relayoutGen = h.w.gen + 100
+		st.relayoutCount = 0
+		b := &builder{
+			w:  h.w,
+			th: LightTheme(),
+			tabsBuild: &tabsBuildState{
+				measures: []tabsMeasureTask{{
+					bar:     bar,
+					wrapper: wrap,
+					fullID:  "root/pop/ptabs",
+					mode:    TabOverflowScrollMenu,
+				}},
+			},
+		}
+		b.measureTabsOverflowRange(0, true)
+		if !st.overflowing || !b.relayout {
+			t.Fatalf("final pass did not persist overflow update: overflowing=%v relayout=%v", st.overflowing, b.relayout)
+		}
+		h.w.needsFrame = false
+		h.w.markDirty()
+		if !h.w.needsFrame {
+			t.Fatal("final-pass markDirty did not schedule a follow-up frame")
+		}
+	})
+	h.Advance(0)
+	if h.Find("root/pop/ptabs/overflow") == nil {
+		t.Fatal("follow-up frame after final-pass markDirty did not restore overflow button")
+	}
+	update(h, v, func() { width = 560 })
+	if h.Find("root/pop/ptabs/overflow") != nil {
+		t.Fatal("widened Tabs inside Anchored layer kept overflow button")
+	}
+	noErrors(t, h)
+}
+
+func TestTabsOverflowScrollMenuExitsHysteresis(t *testing.T) {
+	width := float32(160)
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", "t0").Overflow(TabOverflowScrollMenu).Width(width)
+		for i := range 4 {
+			bar.Tab(fmt.Sprint("t", i), fmt.Sprintf("Tab %d", i))
+		}
+		return Div().ID("root").Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 120, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	if h.Find("root/tabs/overflow") == nil {
+		t.Fatal("narrow bar should show overflow button")
+	}
+	var total float32
+	h.do(func() {
+		total = tabsContentMainSize(h.w.presented.byID.get("root/tabs"), false)
+	})
+	// Widen into [total, total+btnSize): must still exit overflowing state without deadlock.
+	update(h, v, func() { width = total + 2 })
+	if h.Find("root/tabs/overflow") != nil {
+		t.Fatalf("TabOverflowScrollMenu stuck in hysteresis deadlock at width=%g (total=%g)", width, total)
+	}
+	noErrors(t, h)
+}
+
+func TestTabsWrappedStyleSplitAndPrivate(t *testing.T) {
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", "t0").Overflow(TabOverflowScrollMenu).
+			Width(220).MaxHeight(24).FontSize(18).OverflowXScroll().Private().Disabled(true).
+			FocusStyle(func(s *Style) { s.BorderColor(red) })
+		for i := range 6 {
+			bar.Tab(fmt.Sprint("t", i), fmt.Sprintf("Private %d", i))
+		}
+		return Div().ID("root").Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 160, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	h.do(func() {
+		bar := h.w.presented.byID.get("root/tabs")
+		ov := h.w.presented.byID.get("root/tabs/overflow")
+		wrap := h.w.presented.parent(bar)
+		if bar == nil || ov == nil || wrap == nil {
+			t.Fatalf("missing wrapped nodes: bar=%v ov=%v wrap=%v", bar, ov, wrap)
+		}
+		if !wrap.private || !bar.private || !ov.private {
+			t.Fatalf("Private() did not propagate: wrap=%v bar=%v ov=%v", wrap.private, bar.private, ov.private)
+		}
+		if bar.ts.size != 18 || wrap.ts.size != 18 {
+			t.Fatalf("FontSize(18) lost on wrapped Tabs: wrap=%g bar=%g", wrap.ts.size, bar.ts.size)
+		}
+		if wrap.bounds.Height > 24 || bar.bounds.Height > 24 {
+			t.Fatalf("MaxHeight(24) ignored: wrap=%v bar=%v", wrap.bounds, bar.bounds)
+		}
+		if wrap.style.opacity == 0.5 {
+			t.Fatal("wrapper applied disabled opacity on top of bar/button")
+		}
+		if wrap.style.overflowX == overflowScroll {
+			t.Fatal("OverflowXScroll leaked onto anonymous wrapper")
+		}
+	})
+	// FocusStyle remains on the identified bar.
+	h.do(func() {
+		bar := h.w.presented.byID.get("root/tabs")
+		if len(bar.sourceDiv.st.focus) == 0 {
+			t.Fatal("FocusStyle was stripped from wrapped Tabs bar")
+		}
+	})
+}
+
+func TestTabsDragNonContiguousPinnedAndInvalidSession(t *testing.T) {
+	type tabDef struct {
+		key, title       string
+		pinned, disabled bool
+	}
+	items := []tabDef{
+		{key: "n0", title: "Normal 0"},
+		{key: "p0", title: "Pinned", pinned: true},
+		{key: "n1", title: "Normal 1"},
+	}
+	vertical := false
+	var reorders []string
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", "n0").OnReorder(func(_ *Cx, key string, to int) {
+			reorders = append(reorders, fmt.Sprintf("%s->%d", key, to))
+		})
+		if vertical {
+			bar.Vertical().Width(180)
+		}
+		for _, it := range items {
+			bar.Add(Tab(it.key, it.title).Pinned(it.pinned).Disabled(it.disabled))
+		}
+		return Div().ID("root").Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 420, Height: 220, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	// Non-contiguous [N0, P0, N1]: dragging N0 over N1 crosses P0 and must be blocked.
+	must(t, h.StartDrag("root/tabs/n0"))
+	must(t, h.DragOver("root/tabs/n1"))
+	var hasIndicator bool
+	h.do(func() { hasIndicator = h.w.interact.dnd.indicator.active })
+	if hasIndicator {
+		t.Fatal("non-contiguous drag across pinned tab showed indicator")
+	}
+	h.Drop()
+	if len(reorders) != 0 {
+		t.Fatalf("non-contiguous drag across pinned tab fired OnReorder: %v", reorders)
+	}
+
+	// Changing axis mid-drag cancels the stale drag session (no dead capsule).
+	must(t, h.StartDrag("root/tabs/n0"))
+	update(h, v, func() { vertical = true })
+	must(t, h.DragOver("root/tabs/n1"))
+	var dndLeft bool
+	h.do(func() { dndLeft = h.w.interact.dnd != nil })
+	if dndLeft {
+		t.Fatal("axis change mid-drag did not cancel drag session")
+	}
+
+	// Disabling source tab mid-drag also cancels the session.
+	update(h, v, func() { vertical = false })
+	must(t, h.StartDrag("root/tabs/n0"))
+	update(h, v, func() { items[0].disabled = true })
+	must(t, h.DragOver("root/tabs/n1"))
+	h.do(func() { dndLeft = h.w.interact.dnd != nil })
+	if dndLeft {
+		t.Fatal("disabling dragged source tab did not cancel drag session")
+	}
+	noErrors(t, h)
+}
+
+func TestTabsHorizontalExplicitStartEndIndicator(t *testing.T) {
+	dir := LayoutDirectionLeftToRight
+	pos := TabIndicatorStart
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").LayoutDirection(dir).Child(
+			Tabs("tabs", "a").IndicatorPosition(pos).Tab("a", "Alpha").Tab("b", "Beta"),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 120, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+	theme := LightTheme()
+	h.Run(func(a *App) { a.SetTheme(theme) })
+
+	tabA := presentedNode(h, "root/tabs/a").bounds
+	ind := quadOf(t, h, theme.Accent).Bounds
+	if !close01(ind.X, tabA.X) || !close01(ind.W, 2) || !close01(ind.H, tabA.Height) {
+		t.Fatalf("horizontal LTR TabIndicatorStart = %+v, tab = %+v", ind, tabA)
+	}
+	update(h, v, func() { dir = LayoutDirectionRightToLeft })
+	tabA = presentedNode(h, "root/tabs/a").bounds
+	ind = quadOf(t, h, theme.Accent).Bounds
+	if !close01(ind.X, tabA.X+tabA.Width-2) || !close01(ind.W, 2) {
+		t.Fatalf("horizontal RTL TabIndicatorStart = %+v, tab = %+v", ind, tabA)
+	}
+	update(h, v, func() { pos = TabIndicatorEnd })
+	tabA = presentedNode(h, "root/tabs/a").bounds
+	ind = quadOf(t, h, theme.Accent).Bounds
+	if !close01(ind.X, tabA.X) || !close01(ind.W, 2) {
+		t.Fatalf("horizontal RTL TabIndicatorEnd = %+v, tab = %+v", ind, tabA)
+	}
+	noErrors(t, h)
+}
+
+func TestTabsScrollMenuSelectAlreadySelectedRevealsWithoutCallback(t *testing.T) {
+	selectCalls := 0
+	withOnSelect := true
+	v := newView(func(*Cx) Element {
+		bar := Tabs("tabs", "t0").Overflow(TabOverflowScrollMenu).Width(180)
+		if withOnSelect {
+			bar.OnSelect(func(_ *Cx, _ string) { selectCalls++ })
+		}
+		for i := range 8 {
+			bar.Tab(fmt.Sprint("t", i), fmt.Sprintf("Doc %d", i))
+		}
+		return Div().ID("root").Child(bar)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 420, Height: 220, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	// Scroll away from t0, then click already-selected t0 in the overflow menu.
+	must(t, h.Scroll("root/tabs", 180))
+	must(t, h.Click("root/tabs/overflow"))
+	must(t, h.Click("root/tabs/overflow/menu/t0"))
+	if selectCalls != 0 {
+		t.Fatalf("selecting already-selected tab in scroll menu fired OnSelect %d times", selectCalls)
+	}
+	var sx float32
+	h.do(func() { sx = h.w.states["root/tabs"].scroll.X })
+	if sx > 1 {
+		t.Fatalf("already-selected tab was not scrolled back into view: scroll.X=%g", sx)
+	}
+
+	// Same behavior even when OnSelect is nil.
+	update(h, v, func() { withOnSelect = false })
+	must(t, h.Scroll("root/tabs", 180))
+	must(t, h.Click("root/tabs/overflow"))
+	must(t, h.Click("root/tabs/overflow/menu/t0"))
+	h.do(func() { sx = h.w.states["root/tabs"].scroll.X })
+	if sx > 1 {
+		t.Fatalf("already-selected tab with nil OnSelect was not revealed: scroll.X=%g", sx)
+	}
+	noErrors(t, h)
+}
+
+func TestTabsIncrementalCompareDragIgnoreAndReorder(t *testing.T) {
+	fn := func(*Cx, string, int) {}
+	a := &tabReorderSpec{vertical: false, tabs: []tabReorderEntry{{key: "a", pinned: true, disabled: false}}, onReorder: fn}
+	b := &tabReorderSpec{vertical: false, tabs: []tabReorderEntry{{key: "a", pinned: true, disabled: false}}, onReorder: fn}
+	if !a.equalValues(b) {
+		t.Fatal("identical tabReorderSpecs reported unequal")
+	}
+	b.tabs[0].disabled = true
+	if a.equalValues(b) {
+		t.Fatal("tabReorderSpec.equalValues ignored disabled change")
+	}
+	b.tabs[0].disabled = false
+	b.onReorder = nil
+	if a.equalValues(b) {
+		t.Fatal("tabReorderSpec.equalValues ignored onReorder presence")
+	}
+	var nilSpec *tabReorderSpec
+	if !nilSpec.equalValues(nil) || a.equalValues(nil) {
+		t.Fatal("tabReorderSpec.equalValues nil handling failed")
+	}
+}

@@ -410,8 +410,7 @@ type builder struct {
 	reservedOverflowBuf          [2]string
 	reservedOverflowIDs          []string
 	toolbars                     []builtToolbar
-	tabReveals                   []tabReveal
-	tabsMeasures                 []tabsMeasureTask
+	tabsBuild                    *tabsBuildState
 	// relayout is set when list rows were built for a viewport or scroll
 	// offset that layout then changed.
 	relayout bool
@@ -1339,8 +1338,11 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	if res := b.resolveScrolls(final); res != passDone {
 		return nil, res, nil, b.buildPostCommit, nil
 	}
-	if !final && (b.relayout || b.focusMoved) {
-		return nil, passRelayout, nil, b.buildPostCommit, nil
+	if b.relayout || b.focusMoved {
+		if !final {
+			return nil, passRelayout, nil, b.buildPostCommit, nil
+		}
+		w.markDirty()
 	}
 	if !final && w.sizeChanged(b.f.sizeWatch) {
 		// Report the sizes before painting and build again (OnSizeChange).

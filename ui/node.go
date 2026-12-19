@@ -202,6 +202,9 @@ func (n *nodeBuild) builtInIcon() IconName {
 	return 0
 }
 
+// nodeBuildFlags packs per-node immutable build, pointer-visual, dynamic-style,
+// and drag-ignore flags. Keep every flag in this iota block so bits never
+// collide across files.
 type nodeBuildFlags uint8
 
 const (
@@ -213,6 +216,11 @@ const (
 	nodeHoverFullFrame
 	// nodePressStyle marks a presented node whose press state repaints or styles it.
 	nodePressStyle
+	// nodeStyleProbed records that dynamic PaintStyle effect probing ran on this build.
+	// Shared builds and placement copies retain this immutable flag.
+	nodeStyleProbed
+	// nodeStyleEffect marks a dynamic PaintStyle that transforms geometry.
+	nodeStyleEffect
 	// nodeDragIgnore prevents presses on a subtree from arming an ancestor drag.
 	nodeDragIgnore
 )

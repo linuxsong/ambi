@@ -198,11 +198,12 @@ func (b *builder) paintDragIndicator(sc *scene.Scene) {
 	}
 	ind := d.indicator
 	bar := ind.rect
-	if !ind.clip.Empty() {
-		bar = bar.Intersect(ind.clip)
-	}
 	if bar.Empty() {
 		return
+	}
+	if !ind.clip.Empty() {
+		sc.PushClip(b.phys(ind.clip))
+		defer sc.PopClip()
 	}
 	accent := b.th.Accent
 	switch ind.kind {

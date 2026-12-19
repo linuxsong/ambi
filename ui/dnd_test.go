@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 type dndList struct {
@@ -756,4 +757,98 @@ func TestDragDesktopCancelPathsDoNotDrop(t *testing.T) {
 			noErrors(t, h)
 		})
 	}
+}
+
+func TestDragIgnoreWithDynamicPaintStyleAndBusySource(t *testing.T) {
+	v := newView(func(*Cx) Element {
+		guard := Div().ID("guard").DragIgnore().Width(60).Height(30).
+			PaintStyle(func(_ FrameClock, s *Style) { s.Background(blue) })
+		busySrc := Div().ID("busy").Width(60).Height(30).Draggable("busy")
+		busySrc.attrs().busy = true
+		return Div().ID("root").Column().Gap(4).Child(
+			Div().ID("card").Row().Width(180).Height(40).Draggable("card").Child(guard),
+			busySrc,
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 160, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	h.do(func() {
+		gn := h.w.presented.byID.get("root/card/guard")
+		if gn == nil || !gn.dragIgnore() {
+			t.Fatalf("guard lost dragIgnore bit: %+v", gn)
+		}
+		if gn.buildFlags&nodeStyleProbed == 0 {
+			t.Fatal("PaintStyle node was not probed (nodeStyleProbed bit collision?)")
+		}
+		if gn.hasDynamicEffect() {
+			t.Fatal("non-transform PaintStyle falsely reported hasDynamicEffect")
+		}
+	})
+	// Guard without PaintStyle transform still prevents ancestor drag.
+	if err := h.StartDrag("root/card/guard"); err == nil {
+		t.Fatal("DragIgnore + PaintStyle child unexpectedly armed ancestor drag")
+	}
+	// Busy draggable source refuses to arm.
+	if err := h.StartDrag("root/busy"); err == nil {
+		t.Fatal("busy draggable source unexpectedly armed drag")
+	}
+	// Busy source during pre-activation dragMove cancels cleanly.
+	h.do(func() {
+		src := h.w.presented.byID.get("root/card")
+		r := h.w.presented.windowBounds(src)
+		h.w.interact.dnd = &dndState{src: src.id, start: r.Center(), grab: Point{10, 10}}
+		src.attrs = &semAttrs{busy: true}
+		if h.w.dragMove(Point{r.Center().X + 40, r.Center().Y}) {
+			t.Error("dragMove activated a busy source")
+		}
+		if h.w.interact.dnd != nil {
+			t.Error("dragMove did not cancel busy pre-active drag")
+		}
+	})
+	noErrors(t, h)
+}
+
+func TestDragIndicatorUsesRealClipForDot(t *testing.T) {
+	v := newView(func(*Cx) Element {
+		return Div().ID("root").Child(Div().ID("src").Width(80).Height(30).Draggable("src"))
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 200, ManualClock: true})
+	defer h.Close()
+	theme := LightTheme()
+	h.Run(func(a *App) { a.SetTheme(theme) })
+
+	must(t, h.StartDrag("root/src"))
+	h.do(func() {
+		d := h.w.interact.dnd
+		d.indicator = dragIndicator{
+			active:   true,
+			kind:     indicatorLine,
+			rect:     Rect{X: 100, Y: 20, Width: 2, Height: 30},
+			clip:     Rect{X: 90, Y: 20, Width: 40, Height: 30},
+			startDot: true,
+			vertical: true,
+		}
+		h.w.markDirty()
+	})
+	h.Advance(0)
+	var dotFound bool
+	var clipCount int
+	h.do(func() {
+		sc := h.w.presented.scene
+		clipCount = len(sc.Clips)
+		for _, q := range sc.Quads {
+			if q.Fill == toSceneColor(theme.Accent, 1) && q.Radii == scene.UniformRadii(pillRadius) {
+				if !close01(q.Bounds.W, 6) || !close01(q.Bounds.H, 6) {
+					t.Errorf("indicator dot was squashed by clip intersection: %+v", q.Bounds)
+				}
+				dotFound = true
+			}
+		}
+	})
+	if !dotFound || clipCount == 0 {
+		t.Fatalf("expected un-squashed dot under scene clip: dot=%v clips=%d", dotFound, clipCount)
+	}
+	h.Drop()
+	noErrors(t, h)
 }

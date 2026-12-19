@@ -144,6 +144,10 @@ func (d *dndState) isActiveInternal() bool {
 	return d != nil && d.active && !d.external
 }
 
+func (d *dndState) isAutoScrolling() bool {
+	return d != nil && d.active && (d.scroll != "" || d.scrollX != "")
+}
+
 func (w *windowRuntime) dragStillActive(d *dndState) bool {
 	return w.interact.dnd == d && !w.inputRevoked()
 }
@@ -167,20 +171,6 @@ func (d *dndState) clearTransient() {
 	d.preview = nil
 }
 
-// dragSourceBeforeIgnore walks from hit toward the root and returns the
-// nearest drag source unless a closer non-source descendant is marked DragIgnore.
-func dragSourceBeforeIgnore(f *frame, hit *node) *node {
-	for n := hit; n != nil; n = f.parent(n) {
-		if dragSourceTarget(n) {
-			return n
-		}
-		if n.dragIgnore() {
-			return nil
-		}
-	}
-	return nil
-}
-
 // armDrag remembers a press on (or inside) a Draggable element.
 func (w *windowRuntime) armDrag(hit, pressed *node, p Point) {
 	f := w.presented
@@ -190,8 +180,8 @@ func (w *windowRuntime) armDrag(hit, pressed *node, p Point) {
 		(pressed != nil && (pressed.kind == kindTextField || pressed.onDrag != nil || pressed.selectable)) {
 		return
 	}
-	src := dragSourceBeforeIgnore(f, hit)
-	if src == nil || src.disabled || f.blocked(src) {
+	src := targetUntil(f, hit, dragSourceTarget, (*node).dragIgnore)
+	if src == nil || src.disabled || src.isBusy() || f.blocked(src) {
 		return
 	}
 	r := f.windowBounds(src)
@@ -218,7 +208,7 @@ func (w *windowRuntime) dragMove(p Point) bool {
 	// auto-scrolled out of the built rows); nil src matches no node below.
 	src := f.byID.get(d.src)
 	if !d.active {
-		if src == nil || !dragSourceTarget(src) || src.disabled || src.isHidden() ||
+		if src == nil || !dragSourceTarget(src) || src.disabled || src.isBusy() || src.isHidden() ||
 			f.blocked(src) || !f.window(src).shows(src.bounds) ||
 			(d.pressToken != 0 && w.interact.activeTokenFor(d.pressID) != d.pressToken) {
 			w.cancelDrag()
@@ -469,7 +459,7 @@ func (w *windowRuntime) endDrag(notify bool) {
 // edge or a text selection is dragged beyond a multi-line field; frames
 // then keep coming like for an animation.
 func (w *windowRuntime) autoScrolling() bool {
-	if d := w.interact.dnd; d != nil && d.active && (d.scroll != "" || d.scrollX != "") {
+	if w.interact.dnd.isAutoScrolling() {
 		return true
 	}
 	n, _, _ := w.areaSelectionTarget()
@@ -481,7 +471,7 @@ func (w *windowRuntime) autoScrolling() bool {
 func (w *windowRuntime) autoScroll() {
 	w.scrollAreaSelection()
 	d := w.interact.dnd
-	if d == nil || !d.active || (d.scroll == "" && d.scrollX == "") || w.presented == nil {
+	if !d.isAutoScrolling() || w.presented == nil {
 		return
 	}
 	now := w.now()
@@ -537,7 +527,7 @@ func (w *windowRuntime) checkDragScrollAxis(prev, f *frame, targetID *string, ve
 // so the target at the edge also gets a hover update.
 func (w *windowRuntime) notifyDragScroll(prev, f *frame) {
 	d := w.interact.dnd
-	if d == nil || !d.active || (d.scroll == "" && d.scrollX == "") {
+	if !d.isAutoScrolling() {
 		return
 	}
 	yID, yMoved := w.checkDragScrollAxis(prev, f, &d.scroll, d.velocity, false)

@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"math"
 	"runtime"
 	"slices"
+	"unique"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -340,6 +342,33 @@ type scopedElement struct {
 
 func (scopedElement) isElement() {}
 
+type tabsBuildState struct {
+	reveals  []tabReveal
+	measures []tabsMeasureTask
+}
+
+func (b *builder) ensureTabsBuild() *tabsBuildState {
+	if b.tabsBuild == nil {
+		b.tabsBuild = &tabsBuildState{}
+	}
+	return b.tabsBuild
+}
+
+func (b *builder) tabsMeasureLen() int {
+	if b.tabsBuild == nil {
+		return 0
+	}
+	return len(b.tabsBuild.measures)
+}
+
+func (b *builder) resetTabsMeasures(start int) {
+	if b.tabsBuild == nil || start >= len(b.tabsBuild.measures) {
+		return
+	}
+	clear(b.tabsBuild.measures[start:])
+	b.tabsBuild.measures = b.tabsBuild.measures[:start]
+}
+
 type tabsMeasureTask struct {
 	bar      *node
 	wrapper  *node
@@ -372,15 +401,98 @@ func ensureTabsState(st *elemState) *tabsState {
 	return ts
 }
 
-func hashTabsFit(mode TabOverflowMode, vertical bool, selected string, tabs []tabItem) uint64 {
+const tabsBarSet0 = sGapX | sGapY |
+	sAlignItems | sAlignContent | sJustify |
+	sOverflowX | sOverflowY | sScrollbarVisibility |
+	sCursor |
+	sTransition | sDelay | sEase |
+	sLayoutAnim | sLayoutKey | sEnter | sExit | sEnterTiming | sExitTiming
+
+// splitTabsWrappedStyle partitions caller style between the anonymous wrapper
+// (outer geometry, borders, background, padding, inherited typography) and the
+// identified focusable RoleTabList bar (inner alignment, gap, scroll, cursor,
+// and transition/motion properties). Every cleared bit clears its field and
+// canonicalizes the motion handle to preserve Style value equality.
+func splitTabsWrappedStyle(src *Style) (wrapStyle, barStyle Style) {
+	wrapStyle = *src
+	wrapStyle.set[0] &^= tabsBarSet0
+	wrapStyle.gapX, wrapStyle.gapY = 0, 0
+	wrapStyle.alignItems, wrapStyle.alignCont, wrapStyle.justify = 0, 0, 0
+	wrapStyle.overflowX, wrapStyle.overflowY = 0, 0
+	wrapStyle.scrollbarVisibility = 0
+	wrapStyle.cursor = 0
+	wrapStyle.transition, wrapStyle.delay = 0, 0
+	wrapStyle.ease = 0
+	if src.motion != (unique.Handle[motionStyle]{}) {
+		wrapStyle.setMotion(src.motionValues().keep(wrapStyle.set[0]))
+	}
+
+	barSet0 := src.set[0] & tabsBarSet0
+	barStyle.set[0] = barSet0
+	if barSet0&sGapX != 0 {
+		barStyle.gapX = src.gapX
+	}
+	if barSet0&sGapY != 0 {
+		barStyle.gapY = src.gapY
+	}
+	if barSet0&sAlignItems != 0 {
+		barStyle.alignItems = src.alignItems
+	}
+	if barSet0&sAlignContent != 0 {
+		barStyle.alignCont = src.alignCont
+	}
+	if barSet0&sJustify != 0 {
+		barStyle.justify = src.justify
+	}
+	if barSet0&sOverflowX != 0 {
+		barStyle.overflowX = src.overflowX
+	}
+	if barSet0&sOverflowY != 0 {
+		barStyle.overflowY = src.overflowY
+	}
+	if barSet0&sScrollbarVisibility != 0 {
+		barStyle.scrollbarVisibility = src.scrollbarVisibility
+	}
+	if barSet0&sCursor != 0 {
+		barStyle.cursor = src.cursor
+	}
+	if barSet0&sTransition != 0 {
+		barStyle.transition = src.transition
+	}
+	if barSet0&sDelay != 0 {
+		barStyle.delay = src.delay
+	}
+	if barSet0&sEase != 0 {
+		barStyle.ease = src.ease
+	}
+	if barSet0&motionBits != 0 && src.motion != (unique.Handle[motionStyle]{}) {
+		barStyle.setMotion(src.motionValues().keep(barSet0))
+	}
+	return wrapStyle, barStyle
+}
+
+func hashTabsFit(b *builder, e *TabsElement, wrapStyle, barStyle *Style, ts textStyle) uint64 {
 	const (
 		offset64 uint64 = 14695981039346656037
 		prime64  uint64 = 1099511628211
 	)
 	h := offset64
-	mixByte := func(b byte) {
-		h ^= uint64(b)
+	mixByte := func(v byte) {
+		h ^= uint64(v)
 		h *= prime64
+	}
+	mixU32 := func(v uint32) {
+		mixByte(byte(v))
+		mixByte(byte(v >> 8))
+		mixByte(byte(v >> 16))
+		mixByte(byte(v >> 24))
+	}
+	mixBool := func(v bool) {
+		if v {
+			mixByte(1)
+		} else {
+			mixByte(0)
+		}
 	}
 	mixStr := func(s string) {
 		for i := range len(s) {
@@ -388,12 +500,24 @@ func hashTabsFit(mode TabOverflowMode, vertical bool, selected string, tabs []ta
 		}
 		mixByte(0)
 	}
-	mixByte(byte(mode))
-	if vertical {
-		mixByte(1)
-	}
-	mixStr(selected)
-	for _, tab := range tabs {
+	mixByte(byte(e.overflow))
+	mixBool(e.vertical)
+	mixStr(e.selected)
+	mixBool(e.onClose != nil)
+	mixBool(e.parts != nil)
+	mixU32(math.Float32bits(b.th.FontSize))
+	mixU32(math.Float32bits(b.th.ControlHeight))
+	mixU32(math.Float32bits(b.effectiveTextScale()))
+	mixStr(b.th.FontFamily.id.String())
+	mixU32(math.Float32bits(barStyle.gapX))
+	mixU32(math.Float32bits(barStyle.gapY))
+	mixU32(math.Float32bits(wrapStyle.fontSize))
+	mixByte(byte(wrapStyle.textRole))
+	mixBool(wrapStyle.set[1]&sTextScaleFixed != 0)
+	mixBool(wrapStyle.textScaleFixed)
+	mixU32(math.Float32bits(ts.size))
+	mixBool(ts.fixedTextScale)
+	for _, tab := range e.tabs {
 		mixStr(tab.key)
 		mixStr(tab.title)
 		var flags byte
@@ -402,6 +526,15 @@ func hashTabsFit(mode TabOverflowMode, vertical bool, selected string, tabs []ta
 		}
 		if tab.disabled() {
 			flags |= 2
+		}
+		if e.onClose != nil && (tab.custom == nil || !tab.custom.fixed) {
+			flags |= 4
+		}
+		if tab.custom != nil && tab.custom.icon != nil {
+			flags |= 8
+		}
+		if tab.custom != nil && tab.custom.content != nil {
+			flags |= 16
 		}
 		mixByte(flags)
 	}
@@ -456,13 +589,16 @@ func (t *TabsElement) lowerTabsOverflow(b *builder, fullID string, indices []int
 			Title:    tab.title,
 			Disabled: disabled,
 			OnSelect: func(cx *Cx) {
-				if onSelect == nil || disabled {
+				if disabled {
 					return
 				}
 				if ts := readTabsState(cx.w, fullID); ts != nil {
 					ts.revealed = ""
+					cx.w.markDirty()
 				}
-				onSelect(cx, key)
+				if key != selected && onSelect != nil {
+					onSelect(cx, key)
+				}
 			},
 		}
 		if t.overflow == TabOverflowScrollMenu {
@@ -697,34 +833,34 @@ func (t *TabsElement) lowerTabItem(b *builder, barID string, i, sel int, tab tab
 
 // inherited reports whether an ancestor disables the bar.
 func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivElement, int) {
-	return t.lowerTabsWithIndices(b, scope, inherited, nil, false)
+	return t.lowerTabsWithIndices(b, scope, inherited, nil, false, Style{})
 }
 
-func (t *TabsElement) lowerTabsWithIndices(b *builder, scope string, inherited bool, visible []int, wrapped bool) (*DivElement, int) {
+func (t *TabsElement) lowerTabsWithIndices(b *builder, scope string, inherited bool, visible []int, wrapped bool, barStyle Style) (*DivElement, int) {
 	th := b.th
 	barBase := t.base
 	if wrapped {
-		barBase.style = Style{}
-		barBase.st = stateStyles{}
+		barBase.style = barStyle
 	}
 	d := &DivElement{base: barBase, focusable: true}
 	d.role = RoleTabList
 	def := &Style{}
 	if t.vertical {
 		def.Column().AlignItems(Stretch).Gap(2).Shrink(0).OverflowYScroll().
-			TextColor(th.TextMuted).applyBodyDefaults(th).ScrollbarVisibilityY(ScrollbarVisibilityHidden)
+			ScrollbarVisibilityY(ScrollbarVisibilityHidden)
 		if wrapped {
 			def.Grow(1).MinHeight(0)
+		} else {
+			def.TextColor(th.TextMuted).applyBodyDefaults(th)
 		}
 		d.ownAttrs().orientation = semanticOrientationVertical
 	} else {
 		def.Row().AlignItems(Stretch).Gap(2).Shrink(0).OverflowXScroll().
-			TextColor(th.TextMuted).applyBodyDefaults(th).ScrollbarVisibilityX(ScrollbarVisibilityHidden)
-		if !wrapped || t.base.style.set[0]&(sHeight|sMinH) == 0 {
-			def.MinHeight(th.ControlHeight + 2)
-		}
+			ScrollbarVisibilityX(ScrollbarVisibilityHidden)
 		if wrapped {
 			def.Grow(1).MinWidth(0)
+		} else {
+			def.MinHeight(th.ControlHeight + 2).TextColor(th.TextMuted).applyBodyDefaults(th)
 		}
 	}
 	d.defaults = def
@@ -759,8 +895,9 @@ func (t *TabsElement) lowerTabsWithIndices(b *builder, scope string, inherited b
 }
 
 type tabReorderEntry struct {
-	key    string
-	pinned bool
+	key      string
+	pinned   bool
+	disabled bool
 }
 
 type tabReorderSpec struct {
@@ -768,6 +905,23 @@ type tabReorderSpec struct {
 	tabs      []tabReorderEntry
 	onReorder func(cx *Cx, key string, toIndex int)
 }
+
+func (s *tabReorderSpec) equalValues(other *tabReorderSpec) bool {
+	if s == nil || other == nil {
+		return s == other
+	}
+	return s.vertical == other.vertical &&
+		(s.onReorder != nil) == (other.onReorder != nil) &&
+		slices.Equal(s.tabs, other.tabs)
+}
+
+type tabReorderStatus uint8
+
+const (
+	tabReorderInvalidSession tabReorderStatus = iota
+	tabReorderNoTarget
+	tabReorderValid
+)
 
 type tabDragData struct {
 	tabsID   string
@@ -824,23 +978,31 @@ func tabInsertionIndicator(r, clip Rect, vertical, after bool, dir LayoutDirecti
 	}
 }
 
-func (w *windowRuntime) resolveTabReorder(f *frame, drag tabDragData, hit *node, p Point) (*tabReorderSpec, int, int, dragIndicator, bool) {
+func (w *windowRuntime) resolveTabReorder(f *frame, drag tabDragData, hit *node, p Point) (*tabReorderSpec, int, int, dragIndicator, tabReorderStatus) {
 	bar := f.byID.get(drag.tabsID)
 	if bar == nil || bar.isHidden() || bar.disabled || f.blocked(bar) {
-		return nil, 0, 0, dragIndicator{}, false
+		return nil, 0, 0, dragIndicator{}, tabReorderInvalidSession
 	}
 	spec := f.tabReorders[bar.nodeBuild]
-	if spec == nil || spec.onReorder == nil {
-		return nil, 0, 0, dragIndicator{}, false
+	if spec == nil || spec.onReorder == nil || spec.vertical != drag.vertical {
+		return nil, 0, 0, dragIndicator{}, tabReorderInvalidSession
+	}
+	fromIdx := tabReorderIndex(spec.tabs, drag.key)
+	if fromIdx < 0 || spec.tabs[fromIdx].pinned != drag.pinned || spec.tabs[fromIdx].disabled {
+		return nil, 0, 0, dragIndicator{}, tabReorderInvalidSession
 	}
 	targetTab := findTabInBar(f, bar, hit)
 	if targetTab == nil || targetTab.isHidden() {
-		return nil, 0, 0, dragIndicator{}, false
+		return nil, 0, 0, dragIndicator{}, tabReorderNoTarget
 	}
-	fromIdx := tabReorderIndex(spec.tabs, drag.key)
 	targetIdx := tabReorderIndex(spec.tabs, lastIDSegment(targetTab.id))
-	if fromIdx < 0 || targetIdx < 0 || spec.tabs[targetIdx].pinned != drag.pinned {
-		return nil, 0, 0, dragIndicator{}, false
+	if targetIdx < 0 || spec.tabs[targetIdx].pinned != drag.pinned {
+		return nil, 0, 0, dragIndicator{}, tabReorderNoTarget
+	}
+	for i := min(fromIdx, targetIdx); i <= max(fromIdx, targetIdx); i++ {
+		if spec.tabs[i].pinned != drag.pinned {
+			return nil, 0, 0, dragIndicator{}, tabReorderNoTarget
+		}
 	}
 	local := f.local(targetTab, p)
 	sz := targetTab.localSize(f.scale)
@@ -858,20 +1020,27 @@ func (w *windowRuntime) resolveTabReorder(f *frame, drag tabDragData, hit *node,
 	}
 	clip := f.windowBounds(bar).Intersect(f.window(bar).clip)
 	ind := tabInsertionIndicator(f.windowBounds(targetTab), clip, drag.vertical, after, targetTab.ts.layoutDirection)
-	return spec, fromIdx, toIdx, ind, true
+	return spec, fromIdx, toIdx, ind, tabReorderValid
 }
 
 func (w *windowRuntime) updateTabDragIndicator(d *dndState, drag tabDragData, hit *node, p Point) {
 	if w.presented == nil {
-		d.indicator = dragIndicator{}
+		w.cancelDrag()
 		return
 	}
-	_, fromIdx, toIdx, ind, ok := w.resolveTabReorder(w.presented, drag, hit, p)
-	if !ok || toIdx == fromIdx {
+	_, fromIdx, toIdx, ind, status := w.resolveTabReorder(w.presented, drag, hit, p)
+	switch status {
+	case tabReorderInvalidSession:
+		w.cancelDrag()
+	case tabReorderNoTarget:
 		d.indicator = dragIndicator{}
-		return
+	case tabReorderValid:
+		if toIdx == fromIdx {
+			d.indicator = dragIndicator{}
+			return
+		}
+		d.indicator = ind
 	}
-	d.indicator = ind
 }
 
 func (w *windowRuntime) finishTabDragRelease(d *dndState, drag tabDragData, p Point) bool {
@@ -882,9 +1051,9 @@ func (w *windowRuntime) finishTabDragRelease(d *dndState, drag tabDragData, p Po
 		return true
 	}
 	f := w.presented
-	spec, fromIdx, toIdx, _, ok := w.resolveTabReorder(f, drag, f.hitTest(p), p)
+	spec, fromIdx, toIdx, _, status := w.resolveTabReorder(f, drag, f.hitTest(p), p)
 	w.cancelDrag()
-	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) || !ok || toIdx == fromIdx {
+	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) || status != tabReorderValid || toIdx == fromIdx {
 		return true
 	}
 	bar := f.byID.get(drag.tabsID)
@@ -950,7 +1119,7 @@ func (b *builder) attachTabsMetadata(e *TabsElement, bar *node, selected int) {
 	if e.onReorder != nil && bar.id != "" && !bar.disabled {
 		entries := make([]tabReorderEntry, len(e.tabs))
 		for i, tab := range e.tabs {
-			entries[i] = tabReorderEntry{key: tab.key, pinned: tab.pinned()}
+			entries[i] = tabReorderEntry{key: tab.key, pinned: tab.pinned(), disabled: tab.disabled()}
 		}
 		if b.f.tabReorders == nil {
 			b.f.tabReorders = make(map[*nodeBuild]*tabReorderSpec)
@@ -962,7 +1131,8 @@ func (b *builder) attachTabsMetadata(e *TabsElement, bar *node, selected int) {
 		}
 	}
 	if selected >= 0 {
-		b.tabReveals = append(b.tabReveals, tabReveal{bar: bar, selected: e.selected})
+		tb := b.ensureTabsBuild()
+		tb.reveals = append(tb.reveals, tabReveal{bar: bar, selected: e.selected})
 	}
 }
 
@@ -985,7 +1155,8 @@ func (b *builder) buildTabs(e *TabsElement, parent *node, owner View, scope stri
 		}
 	}
 	st := readTabsState(b.w, fullID)
-	sig := hashTabsFit(e.overflow, e.vertical, e.selected, e.tabs)
+	wrapStyle, barStyle := splitTabsWrappedStyle(&e.base.style)
+	sig := hashTabsFit(b, e, &wrapStyle, &barStyle, ts)
 	var visible, hidden []int
 	var showBtn bool
 	if e.overflow == TabOverflowScrollMenu {
@@ -1000,18 +1171,20 @@ func (b *builder) buildTabs(e *TabsElement, parent *node, owner View, scope stri
 		visible, hidden = tabOverflowPlan(e.tabs, e.selected, overflowCount)
 		showBtn = len(hidden) > 0
 	}
-	d, selected := e.lowerTabsWithIndices(b, scope, disabled, visible, true)
+	d, selected := e.lowerTabsWithIndices(b, scope, disabled, visible, true, barStyle)
 	wrapDef := &Style{}
 	if e.vertical {
-		wrapDef.Column().AlignItems(Stretch).Shrink(0)
+		wrapDef.Column().AlignItems(Stretch).Shrink(0).TextColor(b.th.TextMuted).applyBodyDefaults(b.th)
 	} else {
-		wrapDef.Row().AlignItems(Stretch).Shrink(0)
+		wrapDef.Row().AlignItems(Stretch).Shrink(0).MinHeight(b.th.ControlHeight + 2).
+			TextColor(b.th.TextMuted).applyBodyDefaults(b.th)
 	}
 	wrapper := &DivElement{
 		defaults: wrapDef,
 		children: []Element{d},
 	}
-	wrapper.style, wrapper.st = e.base.style, e.base.st
+	wrapper.style = wrapStyle
+	wrapper.private = e.private
 	if showBtn {
 		btn := e.lowerTabsOverflow(b, fullID, hidden, disabled || e.disabled)
 		wrapper.children = append(wrapper.children, scopedElement{el: btn, scope: fullID})
@@ -1026,7 +1199,8 @@ func (b *builder) buildTabs(e *TabsElement, parent *node, owner View, scope stri
 	for i, tab := range e.tabs {
 		pinned[i] = tab.pinned()
 	}
-	b.tabsMeasures = append(b.tabsMeasures, tabsMeasureTask{
+	tb := b.ensureTabsBuild()
+	tb.measures = append(tb.measures, tabsMeasureTask{
 		bar:      bar,
 		wrapper:  wn,
 		fullID:   fullID,
@@ -1039,33 +1213,70 @@ func (b *builder) buildTabs(e *TabsElement, parent *node, owner View, scope stri
 	return wn
 }
 
+func tabChildMainSize(child *node, zoom float32, vertical bool) float32 {
+	if vertical {
+		return child.bounds.Height/zoom + child.style.margin[0] + child.style.margin[2]
+	}
+	return child.bounds.Width/zoom + child.style.margin[1] + child.style.margin[3]
+}
+
+func tabsContentMainSize(bar *node, vertical bool) float32 {
+	zoom := bar.zoom
+	if zoom <= 0 {
+		zoom = 1
+	}
+	gap := bar.style.gapX
+	l, top, r, bot := bar.contentInsets()
+	total := l + r
+	if vertical {
+		gap = bar.style.gapY
+		total = top + bot
+	}
+	for i, child := range bar.children {
+		if i > 0 {
+			total += gap
+		}
+		total += tabChildMainSize(child, zoom, vertical)
+	}
+	return total
+}
+
 func (b *builder) measureTabsOverflow(final bool) {
-	for i := range b.tabsMeasures {
-		b.measureOneTabsOverflow(&b.tabsMeasures[i], final)
+	b.measureTabsOverflowRange(0, final)
+}
+
+func (b *builder) measureTabsOverflowRange(start int, final bool) {
+	if b.tabsBuild == nil {
+		return
+	}
+	measures := b.tabsBuild.measures
+	for i := start; i < len(measures); i++ {
+		b.measureOneTabsOverflow(&measures[i], final)
 	}
 }
 
 func (b *builder) measureOneTabsOverflow(task *tabsMeasureTask, final bool) {
+	_ = final
 	bar := task.bar
 	if bar == nil || bar.isHidden() || task.wrapper == nil {
 		return
+	}
+	zoom := bar.zoom
+	if zoom <= 0 {
+		zoom = 1
 	}
 	ts := ensureTabsState(b.w.state(task.fullID))
 	if ts.relayoutGen != b.w.gen {
 		ts.relayoutGen = b.w.gen
 		ts.relayoutCount = 0
 	}
-	avail := task.wrapper.contentBox().Width / bar.zoom
+	avail := task.wrapper.contentBox().Width / zoom
 	if task.vertical {
-		avail = task.wrapper.contentBox().Height / bar.zoom
+		avail = task.wrapper.contentBox().Height / zoom
 	}
 	if task.mode == TabOverflowScrollMenu {
-		span := bar.scrollSpanX()
-		if task.vertical {
-			span = bar.scrollSpanY()
-		}
-		want := span > 0.5
-		if want != ts.overflowing && !final && ts.relayoutCount < 2 {
+		want := tabsContentMainSize(bar, task.vertical) > avail+0.5
+		if want != ts.overflowing && ts.relayoutCount < 2 {
 			ts.overflowing = want
 			ts.fitSig = task.sig
 			ts.lastAvail = avail
@@ -1076,7 +1287,7 @@ func (b *builder) measureOneTabsOverflow(task *tabsMeasureTask, final bool) {
 	}
 	if ts.overflowCount > 0 {
 		changed := task.sig != ts.fitSig || absDiff(avail, ts.lastAvail) > 0.5
-		if changed && !final && ts.relayoutCount < 2 {
+		if changed && ts.relayoutCount < 2 {
 			ts.overflowCount = 0
 			ts.fitSig = task.sig
 			ts.lastAvail = avail
@@ -1088,7 +1299,7 @@ func (b *builder) measureOneTabsOverflow(task *tabsMeasureTask, final bool) {
 	wantCount := b.fitTabsOverflowCount(task, avail)
 	ts.fitSig = task.sig
 	ts.lastAvail = avail
-	if wantCount > 0 && !final && ts.relayoutCount < 2 {
+	if wantCount > 0 && ts.relayoutCount < 2 {
 		ts.overflowCount = wantCount
 		ts.relayoutCount++
 		b.relayout = true
@@ -1101,45 +1312,35 @@ func (b *builder) fitTabsOverflowCount(task *tabsMeasureTask, avail float32) int
 	if len(tabs) == 0 || len(tabs) != len(task.pinned) {
 		return 0
 	}
+	zoom := bar.zoom
+	if zoom <= 0 {
+		zoom = 1
+	}
+	if tabsContentMainSize(bar, task.vertical) <= avail+0.5 {
+		return 0
+	}
 	gap := bar.style.gapX
-	l, t, r, bot := bar.contentInsets()
+	l, top, r, bot := bar.contentInsets()
 	padMain := l + r
 	if task.vertical {
 		gap = bar.style.gapY
-		padMain = t + bot
+		padMain = top + bot
 	}
-	sizeOf := func(n *node) float32 {
-		if task.vertical {
-			return n.bounds.Height / bar.zoom
-		}
-		return n.bounds.Width / bar.zoom
-	}
-	total := padMain
-	for i, child := range tabs {
-		if i > 0 {
-			total += gap
-		}
-		total += sizeOf(child)
-	}
-	if total <= avail+0.5 {
-		return 0
-	}
-	btnSize := max(b.th.ControlHeight, 32) + gap
+	btnSize := max(b.th.ControlHeight, 16+resolveThemeFontSize(b.th)*b.effectiveTextScale())
 	if task.vertical {
-		btnSize = b.th.ControlHeight + gap
+		btnSize = b.th.ControlHeight
 	}
 	budget := max(0, avail-btnSize-padMain)
 	used := float32(0)
 	priority := 0
 	for i, child := range tabs {
-		isSel := child.selected
-		if !task.pinned[i] && !isSel {
+		if !task.pinned[i] && !child.selected {
 			continue
 		}
 		if priority > 0 {
 			used += gap
 		}
-		used += sizeOf(child)
+		used += tabChildMainSize(child, zoom, task.vertical)
 		priority++
 	}
 	normalCount, keptNormal := 0, 0
@@ -1151,7 +1352,7 @@ func (b *builder) fitTabsOverflowCount(task *tabsMeasureTask, avail float32) int
 		if keptNormal < normalCount-1 {
 			continue
 		}
-		need := sizeOf(child)
+		need := tabChildMainSize(child, zoom, task.vertical)
 		if priority+keptNormal > 0 {
 			need += gap
 		}
@@ -1190,13 +1391,15 @@ type tabReveal struct {
 }
 
 func (b *builder) flushTabReveals() {
-	for _, r := range b.tabReveals {
+	if b.tabsBuild == nil || len(b.tabsBuild.reveals) == 0 {
+		return
+	}
+	reveals := b.tabsBuild.reveals
+	for _, r := range reveals {
 		b.revealTab(r.bar, r.selected)
 	}
-	if len(b.tabReveals) != 0 {
-		clear(b.tabReveals)
-		b.tabReveals = b.tabReveals[:0]
-	}
+	clear(reveals)
+	b.tabsBuild.reveals = reveals[:0]
 }
 
 // tabCloseRecord is a tab closed with Delete (or Backspace on macOS) on the

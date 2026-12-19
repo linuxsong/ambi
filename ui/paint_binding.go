@@ -88,12 +88,8 @@ func (p *paintBindings) empty() bool {
 		p.opacity == nil && p.scaleEffect == nil && p.rotationEffect == nil && len(p.styles) == 0
 }
 
-// Keep discovery on the slot's node version, never on the declaration.
-// Shared builds and placement copies retain these immutable flags.
-const (
-	nodeStyleProbed = nodePressStyle << 1
-	nodeStyleEffect = nodeStyleProbed << 1
-)
+// nodeStyleProbed and nodeStyleEffect are declared in nodeBuildFlags (ui/node.go)
+// so all bits share one iota block.
 
 func (n *node) hasDynamicEffect() bool {
 	p := n.paintBindings()

@@ -121,19 +121,27 @@ func tabIndicatorTarget(bar *node, options tabIndicatorOptions) (vec4, bool) {
 	if bar == nil || bar.isHidden() || bar.decoration != decorationTabIndicator {
 		return vec4{}, false
 	}
+	pos := options.position
+	if !options.hasPosition {
+		if options.vertical {
+			pos = TabIndicatorEnd
+		} else {
+			pos = TabIndicatorBottom
+		}
+	}
 	for _, tab := range bar.children {
 		if !tab.selected || tab.isHidden() {
 			continue
 		}
-		if options.vertical {
-			return tabIndicatorVerticalTarget(bar, tab, options)
+		if pos == TabIndicatorTop || pos == TabIndicatorBottom {
+			return tabIndicatorHorizontalTarget(bar, tab, options, pos)
 		}
-		return tabIndicatorHorizontalTarget(bar, tab, options)
+		return tabIndicatorVerticalTarget(bar, tab, options, pos)
 	}
 	return vec4{}, false
 }
 
-func tabIndicatorHorizontalTarget(bar, tab *node, options tabIndicatorOptions) (vec4, bool) {
+func tabIndicatorHorizontalTarget(bar, tab *node, options tabIndicatorOptions, pos TabIndicatorPosition) (vec4, bool) {
 	box := tab.bounds
 	thickness := float32(2)
 	if options.hasThickness {
@@ -159,13 +167,13 @@ func tabIndicatorHorizontalTarget(bar, tab *node, options tabIndicatorOptions) (
 		return vec4{}, false
 	}
 	y := (box.Y - bar.bounds.Y) / bar.zoom
-	if options.position != TabIndicatorTop {
+	if pos != TabIndicatorTop {
 		y = (box.Y+box.Height-bar.bounds.Y)/bar.zoom - thickness
 	}
 	return vec4{(box.X - bar.bounds.X) / bar.zoom, box.Width / bar.zoom, y, thickness}, true
 }
 
-func tabIndicatorVerticalTarget(bar, tab *node, options tabIndicatorOptions) (vec4, bool) {
+func tabIndicatorVerticalTarget(bar, tab *node, options tabIndicatorOptions, pos TabIndicatorPosition) (vec4, bool) {
 	box := tab.bounds
 	thickness := float32(2)
 	if options.hasThickness {
@@ -189,13 +197,6 @@ func tabIndicatorVerticalTarget(bar, tab *node, options tabIndicatorOptions) (ve
 	}
 	if box.Height <= 0 {
 		return vec4{}, false
-	}
-	pos := options.position
-	if !options.hasPosition {
-		pos = TabIndicatorEnd
-	}
-	if pos == TabIndicatorBottom || pos == TabIndicatorTop {
-		return tabIndicatorHorizontalTarget(bar, tab, options)
 	}
 	isRTL := bar.ts.layoutDirection == LayoutDirectionRightToLeft
 	onRight := (pos == TabIndicatorEnd) != isRTL

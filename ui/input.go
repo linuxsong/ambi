@@ -56,6 +56,12 @@ func (f *frame) blocked(n *node) bool {
 // of an anchored layer: a press on a menu's padding or separator does not
 // reach the element the menu was declared in.
 func target(f *frame, hit *node, ok func(*node) bool) *node {
+	return targetUntil(f, hit, ok, nil)
+}
+
+// targetUntil behaves like target, and also stops returning nil when stop
+// matches a non-matching node (after checking ok on that node).
+func targetUntil(f *frame, hit *node, ok, stop func(*node) bool) *node {
 	for n := hit; n != nil; n = f.parent(n) {
 		// Anonymous buttons and checkboxes still own their hit area.
 		if n.disabled && n.interactive() && (n.id != "" || n.role == RoleButton || n.role == RoleCheckbox) {
@@ -64,7 +70,7 @@ func target(f *frame, hit *node, ok func(*node) bool) *node {
 		if ok(n) {
 			return n
 		}
-		if n.isBusy() || n.layer != nil || n.kind == kindWebView {
+		if (stop != nil && stop(n)) || n.isBusy() || n.layer != nil || n.kind == kindWebView {
 			return nil
 		}
 	}

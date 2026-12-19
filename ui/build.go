@@ -1814,7 +1814,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		b.fixedTextScale = ts.fixedTextScale
 		n := b.buildDiv(e.lowerButtonScaled(b.th, b.toolbarContext() != toolbarNone, b.controlHeightScale(&e.style)), parent, owner, scope, ts, disabled)
 		b.fixedTextScale = prevFixedTS
-		if e.loading && e.icon == nil && n != nil && len(n.children) != 0 {
+		if e.loading && (e.contentElement() != nil || e.icon == nil) && n != nil && len(n.children) != 0 {
 			n.children[len(n.children)-1].decoration = decorationButtonSpinner
 		}
 		return n

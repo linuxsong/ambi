@@ -6887,13 +6887,29 @@ func TestFrameStabilityModalOrthogonalClosure(t *testing.T) {
 		mSp.Close()
 		winSp.Close()
 
-		// 3. Tray OnOpenChange panic in Phase B leaves Phase A's atomic
-		// SetModalBlocked(true) intact, posts nothing, and cleans up all sync locks.
+		// 3. Tray OnOpenChange panic in Phase B preserves Phase A's atomic
+		// SetModalBlocked(true), releases the panicking tray's transitionDepth,
+		// retains surviving window queues, and schedules one deduplicated
+		// fallback drain that converges winT cleanly.
 		p2 := &s5ModalPlat{}
 		app2 := stage1NewApp(t, p2)
 		defer app2.shutdown()
 
-		winT := app2.OpenWindow(WindowOptions{Title: "WinT", Width: 240, Height: 160}, emptyView())
+		winTPopOpen := true
+		winTDismisses := 0
+		winT := app2.OpenWindow(WindowOptions{Title: "WinT", Width: 240, Height: 160}, newView(func(*Cx) Element {
+			col := Div().ID("root").Width(240).Height(160).Column().Child(
+				WebView("wv").Width(160).Height(60),
+			)
+			if winTPopOpen {
+				col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+					OnDismiss(func(*Cx) {
+						winTPopOpen = false
+						winTDismisses++
+					}).Content(Text("WinTPop")))
+			}
+			return col
+		}))
 		spyT := p2.s5Wins[0]
 		winT.rt.produceFrame(true)
 
@@ -6919,18 +6935,31 @@ func TestFrameStabilityModalOrthogonalClosure(t *testing.T) {
 			defer func() { caught = recover() }()
 			mTray = app2.OpenWindow(WindowOptions{Title: "MTray", Modal: WindowModalityApplication, Width: 180, Height: 120}, emptyView())
 		}()
-		if caught != "tray-boom" || !slices.Equal(spyT.blockedCalls, []bool{true}) || !winT.rt.modalBlocked || !spyT.modalBlocked || len(p2.posts) != 0 {
+		if caught != "tray-boom" || !slices.Equal(spyT.blockedCalls, []bool{true}) || !winT.rt.modalBlocked || !spyT.modalBlocked || len(p2.posts) != 1 {
 			t.Fatalf("tray panic Phase A/B state mismatch: caught=%v blocked=%v rtBlk=%v spyBlk=%v posts=%d",
 				caught, spyT.blockedCalls, winT.rt.modalBlocked, spyT.modalBlocked, len(p2.posts))
 		}
 		if app2.syncingModal || app2.modalSync.phaseBActive || app2.modalSync.burstDepth != 0 ||
-			app2.modalSync.burstSteps != 0 || app2.modalSync.drainPosted ||
-			tr.panel.transitionDepth != 0 || tr.panel.pendingClose != nil ||
-			winT.rt.hasPendingModalSync() || tr.panel.rt.hasPendingModalSync() {
-			t.Fatalf("tray panic left modal sync lock or queue dirty: syncing=%v phaseB=%v depth=%d steps=%d posted=%v trans=%d pendingClose=%v q=(%v,%v)",
+			app2.modalSync.burstSteps != 0 || app2.modalSync.burstCapped || app2.modalSync.burstWarned ||
+			!app2.modalSync.drainPosted || tr.panel.transitionDepth != 0 || tr.panel.pendingClose != nil ||
+			!winT.rt.hasPendingModalSync() {
+			t.Fatalf("tray panic left lock/queue state wrong: syncing=%v phaseB=%v depth=%d steps=%d cap=%v warn=%v posted=%v trans=%d pendingClose=%v q=(%v,%v)",
 				app2.syncingModal, app2.modalSync.phaseBActive, app2.modalSync.burstDepth, app2.modalSync.burstSteps,
-				app2.modalSync.drainPosted, tr.panel.transitionDepth, tr.panel.pendingClose != nil,
+				app2.modalSync.burstCapped, app2.modalSync.burstWarned, app2.modalSync.drainPosted,
+				tr.panel.transitionDepth, tr.panel.pendingClose != nil,
 				winT.rt.hasPendingModalSync(), tr.panel.rt.hasPendingModalSync())
+		}
+		posts := slices.Clone(p2.posts)
+		p2.posts = nil
+		for _, fn := range posts {
+			fn()
+		}
+		if app2.modalSync.drainPosted || winT.rt.hasPendingModalSync() || tr.panel.rt.hasPendingModalSync() ||
+			winT.rt.pendingModalDismiss || winTPopOpen || winTDismisses != 1 ||
+			len(winT.rt.lastHosts) != 1 || !winT.rt.lastHosts[0].Disabled {
+			t.Fatalf("tray panic fallback failed to converge winT: posted=%v q=(%v,%v) pending=%v popOpen=%v dis=%d hosts=%+v",
+				app2.modalSync.drainPosted, winT.rt.hasPendingModalSync(), tr.panel.rt.hasPendingModalSync(),
+				winT.rt.pendingModalDismiss, winTPopOpen, winTDismisses, winT.rt.lastHosts)
 		}
 		if mTray == nil && len(app2.windows) > 1 {
 			mTray = app2.windows[len(app2.windows)-1].handle
@@ -6938,9 +6967,9 @@ func TestFrameStabilityModalOrthogonalClosure(t *testing.T) {
 		if mTray != nil {
 			mTray.Close()
 		}
-		if !slices.Equal(spyT.blockedCalls, []bool{true, false}) || winT.rt.modalBlocked || spyT.modalBlocked {
-			t.Fatalf("winT failed to unblock cleanly after modal close: blocked=%v rtBlk=%v spyBlk=%v",
-				spyT.blockedCalls, winT.rt.modalBlocked, spyT.modalBlocked)
+		if !slices.Equal(spyT.blockedCalls, []bool{true, false}) || winT.rt.modalBlocked || spyT.modalBlocked || winT.rt.lastHosts[0].Disabled {
+			t.Fatalf("winT failed to unblock cleanly after modal close: blocked=%v rtBlk=%v spyBlk=%v hostDisabled=%v",
+				spyT.blockedCalls, winT.rt.modalBlocked, spyT.modalBlocked, winT.rt.lastHosts[0].Disabled)
 		}
 	})
 

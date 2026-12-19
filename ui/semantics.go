@@ -550,6 +550,9 @@ func (s *semBuilder) control(n *node) *agent.Node {
 		if g := a.grid; g != nil {
 			sn.RowCount, sn.ColumnCount, sn.RowIndex, sn.ColumnIndex = g.rowCount, g.columnCount, g.rowIndex, g.columnIndex
 		}
+		if role == RoleTreeGrid && a.multi {
+			sn.Multiselectable = true
+		}
 		if a.row {
 			i := a.index
 			if a.hasSetIndex {
@@ -1058,6 +1061,15 @@ func activeCollectionDescendant(l *listSpec, kids []semEntry) string {
 		target = l.cursorRow
 	}
 	if target >= 0 {
+		if l.tree != nil && l.tree.gridRows {
+			wantID := joinID(l.id, l.key(target))
+			for _, k := range kids {
+				if k.n.ID == wantID {
+					return k.n.ID
+				}
+			}
+			return ""
+		}
 		want := l.itemIndex(target)
 		if want < 0 {
 			return ""

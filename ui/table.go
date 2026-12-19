@@ -472,7 +472,15 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 			if hasPins {
 				pin = colPins[c.id]
 			}
-			cell := buildTableRowCell(cx, th, rowsID, tModel, c, pin, sizes[ci], item, i, rowKey, focusesRow, t.onCellClick, t.onActivate, onRowMenu, rowMenu)
+			cell := buildTableRowCell(cx, th, rowsID, tModel, c, pin, sizes[ci], item, i, tableCellOptions[T]{
+				role:       RoleCell,
+				rowKey:     rowKey,
+				focusesRow: focusesRow,
+				onClick:    t.onCellClick,
+				onActivate: t.onActivate,
+				onRowMenu:  onRowMenu,
+				rowMenu:    rowMenu,
+			})
 			r.Child(cell)
 		}
 		return r
@@ -523,19 +531,11 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 		if e.Mods != 0 || (e.Key != "left" && e.Key != "right") {
 			return false
 		}
-		n := cx.w.presented.byID.get(id)
-		if n == nil || n.scrollMax.X <= n.scrollMin.X {
-			return false
-		}
-		st := cx.w.state(id)
-		cx.w.interruptScroll(n, st)
 		dx := float32(40)
 		if e.Key == "left" {
 			dx = -dx
 		}
-		st.setScrollX(clampf(st.scroll.X+dx, n.scrollMin.X, n.scrollMax.X))
-		cx.w.markDirty()
-		return true
+		return scrollTableHorizontally(cx, id, dx)
 	})
 
 	d := &DivElement{base: t.base}
@@ -544,19 +544,7 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 	if d.role == RoleNone {
 		d.role = RoleTable
 	}
-	// FocusStyle applies while the rows (or anything in them) have focus.
-	d.st.focus = nil
-	if f := b.w.focus; f == rowsID || strings.HasPrefix(f, rowsID+"/") {
-		for _, fn := range t.st.focus {
-			if fn != nil {
-				d.style = verifyPureValue(b.w, "table focus style:"+rowsID, func() Style {
-					s := d.style
-					fn(&s)
-					return s
-				})
-			}
-		}
-	}
+	applyTableFocusStyle(b, d, t.st.focus, rowsID)
 	def := &Style{}
 	def.Column().OverflowXScroll().Background(th.Surface)
 	d.defaults = def

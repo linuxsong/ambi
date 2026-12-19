@@ -455,7 +455,7 @@ func builderRuntimeSelector(sel *ast.SelectorExpr, name string, builders map[str
 }
 
 func TestIncrementalStatefulLoweringsRejectReuse(t *testing.T) {
-	for _, kind := range []string{"select", "split", "table", "tabs", "rows", "deco"} {
+	for _, kind := range []string{"select", "split", "table", "treetable", "tabs", "rows", "deco"} {
 		t.Run(kind, func(t *testing.T) {
 			value, builds, stableBuilds := "editor text", 0, 0
 			affected := newView(func(cx *Cx) Element {
@@ -467,6 +467,9 @@ func TestIncrementalStatefulLoweringsRejectReuse(t *testing.T) {
 					el = Split("widget", Pane("a", Text("A")).Size(80), Pane("b", Text("B"))).Height(40)
 				case "table":
 					el = Table("widget", Slice([]string{"row"}, func(s string) string { return s }),
+						TextCol("name", "Name", func(s string) string { return s }).Width(100)).Height(80)
+				case "treetable":
+					el = TreeTable("widget", TreeOf([]string{"row"}, func(s string) string { return s }, func(string) []string { return nil }),
 						TextCol("name", "Name", func(s string) string { return s }).Width(100)).Height(80)
 				case "tabs":
 					el = Tabs("widget", "a").Tab("a", "A").Tab("b", "B")

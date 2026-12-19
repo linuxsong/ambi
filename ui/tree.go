@@ -154,8 +154,10 @@ func (t *TreeElement[T]) Label(label string) *TreeElement[T] {
 // treeSpec is a Tree's part of its rows List: where the visible rows are
 // in the hierarchy (D1045).
 type treeSpec struct {
-	rows   []treeInfo
-	expand func(cx *Cx, i int, open bool) // OnExpand; nil without
+	rows                []treeInfo
+	expand              func(cx *Cx, i int, open bool) // OnExpand; nil without
+	gridRows            bool                           // TreeTable: keep RoleRow and sibling positions
+	expandOnDoubleClick bool                           // toggle branches on double click
 }
 
 type treeInfo struct {

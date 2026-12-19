@@ -2421,7 +2421,7 @@ func (b *builder) setPrivate(n *node, own bool) {
 // rather than independent static text nodes.
 func isLabelTextControlRole(role Role) bool {
 	switch role {
-	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
+	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleGridCell, RoleColumnHeader, RoleTab,
 		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
 		return true
 	default:
@@ -2715,12 +2715,7 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 			a.collection = spec // an inert row can be shared across frames
 		}
 		if t := spec.tree; t != nil {
-			r := t.rows[i]
-			row.role, a.level = RoleTreeItem, r.level
-			if r.branch {
-				row.Expanded(r.open)
-				a.expandable = t.expand != nil
-			}
+			applyTreeRowSemantics(row, a, t, i)
 		}
 		if spec.selectable || spec.activate != nil {
 			if spec.selectable && !selected {
@@ -2737,15 +2732,8 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 					s.click(cx, at)
 				}
 			})
-			if spec.activate != nil {
-				row.OnDoubleClick(func(cx *Cx) {
-					s := spec.liveInput()
-					if at := s.indexOf(key, i); at >= 0 && !s.isHeaderRow(at) {
-						s.activate(cx, at)
-					}
-				})
-			}
 		}
+		attachListRowDoubleClick(row, spec, key, i)
 	}
 	if rn := b.build(row, content, owner, n.scope, ts, n.disabled); rn != nil {
 		content.children = append(content.children, rn)

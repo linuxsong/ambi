@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/linuxsong/ambi/internal/scene"
 )
@@ -1124,18 +1125,125 @@ func handleHeaderResizeDrag(cx *Cx, ts *tableState, colID, handleID string, minW
 	}
 }
 
-func buildTableRowCell[T any](cx *Cx, th *Theme, rowsID string, tModel ListModel[T], c *TableColumn[T], pin ColumnPin, size func(*DivElement),
-	item T, rowIdx int, rowKey string, focusesRow bool, onClick func(*Cx, int, string), onActivate func(*Cx, int),
-	onRowMenu func(*Cx, T, int, float32, float32), rowMenu func(*Cx, T, int) []MenuItem,
+type treeCellPrefix struct {
+	level    int
+	indent   float32
+	branch   bool
+	open     bool
+	onExpand func(cx *Cx, i int, open bool)
+}
+
+type tableCellOptions[T any] struct {
+	role                Role
+	columnIndex         int
+	explicitGrid        bool
+	rowKey              string
+	focusesRow          bool
+	onClick             func(cx *Cx, row int, columnID string)
+	onClickKey          func(cx *Cx, key string, columnID string)
+	onActivate          func(cx *Cx, row int)
+	onRowMenu           func(cx *Cx, item T, index int, x, y float32)
+	rowMenu             func(cx *Cx, item T, index int) []MenuItem
+	treePrefix          *treeCellPrefix
+	expandOnDoubleClick bool
+	isBranch            bool
+	isOpen              bool
+	treeExpand          func(cx *Cx, i int, open bool)
+}
+
+func scrollTableHorizontally(cx *Cx, tableID string, dx float32) bool {
+	n := cx.w.presented.byID.get(tableID)
+	if n == nil || n.scrollMax.X <= n.scrollMin.X {
+		return false
+	}
+	st := cx.w.state(tableID)
+	cx.w.interruptScroll(n, st)
+	st.setScrollX(clampf(st.scroll.X+dx, n.scrollMin.X, n.scrollMax.X))
+	cx.w.markDirty()
+	return true
+}
+
+func applyTableFocusStyle(b *builder, d *DivElement, focusStyles []func(*Style), rowsID string) {
+	// FocusStyle applies while the rows (or anything in them) have focus.
+	d.st.focus = nil
+	f := b.w.focus
+	if f != rowsID && !strings.HasPrefix(f, rowsID+"/") {
+		return
+	}
+	for _, fn := range focusStyles {
+		if fn != nil {
+			d.style = verifyPureValue(b.w, "table focus style:"+rowsID, func() Style {
+				s := d.style
+				fn(&s)
+				return s
+			})
+		}
+	}
+}
+
+func buildTableRowCell[T, M any](
+	cx *Cx, th *Theme, rowsID string, tModel ListModel[M], c *TableColumn[T],
+	pin ColumnPin, size func(*DivElement), item T, rowIdx int, opts tableCellOptions[T],
 ) *DivElement {
-	cell := Div().ID(c.id).Role(RoleCell).Row().AlignItems(Center).PaddingX(8).JustifyContent(c.align)
+	role := opts.role
+	if role == RoleNone {
+		role = RoleCell
+	}
+	cell := Div().ID(c.id).Role(role).Row().AlignItems(Center).JustifyContent(c.align)
+	if opts.treePrefix != nil {
+		p := opts.treePrefix
+		cell.PaddingStart(float32(p.level-1)*p.indent + 8).PaddingEnd(8).Gap(4)
+		cell.Child(buildTreeDisclosure(th, rowsID, opts.rowKey, rowIdx, p))
+	} else {
+		cell.PaddingX(8)
+	}
 	if pin != ColumnPinNone {
 		cell.attrs().stickyPin = uint8(pin)
 	}
+	if opts.explicitGrid {
+		cell.attrs().grid = &gridSemantics{rowIndex: new(rowIdx + 1), columnIndex: new(opts.columnIndex)}
+	}
 	size(cell)
-	cell.focusesRow = focusesRow
-	if onClick != nil {
-		colID := c.id
+	cell.focusesRow = opts.focusesRow
+	attachTableCellInteraction(cell, th, rowsID, tModel, c.id, item, rowIdx, opts)
+	populateTableCellContent(cx, cell, c, item, rowIdx)
+	return cell
+}
+
+func buildTreeDisclosure(th *Theme, rowsID, rowKey string, rowIdx int, p *treeCellPrefix) *DivElement {
+	arrow := Div().ID("disclosure").Width(treeIndent).Height(treeIndent).Shrink(0).
+		AlignItems(Center).JustifyContent(Center)
+	arrow.attrs().exposure = semanticHidden // Agents expand and collapse the row
+	if !p.branch {
+		return arrow
+	}
+	icon := IconChevronForward
+	if p.open {
+		icon = IconChevronDown
+	}
+	arrow.Child(Icon(icon).FontSize(th.FontSize - 2).TextColor(th.TextMuted))
+	if p.onExpand != nil {
+		onExpand, open := p.onExpand, p.open
+		arrow.Cursor(CursorPointer).OnClick(func(cx *Cx) {
+			if n := cx.w.presented.byID.get(rowsID); n != nil && n.list != nil {
+				s := n.list.liveInput()
+				if cur := s.indexOf(rowKey, rowIdx); cur >= 0 && s.tree != nil && cur < len(s.tree.rows) && s.tree.rows[cur].branch {
+					s.tree.expand(cx, cur, !s.tree.rows[cur].open)
+					return
+				}
+			}
+			onExpand(cx, rowIdx, !open)
+		})
+	}
+	return arrow
+}
+
+func attachTableCellInteraction[T, M any](
+	cell *DivElement, th *Theme, rowsID string, tModel ListModel[M],
+	colID string, item T, rowIdx int, opts tableCellOptions[T],
+) {
+	if opts.onClick != nil || opts.onClickKey != nil {
+		rowKey := opts.rowKey
 		cell.selectRow = true
 		cell.Focusable().Cursor(CursorPointer).
 			HoverStyle(func(s *Style) { s.Background(th.SurfaceHover) }).
@@ -1152,38 +1260,65 @@ func buildTableRowCell[T any](cx *Cx, th *Theme, rowsID string, tModel ListModel
 						return
 					}
 				}
-				onClick(cx, cur, colID)
-			})
-		if onActivate != nil {
-			cell.OnDoubleClick(func(cx *Cx) {
-				if _, cur := resolveTableRow(cx, rowsID, tModel, rowKey, rowIdx); cur >= 0 {
-					onActivate(cx, cur)
+				if opts.onClickKey != nil {
+					opts.onClickKey(cx, rowKey, colID)
+					return
 				}
+				opts.onClick(cx, cur, colID)
 			})
+		attachTableCellDoubleClick(cell, rowsID, tModel, rowKey, rowIdx, opts)
+	}
+	if opts.onRowMenu != nil {
+		cb := opts.onRowMenu
+		cell.OnContextMenu(func(cx *Cx, x, y float32) { cb(cx, item, rowIdx, x, y) })
+	}
+	if opts.rowMenu != nil {
+		cb := opts.rowMenu
+		cell.ContextMenu(func(cx *Cx) []MenuItem { return cb(cx, item, rowIdx) })
+	}
+}
+
+func attachTableCellDoubleClick[T, M any](cell *DivElement, rowsID string, tModel ListModel[M], rowKey string, rowIdx int, opts tableCellOptions[T]) {
+	if opts.expandOnDoubleClick && opts.isBranch && opts.treeExpand != nil {
+		cell.OnDoubleClick(func(cx *Cx) {
+			s, cur := resolveTableRow(cx, rowsID, tModel, rowKey, rowIdx)
+			if cur < 0 || s == nil || s.tree == nil || cur >= len(s.tree.rows) || !s.tree.rows[cur].branch {
+				return
+			}
+			s.tree.expand(cx, cur, !s.tree.rows[cur].open)
+		})
+		return
+	}
+	if opts.onActivate == nil {
+		return
+	}
+	onActivate := opts.onActivate
+	cell.OnDoubleClick(func(cx *Cx) {
+		if _, cur := resolveTableRow(cx, rowsID, tModel, rowKey, rowIdx); cur >= 0 {
+			onActivate(cx, cur)
 		}
-	}
-	if onRowMenu != nil {
-		cell.OnContextMenu(func(cx *Cx, x, y float32) { onRowMenu(cx, item, rowIdx, x, y) })
-	}
-	if rowMenu != nil {
-		cell.ContextMenu(func(cx *Cx) []MenuItem { return rowMenu(cx, item, rowIdx) })
-	}
+	})
+}
+
+func populateTableCellContent[T any](cx *Cx, cell *DivElement, c *TableColumn[T], item T, rowIdx int) {
 	if c.cell != nil {
 		cell.Child(c.cell(cx, item, rowIdx))
-	} else if c.text != nil {
-		text := Text(c.text(item)).Grow(1).MinWidth(0).TextAlign(c.align)
-		if !c.wrap {
-			text.Truncate()
-		} else {
-			text.OverflowWrap(OverflowWrapAnywhere)
-			cell.PaddingY(4).OverflowHidden()
-			if c.maxLines > 0 {
-				text.MaxLines(c.maxLines)
-			}
-		}
-		cell.Child(text)
+		return
 	}
-	return cell
+	if c.text == nil {
+		return
+	}
+	text := Text(c.text(item)).Grow(1).MinWidth(0).TextAlign(c.align)
+	if !c.wrap {
+		text.Truncate()
+	} else {
+		text.OverflowWrap(OverflowWrapAnywhere)
+		cell.PaddingY(4).OverflowHidden()
+		if c.maxLines > 0 {
+			text.MaxLines(c.maxLines)
+		}
+	}
+	cell.Child(text)
 }
 
 // paintColumnDragIndicator draws a 2px accent insertion line at the active

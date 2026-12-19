@@ -38,14 +38,16 @@ const (
 )
 
 type pendingInput struct {
-	kind     pendingInputKind
-	hideGen  uint64
-	pointer  platform.PointerEvent
-	scroll   platform.ScrollEvent
-	text     string
-	start    int // byte offset or selection start (caret for preedit)
-	end      int
-	extLeave *frozenDragLeave
+	kind      pendingInputKind
+	hideGen   uint64
+	pointer   platform.PointerEvent
+	scroll    platform.ScrollEvent
+	text      string
+	targetID  string
+	editEpoch uint64
+	start     int // byte offset or selection start (caret for preedit)
+	end       int
+	extLeave  *frozenDragLeave
 }
 
 type discreteFlushScope struct {
@@ -81,7 +83,10 @@ func (w *windowRuntime) canAcceptSyncInput() bool {
 }
 
 func (w *windowRuntime) shouldDeferIMEInput() bool {
-	return w.inInternalOrPreCommit() || (w.inFrameOrCommit() && w.hasPendingIMEInput())
+	return w.inInternalOrPreCommit() ||
+		w.inputExitPhase != inputExitIdle ||
+		w.pendingInputContinueQueued ||
+		(w.inFrameOrCommit() && len(w.pendingInputs) > 0)
 }
 
 func (w *windowRuntime) shouldDeferPreedit(s string) bool {
@@ -92,24 +97,39 @@ func (w *windowRuntime) canAcceptSyncText() bool {
 	if w.canAcceptSyncInput() {
 		return true
 	}
-	if w.inInternalOrPreCommit() {
+	if w.shouldDeferIMEInput() {
 		return w.committingCompositionDepth > 0
-	}
-	if w.inFrameOrCommit() && w.hasPendingIMEInput() {
-		return false
 	}
 	return w.inNativeIMETransaction()
 }
 
-func (w *windowRuntime) hasPendingIMEInput() bool {
-	for i := range w.pendingInputs {
-		switch w.pendingInputs[i].kind {
-		case pendingInputText, pendingInputPreedit, pendingInputReplaceText, pendingInputSelectText:
-			return true
-		default:
+func (w *windowRuntime) pendingIMETarget() (string, uint64) {
+	if w.focus == "" {
+		return "", 0
+	}
+	if n := w.focusedNode(); n != nil && n.kind == kindTextField {
+		if ed := w.fieldEdit(n); ed != nil {
+			return n.id, ed.epoch
 		}
 	}
-	return false
+	return w.focus, 0
+}
+
+func (w *windowRuntime) canReplayPendingIME(item pendingInput) bool {
+	if !w.canReplayPendingInput(item.hideGen) {
+		return false
+	}
+	if item.targetID == "" {
+		return true
+	}
+	if w.focus != item.targetID || w.focusedNode() == nil {
+		return false
+	}
+	if item.editEpoch != 0 {
+		ed := w.fieldEdit(w.focusedNode())
+		return ed != nil && ed.epoch == item.editEpoch
+	}
+	return true
 }
 
 func (w *windowRuntime) canEnqueuePendingInput() bool {
@@ -351,11 +371,14 @@ func (w *windowRuntime) enqueuePendingPreedit(s string, caret int) {
 	if !w.canEnqueuePendingInput() {
 		return
 	}
+	targetID, editEpoch := w.pendingIMETarget()
 	w.enqueuePendingInput(pendingInput{
-		kind:    pendingInputPreedit,
-		hideGen: w.hideGeneration,
-		text:    s,
-		start:   caret,
+		kind:      pendingInputPreedit,
+		hideGen:   w.hideGeneration,
+		text:      s,
+		targetID:  targetID,
+		editEpoch: editEpoch,
+		start:     caret,
 	}, "preedit input")
 }
 
@@ -363,12 +386,15 @@ func (w *windowRuntime) enqueuePendingReplaceText(start, end int, s string) {
 	if !w.canEnqueuePendingInput() {
 		return
 	}
+	targetID, editEpoch := w.pendingIMETarget()
 	w.enqueuePendingInput(pendingInput{
-		kind:    pendingInputReplaceText,
-		hideGen: w.hideGeneration,
-		text:    s,
-		start:   start,
-		end:     end,
+		kind:      pendingInputReplaceText,
+		hideGen:   w.hideGeneration,
+		text:      s,
+		targetID:  targetID,
+		editEpoch: editEpoch,
+		start:     start,
+		end:       end,
 	}, "replace text input")
 }
 
@@ -376,11 +402,14 @@ func (w *windowRuntime) enqueuePendingSelectText(start, end int) {
 	if !w.canEnqueuePendingInput() {
 		return
 	}
+	targetID, editEpoch := w.pendingIMETarget()
 	w.enqueuePendingInput(pendingInput{
-		kind:    pendingInputSelectText,
-		hideGen: w.hideGeneration,
-		start:   start,
-		end:     end,
+		kind:      pendingInputSelectText,
+		hideGen:   w.hideGeneration,
+		targetID:  targetID,
+		editEpoch: editEpoch,
+		start:     start,
+		end:       end,
 	}, "select text input")
 }
 
@@ -688,7 +717,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		w.finishInputDispatch(scope)
 		return true
 	case pendingInputText:
-		if !w.canReplayPendingInput(item.hideGen) {
+		if !w.canReplayPendingIME(item) {
 			return false
 		}
 		in := w.metricTextInputBegin()
@@ -699,7 +728,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		w.finishInputDispatch(scope)
 		return true
 	case pendingInputPreedit:
-		if !w.canReplayPendingInput(item.hideGen) {
+		if !w.canReplayPendingIME(item) {
 			return false
 		}
 		in := w.metricTextInputBegin()
@@ -713,7 +742,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		w.finishInputDispatch(scope)
 		return true
 	case pendingInputReplaceText:
-		if !w.canReplayPendingInput(item.hideGen) {
+		if !w.canReplayPendingIME(item) {
 			return false
 		}
 		in := w.metricTextInputBegin()
@@ -727,7 +756,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		w.finishInputDispatch(scope)
 		return true
 	case pendingInputSelectText:
-		if !w.canReplayPendingInput(item.hideGen) {
+		if !w.canReplayPendingIME(item) {
 			return false
 		}
 		in := w.metricTextInputBegin()

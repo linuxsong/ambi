@@ -141,7 +141,7 @@ func (w *windowRuntime) stableWith(allowProducing bool) bool {
 
 const (
 	maxWaiterResolvePasses = 64
-	maxClosedWaiterDrain   = 1024
+	maxClosedWaiterPasses  = 1024
 
 	waiterDrainIdle   uint8 = 0
 	waiterDrainNormal uint8 = 1
@@ -217,23 +217,28 @@ func (w *windowRuntime) drainWaiters(allowProducing, onClose bool) {
 
 func (w *windowRuntime) drainWaitersClosed() {
 	w.waiterDrain = waiterDrainClosed
-	for range maxClosedWaiterDrain {
+	for range maxClosedWaiterPasses {
 		if len(w.waiters) == 0 {
 			return
 		}
-		wt := w.waiters[0]
-		w.waiters = slices.Delete(w.waiters, 0, 1)
-		if wt.resolved {
-			continue
-		}
-		if wt.session != nil && wt.session.closed.Load() {
+		roundEnd := len(w.waiters)
+		for i := 0; i < roundEnd && len(w.waiters) > 0; i++ {
+			wt := w.waiters[0]
+			w.waiters = slices.Delete(w.waiters, 0, 1)
+			if wt.resolved {
+				continue
+			}
+			if wt.session != nil && wt.session.closed.Load() {
+				wt.stopResolved()
+				continue
+			}
 			wt.stopResolved()
-			continue
+			wt.done(w.semRev, false)
 		}
-		wt.stopResolved()
-		wt.done(w.semRev, false)
 	}
-	w.clearWaiters()
+	if len(w.waiters) > 0 && w.app != nil {
+		w.app.post(w.resolveWaiters)
+	}
 }
 
 func (w *windowRuntime) drainWaitersNormal(allowProducing bool) {

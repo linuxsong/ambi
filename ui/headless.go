@@ -403,6 +403,7 @@ func (h *Headless) pump() {
 			if frameMetricsEnabled {
 				w.metricCloseWindow()
 			}
+			w.dropPendingInputs()
 			w.clearPendingHostIMEs()
 			w.discardQueuedPostCommit()
 			w.clearWaiters()

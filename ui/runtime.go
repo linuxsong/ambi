@@ -1385,6 +1385,7 @@ func (a *App) shutdown() {
 				w.surface.Close()
 				w.surface = nil
 			}
+			w.dropPendingInputs()
 			w.clearPendingHostIMEs()
 			w.discardQueuedPostCommit()
 			w.drainWaiters(false, true)
@@ -2581,6 +2582,7 @@ func (w *windowRuntime) closeRuntime() {
 	}
 	w.clearHostFrames()
 	w.clearPendingHostIMEs()
+	w.discardQueuedPostCommit()
 	w.hostImages, w.nextHostImages = nil, nil
 	w.hosts = nil
 	w.hostOrder = nil

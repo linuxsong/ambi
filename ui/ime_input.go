@@ -161,7 +161,7 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 		w.composing = s != ""
 		if w.composing {
 			w.imeCommitPending = false
-		} else if wasComposing {
+		} else if wasComposing && !w.settingTextInput {
 			w.imeCommitPending = true
 		}
 		w.compRevision++
@@ -191,7 +191,7 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 	}
 	w.preedit, w.preeditCaret = s, caret
 	w.composing = s != ""
-	if w.composing || !validTarget || !wasComposing {
+	if w.composing || !validTarget || !wasComposing || w.settingTextInput {
 		w.imeCommitPending = false
 	} else {
 		w.imeCommitPending = true

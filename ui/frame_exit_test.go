@@ -1890,7 +1890,39 @@ func TestThreeDimensionalInterruptScopes(t *testing.T) {
 }
 
 func TestWaiterClosedDrainCapAndPanicZeroCallback(t *testing.T) {
-	t.Run("closed_chain_exceeds_1024_fifo_and_caps_cleanly", func(t *testing.T) {
+	t.Run("closed_drain_delivers_all_waiters_and_posts_reentrant_tail", func(t *testing.T) {
+		// Subcase A: 1050 pre-existing waiters all fire synchronously in round 1 on close.
+		platA := &pcTestPlatform{}
+		aA := newApp(platA, pcTestFonts(t))
+		aA.SetQuitOnLastWindowClosed(false)
+		defer aA.shutdown()
+
+		winA := aA.OpenWindow(WindowOptions{Width: 200, Height: 120}, emptyView())
+		rtA := winA.rt
+		rtA.produceFrame(true)
+		const preTotal = maxClosedWaiterPasses + 26
+		preCount := 0
+		preOrderOK := true
+		for i := range preTotal {
+			idx := i
+			rtA.addWaiter(&waiter{
+				idle:     true,
+				afterRev: rtA.semRev + 100,
+				done: func(uint64, bool) {
+					if preCount != idx {
+						preOrderOK = false
+					}
+					preCount++
+				},
+			}, time.Hour)
+		}
+		rtA.closeRuntime()
+		if preCount != preTotal || !preOrderOK || len(rtA.waiters) != 0 {
+			t.Fatalf("pre-existing close waiters lost or reordered: count=%d/%d orderOK=%v left=%d",
+				preCount, preTotal, preOrderOK, len(rtA.waiters))
+		}
+
+		// Subcase B: Reentrant chain > maxClosedWaiterPasses yields via app.post instead of dropping waiters.
 		plat := &pcTestPlatform{}
 		a := newApp(plat, pcTestFonts(t))
 		a.SetQuitOnLastWindowClosed(false)
@@ -1900,8 +1932,9 @@ func TestWaiterClosedDrainCapAndPanicZeroCallback(t *testing.T) {
 		rt := win.rt
 		rt.produceFrame(true)
 
+		total := maxClosedWaiterPasses + 26
 		var count int
-		var orderOK = true
+		orderOK := true
 		var last *waiter
 		var register func(idx int)
 		register = func(idx int) {
@@ -1913,7 +1946,7 @@ func TestWaiterClosedDrainCapAndPanicZeroCallback(t *testing.T) {
 						orderOK = false
 					}
 					count++
-					if idx < maxClosedWaiterDrain+25 {
+					if idx+1 < total {
 						register(idx + 1)
 					}
 				},
@@ -1924,17 +1957,22 @@ func TestWaiterClosedDrainCapAndPanicZeroCallback(t *testing.T) {
 		register(0)
 		rt.closeRuntime()
 
-		if count != maxClosedWaiterDrain {
-			t.Fatalf("closed waiter drain count = %d, want cap %d", count, maxClosedWaiterDrain)
+		if count != maxClosedWaiterPasses || len(rt.waiters) != 1 {
+			t.Fatalf("sync closed waiter passes = %d (left=%d), want %d (left=1)", count, len(rt.waiters), maxClosedWaiterPasses)
 		}
-		if !orderOK {
-			t.Fatal("closed waiter drain violated strict FIFO order")
+		for range 8 {
+			fn, ok := plat.popOne()
+			if !ok {
+				break
+			}
+			fn()
 		}
-		if len(rt.waiters) != 0 {
-			t.Fatalf("closed waiter drain left %d waiters after cap", len(rt.waiters))
+		if count != total || !orderOK || len(rt.waiters) != 0 {
+			t.Fatalf("continued closed waiters mismatch: count=%d/%d orderOK=%v left=%d",
+				count, total, orderOK, len(rt.waiters))
 		}
 		if last == nil || !last.resolved || last.timer != nil {
-			t.Fatalf("capped waiter was not cleared cleanly: %+v", last)
+			t.Fatalf("final resumed waiter was not resolved cleanly: %+v", last)
 		}
 	})
 
@@ -2651,9 +2689,9 @@ func TestIMESourceConvergenceGuards(t *testing.T) {
 		rt.setPlatTextInput(nil)
 		rt.framePhase = frameIdle
 
-		if !reentered || rt.composing || len(rt.pendingInputs) != 1 || rt.pendingInputs[0].text != "queued" {
-			t.Fatalf("internal SetTextInput clear misrouted: reentered=%v composing=%v pending=%+v",
-				reentered, rt.composing, rt.pendingInputs)
+		if !reentered || rt.composing || rt.imeCommitPending || len(rt.pendingInputs) != 1 || rt.pendingInputs[0].text != "queued" {
+			t.Fatalf("internal SetTextInput clear misrouted: reentered=%v composing=%v commitPending=%v pending=%+v",
+				reentered, rt.composing, rt.imeCommitPending, rt.pendingInputs)
 		}
 	})
 
@@ -2830,6 +2868,171 @@ func TestIMESourceConvergenceGuards(t *testing.T) {
 		rt.dispatchPostCommitHideIMECommit(staleEv)
 		if len(got) != 0 {
 			t.Fatalf("stale hide IME commit leaked to remounted dateSegment: %v", got)
+		}
+	})
+
+	t.Run("hide_commit_composition_with_queued_pending_in_b3_does_not_drop_text", func(t *testing.T) {
+		plat := &commitCompTestPlatform{pcTestPlatform: &pcTestPlatform{commitsOnBlur: true}}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		var events []string
+		var rt *windowRuntime
+		plat.onCommitComp = func() {
+			ph := (*platformHandler)(rt)
+			ph.Preedit("", 0)
+			ph.Text("kept")
+		}
+		hideInB3 := false
+		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Child(
+				TextField("tf", "").Height(30).OnChange(func(_ *Cx, s string) {
+					events = append(events, "change:"+s)
+					if hideInB3 {
+						hideInB3 = false
+						rt.handle.Hide()
+					}
+				}),
+			)
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+
+		rt.setFocusID("root/tf")
+		rt.composing = true
+		rt.preedit = "kept"
+		rt.framePhase = framePostCommit
+		rt.commitPhase = phaseDraining
+		rt.enqueuePendingText("queued")
+		hideInB3 = true
+		rt.postCommit = append(rt.postCommit, postCommitEvent{
+			kind:   postCommitTextChange,
+			id:     "root/tf",
+			owner:  rt.root,
+			onText: rt.presented.byID.get("root/tf").tf.onChange,
+		})
+		rt.drainPostCommit()
+		rt.framePhase = frameIdle
+
+		if !slices.Equal(events, []string{"change:", "change:kept"}) {
+			t.Fatalf("B3 Hide CommitComposition with queued pending dropped text: %v", events)
+		}
+	})
+
+	t.Run("safe_exit_replay_continuation_keeps_new_ime_in_fifo_order", func(t *testing.T) {
+		plat := &pcTestPlatform{}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		prop := ""
+		var rt *windowRuntime
+		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Child(
+				TextField("tf", prop).Height(30).OnChange(func(_ *Cx, s string) { prop = s }),
+			)
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+
+		rt.setFocusID("root/tf")
+		// Queue more than maxPendingInputsPerTurn items so safe-exit schedules a continuation.
+		for range maxPendingInputsPerTurn + 2 {
+			rt.enqueuePendingText("a")
+		}
+		rt.runInputSafeExit()
+		if !rt.pendingInputContinueQueued || len(rt.pendingInputs) != 2 {
+			t.Fatalf("expected continuation queued with 2 remaining items, got queued=%v len=%d",
+				rt.pendingInputContinueQueued, len(rt.pendingInputs))
+		}
+		// While continuation is pending, new external IME must enqueue behind the remaining items.
+		ph := (*platformHandler)(rt)
+		ph.Preedit("z", 1)
+		ph.Preedit("", 0)
+		ph.Text("z")
+		if len(rt.pendingInputs) != 5 {
+			t.Fatalf("IME preempted pending continuation queue: len=%d", len(rt.pendingInputs))
+		}
+		for range 8 {
+			fn, ok := plat.popOne()
+			if !ok {
+				break
+			}
+			fn()
+		}
+		want := strings.Repeat("a", maxPendingInputsPerTurn+2) + "z"
+		if got := rt.states["root/tf"].edit.text; got != want {
+			t.Fatalf("continuation FIFO text = %q (len=%d), want len=%d ending in z", got, len(got), len(want))
+		}
+	})
+
+	t.Run("cross_focus_pending_replace_text_and_epoch_drop_stale", func(t *testing.T) {
+		plat := &pcTestPlatform{}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		showA := true
+		propA, propB := "AA", "BB"
+		var rt *windowRuntime
+		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			d := Div().ID("root").Column().Width(240).Height(160)
+			if showA {
+				d.Child(TextField("a", propA).Height(30).OnChange(func(_ *Cx, s string) { propA = s }))
+			}
+			d.Child(TextField("b", propB).Height(30).OnChange(func(_ *Cx, s string) { propB = s }))
+			return d
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+
+		// Enqueue offset/composition IME bound to A plus plain Text, then switch focus to B before replay.
+		// Preedit/ReplaceText/SelectText are dropped on focus change while plain Text follows focus B.
+		rt.setFocusID("root/a")
+		rt.framePhase = framePreCommit
+		ph := (*platformHandler)(rt)
+		ph.Preedit("pp", 2)
+		ph.ReplaceText(0, 2, "XX")
+		ph.SelectText(0, 1)
+		ph.Text("!")
+		rt.framePhase = frameIdle
+		rt.setFocusID("root/b")
+		rt.states["root/b"].edit.move(len(rt.states["root/b"].edit.text), false)
+		rt.runInputSafeExit()
+		if gotB := rt.states["root/b"].edit.text; gotB != "BB!" {
+			t.Fatalf("cross-focus replay mismatch for B: got %q, want %q", gotB, "BB!")
+		}
+		if rt.composing || rt.preedit != "" {
+			t.Fatalf("stale Preedit leaked across focus change: composing=%v preedit=%q", rt.composing, rt.preedit)
+		}
+		if edB := rt.states["root/b"].edit; edB.anchor != len("BB!") || edB.caret != len("BB!") {
+			t.Fatalf("stale SelectText leaked across focus change: sel=[%d,%d]", edB.anchor, edB.caret)
+		}
+
+		// Remount A under the same ID: stale queued ReplaceText/Preedit/SelectText with old editEpoch must be discarded.
+		rt.setFocusID("root/a")
+		rt.framePhase = framePreCommit
+		ph.Preedit("qq", 2)
+		ph.ReplaceText(0, 2, "YY")
+		ph.SelectText(0, 1)
+		rt.framePhase = frameIdle
+		showA = false
+		rt.invalidate(rt.root)
+		rt.produceFrame(true)
+		showA = true
+		rt.invalidate(rt.root)
+		rt.produceFrame(true)
+		rt.setFocusID("root/a")
+		rt.runInputSafeExit()
+		if gotA := rt.states["root/a"].edit.text; gotA != "AA" {
+			t.Fatalf("stale pending IME mutated remounted A: %q", gotA)
+		}
+		if rt.composing || rt.preedit != "" {
+			t.Fatalf("stale Preedit leaked to remounted A: composing=%v preedit=%q", rt.composing, rt.preedit)
 		}
 	})
 }

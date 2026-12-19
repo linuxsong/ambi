@@ -5930,9 +5930,10 @@ func TestFrameStabilityTrayTransitionAndIMEClosure(t *testing.T) {
 					moves++
 					if moves == maxPendingInputsPerTurn && armPreeditOnLast {
 						armPreeditOnLast = false
-						ph := (*platformHandler)(rt)
-						ph.Preedit("py", 2)
-						ph.Preedit("", 0)
+						// New platform Preedit calls arriving during safe-exit replay defer into
+						// the FIFO queue instead of running inline; set imeCommitPending directly
+						// to exercise turn-budget clearing when the turn stops before item 65.
+						rt.imeCommitPending = true
 					}
 				}),
 			)

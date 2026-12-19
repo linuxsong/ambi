@@ -45,14 +45,16 @@ const (
 )
 
 type config struct {
-	executor      string
-	duration      time.Duration
-	settle        time.Duration
-	settleTimeout time.Duration
-	fault         string
-	cpuWarnPer10s time.Duration
-	jsonOut       bool
-	allocStacks   bool
+	executor            string
+	duration            time.Duration
+	settle              time.Duration
+	settleTimeout       time.Duration
+	fault               string
+	cpuWarnPer10s       time.Duration
+	threadCPUWarnPer10s time.Duration
+	threadCswWarnPer10s uint64
+	jsonOut             bool
+	allocStacks         bool
 }
 
 type cpuReport struct {
@@ -78,6 +80,7 @@ type report struct {
 	End               uibridge.IdleProbeSnapshot `json:"end_snapshot"`
 	Delta             uibridge.IdleProbeDelta    `json:"delta"`
 	CPU               cpuReport                  `json:"cpu"`
+	OSMetrics         osMetricsReport            `json:"os_metrics"`
 	FinalState        uibridge.IdleProbeAppState `json:"final_state"`
 	AllocStacks       []allocStack               `json:"alloc_stacks,omitempty"`
 }
@@ -113,6 +116,8 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.DurationVar(&cfg.settleTimeout, "settle-timeout", 15*time.Second, "limit for the first present plus settling")
 	fs.StringVar(&cfg.fault, "fault", "none", "negative control: none, redraw or alloc")
 	fs.DurationVar(&cfg.cpuWarnPer10s, "cpu-warn", 50*time.Millisecond, "process CPU per 10 s above which the report warns")
+	fs.DurationVar(&cfg.threadCPUWarnPer10s, "thread-cpu-warn", 10*time.Millisecond, "pinned UI/render thread CPU per 10 s above which the report warns")
+	fs.Uint64Var(&cfg.threadCswWarnPer10s, "thread-csw-warn", 20, "pinned UI/render thread context switches per 10 s above which the report warns")
 	fs.BoolVar(&cfg.jsonOut, "json", false, "print the report as JSON")
 	fs.BoolVar(&cfg.allocStacks, "alloc-stacks", false, "report the call stacks that allocated during the window")
 	if err := fs.Parse(args); err != nil {
@@ -125,7 +130,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 		return cfg, fmt.Errorf("invalid -executor %q (want inline or threaded)", cfg.executor)
 	case cfg.fault != "none" && cfg.fault != "redraw" && cfg.fault != "alloc":
 		return cfg, fmt.Errorf("invalid -fault %q (want none, redraw or alloc)", cfg.fault)
-	case cfg.duration <= 0 || cfg.settle <= 0 || cfg.settleTimeout <= 0 || cfg.cpuWarnPer10s <= 0:
+	case cfg.duration <= 0 || cfg.settle <= 0 || cfg.settleTimeout <= 0 || cfg.cpuWarnPer10s <= 0 || cfg.threadCPUWarnPer10s <= 0:
 		return cfg, errors.New("durations must be positive")
 	}
 	return cfg, nil
@@ -208,9 +213,11 @@ func probe(cfg config) report {
 // measure waits for the first present and a settled, quiet app, then
 // measures the idle window. ui.Run owns the main goroutine meanwhile.
 func measure(cfg config, appReady <-chan *ui.App, firstPresent <-chan struct{}, runDone <-chan error, startupErr func() error) report {
-	// Warm CPU accounting and the OS sleep so a lazy system DLL lookup on
-	// Windows does not allocate inside the window.
-	_, _, _ = readProcessCPU()
+	// Warm OS sampling and OS sleep before measuring so lazy dynamic library
+	// lookups or diagnostic buffers never allocate inside the idle window.
+	var sampler osSampler
+	sampler.warm()
+	defer sampler.close()
 	osSleep(time.Millisecond)
 
 	deadline := time.Now().Add(cfg.settleTimeout)
@@ -342,8 +349,11 @@ func measure(cfg config, appReady <-chan *ui.App, firstPresent <-chan struct{}, 
 		rec = &allocRecorder{}
 		rec.begin()
 	}
+	// Sample OS-level process and pinned-thread counters strictly outside the
+	// idle snapshot boundaries so the window itself stays zero-allocation.
+	sampler.bindThreads(last.UIThreadID, last.RenderThreadID)
+	osStart := sampler.sample()
 	start, _ := uibridge.IdleProbeSnapshotNow()
-	cpuUserStart, cpuSysStart, cpuOKStart := readProcessCPU()
 	ok := pause(first)
 	if ok && cfg.fault != "none" {
 		if cfg.fault == "alloc" {
@@ -361,14 +371,18 @@ func measure(cfg config, appReady <-chan *ui.App, firstPresent <-chan struct{}, 
 		ok = pause(cfg.duration - inject)
 	}
 	end, _ := uibridge.IdleProbeSnapshotNow()
-	cpuUserEnd, cpuSysEnd, cpuOKEnd := readProcessCPU()
-	cpu := computeCPUReport(cfg, end.TimestampNano-start.TimestampNano,
-		cpuUserEnd-cpuUserStart, cpuSysEnd-cpuSysStart, cpuOKStart && cpuOKEnd)
+	osEnd := sampler.sample()
+	windowNano := end.TimestampNano - start.TimestampNano
+	cpu := computeCPUReport(cfg, windowNano,
+		osEnd.process.userCPU-osStart.process.userCPU,
+		osEnd.process.sysCPU-osStart.process.sysCPU,
+		osStart.process.cpuAvailable && osEnd.process.cpuAvailable)
+	osMetrics := computeOSMetricsReport(cfg, windowNano, osStart, osEnd)
 	var stacks []allocStack
 	if rec != nil {
 		stacks = rec.end()
 	}
-	rep := measured(cfg, app, quit, ok, runErr, startupErr, start, end, cpu)
+	rep := measured(cfg, app, quit, ok, runErr, startupErr, start, end, cpu, osMetrics)
 	rep.AllocStacks = stacks
 	return rep
 }
@@ -379,7 +393,7 @@ var allocSink *[2]uint64
 
 // measured classifies the window once the end readings are taken.
 func measured(cfg config, app *ui.App, quit func(), ok bool, runErr error, startupErr func() error,
-	start, end uibridge.IdleProbeSnapshot, cpu cpuReport) report {
+	start, end uibridge.IdleProbeSnapshot, cpu cpuReport, osMetrics osMetricsReport) report {
 	if !ok {
 		rep := exitedEarly(cfg, true, runErr, startupErr())
 		if rep.Reason == "unexpected_exit" {
@@ -388,7 +402,7 @@ func measured(cfg config, app *ui.App, quit func(), ok bool, runErr error, start
 					"the app quit during the window after external events: "+d.ExternalEventNames)
 			}
 		}
-		rep.Start, rep.End, rep.Delta, rep.CPU = start, end, uibridge.DiffIdleProbeSnapshots(start, end), cpu
+		rep.Start, rep.End, rep.Delta, rep.CPU, rep.OSMetrics = start, end, uibridge.DiffIdleProbeSnapshots(start, end), cpu, osMetrics
 		return rep
 	}
 
@@ -396,10 +410,10 @@ func measured(cfg config, app *ui.App, quit func(), ok bool, runErr error, start
 	quit()
 	if err != nil {
 		rep := newReport(cfg, exitFail, "final_query_failed", err.Error())
-		rep.Start, rep.End, rep.Delta, rep.CPU = start, end, uibridge.DiffIdleProbeSnapshots(start, end), cpu
+		rep.Start, rep.End, rep.Delta, rep.CPU, rep.OSMetrics = start, end, uibridge.DiffIdleProbeSnapshots(start, end), cpu, osMetrics
 		return rep
 	}
-	return evaluate(cfg, start, end, final, cpu)
+	return evaluate(cfg, start, end, final, cpu, osMetrics)
 }
 
 func queryState(app *ui.App, timeout time.Duration) (uibridge.IdleProbeAppState, error) {
@@ -410,11 +424,11 @@ func queryState(app *ui.App, timeout time.Duration) (uibridge.IdleProbeAppState,
 
 // evaluate classifies a completed window. Runtime errors win over every
 // other outcome; external events only matter when activity was observed.
-func evaluate(cfg config, start, end uibridge.IdleProbeSnapshot, final uibridge.IdleProbeAppState, cpu cpuReport) report {
+func evaluate(cfg config, start, end uibridge.IdleProbeSnapshot, final uibridge.IdleProbeAppState, cpu cpuReport, osMetrics osMetricsReport) report {
 	d := uibridge.DiffIdleProbeSnapshots(start, end)
 	rep := newReport(cfg, exitPass, "ok", "")
 	rep.ExecutorActual = final.ExecutorMode
-	rep.Start, rep.End, rep.Delta, rep.CPU, rep.FinalState = start, end, d, cpu, final
+	rep.Start, rep.End, rep.Delta, rep.CPU, rep.OSMetrics, rep.FinalState = start, end, d, cpu, osMetrics, final
 
 	set := func(code int, reason, detail string) report {
 		rep.ExitCode, rep.Status, rep.Reason, rep.Detail = code, statusFor(code), reason, detail
@@ -612,6 +626,7 @@ func writeReport(w io.Writer, rep report, asJSON bool) {
 		fmt.Fprintf(w, "  cpu: total=%.3f ms (user %.3f, sys %.3f), warn above %.3f ms: %v\n",
 			rep.CPU.TotalMS, rep.CPU.UserMS, rep.CPU.SysMS, rep.CPU.WarnThresholdMS, rep.CPU.Warn)
 	}
+	writeOSMetricsReport(w, rep.OSMetrics)
 	for _, a := range rep.AllocStacks {
 		fmt.Fprintf(w, "  alloc: %d object(s), %d B\n", a.Objects, a.Bytes)
 		for _, f := range a.Stack {

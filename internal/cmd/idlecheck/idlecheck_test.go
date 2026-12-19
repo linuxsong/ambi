@@ -62,7 +62,7 @@ func TestEvaluateClassifiesWindow(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config{executor: tc.executor, fault: "none", duration: 10 * time.Second}
-			rep := evaluate(cfg, uibridge.IdleProbeSnapshot{}, windowEnd(tc.edit), tc.final, cpuReport{})
+			rep := evaluate(cfg, uibridge.IdleProbeSnapshot{}, windowEnd(tc.edit), tc.final, cpuReport{}, osMetricsReport{})
 			if rep.ExitCode != tc.wantCode || rep.Reason != tc.wantReason || rep.Status != statusFor(tc.wantCode) {
 				t.Fatalf("got exit=%d status=%s reason=%s (%s), want exit=%d reason=%s",
 					rep.ExitCode, rep.Status, rep.Reason, rep.Detail, tc.wantCode, tc.wantReason)

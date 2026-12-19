@@ -505,11 +505,24 @@ func TestIdleProbeRecordsPlatformFilteredExternalEvents(t *testing.T) {
 	platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 	platform.NoteExternalEvent(platform.ExternalEventAppLifecycle)
 	platform.NoteExternalEvent(platform.ExternalEventVisibility)
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	d := uibridge.DiffIdleProbeSnapshots(start, idleProbeSnapshot())
 
-	wantMask := uibridge.ExtEventSystemPref | uibridge.ExtEventAppLifecycle | uibridge.ExtEventVisibility
-	if d.ExternalEvents != 3 || uibridge.ExternalEventMask(d.ExternalEventMask) != wantMask {
-		t.Fatalf("delta external events = %d mask=%q, want 3 mask=%q",
+	wantMask := uibridge.ExtEventSystemPref | uibridge.ExtEventAppLifecycle | uibridge.ExtEventVisibility | uibridge.ExtEventAccessibility
+	if d.ExternalEvents != 4 || uibridge.ExternalEventMask(d.ExternalEventMask) != wantMask {
+		t.Fatalf("delta external events = %d mask=%q, want 4 mask=%q",
 			d.ExternalEvents, d.ExternalEventNames, wantMask.String())
+	}
+}
+
+func TestIdleProbeAppStateReportsThreadIDs(t *testing.T) {
+	resetIdleProbeForTest(t)
+	app, _ := newIdleProbeSurfaceWindow(t)
+	st := idleProbeAppState(app)
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows") && st.UIThreadID == 0 {
+		t.Fatalf("idleProbeAppState reported UIThreadID=0 on %s", runtime.GOOS)
+	}
+	if st.ExecutorMode == "inline" && st.RenderThreadID != 0 {
+		t.Fatalf("inline executor reported non-zero RenderThreadID=%d", st.RenderThreadID)
 	}
 }

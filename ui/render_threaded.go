@@ -1287,6 +1287,12 @@ func (e *threadedRenderExecutor) loop() {
 	defer e.watchdog.stop()
 	defer close(e.done)
 
+	if idleProbeEnabled {
+		tid := currentOSThreadID()
+		idleProbeSetRenderThreadID(tid)
+		defer idleProbeClearRenderThreadID(tid)
+	}
+
 	if e.onRenderThreadStart != nil {
 		e.onRenderThreadStart()
 	}

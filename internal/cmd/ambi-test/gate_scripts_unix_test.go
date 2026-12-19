@@ -81,6 +81,10 @@ fi
 	writeScript(t, dir, "go", `if [ "$2" = "-c" ]; then
   cp "$NATIVE" "$4"
 elif [ "$4" = "./e2e/" ]; then
+  if [ "${AMBI_ACCESSKIT:-}" = "0" ]; then
+    echo "unexpected AMBI_ACCESSKIT=0 for ./e2e/" >&2
+    exit 1
+  fi
   case "$MODE" in
     pass)
       echo "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)"

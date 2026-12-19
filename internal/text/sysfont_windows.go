@@ -3,16 +3,29 @@
 package text
 
 import (
+	"fmt"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
+const (
+	dwFactoryTypeShared  = 0
+	dwSlotQueryInterface = 0
+	dwSlotRelease        = 2
+)
+
 var (
 	dwriteDLL               = windows.NewLazySystemDLL("dwrite.dll")
 	procDWriteCreateFactory = dwriteDLL.NewProc("DWriteCreateFactory")
+
+	dwFactoryOnce sync.Once
+	dwFactory     uintptr
+	dwFactory2    uintptr
+	dwFactoryErr  error
 )
 
 var (
@@ -22,6 +35,12 @@ var (
 		Data3: 0x4b5b,
 		Data4: [8]byte{0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48},
 	}
+	iidIDWriteFactory2 = windows.GUID{
+		Data1: 0x0439fc60,
+		Data2: 0xca44,
+		Data3: 0x4994,
+		Data4: [8]byte{0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec},
+	}
 	iidIDWriteLocalFontFileLoader = windows.GUID{
 		Data1: 0xb2d9f3ec,
 		Data2: 0xc9fe,
@@ -30,12 +49,43 @@ var (
 	}
 )
 
+// getDWriteFactory lazily initializes and returns the process-wide shared
+// read-only IDWriteFactory and optional IDWriteFactory2. Callers must not
+// release the returned pointers.
+func getDWriteFactory() (factory, factory2 uintptr, err error) {
+	dwFactoryOnce.Do(func() {
+		if err := procDWriteCreateFactory.Find(); err != nil {
+			dwFactoryErr = err
+			return
+		}
+		var f uintptr
+		hr, _, _ := procDWriteCreateFactory.Call(
+			dwFactoryTypeShared,
+			uintptr(unsafe.Pointer(&iidIDWriteFactory)),
+			uintptr(unsafe.Pointer(&f)),
+		)
+		if int32(hr) < 0 || f == 0 {
+			dwFactoryErr = fmt.Errorf("text: DWriteCreateFactory: HRESULT 0x%08x", uint32(hr))
+			return
+		}
+		var f2 uintptr
+		if int32(comCall(f, dwSlotQueryInterface, uintptr(unsafe.Pointer(&iidIDWriteFactory2)), uintptr(unsafe.Pointer(&f2)))) >= 0 {
+			dwFactory2 = f2
+		}
+		dwFactory = f
+	})
+	return dwFactory, dwFactory2, dwFactoryErr
+}
+
 //go:uintptrescapes
 func comCall(obj uintptr, slot int, args ...uintptr) uintptr {
 	vtable := *(*uintptr)(nativePtr(obj))
 	fn := *(*uintptr)(nativePtr(vtable + uintptr(slot)*unsafe.Sizeof(uintptr(0))))
-	var callArgs [8]uintptr
+	var callArgs [16]uintptr
 	callArgs[0] = obj
+	if len(args) > len(callArgs)-1 {
+		panic(fmt.Sprintf("text: comCall: too many arguments (%d)", len(args)))
+	}
 	n := 1 + copy(callArgs[1:], args)
 	r0, _, _ := syscall.SyscallN(fn, callArgs[:n]...)
 	return r0
@@ -43,7 +93,7 @@ func comCall(obj uintptr, slot int, args ...uintptr) uintptr {
 
 func comRelease(obj uintptr) {
 	if obj != 0 {
-		comCall(obj, 2)
+		comCall(obj, dwSlotRelease)
 	}
 }
 
@@ -51,19 +101,10 @@ func comRelease(obj uintptr) {
 // name without scanning directories.
 func lookupSystemFamily(family string) ([]sysFontCandidate, bool) {
 	family = strings.TrimSpace(family)
-	if err := procDWriteCreateFactory.Find(); err != nil {
+	factory, _, err := getDWriteFactory()
+	if err != nil || factory == 0 {
 		return nil, false
 	}
-	var factory uintptr
-	hr, _, _ := procDWriteCreateFactory.Call(
-		0, // DWRITE_FACTORY_TYPE_SHARED
-		uintptr(unsafe.Pointer(&iidIDWriteFactory)),
-		uintptr(unsafe.Pointer(&factory)),
-	)
-	if int32(hr) < 0 || factory == 0 {
-		return nil, false
-	}
-	defer comRelease(factory)
 
 	var collection uintptr
 	// IDWriteFactory::GetSystemFontCollection (slot 3)

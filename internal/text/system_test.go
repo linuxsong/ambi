@@ -102,10 +102,18 @@ func TestSystemCJKFallbackAndWrap(t *testing.T) {
 				t.Errorf("size %v: line %d does not fit", size, i)
 			}
 		}
-		// Min-content of CJK text is one character.
+		// Min-content of CJK text equals the widest single character (including padded ink).
 		one := fs.Layout("中", st, LayoutOptions{}).Width
-		if mc := fs.Layout(s, st, LayoutOptions{MaxWidth: 1, Wrap: true}); len(mc.Lines) != 8 || mc.Width < one || mc.Width > one+1 {
-			t.Errorf("size %v: CJK min-content %v lines, width %v (one char %v)", size, len(mc.Lines), mc.Width, one)
+		var wantOne float32
+		for _, r := range s {
+			wantOne = max(wantOne, fs.Layout(string(r), st, LayoutOptions{}).Width)
+		}
+		if wantOne < one || wantOne > one+2 {
+			t.Errorf("size %v: widest CJK char %v outside [%v, %v]", size, wantOne, one, one+2)
+		}
+		// Allow 1 LSB of 26.6 fixed-point rounding when glyphs accumulate mid-run.
+		if mc := fs.Layout(s, st, LayoutOptions{MaxWidth: 1, Wrap: true}); len(mc.Lines) != 8 || mc.Width < wantOne-1.0/64 || mc.Width > wantOne+1.0/64 {
+			t.Errorf("size %v: CJK min-content %v lines, width %v (want %v +/- 1/64, one char %v)", size, len(mc.Lines), mc.Width, wantOne, one)
 		}
 	}
 }

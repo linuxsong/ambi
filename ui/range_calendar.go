@@ -384,6 +384,11 @@ func (e *RangeCalendarElement) spanAllowed(r DateRange) bool {
 }
 
 func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string, direction LayoutDirection, disabled bool) *DivElement {
+	if b.formReadOnly() && !e.readOnly {
+		local := *e
+		local.readOnly = true
+		e = &local
+	}
 	today := b.calendarToday(owner)
 	w, th := b.w, b.th
 	full := joinID(scope, e.id)
@@ -396,7 +401,8 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	if !root.hasLabel {
 		root.Label(str.Calendar)
 	}
-	cellSize := max(th.ControlHeight, 30) * b.controlHeightScale(&e.style)
+	m := b.controlMetrics(&e.style)
+	cellSize := m.calendarCellSize
 
 	if e.id == "" {
 		b.errorf("RangeCalendar needs an ID")

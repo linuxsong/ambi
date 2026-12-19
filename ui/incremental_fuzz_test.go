@@ -668,6 +668,15 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			})
 		}
 	})
+	t.Run("control-size-form", func(t *testing.T) {
+		t.Parallel()
+		for _, seed := range append([]int64{2026121902}, extraIncrementalSeeds(t)...) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				testIncrementalRandomControlSizeAndFormWithSteps(t, seed, steps)
+			})
+		}
+	})
 }
 
 type threadedRandomStats struct {
@@ -8370,5 +8379,237 @@ func testIncrementalRandomDocumentSemanticsWithSteps(t *testing.T, seed int64, s
 	if roleFlips == 0 || headingMut == 0 || listMut == 0 || sepMut == 0 || spanMut == 0 || liveMut == 0 || announceCalls == 0 || kept == 0 || paths == 0 || memos == 0 {
 		t.Fatalf("doc semantics seed %d incomplete coverage: flips=%d head=%d list=%d sep=%d span=%d live=%d ann=%d kept=%d paths=%d memos=%d",
 			seed, roleFlips, headingMut, listMut, sepMut, spanMut, liveMut, announceCalls, kept, paths, memos)
+	}
+}
+
+func TestIncrementalRandomControlSizeAndForm(t *testing.T) {
+	t.Parallel()
+	steps := incrementalSteps(t, 400)
+	for _, seed := range append([]int64{2026121902}, extraIncrementalSeeds(t)...) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			testIncrementalRandomControlSizeAndFormWithSteps(t, seed, steps)
+		})
+	}
+}
+
+func testIncrementalRandomControlSizeAndFormWithSteps(t *testing.T, seed int64, steps int) {
+	t.Helper()
+	rng := rand.New(rand.NewSource(seed))
+	sizes := [4]ControlSize{ControlSizeInherit, ControlSizeCompact, ControlSizeRegular, ControlSizeLarge}
+	labelWidths := [3]float32{0, 100, 150}
+	textScales := [3]float32{1.0, 1.5, 2.0}
+
+	var (
+		outerSize      = ControlSizeRegular
+		overrideSize   = ControlSizeInherit
+		formLayout     = FormLayoutHorizontal
+		formLabelW     float32
+		formReadOnly   bool
+		formDisabled   bool
+		fieldErr       = "Required"
+		gbFilled       bool
+		gbFooter       bool
+		cardElevated   = true
+		cardClearElev  bool
+		cardClicks     int
+		formSubmits    int
+		popOpen        bool
+		darkTheme      bool
+		textScaleIdx   int
+		stableRev      int
+		subNameVal     = "sub"
+		nameVal        = "ada"
+		countVal       = 10.0
+		selIdx         int
+		checked        = true
+		wide           = true
+		sidebarNarrow  bool
+		densityFlips   int
+		layoutFlips    int
+		readOnlyFlips  int
+		cardFlips      int
+		focusInvalidOk int
+	)
+
+	childView := newView(func(cx *Cx) Element {
+		return Div().ID("sub").Column().Gap(4).Child(
+			Field("Sub Field", TextField("sub-in", subNameVal).OnChange(func(_ *Cx, s string) { subNameVal = s })).Error(fieldErr),
+			Button("sub-btn", "Sub").ControlSize(overrideSize),
+		)
+	})
+
+	stableView := newView(func(cx *Cx) Element {
+		return Div().ID("stable").Row().Gap(4).Child(
+			Text(fmt.Sprintf("r%d", stableRev)).ID("st"),
+		)
+	})
+
+	root := newView(func(cx *Cx) Element {
+		gb := GroupBox("Settings").
+			Description("Form group").
+			HeaderTrailing(Button("gb-act", "Reset")).
+			Child(
+				Field("Name", TextField("name", nameVal).OnChange(func(_ *Cx, s string) { nameVal = s })).Required(),
+				Field("Count", NumberField("count", countVal).OnChange(func(_ *Cx, v float64) { countVal = v })),
+				Field("Choice", Select("sel", []string{"One", "Two"}, selIdx).OnChange(func(_ *Cx, i int) { selIdx = i })),
+				Field("", Checkbox("chk", checked).Switch().Text("Active").OnToggle(func(_ *Cx, v bool) { checked = v })),
+				Embed(childView),
+			)
+		if gbFilled {
+			gb.Variant(GroupBoxFilled)
+		}
+		if gbFooter {
+			gb.Footer("Applied immediately.")
+		}
+
+		f := Form("main-form").Label("Settings Form").
+			Layout(formLayout).
+			ReadOnly(formReadOnly).
+			Disabled(formDisabled).
+			OnSubmit(func(*Cx) { formSubmits++ }).
+			Child(gb)
+		if formLabelW > 0 {
+			f.LabelWidth(formLabelW)
+		}
+
+		var formHost Element = f
+		if sidebarNarrow {
+			formHost = Div().ID("narrow-host").Width(320).Child(f)
+		}
+
+		card := Card().ID("action-card").Elevated(cardElevated).Interactive(true).
+			OnClick(func(*Cx) { cardClicks++ }).
+			Child(Text("Card Body").ID("ct"))
+		if cardClearElev {
+			card.Elevation(ElevationNone)
+		}
+
+		return Div().ID("root").Column().Gap(6).Padding(4).ControlSize(outerSize).Child(
+			Embed(stableView),
+			Div().ID("memo-box").Row().Gap(4).Child(Text("memo").ID("mt")),
+			card,
+			formHost,
+			Popover("pop").Hidden(!popOpen).Content(Button("pop-btn", "PopAction")),
+		)
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 640, Height: 960, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	for step := range steps {
+		switch rng.Intn(9) {
+		case 0:
+			h.do(func() {
+				outerSize = sizes[rng.Intn(len(sizes))]
+				overrideSize = sizes[rng.Intn(len(sizes))]
+				densityFlips++
+				h.w.invalidate(root)
+				h.w.invalidate(childView)
+			})
+			h.Settle()
+		case 1:
+			update(h, root, func() {
+				if formLayout == FormLayoutHorizontal {
+					formLayout = FormLayoutVertical
+				} else {
+					formLayout = FormLayoutHorizontal
+				}
+				formLabelW = labelWidths[rng.Intn(len(labelWidths))]
+				sidebarNarrow = rng.Intn(3) == 0
+				layoutFlips++
+			})
+		case 2:
+			h.do(func() {
+				formReadOnly = !formReadOnly
+				if rng.Intn(4) == 0 {
+					formDisabled = !formDisabled
+				}
+				if rng.Intn(2) == 0 {
+					fieldErr = "Invalid"
+				} else {
+					fieldErr = ""
+				}
+				readOnlyFlips++
+				h.w.invalidate(root)
+				h.w.invalidate(childView)
+			})
+			h.Settle()
+		case 3:
+			update(h, root, func() {
+				gbFilled = !gbFilled
+				gbFooter = !gbFooter
+				cardElevated = !cardElevated
+				cardClearElev = rng.Intn(3) == 0
+				popOpen = rng.Intn(3) == 0
+				cardFlips++
+			})
+		case 4:
+			wide = !wide
+			if wide {
+				h.Resize(640, 960, 1)
+			} else {
+				h.Resize(340, 960, 1)
+			}
+		case 5:
+			darkTheme = !darkTheme
+			h.Run(func(a *App) {
+				if darkTheme {
+					a.SetTheme(DarkTheme())
+				} else {
+					a.SetTheme(LightTheme())
+				}
+			})
+		case 6:
+			textScaleIdx = (textScaleIdx + 1) % len(textScales)
+			h.SetSystemPreferences(SystemPreferences{
+				TextScale:          textScales[textScaleIdx],
+				FullKeyboardAccess: true,
+				CaretBlinkInterval: 530 * time.Millisecond,
+			})
+		case 7:
+			if !popOpen {
+				if err := h.Click("root/action-card"); err != nil {
+					t.Fatalf("step %d click card: %v", step, err)
+				}
+				if !formDisabled {
+					h.do(func() {
+						cx := &Cx{w: h.w, view: root}
+						formPath := "root/main-form"
+						if sidebarNarrow {
+							formPath = "root/narrow-host/main-form"
+						}
+						if cx.FocusFirstInvalid(formPath) {
+							focusInvalidOk++
+						}
+					})
+					fieldPath := "root/main-form/name"
+					if sidebarNarrow {
+						fieldPath = "root/narrow-host/main-form/name"
+					}
+					if presentedNode(h, fieldPath) != nil {
+						h.Focus(fieldPath)
+						h.Press("enter")
+					}
+				}
+			}
+		case 8:
+			if rng.Intn(2) == 0 {
+				update(h, stableView, func() { stableRev++ })
+			} else {
+				update(h, root, func() {})
+			}
+		}
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("control-size-form fuzz seed %d step %d: %v", seed, step, errs[0])
+		}
+	}
+
+	var memos int
+	h.do(func() { memos = h.w.reusedElems })
+	if densityFlips == 0 || layoutFlips == 0 || readOnlyFlips == 0 || cardFlips == 0 || focusInvalidOk == 0 || cardClicks == 0 || memos == 0 {
+		t.Fatalf("control-size-form fuzz seed %d incomplete coverage: density=%d layout=%d ro=%d card=%d focusInvalid=%d clicks=%d memos=%d",
+			seed, densityFlips, layoutFlips, readOnlyFlips, cardFlips, focusInvalidOk, cardClicks, memos)
 	}
 }

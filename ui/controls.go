@@ -23,13 +23,17 @@ func (c *CheckboxElement) Switch() *CheckboxElement { c.isSwitch = true; return 
 
 // switchBox reserves the track box. Paint draws the track and knob together.
 func switchBox(th *Theme, on, invalid bool) *DivElement {
-	track := Div().Width(32).Height(18).Shrink(0).Radius(pillRadius).Padding(2).Row().AlignItems(Center).
+	return switchBoxWithMetrics(th, on, invalid, 32, 18)
+}
+
+func switchBoxWithMetrics(th *Theme, on, invalid bool, width, height float32) *DivElement {
+	track := Div().Width(width).Height(height).Shrink(0).Radius(pillRadius).Padding(2).Row().AlignItems(Center).
 		Background(th.BorderStrong)
 	if on {
 		track.Background(th.AccentFill)
 	}
 	if invalid {
-		// Border 1 + Padding 1 keeps the 14px inner knob box unchanged.
+		// Border 1 + Padding 1 keeps the inner knob box unchanged.
 		track.Padding(1).Border(1, th.Danger)
 	}
 	return track
@@ -327,10 +331,11 @@ func (r *RadioElement[T]) lowerRadio(b *builder, scope string) (*DivElement, flo
 		}
 	}
 
+	m := b.controlMetrics(&r.style)
 	def := &Style{}
 	def.Cursor(CursorPointer).TextColor(th.Text)
-	if rs == nil || len(rs.groups) == 0 {
-		def.applyBodyDefaults(th)
+	if rs == nil || len(rs.groups) == 0 || r.style.controlSizeValue() != ControlSizeInherit {
+		def.applyControlBodyDefaults(m.fontSize)
 	}
 	d.defaults = def
 	d.defStates = stateStyles{disabled: radioDisabledStyles}
@@ -338,7 +343,7 @@ func (r *RadioElement[T]) lowerRadio(b *builder, scope string) (*DivElement, flo
 		d.Child(r.content)
 		return d, 0
 	}
-	def.Row().AlignItems(Center).Gap(8).MinHeight(20)
+	def.Row().AlignItems(Center).Gap(m.gap + 2).MinHeight(m.checkboxMinH)
 	if r.wrap && r.text != "" {
 		def.AlignItems(Start)
 	}
@@ -346,21 +351,22 @@ func (r *RadioElement[T]) lowerRadio(b *builder, scope string) (*DivElement, flo
 	if invalidRadio {
 		dotBorder = th.Danger
 	}
-	dot := Div().Size(16).Shrink(0).Radius(pillRadius).Border(1, dotBorder).Background(th.Surface).
+	dot := Div().Size(m.checkboxSize).Shrink(0).Radius(pillRadius).Border(1, dotBorder).Background(th.Surface).
 		AlignItems(Center).JustifyContent(Center)
 	if checked {
 		checkedBorder := th.AccentFill
 		if invalidRadio {
 			checkedBorder = th.Danger
 		}
-		dot.Background(th.AccentFill).BorderColor(checkedBorder).Child(Div().Size(6).Radius(pillRadius).Background(th.AccentText))
+		innerDot := max(4, m.checkboxSize-10)
+		dot.Background(th.AccentFill).BorderColor(checkedBorder).Child(Div().Size(innerDot).Radius(pillRadius).Background(th.AccentText))
 	}
 	d.children = []Element{dot}
 	var wrapBoxH float32
 	if r.text != "" {
 		if r.wrap {
 			d.children = append(d.children, wrappedLabelText(r.text, r.wrapLines))
-			wrapBoxH = 16
+			wrapBoxH = m.checkboxSize
 		} else {
 			d.children = append(d.children, Text(r.text).Truncate())
 		}
@@ -476,9 +482,10 @@ func (g *RadioGroupElement[T]) buildRadioGroup(b *builder, parent *node, owner V
 		viewDepth:   len(b.viewBuilds),
 		seenStart:   seenStart,
 	})
-	if g.div.defaults == nil || g.div.defaults.fontSize != b.th.FontSize {
+	m := b.controlMetrics(&g.div.style)
+	if g.div.defaults == nil || g.div.defaults.fontSize != m.fontSize {
 		def := &Style{}
-		def.applyBodyDefaults(b.th)
+		def.applyControlBodyDefaults(m.fontSize)
 		g.div.defaults = def
 	}
 	n := b.buildDiv(&g.div, parent, owner, scope, ts, disabled)

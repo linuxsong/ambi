@@ -174,6 +174,11 @@ func (c *CalendarElement) includesMonth(month Date) bool {
 }
 
 func (c *CalendarElement) lowerControl(b *builder, owner View, scope string, direction LayoutDirection, disabled bool) *DivElement {
+	if b.formReadOnly() && !c.readOnly {
+		local := *c
+		local.readOnly = true
+		c = &local
+	}
 	today := b.calendarToday(owner)
 	w, th := b.w, b.th
 	full := joinID(scope, c.id)
@@ -224,14 +229,16 @@ func (c *CalendarElement) lowerControl(b *builder, owner View, scope string, dir
 	str := b.appStrings()
 	month := calendarMonth(state.day)
 	title := formatCalendarDate(month, dates, cldr.MonthYear)
-	cellSize := max(th.ControlHeight, 30) * b.controlHeightScale(nil)
+	m := b.controlMetrics(nil)
+	cellSize := m.calendarCellSize
 	label := c.label
 	if !c.hasLabel {
 		label = str.Calendar
 	}
 	root := Div().ID(c.id).Role(RoleGroup).Label(label).Disabled(disabled).
 		Column().Width(cellSize*7 + 16).Padding(8).Gap(4).AlignSelf(Start).
-		Background(th.Surface).TextColor(th.Text).TextRole(TextRoleBody).Radius(th.Radius)
+		Background(th.Surface).TextColor(th.Text).Radius(m.radius)
+	root.defaults = new(Style).applyControlBodyDefaults(m.fontSize)
 
 	pickYear := Button(calendarTitleID, title).Grow(1).MinWidth(0).
 		OnClick(func(cx *Cx) {
@@ -246,13 +253,12 @@ func (c *CalendarElement) lowerControl(b *builder, owner View, scope string, dir
 			id := joinID(full, calendarYearsID)
 			cx.Focus(id)
 			cx.ScrollToIndex(id, state.day.Year()-years.min, ScrollOptions{})
-		}).lowerButtonScaled(th, false, b.controlHeightScale(nil))
+		}).lowerButtonMetrics(th, false, m)
 	pickYear.Expanded(state.pickYear)
 	pickYear.attrs().live = semanticLivePolite
 
-	navScale := b.controlHeightScale(nil)
 	nav := func(label, id string, icon IconName, delta int) *ButtonElement {
-		return Button(id, "").Icon(icon).Label(label).Width(cellSize).Height(th.ControlHeight * navScale).
+		return Button(id, "").Icon(icon).Label(label).Width(cellSize).Height(m.minHeight).
 			Disabled(!c.includesMonth(month.AddMonths(delta))).
 			OnClick(func(cx *Cx) {
 				state := storage.comp.(calendarState)

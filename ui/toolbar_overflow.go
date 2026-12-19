@@ -569,14 +569,17 @@ func (b *builder) enqueueOpenToolbarOverflowLayers(start, layerStart int) {
 		items = expandMenuItems(items, menuID, menuExpandPopup, true, func(err error) {
 			b.f.reportErrs = append(b.f.reportErrs, err)
 		})
-		prevTh := b.th
+		prevTh, prevCtx := b.th, b.ctx
 		layerTh := b.f.effectiveTheme(moreNode, prevTh)
-		if slot >= 0 && b.layers[slot].theme != nil {
-			layerTh = b.layers[slot].theme
+		if slot >= 0 {
+			if b.layers[slot].theme != nil {
+				layerTh = b.layers[slot].theme
+			}
+			b.ctx = b.layers[slot].ctx
 		}
 		b.th = layerTh
 		dl := b.menuLayer(moreNode, ms, items)
-		b.th = prevTh
+		b.th, b.ctx = prevTh, prevCtx
 		end := slot
 		if slot >= 0 {
 			dl.ctx, dl.theme = b.layers[slot].ctx, b.layers[slot].theme

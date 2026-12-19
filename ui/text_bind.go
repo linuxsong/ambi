@@ -20,14 +20,17 @@ type fieldBuildScratch struct {
 	boundaries     []fieldBoundary
 	fieldNodes     []*node
 	boundaryCache  []fieldBoundary // immutable snapshot of boundaries; cleared on stack mutations
+	formLayouts    []formLayoutTask
 	inDynamicLower bool
 }
 
 func (s *fieldBuildScratch) reset() {
 	clear(s.boundaries)
 	clear(s.fieldNodes)
+	clear(s.formLayouts)
 	s.boundaries = s.boundaries[:0]
 	s.fieldNodes = s.fieldNodes[:0]
+	s.formLayouts = s.formLayouts[:0]
 	s.boundaryCache = nil
 	s.inDynamicLower = false
 }

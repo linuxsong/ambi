@@ -200,9 +200,10 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 		return true
 	}
 	invalid := s.isInvalid()
+	metrics := b.controlMetrics(&s.style)
 	def := &Style{}
-	def.Row().AlignItems(Center).JustifyContent(SpaceBetween).Gap(8).Height(th.ControlHeight*b.controlHeightScale(&s.style)).PaddingX(10).Radius(th.Radius).
-		Border(1, invalidBorderColor(th, invalid)).Background(th.Surface).TextColor(th.Text).applyBodyDefaults(th).Cursor(CursorPointer).
+	def.Row().AlignItems(Center).JustifyContent(SpaceBetween).Gap(metrics.gap+2).Height(metrics.minHeight).PaddingX(metrics.selectPadX).Radius(metrics.radius).
+		Border(1, invalidBorderColor(th, invalid)).Background(th.Surface).TextColor(th.Text).applyControlBodyDefaults(metrics.fontSize).Cursor(CursorPointer).
 		MinWidth(80)
 	th.fastTransition(def)
 	d.defaults = def
@@ -274,7 +275,7 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 		i := i
 		id := "opt" + strconv.Itoa(i)
 		selected := i == s.selected
-		row := Div().ID(id).Row().AlignItems(Center).PaddingX(10).
+		row := Div().ID(id).Row().AlignItems(Center).PaddingX(metrics.selectPadX).
 			Role(RoleButton).Selected(selected).Cursor(CursorPointer).
 			HoverStyle(func(s *Style) { s.Background(th.SurfaceHover) }).
 			OnClick(func(cx *Cx) { choose(cx, i, false) })
@@ -283,7 +284,7 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 			if searching {
 				state.Highlighted = i == ss.active
 			}
-			row.MinHeight(28).Shrink(0).Label(opt)
+			row.MinHeight(metrics.menuRowMinH).Shrink(0).Label(opt)
 			row.presentational = true
 			row.localChild(verifyValue(w, "select option:"+full+"/"+id, func() Element {
 				return s.optionContent(cx, i, state)
@@ -293,7 +294,7 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 			if m.End > m.Start {
 				label = Rich(MatchedSpans(opt, []TextRange{m}, func(s TextSpan) TextSpan { return s.FontWeight(Semibold) })...)
 			}
-			row.MinHeight(28).TextRole(TextRoleBody).Child(label.Truncate())
+			row.MinHeight(metrics.menuRowMinH).Child(label.Truncate())
 		}
 		if selected {
 			row.TextColor(th.Accent).Bold()
@@ -305,11 +306,11 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 	}
 	var popup *DivElement
 	if !searching {
-		popup = list.Background(th.Surface).Border(1, th.Border).Radius(th.Radius)
+		popup = list.Background(th.Surface).Border(1, th.Border).Radius(metrics.radius)
 	} else {
 		str := b.appStrings()
 		if len(shown) == 0 {
-			list.Child(Div().Row().AlignItems(Center).PaddingX(10).MinHeight(28).TextRole(TextRoleBody).
+			list.Child(Div().Row().AlignItems(Center).PaddingX(metrics.selectPadX).MinHeight(metrics.menuRowMinH).
 				Child(Text(str.NoMatches).TextColor(th.TextMuted)))
 		}
 		if !slices.Contains(shown, ss.active) {
@@ -323,9 +324,9 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 				ss.query = v
 				ss.active = -1
 				cx.w.markDirty()
-			}}).lowerWithScaled(th, ss.query, nil, b.controlHeightScale(&s.style)) // the first match, at the next build
+			}}).lowerWithMetrics(th, ss.query, nil, metrics, false) // the first match, at the next build
 		search.tf.dynamicValue = true
-		search.Margin(4).Shrink(0).TextRole(TextRoleBody)
+		search.Margin(4).Shrink(0)
 		search.tf.onKey = func(cx *Cx, e KeyEvent) bool {
 			if e.Key == KeyTab && e.Mods&^ModShift == 0 {
 				closeList(true)
@@ -357,8 +358,9 @@ func (s *SelectElement) lowerSelect(b *builder, owner View, scope string, direct
 			}
 			return true
 		}
-		popup = Div().Column().Background(th.Surface).Border(1, th.Border).Radius(th.Radius).Child(search, list)
+		popup = Div().Column().Background(th.Surface).Border(1, th.Border).Radius(metrics.radius).Child(search, list)
 	}
+	popup.defaults = new(Style).applyControlBodyDefaults(metrics.fontSize)
 	popupMotion(popup, th)
 	layer := Anchored(popup).MatchWidth().OnDismiss(func(cx *Cx) { closeList(true) })
 	layer.popup, layer.triggerID = true, full

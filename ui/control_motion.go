@@ -98,14 +98,15 @@ func (b *builder) paintSwitchTrack(sc *scene.Scene, track *node, opacity float32
 	sc.AddQuad(quad)
 	p := b.phys(track.contentBox())
 	round := func(v float32) float32 { return float32(math.Round(float64(v))) }
-	start, end := round(p.X), round(p.X+p.W-14*ls)
-	startWidth, endWidth := round(p.X+14*ls)-start, round(p.X+p.W)-end
+	knob := max(0, p.H)
+	start, end := round(p.X), round(p.X+p.W-knob)
+	startWidth, endWidth := round(p.X+knob)-start, round(p.X+p.W)-end
 	fraction := clamp01(position[0])
 	if track.ts.layoutDirection == LayoutDirectionRightToLeft {
 		fraction = 1 - fraction
 	}
 	x, y := start+(end-start)*fraction, round(p.Y)
-	w, h := startWidth+(endWidth-startWidth)*fraction, round(p.Y+14*ls)-y
+	w, h := startWidth+(endWidth-startWidth)*fraction, round(p.Y+knob)-y
 	box := scene.Rect{X: x, Y: y, W: w, H: h}
 	shadow := box
 	shadow.X += shadowSmPreset.Offset.X * ls

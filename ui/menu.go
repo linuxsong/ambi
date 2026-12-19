@@ -372,9 +372,11 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, sub, ba
 			break
 		}
 	}
+	m := b.controlMetrics(nil)
 	list := Div().ID("menu").Column().PaddingY(4).MinWidth(160).MaxHeight(max(80, b.layerBounds().Height-16)).OverflowYScroll().
-		Background(th.Surface).Border(1, th.Border).Radius(th.Radius).Shadow(shadowMdPreset).TextColor(th.Text).TextRole(TextRoleBody).
+		Background(th.Surface).Border(1, th.Border).Radius(m.radius).Shadow(shadowMdPreset).TextColor(th.Text).
 		Role(RoleMenu)
+	list.defaults = new(Style).applyControlBodyDefaults(m.fontSize)
 	popupMotion(list, th)
 	var curGroup *menuRadioGroup
 	var groupDiv *DivElement
@@ -414,7 +416,7 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, sub, ba
 		if bar && !sub {
 			title = menuItemTitleText(it.Title, it.Role, b.appStrings(), b.w.app.macAppName())
 		}
-		row := Div().ID(rowID).Row().AlignItems(Center).Gap(8).MinHeight(28).PaddingX(10).Shrink(0).
+		row := Div().ID(rowID).Row().AlignItems(Center).Gap(m.gap + 2).MinHeight(m.menuRowMinH).PaddingX(m.selectPadX).Shrink(0).
 			Role(role).Label(title)
 		if it.private {
 			row.Private()

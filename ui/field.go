@@ -54,15 +54,18 @@ type baseOf interface{ baseRef() *base }
 
 func (b *base) baseRef() *base { return b }
 
-// lowerField returns the field's column and merges its label, description
+// lowerField returns the field's container and merges its label, description
 // and state into the control's semantic attributes. scope is the scope the
 // field is declared in (the control's).
 func (f *FieldElement) lowerField(b *builder, scope string) *DivElement {
-	th := b.th
 	if f.ref != nil {
 		b.errorf("Field %q takes no Ref: set it on the control", f.labelText)
 		return nil
 	}
+	if b.formLayout() == FormLayoutHorizontal {
+		return f.lowerHorizontalField(b, scope)
+	}
+	th := b.th
 	d := &DivElement{base: f.base}
 	def := &Style{}
 	def.Column().Gap(4) // defaults: the field's own setters (Row, Gap) win
@@ -79,17 +82,58 @@ func (f *FieldElement) lowerField(b *builder, scope string) *DivElement {
 		d.Child(label)
 	}
 	d.Child(f.fieldControl(f.control, scope, labelAttrs))
-	if text, color := f.description, th.TextMuted; text != "" || f.errorText != "" {
-		if f.errorText != "" {
-			text, color = f.errorText, th.Danger
-		}
-		// Presentational: the text is the control's description already.
-		note := &DivElement{presentational: true}
-		note.TextColor(color).TextRole(TextRoleCaption)
-		note.Child(Text(text))
+	if note := f.fieldNote(th); note != nil {
 		d.Child(note)
 	}
 	return d
+}
+
+func (f *FieldElement) lowerHorizontalField(b *builder, scope string) *DivElement {
+	th := b.th
+	m := b.controlMetrics(&f.style)
+	d := &DivElement{base: f.base}
+	def := &Style{}
+	def.Row().AlignItems(Start).Gap(12)
+	d.defaults = def
+
+	labelW := b.formLabelWidth()
+	var labelAttrs *semAttrs
+	labelSlot := &DivElement{presentational: true}
+	if f.labelText != "" {
+		labelSlot.Row().AlignItems(Center).Width(labelW).Shrink(0).MinHeight(m.minHeight).FontWeight(Medium)
+		if f.required {
+			labelSlot.Child(Rich(Span(f.labelText), Span(" *").TextColor(th.Danger)).Shrink(1).MinWidth(0))
+		} else {
+			labelSlot.Child(Text(f.labelText).Shrink(1).MinWidth(0))
+		}
+		labelAttrs = labelSlot.attrs()
+	} else {
+		labelSlot.Width(labelW).Shrink(0)
+	}
+	d.Child(labelSlot)
+
+	right := Div().Column().Gap(4).Grow(1).MinWidth(0)
+	right.Child(f.fieldControl(f.control, scope, labelAttrs))
+	if note := f.fieldNote(th); note != nil {
+		right.Child(note)
+	}
+	d.Child(right)
+	return d
+}
+
+func (f *FieldElement) fieldNote(th *Theme) *DivElement {
+	text, color := f.description, th.TextMuted
+	if text == "" && f.errorText == "" {
+		return nil
+	}
+	if f.errorText != "" {
+		text, color = f.errorText, th.Danger
+	}
+	// Presentational: the text is the control's description already.
+	note := &DivElement{presentational: true}
+	note.TextColor(color).TextRole(TextRoleCaption)
+	note.Child(Text(text))
+	return note
 }
 
 // Each label owns its attributes for this build. A transparent theme scope

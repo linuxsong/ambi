@@ -283,11 +283,12 @@ type tabsState struct {
 // inherited reports whether an ancestor disables the bar.
 func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivElement, int) {
 	th := b.th
+	m := b.controlMetrics(&t.style)
 	d := &DivElement{base: t.base, focusable: true}
 	d.role = RoleTabList
 	def := &Style{}
-	def.Row().AlignItems(Stretch).Gap(2).Shrink(0).OverflowXScroll().MinHeight(th.ControlHeight + 2).
-		TextColor(th.TextMuted).applyBodyDefaults(th).ScrollbarVisibilityX(ScrollbarVisibilityHidden)
+	def.Row().AlignItems(Stretch).Gap(2).Shrink(0).OverflowXScroll().MinHeight(m.minHeight + 2).
+		TextColor(th.TextMuted).applyControlBodyDefaults(m.fontSize).ScrollbarVisibilityX(ScrollbarVisibilityHidden)
 	d.defaults = def
 	d.defStates = stateStyles{disabled: []func(*Style){func(s *Style) { s.Opacity(0.5) }}}
 

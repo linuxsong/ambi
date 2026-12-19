@@ -271,6 +271,7 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			layerBounds := b.enterLayerBoundaries(L)
 			tbStart := len(b.toolbars)
 			rcStart := len(b.rangeCalendars)
+			flStart := b.formLayoutCount()
 			listStart := len(b.lists)
 			b.ctx = L.ctx
 			if L.theme != nil {
@@ -404,6 +405,8 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			b.toolbars = b.toolbars[:tbStart]
 			b.measureRangeCalendarsRange(rcStart, final)
 			b.rangeCalendars = b.rangeCalendars[:rcStart]
+			b.measureFormLayoutsRange(flStart, final)
+			b.truncateFormLayouts(flStart)
 			win.children = append(win.children, root)
 			enqueueBeforeScrim(i + 1)
 		}

@@ -157,10 +157,12 @@ func (f *DateFieldElement) lowerSegments(b *builder, scope string, disabled bool
 	if f.locale != nil {
 		locale = *f.locale
 	}
+	m := b.controlMetrics(&f.style)
 	segments := &segmentedField{
 		full: joinID(scope, f.id), dates: cldr.DateLocale(locale.RegionalFormat), date: f,
-		readOnly: f.readOnly, disabled: disabled || f.disabled,
-		fontSize: resolveStaticFontSize(&f.style, b.th), textScale: b.controlTextScale(&f.style),
+		readOnly: f.readOnly || b.formReadOnly(), disabled: disabled || f.disabled,
+		fontSize: resolveStaticFontSizeWithDefault(&f.style, b.th, m.fontSize), textScale: b.controlTextScale(&f.style),
+		metrics: m,
 	}
 	segments.tokens = segmentPattern(segments.dates.Pattern(cldr.NumericDate))
 	return segments.lower(b, f.base, RoleDateField, f.value.String()), segments
@@ -184,10 +186,12 @@ func (f *TimeFieldElement) lowerControl(b *builder, _ View, scope string, _ Layo
 	case f.showSeconds:
 		pattern = cldr.Time24Seconds
 	}
+	m := b.controlMetrics(&f.style)
 	segments := &segmentedField{
 		full: joinID(scope, f.id), dates: cldr.DateLocale(locale.RegionalFormat), clock: f,
-		readOnly: f.readOnly, disabled: disabled || f.disabled, twelve: twelve, seconds: f.showSeconds,
-		fontSize: resolveStaticFontSize(&f.style, b.th), textScale: b.controlTextScale(&f.style),
+		readOnly: f.readOnly || b.formReadOnly(), disabled: disabled || f.disabled, twelve: twelve, seconds: f.showSeconds,
+		fontSize: resolveStaticFontSizeWithDefault(&f.style, b.th, m.fontSize), textScale: b.controlTextScale(&f.style),
+		metrics: m,
 	}
 	segments.tokens = segmentPattern(segments.dates.Pattern(pattern))
 	return segments.lower(b, f.base, RoleTimeField, f.value.String())

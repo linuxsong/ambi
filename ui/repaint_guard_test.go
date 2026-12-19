@@ -99,6 +99,7 @@ var paintLayoutRareFields = []struct {
 	{"gridAutoFlow", func(r *layoutRareStyle) { r.gridAutoFlow = GridAutoFlowColumn }},
 	{"justifyItems", func(r *layoutRareStyle) { r.justifyItems = End }},
 	{"justifySelf", func(r *layoutRareStyle) { r.justifySelf = Center }},
+	{"controlSize", func(r *layoutRareStyle) { r.controlSize = ControlSizeCompact }},
 }
 
 func TestPaintCompatibleFieldGuard(t *testing.T) {
@@ -209,6 +210,10 @@ func TestPaintCompatibleLayoutRareFieldGuard(t *testing.T) {
 		{"GridColumnSpan", func(s *Style) { s.GridColumnSpan(2) }},
 		{"GridRowSpan", func(s *Style) { s.GridRowSpan(2) }},
 		{"JustifySelf", func(s *Style) { s.JustifySelf(Center) }},
+		{"ControlSizeInherit", func(s *Style) { s.ControlSize(ControlSizeInherit) }},
+		{"ControlSizeCompact", func(s *Style) { s.ControlSize(ControlSizeCompact) }},
+		{"ControlSizeRegular", func(s *Style) { s.ControlSize(ControlSizeRegular) }},
+		{"ControlSizeLarge", func(s *Style) { s.ControlSize(ControlSizeLarge) }},
 	}
 	for _, tc := range setters {
 		var a, b Style

@@ -512,7 +512,7 @@ func (b *builder) webContextMenuItems(st *hostState, cp *webContextPopup, src []
 
 // focusWebPopups moves keyboard focus into newly opened WebView option menus
 // or context menus so keyboard navigation works immediately.
-func (w *windowRuntime) focusWebPopups(f *frame, hostIMEs *[]pendingHostIME) {
+func (w *windowRuntime) focusWebPopups(f *frame) {
 	for _, n := range f.hosts {
 		st := w.hosts[n.id]
 		if st == nil {
@@ -521,14 +521,14 @@ func (w *windowRuntime) focusWebPopups(f *frame, hostIMEs *[]pendingHostIME) {
 		if op := st.optMenu; op != nil && op.focusPending {
 			if target := f.byID.get(joinID(n.id, "options")); target != nil && !f.blocked(target) {
 				op.focusPending = false
-				w.leavePreeditTo(target.id, hostIMEs)
+				w.leavePreedit(target.id)
 				w.setFocus(target.id, false)
 			}
 		}
 		if cp := st.ctxMenu; cp != nil && cp.focusPending {
 			if target := f.byID.get(joinID(n.id, "menu")); target != nil && !f.blocked(target) {
 				cp.focusPending = false
-				w.leavePreeditTo(target.id, hostIMEs)
+				w.leavePreedit(target.id)
 				w.setFocus(target.id, false)
 			}
 		}

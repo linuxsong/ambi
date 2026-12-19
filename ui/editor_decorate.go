@@ -61,7 +61,7 @@ func (w *windowRuntime) decorationsFor(id, t string, fn func(string) []Decoratio
 		c.reported = t
 		if !w.verifying() {
 			err := fmt.Errorf("ui: Editor %q: %s", id, bad)
-			if w.building || w.interPass != nil || w.producingFrame {
+			if w.building || w.interPass != nil || w.inProduceFrame() {
 				w.deferError(err)
 			} else {
 				w.app.reportError(err)

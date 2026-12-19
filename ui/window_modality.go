@@ -1057,20 +1057,27 @@ func (w *windowRuntime) prepareHideSelf() (uint64, bool) {
 	w.invalidatePendingInputsForHide()
 	hideGen := w.hideGeneration
 	plan := w.retireAllInternal(retireHide)
-	w.applyTeardownPaintAndDirty(&plan)
-	if !w.stillPendingHide(hideGen) {
-		return 0, false
-	}
-	for _, lv := range plan.frozenHoverLeaves {
-		if lv.onLeave == nil {
-			continue
-		}
-		lv.onLeave(w.targetContextDir(lv.owner, lv.dir, lv.th))
-		if !w.isClosingOrClosed() {
-			w.afterHandler(lv.owner, causeEvent, lv.id)
-		}
+	if w.inInternalOrPreCommit() {
+		// Defer hide leaves to the enclosing frame exit or commit boundary 3
+		// so inter-pass callbacks never re-enter user handlers synchronously.
+		w.applyTeardownPaintOnly(&plan)
+		w.enqueueTeardownLeaves(&plan, leaveSourceHide)
+	} else {
+		w.applyTeardownPaintAndDirty(&plan)
 		if !w.stillPendingHide(hideGen) {
 			return 0, false
+		}
+		for _, lv := range plan.frozenHoverLeaves {
+			if lv.onLeave == nil {
+				continue
+			}
+			lv.onLeave(w.targetContextDir(lv.owner, lv.dir, lv.th))
+			if !w.isClosingOrClosed() {
+				w.afterHandler(lv.owner, causeEvent, lv.id)
+			}
+			if !w.stillPendingHide(hideGen) {
+				return 0, false
+			}
 		}
 	}
 	w.pauseSurfaceRetry()

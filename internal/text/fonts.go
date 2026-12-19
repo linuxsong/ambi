@@ -364,6 +364,11 @@ func (fs *FontSystem) registerGoFonts() error {
 	return nil
 }
 
+func (fs *FontSystem) canUseDirectWrite(r *faceRec) bool {
+	return fs.directWrite && r.data == nil && r.source == nil &&
+		r.path != "" && !strings.HasPrefix(r.path, "go:") && r.color == NoColor
+}
+
 // load parses the face on first use. It returns nil when the face cannot be
 // loaded; such faces are skipped by the fallback chain.
 func (fs *FontSystem) load(r *faceRec) *font.Face {
@@ -410,13 +415,17 @@ func (fs *FontSystem) load(r *faceRec) *font.Face {
 			r.ct = ct
 		}
 	}
-	if fs.directWrite && r.data == nil && r.source == nil && r.path != "" && !strings.HasPrefix(r.path, "go:") && r.color == NoColor {
+	if fs.canUseDirectWrite(r) {
 		if dw, err := newDWFace(r.path, r.index, r.variable, r.wght, r.opszValue()); err == nil {
 			r.dw = dw
 		}
 	}
 	ft, err := fs.parse(r, data)
 	if err != nil {
+		if r.dw != nil {
+			r.dw.close()
+			r.dw = nil
+		}
 		r.err = err
 		return nil
 	}

@@ -78,9 +78,9 @@ type dwGlyphRun struct {
 	fontFace      uintptr
 	fontEmSize    float32
 	glyphCount    uint32
-	glyphIndices  uintptr
-	glyphAdvances uintptr
-	glyphOffsets  uintptr
+	glyphIndices  *uint16
+	glyphAdvances *float32
+	glyphOffsets  *dwGlyphOffset
 	isSideways    int32
 	bidiLevel     uint32
 }
@@ -201,10 +201,10 @@ func (c *dwRasterRefs) releaseAll() {
 }
 
 // dwFace wraps an immutable DirectWrite IDWriteFontFace with deterministic
-// close semantics and a runtime.AddCleanup safety net.
+// close semantics and a runtime.AddCleanup safety net. All COM calls acquire
+// a retained reference from refs rather than reading a raw face pointer.
 type dwFace struct {
 	refs    *dwReleaseRefs
-	face    uintptr
 	closed  atomic.Bool
 	cleanup runtime.Cleanup
 }
@@ -260,10 +260,7 @@ func newDWFace(path string, index int, variable bool, wght, opsz float32) (*dwFa
 		}
 	}
 	refs := newDWReleaseRefs(fontFace)
-	dw := &dwFace{
-		refs: refs,
-		face: fontFace,
-	}
+	dw := &dwFace{refs: refs}
 	dw.cleanup = runtime.AddCleanup(dw, (*dwReleaseRefs).release, refs)
 	return dw, nil
 }
@@ -399,12 +396,20 @@ func instantiateDWVariableFace(fontFace uintptr, wght, opsz float32) (uintptr, e
 // Memory-mapped system fonts may return tableContext == 0, so ReleaseFontTable
 // is only called when ctx is non-zero.
 func (d *dwFace) hasTable(tag ot.Tag) bool {
-	defer runtime.KeepAlive(d)
+	ref := d.tryRetain()
+	if ref == nil {
+		return false
+	}
+	defer ref.release()
+	face := ref.face.Load()
+	if face == 0 {
+		return false
+	}
 	dwTag := bits.ReverseBytes32(uint32(tag))
 	var data, ctx uintptr
 	var size uint32
 	var exists int32
-	hr := int32(comCall(d.face, dwSlotFontFaceTryGetFontTable,
+	hr := int32(comCall(face, dwSlotFontFaceTryGetFontTable,
 		uintptr(dwTag),
 		uintptr(unsafe.Pointer(&data)),
 		uintptr(unsafe.Pointer(&size)),
@@ -412,7 +417,7 @@ func (d *dwFace) hasTable(tag ot.Tag) bool {
 		uintptr(unsafe.Pointer(&exists)),
 	))
 	if ctx != 0 {
-		comCall(d.face, dwSlotFontFaceReleaseFontTable, ctx)
+		comCall(face, dwSlotFontFaceReleaseFontTable, ctx)
 	}
 	return hr >= 0 && exists != 0
 }
@@ -420,12 +425,20 @@ func (d *dwFace) hasTable(tag ot.Tag) bool {
 // table copies one OpenType table out of DirectWrite into an owned Go byte slice
 // and immediately pairs ReleaseFontTable whenever tableContext is non-zero.
 func (d *dwFace) table(tag ot.Tag) []byte {
-	defer runtime.KeepAlive(d)
+	ref := d.tryRetain()
+	if ref == nil {
+		return nil
+	}
+	defer ref.release()
+	face := ref.face.Load()
+	if face == 0 {
+		return nil
+	}
 	dwTag := bits.ReverseBytes32(uint32(tag))
 	var data, ctx uintptr
 	var size uint32
 	var exists int32
-	hr := int32(comCall(d.face, dwSlotFontFaceTryGetFontTable,
+	hr := int32(comCall(face, dwSlotFontFaceTryGetFontTable,
 		uintptr(dwTag),
 		uintptr(unsafe.Pointer(&data)),
 		uintptr(unsafe.Pointer(&size)),
@@ -433,7 +446,7 @@ func (d *dwFace) table(tag ot.Tag) []byte {
 		uintptr(unsafe.Pointer(&exists)),
 	))
 	if ctx != 0 {
-		defer comCall(d.face, dwSlotFontFaceReleaseFontTable, ctx)
+		defer comCall(face, dwSlotFontFaceReleaseFontTable, ctx)
 	}
 	if hr < 0 || exists == 0 || data == 0 || size == 0 {
 		return nil
@@ -450,13 +463,21 @@ func (d *dwFace) shapingFont() (*font.Font, error) {
 // extents returns unhinted design glyph extents in font units, matching
 // go-text's coordinate convention (YBearing is top, Height is negative).
 func (d *dwFace) extents(gid font.GID) (font.GlyphExtents, bool) {
-	defer runtime.KeepAlive(d)
 	if gid > math.MaxUint16 {
+		return font.GlyphExtents{}, false
+	}
+	ref := d.tryRetain()
+	if ref == nil {
+		return font.GlyphExtents{}, false
+	}
+	defer ref.release()
+	face := ref.face.Load()
+	if face == 0 {
 		return font.GlyphExtents{}, false
 	}
 	g := uint16(gid)
 	var gm dwGlyphMetrics
-	hr := int32(comCall(d.face, dwSlotFontFaceGetDesignGlyphMetrics,
+	hr := int32(comCall(face, dwSlotFontFaceGetDesignGlyphMetrics,
 		uintptr(unsafe.Pointer(&g)), 1, uintptr(unsafe.Pointer(&gm)), 0))
 	if hr < 0 {
 		return font.GlyphExtents{}, false
@@ -482,7 +503,9 @@ func (d *dwFace) extents(gid font.GID) (font.GlyphExtents, bool) {
 // Returned offsets (offsetX, offsetY) are the hinted texture bounds relative
 // to the baseline pen position (y down).
 func rasterizeDW(ref *dwReleaseRefs, gid font.GID, emSize, shift float32, oblique, bold bool, tone uint8, scratch *[]byte) (*image.Alpha, int, int, bool) {
-	if ref == nil || gid > math.MaxUint16 || !(emSize > 0) {
+	if ref == nil || gid > math.MaxUint16 ||
+		!(emSize > 0) || math.IsNaN(float64(emSize)) || math.IsInf(float64(emSize), 0) || emSize > maxFontSize ||
+		math.IsNaN(float64(shift)) || math.IsInf(float64(shift), 0) {
 		return nil, 0, 0, false
 	}
 	face := ref.face.Load()
@@ -497,9 +520,9 @@ func rasterizeDW(ref *dwReleaseRefs, gid font.GID, emSize, shift float32, obliqu
 		fontFace:      face,
 		fontEmSize:    emSize,
 		glyphCount:    1,
-		glyphIndices:  uintptr(unsafe.Pointer(&indices[0])),
-		glyphAdvances: uintptr(unsafe.Pointer(&advances[0])),
-		glyphOffsets:  uintptr(unsafe.Pointer(&offsets[0])),
+		glyphIndices:  &indices[0],
+		glyphAdvances: &advances[0],
+		glyphOffsets:  &offsets[0],
 	}
 	var transform *dwMatrix
 	if oblique {
@@ -528,11 +551,12 @@ func rasterizeDW(ref *dwReleaseRefs, gid font.GID, emSize, shift float32, obliqu
 	if hrBounds < 0 {
 		return nil, 0, 0, false
 	}
-	w := int(bounds.right - bounds.left)
-	h := int(bounds.bottom - bounds.top)
-	if w <= 0 || h <= 0 || w > maxMask || h > maxMask {
+	w64 := int64(bounds.right) - int64(bounds.left)
+	h64 := int64(bounds.bottom) - int64(bounds.top)
+	if w64 <= 0 || h64 <= 0 || w64 > maxMask || h64 > maxMask {
 		return nil, 0, 0, false
 	}
+	w, h := int(w64), int(h64)
 	if !bold {
 		mask := image.NewAlpha(image.Rect(0, 0, w, h))
 		hrTex := int32(comCall(analysis, dwSlotAnalysisCreateAlphaTexture,
@@ -564,63 +588,14 @@ func rasterizeDW(ref *dwReleaseRefs, gid font.GID, emSize, shift float32, obliqu
 	}
 	radius := emSize / 48
 	pad := int(math.Ceil(float64(radius)))
-	outW, outH := w+2*pad, h+2*pad
-	if outW > maxMask || outH > maxMask {
+	outW64 := w64 + 2*int64(pad)
+	outH64 := h64 + 2*int64(pad)
+	if pad < 0 || outW64 <= 0 || outH64 <= 0 || outW64 > maxMask || outH64 > maxMask {
 		return nil, 0, 0, false
 	}
+	outW, outH := int(outW64), int(outH64)
 	mask := image.NewAlpha(image.Rect(0, 0, outW, outH))
 	dilateMask(mask.Pix, src, w, h, outW, radius, pad)
 	applyGlyphTone(mask.Pix, tone)
 	return mask, int(bounds.left) - pad, int(bounds.top) - pad, true
-}
-
-type dilateTap struct {
-	dx, dy int
-	weight uint32 // fixed-point 0..256
-}
-
-// dilateMask expands src into dst using a circular disk kernel of radius
-// (emSize/48), producing the morphological union of fill and rounded stroke
-// without needing outline tables or altering shaping advances.
-func dilateMask(dst, src []byte, srcW, srcH, dstW int, radius float32, pad int) {
-	var inlineTaps [25]dilateTap
-	side := 2*pad + 1
-	taps := inlineTaps[:0]
-	if side*side > len(inlineTaps) {
-		taps = make([]dilateTap, 0, side*side)
-	}
-	for dy := -pad; dy <= pad; dy++ {
-		for dx := -pad; dx <= pad; dx++ {
-			d := math.Hypot(float64(dx), float64(dy))
-			w := float64(radius) - d + 1
-			if w <= 0 {
-				continue
-			}
-			if w > 1 {
-				w = 1
-			}
-			taps = append(taps, dilateTap{
-				dx:     dx,
-				dy:     dy,
-				weight: uint32(math.Round(w * 256)),
-			})
-		}
-	}
-	for sy := range srcH {
-		row := src[sy*srcW : (sy+1)*srcW]
-		for sx, v := range row {
-			if v == 0 {
-				continue
-			}
-			baseX, baseY := sx+pad, sy+pad
-			sv := uint32(v)
-			for _, tap := range taps {
-				di := (baseY+tap.dy)*dstW + (baseX + tap.dx)
-				cand := uint8((sv*tap.weight + 128) >> 8)
-				if cand > dst[di] {
-					dst[di] = cand
-				}
-			}
-		}
-	}
 }

@@ -248,10 +248,11 @@ type Line struct {
 	// not counted (CSS behavior); without Wrap every character counts.
 	Width float32
 	// InkLeft/InkRight bound the glyph masks horizontally relative to the
-	// line origin, padded by 0.5px on each side to allow the renderer to
-	// move glyph origins: masks drawn at whole-pixel origins stay inside,
-	// and with quarter-pixel phases (scene.SnapGlyphX) every mask pixel
-	// center stays at least 1/8 px inside. Both are 0 for lines without ink.
+	// line origin, padded by 0.5px on each side (1.5px for DirectWrite
+	// grid-fitted faces on Windows) to allow the renderer to move glyph
+	// origins: masks drawn at whole-pixel origins stay inside, and with
+	// quarter-pixel phases (scene.SnapGlyphX) every mask pixel center stays
+	// at least 1/8 px inside. Both are 0 for lines without ink.
 	InkLeft, InkRight float32
 	// GlyphLeft is the smallest Glyph.X and GlyphRight the largest X or
 	// X+Advance: they let painting bound where it places glyphs and

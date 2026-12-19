@@ -32,7 +32,7 @@ func (*dwFace) extents(font.GID) (font.GlyphExtents, bool) { return font.GlyphEx
 
 func (*dwFace) tryRetain() *dwReleaseRefs { return nil }
 
-func (*dwFace) releaseRefs() *dwReleaseRefs { return nil }
+func (*dwReleaseRefs) release() {}
 
 func (*dwRasterRefs) add(*dwReleaseRefs) bool { return false }
 

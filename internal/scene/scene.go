@@ -374,9 +374,10 @@ type GlyphRasterizer interface {
 }
 
 // GlyphToneBucketizer is optionally implemented by GlyphRasterizer values
-// that apply foreground-luminance-aware pre-blending to linear coverage masks.
+// that apply foreground-luminance-aware pre-blending to linear coverage masks
+// for specific faces.
 type GlyphToneBucketizer interface {
-	GlyphToneBuckets() bool
+	GlyphToneBuckets(face uint32) bool
 }
 
 // CmdKind identifies an entry of the ordered command list.

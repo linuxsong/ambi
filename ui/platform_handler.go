@@ -114,7 +114,7 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 		w.deferInputOrFrame()
 		return
 	}
-	if w.pendingModalDismiss && !w.building && w.commitPhase == phaseIdle && !w.frozenTrayPanel() {
+	if w.canRunPendingModalDismiss() {
 		w.pendingModalDismiss = false
 		w.convergeModalDismiss()
 		if w.closed || w.frozenTrayPanel() {

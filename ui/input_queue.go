@@ -621,12 +621,12 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() bool {
 				}
 			}
 		}
-		if w.hasPendingModalSync() && w.canRunSafeExitStep() && w.app != nil && !w.app.syncingModal && !w.app.modalSync.phaseBActive {
+		if w.canDrainModalQueueAtSafeExit() {
 			if w.drainModalQueueAtSafeExit() {
 				progressed = true
 			}
 		}
-		if w.pendingModalDismiss && w.canRunSafeExitStep() && !w.frozenTrayPanel() {
+		if w.canRunPendingModalDismiss() {
 			w.pendingModalDismiss = false
 			w.convergeModalDismiss()
 			progressed = true

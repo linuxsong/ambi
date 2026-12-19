@@ -2377,7 +2377,7 @@ func (w *Window) Activate() {
 	if rt.winState.value == WindowStateMinimized {
 		rt.applyWindowState(normalizeRestorableState(rt.restoreState))
 	}
-	rt.app.activateRuntime(rt)
+	rt.app.activateHeadlessRuntime(rt)
 }
 
 // Hide hides the window without closing it: its views, state and tasks

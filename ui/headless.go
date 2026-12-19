@@ -453,7 +453,7 @@ func (h *Headless) pump() {
 			}
 			busy := false
 			h.eachLiveRuntime(func(w *windowRuntime) {
-				if !w.frozenTrayPanel() && w.canRunSafeExitStep() && !w.inInputDispatch() && w.pendingModalDismiss {
+				if w.canRunPendingModalDismiss() && !w.inInputDispatch() {
 					w.pendingModalDismiss = false
 					w.convergeModalDismiss()
 					busy = true

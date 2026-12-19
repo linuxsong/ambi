@@ -566,11 +566,7 @@ func (a *App) OpenWindow(opts WindowOptions, root View) *Window {
 		if active := a.activeRuntime(); w.modality == WindowModalityWindow && active != nil && active.trayPanel != nil {
 			return w.handle
 		}
-		if active := a.activeRuntime(); active != nil && active != w && active.inFrameBuildOrCommit() {
-			active.enqueueModalHeadlessDeactivate(w)
-			return w.handle
-		}
-		a.activateRuntime(w)
+		a.activateHeadlessRuntime(w)
 	}
 	return w.handle
 }

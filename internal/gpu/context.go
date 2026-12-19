@@ -203,6 +203,7 @@ type Context struct {
 	slotData    []float32
 
 	surfaces  map[*Surface]struct{}
+	readbacks []*ReadbackQueue
 	abandoned *AbandonedQuota
 	watch     *RenderWatch
 	stats     Stats
@@ -484,11 +485,32 @@ func (c *Context) fault() error {
 	return c.draw.Fault()
 }
 
-// Close releases every surface created from c and all GPU objects. It waits
-// for submitted work first. Close is idempotent.
+func (c *Context) registerReadback(q *ReadbackQueue) {
+	c.readbacks = append(c.readbacks, q)
+}
+
+func (c *Context) unregisterReadback(q *ReadbackQueue) {
+	for i, cur := range c.readbacks {
+		if cur != q {
+			continue
+		}
+		last := len(c.readbacks) - 1
+		c.readbacks[i] = c.readbacks[last]
+		c.readbacks[last] = nil
+		c.readbacks = c.readbacks[:last]
+		return
+	}
+}
+
+// Close releases every readback queue, surface created from c, and all GPU
+// objects. It waits for submitted work first. Close is idempotent.
 func (c *Context) Close() {
 	if c == nil || c.closed {
 		return
+	}
+	c.closed = true
+	for len(c.readbacks) > 0 {
+		c.readbacks[len(c.readbacks)-1].Close()
 	}
 	for s := range c.surfaces {
 		s.Close()

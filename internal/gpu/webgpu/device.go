@@ -151,3 +151,20 @@ type Device interface {
 	SurfaceDevice
 	BindGroupLayout(pipeline RenderPipeline, index uint32) BindGroupLayout
 }
+
+// SubmissionTracker is an optional extension implemented by RenderDevice
+// backends that execute command buffers asynchronously and report monotonic
+// submission and completion sequence numbers.
+type SubmissionTracker interface {
+	MaxInFlight() int
+	LastSubmittedSeq() uint64
+	CompletedSeq() uint64
+	Wakeup() <-chan struct{}
+}
+
+// DeviceEpochProvider is an optional extension implemented by RenderDevice
+// backends that expose a monotonic device generation identifier so callers can
+// reject completions belonging to a retired device.
+type DeviceEpochProvider interface {
+	Epoch() uint64
+}

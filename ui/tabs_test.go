@@ -1228,35 +1228,19 @@ func TestTabsOverflowInLayerAndFinalPass(t *testing.T) {
 	if h.Find("root/pop/ptabs/overflow") == nil {
 		t.Fatal("overflowing Tabs inside Anchored layer did not show overflow button")
 	}
-	// Simulate a final pass observing a stale overflow state: it must still
-	// persist the update, set relayout, and schedule a follow-up frame via markDirty.
+	// Exercise a real final build pass observing stale overflow state:
+	// buildLayers(win, true) -> measureTabsOverflowRange(..., true) -> markDirty.
 	h.do(func() {
-		bar := h.w.presented.byID.get("root/pop/ptabs")
-		wrap := h.w.presented.parent(bar)
 		st := ensureTabsState(h.w.state("root/pop/ptabs"))
 		st.overflowing = false
 		st.relayoutGen = h.w.gen + 100
 		st.relayoutCount = 0
-		b := &builder{
-			w:  h.w,
-			th: LightTheme(),
-			tabsBuild: &tabsBuildState{
-				measures: []tabsMeasureTask{{
-					bar:     bar,
-					wrapper: wrap,
-					fullID:  "root/pop/ptabs",
-					mode:    TabOverflowScrollMenu,
-				}},
-			},
-		}
-		b.measureTabsOverflowRange(0, true)
-		if !st.overflowing || !b.relayout {
-			t.Fatalf("final pass did not persist overflow update: overflowing=%v relayout=%v", st.overflowing, b.relayout)
-		}
+		h.w.invalidate(v)
 		h.w.needsFrame = false
-		h.w.markDirty()
-		if !h.w.needsFrame {
-			t.Fatal("final-pass markDirty did not schedule a follow-up frame")
+		_, res, err := h.w.buildPassUnchecked(true)
+		if err != nil || res != passDone || !st.overflowing || !h.w.needsFrame {
+			t.Fatalf("final build pass result: err=%v res=%v overflowing=%v needsFrame=%v",
+				err, res, st.overflowing, h.w.needsFrame)
 		}
 	})
 	h.Advance(0)
@@ -1498,5 +1482,34 @@ func TestTabsIncrementalCompareDragIgnoreAndReorder(t *testing.T) {
 	var nilSpec *tabReorderSpec
 	if !nilSpec.equalValues(nil) || a.equalValues(nil) {
 		t.Fatal("tabReorderSpec.equalValues nil handling failed")
+	}
+}
+
+func TestTabsSplitWrappedStyle(t *testing.T) {
+	curve := CubicBezier(0.25, 0.1, 0.25, 1)
+	enter := Motion{Opacity: 0.5, X: 4}
+	var src Style
+	src.ScaleEffect(1.05).
+		Ease(curve).
+		Enter(enter).
+		Transition(120 * time.Millisecond).
+		Gap(6).
+		OverflowXScroll().
+		FontSize(18).
+		MaxHeight(24)
+
+	gotWrap, gotBar := splitTabsWrappedStyle(&src)
+
+	var wantWrap Style
+	wantWrap.ScaleEffect(1.05).FontSize(18).MaxHeight(24)
+
+	var wantBar Style
+	wantBar.Ease(curve).Enter(enter).Transition(120 * time.Millisecond).Gap(6).OverflowXScroll()
+
+	if gotWrap != wantWrap {
+		t.Fatalf("split wrap style mismatch:\n got %+v\nwant %+v", gotWrap, wantWrap)
+	}
+	if gotBar != wantBar {
+		t.Fatalf("split bar style mismatch:\n got %+v\nwant %+v", gotBar, wantBar)
 	}
 }

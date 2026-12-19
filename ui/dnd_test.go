@@ -762,11 +762,13 @@ func TestDragDesktopCancelPathsDoNotDrop(t *testing.T) {
 func TestDragIgnoreWithDynamicPaintStyleAndBusySource(t *testing.T) {
 	v := newView(func(*Cx) Element {
 		guard := Div().ID("guard").DragIgnore().Width(60).Height(30).
+			PaintStyle(func(_ FrameClock, s *Style) { s.ScaleEffect(1.05) })
+		plainDynamic := Div().ID("plain").Width(60).Height(30).
 			PaintStyle(func(_ FrameClock, s *Style) { s.Background(blue) })
 		busySrc := Div().ID("busy").Width(60).Height(30).Draggable("busy")
 		busySrc.attrs().busy = true
 		return Div().ID("root").Column().Gap(4).Child(
-			Div().ID("card").Row().Width(180).Height(40).Draggable("card").Child(guard),
+			Div().ID("card").Row().Width(180).Height(40).Draggable("card").Child(guard, plainDynamic),
 			busySrc,
 		)
 	})
@@ -779,16 +781,31 @@ func TestDragIgnoreWithDynamicPaintStyleAndBusySource(t *testing.T) {
 			t.Fatalf("guard lost dragIgnore bit: %+v", gn)
 		}
 		if gn.buildFlags&nodeStyleProbed == 0 {
-			t.Fatal("PaintStyle node was not probed (nodeStyleProbed bit collision?)")
+			t.Fatal("DragIgnore PaintStyle node was not probed (nodeStyleProbed bit collision?)")
 		}
-		if gn.hasDynamicEffect() {
+		if !gn.hasDynamicEffect() {
+			t.Fatal("transform PaintStyle on DragIgnore node did not set hasDynamicEffect")
+		}
+		pn := h.w.presented.byID.get("root/card/plain")
+		if pn == nil || pn.buildFlags&nodeStyleProbed == 0 {
+			t.Fatalf("plain PaintStyle node was not probed: %+v", pn)
+		}
+		if pn.dragIgnore() {
+			t.Fatal("probed plain PaintStyle node falsely acquired dragIgnore bit")
+		}
+		if pn.hasDynamicEffect() {
 			t.Fatal("non-transform PaintStyle falsely reported hasDynamicEffect")
 		}
 	})
-	// Guard without PaintStyle transform still prevents ancestor drag.
+	// DragIgnore child with transform PaintStyle still prevents ancestor drag.
 	if err := h.StartDrag("root/card/guard"); err == nil {
 		t.Fatal("DragIgnore + PaintStyle child unexpectedly armed ancestor drag")
 	}
+	// Plain PaintStyle child without DragIgnore must still arm ancestor drag.
+	if err := h.StartDrag("root/card/plain"); err != nil {
+		t.Fatalf("plain PaintStyle child failed to arm ancestor drag: %v", err)
+	}
+	h.Drop()
 	// Busy draggable source refuses to arm.
 	if err := h.StartDrag("root/busy"); err == nil {
 		t.Fatal("busy draggable source unexpectedly armed drag")

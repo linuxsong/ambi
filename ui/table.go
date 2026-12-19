@@ -473,13 +473,13 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 				pin = colPins[c.id]
 			}
 			cell := buildTableRowCell(cx, th, rowsID, tModel, c, pin, sizes[ci], item, i, tableCellOptions[T]{
-				role:       RoleCell,
-				rowKey:     rowKey,
-				focusesRow: focusesRow,
-				onClick:    t.onCellClick,
-				onActivate: t.onActivate,
-				onRowMenu:  onRowMenu,
-				rowMenu:    rowMenu,
+				role:           RoleCell,
+				rowKey:         rowKey,
+				focusesRow:     focusesRow,
+				onClick:        t.onCellClick,
+				hasDoubleClick: t.onActivate != nil,
+				onRowMenu:      onRowMenu,
+				rowMenu:        rowMenu,
 			})
 			r.Child(cell)
 		}

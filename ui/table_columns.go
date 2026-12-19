@@ -1126,29 +1126,25 @@ func handleHeaderResizeDrag(cx *Cx, ts *tableState, colID, handleID string, minW
 }
 
 type treeCellPrefix struct {
-	level    int
-	indent   float32
-	branch   bool
-	open     bool
-	onExpand func(cx *Cx, i int, open bool)
+	level     int
+	indent    float32
+	branch    bool
+	open      bool
+	hasExpand bool
 }
 
 type tableCellOptions[T any] struct {
-	role                Role
-	columnIndex         int
-	explicitGrid        bool
-	rowKey              string
-	focusesRow          bool
-	onClick             func(cx *Cx, row int, columnID string)
-	onClickKey          func(cx *Cx, key string, columnID string)
-	onActivate          func(cx *Cx, row int)
-	onRowMenu           func(cx *Cx, item T, index int, x, y float32)
-	rowMenu             func(cx *Cx, item T, index int) []MenuItem
-	treePrefix          *treeCellPrefix
-	expandOnDoubleClick bool
-	isBranch            bool
-	isOpen              bool
-	treeExpand          func(cx *Cx, i int, open bool)
+	role           Role
+	columnIndex    int
+	explicitGrid   bool
+	rowKey         string
+	focusesRow     bool
+	onClick        func(cx *Cx, row int, columnID string)
+	onClickKey     func(cx *Cx, key string, columnID string)
+	hasDoubleClick bool
+	onRowMenu      func(cx *Cx, item T, index int, x, y float32)
+	rowMenu        func(cx *Cx, item T, index int) []MenuItem
+	treePrefix     *treeCellPrefix
 }
 
 func scrollTableHorizontally(cx *Cx, tableID string, dx float32) bool {
@@ -1222,17 +1218,11 @@ func buildTreeDisclosure(th *Theme, rowsID, rowKey string, rowIdx int, p *treeCe
 		icon = IconChevronDown
 	}
 	arrow.Child(Icon(icon).FontSize(th.FontSize - 2).TextColor(th.TextMuted))
-	if p.onExpand != nil {
-		onExpand, open := p.onExpand, p.open
+	if p.hasExpand {
 		arrow.Cursor(CursorPointer).OnClick(func(cx *Cx) {
 			if n := cx.w.presented.byID.get(rowsID); n != nil && n.list != nil {
-				s := n.list.liveInput()
-				if cur := s.indexOf(rowKey, rowIdx); cur >= 0 && s.tree != nil && cur < len(s.tree.rows) && s.tree.rows[cur].branch {
-					s.tree.expand(cx, cur, !s.tree.rows[cur].open)
-					return
-				}
+				n.list.toggleTreeBranch(cx, rowKey, rowIdx)
 			}
-			onExpand(cx, rowIdx, !open)
 		})
 	}
 	return arrow
@@ -1255,6 +1245,9 @@ func attachTableCellInteraction[T, M any](
 				}
 				if s != nil && s.selectable {
 					s.click(cx, cur)
+					if cx.w.closed {
+						return
+					}
 					_, cur = resolveTableRow(cx, rowsID, tModel, rowKey, cur)
 					if cur < 0 {
 						return
@@ -1266,7 +1259,7 @@ func attachTableCellInteraction[T, M any](
 				}
 				opts.onClick(cx, cur, colID)
 			})
-		attachTableCellDoubleClick(cell, rowsID, tModel, rowKey, rowIdx, opts)
+		attachTableCellDoubleClick(cell, rowsID, rowKey, rowIdx, opts.hasDoubleClick)
 	}
 	if opts.onRowMenu != nil {
 		cb := opts.onRowMenu
@@ -1278,24 +1271,13 @@ func attachTableCellInteraction[T, M any](
 	}
 }
 
-func attachTableCellDoubleClick[T, M any](cell *DivElement, rowsID string, tModel ListModel[M], rowKey string, rowIdx int, opts tableCellOptions[T]) {
-	if opts.expandOnDoubleClick && opts.isBranch && opts.treeExpand != nil {
-		cell.OnDoubleClick(func(cx *Cx) {
-			s, cur := resolveTableRow(cx, rowsID, tModel, rowKey, rowIdx)
-			if cur < 0 || s == nil || s.tree == nil || cur >= len(s.tree.rows) || !s.tree.rows[cur].branch {
-				return
-			}
-			s.tree.expand(cx, cur, !s.tree.rows[cur].open)
-		})
+func attachTableCellDoubleClick(cell *DivElement, rowsID, rowKey string, rowIdx int, hasDoubleClick bool) {
+	if !hasDoubleClick {
 		return
 	}
-	if opts.onActivate == nil {
-		return
-	}
-	onActivate := opts.onActivate
 	cell.OnDoubleClick(func(cx *Cx) {
-		if _, cur := resolveTableRow(cx, rowsID, tModel, rowKey, rowIdx); cur >= 0 {
-			onActivate(cx, cur)
+		if n := cx.w.presented.byID.get(rowsID); n != nil && n.list != nil {
+			n.list.doubleClickRow(cx, rowKey, rowIdx)
 		}
 	})
 }

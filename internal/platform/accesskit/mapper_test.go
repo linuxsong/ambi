@@ -442,9 +442,16 @@ func TestTreeGridMapping(t *testing.T) {
 	}
 	mappedBranch := nodeWithID(t, u, m.id("r1"))
 	if mappedBranch.role != roleRow || mappedBranch.level != 1 || mappedBranch.expanded == nil || !*mappedBranch.expanded ||
+		mappedBranch.selected == nil || !*mappedBranch.selected ||
 		!sameOptional(mappedBranch.positionInSet, new(0)) || !sameOptional(mappedBranch.setSize, new(2)) ||
 		!sameTable(mappedBranch.table, &tableProperties{rowIndex: new(1)}) {
 		t.Fatalf("branch = %+v", mappedBranch)
+	}
+	for _, cellID := range []string{"r1n", "r1s", "r2n", "r2s"} {
+		cell := nodeWithID(t, u, m.id(cellID))
+		if cell.role != roleGridCell || cell.selected != nil {
+			t.Fatalf("treegrid cell %s must not emit selected=false: %+v", cellID, cell)
+		}
 	}
 	mappedLeafCell := nodeWithID(t, u, m.id("r2s"))
 	if mappedLeafCell.role != roleGridCell || !sameTable(mappedLeafCell.table, &tableProperties{rowIndex: new(2), columnIndex: new(1)}) {
@@ -616,7 +623,7 @@ func TestProperties(t *testing.T) {
 		Selected: true, Expanded: new(false), Checked: 2, Level: 2, Index: new(0), Count: new(4),
 		Min: new(0.0), Max: new(18.0), Actions: []string{"set_value"},
 	}
-	d := describe(2, n, rect{}, 0)
+	d := describe(2, n, rect{}, collectionContext{})
 	if d.label != n.Label || d.description != n.Description || d.placeholder != n.Placeholder || d.value != "" {
 		t.Errorf("mapped strings: %+v", d)
 	}
@@ -627,16 +634,16 @@ func TestProperties(t *testing.T) {
 	if d.numericValue == nil || *d.numericValue != 12.5 || d.minNumericValue != n.Min || d.maxNumericValue != n.Max || len(d.actions) != 0 {
 		t.Errorf("numeric value/actions: %+v", d)
 	}
-	if v := describe(2, &platform.AXNode{Role: "textfield", Value: "hello", Checked: -1}, rect{}, 0); !v.readOnly || v.value != "hello" || v.toggled != nil {
+	if v := describe(2, &platform.AXNode{Role: "textfield", Value: "hello", Checked: -1}, rect{}, collectionContext{}); !v.readOnly || v.value != "hello" || v.toggled != nil {
 		t.Errorf("read-only text properties: %+v", v)
 	}
-	if v := describe(2, &platform.AXNode{Role: "textfield", Value: "secret", Secure: true}, rect{}, 0); v.value != "" {
+	if v := describe(2, &platform.AXNode{Role: "textfield", Value: "secret", Secure: true}, rect{}, collectionContext{}); v.value != "" {
 		t.Fatal("disclosed password value")
 	}
 	locSpin := describe(2, &platform.AXNode{
 		Role: "spinbutton", Value: "12.5", ValueText: "12,5", Min: new(0.0), Max: new(18.0),
 		Actions: []string{"set_value", "increment", "decrement"},
-	}, rect{}, 0)
+	}, rect{}, collectionContext{})
 	if locSpin.value != "12,5" || locSpin.numericValue == nil || *locSpin.numericValue != 12.5 {
 		t.Fatalf("localized spinbutton lost numericValue or valueText: %+v", locSpin)
 	}
@@ -1132,7 +1139,7 @@ func TestValueText(t *testing.T) {
 		{name: "secure number", role: "spinbutton", value: "11", valueText: "secret", secure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := describe(2, &platform.AXNode{Role: tc.role, Value: tc.value, ValueText: tc.valueText, Secure: tc.secure}, rect{}, 0)
+			got := describe(2, &platform.AXNode{Role: tc.role, Value: tc.value, ValueText: tc.valueText, Secure: tc.secure}, rect{}, collectionContext{})
 			if got.value != tc.wantText || !sameOptional(got.numericValue, tc.wantNumber) {
 				t.Fatalf("mapped value text %q and numeric value %v, want text %q and number %v",
 					got.value, got.numericValue, tc.wantText, tc.wantNumber)

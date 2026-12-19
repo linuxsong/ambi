@@ -161,9 +161,9 @@ type treeSpec struct {
 }
 
 type treeInfo struct {
-	level, parent      int  // depth from 1; the parent's row, -1 for a top-level item
-	setIndex, setCount int  // zero-based sibling index and sibling group size
-	branch, open       bool // has children; expanded
+	level, parent      int32 // depth from 1; the parent's row, -1 for a top-level item
+	setIndex, setCount int32 // zero-based sibling index and sibling group size
+	branch, open       bool  // has children; expanded
 }
 
 type treeRow[T any] struct {
@@ -244,8 +244,8 @@ func flattenTree[T any](m TreeModel[T], expanded func(string) bool, selectedKey 
 		for idx, item := range items {
 			key := m.Key(item)
 			r := treeInfo{
-				level: level, parent: parent,
-				setIndex: idx, setCount: len(items),
+				level: int32(level), parent: int32(parent),
+				setIndex: int32(idx), setCount: int32(len(items)),
 				branch: m.HasChildren(item),
 			}
 			r.open = r.branch && expanded != nil && expanded(key)
@@ -291,7 +291,7 @@ func (s *listSpec) treeKey(cx *Cx, e KeyEvent, cur int) bool {
 			t.expand(cx, cur, true)
 		}
 	case key == KeyRight && r.open:
-		if cur+1 < len(t.rows) && t.rows[cur+1].parent == cur {
+		if cur+1 < len(t.rows) && t.rows[cur+1].parent == int32(cur) {
 			s.moveTo(cx, cur+1, pickOnly)
 		}
 	case key == KeyLeft && r.open:
@@ -299,7 +299,40 @@ func (s *listSpec) treeKey(cx *Cx, e KeyEvent, cur int) bool {
 			t.expand(cx, cur, false)
 		}
 	case key == KeyLeft && r.parent >= 0:
-		s.moveTo(cx, r.parent, pickOnly)
+		s.moveTo(cx, int(r.parent), pickOnly)
 	}
 	return true
+}
+
+func (s *listSpec) toggleTreeBranch(cx *Cx, rowKey string, hint int) bool {
+	if s == nil {
+		return false
+	}
+	live := s.liveInput()
+	at := live.indexOf(rowKey, hint)
+	if at < 0 || live.isHeaderRow(at) || live.tree == nil || live.tree.expand == nil ||
+		at >= len(live.tree.rows) || !live.tree.rows[at].branch {
+		return false
+	}
+	live.tree.expand(cx, at, !live.tree.rows[at].open)
+	return true
+}
+
+func (s *listSpec) doubleClickRow(cx *Cx, rowKey string, hint int) {
+	if s == nil {
+		return
+	}
+	live := s.liveInput()
+	at := live.indexOf(rowKey, hint)
+	if at < 0 || live.isHeaderRow(at) {
+		return
+	}
+	if live.tree != nil && live.tree.expandOnDoubleClick && live.tree.expand != nil &&
+		at < len(live.tree.rows) && live.tree.rows[at].branch {
+		live.tree.expand(cx, at, !live.tree.rows[at].open)
+		return
+	}
+	if live.activate != nil {
+		live.activate(cx, at)
+	}
 }

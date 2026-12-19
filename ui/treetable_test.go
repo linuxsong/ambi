@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/agent"
 	"github.com/linuxsong/ambi/internal/platform"
@@ -870,6 +871,211 @@ func testIncrementalTreeTableWithSteps(t *testing.T, seed int64, steps int) {
 			})
 		}
 		h.do(func() { h.w.produceFrame(true) })
+	}
+	noErrors(t, h)
+}
+
+func TestTreeInfoSize(t *testing.T) {
+	if sz := unsafe.Sizeof(treeInfo{}); sz > 24 {
+		t.Fatalf("treeInfo size = %d, want <= 24", sz)
+	}
+}
+
+func TestTreeTableDoubleClickAfterRowInsert(t *testing.T) {
+	roots := []*ttItem{
+		{key: "rootA", name: "rootA", kind: "Folder", size: 10},
+		{key: "rootB", name: "rootB", kind: "Folder", size: 20},
+	}
+	selected := ""
+	inserted := false
+	var activated []string
+	h := headless(t, newView(func(*Cx) Element {
+		return TreeTable("tt", newCountingTreeModel(roots), sampleTreeColumns()...).
+			Height(240).RowHeight(24).
+			Selected(selected).
+			OnSelect(func(_ *Cx, key string) {
+				selected = key
+				if !inserted {
+					inserted = true
+					// Prepend two rows so rootA moves from index 0 to index 2 (>= old len 2).
+					roots = append([]*ttItem{
+						{key: "pre0", name: "pre0", kind: "File", size: 1},
+						{key: "pre1", name: "pre1", kind: "File", size: 2},
+					}, roots...)
+				}
+			}).
+			OnCellClick(func(*Cx, string, string) {}).
+			OnActivate(func(_ *Cx, key string) { activated = append(activated, key) })
+	}))
+	p, err := h.center("tt/rows/rootA/kind")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.do(func() {
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
+		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
+	})
+	if !slices.Equal(activated, []string{"rootA"}) {
+		t.Fatalf("double-click after prepend activated %v, want [rootA]", activated)
+	}
+	noErrors(t, h)
+}
+
+func TestTreeTableCellClickOnlyEscapeNoError(t *testing.T) {
+	var clicks []string
+	var escaped bool
+	h := headless(t, newView(func(*Cx) Element {
+		return Div().OnKeyDown(func(_ *Cx, e KeyEvent) bool {
+			if e.Key == KeyEscape && e.Mods == 0 {
+				escaped = true
+			}
+			return false
+		}).Child(TreeTable("tt", newCountingTreeModel(sampleTreeRoots()), sampleTreeColumns()...).
+			Height(220).RowHeight(24).
+			OnCellClick(func(_ *Cx, key, colID string) { clicks = append(clicks, key+":"+colID) }))
+	}))
+	var rowsFocusable bool
+	h.do(func() {
+		rowsFocusable = h.w.presented.byID.get("tt/rows").focusable
+	})
+	if rowsFocusable {
+		t.Fatal("OnCellClick-only TreeTable rows must not be focusable")
+	}
+	must(t, h.Click("tt/rows/rootA/name"))
+	if h.Focused() != "tt/rows/rootA/name" {
+		t.Fatalf("focused = %q, want cell", h.Focused())
+	}
+	must(t, h.Press("escape"))
+	if !escaped || h.Focused() != "" {
+		t.Fatalf("Escape should bubble to standard unfocus: escaped=%v focused=%q", escaped, h.Focused())
+	}
+	if !slices.Equal(clicks, []string{"rootA:name"}) {
+		t.Fatalf("clicks = %v", clicks)
+	}
+	noErrors(t, h)
+}
+
+func TestTreeTableNestedGridViewKeyIsolation(t *testing.T) {
+	var outerClicks, innerClicks []string
+	innerRoots := []*ttItem{{key: "i0", name: "i0", kind: "Inner", size: 1}}
+	h := headless(t, newView(func(*Cx) Element {
+		cols := []*TableColumn[*ttItem]{
+			TextCol("name", "Name", func(i *ttItem) string { return i.name }).Width(100),
+			Col("nested", "Nested", func(_ *Cx, _ *ttItem, _ int) Element {
+				return TreeTable("inner", newCountingTreeModel(innerRoots),
+					TextCol("name", "Inner", func(i *ttItem) string { return i.name }).Width(100)).
+					Width(140).Height(64).RowHeight(24).
+					OnSelect(func(*Cx, string) {}).
+					OnCellClick(func(_ *Cx, key, colID string) { innerClicks = append(innerClicks, key+":"+colID) })
+			}).Width(160),
+		}
+		return TreeTable("tt", newCountingTreeModel(sampleTreeRoots()[:1]), cols...).
+			Height(180).RowHeight(72).
+			OnSelect(func(*Cx, string) {}).
+			OnCellClick(func(_ *Cx, key, colID string) { outerClicks = append(outerClicks, key+":"+colID) })
+	}))
+	const innerCell = "tt/rows/rootA/nested/inner/rows/i0/name"
+	h.Focus(innerCell)
+	if h.Focused() != innerCell {
+		t.Fatalf("failed to focus nested TreeTable cell, got %q", h.Focused())
+	}
+	must(t, h.Press("enter"))
+	if len(outerClicks) != 0 || !slices.Equal(innerClicks, []string{"i0:name"}) {
+		t.Fatalf("Enter routing wrong: outer=%v inner=%v", outerClicks, innerClicks)
+	}
+	must(t, h.Press("escape"))
+	if h.Focused() != "tt/rows/rootA/nested/inner/rows" {
+		t.Fatalf("Escape routing wrong: focused=%q, want inner rows", h.Focused())
+	}
+	noErrors(t, h)
+}
+
+func TestTreeTableStaleDisclosureAndDoubleClickIgnored(t *testing.T) {
+	roots := []*ttItem{
+		{key: "rootA", name: "rootA", kind: "Folder", branch: true, children: []*ttItem{{key: "a0", name: "a0"}}},
+		{key: "rootB", name: "rootB", kind: "Folder"},
+	}
+	expandHits := 0
+	activateHits := 0
+	h := headless(t, newView(func(*Cx) Element {
+		return TreeTable("tt", newCountingTreeModel(roots), sampleTreeColumns()...).
+			Height(200).RowHeight(24).
+			Expanded(func(string) bool { return false }).
+			OnExpand(func(*Cx, string, bool) { expandHits++ }).
+			ExpandOnDoubleClick(true).
+			OnCellClick(func(*Cx, string, string) {}).
+			OnActivate(func(*Cx, string) { activateHits++ })
+	}))
+	var staleDisclosure func(*Cx)
+	var staleDblClick func(*Cx)
+	var targetNode *node
+	h.do(func() {
+		disc := h.w.presented.byID.get("tt/rows/rootA/name/disclosure")
+		cell := h.w.presented.byID.get("tt/rows/rootA/kind")
+		if disc == nil || disc.onClick == nil || cell == nil || cell.onDoubleClick == nil {
+			t.Fatalf("missing disclosure/cell handlers: disc=%v cell=%v", disc, cell)
+		}
+		staleDisclosure = disc.onClick
+		staleDblClick = cell.onDoubleClick
+		targetNode = cell
+	})
+
+	// Convert branch rootA into a leaf: stale disclosure must not fire OnExpand.
+	h.do(func() {
+		roots[0] = &ttItem{key: "rootA", name: "rootA", kind: "File", branch: false}
+		h.w.invalidate(h.w.root)
+		h.w.produceFrame(true)
+		staleDisclosure(h.w.nodeContext(targetNode))
+	})
+	if expandHits != 0 {
+		t.Fatalf("stale disclosure fired OnExpand %d times after branch became leaf", expandHits)
+	}
+
+	// Delete rootA entirely: neither stale disclosure nor stale double-click may fire.
+	h.do(func() {
+		roots = roots[1:]
+		h.w.invalidate(h.w.root)
+		h.w.produceFrame(true)
+		cx := h.w.nodeContext(targetNode)
+		staleDisclosure(cx)
+		staleDblClick(cx)
+	})
+	if expandHits != 0 || activateHits != 0 {
+		t.Fatalf("stale callbacks fired after deletion: expand=%d activate=%d", expandHits, activateHits)
+	}
+	noErrors(t, h)
+}
+
+func TestTreeTableMultiSelectActiveDescendantSoleFallback(t *testing.T) {
+	expanded := map[string]bool{"rootA": true}
+	var sel Selection
+	h := headless(t, newView(func(*Cx) Element {
+		return TreeTable("tt", newCountingTreeModel(sampleTreeRoots()), sampleTreeColumns()...).
+			Height(240).RowHeight(24).
+			Expanded(func(key string) bool { return expanded[key] }).
+			OnExpand(func(_ *Cx, key string, open bool) { expanded[key] = open }).
+			Selection(&sel)
+	}))
+	// Select rootB only (leaving cursor empty) while sibling a1 shares Index==1.
+	h.do(func() {
+		sel.Set("rootB")
+		sel.cursor = ""
+		h.w.invalidate(h.w.root)
+		h.w.produceFrame(true)
+	})
+	h.Focus("tt/rows")
+	if got := findAX(presentAX(t, h), "tt/rows"); got == nil || got.ActiveDescendantID != "tt/rows/rootB" {
+		t.Fatalf("sole multi-select ActiveDescendantID = %+v, want tt/rows/rootB", got)
+	}
+	// Select two rows with empty cursor: ActiveDescendantID must clear.
+	h.do(func() {
+		sel.Set("a1", "rootB")
+		sel.cursor = ""
+		h.w.invalidate(h.w.root)
+		h.w.produceFrame(true)
+	})
+	if got := findAX(presentAX(t, h), "tt/rows"); got == nil || got.ActiveDescendantID != "" {
+		t.Fatalf("multi-select with two items and empty cursor must clear ActiveDescendantID, got %+v", got)
 	}
 	noErrors(t, h)
 }

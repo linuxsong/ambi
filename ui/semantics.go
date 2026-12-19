@@ -1060,7 +1060,7 @@ func activeCollectionDescendant(l *listSpec, kids []semEntry) string {
 	if l.multi != nil {
 		target = l.cursorRow
 	}
-	if target >= 0 {
+	if target >= 0 && target < l.n {
 		if l.tree != nil && l.tree.gridRows {
 			wantID := joinID(l.id, l.key(target))
 			for _, k := range kids {

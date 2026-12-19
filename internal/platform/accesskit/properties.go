@@ -159,9 +159,9 @@ var (
 	}
 )
 
-func describe(id uint64, source *platform.AXNode, b rect, collection role) node {
+func describe(id uint64, source *platform.AXNode, b rect, collection collectionContext) node {
 	n := node{
-		id: id, role: nodeRole(source, collection), bounds: b,
+		id: id, role: nodeRole(source, collection.role), bounds: b,
 		label: source.Label, description: source.Description, placeholder: source.Placeholder,
 		disabled: source.Disabled, busy: source.Busy, modal: source.Modal, required: source.Required, invalid: source.Invalid,
 		expanded: source.Expanded, level: source.Level, setSize: source.Count,
@@ -189,8 +189,12 @@ func describe(id uint64, source *platform.AXNode, b rect, collection role) node 
 		n.selected = boolValues[1]
 	} else {
 		switch n.role {
-		case roleListBoxOption, roleRow, roleGridCell, roleTreeItem, roleTab:
+		case roleListBoxOption, roleRow, roleTreeItem, roleTab:
 			n.selected = boolValues[0]
+		case roleGridCell:
+			if collection.gridView {
+				n.selected = boolValues[0]
+			}
 		}
 	}
 	numeric := numberRole(n.role, source)

@@ -921,7 +921,7 @@ func TestBindingLiveOffAndAtomic(t *testing.T) {
 		}
 	}
 
-	unset := lib.common.makeNode(describe(2, &platform.AXNode{Role: "group", Checked: -1}, rect{}, 0))
+	unset := lib.common.makeNode(describe(2, &platform.AXNode{Role: "group", Checked: -1}, rect{}, collectionContext{}))
 	if got := readLive(unset); got.hasValue {
 		t.Errorf("unset node accesskit_node_live = %+v, want unset", got)
 	}
@@ -930,7 +930,7 @@ func TestBindingLiveOffAndAtomic(t *testing.T) {
 	}
 	free(unset)
 
-	explicitOff := lib.common.makeNode(describe(3, &platform.AXNode{Role: "status", Live: "off", LiveAtomic: true, Checked: -1}, rect{}, 0))
+	explicitOff := lib.common.makeNode(describe(3, &platform.AXNode{Role: "status", Live: "off", LiveAtomic: true, Checked: -1}, rect{}, collectionContext{}))
 	if got := readLive(explicitOff); !got.hasValue || got.value != liveOff {
 		t.Errorf("explicit LiveOff accesskit_node_live = %+v, want {true %d}", got, liveOff)
 	}
@@ -939,7 +939,7 @@ func TestBindingLiveOffAndAtomic(t *testing.T) {
 	}
 	free(explicitOff)
 
-	polite := lib.common.makeNode(describe(4, &platform.AXNode{Role: "group", Live: "polite", Checked: -1}, rect{}, 0))
+	polite := lib.common.makeNode(describe(4, &platform.AXNode{Role: "group", Live: "polite", Checked: -1}, rect{}, collectionContext{}))
 	if got := readLive(polite); !got.hasValue || got.value != livePolite {
 		t.Errorf("LivePolite accesskit_node_live = %+v, want {true %d}", got, livePolite)
 	}

@@ -2,7 +2,6 @@ package ui
 
 import (
 	"strconv"
-	"strings"
 )
 
 // RoleTreeGrid identifies a multi-column hierarchical tree grid widget.
@@ -388,11 +387,7 @@ func (t *TreeTableElement[T]) buildRowsList(
 	colPins, hasPins := colLayout.pins, colLayout.hasPins
 	indent := t.indent
 	focusesRow := t.onCellClick == nil && (t.selection != nil || t.onSelect != nil || t.onActivate != nil)
-	var cellActivate func(*Cx, int)
-	if t.onActivate != nil {
-		onActivate := t.onActivate
-		cellActivate = func(cx *Cx, i int) { onActivate(cx, rows[i].key) }
-	}
+	hasDoubleClick := t.onActivate != nil || (t.expandOnDoubleClick && t.onExpand != nil)
 	var onRowMenu func(*Cx, T, int, float32, float32)
 	if t.onRowMenu != nil {
 		cb := t.onRowMenu
@@ -421,28 +416,24 @@ func (t *TreeTableElement[T]) buildRowsList(
 			var prefix *treeCellPrefix
 			if c.id == treeColID {
 				prefix = &treeCellPrefix{
-					level:    meta.level,
-					indent:   indent,
-					branch:   meta.branch,
-					open:     meta.open,
-					onExpand: treeSpecVal.expand,
+					level:     int(meta.level),
+					indent:    indent,
+					branch:    meta.branch,
+					open:      meta.open,
+					hasExpand: treeSpecVal.expand != nil,
 				}
 			}
 			cell := buildTableRowCell(cx, th, rowsID, flatModel, c, pin, sizes[ci], row.item, i, tableCellOptions[T]{
-				role:                RoleGridCell,
-				columnIndex:         visCol,
-				explicitGrid:        true,
-				rowKey:              row.key,
-				focusesRow:          focusesRow,
-				onClickKey:          t.onCellClick,
-				onActivate:          cellActivate,
-				onRowMenu:           onRowMenu,
-				rowMenu:             rowMenu,
-				treePrefix:          prefix,
-				expandOnDoubleClick: t.expandOnDoubleClick,
-				isBranch:            meta.branch,
-				isOpen:              meta.open,
-				treeExpand:          treeSpecVal.expand,
+				role:           RoleGridCell,
+				columnIndex:    visCol,
+				explicitGrid:   true,
+				rowKey:         row.key,
+				focusesRow:     focusesRow,
+				onClickKey:     t.onCellClick,
+				hasDoubleClick: hasDoubleClick,
+				onRowMenu:      onRowMenu,
+				rowMenu:        rowMenu,
+				treePrefix:     prefix,
 			})
 			r.Child(cell)
 			visCol++
@@ -509,15 +500,36 @@ func (t *TreeTableElement[T]) wireListInteractions(list *ListElement[treeRow[T]]
 	})
 }
 
+func isDirectTreeTableCell(f *frame, rows, cell *node) bool {
+	if rows == nil || cell == nil || cell.role != RoleGridCell || !cell.selectRow || cell.disabled {
+		return false
+	}
+	rowInner := f.parent(cell)
+	if rowInner == nil {
+		return false
+	}
+	row := f.parent(rowInner)
+	if row == nil || row.role != RoleRow {
+		return false
+	}
+	content := f.parent(row)
+	return content != nil && f.parent(content) == rows
+}
+
 func handleTreeTableCellKey(cx *Cx, rowsID string, e KeyEvent) bool {
 	if e.Mods != 0 || (e.Key != KeyEnter && e.Key != KeyEscape) {
 		return false
 	}
-	n := cx.w.presented.byID.get(cx.w.focus)
-	if n == nil || n.role != RoleGridCell || !n.selectRow || n.disabled || !strings.HasPrefix(n.id, rowsID+"/") {
+	f := cx.w.presented
+	rows := f.byID.get(rowsID)
+	n := f.byID.get(cx.w.focus)
+	if !isDirectTreeTableCell(f, rows, n) {
 		return false
 	}
 	if e.Key == KeyEscape {
+		if !rows.focusable || rows.disabled || rows.isHidden() {
+			return false
+		}
 		cx.Focus(rowsID)
 		return true
 	}
@@ -527,10 +539,10 @@ func handleTreeTableCellKey(cx *Cx, rowsID string, e KeyEvent) bool {
 
 func applyTreeRowSemantics(row *DivElement, a *semAttrs, t *treeSpec, i int) {
 	r := t.rows[i]
-	a.level = r.level
+	a.level = int(r.level)
 	if t.gridRows {
-		a.hasSetIndex, a.setIndex = true, r.setIndex
-		a.hasSetCount, a.setCount = true, r.setCount
+		a.hasSetIndex, a.setIndex = true, int(r.setIndex)
+		a.hasSetCount, a.setCount = true, int(r.setCount)
 		a.grid = &gridSemantics{rowIndex: new(i + 1)}
 	} else {
 		row.role = RoleTreeItem
@@ -542,24 +554,11 @@ func applyTreeRowSemantics(row *DivElement, a *semAttrs, t *treeSpec, i int) {
 }
 
 func attachListRowDoubleClick(row *DivElement, spec *listSpec, key string, i int) {
-	if t := spec.tree; t != nil && t.expandOnDoubleClick && t.expand != nil && t.rows[i].branch {
-		row.OnDoubleClick(func(cx *Cx) {
-			s := spec.liveInput()
-			at := s.indexOf(key, i)
-			if at < 0 || s.isHeaderRow(at) || s.tree == nil || at >= len(s.tree.rows) || !s.tree.rows[at].branch {
-				return
-			}
-			s.tree.expand(cx, at, !s.tree.rows[at].open)
-		})
-		return
-	}
-	if spec.activate == nil {
+	hasExpandDbl := spec.tree != nil && spec.tree.expandOnDoubleClick && spec.tree.expand != nil && spec.tree.rows[i].branch
+	if !hasExpandDbl && spec.activate == nil {
 		return
 	}
 	row.OnDoubleClick(func(cx *Cx) {
-		s := spec.liveInput()
-		if at := s.indexOf(key, i); at >= 0 && !s.isHeaderRow(at) {
-			s.activate(cx, at)
-		}
+		spec.doubleClickRow(cx, key, i)
 	})
 }

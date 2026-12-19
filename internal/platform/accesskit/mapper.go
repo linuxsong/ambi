@@ -434,7 +434,7 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 		e.node.table.samePosition(position) {
 		return
 	}
-	n := describe(e.node.id, source, b, collection.role)
+	n := describe(e.node.id, source, b, collection)
 	n.shift, n.scroller = shift, source.Scroller
 	if labelAsValue && n.role == roleLabel {
 		// AT-SPI and Windows UIA derive the accessible name of a Label from Value (D1653, D2201).
@@ -473,7 +473,10 @@ func (m *mapper) visit(e *entry, source *platform.AXNode, clip rect, collection 
 		collection = collectionContext{role: roleGrid, gridView: n.gridView}
 	case roleList, roleListBox:
 		collection = collectionContext{role: n.role}
-	case roleRow, roleCell, roleGridCell, roleColumnHeader, roleListItem, roleListBoxOption:
+	case roleRow:
+		// Clear table/treegrid role and headers for cells while keeping gridView.
+		collection = collectionContext{gridView: n.gridView}
+	case roleCell, roleGridCell, roleColumnHeader, roleListItem, roleListBoxOption:
 		// A collection inside a cell or item has its own semantics.
 		collection = collectionContext{}
 	}

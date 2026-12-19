@@ -648,7 +648,7 @@ func (w *windowRuntime) metricFrameOutput(f *frame) {
 	}
 	if sc := f.scene; sc != nil {
 		m.OutputQuads, m.OutputGlyphs, m.OutputShadows = len(sc.Quads), len(sc.Glyphs), len(sc.Shadows)
-		m.OutputImages, m.OutputMasks, m.OutputLayers = len(sc.Images), len(sc.Masks), len(sc.Layers)
+		m.OutputImages, m.OutputMasks, m.OutputLayers = len(sc.Images), len(sc.Masks)+len(sc.GradMasks), len(sc.Layers)
 		m.OutputClips, m.OutputCommands = len(sc.Clips), len(sc.Cmds)
 	}
 }

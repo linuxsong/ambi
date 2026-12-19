@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"image"
 	"math"
 	"reflect"
 	"slices"
@@ -22,10 +23,16 @@ func TestCompareIncrementalFrames(t *testing.T) {
 		root.children, item.children = []*node{item, other}, []*node{anonymous}
 		item.focusable, other.focusable = true, true
 		linkTestTree(root)
+		gmSrc := image.NewAlpha(image.Rect(0, 0, 2, 2))
+		gmSrc.Pix[0] = 128
 		f := &frame{
 			root: root, byID: nodeIndex{base: map[string]*node{item.id: item, other.id: other}},
 			semHash: 12, axHash: 34,
-			scene: &scene.Scene{Glyphs: []scene.Glyph{{X: 1, Y: 2}}, Cmds: []scene.Cmd{{Kind: scene.CmdGlyphs, End: 1}}},
+			scene: &scene.Scene{
+				Glyphs:    []scene.Glyph{{X: 1, Y: 2}},
+				GradMasks: []scene.GradMask{{X: 4, Y: 5, Src: gmSrc, Key: 9, T0: 0.25, GX: 0.1, Opacity: 1, C0: scene.Color{R: 1, A: 1}}},
+				Cmds:      []scene.Cmd{{Kind: scene.CmdGlyphs, End: 1}},
+			},
 		}
 		f.summarize(root, nil)
 		return f
@@ -41,6 +48,8 @@ func TestCompareIncrementalFrames(t *testing.T) {
 		{"anonymous clip", "id:root/item/#0.clip.Y", func(f *frame) { f.root.children[0].children[0].clip.Y = math.SmallestNonzeroFloat32 }},
 		{"hidden", "id:root/item.hidden", func(f *frame) { f.byID.get("root/item").hidden = true }},
 		{"glyph", "window.scene.Glyphs[0].X", func(f *frame) { f.scene.Glyphs[0].X = math.Nextafter32(1, 2) }},
+		{"gradMask T0", "window.scene.GradMasks[0].T0", func(f *frame) { f.scene.GradMasks[0].T0 = 0.5 }},
+		{"gradMask pixel", "window.scene.GradMasks[0].Src.Pix[0]", func(f *frame) { f.scene.GradMasks[0].Src.Pix[0] = 129 }},
 		{"command", "window.scene.Cmds[0].Kind", func(f *frame) { f.scene.Cmds[0].Kind = scene.CmdQuads }},
 		{"semantic hash", "window.semHash", func(f *frame) { f.semHash++ }},
 		{"accessibility hash", "window.axHash", func(f *frame) { f.axHash++ }},
@@ -409,6 +418,38 @@ func TestIncrementalHiddenListEnsureDoesNotLoop(t *testing.T) {
 					t.Errorf("deferred ensure did not reveal row 27")
 				}
 			})
+		})
+	}
+}
+
+func TestPopGroupPreservesLayerForGradMaskDuringExit(t *testing.T) {
+	src := image.NewAlpha(image.Rect(0, 0, 8, 8))
+	src.Pix[0] = 255
+	for _, tc := range []struct {
+		name    string
+		addQuad bool
+	}{
+		{"single_grad_mask", false},
+		{"quad_plus_grad_mask", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sc scene.Scene
+			sc.Reset(64, 64, scene.Color{})
+			b := &builder{scale: 1, exitDepth: 1, groupAlpha: 1}
+			n := &node{nodeFrame: nodeFrame{bounds: Rect{0, 0, 32, 32}}}
+			saved := b.pushGroup(&sc, n, &Style{}, 0.5, 1, 0)
+			if tc.addQuad {
+				sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 0, Y: 0, W: 8, H: 8}, Fill: scene.Color{R: 1, A: 1}})
+			}
+			sc.AddGradMask(scene.GradMask{
+				X: 16, Y: 0, Src: src, Key: 1,
+				T0: 0, GX: 0.1, Opacity: 1,
+				C0: scene.Color{R: 1, A: 1}, C1: scene.Color{B: 1, A: 1},
+			})
+			b.popGroup(&sc, saved)
+			if len(sc.Layers) != 1 {
+				t.Fatalf("expected exit-recorded group with GradMask to retain layer, got %d layers", len(sc.Layers))
+			}
 		})
 	}
 }

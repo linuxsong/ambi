@@ -260,6 +260,20 @@ func assertScenesEqual(t *testing.T, label string, hEn, hDis *Headless, wantNonE
 					return
 				}
 			}
+			if len(scEn.GradMasks) != len(scDis.GradMasks) {
+				diff = fmt.Sprintf("gradMask count %d vs %d", len(scEn.GradMasks), len(scDis.GradMasks))
+				return
+			}
+			for i := range scEn.GradMasks {
+				a, b := scEn.GradMasks[i], scDis.GradMasks[i]
+				if a.X != b.X || a.Y != b.Y || a.Key != b.Key ||
+					a.T0 != b.T0 || a.GX != b.GX || a.GY != b.GY || a.Opacity != b.Opacity ||
+					a.C0 != b.C0 || a.C1 != b.C1 ||
+					a.Src.Rect != b.Src.Rect || !bytes.Equal(a.Src.Pix, b.Src.Pix) {
+					diff = fmt.Sprintf("gradMask[%d] mismatch: key=(%#x vs %#x) pos=((%v,%v) vs (%v,%v))", i, a.Key, b.Key, a.X, a.Y, b.X, b.Y)
+					return
+				}
+			}
 			if len(scEn.Images) != len(scDis.Images) {
 				diff = fmt.Sprintf("image count %d vs %d", len(scEn.Images), len(scDis.Images))
 				return

@@ -64,21 +64,6 @@ type navEntry[T any] struct {
 //	h.Replace("/home")
 //	h.Push("/settings")
 //	h.Back() // true, Current() == "/home"
-type navHistorySource[T any] struct {
-	h *NavigationHistory[T]
-}
-
-func (s navHistorySource[T]) Get(at ReadContext) T {
-	if s.h == nil {
-		var zero T
-		return zero
-	}
-	_ = s.h.revValue().Get(at)
-	return s.h.Current()
-}
-
-func (s navHistorySource[T]) readSource(at FrameClock) T { return s.Get(at) }
-
 type NavigationHistory[T any] struct {
 	_          noCopy // first field so the zero-size guard adds no trailing padding
 	entries    []navEntry[T]
@@ -136,6 +121,21 @@ func (h *NavigationHistory[T]) revValue() *Value[uint64] {
 	}
 	return h.revSource
 }
+
+type navHistorySource[T any] struct {
+	h *NavigationHistory[T]
+}
+
+func (s navHistorySource[T]) Get(at ReadContext) T {
+	if s.h == nil {
+		var zero T
+		return zero
+	}
+	_ = s.h.revValue().Get(at)
+	return s.h.Current()
+}
+
+func (s navHistorySource[T]) readSource(at FrameClock) T { return s.Get(at) }
 
 // CurrentSource returns a read-only observable source of the current history
 // entry. Reading it from a view, component, Derived computation, or text/paint

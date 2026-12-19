@@ -1941,11 +1941,16 @@ func TestNavigationStackNestedAndSystemBackEdgeCases(t *testing.T) {
 	innerNav.Push("inner-locked")
 
 	innerCanPop := false
+	showOutside := false
+	var outsideRef Ref
 	var innerOnSystemBack func(*Cx) bool
 
 	v := newView(func(_ *Cx) Element {
-		return Div().ID("root").Column().SizeFull().Child(
-			Button("outside", "Outside"),
+		root := Div().ID("root").Column().SizeFull()
+		if showOutside {
+			root.Child(Button("outside", "Outside").Ref(&outsideRef))
+		}
+		return root.Child(
 			NavigationStack("outer", outerNav, func(_ *Cx, outerRoute string) NavigationPage {
 				if outerRoute == "outer-root" {
 					return NavigationPage{
@@ -1961,8 +1966,9 @@ func TestNavigationStackNestedAndSystemBackEdgeCases(t *testing.T) {
 							Content: Div().Column().Child(
 								Button("inner-btn", innerRoute),
 								Button("focus-out", "Focus Out").OnClick(func(cx *Cx) {
+									showOutside = true
 									innerNav.Push("after-focus-out")
-									cx.Focus("root/outside")
+									outsideRef.Focus(cx)
 								}),
 							),
 						}
@@ -2045,13 +2051,59 @@ func TestNavigationStackNestedAndSystemBackEdgeCases(t *testing.T) {
 	}
 	innerOnSystemBack = nil
 
-	// 5. Explicit cx.Focus to a valid target outside the stack during transition is preserved.
+	// 5. Explicit Ref.Focus to a newly mounted target outside the stack during transition is preserved.
+	if h.Find("root/outside") != nil {
+		t.Fatal("root/outside should not exist before transition")
+	}
 	focusOutBtn := fmt.Sprintf("%s/p%d/focus-out", innerStack2ID, innerNav.CurrentID())
 	must(t, h.Click(focusOutBtn))
 	if got := h.Focused(); got != "root/outside" {
-		t.Fatalf("explicit focus outside stack was overridden: got %q, want root/outside", got)
+		t.Fatalf("explicit ref focus outside stack was overridden: got %q, want root/outside", got)
 	}
 	noErrors(t, h)
+
+	// 6. OnSystemBack closing the window while returning false must not Pop or bubble to outer stack.
+	t.Run("OnSystemBack closing window stops default Pop and bubbling", func(t *testing.T) {
+		cOuter := NewNavigationHistory("outer-root")
+		cOuter.Push("outer-host")
+		cInner := NewNavigationHistory("inner-root")
+		cInner.Push("inner-leaf")
+		cv := newView(func(_ *Cx) Element {
+			return Div().ID("root").SizeFull().Child(
+				NavigationStack("outer", cOuter, func(_ *Cx, route string) NavigationPage {
+					if route == "outer-root" {
+						return NavigationPage{Content: Button("outer-btn", "Outer")}
+					}
+					return NavigationPage{
+						Content: NavigationStack("inner", cInner, func(_ *Cx, innerRoute string) NavigationPage {
+							return NavigationPage{Content: Button("inner-btn", innerRoute)}
+						}).HeaderMode(NavigationHeaderNever).AnimateTransitions(false).
+							OnSystemBack(func(cx *Cx) bool {
+								cx.Window().Close()
+								return false
+							}).Grow(1),
+					}
+				}).HeaderMode(NavigationHeaderNever).AnimateTransitions(false).Grow(1),
+			)
+		})
+		ch := NewHeadless(cv, HeadlessOptions{Width: 360, Height: 240})
+		defer ch.Close()
+
+		cInnerStackID := fmt.Sprintf("root/outer/p%d/inner", cOuter.CurrentID())
+		ch.Focus(fmt.Sprintf("%s/p%d/inner-btn", cInnerStackID, cInner.CurrentID()))
+		must(t, ch.Press(backShortcut))
+
+		if !ch.w.closed {
+			t.Fatal("expected OnSystemBack to close window")
+		}
+		if cInner.Current() != "inner-leaf" || cOuter.Current() != "outer-host" {
+			t.Fatalf("closing window inside OnSystemBack still popped or bubbled: inner=%q outer=%q",
+				cInner.Current(), cOuter.Current())
+		}
+		if ns := ch.w.states[cInnerStackID].comp.(*navStackState); ns.lastNavByKey {
+			t.Fatal("closing window inside OnSystemBack set lastNavByKey")
+		}
+	})
 }
 
 func TestNavigationStackDynamicAncestorUpdatesAndMidFlightDisable(t *testing.T) {

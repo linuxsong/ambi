@@ -40,8 +40,14 @@ func (w *windowRuntime) stabilizeDerived() {
 		// a reader that was already marked while this queue was drained.
 		d.wave++
 		// This queue holds back every window's stability. Equal results
-		// may leave no frame to wake waiters at commit.
-		w.app.eachRuntime((*windowRuntime).resolveWaiters)
+		// may leave no frame to wake waiters at commit. Skip windows
+		// still inside frame production or commit/drain phases; their
+		// own exit checkpoints settle waiters once complete.
+		w.app.eachRuntime(func(win *windowRuntime) {
+			if win.closed || (!win.inProduceFrame() && win.commitPhase == phaseIdle && len(win.postCommit) == 0 && len(win.pendingHostIMEs) == 0) {
+				win.resolveWaiters()
+			}
+		})
 	}()
 	if frameMetricsEnabled {
 		d.setDerivedMetricsWindow(w)

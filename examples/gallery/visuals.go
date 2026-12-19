@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/ui"
@@ -146,7 +147,11 @@ func (p *visualsPage) Render(cx *ui.Cx) ui.Element {
 				Child(ui.Div().Size(64).Background(th.Accent).Child(ui.Text("clip").TextColor(ui.White))))).
 		Child(ui.Div().Row().Gap(12).AlignItems(ui.Center).
 			Child(ui.Text("Size:")).
-			Child(ui.Select("size", p.sizes, p.size).Width(160).OnChange(func(cx *ui.Cx, i int) { p.size = i })).
+			Child(ui.SelectStrings("size", p.sizes).SelectedKey(p.sizes[p.size]).Width(160).OnSelect(func(cx *ui.Cx, _ string, item string) {
+				if i := slices.Index(p.sizes, item); i >= 0 {
+					p.size = i
+				}
+			})).
 			Child(ui.Button("help", "Hover for help").Tooltip(fmt.Sprintf("You chose %s.", p.sizes[p.size]))).
 			Child(view).Child(more)).
 		Child(area).

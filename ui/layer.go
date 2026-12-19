@@ -14,15 +14,16 @@ import (
 // its parent's layout and is not clipped by its ancestors; actions from
 // inside it still bubble through its parent.
 type AnchoredElement struct {
-	child      Element
-	at         *Point
-	anchorRect *Rect
-	above      bool
-	gap        float32
-	matchWidth bool
-	onDismiss  func(cx *Cx)
-	trigger    *Ref
-	triggerID  string // full ID of a framework popup's trigger
+	child          Element
+	at             *Point
+	anchorRect     *Rect
+	above          bool
+	gap            float32
+	matchWidth     bool
+	onDismiss      func(cx *Cx)
+	onDismissByKey func(cx *Cx, keyboard bool)
+	trigger        *Ref
+	triggerID      string // full ID of a framework popup's trigger
 	// passThrough layers (tooltips) are painted but take no pointer input.
 	passThrough       bool
 	beside            bool
@@ -584,7 +585,7 @@ func (w *windowRuntime) dismissFromInputTo(n *node, source dismissSource, dst *[
 		}
 		if trigger := f.layerTrigger(l.layer); trigger != nil {
 			if f.contains(trigger, n) {
-				if activation && l.layer.trigger != nil && w.enqueueOrRunDismiss(l, dst) {
+				if activation && l.layer.trigger != nil && w.enqueueOrRunDismiss(l, dst, false) {
 					consumed = true
 				}
 				continue
@@ -592,7 +593,7 @@ func (w *windowRuntime) dismissFromInputTo(n *node, source dismissSource, dst *[
 		} else if f.contains(f.parent(l), n) {
 			continue
 		}
-		w.enqueueOrRunDismiss(l, dst)
+		w.enqueueOrRunDismiss(l, dst, false)
 	}
 	return consumed
 }
@@ -623,9 +624,28 @@ func (f *frame) layerPress(l, hit *node) (dismiss, onTrigger bool) {
 		return false, false
 	}
 	if trigger := f.layerTrigger(a); trigger != nil {
-		return true, f.contains(trigger, hit)
+		onTrigger := f.contains(trigger, hit)
+		if onTrigger && f.selectTriggerAction(trigger, hit) {
+			return false, false
+		}
+		return true, onTrigger
 	}
 	return a.at != nil || a.anchorRect != nil || a.sheetEdge != 0 || !f.contains(f.parent(l), hit), false
+}
+
+// selectTriggerAction reports whether hit (known to be inside trigger) lands
+// on an interactive sub-control inside a Select trigger (such as the clear
+// button) so layer dismissal does not suppress its click handler.
+func (f *frame) selectTriggerAction(trigger, hit *node) bool {
+	if trigger == nil || trigger.sel == nil || hit == nil || hit == trigger {
+		return false
+	}
+	for p := hit; p != nil && p != trigger; p = f.parent(p) {
+		if p.activatable() {
+			return true
+		}
+	}
+	return false
 }
 
 // pressDismissesLayer reports, without side effects, whether a pointer
@@ -650,10 +670,14 @@ func (w *windowRuntime) pressDismissesLayer(hit *node, p Point) bool {
 // runDismiss calls the OnDismiss of layer root l once per presented frame
 // (dismissals may nest: closing a menu moves focus).
 func (w *windowRuntime) runDismiss(l *node) bool {
-	return w.enqueueOrRunDismiss(l, nil)
+	return w.enqueueOrRunDismiss(l, nil, false)
 }
 
-func (w *windowRuntime) enqueueOrRunDismiss(l *node, dst *[]postCommitEvent) bool {
+func (w *windowRuntime) runDismissKey(l *node, keyboard bool) bool {
+	return w.enqueueOrRunDismiss(l, nil, keyboard)
+}
+
+func (w *windowRuntime) enqueueOrRunDismiss(l *node, dst *[]postCommitEvent, keyboard bool) bool {
 	if w.dismissedIn != w.presented {
 		w.dismissed, w.dismissedIn = map[*node]bool{}, w.presented
 	}
@@ -662,7 +686,11 @@ func (w *windowRuntime) enqueueOrRunDismiss(l *node, dst *[]postCommitEvent) boo
 	}
 	w.dismissed[l] = true
 	if dst == nil {
-		l.layer.onDismiss(w.nodeContext(l))
+		if l.layer.onDismissByKey != nil {
+			l.layer.onDismissByKey(w.nodeContext(l), keyboard)
+		} else {
+			l.layer.onDismiss(w.nodeContext(l))
+		}
 		w.afterHandler(l.owner, causeEvent, l.id)
 		return true
 	}
@@ -682,7 +710,7 @@ func (w *windowRuntime) dismissTopLayer() bool {
 	f := w.presented
 	for i := len(f.root.children) - 1; i >= 1; i-- {
 		l := f.root.children[i]
-		if l.layer != nil && l.layer.onDismiss != nil && !l.layer.scrim && !l.layer.noEscapeDismiss && !f.blocked(l) && w.runDismiss(l) {
+		if l.layer != nil && l.layer.onDismiss != nil && !l.layer.scrim && !l.layer.noEscapeDismiss && !f.blocked(l) && w.runDismissKey(l, true) {
 			if l.layer.usesPopoverFocus() && l.id != "" {
 				w.markPopoverDismiss(l.id, popoverDismissEsc)
 			}
@@ -804,7 +832,7 @@ func (f *frame) popupListOwnedBy(layer, listNode, focusNode *node, includeLayerC
 	if layer == nil || layer.layer == nil || listNode == nil || listNode.list == nil || focusNode == nil {
 		return false
 	}
-	ownerID := listNode.list.popupOwner
+	ownerID := listNode.list.popupOwnerID()
 	if ownerID != "" && focusNode.id == ownerID {
 		return true
 	}

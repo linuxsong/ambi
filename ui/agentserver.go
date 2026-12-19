@@ -114,54 +114,200 @@ func (w *windowRuntime) busyTasks() int32 {
 // stable reports no pending frame other than the next frame of running
 // animations (a spinner may run for long).
 func (w *windowRuntime) stable() bool {
-	return w.closed ||
-		!w.waiterGated() &&
-			!w.hasPendingSafeExitWork() &&
-			w.commitPhase == phaseIdle &&
-			!w.building &&
-			w.interPass == nil &&
-			((!w.producingFrame && w.frozenTrayPanel()) ||
-				!w.app.values.hasPendingDerived() &&
-					(!w.needsFrame || w.animOnly))
+	return w.stableWith(false)
+}
+
+func (w *windowRuntime) stableWith(allowProducing bool) bool {
+	if w.closed {
+		return true
+	}
+	if !allowProducing && w.inProduceFrame() {
+		return false
+	}
+	if allowProducing && w.framePhase != frameIdle && w.framePhase != framePostCommit {
+		return false
+	}
+	return !w.waiterGated() &&
+		!w.hasPendingSafeExitWork() &&
+		w.commitPhase == phaseIdle &&
+		!w.building &&
+		w.interPass == nil &&
+		len(w.postCommit) == 0 &&
+		len(w.pendingHostIMEs) == 0 &&
+		((!w.inProduceFrame() && w.frozenTrayPanel()) ||
+			!w.app.values.hasPendingDerived() &&
+				(!w.needsFrame || w.animOnly))
+}
+
+const (
+	maxWaiterResolvePasses = 64
+	maxClosedWaiterPasses  = 1024
+
+	waiterDrainIdle   uint8 = 0
+	waiterDrainNormal uint8 = 1
+	waiterDrainClosed uint8 = 2
+)
+
+func (w *windowRuntime) waitersReady(allowProducing bool) bool {
+	if w.closed {
+		return true
+	}
+	if !allowProducing && w.inProduceFrame() {
+		return false
+	}
+	if allowProducing && w.framePhase != frameIdle && w.framePhase != framePostCommit {
+		return false
+	}
+	return w.commitPhase == phaseIdle &&
+		!w.building &&
+		w.interPass == nil &&
+		len(w.postCommit) == 0 &&
+		len(w.pendingHostIMEs) == 0
+}
+
+func (wt *waiter) stopResolved() {
+	wt.resolved = true
+	if wt.timer != nil {
+		wt.timer.Stop()
+		wt.timer = nil
+	}
+}
+
+func (w *windowRuntime) waiterReadyNow(wt *waiter, allowProducing bool) bool {
+	if w.closed {
+		return true
+	}
+	if w.waiterGated() {
+		return false
+	}
+	stable := w.stableWith(allowProducing)
+	idle := stable && w.busyTasks() == 0
+	settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && stable) ||
+		(wt.afterGen > 0 && w.presented != nil && w.presented.gen >= wt.afterGen)
+	return (wt.afterRev == 0 || w.semRev > wt.afterRev) && settled
 }
 
 func (w *windowRuntime) resolveWaiters() {
-	if (w.commitPhase != phaseIdle || w.building || w.interPass != nil) && !w.closed {
+	w.drainWaiters(false, false)
+}
+
+// drainWaiters resolves ready waiters in FIFO order using a single monotonic
+// reentrancy state. Deferred restoration never invokes user callbacks on unwind.
+func (w *windowRuntime) drainWaiters(allowProducing, onClose bool) {
+	prev := w.waiterDrain
+	if !onClose && prev != waiterDrainIdle {
 		return
 	}
-	if len(w.waiters) == 0 {
+	if onClose && prev == waiterDrainClosed {
 		return
 	}
-	gated := !w.closed && w.waiterGated()
-	stable, idle := w.stable(), w.idle()
-	keep := w.waiters[:0]
-	for _, wt := range w.waiters {
+	if onClose || w.closed {
+		w.waiterDrain = waiterDrainClosed
+	} else {
+		w.waiterDrain = waiterDrainNormal
+	}
+	defer func() { w.waiterDrain = prev }()
+
+	if w.waiterDrain == waiterDrainClosed {
+		w.drainWaitersClosed()
+		return
+	}
+	w.drainWaitersNormal(allowProducing)
+}
+
+func (w *windowRuntime) drainWaitersClosed() {
+	w.waiterDrain = waiterDrainClosed
+	for range maxClosedWaiterPasses {
+		if len(w.waiters) == 0 {
+			return
+		}
+		roundEnd := len(w.waiters)
+		for i := 0; i < roundEnd && len(w.waiters) > 0; i++ {
+			wt := w.waiters[0]
+			w.waiters = slices.Delete(w.waiters, 0, 1)
+			if wt.resolved {
+				continue
+			}
+			if wt.session != nil && wt.session.closed.Load() {
+				wt.stopResolved()
+				continue
+			}
+			wt.stopResolved()
+			wt.done(w.semRev, false)
+		}
+	}
+	if len(w.waiters) > 0 {
+		if w.app != nil && !w.app.inShutdown {
+			w.app.post(w.resolveWaiters)
+		} else {
+			w.clearWaiters()
+		}
+	}
+}
+
+func (w *windowRuntime) drainWaitersNormal(allowProducing bool) {
+	for range maxWaiterResolvePasses {
+		if len(w.waiters) == 0 {
+			return
+		}
+		if w.closed {
+			w.drainWaitersClosed()
+			return
+		}
+		if !w.waitersReady(allowProducing) {
+			return
+		}
+		if !w.runWaiterRound(allowProducing) {
+			return
+		}
+	}
+	if w.closed {
+		w.drainWaitersClosed()
+		return
+	}
+	if len(w.waiters) > 0 {
+		if w.app != nil && !w.app.inShutdown {
+			w.app.post(w.resolveWaiters)
+		} else {
+			w.clearWaiters()
+		}
+	}
+}
+
+func (w *windowRuntime) runWaiterRound(allowProducing bool) bool {
+	roundEnd := len(w.waiters)
+	dispatched := false
+	for i := 0; i < roundEnd; {
+		if w.closed || !w.waitersReady(allowProducing) {
+			return true
+		}
+		roundEnd = min(roundEnd, len(w.waiters))
+		if i >= roundEnd {
+			break
+		}
+		wt := w.waiters[i]
 		if wt.resolved {
+			w.waiters = slices.Delete(w.waiters, i, i+1)
+			roundEnd--
 			continue
 		}
 		if wt.session != nil && wt.session.closed.Load() {
-			wt.resolved = true
-			if wt.timer != nil {
-				wt.timer.Stop()
-				wt.timer = nil
-			}
+			wt.stopResolved()
+			w.waiters = slices.Delete(w.waiters, i, i+1)
+			roundEnd--
 			continue
 		}
-		settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && stable) ||
-			(wt.afterGen > 0 && w.presented != nil && w.presented.gen >= wt.afterGen)
-		if w.closed || (!gated && (wt.afterRev == 0 || w.semRev > wt.afterRev) && settled) {
-			wt.resolved = true
-			if wt.timer != nil {
-				wt.timer.Stop()
-				wt.timer = nil
-			}
-			wt.done(w.semRev, false)
+		if !w.waiterReadyNow(wt, allowProducing) {
+			i++
 			continue
 		}
-		keep = append(keep, wt)
+		w.waiters = slices.Delete(w.waiters, i, i+1)
+		roundEnd--
+		dispatched = true
+		wt.stopResolved()
+		wt.done(w.semRev, false)
 	}
-	clear(w.waiters[len(keep):])
-	w.waiters = keep
+	return dispatched
 }
 
 // waitTimeout describes what a wait that timed out was still waiting for.
@@ -1009,15 +1155,15 @@ func (f *frame) actOpError(n *node, target, op string) *agent.Error {
 	return nil
 }
 
-func (n *node) liveSelection() (*listSpec, int, bool) {
-	list, i := n.liveCollectionItem()
-	if list == nil || i < 0 {
-		return nil, -1, false
+func (n *node) liveSelectionState() (*listSpec, int, bool, collectionItemStatus) {
+	list, i, status := n.liveCollectionItemState()
+	if status != collectionItemOK {
+		return list, i, false, status
 	}
 	if list.multi != nil {
-		return list, i, list.multi.s.Has(list.key(i))
+		return list, i, list.multi.s.Has(list.key(i)), collectionItemOK
 	}
-	return list, i, list.selected == i
+	return list, i, list.selected == i, collectionItemOK
 }
 
 func (s *agentSession) act(w *windowRuntime, p agent.ActParams) (uint64, *agent.Error) {
@@ -1045,9 +1191,12 @@ func (s *agentSession) act(w *windowRuntime, p agent.ActParams) (uint64, *agent.
 		}
 	case agent.OpSelect, agent.OpDeselect:
 		want := p.Op == agent.OpSelect
-		if list, _, selected := n.liveSelection(); list == nil {
-			return 0, actionError(errGridItemGone)
-		} else if selected == want {
+		list, _, selected, status := n.liveSelectionState()
+		if err := collectionStatusError(status); err != nil {
+			return 0, actionError(err)
+		}
+		isSinglePopup := want && list.popup != nil && list.popup.onSelect != nil && list.multi == nil
+		if selected == want && !isSinglePopup {
 			return nextGen, nil
 		}
 		w.dismissFrom(n)
@@ -1055,19 +1204,16 @@ func (s *agentSession) act(w *windowRuntime, p agent.ActParams) (uint64, *agent.
 		if w.closed {
 			return 0, &agent.Error{Code: agent.ErrNotFound, Message: "no presented window"}
 		}
-		list, i, selected := n.liveSelection()
-		if list == nil {
-			return 0, actionError(errGridItemGone)
+		list, i, selected, status := n.liveSelectionState()
+		if err := collectionStatusError(status); err != nil {
+			return 0, actionError(err)
 		}
-		if selected == want {
+		isSinglePopup = want && list.popup != nil && list.popup.onSelect != nil && list.multi == nil
+		if selected == want && !isSinglePopup {
 			return nextGen, nil
 		}
 		cx := w.nodeContext(n)
-		if list.multi != nil {
-			list.setSelected(cx, i, want)
-		} else {
-			list.sel(cx, list, i)
-		}
+		list.commitRowSelect(cx, i, want)
 		w.afterHandler(n.owner, causeAgent, n.id)
 	case agent.OpExpand, agent.OpCollapse:
 		if err := w.setNodeExpanded(n, p.Op == agent.OpExpand); err != nil {
@@ -1112,7 +1258,8 @@ func (n *node) staticSetValueError() string {
 type nodeValue struct {
 	text   string
 	number float64
-	option int
+	key    string
+	clear  bool
 }
 
 // parseNodeValue validates built-in formats without dismissing a layer or
@@ -1134,10 +1281,17 @@ func (n *node) parseNodeValue(v string) (nodeValue, *agent.Error) {
 		}
 		value.number = f
 	case n.sel != nil:
-		value.option = slices.Index(n.sel.options, v)
-		if value.option < 0 {
+		key, clearSel, errCode := n.sel.resolve(v)
+		if errCode == "disabled" {
+			return value, &agent.Error{Code: agent.ErrDisabled, Message: "option is disabled on " + n.id}
+		}
+		if errCode != "" {
+			if n.private {
+				return value, &agent.Error{Code: agent.ErrBadRequest, Message: "value is not a valid option of " + n.id}
+			}
 			return value, &agent.Error{Code: agent.ErrBadRequest, Message: fmt.Sprintf("%q is not an option of %s", v, n.id)}
 		}
+		value.key, value.clear = key, clearSel
 	}
 	return value, nil
 }
@@ -1176,11 +1330,20 @@ func (w *windowRuntime) applyNodeValue(n *node, value nodeValue) *agent.Error {
 		return nil
 	}
 	if n.sel != nil {
-		if n.sel.close != nil {
-			n.sel.close()
+		if w.closed {
+			return &agent.Error{Code: agent.ErrNotFound, Message: "no presented window"}
 		}
-		if n.sel.onChange != nil {
-			n.sel.onChange(w.nodeContext(n), value.option)
+		if n.sel.apply != nil {
+			if ok, errCode := n.sel.apply(w.nodeContext(n), value.key, value.clear); !ok {
+				switch errCode {
+				case "disabled":
+					return &agent.Error{Code: agent.ErrDisabled, Message: "option is disabled on " + n.id}
+				case "not_found":
+					return &agent.Error{Code: agent.ErrNotFound, Message: "option is no longer available"}
+				default:
+					return &agent.Error{Code: agent.ErrBadRequest, Message: "value is not a valid option of " + n.id}
+				}
+			}
 		}
 		w.afterHandler(n.owner, causeAgent, n.id)
 		return nil
@@ -1315,6 +1478,9 @@ func actionError(err error) *agent.Error {
 	var nh ErrNoHandler
 	if errors.As(err, &nh) || errors.Is(err, errGridItemGone) {
 		return &agent.Error{Code: agent.ErrNotFound, Message: err.Error()}
+	}
+	if errors.Is(err, errCollectionItemDisabled) {
+		return &agent.Error{Code: agent.ErrDisabled, Message: err.Error()}
 	}
 	var mb errModalBlocked
 	if errors.As(err, &mb) {

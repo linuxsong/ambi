@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -242,8 +243,10 @@ func TestDirectionalSelectTooltipAndToast(t *testing.T) {
 	var toast string
 	root := newView(func(*Cx) Element {
 		return Div().ID("root").Child(
-			Select("select", []string{"A", long, "C"}, selected).Absolute().Left(230).Bottom(40).Width(90).
-				OnChange(func(_ *Cx, index int) { selected = index }),
+			SelectStrings("select", []string{"A", long, "C"}).SelectedKey([]string{"A", long, "C"}[selected]).Absolute().Left(230).Bottom(40).Width(90).
+				OnSelect(func(_ *Cx, _ string, item string) {
+					selected = slices.Index([]string{"A", long, "C"}, item)
+				}),
 			Button("help", "Help").Absolute().Left(190).Top(70).Width(55).Tooltip("A wider button tooltip"),
 			Div().ID("divtip").Absolute().Left(272).Bottom(4).Width(35).Height(26).Tooltip("A wider div tooltip"),
 			Button("toast", "Notify").LayoutDirection(ltr).Absolute().Left(65).Top(60).
@@ -280,12 +283,18 @@ func TestDirectionalSelectTooltipAndToast(t *testing.T) {
 		setTestWindowDirection(h, dir)
 		checkSelect(dir)
 		must(t, h.Press("down"))
-		if selected != 1 || h.Find(selectID).Value != long || !h.Find(options+"/opt1").Selected {
-			t.Fatalf("direction %v: Down selected %d: %+v", dir, selected, h.Find(selectID))
+		if selected != 0 {
+			t.Fatalf("direction %v: open Down committed %d, want 0", dir, selected)
+		}
+		if ax := findAX(presentAX(t, h), selectID); ax == nil || ax.ActiveDescendantID == "" || h.Find(ax.ActiveDescendantID) == nil || h.Find(ax.ActiveDescendantID).Label != long {
+			t.Fatalf("direction %v: open Down ActiveDescendantID = %+v, want %q", dir, ax, long)
 		}
 		must(t, h.Press("up"))
 		if selected != 0 || h.Find(selectID).Value != "A" {
 			t.Fatalf("direction %v: Up selected %d: %+v", dir, selected, h.Find(selectID))
+		}
+		if ax := findAX(presentAX(t, h), selectID); ax == nil || ax.ActiveDescendantID == "" || h.Find(ax.ActiveDescendantID) == nil || h.Find(ax.ActiveDescendantID).Label != "A" {
+			t.Fatalf("direction %v: open Up ActiveDescendantID = %+v, want \"A\"", dir, ax)
 		}
 	}
 	must(t, h.Press("escape"))
@@ -296,7 +305,11 @@ func TestDirectionalSelectTooltipAndToast(t *testing.T) {
 		setTestWindowDirection(h, dir)
 		must(t, h.Click(selectID))
 		h.Advance(defaultDurationFast)
-		must(t, h.Click(options+"/opt2"))
+		opts := h.Find(options)
+		if opts == nil || len(opts.Children) < 3 {
+			t.Fatalf("direction %v: missing options %+v", dir, opts)
+		}
+		must(t, h.Click(opts.Children[2].ID))
 		if selected != 2 || h.Find(options) != nil || h.Focused() != selectID {
 			t.Fatalf("direction %v: pointer selected %d, focus %q", dir, selected, h.Focused())
 		}

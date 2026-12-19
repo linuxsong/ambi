@@ -599,7 +599,7 @@ func TestSemanticHasPopup(t *testing.T) {
 		return Div().Column().Child(
 			Button("button", "Inspect").Menu(items(nil)...),
 			Text("Value").ID("text").Selectable().Menu(items),
-			Select("select", []string{"One", "Two"}, 0),
+			SelectStrings("select", []string{"One", "Two"}).SelectedKey("One"),
 			Combobox("editable", value, []string{"One"}).OnChange(func(_ *Cx, s string) { value = s }),
 			Div().ID("context").ContextMenu(items),
 			Div().ID("expanded").Role(RoleButton).Expanded(false).OnClick(func(*Cx) {}),

@@ -2225,8 +2225,14 @@ func TestToolbarOverflowHiddenOverflowedItemGhostMore(t *testing.T) {
 	hideSelect := false
 	sel := 0
 	v := newView(func(*Cx) Element {
-		selEl := Select("sel", []string{"Option One", "Option Two"}, sel).
-			OnChange(func(_ *Cx, i int) { sel = i }).
+		selEl := SelectStrings("sel", []string{"Option One", "Option Two"}).SelectedKey([]string{"Option One", "Option Two"}[sel]).
+			OnSelect(func(_ *Cx, _ string, item string) {
+				if item == "Option Two" {
+					sel = 1
+				} else {
+					sel = 0
+				}
+			}).
 			Disabled(hideSelect).
 			DisabledStyle(func(s *Style) { s.Hidden(true) })
 		return Div().ID("root").Padding(8).Child(
@@ -2596,7 +2602,13 @@ func TestToolbarOverflowOpenPopupAndComposingPinned(t *testing.T) {
 				Div().ID("host").Width(boxW).Child(
 					Toolbar("tb").Child(
 						ToolbarItem(Button("a", "Pin")).Pin(),
-						ToolbarItem(Select("sel", []string{"Opt1", "Opt2"}, sel).OnChange(func(_ *Cx, i int) { sel = i })).
+						ToolbarItem(SelectStrings("sel", []string{"Opt1", "Opt2"}).SelectedKey([]string{"Opt1", "Opt2"}[sel]).OnSelect(func(_ *Cx, _ string, item string) {
+							if item == "Opt2" {
+								sel = 1
+							} else {
+								sel = 0
+							}
+						})).
 							Priority(ToolbarPriorityLow).Overflow(MenuItem{ID: "msel", Title: "Select"}),
 						ToolbarItem(Button("b", "KeepMe")).Priority(ToolbarPriorityHigh),
 					),

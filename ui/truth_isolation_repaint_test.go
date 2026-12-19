@@ -1963,7 +1963,8 @@ func TestTruthIsolationHotStructSizesZeroBloat(t *testing.T) {
 		{"forEachRowEntry", unsafe.Sizeof(forEachRowEntry{}), 232},
 		{"forEachSlot", unsafe.Sizeof(forEachSlot{}), 600},
 		{"skipSlot", unsafe.Sizeof(skipSlot{}), 440},
-		{"builder", unsafe.Sizeof(builder{}), 1584},
+		// builder embeds two scene.Pos values for dragGhost (+8 B each for gradMasks).
+		{"builder", unsafe.Sizeof(builder{}), 1600},
 		{"deferredLayer", unsafe.Sizeof(deferredLayer{}), 160},
 	}
 	for _, c := range checks {

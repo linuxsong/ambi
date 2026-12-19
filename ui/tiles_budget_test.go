@@ -196,7 +196,8 @@ func TestPathCacheGridReleasePreservesGradientAndRebuilds(t *testing.T) {
 	batchB = makeBatch(batchSize)
 
 	gradPath := NewPath().MoveTo(0, 0).LineTo(800, 0).LineTo(800, 220).LineTo(0, 220).Close()
-	gradBrush := LinearGradient(0, 0, 0, 220, Stop(0, RGB(0x2563eb)), Stop(1, RGBA(0x2563eb, 0)))
+	// Use a 3-stop gradient to keep covering the CPU Images fallback path against unionGrid eviction.
+	gradBrush := LinearGradient(0, 0, 0, 220, Stop(0, RGB(0x2563eb)), Stop(0.5, RGBA(0x3b82f6, 0.5)), Stop(1, RGBA(0x2563eb, 0)))
 
 	showBatchB := false
 	scrollX := float32(0)
@@ -369,5 +370,49 @@ func TestPathCacheClipPolysRebuildOnScroll(t *testing.T) {
 	})
 	if diff != "" || maskCount == 0 {
 		t.Fatalf("clip-poly rebuild pixel parity failed (masks=%d): %s", maskCount, diff)
+	}
+}
+
+func TestPathCacheTwoStopGradientSharesTilesBudget(t *testing.T) {
+	area := NewPath().MoveTo(0, 0).LineTo(240, 0).LineTo(240, 140).LineTo(0, 140).Close()
+	c0, c1 := RGB(0x2563eb), RGBA(0x2563eb, 0)
+	opacity := float32(1)
+	useGrad := false
+
+	v := newView(func(cx *Cx) Element {
+		return Canvas(func(p *Painter) {
+			if useGrad {
+				p.FillPath(area, LinearGradient(0, 0, 0, 140, Stop(0, c0), Stop(1, c1)))
+			} else {
+				p.FillPath(area, c0)
+			}
+		}).Width(240).Height(140).Opacity(opacity)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 240, Height: 140, Scale: 2})
+	defer h.Close()
+
+	stSolid := uibridge.WindowPathCacheStats(h)
+	if stSolid.TileRasters == 0 || stSolid.GradientRasters != 0 {
+		t.Fatalf("solid warmup unexpected stats: %+v", stSolid)
+	}
+
+	// Switching the same path from solid to 2-stop linear gradient reuses A8 tiles with 0 new rasters.
+	update(h, v, func() { useGrad = true })
+	stGrad := uibridge.WindowPathCacheStats(h)
+	if stGrad.TileRasters != stSolid.TileRasters || stGrad.GradientRasters != 0 {
+		t.Fatalf("2-stop linear gradient did not reuse solid tiles: solid=%+v grad=%+v", stSolid, stGrad)
+	}
+	if len(sceneOf(h).GradMasks) == 0 || len(sceneOf(h).Images) != 0 {
+		t.Fatalf("expected GradMasks only, got gradMasks=%d images=%d", len(sceneOf(h).GradMasks), len(sceneOf(h).Images))
+	}
+
+	// Changing stop colors and opacity reuses A8 tiles with 0 new rasters.
+	update(h, v, func() {
+		c0, c1 = RGB(0xef4444), RGBA(0x10b981, 0.25)
+		opacity = 0.6
+	})
+	stRecolor := uibridge.WindowPathCacheStats(h)
+	if stRecolor.TileRasters != stSolid.TileRasters || stRecolor.GradientRasters != 0 {
+		t.Fatalf("recolor/opacity change unexpectedly rasterized: before=%+v after=%+v", stGrad, stRecolor)
 	}
 }

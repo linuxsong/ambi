@@ -59,6 +59,9 @@ func (b *builder) placeShared(parent *node, i int, origin Point, zoom float32, c
 // Verification's reference builds share no nodes, and a current node's
 // layout handle is its slot's, in the frame's tree (see verifyFrameIndex).
 func (b *builder) keepsPlacement(n *node, origin Point, zoom float32, clip Rect) bool {
+	if b.activeTablePin != nil {
+		return false
+	}
 	w := b.w
 	if s := n.slot; s == nil || s.cur != n || b.tree != w.tree || w.presented == nil || n.sub&subDone == 0 ||
 		n.clip != clip || n.zoom != zoom || w.tree.ChangedSince(n.lid, w.presented.layoutGen) {
@@ -134,6 +137,9 @@ func (b *builder) verifyKeptPlacement(n *node, origin Point, zoom float32, clip 
 // changed nothing, when one of their scroll containers would change, or n
 // has no summary for its children.
 func (b *builder) keepChildren(n *node, origin Point, zoom float32) bool {
+	if b.activeTablePin != nil && b.activeTablePin.table == n || b.f.hasPinnedTable(n) {
+		return false
+	}
 	w := b.w
 	s := n.slot
 	if s == nil || b.tree != w.tree || w.presented == nil || w.presented.scale != b.scale {
@@ -224,6 +230,9 @@ func (b *builder) keptOverflow(n *node) *node {
 // collects the scroll containers whose state place would write and the
 // elements with OnSizeChange place would list.
 func (b *builder) samePlacement(n *node, origin Point, zoom float32, clip Rect, collapsed bool) bool {
+	if b.activeTablePin != nil {
+		return false
+	}
 	nodeCollapsed := collapsed || b.tree.Collapsed(n.lid)
 	l := b.tree.Layout(n.lid)
 	if n.list != nil || n.collapsed != nodeCollapsed || n.clip != clip || n.zoom != zoom || n.bounds != placedBounds(origin, zoom, l) {

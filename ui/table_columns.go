@@ -24,6 +24,8 @@ type tableColumnEngine[T any] struct {
 	onOrderChange      func(cx *Cx, ids []string)
 	hiddenColumns      []string
 	onVisibilityChange func(cx *Cx, columnID string, visible bool)
+	columnPins         map[string]ColumnPin
+	onPinChange        func(cx *Cx, columnID string, pin ColumnPin)
 	columnMenu         bool
 	columnContextMenu  func(cx *Cx, columnID string) []MenuItem
 }
@@ -36,16 +38,106 @@ type tableColDrag struct {
 }
 
 type tableColumnLayout[T any] struct {
-	rawCols  []*TableColumn[T]
-	rawIDs   []string
-	byID     map[string]*TableColumn[T]
-	allOrder []string
-	cols     []*TableColumn[T]
-	hidden   map[string]bool
-	sizes    []func(*DivElement)
-	minTotal float32
-	wrap     bool
-	widthKey string
+	rawCols    []*TableColumn[T]
+	rawIDs     []string
+	byID       map[string]*TableColumn[T]
+	allOrder   []string
+	cols       []*TableColumn[T]
+	hidden     map[string]bool
+	pins       map[string]ColumnPin
+	hasPins    bool
+	startCount int
+	endCount   int
+	sizes      []func(*DivElement)
+	minTotal   float32
+	wrap       bool
+	widthKey   string
+}
+
+func normalizeColumnPin(pin ColumnPin) ColumnPin {
+	switch pin {
+	case ColumnPinStart, ColumnPinEnd:
+		return pin
+	default:
+		return ColumnPinNone
+	}
+}
+
+func (l *tableColumnLayout[T]) pinOf(colID string) ColumnPin {
+	if l.pins != nil {
+		return normalizeColumnPin(l.pins[colID])
+	}
+	if c := l.byID[colID]; c != nil {
+		return normalizeColumnPin(c.pin)
+	}
+	return ColumnPinNone
+}
+
+func (e *tableColumnEngine[T]) hasDefaultPins() bool {
+	for _, c := range e.cols {
+		if c != nil && normalizeColumnPin(c.pin) != ColumnPinNone {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *tableColumnEngine[T]) activePinOverrides(ts *tableState) map[string]ColumnPin {
+	if e.columnPins != nil {
+		return e.columnPins
+	}
+	return ts.pins
+}
+
+func (e *tableColumnEngine[T]) resolveEffectivePins(ts *tableState, rawCols []*TableColumn[T]) map[string]ColumnPin {
+	overrides := e.activePinOverrides(ts)
+	var pins map[string]ColumnPin
+	for _, c := range rawCols {
+		pin := normalizeColumnPin(c.pin)
+		if overrides != nil {
+			if ov, ok := overrides[c.id]; ok {
+				pin = normalizeColumnPin(ov)
+			}
+		}
+		if pin == ColumnPinNone {
+			continue
+		}
+		if pins == nil {
+			pins = make(map[string]ColumnPin)
+		}
+		pins[c.id] = pin
+	}
+	return pins
+}
+
+func partitionColumnsByPin[T any](cols []*TableColumn[T], pins map[string]ColumnPin) (out []*TableColumn[T], startCount, endCount int) {
+	if len(pins) == 0 || len(cols) == 0 {
+		return cols, 0, 0
+	}
+	start := make([]*TableColumn[T], 0, len(cols))
+	center := make([]*TableColumn[T], 0, len(cols))
+	end := make([]*TableColumn[T], 0, len(cols))
+	for _, c := range cols {
+		if c == nil {
+			continue
+		}
+		switch normalizeColumnPin(pins[c.id]) {
+		case ColumnPinStart:
+			start = append(start, c)
+		case ColumnPinEnd:
+			end = append(end, c)
+		default:
+			center = append(center, c)
+		}
+	}
+	if len(start) == 0 && len(end) == 0 {
+		return cols, 0, 0
+	}
+	out = make([]*TableColumn[T], 0, len(start)+len(center)+len(end))
+	out = append(out, start...)
+	out = append(out, center...)
+	out = append(out, end...)
+	return out, len(start), len(end)
 }
 
 func (e *tableColumnEngine[T]) hasColumnMenu() bool {
@@ -77,7 +169,8 @@ func (e *tableColumnEngine[T]) activeHidden(ts *tableState) map[string]bool {
 
 func (e *tableColumnEngine[T]) needsFullPipeline(ts *tableState) bool {
 	return e.reorderableColumns || e.hasColumnMenu() || e.columnOrder != nil ||
-		len(ts.order) > 0 || e.hiddenColumns != nil || len(ts.hidden) > 0
+		len(ts.order) > 0 || e.hiddenColumns != nil || len(ts.hidden) > 0 ||
+		e.columnPins != nil || len(ts.pins) > 0 || e.hasDefaultPins()
 }
 
 func (e *tableColumnEngine[T]) resolveColumns(b *builder, ts *tableState) tableColumnLayout[T] {
@@ -97,13 +190,18 @@ func (e *tableColumnEngine[T]) resolveColumns(b *builder, ts *tableState) tableC
 	}
 	allOrder := mergeColumnOrder(e.activeOrder(ts), rawIDs)
 	hidden := e.activeHidden(ts)
-	visCols := resolveVisibleColumns(allOrder, byID, hidden)
+	pins := e.resolveEffectivePins(ts, rawCols)
+	visCols, startCount, endCount := partitionColumnsByPin(resolveVisibleColumns(allOrder, byID, hidden), pins)
 	layout := buildColumnLayout(b, visCols, ts, e.onResize != nil, true)
 	layout.rawCols = rawCols
 	layout.rawIDs = rawIDs
 	layout.byID = byID
 	layout.allOrder = allOrder
 	layout.hidden = hidden
+	layout.pins = pins
+	layout.hasPins = startCount > 0 || endCount > 0
+	layout.startCount = startCount
+	layout.endCount = endCount
 	return layout
 }
 
@@ -383,7 +481,45 @@ func reorderDraggedColumnIDs[T any](order []string, byID map[string]*TableColumn
 	return next, true
 }
 
-func stepVisibleColumn[T any](visCols []*TableColumn[T], order []string, byID map[string]*TableColumn[T], colID string, dir int) ([]string, bool) {
+func pinForID(pins map[string]ColumnPin, colID string) ColumnPin {
+	if pins == nil {
+		return ColumnPinNone
+	}
+	return normalizeColumnPin(pins[colID])
+}
+
+// reorderColumnInZone restricts drag reordering to columns sharing the same pin
+// zone (start, center, or end), keeping all other zones in their existing slots.
+func reorderColumnInZone[T any](order []string, byID map[string]*TableColumn[T], hidden map[string]bool, pins map[string]ColumnPin, sourceID, targetID string, after bool) ([]string, bool) {
+	if len(pins) == 0 {
+		return reorderDraggedColumnIDs(order, byID, hidden, sourceID, targetID, after)
+	}
+	zonePin := pinForID(pins, sourceID)
+	if zonePin != pinForID(pins, targetID) {
+		return nil, false
+	}
+	zone := make([]string, 0, len(order))
+	for _, id := range order {
+		if pinForID(pins, id) == zonePin {
+			zone = append(zone, id)
+		}
+	}
+	nextZone, moved := reorderDraggedColumnIDs(zone, byID, hidden, sourceID, targetID, after)
+	if !moved {
+		return nil, false
+	}
+	out := slices.Clone(order)
+	zi := 0
+	for i, id := range out {
+		if pinForID(pins, id) == zonePin {
+			out[i] = nextZone[zi]
+			zi++
+		}
+	}
+	return out, true
+}
+
+func stepVisibleColumnInZone[T any](visCols []*TableColumn[T], order []string, byID map[string]*TableColumn[T], pins map[string]ColumnPin, colID string, dir int) ([]string, bool) {
 	if dir != -1 && dir != 1 {
 		return nil, false
 	}
@@ -399,7 +535,13 @@ func stepVisibleColumn[T any](visCols []*TableColumn[T], order []string, byID ma
 	if cur == nil || neighbor == nil || !cur.isMovable() || !neighbor.isMovable() {
 		return nil, false
 	}
-	return reorderColumnIDs(order, byID, colID, neighbor.id, dir > 0)
+	if pinForID(pins, cur.id) != pinForID(pins, neighbor.id) {
+		return nil, false
+	}
+	if len(pins) == 0 {
+		return reorderColumnIDs(order, byID, colID, neighbor.id, dir > 0)
+	}
+	return reorderColumnInZone(order, byID, nil, pins, colID, neighbor.id, dir > 0)
 }
 
 func (e *tableColumnEngine[T]) emitSort(cx *Cx, columnID string, shift bool) {
@@ -447,12 +589,47 @@ func (e *tableColumnEngine[T]) applyVisibilityChange(cx *Cx, ts *tableState, col
 	}
 }
 
+func (e *tableColumnEngine[T]) applyPinChange(cx *Cx, ts *tableState, colID string, pin ColumnPin, layout tableColumnLayout[T]) {
+	c := layout.byID[colID]
+	if c == nil {
+		return
+	}
+	pin = normalizeColumnPin(pin)
+	if e.columnPins == nil {
+		if pin == normalizeColumnPin(c.pin) {
+			delete(ts.pins, colID)
+		} else {
+			if ts.pins == nil {
+				ts.pins = make(map[string]ColumnPin)
+			}
+			ts.pins[colID] = pin
+		}
+		cx.w.markDirty()
+	}
+	if e.onPinChange != nil {
+		e.onPinChange(cx, colID, pin)
+	}
+}
+
 func (e *tableColumnEngine[T]) applyResetColumns(cx *Cx, ts *tableState, layout tableColumnLayout[T]) {
 	var revealIDs []string
 	if e.onVisibilityChange != nil {
 		for _, c := range layout.rawCols {
 			if c.isHideable() && layout.hidden[c.id] {
 				revealIDs = append(revealIDs, c.id)
+			}
+		}
+	}
+	type pinReset struct {
+		id  string
+		pin ColumnPin
+	}
+	var pinResets []pinReset
+	if e.onPinChange != nil {
+		for _, c := range layout.rawCols {
+			defPin := normalizeColumnPin(c.pin)
+			if layout.pinOf(c.id) != defPin {
+				pinResets = append(pinResets, pinReset{id: c.id, pin: defPin})
 			}
 		}
 	}
@@ -464,6 +641,7 @@ func (e *tableColumnEngine[T]) applyResetColumns(cx *Cx, ts *tableState, layout 
 	clear(ts.widths)
 	ts.order = nil
 	ts.hidden = nil
+	ts.pins = nil
 	ts.drag = tableResize{}
 	cx.w.markDirty()
 	if e.onOrderChange != nil {
@@ -472,6 +650,11 @@ func (e *tableColumnEngine[T]) applyResetColumns(cx *Cx, ts *tableState, layout 
 	if e.onVisibilityChange != nil {
 		for _, id := range revealIDs {
 			e.onVisibilityChange(cx, id, true)
+		}
+	}
+	if e.onPinChange != nil {
+		for _, pr := range pinResets {
+			e.onPinChange(cx, pr.id, pr.pin)
 		}
 	}
 }
@@ -511,6 +694,11 @@ func (e *tableColumnEngine[T]) headerCell(b *builder, headerID string, c *TableC
 	h := Div().ID(c.id).Role(RoleColumnHeader).Label(c.title).Row().AlignItems(Center).Gap(4).PaddingX(8).
 		JustifyContent(c.align).
 		Child(Text(c.title).Truncate().MinWidth(0))
+	if layout.hasPins {
+		if pin := layout.pinOf(c.id); pin != ColumnPinNone {
+			h.attrs().stickyPin = uint8(pin)
+		}
+	}
 	size(h)
 	e.applyHeaderSortIndicator(b, h, c.id)
 	if c.sortable && e.onSort != nil {
@@ -572,12 +760,13 @@ func (e *tableColumnEngine[T]) attachColumnDrag(h *DivElement, headerID string, 
 		orderSnap := layout.allOrder
 		byIDSnap := layout.byID
 		hiddenSnap := maps.Clone(layout.hidden)
+		pinsSnap := maps.Clone(layout.pins)
 		h.Draggable(tableColDrag{
 			tableID:  e.tableID,
 			headerID: headerID,
 			columnID: colID,
 			canDrop: func(targetColID string, after bool) bool {
-				_, ok := reorderDraggedColumnIDs(orderSnap, byIDSnap, hiddenSnap, colID, targetColID, after)
+				_, ok := reorderColumnInZone(orderSnap, byIDSnap, hiddenSnap, pinsSnap, colID, targetColID, after)
 				return ok
 			},
 		})
@@ -590,7 +779,8 @@ func (e *tableColumnEngine[T]) attachColumnDrag(h *DivElement, headerID string, 
 		}
 		after := columnDropAfter(ev.X, ev.Width, cx.LayoutDirection())
 		liveOrder := mergeColumnOrder(e.activeOrder(ts), layout.rawIDs)
-		next, moved := reorderDraggedColumnIDs(liveOrder, layout.byID, e.activeHidden(ts), drag.columnID, targetID, after)
+		livePins := e.resolveEffectivePins(ts, layout.rawCols)
+		next, moved := reorderColumnInZone(liveOrder, layout.byID, e.activeHidden(ts), livePins, drag.columnID, targetID, after)
 		if moved {
 			e.applyOrderChange(cx, ts, next)
 		}
@@ -616,7 +806,7 @@ func (e *tableColumnEngine[T]) handleHeaderKey(cx *Cx, headerID string, c *Table
 		if key == KeyLeft {
 			dir = -1
 		}
-		if next, moved := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, c.id, dir); moved {
+		if next, moved := stepVisibleColumnInZone(layout.cols, layout.allOrder, layout.byID, layout.pins, c.id, dir); moved {
 			e.applyOrderChange(cx, ts, next)
 			if e.shouldRevealMovedHeader(cx.w, headerID, c.id) {
 				cx.w.revealFocus = true
@@ -711,6 +901,7 @@ func (e *tableColumnEngine[T]) buildColumnMenuItems(cx *Cx, colID string, ts *ta
 	var items []MenuItem
 	if e.columnMenu {
 		s := cx.w.app.resolvedStrings()
+		items = appendMenuSection(items, e.buildPinMenuItems(s, colID, ts, layout))
 		items = appendMenuSection(items, e.buildMoveMenuItems(cx, s, colID, ts, layout))
 		items = appendMenuSection(items, e.buildVisibilityMenuItems(s, ts, layout))
 		items = appendMenuSection(items, []MenuItem{{
@@ -735,6 +926,30 @@ func appendMenuSection(dst, section []MenuItem) []MenuItem {
 	return append(dst, section...)
 }
 
+func (e *tableColumnEngine[T]) buildPinMenuItems(s *Strings, colID string, ts *tableState, layout tableColumnLayout[T]) []MenuItem {
+	curPin := layout.pinOf(colID)
+	return []MenuItem{
+		{
+			ID:       "pin-start",
+			Title:    s.PinToStart,
+			Disabled: curPin == ColumnPinStart,
+			OnSelect: func(cx *Cx) { e.applyPinChange(cx, ts, colID, ColumnPinStart, layout) },
+		},
+		{
+			ID:       "pin-end",
+			Title:    s.PinToEnd,
+			Disabled: curPin == ColumnPinEnd,
+			OnSelect: func(cx *Cx) { e.applyPinChange(cx, ts, colID, ColumnPinEnd, layout) },
+		},
+		{
+			ID:       "unpin",
+			Title:    s.Unpin,
+			Disabled: curPin == ColumnPinNone,
+			OnSelect: func(cx *Cx) { e.applyPinChange(cx, ts, colID, ColumnPinNone, layout) },
+		},
+	}
+}
+
 func (e *tableColumnEngine[T]) buildMoveMenuItems(cx *Cx, s *Strings, colID string, ts *tableState, layout tableColumnLayout[T]) []MenuItem {
 	if !e.reorderableColumns {
 		return nil
@@ -743,8 +958,8 @@ func (e *tableColumnEngine[T]) buildMoveMenuItems(cx *Cx, s *Strings, colID stri
 	if cx.LayoutDirection() == LayoutDirectionRightToLeft {
 		leftDir, rightDir = 1, -1
 	}
-	leftNext, canLeft := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, colID, leftDir)
-	rightNext, canRight := stepVisibleColumn(layout.cols, layout.allOrder, layout.byID, colID, rightDir)
+	leftNext, canLeft := stepVisibleColumnInZone(layout.cols, layout.allOrder, layout.byID, layout.pins, colID, leftDir)
+	rightNext, canRight := stepVisibleColumnInZone(layout.cols, layout.allOrder, layout.byID, layout.pins, colID, rightDir)
 	return []MenuItem{
 		{
 			ID:       "move-left",
@@ -891,11 +1106,14 @@ func handleHeaderResizeDrag(cx *Cx, ts *tableState, colID, handleID string, minW
 	}
 }
 
-func buildTableRowCell[T any](cx *Cx, th *Theme, rowsID string, tModel ListModel[T], c *TableColumn[T], size func(*DivElement),
+func buildTableRowCell[T any](cx *Cx, th *Theme, rowsID string, tModel ListModel[T], c *TableColumn[T], pin ColumnPin, size func(*DivElement),
 	item T, rowIdx int, rowKey string, focusesRow bool, onClick func(*Cx, int, string), onActivate func(*Cx, int),
 	onRowMenu func(*Cx, T, int, float32, float32), rowMenu func(*Cx, T, int) []MenuItem,
 ) *DivElement {
 	cell := Div().ID(c.id).Role(RoleCell).Row().AlignItems(Center).PaddingX(8).JustifyContent(c.align)
+	if pin != ColumnPinNone {
+		cell.attrs().stickyPin = uint8(pin)
+	}
 	size(cell)
 	cell.focusesRow = focusesRow
 	if onClick != nil {

@@ -803,7 +803,7 @@ func TestTableColumnsIncrementalRandom(t *testing.T) {
 		}
 		return tb
 	})
-	h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 200, ManualClock: true, verifyIncremental: true})
+	h := NewHeadless(v, HeadlessOptions{Width: 360, Height: 380, ManualClock: true, verifyIncremental: true})
 	defer h.Close()
 
 	for step := range steps {

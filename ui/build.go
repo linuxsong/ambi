@@ -87,7 +87,10 @@ type frame struct {
 	// Only bars with non-default indicators need a table entry. The build
 	// record is stable when placement makes a new version of a node.
 	tabIndicators map[*nodeBuild]tabIndicatorOptions
-	focusRings    focusRingFrame
+	// Only tables with pinned columns populate this side table for placement,
+	// dual-pass painting, culling, hit testing, and scroll reveal.
+	tablePins  map[*nodeBuild]*tablePinLayout
+	focusRings focusRingFrame
 	// RadioGroup non-fatal build errors (reported to OnError on commit) and
 	// per-frame OnSelect targets so reused child views invoke the latest handler.
 	radioErrors  []error
@@ -3159,6 +3162,10 @@ func (b *builder) place(n *node, origin Point, zoom float32, clip Rect) {
 }
 
 func (b *builder) placeNode(n *node, origin Point, zoom float32, clip Rect, collapsed bool) {
+	b.placeNodeWithPin(n, origin, zoom, clip, collapsed, nil)
+}
+
+func (b *builder) placeNodeWithPin(n *node, origin Point, zoom float32, clip Rect, collapsed bool, pinCtx *tablePinContext) {
 	if frameMetricsEnabled {
 		b.w.metricCount(metricPlaced, 1)
 	}
@@ -3223,14 +3230,12 @@ func (b *builder) placeNode(n *node, origin Point, zoom float32, clip Rect, coll
 		return
 	}
 	co, cz := n.childOrigin(b.scale)
-	if !n.plainScroller() || !b.keepChildren(n, co, cz) {
-		for i, c := range n.children {
-			if c.born != b.w.passSeq {
-				b.placeShared(n, i, co, cz, childClip, collapsed)
-				continue
-			}
-			b.placeNode(c, co, cz, childClip, collapsed)
-		}
+	childPin := b.enterTablePinContext(n, pinCtx)
+	if b.placeTablePinRow(n, co, cz, childClip, collapsed, childPin) {
+		return
+	}
+	if !n.plainScroller() || !b.keepChildren(n, co, cz, childPin) {
+		b.placeChildren(n, co, cz, childClip, collapsed, childPin)
 	}
 }
 

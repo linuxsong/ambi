@@ -17,6 +17,16 @@ const (
 	RoleSeparator    Role = "separator"
 )
 
+// ColumnPin selects whether a table column stays pinned to an edge while the
+// remaining columns scroll horizontally.
+type ColumnPin uint8
+
+const (
+	ColumnPinNone  ColumnPin = iota
+	ColumnPinStart           // left in LTR, right in RTL
+	ColumnPinEnd             // right in LTR, left in RTL
+)
+
 // TableSort identifies a sorted column by its stable column ID and direction.
 type TableSort struct {
 	ColumnID   string
@@ -32,6 +42,7 @@ type TableColumn[T any] struct {
 	flex        float32 // share of the free width (> 0: flexible)
 	minW        float32
 	align       Align
+	pin         ColumnPin
 	sortable    bool
 	wrap        bool
 	nonMovable  bool
@@ -94,6 +105,14 @@ func (c *TableColumn[T]) Movable(movable bool) *TableColumn[T] {
 	return c
 }
 
+// Pin sets the column's default pinned edge (ColumnPinNone, ColumnPinStart,
+// or ColumnPinEnd). Pinned columns stay visible at their edge while middle
+// columns scroll horizontally, unless the viewport is too narrow.
+func (c *TableColumn[T]) Pin(pin ColumnPin) *TableColumn[T] {
+	c.pin = normalizeColumnPin(pin)
+	return c
+}
+
 // Hideable controls whether the column may be hidden through HiddenColumns or
 // the built-in column menu (default true).
 func (c *TableColumn[T]) Hideable(hideable bool) *TableColumn[T] {
@@ -119,6 +138,8 @@ type TableElement[T any] struct {
 	onOrderChange      func(cx *Cx, ids []string)
 	hiddenColumns      []string
 	onVisibilityChange func(cx *Cx, columnID string, visible bool)
+	columnPins         map[string]ColumnPin
+	onPinChange        func(cx *Cx, columnID string, pin ColumnPin)
 	columnMenu         bool
 	columnContextMenu  func(cx *Cx, columnID string) []MenuItem
 	selected           int
@@ -239,6 +260,21 @@ func (t *TableElement[T]) OnColumnVisibilityChange(fn func(cx *Cx, columnID stri
 	return t
 }
 
+// ColumnPins makes column pinning controlled by stable column ID. Entries in
+// pins override each column's default Pin value (including ColumnPinNone to
+// unpin a column); omitted columns keep their declared Pin.
+func (t *TableElement[T]) ColumnPins(pins map[string]ColumnPin) *TableElement[T] {
+	t.columnPins = pins
+	return t
+}
+
+// OnColumnPinChange runs when a column's pin state changes or is reset through
+// the column menu.
+func (t *TableElement[T]) OnColumnPinChange(fn func(cx *Cx, columnID string, pin ColumnPin)) *TableElement[T] {
+	t.onPinChange = fn
+	return t
+}
+
 // ColumnMenu enables the built-in column management context menu on headers
 // (right-click, Shift-F10, or Menu key; default false).
 func (t *TableElement[T]) ColumnMenu(enabled bool) *TableElement[T] {
@@ -331,8 +367,9 @@ func (t *TableElement[T]) Label(label string) *TableElement[T] {
 type tableState struct {
 	widths map[string]float32 // resized column widths by column ID (uncontrolled)
 	drag   tableResize
-	order  []string        // uncontrolled column order by column ID
-	hidden map[string]bool // uncontrolled hidden column IDs (from column menu)
+	order  []string             // uncontrolled column order by column ID
+	hidden map[string]bool      // uncontrolled hidden column IDs (from column menu)
+	pins   map[string]ColumnPin // uncontrolled pin overrides by column ID (from column menu)
 }
 
 type tableResize struct {
@@ -379,6 +416,8 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 		onOrderChange:      t.onOrderChange,
 		hiddenColumns:      t.hiddenColumns,
 		onVisibilityChange: t.onVisibilityChange,
+		columnPins:         t.columnPins,
+		onPinChange:        t.onPinChange,
 		columnMenu:         t.columnMenu,
 		columnContextMenu:  t.columnContextMenu,
 	}
@@ -388,6 +427,8 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 
 	rowsID := joinID(id, "rows")
 	cols, onRowMenu, rowMenu, tModel := colLayout.cols, t.onRowMenu, t.rowMenu, t.model
+	colPins := colLayout.pins
+	hasPins := colLayout.hasPins
 	focusesRow := t.onCellClick == nil && (t.selection != nil || t.onSelect != nil || t.onActivate != nil)
 	list := List("rows", tModel, func(cx *Cx, item T, i int) Element {
 		rowKey := ""
@@ -402,7 +443,11 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 			if c == nil {
 				continue
 			}
-			cell := buildTableRowCell(cx, th, rowsID, tModel, c, sizes[ci], item, i, rowKey, focusesRow, t.onCellClick, t.onActivate, onRowMenu, rowMenu)
+			var pin ColumnPin
+			if hasPins {
+				pin = colPins[c.id]
+			}
+			cell := buildTableRowCell(cx, th, rowsID, tModel, c, pin, sizes[ci], item, i, rowKey, focusesRow, t.onCellClick, t.onActivate, onRowMenu, rowMenu)
 			r.Child(cell)
 		}
 		return r

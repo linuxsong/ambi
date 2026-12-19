@@ -659,6 +659,15 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			})
 		}
 	})
+	t.Run("table-pins", func(t *testing.T) {
+		t.Parallel()
+		for _, seed := range append([]int64{2026121901}, extraIncrementalSeeds(t)...) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				testIncrementalTablePinsWithSteps(t, seed, steps)
+			})
+		}
+	})
 }
 
 type threadedRandomStats struct {

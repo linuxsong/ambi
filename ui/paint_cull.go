@@ -374,6 +374,10 @@ func (b *builder) unmarkForced() {
 // paintChildren paints the children of n whose ink overlaps the clip, and
 // the forced ones, in order.
 func (b *builder) paintChildren(sc *scene.Scene, n *node, opacity float32) {
+	if pin := b.f.activeTablePinFor(n); pin != nil {
+		b.paintPinnedChildren(sc, n, pin, opacity, b.uncull || n.order&orderForced != 0)
+		return
+	}
 	if b.uncull || n.order&orderForced != 0 {
 		b.paintChildrenSlow(sc, n, opacity)
 		return
@@ -468,6 +472,10 @@ func (b *builder) paintPopupStack(sc *scene.Scene, win *node, opacity float32) b
 
 // paintChildrenSlow is paintChildren without culling or on a forced path.
 func (b *builder) paintChildrenSlow(sc *scene.Scene, n *node, opacity float32) {
+	if pin := b.f.activeTablePinFor(n); pin != nil {
+		b.paintPinnedChildren(sc, n, pin, opacity, true)
+		return
+	}
 	kids := n.children
 	if b.uncull {
 		for _, c := range kids {
@@ -557,6 +565,10 @@ func (b *builder) paintChecked(sc *scene.Scene, c *node, opacity float32, check 
 // lists them), and that painting each skipped child without culling adds
 // nothing to the scene.
 func (b *builder) checkCulled(sc *scene.Scene, n *node, lo, hi int, clip hitExtent, opacity float32, painted []*node, listed bool) {
+	if pin := b.f.activeTablePinFor(n); pin != nil {
+		b.checkPinnedCulled(sc, n, pin, opacity, painted, listed)
+		return
+	}
 	j := 0
 	for i, c := range n.children {
 		if c.order&orderForced != 0 || clip.overlaps(c.ink) {

@@ -140,9 +140,9 @@ func TestFrameExitInterPassHideThenPanicAndClose(t *testing.T) {
 		rt.invalidate(rt.root)
 		rt.produceFrame(true)
 
-		if !rt.hidden || hoverLeaves != 1 || rt.producingFrame || rt.commitPhase != phaseIdle || len(rt.postCommit) != 0 {
-			t.Fatalf("inter-pass hide+panic left broken state: hidden=%v leaves=%d producing=%v phase=%d queue=%d",
-				rt.hidden, hoverLeaves, rt.producingFrame, rt.commitPhase, len(rt.postCommit))
+		if !rt.hidden || hoverLeaves != 1 || rt.inProduceFrame() || rt.commitPhase != phaseIdle || len(rt.postCommit) != 0 {
+			t.Fatalf("inter-pass hide+panic left broken state: hidden=%v leaves=%d framePhase=%d phase=%d queue=%d",
+				rt.hidden, hoverLeaves, rt.framePhase, rt.commitPhase, len(rt.postCommit))
 		}
 		if len(errs) != 1 || !strings.Contains(errs[0].Error(), "boom after hide") {
 			t.Fatalf("expected recovered panic error, got %v", errs)
@@ -189,9 +189,9 @@ func TestFrameExitInterPassHideThenPanicAndClose(t *testing.T) {
 		rt.invalidate(rt.root)
 		rt.produceFrame(true)
 
-		if !rt.closed || !woke || secondPassBuilt || rt.producingFrame || rt.commitPhase != phaseIdle || len(rt.postCommit) != 0 {
-			t.Fatalf("close exit mismatch: closed=%v woke=%v secondPass=%v producing=%v phase=%d queue=%d",
-				rt.closed, woke, secondPassBuilt, rt.producingFrame, rt.commitPhase, len(rt.postCommit))
+		if !rt.closed || !woke || secondPassBuilt || rt.inProduceFrame() || rt.commitPhase != phaseIdle || len(rt.postCommit) != 0 {
+			t.Fatalf("close exit mismatch: closed=%v woke=%v secondPass=%v framePhase=%d phase=%d queue=%d",
+				rt.closed, woke, secondPassBuilt, rt.framePhase, rt.commitPhase, len(rt.postCommit))
 		}
 	})
 }
@@ -321,8 +321,8 @@ func TestFrameExitNestedDrainAndAbortPreserveOuterState(t *testing.T) {
 						if recovered != "nested drain panic" {
 							t.Fatalf("recovered = %v, want %q", recovered, "nested drain panic")
 						}
-						if h.w.producingFrame {
-							t.Fatal("nested produceFrame panic left producingFrame true")
+						if h.w.inProduceFrame() {
+							t.Fatal("nested produceFrame panic left framePhase active")
 						}
 						if h.w.commitPhase != wantPhase || h.w.postCommitFocusDepth != 4 {
 							t.Fatalf("outer phase/depth corrupted: phase=%#x depth=%d", h.w.commitPhase, h.w.postCommitFocusDepth)
@@ -701,7 +701,7 @@ func TestFrameExitHostCommitPlanOrderAndCloseInSetAX(t *testing.T) {
 	rt.invalidate(v)
 	rt.produceFrame(true)
 
-	// Subcase A: executeHostCommitPlan enforces releases -> leaves -> imes -> syncs -> navigations.
+	// Subcase A: executeHostCommitPlan enforces releases -> leaves -> pendingHostIMEs -> syncs -> navigations.
 	st2 := rt.hosts["root/wv2"]
 	if st2 == nil {
 		t.Fatal("missing host root/wv2")
@@ -709,11 +709,11 @@ func TestFrameExitHostCommitPlanOrderAndCloseInSetAX(t *testing.T) {
 	ops = nil
 	specs := slices.Clone(rt.lastHosts)
 	specs[0].Rect.W += 1
+	rt.pendingHostIMEs = []pendingHostIME{{id: "root/wv2", st: st2, ev: platform.HostIMEEvent{Kind: platform.HostIMEPreedit}}}
 	plan := hostCommitPlan{
 		specs:    specs,
 		releases: []hostReleasePlan{{id: "root/wv2", st: st2, buttons: buttonLeftMask}},
 		leaves:   []pendingHostLeave{{id: "root/wv2", st: st2}},
-		imes:     []pendingHostIME{{id: "root/wv2", st: st2, ev: platform.HostIMEEvent{Kind: platform.HostIMEPreedit}}},
 		navigations: []pendingHostNavigation{
 			{st: st2, url: "https://example.com/next"},
 		},
@@ -729,6 +729,9 @@ func TestFrameExitHostCommitPlanOrderAndCloseInSetAX(t *testing.T) {
 	if !slices.Equal(ops, want) {
 		t.Fatalf("hostCommitPlan order = %v, want %v", ops, want)
 	}
+	if len(rt.pendingHostIMEs) != 0 {
+		t.Fatalf("pendingHostIMEs leaked: %d", len(rt.pendingHostIMEs))
+	}
 
 	// Subcase B: WebViewHandle.Close inside SetAccessibility cancels stale release/leave/IME obligations.
 	st1 := rt.hosts["root/wv1"]
@@ -738,11 +741,11 @@ func TestFrameExitHostCommitPlanOrderAndCloseInSetAX(t *testing.T) {
 	ops = nil
 	closeOnAX = true
 	rt.republishAX = true
+	rt.pendingHostIMEs = []pendingHostIME{{id: "root/wv1", st: st1, ev: platform.HostIMEEvent{Kind: platform.HostIMEPreedit}}}
 	planClosed := hostCommitPlan{
 		specs:    rt.lastHosts,
 		releases: []hostReleasePlan{{id: "root/wv1", st: st1, buttons: buttonLeftMask}},
 		leaves:   []pendingHostLeave{{id: "root/wv1", st: st1}},
-		imes:     []pendingHostIME{{id: "root/wv1", st: st1, ev: platform.HostIMEEvent{Kind: platform.HostIMEPreedit}}},
 	}
 	rt.plat.SetAccessibility(rt.presented.ax)
 	rt.executeHostCommitPlan(rt.presented, planClosed)
@@ -750,6 +753,9 @@ func TestFrameExitHostCommitPlanOrderAndCloseInSetAX(t *testing.T) {
 		if strings.Contains(op, "ptr:root/wv1") || strings.Contains(op, "ime:root/wv1") {
 			t.Fatalf("closed host root/wv1 leaked outbound event: %v", ops)
 		}
+	}
+	if len(rt.pendingHostIMEs) != 0 {
+		t.Fatalf("pendingHostIMEs leaked after closed host: %d", len(rt.pendingHostIMEs))
 	}
 }
 
@@ -776,7 +782,7 @@ func TestWaiterGatingStabilizeDerivedAndReentrantResolve(t *testing.T) {
 		}
 
 		var w1Woke, w2Woke bool
-		w1.rt.producingFrame = true
+		w1.rt.framePhase = framePreCommit
 		w1.rt.addWaiter(&waiter{idle: true, done: func(uint64, bool) { w1Woke = true }}, 0)
 		w2.rt.addWaiter(&waiter{idle: true, done: func(uint64, bool) { w2Woke = true }}, 0)
 		if w1Woke || w2Woke {
@@ -790,7 +796,7 @@ func TestWaiterGatingStabilizeDerivedAndReentrantResolve(t *testing.T) {
 		if !w2Woke {
 			t.Fatal("stabilizeDerived failed to wake waiter on idle sibling window")
 		}
-		w1.rt.producingFrame = false
+		w1.rt.framePhase = frameIdle
 		w1.rt.resolveWaiters()
 		if !w1Woke {
 			t.Fatal("w1 waiter did not resolve after producingFrame cleared")
@@ -871,7 +877,11 @@ func TestWaiterGatingStabilizeDerivedAndReentrantResolve(t *testing.T) {
 						h.w.addWaiter(&waiter{idle: false, done: func(uint64, bool) { chain() }}, 0)
 					}
 				}
-				h.w.producingFrame = producing
+				if producing {
+					h.w.framePhase = framePostCommit
+				} else {
+					h.w.framePhase = frameIdle
+				}
 				h.w.waiters = append(h.w.waiters, &waiter{idle: true, done: func(uint64, bool) { chain() }})
 				if producing {
 					h.w.resolveWaitersAtFrameExit()
@@ -884,7 +894,7 @@ func TestWaiterGatingStabilizeDerivedAndReentrantResolve(t *testing.T) {
 				if len(h.w.waiters) != 1 {
 					t.Fatalf("producing=%v expected 1 deferred waiter after pass cap, got %d", producing, len(h.w.waiters))
 				}
-				h.w.producingFrame = false
+				h.w.framePhase = frameIdle
 			})
 			h.Settle()
 			if got, want := total.Load(), int32(maxWaiterResolvePasses+3); got != want {
@@ -1177,8 +1187,8 @@ func TestFrameExitWaiterCallbacksDoNotStrandPostCommit(t *testing.T) {
 			rt.produceFrame(true)
 			fail = false
 
-			if len(rt.postCommit) != 0 || rt.producingFrame || rt.commitPhase != phaseIdle {
-				t.Fatalf("%s stranded state: postCommit=%d producing=%v phase=%d", exit, len(rt.postCommit), rt.producingFrame, rt.commitPhase)
+			if len(rt.postCommit) != 0 || rt.inProduceFrame() || rt.commitPhase != phaseIdle {
+				t.Fatalf("%s stranded state: postCommit=%d framePhase=%d phase=%d", exit, len(rt.postCommit), rt.framePhase, rt.commitPhase)
 			}
 			if blurCount != 1 || leaveCount != 1 {
 				t.Fatalf("%s missed waiter callback effects: blur=%d leave=%d", exit, blurCount, leaveCount)
@@ -1229,8 +1239,8 @@ func TestFrameExitOuterQueueLenIsolation(t *testing.T) {
 		if recovered != "geometry boom" {
 			t.Fatalf("recovered = %v, want geometry boom", recovered)
 		}
-		if len(rt.postCommit) != 0 || rt.producingFrame || rt.commitPhase != phaseIdle {
-			t.Fatalf("top-level panic stranded queue: len=%d producing=%v phase=%d", len(rt.postCommit), rt.producingFrame, rt.commitPhase)
+		if len(rt.postCommit) != 0 || rt.inProduceFrame() || rt.commitPhase != phaseIdle {
+			t.Fatalf("top-level panic stranded queue: len=%d framePhase=%d phase=%d", len(rt.postCommit), rt.framePhase, rt.commitPhase)
 		}
 		rt.needsFrame = false
 		var woke bool
@@ -1975,8 +1985,8 @@ func TestWaiterClosedDrainCapAndPanicZeroCallback(t *testing.T) {
 }
 
 func TestInterPassHostIMEOrdersBeforeSyncHostsAndNonCommitFlushes(t *testing.T) {
-	t.Run("inter_pass_hostIME_precedes_syncHosts_same_instance", func(t *testing.T) {
-		plat := &pcTestPlatform{supportsHost: true, compositedHost: true, commitsOnBlur: true}
+	t.Run("inter_pass_hide_commit_hostIME_precedes_syncHosts_same_instance", func(t *testing.T) {
+		plat := &commitCompTestPlatform{pcTestPlatform: &pcTestPlatform{supportsHost: true, compositedHost: true, commitsOnBlur: true}}
 		var order []string
 		plat.onHostIME = func(id string, ev platform.HostIMEEvent) {
 			order = append(order, fmt.Sprintf("hostIME:%s:%d:%s", id, ev.Kind, ev.Text))
@@ -1990,6 +2000,10 @@ func TestInterPassHostIMEOrdersBeforeSyncHostsAndNonCommitFlushes(t *testing.T) 
 
 		pass := 0
 		var rt *windowRuntime
+		plat.onCommitComp = func() {
+			rt.preeditInput("", 0)
+			rt.textInput("ab")
+		}
 		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
 			h := float32(30)
 			if pass == 1 {
@@ -1997,12 +2011,10 @@ func TestInterPassHostIMEOrdersBeforeSyncHostsAndNonCommitFlushes(t *testing.T) 
 			}
 			return Div().ID("root").Column().Child(
 				WebView("wv").Width(120).Height(60).Script("console.log(1);"),
-				Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(*Cx, Size) {
+				Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(cx *Cx, _ Size) {
 					if pass == 1 {
 						pass = 2
-						rt.preeditInput("ab", 2)
-						rt.preeditInput("", 0)
-						rt.textInput("ab")
+						cx.Window().Hide()
 						if len(order) != 0 {
 							t.Errorf("inter-pass HostIME fired synchronously: %v", order)
 						}
@@ -2016,12 +2028,13 @@ func TestInterPassHostIMEOrdersBeforeSyncHostsAndNonCommitFlushes(t *testing.T) 
 
 		order = nil
 		rt.setFocusID("root/wv")
+		rt.composing = true
+		rt.preedit = "ab"
 		pass = 1
 		rt.invalidate(rt.root)
 		rt.produceFrame(true)
 
 		want := []string{
-			fmt.Sprintf("hostIME:root/wv:%d:ab", platform.HostIMEPreedit),
 			fmt.Sprintf("hostIME:root/wv:%d:", platform.HostIMEPreedit),
 			fmt.Sprintf("hostIME:root/wv:%d:ab", platform.HostIMECommit),
 			"syncHosts:1",
@@ -2034,7 +2047,7 @@ func TestInterPassHostIMEOrdersBeforeSyncHostsAndNonCommitFlushes(t *testing.T) 
 		}
 	})
 
-	t.Run("inter_pass_hostIME_suppressed_on_recreate", func(t *testing.T) {
+	t.Run("inter_pass_hide_hostIME_suppressed_on_recreate", func(t *testing.T) {
 		plat := &pcTestPlatform{supportsHost: true, compositedHost: true, commitsOnBlur: true}
 		var order []string
 		plat.onHostIME = func(id string, ev platform.HostIMEEvent) {
@@ -2057,10 +2070,10 @@ func TestInterPassHostIMEOrdersBeforeSyncHostsAndNonCommitFlushes(t *testing.T) 
 			}
 			return Div().ID("root").Column().Child(
 				WebView("wv").Width(120).Height(60).Script(script),
-				Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(*Cx, Size) {
+				Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(cx *Cx, _ Size) {
 					if pass == 1 {
 						pass = 2
-						rt.preeditInput("ghost", 5)
+						cx.Window().Hide()
 						if len(order) != 0 {
 							t.Errorf("inter-pass HostIME fired synchronously: %v", order)
 						}
@@ -2074,6 +2087,8 @@ func TestInterPassHostIMEOrdersBeforeSyncHostsAndNonCommitFlushes(t *testing.T) 
 
 		order = nil
 		rt.setFocusID("root/wv")
+		rt.composing = true
+		rt.preedit = "ghost"
 		pass = 1
 		script = "console.log(2);"
 		rt.invalidate(rt.root)
@@ -2087,7 +2102,53 @@ func TestInterPassHostIMEOrdersBeforeSyncHostsAndNonCommitFlushes(t *testing.T) 
 		}
 	})
 
-	t.Run("non_commit_exit_flushes_pendingHostIMEs", func(t *testing.T) {
+	t.Run("setAX_reentrant_hide_hostIME_precedes_syncHosts", func(t *testing.T) {
+		plat := &pcTestPlatform{supportsHost: true, compositedHost: true, commitsOnBlur: true, publishesAX: true}
+		var order []string
+		hideOnAX := false
+		var rt *windowRuntime
+		plat.onSetAX = func(*platform.AXNode) {
+			if hideOnAX {
+				hideOnAX = false
+				rt.handle.Hide()
+			}
+		}
+		plat.onHostIME = func(id string, ev platform.HostIMEEvent) {
+			order = append(order, fmt.Sprintf("hostIME:%s:%d:%s", id, ev.Kind, ev.Text))
+		}
+		plat.onSyncHosts = func(specs []platform.HostSpec) {
+			order = append(order, fmt.Sprintf("syncHosts:%d", len(specs)))
+		}
+		a := newApp(plat, pcTestFonts(t))
+		a.SetQuitOnLastWindowClosed(false)
+		defer a.shutdown()
+
+		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+			return Div().ID("root").Child(WebView("wv").Width(120).Height(60))
+		}))
+		defer win.Close()
+		rt = win.rt
+		rt.produceFrame(true)
+
+		order = nil
+		rt.setFocusID("root/wv")
+		rt.composing = true
+		rt.preedit = "ax"
+		rt.republishAX = true
+		hideOnAX = true
+		rt.invalidate(rt.root)
+		rt.produceFrame(true)
+
+		want := []string{fmt.Sprintf("hostIME:root/wv:%d:ax", platform.HostIMECommit), "syncHosts:1"}
+		if !slices.Equal(order, want) {
+			t.Fatalf("SetAX reentrant HostIME order = %v, want %v", order, want)
+		}
+		if len(rt.pendingHostIMEs) != 0 {
+			t.Fatalf("pendingHostIMEs leaked: %d", len(rt.pendingHostIMEs))
+		}
+	})
+
+	t.Run("non_commit_exit_and_nested_non_commit_flush_pendingHostIMEs", func(t *testing.T) {
 		plat := &pcTestPlatform{supportsHost: true, compositedHost: true, commitsOnBlur: true}
 		var order []string
 		plat.onHostIME = func(id string, ev platform.HostIMEEvent) {
@@ -2131,6 +2192,26 @@ func TestInterPassHostIMEOrdersBeforeSyncHostsAndNonCommitFlushes(t *testing.T) 
 		}
 		if len(rt.pendingHostIMEs) != 0 {
 			t.Fatalf("pendingHostIMEs leaked on non-commit exit: %d", len(rt.pendingHostIMEs))
+		}
+
+		// Nested non-commit exit inside outer phaseDraining also flushes pendingHostIMEs.
+		order = nil
+		rt.hidden = false
+		rt.composing = true
+		rt.preedit = "nested"
+		hideOnGeom = true
+		rt.geometryDirty = true
+		rt.needsFrame = false
+		rt.commitPhase = phaseDraining
+		rt.produceFrame(false)
+		rt.commitPhase = phaseIdle
+
+		wantNested := []string{"geom:hide", "geom:after", fmt.Sprintf("hostIME:root/wv:%d:nested", platform.HostIMECommit)}
+		if !slices.Equal(order, wantNested) {
+			t.Fatalf("nested non-commit exit HostIME order = %v, want %v", order, wantNested)
+		}
+		if len(rt.pendingHostIMEs) != 0 {
+			t.Fatalf("pendingHostIMEs leaked on nested non-commit exit: %d", len(rt.pendingHostIMEs))
 		}
 	})
 }
@@ -2201,7 +2282,7 @@ func TestInterPassDeferredIMEAtomicCommit(t *testing.T) {
 		}
 	})
 
-	t.Run("unhidden_editor_textInput_and_replaceText_trigger_completion_after_pass", func(t *testing.T) {
+	t.Run("external_ime_enqueues_pending_inputs_and_replays_in_order", func(t *testing.T) {
 		plat := &pcTestPlatform{}
 		a := newApp(plat, pcTestFonts(t))
 		a.SetQuitOnLastWindowClosed(false)
@@ -2209,12 +2290,18 @@ func TestInterPassDeferredIMEAtomicCommit(t *testing.T) {
 
 		prop := "xy"
 		pass := 0
+		sawPass1 := ""
 		var events []string
 		var rt *windowRuntime
 		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
 			h := float32(30)
 			if pass == 1 {
 				h = 64
+			}
+			if pass == 2 {
+				if st := rt.states["root/tf"]; st != nil && st.edit != nil {
+					sawPass1 = st.edit.text
+				}
 			}
 			return Div().ID("root").Column().Width(240).Height(160).Child(
 				Editor("tf", prop).Height(40).
@@ -2230,15 +2317,19 @@ func TestInterPassDeferredIMEAtomicCommit(t *testing.T) {
 					if pass == 1 {
 						pass = 2
 						events = append(events, "size:before")
-						editScope := rt.enterNativeEdit()
-						rt.textInput("z")
-						rt.replaceText(0, 2, "ab")
-						rt.finishNativeEdit(editScope)
+						ph := (*platformHandler)(rt)
+						// With no pending IME input, empty Preedit clears composition synchronously.
+						ph.Preedit("", 0)
+						ph.Preedit("z", 1)
+						ph.Preedit("", 0)
+						ph.Text("z")
+						ph.ReplaceText(0, 2, "ab")
+						ph.SelectText(1, 3)
 						if got := rt.states["root/tf"].edit.text; got != "xy" {
-							t.Errorf("inter-pass edit mutated text synchronously: %q", got)
+							t.Errorf("external IME mutated text synchronously during inter-pass: %q", got)
 						}
-						if len(rt.pendingInputs) != 0 {
-							t.Errorf("native IME transaction leaked into pendingInputs: %d", len(rt.pendingInputs))
+						if len(rt.pendingInputs) != 5 {
+							t.Errorf("expected 5 queued IME inputs, got %d", len(rt.pendingInputs))
 						}
 						events = append(events, "size:after")
 					}
@@ -2252,49 +2343,133 @@ func TestInterPassDeferredIMEAtomicCommit(t *testing.T) {
 		rt.setFocusID("root/tf")
 		ed := rt.states["root/tf"].edit
 		ed.move(len(ed.text), false)
+		rt.composing = true
+		rt.preedit = "old"
 		pass = 1
 		rt.invalidate(rt.root)
 		rt.produceFrame(true)
 
+		if sawPass1 != "xy" {
+			t.Fatalf("pass 1 observed premature text: %q", sawPass1)
+		}
 		want := []string{"size:before", "size:after", "change:xyz", "complete", "change:abz", "complete"}
 		if !slices.Equal(events, want) {
 			t.Fatalf("events = %v, want %v", events, want)
 		}
-		if ed.text != "abz" {
-			t.Fatalf("final editor text = %q, want %q", ed.text, "abz")
+		if ed.text != "abz" || ed.anchor != 1 || ed.caret != 3 {
+			t.Fatalf("replayed IME state = text:%q sel:[%d,%d], want abz [1,3]", ed.text, ed.anchor, ed.caret)
 		}
 	})
 
-	t.Run("controlled_textfield_without_onChange_rolls_back_atomically", func(t *testing.T) {
-		plat := &pcTestPlatform{}
+	t.Run("hide_ime_commit_validation_guards", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			run  func(t *testing.T, rt *windowRuntime)
+		}{
+			{
+				name: "date_segment_swapped_to_plain_textfield",
+				run: func(t *testing.T, rt *windowRuntime) {
+					t.Helper()
+					called := 0
+					n := rt.presented.byID.get("root/tf")
+					n.attrs = &semAttrs{dateSegment: &dateSegmentInput{text: func(*Cx, string) { called++ }}}
+					rt.dispatchPostCommitHideIMECommit(postCommitEvent{kind: postCommitHideIMECommit, id: "root/tf", text: "9", isDateSegment: false, editEpoch: rt.states["root/tf"].edit.epoch})
+					n.attrs = nil
+					rt.dispatchPostCommitHideIMECommit(postCommitEvent{kind: postCommitHideIMECommit, id: "root/tf", text: "9", isDateSegment: true})
+					if called != 0 || rt.states["root/tf"].edit.text != "init" {
+						t.Fatalf("kind mismatch leaked: called=%d text=%q", called, rt.states["root/tf"].edit.text)
+					}
+				},
+			},
+			{
+				name: "stale_edit_epoch_dropped",
+				run: func(t *testing.T, rt *windowRuntime) {
+					t.Helper()
+					ed := rt.states["root/tf"].edit
+					rt.dispatchPostCommitHideIMECommit(postCommitEvent{kind: postCommitHideIMECommit, id: "root/tf", text: "9", editEpoch: ed.epoch + 99})
+					if ed.text != "init" {
+						t.Fatalf("stale editEpoch committed: %q", ed.text)
+					}
+				},
+			},
+			{
+				name: "hidden_node_and_modal_blocked_dropped",
+				run: func(t *testing.T, rt *windowRuntime) {
+					t.Helper()
+					ed := rt.states["root/tf"].edit
+					n := rt.presented.byID.get("root/tf")
+					n.hidden = true
+					rt.dispatchPostCommitHideIMECommit(postCommitEvent{kind: postCommitHideIMECommit, id: "root/tf", text: "9", editEpoch: ed.epoch})
+					n.hidden = false
+					rt.app.ownedModalFilePanels = 1
+					rt.modalFilePanels = 1
+					rt.dispatchPostCommitHideIMECommit(postCommitEvent{kind: postCommitHideIMECommit, id: "root/tf", text: "9", editEpoch: ed.epoch})
+					rt.modalFilePanels = 0
+					rt.app.ownedModalFilePanels = 0
+					if ed.text != "init" {
+						t.Fatalf("hidden/modal-blocked node committed: %q", ed.text)
+					}
+				},
+			},
+			{
+				name: "hide_editor_commit_skips_completion",
+				run: func(t *testing.T, rt *windowRuntime) {
+					t.Helper()
+					completed := 0
+					win2 := rt.app.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+						return Div().ID("r2").Child(Editor("ed", "init").Height(40).Complete(func(*Cx, *CompletionRequest) {
+							completed++
+						}))
+					}))
+					defer win2.Close()
+					rt2 := win2.rt
+					rt2.produceFrame(true)
+					rt2.setFocusID("r2/ed")
+					ed2 := rt2.states["r2/ed"].edit
+					rt2.dispatchPostCommitHideIMECommit(postCommitEvent{kind: postCommitHideIMECommit, id: "r2/ed", text: "!", editEpoch: ed2.epoch})
+					if completed != 0 {
+						t.Fatalf("postCommitHideIMECommit triggered Editor.Complete %d times", completed)
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				plat := &pcTestPlatform{commitsOnBlur: true}
+				a := newApp(plat, pcTestFonts(t))
+				a.SetQuitOnLastWindowClosed(false)
+				defer a.shutdown()
+				win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
+					return Div().ID("root").Child(TextField("tf", "init").Height(30))
+				}))
+				defer win.Close()
+				rt := win.rt
+				rt.produceFrame(true)
+				rt.setFocusID("root/tf")
+				tc.run(t, rt)
+			})
+		}
+	})
+
+	t.Run("b3_hide_runs_synchronously_and_direct_commit_keeps_framePhase_idle", func(t *testing.T) {
+		plat := &pcTestPlatform{commitsOnBlur: true}
 		a := newApp(plat, pcTestFonts(t))
 		a.SetQuitOnLastWindowClosed(false)
 		defer a.shutdown()
 
-		pass := 0
-		sawPass1 := ""
+		var events []string
 		var rt *windowRuntime
+		hideInB3 := false
 		win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
-			h := float32(30)
-			if pass == 1 {
-				h = 64
-			}
-			if pass == 2 {
-				if st := rt.states["root/tf"]; st != nil && st.edit != nil {
-					sawPass1 = st.edit.text
-				}
-			}
-			return Div().ID("root").Column().Width(240).Height(160).Child(
-				TextField("tf", "").Height(30),
-				Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(*Cx, Size) {
-					if pass == 1 {
-						pass = 2
-						editScope := rt.enterNativeEdit()
-						rt.textInput("x")
-						rt.finishNativeEdit(editScope)
-						if len(rt.pendingInputs) != 0 {
-							t.Errorf("native IME transaction leaked into pendingInputs: %d", len(rt.pendingInputs))
-						}
+			return Div().ID("root").Child(
+				Div().ID("hover").Width(80).Height(40).OnPointerLeave(func(*Cx) {
+					events = append(events, "leave")
+				}),
+				TextField("tf", "init").Height(30).OnChange(func(*Cx, string) {
+					if hideInB3 {
+						hideInB3 = false
+						events = append(events, "b3:hide")
+						rt.handle.Hide()
+						events = append(events, "b3:after")
 					}
 				}),
 			)
@@ -2303,136 +2478,42 @@ func TestInterPassDeferredIMEAtomicCommit(t *testing.T) {
 		rt = win.rt
 		rt.produceFrame(true)
 
-		rt.setFocusID("root/tf")
-		pass = 1
-		rt.invalidate(rt.root)
-		rt.produceFrame(true)
-
-		if sawPass1 != "" {
-			t.Fatalf("pass 1 observed premature text on controlled field: %q", sawPass1)
+		rt.interact.hover.chain = []string{"root/hover"}
+		rt.framePhase = framePostCommit
+		rt.commitPhase = phaseDraining
+		hideInB3 = true
+		rt.postCommit = append(rt.postCommit, postCommitEvent{
+			kind:   postCommitTextChange,
+			id:     "root/tf",
+			owner:  rt.root,
+			onText: rt.presented.byID.get("root/tf").tf.onChange,
+		})
+		rt.drainPostCommit()
+		rt.framePhase = frameIdle
+		if !slices.Equal(events, []string{"b3:hide", "leave", "b3:after"}) {
+			t.Fatalf("B3 Hide did not run leaves synchronously: %v", events)
 		}
-		rt.produceFrame(true)
-		if got := rt.states["root/tf"].edit.text; got != "" {
-			t.Fatalf("controlled field without onChange did not roll back atomically: %q", got)
+
+		// Direct commit(f) keeps framePhase at frameIdle throughout.
+		rt.hidden = false
+		rt.commit(rt.presented)
+		if rt.framePhase != frameIdle || rt.commitPhase != phaseIdle {
+			t.Fatalf("direct commit mutated phases: framePhase=%d commitPhase=%d", rt.framePhase, rt.commitPhase)
 		}
-	})
 
-	t.Run("dateSegment_atomic_commit_and_id_swap_safe", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			mode string
-		}{
-			{name: "rebuilt_plain_textfield", mode: "same"},
-			{name: "swap_to_div", mode: "swap"},
-			{name: "unmount", mode: "unmount"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				plat := &pcTestPlatform{}
-				a := newApp(plat, pcTestFonts(t))
-				a.SetQuitOnLastWindowClosed(false)
-				defer a.shutdown()
-
-				pass := 0
-				var got []string
-				var rt *windowRuntime
-				win := a.OpenWindow(WindowOptions{Width: 240, Height: 160}, newView(func(*Cx) Element {
-					h := float32(30)
-					if pass == 1 {
-						h = 64
-					}
-					d := Div().ID("root").Column().Width(240).Height(160)
-					switch {
-					case pass >= 2 && tc.mode == "swap":
-						d.Child(Div().ID("seg").Width(80).Height(30))
-					case pass >= 2 && tc.mode == "unmount":
-					default:
-						d.Child(TextField("seg", "12").Height(30))
-					}
-					d.Child(Div().ID("sizer").Width(120).Height(h).OnSizeChange(func(*Cx, Size) {
-						if pass == 1 {
-							pass = 2
-							editScope := rt.enterNativeEdit()
-							rt.textInput("34")
-							rt.replaceText(0, 0, "56")
-							rt.finishNativeEdit(editScope)
-							if len(rt.pendingInputs) != 0 {
-								t.Errorf("native IME transaction leaked into pendingInputs: %d", len(rt.pendingInputs))
-							}
-							if len(got) != 0 {
-								t.Errorf("dateSegment fired synchronously during inter-pass: %v", got)
-							}
-						}
-					}))
-					return d
-				}))
-				defer win.Close()
-				rt = win.rt
-				rt.produceFrame(true)
-
-				rt.setFocusID("root/seg")
-				segNode := rt.presented.byID.get("root/seg")
-				if segNode == nil {
-					t.Fatal("missing seg node")
-				}
-				segNode.attrs = &semAttrs{dateSegment: &dateSegmentInput{
-					text: func(_ *Cx, s string) { got = append(got, s) },
-				}}
-				pass = 1
-				rt.invalidate(rt.root)
-				rt.produceFrame(true)
-
-				if len(got) != 0 {
-					t.Fatalf("%s invoked stale dateSegment closure: %v", tc.name, got)
-				}
+		// runInternalCommit panic clears pendingHostIMEs and postCommit.
+		rt.pendingHostIMEs = []pendingHostIME{{id: "root/wv", ev: platform.HostIMEEvent{Kind: platform.HostIMEPreedit}}}
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			rt.runInternalCommit(nil, func() {
+				rt.enqueuePostCommitError(errors.New("drop"))
+				panic("internal boom")
 			})
-		}
-
-		// Live dateSegment preserved on a non-commit repaint exit invokes the latest node's callback.
-		plat := &pcTestPlatform{}
-		a := newApp(plat, pcTestFonts(t))
-		a.SetQuitOnLastWindowClosed(false)
-		defer a.shutdown()
-
-		var got []string
-		geomFire := false
-		var rt *windowRuntime
-		win := a.OpenWindow(WindowOptions{
-			Width:  240,
-			Height: 160,
-			OnGeometryChange: func(*Cx) {
-				if geomFire {
-					geomFire = false
-					editScope := rt.enterNativeEdit()
-					rt.textInput("12")
-					rt.replaceText(0, 0, "34")
-					rt.finishNativeEdit(editScope)
-					if len(rt.pendingInputs) != 0 {
-						t.Errorf("native IME transaction leaked into pendingInputs: %d", len(rt.pendingInputs))
-					}
-					if len(got) != 0 {
-						t.Errorf("dateSegment fired synchronously on geometry change: %v", got)
-					}
-				}
-			},
-		}, newView(func(*Cx) Element {
-			return Div().ID("root").Child(TextField("seg", "00").Height(30))
-		}))
-		defer win.Close()
-		rt = win.rt
-		rt.produceFrame(true)
-
-		rt.setFocusID("root/seg")
-		rt.presented.byID.get("root/seg").attrs = &semAttrs{dateSegment: &dateSegmentInput{
-			text: func(_ *Cx, s string) { got = append(got, s) },
-		}}
-		geomFire = true
-		rt.geometryDirty = true
-		rt.needsFrame = true
-		rt.repaint = true
-		rt.produceFrame(true)
-
-		if !slices.Equal(got, []string{"12", "34"}) {
-			t.Fatalf("live dateSegment deferred callbacks = %v, want [12 34]", got)
+		}()
+		if rec != "internal boom" || len(rt.pendingHostIMEs) != 0 || len(rt.postCommit) != 0 || rt.commitPhase != phaseIdle {
+			t.Fatalf("runInternalCommit panic leaked state: rec=%v hostIME=%d postCommit=%d phase=%d",
+				rec, len(rt.pendingHostIMEs), len(rt.postCommit), rt.commitPhase)
 		}
 	})
 }

@@ -30,7 +30,7 @@ func (w *windowRuntime) commitPhaseKind() uint8 {
 // is currently active on this window. Callers must defer side effects into
 // the active post-commit batch instead of starting a nested internal commit.
 func (w *windowRuntime) inFrameOrCommit() bool {
-	return w != nil && (w.producingFrame || w.commitPhase != phaseIdle)
+	return w != nil && (w.inProduceFrame() || w.commitPhase != phaseIdle)
 }
 
 func (w *windowRuntime) setCommitPhase(p uint8) {
@@ -82,25 +82,8 @@ const (
 	postCommitImageCallback
 	postCommitVectorIconCallback
 	postCommitWebViewLoad
-	postCommitDeferredIME
+	postCommitHideIMECommit
 )
-
-type deferredIMEOp uint8
-
-const (
-	deferredIMEText deferredIMEOp = iota + 1
-	deferredIMEReplace
-	deferredIMELeave
-)
-
-type deferredIMEAction struct {
-	id      string
-	text    string
-	start   int
-	end     int
-	op      deferredIMEOp
-	settled bool
-}
 
 type postCommitLeaveSource uint8
 
@@ -113,43 +96,43 @@ const (
 )
 
 type postCommitEvent struct {
-	kind        postCommitKind
-	dir         LayoutDirection
-	clearBusy   bool
-	afterEvent  bool
-	leaveSource postCommitLeaveSource
-	id          string
-	text        string
-	owner       View
-	th          *Theme
-	err         error
-	layer       *node
-	cancelState *elemState
-	frozen      *frozenDragEnd
-	dragLeave   *frozenDragLeave
-	deferredIME *deferredIMEAction
-	ed          *editState
-	onSimple    func(*Cx)
-	onBlur      func(*Cx) bool
-	onNumber    func(*Cx, float64)
-	onText      func(*Cx, string)
-	onDrag      func(*Cx, DragEvent)
-	onScroll    func(*Cx, ScrollInfo)
-	onSize      func(*Cx, Size)
-	onImageLoad func(*Cx, ImageLoad)
-	onErr       func(*Cx, error)
-	onWebLoad   func(*Context, WebLoad)
-	numberVal   float64
-	drag        DragEvent
-	scroll      ScrollInfo
-	size        Size
-	imageLoad   ImageLoad
-	webLoad     WebLoad
-	editEpoch   uint64
-	textRev     uint64
-	reqSeq      uint64
-	frameGen    uint64
-	caret       int
+	kind          postCommitKind
+	dir           LayoutDirection
+	clearBusy     bool
+	afterEvent    bool
+	isDateSegment bool
+	leaveSource   postCommitLeaveSource
+	id            string
+	text          string
+	owner         View
+	th            *Theme
+	err           error
+	layer         *node
+	cancelState   *elemState
+	frozen        *frozenDragEnd
+	dragLeave     *frozenDragLeave
+	ed            *editState
+	onSimple      func(*Cx)
+	onBlur        func(*Cx) bool
+	onNumber      func(*Cx, float64)
+	onText        func(*Cx, string)
+	onDrag        func(*Cx, DragEvent)
+	onScroll      func(*Cx, ScrollInfo)
+	onSize        func(*Cx, Size)
+	onImageLoad   func(*Cx, ImageLoad)
+	onErr         func(*Cx, error)
+	onWebLoad     func(*Context, WebLoad)
+	numberVal     float64
+	drag          DragEvent
+	scroll        ScrollInfo
+	size          Size
+	imageLoad     ImageLoad
+	webLoad       WebLoad
+	editEpoch     uint64
+	textRev       uint64
+	reqSeq        uint64
+	frameGen      uint64
+	caret         int
 }
 
 // enqueuePostCommitError appends err to the window's active post-commit batch
@@ -223,12 +206,29 @@ func (w *windowRuntime) drainPostCommit() {
 	}
 }
 
-func (w *windowRuntime) enqueueDeferredIME(act deferredIMEAction) {
-	copyAct := act
+func (w *windowRuntime) enqueueHideIMECommit(fn *node, s string) {
+	if w.composing {
+		w.clearComposition()
+		w.markDirty()
+	}
+	if fn.attrs != nil && fn.attrs.dateSegment != nil {
+		w.postCommit = append(w.postCommit, postCommitEvent{
+			kind:          postCommitHideIMECommit,
+			id:            fn.id,
+			text:          s,
+			isDateSegment: true,
+		})
+		return
+	}
+	ed := w.fieldEdit(fn)
+	if ed == nil || (sanitizeFor(fn, s) == "" && !ed.hasSelection()) {
+		return
+	}
 	w.postCommit = append(w.postCommit, postCommitEvent{
-		kind:        postCommitDeferredIME,
-		id:          act.id,
-		deferredIME: &copyAct,
+		kind:      postCommitHideIMECommit,
+		id:        fn.id,
+		text:      s,
+		editEpoch: ed.epoch,
 	})
 }
 
@@ -248,8 +248,8 @@ func (w *windowRuntime) discardQueuedPostCommit() {
 }
 
 // resolveWaitersAtFrameExit resolves waiters from produceFrame/commit exit
-// checkpoints after effects drain and FitHeight settles, allowing the caller's
-// own producingFrame flag while keeping all other stability gates active.
+// checkpoints after effects drain and FitHeight settles, allowing framePostCommit
+// while keeping all other stability gates active.
 func (w *windowRuntime) resolveWaitersAtFrameExit() {
 	w.drainWaiters(true, false)
 }
@@ -324,11 +324,11 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		}
 
 	case postCommitEditorComplete:
-		if w.closed || w.composing || w.focus != ev.id {
+		if w.focus != ev.id || w.isModalBlocked() || w.presented == nil {
 			return
 		}
 		n := w.focusedNode()
-		if !isEditor(n) || n.disabled || n.tf.editor.complete == nil {
+		if !w.canComplete(n) || w.presented.blocked(n) {
 			return
 		}
 		st := w.states[ev.id]
@@ -358,8 +358,8 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		}
 		w.dispatchFrozenDragLeave(ev.dragLeave)
 
-	case postCommitDeferredIME:
-		w.dispatchPostCommitDeferredIME(ev)
+	case postCommitHideIMECommit:
+		w.dispatchPostCommitHideIMECommit(ev)
 
 	case postCommitScroll:
 		if ev.onScroll != nil {
@@ -445,86 +445,36 @@ func (w *windowRuntime) withTempCancelState(id string, st *elemState, fn func())
 	fn()
 }
 
-func (w *windowRuntime) dispatchPostCommitDeferredIME(ev postCommitEvent) {
-	act := ev.deferredIME
-	if act == nil || w.closed || w.presented == nil {
+func (w *windowRuntime) dispatchPostCommitHideIMECommit(ev postCommitEvent) {
+	if w.closed || w.presented == nil || w.frozenTrayPanel() || w.isModalBlocked() {
 		return
 	}
-	if !act.settled && (w.focus != act.id || w.hidden || w.frozenTrayPanel() || w.isModalBlocked()) {
+	n := w.presented.byID.get(ev.id)
+	if n == nil || n.kind != kindTextField || n.disabled || n.tf.readOnly || n.isHidden() || w.presented.blocked(n) {
 		return
 	}
-	n := w.presented.byID.get(act.id)
-	if n == nil || n.kind != kindTextField || n.disabled || n.tf.readOnly {
+	hasDateSegment := n.attrs != nil && n.attrs.dateSegment != nil
+	if hasDateSegment != ev.isDateSegment {
 		return
 	}
-	switch act.op {
-	case deferredIMELeave:
-		if ed := w.fieldEdit(n); ed != nil {
-			ed.record(editTyping)
-			ed.insert(sanitizeFor(n, act.text))
-			w.fieldChanged(n, ed)
-		}
-	case deferredIMEReplace:
-		w.applyDeferredIMEReplace(n, act)
-	default:
-		w.applyDeferredIMEText(n, act)
-	}
-}
-
-func (w *windowRuntime) applyDeferredIMEText(n *node, act *deferredIMEAction) {
-	if a := n.attrs; a != nil && a.dateSegment != nil {
-		if a.dateSegment.text != nil {
-			a.dateSegment.text(w.nodeContext(n), act.text)
+	if ev.isDateSegment {
+		if n.attrs.dateSegment.text != nil {
+			n.attrs.dateSegment.text(w.nodeContext(n), ev.text)
 			w.afterHandler(n.owner, causeEvent, n.id)
 		}
 		return
 	}
 	ed := w.fieldEdit(n)
-	if ed == nil {
+	if ed == nil || ed.epoch != ev.editEpoch {
 		return
 	}
-	s := sanitizeFor(n, act.text)
+	s := sanitizeFor(n, ev.text)
 	if s == "" && !ed.hasSelection() {
 		return
 	}
-	prev := ed.text
 	ed.record(editTyping)
 	ed.insert(s)
 	w.fieldChanged(n, ed)
-	if isEditor(n) && ed.text != prev {
-		w.requestCompletion(n, ed, TriggerTyping)
-	}
-}
-
-func (w *windowRuntime) applyDeferredIMEReplace(n *node, act *deferredIMEAction) {
-	if w.composing {
-		return
-	}
-	ed := w.fieldEdit(n)
-	if ed == nil {
-		return
-	}
-	t := ed.text
-	if act.start < 0 || act.end < act.start || act.end > len(t) ||
-		runeFloor(t, act.start) != act.start || runeFloor(t, act.end) != act.end {
-		return
-	}
-	if a := n.attrs; a != nil && a.dateSegment != nil {
-		if a.dateSegment.text != nil {
-			a.dateSegment.text(w.nodeContext(n), act.text)
-			w.afterHandler(n.owner, causeEvent, n.id)
-		}
-		return
-	}
-	s := sanitizeFor(n, act.text)
-	if t[act.start:act.end] == s {
-		return
-	}
-	ed.replaceRange(editTyping, act.start, act.end, s)
-	w.fieldChanged(n, ed)
-	if isEditor(n) && ed.text != t {
-		w.requestCompletion(n, ed, TriggerTyping)
-	}
 }
 
 func (w *windowRuntime) dispatchPostCommitTextChange(ev postCommitEvent) {

@@ -500,19 +500,11 @@ type pendingHostIME struct {
 }
 
 func (w *windowRuntime) endHostComposition(id string) {
-	w.endHostCompositionTo(id, nil)
-}
-
-func (w *windowRuntime) endHostCompositionTo(id string, hostIMEs *[]pendingHostIME) {
 	st := w.hosts[id]
 	if id == "" || !w.composing || st == nil || w.closedHosts[id] || !w.hostIsComposited(platform.HostWebView) {
 		return
 	}
 	ev := platform.HostIMEEvent{Kind: platform.HostIMEPreedit}
-	if hostIMEs != nil {
-		*hostIMEs = append(*hostIMEs, pendingHostIME{id: id, st: st, ev: ev})
-		return
-	}
 	if w.deferHostIME() {
 		w.stashHostIME(id, ev)
 		return
@@ -1013,7 +1005,6 @@ type hostCommitPlan struct {
 	hasRecreated bool
 	releases     []hostReleasePlan
 	leaves       []pendingHostLeave
-	imes         []pendingHostIME
 	oldReplies   []pendingHostReply
 	otherReplies []pendingHostReply
 	navigations  []pendingHostNavigation
@@ -1022,7 +1013,7 @@ type hostCommitPlan struct {
 
 func (p hostCommitPlan) hasWork() bool {
 	return p.hasRecreated || len(p.specs) > 0 || len(p.releases) > 0 || len(p.leaves) > 0 ||
-		len(p.imes) > 0 || len(p.oldReplies) > 0 || len(p.otherReplies) > 0 || len(p.navigations) > 0
+		len(p.oldReplies) > 0 || len(p.otherReplies) > 0 || len(p.navigations) > 0
 }
 
 func (w *windowRuntime) hostInstanceLive(id string, st *hostState) bool {
@@ -1247,19 +1238,22 @@ func (w *windowRuntime) liveHostSpecs(specs []platform.HostSpec) []platform.Host
 // executeHostCommitPlan runs outbound host operations strictly after logical
 // publication (publishVersions), re-verifying !w.closed && w.hosts != nil and
 // host identity after every reentrant platform/policy call.
-// Order: releases -> leaves -> imes -> oldReplies -> syncHosts(without) ->
-// syncHosts(specs) -> otherReplies -> policy checks / navigations / reloads.
+// Order: releases -> leaves -> pendingHostIMEs -> oldReplies ->
+// syncHosts(without) -> syncHosts(specs) -> otherReplies -> policy checks /
+// navigations / reloads.
 func (w *windowRuntime) executeHostCommitPlan(f *frame, plan hostCommitPlan) {
 	if plan.finishEvals != nil {
 		defer plan.finishEvals()
 	}
 	if w.closed || w.hosts == nil {
+		w.clearPendingHostIMEs()
 		return
 	}
 	if !w.executeHostReleasesAndLeaves(plan.releases, plan.leaves) {
+		w.clearPendingHostIMEs()
 		return
 	}
-	if !w.executeHostIMEs(plan.imes) {
+	if !w.flushPendingHostIMEs() {
 		return
 	}
 	// (a) Old-host pending cancel replies (still bound to the old *hostState) -> recreated syncHosts(without).
@@ -1342,11 +1336,16 @@ func (w *windowRuntime) clearPendingHostIMEs() {
 	}
 }
 
-func (w *windowRuntime) flushPendingHostIMEs() {
-	for len(w.pendingHostIMEs) > 0 {
+const maxHostIMEFlushPasses = 16
+
+func (w *windowRuntime) flushPendingHostIMEs() bool {
+	for range maxHostIMEFlushPasses {
+		if len(w.pendingHostIMEs) == 0 {
+			return !w.closed && w.hosts != nil
+		}
 		if w.closed || w.hosts == nil || w.plat == nil {
 			w.clearPendingHostIMEs()
-			return
+			return false
 		}
 		imes := w.pendingHostIMEs
 		w.pendingHostIMEs = nil
@@ -1354,9 +1353,11 @@ func (w *windowRuntime) flushPendingHostIMEs() {
 		clear(imes)
 		if !ok {
 			w.clearPendingHostIMEs()
-			return
+			return false
 		}
 	}
+	w.clearPendingHostIMEs()
+	return !w.closed && w.hosts != nil
 }
 
 func (w *windowRuntime) executeHostIMEs(imes []pendingHostIME) bool {

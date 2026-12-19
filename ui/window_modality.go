@@ -1057,7 +1057,7 @@ func (w *windowRuntime) prepareHideSelf() (uint64, bool) {
 	w.invalidatePendingInputsForHide()
 	hideGen := w.hideGeneration
 	plan := w.retireAllInternal(retireHide)
-	if w.producingFrame || w.commitPhaseKind() == phaseInternal {
+	if w.inInternalOrPreCommit() {
 		// Defer hide leaves to the enclosing frame exit or commit boundary 3
 		// so inter-pass callbacks never re-enter user handlers synchronously.
 		w.applyTeardownPaintOnly(&plan)

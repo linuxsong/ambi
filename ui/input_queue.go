@@ -31,6 +31,9 @@ const (
 	pendingInputPointerCancel
 	pendingInputScroll
 	pendingInputText
+	pendingInputPreedit
+	pendingInputReplaceText
+	pendingInputSelectText
 	pendingInputExternalDragLeave
 )
 
@@ -40,6 +43,8 @@ type pendingInput struct {
 	pointer  platform.PointerEvent
 	scroll   platform.ScrollEvent
 	text     string
+	start    int // byte offset or selection start (caret for preedit)
+	end      int
 	extLeave *frozenDragLeave
 }
 
@@ -67,12 +72,45 @@ func buttonBitMask(btn platform.MouseButton) uint8 {
 func (w *windowRuntime) canAcceptSyncInput() bool {
 	return w != nil &&
 		!w.inInputDispatch() &&
-		!w.producingFrame &&
+		!w.inProduceFrame() &&
 		!w.building &&
 		w.commitPhase == phaseIdle &&
 		w.inputExitPhase == inputExitIdle &&
 		len(w.pendingInputs) == 0 &&
 		!w.hasPrioritySafeExitInterrupt()
+}
+
+func (w *windowRuntime) canAcceptSyncText() bool {
+	if w.canAcceptSyncInput() {
+		return true
+	}
+	if w.inInternalOrPreCommit() {
+		return w.committingCompositionDepth > 0
+	}
+	return w.inNativeIMETransaction()
+}
+
+func (w *windowRuntime) hasPendingIMEInput() bool {
+	for i := range w.pendingInputs {
+		switch w.pendingInputs[i].kind {
+		case pendingInputText, pendingInputPreedit, pendingInputReplaceText, pendingInputSelectText:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+func (w *windowRuntime) canEnqueuePendingInput() bool {
+	return w != nil && !w.isClosingOrClosed() && !w.hidden && !w.frozenTrayPanel() && !w.isModalBlocked()
+}
+
+func (w *windowRuntime) canRunSafeExitStep() bool {
+	return !w.closed && !w.inProduceFrame() && !w.building && w.commitPhase == phaseIdle
+}
+
+func (w *windowRuntime) canReplayPendingInput(hideGen uint64) bool {
+	return w.presented != nil && !w.hidden && !w.frozenTrayPanel() && hideGen == w.hideGeneration && !w.isModalBlocked()
 }
 
 func (w *windowRuntime) hasPrioritySafeExitInterrupt() bool {
@@ -94,7 +132,7 @@ func (w *windowRuntime) canDrainPendingInputsNow() bool {
 	return w != nil &&
 		!w.closed &&
 		!w.inInputDispatch() &&
-		!w.producingFrame &&
+		!w.inProduceFrame() &&
 		!w.building &&
 		w.commitPhase == phaseIdle &&
 		w.inputExitPhase == inputExitIdle
@@ -266,7 +304,7 @@ func (w *windowRuntime) enqueuePendingInput(item pendingInput, label string) {
 }
 
 func (w *windowRuntime) enqueuePendingPointer(e platform.PointerEvent) {
-	if w == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() {
+	if !w.canEnqueuePendingInput() {
 		return
 	}
 	w.enqueuePendingInput(pendingInput{
@@ -277,7 +315,7 @@ func (w *windowRuntime) enqueuePendingPointer(e platform.PointerEvent) {
 }
 
 func (w *windowRuntime) enqueuePendingScroll(e platform.ScrollEvent) {
-	if w == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() {
+	if !w.canEnqueuePendingInput() {
 		return
 	}
 	w.enqueuePendingInput(pendingInput{
@@ -288,7 +326,7 @@ func (w *windowRuntime) enqueuePendingScroll(e platform.ScrollEvent) {
 }
 
 func (w *windowRuntime) enqueuePendingText(s string) {
-	if w == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.isModalBlocked() {
+	if !w.canEnqueuePendingInput() {
 		return
 	}
 	w.enqueuePendingInput(pendingInput{
@@ -296,6 +334,43 @@ func (w *windowRuntime) enqueuePendingText(s string) {
 		hideGen: w.hideGeneration,
 		text:    s,
 	}, "text input")
+}
+
+func (w *windowRuntime) enqueuePendingPreedit(s string, caret int) {
+	if !w.canEnqueuePendingInput() {
+		return
+	}
+	w.enqueuePendingInput(pendingInput{
+		kind:    pendingInputPreedit,
+		hideGen: w.hideGeneration,
+		text:    s,
+		start:   caret,
+	}, "preedit input")
+}
+
+func (w *windowRuntime) enqueuePendingReplaceText(start, end int, s string) {
+	if !w.canEnqueuePendingInput() {
+		return
+	}
+	w.enqueuePendingInput(pendingInput{
+		kind:    pendingInputReplaceText,
+		hideGen: w.hideGeneration,
+		text:    s,
+		start:   start,
+		end:     end,
+	}, "replace text input")
+}
+
+func (w *windowRuntime) enqueuePendingSelectText(start, end int) {
+	if !w.canEnqueuePendingInput() {
+		return
+	}
+	w.enqueuePendingInput(pendingInput{
+		kind:    pendingInputSelectText,
+		hideGen: w.hideGeneration,
+		start:   start,
+		end:     end,
+	}, "select text input")
 }
 
 func (w *windowRuntime) overflowPendingInputs(incoming string) {
@@ -484,12 +559,11 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() bool {
 	ranAny := false
 	for range 8 {
 		progressed := false
-		if p := w.trayPanel; p != nil && !p.destroyed && p.pendingClose != nil &&
-			!w.closed && !w.producingFrame && !w.building && w.commitPhase == phaseIdle {
+		if p := w.trayPanel; p != nil && !p.destroyed && p.pendingClose != nil && w.canRunSafeExitStep() {
 			w.drainPendingTrayCloses()
 			progressed = true
 		}
-		if p := w.trayPanel; p != nil && !p.destroyed && !w.closed && !w.producingFrame && !w.building && w.commitPhase == phaseIdle {
+		if p := w.trayPanel; p != nil && !p.destroyed && w.canRunSafeExitStep() {
 			switch p.showPhase {
 			case trayShowPendingOpen:
 				anchor := p.fitAnchor
@@ -506,7 +580,7 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() bool {
 				}
 			}
 		}
-		if w.pendingModalDismiss && !w.closed && !w.producingFrame && !w.building && w.commitPhase == phaseIdle && !w.frozenTrayPanel() {
+		if w.pendingModalDismiss && w.canRunSafeExitStep() && !w.frozenTrayPanel() {
 			w.pendingModalDismiss = false
 			w.convergeModalDismiss()
 			progressed = true
@@ -533,7 +607,7 @@ func (w *windowRuntime) drainPendingInputsAtSafeExit() {
 			w.dropPendingInputs()
 			break
 		}
-		if w.producingFrame || w.building || w.commitPhase != phaseIdle {
+		if w.inProduceFrame() || w.building || w.commitPhase != phaseIdle {
 			break
 		}
 		if replayed >= maxPendingInputsPerTurn {
@@ -580,7 +654,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		w.finishInputDispatch(scope)
 		return true
 	case pendingInputPointer:
-		if w.presented == nil || w.hidden || w.frozenTrayPanel() || item.hideGen != w.hideGeneration || w.isModalBlocked() {
+		if !w.canReplayPendingInput(item.hideGen) {
 			return false
 		}
 		in := w.metricInputBegin(pointerInputDiscrete(item.pointer), item.pointer.Time)
@@ -603,7 +677,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		w.finishInputDispatch(scope)
 		return true
 	case pendingInputText:
-		if w.presented == nil || w.hidden || w.frozenTrayPanel() || item.hideGen != w.hideGeneration || w.isModalBlocked() {
+		if !w.canReplayPendingInput(item.hideGen) {
 			return false
 		}
 		in := w.metricTextInputBegin()
@@ -611,6 +685,48 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 		defer w.abortInputDispatch(scope)
 		w.textInputBody(item.text)
 		w.metricInputEnd(in)
+		w.finishInputDispatch(scope)
+		return true
+	case pendingInputPreedit:
+		if !w.canReplayPendingInput(item.hideGen) {
+			return false
+		}
+		in := w.metricTextInputBegin()
+		scope := w.enterIMEInputDispatch()
+		defer w.abortInputDispatch(scope)
+		editScope := w.enterNativeEdit()
+		defer w.abortNativeEdit(editScope)
+		w.preeditInputBody(item.text, item.start)
+		w.metricInputEnd(in)
+		w.finishNativeEdit(editScope)
+		w.finishInputDispatch(scope)
+		return true
+	case pendingInputReplaceText:
+		if !w.canReplayPendingInput(item.hideGen) {
+			return false
+		}
+		in := w.metricTextInputBegin()
+		scope := w.enterInputDispatch(false)
+		defer w.abortInputDispatch(scope)
+		editScope := w.enterNativeEdit()
+		defer w.abortNativeEdit(editScope)
+		w.replaceTextBody(item.start, item.end, item.text)
+		w.metricInputEnd(in)
+		w.finishNativeEdit(editScope)
+		w.finishInputDispatch(scope)
+		return true
+	case pendingInputSelectText:
+		if !w.canReplayPendingInput(item.hideGen) {
+			return false
+		}
+		in := w.metricTextInputBegin()
+		scope := w.enterInputDispatch(false)
+		defer w.abortInputDispatch(scope)
+		editScope := w.enterNativeEdit()
+		defer w.abortNativeEdit(editScope)
+		w.selectTextBody(item.start, item.end)
+		w.metricInputEnd(in)
+		w.finishNativeEdit(editScope)
 		w.finishInputDispatch(scope)
 		return true
 	}

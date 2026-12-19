@@ -44,7 +44,7 @@ func (h *platformHandler) Frame(info platform.FrameInfo) {
 	if w.frozenTrayPanel() {
 		return
 	}
-	if w.producingFrame {
+	if w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
 		}
@@ -107,7 +107,7 @@ func (w *windowRuntime) stabilizeDerivedForFrame() {
 func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	w := h.rt()
 	w.clearIdleIMEPending()
-	if w.inInputDispatch() || w.producingFrame {
+	if w.inInputDispatch() || w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
 		}
@@ -127,7 +127,7 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	w.app.reconcileAnimatedWakes()
 	w.stabilizeDerivedForFrame()
 	w.metricDerivedSettled()
-	if w.inInputDispatch() || w.producingFrame {
+	if w.inInputDispatch() || w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
 		}
@@ -174,7 +174,7 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	} else if frameMetricsEnabled {
 		w.metricNoteResubmit(w.presented.gen)
 	}
-	if w.inInputDispatch() || w.producingFrame {
+	if w.inInputDispatch() || w.inProduceFrame() {
 		if info.ContentLost {
 			w.visualStale = true
 		}
@@ -398,7 +398,7 @@ func (h *platformHandler) Text(s string) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	if !w.canAcceptSyncInput() && !w.inNativeIMETransaction() {
+	if !w.canAcceptSyncText() {
 		w.enqueuePendingText(s)
 		return
 	}

@@ -220,6 +220,10 @@ func (w *windowRuntime) replaceText(start, end int, s string) {
 	if w.isClosingOrClosed() {
 		return
 	}
+	if w.inInternalOrPreCommit() && w.committingCompositionDepth == 0 {
+		w.enqueuePendingReplaceText(start, end, s)
+		return
+	}
 	scope := w.enterInputDispatch(false)
 	defer w.abortInputDispatch(scope)
 	editScope := w.enterNativeEdit()
@@ -237,17 +241,6 @@ func (w *windowRuntime) replaceTextBody(start, end int, s string) {
 	}
 	t := ed.text
 	if start < 0 || end < start || end > len(t) || runeFloor(t, start) != start || runeFloor(t, end) != end {
-		return
-	}
-	if w.inInterPass() {
-		w.enqueueDeferredIME(deferredIMEAction{
-			id:      n.id,
-			text:    s,
-			start:   start,
-			end:     end,
-			op:      deferredIMEReplace,
-			settled: w.committingCompositionDepth > 0,
-		})
 		return
 	}
 	if a := n.attrs; a != nil && a.dateSegment != nil {
@@ -271,6 +264,10 @@ func (w *windowRuntime) replaceTextBody(start, end int, s string) {
 // end.
 func (w *windowRuntime) selectText(start, end int) {
 	if w.isClosingOrClosed() {
+		return
+	}
+	if w.inInternalOrPreCommit() && w.committingCompositionDepth == 0 {
+		w.enqueuePendingSelectText(start, end)
 		return
 	}
 	scope := w.enterInputDispatch(false)

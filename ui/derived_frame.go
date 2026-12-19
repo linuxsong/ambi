@@ -44,7 +44,7 @@ func (w *windowRuntime) stabilizeDerived() {
 		// still inside frame production or commit/drain phases; their
 		// own exit checkpoints settle waiters once complete.
 		w.app.eachRuntime(func(win *windowRuntime) {
-			if win.closed || (!win.producingFrame && win.commitPhase == phaseIdle && len(win.postCommit) == 0) {
+			if win.closed || (!win.inProduceFrame() && win.commitPhase == phaseIdle && len(win.postCommit) == 0 && len(win.pendingHostIMEs) == 0) {
 				win.resolveWaiters()
 			}
 		})

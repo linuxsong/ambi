@@ -68,20 +68,27 @@ func (w *windowRuntime) runInternalCommit(runSafeExit func() bool, fn func()) {
 	drained, finished := false, false
 	defer func() {
 		if !drained {
+			w.clearPendingHostIMEs()
 			w.finishDrainPostCommit(0)
 		}
-		if !finished && !w.inInputDispatch() && !w.producingFrame && !w.building && w.inputExitPhase == inputExitIdle {
+		if !finished && !w.inInputDispatch() && !w.inProduceFrame() && !w.building && w.inputExitPhase == inputExitIdle {
 			w.clearDeferredSafeExitState()
 		}
 	}()
 	fn()
+	w.setCommitPhase(phaseDraining)
+	if w.closed {
+		w.clearPendingHostIMEs()
+	} else {
+		w.flushPendingHostIMEs()
+	}
 	drained = true
 	w.drainPostCommit()
 	finished = true
 	if runSafeExit != nil && !runSafeExit() {
 		return
 	}
-	if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
+	if !w.inInputDispatch() && !w.inProduceFrame() && !w.building && !w.closed && w.hasPendingSafeExitWork() {
 		w.runInputSafeExit()
 	} else if len(w.waiters) != 0 {
 		w.resolveWaiters()

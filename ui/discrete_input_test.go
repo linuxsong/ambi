@@ -562,12 +562,12 @@ func TestDiscreteInputFlushConditionsAndGuards(t *testing.T) {
 				}
 				w.composing = false
 
-				w.producingFrame = true
+				w.framePhase = framePreCommit
 				sendDiscreteKey(w, "c", 0, false)
 				if w.presented.gen != genBefore {
 					t.Fatalf("producingFrame guard failed: gen %d -> %d", genBefore, w.presented.gen)
 				}
-				w.producingFrame = false
+				w.framePhase = frameIdle
 
 				savedTray := w.trayPanel
 				savedHidden := w.hidden

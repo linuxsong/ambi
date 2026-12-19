@@ -121,7 +121,10 @@ func (w *windowRuntime) stableWith(allowProducing bool) bool {
 	if w.closed {
 		return true
 	}
-	if !allowProducing && w.producingFrame {
+	if !allowProducing && w.inProduceFrame() {
+		return false
+	}
+	if allowProducing && w.framePhase != frameIdle && w.framePhase != framePostCommit {
 		return false
 	}
 	return !w.waiterGated() &&
@@ -130,7 +133,8 @@ func (w *windowRuntime) stableWith(allowProducing bool) bool {
 		!w.building &&
 		w.interPass == nil &&
 		len(w.postCommit) == 0 &&
-		((!w.producingFrame && w.frozenTrayPanel()) ||
+		len(w.pendingHostIMEs) == 0 &&
+		((!w.inProduceFrame() && w.frozenTrayPanel()) ||
 			!w.app.values.hasPendingDerived() &&
 				(!w.needsFrame || w.animOnly))
 }
@@ -148,13 +152,17 @@ func (w *windowRuntime) waitersReady(allowProducing bool) bool {
 	if w.closed {
 		return true
 	}
-	if !allowProducing && w.producingFrame {
+	if !allowProducing && w.inProduceFrame() {
+		return false
+	}
+	if allowProducing && w.framePhase != frameIdle && w.framePhase != framePostCommit {
 		return false
 	}
 	return w.commitPhase == phaseIdle &&
 		!w.building &&
 		w.interPass == nil &&
-		len(w.postCommit) == 0
+		len(w.postCommit) == 0 &&
+		len(w.pendingHostIMEs) == 0
 }
 
 func (wt *waiter) stopResolved() {

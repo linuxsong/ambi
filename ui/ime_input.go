@@ -39,11 +39,7 @@ func (w *windowRuntime) leaveDateSegmentTo(n *node, next string, dst *[]postComm
 }
 
 func (w *windowRuntime) deferHostIME() bool {
-	return w.producingFrame || w.commitPhaseKind() == phaseInternal
-}
-
-func (w *windowRuntime) inInterPass() bool {
-	return w.producingFrame && w.commitPhaseKind() != phaseInternal
+	return w.inPreCommitFrame() || w.commitPhaseKind() == phaseInternal
 }
 
 func (w *windowRuntime) stashHostIME(id string, ev platform.HostIMEEvent) {
@@ -57,7 +53,7 @@ func (w *windowRuntime) textInput(s string) {
 	if w.isClosingOrClosed() {
 		return
 	}
-	if !w.canAcceptSyncInput() && !w.inNativeIMETransaction() {
+	if !w.canAcceptSyncText() {
 		w.enqueuePendingText(s)
 		return
 	}
@@ -92,41 +88,11 @@ func (w *windowRuntime) textInputBody(s string) {
 	if fn == nil || fn.kind != kindTextField || fn.disabled || fn.tf.readOnly {
 		return
 	}
-	if w.inInterPass() {
-		if w.composing {
-			w.clearComposition()
-			w.markDirty()
-		}
-		if fn.attrs == nil || fn.attrs.dateSegment == nil {
-			ed := w.fieldEdit(fn)
-			if ed == nil || (sanitizeFor(fn, s) == "" && !ed.hasSelection()) {
-				return
-			}
-		}
-		w.enqueueDeferredIME(deferredIMEAction{
-			id:      fn.id,
-			text:    s,
-			op:      deferredIMEText,
-			settled: w.committingCompositionDepth > 0,
-		})
+	if w.inInternalOrPreCommit() {
+		w.enqueueHideIMECommit(fn, s)
 		return
 	}
 	if a := fn.attrs; a != nil && a.dateSegment != nil {
-		if w.commitPhaseKind() == phaseInternal {
-			if a.dateSegment.text != nil {
-				textFn, textArg := a.dateSegment.text, s
-				w.postCommit = append(w.postCommit, postCommitEvent{
-					kind:       postCommitDateChange,
-					id:         fn.id,
-					owner:      fn.owner,
-					dir:        fn.ts.layoutDirection,
-					th:         w.nodeTheme(fn),
-					afterEvent: true,
-					onSimple:   func(cx *Cx) { textFn(cx, textArg) },
-				})
-			}
-			return
-		}
 		a.dateSegment.text(w.nodeContext(fn), s)
 		w.afterHandler(fn.owner, causeEvent, fn.id)
 		return
@@ -142,10 +108,6 @@ func (w *windowRuntime) textInputBody(s string) {
 	prev := ed.text
 	ed.record(editTyping)
 	ed.insert(s)
-	if w.commitPhaseKind() == phaseInternal {
-		w.fieldChangedTo(fn, ed, &w.postCommit)
-		return
-	}
 	w.fieldChanged(fn, ed)
 	if isEditor(fn) && ed.text != prev {
 		w.requestCompletion(fn, ed, TriggerTyping)
@@ -157,6 +119,10 @@ func (w *windowRuntime) textInputBody(s string) {
 // programmatically. The bound value only changes when text is committed.
 func (w *windowRuntime) preeditInput(s string, caret int) {
 	if w.isClosingOrClosed() {
+		return
+	}
+	if w.inInternalOrPreCommit() && w.committingCompositionDepth == 0 && (s != "" || w.hasPendingIMEInput()) {
+		w.enqueuePendingPreedit(s, caret)
 		return
 	}
 	scope := w.enterIMEInputDispatch()
@@ -246,10 +212,6 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 // input method when the focused field changes. Programmatic focus moves
 // stay blocked.
 func (w *windowRuntime) leavePreedit(id string) {
-	w.leavePreeditTo(id, nil)
-}
-
-func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 	if !w.composing || id == w.focus {
 		return
 	}
@@ -261,11 +223,7 @@ func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 		if pre != "" && w.plat != nil && w.plat.CommitsCompositionOnBlur() {
 			ev = platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: pre}
 		}
-		if hostIMEs != nil {
-			if st := w.hosts[fn.id]; st != nil {
-				*hostIMEs = append(*hostIMEs, pendingHostIME{id: fn.id, st: st, ev: ev})
-			}
-		} else if w.deferHostIME() {
+		if w.deferHostIME() {
 			w.stashHostIME(fn.id, ev)
 		} else {
 			fwd.HostIME(fn.id, ev)
@@ -278,26 +236,24 @@ func (w *windowRuntime) leavePreeditTo(id string, hostIMEs *[]pendingHostIME) {
 	if pre == "" || fn == nil || fn.kind != kindTextField || fn.disabled || w.plat == nil || !w.plat.CommitsCompositionOnBlur() {
 		return
 	}
-	if w.inInterPass() {
+	if w.inInternalOrPreCommit() {
 		if fn.tf.readOnly {
 			return
 		}
-		w.enqueueDeferredIME(deferredIMEAction{
-			id:      fn.id,
-			text:    pre,
-			op:      deferredIMELeave,
-			settled: true,
-		})
+		if ed := w.fieldEdit(fn); ed != nil {
+			w.postCommit = append(w.postCommit, postCommitEvent{
+				kind:      postCommitHideIMECommit,
+				id:        fn.id,
+				text:      pre,
+				editEpoch: ed.epoch,
+			})
+		}
 		return
 	}
 	if ed := w.fieldEdit(fn); ed != nil {
 		ed.record(editTyping)
 		ed.insert(sanitizeFor(fn, pre))
-		if w.commitPhaseKind() == phaseInternal {
-			w.fieldChangedTo(fn, ed, &w.postCommit)
-		} else {
-			w.fieldChanged(fn, ed)
-		}
+		w.fieldChanged(fn, ed)
 	}
 }
 

@@ -317,7 +317,7 @@ type windowRuntime struct {
 	awaitingRecoveryPresent    bool
 	lastSurfaceErr             *GPUError
 	syncResizePending          bool
-	producingFrame             bool           // true while produceFrame is executing on the UI thread
+	framePhase                 frameExecPhase // frame execution phase owned by produceFrame
 	reentrantFrameAsked        bool           // platform Frame arrived while produceFrame was running
 	inputDispatchDepth         int            // nesting depth of synchronous raw input execution on this window
 	inputHitLocked             bool           // true after pre-hit discrete flush until outermost input completes
@@ -382,6 +382,15 @@ type windowRuntime struct {
 	closing            bool
 	unblockingForClose bool
 }
+
+type frameExecPhase uint8
+
+const (
+	frameIdle frameExecPhase = iota
+	framePreCommit
+	frameCommitting
+	framePostCommit
+)
 
 type pendingHostFrame struct {
 	gen   uint64
@@ -600,12 +609,24 @@ func (w *windowRuntime) isInputFrameLocked() bool {
 	return w != nil && w.inputDispatchDepth > 0 && w.inputHitLocked
 }
 
+func (w *windowRuntime) inProduceFrame() bool {
+	return w != nil && w.framePhase != frameIdle
+}
+
+func (w *windowRuntime) inPreCommitFrame() bool {
+	return w != nil && w.framePhase == framePreCommit
+}
+
+func (w *windowRuntime) inInternalOrPreCommit() bool {
+	return w != nil && (w.framePhase == framePreCommit || w.framePhase == frameCommitting || w.commitPhaseKind() == phaseInternal)
+}
+
 func (w *windowRuntime) canProduceSyncFrame() bool {
-	return w != nil && !w.closed && !w.producingFrame && !w.building && !w.isInputFrameLocked()
+	return w != nil && !w.closed && !w.inProduceFrame() && !w.building && !w.isInputFrameLocked()
 }
 
 func (w *windowRuntime) isBusyForAgent() bool {
-	return w != nil && (w.isClosingOrClosed() || w.producingFrame || w.building || w.commitPhase != phaseIdle ||
+	return w != nil && (w.isClosingOrClosed() || w.inProduceFrame() || w.building || w.commitPhase != phaseIdle ||
 		w.inInputDispatch() || w.inputExitPhase != inputExitIdle ||
 		len(w.pendingInputs) > 0 || w.hasPrioritySafeExitInterrupt() ||
 		(w.trayPanel != nil && w.trayPanel.transitionDepth > 0))
@@ -617,7 +638,7 @@ func (w *windowRuntime) deferInputOrFrame() {
 	}
 	if w.inInputDispatch() {
 		w.deferredInputFrame = true
-	} else if w.producingFrame {
+	} else if w.inProduceFrame() {
 		w.reentrantFrameAsked = true
 	} else {
 		w.requestPlatformFrame()
@@ -691,7 +712,7 @@ func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
 		if w.inputExitPhase == inputExitIdle && !w.closed && len(w.waiters) > 0 {
 			w.resolveWaiters()
 		}
-	} else if w.producingFrame {
+	} else if w.inProduceFrame() {
 		w.inputHitLocked = scope.prevLocked
 	}
 }
@@ -768,7 +789,7 @@ func (w *windowRuntime) drainPendingTrayCloses() {
 }
 
 func (w *windowRuntime) runInputSafeExit() {
-	if w == nil || w.producingFrame || w.building || w.commitPhase != phaseIdle ||
+	if w == nil || w.inProduceFrame() || w.building || w.commitPhase != phaseIdle ||
 		w.inputExitPhase != inputExitIdle || !w.hasPendingSafeExitWork() {
 		return
 	}
@@ -867,7 +888,7 @@ func (w *windowRuntime) preparePointerDiscreteInput() (discreteInputMarks, discr
 	}
 	var flushScope discreteFlushScope
 	if w.discreteInputPending && w.hasPendingDiscreteFlush() &&
-		!w.producingFrame && !w.building && !w.isInputFrameLocked() &&
+		!w.inProduceFrame() && !w.building && !w.isInputFrameLocked() &&
 		!w.frozenTrayPanel() && !w.composing {
 		flushScope = w.captureDiscreteFlushScope()
 		prevFlush := w.interact.setInFlush(true)
@@ -894,7 +915,7 @@ func (w *windowRuntime) flushDiscreteInput() {
 	if !w.discreteInputPending || !w.hasPendingDiscreteFlush() {
 		return
 	}
-	if w.producingFrame || w.building || w.isInputFrameLocked() || w.isClosingOrClosed() || w.frozenTrayPanel() || w.composing {
+	if w.inProduceFrame() || w.building || w.isInputFrameLocked() || w.isClosingOrClosed() || w.frozenTrayPanel() || w.composing {
 		return
 	}
 	if frameMetricsEnabled {
@@ -912,7 +933,7 @@ func (w *windowRuntime) produceFrame(submit bool) {
 	if idleProbeEnabled {
 		idleProbeRecordProduceFrame()
 	}
-	if w.producingFrame {
+	if w.framePhase != frameIdle {
 		w.reentrantFrameAsked = true
 		return
 	}
@@ -929,17 +950,17 @@ func (w *windowRuntime) produceFrame(submit bool) {
 		outerQueueLen = len(w.postCommit)
 		outerHostIMELen = len(w.pendingHostIMEs)
 	}
-	w.producingFrame = true
+	w.framePhase = framePreCommit
 	defer w.abortProduceFrame(outerActive, outerQueueLen, outerHostIMELen)
 	w.produceFrameBody(submit, outerActive, outerQueueLen)
 	w.finishProduceFrame(outerActive)
 }
 
 func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen, outerHostIMELen int) {
-	if !w.producingFrame {
+	if w.framePhase == frameIdle {
 		return
 	}
-	w.producingFrame = false
+	w.framePhase = frameIdle
 	w.reentrantFrameAsked = false
 	// Preserve outer safe-exit inputs and pending tray state when a nested
 	// produceFrame inside an active drain batch unwinds, truncating only any
@@ -966,7 +987,7 @@ func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen, outer
 }
 
 func (w *windowRuntime) finishProduceFrame(outerActive bool) {
-	w.producingFrame = false
+	w.framePhase = frameIdle
 	if w.reentrantFrameAsked {
 		w.reentrantFrameAsked = false
 		if !w.inInputDispatch() && len(w.pendingInputs) == 0 && !w.hasPrioritySafeExitInterrupt() {
@@ -998,25 +1019,41 @@ func (w *windowRuntime) finishProduceFrame(outerActive bool) {
 }
 
 func (w *windowRuntime) settleFrameExitEffects() {
+	for range maxHostIMEFlushPasses {
+		if w.closed {
+			w.clearPendingHostIMEs()
+			w.discardQueuedPostCommit()
+			return
+		}
+		if len(w.pendingHostIMEs) == 0 && (w.commitPhase != phaseIdle || w.building || len(w.postCommit) == 0) {
+			return
+		}
+		w.flushPendingHostIMEs()
+		if w.closed {
+			w.clearPendingHostIMEs()
+			w.discardQueuedPostCommit()
+			return
+		}
+		if w.commitPhase == phaseIdle && !w.building && len(w.postCommit) > 0 {
+			w.drainPostCommit()
+		}
+	}
 	if w.closed {
 		w.clearPendingHostIMEs()
 		w.discardQueuedPostCommit()
-		return
 	}
-	w.flushPendingHostIMEs()
-	if w.commitPhase == phaseIdle && !w.building && len(w.postCommit) > 0 {
-		w.drainPostCommit()
-	}
-	if w.closed {
-		w.clearPendingHostIMEs()
-		w.discardQueuedPostCommit()
-		return
-	}
-	w.flushPendingHostIMEs()
 }
 
 func (w *windowRuntime) finishNonCommitFrameExit(outerActive bool) {
+	if w.framePhase == framePreCommit {
+		w.framePhase = framePostCommit
+	}
 	if outerActive {
+		if w.closed {
+			w.clearPendingHostIMEs()
+		} else if w.commitPhaseKind() != phaseInternal {
+			w.flushPendingHostIMEs()
+		}
 		return
 	}
 	w.settleFrameExitEffects()
@@ -1185,13 +1222,16 @@ func (w *windowRuntime) produceFrameBody(submit, outerActive bool, outerQueueLen
 		return
 	}
 	if w.closed || f == nil {
+		if w.framePhase == framePreCommit {
+			w.framePhase = framePostCommit
+		}
 		w.takeDeferredErrs()
+		if w.closed {
+			w.clearPendingHostIMEs()
+		} else if w.commitPhaseKind() != phaseInternal {
+			w.flushPendingHostIMEs()
+		}
 		if !outerActive {
-			if w.closed {
-				w.clearPendingHostIMEs()
-			} else {
-				w.flushPendingHostIMEs()
-			}
 			w.discardQueuedPostCommit()
 		}
 		if frameMetricsEnabled {
@@ -1463,9 +1503,11 @@ func (w *windowRuntime) reportCommitErrors(errs ...error) bool {
 }
 
 type commitBatchFrame struct {
-	prevPhase uint8
-	prevDepth uint8
-	saved     []postCommitEvent
+	prevPhase       uint8
+	prevDepth       uint8
+	prevFramePhase  frameExecPhase
+	outerHostIMELen int
+	saved           []postCommitEvent
 }
 
 type commitBoundaryState struct {
@@ -1476,8 +1518,10 @@ type commitBoundaryState struct {
 
 func (w *windowRuntime) pushCommitBatch(outerQueueLen int) commitBatchFrame {
 	saved := commitBatchFrame{
-		prevPhase: w.commitPhase,
-		prevDepth: w.postCommitFocusDepth,
+		prevPhase:       w.commitPhase,
+		prevDepth:       w.postCommitFocusDepth,
+		prevFramePhase:  w.framePhase,
+		outerHostIMELen: len(w.pendingHostIMEs),
 	}
 	if saved.prevPhase != phaseIdle {
 		if outerQueueLen < 0 {
@@ -1498,6 +1542,9 @@ func (w *windowRuntime) pushCommitBatch(outerQueueLen int) commitBatchFrame {
 		w.postCommitFocusDepth = 0
 	}
 	w.commitPhase = phaseInternal
+	if saved.prevFramePhase == framePreCommit {
+		w.framePhase = frameCommitting
+	}
 	return saved
 }
 
@@ -1516,10 +1563,15 @@ func (w *windowRuntime) abortCommitBatch(saved commitBatchFrame) {
 	w.clearRemainingPostCommitBusy(0)
 	clear(w.postCommit)
 	if saved.prevPhase != phaseIdle {
+		if len(w.pendingHostIMEs) > saved.outerHostIMELen {
+			clear(w.pendingHostIMEs[saved.outerHostIMELen:])
+			w.pendingHostIMEs = w.pendingHostIMEs[:saved.outerHostIMELen]
+		}
 		w.postCommit = saved.saved
 		w.commitPhase = saved.prevPhase
 		w.postCommitFocusDepth = saved.prevDepth
 	} else {
+		w.clearPendingHostIMEs()
 		w.postCommitFocusDepth = 0
 		if cap(w.postCommit) > postQueueShrinkCap {
 			w.postCommit = nil
@@ -1528,6 +1580,7 @@ func (w *windowRuntime) abortCommitBatch(saved commitBatchFrame) {
 		}
 		w.commitPhase = phaseIdle
 	}
+	w.framePhase = saved.prevFramePhase
 	if deferred && !w.closed {
 		if w.commitPhase&phasePrePublish != 0 {
 			w.commitPhase |= phaseDeferredFrame
@@ -1574,7 +1627,13 @@ func (w *windowRuntime) commitWithOuterLen(f *frame, outerQueueLen int) {
 		st := w.commitBoundary1Internal(prev, f, actionErrs)
 		w.commitBoundary2PublishAndOutbound(prev, f, st)
 	}
-	if !w.closed {
+	if saved.prevFramePhase == framePreCommit {
+		w.framePhase = framePostCommit
+	}
+	w.setCommitPhase(phaseDraining)
+	if w.closed {
+		w.clearPendingHostIMEs()
+	} else {
 		w.flushPendingHostIMEs()
 	}
 	// [Boundary 3: Side-effect drain -> anti-oscillation -> phaseIdle -> resolveWaiters]
@@ -1601,9 +1660,6 @@ func (w *windowRuntime) commitRepaintFrame(f *frame) {
 	}
 	if !w.closed {
 		w.scheduleAnimation(f)
-	}
-	if !w.closed {
-		w.flushPendingHostIMEs()
 	}
 }
 
@@ -1646,7 +1702,7 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	w.commitToolbarWarnings()
 	w.reconcileCommitRequests(prev, f)
 	w.reconcileCommitHostTransient(f)
-	w.reconcileCommitFocusAndModal(prev, f, startFocus, &w.pendingHostIMEs)
+	w.reconcileCommitFocusAndModal(prev, f, startFocus)
 	var leaveID string
 	var leaveSt *hostState
 	if hh := w.interact.host.hoverID; hh != "" && w.compositedHostForwarder(f.byID.get(hh)) == nil {
@@ -1655,10 +1711,6 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	st.hostPlan = w.prepareHostsInternal(f)
 	if leaveID != "" && leaveSt != nil {
 		st.hostPlan.leaves = append(st.hostPlan.leaves, pendingHostLeave{id: leaveID, st: leaveSt})
-	}
-	if len(w.pendingHostIMEs) > 0 {
-		st.hostPlan.imes = append(st.hostPlan.imes, w.pendingHostIMEs...)
-		w.clearPendingHostIMEs()
 	}
 	f.hostSpecs = st.hostPlan.specs
 
@@ -1747,12 +1799,12 @@ func (w *windowRuntime) reconcileCommitHostTransient(f *frame) {
 	}
 }
 
-func (w *windowRuntime) reconcileCommitFocusAndModal(prev, f *frame, startFocus focusState, pendingHostIMEs *[]pendingHostIME) {
+func (w *windowRuntime) reconcileCommitFocusAndModal(prev, f *frame, startFocus focusState) {
 	if r := w.tabClose; r.tabsID != "" {
 		w.tabClose = tabCloseRecord{}
-		w.commitTabClose(prev, f, r, pendingHostIMEs)
+		w.commitTabClose(prev, f, r)
 	}
-	w.reconcileFocusedNode(prev, f, pendingHostIMEs)
+	w.reconcileFocusedNode(prev, f)
 	w.closeGoneToolbarOverflowMenus(f)
 	if w.menuAfterIME != "" {
 		w.commitMenuFocusAfterIME()
@@ -1765,22 +1817,22 @@ func (w *windowRuntime) reconcileCommitFocusAndModal(prev, f *frame, startFocus 
 	push := newModal && !slices.ContainsFunc(w.modalFocus, func(r modalReturn) bool { return r.modal == f.modal.id })
 	w.commitModalFocus(f, push, startFocus)
 	w.pruneModalFocusStack(f)
-	w.trapModalFocus(f, newModal, pendingHostIMEs)
+	w.trapModalFocus(f, newModal)
 	w.focusWebDialogs(f)
-	w.focusWebPopups(f, pendingHostIMEs)
+	w.focusWebPopups(f)
 	if w.focus != "" {
 		w.recordToolbarFocus(f, w.focus)
 	}
 	w.pruneToolbarFocus(f)
 }
 
-func (w *windowRuntime) reconcileFocusedNode(prev, f *frame, pendingHostIMEs *[]pendingHostIME) {
+func (w *windowRuntime) reconcileFocusedNode(prev, f *frame) {
 	if w.focus == "" {
 		return
 	}
 	n := f.byID.get(w.focus)
 	if n == nil || n.disabled || n.isHidden() || !n.focusable {
-		w.endHostCompositionTo(w.focus, pendingHostIMEs)
+		w.endHostComposition(w.focus)
 		next := w.lostCollectionFocus(prev, f)
 		if next == "" {
 			next = w.lostToolbarFocus(prev, f, w.focus)
@@ -1848,7 +1900,7 @@ func (w *windowRuntime) pickModalFocusTarget(f *frame) string {
 	return first
 }
 
-func (w *windowRuntime) trapModalFocus(f *frame, newModal bool, pendingHostIMEs *[]pendingHostIME) {
+func (w *windowRuntime) trapModalFocus(f *frame, newModal bool) {
 	if f.modal == nil || (w.focus != "" && !f.blocked(f.byID.get(w.focus))) {
 		return
 	}
@@ -1858,7 +1910,7 @@ func (w *windowRuntime) trapModalFocus(f *frame, newModal bool, pendingHostIMEs 
 	if next == w.focus {
 		return
 	}
-	w.endHostCompositionTo(w.focus, pendingHostIMEs)
+	w.endHostComposition(w.focus)
 	w.clearComposition()
 	w.setFocusID(next)
 	w.focusVisible = next != "" && newModal
@@ -1973,7 +2025,7 @@ func (w *windowRuntime) commitOutboundMirrors(prev, f *frame, st commitBoundaryS
 	if w.closed {
 		return
 	}
-	if w.hosts != nil || st.hostPlan.hasWork() || len(w.lastHosts) > 0 {
+	if w.hosts != nil || st.hostPlan.hasWork() || len(w.lastHosts) > 0 || len(w.pendingHostIMEs) > 0 {
 		w.executeHostCommitPlan(f, st.hostPlan)
 		if w.closed {
 			return
@@ -2018,13 +2070,13 @@ func (w *windowRuntime) finishCommittedFrame(f *frame, prevPhase uint8) {
 	if prevPhase != phaseIdle {
 		return
 	}
-	if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
+	if !w.inInputDispatch() && !w.inProduceFrame() && !w.building && !w.closed && w.hasPendingSafeExitWork() {
 		w.runInputSafeExit()
 		return
 	}
 	w.resolveWaitersAtFrameExit()
-	// Drain any effects enqueued by waiter callbacks while producingFrame is
-	// still true so postCommit is empty before GPU submission proceeds.
+	// Drain any effects enqueued by waiter callbacks while framePhase is still
+	// framePostCommit so postCommit is empty before GPU submission proceeds.
 	w.settleFrameExitEffects()
 }
 

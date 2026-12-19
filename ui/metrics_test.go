@@ -285,7 +285,7 @@ func TestFrameMetricsIndicatorRepaint(t *testing.T) {
 		}
 		if repaint.OutputQuads != len(f.scene.Quads) || repaint.OutputGlyphs != len(f.scene.Glyphs) ||
 			repaint.OutputShadows != len(f.scene.Shadows) || repaint.OutputImages != len(f.scene.Images) ||
-			repaint.OutputMasks != len(f.scene.Masks) || repaint.OutputLayers != len(f.scene.Layers) ||
+			repaint.OutputMasks != len(f.scene.Masks)+len(f.scene.GradMasks) || repaint.OutputLayers != len(f.scene.Layers) ||
 			repaint.OutputClips != len(f.scene.Clips) || repaint.OutputCommands != len(f.scene.Cmds) {
 			t.Error("output metrics do not describe the committed scene")
 		}

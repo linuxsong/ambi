@@ -133,12 +133,13 @@ func (b *builder) checkRepaintBindingBoundaries() {
 }
 
 type groupState struct {
-	alpha  float32
-	quads  int
-	images int
-	masks  int
-	glyphs int
-	clips  int
+	alpha     float32
+	quads     int
+	images    int
+	masks     int
+	gradMasks int
+	glyphs    int
+	clips     int
 }
 
 // pushGroup paints n's subtree in a compositing layer with opacity alpha,
@@ -149,12 +150,13 @@ type groupState struct {
 func (b *builder) pushGroup(sc *scene.Scene, n *node, s *Style, alpha, scale, rotation float32) groupState {
 	o := effectPoint(n.bounds, s)
 	saved := groupState{
-		alpha:  b.groupAlpha,
-		quads:  len(sc.Quads),
-		images: len(sc.Images),
-		masks:  len(sc.Masks),
-		glyphs: len(sc.Glyphs),
-		clips:  len(sc.Clips),
+		alpha:     b.groupAlpha,
+		quads:     len(sc.Quads),
+		images:    len(sc.Images),
+		masks:     len(sc.Masks),
+		gradMasks: len(sc.GradMasks),
+		glyphs:    len(sc.Glyphs),
+		clips:     len(sc.Clips),
 	}
 	sc.PushLayer(scene.Layer{Opacity: alpha, Scale: scale, Rotation: rotation,
 		Origin: scene.Point{X: o.X * b.scale, Y: o.Y * b.scale}})
@@ -168,11 +170,12 @@ func (b *builder) popGroup(sc *scene.Scene, saved groupState) {
 		dq := len(sc.Quads) - saved.quads
 		di := len(sc.Images) - saved.images
 		dm := len(sc.Masks) - saved.masks
+		dgm := len(sc.GradMasks) - saved.gradMasks
 		dg := len(sc.Glyphs) - saved.glyphs
-		singleQuad := dq == 1 && di == 0 && dm == 0 && dg == 0
-		singleImage := dq == 0 && di == 1 && dm == 0 && dg == 0
+		singleQuad := dq == 1 && di == 0 && dm == 0 && dgm == 0 && dg == 0
+		singleImage := dq == 0 && di == 1 && dm == 0 && dgm == 0 && dg == 0
 		clipped := len(sc.Clips) != saved.clips+1
-		if dq+di+dm+dg > 0 && (clipped || !singleQuad && !singleImage) {
+		if dq+di+dm+dgm+dg > 0 && (clipped || !singleQuad && !singleImage) {
 			// A fractional replay can make disjoint pixel footprints overlap.
 			// Preserve compositing and outer clips in recorded groups.
 			_ = sc.Pos()

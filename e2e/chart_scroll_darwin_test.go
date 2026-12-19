@@ -534,6 +534,8 @@ func runDarwinChartScrollChild() error {
 				maxY          float32
 				maxScrollY    float32
 				events        int
+				tileRasters   int
+				gradRasters   int
 				p95           time.Duration
 			}
 			results := make([]phaseResult, 0, len(specs))
@@ -572,9 +574,11 @@ func runDarwinChartScrollChild() error {
 				}
 
 				var before uibridge.PathDerivedStats
+				var beforeCache uibridge.PathCacheStats
 				bCh := make(chan struct{})
 				app.Post(func() {
 					before = uibridge.WindowDerivedCacheStats(win)
+					beforeCache = uibridge.WindowPathCacheStats(win)
 					close(bCh)
 				})
 				select {
@@ -661,9 +665,11 @@ func runDarwinChartScrollChild() error {
 				}
 
 				var after uibridge.PathDerivedStats
+				var afterCache uibridge.PathCacheStats
 				aCh := make(chan struct{})
 				app.Post(func() {
 					after = uibridge.WindowDerivedCacheStats(win)
+					afterCache = uibridge.WindowPathCacheStats(win)
 					close(aCh)
 				})
 				select {
@@ -752,16 +758,22 @@ func runDarwinChartScrollChild() error {
 					maxY:          maxY,
 					maxScrollY:    maxScrollY,
 					events:        scrollEvDelta,
+					tileRasters:   afterCache.TileRasters - beforeCache.TileRasters,
+					gradRasters:   afterCache.GradientRasters - beforeCache.GradientRasters,
 					p95:           p95,
 				})
 			}
 
 			for _, res := range results {
 				scanRedPct := (1.0 - float64(res.scans)/float64(res.baselineScans)) * 100.0
-				fmt.Printf("darwin-gui phase %-22s scale=%.1f scrollY=%.1f->%.1f[%.1f..%.1f]/%.0f ev=%d total=%d kTotal=%d qual=%.1f%% hit=%.1f%% scanRed=%.1f%% bHit=%d bMiss=%d bFb=%d kHit=%d kMiss=%d kFb=%d scans=%d refScans=%d p95=%v\n",
+				fmt.Printf("darwin-gui phase %-22s scale=%.1f scrollY=%.1f->%.1f[%.1f..%.1f]/%.0f ev=%d total=%d kTotal=%d qual=%.1f%% hit=%.1f%% scanRed=%.1f%% bHit=%d bMiss=%d bFb=%d kHit=%d kMiss=%d kFb=%d scans=%d refScans=%d tileRasters=%d gradRasters=%d p95=%v\n",
 					res.spec.name, backingScale, res.yStart, res.yEnd, res.minY, res.maxY, res.maxScrollY, res.events,
 					res.total, res.kTotal, res.qualPct, res.hitPct, scanRedPct,
-					res.bHits, res.bMiss, res.bFall, res.kHits, res.kMiss, res.kFall, res.scans, res.baselineScans, res.p95)
+					res.bHits, res.bMiss, res.bFall, res.kHits, res.kMiss, res.kFall, res.scans, res.baselineScans, res.tileRasters, res.gradRasters, res.p95)
+				if res.gradRasters != 0 {
+					runErrCh <- fmt.Errorf("%s expected 0 CPU gradient image rasters for 2-stop chart areas, got %d", res.spec.name, res.gradRasters)
+					return
+				}
 				if res.spec.expectCleanWhole && scanRedPct < 99.9 {
 					runErrCh <- fmt.Errorf("%s expected >=99.9%% scan reduction, got %.2f%%", res.spec.name, scanRedPct)
 					return

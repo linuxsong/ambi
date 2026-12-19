@@ -2291,8 +2291,8 @@ func TestMarkScopedLogging(t *testing.T) {
 	}
 
 	// Exit animations keep two positions per removed element every frame.
-	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(Pos{}) != 72 {
-		t.Fatalf("Pos is %d bytes, want 72", unsafe.Sizeof(Pos{}))
+	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(Pos{}) != 80 {
+		t.Fatalf("Pos is %d bytes, want 80", unsafe.Sizeof(Pos{}))
 	}
 }
 

@@ -89,12 +89,13 @@ func (w *windowRuntime) pointerLeft(old, now []string) {
 		if n := f.byID.get(id); n != nil && n.onPointerLeave != nil {
 			if deferLeave {
 				w.postCommit = append(w.postCommit, postCommitEvent{
-					kind:     postCommitPointerLeave,
-					id:       n.id,
-					owner:    n.owner,
-					dir:      n.ts.layoutDirection,
-					th:       w.nodeTheme(n),
-					onSimple: n.onPointerLeave,
+					kind:        postCommitPointerLeave,
+					leaveSource: leaveSourceHover,
+					id:          n.id,
+					owner:       n.owner,
+					dir:         n.ts.layoutDirection,
+					th:          w.nodeTheme(n),
+					onSimple:    n.onPointerLeave,
 				})
 				continue
 			}

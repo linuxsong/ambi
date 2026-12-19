@@ -62,26 +62,36 @@ func (w *windowRuntime) focusSemantic(n *node) error {
 	return errors.New("focus is held by IME composition")
 }
 
+// runInternalCommit executes fn under phaseInternal, drains the resulting
+// post-commit batch, and settles safe-exit work or waiters unless runSafeExit
+// cancels tail settlement.
 func (w *windowRuntime) runInternalCommit(runSafeExit func() bool, fn func()) {
 	w.clearIdleIMEPending()
 	w.commitPhase = phaseInternal
 	drained, finished := false, false
 	defer func() {
 		if !drained {
+			w.clearPendingHostIMEs()
 			w.finishDrainPostCommit(0)
 		}
-		if !finished && !w.inInputDispatch() && !w.producingFrame && !w.building && w.inputExitPhase == inputExitIdle {
+		if !finished && !w.inInputDispatch() && !w.inProduceFrame() && !w.building && w.inputExitPhase == inputExitIdle {
 			w.clearDeferredSafeExitState()
 		}
 	}()
 	fn()
+	w.setCommitPhase(phaseDraining)
+	if w.closed {
+		w.clearPendingHostIMEs()
+	} else {
+		w.flushPendingHostIMEs()
+	}
 	drained = true
 	w.drainPostCommit()
 	finished = true
 	if runSafeExit != nil && !runSafeExit() {
 		return
 	}
-	if !w.inInputDispatch() && !w.producingFrame && !w.building && !w.closed && w.hasPendingSafeExitWork() {
+	if !w.inInputDispatch() && !w.inProduceFrame() && !w.building && !w.closed && w.hasPendingSafeExitWork() {
 		w.runInputSafeExit()
 	} else if len(w.waiters) != 0 {
 		w.resolveWaiters()
@@ -93,7 +103,7 @@ func (w *windowRuntime) setFocus(id string, keyboard bool) bool {
 	if w.building {
 		return w.setFocusCore(id, keyboard, true)
 	}
-	if w.commitPhase != phaseIdle {
+	if w.inFrameOrCommit() {
 		return w.setFocusCore(id, keyboard, false)
 	}
 	var ok bool
@@ -386,7 +396,7 @@ func (w *windowRuntime) moveFocusTo(target *node) {
 		return
 	}
 	if w.presented != nil {
-		if w.commitPhase == phaseIdle && !w.building {
+		if !w.inFrameOrCommit() && !w.building {
 			w.runInternalCommit(func() bool {
 				return w.closed || !w.focusTargetValid(target.id)
 			}, func() {

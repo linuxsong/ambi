@@ -536,6 +536,15 @@ func sameScrollSettlement(a, b *scrollSettlement) bool {
 	return a.gen == b.gen && a.order == b.order && a.owner == b.owner && a.target == b.target
 }
 
+func cloneMenuStack(src *menuStack) *menuStack {
+	if src == nil {
+		return nil
+	}
+	s := *src
+	s.levels = slices.Clone(src.levels)
+	return &s
+}
+
 func cloneMenuState(src *menuState) *menuState {
 	if src == nil {
 		return nil
@@ -553,6 +562,11 @@ func cloneMenuState(src *menuState) *menuState {
 		p := *m.keyAt
 		m.keyAt = &p
 	}
+	if m.opening != nil {
+		o := *m.opening
+		m.opening = &o
+	}
+	m.stack = cloneMenuStack(src.stack)
 	return &m
 }
 

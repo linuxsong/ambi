@@ -610,10 +610,10 @@ func (b *builder) mountActionMeta(meta *actionMeta) {
 	}
 }
 
-func (b *builder) mountMenuItems(items []MenuItem) {
+func (b *builder) mountMenuItems(items []MenuItem, depth int) {
 	for i := range items {
 		it := &items[i]
-		if it.Separator {
+		if it.Separator || it.section {
 			continue
 		}
 		if it.group != nil {
@@ -622,9 +622,9 @@ func (b *builder) mountMenuItems(items []MenuItem) {
 			}
 			continue
 		}
-		if it.Items != nil {
+		if it.Items != nil && depth+1 < maxMenuDepth {
 			if len(it.Items) > 0 {
-				b.mountMenuItems(it.Items)
+				b.mountMenuItems(it.Items, depth+1)
 			}
 			continue
 		}
@@ -2361,7 +2361,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 	if isLabelTextControlRole(n.role) {
 		markLabelText(n)
 	}
-	if (d.preset == divPresetSectionHeader || d.preset == divPresetListSectionHeader) &&
+	if (d.preset == divPresetSectionHeader || d.preset == divPresetListSectionHeader || d.preset == divPresetMenuSectionHeader) &&
 		len(n.children) > 0 && n.children[0].kind == kindText && n.children[0].id == "" {
 		n.children[0].labelText = true
 	}

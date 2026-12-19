@@ -327,7 +327,7 @@ func (s *semBuilder) compute(n *node, depth int, key string) *semOut {
 		sn = s.control(n)
 	}
 	switch {
-	case n.menuOpener == menuOpenerButton || n.kind == kindText && n.expanded != 0:
+	case n.menuOpener == menuOpenerButton || (n.role == RoleMenuItem && n.expanded != 0) || n.kind == kindText && n.expanded != 0:
 		sn.HasPopup = "menu"
 	case n.sel != nil && n.expanded != 0:
 		sn.HasPopup = "listbox"

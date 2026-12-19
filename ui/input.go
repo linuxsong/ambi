@@ -151,6 +151,13 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	if e.Kind == platform.PointerMove && (w.hidden || w.frozenTrayPanel()) {
 		return
 	}
+	prevP, hadPrev := w.interact.pointerPos, w.interact.pointerIn
+	keyAtWasSet := false
+	if e.Kind == platform.PointerMove {
+		if ms := w.activePopupMenu(f); ms != nil && ms.keyAt != nil {
+			keyAtWasSet = true
+		}
+	}
 	w.interact.pointerPos, w.interact.pointerIn = p, e.Kind != platform.PointerLeave
 	w.clearMovedMenuKeyAt(f, p, !w.interact.pointerIn)
 	if w.app.scrollbarPolicyKnown || f.autoHideScrollbars() {
@@ -197,6 +204,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 		if w.menuBarFocus != nil && w.captureID() == "" {
 			w.hoverMenuBar(f, hit)
 		}
+		w.handleMenuPointerMove(f, hit, p, prevP, hadPrev, keyAtWasSet)
 		w.pointerMoved(f, p, Modifiers(e.Mods))
 		if w.inputRevoked() || w.presented != f {
 			return
@@ -238,6 +246,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	case platform.PointerUp:
 		w.pointerUp(f, p, e, true)
 	case platform.PointerLeave:
+		w.cancelMenuPointerOnLeave()
 		w.leaveHostHover(e.Mods)
 		w.setHoverChain(nil)
 		w.scheduleTooltip("")

@@ -1459,12 +1459,17 @@ func TestNativeMenuSubmenus(t *testing.T) {
 	p.handler.Frame(platform.FrameInfo{})
 	p.handler.FocusChanged(true)
 
+	deepLeaf := MenuItem{Title: "DeepLeaf", Keys: "ctrl-i", Action: action.With("deeper"), Items: []MenuItem{
+		{Title: "Ignored", Keys: "invalid-ignored-key"},
+	}}
+	deep := []MenuItem{deepLeaf}
+	for range maxMenuDepth - 3 {
+		deep = []MenuItem{{Title: "Level", Items: deep}}
+	}
 	err := app.SetMenus(Menu{Title: "File", Items: []MenuItem{
 		{Title: "Recent", Keys: "invalid-parent-key", Action: action.With("parent"), Items: []MenuItem{
 			MenuCheckboxItem(true, MenuItem{Title: "Open", ID: "custom", Keys: "ctrl-o", Action: action.With("open")}),
-			{Title: "Item", Keys: "ctrl-i", Action: action.With("deeper"), Items: []MenuItem{
-				{Title: "Ignored", Keys: "invalid-ignored-key"},
-			}},
+			{Title: "Nested", Items: deep},
 			{Title: "Disabled", Disabled: true, Keys: "invalid-disabled-key", Action: action.With("disabled")},
 		}},
 		{Title: "Locked", Disabled: true, Items: []MenuItem{
@@ -1476,7 +1481,7 @@ func TestNativeMenuSubmenus(t *testing.T) {
 	if err == nil || len(reported) != 3 {
 		t.Fatalf("SetMenus error = %v, reported = %v", err, reported)
 	}
-	for _, path := range []string{"File > Recent > Item", "File > Recent > Disabled", "File > Locked > Invalid"} {
+	for _, path := range []string{"DeepLeaf", "File > Recent > Disabled", "File > Locked > Invalid"} {
 		if !strings.Contains(err.Error(), path) || !slices.ContainsFunc(reported, func(e error) bool {
 			return strings.Contains(e.Error(), path)
 		}) {
@@ -1494,10 +1499,17 @@ func TestNativeMenuSubmenus(t *testing.T) {
 	if !locked.Disabled || !locked.Items[0].Disabled || !empty.Disabled || len(empty.Items) != 0 {
 		t.Errorf("disabled and empty submenus: locked=%+v empty=%+v", locked, empty)
 	}
-	open, deeper, disabled := recent.Items[0], recent.Items[1], recent.Items[2]
+	open, nested, disabled := recent.Items[0], recent.Items[1], recent.Items[2]
+	deeper := nested
+	for range maxMenuDepth - 2 {
+		if len(deeper.Items) != 1 {
+			t.Fatalf("expected nested level before max depth, got %+v", deeper)
+		}
+		deeper = deeper.Items[0]
+	}
 	if open.ID != "m0.0.0" || open.Kind != platform.MenuItemCheckbox || !open.Checked || open.Key != "ctrl-o" || open.KeyLabel == "" ||
 		deeper.Items != nil || deeper.Key != "ctrl-i" || !disabled.Disabled {
-		t.Errorf("native submenu items = %+v", recent.Items)
+		t.Errorf("native submenu items = %+v (deeper=%+v)", recent.Items, deeper)
 	}
 	for _, it := range []platform.MenuItem{open, deeper, disabled, locked.Items[0]} {
 		p.selectItem(it.ID)

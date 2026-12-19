@@ -137,7 +137,7 @@ func TestDirectionalSubmenuFlipAndFocus(t *testing.T) {
 			}},
 		))
 	})
-	h := NewHeadless(root, HeadlessOptions{Width: 640, Height: 280, verifyIncremental: true})
+	h := NewHeadless(root, HeadlessOptions{Width: 640, Height: 280, ManualClock: true, verifyIncremental: true})
 	defer h.Close()
 	const trigger = "root/trigger"
 	const menu = trigger + "/menu"
@@ -150,7 +150,7 @@ func TestDirectionalSubmenuFlipAndFocus(t *testing.T) {
 		if side == rtl {
 			gap = p.X - (s.X + s.Width)
 		}
-		if !near(gap, 4) || !near(s.Y, p.Y-4) || h.Focused() != menu {
+		if !near(gap, 2) || !near(s.Y, p.Y-2) || h.Focused() != menu {
 			t.Fatalf("submenu %v beside %v in direction %v, gap %v focus %q", s, p, side, gap, h.Focused())
 		}
 		if n := h.Find(parent); n.Expanded == nil || !*n.Expanded {
@@ -185,6 +185,7 @@ func TestDirectionalSubmenuFlipAndFocus(t *testing.T) {
 	update(h, root, func() { x = 540 })
 	must(t, h.Click(trigger))
 	must(t, h.Hover(parent))
+	h.Advance(menuSubOpenDelay)
 	check(rtl)
 	must(t, h.Click(sub+"/choose"))
 	if chosen != 2 || h.Find(menu) != nil || h.Focused() != trigger {

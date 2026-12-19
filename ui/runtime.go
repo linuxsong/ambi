@@ -303,6 +303,7 @@ type windowRuntime struct {
 	menuByKey              bool   // a context menu is being opened by the keyboard or an Agent
 	menuAfterIME           string // menu ID waiting for composition to end
 	menuBarFocus           *menuBarFocus
+	menuAim                menuAimRuntime
 	builtinTextMenus       []string // opener IDs with an open built-in selectable text menu; nil when idle
 	builtinTextMenusSynced bool     // buildPass verification clone copied builtinTextMenus
 

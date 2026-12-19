@@ -1384,12 +1384,14 @@ func (w *windowRuntime) retireWindowScopeInternal(reason retireReason, delivery 
 		return plan
 
 	case retireDeactivate:
+		w.clearMenuPointerState(nil)
 		w.interact.areaDrag = areaSelectionDrag{}
 		w.interact.wheelScrolled = false
 		w.clearTitleBarGesture()
 		return plan
 	}
 
+	w.clearMenuPointerState(nil)
 	if w.interact.scroll.id != "" {
 		w.interact.scroll = scrollbarDragState{}
 		if reason == retireModalBlock {

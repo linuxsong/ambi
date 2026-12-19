@@ -106,11 +106,11 @@ type App struct {
 
 	// windowAppearance is the value passed to SetWindowAppearance (see
 	// window_appearance.go).
-	windowAppearance WindowAppearance
-	customTheme      bool
-	sysPrefsWatched  bool
-	startupTextScale float32
-	hcColors         platform.SystemHighContrastColors
+	windowAppearance     WindowAppearance
+	customTheme          bool
+	sysPrefsWatched      bool
+	startupTextScale     float32
+	hcColors             platform.SystemHighContrastColors
 	sysPrefs             SystemPreferences
 	prefValues           *appPrefValues
 	onSysPrefs           func(SystemPreferences)

@@ -30,6 +30,10 @@ func TestX11LogicalDisplayProjectionAndCanonicalIDs(t *testing.T) {
 	if id != "xrr:crtc:99" {
 		t.Fatalf("empty output CRTC fallback = %q, want xrr:crtc:99", id)
 	}
+	_, id, _, _ = x11CanonicalCRTCOutput(nil, 0)
+	if id != "" {
+		t.Fatalf("zero CRTC fallback = %q, want empty", id)
+	}
 
 	// Missing _NET_WORKAREA (Xvfb / no WM) keeps CRTC monitors with HasWorkArea=false.
 	mons := x11MonitorsFromCRTCs([]crtcRate{

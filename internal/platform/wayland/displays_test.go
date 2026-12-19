@@ -14,6 +14,7 @@ func TestWaylandOutputBufferingTransformAndSelection(t *testing.T) {
 	}
 	out4.applyGeometry("Dell", "U2723QE", 1) // 90 deg rotation swaps axes
 	out4.applyMode(1, 3840, 2160, 60000)
+	out4.applyMode(2, 1280, 720, 30000) // non-current preferred mode must be ignored
 	out4.applyScale(2)
 	out4.applyName("DP-1")
 	out4.applyDescription("Dell U2723QE")

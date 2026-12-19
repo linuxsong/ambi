@@ -97,16 +97,16 @@ type plat struct {
 	frameStop     chan struct{}
 	iterations    uint64 // messages Run dispatched (tests check the idle loop)
 
-	cursors      [platform.CursorGrabbing + 1]uintptr
-	appHandler   platform.AppHandler
-	identity     platform.AppIdentity
+	cursors              [platform.CursorGrabbing + 1]uintptr
+	appHandler           platform.AppHandler
+	identity             platform.AppIdentity
 	watch                func()
 	watchPrefs           func()
 	watchLocale          func() // WatchLocale
 	watchDisplays        func()
 	displayRefreshQueued bool
 	winEventHook         uintptr
-	terminated   bool
+	terminated           bool
 
 	hasLastPref      bool
 	lastPrefSnap     platform.SystemPreferencesSnapshot

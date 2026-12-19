@@ -659,6 +659,15 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			})
 		}
 	})
+	t.Run("table-pins", func(t *testing.T) {
+		t.Parallel()
+		for _, seed := range append([]int64{2026121901}, extraIncrementalSeeds(t)...) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				testIncrementalTablePinsWithSteps(t, seed, steps)
+			})
+		}
+	})
 }
 
 type threadedRandomStats struct {
@@ -898,10 +907,12 @@ func runIncrementalRandomChanges(t *testing.T, seed int64, steps int, threaded b
 					}
 					return []MenuItem{{ID: "option", Title: "Tab option"}}
 				}).
-				TabStyle(func(s *Style) { s.PaddingStart(6).Radius(float32(active % 4)) }).
-				TabSelectedStyle(func(s *Style) { s.TextColor(RGB(0x115588)) }).
-				TabHoverStyle(func(s *Style) { s.Background(RGB(0xaabbcc)) }).
-				TabDisabledStyle(func(s *Style) { s.Opacity(0.4) }).
+				TabStyle(PartStyle{
+					Base:     func(s *Style) { s.PaddingStart(6).Radius(float32(active % 4)) },
+					Selected: func(s *Style) { s.TextColor(RGB(0x115588)) },
+					Hover:    func(s *Style) { s.Background(RGB(0xaabbcc)) },
+					Disabled: func(s *Style) { s.Opacity(0.4) },
+				}).
 				IndicatorPosition(TabIndicatorPosition(active % 2)).
 				IndicatorWidth(TabIndicatorWidth(active % 2)).
 				IndicatorColor(RGB(0x332266)).IndicatorRadius(1).
@@ -3704,7 +3715,7 @@ func TestIncrementalMenuBarRandomChanges(t *testing.T) {
 	defer h.Close()
 	reused := h.w.reusedViews
 	barAction := NewActionOf[int]("fuzz.menubar.radio", Interact)
-	selected := 0
+	var selected int
 	errCount := 0
 	for step := range 250 {
 		expectDup := false
@@ -4483,8 +4494,7 @@ func testIncrementalRandomToolbarsWithSteps(t *testing.T, seed int64, steps int)
 	hasOverflow := true
 	clipWidth := float32(0)  // 0 = dynamic overflow mode, >0 = OverflowHidden clip
 	dynHostW := float32(620) // host width when clipWidth == 0; 0 = stretch to window width
-	winW := float32(640)
-	longLabel := false // toggles overflowed button text width
+	longLabel := false       // toggles overflowed button text width
 	wrappedInToolbar := true
 	bold := false
 	radioVal := 0
@@ -4772,7 +4782,7 @@ func testIncrementalRandomToolbarsWithSteps(t *testing.T, seed int64, steps int)
 				}
 			}
 		case 15:
-			winW = []float32{640, 260, 160, 120}[rng.Intn(4)]
+			winW := []float32{640, 260, 160, 120}[rng.Intn(4)]
 			update(h, root, func() {
 				vertical = false
 				clipWidth = 0
@@ -6124,13 +6134,13 @@ func testIncrementalRandomCornerRadiiWithSteps(t *testing.T, seed int64, steps i
 		// Include a Tabs bar exercising WidthAuto vs MaxWidthNone on default MaxWidth(220).
 		tabMode := cards[0].sizeMode
 		tabs := Tabs("tabs", "a").Add(Tab("a", "Long Tab Label Exercising Auto And None Limits")).
-			TabStyle(func(s *Style) {
+			TabStyle(PartStyle{Base: func(s *Style) {
 				if tabMode == 1 {
 					s.WidthAuto()
 				} else if tabMode == 2 {
 					s.MaxWidthNone()
 				}
-			})
+			}})
 		return wrap.Child(row, tabs)
 	})
 

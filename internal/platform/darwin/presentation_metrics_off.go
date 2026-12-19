@@ -32,3 +32,9 @@ func (*window) registerPresentation() {}
 func (*window) unregisterPresentation() {}
 
 func (*window) presentationBinder() platform.PresentationBinder { return nil }
+
+// Compile-time references keeping zero-sized build-tag stub types and fields alive.
+var _ = func(a *app, w *window) {
+	_ = a.appPresentationState
+	_ = w.windowPresentationState
+}

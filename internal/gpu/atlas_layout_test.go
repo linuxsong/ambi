@@ -50,15 +50,15 @@ func TestAtlasCopyExplicitLayoutWithoutMaskAndAfterRender(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if c.maskTexView != 0 {
-			t.Fatalf("maskTexView = %d, want 0 before mask preparation", c.maskTexView)
+		if c.activeSlot().maskTexView != 0 {
+			t.Fatalf("maskTexView = %d, want 0 before mask preparation", c.activeSlot().maskTexView)
 		}
 		c.cache.frame++
 		if err := c.evictGlyphs(&scene.Scene{}); err != nil {
 			t.Fatalf("evictGlyphs without maskTexView: %v", err)
 		}
-		if c.maskTexView != 0 || c.Stats().AtlasEvictions != 1 {
-			t.Fatalf("maskTexView=%d evictions=%d, want 0 and 1", c.maskTexView, c.Stats().AtlasEvictions)
+		if c.activeSlot().maskTexView != 0 || c.Stats().AtlasEvictions != 1 {
+			t.Fatalf("maskTexView=%d evictions=%d, want 0 and 1", c.activeSlot().maskTexView, c.Stats().AtlasEvictions)
 		}
 		assertNoImplicitLayoutsAndCleanClose(t, c, d)
 	})
@@ -78,8 +78,8 @@ func TestAtlasCopyExplicitLayoutWithoutMaskAndAfterRender(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if c.maskTexView != 0 {
-			t.Fatalf("maskTexView = %d, want 0 before first prepare", c.maskTexView)
+		if c.activeSlot().maskTexView != 0 {
+			t.Fatalf("maskTexView = %d, want 0 before first prepare", c.activeSlot().maskTexView)
 		}
 		if err := c.prepare(listScene(f, 20, 6, 7, 8), f, 64, 64, webgpu.TextureFormatRGBA8Unorm); err != nil {
 			t.Fatalf("prepare triggering eviction before maskTex: %v", err)
@@ -114,8 +114,8 @@ func TestAtlasCopyExplicitLayoutWithoutMaskAndAfterRender(t *testing.T) {
 		if _, err := c.RenderImage(&sc, f); err != nil {
 			t.Fatalf("initial RenderImage: %v", err)
 		}
-		if c.maskTexView == 0 || len(c.sets) == 0 {
-			t.Fatalf("expected maskTexView and pipelines after RenderImage (mask=%d sets=%d)", c.maskTexView, len(c.sets))
+		if c.activeSlot().maskTexView == 0 || len(c.sets) == 0 {
+			t.Fatalf("expected maskTexView and pipelines after RenderImage (mask=%d sets=%d)", c.activeSlot().maskTexView, len(c.sets))
 		}
 		if _, err := c.RenderImage(listScene(f, 20, 6, 7, 8), f); err != nil {
 			t.Fatalf("eviction RenderImage: %v", err)

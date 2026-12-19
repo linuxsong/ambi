@@ -17,18 +17,18 @@ var none = optF32(nan32)
 
 func some(v float32) optF32 { return optF32(v) }
 
-func (o optF32) isSome() bool { return o == o }
-func (o optF32) isNone() bool { return o != o }
+func (o optF32) isSome() bool { return o == o } //nolint:gocritic // dupSubExpr: IEEE 754 NaN check for Option<f32>
+func (o optF32) isNone() bool { return o != o } //nolint:gocritic // dupSubExpr: IEEE 754 NaN check for Option<f32>
 
 func (o optF32) unwrapOr(d float32) float32 {
-	if o != o {
+	if o.isNone() {
 		return d
 	}
 	return float32(o)
 }
 
 func (o optF32) or(b optF32) optF32 {
-	if o == o {
+	if o.isSome() {
 		return o
 	}
 	return b
@@ -125,13 +125,6 @@ func maybeClampF(v float32, lo, hi optF32) float32 {
 		v = f32Max(v, float32(lo))
 	}
 	return v
-}
-
-func maybeSubF(l float32, r optF32) float32 {
-	if r.isNone() {
-		return l
-	}
-	return l - float32(r)
 }
 
 // Size<Option<f32>> helpers.

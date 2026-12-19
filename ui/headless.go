@@ -75,7 +75,6 @@ type headlessApp struct {
 	idle      []chan bool // pump-owned, true if background work has also settled
 	mu        sync.Mutex
 	errs      []error
-	setup     sync.Once
 	close     sync.Once
 }
 
@@ -388,6 +387,7 @@ func (h *Headless) pump() {
 			w.cancelContext()
 			w.closed = true
 			w.resetPathDerivedCache()
+			w.discardPaths()
 			w.clearFrameCallbacks()
 			w.dropRefs()
 			w.closeValues()

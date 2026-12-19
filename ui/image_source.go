@@ -108,7 +108,7 @@ func isSafelyComparable(value any) (ok bool) {
 			ok = false
 		}
 	}()
-	return value == value
+	return value == value //nolint:gocritic // dupSubExpr: probes dynamic interface comparability and reflexivity
 }
 
 // ImageFile describes an image stored in an ordinary file. Relative paths

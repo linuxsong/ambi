@@ -105,6 +105,7 @@ func TestCandidateDiagnosticsAndReportFormatting(t *testing.T) {
 		FormatVersion: DiagnosticReportVersion,
 		Backend:       webgpu.BackendMetal,
 		AdapterFilter: "auto",
+		MaxInFlight:   3,
 		Selected:      &sel,
 		Candidates:    diags,
 	}
@@ -114,6 +115,7 @@ func TestCandidateDiagnosticsAndReportFormatting(t *testing.T) {
 		"window_backend: offscreen",
 		"gpu_backend: Metal",
 		"adapter_filter: auto",
+		"max_in_flight: 3",
 		"selected_adapter: GPU-A",
 		"status=not_tried",
 		"    AMBI_A=2\n    AMBI_Z=1",
@@ -124,6 +126,28 @@ func TestCandidateDiagnosticsAndReportFormatting(t *testing.T) {
 	}
 	if strings.Contains(txt, "PATH=/bin") {
 		t.Fatalf("report leaked non-AMBI env var:\n%s", txt)
+	}
+}
+
+func TestNormalizeMaxInFlightBounds(t *testing.T) {
+	cases := []struct {
+		in   int
+		want int
+	}{
+		{-100, 1},
+		{-1, 1},
+		{0, 1},
+		{1, 1},
+		{2, 2},
+		{3, 3},
+		{4, 4},
+		{5, 4},
+		{1024, 4},
+	}
+	for _, tc := range cases {
+		if got := normalizeMaxInFlight(tc.in); got != tc.want {
+			t.Fatalf("normalizeMaxInFlight(%d) = %d, want %d", tc.in, got, tc.want)
+		}
 	}
 }
 

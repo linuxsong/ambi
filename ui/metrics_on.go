@@ -813,13 +813,6 @@ func (w *windowRuntime) metricMarkAsyncSubmission(gen, submitID uint64, signal t
 	s.asyncSignal = signal
 }
 
-func (w *windowRuntime) metricCancelAsyncSubmit() {
-	w.metricsState.asyncSubmitted = false
-	w.metricsState.asyncGen = 0
-	w.metricsState.asyncSubmitID = 0
-	w.metricsState.asyncSignal = time.Time{}
-}
-
 func (w *windowRuntime) metricFrameEnd() {
 	s := &w.metricsState
 	m := s.active
@@ -1590,6 +1583,8 @@ func (w *windowRuntime) metricStyleFallback(a, b Style) {
 		w.metricFallback(fallbackStyle)
 	}
 }
+
+type keySelectorMetrics [keySelectorMetricCount]int
 
 type derivedDomainMetrics struct {
 	window      *windowRuntime

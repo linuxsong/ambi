@@ -23,6 +23,15 @@ type revokeOnConfigureSurface struct {
 
 func currentPresentationSubmitID() uint64 { return nextPresentationSubmitID.Load() }
 
+func (d *spyAcquireDevice) lastAcquiredID() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.acquired) == 0 {
+		return 0
+	}
+	return d.acquired[len(d.acquired)-1]
+}
+
 func enableMetricsForPresentationTest(w *windowRuntime) {
 	if w != nil && w.metricsState.recorder == nil {
 		w.metricsState.recorder = newMetricsRecorder(nil)

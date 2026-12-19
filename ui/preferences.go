@@ -629,13 +629,6 @@ func (a *App) dragThreshold() float32 {
 	return a.sysPrefs.DragThreshold
 }
 
-func (a *App) caretBlinkInterval() time.Duration {
-	if a == nil || a.sysPrefs.TextScale <= 0 {
-		return defaultCaretBlinkInterval
-	}
-	return a.sysPrefs.CaretBlinkInterval
-}
-
 func (a *App) doubleClickInterval() time.Duration {
 	if a == nil {
 		return platform.DefaultDoubleClickInterval

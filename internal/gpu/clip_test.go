@@ -292,7 +292,7 @@ func TestPreparePrecheckAndHealthyFlush(t *testing.T) {
 		sc.Reset(64, 64, black)
 		sc.AddQuad(scene.Quad{Bounds: scene.Rect{W: 16, H: 16}, Fill: white})
 		prepareFrame(t, c, &sc, nil)
-		old, oldSize := c.quads.buffer, c.quads.size
+		old, oldSize := c.activeSlot().quads.buffer, c.activeSlot().quads.size
 		for range int(minInstanceBuffer/quadStride) + 1 {
 			sc.AddQuad(scene.Quad{Bounds: scene.Rect{W: 16, H: 16}, Fill: white})
 		}
@@ -313,8 +313,8 @@ func TestPreparePrecheckAndHealthyFlush(t *testing.T) {
 				t.Fatalf("WriteBuffer %d after a faulted creation", call.Handle)
 			}
 		}
-		if created == 0 || !released || c.quads.buffer != old || c.quads.size != oldSize {
-			t.Fatalf("created %d released %v; buffer %d/%d, want the old %d/%d kept", created, released, c.quads.buffer, c.quads.size, old, oldSize)
+		if created == 0 || !released || c.activeSlot().quads.buffer != old || c.activeSlot().quads.size != oldSize {
+			t.Fatalf("created %d released %v; buffer %d/%d, want the old %d/%d kept", created, released, c.activeSlot().quads.buffer, c.activeSlot().quads.size, old, oldSize)
 		}
 	})
 

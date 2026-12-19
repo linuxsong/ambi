@@ -8,7 +8,8 @@ import (
 
 func TestInstanceBufferShrink(t *testing.T) {
 	c, _ := recordingContext(t)
-	b := &c.quads
+	s := c.activeSlot()
+	b := &s.quads
 	frames := func(count int, need uint64) {
 		t.Helper()
 		for range count {
@@ -49,14 +50,14 @@ func TestInstanceBufferShrink(t *testing.T) {
 	for range instanceShrinkFrames + 1 {
 		prepareFrame(t, c, &empty, nil)
 	}
-	if b.size != 2*minInstanceBuffer || c.glyphs.buffer != 0 {
-		t.Fatalf("idle sizes: quads=%d glyphs=%d", b.size, c.glyphs.size)
+	if b.size != 2*minInstanceBuffer || s.glyphs.buffer != 0 {
+		t.Fatalf("idle sizes: quads=%d glyphs=%d", b.size, s.glyphs.size)
 	}
 }
 
 func TestInstanceBufferShrinkFailureKeepsOldBuffer(t *testing.T) {
 	c, d := recordingContext(t)
-	b := &c.glyphs
+	b := &c.activeSlot().glyphs
 	if err := b.ensure(c, 2*minInstanceBuffer); err != nil {
 		t.Fatal(err)
 	}

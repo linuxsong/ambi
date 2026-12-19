@@ -251,11 +251,6 @@ func (b *builder) endSkipPathScope(slot *skipSlot, prev skipScopeState, dir Layo
 	}
 }
 
-func isSkipSlot(e Element) bool {
-	_, ok := e.(*skipSlot)
-	return ok
-}
-
 func (b *builder) snapshotSkipEnv(deps skipDepFlags, dir LayoutDirection) skipEnvSnapshot {
 	env := skipEnvSnapshot{
 		appEnvGen: b.w.app.envGen,

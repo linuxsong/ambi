@@ -3,8 +3,10 @@
 package metalnative
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
+	"structs"
 	"sync"
 	"unsafe"
 
@@ -60,7 +62,30 @@ const (
 
 	mtlGPUFamilyApple3 uint64 = 1003
 	appleVendorID      uint32 = 0x106b
+
+	objcBlockHasSignature      uint32 = 1 << 30
+	objcBlockHasExtendedLayout uint32 = 1 << 31
 )
+
+type completionBlockDescriptor struct {
+	_         structs.HostLayout
+	reserved  uintptr
+	size      uintptr
+	signature uintptr
+	layout    uintptr
+}
+
+type completionBlockLiteral struct {
+	_          structs.HostLayout
+	isa        uintptr
+	flags      uint32
+	reserved   uint32
+	invoke     uintptr
+	descriptor uintptr
+	devID      uint64
+	epoch      uint64
+	seq        uint64
+}
 
 type (
 	mtlOrigin struct{ X, Y, Z uint64 }
@@ -79,6 +104,12 @@ type mtlRuntime struct {
 	objcAutoreleasePoolPush func() uintptr
 	objcAutoreleasePoolPop  func(pool uintptr)
 	mtlCopyAllDevices       func() uintptr
+	blockCopy               func(unsafe.Pointer) uintptr
+	blockRelease            func(uintptr)
+	cMalloc                 func(uintptr) unsafe.Pointer
+	blockStackISA           uintptr
+	completionInvoke        uintptr
+	completionDescPtr       uintptr
 
 	// Typed zero-boxing objc_msgSend wrappers. Composite arguments >16 bytes
 	// (mtlOrigin, mtlSize, mtlRegion, mtlScissorRect) are passed by read-only
@@ -140,6 +171,7 @@ type mtlRuntime struct {
 	selSetSourceAlphaBlendFactor, selSetDestinationAlphaBlendFactor           uintptr
 
 	selCommandBuffer, selRenderCommandEncoderWithDesc, selBlitCommandEncoder uintptr
+	selAddCompletedHandler                                                   uintptr
 	selCommit, selWaitUntilCompleted, selStatus, selError                    uintptr
 
 	selRenderPassDescriptor, selSetTexture, selSetLoadAction, selSetStoreAction, selSetClearColor uintptr
@@ -181,6 +213,11 @@ func initMetalRuntime() {
 		mtlErr = fmt.Errorf("gpu: load Metal framework: %w", err)
 		return
 	}
+	libSystem, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", flags)
+	if err != nil {
+		mtlErr = fmt.Errorf("gpu: load libSystem: %w", err)
+		return
+	}
 	msgSendSym, err := purego.Dlsym(libObjc, "objc_msgSend")
 	if err != nil {
 		mtlErr = fmt.Errorf("gpu: lookup objc_msgSend: %w", err)
@@ -196,6 +233,9 @@ func initMetalRuntime() {
 		{libObjc, &mtlRT.objcGetClass, "objc_getClass"},
 		{libObjc, &mtlRT.objcAutoreleasePoolPush, "objc_autoreleasePoolPush"},
 		{libObjc, &mtlRT.objcAutoreleasePoolPop, "objc_autoreleasePoolPop"},
+		{libSystem, &mtlRT.blockCopy, "_Block_copy"},
+		{libSystem, &mtlRT.blockRelease, "_Block_release"},
+		{libSystem, &mtlRT.cMalloc, "malloc"},
 		{libMetal, &mtlRT.mtlCopyAllDevices, "MTLCopyAllDevices"},
 	} {
 		addr, derr := purego.Dlsym(s.lib, s.nm)
@@ -204,6 +244,16 @@ func initMetalRuntime() {
 			return
 		}
 		purego.RegisterFunc(s.fn, addr)
+	}
+	sym, serr := purego.Dlsym(libSystem, "_NSConcreteStackBlock")
+	if serr != nil {
+		mtlErr = fmt.Errorf("gpu: lookup _NSConcreteStackBlock: %w", serr)
+		return
+	}
+	mtlRT.blockStackISA = sym
+	if err := initCompletionBlockTemplate(&mtlRT); err != nil {
+		mtlErr = err
+		return
 	}
 
 	for _, fn := range []any{
@@ -301,6 +351,7 @@ func initMetalRuntime() {
 		{&mtlRT.selCommandBuffer, "commandBuffer"},
 		{&mtlRT.selRenderCommandEncoderWithDesc, "renderCommandEncoderWithDescriptor:"},
 		{&mtlRT.selBlitCommandEncoder, "blitCommandEncoder"},
+		{&mtlRT.selAddCompletedHandler, "addCompletedHandler:"},
 		{&mtlRT.selCommit, "commit"},
 		{&mtlRT.selWaitUntilCompleted, "waitUntilCompleted"},
 		{&mtlRT.selStatus, "status"},
@@ -386,6 +437,58 @@ func (rt *mtlRuntime) nsErrorString(nsErr uintptr) string {
 		return ""
 	}
 	return rt.nsStringToGo(rt.msgID(nsErr, rt.selLocalizedDescription))
+}
+
+func initCompletionBlockTemplate(rt *mtlRuntime) error {
+	const sig = "v16@?0@8\x00"
+	sigPtr := rt.cMalloc(uintptr(len(sig)))
+	descMem := rt.cMalloc(unsafe.Sizeof(completionBlockDescriptor{}))
+	if sigPtr == nil || descMem == nil {
+		return errors.New("gpu: allocate completion block metadata failed")
+	}
+	copy(unsafe.Slice((*byte)(sigPtr), len(sig)), sig)
+	desc := (*completionBlockDescriptor)(descMem)
+	*desc = completionBlockDescriptor{
+		size:      unsafe.Sizeof(completionBlockLiteral{}),
+		signature: uintptr(sigPtr),
+		layout:    0,
+	}
+	rt.completionDescPtr = uintptr(descMem)
+	rt.completionInvoke = purego.NewCallback(onCmdBufCompleted)
+	return nil
+}
+
+func (rt *mtlRuntime) attachCompletionHandler(cb uintptr, devID, epoch, seq uint64) bool {
+	if cb == 0 || rt.blockCopy == nil || rt.selAddCompletedHandler == 0 {
+		return false
+	}
+	lit := completionBlockLiteral{
+		isa:        rt.blockStackISA,
+		flags:      objcBlockHasSignature | objcBlockHasExtendedLayout,
+		invoke:     rt.completionInvoke,
+		descriptor: rt.completionDescPtr,
+		devID:      devID,
+		epoch:      epoch,
+		seq:        seq,
+	}
+	copied := rt.blockCopy(unsafe.Pointer(&lit))
+	runtime.KeepAlive(&lit)
+	if copied == 0 {
+		return false
+	}
+	rt.msgVoidPtr(cb, rt.selAddCompletedHandler, copied)
+	rt.blockRelease(copied)
+	return true
+}
+
+func (rt *mtlRuntime) extractCmdBufferError(cb uintptr) (errCode int64, errDesc string) {
+	rt.withAutoreleasePool(func() {
+		if nsErr := rt.msgID(cb, rt.selError); nsErr != 0 {
+			errCode = rt.msgI64(nsErr, rt.selCode)
+			errDesc = rt.nsErrorString(nsErr)
+		}
+	})
+	return errCode, errDesc
 }
 
 func toMetalPixelFormat(f webgpu.TextureFormat) (mtlFmt, bpp uint64, ok bool) {

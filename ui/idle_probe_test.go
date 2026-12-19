@@ -17,7 +17,7 @@ import (
 )
 
 type idleProbeSmallObject struct {
-	a, b uint64
+	a, _ uint64
 	next *idleProbeSmallObject
 }
 

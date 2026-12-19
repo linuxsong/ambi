@@ -655,7 +655,8 @@ func (r *scrollResolution) goal(n *node, m *scrollMotion, from Point) (Point, bo
 			box = box.translate(p.scrollShift()) // to p's own space
 			at := b.placedScroll(p)
 			if p == n {
-				goal = revealScrollTarget(p, box, r.revealReference(p, m, at), b.scale)
+				leftInset, rightInset, skipX := b.f.tablePinRevealInsets(p, leaf)
+				goal = revealScrollTargetWithInsets(p, box, r.revealReference(p, m, at), b.scale, leftInset, rightInset, skipX)
 				if m.verticalOnly && goal.X != at.X {
 					r.remember(m.settled, true)
 					goal.X = at.X
@@ -665,7 +666,8 @@ func (r *scrollResolution) goal(n *node, m *scrollMotion, from Point) (Point, bo
 			if inner, exists := r.plans[p.id]; exists {
 				var to Point
 				if inner.reveal == m.reveal {
-					to = revealScrollTarget(p, box, r.revealReference(p, &inner, at), b.scale)
+					leftInset, rightInset, skipX := b.f.tablePinRevealInsets(p, leaf)
+					to = revealScrollTargetWithInsets(p, box, r.revealReference(p, &inner, at), b.scale, leftInset, rightInset, skipX)
 					if inner.verticalOnly {
 						to.X = at.X
 					}
@@ -745,12 +747,17 @@ func (r *scrollResolution) revealReference(n *node, m *scrollMotion, at Point) P
 // space (ADR-096). Its bounds can include the projected final movement of
 // nested scroll containers.
 func revealScrollTarget(n *node, box Rect, from Point, scale float32) Point {
+	return revealScrollTargetWithInsets(n, box, from, scale, 0, 0, false)
+}
+
+func revealScrollTargetWithInsets(n *node, box Rect, from Point, scale, leftInset, rightInset float32, skipX bool) Point {
 	pb, vp, k := n.paddingBox(), n.viewport(scale), n.zoom
 	top := (box.Y-pb.Y)/k + n.scroll.Y
 	from.Y = revealScrollAxis(from.Y, vp.Height, top, top+box.Height/k)
-	if n.style.overflowX == overflowScroll {
+	if n.style.overflowX == overflowScroll && !skipX {
 		left := (box.X-pb.X)/k + n.scroll.X
-		from.X = revealScrollAxis(from.X, vp.Width, left, left+box.Width/k)
+		centerW := max(0, vp.Width-leftInset-rightInset)
+		from.X = revealScrollAxis(from.X+leftInset, centerW, left, left+box.Width/k) - leftInset
 	}
 	return n.clampScroll(from)
 }

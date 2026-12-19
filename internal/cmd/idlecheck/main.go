@@ -348,6 +348,7 @@ func measure(cfg config, appReady <-chan *ui.App, firstPresent <-chan struct{}, 
 	if ok && cfg.fault != "none" {
 		if cfg.fault == "alloc" {
 			allocSink = new([2]uint64)
+			runtime.KeepAlive(allocSink)
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 			err := uibridge.IdleProbeTriggerRedraw(ctx, app)

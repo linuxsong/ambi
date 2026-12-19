@@ -219,12 +219,7 @@ func TestFrameBufferStagingCoalesceZeroAllocs(t *testing.T) {
 // render thread submission) under -race.
 func TestFrameBufferConcurrentImmutableOwnership(t *testing.T) {
 	var fb FrameBuffer
-	type frameRef struct {
-		img  *image.RGBA
-		tag  byte
-		w, h int
-	}
-	renderCh := make(chan frameRef, 64)
+	renderCh := make(chan *image.RGBA, 64)
 
 	var wg sync.WaitGroup
 	// Simulate 2 render-consumer workers holding delivered frames across subsequent writes.
@@ -232,8 +227,7 @@ func TestFrameBufferConcurrentImmutableOwnership(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for item := range renderCh {
-				img := item.img
+			for img := range renderCh {
 				if img.Rect.Min != (image.Point{}) {
 					t.Errorf("non-zero origin Rect %v", img.Rect)
 					continue
@@ -292,7 +286,7 @@ func TestFrameBufferConcurrentImmutableOwnership(t *testing.T) {
 	for !stop.Load() {
 		if img, ver := fb.Front(); img != nil && ver != lastVer {
 			lastVer = ver
-			renderCh <- frameRef{img: img}
+			renderCh <- img
 		} else {
 			// Yield so single-threaded cooperative runtimes (such as js/wasm)
 			// schedule the producer goroutine instead of spinning forever.
@@ -300,7 +294,7 @@ func TestFrameBufferConcurrentImmutableOwnership(t *testing.T) {
 		}
 	}
 	if img, ver := fb.Front(); img != nil && ver != lastVer {
-		renderCh <- frameRef{img: img}
+		renderCh <- img
 	}
 
 	prodWG.Wait()

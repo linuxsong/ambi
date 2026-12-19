@@ -892,12 +892,12 @@ func (c *Context) createPipeline(format webgpu.TextureFormat, vertex, fragment s
 		Format: format, SourceFactor: source, WriteMask: webgpu.ColorWriteAll})
 }
 
-func (c *Context) sharedViewportBindGroup0() (webgpu.BindGroup, error) {
+func (c *Context) sharedViewportBindGroup0(s *frameUploadSlot) (webgpu.BindGroup, error) {
 	if err := c.ensureLayouts(); err != nil {
 		return 0, err
 	}
 	group := webgpu.BindGroupDescriptor{Layout: c.group0ViewportLayout, EntryCount: 1}
-	group.Entries[0] = webgpu.BindGroupEntry{Binding: 0, Buffer: c.viewport, Offset: 0, Size: 16}
+	group.Entries[0] = webgpu.BindGroupEntry{Binding: 0, Buffer: s.viewport, Offset: 0, Size: 16}
 	g := c.draw.CreateBindGroup(group)
 	if g == 0 {
 		return 0, c.faultOr("gpu: atlas bind group creation failed")
@@ -909,13 +909,13 @@ func (c *Context) sharedViewportBindGroup0() (webgpu.BindGroup, error) {
 	return g, nil
 }
 
-func (c *Context) sharedBindGroup0(buffer webgpu.Buffer, offset uint64) (webgpu.BindGroup, error) {
+func (c *Context) sharedBindGroup0(s *frameUploadSlot, buffer webgpu.Buffer, offset uint64) (webgpu.BindGroup, error) {
 	if err := c.ensureLayouts(); err != nil {
 		return 0, err
 	}
 	group := webgpu.BindGroupDescriptor{Layout: c.group0Layout, EntryCount: 2}
 	group.Entries[0] = webgpu.BindGroupEntry{Binding: 0, Buffer: buffer, Offset: offset, Size: 16}
-	group.Entries[1] = webgpu.BindGroupEntry{Binding: 1, TextureView: c.maskTexView}
+	group.Entries[1] = webgpu.BindGroupEntry{Binding: 1, TextureView: s.maskTexView}
 	g := c.draw.CreateBindGroup(group)
 	if g == 0 {
 		return 0, c.faultOr("gpu: viewport bind group creation failed")
@@ -949,18 +949,19 @@ func (c *Context) sharedBindGroup1(layout webgpu.BindGroupLayout, view webgpu.Te
 }
 
 func (c *Context) mainGroup0() (webgpu.BindGroup, error) {
-	if c.mainGroup != 0 && c.mainGen == c.maskTexGen {
-		return c.mainGroup, nil
+	s := c.activeSlot()
+	if s.mainGroup != 0 && s.mainGen == s.maskTexGen {
+		return s.mainGroup, nil
 	}
-	g, err := c.sharedBindGroup0(c.viewport, 0)
+	g, err := c.sharedBindGroup0(s, s.viewport, 0)
 	if err != nil {
 		return 0, err
 	}
-	if c.mainGroup != 0 {
-		c.draw.ReleaseBindGroup(c.mainGroup)
+	if s.mainGroup != 0 {
+		c.draw.ReleaseBindGroup(s.mainGroup)
 	}
-	c.mainGroup, c.mainGen = g, c.maskTexGen
-	return c.mainGroup, nil
+	s.mainGroup, s.mainGen = g, s.maskTexGen
+	return s.mainGroup, nil
 }
 
 // glyphBindGroup returns the shared @group(1) glyph bind group for the current

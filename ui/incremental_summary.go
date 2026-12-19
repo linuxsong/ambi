@@ -357,7 +357,7 @@ func (f *frame) hitTest(p Point) *node {
 	}
 	var hit *node
 	if f.root != nil {
-		hit = hitIn(f.root, p, timer)
+		hit = hitInWithPins(f.root, p, f.tablePins, timer)
 	}
 	if f.blocked(hit) {
 		hit = f.hitPlacedWindowControls(p, timer)
@@ -370,6 +370,10 @@ func (f *frame) hitTest(p Point) *node {
 
 // hitIn visits the nodes whose subtree's extent contains p, topmost first.
 func hitIn(n *node, p Point, timer metricsHitTimer) *node {
+	return hitInWithPins(n, p, nil, timer)
+}
+
+func hitInWithPins(n *node, p Point, tablePins map[*nodeBuild]*tablePinLayout, timer metricsHitTimer) *node {
 	if !n.extent.contains(p) {
 		return nil
 	}
@@ -389,13 +393,21 @@ func hitIn(n *node, p Point, timer metricsHitTimer) *node {
 		d := n.scrollShift()
 		q = Point{p.X - d.X, p.Y - d.Y}
 	}
+	if visitChildren && tablePins != nil {
+		if pin := tablePins[n.nodeBuild]; pin.active() {
+			if hit := hitPinnedChildren(n, pin, q, tablePins, timer); hit != nil {
+				return hit
+			}
+			visitChildren = false
+		}
+	}
 	if visitChildren {
 		lo, hi := 0, len(n.children)
 		if order := n.order & orderMask; order != orderNone {
 			lo, hi = searchInk(n.children, order, hitExtent{q.X, q.Y, q.X, q.Y})
 		}
 		for i := hi - 1; i >= lo; i-- {
-			if hit := hitIn(n.children[i], q, timer); hit != nil {
+			if hit := hitInWithPins(n.children[i], q, tablePins, timer); hit != nil {
 				return hit
 			}
 		}
@@ -406,14 +418,11 @@ func hitIn(n *node, p Point, timer metricsHitTimer) *node {
 	return nil
 }
 
-// eachFocus calls fn with the nodes that take Tab focus, in tab order (paint
-// order, with non-modal Popovers spliced after their trigger or at their
-// declaration position), until fn returns false. While a modal is shown, only
-// those inside it take part (anchored layers belong to their anchor's scope).
-func (f *frame) eachFocus(fn func(*node) bool) {
-	f.eachFocusWith(nil, fn)
-}
-
+// eachFocusWith calls fn with the nodes that take Tab focus, in tab order
+// (paint order, with non-modal Popovers spliced after their trigger or at
+// their declaration position), until fn returns false. While a modal is shown,
+// only those inside it take part (anchored layers belong to their anchor's
+// scope).
 func (f *frame) eachFocusWith(toolbarFocus map[string]string, fn func(*node) bool) {
 	if f.root == nil || f.root.sub&subFocus == 0 {
 		return
@@ -643,7 +652,7 @@ func (f *frame) eachFocusIn(n *node, filter rovingFilter, toolbarFocus map[strin
 	return true
 }
 
-// focusOrder returns the tab order (see eachFocus).
+// focusOrder returns the tab order (see eachFocusWith).
 func (f *frame) focusOrder() []*node {
 	return f.focusOrderWith(nil)
 }

@@ -390,7 +390,7 @@ func TestDirectionalTableScrollAndResize(t *testing.T) {
 		t.Run(directionName(rtl), func(t *testing.T) {
 			dir, away, toward := controlDirection(rtl)
 			width := float32(100)
-			resized, sorted, picked := -1, -1, -1
+			resized, sorted, picked := "", "", -1
 			items := []string{"zero", "one", "two"}
 			model := Slice(items, func(s string) string { return s })
 			root := newView(func(*Cx) Element {
@@ -398,8 +398,12 @@ func TestDirectionalTableScrollAndResize(t *testing.T) {
 				return Table("table", model, TextCol("first", "First", value).Width(width).Sortable(),
 					TextCol("second", "Second", value).Width(100), TextCol("third", "Third", value).Width(100)).
 					Width(190).Height(130).RowHeight(25).Selected(picked).OnSelect(func(_ *Cx, i int) { picked = i }).
-					OnSort(func(_ *Cx, col int, _ bool) { sorted = col }).
-					OnColumnResize(func(_ *Cx, col int, w float32) { resized, width = col, w })
+					OnSort(func(_ *Cx, sorts []TableSort) {
+						if len(sorts) > 0 {
+							sorted = sorts[0].ColumnID
+						}
+					}).
+					OnColumnResize(func(_ *Cx, colID string, w float32) { resized, width = colID, w })
 			})
 			h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 150, LayoutDirection: dir, verifyIncremental: true})
 			defer h.Close()
@@ -430,8 +434,8 @@ func TestDirectionalTableScrollAndResize(t *testing.T) {
 			must(t, h.Click(header))
 			p := handle.Center()
 			h.Drag(p.X, p.Y, p.X+x1/2, p.Y)
-			if width != 120 || resized != 0 || sorted != 0 {
-				t.Fatalf("resize/sort: width %g, column %d, sort %d", width, resized, sorted)
+			if width != 120 || resized != "first" || sorted != "first" {
+				t.Fatalf("resize/sort: width %g, column %q, sort %q", width, resized, sorted)
 			}
 			const row = rows + "/one"
 			must(t, h.Click(row+"/first"))

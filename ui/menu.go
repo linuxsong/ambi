@@ -86,7 +86,9 @@ func (d *DivElement) ContextMenu(items func(cx *Cx) []MenuItem) *DivElement {
 //		ui.MenuCheckboxItem(v.pinned, ui.MenuItem{Title: "Pinned", OnSelect: func(cx *ui.Cx) { v.pinned = !v.pinned }}),
 //	)
 func (b *ButtonElement) Menu(items ...MenuItem) *ButtonElement {
-	b.menu = &menuSpec{button: items, opener: menuOpenerButton}
+	ex := b.ensureExtra()
+	ex.menu = menuSpec{button: items, opener: menuOpenerButton}
+	ex.hasMenu = true
 	return b
 }
 

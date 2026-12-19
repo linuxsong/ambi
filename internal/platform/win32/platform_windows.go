@@ -115,15 +115,16 @@ type plat struct {
 	scrollbarValue   platform.ScrollbarPreference // published on the UI thread
 	scrollbarChanged func()
 
-	dialogRequest   func(quitting bool) (report func()) // the file dialog to show (wmAmbiDialog)
-	dialogBusy      bool                                // a file dialog is requested or shown
-	dialogGen       uint64                              // generation of the last accepted request
-	dialog          comObject                           // the file dialog being shown
-	comReady        bool                                // COM is initialized on the UI thread
-	comUninitialize bool                                // STA apartment owned by this platform
-	coUninitialize  bool                                // shutdown balances CoInitializeEx fallback
-	oleReady        bool                                // OLE is initialized on the UI thread
-	oleUninitialize bool                                // shutdown balances OleInitialize
+	dialogRequest   func(quitting bool) (report func(), owner *window) // the file dialog to show (wmAmbiDialog)
+	dialogBusy      bool                                               // a file dialog is requested or shown
+	dialogGen       uint64                                             // generation of the last accepted request
+	dialog          comObject                                          // the file dialog being shown
+	dialogOwner     uintptr                                            // owner HWND while dialog is shown
+	comReady        bool                                               // COM is initialized on the UI thread
+	comUninitialize bool                                               // STA apartment owned by this platform
+	coUninitialize  bool                                               // shutdown balances CoInitializeEx fallback
+	oleReady        bool                                               // OLE is initialized on the UI thread
+	oleUninitialize bool                                               // shutdown balances OleInitialize
 
 	shellExecHook func(hwnd uintptr, target string) error // test seam for Launcher
 
@@ -315,13 +316,28 @@ func (p *plat) pendingDestroyWindow(hwnd uintptr) *window {
 }
 
 func (p *plat) flushPendingDestroys() {
-	if p == nil || p.isDead() || !p.onUIThread() {
+	if p == nil || len(p.pendingDestroys) == 0 || p.isDead() || !p.onUIThread() {
 		return
 	}
+	attempted := make(map[*window]struct{}, len(p.pendingDestroys))
 	var retry bool
-	for _, w := range slices.Clone(p.pendingDestroys) {
-		if w.finishDestroy() {
-			retry = true
+	for {
+		progressed := false
+		for _, w := range slices.Clone(p.pendingDestroys) {
+			if !w.canDestroyNow() {
+				continue
+			}
+			if _, seen := attempted[w]; seen {
+				continue
+			}
+			attempted[w] = struct{}{}
+			progressed = true
+			if w.finishDestroy() {
+				retry = true
+			}
+		}
+		if !progressed {
+			break
 		}
 	}
 	if retry && p.running && !p.shuttingDown {
@@ -345,7 +361,7 @@ func (p *plat) shutdown() {
 	p.cleanupShareSessions()
 	for len(p.order) > 0 {
 		progressed := false
-		for _, w := range slices.Clone(p.order) {
+		for _, w := range postOrderWin32Windows(p.order) {
 			if w != nil && !w.closed {
 				progressed = true
 				w.Close()
@@ -370,7 +386,7 @@ func (p *plat) shutdown() {
 		}
 		ready := false
 		for _, w := range p.pendingDestroys {
-			if w != nil && !w.destroyed && w.destroyPending && p.menuWindow != w && w.destroyHolds.Load() == 0 {
+			if w.canDestroyNow() {
 				ready = true
 				break
 			}
@@ -502,7 +518,7 @@ func (p *plat) runPosted() {
 	p.leaveUI()
 	if p.quit.Load() {
 		if p.dialog != 0 {
-			p.dialog.call(fileDialogClose, hrCancelled)
+			p.dialog.closeDialog()
 		}
 		if p.menuTray != nil || p.menuWindow != nil {
 			call(procEndMenu)

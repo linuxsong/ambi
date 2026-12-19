@@ -31,11 +31,6 @@ type appBarData struct {
 
 var _ platform.TitleBarDirectionWindow = (*window)(nil)
 
-var (
-	resizableTitleBarControls = [...]platform.WindowControl{platform.WindowControlMinimize, platform.WindowControlMaximize, platform.WindowControlClose}
-	fixedTitleBarControls     = [...]platform.WindowControl{platform.WindowControlMinimize, platform.WindowControlClose}
-)
-
 func overlayHeight(opts platform.WindowOptions) float32 {
 	if opts.TitleBar != platform.TitleBarOverlay {
 		return 0
@@ -72,10 +67,7 @@ func (w *window) DrawnControls() (left, right []platform.WindowControl, style pl
 	if !w.overlayActive() {
 		return nil, nil, w.controlStyle
 	}
-	controls := resizableTitleBarControls[:]
-	if w.style&wsMaximizeBox == 0 {
-		controls = fixedTitleBarControls[:]
-	}
+	controls := win32TitleBarControlsForStyle(w.style)
 	if w.titleBarRightToLeft {
 		return controls, nil, w.controlStyle
 	}

@@ -108,6 +108,36 @@ func ProcessAbandonedExhausted() bool {
 	return processAbandonedQuota.Exhausted()
 }
 
+const maxUploadSlots = 4
+
+type multiSlotDevice interface {
+	MaxInFlight() int
+}
+
+// frameUploadSlot owns the per-frame writable GPU buffers, clip mask table
+// texture, and @group(0) bind groups bound to them for one FIFO submission slot.
+// Slot rotation spreads CPU writes across independent resources without inferring
+// GPU completion from slotIdx or frame number; writable safety remains owned by
+// the backend's submission sequence tracking.
+type frameUploadSlot struct {
+	mainGroup     webgpu.BindGroup // shared @group(0) bind group for the main target
+	mainGen       uint64           // maskTexGen mainGroup was built for
+	slots         []slotGroup      // shared @group(0) bind groups of page passes, by page index
+	slotBuffer    webgpu.Buffer    // layerViews buffer slots were built for
+	viewport      webgpu.Buffer    // 16-byte uniform: target (or atlas, while evicting) size in pixels
+	quads         growBuffer
+	glyphs        growBuffer
+	shadows       growBuffer
+	images        growBuffer
+	masks         growBuffer
+	layers        growBuffer // composite instances
+	layerViews    growBuffer // page viewports, one layerSlotSize slot per page
+	maskTex       webgpu.Texture
+	maskTexView   webgpu.TextureView
+	maskTexHeight int    // allocated rows in maskTex (64 masks/row)
+	maskTexGen    uint64 // bumped whenever maskTex/maskTexView are replaced
+}
+
 // Context owns its device and the rendering resources shared by its surfaces.
 // A Context and its device objects must only be accessed by its single owning
 // thread (UI thread in inline mode, or the dedicated OS-locked render thread in
@@ -125,29 +155,17 @@ type Context struct {
 	layout01Tex            webgpu.PipelineLayout
 	layout01TexSamp        webgpu.PipelineLayout
 	layoutAtlasCopy        webgpu.PipelineLayout
-	mainGroup              webgpu.BindGroup // shared @group(0) bind group for the main target
-	mainGen                uint64           // maskTexGen mainGroup was built for
 	glyphTex               webgpu.BindGroup // shared @group(1) bind group for the glyph atlas
 	glyphGen               uint64           // atlas generation glyphTex was built for
-	slots                  []slotGroup      // shared @group(0) bind groups of page passes, by page index
-	slotBuffer             webgpu.Buffer    // Context.layerViews buffer slots were built for
 	sets                   map[webgpu.TextureFormat]*pipelineSet
 	atlasCopy              webgpu.RenderPipeline // R8 pipeline that copies glyphs into a new atlas on eviction
-	viewport               webgpu.Buffer         // 16-byte uniform: target (or atlas, while evicting) size in pixels
 	viewportData           [4]float32            // reused for queue writes
-	quads                  growBuffer
-	glyphs                 growBuffer
-	shadows                growBuffer
-	images                 growBuffer
-	masks                  growBuffer
-	layers                 growBuffer // composite instances
+	uploadSlots            [maxUploadSlots]frameUploadSlot
+	slotCount              int
+	slotIdx                int
 	atlas                  glyphAtlas
 	cache                  imageCache
 	maskCache              maskCache
-	maskTex                webgpu.Texture // 256-wide RGBA32Float clip mask data texture
-	maskTexView            webgpu.TextureView
-	maskTexHeight          int    // allocated rows in maskTex (64 masks/row)
-	maskTexGen             uint64 // bumped whenever maskTex/maskTexView are replaced
 
 	// Per-frame scratch, reused to avoid allocations.
 	quadData     []quadInstance
@@ -178,7 +196,6 @@ type Context struct {
 	layerRefs   []int32            // page of each layerData instance
 	layerGroups []webgpu.BindGroup // @group(1) bind group of each layerData instance
 	layerPool   []*layerTexture
-	layerViews  growBuffer // page viewports, one layerSlotSize slot per page
 	slotData    []float32
 
 	surfaces  map[*Surface]struct{}
@@ -250,6 +267,7 @@ func newContext(draw webgpu.RenderDevice, surface webgpu.SurfaceDevice, quota *A
 	c := &Context{
 		draw:      draw,
 		surface:   surface,
+		slotCount: resolveUploadSlotCount(draw),
 		sets:      map[webgpu.TextureFormat]*pipelineSet{},
 		surfaces:  map[*Surface]struct{}{},
 		abandoned: quota,
@@ -267,24 +285,93 @@ func newContext(draw webgpu.RenderDevice, surface webgpu.SurfaceDevice, quota *A
 		}
 	}()
 
-	c.viewport = c.draw.CreateBuffer(webgpu.BufferDescriptor{
-		Label: "viewport", Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 16,
-	})
-	if c.viewport == 0 {
-		return nil, c.stageDeviceErr(c.faultOr("gpu: viewport buffer creation failed"))
-	}
-	c.quads = growBuffer{label: "quads", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
-	c.glyphs = growBuffer{label: "glyphs", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
-	c.shadows = growBuffer{label: "shadows", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
-	c.images = growBuffer{label: "images", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
-	c.masks = growBuffer{label: "masks", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
-	c.layers = growBuffer{label: "layers", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
-	c.layerViews = growBuffer{label: "layer viewports", usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination}
-	if err := c.fault(); err != nil {
-		return nil, c.stageDeviceErr(err)
+	if err := c.initUploadSlots(); err != nil {
+		return nil, err
 	}
 	ok = true
 	return c, nil
+}
+
+func resolveUploadSlotCount(draw webgpu.RenderDevice) int {
+	ms, ok := draw.(multiSlotDevice)
+	if !ok {
+		return 1
+	}
+	n := ms.MaxInFlight()
+	if n <= 1 {
+		return 1
+	}
+	if n > maxUploadSlots {
+		return maxUploadSlots
+	}
+	return n
+}
+
+func (c *Context) activeSlot() *frameUploadSlot {
+	return &c.uploadSlots[c.slotIdx]
+}
+
+// advanceUploadSlot rotates to the next FIFO upload slot. Call only after
+// successfully submitting a non-empty command buffer referencing the active slot.
+func (c *Context) advanceUploadSlot() {
+	if c.slotCount > 1 {
+		c.slotIdx = (c.slotIdx + 1) % c.slotCount
+	}
+}
+
+func (c *Context) initUploadSlots() error {
+	for i := range c.slotCount {
+		s := &c.uploadSlots[i]
+		vp := c.draw.CreateBuffer(webgpu.BufferDescriptor{
+			Label: "viewport", Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 16,
+		})
+		if vp == 0 {
+			return c.stageDeviceErr(c.faultOr("gpu: viewport buffer creation failed"))
+		}
+		if err := c.fault(); err != nil {
+			c.draw.ReleaseBuffer(vp)
+			return c.stageDeviceErr(err)
+		}
+		s.viewport = vp
+		s.quads = growBuffer{label: "quads", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+		s.glyphs = growBuffer{label: "glyphs", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+		s.shadows = growBuffer{label: "shadows", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+		s.images = growBuffer{label: "images", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+		s.masks = growBuffer{label: "masks", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+		s.layers = growBuffer{label: "layers", usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination}
+		s.layerViews = growBuffer{label: "layer viewports", usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination}
+	}
+	return nil
+}
+
+func (c *Context) releaseUploadSlotBindGroups() {
+	for i := range c.slotCount {
+		s := &c.uploadSlots[i]
+		s.releaseSlots(c)
+		if s.mainGroup != 0 {
+			c.draw.ReleaseBindGroup(s.mainGroup)
+			s.mainGroup = 0
+		}
+		s.mainGen = 0
+	}
+}
+
+func (c *Context) releaseUploadSlotResources() {
+	for i := range c.slotCount {
+		s := &c.uploadSlots[i]
+		s.quads.release(c)
+		s.glyphs.release(c)
+		s.shadows.release(c)
+		s.images.release(c)
+		s.masks.release(c)
+		s.layers.release(c)
+		s.layerViews.release(c)
+		s.releaseMaskTexture(c)
+		if s.viewport != 0 {
+			c.draw.ReleaseBuffer(s.viewport)
+			s.viewport = 0
+		}
+	}
 }
 
 // Adapter describes the selected adapter.
@@ -404,11 +491,7 @@ func (c *Context) Close() {
 	c.releaseLayers()
 	c.releaseImages()
 	c.releaseMasks()
-	c.releaseSlots()
-	if c.mainGroup != 0 {
-		c.draw.ReleaseBindGroup(c.mainGroup)
-		c.mainGroup = 0
-	}
+	c.releaseUploadSlotBindGroups()
 	if c.glyphTex != 0 {
 		c.draw.ReleaseBindGroup(c.glyphTex)
 		c.glyphTex = 0
@@ -422,16 +505,7 @@ func (c *Context) Close() {
 	}
 	c.releaseLayouts()
 	c.releaseAtlas()
-	c.quads.release(c)
-	c.glyphs.release(c)
-	c.shadows.release(c)
-	c.images.release(c)
-	c.masks.release(c)
-	c.layers.release(c)
-	c.releaseMaskTexture()
-	if c.viewport != 0 {
-		c.draw.ReleaseBuffer(c.viewport)
-	}
+	c.releaseUploadSlotResources()
 	if c.shader != 0 {
 		c.draw.ReleaseShaderModule(c.shader)
 	}

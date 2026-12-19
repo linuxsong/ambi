@@ -1032,6 +1032,8 @@ ui.Button("save", "Save").Primary().Action(Save)           // 或 .OnClick(func(
 ui.Button("del", "Delete").Destructive().OnClick(…)         // 实心危险填充（Toolbar 内亦保持实心）；配 .Subtle().Destructive() 为轻量红字
 ui.Button("submit", "Submit").Loading(v.submitting)         // 加载态：纯文字 0 px 防抖居中 Spinner，有图标原地替换，保留焦点与语义 Busy，屏蔽点击/快捷键/Menu/悬停跳变
 ui.Button("add", "Add").Icon(ui.IconPlus)                   // 图标 + 文字；只要图标：Button("del", "").Icon(ui.IconTrash).Label("Delete")
+ui.Button("deploy", "Deploy").Content(ui.Row(ui.Icon(ui.IconFile), ui.Text("Deploy")).Gap(6))
+// ↑ 自定义纯展示内容（传 nil 恢复默认图标/文字，默认改用 MinHeight 可随内容增高；放入可交互子元素会让构建报错并保留旧帧）。内容无文字时请设 Label；Menu 下拉箭头仍仅在构造标签非空时显示，可溢出 Toolbar 的菜单标题取构造标签或 Label。
 ui.Button("bold", "B").Label("Bold").Checked(v.bold).OnToggle(func(cx *ui.Cx, on bool) { v.bold = on })
 // ↑ 切换按钮：语义是带 checked 的 button（macOS AXCheckBox/AXToggle），Agent 用 toggle。几个独立切换放进
 //   ui.Div().Role(ui.RoleGroup).Label("Format")
@@ -2005,10 +2007,10 @@ ui.Table("files", ui.Slice(v.rows, func(e Entry) string { return e.ID }),
 	ui.TextCol("size", "Size", func(e Entry) string { return e.Size }).Width(80).Align(ui.End).Sortable(),
 	ui.TextCol("note", "Note", func(e Entry) string { return e.Note }).Flex(2).Wrap(3), // 纯文本单元格，折行，最多 3 行
 ).RowHeight(26).Grow(1).
-	Sort(v.sortCol, v.sortDesc).                                      // 当前排序（列下标，-1 为无）
-	OnSort(func(cx *ui.Cx, col int, desc bool) { v.sortCol, v.sortDesc = col, desc; v.sort() }).
+	Sort(v.sorts...).                                                  // 当前排序列表（稳定列 ID，ui.TableSort）
+	OnSort(func(cx *ui.Cx, sorts []ui.TableSort) { v.sorts = sorts; v.sort() }).
 	Selected(v.sel).OnSelect(func(cx *ui.Cx, i int) { v.sel = i }).OnActivate(…).
-	OnCellClick(func(cx *ui.Cx, row, col int) { … }). // 可选：用单元格的值下钻
+	OnCellClick(func(cx *ui.Cx, row int, colID string) { … }).        // 可选：用单元格的值下钻
 	OnRowContextMenu(func(cx *ui.Cx, e Entry, i int, x, y float32) { … })
 ```
 
@@ -2016,16 +2018,20 @@ ui.Table("files", ui.Slice(v.rows, func(e Entry) string { return e.ID }),
   表头和行一起横向滚动（触控板/横向滚轮；行获得焦点时 Left/Right）。表格要有高度：`.Grow(1)` 或 `.Height()`。
 - 列宽：`.Width(px)` 固定；默认弹性，`.Flex(n)` 按比例分剩余宽度，不小于 `.MinWidth(px)`（默认 40）。
   拖动表头右缘的分隔条改列宽（变为固定宽度，不小于 MinWidth），框架按表格 ID 记住；想自己保存就用
-  `.OnColumnResize(func(cx, col, w))`，然后在下次渲染时把 w 传给该列的 `.Width`。
-- 排序是受控的：点击 `Sortable` 列的表头（再次点击切换方向）调用 `OnSort`，应用自己排序数据并通过 `Sort`
-  传回；表头显示升/降箭头。Agent 以 interact 能力 activate 表头即排序。
+  `.OnColumnResize(func(cx, colID, w))`，然后在下次渲染时把 w 传给该列的 `.Width`。聚焦表头时也可用 `mod+Left/Right` 按 10 px 调宽。
+- 排序是受控的，统一使用稳定列 ID（`ui.TableSort{ColumnID, Descending}`）：普通点击或 `Enter`/`Space` 切换单列主排序
+  （默认升序/降序两态，`.AllowUnsort(true)` 开启三态取消）；`Shift+Click` 或 `Shift+Enter`/`Shift+Space` 在
+  `.MultiSort(true)`（默认开启，可选 `.MaxSortColumns(n)`）下追加、翻转或移除次级排序，多列时表头显示序号徽标 `1`、`2`…。Agent 以 interact 能力 activate 表头即排序。
+- 列重排、显隐与列菜单：`.ReorderableColumns(true)` 开启表头拖拽重排（带 2 px 主题色插入线与横向边缘自动滚屏）与 `Alt+Left/Right`（RTL 镜像），
+  配合受控 `.ColumnOrder([]string)` / `.OnColumnOrderChange` 或非受控内部状态使用。`.HiddenColumns([]string)` / `.OnColumnVisibilityChange` 控制列显隐，
+  强制至少保留 1 列可见；单列可设 `.Movable(false)` / `.Hideable(false)`。`.ColumnMenu(true)` 开启内置右键/`Shift-F10` 列管理菜单（文案收口在 `Strings`，含显隐勾选与重置列）；`.ColumnContextMenu(fn)` 提供或追加自定义菜单项。
 - 有 `OnSelect` 时输入字母按第一个 `TextCol` 跳转（第 8 节“输入跳转”）；全是自定义列时用 `.Typeahead(fn)` 指定文字。
 - `.Selection(&v.sel)` 多选行，与 `List.Selection` 相同（点击单元格时按 Cmd/Ctrl、Shift 同样生效）。
 - 选择、激活、键盘、右键菜单与 `List` 完全相同；行列表的 ID 是 `<表格>/rows`：
 `cx.Focus("files/rows")`、`cx.ScrollToIndex("files/rows", i, ui.ScrollOptions{})`；更简单的是给表格 `.Ref(&v.files)`，Ref 指向的就是行列表
   （`v.files.Focus(cx)`、`v.files.ScrollToIndex(cx, i, ui.ScrollOptions{})`）。`.FocusStyle` 在行获得焦点时作用于整个表格。
 - `OnCellClick` 让表体单元格可用 Tab 聚焦、用 Enter 或 Space 激活；Agent 可用 interact 能力 activate 同一个单元格。
-  回调收到当前数据模型的行下标和列下标（从 0 开始）。有 `OnSelect` 时同时选中该行；单元格获得焦点时 Enter 激活单元格，
+  回调收到当前数据模型的行下标（从 0 开始）和稳定列 ID。有 `OnSelect` 时同时选中该行；单元格获得焦点时 Enter 激活单元格，
   行列表获得焦点时 Enter 仍激活选中行。右键仍打开行菜单。虚拟化范围外的行要先滚动到对应位置。
 - ID 与语义：表格 `files`（role `table`）→ 表头行 `files/header`（`row`）→ 表头 `files/header/size`
   （`columnheader`，排序列通过结构化 `SortDirection`（JSON `sort_direction`）报告 `"ascending"`/`"descending"` 并导出到 AccessKit `sort_direction`，不再把英文排序状态词写入 `Value`）；行 `files/rows/<key>`（`row`）→ 单元格
@@ -2088,8 +2094,8 @@ ui.InfoBar("sync-err", ui.InfoBarError).Title("Sync failed").
   加入按钮等接收输入的元素，或挂 Radio 内容同样禁止的处理器，会让构建报错并保留旧帧。
   要用 `Absolute().Top(0)` 贴到标签上边，在容纳标记的元素上设 `AlignSelf(ui.Stretch)`。
 - 标签栏获得焦点后 Left/Right（循环）/Home/End 切换；放不下时横向滚动（滚轮也可以），选中的标签自动滚到可见。
-  `Tab.Disabled(true)` 让鼠标、键盘和 Agent 跳过该项，也禁用关闭操作；应用仍可把它设为选中。`Closable(false)` 同时移除该项的关闭按钮和中键关闭。
-  整栏禁用（`Tabs.Disabled` 或祖先禁用）时只有栏变淡，标签不再叠加透明；`TabDisabledStyle` 仍作用于单独禁用的标签。
+  `Tab.Disabled(true)` 让鼠标、键盘和 Agent 跳过该项，也禁用关闭操作；应用仍可把它设为选中。`Closable(false)` 同时移除该项的关闭按钮和中键关闭。`MiddleClickClose(false)` 仅禁用中键关闭，保留关闭按钮和键盘关闭（Delete，macOS 上也含 Backspace）。
+  整栏禁用（`Tabs.Disabled` 或祖先禁用）时只有栏变淡，标签不再叠加透明；`TabStyle` 的 `Disabled` 回调仍作用于单独禁用的标签。
   栏获得焦点时，不带修饰键按 Delete 关闭选中的可关闭标签（macOS 上 Backspace 也行，即键盘上标着 delete 的那个键），
   调用 `OnClose`。键盘关闭后栏里还有可用标签时，焦点留在栏上并显示焦点环；栏空了或被移除时，焦点移到其后第一个可聚焦元素，
   没有就移到其前最近的一个，都没有就清空（栏在工具栏里时留在工具栏的相邻项）。应用拦下关闭（标签还在）时焦点不动；
@@ -2108,14 +2114,21 @@ ui.InfoBar("sync-err", ui.InfoBarError).Title("Sync failed").
   通用规则同样适用于其他控件：显式 `Height` 或 `Width`（含百分比、`HeightFull`、`WidthFull` 和 `Size`）让对应轴的默认最小值让位。
   显式最小值仍优先；只有显式最大值时，它会截低默认最小值。父容器拉伸和状态样式不清除默认最小值，可用 `MinHeight(0)` 或 `MinWidth(0)` 清除。
 - 选中指示条默认在底边，与标签同宽，厚 2 个逻辑像素，颜色取 `Theme.Accent`。下例把它移到顶边并缩到内容宽度。
-  `TabStyle` 设置所有标签的样式，其后可用 `TabSelectedStyle`、`TabHoverStyle`（只用于未选中项）、`TabDisabledStyle`（只用于单独禁用项）覆盖。
-  用 `IndicatorHidden(true)` 隐藏指示条，再用 `TabSelectedStyle` 加选中背景，可做卡片式标签。
+  `TabStyle` 与 `TabCloseStyle` 接收 `PartStyle`：`Base` 覆盖默认样式，`Selected` 在 `Base` 后细化选中标签，
+  `Hover`（标签仅作用于未选中项）、`Active` 与 `Disabled`（标签仅作用于单独禁用项）挂到状态样式上，切换时不重建视图。
+  `Tabs` 采用整栏单 Tab 停靠点，单个标签与关闭钮不单独获焦，因此 `TabStyle`/`TabCloseStyle` 的 `Focus` 不会触发。
+  用 `IndicatorHidden(true)` 隐藏指示条，再用 `TabStyle(ui.PartStyle{Selected: ...})` 加选中背景，可做卡片式标签。
 
 ```go
 tabs.IndicatorPosition(ui.TabIndicatorTop).IndicatorWidth(ui.TabIndicatorContentWidth).
 	IndicatorThickness(3).IndicatorColor(ui.RGB(0x3377aa)).IndicatorRadius(1.5).
-	TabStyle(func(s *ui.Style) { s.PaddingX(10) }).
-	TabSelectedStyle(func(s *ui.Style) { s.Background(ui.RGB(0xe9f3ff)) })
+	TabStyle(ui.PartStyle{
+		Base:     func(s *ui.Style) { s.PaddingX(10) },
+		Selected: func(s *ui.Style) { s.Background(ui.RGB(0xe9f3ff)) },
+	}).
+	TabCloseStyle(ui.PartStyle{
+		Hover: func(s *ui.Style) { s.Background(ui.RGB(0xdce6f2)) },
+	})
 
 tabs.TabContextMenu(func(cx *ui.Cx, key string) []ui.MenuItem {
 	return []ui.MenuItem{

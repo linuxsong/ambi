@@ -3877,12 +3877,11 @@ func TestTrayPanelPrepareFitAndShowReentryGuards(t *testing.T) {
 					}
 				}
 				fp.frameRequested = tc.preArmed
-				reqsBefore := fp.requests
 				boxH = 210
 				rt.invalidate(v)
 				// Ensure invalidate did not set frameRequested when testing idle case.
 				fp.frameRequested = tc.preArmed
-				reqsBefore = fp.requests
+				reqsBefore := fp.requests
 
 				tr.OpenPanel()
 				fp.onAfterResize = nil

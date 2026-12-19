@@ -834,9 +834,11 @@ func TestSealedPathScrollDoubleEvalPixelAndSceneEquivalence(t *testing.T) {
 					if partAfter.BoundsHits <= partBefore.BoundsHits ||
 						partAfter.BoundsMisses != partBefore.BoundsMisses ||
 						partAfter.BoundsFallbacks != partBefore.BoundsFallbacks ||
-						partAfter.KeyMisses <= partBefore.KeyMisses ||
-						partAfter.KeyFallbacks != partBefore.KeyFallbacks {
-						t.Fatalf("rounded_partial_clip expected Bounds hits + gradient Key miss with 0 fallbacks: before=%+v after=%+v",
+						partAfter.KeyHits <= partBefore.KeyHits ||
+						partAfter.KeyMisses != partBefore.KeyMisses ||
+						partAfter.KeyFallbacks != partBefore.KeyFallbacks ||
+						partAfter.CommandScans != partBefore.CommandScans {
+						t.Fatalf("rounded_partial_clip expected Bounds+Key hits with 0 misses, 0 fallbacks, and 0 scans: before=%+v after=%+v",
 							partBefore, partAfter)
 					}
 				}

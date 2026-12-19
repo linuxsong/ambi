@@ -97,7 +97,7 @@ func (w *window) State() platform.WindowState {
 
 // SetMaximized implements platform.GeometryWindow.
 func (w *window) SetMaximized(maximized bool) {
-	if w.closed || w.panel != nil || w.hidden || w.currentState() == platform.WindowStateMinimized {
+	if w.closed || w.panel != nil || w.hidden || w.modalBlocked || w.currentState() == platform.WindowStateMinimized {
 		return
 	}
 	if maximized {
@@ -132,7 +132,7 @@ func (w *window) SetFullScreen(fullScreen bool) {
 		return
 	}
 	if fullScreen {
-		if !w.canFullScreen() || w.geomPhase.fullScreenStyleActive() {
+		if w.modalBlocked || !w.canFullScreen() || w.geomPhase.fullScreenStyleActive() {
 			return
 		}
 		if w.geomPhase.exitingFullScreen() {
@@ -213,7 +213,7 @@ func (w *window) outerForDPI(physW, physH int32, dpi uint32) rect {
 	if w.menu != 0 {
 		hasMenu = 1
 	}
-	call(procAdjustWindowRectExForDpi, uintptr(unsafe.Pointer(&r)), w.style, hasMenu, 0, uintptr(dpi))
+	call(procAdjustWindowRectExForDpi, uintptr(unsafe.Pointer(&r)), w.style, hasMenu, w.exStyle, uintptr(dpi))
 	if w.overlay() {
 		r.top = 0
 	}
@@ -251,6 +251,15 @@ func (w *window) applyRestorePlacementBeforeShow(placementStr string, keepExisti
 		w.minWidth, w.minHeight, w.maxWidth, w.maxHeight,
 		displays, w.dpi, w.outerForDPI,
 	)
+	if !plan.hasPosition && !w.hidden && !keepExistingPos && w.parent != nil {
+		if mon, anchor, hasAnchor, ok := w.parentCenterMonitorAndAnchor(displays); ok {
+			plan = win32ResolveParentCenteredPlan(
+				w.normalWidth, w.normalHeight,
+				w.minWidth, w.minHeight, w.maxWidth, w.maxHeight,
+				mon, anchor, hasAnchor, w.dpi, w.outerForDPI,
+			)
+		}
+	}
 	w.normalWidth, w.normalHeight = plan.clampedW, plan.clampedH
 	hasPos := plan.hasPosition && !w.hidden
 	var cur rect

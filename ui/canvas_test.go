@@ -58,8 +58,8 @@ func checkPathBytes(t *testing.T, h *Headless) {
 		for _, e := range c.entries {
 			n += e.bytes()
 		}
-		if c.bytes != n || n == 0 {
-			t.Errorf("path cache counts %d bytes, entries hold %d", c.bytes, n)
+		if c.totalBytes() != n || n == 0 {
+			t.Errorf("path cache counts %d bytes (pixel=%d grid=%d), entries hold %d", c.totalBytes(), c.pixelBytes, c.gridBytes, n)
 		}
 	})
 }
@@ -394,8 +394,8 @@ func TestPathCacheBudget(t *testing.T) {
 		c.put(&pathEntry{key: uint64(i), img: img()})
 		c.endFrame()
 	}
-	if c.bytes > pathCacheBudget {
-		t.Errorf("bytes %d over budget", c.bytes)
+	if c.pixelBytes > pathCacheBudget || c.gridBytes != 0 {
+		t.Errorf("bytes (%d pixel, %d grid) over budget", c.pixelBytes, c.gridBytes)
 	}
 	if c.get(19) == nil || c.get(0) != nil {
 		t.Error("least recently used entries should go first")
@@ -412,8 +412,8 @@ func TestPathCacheBudget(t *testing.T) {
 	for range pathCacheMaxIdle + 2 {
 		c.endFrame()
 	}
-	if len(c.entries) != 0 || c.bytes != 0 {
-		t.Errorf("idle entries kept: %d (%d bytes)", len(c.entries), c.bytes)
+	if len(c.entries) != 0 || c.pixelBytes != 0 || c.gridBytes != 0 {
+		t.Errorf("idle entries kept: %d (%d pixel, %d grid bytes)", len(c.entries), c.pixelBytes, c.gridBytes)
 	}
 }
 

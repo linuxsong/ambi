@@ -22,8 +22,12 @@ func (n *node) rovingMode() uint8 {
 	return n.attrs.roving
 }
 
+func isRovingAttrHeader(n *node) bool {
+	return n != nil && n.role == RoleRow && n.rovingMode() == rovingAttrHeader
+}
+
 func isRovingAttrGroup(n *node) bool {
-	return n != nil && n.role == RoleGroup && n.rovingMode() == rovingAttrGroup
+	return n != nil && (n.role == RoleGroup && n.rovingMode() == rovingAttrGroup || isRovingAttrHeader(n))
 }
 
 func isRovingActionGroup(n *node) bool {
@@ -51,7 +55,7 @@ func (f *frame) isActiveRovingActionGroup(n *node) bool {
 	if n == nil {
 		return false
 	}
-	if n.role == RoleToolbar {
+	if n.role == RoleToolbar || isRovingAttrHeader(n) {
 		return true
 	}
 	if !isRovingAttrGroup(n) {
@@ -366,7 +370,7 @@ func (w *windowRuntime) radioGroupArrow(g, fn *node, key KeyName) bool {
 	if fn.role != RoleRadio || fn.radioExcluded() || w.presented.radioGroup(fn) != g {
 		return false
 	}
-	delta := 0
+	var delta int
 	switch g.ts.layoutDirection.logicalHorizontalKey(key) {
 	case KeyUp, KeyLeft:
 		delta = -1

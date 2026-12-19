@@ -180,7 +180,7 @@ func TestSetStringsUpdatesLabels(t *testing.T) {
 				return Div().ID("root").Column().SizeFull().Gap(4).Child(
 					SearchField("sf", q).OnChange(func(_ *Cx, s string) { q = s }).Width(200),
 					Tabs("tabs", "a").Tab("a", "Alpha").OnClose(func(*Cx, string) {}),
-					Table("tbl", model, col).Height(80).Width(200).OnColumnResize(func(*Cx, int, float32) {}),
+					Table("tbl", model, col).Height(80).Width(200).OnColumnResize(func(*Cx, string, float32) {}),
 					Split("split",
 						Pane("p1", Div().SizeFull()).Size(80).Label("Left"),
 						Pane("p2", Div().SizeFull()).Flex(1),

@@ -455,21 +455,29 @@ func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool
 	return pr
 }
 
+func compileTopRunPattern(run string) (top *regexp.Regexp, rest string, ok bool) {
+	elems := splitRunPattern(run)
+	re, err := regexp.Compile(elems[0])
+	if err != nil {
+		return nil, "", false
+	}
+	if len(elems) > 1 {
+		rest = "/" + strings.Join(elems[1:], "/")
+	}
+	return re, rest, true
+}
+
 // plainExclusives finds the exclusive tests of the packages a pass runs in
 // a plain go test, within the top-level part of its -run.
 func (g *goTester) plainExclusives(p *goTestPass, plain []listedPackage) (plainExclusive, error) {
 	var pe plainExclusive
 	var top *regexp.Regexp
 	if p.args.run != "" {
-		elems := splitRunPattern(p.args.run)
-		re, err := regexp.Compile(elems[0])
-		if err != nil {
+		var ok bool
+		top, pe.runRest, ok = compileTopRunPattern(p.args.run)
+		if !ok {
 			// go test reports the bad pattern.
 			return pe, nil
-		}
-		top = re
-		if len(elems) > 1 {
-			pe.runRest = "/" + strings.Join(elems[1:], "/")
 		}
 	}
 	names := map[string]bool{}

@@ -27,11 +27,30 @@ const (
 // unsupported OS or architecture.
 var ErrUnsupported = errors.New("gpu: native metal backend requires darwin/arm64")
 
-// OpenOptions controls adapter filtering during OpenWithOptions.
+const (
+	defaultMaxInFlight = 1
+	maxInFlightLimit   = 4
+)
+
+// OpenOptions controls adapter filtering and command queue depth during OpenWithOptions.
 type OpenOptions struct {
 	ExcludeSoftware bool
 	ForceSoftware   bool
 	AdapterOverride string
+	// MaxInFlight bounds concurrent in-flight command buffer submissions.
+	// Values <= 1 normalize to single-slot mode; values above the backend
+	// limit clamp to the supported upper bound.
+	MaxInFlight int
+}
+
+func normalizeMaxInFlight(n int) int {
+	if n <= defaultMaxInFlight {
+		return defaultMaxInFlight
+	}
+	if n > maxInFlightLimit {
+		return maxInFlightLimit
+	}
+	return n
 }
 
 // CandidateDiagnostic describes one enumerated Metal device and its selection outcome.
@@ -47,6 +66,7 @@ type OpenReport struct {
 	FormatVersion int
 	Backend       webgpu.Backend
 	AdapterFilter string
+	MaxInFlight   int
 	Selected      *webgpu.AdapterInfo
 	Candidates    []CandidateDiagnostic
 	ErrorStage    webgpu.Stage
@@ -187,6 +207,9 @@ func (r *OpenReport) FormatDiagnosticReport(windowBackend string, environ []stri
 		}
 		if r.AdapterFilter != "" {
 			fmt.Fprintf(&b, "  adapter_filter: %s\n", r.AdapterFilter)
+		}
+		if r.MaxInFlight > 0 {
+			fmt.Fprintf(&b, "  max_in_flight: %d\n", r.MaxInFlight)
 		}
 		if s := r.Selected; s != nil {
 			fmt.Fprintf(&b, "  selected_adapter: %s\n    type: %s (software=%v, virtual=%v)\n    driver: %q description: %q\n    vendor_id: 0x%04x device_id: 0x%04x\n    max_texture_dimension_2d: %d\n",

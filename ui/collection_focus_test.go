@@ -407,7 +407,7 @@ func testCollectionPinsFocusedRow(t *testing.T, headless func(*testing.T, View) 
 					return Button("edit", "Edit")
 				}).Width(120),
 			).Width(200).Height(125).RowHeight(25).Selected(selected).OnSelect(func(_ *Cx, i int) { selected = i }).
-				OnCellClick(func(*Cx, int, int) {})
+				OnCellClick(func(*Cx, int, string) {})
 		case "tree":
 			children := func(item string) []string {
 				if item == "group" {
@@ -746,7 +746,7 @@ func TestCollectionFocusRecoveryEdgeCases(t *testing.T) {
 					),
 					Table("tbl", Slice(rows, func(s string) string { return s }),
 						TextCol("c", "C", func(s string) string { return s }).Width(120),
-					).Width(200).Height(80).RowHeight(25).OnCellClick(func(*Cx, int, int) {}),
+					).Width(200).Height(80).RowHeight(25).OnCellClick(func(*Cx, int, string) {}),
 				)
 			})
 			h := headless(t, v)

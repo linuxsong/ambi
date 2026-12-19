@@ -919,7 +919,7 @@ func buildColorBarSlider(th *Theme, cfg colorBarSliderConfig) *DivElement {
 			if ev.Mods == ModShift {
 				step = cfg.stepLarge
 			}
-			next := cfg.value
+			var next float32
 			switch key {
 			case KeyLeft, KeyDown:
 				next = max(cfg.minVal, cfg.value-step)

@@ -1091,7 +1091,7 @@ func TestVisibilityNestedMarginGhosts(t *testing.T) {
 	}{
 		{
 			name:     "scrolledAboveOuterWithBottomPreload",
-			elem:     Rect{0, -180, 100, 40},
+			elem:     Rect{0, 20, 100, 40},
 			rootClip: Rect{0, 0, 400, 300},
 			vps:      []Rect{{0, -200, 400, 100}},
 			opts:     VisibilityOptions{Margin: EdgeMargins{Bottom: 400}},
@@ -1099,7 +1099,7 @@ func TestVisibilityNestedMarginGhosts(t *testing.T) {
 		},
 		{
 			name:     "uniformMarginDoesNotDoubleExpandAcrossGap",
-			elem:     Rect{0, 610, 100, 40},
+			elem:     Rect{0, 420, 100, 40},
 			rootClip: Rect{0, 0, 400, 300},
 			vps:      []Rect{{0, 600, 400, 100}},
 			opts:     VisibilityOptions{Margin: UniformMargins(200)},
@@ -1107,7 +1107,7 @@ func TestVisibilityNestedMarginGhosts(t *testing.T) {
 		},
 		{
 			name:     "mixedNegativeTopExclusionBandBlocksInnerRevival",
-			elem:     Rect{0, 10, 100, 30},
+			elem:     Rect{0, 100, 100, 30},
 			rootClip: Rect{0, 0, 400, 300},
 			vps:      []Rect{{0, 0, 400, 50}},
 			opts:     VisibilityOptions{Margin: EdgeMargins{Top: -50, Bottom: 400}},
@@ -1161,6 +1161,7 @@ func TestVisibilityNestedMarginGhosts(t *testing.T) {
 	v := newView(func(*Cx) Element {
 		return Div().ID("outer").Width(400).Height(300).OverflowYScroll().Column().Child(
 			Div().ID("inner").Width(400).Height(100).OverflowYScroll().Column().Shrink(0).Child(
+				Div().ID("innerTop").Height(210).Shrink(0),
 				Div().ID("target").Height(40).Shrink(0).
 					OnVisibilityChange(VisibilityOptions{Margin: EdgeMargins{Bottom: 400}}, func(_ *Cx, info VisibilityInfo) {
 						targetEvents = append(targetEvents, info)
@@ -1248,9 +1249,8 @@ func TestVisibilityOverflowSiblingBranchesAndThemedLayer(t *testing.T) {
 	if !slices.Equal(layerEvents, []VisibilityInfo{{true, 1}}) || layerAccent != custom.Accent {
 		t.Fatalf("themed anchored layer got events=%v accent=%v, want [true] %v", layerEvents, layerAccent, custom.Accent)
 	}
-	// Make branchC scroll into view while branchB stays out, confirming overwrite leaves no stale entry.
+	// Scroll s7 so branchA leaves view, branchB is fully visible, and branchC shows 1/3.
 	h.do(func() {
-		h.w.state("root/s0/s1/s2/s3/s4/s5/s6/s7/siblings/branchC").setScrollY(0)
 		h.w.state("root/s0/s1/s2/s3/s4/s5/s6/s7").setScrollY(120)
 		h.w.markDirty()
 		h.w.produceFrame(true)

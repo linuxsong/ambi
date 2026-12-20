@@ -159,32 +159,40 @@ func (r stateRead) changed() bool {
 	return r.fields&(1<<(st.lastField-1)) != 0
 }
 
-func (st *elemState) setHovered(v bool) {
+func (st *elemState) setHovered(v bool) bool {
 	if st.hovered != v {
 		st.hovered = v
 		st.changed(stateHover)
+		return true
 	}
+	return false
 }
 
-func (st *elemState) setPressed(v bool) {
+func (st *elemState) setPressed(v bool) bool {
 	if st.pressed != v {
 		st.pressed = v
 		st.changed(statePress)
+		return true
 	}
+	return false
 }
 
-func (st *elemState) setDragging(v bool) {
+func (st *elemState) setDragging(v bool) bool {
 	if st.dragging != v {
 		st.dragging = v
 		st.changed(stateDragging)
+		return true
 	}
+	return false
 }
 
-func (st *elemState) setDragOver(v bool) {
+func (st *elemState) setDragOver(v bool) bool {
 	if st.dragOver != v {
 		st.dragOver = v
 		st.changed(stateDragOver)
+		return true
 	}
+	return false
 }
 
 func (st *elemState) setScroll(p Point) {
@@ -264,6 +272,9 @@ func (w *windowRuntime) idStateChanged(id string, field stateFields) {
 	}
 	if st := w.states[id]; st != nil {
 		st.changed(field)
+	}
+	if field&stateStyleFields != 0 {
+		w.noteCandidateStyleState(id, field)
 	}
 }
 

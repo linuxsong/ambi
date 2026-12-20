@@ -152,6 +152,9 @@ type windowRuntime struct {
 	semRev                                    uint64
 	compTx                                    *compCommitState
 	compTxScratch                             *compCommitState
+	frameTx                                   *frameTx
+	frameTxScratch                            *frameTx
+	activeStyleWatches                        map[string]*elemState
 	motionStageScratch                        *motionStage
 	paintIDs                                  map[string]bool
 	paintStyles                               map[string]preparedPaintStyle // callback results retained through a fallback
@@ -2647,8 +2650,9 @@ func (w *windowRuntime) closeRuntime() {
 	w.skipSlots, w.stagedSkips = nil, nil
 	w.forEaches, w.stagedForEaches = nil, nil
 	w.managedComponents, w.componentChildren, w.retiredChildren, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil
-	w.interPass, w.deferredErrs, w.compTx = nil, nil, nil
-	w.motionStageScratch, w.interPassScratch, w.compTxScratch = nil, nil, nil
+	w.interPass, w.deferredErrs, w.compTx, w.frameTx = nil, nil, nil, nil
+	w.motionStageScratch, w.interPassScratch, w.compTxScratch, w.frameTxScratch = nil, nil, nil, nil
+	w.activeStyleWatches = nil
 	w.dropRefs()
 	if w.app == nil || w.app.allExecutorsStopped() {
 		if owner, ok := w.plat.(platform.OffThreadSurfaceOwner); ok {
@@ -3152,6 +3156,9 @@ func (w *windowRuntime) clearComponentLifecycleOnClose() {
 	w.motionStageScratch = nil
 	w.interPassScratch = nil
 	w.compTxScratch = nil
+	w.frameTx = nil
+	w.frameTxScratch = nil
+	w.activeStyleWatches = nil
 }
 
 func (w *windowRuntime) isCompCleared(e *viewEntry, c Element) bool {

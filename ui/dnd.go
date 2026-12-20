@@ -233,7 +233,7 @@ func (w *windowRuntime) dragMove(p Point) bool {
 		w.cancelTextClickInternal()
 		w.applyTeardownPaintOnly(&plan)
 		w.hideTooltip()
-		w.state(d.src).setDragging(true)
+		w.setStateDragging(d.src, w.state(d.src), true)
 	}
 	moved := p != d.last
 	d.last = p
@@ -335,7 +335,7 @@ func (w *windowRuntime) clearDragOverState(d *dndState) string {
 	prev := d.over
 	d.over = ""
 	if st := w.states[prev]; st != nil {
-		st.setDragOver(false)
+		w.setStateDragOver(prev, st, false)
 	}
 	w.markDirty()
 	return prev
@@ -373,7 +373,7 @@ func (w *windowRuntime) setDragOver(id string) {
 		return
 	}
 	d.over = id
-	w.state(id).setDragOver(true)
+	w.setStateDragOver(id, w.state(id), true)
 	w.markDirty()
 }
 
@@ -437,7 +437,7 @@ func (w *windowRuntime) endDrag(notify bool) {
 	d.clearTransient()
 	if !d.external {
 		if st := w.states[d.src]; st != nil {
-			st.setDragging(false)
+			w.setStateDragging(d.src, st, false)
 			if st.anim != nil {
 				st.anim.opacity.init = false // no fade from DraggingStyle
 			}

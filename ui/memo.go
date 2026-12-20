@@ -311,17 +311,21 @@ func (w *windowRuntime) replaySkipDeps(e *viewEntry, deps skipDepFlags, parentDe
 		return
 	}
 	if e != nil {
+		var mask viewWindowDeps
 		if deps&skipDepWindowSize != 0 {
-			e.windowDeps |= viewDepWindowSize
+			mask |= viewDepWindowSize
 		}
 		if deps&skipDepWindowScale != 0 {
-			e.windowDeps |= viewDepWindowScale
+			mask |= viewDepWindowScale
 		}
 		if deps&skipDepTitleBarArea != 0 {
-			e.windowDeps |= viewDepTitleBarArea
+			mask |= viewDepTitleBarArea
 		}
 		if deps&skipDepMenuBar != 0 {
-			e.windowDeps |= viewDepMenuBar
+			mask |= viewDepMenuBar
+		}
+		if mask != 0 {
+			w.saveViewWindowDep(e, mask)
 		}
 	}
 	if parentDeps != nil {
@@ -551,7 +555,7 @@ func skipEvalVerifyKey(key skipSlotKey) string {
 func (b *builder) skipBaseValid(r builtComponent, found bool, scope string, dir LayoutDirection) bool {
 	return found && !r.dirty && r.scope == scope &&
 		(r.readDirection == LayoutDirectionAutomatic || r.readDirection == dir) &&
-		(!r.readTheme || themesEqual(r.theme, b.th))
+		(r.readFlags&viewReadTheme == 0 || themesEqual(r.theme, b.th))
 }
 
 func (b *builder) skipCanSkip(slot *skipSlot, r builtComponent, found bool, el Element, plan *observedPropPlan, scope string, dir LayoutDirection) bool {

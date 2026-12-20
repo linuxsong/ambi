@@ -24,6 +24,14 @@ const (
 	viewDepMenuBar
 )
 
+type viewReadFlags uint8
+
+const (
+	viewReadTheme viewReadFlags = 1 << iota
+	viewReadScope
+	// Bit 1<<2 is reserved for component styles read tracking.
+)
+
 type viewEntry struct {
 	viewMetrics // empty without ambi_metrics; not last, so it takes no space
 	view        View
@@ -41,7 +49,7 @@ type viewEntry struct {
 	committed  bool
 	// calendarReading deduplicates pending today reads within one build pass.
 	calendarReading bool
-	readTheme       bool // true when Render read Cx.Theme
+	readFlags       viewReadFlags // dependency flags recorded during Render
 	themeSnapshot   *Theme
 
 	pass     uint64 // build pass that last reached the view
@@ -501,6 +509,8 @@ func (w *windowRuntime) state(id string) *elemState {
 	w.seeState(id, st)
 	if w.interPass != nil {
 		w.interPass.noteState(id, st)
+	} else if tx := w.activeFrameTx(); tx != nil {
+		tx.noteFreshState(id, st)
 	}
 	return st
 }
@@ -524,6 +534,8 @@ func (w *windowRuntime) addState(id string, st *elemState) *elemState {
 	w.live.addState(w.gen, id, st)
 	if w.interPass != nil {
 		w.interPass.noteState(id, st)
+	} else if tx := w.activeFrameTx(); tx != nil {
+		tx.noteFreshState(id, st)
 	}
 	return st
 }
@@ -1749,7 +1761,7 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	if capID != "" && f.byID.get(capID) == nil {
 		cancelState = w.states[capID]
 	}
-	w.reconcileStyleWatches(f, cancelState)
+	focusNeedsFrame := w.reconcileStyleWatches(f, cancelState)
 	w.snapshotNavStacksBeforeLiveness(prev, f, startFocus)
 	w.commitLiveness(f)
 	w.commitAreas(f)
@@ -1758,6 +1770,7 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	w.reconcileCommitSelection(f)
 	w.commitValueReads()
 	w.commitSkipSlots()
+	w.finishFrameTxCommit(f, focusNeedsFrame)
 	w.enqueuePostCommitErrors(f.reportErrs...)
 	w.enqueuePostCommitErrors(st.actionErrs...)
 	w.enqueuePostCommitErrors(f.radioErrors...)
@@ -3372,15 +3385,16 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 	w.rollbackSkipSlots()
 	w.rollbackForEaches()
 	w.rollbackValueReads()
+	w.discardEditorMeasurements()
+	w.discardCalendarReads()
 	if !w.closed {
-		w.restoreCandidateFocus(w.frameTx)
+		w.rollbackCandidateTruth(w.frameTx, ip)
 	}
 	if w.frameTx != nil {
 		w.frameTx.reset()
 		w.frameTx = nil
 	}
 	w.layoutStale = true
-	w.discardEditorMeasurements()
 	w.resetLayoutTrees()
 	w.nextGen()
 	w.resetBuildCaches()

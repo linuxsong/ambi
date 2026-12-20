@@ -84,7 +84,7 @@ func (b *builder) componentIdentity(e *viewEntry, c componentElement, parent *no
 		return c
 	}
 	changedDirection := found && r.readDirection != LayoutDirectionAutomatic && r.direction != direction
-	changedTheme := found && r.readTheme && !themesEqual(r.theme, b.th)
+	changedTheme := found && r.readFlags&viewReadTheme != 0 && !themesEqual(r.theme, b.th)
 	otherScope := found && r.scope != scope
 	if otherScope || changedDirection || changedTheme || len(b.w.componentSites) != 0 {
 		site := componentSite{owner: e.view, componentElement: c, scope: scope}
@@ -140,8 +140,8 @@ type builtComponent struct {
 	build         *viewBuildCache
 	parentOutput  uint64 // output that supplied this component's properties
 	output        uint64 // identifies its own Build output to nested components
-	dirty         bool   // a Value read by Build has changed
-	readTheme     bool   // true when Build read Cx.Theme
+	dirty         bool          // a Value read by Build has changed
+	readFlags     viewReadFlags // dependency flags recorded during Build
 	overwritten   bool   // overwrote or replaced a previously committed output
 	committed     bool   // cached output was committed as part of a presented frame
 	tracked       bool   // candidate tracked for release or boundary inspection
@@ -273,8 +273,8 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 		refreshRow := !path && ordinaryComponent && b.freshListRow() && r.seenPass != w.passSeq
 		if found && !r.dirty && !refreshRow && r.parentOutput == parentOutput && r.scope == scope &&
 			(r.readDirection == LayoutDirectionAutomatic || r.readDirection == direction) &&
-			(!r.readTheme || themesEqual(r.theme, b.th)) {
-			if r.readTheme && b.skipThemeDeps != nil {
+			(r.readFlags&viewReadTheme == 0 || themesEqual(r.theme, b.th)) {
+			if r.readFlags&viewReadTheme != 0 && b.skipThemeDeps != nil {
 				*b.skipThemeDeps |= skipDepTheme
 			}
 			r.seen, r.seenPass = w.gen, w.passSeq
@@ -299,7 +299,7 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 		}
 		if w.verifying() && w.verify.repaint && found && (r.dirty || r.scope != scope ||
 			(r.readDirection != LayoutDirectionAutomatic && r.readDirection != direction) ||
-			(r.readTheme && !themesEqual(r.theme, b.th))) {
+			(r.readFlags&viewReadTheme != 0 && !themesEqual(r.theme, b.th))) {
 			panic(fmt.Sprintf("incremental verification: repaint skipped invalidated component %q", scope))
 		}
 	}
@@ -308,7 +308,7 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 		run = w.metricBuildStart(e, c, scope, direction, b.th, cache)
 	}
 	var readDirection LayoutDirection
-	var readTheme bool
+	var readFlags viewReadFlags
 	var eventKey string
 	if w.verify != nil {
 		if cache {
@@ -356,7 +356,7 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 		if cx.readDirection {
 			readDirection = direction
 		}
-		readTheme = cx.readTheme
+		readFlags = cx.readFlags
 		return el
 	})
 	if frameMetricsEnabled {
@@ -396,7 +396,7 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 		w.outputs++
 		tracked := !w.verifying() && ordinary && (w.isManagedComponent(e, c) || isDynamic)
 		r = builtComponent{el: el, scope: scope, readDirection: readDirection, direction: direction,
-			readTheme: readTheme, theme: b.th, overwritten: wasHistorical, tracked: tracked,
+			readFlags: readFlags, theme: b.th, overwritten: wasHistorical, tracked: tracked,
 			build: r.build, parentOutput: parentOutput, output: w.outputs, seen: w.gen, seenPass: w.passSeq}
 		e.comps[c] = r
 		if ordinary && !w.verifying() {

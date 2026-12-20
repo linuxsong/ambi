@@ -42,7 +42,7 @@ type Cx struct {
 	trackDeps      bool
 	direction      LayoutDirection
 	readDirection  bool
-	readTheme      bool
+	readFlags      viewReadFlags
 	th             *Theme
 	valuePhase     valueReadPhase
 	valueComponent Element // the pointer component whose Build owns the reads
@@ -84,7 +84,7 @@ func (cx *Cx) Theme() *Theme {
 		return nil
 	}
 	if cx.trackDeps {
-		cx.readTheme = true
+		cx.readFlags |= viewReadTheme
 	}
 	if !cx.w.rechecking {
 		if b := cx.w.activeBuilder; b != nil && b.f != nil && b.f.work && b.skipThemeDeps != nil {
@@ -128,9 +128,7 @@ func (cx *Cx) WindowSize() Size {
 		return Size{}
 	}
 	if cx.trackDeps {
-		if e := w.views[cx.view]; e != nil {
-			e.windowDeps |= viewDepWindowSize
-		}
+		w.saveViewWindowDep(w.views[cx.view], viewDepWindowSize)
 	}
 	cx.recordSkipDep(skipDepWindowSize)
 	return w.windowLogicalSize()
@@ -153,9 +151,7 @@ func (cx *Cx) MeasureText(s string, st TextStyle) Size {
 	if !w.detached && w.scale > 0 {
 		scale = w.scale
 		if cx.trackDeps {
-			if e := w.views[cx.view]; e != nil {
-				e.windowDeps |= viewDepWindowScale
-			}
+			w.saveViewWindowDep(w.views[cx.view], viewDepWindowScale)
 		}
 		cx.recordSkipDep(skipDepWindowScale)
 	}
@@ -208,6 +204,9 @@ func (cx *Cx) Focus(id string) {
 func (cx *Cx) ID(id string) string {
 	if cx.scoped {
 		return joinID(cx.scope, id)
+	}
+	if cx.trackDeps {
+		cx.readFlags |= viewReadScope
 	}
 	if e := cx.w.views[cx.view]; e != nil {
 		return joinID(e.scope, id)

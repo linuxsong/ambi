@@ -808,7 +808,7 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 	outerChanged := !found || r.output == 0 || r.parentOutput != ownerOutput || r.scope != feScope ||
 		activeLocalGen != b.localCallbackGen ||
 		(r.readDirection != LayoutDirectionAutomatic && r.readDirection != ts.layoutDirection) ||
-		(r.readTheme && !themesEqual(r.theme, b.th))
+		(r.readFlags&viewReadTheme != 0 && !themesEqual(r.theme, b.th))
 	km := adapter.keyedVersion()
 	if w.verifyValueReaders != nil {
 		w.checkValueVersions(valueReaderKey{owner, s, valueBuild})
@@ -1137,7 +1137,7 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, slotKey forEac
 	km := adapter.keyedVersion()
 	outerInvalid := !outerFound || outerR.output == 0 || outerR.parentOutput != ownerOutput || outerR.scope != feScope ||
 		(outerR.readDirection != LayoutDirectionAutomatic && outerR.readDirection != ts.layoutDirection) ||
-		(outerR.readTheme && !themesEqual(outerR.theme, b.th)) ||
+		(outerR.readFlags&viewReadTheme != 0 && !themesEqual(outerR.theme, b.th)) ||
 		(w.verify.repaint && outerR.dirty)
 	freshLocal := evaluated && b.freshLocalOutput()
 	outerChanged := outerInvalid || freshLocal
@@ -1214,7 +1214,7 @@ func (b *builder) buildForEachVerify(adapter forEachModelAdapter, slotKey forEac
 		}
 		ranBuild := ranAll || entry == nil || !hasR || r.dirty || r.parentOutput != outerR.output || r.scope != rowScope ||
 			(r.readDirection != LayoutDirectionAutomatic && r.readDirection != ts.layoutDirection) ||
-			(r.readTheme && !themesEqual(r.theme, b.th)) ||
+			(r.readFlags&viewReadTheme != 0 && !themesEqual(r.theme, b.th)) ||
 			rowChanged
 		if w.verify.repaint && ranBuild {
 			b.errorf("incremental verification: repaint attempted while ForEach row %q %s requires rebuild", k, atScope(feScope))

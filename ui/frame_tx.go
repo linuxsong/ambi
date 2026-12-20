@@ -41,7 +41,34 @@ type pendingStyleWatchOp struct {
 	nb *nodeBuild // nil sentinel clears the watch
 }
 
-const pendingStyleIdxShrinkThreshold = 256
+const (
+	pendingStyleIdxShrinkThreshold = 256
+	frameTxSliceShrinkThreshold    = 1024
+)
+
+type viewEntrySnap struct {
+	el            Element
+	scope         string
+	readDirection LayoutDirection
+	direction     LayoutDirection
+	windowDeps    viewWindowDeps
+	dirty         bool
+	readFlags     viewReadFlags
+	themeSnapshot *Theme
+	rendered      uint64
+	output        uint64
+	nodes         nodeHint
+}
+
+type freshStateRecord struct {
+	id string
+	st *elemState
+}
+
+type savedTwinEntry struct {
+	existed bool
+	prev    notifyTwin
+}
 
 // frameTx holds uncommitted per-build-attempt candidate state that must stay
 // isolated from committed window state until Boundary 1 reconciliation.
@@ -61,13 +88,31 @@ type frameTx struct {
 	// build-time focus change. Consumed by classifyRestyle on the next pass,
 	// or promoted to committed styleDirty on commit if no subsequent pass ran.
 	candidateStyleDirty map[string]struct{}
-	// styleCommitPending marks that frameTxScratch holds a successfully built
+	// commitPending marks that frameTxScratch holds a successfully built
 	// candidate frame awaiting Boundary 1 reconciliation.
-	styleCommitPending bool
+	commitPending bool
 	// focusNeedsFrame defers build-time focus markDirty requests until
 	// Boundary 1 commit so a failed build cannot leave an idle frame spin.
 	focusNeedsFrame bool
 	focus           candidateFocusSnapshot
+
+	addedViews    map[View]*viewEntry
+	savedViews    map[*viewEntry]viewEntrySnap
+	freshStates   []freshStateRecord
+	animViewsMark int
+	areaIDsMark   int
+	decoIDsMark   int
+	savedTwins    map[any]savedTwinEntry
+}
+
+func resetFrameTxSlice[T any](s []T) []T {
+	if len(s) != 0 {
+		clear(s)
+	}
+	if cap(s) > frameTxSliceShrinkThreshold {
+		return nil
+	}
+	return s[:0]
 }
 
 func (tx *frameTx) reset() {
@@ -90,9 +135,89 @@ func (tx *frameTx) reset() {
 	tx.passCount = 0
 	tx.commitGen = 0
 	clear(tx.candidateStyleDirty)
-	tx.styleCommitPending = false
+	tx.commitPending = false
 	tx.focusNeedsFrame = false
 	tx.focus.reset()
+
+	if len(tx.addedViews) > pendingStyleIdxShrinkThreshold {
+		tx.addedViews = nil
+	} else {
+		clear(tx.addedViews)
+	}
+	if len(tx.savedViews) > pendingStyleIdxShrinkThreshold {
+		tx.savedViews = nil
+	} else {
+		clear(tx.savedViews)
+	}
+	tx.freshStates = resetFrameTxSlice(tx.freshStates)
+	tx.animViewsMark = 0
+	tx.areaIDsMark = 0
+	tx.decoIDsMark = 0
+	if len(tx.savedTwins) > pendingStyleIdxShrinkThreshold {
+		tx.savedTwins = nil
+	} else {
+		clear(tx.savedTwins)
+	}
+}
+
+func (tx *frameTx) noteAddedView(v View, e *viewEntry) {
+	if tx.addedViews == nil {
+		tx.addedViews = make(map[View]*viewEntry)
+	}
+	tx.addedViews[v] = e
+}
+
+func (tx *frameTx) saveView(e *viewEntry) {
+	if tx == nil || e == nil {
+		return
+	}
+	if tx.addedViews[e.view] == e {
+		return
+	}
+	if _, ok := tx.savedViews[e]; ok {
+		return
+	}
+	if tx.savedViews == nil {
+		tx.savedViews = make(map[*viewEntry]viewEntrySnap)
+	}
+	tx.savedViews[e] = viewEntrySnap{
+		el:            e.el,
+		scope:         e.scope,
+		readDirection: e.readDirection,
+		direction:     e.direction,
+		windowDeps:    e.windowDeps,
+		dirty:         e.dirty,
+		readFlags:     e.readFlags,
+		themeSnapshot: e.themeSnapshot,
+		rendered:      e.rendered,
+		output:        e.output,
+		nodes:         e.nodes,
+	}
+}
+
+func (tx *frameTx) noteFreshState(id string, st *elemState) {
+	tx.freshStates = append(tx.freshStates, freshStateRecord{id: id, st: st})
+}
+
+func (tx *frameTx) saveTwin(key any, twins map[any]notifyTwin) {
+	if _, exists := tx.savedTwins[key]; exists {
+		return
+	}
+	if tx.savedTwins == nil {
+		tx.savedTwins = make(map[any]savedTwinEntry)
+	}
+	prev, existed := twins[key]
+	tx.savedTwins[key] = savedTwinEntry{existed: existed, prev: prev}
+}
+
+func (w *windowRuntime) saveViewWindowDep(e *viewEntry, flag viewWindowDeps) {
+	if e == nil || e.windowDeps&flag != 0 {
+		return
+	}
+	if tx := w.activeFrameTx(); tx != nil {
+		tx.saveView(e)
+	}
+	e.windowDeps |= flag
 }
 
 func (tx *frameTx) appendPendingStyleWatch(st *elemState, nb *nodeBuild) {
@@ -186,6 +311,9 @@ func (w *windowRuntime) acquireFrameTx() *frameTx {
 		w.frameTxScratch = tx
 	}
 	tx.reset()
+	tx.animViewsMark = len(w.animViews)
+	tx.areaIDsMark = len(w.areaIDs)
+	tx.decoIDsMark = len(w.decoIDs)
 	return tx
 }
 
@@ -473,15 +601,16 @@ func (w *windowRuntime) reconcileNonInheritedStyleWatches(f *frame) {
 
 // reconcileStyleWatches commits sparse candidate styleWatch updates and clears
 // watches on removed or replaced nodes against the winning frame f before
-// commitLiveness, focus reconciliation, and capture cancellation run.
-func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelState *elemState) {
+// commitLiveness, focus reconciliation, and capture cancellation run. It returns
+// whether deferred build-time focus scheduling must be triggered after tx.reset.
+func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelState *elemState) bool {
 	if cancelState != nil {
 		w.clearCommittedStyleWatch(cancelState, 0)
 	}
 	tx := w.frameTxScratch
-	hasTx := tx != nil && tx.styleCommitPending && tx.commitGen == f.gen
+	hasTx := tx != nil && tx.commitPending && tx.commitGen == f.gen
 	if !hasTx && len(w.styleDirty) == 0 && len(w.activeStyleWatches) == 0 && len(w.dropBuf) == 0 {
-		return
+		return false
 	}
 	refreshed := 0
 	if hasTx {
@@ -501,15 +630,20 @@ func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelState *elemState) 
 	}
 	w.pruneStyleDirty(w.styleFrameSeq)
 	if !hasTx {
-		return
+		return false
 	}
 	for id := range tx.candidateStyleDirty {
 		if st := w.states[id]; st != nil && st.styleWatch != nil {
 			w.styleStateChanged(id)
 		}
 	}
-	focusNeedsFrame := tx.focusNeedsFrame
-	tx.reset()
+	return tx.focusNeedsFrame
+}
+
+func (w *windowRuntime) finishFrameTxCommit(f *frame, focusNeedsFrame bool) {
+	if tx := w.frameTxScratch; tx != nil && tx.commitPending && tx.commitGen == f.gen {
+		tx.reset()
+	}
 	if focusNeedsFrame && !w.closed {
 		w.markDirty()
 	}
@@ -520,7 +654,7 @@ func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelState *elemState) 
 // focus baseline to the winning frame's focus.
 func (w *windowRuntime) reconcileCandidateFocusSideEffects(prev, f *frame) {
 	tx := w.frameTxScratch
-	if tx == nil || !tx.styleCommitPending || tx.commitGen != f.gen || !tx.focus.saved {
+	if tx == nil || !tx.commitPending || tx.commitGen != f.gen || !tx.focus.saved {
 		return
 	}
 	oldFocus, oldVisible := tx.focus.focus, tx.focus.focusVisible
@@ -620,4 +754,95 @@ func (w *windowRuntime) restoreCandidateFocus(tx *frameTx) {
 		}
 	}
 	snap.reset()
+}
+
+// restoreCandidateViews restores viewEntry truth fields individually (never
+// assigning the whole struct, preserving build/comps/seen/pass) and deletes
+// views newly created during the failed build attempt.
+func (w *windowRuntime) restoreCandidateViews(tx *frameTx) {
+	for e, snap := range tx.savedViews {
+		e.el = snap.el
+		e.scope = snap.scope
+		e.readDirection = snap.readDirection
+		e.direction = snap.direction
+		e.windowDeps = snap.windowDeps
+		e.dirty = snap.dirty
+		e.readFlags = snap.readFlags
+		e.themeSnapshot = snap.themeSnapshot
+		e.rendered = snap.rendered
+		e.output = snap.output
+		e.nodes = snap.nodes
+	}
+	for v, e := range tx.addedViews {
+		if w.views[v] == e {
+			delete(w.views, v)
+		}
+	}
+}
+
+func (w *windowRuntime) restoreCandidateFreshStates(tx *frameTx, ip *interPassRecord) {
+	for _, rec := range tx.freshStates {
+		if ip != nil && ip.states[rec.id] == rec.st {
+			continue
+		}
+		if w.states[rec.id] == rec.st {
+			delete(w.states, rec.id)
+		}
+	}
+}
+
+func (w *windowRuntime) pruneIDSliceFrom(ids []string, mark int, keep func(*elemState) bool) []string {
+	if mark >= len(ids) {
+		return ids
+	}
+	dst := mark
+	for _, id := range ids[mark:] {
+		if st := w.states[id]; st != nil && keep(st) {
+			ids[dst] = id
+			dst++
+		}
+	}
+	clear(ids[dst:])
+	return ids[:dst]
+}
+
+func (w *windowRuntime) restoreCandidateMarkers(tx *frameTx) {
+	if tx.animViewsMark < len(w.animViews) {
+		clear(w.animViews[tx.animViewsMark:])
+		w.animViews = w.animViews[:tx.animViewsMark]
+	}
+	w.areaIDs = w.pruneIDSliceFrom(w.areaIDs, tx.areaIDsMark, func(st *elemState) bool {
+		return st.area != nil
+	})
+	w.decoIDs = w.pruneIDSliceFrom(w.decoIDs, tx.decoIDsMark, func(st *elemState) bool {
+		return st.deco != nil
+	})
+}
+
+func (w *windowRuntime) restoreCandidateTwins(tx *frameTx) {
+	if !w.verifyNotify {
+		return
+	}
+	for k, entry := range tx.savedTwins {
+		if !entry.existed {
+			delete(w.notifyTwins, k)
+			continue
+		}
+		if w.notifyTwins == nil {
+			w.notifyTwins = map[any]notifyTwin{}
+		}
+		w.notifyTwins[k] = entry.prev
+	}
+	clear(w.compOrders)
+}
+
+func (w *windowRuntime) rollbackCandidateTruth(tx *frameTx, ip *interPassRecord) {
+	if tx == nil || w.closed {
+		return
+	}
+	w.restoreCandidateFocus(tx)
+	w.restoreCandidateViews(tx)
+	w.restoreCandidateFreshStates(tx, ip)
+	w.restoreCandidateMarkers(tx)
+	w.restoreCandidateTwins(tx)
 }

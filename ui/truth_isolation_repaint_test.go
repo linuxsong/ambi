@@ -8086,46 +8086,97 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		defer h.Close()
 		noErrors(t, h)
 
-		// Open hidden dialog in failing frame -> dlgComp goes into dynamicComponents -> newComponents.
+		// Step 1: open visible dialog in a failing frame -> dlgComp enters layerComponents/newComponents
+		// and survives rollback in e.comps/w.layerComponents for the next frame.
 		h.do(func() {
 			openDialog.Set(true)
-			hideDialog.Set(true)
+			hideDialog.Set(false)
 			failFrame.Set(true)
 		})
 		h.Settle()
 		if len(h.Errors()) != 1 {
 			t.Fatalf("expected failed dialog frame error, got %v", h.Errors())
 		}
+		var hasDlg, inLayer, committed bool
+		var rootChildren int
+		inspectDlg := func() {
+			h.do(func() {
+				e := h.w.views[root]
+				var bc builtComponent
+				bc, hasDlg = e.comps[dlgComp]
+				committed = bc.committed
+				_, inLayer = h.w.layerComponents[componentUse{e, dlgComp}]
+				rootChildren = len(h.w.presented.root.children)
+			})
+		}
+		inspectDlg()
+		if !hasDlg || !inLayer {
+			t.Fatalf("step 1: expected failed visible dialog component tracked in e.comps and layerComponents, got hasDlg=%v inLayer=%v", hasDlg, inLayer)
+		}
 
-		// Recover in 2-pass reuseWhole while hidden dialog remains open -> dlgComp retained.
+		// Step 2: recover visible dialog across a 2-pass OnSizeChange rebuild -> dlgComp commits and stays mounted.
 		h.do(func() {
 			failFrame.Set(false)
 			boxW.Set(95)
 		})
 		h.Settle()
 		if len(h.Errors()) != 1 {
-			t.Fatalf("unexpected error recovering hidden dialog frame: %v", h.Errors())
+			t.Fatalf("step 2: unexpected error recovering visible dialog frame: %v", h.Errors())
 		}
-		h.do(func() {
-			if _, hasDlg := h.w.views[root].comps[dlgComp]; !hasDlg {
-				t.Fatal("expected hidden dynamic dialog component retained during 2-pass recovery")
-			}
-		})
+		if !pass2Hit.Load() {
+			t.Fatal("step 2: expected 2-pass OnSizeChange rebuild")
+		}
+		if h.Find("root/my-dlg/body/dlg-txt") == nil {
+			t.Fatal("step 2: expected visible dialog component mounted at root/my-dlg/body/dlg-txt")
+		}
+		inspectDlg()
+		if !hasDlg || !committed {
+			t.Fatalf("step 2: expected visible dialog component committed after 2-pass recovery, got hasDlg=%v committed=%v", hasDlg, committed)
+		}
 
-		// Remove dialog cleanly on next commit -> dlgComp must not linger in e.comps.
+		// Step 3: hide dialog ancestor while openDialog stays true -> layer unmounts and component is released.
 		h.do(func() {
-			openDialog.Set(false)
-			hideDialog.Set(false)
+			hideDialog.Set(true)
 		})
 		h.Settle()
 		if len(h.Errors()) != 1 {
-			t.Fatalf("unexpected error closing dialog: %v", h.Errors())
+			t.Fatalf("step 3: unexpected error hiding dialog ancestor: %v", h.Errors())
 		}
+		inspectDlg()
+		if rootChildren != 1 || h.Find("root/my-dlg") != nil {
+			t.Fatalf("step 3: hidden ancestor dialog must not mount a layer: rootChildren=%d found=%v", rootChildren, h.Find("root/my-dlg") != nil)
+		}
+		if hasDlg || inLayer {
+			t.Fatalf("step 3: expected hidden ancestor dialog component released from e.comps and layerComponents, got hasDlg=%v inLayer=%v", hasDlg, inLayer)
+		}
+
+		// Step 4: failing content inside hidden ancestor dialog does not mount, error, or register component; cleanup stays clean.
 		h.do(func() {
-			if _, hasDlg := h.w.views[root].comps[dlgComp]; hasDlg {
-				t.Fatal("expected removed non-managed dynamic dialog component released on commit")
-			}
+			failFrame.Set(true)
 		})
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("step 4: hidden ancestor dialog with failing content must not error: %v", h.Errors())
+		}
+		inspectDlg()
+		if rootChildren != 1 || h.Find("root/my-dlg") != nil || hasDlg || inLayer {
+			t.Fatalf("step 4: hidden failing dialog leaked layer or component: rootChildren=%d found=%v hasDlg=%v inLayer=%v",
+				rootChildren, h.Find("root/my-dlg") != nil, hasDlg, inLayer)
+		}
+
+		h.do(func() {
+			openDialog.Set(false)
+			hideDialog.Set(false)
+			failFrame.Set(false)
+		})
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("step 4 cleanup: unexpected error closing dialog: %v", h.Errors())
+		}
+		inspectDlg()
+		if rootChildren != 1 || hasDlg || inLayer {
+			t.Fatalf("step 4 cleanup: residual layer or component after close: rootChildren=%d hasDlg=%v inLayer=%v", rootChildren, hasDlg, inLayer)
+		}
 	})
 
 	t.Run("RepaintVerifyCommittedSnapshotDirectionsAliasesOrphansAndDiagnostics", func(t *testing.T) {

@@ -83,6 +83,7 @@ const (
 	postCommitVectorIconCallback
 	postCommitWebViewLoad
 	postCommitHideIMECommit
+	postCommitNavNavigate
 )
 
 type postCommitLeaveSource uint8
@@ -301,6 +302,14 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		if ev.layer != nil && ev.layer.layer != nil && ev.layer.layer.onDismiss != nil {
 			ev.layer.layer.onDismiss(w.targetContextDir(ev.owner, ev.dir, ev.th))
 			w.afterHandler(ev.owner, causeEvent, ev.id)
+		}
+
+	case postCommitNavNavigate:
+		if ev.onSimple != nil {
+			ev.onSimple(w.targetContextDir(ev.owner, ev.dir, ev.th))
+			if !w.closed {
+				w.afterHandler(ev.owner, causeEvent, ev.id)
+			}
 		}
 
 	case postCommitNumberChange:

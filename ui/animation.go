@@ -1494,6 +1494,9 @@ func (b *builder) updateGhosts(prev *frame, still bool) {
 		return
 	}
 	for _, g := range prev.exitGhosts() {
+		if ov, ok := b.f.exitMotionOverride(g.anchor); ok && ov.suppress {
+			continue
+		}
 		if n := b.f.byID.get(g.id); n == nil || (n.isHidden() && !n.collapsed) {
 			b.sampleGhost(*g)
 		}
@@ -1503,14 +1506,34 @@ func (b *builder) updateGhosts(prev *frame, still bool) {
 			if n := b.f.byID.get(r.id); n != nil && (!n.isHidden() || n.collapsed) || r.key != "" && b.keys[r.key] {
 				continue
 			}
-			if r.tm.dur <= 0 || !b.removedInPlace(r, prev) {
+			rec, ok := resolveExitOverride(b.f, r)
+			if !ok || rec.tm.dur <= 0 || !b.removedInPlace(rec, prev) {
 				continue
 			}
-			g := exitGhost{exitRec: r, src: prev.scene}
-			g.ch.retarget(vec4{}, vec4{}, vec4{1}, b.now, r.tm, progressEps)
+			g := exitGhost{exitRec: rec, src: prev.scene}
+			g.ch.retarget(vec4{}, vec4{}, vec4{1}, b.now, rec.tm, progressEps)
 			b.sampleGhost(g)
 		}
 	}
+}
+
+func resolveExitOverride(f *frame, r *exitRec) (*exitRec, bool) {
+	ov, ok := f.exitMotionOverride(r.anchor)
+	if !ok {
+		return r, true
+	}
+	if ov.suppress {
+		return nil, false
+	}
+	cp := *r
+	zoom := float32(1)
+	if a := f.byID.get(r.anchor); a != nil && a.zoom > 0 {
+		zoom = a.zoom
+	}
+	cp.motion = ov.motion
+	cp.motion.X, cp.motion.Y = zoom*cp.motion.X, zoom*cp.motion.Y
+	cp.tm = ov.tm
+	return &cp, true
 }
 
 func (b *builder) sampleGhost(g exitGhost) {

@@ -5,6 +5,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -158,8 +159,8 @@ func TestNavigationHistoryClearsDiscardedEntries(t *testing.T) {
 	backing := h.entries[:cap(h.entries)]
 	h.Push(&v4)
 	for i := len(h.entries); i < len(backing); i++ {
-		if backing[i] != nil {
-			t.Fatalf("truncated forward slot %d not cleared: %v", i, backing[i])
+		if backing[i].value != nil || backing[i].id != 0 {
+			t.Fatalf("truncated forward slot %d not cleared: %+v", i, backing[i])
 		}
 	}
 
@@ -167,8 +168,8 @@ func TestNavigationHistoryClearsDiscardedEntries(t *testing.T) {
 	v5 := 5
 	h.Reset(&v5)
 	for i, p := range oldBacking {
-		if p != nil {
-			t.Fatalf("slot %d not cleared on Reset: %v", i, p)
+		if p.value != nil || p.id != 0 {
+			t.Fatalf("slot %d not cleared on Reset: %+v", i, p)
 		}
 	}
 	if h.Current() != &v5 {
@@ -249,8 +250,14 @@ func TestNavigationHistoryLayoutSize(t *testing.T) {
 	if off := unsafe.Offsetof(NavigationHistory[int]{}.entries); off != 0 {
 		t.Fatalf("offsetof NavigationHistory[int].entries = %d, want 0 (leading noCopy added padding)", off)
 	}
-	if got := unsafe.Sizeof(NavigationHistory[int]{}); got > 72 {
-		t.Fatalf("sizeof NavigationHistory[int] = %d, want <= 72", got)
+	if got := unsafe.Sizeof(NavigationHistory[int]{}); got > 96 {
+		t.Fatalf("sizeof NavigationHistory[int] = %d, want <= 96", got)
+	}
+	if off := unsafe.Offsetof(NavigationHistory[[]string]{}.entries); off != 0 {
+		t.Fatalf("offsetof NavigationHistory[[]string].entries = %d, want 0", off)
+	}
+	if got := unsafe.Sizeof(NavigationHistory[[]string]{}); got > 96 {
+		t.Fatalf("sizeof NavigationHistory[[]string] = %d, want <= 96", got)
 	}
 }
 
@@ -389,8 +396,8 @@ func TestNavigationHistoryMaxEntries(t *testing.T) {
 
 		h.SetMaxEntries(2)
 		for i, p := range oldBacking {
-			if p != nil {
-				t.Fatalf("oldBacking[%d] not cleared on SetMaxEntries: %v", i, p)
+			if p.value != nil || p.id != 0 {
+				t.Fatalf("oldBacking[%d] not cleared on SetMaxEntries: %+v", i, p)
 			}
 		}
 		if h.Current() != &v4 || !h.Back() || h.Current() != &v3 || h.CanGoBack() {
@@ -402,7 +409,7 @@ func TestNavigationHistoryMaxEntries(t *testing.T) {
 			t.Fatalf("after push at cap 2: cur=%v canBack=%v", h.Current(), h.CanGoBack())
 		}
 		for _, p := range h.entries {
-			if p == &v3 {
+			if p.value == &v3 {
 				t.Fatal("stale pointer &v3 remained in entries after full-cap Push")
 			}
 		}
@@ -828,8 +835,8 @@ func TestNavigationHistoryRemoveAt(t *testing.T) {
 	if !ph.RemoveAt(0) {
 		t.Fatal("ph.RemoveAt(0) failed")
 	}
-	if backing[2] != nil {
-		t.Fatalf("vacated trailing slot backing[2] = %v, want nil", backing[2])
+	if backing[2].value != nil || backing[2].id != 0 {
+		t.Fatalf("vacated trailing slot backing[2] = %+v, want zero", backing[2])
 	}
 }
 
@@ -924,8 +931,8 @@ func TestNavigationHistoryRemoveFunc(t *testing.T) {
 	dh.GoTo(1)
 	backing := dh.entries[:cap(dh.entries)]
 	removed := dh.RemoveFunc(func(*doc) bool { return true })
-	if removed != 2 || dh.Current().name != "d1" || backing[0].name != "d1" || backing[1] != nil || backing[2] != nil {
-		t.Fatalf("all-match pointer cleanup failed: removed=%d cur=%v backing=%v", removed, dh.Current(), backing)
+	if removed != 2 || dh.Current().name != "d1" || backing[0].value.name != "d1" || backing[1].value != nil || backing[2].value != nil {
+		t.Fatalf("all-match pointer cleanup failed: removed=%d cur=%v backing=%+v", removed, dh.Current(), backing)
 	}
 }
 
@@ -1150,5 +1157,502 @@ func TestNavigationHistoryMenuJumpAndPrune(t *testing.T) {
 		checkView("doc-c", 3, 2, false)
 
 		noErrors(t, h)
+	})
+}
+
+func TestNavigationHistoryPopAndIdentity(t *testing.T) {
+	// Zero-value implicit root has stable ID 1 and rejects Pop/PopTo/PopToRoot.
+	var zero NavigationHistory[string]
+	if id := zero.CurrentID(); id != 1 {
+		t.Fatalf("zero CurrentID() = %d, want 1", id)
+	}
+	if id, ok := zero.EntryID(0); !ok || id != 1 {
+		t.Fatalf("zero EntryID(0) = (%d, %v), want (1, true)", id, ok)
+	}
+	if id, ok := zero.EntryID(1); ok || id != 0 {
+		t.Fatalf("zero EntryID(1) = (%d, %v), want (0, false)", id, ok)
+	}
+	if id, ok := zero.EntryID(-1); ok || id != 0 {
+		t.Fatalf("zero EntryID(-1) = (%d, %v), want (0, false)", id, ok)
+	}
+	if zero.Pop() || zero.PopTo(0) || zero.PopTo(-1) || zero.PopToRoot() {
+		t.Fatal("zero Pop/PopTo/PopToRoot should all return false")
+	}
+	if zero.rev != 0 || zero.lastDir != navDirNone {
+		t.Fatalf("failed zero pops mutated metadata: rev=%d dir=%d", zero.rev, zero.lastDir)
+	}
+
+	// Materializing zero value via Push keeps root entry ID 1 and assigns 2 to pushed item.
+	zero.Push("detail")
+	if id, ok := zero.EntryID(0); !ok || id != 1 {
+		t.Fatalf("after Push, root EntryID(0) = (%d, %v), want (1, true)", id, ok)
+	}
+	if id := zero.CurrentID(); id != 2 {
+		t.Fatalf("after Push, CurrentID() = %d, want 2", id)
+	}
+	if zero.lastDir != navDirPush || zero.rev != 1 {
+		t.Fatalf("after Push, rev=%d dir=%d, want 1/push", zero.rev, zero.lastDir)
+	}
+
+	// Pushing duplicate values assigns distinct monotonic IDs.
+	h := NewNavigationHistory("home")
+	id0 := h.CurrentID()
+	h.Push("item")
+	id1 := h.CurrentID()
+	h.Push("item")
+	id2 := h.CurrentID()
+	h.Push("sub")
+	id3 := h.CurrentID()
+	if !(id0 < id1 && id1 < id2 && id2 < id3) {
+		t.Fatalf("IDs not strictly increasing: %d, %d, %d, %d", id0, id1, id2, id3)
+	}
+
+	// Pop discards top and any forward entries while clearing pointers.
+	v1, v2, v3, v4 := 1, 2, 3, 4
+	ph := NewNavigationHistory(&v1)
+	ph.Push(&v2)
+	ph.Push(&v3)
+	ph.Push(&v4)
+	if !ph.Back() { // index 2 (&v3), forward [&v4]
+		t.Fatal("Back failed")
+	}
+	backing := ph.entries[:cap(ph.entries)]
+	if !ph.Pop() { // pops &v3 and discards &v4 -> [&v1, &v2], index 1
+		t.Fatal("Pop failed")
+	}
+	if ph.Current() != &v2 || ph.Len() != 2 || ph.Index() != 1 || ph.CanGoForward() {
+		t.Fatalf("after Pop: cur=%v len=%d idx=%d fwd=%v", ph.Current(), ph.Len(), ph.Index(), ph.CanGoForward())
+	}
+	if ph.lastDir != navDirPop {
+		t.Fatalf("after Pop: lastDir=%d, want pop", ph.lastDir)
+	}
+	for i := ph.Len(); i < len(backing); i++ {
+		if backing[i].value != nil || backing[i].id != 0 {
+			t.Fatalf("Pop left un-cleared slot %d: %+v", i, backing[i])
+		}
+	}
+
+	// PopTo bounds and truncation.
+	if h.PopTo(-1) || h.PopTo(3) || h.PopTo(4) {
+		t.Fatal("out-of-range or current PopTo returned true")
+	}
+	if !h.PopTo(1) {
+		t.Fatal("PopTo(1) returned false")
+	}
+	assertNavHistoryState(t, h, []string{"home", "item"}, 1)
+	if h.CurrentID() != id1 || h.lastDir != navDirPop {
+		t.Fatalf("after PopTo(1): id=%d (want %d) dir=%d", h.CurrentID(), id1, h.lastDir)
+	}
+	if !h.PopToRoot() {
+		t.Fatal("PopToRoot returned false")
+	}
+	assertNavHistoryState(t, h, []string{"home"}, 0)
+	if h.CurrentID() != id0 || h.PopToRoot() {
+		t.Fatalf("after PopToRoot: id=%d (want %d) or second PopToRoot succeeded", h.CurrentID(), id0)
+	}
+
+	// Replace and Reset assign fresh IDs and set navDirReplace.
+	prevID := h.CurrentID()
+	h.Replace("home-replaced")
+	if h.CurrentID() <= prevID || h.lastDir != navDirReplace {
+		t.Fatalf("Replace id=%d prev=%d dir=%d", h.CurrentID(), prevID, h.lastDir)
+	}
+	prevID = h.CurrentID()
+	h.Reset("fresh")
+	if h.CurrentID() <= prevID || h.lastDir != navDirReplace {
+		t.Fatalf("Reset id=%d prev=%d dir=%d", h.CurrentID(), prevID, h.lastDir)
+	}
+
+	// Direction tracking across Go/GoTo/RemoveAt/RemoveFunc/SetMaxEntries.
+	h.Push("b")
+	h.Push("c")
+	if !h.Go(-2) || h.lastDir != navDirPop {
+		t.Fatalf("Go(-2) dir=%d, want pop", h.lastDir)
+	}
+	if !h.Go(1) || h.lastDir != navDirPush {
+		t.Fatalf("Go(1) dir=%d, want push", h.lastDir)
+	}
+	if !h.GoTo(0) || h.lastDir != navDirPop {
+		t.Fatalf("GoTo(0) dir=%d, want pop", h.lastDir)
+	}
+	if !h.GoTo(2) || h.lastDir != navDirPush {
+		t.Fatalf("GoTo(2) dir=%d, want push", h.lastDir)
+	}
+	// Removing a non-current entry keeps lastDir = navDirNone and increments rev.
+	revBefore := h.rev
+	if !h.RemoveAt(0) || h.lastDir != navDirNone || h.rev != revBefore+1 {
+		t.Fatalf("RemoveAt(back) dir=%d rev=%d/%d", h.lastDir, h.rev, revBefore)
+	}
+	// Removing current at index > 0 yields navDirPop.
+	if !h.RemoveAt(1) || h.lastDir != navDirPop {
+		t.Fatalf("RemoveAt(current) dir=%d, want pop", h.lastDir)
+	}
+	// Removing current at index 0 yields navDirReplace.
+	h.Push("next")
+	h.Back()
+	if !h.RemoveAt(0) || h.lastDir != navDirReplace {
+		t.Fatalf("RemoveAt(current at 0) dir=%d, want replace", h.lastDir)
+	}
+
+	// Zero-alloc steady-state Push + Pop (including with CurrentSource initialized).
+	if !testing.Short() {
+		zh := NewNavigationHistory(0)
+		_ = zh.CurrentSource()
+		zh.Push(1)
+		zh.Pop()
+		allocs := testing.AllocsPerRun(200, func() {
+			zh.Push(1)
+			zh.Pop()
+		})
+		if allocs != 0 {
+			t.Fatalf("steady-state Push+Pop with CurrentSource allocs = %v, want 0", allocs)
+		}
+	}
+}
+
+type observedNavSourceView struct {
+	Observed
+	nav     *NavigationHistory[string]
+	summary *Derived[string]
+	renders int
+}
+
+func (v *observedNavSourceView) Render(cx *Cx) Element {
+	v.renders++
+	cur := v.nav.CurrentSource().Get(cx)
+	return Div().ID("root").Column().Child(
+		Text(fmt.Sprintf("%s|back=%v|fwd=%v|id=%d", cur, v.nav.CanGoBack(), v.nav.CanGoForward(), v.nav.CurrentID())).ID("status"),
+		TextFrom(v.nav.CurrentSource()).ID("direct"),
+		TextFrom(v.summary).ID("derived"),
+	)
+}
+
+func TestNavigationHistoryCurrentSourceReactive(t *testing.T) {
+	// Nil receiver returns an inert source producing zero value.
+	var nilHist *NavigationHistory[string]
+	var _ Source[string] = nilHist.CurrentSource()
+
+	eachVerifyMode(t, func(t *testing.T, verify bool) {
+		t.Helper()
+		var nav NavigationHistory[string] // zero value: lazy initialization of CurrentSource
+		summary := Derive(func(at ReadContext) string {
+			cur := nav.CurrentSource().Get(at)
+			return fmt.Sprintf("cur=%q back=%v fwd=%v len=%d", cur, nav.CanGoBack(), nav.CanGoForward(), nav.Len())
+		})
+		v := &observedNavSourceView{nav: &nav, summary: summary}
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 120, verifyIncremental: verify})
+		defer h.Close()
+
+		check := func(wantDirect, wantDerived string) {
+			t.Helper()
+			if got := h.Find("root/direct").Label; got != wantDirect {
+				t.Fatalf("direct = %q, want %q", got, wantDirect)
+			}
+			if got := h.Find("root/derived").Label; got != wantDerived {
+				t.Fatalf("derived = %q, want %q", got, wantDerived)
+			}
+		}
+
+		check("", `cur="" back=false fwd=false len=1`)
+
+		// Push from zero value without manual Cx.Notify updates Observed view, TextFrom, and Derived.
+		h.Run(func(*App) { nav.Push("home") })
+		check("home", `cur="home" back=true fwd=false len=2`)
+
+		// Pushing equal value still notifies (ID and stack depth changed).
+		prevRenders := v.renders
+		h.Run(func(*App) { nav.Push("home") })
+		if v.renders <= prevRenders {
+			t.Fatalf("equal-value Push did not invalidate Observed subscriber: renders %d -> %d", prevRenders, v.renders)
+		}
+		check("home", `cur="home" back=true fwd=false len=3`)
+
+		h.Run(func(*App) { nav.Back() })
+		check("home", `cur="home" back=true fwd=true len=3`)
+
+		h.Run(func(*App) { nav.Forward() })
+		check("home", `cur="home" back=true fwd=false len=3`)
+
+		h.Run(func(*App) { nav.Push("detail") })
+		check("detail", `cur="detail" back=true fwd=false len=4`)
+
+		h.Run(func(*App) { nav.Pop() })
+		check("home", `cur="home" back=true fwd=false len=3`)
+
+		h.Run(func(*App) { nav.PopToRoot() })
+		check("", `cur="" back=false fwd=false len=1`)
+
+		h.Run(func(*App) { nav.Replace("root") })
+		check("root", `cur="root" back=false fwd=false len=1`)
+
+		h.Run(func(*App) { nav.Push("a"); nav.Push("b") })
+		check("b", `cur="b" back=true fwd=false len=3`)
+
+		// RemoveAt on back entry updates CanGoBack / Len subscribers even though Current() is unchanged.
+		h.Run(func(*App) { nav.RemoveAt(0); nav.RemoveAt(0) })
+		check("b", `cur="b" back=false fwd=false len=1`)
+
+		h.Run(func(*App) { nav.Reset("end") })
+		check("end", `cur="end" back=false fwd=false len=1`)
+
+		noErrors(t, h)
+	})
+}
+
+type observedNonComparableNavView struct {
+	Observed
+	nav     *NavigationHistory[[]string]
+	path    *Derived[string]
+	renders int
+}
+
+func (v *observedNonComparableNavView) Render(cx *Cx) Element {
+	v.renders++
+	cur := v.nav.CurrentSource().Get(cx)
+	return Div().ID("root").Column().Child(
+		Text(fmt.Sprintf("%d:%d:%d", v.nav.Len(), v.nav.CurrentID(), len(cur))).ID("meta"),
+		TextFrom(v.path).ID("path"),
+	)
+}
+
+func TestNavigationHistoryNonComparableAndWriteGuard(t *testing.T) {
+	t.Run("non-comparable CurrentSource Derive and TextFrom", func(t *testing.T) {
+		var nilHist *NavigationHistory[[]string]
+		if got := nilHist.CurrentSource().Get(nil); got != nil {
+			t.Fatalf("nil CurrentSource().Get = %v, want nil", got)
+		}
+
+		var nav NavigationHistory[[]string]
+		path := Derive(func(at ReadContext) string {
+			return strings.Join(nav.CurrentSource().Get(at), "/")
+		})
+		v := &observedNonComparableNavView{nav: &nav, path: path}
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 120, verifyIncremental: true, verifyNotify: true})
+		defer h.Close()
+
+		check := func(wantPath string) {
+			t.Helper()
+			if got := h.Find("root/path").Label; got != wantPath {
+				t.Fatalf("path = %q, want %q", got, wantPath)
+			}
+		}
+		check("")
+
+		h.Run(func(*App) { nav.Push([]string{"docs", "api"}) })
+		check("docs/api")
+
+		// Equal slice content still notifies subscribers and advances entry ID.
+		prevRenders := v.renders
+		prevID := nav.CurrentID()
+		h.Run(func(*App) { nav.Push([]string{"docs", "api"}) })
+		if v.renders <= prevRenders || nav.CurrentID() <= prevID {
+			t.Fatalf("equal non-comparable Push did not notify: renders %d->%d id %d->%d",
+				prevRenders, v.renders, prevID, nav.CurrentID())
+		}
+		check("docs/api")
+
+		h.Run(func(*App) { nav.Replace([]string{"settings", "keys"}) })
+		check("settings/keys")
+
+		h.Run(func(*App) { nav.Back() })
+		check("docs/api")
+
+		h.Run(func(*App) { nav.Forward() })
+		check("settings/keys")
+
+		h.Run(func(*App) { nav.Pop() })
+		check("docs/api")
+
+		h.Run(func(*App) { nav.Reset([]string{"home"}) })
+		check("home")
+
+		if !testing.Short() && !frameMetricsEnabled {
+			r1 := []string{"a"}
+			r2 := []string{"b"}
+			nav.Push(r1)
+			nav.Push(r2)
+			nav.Pop()
+			allocsPushPop := testing.AllocsPerRun(200, func() {
+				nav.Push(r2)
+				nav.Pop()
+			})
+			if allocsPushPop != 0 {
+				t.Fatalf("non-comparable subscribed Push+Pop allocs = %v, want 0", allocsPushPop)
+			}
+			nav.Push(r2)
+			allocsBackFwd := testing.AllocsPerRun(200, func() {
+				nav.Back()
+				nav.Forward()
+			})
+			if allocsBackFwd != 0 {
+				t.Fatalf("non-comparable subscribed Back+Forward allocs = %v, want 0", allocsBackFwd)
+			}
+		}
+
+		noErrors(t, h)
+	})
+
+	t.Run("writes during Derived panic without corrupting history", func(t *testing.T) {
+		type mutCase struct {
+			name string
+			op   func(h *NavigationHistory[string], matchCalls *int)
+		}
+		ops := []mutCase{
+			{"Push", func(h *NavigationHistory[string], _ *int) { h.Push("x") }},
+			{"Pop", func(h *NavigationHistory[string], _ *int) { h.Pop() }},
+			{"PopTo", func(h *NavigationHistory[string], _ *int) { h.PopTo(0) }},
+			{"PopToRoot", func(h *NavigationHistory[string], _ *int) { h.PopToRoot() }},
+			{"Replace", func(h *NavigationHistory[string], _ *int) { h.Replace("x") }},
+			{"Reset", func(h *NavigationHistory[string], _ *int) { h.Reset("x") }},
+			{"SetMaxEntries", func(h *NavigationHistory[string], _ *int) { h.SetMaxEntries(2) }},
+			{"Back", func(h *NavigationHistory[string], _ *int) { h.Back() }},
+			{"Forward", func(h *NavigationHistory[string], _ *int) { h.Forward() }},
+			{"GoTo", func(h *NavigationHistory[string], _ *int) { h.GoTo(0) }},
+			{"Go", func(h *NavigationHistory[string], _ *int) { h.Go(1) }},
+			{"RemoveAt", func(h *NavigationHistory[string], _ *int) { h.RemoveAt(0) }},
+			{"RemoveFunc", func(h *NavigationHistory[string], calls *int) {
+				h.RemoveFunc(func(s string) bool { *calls++; return s == "a" })
+			}},
+		}
+
+		for _, subscribed := range []bool{false, true} {
+			mode := "unsubscribed"
+			if subscribed {
+				mode = "subscribed"
+			}
+			t.Run(mode, func(t *testing.T) {
+				var runInIdle func(*Cx)
+				v := newView(func(*Cx) Element {
+					return Button("trigger", "Run").OnClick(func(cx *Cx) {
+						if runInIdle != nil {
+							runInIdle(cx)
+						}
+					})
+				})
+				hd := NewHeadless(v, HeadlessOptions{Width: 200, Height: 100})
+				defer hd.Close()
+
+				for _, tc := range ops {
+					t.Run(tc.name, func(t *testing.T) {
+						h := NewNavigationHistory("a")
+						h.Push("b")
+						h.Push("c")
+						h.GoTo(1) // middle so Back/Forward/Pop/Remove* are all valid
+
+						var panicVal any
+						matchCalls := 0
+						runInIdle = func(cx *Cx) {
+							if subscribed {
+								_ = h.CurrentSource().Get(cx)
+							}
+							d := Derive(func(at ReadContext) int {
+								tc.op(h, &matchCalls)
+								return h.Len()
+							})
+							defer func() { panicVal = recover() }()
+							_ = d.Get(cx)
+						}
+						wantRev := h.rev
+						wantID := h.CurrentID()
+						wantDir := h.lastDir
+						wantMax := h.MaxEntries()
+
+						must(t, hd.Click("trigger"))
+
+						if panicVal != "Value write during Derived computation" {
+							t.Fatalf("%s (%s): panic = %v, want %q", tc.name, mode, panicVal, "Value write during Derived computation")
+						}
+						if matchCalls != 0 {
+							t.Fatalf("%s (%s): RemoveFunc called match %d times before panicking", tc.name, mode, matchCalls)
+						}
+						if !subscribed && h.revSource != nil {
+							t.Fatalf("%s: unsubscribed history lazily allocated revSource on blocked write", tc.name)
+						}
+						assertNavHistoryState(t, h, []string{"a", "b", "c"}, 1)
+						if h.rev != wantRev || h.CurrentID() != wantID || h.lastDir != wantDir || h.MaxEntries() != wantMax {
+							t.Fatalf("%s (%s): metadata mutated after blocked write: rev=%d/%d id=%d/%d dir=%d/%d max=%d/%d",
+								tc.name, mode, h.rev, wantRev, h.CurrentID(), wantID, h.lastDir, wantDir, h.MaxEntries(), wantMax)
+						}
+					})
+				}
+				noErrors(t, hd)
+			})
+		}
+	})
+
+	t.Run("writes during valueAppCheck are silent no-ops without lazy allocation", func(t *testing.T) {
+		exerciseAllWrites := func(t *testing.T, h *NavigationHistory[string]) int {
+			t.Helper()
+			matchCalls := 0
+			h.Push("x")
+			if h.Pop() || h.PopTo(0) || h.PopToRoot() || h.Back() || h.Forward() || h.GoTo(0) || h.Go(1) || h.RemoveAt(0) {
+				t.Fatal("boolean history mutation returned true during valueAppCheck")
+			}
+			h.Replace("x")
+			h.Reset("x")
+			h.SetMaxEntries(2)
+			if n := h.RemoveFunc(func(string) bool { matchCalls++; return true }); n != 0 {
+				t.Fatalf("RemoveFunc returned %d during valueAppCheck, want 0", n)
+			}
+			return matchCalls
+		}
+
+		// 1. Unsubscribed history (revSource == nil) inside valueCheckOutput.
+		unsub := NewNavigationHistory("a")
+		unsub.Push("b")
+		unsub.Push("c")
+		unsub.GoTo(1)
+		wantRev := unsub.rev
+		wantID := unsub.CurrentID()
+		var unsubMatchCalls int
+		valueCheckOutput(func() Element {
+			unsubMatchCalls = exerciseAllWrites(t, unsub)
+			return nil
+		})
+		if unsub.revSource != nil {
+			t.Fatal("unsubscribed history allocated revSource during valueAppCheck")
+		}
+		if unsubMatchCalls != 0 {
+			t.Fatalf("unsubscribed RemoveFunc called match %d times during valueAppCheck", unsubMatchCalls)
+		}
+		assertNavHistoryState(t, unsub, []string{"a", "b", "c"}, 1)
+		if unsub.rev != wantRev || unsub.CurrentID() != wantID || unsub.MaxEntries() != 0 {
+			t.Fatalf("unsubscribed history mutated during valueAppCheck: rev=%d/%d id=%d/%d max=%d",
+				unsub.rev, wantRev, unsub.CurrentID(), wantID, unsub.MaxEntries())
+		}
+
+		// 2. Subscribed history (revSource != nil, bound to app) inside windowRuntime.rerun.
+		sub := NewNavigationHistory("a")
+		sub.Push("b")
+		sub.Push("c")
+		sub.GoTo(1)
+		v := newView(func(cx *Cx) Element {
+			return Text(sub.CurrentSource().Get(cx)).ID("cur")
+		})
+		hd := NewHeadless(v, HeadlessOptions{Width: 200, Height: 100})
+		defer hd.Close()
+
+		subWantRev := sub.rev
+		subWantID := sub.CurrentID()
+		var subMatchCalls int
+		var rerunErr string
+		hd.do(func() {
+			_, rerunErr = hd.w.rerun(func() Element {
+				subMatchCalls = exerciseAllWrites(t, sub)
+				return nil
+			})
+		})
+		if rerunErr != "" {
+			t.Fatalf("rerun failed: %s", rerunErr)
+		}
+		if subMatchCalls != 0 {
+			t.Fatalf("subscribed RemoveFunc called match %d times during valueAppCheck", subMatchCalls)
+		}
+		assertNavHistoryState(t, sub, []string{"a", "b", "c"}, 1)
+		if sub.rev != subWantRev || sub.CurrentID() != subWantID || sub.MaxEntries() != 0 {
+			t.Fatalf("subscribed history mutated during valueAppCheck: rev=%d/%d id=%d/%d max=%d",
+				sub.rev, subWantRev, sub.CurrentID(), subWantID, sub.MaxEntries())
+		}
+		noErrors(t, hd)
 	})
 }

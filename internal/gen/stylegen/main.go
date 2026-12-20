@@ -56,6 +56,7 @@ var targets = []struct{ name, typeParams string }{
 	{"DialogElement", ""},
 	{"PopoverElement", ""},
 	{"SheetElement", ""},
+	{"NavigationStackElement", "T"},
 	{"ToolbarElement", ""},
 	{"InfoBarElement", ""},
 	{"FieldElement", ""},

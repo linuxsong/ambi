@@ -705,9 +705,7 @@ func (d *Device) releaseResourceLocked(v any) {
 		d.deferReleaseLocked(r.drawable, r.lastSubmitSeq)
 		r.mtlTex, r.drawable, r.surface = 0, 0, nil
 	case *surfaceRes:
-		if draw := r.detachCurrentDrawableLocked(d); draw != 0 {
-			d.rt.releaseWith(&d.ffi.caller, draw)
-		}
+		r.detachCurrentDrawableLocked(d).releaseWith(d.rt, &d.ffi.caller)
 		d.rt.releaseWith(&d.ffi.caller, r.layer)
 		r.layer = 0
 	case *textureViewRes:

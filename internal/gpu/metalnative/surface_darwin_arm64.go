@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/platform"
@@ -14,11 +15,42 @@ import (
 const (
 	defaultMaximumDrawableCount   uint64 = 3
 	nsWindowOcclusionStateVisible uint64 = 1 << 1
+	caTransactionStateExplicit    uint32 = 1 << 1
+	supportedSurfaceUsage                = webgpu.TextureUsageRenderAttachment |
+		webgpu.TextureUsageCopySource |
+		webgpu.TextureUsageTextureBinding
 )
+
+// surfaceTestHooks provides deterministic synchronization points for white-box tests.
+type surfaceTestHooks struct {
+	beforeLayerConfigSet func()
+	onLayerConfigFlush   func()
+	afterAcquireDrawable func()
+	beforePresentFinish  func()
+	beforeWaitScheduled  func()
+}
+
+var testSurfaceHooks atomic.Pointer[surfaceTestHooks]
+
+type surfaceReleasePair struct {
+	drawable uintptr
+	mtlTex   uintptr
+}
+
+func (p surfaceReleasePair) release(rt *mtlRuntime) {
+	rt.release(p.mtlTex)
+	rt.release(p.drawable)
+}
+
+func (p surfaceReleasePair) releaseWith(rt *mtlRuntime, c *objcCaller) {
+	rt.releaseWith(c, p.mtlTex)
+	rt.releaseWith(c, p.drawable)
+}
 
 type surfaceRes struct {
 	layer      uintptr // retained CAMetalLayer
 	configured bool
+	configGen  uint64 // monotonic generation incremented on Configure/Unconfigure
 	width      uint32
 	height     uint32
 	format     webgpu.TextureFormat
@@ -27,23 +59,26 @@ type surfaceRes struct {
 	currentTex *textureRes // borrowed while currentTex.drawable != 0 && currentTex.surface == s
 }
 
-// detachCurrentDrawableLocked transfers ownership of s.currentTex.drawable
-// into inFlight.deferred when its draw submission is still in flight, or
-// returns the retained handle so the caller can release it outside d.mu.
-func (s *surfaceRes) detachCurrentDrawableLocked(d *Device) uintptr {
+// detachCurrentDrawableLocked transfers ownership of both s.currentTex.drawable
+// and s.currentTex.mtlTex into inFlight.deferred when its draw submission is
+// still in flight, or returns the retained handles so the caller can release
+// them outside d.mu. Releasing mtlTex here prevents skipped ReleaseTexture
+// paths from pinning the underlying IOSurface inside CAMetalLayer's pool.
+func (s *surfaceRes) detachCurrentDrawableLocked(d *Device) surfaceReleasePair {
 	tex := s.currentTex
 	if tex == nil {
-		return 0
+		return surfaceReleasePair{}
 	}
 	s.currentTex = nil
-	drawable := tex.drawable
 	seq := tex.lastSubmitSeq
-	tex.drawable = 0
-	tex.surface = nil
-	if drawable == 0 {
-		return 0
+	out := surfaceReleasePair{
+		drawable: d.deferOrTakeReleaseLocked(tex.drawable, seq),
+		mtlTex:   d.deferOrTakeReleaseLocked(tex.mtlTex, seq),
 	}
-	return d.deferOrTakeReleaseLocked(drawable, seq)
+	tex.drawable = 0
+	tex.mtlTex = 0
+	tex.surface = nil
+	return out
 }
 
 type pendingPresent struct {
@@ -55,17 +90,23 @@ type pendingPresent struct {
 // presentTracker tracks standalone presentation command buffers outside
 // inFlightRing so presenting never consumes a draw ring slot.
 type presentTracker struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	nextSeq uint64
-	pending []pendingPresent
-	closed  bool
+	mu          sync.Mutex
+	cond        *sync.Cond
+	nextSeq     uint64
+	pending     []pendingPresent
+	completing  int // callbacks executing fault recording / release after claiming item
+	syncPending int // presentsWithTransaction waiters running waitUntilScheduled / present
+	closed      bool
 }
 
 func (p *presentTracker) init(capHint int) {
 	p.cond = sync.NewCond(&p.mu)
 	p.nextSeq = 1
 	p.pending = make([]pendingPresent, 0, normalizeMaxInFlight(capHint))
+}
+
+func (p *presentTracker) busyLocked() bool {
+	return len(p.pending) > 0 || p.completing > 0 || p.syncPending > 0
 }
 
 func (p *presentTracker) removeLocked(seq uint64) (pendingPresent, bool) {
@@ -81,6 +122,21 @@ func (p *presentTracker) removeLocked(seq uint64) (pendingPresent, bool) {
 		return item, true
 	}
 	return pendingPresent{}, false
+}
+
+func (d *Device) releaseDrawableDeferred(drawable uintptr, lastDrawSeq uint64) {
+	if drawable == 0 {
+		return
+	}
+	d.mu.Lock()
+	if d.closeStateValue() == deviceClosed {
+		d.mu.Unlock()
+		d.rt.release(drawable)
+		return
+	}
+	imm := d.deferOrTakeReleaseLocked(drawable, lastDrawSeq)
+	d.mu.Unlock()
+	d.rt.release(imm)
 }
 
 func (d *Device) CreateSurface(target platform.SurfaceTarget) (webgpu.Surface, error) {
@@ -101,13 +157,18 @@ func (d *Device) CreateSurface(target platform.SurfaceTarget) (webgpu.Surface, e
 	}
 
 	layer := d.rt.retain(target.MetalLayer)
+	defer func() {
+		if layer != 0 {
+			d.rt.release(layer)
+		}
+	}()
 	d.mu.Lock()
 	if d.unusableLocked() {
 		d.mu.Unlock()
-		d.rt.release(layer)
 		return 0, webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
 	id := d.registerLocked(&surfaceRes{layer: layer})
+	layer = 0
 	d.mu.Unlock()
 	return webgpu.Surface(id), nil
 }
@@ -167,27 +228,38 @@ func (d *Device) ConfigureSurface(surface webgpu.Surface, cfg webgpu.SurfaceConf
 		d.mu.Unlock()
 		return
 	}
-	drawToRelease := s.detachCurrentDrawableLocked(d)
+	detached := s.detachCurrentDrawableLocked(d)
 	s.format = cfg.Format
 	s.usage = cfg.Usage
 	s.width = cfg.Width
 	s.height = cfg.Height
 	s.alphaMode = cfg.AlphaMode
 	s.configured = true
+	s.configGen++
 	layer := d.rt.retainWith(&d.ffi.caller, s.layer)
 	mtlDev := d.rt.retainWith(&d.ffi.caller, d.device)
 	d.mu.Unlock()
 
-	d.rt.release(drawToRelease)
+	defer d.rt.release(layer)
+	defer d.rt.release(mtlDev)
+	defer func() {
+		if detached != (surfaceReleasePair{}) {
+			detached.release(d.rt)
+		}
+	}()
+	detached.release(d.rt)
+	detached = surfaceReleasePair{}
 	d.applyLayerConfig(layer, mtlDev, mtlFmt, cfg)
-	d.rt.release(mtlDev)
-	d.rt.release(layer)
 }
 
 func (d *Device) validateSurfaceConfigLocked(cfg webgpu.SurfaceConfiguration) (uint64, bool) {
 	mtlFmt, ok := toMetalSurfaceFormat(cfg.Format)
 	if !ok {
 		d.failValidation("ConfigureSurface unsupported format %d", cfg.Format)
+		return 0, false
+	}
+	if cfg.Usage == 0 || cfg.Usage&webgpu.TextureUsageRenderAttachment == 0 || cfg.Usage&^supportedSurfaceUsage != 0 {
+		d.failValidation("ConfigureSurface unsupported usage %#x", uint64(cfg.Usage))
 		return 0, false
 	}
 	if cfg.Width == 0 || cfg.Height == 0 {
@@ -216,9 +288,29 @@ func (d *Device) applyLayerConfig(layer, mtlDev uintptr, mtlFmt uint64, cfg webg
 	size := cgSize{Width: float64(cfg.Width), Height: float64(cfg.Height)}
 
 	rt.withAutoreleasePool(func() {
-		hadOuterTx := rt.msgID(rt.clsCATransaction, rt.selCurrentState) != 0
+		hadOuterTx := false
+		if rt.hasCurrentState {
+			// currentState returns 0 (none), 1 (implicit), or 2 (explicit transaction).
+			// Only an explicit outer transaction owns commit/flush; implicit state (1)
+			// on an off-main thread must still be flushed so layer updates take effect.
+			hadOuterTx = uint32(rt.msgU64(rt.clsCATransaction, rt.selCurrentState))&caTransactionStateExplicit != 0
+		}
 		rt.msgVoid(rt.clsCATransaction, rt.selBegin)
+		committedNormally := false
+		defer func() {
+			rt.msgVoid(rt.clsCATransaction, rt.selCommit)
+			if committedNormally && !hadOuterTx && !rt.isMainThread() {
+				rt.msgVoid(rt.clsCATransaction, rt.selFlush)
+				if h := testSurfaceHooks.Load(); h != nil && h.onLayerConfigFlush != nil {
+					h.onLayerConfigFlush()
+				}
+			}
+		}()
+
 		rt.msgVoidBool(rt.clsCATransaction, rt.selSetDisableActions, true)
+		if h := testSurfaceHooks.Load(); h != nil && h.beforeLayerConfigSet != nil {
+			h.beforeLayerConfigSet()
+		}
 
 		rt.msgVoidPtr(layer, rt.selSetDevice, mtlDev)
 		rt.msgVoidU64(layer, rt.selSetPixelFormat, mtlFmt)
@@ -229,11 +321,7 @@ func (d *Device) applyLayerConfig(layer, mtlDev uintptr, mtlFmt uint64, cfg webg
 		if cfg.AlphaMode == webgpu.AlphaModeOpaque {
 			rt.msgVoidBool(layer, rt.selSetOpaque, true)
 		}
-
-		rt.msgVoid(rt.clsCATransaction, rt.selCommit)
-		if !hadOuterTx && !rt.isMainThread() {
-			rt.msgVoid(rt.clsCATransaction, rt.selFlush)
-		}
+		committedNormally = true
 	})
 }
 
@@ -255,12 +343,13 @@ func (d *Device) UnconfigureSurface(surface webgpu.Surface) {
 		d.mu.Unlock()
 		return
 	}
-	drawToRelease := s.detachCurrentDrawableLocked(d)
+	detached := s.detachCurrentDrawableLocked(d)
 	s.configured = false
+	s.configGen++
 	s.width, s.height = 0, 0
 	d.mu.Unlock()
 
-	d.rt.release(drawToRelease)
+	detached.release(d.rt)
 }
 
 func (d *Device) isLayerOccluded(layer uintptr) bool {
@@ -276,7 +365,7 @@ func (d *Device) isLayerOccluded(layer uintptr) bool {
 	return rt.msgU64(win, rt.selOcclusionState)&nsWindowOcclusionStateVisible == 0
 }
 
-func (d *Device) acquireLayerDrawable(layer uintptr, cfgW, cfgH uint32) (drawable, mtlTex uintptr, status webgpu.SurfaceStatus) {
+func (d *Device) acquireLayerDrawable(layer uintptr, cfgW, cfgH uint32, wantMtlFmt uint64) (drawable, mtlTex uintptr, status webgpu.SurfaceStatus) {
 	rt := d.rt
 	rt.withAutoreleasePool(func() {
 		if d.isLayerOccluded(layer) {
@@ -297,7 +386,8 @@ func (d *Device) acquireLayerDrawable(layer uintptr, cfgW, cfgH uint32) (drawabl
 		}
 		tw := rt.msgU64(tex, rt.selWidth)
 		th := rt.msgU64(tex, rt.selHeight)
-		if tw != uint64(cfgW) || th != uint64(cfgH) {
+		tfmt := rt.msgU64(tex, rt.selPixelFormat)
+		if tw != uint64(cfgW) || th != uint64(cfgH) || tfmt != wantMtlFmt {
 			// Discard mismatched drawable by letting the autorelease pool pop.
 			status = webgpu.SurfaceStatusOutdated
 			return
@@ -317,12 +407,12 @@ func (d *Device) CurrentTexture(surface webgpu.Surface) (webgpu.Texture, webgpu.
 	v, ok := d.handles[uint64(surface)]
 	s, tok := v.(*surfaceRes)
 	if d.unusableLocked() {
-		var drawToRelease uintptr
+		var detached surfaceReleasePair
 		if ok && tok {
-			drawToRelease = s.detachCurrentDrawableLocked(d)
+			detached = s.detachCurrentDrawableLocked(d)
 		}
 		d.mu.Unlock()
-		d.rt.release(drawToRelease)
+		detached.release(d.rt)
 		return 0, webgpu.SurfaceStatusError
 	}
 	if !ok || !tok {
@@ -334,33 +424,54 @@ func (d *Device) CurrentTexture(surface webgpu.Surface) (webgpu.Texture, webgpu.
 		d.mu.Unlock()
 		return 0, webgpu.SurfaceStatusError
 	}
-	drawToRelease := s.detachCurrentDrawableLocked(d)
-	cfgW, cfgH, cfgFmt, cfgUsage := s.width, s.height, s.format, s.usage
+	wantMtlFmt, fmtOK := toMetalSurfaceFormat(s.format)
+	if !fmtOK {
+		d.mu.Unlock()
+		return 0, webgpu.SurfaceStatusError
+	}
+	detached := s.detachCurrentDrawableLocked(d)
+	cfgW, cfgH, cfgFmt, cfgUsage, gen := s.width, s.height, s.format, s.usage, s.configGen
 	layer := d.rt.retainWith(&d.ffi.caller, s.layer)
 	d.mu.Unlock()
 
-	d.rt.release(drawToRelease)
-	drawable, mtlTex, status := d.acquireLayerDrawable(layer, cfgW, cfgH)
-	d.rt.release(layer)
+	defer d.rt.release(layer)
+	defer func() {
+		if detached != (surfaceReleasePair{}) {
+			detached.release(d.rt)
+		}
+	}()
+	detached.release(d.rt)
+	detached = surfaceReleasePair{}
+	drawable, mtlTex, status := d.acquireLayerDrawable(layer, cfgW, cfgH, wantMtlFmt)
 	if status != webgpu.SurfaceStatusOptimal {
 		return 0, status
+	}
+	claimed := false
+	defer func() {
+		if !claimed {
+			d.rt.release(mtlTex)
+			d.rt.release(drawable)
+		}
+	}()
+	if h := testSurfaceHooks.Load(); h != nil && h.afterAcquireDrawable != nil {
+		h.afterAcquireDrawable()
 	}
 
 	d.mu.Lock()
 	if d.unusableLocked() {
 		d.mu.Unlock()
-		d.rt.release(mtlTex)
-		d.rt.release(drawable)
 		return 0, webgpu.SurfaceStatusError
 	}
 	s2, ok := d.handles[uint64(surface)].(*surfaceRes)
-	if !ok || s2 != s || !s.configured || s.width != cfgW || s.height != cfgH {
+	if !ok || s2 != s || !s.configured {
 		d.mu.Unlock()
-		d.rt.release(mtlTex)
-		d.rt.release(drawable)
+		return 0, webgpu.SurfaceStatusError
+	}
+	if s.configGen != gen {
+		d.mu.Unlock()
 		return 0, webgpu.SurfaceStatusOutdated
 	}
-	staleDraw := s.detachCurrentDrawableLocked(d)
+	stale := s.detachCurrentDrawableLocked(d)
 	tex := &textureRes{
 		mtlTex:   mtlTex,
 		drawable: drawable,
@@ -373,9 +484,10 @@ func (d *Device) CurrentTexture(surface webgpu.Surface) (webgpu.Texture, webgpu.
 	}
 	s.currentTex = tex
 	id := d.registerLocked(tex)
+	claimed = true
 	d.mu.Unlock()
 
-	d.rt.release(staleDraw)
+	defer stale.release(d.rt)
 	return webgpu.Texture(id), webgpu.SurfaceStatusOptimal
 }
 
@@ -387,12 +499,12 @@ func (d *Device) Present(surface webgpu.Surface) webgpu.SurfaceStatus {
 	v, ok := d.handles[uint64(surface)]
 	s, tok := v.(*surfaceRes)
 	if d.unusableLocked() {
-		var drawToRelease uintptr
+		var detached surfaceReleasePair
 		if ok && tok {
-			drawToRelease = s.detachCurrentDrawableLocked(d)
+			detached = s.detachCurrentDrawableLocked(d)
 		}
 		d.mu.Unlock()
-		d.rt.release(drawToRelease)
+		detached.release(d.rt)
 		return webgpu.SurfaceStatusError
 	}
 	if !ok || !tok || s.currentTex == nil || s.currentTex.drawable == 0 {
@@ -406,22 +518,34 @@ func (d *Device) Present(surface webgpu.Surface) webgpu.SurfaceStatus {
 	s.currentTex = nil
 	drawable := tex.drawable
 	lastDrawSeq := tex.lastSubmitSeq
+	// Detach mtlTex alongside drawable so callers that skip ReleaseTexture on
+	// non-Optimal Present cannot pin the IOSurface inside CAMetalLayer's pool.
+	mtlTexToRelease := d.deferOrTakeReleaseLocked(tex.mtlTex, lastDrawSeq)
 	tex.drawable = 0
+	tex.mtlTex = 0
 	tex.surface = nil
 	layer := d.rt.retainWith(&d.ffi.caller, s.layer)
 	d.mu.Unlock()
 
-	presentsWithTx := d.rt.msgBool(layer, d.rt.selPresentsWithTransaction)
-	d.rt.release(layer)
+	submitted := false
+	defer func() {
+		d.rt.release(mtlTexToRelease)
+		d.rt.release(layer)
+		if !submitted {
+			d.releaseDrawableDeferred(drawable, lastDrawSeq)
+		}
+	}()
 
+	presentsWithTx := d.rt.msgBool(layer, d.rt.selPresentsWithTransaction)
 	cbWait, ok := d.submitPresentCmdBuf(drawable, lastDrawSeq, presentsWithTx)
+	submitted = true
 	if !ok {
 		return webgpu.SurfaceStatusError
 	}
 	if !presentsWithTx {
 		return webgpu.SurfaceStatusOptimal
 	}
-	return d.waitAndPresentDrawable(cbWait, drawable)
+	return d.waitAndPresentDrawable(cbWait, drawable, lastDrawSeq)
 }
 
 func (d *Device) submitPresentCmdBuf(drawable uintptr, lastDrawSeq uint64, presentsWithTx bool) (cbWait uintptr, ok bool) {
@@ -465,6 +589,7 @@ func (d *Device) submitPresentCmdBuf(drawable uintptr, lastDrawSeq uint64, prese
 	if presentsWithTx {
 		trackedDrawable = 0
 		cbWait = d.rt.retainWith(c, presentCB)
+		d.present.syncPending++
 	}
 	d.present.pending = append(d.present.pending, pendingPresent{
 		seq:      pSeq,
@@ -482,17 +607,38 @@ func (d *Device) submitPresentCmdBuf(drawable uintptr, lastDrawSeq uint64, prese
 	return cbWait, true
 }
 
-func (d *Device) waitAndPresentDrawable(cbWait, drawable uintptr) webgpu.SurfaceStatus {
-	d.rt.msgVoid(cbWait, d.rt.selWaitUntilScheduled)
-	status := d.rt.msgU64(cbWait, d.rt.selStatus)
-	d.rt.release(cbWait)
-	if d.isLost() || status == mtlCommandBufferStatusError {
-		d.rt.release(drawable)
-		return webgpu.SurfaceStatusError
-	}
-	d.rt.msgVoid(drawable, d.rt.selPresent)
-	d.rt.release(drawable)
-	return webgpu.SurfaceStatusOptimal
+func (d *Device) waitAndPresentDrawable(cbWait, drawable uintptr, lastDrawSeq uint64) (st webgpu.SurfaceStatus) {
+	st = webgpu.SurfaceStatusError
+	presentDone := false
+	defer func() {
+		d.rt.release(cbWait)
+		if presentDone {
+			d.rt.release(drawable)
+		} else {
+			d.releaseDrawableDeferred(drawable, lastDrawSeq)
+		}
+		d.present.mu.Lock()
+		d.present.syncPending--
+		if !d.present.busyLocked() {
+			d.present.cond.Broadcast()
+		}
+		d.present.mu.Unlock()
+	}()
+
+	d.rt.withAutoreleasePool(func() {
+		if h := testSurfaceHooks.Load(); h != nil && h.beforeWaitScheduled != nil {
+			h.beforeWaitScheduled()
+		}
+		d.rt.msgVoid(cbWait, d.rt.selWaitUntilScheduled)
+		status := d.rt.msgU64(cbWait, d.rt.selStatus)
+		if d.Closed() || d.isFaulted() || status == mtlCommandBufferStatusError {
+			return
+		}
+		d.rt.msgVoid(drawable, d.rt.selPresent)
+		presentDone = true
+		st = webgpu.SurfaceStatusOptimal
+	})
+	return st
 }
 
 func (d *Device) ReleaseSurface(surface webgpu.Surface) {
@@ -514,13 +660,13 @@ func (d *Device) ReleaseSurface(surface webgpu.Surface) {
 		return
 	}
 	delete(d.handles, uint64(surface))
-	drawToRelease := s.detachCurrentDrawableLocked(d)
+	detached := s.detachCurrentDrawableLocked(d)
 	layer := s.layer
 	s.layer = 0
 	d.mu.Unlock()
 
-	d.rt.release(drawToRelease)
-	d.rt.release(layer)
+	defer d.rt.release(layer)
+	detached.release(d.rt)
 }
 
 func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
@@ -553,13 +699,28 @@ func (d *Device) handlePresentCompletion(epoch, seq, status uint64, errCode int6
 		return
 	}
 	item, found := d.present.removeLocked(seq)
-	if found && len(d.present.pending) == 0 {
-		d.present.cond.Broadcast()
+	if !found {
+		d.present.mu.Unlock()
+		return
 	}
+	// Keep presentTracker busy until fault latching and native releases finish
+	// so WaitIdle cannot return before completion effects become visible.
+	d.present.completing++
 	d.present.mu.Unlock()
 
-	if !found {
-		return
+	defer func() {
+		d.rt.release(item.drawable)
+		d.rt.release(item.cb)
+		d.present.mu.Lock()
+		d.present.completing--
+		if !d.present.busyLocked() {
+			d.present.cond.Broadcast()
+		}
+		d.present.mu.Unlock()
+	}()
+
+	if h := testSurfaceHooks.Load(); h != nil && h.beforePresentFinish != nil {
+		h.beforePresentFinish()
 	}
 	if status != mtlCommandBufferStatusCompleted {
 		stage := webgpu.StageDevice
@@ -572,8 +733,6 @@ func (d *Device) handlePresentCompletion(epoch, seq, status uint64, errCode int6
 		}
 		d.recordCompletionFault(completionFault{stage: stage, errCode: errCode, errDesc: desc})
 	}
-	d.rt.release(item.drawable)
-	d.rt.release(item.cb)
 }
 
 func (d *Device) drainPresent(closing bool) {
@@ -581,7 +740,7 @@ func (d *Device) drainPresent(closing bool) {
 	toRelease := stackRel[:0]
 
 	d.present.mu.Lock()
-	for len(d.present.pending) > 0 && !d.isLost() && !d.present.closed {
+	for d.present.busyLocked() && !d.isLost() && !d.present.closed {
 		d.present.cond.Wait()
 	}
 	if closing {

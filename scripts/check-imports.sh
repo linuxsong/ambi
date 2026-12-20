@@ -77,6 +77,11 @@ for goos in darwin linux windows js android ios; do
     only ./internal/gpu/wgpunative "$gpu/webgpu|github.com/linuxsong/ambi/internal/platform|github.com/ebitengine/purego|golang.org/x/sys/windows" 'native binding depends on the device contract'
     only ./internal/cmd/gpu-device-cost "$gpu|$gpu/wgpunative|github.com/linuxsong/ambi/internal/scene|github.com/ebitengine/purego|golang.org/x/sys/windows" 'device cost tool uses GPU, scene and system memory APIs'
   fi
+  if [[ $goos == darwin && $arch == arm64 ]]; then
+    only ./internal/gpu/metalnative "$gpu/webgpu|github.com/linuxsong/ambi/internal/platform|github.com/ebitengine/purego(/.*)?" 'native Metal backend depends on the device contract, surface target and purego only'
+  else
+    only ./internal/gpu/metalnative "$gpu/webgpu" 'non-darwin/arm64 Metal stub depends on webgpu only'
+  fi
   outside_native_users=$(go list $list_flag ./... | grep -vxE 'github.com/linuxsong/ambi/(ui|internal/cmd/gpu-device-cost)')
   check "$outside_native_users" "$gpu/wgpunative" 'only desktop ui, the device cost tool and tests assemble the native backend'
   if [[ $goos == js || $goos == android || $goos == ios ]]; then

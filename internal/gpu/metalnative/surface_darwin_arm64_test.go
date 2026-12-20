@@ -32,39 +32,45 @@ type surfaceTestObjC struct {
 	once sync.Once
 	err  error
 
-	clsDelegate objc.Class
-	selFrame    objc.SEL
-	selSetFrame objc.SEL
-	selZPos     objc.SEL
-	selSetZPos  objc.SEL
-	selCorner   objc.SEL
-	selSetCorn  objc.SEL
-	selMasks    objc.SEL
-	selSetMasks objc.SEL
-	selGrav     objc.SEL
-	selSetGrav  objc.SEL
-	selScale    objc.SEL
-	selSetScale objc.SEL
-	selOpaque   objc.SEL
-	selSetOpaq  objc.SEL
-	selPresTx   objc.SEL
-	selSetPres  objc.SEL
-	selSetDel   objc.SEL
-	selDel      objc.SEL
-	selDev      objc.SEL
-	selPixFmt   objc.SEL
-	selDrwSize  objc.SEL
-	selMaxDrw   objc.SEL
-	selDispSync objc.SEL
-	selFBOnly   objc.SEL
-	selLayer    objc.SEL
+	clsDelegate         objc.Class
+	clsNoWindowDelegate objc.Class
+	clsNilWindowDel     objc.Class
+	clsNoOccWindow      objc.Class
+	clsNoOccDelegate    objc.Class
+	selFrame            objc.SEL
+	selSetFrame         objc.SEL
+	selZPos             objc.SEL
+	selSetZPos          objc.SEL
+	selCorner           objc.SEL
+	selSetCorn          objc.SEL
+	selMasks            objc.SEL
+	selSetMasks         objc.SEL
+	selGrav             objc.SEL
+	selSetGrav          objc.SEL
+	selScale            objc.SEL
+	selSetScale         objc.SEL
+	selOpaque           objc.SEL
+	selSetOpaq          objc.SEL
+	selPresTx           objc.SEL
+	selSetPres          objc.SEL
+	selSetDel           objc.SEL
+	selDel              objc.SEL
+	selDev              objc.SEL
+	selPixFmt           objc.SEL
+	selDrwSize          objc.SEL
+	selMaxDrw           objc.SEL
+	selDispSync         objc.SEL
+	selFBOnly           objc.SEL
+	selLayer            objc.SEL
+	selRetainCount      objc.SEL
 
 	msgCGRect     func(obj, sel uintptr) cgRect
 	msgVoidCGRect func(obj, sel uintptr, r cgRect)
 	msgF64        func(obj, sel uintptr) float64
 	msgVoidF64    func(obj, sel uintptr, v float64)
 
-	occlusion atomic.Uint64
+	occlusion   atomic.Uint64
+	noOccWinObj objc.ID
 }
 
 var surfObjC surfaceTestObjC
@@ -73,24 +79,42 @@ func initSurfaceTestObjC(t *testing.T, rt *mtlRuntime) {
 	t.Helper()
 	surfObjC.once.Do(func() {
 		var err error
-		surfObjC.clsDelegate, err = objc.RegisterClass(
-			"AmbiMetalNativeTestDelegate",
-			objc.GetClass("NSObject"),
-			nil,
-			nil,
-			[]objc.MethodDef{
-				{Cmd: objc.RegisterName("window"), Fn: func(self objc.ID, _ objc.SEL) objc.ID {
-					return self
-				}},
-				{Cmd: objc.RegisterName("occlusionState"), Fn: func(objc.ID, objc.SEL) uint64 {
-					return surfObjC.occlusion.Load()
-				}},
-			},
-		)
+		nsObject := objc.GetClass("NSObject")
+		reg := func(name string, methods []objc.MethodDef) objc.Class {
+			if err != nil {
+				return 0
+			}
+			var cls objc.Class
+			cls, err = objc.RegisterClass(name, nsObject, nil, nil, methods)
+			return cls
+		}
+
+		surfObjC.clsDelegate = reg("AmbiMetalNativeTestDelegate", []objc.MethodDef{
+			{Cmd: objc.RegisterName("window"), Fn: func(self objc.ID, _ objc.SEL) objc.ID {
+				return self
+			}},
+			{Cmd: objc.RegisterName("occlusionState"), Fn: func(objc.ID, objc.SEL) uint64 {
+				return surfObjC.occlusion.Load()
+			}},
+		})
+		surfObjC.clsNoWindowDelegate = reg("AmbiMetalNativeNoWindowDelegate", nil)
+		surfObjC.clsNilWindowDel = reg("AmbiMetalNativeNilWindowDelegate", []objc.MethodDef{
+			{Cmd: objc.RegisterName("window"), Fn: func(objc.ID, objc.SEL) objc.ID {
+				return 0
+			}},
+		})
+		surfObjC.clsNoOccWindow = reg("AmbiMetalNativeNoOccWindow", nil)
+		surfObjC.clsNoOccDelegate = reg("AmbiMetalNativeNoOccDelegate", []objc.MethodDef{
+			{Cmd: objc.RegisterName("window"), Fn: func(objc.ID, objc.SEL) objc.ID {
+				return surfObjC.noOccWinObj
+			}},
+		})
 		if err != nil {
 			surfObjC.err = err
 			return
 		}
+		surfObjC.noOccWinObj = objc.ID(rt.allocInit(uintptr(surfObjC.clsNoOccWindow)))
+
 		surfObjC.selFrame = objc.RegisterName("frame")
 		surfObjC.selSetFrame = objc.RegisterName("setFrame:")
 		surfObjC.selZPos = objc.RegisterName("zPosition")
@@ -116,6 +140,7 @@ func initSurfaceTestObjC(t *testing.T, rt *mtlRuntime) {
 		surfObjC.selDispSync = objc.RegisterName("displaySyncEnabled")
 		surfObjC.selFBOnly = objc.RegisterName("framebufferOnly")
 		surfObjC.selLayer = objc.RegisterName("layer")
+		surfObjC.selRetainCount = objc.RegisterName("retainCount")
 
 		purego.RegisterFunc(&surfObjC.msgCGRect, rt.msgSend)
 		purego.RegisterFunc(&surfObjC.msgVoidCGRect, rt.msgSend)
@@ -145,15 +170,21 @@ func newBareMetalLayer(t *testing.T, rt *mtlRuntime) uintptr {
 	return layer
 }
 
-func newMockDelegate(t *testing.T, rt *mtlRuntime) uintptr {
+func newObjCInstance(t *testing.T, rt *mtlRuntime, cls objc.Class) uintptr {
 	t.Helper()
 	initSurfaceTestObjC(t, rt)
-	del := rt.allocInit(uintptr(surfObjC.clsDelegate))
-	if del == 0 {
-		t.Fatal("failed to allocate mock delegate")
+	obj := rt.allocInit(uintptr(cls))
+	if obj == 0 {
+		t.Fatal("failed to allocate ObjC test instance")
 	}
-	t.Cleanup(func() { rt.release(del) })
-	return del
+	t.Cleanup(func() { rt.release(obj) })
+	return obj
+}
+
+func setSurfaceHooksForTest(t *testing.T, h *surfaceTestHooks) {
+	t.Helper()
+	testSurfaceHooks.Store(h)
+	t.Cleanup(func() { testSurfaceHooks.Store(nil) })
 }
 
 func metalLayerTarget(layer uintptr) platform.SurfaceTarget {
@@ -206,6 +237,30 @@ func renderOneSurfaceFrame(t *testing.T, dev *Device, surf webgpu.Surface, clear
 	return presStatus
 }
 
+func submitClearWithoutPresent(t *testing.T, dev *Device, surf webgpu.Surface, clearColor webgpu.Color) webgpu.TextureView {
+	t.Helper()
+	tex, st := dev.CurrentTexture(surf)
+	if st != webgpu.SurfaceStatusOptimal || tex == 0 {
+		t.Fatalf("CurrentTexture = (%d, %v), want non-zero + Optimal", tex, st)
+	}
+	view := dev.CreateTextureView(tex)
+	if view == 0 {
+		t.Fatalf("CreateTextureView failed: %v", dev.Fault())
+	}
+	enc := dev.CreateCommandEncoder()
+	rp := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+		ColorAttachment: webgpu.RenderPassColorAttachment{
+			View: view, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore, ClearValue: clearColor,
+		},
+	})
+	dev.EndRenderPass(rp)
+	cb := dev.Finish(enc)
+	dev.ReleaseCommandEncoder(enc)
+	dev.Submit(cb)
+	dev.ReleaseCommandBuffer(cb)
+	return view
+}
+
 func TestSurfaceValidationAndCapabilities(t *testing.T) {
 	dev := openSurfaceDevice(t, 1)
 	defer dev.Close()
@@ -213,17 +268,34 @@ func TestSurfaceValidationAndCapabilities(t *testing.T) {
 	// Reject wrong SurfaceKind, nil handle, and non-CAMetalLayer ObjC object.
 	for _, tc := range []struct {
 		name   string
-		target platform.SurfaceTarget
+		target func() (platform.SurfaceTarget, func())
 	}{
-		{name: "WrongKind", target: platform.SurfaceTarget{Kind: platform.SurfaceXlib, MetalLayer: 1}},
-		{name: "ZeroHandle", target: platform.SurfaceTarget{Kind: platform.SurfaceMetalLayer, MetalLayer: 0}},
-		{name: "NonMetalLayerObject", target: metalLayerTarget(dev.rt.allocInit(dev.rt.objcGetClass("NSObject")))},
+		{
+			name: "WrongKind",
+			target: func() (platform.SurfaceTarget, func()) {
+				return platform.SurfaceTarget{Kind: platform.SurfaceXlib, MetalLayer: 1}, nil
+			},
+		},
+		{
+			name: "ZeroHandle",
+			target: func() (platform.SurfaceTarget, func()) {
+				return platform.SurfaceTarget{Kind: platform.SurfaceMetalLayer}, nil
+			},
+		},
+		{
+			name: "NonMetalLayerObject",
+			target: func() (platform.SurfaceTarget, func()) {
+				obj := dev.rt.allocInit(dev.rt.objcGetClass("NSObject"))
+				return metalLayerTarget(obj), func() { dev.rt.release(obj) }
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "NonMetalLayerObject" {
-				defer dev.rt.release(tc.target.MetalLayer)
+			target, cleanup := tc.target()
+			if cleanup != nil {
+				defer cleanup()
 			}
-			surf, err := dev.CreateSurface(tc.target)
+			surf, err := dev.CreateSurface(target)
 			if surf != 0 || err == nil {
 				t.Fatalf("CreateSurface(%s) = (%d, %v), want error", tc.name, surf, err)
 			}
@@ -246,6 +318,58 @@ func TestSurfaceValidationAndCapabilities(t *testing.T) {
 	}
 	if len(caps.AlphaModes) != 2 || caps.AlphaModes[0] != webgpu.AlphaModeAuto || caps.AlphaModes[1] != webgpu.AlphaModeOpaque {
 		t.Fatalf("SurfaceCapabilities.AlphaModes = %v, want [Auto Opaque]", caps.AlphaModes)
+	}
+
+	// Detached surface texture handles must reject further CreateTextureView calls.
+	t.Run("DetachedTextureRejectsUse", func(t *testing.T) {
+		d := openSurfaceDevice(t, 1)
+		defer d.Close()
+		s, serr := d.CreateSurface(metalLayerTarget(layer))
+		if serr != nil {
+			t.Fatalf("CreateSurface failed: %v", serr)
+		}
+		defer d.ReleaseSurface(s)
+		d.ConfigureSurface(s, webgpu.SurfaceConfiguration{
+			Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 32, Height: 32, AlphaMode: webgpu.AlphaModeOpaque,
+		})
+		tex, st := d.CurrentTexture(s)
+		if st != webgpu.SurfaceStatusOptimal || tex == 0 {
+			t.Fatalf("CurrentTexture = (%d, %v)", tex, st)
+		}
+		if pst := d.Present(s); pst != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("Present = %v, want Optimal", pst)
+		}
+		if tv := d.CreateTextureView(tex); tv != 0 || d.Fault() == nil {
+			t.Fatalf("CreateTextureView on detached texture = (%d, fault=%v), want (0, error)", tv, d.Fault())
+		}
+		d.ReleaseTexture(tex)
+	})
+
+	// Reject unsupported surface usages (zero, missing RenderAttachment, CopyDestination, unknown bits).
+	for _, tc := range []struct {
+		name  string
+		usage webgpu.TextureUsage
+	}{
+		{name: "ZeroUsage", usage: 0},
+		{name: "MissingRenderAttachment", usage: webgpu.TextureUsageCopySource},
+		{name: "CopyDestinationRejected", usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopyDestination},
+		{name: "UnknownUsageBit", usage: webgpu.TextureUsageRenderAttachment | (1 << 20)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := openSurfaceDevice(t, 1)
+			defer d.Close()
+			s, serr := d.CreateSurface(metalLayerTarget(layer))
+			if serr != nil {
+				t.Fatalf("CreateSurface failed: %v", serr)
+			}
+			defer d.ReleaseSurface(s)
+			d.ConfigureSurface(s, webgpu.SurfaceConfiguration{
+				Format: webgpu.TextureFormatBGRA8Unorm, Usage: tc.usage, Width: 32, Height: 32, AlphaMode: webgpu.AlphaModeOpaque,
+			})
+			if d.Fault() == nil {
+				t.Fatalf("ConfigureSurface(%s) did not record validation fault", tc.name)
+			}
+		})
 	}
 
 	// Verify post-close calls fail cleanly without panicking.
@@ -303,10 +427,12 @@ func TestSurfaceContinuousRenderK1AndK3(t *testing.T) {
 			dev.WaitIdle()
 			dev.present.mu.Lock()
 			pending := len(dev.present.pending)
+			completing := dev.present.completing
+			syncPending := dev.present.syncPending
 			nextPres := dev.present.nextSeq
 			dev.present.mu.Unlock()
-			if pending != 0 || nextPres != frames+1 {
-				t.Fatalf("presentTracker after WaitIdle: pending=%d nextSeq=%d, want 0 and %d", pending, nextPres, frames+1)
+			if pending != 0 || completing != 0 || syncPending != 0 || nextPres != frames+1 {
+				t.Fatalf("presentTracker after WaitIdle: pending=%d completing=%d sync=%d nextSeq=%d", pending, completing, syncPending, nextPres)
 			}
 			if dev.Fault() != nil || dev.DeviceLost() {
 				t.Fatalf("unexpected fault=%v lost=%v", dev.Fault(), dev.DeviceLost())
@@ -327,7 +453,8 @@ func TestSurfaceConfigurePreservesPlatformProperties(t *testing.T) {
 	rt := dev.rt
 
 	layer := newBareMetalLayer(t, rt)
-	del := newMockDelegate(t, rt)
+	initSurfaceTestObjC(t, rt)
+	del := newObjCInstance(t, rt, surfObjC.clsDelegate)
 	grav := rt.newNSString("topLeft")
 	defer rt.release(grav)
 
@@ -439,6 +566,102 @@ func TestSurfaceConfigurePreservesPlatformProperties(t *testing.T) {
 	}
 }
 
+func TestSurfaceCATransactionFlushAndPanicSafety(t *testing.T) {
+	dev := openSurfaceDevice(t, 1)
+	defer dev.Close()
+	rt := dev.rt
+	layer := newBareMetalLayer(t, rt)
+	surf, err := dev.CreateSurface(metalLayerTarget(layer))
+	if err != nil {
+		t.Fatalf("CreateSurface failed: %v", err)
+	}
+	defer dev.ReleaseSurface(surf)
+
+	cfg := webgpu.SurfaceConfiguration{
+		Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 64, Height: 64, AlphaMode: webgpu.AlphaModeOpaque,
+	}
+
+	runOffMain := func(fn func()) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if !rt.isMainThread() {
+			fn()
+			return
+		}
+		// Hold the main OS thread until fn finishes on a worker OS thread.
+		done := make(chan struct{})
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			defer close(done)
+			fn()
+		}()
+		<-done
+	}
+
+	var flushes atomic.Int64
+	setSurfaceHooksForTest(t, &surfaceTestHooks{
+		onLayerConfigFlush: func() { flushes.Add(1) },
+	})
+
+	// 1. Off-main with no explicit outer transaction (state 0 or implicit 1) must
+	// flush once and leave currentState == 0.
+	runOffMain(func() {
+		if got := uint32(rt.msgU64(rt.clsCATransaction, rt.selCurrentState)); got&caTransactionStateExplicit != 0 {
+			t.Errorf("initial off-main currentState = %#x, expected no explicit transaction", got)
+		}
+		dev.ConfigureSurface(surf, cfg)
+		if got := uint32(rt.msgU64(rt.clsCATransaction, rt.selCurrentState)); got != 0 {
+			t.Errorf("post-configure off-main currentState = %#x, want 0", got)
+		}
+	})
+	if got := flushes.Load(); got != 1 {
+		t.Fatalf("off-main flush count = %d, want 1", got)
+	}
+
+	// 2. Off-main with explicit outer CATransaction (state 2) must not flush early.
+	flushes.Store(0)
+	runOffMain(func() {
+		rt.msgVoid(rt.clsCATransaction, rt.selFlush)
+		rt.msgVoid(rt.clsCATransaction, rt.selBegin)
+		if got := uint32(rt.msgU64(rt.clsCATransaction, rt.selCurrentState)); got&caTransactionStateExplicit == 0 {
+			t.Errorf("outer begin currentState = %#x, want explicit bit", got)
+		}
+		dev.ConfigureSurface(surf, cfg)
+		if got := flushes.Load(); got != 0 {
+			t.Errorf("outer-tx flush count = %d, want 0", got)
+		}
+		rt.msgVoid(rt.clsCATransaction, rt.selCommit)
+		if got := uint32(rt.msgU64(rt.clsCATransaction, rt.selCurrentState)); got != 0 {
+			t.Errorf("post-outer-commit currentState = %#x, want 0", got)
+		}
+	})
+
+	// 3. Panic inside applyLayerConfig must still commit the transaction and skip flush.
+	flushes.Store(0)
+	setSurfaceHooksForTest(t, &surfaceTestHooks{
+		beforeLayerConfigSet: func() { panic("injected layer config panic") },
+		onLayerConfigFlush:   func() { flushes.Add(1) },
+	})
+	var recovered any
+	runOffMain(func() {
+		rt.msgVoid(rt.clsCATransaction, rt.selFlush)
+		defer func() { recovered = recover() }()
+		dev.ConfigureSurface(surf, cfg)
+	})
+	if recovered == nil {
+		t.Fatal("expected injected panic to propagate")
+	}
+	if got := flushes.Load(); got != 0 {
+		t.Fatalf("panic path flush count = %d, want 0", got)
+	}
+	runOffMain(func() {
+		if got := uint32(rt.msgU64(rt.clsCATransaction, rt.selCurrentState)); got != 0 {
+			t.Errorf("post-panic currentState = %#x, want 0", got)
+		}
+	})
+}
+
 func TestSurfaceFivePathDrawableReturnStress(t *testing.T) {
 	dev := openSurfaceDevice(t, 3)
 	defer dev.Close()
@@ -476,7 +699,7 @@ func TestSurfaceFivePathDrawableReturnStress(t *testing.T) {
 		// Path 3: submitted revoke (CurrentTexture -> Submit -> ReleaseTexture without Present).
 		renderOneSurfaceFrame(t, dev, surf, webgpu.Color{Green: 0.5, Alpha: 1}, false)
 
-		// Path 4: Configure / Unconfigure / ReleaseSurface while holding unpresented drawable.
+		// Path 4a-4c: Configure / Unconfigure / ReleaseSurface with unpresented drawable.
 		tex4a, st4a := dev.CurrentTexture(surf)
 		if st4a != webgpu.SurfaceStatusOptimal || tex4a == 0 {
 			t.Fatalf("round %d path 4a CurrentTexture = (%d, %v)", r, tex4a, st4a)
@@ -499,7 +722,47 @@ func TestSurfaceFivePathDrawableReturnStress(t *testing.T) {
 		dev.ReleaseSurface(surf)
 		dev.ReleaseTexture(tex4c)
 
-		// Path 5: DeviceLost / skip ReleaseTexture, reclaimed deterministically on Close.
+		// Path 4d: in-flight submitted texture detached by Configure/Unconfigure/ReleaseSurface
+		// while skipping ReleaseTexture completely; the 3-drawable pool must remain usable
+		// even before devSkip closes.
+		devSkip := openSurfaceDevice(t, 1)
+		skipSurf, err := devSkip.CreateSurface(metalLayerTarget(layer))
+		if err != nil {
+			devSkip.Close()
+			t.Fatalf("round %d path 4d CreateSurface failed: %v", r, err)
+		}
+		devSkip.ConfigureSurface(skipSurf, cfg)
+		view4d1 := submitClearWithoutPresent(t, devSkip, skipSurf, webgpu.Color{Red: 0.4, Alpha: 1})
+		devSkip.ConfigureSurface(skipSurf, cfg)
+		devSkip.ReleaseTextureView(view4d1)
+
+		view4d2 := submitClearWithoutPresent(t, devSkip, skipSurf, webgpu.Color{Green: 0.4, Alpha: 1})
+		devSkip.UnconfigureSurface(skipSurf)
+		devSkip.ReleaseTextureView(view4d2)
+
+		devSkip.ConfigureSurface(skipSurf, cfg)
+		view4d3 := submitClearWithoutPresent(t, devSkip, skipSurf, webgpu.Color{Blue: 0.4, Alpha: 1})
+		devSkip.ReleaseSurface(skipSurf)
+		devSkip.ReleaseTextureView(view4d3)
+		devSkip.WaitIdle()
+		// Close after verifying the pool is already unblocked on dev.
+		probeSurf, err := dev.CreateSurface(metalLayerTarget(layer))
+		if err != nil {
+			devSkip.Close()
+			t.Fatalf("round %d path 4d probe CreateSurface failed: %v", r, err)
+		}
+		dev.ConfigureSurface(probeSurf, cfg)
+		for range 4 {
+			if st := renderOneSurfaceFrame(t, dev, probeSurf, webgpu.Color{Green: 1, Alpha: 1}, true); st != webgpu.SurfaceStatusOptimal {
+				dev.ReleaseSurface(probeSurf)
+				devSkip.Close()
+				t.Fatalf("round %d path 4d pool blocked: Present = %v", r, st)
+			}
+		}
+		dev.ReleaseSurface(probeSurf)
+		devSkip.Close()
+
+		// Path 5: DeviceLost / skip ReleaseTextureView & ReleaseTexture, reclaimed on Close.
 		lostDev := openSurfaceDevice(t, 1)
 		lostSurf, err := lostDev.CreateSurface(metalLayerTarget(layer))
 		if err != nil {
@@ -507,30 +770,12 @@ func TestSurfaceFivePathDrawableReturnStress(t *testing.T) {
 			t.Fatalf("round %d path 5 CreateSurface failed: %v", r, err)
 		}
 		lostDev.ConfigureSurface(lostSurf, cfg)
-		lostTex, lostSt := lostDev.CurrentTexture(lostSurf)
-		if lostSt != webgpu.SurfaceStatusOptimal || lostTex == 0 {
-			lostDev.Close()
-			t.Fatalf("round %d path 5 CurrentTexture = (%d, %v)", r, lostTex, lostSt)
-		}
-		lostView := lostDev.CreateTextureView(lostTex)
-		lostEnc := lostDev.CreateCommandEncoder()
-		lostRP := lostDev.BeginRenderPass(lostEnc, webgpu.RenderPassDescriptor{
-			ColorAttachment: webgpu.RenderPassColorAttachment{
-				View: lostView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore,
-				ClearValue: webgpu.Color{Red: 0.9, Alpha: 1},
-			},
-		})
-		lostDev.EndRenderPass(lostRP)
-		lostCB := lostDev.Finish(lostEnc)
-		lostDev.ReleaseCommandEncoder(lostEnc)
-		lostDev.Submit(lostCB)
-		lostDev.ReleaseCommandBuffer(lostCB)
+		_ = submitClearWithoutPresent(t, lostDev, lostSurf, webgpu.Color{Red: 0.9, Alpha: 1})
 		lostDev.LoseDevice()
-		// Intentionally omit ReleaseTextureView/ReleaseTexture to mirror abandon path.
 		lostDev.Close()
 	}
 
-	// Verify the 3-drawable pool remains healthy without timeouts.
+	// Verify the 3-drawable pool remains healthy and main device has zero leaks.
 	surf, err := dev.CreateSurface(metalLayerTarget(layer))
 	if err != nil {
 		t.Fatalf("final CreateSurface failed: %v", err)
@@ -546,6 +791,10 @@ func TestSurfaceFivePathDrawableReturnStress(t *testing.T) {
 	if dev.Fault() != nil || dev.DeviceLost() {
 		t.Fatalf("unexpected fault=%v lost=%v", dev.Fault(), dev.DeviceLost())
 	}
+	snap := dev.snapshot()
+	if snap.liveHandles != 0 || snap.leakedOnClose != 0 {
+		t.Fatalf("unexpected residual handles after stress test: %+v", snap)
+	}
 }
 
 func TestSurfaceOcclusionAndResizeOutdatedRecovery(t *testing.T) {
@@ -554,8 +803,8 @@ func TestSurfaceOcclusionAndResizeOutdatedRecovery(t *testing.T) {
 	rt := dev.rt
 
 	layer := newBareMetalLayer(t, rt)
-	del := newMockDelegate(t, rt)
-	rt.msgVoidPtr(layer, uintptr(surfObjC.selSetDel), del)
+	initSurfaceTestObjC(t, rt)
+	defer surfObjC.occlusion.Store(nsWindowOcclusionStateVisible)
 
 	surf, err := dev.CreateSurface(metalLayerTarget(layer))
 	if err != nil {
@@ -571,6 +820,29 @@ func TestSurfaceOcclusionAndResizeOutdatedRecovery(t *testing.T) {
 		AlphaMode: webgpu.AlphaModeOpaque,
 	})
 
+	// Negative delegate branches must not falsely report occlusion.
+	for _, tc := range []struct {
+		name string
+		cls  objc.Class
+	}{
+		{name: "NoWindowSelector", cls: surfObjC.clsNoWindowDelegate},
+		{name: "NilWindow", cls: surfObjC.clsNilWindowDel},
+		{name: "NoOcclusionSelector", cls: surfObjC.clsNoOccDelegate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dObj := newObjCInstance(t, rt, tc.cls)
+			rt.msgVoidPtr(layer, uintptr(surfObjC.selSetDel), dObj)
+			tex, st := dev.CurrentTexture(surf)
+			if st != webgpu.SurfaceStatusOptimal || tex == 0 {
+				t.Fatalf("%s: CurrentTexture = (%d, %v), want Optimal", tc.name, tex, st)
+			}
+			dev.ReleaseTexture(tex)
+		})
+	}
+
+	del := newObjCInstance(t, rt, surfObjC.clsDelegate)
+	rt.msgVoidPtr(layer, uintptr(surfObjC.selSetDel), del)
+
 	// 1. Mock delegate reporting occluded window must return SurfaceStatusOccluded.
 	surfObjC.occlusion.Store(0)
 	start := time.Now()
@@ -583,7 +855,18 @@ func TestSurfaceOcclusionAndResizeOutdatedRecovery(t *testing.T) {
 	}
 	surfObjC.occlusion.Store(nsWindowOcclusionStateVisible)
 
-	// 2. External drawableSize mismatch must discard drawable and return Outdated without faulting.
+	// 2. External pixelFormat mismatch must discard drawable and return Outdated without faulting.
+	rt.msgVoidU64(layer, rt.selSetPixelFormat, mtlPixelFormatRGBA8Unorm)
+	tex, st = dev.CurrentTexture(surf)
+	if tex != 0 || st != webgpu.SurfaceStatusOutdated {
+		t.Fatalf("format-mismatched CurrentTexture = (%d, %v), want (0, SurfaceStatusOutdated)", tex, st)
+	}
+	if dev.Fault() != nil {
+		t.Fatalf("format mismatch faulted device: %v", dev.Fault())
+	}
+
+	// 3. External drawableSize mismatch must discard drawable and return Outdated without faulting.
+	rt.msgVoidU64(layer, rt.selSetPixelFormat, mtlPixelFormatBGRA8Unorm)
 	rt.msgVoidCGSize(layer, rt.selSetDrawableSize, cgSize{Width: 96, Height: 72})
 	tex, st = dev.CurrentTexture(surf)
 	if tex != 0 || st != webgpu.SurfaceStatusOutdated {
@@ -607,6 +890,61 @@ func TestSurfaceOcclusionAndResizeOutdatedRecovery(t *testing.T) {
 	dev.WaitIdle()
 	if dev.Fault() != nil {
 		t.Fatalf("unexpected fault after resize recovery: %v", dev.Fault())
+	}
+}
+
+func TestSurfaceCurrentTextureConcurrentConfigChanges(t *testing.T) {
+	cfg := webgpu.SurfaceConfiguration{
+		Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 64, Height: 64, AlphaMode: webgpu.AlphaModeOpaque,
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(d *Device, s webgpu.Surface)
+		wantSt webgpu.SurfaceStatus
+	}{
+		{
+			name: "ReconfigureFormatReturnsOutdated",
+			mutate: func(d *Device, s webgpu.Surface) {
+				next := cfg
+				next.Format = webgpu.TextureFormatRGBA8Unorm
+				d.ConfigureSurface(s, next)
+			},
+			wantSt: webgpu.SurfaceStatusOutdated,
+		},
+		{
+			name:   "UnconfigureReturnsError",
+			mutate: func(d *Device, s webgpu.Surface) { d.UnconfigureSurface(s) },
+			wantSt: webgpu.SurfaceStatusError,
+		},
+		{
+			name:   "ReleaseReturnsError",
+			mutate: func(d *Device, s webgpu.Surface) { d.ReleaseSurface(s) },
+			wantSt: webgpu.SurfaceStatusError,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := openSurfaceDevice(t, 1)
+			defer dev.Close()
+			layer := newBareMetalLayer(t, dev.rt)
+			surf, err := dev.CreateSurface(metalLayerTarget(layer))
+			if err != nil {
+				t.Fatalf("CreateSurface failed: %v", err)
+			}
+			dev.ConfigureSurface(surf, cfg)
+			setSurfaceHooksForTest(t, &surfaceTestHooks{
+				afterAcquireDrawable: func() { tc.mutate(dev, surf) },
+			})
+			tex, st := dev.CurrentTexture(surf)
+			if tex != 0 || st != tc.wantSt {
+				t.Fatalf("CurrentTexture = (%d, %v), want (0, %v)", tex, st, tc.wantSt)
+			}
+			if tc.name != "ReleaseReturnsError" {
+				dev.ReleaseSurface(surf)
+			}
+		})
 	}
 }
 
@@ -640,13 +978,118 @@ func TestSurfacePresentsWithTransaction(t *testing.T) {
 	dev.WaitIdle()
 	dev.present.mu.Lock()
 	pending := len(dev.present.pending)
+	syncPending := dev.present.syncPending
 	dev.present.mu.Unlock()
-	if pending != 0 || dev.Fault() != nil || dev.DeviceLost() {
-		t.Fatalf("unexpected post-tx state: pending=%d fault=%v lost=%v", pending, dev.Fault(), dev.DeviceLost())
+	if pending != 0 || syncPending != 0 || dev.Fault() != nil || dev.DeviceLost() {
+		t.Fatalf("unexpected post-tx state: pending=%d sync=%d fault=%v lost=%v", pending, syncPending, dev.Fault(), dev.DeviceLost())
 	}
 	if got := rt.msgBool(layer, uintptr(surfObjC.selPresTx)); !got {
 		t.Fatal("presentsWithTransaction was cleared")
 	}
+}
+
+func TestSurfacePresentCompletionBarrierAndSyncClose(t *testing.T) {
+	// 1. WaitIdle must block until handlePresentCompletion finishes fault latching.
+	t.Run("WaitIdleSeesPresentCompletionFault", func(t *testing.T) {
+		dev := openSurfaceDevice(t, 3)
+		defer dev.Close()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		setSurfaceHooksForTest(t, &surfaceTestHooks{
+			beforePresentFinish: func() {
+				close(entered)
+				<-release
+			},
+		})
+
+		dev.present.mu.Lock()
+		dev.present.pending = append(dev.present.pending, pendingPresent{seq: 42})
+		dev.present.mu.Unlock()
+
+		compDone := make(chan struct{})
+		go func() {
+			dev.handlePresentCompletion(dev.epoch, 42, mtlCommandBufferStatusError, 1, "simulated present error")
+			close(compDone)
+		}()
+		<-entered
+
+		idleDone := make(chan struct{})
+		go func() {
+			dev.WaitIdle()
+			close(idleDone)
+		}()
+		select {
+		case <-idleDone:
+			t.Fatal("WaitIdle returned before handlePresentCompletion finished latching fault")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		<-idleDone
+		<-compDone
+		if dev.Fault() == nil {
+			t.Fatal("dev.Fault() is nil immediately after WaitIdle returned")
+		}
+	})
+
+	// 2. Close must wait for in-flight presentsWithTransaction waiter (syncPending).
+	t.Run("CloseWaitsForSyncPresent", func(t *testing.T) {
+		dev := openSurfaceDevice(t, 3)
+		rt := dev.rt
+		layer := newBareMetalLayer(t, rt)
+		rt.msgVoidBool(layer, uintptr(surfObjC.selSetPres), true)
+		surf, err := dev.CreateSurface(metalLayerTarget(layer))
+		if err != nil {
+			dev.Close()
+			t.Fatalf("CreateSurface failed: %v", err)
+		}
+		dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+			Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 32, Height: 32, AlphaMode: webgpu.AlphaModeOpaque,
+		})
+		tex, st := dev.CurrentTexture(surf)
+		if st != webgpu.SurfaceStatusOptimal || tex == 0 {
+			dev.Close()
+			t.Fatalf("CurrentTexture = (%d, %v)", tex, st)
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		setSurfaceHooksForTest(t, &surfaceTestHooks{
+			beforeWaitScheduled: func() {
+				close(entered)
+				<-release
+			},
+		})
+
+		presDone := make(chan webgpu.SurfaceStatus, 1)
+		go func() { presDone <- dev.Present(surf) }()
+		<-entered
+
+		closeDone := make(chan struct{})
+		go func() {
+			dev.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+			t.Fatal("Close returned while waitAndPresentDrawable was still active")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		<-closeDone
+		pst := <-presDone
+		if pst != webgpu.SurfaceStatusError {
+			t.Fatalf("Present during Close returned %v, want SurfaceStatusError", pst)
+		}
+		dev.present.mu.Lock()
+		busy := dev.present.busyLocked()
+		dev.present.mu.Unlock()
+		if busy {
+			t.Fatal("presentTracker still busy after Close and sync waiter completed")
+		}
+	})
 }
 
 func TestSurfaceConcurrentWaitIdleDeviceLostAndClose(t *testing.T) {
@@ -674,12 +1117,34 @@ func TestSurfaceConcurrentWaitIdleDeviceLostAndClose(t *testing.T) {
 		}
 	})
 
-	// 2. Drain more than stackRel capacity (8) pending entries cleanly on Close.
+	// 2. Drain more than stackRel capacity (8) real retained ObjC objects on Close.
 	t.Run("DrainPresentOverStackCapOnClose", func(t *testing.T) {
 		dev := openSurfaceDevice(t, 3)
+		initSurfaceTestObjC(t, dev.rt)
+		nsObj := dev.rt.objcGetClass("NSObject")
+		tracked := make([]uintptr, 0, 15)
+		defer func() {
+			for _, obj := range tracked {
+				dev.rt.release(obj)
+			}
+		}()
+
 		dev.present.mu.Lock()
 		for i := range 10 {
-			dev.present.pending = append(dev.present.pending, pendingPresent{seq: uint64(100 + i)})
+			cb := dev.rt.allocInit(nsObj)
+			dev.rt.retain(cb) // hold test ref so retainCount drops 2 -> 1 on drainPresent
+			tracked = append(tracked, cb)
+			var drw uintptr
+			if i < 5 {
+				drw = dev.rt.allocInit(nsObj)
+				dev.rt.retain(drw)
+				tracked = append(tracked, drw)
+			}
+			dev.present.pending = append(dev.present.pending, pendingPresent{
+				seq:      uint64(100 + i),
+				cb:       cb,
+				drawable: drw,
+			})
 		}
 		dev.present.mu.Unlock()
 
@@ -702,6 +1167,11 @@ func TestSurfaceConcurrentWaitIdleDeviceLostAndClose(t *testing.T) {
 		dev.present.mu.Unlock()
 		if rem != 0 || !closed {
 			t.Fatalf("after Close: pending=%d closed=%v, want 0 and true", rem, closed)
+		}
+		for i, obj := range tracked {
+			if rc := dev.rt.msgU64(obj, uintptr(surfObjC.selRetainCount)); rc != 1 {
+				t.Fatalf("tracked[%d] retainCount = %d, want 1 (drainPresent must release every overflow item exactly once)", i, rc)
+			}
 		}
 	})
 

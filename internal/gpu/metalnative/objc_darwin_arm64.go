@@ -206,8 +206,9 @@ type mtlRuntime struct {
 	selSetDevice, selSetDrawableSize, selSetMaximumDrawableCount          uintptr
 	selSetDisplaySyncEnabled, selSetFramebufferOnly, selSetOpaque         uintptr
 	selPresentsWithTransaction, selDelegate, selWindow, selOcclusionState uintptr
-	selNextDrawable, selTexture, selWidth, selHeight                      uintptr
+	selNextDrawable, selTexture, selWidth, selHeight, selPixelFormat      uintptr
 	selPresentDrawable, selWaitUntilScheduled, selPresent                 uintptr
+	hasCurrentState                                                       bool
 }
 
 var (
@@ -445,12 +446,14 @@ func initMetalRuntime() {
 		{&mtlRT.selTexture, "texture"},
 		{&mtlRT.selWidth, "width"},
 		{&mtlRT.selHeight, "height"},
+		{&mtlRT.selPixelFormat, "pixelFormat"},
 		{&mtlRT.selPresentDrawable, "presentDrawable:"},
 		{&mtlRT.selWaitUntilScheduled, "waitUntilScheduled"},
 		{&mtlRT.selPresent, "present"},
 	} {
 		*s.dst = mtlRT.selRegisterName(s.nm)
 	}
+	mtlRT.hasCurrentState = mtlRT.msgBoolPtr(mtlRT.clsCATransaction, mtlRT.selRespondsToSelector, mtlRT.selCurrentState)
 }
 
 // objcCaller holds a reusable argument buffer for purego.SyscallN calls.

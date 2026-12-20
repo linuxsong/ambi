@@ -222,7 +222,7 @@ func (d *Device) WriteTexture(destination webgpu.TextureCopy, data []byte, layou
 	if d.unusableLocked() {
 		return
 	}
-	tex, ok := lookup[*textureRes](d, uint64(destination.Texture), "WriteTexture")
+	tex, ok := d.lookupLiveTextureLocked(destination.Texture, "WriteTexture")
 	if !ok {
 		return
 	}
@@ -306,11 +306,11 @@ func (d *Device) CopyTextureToTexture(encoder webgpu.CommandEncoder, source, des
 	if !ok {
 		return
 	}
-	srcTex, ok := lookup[*textureRes](d, uint64(source.Texture), "CopyTextureToTexture")
+	srcTex, ok := d.lookupLiveTextureLocked(source.Texture, "CopyTextureToTexture")
 	if !ok {
 		return
 	}
-	dstTex, ok := lookup[*textureRes](d, uint64(destination.Texture), "CopyTextureToTexture")
+	dstTex, ok := d.lookupLiveTextureLocked(destination.Texture, "CopyTextureToTexture")
 	if !ok {
 		return
 	}
@@ -363,7 +363,7 @@ func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgp
 	if !ok {
 		return
 	}
-	srcTex, ok := lookup[*textureRes](d, uint64(source.Texture), "CopyTextureToBuffer")
+	srcTex, ok := d.lookupLiveTextureLocked(source.Texture, "CopyTextureToBuffer")
 	if !ok {
 		return
 	}

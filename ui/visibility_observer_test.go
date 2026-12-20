@@ -154,38 +154,44 @@ func TestVisibilityAndSizeChangeCoexist(t *testing.T) {
 
 func TestVisibilityComputeMath(t *testing.T) {
 	clip := Rect{X: 0, Y: 0, Width: 200, Height: 100}
+	nan32 := float32(math.NaN())
 	tests := []struct {
-		name   string
-		elem   Rect
-		clip   Rect
-		hidden bool
-		opts   VisibilityOptions
-		want   VisibilityInfo
+		name       string
+		elem       Rect
+		staticClip Rect
+		rootClip   Rect
+		viewports  []Rect
+		opts       VisibilityOptions
+		want       VisibilityInfo
 	}{
-		{"fullyInside", Rect{20, 20, 50, 40}, clip, false, VisibilityOptions{}, VisibilityInfo{true, 1}},
-		{"halfVisibleThresholdZero", Rect{0, 80, 100, 40}, clip, false, VisibilityOptions{Threshold: 0}, VisibilityInfo{true, 0.5}},
-		{"halfVisibleThresholdHalf", Rect{0, 80, 100, 40}, clip, false, VisibilityOptions{Threshold: 0.5}, VisibilityInfo{true, 0.5}},
-		{"belowThreshold", Rect{0, 81, 100, 40}, clip, false, VisibilityOptions{Threshold: 0.5}, VisibilityInfo{false, 0.475}},
-		{"disjointEdge", Rect{0, 100, 100, 40}, clip, false, VisibilityOptions{}, VisibilityInfo{false, 0}},
-		{"bottomExpandPreload", Rect{0, 150, 100, 40}, clip, false, VisibilityOptions{Margin: EdgeMargins{Bottom: 100}}, VisibilityInfo{true, 1}},
-		{"uniformExpand", Rect{-30, -30, 20, 20}, clip, false, VisibilityOptions{Margin: UniformMargins(40)}, VisibilityInfo{true, 1}},
-		{"negativeShrinkHides", Rect{0, 0, 50, 20}, clip, false, VisibilityOptions{Margin: EdgeMargins{Top: 30 * -1}}, VisibilityInfo{false, 0}},
-		{"negativeShrinkToEmpty", Rect{50, 20, 50, 20}, clip, false, VisibilityOptions{Margin: UniformMargins(-60)}, VisibilityInfo{false, 0}},
-		{"emptyClipNotRevivedByMargin", Rect{10, 10, 50, 50}, Rect{0, 0, 0, 0}, false, VisibilityOptions{Margin: UniformMargins(200)}, VisibilityInfo{false, 0}},
-		{"largeFiniteMarginNoNaN", Rect{500, 500, 50, 50}, clip, false, VisibilityOptions{Margin: UniformMargins(math.MaxFloat32)}, VisibilityInfo{true, 1}},
-		{"thresholdOneExact", Rect{0, 0, 200, 100}, clip, false, VisibilityOptions{Threshold: 1}, VisibilityInfo{true, 1}},
-		{"thresholdOneRoundingTol", Rect{0, 0, 200, 100.00001}, clip, false, VisibilityOptions{Threshold: 1}, VisibilityInfo{true, 1}},
-		{"thresholdOneShortByOnePx", Rect{0, 0, 200, 101}, clip, false, VisibilityOptions{Threshold: 1}, VisibilityInfo{false, 100.0 / 101.0}},
-		{"hidden", Rect{20, 20, 50, 40}, clip, true, VisibilityOptions{}, VisibilityInfo{false, 0}},
-		{"sentinelInside", Rect{10, 10, 100, 0}, clip, false, VisibilityOptions{}, VisibilityInfo{true, 1}},
-		{"sentinelOnBottomEdge", Rect{10, 100, 100, 0}, clip, false, VisibilityOptions{}, VisibilityInfo{true, 1}},
-		{"sentinelOutside", Rect{10, 100.5, 100, 0}, clip, false, VisibilityOptions{}, VisibilityInfo{false, 0}},
-		{"sentinelThresholdPositive", Rect{10, 10, 100, 0}, clip, false, VisibilityOptions{Threshold: 0.1}, VisibilityInfo{false, 0}},
-		{"pointSentinelOnCorner", Rect{200, 100, 0, 0}, clip, false, VisibilityOptions{}, VisibilityInfo{true, 1}},
+		{"fullyInside", Rect{20, 20, 50, 40}, contentClip, clip, nil, VisibilityOptions{}, VisibilityInfo{true, 1}},
+		{"halfVisibleThresholdZero", Rect{0, 80, 100, 40}, contentClip, clip, nil, VisibilityOptions{Threshold: 0}, VisibilityInfo{true, 0.5}},
+		{"halfVisibleThresholdHalf", Rect{0, 80, 100, 40}, contentClip, clip, nil, VisibilityOptions{Threshold: 0.5}, VisibilityInfo{true, 0.5}},
+		{"belowThreshold", Rect{0, 81, 100, 40}, contentClip, clip, nil, VisibilityOptions{Threshold: 0.5}, VisibilityInfo{false, 0.475}},
+		{"disjointEdge", Rect{0, 100, 100, 40}, contentClip, clip, nil, VisibilityOptions{}, VisibilityInfo{false, 0}},
+		{"bottomExpandPreload", Rect{0, 150, 100, 40}, contentClip, clip, nil, VisibilityOptions{Margin: EdgeMargins{Bottom: 100}}, VisibilityInfo{true, 1}},
+		{"uniformExpand", Rect{-30, -30, 20, 20}, contentClip, clip, nil, VisibilityOptions{Margin: UniformMargins(40)}, VisibilityInfo{true, 1}},
+		{"negativeShrinkHides", Rect{0, 0, 50, 20}, contentClip, clip, nil, VisibilityOptions{Margin: EdgeMargins{Top: -30}}, VisibilityInfo{false, 0}},
+		{"negativeShrinkToEmpty", Rect{50, 20, 50, 20}, contentClip, clip, nil, VisibilityOptions{Margin: UniformMargins(-60)}, VisibilityInfo{false, 0}},
+		{"emptyClipNotRevivedByMargin", Rect{10, 10, 50, 50}, contentClip, Rect{0, 0, 0, 0}, nil, VisibilityOptions{Margin: UniformMargins(200)}, VisibilityInfo{false, 0}},
+		{"staticClipNotRevivedByMargin", Rect{0, 150, 200, 50}, Rect{0, 0, 200, 100}, Rect{0, 0, 400, 400}, nil, VisibilityOptions{Margin: EdgeMargins{Bottom: 400}}, VisibilityInfo{false, 0}},
+		{"staticClipIgnoresNegativeMargin", Rect{350, 250, 100, 80}, Rect{350, 250, 100, 80}, Rect{0, 0, 800, 600}, nil, VisibilityOptions{Margin: UniformMargins(-60)}, VisibilityInfo{true, 1}},
+		{"staticClipPartialRatioUsesFullElemArea", Rect{0, 50, 200, 100}, Rect{0, 0, 200, 100}, Rect{0, 0, 400, 400}, nil, VisibilityOptions{}, VisibilityInfo{true, 0.5}},
+		{"sentinelClampedByStaticClip", Rect{0, 50, 200, 0}, Rect{100, 0, 100, 100}, Rect{0, 0, 50, 100}, nil, VisibilityOptions{}, VisibilityInfo{false, 0}},
+		{"nonFiniteElem", Rect{nan32, 0, 50, 50}, contentClip, clip, nil, VisibilityOptions{}, VisibilityInfo{false, 0}},
+		{"largeFiniteMarginNoNaN", Rect{500, 500, 50, 50}, contentClip, clip, nil, VisibilityOptions{Margin: UniformMargins(math.MaxFloat32)}, VisibilityInfo{true, 1}},
+		{"thresholdOneExact", Rect{0, 0, 200, 100}, contentClip, clip, nil, VisibilityOptions{Threshold: 1}, VisibilityInfo{true, 1}},
+		{"thresholdOneRoundingTol", Rect{0, 0, 200, 100.00001}, contentClip, clip, nil, VisibilityOptions{Threshold: 1}, VisibilityInfo{true, 1}},
+		{"thresholdOneShortByOnePx", Rect{0, 0, 200, 101}, contentClip, clip, nil, VisibilityOptions{Threshold: 1}, VisibilityInfo{false, 100.0 / 101.0}},
+		{"sentinelInside", Rect{10, 10, 100, 0}, contentClip, clip, nil, VisibilityOptions{}, VisibilityInfo{true, 1}},
+		{"sentinelOnBottomEdge", Rect{10, 100, 100, 0}, contentClip, clip, nil, VisibilityOptions{}, VisibilityInfo{true, 1}},
+		{"sentinelOutside", Rect{10, 100.5, 100, 0}, contentClip, clip, nil, VisibilityOptions{}, VisibilityInfo{false, 0}},
+		{"sentinelThresholdPositive", Rect{10, 10, 100, 0}, contentClip, clip, nil, VisibilityOptions{Threshold: 0.1}, VisibilityInfo{false, 0}},
+		{"pointSentinelOnCorner", Rect{200, 100, 0, 0}, contentClip, clip, nil, VisibilityOptions{}, VisibilityInfo{true, 1}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := computeVisibility(tc.elem, tc.clip, tc.hidden, tc.opts)
+			got := computeVisibility(tc.elem, tc.staticClip, tc.rootClip, tc.viewports, tc.opts)
 			if math.IsNaN(float64(got.Ratio)) || math.IsInf(float64(got.Ratio), 0) {
 				t.Fatalf("non-finite Ratio: %+v", got)
 			}
@@ -490,6 +496,8 @@ func TestVisibilityUnmountDynamicRemoveAndWindowClose(t *testing.T) {
 func TestVisibilityHiddenCollapsedOpacityLayerAndPureRepaint(t *testing.T) {
 	ancestorHidden := false
 	tbW := float32(300)
+	var paintColor Value[Color]
+	paintColor.Set(RGB(0x112233))
 	var hiddenEvents, collapsedEvents, opacityEvents, layerEvents []VisibilityInfo
 	v := newView(func(cx *Cx) Element {
 		return Div().ID("root").Column().Child(
@@ -506,9 +514,14 @@ func TestVisibilityHiddenCollapsedOpacityLayerAndPureRepaint(t *testing.T) {
 					}),
 				).Priority(ToolbarPriorityLow).Overflow(MenuItem{ID: "m_item", Title: "Item"}),
 			),
-			Div().ID("ghost").Width(40).Height(20).Shrink(0).Opacity(0).OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
-				opacityEvents = append(opacityEvents, info)
-			}),
+			Div().ID("ghost").Width(40).Height(20).Shrink(0).Opacity(0).
+				OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
+					opacityEvents = append(opacityEvents, info)
+				}),
+			Div().ID("pulse").Width(40).Height(20).Shrink(0).
+				PaintStyle(func(at FrameClock, s *Style) { s.Background(paintColor.Get(at)) }),
+			Div().ID("hoverBtn").Width(60).Height(20).Shrink(0).Background(RGB(0x223344)).
+				HoverStyle(func(s *Style) { s.Background(RGB(0x446688)) }),
 			Div().ID("scroller").Width(200).Height(60).OverflowYScroll().Column().Child(
 				Div().ID("anchor").Height(20).Shrink(0).Child(
 					Anchored(
@@ -553,18 +566,46 @@ func TestVisibilityHiddenCollapsedOpacityLayerAndPureRepaint(t *testing.T) {
 		t.Fatalf("anchored layer visibility affected by anchor scroll: %v", layerEvents)
 	}
 
-	// Pure repaint frames skip visibility reconciliation entirely.
+	// Real hover color-only repaint (tryPaintFrame) must skip reconcileVisibility.
+	var beforeGen uint64
+	var beforeRenders int
 	h.do(func() {
-		st := h.w.visStates["root/ghost"]
-		st.visible = false // sentinel: if pure repaint runs reconcileVisibility, it would flip back to true
-		h.w.repaint = true
-		h.w.needsFrame = true
-		h.w.produceFrame(true)
-		if st.visible {
-			t.Fatal("pure repaint frame ran reconcileVisibility")
-		}
-		st.visible = true
+		beforeGen = h.w.presented.gen
+		beforeRenders = h.w.renders
+		h.w.visStates["root/ghost"].visible = false // sentinel
 	})
+	if err := h.Hover("root/hoverBtn"); err != nil {
+		t.Fatal(err)
+	}
+	h.do(func() {
+		if !h.w.presented.repainted || h.w.presented.gen != beforeGen+1 || h.w.renders != beforeRenders {
+			t.Fatalf("hover did not run pure repaint: repainted=%v gen=%d->%d renders=%d->%d",
+				h.w.presented.repainted, beforeGen, h.w.presented.gen, beforeRenders, h.w.renders)
+		}
+		if h.w.visStates["root/ghost"].visible {
+			t.Fatal("hover pure repaint frame ran reconcileVisibility")
+		}
+		beforeGen = h.w.presented.gen
+		beforeRenders = h.w.renders
+		paintColor.Set(RGB(0x557799))
+		var fb repaintFallback
+		rf, ok, err := h.w.repaintFrame(&fb)
+		if err != nil || !ok || rf == nil {
+			t.Fatalf("PaintStyle repaintFrame failed: ok=%v err=%v", ok, err)
+		}
+		h.w.commit(rf)
+		if !h.w.presented.repainted || h.w.presented.gen != beforeGen+1 || h.w.renders != beforeRenders {
+			t.Fatalf("PaintStyle update did not run pure repaint: repainted=%v gen=%d->%d renders=%d->%d",
+				h.w.presented.repainted, beforeGen, h.w.presented.gen, beforeRenders, h.w.renders)
+		}
+		if h.w.visStates["root/ghost"].visible {
+			t.Fatal("PaintStyle pure repaint frame ran reconcileVisibility")
+		}
+		h.w.visStates["root/ghost"].visible = true
+	})
+	if len(opacityEvents) != 1 {
+		t.Fatalf("pure repaint emitted unexpected visibility callbacks: %v", opacityEvents)
+	}
 	noErrors(t, h)
 }
 
@@ -629,5 +670,410 @@ func TestVisibilitySteadyScrollZeroAllocs(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("steady-state reconcileVisibility allocs = %v, want 0", allocs)
+	}
+}
+
+func TestVisibilityMarginAndStaticClipSeparation(t *testing.T) {
+	t.Run("preloadThroughRoundedOverflowHiddenCardAndNestedHScroll", func(t *testing.T) {
+		var cardEvents, hVisibleEvents, hOffRightEvents []VisibilityInfo
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("scroller").Width(400).Height(300).OverflowYScroll().Column().Child(
+				Div().ID("topSpacer").Height(350).Shrink(0),
+				Div().ID("card").Height(100).OverflowHidden().Radius(8).Shrink(0).Child(
+					Div().ID("chart").Width(400).Height(100).Shrink(0).
+						OnVisibilityChange(VisibilityOptions{Margin: EdgeMargins{Bottom: 400}}, func(_ *Cx, info VisibilityInfo) {
+							cardEvents = append(cardEvents, info)
+						}),
+				),
+				Div().ID("hscroll").Width(400).Height(100).OverflowXScroll().Row().Shrink(0).Child(
+					Div().ID("hItemIn").Width(200).Height(100).Shrink(0).
+						OnVisibilityChange(VisibilityOptions{Margin: EdgeMargins{Bottom: 400}}, func(_ *Cx, info VisibilityInfo) {
+							hVisibleEvents = append(hVisibleEvents, info)
+						}),
+					Div().ID("hSpacer").Width(300).Height(100).Shrink(0),
+					Div().ID("hItemOffRight").Width(100).Height(100).Shrink(0).
+						OnVisibilityChange(VisibilityOptions{Margin: EdgeMargins{Bottom: 400}}, func(_ *Cx, info VisibilityInfo) {
+							hOffRightEvents = append(hOffRightEvents, info)
+						}),
+				),
+				Div().ID("bottomSpacer").Height(300).Shrink(0),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 300, verifyIncremental: true})
+		t.Cleanup(h.Close)
+		noErrors(t, h)
+		if !slices.Equal(cardEvents, []VisibilityInfo{{true, 1}}) {
+			t.Fatalf("card chart preload failed: %v", cardEvents)
+		}
+		if !slices.Equal(hVisibleEvents, []VisibilityInfo{{true, 1}}) {
+			t.Fatalf("nested hscroll preload failed: %v", hVisibleEvents)
+		}
+		if !slices.Equal(hOffRightEvents, []VisibilityInfo{{false, 0}}) {
+			t.Fatalf("off-right hscroll item wrongly preloaded by bottom margin: %v", hOffRightEvents)
+		}
+	})
+
+	t.Run("staticClipDeadNotRevivedAndCenterSmallCardNotKilled", func(t *testing.T) {
+		var deadEvents, centerEvents []VisibilityInfo
+		v := newView(func(cx *Cx) Element {
+			return Div().ID("root").Column().Child(
+				Div().ID("clipBox").Width(200).Height(100).OverflowHidden().Column().Shrink(0).Child(
+					Div().ID("pad").Height(150).Shrink(0),
+					Div().ID("dead").Width(200).Height(50).Shrink(0).
+						OnVisibilityChange(VisibilityOptions{Margin: EdgeMargins{Bottom: 400}}, func(_ *Cx, info VisibilityInfo) {
+							deadEvents = append(deadEvents, info)
+						}),
+				),
+				Div().ID("centerRow").PaddingTop(150).PaddingLeft(350).Shrink(0).Child(
+					Div().ID("smallCard").Width(100).Height(80).OverflowHidden().Shrink(0).Child(
+						Div().ID("badge").Width(100).Height(80).Shrink(0).
+							OnVisibilityChange(VisibilityOptions{Margin: UniformMargins(-60)}, func(_ *Cx, info VisibilityInfo) {
+								centerEvents = append(centerEvents, info)
+							}),
+					),
+				),
+			)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 800, Height: 600, verifyIncremental: true})
+		t.Cleanup(h.Close)
+		noErrors(t, h)
+		if !slices.Equal(deadEvents, []VisibilityInfo{{false, 0}}) {
+			t.Fatalf("permanently clipped child revived by positive margin: %v", deadEvents)
+		}
+		if !slices.Equal(centerEvents, []VisibilityInfo{{true, 1}}) {
+			t.Fatalf("small center OverflowHidden card killed by negative margin: %v", centerEvents)
+		}
+	})
+
+	t.Run("tablePinnedColumnClipsCenterCells", func(t *testing.T) {
+		type rowItem struct{ id string }
+		model := Slice([]rowItem{{id: "r0"}}, func(r rowItem) string { return r.id })
+		var midEvents []VisibilityInfo
+		v := newView(func(cx *Cx) Element {
+			return Table("tbl", model,
+				Col("start", "Start", func(_ *Cx, _ rowItem, _ int) Element { return Text("S") }).Width(80).Pin(ColumnPinStart),
+				Col("midA", "MidA", func(_ *Cx, _ rowItem, _ int) Element { return Text("A") }).Width(120),
+				Col("midB", "MidB", func(_ *Cx, _ rowItem, _ int) Element {
+					return Div().ID("cellB").Width(120).Height(28).
+						OnVisibilityChange(VisibilityOptions{Margin: UniformMargins(20)}, func(_ *Cx, info VisibilityInfo) {
+							midEvents = append(midEvents, info)
+						})
+				}).Width(120),
+				Col("end", "End", func(_ *Cx, _ rowItem, _ int) Element { return Text("E") }).Width(80).Pin(ColumnPinEnd),
+			).Width(280).Height(120)
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 280, Height: 120, verifyIncremental: true})
+		t.Cleanup(h.Close)
+		noErrors(t, h)
+		if !slices.Equal(midEvents, []VisibilityInfo{{false, 0}}) {
+			t.Fatalf("center cell under pinned column initially = %v, want hidden", midEvents)
+		}
+		h.do(func() {
+			h.w.state("tbl").setScrollX(120)
+			h.w.markDirty()
+			h.w.produceFrame(true)
+		})
+		noErrors(t, h)
+		if len(midEvents) != 2 || !midEvents[1].Visible {
+			t.Fatalf("center cell after horizontal scroll = %v, want visible", midEvents)
+		}
+	})
+
+	t.Run("nestedScrollerInlineCap8AndSlowPath9", func(t *testing.T) {
+		for _, depth := range []int{8, 9} {
+			t.Run(fmt.Sprintf("depth=%d", depth), func(t *testing.T) {
+				var events []VisibilityInfo
+				buildChain := func(leaf Element) Element {
+					cur := leaf
+					for i := depth - 1; i >= 0; i-- {
+						cur = Div().ID(fmt.Sprintf("s%d", i)).
+							Width(200).Height(120).OverflowYScroll().Column().Shrink(0).
+							Child(cur, Div().ID(fmt.Sprintf("sp%d", i)).Height(400).Shrink(0))
+					}
+					return cur
+				}
+				v := newView(func(cx *Cx) Element {
+					return buildChain(Div().ID("leaf").Height(40).Shrink(0).
+						OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
+							events = append(events, info)
+						}))
+				})
+				h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 120, verifyIncremental: true})
+				t.Cleanup(h.Close)
+				noErrors(t, h)
+				if !slices.Equal(events, []VisibilityInfo{{true, 1}}) {
+					t.Fatalf("depth %d initial events = %v, want visible", depth, events)
+				}
+				if depth == 8 {
+					var allocs float64
+					h.do(func() {
+						f := h.w.presented
+						sc := f.byID.get("s0")
+						step := 0
+						allocs = testing.AllocsPerRun(50, func() {
+							sc.scroll.Y = float32(step % 5)
+							step++
+							h.w.reconcileVisibility(f)
+						})
+					})
+					if allocs != 0 {
+						t.Fatalf("depth=8 inline cap allocs = %v, want 0", allocs)
+					}
+				}
+				h.do(func() {
+					h.w.state("s0").setScrollY(100)
+					h.w.markDirty()
+					h.w.produceFrame(true)
+				})
+				noErrors(t, h)
+				if !slices.Equal(events, []VisibilityInfo{{true, 1}, {false, 0}}) {
+					t.Fatalf("depth %d after scroll events = %v, want flip to hidden", depth, events)
+				}
+			})
+		}
+	})
+}
+
+func TestVisibilityDocumentOrderAndOwnerSlotReplacement(t *testing.T) {
+	for round := range 5 {
+		mounted := true
+		var order []string
+		ids := []string{"a", "b", "c", "d"}
+		v := newView(func(cx *Cx) Element {
+			root := Div().ID("root").Column()
+			if mounted {
+				for _, id := range ids {
+					name := id
+					root.Child(Div().ID(name).Width(40).Height(20).Shrink(0).
+						OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
+							if !info.Visible {
+								order = append(order, name)
+							}
+						}))
+				}
+			}
+			return root
+		})
+		h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 200, verifyIncremental: true})
+		update(h, v, func() { mounted = false })
+		noErrors(t, h)
+		h.Close()
+		if !slices.Equal(order, ids) {
+			t.Fatalf("round %d unmount order = %v, want %v", round, order, ids)
+		}
+	}
+
+	// Same ID changing owner View unmounts previous owner before reporting new owner.
+	var log []string
+	viewA := newView(func(*Cx) Element {
+		return Div().ID("shared").Width(60).Height(30).
+			OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
+				log = append(log, fmt.Sprintf("A:%v", info.Visible))
+			})
+	})
+	viewB := newView(func(*Cx) Element {
+		return Div().ID("shared").Width(60).Height(30).
+			OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
+				log = append(log, fmt.Sprintf("B:%v", info.Visible))
+			})
+	})
+	useB := false
+	root := newView(func(*Cx) Element {
+		if useB {
+			return Embed(viewB)
+		}
+		return Embed(viewA)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 200, Height: 120, verifyIncremental: true})
+	t.Cleanup(h.Close)
+	noErrors(t, h)
+	update(h, root, func() { useB = true })
+	noErrors(t, h)
+	if !slices.Equal(log, []string{"A:true", "A:false", "B:true"}) {
+		t.Fatalf("owner replacement log = %v, want [A:true A:false B:true]", log)
+	}
+
+	// Replacing nodeSlot for the same ID and owner also retires old state before initial report.
+	var slotLog []string
+	h.do(func() {
+		f := h.w.presented
+		n := f.byID.get("shared")
+		oldSlot := &nodeSlot{}
+		newSlot := &nodeSlot{}
+		h.w.visStates = map[string]*visState{
+			"shared": {
+				owner:   n.owner,
+				slot:    oldSlot,
+				report:  func(_ *Cx, info VisibilityInfo) { slotLog = append(slotLog, fmt.Sprintf("old:%v", info.Visible)) },
+				visible: true,
+			},
+		}
+		seen := 0
+		var seq uint32
+		prevSlot := n.slot
+		n.slot = newSlot
+		h.w.recordVisibility(n, &visibilityObserver{
+			report: func(_ *Cx, info VisibilityInfo) { slotLog = append(slotLog, fmt.Sprintf("new:%v", info.Visible)) },
+		}, VisibilityInfo{Visible: true, Ratio: 1}, h.w.nodeTheme(n), 99, &seen, &seq)
+		n.slot = prevSlot
+		h.w.drainPostCommit()
+		h.w.visStates = nil
+	})
+	if !slices.Equal(slotLog, []string{"old:false", "new:true"}) {
+		t.Fatalf("slot replacement log = %v, want [old:false new:true]", slotLog)
+	}
+}
+
+func TestVisibilityWithThemeRTLAndZeroAllocs(t *testing.T) {
+	custom := LightTheme()
+	custom.Accent = RGB(0x11aa55)
+	var gotAccent Color
+	var gotDir LayoutDirection
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("scroller").Width(200).Height(120).OverflowYScroll().Column().
+			LayoutDirection(LayoutDirectionRightToLeft).
+			Child(WithTheme(custom, func(*Cx) Element {
+				col := Div().ID("themed").Column()
+				for i := range 16 {
+					idx := i
+					if idx == 4 {
+						// Keep items cleanly away from the y=120 viewport edge during small scrolls.
+						col.Child(Div().ID("gap").Height(200).Shrink(0))
+					}
+					col.Child(Div().ID(fmt.Sprintf("item%d", idx)).Height(20).Shrink(0).
+						OnVisibilityChange(VisibilityOptions{}, func(cx *Cx, _ VisibilityInfo) {
+							if idx == 0 {
+								gotAccent = cx.Theme().Accent
+								gotDir = cx.LayoutDirection()
+							}
+						}))
+				}
+				return col
+			}))
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 120, verifyIncremental: true})
+	t.Cleanup(h.Close)
+	noErrors(t, h)
+	if gotAccent != custom.Accent || gotDir != LayoutDirectionRightToLeft {
+		t.Fatalf("callback cx got accent=%v dir=%v, want %v %v", gotAccent, gotDir, custom.Accent, LayoutDirectionRightToLeft)
+	}
+	var allocs float64
+	h.do(func() {
+		f := h.w.presented
+		sc := f.byID.get("scroller")
+		step := 0
+		allocs = testing.AllocsPerRun(50, func() {
+			sc.scroll.Y = float32(step % 3)
+			step++
+			h.w.reconcileVisibility(f)
+			if len(h.w.postCommit) != 0 {
+				t.Fatalf("unexpected callback during themed steady scroll")
+			}
+		})
+	})
+	if allocs != 0 {
+		t.Fatalf("WithTheme steady-state reconcileVisibility allocs = %v, want 0", allocs)
+	}
+}
+
+func TestVisibilityRollbackCloseAbortResizeAndWheel(t *testing.T) {
+	// Failed build rollback must not disturb existing visStates or emit false unmount.
+	badMargin := false
+	var rollbackEvents []VisibilityInfo
+	rv := newView(func(*Cx) Element {
+		opts := VisibilityOptions{}
+		if badMargin {
+			opts.Margin = EdgeMargins{Top: float32(math.NaN())}
+		}
+		return Div().ID("item").Width(60).Height(30).OnVisibilityChange(opts, func(_ *Cx, info VisibilityInfo) {
+			rollbackEvents = append(rollbackEvents, info)
+		})
+	})
+	h := NewHeadless(rv, HeadlessOptions{Width: 200, Height: 120, verifyIncremental: true})
+	t.Cleanup(h.Close)
+	noErrors(t, h)
+	update(h, rv, func() { badMargin = true })
+	if len(h.Errors()) == 0 {
+		t.Fatal("expected invalid margin build error")
+	}
+	if !slices.Equal(rollbackEvents, []VisibilityInfo{{true, 1}}) {
+		t.Fatalf("failed build corrupted visibility state: %v", rollbackEvents)
+	}
+	update(h, rv, func() { badMargin = false })
+	if !slices.Equal(rollbackEvents, []VisibilityInfo{{true, 1}}) {
+		t.Fatalf("recovering from failed build emitted spurious callback: %v", rollbackEvents)
+	}
+
+	// Closing the window inside an earlier visibility callback aborts subsequent ones in the batch.
+	showPair := false
+	firstCalled, secondCalled := false, false
+	var hc *Headless
+	cv := newView(func(*Cx) Element {
+		root := Div().ID("root").Column()
+		if showPair {
+			root.Child(
+				Div().ID("first").Width(40).Height(20).OnVisibilityChange(VisibilityOptions{}, func(*Cx, VisibilityInfo) {
+					firstCalled = true
+					hc.Window().Close()
+				}),
+				Div().ID("second").Width(40).Height(20).OnVisibilityChange(VisibilityOptions{}, func(*Cx, VisibilityInfo) {
+					secondCalled = true
+				}),
+			)
+		}
+		return root
+	})
+	hc = NewHeadless(cv, HeadlessOptions{Width: 200, Height: 120, verifyIncremental: true})
+	defer hc.Close()
+	update(hc, cv, func() { showPair = true })
+	if !firstCalled {
+		t.Fatal("first visibility callback did not run to close the window")
+	}
+	if secondCalled {
+		t.Fatal("second visibility callback ran after first closed the window")
+	}
+
+	// Window resize flips visibility offscreen and back.
+	var resizeEvents []VisibilityInfo
+	resV := newView(func(*Cx) Element {
+		return Div().ID("root").Column().Child(
+			Div().ID("top").Height(150).Shrink(0),
+			Div().ID("low").Width(80).Height(40).Shrink(0).OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
+				resizeEvents = append(resizeEvents, info)
+			}),
+		)
+	})
+	hr := NewHeadless(resV, HeadlessOptions{Width: 200, Height: 220, verifyIncremental: true})
+	t.Cleanup(hr.Close)
+	noErrors(t, hr)
+	hr.Resize(200, 100, 1)
+	noErrors(t, hr)
+	hr.Resize(200, 220, 1)
+	noErrors(t, hr)
+	if !slices.Equal(resizeEvents, []VisibilityInfo{{true, 1}, {false, 0}, {true, 1}}) {
+		t.Fatalf("resizeEvents = %v, want [true false true]", resizeEvents)
+	}
+
+	// Real wheel scroll via Headless.Scroll flips visibility.
+	var wheelEvents []VisibilityInfo
+	wv := newView(func(*Cx) Element {
+		return Div().ID("scroller").Width(200).Height(100).OverflowYScroll().Column().Child(
+			Div().ID("pad").Height(180).Shrink(0),
+			Div().ID("target").Height(40).Shrink(0).OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
+				wheelEvents = append(wheelEvents, info)
+			}),
+			Div().ID("tail").Height(200).Shrink(0),
+		)
+	})
+	hw := NewHeadless(wv, HeadlessOptions{Width: 200, Height: 100, verifyIncremental: true})
+	t.Cleanup(hw.Close)
+	noErrors(t, hw)
+	if err := hw.Scroll("scroller", 150); err != nil {
+		t.Fatal(err)
+	}
+	hw.Settle()
+	noErrors(t, hw)
+	if !slices.Equal(wheelEvents, []VisibilityInfo{{false, 0}, {true, 1}}) {
+		t.Fatalf("wheelEvents = %v, want [false true]", wheelEvents)
 	}
 }

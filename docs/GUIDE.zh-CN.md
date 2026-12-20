@@ -740,10 +740,11 @@ ui.Div().ID("chart").Height(240).OnVisibilityChange(
 )
 ```
 
-- `EdgeMargins` 为四边独立的逻辑像素有符号边距：正值从有效视口裁剪矩形向外扩展（对齐 Web `IntersectionObserver` 的 `rootMargin`），负值向内收缩（内缩到空矩形时视为不可见）。可用 `ui.UniformMargins(v)` 同时设置四边。
+- `EdgeMargins` 为四边独立的逻辑像素有符号边距，仅作用于视口裁剪（窗口及滚动容器）：正值向外扩展（对齐 Web `IntersectionObserver` 的 `rootMargin`），负值向内收缩（内缩到空矩形时视为不可见）。非滚动 `OverflowHidden` 裁剪不会被 `Margin` 放大或缩小，因此被非滚动容器裁死的内容不会被正边距误复活，也不会因负边距误杀。可用 `ui.UniformMargins(v)` 同时设置四边。
 - `VisibilityOptions.Threshold` 必须在 `[0, 1]` 内；为 0 时只要出现任意正面积交集（或 `Height(0)` 等零面积哨兵触碰扩边视口边界）即报告 `Visible: true`（零面积哨兵返回 `Ratio: 1`）。`Margin` 四边必须有限。
-- `VisibilityInfo.Ratio`（范围 `[0, 1]`）是通知发生时刻的快照，不会在每帧滚动时连续推送。稳态滚屏未翻转 `Visible` 时零回调、零堆分配。
-- 可见性真值由布局边界、滚动偏移、祖先及窗口裁剪、`ContentTransform` 和 `Hidden`/折叠态计算；`Opacity(0)` 与纯重画帧不计为不可见。
+- `VisibilityInfo.Ratio`（范围 `[0, 1]`）是通知发生时刻的快照，不会在每帧滚动时连续推送。稳态滚屏未翻转 `Visible` 时零回调、零堆分配（最多 8 层嵌套滚区）。
+- 同帧内多个观察者通知或卸载时按文档序回调；若元素保持相同 ID 但更换了所属视图或节点槽位，旧观察者会先收到 `Visible: false, Ratio: 0` 清理回调，新观察者再收到首次报告。
+- 可见性真值由布局边界、滚动偏移、祖先及窗口裁剪（含表格固定列裁剪）、`ContentTransform` 和 `Hidden`/折叠态计算；`Opacity(0)` 与纯重画帧不计为不可见。
 - 传入 `nil` 仅清除可见性观察器，不影响同一元素上的 `OnSizeChange`；两者可同时挂载在同一 `Div` 上互不干扰。
 
 ### 构建前测量文字

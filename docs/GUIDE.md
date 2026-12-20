@@ -733,10 +733,11 @@ ui.Div().ID("chart").Height(240).OnVisibilityChange(
 )
 ```
 
-- `EdgeMargins` uses signed logical pixels per edge: positive values expand outward from the effective viewport clip rectangle (matching Web `IntersectionObserver` `rootMargin`), and negative values shrink inward (shrinking to an empty rectangle reports not visible). Use `ui.UniformMargins(v)` to set all four edges to `v`.
+- `EdgeMargins` uses signed logical pixels per edge and applies only to viewport clips (the window and scroll containers): positive values expand outward (matching Web `IntersectionObserver` `rootMargin`), and negative values shrink inward (shrinking to an empty rectangle reports not visible). Non-scrolling `OverflowHidden` clips are never expanded or shrunk by `Margin`, so content permanently clipped by a non-scrolling container stays hidden. Use `ui.UniformMargins(v)` to set all four edges to `v`.
 - `VisibilityOptions.Threshold` must be in `[0, 1]`; zero triggers on any positive intersection (and on zero-area sentinels such as `Height(0)` touching the expanded viewport, edges inclusive, reporting `Visible: true, Ratio: 1`). All four `Margin` edges must be finite.
-- `VisibilityInfo.Ratio` (in `[0, 1]`) is a snapshot at the moment of the notification, not a continuous stream per scroll frame. Steady-state scrolling without flipping `Visible` fires zero callbacks and allocates nothing.
-- Visibility is derived from layout bounds, scroll offsets, ancestor and window clips, `ContentTransform`, and `Hidden`/collapsed state. `Opacity(0)` and pure repaint frames do not mark an element invisible.
+- `VisibilityInfo.Ratio` (in `[0, 1]`) is a snapshot at the moment of the notification, not a continuous stream per scroll frame. Steady-state scrolling without flipping `Visible` fires zero callbacks and allocates nothing (for up to 8 nested scroll containers).
+- Multiple observers notified or unmounted in the same frame fire in document order. If an element keeps the same ID but replaces its owning view or slot, the previous observer receives a `Visible: false, Ratio: 0` cleanup before the new observer receives its initial report.
+- Visibility is derived from layout bounds, scroll offsets, ancestor and window clips (with pinned table column clips applied), `ContentTransform`, and `Hidden`/collapsed state. `Opacity(0)` and pure repaint frames do not mark an element invisible.
 - Passing `nil` clears only the visibility observer without affecting `OnSizeChange` on the same element. Both observers can coexist on one `Div`.
 
 ### Measuring Text Before Build

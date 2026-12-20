@@ -147,6 +147,8 @@ func compareFrames(got, want *frame) error {
 			{"radii", a.style.radii, b.style.radii}, {"borderW", a.style.borderW, b.style.borderW},
 			{"overflowX", a.style.overflowX, b.style.overflowX}, {"overflowY", a.style.overflowY, b.style.overflowY},
 			{"plainScroller", a.plainScroller(), b.plainScroller()},
+			{"hasVis", a.observer.hasVis(), b.observer.hasVis()},
+			{"visOpts", visibilityOptsOf(a), visibilityOptsOf(b)},
 			{"passThrough", a.layer != nil && a.layer.passThrough, b.layer != nil && b.layer.passThrough},
 			{"summary", a.sub, b.sub}, {"below", a.below, b.below}, {"extent", a.extent, b.extent},
 			{"cursorSet", acSet, bcSet}, {"cursor", ac, bc},

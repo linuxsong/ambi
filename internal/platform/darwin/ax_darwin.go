@@ -25,6 +25,16 @@ import (
 // descendants, unless the same publish listed them under another parent (a
 // moved node).
 type axState struct {
+	// active becomes true on the first external accessibility query for this
+	// window and stays sticky until teardown; it never gates global
+	// ScreenReaderActive or Announce behavior.
+	active       bool
+	activating   bool
+	inQuery      bool
+	publishing   bool
+	updateNeeded bool
+	posted       bool
+
 	installed bool
 	nodes     map[axKey]*axInfo // key -> published element
 	// top and topNodes are the content view's children: the nodes and
@@ -239,10 +249,9 @@ func hasAction(n *platform.AXNode, action string) bool {
 	return false
 }
 
-// PublishesAccessibility reports whether the semantic tree is currently published.
-// On the AccessKit backend this stays false until an accessibility client
-// first queries the view; the built-in NSAccessibility fallback publishes
-// immediately.
+// PublishesAccessibility reports whether the semantic tree is currently
+// published. Both AccessKit and built-in NSAccessibility stay inactive until
+// an accessibility client first queries the window view.
 func (w *window) PublishesAccessibility() bool {
 	assertMain("Window.PublishesAccessibility")
 	if w.closed {
@@ -251,11 +260,11 @@ func (w *window) PublishesAccessibility() bool {
 	if w.accessKit != nil {
 		return w.accessKit.adapter.Publishes()
 	}
-	return true
+	return w.ax.active
 }
 
-// SetAccessibility saves root (typically role "window") for the content
-// view. AccessKit publishes from the event loop after the frame handler.
+// SetAccessibility saves root (typically role "window") for the content view.
+// Both backends publish lazily from a safe point after the frame handler.
 func (w *window) SetAccessibility(root *platform.AXNode) {
 	assertMain("Window.SetAccessibility")
 	if w.closed {
@@ -267,7 +276,225 @@ func (w *window) SetAccessibility(root *platform.AXNode) {
 		return
 	}
 	w.ax.root = root
+	w.ax.updateNeeded = true
+	if w.ax.active {
+		w.scheduleAXFlush()
+	}
+}
+
+func (w *window) scheduleAXFlush() {
+	ax := &w.ax
+	ax.updateNeeded = true
+	if !ax.active || ax.posted || ax.activating || ax.inQuery || w.inFrame || !w.live() || w.app == nil {
+		return
+	}
+	ax.posted = true
+	w.app.Post(w.flushAX)
+}
+
+func (w *window) flushAX() {
+	ax := &w.ax
+	ax.posted = false
+	if !w.live() || w.accessKit != nil || !ax.active || ax.publishing || w.inFrame || !ax.updateNeeded {
+		return
+	}
+	ax.updateNeeded = false
+	ax.publishing = true
+	root := ax.root
 	withPool(func() { w.publishAX(root) })
+	ax.publishing = false
+	if ax.updateNeeded && w.live() {
+		w.scheduleAXFlush()
+	}
+}
+
+func (w *window) ensureAXActive() {
+	if !w.live() || w.accessKit != nil {
+		return
+	}
+	ax := &w.ax
+	if ax.active {
+		if !w.inFrame && !ax.publishing && !ax.activating && ax.updateNeeded {
+			w.flushAX()
+		}
+		return
+	}
+	ax.active = true
+	ax.activating = true
+	w.notifyAXPublicationChanged()
+	ax.activating = false
+	if !w.live() || w.accessKit != nil || !ax.active {
+		return
+	}
+	if !w.inFrame && ax.updateNeeded && !ax.publishing {
+		w.flushAX()
+	} else if ax.updateNeeded {
+		w.scheduleAXFlush()
+	}
+}
+
+func (w *window) notifyAXPublicationChanged() {
+	notifier, ok := w.h.(interface{ AccessibilityPublicationChanged() })
+	if !ok {
+		return
+	}
+	notifier.AccessibilityPublicationChanged()
+	if !w.live() || w.inFrame || w.app == nil || w.app.pasteboardReads != 0 ||
+		!isMainThread() || !w.frameRequested || (w.panel != nil && w.hidden) {
+		return
+	}
+	w.deliverFrame(platform.FrameInfo{})
+	if !w.closed && !w.frameRequested {
+		w.pauseFrames()
+		w.cancelFrameTimer()
+	}
+}
+
+func (w *window) beginAXQuery() bool {
+	if w.ax.inQuery {
+		return false
+	}
+	w.ax.inQuery = true
+	return true
+}
+
+func (w *window) endAXQuery(owned bool) {
+	if !owned {
+		return
+	}
+	w.ax.inQuery = false
+	if w.live() && w.ax.active && w.ax.updateNeeded && !w.ax.publishing && !w.ax.activating && !w.inFrame {
+		w.scheduleAXFlush()
+	}
+}
+
+func nativeAXViewWindow(self objc.ID) *window {
+	w := viewWindow(self)
+	if w == nil || !w.live() || w.accessKit != nil {
+		return nil
+	}
+	return w
+}
+
+func (w *window) nativeAXLive() bool {
+	return w.live() && w.accessKit == nil
+}
+
+func axViewChildren(self objc.ID, cmd objc.SEL) objc.ID {
+	w := nativeAXViewWindow(self)
+	if w == nil {
+		return 0
+	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if a := w.app; a != nil {
+		a.enterCallback()
+		defer a.leaveCallback()
+	}
+	owned := w.beginAXQuery()
+	defer w.endAXQuery(owned)
+	w.ensureAXActive()
+	if !w.nativeAXLive() {
+		return 0
+	}
+	return msgSuperRetID(&objcSuper{receiver: self, class: clsView}, cmd)
+}
+
+func axViewFocused(self objc.ID, cmd objc.SEL) objc.ID {
+	w := nativeAXViewWindow(self)
+	if w == nil {
+		return 0
+	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if a := w.app; a != nil {
+		a.enterCallback()
+		defer a.leaveCallback()
+	}
+	owned := w.beginAXQuery()
+	defer w.endAXQuery(owned)
+	if !w.focusReported {
+		return 0
+	}
+	if len(w.webHosts) != 0 {
+		if host := w.webResponder(); host != nil && host.webAXVisible() {
+			return host.view
+		}
+	}
+	if !w.viewFocused() {
+		return 0
+	}
+	w.ensureAXActive()
+	if !w.nativeAXLive() {
+		return 0
+	}
+	if el := w.axFocused(); el != 0 {
+		return el
+	}
+	return msgSuperRetID(&objcSuper{receiver: self, class: clsView}, cmd)
+}
+
+func axViewHitTest(self objc.ID, cmd objc.SEL, screen nsPoint) objc.ID {
+	w := nativeAXViewWindow(self)
+	if w == nil {
+		return 0
+	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if a := w.app; a != nil {
+		a.enterCallback()
+		defer a.leaveCallback()
+	}
+	owned := w.beginAXQuery()
+	defer w.endAXQuery(owned)
+	if hit := w.webAXHitTest(cmd, screen); hit != 0 {
+		return hit
+	}
+	w.ensureAXActive()
+	if !w.nativeAXLive() {
+		return 0
+	}
+	return w.axHitTest(screen)
+}
+
+// axHitTest resolves a screen-space hit-test by reverse depth-first traversal
+// of published children because NSAccessibilityElement does not recurse into
+// descendants on its own.
+func (w *window) axHitTest(screen nsPoint) objc.ID {
+	if !w.ax.installed {
+		return 0
+	}
+	winPt := msgPointToPt(w.nsWindow, sel("convertPointFromScreen:"), screen)
+	viewPt := msgConvPoint(w.view, sel("convertPoint:fromView:"), winPt, 0)
+	vb := msgRect(w.view, sel("bounds"))
+	if viewPt.X < vb.Origin.X || viewPt.X >= vb.Origin.X+vb.Size.W ||
+		viewPt.Y < vb.Origin.Y || viewPt.Y >= vb.Origin.Y+vb.Size.H {
+		return 0
+	}
+	if hit := w.axHitTestKids(w.ax.top, viewPt); hit != 0 {
+		return hit
+	}
+	return w.view
+}
+
+func (w *window) axHitTestKids(kids []axKid, viewPt nsPoint) objc.ID {
+	for _, k := range slices.Backward(kids) {
+		if k.el == 0 || k.standIn {
+			continue
+		}
+		info := w.ax.nodes[k.key]
+		if info == nil {
+			continue
+		}
+		// Descend first so later/deeper descendants (e.g. popovers or
+		// overlays drawn outside their parent's bounds) win hit-testing.
+		if hit := w.axHitTestKids(info.kids, viewPt); hit != 0 {
+			return hit
+		}
+		if info.w > 0 && info.h > 0 &&
+			viewPt.X >= float64(info.x) && viewPt.X < float64(info.x+info.w) &&
+			viewPt.Y >= float64(info.y) && viewPt.Y < float64(info.y+info.h) {
+			return info.el
+		}
+	}
+	return 0
 }
 
 type axNote struct {
@@ -295,6 +522,9 @@ type axPublish struct {
 }
 
 func (w *window) publishAX(root *platform.AXNode) {
+	if !w.live() {
+		return
+	}
 	ax := &w.ax
 	if ax.nodes == nil {
 		ax.nodes = map[axKey]*axInfo{}
@@ -354,10 +584,13 @@ func (w *window) publishAX(root *platform.AXNode) {
 		}
 		ax.appFocus = 0
 	}
-	if pub.changed {
+	if pub.changed && w.live() {
 		nsAccessibilityPostNotification(w.view, nsString("AXLayoutChanged"))
 	}
 	for _, n := range pub.notes {
+		if !w.live() {
+			return
+		}
 		nsAccessibilityPostNotification(n.element, nsString(n.name))
 	}
 }
@@ -380,7 +613,7 @@ func (w *window) axFocused() objc.ID {
 func (w *window) markStandIns(pub *axPublish) {
 	ax := &w.ax
 	for id, h := range w.webHosts {
-		if h.webInteractive() {
+		if h.webAXVisible() {
 			pub.standIns = append(pub.standIns, axStandIn{id, h.view})
 		}
 	}
@@ -803,7 +1036,7 @@ func (w *window) screenRect(x, y, width, height float32, contentH float64) nsRec
 // refreshAXFrames recomputes screen frames after the window moved or
 // resized.
 func (w *window) refreshAXFrames() {
-	if w.closed || len(w.ax.nodes) == 0 {
+	if w.closed || !w.ax.active || len(w.ax.nodes) == 0 {
 		return
 	}
 	withPool(func() {
@@ -816,17 +1049,19 @@ func (w *window) refreshAXFrames() {
 }
 
 func (w *window) clearAX() {
-	w.ax.root = nil
-	if !w.ax.installed {
+	ax := &w.ax
+	ax.root = nil
+	ax.active, ax.activating, ax.inQuery, ax.publishing = false, false, false, false
+	ax.updateNeeded, ax.posted = false, false
+	if !ax.installed {
 		return
 	}
 	withPool(func() {
-		for key := range w.ax.nodes {
+		for key := range ax.nodes {
 			w.retireAX(key)
 		}
 		send(w.view, "setAccessibilityChildren:", objc.ID(0))
 	})
-	ax := &w.ax
 	ax.top, ax.topNodes, ax.focusKey, ax.standIns, ax.placed = nil, nil, axKey{}, nil, nil
 }
 
@@ -839,10 +1074,26 @@ func axLookup(self objc.ID) (axRecord, bool) {
 	return r, ok
 }
 
+// axRecordLive checks whether r belongs to a live window without reading
+// main-thread-only flags from off-main accessibility calls. On non-main
+// threads, registry membership is the liveness signal.
+func axRecordLive(r axRecord) bool {
+	if r.win == nil {
+		return false
+	}
+	if isMainThread() {
+		return r.win.live()
+	}
+	return true
+}
+
 // axEnqueue never touches UI state; the action runs later on the UI thread.
 func axEnqueue(r axRecord, action string) {
 	w, id := r.win, r.id
-	theApp.Post(func() {
+	if w == nil || w.app == nil {
+		return
+	}
+	w.app.Post(func() {
 		if w.live() {
 			w.h.AXAction(id, action)
 		}
@@ -851,7 +1102,11 @@ func axEnqueue(r axRecord, action string) {
 
 func axPerformPress(self objc.ID, _ objc.SEL) bool {
 	r, ok := axLookup(self)
-	if !ok || r.disabled {
+	if !ok || !axRecordLive(r) {
+		return false
+	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if r.disabled {
 		return false
 	}
 	switch {
@@ -872,7 +1127,11 @@ func axPerformDecrement(self objc.ID, _ objc.SEL) bool { return axStep(self, "de
 // axStep enqueues a step of a range control (its arrow key in the ui).
 func axStep(self objc.ID, action string) bool {
 	r, ok := axLookup(self)
-	if !ok || r.disabled || !r.adjust {
+	if !ok || !axRecordLive(r) {
+		return false
+	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if r.disabled || !r.adjust {
 		return false
 	}
 	axEnqueue(r, action)
@@ -880,10 +1139,12 @@ func axStep(self objc.ID, action string) bool {
 }
 
 func axSetFocused(self objc.ID, _ objc.SEL, focused bool) {
-	if !focused {
+	r, ok := axLookup(self)
+	if !ok || !axRecordLive(r) {
 		return
 	}
-	if r, ok := axLookup(self); ok && r.focus && !r.disabled {
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if focused && r.focus && !r.disabled {
 		axEnqueue(r, "focus")
 	}
 }

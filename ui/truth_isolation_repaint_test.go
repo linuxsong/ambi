@@ -8242,7 +8242,8 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			t.Fatalf("snapshotVerifyViews converted nil comps to non-nil: got %+v", snapOut[vNil].comps)
 		}
 
-		// Failed rebuild switches App/Window direction LTR->RTL, creates failing alias & panicking Skip snapshot.
+		// Step A: Failed rebuild switches App/Window direction LTR->RTL, creates failing alias & panicking Skip snapshot.
+		// Direction mismatch must block stale LTR repaint, while verificationRepaintClone freezes presented LTR direction.
 		createAliasOnFail.Store(true)
 		panicMemoSnapshot.Store(true)
 		var orphanSkipCount int
@@ -8252,28 +8253,101 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			h.w.dropViewBuild(h.w.views[root])
 			h.w.markDirty()
 		})
-		if len(h.Errors()) == 0 {
-			t.Fatal("expected Skip snapshot panic failure")
+		if len(h.Errors()) != 1 {
+			t.Fatalf("expected single Skip snapshot panic failure in Step A, got %v", h.Errors())
 		}
-		h.do(func() { orphanSkipCount = len(h.w.skipSlots) })
+		var cloneDir LayoutDirection
+		var cloneErr error
+		var blocked, canPaint bool
+		h.do(func() {
+			orphanSkipCount = len(h.w.skipSlots)
+			blocked = h.w.repaintBlocked
+			canPaint = h.w.canPaintFrame()
+			var clone *windowRuntime
+			clone, cloneErr = h.w.verificationRepaintClone()
+			if clone != nil {
+				cloneDir = clone.direction
+			}
+		})
 		if orphanSkipCount != skipCountBefore {
 			t.Fatalf("panicking snapshotSkipInput left orphan skip slot: %d -> %d", skipCountBefore, orphanSkipCount)
+		}
+		if !blocked || canPaint {
+			t.Fatalf("expected direction mismatch failure to block repaint: repaintBlocked=%v canPaintFrame=%v", blocked, canPaint)
+		}
+		if cloneErr != nil || cloneDir != LayoutDirectionLeftToRight {
+			t.Fatalf("verificationRepaintClone failed to freeze presented LTR direction: dir=%v err=%v", cloneDir, cloneErr)
 		}
 		createAliasOnFail.Store(false)
 		panicMemoSnapshot.Store(false)
 
-		// Consecutive paint-only repaints must freeze presented LTR direction, ignore orphan fail alias, and keep baseViewsSnapshot unchanged.
+		// Next paint update after direction mismatch must perform a full build and converge to RTL.
+		h.do(func() { paintColor.Set(RGB(0x223344)) })
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("unexpected error converging to RTL: %v", h.Errors())
+		}
+		var convergeErr string
+		h.do(func() {
+			if h.w.presented.repainted || h.w.committedPass <= committedPass0 {
+				convergeErr = fmt.Sprintf("expected full build converging to RTL: repainted=%v pass=%d vs %d", h.w.presented.repainted, h.w.committedPass, committedPass0)
+				return
+			}
+			if h.w.presented.root.ts.layoutDirection != LayoutDirectionRightToLeft {
+				convergeErr = fmt.Sprintf("expected converged RTL direction, got %v", h.w.presented.root.ts.layoutDirection)
+			}
+		})
+		if convergeErr != "" {
+			t.Fatal(convergeErr)
+		}
+
+		// Restore LTR direction and commit cleanly before Step B.
+		h.Run(func(a *App) {
+			a.SetLayoutDirection(LayoutDirectionLeftToRight)
+			h.w.handle.SetLayoutDirection(LayoutDirectionLeftToRight)
+			h.w.markDirty()
+		})
+		if len(h.Errors()) != 1 {
+			t.Fatalf("unexpected error restoring LTR direction: %v", h.Errors()[1:])
+		}
+		var committedPassLTR uint64
+		var skipCountLTR int
+		h.do(func() {
+			baseViewsSnapshot = h.w.presented.verifyBuild.views
+			committedPassLTR = h.w.committedPass
+			skipCountLTR = len(h.w.skipSlots)
+		})
+
+		// Step B: Same-direction failed rebuild creates failing alias & panicking Skip snapshot,
+		// then consecutive paint-only repaints must ignore orphan fail alias and keep baseViewsSnapshot unchanged.
+		createAliasOnFail.Store(true)
+		panicMemoSnapshot.Store(true)
+		h.do(func() {
+			h.w.dropViewBuild(h.w.views[root])
+			h.w.markDirty()
+		})
+		errCountAfterStepB := len(h.Errors())
+		if errCountAfterStepB != 2 {
+			t.Fatalf("expected Skip snapshot panic failure in Step B, got %v", h.Errors())
+		}
+		h.do(func() { orphanSkipCount = len(h.w.skipSlots) })
+		if orphanSkipCount != skipCountLTR {
+			t.Fatalf("Step B panicking snapshotSkipInput left orphan skip slot: %d -> %d", skipCountLTR, orphanSkipCount)
+		}
+		createAliasOnFail.Store(false)
+		panicMemoSnapshot.Store(false)
+
 		buildsBeforeRepaint := hostDirBuilds.Load()
-		for i, col := range []Color{RGB(0x223344), RGB(0x334455)} {
+		for i, col := range []Color{RGB(0x334455), RGB(0x556677)} {
 			h.do(func() { paintColor.Set(col) })
 			h.Settle()
-			if len(h.Errors()) != 1 {
+			if len(h.Errors()) != errCountAfterStepB {
 				t.Fatalf("consecutive repaint %d produced unexpected error: %v", i, h.Errors())
 			}
 			var repErr string
 			h.do(func() {
-				if !h.w.presented.repainted || h.w.committedPass != committedPass0 {
-					repErr = fmt.Sprintf("repaint %d state mismatch: repainted=%v pass=%d vs %d", i, h.w.presented.repainted, h.w.committedPass, committedPass0)
+				if !h.w.presented.repainted || h.w.committedPass != committedPassLTR {
+					repErr = fmt.Sprintf("repaint %d state mismatch: repainted=%v pass=%d vs %d", i, h.w.presented.repainted, h.w.committedPass, committedPassLTR)
 					return
 				}
 				if h.w.presented.verifyBuild.views[root] != baseViewsSnapshot[root] {
@@ -8286,16 +8360,6 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		}
 		if hostDirBuilds.Load() != buildsBeforeRepaint {
 			t.Fatalf("repaint re-ran dirComp Build: %d -> %d", buildsBeforeRepaint, hostDirBuilds.Load())
-		}
-
-		// Restore LTR direction and commit cleanly before independent diagnostic checks.
-		h.Run(func(a *App) {
-			a.SetLayoutDirection(LayoutDirectionLeftToRight)
-			h.w.handle.SetLayoutDirection(LayoutDirectionLeftToRight)
-			h.w.markDirty()
-		})
-		if len(h.Errors()) != 1 {
-			t.Fatalf("unexpected error restoring LTR direction: %v", h.Errors()[1:])
 		}
 
 		// 1. Protected initErr diagnostic when committed skip slot is missing before repaint.

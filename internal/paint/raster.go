@@ -398,6 +398,41 @@ func planRowsWorkspace(maxEdges, maxEvs int, isClip bool) rowsWorkspacePlan {
 	return p
 }
 
+// planMonotoneRowsWorkspace computes the exact parallel worker scratch plan for
+// single-pass monotone tile rasterization without allocating slab, crossing, or
+// windowed-band buffers.
+func planMonotoneRowsWorkspace(maxEdges int) rowsWorkspacePlan {
+	const maxPlanElems = maxParWorkspaceBytes / 8
+	if maxEdges < 0 || maxEdges > maxPlanElems {
+		return rowsWorkspacePlan{bytes: maxParWorkspaceBytes + 1}
+	}
+	var p rowsWorkspacePlan
+	add := func(maxLen, elemSize int) int {
+		if maxLen <= 0 || p.bytes > maxParWorkspaceBytes {
+			return 0
+		}
+		if maxLen > (maxParWorkspaceBytes-p.bytes)/elemSize {
+			p.bytes = maxParWorkspaceBytes + 1
+			return 0
+		}
+		p.bytes += maxLen * elemSize
+		return maxLen
+	}
+	p.maskCap = add(TileSize*TileSize, 1)
+	p.rowDiffCap = add(TileSize+2, int(unsafe.Sizeof(int64(0))))
+	if maxEdges > 0 {
+		p.edgeCap = add(maxEdges, int(unsafe.Sizeof(unionHybridEdge{})))
+		_ = add(maxEdges, 4) // uLocalNext
+		p.activeCap = add(maxEdges, int(unsafe.Sizeof(unionActive{})))
+		_ = add(maxEdges, int(unsafe.Sizeof(unionSlabEdge{}))) // uSlab (sized with activeCap by prepareParScratch)
+		_ = add(maxEdges, int(unsafe.Sizeof(float64(0))))      // uMinBot (sized with activeCap by prepareParScratch)
+	}
+	if p.bytes > maxParWorkspaceBytes {
+		return rowsWorkspacePlan{bytes: maxParWorkspaceBytes + 1}
+	}
+	return p
+}
+
 func resetParSlice[T any](cur []T, need int) []T {
 	if need <= 0 || cap(cur) != need {
 		return nil

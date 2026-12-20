@@ -449,6 +449,8 @@ type FontSystem struct {
 	coreText bool
 	// directWrite loads system disk font faces through DirectWrite on Windows.
 	directWrite bool
+	// dwFallback lazily caches DirectWrite per-character fallback state (under mu).
+	dwFallback *dwFallbackState
 
 	shapes  *lru[shapeKey, *shaped]
 	layouts *lru[layoutKey, *Paragraph]
@@ -555,6 +557,10 @@ func (fs *FontSystem) Close() {
 			ch.query.close()
 			ch.query = nil
 		}
+	}
+	if fs.dwFallback != nil {
+		fs.dwFallback.close()
+		fs.dwFallback = nil
 	}
 	fs.faces = nil
 	fs.recs = nil

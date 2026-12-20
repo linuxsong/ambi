@@ -515,3 +515,51 @@ func TestMeasureRecallInCompute(t *testing.T) {
 		}
 	}
 }
+
+func TestLeafSanitizeNonFiniteAndNegative(t *testing.T) {
+	negInf := float32(math.Inf(-1))
+	posInf := float32(math.Inf(1))
+	for _, tc := range []struct {
+		name string
+		raw  Size[float32]
+		want Size[float32]
+	}{
+		{"nan", Size[float32]{Width: nan32, Height: nan32}, Size[float32]{Width: 0, Height: 0}},
+		{"pos inf", Size[float32]{Width: posInf, Height: posInf}, Size[float32]{Width: 0, Height: 0}},
+		{"neg inf", Size[float32]{Width: negInf, Height: negInf}, Size[float32]{Width: 0, Height: 0}},
+		{"negative", Size[float32]{Width: -12, Height: -0.5}, Size[float32]{Width: 0, Height: 0}},
+		{"mixed", Size[float32]{Width: posInf, Height: 18}, Size[float32]{Width: 0, Height: 18}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, constant := range []bool{false, true} {
+				tree := NewTree()
+				var leaf Leaf
+				if constant {
+					leaf = &canonicalRecordLeaf{
+						sizing: LeafSizingConstant,
+						fn:     func(Size[float32], Size[AvailableSpace]) Size[float32] { return tc.raw },
+					}
+				} else {
+					leaf = MeasureFunc(func(Size[float32], Size[AvailableSpace]) Size[float32] { return tc.raw })
+				}
+				id := tree.NewLeaf(DefaultStyle(), leaf)
+				got := tree.measureLeaf(id, &tree.nodes[id], sizeNone, maxContentAvailable())
+				if !sizeBitEq(got, tc.want) {
+					t.Errorf("constant=%v got %+v, want %+v", constant, got, tc.want)
+				}
+			}
+		})
+	}
+
+	// Extreme AspectRatio division must not emit +Inf into leaf layout output.
+	tree := NewTree()
+	style := DefaultStyle()
+	style.Size.Width = Length(1e20)
+	style.AspectRatio = 1e-25
+	root := tree.NewLeaf(style, nil)
+	mustCompute(t, tree, root, maxContentAvailable(), Options{})
+	l := tree.Layout(root)
+	if !isFinite(l.Size.Width) || !isFinite(l.Size.Height) || l.Size.Height < 0 {
+		t.Fatalf("extreme aspect ratio produced invalid size %+v", l.Size)
+	}
+}

@@ -87,16 +87,23 @@ func canonicalLeafQuery(sizing LeafSizing, known Size[optF32], available Size[Av
 	return key, Size[AvailableSpace]{Width: availW, Height: MaxContent()}
 }
 
+func sanitizeNonNegFinite(v float32) float32 {
+	if !isFinite(v) || v < 0 {
+		return 0
+	}
+	return v
+}
+
 func applyLeafKnownAndSanitize(r Size[float32], known Size[optF32]) Size[float32] {
 	if known.Width.isSome() {
 		r.Width = float32(known.Width)
-	} else if r.Width != r.Width {
-		r.Width = 0
+	} else {
+		r.Width = sanitizeNonNegFinite(r.Width)
 	}
 	if known.Height.isSome() {
 		r.Height = float32(known.Height)
-	} else if r.Height != r.Height {
-		r.Height = 0
+	} else {
+		r.Height = sanitizeNonNegFinite(r.Height)
 	}
 	return r
 }

@@ -105,7 +105,7 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 		nodeMinSize, nodeMaxSize)
 	ratioHeight := float32(0)
 	if aspectRatio.isSome() {
-		ratioHeight = clampedSize.Width / float32(aspectRatio)
+		ratioHeight = sanitizeNonNegFinite(clampedSize.Width / float32(aspectRatio))
 	}
 	size := Size[float32]{
 		Width:  f32Max(clampedSize.Width, pbSum.Width),

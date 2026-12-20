@@ -34,7 +34,7 @@ check_test_imports() { # package-pattern forbidden-import-regex allowed-import-r
 check_no_dep() { # package-pattern exact-dep-regex message
   local pkgs=$1 bad=$2 msg=$3
   local out
-  out=$(go list $list_flag -f '{{.ImportPath}}:{{range .Deps}} {{.}}{{end}}' $pkgs 2>/dev/null | while read -r pkg deps; do
+  out=$(go list $list_flag -f '{{.ImportPath}}:{{range .Imports}} {{.}}{{end}}{{range .Deps}} {{.}}{{end}}' $pkgs 2>/dev/null | while read -r pkg deps; do
     for dep in $deps; do
       if [[ $dep =~ $bad ]]; then echo "$pkg $dep"; fi
     done

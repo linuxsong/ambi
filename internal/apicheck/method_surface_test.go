@@ -1,6 +1,7 @@
 package apicheck
 
 import (
+	"flag"
 	"image"
 	"reflect"
 	"strings"
@@ -290,5 +291,11 @@ func TestCxWithoutWindow(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("Task without a window was not reported: %v", h.Errors())
+	}
+}
+
+func TestGoTestFlagAvailableOutsideUI(t *testing.T) {
+	if flag.CommandLine == nil || flag.Lookup("test.v") == nil {
+		t.Fatal("expected go test binary outside package ui to register test.v on flag.CommandLine")
 	}
 }

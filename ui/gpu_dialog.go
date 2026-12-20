@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,15 +16,17 @@ const (
 	maxFatalDialogSummaryChar = 500
 )
 
-var (
-	// suppressGPUDialogInTests is set by package test init so go test runs stay
-	// non-blocking without importing testing in production code.
-	suppressGPUDialogInTests bool
+// allowFatalDialogInTests lets unit tests opt into exercising the fatal dialog
+// policy branch while keeping all other go test invocations non-blocking.
+var allowFatalDialogInTests bool
 
-	// allowFatalDialogInTests lets unit tests opt into exercising the fatal dialog
-	// policy branch while keeping all other go test invocations non-blocking.
-	allowFatalDialogInTests bool
-)
+// runningUnderGoTest reports whether the process is a go test binary without
+// importing testing in production code. Go's generated testmain registers
+// test.v via testing.Init before TestMain runs, including for external packages
+// and custom binary names built with go test -c.
+func runningUnderGoTest() bool {
+	return flag.CommandLine != nil && flag.Lookup("test.v") != nil
+}
 
 func fatalDialogBlockedByEnvOrTest() bool {
 	if os.Getenv(gpuErrorDialogEnv) == "0" {
@@ -32,7 +35,7 @@ func fatalDialogBlockedByEnvOrTest() bool {
 	if os.Getenv("AMBI_AGENT") != "" {
 		return true
 	}
-	if suppressGPUDialogInTests && !allowFatalDialogInTests {
+	if runningUnderGoTest() && !allowFatalDialogInTests {
 		return true
 	}
 	return false

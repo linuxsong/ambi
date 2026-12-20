@@ -392,7 +392,16 @@ type appModalSyncState struct {
 	burstCapped             bool
 	burstWarned             bool
 	drainPosted             bool
+	postingFallback         bool
 	pendingHeadlessActivate *windowRuntime
+}
+
+func (a *App) clearModalBurstLatch() {
+	if a == nil {
+		return
+	}
+	a.modalSync.burstCapped = false
+	a.modalSync.burstWarned = false
 }
 
 type modalBurstScope struct {
@@ -409,33 +418,32 @@ func (s *modalBurstScope) enter(a *App) {
 	s.outermost = a.modalSync.burstDepth == 0
 	if s.outermost {
 		a.modalSync.burstSteps = 0
-		a.modalSync.burstCapped = false
-		a.modalSync.burstWarned = false
 	}
 	a.modalSync.burstDepth++
 	s.active = true
 }
 
-func (s *modalBurstScope) exit(completed bool) bool {
+func (s *modalBurstScope) exit(completed bool) {
 	if !s.active || s.app == nil {
-		return false
+		return
 	}
 	a := s.app
 	s.active = false
-	truncated := a.modalBurstCapped()
 	a.modalSync.burstDepth--
+	if s.outermost {
+		defer func() {
+			a.modalSync.burstSteps = 0
+			if !a.modalSync.drainPosted {
+				a.clearModalBurstLatch()
+			}
+		}()
+	}
 	if !completed {
 		a.recomputeModalCounts()
 		if !a.modalSync.phaseBActive {
 			a.prepareModalQueuesOnPanic()
 		}
 	}
-	if s.outermost {
-		a.modalSync.burstSteps = 0
-		a.modalSync.burstCapped = false
-		a.modalSync.burstWarned = false
-	}
-	return truncated
 }
 
 func (plan *teardownPlan) hasModalRetirementWork() bool {
@@ -495,12 +503,16 @@ func (w *windowRuntime) canRunPendingModalDismiss() bool {
 		(w.app == nil || (!w.app.syncingModal && !w.app.modalBurstCapped()))
 }
 
+func (w *windowRuntime) canAcceptHeadlessActivation() bool {
+	return w != nil && !w.isClosingOrClosed() && !w.hidden && !w.isModalBlocked()
+}
+
 func (w *windowRuntime) hasPendingHeadlessActivation() bool {
 	if !w.hasLiveApp() || w.app.plat != nil || w.app.gpuState == gpuStateFatal {
 		return false
 	}
 	a := w.app
-	if t := a.modalSync.pendingHeadlessActivate; t != nil && !t.isClosingOrClosed() && !t.hidden && !t.isModalBlocked() {
+	if t := a.modalSync.pendingHeadlessActivate; t.canAcceptHeadlessActivation() {
 		if t == w || w.winActive.value {
 			return true
 		}
@@ -512,7 +524,7 @@ func (a *App) hasPendingHeadlessActivationOnApp() bool {
 	if a == nil || a.plat != nil || a.gpuState == gpuStateFatal {
 		return false
 	}
-	if t := a.modalSync.pendingHeadlessActivate; t != nil && !t.isClosingOrClosed() && !t.hidden && !t.isModalBlocked() {
+	if a.modalSync.pendingHeadlessActivate.canAcceptHeadlessActivation() {
 		return true
 	}
 	if a.modalWindows == 0 && a.ownedModalFilePanels == 0 {
@@ -661,9 +673,13 @@ func (a *App) liveModalRuntimes() []*windowRuntime {
 }
 
 func (a *App) postDeferredModalFallback() {
-	if a == nil || a.modalSync.drainPosted || a.closingOrFatal() {
+	if a == nil || a.modalSync.drainPosted || a.modalSync.postingFallback || a.closingOrFatal() {
 		return
 	}
+	a.modalSync.postingFallback = true
+	defer func() {
+		a.modalSync.postingFallback = false
+	}()
 	a.modalSync.drainPosted = true
 	posted := false
 	defer func() {
@@ -671,8 +687,9 @@ func (a *App) postDeferredModalFallback() {
 			a.modalSync.drainPosted = false
 		}
 	}()
-	a.post(a.drainDeferredModalWork)
-	posted = true
+	if a.tryPost(a.drainDeferredModalWork) {
+		posted = true
+	}
 }
 
 func (a *App) prepareModalQueuesOnPanic() {
@@ -695,16 +712,14 @@ func (a *App) prepareModalQueuesOnPanic() {
 // under a.syncingModal with a minimal non-reentrant allowlist and appends
 // serialized effects onto per-window FIFO queues; Phase B drains those queues
 // outside a.syncingModal in strict tray -> window -> headless activation order.
-// It reports whether this burst hit the step or depth cap and deferred remaining
-// convergence asynchronously.
-func (a *App) syncModalState() (truncated bool) {
+func (a *App) syncModalState() {
 	if a == nil {
-		return false
+		return
 	}
 	if a.syncingModal {
 		a.syncModalAgain = true
 		a.recomputeModalCounts()
-		return a.modalBurstCapped()
+		return
 	}
 
 	var scope modalBurstScope
@@ -725,22 +740,21 @@ func (a *App) syncModalState() (truncated bool) {
 			a.pendingPlatformHides = append(a.pendingPlatformHides, hides...)
 			hides = nil
 		}
-		if scope.exit(completed) {
-			truncated = true
-		}
+		scope.exit(completed)
 	}()
 
 	hides = a.runModalPhaseA()
 	if capped {
-		a.handleModalBurstCap(hides)
+		deferredHides := hides
 		hides = nil
+		a.handleModalBurstCap(deferredHides)
 		completed = true
-		return true
+		return
 	}
 	if !ownsPhaseB {
 		a.finishPendingPlatformHides(&hides)
 		completed = true
-		return a.modalBurstCapped()
+		return
 	}
 
 	a.runModalPhaseB()
@@ -748,32 +762,35 @@ func (a *App) syncModalState() (truncated bool) {
 	a.modalSync.phaseBActive = false
 	ownsPhaseB = false
 	if cappedAfterB {
-		a.handleModalBurstCap(hides)
+		deferredHides := hides
 		hides = nil
+		a.handleModalBurstCap(deferredHides)
 		completed = true
-		return true
+		return
 	}
 	a.finishPendingPlatformHides(&hides)
 	if a.modalBurstCapped() {
 		a.handleModalBurstCap(nil)
 		completed = true
-		return true
+		return
 	}
 	a.settleModalPostPhaseB()
 	completed = true
-	return a.modalBurstCapped()
 }
 
 func (a *App) runModalPhaseA() []pendingHideWindow {
 	a.syncingModal = true
+	baseHides := len(a.pendingPlatformHides)
 	completed := false
 	defer func() {
 		a.syncingModal = false
 		a.syncModalAgain = false
 		if !completed {
 			a.recomputeModalCounts()
-			clear(a.pendingPlatformHides)
-			a.pendingPlatformHides = nil
+			if len(a.pendingPlatformHides) > baseHides {
+				clear(a.pendingPlatformHides[baseHides:])
+				a.pendingPlatformHides = a.pendingPlatformHides[:baseHides]
+			}
 		}
 	}()
 
@@ -1015,7 +1032,7 @@ func (a *App) stepPendingHeadlessActivation() (handled, stop bool) {
 	if t == nil {
 		return false, false
 	}
-	if t.isClosingOrClosed() || t.hidden || t.isModalBlocked() {
+	if !t.canAcceptHeadlessActivation() {
 		a.modalSync.pendingHeadlessActivate = nil
 		return false, false
 	}
@@ -1186,13 +1203,13 @@ func (w *windowRuntime) dispatchPostCommitModalStep() {
 	completed = true
 }
 
-func (w *windowRuntime) drainModalQueueAtSafeExit() (ran, truncated bool) {
+func (w *windowRuntime) drainModalQueueAtSafeExit() bool {
 	if !w.hasLiveApp() || (!w.hasDrainableModalQueue() && !w.hasPendingHeadlessActivation()) {
-		return false, false
+		return false
 	}
 	a := w.app
 	if a.syncingModal || a.modalSync.phaseBActive {
-		return false, a.modalBurstCapped()
+		return false
 	}
 	var scope modalBurstScope
 	scope.enter(a)
@@ -1206,27 +1223,25 @@ func (w *windowRuntime) drainModalQueueAtSafeExit() (ran, truncated bool) {
 		if ownsPhaseB {
 			a.modalSync.phaseBActive = false
 		}
-		if scope.exit(completed) {
-			truncated = true
-		}
+		scope.exit(completed)
 	}()
 	if capped {
 		a.handleModalBurstCap(nil)
 		completed = true
-		return false, true
+		return false
 	}
-	ran = a.runModalPhaseB()
+	ran := a.runModalPhaseB()
 	cappedAfterB := a.modalBurstCapped()
 	a.modalSync.phaseBActive = false
 	ownsPhaseB = false
 	if cappedAfterB {
 		a.handleModalBurstCap(nil)
 		completed = true
-		return ran, true
+		return ran
 	}
 	a.settleModalPostPhaseB()
 	completed = true
-	return ran, a.modalBurstCapped()
+	return ran
 }
 
 func (a *App) handleModalBurstCap(hides []pendingHideWindow) {
@@ -1266,19 +1281,41 @@ func (a *App) drainDeferredModalWork() {
 	}
 	a.modalSync.drainPosted = false
 	if a.closingOrFatal() {
+		a.clearModalBurstLatch()
 		return
 	}
-	if a.syncModalState() {
+	if a.syncingModal || a.modalSync.phaseBActive || a.modalSync.burstDepth > 0 || a.modalSync.postingFallback {
+		if !a.modalSync.postingFallback {
+			a.postDeferredModalFallback()
+		}
+		return
+	}
+	a.clearModalBurstLatch()
+	var scope modalBurstScope
+	scope.enter(a)
+	completed := false
+	defer func() {
+		scope.exit(completed)
+	}()
+
+	a.syncModalState()
+	if a.modalBurstCapped() {
+		completed = true
 		return
 	}
 	for _, w := range a.liveModalRuntimes() {
+		if a.modalBurstCapped() {
+			break
+		}
 		if w.canRunPendingModalDismiss() && !w.inInputDispatch() {
 			w.pendingModalDismiss = false
-			if w.convergeModalDismiss() || a.modalBurstCapped() {
-				return
-			}
+			w.convergeModalDismiss()
 		}
 	}
+	if !a.modalBurstCapped() {
+		a.settleModalPostPhaseB()
+	}
+	completed = true
 }
 
 func (w *windowRuntime) hasPendingModalPostSettleWork() bool {
@@ -1579,25 +1616,22 @@ func (w *windowRuntime) suppressWindowForModal(hideGen, expectedEpoch uint64) bo
 
 // convergeModalDismiss completes layer dismissal and frame convergence after a
 // modal block interrupted an active input dispatch or frame production.
-func (w *windowRuntime) convergeModalDismiss() (truncated bool) {
+func (w *windowRuntime) convergeModalDismiss() {
 	if w == nil || (w.app != nil && (w.app.syncingModal || w.app.modalBurstCapped())) {
-		return w != nil && w.app != nil && w.app.modalBurstCapped()
+		return
 	}
 	w.pendingModalDismiss = false
 	if w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || !w.isModalBlocked() || w.app.gpuState == gpuStateFatal {
-		return false
+		return
 	}
 	var scope modalBurstScope
 	scope.enter(w.app)
 	completed := false
 	defer func() {
-		if scope.exit(completed) {
-			truncated = true
-		}
+		scope.exit(completed)
 	}()
 	w.convergeModalLayersAndHosts(w.hideGeneration, w.modalSync.epoch, true)
 	completed = true
-	return w.app.modalBurstCapped()
 }
 
 // restoreAfterModalUnblock re-enables native hosts and resynchronizes IME /

@@ -83,11 +83,8 @@ func (w *windowRuntime) runInternalCommit(runSafeExit func() bool, fn func()) {
 		w.flushPendingHostIMEs()
 	}
 	drained = true
-	truncated := w.drainPostCommit()
+	w.drainPostCommit()
 	finished = true
-	if truncated {
-		return
-	}
 	if runSafeExit != nil && !runSafeExit() {
 		return
 	}

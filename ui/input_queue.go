@@ -192,6 +192,7 @@ func (w *windowRuntime) waiterGated() bool {
 		len(w.pendingInputs) > 0 ||
 		w.hasPrioritySafeExitInterrupt() ||
 		w.hasPendingFitHeight() ||
+		w.app.modalBurstCapped() ||
 		(w.trayPanel != nil && w.trayPanel.transitionDepth > 0)
 }
 
@@ -593,9 +594,9 @@ func (w *windowRuntime) abortDrainPendingInputs(prevPhase inputExitPhase) {
 	w.dropPendingInputs()
 }
 
-func (w *windowRuntime) drainPrioritySafeExitInterrupts() (truncated bool) {
+func (w *windowRuntime) drainPrioritySafeExitInterrupts() {
 	if w == nil {
-		return false
+		return
 	}
 	var scope modalBurstScope
 	if w.app != nil {
@@ -603,20 +604,17 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() (truncated bool) {
 	}
 	completed := false
 	defer func() {
-		if scope.exit(completed) {
-			truncated = true
-		}
+		scope.exit(completed)
 	}()
 	for range 8 {
 		progressed := false
 		if w.canDrainModalQueueAtSafeExit() {
-			ran, capped := w.drainModalQueueAtSafeExit()
-			if ran {
+			if w.drainModalQueueAtSafeExit() {
 				progressed = true
 			}
-			if capped {
+			if w.app.modalBurstCapped() {
 				completed = true
-				return true
+				return
 			}
 		}
 		if p := w.trayPanel; p != nil && !p.destroyed && p.pendingClose != nil && w.canRunSafeExitStep() && w.canSettleTrayCloseNow() {
@@ -642,27 +640,27 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() (truncated bool) {
 		}
 		if w.canRunPendingModalDismiss() {
 			w.pendingModalDismiss = false
-			if w.convergeModalDismiss() {
+			w.convergeModalDismiss()
+			if w.app.modalBurstCapped() {
 				completed = true
-				return true
+				return
 			}
 			progressed = true
 		}
-		if w.app != nil && w.app.modalBurstCapped() {
+		if w.app.modalBurstCapped() {
 			completed = true
-			return true
+			return
 		}
 		if !progressed {
 			break
 		}
 	}
 	completed = true
-	return w.app != nil && w.app.modalBurstCapped()
 }
 
-func (w *windowRuntime) drainPendingInputsAtSafeExit() bool {
+func (w *windowRuntime) drainPendingInputsAtSafeExit(shouldStop func() bool) {
 	if w == nil || w.inputExitPhase == inputExitReplaying {
-		return false
+		return
 	}
 	prevPhase := w.inputExitPhase
 	w.inputExitPhase = inputExitReplaying
@@ -677,6 +675,9 @@ func (w *windowRuntime) drainPendingInputsAtSafeExit() bool {
 		if w.inProduceFrame() || w.building || w.commitPhase != phaseIdle {
 			break
 		}
+		if shouldStop != nil && shouldStop() {
+			break
+		}
 		if replayed >= maxPendingInputsPerTurn {
 			w.imeCommitPending = false
 			w.schedulePendingInputsContinuation()
@@ -687,16 +688,15 @@ func (w *windowRuntime) drainPendingInputsAtSafeExit() bool {
 			continue
 		}
 		replayed++
-		if w.drainPrioritySafeExitInterrupts() {
-			w.inputExitPhase = prevPhase
-			return true
+		w.drainPrioritySafeExitInterrupts()
+		if shouldStop != nil && shouldStop() {
+			break
 		}
 		if !w.closed && len(w.waiters) > 0 {
 			w.resolveWaiters()
 		}
 	}
 	w.inputExitPhase = prevPhase
-	return false
 }
 
 func (w *windowRuntime) replayPendingInput(item pendingInput) bool {

@@ -364,6 +364,7 @@ func (h *Headless) pump() {
 			clear(h.app.drainQueue)
 			h.app.drainQueue = nil
 			h.app.mu.Unlock()
+			h.app.modalSync = appModalSyncState{}
 		}
 	}()
 	// Always close h.stop on exit so callers blocked in do() never deadlock if
@@ -455,32 +456,16 @@ func (h *Headless) pump() {
 				return
 			default:
 			}
-			busy := false
-			h.eachLiveRuntime(func(w *windowRuntime) {
-				if w.canDrainModalQueueAtSafeExit() && !w.inInputDispatch() {
-					ran, truncated := w.drainModalQueueAtSafeExit()
-					if truncated {
-						return
-					}
-					if ran {
-						busy = true
-					}
-				}
-				if w.canRunPendingModalDismiss() && !w.inInputDispatch() {
-					w.pendingModalDismiss = false
-					if w.convergeModalDismiss() {
-						return
-					}
-					busy = true
-				}
-				if !w.frozenTrayPanel() && w.canProduceSyncFrame() && ((w.needsFrame && !w.animBackpressured) || w.app.values.hasPendingDerived()) {
-					w.produceFrame(true)
-					busy = true
-				}
-			})
+			busy := h.pumpRuntimePass()
 			h.app.mu.Lock()
 			empty := len(h.app.queue) == 0 && len(h.app.drainQueue) == 0
 			h.app.mu.Unlock()
+			if h.app.modalBurstCapped() {
+				if !empty {
+					h.app.wakePump()
+				}
+				break
+			}
 			if !busy && empty {
 				break
 			}
@@ -490,7 +475,7 @@ func (h *Headless) pump() {
 		})
 		// Frames and their posts can open windows and start tasks. Sample
 		// the current set on the UI thread, after their updates have run.
-		settled := true
+		settled := !h.app.modalBurstCapped() && !h.app.modalSync.drainPosted
 		h.app.eachRuntime(func(w *windowRuntime) {
 			if !w.closed && (w.busyTasks() != 0 || w.waiterGated() || w.hasPendingSafeExitWork() || !w.waitersReady(false) || !w.frozenTrayPanel() && !w.stable()) {
 				settled = false
@@ -510,6 +495,46 @@ func (h *Headless) pump() {
 			h.idle = h.idle[:0]
 		}
 	}
+}
+
+func (h *Headless) pumpRuntimePass() bool {
+	if h.app.modalBurstCapped() {
+		return false
+	}
+	var scope modalBurstScope
+	scope.enter(h.app)
+	completed := false
+	defer func() {
+		scope.exit(completed)
+	}()
+	busy := false
+	h.eachLiveRuntime(func(w *windowRuntime) {
+		if h.app.modalBurstCapped() {
+			return
+		}
+		if w.canDrainModalQueueAtSafeExit() && !w.inInputDispatch() {
+			if w.drainModalQueueAtSafeExit() {
+				busy = true
+			}
+			if h.app.modalBurstCapped() {
+				return
+			}
+		}
+		if w.canRunPendingModalDismiss() && !w.inInputDispatch() {
+			w.pendingModalDismiss = false
+			w.convergeModalDismiss()
+			if h.app.modalBurstCapped() {
+				return
+			}
+			busy = true
+		}
+		if !w.frozenTrayPanel() && w.canProduceSyncFrame() && ((w.needsFrame && !w.animBackpressured) || w.app.values.hasPendingDerived()) {
+			w.produceFrame(true)
+			busy = true
+		}
+	})
+	completed = true
+	return busy
 }
 
 // do runs fn on the UI thread and waits until the window is idle again.

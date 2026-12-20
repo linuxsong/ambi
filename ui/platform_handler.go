@@ -116,7 +116,17 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 	}
 	if w.canRunPendingModalDismiss() {
 		w.pendingModalDismiss = false
-		if w.convergeModalDismiss() || w.closed || w.frozenTrayPanel() {
+		w.convergeModalDismiss()
+		if w.closed || w.frozenTrayPanel() {
+			return
+		}
+		if w.app.modalBurstCapped() {
+			if info.ContentLost {
+				w.visualStale = true
+			}
+			if w.needsDelayedFrameRequest() {
+				w.requestPlatformFrame()
+			}
 			return
 		}
 	}

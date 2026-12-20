@@ -929,23 +929,25 @@ func TestWindowModalityPhaseDecouple_BurstStepsCapFanoutAndLosslessFallback(t *t
 		t.Fatalf("capped fallback did not arm pendingModalDismiss: A=%v B=%v",
 			winA.rt.pendingModalDismiss, winB.rt.pendingModalDismiss)
 	}
-	if app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 || app.modalSync.burstWarned {
-		t.Fatalf("outermost burst counters did not reset: depth=%d steps=%d warned=%v",
-			app.modalSync.burstDepth, app.modalSync.burstSteps, app.modalSync.burstWarned)
+	if app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 ||
+		!app.modalSync.burstCapped || !app.modalSync.burstWarned || !app.modalSync.drainPosted {
+		t.Fatalf("burst cap latch must stay armed until async fallback drains: %+v", app.modalSync)
 	}
 
-	// Running the posted fallback converges all deferred layers and clears drainPosted.
+	// Running the posted fallback converges all deferred layers and clears the burst latch.
 	keepFanning = false
 	posts := slices.Clone(p.posts)
 	p.posts = nil
 	for _, fn := range posts {
 		fn()
 	}
-	if app.modalSync.drainPosted || popAOpen || popBOpen || popBDismisses != 1 ||
+	if app.modalSync.drainPosted || app.modalSync.burstCapped || app.modalSync.burstWarned ||
+		app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 ||
+		popAOpen || popBOpen || popBDismisses != 1 ||
 		winA.rt.pendingModalDismiss || winB.rt.pendingModalDismiss ||
 		winA.rt.hasPendingModalSync() || winB.rt.hasPendingModalSync() {
-		t.Fatalf("fallback Post failed to converge losslessly: posted=%v popOpen=(%v,%v) bDis=%d pending=(%v,%v) q=(%v,%v)",
-			app.modalSync.drainPosted, popAOpen, popBOpen, popBDismisses,
+		t.Fatalf("fallback Post failed to converge losslessly: sync=%+v popOpen=(%v,%v) bDis=%d pending=(%v,%v) q=(%v,%v)",
+			app.modalSync, popAOpen, popBOpen, popBDismisses,
 			winA.rt.pendingModalDismiss, winB.rt.pendingModalDismiss,
 			winA.rt.hasPendingModalSync(), winB.rt.hasPendingModalSync())
 	}
@@ -1441,8 +1443,9 @@ func TestWindowModalityPhaseDecouple_ExactSixteenStepBudgetAndPostCommitSelfLoop
 		if len(errs) != 1 || len(p.posts) != 1 || !app.modalSync.drainPosted {
 			t.Fatalf("drainPostCommit cap diagnostics wrong: errs=%d posts=%d drainPosted=%v", len(errs), len(p.posts), app.modalSync.drainPosted)
 		}
-		if app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 || app.modalSync.burstCapped || app.modalSync.burstWarned {
-			t.Fatalf("burst state did not reset after truncated frame exit: %+v", app.modalSync)
+		if app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 ||
+			!app.modalSync.burstCapped || !app.modalSync.burstWarned || !app.modalSync.drainPosted {
+			t.Fatalf("burst latch must stay armed until async fallback after capped frame exit: %+v", app.modalSync)
 		}
 
 		keepLooping = false
@@ -1451,9 +1454,11 @@ func TestWindowModalityPhaseDecouple_ExactSixteenStepBudgetAndPostCommitSelfLoop
 		for _, fn := range posts {
 			fn()
 		}
-		if app.modalSync.drainPosted || popOpen || win.rt.hasPendingModalSync() || win.rt.pendingModalDismiss {
-			t.Fatalf("async fallback failed to converge truncated postCommit loop: posted=%v popOpen=%v q=%v pending=%v",
-				app.modalSync.drainPosted, popOpen, win.rt.hasPendingModalSync(), win.rt.pendingModalDismiss)
+		if app.modalSync.drainPosted || app.modalSync.burstCapped || app.modalSync.burstWarned ||
+			app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 ||
+			popOpen || win.rt.hasPendingModalSync() || win.rt.pendingModalDismiss {
+			t.Fatalf("async fallback failed to converge capped postCommit loop: sync=%+v popOpen=%v q=%v pending=%v",
+				app.modalSync, popOpen, win.rt.hasPendingModalSync(), win.rt.pendingModalDismiss)
 		}
 	})
 
@@ -1528,8 +1533,9 @@ func TestWindowModalityPhaseDecouple_ExactSixteenStepBudgetAndPostCommitSelfLoop
 		if len(errs) != 1 || len(p.posts) != 1 || !app.modalSync.drainPosted {
 			t.Fatalf("same-batch drainPostCommit cap diagnostics wrong: errs=%d posts=%d drainPosted=%v", len(errs), len(p.posts), app.modalSync.drainPosted)
 		}
-		if app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 || app.modalSync.burstCapped || app.modalSync.burstWarned {
-			t.Fatalf("burst state did not reset after truncated runInternalCommit: %+v", app.modalSync)
+		if app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 ||
+			!app.modalSync.burstCapped || !app.modalSync.burstWarned || !app.modalSync.drainPosted {
+			t.Fatalf("burst latch must stay armed until async fallback after capped runInternalCommit: %+v", app.modalSync)
 		}
 
 		keepLooping = false
@@ -1538,9 +1544,11 @@ func TestWindowModalityPhaseDecouple_ExactSixteenStepBudgetAndPostCommitSelfLoop
 		for _, fn := range posts {
 			fn()
 		}
-		if app.modalSync.drainPosted || popOpen || win.rt.hasPendingModalSync() || win.rt.pendingModalDismiss {
-			t.Fatalf("async fallback failed to converge same-batch postCommit loop: posted=%v popOpen=%v q=%v pending=%v",
-				app.modalSync.drainPosted, popOpen, win.rt.hasPendingModalSync(), win.rt.pendingModalDismiss)
+		if app.modalSync.drainPosted || app.modalSync.burstCapped || app.modalSync.burstWarned ||
+			app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 ||
+			popOpen || win.rt.hasPendingModalSync() || win.rt.pendingModalDismiss {
+			t.Fatalf("async fallback failed to converge same-batch postCommit loop: sync=%+v popOpen=%v q=%v pending=%v",
+				app.modalSync, popOpen, win.rt.hasPendingModalSync(), win.rt.pendingModalDismiss)
 		}
 	})
 }
@@ -2253,10 +2261,10 @@ func TestWindowModalityPhaseDecouple_TruncatedPropagationAcrossSafeExitFrameBody
 		win.rt.discardQueuedPostCommit()
 
 		p.posts = nil
-		truncated := tpRT.drainPrioritySafeExitInterrupts()
-		if !truncated || trayDismisses != 1 || winDismisses != 1 || len(errs) != 1 || len(p.posts) != 1 {
-			t.Fatalf("safe-exit loop did not share single 16-step budget: trunc=%v trayDis=%d winDis=%d errs=%d posts=%d",
-				truncated, trayDismisses, winDismisses, len(errs), len(p.posts))
+		tpRT.drainPrioritySafeExitInterrupts()
+		if !app.modalBurstCapped() || trayDismisses != 1 || winDismisses != 1 || len(errs) != 1 || len(p.posts) != 1 {
+			t.Fatalf("safe-exit loop did not share single 16-step budget: capped=%v trayDis=%d winDis=%d errs=%d posts=%d",
+				app.modalBurstCapped(), trayDismisses, winDismisses, len(errs), len(p.posts))
 		}
 	})
 

@@ -1107,8 +1107,12 @@ func (a *App) reportError(err error) {
 func (a *App) Post(fn func()) { a.post(fn) }
 
 func (a *App) post(fn func()) {
+	a.tryPost(fn)
+}
+
+func (a *App) tryPost(fn func()) bool {
 	if fn == nil {
-		return
+		return false
 	}
 	if idleProbeEnabled {
 		idleProbeRecordPostWakeup()
@@ -1118,16 +1122,17 @@ func (a *App) post(fn func()) {
 			defer a.leaveUIThread(a.enterUIThread())
 			fn()
 		})
-		return
+		return true
 	}
 	a.mu.Lock()
 	if a.pumpClosed {
 		a.mu.Unlock()
-		return
+		return false
 	}
 	a.queue = append(a.queue, fn)
 	a.mu.Unlock()
 	a.wakePump()
+	return true
 }
 
 func (a *App) wakePump() {

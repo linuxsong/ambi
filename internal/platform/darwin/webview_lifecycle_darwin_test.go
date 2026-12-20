@@ -6,6 +6,7 @@ import (
 	"errors"
 	"image"
 	"runtime"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -279,12 +280,39 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 			t.Fatalf("CaptureHost did not short-circuit on inactive app: calls=%d queued=%d", capCalls, len(aCap.queue))
 		}
 
-		// 3. ClearWebsiteData settles exactly once across shutdown, dead entry, and late WebKit completion.
+		// 3. ClearWebsiteData settles asynchronously while the loop is running and
+		// shutting down, and falls back synchronously once the loop has stopped/died.
+		aRunShut := &app{running: true, shuttingDown: true}
+		var asyncErrs []error
+		aRunShut.ClearWebsiteData(func(err error) { asyncErrs = append(asyncErrs, err) })
+		if len(asyncErrs) != 0 || len(aRunShut.queue) != 1 {
+			t.Fatalf("ClearWebsiteData while running+shuttingDown ran synchronously: errs=%v queued=%d", asyncErrs, len(aRunShut.queue))
+		}
+		aRunShut.queue[0]()
+		aRunShut.shutdown()
+		if len(asyncErrs) != 1 || !errors.Is(asyncErrs[0], errWebHostClosed) || len(aRunShut.webDataClears) != 0 {
+			t.Fatalf("ClearWebsiteData async shutdown settlement: errs=%v remaining=%d", asyncErrs, len(aRunShut.webDataClears))
+		}
+
+		// If shutdown clears the queue before the posted closure drains,
+		// cancelAllWebDataClears still settles done exactly once.
+		aRunDrop := &app{running: true, shuttingDown: true}
+		var dropErrs []error
+		aRunDrop.ClearWebsiteData(func(err error) { dropErrs = append(dropErrs, err) })
+		if len(dropErrs) != 0 || len(aRunDrop.queue) != 1 {
+			t.Fatalf("ClearWebsiteData while running+shuttingDown did not enqueue: errs=%v queued=%d", dropErrs, len(aRunDrop.queue))
+		}
+		aRunDrop.shutdown()
+		if len(dropErrs) != 1 || !errors.Is(dropErrs[0], errWebHostClosed) || len(aRunDrop.webDataClears) != 0 {
+			t.Fatalf("ClearWebsiteData fallback after queue drop: errs=%v remaining=%d", dropErrs, len(aRunDrop.webDataClears))
+		}
+
+		// Once the loop is no longer running or is marked dead, settle synchronously so done is never lost.
 		a3 := &app{shuttingDown: true}
 		var errCalls []error
 		a3.ClearWebsiteData(func(err error) { errCalls = append(errCalls, err) })
 		if len(errCalls) != 1 || !errors.Is(errCalls[0], errWebHostClosed) || len(a3.queue) != 0 {
-			t.Fatalf("ClearWebsiteData while shuttingDown: calls=%v queued=%d", errCalls, len(a3.queue))
+			t.Fatalf("ClearWebsiteData while stopped+shuttingDown: calls=%v queued=%d", errCalls, len(a3.queue))
 		}
 		a3.shuttingDown = false
 		a3.dead.Store(true)
@@ -391,6 +419,98 @@ func TestInvokeForeignBlockNilAndZeroInvokeSafety(t *testing.T) {
 		webDecision(b1, false)
 		if len(gotArgs) != 3 || gotArgs[0] != 0x1234 || gotArgs[1] != 1 || gotArgs[2] != 0 {
 			t.Fatalf("1-arg invocations = %v, want [0x1234 1 0]", gotArgs)
+		}
+	})
+}
+
+var (
+	testResponderViewOnce  sync.Once
+	testResponderViewClass objc.Class
+	testResponderViewErr   error
+)
+
+func loadTestResponderViewClass() (objc.Class, error) {
+	testResponderViewOnce.Do(func() {
+		testResponderViewClass, testResponderViewErr = objc.RegisterClass(
+			"AmbiTestWebResponderView",
+			objc.GetClass("NSView"),
+			nil,
+			nil,
+			[]objc.MethodDef{
+				{Cmd: sel("acceptsFirstResponder"), Fn: func(objc.ID, objc.SEL) bool { return true }},
+				{Cmd: sel("stopLoading"), Fn: func(objc.ID, objc.SEL) {}},
+				{Cmd: sel("setNavigationDelegate:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
+				{Cmd: sel("setUIDelegate:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
+			},
+		)
+	})
+	return testResponderViewClass, testResponderViewErr
+}
+
+func TestWebViewDestroyRestoresFirstResponderAfterHostDetached(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+	onAnyMain(t, func() {
+		cls, err := loadTestResponderViewClass()
+		if err != nil {
+			t.Fatalf("register test responder view: %v", err)
+		}
+		var nsWin, contentView, container, hostView, childView objc.ID
+		withPool(func() {
+			send(class("NSApplication"), "sharedApplication")
+			rect := nsRect{Size: nsSize{W: 200, H: 120}}
+			nsWin = send(send(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:",
+				rect, uint64(styleTitled), uint64(backingBuffered), true)
+			send(nsWin, "setReleasedWhenClosed:", false)
+			contentView = send(send(objc.ID(cls), "alloc"), "initWithFrame:", rect)
+			send(nsWin, "setContentView:", contentView)
+
+			container = send(send(class("NSView"), "alloc"), "initWithFrame:", rect)
+			hostView = send(send(objc.ID(cls), "alloc"), "initWithFrame:", rect)
+			childView = send(send(objc.ID(cls), "alloc"), "initWithFrame:", rect)
+			send(hostView, "addSubview:", childView)
+			send(container, "addSubview:", hostView)
+			send(contentView, "addSubview:", container)
+			send(nsWin, "makeFirstResponder:", childView)
+		})
+		defer withPool(func() {
+			send(childView, "release")
+			send(nsWin, "setContentView:", objc.ID(0))
+			send(contentView, "release")
+			send(nsWin, "close")
+			send(nsWin, "release")
+		})
+
+		if got := send(nsWin, "firstResponder"); got != childView {
+			t.Fatalf("initial firstResponder = %#x, want childView %#x", got, childView)
+		}
+
+		a := &app{}
+		w := &window{
+			app:      a,
+			nsWindow: nsWin,
+			view:     contentView,
+			ready:    true,
+			webHosts: map[string]*webHost{},
+		}
+		h := &webHost{
+			w:         w,
+			container: container,
+			view:      hostView,
+			spec:      platform.HostSpec{ID: "web"},
+		}
+		w.webHosts["web"] = h
+		w.observedWebFocus = h
+
+		if err := w.HostCommand("web", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); err != nil {
+			t.Fatalf("HostCommand(Close) = %v", err)
+		}
+		if got := send(nsWin, "firstResponder"); got != contentView {
+			t.Fatalf("firstResponder after Close = %#x, want window contentView %#x", got, contentView)
+		}
+		if w.observedWebFocus != nil {
+			t.Fatalf("observedWebFocus still points to destroyed host: %p", w.observedWebFocus)
 		}
 	})
 }

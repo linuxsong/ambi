@@ -175,16 +175,31 @@ func (a *app) finishClearWebsiteData(req *webDataClearRequest) {
 	a.settleWebDataClear(req, err)
 }
 
+func (a *app) settleInactiveWebDataClear(done func(error)) {
+	if done == nil {
+		return
+	}
+	if a != nil && a.running && !a.dead.Load() {
+		req := a.startWebDataClear(done)
+		a.Post(func() {
+			a.settleWebDataClear(req, errWebHostClosed)
+		})
+		return
+	}
+	// Once the native run loop has stopped or been marked dead, posted
+	// callbacks can no longer drain; settle synchronously on the main thread
+	// as a fallback so callers waiting on done never hang.
+	if a != nil {
+		a.enterCallback()
+		defer a.leaveCallback()
+	}
+	done(errWebHostClosed)
+}
+
 func (a *app) ClearWebsiteData(done func(error)) {
 	assertMain("ClearWebsiteData")
 	if !a.webDataActive() {
-		if done != nil {
-			if a != nil {
-				a.enterCallback()
-				defer a.leaveCallback()
-			}
-			done(errWebHostClosed)
-		}
+		a.settleInactiveWebDataClear(done)
 		return
 	}
 	req := a.startWebDataClear(done)
@@ -249,8 +264,11 @@ func (h *webHost) destroy() {
 	if h == nil {
 		return
 	}
-	if h.w != nil && h.w.nsWindow != 0 && h.view != 0 && h.w.webResponder() == h {
+	if h.isFirstResponder() {
 		h.w.setWebResponder(h.w.view)
+	}
+	if h.w != nil && h.w.observedWebFocus == h {
+		h.w.observedWebFocus = nil
 	}
 	view, container := h.view, h.container
 	if container != 0 {

@@ -389,6 +389,35 @@ func TestSelectMetalAdapterSystemDefaultFallbackAndReleaseSymmetry(t *testing.T)
 		}
 	})
 
+	t.Run("FilteredEnumeratedDeviceDeduplicatesIdenticalSystemDefault", func(t *testing.T) {
+		var released []uintptr
+		var queueCalled bool
+		c0 := makeCand(350, 0x3500, "Apple M5 Pro", true, false)
+		// Independent +1 handle pointing to the same physical GPU already skipped by filter.
+		def := makeCand(351, 0x3500, "Apple M5 Pro", true, false)
+		sel, stage, err := selectMetalAdapter(parseAdapterFilter("software"), OpenOptions{}, metalAdapterOps{
+			enumerate:     func() []metalCandidate { return []metalCandidate{c0} },
+			systemDefault: func() (metalCandidate, bool) { return def, true },
+			createQueue: func(c metalCandidate) (uintptr, string, error) {
+				queueCalled = true
+				return 0x9004, "", nil
+			},
+			releaseDevice: func(h uintptr) { released = append(released, h) },
+		})
+		if queueCalled {
+			t.Fatal("createQueue must not be called for filter-rejected device")
+		}
+		if !errors.Is(err, webgpu.ErrNoAdapter) || stage != webgpu.StageAdapter {
+			t.Fatalf("got (stage=%v, err=%v), want StageAdapter + ErrNoAdapter", stage, err)
+		}
+		if len(sel.diags) != 1 || sel.diags[0].Status != "skipped" {
+			t.Fatalf("diags = %+v, want exactly 1 skipped entry (no duplicate for identical system default)", sel.diags)
+		}
+		if len(released) != 2 || released[0] != 351 || released[1] != 350 {
+			t.Fatalf("released = %v, want exact symmetric release of both refs [351, 350]", released)
+		}
+	})
+
 	t.Run("RetryBudgetExhaustedStopsBeforeSystemDefaultAndReleasesAll", func(t *testing.T) {
 		var released []uintptr
 		var defCalled bool

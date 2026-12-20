@@ -133,6 +133,7 @@ func TestMetalABISizesAndConversions(t *testing.T) {
 		reflect.TypeFor[mtlRegion](),
 		reflect.TypeFor[mtlScissorRect](),
 		reflect.TypeFor[mtlClearColor](),
+		reflect.TypeFor[metalABIScratch](),
 	} {
 		hasHostLayout := false
 		for f := range ty.Fields() {
@@ -273,6 +274,24 @@ func TestMetalABISizesAndConversions(t *testing.T) {
 	if first := *(*byte)(extPtr); first != 0 {
 		t.Fatalf("_Block_extended_layout[0] = %#x, want 0", first)
 	}
+
+	scratch, err := rt.allocABIScratch()
+	if err != nil {
+		t.Fatalf("allocABIScratch failed: %v", err)
+	}
+	if scratch.addr == 0 || scratch.ptr == nil {
+		t.Fatalf("allocABIScratch returned zero block: %+v", scratch)
+	}
+	if got := uintptr(unsafe.Pointer(&scratch.ptr.completionBlock)) - scratch.addr; got != unsafe.Offsetof(scratch.ptr.completionBlock) {
+		rt.freeABIScratch(&scratch)
+		t.Fatalf("completionBlock offset mismatch: got %d, want %d", got, unsafe.Offsetof(scratch.ptr.completionBlock))
+	}
+	rt.freeABIScratch(&scratch)
+	if scratch != (abiScratchBlock{}) {
+		t.Fatalf("freeABIScratch did not zero block: %+v", scratch)
+	}
+	// Double-free on a zeroed block must be a safe no-op.
+	rt.freeABIScratch(&scratch)
 }
 
 func TestEncoderTouchInlineCapAndSlowPath(t *testing.T) {

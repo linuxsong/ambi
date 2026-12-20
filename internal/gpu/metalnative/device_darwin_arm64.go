@@ -158,7 +158,7 @@ func (e *encoderRes) closeActivePassLocked(d *Device) {
 	}
 	e.activePass = nil
 	delete(d.handles, rp.id)
-	c := &d.abiScratch.caller
+	c := &d.ffi.caller
 	if rp.mtlEnc != 0 {
 		d.rt.msgVoidWith(c, rp.mtlEnc, d.rt.selEndEncoding)
 		d.rt.releaseWith(c, rp.mtlEnc)
@@ -439,20 +439,14 @@ type Device struct {
 	// Reusable encoding objects and cached render pass descriptor guarded by d.mu.
 	pool encodingPool
 
-	// Value-typed C ABI scratch storage guarded by d.mu so passing struct
-	// pointers into purego.SyscallN never escapes stack locals to the heap.
-	abiScratch struct {
-		caller          objcCaller
-		region          mtlRegion
-		scissor         mtlScissorRect
-		srcOrig         mtlOrigin
-		srcSize         mtlSize
-		dstOrig         mtlOrigin
-		completionBlock completionBlockLiteral
+	// Reusable FFI call argument buffer and C-heap ABI scratch guarded by d.mu.
+	ffi struct {
+		caller  objcCaller
+		scratch abiScratchBlock
 	}
 }
 
-func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, info webgpu.AdapterInfo, maxBuf uint64, maxInFlight int, rep *OpenReport) *Device {
+func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, scratch abiScratchBlock, info webgpu.AdapterInfo, maxBuf uint64, maxInFlight int, rep *OpenReport) *Device {
 	id := deviceRegistry.nextID.Add(1)
 	d := &Device{
 		rt:         rt,
@@ -468,6 +462,7 @@ func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, info webgpu.AdapterIn
 		nextSeq:    1,
 		closeCh:    make(chan struct{}),
 	}
+	d.ffi.scratch = scratch
 	d.inFlight.init(maxInFlight)
 	deviceRegistry.mu.Lock()
 	deviceRegistry.devices[id] = d
@@ -663,7 +658,7 @@ func (d *Device) deferReleaseLocked(obj uintptr, seq uint64) {
 		return
 	}
 	d.inFlight.mu.Unlock()
-	d.rt.releaseWith(&d.abiScratch.caller, obj)
+	d.rt.releaseWith(&d.ffi.caller, obj)
 }
 
 func (d *Device) flushDeferred(force bool) {
@@ -717,7 +712,7 @@ func (d *Device) releaseResourceLocked(v any) {
 		r.mtlPipe = 0
 	case *encoderRes:
 		r.closeActivePassLocked(d)
-		d.rt.releaseWith(&d.abiScratch.caller, r.mtlCmdBuf)
+		d.rt.releaseWith(&d.ffi.caller, r.mtlCmdBuf)
 		d.recycleEncoderLocked(r)
 	case *cmdBufRes:
 		d.deferReleaseLocked(r.mtlCmdBuf, r.lastSubmitSeq)
@@ -1060,11 +1055,12 @@ func (d *Device) finishCloseLocked() {
 		d.releaseResourceLocked(v)
 	}
 	d.flushDeferred(true)
-	d.rt.releaseWith(&d.abiScratch.caller, d.pool.passDesc.rpd)
+	d.rt.releaseWith(&d.ffi.caller, d.pool.passDesc.rpd)
 	d.pool = encodingPool{}
-	d.rt.release(d.queue)
-	d.rt.release(d.device)
+	d.rt.releaseWith(&d.ffi.caller, d.queue)
+	d.rt.releaseWith(&d.ffi.caller, d.device)
 	d.queue, d.device = 0, 0
+	d.rt.freeABIScratch(&d.ffi.scratch)
 	d.closeState.Store(uint32(deviceClosed))
 }
 

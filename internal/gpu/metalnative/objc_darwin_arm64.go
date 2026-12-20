@@ -110,7 +110,24 @@ type (
 		_                       structs.HostLayout
 		Red, Green, Blue, Alpha float64
 	}
+	// metalABIScratch groups pure-value C ABI structs allocated once on the C
+	// heap per Device so FFI calls pass C-heap uintptr offsets without ever
+	// converting Go-managed pointers into uintptr across purego.SyscallN.
+	metalABIScratch struct {
+		_               structs.HostLayout
+		region          mtlRegion
+		scissor         mtlScissorRect
+		srcOrig         mtlOrigin
+		srcSize         mtlSize
+		dstOrig         mtlOrigin
+		completionBlock completionBlockLiteral
+	}
 )
+
+type abiScratchBlock struct {
+	ptr  *metalABIScratch // C-heap allocation from libc malloc
+	addr uintptr          // C-heap base address; field addresses use addr + unsafe.Offsetof(...)
+}
 
 type mtlRuntime struct {
 	selRegisterName func(name string) uintptr
@@ -124,6 +141,7 @@ type mtlRuntime struct {
 	symBlockCopy                    uintptr
 	symBlockRelease                 uintptr
 	symMalloc                       uintptr
+	symFree                         uintptr
 	blockStackISA                   uintptr
 	completionInvoke                uintptr
 	completionDescPtr               uintptr
@@ -243,6 +261,7 @@ func initMetalRuntime() {
 		{libSystem, &mtlRT.symBlockCopy, "_Block_copy"},
 		{libSystem, &mtlRT.symBlockRelease, "_Block_release"},
 		{libSystem, &mtlRT.symMalloc, "malloc"},
+		{libSystem, &mtlRT.symFree, "free"},
 	} {
 		addr, derr := purego.Dlsym(s.lib, s.nm)
 		if derr != nil {
@@ -497,6 +516,35 @@ func (rt *mtlRuntime) cMalloc(size uintptr) unsafe.Pointer {
 	return *(*unsafe.Pointer)(unsafe.Pointer(&r1))
 }
 
+func (rt *mtlRuntime) cFreeAddr(addr uintptr) {
+	if addr == 0 || rt.symFree == 0 {
+		return
+	}
+	c := acquireObjcCaller()
+	c.call1(rt.symFree, addr)
+	releaseObjcCaller(c)
+}
+
+func (rt *mtlRuntime) allocABIScratch() (abiScratchBlock, error) {
+	c := acquireObjcCaller()
+	addr := c.call1(rt.symMalloc, unsafe.Sizeof(metalABIScratch{}))
+	releaseObjcCaller(c)
+	if addr == 0 {
+		return abiScratchBlock{}, errors.New("gpu: allocate Metal ABI scratch failed")
+	}
+	ptr := (*metalABIScratch)(*(*unsafe.Pointer)(unsafe.Pointer(&addr)))
+	*ptr = metalABIScratch{}
+	return abiScratchBlock{ptr: ptr, addr: addr}, nil
+}
+
+func (rt *mtlRuntime) freeABIScratch(s *abiScratchBlock) {
+	if s == nil || s.addr == 0 {
+		return
+	}
+	rt.cFreeAddr(s.addr)
+	*s = abiScratchBlock{}
+}
+
 func (rt *mtlRuntime) msgIDWith(c *objcCaller, obj, sel uintptr) uintptr {
 	return c.call2(rt.msgSend, obj, sel)
 }
@@ -605,19 +653,19 @@ func (rt *mtlRuntime) msgVoidPtrU64U64With(c *objcCaller, obj, sel, a uintptr, b
 }
 
 // Darwin arm64 passes composite structs >16 bytes (MTLScissorRect, MTLRegion,
-// MTLOrigin, MTLSize) indirectly via a read-only pointer in the argument slot.
-// Callers passing heap-resident scratch pointers must keep the owning object alive.
-func (rt *mtlRuntime) setScissorRectWith(c *objcCaller, enc uintptr, r *mtlScissorRect) {
+// MTLOrigin, MTLSize) indirectly via a pointer to a caller-owned copy. All
+// scratch structs live on the C heap inside abiScratchBlock so only C-heap
+// uintptr addresses cross purego.SyscallN.
+func (rt *mtlRuntime) setScissorRectWith(c *objcCaller, enc uintptr, s *abiScratchBlock) {
 	if rt.traceMsgSend != nil {
 		rt.traceMsgSend(rt.selSetScissorRect)
 	}
-	c.call3(rt.msgSend, enc, rt.selSetScissorRect, uintptr(unsafe.Pointer(r)))
-	runtime.KeepAlive(r)
+	c.call3(rt.msgSend, enc, rt.selSetScissorRect, s.addr+unsafe.Offsetof(s.ptr.scissor))
 }
 
-func (rt *mtlRuntime) replaceTextureRegion(tex uintptr, r *mtlRegion, bytes unsafe.Pointer, bpr uint64) {
+func (rt *mtlRuntime) replaceTextureRegion(tex uintptr, s *abiScratchBlock, bytes unsafe.Pointer, bpr uint64) {
 	_, _, _ = purego.SyscallN(rt.msgSend, tex, rt.selReplaceRegionMipBytesBPR,
-		uintptr(unsafe.Pointer(r)), 0, uintptr(bytes), uintptr(bpr))
+		s.addr+unsafe.Offsetof(s.ptr.region), 0, uintptr(bytes), uintptr(bpr))
 }
 
 func (rt *mtlRuntime) drawPrimitivesInstancedWith(c *objcCaller, enc uintptr, vStart, vCount, instCount, baseInst uint64) {
@@ -625,21 +673,16 @@ func (rt *mtlRuntime) drawPrimitivesInstancedWith(c *objcCaller, enc uintptr, vS
 		uintptr(mtlPrimitiveTypeTriangle), uintptr(vStart), uintptr(vCount), uintptr(instCount), uintptr(baseInst))
 }
 
-func (rt *mtlRuntime) copyTextureToTextureWith(c *objcCaller, blit, src uintptr, sOrig *mtlOrigin, sSize *mtlSize, dst uintptr, dOrig *mtlOrigin) {
+func (rt *mtlRuntime) copyTextureToTextureWith(c *objcCaller, blit, src uintptr, s *abiScratchBlock, dst uintptr) {
 	c.call11(rt.msgSend, blit, rt.selCopyFromTexToTex,
-		src, 0, 0, uintptr(unsafe.Pointer(sOrig)), uintptr(unsafe.Pointer(sSize)),
-		dst, 0, 0, uintptr(unsafe.Pointer(dOrig)))
-	runtime.KeepAlive(sOrig)
-	runtime.KeepAlive(sSize)
-	runtime.KeepAlive(dOrig)
+		src, 0, 0, s.addr+unsafe.Offsetof(s.ptr.srcOrig), s.addr+unsafe.Offsetof(s.ptr.srcSize),
+		dst, 0, 0, s.addr+unsafe.Offsetof(s.ptr.dstOrig))
 }
 
-func (rt *mtlRuntime) copyTextureToBufferWith(c *objcCaller, blit, src uintptr, sOrig *mtlOrigin, sSize *mtlSize, dst uintptr, dOff, dBPR uint64) {
+func (rt *mtlRuntime) copyTextureToBufferWith(c *objcCaller, blit, src uintptr, s *abiScratchBlock, dst uintptr, dOff, dBPR uint64) {
 	c.call11(rt.msgSend, blit, rt.selCopyFromTexToBuf,
-		src, 0, 0, uintptr(unsafe.Pointer(sOrig)), uintptr(unsafe.Pointer(sSize)),
+		src, 0, 0, s.addr+unsafe.Offsetof(s.ptr.srcOrig), s.addr+unsafe.Offsetof(s.ptr.srcSize),
 		dst, uintptr(dOff), uintptr(dBPR), 0)
-	runtime.KeepAlive(sOrig)
-	runtime.KeepAlive(sSize)
 }
 
 func (rt *mtlRuntime) msgU64(obj, sel uintptr) uint64 {
@@ -704,6 +747,9 @@ func (rt *mtlRuntime) retain(obj uintptr) uintptr {
 
 func (rt *mtlRuntime) releaseWith(c *objcCaller, obj uintptr) {
 	if obj != 0 {
+		if rt.traceMsgSend != nil {
+			rt.traceMsgSend(rt.selRelease)
+		}
 		c.call2(rt.msgSend, obj, rt.selRelease)
 	}
 }
@@ -711,6 +757,9 @@ func (rt *mtlRuntime) releaseWith(c *objcCaller, obj uintptr) {
 func (rt *mtlRuntime) release(obj uintptr) {
 	if obj == 0 {
 		return
+	}
+	if rt.traceMsgSend != nil {
+		rt.traceMsgSend(rt.selRelease)
 	}
 	c := acquireObjcCaller()
 	c.call2(rt.msgSend, obj, rt.selRelease)
@@ -724,6 +773,9 @@ func (rt *mtlRuntime) releaseBatch(objs []uintptr) {
 	c := acquireObjcCaller()
 	for _, obj := range objs {
 		if obj != 0 {
+			if rt.traceMsgSend != nil {
+				rt.traceMsgSend(rt.selRelease)
+			}
 			c.call2(rt.msgSend, obj, rt.selRelease)
 		}
 	}
@@ -785,11 +837,11 @@ func initCompletionBlockTemplate(rt *mtlRuntime) error {
 	return nil
 }
 
-func (rt *mtlRuntime) attachCompletionHandlerWith(c *objcCaller, cb uintptr, lit *completionBlockLiteral, devID, epoch, seq uint64) bool {
-	if cb == 0 || lit == nil || rt.symBlockCopy == 0 || rt.symBlockRelease == 0 || rt.selAddCompletedHandler == 0 {
+func (rt *mtlRuntime) attachCompletionHandlerWith(c *objcCaller, cb uintptr, s *abiScratchBlock, devID, epoch, seq uint64) bool {
+	if cb == 0 || s == nil || s.addr == 0 || rt.symBlockCopy == 0 || rt.symBlockRelease == 0 || rt.selAddCompletedHandler == 0 {
 		return false
 	}
-	*lit = completionBlockLiteral{
+	s.ptr.completionBlock = completionBlockLiteral{
 		isa:        rt.blockStackISA,
 		flags:      objcBlockHasSignature | objcBlockHasExtendedLayout,
 		invoke:     rt.completionInvoke,
@@ -798,8 +850,7 @@ func (rt *mtlRuntime) attachCompletionHandlerWith(c *objcCaller, cb uintptr, lit
 		epoch:      epoch,
 		seq:        seq,
 	}
-	copied := c.call1(rt.symBlockCopy, uintptr(unsafe.Pointer(lit)))
-	runtime.KeepAlive(lit)
+	copied := c.call1(rt.symBlockCopy, s.addr+unsafe.Offsetof(s.ptr.completionBlock))
 	if copied == 0 {
 		return false
 	}

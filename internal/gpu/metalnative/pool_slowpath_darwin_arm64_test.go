@@ -196,6 +196,10 @@ fragment float4 fs_alloc(VOut in [[stage_in]], texture2d<float> t [[texture(0)]]
 }
 
 func TestEncodingPoolCapAndOverflowSlowPath(t *testing.T) {
+	// Independent literal expectation so mutating production cap constants cannot cause a false green.
+	const wantPoolCap = 8
+	const totalConcurrent = 16
+
 	dev := openRequiredDevice(t)
 
 	tex := dev.CreateTexture(webgpu.TextureDescriptor{
@@ -213,57 +217,78 @@ func TestEncodingPoolCapAndOverflowSlowPath(t *testing.T) {
 		},
 	}
 
-	// Open cap+2 concurrent encoders and render passes to exercise both exact cap
-	// retention and cap+1 overflow discard paths for all three object pools.
-	const total = maxPooledEncodingObjs + 2
-	encs := make([]webgpu.CommandEncoder, total)
-	passes := make([]webgpu.RenderPassEncoder, total)
-	cmds := make([]webgpu.CommandBuffer, total)
+	// Open 16 concurrent encoders and render passes to exercise both cap (8)
+	// retention and overflow discard paths for all three object pools.
+	encs := make([]webgpu.CommandEncoder, totalConcurrent)
+	passes := make([]webgpu.RenderPassEncoder, totalConcurrent)
+	cmds := make([]webgpu.CommandBuffer, totalConcurrent)
 
-	for i := range total {
+	for i := range totalConcurrent {
 		encs[i] = dev.CreateCommandEncoder()
 		passes[i] = dev.BeginRenderPass(encs[i], passDesc)
 	}
-	for i := range total {
+	for i := range totalConcurrent {
 		dev.EndRenderPass(passes[i])
 	}
 	dev.mu.Lock()
-	if got := len(dev.pool.passes); got != maxPooledEncodingObjs {
+	if got := len(dev.pool.passes); got != wantPoolCap {
 		dev.mu.Unlock()
-		t.Fatalf("pooled render passes = %d, want capped at %d", got, maxPooledEncodingObjs)
+		t.Fatalf("pooled render passes = %d, want capped at %d", got, wantPoolCap)
 	}
 	dev.mu.Unlock()
 
-	for i := range total {
+	for i := range totalConcurrent {
 		cmds[i] = dev.Finish(encs[i])
 	}
-	for i := range total {
+	for i := range totalConcurrent {
 		dev.ReleaseCommandEncoder(encs[i])
 		dev.ReleaseCommandBuffer(cmds[i])
 	}
 	dev.mu.Lock()
-	if len(dev.pool.encoders) != maxPooledEncodingObjs || len(dev.pool.cmdBufs) != maxPooledEncodingObjs {
+	if len(dev.pool.encoders) != wantPoolCap || len(dev.pool.cmdBufs) != wantPoolCap {
 		gotEnc, gotCmd := len(dev.pool.encoders), len(dev.pool.cmdBufs)
 		dev.mu.Unlock()
-		t.Fatalf("pooled encoders=%d cmdBufs=%d, want both capped at %d", gotEnc, gotCmd, maxPooledEncodingObjs)
+		t.Fatalf("pooled encoders=%d cmdBufs=%d, want both capped at %d", gotEnc, gotCmd, wantPoolCap)
 	}
 	dev.mu.Unlock()
 
 	dev.ReleaseTextureView(view)
 	dev.ReleaseTexture(tex)
+
+	// Observe actual ObjC release calls on Close (cached passDesc.rpd + queue + device = 3).
+	origRT := dev.rt
+	rtCopy := *origRT
+	var closeReleases int
+	rtCopy.traceMsgSend = func(sel uintptr) {
+		if sel == origRT.selRelease {
+			closeReleases++
+		}
+	}
+	dev.rt = &rtCopy
 	dev.Close()
+	dev.rt = origRT
+
+	if closeReleases != 3 {
+		t.Fatalf("Close ObjC release count = %d, want 3 (cached passDesc + queue + device)", closeReleases)
+	}
 
 	dev.mu.Lock()
-	if len(dev.pool.encoders) != 0 || len(dev.pool.passes) != 0 || len(dev.pool.cmdBufs) != 0 || dev.pool.passDesc.rpd != 0 {
-		p := dev.pool
-		dev.mu.Unlock()
-		t.Fatalf("encoding pool not cleared on Close: enc=%d pass=%d cmd=%d rpd=%#x",
-			len(p.encoders), len(p.passes), len(p.cmdBufs), p.passDesc.rpd)
-	}
+	poolCleared := dev.pool.encoders == nil &&
+		dev.pool.passes == nil &&
+		dev.pool.cmdBufs == nil &&
+		dev.pool.passDesc == (passDescCache{})
+	scratchCleared := dev.ffi.scratch == (abiScratchBlock{})
 	dev.mu.Unlock()
+	if !poolCleared || !scratchCleared {
+		t.Fatalf("Close did not fully zero pool/scratch: poolCleared=%v scratchCleared=%v", poolCleared, scratchCleared)
+	}
 }
 
 func TestFinishInlineTouchedCapOverflowAndPoolReuse(t *testing.T) {
+	// Independent literal expectation so mutating production inlineTouchedCap cannot hide regressions.
+	const wantInlineCap = 64
+	const totalBuffers = 65 // 1 srcTex + 65 buffers = 66 distinct resources
+
 	dev := openDeviceWithInFlight(t, 2)
 	defer dev.Close()
 
@@ -274,9 +299,8 @@ func TestFinishInlineTouchedCapOverflowAndPoolReuse(t *testing.T) {
 	})
 	defer dev.ReleaseTexture(srcTex)
 
-	// One srcTex + (inlineTouchedCap-1) buffers = exact inlineTouchedCap (64);
-	// one more buffer reaches inlineTouchedCap+1 (65) to trigger heap-slice handoff.
-	bufs := make([]webgpu.Buffer, inlineTouchedCap+1)
+	// One srcTex + 63 buffers = exact 64; one more buffer reaches 65 to trigger heap-slice handoff.
+	bufs := make([]webgpu.Buffer, totalBuffers)
 	for i := range bufs {
 		bufs[i] = dev.CreateBuffer(webgpu.BufferDescriptor{
 			Usage: webgpu.BufferUsageCopyDestination,
@@ -302,13 +326,13 @@ func TestFinishInlineTouchedCapOverflowAndPoolReuse(t *testing.T) {
 	}
 
 	// Pass 1: exact cap (1 srcTex + 63 buffers = 64 touched entries) stays inline.
-	enc1, cb1 := encodeTouches(inlineTouchedCap - 1)
+	enc1, cb1 := encodeTouches(wantInlineCap - 1)
 	dev.mu.Lock()
 	encRes1 := dev.handles[uint64(enc1)].(*encoderRes)
 	cmdRes1 := dev.handles[uint64(cb1)].(*cmdBufRes)
-	if len(cmdRes1.touched) != inlineTouchedCap {
+	if len(cmdRes1.touched) != wantInlineCap {
 		dev.mu.Unlock()
-		t.Fatalf("cap pass touched=%d, want %d", len(cmdRes1.touched), inlineTouchedCap)
+		t.Fatalf("cap pass touched=%d, want %d", len(cmdRes1.touched), wantInlineCap)
 	}
 	if &cmdRes1.touched[0] != &cmdRes1.inlineTouched[0] {
 		dev.mu.Unlock()
@@ -327,13 +351,13 @@ func TestFinishInlineTouchedCapOverflowAndPoolReuse(t *testing.T) {
 
 	// Pass 2: cap+1 (1 srcTex + 64 buffers = 65 touched entries) spills to heap slice
 	// and transfers ownership without re-copying while reusing pooled objects.
-	enc2, cb2 := encodeTouches(inlineTouchedCap)
+	enc2, cb2 := encodeTouches(wantInlineCap)
 	dev.mu.Lock()
 	encRes2 := dev.handles[uint64(enc2)].(*encoderRes)
 	cmdRes2 := dev.handles[uint64(cb2)].(*cmdBufRes)
-	if len(cmdRes2.touched) != inlineTouchedCap+1 {
+	if len(cmdRes2.touched) != wantInlineCap+1 {
 		dev.mu.Unlock()
-		t.Fatalf("cap+1 pass touched=%d, want %d", len(cmdRes2.touched), inlineTouchedCap+1)
+		t.Fatalf("cap+1 pass touched=%d, want %d", len(cmdRes2.touched), wantInlineCap+1)
 	}
 	if &cmdRes2.touched[0] == &cmdRes2.inlineTouched[0] {
 		dev.mu.Unlock()
@@ -351,7 +375,7 @@ func TestFinishInlineTouchedCapOverflowAndPoolReuse(t *testing.T) {
 	dev.WaitIdle()
 
 	dev.mu.Lock()
-	for i := range inlineTouchedCap {
+	for i := range wantInlineCap {
 		if seq := dev.handles[uint64(bufs[i])].(*bufferRes).lastSubmitSeq; seq != 2 {
 			dev.mu.Unlock()
 			t.Fatalf("buffer[%d].lastSubmitSeq = %d, want 2", i, seq)

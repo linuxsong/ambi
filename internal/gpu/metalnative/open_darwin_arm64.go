@@ -160,9 +160,15 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 	if selErr != nil {
 		return finishErr(stage, selErr)
 	}
+	scratch, scratchErr := rt.allocABIScratch()
+	if scratchErr != nil {
+		rt.release(sel.queue)
+		rt.release(sel.candidate.handle)
+		return finishErr(webgpu.StageDevice, scratchErr)
+	}
 	selInfo := sel.candidate.info
 	rep.Selected = &selInfo
-	dev := newMetalDevice(rt, sel.candidate.handle, sel.queue, selInfo, sel.candidate.maxBufLen, maxInFlight, rep)
+	dev := newMetalDevice(rt, sel.candidate.handle, sel.queue, scratch, selInfo, sel.candidate.maxBufLen, maxInFlight, rep)
 	emitDiagnosticReport(rep)
 	return dev, rep, nil
 }

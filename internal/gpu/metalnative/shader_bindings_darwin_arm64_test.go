@@ -14,8 +14,9 @@ import (
 )
 
 type parsedMSLSlot struct {
-	kind  bindingKind
-	index uint32
+	paramName string
+	kind      bindingKind
+	index     uint32
 }
 
 type parsedMSLEntry struct {
@@ -27,7 +28,7 @@ type parsedMSLEntry struct {
 
 var (
 	mslEntryHeaderRE = regexp.MustCompile(`(?m)^(vertex|fragment)\s+[A-Za-z0-9_:]+\s+([A-Za-z0-9_]+)\s*\(([\s\S]*?)\)\s*\{`)
-	mslSlotAttrRE    = regexp.MustCompile(`\[\[(buffer|texture|sampler)\((\d+)\)\]\]`)
+	mslSlotAttrRE    = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s+\[\[(buffer|texture|sampler)\((\d+)\)\]\]`)
 	mslCornerArrayRE = regexp.MustCompile(`struct\s+type_6\s*\{\s*metal::float2\s+inner\[(\d+)\]\s*;\s*\}`)
 	mslCornerFuncRE  = regexp.MustCompile(`(?s)metal::float2\s+corner\s*\([^)]*\)\s*\{(.*?)\n\}`)
 )
@@ -52,12 +53,12 @@ func parseMSLEntryPoints(t *testing.T, src string) map[string]parsedMSLEntry {
 			hasStageIn: strings.Contains(params, "[[stage_in]]"),
 		}
 		for _, sm := range mslSlotAttrRE.FindAllStringSubmatch(params, -1) {
-			idx, err := strconv.ParseUint(sm[2], 10, 32)
+			idx, err := strconv.ParseUint(sm[3], 10, 32)
 			if err != nil {
-				t.Fatalf("entry %s: parse slot index %q: %v", name, sm[2], err)
+				t.Fatalf("entry %s: parse slot index %q: %v", name, sm[3], err)
 			}
 			var kind bindingKind
-			switch sm[1] {
+			switch sm[2] {
 			case "buffer":
 				kind = bindingBuffer
 			case "texture":
@@ -65,9 +66,13 @@ func parseMSLEntryPoints(t *testing.T, src string) map[string]parsedMSLEntry {
 			case "sampler":
 				kind = bindingSampler
 			default:
-				t.Fatalf("entry %s: unexpected attribute kind %q", name, sm[1])
+				t.Fatalf("entry %s: unexpected attribute kind %q", name, sm[2])
 			}
-			entry.slots = append(entry.slots, parsedMSLSlot{kind: kind, index: uint32(idx)})
+			entry.slots = append(entry.slots, parsedMSLSlot{
+				paramName: sm[1],
+				kind:      kind,
+				index:     uint32(idx),
+			})
 		}
 		if _, dup := entries[name]; dup {
 			t.Fatalf("duplicate MSL entry point %q", name)
@@ -104,14 +109,55 @@ func TestMSLBindingsMatchResolveAmbiBindings(t *testing.T) {
 		t.Fatalf("MSL fragment entries = %v, want %v", gotFragment, wantFragment)
 	}
 
-	pipelines := [][2]string{
-		{"vs_quad", "fs_quad"},
-		{"vs_shadow", "fs_shadow"},
-		{"vs_glyph", "fs_glyph"},
-		{"vs_grad_mask", "fs_grad_mask"},
-		{"vs_glyph", "fs_atlas"},
-		{"vs_image", "fs_image"},
-		{"vs_layer", "fs_layer"},
+	wantViewport := metalBindingTarget{
+		group: 0, binding: 0, kind: bindingBuffer, index: 0,
+		stages: webgpu.ShaderStageVertex, minSize: 16,
+		bufferType: webgpu.BufferBindingUniform,
+	}
+	wantMaskTex := metalBindingTarget{
+		group: 0, binding: 1, kind: bindingTexture, index: 0,
+		stages:        webgpu.ShaderStageFragment,
+		textureSample: webgpu.TextureSampleUnfilterableFloat,
+	}
+	wantGlyphTex := metalBindingTarget{
+		group: 1, binding: 0, kind: bindingTexture, index: 1,
+		stages:        webgpu.ShaderStageFragment,
+		textureSample: webgpu.TextureSampleUnfilterableFloat,
+	}
+	wantImageTex := metalBindingTarget{
+		group: 1, binding: 0, kind: bindingTexture, index: 1,
+		stages:        webgpu.ShaderStageFragment,
+		textureSample: webgpu.TextureSampleFloat,
+	}
+	wantImageSamp := metalBindingTarget{
+		group: 1, binding: 1, kind: bindingSampler, index: 0,
+		stages:      webgpu.ShaderStageFragment,
+		samplerType: webgpu.SamplerBindingFiltering,
+	}
+
+	type groupBindingKey struct {
+		group   uint32
+		binding uint32
+	}
+	wantParamNames := map[groupBindingKey]string{
+		{group: 0, binding: 0}: "viewport",
+		{group: 0, binding: 1}: "mask_tex",
+		{group: 1, binding: 0}: "tex",
+		{group: 1, binding: 1}: "samp",
+	}
+
+	pipelines := []struct {
+		vs   string
+		fs   string
+		want []metalBindingTarget
+	}{
+		{vs: "vs_quad", fs: "fs_quad", want: []metalBindingTarget{wantViewport, wantMaskTex}},
+		{vs: "vs_shadow", fs: "fs_shadow", want: []metalBindingTarget{wantViewport, wantMaskTex}},
+		{vs: "vs_glyph", fs: "fs_glyph", want: []metalBindingTarget{wantViewport, wantMaskTex, wantGlyphTex}},
+		{vs: "vs_grad_mask", fs: "fs_grad_mask", want: []metalBindingTarget{wantViewport, wantMaskTex, wantGlyphTex}},
+		{vs: "vs_glyph", fs: "fs_atlas", want: []metalBindingTarget{wantViewport, wantGlyphTex}},
+		{vs: "vs_image", fs: "fs_image", want: []metalBindingTarget{wantViewport, wantMaskTex, wantImageTex, wantImageSamp}},
+		{vs: "vs_layer", fs: "fs_layer", want: []metalBindingTarget{wantViewport, wantMaskTex, wantImageTex, wantImageSamp}},
 	}
 
 	type stageSlotKey struct {
@@ -120,8 +166,19 @@ func TestMSLBindingsMatchResolveAmbiBindings(t *testing.T) {
 		index uint32
 	}
 
-	for _, pair := range pipelines {
-		vsName, fsName := pair[0], pair[1]
+	sortTargets := func(in []metalBindingTarget) []metalBindingTarget {
+		out := slices.Clone(in)
+		slices.SortFunc(out, func(a, b metalBindingTarget) int {
+			if a.group != b.group {
+				return int(a.group) - int(b.group)
+			}
+			return int(a.binding) - int(b.binding)
+		})
+		return out
+	}
+
+	for _, tc := range pipelines {
+		vsName, fsName := tc.vs, tc.fs
 		t.Run(vsName+"_"+fsName, func(t *testing.T) {
 			vsEntry, ok := entries[vsName]
 			if !ok || vsEntry.stage != webgpu.ShaderStageVertex {
@@ -141,20 +198,20 @@ func TestMSLBindingsMatchResolveAmbiBindings(t *testing.T) {
 				}
 			}
 
-			mslSlots := make(map[stageSlotKey]bool)
+			mslSlots := make(map[stageSlotKey]string)
 			for _, s := range vsEntry.slots {
 				k := stageSlotKey{stage: webgpu.ShaderStageVertex, kind: s.kind, index: s.index}
-				if mslSlots[k] {
+				if _, dup := mslSlots[k]; dup {
 					t.Fatalf("%s has duplicate MSL slot %+v", vsName, k)
 				}
-				mslSlots[k] = true
+				mslSlots[k] = s.paramName
 			}
 			for _, s := range fsEntry.slots {
 				k := stageSlotKey{stage: webgpu.ShaderStageFragment, kind: s.kind, index: s.index}
-				if mslSlots[k] {
+				if _, dup := mslSlots[k]; dup {
 					t.Fatalf("%s has duplicate MSL slot %+v", fsName, k)
 				}
-				mslSlots[k] = true
+				mslSlots[k] = s.paramName
 			}
 
 			targets, ok := resolveAmbiBindings(vsName, fsName)
@@ -162,10 +219,21 @@ func TestMSLBindingsMatchResolveAmbiBindings(t *testing.T) {
 				t.Fatalf("resolveAmbiBindings(%q, %q) returned ok=false", vsName, fsName)
 			}
 
+			// Exact full-field golden comparison after canonical (group, binding) sorting.
+			gotSorted := sortTargets(targets)
+			wantSorted := sortTargets(tc.want)
+			if !slices.Equal(gotSorted, wantSorted) {
+				t.Fatalf("resolveAmbiBindings(%q, %q)\n got: %+v\nwant: %+v", vsName, fsName, gotSorted, wantSorted)
+			}
+
 			goSlots := make(map[stageSlotKey]bool)
 			for _, target := range targets {
 				if target.stages == 0 {
 					t.Fatalf("target %+v has empty stage visibility", target)
+				}
+				wantName, hasParamName := wantParamNames[groupBindingKey{group: target.group, binding: target.binding}]
+				if !hasParamName {
+					t.Fatalf("no expected MSL parameter name mapped for @group(%d) @binding(%d)", target.group, target.binding)
 				}
 				for _, st := range []webgpu.ShaderStage{webgpu.ShaderStageVertex, webgpu.ShaderStageFragment} {
 					if target.stages&st == 0 {
@@ -176,8 +244,13 @@ func TestMSLBindingsMatchResolveAmbiBindings(t *testing.T) {
 						t.Fatalf("resolveAmbiBindings(%q, %q) collides on Metal slot %+v", vsName, fsName, k)
 					}
 					goSlots[k] = true
-					if !mslSlots[k] {
+					gotParam, present := mslSlots[k]
+					if !present {
 						t.Fatalf("resolveAmbiBindings(%q, %q) declares slot %+v absent from shader_ambi.metal", vsName, fsName, k)
+					}
+					if gotParam != wantName {
+						t.Fatalf("(%s, %s) @group(%d) @binding(%d) mapped to MSL param %q, want %q",
+							vsName, fsName, target.group, target.binding, gotParam, wantName)
 					}
 				}
 			}

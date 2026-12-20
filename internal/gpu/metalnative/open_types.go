@@ -378,13 +378,13 @@ func releaseMetalCandidates(candidates []metalCandidate, keepIdx int, release fu
 	}
 }
 
-func candidateAlreadyTried(candidates []metalCandidate, tried []int, target metalCandidate) bool {
-	for _, idx := range tried {
-		if candidates[idx].sameDevice(target) {
-			return true
+func findSameCandidate(candidates []metalCandidate, target metalCandidate) int {
+	for i, c := range candidates {
+		if c.sameDevice(target) {
+			return i
 		}
 	}
-	return false
+	return -1
 }
 
 // selectMetalAdapter executes candidate enumeration, filtering, priority
@@ -455,25 +455,34 @@ func trySystemDefaultFallback(
 		return selectedMetalAdapter{}, false, nil
 	}
 
+	releaseDef := func() {
+		if ops.releaseDevice != nil && def.handle != 0 {
+			ops.releaseDevice(def.handle)
+		}
+	}
+
+	if matchIdx := findSameCandidate(candidates, def); matchIdx >= 0 {
+		if slices.Contains(tried, matchIdx) {
+			*diags = append(*diags, CandidateDiagnostic{
+				Info:   def.info,
+				Status: "skipped",
+				Reason: "system default matches already-failed enumerated device",
+				Stage:  webgpu.StageDevice,
+			})
+		}
+		// If the device was already skipped by the filter during enumeration,
+		// avoid duplicating its diagnostic entry while still releasing def.handle.
+		releaseDef()
+		return selectedMetalAdapter{}, false, nil
+	}
+
 	defDiag := CandidateDiagnostic{Info: def.info}
 	if reason := filterRejectReason(def.info, filter, opts); reason != "" {
 		defDiag.Status = "skipped"
 		defDiag.Reason = reason
 		defDiag.Stage = webgpu.StageAdapter
 		*diags = append(*diags, defDiag)
-		if ops.releaseDevice != nil && def.handle != 0 {
-			ops.releaseDevice(def.handle)
-		}
-		return selectedMetalAdapter{}, false, nil
-	}
-	if candidateAlreadyTried(candidates, tried, def) {
-		defDiag.Status = "skipped"
-		defDiag.Reason = "system default matches already-failed enumerated device"
-		defDiag.Stage = webgpu.StageDevice
-		*diags = append(*diags, defDiag)
-		if ops.releaseDevice != nil && def.handle != 0 {
-			ops.releaseDevice(def.handle)
-		}
+		releaseDef()
 		return selectedMetalAdapter{}, false, nil
 	}
 
@@ -494,8 +503,6 @@ func trySystemDefaultFallback(
 	defDiag.Reason = reason
 	defDiag.Stage = webgpu.StageDevice
 	*diags = append(*diags, defDiag)
-	if ops.releaseDevice != nil && def.handle != 0 {
-		ops.releaseDevice(def.handle)
-	}
+	releaseDef()
 	return selectedMetalAdapter{}, false, err
 }

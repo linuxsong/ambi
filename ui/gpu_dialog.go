@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"testing"
 	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -16,9 +15,15 @@ const (
 	maxFatalDialogSummaryChar = 500
 )
 
-// allowFatalDialogInTests lets unit tests opt into exercising the fatal dialog
-// policy branch while keeping all other go test invocations non-blocking.
-var allowFatalDialogInTests bool
+var (
+	// suppressGPUDialogInTests is set by package test init so go test runs stay
+	// non-blocking without importing testing in production code.
+	suppressGPUDialogInTests bool
+
+	// allowFatalDialogInTests lets unit tests opt into exercising the fatal dialog
+	// policy branch while keeping all other go test invocations non-blocking.
+	allowFatalDialogInTests bool
+)
 
 func fatalDialogBlockedByEnvOrTest() bool {
 	if os.Getenv(gpuErrorDialogEnv) == "0" {
@@ -27,7 +32,7 @@ func fatalDialogBlockedByEnvOrTest() bool {
 	if os.Getenv("AMBI_AGENT") != "" {
 		return true
 	}
-	if testing.Testing() && !allowFatalDialogInTests {
+	if suppressGPUDialogInTests && !allowFatalDialogInTests {
 		return true
 	}
 	return false

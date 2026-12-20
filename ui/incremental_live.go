@@ -203,6 +203,9 @@ func (w *windowRuntime) considerState(id string, st *elemState, gen uint64) {
 		w.metricCount(metricCommitStates, 1)
 	}
 	if st.seen != gen && w.states[id] == st && !st.hasReader() {
+		if st.styleWatch != nil {
+			w.clearCommittedStyleWatch(st, 0)
+		}
 		delete(w.states, id)
 	}
 }
@@ -273,6 +276,9 @@ func (w *windowRuntime) scanLiveness(gen uint64) {
 		case st.seen == gen:
 			l.prevStates = append(l.prevStates, seenState{id, st})
 		case !st.hasReader():
+			if st.styleWatch != nil {
+				w.clearCommittedStyleWatch(st, 0)
+			}
 			delete(w.states, id)
 		}
 	}

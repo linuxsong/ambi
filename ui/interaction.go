@@ -645,14 +645,14 @@ func (w *windowRuntime) clearCaptureState(id string) {
 		return
 	}
 	if st := w.states[id]; st != nil {
-		st.setPressed(false)
+		w.setStatePressed(id, st, false)
 		st.clearSliderDrag()
 	}
 }
 
 func (w *windowRuntime) unlockGestureMemory(id string, cancelState *elemState, u gestureUnlock, tok gestureToken) bool {
 	if st := w.states[id]; st != nil {
-		st.setPressed(false)
+		w.setStatePressed(id, st, false)
 		switch u.kind {
 		case unlockSlider, unlockRangeSlider:
 			if u.slider != nil && st.comp == u.slider {
@@ -662,7 +662,7 @@ func (w *windowRuntime) unlockGestureMemory(id string, cancelState *elemState, u
 			st.clearSliderDrag()
 		}
 	} else if cancelState != nil {
-		cancelState.setPressed(false)
+		w.setStatePressed(id, cancelState, false)
 		switch u.kind {
 		case unlockSlider, unlockRangeSlider:
 			if u.slider != nil && cancelState.comp == u.slider {
@@ -778,13 +778,13 @@ func (w *windowRuntime) retireDragInternal(preserveReleaseAnim, freezeLeave bool
 	if prev != "" {
 		d.over = ""
 		if st := w.states[prev]; st != nil {
-			st.setDragOver(false)
+			w.setStateDragOver(prev, st, false)
 		}
 	}
 	d.scroll, d.velocity = "", 0
 	if !d.external {
 		if st := w.states[d.src]; st != nil {
-			st.setDragging(false)
+			w.setStateDragging(d.src, st, false)
 			if st.anim != nil {
 				st.anim.opacity.init = false
 			}
@@ -810,7 +810,7 @@ func (w *windowRuntime) retireHoverInternal() []string {
 	}
 	for _, id := range chain {
 		if st := w.states[id]; st != nil {
-			st.setHovered(false)
+			w.setStateHovered(id, st, false)
 		}
 	}
 	w.interact.hover.chain = nil
@@ -1110,7 +1110,7 @@ func (w *windowRuntime) beginNormalUp() (id string, gs gestureState, needDirty b
 		}
 	}
 	if st := w.states[id]; st != nil {
-		st.setPressed(false)
+		w.setStatePressed(id, st, false)
 	}
 	if w.endSelectingInternal(id) {
 		needDirty = true

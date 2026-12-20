@@ -149,21 +149,21 @@ func menuBarItems(items []MenuItem, path string, depth int, seenRoles map[MenuIt
 	return out
 }
 
-func (w *windowRuntime) trackMenuBarFocus(id string) {
+func (w *windowRuntime) trackMenuBarFocus(old string, oldVisible bool, id string, nextFrame *frame) {
 	if !strings.HasPrefix(id, menuBarID+"/") {
 		if w.menuBarFocus != nil {
 			// A focus change can overtake a popup before it is presented,
 			// or move to a modal that just appeared.
-			if st := w.states[strings.TrimSuffix(w.focus, "/menu")]; st != nil && st.menu != nil {
+			if st := w.states[strings.TrimSuffix(old, "/menu")]; st != nil && st.menu != nil {
 				w.clearMenuPointerState(st.menu)
 				st.menu.open = false
 				st.menu.resetStack()
 			}
 			w.menuBarFocus = nil
 		}
-	} else if w.menuBarFocus == nil && w.presented != nil {
-		if n := w.presented.byID.get(id); n != nil && n.menuOpener == menuOpenerBarTitle {
-			w.menuBarFocus = &menuBarFocus{w.focus, w.focusVisible}
+	} else if w.menuBarFocus == nil && nextFrame != nil {
+		if n := nextFrame.byID.get(id); n != nil && n.menuOpener == menuOpenerBarTitle {
+			w.menuBarFocus = &menuBarFocus{old, oldVisible}
 		}
 	}
 }

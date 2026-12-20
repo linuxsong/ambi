@@ -44,6 +44,7 @@ var incrementalNotifyWrites = map[string]struct {
 	"runtime.go:state:elemState.hovered":                             {2, "Initializes newly created state from live hoverChain truth (D3569)."},
 	"runtime.go:state:elemState.pressed":                             {2, "Initializes newly created state from live capture truth (D3569)."},
 	"incremental_notify.go:setFocusID:windowRuntime.focus":           {1, "Setter: notifies the old and new focus."},
+	"frame_tx.go:restoreCandidateFocus:windowRuntime.focus":          {1, "Restores pre-candidate focus after a failed full build without polluting styleDirty."},
 	"incremental_notify.go:setTooltip:windowRuntime.tooltip":         {1, "Setter: notifies the old and new tooltip owner."},
 	"incremental_notify.go:markStale:viewBuildCache.stale":           {1, "The notification itself."},
 	"incremental_notify.go:dirtyView:viewEntry.dirty":                {1, "Setter: marks the view's build stale."},

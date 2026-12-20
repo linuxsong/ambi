@@ -275,18 +275,19 @@ func (f *frame) gridCellOf(n, stop *node) *node {
 
 // trackGridFocus records entry by pointer, programmatic focus or a platform
 // accessibility request so that the edited row stays built while scrolling.
-func (w *windowRuntime) trackGridFocus(old, next string) {
-	f := w.presented
-	if f == nil {
-		return
-	}
-	// Leaving the grid root also cancels a pending F2 on an unpublished cell.
-	for p := f.byID.get(old); p != nil; p = f.parent(p) {
-		if p.list != nil && p.list.grid != nil {
-			p.list.grid.state.editing = false
+func (w *windowRuntime) trackGridFocus(old, next string, prevFrame, nextFrame *frame) {
+	if prevFrame != nil {
+		// Leaving the grid root also cancels a pending F2 on an unpublished cell.
+		for p := prevFrame.byID.get(old); p != nil; p = prevFrame.parent(p) {
+			if p.list != nil && p.list.grid != nil {
+				p.list.grid.state.editing = false
+			}
 		}
 	}
-	n := f.byID.get(next)
+	if nextFrame == nil {
+		return
+	}
+	n := nextFrame.byID.get(next)
 	if n != nil && n.list != nil && n.list.grid != nil {
 		s := n.list.liveInput()
 		s.restoreGridFocus(w)
@@ -294,7 +295,7 @@ func (w *windowRuntime) trackGridFocus(old, next string) {
 			w.nodeContext(n).ScrollToIndex(s.id, i, ScrollOptions{})
 		}
 	}
-	for cell := f.gridCellOf(n, nil); cell != nil; cell = f.gridCellOf(f.parent(cell), nil) {
+	for cell := nextFrame.gridCellOf(n, nil); cell != nil; cell = nextFrame.gridCellOf(nextFrame.parent(cell), nil) {
 		// Keep every enclosing cell pinned while interacting with a nested grid.
 		st := cell.attrs.collection.grid.state
 		st.focusKey, st.focusIndex, st.editing = cell.gridItemKey(), cell.attrs.index, true

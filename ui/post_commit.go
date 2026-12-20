@@ -440,7 +440,7 @@ func (w *windowRuntime) withTempCancelState(id string, st *elemState, fn func())
 	installed := false
 	var installedGen uint64
 	if w.states[id] == nil {
-		st.setPressed(false)
+		w.setStatePressed(id, st, false)
 		w.states[id] = st
 		installed = true
 		if w.presented != nil {
@@ -451,6 +451,7 @@ func (w *windowRuntime) withTempCancelState(id string, st *elemState, fn func())
 		if installed && w.states[id] == st {
 			adopted := w.presented != nil && w.presented.gen != installedGen && w.presented.byID.get(id) != nil
 			if !adopted {
+				w.clearCommittedStyleWatch(st, 0)
 				delete(w.states, id)
 			}
 		}

@@ -923,7 +923,13 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 	var pendingMotion *motionStage
 	var buildPostCommit []postCommitEvent
 	var ip *interPassRecord
+	tx := w.acquireFrameTx()
+	w.frameTx = tx
 	defer func() {
+		w.frameTx = nil
+		if !tx.styleCommitPending {
+			tx.reset()
+		}
 		w.interPass = nil
 		if ip != nil {
 			ip.reset()
@@ -969,7 +975,9 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 						ip = w.acquireInterPass()
 					}
 					w.interPass = ip
+					ip.suppressExternal = true
 					w.trayPanel.handleFitResize(w.fitPanelWant)
+					ip.suppressExternal = false
 					w.interPass = nil
 				}
 				if w.closed {
@@ -1026,6 +1034,7 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 		return nil, err
 	}
 	f.gen = w.gen
+	tx.commitGen = f.gen
 	if len(buildPostCommit) > 0 {
 		f.buildPostCommit = buildPostCommit
 	}
@@ -1033,11 +1042,12 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 		pendingMotion.apply(w)
 		pendingMotion.reset(false, false)
 	}
-	w.pruneStyleDirty(w.styleFrameSeq)
 	w.finishSuccessInterPass(ip)
 	if w.verifyIncremental {
 		w.warnAnonymousChanges(f)
 	}
+	tx.focus.clearAddedDismiss()
+	tx.styleCommitPending = true
 	return f, nil
 }
 
@@ -1152,6 +1162,9 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	}
 	// Views reached later in this pass render in it (see invalidate).
 	w.passSeq++
+	if tx := w.activeFrameTx(); tx != nil {
+		tx.passCount++
+	}
 	w.building = true
 	defer func() {
 		w.building = false
@@ -1309,8 +1322,10 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		}
 		// Out of passes (for example lists nested in rows keep appearing):
 		// present this frame and build the remaining rows in the next one.
-		if final {
+		if final && b.relayout {
 			w.markDirty()
+		} else if final {
+			w.markFocusDirty()
 		}
 	}
 	if err := b.buildLayers(win, final); err != nil {
@@ -1343,7 +1358,11 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		if !final {
 			return nil, passRelayout, nil, b.buildPostCommit, nil
 		}
-		w.markDirty()
+		if b.relayout {
+			w.markDirty()
+		} else {
+			w.markFocusDirty()
+		}
 	}
 	if !final && w.sizeChanged(b.f.sizeWatch) {
 		// Report the sizes before painting and build again (OnSizeChange).
@@ -1899,7 +1918,7 @@ func (b *builder) buildFrameLowerable(e frameLowerable, parent *node, owner View
 	return n
 }
 
-func (b *builder) register(n *node, scope, id string) bool {
+func (b *builder) registerID(n *node, scope, id string) bool {
 	if id == "" {
 		if b.layoutAnchor != nil && n.up == b.layoutAnchor.slot {
 			b.bindKey(n, b.layerKey)
@@ -1923,6 +1942,24 @@ func (b *builder) register(n *node, scope, id string) bool {
 	}
 	b.ids[n.id] = n
 	return true
+}
+
+// register registers n's ID and clears any prior style watch for elements that
+// do not invoke registerStyleRead.
+func (b *builder) register(n *node, scope, id string) bool {
+	if !b.registerID(n, scope, id) {
+		return false
+	}
+	if n.id != "" {
+		b.w.markStyleWatchPendingClear(n.id)
+	}
+	return true
+}
+
+// registerStyleCapable registers n's ID for elements guaranteed to invoke
+// registerStyleRead before construction completes.
+func (b *builder) registerStyleCapable(n *node, scope, id string) bool {
+	return b.registerID(n, scope, id)
 }
 
 // buildStateFields describes the element state consumed by buildDiv before
@@ -2073,7 +2110,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 		buildFlags |= nodeDragIgnore
 	}
 	n := b.newNode(nodeBuild{kind: kindDiv, owner: owner, checked: -1, sourceDiv: src, buildFlags: buildFlags, sourceImage: imageAlternative, toolbarOverflowMore: isMore}, parent)
-	if !b.register(n, scope, d.id) || !b.attachRef(n, d.ref, scope) {
+	if !b.registerStyleCapable(n, scope, d.id) || !b.attachRef(n, d.ref, scope) {
 		return nil
 	}
 	b.setPrivate(n, d.private)
@@ -2845,7 +2882,7 @@ func (b *builder) buildText(e *TextElement, parent *node, owner View, scope stri
 
 func (b *builder) buildTextWith(e *TextElement, text string, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
 	n := b.newNode(nodeBuild{kind: kindText, owner: owner, checked: -1, text: text, spans: e.spans, disabled: disabled}, parent)
-	if !b.register(n, scope, e.id) || !b.attachRef(n, e.ref, scope) {
+	if !b.registerStyleCapable(n, scope, e.id) || !b.attachRef(n, e.ref, scope) {
 		return nil
 	}
 	b.setPrivate(n, e.private)

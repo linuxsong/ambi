@@ -404,7 +404,7 @@ func (w *windowRuntime) capturePress(n *node) gestureToken {
 		st = w.state(n.id)
 	}
 	if st != nil {
-		st.setPressed(true)
+		w.setStatePressed(n.id, st, true)
 	}
 	tok := w.interact.armCapture(n.id, w.interact.pointerPos, n.onDrag != nil)
 	if press {
@@ -423,7 +423,7 @@ func (w *windowRuntime) releasePress(endSelection bool) string {
 		w.endSelecting(id)
 	}
 	if st := w.states[id]; st != nil {
-		st.setPressed(false)
+		w.setStatePressed(id, st, false)
 	}
 	if n := w.presentedNode(id); n.pressStyle() {
 		w.markPaintState(id)
@@ -570,7 +570,7 @@ func (w *windowRuntime) setHoverChain(chain []string) {
 	left, entered := hoverChanges(old, next)
 	for _, id := range left {
 		if st := w.states[id]; st != nil {
-			st.setHovered(false)
+			w.setStateHovered(id, st, false)
 		}
 		w.scheduleHoverInvalidation(id)
 	}
@@ -581,7 +581,7 @@ func (w *windowRuntime) setHoverChain(chain []string) {
 			st = w.newHoverState(id)
 		}
 		if st != nil {
-			st.setHovered(true)
+			w.setStateHovered(id, st, true)
 		}
 		w.scheduleHoverInvalidation(id)
 	}

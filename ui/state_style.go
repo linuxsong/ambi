@@ -31,9 +31,10 @@ const (
 // the construction data of the node that registered the read: a presented
 // node with other construction data was not built with this registration.
 type styleWatch struct {
-	w  *windowRuntime
-	id string
-	nb *nodeBuild
+	w         *windowRuntime
+	nb        *nodeBuild // invariant: non-nil when installed; nb.id == full ID
+	gen       uint64
+	activeIdx int32 // -1 when not in w.activeStyleWatches
 }
 
 // restyleEntry is a style reader's style for its current state, resolved
@@ -56,12 +57,12 @@ func (b *builder) canWatchStyle() bool {
 // n is hidden or its style animates, which consume the state in the build.
 func (b *builder) registerStyleRead(n *node, st *elemState, reads stateFields, noShrink bool) {
 	if reads == 0 {
-		b.unwatchStyle(st)
+		b.unwatchStyle(n.id, st)
 		return
 	}
 	if n.hidden || n.style.set[0]&(sTransition|sLayoutAnim|sEnter|sExit) != 0 {
 		b.readState(n.id, reads)
-		b.unwatchStyle(st)
+		b.unwatchStyle(n.id, st)
 		return
 	}
 	b.watchStyle(n, st, reads, noShrink)
@@ -76,13 +77,18 @@ func (b *builder) watchStyle(n *node, st *elemState, reads stateFields, noShrink
 		r |= styleReadNoShrink
 	}
 	n.styleReads = r
-	if n.id == w.dropStyleWatch {
-		st.styleWatch = nil // test hook: a missed registration
-	} else {
-		if st.styleWatch == nil {
-			st.styleWatch = &styleWatch{w: w, id: n.id}
+	if tx := w.activeFrameTx(); tx != nil {
+		if n.id == w.dropStyleWatch {
+			tx.setPendingStyleWatch(n.id, st, nil) // test hook: a missed registration
+		} else {
+			tx.appendPendingStyleWatch(st, n.nodeBuild)
 		}
-		st.styleWatch.nb = n.nodeBuild
+	} else if w.styleWatchAllowed() {
+		if n.id == w.dropStyleWatch {
+			w.clearCommittedStyleWatch(st, 0)
+		} else {
+			w.setCommittedStyleWatch(st, n.nodeBuild, 0)
+		}
 	}
 	if p := w.verify; p != nil && !p.replaying {
 		// Marks the place of the node's style callbacks in its view's tape,
@@ -93,16 +99,14 @@ func (b *builder) watchStyle(n *node, st *elemState, reads stateFields, noShrink
 
 // unwatchStyle drops the style read registration of a state whose node was
 // built reading its states.
-func (b *builder) unwatchStyle(st *elemState) {
-	if st != nil && st.styleWatch != nil && !b.w.verifying() && !b.w.rechecking {
-		st.styleWatch = nil
-	}
+func (b *builder) unwatchStyle(id string, st *elemState) {
+	b.w.unwatchStyle(id, st)
 }
 
 // styleStateChanged marks id style-dirty. The caller requests the frame, as
 // for any state style change.
 func (w *windowRuntime) styleStateChanged(id string) {
-	if w.rechecking || w.verifying() || w.closed {
+	if !w.styleWatchAllowed() {
 		return
 	}
 	w.styleSeq++
@@ -156,6 +160,7 @@ func (w *windowRuntime) classifyRestyle(final bool) {
 	}
 	w.styleFrameSeq = w.styleSeq
 	clear(w.restyle)
+	w.consumeCandidateStyleDirty()
 	if final {
 		w.restyleOff = true
 	}
@@ -202,7 +207,7 @@ func (w *windowRuntime) classifyRestyle(final bool) {
 			continue
 		}
 		pn := p.byID.get(id)
-		if pn == nil || pn.styleReads == 0 || st.styleWatch == nil || st.styleWatch.nb != pn.nodeBuild {
+		if pn == nil || pn.styleReads == 0 || st.styleWatch == nil || st.styleWatch.nb != pn.nodeBuild || w.styleWatchSupersededInTx(id, pn.nodeBuild) {
 			st.staleReaders()
 			continue
 		}
@@ -386,9 +391,7 @@ func (b *builder) detachNodeBuild(n *node, old *nodeBuild) {
 	nb := *old
 	if nb.styleReads != 0 {
 		nb.styleReads |= styleReadCloned
-		if st := b.w.states[n.id]; st != nil && st.styleWatch != nil && st.styleWatch.nb == old {
-			st.styleWatch.nb = &nb
-		}
+		b.w.migrateStyleWatchOnDetach(n.id, old, &nb)
 	}
 	n.nodeBuild = &nb
 	b.remapThemeBoundary(n, old, n.nodeBuild)

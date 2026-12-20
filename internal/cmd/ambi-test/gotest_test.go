@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -969,5 +971,43 @@ func TestGoTestExclusiveFailuresAndSelfCheck(t *testing.T) {
 	}
 	if got := fixtureStamps(t, stamps); len(got) != 3 || got["small/TestSame"][0] < got["small/TestSlowPlain"][1] {
 		t.Errorf("stamps = %v", got)
+	}
+}
+
+func TestRunGoTestCommandWaitsOnExclusiveLockAndHonorsOwnerPID(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("requires file flock")
+	}
+	repo := initTestGitRepo(t)
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "exclusive.lock")
+	exLock, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "bench"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exLock.Release()
+
+	baseEnv := []string{
+		"HOME=" + dir,
+		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(dir, "none"),
+		"AMBI_TEST_STATE_DIR=" + filepath.Join(dir, "state"),
+		"AMBI_TEST_LOCK_FILE=" + lockPath,
+		"AMBI_TEST_LOCK_WAIT=0",
+		"AMBI_TEST_GO_SHARDS=1",
+	}
+	cfg, err := LoadConfig(DefaultManifest(), baseEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if rc := runGoTestCommand([]string{"./nonexistent"}, baseEnv, repo, cfg, &stdout, &stderr); rc != 1 || !strings.Contains(stderr.String(), "exclusive lock") {
+		t.Fatalf("blocked gotest = (rc=%d, err=%q), want rc=1 with exclusive lock message", rc, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	ownerEnv := append(slices.Clone(baseEnv), exclusiveOwnerPIDEnv+"="+strconv.Itoa(os.Getpid()))
+	if rc := runGoTestCommand([]string{"./nonexistent"}, ownerEnv, repo, cfg, &stdout, &stderr); strings.Contains(stderr.String(), "exclusive lock") {
+		t.Fatalf("owner-exempt gotest must bypass lock wait, rc=%d stderr=%q", rc, stderr.String())
 	}
 }

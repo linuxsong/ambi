@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -543,4 +545,128 @@ func TestExternalLockDirPreservesPermissionsAndDefaultPrivateLocksDown(t *testin
 		t.Fatalf("AcquireLock on uncreated nested external dir failed: %v", err)
 	}
 	nestedLock.Release()
+}
+
+func TestResolveRunnerLockWait(t *testing.T) {
+	dir := t.TempDir()
+	if got, err := resolveRunnerLockWait(nil); err != nil || got != 10*time.Minute {
+		t.Fatalf("nil cfg resolveRunnerLockWait = (%s, %v), want 10m", got, err)
+	}
+	load := func(extra ...string) (time.Duration, error) {
+		env := append([]string{
+			"HOME=" + dir,
+			"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(dir, "none"),
+		}, extra...)
+		cfg, err := LoadConfig(DefaultManifest(), env)
+		if err != nil {
+			return 0, err
+		}
+		return resolveRunnerLockWait(cfg)
+	}
+	if got, err := load(); err != nil || got != 10*time.Minute {
+		t.Fatalf("default = (%s, %v), want 10m", got, err)
+	}
+	if got, err := load("AMBI_TEST_BENCH_WAIT=6m"); err != nil || got != 6*time.Minute {
+		t.Fatalf("inherit bench wait = (%s, %v), want 6m", got, err)
+	}
+	if got, err := load("AMBI_TEST_BENCH_WAIT=6m", "AMBI_TEST_LOCK_WAIT=0"); err != nil || got != 0 {
+		t.Fatalf("override 0 = (%s, %v), want 0", got, err)
+	}
+	if got, err := load("AMBI_TEST_LOCK_WAIT=2m"); err != nil || got != 2*time.Minute {
+		t.Fatalf("override 2m = (%s, %v), want 2m", got, err)
+	}
+	if _, err := load("AMBI_TEST_BENCH_WAIT=bogus"); err == nil {
+		t.Fatal("expected error for invalid AMBI_TEST_BENCH_WAIT")
+	}
+	if _, err := load("AMBI_TEST_LOCK_WAIT=-5s"); err == nil {
+		t.Fatal("expected error for negative AMBI_TEST_LOCK_WAIT")
+	}
+}
+
+func TestWaitUntilExclusiveLockFreeWith(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("requires file flock")
+	}
+	dir := t.TempDir()
+
+	// 1. Absent lock file returns nil without creating the file.
+	absent := filepath.Join(dir, "absent.lock")
+	if err := waitUntilExclusiveLockFreeWith(context.Background(), absent, 0, 0, 10*time.Millisecond, nil, time.Now, nil); err != nil {
+		t.Fatalf("absent lock failed: %v", err)
+	}
+	if _, err := os.Stat(absent); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("waitUntilExclusiveLockFreeWith must not create lock file, stat err=%v", err)
+	}
+
+	// 2. Shared LOCK_SH does not block read-only probe.
+	shPath := filepath.Join(dir, "shared.lock")
+	shLock, err := AcquireLock(shPath, false, LockMeta{Step: "gui"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shLock.Release()
+	if err := waitUntilExclusiveLockFreeWith(context.Background(), shPath, 0, 0, 10*time.Millisecond, nil, time.Now, nil); err != nil {
+		t.Fatalf("LOCK_SH must not block read-only probe: %v", err)
+	}
+
+	// 3. Same-process LOCK_EX must NOT be exempted when ownerPID == 0, and MUST
+	// be exempted when ownerPID matches meta.PID.
+	exPath := filepath.Join(dir, "self.lock")
+	exLock, err := AcquireLock(exPath, true, LockMeta{PID: os.Getpid(), Step: "profile-overhead"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exLock.Release()
+	var buf syncBuffer
+	if err := waitUntilExclusiveLockFreeWith(context.Background(), exPath, 0, 0, 10*time.Millisecond, &buf, time.Now, nil); err == nil || !strings.Contains(err.Error(), "pid="+strconv.Itoa(os.Getpid())) {
+		t.Fatalf("ownerPID=0 must not exempt same-process LOCK_EX, got err=%v", err)
+	}
+	if err := waitUntilExclusiveLockFreeWith(context.Background(), exPath, os.Getpid(), 0, 10*time.Millisecond, &buf, time.Now, nil); err != nil {
+		t.Fatalf("matching ownerPID must exempt LOCK_EX, got err=%v", err)
+	}
+
+	// 4. Pre-cancelled context returns immediately at loop top.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := waitUntilExclusiveLockFreeWith(cancelledCtx, exPath, 0, time.Minute, time.Second, nil, time.Now, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled ctx err = %v, want context.Canceled", err)
+	}
+
+	// 5. Context cancellation wakes default timer sleep immediately without waiting pollInterval.
+	ctx, cancelLater := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		cancelLater()
+	}()
+	start := time.Now()
+	err = waitUntilExclusiveLockFreeWith(ctx, exPath, 0, time.Minute, 30*time.Second, &buf, time.Now, nil)
+	if !errors.Is(err, context.Canceled) || time.Since(start) > 2*time.Second {
+		t.Fatalf("cancelled wait = (%v, elapsed %s), want immediate context.Canceled", err, time.Since(start))
+	}
+
+	// 6. Wait timeout reports timeout error with holder metadata (deterministic fake clock + sleepFn).
+	var timeoutBuf syncBuffer
+	fakeNow := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	sleepCalls := 0
+	err = waitUntilExclusiveLockFreeWith(context.Background(), exPath, 0, 50*time.Millisecond, 20*time.Millisecond, &timeoutBuf, func() time.Time {
+		return fakeNow
+	}, func(_ context.Context, d time.Duration) error {
+		sleepCalls++
+		fakeNow = fakeNow.Add(d)
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "pid="+strconv.Itoa(os.Getpid())) || sleepCalls != 3 {
+		t.Fatalf("timeout = (err=%v, sleepCalls=%d), want timed out with holder pid and 3 sleeps", err, sleepCalls)
+	}
+
+	// 7. Release during wait unblocks and emits waiting progress.
+	relPath := filepath.Join(dir, "release.lock")
+	startLockHelperProcess(t, relPath, "bench", 150*time.Millisecond)
+	var waitBuf syncBuffer
+	if err := waitUntilExclusiveLockFreeWith(context.Background(), relPath, 0, 5*time.Second, 20*time.Millisecond, &waitBuf, time.Now, nil); err != nil {
+		t.Fatalf("wait for release failed: %v\n%s", err, waitBuf.String())
+	}
+	if !strings.Contains(waitBuf.String(), "lock: waiting for active lock") {
+		t.Fatalf("expected waiting progress log, got %q", waitBuf.String())
+	}
 }

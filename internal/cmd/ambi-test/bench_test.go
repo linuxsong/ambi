@@ -1855,3 +1855,103 @@ echo "mock benchstat"
 		t.Fatalf("expected wait log message in output:\n%s", out.String())
 	}
 }
+
+func TestRunBenchExclusiveLockReleaseLine(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("shell mock benchstat requires unix")
+	}
+	repo := initBenchTestGitRepo(t)
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	lockPath := filepath.Join(stateDir, "exclusive.lock")
+	csvBody := `goos: darwin
+,base,,cand,,,
+,sec/op,CI,sec/op,CI,vs base,P
+Demo-2,0.0010,2%,0.0010,2%,~,p=0.500 n=10
+
+,base,,cand,,,
+,B/op,CI,B/op,CI,vs base,P
+Demo-2,64,0%,64,0%,~,p=1.000 n=10
+
+,base,,cand,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+Demo-2,1,0%,1,0%,~,p=1.000 n=10
+`
+	csvFile := filepath.Join(tmp, "demo.csv")
+	if err := os.WriteFile(csvFile, []byte(csvBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mockBenchstat := filepath.Join(tmp, "mock-benchstat.sh")
+	script := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"csv\" ]; then\n    cat \"$MOCK_CSV_FILE\"\n    exit 0\n  fi\ndone\necho \"mock benchstat\"\n"
+	if err := os.WriteFile(mockBenchstat, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const releaseLine = "bench: exclusive lock released"
+	host := runtime.GOOS + "/" + runtime.GOARCH
+	runCase := func(t *testing.T, name, hosts string, heavyAfterLock bool) (int, string, string) {
+		t.Helper()
+		outDir := filepath.Join(tmp, "out-"+name)
+		cfg, err := LoadConfig(DefaultManifest(), []string{
+			"HOME=" + stateDir,
+			"PATH=" + os.Getenv("PATH"),
+			"MOCK_CSV_FILE=" + csvFile,
+			"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(stateDir, "none"),
+			"AMBI_TEST_STATE_DIR=" + stateDir,
+			"AMBI_TEST_LOCK_FILE=" + lockPath,
+			"AMBI_TEST_LOCK_WAIT=0",
+			"AMBI_TEST_BENCH_WAIT=0",
+			"AMBI_TEST_BENCH_HOSTS=" + hosts,
+			"AMBI_TEST_BENCH_GROUPS=demo",
+			"AMBI_TEST_BENCH_GROUP_demo=pkg 30x ^BenchmarkDemo$",
+			"AMBI_TEST_BENCH_ROUNDS=1",
+			"AMBI_TEST_BENCH_ALLOC_ROUNDS=1",
+			"AMBI_TEST_BENCH_FORCE=1",
+			"AMBI_TEST_BENCHSTAT=" + mockBenchstat,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		r, err := NewRunner(DefaultManifest(), cfg, repo, &out, &out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		heavyCalls := 0
+		r.BenchProbe = BenchHostProbe{
+			OnBattery:       func() (bool, error) { return false, nil },
+			LowPowerMode:    func() (bool, error) { return false, nil },
+			LoadAvg:         func() (float64, string, bool) { return 0.5, "0.50 0.50 0.50", true },
+			OtherBenchmarks: func(int) []string { return nil },
+			HeavyWorkloads: func(int) []string {
+				heavyCalls++
+				if heavyAfterLock && heavyCalls >= 2 {
+					return []string{"999 go test"}
+				}
+				return nil
+			},
+			Sleep: func(time.Duration) {},
+		}
+		rc := r.RunBench(repo, "HEAD", nil, outDir, &out)
+		reportBytes, _ := os.ReadFile(filepath.Join(outDir, "report.txt"))
+		return rc, out.String(), string(reportBytes)
+	}
+
+	// 1. Normal exclusive timing run emits the release line exactly once and never in report.txt.
+	rc, outStr, reportStr := runCase(t, "normal", host, false)
+	if rc != 0 || strings.Count(outStr, releaseLine) != 1 || strings.Contains(reportStr, releaseLine) {
+		t.Fatalf("normal: rc=%d count=%d reportHas=%v\n%s", rc, strings.Count(outStr, releaseLine), strings.Contains(reportStr, releaseLine), outStr)
+	}
+
+	// 2. Downgrade via swapToSharedLock emits the release line exactly once and never in report.txt.
+	rc, outStr, reportStr = runCase(t, "downgrade", host, true)
+	if rc != 2 || strings.Count(outStr, releaseLine) != 1 || strings.Contains(reportStr, releaseLine) {
+		t.Fatalf("downgrade: rc=%d count=%d reportHas=%v\n%s", rc, strings.Count(outStr, releaseLine), strings.Contains(reportStr, releaseLine), outStr)
+	}
+
+	// 3. Alloc-only run (LOCK_SH only) never emits the exclusive release line.
+	rc, outStr, reportStr = runCase(t, "alloc-only", "otheros/otherarch", false)
+	if rc != 2 || strings.Contains(outStr, releaseLine) || strings.Contains(reportStr, releaseLine) {
+		t.Fatalf("alloc-only: rc=%d count=%d\n%s", rc, strings.Count(outStr, releaseLine), outStr)
+	}
+}

@@ -71,6 +71,7 @@ func newExecTestRunner(t *testing.T, env ...string) *Runner {
 		"PATH=" + os.Getenv("PATH"),
 		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(home, "none"),
 		"AMBI_TEST_STATE_DIR=" + filepath.Join(home, "state"),
+		"AMBI_TEST_LOCK_FILE=" + filepath.Join(home, "exclusive.lock"),
 	}, env...))
 	if err != nil {
 		t.Fatal(err)
@@ -434,6 +435,7 @@ func TestRunnerInterruptedDailyLeavesNoState(t *testing.T) {
 		"HOME="+work,
 		"AMBI_TEST_LOCAL_CONFIG="+filepath.Join(work, "none"),
 		"AMBI_TEST_STATE_DIR="+stateDir,
+		"AMBI_TEST_LOCK_FILE="+filepath.Join(stateDir, "exclusive.lock"),
 		"AMBI_TEST_HELPER_ARGS=daily",
 		"AMBI_TEST_STEPS_DAILY=daily-status notify",
 		"AMBI_TEST_DAILY_REV=HEAD",
@@ -475,6 +477,7 @@ func TestRunnerKeepsRunningOnIgnoredSIGHUP(t *testing.T) {
 		"HOME="+work,
 		"AMBI_TEST_LOCAL_CONFIG="+filepath.Join(work, "none"),
 		"AMBI_TEST_STATE_DIR="+filepath.Join(work, "state"),
+		"AMBI_TEST_LOCK_FILE="+filepath.Join(work, "exclusive.lock"),
 		"AMBI_TEST_STEPS=notify",
 	)
 	pgid := p.waitPID(t, leaderPID)
@@ -492,5 +495,89 @@ func TestRunnerKeepsRunningOnIgnoredSIGHUP(t *testing.T) {
 	}
 	if code := p.signalAndWait(t, syscall.SIGINT); code != 130 {
 		t.Fatalf("runner exit = %d after SIGINT, want 130\n%s", code, p.out.String())
+	}
+}
+
+func TestLockStatusWaitSignalExitCode(t *testing.T) {
+	repo := initTestGitRepo(t)
+	work := t.TempDir()
+	lockPath := filepath.Join(work, "exclusive.lock")
+	exLock, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "bench"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exLock.Release()
+
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+		want int
+	}{
+		{"sigint", syscall.SIGINT, 130},
+		{"sigterm", syscall.SIGTERM, 143},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperRunCLI$")
+			cmd.Env = append(environWithoutAmbi(),
+				"AMBI_TEST_HELPER_REPO="+repo,
+				"HOME="+work,
+				"AMBI_TEST_LOCAL_CONFIG="+filepath.Join(work, "none"),
+				"AMBI_TEST_LOCK_FILE="+lockPath,
+				"AMBI_TEST_LOCK_WAIT=30s",
+				"AMBI_TEST_HELPER_ARGS=lock-status -wait",
+			)
+			stderrPipe, err := cmd.StderrPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stdout bytes.Buffer
+			cmd.Stdout = &stdout
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+			})
+			lineCh := make(chan string, 1)
+			go func() {
+				var buf [1024]byte
+				sent := false
+				for {
+					n, readErr := stderrPipe.Read(buf[:])
+					if n > 0 && !sent {
+						sent = true
+						lineCh <- string(buf[:n])
+					}
+					if readErr != nil {
+						if !sent {
+							lineCh <- ""
+						}
+						return
+					}
+				}
+			}()
+			select {
+			case got := <-lineCh:
+				if !strings.Contains(got, "lock: waiting for active lock") {
+					t.Fatalf("unexpected stderr before signal: %q", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("lock-status -wait did not emit waiting log")
+			}
+			start := time.Now()
+			if err := cmd.Process.Signal(tc.sig); err != nil {
+				t.Fatal(err)
+			}
+			err = cmd.Wait()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != tc.want {
+				t.Fatalf("exit err = %v, want exit code %d (stdout=%q)", err, tc.want, stdout.String())
+			}
+			if time.Since(start) > 2*time.Second {
+				t.Fatalf("signal exit took %s, expected prompt cancellation", time.Since(start))
+			}
+		})
 	}
 }

@@ -1,5 +1,3 @@
-//go:build ambi_metrics
-
 package gpu
 
 import (
@@ -7,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/gpu/webgputest"
@@ -227,4 +226,51 @@ func TestSurfacePrepareAcquireLifecycle(t *testing.T) {
 			t.Fatal("SurfaceTarget with distinct pointer Binders should not compare equal")
 		}
 	})
+}
+
+func TestSurfaceAcquireStallThreshold(t *testing.T) {
+	dev := webgputest.New()
+	ctx, err := NewContext(dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+
+	surf, err := ctx.NewSurface(platform.SurfaceTarget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer surf.Close()
+	if err := surf.Configure(64, 64); err != nil {
+		t.Fatal(err)
+	}
+
+	surf.SetAcquireStallThreshold(time.Nanosecond)
+	surf.recordAcquireDuration(time.Nanosecond)
+	if surf.AcquireStalled() {
+		t.Fatal("acquire duration equal to threshold must not be flagged stalled")
+	}
+	surf.recordAcquireDuration(time.Nanosecond)
+	if !surf.AcquireStalled() {
+		t.Fatal("cumulative acquire duration above threshold must be flagged stalled")
+	}
+
+	// Render clears prior stalled flag and consumes the one-shot threshold.
+	surf.SetAcquireStallThreshold(time.Second)
+	if err := surf.Render(&scene.Scene{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if surf.AcquireStalled() {
+		t.Fatal("fast Render below threshold must not report stalled")
+	}
+	if surf.acquireStallThreshold != 0 {
+		t.Fatalf("acquireStallThreshold leaked after Render: %v", surf.acquireStallThreshold)
+	}
+
+	// Negative threshold clamps to zero (disabled).
+	surf.SetAcquireStallThreshold(-time.Millisecond)
+	surf.recordAcquireDuration(time.Second)
+	if surf.AcquireStalled() {
+		t.Fatal("disabled threshold must never report stalled")
+	}
 }

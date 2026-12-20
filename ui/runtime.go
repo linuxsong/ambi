@@ -198,6 +198,7 @@ type windowRuntime struct {
 	scrollbarFlashesGen    uint64          // generation of the last frame that consumed scrollbarFlashes
 	accessibleText         *fieldTextCache // allocated only on an accessibility text query
 	lastTextInput          textInputSyncState
+	killSeq                uint64    // monotonic sequence guarding consecutive kills in this window
 	keyCapture             bool      // the platform delivers every key (SetKeyCapture)
 	typed                  typeahead // letters typed to jump in the focused list or select
 	onCloseRequest         func(cx *Cx) bool
@@ -229,6 +230,7 @@ type windowRuntime struct {
 	preFullScreenState        WindowState
 	pendingInitialState       WindowState
 	placement                 string
+	env                       *windowEnvValues
 	onGeometryChange          func(*Cx)
 	onActiveChange            func(*Cx)
 	geometryDirty             bool
@@ -258,6 +260,7 @@ type windowRuntime struct {
 	display        platform.FrameInfo // the platform's latest prediction with a Target
 	frameTime      time.Time          // clock of the frame being produced, or of the last one
 	frameFixed     bool               // a frame is being produced: frameTime is its clock
+	frameSched     frameScheduler
 	frameCallbacks frameCallbackQueue
 
 	waiters              []*waiter
@@ -303,6 +306,7 @@ type windowRuntime struct {
 	menuByKey              bool   // a context menu is being opened by the keyboard or an Agent
 	menuAfterIME           string // menu ID waiting for composition to end
 	menuBarFocus           *menuBarFocus
+	menuAim                menuAimRuntime
 	builtinTextMenus       []string // opener IDs with an open built-in selectable text menu; nil when idle
 	builtinTextMenusSynced bool     // buildPass verification clone copied builtinTextMenus
 
@@ -463,6 +467,7 @@ func newWindowRuntime(app *App, id string, opts WindowOptions, root View) *windo
 			}
 		}
 	}
+	w.env = newWindowEnvValues(app)
 	w.handle = &Window{rt: w}
 	w.needsFrame = true
 	return w
@@ -689,6 +694,7 @@ func (w *windowRuntime) abortInputDispatch(scope inputDispatchScope) {
 	if scope.outer {
 		w.inputHitLocked = false
 		w.clearDeferredSafeExitState()
+		w.app.maybeSchedulePendingDisplayRefresh()
 	} else {
 		w.inputHitLocked = scope.prevLocked
 	}
@@ -709,6 +715,7 @@ func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
 		if w.inputExitPhase == inputExitIdle && !w.closed && len(w.waiters) > 0 {
 			w.resolveWaiters()
 		}
+		w.app.maybeSchedulePendingDisplayRefresh()
 	} else if w.inProduceFrame() {
 		w.inputHitLocked = scope.prevLocked
 	}
@@ -981,6 +988,7 @@ func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen, outer
 	} else if p := w.trayPanel; p != nil {
 		p.pendingClose = nil
 	}
+	w.app.maybeSchedulePendingDisplayRefresh()
 }
 
 func (w *windowRuntime) finishProduceFrame(outerActive bool) {
@@ -1004,6 +1012,7 @@ func (w *windowRuntime) finishProduceFrame(outerActive bool) {
 		if len(w.waiters) > 0 {
 			w.resolveWaiters()
 		}
+		w.app.maybeSchedulePendingDisplayRefresh()
 		return
 	}
 	if !w.inInputDispatch() && w.commitPhase == phaseIdle && !w.building {
@@ -1013,6 +1022,7 @@ func (w *windowRuntime) finishProduceFrame(outerActive bool) {
 			w.resolveWaiters()
 		}
 	}
+	w.app.maybeSchedulePendingDisplayRefresh()
 }
 
 func (w *windowRuntime) settleFrameExitEffects() {
@@ -1292,7 +1302,7 @@ func (w *windowRuntime) submitPresentedFrame(f *frame, submit, first, ownFrame b
 	}
 	var timing *gpu.RenderTiming
 	sub := w.submission(f)
-	sub.ownFrame = ownFrame
+	sub.setFlag(submitOwnFrame, ownFrame)
 	sub.signal = signal
 	if frameMetricsEnabled && measure {
 		if async {
@@ -1301,14 +1311,23 @@ func (w *windowRuntime) submitPresentedFrame(f *frame, submit, first, ownFrame b
 			timing = w.metricRenderTiming()
 		}
 	}
+	if w.trayPanel == nil {
+		w.frameSched.noteSubmitSeq(sub.submitSeq)
+		if sub.trackFeedback() {
+			w.frameSched.recordSubmit(sub.submitSeq, f.gen, sub.target, w.wallNow(), w.display.Interval, sub.syncResize())
+		}
+	}
 	accepted := w.app.executor.submit(sub, timing)
+	if !accepted && w.trayPanel == nil && sub.trackFeedback() {
+		w.frameSched.cancelSubmit(sub.submitSeq)
+	}
 	if frameMetricsEnabled && measure {
 		if !accepted {
 			w.metricSubmissionRejected()
 		}
 		w.metricFrameEnd()
 	}
-	if accepted && sub.syncResize && async {
+	if accepted && sub.syncResize() && async {
 		w.app.executor.waitSyncResize(w, f.gen, w.syncResizeTimeout())
 	}
 }
@@ -1327,6 +1346,7 @@ func (a *App) shutdown() {
 		return
 	}
 	a.inShutdown = true
+	a.stopDisplayWatching()
 	a.pendingActivations.clear()
 	a.stopImages()
 	a.stopIcons()
@@ -1586,6 +1606,9 @@ func (w *windowRuntime) abortCommitBatch(saved commitBatchFrame) {
 		} else {
 			w.needsFrame = false
 		}
+	}
+	if saved.prevPhase == phaseIdle {
+		w.app.maybeSchedulePendingDisplayRefresh()
 	}
 }
 
@@ -2069,6 +2092,7 @@ func (w *windowRuntime) finishCommittedFrame(f *frame, prevPhase uint8) {
 	if prevPhase != phaseIdle {
 		return
 	}
+	w.app.maybeSchedulePendingDisplayRefresh()
 	if !w.inInputDispatch() && !w.inProduceFrame() && !w.building && !w.closed && w.hasPendingSafeExitWork() {
 		w.runInputSafeExit()
 		return

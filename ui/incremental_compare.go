@@ -82,6 +82,11 @@ func compareFrames(got, want *frame) error {
 		if got.tabIndicators[a.nodeBuild] != want.tabIndicators[b.nodeBuild] || a.decoration != b.decoration {
 			return fmt.Errorf("ui: incremental verification: %s.decoration: differs", path)
 		}
+		if got.tabReorders != nil || want.tabReorders != nil {
+			if !got.tabReorders[a.nodeBuild].equalValues(want.tabReorders[b.nodeBuild]) {
+				return fmt.Errorf("ui: incremental verification: %s.tabReorder: differs", path)
+			}
+		}
 		if got.tablePins != nil || want.tablePins != nil {
 			if !got.tablePins[a.nodeBuild].equalValues(want.tablePins[b.nodeBuild]) {
 				return fmt.Errorf("ui: incremental verification: %s.tablePin: differs", path)
@@ -128,6 +133,7 @@ func compareFrames(got, want *frame) error {
 			{"hoverStyle", a.hoverStyle(), b.hoverStyle()},
 			{"hoverFullFrame", a.hoverFullFrame(), b.hoverFullFrame()},
 			{"pressStyle", a.pressStyle(), b.pressStyle()},
+			{"dragIgnore", a.dragIgnore(), b.dragIgnore()},
 			{"controlGroup", a.controlGroup, b.controlGroup}, {"menuOpener", a.menuOpener, b.menuOpener},
 			{"radioFlags", a.radioFlags(), b.radioFlags()},
 			{"roving", a.rovingMode(), b.rovingMode()},

@@ -6,6 +6,7 @@ import (
 	"net"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -217,7 +218,7 @@ func TestReviewPanickingRenderIsRetried(t *testing.T) {
 func TestReviewTypedNilChildren(t *testing.T) {
 	v := newView(func(cx *Cx) Element {
 		var menu *AnchoredElement
-		var sel *SelectElement
+		var sel *SelectElement[string]
 		var img *ImageElement
 		var list *ListElement[int]
 		return Div().Child(menu, sel, img, list, Text("ok").ID("t"))
@@ -391,7 +392,9 @@ func TestReviewScrollbarDoesNotStealLayerClicks(t *testing.T) {
 	sel := 0
 	v := newView(func(cx *Cx) Element {
 		col := Div().ID("scroll").Column().Width(200).Height(250).OverflowYScroll().
-			Child(Select("s", options, sel).WidthFull().OnChange(func(cx *Cx, i int) { sel = i }))
+			Child(SelectStrings("s", options).SelectedKey(options[sel]).WidthFull().OnSelect(func(cx *Cx, _ string, item string) {
+				sel = slices.Index(options, item)
+			}))
 		for i := 0; i < 20; i++ {
 			col.Child(Div().Height(40).Shrink(0))
 		}
@@ -403,7 +406,9 @@ func TestReviewScrollbarDoesNotStealLayerClicks(t *testing.T) {
 	}
 	var opt, track Rect
 	h.do(func() {
-		opt = h.w.presented.windowBounds(h.w.presented.byID.get("scroll/s/options/opt2"))
+		opts := h.w.presented.byID.get("scroll/s/options")
+		rows := opts.children[0].children
+		opt = h.w.presented.windowBounds(rows[2])
 		track, _ = h.w.presented.windowScrollbar(h.w.presented.byID.get("scroll"))
 	})
 	p := Point{opt.X + opt.Width - 3, opt.Y + opt.Height/2}
@@ -662,19 +667,30 @@ func TestAgentReplyDuringAnimation(t *testing.T) {
 }
 
 func TestSelectKeyboard(t *testing.T) {
+	opts := []string{"a", "b", "c"}
 	sel := 0
 	v := newView(func(cx *Cx) Element {
-		return Div().Child(Select("s", []string{"a", "b", "c"}, sel).OnChange(func(cx *Cx, i int) { sel = i }))
+		return Div().Child(SelectStrings("s", opts).SelectedKey(opts[sel]).OnSelect(func(cx *Cx, _ string, item string) {
+			sel = slices.Index(opts, item)
+		}))
 	})
 	h := headless(t, v)
 	h.Focus("s")
-	h.Press("down")
-	h.Press("down")
-	h.Press("down") // stays at the last option
-	if sel != 2 {
-		t.Fatalf("sel = %d", sel)
+	h.Press("down") // opens popup and highlights "b" without committing
+	if sel != 0 || h.Find("s").Expanded == nil || !*h.Find("s").Expanded {
+		t.Fatalf("first down: sel=%d expanded=%v", sel, h.Find("s").Expanded)
 	}
-	h.Press("up")
+	h.Press("down") // highlights "c"
+	h.Press("down") // stays at the last option
+	if sel != 0 {
+		t.Fatalf("navigation must not commit while open: sel=%d", sel)
+	}
+	h.Press("enter")
+	if sel != 2 {
+		t.Fatalf("enter sel = %d, want 2", sel)
+	}
+	h.Press("up") // opens popup and highlights "b"
+	h.Press("enter")
 	if sel != 1 || h.Find("s").Value != "b" {
 		t.Fatalf("sel = %d value %q", sel, h.Find("s").Value)
 	}

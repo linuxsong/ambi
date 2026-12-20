@@ -1,5 +1,3 @@
-//go:build ambi_metrics
-
 package darwin
 
 import (

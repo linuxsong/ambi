@@ -146,8 +146,12 @@ func (b *Budget) Render(cx *ui.Cx) ui.Element {
 // submit. amount is attached to the amount field.
 func (b *Budget) formView(cx *ui.Cx, id string, f *Form, amount *ui.Ref, submit *ui.Action, verb string) ui.Element {
 	th := cx.Theme()
-	cats := ui.Select("category", Categories, f.Category).Width(130).Label("Category").
-		OnChange(func(cx *ui.Cx, i int) { f.Category = i })
+	cats := ui.SelectStrings("category", Categories).SelectedKey(Categories[f.Category]).Width(130).Label("Category").
+		OnSelect(func(cx *ui.Cx, _ string, item string) {
+			if i := slices.Index(Categories, item); i >= 0 {
+				f.Category = i
+			}
+		})
 	form := ui.Div().ID(id).Column().Gap(6).
 		Child(ui.Div().Row().Gap(8).AlignItems(ui.Center).
 			Child(ui.TextField("amount", f.Amount).OnChange(func(_ *ui.Cx, s string) { f.Amount = s }).Placeholder("0.00").Width(100).Label("Amount").Action(submit).
@@ -165,8 +169,8 @@ func (b *Budget) formView(cx *ui.Cx, id string, f *Form, amount *ui.Ref, submit 
 func (b *Budget) toolbar(cx *ui.Cx) ui.Element {
 	sel := max(0, indexOf(filterOptions, b.filter))
 	return ui.Div().Row().Gap(8).AlignItems(ui.Center).
-		Child(ui.Select("filter", filterOptions, sel).Width(130).Label("Category filter").
-			OnChange(func(cx *ui.Cx, i int) { _ = b.setFilter(cx, filterOptions[i]) })).
+		Child(ui.SelectStrings("filter", filterOptions).SelectedKey(filterOptions[sel]).Width(130).Label("Category filter").
+			OnSelect(func(cx *ui.Cx, _ string, item string) { _ = b.setFilter(cx, item) })).
 		Child(ui.TextField("search", b.search).OnChange(func(_ *ui.Cx, s string) { b.search = s }).Placeholder("Search notes").Grow(1).Label("Search").
 			Ref(&b.searchField))
 }

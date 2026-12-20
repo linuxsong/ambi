@@ -352,6 +352,10 @@ type GlyphKey struct {
 	// pixel. The renderer derives it from Glyph.X with SnapGlyphX and
 	// ignores the value in Glyph.Key, so producers leave it 0.
 	SubX uint8
+	// Tone is the foreground luminance bucket (0..3) derived from Glyph.Color
+	// when the rasterizer implements GlyphToneBucketizer and reports true;
+	// producers leave it 0.
+	Tone uint8
 }
 
 // SubpixelPhases is the number of horizontal glyph positions per pixel that
@@ -388,6 +392,13 @@ type Glyph struct {
 // glyphs are skipped.
 type GlyphRasterizer interface {
 	RasterizeGlyph(key GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool)
+}
+
+// GlyphToneBucketizer is optionally implemented by GlyphRasterizer values
+// that apply foreground-luminance-aware pre-blending to linear coverage masks
+// for specific faces.
+type GlyphToneBucketizer interface {
+	GlyphToneBuckets(face uint32) bool
 }
 
 // CmdKind identifies an entry of the ordered command list.

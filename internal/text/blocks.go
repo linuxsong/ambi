@@ -394,6 +394,23 @@ func (blk *block) lineTop(li int) float32 {
 	return float32(blk.top + blk.p.Lines[li].top)
 }
 
+// lineOwnsSoftEnd reports whether byte offset lines[li].End with affinity a
+// belongs to line li rather than falling through to li+1 at a soft wrap.
+func lineOwnsSoftEnd(lines []Line, li int, a Affinity) bool {
+	l := &lines[li]
+	return li == len(lines)-1 || lines[li+1].Start > l.End || (a == AffinityBefore && l.CaretXAffinity(l.End, a) != l.CaretXAffinity(l.End, AffinityAfter))
+}
+
+// softWrapLineEnd returns the trailing-most caret position belonging to soft-
+// wrapped line l (paragraph-relative), avoiding l.End which LineOf assigns to
+// the following visual line.
+func (b *Blocks) softWrapLineEnd(blk *block, l *Line) (int, Affinity) {
+	if i, a, ok := l.MoveVisual(l.End, AffinityAfter, l.RightToLeft); ok && i != l.End {
+		return i, a
+	}
+	return max(l.Start, PrevGrapheme(b.s, l.End+blk.start)-blk.start), AffinityStrong
+}
+
 // LineOf returns the line holding the caret at byte offset i with
 // affinity a: line line of paragraph k. At a soft wrap the caret goes to
 // the next line unless it is attached to the character before and drawn
@@ -412,8 +429,7 @@ func (b *Blocks) LineOf(i int, a Affinity) (k, line int, virtual bool) {
 		if i < l.Start {
 			return k, max(0, li-1), false
 		}
-		last := li == len(lines)-1
-		if i < l.End || (i == l.End && (last || lines[li+1].Start > i || a == AffinityBefore && l.CaretXAffinity(i, a) != l.CaretXAffinity(i, AffinityAfter))) {
+		if i < l.End || (i == l.End && lineOwnsSoftEnd(lines, li, a)) {
 			return k, li, false
 		}
 	}
@@ -474,6 +490,13 @@ func (b *Blocks) IndexAt(x, y float32, shift func(*Line) float32) (int, Affinity
 // the first line and to its end below the last.
 func (b *Blocks) Vertical(i int, a Affinity, dir int, shift func(*Line) float32) (int, Affinity) {
 	x, _ := b.Caret(i, a, shift)
+	return b.VerticalAt(i, a, dir, x, shift)
+}
+
+// VerticalAt moves the caret at byte offset i with affinity a by dir lines
+// toward the preserved horizontal target x (physical px): to the start of the
+// text above the first line and to its end below the last.
+func (b *Blocks) VerticalAt(i int, a Affinity, dir int, x float32, shift func(*Line) float32) (int, Affinity) {
 	k, li, virtual := b.LineOf(i, a)
 	if virtual {
 		li = len(b.paras[k].p.Lines)
@@ -488,6 +511,9 @@ func (b *Blocks) Vertical(i int, a Affinity, dir int, shift func(*Line) float32)
 	blk := &b.paras[k]
 	l := &blk.p.Lines[li]
 	j, aff := l.IndexAtX(x - shiftOf(shift, l))
+	if j == l.End && l.End > l.Start && !lineOwnsSoftEnd(blk.p.Lines, li, aff) {
+		j, aff = b.softWrapLineEnd(blk, l)
+	}
 	return j + blk.start, aff
 }
 
@@ -556,10 +582,8 @@ func (b *Blocks) CrossLine(k, line int, right bool) (int, Affinity, bool) {
 	// At a soft wrap the end of the previous line is the start of this
 	// one, where the caret is drawn on this line: step back over the
 	// grapheme at the previous line's end edge instead.
-	if i, a, ok := prev.MoveVisual(prev.End, AffinityAfter, prev.RightToLeft); ok && i+pb.start != start {
-		return i + pb.start, a, true
-	}
-	return PrevGrapheme(b.s, start), AffinityStrong, true
+	i, a := b.softWrapLineEnd(pb, prev)
+	return i + pb.start, a, true
 }
 
 // BlockLine is a line of a Blocks: line Index of paragraph Paragraph,

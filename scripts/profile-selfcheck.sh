@@ -20,7 +20,7 @@ rounds=${1:-10}
 work=$(mktemp -d "${TMPDIR:-/tmp}/ambi-profile-check.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-forbidden='ui\.\(\*profileSession\)|ui\.processStartTime|ui\.processInitTime|ui\.filetimeToTime|ui\.startupTimeline|ui\.firstFrameStartupMetrics|ui\.noteRunEnter|ui\.\(\*startupTimeline\)|ui\.\(\*App\)\.profile(Window|AttachStartup|Ready|FirstWindowStart|FirstWindowEnd|ImageDecode)|ui\.\(\*windowRuntime\)\.profileFirstSubmit|ui\.captureFirstFrameMetrics|ui\.anchorProcessStart|ui\.appendStartupInfo|ui\.frameMetrics|ui\.\(\*windowRuntime\)\.metric|ui\.(\(\*renderMetricsReceipt\)|renderMetricsReceipt)\.presentTime|ui\.idleProbe|uibridge\.(RegisterIdleProbe|IdleProbe|RegisterViewBuilds|viewBuildsFunc)|gpu\.\(\*Surface\)\.RenderMeasured|gpu\.traceRenderPhase|runtime/pprof\.|runtime/trace\.\(\*FlightRecorder\)|runtime/metrics\.Read|darwin\.\(\*presentSlotPool\)|darwin\.\(\*layerBinder\)|darwin\.ensureMetalLayerSlots|darwin\.metalMediaClock|wayland\.\(\*presentBinder\)|gpu\.\(\*Surface\)\.SetNextFrame|gpu\.\(\*Surface\)\.markPresentationPresented|gpu\.\(\*Surface\)\.takePresentationGuard|gpu\.\(\*renderPresentationGuard\)|gpu\.cancelPresentationBinding|ui\.nextPresentationSubmitID|ui\.metricBeginSurfaceFrame|ui\.metricEndSurfaceFrame|ui\.\(\*wgpuSurface\)\.SetNextFrame|ui\.renderMetricsSubmit\.|ui\.\(\*renderMetricsSubmit\)\.|ui\.renderMetricsReceipt\.|ui\.\(\*renderMetricsReceipt\)\.|ui\.\(\*inputMetrics\)|ui\.(appendInputMetrics|earlierInput|sinceInput|pointerInputDiscrete)|ui\.\(\*platformHandler\)\.NoteInputTime|ui\.\(\*windowRuntime\)\.(beginInput|keyInputDiscrete)|ui\.\(\*metricsState\)\.foldInput|platform\.(EventTimeFromAge|MillisAge|MillisEventTime)|darwin\.eventTime|linuxdesktop\.MonotonicEventTime|runlooptrace\.|darwin\.\(\*app\)\.traceRunLoop'
+forbidden='ui\.\(\*profileSession\)|ui\.processStartTime|ui\.processInitTime|ui\.filetimeToTime|ui\.startupTimeline|ui\.firstFrameStartupMetrics|ui\.noteRunEnter|ui\.\(\*startupTimeline\)|ui\.\(\*App\)\.profile(Window|AttachStartup|Ready|FirstWindowStart|FirstWindowEnd|ImageDecode)|ui\.\(\*windowRuntime\)\.profileFirstSubmit|ui\.captureFirstFrameMetrics|ui\.anchorProcessStart|ui\.appendStartupInfo|ui\.frameMetrics|ui\.nextMetricsSubmitID|ui\.\(\*windowRuntime\)\.metric|ui\.(\(\*renderMetricsReceipt\)|renderMetricsReceipt)\.presentTime|ui\.idleProbe|uibridge\.(RegisterIdleProbe|IdleProbe|RegisterViewBuilds|viewBuildsFunc)|gpu\.\(\*Surface\)\.RenderMeasured|gpu\.traceRenderPhase|runtime/pprof\.|runtime/trace\.\(\*FlightRecorder\)|runtime/metrics\.Read|darwin\.presentProbe|darwin\.\(\*presentProbeState\)|darwin\.initPresentProbe|darwin\.finishPresentProbe|darwin\.pinDiagnosticScreen|ui\.metricBeginSurfaceFrame|ui\.metricEndSurfaceFrame|ui\.renderMetricsSubmit\.|ui\.\(\*renderMetricsSubmit\)\.|ui\.renderMetricsReceipt\.|ui\.\(\*renderMetricsReceipt\)\.|ui\.\(\*inputMetrics\)|ui\.(appendInputMetrics|earlierInput|sinceInput|pointerInputDiscrete)|ui\.\(\*platformHandler\)\.NoteInputTime|ui\.\(\*windowRuntime\)\.(beginInput|keyInputDiscrete)|ui\.\(\*metricsState\)\.foldInput|platform\.(EventTimeFromAge|MillisAge|MillisEventTime)|darwin\.eventTime|linuxdesktop\.MonotonicEventTime|runlooptrace\.|darwin\.\(\*app\)\.traceRunLoop'
 go build -o "$work/hello.default" ./examples/hello
 go build -tags ambi_metrics -o "$work/hello.metrics" ./examples/hello
 go tool nm "$work/hello.default" >"$work/default.nm"
@@ -45,19 +45,23 @@ if ! grep -qE 'ui\.appendInputMetrics' "$work/metrics.nm"; then
   echo "profile-selfcheck: the ambi_metrics build has no input latency columns" >&2
   exit 1
 fi
-for sym in 'ui\.nextPresentationSubmitID' 'gpu\.\(\*renderPresentationGuard\)\.'; do
-  if ! grep -qE "$sym" "$work/metrics.nm"; then
-    echo "profile-selfcheck: the ambi_metrics build lacks presentation feedback symbol ($sym)" >&2
-    exit 1
-  fi
+for nm_file in "$work/default.nm" "$work/metrics.nm"; do
+  for sym in 'ui\.nextPresentationSubmitSeq' 'gpu\.\(\*renderPresentationGuard\)\.'; do
+    if ! grep -qE "$sym" "$nm_file"; then
+      echo "profile-selfcheck: $(basename "$nm_file") lacks presentation feedback symbol ($sym)" >&2
+      exit 1
+    fi
+  done
 done
 case "$(uname -s)" in
   Darwin)
-    for sym in 'darwin\.\(\*presentSlotPool\)' 'darwin\.\(\*layerBinder\)' 'darwin\.ensureMetalLayerSlots' 'darwin\.metalMediaClock'; do
-      if ! grep -qE "$sym" "$work/metrics.nm"; then
-        echo "profile-selfcheck: the ambi_metrics build lacks native presentation feedback symbol ($sym)" >&2
-        exit 1
-      fi
+    for nm_file in "$work/default.nm" "$work/metrics.nm"; do
+      for sym in 'darwin\.\(\*presentSlotPool\)' 'darwin\.\(\*layerBinder\)' 'darwin\.ensureMetalLayerSlots' 'darwin\.metalMediaClock'; do
+        if ! grep -qE "$sym" "$nm_file"; then
+          echo "profile-selfcheck: $(basename "$nm_file") lacks native presentation feedback symbol ($sym)" >&2
+          exit 1
+        fi
+      done
     done
     if [[ $(uname -m) == arm64 ]] && ! grep -qE 'runlooptrace\.InterceptSendEvent' "$work/metrics.nm"; then
       echo "profile-selfcheck: the ambi_metrics build has no run loop trace (D3523)" >&2
@@ -65,12 +69,14 @@ case "$(uname -s)" in
     fi
     ;;
   Linux)
-    if grep -qE 'wayland\.\(\*Platform\)' "$work/metrics.nm"; then
-      if ! grep -qE 'wayland\.\(\*presentBinder\)' "$work/metrics.nm"; then
-        echo "profile-selfcheck: the ambi_metrics build lacks wayland.(*presentBinder)" >&2
-        exit 1
+    for nm_file in "$work/default.nm" "$work/metrics.nm"; do
+      if grep -qE 'wayland\.\(\*Platform\)' "$nm_file"; then
+        if ! grep -qE 'wayland\.\(\*presentBinder\)' "$nm_file"; then
+          echo "profile-selfcheck: $(basename "$nm_file") lacks wayland.(*presentBinder)" >&2
+          exit 1
+        fi
       fi
-    fi
+    done
     ;;
 esac
 echo "profile-selfcheck: symbols ok"

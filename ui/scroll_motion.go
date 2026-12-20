@@ -21,6 +21,7 @@ type scrollMotion struct {
 	settled      *scrollSettlement
 	smooth       bool
 	keyboard     bool
+	center       bool
 	started      bool
 	bottom       bool
 	dormant      bool // already at its part of a nested reveal
@@ -466,7 +467,7 @@ func (r *scrollResolution) accept(c scrollCommand, order int) {
 		return
 	}
 	m := scrollMotion{command: order + 1, kind: c.kind, y: c.y, smooth: c.options.Smooth, keyboard: c.keyboard,
-		caretValue: c.caretValue}
+		center: c.center, caretValue: c.caretValue}
 	if c.kind == scrollCommandReveal {
 		m.reveal, m.leaf = n.id, n.slot
 	} else if c.kind == scrollCommandIndex {
@@ -605,11 +606,16 @@ func (r *scrollResolution) goal(n *node, m *scrollMotion, from Point) (Point, bo
 		}
 	case scrollCommandCaret:
 		top, height := b.areaCaretLine(n, b.areaEdit(n))
-		preferred := from.Y
-		if m.keyboard {
-			preferred = m.y
+		vpH := n.viewport(b.scale).Height
+		if m.center {
+			goal.Y = top + height/2 - vpH/2
+		} else {
+			preferred := from.Y
+			if m.keyboard {
+				preferred = m.y
+			}
+			goal.Y = revealScrollAxis(preferred, vpH, top, top+height)
 		}
-		goal.Y = revealScrollAxis(preferred, n.viewport(b.scale).Height, top, top+height)
 	case scrollCommandIndex:
 		// Keep the intended alignment while the row is already revealed
 		// at that destination. Choosing a new destination at each in-flight

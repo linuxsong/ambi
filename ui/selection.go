@@ -104,7 +104,7 @@ func modelIndexOf(n int, keyAt func(int) string, model any, key string, hint int
 	if hint >= 0 && hint < n && keyAt(hint) == key {
 		return hint
 	}
-	if km, ok := model.(keyedVersionModel); ok {
+	if km, ok := model.(keyedIndexModel); ok {
 		if i := km.indexByRowKey(key, hint); i >= 0 && i < n && keyAt(i) == key {
 			return i
 		}
@@ -168,8 +168,44 @@ func (s *listSpec) indexOf(key string, hint int) int {
 	return modelIndexOf(s.n, s.key, s.model, key, hint)
 }
 
+func (s *listSpec) popupOwnerID() string {
+	if s == nil || s.popup == nil {
+		return ""
+	}
+	return s.popup.ownerID
+}
+
+func (s *listSpec) activeDescendantRow() (int, bool) {
+	if s == nil || s.popup == nil || !s.popup.hasActiveRow {
+		return -1, false
+	}
+	return s.popup.activeRow, true
+}
+
+func (s *listSpec) isRowDisabled(i int) bool {
+	return s != nil && s.popup != nil && s.popup.isDisabled != nil && i >= 0 && i < s.n && s.popup.isDisabled(i)
+}
+
+func (s *listSpec) rowNodeID(i int, key string) string {
+	if s != nil && s.popup != nil && s.popup.rowID != nil {
+		return s.popup.rowID(i, key)
+	}
+	return key
+}
+
+func (s *listSpec) keyFromRowID(rowID string) string {
+	if s != nil && s.popup != nil && s.popup.resolveRowID != nil {
+		return s.popup.resolveRowID(rowID)
+	}
+	return rowID
+}
+
 func (s *listSpec) isHeaderRow(i int) bool {
 	return s.isHeader != nil && i >= 0 && i < s.n && s.isHeader(i)
+}
+
+func (s *listSpec) isSelectableRow(i int) bool {
+	return i >= 0 && i < s.n && !s.isHeaderRow(i) && !s.isRowDisabled(i)
 }
 
 func (s *listSpec) count() int {
@@ -188,6 +224,15 @@ func (s *listSpec) itemIndex(i int) int {
 	}
 	if s.isHeader(i) {
 		return -1
+	}
+	if pm, ok := s.model.(precomputedSectionModel); ok {
+		if _, prefix := pm.sectionCounts(); i < len(prefix) {
+			return int(prefix[i])
+		}
+	}
+	if s.popup != nil && s.popup.sectionCache != nil && s.popup.sectionCache.valid &&
+		s.popup.sectionCache.n == s.n && i < len(s.popup.sectionCache.prefix) {
+		return int(s.popup.sectionCache.prefix[i])
 	}
 	idx := 0
 	for j := range i {
@@ -266,10 +311,33 @@ func (s *listSpec) cursor() int {
 	return cur
 }
 
+// commitRowSelect is the single selection exit for pointer clicks, Agent
+// select/deselect, and accessibility actions on collection rows.
+func (s *listSpec) commitRowSelect(cx *Cx, i int, want bool) {
+	s = s.liveInput()
+	if !s.isSelectableRow(i) {
+		return
+	}
+	if r, ok := s.model.(liveRowResolver); ok && !r.liveResolveRow(i) {
+		return
+	}
+	if s.popup != nil && s.popup.onSelect != nil {
+		s.popup.onSelect(cx, i, s.key(i), want)
+		return
+	}
+	if s.multi != nil {
+		s.setSelected(cx, i, want)
+		return
+	}
+	if s.sel != nil {
+		s.sel(cx, s, i)
+	}
+}
+
 // click selects row i as a click with the current modifiers does.
 func (s *listSpec) click(cx *Cx, i int) {
 	s = s.liveInput()
-	if i < 0 || i >= s.n || s.isHeaderRow(i) {
+	if !s.isSelectableRow(i) {
 		return
 	}
 	if s.multi == nil {
@@ -292,7 +360,7 @@ func (s *listSpec) click(cx *Cx, i int) {
 // selection by mode.
 func (s *listSpec) moveTo(cx *Cx, i int, mode pickMode) {
 	s = s.liveInput()
-	if i < 0 || i >= s.n || s.isHeaderRow(i) {
+	if !s.isSelectableRow(i) {
 		return
 	}
 	if s.multi == nil {
@@ -391,7 +459,7 @@ func (s *listSpec) selectAll(cx *Cx) {
 // select and deselect); nothing happens when it is already so.
 func (s *listSpec) setSelected(cx *Cx, i int, on bool) {
 	s = s.liveInput()
-	if i < 0 || i >= s.n || s.isHeaderRow(i) {
+	if !s.isSelectableRow(i) {
 		return
 	}
 	m, key := s.multi, s.key(i)

@@ -14,15 +14,16 @@ import (
 // its parent's layout and is not clipped by its ancestors; actions from
 // inside it still bubble through its parent.
 type AnchoredElement struct {
-	child      Element
-	at         *Point
-	anchorRect *Rect
-	above      bool
-	gap        float32
-	matchWidth bool
-	onDismiss  func(cx *Cx)
-	trigger    *Ref
-	triggerID  string // full ID of a framework popup's trigger
+	child          Element
+	at             *Point
+	anchorRect     *Rect
+	above          bool
+	gap            float32
+	matchWidth     bool
+	onDismiss      func(cx *Cx)
+	onDismissByKey func(cx *Cx, keyboard bool)
+	trigger        *Ref
+	triggerID      string // full ID of a framework popup's trigger
 	// passThrough layers (tooltips) are painted but take no pointer input.
 	passThrough       bool
 	beside            bool
@@ -38,6 +39,7 @@ type AnchoredElement struct {
 	popover      bool  // non-modal Popover layer (placement, focus order, warnings)
 	focusOnOpen  bool  // focus first focusable descendant (or card) when popover opens
 	declareIndex int32 // child index in parent where a triggerless popover was declared
+	menuHook     *menuLayerHook
 }
 
 func (*AnchoredElement) isElement() {}
@@ -272,6 +274,7 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			tbStart := len(b.toolbars)
 			rcStart := len(b.rangeCalendars)
 			listStart := len(b.lists)
+			tabsStart := b.tabsMeasureLen()
 			b.ctx = L.ctx
 			if L.theme != nil {
 				b.th = L.theme
@@ -290,6 +293,7 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			if root == nil {
 				clear(b.toolbars[tbStart:])
 				b.toolbars = b.toolbars[:tbStart]
+				b.resetTabsMeasures(tabsStart)
 				continue
 			}
 			root.layer = L.el
@@ -330,6 +334,7 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			w, h := l.Size.Width, l.Size.Height
 			rtl := L.ts.layoutDirection == LayoutDirectionRightToLeft
 			var x, y float32
+			var flipped bool
 			if L.el.sheetEdge != 0 && !L.el.scrim {
 				sheetRTL := root.ts.layoutDirection == LayoutDirectionRightToLeft
 				switch resolveSheetPhysicalEdge(SheetEdge(L.el.sheetEdge-1), sheetRTL) {
@@ -344,13 +349,14 @@ func (b *builder) buildLayers(win *node, final bool) error {
 				}
 			} else if L.el.at != nil {
 				x, y = L.el.at.X, L.el.at.Y
-				x = layerHorizontal(x, x-w, w, bound.X, right, L.el.atContextMenu && rtl)
+				x, flipped = layerHorizontalEdge(x, x-w, w, bound.X, right, L.el.atContextMenu && rtl, false)
 				if y+h > bottom && y-h >= bound.Y {
 					y -= h
 				}
 			} else if L.el.beside {
 				a := anchor
-				x = layerHorizontal(a.X+a.Width+L.el.gap, a.X-w-L.el.gap, w, bound.X, right, rtl)
+				preferOpposite := L.el.menuHook.parentFlipped()
+				x, flipped = layerHorizontalEdge(a.X+a.Width+L.el.gap, a.X-w-L.el.gap, w, bound.X, right, rtl, preferOpposite)
 				y = a.Y - L.el.gap
 			} else {
 				a := anchor
@@ -394,6 +400,13 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			// Too large: the top left stays in bound.
 			x = clampf(x, bound.X, max(bound.X, right-w))
 			y = clampf(y, bound.Y, max(bound.Y, bottom-h))
+			if mh := L.el.menuHook; mh != nil {
+				if lvl := mh.ms.level(mh.depth); lvl != nil {
+					lvl.triggerRect = anchor
+					lvl.panelRect = Rect{x, y, w, h}
+					lvl.flipped = flipped
+				}
+			}
 			b.placeNode(root, Point{x - l.Location.X, y - l.Location.Y}, 1, full, false)
 			// Layer lists and grids missed the main tree's viewport and
 			// row-measurement pass.
@@ -404,6 +417,8 @@ func (b *builder) buildLayers(win *node, final bool) error {
 			b.toolbars = b.toolbars[:tbStart]
 			b.measureRangeCalendarsRange(rcStart, final)
 			b.rangeCalendars = b.rangeCalendars[:rcStart]
+			b.measureTabsOverflowRange(tabsStart, final)
+			b.resetTabsMeasures(tabsStart)
 			win.children = append(win.children, root)
 			enqueueBeforeScrim(i + 1)
 		}
@@ -440,9 +455,6 @@ func (b *builder) measureLayerLists(start int, final bool) {
 			st.setViewport(vp)
 			b.relayout = true
 		}
-		if final && b.relayout {
-			b.w.markDirty()
-		}
 	}
 }
 
@@ -477,13 +489,30 @@ func (f *frame) orderModalLayers(layers []*node) {
 // layerHorizontal chooses the preferred edge, using the opposite edge
 // when it fits and the preferred one does not. The caller clamps the result.
 func layerHorizontal(ltr, rtl, width, left, right float32, rightToLeft bool) float32 {
+	x, _ := layerHorizontalEdge(ltr, rtl, width, left, right, rightToLeft, false)
+	return x
+}
+
+// layerHorizontalEdge chooses the horizontal edge and reports whether it
+// flipped relative to the logical trailing side.
+func layerHorizontalEdge(ltr, rtl, width, left, right float32, rightToLeft, preferOpposite bool) (x float32, flipped bool) {
+	first, second := ltr, rtl
 	if rightToLeft {
-		ltr, rtl = rtl, ltr
+		first, second = rtl, ltr
 	}
-	if (ltr < left || ltr+width > right) && rtl >= left && rtl+width <= right {
-		return rtl
+	if preferOpposite {
+		if second >= left && second+width <= right {
+			return second, true
+		}
+		if first >= left && first+width <= right {
+			return first, false
+		}
+		return second, true
 	}
-	return ltr
+	if (first < left || first+width > right) && second >= left && second+width <= right {
+		return second, true
+	}
+	return first, false
 }
 
 func (w *windowRuntime) canContinueLayerDismiss(f *frame, btn platform.MouseButton) bool {
@@ -584,7 +613,7 @@ func (w *windowRuntime) dismissFromInputTo(n *node, source dismissSource, dst *[
 		}
 		if trigger := f.layerTrigger(l.layer); trigger != nil {
 			if f.contains(trigger, n) {
-				if activation && l.layer.trigger != nil && w.enqueueOrRunDismiss(l, dst) {
+				if activation && l.layer.trigger != nil && w.enqueueOrRunDismiss(l, dst, false) {
 					consumed = true
 				}
 				continue
@@ -592,7 +621,7 @@ func (w *windowRuntime) dismissFromInputTo(n *node, source dismissSource, dst *[
 		} else if f.contains(f.parent(l), n) {
 			continue
 		}
-		w.enqueueOrRunDismiss(l, dst)
+		w.enqueueOrRunDismiss(l, dst, false)
 	}
 	return consumed
 }
@@ -623,9 +652,28 @@ func (f *frame) layerPress(l, hit *node) (dismiss, onTrigger bool) {
 		return false, false
 	}
 	if trigger := f.layerTrigger(a); trigger != nil {
-		return true, f.contains(trigger, hit)
+		onTrigger := f.contains(trigger, hit)
+		if onTrigger && f.selectTriggerAction(trigger, hit) {
+			return false, false
+		}
+		return true, onTrigger
 	}
 	return a.at != nil || a.anchorRect != nil || a.sheetEdge != 0 || !f.contains(f.parent(l), hit), false
+}
+
+// selectTriggerAction reports whether hit (known to be inside trigger) lands
+// on an interactive sub-control inside a Select trigger (such as the clear
+// button) so layer dismissal does not suppress its click handler.
+func (f *frame) selectTriggerAction(trigger, hit *node) bool {
+	if trigger == nil || trigger.sel == nil || hit == nil || hit == trigger {
+		return false
+	}
+	for p := hit; p != nil && p != trigger; p = f.parent(p) {
+		if p.activatable() {
+			return true
+		}
+	}
+	return false
 }
 
 // pressDismissesLayer reports, without side effects, whether a pointer
@@ -650,10 +698,14 @@ func (w *windowRuntime) pressDismissesLayer(hit *node, p Point) bool {
 // runDismiss calls the OnDismiss of layer root l once per presented frame
 // (dismissals may nest: closing a menu moves focus).
 func (w *windowRuntime) runDismiss(l *node) bool {
-	return w.enqueueOrRunDismiss(l, nil)
+	return w.enqueueOrRunDismiss(l, nil, false)
 }
 
-func (w *windowRuntime) enqueueOrRunDismiss(l *node, dst *[]postCommitEvent) bool {
+func (w *windowRuntime) runDismissKey(l *node, keyboard bool) bool {
+	return w.enqueueOrRunDismiss(l, nil, keyboard)
+}
+
+func (w *windowRuntime) enqueueOrRunDismiss(l *node, dst *[]postCommitEvent, keyboard bool) bool {
 	if w.dismissedIn != w.presented {
 		w.dismissed, w.dismissedIn = map[*node]bool{}, w.presented
 	}
@@ -662,7 +714,11 @@ func (w *windowRuntime) enqueueOrRunDismiss(l *node, dst *[]postCommitEvent) boo
 	}
 	w.dismissed[l] = true
 	if dst == nil {
-		l.layer.onDismiss(w.nodeContext(l))
+		if l.layer.onDismissByKey != nil {
+			l.layer.onDismissByKey(w.nodeContext(l), keyboard)
+		} else {
+			l.layer.onDismiss(w.nodeContext(l))
+		}
 		w.afterHandler(l.owner, causeEvent, l.id)
 		return true
 	}
@@ -682,7 +738,10 @@ func (w *windowRuntime) dismissTopLayer() bool {
 	f := w.presented
 	for i := len(f.root.children) - 1; i >= 1; i-- {
 		l := f.root.children[i]
-		if l.layer != nil && l.layer.onDismiss != nil && !l.layer.scrim && !l.layer.noEscapeDismiss && !f.blocked(l) && w.runDismiss(l) {
+		if l.layer != nil && l.layer.onDismiss != nil && !l.layer.scrim && !l.layer.noEscapeDismiss && !f.blocked(l) && w.runDismissKey(l, true) {
+			if mh := l.layer.menuHook; mh != nil && mh.depth > 0 && mh.ms != nil && mh.ms.open {
+				mh.ms.keyAt = &Point{w.interact.pointerPos.X, w.interact.pointerPos.Y}
+			}
 			if l.layer.usesPopoverFocus() && l.id != "" {
 				w.markPopoverDismiss(l.id, popoverDismissEsc)
 			}
@@ -804,7 +863,7 @@ func (f *frame) popupListOwnedBy(layer, listNode, focusNode *node, includeLayerC
 	if layer == nil || layer.layer == nil || listNode == nil || listNode.list == nil || focusNode == nil {
 		return false
 	}
-	ownerID := listNode.list.popupOwner
+	ownerID := listNode.list.popupOwnerID()
 	if ownerID != "" && focusNode.id == ownerID {
 		return true
 	}

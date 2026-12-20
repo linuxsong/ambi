@@ -105,6 +105,8 @@ type x11PlacementState struct {
 	movePending  bool
 }
 
+var _ platform.WindowDisplay = (*window)(nil)
+
 type window struct {
 	p  *plat
 	h  platform.Handler
@@ -158,6 +160,8 @@ type window struct {
 	frameRequested       bool
 	contentLost          bool // a completed Expose batch awaits frame delivery
 	resizePending        bool
+	displaySyncPending   bool
+	lastDisplayID        string
 	publishAccessibility bool
 	nextFrame            time.Time     // when a requested frame may be delivered (see nextFrameDue)
 	interval             time.Duration // frame interval at the display's refresh rate
@@ -1613,6 +1617,9 @@ func (w *window) handle(ev *xEvent) {
 		}
 		w.reconcileHints()
 		w.refreshPlacement(false)
+		if w.isLiveRegularWindow() {
+			w.displaySyncPending = true
+		}
 		w.maybeFlushPendingMappingState()
 		if w.closed {
 			return

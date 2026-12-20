@@ -69,6 +69,7 @@ const (
 	roleTabPanel           role = 122
 	roleToolbar            role = 127
 	roleTree               role = 129
+	roleTreeGrid           role = 130
 	roleWindow             role = 133
 )
 

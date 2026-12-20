@@ -1382,6 +1382,123 @@ func TestFailedCandidateEditorDecorationIsolated(t *testing.T) {
 	})
 }
 
+func TestFailedCandidateEditorDecorationIsolatedRepaintPath(t *testing.T) {
+	// Keep verifyIncremental off across the injected panic window so shadow
+	// replay does not expect a Canvas callback absent from the presented tape.
+	t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+	text := "alpha\n" + strings.Repeat("iiii ", 24) + "omega"
+	useBold := false
+	failArmed := false
+	failHit := false
+	root := newView(func(*Cx) Element {
+		return Div().ID("root").Column().Child(
+			Editor("ed", text).
+				Decorations(func(s string) []Decoration {
+					if !useBold {
+						return nil
+					}
+					return []Decoration{Decorate(0, len(s)).Bold()}
+				}).
+				FontFamily(FontFamilies("DecoRepaintFam", FontSansSerif)).
+				FontSize(14).
+				Width(180).
+				Rows(4),
+			Button("hover", "Hover").Transition(0).HoverStyle(func(s *Style) {
+				s.Background(RGB(0xeeeeee))
+			}),
+			Canvas(func(*Painter) {
+				if failArmed {
+					failArmed = false
+					failHit = true
+					panic("boom after candidate bold decoration on repaint path")
+				}
+			}).Size(20),
+			Spinner(),
+		)
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 260, ManualClock: true})
+	defer h.Close()
+	regTTF := renameTTFFamily(t, goregular.TTF, "DecoRepaintFam")
+	boldTTF := renameTTFFamily(t, gomonobold.TTF, "DecoRepaintFam")
+	h.Run(func(a *App) {
+		if _, err := a.RegisterFont(regTTF); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.RegisterFont(boldTTF); err != nil {
+			t.Fatal(err)
+		}
+	})
+	h.Settle()
+	noErrors(t, h)
+
+	const edID = "root/ed"
+	h.Focus(edID)
+	var appErrs []error
+	h.app.OnError(func(err error) { appErrs = append(appErrs, err) })
+
+	editorGlyphFaces := func() []uint32 {
+		edNode := h.w.presented.byID.get(edID)
+		cb := edNode.contentBox()
+		var faces []uint32
+		for _, g := range h.w.presented.scene.Glyphs {
+			if g.X >= cb.X && g.X < cb.X+cb.Width && g.Y >= cb.Y && g.Y < cb.Y+cb.Height {
+				faces = append(faces, g.Key.Face)
+			}
+		}
+		return faces
+	}
+
+	var regularFaces []uint32
+	var regularLines int
+	h.do(func() {
+		regularFaces = editorGlyphFaces()
+		snap, ok := (*platformHandler)(h.w).TextLines(edID)
+		if !ok || snap.LineCount() <= 2 {
+			t.Fatalf("initial TextLines ok=%v count=%d", ok, snap.LineCount())
+		}
+		regularLines = snap.LineCount()
+	})
+
+	// Drop only root's build cache (leaving root.dirty == false) so failure leaves
+	// repaint path eligible immediately after rollback.
+	h.do(func() {
+		useBold = true
+		failArmed = true
+		h.w.dropViewBuild(h.w.views[root])
+		h.w.markDirty()
+	})
+	if !failHit || len(appErrs) != 1 {
+		t.Fatalf("expected single panic on candidate build: failHit=%v errs=%v", failHit, appErrs)
+	}
+	h.do(func() {
+		if h.w.views[root].dirty || h.w.repaintBlocked {
+			t.Fatalf("expected repaint path open after clean rollback: dirty=%v blocked=%v",
+				h.w.views[root].dirty, h.w.repaintBlocked)
+		}
+		if c := h.w.states[edID].deco; c == nil || len(c.segs) == 0 {
+			t.Fatalf("expected failed candidate to write bold segs into decoCache, got %+v", c)
+		}
+		useBold = false
+		snap, ok := (*platformHandler)(h.w).TextLines(edID)
+		if !ok || snap.LineCount() != regularLines {
+			t.Fatalf("TextLines after failed build ok=%v lines=%d, want %d", ok, snap.LineCount(), regularLines)
+		}
+		if gotFaces := editorGlyphFaces(); !slices.Equal(gotFaces, regularFaces) {
+			t.Fatalf("failed build leaked bold glyphs: got %v want %v", gotFaces, regularFaces)
+		}
+	})
+	if err := h.Hover("root/hover"); err != nil {
+		t.Fatal(err)
+	}
+	noErrors(t, h)
+	h.do(func() {
+		if gotFaces := editorGlyphFaces(); !slices.Equal(gotFaces, regularFaces) {
+			t.Fatalf("immediate repaint leaked bold glyphs: got %v want %v", gotFaces, regularFaces)
+		}
+	})
+}
+
 func TestAreaRowsClearedAndUnmountedSubscriberCleanup(t *testing.T) {
 	const id = "root/ed"
 	text := strings.Repeat("wrapping line content ", 8)

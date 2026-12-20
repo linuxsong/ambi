@@ -1566,7 +1566,7 @@ func (w *windowRuntime) renderView(v View, scope string, direction LayoutDirecti
 		e = &viewEntry{view: v, dirty: true}
 		w.views[v] = e
 		if tx := w.activeFrameTx(); tx != nil {
-			tx.noteAddedView(v, e)
+			tx.noteAddedView(e)
 		}
 	}
 	w.seeView(e)

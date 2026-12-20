@@ -136,6 +136,7 @@ type windowRuntime struct {
 	managedComponents                         map[*viewEntry]map[Element]bool
 	componentChildren                         map[*viewEntry]map[uint64]map[Element]struct{}
 	retiredChildren                           []componentChildren
+	spareComps                                map[Element]builtComponent
 	dynamicComponents                         map[*viewBuildCache]map[componentUse]struct{}
 	newDynamicBuilds                          []*viewBuildCache
 	componentCacheVisits, componentLifeVisits int
@@ -1215,7 +1216,7 @@ func (w *windowRuntime) produceFrameBody(submit, outerActive bool, outerQueueLen
 			w.metricLap(phasePaint)
 		}
 		w.repaint = false
-	} else if p := w.presented; w.repaint && len(w.styleDirty) == 0 && p.repaintSafe() && p.width == w.width && p.height == w.height && p.scale == w.scale && w.axMatches(p) && (!w.verifyIncremental || p.verifyBuild != nil) && w.paintLiveSourcesUnchanged(p) {
+	} else if p := w.presented; w.repaint && len(w.styleDirty) == 0 && p.repaintSafe() && p.root != nil && p.root.ts.layoutDirection == w.resolvedDirection() && p.width == w.width && p.height == w.height && p.scale == w.scale && w.axMatches(p) && (!w.verifyIncremental || p.verifyBuild != nil) && w.paintLiveSourcesUnchanged(p) {
 		w.repaint = false
 		if !valueRepaint && !delayWake && !p.motionAnimating && !p.paintAnimating && !w.scrollbarVisualPending && !w.indicatorsChanged(p) && (!w.visualStale || w.platHidden || w.occluded()) {
 			// The picture would not change: wait for the next refresh
@@ -2698,7 +2699,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.clearStagedCandidatesOnClose()
 	w.skipSlots, w.stagedSkips = nil, nil
 	w.forEaches, w.stagedForEaches = nil, nil
-	w.managedComponents, w.componentChildren, w.retiredChildren, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil
+	w.managedComponents, w.componentChildren, w.retiredChildren, w.spareComps, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil, nil
 	w.interPass, w.deferredErrs, w.frameTx = nil, nil, nil
 	w.motionStageScratch, w.interPassScratch, w.frameTxScratch = nil, nil, nil
 	w.activeStyleWatches = nil
@@ -3154,6 +3155,7 @@ func (w *windowRuntime) clearComponentLifecycleOnClose() {
 	w.managedComponents = nil
 	w.componentChildren = nil
 	w.retiredChildren = nil
+	w.spareComps = nil
 	w.layerComponents = nil
 	w.componentSites = nil
 	w.forEaches = nil
@@ -3222,10 +3224,10 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 		w.takeDeferredErrs()
 		return
 	}
+	w.replayInterPass(ip)
 	if w.presented != nil {
 		w.repaintBlocked = w.repaintBlocked || w.hasBlockingDirty()
 	}
-	w.replayInterPass(ip)
 }
 
 func (w *windowRuntime) hasUnconsumedInterPassDirty(ip *interPassRecord) bool {

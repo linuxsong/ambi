@@ -838,7 +838,7 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 		seenPass:      w.passSeq,
 	}
 	if e.comps == nil {
-		e.comps = map[Element]builtComponent{}
+		e.comps = w.ensureComps(e)
 	}
 	w.recordCompWrite(e, s, prevR, found)
 	e.comps[s] = r

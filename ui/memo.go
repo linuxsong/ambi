@@ -421,7 +421,7 @@ func (w *windowRuntime) rollbackCommittedSkipSlot(s *skipSlot, e *viewEntry) {
 			w.keyed[k].uses++
 		}
 	}
-	if w.verifyNotify {
+	if w.verifyNotify && w.activeFrameTx() == nil {
 		w.setTwin(s, notifyTwin{el: s.committedTwin, owner: e, gen: s.committedComp.seen})
 	}
 }

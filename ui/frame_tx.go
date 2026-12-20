@@ -46,7 +46,10 @@ type pendingStyleWatchOp struct {
 
 const (
 	pendingStyleIdxShrinkThreshold = 256
-	frameTxSliceShrinkThreshold    = 1024
+	frameTxSliceShrinkMax          = 32768
+	frameTxMapShrinkMax            = 16384
+	frameTxCompsPoolMax            = 16384
+	resetViewLinearLimit           = 8
 )
 
 type viewEntrySnap struct {
@@ -63,6 +66,11 @@ type viewEntrySnap struct {
 	nodes         nodeHint
 }
 
+type savedViewOp struct {
+	entry *viewEntry
+	snap  viewEntrySnap
+}
+
 type freshStateRecord struct {
 	id string
 	st *elemState
@@ -73,9 +81,15 @@ type savedTwinEntry struct {
 	prev    notifyTwin
 }
 
-type savedCompEntry struct {
-	existed bool
-	prev    builtComponent
+type savedViewCompsEntry struct {
+	owner        *viewEntry
+	origComps    map[Element]builtComponent
+	origChildren map[uint64]map[Element]struct{}
+}
+
+type compWriteOp struct {
+	use     componentUse
+	prevIdx int32 // -1 means the entry did not exist before this write
 }
 
 type pendingComponentChild struct {
@@ -89,8 +103,14 @@ type retiredOutputKey struct {
 	output uint64
 }
 
-type noBuildOuterEntry struct {
+type noBuildOuterOp struct {
+	use    componentUse
 	outer  *viewBuildCache
+	output uint64
+}
+
+type noBuildKeptKey struct {
+	use    componentUse
 	output uint64
 }
 
@@ -125,38 +145,52 @@ type frameTx struct {
 	focusNeedsFrame bool
 	focus           candidateFocusSnapshot
 
-	addedViews    map[View]*viewEntry
-	savedViews    map[*viewEntry]viewEntrySnap
+	addedViews    []*viewEntry
+	savedViewOps  []savedViewOp
+	lastSavedView *viewEntry
 	freshStates   []freshStateRecord
 	animViewsMark int
 	areaIDsMark   int
 	decoIDsMark   int
 	savedTwins    map[any]savedTwinEntry
 
-	savedComps         map[componentUse]savedCompEntry
-	noBuildOuter       map[componentUse]noBuildOuterEntry
-	pendingChildren    []pendingComponentChild
-	retiredOutputs     map[retiredOutputKey]struct{}
-	retiredViewOutputs map[*viewEntry]map[uint64]struct{}
-	addedSites         []componentSiteBackup
-	addedManaged       []componentUse
-	addedLayerComps    []componentUse
-	existingNewComps   map[componentUse]struct{}
-	newCompMark        int
+	savedViewComps       []savedViewCompsEntry
+	resetViewIdx         map[*viewEntry]int
+	lastResetView        *viewEntry
+	lastResetIdx         int
+	compWriteOps         []compWriteOp
+	savedCompPrevs       []builtComponent
+	compWriteSet         map[componentUse]struct{}
+	compWriteIndexed     int
+	noBuildOuterOps      []noBuildOuterOp
+	noBuildKept          map[noBuildKeptKey]struct{}
+	noBuildKeptPass      uint64
+	pendingChildren      []pendingComponentChild
+	pendingChildrenByOut map[retiredOutputKey][]Element
+	pendingChildIdx      int
+	retiredOutputs       []retiredOutputKey
+	retiredOutputSet     map[retiredOutputKey]struct{}
+	retiredExpandedIdx   int
+	retiredQueue         []retiredOutputKey
+	addedSites           []componentSiteBackup
+	addedManaged         []componentUse
+	addedLayerComps      []componentUse
+	existingNewComps     map[componentUse]struct{}
+	newCompMark          int
 }
 
 func resetFrameTxSlice[T any](s []T) []T {
 	if len(s) != 0 {
 		clear(s)
 	}
-	if cap(s) > frameTxSliceShrinkThreshold {
+	if cap(s) > frameTxSliceShrinkMax {
 		return nil
 	}
 	return s[:0]
 }
 
 func resetFrameTxMap[K comparable, V any](m map[K]V) map[K]V {
-	if len(m) > pendingStyleIdxShrinkThreshold {
+	if len(m) > frameTxMapShrinkMax {
 		return nil
 	}
 	clear(m)
@@ -187,19 +221,33 @@ func (tx *frameTx) reset() {
 	tx.focusNeedsFrame = false
 	tx.focus.reset()
 
-	tx.addedViews = resetFrameTxMap(tx.addedViews)
-	tx.savedViews = resetFrameTxMap(tx.savedViews)
+	tx.addedViews = resetFrameTxSlice(tx.addedViews)
+	tx.savedViewOps = resetFrameTxSlice(tx.savedViewOps)
+	tx.lastSavedView = nil
 	tx.freshStates = resetFrameTxSlice(tx.freshStates)
 	tx.animViewsMark = 0
 	tx.areaIDsMark = 0
 	tx.decoIDsMark = 0
 	tx.savedTwins = resetFrameTxMap(tx.savedTwins)
 
-	tx.savedComps = resetFrameTxMap(tx.savedComps)
-	tx.noBuildOuter = resetFrameTxMap(tx.noBuildOuter)
+	tx.savedViewComps = resetFrameTxSlice(tx.savedViewComps)
+	tx.resetViewIdx = resetFrameTxMap(tx.resetViewIdx)
+	tx.lastResetView = nil
+	tx.lastResetIdx = -1
+	tx.compWriteOps = resetFrameTxSlice(tx.compWriteOps)
+	tx.savedCompPrevs = resetFrameTxSlice(tx.savedCompPrevs)
+	tx.compWriteSet = resetFrameTxMap(tx.compWriteSet)
+	tx.compWriteIndexed = 0
+	tx.noBuildOuterOps = resetFrameTxSlice(tx.noBuildOuterOps)
+	tx.noBuildKept = resetFrameTxMap(tx.noBuildKept)
+	tx.noBuildKeptPass = 0
 	tx.pendingChildren = resetFrameTxSlice(tx.pendingChildren)
-	tx.retiredOutputs = resetFrameTxMap(tx.retiredOutputs)
-	tx.retiredViewOutputs = resetFrameTxMap(tx.retiredViewOutputs)
+	tx.pendingChildrenByOut = resetFrameTxMap(tx.pendingChildrenByOut)
+	tx.pendingChildIdx = 0
+	tx.retiredOutputs = resetFrameTxSlice(tx.retiredOutputs)
+	tx.retiredOutputSet = resetFrameTxMap(tx.retiredOutputSet)
+	tx.retiredExpandedIdx = 0
+	tx.retiredQueue = resetFrameTxSlice(tx.retiredQueue)
 	tx.addedSites = resetFrameTxSlice(tx.addedSites)
 	tx.addedManaged = resetFrameTxSlice(tx.addedManaged)
 	tx.addedLayerComps = resetFrameTxSlice(tx.addedLayerComps)
@@ -207,39 +255,31 @@ func (tx *frameTx) reset() {
 	tx.newCompMark = 0
 }
 
-func (tx *frameTx) noteAddedView(v View, e *viewEntry) {
-	if tx.addedViews == nil {
-		tx.addedViews = make(map[View]*viewEntry)
-	}
-	tx.addedViews[v] = e
+func (tx *frameTx) noteAddedView(e *viewEntry) {
+	tx.addedViews = append(tx.addedViews, e)
 }
 
 func (tx *frameTx) saveView(e *viewEntry) {
-	if tx == nil || e == nil {
+	if tx == nil || e == nil || !e.committed || tx.lastSavedView == e {
 		return
 	}
-	if tx.addedViews[e.view] == e {
-		return
-	}
-	if _, ok := tx.savedViews[e]; ok {
-		return
-	}
-	if tx.savedViews == nil {
-		tx.savedViews = make(map[*viewEntry]viewEntrySnap)
-	}
-	tx.savedViews[e] = viewEntrySnap{
-		el:            e.el,
-		scope:         e.scope,
-		readDirection: e.readDirection,
-		direction:     e.direction,
-		windowDeps:    e.windowDeps,
-		dirty:         e.dirty,
-		readFlags:     e.readFlags,
-		themeSnapshot: e.themeSnapshot,
-		rendered:      e.rendered,
-		output:        e.output,
-		nodes:         e.nodes,
-	}
+	tx.lastSavedView = e
+	tx.savedViewOps = append(tx.savedViewOps, savedViewOp{
+		entry: e,
+		snap: viewEntrySnap{
+			el:            e.el,
+			scope:         e.scope,
+			readDirection: e.readDirection,
+			direction:     e.direction,
+			windowDeps:    e.windowDeps,
+			dirty:         e.dirty,
+			readFlags:     e.readFlags,
+			themeSnapshot: e.themeSnapshot,
+			rendered:      e.rendered,
+			output:        e.output,
+			nodes:         e.nodes,
+		},
+	})
 }
 
 func (tx *frameTx) noteFreshState(id string, st *elemState) {
@@ -267,19 +307,69 @@ func (w *windowRuntime) saveViewWindowDep(e *viewEntry, flag viewWindowDeps) {
 	e.windowDeps |= flag
 }
 
+func (tx *frameTx) resetViewEntryIdx(e *viewEntry) int {
+	if e == nil || len(tx.savedViewComps) == 0 {
+		return -1
+	}
+	if tx.lastResetView == e {
+		return tx.lastResetIdx
+	}
+	if tx.resetViewIdx != nil {
+		if idx, ok := tx.resetViewIdx[e]; ok {
+			tx.lastResetView = e
+			tx.lastResetIdx = idx
+			return idx
+		}
+		return -1
+	}
+	for i := range tx.savedViewComps {
+		if tx.savedViewComps[i].owner == e {
+			tx.lastResetView = e
+			tx.lastResetIdx = i
+			return i
+		}
+	}
+	return -1
+}
+
+func (tx *frameTx) isResetView(e *viewEntry) bool {
+	return tx.resetViewEntryIdx(e) >= 0
+}
+
+func (tx *frameTx) recordResetViewComps(e *viewEntry, origComps map[Element]builtComponent, origChildren map[uint64]map[Element]struct{}) {
+	idx := len(tx.savedViewComps)
+	tx.savedViewComps = append(tx.savedViewComps, savedViewCompsEntry{
+		owner:        e,
+		origComps:    origComps,
+		origChildren: origChildren,
+	})
+	tx.lastResetView = e
+	tx.lastResetIdx = idx
+	if idx >= resetViewLinearLimit {
+		if tx.resetViewIdx == nil {
+			tx.resetViewIdx = make(map[*viewEntry]int, len(tx.savedViewComps))
+			for i := range tx.savedViewComps {
+				tx.resetViewIdx[tx.savedViewComps[i].owner] = i
+			}
+			return
+		}
+		tx.resetViewIdx[e] = idx
+	}
+}
+
 func (tx *frameTx) saveComp(e *viewEntry, c Element, prev builtComponent, existed bool) {
-	if tx == nil || e == nil || c == nil {
+	if tx == nil || e == nil || c == nil || !e.committed || tx.isResetView(e) {
 		return
 	}
 	use := componentUse{owner: e, component: c}
-	if _, ok := tx.savedComps[use]; ok {
+	if !existed {
+		tx.compWriteOps = append(tx.compWriteOps, compWriteOp{use: use, prevIdx: -1})
 		return
 	}
-	if tx.savedComps == nil {
-		tx.savedComps = make(map[componentUse]savedCompEntry)
-	}
 	prev.build = nil
-	tx.savedComps[use] = savedCompEntry{existed: existed, prev: prev}
+	idx := int32(len(tx.savedCompPrevs))
+	tx.savedCompPrevs = append(tx.savedCompPrevs, prev)
+	tx.compWriteOps = append(tx.compWriteOps, compWriteOp{use: use, prevIdx: idx})
 }
 
 func (w *windowRuntime) recordCompWrite(e *viewEntry, c Element, prev builtComponent, existed bool) {
@@ -288,21 +378,53 @@ func (w *windowRuntime) recordCompWrite(e *viewEntry, c Element, prev builtCompo
 	}
 }
 
-func (tx *frameTx) isSavedComp(use componentUse) bool {
-	_, ok := tx.savedComps[use]
+func (tx *frameTx) wasCompWritten(use componentUse) bool {
+	if len(tx.compWriteOps) == 0 {
+		return false
+	}
+	if tx.compWriteIndexed < len(tx.compWriteOps) {
+		if tx.compWriteSet == nil {
+			tx.compWriteSet = make(map[componentUse]struct{}, len(tx.compWriteOps))
+		}
+		for i := tx.compWriteIndexed; i < len(tx.compWriteOps); i++ {
+			tx.compWriteSet[tx.compWriteOps[i].use] = struct{}{}
+		}
+		tx.compWriteIndexed = len(tx.compWriteOps)
+	}
+	_, ok := tx.compWriteSet[use]
 	return ok
 }
 
-func (tx *frameTx) setNoBuildOuter(use componentUse, outer *viewBuildCache, output uint64) {
-	if tx.noBuildOuter == nil {
-		tx.noBuildOuter = make(map[componentUse]noBuildOuterEntry)
+func (tx *frameTx) appendNoBuildOuter(use componentUse, outer *viewBuildCache, output uint64) {
+	tx.noBuildOuterOps = append(tx.noBuildOuterOps, noBuildOuterOp{
+		use:    use,
+		outer:  outer,
+		output: output,
+	})
+	if tx.noBuildKeptPass != 0 {
+		tx.noBuildKeptPass = 0
 	}
-	tx.noBuildOuter[use] = noBuildOuterEntry{outer: outer, output: output}
 }
 
 func (tx *frameTx) noBuildOuterKept(use componentUse, output, pass uint64) bool {
-	entry, ok := tx.noBuildOuter[use]
-	return ok && entry.output == output && entry.outer != nil && entry.outer.used == pass
+	if len(tx.noBuildOuterOps) == 0 {
+		return false
+	}
+	if tx.noBuildKeptPass != pass {
+		if tx.noBuildKept == nil {
+			tx.noBuildKept = make(map[noBuildKeptKey]struct{})
+		} else {
+			clear(tx.noBuildKept)
+		}
+		for _, op := range tx.noBuildOuterOps {
+			if op.outer != nil && op.outer.used == pass {
+				tx.noBuildKept[noBuildKeptKey{use: op.use, output: op.output}] = struct{}{}
+			}
+		}
+		tx.noBuildKeptPass = pass
+	}
+	_, ok := tx.noBuildKept[noBuildKeptKey{use: use, output: output}]
+	return ok
 }
 
 func (tx *frameTx) noteExistingNewComps(uses []componentUse) {
@@ -328,15 +450,27 @@ func (w *windowRuntime) recordNoBuildOuter(e *viewEntry, c Element, outer *viewB
 		return
 	}
 	use := componentUse{owner: e, component: c}
-	if !always && !isDynamic && !w.isManagedComponent(e, c) && !tx.isSavedComp(use) && !tx.isExistingNewComp(use) {
+	keep := always || isDynamic || w.isManagedComponent(e, c) || tx.isExistingNewComp(use)
+	if !keep && tx.passCount > 1 {
+		keep = !e.committed || tx.isResetView(e) || tx.wasCompWritten(use)
+	}
+	if !keep {
 		return
 	}
-	tx.setNoBuildOuter(use, outer, output)
+	tx.appendNoBuildOuter(use, outer, output)
+}
+
+func (w *windowRuntime) pendingFrameTx(gen uint64) *frameTx {
+	tx := w.frameTxScratch
+	if tx == nil || !tx.commitPending || tx.commitGen != gen {
+		return nil
+	}
+	return tx
 }
 
 func (w *windowRuntime) frameTxNoBuildKept(use componentUse, output, gen, pass uint64) bool {
-	tx := w.frameTxScratch
-	if tx == nil || !tx.commitPending || tx.commitGen != gen {
+	tx := w.pendingFrameTx(gen)
+	if tx == nil {
 		return false
 	}
 	return tx.noBuildOuterKept(use, output, pass)
@@ -353,49 +487,86 @@ func (tx *frameTx) noteRetiredOutput(e *viewEntry, output uint64) {
 	if e == nil || output == 0 {
 		return
 	}
-	if tx.retiredOutputs == nil {
-		tx.retiredOutputs = make(map[retiredOutputKey]struct{})
-	}
-	tx.retiredOutputs[retiredOutputKey{owner: e, output: output}] = struct{}{}
+	tx.retiredOutputs = append(tx.retiredOutputs, retiredOutputKey{owner: e, output: output})
 }
 
-func (tx *frameTx) noteRetiredViewOutput(e *viewEntry, output uint64) {
-	if e == nil || output == 0 {
+func (tx *frameTx) enqueueRetiredChildOutputs(w *windowRuntime, key retiredOutputKey, child Element) {
+	if w.isManagedComponent(key.owner, child) {
 		return
 	}
-	if tx.retiredViewOutputs == nil {
-		tx.retiredViewOutputs = make(map[*viewEntry]map[uint64]struct{})
+	r, ok := key.owner.comps[child]
+	if !ok || r.parentOutput != key.output || r.output == 0 {
+		return
 	}
-	outs := tx.retiredViewOutputs[e]
-	if outs == nil {
-		outs = make(map[uint64]struct{})
-		tx.retiredViewOutputs[e] = outs
+	ck := retiredOutputKey{owner: key.owner, output: r.output}
+	if _, seen := tx.retiredOutputSet[ck]; seen {
+		return
 	}
-	outs[output] = struct{}{}
+	tx.retiredOutputSet[ck] = struct{}{}
+	tx.retiredQueue = append(tx.retiredQueue, ck)
 }
 
-func (tx *frameTx) isRetiredOutput(e *viewEntry, output uint64) bool {
-	if tx == nil || e == nil || output == 0 {
-		return false
+func (tx *frameTx) syncRetiredOutputSet(w *windowRuntime) {
+	if tx.retiredExpandedIdx == len(tx.retiredOutputs) && tx.pendingChildIdx == len(tx.pendingChildren) {
+		return
 	}
-	if oldOuts := tx.retiredViewOutputs[e]; len(oldOuts) != 0 {
-		if _, ok := oldOuts[output]; ok {
-			return true
+	if tx.retiredOutputSet == nil {
+		tx.retiredOutputSet = make(map[retiredOutputKey]struct{}, len(tx.retiredOutputs))
+	}
+	tx.retiredQueue = tx.retiredQueue[:0]
+	for i := tx.retiredExpandedIdx; i < len(tx.retiredOutputs); i++ {
+		key := tx.retiredOutputs[i]
+		if _, seen := tx.retiredOutputSet[key]; !seen {
+			tx.retiredOutputSet[key] = struct{}{}
+			tx.retiredQueue = append(tx.retiredQueue, key)
 		}
 	}
-	if len(tx.retiredOutputs) != 0 {
-		_, ok := tx.retiredOutputs[retiredOutputKey{owner: e, output: output}]
-		return ok
+	tx.retiredExpandedIdx = len(tx.retiredOutputs)
+	if tx.pendingChildIdx < len(tx.pendingChildren) {
+		if tx.pendingChildrenByOut == nil {
+			tx.pendingChildrenByOut = make(map[retiredOutputKey][]Element)
+		}
+		for i := tx.pendingChildIdx; i < len(tx.pendingChildren); i++ {
+			ch := tx.pendingChildren[i]
+			pk := retiredOutputKey{owner: ch.owner, output: ch.output}
+			tx.pendingChildrenByOut[pk] = append(tx.pendingChildrenByOut[pk], ch.child)
+			if _, retired := tx.retiredOutputSet[pk]; retired {
+				tx.enqueueRetiredChildOutputs(w, pk, ch.child)
+			}
+		}
+		tx.pendingChildIdx = len(tx.pendingChildren)
 	}
-	return false
+	for head := 0; head < len(tx.retiredQueue); head++ {
+		key := tx.retiredQueue[head]
+		if key.owner == nil || key.owner.comps == nil {
+			continue
+		}
+		for child := range w.componentChildren[key.owner][key.output] {
+			tx.enqueueRetiredChildOutputs(w, key, child)
+		}
+		for _, child := range tx.pendingChildrenByOut[key] {
+			tx.enqueueRetiredChildOutputs(w, key, child)
+		}
+	}
+	clear(tx.retiredQueue)
+	tx.retiredQueue = tx.retiredQueue[:0]
+}
+
+func (tx *frameTx) isRetiredOutput(w *windowRuntime, e *viewEntry, output uint64) bool {
+	if tx == nil || e == nil || output == 0 || len(tx.retiredOutputs) == 0 {
+		return false
+	}
+	tx.syncRetiredOutputSet(w)
+	_, ok := tx.retiredOutputSet[retiredOutputKey{owner: e, output: output}]
+	return ok
 }
 
 func (w *windowRuntime) isRetiredNonManagedComp(e *viewEntry, c Element, r builtComponent) bool {
 	tx := w.activeFrameTx()
-	if tx == nil || r.seenPass == w.passSeq || w.isManagedComponent(e, c) {
+	if tx == nil || len(tx.retiredOutputs) == 0 || r.seenPass == w.passSeq || w.isManagedComponent(e, c) {
 		return false
 	}
-	return tx.isRetiredOutput(e, r.parentOutput)
+	return tx.isRetiredOutput(w, e, r.parentOutput)
 }
 
 func (tx *frameTx) noteAddedSite(site componentSite, alias *componentSite) {
@@ -801,8 +972,8 @@ func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelState *elemState) 
 	if cancelState != nil {
 		w.clearCommittedStyleWatch(cancelState, 0)
 	}
-	tx := w.frameTxScratch
-	hasTx := tx != nil && tx.commitPending && tx.commitGen == f.gen
+	tx := w.pendingFrameTx(f.gen)
+	hasTx := tx != nil
 	if !hasTx && len(w.styleDirty) == 0 && len(w.activeStyleWatches) == 0 && len(w.dropBuf) == 0 {
 		return false
 	}
@@ -835,7 +1006,10 @@ func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelState *elemState) 
 }
 
 func (w *windowRuntime) finishFrameTxCommit(f *frame, focusNeedsFrame bool) {
-	if tx := w.frameTxScratch; tx != nil && tx.commitPending && tx.commitGen == f.gen {
+	if tx := w.pendingFrameTx(f.gen); tx != nil {
+		for _, entry := range tx.savedViewComps {
+			w.recycleComps(entry.origComps)
+		}
 		tx.reset()
 	}
 	if focusNeedsFrame && !w.closed {
@@ -847,8 +1021,8 @@ func (w *windowRuntime) finishFrameTxCommit(f *frame, focusNeedsFrame bool) {
 // effects once at Boundary 1 against the transition from the pre-candidate
 // focus baseline to the winning frame's focus.
 func (w *windowRuntime) reconcileCandidateFocusSideEffects(prev, f *frame) {
-	tx := w.frameTxScratch
-	if tx == nil || !tx.commitPending || tx.commitGen != f.gen || !tx.focus.saved {
+	tx := w.pendingFrameTx(f.gen)
+	if tx == nil || !tx.focus.saved {
 		return
 	}
 	oldFocus, oldVisible := tx.focus.focus, tx.focus.focusVisible
@@ -950,11 +1124,37 @@ func (w *windowRuntime) restoreCandidateFocus(tx *frameTx) {
 	snap.reset()
 }
 
+func (w *windowRuntime) releaseCandidateAddedView(e *viewEntry) {
+	if e == nil {
+		return
+	}
+	v := e.view
+	for c, r := range e.comps {
+		if r.build != nil {
+			w.staleView(r.build)
+		}
+		w.forgetKeyedUses(v, c)
+	}
+	w.recycleComps(e.comps)
+	e.comps = nil
+	delete(w.dynamicComponents, e.build)
+	w.clearViewBuild(e)
+	w.forgetKeyedUses(v, nil)
+	delete(w.componentChildren, e)
+	w.dropViewValues(v)
+	w.cancelTasks(v)
+	w.dropViewFrameCallbacks(v)
+	if w.views[v] == e {
+		delete(w.views, v)
+	}
+}
+
 // restoreCandidateViews restores viewEntry truth fields individually (never
-// assigning the whole struct, preserving build/comps/seen/pass) and deletes
+// assigning the whole struct, preserving build/comps/seen/pass) and releases
 // views newly created during the failed build attempt.
 func (w *windowRuntime) restoreCandidateViews(tx *frameTx) {
-	for e, snap := range tx.savedViews {
+	for _, op := range slices.Backward(tx.savedViewOps) {
+		e, snap := op.entry, op.snap
 		e.el = snap.el
 		e.scope = snap.scope
 		e.readDirection = snap.readDirection
@@ -967,10 +1167,8 @@ func (w *windowRuntime) restoreCandidateViews(tx *frameTx) {
 		e.output = snap.output
 		e.nodes = snap.nodes
 	}
-	for v, e := range tx.addedViews {
-		if w.views[v] == e {
-			delete(w.views, v)
-		}
+	for _, e := range slices.Backward(tx.addedViews) {
+		w.releaseCandidateAddedView(e)
 	}
 }
 
@@ -1014,7 +1212,7 @@ func (w *windowRuntime) restoreCandidateMarkers(tx *frameTx) {
 }
 
 func (w *windowRuntime) restoreCandidateTwins(tx *frameTx) {
-	if !w.verifyNotify {
+	if !w.twins {
 		return
 	}
 	for k, entry := range tx.savedTwins {
@@ -1042,41 +1240,42 @@ func (w *windowRuntime) publishPendingComponentChildren(tx *frameTx) {
 	}
 }
 
-func (w *windowRuntime) retireSupersededViewOutputs(tx *frameTx) {
-	for e, oldOutputs := range tx.retiredViewOutputs {
-		if e == nil || w.views[e.view] != e {
-			continue
-		}
-		managed := w.managedComponents[e]
-		for c, r := range e.comps {
-			if _, retired := oldOutputs[r.parentOutput]; !retired {
-				continue
-			}
-			if managed[c] {
-				w.newComponents = append(w.newComponents, componentUse{owner: e, component: c})
-				continue
-			}
-			delete(e.comps, c)
-			w.forgetComponentChild(e, r.parentOutput, c)
-			w.retireComponentChildrenImmediate(e, r.output)
-		}
+func (w *windowRuntime) evictIfExitedStaticComp(f *frame, tx *frameTx, e *viewEntry, c Element) {
+	if e == nil || w.views[e.view] != e || isSpecialCompSlot(c) || w.isManagedComponent(e, c) {
+		return
 	}
+	r, ok := e.comps[c]
+	if !ok || r.seenPass == f.pass || w.held(r.build, f.gen) || tx.noBuildOuterKept(componentUse{owner: e, component: c}, r.output, f.pass) {
+		return
+	}
+	delete(e.comps, c)
+	w.forgetComponentChild(e, r.parentOutput, c)
+	w.retireComponentChildrenImmediate(e, r.output)
 }
 
 func (w *windowRuntime) evictExitedCandidateStaticComps(f *frame, tx *frameTx) {
-	pass := f.pass
-	for use := range tx.savedComps {
-		e, c := use.owner, use.component
-		if e == nil || w.views[e.view] != e || isSpecialCompSlot(c) || w.isManagedComponent(e, c) {
+	if tx.passCount <= 1 {
+		return
+	}
+	for _, op := range tx.compWriteOps {
+		w.evictIfExitedStaticComp(f, tx, op.use.owner, op.use.component)
+	}
+	for _, entry := range tx.savedViewComps {
+		e := entry.owner
+		if e == nil {
 			continue
 		}
-		r, ok := e.comps[c]
-		if !ok || r.seenPass == pass || w.held(r.build, f.gen) || tx.noBuildOuterKept(use, r.output, pass) {
+		for c := range e.comps {
+			w.evictIfExitedStaticComp(f, tx, e, c)
+		}
+	}
+	for _, e := range tx.addedViews {
+		if e == nil {
 			continue
 		}
-		delete(e.comps, c)
-		w.forgetComponentChild(e, r.parentOutput, c)
-		w.retireComponentChildrenImmediate(e, r.output)
+		for c := range e.comps {
+			w.evictIfExitedStaticComp(f, tx, e, c)
+		}
 	}
 }
 
@@ -1084,40 +1283,71 @@ func (w *windowRuntime) evictExitedCandidateStaticComps(f *frame, tx *frameTx) {
 // edges and output retirements once at Boundary 1 against the winning frame f,
 // before commitForEaches and commitLiveness run.
 func (w *windowRuntime) reconcileDeferredComponentRetirements(f *frame) {
-	tx := w.frameTxScratch
-	if tx == nil || !tx.commitPending || tx.commitGen != f.gen {
+	tx := w.pendingFrameTx(f.gen)
+	if tx == nil {
 		return
 	}
 	// Step A: publish edges belonging to winning parent outputs first so later
 	// retirements cascade across multi-pass replacements.
 	w.publishPendingComponentChildren(tx)
-	// Step B: retire only direct children still bound to superseded view outputs.
-	w.retireSupersededViewOutputs(tx)
-	// Step C: retire outputs superseded by component rebuilds.
-	for key := range tx.retiredOutputs {
+	// Step B: retire outputs superseded by component-level rebuilds.
+	for _, key := range tx.retiredOutputs {
 		if key.owner != nil && w.views[key.owner.view] == key.owner {
 			w.retireComponentChildrenImmediate(key.owner, key.output)
 		}
 	}
-	// Step D: evict non-managed static components touched in losing passes.
+	// Step C: evict non-managed static components created in losing passes.
 	w.evictExitedCandidateStaticComps(f, tx)
 }
 
+func (w *windowRuntime) restoreCandidateResetViews(tx *frameTx) {
+	for _, entry := range slices.Backward(tx.savedViewComps) {
+		e := entry.owner
+		if e == nil {
+			continue
+		}
+		temp := e.comps
+		for c, cur := range temp {
+			orig, inOrig := entry.origComps[c]
+			if cur.build != nil && (!inOrig || cur.build != orig.build) {
+				w.staleView(cur.build)
+			}
+			if !inOrig {
+				w.forgetKeyedUses(e.view, c)
+			}
+		}
+		w.recycleComps(temp)
+		e.comps = entry.origComps
+		if entry.origChildren != nil {
+			if w.componentChildren == nil {
+				w.componentChildren = make(map[*viewEntry]map[uint64]map[Element]struct{})
+			}
+			w.componentChildren[e] = entry.origChildren
+		} else {
+			delete(w.componentChildren, e)
+		}
+	}
+}
+
 func (w *windowRuntime) restoreCandidateComps(tx *frameTx) {
-	for use, entry := range tx.savedComps {
-		e, c := use.owner, use.component
+	// Step 1: swap reset views back to their pre-frame origComps/origChildren
+	// before replaying per-entry undo ops written prior to the view reset.
+	w.restoreCandidateResetViews(tx)
+	// Step 2: replay per-entry component writes in reverse chronological order.
+	for _, op := range slices.Backward(tx.compWriteOps) {
+		e, c := op.use.owner, op.use.component
 		if e == nil {
 			continue
 		}
 		if cur, ok := e.comps[c]; ok && cur.build != nil {
 			w.staleView(cur.build)
 		}
-		if entry.existed {
-			if e.comps == nil {
-				e.comps = make(map[Element]builtComponent)
-			}
-			prev := entry.prev
+		if op.prevIdx >= 0 {
+			prev := tx.savedCompPrevs[op.prevIdx]
 			prev.build = nil
+			if e.comps == nil {
+				e.comps = w.ensureComps(e)
+			}
 			e.comps[c] = prev
 		} else {
 			delete(e.comps, c)
@@ -1131,6 +1361,11 @@ func (w *windowRuntime) restoreCandidateComps(tx *frameTx) {
 	}
 	for _, use := range slices.Backward(tx.addedManaged) {
 		w.unmanageComponent(use.owner, use.component)
+		if use.owner != nil {
+			if _, ok := use.owner.comps[use.component]; !ok {
+				w.forgetKeyedUses(use.owner.view, use.component)
+			}
+		}
 	}
 	for _, use := range slices.Backward(tx.addedLayerComps) {
 		delete(w.layerComponents, use)

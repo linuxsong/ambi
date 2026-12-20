@@ -843,11 +843,6 @@ func (p *trayPanel) openAtBody(anchor *platform.TrayAnchor, forceRefit bool) {
 	if !p.ensureRuntime() {
 		return
 	}
-	if p.rt != nil && p.rt.app != nil && p.rt.app.syncingModal {
-		p.showPhase = trayShowPendingOpen
-		p.rt.deferInputOrFrame()
-		return
-	}
 	if p.opts.FitContent {
 		if p.pendingClose != nil && p.rt != nil && !p.rt.closed {
 			if !p.rt.canProduceSyncFrame() || !p.rt.canSettleTrayCloseNow() {
@@ -1079,7 +1074,7 @@ func (p *trayPanel) freezeForClosePhaseA() (uint64, *trayCloseSettlement, bool) 
 		w.stopOccludedAnimTimer()
 		w.animThrottledPending = false
 		w.stopOcclusionRetries()
-		w.invalidateHostFrames()
+		w.markHostFramesStalePhaseA()
 		if w.app != nil && w.app.executor != nil {
 			w.app.executor.disallowWindowPresent(w)
 		}
@@ -1100,6 +1095,10 @@ func (p *trayPanel) finishClosePhaseB(gen uint64, settlement *trayCloseSettlemen
 			p.pendingClose = nil
 		}
 	}()
+	if w != nil && !w.closed && w.modalGates&modalGateStaleHost != 0 {
+		w.modalGates &^= modalGateStaleHost
+		w.invalidateStaleHostFrames()
+	}
 	if w != nil && w.trayPanelClosingGen(gen) && w.app != nil && w.app.executor != nil {
 		w.app.executor.revokeWindow(w)
 	}

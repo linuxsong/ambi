@@ -407,6 +407,7 @@ func (h *Headless) pump() {
 			w.dropPendingInputs()
 			w.clearPendingHostIMEs()
 			w.discardQueuedPostCommit()
+			w.modalGates = 0
 			w.clearModalQueue()
 			if h.app.modalSync.pendingHeadlessActivate == w {
 				h.app.modalSync.pendingHeadlessActivate = nil
@@ -512,21 +513,13 @@ func (h *Headless) pumpRuntimePass() bool {
 		if h.app.modalBurstCapped() {
 			return
 		}
-		if w.canDrainModalQueueAtSafeExit() && !w.inInputDispatch() {
-			if w.drainModalQueueAtSafeExit() {
+		if !w.inInputDispatch() && !w.inFrameBuildOrCommit() && w.hasPendingSafeExitWork() {
+			if w.runInputSafeExit() {
 				busy = true
 			}
-			if h.app.modalBurstCapped() {
+			if w.closed || h.app.modalBurstCapped() {
 				return
 			}
-		}
-		if w.canRunPendingModalDismiss() && !w.inInputDispatch() {
-			w.pendingModalDismiss = false
-			w.convergeModalDismiss()
-			if h.app.modalBurstCapped() {
-				return
-			}
-			busy = true
 		}
 		if !w.frozenTrayPanel() && w.canProduceSyncFrame() && ((w.needsFrame && !w.animBackpressured) || w.app.values.hasPendingDerived()) {
 			w.produceFrame(true)

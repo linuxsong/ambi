@@ -484,6 +484,10 @@ func (w *windowRuntime) hostSpecsForFrame(specs []platform.HostSpec) []platform.
 }
 
 func (w *windowRuntime) beginHostFrameForSubmit(s renderSubmission) {
+	if w.modalGates&modalGateStaleHost != 0 {
+		w.modalGates &^= modalGateStaleHost
+		w.invalidateStaleHostFrames()
+	}
 	w.hostLatestGen = s.generation
 	if len(w.lastHosts) == 0 || w.plat == nil {
 		return
@@ -541,6 +545,23 @@ func (w *windowRuntime) completeHostFrame(gen uint64, outcome renderOutcome) {
 		return
 	}
 	pf.end(outcome == renderPresented)
+}
+
+func (w *windowRuntime) hasPendingHostFrames() bool {
+	return w != nil && (w.hostFrames[0].end != nil || w.hostFrames[1].end != nil)
+}
+
+// invalidateStaleHostFrames cancels only in-flight host frames whose epoch no
+// longer matches w.hostSyncEpoch, preserving newer frames started after the
+// invalidation point while keeping platform transactions balanced.
+func (w *windowRuntime) invalidateStaleHostFrames() {
+	for i := range w.hostFrames {
+		pf := w.hostFrames[i]
+		if pf.end != nil && pf.epoch != w.hostSyncEpoch {
+			w.hostFrames[i] = pendingHostFrame{}
+			pf.end(false)
+		}
+	}
 }
 
 // invalidateHostFrames cancels in-flight host frame completions when an

@@ -13,12 +13,13 @@ import (
 
 type modalAuditPlatform struct {
 	s5ModalPlat
-	app         *App
-	violations  []string
-	phaseAHints []string
-	auditWins   []*modalAuditWindow
-	auditPanels []*modalAuditTrayPanel
-	onPost      func(func()) bool
+	app          *App
+	violations   []string
+	phaseB0Gates []string
+	order        []string
+	auditWins    []*modalAuditWindow
+	auditPanels  []*modalAuditTrayPanel
+	onPost       func(func()) bool
 }
 
 func (p *modalAuditPlatform) Post(fn func()) {
@@ -47,6 +48,15 @@ func (p *modalAuditPlatform) notePhaseB(op string) {
 	if p.app != nil && p.app.syncingModal {
 		p.violations = append(p.violations, op+" ran during syncingModal Phase A")
 	}
+	p.order = append(p.order, "B:"+op)
+}
+
+func (p *modalAuditPlatform) notePhaseB0Gate(op string) {
+	if p.app != nil && p.app.syncingModal {
+		p.violations = append(p.violations, op+" ran during syncingModal Phase A")
+	}
+	p.phaseB0Gates = append(p.phaseB0Gates, op)
+	p.order = append(p.order, "B0:"+op)
 }
 
 func (p *modalAuditPlatform) NewWindow(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
@@ -72,15 +82,15 @@ func (p *modalAuditPlatform) NewTrayPanel(_ platform.Tray, opts platform.TrayPan
 }
 
 func (w *modalAuditWindow) SetModalBlocked(blocked bool) {
-	if w.plat.app != nil && w.plat.app.syncingModal {
-		w.plat.phaseAHints = append(w.plat.phaseAHints, "SetModalBlocked:"+w.name)
-	}
+	w.plat.notePhaseB0Gate("SetModalBlocked:" + w.name)
 	w.s5ModalWin.SetModalBlocked(blocked)
 }
 
 func (w *modalAuditWindow) SetKeyCapture(on bool) {
-	if !on && w.plat.app != nil && w.plat.app.syncingModal {
-		w.plat.phaseAHints = append(w.plat.phaseAHints, "SetKeyCapture(false):"+w.name)
+	if !on {
+		w.plat.notePhaseB0Gate("SetKeyCapture(false):" + w.name)
+	} else {
+		w.plat.notePhaseB("SetKeyCapture(true):" + w.name)
 	}
 	w.s5ModalWin.SetKeyCapture(on)
 	if w.onSetKeyCapture != nil {
@@ -89,8 +99,10 @@ func (w *modalAuditWindow) SetKeyCapture(on bool) {
 }
 
 func (w *modalAuditWindow) SetCursor(c platform.Cursor) {
-	if c == platform.CursorDefault && w.plat.app != nil && w.plat.app.syncingModal {
-		w.plat.phaseAHints = append(w.plat.phaseAHints, "SetCursor(default):"+w.name)
+	if c == platform.CursorDefault {
+		w.plat.notePhaseB0Gate("SetCursor(default):" + w.name)
+	} else {
+		w.plat.notePhaseB("SetCursor:" + w.name)
 	}
 	w.s5ModalWin.SetCursor(c)
 }
@@ -108,8 +120,14 @@ func (w *modalAuditWindow) SetTextInput(ti *platform.TextInput) {
 	}
 }
 
+func (w *modalAuditWindow) Activate() {
+	w.plat.notePhaseB("Activate:" + w.name)
+	w.s5ModalWin.Activate()
+}
+
 func (w *modalAuditWindow) Hide() {
 	w.hides++
+	w.plat.notePhaseB("Hide:" + w.name)
 	w.s5ModalWin.Hide()
 }
 
@@ -219,9 +237,15 @@ func TestWindowModalityPhaseDecouple_PhaseAAllowlistNeverCallsProhibitedOutbound
 		win.rt.interact.host.buttons = buttonRightMask
 	}
 
-	// Verify in-memory pre-freeze and tray transitionDepth during Phase A SetModalBlocked.
+	// Verify in-memory Phase A pre-freeze completed before Phase B-0 hardware gates run
+	// outside syncingModal, and that all hardware gates precede every Phase B outbound/callback.
+	var sawGateSyncing, sawGatePhaseB bool
+	var sawGateDepth uint8
 	auditWin.onModalBlocked = func(blocked bool) {
 		if blocked {
+			sawGateSyncing = app.syncingModal
+			sawGatePhaseB = app.modalSync.phaseBActive
+			sawGateDepth = app.modalSync.gateDepth
 			trayClosedInPhaseA = !tr.PanelOpen()
 			trayFrozenDuringBlock = tr.panel.rt != nil && tr.panel.rt.hidden
 			trayDepthDuringBlock = tr.panel.transitionDepth
@@ -230,25 +254,42 @@ func TestWindowModalityPhaseDecouple_PhaseAAllowlistNeverCallsProhibitedOutbound
 	}
 
 	p.violations = nil
-	p.phaseAHints = nil
+	p.phaseB0Gates = nil
+	p.order = nil
 	m := app.OpenWindow(WindowOptions{Title: "AppModal", Modal: WindowModalityApplication, Width: 200, Height: 120}, emptyView())
 	defer m.Close()
 
 	if len(p.violations) > 0 {
-		t.Fatalf("Phase A allowlist violated: %v", p.violations)
+		t.Fatalf("Phase A pure-memory contract violated: %v", p.violations)
+	}
+	if sawGateSyncing || !sawGatePhaseB || sawGateDepth != 1 {
+		t.Fatalf("hardware gate did not run in Phase B-0 under phaseBActive: syncing=%v phaseB=%v gateDepth=%d",
+			sawGateSyncing, sawGatePhaseB, sawGateDepth)
 	}
 	if !trayClosedInPhaseA || !trayFrozenDuringBlock || trayDepthDuringBlock <= 0 || winCaptureDuringBlock != "" {
-		t.Fatalf("Phase A pre-freeze invariant failed: trayClosed=%v trayFrozen=%v transDepth=%d cap=%q",
+		t.Fatalf("Phase A pre-freeze invariant failed before Phase B-0: trayClosed=%v trayFrozen=%v transDepth=%d cap=%q",
 			trayClosedInPhaseA, trayFrozenDuringBlock, trayDepthDuringBlock, winCaptureDuringBlock)
 	}
-	if !slices.Contains(p.phaseAHints, "SetModalBlocked:Main") ||
-		!slices.Contains(p.phaseAHints, "SetKeyCapture(false):Main") ||
-		!slices.Contains(p.phaseAHints, "SetCursor(default):Main") {
-		t.Fatalf("expected Phase A allowlist hints on Main, got %v", p.phaseAHints)
+	if !slices.Contains(p.phaseB0Gates, "SetModalBlocked:Main") ||
+		!slices.Contains(p.phaseB0Gates, "SetKeyCapture(false):Main") ||
+		!slices.Contains(p.phaseB0Gates, "SetCursor(default):Main") {
+		t.Fatalf("expected Phase B-0 hardware gates on Main, got %v", p.phaseB0Gates)
 	}
-	if tr.panel.transitionDepth != 0 || popOpen || !win.rt.modalBlocked || app.syncingModal || app.modalSync.phaseBActive {
-		t.Fatalf("post-sync state mismatch: transDepth=%d popOpen=%v blocked=%v syncing=%v phaseB=%v",
-			tr.panel.transitionDepth, popOpen, win.rt.modalBlocked, app.syncingModal, app.modalSync.phaseBActive)
+	firstBIdx := slices.IndexFunc(p.order, func(s string) bool { return strings.HasPrefix(s, "B:") })
+	lastB0Idx := -1
+	for i, s := range p.order {
+		if strings.HasPrefix(s, "B0:") {
+			lastB0Idx = i
+		}
+	}
+	if firstBIdx < 0 || lastB0Idx < 0 || lastB0Idx >= firstBIdx {
+		t.Fatalf("Phase B-0 hardware gates did not strictly precede all Phase B outbound/callbacks: order=%v", p.order)
+	}
+	if tr.panel.transitionDepth != 0 || popOpen || !win.rt.modalBlocked || win.rt.needsModalGateSync() ||
+		app.syncingModal || app.modalSync.phaseBActive || app.modalSync.gateDepth != 0 {
+		t.Fatalf("post-sync state mismatch: transDepth=%d popOpen=%v blocked=%v gateSync=%v syncing=%v phaseB=%v gateDepth=%d",
+			tr.panel.transitionDepth, popOpen, win.rt.modalBlocked, win.rt.needsModalGateSync(),
+			app.syncingModal, app.modalSync.phaseBActive, app.modalSync.gateDepth)
 	}
 }
 
@@ -832,17 +873,18 @@ func TestWindowModalityPhaseDecouple_ShowSelfWithoutFocusAlignment(t *testing.T)
 		defer m.Close()
 
 		p.violations = nil
+		win.rt.hidden = false
 		app.syncingModal = true
-		win.rt.showSelfWithoutFocus()
+		ok := win.rt.suppressNewlyShownModalWindow()
 		app.syncingModal = false
-		if len(p.violations) != 0 || dismissed != 0 || !win.rt.hasPendingModalSync() {
-			t.Fatalf("showSelfWithoutFocus during syncingModal violated Phase A allowlist: violations=%v dis=%d hasQ=%v",
-				p.violations, dismissed, win.rt.hasPendingModalSync())
+		if !ok || len(p.violations) != 0 || dismissed != 0 || !win.rt.hasPendingModalSync() || !win.rt.needsModalGateSync() {
+			t.Fatalf("suppressNewlyShownModalWindow during syncingModal violated pure-memory Phase A: ok=%v violations=%v dis=%d hasQ=%v gateSync=%v",
+				ok, p.violations, dismissed, win.rt.hasPendingModalSync(), win.rt.needsModalGateSync())
 		}
 		app.syncModalState()
-		if dismissed != 1 || popOpen || win.rt.hasPendingModalSync() {
-			t.Fatalf("subsequent syncModalState did not drain queued showSelf suppress: dis=%d popOpen=%v hasQ=%v",
-				dismissed, popOpen, win.rt.hasPendingModalSync())
+		if dismissed != 1 || popOpen || win.rt.hasPendingModalSync() || win.rt.needsModalGateSync() {
+			t.Fatalf("subsequent syncModalState did not flush gates and drain queued suppress: dis=%d popOpen=%v hasQ=%v gateSync=%v",
+				dismissed, popOpen, win.rt.hasPendingModalSync(), win.rt.needsModalGateSync())
 		}
 	})
 
@@ -1021,20 +1063,24 @@ func TestWindowModalityPhaseDecouple_PreRetiredStackCapAndSlowPathSpill(t *testi
 }
 
 func TestWindowModalityPhaseDecouple_PanicRecoveryMatrix(t *testing.T) {
-	t.Run("PhaseA_SetModalBlocked_Panic", func(t *testing.T) {
+	t.Run("PhaseB0_SetModalBlocked_Panic", func(t *testing.T) {
 		p := &s5ModalPlat{}
 		app := stage1NewApp(t, p)
 		defer app.shutdown()
 
-		win := app.OpenWindow(WindowOptions{Title: "W", Width: 200, Height: 140}, emptyView())
+		win := app.OpenWindow(WindowOptions{Title: "W1", Width: 200, Height: 140}, emptyView())
+		win2 := app.OpenWindow(WindowOptions{Title: "W2", Width: 200, Height: 140}, emptyView())
 		spy := p.s5Wins[0]
+		spy2 := p.s5Wins[1]
 		win.rt.produceFrame(true)
+		win2.rt.produceFrame(true)
 		spy.onModalBlocked = func(blocked bool) {
 			if blocked {
-				panic("phaseA-boom")
+				panic("phaseB0-boom")
 			}
 		}
 
+		p.posts = nil
 		var caught any
 		func() {
 			defer func() { caught = recover() }()
@@ -1042,15 +1088,24 @@ func TestWindowModalityPhaseDecouple_PanicRecoveryMatrix(t *testing.T) {
 		}()
 		spy.onModalBlocked = nil
 
-		if caught != "phaseA-boom" || app.syncingModal || app.modalSync.phaseBActive ||
-			app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 || win.rt.hasPendingModalSync() {
-			t.Fatalf("Phase A panic left dirty state: caught=%v syncing=%v phaseB=%v depth=%d steps=%d hasQ=%v",
-				caught, app.syncingModal, app.modalSync.phaseBActive, app.modalSync.burstDepth, app.modalSync.burstSteps, win.rt.hasPendingModalSync())
+		if caught != "phaseB0-boom" || app.syncingModal || app.modalSync.phaseBActive ||
+			app.modalSync.gateDepth != 0 || app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 ||
+			!win2.rt.needsModalGateSync() || !app.modalSync.drainPosted || len(p.posts) != 1 {
+			t.Fatalf("Phase B-0 panic left dirty state or missed sibling gate fallback: caught=%v syncing=%v sync=%+v w2Gate=%v posts=%d",
+				caught, app.syncingModal, app.modalSync, win2.rt.needsModalGateSync(), len(p.posts))
+		}
+		for _, fn := range slices.Clone(p.posts) {
+			fn()
+		}
+		if !spy2.modalBlocked || win2.rt.needsModalGateSync() || win.rt.hasPendingModalSync() || win2.rt.hasPendingModalSync() || app.modalSync.drainPosted {
+			t.Fatalf("fallback drain did not finish sibling hardware gate and queues: spy2=%v w2Gate=%v q=(%v,%v) posted=%v",
+				spy2.modalBlocked, win2.rt.needsModalGateSync(), win.rt.hasPendingModalSync(), win2.rt.hasPendingModalSync(), app.modalSync.drainPosted)
 		}
 		// Closing modal recovers full normal modal operation.
 		app.windows[len(app.windows)-1].handle.Close()
-		if win.rt.modalBlocked || spy.modalBlocked {
-			t.Fatalf("window remained blocked after modal close: rt=%v spy=%v", win.rt.modalBlocked, spy.modalBlocked)
+		if win.rt.modalBlocked || spy.modalBlocked || win2.rt.modalBlocked || spy2.modalBlocked {
+			t.Fatalf("windows remained blocked after modal close: w1=(%v,%v) w2=(%v,%v)",
+				win.rt.modalBlocked, spy.modalBlocked, win2.rt.modalBlocked, spy2.modalBlocked)
 		}
 	})
 
@@ -1183,33 +1238,33 @@ func TestWindowModalityPhaseDecouple_ThreadedTrayPhaseAZeroNotifyUI(t *testing.T
 	app.executor = exec
 	defer func() { app.executor = inlineRenderExecutor{} }()
 
-	sawPhaseA := false
-	phaseAPermitted := true
-	phaseAHasPending := false
-	phaseAReceipts := -1
-	phaseADrainSched := true
-	phaseAPosts := -1
+	sawPhaseB0 := false
+	phaseB0Permitted := true
+	phaseB0HasPending := false
+	phaseB0Receipts := -1
+	phaseB0DrainSched := true
+	phaseB0Posts := -1
 	spyMain.onModalBlocked = func(blocked bool) {
-		if !blocked || !app.syncingModal {
+		if !blocked || app.syncingModal || app.modalSync.gateDepth == 0 {
 			return
 		}
-		sawPhaseA = true
+		sawPhaseB0 = true
 		exec.mu.Lock()
-		phaseAPermitted = slot.permitted
-		phaseAHasPending = slot.hasPending
-		phaseAReceipts = len(exec.receipts)
-		phaseADrainSched = exec.uiDrainScheduled
+		phaseB0Permitted = slot.permitted
+		phaseB0HasPending = slot.hasPending
+		phaseB0Receipts = len(exec.receipts)
+		phaseB0DrainSched = exec.uiDrainScheduled
 		exec.mu.Unlock()
-		phaseAPosts = len(p.posts)
+		phaseB0Posts = len(p.posts)
 	}
 
 	p.posts = nil
 	m.Activate()
 	app.executor = inlineRenderExecutor{}
 
-	if !sawPhaseA || phaseAPermitted || !phaseAHasPending || phaseAReceipts != 0 || phaseADrainSched || phaseAPosts != 0 {
-		t.Fatalf("Phase A disallowWindowPresent leaked outbound/receipt: saw=%v perm=%v pending=%v receipts=%d sched=%v posts=%d",
-			sawPhaseA, phaseAPermitted, phaseAHasPending, phaseAReceipts, phaseADrainSched, phaseAPosts)
+	if !sawPhaseB0 || phaseB0Permitted || !phaseB0HasPending || phaseB0Receipts != 0 || phaseB0DrainSched || phaseB0Posts != 0 {
+		t.Fatalf("Phase A disallowWindowPresent leaked outbound/receipt before Phase B: saw=%v perm=%v pending=%v receipts=%d sched=%v posts=%d",
+			sawPhaseB0, phaseB0Permitted, phaseB0HasPending, phaseB0Receipts, phaseB0DrainSched, phaseB0Posts)
 	}
 	exec.mu.Lock()
 	afterPending := slot.hasPending
@@ -2781,7 +2836,7 @@ func TestWindowModalityPhaseDecouple_ConvergeModalDismissAbortsOnEpochABA(t *tes
 	}
 }
 
-func TestWindowModalityPhaseDecouple_PhaseBPanicRestoresPendingPlatformHides(t *testing.T) {
+func TestWindowModalityPhaseDecouple_PhaseB0HideReentryAndPhaseBPanicRecovery(t *testing.T) {
 	p := &modalAuditPlatform{}
 	app := stage1NewApp(t, p)
 	p.app = app
@@ -2806,11 +2861,12 @@ func TestWindowModalityPhaseDecouple_PhaseBPanicRestoresPendingPlatformHides(t *
 	ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
 	ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
 
-	// Hide winHide inside Phase A so its platform Hide is deferred in syncModalState's local hides batch.
-	hidInPhaseA := false
+	// Hide winHide inside Phase B-0 SetModalBlocked; because Phase A already ended,
+	// winHide.Hide() completes its own platform Hide cleanly without deferring into a hidden queue.
+	hidInPhaseB0 := false
 	dragSpy.onModalBlocked = func(blocked bool) {
-		if blocked && !hidInPhaseA {
-			hidInPhaseA = true
+		if blocked && !hidInPhaseB0 {
+			hidInPhaseB0 = true
 			winHide.Hide()
 		}
 	}
@@ -2822,18 +2878,18 @@ func TestWindowModalityPhaseDecouple_PhaseBPanicRestoresPendingPlatformHides(t *
 		app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
 	}()
 
-	if caught != "phaseB-hide-boom" || !hidInPhaseA || hideSpy.hides != 0 ||
-		len(app.pendingPlatformHides) != 1 || len(p.posts) != 1 || !app.modalSync.drainPosted {
-		t.Fatalf("Phase B panic lost pendingPlatformHides: caught=%v hidA=%v hides=%d pendingHides=%d posts=%d posted=%v",
-			caught, hidInPhaseA, hideSpy.hides, len(app.pendingPlatformHides), len(p.posts), app.modalSync.drainPosted)
+	if caught != "phaseB-hide-boom" || !hidInPhaseB0 || hideSpy.hides != 1 ||
+		len(p.posts) != 1 || !app.modalSync.drainPosted || !winDrag.rt.hasPendingModalSync() {
+		t.Fatalf("Phase B panic after Phase B-0 Hide re-entry left wrong state: caught=%v hidB0=%v hides=%d posts=%d posted=%v hasQ=%v",
+			caught, hidInPhaseB0, hideSpy.hides, len(p.posts), app.modalSync.drainPosted, winDrag.rt.hasPendingModalSync())
 	}
 
 	for _, fn := range slices.Clone(p.posts) {
 		fn()
 	}
-	if hideSpy.hides != 1 || len(app.pendingPlatformHides) != 0 || app.modalSync.drainPosted {
-		t.Fatalf("fallback drain did not deliver restored platform Hide: hides=%d pendingHides=%d posted=%v",
-			hideSpy.hides, len(app.pendingPlatformHides), app.modalSync.drainPosted)
+	if hideSpy.hides != 1 || app.modalSync.drainPosted || winDrag.rt.hasPendingModalSync() {
+		t.Fatalf("fallback drain duplicated Hide or missed retained queue: hides=%d posted=%v hasQ=%v",
+			hideSpy.hides, app.modalSync.drainPosted, winDrag.rt.hasPendingModalSync())
 	}
 	app.windows[len(app.windows)-1].handle.Close()
 }
@@ -3201,15 +3257,18 @@ func TestWindowModalityPhaseDecouple_FrameBodyCapReRequestsFrameAndPreservesCont
 		win.rt.pendingModalDismiss = true
 		win.rt.needsFrame = false
 		win.rt.visualStale = false
+		win.rt.frameSched.contentLostPending = false
 		genBefore := win.rt.gen
 		spy.frameRequests = 0
 		p.posts = nil
 
-		(*platformHandler)(win.rt).Frame(platform.FrameInfo{ContentLost: true})
+		// Call frameBody directly so Frame()'s outer wrapper does not pre-set visualStale.
+		(*platformHandler)(win.rt).frameBody(platform.FrameInfo{ContentLost: true})
 
-		if win.rt.gen != genBefore || !app.modalBurstCapped() || !win.rt.visualStale || spy.frameRequests == 0 {
-			t.Fatalf("frameBody lost ContentLost/visualStale or frame request on cap: gen=%d->%d capped=%v stale=%v reqs=%d",
-				genBefore, win.rt.gen, app.modalBurstCapped(), win.rt.visualStale, spy.frameRequests)
+		if win.rt.gen != genBefore || !app.modalBurstCapped() || !win.rt.visualStale ||
+			!win.rt.frameSched.contentLostPending || spy.frameRequests == 0 {
+			t.Fatalf("frameBody lost ContentLost/visualStale/contentLostPending or frame request on cap: gen=%d->%d capped=%v stale=%v lostPending=%v reqs=%d",
+				genBefore, win.rt.gen, app.modalBurstCapped(), win.rt.visualStale, win.rt.frameSched.contentLostPending, spy.frameRequests)
 		}
 	})
 }
@@ -3299,6 +3358,11 @@ func TestWindowModalityPhaseDecouple_HeadlessPumpPopPostedCapAndConsecutiveCapsN
 
 	h.Settle()
 
+	for _, err := range h.Errors() {
+		if strings.Contains(err.Error(), "Settle:") {
+			t.Fatalf("Headless Settle timed out unexpectedly: %v", err)
+		}
+	}
 	var settledState bool
 	h.do(func() {
 		settledState = !popOpen && !h.app.modalBurstCapped() && !h.app.modalSync.drainPosted &&
@@ -3479,34 +3543,28 @@ func TestWindowModalityPhaseDecouple_DrainDeferredModalWorkMultiWindowBudgetAndS
 }
 
 func TestWindowModalityPhaseDecouple_OnErrorPanicNoDuplicateHideAndPostPanicNeverLocksLatch(t *testing.T) {
-	t.Run("OnErrorPanicOnCapDoesNotDuplicatePlatformHide", func(t *testing.T) {
+	t.Run("OnErrorPanicOnCapDeliversHardwareGatesAndNoDuplicateHide", func(t *testing.T) {
 		p := &modalAuditPlatform{}
 		app := stage1NewApp(t, p)
 		p.app = app
 		defer app.shutdown()
 
+		onErrorPhaseBActive := true
+		panicOnCapErr := true
 		app.OnError(func(err error) {
-			if strings.Contains(err.Error(), "modal state sync exceeded") {
+			if panicOnCapErr && strings.Contains(err.Error(), "modal state sync exceeded") {
+				onErrorPhaseBActive = app.modalSync.phaseBActive
 				panic("onError-cap-boom")
 			}
 		})
 
-		var m *Window
 		popOpen := true
-		keepCapping := true
 		win := app.OpenWindow(WindowOptions{Title: "W", Width: 220, Height: 140}, newView(func(*Cx) Element {
 			col := Div().ID("root").Width(220).Height(140)
 			if popOpen {
 				col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
 					OnDismiss(func(*Cx) {
 						popOpen = false
-						if !keepCapping {
-							return
-						}
-						for range 9 {
-							m.Hide()
-							m.Activate()
-						}
 					}).Content(Text("Pop")))
 			}
 			return col
@@ -3517,39 +3575,51 @@ func TestWindowModalityPhaseDecouple_OnErrorPanicNoDuplicateHideAndPostPanicNeve
 		win.rt.produceFrame(true)
 		winHide.rt.produceFrame(true)
 
-		// Hide winHide during Phase A of the capped 17th step so syncModalState's local hides slice
-		// hands it to handleModalBurstCap right before OnError panics.
+		m := app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
+		defer m.Close()
+
+		// Simulate an outermost burst scope that has already consumed all 16 steps (so the
+		// next top-level syncModalState is capped while owning Phase B). Phase B-0 must still
+		// flush SetModalBlocked(true) immediately without pass-through, release phaseBActive
+		// before handleModalBurstCap() invokes OnError, and never duplicate a completed Hide.
 		hidOnCapStep := false
 		winSpy.onModalBlocked = func(blocked bool) {
-			if blocked && app.syncingModal && app.modalBurstCapped() && !hidOnCapStep {
+			if blocked && !app.syncingModal && app.modalBurstCapped() && !hidOnCapStep {
 				hidOnCapStep = true
+				// Hide completes cleanly while OnError panic is deferred to the outer cap step.
+				panicOnCapErr = false
 				winHide.Hide()
+				panicOnCapErr = true
+				app.modalSync.burstWarned = false
 			}
 		}
-
-		m = app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
-		defer m.Close()
 
 		p.posts = nil
 		var caught any
 		func() {
 			defer func() { caught = recover() }()
+			var scope modalBurstScope
+			scope.enter(app)
+			defer func() { scope.exit(false) }()
+			app.modalSync.burstSteps = maxModalBurstSteps
 			m.Activate()
 		}()
+		winSpy.onModalBlocked = nil
 
-		if caught != "onError-cap-boom" || !hidOnCapStep || hideSpy.hides != 0 ||
-			len(app.pendingPlatformHides) != 1 || !app.modalSync.drainPosted || !app.modalBurstCapped() {
-			t.Fatalf("OnError panic corrupted pendingPlatformHides or latch: caught=%v hidOnCap=%v hides=%d pendingHides=%d sync=%+v",
-				caught, hidOnCapStep, hideSpy.hides, len(app.pendingPlatformHides), app.modalSync)
+		if caught != "onError-cap-boom" || !hidOnCapStep || !winSpy.modalBlocked || win.rt.needsModalGateSync() ||
+			hideSpy.hides != 1 || !app.modalSync.drainPosted || !app.modalBurstCapped() ||
+			app.modalSync.phaseBActive || onErrorPhaseBActive {
+			t.Fatalf("OnError panic on cap broke gate delivery or phaseBActive release: caught=%v hidOnCap=%v spyBlk=%v gateSync=%v hides=%d onErrPhaseB=%v sync=%+v",
+				caught, hidOnCapStep, winSpy.modalBlocked, win.rt.needsModalGateSync(), hideSpy.hides, onErrorPhaseBActive, app.modalSync)
 		}
 
-		keepCapping = false
+		panicOnCapErr = false
 		for _, fn := range slices.Clone(p.posts) {
 			fn()
 		}
-		if hideSpy.hides != 1 || len(app.pendingPlatformHides) != 0 || app.modalBurstCapped() || app.modalSync.drainPosted {
-			t.Fatalf("fallback drain duplicated or dropped platform Hide after OnError panic: hides=%d pendingHides=%d sync=%+v",
-				hideSpy.hides, len(app.pendingPlatformHides), app.modalSync)
+		if hideSpy.hides != 1 || app.modalBurstCapped() || app.modalSync.drainPosted || win.rt.hasPendingModalSync() || popOpen {
+			t.Fatalf("fallback drain duplicated Hide or left latch armed: hides=%d sync=%+v hasQ=%v popOpen=%v",
+				hideSpy.hides, app.modalSync, win.rt.hasPendingModalSync(), popOpen)
 		}
 	})
 
@@ -3605,7 +3675,7 @@ func TestWindowModalityPhaseDecouple_OnErrorPanicNoDuplicateHideAndPostPanicNeve
 		}
 		if app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 || app.modalSync.burstCapped ||
 			app.modalSync.burstWarned || app.modalSync.drainPosted || app.modalSync.postingFallback ||
-			app.modalSync.phaseBActive || app.syncingModal {
+			app.modalSync.phaseBActive || app.modalSync.gateDepth != 0 || app.syncingModal {
 			t.Fatalf("double Post panic permanently locked modal burst latch: %+v syncing=%v", app.modalSync, app.syncingModal)
 		}
 
@@ -3657,60 +3727,79 @@ func TestWindowModalityPhaseDecouple_OnErrorPanicNoDuplicateHideAndPostPanicNeve
 		}
 	})
 
-	t.Run("PhaseAPanicPreservesPreExistingPendingPlatformHides", func(t *testing.T) {
+	t.Run("StaleHostFrameInvalidationAndQueueCoalescingUnderCappedBurst", func(t *testing.T) {
 		p := &modalAuditPlatform{}
 		app := stage1NewApp(t, p)
 		p.app = app
 		defer app.shutdown()
+		app.OnError(func(error) {})
 
 		win := app.OpenWindow(WindowOptions{Title: "W", Width: 200, Height: 120}, emptyView())
-		winExisting := app.OpenWindow(WindowOptions{Title: "PreHide", Width: 200, Height: 120}, emptyView())
-		winNew := app.OpenWindow(WindowOptions{Title: "NewHide", Width: 200, Height: 120}, emptyView())
-		spyW := p.auditWins[0]
-		spyExisting := p.auditWins[1]
-		spyNew := p.auditWins[2]
+		win2 := app.OpenWindow(WindowOptions{Title: "W2", Width: 200, Height: 120}, emptyView())
+		spy1 := p.auditWins[0]
+		spy2 := p.auditWins[1]
 		win.rt.produceFrame(true)
-		winExisting.rt.produceFrame(true)
-		winNew.rt.produceFrame(true)
+		win2.rt.produceFrame(true)
 
-		// Stage a pre-existing deferred platform Hide before runModalPhaseA starts.
-		hideGenExisting, ok := winExisting.rt.prepareHideSelf()
-		if !ok {
-			t.Fatal("prepareHideSelf failed for winExisting")
-		}
-		app.pendingPlatformHides = append(app.pendingPlatformHides, pendingHideWindow{
-			rt:      winExisting.rt,
-			hideGen: hideGenExisting,
+		// Stage an in-flight host frame on win2 and panic on win1's Phase B-0 SetModalBlocked.
+		// Phase A must mark hostSyncEpoch++ without invoking pf.end(false); fallback must balance it.
+		hostEndCalls := 0
+		hostEndCommitted := true
+		win2.rt.storeHostFrame(win2.rt.gen, win2.rt.hostSyncEpoch, func(ok bool) {
+			hostEndCalls++
+			hostEndCommitted = ok
+			p.notePhaseB("hostFrame.end")
 		})
-
-		// Hide winNew inside Phase A and then panic before Phase A finishes.
-		spyW.onModalBlocked = func(blocked bool) {
-			if blocked && app.syncingModal {
-				winNew.Hide()
-				panic("phaseA-preserve-boom")
+		spy1.onModalBlocked = func(blocked bool) {
+			if blocked {
+				panic("gate-panic-boom")
 			}
 		}
 
+		p.violations = nil
 		p.posts = nil
 		var caught any
 		func() {
 			defer func() { caught = recover() }()
 			app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
 		}()
-		spyW.onModalBlocked = nil
+		spy1.onModalBlocked = nil
 
-		if caught != "phaseA-preserve-boom" || len(app.pendingPlatformHides) != 1 ||
-			app.pendingPlatformHides[0].rt != winExisting.rt || spyExisting.hides != 0 || spyNew.hides != 0 {
-			t.Fatalf("Phase A panic wiped pre-existing or failed to roll back new pendingPlatformHides: caught=%v pending=%+v hides=(%d,%d)",
-				caught, app.pendingPlatformHides, spyExisting.hides, spyNew.hides)
+		if caught != "gate-panic-boom" || len(p.violations) != 0 || hostEndCalls != 0 ||
+			!win2.rt.needsModalGateSync() || len(p.posts) != 1 {
+			t.Fatalf("Phase B-0 panic did not preserve sibling stale-host gate: caught=%v viol=%v endCalls=%d gateSync=%v posts=%d",
+				caught, p.violations, hostEndCalls, win2.rt.needsModalGateSync(), len(p.posts))
 		}
 		for _, fn := range slices.Clone(p.posts) {
 			fn()
 		}
-		if spyExisting.hides != 1 || len(app.pendingPlatformHides) != 0 {
-			t.Fatalf("pre-existing deferred Hide was not delivered by fallback: hides=%d pending=%d",
-				spyExisting.hides, len(app.pendingPlatformHides))
+		if hostEndCalls != 1 || hostEndCommitted || !spy2.modalBlocked || win2.rt.needsModalGateSync() {
+			t.Fatalf("fallback did not balance sibling stale host frame and gate: endCalls=%d ok=%v spy2=%v gateSync=%v",
+				hostEndCalls, hostEndCommitted, spy2.modalBlocked, win2.rt.needsModalGateSync())
 		}
-		app.windows[len(app.windows)-1].handle.Close()
+
+		// Verify O(1) queue coalescing for superseded Suppress/Unblock and postCommitModalStep dedup.
+		m := app.windows[len(app.windows)-1].handle
+		win.rt.building = true
+		win.rt.clearModalQueue()
+		win.rt.discardQueuedPostCommit()
+		app.modalSync.burstCapped = true
+		app.modalSync.burstWarned = true
+		app.modalSync.drainPosted = true
+		for range 50 {
+			m.Hide()
+			m.Activate()
+		}
+		win.rt.building = false
+		if len(win.rt.modalSync.queue) != 1 || win.rt.modalSync.queue[0].kind != modalEffectSuppress {
+			t.Fatalf("superseded Suppress/Unblock entries were not coalesced O(1): queue=%+v", win.rt.modalSync.queue)
+		}
+		if len(win.rt.postCommit) != 1 || win.rt.postCommit[0].kind != postCommitModalStep {
+			t.Fatalf("postCommitModalStep entries were not deduplicated: len=%d", len(win.rt.postCommit))
+		}
+		app.clearModalBurstLatch()
+		app.modalSync.drainPosted = false
+		win.rt.drainPostCommit()
+		m.Close()
 	})
 }

@@ -149,7 +149,7 @@ func (w *windowRuntime) hasPrioritySafeExitInterrupt() bool {
 	if w == nil {
 		return false
 	}
-	if w.pendingModalDismiss || w.hasPendingModalSync() || w.hasPendingHeadlessActivation() {
+	if w.pendingModalDismiss || w.hasPendingModalSync() || w.hasPendingHeadlessActivation() || w.needsModalGateSync() {
 		return true
 	}
 	if p := w.trayPanel; p != nil && !p.destroyed {
@@ -594,9 +594,9 @@ func (w *windowRuntime) abortDrainPendingInputs(prevPhase inputExitPhase) {
 	w.dropPendingInputs()
 }
 
-func (w *windowRuntime) drainPrioritySafeExitInterrupts() {
+func (w *windowRuntime) drainPrioritySafeExitInterrupts() bool {
 	if w == nil {
-		return
+		return false
 	}
 	var scope modalBurstScope
 	if w.app != nil {
@@ -606,6 +606,7 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() {
 	defer func() {
 		scope.exit(completed)
 	}()
+	ranAny := false
 	for range 8 {
 		progressed := false
 		if w.canDrainModalQueueAtSafeExit() {
@@ -614,12 +615,15 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() {
 			}
 			if w.app.modalBurstCapped() {
 				completed = true
-				return
+				return ranAny || progressed
 			}
 		}
 		if p := w.trayPanel; p != nil && !p.destroyed && p.pendingClose != nil && w.canRunSafeExitStep() && w.canSettleTrayCloseNow() {
+			before := p.pendingClose
 			w.drainPendingTrayCloses()
-			progressed = true
+			if p.pendingClose != before {
+				progressed = true
+			}
 		}
 		if p := w.trayPanel; p != nil && !p.destroyed && w.canRunSafeExitStep() && w.canSettleTrayCloseNow() {
 			switch p.showPhase {
@@ -635,41 +639,44 @@ func (w *windowRuntime) drainPrioritySafeExitInterrupts() {
 					progressed = true
 				} else {
 					p.showPhase = trayShowIdle
+					progressed = true
 				}
 			}
 		}
 		if w.canRunPendingModalDismiss() {
 			w.pendingModalDismiss = false
 			w.convergeModalDismiss()
+			progressed = true
 			if w.app.modalBurstCapped() {
 				completed = true
-				return
+				return true
 			}
-			progressed = true
 		}
-		if w.app.modalBurstCapped() {
-			completed = true
-			return
+		if progressed {
+			ranAny = true
 		}
-		if !progressed {
+		if w.app.modalBurstCapped() || !progressed {
 			break
 		}
 	}
 	completed = true
+	return ranAny
 }
 
-func (w *windowRuntime) drainPendingInputsAtSafeExit(shouldStop func() bool) {
+func (w *windowRuntime) drainPendingInputsAtSafeExit(shouldStop func() bool) bool {
 	if w == nil || w.inputExitPhase == inputExitReplaying {
-		return
+		return false
 	}
 	prevPhase := w.inputExitPhase
 	w.inputExitPhase = inputExitReplaying
 	defer w.abortDrainPendingInputs(prevPhase)
 
 	replayed := 0
+	consumed := false
 	for len(w.pendingInputs) > 0 {
 		if w.isClosingOrClosed() {
 			w.dropPendingInputs()
+			consumed = true
 			break
 		}
 		if w.inProduceFrame() || w.building || w.commitPhase != phaseIdle {
@@ -684,6 +691,7 @@ func (w *windowRuntime) drainPendingInputsAtSafeExit(shouldStop func() bool) {
 			break
 		}
 		item := w.popPendingInputHead()
+		consumed = true
 		if !w.replayPendingInput(item) {
 			continue
 		}
@@ -697,6 +705,7 @@ func (w *windowRuntime) drainPendingInputsAtSafeExit(shouldStop func() bool) {
 		}
 	}
 	w.inputExitPhase = prevPhase
+	return consumed
 }
 
 func (w *windowRuntime) replayPendingInput(item pendingInput) bool {

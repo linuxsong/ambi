@@ -161,6 +161,10 @@ func (b *ButtonElement) lowerButton(th *Theme, inToolbar bool) *DivElement {
 }
 
 func (b *ButtonElement) lowerButtonScaled(th *Theme, inToolbar bool, heightScale float32) *DivElement {
+	return b.lowerButtonMetrics(th, inToolbar, effectiveMetrics(th, ControlSizeRegular, heightScale))
+}
+
+func (b *ButtonElement) lowerButtonMetrics(th *Theme, inToolbar bool, m controlMetrics) *DivElement {
 	content := b.contentElement()
 	d := &DivElement{base: b.base, onClick: b.onClick, action: b.action, focusable: true, tooltip: b.tooltip}
 	d.role = RoleButton
@@ -169,26 +173,26 @@ func (b *ButtonElement) lowerButtonScaled(th *Theme, inToolbar bool, heightScale
 	}
 	subtle := b.emphasis == buttonEmphasisSubtle || (inToolbar && b.emphasis == buttonEmphasisDefault && !b.destructive)
 	solidPrimary := b.emphasis == buttonEmphasisPrimary && !b.destructive
-	ctrlScale := max(1, heightScale)
+	ctrlH := m.minHeight
 	if content == nil && b.icon != nil && b.text == "" {
-		ctrlScale = 1
+		ctrlH = m.baseHeight
 	}
 	def := &Style{}
 	def.Row().AlignItems(Center).JustifyContent(Center).
-		Radius(th.Radius).TextColor(th.Text).applyBodyDefaults(th).
+		Radius(m.radius).TextColor(th.Text).applyControlBodyDefaults(m.fontSize).
 		Cursor(CursorPointer).Shrink(0)
 	if content != nil {
-		def.MinHeight(th.ControlHeight * ctrlScale)
+		def.MinHeight(ctrlH)
 	} else {
-		def.Height(th.ControlHeight * ctrlScale)
+		def.Height(ctrlH)
 		if !(b.icon != nil && b.text == "") {
 			d.flags |= divSingleLineTextControl
 		}
 	}
 	if subtle {
-		def.PaddingX(8)
+		def.PaddingX(m.subtlePadX)
 	} else {
-		def.PaddingX(12).Border(1, th.Border).Background(th.Surface)
+		def.PaddingX(m.buttonPadX).Border(1, th.Border).Background(th.Surface)
 	}
 	th.fastTransition(def)
 	fgColor := th.Text
@@ -256,7 +260,7 @@ func (b *ButtonElement) lowerButtonScaled(th *Theme, inToolbar bool, heightScale
 		spinColor = b.style.textColor
 	}
 	loadingSpinner := func() *SpinnerElement {
-		sp := Spinner().Size(th.FontSize + 2).TextColor(spinColor)
+		sp := Spinner().Size(m.fontSize + 2).TextColor(spinColor)
 		sp.attrs().exposure = semanticHidden
 		return sp
 	}
@@ -272,14 +276,14 @@ func (b *ButtonElement) lowerButtonScaled(th *Theme, inToolbar bool, heightScale
 		d.children = append(d.children, wrap)
 	} else {
 		if b.icon != nil {
-			def.Gap(6)
+			def.Gap(m.gap)
 			if b.text == "" {
-				def.PaddingX(0).Width(th.ControlHeight)
+				def.PaddingX(0).Width(m.baseHeight)
 			}
 			if b.loading {
 				d.children = append(d.children, loadingSpinner())
 			} else {
-				d.children = append(d.children, Icon(b.icon).FontSize(th.FontSize+2))
+				d.children = append(d.children, Icon(b.icon).FontSize(m.fontSize+2))
 			}
 		}
 		if b.text != "" || b.icon == nil {
@@ -293,8 +297,8 @@ func (b *ButtonElement) lowerButtonScaled(th *Theme, inToolbar bool, heightScale
 	if ms := b.menuSpec(); ms != nil {
 		d.menu = ms
 		if b.text != "" {
-			def.Gap(6)
-			chevron := Icon(IconChevronDown).FontSize(th.FontSize - 1)
+			def.Gap(m.gap)
+			chevron := Icon(IconChevronDown).FontSize(m.fontSize - 1)
 			if fgColor != th.Text || b.style.set[0]&sTextColor != 0 {
 				chevron.TextColor(spinColor)
 			} else {
@@ -419,7 +423,11 @@ func inputFocusStates(th *Theme, invalid bool, hover, disabled []func(*Style)) s
 }
 
 func (c *CheckboxElement) lower(th *Theme) *DivElement {
-	d := &DivElement{base: c.base, action: c.action, focusable: true}
+	return c.lowerWithMetrics(th, effectiveMetrics(th, ControlSizeRegular, 1), false)
+}
+
+func (c *CheckboxElement) lowerWithMetrics(th *Theme, m controlMetrics, readOnly bool) *DivElement {
+	d := &DivElement{base: c.base, focusable: true}
 	d.role = RoleCheckbox
 	mixed := c.mixed && !c.isSwitch
 	d.checkState = 1
@@ -429,16 +437,23 @@ func (c *CheckboxElement) lower(th *Theme) *DivElement {
 	case c.checked:
 		d.checkState = 2
 	}
-	// Without OnToggle the checkbox is driven by its Action alone (and
-	// Agents need only that action's capability).
-	if next, onToggle := !(c.checked && !mixed), c.onToggle; onToggle != nil {
-		d.toggle = func(cx *Cx) { onToggle(cx, next) }
+	cursor := CursorPointer
+	if readOnly {
+		cursor = CursorDefault
+		d.ownAttrs().semReadOnly = true
+	} else {
+		d.action = c.action
+		// Without OnToggle the checkbox is driven by its Action alone (and
+		// Agents need only that action's capability).
+		if next, onToggle := !(c.checked && !mixed), c.onToggle; onToggle != nil {
+			d.toggle = func(cx *Cx) { onToggle(cx, next) }
+		}
 	}
 	if !d.hasLabel && c.text != "" {
 		d.label, d.hasLabel = c.text, true
 	}
 	def := &Style{}
-	def.Row().AlignItems(Center).Gap(8).MinHeight(20).Cursor(CursorPointer).TextColor(th.Text).applyBodyDefaults(th)
+	def.Row().AlignItems(Center).Gap(m.gap + 2).MinHeight(m.checkboxMinH).Cursor(cursor).TextColor(th.Text).applyControlBodyDefaults(m.fontSize)
 	if c.wrap && c.text != "" {
 		def.AlignItems(Start)
 	}
@@ -449,21 +464,21 @@ func (c *CheckboxElement) lower(th *Theme) *DivElement {
 	if invalid {
 		boxBorder = th.Danger
 	}
-	box := Div().Size(16).Shrink(0).Radius(th.RadiusSmall).Border(1, boxBorder).Background(th.Surface).
+	box := Div().Size(m.checkboxSize).Shrink(0).Radius(th.RadiusSmall).Border(1, boxBorder).Background(th.Surface).
 		AlignItems(Center).JustifyContent(Center)
 	switch {
 	case mixed:
 		box.Background(th.AccentFill).BorderColor(th.AccentFill).
-			Child(Div().Width(8).Height(2).Radius(pillRadius).Background(th.AccentText))
+			Child(Div().Width(roundControlPx(m.checkboxSize / 2)).Height(2).Radius(pillRadius).Background(th.AccentText))
 	case c.checked:
 		box.Background(th.AccentFill).BorderColor(th.AccentFill).
-			Child(Icon(IconCheck).FontSize(12).TextColor(th.AccentText))
+			Child(Icon(IconCheck).FontSize(max(10, m.checkboxSize-4)).TextColor(th.AccentText))
 	}
 	if invalid && (mixed || c.checked) {
 		box.BorderColor(th.Danger)
 	}
 	if c.isSwitch {
-		d.role, box = RoleSwitch, switchBox(th, c.checked, invalid)
+		d.role, box = RoleSwitch, switchBoxWithMetrics(th, c.checked, invalid, m.switchWidth, m.switchHeight)
 	}
 	d.children = []Element{box}
 	if c.text != "" {
@@ -522,7 +537,7 @@ func (t *TextFieldElement) fieldBind() *fieldBinding { return t.bind }
 func (t *TextFieldElement) initialText() string      { return t.value }
 func (t *TextFieldElement) fieldKindName() string    { return "TextField" }
 func (t *TextFieldElement) lowerResolved(b *builder, _ string, value string, bind *Value[string]) *DivElement {
-	return t.lowerWithScaled(b.th, value, bind, b.controlHeightScale(&t.style))
+	return t.lowerWithMetrics(b.th, value, bind, b.controlMetrics(&t.style), b.formReadOnly())
 }
 
 // Placeholder sets the hint shown while the value is empty.
@@ -612,18 +627,21 @@ func (t *TextFieldElement) lowerWith(th *Theme, value string, bind *Value[string
 }
 
 func (t *TextFieldElement) lowerWithScaled(th *Theme, value string, bind *Value[string], heightScale float32) *DivElement {
+	return t.lowerWithMetrics(th, value, bind, effectiveMetrics(th, ControlSizeRegular, heightScale), false)
+}
+
+func (t *TextFieldElement) lowerWithMetrics(th *Theme, value string, bind *Value[string], m controlMetrics, formReadOnly bool) *DivElement {
 	d := &DivElement{base: t.base, action: t.action, focusable: true}
 	d.role = RoleTextField
 	if !d.hasLabel {
 		d.label, d.hasLabel = t.placeholder, t.placeholder != ""
 	}
 	d.tf = &textFieldSpec{value: value, bind: bind, placeholder: t.placeholder, onSubmit: t.onSubmit, onChange: t.onChange,
-		onPaste: t.onPaste, secure: t.secure, readOnly: t.readOnly}
+		onPaste: t.onPaste, secure: t.secure, readOnly: t.readOnly || formReadOnly}
 	invalid := t.isInvalid()
-	ctrlScale := max(1, heightScale)
 	def := &Style{}
-	def.Height(th.ControlHeight*ctrlScale).PaddingX(8).Radius(th.Radius).Border(1, invalidBorderColor(th, invalid)).Background(th.Surface).
-		TextColor(th.Text).applyBodyDefaults(th).Cursor(CursorText).OverflowHidden().MinWidth(40)
+	def.Height(m.minHeight).PaddingX(m.fieldPadX).Radius(m.radius).Border(1, invalidBorderColor(th, invalid)).Background(th.Surface).
+		TextColor(th.Text).applyControlBodyDefaults(m.fontSize).Cursor(CursorText).OverflowHidden().MinWidth(40)
 	d.flags |= divSingleLineTextControl
 	d.defaults = def
 	d.defStates = inputFocusStates(th, invalid, nil, []func(*Style){func(s *Style) { s.Opacity(0.6).Cursor(CursorDefault) }})

@@ -104,6 +104,24 @@ const (
 	ElevationModal
 )
 
+// ControlSize selects the local density tier for controls within a subtree.
+// ControlSizeInherit inherits the enclosing density; the window root resolves
+// to ControlSizeRegular.
+type ControlSize uint8
+
+const (
+	// ControlSizeInherit inherits the enclosing ancestor's density (default).
+	ControlSizeInherit ControlSize = iota
+	// ControlSizeCompact uses a denser height, padding, and font size for toolbars,
+	// inspectors, and compact panels.
+	ControlSizeCompact
+	// ControlSizeRegular uses the standard Theme control dimensions.
+	ControlSizeRegular
+	// ControlSizeLarge uses a taller height, roomier padding, and slightly larger
+	// font size for prominent forms and touch-oriented views.
+	ControlSizeLarge
+)
+
 // Cursor is a pointer shape shown while hovering an element.
 type Cursor uint8
 
@@ -263,9 +281,9 @@ const (
 // parallel worklines can extend disjoint bands without bit collisions:
 //
 //	bits  0..15: edges and logical edge declarations
-//	bits 16..31: layout rare extensions (bit 16 reserved for ADR-074 sControlSize; bits 17..27 grid)
+//	bits 16..31: layout rare extensions (bit 16 sControlSize; bits 17..27 grid)
 //	bits 32..47: paint rare extensions
-//	bits 48..63: text rare extensions (bits 48..49: fontFamily, overflowWrap; bit 50 reserved ADR-086; bit 51: textRole)
+//	bits 48..63: text rare extensions (bits 48..49: fontFamily, overflowWrap; bit 50: textScaleFixed; bit 51: textRole)
 const (
 	sPadStart uint64 = 1 << iota // bit 0
 	sPadEnd
@@ -282,9 +300,10 @@ const (
 )
 
 // Layout rare extension bits in Style.set[1] (bits 16..31).
-// Bit 16 is reserved for ADR-074 sControlSize; bits 17..27 belong to ADR-058 grid.
+// Bit 16 is sControlSize; bits 17..27 are CSS Grid properties.
 const (
-	sGridColumns     uint64 = 1 << (17 + iota) // bit 17 (shared by GridColumnCount)
+	sControlSize     uint64 = 1 << (16 + iota) // bit 16
+	sGridColumns                               // bit 17 (shared by GridColumnCount)
 	sGridRows                                  // bit 18
 	sGridColumn                                // bit 19 (shared by GridColumnAuto)
 	sGridRow                                   // bit 20 (shared by GridRowAuto)
@@ -309,7 +328,7 @@ const (
 	sBorderSides  = sBorderTop | sBorderRight | sBorderBottom | sBorderLeft
 	sGridBits     = sGridColumns | sGridRows | sGridColumn | sGridRow | sGridColumnSpan | sGridRowSpan |
 		sJustifyItems | sJustifySelf | sGridAutoRows | sGridAutoFlow | sGridAutoColumns
-	layoutRareBits = sLogicalEdges | sGridBits
+	layoutRareBits = sLogicalEdges | sControlSize | sGridBits
 )
 
 // Paint rare extension bits in Style.set[1] (bits 32..47).
@@ -469,6 +488,7 @@ type layoutRareStyle struct {
 	gridAutoFlow   GridAutoFlow
 	justifyItems   Align
 	justifySelf    Align
+	controlSize    ControlSize
 }
 
 // paintRareStyle holds sparsely set paint declarations kept out of the hot
@@ -576,6 +596,14 @@ func (s *Style) elevationValue() Elevation {
 		return ElevationNone
 	}
 	return s.paintRareValues().elevation
+}
+
+// controlSizeValue returns s's ControlSize or ControlSizeInherit if unset.
+func (s *Style) controlSizeValue() ControlSize {
+	if s == nil || s.set[1]&sControlSize == 0 {
+		return ControlSizeInherit
+	}
+	return s.layoutRareValues().controlSize
 }
 
 // enterMotion returns s's Enter motion or the zero value if unset.
@@ -844,6 +872,25 @@ func (s *Style) JustifySelf(a Align) *Style {
 func (s *Style) LayoutDirection(d LayoutDirection) *Style {
 	s.layoutDirection = d
 	s.set[0] |= sLayoutDirection
+	return s
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (s *Style) ControlSize(size ControlSize) *Style {
+	if size > ControlSizeLarge {
+		size = ControlSizeInherit
+	}
+	l := s.layoutRareValues()
+	l.controlSize = size
+	s.setLayoutRare(l)
+	s.set[1] |= sControlSize
 	return s
 }
 
@@ -1800,6 +1847,9 @@ func (s *Style) apply(r *Style) {
 						v.justifySelf = rv.justifySelf
 					}
 				}
+				if m1&sControlSize != 0 {
+					v.controlSize = rv.controlSize
+				}
 				s.setLayoutRare(v)
 			}
 		}
@@ -2166,7 +2216,12 @@ func resolveTextRole(r TextRole, th *Theme) (size float32, weight Weight, lineHe
 // LineHeight) on a control defaults style so outer TextRoles cannot leak
 // weight or line height into the control.
 func (s *Style) applyBodyDefaults(th *Theme) *Style {
-	return s.FontSize(th.FontSize).FontWeight(Regular).LineHeight(0)
+	return s.applyControlBodyDefaults(th.FontSize)
+}
+
+// applyControlBodyDefaults sets the explicit base typography triplet using fontSize.
+func (s *Style) applyControlBodyDefaults(fontSize float32) *Style {
+	return s.FontSize(fontSize).FontWeight(Regular).LineHeight(0)
 }
 
 // clearTypographyDefaults strips base typography fields from a nested
@@ -2183,6 +2238,10 @@ func clearTypographyDefaults(s *Style) {
 // (without TextScale), falling back to th.FontSize when s declares neither a
 // finite positive FontSize nor an active TextRole.
 func resolveStaticFontSize(s *Style, th *Theme) float32 {
+	return resolveStaticFontSizeWithDefault(s, th, resolveThemeFontSize(th))
+}
+
+func resolveStaticFontSizeWithDefault(s *Style, th *Theme, fallback float32) float32 {
 	if s != nil {
 		if s.set[0]&sFontSize != 0 && s.fontSize > 0 && !nan(s.fontSize) && !math.IsInf(float64(s.fontSize), 0) {
 			return s.fontSize
@@ -2192,6 +2251,9 @@ func resolveStaticFontSize(s *Style, th *Theme) float32 {
 				return size
 			}
 		}
+	}
+	if fallback > 0 && !nan(fallback) && !math.IsInf(float64(fallback), 0) {
+		return fallback
 	}
 	return resolveThemeFontSize(th)
 }

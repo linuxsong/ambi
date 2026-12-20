@@ -1325,6 +1325,9 @@ func (w *windowRuntime) applyNodeValue(n *node, value nodeValue) *agent.Error {
 		return nil
 	}
 	if n.slider != nil {
+		if n.slider.set == nil {
+			return &agent.Error{Code: agent.ErrBadRequest, Message: n.id + " is read-only"}
+		}
 		n.slider.set(w.nodeContext(n), float32(value.number), false)
 		w.afterHandler(n.owner, causeAgent, n.id)
 		return nil

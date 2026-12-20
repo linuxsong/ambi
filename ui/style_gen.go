@@ -147,6 +147,19 @@ func (e *DivElement) LayoutDirection(d LayoutDirection) *DivElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *DivElement) ControlSize(size ControlSize) *DivElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *DivElement) FlexWrap() *DivElement {
 	e.styleRef().FlexWrap()
@@ -1122,6 +1135,19 @@ func (e *TextElement) JustifySelf(a Align) *TextElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *TextElement) LayoutDirection(d LayoutDirection) *TextElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *TextElement) ControlSize(size ControlSize) *TextElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -2110,6 +2136,19 @@ func (e *ButtonElement) LayoutDirection(d LayoutDirection) *ButtonElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *ButtonElement) ControlSize(size ControlSize) *ButtonElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *ButtonElement) FlexWrap() *ButtonElement {
 	e.styleRef().FlexWrap()
@@ -3085,6 +3124,19 @@ func (e *CheckboxElement) JustifySelf(a Align) *CheckboxElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *CheckboxElement) LayoutDirection(d LayoutDirection) *CheckboxElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *CheckboxElement) ControlSize(size ControlSize) *CheckboxElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -4066,6 +4118,19 @@ func (e *TextFieldElement) LayoutDirection(d LayoutDirection) *TextFieldElement 
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *TextFieldElement) ControlSize(size ControlSize) *TextFieldElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *TextFieldElement) FlexWrap() *TextFieldElement {
 	e.styleRef().FlexWrap()
@@ -5041,6 +5106,19 @@ func (e *SearchFieldElement) JustifySelf(a Align) *SearchFieldElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *SearchFieldElement) LayoutDirection(d LayoutDirection) *SearchFieldElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *SearchFieldElement) ControlSize(size ControlSize) *SearchFieldElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -6022,6 +6100,19 @@ func (e *TextAreaElement) LayoutDirection(d LayoutDirection) *TextAreaElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *TextAreaElement) ControlSize(size ControlSize) *TextAreaElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *TextAreaElement) FlexWrap() *TextAreaElement {
 	e.styleRef().FlexWrap()
@@ -6997,6 +7088,19 @@ func (e *EditorElement) JustifySelf(a Align) *EditorElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *EditorElement) LayoutDirection(d LayoutDirection) *EditorElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *EditorElement) ControlSize(size ControlSize) *EditorElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -7978,6 +8082,19 @@ func (e *SelectElement[T]) LayoutDirection(d LayoutDirection) *SelectElement[T] 
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *SelectElement[T]) ControlSize(size ControlSize) *SelectElement[T] {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *SelectElement[T]) FlexWrap() *SelectElement[T] {
 	e.styleRef().FlexWrap()
@@ -8956,6 +9073,19 @@ func (e *ImageElement) LayoutDirection(d LayoutDirection) *ImageElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *ImageElement) ControlSize(size ControlSize) *ImageElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *ImageElement) FlexWrap() *ImageElement {
 	e.styleRef().FlexWrap()
@@ -9923,6 +10053,19 @@ func (e *IconElement) LayoutDirection(d LayoutDirection) *IconElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *IconElement) ControlSize(size ControlSize) *IconElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *IconElement) FlexWrap() *IconElement {
 	e.styleRef().FlexWrap()
@@ -10872,6 +11015,19 @@ func (e *RadioElement[T]) JustifySelf(a Align) *RadioElement[T] {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *RadioElement[T]) LayoutDirection(d LayoutDirection) *RadioElement[T] {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *RadioElement[T]) ControlSize(size ControlSize) *RadioElement[T] {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -11853,6 +12009,19 @@ func (e *RadioGroupElement[T]) LayoutDirection(d LayoutDirection) *RadioGroupEle
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *RadioGroupElement[T]) ControlSize(size ControlSize) *RadioGroupElement[T] {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *RadioGroupElement[T]) FlexWrap() *RadioGroupElement[T] {
 	e.styleRef().FlexWrap()
@@ -12831,6 +13000,19 @@ func (e *SliderElement) LayoutDirection(d LayoutDirection) *SliderElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *SliderElement) ControlSize(size ControlSize) *SliderElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *SliderElement) FlexWrap() *SliderElement {
 	e.styleRef().FlexWrap()
@@ -13783,6 +13965,19 @@ func (e *RangeSliderElement) LayoutDirection(d LayoutDirection) *RangeSliderElem
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *RangeSliderElement) ControlSize(size ControlSize) *RangeSliderElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *RangeSliderElement) FlexWrap() *RangeSliderElement {
 	e.styleRef().FlexWrap()
@@ -14732,6 +14927,19 @@ func (e *TabsElement) JustifySelf(a Align) *TabsElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *TabsElement) LayoutDirection(d LayoutDirection) *TabsElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *TabsElement) ControlSize(size ControlSize) *TabsElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -15713,6 +15921,19 @@ func (e *SegmentedElement) LayoutDirection(d LayoutDirection) *SegmentedElement 
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *SegmentedElement) ControlSize(size ControlSize) *SegmentedElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *SegmentedElement) FlexWrap() *SegmentedElement {
 	e.styleRef().FlexWrap()
@@ -16688,6 +16909,19 @@ func (e *DisclosureElement) JustifySelf(a Align) *DisclosureElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *DisclosureElement) LayoutDirection(d LayoutDirection) *DisclosureElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *DisclosureElement) ControlSize(size ControlSize) *DisclosureElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -17669,6 +17903,19 @@ func (e *NumberFieldElement) LayoutDirection(d LayoutDirection) *NumberFieldElem
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *NumberFieldElement) ControlSize(size ControlSize) *NumberFieldElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *NumberFieldElement) FlexWrap() *NumberFieldElement {
 	e.styleRef().FlexWrap()
@@ -18644,6 +18891,19 @@ func (e *ComboboxElement) JustifySelf(a Align) *ComboboxElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *ComboboxElement) LayoutDirection(d LayoutDirection) *ComboboxElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *ComboboxElement) ControlSize(size ControlSize) *ComboboxElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -19625,6 +19885,19 @@ func (e *DateFieldElement) LayoutDirection(d LayoutDirection) *DateFieldElement 
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *DateFieldElement) ControlSize(size ControlSize) *DateFieldElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *DateFieldElement) FlexWrap() *DateFieldElement {
 	e.styleRef().FlexWrap()
@@ -20600,6 +20873,19 @@ func (e *TimeFieldElement) JustifySelf(a Align) *TimeFieldElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *TimeFieldElement) LayoutDirection(d LayoutDirection) *TimeFieldElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *TimeFieldElement) ControlSize(size ControlSize) *TimeFieldElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -21581,6 +21867,19 @@ func (e *RangeCalendarElement) LayoutDirection(d LayoutDirection) *RangeCalendar
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *RangeCalendarElement) ControlSize(size ControlSize) *RangeCalendarElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *RangeCalendarElement) FlexWrap() *RangeCalendarElement {
 	e.styleRef().FlexWrap()
@@ -22556,6 +22855,19 @@ func (e *DateRangeFieldElement) JustifySelf(a Align) *DateRangeFieldElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *DateRangeFieldElement) LayoutDirection(d LayoutDirection) *DateRangeFieldElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *DateRangeFieldElement) ControlSize(size ControlSize) *DateRangeFieldElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -23537,6 +23849,19 @@ func (e *ColorPickerElement) LayoutDirection(d LayoutDirection) *ColorPickerElem
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *ColorPickerElement) ControlSize(size ControlSize) *ColorPickerElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *ColorPickerElement) FlexWrap() *ColorPickerElement {
 	e.styleRef().FlexWrap()
@@ -24512,6 +24837,19 @@ func (e *ColorFieldElement) JustifySelf(a Align) *ColorFieldElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *ColorFieldElement) LayoutDirection(d LayoutDirection) *ColorFieldElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *ColorFieldElement) ControlSize(size ControlSize) *ColorFieldElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -25493,6 +25831,19 @@ func (e *SplitElement) LayoutDirection(d LayoutDirection) *SplitElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *SplitElement) ControlSize(size ControlSize) *SplitElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *SplitElement) FlexWrap() *SplitElement {
 	e.styleRef().FlexWrap()
@@ -26460,6 +26811,19 @@ func (e *ProgressElement) LayoutDirection(d LayoutDirection) *ProgressElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *ProgressElement) ControlSize(size ControlSize) *ProgressElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *ProgressElement) FlexWrap() *ProgressElement {
 	e.styleRef().FlexWrap()
@@ -27412,6 +27776,19 @@ func (e *SpinnerElement) LayoutDirection(d LayoutDirection) *SpinnerElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *SpinnerElement) ControlSize(size ControlSize) *SpinnerElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *SpinnerElement) FlexWrap() *SpinnerElement {
 	e.styleRef().FlexWrap()
@@ -28361,6 +28738,19 @@ func (e *WebViewElement) JustifySelf(a Align) *WebViewElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *WebViewElement) LayoutDirection(d LayoutDirection) *WebViewElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *WebViewElement) ControlSize(size ControlSize) *WebViewElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -29328,6 +29718,19 @@ func (e *DialogElement) JustifySelf(a Align) *DialogElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *DialogElement) LayoutDirection(d LayoutDirection) *DialogElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *DialogElement) ControlSize(size ControlSize) *DialogElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -30309,6 +30712,19 @@ func (e *PopoverElement) LayoutDirection(d LayoutDirection) *PopoverElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *PopoverElement) ControlSize(size ControlSize) *PopoverElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *PopoverElement) FlexWrap() *PopoverElement {
 	e.styleRef().FlexWrap()
@@ -31281,6 +31697,19 @@ func (e *SheetElement) LayoutDirection(d LayoutDirection) *SheetElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *SheetElement) ControlSize(size ControlSize) *SheetElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *SheetElement) FlexWrap() *SheetElement {
 	e.styleRef().FlexWrap()
@@ -32250,6 +32679,19 @@ func (e *NavigationStackElement[T]) JustifySelf(a Align) *NavigationStackElement
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *NavigationStackElement[T]) LayoutDirection(d LayoutDirection) *NavigationStackElement[T] {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *NavigationStackElement[T]) ControlSize(size ControlSize) *NavigationStackElement[T] {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -33231,6 +33673,19 @@ func (e *ToolbarElement) LayoutDirection(d LayoutDirection) *ToolbarElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *ToolbarElement) ControlSize(size ControlSize) *ToolbarElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *ToolbarElement) FlexWrap() *ToolbarElement {
 	e.styleRef().FlexWrap()
@@ -34206,6 +34661,19 @@ func (e *InfoBarElement) JustifySelf(a Align) *InfoBarElement {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *InfoBarElement) LayoutDirection(d LayoutDirection) *InfoBarElement {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *InfoBarElement) ControlSize(size ControlSize) *InfoBarElement {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -35187,6 +35655,19 @@ func (e *FieldElement) LayoutDirection(d LayoutDirection) *FieldElement {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *FieldElement) ControlSize(size ControlSize) *FieldElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *FieldElement) FlexWrap() *FieldElement {
 	e.styleRef().FlexWrap()
@@ -36078,6 +36559,2979 @@ func (e *FieldElement) Ref(r *Ref) *FieldElement {
 }
 
 // Hidden removes the element from layout and painting (display: none).
+func (e *FormElement) Hidden(hidden bool) *FormElement {
+	e.styleRef().Hidden(hidden)
+	return e
+}
+
+// Row lays children out horizontally (flex-direction: row, the default).
+func (e *FormElement) Row() *FormElement {
+	e.styleRef().Row()
+	return e
+}
+
+// Column lays children out vertically (flex-direction: column).
+func (e *FormElement) Column() *FormElement {
+	e.styleRef().Column()
+	return e
+}
+
+// RowReverse is flex-direction: row-reverse.
+func (e *FormElement) RowReverse() *FormElement {
+	e.styleRef().RowReverse()
+	return e
+}
+
+// ColumnReverse is flex-direction: column-reverse.
+func (e *FormElement) ColumnReverse() *FormElement {
+	e.styleRef().ColumnReverse()
+	return e
+}
+
+// GridColumn places the element at 0-based column index from the start edge of
+// its grid container (ignored outside a grid). Negative or out-of-range indexes
+// report a frame build error; use GridColumnAuto to restore automatic placement.
+func (e *FormElement) GridColumn(index int) *FormElement {
+	e.styleRef().GridColumn(index)
+	return e
+}
+
+// GridRow places the element at 0-based row index from the top edge of its grid
+// container (ignored outside a grid). Negative or out-of-range indexes report a
+// frame build error; use GridRowAuto to restore automatic placement.
+func (e *FormElement) GridRow(index int) *FormElement {
+	e.styleRef().GridRow(index)
+	return e
+}
+
+// GridColumnAuto restores automatic column placement for the element, overriding
+// any earlier GridColumn declaration.
+func (e *FormElement) GridColumnAuto() *FormElement {
+	e.styleRef().GridColumnAuto()
+	return e
+}
+
+// GridRowAuto restores automatic row placement for the element, overriding any
+// earlier GridRow declaration.
+func (e *FormElement) GridRowAuto() *FormElement {
+	e.styleRef().GridRowAuto()
+	return e
+}
+
+// GridColumnSpan makes the element span n columns in its grid container
+// (ignored outside a grid). n <= 0 or n > 10000 reports a frame build error.
+func (e *FormElement) GridColumnSpan(n int) *FormElement {
+	e.styleRef().GridColumnSpan(n)
+	return e
+}
+
+// GridRowSpan makes the element span n rows in its grid container (ignored
+// outside a grid). n <= 0 or n > 10000 reports a frame build error.
+func (e *FormElement) GridRowSpan(n int) *FormElement {
+	e.styleRef().GridRowSpan(n)
+	return e
+}
+
+// JustifySelf overrides the grid container's JustifyItems for this element on
+// the inline axis (ignored outside a grid). Baseline behaves as Start.
+func (e *FormElement) JustifySelf(a Align) *FormElement {
+	e.styleRef().JustifySelf(a)
+	return e
+}
+
+// LayoutDirection sets the writing direction of this box and its children.
+// LayoutDirectionAutomatic restores the direction inherited from its parent.
+func (e *FormElement) LayoutDirection(d LayoutDirection) *FormElement {
+	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *FormElement) ControlSize(size ControlSize) *FormElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
+// FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
+func (e *FormElement) FlexWrap() *FormElement {
+	e.styleRef().FlexWrap()
+	return e
+}
+
+// Gap sets the space between children in both directions.
+func (e *FormElement) Gap(v float32) *FormElement {
+	e.styleRef().Gap(v)
+	return e
+}
+
+// GapX sets the horizontal space between children (column-gap).
+func (e *FormElement) GapX(v float32) *FormElement {
+	e.styleRef().GapX(v)
+	return e
+}
+
+// GapY sets the vertical space between children (row-gap).
+func (e *FormElement) GapY(v float32) *FormElement {
+	e.styleRef().GapY(v)
+	return e
+}
+
+// Padding sets padding on all sides.
+func (e *FormElement) Padding(v float32) *FormElement {
+	e.styleRef().Padding(v)
+	return e
+}
+
+// PaddingX sets left and right padding.
+func (e *FormElement) PaddingX(v float32) *FormElement {
+	e.styleRef().PaddingX(v)
+	return e
+}
+
+// PaddingY sets top and bottom padding.
+func (e *FormElement) PaddingY(v float32) *FormElement {
+	e.styleRef().PaddingY(v)
+	return e
+}
+
+// PaddingTop sets top padding.
+func (e *FormElement) PaddingTop(v float32) *FormElement {
+	e.styleRef().PaddingTop(v)
+	return e
+}
+
+// PaddingRight sets right padding.
+func (e *FormElement) PaddingRight(v float32) *FormElement {
+	e.styleRef().PaddingRight(v)
+	return e
+}
+
+// PaddingBottom sets bottom padding.
+func (e *FormElement) PaddingBottom(v float32) *FormElement {
+	e.styleRef().PaddingBottom(v)
+	return e
+}
+
+// PaddingLeft sets left padding.
+func (e *FormElement) PaddingLeft(v float32) *FormElement {
+	e.styleRef().PaddingLeft(v)
+	return e
+}
+
+// PaddingStart sets the padding on the logical start side of this box.
+func (e *FormElement) PaddingStart(v float32) *FormElement {
+	e.styleRef().PaddingStart(v)
+	return e
+}
+
+// PaddingEnd sets the padding on the logical end side of this box.
+func (e *FormElement) PaddingEnd(v float32) *FormElement {
+	e.styleRef().PaddingEnd(v)
+	return e
+}
+
+// Margin sets margin on all sides.
+func (e *FormElement) Margin(v float32) *FormElement {
+	e.styleRef().Margin(v)
+	return e
+}
+
+// MarginX sets left and right margin.
+func (e *FormElement) MarginX(v float32) *FormElement {
+	e.styleRef().MarginX(v)
+	return e
+}
+
+// MarginY sets top and bottom margin.
+func (e *FormElement) MarginY(v float32) *FormElement {
+	e.styleRef().MarginY(v)
+	return e
+}
+
+// MarginTop sets top margin.
+func (e *FormElement) MarginTop(v float32) *FormElement {
+	e.styleRef().MarginTop(v)
+	return e
+}
+
+// MarginRight sets right margin.
+func (e *FormElement) MarginRight(v float32) *FormElement {
+	e.styleRef().MarginRight(v)
+	return e
+}
+
+// MarginBottom sets bottom margin.
+func (e *FormElement) MarginBottom(v float32) *FormElement {
+	e.styleRef().MarginBottom(v)
+	return e
+}
+
+// MarginLeft sets left margin.
+func (e *FormElement) MarginLeft(v float32) *FormElement {
+	e.styleRef().MarginLeft(v)
+	return e
+}
+
+// MarginStart sets the margin on the logical start side of this box.
+func (e *FormElement) MarginStart(v float32) *FormElement {
+	e.styleRef().MarginStart(v)
+	return e
+}
+
+// MarginEnd sets the margin on the logical end side of this box.
+func (e *FormElement) MarginEnd(v float32) *FormElement {
+	e.styleRef().MarginEnd(v)
+	return e
+}
+
+// Width sets a fixed width.
+func (e *FormElement) Width(v float32) *FormElement {
+	e.styleRef().Width(v)
+	return e
+}
+
+// Height sets a fixed height.
+func (e *FormElement) Height(v float32) *FormElement {
+	e.styleRef().Height(v)
+	return e
+}
+
+// WidthAuto restores automatic width sizing (CSS width: auto), overriding any
+// earlier fixed or percentage width declaration.
+func (e *FormElement) WidthAuto() *FormElement {
+	e.styleRef().WidthAuto()
+	return e
+}
+
+// HeightAuto restores automatic height sizing (CSS height: auto), overriding
+// any earlier fixed or percentage height declaration.
+func (e *FormElement) HeightAuto() *FormElement {
+	e.styleRef().HeightAuto()
+	return e
+}
+
+// Size sets a fixed width and height.
+func (e *FormElement) Size(v float32) *FormElement {
+	e.styleRef().Size(v)
+	return e
+}
+
+// WidthPercent sets the width as a percentage (0-100) of the parent.
+func (e *FormElement) WidthPercent(p float32) *FormElement {
+	e.styleRef().WidthPercent(p)
+	return e
+}
+
+// HeightPercent sets the height as a percentage (0-100) of the parent.
+func (e *FormElement) HeightPercent(p float32) *FormElement {
+	e.styleRef().HeightPercent(p)
+	return e
+}
+
+// WidthFull makes the element as wide as its parent's content box.
+func (e *FormElement) WidthFull() *FormElement {
+	e.styleRef().WidthFull()
+	return e
+}
+
+// HeightFull makes the element as tall as its parent's content box.
+func (e *FormElement) HeightFull() *FormElement {
+	e.styleRef().HeightFull()
+	return e
+}
+
+// SizeFull fills the parent's content box.
+func (e *FormElement) SizeFull() *FormElement {
+	e.styleRef().SizeFull()
+	return e
+}
+
+// MinWidth sets the minimum width.
+func (e *FormElement) MinWidth(v float32) *FormElement {
+	e.styleRef().MinWidth(v)
+	return e
+}
+
+// MinHeight sets the minimum height.
+func (e *FormElement) MinHeight(v float32) *FormElement {
+	e.styleRef().MinHeight(v)
+	return e
+}
+
+// MaxWidth sets the maximum width.
+func (e *FormElement) MaxWidth(v float32) *FormElement {
+	e.styleRef().MaxWidth(v)
+	return e
+}
+
+// MaxHeight sets the maximum height.
+func (e *FormElement) MaxHeight(v float32) *FormElement {
+	e.styleRef().MaxHeight(v)
+	return e
+}
+
+// MaxWidthNone removes any maximum width limit (CSS max-width: none),
+// overriding earlier MaxWidth declarations such as control defaults.
+func (e *FormElement) MaxWidthNone() *FormElement {
+	e.styleRef().MaxWidthNone()
+	return e
+}
+
+// MaxHeightNone removes any maximum height limit (CSS max-height: none),
+// overriding earlier MaxHeight declarations such as control defaults.
+func (e *FormElement) MaxHeightNone() *FormElement {
+	e.styleRef().MaxHeightNone()
+	return e
+}
+
+// Grow sets flex-grow.
+func (e *FormElement) Grow(v float32) *FormElement {
+	e.styleRef().Grow(v)
+	return e
+}
+
+// Shrink sets flex-shrink (default 1).
+func (e *FormElement) Shrink(v float32) *FormElement {
+	e.styleRef().Shrink(v)
+	return e
+}
+
+// Basis sets flex-basis.
+func (e *FormElement) Basis(v float32) *FormElement {
+	e.styleRef().Basis(v)
+	return e
+}
+
+// Flex1 is flex: 1 1 0 — share the remaining space equally.
+func (e *FormElement) Flex1() *FormElement {
+	e.styleRef().Flex1()
+	return e
+}
+
+// AlignItems sets how children are aligned on the cross axis.
+func (e *FormElement) AlignItems(a Align) *FormElement {
+	e.styleRef().AlignItems(a)
+	return e
+}
+
+// AlignSelf overrides the parent's AlignItems for this element.
+func (e *FormElement) AlignSelf(a Align) *FormElement {
+	e.styleRef().AlignSelf(a)
+	return e
+}
+
+// AlignContent sets how wrapped lines are distributed on the cross axis.
+func (e *FormElement) AlignContent(a Align) *FormElement {
+	e.styleRef().AlignContent(a)
+	return e
+}
+
+// JustifyContent sets how children are distributed on the main axis.
+func (e *FormElement) JustifyContent(a Align) *FormElement {
+	e.styleRef().JustifyContent(a)
+	return e
+}
+
+// Absolute takes the element out of flow; position it with Inset/Top/...
+// relative to the parent's padding box.
+func (e *FormElement) Absolute() *FormElement {
+	e.styleRef().Absolute()
+	return e
+}
+
+// Inset sets top, right, bottom and left offsets.
+func (e *FormElement) Inset(v float32) *FormElement {
+	e.styleRef().Inset(v)
+	return e
+}
+
+// Top sets the top offset of an absolutely positioned element.
+func (e *FormElement) Top(v float32) *FormElement {
+	e.styleRef().Top(v)
+	return e
+}
+
+// Right sets the right offset of an absolutely positioned element.
+func (e *FormElement) Right(v float32) *FormElement {
+	e.styleRef().Right(v)
+	return e
+}
+
+// Bottom sets the bottom offset of an absolutely positioned element.
+func (e *FormElement) Bottom(v float32) *FormElement {
+	e.styleRef().Bottom(v)
+	return e
+}
+
+// Left sets the left offset of an absolutely positioned element.
+func (e *FormElement) Left(v float32) *FormElement {
+	e.styleRef().Left(v)
+	return e
+}
+
+// TopPercent sets the top offset of an absolutely positioned element as
+// a percentage (0-100) of the height of the parent's padding box.
+func (e *FormElement) TopPercent(p float32) *FormElement {
+	e.styleRef().TopPercent(p)
+	return e
+}
+
+// RightPercent sets the right offset of an absolutely positioned element as
+// a percentage (0-100) of the width of the parent's padding box.
+func (e *FormElement) RightPercent(p float32) *FormElement {
+	e.styleRef().RightPercent(p)
+	return e
+}
+
+// BottomPercent sets the bottom offset of an absolutely positioned element as
+// a percentage (0-100) of the height of the parent's padding box.
+func (e *FormElement) BottomPercent(p float32) *FormElement {
+	e.styleRef().BottomPercent(p)
+	return e
+}
+
+// LeftPercent sets the left offset of an absolutely positioned element as
+// a percentage (0-100) of the width of the parent's padding box.
+func (e *FormElement) LeftPercent(p float32) *FormElement {
+	e.styleRef().LeftPercent(p)
+	return e
+}
+
+// InsetStart sets the offset from the start side of the containing block.
+func (e *FormElement) InsetStart(v float32) *FormElement {
+	e.styleRef().InsetStart(v)
+	return e
+}
+
+// InsetStartPercent sets the offset from the start side of the containing block as a percentage (0-100) of its width.
+func (e *FormElement) InsetStartPercent(v float32) *FormElement {
+	e.styleRef().InsetStartPercent(v)
+	return e
+}
+
+// InsetEnd sets the offset from the end side of the containing block.
+func (e *FormElement) InsetEnd(v float32) *FormElement {
+	e.styleRef().InsetEnd(v)
+	return e
+}
+
+// InsetEndPercent sets the offset from the end side of the containing block as a percentage (0-100) of its width.
+func (e *FormElement) InsetEndPercent(v float32) *FormElement {
+	e.styleRef().InsetEndPercent(v)
+	return e
+}
+
+// OverflowHidden clips children, and overflowing Text/Rich content, to the padding box.
+func (e *FormElement) OverflowHidden() *FormElement {
+	e.styleRef().OverflowHidden()
+	return e
+}
+
+// OverflowYScroll clips children and scrolls vertically.
+func (e *FormElement) OverflowYScroll() *FormElement {
+	e.styleRef().OverflowYScroll()
+	return e
+}
+
+// OverflowXScroll clips children and scrolls horizontally.
+func (e *FormElement) OverflowXScroll() *FormElement {
+	e.styleRef().OverflowXScroll()
+	return e
+}
+
+// OverflowScroll clips children and scrolls in both directions.
+func (e *FormElement) OverflowScroll() *FormElement {
+	e.styleRef().OverflowScroll()
+	return e
+}
+
+// ScrollbarVisibility sets the scrollbar visibility on both axes.
+func (e *FormElement) ScrollbarVisibility(v ScrollbarVisibility) *FormElement {
+	e.styleRef().ScrollbarVisibility(v)
+	return e
+}
+
+// ScrollbarVisibilityX sets the horizontal scrollbar visibility.
+func (e *FormElement) ScrollbarVisibilityX(v ScrollbarVisibility) *FormElement {
+	e.styleRef().ScrollbarVisibilityX(v)
+	return e
+}
+
+// ScrollbarVisibilityY sets the vertical scrollbar visibility.
+func (e *FormElement) ScrollbarVisibilityY(v ScrollbarVisibility) *FormElement {
+	e.styleRef().ScrollbarVisibilityY(v)
+	return e
+}
+
+// Background sets the background color.
+func (e *FormElement) Background(c Color) *FormElement {
+	e.styleRef().Background(c)
+	return e
+}
+
+// Border sets a uniform inside border.
+func (e *FormElement) Border(width float32, c Color) *FormElement {
+	e.styleRef().Border(width, c)
+	return e
+}
+
+// BorderColor sets only the border color.
+func (e *FormElement) BorderColor(c Color) *FormElement {
+	e.styleRef().BorderColor(c)
+	return e
+}
+
+// BorderWidth sets only the border width.
+func (e *FormElement) BorderWidth(w float32) *FormElement {
+	e.styleRef().BorderWidth(w)
+	return e
+}
+
+// BorderTopWidth sets the top border width.
+func (e *FormElement) BorderTopWidth(v float32) *FormElement {
+	e.styleRef().BorderTopWidth(v)
+	return e
+}
+
+// BorderRightWidth sets the right border width.
+func (e *FormElement) BorderRightWidth(v float32) *FormElement {
+	e.styleRef().BorderRightWidth(v)
+	return e
+}
+
+// BorderBottomWidth sets the bottom border width.
+func (e *FormElement) BorderBottomWidth(v float32) *FormElement {
+	e.styleRef().BorderBottomWidth(v)
+	return e
+}
+
+// BorderLeftWidth sets the left border width.
+func (e *FormElement) BorderLeftWidth(v float32) *FormElement {
+	e.styleRef().BorderLeftWidth(v)
+	return e
+}
+
+// BorderStartWidth sets the logical start border width.
+func (e *FormElement) BorderStartWidth(v float32) *FormElement {
+	e.styleRef().BorderStartWidth(v)
+	return e
+}
+
+// BorderEndWidth sets the logical end border width.
+func (e *FormElement) BorderEndWidth(v float32) *FormElement {
+	e.styleRef().BorderEndWidth(v)
+	return e
+}
+
+// Radius sets a uniform corner radius on all four physical corners.
+// Negative and NaN values are treated as 0; +Inf yields a pill or circle.
+func (e *FormElement) Radius(r float32) *FormElement {
+	e.styleRef().Radius(r)
+	return e
+}
+
+// RadiusTopLeft sets the top-left corner radius in logical pixels.
+func (e *FormElement) RadiusTopLeft(r float32) *FormElement {
+	e.styleRef().RadiusTopLeft(r)
+	return e
+}
+
+// RadiusTopRight sets the top-right corner radius in logical pixels.
+func (e *FormElement) RadiusTopRight(r float32) *FormElement {
+	e.styleRef().RadiusTopRight(r)
+	return e
+}
+
+// RadiusBottomRight sets the bottom-right corner radius in logical pixels.
+func (e *FormElement) RadiusBottomRight(r float32) *FormElement {
+	e.styleRef().RadiusBottomRight(r)
+	return e
+}
+
+// RadiusBottomLeft sets the bottom-left corner radius in logical pixels.
+func (e *FormElement) RadiusBottomLeft(r float32) *FormElement {
+	e.styleRef().RadiusBottomLeft(r)
+	return e
+}
+
+// RadiusTopStart sets the top-start corner radius, resolved against the box's
+// own layout direction (top-left in LTR, top-right in RTL).
+func (e *FormElement) RadiusTopStart(r float32) *FormElement {
+	e.styleRef().RadiusTopStart(r)
+	return e
+}
+
+// RadiusTopEnd sets the top-end corner radius, resolved against the box's own
+// layout direction (top-right in LTR, top-left in RTL).
+func (e *FormElement) RadiusTopEnd(r float32) *FormElement {
+	e.styleRef().RadiusTopEnd(r)
+	return e
+}
+
+// RadiusBottomEnd sets the bottom-end corner radius, resolved against the box's
+// own layout direction (bottom-right in LTR, bottom-left in RTL).
+func (e *FormElement) RadiusBottomEnd(r float32) *FormElement {
+	e.styleRef().RadiusBottomEnd(r)
+	return e
+}
+
+// RadiusBottomStart sets the bottom-start corner radius, resolved against the
+// box's own layout direction (bottom-left in LTR, bottom-right in RTL).
+func (e *FormElement) RadiusBottomStart(r float32) *FormElement {
+	e.styleRef().RadiusBottomStart(r)
+	return e
+}
+
+// Opacity fades the element and its descendants as one composited group (CSS
+// opacity). Single-primitive and narrow disjoint subtrees avoid an offscreen
+// render target automatically in Scene.PopLayer.
+func (e *FormElement) Opacity(a float32) *FormElement {
+	e.styleRef().Opacity(a)
+	return e
+}
+
+// ScaleEffect draws the element and its descendants scaled by scale about
+// the EffectOrigin: 1 is unscaled, and 0 or less draws nothing; NaN and
+// infinite values are taken as 1. It changes painting only: layout, hit
+// testing, focus and semantics keep the unscaled box (ContentTransform
+// scales those too). It applies after the ContentTransforms of ancestors.
+// The value animates with Transition, for example ScaleEffect(0.97) in an
+// ActiveStyle. A WebView or a text field other than an Editor cannot be
+// drawn scaled: one inside an element with a ScaleEffect other than 1 is a
+// build error, though not while the scale animates.
+func (e *FormElement) ScaleEffect(scale float32) *FormElement {
+	e.styleRef().ScaleEffect(scale)
+	return e
+}
+
+// RotationEffect draws the element and its descendants turned clockwise by
+// radians about the EffectOrigin (y points down, as for Canvas Arc); values
+// that are not finite are taken as 0. Like ScaleEffect it changes painting
+// only, animates with Transition (numerically: from 0 to 2π is a full
+// turn) and cannot turn a WebView or a text field other than an Editor.
+// The element is drawn offscreen and then composited, which costs a
+// texture while it is turned.
+func (e *FormElement) RotationEffect(radians float32) *FormElement {
+	e.styleRef().RotationEffect(radians)
+	return e
+}
+
+// EffectOrigin sets the point that ScaleEffect, RotationEffect and
+// Motion.Scale scale and turn about, as fractions of the element's border
+// box: (0, 0) is the top left corner, (1, 1) the bottom right, and values
+// may lie outside. The default is the center, (0.5, 0.5); NaN and infinite
+// values are taken as 0.5.
+func (e *FormElement) EffectOrigin(x float32, y float32) *FormElement {
+	e.styleRef().EffectOrigin(x, y)
+	return e
+}
+
+// TextColor sets the text color (inherited by descendants).
+func (e *FormElement) TextColor(c Color) *FormElement {
+	e.styleRef().TextColor(c)
+	return e
+}
+
+// FontSize sets the font size in logical pixels (inherited).
+func (e *FormElement) FontSize(v float32) *FormElement {
+	e.styleRef().FontSize(v)
+	return e
+}
+
+// FontWeight sets the font weight (inherited).
+func (e *FormElement) FontWeight(w Weight) *FormElement {
+	e.styleRef().FontWeight(w)
+	return e
+}
+
+// Bold is FontWeight(Bold).
+func (e *FormElement) Bold() *FormElement {
+	e.styleRef().Bold()
+	return e
+}
+
+// FontFamily sets the ordered list of font families to try before system
+// fallback (inherited). Passing the zero FontFamily inherits (and clears an
+// earlier FontFamily or Mono on this Style); use FontFamilies(FontSansSerif)
+// to reset to the default proportional family. Mono is equivalent to
+// FontFamily(FontFamilies(FontMonospace)); the later call wins.
+func (e *FormElement) FontFamily(f FontFamily) *FormElement {
+	e.styleRef().FontFamily(f)
+	return e
+}
+
+// Mono selects the monospace font family (inherited), equivalent to
+// FontFamily(FontFamilies(FontMonospace)); the later call wins.
+func (e *FormElement) Mono() *FormElement {
+	e.styleRef().Mono()
+	return e
+}
+
+// OverflowWrap sets whether an unbreakable word wraps when it overflows the
+// line width (inherited).
+func (e *FormElement) OverflowWrap(w OverflowWrap) *FormElement {
+	e.styleRef().OverflowWrap(w)
+	return e
+}
+
+// TextScaleFixed controls whether text within this subtree ignores (true) or
+// follows (false) system TextScale (inherited). Passing false re-enables
+// system text scaling inside a fixed ancestor.
+func (e *FormElement) TextScaleFixed(fixed bool) *FormElement {
+	e.styleRef().TextScaleFixed(fixed)
+	return e
+}
+
+// TextRole sets the semantic typographic role resolved from Theme (inherited).
+// Explicit FontSize, FontWeight/Bold, and LineHeight on the same element
+// override the corresponding role fields regardless of call order.
+// Passing TextRoleInherit clears any lower-layer TextRole declaration so the
+// element inherits typography from its parent (or falls back to the control's
+// own default typography layer when one exists).
+func (e *FormElement) TextRole(r TextRole) *FormElement {
+	e.styleRef().TextRole(r)
+	return e
+}
+
+// TextAlign aligns lines of text: Start, Center or End (inherited).
+func (e *FormElement) TextAlign(a Align) *FormElement {
+	e.styleRef().TextAlign(a)
+	return e
+}
+
+// LineHeight sets the line height as a multiple of the font size (inherited).
+func (e *FormElement) LineHeight(multiple float32) *FormElement {
+	e.styleRef().LineHeight(multiple)
+	return e
+}
+
+// MaxLines limits wrapped text to n lines, ending with an ellipsis (inherited).
+func (e *FormElement) MaxLines(n int) *FormElement {
+	e.styleRef().MaxLines(n)
+	return e
+}
+
+// Truncate keeps text on one line and ends it with an ellipsis when it does
+// not fit (inherited). The full text stays available to Agents and AX.
+func (e *FormElement) Truncate() *FormElement {
+	e.styleRef().Truncate()
+	return e
+}
+
+// Lang sets the language of the element's text as a BCP 47 tag such as
+// "ja", "ko", "zh-Hans", "zh-Hant", "zh-HK" or "en" (inherited). Han
+// characters shared by Chinese, Japanese and Korean are drawn in the
+// convention of the language, and fonts and glyph variants follow it.
+// Text without a language uses App.SetLang, else the system's
+// preferred languages, so set Lang only where content is in another
+// language than the app, such as a Japanese name in a Chinese UI; "" goes
+// back to the system's preferred languages. Use TextSpan.Lang for part of a
+// rich text.
+func (e *FormElement) Lang(tag string) *FormElement {
+	e.styleRef().Lang(tag)
+	return e
+}
+
+// Cursor sets the pointer shape shown while hovering.
+func (e *FormElement) Cursor(c Cursor) *FormElement {
+	e.styleRef().Cursor(c)
+	return e
+}
+
+// Transition animates changes of background, border and text color,
+// opacity, ScaleEffect and RotationEffect over d. It also sets the duration
+// of AnimateLayout, Enter and Exit (which default to Theme.DurationMedium,
+// 200 ms, when Transition is omitted) and the response of a Spring.
+//
+// Passing 0 or a negative duration (normalized to 0) explicitly disables
+// transitions for this element so property changes snap immediately with zero
+// timers—unlike [Timing], where a zero Duration falls back to
+// Theme.DurationMedium (see [Timing] and docs/GUIDE.md).
+//
+// With reduced motion, macOS and iOS keep color and opacity transitions and
+// the fades of Enter and Exit. On other platforms animations complete
+// immediately.
+func (e *FormElement) Transition(d time.Duration) *FormElement {
+	e.styleRef().Transition(d)
+	return e
+}
+
+// Delay postpones the start of the element's animations by d (CSS
+// transition-delay): its Transition, the glide of AnimateLayout, Enter and
+// Exit. Meanwhile the value stays where it was, and a target that changes
+// again starts a new delay from there; a Spring starts at rest. Instant
+// changes skip the delay, including those made instant by reduced motion.
+// A dragged element's return also skips the delay. Like Transition, a Delay
+// in a state style applies to animations into that state. For a staggered
+// list, delay row i by time.Duration(i) * step. Negative durations are
+// normalized to 0.
+func (e *FormElement) Delay(d time.Duration) *FormElement {
+	e.styleRef().Delay(d)
+	return e
+}
+
+// Ease selects the curve of the element's animations: EaseOut (the
+// default), EaseIn, EaseInOut, Linear, Spring, or a CubicBezier or
+// SpringBounce curve.
+func (e *FormElement) Ease(curve Easing) *FormElement {
+	e.styleRef().Ease(curve)
+	return e
+}
+
+// EnterTiming sets the complete timing of Enter, instead of Transition,
+// Delay and Ease: fields left zero take Timing's defaults rather than the
+// element's.
+func (e *FormElement) EnterTiming(t Timing) *FormElement {
+	e.styleRef().EnterTiming(t)
+	return e
+}
+
+// ExitTiming sets the complete timing of Exit, instead of Transition,
+// Delay and Ease: fields left zero take Timing's defaults rather than the
+// element's.
+func (e *FormElement) ExitTiming(t Timing) *FormElement {
+	e.styleRef().ExitTiming(t)
+	return e
+}
+
+// AnimateLayout makes the element (it needs an ID) glide to a new layout
+// position and size instead of jumping there: after reordering, insertion
+// or removal of siblings, or a size change. Only painting moves; layout,
+// hit testing and semantics use the final position at once.
+func (e *FormElement) AnimateLayout() *FormElement {
+	e.styleRef().AnimateLayout()
+	return e
+}
+
+// AnimateLayoutAs is AnimateLayout following key, unique in the window,
+// instead of the element ID: when the element moves to another parent (a
+// card moved to another column), it glides from where the element with
+// the same key was, above everything else, instead of exiting there and
+// entering here.
+func (e *FormElement) AnimateLayoutAs(key string) *FormElement {
+	e.styleRef().AnimateLayoutAs(key)
+	return e
+}
+
+// Enter animates the element (it needs an ID) in when it appears inside an
+// element that was already shown: from m (Fade, or an offset such as
+// Motion{Y: 8}) to its normal look. Elements present in the first frame
+// do not animate in.
+func (e *FormElement) Enter(m Motion) *FormElement {
+	e.styleRef().Enter(m)
+	return e
+}
+
+// Exit animates the element (it needs an ID) out when it is removed or
+// hidden: a painted copy of its last frame moves to m and fades away. The
+// copy is inert: it does not take input or focus and is not in the
+// semantic tree.
+func (e *FormElement) Exit(m Motion) *FormElement {
+	e.styleRef().Exit(m)
+	return e
+}
+
+// Shadow draws a box shadow with the given parameters (CSS box-shadow).
+// Passing BoxShadow{} explicitly clears any inherited or previously set shadow
+// (equivalent to CSS box-shadow: none) while keeping the declaration bit set.
+func (e *FormElement) Shadow(sh BoxShadow) *FormElement {
+	e.styleRef().Shadow(sh)
+	return e
+}
+
+// Elevation sets the semantic visual depth of a surface above its backdrop,
+// coordinating shadow, dark-mode tonal surface brightening, and 1 px
+// visual-only inner highlight or high-contrast outline according to Theme
+// without altering layout box dimensions.
+//
+// Passing ElevationNone explicitly clears any inherited or default elevation
+// (equivalent to flat, falling back to any built-in surface color) while
+// keeping the declaration bit set. Explicit Background/BackgroundFrom overrides the surface fill
+// color, explicit Shadow (including Shadow(BoxShadow{})) overrides the shadow,
+// and any active border suppresses the elevation inner highlight.
+func (e *FormElement) Elevation(level Elevation) *FormElement {
+	e.styleRef().Elevation(level)
+	return e
+}
+
+// HoverStyle refines the style while the pointer is over the element.
+func (e *FormElement) HoverStyle(fn func(s *Style)) *FormElement {
+	e.states().hover = append(e.states().hover, fn)
+	return e
+}
+
+// ActiveStyle refines the style while the element is pressed.
+func (e *FormElement) ActiveStyle(fn func(s *Style)) *FormElement {
+	e.states().active = append(e.states().active, fn)
+	return e
+}
+
+// FocusStyle refines the style while the element has keyboard focus.
+func (e *FormElement) FocusStyle(fn func(s *Style)) *FormElement {
+	e.states().focus = append(e.states().focus, fn)
+	return e
+}
+
+// DisabledStyle refines the style while the element is disabled.
+func (e *FormElement) DisabledStyle(fn func(s *Style)) *FormElement {
+	e.states().disabled = append(e.states().disabled, fn)
+	return e
+}
+
+// BackgroundFrom binds the element's background color to src, evaluated when painted without rebuilding the tree.
+func (e *FormElement) BackgroundFrom(src Source[Color]) *FormElement {
+	e.baseRef().bindBg(src)
+	return e
+}
+
+// BorderColorFrom binds the element's border color to src, evaluated when painted without rebuilding the tree.
+func (e *FormElement) BorderColorFrom(src Source[Color]) *FormElement {
+	e.baseRef().bindBorderColor(src)
+	return e
+}
+
+// TextColorFrom binds the element's text color to src, evaluated when painted without rebuilding the tree.
+func (e *FormElement) TextColorFrom(src Source[Color]) *FormElement {
+	e.baseRef().bindTextColor(src)
+	return e
+}
+
+// OpacityFrom binds the element's opacity to src, evaluated when painted without rebuilding the tree.
+func (e *FormElement) OpacityFrom(src Source[float32]) *FormElement {
+	e.baseRef().bindOpacity(src)
+	return e
+}
+
+// ScaleEffectFrom binds the element's scale transform to src, evaluated when painted without rebuilding the tree.
+func (e *FormElement) ScaleEffectFrom(src Source[float32]) *FormElement {
+	e.baseRef().bindScaleEffect(src)
+	return e
+}
+
+// RotationEffectFrom binds the element's rotation transform in radians to src, evaluated when painted without rebuilding the tree.
+func (e *FormElement) RotationEffectFrom(src Source[float32]) *FormElement {
+	e.baseRef().bindRotationEffect(src)
+	return e
+}
+
+// PaintStyle refines paint-only style properties (Background, BorderColor, TextColor,
+// Opacity, ScaleEffect, RotationEffect, Underline) when the element is painted,
+// without rebuilding or laying out the tree. Setting any other style property
+// fails the frame.
+func (e *FormElement) PaintStyle(fn func(at FrameClock, s *Style)) *FormElement {
+	e.baseRef().addPaintStyle(fn)
+	return e
+}
+
+// Private marks the element's content as private to the user: Agent
+// sessions without the Sensitive capability observe it and its subtree
+// (including anchored layers) without labels and values, keeping roles,
+// IDs, bounds and actions, and their screenshots show its bounds as an
+// opaque block. The window, accessibility and headless tests are unaffected.
+func (e *FormElement) Private() *FormElement {
+	e.markPrivate()
+	return e
+}
+
+// Ref attaches r to the element, so handlers can focus or scroll it with
+// r.Focus(cx), r.ScrollIntoView(cx, ScrollOptions{}) and so on, and tests can read its full
+// ID with r.ID(), without building the full ID from every ancestor. The
+// element needs an ID; a Ref names one element per frame (see Ref).
+func (e *FormElement) Ref(r *Ref) *FormElement {
+	e.setRef(r)
+	return e
+}
+
+// Hidden removes the element from layout and painting (display: none).
+func (e *GroupBoxElement) Hidden(hidden bool) *GroupBoxElement {
+	e.styleRef().Hidden(hidden)
+	return e
+}
+
+// Row lays children out horizontally (flex-direction: row, the default).
+func (e *GroupBoxElement) Row() *GroupBoxElement {
+	e.styleRef().Row()
+	return e
+}
+
+// Column lays children out vertically (flex-direction: column).
+func (e *GroupBoxElement) Column() *GroupBoxElement {
+	e.styleRef().Column()
+	return e
+}
+
+// RowReverse is flex-direction: row-reverse.
+func (e *GroupBoxElement) RowReverse() *GroupBoxElement {
+	e.styleRef().RowReverse()
+	return e
+}
+
+// ColumnReverse is flex-direction: column-reverse.
+func (e *GroupBoxElement) ColumnReverse() *GroupBoxElement {
+	e.styleRef().ColumnReverse()
+	return e
+}
+
+// GridColumn places the element at 0-based column index from the start edge of
+// its grid container (ignored outside a grid). Negative or out-of-range indexes
+// report a frame build error; use GridColumnAuto to restore automatic placement.
+func (e *GroupBoxElement) GridColumn(index int) *GroupBoxElement {
+	e.styleRef().GridColumn(index)
+	return e
+}
+
+// GridRow places the element at 0-based row index from the top edge of its grid
+// container (ignored outside a grid). Negative or out-of-range indexes report a
+// frame build error; use GridRowAuto to restore automatic placement.
+func (e *GroupBoxElement) GridRow(index int) *GroupBoxElement {
+	e.styleRef().GridRow(index)
+	return e
+}
+
+// GridColumnAuto restores automatic column placement for the element, overriding
+// any earlier GridColumn declaration.
+func (e *GroupBoxElement) GridColumnAuto() *GroupBoxElement {
+	e.styleRef().GridColumnAuto()
+	return e
+}
+
+// GridRowAuto restores automatic row placement for the element, overriding any
+// earlier GridRow declaration.
+func (e *GroupBoxElement) GridRowAuto() *GroupBoxElement {
+	e.styleRef().GridRowAuto()
+	return e
+}
+
+// GridColumnSpan makes the element span n columns in its grid container
+// (ignored outside a grid). n <= 0 or n > 10000 reports a frame build error.
+func (e *GroupBoxElement) GridColumnSpan(n int) *GroupBoxElement {
+	e.styleRef().GridColumnSpan(n)
+	return e
+}
+
+// GridRowSpan makes the element span n rows in its grid container (ignored
+// outside a grid). n <= 0 or n > 10000 reports a frame build error.
+func (e *GroupBoxElement) GridRowSpan(n int) *GroupBoxElement {
+	e.styleRef().GridRowSpan(n)
+	return e
+}
+
+// JustifySelf overrides the grid container's JustifyItems for this element on
+// the inline axis (ignored outside a grid). Baseline behaves as Start.
+func (e *GroupBoxElement) JustifySelf(a Align) *GroupBoxElement {
+	e.styleRef().JustifySelf(a)
+	return e
+}
+
+// LayoutDirection sets the writing direction of this box and its children.
+// LayoutDirectionAutomatic restores the direction inherited from its parent.
+func (e *GroupBoxElement) LayoutDirection(d LayoutDirection) *GroupBoxElement {
+	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *GroupBoxElement) ControlSize(size ControlSize) *GroupBoxElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
+// FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
+func (e *GroupBoxElement) FlexWrap() *GroupBoxElement {
+	e.styleRef().FlexWrap()
+	return e
+}
+
+// Gap sets the space between children in both directions.
+func (e *GroupBoxElement) Gap(v float32) *GroupBoxElement {
+	e.styleRef().Gap(v)
+	return e
+}
+
+// GapX sets the horizontal space between children (column-gap).
+func (e *GroupBoxElement) GapX(v float32) *GroupBoxElement {
+	e.styleRef().GapX(v)
+	return e
+}
+
+// GapY sets the vertical space between children (row-gap).
+func (e *GroupBoxElement) GapY(v float32) *GroupBoxElement {
+	e.styleRef().GapY(v)
+	return e
+}
+
+// Padding sets padding on all sides.
+func (e *GroupBoxElement) Padding(v float32) *GroupBoxElement {
+	e.styleRef().Padding(v)
+	return e
+}
+
+// PaddingX sets left and right padding.
+func (e *GroupBoxElement) PaddingX(v float32) *GroupBoxElement {
+	e.styleRef().PaddingX(v)
+	return e
+}
+
+// PaddingY sets top and bottom padding.
+func (e *GroupBoxElement) PaddingY(v float32) *GroupBoxElement {
+	e.styleRef().PaddingY(v)
+	return e
+}
+
+// PaddingTop sets top padding.
+func (e *GroupBoxElement) PaddingTop(v float32) *GroupBoxElement {
+	e.styleRef().PaddingTop(v)
+	return e
+}
+
+// PaddingRight sets right padding.
+func (e *GroupBoxElement) PaddingRight(v float32) *GroupBoxElement {
+	e.styleRef().PaddingRight(v)
+	return e
+}
+
+// PaddingBottom sets bottom padding.
+func (e *GroupBoxElement) PaddingBottom(v float32) *GroupBoxElement {
+	e.styleRef().PaddingBottom(v)
+	return e
+}
+
+// PaddingLeft sets left padding.
+func (e *GroupBoxElement) PaddingLeft(v float32) *GroupBoxElement {
+	e.styleRef().PaddingLeft(v)
+	return e
+}
+
+// PaddingStart sets the padding on the logical start side of this box.
+func (e *GroupBoxElement) PaddingStart(v float32) *GroupBoxElement {
+	e.styleRef().PaddingStart(v)
+	return e
+}
+
+// PaddingEnd sets the padding on the logical end side of this box.
+func (e *GroupBoxElement) PaddingEnd(v float32) *GroupBoxElement {
+	e.styleRef().PaddingEnd(v)
+	return e
+}
+
+// Margin sets margin on all sides.
+func (e *GroupBoxElement) Margin(v float32) *GroupBoxElement {
+	e.styleRef().Margin(v)
+	return e
+}
+
+// MarginX sets left and right margin.
+func (e *GroupBoxElement) MarginX(v float32) *GroupBoxElement {
+	e.styleRef().MarginX(v)
+	return e
+}
+
+// MarginY sets top and bottom margin.
+func (e *GroupBoxElement) MarginY(v float32) *GroupBoxElement {
+	e.styleRef().MarginY(v)
+	return e
+}
+
+// MarginTop sets top margin.
+func (e *GroupBoxElement) MarginTop(v float32) *GroupBoxElement {
+	e.styleRef().MarginTop(v)
+	return e
+}
+
+// MarginRight sets right margin.
+func (e *GroupBoxElement) MarginRight(v float32) *GroupBoxElement {
+	e.styleRef().MarginRight(v)
+	return e
+}
+
+// MarginBottom sets bottom margin.
+func (e *GroupBoxElement) MarginBottom(v float32) *GroupBoxElement {
+	e.styleRef().MarginBottom(v)
+	return e
+}
+
+// MarginLeft sets left margin.
+func (e *GroupBoxElement) MarginLeft(v float32) *GroupBoxElement {
+	e.styleRef().MarginLeft(v)
+	return e
+}
+
+// MarginStart sets the margin on the logical start side of this box.
+func (e *GroupBoxElement) MarginStart(v float32) *GroupBoxElement {
+	e.styleRef().MarginStart(v)
+	return e
+}
+
+// MarginEnd sets the margin on the logical end side of this box.
+func (e *GroupBoxElement) MarginEnd(v float32) *GroupBoxElement {
+	e.styleRef().MarginEnd(v)
+	return e
+}
+
+// Width sets a fixed width.
+func (e *GroupBoxElement) Width(v float32) *GroupBoxElement {
+	e.styleRef().Width(v)
+	return e
+}
+
+// Height sets a fixed height.
+func (e *GroupBoxElement) Height(v float32) *GroupBoxElement {
+	e.styleRef().Height(v)
+	return e
+}
+
+// WidthAuto restores automatic width sizing (CSS width: auto), overriding any
+// earlier fixed or percentage width declaration.
+func (e *GroupBoxElement) WidthAuto() *GroupBoxElement {
+	e.styleRef().WidthAuto()
+	return e
+}
+
+// HeightAuto restores automatic height sizing (CSS height: auto), overriding
+// any earlier fixed or percentage height declaration.
+func (e *GroupBoxElement) HeightAuto() *GroupBoxElement {
+	e.styleRef().HeightAuto()
+	return e
+}
+
+// Size sets a fixed width and height.
+func (e *GroupBoxElement) Size(v float32) *GroupBoxElement {
+	e.styleRef().Size(v)
+	return e
+}
+
+// WidthPercent sets the width as a percentage (0-100) of the parent.
+func (e *GroupBoxElement) WidthPercent(p float32) *GroupBoxElement {
+	e.styleRef().WidthPercent(p)
+	return e
+}
+
+// HeightPercent sets the height as a percentage (0-100) of the parent.
+func (e *GroupBoxElement) HeightPercent(p float32) *GroupBoxElement {
+	e.styleRef().HeightPercent(p)
+	return e
+}
+
+// WidthFull makes the element as wide as its parent's content box.
+func (e *GroupBoxElement) WidthFull() *GroupBoxElement {
+	e.styleRef().WidthFull()
+	return e
+}
+
+// HeightFull makes the element as tall as its parent's content box.
+func (e *GroupBoxElement) HeightFull() *GroupBoxElement {
+	e.styleRef().HeightFull()
+	return e
+}
+
+// SizeFull fills the parent's content box.
+func (e *GroupBoxElement) SizeFull() *GroupBoxElement {
+	e.styleRef().SizeFull()
+	return e
+}
+
+// MinWidth sets the minimum width.
+func (e *GroupBoxElement) MinWidth(v float32) *GroupBoxElement {
+	e.styleRef().MinWidth(v)
+	return e
+}
+
+// MinHeight sets the minimum height.
+func (e *GroupBoxElement) MinHeight(v float32) *GroupBoxElement {
+	e.styleRef().MinHeight(v)
+	return e
+}
+
+// MaxWidth sets the maximum width.
+func (e *GroupBoxElement) MaxWidth(v float32) *GroupBoxElement {
+	e.styleRef().MaxWidth(v)
+	return e
+}
+
+// MaxHeight sets the maximum height.
+func (e *GroupBoxElement) MaxHeight(v float32) *GroupBoxElement {
+	e.styleRef().MaxHeight(v)
+	return e
+}
+
+// MaxWidthNone removes any maximum width limit (CSS max-width: none),
+// overriding earlier MaxWidth declarations such as control defaults.
+func (e *GroupBoxElement) MaxWidthNone() *GroupBoxElement {
+	e.styleRef().MaxWidthNone()
+	return e
+}
+
+// MaxHeightNone removes any maximum height limit (CSS max-height: none),
+// overriding earlier MaxHeight declarations such as control defaults.
+func (e *GroupBoxElement) MaxHeightNone() *GroupBoxElement {
+	e.styleRef().MaxHeightNone()
+	return e
+}
+
+// Grow sets flex-grow.
+func (e *GroupBoxElement) Grow(v float32) *GroupBoxElement {
+	e.styleRef().Grow(v)
+	return e
+}
+
+// Shrink sets flex-shrink (default 1).
+func (e *GroupBoxElement) Shrink(v float32) *GroupBoxElement {
+	e.styleRef().Shrink(v)
+	return e
+}
+
+// Basis sets flex-basis.
+func (e *GroupBoxElement) Basis(v float32) *GroupBoxElement {
+	e.styleRef().Basis(v)
+	return e
+}
+
+// Flex1 is flex: 1 1 0 — share the remaining space equally.
+func (e *GroupBoxElement) Flex1() *GroupBoxElement {
+	e.styleRef().Flex1()
+	return e
+}
+
+// AlignItems sets how children are aligned on the cross axis.
+func (e *GroupBoxElement) AlignItems(a Align) *GroupBoxElement {
+	e.styleRef().AlignItems(a)
+	return e
+}
+
+// AlignSelf overrides the parent's AlignItems for this element.
+func (e *GroupBoxElement) AlignSelf(a Align) *GroupBoxElement {
+	e.styleRef().AlignSelf(a)
+	return e
+}
+
+// AlignContent sets how wrapped lines are distributed on the cross axis.
+func (e *GroupBoxElement) AlignContent(a Align) *GroupBoxElement {
+	e.styleRef().AlignContent(a)
+	return e
+}
+
+// JustifyContent sets how children are distributed on the main axis.
+func (e *GroupBoxElement) JustifyContent(a Align) *GroupBoxElement {
+	e.styleRef().JustifyContent(a)
+	return e
+}
+
+// Absolute takes the element out of flow; position it with Inset/Top/...
+// relative to the parent's padding box.
+func (e *GroupBoxElement) Absolute() *GroupBoxElement {
+	e.styleRef().Absolute()
+	return e
+}
+
+// Inset sets top, right, bottom and left offsets.
+func (e *GroupBoxElement) Inset(v float32) *GroupBoxElement {
+	e.styleRef().Inset(v)
+	return e
+}
+
+// Top sets the top offset of an absolutely positioned element.
+func (e *GroupBoxElement) Top(v float32) *GroupBoxElement {
+	e.styleRef().Top(v)
+	return e
+}
+
+// Right sets the right offset of an absolutely positioned element.
+func (e *GroupBoxElement) Right(v float32) *GroupBoxElement {
+	e.styleRef().Right(v)
+	return e
+}
+
+// Bottom sets the bottom offset of an absolutely positioned element.
+func (e *GroupBoxElement) Bottom(v float32) *GroupBoxElement {
+	e.styleRef().Bottom(v)
+	return e
+}
+
+// Left sets the left offset of an absolutely positioned element.
+func (e *GroupBoxElement) Left(v float32) *GroupBoxElement {
+	e.styleRef().Left(v)
+	return e
+}
+
+// TopPercent sets the top offset of an absolutely positioned element as
+// a percentage (0-100) of the height of the parent's padding box.
+func (e *GroupBoxElement) TopPercent(p float32) *GroupBoxElement {
+	e.styleRef().TopPercent(p)
+	return e
+}
+
+// RightPercent sets the right offset of an absolutely positioned element as
+// a percentage (0-100) of the width of the parent's padding box.
+func (e *GroupBoxElement) RightPercent(p float32) *GroupBoxElement {
+	e.styleRef().RightPercent(p)
+	return e
+}
+
+// BottomPercent sets the bottom offset of an absolutely positioned element as
+// a percentage (0-100) of the height of the parent's padding box.
+func (e *GroupBoxElement) BottomPercent(p float32) *GroupBoxElement {
+	e.styleRef().BottomPercent(p)
+	return e
+}
+
+// LeftPercent sets the left offset of an absolutely positioned element as
+// a percentage (0-100) of the width of the parent's padding box.
+func (e *GroupBoxElement) LeftPercent(p float32) *GroupBoxElement {
+	e.styleRef().LeftPercent(p)
+	return e
+}
+
+// InsetStart sets the offset from the start side of the containing block.
+func (e *GroupBoxElement) InsetStart(v float32) *GroupBoxElement {
+	e.styleRef().InsetStart(v)
+	return e
+}
+
+// InsetStartPercent sets the offset from the start side of the containing block as a percentage (0-100) of its width.
+func (e *GroupBoxElement) InsetStartPercent(v float32) *GroupBoxElement {
+	e.styleRef().InsetStartPercent(v)
+	return e
+}
+
+// InsetEnd sets the offset from the end side of the containing block.
+func (e *GroupBoxElement) InsetEnd(v float32) *GroupBoxElement {
+	e.styleRef().InsetEnd(v)
+	return e
+}
+
+// InsetEndPercent sets the offset from the end side of the containing block as a percentage (0-100) of its width.
+func (e *GroupBoxElement) InsetEndPercent(v float32) *GroupBoxElement {
+	e.styleRef().InsetEndPercent(v)
+	return e
+}
+
+// OverflowHidden clips children, and overflowing Text/Rich content, to the padding box.
+func (e *GroupBoxElement) OverflowHidden() *GroupBoxElement {
+	e.styleRef().OverflowHidden()
+	return e
+}
+
+// OverflowYScroll clips children and scrolls vertically.
+func (e *GroupBoxElement) OverflowYScroll() *GroupBoxElement {
+	e.styleRef().OverflowYScroll()
+	return e
+}
+
+// OverflowXScroll clips children and scrolls horizontally.
+func (e *GroupBoxElement) OverflowXScroll() *GroupBoxElement {
+	e.styleRef().OverflowXScroll()
+	return e
+}
+
+// OverflowScroll clips children and scrolls in both directions.
+func (e *GroupBoxElement) OverflowScroll() *GroupBoxElement {
+	e.styleRef().OverflowScroll()
+	return e
+}
+
+// ScrollbarVisibility sets the scrollbar visibility on both axes.
+func (e *GroupBoxElement) ScrollbarVisibility(v ScrollbarVisibility) *GroupBoxElement {
+	e.styleRef().ScrollbarVisibility(v)
+	return e
+}
+
+// ScrollbarVisibilityX sets the horizontal scrollbar visibility.
+func (e *GroupBoxElement) ScrollbarVisibilityX(v ScrollbarVisibility) *GroupBoxElement {
+	e.styleRef().ScrollbarVisibilityX(v)
+	return e
+}
+
+// ScrollbarVisibilityY sets the vertical scrollbar visibility.
+func (e *GroupBoxElement) ScrollbarVisibilityY(v ScrollbarVisibility) *GroupBoxElement {
+	e.styleRef().ScrollbarVisibilityY(v)
+	return e
+}
+
+// Background sets the background color.
+func (e *GroupBoxElement) Background(c Color) *GroupBoxElement {
+	e.styleRef().Background(c)
+	return e
+}
+
+// Border sets a uniform inside border.
+func (e *GroupBoxElement) Border(width float32, c Color) *GroupBoxElement {
+	e.styleRef().Border(width, c)
+	return e
+}
+
+// BorderColor sets only the border color.
+func (e *GroupBoxElement) BorderColor(c Color) *GroupBoxElement {
+	e.styleRef().BorderColor(c)
+	return e
+}
+
+// BorderWidth sets only the border width.
+func (e *GroupBoxElement) BorderWidth(w float32) *GroupBoxElement {
+	e.styleRef().BorderWidth(w)
+	return e
+}
+
+// BorderTopWidth sets the top border width.
+func (e *GroupBoxElement) BorderTopWidth(v float32) *GroupBoxElement {
+	e.styleRef().BorderTopWidth(v)
+	return e
+}
+
+// BorderRightWidth sets the right border width.
+func (e *GroupBoxElement) BorderRightWidth(v float32) *GroupBoxElement {
+	e.styleRef().BorderRightWidth(v)
+	return e
+}
+
+// BorderBottomWidth sets the bottom border width.
+func (e *GroupBoxElement) BorderBottomWidth(v float32) *GroupBoxElement {
+	e.styleRef().BorderBottomWidth(v)
+	return e
+}
+
+// BorderLeftWidth sets the left border width.
+func (e *GroupBoxElement) BorderLeftWidth(v float32) *GroupBoxElement {
+	e.styleRef().BorderLeftWidth(v)
+	return e
+}
+
+// BorderStartWidth sets the logical start border width.
+func (e *GroupBoxElement) BorderStartWidth(v float32) *GroupBoxElement {
+	e.styleRef().BorderStartWidth(v)
+	return e
+}
+
+// BorderEndWidth sets the logical end border width.
+func (e *GroupBoxElement) BorderEndWidth(v float32) *GroupBoxElement {
+	e.styleRef().BorderEndWidth(v)
+	return e
+}
+
+// Radius sets a uniform corner radius on all four physical corners.
+// Negative and NaN values are treated as 0; +Inf yields a pill or circle.
+func (e *GroupBoxElement) Radius(r float32) *GroupBoxElement {
+	e.styleRef().Radius(r)
+	return e
+}
+
+// RadiusTopLeft sets the top-left corner radius in logical pixels.
+func (e *GroupBoxElement) RadiusTopLeft(r float32) *GroupBoxElement {
+	e.styleRef().RadiusTopLeft(r)
+	return e
+}
+
+// RadiusTopRight sets the top-right corner radius in logical pixels.
+func (e *GroupBoxElement) RadiusTopRight(r float32) *GroupBoxElement {
+	e.styleRef().RadiusTopRight(r)
+	return e
+}
+
+// RadiusBottomRight sets the bottom-right corner radius in logical pixels.
+func (e *GroupBoxElement) RadiusBottomRight(r float32) *GroupBoxElement {
+	e.styleRef().RadiusBottomRight(r)
+	return e
+}
+
+// RadiusBottomLeft sets the bottom-left corner radius in logical pixels.
+func (e *GroupBoxElement) RadiusBottomLeft(r float32) *GroupBoxElement {
+	e.styleRef().RadiusBottomLeft(r)
+	return e
+}
+
+// RadiusTopStart sets the top-start corner radius, resolved against the box's
+// own layout direction (top-left in LTR, top-right in RTL).
+func (e *GroupBoxElement) RadiusTopStart(r float32) *GroupBoxElement {
+	e.styleRef().RadiusTopStart(r)
+	return e
+}
+
+// RadiusTopEnd sets the top-end corner radius, resolved against the box's own
+// layout direction (top-right in LTR, top-left in RTL).
+func (e *GroupBoxElement) RadiusTopEnd(r float32) *GroupBoxElement {
+	e.styleRef().RadiusTopEnd(r)
+	return e
+}
+
+// RadiusBottomEnd sets the bottom-end corner radius, resolved against the box's
+// own layout direction (bottom-right in LTR, bottom-left in RTL).
+func (e *GroupBoxElement) RadiusBottomEnd(r float32) *GroupBoxElement {
+	e.styleRef().RadiusBottomEnd(r)
+	return e
+}
+
+// RadiusBottomStart sets the bottom-start corner radius, resolved against the
+// box's own layout direction (bottom-left in LTR, bottom-right in RTL).
+func (e *GroupBoxElement) RadiusBottomStart(r float32) *GroupBoxElement {
+	e.styleRef().RadiusBottomStart(r)
+	return e
+}
+
+// Opacity fades the element and its descendants as one composited group (CSS
+// opacity). Single-primitive and narrow disjoint subtrees avoid an offscreen
+// render target automatically in Scene.PopLayer.
+func (e *GroupBoxElement) Opacity(a float32) *GroupBoxElement {
+	e.styleRef().Opacity(a)
+	return e
+}
+
+// ScaleEffect draws the element and its descendants scaled by scale about
+// the EffectOrigin: 1 is unscaled, and 0 or less draws nothing; NaN and
+// infinite values are taken as 1. It changes painting only: layout, hit
+// testing, focus and semantics keep the unscaled box (ContentTransform
+// scales those too). It applies after the ContentTransforms of ancestors.
+// The value animates with Transition, for example ScaleEffect(0.97) in an
+// ActiveStyle. A WebView or a text field other than an Editor cannot be
+// drawn scaled: one inside an element with a ScaleEffect other than 1 is a
+// build error, though not while the scale animates.
+func (e *GroupBoxElement) ScaleEffect(scale float32) *GroupBoxElement {
+	e.styleRef().ScaleEffect(scale)
+	return e
+}
+
+// RotationEffect draws the element and its descendants turned clockwise by
+// radians about the EffectOrigin (y points down, as for Canvas Arc); values
+// that are not finite are taken as 0. Like ScaleEffect it changes painting
+// only, animates with Transition (numerically: from 0 to 2π is a full
+// turn) and cannot turn a WebView or a text field other than an Editor.
+// The element is drawn offscreen and then composited, which costs a
+// texture while it is turned.
+func (e *GroupBoxElement) RotationEffect(radians float32) *GroupBoxElement {
+	e.styleRef().RotationEffect(radians)
+	return e
+}
+
+// EffectOrigin sets the point that ScaleEffect, RotationEffect and
+// Motion.Scale scale and turn about, as fractions of the element's border
+// box: (0, 0) is the top left corner, (1, 1) the bottom right, and values
+// may lie outside. The default is the center, (0.5, 0.5); NaN and infinite
+// values are taken as 0.5.
+func (e *GroupBoxElement) EffectOrigin(x float32, y float32) *GroupBoxElement {
+	e.styleRef().EffectOrigin(x, y)
+	return e
+}
+
+// TextColor sets the text color (inherited by descendants).
+func (e *GroupBoxElement) TextColor(c Color) *GroupBoxElement {
+	e.styleRef().TextColor(c)
+	return e
+}
+
+// FontSize sets the font size in logical pixels (inherited).
+func (e *GroupBoxElement) FontSize(v float32) *GroupBoxElement {
+	e.styleRef().FontSize(v)
+	return e
+}
+
+// FontWeight sets the font weight (inherited).
+func (e *GroupBoxElement) FontWeight(w Weight) *GroupBoxElement {
+	e.styleRef().FontWeight(w)
+	return e
+}
+
+// Bold is FontWeight(Bold).
+func (e *GroupBoxElement) Bold() *GroupBoxElement {
+	e.styleRef().Bold()
+	return e
+}
+
+// FontFamily sets the ordered list of font families to try before system
+// fallback (inherited). Passing the zero FontFamily inherits (and clears an
+// earlier FontFamily or Mono on this Style); use FontFamilies(FontSansSerif)
+// to reset to the default proportional family. Mono is equivalent to
+// FontFamily(FontFamilies(FontMonospace)); the later call wins.
+func (e *GroupBoxElement) FontFamily(f FontFamily) *GroupBoxElement {
+	e.styleRef().FontFamily(f)
+	return e
+}
+
+// Mono selects the monospace font family (inherited), equivalent to
+// FontFamily(FontFamilies(FontMonospace)); the later call wins.
+func (e *GroupBoxElement) Mono() *GroupBoxElement {
+	e.styleRef().Mono()
+	return e
+}
+
+// OverflowWrap sets whether an unbreakable word wraps when it overflows the
+// line width (inherited).
+func (e *GroupBoxElement) OverflowWrap(w OverflowWrap) *GroupBoxElement {
+	e.styleRef().OverflowWrap(w)
+	return e
+}
+
+// TextScaleFixed controls whether text within this subtree ignores (true) or
+// follows (false) system TextScale (inherited). Passing false re-enables
+// system text scaling inside a fixed ancestor.
+func (e *GroupBoxElement) TextScaleFixed(fixed bool) *GroupBoxElement {
+	e.styleRef().TextScaleFixed(fixed)
+	return e
+}
+
+// TextRole sets the semantic typographic role resolved from Theme (inherited).
+// Explicit FontSize, FontWeight/Bold, and LineHeight on the same element
+// override the corresponding role fields regardless of call order.
+// Passing TextRoleInherit clears any lower-layer TextRole declaration so the
+// element inherits typography from its parent (or falls back to the control's
+// own default typography layer when one exists).
+func (e *GroupBoxElement) TextRole(r TextRole) *GroupBoxElement {
+	e.styleRef().TextRole(r)
+	return e
+}
+
+// TextAlign aligns lines of text: Start, Center or End (inherited).
+func (e *GroupBoxElement) TextAlign(a Align) *GroupBoxElement {
+	e.styleRef().TextAlign(a)
+	return e
+}
+
+// LineHeight sets the line height as a multiple of the font size (inherited).
+func (e *GroupBoxElement) LineHeight(multiple float32) *GroupBoxElement {
+	e.styleRef().LineHeight(multiple)
+	return e
+}
+
+// MaxLines limits wrapped text to n lines, ending with an ellipsis (inherited).
+func (e *GroupBoxElement) MaxLines(n int) *GroupBoxElement {
+	e.styleRef().MaxLines(n)
+	return e
+}
+
+// Truncate keeps text on one line and ends it with an ellipsis when it does
+// not fit (inherited). The full text stays available to Agents and AX.
+func (e *GroupBoxElement) Truncate() *GroupBoxElement {
+	e.styleRef().Truncate()
+	return e
+}
+
+// Lang sets the language of the element's text as a BCP 47 tag such as
+// "ja", "ko", "zh-Hans", "zh-Hant", "zh-HK" or "en" (inherited). Han
+// characters shared by Chinese, Japanese and Korean are drawn in the
+// convention of the language, and fonts and glyph variants follow it.
+// Text without a language uses App.SetLang, else the system's
+// preferred languages, so set Lang only where content is in another
+// language than the app, such as a Japanese name in a Chinese UI; "" goes
+// back to the system's preferred languages. Use TextSpan.Lang for part of a
+// rich text.
+func (e *GroupBoxElement) Lang(tag string) *GroupBoxElement {
+	e.styleRef().Lang(tag)
+	return e
+}
+
+// Cursor sets the pointer shape shown while hovering.
+func (e *GroupBoxElement) Cursor(c Cursor) *GroupBoxElement {
+	e.styleRef().Cursor(c)
+	return e
+}
+
+// Transition animates changes of background, border and text color,
+// opacity, ScaleEffect and RotationEffect over d. It also sets the duration
+// of AnimateLayout, Enter and Exit (which default to Theme.DurationMedium,
+// 200 ms, when Transition is omitted) and the response of a Spring.
+//
+// Passing 0 or a negative duration (normalized to 0) explicitly disables
+// transitions for this element so property changes snap immediately with zero
+// timers—unlike [Timing], where a zero Duration falls back to
+// Theme.DurationMedium (see [Timing] and docs/GUIDE.md).
+//
+// With reduced motion, macOS and iOS keep color and opacity transitions and
+// the fades of Enter and Exit. On other platforms animations complete
+// immediately.
+func (e *GroupBoxElement) Transition(d time.Duration) *GroupBoxElement {
+	e.styleRef().Transition(d)
+	return e
+}
+
+// Delay postpones the start of the element's animations by d (CSS
+// transition-delay): its Transition, the glide of AnimateLayout, Enter and
+// Exit. Meanwhile the value stays where it was, and a target that changes
+// again starts a new delay from there; a Spring starts at rest. Instant
+// changes skip the delay, including those made instant by reduced motion.
+// A dragged element's return also skips the delay. Like Transition, a Delay
+// in a state style applies to animations into that state. For a staggered
+// list, delay row i by time.Duration(i) * step. Negative durations are
+// normalized to 0.
+func (e *GroupBoxElement) Delay(d time.Duration) *GroupBoxElement {
+	e.styleRef().Delay(d)
+	return e
+}
+
+// Ease selects the curve of the element's animations: EaseOut (the
+// default), EaseIn, EaseInOut, Linear, Spring, or a CubicBezier or
+// SpringBounce curve.
+func (e *GroupBoxElement) Ease(curve Easing) *GroupBoxElement {
+	e.styleRef().Ease(curve)
+	return e
+}
+
+// EnterTiming sets the complete timing of Enter, instead of Transition,
+// Delay and Ease: fields left zero take Timing's defaults rather than the
+// element's.
+func (e *GroupBoxElement) EnterTiming(t Timing) *GroupBoxElement {
+	e.styleRef().EnterTiming(t)
+	return e
+}
+
+// ExitTiming sets the complete timing of Exit, instead of Transition,
+// Delay and Ease: fields left zero take Timing's defaults rather than the
+// element's.
+func (e *GroupBoxElement) ExitTiming(t Timing) *GroupBoxElement {
+	e.styleRef().ExitTiming(t)
+	return e
+}
+
+// AnimateLayout makes the element (it needs an ID) glide to a new layout
+// position and size instead of jumping there: after reordering, insertion
+// or removal of siblings, or a size change. Only painting moves; layout,
+// hit testing and semantics use the final position at once.
+func (e *GroupBoxElement) AnimateLayout() *GroupBoxElement {
+	e.styleRef().AnimateLayout()
+	return e
+}
+
+// AnimateLayoutAs is AnimateLayout following key, unique in the window,
+// instead of the element ID: when the element moves to another parent (a
+// card moved to another column), it glides from where the element with
+// the same key was, above everything else, instead of exiting there and
+// entering here.
+func (e *GroupBoxElement) AnimateLayoutAs(key string) *GroupBoxElement {
+	e.styleRef().AnimateLayoutAs(key)
+	return e
+}
+
+// Enter animates the element (it needs an ID) in when it appears inside an
+// element that was already shown: from m (Fade, or an offset such as
+// Motion{Y: 8}) to its normal look. Elements present in the first frame
+// do not animate in.
+func (e *GroupBoxElement) Enter(m Motion) *GroupBoxElement {
+	e.styleRef().Enter(m)
+	return e
+}
+
+// Exit animates the element (it needs an ID) out when it is removed or
+// hidden: a painted copy of its last frame moves to m and fades away. The
+// copy is inert: it does not take input or focus and is not in the
+// semantic tree.
+func (e *GroupBoxElement) Exit(m Motion) *GroupBoxElement {
+	e.styleRef().Exit(m)
+	return e
+}
+
+// Shadow draws a box shadow with the given parameters (CSS box-shadow).
+// Passing BoxShadow{} explicitly clears any inherited or previously set shadow
+// (equivalent to CSS box-shadow: none) while keeping the declaration bit set.
+func (e *GroupBoxElement) Shadow(sh BoxShadow) *GroupBoxElement {
+	e.styleRef().Shadow(sh)
+	return e
+}
+
+// Elevation sets the semantic visual depth of a surface above its backdrop,
+// coordinating shadow, dark-mode tonal surface brightening, and 1 px
+// visual-only inner highlight or high-contrast outline according to Theme
+// without altering layout box dimensions.
+//
+// Passing ElevationNone explicitly clears any inherited or default elevation
+// (equivalent to flat, falling back to any built-in surface color) while
+// keeping the declaration bit set. Explicit Background/BackgroundFrom overrides the surface fill
+// color, explicit Shadow (including Shadow(BoxShadow{})) overrides the shadow,
+// and any active border suppresses the elevation inner highlight.
+func (e *GroupBoxElement) Elevation(level Elevation) *GroupBoxElement {
+	e.styleRef().Elevation(level)
+	return e
+}
+
+// HoverStyle refines the style while the pointer is over the element.
+func (e *GroupBoxElement) HoverStyle(fn func(s *Style)) *GroupBoxElement {
+	e.states().hover = append(e.states().hover, fn)
+	return e
+}
+
+// ActiveStyle refines the style while the element is pressed.
+func (e *GroupBoxElement) ActiveStyle(fn func(s *Style)) *GroupBoxElement {
+	e.states().active = append(e.states().active, fn)
+	return e
+}
+
+// FocusStyle refines the style while the element has keyboard focus.
+func (e *GroupBoxElement) FocusStyle(fn func(s *Style)) *GroupBoxElement {
+	e.states().focus = append(e.states().focus, fn)
+	return e
+}
+
+// DisabledStyle refines the style while the element is disabled.
+func (e *GroupBoxElement) DisabledStyle(fn func(s *Style)) *GroupBoxElement {
+	e.states().disabled = append(e.states().disabled, fn)
+	return e
+}
+
+// BackgroundFrom binds the element's background color to src, evaluated when painted without rebuilding the tree.
+func (e *GroupBoxElement) BackgroundFrom(src Source[Color]) *GroupBoxElement {
+	e.baseRef().bindBg(src)
+	return e
+}
+
+// BorderColorFrom binds the element's border color to src, evaluated when painted without rebuilding the tree.
+func (e *GroupBoxElement) BorderColorFrom(src Source[Color]) *GroupBoxElement {
+	e.baseRef().bindBorderColor(src)
+	return e
+}
+
+// TextColorFrom binds the element's text color to src, evaluated when painted without rebuilding the tree.
+func (e *GroupBoxElement) TextColorFrom(src Source[Color]) *GroupBoxElement {
+	e.baseRef().bindTextColor(src)
+	return e
+}
+
+// OpacityFrom binds the element's opacity to src, evaluated when painted without rebuilding the tree.
+func (e *GroupBoxElement) OpacityFrom(src Source[float32]) *GroupBoxElement {
+	e.baseRef().bindOpacity(src)
+	return e
+}
+
+// ScaleEffectFrom binds the element's scale transform to src, evaluated when painted without rebuilding the tree.
+func (e *GroupBoxElement) ScaleEffectFrom(src Source[float32]) *GroupBoxElement {
+	e.baseRef().bindScaleEffect(src)
+	return e
+}
+
+// RotationEffectFrom binds the element's rotation transform in radians to src, evaluated when painted without rebuilding the tree.
+func (e *GroupBoxElement) RotationEffectFrom(src Source[float32]) *GroupBoxElement {
+	e.baseRef().bindRotationEffect(src)
+	return e
+}
+
+// PaintStyle refines paint-only style properties (Background, BorderColor, TextColor,
+// Opacity, ScaleEffect, RotationEffect, Underline) when the element is painted,
+// without rebuilding or laying out the tree. Setting any other style property
+// fails the frame.
+func (e *GroupBoxElement) PaintStyle(fn func(at FrameClock, s *Style)) *GroupBoxElement {
+	e.baseRef().addPaintStyle(fn)
+	return e
+}
+
+// Private marks the element's content as private to the user: Agent
+// sessions without the Sensitive capability observe it and its subtree
+// (including anchored layers) without labels and values, keeping roles,
+// IDs, bounds and actions, and their screenshots show its bounds as an
+// opaque block. The window, accessibility and headless tests are unaffected.
+func (e *GroupBoxElement) Private() *GroupBoxElement {
+	e.markPrivate()
+	return e
+}
+
+// Ref attaches r to the element, so handlers can focus or scroll it with
+// r.Focus(cx), r.ScrollIntoView(cx, ScrollOptions{}) and so on, and tests can read its full
+// ID with r.ID(), without building the full ID from every ancestor. The
+// element needs an ID; a Ref names one element per frame (see Ref).
+func (e *GroupBoxElement) Ref(r *Ref) *GroupBoxElement {
+	e.setRef(r)
+	return e
+}
+
+// Hidden removes the element from layout and painting (display: none).
+func (e *CardElement) Hidden(hidden bool) *CardElement {
+	e.styleRef().Hidden(hidden)
+	return e
+}
+
+// Row lays children out horizontally (flex-direction: row, the default).
+func (e *CardElement) Row() *CardElement {
+	e.styleRef().Row()
+	return e
+}
+
+// Column lays children out vertically (flex-direction: column).
+func (e *CardElement) Column() *CardElement {
+	e.styleRef().Column()
+	return e
+}
+
+// RowReverse is flex-direction: row-reverse.
+func (e *CardElement) RowReverse() *CardElement {
+	e.styleRef().RowReverse()
+	return e
+}
+
+// ColumnReverse is flex-direction: column-reverse.
+func (e *CardElement) ColumnReverse() *CardElement {
+	e.styleRef().ColumnReverse()
+	return e
+}
+
+// GridColumn places the element at 0-based column index from the start edge of
+// its grid container (ignored outside a grid). Negative or out-of-range indexes
+// report a frame build error; use GridColumnAuto to restore automatic placement.
+func (e *CardElement) GridColumn(index int) *CardElement {
+	e.styleRef().GridColumn(index)
+	return e
+}
+
+// GridRow places the element at 0-based row index from the top edge of its grid
+// container (ignored outside a grid). Negative or out-of-range indexes report a
+// frame build error; use GridRowAuto to restore automatic placement.
+func (e *CardElement) GridRow(index int) *CardElement {
+	e.styleRef().GridRow(index)
+	return e
+}
+
+// GridColumnAuto restores automatic column placement for the element, overriding
+// any earlier GridColumn declaration.
+func (e *CardElement) GridColumnAuto() *CardElement {
+	e.styleRef().GridColumnAuto()
+	return e
+}
+
+// GridRowAuto restores automatic row placement for the element, overriding any
+// earlier GridRow declaration.
+func (e *CardElement) GridRowAuto() *CardElement {
+	e.styleRef().GridRowAuto()
+	return e
+}
+
+// GridColumnSpan makes the element span n columns in its grid container
+// (ignored outside a grid). n <= 0 or n > 10000 reports a frame build error.
+func (e *CardElement) GridColumnSpan(n int) *CardElement {
+	e.styleRef().GridColumnSpan(n)
+	return e
+}
+
+// GridRowSpan makes the element span n rows in its grid container (ignored
+// outside a grid). n <= 0 or n > 10000 reports a frame build error.
+func (e *CardElement) GridRowSpan(n int) *CardElement {
+	e.styleRef().GridRowSpan(n)
+	return e
+}
+
+// JustifySelf overrides the grid container's JustifyItems for this element on
+// the inline axis (ignored outside a grid). Baseline behaves as Start.
+func (e *CardElement) JustifySelf(a Align) *CardElement {
+	e.styleRef().JustifySelf(a)
+	return e
+}
+
+// LayoutDirection sets the writing direction of this box and its children.
+// LayoutDirectionAutomatic restores the direction inherited from its parent.
+func (e *CardElement) LayoutDirection(d LayoutDirection) *CardElement {
+	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *CardElement) ControlSize(size ControlSize) *CardElement {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
+// FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
+func (e *CardElement) FlexWrap() *CardElement {
+	e.styleRef().FlexWrap()
+	return e
+}
+
+// Gap sets the space between children in both directions.
+func (e *CardElement) Gap(v float32) *CardElement {
+	e.styleRef().Gap(v)
+	return e
+}
+
+// GapX sets the horizontal space between children (column-gap).
+func (e *CardElement) GapX(v float32) *CardElement {
+	e.styleRef().GapX(v)
+	return e
+}
+
+// GapY sets the vertical space between children (row-gap).
+func (e *CardElement) GapY(v float32) *CardElement {
+	e.styleRef().GapY(v)
+	return e
+}
+
+// Padding sets padding on all sides.
+func (e *CardElement) Padding(v float32) *CardElement {
+	e.styleRef().Padding(v)
+	return e
+}
+
+// PaddingX sets left and right padding.
+func (e *CardElement) PaddingX(v float32) *CardElement {
+	e.styleRef().PaddingX(v)
+	return e
+}
+
+// PaddingY sets top and bottom padding.
+func (e *CardElement) PaddingY(v float32) *CardElement {
+	e.styleRef().PaddingY(v)
+	return e
+}
+
+// PaddingTop sets top padding.
+func (e *CardElement) PaddingTop(v float32) *CardElement {
+	e.styleRef().PaddingTop(v)
+	return e
+}
+
+// PaddingRight sets right padding.
+func (e *CardElement) PaddingRight(v float32) *CardElement {
+	e.styleRef().PaddingRight(v)
+	return e
+}
+
+// PaddingBottom sets bottom padding.
+func (e *CardElement) PaddingBottom(v float32) *CardElement {
+	e.styleRef().PaddingBottom(v)
+	return e
+}
+
+// PaddingLeft sets left padding.
+func (e *CardElement) PaddingLeft(v float32) *CardElement {
+	e.styleRef().PaddingLeft(v)
+	return e
+}
+
+// PaddingStart sets the padding on the logical start side of this box.
+func (e *CardElement) PaddingStart(v float32) *CardElement {
+	e.styleRef().PaddingStart(v)
+	return e
+}
+
+// PaddingEnd sets the padding on the logical end side of this box.
+func (e *CardElement) PaddingEnd(v float32) *CardElement {
+	e.styleRef().PaddingEnd(v)
+	return e
+}
+
+// Margin sets margin on all sides.
+func (e *CardElement) Margin(v float32) *CardElement {
+	e.styleRef().Margin(v)
+	return e
+}
+
+// MarginX sets left and right margin.
+func (e *CardElement) MarginX(v float32) *CardElement {
+	e.styleRef().MarginX(v)
+	return e
+}
+
+// MarginY sets top and bottom margin.
+func (e *CardElement) MarginY(v float32) *CardElement {
+	e.styleRef().MarginY(v)
+	return e
+}
+
+// MarginTop sets top margin.
+func (e *CardElement) MarginTop(v float32) *CardElement {
+	e.styleRef().MarginTop(v)
+	return e
+}
+
+// MarginRight sets right margin.
+func (e *CardElement) MarginRight(v float32) *CardElement {
+	e.styleRef().MarginRight(v)
+	return e
+}
+
+// MarginBottom sets bottom margin.
+func (e *CardElement) MarginBottom(v float32) *CardElement {
+	e.styleRef().MarginBottom(v)
+	return e
+}
+
+// MarginLeft sets left margin.
+func (e *CardElement) MarginLeft(v float32) *CardElement {
+	e.styleRef().MarginLeft(v)
+	return e
+}
+
+// MarginStart sets the margin on the logical start side of this box.
+func (e *CardElement) MarginStart(v float32) *CardElement {
+	e.styleRef().MarginStart(v)
+	return e
+}
+
+// MarginEnd sets the margin on the logical end side of this box.
+func (e *CardElement) MarginEnd(v float32) *CardElement {
+	e.styleRef().MarginEnd(v)
+	return e
+}
+
+// Width sets a fixed width.
+func (e *CardElement) Width(v float32) *CardElement {
+	e.styleRef().Width(v)
+	return e
+}
+
+// Height sets a fixed height.
+func (e *CardElement) Height(v float32) *CardElement {
+	e.styleRef().Height(v)
+	return e
+}
+
+// WidthAuto restores automatic width sizing (CSS width: auto), overriding any
+// earlier fixed or percentage width declaration.
+func (e *CardElement) WidthAuto() *CardElement {
+	e.styleRef().WidthAuto()
+	return e
+}
+
+// HeightAuto restores automatic height sizing (CSS height: auto), overriding
+// any earlier fixed or percentage height declaration.
+func (e *CardElement) HeightAuto() *CardElement {
+	e.styleRef().HeightAuto()
+	return e
+}
+
+// Size sets a fixed width and height.
+func (e *CardElement) Size(v float32) *CardElement {
+	e.styleRef().Size(v)
+	return e
+}
+
+// WidthPercent sets the width as a percentage (0-100) of the parent.
+func (e *CardElement) WidthPercent(p float32) *CardElement {
+	e.styleRef().WidthPercent(p)
+	return e
+}
+
+// HeightPercent sets the height as a percentage (0-100) of the parent.
+func (e *CardElement) HeightPercent(p float32) *CardElement {
+	e.styleRef().HeightPercent(p)
+	return e
+}
+
+// WidthFull makes the element as wide as its parent's content box.
+func (e *CardElement) WidthFull() *CardElement {
+	e.styleRef().WidthFull()
+	return e
+}
+
+// HeightFull makes the element as tall as its parent's content box.
+func (e *CardElement) HeightFull() *CardElement {
+	e.styleRef().HeightFull()
+	return e
+}
+
+// SizeFull fills the parent's content box.
+func (e *CardElement) SizeFull() *CardElement {
+	e.styleRef().SizeFull()
+	return e
+}
+
+// MinWidth sets the minimum width.
+func (e *CardElement) MinWidth(v float32) *CardElement {
+	e.styleRef().MinWidth(v)
+	return e
+}
+
+// MinHeight sets the minimum height.
+func (e *CardElement) MinHeight(v float32) *CardElement {
+	e.styleRef().MinHeight(v)
+	return e
+}
+
+// MaxWidth sets the maximum width.
+func (e *CardElement) MaxWidth(v float32) *CardElement {
+	e.styleRef().MaxWidth(v)
+	return e
+}
+
+// MaxHeight sets the maximum height.
+func (e *CardElement) MaxHeight(v float32) *CardElement {
+	e.styleRef().MaxHeight(v)
+	return e
+}
+
+// MaxWidthNone removes any maximum width limit (CSS max-width: none),
+// overriding earlier MaxWidth declarations such as control defaults.
+func (e *CardElement) MaxWidthNone() *CardElement {
+	e.styleRef().MaxWidthNone()
+	return e
+}
+
+// MaxHeightNone removes any maximum height limit (CSS max-height: none),
+// overriding earlier MaxHeight declarations such as control defaults.
+func (e *CardElement) MaxHeightNone() *CardElement {
+	e.styleRef().MaxHeightNone()
+	return e
+}
+
+// Grow sets flex-grow.
+func (e *CardElement) Grow(v float32) *CardElement {
+	e.styleRef().Grow(v)
+	return e
+}
+
+// Shrink sets flex-shrink (default 1).
+func (e *CardElement) Shrink(v float32) *CardElement {
+	e.styleRef().Shrink(v)
+	return e
+}
+
+// Basis sets flex-basis.
+func (e *CardElement) Basis(v float32) *CardElement {
+	e.styleRef().Basis(v)
+	return e
+}
+
+// Flex1 is flex: 1 1 0 — share the remaining space equally.
+func (e *CardElement) Flex1() *CardElement {
+	e.styleRef().Flex1()
+	return e
+}
+
+// AlignItems sets how children are aligned on the cross axis.
+func (e *CardElement) AlignItems(a Align) *CardElement {
+	e.styleRef().AlignItems(a)
+	return e
+}
+
+// AlignSelf overrides the parent's AlignItems for this element.
+func (e *CardElement) AlignSelf(a Align) *CardElement {
+	e.styleRef().AlignSelf(a)
+	return e
+}
+
+// AlignContent sets how wrapped lines are distributed on the cross axis.
+func (e *CardElement) AlignContent(a Align) *CardElement {
+	e.styleRef().AlignContent(a)
+	return e
+}
+
+// JustifyContent sets how children are distributed on the main axis.
+func (e *CardElement) JustifyContent(a Align) *CardElement {
+	e.styleRef().JustifyContent(a)
+	return e
+}
+
+// Absolute takes the element out of flow; position it with Inset/Top/...
+// relative to the parent's padding box.
+func (e *CardElement) Absolute() *CardElement {
+	e.styleRef().Absolute()
+	return e
+}
+
+// Inset sets top, right, bottom and left offsets.
+func (e *CardElement) Inset(v float32) *CardElement {
+	e.styleRef().Inset(v)
+	return e
+}
+
+// Top sets the top offset of an absolutely positioned element.
+func (e *CardElement) Top(v float32) *CardElement {
+	e.styleRef().Top(v)
+	return e
+}
+
+// Right sets the right offset of an absolutely positioned element.
+func (e *CardElement) Right(v float32) *CardElement {
+	e.styleRef().Right(v)
+	return e
+}
+
+// Bottom sets the bottom offset of an absolutely positioned element.
+func (e *CardElement) Bottom(v float32) *CardElement {
+	e.styleRef().Bottom(v)
+	return e
+}
+
+// Left sets the left offset of an absolutely positioned element.
+func (e *CardElement) Left(v float32) *CardElement {
+	e.styleRef().Left(v)
+	return e
+}
+
+// TopPercent sets the top offset of an absolutely positioned element as
+// a percentage (0-100) of the height of the parent's padding box.
+func (e *CardElement) TopPercent(p float32) *CardElement {
+	e.styleRef().TopPercent(p)
+	return e
+}
+
+// RightPercent sets the right offset of an absolutely positioned element as
+// a percentage (0-100) of the width of the parent's padding box.
+func (e *CardElement) RightPercent(p float32) *CardElement {
+	e.styleRef().RightPercent(p)
+	return e
+}
+
+// BottomPercent sets the bottom offset of an absolutely positioned element as
+// a percentage (0-100) of the height of the parent's padding box.
+func (e *CardElement) BottomPercent(p float32) *CardElement {
+	e.styleRef().BottomPercent(p)
+	return e
+}
+
+// LeftPercent sets the left offset of an absolutely positioned element as
+// a percentage (0-100) of the width of the parent's padding box.
+func (e *CardElement) LeftPercent(p float32) *CardElement {
+	e.styleRef().LeftPercent(p)
+	return e
+}
+
+// InsetStart sets the offset from the start side of the containing block.
+func (e *CardElement) InsetStart(v float32) *CardElement {
+	e.styleRef().InsetStart(v)
+	return e
+}
+
+// InsetStartPercent sets the offset from the start side of the containing block as a percentage (0-100) of its width.
+func (e *CardElement) InsetStartPercent(v float32) *CardElement {
+	e.styleRef().InsetStartPercent(v)
+	return e
+}
+
+// InsetEnd sets the offset from the end side of the containing block.
+func (e *CardElement) InsetEnd(v float32) *CardElement {
+	e.styleRef().InsetEnd(v)
+	return e
+}
+
+// InsetEndPercent sets the offset from the end side of the containing block as a percentage (0-100) of its width.
+func (e *CardElement) InsetEndPercent(v float32) *CardElement {
+	e.styleRef().InsetEndPercent(v)
+	return e
+}
+
+// OverflowHidden clips children, and overflowing Text/Rich content, to the padding box.
+func (e *CardElement) OverflowHidden() *CardElement {
+	e.styleRef().OverflowHidden()
+	return e
+}
+
+// OverflowYScroll clips children and scrolls vertically.
+func (e *CardElement) OverflowYScroll() *CardElement {
+	e.styleRef().OverflowYScroll()
+	return e
+}
+
+// OverflowXScroll clips children and scrolls horizontally.
+func (e *CardElement) OverflowXScroll() *CardElement {
+	e.styleRef().OverflowXScroll()
+	return e
+}
+
+// OverflowScroll clips children and scrolls in both directions.
+func (e *CardElement) OverflowScroll() *CardElement {
+	e.styleRef().OverflowScroll()
+	return e
+}
+
+// ScrollbarVisibility sets the scrollbar visibility on both axes.
+func (e *CardElement) ScrollbarVisibility(v ScrollbarVisibility) *CardElement {
+	e.styleRef().ScrollbarVisibility(v)
+	return e
+}
+
+// ScrollbarVisibilityX sets the horizontal scrollbar visibility.
+func (e *CardElement) ScrollbarVisibilityX(v ScrollbarVisibility) *CardElement {
+	e.styleRef().ScrollbarVisibilityX(v)
+	return e
+}
+
+// ScrollbarVisibilityY sets the vertical scrollbar visibility.
+func (e *CardElement) ScrollbarVisibilityY(v ScrollbarVisibility) *CardElement {
+	e.styleRef().ScrollbarVisibilityY(v)
+	return e
+}
+
+// Background sets the background color.
+func (e *CardElement) Background(c Color) *CardElement {
+	e.styleRef().Background(c)
+	return e
+}
+
+// Border sets a uniform inside border.
+func (e *CardElement) Border(width float32, c Color) *CardElement {
+	e.styleRef().Border(width, c)
+	return e
+}
+
+// BorderColor sets only the border color.
+func (e *CardElement) BorderColor(c Color) *CardElement {
+	e.styleRef().BorderColor(c)
+	return e
+}
+
+// BorderWidth sets only the border width.
+func (e *CardElement) BorderWidth(w float32) *CardElement {
+	e.styleRef().BorderWidth(w)
+	return e
+}
+
+// BorderTopWidth sets the top border width.
+func (e *CardElement) BorderTopWidth(v float32) *CardElement {
+	e.styleRef().BorderTopWidth(v)
+	return e
+}
+
+// BorderRightWidth sets the right border width.
+func (e *CardElement) BorderRightWidth(v float32) *CardElement {
+	e.styleRef().BorderRightWidth(v)
+	return e
+}
+
+// BorderBottomWidth sets the bottom border width.
+func (e *CardElement) BorderBottomWidth(v float32) *CardElement {
+	e.styleRef().BorderBottomWidth(v)
+	return e
+}
+
+// BorderLeftWidth sets the left border width.
+func (e *CardElement) BorderLeftWidth(v float32) *CardElement {
+	e.styleRef().BorderLeftWidth(v)
+	return e
+}
+
+// BorderStartWidth sets the logical start border width.
+func (e *CardElement) BorderStartWidth(v float32) *CardElement {
+	e.styleRef().BorderStartWidth(v)
+	return e
+}
+
+// BorderEndWidth sets the logical end border width.
+func (e *CardElement) BorderEndWidth(v float32) *CardElement {
+	e.styleRef().BorderEndWidth(v)
+	return e
+}
+
+// Radius sets a uniform corner radius on all four physical corners.
+// Negative and NaN values are treated as 0; +Inf yields a pill or circle.
+func (e *CardElement) Radius(r float32) *CardElement {
+	e.styleRef().Radius(r)
+	return e
+}
+
+// RadiusTopLeft sets the top-left corner radius in logical pixels.
+func (e *CardElement) RadiusTopLeft(r float32) *CardElement {
+	e.styleRef().RadiusTopLeft(r)
+	return e
+}
+
+// RadiusTopRight sets the top-right corner radius in logical pixels.
+func (e *CardElement) RadiusTopRight(r float32) *CardElement {
+	e.styleRef().RadiusTopRight(r)
+	return e
+}
+
+// RadiusBottomRight sets the bottom-right corner radius in logical pixels.
+func (e *CardElement) RadiusBottomRight(r float32) *CardElement {
+	e.styleRef().RadiusBottomRight(r)
+	return e
+}
+
+// RadiusBottomLeft sets the bottom-left corner radius in logical pixels.
+func (e *CardElement) RadiusBottomLeft(r float32) *CardElement {
+	e.styleRef().RadiusBottomLeft(r)
+	return e
+}
+
+// RadiusTopStart sets the top-start corner radius, resolved against the box's
+// own layout direction (top-left in LTR, top-right in RTL).
+func (e *CardElement) RadiusTopStart(r float32) *CardElement {
+	e.styleRef().RadiusTopStart(r)
+	return e
+}
+
+// RadiusTopEnd sets the top-end corner radius, resolved against the box's own
+// layout direction (top-right in LTR, top-left in RTL).
+func (e *CardElement) RadiusTopEnd(r float32) *CardElement {
+	e.styleRef().RadiusTopEnd(r)
+	return e
+}
+
+// RadiusBottomEnd sets the bottom-end corner radius, resolved against the box's
+// own layout direction (bottom-right in LTR, bottom-left in RTL).
+func (e *CardElement) RadiusBottomEnd(r float32) *CardElement {
+	e.styleRef().RadiusBottomEnd(r)
+	return e
+}
+
+// RadiusBottomStart sets the bottom-start corner radius, resolved against the
+// box's own layout direction (bottom-left in LTR, bottom-right in RTL).
+func (e *CardElement) RadiusBottomStart(r float32) *CardElement {
+	e.styleRef().RadiusBottomStart(r)
+	return e
+}
+
+// Opacity fades the element and its descendants as one composited group (CSS
+// opacity). Single-primitive and narrow disjoint subtrees avoid an offscreen
+// render target automatically in Scene.PopLayer.
+func (e *CardElement) Opacity(a float32) *CardElement {
+	e.styleRef().Opacity(a)
+	return e
+}
+
+// ScaleEffect draws the element and its descendants scaled by scale about
+// the EffectOrigin: 1 is unscaled, and 0 or less draws nothing; NaN and
+// infinite values are taken as 1. It changes painting only: layout, hit
+// testing, focus and semantics keep the unscaled box (ContentTransform
+// scales those too). It applies after the ContentTransforms of ancestors.
+// The value animates with Transition, for example ScaleEffect(0.97) in an
+// ActiveStyle. A WebView or a text field other than an Editor cannot be
+// drawn scaled: one inside an element with a ScaleEffect other than 1 is a
+// build error, though not while the scale animates.
+func (e *CardElement) ScaleEffect(scale float32) *CardElement {
+	e.styleRef().ScaleEffect(scale)
+	return e
+}
+
+// RotationEffect draws the element and its descendants turned clockwise by
+// radians about the EffectOrigin (y points down, as for Canvas Arc); values
+// that are not finite are taken as 0. Like ScaleEffect it changes painting
+// only, animates with Transition (numerically: from 0 to 2π is a full
+// turn) and cannot turn a WebView or a text field other than an Editor.
+// The element is drawn offscreen and then composited, which costs a
+// texture while it is turned.
+func (e *CardElement) RotationEffect(radians float32) *CardElement {
+	e.styleRef().RotationEffect(radians)
+	return e
+}
+
+// EffectOrigin sets the point that ScaleEffect, RotationEffect and
+// Motion.Scale scale and turn about, as fractions of the element's border
+// box: (0, 0) is the top left corner, (1, 1) the bottom right, and values
+// may lie outside. The default is the center, (0.5, 0.5); NaN and infinite
+// values are taken as 0.5.
+func (e *CardElement) EffectOrigin(x float32, y float32) *CardElement {
+	e.styleRef().EffectOrigin(x, y)
+	return e
+}
+
+// TextColor sets the text color (inherited by descendants).
+func (e *CardElement) TextColor(c Color) *CardElement {
+	e.styleRef().TextColor(c)
+	return e
+}
+
+// FontSize sets the font size in logical pixels (inherited).
+func (e *CardElement) FontSize(v float32) *CardElement {
+	e.styleRef().FontSize(v)
+	return e
+}
+
+// FontWeight sets the font weight (inherited).
+func (e *CardElement) FontWeight(w Weight) *CardElement {
+	e.styleRef().FontWeight(w)
+	return e
+}
+
+// Bold is FontWeight(Bold).
+func (e *CardElement) Bold() *CardElement {
+	e.styleRef().Bold()
+	return e
+}
+
+// FontFamily sets the ordered list of font families to try before system
+// fallback (inherited). Passing the zero FontFamily inherits (and clears an
+// earlier FontFamily or Mono on this Style); use FontFamilies(FontSansSerif)
+// to reset to the default proportional family. Mono is equivalent to
+// FontFamily(FontFamilies(FontMonospace)); the later call wins.
+func (e *CardElement) FontFamily(f FontFamily) *CardElement {
+	e.styleRef().FontFamily(f)
+	return e
+}
+
+// Mono selects the monospace font family (inherited), equivalent to
+// FontFamily(FontFamilies(FontMonospace)); the later call wins.
+func (e *CardElement) Mono() *CardElement {
+	e.styleRef().Mono()
+	return e
+}
+
+// OverflowWrap sets whether an unbreakable word wraps when it overflows the
+// line width (inherited).
+func (e *CardElement) OverflowWrap(w OverflowWrap) *CardElement {
+	e.styleRef().OverflowWrap(w)
+	return e
+}
+
+// TextScaleFixed controls whether text within this subtree ignores (true) or
+// follows (false) system TextScale (inherited). Passing false re-enables
+// system text scaling inside a fixed ancestor.
+func (e *CardElement) TextScaleFixed(fixed bool) *CardElement {
+	e.styleRef().TextScaleFixed(fixed)
+	return e
+}
+
+// TextRole sets the semantic typographic role resolved from Theme (inherited).
+// Explicit FontSize, FontWeight/Bold, and LineHeight on the same element
+// override the corresponding role fields regardless of call order.
+// Passing TextRoleInherit clears any lower-layer TextRole declaration so the
+// element inherits typography from its parent (or falls back to the control's
+// own default typography layer when one exists).
+func (e *CardElement) TextRole(r TextRole) *CardElement {
+	e.styleRef().TextRole(r)
+	return e
+}
+
+// TextAlign aligns lines of text: Start, Center or End (inherited).
+func (e *CardElement) TextAlign(a Align) *CardElement {
+	e.styleRef().TextAlign(a)
+	return e
+}
+
+// LineHeight sets the line height as a multiple of the font size (inherited).
+func (e *CardElement) LineHeight(multiple float32) *CardElement {
+	e.styleRef().LineHeight(multiple)
+	return e
+}
+
+// MaxLines limits wrapped text to n lines, ending with an ellipsis (inherited).
+func (e *CardElement) MaxLines(n int) *CardElement {
+	e.styleRef().MaxLines(n)
+	return e
+}
+
+// Truncate keeps text on one line and ends it with an ellipsis when it does
+// not fit (inherited). The full text stays available to Agents and AX.
+func (e *CardElement) Truncate() *CardElement {
+	e.styleRef().Truncate()
+	return e
+}
+
+// Lang sets the language of the element's text as a BCP 47 tag such as
+// "ja", "ko", "zh-Hans", "zh-Hant", "zh-HK" or "en" (inherited). Han
+// characters shared by Chinese, Japanese and Korean are drawn in the
+// convention of the language, and fonts and glyph variants follow it.
+// Text without a language uses App.SetLang, else the system's
+// preferred languages, so set Lang only where content is in another
+// language than the app, such as a Japanese name in a Chinese UI; "" goes
+// back to the system's preferred languages. Use TextSpan.Lang for part of a
+// rich text.
+func (e *CardElement) Lang(tag string) *CardElement {
+	e.styleRef().Lang(tag)
+	return e
+}
+
+// Cursor sets the pointer shape shown while hovering.
+func (e *CardElement) Cursor(c Cursor) *CardElement {
+	e.styleRef().Cursor(c)
+	return e
+}
+
+// Transition animates changes of background, border and text color,
+// opacity, ScaleEffect and RotationEffect over d. It also sets the duration
+// of AnimateLayout, Enter and Exit (which default to Theme.DurationMedium,
+// 200 ms, when Transition is omitted) and the response of a Spring.
+//
+// Passing 0 or a negative duration (normalized to 0) explicitly disables
+// transitions for this element so property changes snap immediately with zero
+// timers—unlike [Timing], where a zero Duration falls back to
+// Theme.DurationMedium (see [Timing] and docs/GUIDE.md).
+//
+// With reduced motion, macOS and iOS keep color and opacity transitions and
+// the fades of Enter and Exit. On other platforms animations complete
+// immediately.
+func (e *CardElement) Transition(d time.Duration) *CardElement {
+	e.styleRef().Transition(d)
+	return e
+}
+
+// Delay postpones the start of the element's animations by d (CSS
+// transition-delay): its Transition, the glide of AnimateLayout, Enter and
+// Exit. Meanwhile the value stays where it was, and a target that changes
+// again starts a new delay from there; a Spring starts at rest. Instant
+// changes skip the delay, including those made instant by reduced motion.
+// A dragged element's return also skips the delay. Like Transition, a Delay
+// in a state style applies to animations into that state. For a staggered
+// list, delay row i by time.Duration(i) * step. Negative durations are
+// normalized to 0.
+func (e *CardElement) Delay(d time.Duration) *CardElement {
+	e.styleRef().Delay(d)
+	return e
+}
+
+// Ease selects the curve of the element's animations: EaseOut (the
+// default), EaseIn, EaseInOut, Linear, Spring, or a CubicBezier or
+// SpringBounce curve.
+func (e *CardElement) Ease(curve Easing) *CardElement {
+	e.styleRef().Ease(curve)
+	return e
+}
+
+// EnterTiming sets the complete timing of Enter, instead of Transition,
+// Delay and Ease: fields left zero take Timing's defaults rather than the
+// element's.
+func (e *CardElement) EnterTiming(t Timing) *CardElement {
+	e.styleRef().EnterTiming(t)
+	return e
+}
+
+// ExitTiming sets the complete timing of Exit, instead of Transition,
+// Delay and Ease: fields left zero take Timing's defaults rather than the
+// element's.
+func (e *CardElement) ExitTiming(t Timing) *CardElement {
+	e.styleRef().ExitTiming(t)
+	return e
+}
+
+// AnimateLayout makes the element (it needs an ID) glide to a new layout
+// position and size instead of jumping there: after reordering, insertion
+// or removal of siblings, or a size change. Only painting moves; layout,
+// hit testing and semantics use the final position at once.
+func (e *CardElement) AnimateLayout() *CardElement {
+	e.styleRef().AnimateLayout()
+	return e
+}
+
+// AnimateLayoutAs is AnimateLayout following key, unique in the window,
+// instead of the element ID: when the element moves to another parent (a
+// card moved to another column), it glides from where the element with
+// the same key was, above everything else, instead of exiting there and
+// entering here.
+func (e *CardElement) AnimateLayoutAs(key string) *CardElement {
+	e.styleRef().AnimateLayoutAs(key)
+	return e
+}
+
+// Enter animates the element (it needs an ID) in when it appears inside an
+// element that was already shown: from m (Fade, or an offset such as
+// Motion{Y: 8}) to its normal look. Elements present in the first frame
+// do not animate in.
+func (e *CardElement) Enter(m Motion) *CardElement {
+	e.styleRef().Enter(m)
+	return e
+}
+
+// Exit animates the element (it needs an ID) out when it is removed or
+// hidden: a painted copy of its last frame moves to m and fades away. The
+// copy is inert: it does not take input or focus and is not in the
+// semantic tree.
+func (e *CardElement) Exit(m Motion) *CardElement {
+	e.styleRef().Exit(m)
+	return e
+}
+
+// Shadow draws a box shadow with the given parameters (CSS box-shadow).
+// Passing BoxShadow{} explicitly clears any inherited or previously set shadow
+// (equivalent to CSS box-shadow: none) while keeping the declaration bit set.
+func (e *CardElement) Shadow(sh BoxShadow) *CardElement {
+	e.styleRef().Shadow(sh)
+	return e
+}
+
+// Elevation sets the semantic visual depth of a surface above its backdrop,
+// coordinating shadow, dark-mode tonal surface brightening, and 1 px
+// visual-only inner highlight or high-contrast outline according to Theme
+// without altering layout box dimensions.
+//
+// Passing ElevationNone explicitly clears any inherited or default elevation
+// (equivalent to flat, falling back to any built-in surface color) while
+// keeping the declaration bit set. Explicit Background/BackgroundFrom overrides the surface fill
+// color, explicit Shadow (including Shadow(BoxShadow{})) overrides the shadow,
+// and any active border suppresses the elevation inner highlight.
+func (e *CardElement) Elevation(level Elevation) *CardElement {
+	e.styleRef().Elevation(level)
+	return e
+}
+
+// HoverStyle refines the style while the pointer is over the element.
+func (e *CardElement) HoverStyle(fn func(s *Style)) *CardElement {
+	e.states().hover = append(e.states().hover, fn)
+	return e
+}
+
+// ActiveStyle refines the style while the element is pressed.
+func (e *CardElement) ActiveStyle(fn func(s *Style)) *CardElement {
+	e.states().active = append(e.states().active, fn)
+	return e
+}
+
+// FocusStyle refines the style while the element has keyboard focus.
+func (e *CardElement) FocusStyle(fn func(s *Style)) *CardElement {
+	e.states().focus = append(e.states().focus, fn)
+	return e
+}
+
+// DisabledStyle refines the style while the element is disabled.
+func (e *CardElement) DisabledStyle(fn func(s *Style)) *CardElement {
+	e.states().disabled = append(e.states().disabled, fn)
+	return e
+}
+
+// BackgroundFrom binds the element's background color to src, evaluated when painted without rebuilding the tree.
+func (e *CardElement) BackgroundFrom(src Source[Color]) *CardElement {
+	e.baseRef().bindBg(src)
+	return e
+}
+
+// BorderColorFrom binds the element's border color to src, evaluated when painted without rebuilding the tree.
+func (e *CardElement) BorderColorFrom(src Source[Color]) *CardElement {
+	e.baseRef().bindBorderColor(src)
+	return e
+}
+
+// TextColorFrom binds the element's text color to src, evaluated when painted without rebuilding the tree.
+func (e *CardElement) TextColorFrom(src Source[Color]) *CardElement {
+	e.baseRef().bindTextColor(src)
+	return e
+}
+
+// OpacityFrom binds the element's opacity to src, evaluated when painted without rebuilding the tree.
+func (e *CardElement) OpacityFrom(src Source[float32]) *CardElement {
+	e.baseRef().bindOpacity(src)
+	return e
+}
+
+// ScaleEffectFrom binds the element's scale transform to src, evaluated when painted without rebuilding the tree.
+func (e *CardElement) ScaleEffectFrom(src Source[float32]) *CardElement {
+	e.baseRef().bindScaleEffect(src)
+	return e
+}
+
+// RotationEffectFrom binds the element's rotation transform in radians to src, evaluated when painted without rebuilding the tree.
+func (e *CardElement) RotationEffectFrom(src Source[float32]) *CardElement {
+	e.baseRef().bindRotationEffect(src)
+	return e
+}
+
+// PaintStyle refines paint-only style properties (Background, BorderColor, TextColor,
+// Opacity, ScaleEffect, RotationEffect, Underline) when the element is painted,
+// without rebuilding or laying out the tree. Setting any other style property
+// fails the frame.
+func (e *CardElement) PaintStyle(fn func(at FrameClock, s *Style)) *CardElement {
+	e.baseRef().addPaintStyle(fn)
+	return e
+}
+
+// Private marks the element's content as private to the user: Agent
+// sessions without the Sensitive capability observe it and its subtree
+// (including anchored layers) without labels and values, keeping roles,
+// IDs, bounds and actions, and their screenshots show its bounds as an
+// opaque block. The window, accessibility and headless tests are unaffected.
+func (e *CardElement) Private() *CardElement {
+	e.markPrivate()
+	return e
+}
+
+// Ref attaches r to the element, so handlers can focus or scroll it with
+// r.Focus(cx), r.ScrollIntoView(cx, ScrollOptions{}) and so on, and tests can read its full
+// ID with r.ID(), without building the full ID from every ancestor. The
+// element needs an ID; a Ref names one element per frame (see Ref).
+func (e *CardElement) Ref(r *Ref) *CardElement {
+	e.setRef(r)
+	return e
+}
+
+// Hidden removes the element from layout and painting (display: none).
 func (e *ListElement[T]) Hidden(hidden bool) *ListElement[T] {
 	e.styleRef().Hidden(hidden)
 	return e
@@ -36162,6 +39616,19 @@ func (e *ListElement[T]) JustifySelf(a Align) *ListElement[T] {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *ListElement[T]) LayoutDirection(d LayoutDirection) *ListElement[T] {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *ListElement[T]) ControlSize(size ControlSize) *ListElement[T] {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -37132,6 +40599,19 @@ func (e *GridViewElement[T]) LayoutDirection(d LayoutDirection) *GridViewElement
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *GridViewElement[T]) ControlSize(size ControlSize) *GridViewElement[T] {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *GridViewElement[T]) FlexWrap() *GridViewElement[T] {
 	e.styleRef().FlexWrap()
@@ -38096,6 +41576,19 @@ func (e *TableElement[T]) JustifySelf(a Align) *TableElement[T] {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *TableElement[T]) LayoutDirection(d LayoutDirection) *TableElement[T] {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *TableElement[T]) ControlSize(size ControlSize) *TableElement[T] {
+	e.styleRef().ControlSize(size)
 	return e
 }
 
@@ -39066,6 +42559,19 @@ func (e *TreeElement[T]) LayoutDirection(d LayoutDirection) *TreeElement[T] {
 	return e
 }
 
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *TreeElement[T]) ControlSize(size ControlSize) *TreeElement[T] {
+	e.styleRef().ControlSize(size)
+	return e
+}
+
 // FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
 func (e *TreeElement[T]) FlexWrap() *TreeElement[T] {
 	e.styleRef().FlexWrap()
@@ -40030,6 +43536,19 @@ func (e *TreeTableElement[T]) JustifySelf(a Align) *TreeTableElement[T] {
 // LayoutDirectionAutomatic restores the direction inherited from its parent.
 func (e *TreeTableElement[T]) LayoutDirection(d LayoutDirection) *TreeTableElement[T] {
 	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// ControlSize sets the local control density for this element, its subtree,
+// and derived popup layers. ControlSizeInherit restores inheritance from the
+// enclosing ancestor (resolving to ControlSizeRegular at the window root).
+//
+// In state styles (such as HoverStyle), switching ControlSize (including back
+// to ControlSizeInherit) updates the element's subtree and derived popup
+// layers. Built-in leaf controls resolve their own geometry during lowering
+// from their base style and inherited context (like TextScaleFixed).
+func (e *TreeTableElement[T]) ControlSize(size ControlSize) *TreeTableElement[T] {
+	e.styleRef().ControlSize(size)
 	return e
 }
 

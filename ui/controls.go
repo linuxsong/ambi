@@ -23,13 +23,17 @@ func (c *CheckboxElement) Switch() *CheckboxElement { c.isSwitch = true; return 
 
 // switchBox reserves the track box. Paint draws the track and knob together.
 func switchBox(th *Theme, on, invalid bool) *DivElement {
-	track := Div().Width(32).Height(18).Shrink(0).Radius(pillRadius).Padding(2).Row().AlignItems(Center).
+	return switchBoxWithMetrics(th, on, invalid, 32, 18)
+}
+
+func switchBoxWithMetrics(th *Theme, on, invalid bool, width, height float32) *DivElement {
+	track := Div().Width(width).Height(height).Shrink(0).Radius(pillRadius).Padding(2).Row().AlignItems(Center).
 		Background(th.BorderStrong)
 	if on {
 		track.Background(th.AccentFill)
 	}
 	if invalid {
-		// Border 1 + Padding 1 keeps the 14px inner knob box unchanged.
+		// Border 1 + Padding 1 keeps the inner knob box unchanged.
 		track.Padding(1).Border(1, th.Danger)
 	}
 	return track
@@ -109,6 +113,7 @@ type radioGroupCtx struct {
 	invalidType bool
 	invalidGrp  bool
 	hasOnSelect bool
+	controlSize ControlSize
 	actionMeta  *actionMeta
 	group       radioGroupElement
 	viewDepth   int
@@ -255,6 +260,7 @@ func (r *RadioElement[T]) lowerRadio(b *builder, scope string) (*DivElement, flo
 
 	checked := false
 	invalidRadio := false
+	readOnly := b.formReadOnly()
 	rs := b.radio
 	if rs == nil || len(rs.groups) == 0 {
 		b.recordRadioOutsideGroup()
@@ -296,7 +302,7 @@ func (r *RadioElement[T]) lowerRadio(b *builder, scope string) (*DivElement, flo
 			if checked {
 				d.checkState = 2
 			}
-			if grp.onSelect != nil || grp.action != nil {
+			if !readOnly && (grp.onSelect != nil || grp.action != nil) {
 				if matched {
 					if grp.onSelect != nil {
 						d.onClick = radioCheckedNoop
@@ -327,10 +333,16 @@ func (r *RadioElement[T]) lowerRadio(b *builder, scope string) (*DivElement, flo
 		}
 	}
 
+	m := b.controlMetrics(&r.style)
+	cursor := CursorPointer
+	if readOnly {
+		cursor = CursorDefault
+		d.ownAttrs().semReadOnly = true
+	}
 	def := &Style{}
-	def.Cursor(CursorPointer).TextColor(th.Text)
-	if rs == nil || len(rs.groups) == 0 {
-		def.applyBodyDefaults(th)
+	def.Cursor(cursor).TextColor(th.Text)
+	if rs == nil || len(rs.groups) == 0 || b.resolveControlSize(&r.style) != rs.groups[len(rs.groups)-1].controlSize {
+		def.applyControlBodyDefaults(m.fontSize)
 	}
 	d.defaults = def
 	d.defStates = stateStyles{disabled: radioDisabledStyles}
@@ -338,7 +350,7 @@ func (r *RadioElement[T]) lowerRadio(b *builder, scope string) (*DivElement, flo
 		d.Child(r.content)
 		return d, 0
 	}
-	def.Row().AlignItems(Center).Gap(8).MinHeight(20)
+	def.Row().AlignItems(Center).Gap(m.gap + 2).MinHeight(m.checkboxMinH)
 	if r.wrap && r.text != "" {
 		def.AlignItems(Start)
 	}
@@ -346,21 +358,22 @@ func (r *RadioElement[T]) lowerRadio(b *builder, scope string) (*DivElement, flo
 	if invalidRadio {
 		dotBorder = th.Danger
 	}
-	dot := Div().Size(16).Shrink(0).Radius(pillRadius).Border(1, dotBorder).Background(th.Surface).
+	dot := Div().Size(m.checkboxSize).Shrink(0).Radius(pillRadius).Border(1, dotBorder).Background(th.Surface).
 		AlignItems(Center).JustifyContent(Center)
 	if checked {
 		checkedBorder := th.AccentFill
 		if invalidRadio {
 			checkedBorder = th.Danger
 		}
-		dot.Background(th.AccentFill).BorderColor(checkedBorder).Child(Div().Size(6).Radius(pillRadius).Background(th.AccentText))
+		innerDot := max(4, m.checkboxSize-10)
+		dot.Background(th.AccentFill).BorderColor(checkedBorder).Child(Div().Size(innerDot).Radius(pillRadius).Background(th.AccentText))
 	}
 	d.children = []Element{dot}
 	var wrapBoxH float32
 	if r.text != "" {
 		if r.wrap {
 			d.children = append(d.children, wrappedLabelText(r.text, r.wrapLines))
-			wrapBoxH = 16
+			wrapBoxH = m.checkboxSize
 		} else {
 			d.children = append(d.children, Text(r.text).Truncate())
 		}
@@ -464,24 +477,31 @@ func (g *RadioGroupElement[T]) buildRadioGroup(b *builder, parent *node, owner V
 	if g.action != nil {
 		actMeta = g.action.meta
 	}
+	div := g.div
+	groupSize := b.resolveControlSize(&div.style)
 	rs.groups = append(rs.groups, radioGroupCtx{
 		scope:       scope,
-		localID:     g.div.id,
+		localID:     div.id,
 		valueType:   reflect.TypeFor[T](),
 		invalidType: invalid,
-		invalidGrp:  g.div.isInvalid(),
+		invalidGrp:  div.isInvalid(),
 		hasOnSelect: g.onSelect != nil,
+		controlSize: groupSize,
 		actionMeta:  actMeta,
 		group:       g,
 		viewDepth:   len(b.viewBuilds),
 		seenStart:   seenStart,
 	})
-	if g.div.defaults == nil || g.div.defaults.fontSize != b.th.FontSize {
+	m := b.controlMetrics(&div.style)
+	if div.defaults == nil || div.defaults.fontSize != m.fontSize {
 		def := &Style{}
-		def.applyBodyDefaults(b.th)
-		g.div.defaults = def
+		def.applyControlBodyDefaults(m.fontSize)
+		div.defaults = def
 	}
-	n := b.buildDiv(&g.div, parent, owner, scope, ts, disabled)
+	if b.formReadOnly() {
+		div.ownAttrs().semReadOnly = true
+	}
+	n := b.buildDiv(&div, parent, owner, scope, ts, disabled)
 	rs.groups = rs.groups[:len(rs.groups)-1]
 	clear(rs.seen[seenStart:])
 	rs.seen = rs.seen[:seenStart]
@@ -624,7 +644,11 @@ func sliderFraction(v, lo, hi float32) float32 {
 }
 
 func sliderPointerValue(at, span, lo, hi float32) float32 {
-	fraction := (float64(at) - sliderKnob/2) / float64(span)
+	return sliderPointerValueWithKnob(at, span, lo, hi, sliderKnob)
+}
+
+func sliderPointerValueWithKnob(at, span, lo, hi, knob float32) float32 {
+	fraction := (float64(at) - float64(knob)/2) / float64(span)
 	return float32(float64(lo) + fraction*sliderSpan(lo, hi))
 }
 
@@ -633,23 +657,34 @@ func sliderPointerValue(at, span, lo, hi float32) float32 {
 // far) and the move toward greater values: from the start edge, or from
 // the bottom when vertical.
 func sliderAxis(e DragEvent, vertical bool, direction LayoutDirection) (at, span, delta float32) {
+	return sliderAxisWithKnob(e, vertical, direction, sliderKnob)
+}
+
+func sliderAxisWithKnob(e DragEvent, vertical bool, direction LayoutDirection, knob float32) (at, span, delta float32) {
 	if vertical {
-		return e.Height - e.LocalY, e.Height - sliderKnob, -e.DY
+		return e.Height - e.LocalY, e.Height - knob, -e.DY
 	}
 	if direction == LayoutDirectionRightToLeft {
-		return e.Width - e.LocalX, e.Width - sliderKnob, -e.DX
+		return e.Width - e.LocalX, e.Width - knob, -e.DX
 	}
-	return e.LocalX, e.Width - sliderKnob, e.DX
+	return e.LocalX, e.Width - knob, e.DX
 }
 
 // sliderStyle returns the default style of a slider's row of track parts
 // and knobs: from the start edge, or (column-reverse) from the bottom.
 func sliderStyle(vertical bool) *Style {
+	return sliderStyleWithCross(vertical, 20, false)
+}
+
+func sliderStyleWithCross(vertical bool, cross float32, readOnly bool) *Style {
 	def := &Style{}
 	if vertical {
-		def.ColumnReverse().AlignItems(Center).Width(20).MinHeight(60)
+		def.ColumnReverse().AlignItems(Center).Width(cross).MinHeight(60)
 	} else {
-		def.Row().AlignItems(Center).Height(20).MinWidth(60)
+		def.Row().AlignItems(Center).Height(cross).MinWidth(60)
+	}
+	if readOnly {
+		return def.Cursor(CursorDefault)
 	}
 	return def.Cursor(CursorPointer)
 }
@@ -664,28 +699,8 @@ func sliderTrack(grow float32, color Color, vertical bool) *DivElement {
 	return d.Height(4)
 }
 
-func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
-	th, full := b.th, joinID(scope, s.id)
-	lo, hi := s.min, max(s.min, s.max)
-	value := max(lo, min(hi, s.value))
-	spec := &sliderSpec{value: value, min: lo, max: hi, step: s.step, onEndSingle: s.onChangeEnd, singleSlider: true}
-	spec.set = func(cx *Cx, v float32, relative bool) {
-		if relative {
-			v = value + v*sliderStep(lo, hi, s.step)
-		}
-		v = spec.snap(v)
-		if v != value && s.onChange != nil {
-			s.onChange(cx, v)
-		}
-		if s.onChangeEnd != nil {
-			s.onChangeEnd(cx, v)
-		}
-	}
-	d := &DivElement{base: s.base, focusable: true, slider: spec}
-	d.role = RoleSlider
-	d.ownAttrs().orientation = sliderOrient(s.vertical)
-	drag := sliderDragFor(b, full, false)
-	d.onDrag = func(cx *Cx, e DragEvent) {
+func (s *SliderElement) sliderDragHandler(full string, drag *sliderDragState, spec *sliderSpec, value, lo, hi, knob float32) func(cx *Cx, e DragEvent) {
+	return func(cx *Cx, e DragEvent) {
 		st := cx.w.state(full)
 		var dragState *sliderDragState
 		var tok gestureToken
@@ -717,8 +732,8 @@ func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
 			dragState, tok = drag, drag.token
 			dragState.onEndSingle = s.onChangeEnd
 		}
-		if at, span, _ := sliderAxis(e, s.vertical, cx.LayoutDirection()); span > 0 {
-			v := spec.snap(sliderPointerValue(at, span, lo, hi))
+		if at, span, _ := sliderAxisWithKnob(e, s.vertical, cx.LayoutDirection(), knob); span > 0 {
+			v := spec.snap(sliderPointerValueWithKnob(at, span, lo, hi, knob))
 			if v != dragState.values[0] {
 				dragState.values[0] = v
 				if s.onChange != nil {
@@ -736,15 +751,48 @@ func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
 			}
 		}
 	}
-	d.onKeyDown = func(cx *Cx, e KeyEvent) bool {
-		v, ok := sliderKey(e, value, lo, hi, s.step, s.vertical, cx.LayoutDirection())
-		if ok {
-			spec.set(cx, v, false)
+}
+
+func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
+	th, full := b.th, joinID(scope, s.id)
+	readOnly := b.formReadOnly()
+	m := b.controlMetrics(&s.style)
+	knobSize, crossSize := m.sliderKnob, m.sliderCross
+	lo, hi := s.min, max(s.min, s.max)
+	value := max(lo, min(hi, s.value))
+	spec := &sliderSpec{value: value, min: lo, max: hi, step: s.step, singleSlider: true}
+	d := &DivElement{base: s.base, focusable: true, slider: spec}
+	d.role = RoleSlider
+	attrs := d.ownAttrs()
+	attrs.orientation = sliderOrient(s.vertical)
+	if readOnly {
+		attrs.semReadOnly = true
+	} else {
+		spec.onEndSingle = s.onChangeEnd
+		spec.set = func(cx *Cx, v float32, relative bool) {
+			if relative {
+				v = value + v*sliderStep(lo, hi, s.step)
+			}
+			v = spec.snap(v)
+			if v != value && s.onChange != nil {
+				s.onChange(cx, v)
+			}
+			if s.onChangeEnd != nil {
+				s.onChangeEnd(cx, v)
+			}
 		}
-		return ok
+		drag := sliderDragFor(b, full, false)
+		d.onDrag = s.sliderDragHandler(full, drag, spec, value, lo, hi, knobSize)
+		d.onKeyDown = func(cx *Cx, e KeyEvent) bool {
+			v, ok := sliderKey(e, value, lo, hi, s.step, s.vertical, cx.LayoutDirection())
+			if ok {
+				spec.set(cx, v, false)
+			}
+			return ok
+		}
 	}
 	frac := sliderFraction(value, lo, hi)
-	d.defaults = sliderStyle(s.vertical)
+	d.defaults = sliderStyleWithCross(s.vertical, crossSize, readOnly)
 	d.defStates = stateStyles{
 		disabled: []func(*Style){func(s *Style) { s.Opacity(0.5).Cursor(CursorDefault) }},
 	}
@@ -753,7 +801,7 @@ func (s *SliderElement) lowerSlider(b *builder, scope string) *DivElement {
 	if invalid {
 		trackColor, knobBorder = th.Danger, th.Danger
 	}
-	knob := Div().Size(sliderKnob).Shrink(0).Radius(pillRadius).Background(th.Knob).Border(1, knobBorder).Shadow(shadowSmPreset)
+	knob := Div().Size(knobSize).Shrink(0).Radius(pillRadius).Background(th.Knob).Border(1, knobBorder).Shadow(shadowSmPreset)
 	// The knob splits the track: filled and empty parts share the free
 	// length in proportion to the value.
 	d.children = []Element{

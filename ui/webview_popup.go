@@ -320,15 +320,17 @@ func (b *builder) enqueueWebPopupLayers(hostCursor *int) {
 			continue
 		}
 		cb := g.rect(n.contentBox()) // the layers' anchor, in window coordinates
-		prevTh := b.th
+		prevTh, prevCtx, prevFixedTS := b.th, b.ctx, b.fixedTextScale
 		b.th = b.f.effectiveTheme(n, prevTh)
+		b.ctx = b.withStoredControlSize(b.f.effectiveControlSize(n))
+		b.fixedTextScale = n.ts.fixedTextScale
 		if st.optMenu != nil {
 			b.addWebOptionMenuLayer(n, st, st.optMenu, cb)
 		}
 		if st.ctxMenu != nil {
 			b.addWebContextMenuLayer(n, st, st.ctxMenu, cb)
 		}
-		b.th = prevTh
+		b.th, b.ctx, b.fixedTextScale = prevTh, prevCtx, prevFixedTS
 	}
 }
 
@@ -344,9 +346,11 @@ func (b *builder) addWebOptionMenuLayer(n *node, st *hostState, op *webOptionPop
 		cx.w.answerWebOptionPopup(st, op, false, -1, true)
 	}
 
+	m := b.controlMetricsForNode(n)
 	list := Div().ID("options").Role(RoleList).Column().PaddingY(4).MaxHeight(280).OverflowYScroll().
-		Background(th.Surface).Border(1, th.Border).Radius(th.Radius).Shadow(shadowMdPreset).
-		TextColor(th.Text).TextRole(TextRoleBody).Focusable()
+		Background(th.Surface).Border(1, th.Border).Radius(m.radius).Shadow(shadowMdPreset).
+		TextColor(th.Text).Focusable()
+	list.defaults = new(Style).applyControlBodyDefaults(m.fontSize)
 
 	moveTo := func(cx *Cx, next int) {
 		if next >= 0 && next < len(items) && next != op.active {
@@ -392,11 +396,11 @@ func (b *builder) addWebOptionMenuLayer(n *node, st *hostState, op *webOptionPop
 		i := i
 		id := "opt" + strconv.Itoa(i)
 		if it.Group {
-			list.Child(Div().ID(id).Row().AlignItems(Center).PaddingX(10).MinHeight(24).Shrink(0).
+			list.Child(Div().ID(id).Row().AlignItems(Center).PaddingX(m.selectPadX).MinHeight(24).Shrink(0).
 				Child(Text(it.Label).TextRole(TextRoleCaption).FontWeight(Semibold).TextColor(th.TextMuted).Truncate()))
 			continue
 		}
-		row := Div().ID(id).Row().AlignItems(Center).PaddingX(10).MinHeight(28).Shrink(0).
+		row := Div().ID(id).Row().AlignItems(Center).PaddingX(m.selectPadX).MinHeight(m.menuRowMinH).Shrink(0).
 			Role(RoleButton).Selected(it.Selected).Disabled(it.Disabled)
 		if !it.Disabled {
 			row.Cursor(CursorPointer).
@@ -444,7 +448,10 @@ func (b *builder) addWebContextMenuLayer(n *node, st *hostState, cp *webContextP
 		return
 	}
 
+	prevFixedTS := b.fixedTextScale
+	b.fixedTextScale = n.ts.fixedTextScale
 	list := b.menuList(cp.ms, menuID, items, 0, false)
+	b.fixedTextScale = prevFixedTS
 	list.Focusable()
 	list.onKeyDown = func(cx *Cx, e KeyEvent) bool {
 		e.Key = cx.LayoutDirection().logicalHorizontalKey(e.Key)

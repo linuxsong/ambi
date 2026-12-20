@@ -254,7 +254,7 @@ func (e *DialogElement) layer(b *builder, scope string) *AnchoredElement {
 		} else {
 			btn.Primary()
 		}
-		d := btn.lowerButtonScaled(th, false, b.controlHeightScale(&btn.style))
+		d := btn.lowerButtonMetrics(th, false, b.controlMetrics(&btn.style))
 		d.dialogButton = 1
 		if !e.destructive {
 			d.dialogButton = 2
@@ -266,7 +266,7 @@ func (e *DialogElement) layer(b *builder, scope string) *AnchoredElement {
 		if e.secondaryDestructive {
 			btn.TextColor(th.Danger)
 		}
-		d := btn.lowerButtonScaled(th, false, b.controlHeightScale(&btn.style))
+		d := btn.lowerButtonMetrics(th, false, b.controlMetrics(&btn.style))
 		d.dialogButton = 1
 		if e.secondaryDestructive {
 			d.dialogButton = dialogExplicitFocus
@@ -275,7 +275,7 @@ func (e *DialogElement) layer(b *builder, scope string) *AnchoredElement {
 	}
 	if c := e.cancel; c.text != "" {
 		btn := e.button("cancel", c)
-		d := btn.lowerButtonScaled(th, false, b.controlHeightScale(&btn.style))
+		d := btn.lowerButtonMetrics(th, false, b.controlMetrics(&btn.style))
 		d.dialogButton = 1
 		if e.destructive {
 			d.dialogButton = 2

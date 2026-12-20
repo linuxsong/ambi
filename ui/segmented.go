@@ -157,7 +157,7 @@ var (
 	segDisabledInheritedStyles = []func(*Style){func(s *Style) { s.Cursor(CursorDefault) }}
 )
 
-func (s *SegmentedElement) lowerSegmentedScaled(th *Theme, inherited bool, heightScale float32) *DivElement {
+func (s *SegmentedElement) lowerSegmentedMetrics(th *Theme, inherited, readOnly bool, m controlMetrics) *DivElement {
 	d := &DivElement{base: s.base}
 	if s.multi {
 		d.role = RoleGroup
@@ -165,10 +165,12 @@ func (s *SegmentedElement) lowerSegmentedScaled(th *Theme, inherited bool, heigh
 	} else {
 		d.role = RoleRadioGroup
 	}
-	ctrlScale := max(1, heightScale)
+	if readOnly {
+		d.ownAttrs().semReadOnly = true
+	}
 	def := &Style{}
-	def.Row().AlignItems(Stretch).Gap(2).Padding(2).Shrink(0).Height(th.ControlHeight*ctrlScale).
-		Radius(th.Radius).Border(1, th.Border).Background(th.Surface).TextColor(th.Text).applyBodyDefaults(th)
+	def.Row().AlignItems(Stretch).Gap(2).Padding(2).Shrink(0).Height(m.minHeight).
+		Radius(m.radius).Border(1, th.Border).Background(th.Surface).TextColor(th.Text).applyControlBodyDefaults(m.fontSize)
 	d.defaults = def
 	d.flags |= divSingleLineTextControl
 	d.defStates = stateStyles{disabled: []func(*Style){func(s *Style) { s.Opacity(0.5) }}}
@@ -195,6 +197,10 @@ func (s *SegmentedElement) lowerSegmentedScaled(th *Theme, inherited bool, heigh
 
 	hover := []func(*Style){func(s *Style) { s.Background(th.SurfaceHover) }}
 	selected, onSelect, onToggle := s.selected, s.onSelect, s.onToggle
+	segCursor := CursorPointer
+	if readOnly {
+		segCursor = CursorDefault
+	}
 	for _, o := range s.options {
 		key := o.key
 		label := o.title
@@ -205,20 +211,20 @@ func (s *SegmentedElement) lowerSegmentedScaled(th *Theme, inherited bool, heigh
 		}
 		iconOnly := o.icon != nil && o.title == ""
 		seg := Div().ID(key).Row().AlignItems(Center).JustifyContent(Center).Shrink(0).
-			Radius(th.RadiusSmall).Cursor(CursorPointer).Label(label)
+			Radius(th.RadiusSmall).Cursor(segCursor).Label(label)
 		if iconOnly {
-			seg.PaddingX(6).MinWidth(th.ControlHeight)
+			seg.PaddingX(m.gap).MinWidth(m.baseHeight)
 		} else {
-			seg.PaddingX(12)
+			seg.PaddingX(m.buttonPadX)
 			if o.icon != nil {
-				seg.Gap(6)
+				seg.Gap(m.gap)
 			}
 		}
 		if o.tooltip != "" {
 			seg.Tooltip(o.tooltip)
 		}
 		if o.icon != nil {
-			seg.Child(Icon(o.icon).FontSize(th.FontSize + 2).Shrink(0))
+			seg.Child(Icon(o.icon).FontSize(m.fontSize + 2).Shrink(0))
 		}
 		if !iconOnly {
 			seg.Child(Text(o.title).Truncate())
@@ -234,11 +240,14 @@ func (s *SegmentedElement) lowerSegmentedScaled(th *Theme, inherited bool, heigh
 		}
 		seg.focusable, seg.presentational = true, true
 		seg.checkState = 1
+		if readOnly {
+			seg.ownAttrs().semReadOnly = true
+		}
 		var isSelected bool
 		if s.multi {
 			seg.role = RoleButton
 			isSelected = active[key]
-			if onToggle != nil && !segDisabled {
+			if onToggle != nil && !segDisabled && !readOnly {
 				// Read-only snapshot keeps nodeBuild immutable when an Observed/Memo view refuses an update.
 				cur := isSelected
 				canTurnOff := allowEmpty || len(active) > 1
@@ -252,7 +261,7 @@ func (s *SegmentedElement) lowerSegmentedScaled(th *Theme, inherited bool, heigh
 		} else {
 			seg.role = RoleRadio
 			isSelected = key == selected
-			if onSelect != nil && !segDisabled {
+			if onSelect != nil && !segDisabled && !readOnly {
 				seg.onClick = func(cx *Cx) {
 					if key != selected {
 						onSelect(cx, key)
@@ -264,7 +273,7 @@ func (s *SegmentedElement) lowerSegmentedScaled(th *Theme, inherited bool, heigh
 		if isSelected {
 			seg.checkState = 2
 			seg.Background(th.AccentFill).TextColor(th.AccentText)
-		} else if !segDisabled {
+		} else if !segDisabled && !readOnly {
 			seg.defStates.hover = hover
 		}
 

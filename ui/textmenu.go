@@ -321,10 +321,12 @@ func (b *builder) appendSelectableTextMenuLayers(mounted []string) ([]string, bo
 		items = expandMenuItems(items, menuID, menuExpandPopup, true, func(err error) {
 			b.f.reportErrs = append(b.f.reportErrs, err)
 		})
-		prevTh := b.th
+		prevTh, prevCtx, prevFixedTS := b.th, b.ctx, b.fixedTextScale
 		b.th = b.f.effectiveTheme(n, prevTh)
+		b.ctx = b.withStoredControlSize(b.f.effectiveControlSize(n))
+		b.fixedTextScale = n.ts.fixedTextScale
 		b.addMenuLayer(n, entry.ms, items)
-		b.th = prevTh
+		b.th, b.ctx, b.fixedTextScale = prevTh, prevCtx, prevFixedTS
 		added = true
 	}
 	return mounted, added

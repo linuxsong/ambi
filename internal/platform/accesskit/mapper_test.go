@@ -1789,3 +1789,22 @@ func TestRoleCodeMappingAndContainer(t *testing.T) {
 		t.Fatalf("enclosing static list = %+v, want roleList", got)
 	}
 }
+
+func TestReadOnlyFlagMapping(t *testing.T) {
+	root := windowTree(
+		&platform.AXNode{ID: "sel", Role: "combobox", Label: "Plan", Value: "Free", ReadOnly: true, Checked: -1},
+		&platform.AXNode{ID: "chk", Role: "checkbox", Label: "Agree", ReadOnly: true, Checked: 1},
+		&platform.AXNode{ID: "rad", Role: "radio", Label: "Option A", ReadOnly: true, Checked: 1},
+		&platform.AXNode{ID: "sld", Role: "slider", Label: "Volume", Value: "50", ReadOnly: true, Checked: -1},
+		&platform.AXNode{ID: "ed", Role: "textfield", Label: "Note", Value: "hi", Checked: -1},
+		&platform.AXNode{ID: "cb", Role: "combobox", Label: "Tag", Value: "a", Editable: true, ReadOnly: true, Actions: []string{"focus", "set_value"}, Checked: -1},
+	)
+	var m mapper
+	u := m.update(root, nil)
+	for _, id := range []string{"sel", "chk", "rad", "sld", "ed", "cb"} {
+		got := nodeWithID(t, u, m.id(id))
+		if !got.readOnly {
+			t.Errorf("%s mapped readOnly = false, want true", id)
+		}
+	}
+}

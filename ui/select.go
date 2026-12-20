@@ -1189,8 +1189,9 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 		ss, _ = st.comp.(*selectState)
 	}
 	dir := s.style.layoutDirection.resolve(direction)
+	readOnly := b.formReadOnly()
 	effectiveDisabled := disabled || s.disabled
-	if effectiveDisabled && st != nil && st.open {
+	if (effectiveDisabled || readOnly) && st != nil && st.open {
 		hadQuery := ss != nil && ss.query != ""
 		// Collapse silently during build; defer external search reset to post-commit
 		// so build stays free of synchronous callbacks and verification passes skip it.
@@ -1211,7 +1212,7 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 			}
 		}
 	}
-	open := st != nil && st.open && !effectiveDisabled
+	open := !readOnly && st != nil && st.open && !effectiveDisabled
 	if open && ss == nil {
 		ss = &selectState{}
 		st.comp = ss
@@ -1226,7 +1227,7 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 	}
 	n := selectModelLen(s.model)
 	selIdx, selItem, hasSelected := s.resolveSelected(n)
-	agentOpts, scannedRows := s.collectAgentOptions(n, effectiveDisabled)
+	agentOpts, scannedRows := s.collectAgentOptions(n, effectiveDisabled || readOnly)
 	query := s.activeQuery(open, ss)
 	builtinFilterActive := query != "" && !s.hasExternalSearch()
 	s.trackModelReads(b, readCx, notifier, open, hasSelected, scannedRows, builtinFilterActive)
@@ -1234,7 +1235,8 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 	if hasSelected {
 		valueText = s.labelOf(selItem)
 	}
-	rowH := defaultSelectRowHeight * b.controlHeightScale(&s.style)
+	metrics := b.controlMetrics(&s.style)
+	rowH := metrics.menuRowMinH
 	maxH := s.popupMaxHeight()
 	stepH := rowH
 	if s.extra != nil && s.extra.estRowHeight > 0 {
@@ -1251,7 +1253,11 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 		effectiveDisabled: effectiveDisabled,
 		page:              max(1, int(maxH/max(1, stepH))-1),
 	}
-	d := s.buildTrigger(b, th, w, readCx, sess, valueText, selItem, hasSelected, open)
+	d := s.buildTrigger(b, th, w, readCx, sess, valueText, selItem, hasSelected, open, readOnly, metrics)
+	if readOnly {
+		d.ownAttrs().semReadOnly = true
+		return d, valueText
+	}
 	placeholder := ""
 	if s.extra != nil {
 		placeholder = s.extra.placeholder
@@ -1291,18 +1297,18 @@ func (s *SelectElement[T]) lowerSelect(b *builder, owner View, scope string, dir
 			return openKey(cx, e)
 		}
 	}
-	layer := s.buildPopupLayer(b, th, sess, query, rowH, maxH, proj, selProjIdx, activeProjIdx, openKey)
+	layer := s.buildPopupLayer(b, th, sess, query, rowH, maxH, proj, selProjIdx, activeProjIdx, openKey, metrics)
 	d.children = append(d.children, layer)
 	return d, valueText
 }
 
 func (s *SelectElement[T]) buildTrigger(
 	b *builder, th *Theme, w *windowRuntime, cx *Cx,
-	sess *selectSession[T], valueText string, selItem T, hasSelected, open bool,
+	sess *selectSession[T], valueText string, selItem T, hasSelected, open, readOnly bool, metrics controlMetrics,
 ) *DivElement {
 	d := &DivElement{base: s.base, focusable: true}
 	d.role = RoleComboBox
-	if sess.st != nil {
+	if !readOnly && sess.st != nil {
 		d.Expanded(open)
 		d.onClick = func(cx *Cx) {
 			if sess.st.open {
@@ -1313,20 +1319,30 @@ func (s *SelectElement[T]) buildTrigger(
 		}
 	}
 	invalid := s.isInvalid()
+	cursor := CursorPointer
+	var hoverStates []func(*Style)
+	if readOnly {
+		cursor = CursorDefault
+	} else {
+		hoverStates = []func(*Style){func(st *Style) { st.Background(th.SurfaceHover) }}
+	}
 	def := &Style{}
-	def.Row().AlignItems(Center).JustifyContent(SpaceBetween).Gap(8).
-		Height(th.ControlHeight*b.controlHeightScale(&s.style)).PaddingX(10).Radius(th.Radius).
+	def.Row().AlignItems(Center).JustifyContent(SpaceBetween).Gap(metrics.gap+2).
+		Height(metrics.minHeight).PaddingX(metrics.selectPadX).Radius(metrics.radius).
 		Border(1, invalidBorderColor(th, invalid)).Background(th.Surface).TextColor(th.Text).
-		applyBodyDefaults(th).Cursor(CursorPointer).MinWidth(80)
+		applyControlBodyDefaults(metrics.fontSize).Cursor(cursor).MinWidth(80)
 	th.fastTransition(def)
 	d.defaults = def
 	d.flags |= divSingleLineTextControl
 	d.defStates = inputFocusStates(th, invalid,
-		[]func(*Style){func(st *Style) { st.Background(th.SurfaceHover) }},
+		hoverStates,
 		[]func(*Style){func(st *Style) { st.Opacity(0.5).Cursor(CursorDefault) }},
 	)
 	value := s.buildTriggerValue(w, cx, th, sess.full, valueText, selItem, hasSelected, sess.effectiveDisabled)
 	d.children = append(d.children, value)
+	if readOnly {
+		return d
+	}
 	if s.clearable && hasSelected && !sess.effectiveDisabled {
 		str := b.appStrings()
 		clearBtn := Div().ID("clear").Role(RoleButton).Label(str.Clear).
@@ -1340,7 +1356,7 @@ func (s *SelectElement[T]) buildTrigger(
 			Child(Icon(IconClose).FontSize(12).TextColor(th.TextMuted))
 		d.children = append(d.children, clearBtn)
 	}
-	d.children = append(d.children, Icon(IconChevronDown).FontSize(14).TextColor(th.TextMuted).Shrink(0))
+	d.children = append(d.children, Icon(IconChevronDown).FontSize(metrics.fontSize).TextColor(th.TextMuted).Shrink(0))
 	return d
 }
 
@@ -1532,7 +1548,7 @@ func (s *SelectElement[T]) handleOpenTypeahead(cx *Cx, sess *selectSession[T], p
 	return true
 }
 
-func (s *SelectElement[T]) autoPopupMinWidth(b *builder, th *Theme, proj selectProjection[T]) float32 {
+func (s *SelectElement[T]) autoPopupMinWidth(b *builder, proj selectProjection[T], fontSize float32) float32 {
 	explicit := s.popupMinWidth()
 	if b.fonts == nil || proj.n == 0 || proj.n > maxAgentSelectOptions || s.model == nil {
 		return explicit
@@ -1552,7 +1568,7 @@ func (s *SelectElement[T]) autoPopupMinWidth(b *builder, th *Theme, proj selectP
 	if widest == "" {
 		return explicit
 	}
-	ts := textStyle{size: th.FontSize, weight: Regular, lineHeight: 1}
+	ts := textStyle{size: fontSize, weight: Regular, lineHeight: 1}
 	ts.fixedTextScale = b.fixedTextScale
 	st, opt := b.textOptions(ts, 0)
 	opt.Wrap = false
@@ -1563,15 +1579,15 @@ func (s *SelectElement[T]) autoPopupMinWidth(b *builder, th *Theme, proj selectP
 
 func (s *SelectElement[T]) buildPopupLayer(
 	b *builder, th *Theme, sess *selectSession[T], query string, rowH, maxH float32,
-	proj selectProjection[T], selProjIdx, activeProjIdx int, openKey func(*Cx, KeyEvent) bool,
+	proj selectProjection[T], selProjIdx, activeProjIdx int, openKey func(*Cx, KeyEvent) bool, metrics controlMetrics,
 ) *AnchoredElement {
 	str := b.appStrings()
 	ownerID := sess.full
 	if s.searchable {
 		ownerID = joinID(sess.full, "search")
 	}
-	listBody := s.buildPopupList(b, th, sess, ownerID, query, rowH, maxH, proj, selProjIdx, activeProjIdx, str)
-	minW := s.autoPopupMinWidth(b, th, proj)
+	listBody := s.buildPopupList(b, th, sess, ownerID, query, rowH, maxH, proj, selProjIdx, activeProjIdx, str, metrics)
+	minW := s.autoPopupMinWidth(b, proj, metrics.fontSize)
 	var popup Element
 	var popupStyle *Style
 	wrapPopup := s.searchable || s.loading
@@ -1582,12 +1598,12 @@ func (s *SelectElement[T]) buildPopupLayer(
 		case *DivElement:
 			popup, popupStyle = p, p.styleRef()
 		}
-		popupStyle.Background(th.Surface).Border(1, th.Border).Radius(th.Radius)
+		popupStyle.Background(th.Surface).Border(1, th.Border).Radius(metrics.radius)
 		if minW > 0 {
 			popupStyle.MinWidth(minW)
 		}
 	} else {
-		box := Div().Column().Background(th.Surface).Border(1, th.Border).Radius(th.Radius)
+		box := Div().Column().Background(th.Surface).Border(1, th.Border).Radius(metrics.radius)
 		if s.searchable {
 			tf := &TextFieldElement{value: sess.ss.query, placeholder: str.SearchPlaceholder,
 				onChange: func(cx *Cx, v string) {
@@ -1606,9 +1622,9 @@ func (s *SelectElement[T]) buildPopupLayer(
 					}
 				}}
 			tf.id = "search"
-			search := tf.lowerWithScaled(th, sess.ss.query, nil, b.controlHeightScale(&s.style))
+			search := tf.lowerWithMetrics(th, sess.ss.query, nil, metrics, false)
 			search.tf.dynamicValue = true
-			search.Margin(4).Shrink(0).TextRole(TextRoleBody)
+			search.Margin(4).Shrink(0).FontSize(metrics.fontSize).FontWeight(Regular).LineHeight(0)
 			search.tf.onKey = openKey
 			box.Child(search)
 		}
@@ -1634,12 +1650,12 @@ func (s *SelectElement[T]) buildPopupLayer(
 
 func (s *SelectElement[T]) buildPopupList(
 	b *builder, th *Theme, sess *selectSession[T], ownerID, query string, rowH, maxH float32,
-	proj selectProjection[T], selProjIdx, activeProjIdx int, str *Strings,
+	proj selectProjection[T], selProjIdx, activeProjIdx int, str *Strings, metrics controlMetrics,
 ) Element {
 	if proj.n == 0 {
 		wrap := Div().ID("options").Role(RoleListBox).Column().PaddingY(4).MaxHeight(maxH)
 		if s.loading {
-			wrap.Child(Div().Row().AlignItems(Center).JustifyContent(Center).PaddingX(10).MinHeight(rowH).
+			wrap.Child(Div().Row().AlignItems(Center).JustifyContent(Center).PaddingX(metrics.selectPadX).MinHeight(rowH).
 				Child(Spinner()))
 			return wrap
 		}
@@ -1647,7 +1663,8 @@ func (s *SelectElement[T]) buildPopupList(
 			wrap.Child(s.extra.emptyContent)
 			return wrap
 		}
-		wrap.Child(Div().Row().AlignItems(Center).PaddingX(10).MinHeight(rowH).TextRole(TextRoleBody).
+		wrap.Child(Div().Row().AlignItems(Center).PaddingX(metrics.selectPadX).MinHeight(rowH).
+			FontSize(metrics.fontSize).FontWeight(Regular).LineHeight(0).
 			Child(Text(str.NoMatches).TextColor(th.TextMuted)))
 		return wrap
 	}
@@ -1669,7 +1686,7 @@ func (s *SelectElement[T]) buildPopupList(
 		}
 		if proj.isHeader(s, projIdx) {
 			lbl := s.labelOf(item)
-			hdr := Div().Row().AlignItems(Center).PaddingX(10).MinHeight(rowH).
+			hdr := Div().Row().AlignItems(Center).PaddingX(metrics.selectPadX).MinHeight(rowH).
 				Role(RoleHeading).
 				TextRole(TextRoleCaption).TextColor(th.TextMuted).Bold().
 				Label(lbl).
@@ -1680,7 +1697,7 @@ func (s *SelectElement[T]) buildPopupList(
 		selected := projIdx == selProjIdx
 		highlighted := projIdx == activeProjIdx
 		disabled := proj.isDisabled(s, projIdx)
-		return s.buildOptionContent(b.w, rowCx, th, sess.full, rowKey, item, rowH, query, lowerQ, optFn, selected, highlighted, disabled, opaque)
+		return s.buildOptionContent(b.w, rowCx, th, sess.full, rowKey, item, rowH, query, lowerQ, optFn, selected, highlighted, disabled, opaque, metrics)
 	})
 	listEl.Role(RoleListBox).MaxHeight(maxH).PaddingY(4).Selected(selProjIdx)
 	if s.hasSections() {
@@ -1731,10 +1748,10 @@ func (s *SelectElement[T]) buildPopupList(
 func (s *SelectElement[T]) buildOptionContent(
 	w *windowRuntime, cx *Cx, th *Theme, full, logicalKey string, item T, rowH float32,
 	query, lowerQ string, optFn func(*Cx, T, OptionState) Element,
-	selected, highlighted, disabled bool, opaque *selectOpaqueMap,
+	selected, highlighted, disabled bool, opaque *selectOpaqueMap, metrics controlMetrics,
 ) Element {
 	optText := s.labelOf(item)
-	row := Div().Row().AlignItems(Center).PaddingX(10).MinHeight(rowH).Shrink(0)
+	row := Div().Row().AlignItems(Center).PaddingX(metrics.selectPadX).MinHeight(rowH).Shrink(0)
 	if !disabled {
 		row.Cursor(CursorPointer)
 	} else {
@@ -1755,7 +1772,7 @@ func (s *SelectElement[T]) buildOptionContent(
 				label = Rich(MatchedSpans(optText, []TextRange{m}, func(sp TextSpan) TextSpan { return sp.FontWeight(Semibold) })...).Truncate()
 			}
 		}
-		row.TextRole(TextRoleBody).Child(label)
+		row.FontSize(metrics.fontSize).FontWeight(Regular).LineHeight(0).Child(label)
 	}
 	if selected {
 		row.TextColor(th.Accent).Bold()

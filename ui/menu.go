@@ -418,7 +418,10 @@ func (b *builder) addMenuLayer(n *node, ms *menuState, items []MenuItem) {
 
 func (b *builder) menuLayer(n *node, ms *menuState, items []MenuItem) deferredLayer {
 	openerID, menuID, bar := n.id, joinID(n.id, "menu"), n.menuOpener == menuOpenerBarTitle
+	prevFixedTS := b.fixedTextScale
+	b.fixedTextScale = n.ts.fixedTextScale
 	list := b.menuList(ms, menuID, items, 0, bar)
+	b.fixedTextScale = prevFixedTS
 	list.Focusable()
 	list.onKeyDown = func(cx *Cx, e KeyEvent) bool {
 		w := cx.w
@@ -537,9 +540,11 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, depth i
 	active := st.levels[depth].active
 
 	checks, icons := menuColumns(items)
+	m := b.controlMetrics(nil)
 	list := Div().ID("menu").Column().PaddingY(4).MinWidth(160).MaxHeight(max(80, b.layerBounds().Height-16)).OverflowYScroll().
-		Background(th.Surface).Border(1, th.Border).Radius(th.Radius).Shadow(shadowMdPreset).TextColor(th.Text).TextRole(TextRoleBody).
+		Background(th.Surface).Border(1, th.Border).Radius(m.radius).Shadow(shadowMdPreset).TextColor(th.Text).
 		Role(RoleMenu)
+	list.defaults = new(Style).applyControlBodyDefaults(m.fontSize)
 	popupMotion(list, th)
 	var curGroup *menuRadioGroup
 	var groupDiv *DivElement
@@ -563,7 +568,7 @@ func (b *builder) menuList(ms *menuState, full string, items []MenuItem, depth i
 			list.Child(b.menuSectionRow(it, menuItemID(items, i), i == 0))
 			continue
 		}
-		row := b.menuRow(ms, full, items, i, active, checks, icons, depth, bar)
+		row := b.menuRow(ms, full, items, i, active, checks, icons, depth, bar, m)
 		if groupDiv != nil {
 			groupDiv.Child(row)
 		} else {
@@ -664,7 +669,7 @@ func menuRowTitle(title, subtitle string, th *Theme, subtitleColor Color) Elemen
 	)
 }
 
-func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i, active int, checks, icons bool, depth int, bar bool) *DivElement {
+func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i, active int, checks, icons bool, depth int, bar bool, m controlMetrics) *DivElement {
 	it := &items[i]
 	relID := menuItemID(items, i)
 	rowID := relID
@@ -680,7 +685,7 @@ func (b *builder) menuRow(ms *menuState, full string, items []MenuItem, i, activ
 	enabled := choosable(*it)
 	highlighted := enabled && i == active
 	fg, subtitleColor, trailingColor := menuRowColors(b.th, it, enabled, highlighted)
-	row := Div().ID(rowID).Row().AlignItems(Center).Gap(8).MinHeight(28).PaddingX(10).Shrink(0).
+	row := Div().ID(rowID).Row().AlignItems(Center).Gap(m.gap + 2).MinHeight(m.menuRowMinH).PaddingX(m.selectPadX).Shrink(0).
 		Role(role).Label(title)
 	if it.Subtitle != "" {
 		row.PaddingY(4)

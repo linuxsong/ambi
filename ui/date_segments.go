@@ -56,6 +56,7 @@ type segmentedField struct {
 	rangeCommitted     func() string
 	fontSize           float32
 	textScale          float32
+	metrics            controlMetrics
 	hideEmptyHint      bool
 }
 
@@ -132,13 +133,17 @@ func (f *segmentedField) lower(b *builder, rootBase base, role Role, value strin
 	if f.rangeRoot == "" && !f.readOnly && !f.disabled {
 		attrs.valueActions = &valueActions{set: f.setWireValue}
 	}
+	m := f.metrics
+	if m.baseHeight <= 0 {
+		m = effectiveMetrics(b.th, ControlSizeRegular, f.textScale)
+	}
 	def := &Style{}
 	if f.rangeRoot != "" {
 		def.Row().AlignItems(Center).Gap(1)
 	} else {
 		def.Row().AlignItems(Center).Gap(1).PaddingX(4).
-			MinHeight(b.th.ControlHeight*max(1, f.textScale)).Radius(b.th.Radius).Border(1, invalidBorderColor(b.th, attrs.invalid)).
-			Background(b.th.Surface).TextColor(b.th.Text).AlignSelf(Start).applyBodyDefaults(b.th)
+			MinHeight(m.minHeight).Radius(m.radius).Border(1, invalidBorderColor(b.th, attrs.invalid)).
+			Background(b.th.Surface).TextColor(b.th.Text).AlignSelf(Start).applyControlBodyDefaults(m.fontSize)
 	}
 	root.defaults = def
 	str := b.appStrings()
@@ -186,10 +191,14 @@ func (f *segmentedField) segment(th *Theme, str *Strings, token segmentToken, st
 	if f.rangeRoot != "" {
 		segBg = Transparent
 	}
+	m := f.metrics
+	if m.baseHeight <= 0 {
+		m = effectiveMetrics(th, ControlSizeRegular, f.textScale)
+	}
 	segHeightScale := max(float32(1), f.textScale)
 	field := TextField(name, text).Label(f.dates.FieldName(part)).Placeholder(placeholder).
 		ReadOnly(f.readOnly).Width(width).MinWidth(0).PaddingX(3).Border(0, th.Border).
-		Height((th.ControlHeight - 4) * segHeightScale).Background(segBg).Radius(th.RadiusSmall).
+		Height(roundControlPx((m.baseHeight - 4) * segHeightScale)).Background(segBg).Radius(th.RadiusSmall).
 		FocusStyle(func(s *Style) { s.Background(th.Selection) }).
 		OnPaste(func(cx *Cx, _ DataFormat) bool {
 			if !f.readOnly && !f.disabled {

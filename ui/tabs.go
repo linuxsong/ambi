@@ -507,6 +507,7 @@ func hashTabsFit(b *builder, e *TabsElement, wrapStyle, barStyle *Style, ts text
 	mixBool(e.parts != nil)
 	mixU32(math.Float32bits(b.th.FontSize))
 	mixU32(math.Float32bits(b.th.ControlHeight))
+	mixByte(byte(b.resolveControlSize(&e.style)))
 	mixU32(math.Float32bits(b.effectiveTextScale()))
 	mixStr(b.th.FontFamily.id.String())
 	mixU32(math.Float32bits(barStyle.gapX))
@@ -665,10 +666,11 @@ func (t *TabsElement) lowerTabStyles(b *builder, id string, sel int, barDisabled
 			res.selectedStyle = evalPartStyle(b.w, "selected tab style:"+id, res.normalStyle, tabPS.Selected)
 		}
 	}
+	m := b.controlMetrics(&t.style)
 	normal, selected := &Style{}, &Style{}
-	normal.Row().AlignItems(Center).Gap(4).PaddingStart(12).PaddingEnd(12).Shrink(0).Cursor(CursorPointer)
+	normal.Row().AlignItems(Center).Gap(max(4, m.gap-2)).PaddingStart(m.buttonPadX).PaddingEnd(m.buttonPadX).Shrink(0).Cursor(CursorPointer)
 	if t.vertical {
-		normal.MinHeight(th.ControlHeight)
+		normal.MinHeight(m.minHeight)
 	} else {
 		normal.MaxWidth(220)
 	}
@@ -838,6 +840,7 @@ func (t *TabsElement) lowerTabs(b *builder, scope string, inherited bool) (*DivE
 
 func (t *TabsElement) lowerTabsWithIndices(b *builder, scope string, inherited bool, visible []int, wrapped bool, barStyle Style) (*DivElement, int) {
 	th := b.th
+	m := b.controlMetrics(&t.style)
 	barBase := t.base
 	if wrapped {
 		barBase.style = barStyle
@@ -851,7 +854,7 @@ func (t *TabsElement) lowerTabsWithIndices(b *builder, scope string, inherited b
 		if wrapped {
 			def.Grow(1).MinHeight(0)
 		} else {
-			def.TextColor(th.TextMuted).applyBodyDefaults(th)
+			def.TextColor(th.TextMuted).applyControlBodyDefaults(m.fontSize)
 		}
 		d.ownAttrs().orientation = semanticOrientationVertical
 	} else {
@@ -860,7 +863,7 @@ func (t *TabsElement) lowerTabsWithIndices(b *builder, scope string, inherited b
 		if wrapped {
 			def.Grow(1).MinWidth(0)
 		} else {
-			def.MinHeight(th.ControlHeight + 2).TextColor(th.TextMuted).applyBodyDefaults(th)
+			def.MinHeight(m.minHeight + 2).TextColor(th.TextMuted).applyControlBodyDefaults(m.fontSize)
 		}
 	}
 	d.defaults = def
@@ -1138,6 +1141,9 @@ func (b *builder) attachTabsMetadata(e *TabsElement, bar *node, selected int) {
 
 func (b *builder) buildTabs(e *TabsElement, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
 	b.noViewReuse()
+	prevFixedTS := b.fixedTextScale
+	b.fixedTextScale = ts.fixedTextScale
+	defer func() { b.fixedTextScale = prevFixedTS }()
 	if e.overflow == TabOverflowScroll || e.id == "" {
 		d, selected := e.lowerTabs(b, scope, disabled)
 		n := b.buildDiv(d, parent, owner, scope, ts, disabled)
@@ -1172,12 +1178,13 @@ func (b *builder) buildTabs(e *TabsElement, parent *node, owner View, scope stri
 		showBtn = len(hidden) > 0
 	}
 	d, selected := e.lowerTabsWithIndices(b, scope, disabled, visible, true, barStyle)
+	m := b.controlMetrics(&e.style)
 	wrapDef := &Style{}
 	if e.vertical {
-		wrapDef.Column().AlignItems(Stretch).Shrink(0).TextColor(b.th.TextMuted).applyBodyDefaults(b.th)
+		wrapDef.Column().AlignItems(Stretch).Shrink(0).TextColor(b.th.TextMuted).applyControlBodyDefaults(m.fontSize)
 	} else {
-		wrapDef.Row().AlignItems(Stretch).Shrink(0).MinHeight(b.th.ControlHeight + 2).
-			TextColor(b.th.TextMuted).applyBodyDefaults(b.th)
+		wrapDef.Row().AlignItems(Stretch).Shrink(0).MinHeight(m.minHeight + 2).
+			TextColor(b.th.TextMuted).applyControlBodyDefaults(m.fontSize)
 	}
 	wrapper := &DivElement{
 		defaults: wrapDef,

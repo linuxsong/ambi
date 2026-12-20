@@ -60,7 +60,7 @@ func (e *EditorElement) fieldBind() *fieldBinding { return e.bind }
 func (e *EditorElement) initialText() string      { return e.value }
 func (e *EditorElement) fieldKindName() string    { return "Editor" }
 func (e *EditorElement) lowerResolved(b *builder, _ string, value string, bind *Value[string]) *DivElement {
-	return e.lowerWith(b.th, value, bind)
+	return e.lowerWithMetrics(b.th, value, bind, b.controlMetrics(&e.style), b.formReadOnly())
 }
 
 // Placeholder sets the hint shown while the value is empty.
@@ -191,9 +191,13 @@ type editorSpec struct {
 }
 
 func (e *EditorElement) lowerWith(th *Theme, value string, bind *Value[string]) *DivElement {
+	return e.lowerWithMetrics(th, value, bind, effectiveMetrics(th, ControlSizeRegular, 1), false)
+}
+
+func (e *EditorElement) lowerWithMetrics(th *Theme, value string, bind *Value[string], m controlMetrics, formReadOnly bool) *DivElement {
 	d := (&TextAreaElement{base: e.base, value: value, placeholder: e.placeholder, rows: e.rows, maxRows: e.maxRows,
 		onSubmit: e.onSubmit, action: e.action, onChange: e.onChange, onPaste: e.onPaste,
-		readOnly: e.readOnly, acceptsTab: e.acceptsTab}).lowerWith(th, value, bind)
+		readOnly: e.readOnly, acceptsTab: e.acceptsTab}).lowerWithMetrics(th, value, bind, m, formReadOnly)
 	d.tf.editor = &editorSpec{submitOnEnter: e.submitOnEnter,
 		onKeyDown: e.onKeyDown, decorations: e.decorations, complete: e.complete, completionRow: e.completionRow}
 	return d

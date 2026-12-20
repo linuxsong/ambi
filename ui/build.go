@@ -140,13 +140,13 @@ type frame struct {
 // memoInput.
 type buildContext struct {
 	stringsVersion uint64
-	formLabelWidth float32 // reserved for ADR-074 Form.LabelWidth
+	formLabelWidth float32 // Form.LabelWidth (0 means default 120 px)
 	toolbar        toolbarContext
-	navCompact     bool   // reserved for ADR-070 NavigationSplitView compact rail mode
-	controlSize    uint8  // reserved for ADR-074 ControlSize
-	formLayout     uint8  // reserved for ADR-074 FormLayout
-	formReadOnly   bool   // reserved for ADR-074 Form.ReadOnly
-	theme          *Theme // active WithTheme immutable snapshot (nil = window root)
+	navCompact     bool        // reserved for compact rail mode
+	controlSize    ControlSize // active ControlSize (ControlSizeInherit means Regular)
+	formLayout     FormLayout  // active FormLayout (FormLayoutVertical by default)
+	formReadOnly   bool        // active Form.ReadOnly
+	theme          *Theme      // active WithTheme immutable snapshot (nil = window root)
 }
 
 // buildContextSet caches immutable root and common toolbar *buildContext
@@ -208,30 +208,7 @@ func (c *buildContext) withToolbarForSet(tb toolbarContext, sc *buildContextSet)
 		next = *c
 	}
 	next.toolbar = tb
-	if next == (buildContext{}) {
-		return nil
-	}
-	if next == *defaultBuildContextSet.horizontal {
-		return defaultBuildContextSet.horizontal
-	}
-	if next == *defaultBuildContextSet.vertical {
-		return defaultBuildContextSet.vertical
-	}
-	if sc.version != 0 {
-		switch next {
-		case *sc.root:
-			return sc.root
-		case *sc.horizontal:
-			return sc.horizontal
-		case *sc.vertical:
-			return sc.vertical
-		}
-	}
-	return cloneBuildContext(next)
-}
-
-func cloneBuildContext(next buildContext) *buildContext {
-	return &next
+	return normalizeBuildContext(next, sc)
 }
 
 func (c *buildContext) themeContext() *Theme {
@@ -246,13 +223,7 @@ func (b *builder) withTheme(th *Theme) *buildContext {
 	if c.themeContext() == th {
 		return c
 	}
-	sc := &defaultBuildContextSet
-	if b.w != nil && b.w.app != nil {
-		sc = b.w.app.buildContextSnapshot()
-	}
-	if th == nil && c != nil && c.stringsVersion == sc.version && c.formLabelWidth == 0 && !c.navCompact && c.controlSize == 0 && c.formLayout == 0 && !c.formReadOnly {
-		return sc.forToolbar(c.toolbarContext())
-	}
+	sc := b.buildContextSnap()
 	var next buildContext
 	if c != nil {
 		next = *c
@@ -260,10 +231,7 @@ func (b *builder) withTheme(th *Theme) *buildContext {
 		next.stringsVersion = sc.version
 	}
 	next.theme = th
-	if next == (buildContext{}) {
-		return nil
-	}
-	return cloneBuildContext(next)
+	return normalizeBuildContext(next, sc)
 }
 
 func (c *buildContext) equal(other *buildContext) bool {
@@ -1305,6 +1273,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		}
 	}
 	b.measureRangeCalendars(final)
+	b.measureFormLayouts(final)
 	b.measureTabsOverflow(final)
 	if frameMetricsEnabled {
 		w.metricLap(phaseLayout)
@@ -1671,6 +1640,9 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 			return b.buildToolbarItemNode(el, parent, owner, scope, ts, disabled)
 		}
 	}
+	if prevCtx, pushed := b.pushElementControlSize(el, parent); pushed {
+		defer b.popElementControlSize(prevCtx)
+	}
 	switch e := el.(type) {
 	case nil:
 		return nil
@@ -1687,17 +1659,18 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	case *DialogElement:
 		b.noViewReuse()
 		if canDeferLayer(parent, &e.style) { // a hidden dialog or hidden ancestor keeps it closed
-			// Not disabled with the element it is declared in: it is
-			// not part of it, and a disabled modal would trap the user.
-			prevFixedTS := b.fixedTextScale
+			// Not disabled or form-locked with the element it is declared in: it is
+			// not part of that form, and a disabled modal would trap the user.
+			prevFixedTS, prevCtx := b.fixedTextScale, b.ctx
 			fixedTS := ts.fixedTextScale
 			if e.style.set[1]&sTextScaleFixed != 0 {
 				fixedTS = e.style.textScaleFixed
 			}
 			b.fixedTextScale = fixedTS
+			b.ctx = b.withoutFormContext()
 			layerEl := e.layer(b, scope)
-			b.fixedTextScale = prevFixedTS
 			b.deferLayer(deferredLayer{el: layerEl, anchor: parent, owner: owner, scope: scope, ts: ts})
+			b.fixedTextScale, b.ctx = prevFixedTS, prevCtx
 		}
 		return nil
 	case *PopoverElement:
@@ -1713,24 +1686,30 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	case *SheetElement:
 		b.noViewReuse()
 		if e.open && canDeferLayer(parent, &e.style) {
-			prevFixedTS := b.fixedTextScale
+			prevFixedTS, prevCtx := b.fixedTextScale, b.ctx
 			b.fixedTextScale = ts.fixedTextScale
+			b.ctx = b.withoutFormContext()
 			layerEl := e.layer(b, parent, ts)
-			b.fixedTextScale = prevFixedTS
 			b.deferLayer(deferredLayer{el: layerEl, anchor: parent, owner: owner, scope: scope, ts: ts})
+			b.fixedTextScale, b.ctx = prevFixedTS, prevCtx
 		}
 		return nil
 	case selectLowerable:
 		return b.buildSelect(e, parent, owner, scope, ts, disabled)
 	case *CheckboxElement:
+		prevFixedTS := b.fixedTextScale
+		b.fixedTextScale = ts.fixedTextScale
+		m := b.controlMetrics(&e.style)
 		var wrapBoxH float32
 		if e.wrap && e.text != "" {
-			wrapBoxH = 16
+			wrapBoxH = m.checkboxSize
 			if e.isSwitch {
-				wrapBoxH = 18
+				wrapBoxH = m.switchHeight
 			}
 		}
-		n := b.buildContainerWrapped(e.lower(b.th), parent, owner, scope, ts, disabled, false, wrapBoxH)
+		lowered := e.lowerWithMetrics(b.th, m, b.formReadOnly())
+		b.fixedTextScale = prevFixedTS
+		n := b.buildContainerWrapped(lowered, parent, owner, scope, ts, disabled, false, wrapBoxH)
 		if e.isSwitch && n != nil && len(n.children) != 0 {
 			n.children[0].decoration = decorationSwitchTrack
 		}
@@ -1740,10 +1719,29 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	case scopedElement:
 		return b.build(e.el, parent, owner, e.scope, ts, disabled)
 	case *FieldElement:
-		if d := e.lowerField(b, scope); d != nil {
+		prevFixedTS := b.fixedTextScale
+		b.fixedTextScale = ts.fixedTextScale
+		d := e.lowerField(b, scope)
+		b.fixedTextScale = prevFixedTS
+		if d != nil {
 			return b.buildDiv(d, parent, owner, scope, ts, disabled)
 		}
 		return nil
+	case *FormElement:
+		return b.buildForm(e, parent, owner, scope, ts, disabled)
+	case *GroupBoxElement:
+		return b.buildDiv(e.lowerGroupBox(b), parent, owner, scope, ts, disabled)
+	case *CardElement:
+		if d := e.lowerCard(b); d != nil {
+			return b.buildDiv(d, parent, owner, scope, ts, disabled)
+		}
+		return nil
+	case *DisclosureElement:
+		prevFixedTS := b.fixedTextScale
+		b.fixedTextScale = ts.fixedTextScale
+		d := e.lowerDisclosure(b)
+		b.fixedTextScale = prevFixedTS
+		return b.buildDiv(d, parent, owner, scope, ts, disabled)
 	case *SliderElement:
 		return b.buildDiv(e.lowerSlider(b, scope), parent, owner, scope, ts, disabled)
 	case *RangeSliderElement:
@@ -1820,7 +1818,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	case *ButtonElement:
 		prevFixedTS := b.fixedTextScale
 		b.fixedTextScale = ts.fixedTextScale
-		n := b.buildDiv(e.lowerButtonScaled(b.th, b.toolbarContext() != toolbarNone, b.controlHeightScale(&e.style)), parent, owner, scope, ts, disabled)
+		n := b.buildDiv(e.lowerButtonMetrics(b.th, b.toolbarContext() != toolbarNone, b.controlMetrics(&e.style)), parent, owner, scope, ts, disabled)
 		b.fixedTextScale = prevFixedTS
 		if e.loading && (e.contentElement() != nil || e.icon == nil) && n != nil && len(n.children) != 0 {
 			n.children[len(n.children)-1].decoration = decorationButtonSpinner
@@ -1831,7 +1829,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	case *SegmentedElement:
 		prevFixedTS := b.fixedTextScale
 		b.fixedTextScale = ts.fixedTextScale
-		lowered := e.lowerSegmentedScaled(b.th, disabled, b.controlHeightScale(&e.style))
+		lowered := e.lowerSegmentedMetrics(b.th, disabled, b.formReadOnly(), b.controlMetrics(&e.style))
 		b.fixedTextScale = prevFixedTS
 		return b.buildDiv(lowered, parent, owner, scope, ts, disabled)
 	case lowerable:
@@ -1839,7 +1837,10 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	case radioGroupElement:
 		return e.buildRadioGroup(b, parent, owner, scope, ts, disabled)
 	case radioItemElement:
+		prevFixedTS := b.fixedTextScale
+		b.fixedTextScale = ts.fixedTextScale
 		d, wrapBoxH := e.lowerRadio(b, scope)
+		b.fixedTextScale = prevFixedTS
 		return b.buildContainerWrapped(d, parent, owner, scope, ts, disabled, false, wrapBoxH)
 	case listLowerable:
 		b.noViewReuse()
@@ -2193,6 +2194,9 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 	}
 	b.registerStyleRead(n, st, res.styleReads, noShrink)
 	b.trackMotion(n)
+	if prevCtx, pushed := b.applyContainerControlSize(parent, &n.style); pushed {
+		defer func() { b.ctx = prevCtx }()
+	}
 
 	n.onClick, n.action, n.handlers, n.onKeyDown, n.toggle = d.onClick, d.action, d.handlers, d.onKeyDown, d.toggle
 	n.recordKeys = d.recordKeys

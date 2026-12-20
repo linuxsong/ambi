@@ -425,7 +425,7 @@ func (t *TableElement[T]) lowerTable(b *builder, scope string) *DivElement {
 	}
 	rowH := t.rowH
 	if rowH <= 0 {
-		rowH = th.ControlHeight * b.controlHeightScale(&t.style)
+		rowH = b.controlMetrics(&t.style).minHeight
 	}
 	eng := tableColumnEngine[T]{
 		tableID:            id,

@@ -57,7 +57,7 @@ func (t *TextAreaElement) fieldBind() *fieldBinding { return t.bind }
 func (t *TextAreaElement) initialText() string      { return t.value }
 func (t *TextAreaElement) fieldKindName() string    { return "TextArea" }
 func (t *TextAreaElement) lowerResolved(b *builder, _ string, value string, bind *Value[string]) *DivElement {
-	return t.lowerWith(b.th, value, bind)
+	return t.lowerWithMetrics(b.th, value, bind, b.controlMetrics(&t.style), b.formReadOnly())
 }
 
 // Placeholder sets the hint shown while the value is empty.
@@ -120,17 +120,21 @@ func (t *TextAreaElement) Invalid(invalid bool) *TextAreaElement { t.setInvalid(
 func (t *TextAreaElement) ReadOnly(readOnly bool) *TextAreaElement { t.readOnly = readOnly; return t }
 
 func (t *TextAreaElement) lowerWith(th *Theme, value string, bind *Value[string]) *DivElement {
+	return t.lowerWithMetrics(th, value, bind, effectiveMetrics(th, ControlSizeRegular, 1), false)
+}
+
+func (t *TextAreaElement) lowerWithMetrics(th *Theme, value string, bind *Value[string], m controlMetrics, formReadOnly bool) *DivElement {
 	d := &DivElement{base: t.base, action: t.action, focusable: true}
 	d.role = RoleTextField
 	if !d.hasLabel {
 		d.label, d.hasLabel = t.placeholder, t.placeholder != ""
 	}
 	d.tf = &textFieldSpec{value: value, bind: bind, placeholder: t.placeholder, onSubmit: t.onSubmit, onChange: t.onChange,
-		onPaste: t.onPaste, multiline: true, acceptsTab: t.acceptsTab, rows: t.rows, maxRows: max(t.rows, t.maxRows), readOnly: t.readOnly}
+		onPaste: t.onPaste, multiline: true, acceptsTab: t.acceptsTab, rows: t.rows, maxRows: max(t.rows, t.maxRows), readOnly: t.readOnly || formReadOnly}
 	invalid := t.isInvalid()
 	def := &Style{}
-	def.Padding(8).Radius(th.Radius).Border(1, invalidBorderColor(th, invalid)).Background(th.Surface).TextColor(th.Text).
-		applyBodyDefaults(th).Cursor(CursorText).OverflowHidden().MinWidth(60)
+	def.Padding(m.fieldPadX).Radius(m.radius).Border(1, invalidBorderColor(th, invalid)).Background(th.Surface).TextColor(th.Text).
+		applyControlBodyDefaults(m.fontSize).Cursor(CursorText).OverflowHidden().MinWidth(60)
 	d.defaults = def
 	d.defStates = inputFocusStates(th, invalid, nil, []func(*Style){func(s *Style) { s.Opacity(0.6).Cursor(CursorDefault) }})
 	return d

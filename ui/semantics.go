@@ -615,7 +615,8 @@ func (s *semBuilder) control(n *node) *agent.Node {
 		if n.semanticFocusable() {
 			sn.Actions = append(sn.Actions, agent.OpFocus)
 		}
-		canSetValue := n.kind == kindTextField && !n.tf.readOnly && (n.attrs == nil || n.attrs.dateSegment == nil) || n.sel != nil || n.slider != nil
+		canSetValue := (n.kind == kindTextField && !n.tf.readOnly && (n.attrs == nil || n.attrs.dateSegment == nil) || n.sel != nil || n.slider != nil) &&
+			(n.attrs == nil || !n.attrs.semReadOnly)
 		if edit := n.valueActions(); edit != nil {
 			canSetValue = edit.set != nil
 		}
@@ -648,7 +649,7 @@ func (s *semBuilder) control(n *node) *agent.Node {
 		} else if len(options) > 0 && (!n.disabled || n.role == RoleSearchBox) {
 			sn.Options = options
 		}
-	case !n.disabled && n.sel != nil && len(n.sel.options) > 0:
+	case !n.disabled && n.sel != nil && len(n.sel.options) > 0 && (n.attrs == nil || !n.attrs.semReadOnly):
 		sn.Options = n.sel.options
 	}
 	return sn
@@ -699,7 +700,7 @@ func axNode(sn *agent.Node, kids []semEntry) *platform.AXNode {
 		Invalid: sn.Invalid, Orientation: sn.Orientation, SortDirection: sn.SortDirection, Live: effectiveLive(sn.Role, sn.Live),
 		LiveAtomic: sn.LiveAtomic,
 		X:          sn.Bounds[0], Y: sn.Bounds[1], W: sn.Bounds[2], H: sn.Bounds[3],
-		Checked: -1, Disabled: sn.Disabled, Busy: sn.Busy, Focused: sn.Focused, Selected: sn.Selected, Secure: sn.Secure,
+		Checked: -1, Disabled: sn.Disabled, ReadOnly: sn.ReadOnly, Busy: sn.Busy, Focused: sn.Focused, Selected: sn.Selected, Secure: sn.Secure,
 		Actions:  axActions(sn.Actions, ranged),
 		HasPopup: sn.HasPopup, Expanded: sn.Expanded, Level: sn.Level, Index: sn.Index, Count: sn.Count,
 		RowCount: sn.RowCount, ColumnCount: sn.ColumnCount, RowIndex: sn.RowIndex, ColumnIndex: sn.ColumnIndex,

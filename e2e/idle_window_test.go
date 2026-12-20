@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,11 +46,54 @@ type idleReport struct {
 		WarnThresholdMS float64 `json:"warn_threshold_ms"`
 		Warn            bool    `json:"warn"`
 	} `json:"cpu"`
+	OSMetrics struct {
+		Available bool   `json:"available"`
+		Platform  string `json:"platform"`
+		Process   struct {
+			Available                  bool    `json:"available"`
+			CPUAvailable               bool    `json:"cpu_available"`
+			TotalMS                    float64 `json:"total_ms"`
+			CyclesAvailable            bool    `json:"cycles_available"`
+			Cycles                     uint64  `json:"cycles"`
+			ContextSwitchesAvailable   bool    `json:"context_switches_available"`
+			VoluntaryContextSwitches   uint64  `json:"voluntary_context_switches"`
+			InvoluntaryContextSwitches uint64  `json:"involuntary_context_switches"`
+			TotalContextSwitches       uint64  `json:"total_context_switches"`
+			WakeupsAvailable           bool    `json:"wakeups_available"`
+			PkgIdleWakeups             uint64  `json:"pkg_idle_wakeups"`
+			InterruptWakeups           uint64  `json:"interrupt_wakeups"`
+		} `json:"process"`
+		UIThread                idleThreadOSMetrics `json:"ui_thread"`
+		RenderThread            idleThreadOSMetrics `json:"render_thread"`
+		ThreadCPUWarn           bool                `json:"thread_cpu_warn"`
+		ThreadContextSwitchWarn bool                `json:"thread_context_switch_warn"`
+	} `json:"os_metrics"`
 	AllocStacks []struct {
 		Objects int64    `json:"objects"`
 		Bytes   int64    `json:"bytes"`
 		Stack   []string `json:"stack"`
 	} `json:"alloc_stacks"`
+}
+
+type idleThreadOSMetrics struct {
+	Available                  bool    `json:"available"`
+	TID                        uint64  `json:"tid"`
+	CPUAvailable               bool    `json:"cpu_available"`
+	CPUSplitAvailable          bool    `json:"cpu_split_available"`
+	TotalMS                    float64 `json:"total_ms"`
+	CyclesAvailable            bool    `json:"cycles_available"`
+	Cycles                     uint64  `json:"cycles"`
+	ContextSwitchesAvailable   bool    `json:"context_switches_available"`
+	VoluntaryContextSwitches   uint64  `json:"voluntary_context_switches"`
+	InvoluntaryContextSwitches uint64  `json:"involuntary_context_switches"`
+	TotalContextSwitches       uint64  `json:"total_context_switches"`
+}
+
+func formatIdleCPU(avail bool, ms float64) string {
+	if !avail {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.3fms", ms)
 }
 
 // buildIdleCheckBinary returns an idlecheck binary built with -tags
@@ -167,8 +211,69 @@ func runIdleCheck(t *testing.T, bin string, args []string) idleReport {
 		rep.Status, rep.ExitCode, rep.Reason, rep.ExecutorActual, d.DurationMS,
 		d.PlatformFrameCallbacks, d.FrameRequests, d.TimerWakeups, d.PostWakeups, d.ProduceFrames, d.WSIPresents,
 		d.AllocBytes, d.Mallocs, d.GCCycles, d.ExternalEvents, rep.CPU.TotalMS, rep.CPU.WarnThresholdMS, rep.CPU.Warn)
+	if m := rep.OSMetrics; m.Available {
+		t.Logf("os[%s] proc(cpu=%s pkg_idle=%d intr=%d csw=%d cycles=%d) ui(tid=%d avail=%v cpu=%s csw=%d cycles=%d) render(tid=%d avail=%v cpu=%s csw=%d cycles=%d) warn(cpu=%v csw=%v)",
+			m.Platform, formatIdleCPU(m.Process.CPUAvailable, m.Process.TotalMS), m.Process.PkgIdleWakeups, m.Process.InterruptWakeups, m.Process.TotalContextSwitches, m.Process.Cycles,
+			m.UIThread.TID, m.UIThread.Available, formatIdleCPU(m.UIThread.CPUAvailable, m.UIThread.TotalMS), m.UIThread.TotalContextSwitches, m.UIThread.Cycles,
+			m.RenderThread.TID, m.RenderThread.Available, formatIdleCPU(m.RenderThread.CPUAvailable, m.RenderThread.TotalMS), m.RenderThread.TotalContextSwitches, m.RenderThread.Cycles,
+			m.ThreadCPUWarn, m.ThreadContextSwitchWarn)
+	}
 	for _, a := range rep.AllocStacks {
 		t.Logf("alloc %d object(s), %d B:\n\t%s", a.Objects, a.Bytes, strings.Join(a.Stack, "\n\t"))
 	}
 	return rep
+}
+
+func TestIdleReportUnmarshalsOSMetrics(t *testing.T) {
+	const raw = `{
+		"status": "pass",
+		"exit_code": 0,
+		"reason": "ok",
+		"executor_actual": "threaded",
+		"os_metrics": {
+			"available": true,
+			"platform": "linux",
+			"process": {
+				"available": true,
+				"cpu_available": true,
+				"total_ms": 1.25,
+				"context_switches_available": true,
+				"voluntary_context_switches": 120,
+				"involuntary_context_switches": 3,
+				"total_context_switches": 123
+			},
+			"ui_thread": {
+				"available": true,
+				"tid": 42,
+				"cpu_available": true,
+				"total_ms": 0.125,
+				"context_switches_available": true,
+				"total_context_switches": 0
+			},
+			"render_thread": {
+				"available": true,
+				"tid": 43,
+				"cpu_available": false,
+				"context_switches_available": true,
+				"total_context_switches": 0
+			}
+		}
+	}`
+	var rep idleReport
+	if err := json.Unmarshal([]byte(raw), &rep); err != nil {
+		t.Fatalf("json.Unmarshal(idleReport): %v", err)
+	}
+	if !rep.OSMetrics.Available || rep.OSMetrics.Platform != "linux" {
+		t.Fatalf("unexpected os_metrics header: %+v", rep.OSMetrics)
+	}
+	if !rep.OSMetrics.Process.CPUAvailable || !rep.OSMetrics.UIThread.CPUAvailable || rep.OSMetrics.RenderThread.CPUAvailable {
+		t.Fatalf("unexpected cpu_available flags: %+v", rep.OSMetrics)
+	}
+	if formatIdleCPU(rep.OSMetrics.UIThread.CPUAvailable, rep.OSMetrics.UIThread.TotalMS) != "0.125ms" ||
+		formatIdleCPU(rep.OSMetrics.RenderThread.CPUAvailable, rep.OSMetrics.RenderThread.TotalMS) != "n/a" {
+		t.Fatalf("unexpected formatIdleCPU outputs")
+	}
+	if rep.OSMetrics.Process.TotalContextSwitches != 123 || rep.OSMetrics.UIThread.TID != 42 || rep.OSMetrics.RenderThread.TID != 43 {
+		t.Fatalf("unexpected os_metrics fields: %+v", rep.OSMetrics)
+	}
 }

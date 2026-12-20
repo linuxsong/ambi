@@ -1318,6 +1318,12 @@ func (e *threadedRenderExecutor) loop() {
 	defer close(e.done)
 	defer closeGlyphRasterizer(e.raster)
 
+	if idleProbeEnabled {
+		tid := currentOSThreadID()
+		idleProbeSetRenderThreadID(tid)
+		defer idleProbeClearRenderThreadID(tid)
+	}
+
 	if e.onRenderThreadStart != nil {
 		e.onRenderThreadStart()
 	}

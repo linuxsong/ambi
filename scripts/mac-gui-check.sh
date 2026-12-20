@@ -33,7 +33,7 @@ if [[ -n ${AMBI_ACCESSKIT_LIB:-} ]]; then
 elif accesskit_library=$(ambi_ensure_third_party accesskit darwin-arm64 accesskit/darwin-arm64/libaccesskit.dylib); then
   export AMBI_ACCESSKIT_LIB="$accesskit_library"
 else
-  echo "mac-gui-check: AccessKit library missing; run scripts/fetch-accesskit.sh darwin-arm64 (or set AMBI_AUTO_FETCH=1); skipping default-backend GUI smoke tests" >&2
+  echo "mac-gui-check: AccessKit library missing; run scripts/fetch-accesskit.sh darwin-arm64 (or set AMBI_AUTO_FETCH=1); skipping AccessKit-only darwin tests (e2e falls back to NSAccessibility and exits 2)" >&2
   accesskit_missing=1
 fi
 
@@ -57,11 +57,16 @@ accesskit_tests="^($accesskit_list)$"
 (cd internal/platform/darwin && AMBI_ACCESSKIT=0 "$bin" -test.v -test.skip "$accesskit_tests") || exit 1
 if [[ $accesskit_missing -eq 0 ]]; then
   (cd internal/platform/darwin && "$bin" -test.v -test.run "$accesskit_tests") || exit 1
+  go test -tags ambi_metrics -count=1 ./internal/platform/darwin -run '^TestAccessKitExternalEventNotification$' || exit 1
 fi
 # On a desktop, outside events can disturb the idle-window check; its subtests
 # then skip, and this script reports attention (exit 2) instead of a pass.
+# Run e2e (including idlecheck) under the default accessibility backend instead
+# of forcing AMBI_ACCESSKIT=0. When libaccesskit.dylib is absent, darwin
+# degrades to built-in NSAccessibility without crashing and accesskit_missing=1
+# still exits 2 below.
 e2e_log="$tmp_bin_dir/e2e.log"
-AMBI_ACCESSKIT=0 go test -count=1 -v ./e2e/ 2>&1 | tee "$e2e_log" || exit 1
+go test -count=1 -v ./e2e/ 2>&1 | tee "$e2e_log" || exit 1
 echo "screenshots: $AMBI_E2E_SHOTS"
 idle_attention=0
 if grep -qE -- '--- SKIP: (TestIdleWindowZeroFrameAndZeroAlloc/|TestOnNextFrameInWindow/)' "$e2e_log"; then

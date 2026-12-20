@@ -145,7 +145,10 @@ func clampDate(d, minDate, maxDate Date) Date {
 }
 
 // calendarEntryDay normally uses the requested date, even when it is unavailable.
-// A date outside the bounds instead starts on the nearest selectable date.
+// A date outside the bounds instead starts on the nearest selectable date within
+// calendarEntryScanLimit days of the clamped boundary.
+const calendarEntryScanLimit = 400
+
 func calendarEntryDay(w *windowRuntime, key string, requested, minDate, maxDate Date, unavailable func(Date) bool) Date {
 	boundary := clampDate(requested, minDate, maxDate)
 	if boundary == requested || unavailable == nil || !dateFits(boundary, minDate, maxDate) {
@@ -156,10 +159,12 @@ func calendarEntryDay(w *windowRuntime, key string, requested, minDate, maxDate 
 		if requested.Compare(boundary) > 0 {
 			step = -1
 		}
-		for day := boundary; dateFits(day, minDate, maxDate); day = day.AddDays(step) {
+		day := boundary
+		for steps := 0; steps < calendarEntryScanLimit && dateFits(day, minDate, maxDate); steps++ {
 			if !unavailable(day) {
 				return day
 			}
+			day = day.stepDay(step)
 		}
 		return boundary
 	})
@@ -257,7 +262,7 @@ func (c *CalendarElement) lowerControl(b *builder, owner View, scope string, dir
 	if c.controlSize != ControlSizeInherit {
 		root.ControlSize(c.controlSize)
 	}
-	root.defaults = new(Style).applyControlBodyDefaults(m.fontSize)
+	root.style.applyControlBodyDefaults(m.fontSize)
 
 	pickYear := Button(calendarTitleID, title).Grow(1).MinWidth(0).
 		OnClick(func(cx *Cx) {
@@ -268,7 +273,7 @@ func (c *CalendarElement) lowerControl(b *builder, owner View, scope string, dir
 			}
 			state.pickYear = true
 			storage.comp = state
-			years := c.years()
+			years := c.years(state.day)
 			id := joinID(full, calendarYearsID)
 			cx.Focus(id)
 			cx.ScrollToIndex(id, state.day.Year()-years.min, ScrollOptions{})
@@ -496,17 +501,38 @@ func calendarWeekdayHeader(th *Theme, dates cldr.DateData, firstWeekday time.Wee
 	return header
 }
 
-func (c *CalendarElement) years() calendarYears {
-	return calendarYearsBounds(c.min, c.max)
+const (
+	defaultCalendarMinYear = 1900
+	defaultCalendarMaxYear = 2100
+)
+
+func (c *CalendarElement) years(day Date) calendarYears {
+	return calendarYearsBounds(c.min, c.max, c.value, day)
 }
 
-func calendarYearsBounds(minDate, maxDate Date) calendarYears {
-	years := calendarYears{min: 1, max: lastDateYear}
-	if !minDate.IsZero() {
-		years.min = minDate.Year()
+func calendarYearsBounds(minDate, maxDate Date, included ...Date) calendarYears {
+	if !minDate.IsZero() || !maxDate.IsZero() {
+		years := calendarYears{min: 1, max: lastDateYear}
+		if !minDate.IsZero() {
+			years.min = minDate.Year()
+		}
+		if !maxDate.IsZero() {
+			years.max = maxDate.Year()
+		}
+		return years
 	}
-	if !maxDate.IsZero() {
-		years.max = maxDate.Year()
+	years := calendarYears{min: defaultCalendarMinYear, max: defaultCalendarMaxYear}
+	for _, d := range included {
+		if d.IsZero() {
+			continue
+		}
+		y := d.Year()
+		if y < years.min {
+			years.min = y
+		}
+		if y > years.max {
+			years.max = y
+		}
 	}
 	return years
 }
@@ -536,7 +562,7 @@ func calendarYearList(id string, years calendarYears, selectedYear int, size flo
 }
 
 func (c *CalendarElement) yearList(storage *elemState, full string, day Date, size float32, label string) *ListElement[int] {
-	years := c.years()
+	years := c.years(day)
 	choose := func(cx *Cx, year int) {
 		state := storage.comp.(calendarState)
 		next := state.day.AddMonths((year - state.day.Year()) * 12)

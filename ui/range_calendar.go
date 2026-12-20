@@ -32,6 +32,7 @@ type RangeCalendarElement struct {
 	firstWeekday       *time.Weekday
 	readOnly           bool
 	unavailable        func(Date) bool
+	unavailableRange   func(DateRange) bool
 	dayContent         func(*Cx, Date, RangeDayState) Element
 	onChange           func(*Cx, DateRange)
 	onVisibleMonth     func(*Cx, Date)
@@ -100,8 +101,24 @@ func (e *RangeCalendarElement) MaxSpan(days int) *RangeCalendarElement {
 }
 
 // Unavailable marks dates that can take keyboard focus but cannot be selected.
+// When AllowNonContiguous is false, MaxSpan is unset (<= 0), and
+// UnavailableRange is not provided, contiguous single-day scanning stops at
+// 400 years (146,097 days); configure Min/Max, UnavailableRange, or
+// AllowNonContiguous(true) for wider spans.
 func (e *RangeCalendarElement) Unavailable(fn func(Date) bool) *RangeCalendarElement {
 	e.unavailable = fn
+	return e
+}
+
+// UnavailableRange reports whether r contains any unavailable date.
+// When set and AllowNonContiguous is false, range validation calls fn instead
+// of scanning every date via Unavailable: clear spans take 1 call, and hover
+// clamping locates the nearest blocking date in O(log N) calls (1 full-range
+// check plus at most 22 bisection probes across years 0001–9999).
+// Keep it consistent with Unavailable, which still drives per-day cell display
+// and endpoint availability when set.
+func (e *RangeCalendarElement) UnavailableRange(fn func(DateRange) bool) *RangeCalendarElement {
+	e.unavailableRange = fn
 	return e
 }
 
@@ -150,6 +167,20 @@ func (e *RangeCalendarElement) Disabled(disabled bool) *RangeCalendarElement {
 	return e
 }
 
+type rangeScanDirCache struct {
+	reached   Date
+	blockedAt Date
+	capped    bool
+}
+
+type rangeScanCache struct {
+	anchor     Date
+	min, max   Date
+	maxSpan    int
+	hasUnavail bool
+	fwd, bwd   rangeScanDirCache
+}
+
 type rangeCalendarState struct {
 	value         DateRange
 	anchor        Date
@@ -162,6 +193,13 @@ type rangeCalendarState struct {
 	lastReqMonths int
 	relayoutGen   uint64
 	relayoutCnt   uint8
+	scanCache     rangeScanCache
+}
+
+func (s *rangeCalendarState) clearAnchor() {
+	s.anchor = Date{}
+	s.hovered = Date{}
+	s.scanCache = rangeScanCache{}
 }
 
 type rangeCalendarLayoutTask struct {
@@ -246,7 +284,17 @@ func (e *RangeCalendarElement) fits(d Date) bool {
 }
 
 func (e *RangeCalendarElement) selectable(d Date) bool {
-	return e.fits(d) && (e.unavailable == nil || !e.unavailable(d))
+	if !e.fits(d) {
+		return false
+	}
+	if e.unavailable != nil {
+		return !e.unavailable(d)
+	}
+	return e.unavailableRange == nil || !e.unavailableRange(DateRangeOf(d, d))
+}
+
+func (e *RangeCalendarElement) years(st rangeCalendarState, refMonth Date) calendarYears {
+	return calendarYearsBounds(e.min, e.max, st.value.Start, st.value.End, st.anchor, st.focusedDay, refMonth)
 }
 
 func (e *RangeCalendarElement) clamp(d Date) Date {
@@ -333,40 +381,166 @@ func (e *RangeCalendarElement) alignViewMonth(state *rangeCalendarState, day Dat
 }
 
 func (e *RangeCalendarElement) contiguousRange(anchor, target Date) (limit Date, blocked bool) {
+	limit, blocked, _ = e.contiguousRangeWithCache(anchor, target, rangeScanCache{}, false)
+	return limit, blocked
+}
+
+func (e *RangeCalendarElement) contiguousRangeWithCache(anchor, target Date, cache rangeScanCache, useCache bool) (Date, bool, rangeScanCache) {
 	if anchor.IsZero() || target.IsZero() {
-		return anchor, false
+		return anchor, false, rangeScanCache{}
 	}
 	if !e.selectable(anchor) {
-		return anchor, true
+		return anchor, true, rangeScanCache{}
 	}
 	if anchor == target {
-		return anchor, false
-	}
-	step := 1
-	if target.Compare(anchor) < 0 {
-		step = -1
+		if !e.allowNonContiguous && e.unavailableRange != nil && e.unavailableRange(DateRangeOf(anchor, anchor)) {
+			return anchor, true, rangeScanCache{}
+		}
+		return anchor, false, cache
 	}
 	if e.allowNonContiguous {
 		if !e.selectable(target) {
-			return target, true
+			return target, true, rangeScanCache{}
 		}
-		return target, false
+		return target, false, rangeScanCache{}
+	}
+	clamped := e.clamp(target)
+	clampedOut := clamped != target
+	if clamped == anchor {
+		return anchor, clampedOut, cache
+	}
+	if e.unavailableRange != nil {
+		limit, blocked := e.bisectUnavailableRange(anchor, clamped)
+		return limit, blocked || clampedOut, rangeScanCache{}
 	}
 	if e.unavailable == nil {
-		clamped := e.clamp(target)
-		return clamped, clamped != target
+		return clamped, clampedOut, rangeScanCache{}
+	}
+	if !useCache {
+		limit, blocked, _ := e.scanContiguousDir(anchor, clamped, clampedOut, rangeScanDirCache{})
+		return limit, blocked, rangeScanCache{}
+	}
+	return e.scanContiguousCached(anchor, clamped, clampedOut, cache)
+}
+
+func (e *RangeCalendarElement) bisectUnavailableRange(anchor, clamped Date) (limit Date, blocked bool) {
+	anchorZ, clampedZ := anchor.epochDays(), clamped.epochDays()
+	step := 1
+	if clampedZ < anchorZ {
+		step = -1
+	}
+	dist := (clampedZ - anchorZ) * step
+	if e.maxSpan > 0 && dist > e.maxSpan-1 {
+		searchDist := e.maxSpan - 1
+		if searchDist <= 0 {
+			return clamped, false
+		}
+		searchEnd := dateFromEpochDays(anchorZ + step*searchDist)
+		if !e.unavailableRange(DateRangeOf(anchor, searchEnd)) {
+			return clamped, false
+		}
+		dist = searchDist
+	} else if !e.unavailableRange(DateRangeOf(anchor, clamped)) {
+		return clamped, false
+	}
+	lo, hi := 1, dist
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		probe := dateFromEpochDays(anchorZ + step*mid)
+		if e.unavailableRange(DateRangeOf(anchor, probe)) {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return dateFromEpochDays(anchorZ + step*(lo-1)), true
+}
+
+func (e *RangeCalendarElement) scanContiguousCached(anchor, clamped Date, clampedOut bool, cache rangeScanCache) (Date, bool, rangeScanCache) {
+	if cache.anchor != anchor || cache.min != e.min || cache.max != e.max ||
+		cache.maxSpan != e.maxSpan || cache.hasUnavail != (e.unavailable != nil) {
+		cache = rangeScanCache{
+			anchor:     anchor,
+			min:        e.min,
+			max:        e.max,
+			maxSpan:    e.maxSpan,
+			hasUnavail: e.unavailable != nil,
+		}
+	}
+	anchorZ, clampedZ := anchor.epochDays(), clamped.epochDays()
+	step := 1
+	dir := &cache.fwd
+	if clampedZ < anchorZ {
+		step = -1
+		dir = &cache.bwd
+	}
+	clampedDist := (clampedZ - anchorZ) * step
+	if !dir.blockedAt.IsZero() {
+		if !e.selectable(dir.blockedAt) {
+			blockedDist := (dir.blockedAt.epochDays() - anchorZ) * step
+			if clampedDist >= blockedDist {
+				return dir.reached, true, cache
+			}
+			return clamped, clampedOut, cache
+		}
+		*dir = rangeScanDirCache{}
+	}
+	if !dir.reached.IsZero() {
+		reachedDist := (dir.reached.epochDays() - anchorZ) * step
+		if clampedDist <= reachedDist {
+			return clamped, clampedOut, cache
+		}
+		if dir.capped {
+			return dir.reached, true, cache
+		}
+		if e.maxSpan > 0 && reachedDist >= e.maxSpan-1 {
+			return clamped, clampedOut, cache
+		}
+	}
+	limit, blocked, nextDir := e.scanContiguousDir(anchor, clamped, clampedOut, *dir)
+	*dir = nextDir
+	return limit, blocked, cache
+}
+
+func (e *RangeCalendarElement) scanContiguousDir(anchor, clamped Date, clampedOut bool, dir rangeScanDirCache) (Date, bool, rangeScanDirCache) {
+	anchorZ, clampedZ := anchor.epochDays(), clamped.epochDays()
+	step := 1
+	if clampedZ < anchorZ {
+		step = -1
+	}
+	clampedDist := (clampedZ - anchorZ) * step
+	maxSteps := clampedDist
+	hasCycleCap := false
+	if e.maxSpan > 0 {
+		maxSteps = min(clampedDist, e.maxSpan-1)
+	} else if clampedDist > gregorianCycleDays-1 {
+		maxSteps = gregorianCycleDays - 1
+		hasCycleCap = true
 	}
 	prev := anchor
-	for d := anchor.AddDays(step); !d.IsZero(); d = d.AddDays(step) {
-		if !e.selectable(d) {
-			return prev, true
+	startStep := 1
+	if !dir.reached.IsZero() {
+		prev = dir.reached
+		startStep = (dir.reached.epochDays()-anchorZ)*step + 1
+	}
+	d := prev.stepDay(step)
+	for s := startStep; s <= maxSteps; s++ {
+		if d.IsZero() || !e.selectable(d) {
+			dir.reached = prev
+			dir.blockedAt = d
+			dir.capped = false
+			return prev, true, dir
 		}
 		prev = d
-		if d == target {
-			return target, false
-		}
+		d = d.stepDay(step)
 	}
-	return prev, true
+	dir.reached = prev
+	dir.blockedAt = Date{}
+	dir.capped = hasCycleCap
+	if hasCycleCap {
+		return prev, true, dir
+	}
+	return clamped, clampedOut, dir
 }
 
 func (e *RangeCalendarElement) spanAllowed(r DateRange) bool {
@@ -454,8 +628,7 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 
 	if !exists || state.value != ext {
 		state.value = ext
-		state.anchor = Date{}
-		state.hovered = Date{}
+		state.clearAnchor()
 		state.pickYear = false
 
 		// Preserve current keyboard position when external value echoes a just-committed
@@ -487,8 +660,7 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 		dirtyState = true
 	}
 	if (e.readOnly || disabled) && (!state.anchor.IsZero() || !state.hovered.IsZero()) {
-		state.anchor = Date{}
-		state.hovered = Date{}
+		state.clearAnchor()
 		dirtyState = true
 	}
 	if disabled && state.pickYear {
@@ -498,8 +670,7 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	if !state.anchor.IsZero() && !verifyPureValue(w, "range calendar anchor:"+full, func() bool {
 		return e.selectable(state.anchor)
 	}) {
-		state.anchor = Date{}
-		state.hovered = Date{}
+		state.clearAnchor()
 		dirtyState = true
 	}
 	if state.viewMonth.IsZero() {
@@ -656,13 +827,13 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 				st.pickYear = true
 				st.pickMonthIdx = idx
 				storage.comp = st
-				years := calendarYearsBounds(e.min, e.max)
-				yID := joinID(full, calendarYearsID)
-				cx.Focus(yID)
 				targetMonth := st.viewMonth.AddMonths(idx)
 				if targetMonth.IsZero() {
 					targetMonth = st.focusedDay
 				}
+				years := e.years(st, targetMonth)
+				yID := joinID(full, calendarYearsID)
+				cx.Focus(yID)
 				cx.ScrollToIndex(yID, targetMonth.Year()-years.min, ScrollOptions{})
 			}).lowerButtonMetrics(th, false, metrics)
 		titleBtn.Expanded(state.pickYear && state.pickMonthIdx == idx)
@@ -673,12 +844,12 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	root.Child(headerRow)
 
 	if state.pickYear {
-		years := calendarYearsBounds(e.min, e.max)
 		pickIdx := min(max(0, state.pickMonthIdx), effMonths-1)
 		refMonth := state.viewMonth.AddMonths(pickIdx)
 		if refMonth.IsZero() {
 			refMonth = state.focusedDay
 		}
+		years := e.years(state, refMonth)
 		chooseYear := func(cx *Cx, year int) {
 			st := storage.comp.(rangeCalendarState)
 			idx := min(max(0, st.pickMonthIdx), effMonths-1)
@@ -733,11 +904,16 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 		type spanLimit struct {
 			limit   Date
 			blocked bool
+			cache   rangeScanCache
 		}
 		res := verifyPureValue(w, "range calendar span:"+full, func() spanLimit {
-			l, b := e.contiguousRange(state.anchor, target)
-			return spanLimit{limit: l, blocked: b}
+			l, blocked, next := e.contiguousRangeWithCache(state.anchor, target, state.scanCache, true)
+			return spanLimit{limit: l, blocked: blocked, cache: next}
 		})
+		if res.cache != state.scanCache && !w.rechecking && !w.verifying() {
+			state.scanCache = res.cache
+			storage.comp = state
+		}
 		previewEnd := res.limit
 		if e.allowNonContiguous && res.blocked {
 			previewEnd = state.anchor
@@ -945,20 +1121,19 @@ func (e *RangeCalendarElement) pickDay(cx *Cx, storage *elemState, full string, 
 	st := storage.comp.(rangeCalendarState)
 	if st.anchor.IsZero() {
 		st.anchor = day
+		st.scanCache = rangeScanCache{}
 		storage.comp = st
 		cx.w.markDirty()
-		return
-	}
-	_, blocked := e.contiguousRange(st.anchor, day)
-	if blocked {
 		return
 	}
 	r := DateRangeOf(st.anchor, day)
 	if !e.spanAllowed(r) {
 		return
 	}
-	st.anchor = Date{}
-	st.hovered = Date{}
+	if _, blocked := e.contiguousRange(st.anchor, day); blocked {
+		return
+	}
+	st.clearAnchor()
 	st.value = r
 	storage.comp = st
 	cx.w.markDirty()
@@ -1090,8 +1265,7 @@ func (w *windowRuntime) escapeRangeCalendar(n *node) bool {
 			return true, true
 		}
 		if !st.anchor.IsZero() {
-			st.anchor = Date{}
-			st.hovered = Date{}
+			st.clearAnchor()
 			storage.comp = st
 			w.markDirty()
 			return true, true

@@ -1127,6 +1127,7 @@ ui.Calendar("booking", v.date).Label("Booking date").
 	OnChange(func(cx *ui.Cx, date ui.Date) { v.date = date })
 // ↑ 公历月历。Tab 进入日期网格后，方向键移动焦点，Enter、Space 或点击提交日期。
 //   PageUp/PageDown 翻月，按住 Shift 翻年，Home/End 移到本周首尾。
+//   未设置 Min/Max 时，年份选择器默认展示 1900–2100（始终自动并入当前值、锚点、焦点日与展示年）；显式设置 Min 或 Max 时严格遵循给定边界。
 ui.Field("Booking date", ui.DateField("booking-date", v.date).
 	Min(v.firstBookingDate).Max(v.lastBookingDate).
 	OnChange(func(cx *ui.Cx, date ui.Date) { v.date = date }))
@@ -1145,6 +1146,8 @@ ui.Field("Travel dates", ui.DateRangeField("trip-range", v.dates).Clearable(true
 // ↑ 日期范围月历与范围字段：DateRangeOf(start, end) 自动归一化逆序起止日期（含 Contains/Days/ParseDateRange）。
 //   RangeCalendar 默认显示双月并在窄容器/窄弹层下通过布局回调自适应缩减至单月；支持两步点选、悬停预览、
 //   连续区间或 AllowNonContiguous、MinSpan/MaxSpan、跨月方向键与两段式 Escape（先取消半选锚点再关弹层）及 RTL 镜像。
+//   可选 UnavailableRange(func(ui.DateRange) bool) 以区间级回调校验连续性（无阻断仅调用 1 次，悬停截断通过二分在 0001–9999 全跨度内最多探测 22 次定位最近阻断日）。
+//   仅配单日 Unavailable 且未设 MaxSpan、未开 AllowNonContiguous、未配 UnavailableRange 时，连续扫描硬上限为 400 年（146,097 天），超限按无效拒绝；更长跨度请改用 Min/Max、UnavailableRange 或 AllowNonContiguous(true)。
 //   DateRangeField 复用分段编辑器（支持粘贴 YYYY-MM-DD/YYYY-MM-DD）、Clearable 一键清除、Presets 快捷预设与 Popover；
 //   语义角色为 RoleDateRangeField，Agent set_value 接受 "YYYY-MM-DD/YYYY-MM-DD" 或 ""。
 ui.ColorPicker("accent-picker", v.accent).Alpha(true).

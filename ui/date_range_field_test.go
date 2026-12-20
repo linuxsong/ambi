@@ -663,3 +663,83 @@ func TestDateRangeFieldAgentActivateAndPresetEscape(t *testing.T) {
 		noErrors(t, h)
 	})
 }
+
+func TestDateRangeFieldScanCapAndUnavailableRange(t *testing.T) {
+	// 1. Only single-day Unavailable with no MaxSpan: 15y, 200y, and 400y (146,097d) pass;
+	//    400y+1 (146,098d) is rejected and marked invalid without altering committed value.
+	initial := DateRangeOf(DateOf(2026, time.May, 1), DateOf(2026, time.May, 5))
+	val := initial
+	v := newView(func(*Cx) Element {
+		return DateRangeField("dr", val).
+			Locale(Locale{RegionalFormat: "en-US"}).
+			Unavailable(func(Date) bool { return false }).
+			OnChange(func(_ *Cx, r DateRange) { val = r })
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 720, Height: 460, verifyIncremental: true})
+	defer h.Close()
+	paste := func(text string) {
+		t.Helper()
+		h.Focus("dr/start/month")
+		h.SetClipboardData(TextPackage(text))
+		must(t, h.Press("mod-v"))
+	}
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"15y", "2000-01-01/2014-12-31", "2000-01-01/2014-12-31"},
+		{"200y", "1900-01-01/2099-12-31", "1900-01-01/2099-12-31"},
+		{"400y_cap", "1800-01-01/2199-12-31", "1800-01-01/2199-12-31"},
+	} {
+		paste(tc.raw)
+		if n := h.Find("dr"); n == nil || n.Invalid || n.Value != tc.want {
+			t.Fatalf("%s paste failed: sem=%+v", tc.name, n)
+		}
+	}
+	// 400y+1 (146,098 days) must be rejected and flagged invalid, keeping the 400y committed value.
+	paste("1800-01-01/2200-01-01")
+	if n := h.Find("dr"); n == nil || !n.Invalid || n.Value != "1800-01-01/2199-12-31" {
+		t.Fatalf("cap+1 paste should be rejected as invalid: sem=%+v", n)
+	}
+	noErrors(t, h)
+
+	// 2. UnavailableRange validates full 9,999-year paste in 1 range call and propagates into popup RangeCalendar.
+	rangeCalls := 0
+	blockedDay := DateOf(2026, time.May, 15)
+	val2 := DateRangeOf(DateOf(2026, time.May, 1), DateOf(2026, time.May, 5))
+	v2 := newView(func(*Cx) Element {
+		return DateRangeField("dr2", val2).
+			Locale(Locale{RegionalFormat: "en-US"}).
+			Unavailable(func(d Date) bool { return d == blockedDay }).
+			UnavailableRange(func(r DateRange) bool {
+				rangeCalls++
+				return r.Contains(blockedDay)
+			}).
+			OnChange(func(_ *Cx, r DateRange) { val2 = r })
+	})
+	h2 := NewHeadless(v2, HeadlessOptions{Width: 760, Height: 520, verifyIncremental: true})
+	defer h2.Close()
+
+	rangeCalls = 0
+	h2.Focus("dr2/start/month")
+	h2.SetClipboardData(TextPackage("0001-01-01/9999-12-31"))
+	must(t, h2.Press("mod-v"))
+	if n := h2.Find("dr2"); n == nil || !n.Invalid || n.Value != "2026-05-01/2026-05-05" || rangeCalls != 1 {
+		t.Fatalf("UnavailableRange full-span blocked paste: sem=%+v rangeCalls=%d", n, rangeCalls)
+	}
+	// Open popup calendar and verify UnavailableRange propagated (picking across May 15 is rejected).
+	must(t, h2.Click("dr2/choose-range"))
+	must(t, h2.Click("dr2/popover/calendar/grid/2026-05-12"))
+	must(t, h2.Click("dr2/popover/calendar/grid/2026-05-18"))
+	if h2.Find("dr2/popover") == nil || val2 != DateRangeOf(DateOf(2026, time.May, 1), DateOf(2026, time.May, 5)) {
+		t.Fatalf("popup did not enforce UnavailableRange: pop=%v val2=%v", h2.Find("dr2/popover"), val2)
+	}
+
+	// Endpoint validation when only UnavailableRange is set.
+	onlyField := DateRangeField("only", DateRange{}).UnavailableRange(func(r DateRange) bool { return r.Contains(blockedDay) })
+	if onlyField.allowsEndpoint(blockedDay) || !onlyField.allowsEndpoint(blockedDay.stepDay(1)) {
+		t.Fatal("DateRangeField allowsEndpoint did not respect UnavailableRange-only config")
+	}
+	noErrors(t, h2)
+}

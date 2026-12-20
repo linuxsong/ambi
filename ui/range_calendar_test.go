@@ -865,3 +865,308 @@ func TestRangeCalendarHiddenAnchoredOverlayDoesNotStealEscape(t *testing.T) {
 	}
 	noErrors(t, h)
 }
+
+func TestRangeCalendarUnavailableRangeBinarySearchFullSpan(t *testing.T) {
+	first := DateOf(1, time.January, 1)
+	last := DateOf(lastDateYear, time.December, 31)
+
+	// Clear span takes exactly 1 call across 0001-01-01..9999-12-31 in both directions.
+	for _, tc := range []struct {
+		name           string
+		anchor, target Date
+	}{
+		{"forward", first, last},
+		{"backward", last, first},
+	} {
+		calls := 0
+		rc := RangeCalendar("rc", DateRange{}).UnavailableRange(func(DateRange) bool {
+			calls++
+			return false
+		})
+		limit, blocked := rc.contiguousRange(tc.anchor, tc.target)
+		// 1 call for selectable(anchor) (since Unavailable is nil) + 1 full-range check.
+		if blocked || limit != tc.target || calls != 2 {
+			t.Fatalf("%s clear full span: limit=%s blocked=%v calls=%d, want %s/false/2",
+				tc.name, limit, blocked, calls, tc.target)
+		}
+	}
+
+	// With Unavailable set for endpoints, clear full span uses strictly 1 UnavailableRange call.
+	rangeCalls := 0
+	rcWithDay := RangeCalendar("rc", DateRange{}).
+		Unavailable(func(Date) bool { return false }).
+		UnavailableRange(func(DateRange) bool {
+			rangeCalls++
+			return false
+		})
+	if limit, blocked := rcWithDay.contiguousRange(first, last); blocked || limit != last || rangeCalls != 1 {
+		t.Fatalf("clear full span with day predicate: limit=%s blocked=%v rangeCalls=%d, want %s/false/1",
+			limit, blocked, rangeCalls, last)
+	}
+
+	// Blocked dates across full 9,999-year span (forward and backward):
+	// bisect probes <= 22, total calls <= 23 (1 full check + <= 22 bisection probes), exact limit match.
+	blockCases := []struct {
+		name           string
+		anchor, target Date
+		blockedDay     Date
+		wantLimit      Date
+	}{
+		{"fwd_adjacent", first, last, first.AddDays(1), first},
+		{"fwd_day2", first, last, first.AddDays(2), first.AddDays(1)},
+		{"fwd_mid", first, last, DateOf(5000, time.June, 15), DateOf(5000, time.June, 14)},
+		{"fwd_400y", first, last, DateOf(401, time.January, 1), DateOf(400, time.December, 31)},
+		{"fwd_last_minus_1", first, last, last.AddDays(-1), last.AddDays(-2)},
+		{"fwd_last", first, last, last, last.AddDays(-1)},
+		{"bwd_adjacent", last, first, last.AddDays(-1), last},
+		{"bwd_mid", last, first, DateOf(5000, time.June, 15), DateOf(5000, time.June, 16)},
+		{"bwd_first_plus_1", last, first, first.AddDays(1), first.AddDays(2)},
+		{"bwd_first", last, first, first, first.AddDays(1)},
+	}
+	for _, tc := range blockCases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			rc := RangeCalendar("rc", DateRange{}).
+				Unavailable(func(d Date) bool { return d == tc.blockedDay }).
+				UnavailableRange(func(r DateRange) bool {
+					calls++
+					return r.Contains(tc.blockedDay)
+				})
+			limit, blocked := rc.contiguousRange(tc.anchor, tc.target)
+			if !blocked || limit != tc.wantLimit {
+				t.Fatalf("got (%s, %v), want (%s, true)", limit, blocked, tc.wantLimit)
+			}
+			// 1 initial full-range probe + at most 22 bisection probes.
+			if calls > 23 {
+				t.Fatalf("calls = %d, want <= 23 (1 initial + <= 22 bisection)", calls)
+			}
+		})
+	}
+
+	// MaxSpan + UnavailableRange preserves spanWarn preview when clear inside MaxSpan,
+	// clamps when blocked inside MaxSpan, and respects Min/Max clamping.
+	calls := 0
+	rcSpan := RangeCalendar("rc", DateRange{}).
+		Min(DateOf(2026, time.January, 1)).
+		Max(DateOf(2026, time.January, 20)).
+		MaxSpan(5).
+		Unavailable(func(d Date) bool { return d == DateOf(2026, time.January, 18) }).
+		UnavailableRange(func(r DateRange) bool {
+			calls++
+			return r.Contains(DateOf(2026, time.January, 18))
+		})
+	if limit, blocked := rcSpan.contiguousRange(DateOf(2026, time.January, 10), DateOf(2026, time.January, 19)); blocked || limit != DateOf(2026, time.January, 19) || calls != 1 {
+		t.Fatalf("MaxSpan clear inside span: limit=%s blocked=%v calls=%d", limit, blocked, calls)
+	}
+	if limit, blocked := rcSpan.contiguousRange(DateOf(2026, time.January, 10), DateOf(2026, time.January, 25)); !blocked || limit != DateOf(2026, time.January, 20) {
+		t.Fatalf("MaxSpan past Max clamp: limit=%s blocked=%v, want 2026-01-20/true", limit, blocked)
+	}
+	// MaxSpan with a block strictly inside the MaxSpan window bisects to the day before that block.
+	rcSpanBlock := RangeCalendar("rc", DateRange{}).
+		MaxSpan(5).
+		Unavailable(func(d Date) bool { return d == DateOf(2026, time.January, 12) }).
+		UnavailableRange(func(r DateRange) bool { return r.Contains(DateOf(2026, time.January, 12)) })
+	if limit, blocked := rcSpanBlock.contiguousRange(DateOf(2026, time.January, 10), DateOf(2026, time.January, 19)); !blocked || limit != DateOf(2026, time.January, 11) {
+		t.Fatalf("MaxSpan blocked inside window: limit=%s blocked=%v, want 2026-01-11/true", limit, blocked)
+	}
+	// MaxSpan(1) skips bisection and returns target unblocked for spanWarn preview.
+	rcSpan1 := RangeCalendar("rc", DateRange{}).
+		MaxSpan(1).
+		Unavailable(func(Date) bool { return false }).
+		UnavailableRange(func(DateRange) bool { t.Fatal("should not probe beyond MaxSpan(1)"); return false })
+	if limit, blocked := rcSpan1.contiguousRange(DateOf(2026, time.January, 10), DateOf(2026, time.January, 12)); blocked || limit != DateOf(2026, time.January, 12) {
+		t.Fatalf("MaxSpan(1) preview: limit=%s blocked=%v", limit, blocked)
+	}
+
+	// anchor == target is still rejected when UnavailableRange blocks [anchor, anchor] even if Unavailable missed it.
+	d0 := DateOf(2026, time.January, 10)
+	rcMismatch := RangeCalendar("rc", DateRange{}).
+		Unavailable(func(Date) bool { return false }).
+		UnavailableRange(func(r DateRange) bool { return r.Contains(d0) })
+	if limit, blocked := rcMismatch.contiguousRange(d0, d0); !blocked || limit != d0 {
+		t.Fatalf("same-day UnavailableRange block: limit=%s blocked=%v", limit, blocked)
+	}
+
+	// UnavailableRange alone also guards selectable() endpoints and yields to AllowNonContiguous(true).
+	rcOnly := RangeCalendar("rc", DateRange{}).UnavailableRange(func(r DateRange) bool { return r.Contains(d0) })
+	if rcOnly.selectable(d0) {
+		t.Fatal("UnavailableRange-only calendar should reject blocked endpoint in selectable()")
+	}
+	rcNC := RangeCalendar("rc", DateRange{}).
+		AllowNonContiguous(true).
+		Unavailable(func(d Date) bool { return d == DateOf(2026, time.January, 12) }).
+		UnavailableRange(func(r DateRange) bool { return r.Contains(DateOf(2026, time.January, 12)) })
+	if limit, blocked := rcNC.contiguousRange(d0, DateOf(2026, time.January, 15)); blocked || limit != DateOf(2026, time.January, 15) {
+		t.Fatalf("AllowNonContiguous with UnavailableRange: limit=%s blocked=%v", limit, blocked)
+	}
+}
+
+func TestRangeCalendarScanBoundsAndAnchorCache(t *testing.T) {
+	// 1. Explicit MaxSpan stops single-day scanning early.
+	calls := 0
+	anchor := DateOf(2026, time.January, 1)
+	far := DateOf(9999, time.December, 31)
+	rcMax := RangeCalendar("rc", DateRange{}).
+		MaxSpan(10).
+		Unavailable(func(Date) bool { calls++; return false })
+	limit, blocked := rcMax.contiguousRange(anchor, far)
+	if blocked || limit != far || calls > 10 {
+		t.Fatalf("MaxSpan early stop: limit=%s blocked=%v calls=%d, want %s/false/<=10", limit, blocked, calls, far)
+	}
+
+	// 2. Without MaxSpan/UnavailableRange: 15y, 200y, and 400y (146,097d) pass; 146,098d is capped and rejected.
+	start := DateOf(1800, time.January, 1)
+	capEnd := DateOf(2199, time.December, 31) // exact 146,097 inclusive days
+	overEnd := DateOf(2200, time.January, 1)  // exact 146,098 inclusive days
+	if got := DateRangeOf(start, capEnd).Days(); got != gregorianCycleDays {
+		t.Fatalf("fixture cap days = %d, want %d", got, gregorianCycleDays)
+	}
+	if got := DateRangeOf(start, overEnd).Days(); got != gregorianCycleDays+1 {
+		t.Fatalf("fixture over days = %d, want %d", got, gregorianCycleDays+1)
+	}
+	rcUnbounded := RangeCalendar("rc", DateRange{}).Unavailable(func(Date) bool { return false })
+	for _, end := range []Date{DateOf(1814, time.December, 31), DateOf(1999, time.December, 31), capEnd} {
+		if l, b := rcUnbounded.contiguousRange(start, end); b || l != end {
+			t.Fatalf("span %s..%s unexpectedly rejected: (%s, %v)", start, end, l, b)
+		}
+	}
+	if l, b := rcUnbounded.contiguousRange(start, overEnd); !b || l != capEnd {
+		t.Fatalf("cap+1 forward span: got (%s, %v), want (%s, true)", l, b, capEnd)
+	}
+	if l, b := rcUnbounded.contiguousRange(capEnd, start); b || l != start {
+		t.Fatalf("cap backward span: got (%s, %v), want (%s, false)", l, b, start)
+	}
+	if l, b := rcUnbounded.contiguousRange(overEnd, start); !b || l != start.stepDay(1) {
+		t.Fatalf("cap+1 backward span: got (%s, %v), want (%s, true)", l, b, start.stepDay(1))
+	}
+
+	// 3. Same-anchor directional cache: incremental extension, backward independence, O(1) beyond block/cap,
+	//    and invalidation on unblocked date or changed anchor/constraints.
+	blockedDay := DateOf(2026, time.January, 20)
+	dayBlocked := true
+	probeCalls := 0
+	rc := RangeCalendar("rc", DateRange{}).Unavailable(func(d Date) bool {
+		probeCalls++
+		return dayBlocked && d == blockedDay
+	})
+	a := DateOf(2026, time.January, 10)
+	var cache rangeScanCache
+	// Initial forward scan hits Jan 20 (11 calls including selectable(anchor)).
+	l, b, cache := rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 25), cache, true)
+	if !b || l != DateOf(2026, time.January, 19) {
+		t.Fatalf("initial cached scan = (%s, %v)", l, b)
+	}
+	// Hovering even farther forward only re-checks anchor + blockedAt (O(1), 2 calls total).
+	for _, target := range []Date{DateOf(2026, time.January, 26), DateOf(2026, time.February, 15), DateOf(2050, time.January, 1)} {
+		probeCalls = 0
+		l, b, cache = rc.contiguousRangeWithCache(a, target, cache, true)
+		if !b || l != DateOf(2026, time.January, 19) || probeCalls != 2 {
+			t.Fatalf("cached hover to %s = (%s, %v) calls=%d, want 2026-01-19/true/2", target, l, b, probeCalls)
+		}
+	}
+	// Hovering within proven range before block makes only anchor + blockedAt checks (0 scan steps).
+	probeCalls = 0
+	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 15), cache, true)
+	if b || l != DateOf(2026, time.January, 15) || probeCalls != 2 {
+		t.Fatalf("within reached range = (%s, %v) calls=%d", l, b, probeCalls)
+	}
+	// Backward direction stays independent.
+	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 5), cache, true)
+	if b || l != DateOf(2026, time.January, 5) {
+		t.Fatalf("backward scan = (%s, %v)", l, b)
+	}
+	// Unblocking blockedDay invalidates forward cache and succeeds.
+	dayBlocked = false
+	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 25), cache, true)
+	if b || l != DateOf(2026, time.January, 25) {
+		t.Fatalf("after unblock forward scan = (%s, %v)", l, b)
+	}
+	// Extending beyond reached scans only the new tail (5 days + 1 anchor check = 6 calls).
+	probeCalls = 0
+	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 30), cache, true)
+	if b || l != DateOf(2026, time.January, 30) || probeCalls != 6 {
+		t.Fatalf("incremental tail scan = (%s, %v) calls=%d, want 2026-01-30/false/6", l, b, probeCalls)
+	}
+	// Reaching 400-year cap caches capped=true; subsequent farther hovers only check anchor (1 call).
+	l, b, cache = rc.contiguousRangeWithCache(start, overEnd, cache, true)
+	if !b || l != capEnd {
+		t.Fatalf("initial cap hit = (%s, %v)", l, b)
+	}
+	probeCalls = 0
+	l, b, _ = rc.contiguousRangeWithCache(start, overEnd.AddDays(500), cache, true)
+	if !b || l != capEnd || probeCalls != 1 {
+		t.Fatalf("cached capped hover = (%s, %v) calls=%d, want %s/true/1", l, b, probeCalls, capEnd)
+	}
+
+	// 4. Headless hover test verifies multiple hovers past a block do not re-scan, and pickDay re-validates.
+	farBlock := DateOf(2026, time.May, 20)
+	farCalls := 0
+	blockMid := false
+	var committed DateRange
+	v := newView(func(*Cx) Element {
+		rc := RangeCalendar("rc", committed).
+			Locale(Locale{RegionalFormat: "en-US"}).
+			Min(DateOf(2026, time.January, 1)).Max(DateOf(2026, time.June, 30)).
+			Unavailable(func(d Date) bool {
+				if d.Month() >= time.March {
+					farCalls++
+				}
+				return d == farBlock || (blockMid && d == DateOf(2026, time.January, 18))
+			}).
+			OnChange(func(_ *Cx, r DateRange) { committed = r })
+		rc.initialDay = DateOf(2026, time.January, 15)
+		return rc
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 720, Height: 460, verifyIncremental: true})
+	defer h.Close()
+	must(t, h.Click("rc/grid/2026-01-15"))
+	// Advance view to May/June while keeping anchor = 2026-01-15.
+	for range 4 {
+		must(t, h.Click("rc/next"))
+	}
+	farCalls = 0
+	must(t, h.Hover("rc/grid/2026-05-25"))
+	firstHoverCalls := farCalls
+	farCalls = 0
+	must(t, h.Hover("rc/grid/2026-05-26"))
+	secondHoverCalls := farCalls
+	if firstHoverCalls <= 60 || secondHoverCalls >= firstHoverCalls {
+		t.Fatalf("expected hover cache to skip rescan: first=%d second=%d", firstHoverCalls, secondHoverCalls)
+	}
+	// Mutating an interior day to unavailable after cache fill still blocks pickDay commit.
+	update(h, v, func() { blockMid = true })
+	must(t, h.Click("rc/grid/2026-05-10"))
+	if !committed.IsZero() {
+		t.Fatalf("pickDay committed stale cached range across newly unavailable interior day: %v", committed)
+	}
+	// MaxSpan > 0 click rejects oversized spans in spanAllowed without scanning interior days.
+	clickScans := 0
+	rcClickMax := RangeCalendar("rc", DateRange{}).
+		MaxSpan(5).
+		Unavailable(func(Date) bool { clickScans++; return false })
+	var st elemState
+	st.comp = rangeCalendarState{anchor: DateOf(2026, time.January, 10)}
+	w := &windowRuntime{}
+	rcClickMax.pickDay(&Cx{w: w}, &st, "rc", DateOf(2026, time.January, 25))
+	if clickScans != 1 {
+		t.Fatalf("oversized MaxSpan pickDay scanned %d times, want 1 (endpoint only)", clickScans)
+	}
+	noErrors(t, h)
+}
+
+func TestRangeCalendarDefaultYearPickerBounds(t *testing.T) {
+	val := DateRangeOf(DateOf(2026, time.January, 10), DateOf(2026, time.January, 15))
+	st := rangeCalendarState{value: val, focusedDay: val.Start}
+	rc := RangeCalendar("rc", val)
+	if got := rc.years(st, val.Start); got.min != 1900 || got.max != 2100 || got.Len() != 201 {
+		t.Fatalf("default RangeCalendar years = %+v, want 1900..2100", got)
+	}
+	stAnchor := rangeCalendarState{value: val, anchor: DateOf(1820, time.March, 1), focusedDay: val.Start}
+	if got := rc.years(stAnchor, DateOf(2130, time.March, 1)); got.min != 1820 || got.max != 2130 {
+		t.Fatalf("expanded RangeCalendar years = %+v, want 1820..2130", got)
+	}
+	rcBounded := RangeCalendar("rc", val).Min(DateOf(2020, time.January, 1)).Max(DateOf(2030, time.December, 31))
+	if got := rcBounded.years(stAnchor, DateOf(2130, time.March, 1)); got.min != 2020 || got.max != 2030 {
+		t.Fatalf("explicit RangeCalendar years = %+v, want 2020..2030", got)
+	}
+}

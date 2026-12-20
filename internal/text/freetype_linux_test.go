@@ -32,9 +32,17 @@ import (
 func requireFreeTypeEnabled(t *testing.T) {
 	t.Helper()
 	t.Setenv(textEngineEnv, "")
-	if !freeTypeAvailable() {
+	if freeTypeAvailable() {
+		return
+	}
+	if os.Getenv("AMBI_REQUIRE_FREETYPE") == "1" {
 		t.Fatalf("expected %s to load and pass ABI probe: %v", ftLibName, ftErr)
 	}
+	if lib, err := purego.Dlopen(ftLibName, purego.RTLD_LAZY|purego.RTLD_LOCAL); err == nil && lib != 0 {
+		_ = purego.Dlclose(lib)
+		t.Fatalf("%s is present but failed symbol resolution or ABI probe: %v", ftLibName, ftErr)
+	}
+	t.Skipf("%s not installed: %v", ftLibName, ftErr)
 }
 
 func writeTempFontFile(t *testing.T, name string, data []byte) string {
@@ -97,9 +105,7 @@ func shapeFTTestFont(ft *font.Font, sample string) ([]harfbuzz.GlyphInfo, []harf
 	return buf.Info, buf.Pos
 }
 
-func TestFreeTypeABISentinelAndFallback(t *testing.T) {
-	requireFreeTypeEnabled(t)
-
+func TestFreeTypeMissingLibraryAndFallback(t *testing.T) {
 	// Missing library path fails cleanly without panicking or mutating globals.
 	if _, _, err := loadFreeTypeFrom("/nonexistent/libfreetype.so.999"); err == nil {
 		t.Fatal("expected loadFreeTypeFrom to fail on nonexistent library path")
@@ -109,6 +115,33 @@ func TestFreeTypeABISentinelAndFallback(t *testing.T) {
 	if _, _, err := loadFreeTypeFrom("libc.so.6"); err == nil || !strings.Contains(err.Error(), "FT_Init_FreeType") {
 		t.Fatalf("loadFreeTypeFrom(libc.so.6) = %v, want missing FT_Init_FreeType symbol error", err)
 	}
+
+	// Default FontSystem + GlyphRasterizer work seamlessly whether libfreetype.so.6 is present or absent.
+	t.Setenv(textEngineEnv, "")
+	fs, err := NewFontSystem(Options{System: true})
+	if err != nil {
+		t.Fatalf("NewFontSystem failed: %v", err)
+	}
+	defer fs.Close()
+	rast := fs.NewGlyphRasterizer()
+	defer rast.Close()
+
+	p := fs.Layout("Hello", Style{Size: 16}, LayoutOptions{})
+	if len(p.Lines) != 1 || len(p.Lines[0].Glyphs) == 0 {
+		t.Fatalf("unexpected layout result: %+v", p)
+	}
+	g := p.Lines[0].Glyphs[0]
+	mask, _, _, ok := rast.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size})
+	if !ok || mask == nil || mask.Bounds().Empty() {
+		t.Fatalf("fallback rasterization failed: ok=%v mask=%v", ok, mask)
+	}
+	if _, total := ftMaskCentroidXAndCoverage(mask, 0); total <= 0 {
+		t.Fatal("fallback rasterization produced an empty mask")
+	}
+}
+
+func TestFreeTypeABISentinelAndFallback(t *testing.T) {
+	requireFreeTypeEnabled(t)
 
 	// Re-run ABI sentinel probe directly against the loaded library.
 	fns, lib, err := loadFreeTypeFrom(ftLibName)

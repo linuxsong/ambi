@@ -1205,22 +1205,29 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
 				}
 				var refB Ref
+				attachRefB := false
 				var sizerW float32 = 40
 				failPass1 := false
 				moveAgainInPass1 := false
 				interPassRan := false
+				sawBuildFocusB := false
 
 				root := newView(func(cx *Cx) Element {
 					sizer := Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
 						if sz.Width == 80 && !interPassRan {
 							interPassRan = true
+							sawBuildFocusB = cx.w.focus == "root/b"
 							cx.Focus("root/c")
 						}
 					})
+					b := Div().ID("b").Size(30).Focusable()
+					if attachRefB {
+						b.Ref(&refB)
+					}
 					d := Div().ID("root").Column().Size(240).Child(
 						sizer,
 						Div().ID("a").Size(30).Focusable(),
-						Div().ID("b").Size(30).Focusable().Ref(&refB),
+						b,
 						Div().ID("c").Size(30).Focusable().Background(base).
 							FocusStyle(func(s *Style) { s.Background(foc) }),
 						Div().ID("d").Size(30).Focusable(),
@@ -1242,18 +1249,27 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 				h.Focus("root/a")
 				noErrors(t, h)
 
-				// Pass 0 moves focus in build via refB -> root/b; OnSizeChange legitimately
-				// calls cx.Focus("root/c"); Pass 1 mutates focus to root/d then fails.
-				// Rollback must restore to the inter-pass baseline root/c (not root/a or root/d).
+				// Pass 0 attaches refB and moves focus in build -> root/b; OnSizeChange
+				// legitimately calls cx.Focus("root/c"); Pass 1 mutates focus to root/d
+				// then fails. Rollback must restore to the inter-pass baseline root/c.
+				var focusBeforeBuild string
 				h.do(func() {
+					refB.Focus(&Cx{w: h.w, view: root})
+					focusBeforeBuild = h.w.focus
+					attachRefB = true
 					sizerW = 80
 					failPass1 = true
 					moveAgainInPass1 = true
 					h.w.invalidate(root)
-					refB.Focus(&Cx{w: h.w, view: root})
 				})
+				if focusBeforeBuild != "root/a" {
+					t.Fatalf("unattached refB.Focus moved focus synchronously before build: got %q, want root/a", focusBeforeBuild)
+				}
 				if !interPassRan {
 					t.Fatal("inter-pass cx.Focus did not run")
+				}
+				if !sawBuildFocusB {
+					t.Fatal("Pass 0 build-time attachRef did not move focus to root/b before OnSizeChange")
 				}
 				if len(h.Errors()) == 0 {
 					t.Fatal("expected Pass 1 build error")
@@ -1509,13 +1525,14 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 						t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
 					}
 					var b2Ref Ref
-					showB2 := false
+					attachB2Ref := false
 					failBuild := false
 					root := newView(func(cx *Cx) Element {
-						tb := Toolbar("tb").Width(240).Child(Button("b1", "One"))
-						if showB2 {
-							tb.Child(Button("b2", "Two").Ref(&b2Ref))
+						b2 := Button("b2", "Two")
+						if attachB2Ref {
+							b2.Ref(&b2Ref)
 						}
+						tb := Toolbar("tb").Width(240).Child(Button("b1", "One"), b2)
 						d := Div().ID("root").Column().Size(320).Child(tb)
 						if failBuild {
 							d.Child(Div().ID("tb"))
@@ -1528,12 +1545,19 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 					h.Focus("root/tb/b1")
 					noErrors(t, h)
 
+					var tbBeforeBuild string
 					h.do(func() {
+						tbBeforeBuild = h.w.toolbarFocus["root/tb"]
+						// b2 is already in w.presented, but b2Ref is unattached in Frame 0
+						// so Focus queues refAsk.focus and executes during build.
 						b2Ref.Focus(&Cx{w: h.w, view: root})
-						showB2 = true
+						attachB2Ref = true
 						failBuild = true
 						h.w.invalidate(root)
 					})
+					if tbBeforeBuild != "root/tb/b1" {
+						t.Fatalf("toolbarFocus before failed build = %q, want root/tb/b1", tbBeforeBuild)
+					}
 					if len(h.Errors()) == 0 {
 						t.Fatal("expected build error on failed toolbar focus build")
 					}
@@ -1779,27 +1803,33 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 									FocusStyle(func(s *Style) { s.Background(foc) }),
 							)
 						})
-						faultView := newView(func(cx *Cx) Element {
-							if failPass1 && interPassRan {
-								failPass1 = false
-								panic("fail pass 1 after inter-pass handoff")
+						// Use an Observed view with zero inter-pass invalidations so
+						// needsAfterFail relies strictly on noteCandidateFocusMutation's
+						// notePairedMarkDirty(); attach the failing paint Canvas only on
+						// the candidate build so Frame 0 remains color-safe for tryPaintFrame.
+						sizerView := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+							d := Div().ID("sizerWrap").Column().Child(
+								Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+									if sz.Width == 80 && !interPassRan {
+										interPassRan = true
+										tc.interPass(cx)
+									}
+								}),
+							)
+							if failPass1 {
+								d.Child(Canvas(func(*Painter) {
+									if failPass1 && interPassRan {
+										failPass1 = false
+										panic("fail pass 1 after inter-pass handoff")
+									}
+								}).ID("fault").Size(10))
 							}
-							return Div().ID("fault").Size(10)
-						})
-						sizerView := newView(func(cx *Cx) Element {
-							return Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
-								if sz.Width == 80 && !interPassRan {
-									interPassRan = true
-									tc.interPass(cx)
-									cx.w.invalidate(faultView)
-								}
-							})
-						})
+							return d
+						})}
 						root := newView(func(cx *Cx) Element {
 							return Div().ID("root").Column().Size(240).Child(
 								Embed(sizerView),
 								Embed(boxesView),
-								Embed(faultView),
 							)
 						})
 						h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 240, verifyIncremental: verify})
@@ -1835,7 +1865,6 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 							if !verify {
 								h.w.views[sizerView].dirty = false
 								h.w.views[boxesView].dirty = false
-								h.w.views[faultView].dirty = false
 								h.w.repaintBlocked = false
 								h.w.focusAsked = ""
 								h.w.revealFocus = false
@@ -1887,11 +1916,14 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 							t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
 						}
 						var out1Ref Ref
+						attachOut1Ref := false
 						var sizerW float32 = 40
 						popupOpen := true
 						dismissCount := 0
 						interPassRan := false
 						triggerFail := false
+						sawBuildFocusOut1 := false
+						sawCleanDismissed := false
 
 						faultView := newView(func(cx *Cx) Element {
 							if triggerFail && interPassRan {
@@ -1904,6 +1936,8 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 							return Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
 								if sz.Width == 80 && !interPassRan {
 									interPassRan = true
+									sawBuildFocusOut1 = cx.w.focus == "root/out1"
+									sawCleanDismissed = cx.w.dismissedIn != cx.w.presented || len(cx.w.dismissed) == 0
 									cx.Focus("root/out2")
 									if triggerFail {
 										cx.w.invalidate(faultView)
@@ -1912,9 +1946,13 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 							})
 						})
 						root := newView(func(cx *Cx) Element {
+							out1 := Div().ID("out1").Size(30).Focusable()
+							if attachOut1Ref {
+								out1.Ref(&out1Ref)
+							}
 							d := Div().ID("root").Column().Size(260).Child(
 								Embed(sizerView),
-								Div().ID("out1").Size(30).Focusable().Ref(&out1Ref),
+								out1,
 								Div().ID("out2").Size(30).Focusable(),
 								Embed(faultView),
 							)
@@ -1939,17 +1977,31 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 						h.Focus("root/anchor/popup-body/pbtn")
 						noErrors(t, h)
 
+						var dismissAfterQueue int
 						h.do(func() {
+							// out1Ref is not attached in Frame 0, so Focus queues refAsk.focus
+							// without dismissing the popup synchronously before the build.
+							out1Ref.Focus(&Cx{w: h.w, view: root})
+							dismissAfterQueue = dismissCount
+							attachOut1Ref = true
 							sizerW = 80
 							triggerFail = failPass1
 							h.w.invalidate(root)
 							h.w.invalidate(sizerView)
-							out1Ref.Focus(&Cx{w: h.w, view: root})
 						})
 						h.Settle()
 
+						if dismissAfterQueue != 0 {
+							t.Fatalf("unattached out1Ref.Focus dismissed popup synchronously: count=%d", dismissAfterQueue)
+						}
 						if !interPassRan {
 							t.Fatal("inter-pass OnSizeChange did not run")
+						}
+						if !sawBuildFocusOut1 {
+							t.Fatal("build-time attachRef did not move focus to root/out1 before OnSizeChange")
+						}
+						if !sawCleanDismissed {
+							t.Fatal("build-time enqueueOrRunDismiss polluted committed w.dismissed before OnSizeChange")
 						}
 						if failPass1 {
 							if len(h.Errors()) == 0 {

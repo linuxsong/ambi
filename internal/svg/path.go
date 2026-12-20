@@ -749,6 +749,12 @@ func appendArcCubic(g *geometry, x1, y1, rx, ry, xAxisRot float64, largeArc, swe
 	if !sweep {
 		dTheta = -dTheta
 	}
+	// When a minor arc's radius precision dwarfs both 1 px and the half-chord,
+	// emit a straight segment so cos/sin rounding is not amplified by r.
+	if !largeArc && max(rx, ry)*1e-12 > max(1.0, math.Hypot(dx2, dy2)) {
+		g.lineTo(x2, y2)
+		return
+	}
 
 	segs := max(1, min(4, int(math.Ceil(math.Abs(dTheta)/(math.Pi*0.5)))))
 	step := dTheta / float64(segs)

@@ -604,6 +604,9 @@ func (l Layer) composited(lt *LayerTransform) Rect {
 		return Rect{}
 	}
 	if !l.Transformed() {
+		if !rectFinite(b) {
+			return Rect{}
+		}
 		return b
 	}
 	x0, y0 := float32(math.Inf(1)), float32(math.Inf(1))

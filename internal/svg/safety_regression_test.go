@@ -74,7 +74,8 @@ func TestTemplateOffscreenBudgetAndTiling(t *testing.T) {
 	if statsFull.budgetExceeded {
 		t.Fatal("tiled deep nesting template exceeded default 64 MiB budget")
 	}
-	maxExpectedPeak := fullDepth * offscreenTileSize * offscreenTileSize
+	// Shared clipPath mask adds at most one tile-sized alpha buffer alongside fullDepth offscreen layers.
+	maxExpectedPeak := (fullDepth + 1) * offscreenTileSize * offscreenTileSize
 	if statsFull.peakOffscreen <= 0 || statsFull.peakOffscreen > maxExpectedPeak {
 		t.Fatalf("tiled template peakOffscreen = %d, want in (0, %d]", statsFull.peakOffscreen, maxExpectedPeak)
 	}
@@ -105,12 +106,56 @@ func TestTemplateOffscreenBudgetAndTiling(t *testing.T) {
 		t.Fatalf("unexpected tight-budget template stats: nil=%v stats=%+v", mCap == nil, statsCap)
 	}
 
-	// 4. shouldTileOffscreen division check avoids int64 overflow at extreme depths.
-	if !shouldTileOffscreen(math.MaxInt32, 8192, 8192, 4, defaultMaxOffscreenBytes) {
-		t.Fatal("expected shouldTileOffscreen=true for extreme depth on 8192x8192 canvas")
+	// 4. shouldTileOffscreenBytes division check avoids int64 overflow at extreme estimates.
+	if !shouldTileOffscreenBytes(math.MaxInt64, 8192, 8192, defaultMaxOffscreenBytes) {
+		t.Fatal("expected shouldTileOffscreenBytes=true for extreme bytes/pixel on 8192x8192 canvas")
 	}
-	if shouldTileOffscreen(100, 512, 512, 1, defaultMaxOffscreenBytes) {
-		t.Fatal("expected shouldTileOffscreen=false when canvas fits within a single tile")
+	if shouldTileOffscreenBytes(100, 512, 512, defaultMaxOffscreenBytes) {
+		t.Fatal("expected shouldTileOffscreenBytes=false when canvas fits within a single tile")
+	}
+
+	// 5. Deep nested <clipPath> DAG on a 4096x4096 canvas (29 layers under default
+	// Parse depth limit, and 31 layers under relaxed MaxDepth) engages tiling and
+	// stays strictly within the 64 MiB shared offscreen budget (including clip masks).
+	for _, tc := range []struct {
+		name   string
+		layers int
+		opts   Options
+	}{
+		{"default_max_depth_29", 29, Options{}},
+		{"relaxed_max_depth_31", 31, Options{MaxDepth: 64}},
+	} {
+		var clipNest strings.Builder
+		clipNest.WriteString(`<svg viewBox="0 0 4096 4096"><defs>`)
+		clipNest.WriteString(`<clipPath id="cp0"><rect x="100" y="100" width="3896" height="3896"/></clipPath>`)
+		for i := 1; i < tc.layers; i++ {
+			fmt.Fprintf(&clipNest, `<clipPath id="cp%d" clip-path="url(#cp%d)"><rect x="100" y="100" width="3896" height="3896"/></clipPath>`, i, i-1)
+		}
+		fmt.Fprintf(&clipNest, `</defs><rect x="0" y="0" width="4096" height="4096" fill="#000" clip-path="url(#cp%d)"/></svg>`, tc.layers-1)
+		var vClip *Vector
+		var parseErr error
+		if tc.opts == (Options{}) {
+			vClip, parseErr = Parse([]byte(clipNest.String()))
+		} else {
+			vClip, parseErr = ParseWithOptions([]byte(clipNest.String()), tc.opts)
+		}
+		if parseErr != nil {
+			t.Fatalf("%s Parse clipNest failed: %v", tc.name, parseErr)
+		}
+		tmpl, tmplStats := vClip.rasterizeTemplateRegionWithStats(4096, 4096, false, image.Rect(0, 0, 4096, 4096), defaultMaxOffscreenBytes)
+		if tmpl == nil || !tmplStats.tiled || tmplStats.budgetExceeded || tmplStats.peakOffscreen > defaultMaxOffscreenBytes {
+			t.Fatalf("%s template stats unexpected: nil=%v stats=%+v", tc.name, tmpl == nil, tmplStats)
+		}
+		if tmpl.AlphaAt(200, 200).A != 255 || tmpl.AlphaAt(10, 10).A != 0 {
+			t.Fatalf("%s template pixels wrong: in=%d out=%d", tc.name, tmpl.AlphaAt(200, 200).A, tmpl.AlphaAt(10, 10).A)
+		}
+		rgba, rgbaStats := vClip.rasterizeRGBARegionWithStats(4096, 4096, false, vClip.root.children[0].leaf.fillSpec.color, image.Rect(0, 0, 4096, 4096), defaultMaxOffscreenBytes)
+		if rgba == nil || !rgbaStats.tiled || rgbaStats.budgetExceeded || rgbaStats.peakOffscreen > defaultMaxOffscreenBytes {
+			t.Fatalf("%s rgba stats unexpected: nil=%v stats=%+v", tc.name, rgba == nil, rgbaStats)
+		}
+		if rgba.RGBAAt(200, 200).A != 255 || rgba.RGBAAt(10, 10).A != 0 {
+			t.Fatalf("%s rgba pixels wrong: in=%+v out=%+v", tc.name, rgba.RGBAAt(200, 200), rgba.RGBAAt(10, 10))
+		}
 	}
 }
 
@@ -205,6 +250,31 @@ func TestCSSDeclarationCollapseAndSelectorMerge(t *testing.T) {
 	if img.RGBAAt(2, 2).G != 255 || img.RGBAAt(2, 2).R != 0 {
 		t.Fatalf("expected inline collapsed fill #00ff00, got %+v", img.RGBAAt(2, 2))
 	}
+
+	// 5. Large unique class lists reuse a single classSet for both bucket dedup and O(1) matching.
+	var bigRules strings.Builder
+	var bigClassList strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&bigClassList, "c%d ", i)
+		fmt.Fprintf(&bigRules, ".c%d.c%d { fill: #%06x; }\n", i, (i+1)%200, 0x001100+i)
+	}
+	parsedBig, _, err := parseStyleSheet(bigRules.String(), 0)
+	if err != nil {
+		t.Fatalf("parse bigRules failed: %v", err)
+	}
+	bigIdx := buildCSSIndex(parsedBig)
+	bigStart := time.Now()
+	classStr := bigClassList.String()
+	for range 200 {
+		a := make(map[string]string)
+		bigIdx.apply(a, "rect", "", classStr)
+		if a["fill"] != "#0011c7" {
+			t.Fatalf("big classList cascade fill = %q, want #0011c7", a["fill"])
+		}
+	}
+	if time.Since(bigStart) > time.Second {
+		t.Fatalf("big classList apply took %v, expected linear O(1) set lookup", time.Since(bigStart))
+	}
 }
 
 func TestAppendArcCubicLargeRadiusAndDegenerate(t *testing.T) {
@@ -241,6 +311,9 @@ func TestAppendArcCubicLargeRadiusAndDegenerate(t *testing.T) {
 				if !finite64(v) {
 					t.Fatalf("arg[%d] is non-finite: %v (args=%v)", i, v, g.args)
 				}
+			}
+			if tc.name == "huge_radii_small_chord" && (len(g.ops) != 2 || g.ops[1] != opLine || g.args[2] != 10 || g.args[3] != 0) {
+				t.Fatalf("expected minor huge-radius small-chord arc to degrade cleanly to lineTo(10,0), got ops=%v args=%v", g.ops, g.args)
 			}
 		})
 	}

@@ -37,7 +37,10 @@ func TestSceneNonFiniteRectImageAndLayerBoundaries(t *testing.T) {
 		t.Fatalf("expected NaN image/opacity dropped, got %d images", len(sc.Images))
 	}
 
-	// Transformed Layer.composited and Layer.visible drop empty or overflowing bounds.
+	// Transformed and untransformed Layer.composited and Layer.visible drop empty or overflowing bounds.
+	if got := (Layer{Opacity: 1, Scale: 1, Bounds: Rect{X: inf, Y: 0, W: 10, H: 10}}).composited(nil); got != (Rect{}) {
+		t.Fatalf("untransformed Inf bounds Layer.composited = %+v, want zero Rect", got)
+	}
 	if got := (Layer{Opacity: 1, Scale: 1, Rotation: 0.5, Bounds: Rect{W: nan, H: 10}}).composited(nil); got != (Rect{}) {
 		t.Fatalf("NaN bounds Layer.composited = %+v, want zero Rect", got)
 	}
@@ -87,6 +90,9 @@ func TestLayerTransformNonFiniteBoundaries(t *testing.T) {
 	ltInf := LayerTransform{H: [9]float32{inf32, 0, 0, 0, 1, 0, 0, 0, 1}}
 	if got := ltInf.ProjectRect(Point{}, Rect{X: 0, Y: 0, W: 10, H: 10}); got != (Rect{}) {
 		t.Fatalf("Inf LayerTransform.ProjectRect = %+v, want zero Rect", got)
+	}
+	if _, ok := ltInf.Map(Point{}, Point{X: 5, Y: 5}); ok {
+		t.Fatal("expected Inf LayerTransform.Map ok=false")
 	}
 
 	if _, ok := invert3([9]float64{1e-308, 0, 0, 0, 1e-308, 0, 0, 0, 1e-308}); ok {

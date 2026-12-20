@@ -74,9 +74,22 @@ func (t *LayerTransform) Hidden() bool {
 	return t.Degenerate || (t.BackfaceHidden && !t.FrontFacing)
 }
 
+// hFinite reports whether all entries of t.H are finite float32 values.
+func (t *LayerTransform) hFinite() bool {
+	for _, v := range t.H {
+		if !finite32(v) {
+			return false
+		}
+	}
+	return true
+}
+
 // Map returns where a layer with transform t and the given origin
 // composites content point p, and false when p is behind the near plane.
 func (t *LayerTransform) Map(origin, p Point) (Point, bool) {
+	if !t.hFinite() {
+		return Point{}, false
+	}
 	h := t.h64()
 	dx, dy := float64(p.X)-float64(origin.X), float64(p.Y)-float64(origin.Y)
 	x, y, w := h[0]*dx+h[1]*dy+h[2], h[3]*dx+h[4]*dy+h[5], h[6]*dx+h[7]*dy+h[8]
@@ -116,10 +129,8 @@ func (t *LayerTransform) Unmap(origin, q Point) (Point, bool) {
 // in front of the near plane, projected. It is empty when no part of r is
 // in front, and its coordinates are finite.
 func (t *LayerTransform) ProjectRect(origin Point, r Rect) Rect {
-	for _, v := range t.H {
-		if !finite32(v) {
-			return Rect{}
-		}
+	if !t.hFinite() {
+		return Rect{}
 	}
 	h := t.h64()
 	var pg polygon

@@ -98,6 +98,14 @@ func TestBoxClipAndCrossNonFiniteAndExtreme(t *testing.T) {
 	if sum == 0 || math.Abs(rowDiff[0]) < 0.4 {
 		t.Fatalf("expected meaningful finite derivative for extreme diagonal, got %v", rowDiff)
 	}
+	// Extreme dy over tiny span must not overflow signedDy/span into +Inf/NaN.
+	clear(rowDiff)
+	addAnalyticSpanEdge(rowDiff, 4, 1e308, 1, 1+1e-10, 1)
+	for i, v := range rowDiff {
+		if !finite(v) {
+			t.Fatalf("tiny-span extreme dy produced non-finite rowDiff[%d]=%v", i, v)
+		}
+	}
 }
 
 func TestCoverageUnionLargeOriginAndTrim(t *testing.T) {
@@ -135,6 +143,43 @@ func TestCoverageUnionLargeOriginAndTrim(t *testing.T) {
 	sSlope.add(Pt{-1e308, 0}, Pt{1e308, 2}, Pt{1e308, 4}, Pt{-1e308, 4})
 	if ms := CoverageUnion(sSlope, image.Rect(0, 0, 4, 4)); ms == nil || ms.AlphaAt(2, 3).A != 255 {
 		t.Fatalf("expected filled bottom row on extreme-slope polygon, got %v", ms)
+	}
+
+	// Vertical span overflow (by-ay == +Inf while bx-ax is finite) must still trigger
+	// badSlope -> interpClamped so x=2 splits left half (0) from right half (255).
+	sVert := &Shape{}
+	sVert.add(Pt{0, -1e308}, Pt{4, 1e308}, Pt{10, 1e308}, Pt{10, -1e308})
+	mv := CoverageUnion(sVert, image.Rect(0, 0, 4, 4))
+	if mv == nil {
+		t.Fatal("vertical overflow CoverageUnion returned nil")
+	}
+	for y := range 4 {
+		if mv.AlphaAt(0, y).A != 0 || mv.AlphaAt(1, y).A != 0 || mv.AlphaAt(2, y).A != 255 || mv.AlphaAt(3, y).A != 255 {
+			t.Fatalf("row %d vertical overflow coverage = [%d %d %d %d], want [0 0 255 255]",
+				y, mv.AlphaAt(0, y).A, mv.AlphaAt(1, y).A, mv.AlphaAt(2, y).A, mv.AlphaAt(3, y).A)
+		}
+	}
+
+	// Valid large region (7000x7000) must not overshoot pool caps via 25% growth.
+	var scLarge unionScratch
+	sLarge := &Shape{}
+	sLarge.add(Pt{0, 0}, Pt{10, 0}, Pt{10, 10}, Pt{0, 10})
+	pixLarge := make([]byte, 7000*7000)
+	scLarge.fill(pixLarge[:7000*7000], sLarge, 0, 0, 7000, 7000)
+	startsPtr := &scLarge.starts[0]
+	rowDiffPtr := &scLarge.rowDiff[0]
+	startsCap, rowDiffCap := cap(scLarge.starts), cap(scLarge.rowDiff)
+	if startsCap > maxPooledUnionStarts || rowDiffCap > maxPooledUnionRowDiff {
+		t.Fatalf("7000x7000 growBounded overshot pool caps: starts=%d (cap %d) rowDiff=%d (cap %d)",
+			startsCap, maxPooledUnionStarts, rowDiffCap, maxPooledUnionRowDiff)
+	}
+	scLarge.trim()
+	if scLarge.starts == nil || scLarge.rowDiff == nil {
+		t.Fatal("7000x7000 valid region buffers were dropped by trim()")
+	}
+	scLarge.fill(pixLarge[:7000*7000], sLarge, 0, 0, 7000, 7000)
+	if &scLarge.starts[0] != startsPtr || &scLarge.rowDiff[0] != rowDiffPtr {
+		t.Fatal("7000x7000 second fill did not reuse pooled starts/rowDiff backing arrays")
 	}
 
 	// unionScratch.trim boundary tests: exact cap retained, cap+1 dropped.
@@ -183,6 +228,10 @@ func TestOperationBoundsOverflowAndNilPath(t *testing.T) {
 
 	// Operation.Bounds rejects non-finite arc center/radius on uncached and cold-cached paths.
 	var pArc Path
+	pArc.MoveTo(0, 0)
+	for i := range DefaultDerivedMinVerbs() {
+		pArc.LineTo(float32(i+1), 0)
+	}
 	pArc.Arc(nan32, 0, 10, 0, math.Pi)
 	cache := NewPathDerivedCache()
 	opUncached := Operation{Path: &pArc, Transform: Transform{Scale: 1}}
@@ -192,6 +241,26 @@ func TestOperationBoundsOverflowAndNilPath(t *testing.T) {
 	opCached := Operation{Path: &pArc, Transform: Transform{Scale: 1}, DerivedCache: cache, PathID: 1}
 	if _, _, ok := opCached.Bounds(); ok {
 		t.Fatal("expected NaN arc cold-cached Bounds ok=false")
+	}
+	if cache.Stats().BoundsMisses != 1 {
+		t.Fatalf("expected cold-cached NaN arc to hit boundsColdAndCache (BoundsMisses=1), got %d", cache.Stats().BoundsMisses)
+	}
+
+	// Warm cache hit followed by extreme stroke expansion fails through expandAndClipBounds.
+	var pLong Path
+	pLong.MoveTo(0, 0)
+	for i := range DefaultDerivedMinVerbs() {
+		pLong.LineTo(float32(i+1), 1)
+	}
+	opWarm := Operation{Path: &pLong, Transform: Transform{Scale: 1}, DerivedCache: cache, PathID: 2}
+	if _, _, ok := opWarm.Bounds(); !ok {
+		t.Fatal("expected warm path Bounds ok=true")
+	}
+	opWarm.Stroke = &StrokeStyle{Width: 1e18, Join: JoinBevel}
+	opWarm.StrokeInUserSpace = true
+	opWarm.Transform = AffineTransform(1e300, 0, 0, 1e300, 0, 0)
+	if _, _, ok := opWarm.Bounds(); ok {
+		t.Fatal("expected overflowed cached stroke Bounds ok=false")
 	}
 
 	// Overflowed StrokeInUserSpace outset is rejected through expandAndClipBounds.

@@ -555,22 +555,23 @@ func parseLocalHashRef(raw string) (string, bool, error) {
 	return id, true, nil
 }
 
-func (sel cssSelector) matches(tag, id string, classes []string) bool {
+func (sel cssSelector) matches(tag, id string, classes []string, classSet map[string]struct{}) bool {
 	if sel.tag != "" && sel.tag != tag {
 		return false
 	}
 	if sel.id != "" && sel.id != id {
 		return false
 	}
-	for _, want := range sel.classes {
-		found := false
-		for _, got := range classes {
-			if got == want {
-				found = true
-				break
+	if classSet != nil {
+		for _, want := range sel.classes {
+			if _, ok := classSet[want]; !ok {
+				return false
 			}
 		}
-		if !found {
+		return true
+	}
+	for _, want := range sel.classes {
+		if !slices.Contains(classes, want) {
 			return false
 		}
 	}
@@ -706,62 +707,72 @@ var cssPropNames = [numCSSProps]string{
 	"display", "visibility", "color", "clip-path", "clip-rule", "overflow",
 }
 
+func (idx *cssIndex) visitBucket(
+	bucket []int, tag, id string, classes []string, classSet map[string]struct{},
+	resolved *[numCSSProps]cssResolvedProp,
+) bool {
+	matched := false
+	for _, ruleIdx := range bucket {
+		mr := &idx.rules[ruleIdx]
+		if !mr.sel.matches(tag, id, classes, classSet) {
+			continue
+		}
+		matched = true
+		for pid := range numCSSProps {
+			dv := mr.props[pid]
+			if !dv.set {
+				continue
+			}
+			rp := &resolved[pid]
+			if dv.important {
+				if !rp.hasImp || beatsCSSDecl(mr.sel.spec, dv.order, rp.impSpec, rp.impOrder) {
+					rp.impVal, rp.impSpec, rp.impOrder, rp.hasImp = dv.val, mr.sel.spec, dv.order, true
+				}
+				continue
+			}
+			if !rp.hasNormal || beatsCSSDecl(mr.sel.spec, dv.order, rp.normalSpec, rp.normalOrder) {
+				rp.normalVal, rp.normalSpec, rp.normalOrder, rp.hasNormal = dv.val, mr.sel.spec, dv.order, true
+			}
+		}
+	}
+	return matched
+}
+
 func (idx *cssIndex) apply(attrs map[string]string, tag, id, classAttr string) map[string]bool {
 	if idx == nil {
 		return nil
 	}
 	var classes []string
+	var classSet map[string]struct{}
 	if classAttr != "" {
 		classes = strings.Fields(classAttr)
+		if len(classes) > 16 {
+			classSet = make(map[string]struct{}, len(classes))
+			for _, cls := range classes {
+				classSet[cls] = struct{}{}
+			}
+		}
 	}
 	var resolved [numCSSProps]cssResolvedProp
 	anyMatched := false
-	visit := func(bucket []int) {
-		for _, ruleIdx := range bucket {
-			mr := &idx.rules[ruleIdx]
-			if !mr.sel.matches(tag, id, classes) {
-				continue
-			}
-			anyMatched = true
-			for pid := range numCSSProps {
-				dv := mr.props[pid]
-				if !dv.set {
-					continue
-				}
-				rp := &resolved[pid]
-				if dv.important {
-					if !rp.hasImp || beatsCSSDecl(mr.sel.spec, dv.order, rp.impSpec, rp.impOrder) {
-						rp.impVal, rp.impSpec, rp.impOrder, rp.hasImp = dv.val, mr.sel.spec, dv.order, true
-					}
-					continue
-				}
-				if !rp.hasNormal || beatsCSSDecl(mr.sel.spec, dv.order, rp.normalSpec, rp.normalOrder) {
-					rp.normalVal, rp.normalSpec, rp.normalOrder, rp.hasNormal = dv.val, mr.sel.spec, dv.order, true
-				}
-			}
-		}
-	}
 	if tag != "" {
-		visit(idx.byTag[tag])
+		anyMatched = idx.visitBucket(idx.byTag[tag], tag, id, classes, classSet, &resolved) || anyMatched
 	}
 	if id != "" {
-		visit(idx.byID[id])
+		anyMatched = idx.visitBucket(idx.byID[id], tag, id, classes, classSet, &resolved) || anyMatched
 	}
 	if len(classes) > 0 && len(idx.byClass) > 0 {
-		var seenSet map[string]struct{}
-		if len(classes) > 16 {
-			seenSet = make(map[string]struct{}, len(classes))
-		}
-		for i, cls := range classes {
-			if seenSet != nil {
-				if _, dup := seenSet[cls]; dup {
+		if classSet != nil {
+			for cls := range classSet {
+				anyMatched = idx.visitBucket(idx.byClass[cls], tag, id, classes, classSet, &resolved) || anyMatched
+			}
+		} else {
+			for i, cls := range classes {
+				if slices.Contains(classes[:i], cls) {
 					continue
 				}
-				seenSet[cls] = struct{}{}
-			} else if slices.Contains(classes[:i], cls) {
-				continue
+				anyMatched = idx.visitBucket(idx.byClass[cls], tag, id, classes, nil, &resolved) || anyMatched
 			}
-			visit(idx.byClass[cls])
 		}
 	}
 	if !anyMatched {

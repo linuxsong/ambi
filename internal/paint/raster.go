@@ -1119,22 +1119,33 @@ func addAnalyticSpanEdge(rowDiff []float64, w int, dy, x0, x1, dir float64) {
 		}
 	}
 	scale := 1.0
+	sSpan := span
 	if !finite(span) {
 		// Halve numerator and denominator to avoid signedDy/+Inf == 0 on extreme spans.
-		span = 0.5*xHi - 0.5*xLo
+		sSpan = 0.5*xHi - 0.5*xLo
 		scale = 0.5
 	}
-	signedDydx := signedDy / span
+	// Multiply by the normalized ratio (scale*d)/sSpan instead of pre-dividing
+	// signedDy/sSpan so extreme dy with tiny span never overflows to +Inf/NaN.
+	subSpanDy := func(d float64) float64 {
+		if !(d > 0) {
+			return 0
+		}
+		return signedDy * ((scale * d) / sSpan)
+	}
 	cx0 := xLo
 	if cx0 < 0 {
-		rowDiff[0] += signedDydx * (scale * (-cx0))
+		rowDiff[0] += subSpanDy(-cx0)
 		cx0 = 0
 	}
 	cx1 := min(xHi, fw)
 	for ix := max(0, int(math.Floor(cx0))); float64(ix) < cx1 && ix < w; ix++ {
 		px0 := max(cx0, float64(ix))
 		px1 := min(cx1, float64(ix+1))
-		subDy := signedDydx * (scale * (px1 - px0))
+		if px1 <= px0 {
+			continue
+		}
+		subDy := subSpanDy(px1 - px0)
 		area := subDy * (float64(ix+1) - (0.5*px0 + 0.5*px1))
 		rowDiff[ix] += area
 		rowDiff[ix+1] += subDy - area

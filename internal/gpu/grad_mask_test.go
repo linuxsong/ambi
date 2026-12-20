@@ -187,8 +187,9 @@ func makeGradMaskSuite() []struct {
 	refTrans := newRef(64, 32, scene.Color{})
 	cpuCompositeGradMask(refTrans, gmTrans, 0, 0)
 
-	// 3. Nested rounded clip + offscreen layer.
-	layerClip := scene.Rect{X: 6, Y: 6, W: 68, H: 68}
+	// 3. Nested rounded clip + offscreen layer (clip cuts the corners of the
+	// grad masks so RGSS 4-tap anti-aliasing is exercised and verified).
+	layerClip := scene.Rect{X: 12, Y: 12, W: 48, H: 48}
 	layerBounds := scene.Rect{X: 10, Y: 10, W: 60, H: 60}
 	layerGMs := []scene.GradMask{
 		{
@@ -368,6 +369,25 @@ func TestGradMaskRenderWGPU(t *testing.T) {
 			assertImagesByteEqual(t, fmt.Sprintf("wgpu %s batched vs unbatched", tc.name), batched, unbatched)
 			if tc.ref != nil {
 				assertGradMaskChannelMaxDiff(t, fmt.Sprintf("wgpu %s vs cpu", tc.name), batched, tc.ref, 1)
+			}
+			if tc.name == "rounded_clip_and_layer" {
+				// Confirm rounded clip truly removed the corner pixel and left a blended edge pixel.
+				if got := batched.RGBAAt(12, 12); got != rgba(scene.Color{R: 1, G: 1, B: 1, A: 1}) {
+					t.Fatalf("expected clipped corner (12,12) to remain white, got %+v", got)
+				}
+				foundEdge := false
+				for y := 12; y <= 26 && !foundEdge; y++ {
+					for x := 12; x <= 26; x++ {
+						cov := cpuRoundedClipRGSS(float64(x)+0.5, float64(y)+0.5, scene.Rect{X: 12, Y: 12, W: 48, H: 48}, 14)
+						if cov > 0 && cov < 1 {
+							foundEdge = true
+							break
+						}
+					}
+				}
+				if !foundEdge {
+					t.Fatal("expected rounded clip corner to exercise partial RGSS coverage")
+				}
 			}
 		})
 	}

@@ -86,7 +86,7 @@ func CoverageUnion(s *Shape, r image.Rectangle) *image.Alpha {
 // large integer origins never overflow integer multiplications or shifts.
 func (sc *unionScratch) fill(pix []byte, s *Shape, ox, oy, w, h int) {
 	rows := h * unionSub
-	starts := grow(sc.starts, rows+1)
+	starts := growBounded(sc.starts, rows+1, maxPooledUnionStarts)
 	sc.starts = starts
 	clear(starts)
 	edges := sc.edges[:0]
@@ -154,12 +154,12 @@ func (sc *unionScratch) fill(pix []byte, s *Shape, ox, oy, w, h int) {
 		n += live
 	}
 	starts[rows] = int32(n)
-	xs := grow(sc.xs, int(n))
+	xs := growBounded(sc.xs, int(n), maxPooledUnionCrosses)
 	sc.xs = xs
 	// Fill each bucket, advancing starts[j] to its end; buckets are then
 	// starts[j-1]:starts[j] with starts[-1] = 0.
 	for _, e := range edges {
-		badSlope := !finite(e.slope)
+		badSlope := !finite(e.slope) || !finite(e.y1-e.y0)
 		for j := e.j0; j < e.j1; j++ {
 			y := float64(float64(j)*(1.0/unionSub)) + 0.5/unionSub
 			var xRel float64
@@ -184,7 +184,7 @@ func (sc *unionScratch) fill(pix []byte, s *Shape, ox, oy, w, h int) {
 			starts[j]++
 		}
 	}
-	rowDiff := grow(sc.rowDiff, w+2)
+	rowDiff := growBounded(sc.rowDiff, w+2, maxPooledUnionRowDiff)
 	sc.rowDiff = rowDiff
 	clear(rowDiff)
 	end := int32(0)
@@ -242,10 +242,16 @@ func addSpans(rowDiff []int32, xs []int32) {
 	}
 }
 
-// grow returns s resliced to n, reallocated when its capacity is short.
-func grow[T any](s []T, n int) []T {
-	if cap(s) < n {
-		return make([]T, n, n+n/4)
+// growBounded returns s resliced to n, reallocating when its capacity is short.
+// When n fits within maxCap, over-allocation is capped at maxCap so valid
+// regions never overshoot pool retention caps and trigger trim churn.
+func growBounded[T any](s []T, n, maxCap int) []T {
+	if cap(s) >= n {
+		return s[:n]
 	}
-	return s[:n]
+	newCap := n + n/4
+	if maxCap > 0 && n <= maxCap && newCap > maxCap {
+		newCap = maxCap
+	}
+	return make([]T, n, newCap)
 }

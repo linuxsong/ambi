@@ -66,20 +66,94 @@ func (b *offscreenBudget) release(n int) {
 	b.bytes -= n
 }
 
-func shouldTileOffscreen(depth, w, h, bytesPerPixel, maxBytes int) bool {
-	if depth <= 0 || bytesPerPixel <= 0 || (w <= offscreenTileSize && h <= offscreenTileSize) {
+func shouldTileOffscreenBytes(estBpp int64, w, h, maxBytes int) bool {
+	if estBpp <= 0 || (w <= offscreenTileSize && h <= offscreenTileSize) {
 		return false
 	}
 	threshold := int64(offscreenTileThreshold)
 	if maxBytes > 0 && int64(maxBytes) < threshold {
 		threshold = int64(maxBytes)
 	}
-	canvasBytes := int64(w) * int64(h) * int64(bytesPerPixel)
-	if canvasBytes <= 0 {
+	pixels := int64(w) * int64(h)
+	if pixels <= 0 {
 		return true
 	}
-	// Divide instead of multiplying by depth so arbitrarily deep trees cannot overflow int64.
-	return int64(depth) > threshold/canvasBytes
+	// Divide instead of multiplying by estBpp so arbitrarily deep trees cannot overflow int64.
+	return estBpp > threshold/pixels
+}
+
+func satAddInt64(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func clipOffscreenDepth(clip *compiledClip, memo map[*compiledClip]int64) int64 {
+	if clip.isEmpty() {
+		return 0
+	}
+	if cached, ok := memo[clip]; ok {
+		return cached
+	}
+	var maxChild int64
+	for _, grp := range clip.groups {
+		if d := clipOffscreenDepth(grp, memo); d > maxChild {
+			maxChild = d
+		}
+	}
+	if pd := clipOffscreenDepth(clip.parent, memo); pd > maxChild {
+		maxChild = pd
+	}
+	d := satAddInt64(1, maxChild)
+	memo[clip] = d
+	return d
+}
+
+func maxChildOffscreenBpp(n *renderNode, childOpacity float64, canvasBpp int, clipMemo map[*compiledClip]int64) int64 {
+	var best int64
+	for _, c := range n.children {
+		if b := estOffscreenBytesPerPixel(c, childOpacity, canvasBpp, clipMemo); b > best {
+			best = b
+		}
+	}
+	return best
+}
+
+// estOffscreenBytesPerPixel estimates peak live offscreen scratch bytes per pixel
+// (including clipPath DAG depth) with saturation at math.MaxInt64.
+func estOffscreenBytesPerPixel(n *renderNode, opacity float64, canvasBpp int, clipMemo map[*compiledClip]int64) int64 {
+	if n == nil || canvasBpp <= 0 {
+		return 0
+	}
+	effOpacity := opacity * n.opacity
+	if effOpacity <= 0 {
+		return 0
+	}
+	if n.clip != nil && clipMemo == nil {
+		clipMemo = make(map[*compiledClip]int64)
+	}
+	if n.leaf != nil {
+		if n.clip != nil {
+			return satAddInt64(int64(canvasBpp), clipOffscreenDepth(n.clip, clipMemo))
+		}
+		if effOpacity < 1 && n.leaf.hasFill && n.leaf.hasStroke {
+			return int64(canvasBpp)
+		}
+		return 0
+	}
+	if len(n.children) == 0 {
+		return 0
+	}
+	if n.clip != nil {
+		clipDepth := clipOffscreenDepth(n.clip, clipMemo)
+		childPeak := maxChildOffscreenBpp(n, 1.0, canvasBpp, clipMemo)
+		return max(clipDepth, satAddInt64(satAddInt64(int64(canvasBpp), 1), childPeak))
+	}
+	if n.opacity < 1 && hasMultipleDrawables(n) {
+		return satAddInt64(int64(canvasBpp), maxChildOffscreenBpp(n, 1.0, canvasBpp, clipMemo))
+	}
+	return maxChildOffscreenBpp(n, effOpacity, canvasBpp, clipMemo)
 }
 
 type offscreenRasterStats struct {
@@ -164,8 +238,8 @@ func (v *Vector) rasterizeRGBARegionWithStats(physW, physH int, mirrored bool, c
 	// When a large target contains nested opacity isolation or clipPath nodes,
 	// tile the destination into <= 512x512 sub-images so live offscreen buffers
 	// stay bounded without changing per-pixel compositing results.
-	depth := maxOffscreenDepth(&v.root, 1.0)
-	if shouldTileOffscreen(depth, w, h, 4, maxOffscreenBytes) {
+	estBpp := estOffscreenBytesPerPixel(&v.root, 1.0, 4, nil)
+	if shouldTileOffscreenBytes(estBpp, w, h, maxOffscreenBytes) {
 		stats.tiled = true
 		for ty := 0; ty < h; ty += offscreenTileSize {
 			ty1 := min(h, ty+offscreenTileSize)
@@ -174,6 +248,7 @@ func (v *Vector) rasterizeRGBARegionWithStats(physW, physH int, mirrored bool, c
 				tile := subRGBA(dst, image.Rect(tx, ty, tx1, ty1).Add(region.Min))
 				rc := rgbaRenderCtx{budget: offscreenBudget{limit: maxOffscreenBytes}}
 				renderGroupRGBA(tile, &v.root, vpMat, 1.0, currentColor, &rc)
+				rc.clipCtx.releaseAllMemo()
 				if rc.budget.peak > stats.peakOffscreen {
 					stats.peakOffscreen = rc.budget.peak
 				}
@@ -188,42 +263,11 @@ func (v *Vector) rasterizeRGBARegionWithStats(physW, physH int, mirrored bool, c
 
 	rc := rgbaRenderCtx{budget: offscreenBudget{limit: maxOffscreenBytes}}
 	renderGroupRGBA(dst, &v.root, vpMat, 1.0, currentColor, &rc)
+	rc.clipCtx.releaseAllMemo()
 	stats.peakOffscreen = rc.budget.peak
 	stats.budgetExceeded = rc.budget.exceeded
 	dst.Rect = region.Sub(region.Min)
 	return dst, stats
-}
-
-func maxOffscreenDepth(n *renderNode, opacity float64) int {
-	if n == nil {
-		return 0
-	}
-	effOpacity := opacity * n.opacity
-	if effOpacity <= 0 {
-		return 0
-	}
-	if n.leaf != nil {
-		if n.clip != nil || (effOpacity < 1 && n.leaf.hasFill && n.leaf.hasStroke) {
-			return 1
-		}
-		return 0
-	}
-	if len(n.children) == 0 {
-		return 0
-	}
-	self := 0
-	childOpacity := effOpacity
-	if n.clip != nil || (n.opacity < 1 && hasMultipleDrawables(n)) {
-		self = 1
-		childOpacity = 1.0
-	}
-	best := 0
-	for _, c := range n.children {
-		if d := maxOffscreenDepth(c, childOpacity); d > best {
-			best = d
-		}
-	}
-	return self + best
 }
 
 func renderGroupRGBA(dst *image.RGBA, n *renderNode, viewMat matrix, opacity float64, currentColor scene.Color, rc *rgbaRenderCtx) {
@@ -294,15 +338,16 @@ func renderClippedNodeRGBA(dst *image.RGBA, n *renderNode, viewMat matrix, effOp
 	if sub.Empty() {
 		return
 	}
-	if rc.clipCtx == nil {
-		rc.clipCtx = newClipRasterCtx(defaultMaxClipRasterSteps)
-	}
-	clipMask := rc.clipCtx.renderClipMask(n.clip, viewMat, sub)
-	if clipMask == nil {
-		return
-	}
 	tmp, bytes, ok := rc.allocOffscreen(sub)
 	if !ok {
+		return
+	}
+	if rc.clipCtx == nil {
+		rc.clipCtx = newClipRasterCtxWithBudget(defaultMaxClipRasterSteps, defaultMaxClipMemoBytes, &rc.budget)
+	}
+	clipMask, clipOwned, _ := rc.clipCtx.renderClipMaskOwned(n.clip, viewMat, sub)
+	if clipMask == nil {
+		rc.freeOffscreen(bytes)
 		return
 	}
 	if n.leaf != nil {
@@ -313,6 +358,7 @@ func renderClippedNodeRGBA(dst *image.RGBA, n *renderNode, viewMat matrix, effOp
 		}
 	}
 	intersectRGBAWithMask(tmp, clipMask)
+	rc.clipCtx.releaseMask(clipOwned)
 	blendRGBAOver(dst, tmp, effOpacity)
 	rc.freeOffscreen(bytes)
 }

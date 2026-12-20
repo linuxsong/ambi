@@ -4,7 +4,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -16,6 +18,14 @@ type modalAuditPlatform struct {
 	phaseAHints []string
 	auditWins   []*modalAuditWindow
 	auditPanels []*modalAuditTrayPanel
+	onPost      func(func()) bool
+}
+
+func (p *modalAuditPlatform) Post(fn func()) {
+	if p.onPost != nil && p.onPost(fn) {
+		return
+	}
+	p.s5ModalPlat.Post(fn)
 }
 
 type modalAuditWindow struct {
@@ -23,6 +33,7 @@ type modalAuditWindow struct {
 	plat            *modalAuditPlatform
 	name            string
 	hides           int
+	hostIMEs        int
 	onSetTextInput  func(*platform.TextInput)
 	onSetKeyCapture func(bool)
 }
@@ -107,10 +118,23 @@ func (w *modalAuditWindow) HostPointer(id string, ev platform.PointerEvent) bool
 	return true
 }
 
+func (w *modalAuditWindow) HostScroll(id string, ev platform.ScrollEvent) bool {
+	w.plat.notePhaseB("HostScroll:" + w.name)
+	return true
+}
+
+func (w *modalAuditWindow) HostKey(id string, ev platform.KeyEvent) bool {
+	w.plat.notePhaseB("HostKey:" + w.name)
+	return true
+}
+
 func (w *modalAuditWindow) HostIME(id string, ev platform.HostIMEEvent) bool {
+	w.hostIMEs++
 	w.plat.notePhaseB("HostIME:" + w.name)
 	return true
 }
+
+var _ platform.HostInputForwarder = (*modalAuditWindow)(nil)
 
 func (w *modalAuditWindow) HostCommand(id string, cmd any) error {
 	w.plat.notePhaseB("HostCommand:" + w.name)
@@ -2136,60 +2160,141 @@ func TestWindowModalityPhaseDecouple_DrainDeferredSnapshotClosesSiblingSafely(t 
 }
 
 func TestWindowModalityPhaseDecouple_HeadCallbackCapBlocksSameBatchAndSafeExit(t *testing.T) {
-	p := &s5ModalPlat{}
-	app := stage1NewApp(t, p)
-	defer app.shutdown()
+	t.Run("HeadCallbackCapsAt17BlocksTrailingModalStepAndSafeExit", func(t *testing.T) {
+		p := &s5ModalPlat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
 
-	var errs []error
-	app.OnError(func(err error) { errs = append(errs, err) })
+		var errs []error
+		app.OnError(func(err error) { errs = append(errs, err) })
 
-	popOpen := true
-	dismisses := 0
-	v := newView(func(*Cx) Element {
-		col := Div().ID("root").Width(240).Height(160)
-		if popOpen {
-			col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
-				OnDismiss(func(*Cx) {
-					popOpen = false
-					dismisses++
-				}).Content(Text("P")))
-		}
-		return col
-	})
-	win := app.OpenWindow(WindowOptions{Title: "W", Width: 240, Height: 160}, v)
-	win.rt.produceFrame(true)
-
-	m := app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
-	defer m.Close()
-
-	// Head non-modal postCommit callback exhausts all 16 modal steps and hits the 17th cap.
-	// Neither trailing postCommitModalStep in the same drain batch nor safe-exit may run a 2nd burst.
-	win.rt.invalidate(v)
-	win.rt.postCommit = append(win.rt.postCommit, postCommitEvent{
-		kind:  postCommitPointerLeave,
-		owner: v,
-		onSimple: func(*Cx) {
-			for range 8 {
-				m.Activate()
-				m.Hide()
+		popOpen := true
+		dismisses := 0
+		v := newView(func(*Cx) Element {
+			col := Div().ID("root").Width(240).Height(160)
+			if popOpen {
+				col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+					OnDismiss(func(*Cx) {
+						popOpen = false
+						dismisses++
+					}).Content(Text("P")))
 			}
-			m.Activate() // 17th step caps inside drainPostCommit's modalScope.
-		},
-	})
-	p.posts = nil
-	win.rt.produceFrame(true)
+			return col
+		})
+		win := app.OpenWindow(WindowOptions{Title: "W", Width: 240, Height: 160}, v)
+		win.rt.produceFrame(true)
 
-	if dismisses != 0 || !popOpen || len(errs) != 1 || len(p.posts) != 1 || !app.modalSync.drainPosted {
-		t.Fatalf("head callback cap leaked 2nd burst into same batch or safe-exit: dis=%d popOpen=%v errs=%d posts=%d posted=%v",
-			dismisses, popOpen, len(errs), len(p.posts), app.modalSync.drainPosted)
-	}
-	for _, fn := range slices.Clone(p.posts) {
-		fn()
-	}
-	if dismisses != 1 || popOpen || app.modalSync.drainPosted || win.rt.hasPendingModalSync() || win.rt.pendingModalDismiss {
-		t.Fatalf("async fallback failed to converge after head callback cap: dis=%d popOpen=%v posted=%v q=%v pending=%v",
-			dismisses, popOpen, app.modalSync.drainPosted, win.rt.hasPendingModalSync(), win.rt.pendingModalDismiss)
-	}
+		m := app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
+		defer m.Close()
+
+		// Head non-modal postCommit callback exhausts all 16 modal steps and hits the 17th cap.
+		// Neither trailing postCommitModalStep in the same drain batch nor safe-exit may run a 2nd burst.
+		win.rt.invalidate(v)
+		win.rt.postCommit = append(win.rt.postCommit, postCommitEvent{
+			kind:  postCommitPointerLeave,
+			owner: v,
+			onSimple: func(*Cx) {
+				for range 8 {
+					m.Activate()
+					m.Hide()
+				}
+				m.Activate() // 17th step caps inside drainPostCommit's modalScope.
+			},
+		})
+		p.posts = nil
+		win.rt.produceFrame(true)
+
+		if dismisses != 0 || !popOpen || len(errs) != 1 || len(p.posts) != 1 || !app.modalSync.drainPosted || !app.modalBurstCapped() {
+			t.Fatalf("head callback cap leaked 2nd burst into same batch or safe-exit: dis=%d popOpen=%v errs=%d posts=%d posted=%v capped=%v",
+				dismisses, popOpen, len(errs), len(p.posts), app.modalSync.drainPosted, app.modalBurstCapped())
+		}
+		for _, fn := range slices.Clone(p.posts) {
+			fn()
+		}
+		if dismisses != 1 || popOpen || app.modalSync.drainPosted || app.modalBurstCapped() ||
+			win.rt.hasPendingModalSync() || win.rt.pendingModalDismiss {
+			t.Fatalf("async fallback failed to converge after head callback cap: dis=%d popOpen=%v posted=%v capped=%v q=%v pending=%v",
+				dismisses, popOpen, app.modalSync.drainPosted, app.modalBurstCapped(),
+				win.rt.hasPendingModalSync(), win.rt.pendingModalDismiss)
+		}
+	})
+
+	t.Run("HeadCallbackConsumes16_TrailingModalStepCapsAt17", func(t *testing.T) {
+		p := &s5ModalPlat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		var errs []error
+		app.OnError(func(err error) { errs = append(errs, err) })
+
+		var mAux *Window
+		popOpen := true
+		dismisses := 0
+		headStepsAtExit := -1
+		headCappedAtExit := true
+		headErrsAtExit := -1
+
+		v := newView(func(*Cx) Element {
+			col := Div().ID("root").Width(240).Height(160)
+			if popOpen {
+				col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+					OnDismiss(func(*Cx) {
+						popOpen = false
+						dismisses++
+						// 17th step inside trailing postCommitModalStep must cap immediately
+						// because drainPostCommit shares one modalBurstScope across the batch.
+						mAux.Hide()
+					}).Content(Text("P")))
+			}
+			return col
+		})
+		win := app.OpenWindow(WindowOptions{Title: "W", Width: 240, Height: 160}, v)
+		other := app.OpenWindow(WindowOptions{Title: "Other", Width: 200, Height: 120}, emptyView())
+		win.rt.produceFrame(true)
+		other.rt.produceFrame(true)
+
+		m := app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
+		mAux = app.OpenWindow(WindowOptions{Title: "MAux", Parent: other, Modal: WindowModalityWindow, Hidden: true, Width: 140, Height: 90}, emptyView())
+		defer m.Close()
+		defer mAux.Close()
+
+		win.rt.invalidate(v)
+		win.rt.postCommit = append(win.rt.postCommit, postCommitEvent{
+			kind:  postCommitPointerLeave,
+			owner: v,
+			onSimple: func(*Cx) {
+				// Consume 15 steps on unrelated window-modal mAux, then step 16 activates m
+				// (enqueueing postCommitModalStep into this same drainPostCommit batch).
+				for range 7 {
+					mAux.Activate()
+					mAux.Hide()
+				}
+				mAux.Activate() // 15th step
+				m.Activate()    // 16th step (exact budget, must not cap yet)
+				headStepsAtExit = app.modalSync.burstSteps
+				headCappedAtExit = app.modalBurstCapped()
+				headErrsAtExit = len(errs)
+			},
+		})
+		p.posts = nil
+		win.rt.produceFrame(true)
+
+		if headStepsAtExit != maxModalBurstSteps || headCappedAtExit || headErrsAtExit != 0 {
+			t.Fatalf("head callback did not finish cleanly at exact 16 steps: steps=%d capped=%v errs=%d",
+				headStepsAtExit, headCappedAtExit, headErrsAtExit)
+		}
+		if dismisses != 1 || popOpen || len(errs) != 1 || len(p.posts) != 1 || !app.modalBurstCapped() || !app.modalSync.drainPosted {
+			t.Fatalf("trailing postCommitModalStep did not cap on 17th shared step: dis=%d popOpen=%v errs=%d posts=%d capped=%v posted=%v",
+				dismisses, popOpen, len(errs), len(p.posts), app.modalBurstCapped(), app.modalSync.drainPosted)
+		}
+		for _, fn := range slices.Clone(p.posts) {
+			fn()
+		}
+		if app.modalBurstCapped() || app.modalSync.drainPosted || win.rt.hasPendingModalSync() || win.rt.pendingModalDismiss {
+			t.Fatalf("async fallback failed to clear latch: sync=%+v q=%v pending=%v",
+				app.modalSync, win.rt.hasPendingModalSync(), win.rt.pendingModalDismiss)
+		}
+	})
 }
 
 func TestWindowModalityPhaseDecouple_TruncatedPropagationAcrossSafeExitFrameBodyAndHeadlessPump(t *testing.T) {
@@ -2201,70 +2306,103 @@ func TestWindowModalityPhaseDecouple_TruncatedPropagationAcrossSafeExitFrameBody
 		var errs []error
 		app.OnError(func(err error) { errs = append(errs, err) })
 
-		var m *Window
-		winPopOpen := true
-		winDismisses := 0
-		trayPopOpen := true
-		trayDismisses := 0
+		var mAux *Window
+		popOpen := false
+		var order []string
+		step1StepsAfter := -1
+		step1CappedAfter := true
+		step2EntrySteps := -1
+		step2EntryDepth := -1
+		step2Before17Capped := true
+		step2Before17Errs := -1
 
-		tr, err := app.NewTray(TrayOptions{
-			Icon: trayIcon(),
-			Panel: &TrayPanelOptions{
-				Root: newView(func(*Cx) Element {
-					col := Div().ID("root").Width(200).Height(120)
-					if trayPopOpen {
-						col.Child(Popover("tp").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
-							OnDismiss(func(*Cx) {
-								trayPopOpen = false
-								trayDismisses++
-								// Consume 15 steps inside safe-exit's first step.
-								for range 7 {
-									m.Hide()
-									m.Activate()
-								}
-								m.Hide()
-								m.Activate() // 16th step total; next step in same safe-exit loop must cap immediately.
-							}).Content(Text("TP")))
+		v := newView(func(*Cx) Element {
+			col := Div().ID("root").Width(240).Height(160).Column().Child(
+				Slider("sl", 30, 0, 100).Width(180).OnChangeEnd(func(*Cx, float32) {
+					order = append(order, "substep1:retire")
+					// Substep 1 (drainModalQueueAtSafeExit): consume 10 steps (< 16) and exit its inner scope.
+					for range 5 {
+						mAux.Activate()
+						mAux.Hide()
 					}
-					return col
+					step1StepsAfter = app.modalSync.burstSteps
+					step1CappedAfter = app.modalBurstCapped()
 				}),
-			},
-		})
-		must(t, err)
-		tr.OpenPanel()
-		tpRT := tr.panel.rt
-		tpRT.produceFrame(true)
-
-		win := app.OpenWindow(WindowOptions{Title: "W", Width: 220, Height: 140}, newView(func(*Cx) Element {
-			col := Div().ID("root").Width(220).Height(140)
-			if winPopOpen {
-				col.Child(Popover("wp").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+			)
+			if popOpen {
+				col.Child(Popover("wp").AnchorRect(Rect{X: 10, Y: 60, Width: 80, Height: 30}).
 					OnDismiss(func(*Cx) {
-						winPopOpen = false
-						winDismisses++
-						m.Hide()
-						m.Activate()
+						popOpen = false
+						order = append(order, "substep2:dismiss")
+						step2EntrySteps = app.modalSync.burstSteps
+						step2EntryDepth = app.modalSync.burstDepth
+						// Substep 2 (convergeModalDismiss): consume 6 more steps (11..16, still uncapped),
+						// then the 7th attempt (17th cumulative step in the same safe-exit loop) must cap.
+						for range 3 {
+							mAux.Activate()
+							mAux.Hide()
+						}
+						step2Before17Capped = app.modalBurstCapped()
+						step2Before17Errs = len(errs)
+						mAux.Activate() // 17th cumulative step -> caps immediately.
 					}).Content(Text("WP")))
 			}
 			return col
-		}))
+		})
+		win := app.OpenWindow(WindowOptions{Title: "W", Width: 240, Height: 160}, v)
 		win.rt.produceFrame(true)
 
-		// Queue tray close + win suppress while both are in-frame, then drain via safe exit.
-		tpRT.building = true
+		// Arm drag capture on win first, then mount the popover so PointerDown does not light-dismiss it.
+		pt := stage1ElementCenter(t, win.rt, "root/sl")
+		ph := (*platformHandler)(win.rt)
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
+		popOpen = true
+		win.rt.invalidate(v)
+		win.rt.produceFrame(true)
+
 		win.rt.building = true
-		m = app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
-		defer m.Close()
-		tpRT.building = false
+		mKeep := app.OpenWindow(WindowOptions{Title: "MKeep", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
+		defer mKeep.Close()
+		// Make mAux a window-modal child of mKeep so mKeep never blocks mAux.Activate(),
+		// and toggling mAux consumes syncModalState steps without unblocking win.
+		mAux = app.OpenWindow(WindowOptions{Title: "MAux", Parent: mKeep, Modal: WindowModalityWindow, Hidden: true, Width: 140, Height: 90}, emptyView())
+		defer mAux.Close()
 		win.rt.building = false
-		tpRT.discardQueuedPostCommit()
 		win.rt.discardQueuedPostCommit()
 
+		// Keep only modalEffectRetire in queue (for substep 1: drainModalQueueAtSafeExit) and arm
+		// pendingModalDismiss (for substep 2: convergeModalDismiss). Mark inputExitSafeExit so
+		// settleModalPostPhaseB inside substep 1 does not re-enter runInputSafeExit; substep 1
+		// must exit its inner modalBurstScope cleanly before substep 2 runs under the loop's scope.
+		if len(win.rt.modalSync.queue) < 2 || win.rt.modalSync.queue[0].kind != modalEffectRetire {
+			t.Fatalf("expected [Retire, Suppress] queued on win, got %+v", win.rt.modalSync.queue)
+		}
+		win.rt.modalSync.queue = win.rt.modalSync.queue[:1]
+		win.rt.pendingModalDismiss = true
+
 		p.posts = nil
-		tpRT.drainPrioritySafeExitInterrupts()
-		if !app.modalBurstCapped() || trayDismisses != 1 || winDismisses != 1 || len(errs) != 1 || len(p.posts) != 1 {
-			t.Fatalf("safe-exit loop did not share single 16-step budget: capped=%v trayDis=%d winDis=%d errs=%d posts=%d",
-				app.modalBurstCapped(), trayDismisses, winDismisses, len(errs), len(p.posts))
+		win.rt.inputExitPhase = inputExitSafeExit
+		win.rt.drainPrioritySafeExitInterrupts()
+		win.rt.inputExitPhase = inputExitIdle
+
+		wantOrder := []string{"substep1:retire", "substep2:dismiss"}
+		if !slices.Equal(order, wantOrder) || step1StepsAfter != 10 || step1CappedAfter ||
+			step2EntrySteps != 10 || step2EntryDepth != 2 || step2Before17Capped || step2Before17Errs != 0 {
+			t.Fatalf("cross-substep budget accounting wrong: order=%v s1=(%d,%v) s2Entry=(steps=%d,depth=%d) s2Before17=(%v,%d)",
+				order, step1StepsAfter, step1CappedAfter, step2EntrySteps, step2EntryDepth, step2Before17Capped, step2Before17Errs)
+		}
+		if !app.modalBurstCapped() || !app.modalSync.drainPosted || len(errs) != 1 || len(p.posts) != 1 {
+			t.Fatalf("safe-exit loop did not cap on 17th cumulative step across distinct substeps: capped=%v posted=%v errs=%d posts=%d",
+				app.modalBurstCapped(), app.modalSync.drainPosted, len(errs), len(p.posts))
+		}
+		for _, fn := range slices.Clone(p.posts) {
+			fn()
+		}
+		if app.modalBurstCapped() || app.modalSync.drainPosted || win.rt.pendingModalDismiss || win.rt.hasPendingModalSync() {
+			t.Fatalf("async fallback did not clear safe-exit cap cleanly: sync=%+v pending=%v q=%v",
+				app.modalSync, win.rt.pendingModalDismiss, win.rt.hasPendingModalSync())
 		}
 	})
 
@@ -2319,20 +2457,26 @@ func TestWindowModalityPhaseDecouple_TruncatedPropagationAcrossSafeExitFrameBody
 	})
 
 	t.Run("HeadlessPumpTruncatedSkipsImmediateProduceFrameAndConverges", func(t *testing.T) {
-		var m *Window
-		popOpen := true
-		dismisses := 0
+		var h *Headless
+		var m, mAux, w2 *Window
+		pop1Open, pop2Open := true, true
+		dis1, dis2 := 0, 0
 		burstOnce := true
-		renders := 0
+		renders1, renders2 := 0, 0
+		renderedWhileCapped := false
+		w2DismissedWhileCapped := false
 
-		h := NewHeadless(newView(func(*Cx) Element {
-			renders++
+		h = NewHeadless(newView(func(*Cx) Element {
+			renders1++
+			if dis1 > 0 && h != nil && h.app.modalSync.drainPosted {
+				renderedWhileCapped = true
+			}
 			col := Div().ID("root").Width(220).Height(140)
-			if popOpen {
-				col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+			if pop1Open {
+				col.Child(Popover("p1").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
 					OnDismiss(func(*Cx) {
-						popOpen = false
-						dismisses++
+						pop1Open = false
+						dis1++
 						if !burstOnce {
 							return
 						}
@@ -2341,32 +2485,156 @@ func TestWindowModalityPhaseDecouple_TruncatedPropagationAcrossSafeExitFrameBody
 							m.Hide()
 							m.Activate()
 						}
-					}).Content(Text("P")))
+					}).Content(Text("PopA")))
 			}
 			return col
 		}), HeadlessOptions{Width: 220, Height: 140})
 		defer h.Close()
 
 		h.do(func() {
+			w2 = h.app.OpenWindow(WindowOptions{Title: "W2", Width: 220, Height: 140}, newView(func(*Cx) Element {
+				renders2++
+				if dis1 > 0 && h.app.modalSync.drainPosted {
+					renderedWhileCapped = true
+				}
+				col := Div().ID("root").Width(220).Height(140)
+				if pop2Open {
+					col.Child(Popover("p2").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+						OnDismiss(func(*Cx) {
+							pop2Open = false
+							dis2++
+							if h.app.modalSync.drainPosted {
+								w2DismissedWhileCapped = true
+							}
+						}).Content(Text("PopB")))
+				}
+				return col
+			}))
+			w2.rt.produceFrame(true)
+
 			h.w.building = true
+			w2.rt.building = true
 			m = h.app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
 			h.w.building = false
+			w2.rt.building = false
 			h.w.clearModalQueue()
+			w2.rt.clearModalQueue()
 			h.w.discardQueuedPostCommit()
+			w2.rt.discardQueuedPostCommit()
 			h.w.pendingModalDismiss = true
+			w2.rt.pendingModalDismiss = true
 			h.w.needsFrame = true
+			w2.rt.needsFrame = true
 		})
 		h.Settle()
 
-		var pending, hasQ, drainPosted bool
+		var pending1, pending2, hasQ1, hasQ2, drainPosted, burstCapped bool
 		h.do(func() {
-			pending = h.w.pendingModalDismiss
-			hasQ = h.w.hasPendingModalSync()
+			pending1 = h.w.pendingModalDismiss
+			pending2 = w2.rt.pendingModalDismiss
+			hasQ1 = h.w.hasPendingModalSync()
+			hasQ2 = w2.rt.hasPendingModalSync()
 			drainPosted = h.app.modalSync.drainPosted
+			burstCapped = h.app.modalBurstCapped()
 		})
-		if dismisses != 1 || popOpen || pending || hasQ || drainPosted || renders == 0 {
-			t.Fatalf("Headless.pump did not converge cleanly after truncated modal step: dis=%d popOpen=%v pending=%v q=%v posted=%v renders=%d",
-				dismisses, popOpen, pending, hasQ, drainPosted, renders)
+		if renderedWhileCapped || w2DismissedWhileCapped {
+			t.Fatalf("Headless.pump ran produceFrame or 2nd window burst while drainPosted cap latch was armed: renderCap=%v w2Cap=%v",
+				renderedWhileCapped, w2DismissedWhileCapped)
+		}
+		if dis1 != 1 || dis2 != 1 || pop1Open || pop2Open || pending1 || pending2 || hasQ1 || hasQ2 ||
+			drainPosted || burstCapped || renders1 == 0 || renders2 == 0 {
+			t.Fatalf("Headless.pump did not converge cleanly after capped convergeModalDismiss: dis=(%d,%d) open=(%v,%v) pending=(%v,%v) q=(%v,%v) posted=%v capped=%v renders=(%d,%d)",
+				dis1, dis2, pop1Open, pop2Open, pending1, pending2, hasQ1, hasQ2, drainPosted, burstCapped, renders1, renders2)
+		}
+
+		// Also cover drainModalQueueAtSafeExit sharing a single 16-step budget across windows
+		// inside pumpRuntimePass and skipping same-turn produceFrame when capped.
+		renderedQueueCap := false
+		qDis1, qDis2 := 0, 0
+		qPop1, qPop2 := true, true
+		qBurst1, qBurst2 := true, true
+		q1Steps := -1
+		q1Capped := true
+		q2Before17Capped := true
+		q2CappedAfter17 := false
+		var qw1, qw2 *Window
+		h.do(func() {
+			m.Close()
+			qw1 = h.app.OpenWindow(WindowOptions{Title: "QW1", Width: 200, Height: 120}, newView(func(*Cx) Element {
+				if qDis2 > 0 && h.app.modalSync.drainPosted {
+					renderedQueueCap = true
+				}
+				col := Div().ID("root").Width(200).Height(120)
+				if qPop1 {
+					col.Child(Popover("qp1").AnchorRect(Rect{X: 10, Y: 10, Width: 70, Height: 30}).
+						OnDismiss(func(*Cx) {
+							qPop1 = false
+							qDis1++
+							if !qBurst1 {
+								return
+							}
+							qBurst1 = false
+							for range 5 { // 10 steps in QW1
+								mAux.Activate()
+								mAux.Hide()
+							}
+							q1Steps = h.app.modalSync.burstSteps
+							q1Capped = h.app.modalBurstCapped()
+						}).Content(Text("QP1")))
+				}
+				return col
+			}))
+			qw2 = h.app.OpenWindow(WindowOptions{Title: "QW2", Width: 200, Height: 120}, newView(func(*Cx) Element {
+				if qDis2 > 0 && h.app.modalSync.drainPosted {
+					renderedQueueCap = true
+				}
+				col := Div().ID("root").Width(200).Height(120)
+				if qPop2 {
+					col.Child(Popover("qp2").AnchorRect(Rect{X: 10, Y: 10, Width: 70, Height: 30}).
+						OnDismiss(func(*Cx) {
+							qPop2 = false
+							qDis2++
+							if !qBurst2 {
+								return
+							}
+							qBurst2 = false
+							for range 3 { // 6 more steps -> 16 total
+								mAux.Activate()
+								mAux.Hide()
+							}
+							q2Before17Capped = h.app.modalBurstCapped()
+							mAux.Activate() // 17th cumulative step across windows in pumpRuntimePass
+							q2CappedAfter17 = h.app.modalBurstCapped()
+						}).Content(Text("QP2")))
+				}
+				return col
+			}))
+			qw1.rt.produceFrame(true)
+			qw2.rt.produceFrame(true)
+
+			qw1.rt.building = true
+			qw2.rt.building = true
+			m = h.app.OpenWindow(WindowOptions{Title: "QM", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
+			mAux = h.app.OpenWindow(WindowOptions{Title: "QAux", Parent: m, Modal: WindowModalityWindow, Hidden: true, Width: 140, Height: 80}, emptyView())
+			qw1.rt.building = false
+			qw2.rt.building = false
+			qw1.rt.discardQueuedPostCommit()
+			qw2.rt.discardQueuedPostCommit()
+			qw1.rt.needsFrame = true
+			qw2.rt.needsFrame = true
+		})
+		h.Settle()
+
+		var qSettled bool
+		h.do(func() {
+			qSettled = !h.app.modalBurstCapped() && !h.app.modalSync.drainPosted &&
+				!qw1.rt.hasPendingModalSync() && !qw2.rt.hasPendingModalSync() &&
+				!qw1.rt.pendingModalDismiss && !qw2.rt.pendingModalDismiss
+		})
+		if renderedQueueCap || qDis1 != 1 || qDis2 != 1 || qPop1 || qPop2 || !qSettled ||
+			q1Steps != 10 || q1Capped || q2Before17Capped || !q2CappedAfter17 {
+			t.Fatalf("Headless pumpRuntimePass drainModalQueueAtSafeExit cap check failed: renderCap=%v dis=(%d,%d) open=(%v,%v) settled=%v q1=(%d,%v) q2=(%v,%v)",
+				renderedQueueCap, qDis1, qDis2, qPop1, qPop2, qSettled, q1Steps, q1Capped, q2Before17Capped, q2CappedAfter17)
 		}
 	})
 }
@@ -2617,12 +2885,29 @@ func TestWindowModalityPhaseDecouple_HeadlessTrayOpenAndSetWindowActiveOverrideP
 			w3 = h.app.OpenWindow(WindowOptions{Title: "W3", Width: 180, Height: 100}, emptyView())
 			h.Window().Activate()
 
+			// Keep h.w.building true across h.do so pump cannot consume pendingHeadlessActivate early.
 			h.w.building = true
 			w2.Activate()
-			h.w.building = false
 		})
+		var pendingBefore *windowRuntime
+		h.do(func() {
+			pendingBefore = h.app.modalSync.pendingHeadlessActivate
+		})
+		if pendingBefore != w2.rt {
+			t.Fatalf("expected live pendingHeadlessActivate == w2 before SetWindowActive(true), got %v", pendingBefore)
+		}
+
 		h3 := &Headless{headlessApp: h.headlessApp, w: w3.rt}
 		h3.SetWindowActive(true)
+
+		var pendingAfter *windowRuntime
+		h.do(func() {
+			pendingAfter = h.app.modalSync.pendingHeadlessActivate
+			h.w.building = false
+		})
+		if pendingAfter != w3.rt {
+			t.Fatalf("SetWindowActive(true) did not override live pendingHeadlessActivate: got %v, want w3", pendingAfter)
+		}
 		h.Settle()
 
 		var w2Active, w3Active, pendingNil bool
@@ -2635,5 +2920,797 @@ func TestWindowModalityPhaseDecouple_HeadlessTrayOpenAndSetWindowActiveOverrideP
 			t.Fatalf("stale pendingHeadlessActivate stole focus from SetWindowActive(true): w2=%v w3=%v pendingNil=%v",
 				w2Active, w3Active, pendingNil)
 		}
+	})
+
+	t.Run("SetWindowActiveFalseClearsPendingHeadlessActivate", func(t *testing.T) {
+		h := NewHeadless(emptyView(), HeadlessOptions{Width: 220, Height: 120})
+		defer h.Close()
+
+		var w2 *Window
+		h.do(func() {
+			w2 = h.app.OpenWindow(WindowOptions{Title: "W2", Width: 180, Height: 100}, emptyView())
+			h.Window().Activate()
+
+			h.w.building = true
+			w2.Activate()
+		})
+		var pendingBefore *windowRuntime
+		h.do(func() {
+			pendingBefore = h.app.modalSync.pendingHeadlessActivate
+		})
+		if pendingBefore != w2.rt {
+			t.Fatalf("expected live pendingHeadlessActivate == w2 before SetWindowActive(false), got %v", pendingBefore)
+		}
+
+		h2 := &Headless{headlessApp: h.headlessApp, w: w2.rt}
+		h2.SetWindowActive(false)
+
+		var pendingAfter *windowRuntime
+		h.do(func() {
+			pendingAfter = h.app.modalSync.pendingHeadlessActivate
+			h.w.building = false
+		})
+		if pendingAfter != nil {
+			t.Fatalf("SetWindowActive(false) did not clear pendingHeadlessActivate: got %v", pendingAfter)
+		}
+		h.Settle()
+
+		var hActive, w2Active bool
+		h.do(func() {
+			hActive = h.w.winActive.value
+			w2Active = w2.rt.winActive.value
+		})
+		if !hActive || w2Active {
+			t.Fatalf("cleared pendingHeadlessActivate still activated w2: h=%v w2=%v", hActive, w2Active)
+		}
+	})
+}
+
+func TestWindowModalityPhaseDecouple_LatchWindowPreservesUnrelatedWindowProgress(t *testing.T) {
+	p := &modalAuditPlatform{}
+	app := stage1NewApp(t, p)
+	p.app = app
+	defer app.shutdown()
+
+	var errs []error
+	app.OnError(func(err error) { errs = append(errs, err) })
+
+	var m *Window
+	w1PopOpen := true
+	w1KeepLooping := true
+	w1 := app.OpenWindow(WindowOptions{Title: "W1", Width: 240, Height: 160}, newView(func(*Cx) Element {
+		col := Div().ID("root").Width(240).Height(160)
+		if w1PopOpen {
+			col.Child(Popover("p1").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+				OnDismiss(func(*Cx) {
+					w1PopOpen = false
+					if !w1KeepLooping {
+						return
+					}
+					for range 9 {
+						m.Hide()
+						m.Activate()
+					}
+				}).Content(Text("PopW1")))
+		}
+		return col
+	}))
+
+	w2Clicks := 0
+	w2Keys := 0
+	v2 := newView(func(*Cx) Element {
+		return Div().ID("root").Width(360).Height(220).Column().Child(
+			Div().ID("rec").RecordKeys(func(*Cx, Keystroke) { w2Keys++ }).Child(
+				Button("btn", "Go").OnClick(func(*Cx) { w2Clicks++ }),
+			),
+			WebView("wv").Width(160).Height(60),
+		)
+	})
+	w2 := app.OpenWindow(WindowOptions{Title: "W2", Width: 240, Height: 160}, v2)
+	w2Spy := p.auditWins[1]
+	w1.rt.produceFrame(true)
+	w2.rt.produceFrame(true)
+	w2.rt.setFocus("root/rec/btn", false)
+
+	// Window-modal m blocks only W1, leaving W2 completely unrelated and unblocked.
+	m = app.OpenWindow(WindowOptions{Title: "M", Parent: w1, Modal: WindowModalityWindow, Hidden: true, Width: 160, Height: 100}, emptyView())
+	defer m.Close()
+
+	p.posts = nil
+	m.Activate()
+
+	if !app.modalBurstCapped() || !app.modalSync.drainPosted || len(errs) != 1 || len(p.posts) != 1 || w2.rt.isModalBlocked() {
+		t.Fatalf("precondition failed: capped=%v posted=%v errs=%d posts=%d w2Blocked=%v",
+			app.modalBurstCapped(), app.modalSync.drainPosted, len(errs), len(p.posts), w2.rt.isModalBlocked())
+	}
+
+	// Register a waiter on W2 during the latch window; it must stay gated until async fallback clears the latch.
+	waiterResolved := false
+	w2.rt.addWaiter(&waiter{
+		idle: true,
+		done: func(uint64, bool) { waiterResolved = true },
+	}, 0)
+	if waiterResolved {
+		t.Fatal("waiter resolved prematurely while modal burst latch was armed")
+	}
+
+	// 1) Frame with Resize + ContentLost must still progress on unrelated W2.
+	genBefore := w2.rt.gen
+	ph2 := (*platformHandler)(w2.rt)
+	ph2.Resized(320, 200, 1)
+	ph2.Frame(platform.FrameInfo{ContentLost: true})
+	if w2.rt.gen <= genBefore || w2.rt.presented == nil || w2.rt.presented.width != 320 || w2.rt.presented.height != 200 {
+		t.Fatalf("unrelated W2 Frame/Resized was starved during latch window: gen=%d->%d presented=%v",
+			genBefore, w2.rt.gen, w2.rt.presented)
+	}
+
+	// 2) Non-modal postCommit (including clearBusy) and pendingHostIMEs must drain on W2 during latch window.
+	nonModalLeaveRan := false
+	w2.rt.imageBusy.Store(1)
+	w2.rt.invalidate(v2)
+	w2.rt.postCommit = append(w2.rt.postCommit,
+		postCommitEvent{
+			kind:      postCommitImageCallback,
+			clearBusy: true,
+			frameGen:  w2.rt.gen + 1,
+		},
+		postCommitEvent{
+			kind:  postCommitPointerLeave,
+			owner: v2,
+			onSimple: func(*Cx) {
+				nonModalLeaveRan = true
+			},
+		},
+	)
+	hostSt := w2.rt.hosts["root/wv"]
+	if hostSt == nil {
+		t.Fatal("missing host state for W2 root/wv")
+	}
+	w2.rt.pendingHostIMEs = append(w2.rt.pendingHostIMEs, pendingHostIME{
+		id: "root/wv",
+		st: hostSt,
+		ev: platform.HostIMEEvent{Kind: platform.HostIMECommit, Text: "ok"},
+	})
+	w2.rt.produceFrame(true)
+	if !nonModalLeaveRan || w2.rt.imageBusy.Load() != 0 || len(w2.rt.postCommit) != 0 ||
+		len(w2.rt.pendingHostIMEs) != 0 || w2Spy.hostIMEs != 1 {
+		t.Fatalf("unrelated W2 non-modal postCommit/clearBusy/pendingHostIMEs starved during latch: leave=%v busy=%d post=%d ime=%d hostIMEs=%d",
+			nonModalLeaveRan, w2.rt.imageBusy.Load(), len(w2.rt.postCommit), len(w2.rt.pendingHostIMEs), w2Spy.hostIMEs)
+	}
+
+	// 3) Pending inputs replay and synchronous Key dispatch must continue working on W2 during latch.
+	btnPt := stage1ElementCenter(t, w2.rt, "root/rec/btn")
+	w2.rt.enqueuePendingPointer(platform.PointerEvent{Kind: platform.PointerMove, X: btnPt.X, Y: btnPt.Y})
+	w2.rt.enqueuePendingPointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+	w2.rt.enqueuePendingPointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+	w2.rt.runInputSafeExit()
+	if w2Clicks != 1 || len(w2.rt.pendingInputs) != 0 {
+		t.Fatalf("unrelated W2 pendingInputs starved during latch: clicks=%d pending=%d", w2Clicks, len(w2.rt.pendingInputs))
+	}
+	ph2.Key(platform.KeyEvent{Down: true, Key: "a"})
+	if w2Keys != 1 {
+		t.Fatalf("unrelated W2 Key event dropped during latch: keys=%d", w2Keys)
+	}
+	// Flush W2's local dirty frame while the modal burst latch is still armed:
+	// W2 has no non-animation dirty/safe-exit work left, yet waiter stays gated solely by app.modalBurstCapped().
+	w2.rt.produceFrame(true)
+	if (w2.rt.needsFrame && !w2.rt.animOnly) || !w2.rt.waiterGated() || waiterResolved {
+		t.Fatalf("expected W2 locally clean with waiter gated by burst latch: needsFrame=%v animOnly=%v paintOnly=%v gated=%v waiter=%v",
+			w2.rt.needsFrame, w2.rt.animOnly, w2.rt.paintOnly, w2.rt.waiterGated(), waiterResolved)
+	}
+
+	// 4) Running async fallback clears the latch and settles the gated waiter via settleModalPostPhaseB.
+	w1KeepLooping = false
+	for _, fn := range slices.Clone(p.posts) {
+		fn()
+	}
+	if app.modalBurstCapped() || app.modalSync.drainPosted || !w2.rt.stable() || !waiterResolved {
+		t.Fatalf("async fallback did not clear latch and resolve waiter: capped=%v posted=%v stable=%v waiter=%v",
+			app.modalBurstCapped(), app.modalSync.drainPosted, w2.rt.stable(), waiterResolved)
+	}
+}
+
+func TestWindowModalityPhaseDecouple_FrameBodyCapReRequestsFrameAndPreservesContentLost(t *testing.T) {
+	t.Run("NeedsFrameAlreadySet_ReRequestsFrameOnCap", func(t *testing.T) {
+		p := &s5ModalPlat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+		app.OnError(func(error) {})
+
+		var m *Window
+		var win *Window
+		var spy *s5ModalWin
+		popOpen := true
+		reqsAfterCapBeforeReturn := -1
+		genAtDismiss := uint64(0)
+		win = app.OpenWindow(WindowOptions{Title: "W", Width: 220, Height: 140}, newView(func(*Cx) Element {
+			col := Div().ID("root").Width(220).Height(140)
+			if popOpen {
+				col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+					OnDismiss(func(*Cx) {
+						popOpen = false
+						genAtDismiss = win.rt.gen
+						// Pre-set needsFrame before hitting the cap so markDirty() inside
+						// handleModalBurstCap does NOT call RequestFrame(); only frameBody's
+						// cap-exit re-request can increment frameRequests afterward.
+						win.rt.needsFrame = true
+						spy.frameRequests = 0
+						for range 9 {
+							m.Hide()
+							m.Activate()
+						}
+						reqsAfterCapBeforeReturn = spy.frameRequests
+					}).Content(Text("Pop")))
+			}
+			return col
+		}))
+		spy = p.s5Wins[0]
+		win.rt.produceFrame(true)
+
+		win.rt.building = true
+		m = app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
+		defer m.Close()
+		win.rt.building = false
+		win.rt.clearModalQueue()
+		win.rt.discardQueuedPostCommit()
+		win.rt.pendingModalDismiss = true
+		win.rt.needsFrame = false
+		spy.frameRequests = 0
+		p.posts = nil
+
+		(*platformHandler)(win.rt).Frame(platform.FrameInfo{})
+
+		if reqsAfterCapBeforeReturn != 0 || spy.frameRequests != 1 || win.rt.gen != genAtDismiss ||
+			!app.modalBurstCapped() || len(p.posts) != 1 {
+			t.Fatalf("frameBody did not re-request frame on cap with pre-existing needsFrame: reqsBeforeExit=%d reqsAfter=%d gen=%d->%d capped=%v posts=%d",
+				reqsAfterCapBeforeReturn, spy.frameRequests, genAtDismiss, win.rt.gen, app.modalBurstCapped(), len(p.posts))
+		}
+	})
+
+	t.Run("ContentLostSet_PreservesVisualStaleAndRequestsFrameOnCap", func(t *testing.T) {
+		p := &s5ModalPlat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+		app.OnError(func(error) {})
+
+		var m *Window
+		popOpen := true
+		win := app.OpenWindow(WindowOptions{Title: "W", Width: 220, Height: 140}, newView(func(*Cx) Element {
+			col := Div().ID("root").Width(220).Height(140)
+			if popOpen {
+				col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+					OnDismiss(func(*Cx) {
+						popOpen = false
+						for range 9 {
+							m.Hide()
+							m.Activate()
+						}
+					}).Content(Text("Pop")))
+			}
+			return col
+		}))
+		spy := p.s5Wins[0]
+		win.rt.produceFrame(true)
+
+		win.rt.building = true
+		m = app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
+		defer m.Close()
+		win.rt.building = false
+		win.rt.clearModalQueue()
+		win.rt.discardQueuedPostCommit()
+		win.rt.pendingModalDismiss = true
+		win.rt.needsFrame = false
+		win.rt.visualStale = false
+		genBefore := win.rt.gen
+		spy.frameRequests = 0
+		p.posts = nil
+
+		(*platformHandler)(win.rt).Frame(platform.FrameInfo{ContentLost: true})
+
+		if win.rt.gen != genBefore || !app.modalBurstCapped() || !win.rt.visualStale || spy.frameRequests == 0 {
+			t.Fatalf("frameBody lost ContentLost/visualStale or frame request on cap: gen=%d->%d capped=%v stale=%v reqs=%d",
+				genBefore, win.rt.gen, app.modalBurstCapped(), win.rt.visualStale, spy.frameRequests)
+		}
+	})
+}
+
+func TestWindowModalityPhaseDecouple_HeadlessPumpPopPostedCapAndConsecutiveCapsNoLivelock(t *testing.T) {
+	var h *Headless
+	var m *Window
+	var keepLooping atomic.Bool
+	keepLooping.Store(true)
+	var capRounds atomic.Int32
+	var capArmed atomic.Bool
+	var renderedWhileCapped atomic.Bool
+	popOpen := true
+	var rootView View
+
+	rootView = newView(func(*Cx) Element {
+		if capArmed.Load() && h != nil && h.app.modalSync.drainPosted {
+			renderedWhileCapped.Store(true)
+		}
+		col := Div().ID("root").Width(220).Height(140)
+		if popOpen {
+			col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+				OnDismiss(func(*Cx) {
+					popOpen = false
+					if !keepLooping.Load() {
+						return
+					}
+					capRounds.Add(1)
+					for range 9 {
+						m.Hide()
+						m.Activate()
+					}
+					// Keep the popover armed for the next deferred drain round while keepLooping is true.
+					popOpen = true
+					h.w.invalidate(rootView)
+				}).Content(Text("Pop")))
+		}
+		return col
+	})
+
+	h = NewHeadless(rootView, HeadlessOptions{Width: 220, Height: 140})
+	defer h.Close()
+
+	// Trigger the 1st cap directly inside popPosted() via h.do(); pump must skip same-turn
+	// eachLiveRuntime produceFrame and return from h.do() without livelocking.
+	doDone := make(chan struct{})
+	go func() {
+		defer close(doDone)
+		h.do(func() {
+			m = h.app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
+			capArmed.Store(true)
+			h.w.needsFrame = true
+			m.Activate()
+		})
+	}()
+	select {
+	case <-doDone:
+	case <-time.After(2 * time.Second):
+		keepLooping.Store(false)
+		t.Fatal("initial h.do() livelocked after popPosted() hit modal burst cap")
+	}
+
+	// Let at least 2 consecutive capped rounds execute, then verify another h.do() still makes
+	// forward progress (no livelock in Headless.pump's inner loop) and stops the loop.
+	deadline := time.Now().Add(2 * time.Second)
+	for capRounds.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if capRounds.Load() < 2 {
+		keepLooping.Store(false)
+		t.Fatalf("expected >= 2 consecutive capped rounds before stopping, got %d", capRounds.Load())
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		h.do(func() {
+			keepLooping.Store(false)
+		})
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		keepLooping.Store(false)
+		t.Fatal("second h.do() livelocked under consecutive modal burst caps")
+	}
+
+	h.Settle()
+
+	var settledState bool
+	h.do(func() {
+		settledState = !popOpen && !h.app.modalBurstCapped() && !h.app.modalSync.drainPosted &&
+			!h.w.pendingModalDismiss && !h.w.hasPendingModalSync()
+	})
+	if renderedWhileCapped.Load() {
+		t.Fatal("Headless.pump executed produceFrame during a capped turn while drainPosted was armed")
+	}
+	if !settledState {
+		t.Fatalf("Headless Settle returned before full convergence: popOpen=%v capRounds=%d", popOpen, capRounds.Load())
+	}
+}
+
+func TestWindowModalityPhaseDecouple_DrainDeferredModalWorkMultiWindowBudgetAndSyncPostReentry(t *testing.T) {
+	t.Run("MultiWindowPendingDismissSharesSingleSixteenStepBudget", func(t *testing.T) {
+		p := &s5ModalPlat{}
+		app := stage1NewApp(t, p)
+		defer app.shutdown()
+
+		var errs []error
+		app.OnError(func(err error) { errs = append(errs, err) })
+
+		var mAux, win2 *Window
+		pop1Open, pop2Open := true, true
+		dis1, dis2 := 0, 0
+		w1StepsAfter := -1
+		w1CappedAfter := true
+		w2Before17Capped := true
+		w2Before17Errs := -1
+
+		win1 := app.OpenWindow(WindowOptions{Title: "W1", Width: 220, Height: 140}, newView(func(*Cx) Element {
+			col := Div().ID("root").Width(220).Height(140)
+			if pop1Open {
+				col.Child(Popover("p1").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+					OnDismiss(func(*Cx) {
+						pop1Open = false
+						dis1++
+						// drainDeferredModalWork step 5 syncModalState already used 1 step;
+						// consume 9 more steps here -> 10 total (< 16, uncapped), then arm win2
+						// for step 6 so step 5 exits its inner modalBurstScope first.
+						for range 4 {
+							mAux.Activate()
+							mAux.Hide()
+						}
+						mAux.Activate() // 9th step in W1 = 10th total
+						w1StepsAfter = app.modalSync.burstSteps
+						w1CappedAfter = app.modalBurstCapped()
+						win2.rt.pendingModalDismiss = true
+					}).Content(Text("Pop1")))
+			}
+			return col
+		}))
+		win2 = app.OpenWindow(WindowOptions{Title: "W2", Width: 220, Height: 140}, newView(func(*Cx) Element {
+			col := Div().ID("root").Width(220).Height(140)
+			if pop2Open {
+				col.Child(Popover("p2").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+					OnDismiss(func(*Cx) {
+						pop2Open = false
+						dis2++
+						// Consume 6 more steps (11..16, still uncapped), then 7th attempt (17th cumulative) caps.
+						for range 3 {
+							mAux.Hide()
+							mAux.Activate()
+						}
+						w2Before17Capped = app.modalBurstCapped()
+						w2Before17Errs = len(errs)
+						mAux.Hide() // 17th cumulative step inside drainDeferredModalWork
+					}).Content(Text("Pop2")))
+			}
+			return col
+		}))
+		win1.rt.produceFrame(true)
+		win2.rt.produceFrame(true)
+
+		win1.rt.building, win2.rt.building = true, true
+		mKeep := app.OpenWindow(WindowOptions{Title: "MKeep", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
+		defer mKeep.Close()
+		mAux = app.OpenWindow(WindowOptions{Title: "MAux", Parent: mKeep, Modal: WindowModalityWindow, Hidden: true, Width: 140, Height: 90}, emptyView())
+		defer mAux.Close()
+		win1.rt.building, win2.rt.building = false, false
+		win1.rt.clearModalQueue()
+		win2.rt.clearModalQueue()
+		win1.rt.discardQueuedPostCommit()
+		win2.rt.discardQueuedPostCommit()
+		win1.rt.pendingModalDismiss = true
+		win2.rt.pendingModalDismiss = false
+
+		// Simulate an armed latch entering drainDeferredModalWork.
+		app.modalSync.burstCapped = true
+		app.modalSync.burstWarned = true
+		app.modalSync.drainPosted = true
+		p.posts = nil
+
+		app.drainDeferredModalWork()
+
+		if dis1 != 1 || dis2 != 1 || w1StepsAfter != 10 || w1CappedAfter ||
+			w2Before17Capped || w2Before17Errs != 0 {
+			t.Fatalf("multi-window drainDeferredModalWork budget mismatch: dis=(%d,%d) w1=(%d,%v) w2Before17=(%v,%d)",
+				dis1, dis2, w1StepsAfter, w1CappedAfter, w2Before17Capped, w2Before17Errs)
+		}
+		if !app.modalBurstCapped() || !app.modalSync.drainPosted || len(errs) != 1 || len(p.posts) != 1 {
+			t.Fatalf("drainDeferredModalWork did not cap at 17th shared step across windows: capped=%v posted=%v errs=%d posts=%d",
+				app.modalBurstCapped(), app.modalSync.drainPosted, len(errs), len(p.posts))
+		}
+		for _, fn := range slices.Clone(p.posts) {
+			fn()
+		}
+		if app.modalBurstCapped() || app.modalSync.drainPosted {
+			t.Fatalf("follow-up fallback did not clear latch: %+v", app.modalSync)
+		}
+	})
+
+	t.Run("SynchronousPostReentryNoStackOverflowOrLatchLockup", func(t *testing.T) {
+		p := &modalAuditPlatform{}
+		app := stage1NewApp(t, p)
+		p.app = app
+		defer app.shutdown()
+
+		var errs []error
+		app.OnError(func(err error) { errs = append(errs, err) })
+
+		postCalls := 0
+		postDepth := 0
+		maxPostDepth := 0
+		syncPost := true
+		p.onPost = func(fn func()) bool {
+			if !syncPost {
+				return false
+			}
+			postCalls++
+			postDepth++
+			if postDepth > maxPostDepth {
+				maxPostDepth = postDepth
+			}
+			defer func() { postDepth-- }()
+			fn()
+			return true
+		}
+
+		var m *Window
+		popOpen := true
+		win := app.OpenWindow(WindowOptions{Title: "W", Width: 220, Height: 140}, newView(func(*Cx) Element {
+			col := Div().ID("root").Width(220).Height(140)
+			if popOpen {
+				col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+					OnDismiss(func(*Cx) {
+						popOpen = false
+						for range 9 {
+							m.Hide()
+							m.Activate()
+						}
+					}).Content(Text("Pop")))
+			}
+			return col
+		}))
+		win.rt.produceFrame(true)
+
+		m = app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
+		defer m.Close()
+
+		m.Activate()
+
+		if maxPostDepth != 1 || postCalls == 0 || postCalls > 8 || len(errs) != 1 {
+			t.Fatalf("synchronous Post re-entry recurred or miscounted: maxDepth=%d postCalls=%d errs=%d", maxPostDepth, postCalls, len(errs))
+		}
+		if app.modalSync.postingFallback || app.modalSync.drainPosted || app.modalSync.burstCapped ||
+			app.modalSync.burstWarned || app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 {
+			t.Fatalf("synchronous Post re-entry left latch locked or dirty: %+v", app.modalSync)
+		}
+
+		// Subsequent normal modal sync still runs and converges cleanly.
+		syncPost = false
+		app.syncModalState()
+		if app.modalBurstCapped() || win.rt.hasPendingModalSync() {
+			t.Fatalf("recovery after synchronous Post re-entry failed: sync=%+v q=%v", app.modalSync, win.rt.hasPendingModalSync())
+		}
+	})
+}
+
+func TestWindowModalityPhaseDecouple_OnErrorPanicNoDuplicateHideAndPostPanicNeverLocksLatch(t *testing.T) {
+	t.Run("OnErrorPanicOnCapDoesNotDuplicatePlatformHide", func(t *testing.T) {
+		p := &modalAuditPlatform{}
+		app := stage1NewApp(t, p)
+		p.app = app
+		defer app.shutdown()
+
+		app.OnError(func(err error) {
+			if strings.Contains(err.Error(), "modal state sync exceeded") {
+				panic("onError-cap-boom")
+			}
+		})
+
+		var m *Window
+		popOpen := true
+		keepCapping := true
+		win := app.OpenWindow(WindowOptions{Title: "W", Width: 220, Height: 140}, newView(func(*Cx) Element {
+			col := Div().ID("root").Width(220).Height(140)
+			if popOpen {
+				col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+					OnDismiss(func(*Cx) {
+						popOpen = false
+						if !keepCapping {
+							return
+						}
+						for range 9 {
+							m.Hide()
+							m.Activate()
+						}
+					}).Content(Text("Pop")))
+			}
+			return col
+		}))
+		winHide := app.OpenWindow(WindowOptions{Title: "ToHide", Width: 200, Height: 120}, emptyView())
+		winSpy := p.auditWins[0]
+		hideSpy := p.auditWins[1]
+		win.rt.produceFrame(true)
+		winHide.rt.produceFrame(true)
+
+		// Hide winHide during Phase A of the capped 17th step so syncModalState's local hides slice
+		// hands it to handleModalBurstCap right before OnError panics.
+		hidOnCapStep := false
+		winSpy.onModalBlocked = func(blocked bool) {
+			if blocked && app.syncingModal && app.modalBurstCapped() && !hidOnCapStep {
+				hidOnCapStep = true
+				winHide.Hide()
+			}
+		}
+
+		m = app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
+		defer m.Close()
+
+		p.posts = nil
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			m.Activate()
+		}()
+
+		if caught != "onError-cap-boom" || !hidOnCapStep || hideSpy.hides != 0 ||
+			len(app.pendingPlatformHides) != 1 || !app.modalSync.drainPosted || !app.modalBurstCapped() {
+			t.Fatalf("OnError panic corrupted pendingPlatformHides or latch: caught=%v hidOnCap=%v hides=%d pendingHides=%d sync=%+v",
+				caught, hidOnCapStep, hideSpy.hides, len(app.pendingPlatformHides), app.modalSync)
+		}
+
+		keepCapping = false
+		for _, fn := range slices.Clone(p.posts) {
+			fn()
+		}
+		if hideSpy.hides != 1 || len(app.pendingPlatformHides) != 0 || app.modalBurstCapped() || app.modalSync.drainPosted {
+			t.Fatalf("fallback drain duplicated or dropped platform Hide after OnError panic: hides=%d pendingHides=%d sync=%+v",
+				hideSpy.hides, len(app.pendingPlatformHides), app.modalSync)
+		}
+	})
+
+	t.Run("PostPanicAndDoublePostPanicNeverLockBurstLatch", func(t *testing.T) {
+		p := &modalAuditPlatform{}
+		app := stage1NewApp(t, p)
+		p.app = app
+		defer app.shutdown()
+		app.OnError(func(error) {})
+
+		var m *Window
+		popOpen := true
+		keepCapping := true
+		v := newView(func(*Cx) Element {
+			col := Div().ID("root").Width(220).Height(140)
+			if popOpen {
+				col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+					OnDismiss(func(*Cx) {
+						popOpen = false
+						if !keepCapping {
+							return
+						}
+						for range 9 {
+							m.Hide()
+							m.Activate()
+						}
+					}).Content(Text("Pop")))
+			}
+			return col
+		})
+		win := app.OpenWindow(WindowOptions{Title: "W", Width: 220, Height: 140}, v)
+		win.rt.produceFrame(true)
+
+		m = app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
+		defer m.Close()
+
+		// Case A: double Post panic (both handleModalBurstCap and unwind prepareModalQueuesOnPanic panic).
+		// Outermost modalBurstScope.exit must clear the latch because drainPosted is false.
+		postPanicCalls := 0
+		p.onPost = func(func()) bool {
+			postPanicCalls++
+			panic("post-boom")
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			m.Activate()
+		}()
+		p.onPost = nil
+
+		if caught != "post-boom" || postPanicCalls < 2 {
+			t.Fatalf("expected double Post panic during cap + unwind, got caught=%v calls=%d", caught, postPanicCalls)
+		}
+		if app.modalSync.burstDepth != 0 || app.modalSync.burstSteps != 0 || app.modalSync.burstCapped ||
+			app.modalSync.burstWarned || app.modalSync.drainPosted || app.modalSync.postingFallback ||
+			app.modalSync.phaseBActive || app.syncingModal {
+			t.Fatalf("double Post panic permanently locked modal burst latch: %+v syncing=%v", app.modalSync, app.syncingModal)
+		}
+
+		// Verify normal modal sync still runs and converges after double Post panic.
+		keepCapping = false
+		m.Hide()
+		popOpen = true
+		win.rt.invalidate(v)
+		win.rt.produceFrame(true)
+		m.Activate()
+		if popOpen || app.modalBurstCapped() || win.rt.hasPendingModalSync() || win.rt.pendingModalDismiss {
+			t.Fatalf("app failed to recover normal modal sync after double Post panic: popOpen=%v sync=%+v q=%v pending=%v",
+				popOpen, app.modalSync, win.rt.hasPendingModalSync(), win.rt.pendingModalDismiss)
+		}
+
+		// Case B: single Post panic on cap where unwind prepareModalQueuesOnPanic succeeds in posting fallback.
+		m.Hide()
+		popOpen = true
+		keepCapping = true
+		win.rt.invalidate(v)
+		win.rt.produceFrame(true)
+		p.posts = nil
+		firstPostPanics := true
+		p.onPost = func(fn func()) bool {
+			if firstPostPanics {
+				firstPostPanics = false
+				panic("first-post-boom")
+			}
+			return false
+		}
+		caught = nil
+		func() {
+			defer func() { caught = recover() }()
+			m.Activate()
+		}()
+		p.onPost = nil
+
+		if caught != "first-post-boom" || !app.modalSync.drainPosted || !app.modalBurstCapped() || len(p.posts) != 1 {
+			t.Fatalf("single Post panic with successful unwind fallback left wrong state: caught=%v sync=%+v posts=%d",
+				caught, app.modalSync, len(p.posts))
+		}
+		keepCapping = false
+		for _, fn := range slices.Clone(p.posts) {
+			fn()
+		}
+		if app.modalBurstCapped() || app.modalSync.drainPosted || win.rt.hasPendingModalSync() || win.rt.pendingModalDismiss {
+			t.Fatalf("fallback after single Post panic did not converge: sync=%+v q=%v pending=%v",
+				app.modalSync, win.rt.hasPendingModalSync(), win.rt.pendingModalDismiss)
+		}
+	})
+
+	t.Run("PhaseAPanicPreservesPreExistingPendingPlatformHides", func(t *testing.T) {
+		p := &modalAuditPlatform{}
+		app := stage1NewApp(t, p)
+		p.app = app
+		defer app.shutdown()
+
+		win := app.OpenWindow(WindowOptions{Title: "W", Width: 200, Height: 120}, emptyView())
+		winExisting := app.OpenWindow(WindowOptions{Title: "PreHide", Width: 200, Height: 120}, emptyView())
+		winNew := app.OpenWindow(WindowOptions{Title: "NewHide", Width: 200, Height: 120}, emptyView())
+		spyW := p.auditWins[0]
+		spyExisting := p.auditWins[1]
+		spyNew := p.auditWins[2]
+		win.rt.produceFrame(true)
+		winExisting.rt.produceFrame(true)
+		winNew.rt.produceFrame(true)
+
+		// Stage a pre-existing deferred platform Hide before runModalPhaseA starts.
+		hideGenExisting, ok := winExisting.rt.prepareHideSelf()
+		if !ok {
+			t.Fatal("prepareHideSelf failed for winExisting")
+		}
+		app.pendingPlatformHides = append(app.pendingPlatformHides, pendingHideWindow{
+			rt:      winExisting.rt,
+			hideGen: hideGenExisting,
+		})
+
+		// Hide winNew inside Phase A and then panic before Phase A finishes.
+		spyW.onModalBlocked = func(blocked bool) {
+			if blocked && app.syncingModal {
+				winNew.Hide()
+				panic("phaseA-preserve-boom")
+			}
+		}
+
+		p.posts = nil
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
+		}()
+		spyW.onModalBlocked = nil
+
+		if caught != "phaseA-preserve-boom" || len(app.pendingPlatformHides) != 1 ||
+			app.pendingPlatformHides[0].rt != winExisting.rt || spyExisting.hides != 0 || spyNew.hides != 0 {
+			t.Fatalf("Phase A panic wiped pre-existing or failed to roll back new pendingPlatformHides: caught=%v pending=%+v hides=(%d,%d)",
+				caught, app.pendingPlatformHides, spyExisting.hides, spyNew.hides)
+		}
+		for _, fn := range slices.Clone(p.posts) {
+			fn()
+		}
+		if spyExisting.hides != 1 || len(app.pendingPlatformHides) != 0 {
+			t.Fatalf("pre-existing deferred Hide was not delivered by fallback: hides=%d pending=%d",
+				spyExisting.hides, len(app.pendingPlatformHides))
+		}
+		app.windows[len(app.windows)-1].handle.Close()
 	})
 }

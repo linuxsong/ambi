@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"golang.org/x/image/font/gofont/gobold"
+	"golang.org/x/image/font/gofont/goitalic"
 	"golang.org/x/image/font/gofont/goregular"
 
 	"github.com/linuxsong/ambi/internal/scene"
@@ -47,12 +49,12 @@ func buildFormat12Cmap(pairs []struct {
 	return out
 }
 
-func writeTestFallbackFont(t *testing.T, dir, name string, pairs []struct {
+func writeTestFallbackFontFrom(t *testing.T, src []byte, dir, name string, pairs []struct {
 	r   rune
 	gid uint32
 }, colrLayers bool) string {
 	t.Helper()
-	tabs := unpackSFNTTables(t, goregular.TTF)
+	tabs := unpackSFNTTables(t, src)
 	tabs["cmap"] = buildFormat12Cmap(pairs)
 	if colrLayers {
 		colr, cpal := testColorTables(0, uint16(pairs[0].gid), uint16(pairs[0].gid))
@@ -66,6 +68,14 @@ func writeTestFallbackFont(t *testing.T, dir, name string, pairs []struct {
 	return path
 }
 
+func writeTestFallbackFont(t *testing.T, dir, name string, pairs []struct {
+	r   rune
+	gid uint32
+}, colrLayers bool) string {
+	t.Helper()
+	return writeTestFallbackFontFrom(t, goregular.TTF, dir, name, pairs, colrLayers)
+}
+
 func TestDWFallbackUTF16EncodingAndInlineCap(t *testing.T) {
 	t.Run("RunesInlineAndSlowPath", func(t *testing.T) {
 		var dst [dwFallbackInlineUTF16Cap]uint16
@@ -76,9 +86,10 @@ func TestDWFallbackUTF16EncodingAndInlineCap(t *testing.T) {
 			t.Fatalf("ignorable-only: got len=%d heap=%v, want 0, false", len(got), heap)
 		}
 
-		// Mixed BMP, surrogate pair, and ignorables fit in inline buffer.
-		got, heap = encodeFallbackRunesUTF16(dst[:], []rune{'\u200D', 0x13000, '\uFE0E', 'A'})
-		want := []uint16{0xD80C, 0xDC00, 'A'}
+		// Leading ignorables are skipped while trailing variation selectors
+		// (VS15/VS16/IVS) and joiners (ZWJ) are preserved for DirectWrite.
+		got, heap = encodeFallbackRunesUTF16(dst[:], []rune{'\u200D', 0x13000, '\uFE0E', '\u200D', 0xE0100, 'A'})
+		want := []uint16{0xD80C, 0xDC00, 0xFE0E, 0x200D, 0xDB40, 0xDD00, 'A'}
 		if heap || !slices.Equal(got, want) {
 			t.Fatalf("mixed: got %x heap=%v, want %x false", got, heap, want)
 		}
@@ -147,10 +158,65 @@ func TestDWFallbackUTF16EncodingAndInlineCap(t *testing.T) {
 		if got := fallbackQueryKeyText([]rune{'A', '\u0301'}); got != "A\u0301" {
 			t.Fatalf("plain key = %q, want A+combining", got)
 		}
-		if got := fallbackQueryKeyText([]rune{'\u200D', 0x13000, '\uFE0E'}); got != string(rune(0x13000)) {
-			t.Fatalf("stripped key = %q, want U+13000", got)
+		// Only leading ignorables are stripped; trailing VS15/VS16/ZWJ stay distinct.
+		plain := fallbackQueryKeyText([]rune{0x13000})
+		vs15 := fallbackQueryKeyText([]rune{0x13000, '\uFE0E'})
+		vs16 := fallbackQueryKeyText([]rune{0x13000, '\uFE0F'})
+		leadTrim := fallbackQueryKeyText([]rune{'\u200D', 0x13000, '\uFE0E'})
+		if plain == vs15 || plain == vs16 || vs15 == vs16 {
+			t.Fatalf("presentation keys collided: plain=%q vs15=%q vs16=%q", plain, vs15, vs16)
+		}
+		if leadTrim != vs15 {
+			t.Fatalf("leading-trimmed key = %q, want %q", leadTrim, vs15)
 		}
 	})
+}
+
+func TestDWMappedCoversQueryAndScaleValidation(t *testing.T) {
+	cases := []struct {
+		name      string
+		units     []uint16
+		mappedLen uint32
+		want      bool
+	}{
+		{"empty_zero", nil, 0, false},
+		{"zero_mapped", []uint16{'A'}, 0, false},
+		{"overflow_mapped", []uint16{'A'}, 2, false},
+		{"max_uint32_mapped", []uint16{'A'}, math.MaxUint32, false},
+		{"bmp_full", []uint16{'A'}, 1, true},
+		{"surrogate_full", []uint16{0xD80C, 0xDC00}, 2, true},
+		{"surrogate_bisected", []uint16{0xD80C, 0xDC00}, 1, false},
+		{"base_plus_combining_full", []uint16{'e', 0x0301}, 2, true},
+		{"base_plus_combining_partial", []uint16{'e', 0x0301}, 1, false},
+		{"trailing_vs15_allowed", []uint16{0xD80C, 0xDC00, 0xFE0E}, 2, true},
+		{"trailing_vs16_and_zwj_allowed", []uint16{'A', 0xFE0F, 0x200D}, 1, true},
+		{"trailing_ivs_surrogate_allowed", []uint16{0xD80C, 0xDC00, 0xDB40, 0xDD00}, 2, true},
+		{"trailing_ivs_bisected_rejected", []uint16{0xD80C, 0xDC00, 0xDB40, 0xDD00}, 3, false},
+		{"trailing_vs16_then_combining_rejected", []uint16{'A', 0xFE0F, 0x0301}, 1, false},
+	}
+	for _, tc := range cases {
+		if got := dwMappedCoversQuery(tc.units, tc.mappedLen); got != tc.want {
+			t.Errorf("%s: dwMappedCoversQuery(%x, %d) = %v, want %v", tc.name, tc.units, tc.mappedLen, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		scale float32
+		want  bool
+	}{
+		{"one", 1.0, true},
+		{"fractional", 0.875, true},
+		{"zero", 0, false},
+		{"negative", -1.0, false},
+		{"nan", float32(math.NaN()), false},
+		{"pos_inf", float32(math.Inf(1)), false},
+		{"neg_inf", float32(math.Inf(-1)), false},
+	} {
+		if got := dwFallbackScaleValid(tc.scale); got != tc.want {
+			t.Errorf("dwFallbackScaleValid(%s=%v) = %v, want %v", tc.name, tc.scale, got, tc.want)
+		}
+	}
 }
 
 func TestDWTextSourceStateLogicAndAtomicRefs(t *testing.T) {
@@ -643,7 +709,13 @@ func TestDWFallbackIntegrationDedupCmapColorAndGotextIsolation(t *testing.T) {
 		fs.dwFallback = st
 
 		// Explicit text presentation (U+FE0E) sets allowEmoji=false, so a color
-		// fallback face must be rejected without poisoning emoji queries.
+		// fallback face must be rejected without poisoning plain or U+FE0F queries.
+		var seenUTF16 [][]uint16
+		st.queryFn = func(q dwFallbackQuery) (dwFallbackResult, bool) {
+			seenUTF16 = append(seenUTF16, slices.Clone(q.utf16))
+			return dwFallbackResult{path: colorFont, index: 0}, true
+		}
+
 		pText := fs.Layout(string([]rune{colrRune, 0xFE0E}), Style{Size: 16}, LayoutOptions{})
 		if len(pText.Lines) != 1 || len(pText.Lines[0].Glyphs) == 0 {
 			t.Fatalf("text presentation layout empty: %+v", pText.Lines)
@@ -651,12 +723,31 @@ func TestDWFallbackIntegrationDedupCmapColorAndGotextIsolation(t *testing.T) {
 		if fs.ColorFormat(pText.Lines[0].Glyphs[0].Face) != NoColor {
 			t.Fatal("U+FE0E text presentation unexpectedly accepted a color fallback face")
 		}
+		wantVS15 := []uint16{0xD83E, 0xDDE0, 0xFE0E}
+		if len(seenUTF16) != 1 || !slices.Equal(seenUTF16[0], wantVS15) {
+			t.Fatalf("VS15 query UTF-16 = %x, want %x", seenUTF16, wantVS15)
+		}
+
+		// Explicit emoji presentation (U+FE0F) and plain colrRune are distinct query
+		// keys from U+FE0E and preserve trailing variation selectors in UTF-16.
+		pVS16 := fs.Layout(string([]rune{colrRune, 0xFE0F}), Style{Size: 24}, LayoutOptions{})
+		if len(pVS16.Lines) != 1 || len(pVS16.Lines[0].Glyphs) != 1 {
+			t.Fatalf("VS16 layout unexpected: %+v", pVS16.Lines)
+		}
+		wantVS16 := []uint16{0xD83E, 0xDDE0, 0xFE0F}
+		if len(seenUTF16) != 2 || !slices.Equal(seenUTF16[1], wantVS16) {
+			t.Fatalf("VS16 query UTF-16 = %x, want %x", seenUTF16, wantVS16)
+		}
 
 		// Default emoji presentation sets allowEmoji=true: color fallback is accepted
 		// with ColorLayers and skips DirectWrite shaping-only loading (canUseDirectWrite==false).
-		pEmoji := fs.Layout(string(colrRune), Style{Size: 24}, LayoutOptions{})
+		pEmoji := fs.Layout(string(colrRune), Style{Size: 24, Family: FontMonospace}, LayoutOptions{})
 		if len(pEmoji.Lines) != 1 || len(pEmoji.Lines[0].Glyphs) != 1 {
 			t.Fatalf("emoji layout unexpected: %+v", pEmoji.Lines)
+		}
+		wantPlain := []uint16{0xD83E, 0xDDE0}
+		if len(seenUTF16) != 3 || !slices.Equal(seenUTF16[2], wantPlain) {
+			t.Fatalf("plain query UTF-16 = %x, want %x", seenUTF16, wantPlain)
 		}
 		g := pEmoji.Lines[0].Glyphs[0]
 		if fs.ColorFormat(g.Face) != ColorLayers {
@@ -701,23 +792,180 @@ func TestDWFallbackIntegrationDedupCmapColorAndGotextIsolation(t *testing.T) {
 		defer fs.Close()
 		fs.directWrite = true
 		fs.langs = []string{"en-US", "ja"}
+
 		chDefault := fs.chainFor(WeightRegular, "", false, "")
-		chUrdu := fs.chainFor(WeightRegular, "", false, "ur-PK")
-		if chUrdu.key.lang != "ur" {
-			t.Fatalf("chainLang(ur-PK) under directWrite = %q, want ur", chUrdu.key.lang)
+		chEnUS := fs.chainFor(WeightRegular, "", false, "en-US")
+		chPaPK := fs.chainFor(WeightRegular, "", false, "pa-PK")
+		chPaIN := fs.chainFor(WeightRegular, "", false, "pa-IN")
+		chZhHant := fs.chainFor(WeightRegular, "", false, "zh-TW")
+		chZhHans := fs.chainFor(WeightRegular, "", false, "zh-CN")
+
+		// DirectWrite keeps full canonical non-CJK tags (including region) so
+		// regional scripts never collide and explicit en-US agrees with fs.langs[0].
+		if chPaPK.key.lang != "pa-PK" || chPaIN.key.lang != "pa-IN" || chPaPK == chPaIN {
+			t.Fatalf("regional chains collided: pa-PK=%q pa-IN=%q same=%v", chPaPK.key.lang, chPaIN.key.lang, chPaPK == chPaIN)
 		}
-		if got := fs.fallbackLocaleDW(chDefault, []rune{'\u4E00'}); got != "ja" {
-			t.Fatalf("CJK default locale = %q, want ja", got)
+		if chEnUS.key.lang != "en-US" {
+			t.Fatalf("chainLang(en-US) under directWrite = %q, want en-US", chEnUS.key.lang)
 		}
-		if got := fs.fallbackLocaleDW(chDefault, []rune{rareA}); got != "en-US" {
-			t.Fatalf("non-CJK default locale = %q, want en-US", got)
+		if gotDef, gotExp := fs.fallbackLocaleDW(chDefault, []rune{rareA}), fs.fallbackLocaleDW(chEnUS, []rune{rareA}); gotDef != "en-US" || gotExp != "en-US" {
+			t.Fatalf("en-US default vs explicit mismatch: default=%q explicit=%q", gotDef, gotExp)
 		}
-		if got := fs.fallbackLocaleDW(chUrdu, []rune{0x0627}); got != "ur" {
-			t.Fatalf("explicit Urdu locale = %q, want ur", got)
+
+		// Script-specific CJK rules match shapingLanguage:
+		// Han/Bopomofo follow hanLocale; kana defaults to "ja" and Hangul to "ko"
+		// unless the chain explicitly requests a CJK convention.
+		cases := []struct {
+			name string
+			ch   *chain
+			r    rune
+			want string
+		}{
+			{"han_default_preferred_ja", chDefault, '\u4E00', "ja"},
+			{"bopomofo_default_preferred_ja", chDefault, '\u3105', "ja"},
+			{"hiragana_en_defaults_ja", chEnUS, '\u3042', "ja"},
+			{"katakana_pa_defaults_ja", chPaPK, '\u30A2', "ja"},
+			{"hiragana_explicit_zh_hant", chZhHant, '\u3042', "zh-Hant"},
+			{"hangul_en_defaults_ko", chEnUS, '\uAC00', "ko"},
+			{"hangul_default_defaults_ko", chDefault, '\uAC00', "ko"},
+			{"hangul_explicit_zh_hans", chZhHans, '\uAC00', "zh-Hans"},
+			{"non_cjk_pa_pk", chPaPK, 0x0627, "pa-PK"},
+			{"non_cjk_pa_in", chPaIN, 0x0A05, "pa-IN"},
 		}
+		for _, tc := range cases {
+			if got := fs.fallbackLocaleDW(tc.ch, []rune{tc.r}); got != tc.want {
+				t.Errorf("%s: fallbackLocaleDW = %q, want %q", tc.name, got, tc.want)
+			}
+		}
+
+		// With no preferred languages, Han defaults to zh-Hans while kana/Hangul stay ja/ko.
 		fs.langs = nil
+		if got := fs.fallbackLocaleDW(chDefault, []rune{'\u4E00'}); got != "zh-Hans" {
+			t.Fatalf("no-lang Han locale = %q, want zh-Hans", got)
+		}
+		if got := fs.fallbackLocaleDW(chDefault, []rune{'\u3042'}); got != "ja" {
+			t.Fatalf("no-lang Hiragana locale = %q, want ja", got)
+		}
+		if got := fs.fallbackLocaleDW(chDefault, []rune{'\uAC00'}); got != "ko" {
+			t.Fatalf("no-lang Hangul locale = %q, want ko", got)
+		}
 		if got := fs.fallbackLocaleDW(chDefault, []rune{rareA}); got != "" {
 			t.Fatalf("no-lang non-CJK locale = %q, want empty", got)
+		}
+	})
+
+	t.Run("LocaleWeightItalicQueryIsolation", func(t *testing.T) {
+		regFont := writeTestFallbackFontFrom(t, goregular.TTF, dir, "IsoRegular.ttf", []struct {
+			r   rune
+			gid uint32
+		}{{rareA, 36}}, false)
+		boldSrc := cloneSFNTWithOverrides(t, gobold.TTF, fontOverride{weight: uint16(WeightBold)})
+		boldFont := writeTestFallbackFontFrom(t, boldSrc, dir, "IsoBold.ttf", []struct {
+			r   rune
+			gid uint32
+		}{{rareA, 37}}, false)
+		italFont := writeTestFallbackFontFrom(t, goitalic.TTF, dir, "IsoItalic.ttf", []struct {
+			r   rune
+			gid uint32
+		}{{rareA, 38}}, false)
+		paINFont := writeTestFallbackFontFrom(t, goregular.TTF, dir, "IsoPaIN.ttf", []struct {
+			r   rune
+			gid uint32
+		}{{rareA, 39}}, false)
+
+		fs := newGoFS(t)
+		defer fs.Close()
+		fs.directWrite = true
+		st := newDWFallbackState()
+		var gotQueries []dwFallbackQuery
+		st.queryFn = func(q dwFallbackQuery) (dwFallbackResult, bool) {
+			gotQueries = append(gotQueries, dwFallbackQuery{
+				utf16:  slices.Clone(q.utf16),
+				locale: q.locale,
+				weight: q.weight,
+				italic: q.italic,
+			})
+			switch {
+			case q.locale == "pa-IN":
+				return dwFallbackResult{path: paINFont, index: 0}, true
+			case q.weight >= WeightBold:
+				return dwFallbackResult{path: boldFont, index: 0}, true
+			case q.italic:
+				return dwFallbackResult{path: italFont, index: 0}, true
+			default:
+				return dwFallbackResult{path: regFont, index: 0}, true
+			}
+		}
+		fs.dwFallback = st
+
+		wantUTF16 := []uint16{0xD80C, 0xDC00}
+		steps := []struct {
+			name          string
+			style         Style
+			wantPath      string
+			wantGID       uint32
+			wantLocale    string
+			wantWeight    Weight
+			wantItalic    bool
+			wantRealBold  bool
+			wantRealItal  bool
+			wantSynthBold bool
+			wantOblique   bool
+		}{
+			{"pa_pk_regular", Style{Size: 16, Lang: "pa-PK", Weight: WeightRegular}, regFont, 36, "pa-PK", WeightRegular, false, false, false, false, false},
+			{"pa_in_regular", Style{Size: 16, Lang: "pa-IN", Weight: WeightRegular}, paINFont, 39, "pa-IN", WeightRegular, false, false, false, false, false},
+			{"pa_pk_bold", Style{Size: 16, Lang: "pa-PK", Weight: WeightBold}, boldFont, 37, "pa-PK", WeightBold, false, true, false, false, false},
+			{"pa_pk_italic", Style{Size: 16, Lang: "pa-PK", Weight: WeightRegular, Italic: true}, italFont, 38, "pa-PK", WeightRegular, true, false, true, false, false},
+		}
+
+		for i, step := range steps {
+			p := fs.Layout(string(rareA), step.style, LayoutOptions{})
+			if len(p.Lines) != 1 || len(p.Lines[0].Glyphs) != 1 {
+				t.Fatalf("%s: unexpected layout %+v", step.name, p.Lines)
+			}
+			g := p.Lines[0].Glyphs[0]
+			if g.ID != step.wantGID {
+				t.Fatalf("%s: glyph ID = %d, want %d", step.name, g.ID, step.wantGID)
+			}
+			if len(gotQueries) != i+1 {
+				t.Fatalf("%s: query count = %d, want %d", step.name, len(gotQueries), i+1)
+			}
+			q := gotQueries[i]
+			if !slices.Equal(q.utf16, wantUTF16) || q.locale != step.wantLocale || q.weight != step.wantWeight || q.italic != step.wantItalic {
+				t.Fatalf("%s: captured query = %+v, want utf16=%x locale=%q weight=%d italic=%v",
+					step.name, q, wantUTF16, step.wantLocale, step.wantWeight, step.wantItalic)
+			}
+			fs.mu.Lock()
+			rec := fs.faces[g.Face-1]
+			gotPath := rec.path
+			isBold := rec.weight >= WeightBold
+			isItal := rec.italic
+			isSynthBold := rec.syntheticBold
+			isOblique := rec.oblique
+			fs.mu.Unlock()
+			if gotPath != step.wantPath {
+				t.Fatalf("%s: face path = %q, want %q", step.name, gotPath, step.wantPath)
+			}
+			if isBold != step.wantRealBold || isItal != step.wantRealItal || isSynthBold != step.wantSynthBold || isOblique != step.wantOblique {
+				t.Fatalf("%s: face traits bold=%v italic=%v synthBold=%v oblique=%v, want %v %v %v %v",
+					step.name, isBold, isItal, isSynthBold, isOblique,
+					step.wantRealBold, step.wantRealItal, step.wantSynthBold, step.wantOblique)
+			}
+		}
+
+		// Repeating all 4 queries across a different family chain hits caches with 0 COM and 0 file loads.
+		comBefore, loadsBefore := st.cache.comCalls, st.cache.fileLoads
+		for _, step := range steps {
+			st2 := step.style
+			st2.Family = FontMonospace
+			p := fs.Layout(string(rareA), st2, LayoutOptions{})
+			if got := p.Lines[0].Glyphs[0].ID; got != step.wantGID {
+				t.Fatalf("%s repeat: glyph ID = %d, want %d", step.name, got, step.wantGID)
+			}
+		}
+		if st.cache.comCalls != comBefore || st.cache.fileLoads != loadsBefore {
+			t.Fatalf("repeat queries caused extra work: comCalls %d->%d, fileLoads %d->%d",
+				comBefore, st.cache.comCalls, loadsBefore, st.cache.fileLoads)
 		}
 	})
 

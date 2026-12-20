@@ -23,30 +23,39 @@ const (
 	dwReadingDirectionLeftToRight uint32 = 0
 )
 
-// encodeFallbackRunesUTF16 encodes the non-ignorable runes of g into dst as
-// UTF-16 code units. When the encoded sequence fits in dst, it returns a
-// subslice of dst with usedHeap=false; otherwise it allocates a heap slice and
-// returns usedHeap=true.
-func encodeFallbackRunesUTF16(dst []uint16, g []rune) (buf []uint16, usedHeap bool) {
-	need := 0
-	for _, r := range g {
-		if ignorable(r) {
-			continue
+// trimLeadingIgnorables returns the subslice of g starting at its first
+// non-ignorable rune, or nil when every rune is ignorable. Non-leading
+// variation selectors (U+FE0E/U+FE0F/IVS) and joiners (ZWJ/ZWNJ) are preserved
+// so DirectWrite sees exact presentation and ligature context.
+func trimLeadingIgnorables(g []rune) []rune {
+	for i, r := range g {
+		if !ignorable(r) {
+			return g[i:]
 		}
-		need += utf16RuneLen(r)
 	}
-	if need == 0 {
+	return nil
+}
+
+// encodeFallbackRunesUTF16 encodes g starting at its first non-ignorable rune
+// into dst as UTF-16 code units, preserving non-leading variation selectors
+// and joiners. When the encoded sequence fits in dst, it returns a subslice of
+// dst with usedHeap=false; otherwise it allocates a heap slice and returns
+// usedHeap=true.
+func encodeFallbackRunesUTF16(dst []uint16, g []rune) (buf []uint16, usedHeap bool) {
+	trimmed := trimLeadingIgnorables(g)
+	if len(trimmed) == 0 {
 		return nil, false
+	}
+	need := 0
+	for _, r := range trimmed {
+		need += utf16RuneLen(r)
 	}
 	out := dst[:0]
 	if need > len(dst) {
 		out = make([]uint16, 0, need)
 		usedHeap = true
 	}
-	for _, r := range g {
-		if ignorable(r) {
-			continue
-		}
+	for _, r := range trimmed {
 		out = utf16.AppendRune(out, r)
 	}
 	return out, usedHeap
@@ -85,32 +94,49 @@ func encodeLocaleUTF16NUL(dst []uint16, locale string) (buf []uint16, usedHeap b
 	return out, usedHeap
 }
 
-// fallbackQueryKeyText builds the canonical non-ignorable grapheme key for
-// DirectWrite fallback caching.
+// fallbackQueryKeyText builds the DirectWrite fallback cache key for g,
+// skipping only leading ignorables while preserving trailing variation
+// selectors and joiners so distinct presentation sequences do not collide.
 func fallbackQueryKeyText(g []rune) string {
-	hasIgnorable := false
-	hasNonIgnorable := false
-	for _, r := range g {
-		if ignorable(r) {
-			hasIgnorable = true
-		} else {
-			hasNonIgnorable = true
-		}
-	}
-	if !hasNonIgnorable {
+	trimmed := trimLeadingIgnorables(g)
+	if len(trimmed) == 0 {
 		return ""
 	}
-	if !hasIgnorable {
-		return string(g)
+	return string(trimmed)
+}
+
+func isHighSurrogate(u uint16) bool { return u >= 0xD800 && u <= 0xDBFF }
+func isLowSurrogate(u uint16) bool  { return u >= 0xDC00 && u <= 0xDFFF }
+
+// dwMappedCoversQuery reports whether a DirectWrite MapCharacters result of
+// mappedLen UTF-16 code units covers the entire query cluster. Trailing
+// unmapped code units are accepted only when mappedLen does not bisect a
+// UTF-16 surrogate pair and every remaining code point is ignorable.
+func dwMappedCoversQuery(utf16Units []uint16, mappedLen uint32) bool {
+	total := len(utf16Units)
+	if mappedLen == 0 || uint64(mappedLen) > uint64(total) {
+		return false
 	}
-	var b strings.Builder
-	b.Grow(len(g) * 4)
-	for _, r := range g {
+	n := int(mappedLen)
+	if n == total {
+		return true
+	}
+	if isHighSurrogate(utf16Units[n-1]) && isLowSurrogate(utf16Units[n]) {
+		return false
+	}
+	for _, r := range utf16.Decode(utf16Units[n:]) {
 		if !ignorable(r) {
-			b.WriteRune(r)
+			return false
 		}
 	}
-	return b.String()
+	return true
+}
+
+// dwFallbackScaleValid reports whether the scale output from MapCharacters is a
+// finite positive float32.
+func dwFallbackScaleValid(scale float32) bool {
+	f := float64(scale)
+	return scale > 0 && !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
 // dwAtomicAddRef increments a COM reference count without resurrecting a
@@ -447,11 +473,10 @@ func newDWFallbackCache(hitsCap, missesCap, facesCap int) *dwFallbackCache {
 // dwFallbackState holds the lazy DirectWrite system font fallback handle and
 // bounded deduplication caches for one FontSystem (accessed under fs.mu).
 type dwFallbackState struct {
-	engine     *dwFontFallback
-	initTried  bool
-	cache      *dwFallbackCache
-	queryFn    func(dwFallbackQuery) (dwFallbackResult, bool)
-	describeFn func(path string, index int) (faceDesc, ColorFormat, *cmapEntry, bool)
+	engine    *dwFontFallback
+	initTried bool
+	cache     *dwFallbackCache
+	queryFn   func(dwFallbackQuery) (dwFallbackResult, bool)
 }
 
 func newDWFallbackState() *dwFallbackState {
@@ -495,17 +520,7 @@ func (fs *FontSystem) ensureDWFallback() *dwFallbackState {
 }
 
 func (fs *FontSystem) fallbackLocaleDW(ch *chain, g []rune) string {
-	lang := ch.key.lang
-	if cjkScript(graphemeScript(g)) {
-		return cjkTags[fs.hanLocale(lang)]
-	}
-	if lang != "" {
-		return lang
-	}
-	if len(fs.langs) > 0 {
-		return fs.langs[0]
-	}
-	return ""
+	return fs.scriptLocaleTag(graphemeScript(g), ch.key.lang)
 }
 
 // fallbackFaceDW queries DirectWrite's system font fallback when the static
@@ -617,17 +632,7 @@ func (fs *FontSystem) resolveDWFallbackMeta(st *dwFallbackState, path string, in
 	meta := &dwFontMeta{normPath: norm, path: canonPath, index: index}
 	st.cache.fileLoads++
 
-	var (
-		desc  faceDesc
-		col   ColorFormat
-		cmEnt *cmapEntry
-		ok    bool
-	)
-	if st.describeFn != nil {
-		desc, col, cmEnt, ok = st.describeFn(canonPath, index)
-	} else {
-		desc, col, cmEnt, ok = describeDWFallbackFile(canonPath, index)
-	}
+	desc, col, cmEnt, ok := describeDWFallbackFile(canonPath, index)
 	if ok {
 		meta.desc = desc
 		meta.color = col

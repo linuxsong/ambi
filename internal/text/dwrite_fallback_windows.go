@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows && (amd64 || arm64)
 
 package text
 
@@ -290,6 +290,8 @@ func (r *dwFallbackRef) release() {
 
 // dwFontFallback wraps IDWriteFontFallback obtained from
 // IDWriteFactory2::GetSystemFontFallback with deterministic release semantics.
+// Callers must serialize mapCharacters and close under FontSystem.mu; the
+// lock-free GlyphRasterizer never accesses dwFontFallback.
 type dwFontFallback struct {
 	ref     *dwFallbackRef
 	cleanup runtime.Cleanup
@@ -383,7 +385,13 @@ func (f *dwFontFallback) mapCharacters(q dwFallbackQuery) (dwFallbackResult, boo
 	if mappedFont != 0 {
 		defer comRelease(mappedFont)
 	}
-	if hr < 0 || mappedFont == 0 || mappedLen == 0 {
+	if hr < 0 || mappedFont == 0 || !dwMappedCoversQuery(q.utf16, mappedLen) {
+		return dwFallbackResult{}, false
+	}
+	// Reject invalid scale outputs. Valid scales are not applied to em size:
+	// fallback faces keep the requested size to preserve the shared cross-platform
+	// shaping model (matching CoreText and Skia) without per-query scaling.
+	if !dwFallbackScaleValid(scale) {
 		return dwFallbackResult{}, false
 	}
 

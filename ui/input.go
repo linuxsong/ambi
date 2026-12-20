@@ -56,6 +56,12 @@ func (f *frame) blocked(n *node) bool {
 // of an anchored layer: a press on a menu's padding or separator does not
 // reach the element the menu was declared in.
 func target(f *frame, hit *node, ok func(*node) bool) *node {
+	return targetUntil(f, hit, ok, nil)
+}
+
+// targetUntil behaves like target, and also stops returning nil when stop
+// matches a non-matching node (after checking ok on that node).
+func targetUntil(f *frame, hit *node, ok, stop func(*node) bool) *node {
 	for n := hit; n != nil; n = f.parent(n) {
 		// Anonymous buttons and checkboxes still own their hit area.
 		if n.disabled && n.interactive() && (n.id != "" || n.role == RoleButton || n.role == RoleCheckbox) {
@@ -64,7 +70,7 @@ func target(f *frame, hit *node, ok func(*node) bool) *node {
 		if ok(n) {
 			return n
 		}
-		if n.isBusy() || n.layer != nil || n.kind == kindWebView {
+		if (stop != nil && stop(n)) || n.isBusy() || n.layer != nil || n.kind == kindWebView {
 			return nil
 		}
 	}
@@ -142,6 +148,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	defer func() { w.interact.pointerMods = 0 }()
 	var downPlan pointerDownPlan
 	if e.Kind == platform.PointerDown {
+		w.bumpKillSeq()
 		downPlan = w.planPointerDown(f, p, e)
 		if downPlan.hostConflict {
 			w.dismissLayers(downPlan.hit, p, e.Button)
@@ -150,6 +157,13 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	}
 	if e.Kind == platform.PointerMove && (w.hidden || w.frozenTrayPanel()) {
 		return
+	}
+	prevP, hadPrev := w.interact.pointerPos, w.interact.pointerIn
+	keyAtWasSet := false
+	if e.Kind == platform.PointerMove {
+		if ms := w.activePopupMenu(f); ms != nil && ms.keyAt != nil {
+			keyAtWasSet = true
+		}
 	}
 	w.interact.pointerPos, w.interact.pointerIn = p, e.Kind != platform.PointerLeave
 	w.clearMovedMenuKeyAt(f, p, !w.interact.pointerIn)
@@ -197,6 +211,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 		if w.menuBarFocus != nil && w.captureID() == "" {
 			w.hoverMenuBar(f, hit)
 		}
+		w.handleMenuPointerMove(f, hit, p, prevP, hadPrev, keyAtWasSet)
 		w.pointerMoved(f, p, Modifiers(e.Mods))
 		if w.inputRevoked() || w.presented != f {
 			return
@@ -238,6 +253,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	case platform.PointerUp:
 		w.pointerUp(f, p, e, true)
 	case platform.PointerLeave:
+		w.cancelMenuPointerOnLeave()
 		w.leaveHostHover(e.Mods)
 		w.setHoverChain(nil)
 		w.scheduleTooltip("")
@@ -388,7 +404,7 @@ func (w *windowRuntime) capturePress(n *node) gestureToken {
 		st = w.state(n.id)
 	}
 	if st != nil {
-		st.setPressed(true)
+		w.setStatePressed(n.id, st, true)
 	}
 	tok := w.interact.armCapture(n.id, w.interact.pointerPos, n.onDrag != nil)
 	if press {
@@ -407,7 +423,7 @@ func (w *windowRuntime) releasePress(endSelection bool) string {
 		w.endSelecting(id)
 	}
 	if st := w.states[id]; st != nil {
-		st.setPressed(false)
+		w.setStatePressed(id, st, false)
 	}
 	if n := w.presentedNode(id); n.pressStyle() {
 		w.markPaintState(id)
@@ -554,7 +570,7 @@ func (w *windowRuntime) setHoverChain(chain []string) {
 	left, entered := hoverChanges(old, next)
 	for _, id := range left {
 		if st := w.states[id]; st != nil {
-			st.setHovered(false)
+			w.setStateHovered(id, st, false)
 		}
 		w.scheduleHoverInvalidation(id)
 	}
@@ -565,7 +581,7 @@ func (w *windowRuntime) setHoverChain(chain []string) {
 			st = w.newHoverState(id)
 		}
 		if st != nil {
-			st.setHovered(true)
+			w.setStateHovered(id, st, true)
 		}
 		w.scheduleHoverInvalidation(id)
 	}

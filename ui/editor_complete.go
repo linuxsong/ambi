@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"unicode/utf8"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // completionID identifies one request, even if the editor is remounted
@@ -315,14 +317,14 @@ func (w *windowRuntime) selectCompletion(n *node, c *completionState, key KeyNam
 
 // editorKey handles a key in a focused Editor: the open list's keys, the
 // completion shortcut, the editor's OnKeyDown, then its editing keys.
-func (w *windowRuntime) editorKey(n *node, e KeyEvent) bool {
+func (w *windowRuntime) editorKey(n *node, e KeyEvent, cmd platform.EditCommand) bool {
 	ed := w.fieldEdit(n)
 	if ed == nil {
 		return false
 	}
 	spec := n.tf.editor
 	c := &ed.cmp
-	if c.open && e.Mods == 0 {
+	if c.open && !n.tf.readOnly && e.Mods == 0 {
 		switch e.Key {
 		case "down", "up", "pagedown", "pageup":
 			if !c.stale {
@@ -335,7 +337,7 @@ func (w *windowRuntime) editorKey(n *node, e KeyEvent) bool {
 			}
 		}
 	}
-	if e.Key == "space" && e.Mods == ModCtrl {
+	if !n.tf.readOnly && e.Key == "space" && e.Mods == ModCtrl {
 		w.requestCompletion(n, ed, TriggerExplicit)
 		return true
 	}
@@ -349,6 +351,9 @@ func (w *windowRuntime) editorKey(n *node, e KeyEvent) bool {
 			w.submitField(n)
 			return true
 		case ModShift:
+			if n.tf.readOnly {
+				return false
+			}
 			ed.record(editTyping)
 			ed.insert("\n")
 			w.closeCompletion(n, ed)
@@ -356,7 +361,7 @@ func (w *windowRuntime) editorKey(n *node, e KeyEvent) bool {
 			return true
 		}
 	}
-	return w.editKey(n, e)
+	return w.editKey(n, e, cmd)
 }
 
 // completionLayer adds the open completion list of a focused editor to the
@@ -373,13 +378,15 @@ func (b *builder) completionLayer(n *node, owner View) {
 		return
 	}
 	th := b.th
+	m := b.controlMetricsForNode(n)
+	rowH := m.completionRowMinH
 	id := n.id
 	key, result := completionID{id, st.edit.epoch, c.seq}, c.result
 	custom := n.tf.editor.completionRow
 	cx := b.buildNodeContext(n)
 	list := Div().ID("completions").Column().PaddingY(completionPadding).Background(th.Surface).Border(1, th.Border).
-		Radius(th.Radius).Shadow(shadowMdPreset).MinWidth(180).MaxWidth(480).
-		MaxHeight(completionRows*completionRowH + 2*completionPadding + 2).OverflowYScroll().
+		Radius(m.radius).Shadow(shadowMdPreset).MinWidth(180).MaxWidth(480).
+		MaxHeight(completionRows*rowH + 2*completionPadding + 2).OverflowYScroll().
 		Role(RoleList).Label(b.appStrings().Completions)
 	if c.stale {
 		list.Opacity(0.6)
@@ -405,7 +412,7 @@ func (b *builder) completionLayer(n *node, owner View) {
 	}
 	for i, it := range c.items {
 		i := i
-		row := Div().ID(strconv.Itoa(i)).PaddingX(8).MinHeight(completionRowH).Shrink(0).
+		row := Div().ID(strconv.Itoa(i)).PaddingX(m.fieldPadX).MinHeight(rowH).Shrink(0).
 			Role(RoleRow).Label(it.Label).Selected(i == c.sel).Cursor(CursorPointer).
 			HoverStyle(func(s *Style) { s.Background(th.SurfaceHover) }).
 			OnClick(func(*Cx) {
@@ -431,14 +438,14 @@ func (b *builder) completionLayer(n *node, owner View) {
 	content := Div().Row().AlignItems(Start).Gap(4).Child(list)
 	if c.sel >= 0 && c.items[c.sel].Info != nil {
 		content.Child(Div().ID("completion-info").Column().Padding(10).Background(th.Surface).Border(1, th.Border).
-			Radius(th.Radius).Shadow(shadowMdPreset).MaxWidth(360).localChild(verifyValue(w, "completion info:"+id, c.items[c.sel].Info)))
+			Radius(m.radius).Shadow(shadowMdPreset).MaxWidth(360).localChild(verifyValue(w, "completion info:"+id, c.items[c.sel].Info)))
 	}
 	layer := Anchored(content).Gap(2).OnDismiss(func(*Cx) {
 		if n, ed := w.requestEditor(key); ed != nil {
 			w.closeCompletion(n, ed)
 		}
 	})
-	ts := textStyle{color: th.Text, size: th.FontSize, weight: Regular, family: th.FontFamily.id, layoutDirection: n.ts.layoutDirection, lang: n.ts.lang, fixedTextScale: n.ts.fixedTextScale}
+	ts := textStyle{color: th.Text, size: m.fontSize, weight: Regular, family: th.FontFamily.id, layoutDirection: n.ts.layoutDirection, lang: n.ts.lang, fixedTextScale: n.ts.fixedTextScale}
 	b.deferLayer(deferredLayer{el: layer, anchor: n, owner: owner, scope: n.id, ts: ts, atCaret: true})
 }
 

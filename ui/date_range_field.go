@@ -186,6 +186,11 @@ func (e *DateRangeFieldElement) allowsRange(r DateRange) bool {
 }
 
 func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope string, dir LayoutDirection, disabled bool) *DivElement {
+	if b.formReadOnly() && !e.readOnly {
+		local := *e
+		local.readOnly = true
+		e = &local
+	}
 	th := b.th
 	str := b.appStrings()
 	full := joinID(scope, e.id)
@@ -235,15 +240,16 @@ func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope strin
 		placeholder = e.placeholder
 	}
 
-	segFontSize := resolveStaticFontSize(&e.style, th)
+	m := b.controlMetrics(&e.style)
+	segFontSize := resolveStaticFontSizeWithDefault(&e.style, th, m.fontSize)
 	segTextScale := b.controlTextScale(&e.style)
 	startSeg := &segmentedField{
 		full: startFull, dates: dates, tokens: tokens,
-		readOnly: e.readOnly, disabled: disabled, rangeRoot: full, fontSize: segFontSize, textScale: segTextScale,
+		readOnly: e.readOnly, disabled: disabled, rangeRoot: full, fontSize: segFontSize, textScale: segTextScale, metrics: m,
 	}
 	endSeg := &segmentedField{
 		full: endFull, dates: dates, tokens: tokens,
-		readOnly: e.readOnly, disabled: disabled, rangeRoot: full, fontSize: segFontSize, textScale: segTextScale,
+		readOnly: e.readOnly, disabled: disabled, rangeRoot: full, fontSize: segFontSize, textScale: segTextScale, metrics: m,
 	}
 
 	firstSegID := firstSegmentID(startSeg)
@@ -346,8 +352,8 @@ func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope strin
 	segHeightScale := max(float32(1), segTextScale)
 	def := &Style{}
 	def.Row().AlignItems(Center).Gap(4).PaddingX(4).
-		MinHeight(th.ControlHeight*segHeightScale).Radius(th.Radius).Border(1, invalidBorderColor(th, invalid)).
-		Background(th.Surface).TextColor(th.Text).AlignSelf(Start).applyBodyDefaults(th)
+		MinHeight(m.minHeight).Radius(m.radius).Border(1, invalidBorderColor(th, invalid)).
+		Background(th.Surface).TextColor(th.Text).AlignSelf(Start).applyControlBodyDefaults(m.fontSize)
 	root.defaults = def
 	root.defStates = inputFocusStates(th, invalid, nil, []func(*Style){func(s *Style) { s.Opacity(0.5).Cursor(CursorDefault) }})
 
@@ -471,7 +477,7 @@ func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope strin
 
 	if !e.hideCalendar && !e.readOnly {
 		btn := Button(dateRangePopupButton, "").Label(str.ChooseDate).Icon(IconCalendar).
-			Width(th.ControlHeight).Height((th.ControlHeight - 4) * segHeightScale).Disabled(disabled)
+			Width(m.baseHeight).Height(roundControlPx((m.baseHeight - 4) * segHeightScale)).Disabled(disabled)
 		if !disabled {
 			btn.OnClick(func(cx *Cx) {
 				if rootStorage.comp.(dateRangeFieldState).open {
@@ -481,7 +487,7 @@ func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope strin
 				}
 			})
 		}
-		root.Child(btn.lower(th).Expanded(open))
+		root.Child(btn.lowerButtonMetrics(th, false, m).Expanded(open))
 	}
 
 	if open {
@@ -489,7 +495,7 @@ func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope strin
 		if popLabel == "" {
 			popLabel = str.ChooseDate
 		}
-		cellSize := max(th.ControlHeight, 30) * b.controlHeightScale(&e.style)
+		cellSize := m.calendarCellSize
 		popBudget := max(float32(0), b.popupAvailableWidth()-28)
 		reqMonths := e.requestedMonths()
 		sideBySide := len(e.presets) > 0 && popBudget >= rangeCalendarWidth(reqMonths, cellSize)+dateRangePresetWidth+12
@@ -546,7 +552,7 @@ func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope strin
 						}
 					})
 				}
-				presetGroup.Child(btn.lowerButtonScaled(th, false, b.controlHeightScale(&e.style)).Selected(selected))
+				presetGroup.Child(btn.lowerButtonMetrics(th, false, m).Selected(selected))
 			}
 			wrap := Div()
 			if sideBySide {
@@ -559,7 +565,7 @@ func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope strin
 		}
 
 		pop := Popover(dateRangePopupDialog).Label(popLabel).FocusOnOpen(true).
-			TextRole(TextRoleBody).
+			FontSize(m.fontSize).FontWeight(Regular).LineHeight(0).
 			OnDismiss(func(cx *Cx) {
 				closePopup(cx, false)
 			}).

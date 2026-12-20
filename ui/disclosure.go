@@ -50,9 +50,17 @@ func (d *DisclosureElement) Disabled(disabled bool) *DisclosureElement {
 }
 
 func (d *DisclosureElement) lower(th *Theme) *DivElement {
+	return d.lowerWithMetrics(th, effectiveMetrics(th, ControlSizeRegular, 1))
+}
+
+func (d *DisclosureElement) lowerDisclosure(b *builder) *DivElement {
+	return d.lowerWithMetrics(b.th, b.controlMetrics(&d.style))
+}
+
+func (d *DisclosureElement) lowerWithMetrics(th *Theme, m controlMetrics) *DivElement {
 	root := &DivElement{base: d.base}
 	def := &Style{}
-	def.Column().Gap(4).TextColor(th.Text).applyBodyDefaults(th)
+	def.Column().Gap(4).TextColor(th.Text).applyControlBodyDefaults(m.fontSize)
 	root.defaults = def
 	root.defStates = stateStyles{disabled: []func(*Style){func(s *Style) { s.Opacity(0.5) }}}
 
@@ -61,13 +69,13 @@ func (d *DisclosureElement) lower(th *Theme) *DivElement {
 		icon = IconChevronDown
 	}
 	title := Div().ID("title").Expanded(d.expanded).
-		Child(Icon(icon).FontSize(th.FontSize-2).TextColor(th.TextMuted).Shrink(0), Text(d.title).Truncate())
+		Child(Icon(icon).FontSize(max(10, m.fontSize-2)).TextColor(th.TextMuted).Shrink(0), Text(d.title).Truncate())
 	title.role = RoleButton
 	title.label, title.hasLabel = d.title, true
 	title.focusable, title.presentational = true, true
 	titleDef := &Style{}
-	titleDef.Row().AlignItems(Center).Gap(6).MinHeight(th.ControlHeight).PaddingX(8).
-		Radius(th.Radius).TextColor(th.Text).Cursor(CursorPointer).Shrink(0)
+	titleDef.Row().AlignItems(Center).Gap(m.gap).MinHeight(m.minHeight).PaddingX(m.fieldPadX).
+		Radius(m.radius).TextColor(th.Text).Cursor(CursorPointer).Shrink(0)
 	th.fastTransition(titleDef)
 	title.defaults = titleDef
 	title.defStates = stateStyles{

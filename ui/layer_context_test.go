@@ -317,7 +317,10 @@ func TestLayerContextSubmenuAndNestedLayerPropagation(t *testing.T) {
 	anchor := newTestLayerAnchor(b, win, "opener", localTh.Text, 90)
 	anchor.owner = newView(func(*Cx) Element { return Div() })
 
-	ms := &menuState{open: true, active: 0, sub: 0, subActive: -1}
+	ms := &menuState{open: true, stack: &menuStack{levels: []menuLevel{
+		{menuID: "opener/menu", active: 0, openSub: 0, openSubID: "more"},
+		{menuID: "opener/menu/more/menu", parentID: "opener/menu/more", active: -1, openSub: -1},
+	}}}
 	items := []MenuItem{{ID: "more", Title: "More", Items: []MenuItem{{ID: "leaf", Title: "Leaf"}}}}
 	b.ctx, b.th = localCtx, localTh
 	b.addMenuLayer(anchor, ms, items)
@@ -437,7 +440,7 @@ func TestLayerContextLazyLayerBoundaryAndContextIsolation(t *testing.T) {
 	anchor := b.newNode(nodeBuild{kind: kindDiv, id: "a", owner: compOwner}, win)
 	selNode := b.newNode(nodeBuild{kind: kindText, id: "sel", owner: compOwner, selectable: true, text: "hello"}, win)
 	b.ids["sel"] = selNode
-	w.states["sel"] = &elemState{menu: &menuState{open: true, builtinText: true, active: -1, sub: -1}}
+	w.states["sel"] = &elemState{menu: &menuState{open: true, builtinText: true}}
 	w.builtinTextMenus = []string{"sel"}
 
 	wvNode := b.newNode(nodeBuild{kind: kindWebView, id: "wv", owner: compOwner, wv: &webViewNode{}}, win)
@@ -447,7 +450,7 @@ func TestLayerContextLazyLayerBoundaryAndContextIsolation(t *testing.T) {
 	w.hosts = map[string]*hostState{
 		"wv": {
 			optMenu: &webOptionPopup{menu: &platform.WebViewOptionMenu{Anchor: platform.Rect{X: 4, Y: 4, W: 80, H: 20}, Items: []platform.WebViewOptionItem{{Label: "Opt"}}}},
-			ctxMenu: &webContextPopup{menu: &platform.WebViewContextMenu{X: 5, Y: 5, Items: []platform.WebViewContextMenuItem{{Action: 1, Label: "Ctx"}}}, ms: &menuState{active: -1, sub: -1}},
+			ctxMenu: &webContextPopup{menu: &platform.WebViewContextMenu{X: 5, Y: 5, Items: []platform.WebViewContextMenuItem{{Action: 1, Label: "Ctx"}}}, ms: newMenuState()},
 		},
 		"a/bounded/wv2": {optMenu: &webOptionPopup{menu: &platform.WebViewOptionMenu{Anchor: platform.Rect{X: 4, Y: 4, W: 80, H: 20}, Items: []platform.WebViewOptionItem{{Label: "Opt2"}}}}},
 	}

@@ -87,8 +87,12 @@ func (g *Gallery) Render(cx *ui.Cx) ui.Element {
 				}
 				cx.App().SetLayoutDirection(direction)
 			})).
-		Child(ui.Select("appearance", []string{"System", "Light", "Dark"}, selected).Label("Theme").
-			OnChange(func(cx *ui.Cx, index int) { setGalleryAppearance(cx.App(), galleryAppearances[index]) }))
+		Child(ui.SelectStrings("appearance", []string{"System", "Light", "Dark"}).SelectedKey([]string{"System", "Light", "Dark"}[selected]).Label("Theme").
+			OnSelect(func(cx *ui.Cx, _ string, item string) {
+				if i := slices.Index([]string{"System", "Light", "Dark"}, item); i >= 0 {
+					setGalleryAppearance(cx.App(), galleryAppearances[i])
+				}
+			}))
 	for i, s := range g.sections {
 		i := i
 		item := ui.Div().ID(s.id).Row().AlignItems(ui.Center).PaddingX(10).Height(32).Radius(6).

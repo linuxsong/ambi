@@ -1018,8 +1018,15 @@ func TestDialogDismissOnBackdrop(t *testing.T) {
 					var content Element
 					switch kind {
 					case "select":
-						content = Select("pick", []string{"Alpha", "Beta"}, selIdx).
-							OnChange(func(_ *Cx, i int) { selIdx = i })
+						opts := []string{"Alpha", "Beta"}
+						content = SelectStrings("pick", opts).SelectedKey(opts[selIdx]).
+							OnSelect(func(_ *Cx, _ string, item string) {
+								if item == "Beta" {
+									selIdx = 1
+								} else {
+									selIdx = 0
+								}
+							})
 					case "menu":
 						content = Button("more", "More").Menu(MenuItem{Title: "One"})
 					case "popover":

@@ -59,18 +59,21 @@ type window struct {
 	reportedState             platform.WindowState
 	pendingPlacement          string // validated opaque placement awaiting first show when created Hidden
 	savedPlacement            string // latest normal-state opaque placement (empty until first shown)
+	lastDisplayID             string // latest canonical display ID reported for this window
+	displaySyncQueued         bool
 
 	width, height, scale float64 // last reported logical size and scale
 	titleBar             *overlayTitleBar
 
-	frameRequested  bool
-	inFrame         bool
-	cachedOcclusion atomic.Uint64
-	occlusionArgs   [2]uintptr // reusable receiver and selector for SyscallN
-	link            objc.ID    // CADisplayLink from -[NSView displayLinkWithTarget:selector:]
-	linkPaused      bool
-	linkFiring      bool    // display link ticked since last pause/fallback
-	timer           objc.ID // one-shot NSTimer when no display link is available
+	frameRequested         bool
+	inFrame                bool
+	pendingResetPrediction bool
+	cachedOcclusion        atomic.Uint64
+	occlusionArgs          [2]uintptr // reusable receiver and selector for SyscallN
+	link                   objc.ID    // CADisplayLink from -[NSView displayLinkWithTarget:selector:]
+	linkPaused             bool
+	linkFiring             bool    // display link ticked since last pause/fallback
+	timer                  objc.ID // one-shot NSTimer when no display link is available
 
 	cursor        platform.Cursor
 	pointerInside bool
@@ -339,6 +342,9 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 	if panel == nil && !w.hidden && !w.usesNativeSheet() {
 		w.refreshPlacement()
 	}
+	if panel == nil {
+		w.refreshDisplayOwnership(false)
+	}
 	w.syncLayer(w.width, w.height, w.scale)
 	if w.titleBar != nil {
 		w.startTitleBarObservation()
@@ -595,6 +601,7 @@ func (w *window) Activate() {
 			return
 		}
 		w.syncOcclusion()
+		w.queueDisplayOwnershipSync()
 		if w.attach == attachSheetActive {
 			w.reportStateIfChanged()
 		}
@@ -657,6 +664,7 @@ func (w *window) Activate() {
 			w.pendingPlacement = ""
 		}
 		w.refreshPlacement()
+		w.queueDisplayOwnershipSync()
 		w.syncOcclusion()
 		w.h.VisibilityChanged(true)
 		if w.live() && !w.hidden {
@@ -781,6 +789,7 @@ func (w *window) finishHide() {
 func (w *window) fullScreenEntered() {
 	w.phase = phaseFullScreen
 	w.updateTitleBar()
+	w.queueDisplayOwnershipSync()
 	w.reportStateIfChanged()
 	if !w.live() {
 		return
@@ -929,6 +938,7 @@ func (w *window) fullScreenExitFailed() {
 	w.phase = phaseFullScreen
 	w.pendingAction = pendingNone
 	w.updateTitleBar()
+	w.queueDisplayOwnershipSync()
 	w.reportStateIfChanged()
 	w.reconcileNativeAttachment()
 	w.reconcileChildAttachments()
@@ -960,8 +970,8 @@ func (w *window) teardown() {
 	w.stopFrames()
 	w.watchWebFocus(false)
 	for id, h := range w.webHosts {
-		h.destroy()
 		delete(w.webHosts, id)
+		h.destroy()
 	}
 	w.webOrder, w.failedHosts = nil, nil
 	if w.accessKit != nil {
@@ -1236,6 +1246,10 @@ func (w *window) deliverFrame(info platform.FrameInfo) {
 	if w.app.pasteboardReads > 0 {
 		w.pauseFrames() // the request stays; readPasteboard schedules it
 		return
+	}
+	if w.pendingResetPrediction {
+		info.ResetPrediction = true
+		w.pendingResetPrediction = false
 	}
 	w.frameRequested = false
 	w.inFrame = true

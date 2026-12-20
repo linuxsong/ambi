@@ -28,3 +28,6 @@ func idleProbeRecordWSIPresent()                 {}
 func idleProbeRecordExternal(uint64)             {}
 func idleProbeRecordError(error)                 {}
 func idleProbeNotePresentReceipt(*windowRuntime) {}
+func currentOSThreadID() uint64                  { return 0 }
+func idleProbeSetRenderThreadID(uint64)          {}
+func idleProbeClearRenderThreadID(uint64)        {}

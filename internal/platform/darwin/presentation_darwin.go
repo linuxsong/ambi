@@ -1,4 +1,4 @@
-//go:build darwin && !ios && arm64 && ambi_metrics
+//go:build darwin && !ios && arm64
 
 package darwin
 
@@ -57,8 +57,8 @@ func initPresentationRuntime(msgSend uintptr) {
 func registerMetalPresentationClass(reg func(name, super string, methods []objc.MethodDef) objc.Class) {
 	clsMetalLayer = reg("AmbiMetalLayer", "CAMetalLayer", []objc.MethodDef{
 		{Cmd: selNextDrawable, Fn: func(self objc.ID, cmd objc.SEL) objc.ID {
-			probe := presentProbe
-			if metalLayerPendingBindings.Load() == 0 && probe == nil {
+			probing := probeActive()
+			if metalLayerPendingBindings.Load() == 0 && !probing {
 				return msgSuperRetID(&objcSuper{receiver: self, class: clsMetalLayer}, cmd)
 			}
 			var b *layerBinder
@@ -69,12 +69,12 @@ func registerMetalPresentationClass(reg func(name, super string, methods []objc.
 				}
 			}
 			var start time.Time
-			if probe != nil {
-				start = time.Now()
+			if probing {
+				start = probeAcquireStart()
 			}
 			drawable := msgSuperRetID(&objcSuper{receiver: self, class: clsMetalLayer}, cmd)
-			if probe != nil && drawable != 0 {
-				probe.acquired(frameID, drawable, start, time.Now())
+			if probing && drawable != 0 {
+				probeAcquired(frameID, drawable, start)
 			}
 			if drawable != 0 && b != nil && frameID != 0 {
 				if s := ensureMetalLayerSlots().acquireDrawable(b.windowToken, frameID, uintptr(drawable)); s != nil && s.handler != 0 {
@@ -166,7 +166,7 @@ func lookupFeedbackApp(token uint64) *app {
 }
 
 func (a *app) initPresentationFeedback() {
-	if presentProbe == nil {
+	if !probeActive() {
 		initPresentProbe()
 	}
 	a.drainFeedbackFn = a.drainPresentationFeedback
@@ -198,9 +198,7 @@ func (a *app) dispatchPresentationFeedback(windowToken uint64, fb platform.Prese
 	if w == nil || w.closed || w.destroyed || w.panel != nil {
 		return
 	}
-	if presentProbe != nil {
-		presentProbe.feedback(fb)
-	}
+	probeFeedback(fb)
 	if ph, ok := w.h.(platform.PresentationHandler); ok {
 		ph.Presented(fb)
 	}

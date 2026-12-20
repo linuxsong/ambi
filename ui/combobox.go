@@ -131,8 +131,9 @@ type comboState struct {
 const comboRows = 8
 
 func (c *ComboboxElement) lowerFrameWith(b *builder, scope, value string, bind *Value[string]) *DivElement {
+	m := b.controlMetrics(&c.style)
 	d := (&TextFieldElement{base: c.base, value: value, placeholder: c.placeholder, readOnly: c.readOnly,
-		onSubmit: c.onSubmit, onChange: c.onChange}).lowerWithScaled(b.th, value, bind, b.controlHeightScale(&c.style))
+		onSubmit: c.onSubmit, onChange: c.onChange}).lowerWithMetrics(b.th, value, bind, m, b.formReadOnly())
 	d.role = RoleComboBox
 	b.suggestingField(d, scope, c.suggestions, c.onSelect, c.suggestionContent)
 	return d
@@ -293,8 +294,8 @@ func (b *builder) comboLayer(n *node, owner View) {
 	if c == nil {
 		return
 	}
-	if n.disabled {
-		c.state.close() // includes disabling an ancestor
+	if n.disabled || n.isHidden() {
+		c.state.close() // includes disabling or hiding an ancestor
 		return
 	}
 	if n.id == "" || w.focus != n.id || !c.state.open || len(c.options) == 0 || w.composing {
@@ -302,8 +303,9 @@ func (b *builder) comboLayer(n *node, owner View) {
 	}
 	n.expanded = 2 // Publish expanded only when this frame actually shows the list.
 	th, full := b.th, n.id
-	list := Div().ID("suggestions").Column().PaddingY(4).Background(th.Surface).Border(1, th.Border).Radius(th.Radius).
-		Shadow(shadowMdPreset).MaxHeight(comboRows*28+10).OverflowYScroll().Role(RoleList).Label(b.appStrings().Suggestions).
+	m := b.controlMetricsForNode(n)
+	list := Div().ID("suggestions").Column().PaddingY(4).Background(th.Surface).Border(1, th.Border).Radius(m.radius).
+		Shadow(shadowMdPreset).MaxHeight(comboRows*m.menuRowMinH+10).OverflowYScroll().Role(RoleList).Label(b.appStrings().Suggestions).
 		Enter(popupEnter).EffectOrigin(0.5, 0).
 		EnterTiming(Timing{Duration: th.durationFast(), Easing: th.EasingEnter})
 	var cx *Cx
@@ -317,22 +319,22 @@ func (b *builder) comboLayer(n *node, owner View) {
 		i := i
 		id := c.rowID(i)
 		highlighted := i == c.state.active
-		row := Div().ID(id).Row().AlignItems(Center).PaddingX(10).Shrink(0).
+		row := Div().ID(id).Row().AlignItems(Center).PaddingX(m.selectPadX).Shrink(0).
 			Role(RoleRow).Label(opt).Selected(highlighted).Cursor(CursorPointer).
 			HoverStyle(func(s *Style) { s.Background(th.SurfaceHover) }).
 			OnClick(func(cx *Cx) { c.accept(cx, full, i) })
 		if c.content != nil {
-			row.MinHeight(28)
+			row.MinHeight(m.menuRowMinH)
 			row.presentational = true
 			row.localChild(verifyValue(w, "suggestion content:"+full+"/"+id, func() Element {
 				return c.content(cx, i, OptionState{Highlighted: highlighted})
 			}))
 		} else {
 			label := Text(opt)
-			if m, ok := optionMatch(opt, query); ok && m.End > m.Start {
-				label = Rich(MatchedSpans(opt, []TextRange{m}, func(s TextSpan) TextSpan { return s.FontWeight(Semibold) })...)
+			if match, ok := optionMatch(opt, query); ok && match.End > match.Start {
+				label = Rich(MatchedSpans(opt, []TextRange{match}, func(s TextSpan) TextSpan { return s.FontWeight(Semibold) })...)
 			}
-			row.MinHeight(28).Child(label.Truncate().Grow(1))
+			row.MinHeight(m.menuRowMinH).Child(label.Truncate().Grow(1))
 		}
 		a := row.attrs()
 		a.suggestionFor, a.index = full, i
@@ -346,6 +348,6 @@ func (b *builder) comboLayer(n *node, owner View) {
 		c.state.close()
 		cx.w.markDirty()
 	})
-	ts := textStyle{color: th.Text, size: th.FontSize, weight: Regular, family: th.FontFamily.id, layoutDirection: n.ts.layoutDirection, lang: n.ts.lang, fixedTextScale: n.ts.fixedTextScale}
+	ts := textStyle{color: th.Text, size: m.fontSize, weight: Regular, family: th.FontFamily.id, layoutDirection: n.ts.layoutDirection, lang: n.ts.lang, fixedTextScale: n.ts.fixedTextScale}
 	b.deferLayer(deferredLayer{el: layer, anchor: n, owner: owner, scope: n.id, ts: ts})
 }

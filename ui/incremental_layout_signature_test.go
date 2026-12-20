@@ -822,7 +822,7 @@ func TestIncrementalEditorDiscardAcrossPassesFirstFrame(t *testing.T) {
 		}
 		b := builder{w: h.w}
 		b.fieldLeaf(&node{nodeBuild: &nodeBuild{kind: kindTextField, value: "text",
-			tf: &textFieldSpec{multiline: true, rows: 1, editor: &editorSpec{maxRows: 3}}}})
+			tf: &textFieldSpec{multiline: true, rows: 1, maxRows: 3}}})
 		if _, ok := h.w.states[""]; ok {
 			t.Error("unnamed synthetic field created an empty state key")
 		}

@@ -112,6 +112,7 @@ jobs:
           AMBI_WINDOW_BACKEND: x11
           AMBI_X11_TESTS: '1'
           AMBI_GUI_TESTS: '1'
+          AMBI_E2E_STRICT_IDLE: '1'
           AMBI_E2E_SHOTS: ${{ runner.temp }}/shots
         run: |
           set -o pipefail

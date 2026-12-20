@@ -357,6 +357,230 @@ func x11DisplayInfoList(displays []x11Display, scale float32) []platform.Display
 	return out
 }
 
+type x11OutputRef struct {
+	id      uint64
+	name    string
+	primary bool
+}
+
+type x11Monitor struct {
+	id      string
+	name    string
+	primary bool
+	bounds  x11Rect
+	hz      float32
+}
+
+// x11CanonicalCRTCOutput selects a deterministic representative output for a
+// CRTC with potentially mirrored/cloned outputs: primary first, then sorted
+// non-empty output name, then xrr:out:<xid>, and finally xrr:crtc:<xid>.
+func x11CanonicalCRTCOutput(outputs []x11OutputRef, fallbackCRTC uint64) (primary bool, id, name string, outputID uint64) {
+	if len(outputs) == 0 {
+		if fallbackCRTC == 0 {
+			return false, "", "", 0
+		}
+		return false, "xrr:crtc:" + strconv.FormatUint(fallbackCRTC, 10), "", 0
+	}
+	best := outputs[0]
+	for _, o := range outputs[1:] {
+		if x11BetterOutputRef(o, best) {
+			best = o
+		}
+	}
+	if best.name != "" {
+		return best.primary, best.name, best.name, best.id
+	}
+	if best.id != 0 {
+		return best.primary, "xrr:out:" + strconv.FormatUint(best.id, 10), "", best.id
+	}
+	if fallbackCRTC != 0 {
+		return best.primary, "xrr:crtc:" + strconv.FormatUint(fallbackCRTC, 10), "", 0
+	}
+	return best.primary, "", "", 0
+}
+
+func x11BetterOutputRef(a, b x11OutputRef) bool {
+	if a.primary != b.primary {
+		return a.primary
+	}
+	if (a.name != "") != (b.name != "") {
+		return a.name != ""
+	}
+	if a.name != b.name {
+		return a.name < b.name
+	}
+	if (a.id != 0) != (b.id != 0) {
+		return a.id != 0
+	}
+	return a.id < b.id
+}
+
+func x11RandR15VersionSupported(major, minor int32) bool {
+	return major > 1 || (major == 1 && minor >= 5)
+}
+
+func x11MatchUniqueCRTCForBounds(crtcs []crtcRate, bounds x11Rect) uint64 {
+	var matched uint64
+	count := 0
+	for _, c := range crtcs {
+		if c.width == 0 || c.height == 0 || c.crtcID == 0 {
+			continue
+		}
+		if c.x == bounds.x && c.y == bounds.y && int32(c.width) == bounds.width && int32(c.height) == bounds.height {
+			matched = c.crtcID
+			count++
+		}
+	}
+	if count == 1 {
+		return matched
+	}
+	return 0
+}
+
+func x11ResolveRandR15MonitorID(atomName string, outputs []x11OutputRef, crtcs []crtcRate, bounds x11Rect) (id, name string) {
+	if atomName != "" {
+		return atomName, atomName
+	}
+	var valid []x11OutputRef
+	for _, o := range outputs {
+		if o.id == 0 {
+			continue
+		}
+		valid = append(valid, o)
+	}
+	matchedCRTC := x11MatchUniqueCRTCForBounds(crtcs, bounds)
+	if len(valid) == 0 && matchedCRTC == 0 {
+		return "", ""
+	}
+	_, resolvedID, resolvedName, _ := x11CanonicalCRTCOutput(valid, matchedCRTC)
+	if resolvedID == "" {
+		return "", ""
+	}
+	if resolvedName == "" {
+		resolvedName = resolvedID
+	}
+	return resolvedID, resolvedName
+}
+
+func x11MonitorsFromCRTCs(crtcs []crtcRate) []x11Monitor {
+	if len(crtcs) == 0 {
+		return nil
+	}
+	out := make([]x11Monitor, 0, len(crtcs))
+	for _, c := range crtcs {
+		if c.width == 0 || c.height == 0 {
+			continue
+		}
+		id := c.outputName
+		if id == "" && c.outputID != 0 {
+			id = "xrr:out:" + strconv.FormatUint(c.outputID, 10)
+		}
+		if id == "" && c.crtcID != 0 {
+			id = "xrr:crtc:" + strconv.FormatUint(c.crtcID, 10)
+		}
+		if id == "" {
+			continue
+		}
+		name := c.outputName
+		if name == "" {
+			name = id
+		}
+		var hz float32
+		if c.hz >= minRefreshRate && c.hz <= maxRefreshRate {
+			hz = float32(c.hz)
+		}
+		out = append(out, x11Monitor{
+			id:      id,
+			name:    name,
+			primary: c.primary,
+			bounds:  x11Rect{x: c.x, y: c.y, width: int32(c.width), height: int32(c.height)},
+			hz:      hz,
+		})
+	}
+	return out
+}
+
+// x11LogicalDisplays projects RandR monitors and optional _NET_WORKAREA into
+// public logical DisplayInfo entries scaled strictly by display scale (never
+// TextScale). Missing _NET_WORKAREA (for example no WM or Xvfb) preserves
+// active monitors with HasWorkArea=false and WorkArea==Bounds.
+func x11LogicalDisplays(monitors []x11Monitor, netWorkArea *x11Rect, scale float32) []platform.DisplayInfo {
+	if scale <= 0 || math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) {
+		scale = 1
+	}
+	if len(monitors) == 0 {
+		if netWorkArea == nil || netWorkArea.empty() {
+			return nil
+		}
+		bounds := platform.Rect{
+			W: float32(netWorkArea.width) / scale,
+			H: float32(netWorkArea.height) / scale,
+		}
+		return platform.NormalizeDisplays([]platform.DisplayInfo{{
+			ID:          "x11:root",
+			Name:        "x11:root",
+			Primary:     true,
+			Bounds:      bounds,
+			HasBounds:   false,
+			WorkArea:    bounds,
+			HasWorkArea: false,
+			Scale:       scale,
+			HDR:         false,
+		}})
+	}
+	raw := make([]platform.DisplayInfo, 0, len(monitors))
+	for _, m := range monitors {
+		bounds := platform.Rect{
+			X: float32(m.bounds.x) / scale,
+			Y: float32(m.bounds.y) / scale,
+			W: float32(m.bounds.width) / scale,
+			H: float32(m.bounds.height) / scale,
+		}
+		work := bounds
+		hasWork := false
+		if netWorkArea != nil && !netWorkArea.empty() {
+			if w, ok := m.bounds.intersect(*netWorkArea); ok && !w.empty() {
+				work = platform.Rect{
+					X: float32(w.x) / scale,
+					Y: float32(w.y) / scale,
+					W: float32(w.width) / scale,
+					H: float32(w.height) / scale,
+				}
+				hasWork = true
+			}
+		}
+		name := m.name
+		if name == "" {
+			name = m.id
+		}
+		raw = append(raw, platform.DisplayInfo{
+			ID:            m.id,
+			Name:          name,
+			Primary:       m.primary,
+			Bounds:        bounds,
+			HasBounds:     !m.bounds.empty(),
+			WorkArea:      work,
+			HasWorkArea:   hasWork,
+			Scale:         scale,
+			RefreshRateHz: m.hz,
+			HDR:           false,
+		})
+	}
+	return platform.NormalizeDisplays(raw)
+}
+
+func x11KeepOrClearHiddenDisplay(currentID string, displays []platform.DisplayInfo) string {
+	if currentID == "" {
+		return ""
+	}
+	for _, d := range displays {
+		if d.ID == currentID {
+			return currentID
+		}
+	}
+	return ""
+}
+
 func x11MatchDisplayIndex(saved x11SavedPlacement, displays []x11Display) int {
 	if saved.output != "" {
 		for i, d := range displays {

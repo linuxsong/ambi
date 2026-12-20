@@ -45,6 +45,8 @@ type window struct {
 	savedRestore              win32SavedRestore
 	pendingPlacement          string
 	savedPlacement            string
+	lastDisplayID             string
+	displaySyncQueued         bool
 
 	titleBarHeight      float32 // logical; 0 for a standard frame
 	appearance          platform.WindowAppearance
@@ -203,6 +205,7 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 	setDarkTitleBar(hwnd, darkTitleBar(w.appearance, p.DarkAppearance()))
 	p.order = append(p.order, w)
 	w.ready = true
+	w.refreshDisplayOwnership(false)
 	w.registerDropTarget()
 	w.initAccessibility()
 	if !opts.Hidden {
@@ -401,6 +404,8 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		w.setAccessibilityMenuLoop(true)
 	case wmExitMenuLoop:
 		w.setAccessibilityMenuLoop(false)
+	case wmWindowPosChanged:
+		w.queueDisplayOwnershipSync()
 	case wmMove:
 		if w.geomPhase.isFullScreen() {
 			w.syncFullScreenBounds()
@@ -409,6 +414,7 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 			w.webViewParentMoved()
 			if !w.geomPhase.suppressingCallbacks() && w.panel == nil && !w.minimized && call(procIsIconic, w.hwnd) == 0 {
 				w.refreshPlacement()
+				w.queueDisplayOwnershipSync()
 				w.p.enterUI()
 				w.h.Moved()
 				w.p.leaveUI()
@@ -438,6 +444,7 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 			}
 		}
 		w.refreshPlacement()
+		w.queueDisplayOwnershipSync()
 		w.reportSize() // the client size may not have changed
 		if !w.closed {
 			w.placeIME()

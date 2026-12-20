@@ -21,7 +21,7 @@ type revokeOnConfigureSurface struct {
 	rendered    int
 }
 
-func currentPresentationSubmitID() uint64 { return nextPresentationSubmitID.Load() }
+func currentPresentationSubmitID() uint64 { return uint64(nextPresentationSubmitSeq.Load()) }
 
 func (d *spyAcquireDevice) lastAcquiredID() uint64 {
 	d.mu.Lock()
@@ -51,10 +51,6 @@ func (s *revokeOnConfigureSurface) Render(*scene.Scene, scene.GlyphRasterizer) e
 }
 
 func (*revokeOnConfigureSurface) Close() {}
-
-func (w *testGPUSurface) SetNextFrame(frame uint64) {
-	w.s.SetNextFrame(frame)
-}
 
 func setupFeedbackMetricsWindow(t *testing.T, withBinder bool) (*Headless, *platformHandler, *spyAcquireDevice, *spyPresentationBinder) {
 	t.Helper()
@@ -301,7 +297,8 @@ func TestPresentationFeedbackMetricsScenarios(t *testing.T) {
 
 		// 2nd attempt replays the same logical generation without committing a new frame.
 		sig2 := time.Now()
-		sub2 := nextPresentationSubmitID.Add(1)
+		subSeq := nextNonZeroSubmitSeq()
+		sub2 := uint64(subSeq)
 		var presentedTime time.Time
 		h.do(func() {
 			w.visualStale = true
@@ -310,6 +307,8 @@ func TestPresentationFeedbackMetricsScenarios(t *testing.T) {
 			w.metricFrameHandoff()
 			timing := w.metricRenderTiming()
 			sub := w.submission(w.presented)
+			sub.submitSeq = subSeq
+			sub.setFlag(submitTrackFeedback, true)
 			sub.metrics.submitID = sub2
 			err := inlineRenderExecutor{}.render(sub, timing).err
 			if err != nil {
@@ -484,7 +483,7 @@ func TestPresentationFeedbackMetricsScenarios(t *testing.T) {
 		rec := w.metricsState.recorder
 
 		// 1. Exercise earlyFeedback (cap=8): duplicate update + cap+1 ring wraparound + takeEarlyFeedback hit.
-		baseID := nextPresentationSubmitID.Load() + 100
+		baseID := uint64(nextPresentationSubmitSeq.Load()) + 100
 		t0 := time.Now()
 		for i := range len(w.metricsState.earlyFeedback) {
 			handler.Presented(platform.PresentationFeedback{
@@ -949,6 +948,73 @@ func TestRevokedReceiptPreservesSubmitIDAgainstDeferredFailedReceipt(t *testing.
 		exec.drainReceipts()
 		if rows := rec.Drain(); len(rows) != 2 {
 			t.Fatalf("drained %d rows after deferred failed flush, want 2", len(rows))
+		}
+	})
+}
+
+func TestFrameSchedulerMetricsSubmitIDSeparation(t *testing.T) {
+	// 1. With PresentationBinder: metrics.submitID reuses submitSeq and feedback populates glass_ms.
+	h, handler, _, _ := setupFeedbackMetricsWindow(t, true)
+	w := h.w
+	rec := w.metricsState.recorder
+	var boundSeq uint32
+	var boundMetricID uint64
+	sig := time.Now()
+	h.do(func() {
+		w.markDirty()
+		handler.Frame(platform.FrameInfo{Target: sig.Add(10 * time.Millisecond), Interval: 16 * time.Millisecond, Signal: sig})
+		boundSeq = w.frameSched.lastSubmitSeq
+		boundMetricID = w.metricsState.staged[0].submitID
+	})
+	if boundSeq == 0 || boundMetricID != uint64(boundSeq) {
+		t.Fatalf("binder staged submitID mismatch: boundSeq=%d boundMetricID=%d", boundSeq, boundMetricID)
+	}
+	handler.Presented(platform.PresentationFeedback{
+		FrameID:     uint64(boundSeq),
+		PresentedAt: sig.Add(20 * time.Millisecond),
+	})
+	rows := rec.Drain()
+	var matched bool
+	for _, row := range rows {
+		if row.HasGlassLatency && row.GlassLatency > 0 {
+			matched = true
+		}
+	}
+	if !matched {
+		t.Fatalf("expected binder submission to match glass_ms row (boundSeq=%d rows=%+v)", boundSeq, rows)
+	}
+
+	// 2. Without Binder: metrics.submitID comes from nextMetricsSubmitID and trackFeedback stays false.
+	h2, handler2, _, _ := setupFeedbackMetricsWindow(t, false)
+	h2.do(func() {
+		w2 := h2.w
+		w2.markDirty()
+		handler2.Frame(platform.FrameInfo{Interval: 16 * time.Millisecond})
+		beforeMetric := nextMetricsSubmitID.Load()
+		beforeSchedCount := w2.frameSched.count
+		sub := w2.submission(w2.presented)
+		if sub.trackFeedback() || sub.submitSeq == 0 {
+			t.Fatalf("no-binder submission unexpected flags: track=%v seq=%d", sub.trackFeedback(), sub.submitSeq)
+		}
+		if sub.metrics.submitID != beforeMetric+1 {
+			t.Fatalf("no-binder metricID=%d, want %d (nextMetricsSubmitID)", sub.metrics.submitID, beforeMetric+1)
+		}
+		if w2.frameSched.count != beforeSchedCount {
+			t.Fatalf("no-binder submission polluted scheduler ring: count %d->%d", beforeSchedCount, w2.frameSched.count)
+		}
+	})
+
+	// 3. Tray panel: submitSeq is 0, trackFeedback is false, scheduler untouched.
+	h.do(func() {
+		w.trayPanel = &trayPanel{}
+		defer func() { w.trayPanel = nil }()
+		beforeCount := w.frameSched.count
+		sub := w.submission(w.presented)
+		if sub.trackFeedback() || sub.submitSeq != 0 {
+			t.Fatalf("trayPanel submission leaked tracking: track=%v seq=%d", sub.trackFeedback(), sub.submitSeq)
+		}
+		if w.frameSched.count != beforeCount {
+			t.Fatalf("trayPanel submission polluted scheduler ring: count %d->%d", beforeCount, w.frameSched.count)
 		}
 	})
 }

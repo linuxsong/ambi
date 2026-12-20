@@ -296,7 +296,7 @@ func TestDiscoverMetricsTestsRepoPackages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiscoverMetricsTests(./internal/gpu): %v", err)
 	}
-	wantGPU := []string{"TestSurfacePrepareAcquireLifecycle", "TestSurfaceRenderTiming"}
+	wantGPU := []string{"TestSurfaceRenderTiming"}
 	if !slices.Equal(gpuTests, wantGPU) {
 		t.Fatalf("gpu metrics tests = %v, want %v", gpuTests, wantGPU)
 	}

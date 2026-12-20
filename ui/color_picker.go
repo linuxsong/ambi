@@ -627,6 +627,11 @@ func applyColorToState(st *colorPickerState, c Color, alphaEnabled, keepHue bool
 }
 
 func (e *ColorPickerElement) lowerControl(b *builder, _ View, scope string, direction LayoutDirection, disabled bool) *DivElement {
+	if b.formReadOnly() && !e.readOnly {
+		local := *e
+		local.readOnly = true
+		e = &local
+	}
 	th := b.th
 	str := b.appStrings()
 	full := joinID(scope, e.id)
@@ -636,10 +641,11 @@ func (e *ColorPickerElement) lowerControl(b *builder, _ View, scope string, dire
 	if !root.hasLabel {
 		root.Label(str.ColorPicker)
 	}
+	m := b.controlMetrics(&e.style)
 	def := &Style{}
-	def.Column().Width(colorPickerDefaultWidth).Gap(8).AlignSelf(Start).TextColor(th.Text).applyBodyDefaults(th)
+	def.Column().Width(colorPickerDefaultWidth).Gap(8).AlignSelf(Start).TextColor(th.Text).applyControlBodyDefaults(m.fontSize)
 	if e.shared == nil {
-		def.Padding(12).Background(th.Surface).Border(1, th.Border).Radius(th.Radius)
+		def.Padding(12).Background(th.Surface).Border(1, th.Border).Radius(m.radius)
 	}
 	root.defaults = def
 	if e.id == "" {
@@ -1122,7 +1128,7 @@ func (e *ColorPickerElement) buildColorInputs(
 			field.BorderColor(th.Danger)
 			field.attrs().invalid = true
 		}
-		div := field.lowerWithScaled(th, field.value, nil, b.controlHeightScale(&e.style))
+		div := field.lowerWithMetrics(th, field.value, nil, b.controlMetrics(&e.style), false)
 		div.tf.dynamicValue = true
 		div.tf.onBlur = commitHex
 		div.tf.onKey = func(cx *Cx, ev KeyEvent) bool {
@@ -1321,6 +1327,11 @@ func (e *ColorPickerElement) buildColorSwatches(
 }
 
 func (e *ColorFieldElement) lowerControl(b *builder, _ View, scope string, _ LayoutDirection, disabled bool) *DivElement {
+	if b.formReadOnly() && !e.readOnly {
+		local := *e
+		local.readOnly = true
+		e = &local
+	}
 	th := b.th
 	str := b.appStrings()
 	full := joinID(scope, e.id)
@@ -1335,14 +1346,15 @@ func (e *ColorFieldElement) lowerControl(b *builder, _ View, scope string, _ Lay
 	border := invalidBorderColor(th, invalid)
 	root := &DivElement{base: e.base, focusable: true}
 	root.Role(RoleColorWell).Disabled(disabled)
+	m := b.controlMetrics(&e.style)
 	def := &Style{}
 	if e.compact {
-		def.Row().AlignItems(Center).JustifyContent(Center).Size(28).Padding(3).Shrink(0).
-			Radius(th.Radius).Border(1, border).Background(th.Surface).Cursor(CursorPointer)
+		def.Row().AlignItems(Center).JustifyContent(Center).Size(max(m.baseHeight-2, 22)).Padding(3).Shrink(0).
+			Radius(m.radius).Border(1, border).Background(th.Surface).Cursor(CursorPointer)
 	} else {
-		def.Row().AlignItems(Center).Gap(8).Height(th.ControlHeight*b.controlHeightScale(&e.style)).PaddingX(8).
-			Radius(th.Radius).Border(1, border).Background(th.Surface).TextColor(th.Text).
-			applyBodyDefaults(th).MinWidth(120).Cursor(CursorPointer)
+		def.Row().AlignItems(Center).Gap(m.gap+2).Height(m.minHeight).PaddingX(m.fieldPadX).
+			Radius(m.radius).Border(1, border).Background(th.Surface).TextColor(th.Text).
+			applyControlBodyDefaults(m.fontSize).MinWidth(120).Cursor(CursorPointer)
 		root.flags |= divSingleLineTextControl
 	}
 	th.fastTransition(def)
@@ -1488,7 +1500,7 @@ func (e *ColorFieldElement) lowerControl(b *builder, _ View, scope string, _ Lay
 				Child(Icon(IconClose).FontSize(12).TextColor(th.TextMuted))
 			root.Child(clearBtn)
 		}
-		root.Child(Icon(IconChevronDown).ID("chevron").FontSize(14).TextColor(th.TextMuted).Shrink(0))
+		root.Child(Icon(IconChevronDown).ID("chevron").FontSize(m.fontSize).TextColor(th.TextMuted).Shrink(0))
 	}
 
 	if open {
@@ -1515,7 +1527,7 @@ func (e *ColorFieldElement) lowerControl(b *builder, _ View, scope string, _ Lay
 			))
 		}
 		pop := Popover("popover").Label(popLabel).FocusOnOpen(true).
-			TextRole(TextRoleBody).
+			FontSize(m.fontSize).FontWeight(Regular).LineHeight(0).
 			OnDismiss(func(cx *Cx) {
 				st.open = false
 				cx.w.markDirty()

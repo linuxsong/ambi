@@ -35,20 +35,22 @@ const (
 )
 
 type toolbarButtonMeta struct {
-	id         string
-	text       string
-	label      string
-	hasLabel   bool
-	private    bool
-	disabled   bool
-	loading    bool
-	isToggle   bool
-	checked    bool
-	hasSubMenu bool
-	action     ActionCall
-	onClick    func(*Cx)
-	onToggle   func(*Cx, bool)
-	subMenu    []MenuItem
+	id          string
+	text        string
+	label       string
+	hasLabel    bool
+	icon        IconSource
+	destructive bool
+	private     bool
+	disabled    bool
+	loading     bool
+	isToggle    bool
+	checked     bool
+	hasSubMenu  bool
+	action      ActionCall
+	onClick     func(*Cx)
+	onToggle    func(*Cx, bool)
+	subMenu     []MenuItem
 }
 
 func (m toolbarButtonMeta) hasTitle() bool {
@@ -114,8 +116,8 @@ func elementID(el Element) string {
 		return e.id
 	case *CheckboxElement:
 		return e.id
-	case *SelectElement:
-		return e.id
+	case selectLowerable:
+		return e.selectID()
 	case *SliderElement:
 		return e.id
 	case *RangeSliderElement:
@@ -183,18 +185,20 @@ func (s *toolbarItemMeta) layoutItemKind(forcePinned bool) (layout.ToolbarItemKi
 
 func snapshotButtonMeta(b *ButtonElement) toolbarButtonMeta {
 	bm := toolbarButtonMeta{
-		id:       b.id,
-		text:     b.text,
-		label:    b.label,
-		hasLabel: b.hasLabel,
-		private:  b.private,
-		disabled: b.disabled,
-		loading:  b.loading,
-		isToggle: b.isToggle,
-		checked:  b.checked,
-		action:   b.action,
-		onClick:  b.onClick,
-		onToggle: b.onToggle,
+		id:          b.id,
+		text:        b.text,
+		label:       b.label,
+		hasLabel:    b.hasLabel,
+		icon:        b.icon,
+		destructive: b.destructive,
+		private:     b.private,
+		disabled:    b.disabled,
+		loading:     b.loading,
+		isToggle:    b.isToggle,
+		checked:     b.checked,
+		action:      b.action,
+		onClick:     b.onClick,
+		onToggle:    b.onToggle,
 	}
 	if ms := b.menuSpec(); ms != nil {
 		bm.hasSubMenu = true
@@ -569,20 +573,28 @@ func (b *builder) enqueueOpenToolbarOverflowLayers(start, layerStart int) {
 		items = expandMenuItems(items, menuID, menuExpandPopup, true, func(err error) {
 			b.f.reportErrs = append(b.f.reportErrs, err)
 		})
-		prevTh := b.th
+		prevTh, prevCtx, prevFixedTS := b.th, b.ctx, b.fixedTextScale
 		layerTh := b.f.effectiveTheme(moreNode, prevTh)
-		if slot >= 0 && b.layers[slot].theme != nil {
-			layerTh = b.layers[slot].theme
+		if slot >= 0 {
+			if b.layers[slot].theme != nil {
+				layerTh = b.layers[slot].theme
+			}
+			b.ctx = b.layers[slot].ctx
+		} else {
+			b.ctx = b.withStoredControlSize(b.f.effectiveControlSize(moreNode))
 		}
 		b.th = layerTh
+		b.fixedTextScale = moreNode.ts.fixedTextScale
 		dl := b.menuLayer(moreNode, ms, items)
-		b.th = prevTh
 		end := slot
 		if slot >= 0 {
 			dl.ctx, dl.theme = b.layers[slot].ctx, b.layers[slot].theme
 			dl.setDeclScope(b.layers[slot].declScope())
 		} else {
 			dl.ctx, dl.theme = b.withTheme(layerTh), layerTh
+		}
+		b.th, b.ctx, b.fixedTextScale = prevTh, prevCtx, prevFixedTS
+		if slot < 0 {
 			end = len(b.layers)
 			b.deferFrameworkLayer(dl)
 			dl = b.layers[end]
@@ -634,11 +646,13 @@ func projectButtonMetaToMenuItem(tbID string, idx int, bm toolbarButtonMeta, tbD
 		id = ""
 	}
 	item := MenuItem{
-		ID:       id,
-		Title:    title,
-		Disabled: bm.disabled || bm.loading || tbDisabled,
-		busy:     bm.loading,
-		private:  bm.private,
+		ID:          id,
+		Title:       title,
+		Icon:        bm.icon,
+		Destructive: bm.destructive,
+		Disabled:    bm.disabled || bm.loading || tbDisabled,
+		busy:        bm.loading,
+		private:     bm.private,
 	}
 	if bm.hasSubMenu {
 		item.Items = slices.Clone(bm.subMenu)
@@ -749,7 +763,9 @@ func (w *windowRuntime) openToolbarOverflowMenu(openerID string, byKey bool, pic
 		st.menu = nil
 	}
 	if st.menu == nil {
-		st.menu = &menuState{active: -1, sub: -1, toolbarOverflow: true}
+		ms := newMenuState()
+		ms.toolbarOverflow = true
+		st.menu = ms
 	}
 	ms := st.menu
 	ms.toolbarOverflow = true

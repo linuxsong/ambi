@@ -248,10 +248,11 @@ type Line struct {
 	// not counted (CSS behavior); without Wrap every character counts.
 	Width float32
 	// InkLeft/InkRight bound the glyph masks horizontally relative to the
-	// line origin, padded by 0.5px on each side to allow the renderer to
-	// move glyph origins: masks drawn at whole-pixel origins stay inside,
-	// and with quarter-pixel phases (scene.SnapGlyphX) every mask pixel
-	// center stays at least 1/8 px inside. Both are 0 for lines without ink.
+	// line origin, padded by 0.5px on each side (1.5px for DirectWrite
+	// grid-fitted faces on Windows) to allow the renderer to move glyph
+	// origins: masks drawn at whole-pixel origins stay inside, and with
+	// quarter-pixel phases (scene.SnapGlyphX) every mask pixel center stays
+	// at least 1/8 px inside. Both are 0 for lines without ink.
 	InkLeft, InkRight float32
 	// GlyphLeft is the smallest Glyph.X and GlyphRight the largest X or
 	// X+Advance: they let painting bound where it places glyphs and
@@ -446,6 +447,10 @@ type FontSystem struct {
 	bidiText []rune
 	// coreText loads system font faces through CoreText (ADR-005, macOS).
 	coreText bool
+	// directWrite loads system disk font faces through DirectWrite on Windows.
+	directWrite bool
+	// dwFallback lazily caches DirectWrite per-character fallback state (under mu).
+	dwFallback *dwFallbackState
 
 	shapes  *lru[shapeKey, *shaped]
 	layouts *lru[layoutKey, *Paragraph]
@@ -480,6 +485,7 @@ func NewFontSystem(opts Options) (*FontSystem, error) {
 			fs.langs = SystemLanguages()
 		}
 		fs.coreText = coreTextAvailable()
+		fs.directWrite = dwriteAvailable()
 		fs.discoverSystem()
 	}
 	fs.sansI = fs.italicOr(fs.sansI, fs.sans)
@@ -493,9 +499,35 @@ func NewFontSystem(opts Options) (*FontSystem, error) {
 	return fs, nil
 }
 
+func closeSpecNative(spec *rasterFaceSpec) {
+	if spec == nil {
+		return
+	}
+	if spec.ct != nil {
+		spec.ct.close()
+	}
+	if spec.dw != nil {
+		spec.dw.close()
+	}
+}
+
+func closeFaceRec(r *faceRec) {
+	if r == nil {
+		return
+	}
+	if r.ct != nil {
+		r.ct.close()
+		r.ct = nil
+	}
+	if r.dw != nil {
+		r.dw.close()
+		r.dw = nil
+	}
+}
+
 // Close releases system resources owned by fs (such as CoreText font
-// handles on macOS). Calling Close more than once is safe; fs must not be
-// used after Close.
+// handles on macOS and DirectWrite font faces on Windows). Calling Close more
+// than once is safe; fs must not be used after Close.
 func (fs *FontSystem) Close() {
 	if fs == nil {
 		return
@@ -508,31 +540,27 @@ func (fs *FontSystem) Close() {
 				continue
 			}
 			for i := range page.specs {
-				if spec := page.specs[i].Load(); spec != nil && spec.ct != nil {
-					spec.ct.close()
-				}
+				closeSpecNative(page.specs[i].Load())
 			}
 		}
 	}
 	fs.rasterSpecs.pages.Store(nil)
 	fs.colorTable.pages.Store(nil)
 	for _, r := range fs.faces {
-		if r != nil && r.ct != nil {
-			r.ct.close()
-			r.ct = nil
-		}
+		closeFaceRec(r)
 	}
 	for _, r := range fs.recs {
-		if r != nil && r.ct != nil {
-			r.ct.close()
-			r.ct = nil
-		}
+		closeFaceRec(r)
 	}
 	for _, ch := range fs.chains {
 		if ch != nil && ch.query != nil {
 			ch.query.close()
 			ch.query = nil
 		}
+	}
+	if fs.dwFallback != nil {
+		fs.dwFallback.close()
+		fs.dwFallback = nil
 	}
 	fs.faces = nil
 	fs.recs = nil

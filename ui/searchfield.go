@@ -123,8 +123,9 @@ func (s *SearchFieldElement) OnPaste(fn func(cx *Cx, formats DataFormat) bool) *
 }
 
 func (s *SearchFieldElement) lowerFrameWith(b *builder, scope, value string, bind *Value[string]) *DivElement {
+	m := b.controlMetrics(&s.style)
 	d := (&TextFieldElement{base: s.base, value: value, placeholder: s.placeholder, readOnly: s.readOnly,
-		onChange: s.onChange, onSubmit: s.onSubmit, onPaste: s.onPaste, action: s.action}).lowerWithScaled(b.th, value, bind, b.controlHeightScale(&s.style))
+		onChange: s.onChange, onSubmit: s.onSubmit, onPaste: s.onPaste, action: s.action}).lowerWithMetrics(b.th, value, bind, m, b.formReadOnly())
 	d.role = RoleSearchBox
 	// Row places the icon at the field’s inline start and clear at its end.
 	d.defaults.Row().AlignItems(Center).Gap(4)
@@ -142,8 +143,9 @@ func (s *SearchFieldElement) lowerFrameWith(b *builder, scope, value string, bin
 // Its actual bounds are shared by painting, pointer input and the input method.
 func (b *builder) layoutSearchField(n *node) {
 	fieldID := n.id
+	iconSize := b.controlMetrics(nil).fontSize
 	children := []Element{
-		Icon(IconSearch).FontSize(b.th.FontSize).Shrink(0).TextColor(b.th.TextMuted),
+		Icon(IconSearch).FontSize(iconSize).Shrink(0).TextColor(b.th.TextMuted),
 		Div().Width(160).MinWidth(0).Grow(1).AlignSelf(Stretch),
 	}
 	if n.value != "" && !n.disabled && !n.tf.readOnly {
@@ -156,7 +158,7 @@ func (b *builder) layoutSearchField(n *node) {
 				if field := cx.w.presented.byID.get(fieldID); field != nil && cx.w.setFocus(fieldID, false) {
 					cx.w.clearSearch(field)
 				}
-			}).Child(Icon(IconClose).FontSize(b.th.FontSize))
+			}).Child(Icon(IconClose).FontSize(iconSize))
 		children = append(children, clear)
 	}
 	kids := make([]layout.NodeID, 0, len(children))

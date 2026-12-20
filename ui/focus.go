@@ -29,25 +29,28 @@ func (w *windowRuntime) focusSemantic(n *node) error {
 			}
 		}
 	}
-	switch l, i := n.liveCollectionItem(); {
+	switch l, i, status := n.liveCollectionItemState(); {
 	case l != nil && l.grid != nil:
-		if i < 0 {
-			return errGridItemGone
+		if err := collectionStatusError(status); err != nil {
+			return err
 		}
 		if l.gridPick(w.nodeContext(n), i, n.gridItemKey(), pickMove, true) {
 			return nil
 		}
-		if _, i := n.liveCollectionItem(); i < 0 {
-			return errGridItemGone // dropped by a blur callback
+		if _, _, st := n.liveCollectionItemState(); st != collectionItemOK {
+			return collectionStatusError(st) // dropped or disabled by a blur callback
 		}
 	case l != nil:
-		if i < 0 {
-			return errGridItemGone
+		if err := collectionStatusError(status); err != nil {
+			return err
 		}
 		if w.setFocus(l.id, true) {
-			l, i = n.liveCollectionItem()
-			if l == nil || i < 0 {
+			l, i, status = n.liveCollectionItemState()
+			if l == nil {
 				return errGridItemGone // dropped by a blur callback
+			}
+			if err := collectionStatusError(status); err != nil {
+				return err
 			}
 			l.moveTo(w.nodeContext(n), i, pickOnly)
 			w.afterHandler(n.owner, causeEvent, n.id)
@@ -73,6 +76,9 @@ func (w *windowRuntime) runInternalCommit(runSafeExit func() bool, fn func()) {
 		}
 		if !finished && !w.inInputDispatch() && !w.inProduceFrame() && !w.building && w.inputExitPhase == inputExitIdle {
 			w.clearDeferredSafeExitState()
+		}
+		if w.commitPhase == phaseIdle {
+			w.app.maybeSchedulePendingDisplayRefresh()
 		}
 	}()
 	fn()
@@ -122,6 +128,7 @@ func (w *windowRuntime) setFocusCore(id string, keyboard bool, inBuild bool) boo
 	}
 	w.verifyMutation()
 	if id == w.focus {
+		w.noteCandidateFocusMutation()
 		w.focusWant = "" // the latest request wins
 		if keyboard && id != "" {
 			w.revealFocus = true // scrolled into view at the next commit
@@ -138,9 +145,9 @@ func (w *windowRuntime) setFocusCore(id string, keyboard bool, inBuild bool) boo
 		if w.revealFocus && !w.building && !inBuild && w.commitPhase&phasePrePublish == 0 {
 			w.revealFocus = false
 			w.scrollCommands = append(w.scrollCommands, scrollCommand{id: id, kind: scrollCommandReveal, keyboard: true})
-			w.markDirty()
+			w.markFocusDirty()
 		} else if !wasVisible && w.focusVisible || w.revealFocus {
-			w.markDirty()
+			w.markFocusDirty()
 		}
 		return true
 	}
@@ -159,9 +166,10 @@ func (w *windowRuntime) setFocusCore(id string, keyboard bool, inBuild bool) boo
 		}
 		return false
 	}
+	w.noteCandidateFocusMutation()
 	if f := w.presented; f != nil && id != "" && f.blocked(f.byID.get(id)) {
 		w.focusWant = id // applied at the next frame if the modal is gone then
-		w.markDirty()
+		w.markFocusDirty()
 		return false
 	}
 	w.focusWant = "" // the latest request wins
@@ -221,7 +229,7 @@ func (w *windowRuntime) setFocusCore(id string, keyboard bool, inBuild bool) boo
 			}
 		}
 	}
-	w.markDirty()
+	w.markFocusDirty()
 	return true
 }
 
@@ -417,7 +425,7 @@ func partialKeyboardFocusTarget(n *node) bool {
 		return true
 	}
 	switch n.role {
-	case RoleTextField, RoleSearchBox, RoleSpinButton, RoleList, RoleListBox, RoleTable, RoleTree, RoleGrid:
+	case RoleTextField, RoleSearchBox, RoleSpinButton, RoleList, RoleListBox, RoleTable, RoleTree, RoleTreeGrid, RoleGrid:
 		return true
 	}
 	return false

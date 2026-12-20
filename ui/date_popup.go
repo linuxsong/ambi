@@ -75,17 +75,21 @@ func (f *DateFieldElement) addCalendarPopup(b *builder, root *DivElement, segmen
 	})
 	chooseDate := b.appStrings().ChooseDate
 	open := !state.popupDate.IsZero()
+	m := segments.metrics
+	if m.baseHeight <= 0 {
+		m = b.controlMetrics(&f.style)
+	}
 	if !f.hideCalendar {
 		segHeightScale := max(float32(1), segments.textScale)
 		button := Button(datePopupButton, "").Label(chooseDate).Icon(IconCalendar).
-			Width(b.th.ControlHeight).Height((b.th.ControlHeight - 4) * segHeightScale).
+			Width(m.baseHeight).Height(roundControlPx((m.baseHeight-4)*segHeightScale)).
 			OnClick(func(cx *Cx) {
 				if segments.state().popupDate.IsZero() {
 					openPopup(cx)
 				} else {
 					closePopup(cx, cx.w.focusVisible)
 				}
-			}).lower(b.th)
+			}).lowerButtonMetrics(b.th, false, m)
 		root.Child(button.Expanded(open))
 	}
 	if !open {
@@ -101,8 +105,9 @@ func (f *DateFieldElement) addCalendarPopup(b *builder, root *DivElement, segmen
 	})
 	th := b.th
 	popup := Div().ID(datePopupDialog).Role(RoleDialog).Label(chooseDate).Column().
-		Background(th.Surface).Border(1, th.Border).Radius(th.Radius).Padding(2).Shadow(shadowMdPreset).
-		TextRole(TextRoleBody).Child(calendar)
+		Background(th.Surface).Border(1, th.Border).Radius(m.radius).Padding(2).Shadow(shadowMdPreset).
+		Child(calendar)
+	popup.defaults = new(Style).applyControlBodyDefaults(m.fontSize)
 	layer := Anchored(popup).OnDismiss(func(cx *Cx) { closePopup(cx, true) })
 	layer.popup = true
 	root.Child(layer)

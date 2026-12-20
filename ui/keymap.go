@@ -55,7 +55,7 @@ func (a *App) visitKeyBindings(includeNativeUnavailable bool, visit func(use Key
 	var visitItems func([]MenuItem, string, bool, int)
 	visitItems = func(items []MenuItem, path string, disabled bool, menuIndex int) {
 		for _, it := range items {
-			if it.Separator {
+			if it.Separator || it.section {
 				continue
 			}
 			unavailable := disabled || it.Disabled

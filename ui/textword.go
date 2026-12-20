@@ -47,6 +47,7 @@ func (e *editState) selectWord() {
 		b = text.NextGrapheme(s, b)
 	}
 	e.anchor, e.caret, e.affinity = a, b, text.AffinityStrong
+	e.hasGoalX = false
 	e.lastKind = editNone
 	e.touch()
 }
@@ -62,6 +63,7 @@ func wordAround(s string, i int) (int, int) {
 func (e *editState) selectParagraph() {
 	e.anchor, e.caret = text.ParagraphAround(e.text, e.caret)
 	e.affinity = text.AffinityStrong
+	e.hasGoalX = false
 	e.lastKind = editNone
 	e.touch()
 }
@@ -126,6 +128,7 @@ func (e *editState) extendUnit(u selectUnit, i int) {
 		e.anchor, e.caret = u.start, u.end
 	}
 	e.affinity = text.AffinityStrong
+	e.hasGoalX = false
 	e.lastKind = editNone
 	e.touch()
 }

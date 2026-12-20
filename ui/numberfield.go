@@ -636,8 +636,10 @@ func (f *NumberFieldElement) lowerFrame(b *builder, scope string) (*DivElement, 
 		c.paint = nil
 		fb.sem = &c
 	}
-	ctrlScale := b.controlHeightScale(&f.style)
-	field := (&TextFieldElement{base: fb, value: ns.text, readOnly: f.readOnly}).lowerWithScaled(th, ns.text, nil, ctrlScale)
+	readOnly := f.readOnly || b.formReadOnly()
+	m := b.controlMetrics(&f.style)
+	ctrlScale := m.scale
+	field := (&TextFieldElement{base: fb, value: ns.text, readOnly: readOnly}).lowerWithMetrics(th, ns.text, nil, m, false)
 	clearTypographyDefaults(field.defaults)
 	field.role = RoleSpinButton
 	field.tf.number = spec
@@ -658,11 +660,11 @@ func (f *NumberFieldElement) lowerFrame(b *builder, scope string) (*DivElement, 
 		d.attrs().paint = paint
 	}
 	def := &Style{}
-	def.Row().AlignItems(Stretch).Gap(4).Height(th.ControlHeight * ctrlScale).Width(120 * ctrlScale).Shrink(0).applyBodyDefaults(th)
+	def.Row().AlignItems(Stretch).Gap(4).Height(m.minHeight).Width(120 * ctrlScale).Shrink(0).applyControlBodyDefaults(m.fontSize)
 	d.defaults = def
 	d.flags |= divSingleLineTextControl | divSingleLineInnerBorder
 	d.children = []Element{field}
-	if f.readOnly || f.id == "" {
+	if readOnly || f.id == "" {
 		return d, false
 	}
 	stepButton := func(suffix string, icon IconName, steps float64) *DivElement {
@@ -677,7 +679,7 @@ func (f *NumberFieldElement) lowerFrame(b *builder, scope string) (*DivElement, 
 			}).
 			Child(Icon(icon).FontSize(10).TextColor(th.TextMuted))
 	}
-	stepper := Div().Column().Width(20).Shrink(0).Radius(th.Radius).Border(1, th.Border).Background(th.Surface).
+	stepper := Div().Column().Width(20).Shrink(0).Radius(m.radius).Border(1, th.Border).Background(th.Surface).
 		OverflowHidden()
 	// Keep the draft focused on press, then step only on click. The hidden
 	// wrapper's busy boundary stops the focus search at the stepper even

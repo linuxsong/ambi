@@ -12,7 +12,7 @@ func TestExternalEventObserverZeroAllocAndConcurrent(t *testing.T) {
 	prev := externalEventObserver.Load()
 	t.Cleanup(func() { externalEventObserver.Store(prev) })
 
-	var sysCount, lifeCount, visCount atomic.Uint64
+	var sysCount, lifeCount, visCount, axCount atomic.Uint64
 	RegisterExternalEventObserver(func(kind ExternalEventKind) {
 		switch kind {
 		case ExternalEventSystemPref:
@@ -21,6 +21,8 @@ func TestExternalEventObserverZeroAllocAndConcurrent(t *testing.T) {
 			lifeCount.Add(1)
 		case ExternalEventVisibility:
 			visCount.Add(1)
+		case ExternalEventAccessibility:
+			axCount.Add(1)
 		}
 	})
 
@@ -28,12 +30,13 @@ func TestExternalEventObserverZeroAllocAndConcurrent(t *testing.T) {
 		NoteExternalEvent(ExternalEventSystemPref)
 		NoteExternalEvent(ExternalEventAppLifecycle)
 		NoteExternalEvent(ExternalEventVisibility)
+		NoteExternalEvent(ExternalEventAccessibility)
 	}); allocs != 0 {
 		t.Fatalf("NoteExternalEvent allocated %.2f times per run, want 0", allocs)
 	}
-	if sysCount.Load() == 0 || lifeCount.Load() == 0 || visCount.Load() == 0 {
-		t.Fatalf("observer counts = (%d, %d, %d), want all > 0",
-			sysCount.Load(), lifeCount.Load(), visCount.Load())
+	if sysCount.Load() == 0 || lifeCount.Load() == 0 || visCount.Load() == 0 || axCount.Load() == 0 {
+		t.Fatalf("observer counts = (%d, %d, %d, %d), want all > 0",
+			sysCount.Load(), lifeCount.Load(), visCount.Load(), axCount.Load())
 	}
 
 	var wg sync.WaitGroup

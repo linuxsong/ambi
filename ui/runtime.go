@@ -152,6 +152,9 @@ type windowRuntime struct {
 	semRev                                    uint64
 	compTx                                    *compCommitState
 	compTxScratch                             *compCommitState
+	frameTx                                   *frameTx
+	frameTxScratch                            *frameTx
+	activeStyleWatches                        []*elemState
 	motionStageScratch                        *motionStage
 	paintIDs                                  map[string]bool
 	paintStyles                               map[string]preparedPaintStyle // callback results retained through a fallback
@@ -198,6 +201,7 @@ type windowRuntime struct {
 	scrollbarFlashesGen    uint64          // generation of the last frame that consumed scrollbarFlashes
 	accessibleText         *fieldTextCache // allocated only on an accessibility text query
 	lastTextInput          textInputSyncState
+	killSeq                uint64    // monotonic sequence guarding consecutive kills in this window
 	keyCapture             bool      // the platform delivers every key (SetKeyCapture)
 	typed                  typeahead // letters typed to jump in the focused list or select
 	onCloseRequest         func(cx *Cx) bool
@@ -229,6 +233,7 @@ type windowRuntime struct {
 	preFullScreenState        WindowState
 	pendingInitialState       WindowState
 	placement                 string
+	env                       *windowEnvValues
 	onGeometryChange          func(*Cx)
 	onActiveChange            func(*Cx)
 	geometryDirty             bool
@@ -258,6 +263,7 @@ type windowRuntime struct {
 	display        platform.FrameInfo // the platform's latest prediction with a Target
 	frameTime      time.Time          // clock of the frame being produced, or of the last one
 	frameFixed     bool               // a frame is being produced: frameTime is its clock
+	frameSched     frameScheduler
 	frameCallbacks frameCallbackQueue
 
 	waiters              []*waiter
@@ -303,6 +309,7 @@ type windowRuntime struct {
 	menuByKey              bool   // a context menu is being opened by the keyboard or an Agent
 	menuAfterIME           string // menu ID waiting for composition to end
 	menuBarFocus           *menuBarFocus
+	menuAim                menuAimRuntime
 	builtinTextMenus       []string // opener IDs with an open built-in selectable text menu; nil when idle
 	builtinTextMenusSynced bool     // buildPass verification clone copied builtinTextMenus
 
@@ -464,6 +471,7 @@ func newWindowRuntime(app *App, id string, opts WindowOptions, root View) *windo
 			}
 		}
 	}
+	w.env = newWindowEnvValues(app)
 	w.handle = &Window{rt: w}
 	w.needsFrame = true
 	return w
@@ -527,9 +535,11 @@ func (w *windowRuntime) invalidate(v View) {
 		return
 	}
 	w.verifyMutation()
+	tracked := false
 	if v != nil {
 		if e := w.views[v]; e != nil {
 			w.dirtyView(e)
+			tracked = true
 			if w.building && e.pass != w.passSeq {
 				// Not reached by the frame being built, yet (a component
 				// updating its child view) or within a kept subtree (see
@@ -537,6 +547,10 @@ func (w *windowRuntime) invalidate(v View) {
 				return
 			}
 		}
+	}
+	if tracked {
+		w.markDirtyPaired()
+		return
 	}
 	w.markDirty()
 }
@@ -694,6 +708,7 @@ func (w *windowRuntime) abortInputDispatch(scope inputDispatchScope) {
 	if scope.outer {
 		w.inputHitLocked = false
 		w.clearDeferredSafeExitState()
+		w.app.maybeSchedulePendingDisplayRefresh()
 	} else {
 		w.inputHitLocked = scope.prevLocked
 	}
@@ -714,6 +729,7 @@ func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
 		if w.inputExitPhase == inputExitIdle && !w.closed && len(w.waiters) > 0 {
 			w.resolveWaiters()
 		}
+		w.app.maybeSchedulePendingDisplayRefresh()
 	} else if w.inProduceFrame() {
 		w.inputHitLocked = scope.prevLocked
 	}
@@ -860,12 +876,26 @@ func (w *windowRuntime) runInputSafeExitBody() {
 
 // markDirty schedules a new frame without re-rendering any view.
 func (w *windowRuntime) markDirty() {
-	if w.markDirtyNoFrame() && w.plat != nil {
+	if w.markDirtyNoFrameWith(false) && w.plat != nil {
+		w.requestPlatformFrame()
+	}
+}
+
+// markDirtyPaired schedules a new frame paired with a tracked dirty view,
+// component, row set, or internal relayout so an inter-pass record preserves
+// failure replay without triggering an extra frame once the next pass consumes
+// the tracked invalidation.
+func (w *windowRuntime) markDirtyPaired() {
+	if w.markDirtyNoFrameWith(true) && w.plat != nil {
 		w.requestPlatformFrame()
 	}
 }
 
 func (w *windowRuntime) markDirtyNoFrame() bool {
+	return w.markDirtyNoFrameWith(false)
+}
+
+func (w *windowRuntime) markDirtyNoFrameWith(paired bool) bool {
 	if w.rechecking {
 		return false
 	}
@@ -878,7 +908,11 @@ func (w *windowRuntime) markDirtyNoFrame() bool {
 	w.fullDirtySeq++
 	w.metricInvalidated()
 	if w.interPass != nil {
-		w.interPass.noteMarkDirty()
+		if paired {
+			w.interPass.notePairedMarkDirty()
+		} else {
+			w.interPass.noteMarkDirty()
+		}
 	}
 	if !w.needsFrame || w.animBackpressured {
 		w.animBackpressured = false
@@ -1024,12 +1058,13 @@ func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen, outer
 	w.discardQueuedPostCommit()
 	if !w.inInputDispatch() {
 		w.clearDeferredSafeExitState()
-		return
+	} else {
+		if p := w.trayPanel; p != nil && !w.trayCloseReferencedByModalQueue(p.pendingClose) {
+			p.pendingClose = nil
+		}
+		w.retainModalWorkAfterUnwind()
 	}
-	if p := w.trayPanel; p != nil && !w.trayCloseReferencedByModalQueue(p.pendingClose) {
-		p.pendingClose = nil
-	}
-	w.retainModalWorkAfterUnwind()
+	w.app.maybeSchedulePendingDisplayRefresh()
 }
 
 func (w *windowRuntime) finishProduceFrame(outerActive bool) {
@@ -1053,6 +1088,7 @@ func (w *windowRuntime) finishProduceFrame(outerActive bool) {
 		if len(w.waiters) > 0 {
 			w.resolveWaiters()
 		}
+		w.app.maybeSchedulePendingDisplayRefresh()
 		return
 	}
 	if !w.inInputDispatch() && w.commitPhase == phaseIdle && !w.building {
@@ -1062,6 +1098,7 @@ func (w *windowRuntime) finishProduceFrame(outerActive bool) {
 			w.resolveWaiters()
 		}
 	}
+	w.app.maybeSchedulePendingDisplayRefresh()
 }
 
 func (w *windowRuntime) settleFrameExitEffects() {
@@ -1341,7 +1378,7 @@ func (w *windowRuntime) submitPresentedFrame(f *frame, submit, first, ownFrame b
 	}
 	var timing *gpu.RenderTiming
 	sub := w.submission(f)
-	sub.ownFrame = ownFrame
+	sub.setFlag(submitOwnFrame, ownFrame)
 	sub.signal = signal
 	if frameMetricsEnabled && measure {
 		if async {
@@ -1350,14 +1387,23 @@ func (w *windowRuntime) submitPresentedFrame(f *frame, submit, first, ownFrame b
 			timing = w.metricRenderTiming()
 		}
 	}
+	if w.trayPanel == nil {
+		w.frameSched.noteSubmitSeq(sub.submitSeq)
+		if sub.trackFeedback() {
+			w.frameSched.recordSubmit(sub.submitSeq, f.gen, sub.target, w.wallNow(), w.display.Interval, sub.syncResize())
+		}
+	}
 	accepted := w.app.executor.submit(sub, timing)
+	if !accepted && w.trayPanel == nil && sub.trackFeedback() {
+		w.frameSched.cancelSubmit(sub.submitSeq)
+	}
 	if frameMetricsEnabled && measure {
 		if !accepted {
 			w.metricSubmissionRejected()
 		}
 		w.metricFrameEnd()
 	}
-	if accepted && sub.syncResize && async {
+	if accepted && sub.syncResize() && async {
 		w.app.executor.waitSyncResize(w, f.gen, w.syncResizeTimeout())
 	}
 }
@@ -1376,6 +1422,7 @@ func (a *App) shutdown() {
 		return
 	}
 	a.inShutdown = true
+	a.stopDisplayWatching()
 	a.pendingActivations.clear()
 	a.stopImages()
 	a.stopIcons()
@@ -1641,6 +1688,9 @@ func (w *windowRuntime) abortCommitBatch(saved commitBatchFrame) {
 			w.needsFrame = false
 		}
 	}
+	if saved.prevPhase == phaseIdle {
+		w.app.maybeSchedulePendingDisplayRefresh()
+	}
 }
 
 // commit publishes f as the logical state read by input and observers.
@@ -1716,18 +1766,30 @@ func (w *windowRuntime) commitRepaintFrame(f *frame) {
 	}
 }
 
+func (w *windowRuntime) mergeBuildPostCommit(prev, f *frame) {
+	if len(f.buildPostCommit) == 0 {
+		return
+	}
+	for i := range f.buildPostCommit {
+		ev := &f.buildPostCommit[i]
+		if ev.kind == postCommitFocusDismiss && w.dismissedIn == prev && w.dismissed[ev.layer] {
+			continue
+		}
+		w.postCommit = append(w.postCommit, *ev)
+	}
+	clear(f.buildPostCommit)
+	f.buildPostCommit = nil
+}
+
 func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []error) commitBoundaryState {
 	// [Boundary 1: Internal reconciliation (zero callbacks, zero outbound, zero Ref.ID publication)]
 	w.commitPhase |= phasePrePublish
-	if len(f.buildPostCommit) > 0 {
-		w.postCommit = append(w.postCommit, f.buildPostCommit...)
-		clear(f.buildPostCommit)
-		f.buildPostCommit = nil
-	}
+	w.mergeBuildPostCommit(prev, f)
 	w.reconcileCommitScrollbar(prev, f)
 	if prev == nil || prev.semHash != f.semHash {
 		w.semRev++
 	}
+	w.reconcileCandidateFocusSideEffects(prev, f)
 	st := commitBoundaryState{
 		actionErrs:  actionErrs,
 		settlements: w.commitScrolls(),
@@ -1737,9 +1799,12 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	// Snapshot transient capture state before commitLiveness prunes unloaded
 	// nodes so a cancelled DragEnd still sees the last requested drag values.
 	var cancelState *elemState
-	if capID := w.captureID(); capID != "" && f.byID.get(capID) == nil {
+	capID := w.captureID()
+	if capID != "" && f.byID.get(capID) == nil {
 		cancelState = w.states[capID]
 	}
+	w.reconcileStyleWatches(f, cancelState)
+	w.snapshotNavStacksBeforeLiveness(prev, f, startFocus)
 	w.commitLiveness(f)
 	w.commitAreas(f)
 	w.commitDecos(f)
@@ -1857,6 +1922,7 @@ func (w *windowRuntime) reconcileCommitFocusAndModal(prev, f *frame, startFocus 
 		w.tabClose = tabCloseRecord{}
 		w.commitTabClose(prev, f, r)
 	}
+	w.commitNavStackFocus(f, startFocus)
 	w.reconcileFocusedNode(prev, f)
 	w.closeGoneToolbarOverflowMenus(f)
 	if w.menuAfterIME != "" {
@@ -2123,6 +2189,7 @@ func (w *windowRuntime) finishCommittedFrame(f *frame, prevPhase uint8) {
 	if prevPhase != phaseIdle {
 		return
 	}
+	w.app.maybeSchedulePendingDisplayRefresh()
 	if !w.inInputDispatch() && !w.inProduceFrame() && !w.building && !w.closed && w.hasPendingSafeExitWork() {
 		w.runInputSafeExit()
 		return
@@ -2682,8 +2749,9 @@ func (w *windowRuntime) closeRuntime() {
 	w.skipSlots, w.stagedSkips = nil, nil
 	w.forEaches, w.stagedForEaches = nil, nil
 	w.managedComponents, w.componentChildren, w.retiredChildren, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil
-	w.interPass, w.deferredErrs, w.compTx = nil, nil, nil
-	w.motionStageScratch, w.interPassScratch, w.compTxScratch = nil, nil, nil
+	w.interPass, w.deferredErrs, w.compTx, w.frameTx = nil, nil, nil, nil
+	w.motionStageScratch, w.interPassScratch, w.compTxScratch, w.frameTxScratch = nil, nil, nil, nil
+	w.activeStyleWatches = nil
 	w.dropRefs()
 	if w.app == nil || w.app.allExecutorsStopped() {
 		if owner, ok := w.plat.(platform.OffThreadSurfaceOwner); ok {
@@ -2767,13 +2835,15 @@ func (w *windowRuntime) windowLogicalSize() Size {
 func (w *windowRuntime) axMatches(f *frame) bool { return (f.ax != nil) == w.publishesAX() }
 
 type interPassRecord struct {
-	dirtyViews      map[*viewEntry]struct{}
-	dirtyComponents map[componentUse]struct{}
-	dirtyRowViews   map[*viewEntry]struct{}
-	dirtyRowComps   map[componentUse]struct{}
-	states          map[string]*elemState
-	needsFrame      bool
-	repaintOnly     bool
+	dirtyViews         map[*viewEntry]struct{}
+	dirtyComponents    map[componentUse]struct{}
+	dirtyRowViews      map[*viewEntry]struct{}
+	dirtyRowComps      map[componentUse]struct{}
+	states             map[string]*elemState
+	needsFrame         bool
+	externalNeedsFrame bool
+	suppressExternal   bool
+	repaintOnly        bool
 }
 
 func (p *interPassRecord) noteDirtyView(e *viewEntry) {
@@ -2832,6 +2902,14 @@ func (p *interPassRecord) noteState(id string, st *elemState) {
 
 func (p *interPassRecord) noteMarkDirty() {
 	p.needsFrame = true
+	if !p.suppressExternal {
+		p.externalNeedsFrame = true
+	}
+	p.repaintOnly = false
+}
+
+func (p *interPassRecord) notePairedMarkDirty() {
+	p.needsFrame = true
 	p.repaintOnly = false
 }
 
@@ -2852,6 +2930,8 @@ func (p *interPassRecord) reset() {
 	clear(p.dirtyRowComps)
 	clear(p.states)
 	p.needsFrame = false
+	p.externalNeedsFrame = false
+	p.suppressExternal = false
 	p.repaintOnly = false
 }
 
@@ -3187,6 +3267,9 @@ func (w *windowRuntime) clearComponentLifecycleOnClose() {
 	w.motionStageScratch = nil
 	w.interPassScratch = nil
 	w.compTxScratch = nil
+	w.frameTx = nil
+	w.frameTxScratch = nil
+	w.activeStyleWatches = nil
 }
 
 func (w *windowRuntime) isCompCleared(e *viewEntry, c Element) bool {
@@ -3348,6 +3431,13 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 	w.rollbackSkipSlots()
 	w.rollbackForEaches()
 	w.rollbackValueReads()
+	if !w.closed {
+		w.restoreCandidateFocus(w.frameTx)
+	}
+	if w.frameTx != nil {
+		w.frameTx.reset()
+		w.frameTx = nil
+	}
 	w.layoutStale = true
 	w.discardEditorMeasurements()
 	w.resetLayoutTrees()
@@ -3410,44 +3500,39 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 	w.replayInterPass(ip)
 }
 
+func (w *windowRuntime) hasUnconsumedInterPassDirty(ip *interPassRecord) bool {
+	for e := range ip.dirtyViews {
+		if w.views[e.view] == e && e.dirty {
+			return true
+		}
+	}
+	for e := range ip.dirtyRowViews {
+		if w.views[e.view] == e && (e.dirty || (e.build != nil && e.build.stale)) {
+			return true
+		}
+	}
+	for use := range ip.dirtyComponents {
+		if e := use.owner; e != nil && w.views[e.view] == e && e.comps[use.component].dirty {
+			return true
+		}
+	}
+	for use := range ip.dirtyRowComps {
+		e := use.owner
+		if e == nil || w.views[e.view] != e {
+			continue
+		}
+		if r, ok := e.comps[use.component]; ok && (r.dirty || (r.build != nil && r.build.stale)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *windowRuntime) finishSuccessInterPass(ip *interPassRecord) {
 	if w.closed || ip == nil {
 		return
 	}
-	hasUnconsumedDirty := false
-	for e := range ip.dirtyViews {
-		if w.views[e.view] == e && e.dirty {
-			hasUnconsumedDirty = true
-			break
-		}
-	}
-	if !hasUnconsumedDirty {
-		for e := range ip.dirtyRowViews {
-			if w.views[e.view] == e && (e.dirty || (e.build != nil && e.build.stale)) {
-				hasUnconsumedDirty = true
-				break
-			}
-		}
-	}
-	if !hasUnconsumedDirty {
-		for use := range ip.dirtyComponents {
-			if e := use.owner; e != nil && w.views[e.view] == e && e.comps[use.component].dirty {
-				hasUnconsumedDirty = true
-				break
-			}
-		}
-	}
-	if !hasUnconsumedDirty {
-		for use := range ip.dirtyRowComps {
-			if e := use.owner; e != nil && w.views[e.view] == e {
-				if r, ok := e.comps[use.component]; ok && (r.dirty || (r.build != nil && r.build.stale)) {
-					hasUnconsumedDirty = true
-					break
-				}
-			}
-		}
-	}
-	if hasUnconsumedDirty {
+	if w.hasUnconsumedInterPassDirty(ip) || ip.externalNeedsFrame {
 		w.markDirty()
 		return
 	}

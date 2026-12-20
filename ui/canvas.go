@@ -2389,19 +2389,27 @@ func (c *pathCache) evictEntry(e *pathEntry) {
 	c.evictions++
 }
 
+// releaseStaleGrids releases regenerable Tiles geometries that have either
+// stayed idle without cold tile rasterization for pathCacheGridMaxIdle frames,
+// or are off-screen this frame (used != frame) while gridBytes exceeds
+// pathCacheGridBudget. Entries actively drawn this frame (used == frame) are
+// protected from over-budget eviction so intermediate scroll frames that reuse
+// existing tiles do not thrash active geometries.
 func (c *pathCache) releaseStaleGrids() {
 	for el := c.gridLRU.Back(); el != nil; {
 		e, ok := el.Value.(*pathEntry)
+		el = el.Prev()
 		if !ok {
-			el = el.Prev()
 			continue
 		}
 		idleExpired := c.frame-e.gridUsed >= pathCacheGridMaxIdle
-		overBudget := c.gridBytes > pathCacheGridBudget && e.gridUsed != c.frame
+		overBudget := c.gridBytes > pathCacheGridBudget && e.used != c.frame
 		if !idleExpired && !overBudget {
-			break
+			if c.gridBytes <= pathCacheGridBudget {
+				break
+			}
+			continue
 		}
-		el = el.Prev()
 		if e.tiles != nil && e.tiles.ReleaseGeometry() {
 			c.gridReleases++
 		}

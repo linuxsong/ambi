@@ -15,6 +15,63 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-alpha.9] - 2026-12-21
+
+Navigation stack & history, local control density with semantic form/group/card containers, Windows native font fallback, zero-hash candidate-frame truth isolation, smoother high-density chart scrolling, and cross-platform/Metal reliability hardening — zero breaking API changes relative to `v0.1.0-alpha.8`.
+
+### Added
+
+- **Navigation History & Drill-Down Stack**:
+  - Added `NavigationHistory[T]` (supporting non-comparable route types, zero-value readiness, `Push`/`Pop`/`PopTo`/`PopToRoot`/`Back`/`Forward`/`Go`/`GoTo`/`Replace`/`Reset`/`RemoveAt`/`RemoveFunc`, bounded capacity via `SetMaxEntries`, and reactive `CurrentSource() ReadSource[T]`).
+  - Added `NavigationStack[T]` with `HeaderMode(NavigationHeaderMode)`, `NavigationPage{CanPop, KeepAlive}`, `OnSystemBack`, `PopOnEscape` / `Alt+Left` / `Cmd+[` drill-down pop, RTL-mirrored transitions, and per-page focus and scroll state save/restore.
+- **Local Control Density & Form Containers**:
+  - Added `ControlSize` (`ControlSizeInherit`, `ControlSizeCompact`, `ControlSizeRegular`, `ControlSizeLarge`) propagating across controls, subtrees, and overlay popups with zero hot-struct bloat.
+  - Added `Form(id)` (`FormLayoutVertical` / `FormLayoutHorizontal`, `LabelWidth`, `ReadOnly` and `Disabled` propagation, implicit Enter submission, and `(*Cx).FocusFirstInvalid`), `GroupBox(title)` (`GroupBoxOutline` / `GroupBoxFilled`, description, trailing slot, footer), and `Card()` (`Elevated`, `Interactive`, `OnClick`).
+- **Windows Native Font Fallback**:
+  - Added DirectWrite `IDWriteFontFallback` character-level fallback on Windows so CJK, emoji, symbols, and mixed-script text resolve via native OS font fallback chains without hardcoded font lists.
+- **Cross-Backend GPU Readback & OS Idle Sampling**:
+  - Added bounded `ReadbackQueue` with async polling and buffer pool reuse across GPU backends.
+  - Added out-of-window OS wakeup/CPU sampling for idle-window verification across desktop backends and Wayland idle coverage.
+
+### Performance
+
+- **Smoother High-Density Chart & Area Scrolling**:
+  - Routed X-monotone simple fills in tiled path rendering directly through the single-pass `O(E)` monotone fast path, bypassing full union-grid construction.
+  - Stabilized the 32 MiB path-cache grid budget during active scrolling to eliminate cache-thrashing eviction spikes.
+- **Candidate-Frame Truth Isolation (Zero-Hash Single-Pass Commits)**:
+  - Isolated candidate-frame style watches and build-time focus/dismiss mutations inside `frameTx` using intrusive active watch lists and append-only style ops, eliminating per-frame hash map churn with zero allocation regression and measurable speedups on large-tree hover transitions (`-4.3%`) and trading grid updates (`-6.5%`).
+
+### Fixed & Hardened
+
+- **Cross-Platform Runtime & Windowing Stability**:
+  - Hardened macOS, Win32, X11, and Wayland platform layers (including COM callback lifecycle hardening on Windows, non-blocking shutdown pipe coordination on X11, and Darwin host/lifecycle safety).
+  - Hardened the native macOS Metal offscreen/surface backend with expanded GPU contract tests and fallback validation.
+
+## [0.1.0-alpha.8] - 2026-12-20
+
+Generic virtualized `Select[T]`, `TreeTable` widget, multi-level submenus, vertical/overflow/reorderable `Tabs`, multi-display topology queries, Windows native DirectWrite glyph rasterization, multiline editor ergonomics, and presentation-feedback frame pacing alpha pre-release.
+
+### Breaking Changes
+
+- **Breaking:** Upgraded `Select` to generic virtualized `Select[T](id, model, label)` with key-based `SelectedKey(string)` and `OnSelect(func(*Cx, string, T))`, plus `SelectStrings(id, options)` for string lists. Migrate simple string dropdown callers to `SelectStrings` or pass a `ListModel[T]` and label callback.
+
+### Added
+
+- **Widgets & Menus**:
+  - Added virtualized generic `Select[T]` with `Sections`, `OptionDisabled`, `OptionContent`, `ValueContent`, `Searchable`, `Match`, `OnSearchChange`, `Clearable`, `Loading`, and `EmptyContent`.
+  - Added `TreeTable` widget with `RoleTreeGrid` accessibility semantics and AccessKit `treegrid` mapping.
+  - Added multi-level submenus with safe-triangle hover tracking and rich menu items.
+  - Added 2D drag autoscroll, `DragIgnore`, and vertical, overflow-aware, and reorderable `Tabs`.
+  - Added multiline `AcceptsTab`, Emacs editing commands, `Editor.ReadOnly`, and `TextArea.MaxRows`.
+- **Display Topology & Platform Foundations**:
+  - Added multi-display topology projection, canonical display IDs, and reactive display queries across desktop backends.
+  - Added native Windows DirectWrite grayscale glyph rasterization with 2-bit glyph tone buckets and explicit rasterizer cleanup.
+
+### Performance & Reliability
+
+- Enabled always-on presentation feedback, backlog pacing, and dual clock domains for smoother frame timing.
+- Added unified frame-exit interruption handling across modal/overlay transitions and gradient-mask area rendering optimizations.
+
 ## [0.1.0-alpha.7] - 2026-12-19
 
 Advanced table column management and pinning, unified component part styling, and higher-throughput native macOS Metal rendering alpha pre-release.

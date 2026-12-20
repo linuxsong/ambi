@@ -410,6 +410,20 @@ func refAreaIndexAt(p *Paragraph, s string, x, y float32, shift refShift) (int, 
 	return i, a
 }
 
+func refClampSoftWrapEnd(p *Paragraph, s string, li, j int, ja Affinity) (int, Affinity) {
+	if li < 0 || li >= len(p.Lines) {
+		return j, ja
+	}
+	l := &p.Lines[li]
+	if j != l.End || l.End <= l.Start || lineOwnsSoftEnd(p.Lines, li, ja) {
+		return j, ja
+	}
+	if prev, pa, ok := l.MoveVisual(l.End, AffinityAfter, l.RightToLeft); ok && prev != l.End {
+		return prev, pa
+	}
+	return max(l.Start, PrevGrapheme(s, l.End)), AffinityStrong
+}
+
 func refAreaVertical(p *Paragraph, s string, i int, a Affinity, dir int, shift refShift) (int, Affinity) {
 	x, y := refAreaCaret(p, s, i, a, shift)
 	li := p.LineAt(y) + dir
@@ -420,7 +434,8 @@ func refAreaVertical(p *Paragraph, s string, i int, a Affinity, dir int, shift r
 	if li < len(p.Lines) {
 		ny = p.Lines[li].Top() + p.Lines[li].Height/2
 	}
-	return refAreaIndexAt(p, s, x, ny, shift)
+	j, ja := refAreaIndexAt(p, s, x, ny, shift)
+	return refClampSoftWrapEnd(p, s, li, j, ja)
 }
 
 func refAreaLineBounds(p *Paragraph, s string, i int, a Affinity) (start, end int) {
@@ -506,7 +521,7 @@ func refLineVertical(p *Paragraph, s string, i int, a Affinity, dir int, shift r
 	if end := l.End; end > l.Start && end <= len(s) && s[end-1] == '\n' && j >= end {
 		j, ja = end-1, AffinityStrong
 	}
-	return j, ja
+	return refClampSoftWrapEnd(p, s, li, j, ja)
 }
 
 // assembleBlocks joins the paragraphs of b into one Paragraph with text
@@ -1228,5 +1243,56 @@ func TestBlocksCaretLine(t *testing.T) {
 				t.Fatalf("CaretLine(%d, %v) height = %v, want %v", off, aff, h, wantH)
 			}
 		}
+	}
+}
+
+func TestBlocksVerticalAtSoftWrapStaysOnTargetLine(t *testing.T) {
+	fs := newGoFS(t)
+	cases := []struct {
+		name  string
+		text  string
+		width float32
+	}{
+		{"wider_last_wrapped_line", strings.Repeat("123456789 ", 12) + "42", 180},
+		{"short_words", "abc def ghi jkl", 40},
+		{"mixed_bidi", "abc שלום עולם def ghi", 90},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := fs.NewBlocks(tc.text, nil, Style{Size: 14, Mono: true}, LayoutOptions{MaxWidth: tc.width})
+			if b.LineCount() < 3 {
+				t.Fatalf("expected >= 3 wrapped lines, got %d", b.LineCount())
+			}
+			// Stepping up from the end with an oversized goalX must visit every visual
+			// line in strictly decreasing order rather than bouncing back at a soft wrap.
+			goalX := tc.width + 500
+			pos, aff := len(tc.text), AffinityStrong
+			_, prevLine, _ := b.LineOf(pos, aff)
+			for step := 0; prevLine > 0; step++ {
+				if step > b.LineCount()+2 {
+					t.Fatalf("vertical upward sweep stuck at pos=%d line=%d", pos, prevLine)
+				}
+				nextPos, nextAff := b.VerticalAt(pos, aff, -1, goalX, nil)
+				_, nextLine, virtual := b.LineOf(nextPos, nextAff)
+				if virtual || nextLine != prevLine-1 {
+					t.Fatalf("Up from (pos=%d line=%d) landed on (pos=%d aff=%v line=%d virtual=%v), want line %d",
+						pos, prevLine, nextPos, nextAff, nextLine, virtual, prevLine-1)
+				}
+				pos, aff, prevLine = nextPos, nextAff, nextLine
+			}
+			// Stepping back down with the same goalX must visit every line and return to len(text).
+			for prevLine < b.LineCount()-1 {
+				nextPos, nextAff := b.VerticalAt(pos, aff, 1, goalX, nil)
+				_, nextLine, virtual := b.LineOf(nextPos, nextAff)
+				if virtual || nextLine != prevLine+1 {
+					t.Fatalf("Down from (pos=%d line=%d) landed on (pos=%d aff=%v line=%d virtual=%v), want line %d",
+						pos, prevLine, nextPos, nextAff, nextLine, virtual, prevLine+1)
+				}
+				pos, aff, prevLine = nextPos, nextAff, nextLine
+			}
+			if pos != len(tc.text) {
+				t.Fatalf("Down sweep ended at pos=%d, want %d", pos, len(tc.text))
+			}
+		})
 	}
 }

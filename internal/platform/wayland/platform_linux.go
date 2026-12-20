@@ -3,11 +3,13 @@
 package wayland
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -44,15 +46,18 @@ type Platform struct {
 	err             error
 	running         bool
 
-	compositor, shell, viewporter                   uintptr
+	compositor, shell, viewporter, outputManager    uintptr
 	fractional, decorations, presentation           uintptr
 	textInputManager, gestureManager, tabletManager uintptr
 	fifo, imeTrace                                  bool
 
-	globals map[uint32]string
-	outputs map[uintptr]*output
-	windows map[uintptr]*window
-	input   *input
+	globals       map[uint32]string
+	outputs       map[uintptr]*output
+	outputGenSeq  uint64
+	watchDisplays func()
+	displayDirty  bool
+	windows       map[uintptr]*window
+	input         *input
 
 	proxies map[uintptr]struct{}
 	tokens  map[uintptr]uintptr
@@ -74,14 +79,71 @@ type Platform struct {
 	quit               atomic.Bool
 	renderAbandoned    atomic.Bool
 	activeDestroyHolds atomic.Int32
+	shutdownHook       func()
+	pendingDestroys    []*window
 }
 
 var _ platform.ShutdownSafety = (*Platform)(nil)
+var _ platform.ShutdownCoordinator = (*Platform)(nil)
 var _ platform.FatalMessageBox = (*Platform)(nil)
+var _ platform.DisplayManager = (*Platform)(nil)
 
 // MarkRenderThreadAbandoned implements platform.ShutdownSafety.
 func (p *Platform) MarkRenderThreadAbandoned() {
 	p.renderAbandoned.Store(true)
+}
+
+// SetShutdownHook implements platform.ShutdownCoordinator.
+func (p *Platform) SetShutdownHook(fn func()) {
+	p.shutdownHook = fn
+}
+
+func (p *Platform) isDead() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.dead
+}
+
+// FlushPendingDestroys implements platform.ShutdownCoordinator.
+// While the event loop is running, it defers reclamation to the next top-level
+// posted safepoint instead of destroying windows synchronously inside an active
+// callback stack.
+func (p *Platform) FlushPendingDestroys() {
+	if p == nil || p.isDead() {
+		return
+	}
+	if p.running {
+		if len(p.pendingDestroys) > 0 {
+			p.Post(p.flushPendingDestroys)
+		}
+		return
+	}
+	p.flushPendingDestroys()
+}
+
+func (p *Platform) flushPendingDestroys() {
+	if p == nil || p.isDead() {
+		return
+	}
+	for _, w := range slices.Clone(p.pendingDestroys) {
+		if w != nil {
+			w.finishDestroy()
+		}
+	}
+}
+
+func (p *Platform) trackPendingDestroy(w *window) {
+	if p == nil || w == nil || w.destroyed || slices.Contains(p.pendingDestroys, w) {
+		return
+	}
+	p.pendingDestroys = append(p.pendingDestroys, w)
+}
+
+func (p *Platform) untrackPendingDestroy(w *window) {
+	if p == nil || w == nil || len(p.pendingDestroys) == 0 {
+		return
+	}
+	p.pendingDestroys = slices.DeleteFunc(p.pendingDestroys, func(o *window) bool { return o == w })
 }
 
 // New probes the registry and Vulkan WSI on the connection that Run will
@@ -158,6 +220,7 @@ func newConnection() (*Platform, error) {
 	if p.compositor == 0 || p.shell == 0 {
 		return nil, errors.New("wl_compositor and xdg_wm_base are required")
 	}
+	p.displayDirty = false
 	ok = true
 	return p, nil
 }
@@ -170,41 +233,63 @@ func (p *Platform) bind(id uint32, name string, version uint32) uintptr {
 func (p *Platform) registryEvent(op uint32, args []uintptr) {
 	id := uint32(args[0])
 	if op == 1 {
-		switch p.globals[id] {
-		case "wl_seat":
-			p.input.removeSeat(id)
-		case "wl_output":
-			for proxy, o := range p.outputs {
-				if o.id == id {
-					delete(p.outputs, proxy)
-					for _, w := range p.windows {
-						w.outputLeft(proxy)
-					}
-					if o.version >= 3 {
-						p.release(proxy, 0)
-					} else {
-						p.destroy(proxy)
-					}
-					break
-				}
-			}
-		case "zxdg_exporter_v2":
-			if p.xdgExporterID == id {
-				if p.xdgExporter != 0 && !p.skipNativeCleanup() {
-					p.release(p.xdgExporter, 0)
-				}
-				p.xdgExporter = 0
-				p.xdgExporterID = 0
-				p.cancelWindowExports(nil, false)
-			}
-		case "wp_fifo_manager_v1":
-			p.err = errors.New("wayland: compositor withdrew FIFO presentation support")
-		}
-		delete(p.globals, id)
+		p.handleRegistryRemove(id)
 		return
 	}
-	name := nativeString(args[1])
-	version := uint32(args[2])
+	p.handleRegistryGlobal(id, nativeString(args[1]), uint32(args[2]))
+}
+
+func (p *Platform) handleRegistryRemove(id uint32) {
+	switch p.globals[id] {
+	case "wl_seat":
+		p.input.removeSeat(id)
+	case "wl_output":
+		p.removeOutputGlobal(id)
+	case "zxdg_exporter_v2":
+		p.removeExporterGlobal(id)
+	case "wp_fifo_manager_v1":
+		p.err = errors.New("wayland: compositor withdrew FIFO presentation support")
+	}
+	delete(p.globals, id)
+}
+
+func (p *Platform) removeOutputGlobal(id uint32) {
+	for proxy, o := range p.outputs {
+		if o.id != id {
+			continue
+		}
+		delete(p.outputs, proxy)
+		p.displayDirty = true
+		platform.NoteExternalEvent(platform.ExternalEventSystemPref)
+		for _, w := range p.windows {
+			w.outputLeft(proxy)
+		}
+		if o.xdgOutput != 0 && !p.skipNativeCleanup() {
+			p.release(o.xdgOutput, 0)
+			o.xdgOutput = 0
+		}
+		if o.version >= 3 {
+			p.release(proxy, 0)
+		} else {
+			p.destroy(proxy)
+		}
+		return
+	}
+}
+
+func (p *Platform) removeExporterGlobal(id uint32) {
+	if p.xdgExporterID != id {
+		return
+	}
+	if p.xdgExporter != 0 && !p.skipNativeCleanup() {
+		p.release(p.xdgExporter, 0)
+	}
+	p.xdgExporter = 0
+	p.xdgExporterID = 0
+	p.cancelWindowExports(nil, false)
+}
+
+func (p *Platform) handleRegistryGlobal(id uint32, name string, version uint32) {
 	p.globals[id] = name
 	switch name {
 	case "zwp_tablet_manager_v2":
@@ -259,21 +344,31 @@ func (p *Platform) registryEvent(op uint32, args []uintptr) {
 		p.xdgExporterID = id
 		p.xdgExporter = p.bind(id, name, 1)
 	case "wp_presentation":
-		p.presentation = p.bind(id, name, version)
-		if p.presentation != 0 {
-			p.listen(p.presentation, func(op uint32, a []uintptr) {
-				if op == 0 {
-					p.presentationClockID = int32(uint32(a[0]))
-					p.hasPresentationClockID = true
-				}
-			})
-			p.presentationWrapper = p.newWrapper(p.presentation)
-		}
+		p.bindPresentationGlobal(id, name, version)
 	case "wl_output":
 		p.addOutput(id, version)
+	case "zxdg_output_manager_v1":
+		p.outputManager = p.bind(id, name, version)
+		for proxy, o := range p.outputs {
+			p.bindXDGOutput(proxy, o)
+		}
 	case "wl_seat":
 		p.input.addSeat(id, p.bind(id, name, version), min(version, uint32(descriptions().interfaces[name].version)))
 	}
+}
+
+func (p *Platform) bindPresentationGlobal(id uint32, name string, version uint32) {
+	p.presentation = p.bind(id, name, version)
+	if p.presentation == 0 {
+		return
+	}
+	p.listen(p.presentation, func(op uint32, a []uintptr) {
+		if op == 0 {
+			p.presentationClockID = int32(uint32(a[0]))
+			p.hasPresentationClockID = true
+		}
+	})
+	p.presentationWrapper = p.newWrapper(p.presentation)
 }
 func (p *Platform) connectionError() error {
 	if n := p.client.displayError(p.display); n != 0 {
@@ -284,7 +379,7 @@ func (p *Platform) connectionError() error {
 func (p *Platform) Run(ready func()) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if p.running || p.display == 0 {
+	if p.running || p.display == 0 || p.isDead() {
 		return errors.New("wayland: Run called more than once")
 	}
 	p.running = true
@@ -312,6 +407,11 @@ func (p *Platform) Run(ready func()) error {
 	}
 	for !p.quit.Load() && p.err == nil {
 		p.iterate()
+	}
+	p.running = false
+	if hook := p.shutdownHook; hook != nil {
+		p.shutdownHook = nil
+		hook()
 	}
 	return p.err
 }
@@ -376,6 +476,7 @@ func (p *Platform) iterate() {
 		p.err = p.connectionError()
 		return
 	}
+	p.flushDisplayChanges()
 	for _, fn := range q {
 		fn()
 	}
@@ -537,18 +638,119 @@ func (p *Platform) skipNativeCleanup() bool {
 	return p != nil && (p.renderAbandoned.Load() || (p.shuttingDown && p.activeDestroyHolds.Load() > 0))
 }
 
+// postOrderWaylandWindows orders windows with children before parents so
+// shutdown closes descendants before their owners in deterministic order.
+func postOrderWaylandWindows(windows map[uintptr]*window) []*window {
+	if len(windows) == 0 {
+		return nil
+	}
+	roots := make([]*window, 0, len(windows))
+	for _, w := range windows {
+		if w != nil {
+			roots = append(roots, w)
+		}
+	}
+	slices.SortFunc(roots, func(a, b *window) int {
+		return cmp.Compare(a.surface, b.surface)
+	})
+	out := make([]*window, 0, len(roots))
+	visited := make(map[*window]uint8, len(roots))
+	var visit func(w *window, depth int)
+	visit = func(w *window, depth int) {
+		if w == nil || depth >= 1024 || visited[w] != 0 {
+			return
+		}
+		visited[w] = 1
+		for _, c := range w.children {
+			visit(c, depth+1)
+		}
+		visited[w] = 2
+		out = append(out, w)
+	}
+	for _, w := range roots {
+		visit(w, 0)
+	}
+	return out
+}
+
+func (p *Platform) forgetListenersLocal() {
+	p.feedbackMu.Lock()
+	for proxy, id := range p.feedbackTokens {
+		if id != 0 {
+			listeners.Delete(id)
+		}
+		delete(p.feedbackTokens, proxy)
+	}
+	p.feedbackMu.Unlock()
+	for proxy, id := range p.tokens {
+		if id != 0 {
+			listeners.Delete(id)
+		}
+		delete(p.tokens, proxy)
+	}
+}
+
+func (p *Platform) releaseNativeResources(windows []*window) {
+	p.closeCursorThemes()
+	destroySurfaceWrapper := func(w *window) {
+		if w != nil && w.surfaceWrapper != 0 {
+			p.destroyWrapper(w.surfaceWrapper)
+			w.surfaceWrapper = 0
+		}
+	}
+	for _, w := range windows {
+		destroySurfaceWrapper(w)
+	}
+	for _, w := range p.windows {
+		destroySurfaceWrapper(w)
+	}
+	for _, w := range p.pendingDestroys {
+		destroySurfaceWrapper(w)
+	}
+	p.feedbackMu.Lock()
+	for proxy := range p.feedbackTokens {
+		p.destroyFeedbackLocked(proxy)
+	}
+	p.feedbackMu.Unlock()
+	p.destroyWrapper(p.presentationWrapper)
+	p.presentationWrapper = 0
+	// wl_display_disconnect only destroys libwayland's own display and queue.
+	for proxy := range p.proxies {
+		p.destroy(proxy)
+	}
+	p.forgetListenersLocal()
+	if p.feedbackQueue != 0 && p.client.destroyQueue != nil {
+		p.client.destroyQueue(p.feedbackQueue)
+		p.feedbackQueue = 0
+	}
+	if p.display != 0 {
+		p.client.disconnect(p.display)
+		p.display = 0
+	}
+}
+
 func (p *Platform) shutdown() {
+	p.running = false
 	p.shuttingDown = true
+	p.WatchDisplays(nil)
 	if p.Services != nil {
 		p.Services.Close()
 	}
-	windows := make([]*window, 0, len(p.windows))
-	for _, w := range p.windows {
-		windows = append(windows, w)
+	var closedWindows []*window
+	for len(p.windows) > 0 {
+		progressed := false
+		for _, w := range postOrderWaylandWindows(p.windows) {
+			if w != nil && !w.closed {
+				progressed = true
+				closedWindows = append(closedWindows, w)
+				w.Close()
+			}
+		}
+		if !progressed {
+			break
+		}
 	}
-	for _, w := range windows {
-		w.Close()
-	}
+	p.FlushPendingDestroys()
 	p.cancelPendingExternalActivations()
 	p.cancelPendingExports()
 	p.releaseAllActiveExports()
@@ -567,31 +769,13 @@ func (p *Platform) shutdown() {
 		p.input.close(skipNativeCleanup)
 	}
 	if !skipNativeCleanup {
-		p.closeCursorThemes()
-		for _, w := range windows {
-			p.destroyWrapper(w.surfaceWrapper)
-			w.surfaceWrapper = 0
-		}
-		p.feedbackMu.Lock()
-		for proxy := range p.feedbackTokens {
-			p.destroyFeedbackLocked(proxy)
-		}
-		p.feedbackMu.Unlock()
-		p.destroyWrapper(p.presentationWrapper)
-		p.presentationWrapper = 0
-		// wl_display_disconnect only destroys libwayland's own display and queue.
-		for proxy := range p.proxies {
-			p.destroy(proxy)
-		}
-		if p.feedbackQueue != 0 && p.client.destroyQueue != nil {
-			p.client.destroyQueue(p.feedbackQueue)
-			p.feedbackQueue = 0
-		}
-		if p.display != 0 {
-			p.client.disconnect(p.display)
-			p.display = 0
-		}
+		p.FlushPendingDestroys()
+		p.releaseNativeResources(closedWindows)
+	} else {
+		p.forgetListenersLocal()
 	}
+	p.pendingDestroys = nil
+	p.shutdownHook = nil
 	p.mu.Lock()
 	p.dead = true
 	p.posted = nil

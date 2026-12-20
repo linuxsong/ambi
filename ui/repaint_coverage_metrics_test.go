@@ -225,7 +225,9 @@ func (p *coverageVisualsPage) Render(cx *Cx) Element {
 				Child(Div().Size(64).Background(th.Accent).Child(Text("clip").TextColor(White))))).
 		Child(Div().Row().Gap(12).AlignItems(Center).
 			Child(Text("Size:")).
-			Child(Select("size", p.sizes, p.size).Width(160).OnChange(func(cx *Cx, i int) { p.size = i })).
+			Child(SelectStrings("size", p.sizes).SelectedKey(p.sizes[p.size]).Width(160).OnSelect(func(cx *Cx, _ string, item string) {
+				p.size = slices.Index(p.sizes, item)
+			})).
 			Child(Button("help", "Hover for help").Tooltip(fmt.Sprintf("You chose %s.", p.sizes[p.size]))).
 			Child(view).Child(more)).
 		Child(area).

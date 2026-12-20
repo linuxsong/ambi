@@ -3,6 +3,8 @@ package ui
 import (
 	"slices"
 	"strings"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // The built-in context menu of text fields (ADR-022 4.4): every field the
@@ -61,6 +63,7 @@ func (w *windowRuntime) fieldMenuCommand(id string, key KeyName) {
 		return
 	}
 	if n := w.focusedTextNode(); n != nil && n.kind == kindTextField {
+		w.bumpKillSeq()
 		w.editMenuKey(n, KeyEvent{Key: key, Mods: modKey()})
 	}
 }
@@ -68,7 +71,7 @@ func (w *windowRuntime) fieldMenuCommand(id string, key KeyName) {
 // Menu commands bypass the editor's application key handler but share the
 // same completion cleanup as default shortcut handling.
 func (w *windowRuntime) editMenuKey(n *node, e KeyEvent) {
-	w.editKey(n, e)
+	w.editKey(n, e, platform.EditCommandNone)
 }
 
 func (w *windowRuntime) focusedTextNode() *node {
@@ -116,6 +119,7 @@ func (w *windowRuntime) runEditMenuRole(role MenuItemRole) bool {
 	if w.closed || w.isModalBlocked() {
 		return false
 	}
+	w.bumpKillSeq()
 	ev, ok := editRoleKey(role)
 	if !ok {
 		return false
@@ -125,7 +129,7 @@ func (w *windowRuntime) runEditMenuRole(role MenuItemRole) bool {
 		return false
 	}
 	if n.kind == kindTextField {
-		return w.editKey(n, ev)
+		return w.editKey(n, ev, platform.EditCommandNone)
 	}
 	return w.selectableTextKey(n, ev)
 }
@@ -205,7 +209,9 @@ func (w *windowRuntime) openSelectableTextMenu(n *node, p Point, byKey bool) {
 	menuID := joinID(n.id, "menu")
 	st := w.state(n.id)
 	if st.menu == nil {
-		st.menu = &menuState{active: -1, sub: -1, builtinText: true}
+		ms := newMenuState()
+		ms.builtinText = true
+		st.menu = ms
 	}
 	ms := st.menu
 	ms.builtinText = true
@@ -315,10 +321,12 @@ func (b *builder) appendSelectableTextMenuLayers(mounted []string) ([]string, bo
 		items = expandMenuItems(items, menuID, menuExpandPopup, true, func(err error) {
 			b.f.reportErrs = append(b.f.reportErrs, err)
 		})
-		prevTh := b.th
+		prevTh, prevCtx, prevFixedTS := b.th, b.ctx, b.fixedTextScale
 		b.th = b.f.effectiveTheme(n, prevTh)
+		b.ctx = b.withStoredControlSize(b.f.effectiveControlSize(n))
+		b.fixedTextScale = n.ts.fixedTextScale
 		b.addMenuLayer(n, entry.ms, items)
-		b.th = prevTh
+		b.th, b.ctx, b.fixedTextScale = prevTh, prevCtx, prevFixedTS
 		added = true
 	}
 	return mounted, added

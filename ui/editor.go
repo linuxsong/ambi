@@ -17,6 +17,8 @@ type EditorElement struct {
 	placeholder   string
 	rows, maxRows int
 	submitOnEnter bool
+	readOnly      bool
+	acceptsTab    bool
 	onSubmit      func(cx *Cx)
 	action        ActionCall
 	onChange      func(cx *Cx, value string)
@@ -58,7 +60,7 @@ func (e *EditorElement) fieldBind() *fieldBinding { return e.bind }
 func (e *EditorElement) initialText() string      { return e.value }
 func (e *EditorElement) fieldKindName() string    { return "Editor" }
 func (e *EditorElement) lowerResolved(b *builder, _ string, value string, bind *Value[string]) *DivElement {
-	return e.lowerWith(b.th, value, bind)
+	return e.lowerWithMetrics(b.th, value, bind, b.controlMetrics(&e.style), b.formReadOnly())
 }
 
 // Placeholder sets the hint shown while the value is empty.
@@ -73,6 +75,16 @@ func (e *EditorElement) MaxRows(n int) *EditorElement { e.maxRows = n; return e 
 
 // SubmitOnEnter makes Enter submit and Shift-Enter insert a newline.
 func (e *EditorElement) SubmitOnEnter() *EditorElement { e.submitOnEnter = true; return e }
+
+// ReadOnly makes the value unchangeable while keeping decorations,
+// selection, copying, scrolling and OnKeyDown active.
+func (e *EditorElement) ReadOnly(readOnly bool) *EditorElement { e.readOnly = readOnly; return e }
+
+// AcceptsTab configures whether Tab indents and Shift-Tab unindents when
+// the editor is editable (default false, preserving Tab focus navigation).
+// Ctrl-Tab and Ctrl-Shift-Tab move focus out when unhandled by ancestors
+// or application key bindings.
+func (e *EditorElement) AcceptsTab(accept bool) *EditorElement { e.acceptsTab = accept; return e }
 
 // OnSubmit runs fn when the user submits (mod-Enter, or Enter with
 // SubmitOnEnter).
@@ -171,7 +183,6 @@ func (e *EditorElement) Invalid(invalid bool) *EditorElement { e.setInvalid(inva
 
 // editorSpec is what an Editor adds to a multi-line text field.
 type editorSpec struct {
-	maxRows       int
 	submitOnEnter bool
 	onKeyDown     func(cx *Cx, e KeyEvent) bool
 	decorations   func(text string) []Decoration
@@ -180,9 +191,14 @@ type editorSpec struct {
 }
 
 func (e *EditorElement) lowerWith(th *Theme, value string, bind *Value[string]) *DivElement {
-	d := (&TextAreaElement{base: e.base, value: value, placeholder: e.placeholder, rows: e.rows,
-		onSubmit: e.onSubmit, action: e.action, onChange: e.onChange, onPaste: e.onPaste}).lowerWith(th, value, bind)
-	d.tf.editor = &editorSpec{maxRows: max(e.rows, e.maxRows), submitOnEnter: e.submitOnEnter,
+	return e.lowerWithMetrics(th, value, bind, effectiveMetrics(th, ControlSizeRegular, 1), false)
+}
+
+func (e *EditorElement) lowerWithMetrics(th *Theme, value string, bind *Value[string], m controlMetrics, formReadOnly bool) *DivElement {
+	d := (&TextAreaElement{base: e.base, value: value, placeholder: e.placeholder, rows: e.rows, maxRows: e.maxRows,
+		onSubmit: e.onSubmit, action: e.action, onChange: e.onChange, onPaste: e.onPaste,
+		readOnly: e.readOnly, acceptsTab: e.acceptsTab}).lowerWithMetrics(th, value, bind, m, formReadOnly)
+	d.tf.editor = &editorSpec{submitOnEnter: e.submitOnEnter,
 		onKeyDown: e.onKeyDown, decorations: e.decorations, complete: e.complete, completionRow: e.completionRow}
 	return d
 }

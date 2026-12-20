@@ -44,6 +44,7 @@ type idleProbeState struct {
 	wsiPresents            atomic.Uint64
 	externalEvents         [uibridge.ExternalEventKindCount]atomic.Uint64
 	runtimeErrors          atomic.Uint64
+	renderThreadID         atomic.Uint64
 
 	firstPresentSeen   atomic.Bool
 	firstPresentMu     sync.Mutex
@@ -71,6 +72,8 @@ func idleProbeRecordPlatformExternal(kind platform.ExternalEventKind) {
 		idleProbeRecordExternal(idleExtAppLifecycle)
 	case platform.ExternalEventVisibility:
 		idleProbeRecordExternal(idleExtVisibility)
+	case platform.ExternalEventAccessibility:
+		idleProbeRecordExternal(idleExtAccessibility)
 	}
 }
 
@@ -174,6 +177,12 @@ func idleProbeRecordTimerWakeup()           { idleProbeRecord(&idleProbe.timerWa
 func idleProbeRecordPostWakeup()            { idleProbeRecord(&idleProbe.postWakeups) }
 func idleProbeRecordProduceFrame()          { idleProbeRecord(&idleProbe.produceFrames) }
 func idleProbeRecordWSIPresent()            { idleProbeRecord(&idleProbe.wsiPresents) }
+func idleProbeSetRenderThreadID(tid uint64) { idleProbe.renderThreadID.Store(tid) }
+func idleProbeClearRenderThreadID(tid uint64) {
+	if tid != 0 {
+		idleProbe.renderThreadID.CompareAndSwap(tid, 0)
+	}
+}
 
 // idleProbeRecordExternal counts an event that reached the app from the
 // platform or OS; kind is one of the idleExt* bits.
@@ -234,9 +243,11 @@ func idleProbeAppState(a *App) uibridge.IdleProbeAppState {
 		LastError:       idleProbeLastError(),
 		WindowCount:     len(a.windows),
 		ExecutorMode:    "inline",
+		UIThreadID:      currentOSThreadID(),
 	}
 	if _, ok := a.executor.(*threadedRenderExecutor); ok {
 		state.ExecutorMode = "threaded"
+		state.RenderThreadID = idleProbe.renderThreadID.Load()
 	}
 	if !a.quitting && len(a.windows) > 0 {
 		settled, visible := true, true

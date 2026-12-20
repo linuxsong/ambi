@@ -105,78 +105,10 @@ func snapRangeValue(v float32, i int, base [2]float32, lo, hi, step float32) flo
 	return snapSliderValue(v, lo, base[0], hi, step)
 }
 
-// lowerRange builds the range slider.
-func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
-	if s.id == "" {
-		b.errorf("RangeSlider under %q needs an ID", scope)
-		return nil
-	}
-	th, full := b.th, joinID(scope, s.id)
-	lo, hi := s.min, max(s.min, s.max)
-	start := max(lo, min(hi, min(s.start, s.end)))
-	end := max(lo, min(hi, max(s.start, s.end)))
-	fs, fe := sliderFraction(start, lo, hi), sliderFraction(end, lo, hi)
-	cur := [2]float32{start, end}
-	set := func(cx *Cx, i int, v float32) {
-		next := cur
-		next[i] = snapRangeValue(v, i, cur, lo, hi, s.step)
-		if next[i] != cur[i] && s.onChange != nil {
-			s.onChange(cx, next[0], next[1])
-		}
-		if s.onChangeEnd != nil {
-			s.onChangeEnd(cx, next[0], next[1])
-		}
-	}
-
-	str := b.appStrings()
-	labels := [2]string{s.startLabel, s.endLabel}
-	if labels[0] == "" {
-		labels[0] = str.RangeSliderStart(s.label)
-	}
-	if labels[1] == "" {
-		labels[1] = str.RangeSliderEnd(s.label)
-	}
-	invalid := s.isInvalid()
-	knobBorder, fillColor := th.BorderStrong, th.Accent
-	if invalid {
-		knobBorder, fillColor = th.Danger, th.Danger
-	}
-	orient := sliderOrient(s.vertical)
-	thumb := func(i int, value, low, high float32) *DivElement {
-		k := Div().ID(rangeThumbIDs[i]).Role(RoleSlider).Focusable().Label(labels[i]).
-			Size(sliderKnob).Shrink(0).Radius(pillRadius).Background(th.Knob).Border(1, knobBorder).Shadow(shadowSmPreset)
-		k.ownAttrs().orientation = orient
-		k.slider = &sliderSpec{value: value, min: low, max: high, step: s.step,
-			set: func(cx *Cx, v float32, relative bool) {
-				if relative {
-					v = cur[i] + v*sliderStep(lo, hi, s.step)
-				}
-				set(cx, i, v)
-			}, rangeThumb: true}
-		if i == 0 {
-			k.slider.onEndRange = s.onChangeEnd
-		}
-		k.onKeyDown = func(cx *Cx, e KeyEvent) bool {
-			// Home and End reach the other thumb at most (APG multi-thumb slider).
-			v, ok := sliderKey(e, cur[i], lo, hi, s.step, s.vertical, cx.LayoutDirection())
-			if ok {
-				set(cx, i, v)
-			}
-			return ok
-		}
-		return k
-	}
-
-	d := &DivElement{base: s.base}
-	d.role = RoleGroup
-	d.defaults = sliderStyle(s.vertical)
-	d.defStates = stateStyles{
-		disabled: []func(*Style){func(s *Style) { s.Opacity(0.5).Cursor(CursorDefault) }},
-	}
-	drag := sliderDragFor(b, full, true)
-	d.onDrag = func(cx *Cx, e DragEvent) {
+func (s *RangeSliderElement) rangeDragHandler(full string, drag *sliderDragState, cur [2]float32, lo, hi, fs, fe, knob float32) func(cx *Cx, e DragEvent) {
+	return func(cx *Cx, e DragEvent) {
 		st := cx.w.state(full)
-		at, span, delta := sliderAxis(e, s.vertical, cx.LayoutDirection())
+		at, span, delta := sliderAxisWithKnob(e, s.vertical, cx.LayoutDirection(), knob)
 		var dragState *sliderDragState
 		var tok gestureToken
 		var picked uint8
@@ -190,7 +122,7 @@ func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
 			st.comp = drag
 			cx.w.interact.bindSliderUnlock(tok, drag, true)
 			if span > 0 && hi > lo {
-				st.thumb = pickRangeThumb(at, sliderKnob/2+fs*span, sliderKnob/2+fe*span)
+				st.thumb = pickRangeThumbWithKnob(at, knob/2+fs*span, knob/2+fe*span, knob)
 			}
 			picked = st.thumb
 			if picked == rangeThumbStart || picked == rangeThumbEnd {
@@ -258,7 +190,7 @@ func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
 		}
 		if (picked == rangeThumbStart || picked == rangeThumbEnd) && span > 0 {
 			i := int(picked - rangeThumbStart)
-			v := snapRangeValue(sliderPointerValue(at, span, lo, hi), i, dragState.values, lo, hi, s.step)
+			v := snapRangeValue(sliderPointerValueWithKnob(at, span, lo, hi, knob), i, dragState.values, lo, hi, s.step)
 			if v != dragState.values[i] {
 				dragState.values[i] = v
 				if s.onChange != nil {
@@ -276,6 +208,91 @@ func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
 			}
 		}
 	}
+}
+
+// lowerRange builds the range slider.
+func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
+	if s.id == "" {
+		b.errorf("RangeSlider under %q needs an ID", scope)
+		return nil
+	}
+	th, full := b.th, joinID(scope, s.id)
+	readOnly := b.formReadOnly()
+	m := b.controlMetrics(&s.style)
+	knobSize, crossSize := m.sliderKnob, m.sliderCross
+	lo, hi := s.min, max(s.min, s.max)
+	start := max(lo, min(hi, min(s.start, s.end)))
+	end := max(lo, min(hi, max(s.start, s.end)))
+	fs, fe := sliderFraction(start, lo, hi), sliderFraction(end, lo, hi)
+	cur := [2]float32{start, end}
+	set := func(cx *Cx, i int, v float32) {
+		next := cur
+		next[i] = snapRangeValue(v, i, cur, lo, hi, s.step)
+		if next[i] != cur[i] && s.onChange != nil {
+			s.onChange(cx, next[0], next[1])
+		}
+		if s.onChangeEnd != nil {
+			s.onChangeEnd(cx, next[0], next[1])
+		}
+	}
+
+	str := b.appStrings()
+	labels := [2]string{s.startLabel, s.endLabel}
+	if labels[0] == "" {
+		labels[0] = str.RangeSliderStart(s.label)
+	}
+	if labels[1] == "" {
+		labels[1] = str.RangeSliderEnd(s.label)
+	}
+	invalid := s.isInvalid()
+	knobBorder, fillColor := th.BorderStrong, th.Accent
+	if invalid {
+		knobBorder, fillColor = th.Danger, th.Danger
+	}
+	orient := sliderOrient(s.vertical)
+	thumb := func(i int, value, low, high float32) *DivElement {
+		k := Div().ID(rangeThumbIDs[i]).Role(RoleSlider).Focusable().Label(labels[i]).
+			Size(knobSize).Shrink(0).Radius(pillRadius).Background(th.Knob).Border(1, knobBorder).Shadow(shadowSmPreset)
+		attrs := k.ownAttrs()
+		attrs.orientation = orient
+		k.slider = &sliderSpec{value: value, min: low, max: high, step: s.step, rangeThumb: true}
+		if readOnly {
+			attrs.semReadOnly = true
+			return k
+		}
+		k.slider.set = func(cx *Cx, v float32, relative bool) {
+			if relative {
+				v = cur[i] + v*sliderStep(lo, hi, s.step)
+			}
+			set(cx, i, v)
+		}
+		if i == 0 {
+			k.slider.onEndRange = s.onChangeEnd
+		}
+		k.onKeyDown = func(cx *Cx, e KeyEvent) bool {
+			// Home and End reach the other thumb at most (APG multi-thumb slider).
+			v, ok := sliderKey(e, cur[i], lo, hi, s.step, s.vertical, cx.LayoutDirection())
+			if ok {
+				set(cx, i, v)
+			}
+			return ok
+		}
+		return k
+	}
+
+	d := &DivElement{base: s.base}
+	d.role = RoleGroup
+	if readOnly {
+		d.ownAttrs().semReadOnly = true
+	}
+	d.defaults = sliderStyleWithCross(s.vertical, crossSize, readOnly)
+	d.defStates = stateStyles{
+		disabled: []func(*Style){func(s *Style) { s.Opacity(0.5).Cursor(CursorDefault) }},
+	}
+	if !readOnly {
+		drag := sliderDragFor(b, full, true)
+		d.onDrag = s.rangeDragHandler(full, drag, cur, lo, hi, fs, fe, knobSize)
+	}
 
 	// As in Slider, a thumb's center is at its fraction of the length less
 	// one knob: the end knob's negative margin toward the start lets the
@@ -283,9 +300,9 @@ func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
 	// as the pointer.
 	startThumb, endThumb := thumb(0, start, lo, end), thumb(1, end, start, hi)
 	if s.vertical {
-		endThumb.MarginBottom(-sliderKnob)
+		endThumb.MarginBottom(-knobSize)
 	} else {
-		endThumb.MarginStart(-sliderKnob)
+		endThumb.MarginStart(-knobSize)
 	}
 	d.children = []Element{
 		sliderTrack(fs, th.Border, s.vertical).Radius(pillRadius),
@@ -302,15 +319,19 @@ func (s *RangeSliderElement) lowerRange(b *builder, scope string) *DivElement {
 // meet and x is off their knob. Otherwise (on the knob of thumbs that meet, or halfway between
 // them) the first move decides.
 func pickRangeThumb(x, start, end float32) uint8 {
+	return pickRangeThumbWithKnob(x, start, end, sliderKnob)
+}
+
+func pickRangeThumbWithKnob(x, start, end, knob float32) uint8 {
 	ds, de := absDiff(x, start), absDiff(x, end)
 	switch {
 	case ds < de:
 		return rangeThumbStart
 	case de < ds:
 		return rangeThumbEnd
-	case x < start-sliderKnob/2:
+	case x < start-knob/2:
 		return rangeThumbStart
-	case x > end+sliderKnob/2:
+	case x > end+knob/2:
 		return rangeThumbEnd
 	}
 	return rangeThumbUndecided

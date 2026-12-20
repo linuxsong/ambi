@@ -497,6 +497,9 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			t.Run("scroll-content", func(t *testing.T) {
 				runIncrementalScrollContent(t, seed, steps)
 			})
+			t.Run("navigation-stack", func(t *testing.T) {
+				runIncrementalNavigationStack(t, seed, steps)
+			})
 		})
 	}
 	t.Run("threaded", func(t *testing.T) {
@@ -665,6 +668,51 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			t.Run(fmt.Sprint(seed), func(t *testing.T) {
 				t.Parallel()
 				testIncrementalTablePinsWithSteps(t, seed, steps)
+			})
+		}
+	})
+	t.Run("tabs", func(t *testing.T) {
+		t.Parallel()
+		for _, seed := range append([]int64{2026121911}, extraIncrementalSeeds(t)...) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				testIncrementalTabsWithSteps(t, seed, steps)
+			})
+		}
+	})
+	t.Run("tabs-overflow", func(t *testing.T) {
+		t.Parallel()
+		for _, seed := range append([]int64{2026121912}, extraIncrementalSeeds(t)...) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				testIncrementalTabsOverflowWithSteps(t, seed, steps)
+			})
+		}
+	})
+	t.Run("dnd", func(t *testing.T) {
+		t.Parallel()
+		for _, seed := range append([]int64{2026121913}, extraIncrementalSeeds(t)...) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				testIncrementalDnDWithSteps(t, seed, steps)
+			})
+		}
+	})
+	t.Run("treetable", func(t *testing.T) {
+		t.Parallel()
+		for _, seed := range append([]int64{2026121902}, extraIncrementalSeeds(t)...) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				testIncrementalTreeTableWithSteps(t, seed, steps)
+			})
+		}
+	})
+	t.Run("control-size-form", func(t *testing.T) {
+		t.Parallel()
+		for _, seed := range append([]int64{2026121902}, extraIncrementalSeeds(t)...) {
+			t.Run(fmt.Sprint(seed), func(t *testing.T) {
+				t.Parallel()
+				testIncrementalRandomControlSizeAndFormWithSteps(t, seed, steps)
 			})
 		}
 	})
@@ -924,10 +972,16 @@ func runIncrementalRandomChanges(t *testing.T, seed int64, steps int, threaded b
 				tabs.Tab("extra", "Extra")
 			}
 		}
-		picker := Select("select", options, selectIndex).Searchable().
-			OnChange(func(_ *Cx, index int) { selectIndex = index })
+		picker := SelectStrings("select", options).SelectedKey(options[selectIndex]).Searchable().
+			OnSelect(func(_ *Cx, _ string, item string) {
+				if i := slices.Index(options, item); i >= 0 {
+					selectIndex = i
+				}
+			})
 		if selectContent != 0 {
-			picker.OptionContent(optionContent)
+			picker.OptionContent(func(cx *Cx, item string, state OptionState) Element {
+				return optionContent(cx, max(0, slices.Index(options, item)), state)
+			})
 		}
 		return Div().ID("control-motion").Row().Gap(6).Shrink(0).AlignItems(Center).Child(
 			Checkbox("switch", checked).Switch().Label("Switch").OnToggle(func(_ *Cx, value bool) { checked = value }),
@@ -1542,10 +1596,11 @@ func runIncrementalRandomChanges(t *testing.T, seed int64, steps int, threaded b
 						}
 						submenuDirectionChanges++
 					} else {
-						if h.Find(id+"/options") == nil {
+						optsNode := h.Find(id + "/options")
+						if optsNode == nil || len(optsNode.Children) == 0 {
 							t.Fatalf("step %d: select did not open for direction change", step)
 						}
-						if got := presentedNode(h, id+"/options/opt0/caption") != nil; got != (selectContent != 0) {
+						if got := presentedNode(h, optsNode.Children[0].ID+"/caption") != nil; got != (selectContent != 0) {
 							t.Fatalf("step %d: select custom content shown=%v, mode=%d", step, got, selectContent)
 						}
 						selectContentModes[selectContent].Add(1)
@@ -2476,8 +2531,8 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 	sibling := newView(func(*Cx) Element {
 		return Button("sibling", fmt.Sprintf("Sibling %d", siblingTick))
 	})
-	buildGroup := func() MenuItem {
-		g := MenuRadioGroup("choices", selected)
+	buildNamedGroup := func(id string) MenuItem {
+		g := MenuRadioGroup(id, selected)
 		for i, v := range opts {
 			g.Item(v, MenuItem{ID: fmt.Sprintf("o%d", i), Title: fmt.Sprintf("Choice %d", v)})
 		}
@@ -2488,15 +2543,26 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 		item.Disabled = groupDisabled
 		return item
 	}
+	buildGroup := func() MenuItem { return buildNamedGroup("choices") }
+	buildDeepSub := func() MenuItem {
+		s := MenuSubmenu("Deep",
+			MenuItem{ID: "deepLeaf", Title: "Delete", Icon: IconTrash, Destructive: true, OnSelect: func(*Cx) { wrap = !wrap }},
+			buildNamedGroup("deepChoices"),
+		)
+		s.ID = "deep"
+		return s
+	}
 	menuOwner := newView(func(*Cx) Element {
 		return Div().ID("owner").Column().Gap(6).Child(
 			Button("btn", "Menu").Menu(
 				MenuCheckboxItem(wrap, MenuItem{ID: "wrap", Title: "Wrap", OnSelect: func(*Cx) { wrap = !wrap }}),
 				MenuSeparator,
 				buildGroup(),
-				MenuItem{ID: "sub", Title: "Sub", Items: []MenuItem{
-					MenuCheckboxItem(!wrap, MenuItem{ID: "subwrap", Title: "Sub Wrap", OnSelect: func(*Cx) { wrap = !wrap }}),
+				MenuItem{ID: "sub", Title: "Sub", Icon: IconSettings, Items: []MenuItem{
+					MenuSection("Sub Options"),
+					MenuCheckboxItem(!wrap, MenuItem{ID: "subwrap", Title: "Sub Wrap", Subtitle: "Toggle wrap", OnSelect: func(*Cx) { wrap = !wrap }}),
 					buildGroup(),
+					buildDeepSub(),
 				}},
 			),
 			Div().ID("ctx").Width(120).Height(32).ContextMenu(func(*Cx) []MenuItem {
@@ -2513,10 +2579,10 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 	h := NewHeadless(root, HeadlessOptions{Width: 480, Height: 360, ManualClock: true, verifyIncremental: true})
 	defer h.Close()
 
-	checkedCount := func(menuID string) int {
-		grp := h.Find(menuID + "/choices")
+	checkedCount := func(menuID, groupID string) (int, bool) {
+		grp := h.Find(menuID + "/" + groupID)
 		if grp == nil {
-			return 0
+			return 0, false
 		}
 		n := 0
 		for _, c := range grp.Children {
@@ -2524,7 +2590,7 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 				n++
 			}
 		}
-		return n
+		return n, true
 	}
 
 	errCount := 0
@@ -2598,9 +2664,21 @@ func testIncrementalMenuKinds(t *testing.T, steps int) {
 		}
 
 		// Mutual exclusion invariant: at most one option in a group is checked, even with duplicates.
-		for _, menuID := range []string{"root/owner/btn/menu", "root/owner/btn/menu/sub/menu", "root/owner/ctx/menu"} {
-			if c := checkedCount(menuID); c > 1 {
-				t.Fatalf("step %d: %s has %d checked radio options", step, menuID, c)
+		for _, target := range []struct{ menuID, groupID string }{
+			{"root/owner/btn/menu", "choices"},
+			{"root/owner/btn/menu/sub/menu", "choices"},
+			{"root/owner/btn/menu/sub/menu/deep/menu", "deepChoices"},
+			{"root/owner/ctx/menu", "choices"},
+		} {
+			if h.Find(target.menuID) == nil {
+				continue
+			}
+			c, ok := checkedCount(target.menuID, target.groupID)
+			if len(opts) > 0 && !ok {
+				t.Fatalf("step %d: open menu %s missing expected radio group %q", step, target.menuID, target.groupID)
+			}
+			if c > 1 {
+				t.Fatalf("step %d: %s/%s has %d checked radio options", step, target.menuID, target.groupID, c)
 			}
 		}
 		errs := h.Errors()
@@ -4563,7 +4641,9 @@ func testIncrementalRandomToolbarsWithSteps(t *testing.T, seed int64, steps int)
 			Divider().ID("dyn-div").Disabled(itemDisabled).DisabledStyle(func(s *Style) { s.Hidden(true) }),
 			Spacer(),
 			ToolbarItem(Button("trig", "Pop").Ref(&trigRef).OnClick(func(*Cx) { popOpen = !popOpen })).Pin(),
-			ToolbarItem(Select("tb-sel", []string{"OptA", "OptB"}, selVal).OnChange(func(_ *Cx, i int) { selVal = i })).
+			ToolbarItem(SelectStrings("tb-sel", []string{"OptA", "OptB"}).SelectedKey([]string{"OptA", "OptB"}[selVal]).OnSelect(func(_ *Cx, _ string, item string) {
+				selVal = slices.Index([]string{"OptA", "OptB"}, item)
+			})).
 				Priority(ToolbarPriorityHigh).Overflow(MenuItem{ID: "m_sel", Title: "Select"}),
 			ToolbarItem(TextField("tb-tf", tfVal).Width(72).OnChange(func(_ *Cx, s string) { tfVal = s })).
 				Priority(ToolbarPriorityDefault).Overflow(MenuItem{ID: "m_tf", Title: "Input"}),
@@ -4879,8 +4959,10 @@ func testIncrementalRandomSheetsWithSteps(t *testing.T, seed int64, steps int) {
 				MenuItem{ID: "m1", Title: "One", OnSelect: func(*Cx) { panelTick++ }},
 				MenuItem{ID: "m2", Title: "Two", OnSelect: func(*Cx) { panelTick++ }},
 			),
-			Select("in-sel", []string{"Alpha", "Beta", "Gamma"}, selIdx).
-				OnChange(func(_ *Cx, i int) { selIdx = i }),
+			SelectStrings("in-sel", []string{"Alpha", "Beta", "Gamma"}).SelectedKey([]string{"Alpha", "Beta", "Gamma"}[selIdx]).
+				OnSelect(func(_ *Cx, _ string, item string) {
+					selIdx = slices.Index([]string{"Alpha", "Beta", "Gamma"}, item)
+				}),
 			TextField("in-edit", sheetInput).OnChange(func(_ *Cx, s string) { sheetInput = s }),
 		)
 		if inPopOpen {
@@ -7781,10 +7863,12 @@ func testIncrementalRandomWithThemeWithSteps(t *testing.T, seed int64, steps int
 					return Div().ID("fm-box").Background(mc.Theme().Accent).Child(Text("m"))
 				}),
 				Button("fbtn", "Act").OnClick(func(cc *Cx) { _ = cc.Theme() }),
-				Select("fsel", []string{"A", "B", "C"}, selectIdx).
-					OptionContent(func(sc *Cx, i int, _ OptionState) Element {
-						return Div().ID(fmt.Sprintf("o%d", i)).Background(sc.Theme().Surface).Child(Text("Opt"))
-					}).OnChange(func(_ *Cx, i int) { selectIdx = i }),
+				SelectStrings("fsel", []string{"A", "B", "C"}).SelectedKey([]string{"A", "B", "C"}[selectIdx]).
+					OptionContent(func(sc *Cx, item string, _ OptionState) Element {
+						return Div().ID("o" + item).Background(sc.Theme().Surface).Child(Text("Opt"))
+					}).OnSelect(func(_ *Cx, _ string, item string) {
+					selectIdx = slices.Index([]string{"A", "B", "C"}, item)
+				}),
 				List("flist", listItems, func(_ *Cx, s string, _ int) Element {
 					return Text(s)
 				}).RowHeight(22).Height(46).Selected(listSel).OnSelect(func(_ *Cx, i int) { listSel = i }),
@@ -8370,5 +8454,729 @@ func testIncrementalRandomDocumentSemanticsWithSteps(t *testing.T, seed int64, s
 	if roleFlips == 0 || headingMut == 0 || listMut == 0 || sepMut == 0 || spanMut == 0 || liveMut == 0 || announceCalls == 0 || kept == 0 || paths == 0 || memos == 0 {
 		t.Fatalf("doc semantics seed %d incomplete coverage: flips=%d head=%d list=%d sep=%d span=%d live=%d ann=%d kept=%d paths=%d memos=%d",
 			seed, roleFlips, headingMut, listMut, sepMut, spanMut, liveMut, announceCalls, kept, paths, memos)
+	}
+}
+
+func TestIncrementalRandomControlSizeAndForm(t *testing.T) {
+	t.Parallel()
+	steps := incrementalSteps(t, 400)
+	for _, seed := range append([]int64{2026121902}, extraIncrementalSeeds(t)...) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			testIncrementalRandomControlSizeAndFormWithSteps(t, seed, steps)
+		})
+	}
+}
+
+func testIncrementalRandomControlSizeAndFormWithSteps(t *testing.T, seed int64, steps int) {
+	t.Helper()
+	rng := rand.New(rand.NewSource(seed))
+	sizes := [4]ControlSize{ControlSizeInherit, ControlSizeCompact, ControlSizeRegular, ControlSizeLarge}
+	labelWidths := [3]float32{0, 100, 150}
+	textScales := [3]float32{1.0, 1.5, 2.0}
+
+	var (
+		outerSize      = ControlSizeRegular
+		overrideSize   = ControlSizeInherit
+		formLayout     = FormLayoutHorizontal
+		formLabelW     float32
+		formReadOnly   bool
+		formDisabled   bool
+		fieldErr       = "Required"
+		gbFilled       bool
+		gbFooter       bool
+		cardElevated   = true
+		cardClearElev  bool
+		cardClicks     int
+		formSubmits    int
+		popOpen        bool
+		darkTheme      bool
+		textScaleIdx   int
+		stableRev      int
+		subNameVal     = "sub"
+		nameVal        = "ada"
+		countVal       = 10.0
+		selKey         = "One"
+		checked        = true
+		wide           = true
+		sidebarNarrow  bool
+		densityFlips   int
+		layoutFlips    int
+		readOnlyFlips  int
+		cardFlips      int
+		focusInvalidOk int
+	)
+
+	childView := newView(func(cx *Cx) Element {
+		return Div().ID("sub").Column().Gap(4).Child(
+			Field("Sub Field", TextField("sub-in", subNameVal).OnChange(func(_ *Cx, s string) { subNameVal = s })).Error(fieldErr),
+			Button("sub-btn", "Sub").ControlSize(overrideSize),
+		)
+	})
+
+	stableView := newView(func(cx *Cx) Element {
+		return Div().ID("stable").Row().Gap(4).Child(
+			Text(fmt.Sprintf("r%d", stableRev)).ID("st"),
+		)
+	})
+
+	root := newView(func(cx *Cx) Element {
+		gb := GroupBox("Settings").
+			Description("Form group").
+			HeaderTrailing(Button("gb-act", "Reset")).
+			Child(
+				Field("Name", TextField("name", nameVal).OnChange(func(_ *Cx, s string) { nameVal = s })).Required(),
+				Field("Count", NumberField("count", countVal).OnChange(func(_ *Cx, v float64) { countVal = v })),
+				Field("Choice", SelectStrings("sel", []string{"One", "Two"}).SelectedKey(selKey).OnSelect(func(_ *Cx, k, _ string) { selKey = k })),
+				Field("", Checkbox("chk", checked).Switch().Text("Active").OnToggle(func(_ *Cx, v bool) { checked = v })),
+				Embed(childView),
+			)
+		if gbFilled {
+			gb.Variant(GroupBoxFilled)
+		}
+		if gbFooter {
+			gb.Footer("Applied immediately.")
+		}
+
+		f := Form("main-form").Label("Settings Form").
+			Layout(formLayout).
+			ReadOnly(formReadOnly).
+			Disabled(formDisabled).
+			OnSubmit(func(*Cx) { formSubmits++ }).
+			Child(gb)
+		if formLabelW > 0 {
+			f.LabelWidth(formLabelW)
+		}
+
+		var formHost Element = f
+		if sidebarNarrow {
+			formHost = Div().ID("narrow-host").Width(320).Child(f)
+		}
+
+		card := Card().ID("action-card").Elevated(cardElevated).Interactive(true).
+			OnClick(func(*Cx) { cardClicks++ }).
+			Child(Text("Card Body").ID("ct"))
+		if cardClearElev {
+			card.Elevation(ElevationNone)
+		}
+
+		return Div().ID("root").Column().Gap(6).Padding(4).ControlSize(outerSize).Child(
+			Embed(stableView),
+			Div().ID("memo-box").Row().Gap(4).Child(Text("memo").ID("mt")),
+			card,
+			formHost,
+			Popover("pop").Hidden(!popOpen).Content(Button("pop-btn", "PopAction")),
+		)
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 640, Height: 960, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	for step := range steps {
+		switch rng.Intn(9) {
+		case 0:
+			h.do(func() {
+				outerSize = sizes[rng.Intn(len(sizes))]
+				overrideSize = sizes[rng.Intn(len(sizes))]
+				densityFlips++
+				h.w.invalidate(root)
+				h.w.invalidate(childView)
+			})
+			h.Settle()
+		case 1:
+			update(h, root, func() {
+				if formLayout == FormLayoutHorizontal {
+					formLayout = FormLayoutVertical
+				} else {
+					formLayout = FormLayoutHorizontal
+				}
+				formLabelW = labelWidths[rng.Intn(len(labelWidths))]
+				sidebarNarrow = rng.Intn(3) == 0
+				layoutFlips++
+			})
+		case 2:
+			h.do(func() {
+				formReadOnly = !formReadOnly
+				if rng.Intn(4) == 0 {
+					formDisabled = !formDisabled
+				}
+				if rng.Intn(2) == 0 {
+					fieldErr = "Invalid"
+				} else {
+					fieldErr = ""
+				}
+				readOnlyFlips++
+				h.w.invalidate(root)
+				h.w.invalidate(childView)
+			})
+			h.Settle()
+		case 3:
+			update(h, root, func() {
+				gbFilled = !gbFilled
+				gbFooter = !gbFooter
+				cardElevated = !cardElevated
+				cardClearElev = rng.Intn(3) == 0
+				popOpen = rng.Intn(3) == 0
+				cardFlips++
+			})
+		case 4:
+			wide = !wide
+			if wide {
+				h.Resize(640, 960, 1)
+			} else {
+				h.Resize(340, 960, 1)
+			}
+		case 5:
+			darkTheme = !darkTheme
+			h.Run(func(a *App) {
+				if darkTheme {
+					a.SetTheme(DarkTheme())
+				} else {
+					a.SetTheme(LightTheme())
+				}
+			})
+		case 6:
+			textScaleIdx = (textScaleIdx + 1) % len(textScales)
+			h.SetSystemPreferences(SystemPreferences{
+				TextScale:          textScales[textScaleIdx],
+				FullKeyboardAccess: true,
+				CaretBlinkInterval: 530 * time.Millisecond,
+			})
+		case 7:
+			if !popOpen {
+				if err := h.Click("root/action-card"); err != nil {
+					t.Fatalf("step %d click card: %v", step, err)
+				}
+				if !formDisabled {
+					h.do(func() {
+						cx := &Cx{w: h.w, view: root}
+						formPath := "root/main-form"
+						if sidebarNarrow {
+							formPath = "root/narrow-host/main-form"
+						}
+						if cx.FocusFirstInvalid(formPath) {
+							focusInvalidOk++
+						}
+					})
+					fieldPath := "root/main-form/name"
+					if sidebarNarrow {
+						fieldPath = "root/narrow-host/main-form/name"
+					}
+					if presentedNode(h, fieldPath) != nil {
+						h.Focus(fieldPath)
+						h.Press("enter")
+					}
+				}
+			}
+		case 8:
+			if rng.Intn(2) == 0 {
+				update(h, stableView, func() { stableRev++ })
+			} else {
+				update(h, root, func() {})
+			}
+		}
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("control-size-form fuzz seed %d step %d: %v", seed, step, errs[0])
+		}
+	}
+
+	var memos int
+	h.do(func() { memos = h.w.reusedElems })
+	if densityFlips == 0 || layoutFlips == 0 || readOnlyFlips == 0 || cardFlips == 0 || focusInvalidOk == 0 || cardClicks == 0 || memos == 0 {
+		t.Fatalf("control-size-form fuzz seed %d incomplete coverage: density=%d layout=%d ro=%d card=%d focusInvalid=%d clicks=%d memos=%d",
+			seed, densityFlips, layoutFlips, readOnlyFlips, cardFlips, focusInvalidOk, cardClicks, memos)
+	}
+}
+
+func runIncrementalNavigationStack(t *testing.T, seed int64, steps int) {
+	t.Helper()
+	rng := rand.New(rand.NewSource(seed ^ 0x4e617653))
+	nav := NewNavigationHistory("r0")
+	retention := NavigationRetentionKeepStack
+	maxCached := 4
+	headerMode := NavigationHeaderAuto
+	animate := true
+	popOnEscape := false
+	interceptBack := false
+	rtl := false
+	tick := 0
+	nextRoute := 1
+	motionModes := [...]platform.MotionMode{platform.MotionFull, platform.MotionWithoutMovement, platform.MotionInstant}
+	motionIdx := 0
+
+	var pushes, pops, backFwds, replaces, resets, modeFlips, navCallbacks int
+	childViews := map[string]*viewFunc{}
+	childViewFor := func(route string) View {
+		if v := childViews[route]; v != nil {
+			return v
+		}
+		v := newView(func(*Cx) Element {
+			return Text("sub " + route).ID("sub")
+		})
+		childViews[route] = v
+		return v
+	}
+
+	root := newView(func(*Cx) Element {
+		st := NavigationStack("nav", nav, func(_ *Cx, route string) NavigationPage {
+			sc := Div().ID("sc").Height(60).Width(180).OverflowYScroll().Column().Child(
+				Button("b0", route+" A").Height(22).OnClick(func(*Cx) { tick++ }),
+				Button("b1", route+" B").Height(22).OnClick(func(*Cx) { nav.Push(fmt.Sprintf("r%d", nextRoute)); nextRoute++ }),
+				Div().Height(140).Shrink(0).Child(Embed(childViewFor(route))),
+			)
+			page := NavigationPage{
+				Content: sc,
+			}
+			if len(route) > 0 && route[len(route)-1]%2 == 0 {
+				page.Title = "Title " + route
+			}
+			if len(route) > 0 && route[len(route)-1]%3 == 0 {
+				page.HeaderActions = Button("act", "Act").OnClick(func(*Cx) { tick++ })
+			}
+			if len(route) > 0 && route[len(route)-1]%5 == 0 {
+				page.KeepAlive = new(false)
+			}
+			if len(route) > 0 && route[len(route)-1]%7 == 0 {
+				page.CanPop = new(false)
+			}
+			return page
+		}).
+			Retention(retention).
+			MaxCachedPages(maxCached).
+			HeaderMode(headerMode).
+			AnimateTransitions(animate).
+			PopOnEscape(popOnEscape).
+			OnNavigate(func(*Cx, string) { navCallbacks++ }).
+			OnSystemBack(func(*Cx) bool { return interceptBack }).
+			Grow(1)
+		if rtl {
+			st.LayoutDirection(LayoutDirectionRightToLeft)
+		} else {
+			st.LayoutDirection(LayoutDirectionLeftToRight)
+		}
+		return Div().ID("root").Column().SizeFull().Child(
+			TextFrom(nav.CurrentSource()).ID("cur"),
+			st,
+		)
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 360, Height: 240, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	baseStates := len(h.w.states)
+	baseViews := len(h.w.views)
+
+	for step := range steps {
+		switch rng.Intn(14) {
+		case 0, 1, 2:
+			route := fmt.Sprintf("r%d", nextRoute)
+			if rng.Intn(4) == 0 {
+				route = nav.Current() // duplicate value push
+			} else {
+				nextRoute++
+			}
+			h.Run(func(*App) { nav.Push(route) })
+			pushes++
+		case 3, 4:
+			h.Run(func(*App) {
+				if nav.Pop() {
+					pops++
+				}
+			})
+		case 5:
+			h.Run(func(*App) {
+				if nav.Index() > 0 && nav.PopTo(rng.Intn(nav.Index())) {
+					pops++
+				}
+			})
+		case 6:
+			h.Run(func(*App) {
+				if rng.Intn(2) == 0 {
+					if nav.Back() {
+						backFwds++
+					}
+				} else if nav.Forward() {
+					backFwds++
+				}
+			})
+		case 7:
+			route := fmt.Sprintf("r%d", nextRoute)
+			nextRoute++
+			h.Run(func(*App) { nav.Replace(route) })
+			replaces++
+		case 8:
+			if step%25 == 0 {
+				route := fmt.Sprintf("r%d", nextRoute)
+				nextRoute++
+				h.Run(func(*App) { nav.Reset(route) })
+				resets++
+			} else {
+				h.Run(func(*App) {
+					if nav.Len() > 1 {
+						nav.RemoveAt(rng.Intn(nav.Len()))
+					}
+				})
+			}
+		case 9:
+			h.do(func() {
+				switch rng.Intn(5) {
+				case 0:
+					if retention == NavigationRetentionKeepStack {
+						retention = NavigationRetentionUnmount
+					} else {
+						retention = NavigationRetentionKeepStack
+					}
+				case 1:
+					caps := [...]int{0, 2, 4, 16}
+					maxCached = caps[rng.Intn(len(caps))]
+				case 2:
+					headerMode = NavigationHeaderMode(rng.Intn(3))
+				case 3:
+					animate = !animate
+				case 4:
+					rtl = !rtl
+					popOnEscape = !popOnEscape
+					interceptBack = rng.Intn(4) == 0
+				}
+				modeFlips++
+				h.w.invalidate(root)
+			})
+		case 10:
+			// Scroll active page container and focus one of its buttons.
+			activePrefix := fmt.Sprintf("root/nav/p%d", nav.CurrentID())
+			h.do(func() {
+				if st := h.w.states[activePrefix+"/sc"]; st != nil {
+					st.setScroll(Point{Y: float32(rng.Intn(80))})
+					h.w.markDirty()
+				}
+			})
+			target := activePrefix + "/sc/b0"
+			if rng.Intn(2) == 1 {
+				target = activePrefix + "/sc/b1"
+			}
+			if h.Find(target) != nil {
+				h.Focus(target)
+			}
+		case 11:
+			// Advance clock (including mid-flight animation ticks and full settle).
+			if rng.Intn(2) == 0 {
+				h.Advance(50 * time.Millisecond)
+			} else {
+				h.Advance(350 * time.Millisecond)
+			}
+		case 12:
+			motionIdx = (motionIdx + 1) % len(motionModes)
+			setTestMotionMode(h, motionModes[motionIdx])
+		case 13:
+			if h.Find("root/nav/header/back") != nil {
+				_ = h.Click("root/nav/header/back")
+			} else if popOnEscape {
+				_ = h.Press("escape")
+			}
+		}
+
+		// Active page semantic label must match Current().
+		if got := h.Find("root/cur").Label; got != nav.Current() {
+			t.Fatalf("nav stack seed %d step %d: cur text = %q, want %q", seed, step, got, nav.Current())
+		}
+		var slotErr error
+		h.do(func() { slotErr = checkSlots(h.w) })
+		if slotErr != nil {
+			t.Fatalf("nav stack seed %d step %d: %v", seed, step, slotErr)
+		}
+		noErrors(t, h)
+	}
+
+	// Settle back to a single root page and verify zero state/view/snapshot leak.
+	h.do(func() {
+		animate = false
+		headerMode = NavigationHeaderAuto
+		retention = NavigationRetentionKeepStack
+		nav.Reset("r0")
+		h.w.invalidate(root)
+	})
+	h.Advance(400 * time.Millisecond)
+	ns := h.w.states["root/nav"].comp.(*navStackState)
+	if len(ns.pages) != 1 {
+		t.Fatalf("nav stack seed %d: leaked snapshots after Reset: len(ns.pages)=%d, want 1", seed, len(ns.pages))
+	}
+	if len(h.w.views) != baseViews {
+		t.Fatalf("nav stack seed %d: leaked views after Reset: len(views)=%d, want %d", seed, len(h.w.views), baseViews)
+	}
+	if len(h.w.states) > baseStates+1 {
+		t.Fatalf("nav stack seed %d: leaked states after Reset: len(states)=%d, baseline=%d", seed, len(h.w.states), baseStates)
+	}
+	if pushes == 0 || pops == 0 || backFwds == 0 || replaces == 0 || resets == 0 || modeFlips == 0 || navCallbacks == 0 {
+		t.Fatalf("nav stack seed %d incomplete coverage: pushes=%d pops=%d backFwds=%d replaces=%d resets=%d modeFlips=%d navCallbacks=%d",
+			seed, pushes, pops, backFwds, replaces, resets, modeFlips, navCallbacks)
+	}
+	noErrors(t, h)
+}
+
+func testIncrementalTabsWithSteps(t *testing.T, seed int64, steps int) {
+	t.Helper()
+	type fuzzTab struct {
+		key, title string
+		pinned     bool
+		disabled   bool
+	}
+	rng := rand.New(rand.NewSource(seed))
+	tabs := []fuzzTab{
+		{key: "p0", title: "Pin0", pinned: true},
+		{key: "a", title: "Tab A"},
+		{key: "b", title: "Tab B"},
+		{key: "c", title: "Tab C"},
+	}
+	nextKey := 1
+	selected := "a"
+	vertical := false
+	dir := LayoutDirectionLeftToRight
+	pos := TabIndicatorEnd
+	explicitPos := false
+	customStyle := false
+	reorderFn := func(key string, to int) {
+		from := slices.IndexFunc(tabs, func(it fuzzTab) bool { return it.key == key })
+		if from < 0 || to < 0 || to >= len(tabs) {
+			return
+		}
+		it := tabs[from]
+		tabs = slices.Delete(tabs, from, from+1)
+		tabs = slices.Insert(tabs, to, it)
+	}
+	root := newView(func(*Cx) Element {
+		bar := Tabs("tabs", selected).
+			OnSelect(func(_ *Cx, key string) { selected = key }).
+			OnReorder(func(_ *Cx, key string, to int) { reorderFn(key, to) }).
+			OnClose(func(_ *Cx, key string) {
+				if idx := slices.IndexFunc(tabs, func(it fuzzTab) bool { return it.key == key }); idx >= 0 && len(tabs) > 1 {
+					tabs = slices.Delete(tabs, idx, idx+1)
+				}
+			})
+		if vertical {
+			bar.Vertical().Width(180).Height(200)
+		} else {
+			bar.Width(320)
+		}
+		if explicitPos {
+			bar.IndicatorPosition(pos)
+		}
+		if customStyle {
+			bar.TabStyle(PartStyle{
+				Base:     func(s *Style) { s.PaddingX(8) },
+				Selected: func(s *Style) { s.Background(RGB(0xddeeff)) },
+			})
+		}
+		for _, it := range tabs {
+			bar.Add(Tab(it.key, it.title).Pinned(it.pinned).Disabled(it.disabled))
+		}
+		return Div().ID("root").LayoutDirection(dir).Child(bar)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 420, Height: 260, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	positions := []TabIndicatorPosition{TabIndicatorBottom, TabIndicatorTop, TabIndicatorStart, TabIndicatorEnd}
+	for step := range steps {
+		switch rng.Intn(8) {
+		case 0:
+			update(h, root, func() { vertical = !vertical })
+		case 1:
+			update(h, root, func() {
+				if dir == LayoutDirectionLeftToRight {
+					dir = LayoutDirectionRightToLeft
+				} else {
+					dir = LayoutDirectionLeftToRight
+				}
+			})
+		case 2:
+			update(h, root, func() {
+				explicitPos = rng.Intn(2) == 1
+				pos = positions[rng.Intn(len(positions))]
+			})
+		case 3:
+			update(h, root, func() {
+				selected = tabs[rng.Intn(len(tabs))].key
+			})
+		case 4:
+			update(h, root, func() {
+				idx := rng.Intn(len(tabs))
+				if rng.Intn(2) == 0 {
+					tabs[idx].pinned = !tabs[idx].pinned
+				} else {
+					tabs[idx].disabled = !tabs[idx].disabled
+				}
+			})
+		case 5:
+			update(h, root, func() {
+				if len(tabs) < 8 {
+					k := fmt.Sprintf("t%d", nextKey)
+					nextKey++
+					tabs = append(tabs, fuzzTab{key: k, title: "Item " + k})
+				} else if len(tabs) > 2 {
+					rm := rng.Intn(len(tabs))
+					if tabs[rm].key == selected {
+						selected = tabs[(rm+1)%len(tabs)].key
+					}
+					tabs = slices.Delete(tabs, rm, rm+1)
+				}
+			})
+		case 6:
+			update(h, root, func() { customStyle = !customStyle })
+		case 7:
+			h.Focus("root/tabs")
+			if vertical {
+				if rng.Intn(2) == 0 {
+					must(t, h.Press("alt-up"))
+				} else {
+					must(t, h.Press("alt-down"))
+				}
+			} else {
+				if rng.Intn(2) == 0 {
+					must(t, h.Press("alt-left"))
+				} else {
+					must(t, h.Press("alt-right"))
+				}
+			}
+		}
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("tabs seed %d step %d: %v", seed, step, errs[0])
+		}
+		var slotErr error
+		h.do(func() { slotErr = checkSlots(h.w) })
+		if slotErr != nil {
+			t.Fatalf("tabs seed %d step %d: %v", seed, step, slotErr)
+		}
+	}
+}
+
+func testIncrementalTabsOverflowWithSteps(t *testing.T, seed int64, steps int) {
+	t.Helper()
+	rng := rand.New(rand.NewSource(seed))
+	modes := []TabOverflowMode{TabOverflowScroll, TabOverflowScrollMenu, TabOverflowMenu}
+	mode := TabOverflowScrollMenu
+	vertical := false
+	size := float32(220)
+	selected := "t0"
+	pinnedFirst := true
+	root := newView(func(*Cx) Element {
+		bar := Tabs("tabs", selected).Overflow(mode).
+			OnSelect(func(_ *Cx, key string) { selected = key })
+		if vertical {
+			bar.Vertical().Width(140).Height(size)
+		} else {
+			bar.Width(size)
+		}
+		for i := range 9 {
+			bar.Add(Tab(fmt.Sprint("t", i), fmt.Sprintf("Doc %d", i)).Pinned(pinnedFirst && i == 0))
+		}
+		return Div().ID("root").Child(bar)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 640, Height: 420, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	for step := range steps {
+		switch rng.Intn(6) {
+		case 0:
+			update(h, root, func() { mode = modes[rng.Intn(len(modes))] })
+		case 1:
+			update(h, root, func() { vertical = !vertical })
+		case 2:
+			update(h, root, func() { size = float32(110 + rng.Intn(500)) })
+		case 3:
+			update(h, root, func() { selected = fmt.Sprint("t", rng.Intn(9)) })
+		case 4:
+			update(h, root, func() { pinnedFirst = !pinnedFirst })
+		case 5:
+			if h.Find("root/tabs/overflow") != nil {
+				_ = h.Click("root/tabs/overflow")
+				if rng.Intn(2) == 0 {
+					_ = h.Press("escape")
+				} else if ov := h.Find("root/tabs/overflow/menu"); ov != nil && len(ov.Children) > 0 {
+					pick := ov.Children[rng.Intn(len(ov.Children))].ID
+					_ = h.Click(pick)
+				}
+			}
+		}
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("tabs-overflow seed %d step %d: %v", seed, step, errs[0])
+		}
+		var slotErr error
+		h.do(func() { slotErr = checkSlots(h.w) })
+		if slotErr != nil {
+			t.Fatalf("tabs-overflow seed %d step %d: %v", seed, step, slotErr)
+		}
+	}
+}
+
+func testIncrementalDnDWithSteps(t *testing.T, seed int64, steps int) {
+	t.Helper()
+	rng := rand.New(rand.NewSource(seed))
+	ignoreGuard := true
+	usePreview := false
+	dir := LayoutDirectionLeftToRight
+	root := newView(func(*Cx) Element {
+		guard := Div().ID("guard")
+		if ignoreGuard {
+			guard.DragIgnore()
+		}
+		guard.Child(Button("btn", "X").Width(24).Height(20))
+		return Div().ID("root").LayoutDirection(dir).Child(
+			Div().ID("xscroll").Row().Width(180).Height(120).OverflowXScroll().Child(
+				Div().ID("yscroll").Column().Width(340).Height(120).Shrink(0).OverflowYScroll().Child(
+					Div().ID("src").Row().Width(340).Height(30).Shrink(0).Draggable("src").Child(guard),
+					Div().ID("dst").Width(340).Height(30).Shrink(0).OnDrop(func(*Cx, DropEvent) {}),
+					Div().Width(340).Height(240).Shrink(0),
+				),
+			),
+		)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 180, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	for step := range steps {
+		switch rng.Intn(6) {
+		case 0:
+			update(h, root, func() { ignoreGuard = !ignoreGuard })
+		case 1:
+			update(h, root, func() { usePreview = !usePreview })
+		case 2:
+			update(h, root, func() {
+				if dir == LayoutDirectionLeftToRight {
+					dir = LayoutDirectionRightToLeft
+				} else {
+					dir = LayoutDirectionLeftToRight
+				}
+			})
+		case 3:
+			_ = h.StartDrag("root/xscroll/yscroll/src")
+			if usePreview {
+				h.do(func() {
+					if d := h.w.interact.dnd; d != nil && d.active {
+						d.preview = &dragPreview{label: "Dragged", count: 1 + rng.Intn(4)}
+						d.indicator = dragIndicator{
+							active:   true,
+							kind:     indicatorLine,
+							rect:     Rect{X: 10, Y: 40, Width: 100, Height: 2},
+							startDot: true,
+						}
+					}
+				})
+			}
+			_ = h.DragOverAt("root/xscroll", float32(2+rng.Intn(174)), float32(2+rng.Intn(114)))
+			h.Advance(30 * time.Millisecond)
+		case 4:
+			h.Drop()
+		case 5:
+			_ = h.Press("escape")
+			h.Drop()
+		}
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("dnd seed %d step %d: %v", seed, step, errs[0])
+		}
+		var slotErr error
+		h.do(func() { slotErr = checkSlots(h.w) })
+		if slotErr != nil {
+			t.Fatalf("dnd seed %d step %d: %v", seed, step, slotErr)
+		}
 	}
 }

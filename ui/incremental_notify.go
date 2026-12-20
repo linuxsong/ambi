@@ -83,22 +83,16 @@ func (st *elemState) changed(field stateFields) {
 	}
 	st.lastField = index
 	if field&stateStyleFields != 0 && st.styleWatch != nil {
-		// A style reader's build does not consume these fields (ADR-095).
-		// Gate by committed styleReads; union active candidate styleReads before
-		// commit/failure so multi-pass FocusStyle additions are not masked.
+		// A style reader's build does not consume these fields. Build-time
+		// mutations record into candidateStyleDirty so a failed build cannot
+		// pollute committed styleDirty.
 		sw := st.styleWatch
-		var reads stateFields
-		p := sw.w.presented
-		if p != nil {
-			if pn := p.byID.get(sw.id); pn != nil {
-				reads = stateFields(pn.styleReads) & stateStyleFields
+		if sw.nb != nil && stateFields(sw.nb.styleReads)&field != 0 {
+			if tx := sw.w.activeFrameTx(); tx != nil && sw.w.building {
+				tx.noteCandidateStyleDirty(sw.nb.id)
+			} else {
+				sw.w.styleStateChanged(sw.nb.id)
 			}
-		}
-		if sw.nb != nil && (p == nil || (p.pass != sw.w.passSeq && !sw.w.layoutStale)) {
-			reads |= stateFields(sw.nb.styleReads) & stateStyleFields
-		}
-		if reads&field != 0 {
-			sw.w.styleStateChanged(sw.id)
 		}
 	}
 	if !st.consumes(field) {
@@ -159,32 +153,40 @@ func (r stateRead) changed() bool {
 	return r.fields&(1<<(st.lastField-1)) != 0
 }
 
-func (st *elemState) setHovered(v bool) {
+func (st *elemState) setHovered(v bool) bool {
 	if st.hovered != v {
 		st.hovered = v
 		st.changed(stateHover)
+		return true
 	}
+	return false
 }
 
-func (st *elemState) setPressed(v bool) {
+func (st *elemState) setPressed(v bool) bool {
 	if st.pressed != v {
 		st.pressed = v
 		st.changed(statePress)
+		return true
 	}
+	return false
 }
 
-func (st *elemState) setDragging(v bool) {
+func (st *elemState) setDragging(v bool) bool {
 	if st.dragging != v {
 		st.dragging = v
 		st.changed(stateDragging)
+		return true
 	}
+	return false
 }
 
-func (st *elemState) setDragOver(v bool) {
+func (st *elemState) setDragOver(v bool) bool {
 	if st.dragOver != v {
 		st.dragOver = v
 		st.changed(stateDragOver)
+		return true
 	}
+	return false
 }
 
 func (st *elemState) setScroll(p Point) {
@@ -219,28 +221,41 @@ func (st *elemState) setOpen(v bool) {
 	}
 }
 
+// applyFocusSideEffects applies non-candidate runtime side effects of a focus
+// transition from old to id. Build-time focus changes defer these effects until
+// Boundary 1 commit or inter-pass handoff so a failed build cannot leave torn
+// runtime state.
+func (w *windowRuntime) applyFocusSideEffects(old string, oldVisible bool, id string, prevFrame, nextFrame *frame) {
+	w.imeCommitPending = false
+	if st := w.states[old]; st != nil && st.edit != nil && !onOrIn(id, joinID(old, "menu")) {
+		st.edit.lastKind = editNone
+	}
+	w.cancelTextClick()
+	w.interact.areaDrag = areaSelectionDrag{}
+	w.trackMenuBarFocus(old, oldVisible, id, nextFrame)
+	if w.tabClose.tabsID != "" && id != w.tabClose.tabsID {
+		w.tabClose = tabCloseRecord{} // focus left the bar before the close resolved
+	}
+	w.trackGridFocus(old, id, prevFrame, nextFrame)
+	w.recordToolbarFocus(nextFrame, id)
+}
+
 // setFocusID moves focus between element IDs; setFocus is the input
 // operation built on it.
 func (w *windowRuntime) setFocusID(id string) {
 	if w.focus == id {
 		return
 	}
-	w.imeCommitPending = false
+	w.noteCandidateFocusMutation()
+	w.bumpKillSeq()
 	old := w.focus
-	if st := w.states[old]; st != nil && st.edit != nil && !onOrIn(id, joinID(old, "menu")) {
-		st.edit.lastKind = editNone
-	}
-	w.cancelTextClick()
-	w.interact.areaDrag = areaSelectionDrag{}
-	w.trackMenuBarFocus(id)
-	if w.tabClose.tabsID != "" && id != w.tabClose.tabsID {
-		w.tabClose = tabCloseRecord{} // focus left the bar before the close resolved
-	}
+	oldVisible := w.focusVisible
 	w.focus = id
 	w.accessibleText = nil
-	w.trackGridFocus(old, id)
-	w.recordToolbarFocus(w.presented, id)
 	w.focusBefore = old
+	if !w.building {
+		w.applyFocusSideEffects(old, oldVisible, id, w.presented, w.presented)
+	}
 	w.idStateChanged(old, stateFocus)
 	w.idStateChanged(id, stateFocus)
 }
@@ -263,6 +278,9 @@ func (w *windowRuntime) idStateChanged(id string, field stateFields) {
 	}
 	if st := w.states[id]; st != nil {
 		st.changed(field)
+	}
+	if field&stateStyleFields != 0 {
+		w.noteCandidateStyleState(id, field)
 	}
 }
 

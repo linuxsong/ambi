@@ -37,6 +37,7 @@ type modalAuditWindow struct {
 	hostIMEs        int
 	onSetTextInput  func(*platform.TextInput)
 	onSetKeyCapture func(bool)
+	onSyncHosts     func([]platform.HostSpec)
 }
 
 type modalAuditTrayPanel struct {
@@ -110,6 +111,9 @@ func (w *modalAuditWindow) SetCursor(c platform.Cursor) {
 func (w *modalAuditWindow) SyncHosts(specs []platform.HostSpec) {
 	w.plat.notePhaseB("SyncHosts:" + w.name)
 	w.s5ModalWin.SyncHosts(specs)
+	if w.onSyncHosts != nil {
+		w.onSyncHosts(specs)
+	}
 }
 
 func (w *modalAuditWindow) SetTextInput(ti *platform.TextInput) {
@@ -3802,4 +3806,306 @@ func TestWindowModalityPhaseDecouple_OnErrorPanicNoDuplicateHideAndPostPanicNeve
 		win.rt.drainPostCommit()
 		m.Close()
 	})
+}
+
+func TestWindowModalityPhaseDecouple_KeyCaptureClearGateReentryConsistency(t *testing.T) {
+	t.Run("CommitPhaseAUnblockRestoresKeyCaptureBeforeHideAndUnmount", func(t *testing.T) {
+		p := &modalAuditPlatform{}
+		app := stage1NewApp(t, p)
+		p.app = app
+		defer app.shutdown()
+
+		showRecorder := true
+		v := newView(func(cx *Cx) Element {
+			if !showRecorder {
+				return Div().ID("empty").Width(100).Height(60)
+			}
+			return Div().ID("rec").Focusable().RecordKeys(func(*Cx, Keystroke) {}).Width(100).Height(60)
+		})
+		win := app.OpenWindow(WindowOptions{Title: "Main", Width: 240, Height: 160}, v)
+		spy := p.auditWins[0]
+		win.rt.produceFrame(true)
+		win.rt.setFocus("rec", true)
+		win.rt.produceFrame(true)
+
+		var captures []bool
+		spy.onSetKeyCapture = func(on bool) {
+			captures = append(captures, on)
+		}
+		if !win.rt.keyCapture || win.rt.keyRecorder() == nil {
+			t.Fatalf("expected active KeyRecorder before modal open: keyCapture=%v rec=%v", win.rt.keyCapture, win.rt.keyRecorder())
+		}
+
+		var modal *Window
+		reentered := false
+		restoredInCallback := false
+		spy.onModalBlocked = func(blocked bool) {
+			if !blocked || reentered {
+				return
+			}
+			reentered = true
+			// Close the newly opened modal while modalGateClearKeyCap is still pending
+			// so commitModalTransitionPhaseA(false) must restore win.rt.keyCapture = true.
+			if modal == nil && len(app.windows) > 1 {
+				modal = app.windows[len(app.windows)-1].handle
+			}
+			modal.Close()
+			restoredInCallback = win.rt.keyCapture && (win.rt.modalGates&modalGateClearKeyCap == 0)
+			// Hide the window and unmount the KeyRecorder so restoreAfterModalUnblock skips it.
+			win.Hide()
+			showRecorder = false
+			win.rt.invalidate(v)
+		}
+
+		modal = app.OpenWindow(WindowOptions{Title: "Modal", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
+		spy.onModalBlocked = nil
+
+		if !reentered || !restoredInCallback {
+			t.Fatalf("expected Phase A unblock to restore keyCapture=true before hide: reentered=%v restored=%v",
+				reentered, restoredInCallback)
+		}
+
+		// Produce a frame with the KeyRecorder unmounted (after showing again):
+		// syncKeyCapture must observe keyCapture==true != on(false) and deliver SetKeyCapture(false).
+		win.Activate()
+		win.rt.produceFrame(true)
+
+		if win.rt.keyCapture || win.rt.modalGates&modalGateClearKeyCap != 0 {
+			t.Fatalf("keyCapture or clear gate leaked after unmount: keyCapture=%v gates=%v", win.rt.keyCapture, win.rt.modalGates)
+		}
+		if len(captures) == 0 || captures[len(captures)-1] {
+			t.Fatalf("platform never received SetKeyCapture(false) after re-entrant modal close and unmount: captures=%v", captures)
+		}
+	})
+
+	for _, tc := range []struct {
+		name           string
+		blurInCallback bool
+	}{
+		{name: "FlushGateUnblockedWithNoRecorderClearsImmediately", blurInCallback: true},
+		{name: "FlushGateUnblockedWithLiveRecorderRestoresAndClearsOnUnmount", blurInCallback: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &modalAuditPlatform{}
+			app := stage1NewApp(t, p)
+			p.app = app
+			defer app.shutdown()
+
+			showRecorder := true
+			v := newView(func(cx *Cx) Element {
+				if !showRecorder {
+					return Div().ID("empty").Width(100).Height(60)
+				}
+				return Div().ID("rec").Focusable().RecordKeys(func(*Cx, Keystroke) {}).Width(100).Height(60)
+			})
+			win := app.OpenWindow(WindowOptions{Title: "Main", Width: 240, Height: 160}, v)
+			spyW := p.auditWins[0]
+			win.rt.produceFrame(true)
+			win.rt.setFocus("rec", true)
+			win.rt.produceFrame(true)
+
+			// Open a hidden modal that owns a WebView host so closing it invokes
+			// SyncHosts(nil) after setting unblockingForClose=true and before syncModalState.
+			modal := app.OpenWindow(WindowOptions{
+				Title:  "ModalHost",
+				Modal:  WindowModalityApplication,
+				Hidden: true,
+				Width:  180,
+				Height: 120,
+			}, newView(func(cx *Cx) Element {
+				return WebView("wv").Width(120).Height(80)
+			}))
+			spyM := p.auditWins[1]
+			modal.rt.produceFrame(true)
+			if len(modal.rt.lastHosts) == 0 {
+				t.Fatalf("expected hidden modal to register a native host before activation")
+			}
+
+			var captures []bool
+			spyW.onSetKeyCapture = func(on bool) {
+				captures = append(captures, on)
+			}
+
+			sawSyncHostsNil := false
+			sawUnblockedGate := false
+			restoredKeyCap := false
+			clearedImmediately := false
+			spyM.onSyncHosts = func(specs []platform.HostSpec) {
+				if len(specs) != 0 || sawSyncHostsNil {
+					return
+				}
+				sawSyncHostsNil = true
+				sawUnblockedGate = !win.rt.isModalBlocked() && !win.rt.keyCapture && (win.rt.modalGates&modalGateClearKeyCap != 0)
+				if tc.blurInCallback {
+					win.rt.setFocus("", false)
+				}
+				// Re-enter Phase B-0 hardware gate flushing while modal is already
+				// unblockingForClose (!isModalBlocked) and modalGateClearKeyCap is still set.
+				win.rt.dispatchPostCommitModalStep()
+				if tc.blurInCallback {
+					clearedImmediately = len(captures) > 0 && !captures[len(captures)-1] && !win.rt.keyCapture
+				} else {
+					restoredKeyCap = win.rt.keyCapture && len(captures) == 0
+				}
+			}
+
+			reentered := false
+			spyW.onModalBlocked = func(blocked bool) {
+				if !blocked || reentered {
+					return
+				}
+				reentered = true
+				// External platform destruction enters closeRuntime directly: sets
+				// unblockingForClose=true and runs SyncHosts(nil) before syncModalState.
+				(*platformHandler)(modal.rt).Closed()
+			}
+
+			modal.Activate()
+			spyW.onModalBlocked = nil
+			spyM.onSyncHosts = nil
+
+			if !reentered || !sawSyncHostsNil || !sawUnblockedGate {
+				t.Fatalf("test did not hit flushWindowModalGates unblocked clear-keycap path: reentered=%v syncNil=%v gate=%v",
+					reentered, sawSyncHostsNil, sawUnblockedGate)
+			}
+			if tc.blurInCallback {
+				if !clearedImmediately || win.rt.keyCapture || win.rt.modalGates&modalGateClearKeyCap != 0 {
+					t.Fatalf("expected immediate SetKeyCapture(false) when recorder blurred: immediate=%v captures=%v keyCapture=%v gates=%v",
+						clearedImmediately, captures, win.rt.keyCapture, win.rt.modalGates)
+				}
+				return
+			}
+			if !restoredKeyCap {
+				t.Fatalf("expected live recorder path to restore keyCapture=true without spurious clear: keyCapture=%v captures=%v",
+					win.rt.keyCapture, captures)
+			}
+			// Now unmount the KeyRecorder and commit a frame: syncKeyCapture must clear platform capture.
+			showRecorder = false
+			win.rt.invalidate(v)
+			win.rt.produceFrame(true)
+			if win.rt.keyCapture || win.rt.modalGates&modalGateClearKeyCap != 0 {
+				t.Fatalf("keyCapture remained set after recorder unmount: keyCapture=%v gates=%v", win.rt.keyCapture, win.rt.modalGates)
+			}
+			if len(captures) == 0 || captures[len(captures)-1] {
+				t.Fatalf("platform never received SetKeyCapture(false) after restored keyCapture unmount: captures=%v", captures)
+			}
+		})
+	}
+}
+
+func TestWindowModalityPhaseDecouple_OnErrorRunsAfterPhaseBReleaseAndGatesFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		capViaShowForModal bool
+	}{
+		{name: "NestedSyncModalStateCapInOnDismiss", capViaShowForModal: false},
+		{name: "NestedDrainModalWindowForShowCapInOnDismiss", capViaShowForModal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &modalAuditPlatform{}
+			app := stage1NewApp(t, p)
+			p.app = app
+			defer app.shutdown()
+
+			errCount := 0
+			errSawPhaseBActive := false
+			errSawPendingGates := false
+			errSawWin1Blocked := false
+			errSawWin2Blocked := false
+
+			popOpen := true
+			var m *Window
+			var win2 *Window
+			var spy1, spy2 *modalAuditWindow
+
+			app.OnError(func(error) {
+				errCount++
+				errSawPhaseBActive = app.modalSync.phaseBActive
+				errSawPendingGates = app.hasPendingModalGates()
+				if spy1 != nil {
+					errSawWin1Blocked = spy1.modalBlocked
+				}
+				if spy2 != nil {
+					errSawWin2Blocked = spy2.modalBlocked
+				}
+			})
+
+			triggered := false
+			v1 := newView(func(cx *Cx) Element {
+				col := Column()
+				if popOpen {
+					col.Child(Popover("p1").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+						OnDismiss(func(*Cx) {
+							popOpen = false
+							if triggered {
+								return
+							}
+							triggered = true
+							// Outer m.Activate() consumed step 1 and owns phaseBActive.
+							// Exhaust steps 2..16 via nested modal syncs inside OnDismiss,
+							// then trigger step 17 cap while outer Phase B is still active.
+							if tc.capViaShowForModal {
+								// Steps 2..15: 7 hide/activate pairs on m.
+								for range 7 {
+									m.Hide()
+									m.Activate()
+								}
+								// Step 16: win2.Hide(); step 17 (cap): showSelfWithoutFocus -> drainModalWindowForShow.
+								win2.Hide()
+								win2.rt.showSelfWithoutFocus()
+								return
+							}
+							// Steps 2..15: 7 hide/activate pairs, step 16: m.Hide(), step 17 (cap): m.Activate().
+							for range 7 {
+								m.Hide()
+								m.Activate()
+							}
+							m.Hide()
+							m.Activate()
+						}).Content(Text("P1")))
+				}
+				return col
+			})
+
+			win1 := app.OpenWindow(WindowOptions{Title: "W1", Width: 220, Height: 140}, v1)
+			win2 = app.OpenWindow(WindowOptions{Title: "W2", Width: 220, Height: 140}, emptyView())
+			m = app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Hidden: true, Width: 160, Height: 100}, emptyView())
+			spy1 = p.auditWins[0]
+			spy2 = p.auditWins[1]
+			win1.rt.produceFrame(true)
+			win2.rt.produceFrame(true)
+
+			p.posts = nil
+			m.Activate()
+
+			if !triggered {
+				t.Fatalf("expected OnDismiss callback to trigger nested modal burst cap")
+			}
+			if errCount != 1 {
+				t.Fatalf("expected OnError to fire exactly once on burst cap, got %d", errCount)
+			}
+			if errSawPhaseBActive {
+				t.Fatalf("OnError observed phaseBActive==true; outermost ownsPhaseB must release before handleModalBurstCap")
+			}
+			if errSawPendingGates {
+				t.Fatalf("OnError observed unflushed modal hardware gates; Phase B-0 gates must flush before handleModalBurstCap")
+			}
+			if !errSawWin1Blocked || !errSawWin2Blocked {
+				t.Fatalf("OnError observed unblocked platform windows after cap: win1=%v win2=%v", errSawWin1Blocked, errSawWin2Blocked)
+			}
+			if len(p.posts) == 0 {
+				t.Fatalf("expected async fallback post to be scheduled on burst cap")
+			}
+
+			// Drain fallback and confirm full convergence with no extra OnError calls.
+			for _, fn := range slices.Clone(p.posts) {
+				fn()
+			}
+			if errCount != 1 || app.modalBurstCapped() || app.modalSync.phaseBActive || app.hasPendingModalGates() {
+				t.Fatalf("fallback drain did not cleanly converge: errCount=%d sync=%+v pendingGates=%v",
+					errCount, app.modalSync, app.hasPendingModalGates())
+			}
+			m.Close()
+		})
+	}
 }

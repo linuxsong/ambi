@@ -354,7 +354,6 @@ func (w *windowRuntime) modalBlockedMessage(blocker *windowRuntime, ownFilePanel
 }
 
 const (
-	maxModalSyncDepth     = 16
 	maxModalBurstSteps    = 16
 	maxModalGateReentries = 32
 )
@@ -797,11 +796,12 @@ func (a *App) syncModalState() {
 	a.syncModalPlatformGates()
 
 	if capped || a.modalBurstCapped() {
+		a.modalSync.burstCapped = true
 		if ownsPhaseB {
 			a.modalSync.phaseBActive = false
 			ownsPhaseB = false
+			a.handleModalBurstCap()
 		}
-		a.handleModalBurstCap()
 		completed = true
 		return
 	}
@@ -942,6 +942,9 @@ func (w *windowRuntime) commitModalTransitionPhaseA(nowBlocked bool) {
 	epoch := w.modalSync.epoch
 	w.markHostFramesStalePhaseA()
 	if !nowBlocked {
+		if w.modalGates&modalGateClearKeyCap != 0 {
+			w.keyCapture = true
+		}
 		w.modalGates &^= modalGateClearKeyCap | modalGateResetCursor
 		w.enqueueModalEffect(modalEffect{
 			kind:  modalEffectUnblock,
@@ -1051,7 +1054,9 @@ func (w *windowRuntime) flushWindowModalGates() bool {
 	if w.modalGates&modalGateClearKeyCap != 0 {
 		w.modalGates &^= modalGateClearKeyCap
 		progressed = true
-		if w.plat != nil && !w.keyCapture && w.isModalBlocked() {
+		if !w.keyCapture && !w.isModalBlocked() && w.keyRecorder() != nil {
+			w.keyCapture = true
+		} else if !w.keyCapture && w.plat != nil {
 			w.plat.SetKeyCapture(false)
 		}
 		if w.modalGateFlushStopped() {
@@ -1071,14 +1076,7 @@ func (w *windowRuntime) flushWindowModalGates() bool {
 func (a *App) runModalPhaseB() bool {
 	ranAny := false
 	for {
-		if a.modalBurstCapped() {
-			a.handleModalBurstCap()
-			return ranAny
-		}
-		if !a.stepModalPhaseB() {
-			if a.modalBurstCapped() {
-				a.handleModalBurstCap()
-			}
+		if a.modalBurstCapped() || !a.stepModalPhaseB() {
 			return ranAny
 		}
 		ranAny = true
@@ -1264,11 +1262,12 @@ func (w *windowRuntime) dispatchPostCommitModalStep() {
 	}()
 	a.syncModalPlatformGates()
 	if a.modalBurstCapped() {
+		a.modalSync.burstCapped = true
 		if ownsPhaseB {
 			a.modalSync.phaseBActive = false
 			ownsPhaseB = false
+			a.handleModalBurstCap()
 		}
-		a.handleModalBurstCap()
 		completed = true
 		return
 	}
@@ -1287,11 +1286,12 @@ func (w *windowRuntime) dispatchPostCommitModalStep() {
 	}
 	a.syncModalPlatformGates()
 	if a.modalBurstCapped() {
+		a.modalSync.burstCapped = true
 		if ownsPhaseB {
 			a.modalSync.phaseBActive = false
 			ownsPhaseB = false
+			a.handleModalBurstCap()
 		}
-		a.handleModalBurstCap()
 		completed = true
 		return
 	}
@@ -1665,6 +1665,7 @@ func (w *windowRuntime) suppressWindowForModal(hideGen, expectedEpoch uint64) bo
 	}
 	if w.plat != nil && w.keyCapture {
 		w.keyCapture = false
+		w.modalGates &^= modalGateClearKeyCap
 		w.plat.SetKeyCapture(false)
 		if !activeBlocked() {
 			return alive()
@@ -2079,11 +2080,12 @@ func (a *App) drainModalWindowForShow(w *windowRuntime) bool {
 
 	a.syncModalPlatformGates()
 	if capped || a.modalBurstCapped() {
+		a.modalSync.burstCapped = true
 		if ownsPhaseB {
 			a.modalSync.phaseBActive = false
 			ownsPhaseB = false
+			a.handleModalBurstCap()
 		}
-		a.handleModalBurstCap()
 		completed = true
 		return !w.closed && !w.hidden
 	}
@@ -2105,9 +2107,8 @@ func (a *App) drainModalWindowForShow(w *windowRuntime) bool {
 	// head so newly shown blocked windows suppress before platform Activate.
 	for !w.closed && !w.hidden && !w.inFrameBuildOrCommit() && len(w.modalSync.queue) > 0 {
 		if a.modalBurstCapped() {
-			a.handleModalBurstCap()
-			completed = true
-			return !w.closed && !w.hidden
+			a.modalSync.burstCapped = true
+			break
 		}
 		if tw := a.nextReadyTrayModalWindow(); tw != nil {
 			if ev, ok := tw.popModalEffect(); ok {
@@ -2123,7 +2124,7 @@ func (a *App) drainModalWindowForShow(w *windowRuntime) bool {
 	}
 	a.syncModalPlatformGates()
 	if a.modalBurstCapped() {
-		a.handleModalBurstCap()
+		a.modalSync.burstCapped = true
 	}
 	completed = true
 	return !w.closed && !w.hidden

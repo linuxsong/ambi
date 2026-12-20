@@ -489,7 +489,7 @@ func (w *windowRuntime) beginHostFrameForSubmit(s renderSubmission) {
 		w.invalidateStaleHostFrames()
 	}
 	w.hostLatestGen = s.generation
-	if len(w.lastHosts) == 0 || w.plat == nil {
+	if w.closed || len(w.lastHosts) == 0 || w.plat == nil {
 		return
 	}
 	if syncer, ok := w.plat.(platform.HostFrameSync); ok {

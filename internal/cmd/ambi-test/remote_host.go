@@ -714,10 +714,8 @@ func (r *Runner) newRemoteTask(session, workDir, repoDir, revSpec, logDir string
 	cfg := resolveRemoteLinuxConfig(r.Config)
 	hooks := r.remoteHooksOrDefault()
 	lockWait := 10 * time.Minute
-	if benchWait, err := parseBenchWait(r.Config.Get("AMBI_TEST_BENCH_WAIT")); err == nil {
-		if lw, err := ResolveLockWait(r.Config, benchWait); err == nil {
-			lockWait = lw
-		}
+	if lw, err := resolveRunnerLockWait(r.Config); err == nil {
+		lockWait = lw
 	}
 	ctlPath, ctlDir, err := resolveSSHControlPath(r.StateDir, session, cfg.Host)
 	if err != nil {

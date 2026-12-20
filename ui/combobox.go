@@ -294,8 +294,8 @@ func (b *builder) comboLayer(n *node, owner View) {
 	if c == nil {
 		return
 	}
-	if n.disabled {
-		c.state.close() // includes disabling an ancestor
+	if n.disabled || n.isHidden() {
+		c.state.close() // includes disabling or hiding an ancestor
 		return
 	}
 	if n.id == "" || w.focus != n.id || !c.state.open || len(c.options) == 0 || w.composing {

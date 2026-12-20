@@ -37,6 +37,13 @@ func (r *allocRecorder) begin() {
 	runtime.MemProfileRate = 1
 }
 
+// stop pauses allocation profiling without running GC or allocating so
+// out-of-window OS metric sampling after the end snapshot is never attributed
+// to the idle window.
+func (r *allocRecorder) stop() {
+	runtime.MemProfileRate = 0
+}
+
 // end must run after the end snapshot. Its result also contains what other
 // goroutines allocated between begin and the start snapshot or between the
 // end snapshot and end, and samples taken before begin that the last GC did

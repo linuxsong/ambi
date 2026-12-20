@@ -115,22 +115,25 @@ func TestPathCacheGridBudgetCapAndOverBudgetEviction(t *testing.T) {
 		}
 	}()
 
-	probe := paint.NewTiles(s, r)
-	oneGridBytes := probe.GeometryBytes()
-	probe.Discard()
-	if oneGridBytes <= 0 {
-		t.Fatal("invalid probe GeometryBytes")
-	}
-	capEntries := pathCacheGridBudget / oneGridBytes
-	if capEntries < 2 {
-		t.Fatalf("expected at least 2 entries to fit in grid budget (%d / %d)", pathCacheGridBudget, oneGridBytes)
-	}
-
-	for i := range capEntries {
+	var tlExtra *paint.Tiles
+	for {
 		tl := paint.NewTiles(s, r)
+		gb := tl.GeometryBytes()
+		if gb <= 0 {
+			tl.Discard()
+			t.Fatal("invalid Tiles GeometryBytes")
+		}
 		kept = append(kept, tl)
-		c.put(&pathEntry{key: uint64(i + 1), tiles: tl})
+		if c.gridBytes+gb > pathCacheGridBudget {
+			tlExtra = tl
+			break
+		}
+		c.put(&pathEntry{key: uint64(len(kept)), tiles: tl})
 		c.endFrame()
+	}
+	capEntries := len(kept) - 1
+	if capEntries < 2 {
+		t.Fatalf("expected at least 2 entries to fit in grid budget, got %d", capEntries)
 	}
 	if c.gridBytes > pathCacheGridBudget || c.gridReleases != 0 {
 		t.Fatalf("within cap (%d entries, %d/%d bytes): unexpected releases=%d",
@@ -138,10 +141,9 @@ func TestPathCacheGridBudgetCapAndOverBudgetEviction(t *testing.T) {
 	}
 
 	// Add cap+1 entry pushing gridBytes > pathCacheGridBudget.
-	// Current-frame entry (gridUsed == c.frame) stays protected; older gridUsed entries
-	// must be released at endFrame even if pixel-touched (e.used == c.frame).
-	tlExtra := paint.NewTiles(s, r)
-	kept = append(kept, tlExtra)
+	// Current-frame entries (used == c.frame), including hot-touched entry #1,
+	// stay protected against active-frame thrashing; the oldest off-screen cold
+	// entry (#2, used != c.frame) must be released at endFrame.
 	c.put(&pathEntry{key: uint64(capEntries + 1), tiles: tlExtra})
 	if c.get(1) == nil {
 		t.Fatal("expected entry #1 present")
@@ -157,11 +159,40 @@ func TestPathCacheGridBudgetCapAndOverBudgetEviction(t *testing.T) {
 	if !tlExtra.HasGeometry() {
 		t.Fatal("current-frame cold entry should keep geometry across current endFrame")
 	}
-	if kept[0].HasGeometry() {
-		t.Fatal("oldest gridUsed entry should have its geometry released despite hot pixel touch")
+	if !kept[0].HasGeometry() {
+		t.Fatal("hot-drawn current-frame entry #1 should stay protected from over-budget eviction")
+	}
+	if kept[1].HasGeometry() {
+		t.Fatal("oldest off-screen entry #2 should have its geometry released over budget")
 	}
 	if len(c.entries) != capEntries+1 {
 		t.Fatalf("pixel entries must survive geometry release: got %d, want %d", len(c.entries), capEntries+1)
+	}
+
+	// On the next frame, entry #1 goes off-screen (not touched) while new cold
+	// entries push gridBytes over budget -> entry #1 must now be evicted cleanly.
+	var nextFrame []*paint.Tiles
+	for c.gridBytes <= pathCacheGridBudget {
+		tl := paint.NewTiles(s, r)
+		if tl.GeometryBytes() <= 0 {
+			tl.Discard()
+			t.Fatal("invalid Tiles GeometryBytes")
+		}
+		kept = append(kept, tl)
+		nextFrame = append(nextFrame, tl)
+		c.put(&pathEntry{key: uint64(len(kept)), tiles: tl})
+	}
+	c.endFrame()
+	if c.gridBytes > pathCacheGridBudget {
+		t.Fatalf("expected gridBytes <= %d after entry #1 went off-screen, got %d", pathCacheGridBudget, c.gridBytes)
+	}
+	if kept[0].HasGeometry() {
+		t.Fatal("entry #1 should be released once off-screen and over budget")
+	}
+	for i, tl := range nextFrame {
+		if !tl.HasGeometry() {
+			t.Fatalf("current-frame entry #%d should keep geometry", capEntries+2+i)
+		}
 	}
 
 	c.discardAll()
@@ -199,6 +230,7 @@ func TestPathCacheGridReleasePreservesGradientAndRebuilds(t *testing.T) {
 	// Use a 3-stop gradient to keep covering the CPU Images fallback path against unionGrid eviction.
 	gradBrush := LinearGradient(0, 0, 0, 220, Stop(0, RGB(0x2563eb)), Stop(0.5, RGBA(0x3b82f6, 0.5)), Stop(1, RGBA(0x2563eb, 0)))
 
+	showBatchA := true
 	showBatchB := false
 	scrollX := float32(0)
 	v := newView(func(cx *Cx) Element {
@@ -207,8 +239,10 @@ func TestPathCacheGridReleasePreservesGradientAndRebuilds(t *testing.T) {
 				p.FillPath(gradPath, gradBrush)
 				p.Save()
 				p.Translate(-scrollX, 0)
-				for _, dp := range batchA {
-					p.StrokePath(dp, Stroke{Width: 3, Cap: CapRound, Join: JoinRound}, RGB(0x111827))
+				if showBatchA {
+					for _, dp := range batchA {
+						p.StrokePath(dp, Stroke{Width: 3, Cap: CapRound, Join: JoinRound}, RGB(0x111827))
+					}
 				}
 				if showBatchB {
 					for _, dp := range batchB {
@@ -230,25 +264,36 @@ func TestPathCacheGridReleasePreservesGradientAndRebuilds(t *testing.T) {
 		t.Fatalf("expected non-zero initial GridBytes from batchA: %+v", st0)
 	}
 
-	// Frame 1: introduce batchB while batchA stays hot-drawn (used == frame, gridUsed != frame).
-	// Total gridBytes exceeds 32 MiB so batchA's older grids must be released immediately at endFrame.
+	// Frame 1: introduce batchB while batchA stays actively drawn on screen (used == frame).
+	// Total gridBytes exceeds 32 MiB, yet active on-screen entries must not thrash each other.
 	update(h, v, func() { showBatchB = true })
+	stActive := uibridge.WindowPathCacheStats(h)
+	if stActive.GridReleases != 0 || stActive.GridBytes <= pathCacheGridBudget {
+		t.Fatalf("active on-screen batchA+batchB should stay intact (> budget, 0 releases): %+v", stActive)
+	}
+	if stActive.GradientRasters != st0.GradientRasters || stActive.Evictions != 0 {
+		t.Fatalf("gradient image should not be re-rasterized or evicted: st0=%+v stActive=%+v", st0, stActive)
+	}
+
+	// Frame 2: batchA leaves the viewport (off-screen cold) while batchB stays visible.
+	// Off-screen batchA grids must be released immediately at endFrame to <= 32 MiB.
+	update(h, v, func() { showBatchA = false })
 	st1 := uibridge.WindowPathCacheStats(h)
 	if st1.GridReleases == 0 || st1.GridBytes > pathCacheGridBudget {
-		t.Fatalf("expected immediate grid releases to keep gridBytes <= %d: %+v", pathCacheGridBudget, st1)
+		t.Fatalf("expected immediate off-screen grid releases to keep gridBytes <= %d: %+v", pathCacheGridBudget, st1)
 	}
 	if st1.GradientRasters != st0.GradientRasters || st1.Evictions != 0 {
 		t.Fatalf("gradient image should not be re-rasterized or evicted by unionGrid bytes: st0=%+v st1=%+v", st0, st1)
 	}
 
-	// Frame 2: warm redraw hits released batchA tiles with 0 new rasters and 0 rebuilds.
-	update(h, v, func() {})
+	// Frame 3: bring batchA back at warm position -> hits retained masks with 0 new rasters and 0 rebuilds.
+	update(h, v, func() { showBatchA = true; showBatchB = false })
 	stWarm := uibridge.WindowPathCacheStats(h)
 	if stWarm.GradientRasters != st1.GradientRasters || stWarm.TileRasters != st1.TileRasters || stWarm.GridRebuilds != st1.GridRebuilds {
 		t.Fatalf("warm redraw should not rasterize or rebuild: before=%+v after=%+v", st1, stWarm)
 	}
 
-	// Frame 3: pan horizontally to expose unseen cold tiles of released batchA -> triggers GridRebuilds.
+	// Frame 4: pan horizontally to expose unseen cold tiles of released batchA -> triggers GridRebuilds.
 	update(h, v, func() { scrollX = 320 })
 	stPan := uibridge.WindowPathCacheStats(h)
 	if stPan.GridRebuilds <= stWarm.GridRebuilds || stPan.TileRasters <= stWarm.TileRasters {
@@ -258,7 +303,7 @@ func TestPathCacheGridReleasePreservesGradientAndRebuilds(t *testing.T) {
 		t.Fatalf("gradient image should survive pan without re-rasterization: warm=%+v pan=%+v", stWarm, stPan)
 	}
 
-	// Frame 4: pan back to 0 -> already-done tiles hit with 0 new rasters and 0 rebuilds.
+	// Frame 5: pan back to 0 -> already-done tiles hit with 0 new rasters and 0 rebuilds.
 	update(h, v, func() { scrollX = 0 })
 	stBack := uibridge.WindowPathCacheStats(h)
 	if stBack.TileRasters != stPan.TileRasters || stBack.GridRebuilds != stPan.GridRebuilds || stBack.GradientRasters != stPan.GradientRasters {
@@ -414,5 +459,203 @@ func TestPathCacheTwoStopGradientSharesTilesBudget(t *testing.T) {
 	stRecolor := uibridge.WindowPathCacheStats(h)
 	if stRecolor.TileRasters != stSolid.TileRasters || stRecolor.GradientRasters != 0 {
 		t.Fatalf("recolor/opacity change unexpectedly rasterized: before=%+v after=%+v", stGrad, stRecolor)
+	}
+}
+
+func TestPathCacheGridActiveScrollNoThrashAndColdEviction(t *testing.T) {
+	// Construct an active set whose combined unionGrid exceeds 32 MiB (28 dense strokes)
+	// inside a 320px viewport (640 physical px = 10 tiles at 2x scale), then pan in
+	// small sub-tile steps (2 logical px = 4 physical px) that reuse already-rasterized
+	// tiles before crossing into the next tile column.
+	const nPaths = 28
+	paths := make([]*Path, nPaths)
+	for k := range nPaths {
+		p := NewPath()
+		for i := range 3600 {
+			x := float32(i) * 0.9
+			y := 80 + 70*float32(math.Sin(float64(i)*1.1+float64(k)*0.23))
+			if i == 0 {
+				p.MoveTo(x, y)
+			} else {
+				p.LineTo(x, y)
+			}
+		}
+		paths[k] = p
+	}
+
+	scrollX := float32(0)
+	showFirstHalf := true
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("root").Width(320).Height(320).OverflowHidden().Child(
+			Canvas(func(p *Painter) {
+				p.Save()
+				p.Translate(-scrollX, 0)
+				start := 0
+				if !showFirstHalf {
+					start = nPaths / 2
+				}
+				for _, dp := range paths[start:] {
+					p.StrokePath(dp, Stroke{Width: 3, Cap: CapRound, Join: JoinRound}, RGB(0x111827))
+				}
+				p.Restore()
+			}).Width(3600).Height(320),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 320, Scale: 2})
+	defer h.Close()
+
+	stInit := uibridge.WindowPathCacheStats(h)
+	if stInit.GridBytes <= pathCacheGridBudget {
+		t.Fatalf("expected active set GridBytes > %d, got %+v", pathCacheGridBudget, stInit)
+	}
+
+	// Step 1: Pre-warm 1 tile column ahead (scrollX=32 => +64 physical px), then oscillate
+	// in sub-tile steps [0..30] that reuse existing tiles (0 new cold tiles per frame).
+	// None of the active on-screen geometries may be evicted or rebuilt.
+	update(h, v, func() { scrollX = 32 })
+	stPre := uibridge.WindowPathCacheStats(h)
+	if stPre.GridReleases != 0 || stPre.GridRebuilds != 0 {
+		t.Fatalf("crossing first tile boundary should not evict or rebuild active set: %+v", stPre)
+	}
+
+	for step := 1; step <= 10; step++ {
+		nextX := float32((step * 2) % 30)
+		update(h, v, func() { scrollX = nextX })
+		st := uibridge.WindowPathCacheStats(h)
+		if st.GridReleases != 0 || st.GridRebuilds != 0 || st.TileRasters != stPre.TileRasters {
+			t.Fatalf("intermediate scroll step %d (scrollX=%v) thrashed active geometries: pre=%+v cur=%+v",
+				step, nextX, stPre, st)
+		}
+	}
+
+	// Step 2: Cross into a brand-new cold tile column (scrollX=96). All active geometries
+	// must still be alive -> 0 GridRebuilds while rasterizing only the new cold tiles.
+	update(h, v, func() { scrollX = 96 })
+	stCross := uibridge.WindowPathCacheStats(h)
+	if stCross.GridRebuilds != 0 || stCross.TileRasters <= stPre.TileRasters {
+		t.Fatalf("crossing to cold column after intermediate steps should need 0 rebuilds: pre=%+v cross=%+v", stPre, stCross)
+	}
+
+	// Step 3: Take the first half off-screen while total GridBytes > 32 MiB.
+	// Off-screen cold entries must be evicted immediately down to <= 32 MiB while
+	// every active on-screen entry keeps its geometry intact.
+	update(h, v, func() { showFirstHalf = false })
+	stEvict := uibridge.WindowPathCacheStats(h)
+	if stEvict.GridReleases == 0 || stEvict.GridBytes > pathCacheGridBudget {
+		t.Fatalf("off-screen cold entries should be reclaimed to <= %d: %+v", pathCacheGridBudget, stEvict)
+	}
+	var activeCount, activeAlive, offscreenCount, offscreenReleased int
+	h.do(func() {
+		pc := h.w.paths
+		lastFrame := pc.frame - 1
+		for _, e := range pc.entries {
+			if e.tiles == nil {
+				continue
+			}
+			if e.used == lastFrame {
+				activeCount++
+				if e.tiles.HasGeometry() {
+					activeAlive++
+				}
+			} else {
+				offscreenCount++
+				if !e.tiles.HasGeometry() {
+					offscreenReleased++
+				}
+			}
+		}
+	})
+	if activeCount != nPaths/2 || activeAlive != activeCount {
+		t.Fatalf("active on-screen geometries must all survive mixed eviction: active=%d alive=%d",
+			activeCount, activeAlive)
+	}
+	if offscreenCount != nPaths/2 || offscreenReleased == 0 {
+		t.Fatalf("off-screen cold geometries must be evicted over budget: offscreen=%d released=%d",
+			offscreenCount, offscreenReleased)
+	}
+
+	// Step 4: Stop scrolling and redraw on-screen entries for pathCacheGridMaxIdle frames.
+	// Idle expiry must still reclaim remaining on-screen geometries down to 0 bytes.
+	for range pathCacheGridMaxIdle {
+		update(h, v, func() {})
+	}
+	stIdle := uibridge.WindowPathCacheStats(h)
+	if stIdle.GridBytes != 0 {
+		t.Fatalf("stopped on-screen entries should release geometries after %d idle frames: %+v",
+			pathCacheGridMaxIdle, stIdle)
+	}
+}
+
+func TestPathCacheMonotoneAreaNoUnionGridBudget(t *testing.T) {
+	// A 10,080-point monotone area with 2-stop linear gradient flows through Tiles'
+	// monotone direct path without building a unionGrid, keeping GridBytes tiny
+	// (~160 KiB vs multi-MiB unionGrid) while scrolling cleanly with 0 rebuilds.
+	const pts = 10080
+	area := NewPath()
+	for i := range pts {
+		x := float32(10 + 700*float64(i)/float64(pts-1))
+		y := float32(200 - 30)
+		if i%173 == 0 {
+			y = float32(200 - 150 + float64(i%29))
+		} else if i%5 == 0 {
+			y -= float32((43*i+7*(i/11))%13) * 1.5
+		}
+		if i == 0 {
+			area.MoveTo(x, y)
+		} else {
+			area.LineTo(x, y)
+		}
+	}
+	area.LineTo(710, 200).LineTo(10, 200).Close()
+	brush := LinearGradient(0, 40, 0, 200, Stop(0, RGBA(0x2563eb, 0.35)), Stop(1, RGBA(0x2563eb, 0)))
+
+	scrollX := float32(0)
+	v := newView(func(cx *Cx) Element {
+		return Div().ID("root").Width(240).Height(220).OverflowHidden().Child(
+			Canvas(func(p *Painter) {
+				p.Save()
+				p.Translate(-scrollX, 0)
+				p.FillPath(area, brush)
+				p.Restore()
+			}).Width(740).Height(220),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 240, Height: 220, Scale: 2})
+	defer h.Close()
+
+	st0 := uibridge.WindowPathCacheStats(h)
+	if st0.TileRasters == 0 || st0.GradientRasters != 0 {
+		t.Fatalf("expected 2-stop gradient area to use tiled masks: %+v", st0)
+	}
+	// Directly inspect cached *paint.Tiles in h.w.paths to verify the entry actually
+	// uses the monotone direct index (never a unionGrid) alongside compact GridBytes.
+	const maxMonotoneGeomBytes = 512 << 10
+	if st0.GridBytes == 0 || st0.GridBytes > maxMonotoneGeomBytes {
+		t.Fatalf("expected compact monotone GridBytes in (0, %d], got %d (%+v)",
+			maxMonotoneGeomBytes, st0.GridBytes, st0)
+	}
+	var tileEntries, monotoneEntries int
+	h.do(func() {
+		for _, e := range h.w.paths.entries {
+			if e.tiles != nil {
+				tileEntries++
+				if e.tiles.UsesMonotoneFill() {
+					monotoneEntries++
+				}
+			}
+		}
+	})
+	if tileEntries != 1 || monotoneEntries != 1 {
+		t.Fatalf("expected 1 cached monotone Tiles entry, got tileEntries=%d monotoneEntries=%d",
+			tileEntries, monotoneEntries)
+	}
+
+	// Scroll across several steps and verify 0 unexpected releases/rebuilds.
+	for _, x := range []float32{8, 16, 64, 128, 256} {
+		update(h, v, func() { scrollX = x })
+	}
+	stEnd := uibridge.WindowPathCacheStats(h)
+	if stEnd.GridRebuilds != 0 || stEnd.GradientRasters != 0 || stEnd.TileRasters <= st0.TileRasters {
+		t.Fatalf("unexpected monotone area scroll stats: init=%+v end=%+v", st0, stEnd)
 	}
 }

@@ -181,7 +181,7 @@ func (v *secretsView) Render(cx *Cx) Element {
 		Child(Div().ID("cloud").Column().Private().
 			Child(Text("Secret key: AKIA-SECRET-1")).
 			Child(TextField("key", v.key).OnChange(func(_ *Cx, s string) { v.key = s }).Width(300)).
-			Child(Select("region", []string{"eu-SECRET-west"}, 0).OnChange(func(cx *Cx, i int) {})).
+			Child(SelectStrings("region", []string{"eu-SECRET-west"}).SelectedKey("eu-SECRET-west").OnSelect(func(cx *Cx, _, _ string) {})).
 			Child(Button("show", "Reveal SECRET").OnClick(func(cx *Cx) { v.open = !v.open }))).
 		Child(Text("Public text")).
 		Child(Div().ID("pub").Role(RoleButton).OnClick(func(cx *Cx) {}).Child(Text("Labelled by SECRET").Private()))
@@ -250,8 +250,9 @@ func TestSecureAndPrivateSemantics(t *testing.T) {
 		if key == nil || key.Role != string(RoleTextField) || !key.Private || key.Bounds[2] == 0 {
 			t.Fatalf("%s: private field must keep role, ID and bounds: %+v", cp, key)
 		}
-		if opt := obs.Tree.Find("cloud/region/options/opt0"); opt == nil || !opt.Private {
-			t.Errorf("%s: option layer not private: %+v", cp, opt)
+		opts := obs.Tree.Find("cloud/region/options")
+		if opts == nil || len(opts.Children) == 0 || !opts.Children[0].Private || strings.Contains(opts.Children[0].ID, "SECRET") {
+			t.Errorf("%s: option layer not private or leaked key: %+v", cp, opts)
 		}
 		if n := obs.Tree.Find("pub"); n == nil || !n.Private {
 			t.Errorf("%s: button labelled by private text: %+v", cp, n)

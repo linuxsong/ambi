@@ -739,7 +739,7 @@ func TestDelayedLayerPaintStylesRejectsUpdatedComponentOutput(t *testing.T) {
 							viewRenders++
 						}
 						return Div().ID("root").Column().AlignItems(Start).Child(
-							Select("helper", []string{"x"}, 0).Width(120).ValueContent(func(cx *Cx, _ int, _ OptionState) Element {
+							SelectStrings("helper", []string{"x"}).SelectedKey("x").Width(120).ValueContent(func(cx *Cx, _ []string) Element {
 								lastVer = ver.Get(cx)
 								return Text("x")
 							}),
@@ -3556,9 +3556,9 @@ func TestLocalContentCallbackNestedForEachUpdates(t *testing.T) {
 
 					root := newView(func(cx *Cx) Element {
 						tag := hostTag.Get(cx)
-						sel := Select("sel", []string{"One", "Two"}, 0).Width(240).
-							OptionContent(func(cx *Cx, i int, _ OptionState) Element {
-								if !withValueContent && i == 0 {
+						sel := SelectStrings("sel", []string{"One", "Two"}).SelectedKey("One").Width(240).
+							OptionContent(func(cx *Cx, item string, _ OptionState) Element {
+								if !withValueContent && item == "One" {
 									lastValVer = ver.Get(cx)
 									return Div().ID("opt-wrap").Row().AlignItems(Center).Gap(4).Child(
 										ForEach(innerItems, func(_ *Cx, k string) Element {
@@ -3567,7 +3567,7 @@ func TestLocalContentCallbackNestedForEachUpdates(t *testing.T) {
 										triggerPop,
 									)
 								}
-								if i == 0 {
+								if item == "One" {
 									lastOptVer = optVer.Get(cx)
 									return Div().ID("opt-wrap").Row().AlignItems(Center).Gap(4).Child(
 										ForEach(innerItems, func(_ *Cx, k string) Element {
@@ -3579,7 +3579,7 @@ func TestLocalContentCallbackNestedForEachUpdates(t *testing.T) {
 								return Text("Two")
 							})
 						if withValueContent {
-							sel.ValueContent(func(cx *Cx, _ int, _ OptionState) Element {
+							sel.ValueContent(func(cx *Cx, _ []string) Element {
 								lastValVer = ver.Get(cx)
 								return Div().ID("val-wrap").Row().AlignItems(Center).Gap(4).Child(
 									ForEach(innerItems, func(_ *Cx, k string) Element {
@@ -3640,12 +3640,17 @@ func TestLocalContentCallbackNestedForEachUpdates(t *testing.T) {
 					optCalls = nil
 					h.Click("root/sel")
 					noErrors(t, h)
-					optFeID := "root/sel/options/opt0/opt-wrap/fe/item/lbl"
+					opts := h.Find("root/sel/options")
+					if opts == nil || len(opts.Children) == 0 {
+						t.Fatal("missing options")
+					}
+					optRowID := opts.Children[0].ID
+					optFeID := optRowID + "/opt-wrap/fe/item/lbl"
 					if withValueContent {
 						if n := truthFindNode(h, optFeID); n == nil || n.text != "opt:t2:item" {
 							t.Fatalf("dropdown OptionContent ForEach node = %+v, want opt:t2:item", n)
 						}
-						optPopID := "root/sel/options/opt0/opt-wrap/opt-pop"
+						optPopID := optRowID + "/opt-wrap/opt-pop"
 						h.do(func() {
 							h.w.state(optPopID).setHovered(true)
 							h.w.markPaintState(optPopID)
@@ -4539,8 +4544,8 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		hoverCalls := 0
 		root := newView(func(cx *Cx) Element {
 			return Div().ID("root").Column().Child(
-				Select("sel", []string{"one"}, -1).
-					ValueContent(func(*Cx, int, OptionState) Element {
+				SelectStrings("sel", []string{"one"}).
+					ValueContent(func(*Cx, []string) Element {
 						valCalls++
 						return Text("custom")
 					}).
@@ -4575,12 +4580,12 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		hoverCalls := 0
 		root := newView(func(cx *Cx) Element {
 			return Div().ID("root").Column().Child(
-				Select("sel", []string{"one", "two"}, 0).
-					ValueContent(func(cx *Cx, i int, _ OptionState) Element {
+				SelectStrings("sel", []string{"one", "two"}).SelectedKey("one").
+					ValueContent(func(cx *Cx, selected []string) Element {
 						if !cx.w.verifying() && !cx.w.rechecking {
 							valCalls++
 						}
-						return Text(fmt.Sprintf("pick:%d", i)).ID("val-lbl")
+						return Text("pick:" + selected[0]).ID("val-lbl")
 					}).
 					HoverStyle(func(s *Style) {
 						hoverCalls++
@@ -4614,13 +4619,13 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 		root := newView(func(cx *Cx) Element {
 			tStr := tag.Get(cx)
 			return Div().ID("root").Column().Child(
-				Select("sel", []string{"alpha", "beta"}, 0).
-					OptionContent(func(_ *Cx, i int, st OptionState) Element {
+				SelectStrings("sel", []string{"alpha", "beta"}).SelectedKey("alpha").
+					OptionContent(func(_ *Cx, item string, st OptionState) Element {
 						bg := RGB(0x223344)
 						if st.Highlighted {
 							bg = RGB(0x556677)
 						}
-						return Div().ID(fmt.Sprintf("opt-%d", i)).Background(bg).Child(Text(tStr + ":" + []string{"alpha", "beta"}[i]))
+						return Div().ID("opt-" + item).Background(bg).Child(Text(tStr + ":" + item))
 					}),
 			)
 		})
@@ -4631,13 +4636,18 @@ func TestLocalOutputScopeAndConsumerRegressionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 		noErrors(t, h)
-		if n := truthFindAnyNode(h, "root/sel/options/opt0/opt-0"); n == nil || len(n.children) == 0 || n.children[0].text != "v1:alpha" {
+		opts := h.Find("root/sel/options")
+		if opts == nil || len(opts.Children) == 0 {
+			t.Fatal("missing options")
+		}
+		rowID := opts.Children[0].ID + "/opt-alpha"
+		if n := truthFindAnyNode(h, rowID); n == nil || len(n.children) == 0 || n.children[0].text != "v1:alpha" {
 			t.Fatalf("option 0 initial = %+v", n)
 		}
 		h.do(func() { tag.Set("v2") })
 		h.Settle()
 		noErrors(t, h)
-		if n := truthFindAnyNode(h, "root/sel/options/opt0/opt-0"); n == nil || len(n.children) == 0 || n.children[0].text != "v2:alpha" {
+		if n := truthFindAnyNode(h, rowID); n == nil || len(n.children) == 0 || n.children[0].text != "v2:alpha" {
 			t.Fatalf("option 0 updated = %+v, want v2:alpha", n)
 		}
 	})
@@ -8076,46 +8086,97 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		defer h.Close()
 		noErrors(t, h)
 
-		// Open hidden dialog in failing frame -> dlgComp goes into dynamicComponents -> newComponents.
+		// Step 1: open visible dialog in a failing frame -> dlgComp enters layerComponents/newComponents
+		// and survives rollback in e.comps/w.layerComponents for the next frame.
 		h.do(func() {
 			openDialog.Set(true)
-			hideDialog.Set(true)
+			hideDialog.Set(false)
 			failFrame.Set(true)
 		})
 		h.Settle()
 		if len(h.Errors()) != 1 {
 			t.Fatalf("expected failed dialog frame error, got %v", h.Errors())
 		}
+		var hasDlg, inLayer, committed bool
+		var rootChildren int
+		inspectDlg := func() {
+			h.do(func() {
+				e := h.w.views[root]
+				var bc builtComponent
+				bc, hasDlg = e.comps[dlgComp]
+				committed = bc.committed
+				_, inLayer = h.w.layerComponents[componentUse{e, dlgComp}]
+				rootChildren = len(h.w.presented.root.children)
+			})
+		}
+		inspectDlg()
+		if !hasDlg || !inLayer {
+			t.Fatalf("step 1: expected failed visible dialog component tracked in e.comps and layerComponents, got hasDlg=%v inLayer=%v", hasDlg, inLayer)
+		}
 
-		// Recover in 2-pass reuseWhole while hidden dialog remains open -> dlgComp retained.
+		// Step 2: recover visible dialog across a 2-pass OnSizeChange rebuild -> dlgComp commits and stays mounted.
 		h.do(func() {
 			failFrame.Set(false)
 			boxW.Set(95)
 		})
 		h.Settle()
 		if len(h.Errors()) != 1 {
-			t.Fatalf("unexpected error recovering hidden dialog frame: %v", h.Errors())
+			t.Fatalf("step 2: unexpected error recovering visible dialog frame: %v", h.Errors())
 		}
-		h.do(func() {
-			if _, hasDlg := h.w.views[root].comps[dlgComp]; !hasDlg {
-				t.Fatal("expected hidden dynamic dialog component retained during 2-pass recovery")
-			}
-		})
+		if !pass2Hit.Load() {
+			t.Fatal("step 2: expected 2-pass OnSizeChange rebuild")
+		}
+		if h.Find("root/my-dlg/body/dlg-txt") == nil {
+			t.Fatal("step 2: expected visible dialog component mounted at root/my-dlg/body/dlg-txt")
+		}
+		inspectDlg()
+		if !hasDlg || !committed {
+			t.Fatalf("step 2: expected visible dialog component committed after 2-pass recovery, got hasDlg=%v committed=%v", hasDlg, committed)
+		}
 
-		// Remove dialog cleanly on next commit -> dlgComp must not linger in e.comps.
+		// Step 3: hide dialog ancestor while openDialog stays true -> layer unmounts and component is released.
 		h.do(func() {
-			openDialog.Set(false)
-			hideDialog.Set(false)
+			hideDialog.Set(true)
 		})
 		h.Settle()
 		if len(h.Errors()) != 1 {
-			t.Fatalf("unexpected error closing dialog: %v", h.Errors())
+			t.Fatalf("step 3: unexpected error hiding dialog ancestor: %v", h.Errors())
 		}
+		inspectDlg()
+		if rootChildren != 1 || h.Find("root/my-dlg") != nil {
+			t.Fatalf("step 3: hidden ancestor dialog must not mount a layer: rootChildren=%d found=%v", rootChildren, h.Find("root/my-dlg") != nil)
+		}
+		if hasDlg || inLayer {
+			t.Fatalf("step 3: expected hidden ancestor dialog component released from e.comps and layerComponents, got hasDlg=%v inLayer=%v", hasDlg, inLayer)
+		}
+
+		// Step 4: failing content inside hidden ancestor dialog does not mount, error, or register component; cleanup stays clean.
 		h.do(func() {
-			if _, hasDlg := h.w.views[root].comps[dlgComp]; hasDlg {
-				t.Fatal("expected removed non-managed dynamic dialog component released on commit")
-			}
+			failFrame.Set(true)
 		})
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("step 4: hidden ancestor dialog with failing content must not error: %v", h.Errors())
+		}
+		inspectDlg()
+		if rootChildren != 1 || h.Find("root/my-dlg") != nil || hasDlg || inLayer {
+			t.Fatalf("step 4: hidden failing dialog leaked layer or component: rootChildren=%d found=%v hasDlg=%v inLayer=%v",
+				rootChildren, h.Find("root/my-dlg") != nil, hasDlg, inLayer)
+		}
+
+		h.do(func() {
+			openDialog.Set(false)
+			hideDialog.Set(false)
+			failFrame.Set(false)
+		})
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("step 4 cleanup: unexpected error closing dialog: %v", h.Errors())
+		}
+		inspectDlg()
+		if rootChildren != 1 || hasDlg || inLayer {
+			t.Fatalf("step 4 cleanup: residual layer or component after close: rootChildren=%d hasDlg=%v inLayer=%v", rootChildren, hasDlg, inLayer)
+		}
 	})
 
 	t.Run("RepaintVerifyCommittedSnapshotDirectionsAliasesOrphansAndDiagnostics", func(t *testing.T) {

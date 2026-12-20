@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64) && ambi_metrics
+//go:build linux && !android && (amd64 || arm64)
 
 package wayland
 

@@ -187,17 +187,20 @@ func (fs *FontSystem) hanLocale(tag string) cjkLocale {
 
 // chainLang reduces a canonical tag to what selects fallback fonts, so
 // texts that would pick the same fonts share a chain. Chinese, Japanese
-// and Korean map to their Han convention. With CoreText the language
-// subtag of other languages is kept (CoreText picks, for example, a
-// Nastaliq font for Urdu); elsewhere only the Han convention matters, and
-// languages other than Chinese, Japanese and Korean share the default
-// chain.
+// and Korean map to their Han convention. With DirectWrite non-CJK tags keep
+// their full canonical form (including region, such as "pa-PK" vs "pa-IN" or
+// "en-US") so fallback queries preserve regional script selection; with
+// CoreText the language[-script] subtags are kept; elsewhere only the Han
+// convention matters, and other languages share the default chain.
 func (fs *FontSystem) chainLang(tag string) string {
 	if tag == "" {
 		return ""
 	}
 	if c := cjkOf(tag); c != cjkNone {
 		return cjkTags[c]
+	}
+	if fs.directWrite {
+		return tag
 	}
 	if fs.coreText {
 		lang, script, _ := langParts(tag)
@@ -219,33 +222,48 @@ func cjkScript(s language.Script) bool {
 	return false
 }
 
+// scriptLocaleTag resolves the BCP 47 locale tag for script s under tag:
+// Han and Bopomofo use the run's Han convention, kana defaults to "ja" and
+// Hangul defaults to "ko" unless tag explicitly requests a CJK convention,
+// and other scripts use tag or fall back to the first preferred language
+// ("" when unset).
+func (fs *FontSystem) scriptLocaleTag(s language.Script, tag string) string {
+	switch s {
+	case language.Han, language.Bopomofo:
+		return cjkTags[fs.hanLocale(tag)]
+	case language.Hiragana, language.Katakana:
+		if c := cjkOf(tag); c != cjkNone {
+			return cjkTags[c]
+		}
+		return "ja"
+	case language.Hangul:
+		if c := cjkOf(tag); c != cjkNone {
+			return cjkTags[c]
+		}
+		return "ko"
+	}
+	if tag == "" && len(fs.langs) > 0 {
+		return fs.langs[0]
+	}
+	return tag
+}
+
 // shapingLanguage returns the language HarfBuzz shapes a run with: for Han
 // and Bopomofo the run's Han convention, for kana Japanese and for Hangul
 // Korean unless the text is Chinese, Japanese or Korean, and for other
 // scripts the text's language (the first preferred one when unset, else
 // English).
 func (fs *FontSystem) shapingLanguage(s language.Script, tag string) language.Language {
-	switch s {
-	case language.Han, language.Bopomofo:
-		return fs.hbLang(cjkTags[fs.hanLocale(tag)])
-	case language.Hiragana, language.Katakana:
-		if c := cjkOf(tag); c != cjkNone {
-			return fs.hbLang(cjkTags[c])
-		}
+	resolved := fs.scriptLocaleTag(s, tag)
+	switch resolved {
+	case "":
+		return langEN
+	case "ja":
 		return langJA
-	case language.Hangul:
-		if c := cjkOf(tag); c != cjkNone {
-			return fs.hbLang(cjkTags[c])
-		}
+	case "ko":
 		return langKO
 	}
-	if tag == "" && len(fs.langs) > 0 {
-		tag = fs.langs[0]
-	}
-	if tag == "" {
-		return langEN
-	}
-	return fs.hbLang(tag)
+	return fs.hbLang(resolved)
 }
 
 // hbLang converts a canonical tag to a HarfBuzz language, memoized.

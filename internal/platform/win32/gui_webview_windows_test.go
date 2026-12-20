@@ -300,7 +300,7 @@ func TestGUIWebViewQuitDuringCreation(t *testing.T) {
 	p := runHarness(t, func(h *harness) {
 		w = webViewTestWindow(h, rec)
 		h.do(func() {
-			handlersBefore = len(comHandlerSlots) - len(comHandlerFree)
+			handlersBefore = comHandlerPool.activeCount()
 			spec := webViewTestSpec("pending")
 			w.SyncHosts([]platform.HostSpec{spec})
 			host = w.webHosts[spec.ID]
@@ -328,7 +328,7 @@ func TestGUIWebViewQuitDuringCreation(t *testing.T) {
 		p.webView.environment != 0 || p.webView.creating != 0 || (host != nil && host.controller != 0) {
 		t.Errorf("Quit retained WebView2 state or reported an event: %s", rec.dump())
 	}
-	if remaining := len(comHandlerSlots) - len(comHandlerFree); remaining > handlersBefore {
+	if remaining := comHandlerPool.activeCount(); remaining > handlersBefore {
 		t.Errorf("Quit left %d additional COM handler references", remaining-handlersBefore)
 	}
 }

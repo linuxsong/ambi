@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -448,7 +449,9 @@ func TestTextScaleLayoutControlsRichAndExemptions(t *testing.T) {
 			Rich(Span("Base "), Span("Large").FontSize(20)).ID("rich"),
 			Button("btn", "Action"),
 			TextField("tf", "Hello"),
-			Select("sel", []string{"One", "Two"}, selIdx).OnChange(func(_ *Cx, i int) { selIdx = i }),
+			SelectStrings("sel", []string{"One", "Two"}).SelectedKey([]string{"One", "Two"}[selIdx]).OnSelect(func(_ *Cx, _ string, item string) {
+				selIdx = slices.Index([]string{"One", "Two"}, item)
+			}),
 			Segmented("seg", "a").Option("a", "First").Option("b", "Second"),
 			NumberField("num", 42),
 			DateField("df", DateOf(2026, time.May, 12)),
@@ -705,7 +708,7 @@ func TestSystemPreferencesInteractionsDragDoubleClickAndFKA(t *testing.T) {
 			TextField("tf1", "a"),
 			Button("btn", "B"),
 			Checkbox("cb", false).Text("C"),
-			Select("sel", []string{"X"}, 0),
+			SelectStrings("sel", []string{"X"}).SelectedKey("X"),
 			NumberField("num", 1),
 			DateField("df", DateOf(2026, time.May, 12)),
 			List("lst", lstItems, func(_ *Cx, s string, _ int) Element { return Text(s) }).EstimatedRowHeight(20).Focusable().Height(40),
@@ -1472,7 +1475,7 @@ func TestSingleLineControlHeightAndTableFixedTextScale(t *testing.T) {
 			Div().ID("row-guard").Row().Height(120).Shrink(0).Child(
 				TextField("tf-row", "a").Width(80),
 				Button("btn-row", "a"),
-				Select("sel-row", []string{"a"}, 0),
+				SelectStrings("sel-row", []string{"a"}).SelectedKey("a"),
 				Segmented("seg-row", "a").Option("a", "Égy"),
 				NumberField("num-row", 1),
 				ColorField("cf-row", RGB(0x112233)),
@@ -1493,8 +1496,8 @@ func TestSingleLineControlHeightAndTableFixedTextScale(t *testing.T) {
 			TextField("tf-def", "abc"),
 			Button("btn-big", "Égy").FontSize(80),
 			Button("btn-def", "abc"),
-			Select("sel-big", []string{"Égy"}, 0).FontSize(80),
-			Select("sel-def", []string{"abc"}, 0),
+			SelectStrings("sel-big", []string{"Égy"}).SelectedKey("Égy").FontSize(80),
+			SelectStrings("sel-def", []string{"abc"}).SelectedKey("abc"),
 			Segmented("seg-big", "a").Option("a", "Égy").FontSize(80),
 			Segmented("seg-def", "a").Option("a", "abc"),
 			NumberField("num-big", 1).Border(2, RGB(0xff0000)).FontSize(80),

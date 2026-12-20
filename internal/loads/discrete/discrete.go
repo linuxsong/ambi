@@ -7,6 +7,7 @@ package discrete
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 
 	"github.com/linuxsong/ambi/ui"
@@ -90,10 +91,12 @@ func (p *Panel) Render(cx *ui.Cx) ui.Element {
 	toolbar := ui.Div().Row().Gap(8).AlignItems(ui.Center).Child(
 		ui.Button("menu", "Actions").Menu(items...),
 		ui.Button("open-dialog", "Rename…").OnClick(func(*ui.Cx) { p.dialog = true }),
-		ui.Select("select", p.options, p.option).Width(200).OnChange(func(_ *ui.Cx, i int) {
-			p.option = i
-			p.changes++
-			p.status = p.options[i]
+		ui.SelectStrings("select", p.options).SelectedKey(p.options[p.option]).Width(200).OnSelect(func(_ *ui.Cx, _ string, item string) {
+			if i := slices.Index(p.options, item); i >= 0 {
+				p.option = i
+				p.changes++
+				p.status = p.options[i]
+			}
 		}),
 		ui.Text(p.status).ID("status").Grow(1),
 	)

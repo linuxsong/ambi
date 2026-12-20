@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/scene"
 )
@@ -18,19 +19,26 @@ const (
 	unionFPOne   = int64(1) << unionFPShift
 	unionFPHalf  = unionFPOne >> 1
 
-	// Internal thresholds with boundary unit tests (AGENTS.md).
-	unionSortCutoff     = 24
-	unionGridThreshold  = 128
-	unionMaxGridTiles   = 16384
-	unionTileGridMinPts = 32
-	maxPooledGridEdges  = 65536
-	maxPooledGridLinks  = 262144
+	// Internal thresholds with boundary unit tests.
+	unionSortCutoff      = 24
+	unionGridThreshold   = 128
+	unionMaxGridTiles    = 16384
+	unionTileGridMinPts  = 32
+	maxPooledGridEdges   = 65536
+	maxPooledGridLinks   = 262144
+	maxPreallocGridLinks = 1 << 20
 )
 
 var unionGrids = sync.Pool{New: func() any { return new(unionGrid) }}
 
+func canPoolUnionGrid(g *unionGrid) bool {
+	return g != nil && cap(g.edges) <= maxPooledGridEdges &&
+		cap(g.gridEdge) <= maxPooledGridLinks && cap(g.gridNext) <= maxPooledGridLinks &&
+		cap(g.colEvs) <= maxPooledGridLinks && cap(g.colNext) <= maxPooledGridLinks
+}
+
 func releaseUnionGrid(g *unionGrid) {
-	if g != nil && cap(g.edges) <= maxPooledGridEdges && cap(g.gridEdge) <= maxPooledGridLinks && cap(g.colEvs) <= maxPooledGridLinks {
+	if canPoolUnionGrid(g) {
 		unionGrids.Put(g)
 	}
 }
@@ -164,12 +172,97 @@ type unionGrid struct {
 }
 
 func (g *unionGrid) bytes() int {
-	return len(g.edges)*48 +
-		(len(g.gridHeads)+len(g.gridNext)+len(g.gridEdge)+len(g.colHeads)+len(g.colNext)+len(g.tileBase))*4 +
-		len(g.colEvs)*16
+	return cap(g.edges)*48 +
+		(cap(g.gridHeads)+cap(g.gridNext)+cap(g.gridEdge)+cap(g.colHeads)+cap(g.colNext)+cap(g.tileBase))*4 +
+		cap(g.colEvs)*16
 }
 
-func (g *unionGrid) build(s *Shape, iox, ioy, w, h int) {
+// clipEdgeXToYBand returns the horizontal span [segMinX, segMaxX] of upward
+// edge a->b (a.Y <= b.Y) clipped to the vertical band [oy, rMaxY].
+func clipEdgeXToYBand(a, b Pt, oy, rMaxY float64) (float64, float64) {
+	x0, x1 := a.X, b.X
+	if a.Y < b.Y {
+		if a.Y < oy {
+			x0 = interpClamped(a.Y, a.X, b.Y, b.X, oy)
+		}
+		if b.Y > rMaxY {
+			x1 = interpClamped(a.Y, a.X, b.Y, b.X, rMaxY)
+		}
+	}
+	if x0 > x1 {
+		return x1, x0
+	}
+	return x0, x1
+}
+
+func reserveGridSlice[T any](s *[]T, need, poolCap int) {
+	cur := cap(*s)
+	if need <= cur {
+		*s = (*s)[:0]
+		return
+	}
+	target := need
+	if cur > 0 && need <= poolCap {
+		if doubled := cur * 2; doubled > target {
+			target = min(doubled, poolCap)
+		}
+	}
+	*s = nil
+	*s = make([]T, 0, target)
+}
+
+func estimateGridPolyCounts(poly []Pt, ox, oy, rMaxX, rMaxY float64, cols, rows int) (nEdges, nLinks, nColEvs int) {
+	prev := poly[len(poly)-1]
+	for _, cur := range poly {
+		a, b := prev, cur
+		prev = cur
+		if a.Y > b.Y {
+			a, b = b, a
+		}
+		if b.Y <= oy || a.Y >= rMaxY {
+			continue
+		}
+		segMinX, segMaxX := clipEdgeXToYBand(a, b, oy, rMaxY)
+		if segMinX >= rMaxX || segMaxX <= ox {
+			continue
+		}
+		tc0 := clampInt(math.Ceil((segMinX-ox)/TileSize), 0, cols)
+		tc1 := clampInt(math.Floor((segMaxX-ox)/TileSize), -1, cols-1)
+		if tc1 >= tc0 {
+			nColEvs = min(maxPreallocGridLinks, nColEvs+(tc1-tc0+1))
+		}
+		if a.Y == b.Y {
+			continue
+		}
+		nEdges++
+		tr0 := clampInt(math.Floor((max(a.Y, oy)-oy)/TileSize), 0, rows-1)
+		tr1 := clampInt(math.Ceil((min(b.Y, rMaxY)-oy)/TileSize)-1, 0, rows-1)
+		lc0 := clampInt(math.Floor((segMinX-ox)/TileSize), 0, cols-1)
+		lc1 := clampInt(math.Ceil((segMaxX-ox)/TileSize)-1, 0, cols-1)
+		span := max(0, tr1-tr0) + max(0, lc1-lc0) + 1
+		nLinks = min(maxPreallocGridLinks, nLinks+span)
+	}
+	return nEdges, nLinks, nColEvs
+}
+
+func estimateGridCounts(s *Shape, ox, oy, rMaxX, rMaxY float64, cols, rows int) (nEdges, nLinks, nColEvs int) {
+	if s == nil || cols <= 0 || rows <= 0 {
+		return 0, 0, 0
+	}
+	for i := range s.Polygons() {
+		poly := s.Polygon(i)
+		if len(poly) < 3 || !polyFinite(poly) {
+			continue
+		}
+		pe, pl, pc := estimateGridPolyCounts(poly, ox, oy, rMaxX, rMaxY, cols, rows)
+		nEdges += pe
+		nLinks = min(maxPreallocGridLinks, nLinks+pl)
+		nColEvs = min(maxPreallocGridLinks, nColEvs+pc)
+	}
+	return nEdges, nLinks, nColEvs
+}
+
+func (g *unionGrid) resetHeaders(iox, ioy, w, h int) {
 	cols := (w + TileSize - 1) / TileSize
 	rows := (h + TileSize - 1) / TileSize
 	nTiles := cols * rows
@@ -177,129 +270,154 @@ func (g *unionGrid) build(s *Shape, iox, ioy, w, h int) {
 	g.cols, g.rows = cols, rows
 
 	if cap(g.gridHeads) < nTiles {
+		g.gridHeads = nil
 		g.gridHeads = make([]int32, nTiles)
 	}
 	g.gridHeads = g.gridHeads[:nTiles]
-	gridHeads := g.gridHeads
-	for i := range gridHeads {
-		gridHeads[i] = -1
+	for i := range g.gridHeads {
+		g.gridHeads[i] = -1
 	}
 	if cap(g.colHeads) < nTiles {
+		g.colHeads = nil
 		g.colHeads = make([]int32, nTiles)
 	}
 	g.colHeads = g.colHeads[:nTiles]
-	colHeads := g.colHeads
-	for i := range colHeads {
-		colHeads[i] = -1
+	for i := range g.colHeads {
+		g.colHeads[i] = -1
 	}
 	if cap(g.tileBase) < nTiles {
+		g.tileBase = nil
 		g.tileBase = make([]int32, nTiles)
 	}
 	g.tileBase = g.tileBase[:nTiles]
-	tileBase := g.tileBase
-	clear(tileBase)
+	clear(g.tileBase)
+}
 
-	edges := g.edges[:0]
-	gridNext := g.gridNext[:0]
-	gridEdge := g.gridEdge[:0]
-	colEvs := g.colEvs[:0]
-	colNext := g.colNext[:0]
-
+func (g *unionGrid) build(s *Shape, iox, ioy, w, h int) {
+	g.resetHeaders(iox, ioy, w, h)
+	if s == nil || len(s.Pts) == 0 {
+		g.edges = g.edges[:0]
+		g.gridNext = g.gridNext[:0]
+		g.gridEdge = g.gridEdge[:0]
+		g.colEvs = g.colEvs[:0]
+		g.colNext = g.colNext[:0]
+		return
+	}
 	ox, oy := float64(iox), float64(ioy)
-	rMinY, rMaxY := oy, oy+float64(h)
-	rMaxX := ox + float64(w)
+	rMaxX, rMaxY := ox+float64(w), oy+float64(h)
+	estEdges, estLinks, estColEvs := estimateGridCounts(s, ox, oy, rMaxX, rMaxY, g.cols, g.rows)
+	reserveGridSlice(&g.edges, estEdges, maxPooledGridEdges)
+	reserveGridSlice(&g.gridEdge, estLinks, maxPooledGridLinks)
+	reserveGridSlice(&g.gridNext, estLinks, maxPooledGridLinks)
+	reserveGridSlice(&g.colEvs, estColEvs, maxPooledGridLinks)
+	reserveGridSlice(&g.colNext, estColEvs, maxPooledGridLinks)
+	for i := range s.Polygons() {
+		poly := s.Polygon(i)
+		if len(poly) < 3 || !polyFinite(poly) {
+			continue
+		}
+		g.addPolygon(poly, ox, oy, rMaxX, rMaxY)
+	}
+}
 
-	if s != nil {
-		for i := range s.Polygons() {
-			poly := s.Polygon(i)
-			if len(poly) < 3 || !polyFinite(poly) {
-				continue
+func (g *unionGrid) addPolygon(poly []Pt, ox, oy, rMaxX, rMaxY float64) {
+	prev := poly[len(poly)-1]
+	for _, cur := range poly {
+		a, b := prev, cur
+		origFromX := prev.X
+		prev = cur
+		// Orient upward edges cleanly before computing x-seam crossings so
+		// colEvs and cell-local edge clipping evaluate the exact same division.
+		dir := int8(1)
+		if a.Y > b.Y {
+			a, b, dir = b, a, -1
+		}
+		minX, maxX := a.X, b.X
+		if minX > maxX {
+			minX, maxX = maxX, minX
+		}
+		if maxX > ox && minX < rMaxX {
+			g.addEdgeSeamCrossings(a, b, origFromX, minX, maxX, ox, oy, rMaxY)
+		}
+		if a.Y == b.Y || b.Y <= oy || a.Y >= rMaxY || minX >= rMaxX || maxX <= ox {
+			continue
+		}
+		segMinX, segMaxX := clipEdgeXToYBand(a, b, oy, rMaxY)
+		if segMinX >= rMaxX || segMaxX <= ox {
+			continue
+		}
+		dxdy := (b.X - a.X) / (b.Y - a.Y)
+		badSlope := !finite(dxdy) || !finite(b.Y-a.Y)
+		eIdx := int32(len(g.edges))
+		g.edges = append(g.edges, unionHybridEdge{x0: a.X, y0: a.Y, x1: b.X, y1: b.Y, dxdy: dxdy, dir: dir, badSlope: badSlope})
+		g.bucketEdge(eIdx, ox, oy, rMaxX)
+	}
+}
+
+func (g *unionGrid) addEdgeSeamCrossings(a, b Pt, origFromX, minX, maxX, ox, oy, rMaxY float64) {
+	cols, rows := g.cols, g.rows
+	tc0 := clampInt(math.Ceil((minX-ox)/TileSize), 0, cols)
+	tc1 := clampInt(math.Floor((maxX-ox)/TileSize), -1, cols-1)
+	colHeads := g.colHeads
+	tileBase := g.tileBase
+	for tc := tc0; tc <= tc1; tc++ {
+		tx := float64(g.iox + tc*TileSize)
+		if (a.X <= tx) == (b.X <= tx) {
+			continue
+		}
+		delta := int32(1)
+		if origFromX <= tx {
+			delta = -1
+		}
+		yCross := interpClamped(a.X, a.Y, b.X, b.Y, tx)
+		if yCross <= oy {
+			for tr := range rows {
+				tileBase[tr*cols+tc] += delta
 			}
-			prev := poly[len(poly)-1]
-			for _, cur := range poly {
-				a, b := prev, cur
-				origFromX := prev.X
-				prev = cur
-				// Orient upward edges cleanly before computing x-seam crossings so
-				// colEvs and cell-local edge clipping evaluate the exact same division.
-				dir := int8(1)
-				if a.Y > b.Y {
-					a, b, dir = b, a, -1
-				}
-				minX, maxX := a.X, b.X
-				if minX > maxX {
-					minX, maxX = maxX, minX
-				}
-				if maxX > ox && minX < rMaxX {
-					tc0 := clampInt(math.Ceil((minX-ox)/TileSize), 0, cols)
-					tc1 := clampInt(math.Floor((maxX-ox)/TileSize), -1, cols-1)
-					for tc := tc0; tc <= tc1; tc++ {
-						tx := float64(iox + tc*TileSize)
-						if (a.X <= tx) == (b.X <= tx) {
-							continue
-						}
-						delta := int32(1)
-						if origFromX <= tx {
-							delta = -1
-						}
-						yCross := interpClamped(a.X, a.Y, b.X, b.Y, tx)
-						if yCross <= rMinY {
-							for tr := range rows {
-								tileBase[tr*cols+tc] += delta
-							}
-						} else if yCross < rMaxY {
-							tr := clampInt(math.Floor((yCross-oy)/TileSize), 0, rows-1)
-							tidx := tr*cols + tc
-							evIdx := int32(len(colEvs))
-							colEvs = append(colEvs, unionLeftEvent{y: yCross, delta: int(delta)})
-							colNext = append(colNext, colHeads[tidx])
-							colHeads[tidx] = evIdx
-							for tr2 := tr + 1; tr2 < rows; tr2++ {
-								tileBase[tr2*cols+tc] += delta
-							}
-						}
-					}
-				}
-				if a.Y == b.Y || b.Y <= rMinY || a.Y >= rMaxY || minX >= rMaxX || maxX <= ox {
-					continue
-				}
-				dxdy := (b.X - a.X) / (b.Y - a.Y)
-				badSlope := !finite(dxdy) || !finite(b.Y-a.Y)
-				eIdx := int32(len(edges))
-				edges = append(edges, unionHybridEdge{x0: a.X, y0: a.Y, x1: b.X, y1: b.Y, dxdy: dxdy, dir: dir, badSlope: badSlope})
-
-				tr0 := clampInt(math.Floor((a.Y-oy)/TileSize), 0, rows-1)
-				tr1 := clampInt(math.Ceil((b.Y-oy)/TileSize)-1, 0, rows-1)
-				for tr := tr0; tr <= tr1; tr++ {
-					band0 := float64(ioy + tr*TileSize)
-					band1 := float64(ioy + min(h, (tr+1)*TileSize))
-					x0 := edges[eIdx].xAt(max(a.Y, band0))
-					x1 := edges[eIdx].xAt(min(b.Y, band1))
-					if x0 > x1 {
-						x0, x1 = x1, x0
-					}
-					if x1 <= ox || x0 >= rMaxX {
-						continue
-					}
-					tc0 := clampInt(math.Floor((x0-ox)/TileSize), 0, cols)
-					tc1 := clampInt(math.Ceil((x1-ox)/TileSize)-1, -1, cols-1)
-					if tc1 < tc0 && tc0 < cols && max(edges[eIdx].x0, edges[eIdx].x1) > ox+float64(tc0*TileSize) {
-						tc1 = tc0
-					}
-					for tc := tc0; tc <= tc1; tc++ {
-						tidx := tr*cols + tc
-						gIdx := int32(len(gridEdge))
-						gridEdge = append(gridEdge, eIdx)
-						gridNext = append(gridNext, gridHeads[tidx])
-						gridHeads[tidx] = gIdx
-					}
-				}
+		} else if yCross < rMaxY {
+			tr := clampInt(math.Floor((yCross-oy)/TileSize), 0, rows-1)
+			tidx := tr*cols + tc
+			evIdx := int32(len(g.colEvs))
+			g.colEvs = append(g.colEvs, unionLeftEvent{y: yCross, delta: int(delta)})
+			g.colNext = append(g.colNext, colHeads[tidx])
+			colHeads[tidx] = evIdx
+			for tr2 := tr + 1; tr2 < rows; tr2++ {
+				tileBase[tr2*cols+tc] += delta
 			}
 		}
 	}
-	g.edges = edges
-	g.gridNext, g.gridEdge = gridNext, gridEdge
-	g.colEvs, g.colNext = colEvs, colNext
+}
+
+func (g *unionGrid) bucketEdge(eIdx int32, ox, oy, rMaxX float64) {
+	e := &g.edges[eIdx]
+	cols, rows := g.cols, g.rows
+	gridHeads := g.gridHeads
+	tr0 := clampInt(math.Floor((e.y0-oy)/TileSize), 0, rows-1)
+	tr1 := clampInt(math.Ceil((e.y1-oy)/TileSize)-1, 0, rows-1)
+	for tr := tr0; tr <= tr1; tr++ {
+		band0 := float64(g.ioy + tr*TileSize)
+		band1 := float64(g.ioy + min(g.h, (tr+1)*TileSize))
+		x0 := e.xAt(max(e.y0, band0))
+		x1 := e.xAt(min(e.y1, band1))
+		if x0 > x1 {
+			x0, x1 = x1, x0
+		}
+		if x1 <= ox || x0 >= rMaxX {
+			continue
+		}
+		tc0 := clampInt(math.Floor((x0-ox)/TileSize), 0, cols)
+		tc1 := clampInt(math.Ceil((x1-ox)/TileSize)-1, -1, cols-1)
+		if tc1 < tc0 && tc0 < cols && max(e.x0, e.x1) > ox+float64(tc0*TileSize) {
+			tc1 = tc0
+		}
+		for tc := tc0; tc <= tc1; tc++ {
+			tidx := tr*cols + tc
+			gIdx := int32(len(g.gridEdge))
+			g.gridEdge = append(g.gridEdge, eIdx)
+			g.gridNext = append(g.gridNext, gridHeads[tidx])
+			gridHeads[tidx] = gIdx
+		}
+	}
 }
 
 func sortUnionActive(a []unionActive) {
@@ -442,55 +560,152 @@ func addUnionAnalyticFP(rowDiff []int64, ox float64, w int, dy, x0, x1, dir floa
 
 const minSimpleFillPts = 64
 
+type monotonePoly struct {
+	pts    []Pt
+	xMin   float64
+	xMax   float64
+	yMin   float64
+	yMax   float64
+	lStart int
+	lEnd   int
+	stepsF int
+	rStart int
+	rEnd   int
+	stepsB int
+}
+
+// monotoneTiles is a lightweight, read-only index of strictly X-disjoint,
+// Y-separated X-monotone contours used by Tiles to rasterize individual tiles
+// in a single O(log V + E_tile) pass without building a unionGrid.
+type monotoneTiles struct {
+	shape      *Shape
+	polys      []monotonePoly
+	inlinePoly [1]monotonePoly
+	sign       int8
+}
+
+var monotoneTilePool = sync.Pool{New: func() any { return new(monotoneTiles) }}
+
+func releaseMonotoneTiles(mt *monotoneTiles) {
+	if mt == nil {
+		return
+	}
+	mt.shape = nil
+	mt.sign = 0
+	clear(mt.polys)
+	mt.polys = nil
+	mt.inlinePoly[0] = monotonePoly{}
+	monotoneTilePool.Put(mt)
+}
+
+func (mt *monotoneTiles) bytes() int {
+	if mt == nil || mt.shape == nil {
+		return 0
+	}
+	b := cap(mt.shape.Pts)*16 + cap(mt.shape.Ends)*8 + int(unsafe.Sizeof(monotoneTiles{}))
+	if len(mt.polys) > len(mt.inlinePoly) {
+		b += cap(mt.polys) * int(unsafe.Sizeof(monotonePoly{}))
+	}
+	return b
+}
+
+func eligibleMonotoneSimpleFill(s *Shape) bool {
+	return s != nil && s.FillRule == FillNonZero && s.Polygons() > 0 && len(s.Pts) >= minSimpleFillPts
+}
+
+// scanMonotoneSimpleFill is the single-source classifier shared by
+// classifyMonotoneSimpleFill and buildMonotoneTiles. When collect is false it
+// never allocates; when collect is true, rejected single-contour or
+// early-overlapping shapes still allocate 0 bytes.
+func scanMonotoneSimpleFill(s *Shape, collect bool) (globalSign int8, first monotonePoly, extra []monotonePoly, nonDeg int, ok bool) {
+	if !eligibleMonotoneSimpleFill(s) {
+		return 0, monotonePoly{}, nil, 0, false
+	}
+	var prevMaxX float64
+	hasPrev := false
+	for i := range s.Polygons() {
+		polySign, mp, polyOK := classifyPolygonMonotone(s.Polygon(i))
+		if !polyOK || (hasPrev && mp.xMin <= prevMaxX) {
+			return 0, monotonePoly{}, nil, 0, false
+		}
+		prevMaxX = mp.xMax
+		hasPrev = true
+		if polySign == 0 {
+			continue
+		}
+		if globalSign != 0 && globalSign != polySign {
+			return 0, monotonePoly{}, nil, 0, false
+		}
+		globalSign = polySign
+		if !collect {
+			nonDeg++
+			continue
+		}
+		if nonDeg == 0 {
+			first = mp
+			nonDeg = 1
+			continue
+		}
+		if extra == nil {
+			extra = make([]monotonePoly, 0, s.Polygons())
+			extra = append(extra, first)
+		}
+		extra = append(extra, mp)
+		nonDeg++
+	}
+	if globalSign == 0 || nonDeg == 0 {
+		return 0, monotonePoly{}, nil, 0, false
+	}
+	return globalSign, first, extra, nonDeg, true
+}
+
 // classifyMonotoneSimpleFill reports whether s is a non-zero fill made solely of
 // one or more strictly X-disjoint, Y-separated X-monotone simple contours
 // sharing one winding sign (+1 CCW, -1 CW), inspected purely on the unclipped
 // shape.
 func classifyMonotoneSimpleFill(s *Shape) (int8, bool) {
-	if s == nil || s.FillRule != FillNonZero || s.Polygons() == 0 || len(s.Pts) < minSimpleFillPts {
-		return 0, false
-	}
-	var globalSign int8
-	var prevMaxX float64
-	hasPrev := false
-	for i := range s.Polygons() {
-		polySign, xMin, xMax, ok := classifyPolygonMonotone(s.Polygon(i))
-		if !ok {
-			return 0, false
-		}
-		if hasPrev && xMin <= prevMaxX {
-			return 0, false
-		}
-		prevMaxX = xMax
-		hasPrev = true
-		if polySign != 0 {
-			if globalSign != 0 && globalSign != polySign {
-				return 0, false
-			}
-			globalSign = polySign
-		}
-	}
-	if globalSign == 0 {
-		return 0, false
-	}
-	return globalSign, true
+	sign, _, _, _, ok := scanMonotoneSimpleFill(s, false)
+	return sign, ok
 }
 
-func classifyPolygonMonotone(poly []Pt) (polySign int8, xMin, xMax float64, ok bool) {
+// buildMonotoneTiles builds a monotoneTiles index when s satisfies the exact
+// same preconditions as classifyMonotoneSimpleFill, returning nil with zero
+// heap allocations for rejected single-contour or early-overlapping shapes.
+func buildMonotoneTiles(s *Shape) *monotoneTiles {
+	sign, first, extra, nonDeg, ok := scanMonotoneSimpleFill(s, true)
+	if !ok {
+		return nil
+	}
+	mt, ok := monotoneTilePool.Get().(*monotoneTiles)
+	if !ok {
+		mt = &monotoneTiles{}
+	}
+	mt.shape = s
+	mt.sign = sign
+	if nonDeg == 1 {
+		mt.inlinePoly[0] = first
+		mt.polys = mt.inlinePoly[:1]
+	} else {
+		mt.polys = extra
+	}
+	return mt
+}
+
+func classifyPolygonMonotone(poly []Pt) (polySign int8, mp monotonePoly, ok bool) {
 	m := len(poly)
 	if m < 3 {
-		return 0, 0, 0, false
+		return 0, monotonePoly{}, false
 	}
-	xMin, xMax = math.Inf(1), math.Inf(-1)
+	xMin, xMax := math.Inf(1), math.Inf(-1)
 	for _, pt := range poly {
 		if !finite(pt.X) || !finite(pt.Y) {
-			return 0, 0, 0, false
+			return 0, monotonePoly{}, false
 		}
 		xMin = min(xMin, pt.X)
 		xMax = max(xMax, pt.X)
 	}
 	if xMin == xMax {
-		return 0, xMin, xMax, true
+		return 0, monotonePoly{xMin: xMin, xMax: xMax}, true
 	}
 
 	lStart := -1
@@ -502,7 +717,7 @@ func classifyPolygonMonotone(poly []Pt) (polySign int8, xMin, xMax float64, ok b
 		}
 	}
 	if lStart < 0 {
-		return 0, 0, 0, false
+		return 0, monotonePoly{}, false
 	}
 
 	lEnd, stepsL, lUp, lDown := stepVerticalCap(poly, lStart, xMin)
@@ -510,26 +725,317 @@ func classifyPolygonMonotone(poly []Pt) (polySign int8, xMin, xMax float64, ok b
 		return poly[idx].X == xMax
 	})
 	if !okF {
-		return 0, 0, 0, false
+		return 0, monotonePoly{}, false
 	}
 	rEnd, stepsR, rUp, rDown := stepVerticalCap(poly, rStart, xMax)
 	endB, stepsB, bMinY, bMaxY, okB := walkMonotoneChain(poly, rEnd, m-stepsL-stepsF-stepsR, -1, func(idx int) bool {
 		return idx == lStart
 	})
 	if !okB || endB != lStart || stepsL+stepsF+stepsR+stepsB != m {
-		return 0, 0, 0, false
+		return 0, monotonePoly{}, false
 	}
 
+	mp = monotonePoly{
+		pts:    poly,
+		xMin:   xMin,
+		xMax:   xMax,
+		yMin:   min(fMinY, bMinY),
+		yMax:   max(fMaxY, bMaxY),
+		lStart: lStart,
+		lEnd:   lEnd,
+		stepsF: stepsF,
+		rStart: rStart,
+		rEnd:   rEnd,
+		stepsB: stepsB,
+	}
 	if fMaxY <= bMinY && fMinY < bMaxY {
-		return -1, xMin, xMax, lUp && rDown
+		return -1, mp, lUp && rDown
 	}
 	if fMinY >= bMaxY && fMaxY > bMinY {
-		return 1, xMin, xMax, lDown && rUp
+		return 1, mp, lDown && rUp
 	}
 	if fMinY == fMaxY && bMinY == bMaxY && fMinY == bMinY {
-		return 0, xMin, xMax, true
+		return 0, monotonePoly{xMin: xMin, xMax: xMax}, true
 	}
-	return 0, 0, 0, false
+	return 0, monotonePoly{}, false
+}
+
+func monotonePolyIdx(base, step, m int) int {
+	idx := base + step
+	if idx >= m {
+		idx -= m
+	}
+	return idx
+}
+
+// monotonePolyRange returns [p0, p1) of strictly X-disjoint polys intersecting (ox, rMaxX).
+func monotonePolyRange(polys []monotonePoly, ox, rMaxX float64) (int, int) {
+	n := len(polys)
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if polys[mid].xMax <= ox {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	p0 := lo
+	lo, hi = p0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if polys[mid].xMin < rMaxX {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return p0, lo
+}
+
+// chainBounds locates the forward [jStart, jEnd) and backward [kStart, kEnd)
+// edge step ranges of mp that intersect (ox, rMaxX). Caller guarantees
+// mp.xMax > ox && mp.xMin < rMaxX.
+func (mp *monotonePoly) chainBounds(ox, rMaxX float64) (jStart, jEnd, kStart, kEnd int) {
+	pts, m := mp.pts, len(mp.pts)
+	if ox > mp.xMin {
+		lo, hi := 1, mp.stepsF
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if pts[monotonePolyIdx(mp.lEnd, mid, m)].X <= ox {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		jStart = lo - 1
+	}
+	if mp.xMax < rMaxX {
+		jEnd = mp.stepsF
+	} else {
+		lo, hi := jStart+1, mp.stepsF
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if pts[monotonePolyIdx(mp.lEnd, mid, m)].X < rMaxX {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		jEnd = lo
+	}
+
+	if ox <= mp.xMin {
+		kEnd = mp.stepsB
+	} else {
+		lo, hi := 1, mp.stepsB
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if pts[monotonePolyIdx(mp.rEnd, mid, m)].X > ox {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		kEnd = lo
+	}
+	if mp.xMax >= rMaxX {
+		lo, hi := 1, kEnd
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if pts[monotonePolyIdx(mp.rEnd, mid, m)].X >= rMaxX {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		kStart = lo - 1
+	}
+	return jStart, jEnd, kStart, kEnd
+}
+
+func monotoneEdgeYAtX(a, b Pt, tx float64) float64 {
+	if a.Y > b.Y {
+		a, b = b, a
+	}
+	return interpClamped(a.X, a.Y, b.X, b.Y, tx)
+}
+
+func addMonotonePolyLeftBoundary(
+	mp *monotonePoly, jStart, kEnd int, ox, oy, rMaxY float64, h int,
+	leftFullDelta []int, leftFrac []int64,
+) bool {
+	if ox < mp.xMin {
+		return false
+	}
+	pts, m := mp.pts, len(mp.pts)
+	var y0, y1 float64
+	if ox == mp.xMin {
+		y0, y1 = pts[mp.lStart].Y, pts[mp.lEnd].Y
+	} else {
+		f0 := pts[monotonePolyIdx(mp.lEnd, jStart, m)]
+		f1 := pts[monotonePolyIdx(mp.lEnd, jStart+1, m)]
+		yOut := f0.Y
+		if f0.X < ox {
+			yOut = monotoneEdgeYAtX(f0, f1, ox)
+		}
+		b0 := pts[monotonePolyIdx(mp.rEnd, kEnd-1, m)]
+		b1 := pts[monotonePolyIdx(mp.rEnd, kEnd, m)]
+		yIn := b1.Y
+		if b1.X < ox {
+			yIn = monotoneEdgeYAtX(b0, b1, ox)
+		}
+		y0, y1 = yOut, yIn
+	}
+	if y0 > y1 {
+		y0, y1 = y1, y0
+	}
+	if !(y0 < y1) {
+		return false
+	}
+	return addMonotoneLeftSpan(leftFullDelta, leftFrac, oy, oy, rMaxY, h, y0, y1, 1)
+}
+
+func appendMonotoneTileEdge(
+	a, b Pt, ox, oy, rMaxY float64, h int,
+	edges []unionHybridEdge, next []int32, buckets []int32,
+) ([]unionHybridEdge, []int32) {
+	dir := int8(1)
+	if a.Y > b.Y {
+		a, b, dir = b, a, -1
+	}
+	if a.Y == b.Y || b.Y <= oy || a.Y >= rMaxY {
+		return edges, next
+	}
+	dxdy := (b.X - a.X) / (b.Y - a.Y)
+	badSlope := !finite(dxdy) || !finite(b.Y-a.Y)
+	if a.X < ox || b.X < ox {
+		yCross := interpClamped(a.X, a.Y, b.X, b.Y, ox)
+		if a.X < ox {
+			a = Pt{ox, yCross}
+		} else {
+			b = Pt{ox, yCross}
+		}
+		if !(a.Y < b.Y) || b.Y <= oy || a.Y >= rMaxY {
+			return edges, next
+		}
+	}
+	idx := int32(len(edges))
+	edges = append(edges, unionHybridEdge{
+		x0: a.X, y0: a.Y, x1: b.X, y1: b.Y,
+		dxdy: dxdy, dir: dir, badSlope: badSlope,
+	})
+	row0 := clampInt(math.Floor(a.Y-oy), 0, h-1)
+	for row0+1 < h && a.Y >= oy+float64(row0+1) {
+		row0++
+	}
+	for row0 > 0 && a.Y < oy+float64(row0) {
+		row0--
+	}
+	next = append(next, buckets[row0])
+	buckets[row0] = idx
+	return edges, next
+}
+
+func appendMonotoneTilePoly(
+	mp *monotonePoly, ox, oy, rMaxX, rMaxY float64, h int,
+	edges []unionHybridEdge, next []int32, buckets []int32, leftFullDelta []int, leftFrac []int64,
+) ([]unionHybridEdge, []int32, bool) {
+	jStart, jEnd, kStart, kEnd := mp.chainBounds(ox, rMaxX)
+	hasLeft := addMonotonePolyLeftBoundary(mp, jStart, kEnd, ox, oy, rMaxY, h, leftFullDelta, leftFrac)
+	pts, m := mp.pts, len(mp.pts)
+	if ox < mp.xMin {
+		edges, next = appendMonotoneTileEdge(pts[mp.lStart], pts[mp.lEnd], ox, oy, rMaxY, h, edges, next, buckets)
+	}
+	for j := jStart; j < jEnd; j++ {
+		pA := pts[monotonePolyIdx(mp.lEnd, j, m)]
+		pB := pts[monotonePolyIdx(mp.lEnd, j+1, m)]
+		edges, next = appendMonotoneTileEdge(pA, pB, ox, oy, rMaxY, h, edges, next, buckets)
+	}
+	if mp.xMax < rMaxX {
+		edges, next = appendMonotoneTileEdge(pts[mp.rStart], pts[mp.rEnd], ox, oy, rMaxY, h, edges, next, buckets)
+	}
+	for k := kStart; k < kEnd; k++ {
+		pA := pts[monotonePolyIdx(mp.rEnd, k, m)]
+		pB := pts[monotonePolyIdx(mp.rEnd, k+1, m)]
+		edges, next = appendMonotoneTileEdge(pA, pB, ox, oy, rMaxY, h, edges, next, buckets)
+	}
+	return edges, next, hasLeft
+}
+
+// countMonotoneCellEdges returns an exact upper bound on edges appended by
+// rasterMonotoneTile for tile [tx, tx+tw] x [ty, ty+th], capped at maxEdges.
+func countMonotoneCellEdges(mt *monotoneTiles, tx, ty, tw, th, maxEdges int) int {
+	ox, oy := float64(tx), float64(ty)
+	rMaxX, rMaxY := ox+float64(tw), oy+float64(th)
+	p0, p1 := monotonePolyRange(mt.polys, ox, rMaxX)
+	nEdges := 0
+	for p := p0; p < p1; p++ {
+		mp := &mt.polys[p]
+		if mp.yMax <= oy || mp.yMin >= rMaxY {
+			continue
+		}
+		jStart, jEnd, kStart, kEnd := mp.chainBounds(ox, rMaxX)
+		nEdges += (jEnd - jStart) + (kEnd - kStart)
+		if ox < mp.xMin {
+			nEdges++
+		}
+		if mp.xMax < rMaxX {
+			nEdges++
+		}
+		if nEdges >= maxEdges {
+			return nEdges
+		}
+	}
+	return nEdges
+}
+
+// rasterMonotoneTile rasterizes a single tile directly from a read-only
+// monotoneTiles index in O(log V + E_tile) time using stack row buffers and
+// caller-owned scratch edge slices (concurrently safe across worker goroutines).
+func (sc *scratch) rasterMonotoneTile(mt *monotoneTiles, tx, ty, tw, th int, dstPix []byte, dstStride int) {
+	if tw <= 0 || th <= 0 {
+		return
+	}
+	if cap(sc.uRowDiff) < tw+2 {
+		sc.uRowDiff = make([]int64, tw+2)
+	}
+	clear(sc.uRowDiff[:tw+2])
+
+	var buckets [TileSize]int32
+	var leftFullDelta [TileSize + 1]int
+	var leftFrac [TileSize]int64
+	for y := range th {
+		buckets[y] = -1
+	}
+
+	ox, oy := float64(tx), float64(ty)
+	rMaxX, rMaxY := ox+float64(tw), oy+float64(th)
+	edges := sc.uLocalEdges[:0]
+	next := sc.uLocalNext[:0]
+	hasLeft := false
+
+	p0, p1 := monotonePolyRange(mt.polys, ox, rMaxX)
+	for p := p0; p < p1; p++ {
+		mp := &mt.polys[p]
+		if mp.yMax <= oy || mp.yMin >= rMaxY {
+			continue
+		}
+		var polyLeft bool
+		edges, next, polyLeft = appendMonotoneTilePoly(
+			mp, ox, oy, rMaxX, rMaxY, th,
+			edges, next, buckets[:th], leftFullDelta[:th+1], leftFrac[:th],
+		)
+		if polyLeft {
+			hasLeft = true
+		}
+	}
+	sc.uLocalEdges, sc.uLocalNext = edges, next
+	if len(edges) == 0 && !hasLeft {
+		clearAlphaRect(dstPix, dstStride, tw, th)
+		return
+	}
+	sc.rasterMonotoneRows(edges, next, buckets[:th], leftFullDelta[:th+1], leftFrac[:th], tx, ty, tw, th, mt.sign, dstPix, dstStride)
 }
 
 func stepVerticalCap(poly []Pt, start int, targetX float64) (end, steps int, monoUp, monoDown bool) {

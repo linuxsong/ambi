@@ -68,14 +68,15 @@ func TestFrameClockUsesDisplayTarget(t *testing.T) {
 			}
 		}
 
+		beforeWall := time.Now()
 		frame(platform.FrameInfo{Target: target, Interval: 16 * time.Millisecond})
 		for _, got := range *reads {
 			if !got.Equal(target) {
 				t.Fatalf("Cx.Now during the frame = %v, want the display target %v", got, target)
 			}
 		}
-		if got := w.now(); !got.Equal(target) {
-			t.Errorf("Cx.Now after the frame went back to %v, want %v", got, target)
+		if got := w.now(); got.Before(beforeWall) || !got.Before(target) {
+			t.Errorf("Cx.Now outside the frame = %v, want wall clock between %v and future target %v", got, beforeWall, target)
 		}
 
 		// A frame without a prediction of its own reuses the last one.

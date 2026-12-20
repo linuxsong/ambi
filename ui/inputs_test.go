@@ -370,7 +370,8 @@ type selectView struct {
 var fruits = []string{"Apple", "Apricot", "Banana", "Blueberry", "Cherry"}
 
 func (v *selectView) Render(cx *Cx) Element {
-	s := Select("fruit", fruits, v.sel).Label("Fruit").OnChange(func(cx *Cx, i int) {
+	s := SelectStrings("fruit", fruits).SelectedKey(fruits[v.sel]).Label("Fruit").OnSelect(func(cx *Cx, _ string, item string) {
+		i := slices.Index(fruits, item)
 		v.sel = i
 		v.changes = append(v.changes, i)
 	})
@@ -402,7 +403,8 @@ func testSelectTypeahead(t *testing.T, headless func(*testing.T, View) *Headless
 		{"p", 0, 0},                     // "ap": Apple still matches
 		{"r", 0, 1},                     // "apr": Apricot
 		{"z", 2 * time.Second, 1},       // no match: unchanged
-		{"down", 0, 2},                  // arrows still work
+		{"down", 0, 1},                  // opens popup and highlights Banana without committing
+		{"enter", 0, 2},                 // Enter confirms Banana and closes
 		{"b", 2 * time.Second, 3},       // from Banana, the next "b"
 		{"a", 0, 2},                     // "ba": back to Banana
 	}
@@ -422,10 +424,17 @@ func testSelectTypeahead(t *testing.T, headless func(*testing.T, View) *Headless
 	if n := h.Find("root/fruit"); n.Expanded == nil || !*n.Expanded || v.sel != 2 {
 		t.Fatalf("Space: %+v, selected %d", n, v.sel)
 	}
-	// Typing in the open list still selects, and scrolls the option into view.
+	// Typing in the open list moves the highlight without committing; Enter confirms.
 	must(t, h.Press("c"))
-	if v.sel != 4 || h.Find("root/fruit/options/opt4") == nil {
-		t.Fatalf("open list typeahead: selected %d", v.sel)
+	if v.sel != 2 {
+		t.Fatalf("open list typeahead must not commit before Enter: selected %d", v.sel)
+	}
+	if ax := findAX(presentAX(t, h), "root/fruit"); ax == nil || ax.ActiveDescendantID == "" {
+		t.Fatalf("open list typeahead missing ActiveDescendantID: %+v", ax)
+	}
+	must(t, h.Press("enter"))
+	if v.sel != 4 {
+		t.Fatalf("Enter after open list typeahead: selected %d, want 4", v.sel)
 	}
 	noErrors(t, h)
 }
@@ -437,13 +446,14 @@ func TestSelectOptionContent(t *testing.T) {
 		var rendered []int
 		options := []string{"Apple", "Banana", "Cherry"}
 		v := newView(func(*Cx) Element {
-			return Div().Column().Child(Select("fruit", options, selected).Width(180).
-				OptionContent(func(cx *Cx, i int, state OptionState) Element {
+			return Div().Column().Child(SelectStrings("fruit", options).SelectedKey(options[selected]).Width(180).
+				OptionContent(func(cx *Cx, item string, state OptionState) Element {
+					i := slices.Index(options, item)
 					states[i] = state
 					rendered = append(rendered, i)
 					return Row(Text("Custom "+strconv.Itoa(i)).ID("custom"), Div().Size(8).Background(cx.Theme().Accent)).Height(42)
 				}).
-				OnChange(func(_ *Cx, index int) { selected = index }))
+				OnSelect(func(_ *Cx, _ string, item string) { selected = slices.Index(options, item) }))
 		})
 		h := headless(t, v)
 		const id = "fruit"
@@ -461,10 +471,14 @@ func TestSelectOptionContent(t *testing.T) {
 		}
 		pressKeys(t, h, "enter")
 		h.Advance(time.Second)
+		optsNode := h.Find(id + "/options")
+		if optsNode == nil || optsNode.Role != string(RoleListBox) || len(optsNode.Children) != len(options) {
+			t.Fatalf("options node = %+v", optsNode)
+		}
 		for i, option := range options {
-			rowID := id + "/options/opt" + strconv.Itoa(i)
-			if got := h.Find(rowID); got == nil || got.Label != option || len(got.Children) != 0 {
-				t.Fatalf("option %d semantics = %+v, want label %q without children", i, got, option)
+			rowID := optsNode.Children[i].ID
+			if got := h.Find(rowID); got == nil || got.Role != string(RoleOption) || got.Label != option || len(got.Children) != 0 {
+				t.Fatalf("option %d semantics = %+v, want RoleOption label %q without children", i, got, option)
 			}
 			if got := presentedNode(h, rowID).bounds.Height; got != 42 {
 				t.Fatalf("option %d height = %g, want 42", i, got)
@@ -473,14 +487,22 @@ func TestSelectOptionContent(t *testing.T) {
 				t.Fatalf("option %d state = %+v, want %+v", i, states[i], want)
 			}
 		}
-		if n := presentedNode(h, id+"/options/opt1/custom"); n.ts.color != h.app.theme.Accent {
+		row1ID := optsNode.Children[1].ID
+		if n := presentedNode(h, row1ID+"/custom"); n.ts.color != h.app.theme.Accent {
 			t.Fatalf("selected content color = %v, want accent %v", n.ts.color, h.app.theme.Accent)
 		}
 		pressKeys(t, h, "down")
-		if selected != 2 || states[2] != (OptionState{Selected: true, Highlighted: true}) || states[1] != (OptionState{}) {
-			t.Fatalf("down chose %d, option states %+v", selected, states)
+		if selected != 1 || states[2] != (OptionState{Highlighted: true}) || states[1] != (OptionState{Selected: true}) {
+			t.Fatalf("open down moved highlight: selected=%d states=%+v", selected, states)
 		}
-		must(t, h.Click(id+"/options/opt0/custom"))
+		pressKeys(t, h, "enter")
+		if selected != 2 {
+			t.Fatalf("enter chose %d, want 2", selected)
+		}
+		pressKeys(t, h, "enter")
+		h.Advance(time.Second)
+		row0ID := h.Find(id + "/options").Children[0].ID
+		must(t, h.Click(row0ID+"/custom"))
 		if selected != 0 {
 			t.Fatalf("click on content chose %d, want 0", selected)
 		}
@@ -499,10 +521,11 @@ func TestSelectOptionContentHover(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				options := []string{"Apple", "Banana", "Basil", "Cherry"}
 				shown := []int{0, 1, 2, 3}
+				want := OptionState{Selected: true, Highlighted: true}
 				if searchable {
 					shown = []int{1, 2}
+					want.Query = "ba"
 				}
-				want := OptionState{Selected: true, Highlighted: true}
 				run := func(custom bool) [2]uint64 {
 					t.Helper()
 					type call struct {
@@ -512,16 +535,17 @@ func TestSelectOptionContentHover(t *testing.T) {
 					}
 					var calls []call
 					v := newView(func(*Cx) Element {
-						s := Select("fruit", options, 1).Width(180)
+						s := SelectStrings("fruit", options).SelectedKey(options[1]).Width(180)
 						if searchable {
 							s.Searchable()
 						}
 						if custom {
-							s.ValueContent(func(*Cx, int, OptionState) Element {
+							s.ValueContent(func(*Cx, []string) Element {
 								return Text(options[1]).Truncate().MinWidth(0)
-							}).OptionContent(func(cx *Cx, index int, state OptionState) Element {
+							}).OptionContent(func(cx *Cx, item string, state OptionState) Element {
+								index := slices.Index(options, item)
 								calls = append(calls, call{cx.w.passSeq, index, state})
-								return Text(options[index]).Truncate()
+								return Text(item).Truncate()
 							})
 						}
 						return Div().Column().Child(s)
@@ -534,10 +558,20 @@ func TestSelectOptionContentHover(t *testing.T) {
 						h.Type("ba")
 					}
 					h.Advance(time.Second)
-					must(t, h.Hover("fruit/options/opt1"))
+					opts := h.Find("fruit/options")
+					var row1ID, row2ID string
+					for _, c := range opts.Children {
+						switch c.Label {
+						case "Banana":
+							row1ID = c.ID
+						case "Basil":
+							row2ID = c.ID
+						}
+					}
+					must(t, h.Hover(row1ID))
 
 					var builds [2]uint64
-					for move, target := range []string{"fruit/options/opt2", "fruit/options/opt1"} {
+					for move, target := range []string{row2ID, row1ID} {
 						var before, after uint64
 						h.do(func() { before = h.w.passSeq })
 						calls = calls[:0]
@@ -554,6 +588,9 @@ func TestSelectOptionContentHover(t *testing.T) {
 							for offset, got := range calls {
 								index := shown[offset%len(shown)]
 								state := OptionState{}
+								if searchable {
+									state.Query = "ba"
+								}
 								if index == 1 {
 									state = want
 								}
@@ -576,19 +613,19 @@ func TestSelectOptionContentHover(t *testing.T) {
 
 func TestSelectValueContent(t *testing.T) {
 	inModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
-		selected, optionCalls, valueCalls := 0, 0, 0
+		selectedKey, optionCalls, valueCalls := "Apple", 0, 0
 		override := false
 		v := newView(func(*Cx) Element {
-			selectBox := Select("fruit", []string{"Apple"}, selected).Width(115).
-				OptionContent(func(_ *Cx, _ int, _ OptionState) Element {
+			selectBox := SelectStrings("fruit", []string{"Apple"}).SelectedKey(selectedKey).Width(115).
+				OptionContent(func(_ *Cx, _ string, _ OptionState) Element {
 					optionCalls++
 					return Div().ID("option").Size(250).Background(red)
 				})
 			if override {
-				selectBox.ValueContent(func(_ *Cx, i int, state OptionState) Element {
+				selectBox.ValueContent(func(_ *Cx, selected []string) Element {
 					valueCalls++
-					if i != selected || state != (OptionState{Selected: true}) {
-						t.Errorf("value builder: index %d, state %+v", i, state)
+					if len(selected) != 1 || selected[0] != selectedKey {
+						t.Errorf("value builder: selected %v, want [%q]", selected, selectedKey)
 					}
 					return Text("Override").ID("value")
 				})
@@ -611,10 +648,10 @@ func TestSelectValueContent(t *testing.T) {
 			t.Fatalf("value override: value calls %d, option calls %d (was %d)", valueCalls, optionCalls, before)
 		}
 		beforeValue := valueCalls
-		for _, index := range []int{-1, 1} {
-			update(h, v, func() { selected = index })
+		for _, key := range []string{"", "Missing"} {
+			update(h, v, func() { selectedKey = key })
 			if valueCalls != beforeValue || optionCalls != before || h.Find(id).Value != "" {
-				t.Fatalf("out-of-range index %d built content: value calls %d, option calls %d", index, valueCalls, optionCalls)
+				t.Fatalf("unmatched key %q built content: value calls %d, option calls %d", key, valueCalls, optionCalls)
 			}
 		}
 		noErrors(t, h)
@@ -623,30 +660,32 @@ func TestSelectValueContent(t *testing.T) {
 
 func TestSearchableSelectOptionContent(t *testing.T) {
 	inModes(t, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+		options := []string{"Apple", "Blackberry", "Cherry"}
 		selected := 1
 		states := make(map[int]OptionState)
 		v := newView(func(*Cx) Element {
-			return Div().Column().Child(Select("fruit", []string{"Apple", "Blackberry", "Cherry"}, selected).
-				Width(180).Searchable().ValueContent(func(*Cx, int, OptionState) Element { return Text("Custom value") }).
-				OptionContent(func(_ *Cx, i int, state OptionState) Element {
+			return Div().Column().Child(SelectStrings("fruit", options).SelectedKey(options[selected]).
+				Width(180).Searchable().ValueContent(func(*Cx, []string) Element { return Text("Custom value") }).
+				OptionContent(func(_ *Cx, item string, state OptionState) Element {
+					i := slices.Index(options, item)
 					states[i] = state
 					return Text("Option " + strconv.Itoa(i))
 				}).
-				OnChange(func(_ *Cx, i int) { selected = i }))
+				OnSelect(func(_ *Cx, _ string, item string) { selected = slices.Index(options, item) }))
 		})
 		h := headless(t, v)
 		h.Focus("fruit")
 		pressKeys(t, h, "enter")
 		clear(states)
 		h.Type("ER")
-		if got := h.Find("fruit/options/opt0"); got != nil {
-			t.Fatalf("search showed Apple: %+v", got)
+		if opts := h.Find("fruit/options"); opts == nil || len(opts.Children) != 2 || opts.Children[0].Label != "Blackberry" {
+			t.Fatalf("search showed unexpected options: %+v", opts)
 		}
-		if len(states) != 2 || states[1] != (OptionState{Selected: true, Highlighted: true}) || states[2] != (OptionState{}) {
+		if len(states) != 2 || states[1] != (OptionState{Selected: true, Highlighted: true, Query: "ER"}) || states[2] != (OptionState{Query: "ER"}) {
 			t.Fatalf("filtered options and their states = %v", states)
 		}
 		pressKeys(t, h, "down")
-		if states[1] != (OptionState{Selected: true}) || states[2] != (OptionState{Highlighted: true}) || selected != 1 {
+		if states[1] != (OptionState{Selected: true, Query: "ER"}) || states[2] != (OptionState{Highlighted: true, Query: "ER"}) || selected != 1 {
 			t.Fatalf("after down: selected %d, states %v", selected, states)
 		}
 		pressKeys(t, h, "enter")
@@ -662,12 +701,12 @@ func TestSelectOptionContentRejectsInput(t *testing.T) {
 		t.Run(slot, func(t *testing.T) {
 			invalid := false
 			v := newView(func(*Cx) Element {
-				s := Select("fruit", []string{"Apple"}, 0)
-				content := func(*Cx, int, OptionState) Element { return Button("input", "Invalid") }
+				s := SelectStrings("fruit", []string{"Apple"}).SelectedKey("Apple")
+				content := func(*Cx, string, OptionState) Element { return Button("input", "Invalid") }
 				if slot == "option" {
-					s.OptionContent(content).ValueContent(func(*Cx, int, OptionState) Element { return Text("Apple") })
+					s.OptionContent(content).ValueContent(func(*Cx, []string) Element { return Text("Apple") })
 				} else if invalid {
-					s.ValueContent(content)
+					s.ValueContent(func(*Cx, []string) Element { return Button("input", "Invalid") })
 				}
 				return Div().ID("root").Column().Child(s)
 			})
@@ -715,7 +754,7 @@ func TestSelectSearchableTabOrder(t *testing.T) {
 			changes := 0
 			h := headless(t, newView(func(*Cx) Element {
 				items := []Element{Button("a", "A"), Button("b", "B")}
-				pick := Select("pick", fruits, 0).Searchable().OnChange(func(*Cx, int) { changes++ })
+				pick := SelectStrings("pick", fruits).SelectedKey(fruits[0]).Searchable().OnSelect(func(*Cx, string, string) { changes++ })
 				return Column(slices.Insert(items, tc.position, Element(pick))...)
 			}))
 			for _, query := range []string{"er", "zzz"} {
@@ -759,13 +798,17 @@ func testSelectSearchable(t *testing.T, headless func(*testing.T, View) *Headles
 		}
 	}
 	shown := func() []string {
-		var ids []string
-		for i := range fruits {
-			if h.Find("root/fruit/options/opt"+strconv.Itoa(i)) != nil {
-				ids = append(ids, fruits[i])
+		opts := h.Find("root/fruit/options")
+		if opts == nil {
+			return nil
+		}
+		var labels []string
+		for _, c := range opts.Children {
+			if c.Role == string(RoleOption) {
+				labels = append(labels, c.Label)
 			}
 		}
-		return ids
+		return labels
 	}
 
 	// Typing filters to the options containing the text; Down and Enter
@@ -818,7 +861,7 @@ func testSelectSearchable(t *testing.T, headless func(*testing.T, View) *Headles
 	}
 
 	// A click on an option chooses it.
-	must(t, h.Click("root/fruit/options/opt1"))
+	must(t, h.Click(h.Find("root/fruit/options").Children[1].ID))
 	if v.sel != 1 {
 		t.Fatalf("click chose %d", v.sel)
 	}

@@ -70,8 +70,13 @@ type AdapterInfo struct {
 // on the device's single owning thread (the UI thread in inline mode, or the
 // dedicated OS-locked render thread in threaded mode). Creation returns a zero
 // handle on immediate failure. Fault reports the first uncaptured error or
-// device loss. Uploads consume their data before returning. Close releases the
-// device after the caller releases its objects.
+// device loss. Uploads consume their data before returning. ReleaseBuffer,
+// ReleaseTexture, and ReleaseTextureView drop only the caller's handle
+// ownership (callers must not issue further operations on released handles); if
+// an object is still referenced by submitted command buffers or an active
+// MapRead borrow, the backend must keep the underlying resource alive until
+// those submissions and mappings complete. Close releases the device after the
+// caller releases its objects.
 type RenderDevice interface {
 	AdapterInfo() AdapterInfo
 	Fault() error
@@ -150,4 +155,26 @@ type Device interface {
 	RenderDevice
 	SurfaceDevice
 	BindGroupLayout(pipeline RenderPipeline, index uint32) BindGroupLayout
+}
+
+// SubmissionTracker is an optional extension implemented by RenderDevice
+// backends that execute command buffers asynchronously and report monotonic
+// submission and completion sequence numbers.
+type SubmissionTracker interface {
+	MaxInFlight() int
+	LastSubmittedSeq() uint64
+	CompletedSeq() uint64
+	// Wakeup returns a single-consumer buffered(1) channel signaled when
+	// CompletedSeq advances, a fault/loss occurs, or the device closes. When
+	// multiple consumers share one device (for example multiple ReadbackQueues
+	// on one Context), a single owner must drain Wakeup and fan out rather than
+	// competing on reads from the same channel.
+	Wakeup() <-chan struct{}
+}
+
+// DeviceEpochProvider is an optional extension implemented by RenderDevice
+// backends that expose a monotonic device generation identifier so callers can
+// reject completions belonging to a retired device.
+type DeviceEpochProvider interface {
+	Epoch() uint64
 }

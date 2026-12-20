@@ -1304,12 +1304,12 @@ func TestGPUFrameRePresentFailureThreadedAndInitialSoftwarePolicy(t *testing.T) 
 		prevGen := w.presented.gen
 		w.presented.gen = prevGen + 1 // simulate a newer logical frame already committed
 		w.applyRenderReceipt(renderReceipt{
-			window:       w,
-			generation:   prevGen, // stale generation
-			deviceEpoch:  h.app.deviceEpoch,
-			outcome:      renderFailed,
-			deviceFailed: true,
-			err:          webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("lost during older frame")),
+			window:      w,
+			generation:  prevGen, // stale generation
+			deviceEpoch: h.app.deviceEpoch,
+			outcome:     renderFailed,
+			flags:       receiptDeviceFailed,
+			err:         webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("lost during older frame")),
 		}, false)
 		gpu.mu.Lock()
 		resets.Store(int32(gpu.resets))

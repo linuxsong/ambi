@@ -8,4 +8,5 @@ const (
 	ExternalEventSystemPref ExternalEventKind = iota + 1
 	ExternalEventAppLifecycle
 	ExternalEventVisibility
+	ExternalEventAccessibility
 )

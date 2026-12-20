@@ -261,7 +261,7 @@ func TestGUIExternalDropCOMTarget(t *testing.T) {
 		t.Skip("COM IDropTarget vtable test expects 64-bit POINTL argument packing")
 	}
 	runHarness(t, func(h *harness) {
-		slotsBefore := len(dropTargetSlots) - len(dropTargetFree)
+		slotsBefore := dropTargetPool.activeCount()
 		rec := &winDragRecorder{
 			recorder: &recorder{},
 			reply: func(e platform.ExternalDragEvent) platform.DragOperation {
@@ -377,7 +377,7 @@ func TestGUIExternalDropCOMTarget(t *testing.T) {
 		})
 
 		h.do(func() {
-			if active := len(dropTargetSlots) - len(dropTargetFree); active != slotsBefore {
+			if active := dropTargetPool.activeCount(); active != slotsBefore {
 				t.Errorf("leaked dropTarget slots: before=%d after=%d", slotsBefore, active)
 			}
 		})
@@ -617,7 +617,7 @@ func TestGUIExternalDropMultiFormatCOMTarget(t *testing.T) {
 		t.Skip("COM IDropTarget vtable test expects 64-bit POINTL argument packing")
 	}
 	runHarness(t, func(h *harness) {
-		slotsBefore := len(dropTargetSlots) - len(dropTargetFree)
+		slotsBefore := dropTargetPool.activeCount()
 		rec := &winDragRecorder{
 			recorder: &recorder{},
 			reply: func(e platform.ExternalDragEvent) platform.DragOperation {
@@ -821,7 +821,7 @@ func TestGUIExternalDropMultiFormatCOMTarget(t *testing.T) {
 		})
 
 		h.do(func() {
-			if active := len(dropTargetSlots) - len(dropTargetFree); active != slotsBefore {
+			if active := dropTargetPool.activeCount(); active != slotsBefore {
 				t.Errorf("leaked dropTarget slots: before=%d after=%d", slotsBefore, active)
 			}
 		})

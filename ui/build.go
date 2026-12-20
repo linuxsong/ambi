@@ -87,6 +87,8 @@ type frame struct {
 	// Only bars with non-default indicators need a table entry. The build
 	// record is stable when placement makes a new version of a node.
 	tabIndicators map[*nodeBuild]tabIndicatorOptions
+	// Only bars with OnReorder populate this side table.
+	tabReorders map[*nodeBuild]*tabReorderSpec
 	// Only tables with pinned columns populate this side table for placement,
 	// dual-pass painting, culling, hit testing, and scroll reveal.
 	tablePins  map[*nodeBuild]*tablePinLayout
@@ -125,6 +127,7 @@ type frame struct {
 	verifyBuild     *verifyBuildTape
 	verifyStyles    map[string][]verifyCall
 	buildPostCommit []postCommitEvent
+	navStacks       *navStackFrame
 }
 
 // buildContext holds low-frequency, inherited build-pass context using
@@ -376,7 +379,7 @@ type builder struct {
 	reservedOverflowBuf          [2]string
 	reservedOverflowIDs          []string
 	toolbars                     []builtToolbar
-	tabReveals                   []tabReveal
+	tabsBuild                    *tabsBuildState
 	// relayout is set when list rows were built for a viewport or scroll
 	// offset that layout then changed.
 	relayout bool
@@ -578,10 +581,10 @@ func (b *builder) mountActionMeta(meta *actionMeta) {
 	}
 }
 
-func (b *builder) mountMenuItems(items []MenuItem) {
+func (b *builder) mountMenuItems(items []MenuItem, depth int) {
 	for i := range items {
 		it := &items[i]
-		if it.Separator {
+		if it.Separator || it.section {
 			continue
 		}
 		if it.group != nil {
@@ -590,9 +593,9 @@ func (b *builder) mountMenuItems(items []MenuItem) {
 			}
 			continue
 		}
-		if it.Items != nil {
+		if it.Items != nil && depth+1 < maxMenuDepth {
 			if len(it.Items) > 0 {
-				b.mountMenuItems(it.Items)
+				b.mountMenuItems(it.Items, depth+1)
 			}
 			continue
 		}
@@ -888,7 +891,13 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 	var pendingMotion *motionStage
 	var buildPostCommit []postCommitEvent
 	var ip *interPassRecord
+	tx := w.acquireFrameTx()
+	w.frameTx = tx
 	defer func() {
+		w.frameTx = nil
+		if !tx.styleCommitPending {
+			tx.reset()
+		}
 		w.interPass = nil
 		if ip != nil {
 			ip.reset()
@@ -934,7 +943,9 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 						ip = w.acquireInterPass()
 					}
 					w.interPass = ip
+					ip.suppressExternal = true
 					w.trayPanel.handleFitResize(w.fitPanelWant)
+					ip.suppressExternal = false
 					w.interPass = nil
 				}
 				if w.closed {
@@ -991,6 +1002,7 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 		return nil, err
 	}
 	f.gen = w.gen
+	tx.commitGen = f.gen
 	if len(buildPostCommit) > 0 {
 		f.buildPostCommit = buildPostCommit
 	}
@@ -998,11 +1010,12 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 		pendingMotion.apply(w)
 		pendingMotion.reset(false, false)
 	}
-	w.pruneStyleDirty(w.styleFrameSeq)
 	w.finishSuccessInterPass(ip)
 	if w.verifyIncremental {
 		w.warnAnonymousChanges(f)
 	}
+	tx.focus.clearAddedDismiss()
+	tx.styleCommitPending = true
 	return f, nil
 }
 
@@ -1117,6 +1130,9 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	}
 	// Views reached later in this pass render in it (see invalidate).
 	w.passSeq++
+	if tx := w.activeFrameTx(); tx != nil {
+		tx.passCount++
+	}
 	w.building = true
 	defer func() {
 		w.building = false
@@ -1258,6 +1274,7 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	}
 	b.measureRangeCalendars(final)
 	b.measureFormLayouts(final)
+	b.measureTabsOverflow(final)
 	if frameMetricsEnabled {
 		w.metricLap(phaseLayout)
 	}
@@ -1274,8 +1291,10 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		}
 		// Out of passes (for example lists nested in rows keep appearing):
 		// present this frame and build the remaining rows in the next one.
-		if final {
+		if final && b.relayout {
 			w.markDirty()
+		} else if final {
+			w.markFocusDirty()
 		}
 	}
 	if err := b.buildLayers(win, final); err != nil {
@@ -1304,8 +1323,15 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 	if res := b.resolveScrolls(final); res != passDone {
 		return nil, res, nil, b.buildPostCommit, nil
 	}
-	if !final && (b.relayout || b.focusMoved) {
-		return nil, passRelayout, nil, b.buildPostCommit, nil
+	if b.relayout || b.focusMoved {
+		if !final {
+			return nil, passRelayout, nil, b.buildPostCommit, nil
+		}
+		if b.relayout {
+			w.markDirty()
+		} else {
+			w.markFocusDirty()
+		}
 	}
 	if !final && w.sizeChanged(b.f.sizeWatch) {
 		// Report the sizes before painting and build again (OnSizeChange).
@@ -1331,9 +1357,10 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		}
 	}
 	w.frameNodes = b.nodes.hint()
-	if d := w.interact.dnd; d != nil && d.active && !d.external {
+	if d := w.interact.dnd; d.isActiveInternal() {
 		if src := b.f.byID.get(d.src); src != nil && !src.isHidden() {
-			b.f.dragPreview = Rect{w.interact.pointerPos.X - d.grab.X, w.interact.pointerPos.Y - d.grab.Y, src.bounds.Width, src.bounds.Height}
+			origin := d.previewOrigin(w.interact.pointerPos)
+			b.f.dragPreview = Rect{origin.X, origin.Y, src.bounds.Width, src.bounds.Height}
 		}
 	}
 	if len(b.f.hosts) > 0 {
@@ -1452,7 +1479,7 @@ func (w *windowRuntime) repaintFrame(fallback *repaintFallback) (f *frame, accep
 	}()
 	p := w.presented
 	rf := *p
-	rf.repainted, rf.exits, rf.exiting = true, nil, nil
+	rf.repainted, rf.exits, rf.exiting, rf.navStacks = true, nil, nil, nil
 	rf.indNodes, rf.indParts = nil, nil // painted again
 	rf.delayWakeAt = time.Time{}
 	rf.hasBuildStyleAnim = false
@@ -1625,13 +1652,13 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		return b.buildThemeScope(e, parent, owner, scope, ts, disabled)
 	case *AnchoredElement:
 		b.noViewReuse()
-		if parent != nil {
+		if parent != nil && !parent.isHidden() {
 			b.deferLayer(deferredLayer{el: e, anchor: parent, owner: owner, scope: scope, ts: ts, disabled: disabled})
 		}
 		return nil
 	case *DialogElement:
 		b.noViewReuse()
-		if parent != nil && !(e.style.set[0]&sDisplay != 0 && e.style.hidden) { // a hidden dialog is closed
+		if canDeferLayer(parent, &e.style) { // a hidden dialog or hidden ancestor keeps it closed
 			// Not disabled or form-locked with the element it is declared in: it is
 			// not part of that form, and a disabled modal would trap the user.
 			prevFixedTS, prevCtx := b.fixedTextScale, b.ctx
@@ -1648,7 +1675,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		return nil
 	case *PopoverElement:
 		b.noViewReuse()
-		if parent != nil && !(e.style.set[0]&sDisplay != 0 && e.style.hidden) { // a hidden popover is closed
+		if canDeferLayer(parent, &e.style) { // a hidden popover or hidden ancestor keeps it closed
 			prevFixedTS := b.fixedTextScale
 			b.fixedTextScale = ts.fixedTextScale
 			layerEl := e.layer(b, parent)
@@ -1658,7 +1685,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		return nil
 	case *SheetElement:
 		b.noViewReuse()
-		if parent != nil && e.open && !(e.style.set[0]&sDisplay != 0 && e.style.hidden) {
+		if e.open && canDeferLayer(parent, &e.style) {
 			prevFixedTS, prevCtx := b.fixedTextScale, b.ctx
 			b.fixedTextScale = ts.fixedTextScale
 			b.ctx = b.withoutFormContext()
@@ -1667,7 +1694,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 			b.fixedTextScale, b.ctx = prevFixedTS, prevCtx
 		}
 		return nil
-	case *SelectElement:
+	case selectLowerable:
 		return b.buildSelect(e, parent, owner, scope, ts, disabled)
 	case *CheckboxElement:
 		prevFixedTS := b.fixedTextScale
@@ -1688,30 +1715,9 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		}
 		return n
 	case *TabsElement:
-		b.noViewReuse()
-		prevFixedTS := b.fixedTextScale
-		b.fixedTextScale = ts.fixedTextScale
-		d, selected := e.lowerTabs(b, scope, disabled)
-		b.fixedTextScale = prevFixedTS
-		n := b.buildDiv(d, parent, owner, scope, ts, disabled)
-		if n != nil {
-			if e.tabMenu != nil {
-				n.menuOpener = menuOpenerTabList
-			}
-			if !e.indicator.hidden {
-				n.decoration = decorationTabIndicator
-				if e.indicator != (tabIndicatorOptions{}) {
-					if b.f.tabIndicators == nil {
-						b.f.tabIndicators = make(map[*nodeBuild]tabIndicatorOptions)
-					}
-					b.f.tabIndicators[n.nodeBuild] = e.indicator
-				}
-			}
-			if selected >= 0 {
-				b.tabReveals = append(b.tabReveals, tabReveal{bar: n, selected: e.selected})
-			}
-		}
-		return n
+		return b.buildTabs(e, parent, owner, scope, ts, disabled)
+	case scopedElement:
+		return b.build(e.el, parent, owner, e.scope, ts, disabled)
 	case *FieldElement:
 		prevFixedTS := b.fixedTextScale
 		b.fixedTextScale = ts.fixedTextScale
@@ -1788,6 +1794,8 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		return b.buildWebView(e, parent, owner, scope, ts, disabled)
 	case contextLowerable:
 		return b.buildContextLowerable(e, parent, owner, scope, ts, disabled)
+	case navStackLowerable:
+		return e.buildNavigationStack(b, parent, owner, scope, ts, disabled)
 	case frameLowerable:
 		return b.buildFrameLowerable(e, parent, owner, scope, ts, disabled)
 	case *ToolbarElement:
@@ -1865,15 +1873,19 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	return nil
 }
 
-func (b *builder) buildSelect(e *SelectElement, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
+func canDeferLayer(parent *node, s *Style) bool {
+	return parent != nil && !parent.isHidden() && !(s.set[0]&sDisplay != 0 && s.hidden)
+}
+
+func (b *builder) buildSelect(e selectLowerable, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
 	b.noViewReuse()
 	prevFixedTS := b.fixedTextScale
 	b.fixedTextScale = ts.fixedTextScale
-	lowered := e.lowerSelect(b, owner, scope, ts.layoutDirection)
+	lowered, value := e.lowerSelect(b, owner, scope, ts.layoutDirection, disabled)
 	b.fixedTextScale = prevFixedTS
 	n := b.buildDiv(lowered, parent, owner, scope, ts, disabled)
 	if n != nil {
-		n.value = e.current()
+		n.value = value
 	}
 	return n
 }
@@ -1907,7 +1919,7 @@ func (b *builder) buildFrameLowerable(e frameLowerable, parent *node, owner View
 	return n
 }
 
-func (b *builder) register(n *node, scope, id string) bool {
+func (b *builder) registerID(n *node, scope, id string) bool {
 	if id == "" {
 		if b.layoutAnchor != nil && n.up == b.layoutAnchor.slot {
 			b.bindKey(n, b.layerKey)
@@ -1931,6 +1943,24 @@ func (b *builder) register(n *node, scope, id string) bool {
 	}
 	b.ids[n.id] = n
 	return true
+}
+
+// register registers n's ID and clears any prior style watch for elements that
+// do not invoke registerStyleRead.
+func (b *builder) register(n *node, scope, id string) bool {
+	if !b.registerID(n, scope, id) {
+		return false
+	}
+	if n.id != "" {
+		b.w.markStyleWatchPendingClear(n.id)
+	}
+	return true
+}
+
+// registerStyleCapable registers n's ID for elements guaranteed to invoke
+// registerStyleRead before construction completes.
+func (b *builder) registerStyleCapable(n *node, scope, id string) bool {
+	return b.registerID(n, scope, id)
 }
 
 // buildStateFields describes the element state consumed by buildDiv before
@@ -2077,8 +2107,11 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 	if inMemo {
 		buildFlags |= nodeMemoBuilt
 	}
+	if d.flags&divDragIgnore != 0 {
+		buildFlags |= nodeDragIgnore
+	}
 	n := b.newNode(nodeBuild{kind: kindDiv, owner: owner, checked: -1, sourceDiv: src, buildFlags: buildFlags, sourceImage: imageAlternative, toolbarOverflowMore: isMore}, parent)
-	if !b.register(n, scope, d.id) || !b.attachRef(n, d.ref, scope) {
+	if !b.registerStyleCapable(n, scope, d.id) || !b.attachRef(n, d.ref, scope) {
 		return nil
 	}
 	b.setPrivate(n, d.private)
@@ -2365,12 +2398,10 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 			b.appendStaticToolbarOverflowButton(n, owner, n.scope, n.ts, n.disabled, staticOverflow)
 		}
 	}
-	switch n.role {
-	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
-		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+	if isLabelTextControlRole(n.role) {
 		markLabelText(n)
 	}
-	if (d.preset == divPresetSectionHeader || d.preset == divPresetListSectionHeader) &&
+	if (d.preset == divPresetSectionHeader || d.preset == divPresetListSectionHeader || d.preset == divPresetMenuSectionHeader) &&
 		len(n.children) > 0 && n.children[0].kind == kindText && n.children[0].id == "" {
 		n.children[0].labelText = true
 	}
@@ -2388,7 +2419,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 			b.mountActionCall(n.action)
 		}
 	}
-	if n.id != "" && n.tooltip != "" && b.w.tooltip == n.id {
+	if !n.isHidden() && n.id != "" && n.tooltip != "" && b.w.tooltip == n.id {
 		b.noViewReuse()
 		th := b.th
 		body := Div().PaddingX(8).PaddingY(4).Radius(th.RadiusSmall).Background(th.Text).MaxWidth(320).
@@ -2423,6 +2454,18 @@ func (b *builder) setPrivate(n *node, own bool) {
 	if p := b.f.parent(n); own || p != nil && p.private {
 		n.private = true
 		b.markPrivate()
+	}
+}
+
+// isLabelTextControlRole reports whether role marks descendant text as its label
+// rather than independent static text nodes.
+func isLabelTextControlRole(role Role) bool {
+	switch role {
+	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleGridCell, RoleColumnHeader, RoleTab,
+		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -2544,16 +2587,8 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 		optionCount = spec.n
 	}
 	if isHeader != nil {
-		beforeEnd := min(first, spec.n)
-		totalItems := 0
-		for i := range spec.n {
-			if !isHeader(i) {
-				totalItems++
-				if i < beforeEnd {
-					itemIdx++
-				}
-			}
-		}
+		totalItems, startIdx := b.syncSectionCounts(spec, min(first, spec.n))
+		itemIdx = startIdx
 		spec.itemCount = totalItems
 		if n.role == RoleListBox {
 			optionCount = totalItems
@@ -2579,11 +2614,75 @@ func (b *builder) buildListRows(n, content *node, st *elemState, owner View, ts 
 	}
 }
 
+// syncSectionCounts computes total non-header items and the starting ordinal
+// at beforeEnd, caching prefix counts when spec provides a popup sectionCache.
+func (b *builder) syncSectionCounts(spec *listSpec, beforeEnd int) (totalItems, startIdx int) {
+	if pm, ok := spec.model.(precomputedSectionModel); ok {
+		if total, prefix := pm.sectionCounts(); len(prefix) == spec.n+1 {
+			return total, int(prefix[beforeEnd])
+		}
+	}
+	if spec.popup != nil && spec.popup.sectionCache != nil {
+		cache := spec.popup.sectionCache
+		var notifier *ModelNotifier
+		if om, ok := spec.model.(observableListModel); ok {
+			notifier = om.modelNotifier()
+		}
+		if cache.matches(spec.popup.cacheOwner, spec.n, notifier) {
+			return cache.itemCount, int(cache.prefix[beforeEnd])
+		}
+		if cap(cache.prefix) < spec.n+1 {
+			cache.prefix = make([]int32, spec.n+1)
+		} else {
+			cache.prefix = cache.prefix[:spec.n+1]
+		}
+		count := 0
+		for i := range spec.n {
+			cache.prefix[i] = int32(count)
+			if !spec.isHeader(i) {
+				count++
+			}
+		}
+		cache.prefix[spec.n] = int32(count)
+		cache.itemCount = count
+		cache.n = spec.n
+		cache.owner = spec.popup.cacheOwner
+		cache.notifier = notifier
+		if notifier != nil {
+			cache.structVer = notifier.structVer
+			cache.keyChangeVer = notifier.keyChangeVer
+		} else {
+			cache.structVer, cache.keyChangeVer = 0, 0
+		}
+		cache.valid = true
+		return count, int(cache.prefix[beforeEnd])
+	}
+	for i := range spec.n {
+		if !spec.isHeader(i) {
+			totalItems++
+			if i < beforeEnd {
+				startIdx++
+			}
+		}
+	}
+	return totalItems, startIdx
+}
+
 // focusedCollectionRow returns the row index holding the window's focused
-// control inside this collection, or -1 when focus is absent or elsewhere.
+// control inside this collection, or the highlighted active row of an owned
+// popup listbox, or -1 when focus is absent or elsewhere.
 func (b *builder) focusedCollectionRow(n *node, spec *listSpec) int {
 	focus := b.w.focus
-	if focus == "" || n.id == "" || len(focus) <= len(n.id)+1 ||
+	if focus == "" || n.id == "" {
+		return -1
+	}
+	if activeRow, explicit := spec.activeDescendantRow(); explicit {
+		if ownerID := spec.popupOwnerID(); ownerID != "" && focus == ownerID && activeRow >= 0 && activeRow < spec.n {
+			return activeRow
+		}
+		return -1
+	}
+	if len(focus) <= len(n.id)+1 ||
 		focus[len(n.id)] != '/' || !strings.HasPrefix(focus, n.id) {
 		return -1
 	}
@@ -2600,70 +2699,22 @@ func (b *builder) focusedCollectionRow(n *node, spec *listSpec) int {
 			hint = row.attrs.index
 		}
 	}
-	return spec.indexOf(rest, hint)
+	return spec.indexOf(spec.keyFromRowID(rest), hint)
 }
 
 func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl listFlow, cx *Cx, spec *listSpec, i, setIdx, optionCount int, pinned bool) {
 	key := spec.key(i)
-	prevScope := b.enterLocalSub(outputListRow, "list", n.id, key)
+	rowID := spec.rowNodeID(i, key)
+	prevScope := b.enterLocalSub(outputListRow, "list", n.id, rowID)
 	defer b.restoreOutputScope(prevScope)
-	el := verifyValue(b.w, "List row:"+n.id+":"+key, func() Element { return spec.row(cx, i) })
+	el := verifyValue(b.w, "List row:"+n.id+":"+rowID, func() Element { return spec.row(cx, i) })
 	header := spec.isHeader != nil && spec.isHeader(i)
+	rowDisabled := !header && spec.isRowDisabled(i)
 	var row *DivElement
 	if header {
-		row = Div().ID(key).Column().Absolute().Left(0).Right(0).JustifyContent(Center)
-		if d, ok := el.(*DivElement); ok && (d.preset == divPresetSectionHeader || d.id == "" && (d.role == RoleHeading || d.role == RoleNone && d.headingLevel() > 0)) {
-			inner := *d
-			if inner.preset == divPresetSectionHeader {
-				inner.preset = divPresetListSectionHeader
-			}
-			if inner.id == "" && !inner.modal && (inner.role == RoleHeading || inner.role == RoleNone) {
-				row.Role(RoleHeading)
-				row.private = inner.private
-				row.disabled = inner.disabled
-				if inner.style.set[0]&sDisplay != 0 && inner.style.hidden {
-					row.Hidden(true)
-				}
-				if inner.style.set[0]&sOpacity != 0 && inner.style.opacity <= 0 {
-					row.Opacity(0)
-				}
-				if inner.sem != nil && inner.sem.exposure == semanticHidden {
-					row.attrs().exposure = semanticHidden
-				}
-				if inner.hasLabel {
-					row.Label(inner.label)
-				}
-				if inner.sem != nil && (inner.sem.headingLevel != 0 || inner.sem.live != semanticLiveUnset || inner.sem.liveAtomic) {
-					own := inner.ownAttrs()
-					dst := row.attrs()
-					if own.headingLevel != 0 {
-						dst.headingLevel = own.headingLevel
-						own.headingLevel = 0
-					}
-					if own.live != semanticLiveUnset {
-						dst.live = own.live
-						own.live = semanticLiveUnset
-					}
-					if own.liveAtomic {
-						dst.liveAtomic = true
-						own.liveAtomic = false
-					}
-				}
-				inner.role = RoleNone
-			} else if inner.id != "" {
-				row.Role(RoleHeading)
-			}
-			row.Child(&inner)
-		} else {
-			row.Role(RoleHeading).Child(el)
-		}
-		row.attrs().index = i
+		row = buildListHeaderRow(rowID, i, el)
 	} else {
-		rowRole := RoleRow
-		if n.role == RoleListBox {
-			rowRole = RoleOption
-		}
-		row = Div().ID(key).Column().Absolute().Left(0).Right(0).Role(rowRole).Child(el)
+		row = b.buildListItemRow(n, rowID, key, i, setIdx, optionCount, rowDisabled, spec, el)
 	}
 	if fl.reverse {
 		row.Bottom(spec.rowTop(i))
@@ -2683,73 +2734,150 @@ func (b *builder) buildListRow(n, content *node, owner View, ts textStyle, fl li
 	if spec.rows == nil {
 		row.Height(spec.rowH)
 	}
-	if !header {
-		selected := i == spec.selected
-		if m := spec.multi; m != nil {
-			selected = m.s.Has(key)
-			if key == m.s.cursor {
-				spec.cursorRow, m.hint = i, i
-			}
-		}
-		if spec.selectable || spec.selected >= 0 {
-			row.Selected(selected)
-			if selected {
-				row.Background(b.th.Selection)
-			}
-		}
-		a := row.attrs()
-		a.row, a.index, a.selectable, a.multi = true, i, spec.selectable, spec.multi != nil
-		if spec.isHeader != nil {
-			if setIdx < 0 {
-				setIdx = spec.itemIndex(i)
-			}
-			a.hasSetIndex, a.setIndex = true, setIdx
-		}
-		if optionCount >= 0 {
-			a.hasSetCount, a.setCount = true, optionCount
-		}
-		if spec.selectable || spec.activate != nil || spec.tree != nil && spec.tree.expand != nil {
-			a.collection = spec // an inert row can be shared across frames
-		}
-		if t := spec.tree; t != nil {
-			r := t.rows[i]
-			row.role, a.level = RoleTreeItem, r.level
-			if r.branch {
-				row.Expanded(r.open)
-				a.expandable = t.expand != nil
-			}
-		}
-		if spec.selectable || spec.activate != nil {
-			if spec.selectable && !selected {
-				hoverBg := b.th.SurfaceHover
-				row.HoverStyle(func(s *Style) { s.Background(hoverBg) })
-			}
-			row.selectRow = spec.selectable
-			row.OnClick(func(cx *Cx) {
-				if !spec.popupMode {
-					cx.Focus(spec.id)
-				}
-				s := spec.liveInput()
-				if at := s.indexOf(key, i); at >= 0 && !s.isHeaderRow(at) {
-					s.click(cx, at)
-				}
-			})
-			if spec.activate != nil {
-				row.OnDoubleClick(func(cx *Cx) {
-					s := spec.liveInput()
-					if at := s.indexOf(key, i); at >= 0 && !s.isHeaderRow(at) {
-						s.activate(cx, at)
-					}
-				})
-			}
-		}
-	}
-	if rn := b.build(row, content, owner, n.scope, ts, n.disabled); rn != nil {
+	if rn := b.build(row, content, owner, n.scope, ts, n.disabled || rowDisabled); rn != nil {
 		content.children = append(content.children, rn)
 		if spec.rows != nil {
 			spec.built = append(spec.built, builtRow{i: i, c: len(content.children) - 1, key: key})
 		}
 	}
+}
+
+func buildListHeaderRow(rowID string, i int, el Element) *DivElement {
+	row := Div().ID(rowID).Column().Absolute().Left(0).Right(0).JustifyContent(Center)
+	if d, ok := el.(*DivElement); ok && (d.preset == divPresetSectionHeader || d.id == "" && (d.role == RoleHeading || d.role == RoleNone && d.headingLevel() > 0)) {
+		inner := *d
+		if inner.preset == divPresetSectionHeader {
+			inner.preset = divPresetListSectionHeader
+		}
+		if inner.id == "" && !inner.modal && (inner.role == RoleHeading || inner.role == RoleNone) {
+			copyListHeaderSemantics(row, &inner)
+		} else if inner.id != "" {
+			row.Role(RoleHeading)
+		}
+		row.Child(&inner)
+	} else {
+		row.Role(RoleHeading).Child(el)
+	}
+	row.attrs().index = i
+	return row
+}
+
+func copyListHeaderSemantics(row, inner *DivElement) {
+	row.Role(RoleHeading)
+	row.presentational = inner.presentational
+	row.private = inner.private
+	row.disabled = inner.disabled
+	if inner.style.set[0]&sDisplay != 0 && inner.style.hidden {
+		row.Hidden(true)
+	}
+	if inner.style.set[0]&sOpacity != 0 && inner.style.opacity <= 0 {
+		row.Opacity(0)
+	}
+	if inner.sem != nil && inner.sem.exposure == semanticHidden {
+		row.attrs().exposure = semanticHidden
+	}
+	if inner.hasLabel {
+		row.Label(inner.label)
+	}
+	if inner.sem != nil && (inner.sem.headingLevel != 0 || inner.sem.live != semanticLiveUnset || inner.sem.liveAtomic) {
+		own := inner.ownAttrs()
+		dst := row.attrs()
+		if own.headingLevel != 0 {
+			dst.headingLevel = own.headingLevel
+			own.headingLevel = 0
+		}
+		if own.live != semanticLiveUnset {
+			dst.live = own.live
+			own.live = semanticLiveUnset
+		}
+		if own.liveAtomic {
+			dst.liveAtomic = true
+			own.liveAtomic = false
+		}
+	}
+	inner.role = RoleNone
+}
+
+func (b *builder) buildListItemRow(n *node, rowID, key string, i, setIdx, optionCount int, rowDisabled bool, spec *listSpec, el Element) *DivElement {
+	rowRole := RoleRow
+	if n.role == RoleListBox {
+		rowRole = RoleOption
+	}
+	row := Div().ID(rowID).Column().Absolute().Left(0).Right(0).Role(rowRole).Child(el)
+	if spec.popup != nil && spec.popup.rowLabel != nil {
+		row.Label(spec.popup.rowLabel(i))
+	}
+	if d, ok := el.(*DivElement); ok && d.presentational {
+		// Keep presentational content outside the semantic tree while letting
+		// row.Label supply the option's accessible name.
+		row.presentational = true
+	}
+	selected := i == spec.selected
+	if m := spec.multi; m != nil {
+		selected = m.s.Has(key)
+		if key == m.s.cursor {
+			spec.cursorRow, m.hint = i, i
+		}
+	}
+	customStyle := spec.popup != nil && spec.popup.customRowStyle
+	if spec.selectable || spec.selected >= 0 {
+		row.Selected(selected)
+		if selected && !customStyle {
+			row.Background(b.th.Selection)
+		}
+	}
+	if rowDisabled {
+		row.disabled = true
+	}
+	a := row.attrs()
+	a.row, a.index, a.selectable, a.multi = true, i, spec.selectable, spec.multi != nil
+	if spec.isHeader != nil {
+		if setIdx < 0 {
+			setIdx = spec.itemIndex(i)
+		}
+		a.hasSetIndex, a.setIndex = true, setIdx
+	}
+	if optionCount >= 0 {
+		a.hasSetCount, a.setCount = true, optionCount
+	}
+	if spec.selectable || spec.activate != nil || spec.tree != nil && spec.tree.expand != nil {
+		a.collection = spec // an inert row can be shared across frames
+	}
+	if t := spec.tree; t != nil {
+		applyTreeRowSemantics(row, a, t, i)
+	}
+	if rowDisabled {
+		return row
+	}
+	if spec.selectable || spec.activate != nil {
+		if spec.selectable {
+			highlighted := customStyle && spec.popup.hasActiveRow && i == spec.popup.activeRow
+			if highlighted {
+				row.Background(b.th.SurfaceHover)
+			} else if customStyle || !selected {
+				hoverBg := b.th.SurfaceHover
+				row.HoverStyle(func(s *Style) { s.Background(hoverBg) })
+			}
+		}
+		row.selectRow = spec.selectable
+		row.OnClick(func(cx *Cx) {
+			if !spec.popupMode {
+				cx.Focus(spec.id)
+			}
+			s := spec.liveInput()
+			at := s.indexOf(key, i)
+			if !s.isSelectableRow(at) {
+				return
+			}
+			if s.popup != nil && s.popup.onSelect != nil {
+				s.commitRowSelect(cx, at, true)
+				return
+			}
+			s.click(cx, at)
+		})
+	}
+	attachListRowDoubleClick(row, spec, key, i)
+	return row
 }
 
 func (b *builder) buildText(e *TextElement, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
@@ -2758,7 +2886,7 @@ func (b *builder) buildText(e *TextElement, parent *node, owner View, scope stri
 
 func (b *builder) buildTextWith(e *TextElement, text string, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
 	n := b.newNode(nodeBuild{kind: kindText, owner: owner, checked: -1, text: text, spans: e.spans, disabled: disabled}, parent)
-	if !b.register(n, scope, e.id) || !b.attachRef(n, e.ref, scope) {
+	if !b.registerStyleCapable(n, scope, e.id) || !b.attachRef(n, e.ref, scope) {
 		return nil
 	}
 	b.setPrivate(n, e.private)
@@ -3051,17 +3179,17 @@ type fieldLeaf struct {
 // ancestor's hidden layout runs. Gate both the leaf and its signature.
 func (n *node) needsEditorRowMeasurement() bool {
 	tf := n.tf
-	return !n.hidden && tf.multiline && tf.editor != nil && tf.editor.maxRows > max(1, tf.rows)
+	return !n.hidden && tf.multiline && tf.maxRows > max(1, tf.rows) && n.style.height.kind != lenPx
 }
 
 func (b *builder) fieldLeaf(n *node) layout.Leaf {
 	l := &fieldLeaf{fonts: b.fonts, ts: n.ts, multiline: n.tf.multiline, rows: n.tf.rows, scale: b.scale, textScale: b.effectiveTextScale()}
 	if n.needsEditorRowMeasurement() {
-		ed := &editorRowMeasurement{value: b.w.resolvedFieldText(n), maxRows: n.tf.editor.maxRows}
+		ed := &editorRowMeasurement{value: b.w.resolvedFieldText(n), maxRows: n.tf.maxRows}
 		if ed.value != "" {
 			ed.cache, ed.edit = b.areaLayoutCache(n), b.areaEdit(n)
-			if fn := n.tf.editor.decorations; fn != nil {
-				w, id := b.w, n.id
+			if n.tf.editor != nil && n.tf.editor.decorations != nil {
+				w, id, fn := b.w, n.id, n.tf.editor.decorations
 				ed.decorations = func(value string) []Decoration {
 					return w.decorationsFor(id, value, fn)
 				}
@@ -3113,7 +3241,7 @@ func (l *fieldLeaf) Measure(known layout.Size[float32], avail layout.Size[layout
 		_, lh := effectiveLineHeight(l.fonts, st, opt.LineHeight)
 		w = 240
 		rows := max(1, l.rows)
-		if l.editor != nil {
+		if l.editor != nil && nan(known.Height) {
 			rows = l.editorRows(rows, known, avail, w)
 		}
 		h = float32(rows) * lh / l.scale
@@ -3201,7 +3329,16 @@ func (b *builder) placeNodeWithPin(n *node, origin Point, zoom float32, clip Rec
 		st := b.state(n.id)
 		b.saveOwnedScroll(n.id, st)
 		built := st.scroll.Y
-		g := b.scrollGeometry(n, l, st.scroll, st.lastMaxY)
+		scrollIn, lastMaxY := st.scroll, st.lastMaxY
+		navRestore := false
+		if want, ok := b.f.navScrollRestore(n.id); ok && !b.ownsScroll(n.id) {
+			scrollIn, lastMaxY = want.scroll, want.lastMaxY
+			navRestore = true
+		}
+		g := b.scrollGeometry(n, l, scrollIn, lastMaxY)
+		if navRestore {
+			b.w.saveScroll(n.id, st)
+		}
 		n.contentSize, n.scrollMax, n.scrollMin = g.content, g.max, g.min
 		if st.scroll.X != 0 && b.resetHorizontalScroll(n) {
 			b.w.saveScroll(n.id, st)

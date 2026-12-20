@@ -53,6 +53,9 @@ type app struct {
 	// filePanels tracks the currently open NSOpenPanel / NSSavePanel keyed
 	// by owning NSWindow ID (0 for application-wide unowned panels).
 	filePanels map[objc.ID]*filePanelSlot
+	// webDataClears tracks in-flight ClearWebsiteData requests so every
+	// non-nil done callback settles exactly once, including across shutdown.
+	webDataClears map[*webDataClearRequest]struct{}
 
 	// appearanceChanged is the WatchAppearance function.
 	appearanceChanged   func()
@@ -67,6 +70,9 @@ type app struct {
 	// localeChanged is the WatchLocale function.
 	localeChanged   func()
 	observingLocale bool
+	// displaysChanged is the WatchDisplays function.
+	displaysChanged   func()
+	observingDisplays bool
 	// scrollbarPreferenceChanged is subscribed on the main thread.
 	scrollbarPreferenceChanged func()
 
@@ -104,6 +110,7 @@ var (
 
 var _ platform.Platform = (*app)(nil)
 var _ platform.SystemPreferencesSource = (*app)(nil)
+var _ platform.DisplayManager = (*app)(nil)
 var _ platform.IdentityPlatform = (*app)(nil)
 var _ platform.ActivationPlatform = (*app)(nil)
 var _ platform.Launcher = (*app)(nil)
@@ -112,6 +119,7 @@ var _ platform.ShareTarget = (*app)(nil)
 var _ platform.ProcessNamePlatform = (*app)(nil)
 var _ platform.ApplicationMenuHost = (*app)(nil)
 var _ platform.ShutdownSafety = (*app)(nil)
+var _ platform.ShutdownCoordinator = (*app)(nil)
 var _ platform.SingleItemPostQueue = (*app)(nil)
 
 // SingleItemPostQueue implements platform.SingleItemPostQueue.
@@ -211,6 +219,7 @@ func (a *app) Run(ready func()) error {
 	defer func() { a.running = false }()
 	defer a.WatchScrollbarPreference(nil)
 	defer a.WatchSystemPreferences(nil)
+	defer a.WatchDisplays(nil)
 	if a.launched {
 		// A second Run does not finish launching again; deliver ready from
 		// the loop instead.
@@ -366,6 +375,7 @@ func (a *app) FlushPendingDestroys() {
 func (a *app) shutdown() {
 	a.shuttingDown = true
 	a.cancelAllFilePanels()
+	a.cancelAllWebDataClears()
 	for _, t := range slices.Clone(a.trays) {
 		if t != nil {
 			t.Close()

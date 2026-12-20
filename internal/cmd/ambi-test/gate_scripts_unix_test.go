@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -73,16 +74,34 @@ fi
 func TestMacGUIScript(t *testing.T) {
 	dir := t.TempDir()
 	bin := writeScript(t, dir, "native", `if [ "$1" = "-test.list" ]; then echo TestGUIAccessKitSmoke; fi
+if [ "$1" = "-test.run" ] || [ "$2" = "-test.run" ]; then
+  echo "test-run" >> "$CALL_LOG"
+fi
 if [ "$MODE" = "$1" ] || [ "$MODE" = "$2" ]; then
   echo "panic: unexpected" >&2
   exit 2
 fi
 `)
-	writeScript(t, dir, "go", `if [ "$2" = "-c" ]; then
+	writeScript(t, dir, "go", `if [ "$1" = "run" ]; then
+  if [ "$MODE" = "accesskit-missing" ]; then
+    exit 1
+  fi
+  exit 0
+elif [ "$2" = "-c" ]; then
   cp "$NATIVE" "$4"
+elif [ "$2" = "-tags" ] && [ "$3" = "ambi_metrics" ]; then
+  echo "ambi_metrics" >> "$CALL_LOG"
+  if [ "$MODE" = "ambi-metrics-fail" ]; then
+    echo "panic: ambi_metrics test crashed" >&2
+    exit 2
+  fi
 elif [ "$4" = "./e2e/" ]; then
+  if [ "${AMBI_ACCESSKIT:-}" = "0" ]; then
+    echo "unexpected AMBI_ACCESSKIT=0 for ./e2e/" >&2
+    exit 1
+  fi
   case "$MODE" in
-    pass)
+    pass|accesskit-missing|ambi-metrics-fail)
       echo "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)"
       echo "    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)"
       ;;
@@ -98,22 +117,50 @@ elif [ "$4" = "./e2e/" ]; then
       ;;
     onnextframe-missing)
       echo "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)"
-      echo "--- PASS: TestOnNextFrameInWindow (0.01s)"
+      echo "    --- PASS: TestOnNextFrameInWindow (0.01s)"
       ;;
   esac
 fi
 `)
 	for _, tc := range []struct {
-		mode string
-		want int
+		mode            string
+		want            int
+		omitAccessKit   bool
+		wantTestRun     bool
+		wantAmbiMetrics bool
 	}{
-		{"pass", 0}, {"idle", 2},
-		{"onnextframe-skip", 2}, {"onnextframe-missing", 1},
-		{"-test.list", 1}, {"-test.skip", 1}, {"-test.run", 1},
+		{mode: "pass", want: 0, wantTestRun: true, wantAmbiMetrics: true},
+		{mode: "accesskit-missing", want: 2, omitAccessKit: true, wantTestRun: false, wantAmbiMetrics: false},
+		{mode: "ambi-metrics-fail", want: 1, wantTestRun: true, wantAmbiMetrics: true},
+		{mode: "idle", want: 2, wantTestRun: true, wantAmbiMetrics: true},
+		{mode: "onnextframe-skip", want: 2, wantTestRun: true, wantAmbiMetrics: true},
+		{mode: "onnextframe-missing", want: 1, wantTestRun: true, wantAmbiMetrics: true},
+		{mode: "-test.list", want: 1},
+		{mode: "-test.skip", want: 1},
+		{mode: "-test.run", want: 1, wantTestRun: true},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
-			runGateScript(t, dir, "mac-gui-check.sh", tc.want,
-				"AMBI_WGPU_LIB="+bin, "AMBI_ACCESSKIT_LIB="+bin, "NATIVE="+bin, "MODE="+tc.mode)
+			callLog := filepath.Join(t.TempDir(), "calls.log")
+			env := []string{
+				"AMBI_WGPU_LIB=" + bin,
+				"NATIVE=" + bin,
+				"MODE=" + tc.mode,
+				"CALL_LOG=" + callLog,
+			}
+			if tc.omitAccessKit {
+				env = append(env, "AMBI_AUTO_FETCH=")
+			} else {
+				env = append(env, "AMBI_ACCESSKIT_LIB="+bin)
+			}
+			runGateScript(t, dir, "mac-gui-check.sh", tc.want, env...)
+			raw, _ := os.ReadFile(callLog)
+			calls := string(raw)
+			if got := strings.Contains(calls, "test-run"); got != tc.wantTestRun {
+				t.Fatalf("mode=%s test-run invoked=%v, want %v (calls=%q)", tc.mode, got, tc.wantTestRun, calls)
+			}
+			if got := strings.Contains(calls, "ambi_metrics"); got != tc.wantAmbiMetrics {
+				t.Fatalf("mode=%s ambi_metrics invoked=%v, want %v (calls=%q)", tc.mode, got, tc.wantAmbiMetrics, calls)
+			}
 		})
 	}
 }

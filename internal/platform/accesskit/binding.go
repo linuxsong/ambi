@@ -158,9 +158,10 @@ func (p *procedures) makeUpdate(update treeUpdate, scale float64) uintptr {
 
 func (p *procedures) makeNode(n node) uintptr {
 	published := n.role
-	// The pinned macOS adapter lacks AXRows. Keep table semantics in the
-	// mapper so actions, coordinates and row focus survive this workaround.
-	if runtime.GOOS == "darwin" && published == roleTable {
+	// The pinned macOS adapter lacks AXRows on both Table and TreeGrid (which
+	// it exports as AXTable). Keep collection semantics in the mapper so
+	// actions, coordinates and row focus survive this workaround.
+	if runtime.GOOS == "darwin" && isTableCollectionRole(published) {
 		published = roleGroup
 	}
 	// The macOS adapter only enumerates selected items for a list box and

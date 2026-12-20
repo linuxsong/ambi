@@ -714,8 +714,10 @@ func TestInternalDraftControlsInObservedView(t *testing.T) {
 			num.Set(10)
 			v := &obsViewFunc{viewFunc: viewFunc{fn: func(cx *Cx) Element {
 				return Div().ID("root").Column().Child(
-					Select("fruit", []string{"Apple", "Blueberry", "Cherry"}, sel.Get(cx)).
-						Searchable().Width(180).OnChange(func(_ *Cx, i int) { sel.Set(i) }),
+					SelectStrings("fruit", []string{"Apple", "Blueberry", "Cherry"}).SelectedKey([]string{"Apple", "Blueberry", "Cherry"}[sel.Get(cx)]).
+						Searchable().Width(180).OnSelect(func(_ *Cx, _ string, item string) {
+						sel.Set(slices.Index([]string{"Apple", "Blueberry", "Cherry"}, item))
+					}),
 					NumberField("qty", num.Get(cx)).Min(0).Max(100).Precision(1).
 						OnChange(func(_ *Cx, f float64) { num.Set(f) }),
 				)
@@ -725,8 +727,9 @@ func TestInternalDraftControlsInObservedView(t *testing.T) {
 			h.Focus("root/fruit")
 			must(t, h.Press("enter"))
 			h.Type("er")
-			if h.Find("root/fruit/search").Value != "er" || h.Find("root/fruit/options/opt0") != nil {
-				t.Fatalf("Observed Select search draft swallowed: %+v", h.Find("root/fruit/search"))
+			optsNode := h.Find("root/fruit/options")
+			if h.Find("root/fruit/search").Value != "er" || optsNode == nil || len(optsNode.Children) != 2 || optsNode.Children[0].Label != "Blueberry" {
+				t.Fatalf("Observed Select search draft swallowed: %+v / %+v", h.Find("root/fruit/search"), optsNode)
 			}
 			must(t, h.Press("enter"))
 			if sel.value != 1 {

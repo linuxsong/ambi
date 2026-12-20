@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"unicode/utf8"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // completionID identifies one request, even if the editor is remounted
@@ -315,14 +317,14 @@ func (w *windowRuntime) selectCompletion(n *node, c *completionState, key KeyNam
 
 // editorKey handles a key in a focused Editor: the open list's keys, the
 // completion shortcut, the editor's OnKeyDown, then its editing keys.
-func (w *windowRuntime) editorKey(n *node, e KeyEvent) bool {
+func (w *windowRuntime) editorKey(n *node, e KeyEvent, cmd platform.EditCommand) bool {
 	ed := w.fieldEdit(n)
 	if ed == nil {
 		return false
 	}
 	spec := n.tf.editor
 	c := &ed.cmp
-	if c.open && e.Mods == 0 {
+	if c.open && !n.tf.readOnly && e.Mods == 0 {
 		switch e.Key {
 		case "down", "up", "pagedown", "pageup":
 			if !c.stale {
@@ -335,7 +337,7 @@ func (w *windowRuntime) editorKey(n *node, e KeyEvent) bool {
 			}
 		}
 	}
-	if e.Key == "space" && e.Mods == ModCtrl {
+	if !n.tf.readOnly && e.Key == "space" && e.Mods == ModCtrl {
 		w.requestCompletion(n, ed, TriggerExplicit)
 		return true
 	}
@@ -349,6 +351,9 @@ func (w *windowRuntime) editorKey(n *node, e KeyEvent) bool {
 			w.submitField(n)
 			return true
 		case ModShift:
+			if n.tf.readOnly {
+				return false
+			}
 			ed.record(editTyping)
 			ed.insert("\n")
 			w.closeCompletion(n, ed)
@@ -356,7 +361,7 @@ func (w *windowRuntime) editorKey(n *node, e KeyEvent) bool {
 			return true
 		}
 	}
-	return w.editKey(n, e)
+	return w.editKey(n, e, cmd)
 }
 
 // completionLayer adds the open completion list of a focused editor to the

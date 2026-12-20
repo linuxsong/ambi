@@ -798,7 +798,7 @@ func TestCardSurfaceElevationInteractiveAndClick(t *testing.T) {
 
 func TestFormReadOnlyAllInputControlsSemanticsAndAX(t *testing.T) {
 	readOnly := false
-	selIdx := 0
+	selKey := "One"
 	chkVal := true
 	swVal := false
 	radVal := 0
@@ -810,7 +810,7 @@ func TestFormReadOnlyAllInputControlsSemanticsAndAX(t *testing.T) {
 	root := newView(func(cx *Cx) Element {
 		return Div().ID("root").Column().Gap(6).Child(
 			Form("f").Label("Prefs").ReadOnly(readOnly).Child(
-				Select("sel", []string{"One", "Two"}, selIdx).OnChange(func(_ *Cx, i int) { selIdx = i }),
+				SelectStrings("sel", []string{"One", "Two"}).SelectedKey(selKey).OnSelect(func(_ *Cx, k, _ string) { selKey = k }),
 				Checkbox("chk", chkVal).Text("Accept").OnToggle(func(_ *Cx, v bool) { chkVal = v }),
 				Checkbox("sw", swVal).Switch().Text("Notify").OnToggle(func(_ *Cx, v bool) { swVal = v }),
 				RadioGroup("rg", radVal).Label("Tier").OnSelect(func(_ *Cx, v int) { radVal = v }).Child(
@@ -839,14 +839,14 @@ func TestFormReadOnlyAllInputControlsSemanticsAndAX(t *testing.T) {
 	// Open Select dropdown first, then switch Form to ReadOnly(true): open dropdown closes.
 	must(t, h.Click("root/f/sel"))
 	noErrors(t, h)
-	if presentedNode(h, "root/f/sel/options/opt0") == nil {
+	if presentedNode(h, "root/f/sel/options/o0") == nil {
 		t.Fatal("Select dropdown did not open before ReadOnly")
 	}
 
 	update(h, root, func() { readOnly = true })
 	noErrors(t, h)
 
-	if presentedNode(h, "root/f/sel/options/opt0") != nil {
+	if presentedNode(h, "root/f/sel/options/o0") != nil {
 		t.Fatal("ReadOnly Select kept option popup open")
 	}
 
@@ -891,9 +891,9 @@ func TestFormReadOnlyAllInputControlsSemanticsAndAX(t *testing.T) {
 		(*platformHandler)(h.w).AXAction("root/f/rs/start", "increment")
 		(*platformHandler)(h.w).AXAction("root/f/rs/end", "decrement")
 	})
-	if selIdx != 0 || !chkVal || swVal || radVal != 0 || segVal != "a" || len(segMulti) != 1 || sldVal != 40 || rsStart != 20 || rsEnd != 80 {
-		t.Fatalf("ReadOnly Form mutated state: sel=%d chk=%v sw=%v rad=%d seg=%q segm=%v sld=%g rs=[%g,%g]",
-			selIdx, chkVal, swVal, radVal, segVal, segMulti, sldVal, rsStart, rsEnd)
+	if selKey != "One" || !chkVal || swVal || radVal != 0 || segVal != "a" || len(segMulti) != 1 || sldVal != 40 || rsStart != 20 || rsEnd != 80 {
+		t.Fatalf("ReadOnly Form mutated state: sel=%q chk=%v sw=%v rad=%d seg=%q segm=%v sld=%g rs=[%g,%g]",
+			selKey, chkVal, swVal, radVal, segVal, segMulti, sldVal, rsStart, rsEnd)
 	}
 
 	// Semantics & AccessKit AXNode checks: ReadOnly=true, no set_value / Options on Select, slider keeps Min/Max.

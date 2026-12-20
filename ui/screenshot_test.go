@@ -195,7 +195,7 @@ func TestScreenshotIcons(t *testing.T) {
 		return Div().Column().Child(row).
 			Child(Div().Row().Gap(12).Padding(8).
 				Child(Checkbox("c", true).Label("Done")).
-				Child(Select("s", []string{"One", "Two"}, 0).Width(120)))
+				Child(SelectStrings("s", []string{"One", "Two"}).SelectedKey("One").Width(120)))
 	})
 	h := NewHeadless(v, HeadlessOptions{Width: 260, Height: 80, Scale: 2})
 	defer h.Close()

@@ -555,8 +555,8 @@ type PresentationFrame interface {
 
 // PresentationFeedback reports when the compositor showed a submitted frame
 // (ADR-080). Platforms deliver it on the UI thread through
-// PresentationHandler. In ADR-080 stage 1 only the ambi_metrics build wires
-// it, for frames.csv; elsewhere SurfaceTarget.Binder is nil.
+// PresentationHandler in default builds as well as ambi_metrics builds so the
+// frame scheduler can track presentation latency and backlog recovery.
 //
 // Per platform (ADR-080 section 7):
 //   - macOS: the AmbiMetalLayer drawable's addPresentedHandler:
@@ -832,6 +832,21 @@ type ShutdownSafety interface {
 	MarkRenderThreadAbandoned()
 }
 
+// ShutdownCoordinator is an optional Platform capability that coordinates
+// application shutdown with native teardown.
+//
+// SetShutdownHook registers a callback run once on the UI thread after the
+// native event loop stops and before platform teardown discards the Post queue
+// or releases native connections.
+//
+// FlushPendingDestroys synchronously finalizes closed windows whose
+// DeferredDestroy holds have already been released, or schedules reclamation
+// when called inside an active native event-loop callback.
+type ShutdownCoordinator interface {
+	SetShutdownHook(fn func())
+	FlushPendingDestroys()
+}
+
 // FatalMessageBox is optionally implemented by a Platform that can show a
 // blocking native error dialog without using the GPU (for example when GPU
 // initialization fails or the graphics device is unrecoverably lost).
@@ -1081,6 +1096,28 @@ const (
 	ScrollMomentumEnd                    // inertial scrolling stopped
 )
 
+// EditCommand identifies a platform text-editing command delivered alongside
+// a key event (for example Cocoa doCommandBySelector: Emacs bindings) without
+// overloading physical shortcut chords.
+type EditCommand uint8
+
+const (
+	EditCommandNone EditCommand = iota
+	EditCommandParagraphStart
+	EditCommandParagraphStartSelect
+	EditCommandParagraphEnd
+	EditCommandParagraphEndSelect
+	EditCommandKillToParagraphEnd
+	EditCommandYank
+	EditCommandTranspose
+	EditCommandOpenLine
+	EditCommandCenterSelection
+	EditCommandPageUpMove
+	EditCommandPageUpSelect
+	EditCommandPageDownMove
+	EditCommandPageDownSelect
+)
+
 // KeyEvent uses normalized key names: "a".."z", "0".."9", punctuation as the
 // unshifted character, and "enter", "escape", "tab", "backspace", "delete",
 // "insert", "space", "left", "right", "up", "down", "home", "end", "pageup",
@@ -1099,6 +1136,7 @@ type KeyEvent struct {
 	Repeat             bool
 	TextInputCandidate bool
 	Time               time.Time // native event time; zero when unknown (see MeasureInputTime)
+	Command            EditCommand
 }
 
 // TextInputFocusHandler checks the live IME target between frames. Focus can

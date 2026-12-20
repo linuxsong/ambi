@@ -6,31 +6,63 @@ import (
 	"strings"
 )
 
-var errGridItemGone = errors.New("grid cell is no longer in the model")
+var (
+	errGridItemGone           = errors.New("grid cell is no longer in the model")
+	errCollectionItemDisabled = errors.New("collection item is disabled")
+)
 
-// collectionItemKey extracts the item's stable key from a built item node ID.
-func (n *node) collectionItemKey(s *listSpec) string {
-	if s != nil && s.id != "" && len(n.id) > len(s.id)+1 && n.id[len(s.id)] == '/' && strings.HasPrefix(n.id, s.id) {
-		return n.id[len(s.id)+1:]
+type collectionItemStatus uint8
+
+const (
+	collectionItemOK collectionItemStatus = iota
+	collectionItemGone
+	collectionItemDisabled
+)
+
+func collectionStatusError(status collectionItemStatus) error {
+	switch status {
+	case collectionItemGone:
+		return errGridItemGone
+	case collectionItemDisabled:
+		return errCollectionItemDisabled
+	default:
+		return nil
 	}
-	return n.id[strings.LastIndexByte(n.id, '/')+1:]
+}
+
+// collectionItemKey extracts the item's logical key from a built item node ID.
+func (n *node) collectionItemKey(s *listSpec) string {
+	var raw string
+	if s != nil && s.id != "" && len(n.id) > len(s.id)+1 && n.id[len(s.id)] == '/' && strings.HasPrefix(n.id, s.id) {
+		raw = n.id[len(s.id)+1:]
+	} else {
+		raw = n.id[strings.LastIndexByte(n.id, '/')+1:]
+	}
+	return s.keyFromRowID(raw)
 }
 
 // A published cell still names the same item after a live model reorder.
 func (n *node) gridItemKey() string { return n.collectionItemKey(nil) }
 
-func (n *node) liveCollectionItem() (*listSpec, int) {
+func (n *node) liveCollectionItemState() (*listSpec, int, collectionItemStatus) {
 	s, i := n.collectionItem()
-	if s != nil {
-		if s.model != nil {
-			s = s.liveInput()
-			i = s.indexOf(n.collectionItemKey(s), i)
-		}
-		if s.isHeaderRow(i) {
-			i = -1
-		}
+	if s == nil {
+		return nil, -1, collectionItemGone
 	}
-	return s, i
+	if s.model != nil {
+		s = s.liveInput()
+		i = s.indexOf(n.collectionItemKey(s), i)
+	}
+	if i < 0 || i >= s.n || s.isHeaderRow(i) {
+		return s, -1, collectionItemGone
+	}
+	if r, ok := s.model.(liveRowResolver); ok && !r.liveResolveRow(i) {
+		return s, -1, collectionItemGone
+	}
+	if s.isRowDisabled(i) {
+		return s, i, collectionItemDisabled
+	}
+	return s, i, collectionItemOK
 }
 
 // restoreGridFocus follows a key across model changes. A grid that has never
@@ -243,18 +275,19 @@ func (f *frame) gridCellOf(n, stop *node) *node {
 
 // trackGridFocus records entry by pointer, programmatic focus or a platform
 // accessibility request so that the edited row stays built while scrolling.
-func (w *windowRuntime) trackGridFocus(old, next string) {
-	f := w.presented
-	if f == nil {
-		return
-	}
-	// Leaving the grid root also cancels a pending F2 on an unpublished cell.
-	for p := f.byID.get(old); p != nil; p = f.parent(p) {
-		if p.list != nil && p.list.grid != nil {
-			p.list.grid.state.editing = false
+func (w *windowRuntime) trackGridFocus(old, next string, prevFrame, nextFrame *frame) {
+	if prevFrame != nil {
+		// Leaving the grid root also cancels a pending F2 on an unpublished cell.
+		for p := prevFrame.byID.get(old); p != nil; p = prevFrame.parent(p) {
+			if p.list != nil && p.list.grid != nil {
+				p.list.grid.state.editing = false
+			}
 		}
 	}
-	n := f.byID.get(next)
+	if nextFrame == nil {
+		return
+	}
+	n := nextFrame.byID.get(next)
 	if n != nil && n.list != nil && n.list.grid != nil {
 		s := n.list.liveInput()
 		s.restoreGridFocus(w)
@@ -262,7 +295,7 @@ func (w *windowRuntime) trackGridFocus(old, next string) {
 			w.nodeContext(n).ScrollToIndex(s.id, i, ScrollOptions{})
 		}
 	}
-	for cell := f.gridCellOf(n, nil); cell != nil; cell = f.gridCellOf(f.parent(cell), nil) {
+	for cell := nextFrame.gridCellOf(n, nil); cell != nil; cell = nextFrame.gridCellOf(nextFrame.parent(cell), nil) {
 		// Keep every enclosing cell pinned while interacting with a nested grid.
 		st := cell.attrs.collection.grid.state
 		st.focusKey, st.focusIndex, st.editing = cell.gridItemKey(), cell.attrs.index, true

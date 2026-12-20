@@ -105,7 +105,7 @@ func (w *windowRuntime) reportSizesTo(watchers []*node, deferNotify bool) {
 				if w.closed {
 					return
 				}
-				w.markDirty()
+				w.markDirtyPaired()
 			}
 			continue
 		}

@@ -125,12 +125,7 @@ func pathNode(x *node) bool {
 	if isRovingGroup(x) && x.role != RoleToolbar {
 		return false
 	}
-	switch x.role {
-	case RoleButton, RoleCheckbox, RoleSwitch, RoleRadio, RoleComboBox, RoleCell, RoleColumnHeader, RoleTab,
-		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio:
-		return false
-	}
-	return true
+	return !isLabelTextControlRole(x.role)
 }
 
 // rebuildPath reuses c, whose subtree is the presented frame's, building

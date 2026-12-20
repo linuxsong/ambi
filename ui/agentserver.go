@@ -1155,15 +1155,15 @@ func (f *frame) actOpError(n *node, target, op string) *agent.Error {
 	return nil
 }
 
-func (n *node) liveSelection() (*listSpec, int, bool) {
-	list, i := n.liveCollectionItem()
-	if list == nil || i < 0 {
-		return nil, -1, false
+func (n *node) liveSelectionState() (*listSpec, int, bool, collectionItemStatus) {
+	list, i, status := n.liveCollectionItemState()
+	if status != collectionItemOK {
+		return list, i, false, status
 	}
 	if list.multi != nil {
-		return list, i, list.multi.s.Has(list.key(i))
+		return list, i, list.multi.s.Has(list.key(i)), collectionItemOK
 	}
-	return list, i, list.selected == i
+	return list, i, list.selected == i, collectionItemOK
 }
 
 func (s *agentSession) act(w *windowRuntime, p agent.ActParams) (uint64, *agent.Error) {
@@ -1191,9 +1191,12 @@ func (s *agentSession) act(w *windowRuntime, p agent.ActParams) (uint64, *agent.
 		}
 	case agent.OpSelect, agent.OpDeselect:
 		want := p.Op == agent.OpSelect
-		if list, _, selected := n.liveSelection(); list == nil {
-			return 0, actionError(errGridItemGone)
-		} else if selected == want {
+		list, _, selected, status := n.liveSelectionState()
+		if err := collectionStatusError(status); err != nil {
+			return 0, actionError(err)
+		}
+		isSinglePopup := want && list.popup != nil && list.popup.onSelect != nil && list.multi == nil
+		if selected == want && !isSinglePopup {
 			return nextGen, nil
 		}
 		w.dismissFrom(n)
@@ -1201,19 +1204,16 @@ func (s *agentSession) act(w *windowRuntime, p agent.ActParams) (uint64, *agent.
 		if w.closed {
 			return 0, &agent.Error{Code: agent.ErrNotFound, Message: "no presented window"}
 		}
-		list, i, selected := n.liveSelection()
-		if list == nil {
-			return 0, actionError(errGridItemGone)
+		list, i, selected, status := n.liveSelectionState()
+		if err := collectionStatusError(status); err != nil {
+			return 0, actionError(err)
 		}
-		if selected == want {
+		isSinglePopup = want && list.popup != nil && list.popup.onSelect != nil && list.multi == nil
+		if selected == want && !isSinglePopup {
 			return nextGen, nil
 		}
 		cx := w.nodeContext(n)
-		if list.multi != nil {
-			list.setSelected(cx, i, want)
-		} else {
-			list.sel(cx, list, i)
-		}
+		list.commitRowSelect(cx, i, want)
 		w.afterHandler(n.owner, causeAgent, n.id)
 	case agent.OpExpand, agent.OpCollapse:
 		if err := w.setNodeExpanded(n, p.Op == agent.OpExpand); err != nil {
@@ -1258,7 +1258,8 @@ func (n *node) staticSetValueError() string {
 type nodeValue struct {
 	text   string
 	number float64
-	option int
+	key    string
+	clear  bool
 }
 
 // parseNodeValue validates built-in formats without dismissing a layer or
@@ -1280,10 +1281,17 @@ func (n *node) parseNodeValue(v string) (nodeValue, *agent.Error) {
 		}
 		value.number = f
 	case n.sel != nil:
-		value.option = slices.Index(n.sel.options, v)
-		if value.option < 0 {
+		key, clearSel, errCode := n.sel.resolve(v)
+		if errCode == "disabled" {
+			return value, &agent.Error{Code: agent.ErrDisabled, Message: "option is disabled on " + n.id}
+		}
+		if errCode != "" {
+			if n.private {
+				return value, &agent.Error{Code: agent.ErrBadRequest, Message: "value is not a valid option of " + n.id}
+			}
 			return value, &agent.Error{Code: agent.ErrBadRequest, Message: fmt.Sprintf("%q is not an option of %s", v, n.id)}
 		}
+		value.key, value.clear = key, clearSel
 	}
 	return value, nil
 }
@@ -1325,11 +1333,20 @@ func (w *windowRuntime) applyNodeValue(n *node, value nodeValue) *agent.Error {
 		return nil
 	}
 	if n.sel != nil {
-		if n.sel.close != nil {
-			n.sel.close()
+		if w.closed {
+			return &agent.Error{Code: agent.ErrNotFound, Message: "no presented window"}
 		}
-		if n.sel.onChange != nil {
-			n.sel.onChange(w.nodeContext(n), value.option)
+		if n.sel.apply != nil {
+			if ok, errCode := n.sel.apply(w.nodeContext(n), value.key, value.clear); !ok {
+				switch errCode {
+				case "disabled":
+					return &agent.Error{Code: agent.ErrDisabled, Message: "option is disabled on " + n.id}
+				case "not_found":
+					return &agent.Error{Code: agent.ErrNotFound, Message: "option is no longer available"}
+				default:
+					return &agent.Error{Code: agent.ErrBadRequest, Message: "value is not a valid option of " + n.id}
+				}
+			}
 		}
 		w.afterHandler(n.owner, causeAgent, n.id)
 		return nil
@@ -1464,6 +1481,9 @@ func actionError(err error) *agent.Error {
 	var nh ErrNoHandler
 	if errors.As(err, &nh) || errors.Is(err, errGridItemGone) {
 		return &agent.Error{Code: agent.ErrNotFound, Message: err.Error()}
+	}
+	if errors.Is(err, errCollectionItemDisabled) {
+		return &agent.Error{Code: agent.ErrDisabled, Message: err.Error()}
 	}
 	var mb errModalBlocked
 	if errors.As(err, &mb) {

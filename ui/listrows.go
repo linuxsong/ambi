@@ -77,6 +77,13 @@ func (r *rowHeights) reset(est float32) {
 	}
 }
 
+func (l *ListElement[T]) rowSnapshotID() any {
+	if m, ok := any(l.model).(immutableRowSnapshot); ok {
+		return m.rowSnapshotID()
+	}
+	return nil
+}
+
 func (l *ListElement[T]) rowModelNotifier() *ModelNotifier {
 	if m, ok := l.model.(observableListModel); ok {
 		return m.modelNotifier()
@@ -119,13 +126,20 @@ func (r *rowHeights) sync(s *listSpec) {
 	}
 	src, hasHeader := s.src, s.isHeader != nil
 	var structure uint64
-	if l, ok := src.(interface{ rowModelNotifier() *ModelNotifier }); ok {
-		if m := l.rowModelNotifier(); m != nil {
-			structure = m.structVer
-			// Table creates a fresh List on every build. Its order belongs
-			// to the model, but header identity can depend on a new closure.
-			if !hasHeader {
-				src = m
+	if l, ok := src.(immutableRowSnapshot); ok {
+		if id := l.rowSnapshotID(); id != nil {
+			src = id
+		}
+	}
+	if src == s.src {
+		if l, ok := src.(interface{ rowModelNotifier() *ModelNotifier }); ok {
+			if m := l.rowModelNotifier(); m != nil {
+				structure = m.structVer
+				// Table creates a fresh List on every build. Its order belongs
+				// to the model, but header identity can depend on a new closure.
+				if !hasHeader {
+					src = m
+				}
 			}
 		}
 	}

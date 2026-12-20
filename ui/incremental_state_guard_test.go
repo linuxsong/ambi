@@ -9,6 +9,7 @@ import (
 	"go/types"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -168,20 +169,20 @@ func TestIncrementalElemStateClassification(t *testing.T) {
 // construction. Exact expression counts catch a second read in the same helper.
 // An added read must register a dependency or justify its own exception here.
 var incrementalBuilderStateAccess = map[string]string{
-	"select.go:lowerSelect:b.w.state(full)":                "Select dispatch disables reuse before reading open, search state or retaining its handlers.",
-	"numberfield.go:lowerFrame:b.w.state(full)":            "frameLowerable dispatch disables reuse before reading the edit text.",
-	"split.go:lowerFrame:b.w.state(full)":                  "frameLowerable dispatch disables reuse before reading split drag state.",
-	"table.go:lowerTable:b.w.state(id)":                    "tableLowerable dispatch disables reuse before reading column widths, order, visibility, and pins.",
-	"tabs.go:revealTab:b.w.state(bar.id)":                  "Tabs dispatch disables reuse before reading tabs reveal state.",
-	"incremental_views.go:readState:b.w.state(id)":         "The dependency-registration wrapper itself must reach runtime state.",
-	"listrows.go:measureRows:b.w.states[l.id]":             "Post-layout measurement consumes List state; List construction is never reused.",
-	"textarea.go:areaState:b.w.states[n.id]":               "Placement, scroll resolution and multi-line layout caching read elemState without creating it; field construction already excludes reuse.",
-	"text_bind.go:syncFieldEdits:b.w.states[n.id]":         "Post-layout pre-paint controlled field reconciliation reads editState; field construction already excludes reuse.",
-	"incremental_share.go:sameScroll:b.w.states[n.id]":     "Post-layout dry run of place reads scroll state without creating it; placeShared applies place's writes through builder.state.",
-	"incremental_memo.go:verifyMemoReads:b.w.states[r.id]": "Verification only: a reused memo's states are the ones it read.",
-	"paint_binding.go:evalPaintBindings:b.w.states[n.id]":  "Paint evaluates transitions for paint-bound elements; build already created and registered elemState and commitBindingAnims commits anim transactionally.",
-	"state_style.go:detachNodeBuild:b.w.states[n.id]":      "Moves a style reader's registration to the copied construction data; reads no state field, so builder.state would wrongly subscribe the build (ADR-095).",
-	"incremental_share.go:keepChildren:b.w.states[n.id]":   "Post-layout place reads a scroll container's children summary cache (ADR-096) without creating state; construction does not read the cache.",
+	"select.go:lowerSelect:b.w.state(full)":                 "Select dispatch disables reuse before reading open, search state or retaining its handlers.",
+	"numberfield.go:lowerFrame:b.w.state(full)":             "frameLowerable dispatch disables reuse before reading the edit text.",
+	"split.go:lowerFrame:b.w.state(full)":                   "frameLowerable dispatch disables reuse before reading split drag state.",
+	"table_columns.go:tableStateFor:b.w.state(id)":          "tableLowerable dispatch disables reuse before reading column widths, order, visibility, and pins.",
+	"tabs.go:revealTab:b.w.state(bar.id)":                   "Tabs dispatch disables reuse before reading tabs reveal state.",
+	"tabs.go:measureOneTabsOverflow:b.w.state(task.fullID)": "Post-layout measurement updates Tabs overflow state; Tabs dispatch disables reuse.",
+	"incremental_views.go:readState:b.w.state(id)":          "The dependency-registration wrapper itself must reach runtime state.",
+	"listrows.go:measureRows:b.w.states[l.id]":              "Post-layout measurement consumes List state; List construction is never reused.",
+	"textarea.go:areaState:b.w.states[n.id]":                "Placement, scroll resolution and multi-line layout caching read elemState without creating it; field construction already excludes reuse.",
+	"text_bind.go:syncFieldEdits:b.w.states[n.id]":          "Post-layout pre-paint controlled field reconciliation reads editState; field construction already excludes reuse.",
+	"incremental_share.go:sameScroll:b.w.states[n.id]":      "Post-layout dry run of place reads scroll state without creating it; placeShared applies place's writes through builder.state.",
+	"incremental_memo.go:verifyMemoReads:b.w.states[r.id]":  "Verification only: a reused memo's states are the ones it read.",
+	"paint_binding.go:evalPaintBindings:b.w.states[n.id]":   "Paint evaluates transitions for paint-bound elements; build already created and registered elemState and commitBindingAnims commits anim transactionally.",
+	"incremental_share.go:keepChildren:b.w.states[n.id]":    "Post-layout place reads a scroll container's children summary cache (ADR-096) without creating state; construction does not read the cache.",
 }
 
 func TestIncrementalBuilderStateAccessAudit(t *testing.T) {
@@ -455,18 +456,21 @@ func builderRuntimeSelector(sel *ast.SelectorExpr, name string, builders map[str
 }
 
 func TestIncrementalStatefulLoweringsRejectReuse(t *testing.T) {
-	for _, kind := range []string{"select", "split", "table", "tabs", "rows", "deco"} {
+	for _, kind := range []string{"select", "split", "table", "treetable", "tabs", "rows", "deco"} {
 		t.Run(kind, func(t *testing.T) {
 			value, builds, stableBuilds := "editor text", 0, 0
 			affected := newView(func(cx *Cx) Element {
 				var el Element
 				switch kind {
 				case "select":
-					el = Select("widget", []string{"A", "B"}, 0)
+					el = SelectStrings("widget", []string{"A", "B"}).SelectedKey("A")
 				case "split":
 					el = Split("widget", Pane("a", Text("A")).Size(80), Pane("b", Text("B"))).Height(40)
 				case "table":
 					el = Table("widget", Slice([]string{"row"}, func(s string) string { return s }),
+						TextCol("name", "Name", func(s string) string { return s }).Width(100)).Height(80)
+				case "treetable":
+					el = TreeTable("widget", TreeOf([]string{"row"}, func(s string) string { return s }, func(string) []string { return nil }),
 						TextCol("name", "Name", func(s string) string { return s }).Width(100)).Height(80)
 				case "tabs":
 					el = Tabs("widget", "a").Tab("a", "A").Tab("b", "B")
@@ -555,8 +559,9 @@ func TestIncrementalAnimationStateConditionalReuse(t *testing.T) {
 func TestIncrementalDirectStateConsumersWithReusableSibling(t *testing.T) {
 	selected, position, stableBuilds := 0, float32(80), 0
 	selectView := newView(func(cx *Cx) Element {
-		return Select("select", []string{"A", "B"}, selected).
-			OnChange(func(cx *Cx, index int) { selected = index })
+		opts := []string{"A", "B"}
+		return SelectStrings("select", opts).SelectedKey(opts[selected]).
+			OnSelect(func(cx *Cx, _ string, item string) { selected = slices.Index(opts, item) })
 	})
 	splitView := newView(func(cx *Cx) Element {
 		return Split("split",
@@ -584,7 +589,11 @@ func TestIncrementalDirectStateConsumersWithReusableSibling(t *testing.T) {
 	if err := h.Click("select"); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Click("select/options/opt1"); err != nil {
+	opts := h.Find("select/options")
+	if opts == nil || len(opts.Children) < 2 {
+		t.Fatal("select did not open")
+	}
+	if err := h.Click(opts.Children[1].ID); err != nil {
 		t.Fatal(err)
 	}
 	if selected != 1 {

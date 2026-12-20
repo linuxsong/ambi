@@ -61,6 +61,9 @@ func loadWindowAccessKit() *accesskit.Library {
 		err = accessKitViewError
 	}
 	if err != nil {
+		// Controlled degradation boundary: when libaccesskit.dylib is absent or
+		// fails to load, return nil so the window falls back to built-in
+		// NSAccessibility without crashing.
 		accessKitFallbackOnce.Do(func() {
 			log.Printf("darwin: AccessKit unavailable, using NSAccessibility: %v", err)
 		})
@@ -175,6 +178,7 @@ func accessKitChildren(self objc.ID, _ objc.SEL) objc.ID {
 	if w == nil || !w.live() || w.accessKit == nil {
 		return 0
 	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	if a := w.app; a != nil {
 		a.enterCallback()
 		defer a.leaveCallback()
@@ -204,6 +208,7 @@ func accessKitFocused(self objc.ID, _ objc.SEL) objc.ID {
 	if w == nil || !w.live() || w.accessKit == nil {
 		return 0
 	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	if a := w.app; a != nil {
 		a.enterCallback()
 		defer a.leaveCallback()
@@ -229,6 +234,7 @@ func accessKitHitTest(self objc.ID, cmd objc.SEL, screen nsPoint) objc.ID {
 	if w == nil || !w.live() || w.accessKit == nil {
 		return 0
 	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	if a := w.app; a != nil {
 		a.enterCallback()
 		defer a.leaveCallback()

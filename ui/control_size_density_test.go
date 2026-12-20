@@ -87,7 +87,7 @@ func TestControlSizeTiersAndStandardControls(t *testing.T) {
 					Button("ico", "").Icon(IconCheck).Label("OK"),
 					TextField("tf", "hello"),
 					SearchField("sf", "query"),
-					Select("sel", []string{"One", "Two"}, 0),
+					SelectStrings("sel", []string{"One", "Two"}).SelectedKey("One"),
 					Combobox("cb", "val", []string{"val", "val2"}),
 					NumberField("num", 42),
 					DateField("df", DateOf(2026, time.December, 19)),
@@ -201,7 +201,7 @@ func TestControlSizeInheritanceOverrideViewMemoAndLayers(t *testing.T) {
 				MenuItem{ID: "m1", Title: "Item 1"},
 				MenuItem{ID: "sub", Title: "More", Items: []MenuItem{{ID: "s1", Title: "Sub 1"}}},
 			),
-			Select("sel", []string{"Alpha", "Beta"}, 0).Searchable(),
+			SelectStrings("sel", []string{"Alpha", "Beta"}).SelectedKey("Alpha").Searchable(),
 			Combobox("combo", "a", []string{"alpha", "apricot"}),
 			DateField("df", DateOf(2026, time.December, 19)),
 			ColorField("cf", RGB(0x336699)),
@@ -260,10 +260,17 @@ func TestControlSizeInheritanceOverrideViewMemoAndLayers(t *testing.T) {
 	}
 	noErrors(t, h)
 	h.do(func() {
-		opt := h.w.presented.byID.get("root/sel/options/opt0")
+		opt := h.w.presented.byID.get("root/sel/options/o0")
 		srch := h.w.presented.byID.get("root/sel/search")
-		if opt == nil || opt.bounds.Height != 24 || opt.ts.size != 12 {
-			t.Errorf("compact select option = %+v, want h=24 font=12", opt)
+		var optFont float32
+		if opt != nil {
+			optFont = opt.ts.size
+			if len(opt.children) > 0 {
+				optFont = opt.children[0].ts.size
+			}
+		}
+		if opt == nil || opt.bounds.Height != 24 || optFont != 12 {
+			t.Errorf("compact select option = %+v (font=%g), want h=24 font=12", opt, optFont)
 		}
 		if srch == nil || srch.bounds.Height != 24 || srch.ts.size != 12 {
 			t.Errorf("compact select search = %+v, want h=24 font=12", srch)
@@ -474,7 +481,7 @@ func TestControlSizeWithTextScaleNoClipping(t *testing.T) {
 			Div().ID("compact").Row().Gap(4).ControlSize(ControlSizeCompact).Child(
 				Button("btn", "Compact Button"),
 				TextField("tf", "Compact Field"),
-				Select("sel", []string{"Compact Option"}, 0),
+				SelectStrings("sel", []string{"Compact Option"}).SelectedKey("Compact Option"),
 			),
 			Div().ID("regular").Row().Gap(4).ControlSize(ControlSizeRegular).Child(
 				Button("btn", "Regular Button"),
@@ -535,7 +542,7 @@ func TestControlSizeStylegenCoverage(t *testing.T) {
 		&SearchFieldElement{},
 		&TextAreaElement{},
 		&EditorElement{},
-		&SelectElement{},
+		&SelectElement[string]{},
 		&NumberFieldElement{},
 		&ComboboxElement{},
 		&DateFieldElement{},
@@ -961,7 +968,7 @@ func TestControlSizeMinHeightOverridesRadioGroupAndSquareTheme(t *testing.T) {
 			return Div().ID("root").Column().Gap(4).ControlSize(sz).Child(
 				Button("btn", "Tall").MinHeight(48),
 				TextField("tf", "Tall").MinHeight(48),
-				Select("sel", []string{"Tall"}, 0).MinHeight(48),
+				SelectStrings("sel", []string{"Tall"}).SelectedKey("Tall").MinHeight(48),
 				Checkbox("chk", true).Text("Zero").MinHeight(0),
 				DateField("df", DateOf(2026, time.December, 19)).MinHeight(0),
 			)

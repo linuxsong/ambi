@@ -1543,7 +1543,7 @@ func (s *Style) TextScaleFixed(fixed bool) *Style {
 // element inherits typography from its parent (or falls back to the control's
 // own default typography layer when one exists).
 //
-//stylegen:skip=ListElement,GridViewElement,TableElement,TreeElement,SplitElement,ImageElement,IconElement,SpinnerElement,ProgressElement,SliderElement,RangeSliderElement,WebViewElement
+//stylegen:skip=ListElement,GridViewElement,TableElement,TreeElement,TreeTableElement,SplitElement,ImageElement,IconElement,SpinnerElement,ProgressElement,SliderElement,RangeSliderElement,WebViewElement
 func (s *Style) TextRole(r TextRole) *Style {
 	if r > TextRoleCaption {
 		r = TextRoleInherit

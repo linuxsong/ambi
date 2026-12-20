@@ -1005,8 +1005,14 @@ func TestFillUnionHybridBoundaries(t *testing.T) {
 		t.Fatalf("grid reuse slice len mismatch: heads=%d colHeads=%d tileBase=%d want 4",
 			len(reuseGrid.gridHeads), len(reuseGrid.colHeads), len(reuseGrid.tileBase))
 	}
-	if reuseGrid.bytes() >= largeBytes {
-		t.Fatalf("grid reuse bytes did not shrink: small=%d large=%d", reuseGrid.bytes(), largeBytes)
+	// bytes() accounts by backing capacity so retained pooled buffers cannot hide memory from cache budgets.
+	if reuseGrid.bytes() != largeBytes {
+		t.Fatalf("grid reuse bytes should reflect retained capacity: got=%d want=%d", reuseGrid.bytes(), largeBytes)
+	}
+	freshSmallGrid := &unionGrid{}
+	freshSmallGrid.build(gridPoly, 0, 0, 128, 128)
+	if freshSmallGrid.bytes() >= largeBytes {
+		t.Fatalf("fresh small grid bytes should be smaller than large grid: small=%d large=%d", freshSmallGrid.bytes(), largeBytes)
 	}
 	zeroLenGrid := &unionGrid{
 		gridHeads: make([]int32, 0, 16),
@@ -1470,5 +1476,202 @@ func TestSlabCrossingSortBoundary(t *testing.T) {
 		if count != n+1 {
 			t.Fatalf("n=%d segments=%d want=%d", n, count, n+1)
 		}
+	}
+}
+
+func TestUnionGridPreallocAndReuseBoundaries(t *testing.T) {
+	// 1. reserveGridSlice boundary matrix: cold exact, warm reuse, doubled within poolCap,
+	// clamped to poolCap, and over-poolCap exact allocation.
+	var buf []int32
+	reserveGridSlice(&buf, 0, 16)
+	if cap(buf) != 0 || len(buf) != 0 {
+		t.Fatalf("zero need allocated cap=%d len=%d", cap(buf), len(buf))
+	}
+	reserveGridSlice(&buf, 5, 16)
+	if cap(buf) != 5 || len(buf) != 0 {
+		t.Fatalf("cold exact cap=%d, want 5", cap(buf))
+	}
+	buf = append(buf, 1, 2, 3)
+	reserveGridSlice(&buf, 4, 16)
+	if cap(buf) != 5 || len(buf) != 0 {
+		t.Fatalf("warm reuse mutated cap=%d len=%d, want (5, 0)", cap(buf), len(buf))
+	}
+	reserveGridSlice(&buf, 6, 16)
+	if cap(buf) != 10 {
+		t.Fatalf("pooled doubling cap=%d, want 10", cap(buf))
+	}
+	reserveGridSlice(&buf, 12, 16)
+	if cap(buf) != 16 {
+		t.Fatalf("pooled doubling should clamp at poolCap=16, got %d", cap(buf))
+	}
+	reserveGridSlice(&buf, 17, 16)
+	if cap(buf) != 17 {
+		t.Fatalf("over-poolCap should allocate exact 17, got %d", cap(buf))
+	}
+
+	// 2. estimateGridCounts guards: nil, zero-dim, non-finite, horizontal seam edge.
+	if e, l, c := estimateGridCounts(nil, 0, 0, 128, 128, 2, 2); e != 0 || l != 0 || c != 0 {
+		t.Fatalf("nil shape estimate = (%d,%d,%d), want (0,0,0)", e, l, c)
+	}
+	bad := &Shape{}
+	bad.add(Pt{0, 0}, Pt{math.NaN(), 10}, Pt{100, 10})
+	bad.add(Pt{0, 10}, Pt{200, 10}, Pt{200, 10}) // horizontal crossing seam at x=64,128
+	if e, l, c := estimateGridCounts(bad, 0, 0, 256, 128, 0, 2); e != 0 || l != 0 || c != 0 {
+		t.Fatalf("zero cols estimate = (%d,%d,%d), want (0,0,0)", e, l, c)
+	}
+	if e, l, c := estimateGridCounts(bad, 0, 0, 256, 128, 4, 2); e != 0 || l != 0 || c == 0 {
+		t.Fatalf("horizontal seam estimate = (%d,%d,%d), want edges=0 links=0 colEvs>0", e, l, c)
+	}
+
+	// 3. Dense stroked wave cold build must pre-size edges/links/colEvs without growth churn
+	// and reuse all buffers with 0 allocations on subsequent identical builds.
+	p := new(Path)
+	for i := range 2000 {
+		x := float32(8 + float64(i)*0.36)
+		y := float32(128 + 110*math.Sin(float64(i)*0.85))
+		if i == 0 {
+			p.MoveTo(x, y)
+		} else {
+			p.LineTo(x, y)
+		}
+	}
+	op := Operation{
+		Path:      p,
+		Transform: Transform{Scale: 1},
+		Stroke:    &StrokeStyle{Width: 3, Cap: CapRound, Join: JoinRound},
+		Tolerance: 0.25,
+	}
+	dense, ok := op.Shape()
+	if !ok {
+		t.Fatal("failed to build dense stroke shape")
+	}
+	r := image.Rect(0, 0, 768, 256)
+	var g unionGrid
+	allocsCold := testing.AllocsPerRun(1, func() {
+		g = unionGrid{}
+		g.build(dense, r.Min.X, r.Min.Y, r.Dx(), r.Dy())
+	})
+	if len(g.edges) == 0 || cap(g.edges) != len(g.edges) {
+		t.Fatalf("cold build edges cap=%d != exact len=%d", cap(g.edges), len(g.edges))
+	}
+	if cap(g.gridEdge) < len(g.gridEdge) || cap(g.gridNext) != cap(g.gridEdge) {
+		t.Fatalf("cold build grid link caps inconsistent: edge=%d next=%d len=%d", cap(g.gridEdge), cap(g.gridNext), len(g.gridEdge))
+	}
+	// 3 header slices + 5 data slices = 8 allocations on cold build (allowing at most a few growth fallback allocs on corner touches).
+	if allocsCold > 12 {
+		t.Fatalf("cold unionGrid.build did too many allocations: %.0f (edges=%d links=%d colEvs=%d)",
+			allocsCold, len(g.edges), len(g.gridEdge), len(g.colEvs))
+	}
+	if !paintRaceDetector() {
+		allocsWarm := testing.AllocsPerRun(5, func() {
+			g.build(dense, r.Min.X, r.Min.Y, r.Dx(), r.Dy())
+		})
+		if allocsWarm != 0 {
+			t.Fatalf("warm unionGrid.build allocated %.1f times, want 0", allocsWarm)
+		}
+	}
+
+	// 4. Cap and cap+1 clamp boundary on maxPreallocGridLinks.
+	// Each tilted quad has 4 edges spanning 128 tiles each => 512 links/poly and 254 colEvs/poly.
+	// 2047 polys => 1,048,064 links (< maxPreallocGridLinks = 1,048,576);
+	// 2048 polys => exact maxPreallocGridLinks; 2049 polys => clamped to maxPreallocGridLinks.
+	wideShape := &Shape{}
+	const wideDim = 128 * TileSize
+	for range 2047 {
+		wideShape.add(Pt{1, 1}, Pt{wideDim - 1, 2}, Pt{wideDim - 2, wideDim - 1}, Pt{2, wideDim - 2})
+	}
+	_, linksBelow, _ := estimateGridCounts(wideShape, 0, 0, wideDim, wideDim, 128, 128)
+	if linksBelow != 2047*512 || linksBelow >= maxPreallocGridLinks {
+		t.Fatalf("expected linksBelow == %d (< %d), got %d", 2047*512, maxPreallocGridLinks, linksBelow)
+	}
+	wideShape.add(Pt{1, 1}, Pt{wideDim - 1, 2}, Pt{wideDim - 2, wideDim - 1}, Pt{2, wideDim - 2})
+	_, linksExact, _ := estimateGridCounts(wideShape, 0, 0, wideDim, wideDim, 128, 128)
+	if linksExact != maxPreallocGridLinks {
+		t.Fatalf("expected linksExact == maxPreallocGridLinks (%d), got %d", maxPreallocGridLinks, linksExact)
+	}
+	wideShape.add(Pt{1, 1}, Pt{wideDim - 1, 2}, Pt{wideDim - 2, wideDim - 1}, Pt{2, wideDim - 2})
+	_, linksClamped, _ := estimateGridCounts(wideShape, 0, 0, wideDim, wideDim, 128, 128)
+	if linksClamped != maxPreallocGridLinks {
+		t.Fatalf("expected linksClamped == maxPreallocGridLinks (%d), got %d", maxPreallocGridLinks, linksClamped)
+	}
+
+	// 5. Adversarial slanted edges outside the clipped vertical band [0, 1] x [0, 8192]:
+	// (-1000, -100) -> (10000, 1) sits at x in [9891, 10000] > 8192 inside y in [0, 1],
+	// so clipped estimation must yield 0 edges, 0 links, 0 colEvs and tiny bounded allocation.
+	advShape := &Shape{}
+	for range 4096 {
+		advShape.add(Pt{-1000, -100}, Pt{10000, 1}, Pt{10000, 2})
+	}
+	const advW, advH = 8192, 1
+	advCols, advRows := ceilDiv(advW), ceilDiv(advH)
+	if ae, al, ac := estimateGridCounts(advShape, 0, 0, advW, advH, advCols, advRows); ae != 0 || al != 0 || ac != 0 {
+		t.Fatalf("adversarial out-of-band slanted triangles overestimated: edges=%d links=%d colEvs=%d, want (0,0,0)", ae, al, ac)
+	}
+	var advGrid unionGrid
+	advAllocs := testing.AllocsPerRun(1, func() {
+		advGrid = unionGrid{}
+		advGrid.build(advShape, 0, 0, advW, advH)
+	})
+	wantAdvHeaderBytes := advCols * advRows * 3 * 4
+	if cap(advGrid.edges) != 0 || cap(advGrid.gridEdge) != 0 || cap(advGrid.gridNext) != 0 ||
+		cap(advGrid.colEvs) != 0 || cap(advGrid.colNext) != 0 {
+		t.Fatalf("adversarial build allocated data buffers: edges=%d links=%d colEvs=%d",
+			cap(advGrid.edges), cap(advGrid.gridEdge), cap(advGrid.colEvs))
+	}
+	if advGrid.bytes() != wantAdvHeaderBytes || advAllocs > 4 {
+		t.Fatalf("adversarial build exceeded header-only budget: bytes=%d(want %d) allocs=%.0f",
+			advGrid.bytes(), wantAdvHeaderBytes, advAllocs)
+	}
+	// Verify Coverage on adversarial triangles matches exact empty mask (all 0).
+	advCov := Coverage(advShape, image.Rect(0, 0, advW, advH))
+	if !blank(advCov.Pix) {
+		t.Fatal("adversarial out-of-band triangles produced non-zero coverage")
+	}
+
+	// 6. Empty/nil shape resets existing lengths while bytes() still reports retained capacity.
+	g.build(nil, 0, 0, 128, 128)
+	if len(g.edges) != 0 || len(g.gridEdge) != 0 || len(g.gridNext) != 0 || len(g.colEvs) != 0 || len(g.colNext) != 0 {
+		t.Fatalf("nil build did not reset lengths: edges=%d links=%d colEvs=%d", len(g.edges), len(g.gridEdge), len(g.colEvs))
+	}
+	wantRetainedBytes := cap(g.edges)*48 +
+		(cap(g.gridHeads)+cap(g.gridNext)+cap(g.gridEdge)+cap(g.colHeads)+cap(g.colNext)+cap(g.tileBase))*4 +
+		cap(g.colEvs)*16
+	if g.bytes() != wantRetainedBytes || g.bytes() <= 0 {
+		t.Fatalf("bytes() should account by cap even when len==0: got=%d want=%d", g.bytes(), wantRetainedBytes)
+	}
+	g.build(bad, 0, 0, 256, 128)
+	if len(g.edges) != 0 || len(g.colEvs) == 0 {
+		t.Fatalf("non-finite/horizontal build unexpected: edges=%d colEvs=%d", len(g.edges), len(g.colEvs))
+	}
+
+	// 7. canPoolUnionGrid explicitly verifies cap and cap+1 on every paired slice.
+	poolCases := []struct {
+		name string
+		g    *unionGrid
+		want bool
+	}{
+		{name: "nil", g: nil, want: false},
+		{
+			name: "all_at_cap",
+			g: &unionGrid{
+				edges:    make([]unionHybridEdge, 0, maxPooledGridEdges),
+				gridEdge: make([]int32, 0, maxPooledGridLinks),
+				gridNext: make([]int32, 0, maxPooledGridLinks),
+				colEvs:   make([]unionLeftEvent, 0, maxPooledGridLinks),
+				colNext:  make([]int32, 0, maxPooledGridLinks),
+			},
+			want: true,
+		},
+		{name: "edges_over", g: &unionGrid{edges: make([]unionHybridEdge, 0, maxPooledGridEdges+1)}, want: false},
+		{name: "gridEdge_over", g: &unionGrid{gridEdge: make([]int32, 0, maxPooledGridLinks+1)}, want: false},
+		{name: "gridNext_over", g: &unionGrid{gridNext: make([]int32, 0, maxPooledGridLinks+1)}, want: false},
+		{name: "colEvs_over", g: &unionGrid{colEvs: make([]unionLeftEvent, 0, maxPooledGridLinks+1)}, want: false},
+		{name: "colNext_over", g: &unionGrid{colNext: make([]int32, 0, maxPooledGridLinks+1)}, want: false},
+	}
+	for _, tc := range poolCases {
+		if got := canPoolUnionGrid(tc.g); got != tc.want {
+			t.Fatalf("canPoolUnionGrid(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+		releaseUnionGrid(tc.g)
 	}
 }

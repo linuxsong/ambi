@@ -795,3 +795,73 @@ func TestRangeCalendarEdgeInteractionsAndEndpointHoverActive(t *testing.T) {
 		noErrors(t, h)
 	})
 }
+
+func TestRangeCalendarHiddenAnchoredOverlayDoesNotStealEscape(t *testing.T) {
+	popOpen := true
+	popDismisses := 0
+	hiddenDismisses := 0
+	val := DateRangeOf(DateOf(2026, time.May, 10), DateOf(2026, time.May, 15))
+	v := newView(func(*Cx) Element {
+		root := Div().ID("root").Column().SizeFull().Child(Text("Host"))
+		if popOpen {
+			root.Child(
+				Popover("cal-pop").Label("Calendar").
+					OnDismiss(func(*Cx) {
+						popDismisses++
+						popOpen = false
+					}).
+					Content(
+						RangeCalendar("rc", val).
+							Locale(Locale{RegionalFormat: "en-US"}),
+					),
+			)
+		}
+		root.Child(
+			Anchored(Div().ID("hidden-overlay").Hidden(true)).
+				OnDismiss(func(*Cx) { hiddenDismisses++ }),
+		)
+		return root
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 420, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	// Verify both the visible Popover layer and the topmost hidden-child Anchored layer exist.
+	var layerCount int
+	var topHidden bool
+	h.do(func() {
+		layerCount = len(h.w.presented.root.children)
+		if layerCount >= 3 {
+			topHidden = h.w.presented.root.children[layerCount-1].isHidden()
+		}
+	})
+	if layerCount != 3 || !topHidden {
+		t.Fatalf("expected 2 layers with hidden topmost Anchored overlay: root children=%d topHidden=%v", layerCount, topHidden)
+	}
+
+	// Open the calendar year picker, then clear focus so Escape reaches the layer scan loop.
+	const calPrefix = "root/cal-pop/rc"
+	must(t, h.Click(calPrefix+"/month"))
+	if h.Find(calPrefix+"/years") == nil {
+		t.Fatal("year picker did not open")
+	}
+	h.do(func() { h.w.setFocus("", false) })
+
+	// First Escape must skip the hidden top Anchored layer and close only the calendar year picker.
+	must(t, h.Press("escape"))
+	if h.Find(calPrefix+"/years") != nil {
+		t.Fatal("Escape did not close RangeCalendar year picker beneath hidden Anchored overlay")
+	}
+	if !popOpen || popDismisses != 0 || hiddenDismisses != 0 {
+		t.Fatalf("first Escape dismissed outer layer prematurely: popOpen=%v popDismisses=%d hiddenDismisses=%d",
+			popOpen, popDismisses, hiddenDismisses)
+	}
+
+	// Second Escape must skip the hidden top Anchored layer and dismiss the visible Popover.
+	must(t, h.Press("escape"))
+	if popOpen || popDismisses != 1 || hiddenDismisses != 0 {
+		t.Fatalf("second Escape state: popOpen=%v popDismisses=%d hiddenDismisses=%d, want false/1/0",
+			popOpen, popDismisses, hiddenDismisses)
+	}
+	noErrors(t, h)
+}

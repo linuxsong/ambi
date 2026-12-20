@@ -97,14 +97,16 @@ type plat struct {
 	frameStop     chan struct{}
 	iterations    uint64 // messages Run dispatched (tests check the idle loop)
 
-	cursors      [platform.CursorGrabbing + 1]uintptr
-	appHandler   platform.AppHandler
-	identity     platform.AppIdentity
-	watch        func()
-	watchPrefs   func()
-	watchLocale  func() // WatchLocale
-	winEventHook uintptr
-	terminated   bool
+	cursors              [platform.CursorGrabbing + 1]uintptr
+	appHandler           platform.AppHandler
+	identity             platform.AppIdentity
+	watch                func()
+	watchPrefs           func()
+	watchLocale          func() // WatchLocale
+	watchDisplays        func()
+	displayRefreshQueued bool
+	winEventHook         uintptr
+	terminated           bool
 
 	hasLastPref      bool
 	lastPrefSnap     platform.SystemPreferencesSnapshot
@@ -249,6 +251,7 @@ func (p *plat) Run(ready func()) error {
 }
 
 var _ platform.ShutdownSafety = (*plat)(nil)
+var _ platform.ShutdownCoordinator = (*plat)(nil)
 
 // MarkRenderThreadAbandoned implements platform.ShutdownSafety.
 func (p *plat) MarkRenderThreadAbandoned() {
@@ -396,6 +399,7 @@ func (p *plat) shutdown() {
 		}
 	}
 	p.cleanupShareSessions()
+	p.WatchDisplays(nil)
 	p.mu.Lock()
 	p.dead = true
 	q := p.queue
@@ -586,8 +590,17 @@ func helperProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		for _, w := range slices.Clone(p.order) {
 			w.syncFullScreenBounds()
 		}
+		p.queueDisplayTopologyChange()
+		return 0
+	case wmDeviceChange:
+		if wParam == dbtDevnodesChanged {
+			p.queueDisplayTopologyChange()
+		}
 		return 0
 	case wmSettingChange:
+		if wParam == spiSetWorkArea {
+			p.queueDisplayTopologyChange()
+		}
 		if wParam == spiSetClientAreaAnimation && p.watch != nil {
 			p.enterUI()
 			p.watch()

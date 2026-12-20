@@ -5,9 +5,7 @@ package darwin
 import (
 	"log/slog"
 	"slices"
-	"unsafe"
 
-	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -148,7 +146,9 @@ func (h *webHost) reply(id uint64, ok bool, text string, paths []string) {
 	}
 	delete(h.requests, id)
 	webCallHandler(r.kind, r.handler, ok, text, paths)
-	r.handler.Release()
+	if r.handler != 0 {
+		r.handler.Release()
+	}
 }
 
 // cancelRequests completes every pending request as cancelled.
@@ -175,9 +175,9 @@ func (h *webHost) dialogOpen() bool {
 }
 
 func webCallHandler(kind webRequestKind, handler objc.Block, ok bool, text string, paths []string) {
-	// A foreign block is absent from purego's Go callback cache; see webDecision.
-	var invoke uintptr
-	memcpyFn(unsafe.Pointer(&invoke), uintptr(handler)+16, unsafe.Sizeof(invoke))
+	if foreignBlockInvoke(uintptr(handler)) == 0 {
+		return
+	}
 	withPool(func() {
 		var arg uintptr
 		switch kind {
@@ -199,9 +199,9 @@ func webCallHandler(kind webRequestKind, handler objc.Block, ok bool, text strin
 			}
 		}
 		if kind == webRequestAlert {
-			purego.SyscallN(invoke, uintptr(handler))
+			invokeForeignBlock(uintptr(handler))
 		} else {
-			purego.SyscallN(invoke, uintptr(handler), arg)
+			invokeForeignBlock(uintptr(handler), arg)
 		}
 	})
 }

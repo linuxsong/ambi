@@ -106,6 +106,8 @@ func TestRoles(t *testing.T) {
 		{node: platform.AXNode{Role: "row"}, collection: roleList, want: roleListItem},
 		{node: platform.AXNode{Role: "row"}, collection: roleListBox, want: roleListBoxOption},
 		{node: platform.AXNode{Role: "row"}, collection: roleTable, want: roleRow},
+		{node: platform.AXNode{Role: "row"}, collection: roleTreeGrid, want: roleRow},
+		{node: platform.AXNode{Role: "list"}, collection: roleTreeGrid, want: roleGenericContainer},
 		{node: platform.AXNode{Role: "list"}, want: roleList},
 		{node: platform.AXNode{Role: "list", Children: []*platform.AXNode{{Role: "listitem", Children: []*platform.AXNode{{Role: "button", Actions: []string{"press"}}}}}}, want: roleList},
 		{node: platform.AXNode{Role: "list", Children: []*platform.AXNode{{Role: "listitem", Selected: true, Actions: []string{"press", "select"}}}}, want: roleList},
@@ -113,6 +115,7 @@ func TestRoles(t *testing.T) {
 		{node: platform.AXNode{Role: "tree"}, want: roleTree},
 		{node: platform.AXNode{Role: "treeitem"}, want: roleTreeItem},
 		{node: platform.AXNode{Role: "table"}, want: roleTable},
+		{node: platform.AXNode{Role: "treegrid"}, want: roleTreeGrid},
 		{node: platform.AXNode{Role: "cell"}, want: roleCell},
 		{node: platform.AXNode{Role: "columnheader"}, want: roleColumnHeader},
 		{node: platform.AXNode{Role: "group"}, want: roleGenericContainer},
@@ -399,6 +402,92 @@ func TestTableColumnCountWithoutHeaders(t *testing.T) {
 	}
 }
 
+func TestTreeGridMapping(t *testing.T) {
+	hName := &platform.AXNode{ID: "hname", Role: "columnheader", Label: "Name", ColumnIndex: new(0), SortDirection: "ascending"}
+	hSize := &platform.AXNode{ID: "hsize", Role: "columnheader", Label: "Size", ColumnIndex: new(1)}
+	header := &platform.AXNode{ID: "header", Role: "row", RowIndex: new(0), Children: []*platform.AXNode{hName, hSize}}
+	c1 := &platform.AXNode{ID: "r1n", Role: "gridcell", Label: "docs", RowIndex: new(1), ColumnIndex: new(0)}
+	c2 := &platform.AXNode{ID: "r1s", Role: "gridcell", Label: "10", RowIndex: new(1), ColumnIndex: new(1)}
+	branch := &platform.AXNode{
+		ID: "r1", Role: "row", Label: "docs", RowIndex: new(1), Index: new(0), Count: new(2),
+		Level: 1, Expanded: new(true), Selected: true, Actions: []string{"select", "expand", "collapse"},
+		Children: []*platform.AXNode{c1, c2},
+	}
+	leaf := &platform.AXNode{
+		ID: "r2", Role: "row", Label: "readme", RowIndex: new(2), Index: new(0), Count: new(1),
+		Level: 2, Actions: []string{"select"},
+		Children: []*platform.AXNode{
+			{ID: "r2n", Role: "gridcell", Label: "readme"},
+			{ID: "r2s", Role: "gridcell", Label: "2"},
+		},
+	}
+	rows := &platform.AXNode{ID: "rows", Role: "list", Count: new(2), Focused: true, Children: []*platform.AXNode{branch, leaf}}
+	root := &platform.AXNode{
+		ID: "tt", Role: "treegrid", Label: "Project",
+		Children: []*platform.AXNode{{Role: "group", Children: []*platform.AXNode{header, rows}}},
+	}
+	var m mapper
+	u := m.update(windowTree(root), nil)
+	grid := nodeWithID(t, u, m.id("tt"))
+	if grid.role != roleTreeGrid || !sameTable(grid.table, &tableProperties{rowCount: new(3), columnCount: new(2)}) {
+		t.Fatalf("treegrid = %+v", grid)
+	}
+	mappedHeaderCol := nodeWithID(t, u, m.id("hname"))
+	if mappedHeaderCol.sortDirection == nil || *mappedHeaderCol.sortDirection != sortDirectionAscending {
+		t.Fatalf("hname sortDirection = %v, want ascending", mappedHeaderCol.sortDirection)
+	}
+	mappedRows := nodeWithID(t, u, m.id("rows"))
+	if mappedRows.role != roleGenericContainer || mappedRows.activeDescendant != m.id("r1") {
+		t.Fatalf("rows role=%v activeDescendant=%v, want generic container + r1", mappedRows.role, mappedRows.activeDescendant)
+	}
+	mappedBranch := nodeWithID(t, u, m.id("r1"))
+	if mappedBranch.role != roleRow || mappedBranch.level != 1 || mappedBranch.expanded == nil || !*mappedBranch.expanded ||
+		mappedBranch.selected == nil || !*mappedBranch.selected ||
+		!sameOptional(mappedBranch.positionInSet, new(0)) || !sameOptional(mappedBranch.setSize, new(2)) ||
+		!sameTable(mappedBranch.table, &tableProperties{rowIndex: new(1)}) {
+		t.Fatalf("branch = %+v", mappedBranch)
+	}
+	for _, cellID := range []string{"r1n", "r1s", "r2n", "r2s"} {
+		cell := nodeWithID(t, u, m.id(cellID))
+		if cell.role != roleGridCell || cell.selected != nil {
+			t.Fatalf("treegrid cell %s must not emit selected=false: %+v", cellID, cell)
+		}
+	}
+	mappedLeafCell := nodeWithID(t, u, m.id("r2s"))
+	if mappedLeafCell.role != roleGridCell || !sameTable(mappedLeafCell.table, &tableProperties{rowIndex: new(2), columnIndex: new(1)}) {
+		t.Fatalf("r2s = %+v", mappedLeafCell)
+	}
+}
+
+func TestCalendarAndNestedTreeGridCellSelection(t *testing.T) {
+	// Calendar-style plain grid (GridView=false) keeps selected=false on unselected gridcells.
+	calCell := &platform.AXNode{ID: "day1", Role: "gridcell", Label: "1"}
+	calRow := &platform.AXNode{ID: "week1", Role: "row", Children: []*platform.AXNode{calCell}}
+	calGrid := &platform.AXNode{ID: "cal", Role: "grid", Children: []*platform.AXNode{calRow}}
+
+	// Nested TreeTable inside a GridView cell must clear outer gridView so its gridcells omit selected=false.
+	innerCell := &platform.AXNode{ID: "inner-cell", Role: "gridcell", Label: "leaf"}
+	innerRow := &platform.AXNode{ID: "inner-row", Role: "row", Children: []*platform.AXNode{innerCell}}
+	innerRows := &platform.AXNode{ID: "inner-rows", Role: "list", Children: []*platform.AXNode{innerRow}}
+	innerTG := &platform.AXNode{ID: "inner-tg", Role: "treegrid", Children: []*platform.AXNode{innerRows}}
+	outerTile := &platform.AXNode{ID: "tile", Role: "gridcell", GridView: true, Children: []*platform.AXNode{innerTG}}
+	outerRow := &platform.AXNode{ID: "outer-row", Role: "row", Children: []*platform.AXNode{outerTile}}
+	outerGrid := &platform.AXNode{ID: "outer-grid", Role: "grid", GridView: true, Children: []*platform.AXNode{outerRow}}
+
+	var m mapper
+	u := m.update(windowTree(calGrid, outerGrid), nil)
+
+	if got := nodeWithID(t, u, m.id("day1")); got.role != roleGridCell || got.selected == nil || *got.selected {
+		t.Fatalf("calendar gridcell must publish selected=false, got %+v", got)
+	}
+	if got := nodeWithID(t, u, m.id("tile")); got.role != roleGridCell || got.selected == nil || *got.selected {
+		t.Fatalf("outer GridView cell must publish selected=false, got %+v", got)
+	}
+	if got := nodeWithID(t, u, m.id("inner-cell")); got.role != roleGridCell || got.selected != nil {
+		t.Fatalf("nested TreeTable gridcell must not inherit outer gridView selected=false, got %+v", got)
+	}
+}
+
 func TestGridViewProperties(t *testing.T) {
 	cell := &platform.AXNode{ID: "print", Role: "gridcell", GridView: true, Index: new(11),
 		RowIndex: new(2), ColumnIndex: new(0), Selected: true, Focused: true,
@@ -563,7 +652,7 @@ func TestProperties(t *testing.T) {
 		Selected: true, Expanded: new(false), Checked: 2, Level: 2, Index: new(0), Count: new(4),
 		Min: new(0.0), Max: new(18.0), Actions: []string{"set_value"},
 	}
-	d := describe(2, n, rect{}, 0)
+	d := describe(2, n, rect{}, collectionContext{})
 	if d.label != n.Label || d.description != n.Description || d.placeholder != n.Placeholder || d.value != "" {
 		t.Errorf("mapped strings: %+v", d)
 	}
@@ -574,16 +663,16 @@ func TestProperties(t *testing.T) {
 	if d.numericValue == nil || *d.numericValue != 12.5 || d.minNumericValue != n.Min || d.maxNumericValue != n.Max || len(d.actions) != 0 {
 		t.Errorf("numeric value/actions: %+v", d)
 	}
-	if v := describe(2, &platform.AXNode{Role: "textfield", Value: "hello", Checked: -1}, rect{}, 0); !v.readOnly || v.value != "hello" || v.toggled != nil {
+	if v := describe(2, &platform.AXNode{Role: "textfield", Value: "hello", Checked: -1}, rect{}, collectionContext{}); !v.readOnly || v.value != "hello" || v.toggled != nil {
 		t.Errorf("read-only text properties: %+v", v)
 	}
-	if v := describe(2, &platform.AXNode{Role: "textfield", Value: "secret", Secure: true}, rect{}, 0); v.value != "" {
+	if v := describe(2, &platform.AXNode{Role: "textfield", Value: "secret", Secure: true}, rect{}, collectionContext{}); v.value != "" {
 		t.Fatal("disclosed password value")
 	}
 	locSpin := describe(2, &platform.AXNode{
 		Role: "spinbutton", Value: "12.5", ValueText: "12,5", Min: new(0.0), Max: new(18.0),
 		Actions: []string{"set_value", "increment", "decrement"},
-	}, rect{}, 0)
+	}, rect{}, collectionContext{})
 	if locSpin.value != "12,5" || locSpin.numericValue == nil || *locSpin.numericValue != 12.5 {
 		t.Fatalf("localized spinbutton lost numericValue or valueText: %+v", locSpin)
 	}
@@ -1079,7 +1168,7 @@ func TestValueText(t *testing.T) {
 		{name: "secure number", role: "spinbutton", value: "11", valueText: "secret", secure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := describe(2, &platform.AXNode{Role: tc.role, Value: tc.value, ValueText: tc.valueText, Secure: tc.secure}, rect{}, 0)
+			got := describe(2, &platform.AXNode{Role: tc.role, Value: tc.value, ValueText: tc.valueText, Secure: tc.secure}, rect{}, collectionContext{})
 			if got.value != tc.wantText || !sameOptional(got.numericValue, tc.wantNumber) {
 				t.Fatalf("mapped value text %q and numeric value %v, want text %q and number %v",
 					got.value, got.numericValue, tc.wantText, tc.wantNumber)

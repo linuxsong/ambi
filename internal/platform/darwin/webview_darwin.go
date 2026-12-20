@@ -3,6 +3,7 @@
 package darwin
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"math"
@@ -18,11 +19,12 @@ import (
 )
 
 var (
-	webKitOnce   sync.Once
-	webKitErr    error
-	webClipClass objc.Class
-	webClips     = map[objc.ID]*webHost{}
-	webInit      func(objc.ID, objc.SEL, nsRect, objc.ID) objc.ID
+	errWebHostClosed = errors.New("darwin: WebView host is closed")
+	webKitOnce       sync.Once
+	webKitErr        error
+	webClipClass     objc.Class
+	webClips         = map[objc.ID]*webHost{}
+	webInit          func(objc.ID, objc.SEL, nsRect, objc.ID) objc.ID
 )
 
 func loadWebKit() error {
@@ -108,10 +110,103 @@ func (w *window) SupportsHost(kind platform.HostKind) bool {
 
 var _ platform.WebsiteData = (*app)(nil)
 
+type webDataClearRequest struct {
+	done func(error)
+}
+
+func (a *app) webDataActive() bool {
+	return a != nil && !a.shuttingDown && !a.dead.Load()
+}
+
+func (w *window) webActive() bool {
+	if w == nil || w.closed || w.destroyed {
+		return false
+	}
+	return w.app == nil || w.app.webDataActive()
+}
+
+func (a *app) startWebDataClear(done func(error)) *webDataClearRequest {
+	req := &webDataClearRequest{done: done}
+	if a.webDataClears == nil {
+		a.webDataClears = make(map[*webDataClearRequest]struct{})
+	}
+	a.webDataClears[req] = struct{}{}
+	return req
+}
+
+func (a *app) settleWebDataClear(req *webDataClearRequest, err error) {
+	if a == nil || req == nil {
+		return
+	}
+	if _, live := a.webDataClears[req]; !live {
+		return
+	}
+	delete(a.webDataClears, req)
+	if req.done != nil {
+		done := req.done
+		req.done = nil
+		done(err)
+	}
+}
+
+func (a *app) cancelAllWebDataClears() {
+	if a == nil || len(a.webDataClears) == 0 {
+		return
+	}
+	a.enterCallback()
+	defer a.leaveCallback()
+	reqs := make([]*webDataClearRequest, 0, len(a.webDataClears))
+	for req := range a.webDataClears {
+		reqs = append(reqs, req)
+	}
+	for _, req := range reqs {
+		a.settleWebDataClear(req, errWebHostClosed)
+	}
+}
+
+func (a *app) finishClearWebsiteData(req *webDataClearRequest) {
+	a.enterCallback()
+	defer a.leaveCallback()
+	assertMain("ClearWebsiteData completion")
+	var err error
+	if !a.webDataActive() {
+		err = errWebHostClosed
+	}
+	a.settleWebDataClear(req, err)
+}
+
+func (a *app) settleInactiveWebDataClear(done func(error)) {
+	if done == nil {
+		return
+	}
+	if a != nil && a.running && !a.dead.Load() {
+		req := a.startWebDataClear(done)
+		a.Post(func() {
+			a.settleWebDataClear(req, errWebHostClosed)
+		})
+		return
+	}
+	// Once the native run loop has stopped or been marked dead, posted
+	// callbacks can no longer drain; settle synchronously on the main thread
+	// as a fallback so callers waiting on done never hang.
+	if a != nil {
+		a.enterCallback()
+		defer a.leaveCallback()
+	}
+	done(errWebHostClosed)
+}
+
 func (a *app) ClearWebsiteData(done func(error)) {
 	assertMain("ClearWebsiteData")
+	if !a.webDataActive() {
+		a.settleInactiveWebDataClear(done)
+		return
+	}
+	req := a.startWebDataClear(done)
 	if err := loadWebKit(); err != nil {
-		a.Post(func() { done(err) })
+		a.Post(func() {
+			a.settleWebDataClear(req, err)
+		})
 		return
 	}
 	withPool(func() {
@@ -121,8 +216,7 @@ func (a *app) ClearWebsiteData(done func(error)) {
 		since := send(class("NSDate"), "distantPast")
 		block := objc.NewBlock(func(b objc.Block) {
 			defer b.Release()
-			assertMain("ClearWebsiteData completion")
-			done(nil)
+			a.finishClearWebsiteData(req)
 		})
 		send(store, "removeDataOfTypes:modifiedSince:completionHandler:", types, since, block)
 	})
@@ -167,22 +261,43 @@ func (w *window) makeWebHost(s platform.HostSpec) (*webHost, error) {
 }
 
 func (h *webHost) destroy() {
-	if h.w.webResponder() == h {
+	if h == nil {
+		return
+	}
+	if h.isFirstResponder() {
 		h.w.setWebResponder(h.w.view)
 	}
-	delete(webClips, h.container)
-	h.cancelRequests()
+	if h.w != nil && h.w.observedWebFocus == h {
+		h.w.observedWebFocus = nil
+	}
+	view, container := h.view, h.container
+	if container != 0 {
+		delete(webClips, container)
+	}
+	// Detach delegate, KVO, routing tables, handles, and snapshot generation
+	// before completing pending dialog/file chooser handlers so WebKit or
+	// reentrant callbacks cannot observe a live view or deliver stale events.
 	h.removeDelegate()
+	h.view, h.container = 0, 0
+	h.clearSnapshot()
+	h.cancelRequests()
 	h.clearPending()
-	send(h.view, "stopLoading")
+	if view != 0 {
+		send(view, "stopLoading")
+	}
 	for b := range h.blocks {
 		h.releaseBlock(b)
 	}
-	send(h.container, "removeFromSuperview")
-	send(h.view, "removeFromSuperview")
-	send(h.view, "release")
-	send(h.container, "release")
-	h.view, h.container = 0, 0
+	if container != 0 {
+		send(container, "removeFromSuperview")
+	}
+	if view != 0 {
+		send(view, "removeFromSuperview")
+		send(view, "release")
+	}
+	if container != 0 {
+		send(container, "release")
+	}
 }
 
 type webHostFailure struct {
@@ -192,7 +307,7 @@ type webHostFailure struct {
 
 func (w *window) SyncHosts(specs []platform.HostSpec) {
 	assertMain("Window.SyncHosts")
-	if w.closed {
+	if !w.webActive() {
 		return
 	}
 	w.syncWebHosts(specs, w.makeWebHost)
@@ -204,8 +319,8 @@ func (w *window) syncWebHosts(specs []platform.HostSpec, makeHost func(platform.
 		i := slices.IndexFunc(specs, func(s platform.HostSpec) bool { return s.ID == id && s.Kind == platform.HostWebView })
 		if i < 0 || specs[i].Config != h.spec.Config {
 			axChanged = axChanged || h.webInteractive()
-			h.destroy()
 			delete(w.webHosts, id)
+			h.destroy()
 		}
 	}
 	for id, failure := range w.failedHosts {
@@ -232,7 +347,7 @@ func (w *window) syncWebHosts(specs []platform.HostSpec, makeHost func(platform.
 				id, gen := s.ID, w.failedHostGen
 				w.failedHosts[id] = webHostFailure{gen: gen, config: s.Config}
 				w.app.Post(func() {
-					if w.live() && w.failedHosts[id].gen == gen {
+					if w.live() && w.webActive() && w.failedHosts[id].gen == gen {
 						w.h.HostEvent(id, platform.WebViewEvent{Kind: platform.WebViewEventLoad, Err: err})
 					}
 				})
@@ -331,6 +446,21 @@ func (w *window) HostCommand(id string, cmd any) error {
 	if h == nil || !ok {
 		return platform.ErrUnsupported
 	}
+	if command.Kind == platform.WebViewCmdClose {
+		visible := w.accessKit != nil && h.accessKitVisible()
+		delete(w.webHosts, id)
+		w.webOrder = slices.DeleteFunc(w.webOrder, func(item *webHost) bool { return item == h })
+		h.destroy()
+		w.watchWebFocus(len(w.webHosts) != 0)
+		if kit := w.accessKit; visible && kit != nil {
+			kit.hostsChanged = true
+			w.scheduleAccessKitUpdate()
+		}
+		return nil
+	}
+	if !w.webActive() || h.view == 0 {
+		return errWebHostClosed
+	}
 	switch command.Kind {
 	case platform.WebViewCmdNavigate:
 		return h.navigate(command.URL)
@@ -344,16 +474,6 @@ func (w *window) HostCommand(id string, cmd any) error {
 		h.postMessage(command.Data)
 	case platform.WebViewCmdReply:
 		h.reply(command.ReqID, command.OK, command.Text, command.Paths)
-	case platform.WebViewCmdClose:
-		visible := w.accessKit != nil && h.accessKitVisible()
-		h.destroy()
-		delete(w.webHosts, id)
-		w.webOrder = slices.DeleteFunc(w.webOrder, func(item *webHost) bool { return item == h })
-		w.watchWebFocus(len(w.webHosts) != 0)
-		if kit := w.accessKit; visible && kit != nil {
-			kit.hostsChanged = true
-			w.scheduleAccessKitUpdate()
-		}
 	default:
 		return platform.ErrUnsupported
 	}
@@ -370,8 +490,11 @@ func (w *window) HostSnapshot(id string) platform.HostImage {
 
 func (w *window) CaptureHost(id string, done func(platform.HostImage)) {
 	assertMain("Window.CaptureHost")
+	if done == nil {
+		return
+	}
 	h := w.webHosts[id]
-	if h == nil || h.spec.Clip.Empty() || sendBool(h.container, "isHidden") {
+	if !w.webActive() || h == nil || h.view == 0 || h.spec.Clip.Empty() || sendBool(h.container, "isHidden") {
 		done(platform.HostImage{})
 		return
 	}
@@ -380,7 +503,7 @@ func (w *window) CaptureHost(id string, done func(platform.HostImage)) {
 	capture.Occlude = s.Clip
 	r := h.captureRect(capture).rect
 	h.takeSnapshot(r, func(img objc.ID) {
-		if img == 0 || h.view == 0 || h.spec.Clip != s.Clip || h.spec.Rect != s.Rect {
+		if img == 0 || !w.webActive() || h.view == 0 || h.spec.Clip != s.Clip || h.spec.Rect != s.Rect {
 			done(platform.HostImage{})
 			return
 		}
@@ -412,7 +535,7 @@ func (*window) RequiresInlinePresentation() bool { return hostTransactions }
 
 func (w *window) BeginHostFrame(specs []platform.HostSpec) func(bool) {
 	assertMain("Window.BeginHostFrame")
-	if len(w.webHosts) == 0 {
+	if !w.webActive() || len(w.webHosts) == 0 {
 		return nil
 	}
 	transaction := false
@@ -428,6 +551,9 @@ func (w *window) BeginHostFrame(specs []platform.HostSpec) func(bool) {
 		send(class("CATransaction"), "setDisableActions:", true)
 	}
 	for id, h := range w.webHosts {
+		if h == nil || h.view == 0 {
+			continue
+		}
 		i := slices.IndexFunc(specs, func(s platform.HostSpec) bool { return s.ID == id })
 		if i < 0 || specs[i].Config != h.spec.Config {
 			send(h.container, "setHidden:", true)
@@ -440,8 +566,14 @@ func (w *window) BeginHostFrame(specs []platform.HostSpec) func(bool) {
 		if transaction {
 			send(class("CATransaction"), "commit")
 		}
+		if !w.webActive() {
+			return
+		}
 		if !presented {
 			for _, h := range w.webHosts {
+				if h == nil || h.view == 0 {
+					continue
+				}
 				h.setGeometry(h.spec)
 				h.show(h.spec)
 			}
@@ -449,7 +581,7 @@ func (w *window) BeginHostFrame(specs []platform.HostSpec) func(bool) {
 		}
 		for _, s := range specs {
 			h := w.webHosts[s.ID]
-			if h == nil || h.spec.Config != s.Config {
+			if h == nil || h.view == 0 || h.spec.Config != s.Config {
 				continue
 			}
 			switch s.Mode {
@@ -572,7 +704,7 @@ func (h *webHost) clearSnapshot() {
 
 func (h *webHost) snapshotEvent() {
 	h.w.app.Post(func() {
-		if h.view != 0 && h.w.live() {
+		if h.view != 0 && h.w.live() && h.w.webActive() {
 			h.w.h.HostEvent(h.spec.ID, platform.WebViewEvent{Kind: platform.WebViewEventSnapshot})
 		}
 	})
@@ -597,7 +729,7 @@ func (h *webHost) refreshSnapshot() {
 	h.serial++
 	serial := h.serial
 	h.takeSnapshot(next.rect, func(img objc.ID) {
-		if h.view == 0 || h.spec.Mode != platform.HostSnapshot || h.serial != serial {
+		if !h.w.webActive() || h.view == 0 || h.spec.Mode != platform.HostSnapshot || h.serial != serial {
 			return
 		}
 		if img != 0 {
@@ -612,7 +744,7 @@ func (h *webHost) refreshSnapshot() {
 		h.ready = true
 		// WebKit calls back on the UI thread. Snapshot events only
 		// invalidate the frame, so request it before returning to AppKit.
-		if h.w.live() {
+		if h.w.live() && h.w.webActive() {
 			h.w.h.HostEvent(h.spec.ID, platform.WebViewEvent{Kind: platform.WebViewEventSnapshot})
 		}
 	})
@@ -620,15 +752,12 @@ func (h *webHost) refreshSnapshot() {
 
 func (h *webHost) takeSnapshot(region platform.Rect, done func(objc.ID)) {
 	assertMain("WKWebView.takeSnapshot")
-	if h.dialogOpen() {
-		// WebKit does not complete a snapshot while a dialog blocks the
-		// page. Fail like WebKit would, asynchronously: done may report a
-		// host event, which must not run inside SyncHosts.
-		h.w.app.Post(func() { done(0) })
-		return
-	}
-	if region.Empty() {
-		done(0)
+	if h.dialogOpen() || region.Empty() || !h.w.webActive() || h.view == 0 {
+		// Fail asynchronously like WebKit does: done may report a host event,
+		// which must never run synchronously inside SyncHosts.
+		if h.w != nil && h.w.app != nil {
+			h.w.app.Post(func() { done(0) })
+		}
 		return
 	}
 	r := nsRect{Origin: nsPoint{X: float64(region.X), Y: float64(region.Y)}, Size: nsSize{W: float64(region.W), H: float64(region.H)}}
@@ -652,6 +781,10 @@ func (h *webHost) takeSnapshot(region platform.Rect, done func(objc.ID)) {
 // while the asynchronous call is outstanding, so a late callback can finish.
 func (h *webHost) newBlock(fn func(objc.ID, objc.ID)) objc.Block {
 	b := objc.NewBlock(func(b objc.Block, value, err objc.ID) {
+		if h.w != nil && h.w.app != nil {
+			h.w.app.enterCallback()
+			defer h.w.app.leaveCallback()
+		}
 		defer h.releaseBlock(b)
 		fn(value, err)
 	})

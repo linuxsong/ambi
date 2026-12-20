@@ -291,8 +291,14 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 				run: r.style}
 			if b, ok := glyphInkBox(rec, g.Glyph, size); ok {
 				x := x0 + int64(sg.xoff)
-				sg.inkL = x + int64(b.x0)*64 - 32
-				sg.inkR = x + int64(b.x1)*64 + 32
+				inkPad := int64(32)
+				if rec.dw != nil {
+					// DirectWrite grid fitting can expand masks up to 1 px past
+					// unhinted design bounds in addition to subpixel phase shift.
+					inkPad = 96
+				}
+				sg.inkL = x + int64(b.x0)*64 - inkPad
+				sg.inkR = x + int64(b.x1)*64 + inkPad
 			}
 			sh.glyphs = append(sh.glyphs, sg)
 		}
@@ -654,6 +660,10 @@ const maxFallbackMisses = 1024
 // the chain's Han convention, others for the language itself; chains
 // without one let CoreText apply the system's preferred languages.
 func (fs *FontSystem) fallbackFace(ch *chain, g []rune) *faceRec {
+	if fs.directWrite {
+		_, allowEmoji := classifyEmoji(g)
+		return fs.fallbackFaceDW(ch, g, allowEmoji)
+	}
 	if !fs.coreText || ch.misses[string(g)] {
 		return nil
 	}

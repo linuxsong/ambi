@@ -57,7 +57,11 @@ func addExpense(t *testing.T, w *ui.Headless, amount string, cat int, note, date
 	w.Type(amount)
 	if cat > 0 {
 		must(t, w.Click("budget/form/category"))
-		must(t, w.Click("budget/form/category/options/opt"+string(rune('0'+cat))))
+		opts := w.Find("budget/form/category/options")
+		if opts == nil || cat >= len(opts.Children) {
+			t.Fatalf("category options missing for index %d: %+v", cat, opts)
+		}
+		must(t, w.Click(opts.Children[cat].ID))
 	}
 	if date != "" {
 		must(t, w.Click("budget/form/date"))
@@ -155,7 +159,11 @@ func TestFilterAndSearch(t *testing.T) {
 	}
 	// Category filter.
 	must(t, w.Click("budget/filter"))
-	must(t, w.Click("budget/filter/options/opt1")) // Food
+	filterOpts := w.Find("budget/filter/options")
+	if filterOpts == nil || len(filterOpts.Children) < 2 {
+		t.Fatalf("filter options missing: %+v", filterOpts)
+	}
+	must(t, w.Click(filterOpts.Children[1].ID)) // Food
 	if got := strings.Join(rows(w), "|"); got != "2026-11-02 Food $5.50 Coffee beans|2026-11-01 Food $10.00 Groceries" {
 		t.Fatalf("food rows = %q", got)
 	}

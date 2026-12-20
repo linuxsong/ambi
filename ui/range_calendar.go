@@ -1110,7 +1110,7 @@ func (w *windowRuntime) escapeRangeCalendar(n *node) bool {
 	if len(f.root.children) > 1 {
 		for i := len(f.root.children) - 1; i >= 1; i-- {
 			l := f.root.children[i]
-			if l.layer == nil || l.layer.onDismiss == nil || l.layer.scrim || l.layer.noEscapeDismiss || f.blocked(l) {
+			if l.isHidden() || l.layer == nil || l.layer.onDismiss == nil || l.layer.scrim || l.layer.noEscapeDismiss || f.blocked(l) {
 				continue
 			}
 			if n == nil || f.contains(l, n) {

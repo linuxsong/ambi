@@ -27,7 +27,7 @@ func setMenuBarTestMenus(t *testing.T, h *Headless, menus ...Menu) {
 	must(t, err)
 }
 
-func newMenuBarTest(t *testing.T) (*Headless, *[]string) {
+func newMenuBarTestWithOptions(t *testing.T, manualClock bool) (*Headless, *[]string) {
 	t.Helper()
 	var calls []string
 	record := func(cx *Cx) error {
@@ -47,7 +47,7 @@ func newMenuBarTest(t *testing.T) (*Headless, *[]string) {
 			return nil
 		}))
 	})
-	h := NewHeadless(root, HeadlessOptions{Width: 500, Height: 320, verifyIncremental: true})
+	h := NewHeadless(root, HeadlessOptions{Width: 500, Height: 320, ManualClock: manualClock, verifyIncremental: true})
 	t.Cleanup(h.Close)
 	setMenuBarTestMenus(t, h,
 		Menu{Title: "File", Items: []MenuItem{
@@ -67,6 +67,11 @@ func newMenuBarTest(t *testing.T) (*Headless, *[]string) {
 	noErrors(t, h)
 	h.Focus(menuBarTestFocus)
 	return h, &calls
+}
+
+func newMenuBarTest(t *testing.T) (*Headless, *[]string) {
+	t.Helper()
+	return newMenuBarTestWithOptions(t, false)
 }
 
 func checkMenuBarTitle(t *testing.T, h *Headless, id, label string, open bool) {
@@ -299,11 +304,15 @@ func TestMenuBarSubmenuKeyboard(t *testing.T) {
 }
 
 func TestMenuBarSubmenuPointer(t *testing.T) {
-	h, calls := newMenuBarTest(t)
+	h, calls := newMenuBarTestWithOptions(t, true)
 	popup := menuBarTestFirst + "/menu"
 	parent := popup + "/more"
 	must(t, h.Click(menuBarTestFirst))
 	must(t, h.Hover(parent))
+	if h.Find(parent+"/menu") != nil {
+		t.Fatal("hover opened submenu before open delay")
+	}
+	h.Advance(menuSubOpenDelay)
 	if h.Find(parent+"/menu") == nil {
 		t.Fatal("hover did not open submenu")
 	}
@@ -328,6 +337,7 @@ func TestMenuBarSubmenuPointer(t *testing.T) {
 		t.Fatalf("disabled items dispatched %v", *calls)
 	}
 	must(t, h.Hover(parent))
+	h.Advance(menuSubOpenDelay)
 	must(t, h.Hover(parent+"/menu/inspect"))
 	defaultParent := popup + "/item5"
 	must(t, h.Hover(defaultParent))
@@ -463,23 +473,27 @@ func TestMenuBarPrivateSecureEditRoles(t *testing.T) {
 
 func TestMenuBarDeeperItemIsLeaf(t *testing.T) {
 	h, calls := newMenuBarTest(t)
+	items := []MenuItem{{Title: "Item", Keys: "f6", Action: menuBarTestChoose, Items: []MenuItem{{Title: "Ignored"}}}}
+	for d := maxMenuDepth - 2; d >= 0; d-- {
+		items = []MenuItem{{Title: "Level", Items: items}}
+	}
 	var err error
 	h.Run(func(app *App) {
-		err = app.SetMenus(Menu{Title: "File", Items: []MenuItem{
-			{Title: "Recent", Items: []MenuItem{
-				{Title: "Item", Keys: "f6", Action: menuBarTestChoose, Items: []MenuItem{{Title: "Ignored"}}},
-			}},
-		}})
+		err = app.SetMenus(Menu{Title: "File", Items: items})
 	})
-	if err == nil || !strings.Contains(err.Error(), "File > Recent > Item") {
-		t.Fatalf("SetMenus error = %v", err)
+	if err == nil || !strings.Contains(err.Error(), "maximum depth") {
+		t.Fatalf("SetMenus error = %v, want maximum depth error", err)
 	}
 	must(t, h.Press("f6"))
 	must(t, h.Press("f10"))
-	must(t, h.Press("right"))
-	child := menuBarTestFirst + "/menu/item0/menu/item0"
+	child := menuBarTestFirst + "/menu"
+	for range maxMenuDepth - 1 {
+		must(t, h.Press("right"))
+		child += "/item0/menu"
+	}
+	child += "/item0"
 	if n := h.Find(child); n == nil || n.Expanded != nil {
-		t.Fatalf("deeper item was not displayed as a leaf: %+v", n)
+		t.Fatalf("item beyond maxMenuDepth was not displayed as a leaf: %+v", n)
 	}
 	must(t, h.Press("enter"))
 	if !slices.Equal(*calls, []string{menuBarTestFocus, menuBarTestFocus}) {

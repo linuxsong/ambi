@@ -12,16 +12,22 @@ import (
 // µ, ...).
 var prefixes = []string{"k", "M", "G", "T", "P", "E"}
 
+const (
+	minFixedValue   = 1e-6
+	maxPrefixValue  = 1e24 // keeps 1e21 formatted as "1000E" while bounding prefix expansion
+	maxTickDecimals = 15
+)
+
 // FormatNumber formats v compactly with at most three significant digits
 // and an SI suffix for thousands and up: 1.2k, 3.4M, 0.05, 12, -950.
 // Trailing zeros are dropped, so integers have no decimals. Magnitudes
-// below 1e-6 use exponent notation (1.5e-07); NaN and infinities are
-// "NaN", "Inf" and "-Inf".
+// below 1e-6 or at least 1e24 use exponent notation (1.5e-07, 1e+24); NaN and
+// infinities are "NaN", "Inf" and "-Inf".
 func FormatNumber(v float64) string {
 	if s, ok := special(v); ok {
 		return s
 	}
-	if math.Abs(v) < 1e-6 {
+	if a := math.Abs(v); a < minFixedValue || a >= maxPrefixValue {
 		return strconv.FormatFloat(v, 'g', 3, 64)
 	}
 	e := prefixExp(v)
@@ -55,8 +61,18 @@ func NumberTickFormat(step float64) func(float64) string {
 		if s, ok := special(v); ok {
 			return s
 		}
+		a := math.Abs(v)
+		if a >= maxPrefixValue {
+			return strconv.FormatFloat(v, 'g', 3, 64)
+		}
 		e := prefixExp(v)
 		decimals := max(0, e-stepExp)
+		if decimals > maxTickDecimals {
+			if a < minFixedValue {
+				return strconv.FormatFloat(v, 'g', 3, 64)
+			}
+			decimals = maxTickDecimals
+		}
 		return withPrefix(roundTo(v/math.Pow10(e), decimals), decimals, e)
 	}
 }
@@ -86,8 +102,18 @@ func prefixExp(v float64) int {
 }
 
 func roundTo(v float64, decimals int) float64 {
+	if decimals <= 0 {
+		return math.Round(v)
+	}
 	p := math.Pow10(decimals)
-	return math.Round(v*p) / p
+	if math.IsInf(p, 0) || math.IsNaN(p) || p == 0 {
+		return v
+	}
+	scaled := v * p
+	if math.IsInf(scaled, 0) || math.IsNaN(scaled) {
+		return v
+	}
+	return math.Round(scaled) / p
 }
 
 func withPrefix(v float64, decimals, e int) string {

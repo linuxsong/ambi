@@ -115,11 +115,11 @@ func (c *XYChart) XTimeDomain(from, to time.Time) *XYChart {
 }
 
 // XDomain sets the X domain of a numeric chart (default: the data's
-// range); zooming works as with XTimeDomain.
+// range); zooming works as with XTimeDomain. Both bounds must be finite.
 func (c *XYChart) XDomain(from, to float64) *XYChart { c.xDomain = &[2]float64{from, to}; return c }
 
 // YDomain sets the Y domain (default: the data's range, extended to round
-// tick values).
+// tick values). Both bounds must be finite.
 func (c *XYChart) YDomain(from, to float64) *XYChart { c.yDomain = &[2]float64{from, to}; return c }
 
 // YMin fixes the lower Y bound while the upper bound follows visible data
@@ -438,7 +438,10 @@ func (c *XYChart) resolveWithStrings(th *ui.Theme, strs *Strings) (*model, error
 	if c.label != "" {
 		m.label = c.label
 	}
-	if c.yMin != nil && (math.IsNaN(*c.yMin) || math.IsInf(*c.yMin, 0)) {
+	if c.yDomain != nil && (!finite64(c.yDomain[0]) || !finite64(c.yDomain[1])) {
+		return nil, c.errorf("YDomain must be finite")
+	}
+	if c.yMin != nil && !finite64(*c.yMin) {
 		return nil, c.errorf("YMin must be finite")
 	}
 	if err := c.checkX(); err != nil {
@@ -530,7 +533,7 @@ func (c *XYChart) resolveWithStrings(th *ui.Theme, strs *Strings) (*model, error
 	}
 	m.sorted = true
 	for i, x := range m.xs {
-		if x != x || i > 0 && x < m.xs[i-1] {
+		if !finite64(x) || i > 0 && x < m.xs[i-1] {
 			m.sorted = false
 			break
 		}
@@ -717,7 +720,7 @@ func (m *model) count() int {
 	if m.xDomain == nil {
 		return m.n
 	}
-	if m.sorted {
+	if m.sorted && !m.buckets {
 		return m.vis1 - m.vis0
 	}
 	k := 0
@@ -774,11 +777,11 @@ func (m *model) xExtent() (lo, hi float64) {
 	}
 	lo, hi = math.Inf(1), math.Inf(-1)
 	for i, x := range m.xs {
-		if math.IsNaN(x) {
+		if !finite64(x) {
 			continue
 		}
 		lo, hi = min(lo, x), max(hi, x)
-		if m.buckets && !math.IsNaN(m.maxEnds[i]) {
+		if m.buckets && finite64(m.maxEnds[i]) {
 			hi = max(hi, m.maxEnds[i])
 		}
 	}
@@ -820,6 +823,8 @@ func (c *XYChart) checkX() error {
 		return c.errorf("XDomain does not apply to XTime (use XTimeDomain)")
 	case c.xDomain != nil && c.xKind == xCategory:
 		return c.errorf("XDomain does not apply to XCategories")
+	case c.xDomain != nil && (!finite64(c.xDomain[0]) || !finite64(c.xDomain[1])):
+		return c.errorf("XDomain must be finite")
 	case c.xTimeFormat != nil && c.xKind != xTime:
 		return c.errorf("XTimeFormat needs XTime")
 	case c.xFormat != nil && c.xKind == xTime:
@@ -937,7 +942,7 @@ func (m *model) describe() string {
 			}
 		} else {
 			for i, x := range m.xs {
-				if !m.visible(i) || math.IsNaN(x) {
+				if !m.visible(i) || !finite64(x) {
 					continue
 				}
 				if lo < 0 || x < m.xs[lo] {

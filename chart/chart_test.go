@@ -1225,3 +1225,87 @@ func TestHoverEnd(t *testing.T) {
 		}
 	})
 }
+
+func TestPieSafetyAndTouchSelection(t *testing.T) {
+	t.Run("pos-inf-ignored-consistently", func(t *testing.T) {
+		var c *PieChart
+		headless(t, func() ui.Element {
+			c = Pie("inf-pie", Slice("valid", 10), Slice("inf", math.Inf(1))).PadAngle(0.4).Legend(NoLegend)
+			return c
+		}, 300, 200)
+		g := c.view.geom
+		r := &recorder{}
+		c.view.m.draw(r, g)
+		if fills := r.of("fill"); len(fills) != 1 {
+			t.Fatalf("drew %d slices, want 1 finite slice", len(fills))
+		}
+		if c.view.m.share(1) != "0%" {
+			t.Fatalf("inf slice share = %q, want 0%%", c.view.m.share(1))
+		}
+		sl := c.view.m.layout[1]
+		mid := (sl.StartAngle + sl.EndAngle) / 2
+		rad := float64(g.inner+g.outer) / 2
+		hx := g.cx + float32(rad*math.Sin(mid))
+		hy := g.cy - float32(rad*math.Cos(mid))
+		if idx, ok := c.view.m.index(g, hx, hy); ok {
+			t.Fatalf("index hit +Inf slice %d", idx)
+		}
+	})
+
+	t.Run("short-height-clamps-canvas-side", func(t *testing.T) {
+		w, _ := headless(t, func() ui.Element {
+			return Pie("short", Slice("A", 1)).Title("T").Height(20)
+		}, 300, 100)
+		if errs := w.Errors(); len(errs) != 0 {
+			t.Fatalf("unexpected build/layout errors for Height(20)+Title: %v", errs)
+		}
+		plot := w.Find("root/short/plot")
+		if plot == nil || plot.Bounds[2] < 0 || plot.Bounds[3] < 0 {
+			t.Fatalf("invalid short pie plot bounds: %+v", plot)
+		}
+	})
+
+	t.Run("first-keyboard-or-agent-tooltip-without-geom", func(t *testing.T) {
+		var c *PieChart
+		w, _ := headless(t, func() ui.Element {
+			c = Pie("first-key", Slice("A", 30), Slice("B", 70))
+			return c
+		}, 400, 240)
+		// Clear cached geometry to simulate keyboard/Agent selection before the first canvas paint.
+		c.view.geom = nil
+		ac := w.Agent()
+		if _, err := ac.Hello(agent.HelloParams{Client: "test", Capabilities: []string{agent.CapInteract}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ac.Invoke(agent.InvokeParams{Action: "chart.point", Target: "root/first-key", Arg: json.RawMessage(`0`)}); err != nil {
+			t.Fatal(err)
+		}
+		if tip := w.Find("root/first-key/plot/tip"); tip == nil || !strings.Contains(tipText(tip), "A") {
+			t.Fatalf("tooltip missing after first Agent selection without geom: %v", tip)
+		}
+	})
+
+	t.Run("touch-direct-click-without-hover", func(t *testing.T) {
+		var clicked []string
+		var c *PieChart
+		w, _ := headless(t, func() ui.Element {
+			c = Pie("touch", Slice("A", 50), Slice("B", 50)).Donut(0.4).
+				OnClick(func(_ *ui.Cx, h Hover) { clicked = append(clicked, h.Label) })
+			return c
+		}, 400, 240)
+		plot := w.Find("root/touch/plot")
+		g := c.view.geom
+		// Click slice A directly without a prior HoverAt (touch semantics).
+		ax := plot.Bounds[0] + g.cx + (g.inner+g.outer)/2
+		ay := plot.Bounds[1] + g.cy
+		w.ClickAt(ax, ay)
+		if strings.Join(clicked, ",") != "A" {
+			t.Fatalf("clicked = %v, want [A]", clicked)
+		}
+		// Clicking inside the donut hole clears selection and does not fire OnClick.
+		w.ClickAt(plot.Bounds[0]+g.cx, plot.Bounds[1]+g.cy)
+		if strings.Join(clicked, ",") != "A" {
+			t.Fatalf("hole click fired OnClick: %v", clicked)
+		}
+	})
+}

@@ -215,3 +215,80 @@ func TestNoPointsOmitsIsolatedLineCaps(t *testing.T) {
 		t.Fatalf("NoPoints left an isolated line cap: %v", cmds)
 	}
 }
+
+func TestDomainValidationAndExtremes(t *testing.T) {
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, err := Line("xbad", S("v", nil)).XValues([]float64{0, 1}).XDomain(v, 1).resolve(ui.LightTheme()); err == nil {
+			t.Errorf("accepted XDomain(%v, 1)", v)
+		}
+		if _, err := Line("xbad2", S("v", nil)).XValues([]float64{0, 1}).XDomain(0, v).resolve(ui.LightTheme()); err == nil {
+			t.Errorf("accepted XDomain(0, %v)", v)
+		}
+		if _, err := Line("ybad", S("v", nil)).YDomain(v, 1).resolve(ui.LightTheme()); err == nil {
+			t.Errorf("accepted YDomain(%v, 1)", v)
+		}
+		if _, err := Line("ybad2", S("v", nil)).YDomain(0, v).resolve(ui.LightTheme()); err == nil {
+			t.Errorf("accepted YDomain(0, %v)", v)
+		}
+	}
+
+	m, err := Line("infx", S("v", []float64{1, 2, 3, 4})).XValues([]float64{math.Inf(-1), 1, 2, math.Inf(1)}).resolve(ui.LightTheme())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lo, hi := m.xExtent(); lo != 1 || hi != 2 {
+		t.Fatalf("xExtent = [%v, %v], want [1, 2]", lo, hi)
+	}
+	if m.sorted {
+		t.Fatal("non-finite X values must not be treated as sorted")
+	}
+	if m.summary == "" || !containsNone(m.summary, "Inf") {
+		t.Fatalf("summary leaked non-finite X range: %q", m.summary)
+	}
+
+	for _, tc := range []struct {
+		name string
+		c    *XYChart
+	}{
+		{"equal-large-positive", Line("hi", S("v", []float64{1.7e308, 1.7e308}))},
+		{"equal-large-negative", Line("lo", S("v", []float64{-1.7e308, -1.7e308}))},
+		{"equal-max-float", Line("max", S("v", []float64{math.MaxFloat64, math.MaxFloat64}))},
+		{"ymin-large", Line("ymin", S("v", nil)).YMin(1.7e308)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mod, err := tc.c.resolve(ui.LightTheme())
+			if err != nil {
+				t.Fatal(err)
+			}
+			lo, hi := mod.yExtent()
+			if !finite64(lo) || !finite64(hi) || lo > hi {
+				t.Fatalf("yExtent = [%v, %v], want finite lo <= hi", lo, hi)
+			}
+		})
+	}
+}
+
+func containsNone(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return false
+		}
+	}
+	return true
+}
+
+func TestTimeBucketOverlapCount(t *testing.T) {
+	starts := []time.Time{t0, t0.Add(2 * time.Minute), t0.Add(4 * time.Minute)}
+	ends := []time.Time{t0.Add(10 * time.Minute), t0.Add(3 * time.Minute), t0.Add(10 * time.Minute)}
+	c := XY("buckets").
+		XTime(starts).
+		XTimeDomain(t0.Add(5*time.Minute), t0.Add(6*time.Minute)).
+		Layers(Bars(S("n", []float64{1, 2, 3})).Until(ends))
+	m, err := c.resolve(ui.LightTheme())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.count(); got != 2 {
+		t.Fatalf("count() = %d, want 2 visible overlapping buckets", got)
+	}
+}

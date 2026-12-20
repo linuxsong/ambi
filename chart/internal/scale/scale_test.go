@@ -241,6 +241,48 @@ func TestNumberTickFormat(t *testing.T) {
 	check(-0.012345, -0.012345, 3, "-0.0123")
 }
 
+func TestFormatNumberOverflowAndLargeValues(t *testing.T) {
+	for _, tc := range []struct {
+		v    float64
+		want string
+	}{
+		{1e21, "1000E"},
+		{1e24, "1e+24"},
+		{-1e308, "-1e+308"},
+		{1.23e25, "1.23e+25"},
+	} {
+		if got := FormatNumber(tc.v); got != tc.want {
+			t.Errorf("FormatNumber(%g) = %q, want %q", tc.v, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		step, v float64
+		want    string
+	}{
+		{1e-300, 1e300, "1e+300"},
+		{1e-300, 1.5, "1.5"},
+		{1e-300, 1000, "1k"},
+		{1e-300, 1e-20, "1e-20"},
+		{1e20, 1e24, "1e+24"},
+		{1e308, 1e308, "1e+308"},
+		{1e-323, math.SmallestNonzeroFloat64, "4.94e-324"},
+	} {
+		got := NumberTickFormat(tc.step)(tc.v)
+		if got != tc.want {
+			t.Errorf("NumberTickFormat(%g)(%g) = %q, want %q", tc.step, tc.v, got, tc.want)
+		}
+	}
+	if got := roundTo(1.2345, 0); got != 1 {
+		t.Errorf("roundTo(1.2345, 0) = %g, want 1", got)
+	}
+	if got := roundTo(1e250, 100); got != 1e250 {
+		t.Errorf("roundTo overflow = %g, want 1e250", got)
+	}
+	if got := roundTo(1.5, 400); got != 1.5 {
+		t.Errorf("roundTo inf pow10 = %g, want 1.5", got)
+	}
+}
+
 func TestReversedOverflowingSpan(t *testing.T) {
 	s := NewLinear(1e308, -1e308, 0, 100)
 	for i, x := range []float64{1e308, 5e307, 0, -5e307, -1e308} {

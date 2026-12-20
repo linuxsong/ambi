@@ -319,15 +319,24 @@ func (m *model) drawDots(s surface, p *plot, sr *rseries, r float32) {
 // barRect returns bar i's rectangle, or false for none (a missing value
 // or bucket end).
 func (l *rlayer) barRect(p *plot, i int, v float64) (x, y, w, h float32, ok bool) {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
+	if !finite64(v) {
 		return 0, 0, 0, 0, false
 	}
 	x0, x1, ok := p.barX(i, l.ends)
 	if !ok {
 		return 0, 0, 0, 0, false
 	}
-	y0, y1 := float32(p.y.Map(v)), float32(p.baseline())
-	return x0, min(y0, y1), x1 - x0, float32(math.Abs(float64(y1 - y0))), true
+	rawY := p.y.Map(v)
+	if math.IsNaN(rawY) {
+		return 0, 0, 0, 0, false
+	}
+	// Keep scaled off-chart bars finite in float32 while placing any rounded
+	// end strictly outside the clip region.
+	pad := float64(max(0, p.edge) + max(0, l.radius) + 1)
+	rawY = max(float64(p.top)-pad, min(float64(p.bottom)+pad, rawY))
+	y1 := p.baseline()
+	y0 := float32(rawY)
+	return x0, min(y0, float32(y1)), x1 - x0, float32(math.Abs(y1 - rawY)), true
 }
 
 // barX is the half-open span shared by drawing and hit testing. Only
@@ -348,16 +357,26 @@ func (p *plot) bandX(i int, ends []time.Time) (x0, x1 float32, ok bool) {
 		return 0, 0, false
 	}
 	if p.kind == xCategory {
-		x0 = float32(p.band.Map(i))
-		x1 = min(p.right, x0+float32(p.band.Bandwidth()))
-		return x0, x1, x1 > x0
+		left := p.band.Map(i)
+		right := left + p.band.Bandwidth()
+		if !finite64(left) || !finite64(right) {
+			return 0, 0, false
+		}
+		x0 = float32(left)
+		x1 = min(p.right, float32(right))
+		return x0, x1, finite64(float64(x0)) && finite64(float64(x1)) && x1 > x0
 	}
 	if i >= len(ends) {
 		return 0, 0, false
 	}
-	x0 = max(p.left, p.px[i])
-	x1 = min(p.right, float32(p.xl.Map(scale.UnixMs(ends[i]))))
-	return x0, x1, x1 > x0
+	startPx := float64(p.px[i])
+	endPx := p.xl.Map(scale.UnixMs(ends[i]))
+	if math.IsNaN(startPx) || math.IsNaN(endPx) {
+		return 0, 0, false
+	}
+	x0 = float32(max(float64(p.left), startPx))
+	x1 = float32(min(float64(p.right), endPx))
+	return x0, x1, finite64(float64(x0)) && finite64(float64(x1)) && x1 > x0
 }
 
 func (m *model) drawBars(s surface, p *plot, l rlayer) {

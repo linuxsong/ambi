@@ -185,7 +185,7 @@ func (m *model) yExtent() (lo, hi float64) {
 	if m.yMin != nil {
 		lo = *m.yMin
 		if hi <= lo {
-			hi = lo + max(1, math.Abs(lo)*0.1)
+			hi = expandUpper(lo)
 		}
 		return lo, hi
 	}
@@ -193,11 +193,33 @@ func (m *model) yExtent() (lo, hi float64) {
 	case lo > hi:
 		return 0, 1
 	case lo == hi:
-		d := math.Abs(lo) * 0.1
-		if d == 0 {
-			return 0, 1
-		}
-		return lo - d, hi + d
+		return expandEqualExtent(lo)
+	}
+	return lo, hi
+}
+
+func expandUpper(lo float64) float64 {
+	hi := lo + max(1, math.Abs(lo)*0.1)
+	if finite64(hi) && hi > lo {
+		return hi
+	}
+	if lo < math.MaxFloat64 {
+		return math.MaxFloat64
+	}
+	return lo
+}
+
+func expandEqualExtent(v float64) (lo, hi float64) {
+	d := math.Abs(v) * 0.1
+	if d == 0 {
+		return 0, 1
+	}
+	lo, hi = v-d, v+d
+	if !finite64(lo) {
+		lo = -math.MaxFloat64
+	}
+	if !finite64(hi) {
+		hi = math.MaxFloat64
 	}
 	return lo, hi
 }
@@ -271,13 +293,14 @@ func (m *model) layout(s surface, w, h float32) *plot {
 	}
 	p.yLabels = make([]string, len(p.yTicks))
 	var labelW float32
-	lastY := float32(math.Inf(1))
+	hasLast := false
+	var lastY float32
 	for i, v := range p.yTicks {
 		py := float32(p.y.Map(v))
-		if left != nil && left.values != nil && lastY-py < p.labelH {
+		if hasLast && left != nil && left.values != nil && math.Abs(float64(py-lastY)) < float64(p.labelH) {
 			continue // would overlap the previous label
 		}
-		lastY = py
+		hasLast, lastY = true, py
 		p.yLabels[i] = yfmt(v)
 		if left != nil {
 			lw, _ := s.MeasureText(p.yLabels[i], labelStyle)
@@ -462,7 +485,7 @@ func fitTicks[T comparable](count int, explicit bool, step func(int) T, gen func
 
 // truncateLabel shortens s with an ellipsis until it is at most room wide.
 func truncateLabel(s string, room float32, measure func(string) float32) string {
-	if measure(s) <= room {
+	if len(s) == 0 || measure(s) <= room {
 		return s
 	}
 	r := []rune(s)

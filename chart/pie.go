@@ -128,14 +128,14 @@ func (c *PieChart) Build(cx *ui.Cx) ui.Element {
 		}
 		m.slices = append(m.slices, rseries{name: s.label, values: []float64{s.value}, color: col})
 		values = append(values, s.value)
-		if s.value > 0 && !math.IsInf(s.value, 1) {
+		if isPositiveFinite(s.value) {
 			m.total += s.value
 		}
 	}
 	if math.IsInf(m.total, 1) {
 		// Keep percentages independent of the padding between slices.
 		for _, v := range values {
-			if v > 0 && !math.IsInf(v, 1) {
+			if isPositiveFinite(v) {
 				m.scaledTotal += v / 1e308
 			}
 		}
@@ -188,10 +188,12 @@ func (m *pieModel) missing() string {
 
 func (m *pieModel) value(i int) float64 { return m.slices[i].values[0] }
 
+func isPositiveFinite(v float64) bool { return v > 0 && finite64(v) }
+
 // share returns slice i's percentage of the total.
 func (m *pieModel) share(i int) string {
 	v := m.value(i)
-	if !(v > 0) || math.IsInf(v, 1) || m.total == 0 {
+	if !isPositiveFinite(v) || m.total == 0 {
 		return "0%"
 	}
 	ratio := v / m.total
@@ -240,10 +242,14 @@ type pieGeom struct {
 	paths                      []*vpath
 }
 
+func (m *pieModel) radii(w, h float32) (cx, cy, inner, outer float32) {
+	outer = max(0, min(w, h)/2-2)
+	return w / 2, h / 2, outer * m.donut, outer
+}
+
 func (m *pieModel) geometry(w, h float32) *pieGeom {
-	g := &pieGeom{w: w, h: h, cx: w / 2, cy: h / 2}
-	g.outer = max(0, min(w, h)/2-2)
-	g.inner = g.outer * m.donut
+	cx, cy, inner, outer := m.radii(w, h)
+	g := &pieGeom{w: w, h: h, cx: cx, cy: cy, inner: inner, outer: outer}
 	for _, sl := range m.layout {
 		g.paths = append(g.paths, &vpath{cmds: shape.Sector(float64(g.cx), float64(g.cy), float64(g.inner),
 			float64(g.outer), sl.StartAngle, sl.EndAngle, sl.PadAngle)})
@@ -257,7 +263,7 @@ func (m *pieModel) draw(s surface, g *pieGeom) {
 		return
 	}
 	for i, p := range g.paths {
-		if m.value(i) > 0 {
+		if isPositiveFinite(m.value(i)) {
 			s.fill(p, m.slices[i].color)
 		}
 	}
@@ -275,7 +281,7 @@ func (m *pieModel) index(g *pieGeom, x, y float32) (int, bool) {
 		a += 2 * math.Pi
 	}
 	for i, sl := range m.layout {
-		if m.value(i) > 0 && a >= sl.StartAngle && a < sl.EndAngle {
+		if isPositiveFinite(m.value(i)) && a >= sl.StartAngle && a < sl.EndAngle {
 			return i, true
 		}
 	}
@@ -356,12 +362,18 @@ func (v *pieView) render(cx *ui.Cx, ref *ui.Ref) ui.Element {
 	if m.title != "" {
 		side -= 24
 	}
+	side = max(0, side)
 	canvas := ui.Canvas(func(p *ui.Painter) {
 		w, h := p.Size()
 		m.draw(painterSurface{p}, v.geomFor(w, h))
 	}).ID("plot").Ref(ref).Width(side).Shrink(1).MinWidth(0).MinHeight(0).
 		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) { v.pointer(e.LocalX, e.LocalY) }).
-		OnPointerLeave(func(cx *ui.Cx) { v.hovering = false })
+		OnPointerLeave(func(cx *ui.Cx) { v.hovering = false }).
+		OnDrag(func(cx *ui.Cx, e ui.DragEvent) {
+			if e.Phase == ui.DragStart {
+				v.pointer(e.LocalX, e.LocalY)
+			}
+		})
 	if m.onClick != nil {
 		canvas.OnClick(func(cx *ui.Cx) {
 			if v.hovering && ref.ID() != "" {
@@ -369,13 +381,19 @@ func (v *pieView) render(cx *ui.Cx, ref *ui.Ref) ui.Element {
 			}
 		})
 	}
-	if i := v.current(); i >= 0 && v.geom != nil {
+	if i := v.current(); i >= 0 {
 		ax, ay := v.ax, v.ay
 		if !v.hovering {
-			sl, g := m.layout[i], v.geom
+			sl := m.layout[i]
+			var cx0, cy0, inner, outer float32
+			if v.geom != nil {
+				cx0, cy0, inner, outer = v.geom.cx, v.geom.cy, v.geom.inner, v.geom.outer
+			} else {
+				cx0, cy0, inner, outer = m.radii(side, side)
+			}
 			mid := (sl.StartAngle + sl.EndAngle) / 2
-			r := float64(g.inner+g.outer) / 2
-			ax, ay = g.cx+float32(r*math.Sin(mid)), g.cy-float32(r*math.Cos(mid))
+			r := float64(inner+outer) / 2
+			ax, ay = cx0+float32(r*math.Sin(mid)), cy0-float32(r*math.Cos(mid))
 		}
 		canvas.Child(tooltipAt(cx, ax, ay, m.hover(i), m.tooltip))
 	}

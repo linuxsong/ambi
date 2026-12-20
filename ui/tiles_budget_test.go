@@ -169,11 +169,19 @@ func TestPathCacheGridBudgetCapAndOverBudgetEviction(t *testing.T) {
 		t.Fatalf("pixel entries must survive geometry release: got %d, want %d", len(c.entries), capEntries+1)
 	}
 
-	// On the next frame, entry #1 goes off-screen (not touched) while another cold
-	// entry pushes gridBytes over budget -> entry #1 must now be evicted cleanly.
-	tlExtra2 := paint.NewTiles(s, r)
-	kept = append(kept, tlExtra2)
-	c.put(&pathEntry{key: uint64(capEntries + 2), tiles: tlExtra2})
+	// On the next frame, entry #1 goes off-screen (not touched) while new cold
+	// entries push gridBytes over budget -> entry #1 must now be evicted cleanly.
+	var nextFrame []*paint.Tiles
+	for c.gridBytes <= pathCacheGridBudget {
+		tl := paint.NewTiles(s, r)
+		if tl.GeometryBytes() <= 0 {
+			tl.Discard()
+			t.Fatal("invalid Tiles GeometryBytes")
+		}
+		kept = append(kept, tl)
+		nextFrame = append(nextFrame, tl)
+		c.put(&pathEntry{key: uint64(len(kept)), tiles: tl})
+	}
 	c.endFrame()
 	if c.gridBytes > pathCacheGridBudget {
 		t.Fatalf("expected gridBytes <= %d after entry #1 went off-screen, got %d", pathCacheGridBudget, c.gridBytes)
@@ -181,8 +189,10 @@ func TestPathCacheGridBudgetCapAndOverBudgetEviction(t *testing.T) {
 	if kept[0].HasGeometry() {
 		t.Fatal("entry #1 should be released once off-screen and over budget")
 	}
-	if !tlExtra2.HasGeometry() {
-		t.Fatal("current-frame entry #cap+2 should keep geometry")
+	for i, tl := range nextFrame {
+		if !tl.HasGeometry() {
+			t.Fatalf("current-frame entry #%d should keep geometry", capEntries+2+i)
+		}
 	}
 
 	c.discardAll()

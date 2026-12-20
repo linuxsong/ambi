@@ -83,7 +83,11 @@ func (t *LayerTransform) Map(origin, p Point) (Point, bool) {
 	if !(w >= NearPlane) {
 		return Point{}, false
 	}
-	return Point{float32(float64(origin.X) + x/w), float32(float64(origin.Y) + y/w)}, true
+	px, py := float32(float64(origin.X)+x/w), float32(float64(origin.Y)+y/w)
+	if !finite32(px) || !finite32(py) {
+		return Point{}, false
+	}
+	return Point{px, py}, true
 }
 
 // Unmap returns the content point that a layer with transform t and the
@@ -100,7 +104,11 @@ func (t *LayerTransform) Unmap(origin, q Point) (Point, bool) {
 	if !(s > 0) || s*NearPlane > 1 {
 		return Point{}, false
 	}
-	return Point{float32(float64(origin.X) + u/s), float32(float64(origin.Y) + v/s)}, true
+	px, py := float32(float64(origin.X)+u/s), float32(float64(origin.Y)+v/s)
+	if !finite32(px) || !finite32(py) {
+		return Point{}, false
+	}
+	return Point{px, py}, true
 }
 
 // ProjectRect returns the bounding box of where a layer with transform t
@@ -108,6 +116,11 @@ func (t *LayerTransform) Unmap(origin, q Point) (Point, bool) {
 // in front of the near plane, projected. It is empty when no part of r is
 // in front, and its coordinates are finite.
 func (t *LayerTransform) ProjectRect(origin Point, r Rect) Rect {
+	for _, v := range t.H {
+		if !finite32(v) {
+			return Rect{}
+		}
+	}
 	h := t.h64()
 	var pg polygon
 	if !pg.rect(origin, r) {
@@ -122,9 +135,15 @@ func (t *LayerTransform) ProjectRect(origin Point, r Rect) Rect {
 	for _, p := range pg.p[:pg.n] {
 		w := max(h[6]*p[0]+h[7]*p[1]+h[8], NearPlane)
 		x, y := (h[0]*p[0]+h[1]*p[1]+h[2])/w, (h[3]*p[0]+h[4]*p[1]+h[5])/w
+		if !finite64(x) || !finite64(y) {
+			return Rect{}
+		}
 		x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
 	}
 	ox, oy := float64(origin.X), float64(origin.Y)
+	if !finite64(ox+x0) || !finite64(ox+x1) || !finite64(oy+y0) || !finite64(oy+y1) {
+		return Rect{}
+	}
 	x0, x1 = clampProjected(ox+x0), clampProjected(ox+x1)
 	y0, y1 = clampProjected(oy+y0), clampProjected(oy+y1)
 	return Rect{float32(x0), float32(y0), float32(x1 - x0), float32(y1 - y0)}
@@ -170,6 +189,9 @@ func (t *LayerTransform) visible(origin Point, bounds, clip Rect) Rect {
 	const footprint = 1
 	x0, x1 = math.Floor(ox+x0-footprint), math.Ceil(ox+x1+footprint)
 	y0, y1 = math.Floor(oy+y0-footprint), math.Ceil(oy+y1+footprint)
+	if !finite64(x0) || !finite64(x1) || !finite64(y0) || !finite64(y1) {
+		return Rect{}
+	}
 	return Rect{float32(x0), float32(y0), float32(x1 - x0), float32(y1 - y0)}.Intersect(bounds)
 }
 
@@ -267,6 +289,9 @@ func invert3(h [9]float64) ([9]float64, bool) {
 	}
 	for i := range adj {
 		adj[i] /= det
+		if !finite64(adj[i]) {
+			return adj, false
+		}
 	}
 	return adj, true
 }
@@ -320,8 +345,18 @@ func (pg *polygon) clip(a, b, c float64) {
 			add(p)
 		}
 		if fp > 0 && fq < 0 || fp < 0 && fq > 0 {
-			s := fp / (fp - fq)
-			add([2]float64{p[0] + s*(q[0]-p[0]), p[1] + s*(q[1]-p[1])})
+			diff := fp - fq
+			s := fp / diff
+			if !finite64(diff) {
+				s = (0.5 * fp) / (0.5*fp - 0.5*fq)
+			}
+			if finite64(s) {
+				vx := p[0] + s*(q[0]-p[0])
+				vy := p[1] + s*(q[1]-p[1])
+				if finite64(vx) && finite64(vy) {
+					add([2]float64{vx, vy})
+				}
+			}
 		}
 	}
 	pg.n, pg.p = m, out

@@ -517,7 +517,7 @@ func TestGUITextInputClientCommands(t *testing.T) {
 		{Down: true, Key: "enter"},
 		{Down: true, Key: "left", Mods: cmd | shift},
 		{Down: true, Key: "enter", Mods: shift},
-		{Down: true, Key: "left", Mods: cmd},
+		{Down: true, Key: "a", Text: "a", Mods: ctrl, Command: platform.EditCommandParagraphStart},
 		{Down: true, Key: "up", Mods: alt},
 		{Down: true, Key: "space", Mods: ctrl},
 		{Down: true, Key: "backspace", Repeat: true},

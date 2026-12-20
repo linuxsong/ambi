@@ -582,7 +582,7 @@ func TestForwardHoverMenuWebViewAndRichConsumers(t *testing.T) {
 				),
 			)
 		})
-		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 280, verifyIncremental: true})
+		h := NewHeadless(v, HeadlessOptions{Width: 320, Height: 280, ManualClock: true, verifyIncremental: true})
 		defer h.Close()
 		if err := h.Click("root/btn"); err != nil {
 			t.Fatal(err)
@@ -601,6 +601,10 @@ func TestForwardHoverMenuWebViewAndRichConsumers(t *testing.T) {
 		if err := h.Hover("root/btn/menu/sub"); err != nil {
 			t.Fatal(err)
 		}
+		if h.Find("root/btn/menu/sub/menu/leaf") != nil {
+			t.Fatal("hovering submenu item opened submenu before delay")
+		}
+		h.Advance(menuSubOpenDelay)
 		if h.Find("root/btn/menu/sub/menu/leaf") == nil {
 			t.Fatal("hovering submenu item via isHovered did not open submenu")
 		}
@@ -634,7 +638,7 @@ func TestForwardHoverMenuWebViewAndRichConsumers(t *testing.T) {
 		})
 		movePointer(h, firstCenter)
 		h.do(func() {
-			if st := h.w.states["root/btn"]; st == nil || st.menu == nil || st.menu.active != 0 {
+			if st := h.w.states["root/btn"]; st == nil || st.menu == nil || st.menu.rootActive() != 0 {
 				t.Errorf("returning pointer after PointerDown did not restore active item, state=%+v", st)
 			}
 		})
@@ -1117,8 +1121,8 @@ func TestForwardHoverWebViewContextMenuClearMovedKeyAt(t *testing.T) {
 	must(t, h.Press("down"))
 	h.do(func() {
 		ms := h.w.hosts["root/wv"].ctxMenu.ms
-		if ms.active != 2 || ms.keyAt == nil {
-			t.Errorf("Down did not advance active / latch keyAt: active=%d keyAt=%v", ms.active, ms.keyAt)
+		if ms.rootActive() != 2 || ms.keyAt == nil {
+			t.Errorf("Down did not advance active / latch keyAt: active=%d keyAt=%v", ms.rootActive(), ms.keyAt)
 		}
 	})
 

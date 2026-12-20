@@ -615,6 +615,9 @@ func withDerivedClock(clock *derivedClock, compute func()) {
 	defer func() {
 		derivedComputations.Add(-1)
 		clock.domain.computing, clock.active = previous, false
+		if previous == nil {
+			clock.domain.maybeWakeDisplayRefresh()
+		}
 	}()
 	compute()
 }

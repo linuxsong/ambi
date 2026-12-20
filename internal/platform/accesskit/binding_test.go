@@ -208,6 +208,8 @@ func TestBindingTableCoordinates(t *testing.T) {
 	}{
 		{"row_count", roleTable, &tableProperties{rowCount: new(10000)}, 10000},
 		{"column_count", roleTable, &tableProperties{columnCount: new(4)}, 4},
+		{"row_count", roleTreeGrid, &tableProperties{rowCount: new(42)}, 42},
+		{"column_count", roleTreeGrid, &tableProperties{columnCount: new(5)}, 5},
 		{"row_index", roleRow, &tableProperties{rowIndex: new(511)}, 511},
 		{"row_index", roleCell, &tableProperties{rowIndex: new(0), columnIndex: new(3)}, 0},
 		{"column_index", roleCell, &tableProperties{columnIndex: new(0)}, 0},
@@ -218,7 +220,7 @@ func TestBindingTableCoordinates(t *testing.T) {
 		}
 		n := lib.common.makeNode(node{role: tc.role, table: tc.properties})
 		wantRole := tc.role
-		if runtime.GOOS == "darwin" && wantRole == roleTable {
+		if runtime.GOOS == "darwin" && isTableCollectionRole(wantRole) {
 			wantRole = roleGroup
 		}
 		if got := nativeRole(n); got != wantRole {
@@ -258,6 +260,13 @@ func TestBindingTableCoordinates(t *testing.T) {
 		t.Errorf("first level = %v, want 0", got)
 	}
 	free(first)
+
+	// Verify the pinned library accepts roleTreeGrid (130) directly as well as its fallback role.
+	rawTreeGrid := lib.common.nodeNew(roleTreeGrid)
+	if got := nativeRole(rawTreeGrid); got != roleTreeGrid {
+		t.Errorf("native roleTreeGrid = %v, want %v (130)", got, roleTreeGrid)
+	}
+	free(rawTreeGrid)
 
 	nested := lib.common.makeNode(node{role: roleTreeItem, level: 2, positionInSet: new(5)})
 	if got := readPos(nested); got != (optionalIndex{true, 5}) {
@@ -912,7 +921,7 @@ func TestBindingLiveOffAndAtomic(t *testing.T) {
 		}
 	}
 
-	unset := lib.common.makeNode(describe(2, &platform.AXNode{Role: "group", Checked: -1}, rect{}, 0))
+	unset := lib.common.makeNode(describe(2, &platform.AXNode{Role: "group", Checked: -1}, rect{}, collectionContext{}))
 	if got := readLive(unset); got.hasValue {
 		t.Errorf("unset node accesskit_node_live = %+v, want unset", got)
 	}
@@ -921,7 +930,7 @@ func TestBindingLiveOffAndAtomic(t *testing.T) {
 	}
 	free(unset)
 
-	explicitOff := lib.common.makeNode(describe(3, &platform.AXNode{Role: "status", Live: "off", LiveAtomic: true, Checked: -1}, rect{}, 0))
+	explicitOff := lib.common.makeNode(describe(3, &platform.AXNode{Role: "status", Live: "off", LiveAtomic: true, Checked: -1}, rect{}, collectionContext{}))
 	if got := readLive(explicitOff); !got.hasValue || got.value != liveOff {
 		t.Errorf("explicit LiveOff accesskit_node_live = %+v, want {true %d}", got, liveOff)
 	}
@@ -930,7 +939,7 @@ func TestBindingLiveOffAndAtomic(t *testing.T) {
 	}
 	free(explicitOff)
 
-	polite := lib.common.makeNode(describe(4, &platform.AXNode{Role: "group", Live: "polite", Checked: -1}, rect{}, 0))
+	polite := lib.common.makeNode(describe(4, &platform.AXNode{Role: "group", Live: "polite", Checked: -1}, rect{}, collectionContext{}))
 	if got := readLive(polite); !got.hasValue || got.value != livePolite {
 		t.Errorf("LivePolite accesskit_node_live = %+v, want {true %d}", got, livePolite)
 	}

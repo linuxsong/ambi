@@ -1,6 +1,9 @@
 package ui
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 type buttonEmphasis uint8
 
@@ -583,10 +586,12 @@ type textFieldSpec struct {
 	onChange     func(cx *Cx, value string)
 	onPaste      func(cx *Cx, formats DataFormat) bool
 	multiline    bool
+	acceptsTab   bool // multi-line Tab indents and Shift-Tab unindents when editable
+	secure       bool // password field (single-line only)
+	readOnly     bool // selectable and copyable, not editable (drawn everywhere)
+	dynamicValue bool // true for framework-internal dynamic drafts and List rows
 	rows         int
-	secure       bool        // password field (single-line only)
-	readOnly     bool        // selectable and copyable, not editable (drawn everywhere)
-	dynamicValue bool        // true for framework-internal dynamic drafts and List rows
+	maxRows      int
 	editor       *editorSpec // Editor: self-drawn everywhere, decorations, completion
 	number       *numberSpec // NumberField: self-drawn everywhere
 	// onKey sees keys before the editing keys (a searchable Select's
@@ -667,7 +672,7 @@ type ListElement[T any] struct {
 	focusable   bool
 	tableRows   bool // this List owns the vertical axis of its Table
 	popupMode   bool // rendered in an overlay without stealing focus
-	popupOwner  string
+	popup       *popupListSpec
 	// layoutKey changes when the row layout changes without the list
 	// width changing (a table's column widths): measured heights are
 	// dropped then.
@@ -810,8 +815,81 @@ func (l *ListElement[T]) Label(label string) *ListElement[T] {
 // never steal focus from ownerID. ownerID must be a full resolved node ID; an
 // empty ownerID resolves the owning control from the enclosing overlay layer.
 func (l *ListElement[T]) withPopupMode(ownerID string) *ListElement[T] {
-	l.popupMode, l.popupOwner = true, ownerID
+	l.popupMode = true
+	if ownerID != "" {
+		l.popup = &popupListSpec{ownerID: ownerID}
+	} else {
+		l.popup = nil
+	}
 	return l
+}
+
+func (l *ListElement[T]) withPopupSpec(p *popupListSpec) *ListElement[T] {
+	l.popupMode = true
+	l.popup = p
+	return l
+}
+
+// popupSectionCache caches non-header counts and prefix indices for a sectioned
+// popup list. It is reused across frames only when backed by an observable
+// model whose notifier version matches; otherwise it serves the current build.
+type popupSectionCache struct {
+	valid        bool
+	owner        any
+	notifier     *ModelNotifier
+	structVer    uint64
+	keyChangeVer uint64
+	n            int
+	itemCount    int
+	prefix       []int32 // len == n+1; prefix[i] counts non-header rows in [0, i)
+}
+
+func (c *popupSectionCache) clone() *popupSectionCache {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.prefix = slices.Clone(c.prefix)
+	return &cp
+}
+
+func (c *popupSectionCache) matches(owner any, n int, notifier *ModelNotifier) bool {
+	if c == nil || !c.valid || c.owner != owner || c.n != n || len(c.prefix) != n+1 {
+		return false
+	}
+	return notifier != nil && c.notifier == notifier &&
+		c.structVer == notifier.structVer &&
+		c.keyChangeVer == notifier.keyChangeVer
+}
+
+func (c *popupSectionCache) equal(other *popupSectionCache) bool {
+	if c == nil || other == nil {
+		return c == other
+	}
+	return c.valid == other.valid &&
+		c.owner == other.owner &&
+		c.notifier == other.notifier &&
+		c.structVer == other.structVer &&
+		c.keyChangeVer == other.keyChangeVer &&
+		c.n == other.n &&
+		c.itemCount == other.itemCount &&
+		slices.Equal(c.prefix, other.prefix)
+}
+
+// popupListSpec holds cold configuration for popup-companion virtual lists so
+// listSpec keeps its compact hot layout.
+type popupListSpec struct {
+	ownerID        string                         // full owner ID when specified explicitly
+	activeRow      int                            // highlighted option index (-1 for none)
+	hasActiveRow   bool                           // decouples activeRow from committed selected
+	customRowStyle bool                           // caller manages row selection/hover visuals
+	isDisabled     func(i int) bool               // row-level disabled predicate for options
+	rowID          func(i int, key string) string // opaque row node ID builder (nil uses key)
+	resolveRowID   func(rowID string) string      // maps opaque row ID back to logical key
+	rowLabel       func(i int) string             // explicit semantic label for option rows
+	onSelect       func(cx *Cx, i int, key string, want bool)
+	cacheOwner     any
+	sectionCache   *popupSectionCache
 }
 
 type listSpec struct {
@@ -840,10 +918,10 @@ type listSpec struct {
 	itemCount   int
 	// cursorRow is the keyboard cursor for multiple selection or navigation
 	// without selection. Paint rings the row if it is built.
-	cursorRow  int
-	id         string // full list ID and rows per page, set by the build
-	page       int
-	popupOwner string // full owner ID when set explicitly via withPopupMode
+	cursorRow int
+	id        string // full list ID and rows per page, set by the build
+	page      int
+	popup     *popupListSpec
 	// heightChanged is set when measurement updated the prefixes after
 	// this pass's row boxes were placed.
 	heightChanged bool
@@ -869,34 +947,35 @@ func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 		n = verifyPureValue(b.w, "List length:"+joinID(scope, l.id), m.Len)
 	}
 	spec := &listSpec{
-		n:          n,
-		model:      m,
-		key:        func(i int) string { return m.Key(i) }, // m may be nil (no rows)
-		row:        func(cx *Cx, i int) Element { return row(cx, m.Item(i), i) },
-		rowH:       rowH,
-		est:        l.est,
-		layoutKey:  l.layoutKey,
-		src:        l,
-		selected:   l.selected,
-		activate:   l.onActivate,
-		tree:       l.tree,
-		isHeader:   l.isHeader,
-		cursorRow:  -1,
-		tableRows:  l.tableRows,
-		popupOwner: l.popupOwner,
-		popupMode:  l.popupMode,
+		n:         n,
+		model:     m,
+		key:       func(i int) string { return m.Key(i) }, // m may be nil (no rows)
+		row:       func(cx *Cx, i int) Element { return row(cx, m.Item(i), i) },
+		rowH:      rowH,
+		est:       l.est,
+		layoutKey: l.layoutKey,
+		src:       l,
+		selected:  l.selected,
+		activate:  l.onActivate,
+		tree:      l.tree,
+		isHeader:  l.isHeader,
+		cursorRow: -1,
+		tableRows: l.tableRows,
+		popup:     l.popup,
+		popupMode: l.popupMode,
 	}
 	d.list = spec
+	hasPopupSelect := l.popup != nil && l.popup.onSelect != nil
 	if l.selection != nil {
 		spec.multi = &multiSelect{s: l.selection, change: l.onSelChange, hint: -1}
 		spec.selected = -1
-	} else if onSelect := l.onSelect; onSelect != nil || spec.activate != nil || l.focusable && spec.tree != nil && spec.tree.expand != nil {
+	} else if onSelect := l.onSelect; onSelect != nil || hasPopupSelect || spec.activate != nil || l.focusable && spec.tree != nil && spec.tree.expand != nil {
 		cur := l.selected
 		if spec.isHeaderRow(cur) {
 			cur = -1
 		}
 		var cursor *listCursor
-		if onSelect == nil {
+		if onSelect == nil && !hasPopupSelect {
 			st := b.state(joinID(scope, l.id))
 			cursor, _ = st.comp.(*listCursor)
 			if cursor == nil {
@@ -917,7 +996,11 @@ func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 				return
 			}
 			i = max(0, min(s.n-1, i))
-			if s.isHeaderRow(i) {
+			if !s.isSelectableRow(i) {
+				return
+			}
+			if s.popup != nil && s.popup.onSelect != nil {
+				s.commitRowSelect(cx, i, true)
 				return
 			}
 			// Resolve the key after OnSelect rebuilds the model. Queue first
@@ -935,7 +1018,7 @@ func (l *ListElement[T]) lowerList(b *builder, scope string) *DivElement {
 			}
 		}
 	}
-	spec.selectable = spec.multi != nil || l.onSelect != nil
+	spec.selectable = spec.multi != nil || l.onSelect != nil || hasPopupSelect
 	if !l.popupMode && (spec.multi != nil || spec.sel != nil) {
 		d.focusable = true
 		appKeys, typeahead := l.onKeyDown, l.typeahead

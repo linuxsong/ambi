@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+	"weak"
 )
 
 // ReadContext identifies the reactive read context for reading pure observable
@@ -167,6 +168,7 @@ func pureValueType(t reflect.Type) bool {
 // binding after the last window closes. Callback pointers and pending work
 // are cleared after use or when their readers go away.
 type valueDomain struct {
+	app          weak.Pointer[App]
 	phase        valueAppPhase
 	writes       uint64
 	computing    *derivedClock
@@ -213,8 +215,13 @@ const (
 )
 
 func (a *App) valueDomain() *valueDomain {
+	if a == nil {
+		return nil
+	}
 	if a.values == nil {
-		a.values = new(valueDomain)
+		a.values = &valueDomain{app: weak.Make(a)}
+	} else if a.values.app.Value() == nil {
+		a.values.app = weak.Make(a)
 	}
 	return a.values
 }
@@ -225,7 +232,19 @@ func (d *valueDomain) enter(p valueAppPhase) valueAppPhase {
 	return old
 }
 
-func (d *valueDomain) restore(p valueAppPhase) { d.phase = p }
+func (d *valueDomain) maybeWakeDisplayRefresh() {
+	if d == nil || d.phase != valueAppIdle || d.computing != nil {
+		return
+	}
+	if a := d.app.Value(); a != nil {
+		a.maybeSchedulePendingDisplayRefresh()
+	}
+}
+
+func (d *valueDomain) restore(p valueAppPhase) {
+	d.phase = p
+	d.maybeWakeDisplayRefresh()
+}
 
 // valueSource's atomic binding contains a noCopy guard understood by vet.
 // It also makes simultaneous first reads in different headless apps claim
@@ -269,7 +288,7 @@ func (s *valueSource) changedWithCause(cause renderCause) {
 func (s *valueSource) notifyChanged(cause renderCause) {
 	s.version++
 	id := ""
-	if frameMetricsEnabled && cause != causeWindowState && cause != causeWindowActive && cause != causeSystemPreferences {
+	if frameMetricsEnabled && cause != causeWindowState && cause != causeWindowActive && cause != causeSystemPreferences && cause != causeWindowDisplay {
 		id = valueCauseID(s)
 	}
 	if s.first != nil {
@@ -1090,4 +1109,5 @@ func (w *windowRuntime) closeValues() {
 	w.repaintBlocked = false
 	w.closeCanvasImages()
 	w.clearComponentLifecycleOnClose()
+	w.closeWindowEnv()
 }

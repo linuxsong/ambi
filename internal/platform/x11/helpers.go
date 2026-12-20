@@ -199,6 +199,8 @@ type crtcRate struct {
 	width, height uint32
 	hz            float64
 	outputName    string
+	outputID      uint64
+	crtcID        uint64
 	primary       bool
 }
 

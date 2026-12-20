@@ -203,6 +203,7 @@ type Context struct {
 	slotData    []float32
 
 	surfaces  map[*Surface]struct{}
+	readbacks []*ReadbackQueue
 	abandoned *AbandonedQuota
 	watch     *RenderWatch
 	stats     Stats
@@ -484,11 +485,75 @@ func (c *Context) fault() error {
 	return c.draw.Fault()
 }
 
-// Close releases every surface created from c and all GPU objects. It waits
-// for submitted work first. Close is idempotent.
+func (c *Context) registerReadback(q *ReadbackQueue) {
+	c.readbacks = append(c.readbacks, q)
+}
+
+func (c *Context) unregisterReadback(q *ReadbackQueue) {
+	for i, cur := range c.readbacks {
+		if cur != q {
+			continue
+		}
+		last := len(c.readbacks) - 1
+		c.readbacks[i] = c.readbacks[last]
+		c.readbacks[last] = nil
+		c.readbacks = c.readbacks[:last]
+		return
+	}
+}
+
+// ReadbackWakeup returns the shared backend completion notification channel for
+// all ReadbackQueues attached to c, or nil if c is nil, closed, or backed by a
+// device without asynchronous submission tracking. Because the underlying
+// channel is a single-consumer buffered(1) channel, callers running multiple
+// ReadbackQueues on one Context should wait on ReadbackWakeup and fan out via
+// PollReadbacks rather than reading individual queue Wakeup channels.
+func (c *Context) ReadbackWakeup() <-chan struct{} {
+	if c == nil || c.closed || c.draw == nil {
+		return nil
+	}
+	tracker, ok := c.draw.(webgpu.SubmissionTracker)
+	if !ok {
+		return nil
+	}
+	return tracker.Wakeup()
+}
+
+// PollReadbacks polls every ReadbackQueue currently attached to c in a snapshot
+// order and returns the total number of delivered results. Snapshotting ensures
+// callbacks that close or register queues cannot cause skipped entries.
+func (c *Context) PollReadbacks() int {
+	if c == nil || c.closed || len(c.readbacks) == 0 {
+		return 0
+	}
+	var stack [defaultReadbackInlineCap]*ReadbackQueue
+	var snapshot []*ReadbackQueue
+	if len(c.readbacks) <= len(stack) {
+		snapshot = stack[:len(c.readbacks)]
+	} else {
+		snapshot = make([]*ReadbackQueue, len(c.readbacks))
+	}
+	copy(snapshot, c.readbacks)
+
+	delivered := 0
+	for _, q := range snapshot {
+		if c.closed {
+			break
+		}
+		delivered += q.Poll()
+	}
+	return delivered
+}
+
+// Close releases every readback queue, surface created from c, and all GPU
+// objects. It waits for submitted work first. Close is idempotent.
 func (c *Context) Close() {
 	if c == nil || c.closed {
 		return
+	}
+	c.closed = true
+	for len(c.readbacks) > 0 {
+		c.readbacks[len(c.readbacks)-1].Close()
 	}
 	for s := range c.surfaces {
 		s.Close()

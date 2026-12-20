@@ -69,7 +69,7 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 	defer c.draw.ReleaseTextureView(view)
 
 	// Buffer copies need 256-byte aligned rows.
-	stride := (w*4 + 255) &^ 255
+	stride := readbackStride(w)
 	bufSize := uint64(stride * h)
 	buf := c.draw.CreateBuffer(webgpu.BufferDescriptor{
 		Label: "readback", Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: bufSize,
@@ -102,14 +102,11 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 	var img *image.RGBA
 	var mapError error
 	c.draw.MapRead(buf, 0, bufSize, func(data []byte, err error) {
-		mapError = err
 		if err != nil {
+			mapError = err
 			return
 		}
-		img = image.NewRGBA(image.Rect(0, 0, w, h))
-		for y := 0; y < h; y++ {
-			copy(img.Pix[y*img.Stride:y*img.Stride+w*4], data[y*stride:])
-		}
+		img, mapError = copyReadbackRGBA(data, w, h, stride, format)
 	})
 	if mapError != nil {
 		return nil, c.stageDeviceErr(mapError)
@@ -117,10 +114,32 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 	if img == nil {
 		return nil, errors.New("gpu: synchronous readback unavailable")
 	}
+	return img, c.fault()
+}
+
+// readbackStride rounds a 4-byte-per-pixel row width up to WebGPU's 256-byte
+// buffer-copy alignment requirement.
+func readbackStride(width int) int {
+	return (width*4 + 255) &^ 255
+}
+
+// copyReadbackRGBA copies tightly packed rows out of a borrowed mapped staging
+// buffer into an independent premultiplied RGBA image. Alpha values are
+// preserved verbatim; BGRA8Unorm sources swap only R and B channels.
+func copyReadbackRGBA(data []byte, width, height, stride int, format webgpu.TextureFormat) (*image.RGBA, error) {
+	rowBytes := width * 4
+	minBytes := (height-1)*stride + rowBytes
+	if len(data) < minBytes {
+		return nil, fmt.Errorf("gpu: short readback buffer (%d < %d bytes)", len(data), minBytes)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	for y := range height {
+		copy(img.Pix[y*img.Stride:y*img.Stride+rowBytes], data[y*stride:])
+	}
 	if format == webgpu.TextureFormatBGRA8Unorm {
 		for i := 0; i < len(img.Pix); i += 4 {
 			img.Pix[i], img.Pix[i+2] = img.Pix[i+2], img.Pix[i]
 		}
 	}
-	return img, c.fault()
+	return img, nil
 }

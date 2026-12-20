@@ -509,7 +509,7 @@ func TestCutRejectedClipboardPreservesSelection(t *testing.T) {
 				defer func() { a.plat = nil }()
 				switch route {
 				case "keyboard":
-					if !h.w.editKey(n, KeyEvent{Key: "x", Mods: modKey()}) {
+					if !h.w.editKey(n, KeyEvent{Key: "x", Mods: modKey()}, platform.EditCommandNone) {
 						t.Error("cut was not consumed")
 					}
 				case "context menu":

@@ -56,6 +56,14 @@ func (d *DivElement) DraggingStyle(fn func(s *Style)) *DivElement {
 	return d
 }
 
+// DragIgnore prevents a press on this element or its descendants from arming
+// an ancestor's Draggable drag (for example a close button inside a draggable
+// tab). It does not prevent dragging a Draggable nested inside this element.
+func (d *DivElement) DragIgnore() *DivElement {
+	d.flags |= divDragIgnore
+	return d
+}
+
 // DragOverStyle refines the style of a drop target while a drag is over it
 // (for example an insertion line as a top border).
 func (d *DivElement) DragOverStyle(fn func(s *Style)) *DivElement {
@@ -68,12 +76,49 @@ const (
 	autoScrollMax  = 900 // logical px per second at the very edge
 )
 
+type dragAxisLock uint8
+
+const (
+	dragAxisNone dragAxisLock = iota
+	dragAxisX
+	dragAxisY
+)
+
+// dragPreview holds a lightweight capsule snapshot so a drag preview stays
+// visible when its virtualized or scrolled source leaves the frame, or when
+// dragging multiple items.
+type dragPreview struct {
+	label string
+	count int
+}
+
+type indicatorKind uint8
+
+const (
+	indicatorNone indicatorKind = iota
+	indicatorLine
+	indicatorRing
+)
+
+// dragIndicator describes an insertion line or drop-target highlight box drawn
+// in the overlay pass after the main tree and before the drag ghost.
+type dragIndicator struct {
+	active   bool
+	kind     indicatorKind
+	rect     Rect
+	clip     Rect
+	startDot bool
+	vertical bool
+}
+
 // dndState is a pressed or active drag of a Draggable element, or an active
 // external OS drag hovering over the window.
 type dndState struct {
 	src        string
 	pressID    string
 	pressToken gestureToken
+	pointerID  pointerID
+	axisLock   dragAxisLock
 	data       any
 	start      Point
 	grab       Point // pointer offset from the source origin at press, in window pixels
@@ -85,12 +130,45 @@ type dndState struct {
 	extMarks   discreteInputMarks // invalidations covered by the last hover
 	last       Point              // pointer at the last move
 	over       string             // drop target under the pointer
+	preview    *dragPreview
+	indicator  dragIndicator
 	// Auto-scroll of scroll containers under the pointer near their edges.
 	scroll    string  // vertical scroll container ID
 	velocity  float32 // vertical px/s, negative scrolls up
 	scrollX   string  // horizontal scroll container ID
 	velocityX float32 // horizontal px/s, negative scrolls left
 	lastStep  time.Time
+}
+
+func (d *dndState) isActiveInternal() bool {
+	return d != nil && d.active && !d.external
+}
+
+func (d *dndState) isAutoScrolling() bool {
+	return d != nil && d.active && (d.scroll != "" || d.scrollX != "")
+}
+
+func (w *windowRuntime) dragStillActive(d *dndState) bool {
+	return w.interact.dnd == d && !w.inputRevoked()
+}
+
+func (d *dndState) previewOrigin(p Point) Point {
+	x, y := p.X-d.grab.X, p.Y-d.grab.Y
+	switch d.axisLock {
+	case dragAxisNone:
+	case dragAxisX:
+		y = d.start.Y - d.grab.Y
+	case dragAxisY:
+		x = d.start.X - d.grab.X
+	}
+	return Point{X: x, Y: y}
+}
+
+func (d *dndState) clearTransient() {
+	d.scroll, d.velocity = "", 0
+	d.scrollX, d.velocityX = "", 0
+	d.indicator = dragIndicator{}
+	d.preview = nil
 }
 
 // armDrag remembers a press on (or inside) a Draggable element.
@@ -102,12 +180,17 @@ func (w *windowRuntime) armDrag(hit, pressed *node, p Point) {
 		(pressed != nil && (pressed.kind == kindTextField || pressed.onDrag != nil || pressed.selectable)) {
 		return
 	}
-	src := target(f, hit, dragSourceTarget)
-	if src == nil || src.disabled || f.blocked(src) {
+	src := targetUntil(f, hit, dragSourceTarget, (*node).dragIgnore)
+	if src == nil || src.disabled || src.isBusy() || f.blocked(src) {
 		return
 	}
 	r := f.windowBounds(src)
-	w.interact.dnd = &dndState{src: src.id, start: p, grab: Point{p.X - r.X, p.Y - r.Y}}
+	w.interact.dnd = &dndState{
+		src:       src.id,
+		pointerID: primaryPointerID,
+		start:     p,
+		grab:      Point{p.X - r.X, p.Y - r.Y},
+	}
 }
 
 // dragMove updates a drag; it reports whether the pointer move belongs to
@@ -125,7 +208,7 @@ func (w *windowRuntime) dragMove(p Point) bool {
 	// auto-scrolled out of the built rows); nil src matches no node below.
 	src := f.byID.get(d.src)
 	if !d.active {
-		if src == nil || !dragSourceTarget(src) || src.disabled || src.isHidden() ||
+		if src == nil || !dragSourceTarget(src) || src.disabled || src.isBusy() || src.isHidden() ||
 			f.blocked(src) || !f.window(src).shows(src.bounds) ||
 			(d.pressToken != 0 && w.interact.activeTokenFor(d.pressID) != d.pressToken) {
 			w.cancelDrag()
@@ -137,6 +220,13 @@ func (w *windowRuntime) dragMove(p Point) bool {
 			return false
 		}
 		d.active, d.data = true, src.dragData
+		if drag, ok := d.data.(tabDragData); ok {
+			d.axisLock = dragAxisX
+			if drag.vertical {
+				d.axisLock = dragAxisY
+			}
+			d.preview = &dragPreview{label: drag.label, count: 1}
+		}
 		// The press turns into a drag: nothing gets clicked.
 		var plan teardownPlan
 		w.retirePrimaryGestureInternal(&plan, false, false, true)
@@ -148,7 +238,7 @@ func (w *windowRuntime) dragMove(p Point) bool {
 	moved := p != d.last
 	d.last = p
 	scrollY, scrollX := w.dragHover(d, src, moved)
-	if w.interact.dnd == d && !w.inputRevoked() {
+	if w.dragStillActive(d) {
 		w.updateAutoScroll(d, scrollY, scrollX, p)
 		w.markDirty()
 	}
@@ -160,6 +250,7 @@ func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) (*node, *n
 	over := ""
 	var scrollY, scrollX *node
 	hit := f.hitTest(p)
+	tabDrag, isTabDrag := d.data.(tabDragData)
 	// Over the dragged element itself nothing is a target: releasing
 	// there puts it back.
 	onSource := hit != nil && f.contains(src, hit)
@@ -167,7 +258,7 @@ func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) (*node, *n
 		if f.contains(src, n) || n.disabled || f.blocked(n) {
 			continue
 		}
-		if over == "" && !onSource && n.onDrop != nil && n.id != "" {
+		if !isTabDrag && over == "" && !onSource && n.onDrop != nil && n.id != "" {
 			over = n.id
 		}
 		if scrollY == nil && n.scrollable && n.scrollSpanY() > 0 {
@@ -177,15 +268,18 @@ func (w *windowRuntime) dragHover(d *dndState, src *node, moved bool) (*node, *n
 			scrollX = n
 		}
 	}
+	if isTabDrag {
+		w.updateTabDragIndicator(d, tabDrag, hit, p)
+	}
 	entered := over != d.over
 	w.setDragOver(over)
-	if w.interact.dnd != d || w.inputRevoked() || w.presented == nil {
+	if !w.dragStillActive(d) || w.presented == nil {
 		return nil, nil
 	}
 	if t := w.presented.byID.get(over); t != nil && t.onDragOver != nil && (moved || entered) {
 		t.onDragOver(w.nodeContext(t), w.presented.dropEventFor(d, t, p, false))
 		w.afterHandler(t.owner, causeEvent, t.id)
-		if w.interact.dnd != d || w.inputRevoked() {
+		if !w.dragStillActive(d) {
 			return nil, nil
 		}
 	}
@@ -208,6 +302,7 @@ func axisEdgeVelocity(pos, start, size float32) float32 {
 }
 
 func (w *windowRuntime) updateAutoScroll(d *dndState, scrollY, scrollX *node, p Point) {
+	wasScrolling := d.scroll != "" || d.scrollX != ""
 	d.scroll, d.velocity = "", 0
 	d.scrollX, d.velocityX = "", 0
 	if scrollY != nil {
@@ -225,7 +320,11 @@ func (w *windowRuntime) updateAutoScroll(d *dndState, scrollY, scrollX *node, p 
 		}
 	}
 	if d.scroll != "" || d.scrollX != "" {
-		d.lastStep = w.now()
+		if !wasScrolling || d.lastStep.IsZero() {
+			d.lastStep = w.frameWallNow()
+		}
+	} else {
+		d.lastStep = time.Time{}
 	}
 }
 
@@ -291,7 +390,10 @@ func (w *windowRuntime) dragRelease(p Point) bool {
 	// Hit-test again even if the pointer did not move: auto-scroll may
 	// have moved another target under it.
 	w.dragMove(p)
-	if w.interact.dnd != d || w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) {
+	if drag, ok := d.data.(tabDragData); ok {
+		return w.finishTabDragRelease(d, drag, p)
+	}
+	if !w.dragStillActive(d) || w.buttonCanceled(platform.ButtonLeft) {
 		if w.interact.dnd == d {
 			w.cancelDrag()
 		}
@@ -332,8 +434,7 @@ func (w *windowRuntime) endDrag(notify bool) {
 		return
 	}
 	prev := w.clearDragOverState(d)
-	d.scroll, d.velocity = "", 0
-	d.scrollX, d.velocityX = "", 0
+	d.clearTransient()
 	if !d.external {
 		if st := w.states[d.src]; st != nil {
 			st.setDragging(false)
@@ -363,7 +464,7 @@ func (w *windowRuntime) endDrag(notify bool) {
 // edge or a text selection is dragged beyond a multi-line field; frames
 // then keep coming like for an animation.
 func (w *windowRuntime) autoScrolling() bool {
-	if d := w.interact.dnd; d != nil && d.active && (d.scroll != "" || d.scrollX != "") {
+	if w.interact.dnd.isAutoScrolling() {
 		return true
 	}
 	n, _, _ := w.areaSelectionTarget()
@@ -375,11 +476,11 @@ func (w *windowRuntime) autoScrolling() bool {
 func (w *windowRuntime) autoScroll() {
 	w.scrollAreaSelection()
 	d := w.interact.dnd
-	if d == nil || !d.active || (d.scroll == "" && d.scrollX == "") || w.presented == nil {
+	if !d.isAutoScrolling() || w.presented == nil {
 		return
 	}
-	now := w.now()
-	dt := min(float32(now.Sub(d.lastStep).Seconds()), 0.05)
+	now := w.frameWallNow()
+	dt := clampf(float32(now.Sub(d.lastStep).Seconds()), 0, 0.05)
 	d.lastStep = now
 	w.stepDragAutoScroll(&d.scroll, d.velocity, dt, false)
 	w.stepDragAutoScroll(&d.scrollX, d.velocityX, dt, true)
@@ -431,7 +532,7 @@ func (w *windowRuntime) checkDragScrollAxis(prev, f *frame, targetID *string, ve
 // so the target at the edge also gets a hover update.
 func (w *windowRuntime) notifyDragScroll(prev, f *frame) {
 	d := w.interact.dnd
-	if d == nil || !d.active || (d.scroll == "" && d.scrollX == "") {
+	if !d.isAutoScrolling() {
 		return
 	}
 	yID, yMoved := w.checkDragScrollAxis(prev, f, &d.scroll, d.velocity, false)

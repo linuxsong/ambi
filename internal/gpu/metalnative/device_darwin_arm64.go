@@ -13,7 +13,11 @@ import (
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 )
 
-var _ webgpu.RenderDevice = (*Device)(nil)
+var (
+	_ webgpu.RenderDevice        = (*Device)(nil)
+	_ webgpu.SubmissionTracker   = (*Device)(nil)
+	_ webgpu.DeviceEpochProvider = (*Device)(nil)
+)
 
 type deferredObj struct {
 	seq uint64

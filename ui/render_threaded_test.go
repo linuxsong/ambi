@@ -638,7 +638,7 @@ func TestThreadedRenderMultiWindowScheduling(t *testing.T) {
 	}
 
 	// 3. syncResize overrides both Target and starvation.
-	s3.pending.syncResize = true
+	s3.pending.setFlag(submitSyncResize, true)
 	if got := exec.pickNextSlotLocked(); got != s3 {
 		t.Fatalf("picked %s, want syncResize s3", got.window.id)
 	}
@@ -889,7 +889,7 @@ func BenchmarkThreadedFrameHandoff(b *testing.B) {
 				generation:  f.gen,
 				deviceEpoch: exec.deviceEpoch,
 				outcome:     renderPresented,
-				slotFreed:   true,
+				flags:       receiptSlotFreed,
 			})
 			exec.mu.Unlock()
 			app.post(exec.postDrain)
@@ -922,7 +922,7 @@ func BenchmarkThreadedFrameHandoff(b *testing.B) {
 				generation:  f.gen,
 				deviceEpoch: exec.deviceEpoch,
 				outcome:     renderPresented,
-				slotFreed:   true,
+				flags:       receiptSlotFreed,
 			})
 			exec.mu.Unlock()
 			if needWake {
@@ -2636,6 +2636,117 @@ func TestFallbackToInlineTimeoutOrphansExecutorAndIsolatesGPU(t *testing.T) {
 	fonts.Close()
 }
 
+type spyClosableRasterizer struct {
+	closed atomic.Int32
+	onDone func()
+}
+
+func (s *spyClosableRasterizer) RasterizeGlyph(scene.GlyphKey) (*image.Alpha, int, int, bool) {
+	return nil, 0, 0, false
+}
+
+func (s *spyClosableRasterizer) Close() {
+	s.closed.Add(1)
+	if s.onDone != nil {
+		s.onDone()
+	}
+}
+
+func TestThreadedRenderExecutorClosesGlyphRasterizer(t *testing.T) {
+	t.Run("unstarted", func(t *testing.T) {
+		spy := &spyClosableRasterizer{}
+		exec := &threadedRenderExecutor{
+			raster: spy,
+			signal: newChanSignal(),
+			slots:  make(map[*windowRuntime]*renderWindowSlot),
+		}
+		exec.cond = sync.NewCond(&exec.mu)
+		exec.shutdown(nil)
+		if got := spy.closed.Load(); got != 1 {
+			t.Fatalf("unstarted shutdown Close calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("started", func(t *testing.T) {
+		var closedBeforeDone atomic.Bool
+		var doneCh chan struct{}
+		spy := &spyClosableRasterizer{
+			onDone: func() {
+				select {
+				case <-doneCh:
+				default:
+					closedBeforeDone.Store(true)
+				}
+			},
+		}
+		exec := &threadedRenderExecutor{
+			raster: spy,
+			signal: newChanSignal(),
+			slots:  make(map[*windowRuntime]*renderWindowSlot),
+		}
+		exec.cond = sync.NewCond(&exec.mu)
+		exec.mu.Lock()
+		exec.startLocked()
+		doneCh = exec.done
+		exec.mu.Unlock()
+		exec.shutdown(nil)
+		<-doneCh
+		if got := spy.closed.Load(); got != 1 {
+			t.Fatalf("started shutdown Close calls = %d, want 1", got)
+		}
+		if !closedBeforeDone.Load() {
+			t.Fatal("GlyphRasterizer.Close did not complete before executor done channel closed")
+		}
+	})
+
+	t.Run("multiWindowCloseKeepsRasterizerUntilShutdown", func(t *testing.T) {
+		spy := &spyClosableRasterizer{}
+		exec := &threadedRenderExecutor{
+			raster: spy,
+			signal: newChanSignal(),
+			slots:  make(map[*windowRuntime]*renderWindowSlot),
+		}
+		exec.cond = sync.NewCond(&exec.mu)
+		w1 := &windowRuntime{id: "w1"}
+		w2 := &windowRuntime{id: "w2"}
+		exec.mu.Lock()
+		exec.ensureSlotLocked(w1)
+		exec.ensureSlotLocked(w2)
+		exec.startLocked()
+		doneCh := exec.done
+		exec.mu.Unlock()
+
+		var released atomic.Bool
+		exec.closeWindow(w1, func() { released.Store(true) })
+		waitForCond(t, "first window close", 2*time.Second, func() bool {
+			exec.drainReceipts()
+			return released.Load()
+		})
+		if got := spy.closed.Load(); got != 0 {
+			t.Fatalf("closing first window prematurely closed rasterizer %d time(s)", got)
+		}
+		exec.shutdown(nil)
+		<-doneCh
+		if got := spy.closed.Load(); got != 1 {
+			t.Fatalf("shutdown Close calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("textRasterizerIdempotent", func(t *testing.T) {
+		fs, err := text.NewFontSystem(text.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fs.Close()
+		r := fs.NewGlyphRasterizer()
+		r.Close()
+		r.Close()
+		if _, _, _, ok := r.RasterizeGlyph(scene.GlyphKey{Face: 1, Glyph: 3, Size: 14}); ok {
+			t.Fatal("closed text.GlyphRasterizer returned ok=true")
+		}
+	})
+}
+
 type blockingPresentWindow struct {
 	fakeThreadedWindow
 	completed []bool
@@ -3288,7 +3399,7 @@ func TestThreadedRenderHasFrameActiveOcclusionAndSyncResize(t *testing.T) {
 			exec.mu.Lock()
 			defer exec.mu.Unlock()
 			slot := exec.slots[h.w]
-			return slot != nil && slot.hasPending && slot.pending.syncResize
+			return slot != nil && slot.hasPending && slot.pending.syncResize()
 		})
 
 		select {
@@ -4161,7 +4272,7 @@ func TestThreadedRenderInitialConfigurePositiveAndNegativeControls(t *testing.T)
 					exec := app.executor.(*threadedRenderExecutor)
 					exec.mu.Lock()
 					exec.afterReceiptPushLocked = func(r renderReceipt) {
-						if r.surfaceReady && !sawReady.Swap(true) {
+						if r.surfaceReady() && !sawReady.Swap(true) {
 							cfgAtReady.Store(dev.cfgCount.Load())
 							slot := exec.slots[win.rt]
 							surfReady.Store(slot != nil && slot.surface != nil && !slot.configured)
@@ -4260,7 +4371,7 @@ func TestThreadedRenderInitialConfigurePositiveAndNegativeControls(t *testing.T)
 								exec := app.executor.(*threadedRenderExecutor)
 								exec.mu.Lock()
 								exec.afterReceiptPushLocked = func(r renderReceipt) {
-									if r.surfaceReady && !sawReady.Swap(true) {
+									if r.surfaceReady() && !sawReady.Swap(true) {
 										cfgAtReady.Store(dev.cfgCount.Load())
 										slot := exec.slots[win.rt]
 										surfReady.Store(slot != nil && slot.surface != nil && !slot.configured)

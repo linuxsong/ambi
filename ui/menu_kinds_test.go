@@ -827,3 +827,106 @@ func TestMenuExpandNoGroupZeroAllocs(t *testing.T) {
 		t.Fatalf("expandMenuItems allocs = %v, want 0", allocs)
 	}
 }
+
+func TestMenuRichItemConstructorsAndValidation(t *testing.T) {
+	sec := MenuSection("File Actions")
+	if !sec.section || sec.Title != "File Actions" || choosable(sec) {
+		t.Fatalf("MenuSection = %+v, want non-choosable section header", sec)
+	}
+	emptySub := MenuSubmenu("Empty")
+	if emptySub.Items == nil || len(emptySub.Items) != 0 || choosable(emptySub) {
+		t.Fatalf("MenuSubmenu empty = %+v, want non-nil empty Items and non-choosable", emptySub)
+	}
+	sub := MenuSubmenu("Export", MenuItem{
+		ID:          "pdf",
+		Title:       "PDF",
+		Subtitle:    "Portable Document Format",
+		Icon:        IconFile,
+		Destructive: true,
+	})
+	if len(sub.Items) != 1 || sub.Items[0].Subtitle != "Portable Document Format" || sub.Items[0].Icon != IconFile || !sub.Items[0].Destructive {
+		t.Fatalf("MenuSubmenu did not preserve rich fields: %+v", sub)
+	}
+
+	var errs []error
+	report := func(err error) { errs = append(errs, err) }
+
+	badGroup := MenuRadioGroup("rg", "a").
+		Item("a", MenuItem{ID: "a", Title: "A", Subtitle: "Sub A", Icon: IconCheck, Destructive: true}).
+		Item("b", MenuSection("Heading")).
+		OnSelect(func(*Cx, string) {})
+	badGroup.Subtitle = "bad sub"
+	badGroup.Icon = IconPlus
+	badGroup.Destructive = true
+	badGroup.section = true
+
+	expanded := expandMenuItems([]MenuItem{
+		MenuCheckboxItem(true, MenuItem{
+			ID:          "chk",
+			Title:       "Wrap",
+			Subtitle:    "Soft wrap lines",
+			Icon:        IconBold,
+			Destructive: true,
+		}),
+		MenuCheckboxItem(true, MenuSection("Bad Check")),
+		badGroup,
+		sec,
+	}, "m", menuExpandPopup, true, report)
+
+	for _, want := range []string{
+		"MenuCheckboxItem cannot be a section header",
+		"options cannot be section headers",
+		"group item Subtitle must be empty",
+		"group item Icon must be nil",
+		"group item Destructive must be false",
+		"group item cannot be a section header",
+	} {
+		if !slices.ContainsFunc(errs, func(e error) bool { return strings.Contains(e.Error(), want) }) {
+			t.Errorf("missing error containing %q in %v", want, errs)
+		}
+	}
+	if got := expanded[0]; got.Subtitle != "Soft wrap lines" || got.Icon != IconBold || !got.Destructive || got.kind != menuItemCheckbox || !got.checked {
+		t.Fatalf("checkbox rich fields lost: %+v", got)
+	}
+	if got := expanded[1]; got.kind != menuItemNormal || got.checked || !got.section {
+		t.Fatalf("checkbox section should drop checkable state: %+v", got)
+	}
+	if got := expanded[2]; got.Subtitle != "Sub A" || got.Icon != IconCheck || !got.Destructive || got.kind != menuItemRadio || !got.checked {
+		t.Fatalf("radio option rich fields lost: %+v", got)
+	}
+	if got := expanded[3]; got.section {
+		t.Fatalf("radio option section flag should be cleared: %+v", got)
+	}
+	if got := expanded[4]; !got.section || got.Title != "File Actions" {
+		t.Fatalf("section item lost during expansion: %+v", got)
+	}
+
+	errs = nil
+	barItems := menuBarItems([]MenuItem{
+		{Title: "Sec", Role: MenuItemRoleAbout, section: true},
+		{Title: "Open", Subtitle: "Open file", Icon: IconFile, Destructive: true},
+	}, "File", 0, map[MenuItemRole]bool{}, report)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "menu role") {
+		t.Fatalf("menuBarItems section role errs = %v", errs)
+	}
+	if barItems[1].Subtitle != "Open file" || barItems[1].Icon != IconFile || !barItems[1].Destructive {
+		t.Fatalf("menuBarItems lost rich fields: %+v", barItems[1])
+	}
+
+	var app App
+	calls := map[string]ActionCall{}
+	editRoles := map[string]MenuItemRole{}
+	native := app.prepareMenuItems([]MenuItem{
+		{Title: "Section", Keys: "mod-s", Action: menuKindToggle, section: true},
+	}, "File", "m0", false, app.resolvedStrings(), "App", false, calls, editRoles, report)
+	if !native[0].Disabled || len(calls) != 0 || len(editRoles) != 0 || len(app.menuBindings) != 0 {
+		t.Fatalf("prepareMenuItems should disable section without bindings: native=%+v calls=%v bindings=%v", native, calls, app.menuBindings)
+	}
+
+	trayPlat, trayCalls, err := app.trayMenu([]MenuItem{
+		{ID: "sec", Title: "Section", Keys: "mod-s", Action: menuKindToggle, section: true},
+	}, "tray")
+	if err != nil || !trayPlat[0].Disabled || len(trayCalls) != 0 || trayPlat[0].Key != "" {
+		t.Fatalf("trayMenu section = %+v calls=%v err=%v", trayPlat, trayCalls, err)
+	}
+}

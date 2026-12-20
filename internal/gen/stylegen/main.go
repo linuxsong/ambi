@@ -31,7 +31,7 @@ var targets = []struct{ name, typeParams string }{
 	{"SearchFieldElement", ""},
 	{"TextAreaElement", ""},
 	{"EditorElement", ""},
-	{"SelectElement", ""},
+	{"SelectElement", "T"},
 	{"ImageElement", ""},
 	{"IconElement", ""},
 	{"RadioElement", "T"},
@@ -63,6 +63,7 @@ var targets = []struct{ name, typeParams string }{
 	{"GridViewElement", "T"},
 	{"TableElement", "T"},
 	{"TreeElement", "T"},
+	{"TreeTableElement", "T"},
 }
 
 // stateMethods are the state refinement setters added to every target.

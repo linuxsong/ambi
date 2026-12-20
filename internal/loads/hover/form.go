@@ -2,6 +2,7 @@ package hover
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/linuxsong/ambi/ui"
@@ -100,10 +101,18 @@ func (f *Form) Render(cx *ui.Cx) ui.Element {
 		form.Child(ui.Field(fd.label, ui.TextField(fd.id, f.text[i]).
 			OnChange(func(_ *ui.Cx, s string) { f.text[i] = s })))
 		if fd.id == "postcode" {
-			form.Child(ui.Field("Country", ui.Select("country", countries, f.country).
-				OnChange(func(_ *ui.Cx, i int) { f.country = i })))
-			form.Child(ui.Field("Language", ui.Select("language", languages, f.language).
-				OnChange(func(_ *ui.Cx, i int) { f.language = i })))
+			form.Child(ui.Field("Country", ui.SelectStrings("country", countries).SelectedKey(countries[f.country]).
+				OnSelect(func(_ *ui.Cx, _ string, item string) {
+					if i := slices.Index(countries, item); i >= 0 {
+						f.country = i
+					}
+				})))
+			form.Child(ui.Field("Language", ui.SelectStrings("language", languages).SelectedKey(languages[f.language]).
+				OnSelect(func(_ *ui.Cx, _ string, item string) {
+					if i := slices.Index(languages, item); i >= 0 {
+						f.language = i
+					}
+				})))
 		}
 	}
 

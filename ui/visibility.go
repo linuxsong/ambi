@@ -196,7 +196,16 @@ func intersectExpandedViewports(rootClip Rect, s *visWalkState, vpStart, vpEnd i
 		return clipBounds{}, false
 	}
 	for i := vpStart; i < vpEnd; i++ {
-		exp, ok := expandClip(s.viewportAt(i), m)
+		vp := s.viewportAt(i)
+		if vp.Empty() {
+			return clipBounds{}, false
+		}
+		vx0, vy0 := float64(vp.X), float64(vp.Y)
+		vx1, vy1 := vx0+float64(vp.Width), vy0+float64(vp.Height)
+		if !(min(vx1, eff.x1) > max(vx0, eff.x0) && min(vy1, eff.y1) > max(vy0, eff.y0)) {
+			return clipBounds{}, false
+		}
+		exp, ok := expandClip(vp, m)
 		if !ok {
 			return clipBounds{}, false
 		}
@@ -446,7 +455,9 @@ func (w *windowRuntime) recordVisibility(n *node, vis *visibilityObserver, info 
 		w.enqueueVisibility(n.id, st, info)
 		return
 	}
-	st.slot = n.slot
+	if n.slot != nil {
+		st.slot = n.slot
+	}
 	st.th = th
 	st.report = vis.report
 	st.order = order

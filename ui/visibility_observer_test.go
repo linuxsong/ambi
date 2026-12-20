@@ -1077,3 +1077,189 @@ func TestVisibilityRollbackCloseAbortResizeAndWheel(t *testing.T) {
 		t.Fatalf("wheelEvents = %v, want [false true]", wheelEvents)
 	}
 }
+
+func TestVisibilityNestedMarginGhosts(t *testing.T) {
+	// Pure geometric checks guarding against unexpanded inner viewports being
+	// revived or double-expanded across outer viewport boundaries.
+	cases := []struct {
+		name     string
+		elem     Rect
+		rootClip Rect
+		vps      []Rect
+		opts     VisibilityOptions
+		want     VisibilityInfo
+	}{
+		{
+			name:     "scrolledAboveOuterWithBottomPreload",
+			elem:     Rect{0, -180, 100, 40},
+			rootClip: Rect{0, 0, 400, 300},
+			vps:      []Rect{{0, -200, 400, 100}},
+			opts:     VisibilityOptions{Margin: EdgeMargins{Bottom: 400}},
+			want:     VisibilityInfo{false, 0},
+		},
+		{
+			name:     "uniformMarginDoesNotDoubleExpandAcrossGap",
+			elem:     Rect{0, 610, 100, 40},
+			rootClip: Rect{0, 0, 400, 300},
+			vps:      []Rect{{0, 600, 400, 100}},
+			opts:     VisibilityOptions{Margin: UniformMargins(200)},
+			want:     VisibilityInfo{false, 0},
+		},
+		{
+			name:     "mixedNegativeTopExclusionBandBlocksInnerRevival",
+			elem:     Rect{0, 10, 100, 30},
+			rootClip: Rect{0, 0, 400, 300},
+			vps:      []Rect{{0, 0, 400, 50}},
+			opts:     VisibilityOptions{Margin: EdgeMargins{Top: -50, Bottom: 400}},
+			want:     VisibilityInfo{false, 0},
+		},
+		{
+			name:     "emptyInnerViewportRejected",
+			elem:     Rect{0, 10, 100, 30},
+			rootClip: Rect{0, 0, 400, 300},
+			vps:      []Rect{{0, 10, 400, 0}},
+			opts:     VisibilityOptions{Margin: UniformMargins(100)},
+			want:     VisibilityInfo{false, 0},
+		},
+		{
+			name:     "innerViewportShrunkEmptyByNegativeMargin",
+			elem:     Rect{10, 10, 40, 20},
+			rootClip: Rect{0, 0, 400, 300},
+			vps:      []Rect{{0, 0, 200, 80}},
+			opts:     VisibilityOptions{Margin: UniformMargins(-50)},
+			want:     VisibilityInfo{false, 0},
+		},
+		{
+			name:     "outerAndInnerExpandedIntersectionBecomesEmpty",
+			elem:     Rect{0, 10, 100, 20},
+			rootClip: Rect{0, 0, 400, 300},
+			vps:      []Rect{{0, -50, 400, 100}},
+			opts:     VisibilityOptions{Margin: EdgeMargins{Bottom: -60}},
+			want:     VisibilityInfo{false, 0},
+		},
+		{
+			name:     "validNestedPreloadInsideExpandedOuterStillFires",
+			elem:     Rect{0, 360, 100, 40},
+			rootClip: Rect{0, 0, 400, 300},
+			vps:      []Rect{{0, 350, 400, 100}},
+			opts:     VisibilityOptions{Margin: EdgeMargins{Bottom: 400}},
+			want:     VisibilityInfo{true, 1},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := computeVisibility(tc.elem, contentClip, tc.rootClip, tc.vps, tc.opts)
+			if got != tc.want {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end scroll check: inner scroller scrolled above outer viewport
+	// must stay hidden even with a large Bottom preload margin.
+	var targetEvents []VisibilityInfo
+	v := newView(func(*Cx) Element {
+		return Div().ID("outer").Width(400).Height(300).OverflowYScroll().Column().Child(
+			Div().ID("inner").Width(400).Height(100).OverflowYScroll().Column().Shrink(0).Child(
+				Div().ID("target").Height(40).Shrink(0).
+					OnVisibilityChange(VisibilityOptions{Margin: EdgeMargins{Bottom: 400}}, func(_ *Cx, info VisibilityInfo) {
+						targetEvents = append(targetEvents, info)
+					}),
+				Div().ID("innerPad").Height(200).Shrink(0),
+			),
+			Div().ID("outerPad").Height(600).Shrink(0),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 400, Height: 300, verifyIncremental: true})
+	t.Cleanup(h.Close)
+	noErrors(t, h)
+	h.do(func() {
+		h.w.state("outer").setScrollY(200)
+		h.w.markDirty()
+		h.w.produceFrame(true)
+	})
+	noErrors(t, h)
+	if !slices.Equal(targetEvents, []VisibilityInfo{{true, 1}, {false, 0}}) {
+		t.Fatalf("targetEvents after scrolling inner above outer = %v, want [true false]", targetEvents)
+	}
+}
+
+func TestVisibilityOverflowSiblingBranchesAndThemedLayer(t *testing.T) {
+	custom := LightTheme()
+	custom.Accent = RGB(0x2288dd)
+	var branchA, branchB, branchC, layerEvents []VisibilityInfo
+	var layerAccent Color
+
+	buildChain := func(leaf Element) Element {
+		cur := leaf
+		for i := 7; i >= 0; i-- {
+			cur = Div().ID(fmt.Sprintf("s%d", i)).
+				Width(200).Height(120).OverflowYScroll().Column().Shrink(0).
+				Child(cur, Div().ID(fmt.Sprintf("sp%d", i)).Height(400).Shrink(0))
+		}
+		return cur
+	}
+	v := newView(func(*Cx) Element {
+		siblingContainer := Div().ID("siblings").Column().Shrink(0).Child(
+			// branchA appends into vpOverflow[0]; branchB and branchC overwrite vpOverflow[0].
+			Div().ID("branchA").Width(200).Height(40).OverflowYScroll().Column().Shrink(0).Child(
+				Div().ID("leafA").Height(30).Shrink(0).
+					OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
+						branchA = append(branchA, info)
+					}),
+			),
+			Div().ID("gap").Height(150).Shrink(0),
+			Div().ID("branchB").Width(200).Height(40).OverflowYScroll().Column().Shrink(0).Child(
+				Div().ID("leafB").Height(30).Shrink(0).
+					OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
+						branchB = append(branchB, info)
+					}),
+			),
+			Div().ID("branchC").Width(200).Height(40).OverflowYScroll().Column().Shrink(0).Child(
+				Div().ID("leafC").Height(30).Shrink(0).
+					OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) {
+						branchC = append(branchC, info)
+					}),
+			),
+		)
+		return Div().ID("root").Column().Child(
+			buildChain(siblingContainer),
+			WithTheme(custom, func(*Cx) Element {
+				return Div().ID("themeAnchor").Width(60).Height(20).Shrink(0).Child(
+					Anchored(
+						Div().ID("themedPopup").Width(80).Height(30).
+							OnVisibilityChange(VisibilityOptions{}, func(cx *Cx, info VisibilityInfo) {
+								layerAccent = cx.Theme().Accent
+								layerEvents = append(layerEvents, info)
+							}),
+					),
+				)
+			}),
+		)
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 200, verifyIncremental: true})
+	t.Cleanup(h.Close)
+	noErrors(t, h)
+	if !slices.Equal(branchA, []VisibilityInfo{{true, 1}}) ||
+		!slices.Equal(branchB, []VisibilityInfo{{false, 0}}) ||
+		!slices.Equal(branchC, []VisibilityInfo{{false, 0}}) {
+		t.Fatalf("overflow sibling branches got A=%v B=%v C=%v, want [true] [false] [false]", branchA, branchB, branchC)
+	}
+	if !slices.Equal(layerEvents, []VisibilityInfo{{true, 1}}) || layerAccent != custom.Accent {
+		t.Fatalf("themed anchored layer got events=%v accent=%v, want [true] %v", layerEvents, layerAccent, custom.Accent)
+	}
+	// Make branchC scroll into view while branchB stays out, confirming overwrite leaves no stale entry.
+	h.do(func() {
+		h.w.state("root/s0/s1/s2/s3/s4/s5/s6/s7/siblings/branchC").setScrollY(0)
+		h.w.state("root/s0/s1/s2/s3/s4/s5/s6/s7").setScrollY(120)
+		h.w.markDirty()
+		h.w.produceFrame(true)
+	})
+	noErrors(t, h)
+	if !slices.Equal(branchA, []VisibilityInfo{{true, 1}, {false, 0}}) ||
+		!slices.Equal(branchB, []VisibilityInfo{{false, 0}, {true, 1}}) ||
+		len(branchC) != 2 || branchC[0] != (VisibilityInfo{false, 0}) ||
+		!branchC[1].Visible || math.Abs(float64(branchC[1].Ratio-float32(1.0/3.0))) > 1e-4 {
+		t.Fatalf("after scroll overflow sibling branches got A=%v B=%v C=%v", branchA, branchB, branchC)
+	}
+}

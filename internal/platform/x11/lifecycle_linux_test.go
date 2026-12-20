@@ -1040,4 +1040,87 @@ func TestX11ShutdownCoordinatorOrderAndPackageMapCleanup(t *testing.T) {
 			t.Fatalf("fallback shutdown did not close children before parents: %v", log)
 		}
 	})
+
+	t.Run("flushPendingDestroysDefersWhileRunning", func(t *testing.T) {
+		var log []string
+		p := newTestPlat(t, &log)
+		defer func() {
+			_ = syscall.Close(p.pipeR)
+			_ = syscall.Close(p.pipeW)
+		}()
+		var coord platform.ShutdownCoordinator = p
+
+		w := &window{p: p, id: 50, h: &recorder{}}
+		p.windows[w.id] = w
+		p.order = []*window{w}
+		rel := w.HoldDestroy()
+		if rel == nil {
+			t.Fatal("HoldDestroy returned nil")
+		}
+		w.Close()
+		rel()
+		// Drain the Post queued by rel() so FlushPendingDestroys is tested in isolation.
+		p.mu.Lock()
+		p.queue = nil
+		p.mu.Unlock()
+
+		p.running = true
+		coord.FlushPendingDestroys()
+		if w.destroyed || len(log) != 0 {
+			t.Fatalf("FlushPendingDestroys destroyed synchronously while running: destroyed=%v log=%v", w.destroyed, log)
+		}
+		p.mu.Lock()
+		queued := len(p.queue)
+		p.mu.Unlock()
+		if queued != 1 {
+			t.Fatalf("FlushPendingDestroys while running queued %d callbacks, want 1", queued)
+		}
+		p.runPosted()
+		if !w.destroyed || !slices.Equal(log, []string{"destroy:50"}) {
+			t.Fatalf("posted flush did not finalize window: destroyed=%v log=%v", w.destroyed, log)
+		}
+	})
+
+	t.Run("preClosedHoldReleasedAfterFirstFlushStillDestroysBeforeCloseDisplay", func(t *testing.T) {
+		var log []string
+		p := newTestPlat(t, &log)
+		p.shutdownHook = func() {}
+
+		preClosed := &window{p: p, id: 60, h: &recorder{}}
+		p.windows[preClosed.id] = preClosed
+		p.order = []*window{preClosed}
+		rel := preClosed.HoldDestroy()
+		if rel == nil {
+			t.Fatal("HoldDestroy returned nil")
+		}
+		preClosed.Close()
+
+		// Release the hold during finishClipboard (after shutdown's first FlushPendingDestroys
+		// and before skipNativeCleanup is evaluated).
+		p.clipWaits = []clipWait{{image: &shutdownCancelImage{onCancel: rel}}}
+
+		p.shutdown()
+
+		if !preClosed.destroyed {
+			t.Fatal("pre-closed window was not destroyed before closeDisplay")
+		}
+		if p.shutdownHook != nil {
+			t.Fatal("shutdown did not clear shutdownHook")
+		}
+		want := []string{"destroy:60", "closeDisplay"}
+		if !slices.Equal(log, want) {
+			t.Fatalf("late-released shutdown order = %v, want %v", log, want)
+		}
+	})
+}
+
+type shutdownCancelImage struct {
+	platform.PendingImage
+	onCancel func()
+}
+
+func (i *shutdownCancelImage) Cancel() {
+	if i.onCancel != nil {
+		i.onCancel()
+	}
 }

@@ -164,7 +164,23 @@ func (p *plat) SetShutdownHook(fn func()) {
 }
 
 // FlushPendingDestroys implements platform.ShutdownCoordinator.
+// While the event loop is running, it defers reclamation to the next top-level
+// posted safepoint instead of destroying windows synchronously inside an active
+// callback stack.
 func (p *plat) FlushPendingDestroys() {
+	if p == nil || p.isDead() {
+		return
+	}
+	if p.running {
+		if len(p.pendingDestroys) > 0 {
+			p.Post(p.flushPendingDestroys)
+		}
+		return
+	}
+	p.flushPendingDestroys()
+}
+
+func (p *plat) flushPendingDestroys() {
 	if p == nil || p.isDead() {
 		return
 	}
@@ -845,11 +861,13 @@ func (p *plat) shutdown() {
 	}
 	p.scrollbarPreferenceChanged = nil
 	if !p.skipNativeCleanup() {
+		p.FlushPendingDestroys()
 		p.releaseNativeResources()
 	} else {
 		p.forgetIMPlatform()
 	}
 	p.pendingDestroys = nil
+	p.shutdownHook = nil
 	p.mu.Lock()
 	p.dead, p.queue = true, nil
 	syscall.Close(p.pipeR)

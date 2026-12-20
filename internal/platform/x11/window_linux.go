@@ -1478,8 +1478,9 @@ func (w *window) HoldDestroy() func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			zero := w.destroyHolds.Add(-1) == 0
 			w.p.activeDestroyHolds.Add(-1)
-			if w.destroyHolds.Add(-1) == 0 {
+			if zero {
 				w.p.Post(w.finishDestroy)
 			}
 		})

@@ -105,7 +105,23 @@ func (p *Platform) isDead() bool {
 }
 
 // FlushPendingDestroys implements platform.ShutdownCoordinator.
+// While the event loop is running, it defers reclamation to the next top-level
+// posted safepoint instead of destroying windows synchronously inside an active
+// callback stack.
 func (p *Platform) FlushPendingDestroys() {
+	if p == nil || p.isDead() {
+		return
+	}
+	if p.running {
+		if len(p.pendingDestroys) > 0 {
+			p.Post(p.flushPendingDestroys)
+		}
+		return
+	}
+	p.flushPendingDestroys()
+}
+
+func (p *Platform) flushPendingDestroys() {
 	if p == nil || p.isDead() {
 		return
 	}
@@ -363,7 +379,7 @@ func (p *Platform) connectionError() error {
 func (p *Platform) Run(ready func()) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if p.running || p.display == 0 {
+	if p.running || p.display == 0 || p.isDead() {
 		return errors.New("wayland: Run called more than once")
 	}
 	p.running = true
@@ -676,9 +692,20 @@ func (p *Platform) forgetListenersLocal() {
 
 func (p *Platform) releaseNativeResources(windows []*window) {
 	p.closeCursorThemes()
+	destroySurfaceWrapper := func(w *window) {
+		if w != nil && w.surfaceWrapper != 0 {
+			p.destroyWrapper(w.surfaceWrapper)
+			w.surfaceWrapper = 0
+		}
+	}
 	for _, w := range windows {
-		p.destroyWrapper(w.surfaceWrapper)
-		w.surfaceWrapper = 0
+		destroySurfaceWrapper(w)
+	}
+	for _, w := range p.windows {
+		destroySurfaceWrapper(w)
+	}
+	for _, w := range p.pendingDestroys {
+		destroySurfaceWrapper(w)
 	}
 	p.feedbackMu.Lock()
 	for proxy := range p.feedbackTokens {
@@ -742,11 +769,13 @@ func (p *Platform) shutdown() {
 		p.input.close(skipNativeCleanup)
 	}
 	if !skipNativeCleanup {
+		p.FlushPendingDestroys()
 		p.releaseNativeResources(closedWindows)
 	} else {
 		p.forgetListenersLocal()
 	}
 	p.pendingDestroys = nil
+	p.shutdownHook = nil
 	p.mu.Lock()
 	p.dead = true
 	p.posted = nil

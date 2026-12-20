@@ -1237,4 +1237,79 @@ func TestWaylandShutdownCoordinatorOrderAndListenersCleanup(t *testing.T) {
 			t.Fatalf("fallback shutdown close order = %v, want [leaf mid root]", order)
 		}
 	})
+
+	t.Run("flushPendingDestroysDefersWhileRunning", func(t *testing.T) {
+		mc, p, w, _, _, _ := setupPlatform(t)
+		var coord platform.ShutdownCoordinator = p
+		wrap := w.surfaceWrapper
+
+		rel := w.HoldDestroy()
+		if rel == nil {
+			t.Fatal("HoldDestroy returned nil")
+		}
+		w.Close()
+		rel()
+		// Clear the Post queued by rel() so FlushPendingDestroys is verified on its own.
+		p.mu.Lock()
+		p.posted = nil
+		p.mu.Unlock()
+
+		p.running = true
+		coord.FlushPendingDestroys()
+		mc.mu.Lock()
+		destroyedWhileRunning := mc.destroyed[wrap]
+		mc.mu.Unlock()
+		if w.destroyed || destroyedWhileRunning != 0 {
+			t.Fatalf("FlushPendingDestroys destroyed synchronously while running: destroyed=%v wrap=%d", w.destroyed, destroyedWhileRunning)
+		}
+		p.mu.Lock()
+		queued := len(p.posted)
+		p.mu.Unlock()
+		if queued != 1 {
+			t.Fatalf("FlushPendingDestroys while running queued %d callbacks, want 1", queued)
+		}
+		drainPosted(p)
+		mc.mu.Lock()
+		destroyedAfterDrain := mc.destroyed[wrap]
+		mc.mu.Unlock()
+		if !w.destroyed || destroyedAfterDrain == 0 {
+			t.Fatalf("posted flush did not finalize window: destroyed=%v wrap=%d", w.destroyed, destroyedAfterDrain)
+		}
+	})
+
+	t.Run("preClosedHoldReleasedAfterFirstFlushDestroysWrapperAndResources", func(t *testing.T) {
+		mc, p, preClosed, _, _, _ := setupPlatform(t)
+		p.shutdownHook = func() {}
+		wrap := preClosed.surfaceWrapper
+		surf := preClosed.surface
+
+		rel := preClosed.HoldDestroy()
+		if rel == nil {
+			t.Fatal("HoldDestroy returned nil")
+		}
+		preClosed.Close()
+		// Release the hold during finishClipboard (after shutdown's first FlushPendingDestroys
+		// and before skipNativeCleanup is evaluated).
+		p.readCancel = rel
+
+		p.shutdown()
+
+		mc.mu.Lock()
+		wrapDest := mc.destroyed[wrap]
+		disc := mc.disconnectCalls
+		mc.mu.Unlock()
+		if !preClosed.destroyed || preClosed.surfaceWrapper != 0 || preClosed.surface != 0 || surf == 0 {
+			t.Fatalf("pre-closed window not finalized cleanly: destroyed=%v wrapper=%d surface=%d",
+				preClosed.destroyed, preClosed.surfaceWrapper, preClosed.surface)
+		}
+		if wrapDest == 0 || disc != 1 {
+			t.Fatalf("native teardown missed pre-closed window: wrapDestroyed=%d disconnect=%d", wrapDest, disc)
+		}
+		if p.shutdownHook != nil {
+			t.Fatal("shutdown did not clear shutdownHook")
+		}
+		if err := p.Run(nil); err == nil {
+			t.Fatal("Run succeeded on dead Platform after shutdown")
+		}
+	})
 }

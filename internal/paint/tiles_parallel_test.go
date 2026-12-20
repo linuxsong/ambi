@@ -65,7 +65,9 @@ func makeExactEdgeGridShape(targetEdges int) (*Shape, image.Rectangle) {
 		pairCount--
 	}
 	for k := range pairCount {
-		x := 8.0 + 230.0*float64(k)/float64(max(1, pairCount))
+		// Descending X order prevents X-monotone fast-path classification so
+		// this helper always builds a unionGrid with exact targetEdges.
+		x := 238.0 - 230.0*float64(k)/float64(max(1, pairCount))
 		s.add(Pt{x, 10}, Pt{x + 0.4, 10}, Pt{x + 0.2, 246})
 	}
 	if targetEdges%2 == 1 {

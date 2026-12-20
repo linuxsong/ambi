@@ -18,19 +18,22 @@ const (
 	unionFPOne   = int64(1) << unionFPShift
 	unionFPHalf  = unionFPOne >> 1
 
-	// Internal thresholds with boundary unit tests (AGENTS.md).
-	unionSortCutoff     = 24
-	unionGridThreshold  = 128
-	unionMaxGridTiles   = 16384
-	unionTileGridMinPts = 32
-	maxPooledGridEdges  = 65536
-	maxPooledGridLinks  = 262144
+	// Internal thresholds with boundary unit tests.
+	unionSortCutoff      = 24
+	unionGridThreshold   = 128
+	unionMaxGridTiles    = 16384
+	unionTileGridMinPts  = 32
+	maxPooledGridEdges   = 65536
+	maxPooledGridLinks   = 262144
+	maxPreallocGridLinks = 1 << 20
 )
 
 var unionGrids = sync.Pool{New: func() any { return new(unionGrid) }}
 
 func releaseUnionGrid(g *unionGrid) {
-	if g != nil && cap(g.edges) <= maxPooledGridEdges && cap(g.gridEdge) <= maxPooledGridLinks && cap(g.colEvs) <= maxPooledGridLinks {
+	if g != nil && cap(g.edges) <= maxPooledGridEdges &&
+		cap(g.gridEdge) <= maxPooledGridLinks && cap(g.gridNext) <= maxPooledGridLinks &&
+		cap(g.colEvs) <= maxPooledGridLinks && cap(g.colNext) <= maxPooledGridLinks {
 		unionGrids.Put(g)
 	}
 }
@@ -169,6 +172,73 @@ func (g *unionGrid) bytes() int {
 		len(g.colEvs)*16
 }
 
+func reserveGridSlice[T any](s *[]T, need, poolCap int) {
+	cur := cap(*s)
+	if need <= cur {
+		*s = (*s)[:0]
+		return
+	}
+	target := need
+	if cur > 0 && need <= poolCap {
+		if doubled := cur * 2; doubled > target {
+			target = min(doubled, poolCap)
+		}
+	}
+	*s = nil
+	*s = make([]T, 0, target)
+}
+
+func estimateGridPolyCounts(poly []Pt, ox, oy, rMaxX, rMaxY float64, cols, rows int) (nEdges, nLinks, nColEvs int) {
+	prev := poly[len(poly)-1]
+	for _, cur := range poly {
+		a, b := prev, cur
+		prev = cur
+		if a.Y > b.Y {
+			a, b = b, a
+		}
+		minX, maxX := a.X, b.X
+		if minX > maxX {
+			minX, maxX = maxX, minX
+		}
+		if b.Y <= oy || a.Y >= rMaxY || minX >= rMaxX || maxX <= ox {
+			continue
+		}
+		tc0 := clampInt(math.Ceil((minX-ox)/TileSize), 0, cols)
+		tc1 := clampInt(math.Floor((maxX-ox)/TileSize), -1, cols-1)
+		if tc1 >= tc0 {
+			nColEvs = min(maxPreallocGridLinks, nColEvs+(tc1-tc0+1))
+		}
+		if a.Y == b.Y {
+			continue
+		}
+		nEdges++
+		tr0 := clampInt(math.Floor((a.Y-oy)/TileSize), 0, rows-1)
+		tr1 := clampInt(math.Ceil((b.Y-oy)/TileSize)-1, 0, rows-1)
+		lc0 := clampInt(math.Floor((minX-ox)/TileSize), 0, cols-1)
+		lc1 := clampInt(math.Ceil((maxX-ox)/TileSize)-1, 0, cols-1)
+		span := max(0, tr1-tr0) + max(0, lc1-lc0) + 1
+		nLinks = min(maxPreallocGridLinks, nLinks+span)
+	}
+	return nEdges, nLinks, nColEvs
+}
+
+func estimateGridCounts(s *Shape, ox, oy, rMaxX, rMaxY float64, cols, rows int) (nEdges, nLinks, nColEvs int) {
+	if s == nil || cols <= 0 || rows <= 0 {
+		return 0, 0, 0
+	}
+	for i := range s.Polygons() {
+		poly := s.Polygon(i)
+		if len(poly) < 3 || !polyFinite(poly) {
+			continue
+		}
+		pe, pl, pc := estimateGridPolyCounts(poly, ox, oy, rMaxX, rMaxY, cols, rows)
+		nEdges += pe
+		nLinks = min(maxPreallocGridLinks, nLinks+pl)
+		nColEvs = min(maxPreallocGridLinks, nColEvs+pc)
+	}
+	return nEdges, nLinks, nColEvs
+}
+
 func (g *unionGrid) resetHeaders(iox, ioy, w, h int) {
 	cols := (w + TileSize - 1) / TileSize
 	rows := (h + TileSize - 1) / TileSize
@@ -177,6 +247,7 @@ func (g *unionGrid) resetHeaders(iox, ioy, w, h int) {
 	g.cols, g.rows = cols, rows
 
 	if cap(g.gridHeads) < nTiles {
+		g.gridHeads = nil
 		g.gridHeads = make([]int32, nTiles)
 	}
 	g.gridHeads = g.gridHeads[:nTiles]
@@ -184,6 +255,7 @@ func (g *unionGrid) resetHeaders(iox, ioy, w, h int) {
 		g.gridHeads[i] = -1
 	}
 	if cap(g.colHeads) < nTiles {
+		g.colHeads = nil
 		g.colHeads = make([]int32, nTiles)
 	}
 	g.colHeads = g.colHeads[:nTiles]
@@ -191,6 +263,7 @@ func (g *unionGrid) resetHeaders(iox, ioy, w, h int) {
 		g.colHeads[i] = -1
 	}
 	if cap(g.tileBase) < nTiles {
+		g.tileBase = nil
 		g.tileBase = make([]int32, nTiles)
 	}
 	g.tileBase = g.tileBase[:nTiles]
@@ -199,16 +272,22 @@ func (g *unionGrid) resetHeaders(iox, ioy, w, h int) {
 
 func (g *unionGrid) build(s *Shape, iox, ioy, w, h int) {
 	g.resetHeaders(iox, ioy, w, h)
-	g.edges = g.edges[:0]
-	g.gridNext = g.gridNext[:0]
-	g.gridEdge = g.gridEdge[:0]
-	g.colEvs = g.colEvs[:0]
-	g.colNext = g.colNext[:0]
-	if s == nil {
+	if s == nil || len(s.Pts) == 0 {
+		g.edges = g.edges[:0]
+		g.gridNext = g.gridNext[:0]
+		g.gridEdge = g.gridEdge[:0]
+		g.colEvs = g.colEvs[:0]
+		g.colNext = g.colNext[:0]
 		return
 	}
 	ox, oy := float64(iox), float64(ioy)
 	rMaxX, rMaxY := ox+float64(w), oy+float64(h)
+	estEdges, estLinks, estColEvs := estimateGridCounts(s, ox, oy, rMaxX, rMaxY, g.cols, g.rows)
+	reserveGridSlice(&g.edges, estEdges, maxPooledGridEdges)
+	reserveGridSlice(&g.gridEdge, estLinks, maxPooledGridLinks)
+	reserveGridSlice(&g.gridNext, estLinks, maxPooledGridLinks)
+	reserveGridSlice(&g.colEvs, estColEvs, maxPooledGridLinks)
+	reserveGridSlice(&g.colNext, estColEvs, maxPooledGridLinks)
 	for i := range s.Polygons() {
 		poly := s.Polygon(i)
 		if len(poly) < 3 || !polyFinite(poly) {

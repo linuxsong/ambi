@@ -55,7 +55,6 @@ type procs struct {
 	textureViewRelease         func(uintptr)
 	samplerRelease             func(uintptr)
 	shaderModuleRelease        func(uintptr)
-	pipelineGetBindGroupLay    func(uintptr, uint32) uintptr
 	pipelineRelease            func(uintptr)
 	bindGroupLayoutRelease     func(uintptr)
 	pipelineLayoutRelease      func(uintptr)
@@ -129,7 +128,6 @@ func (p *procs) table() []struct {
 		{"wgpuTextureViewRelease", &p.textureViewRelease},
 		{"wgpuSamplerRelease", &p.samplerRelease},
 		{"wgpuShaderModuleRelease", &p.shaderModuleRelease},
-		{"wgpuRenderPipelineGetBindGroupLayout", &p.pipelineGetBindGroupLay},
 		{"wgpuRenderPipelineRelease", &p.pipelineRelease},
 		{"wgpuBindGroupLayoutRelease", &p.bindGroupLayoutRelease},
 		{"wgpuPipelineLayoutRelease", &p.pipelineLayoutRelease},

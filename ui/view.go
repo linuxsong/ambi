@@ -141,10 +141,10 @@ func (cx *Cx) WindowSize() Size {
 // factor and records a window-scale dependency so the reading View, Component,
 // Memo, or Observed recomputes when the window's scale changes (for example
 // when moving across monitors). Handlers and other callbacks read the current
-// scale without subscribing. Returns 1 on an application-level context without
-// a window.
+// scale without subscribing. Returns 1 when unavailable, closed, or on an
+// application-level context without a window.
 func (cx *Cx) WindowScale() float32 {
-	if cx == nil || cx.w == nil || cx.w.detached {
+	if cx == nil || cx.w == nil || cx.w.detached || cx.w.closed {
 		return 1
 	}
 	w := cx.w

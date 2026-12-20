@@ -135,8 +135,11 @@ func (i *input) removeSeat(name uint32) {
 	if s := i.seats[name]; s != nil {
 		s.capabilities(0)
 		s.closeDataDevice()
-		s.resetTextInput(false)
+		prevText := s.textWindow
+		s.textWindow = nil
+		s.resetTextInputForWindow(prevText, false)
 		s.p.release(s.textInputProxy, 0)
+		s.textInputProxy = 0
 		s.closeTablet()
 		s.releaseDevice(s.proxy, 3, 5)
 		delete(i.seats, name)
@@ -197,8 +200,8 @@ func (i *input) windowClosed(w *window) {
 			s.endPinch()
 		}
 		if s.textWindow == w {
-			s.resetTextInput(true)
 			s.textWindow = nil
+			s.resetTextInputForWindow(w, true)
 		}
 		if s.focused == w {
 			s.resetKeys()

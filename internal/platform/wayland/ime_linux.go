@@ -58,10 +58,13 @@ func (s *inputSeat) bindTextInput() {
 
 func (w *window) SetTextInput(value *platform.TextInput) {
 	w.textInput = value
-	if w.closed {
+	if w.closed || w.p == nil || w.p.input == nil {
 		return
 	}
 	for _, s := range w.p.input.seats {
+		if w.closed {
+			return
+		}
 		if s.textWindow == w {
 			s.syncTextInput()
 		}
@@ -71,13 +74,16 @@ func (w *window) SetTextInput(value *platform.TextInput) {
 func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 	switch op {
 	case 0: // enter
-		s.resetTextInput(false)
+		prev := s.textWindow
+		s.textWindow = nil
+		s.resetTextInputForWindow(prev, false)
 		s.textWindow = s.p.windows[a[0]]
 		s.syncTextInput()
 	case 1: // leave
-		if s.textWindow != nil && s.p.windows[a[0]] == s.textWindow {
-			s.resetTextInput(false)
+		if s.textWindow != nil && a[0] != 0 && s.textWindow.surface == a[0] {
+			prev := s.textWindow
 			s.textWindow = nil
+			s.resetTextInputForWindow(prev, false)
 		}
 	case 2: // preedit_string
 		s.batch.preedit, s.batch.caret = nativeString(a[0]), int32(a[1])
@@ -92,37 +98,49 @@ func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 
 // The runtime's text queries see its current focus before the next
 // SetTextInput call. The existing text provider can verify that identity.
-func (s *inputSeat) currentTextField() bool {
-	w := s.textWindow
-	if s.field == "" || w == nil || w.closed || w.hidden || w.handler == nil {
+func (s *inputSeat) matchesTextField(w *window, field string) bool {
+	if field == "" || w == nil || w.closed || w.hidden || w.handler == nil {
 		return false
 	}
 	if focus, ok := w.handler.(platform.TextInputFocusHandler); ok {
-		return focus.TextInputFocused(s.field)
+		return focus.TextInputFocused(field)
 	}
-	if w.textInput != nil && w.textInput.ID == s.field && w.hasWebHost(s.field) {
+	if w.textInput != nil && w.textInput.ID == field && w.hasWebHost(field) {
 		return true
 	}
 	if text, ok := w.handler.(platform.TextLinesHandler); ok {
-		_, found := text.TextLines(s.field)
+		_, found := text.TextLines(field)
 		return found
 	}
 	return true
 }
 
+func (s *inputSeat) currentTextField() bool {
+	return s.matchesTextField(s.textWindow, s.field)
+}
+
 func (s *inputSeat) resetTextInput(disable bool) {
-	if s.field != "" {
-		if disable && !s.p.skipNativeCleanup() {
-			s.p.send(s.textInputProxy, 2)
-			s.commitTextInput("disable")
-		}
-		if s.currentTextField() {
-			s.textWindow.handler.Preedit("", 0)
-		}
-	}
+	s.resetTextInputForWindow(s.textWindow, disable)
+}
+
+func (s *inputSeat) resetTextInputForWindow(w *window, disable bool) {
+	prevField := s.field
+	// Clear internal state before protocol disable and synchronous Preedit
+	// dispatch so reentrant SetTextInput/Close never observes stale state or
+	// gets overwritten when Preedit returns.
 	s.field, s.batch, s.sent = "", textInputBatch{}, textInputSnapshot{}
 	s.waitForDone = false
 	s.cause = imeChangeOther
+	if prevField == "" {
+		return
+	}
+	if disable && s.textInputProxy != 0 && s.p != nil && !s.p.skipNativeCleanup() {
+		s.p.send(s.textInputProxy, 2)
+		s.commitTextInput("disable")
+	}
+	if s.matchesTextField(w, prevField) {
+		w.handler.Preedit("", 0)
+	}
 }
 
 func (s *inputSeat) commitTextInput(reason string) {
@@ -131,6 +149,20 @@ func (s *inputSeat) commitTextInput(reason string) {
 	if s.p.imeTrace {
 		slog.Info("Wayland text-input commit", "serial", s.commits, "reason", reason)
 	}
+}
+
+func (s *inputSeat) canSyncTextInput(w *window, value *platform.TextInput) bool {
+	if w == nil || value == nil || value.Secure || w.closed || w.hidden || w.handler == nil {
+		return false
+	}
+	if s.textWindow != w || s.textInputProxy == 0 || s.waitForDone {
+		return false
+	}
+	if s.p != nil && s.p.skipNativeCleanup() {
+		return false
+	}
+	cur := w.textInput
+	return cur != nil && !cur.Secure && cur.ID == value.ID
 }
 
 func (s *inputSeat) syncTextInput() {
@@ -145,12 +177,25 @@ func (s *inputSeat) syncTextInput() {
 	}
 	if s.field != "" && s.field != value.ID {
 		s.resetTextInput(true)
+		if !s.canSyncTextInput(w, value) {
+			return
+		}
 	}
-	enable := s.field == ""
-	if s.waitForDone {
+	if !s.canSyncTextInput(w, value) {
 		return
 	}
+	value = w.textInput
+	enable := s.field == ""
+	commitsBefore := s.commits
 	next := textSnapshot(w, value)
+	// Re-verify liveness, binding, and field generation after synchronous
+	// handler queries before sending enable/update + commit.
+	if !s.canSyncTextInput(w, value) || s.commits != commitsBefore {
+		return
+	}
+	if (enable && s.field != "") || (!enable && s.field != value.ID) {
+		return
+	}
 	s.sendTextInput(next, enable, s.cause)
 	if enable {
 		s.field = value.ID
@@ -211,6 +256,9 @@ func textInputRectangle(w *window, value *platform.TextInput, offset int) [4]int
 }
 
 func (s *inputSeat) sendTextInput(next textInputSnapshot, enable bool, cause uint32) {
+	if s.p != nil && s.p.skipNativeCleanup() {
+		return
+	}
 	if !enable && next == s.sent {
 		return
 	}
@@ -291,6 +339,9 @@ func (s *inputSeat) applyTextInput(serial uint32) {
 	}
 	// Compute surrounding text before inserting the replacement preedit.
 	next := textSnapshot(w, w.textInput)
+	if !current() {
+		return
+	}
 	if (deleted || batch.commit != "") && next.surround != s.sent.surround {
 		s.cause = imeChangeInputMethod
 	}

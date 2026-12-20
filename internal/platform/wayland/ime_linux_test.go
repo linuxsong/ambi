@@ -233,3 +233,226 @@ func TestTextInputTransaction(t *testing.T) {
 		t.Fatal("a secure field must disable text-input")
 	}
 }
+
+type reentrantIMEHandler struct {
+	imeRecorder
+	onPreedit   func()
+	onTextState func()
+	onTextRect  func()
+}
+
+func (h *reentrantIMEHandler) Preedit(text string, caret int) {
+	h.imeRecorder.Preedit(text, caret)
+	if h.onPreedit != nil {
+		h.onPreedit()
+	}
+}
+
+func (h *reentrantIMEHandler) TextState() (platform.TextState, bool) {
+	if h.onTextState != nil {
+		h.onTextState()
+	}
+	return h.imeRecorder.TextState()
+}
+
+func (h *reentrantIMEHandler) TextRect(start, end int) (float32, float32, float32, float32, bool) {
+	if h.onTextRect != nil {
+		h.onTextRect()
+	}
+	return 0, 0, 1, 16, true
+}
+
+func newTestIMESeat(h platform.Handler) (*Platform, *window, *inputSeat, *[]uint32) {
+	var ops []uint32
+	p := &Platform{
+		windows: make(map[uintptr]*window),
+		client: &client{
+			version: func(uintptr) uint32 { return 1 },
+			marshal: func(_ uintptr, op uint32, _ *wlInterface, _, _ uint32, _ *uintptr) uintptr {
+				ops = append(ops, op)
+				return 0
+			},
+		},
+	}
+	p.input = &input{p: p, seats: make(map[uint32]*inputSeat)}
+	w := &window{p: p, surface: 42, handler: h, scale: 1}
+	p.windows[w.surface] = w
+	s := &inputSeat{input: p.input}
+	s.textInputProxy = 9
+	s.textWindow = w
+	p.input.seats[1] = s
+	return p, w, s, &ops
+}
+
+func TestIMEResetClearsStateBeforePreeditCallback(t *testing.T) {
+	t.Run("reentrantSetTextInputPreserved", func(t *testing.T) {
+		h := &reentrantIMEHandler{
+			imeRecorder: imeRecorder{id: "a", doc: platform.TextState{Text: "hi", SelStart: 2, SelEnd: 2, MarkStart: -1, MarkEnd: -1}},
+		}
+		_, w, s, ops := newTestIMESeat(h)
+		w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
+		*ops = nil
+		s.batch = textInputBatch{preedit: "old"}
+		s.waitForDone = true
+
+		var sawCleanState bool
+		var reentered bool
+		h.onPreedit = func() {
+			if reentered {
+				return
+			}
+			reentered = true
+			sawCleanState = s.field == "" && s.batch == (textInputBatch{}) && s.sent == (textInputSnapshot{}) && !s.waitForDone
+			h.id = "b"
+			w.SetTextInput(&platform.TextInput{ID: "b", CaretH: 16})
+		}
+
+		s.resetTextInput(true)
+
+		if !sawCleanState {
+			t.Fatal("resetTextInput dispatched Preedit before clearing seat state")
+		}
+		if s.field != "b" {
+			t.Fatalf("resetTextInput clobbered reentrant field: got %q, want %q", s.field, "b")
+		}
+		if !slices.Contains(*ops, 1) {
+			t.Fatalf("reentrant SetTextInput did not enable new field: ops=%v", *ops)
+		}
+	})
+
+	t.Run("reentrantResetDoesNotDoubleDisableOrRecurse", func(t *testing.T) {
+		h := &reentrantIMEHandler{
+			imeRecorder: imeRecorder{id: "a", doc: platform.TextState{Text: "hi", MarkStart: -1, MarkEnd: -1}},
+		}
+		_, w, s, ops := newTestIMESeat(h)
+		w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
+		*ops = nil
+
+		preeditCalls := 0
+		h.onPreedit = func() {
+			preeditCalls++
+			s.resetTextInput(true)
+		}
+
+		s.resetTextInput(true)
+
+		if preeditCalls != 1 {
+			t.Fatalf("Preedit called %d times, want 1", preeditCalls)
+		}
+		if !slices.Equal(*ops, []uint32{2, 7}) {
+			t.Fatalf("ops = %v, want single [disable commit]", *ops)
+		}
+	})
+}
+
+func TestIMESyncTextInputRevalidatesAfterCallbacks(t *testing.T) {
+	mutations := []struct {
+		name   string
+		mutate func(*window, *inputSeat)
+	}{
+		{"windowClosed", func(w *window, _ *inputSeat) { w.closed = true }},
+		{"windowHidden", func(w *window, _ *inputSeat) { w.hidden = true }},
+		{"textWindowUnbound", func(_ *window, s *inputSeat) { s.textWindow = nil }},
+		{"textInputCleared", func(w *window, _ *inputSeat) { w.textInput = nil }},
+		{"textInputSecured", func(w *window, _ *inputSeat) { w.textInput = &platform.TextInput{ID: "b", Secure: true} }},
+		{"textInputChanged", func(w *window, _ *inputSeat) { w.textInput = &platform.TextInput{ID: "c", CaretH: 16} }},
+	}
+
+	for _, point := range []string{"afterResetPreedit", "afterTextState", "afterTextRect"} {
+		for _, m := range mutations {
+			t.Run(point+"/"+m.name, func(t *testing.T) {
+				h := &reentrantIMEHandler{
+					imeRecorder: imeRecorder{id: "a", doc: platform.TextState{Text: "hello", MarkStart: -1, MarkEnd: -1}},
+				}
+				_, w, s, ops := newTestIMESeat(h)
+				if point == "afterResetPreedit" {
+					w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
+					*ops = nil
+					h.onPreedit = func() { m.mutate(w, s) }
+					w.SetTextInput(&platform.TextInput{ID: "b", CaretH: 16})
+					// Only the initial disable+commit for field "a" may have been sent; no enable (op 1).
+					if slices.Contains(*ops, 1) || s.field != "" {
+						t.Fatalf("%s/%s emitted enable or set stale field: ops=%v field=%q", point, m.name, *ops, s.field)
+					}
+					return
+				}
+
+				h.id = "b"
+				next := &platform.TextInput{ID: "b", CaretH: 16}
+				if point == "afterTextRect" {
+					next.CaretH = 0 // Force textInputRectangle to query handler.TextRect.
+					h.onTextRect = func() { m.mutate(w, s) }
+				} else {
+					h.onTextState = func() { m.mutate(w, s) }
+				}
+				w.SetTextInput(next)
+				if len(*ops) != 0 || s.field != "" {
+					t.Fatalf("%s/%s emitted protocol ops or set stale field: ops=%v field=%q", point, m.name, *ops, s.field)
+				}
+			})
+		}
+	}
+
+	t.Run("afterResetPreedit/reentrantSetTextInputWins", func(t *testing.T) {
+		h := &reentrantIMEHandler{
+			imeRecorder: imeRecorder{id: "a", doc: platform.TextState{Text: "hello", MarkStart: -1, MarkEnd: -1}},
+		}
+		_, w, s, ops := newTestIMESeat(h)
+		w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
+		*ops = nil
+
+		reentered := false
+		h.onPreedit = func() {
+			if reentered {
+				return
+			}
+			reentered = true
+			h.id = "c"
+			w.SetTextInput(&platform.TextInput{ID: "c", CaretH: 16})
+		}
+		w.SetTextInput(&platform.TextInput{ID: "b", CaretH: 16})
+		enables := 0
+		for _, op := range *ops {
+			if op == 1 {
+				enables++
+			}
+		}
+		if s.field != "c" || enables != 1 {
+			t.Fatalf("reentrant SetTextInput during switch: field=%q enables=%d ops=%v", s.field, enables, *ops)
+		}
+	})
+}
+
+func TestIMELeaveMatchesSurfaceWithoutPlatformWindowLookup(t *testing.T) {
+	h := &reentrantIMEHandler{
+		imeRecorder: imeRecorder{id: "a", doc: platform.TextState{Text: "hi", MarkStart: -1, MarkEnd: -1}},
+	}
+	p, w, s, ops := newTestIMESeat(h)
+	w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
+	*ops = nil
+
+	// Unrelated surface and zero surface must not clear the bound window.
+	s.textInputEvent(1, []uintptr{0})
+	s.textInputEvent(1, []uintptr{w.surface + 1})
+	if s.textWindow != w || s.field != "a" {
+		t.Fatalf("mismatched leave cleared binding: win=%v field=%q", s.textWindow, s.field)
+	}
+
+	// Remove w from p.windows before leave arrives; leave must still match s.textWindow.surface.
+	delete(p.windows, w.surface)
+	var preeditSawUnbound bool
+	h.onPreedit = func() {
+		preeditSawUnbound = s.textWindow == nil && s.field == ""
+		// Reentrant SetTextInput during leave Preedit must not re-enable text-input.
+		w.SetTextInput(&platform.TextInput{ID: "reenter", CaretH: 16})
+	}
+
+	s.textInputEvent(1, []uintptr{w.surface})
+
+	if !preeditSawUnbound {
+		t.Fatal("leave did not unbind textWindow and clear field before Preedit")
+	}
+	if s.textWindow != nil || s.field != "" || len(*ops) != 0 {
+		t.Fatalf("leave left stale state or emitted ops: win=%v field=%q ops=%v", s.textWindow, s.field, *ops)
+	}
+}

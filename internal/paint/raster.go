@@ -889,14 +889,26 @@ func (sc *scratch) coverageEvenOdd(s *Shape, boxes []box, iox, ioy, w, h int) *i
 	buf, tmp := sc.buf, sc.tmp
 	for i := range s.Polygons() {
 		if boxes != nil {
-			if b := boxes[i]; b.x1 < near.x0 || b.x0 > near.x1 || b.y1 < near.y0 || b.y0 > near.y1 {
+			if b := boxes[i]; !(b.x1 >= near.x0 && b.x0 <= near.x1 && b.y1 >= near.y0 && b.y0 <= near.y1) {
 				continue
 			}
 		}
 		poly := s.Polygon(i)
+		if len(poly) < 3 || !polyFinite(poly) {
+			continue
+		}
 		buf = buf[:0]
+		okPoly := true
 		for _, pt := range poly {
-			buf = append(buf, Pt{pt.X - ox, pt.Y - oy})
+			qx, qy := pt.X-ox, pt.Y-oy
+			if !finite(qx) || !finite(qy) {
+				okPoly = false
+				break
+			}
+			buf = append(buf, Pt{qx, qy})
+		}
+		if !okPoly {
+			continue
 		}
 		buf, tmp = lim.clip(buf, tmp)
 		if len(buf) < 3 {
@@ -913,22 +925,20 @@ func (sc *scratch) coverageEvenOdd(s *Shape, boxes []box, iox, ioy, w, h int) *i
 				continue
 			}
 			if a.Y < 0 {
-				t := -a.Y / (b.Y - a.Y)
-				a.X += t * (b.X - a.X)
+				a.X = interpClamped(a.Y, a.X, b.Y, b.X, 0)
 				a.Y = 0
 			}
 			if b.Y > fh {
-				t := (fh - a.Y) / (b.Y - a.Y)
-				b.X = a.X + t*(b.X-a.X)
+				b.X = interpClamped(a.Y, a.X, b.Y, b.X, fh)
 				b.Y = fh
 			}
-			if b.Y <= a.Y {
+			if b.Y <= a.Y || !finite(a.X) || !finite(b.X) || !finite(a.Y) || !finite(b.Y) {
 				continue
 			}
 			dxdy := (b.X - a.X) / (b.Y - a.Y)
 			idx := len(edges)
 			edges = append(edges, eoEdge{y0: a.Y, y1: b.Y, x0: a.X, x1: b.X, dxdy: dxdy})
-			row0 := max(0, min(h-1, int(math.Floor(a.Y))))
+			row0 := clampInt(math.Floor(a.Y), 0, h-1)
 			next = append(next, buckets[row0])
 			buckets[row0] = idx
 		}
@@ -1020,7 +1030,7 @@ func (sc *scratch) coverageEvenOdd(s *Shape, boxes []box, iox, ioy, w, h int) *i
 		var cov float64
 		for x := range w {
 			cov += rowDiff[x]
-			if cov <= 0 {
+			if !(cov > 0) {
 				dst[x] = 0
 			} else if cov >= 1 {
 				dst[x] = 255
@@ -1044,8 +1054,7 @@ func eoXAtY(e eoEdge, y float64) float64 {
 		return e.x1
 	}
 	if math.IsInf(e.dxdy, 0) || math.IsNaN(e.dxdy) {
-		t := (y - e.y0) / (e.y1 - e.y0)
-		return e.x0 + t*(e.x1-e.x0)
+		return interpClamped(e.y0, e.x0, e.y1, e.x1, y)
 	}
 	return e.x0 + (y-e.y0)*e.dxdy
 }
@@ -1069,7 +1078,13 @@ func sortFloat64s(a []float64) {
 // addAnalyticSpanEdge accumulates the signed analytic area derivative of a
 // single y-slab edge segment (from x0 to x1 over height dy) into rowDiff.
 func addAnalyticSpanEdge(rowDiff []float64, w int, dy, x0, x1, dir float64) {
+	if w <= 0 || len(rowDiff) < w+2 || !finite(dy) || !finite(x0) || !finite(x1) || !finite(dir) {
+		return
+	}
 	signedDy := dir * dy
+	if !finite(signedDy) {
+		return
+	}
 	xLo, xHi := x0, x1
 	if xLo > xHi {
 		xLo, xHi = xHi, xLo
@@ -1082,12 +1097,13 @@ func addAnalyticSpanEdge(rowDiff []float64, w int, dy, x0, x1, dir float64) {
 	if xLo >= fw {
 		return
 	}
-	if xHi-xLo <= 1e-12 {
-		xm := 0.5 * (xLo + xHi)
+	span := xHi - xLo
+	if span <= 1e-12 {
+		xm := 0.5*xLo + 0.5*xHi
 		if xm <= 0 {
 			rowDiff[0] += signedDy
 		} else if xm < fw {
-			ix := int(math.Floor(xm))
+			ix := clampInt(math.Floor(xm), 0, w-1)
 			area := signedDy * (float64(ix+1) - xm)
 			rowDiff[ix] += area
 			rowDiff[ix+1] += signedDy - area
@@ -1095,25 +1111,31 @@ func addAnalyticSpanEdge(rowDiff []float64, w int, dy, x0, x1, dir float64) {
 		return
 	}
 	if xLo >= 0 && xHi <= fw {
-		if ix := int(math.Floor(xLo)); xHi <= float64(ix+1) {
-			area := signedDy * (float64(ix+1) - 0.5*(xLo+xHi))
+		if ix := clampInt(math.Floor(xLo), 0, w-1); xHi <= float64(ix+1) {
+			area := signedDy * (float64(ix+1) - (0.5*xLo + 0.5*xHi))
 			rowDiff[ix] += area
 			rowDiff[ix+1] += signedDy - area
 			return
 		}
 	}
-	signedDydx := signedDy / (xHi - xLo)
+	scale := 1.0
+	if !finite(span) {
+		// Halve numerator and denominator to avoid signedDy/+Inf == 0 on extreme spans.
+		span = 0.5*xHi - 0.5*xLo
+		scale = 0.5
+	}
+	signedDydx := signedDy / span
 	cx0 := xLo
 	if cx0 < 0 {
-		rowDiff[0] += signedDydx * (0 - cx0)
+		rowDiff[0] += signedDydx * (scale * (-cx0))
 		cx0 = 0
 	}
 	cx1 := min(xHi, fw)
-	for ix := int(math.Floor(cx0)); float64(ix) < cx1 && ix < w; ix++ {
+	for ix := max(0, int(math.Floor(cx0))); float64(ix) < cx1 && ix < w; ix++ {
 		px0 := max(cx0, float64(ix))
 		px1 := min(cx1, float64(ix+1))
-		subDy := signedDydx * (px1 - px0)
-		area := subDy * (float64(ix+1) - 0.5*(px0+px1))
+		subDy := signedDydx * (scale * (px1 - px0))
+		area := subDy * (float64(ix+1) - (0.5*px0 + 0.5*px1))
 		rowDiff[ix] += area
 		rowDiff[ix+1] += subDy - area
 	}
@@ -1481,11 +1503,16 @@ type box struct{ x0, y0, x1, y1 float64 }
 // rasterized region and cancel out under the nonzero rule. It returns the
 // result and the other buffer.
 func (b box) clip(in, tmp []Pt) (out, spare []Pt) {
+	if !finite(b.x0) || !finite(b.y0) || !finite(b.x1) || !finite(b.y1) || b.x1 < b.x0 || b.y1 < b.y0 {
+		return in[:0], tmp
+	}
 	inside := true
 	for _, p := range in {
-		if p.X < b.x0 || p.X > b.x1 || p.Y < b.y0 || p.Y > b.y1 {
+		if !finite(p.X) || !finite(p.Y) {
+			return in[:0], tmp
+		}
+		if !(p.X >= b.x0 && p.X <= b.x1 && p.Y >= b.y0 && p.Y <= b.y1) {
 			inside = false
-			break
 		}
 	}
 	if inside {
@@ -1533,13 +1560,11 @@ func (b box) cross(edge int, p, q Pt) Pt {
 		if edge == 1 {
 			x = b.x1
 		}
-		t := (x - p.X) / (q.X - p.X)
-		return Pt{x, p.Y + (q.Y-p.Y)*t}
+		return Pt{x, interpClamped(p.X, p.Y, q.X, q.Y, x)}
 	}
 	y := b.y0
 	if edge == 3 {
 		y = b.y1
 	}
-	t := (y - p.Y) / (q.Y - p.Y)
-	return Pt{p.X + (q.X-p.X)*t, y}
+	return Pt{interpClamped(p.Y, p.X, q.Y, q.X, y), y}
 }

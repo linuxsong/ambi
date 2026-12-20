@@ -75,7 +75,14 @@ func (w *window) webResponder() *webHost {
 
 func observeWebFocus(self objc.ID, _ objc.SEL, key, _, _ objc.ID, _ uintptr) {
 	w := delegateWindow(self)
-	if w == nil || !w.live() || goString(key) != "firstResponder" {
+	if w == nil {
+		return
+	}
+	if w.app != nil {
+		w.app.enterCallback()
+		defer w.app.leaveCallback()
+	}
+	if !w.live() || !w.webActive() || goString(key) != "firstResponder" {
 		return
 	}
 	before, after := w.observedWebFocus, w.webResponder()
@@ -129,7 +136,7 @@ func (h *webHost) leaveWebFocus(delta int) {
 }
 
 func (w *window) webKeyEquivalent(event objc.ID) bool {
-	if len(w.webHosts) == 0 || send(event, "type") != eventTypeKeyDown {
+	if !w.live() || !w.webActive() || len(w.webHosts) == 0 || send(event, "type") != eventTypeKeyDown {
 		return false
 	}
 	h := w.webResponder()

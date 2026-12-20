@@ -534,9 +534,11 @@ func (w *windowRuntime) invalidate(v View) {
 		return
 	}
 	w.verifyMutation()
+	tracked := false
 	if v != nil {
 		if e := w.views[v]; e != nil {
 			w.dirtyView(e)
+			tracked = true
 			if w.building && e.pass != w.passSeq {
 				// Not reached by the frame being built, yet (a component
 				// updating its child view) or within a kept subtree (see
@@ -544,6 +546,10 @@ func (w *windowRuntime) invalidate(v View) {
 				return
 			}
 		}
+	}
+	if tracked {
+		w.markDirtyPaired()
+		return
 	}
 	w.markDirty()
 }
@@ -824,12 +830,26 @@ func (w *windowRuntime) runInputSafeExitBody() {
 
 // markDirty schedules a new frame without re-rendering any view.
 func (w *windowRuntime) markDirty() {
-	if w.markDirtyNoFrame() && w.plat != nil {
+	if w.markDirtyNoFrameWith(false) && w.plat != nil {
+		w.requestPlatformFrame()
+	}
+}
+
+// markDirtyPaired schedules a new frame paired with a tracked dirty view,
+// component, row set, or internal relayout so an inter-pass record preserves
+// failure replay without triggering an extra frame once the next pass consumes
+// the tracked invalidation.
+func (w *windowRuntime) markDirtyPaired() {
+	if w.markDirtyNoFrameWith(true) && w.plat != nil {
 		w.requestPlatformFrame()
 	}
 }
 
 func (w *windowRuntime) markDirtyNoFrame() bool {
+	return w.markDirtyNoFrameWith(false)
+}
+
+func (w *windowRuntime) markDirtyNoFrameWith(paired bool) bool {
 	if w.rechecking {
 		return false
 	}
@@ -842,7 +862,11 @@ func (w *windowRuntime) markDirtyNoFrame() bool {
 	w.fullDirtySeq++
 	w.metricInvalidated()
 	if w.interPass != nil {
-		w.interPass.noteMarkDirty()
+		if paired {
+			w.interPass.notePairedMarkDirty()
+		} else {
+			w.interPass.noteMarkDirty()
+		}
 	}
 	if !w.needsFrame || w.animBackpressured {
 		w.animBackpressured = false
@@ -2738,13 +2762,15 @@ func (w *windowRuntime) windowLogicalSize() Size {
 func (w *windowRuntime) axMatches(f *frame) bool { return (f.ax != nil) == w.publishesAX() }
 
 type interPassRecord struct {
-	dirtyViews      map[*viewEntry]struct{}
-	dirtyComponents map[componentUse]struct{}
-	dirtyRowViews   map[*viewEntry]struct{}
-	dirtyRowComps   map[componentUse]struct{}
-	states          map[string]*elemState
-	needsFrame      bool
-	repaintOnly     bool
+	dirtyViews         map[*viewEntry]struct{}
+	dirtyComponents    map[componentUse]struct{}
+	dirtyRowViews      map[*viewEntry]struct{}
+	dirtyRowComps      map[componentUse]struct{}
+	states             map[string]*elemState
+	needsFrame         bool
+	externalNeedsFrame bool
+	suppressExternal   bool
+	repaintOnly        bool
 }
 
 func (p *interPassRecord) noteDirtyView(e *viewEntry) {
@@ -2803,6 +2829,14 @@ func (p *interPassRecord) noteState(id string, st *elemState) {
 
 func (p *interPassRecord) noteMarkDirty() {
 	p.needsFrame = true
+	if !p.suppressExternal {
+		p.externalNeedsFrame = true
+	}
+	p.repaintOnly = false
+}
+
+func (p *interPassRecord) notePairedMarkDirty() {
+	p.needsFrame = true
 	p.repaintOnly = false
 }
 
@@ -2823,6 +2857,8 @@ func (p *interPassRecord) reset() {
 	clear(p.dirtyRowComps)
 	clear(p.states)
 	p.needsFrame = false
+	p.externalNeedsFrame = false
+	p.suppressExternal = false
 	p.repaintOnly = false
 }
 
@@ -3322,6 +3358,13 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 	w.rollbackSkipSlots()
 	w.rollbackForEaches()
 	w.rollbackValueReads()
+	if !w.closed {
+		w.restoreCandidateFocus(w.frameTx)
+	}
+	if w.frameTx != nil {
+		w.frameTx.reset()
+		w.frameTx = nil
+	}
 	w.layoutStale = true
 	w.discardEditorMeasurements()
 	w.resetLayoutTrees()
@@ -3384,44 +3427,39 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 	w.replayInterPass(ip)
 }
 
+func (w *windowRuntime) hasUnconsumedInterPassDirty(ip *interPassRecord) bool {
+	for e := range ip.dirtyViews {
+		if w.views[e.view] == e && e.dirty {
+			return true
+		}
+	}
+	for e := range ip.dirtyRowViews {
+		if w.views[e.view] == e && (e.dirty || (e.build != nil && e.build.stale)) {
+			return true
+		}
+	}
+	for use := range ip.dirtyComponents {
+		if e := use.owner; e != nil && w.views[e.view] == e && e.comps[use.component].dirty {
+			return true
+		}
+	}
+	for use := range ip.dirtyRowComps {
+		e := use.owner
+		if e == nil || w.views[e.view] != e {
+			continue
+		}
+		if r, ok := e.comps[use.component]; ok && (r.dirty || (r.build != nil && r.build.stale)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *windowRuntime) finishSuccessInterPass(ip *interPassRecord) {
 	if w.closed || ip == nil {
 		return
 	}
-	hasUnconsumedDirty := false
-	for e := range ip.dirtyViews {
-		if w.views[e.view] == e && e.dirty {
-			hasUnconsumedDirty = true
-			break
-		}
-	}
-	if !hasUnconsumedDirty {
-		for e := range ip.dirtyRowViews {
-			if w.views[e.view] == e && (e.dirty || (e.build != nil && e.build.stale)) {
-				hasUnconsumedDirty = true
-				break
-			}
-		}
-	}
-	if !hasUnconsumedDirty {
-		for use := range ip.dirtyComponents {
-			if e := use.owner; e != nil && w.views[e.view] == e && e.comps[use.component].dirty {
-				hasUnconsumedDirty = true
-				break
-			}
-		}
-	}
-	if !hasUnconsumedDirty {
-		for use := range ip.dirtyRowComps {
-			if e := use.owner; e != nil && w.views[e.view] == e {
-				if r, ok := e.comps[use.component]; ok && (r.dirty || (r.build != nil && r.build.stale)) {
-					hasUnconsumedDirty = true
-					break
-				}
-			}
-		}
-	}
-	if hasUnconsumedDirty {
+	if w.hasUnconsumedInterPassDirty(ip) || ip.externalNeedsFrame {
 		w.markDirty()
 		return
 	}

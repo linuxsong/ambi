@@ -757,7 +757,11 @@ func (r *valueReader) invalidateFrom(source *valueSource, id string, cause rende
 		w.invalidateBy(r.view, cause, id)
 	case valueBuild:
 		w.dirtyComponentSource(r.view, r.target.(Element), id, cause)
-		w.markDirty()
+		if w.views[r.view] != nil {
+			w.markDirtyPaired()
+		} else {
+			w.markDirty()
+		}
 	case valueRows:
 		if e := w.views[r.view]; e != nil {
 			build := e.build
@@ -772,8 +776,10 @@ func (r *valueReader) invalidateFrom(source *valueSource, id string, cause rende
 					w.interPass.noteDirtyRowView(e)
 				}
 			}
+			w.markDirtyPaired()
+		} else {
+			w.markDirty()
 		}
-		w.markDirty()
 	case valueDerived:
 		r.target.(*derivedNode).markSource(source)
 	case valuePaint:

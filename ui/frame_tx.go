@@ -220,6 +220,14 @@ func (w *windowRuntime) styleWatchSupersededInTx(id string, committed *nodeBuild
 	return ok && nb != committed
 }
 
+func (w *windowRuntime) activeStyleWatchMatching(id string, nb *nodeBuild) *elemState {
+	st := w.activeStyleWatches[id]
+	if st != nil && st.styleWatch != nil && st.styleWatch.nb == nb {
+		return st
+	}
+	return nil
+}
+
 // migrateStyleWatchOnDetach redirects an active candidate or committed watch
 // matching old to the cloned construction data without overwriting a pending
 // nil sentinel or mutating committed styleWatch before commit.
@@ -234,12 +242,12 @@ func (w *windowRuntime) migrateStyleWatchOnDetach(id string, old, cloned *nodeBu
 			}
 			return
 		}
-		if st := w.activeStyleWatches[id]; st != nil && st.styleWatch != nil && st.styleWatch.nb == old {
+		if w.activeStyleWatchMatching(id, old) != nil {
 			tx.setPendingStyleWatch(id, cloned)
 		}
 		return
 	}
-	if st := w.activeStyleWatches[id]; st != nil && st.styleWatch != nil && st.styleWatch.nb == old {
+	if st := w.activeStyleWatchMatching(id, old); st != nil {
 		st.styleWatch.nb = cloned
 	}
 }
@@ -318,4 +326,98 @@ func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelID string, cancelS
 	if focusNeedsFrame && !w.closed {
 		w.markDirty()
 	}
+}
+
+// noteCandidateFocusMutation captures the pre-candidate focus fields on the
+// first build-time focus mutation, or resets the saved focus baseline when a
+// legitimate inter-pass handler mutates focus between passes.
+func (w *windowRuntime) noteCandidateFocusMutation() {
+	tx := w.activeFrameTx()
+	if tx == nil {
+		return
+	}
+	if !w.building {
+		tx.focus.clearFocusFields()
+		tx.focusNeedsFrame = false
+		return
+	}
+	if !tx.focus.saved {
+		tx.focus.saved = true
+		tx.focus.focus = w.focus
+		tx.focus.focusBefore = w.focusBefore
+		tx.focus.focusVisible = w.focusVisible
+		tx.focus.focusWant = w.focusWant
+		tx.focus.revealFocus = w.revealFocus
+	}
+}
+
+// markFocusDirty defers build-time focus scheduling until Boundary 1 commit so
+// a failed build cannot leave an idle frame spin, pairs inter-pass focus
+// updates with the upcoming pass, and marks dirty immediately outside builds.
+func (w *windowRuntime) markFocusDirty() {
+	if tx := w.activeFrameTx(); tx != nil && w.building {
+		tx.focusNeedsFrame = true
+		return
+	}
+	if w.interPass != nil {
+		w.markDirtyPaired()
+		return
+	}
+	w.markDirty()
+}
+
+func (w *windowRuntime) noteCandidateDismissReplace() {
+	tx := w.activeFrameTx()
+	if tx == nil || !w.building || tx.focus.dismissedReplaced || len(tx.focus.addedDismiss) != 0 {
+		return
+	}
+	tx.focus.dismissedReplaced = true
+	tx.focus.prevDismissed = w.dismissed
+	tx.focus.prevDismissedIn = w.dismissedIn
+}
+
+func (w *windowRuntime) noteCandidateDismissAdded(l *node) {
+	tx := w.activeFrameTx()
+	if tx == nil {
+		return
+	}
+	if w.building {
+		tx.focus.addedDismiss = append(tx.focus.addedDismiss, l)
+		return
+	}
+	// A real inter-pass dismissal ran synchronously on w.dismissed; rollback
+	// must keep it and delete only build-time additions.
+	tx.focus.dismissedReplaced = false
+	tx.focus.prevDismissed = nil
+	tx.focus.prevDismissedIn = nil
+}
+
+// restoreCandidateFocus reverts uncommitted build-time focus fields and layer
+// dismissal mutations after a failed full build on a live window.
+func (w *windowRuntime) restoreCandidateFocus(tx *frameTx) {
+	if tx == nil || w.closed {
+		return
+	}
+	snap := &tx.focus
+	if snap.saved {
+		oldFocus := w.focus
+		w.focus = snap.focus
+		w.focusBefore = snap.focusBefore
+		w.focusVisible = snap.focusVisible
+		w.focusWant = snap.focusWant
+		w.revealFocus = snap.revealFocus
+		if oldFocus != w.focus {
+			w.accessibleText = nil
+			w.bumpKillSeq()
+		}
+	}
+	if snap.dismissedReplaced {
+		w.dismissed = snap.prevDismissed
+		w.dismissedIn = snap.prevDismissedIn
+	} else if len(snap.addedDismiss) != 0 && w.dismissedIn == w.presented {
+		for _, l := range snap.addedDismiss {
+			delete(w.dismissed, l)
+		}
+	}
+	snap.reset()
 }

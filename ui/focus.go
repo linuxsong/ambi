@@ -128,6 +128,7 @@ func (w *windowRuntime) setFocusCore(id string, keyboard bool, inBuild bool) boo
 	}
 	w.verifyMutation()
 	if id == w.focus {
+		w.noteCandidateFocusMutation()
 		w.focusWant = "" // the latest request wins
 		if keyboard && id != "" {
 			w.revealFocus = true // scrolled into view at the next commit
@@ -144,9 +145,9 @@ func (w *windowRuntime) setFocusCore(id string, keyboard bool, inBuild bool) boo
 		if w.revealFocus && !w.building && !inBuild && w.commitPhase&phasePrePublish == 0 {
 			w.revealFocus = false
 			w.scrollCommands = append(w.scrollCommands, scrollCommand{id: id, kind: scrollCommandReveal, keyboard: true})
-			w.markDirty()
+			w.markFocusDirty()
 		} else if !wasVisible && w.focusVisible || w.revealFocus {
-			w.markDirty()
+			w.markFocusDirty()
 		}
 		return true
 	}
@@ -165,9 +166,10 @@ func (w *windowRuntime) setFocusCore(id string, keyboard bool, inBuild bool) boo
 		}
 		return false
 	}
+	w.noteCandidateFocusMutation()
 	if f := w.presented; f != nil && id != "" && f.blocked(f.byID.get(id)) {
 		w.focusWant = id // applied at the next frame if the modal is gone then
-		w.markDirty()
+		w.markFocusDirty()
 		return false
 	}
 	w.focusWant = "" // the latest request wins
@@ -227,7 +229,7 @@ func (w *windowRuntime) setFocusCore(id string, keyboard bool, inBuild bool) boo
 			}
 		}
 	}
-	w.markDirty()
+	w.markFocusDirty()
 	return true
 }
 

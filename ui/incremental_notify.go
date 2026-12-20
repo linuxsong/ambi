@@ -227,6 +227,7 @@ func (w *windowRuntime) setFocusID(id string) {
 	if w.focus == id {
 		return
 	}
+	w.noteCandidateFocusMutation()
 	w.bumpKillSeq()
 	w.imeCommitPending = false
 	old := w.focus

@@ -974,7 +974,9 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 						ip = w.acquireInterPass()
 					}
 					w.interPass = ip
+					ip.suppressExternal = true
 					w.trayPanel.handleFitResize(w.fitPanelWant)
+					ip.suppressExternal = false
 					w.interPass = nil
 				}
 				if w.closed {
@@ -1314,8 +1316,10 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		}
 		// Out of passes (for example lists nested in rows keep appearing):
 		// present this frame and build the remaining rows in the next one.
-		if final {
+		if final && b.relayout {
 			w.markDirty()
+		} else if final {
+			w.markFocusDirty()
 		}
 	}
 	if err := b.buildLayers(win, final); err != nil {
@@ -1348,7 +1352,11 @@ func (w *windowRuntime) buildPassUncheckedWithPending(final, noNodeReuse bool, b
 		if !final {
 			return nil, passRelayout, nil, b.buildPostCommit, nil
 		}
-		w.markDirty()
+		if b.relayout {
+			w.markDirty()
+		} else {
+			w.markFocusDirty()
+		}
 	}
 	if !final && w.sizeChanged(b.f.sizeWatch) {
 		// Report the sizes before painting and build again (OnSizeChange).

@@ -707,12 +707,14 @@ func (w *windowRuntime) runDismissKey(l *node, keyboard bool) bool {
 
 func (w *windowRuntime) enqueueOrRunDismiss(l *node, dst *[]postCommitEvent, keyboard bool) bool {
 	if w.dismissedIn != w.presented {
+		w.noteCandidateDismissReplace()
 		w.dismissed, w.dismissedIn = map[*node]bool{}, w.presented
 	}
 	if w.dismissed[l] {
 		return false
 	}
 	w.dismissed[l] = true
+	w.noteCandidateDismissAdded(l)
 	if dst == nil {
 		if l.layer.onDismissByKey != nil {
 			l.layer.onDismissByKey(w.nodeContext(l), keyboard)

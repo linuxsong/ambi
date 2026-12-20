@@ -930,7 +930,7 @@ func (w *windowRuntime) closeMenu(ms *menuState, menuID string) {
 			}
 		}
 	}
-	w.markDirty()
+	w.markFocusDirty()
 }
 
 func (w *windowRuntime) focusIn(id string) bool { return onOrIn(w.focus, id) }

@@ -1321,4 +1321,412 @@ func TestTruthIsolationSteadyZeroAllocsAndSlowPaths(t *testing.T) {
 			tx.reset()
 		})
 	})
+
+	t.Run("managedNoChildrenResetZeroQueueAllocs", func(t *testing.T) {
+		t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+		owner := newView(func(*Cx) Element { return Div() })
+		h := NewHeadless(owner, HeadlessOptions{Width: 120, Height: 80})
+		defer h.Close()
+
+		h.do(func() {
+			w := h.w
+			e := w.views[owner]
+			e.committed = true
+			const count = 32
+			comps := make([]*txTestComp, count)
+			orig := make(map[Element]builtComponent, count)
+			for i := range count {
+				c := &txTestComp{label: "mg"}
+				comps[i] = c
+				orig[c] = builtComponent{output: uint64(i + 1)}
+				w.manageComponent(e, c)
+			}
+			e.comps = orig
+			w.spareComps = make(map[Element]builtComponent, count)
+
+			// Warm up frameTxScratch and newComponents slice capacity.
+			tx := w.acquireFrameTx()
+			w.frameTx = tx
+			tx.passCount = 1
+			w.resetComponentOutput(e)
+			next := e.comps
+			e.comps = orig
+			w.recycleComps(next)
+			w.newComponents = w.newComponents[:0]
+			tx.reset()
+			w.frameTx = nil
+
+			allocs := testing.AllocsPerRun(30, func() {
+				tx := w.acquireFrameTx()
+				w.frameTx = tx
+				tx.passCount = 1
+				w.resetComponentOutput(e)
+				next := e.comps
+				e.comps = orig
+				w.recycleComps(next)
+				w.newComponents = w.newComponents[:0]
+				tx.reset()
+				w.frameTx = nil
+			})
+			if allocs != 0 {
+				t.Fatalf("managed no-children reset allocated %v times/run, want 0", allocs)
+			}
+			for _, c := range comps {
+				w.unmanageComponent(e, c)
+			}
+			e.comps = nil
+			w.spareComps = nil
+		})
+	})
+}
+
+func TestTruthIsolationResetViewIdxCrossFrameReuseAndLimits(t *testing.T) {
+	t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+	owner := newView(func(*Cx) Element { return Div() })
+	h := NewHeadless(owner, HeadlessOptions{Width: 120, Height: 80})
+	defer h.Close()
+
+	h.do(func() {
+		w := h.w
+		// Frame 1: promote resetViewIdx with linearLimit+2 views, then reset tx.
+		tx := w.acquireFrameTx()
+		frame1Views := make([]*viewEntry, resetViewLinearLimit+2)
+		for i := range frame1Views {
+			v := newView(func(*Cx) Element { return Div() })
+			ve := &viewEntry{view: v, committed: true}
+			frame1Views[i] = ve
+			tx.recordResetViewComps(ve, nil, nil)
+		}
+		if !tx.resetViewIndexed || tx.resetViewIdx == nil {
+			t.Fatal("frame 1 failed to promote resetViewIdx")
+		}
+		tx.reset()
+		if tx.resetViewIndexed {
+			t.Fatal("reset() did not clear resetViewIndexed")
+		}
+		if tx.resetViewIdx == nil || len(tx.resetViewIdx) != 0 {
+			t.Fatalf("expected non-nil cleared resetViewIdx after reset, got %v", tx.resetViewIdx)
+		}
+
+		// Frame 2a: reset only 2 views (below limit) with reused non-nil empty map.
+		w.frameTx = tx
+		tx.passCount = 1
+		v1 := newView(func(*Cx) Element { return Div() })
+		e1 := &viewEntry{view: v1, committed: true}
+		v2 := newView(func(*Cx) Element { return Div() })
+		e2 := &viewEntry{view: v2, committed: true}
+		w.views[v1], w.views[v2] = e1, e2
+		comp := &txTestComp{label: "kept", useKey: true}
+		e1.comps = map[Element]builtComponent{comp: {output: 10}}
+		e2.comps = map[Element]builtComponent{&txTestComp{label: "other"}: {output: 11}}
+		if w.keyed == nil {
+			w.keyed = make(map[keyedKey]*keyedEntry)
+		}
+		kk := keyedKey{view: v1, id: "k1"}
+		w.keyed[kk] = &keyedEntry{val: new(int), uses: 1}
+		if w.keyedUses == nil {
+			w.keyedUses = make(map[keyedOwner]map[keyedKey]struct{})
+		}
+		w.keyedUses[keyedOwner{v1, comp}] = map[keyedKey]struct{}{kk: {}}
+
+		w.resetComponentOutput(e1)
+		w.resetComponentOutput(e2)
+		if !tx.isResetView(e1) || !tx.isResetView(e2) {
+			t.Fatal("below-limit reset views missed lookup with reused resetViewIdx")
+		}
+		// Must short-circuit saveComp so rollback does not delete committed entry or keyedUses.
+		w.recordCompWrite(e1, comp, builtComponent{}, false)
+		if len(tx.compWriteOps) != 0 {
+			t.Fatalf("saveComp failed to short-circuit reset view: ops=%d", len(tx.compWriteOps))
+		}
+		w.rollbackCandidateTruth(tx, nil)
+		tx.reset()
+		w.frameTx = nil
+
+		if _, ok := e1.comps[comp]; !ok {
+			t.Fatal("committed component deleted on rollback after reused resetViewIdx")
+		}
+		if len(w.keyedUses[keyedOwner{v1, comp}]) != 1 {
+			t.Fatal("committed keyedUses lost on rollback after reused resetViewIdx")
+		}
+		delete(w.views, v1)
+		delete(w.views, v2)
+
+		// Frame 2b: exact 8 stays unindexed, 9 promotes and retains all 0..8 entries.
+		tx = w.acquireFrameTx()
+		exact := make([]*viewEntry, resetViewLinearLimit+1)
+		for i := range resetViewLinearLimit {
+			v := newView(func(*Cx) Element { return Div() })
+			exact[i] = &viewEntry{view: v, committed: true}
+			tx.recordResetViewComps(exact[i], nil, nil)
+		}
+		if tx.resetViewIndexed {
+			t.Fatalf("resetViewIndexed promoted at exact limit %d", resetViewLinearLimit)
+		}
+		vLast := newView(func(*Cx) Element { return Div() })
+		exact[resetViewLinearLimit] = &viewEntry{view: vLast, committed: true}
+		tx.recordResetViewComps(exact[resetViewLinearLimit], nil, nil)
+		if !tx.resetViewIndexed || len(tx.resetViewIdx) != len(exact) {
+			t.Fatalf("resetViewIdx not promoted/backfilled at %d: indexed=%v len=%d",
+				len(exact), tx.resetViewIndexed, len(tx.resetViewIdx))
+		}
+		for i, ve := range exact {
+			if got := tx.resetViewEntryIdx(ve); got != i {
+				t.Fatalf("entry %d index = %d after promotion", i, got)
+			}
+		}
+		tx.reset()
+	})
+}
+
+func TestTruthIsolationTwoPassMemoUnmanagedWrapperManagedGrandchild(t *testing.T) {
+	modes := []struct {
+		name        string
+		resetCaches bool
+	}{
+		{"regularTwoPass", false},
+		{"afterResetBuildCaches", true},
+	}
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+			var sharedVal Value[int]
+			sharedVal.Set(1)
+			memoKey := 1
+			var sizerW float32 = 40
+			var sharedSlot *int
+			triggered := false
+
+			shared := &txTestComp{label: "shared"}
+			shared.onBuild = func(cx *Cx) {
+				_ = sharedVal.Get(cx)
+				s := KeyedState[int](cx, "sk")
+				*s++
+				sharedSlot = s
+			}
+			wrapper := &txTestComp{label: "wrapper", child: shared}
+
+			var root View
+			root = newView(func(cx *Cx) Element {
+				return Div().ID("root").Column().Child(
+					Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+						if sz.Width == 80 && !triggered {
+							triggered = true
+							cx.w.invalidate(root)
+						}
+					}),
+					Memo(memoKey, func(cx *Cx) Element {
+						return wrapper
+					}),
+				)
+			})
+			h := NewHeadless(root, HeadlessOptions{Width: 160, Height: 100})
+			defer h.Close()
+
+			var beforeSlot *int
+			var beforeVal, beforeBuilds int
+			h.do(func() {
+				re := h.w.views[root]
+				if _, ok := re.comps[wrapper]; !ok {
+					t.Fatal("wrapper missing initially")
+				}
+				if _, ok := re.comps[shared]; !ok {
+					t.Fatal("shared missing initially")
+				}
+				beforeSlot = sharedSlot
+				beforeVal = *sharedSlot
+				beforeBuilds = shared.builds
+				if tc.resetCaches {
+					h.w.resetBuildCaches()
+				}
+				sizerW = 80
+				h.w.invalidate(root)
+			})
+			if !triggered {
+				t.Fatal("expected 2-pass OnSizeChange to fire")
+			}
+			h.do(func() {
+				re := h.w.views[root]
+				if _, ok := re.comps[wrapper]; !ok {
+					t.Fatal("unmanaged wrapper evicted during 2-pass Memo reuse")
+				}
+				if _, ok := re.comps[shared]; !ok {
+					t.Fatal("managed grandchild evicted during 2-pass Memo reuse")
+				}
+				if !h.w.isManagedComponent(re, shared) {
+					t.Fatal("managed grandchild lost managed status")
+				}
+				if !h.w.componentReadsValue(root, shared) {
+					t.Fatal("managed grandchild lost Value subscription")
+				}
+				if sharedSlot != beforeSlot || *sharedSlot != beforeVal || shared.builds != beforeBuilds {
+					t.Fatalf("managed grandchild KeyedState/builds disturbed: before=%p(%d,builds=%d) after=%p(%d,builds=%d)",
+						beforeSlot, beforeVal, beforeBuilds, sharedSlot, *sharedSlot, shared.builds)
+				}
+			})
+		})
+	}
+}
+
+func TestTruthIsolationPass0ManagedPendingChildSurvivesPass1ViewReset(t *testing.T) {
+	t.Setenv("AMBI_VERIFY_INCREMENTAL", "1")
+	var hostVal Value[int]
+	hostVal.Set(1)
+	triggered := false
+
+	oldStatic := &txTestComp{label: "oldStatic"}
+	newStatic := &txTestComp{label: "newStatic"}
+	hostComp := &txTestComp{label: "host"}
+	var root View
+	hostComp.onBuild = func(cx *Cx) {
+		var sizerW float32 = 40
+		if hostVal.Get(cx) == 2 {
+			sizerW = 80
+			hostComp.child = Div().ID("wrap").Column().Child(
+				Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+					if sz.Width == 80 && !triggered {
+						triggered = true
+						cx.w.invalidate(root)
+					}
+				}),
+				newStatic,
+			)
+		} else {
+			hostComp.child = Div().ID("wrap").Column().Child(
+				Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+					if sz.Width == 80 && !triggered {
+						triggered = true
+						cx.w.invalidate(root)
+					}
+				}),
+				oldStatic,
+			)
+		}
+	}
+	root = newView(func(cx *Cx) Element {
+		return Div().ID("root").Column().Child(hostComp)
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 160, Height: 100, verifyIncremental: true})
+	defer h.Close()
+	noErrors(t, h)
+
+	h.do(func() {
+		// Leave root clean in Pass 0 so hostComp rebuilds first and writes
+		// newStatic into tx.pendingChildren before OnSizeChange invalidates root for Pass 1.
+		hostVal.Set(2)
+	})
+	noErrors(t, h)
+	if !triggered {
+		t.Fatal("expected pass 1 view reset triggered by OnSizeChange")
+	}
+	h.do(func() {
+		re := h.w.views[root]
+		if _, ok := re.comps[newStatic]; !ok {
+			t.Fatal("newStatic from Pass 0 pendingChildren lost on Pass 1 first view reset")
+		}
+		if _, ok := re.comps[oldStatic]; ok {
+			t.Fatal("oldStatic lingered after hostComp switched output")
+		}
+	})
+}
+
+func TestTruthIsolationCopyManagedSubtreeBoundariesAndDoubleResetBuild(t *testing.T) {
+	t.Run("parentOutputMismatchAndStackQueueGrowth", func(t *testing.T) {
+		t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+		owner := newView(func(*Cx) Element { return Div() })
+		h := NewHeadless(owner, HeadlessOptions{Width: 120, Height: 80})
+		defer h.Close()
+
+		h.do(func() {
+			w := h.w
+			e := w.views[owner]
+			e.committed = true
+			src := make(map[Element]builtComponent)
+			srcChildren := make(map[uint64]map[Element]struct{})
+
+			// 9 managed roots force stackBuf [8]uint64 growth past inline cap.
+			mgRoots := make([]*txTestComp, 9)
+			for i := range mgRoots {
+				c := &txTestComp{label: "mg"}
+				mgRoots[i] = c
+				out := uint64(100 + i)
+				src[c] = builtComponent{output: out}
+				w.manageComponent(e, c)
+				child := &txTestComp{label: "child"}
+				src[child] = builtComponent{parentOutput: out, output: uint64(200 + i)}
+				srcChildren[out] = map[Element]struct{}{child: {}}
+			}
+			// Stale edge pointing at a child whose parentOutput no longer matches must be skipped.
+			staleChild := &txTestComp{label: "staleChild"}
+			src[staleChild] = builtComponent{parentOutput: 999, output: 300}
+			srcChildren[100][staleChild] = struct{}{}
+
+			next, nextChildren := w.copyManagedSubtree(nil, e, src, srcChildren, false)
+			if len(next) != 18 {
+				t.Fatalf("expected 9 managed roots + 9 matching children, got %d", len(next))
+			}
+			if _, ok := next[staleChild]; ok {
+				t.Fatal("child with mismatched parentOutput was copied into next")
+			}
+			if len(nextChildren) != 9 {
+				t.Fatalf("expected 9 child edge groups, got %d", len(nextChildren))
+			}
+			for _, c := range mgRoots {
+				w.unmanageComponent(e, c)
+			}
+			w.newComponents = w.newComponents[:0]
+			w.recycleComps(next)
+		})
+	})
+
+	t.Run("doubleResetDropsTempUnmanagedWithBuild", func(t *testing.T) {
+		t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+		owner := newView(func(*Cx) Element { return Div() })
+		h := NewHeadless(owner, HeadlessOptions{Width: 120, Height: 80})
+		defer h.Close()
+
+		h.do(func() {
+			w := h.w
+			e := w.views[owner]
+			e.committed = true
+			origMg := &txTestComp{label: "origMg"}
+			origMgBuild := &viewBuildCache{}
+			tempStatic := &txTestComp{label: "tempStatic"}
+			tempStaticBuild := &viewBuildCache{}
+			e.comps = map[Element]builtComponent{origMg: {output: 10, build: origMgBuild}}
+			w.manageComponent(e, origMg)
+
+			tx := w.acquireFrameTx()
+			w.frameTx = tx
+			tx.passCount = 1
+			w.resetComponentOutput(e)
+			e.comps[tempStatic] = builtComponent{output: 20, build: tempStaticBuild}
+			if w.keyed == nil {
+				w.keyed = make(map[keyedKey]*keyedEntry)
+			}
+			kk := keyedKey{view: owner, id: "root/tempStatic"}
+			w.keyed[kk] = &keyedEntry{val: new(int), uses: 1}
+			if w.keyedUses == nil {
+				w.keyedUses = make(map[keyedOwner]map[keyedKey]struct{})
+			}
+			w.keyedUses[keyedOwner{owner, tempStatic}] = map[keyedKey]struct{}{kk: {}}
+
+			tx.passCount = 2
+			w.resetComponentOutput(e)
+			if !tempStaticBuild.stale {
+				t.Fatal("double reset did not stale dropped unmanaged tempStatic build")
+			}
+			if len(w.keyedUses[keyedOwner{owner, tempStatic}]) != 0 {
+				t.Fatal("double reset did not release tempStatic keyedUses")
+			}
+			if origMgBuild.stale {
+				t.Fatal("double reset staled surviving origMg build")
+			}
+			w.rollbackCandidateTruth(tx, nil)
+			w.frameTx = nil
+			tx.reset()
+			w.unmanageComponent(e, origMg)
+			e.comps = nil
+		})
+	})
 }

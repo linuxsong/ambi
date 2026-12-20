@@ -395,7 +395,7 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 			readFlags: readFlags, theme: b.th,
 			build: r.build, parentOutput: parentOutput, output: w.outputs, seen: w.gen, seenPass: w.passSeq}
 		e.comps[c] = r
-		if r.build == nil && !isSpecialCompSlot(c) && !w.verifying() {
+		if r.build == nil && !isSpecialCompSlot(c) && !w.verifying() && (b.tree != w.tree || !w.componentReadsValue(e.view, c)) {
 			w.recordNoBuildOuter(e, c, b.curViewBuild(), r.output, isDynamic, true)
 		}
 		if slot, isSkip := c.(*skipSlot); isSkip && (w.twins || w.verifyIncremental) {
@@ -541,13 +541,11 @@ func (w *windowRuntime) takeSpareComps() map[Element]builtComponent {
 }
 
 func (w *windowRuntime) recycleComps(m map[Element]builtComponent) {
-	if m == nil || len(m) > frameTxCompsPoolMax {
+	if m == nil || w.spareComps != nil || len(m) > frameTxCompsPoolMax {
 		return
 	}
 	clear(m)
-	if w.spareComps == nil {
-		w.spareComps = m
-	}
+	w.spareComps = m
 }
 
 func (w *windowRuntime) ensureComps(e *viewEntry) map[Element]builtComponent {
@@ -563,12 +561,12 @@ func (w *windowRuntime) ensureComps(e *viewEntry) map[Element]builtComponent {
 	return m
 }
 
-func copyManagedChild(src, next map[Element]builtComponent, child Element, queue []uint64) []uint64 {
+func copyManagedChild(src, next map[Element]builtComponent, child Element, parentOutput uint64, queue []uint64) []uint64 {
 	if _, exists := next[child]; exists {
 		return queue
 	}
 	cr, ok := src[child]
-	if !ok {
+	if !ok || cr.parentOutput != parentOutput {
 		return queue
 	}
 	next[child] = cr
@@ -587,20 +585,24 @@ func (w *windowRuntime) copyManagedSubtree(tx *frameTx, e *viewEntry, src map[El
 	if next == nil {
 		next = make(map[Element]builtComponent, len(managed))
 	}
+	hasPending := includePending && tx != nil && len(tx.pendingChildren) != 0
+	needQueue := len(srcChildren) != 0 || hasPending
 	var stackBuf [8]uint64
 	queue := stackBuf[:0]
 	for c := range managed {
 		if r, ok := src[c]; ok {
 			next[c] = r
 			w.newComponents = append(w.newComponents, componentUse{owner: e, component: c})
-			if r.output != 0 {
+			if needQueue && r.output != 0 {
 				queue = append(queue, r.output)
 			}
 		}
 	}
-	hasPending := includePending && tx != nil && len(tx.pendingChildren) != 0
-	if len(queue) == 0 || (len(srcChildren) == 0 && !hasPending) {
+	if !needQueue || len(queue) == 0 {
 		return next, nil
+	}
+	if hasPending {
+		tx.syncPendingChildrenByOut(nil)
 	}
 	var nextChildren map[uint64]map[Element]struct{}
 	for head := 0; head < len(queue); head++ {
@@ -611,15 +613,12 @@ func (w *windowRuntime) copyManagedSubtree(tx *frameTx, e *viewEntry, src map[El
 			}
 			nextChildren[out] = group
 			for child := range group {
-				queue = copyManagedChild(src, next, child, queue)
+				queue = copyManagedChild(src, next, child, out, queue)
 			}
 		}
-		if !hasPending {
-			continue
-		}
-		for _, ch := range tx.pendingChildren {
-			if ch.owner == e && ch.output == out {
-				queue = copyManagedChild(src, next, ch.child, queue)
+		if hasPending {
+			for _, ch := range tx.pendingChildrenByOut[retiredOutputKey{owner: e, output: out}] {
+				queue = copyManagedChild(src, next, ch, out, queue)
 			}
 		}
 	}
@@ -646,7 +645,7 @@ func (w *windowRuntime) resetComponentOutputTx(tx *frameTx, e *viewEntry) {
 		origComps := e.comps
 		origChildren := w.componentChildren[e]
 		tx.recordResetViewComps(e, origComps, origChildren)
-		next, nextChildren := w.copyManagedSubtree(tx, e, origComps, origChildren, false)
+		next, nextChildren := w.copyManagedSubtree(tx, e, origComps, origChildren, true)
 		e.comps = next
 		w.setComponentChildrenMap(e, nextChildren)
 		return

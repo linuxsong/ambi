@@ -156,6 +156,7 @@ type frameTx struct {
 
 	savedViewComps       []savedViewCompsEntry
 	resetViewIdx         map[*viewEntry]int
+	resetViewIndexed     bool
 	lastResetView        *viewEntry
 	lastResetIdx         int
 	compWriteOps         []compWriteOp
@@ -232,6 +233,7 @@ func (tx *frameTx) reset() {
 
 	tx.savedViewComps = resetFrameTxSlice(tx.savedViewComps)
 	tx.resetViewIdx = resetFrameTxMap(tx.resetViewIdx)
+	tx.resetViewIndexed = false
 	tx.lastResetView = nil
 	tx.lastResetIdx = -1
 	tx.compWriteOps = resetFrameTxSlice(tx.compWriteOps)
@@ -314,7 +316,7 @@ func (tx *frameTx) resetViewEntryIdx(e *viewEntry) int {
 	if tx.lastResetView == e {
 		return tx.lastResetIdx
 	}
-	if tx.resetViewIdx != nil {
+	if tx.resetViewIndexed {
 		if idx, ok := tx.resetViewIdx[e]; ok {
 			tx.lastResetView = e
 			tx.lastResetIdx = idx
@@ -346,11 +348,14 @@ func (tx *frameTx) recordResetViewComps(e *viewEntry, origComps map[Element]buil
 	tx.lastResetView = e
 	tx.lastResetIdx = idx
 	if idx >= resetViewLinearLimit {
-		if tx.resetViewIdx == nil {
-			tx.resetViewIdx = make(map[*viewEntry]int, len(tx.savedViewComps))
+		if !tx.resetViewIndexed {
+			if tx.resetViewIdx == nil {
+				tx.resetViewIdx = make(map[*viewEntry]int, len(tx.savedViewComps))
+			}
 			for i := range tx.savedViewComps {
 				tx.resetViewIdx[tx.savedViewComps[i].owner] = i
 			}
+			tx.resetViewIndexed = true
 			return
 		}
 		tx.resetViewIdx[e] = idx
@@ -506,6 +511,24 @@ func (tx *frameTx) enqueueRetiredChildOutputs(w *windowRuntime, key retiredOutpu
 	tx.retiredQueue = append(tx.retiredQueue, ck)
 }
 
+func (tx *frameTx) syncPendingChildrenByOut(onAdded func(retiredOutputKey, Element)) {
+	if tx.pendingChildIdx >= len(tx.pendingChildren) {
+		return
+	}
+	if tx.pendingChildrenByOut == nil {
+		tx.pendingChildrenByOut = make(map[retiredOutputKey][]Element)
+	}
+	for i := tx.pendingChildIdx; i < len(tx.pendingChildren); i++ {
+		ch := tx.pendingChildren[i]
+		pk := retiredOutputKey{owner: ch.owner, output: ch.output}
+		tx.pendingChildrenByOut[pk] = append(tx.pendingChildrenByOut[pk], ch.child)
+		if onAdded != nil {
+			onAdded(pk, ch.child)
+		}
+	}
+	tx.pendingChildIdx = len(tx.pendingChildren)
+}
+
 func (tx *frameTx) syncRetiredOutputSet(w *windowRuntime) {
 	if tx.retiredExpandedIdx == len(tx.retiredOutputs) && tx.pendingChildIdx == len(tx.pendingChildren) {
 		return
@@ -522,20 +545,11 @@ func (tx *frameTx) syncRetiredOutputSet(w *windowRuntime) {
 		}
 	}
 	tx.retiredExpandedIdx = len(tx.retiredOutputs)
-	if tx.pendingChildIdx < len(tx.pendingChildren) {
-		if tx.pendingChildrenByOut == nil {
-			tx.pendingChildrenByOut = make(map[retiredOutputKey][]Element)
+	tx.syncPendingChildrenByOut(func(pk retiredOutputKey, child Element) {
+		if _, retired := tx.retiredOutputSet[pk]; retired {
+			tx.enqueueRetiredChildOutputs(w, pk, child)
 		}
-		for i := tx.pendingChildIdx; i < len(tx.pendingChildren); i++ {
-			ch := tx.pendingChildren[i]
-			pk := retiredOutputKey{owner: ch.owner, output: ch.output}
-			tx.pendingChildrenByOut[pk] = append(tx.pendingChildrenByOut[pk], ch.child)
-			if _, retired := tx.retiredOutputSet[pk]; retired {
-				tx.enqueueRetiredChildOutputs(w, pk, ch.child)
-			}
-		}
-		tx.pendingChildIdx = len(tx.pendingChildren)
-	}
+	})
 	for head := 0; head < len(tx.retiredQueue); head++ {
 		key := tx.retiredQueue[head]
 		if key.owner == nil || key.owner.comps == nil {
@@ -1265,7 +1279,10 @@ func (w *windowRuntime) evictExitedCandidateStaticComps(f *frame, tx *frameTx) {
 		if e == nil {
 			continue
 		}
-		for c := range e.comps {
+		for c, r := range e.comps {
+			if orig, inOrig := entry.origComps[c]; inOrig && r.output == orig.output {
+				continue
+			}
 			w.evictIfExitedStaticComp(f, tx, e, c)
 		}
 	}

@@ -706,15 +706,28 @@ func (w *windowRuntime) runDismissKey(l *node, keyboard bool) bool {
 }
 
 func (w *windowRuntime) enqueueOrRunDismiss(l *node, dst *[]postCommitEvent, keyboard bool) bool {
+	if tx := w.activeFrameTx(); tx != nil && w.building && dst != nil {
+		if (w.dismissedIn == w.presented && w.dismissed[l]) || slices.Contains(tx.focus.addedDismiss, l) {
+			return false
+		}
+		tx.focus.addedDismiss = append(tx.focus.addedDismiss, l)
+		*dst = append(*dst, postCommitEvent{
+			kind:  postCommitFocusDismiss,
+			id:    l.id,
+			owner: l.owner,
+			dir:   l.ts.layoutDirection,
+			th:    w.nodeTheme(l),
+			layer: l,
+		})
+		return true
+	}
 	if w.dismissedIn != w.presented {
-		w.noteCandidateDismissReplace()
 		w.dismissed, w.dismissedIn = map[*node]bool{}, w.presented
 	}
 	if w.dismissed[l] {
 		return false
 	}
 	w.dismissed[l] = true
-	w.noteCandidateDismissAdded(l)
 	if dst == nil {
 		if l.layer.onDismissByKey != nil {
 			l.layer.onDismissByKey(w.nodeContext(l), keyboard)

@@ -221,6 +221,25 @@ func (st *elemState) setOpen(v bool) {
 	}
 }
 
+// applyFocusSideEffects applies non-candidate runtime side effects of a focus
+// transition from old to id. Build-time focus changes defer these effects until
+// Boundary 1 commit or inter-pass handoff so a failed build cannot leave torn
+// runtime state.
+func (w *windowRuntime) applyFocusSideEffects(old string, oldVisible bool, id string, prevFrame, nextFrame *frame) {
+	w.imeCommitPending = false
+	if st := w.states[old]; st != nil && st.edit != nil && !onOrIn(id, joinID(old, "menu")) {
+		st.edit.lastKind = editNone
+	}
+	w.cancelTextClick()
+	w.interact.areaDrag = areaSelectionDrag{}
+	w.trackMenuBarFocus(old, oldVisible, id, nextFrame)
+	if w.tabClose.tabsID != "" && id != w.tabClose.tabsID {
+		w.tabClose = tabCloseRecord{} // focus left the bar before the close resolved
+	}
+	w.trackGridFocus(old, id, prevFrame, nextFrame)
+	w.recordToolbarFocus(nextFrame, id)
+}
+
 // setFocusID moves focus between element IDs; setFocus is the input
 // operation built on it.
 func (w *windowRuntime) setFocusID(id string) {
@@ -229,22 +248,14 @@ func (w *windowRuntime) setFocusID(id string) {
 	}
 	w.noteCandidateFocusMutation()
 	w.bumpKillSeq()
-	w.imeCommitPending = false
 	old := w.focus
-	if st := w.states[old]; st != nil && st.edit != nil && !onOrIn(id, joinID(old, "menu")) {
-		st.edit.lastKind = editNone
-	}
-	w.cancelTextClick()
-	w.interact.areaDrag = areaSelectionDrag{}
-	w.trackMenuBarFocus(id)
-	if w.tabClose.tabsID != "" && id != w.tabClose.tabsID {
-		w.tabClose = tabCloseRecord{} // focus left the bar before the close resolved
-	}
+	oldVisible := w.focusVisible
 	w.focus = id
 	w.accessibleText = nil
-	w.trackGridFocus(old, id)
-	w.recordToolbarFocus(w.presented, id)
 	w.focusBefore = old
+	if !w.building {
+		w.applyFocusSideEffects(old, oldVisible, id, w.presented, w.presented)
+	}
 	w.idStateChanged(old, stateFocus)
 	w.idStateChanged(id, stateFocus)
 }

@@ -1040,11 +1040,12 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 		pendingMotion.apply(w)
 		pendingMotion.reset(false, false)
 	}
-	tx.styleCommitPending = true
 	w.finishSuccessInterPass(ip)
 	if w.verifyIncremental {
 		w.warnAnonymousChanges(f)
 	}
+	tx.focus.clearAddedDismiss()
+	tx.styleCommitPending = true
 	return f, nil
 }
 

@@ -1712,18 +1712,30 @@ func (w *windowRuntime) commitRepaintFrame(f *frame) {
 	}
 }
 
+func (w *windowRuntime) mergeBuildPostCommit(prev, f *frame) {
+	if len(f.buildPostCommit) == 0 {
+		return
+	}
+	for i := range f.buildPostCommit {
+		ev := &f.buildPostCommit[i]
+		if ev.kind == postCommitFocusDismiss && w.dismissedIn == prev && w.dismissed[ev.layer] {
+			continue
+		}
+		w.postCommit = append(w.postCommit, *ev)
+	}
+	clear(f.buildPostCommit)
+	f.buildPostCommit = nil
+}
+
 func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []error) commitBoundaryState {
 	// [Boundary 1: Internal reconciliation (zero callbacks, zero outbound, zero Ref.ID publication)]
 	w.commitPhase |= phasePrePublish
-	if len(f.buildPostCommit) > 0 {
-		w.postCommit = append(w.postCommit, f.buildPostCommit...)
-		clear(f.buildPostCommit)
-		f.buildPostCommit = nil
-	}
+	w.mergeBuildPostCommit(prev, f)
 	w.reconcileCommitScrollbar(prev, f)
 	if prev == nil || prev.semHash != f.semHash {
 		w.semRev++
 	}
+	w.reconcileCandidateFocusSideEffects(prev, f)
 	st := commitBoundaryState{
 		actionErrs:  actionErrs,
 		settlements: w.commitScrolls(),

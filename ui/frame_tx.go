@@ -1,19 +1,16 @@
 package ui
 
 // candidateFocusSnapshot captures the window's pre-candidate focus state and
-// layer dismissal mutations so a failed full build can restore them cleanly
-// without leaking uncommitted build-time focus changes.
+// deduplicates build-time layer dismissals so a failed full build can restore
+// focus cleanly without mutating committed dismissal state.
 type candidateFocusSnapshot struct {
-	saved             bool
-	focus             string
-	focusBefore       string
-	focusVisible      bool
-	focusWant         string
-	revealFocus       bool
-	dismissedReplaced bool
-	prevDismissedIn   *frame
-	prevDismissed     map[*node]bool
-	addedDismiss      []*node
+	saved        bool
+	focus        string
+	focusBefore  string
+	focusVisible bool
+	focusWant    string
+	revealFocus  bool
+	addedDismiss []*node
 }
 
 func (s *candidateFocusSnapshot) clearFocusFields() {
@@ -25,15 +22,16 @@ func (s *candidateFocusSnapshot) clearFocusFields() {
 	s.revealFocus = false
 }
 
-func (s *candidateFocusSnapshot) reset() {
-	s.clearFocusFields()
-	s.dismissedReplaced = false
-	s.prevDismissedIn = nil
-	s.prevDismissed = nil
+func (s *candidateFocusSnapshot) clearAddedDismiss() {
 	if len(s.addedDismiss) != 0 {
 		clear(s.addedDismiss)
 		s.addedDismiss = s.addedDismiss[:0]
 	}
+}
+
+func (s *candidateFocusSnapshot) reset() {
+	s.clearFocusFields()
+	s.clearAddedDismiss()
 }
 
 // frameTx holds uncommitted per-build-attempt candidate state that must stay
@@ -97,10 +95,16 @@ func (tx *frameTx) noteCandidateStyleDirty(id string) {
 	tx.candidateStyleDirty[id] = struct{}{}
 }
 
+// styleWatchAllowed reports whether live style-watch and build-transaction
+// state may be updated on w.
+func (w *windowRuntime) styleWatchAllowed() bool {
+	return w != nil && !w.verifying() && !w.rechecking && !w.closed
+}
+
 // activeFrameTx returns the active candidate build transaction when a full
 // build attempt is running on a live, non-verifying, non-rechecking window.
 func (w *windowRuntime) activeFrameTx() *frameTx {
-	if w == nil || w.frameTx == nil || w.rechecking || w.verifying() || w.closed {
+	if !w.styleWatchAllowed() || w.frameTx == nil {
 		return nil
 	}
 	return w.frameTx
@@ -232,10 +236,12 @@ func (w *windowRuntime) activeStyleWatchMatching(id string, nb *nodeBuild) *elem
 // matching old to the cloned construction data without overwriting a pending
 // nil sentinel or mutating committed styleWatch before commit.
 func (w *windowRuntime) migrateStyleWatchOnDetach(id string, old, cloned *nodeBuild) {
-	if id == "" || w.verifying() || w.rechecking || w.closed {
+	if id == "" || !w.styleWatchAllowed() {
 		return
 	}
 	if tx := w.activeFrameTx(); tx != nil {
+		// Across relayout passes pendingStyleWatch preserves the same styleReads
+		// provenance, and Boundary 1 reconciles solely against winning f.byID.get(id).
 		if pending, ok := tx.pendingStyleWatch[id]; ok {
 			if pending == old {
 				tx.setPendingStyleWatch(id, cloned)
@@ -328,15 +334,62 @@ func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelID string, cancelS
 	}
 }
 
+// reconcileCandidateFocusSideEffects applies deferred build-time focus side
+// effects once at Boundary 1 against the transition from the pre-candidate
+// focus baseline to the winning frame's focus.
+func (w *windowRuntime) reconcileCandidateFocusSideEffects(prev, f *frame) {
+	tx := w.frameTxScratch
+	if tx == nil || !tx.styleCommitPending || !tx.focus.saved {
+		return
+	}
+	oldFocus, oldVisible := tx.focus.focus, tx.focus.focusVisible
+	tx.focus.reset()
+	if oldFocus != w.focus {
+		w.applyFocusSideEffects(oldFocus, oldVisible, w.focus, prev, f)
+	}
+}
+
+func (w *windowRuntime) promoteCommittedFocusStyleDirty(id string) {
+	if id == "" {
+		return
+	}
+	st := w.states[id]
+	if st == nil || st.styleWatch == nil || st.styleWatch.nb == nil {
+		return
+	}
+	if stateFields(st.styleWatch.nb.styleReads)&stateFocus != 0 {
+		w.styleStateChanged(id)
+	}
+}
+
 // noteCandidateFocusMutation captures the pre-candidate focus fields on the
-// first build-time focus mutation, or resets the saved focus baseline when a
-// legitimate inter-pass handler mutates focus between passes.
+// first build-time focus mutation, or hands off any deferred build-time focus
+// effects and style dirtying when a legitimate inter-pass handler mutates focus
+// between passes.
 func (w *windowRuntime) noteCandidateFocusMutation() {
 	tx := w.activeFrameTx()
 	if tx == nil {
 		return
 	}
 	if !w.building {
+		if tx.focus.saved {
+			oldFocus, oldVisible := tx.focus.focus, tx.focus.focusVisible
+			if oldFocus != w.focus {
+				w.applyFocusSideEffects(oldFocus, oldVisible, w.focus, w.presented, w.presented)
+			}
+			w.promoteCommittedFocusStyleDirty(oldFocus)
+			if w.focus != oldFocus {
+				w.promoteCommittedFocusStyleDirty(w.focus)
+			}
+			focusChanged := oldFocus != w.focus ||
+				oldVisible != w.focusVisible ||
+				tx.focus.focusWant != w.focusWant ||
+				tx.focus.revealFocus != w.revealFocus ||
+				tx.focusNeedsFrame
+			if focusChanged && w.interPass != nil {
+				w.interPass.notePairedMarkDirty()
+			}
+		}
 		tx.focus.clearFocusFields()
 		tx.focusNeedsFrame = false
 		return
@@ -366,34 +419,8 @@ func (w *windowRuntime) markFocusDirty() {
 	w.markDirty()
 }
 
-func (w *windowRuntime) noteCandidateDismissReplace() {
-	tx := w.activeFrameTx()
-	if tx == nil || !w.building || tx.focus.dismissedReplaced || len(tx.focus.addedDismiss) != 0 {
-		return
-	}
-	tx.focus.dismissedReplaced = true
-	tx.focus.prevDismissed = w.dismissed
-	tx.focus.prevDismissedIn = w.dismissedIn
-}
-
-func (w *windowRuntime) noteCandidateDismissAdded(l *node) {
-	tx := w.activeFrameTx()
-	if tx == nil {
-		return
-	}
-	if w.building {
-		tx.focus.addedDismiss = append(tx.focus.addedDismiss, l)
-		return
-	}
-	// A real inter-pass dismissal ran synchronously on w.dismissed; rollback
-	// must keep it and delete only build-time additions.
-	tx.focus.dismissedReplaced = false
-	tx.focus.prevDismissed = nil
-	tx.focus.prevDismissedIn = nil
-}
-
-// restoreCandidateFocus reverts uncommitted build-time focus fields and layer
-// dismissal mutations after a failed full build on a live window.
+// restoreCandidateFocus reverts uncommitted build-time focus fields after a
+// failed full build on a live window.
 func (w *windowRuntime) restoreCandidateFocus(tx *frameTx) {
 	if tx == nil || w.closed {
 		return
@@ -409,14 +436,6 @@ func (w *windowRuntime) restoreCandidateFocus(tx *frameTx) {
 		if oldFocus != w.focus {
 			w.accessibleText = nil
 			w.bumpKillSeq()
-		}
-	}
-	if snap.dismissedReplaced {
-		w.dismissed = snap.prevDismissed
-		w.dismissedIn = snap.prevDismissedIn
-	} else if len(snap.addedDismiss) != 0 && w.dismissedIn == w.presented {
-		for _, l := range snap.addedDismiss {
-			delete(w.dismissed, l)
 		}
 	}
 	snap.reset()

@@ -202,6 +202,9 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 				for _, mode := range truthIsolationVerifyModes {
 					t.Run(mode.name, func(t *testing.T) {
 						verify := mode.verify
+						if !verify {
+							t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+						}
 						replaced := false
 						v := newView(func(cx *Cx) Element {
 							var child Element
@@ -257,6 +260,9 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 		for _, mode := range truthIsolationVerifyModes {
 			t.Run(mode.name, func(t *testing.T) {
 				verify := mode.verify
+				if !verify {
+					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+				}
 				var sizerW float32 = 40
 				addHover := false
 				sawPass0Watch := false
@@ -322,6 +328,9 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 		for _, mode := range truthIsolationVerifyModes {
 			t.Run(mode.name, func(t *testing.T) {
 				verify := mode.verify
+				if !verify {
+					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+				}
 				var sizerW float32 = 40
 				hasHover := true
 				sawNilSentinel := false
@@ -385,55 +394,116 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 		for _, mode := range truthIsolationVerifyModes {
 			t.Run(mode.name, func(t *testing.T) {
 				verify := mode.verify
+				if !verify {
+					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+				}
 				var sizerW float32 = 40
 				hasFocusStyle := true
 				failPass1 := false
 				focusedInInterPass := false
+				boxRenders := 0
 
 				boxView := newView(func(cx *Cx) Element {
+					boxRenders++
 					d := Div().ID("box").Size(50).Focusable().Background(base)
 					if hasFocusStyle {
 						d.FocusStyle(func(s *Style) { s.Background(foc) })
 					}
 					return d
 				})
-				root := newView(func(cx *Cx) Element {
-					sizer := Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+				faultView := newView(func(cx *Cx) Element {
+					if failPass1 && focusedInInterPass {
+						failPass1 = false
+						panic("fail pass 1 after inter-pass focus")
+					}
+					return Div().ID("fault").Size(10)
+				})
+				sizerView := newView(func(cx *Cx) Element {
+					return Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
 						if sz.Width == 80 && !hasFocusStyle {
 							focusedInInterPass = true
 							cx.Focus("root/box")
+							cx.w.invalidate(faultView)
 						}
 					})
-					fault := Canvas(func(*Painter) {
-						if failPass1 && focusedInInterPass {
-							failPass1 = false
-							hasFocusStyle = true
-							cx.w.invalidate(boxView)
-							panic("fail pass 1 after inter-pass focus")
-						}
-					}).ID("fault").Size(10)
-					return Div().ID("root").Column().Size(200).Child(sizer, Embed(boxView), fault)
+				})
+				root := newView(func(cx *Cx) Element {
+					return Div().ID("root").Column().Size(200).Child(Embed(sizerView), Embed(boxView), Embed(faultView))
 				})
 				h := NewHeadless(root, HeadlessOptions{Width: 200, Height: 180, verifyIncremental: verify})
 				defer h.Close()
 				noErrors(t, h)
 				expectBg(t, h, "root/box", base)
 
+				var (
+					buildErr        error
+					styleDirtySeq   uint64
+					focusAfterFail  string
+					needsAfterFail  bool
+					repainted       bool
+					boxRendersPre   int
+					boxRendersPost  int
+					dirtyAfterPaint int
+				)
 				h.do(func() {
 					sizerW = 80
 					hasFocusStyle = false
 					failPass1 = true
-					h.w.invalidate(root)
+					h.w.invalidate(sizerView)
 					h.w.invalidate(boxView)
+					h.w.needsFrame = false
+					_, buildErr = h.w.buildFrame()
+					styleDirtySeq = h.w.styleDirty["root/box"]
+					focusAfterFail = h.w.focus
+					needsAfterFail = h.w.needsFrame
+					boxRendersPre = boxRenders
+					if !verify {
+						// Exercise tryPaintFrame directly against the preserved Frame 0
+						// without rebuilding boxView: styleDirty["root/box"] must refresh
+						// the focus style cleanly on the repaint path.
+						h.w.views[sizerView].dirty = false
+						h.w.views[boxView].dirty = false
+						h.w.views[faultView].dirty = false
+						h.w.repaintBlocked = false
+						h.w.focusAsked = ""
+						h.w.revealFocus = false
+						h.w.scrollCommands = nil
+						h.w.needsFrame = false
+						h.w.markPaintState("")
+						h.w.produceFrame(true)
+						repainted = h.w.presented != nil && h.w.presented.repainted
+						boxRendersPost = boxRenders
+						dirtyAfterPaint = len(h.w.styleDirty)
+					} else {
+						hasFocusStyle = true
+						h.w.invalidate(boxView)
+					}
 				})
 				if !focusedInInterPass {
 					t.Fatal("inter-pass focus did not run")
 				}
-				if errs := h.Errors(); len(errs) == 0 || !strings.Contains(errs[0].Error(), "fail pass 1") {
-					t.Fatalf("expected pass 1 failure error, got %v", errs)
+				if buildErr == nil || !strings.Contains(buildErr.Error(), "fail pass 1") {
+					t.Fatalf("expected pass 1 failure error, got %v", buildErr)
 				}
-				if got := h.Focused(); got != "root/box" {
-					t.Fatalf("inter-pass focus lost after pass 1 failure: got %q, want root/box", got)
+				if focusAfterFail != "root/box" {
+					t.Fatalf("inter-pass focus lost after pass 1 failure: got %q, want root/box", focusAfterFail)
+				}
+				if styleDirtySeq == 0 {
+					t.Fatal("pending nil sentinel masked committed styleWatch: styleDirty[root/box] == 0")
+				}
+				if !needsAfterFail {
+					t.Fatal("pass 1 failure after inter-pass focus cleared needsFrame")
+				}
+				if !verify {
+					if !repainted {
+						t.Fatal("expected tryPaintFrame to refresh root/box without full rebuild")
+					}
+					if boxRendersPost != boxRendersPre {
+						t.Fatalf("boxView unexpectedly rebuilt during repaint refresh: %d -> %d", boxRendersPre, boxRendersPost)
+					}
+					if dirtyAfterPaint != 0 {
+						t.Fatalf("styleDirty not cleared after repaint refresh: len=%d", dirtyAfterPaint)
+					}
 				}
 				expectBg(t, h, "root/box", foc)
 			})
@@ -444,6 +514,9 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 		for _, mode := range truthIsolationVerifyModes {
 			t.Run(mode.name, func(t *testing.T) {
 				verify := mode.verify
+				if !verify {
+					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+				}
 				showControls := true
 				v := newView(func(cx *Cx) Element {
 					d := Div().ID("root").Column().Size(240)
@@ -480,13 +553,19 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 
 				// Removing both controls in a root rebuild produces a non-inherited frame
 				// while simultaneously dropping focus and cancelling pressed capture.
-				update(h, v, func() { showControls = false })
-				noErrors(t, h)
-
+				var buildErr error
+				var wasInherited bool
 				h.do(func() {
-					if h.w.presented.inherited {
-						t.Error("expected non-inherited full build frame")
+					showControls = false
+					h.w.invalidate(v)
+					h.w.needsFrame = false
+					f, err := h.w.buildFrame()
+					buildErr = err
+					if err != nil || f == nil {
+						return
 					}
+					wasInherited = f.inherited
+					h.w.commit(f)
 					if len(h.w.activeStyleWatches) != 0 {
 						t.Errorf("non-inherited commit kept activeStyleWatches: %v", h.w.activeStyleWatches)
 					}
@@ -497,6 +576,13 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 						t.Errorf("removing focused and captured watch nodes leaked styleDirty: %v", h.w.styleDirty)
 					}
 				})
+				if buildErr != nil {
+					t.Fatalf("non-inherited buildFrame failed: %v", buildErr)
+				}
+				if wasInherited {
+					t.Fatal("expected non-inherited full build frame")
+				}
+				noErrors(t, h)
 			})
 		}
 	})
@@ -505,6 +591,9 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 		for _, mode := range truthIsolationVerifyModes {
 			t.Run(mode.name, func(t *testing.T) {
 				verify := mode.verify
+				if !verify {
+					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+				}
 				addHover := false
 				v := newView(func(cx *Cx) Element {
 					d := Div().ID("box").Size(50).Background(base)
@@ -568,6 +657,9 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 		for _, mode := range truthIsolationVerifyModes {
 			t.Run(mode.name, func(t *testing.T) {
 				verify := mode.verify
+				if !verify {
+					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+				}
 				boxView := newView(func(cx *Cx) Element {
 					return Div().ID("box").Size(50).Focusable().Background(base).
 						FocusStyle(func(s *Style) { s.Background(foc) })
@@ -596,6 +688,9 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 		for _, mode := range truthIsolationVerifyModes {
 			t.Run(mode.name, func(t *testing.T) {
 				verify := mode.verify
+				if !verify {
+					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+				}
 				childTick := 0
 				failChild := false
 				inner := newView(func(cx *Cx) Element {
@@ -678,6 +773,92 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 		if h.w.frameTx != nil || h.w.frameTxScratch != nil || h.w.activeStyleWatches != nil {
 			t.Fatalf("closeRuntime retained frameTx state: tx=%p scratch=%p active=%v",
 				h.w.frameTx, h.w.frameTxScratch, h.w.activeStyleWatches)
+		}
+	})
+
+	t.Run("InheritedChildViewCrossTypeReplacementClearsStyleWatch", func(t *testing.T) {
+		replacements := []struct {
+			name  string
+			build func() Element
+		}{
+			{"WebView", func() Element { return WebView("target").Width(60).Height(30).Background(base) }},
+			{"Image", func() Element { return Image(testStaticRGBImage()).ID("target").Width(60).Height(30) }},
+			{"StaticDiv", func() Element { return Div().ID("target").Width(60).Height(30).Background(base) }},
+		}
+		for _, tc := range replacements {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, mode := range truthIsolationVerifyModes {
+					t.Run(mode.name, func(t *testing.T) {
+						verify := mode.verify
+						if !verify {
+							t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+						}
+						replaced := false
+						keepView := newView(func(cx *Cx) Element {
+							return Div().ID("keep").Size(20).Background(base)
+						})
+						child := newView(func(cx *Cx) Element {
+							if replaced {
+								return tc.build()
+							}
+							return Div().ID("target").Width(60).Height(30).Background(base).
+								HoverStyle(func(s *Style) { s.Background(hov) })
+						})
+						root := newView(func(cx *Cx) Element {
+							return Div().ID("root").Column().Size(200).Child(
+								Embed(keepView),
+								Embed(child),
+							)
+						})
+						h := NewHeadless(root, HeadlessOptions{Width: 200, Height: 160, verifyIncremental: verify})
+						defer h.Close()
+						noErrors(t, h)
+
+						// Updating only the child view produces an inherited frame
+						// (f.inherited is true at Boundary 1 before commitLiveness clears it).
+						var (
+							buildErr  error
+							inherited bool
+							genBefore uint64
+						)
+						h.do(func() {
+							replaced = true
+							h.w.invalidate(child)
+							h.w.needsFrame = false
+							f, err := h.w.buildFrame()
+							buildErr = err
+							if err != nil || f == nil {
+								return
+							}
+							inherited = f.inherited
+							h.w.commit(f)
+							genBefore = h.w.gen
+							if st := h.w.states["root/target"]; st != nil && st.styleWatch != nil {
+								t.Errorf("inherited replacement %s kept stale styleWatch: %+v", tc.name, st.styleWatch)
+							}
+							if h.w.activeStyleWatches["root/target"] != nil {
+								t.Errorf("inherited replacement %s kept activeStyleWatches entry", tc.name)
+							}
+						})
+						if buildErr != nil {
+							t.Fatalf("inherited child rebuild failed: %v", buildErr)
+						}
+						if !inherited {
+							t.Fatal("expected inherited frame on child-only view rebuild")
+						}
+						noErrors(t, h)
+						if err := h.Hover("root/target"); err != nil {
+							t.Fatal(err)
+						}
+						h.do(func() {
+							if h.w.gen != genBefore || h.w.needsFrame || len(h.w.styleDirty) != 0 {
+								t.Errorf("hovering inherited replacement %s emitted frame/dirty: gen=%d->%d needsFrame=%v dirty=%v",
+									tc.name, genBefore, h.w.gen, h.w.needsFrame, h.w.styleDirty)
+							}
+						})
+					})
+				}
+			})
 		}
 	})
 }
@@ -816,6 +997,9 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 			for _, mode := range truthIsolationVerifyModes {
 				t.Run(mode.name, func(t *testing.T) {
 					verify := mode.verify
+					if !verify {
+						t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+					}
 					emptyItems := false
 					failAfterMenu := false
 					root := newView(func(cx *Cx) Element {
@@ -880,6 +1064,9 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 			for _, mode := range truthIsolationVerifyModes {
 				t.Run(mode.name, func(t *testing.T) {
 					verify := mode.verify
+					if !verify {
+						t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+					}
 					minDay := DateOf(2026, time.June, 1)
 					failBuild := false
 					root := newView(func(cx *Cx) Element {
@@ -935,6 +1122,9 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 			for _, mode := range truthIsolationVerifyModes {
 				t.Run(mode.name, func(t *testing.T) {
 					verify := mode.verify
+					if !verify {
+						t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+					}
 					var boxW float32 = 760
 					failAfterLayoutMove := false
 					sawLayoutFocusMove := false
@@ -1011,6 +1201,9 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 		for _, mode := range truthIsolationVerifyModes {
 			t.Run(mode.name, func(t *testing.T) {
 				verify := mode.verify
+				if !verify {
+					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+				}
 				var refB Ref
 				var sizerW float32 = 40
 				failPass1 := false
@@ -1127,47 +1320,772 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 		})
 
 		t.Run("standaloneExternalMarkDirtyPreserved", func(t *testing.T) {
-			var sizerW float32 = 40
-			triggered := false
-			v := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
-				return Div().ID("root").Column().Size(200).Child(
-					Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
-						if sz.Width == 80 && !triggered {
-							triggered = true
-							// Standalone non-dirty-set markDirty inside an Observed view
-							// must survive w.needsFrame restoration in buildFrameWithFallback.
-							cx.w.markDirty()
-						}
-					}),
-				)
-			})}
-			h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 160, verifyIncremental: true})
-			defer h.Close()
-			noErrors(t, h)
+			runObserved := func(t *testing.T, emitStandalone bool) (needsAfterBuild bool, producedDelta uint64) {
+				t.Helper()
+				var sizerW float32 = 40
+				triggered := false
+				v := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					return Div().ID("root").Column().Size(200).Child(
+						Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+							if sz.Width == 80 && !triggered {
+								triggered = true
+								if emitStandalone {
+									// Standalone non-dirty-set markDirty inside an Observed view
+									// must survive w.needsFrame restoration in buildFrameWithFallback.
+									cx.w.markDirty()
+								}
+							}
+						}),
+					)
+				})}
+				h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 160, verifyIncremental: true})
+				defer h.Close()
+				noErrors(t, h)
 
-			var needsAfterBuild bool
-			var buildErr error
-			h.do(func() {
-				sizerW = 80
-				h.w.invalidate(v)
-				f, err := h.w.buildFrame()
-				buildErr = err
-				if err != nil || f == nil {
-					return
+				// Direct buildFrame check with w.needsFrame cleared first (matching produceFrame).
+				var buildErr error
+				h.do(func() {
+					sizerW = 80
+					h.w.invalidate(v)
+					h.w.needsFrame = false
+					f, err := h.w.buildFrame()
+					buildErr = err
+					if err != nil || f == nil {
+						return
+					}
+					needsAfterBuild = h.w.needsFrame
+					h.w.commit(f)
+				})
+				if buildErr != nil {
+					t.Fatalf("buildFrame failed: %v", buildErr)
 				}
-				needsAfterBuild = h.w.needsFrame
-				h.w.commit(f)
-			})
-			if buildErr != nil {
-				t.Fatalf("buildFrame failed: %v", buildErr)
+				if !triggered {
+					t.Fatal("Observed OnSizeChange did not fire")
+				}
+				noErrors(t, h)
+
+				// Full produceFrame contrast: without standalone markDirty, resizing builds
+				// exactly 1 frame; with standalone markDirty, an extra frame is scheduled.
+				var sizerW2 float32 = 40
+				triggered2 := false
+				v2 := &observedTestView{viewFunc: newView(func(cx *Cx) Element {
+					return Div().ID("root").Column().Size(200).Child(
+						Div().ID("sizer").Width(sizerW2).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+							if sz.Width == 80 && !triggered2 {
+								triggered2 = true
+								if emitStandalone {
+									cx.w.markDirty()
+								}
+							}
+						}),
+					)
+				})}
+				h2 := NewHeadless(v2, HeadlessOptions{Width: 200, Height: 160, verifyIncremental: true})
+				defer h2.Close()
+				noErrors(t, h2)
+				before := frames(h2)
+				update(h2, v2, func() { sizerW2 = 80 })
+				noErrors(t, h2)
+				if !triggered2 {
+					t.Fatal("Observed OnSizeChange did not fire in produceFrame contrast")
+				}
+				return needsAfterBuild, frames(h2) - before
 			}
-			if !triggered {
-				t.Fatal("Observed OnSizeChange did not fire")
+
+			ctrlNeeds, ctrlFrames := runObserved(t, false)
+			if ctrlNeeds {
+				t.Fatal("control Observed OnSizeChange without standalone markDirty left needsFrame=true")
 			}
-			if !needsAfterBuild {
+			if ctrlFrames != 1 {
+				t.Fatalf("control Observed OnSizeChange built %d frames, want 1", ctrlFrames)
+			}
+
+			standNeeds, standFrames := runObserved(t, true)
+			if !standNeeds {
 				t.Fatal("finishSuccessInterPass dropped standalone inter-pass markDirty request")
 			}
-			noErrors(t, h)
+			if standFrames < 2 {
+				t.Fatalf("standalone inter-pass markDirty built %d frames, want >= 2", standFrames)
+			}
 		})
+	})
+
+	t.Run("BuildTimeFocusSideEffectsDeferredOnFailureAndAppliedOnCommit", func(t *testing.T) {
+		t.Run("menuBar", func(t *testing.T) {
+			for _, mode := range truthIsolationVerifyModes {
+				t.Run(mode.name, func(t *testing.T) {
+					verify := mode.verify
+					if !verify {
+						t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+					}
+					var destRef Ref
+					showDest := false
+					failBuild := false
+					root := newView(func(cx *Cx) Element {
+						d := Div().ID("app").Column().Size(360).Child(
+							Div().ID("header").Row().Child(MenuBar()),
+						)
+						if showDest {
+							d.Child(Button("dest", "Dest").Ref(&destRef))
+						}
+						if failBuild {
+							d.Child(Div().ID("header"))
+						}
+						return d
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 360, Height: 240, verifyIncremental: verify})
+					defer h.Close()
+					setMenuBarTestMenus(t, h, Menu{
+						Title: "File",
+						Items: []MenuItem{{Title: "Open", OnSelect: func(*Cx) {}}},
+					})
+					noErrors(t, h)
+
+					if err := h.Press("f10"); err != nil {
+						t.Fatal(err)
+					}
+					var menuOpenBefore bool
+					var barFocusBefore bool
+					h.do(func() {
+						barFocusBefore = h.w.menuBarFocus != nil
+						if st := h.w.states[menuBarTestFirst]; st != nil && st.menu != nil {
+							menuOpenBefore = st.menu.open
+						}
+					})
+					if !barFocusBefore || !menuOpenBefore {
+						t.Fatalf("expected active menuBar popup before failure: barFocus=%v open=%v", barFocusBefore, menuOpenBefore)
+					}
+
+					// Build-time attachRef moves focus out of the menu bar then fails:
+					// menuBarFocus and open menu state must remain untouched.
+					h.do(func() {
+						destRef.Focus(&Cx{w: h.w, view: root})
+						showDest = true
+						failBuild = true
+						h.w.invalidate(root)
+					})
+					if len(h.Errors()) == 0 {
+						t.Fatal("expected duplicate ID error on failed menuBar focus build")
+					}
+					h.do(func() {
+						if h.w.menuBarFocus == nil {
+							t.Error("failed build-time focus cleared menuBarFocus")
+						}
+						if st := h.w.states[menuBarTestFirst]; st == nil || st.menu == nil || !st.menu.open {
+							t.Error("failed build-time focus closed menuBar popup")
+						}
+					})
+
+					// Recover and commit: deferred side effects close menuBar popup and clear menuBarFocus.
+					errCount := len(h.Errors())
+					h.do(func() {
+						destRef.Focus(&Cx{w: h.w, view: root})
+						failBuild = false
+						h.w.invalidate(root)
+					})
+					if got := h.Errors(); len(got) != errCount {
+						t.Fatalf("unexpected errors on menuBar commit: %v", got[errCount:])
+					}
+					h.do(func() {
+						if h.w.focus != "app/dest" {
+							t.Errorf("committed focus = %q, want app/dest", h.w.focus)
+						}
+						if h.w.menuBarFocus != nil {
+							t.Errorf("committed focus move out of menuBar retained menuBarFocus=%+v", h.w.menuBarFocus)
+						}
+						if st := h.w.states[menuBarTestFirst]; st != nil && st.menu != nil && st.menu.open {
+							t.Error("committed focus move out of menuBar left popup open")
+						}
+					})
+				})
+			}
+		})
+
+		t.Run("toolbar", func(t *testing.T) {
+			for _, mode := range truthIsolationVerifyModes {
+				t.Run(mode.name, func(t *testing.T) {
+					verify := mode.verify
+					if !verify {
+						t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+					}
+					var b2Ref Ref
+					showB2 := false
+					failBuild := false
+					root := newView(func(cx *Cx) Element {
+						tb := Toolbar("tb").Width(240).Child(Button("b1", "One"))
+						if showB2 {
+							tb.Child(Button("b2", "Two").Ref(&b2Ref))
+						}
+						d := Div().ID("root").Column().Size(320).Child(tb)
+						if failBuild {
+							d.Child(Div().ID("tb"))
+						}
+						return d
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 180, verifyIncremental: verify})
+					defer h.Close()
+					noErrors(t, h)
+					h.Focus("root/tb/b1")
+					noErrors(t, h)
+
+					h.do(func() {
+						b2Ref.Focus(&Cx{w: h.w, view: root})
+						showB2 = true
+						failBuild = true
+						h.w.invalidate(root)
+					})
+					if len(h.Errors()) == 0 {
+						t.Fatal("expected build error on failed toolbar focus build")
+					}
+					h.do(func() {
+						if got := h.w.toolbarFocus["root/tb"]; got != "root/tb/b1" {
+							t.Errorf("failed build-time focus mutated toolbarFocus: got %q, want root/tb/b1", got)
+						}
+					})
+
+					errCount := len(h.Errors())
+					h.do(func() {
+						b2Ref.Focus(&Cx{w: h.w, view: root})
+						failBuild = false
+						h.w.invalidate(root)
+					})
+					if got := h.Errors(); len(got) != errCount {
+						t.Fatalf("unexpected errors on toolbar commit: %v", got[errCount:])
+					}
+					h.do(func() {
+						if got := h.w.toolbarFocus["root/tb"]; got != "root/tb/b2" {
+							t.Errorf("committed build-time focus toolbarFocus = %q, want root/tb/b2", got)
+						}
+					})
+				})
+			}
+		})
+
+		t.Run("gridView", func(t *testing.T) {
+			for _, mode := range truthIsolationVerifyModes {
+				t.Run(mode.name, func(t *testing.T) {
+					verify := mode.verify
+					if !verify {
+						t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+					}
+					var destRef Ref
+					showDest := false
+					failBuild := false
+					items := intKeys(4)
+					root := newView(func(cx *Cx) Element {
+						d := Div().ID("root").Column().Size(320).Child(
+							GridView("grid", Slice(items, rowKey), func(_ *Cx, _ rowItem, _ int) Element {
+								return Div().ID("cell").Size(40).Focusable()
+							}).CellSize(60, 40).Width(200).Height(120),
+						)
+						if showDest {
+							d.Child(Button("dest", "Dest").Ref(&destRef))
+						}
+						if failBuild {
+							d.Child(Div().ID("dest"))
+						}
+						return d
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 220, verifyIncremental: verify})
+					defer h.Close()
+					noErrors(t, h)
+
+					h.Focus("root/grid/0/cell")
+					noErrors(t, h)
+					var gridSt *gridState
+					h.do(func() {
+						if gn := h.w.presentedNode("root/grid"); gn != nil && gn.list != nil && gn.list.grid != nil {
+							gridSt = gn.list.grid.state
+						}
+					})
+					if gridSt == nil || !gridSt.editing || gridSt.focusKey != "0" {
+						t.Fatalf("expected active grid editing state before failure: %+v", gridSt)
+					}
+
+					h.do(func() {
+						destRef.Focus(&Cx{w: h.w, view: root})
+						showDest = true
+						failBuild = true
+						h.w.invalidate(root)
+					})
+					if len(h.Errors()) == 0 {
+						t.Fatal("expected build error on failed grid focus build")
+					}
+					if !gridSt.editing || gridSt.focusKey != "0" || gridSt.focusIndex != 0 {
+						t.Fatalf("failed build-time focus mutated grid state: %+v", gridSt)
+					}
+
+					errCount := len(h.Errors())
+					h.do(func() {
+						destRef.Focus(&Cx{w: h.w, view: root})
+						failBuild = false
+						h.w.invalidate(root)
+					})
+					if got := h.Errors(); len(got) != errCount {
+						t.Fatalf("unexpected errors on grid commit: %v", got[errCount:])
+					}
+					if gridSt.editing {
+						t.Fatalf("committed build-time focus out of grid left grid.editing=true: %+v", gridSt)
+					}
+				})
+			}
+		})
+
+		t.Run("tabCloseAndTextFieldEditKind", func(t *testing.T) {
+			for _, mode := range truthIsolationVerifyModes {
+				t.Run(mode.name, func(t *testing.T) {
+					verify := mode.verify
+					if !verify {
+						t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+					}
+					var destRef Ref
+					showDest := false
+					failBuild := false
+					text := "hello"
+					root := newView(func(cx *Cx) Element {
+						d := Div().ID("root").Column().Size(320).Child(
+							TextField("tf", text).OnChange(func(cx *Cx, s string) { text = s }),
+						)
+						if showDest {
+							d.Child(Button("dest", "Dest").Ref(&destRef))
+						}
+						if failBuild {
+							d.Child(Div().ID("dest"))
+						}
+						return d
+					})
+					h := NewHeadless(root, HeadlessOptions{Width: 320, Height: 200, verifyIncremental: verify})
+					defer h.Close()
+					noErrors(t, h)
+
+					h.Focus("root/tf")
+					h.Type("x")
+					noErrors(t, h)
+
+					wantTabClose := tabCloseRecord{tabsID: "root/tf", tabID: "root/tf/t1"}
+					var beforeEditKind editKind
+					h.do(func() {
+						h.w.tabClose = wantTabClose
+						if st := h.w.states["root/tf"]; st != nil && st.edit != nil {
+							beforeEditKind = st.edit.lastKind
+						}
+					})
+					if beforeEditKind == editNone {
+						t.Fatal("expected non-empty TextField edit.lastKind after typing")
+					}
+
+					h.do(func() {
+						destRef.Focus(&Cx{w: h.w, view: root})
+						showDest = true
+						failBuild = true
+						h.w.invalidate(root)
+					})
+					if len(h.Errors()) == 0 {
+						t.Fatal("expected build error on failed TextField/tabClose focus build")
+					}
+					h.do(func() {
+						if h.w.tabClose != wantTabClose {
+							t.Errorf("failed build-time focus cleared tabClose: got %+v want %+v", h.w.tabClose, wantTabClose)
+						}
+						if st := h.w.states["root/tf"]; st == nil || st.edit == nil || st.edit.lastKind != beforeEditKind {
+							t.Errorf("failed build-time focus cleared edit.lastKind: got %+v want %v", st, beforeEditKind)
+						}
+					})
+
+					errCount := len(h.Errors())
+					h.do(func() {
+						destRef.Focus(&Cx{w: h.w, view: root})
+						failBuild = false
+						h.w.invalidate(root)
+					})
+					if got := h.Errors(); len(got) != errCount {
+						t.Fatalf("unexpected errors on tabClose/TextField commit: %v", got[errCount:])
+					}
+					h.do(func() {
+						if h.w.tabClose != (tabCloseRecord{}) {
+							t.Errorf("committed focus move did not clear tabClose: %+v", h.w.tabClose)
+						}
+						if st := h.w.states["root/tf"]; st == nil || st.edit == nil || st.edit.lastKind != editNone {
+							t.Errorf("committed focus move did not clear edit.lastKind: %+v", st)
+						}
+					})
+				})
+			}
+		})
+	})
+
+	t.Run("BuildFocusThenInterPassFocusAndFailureStyleDirtyAndScheduling", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			buildTarget string
+			interPass   func(cx *Cx)
+			wantFocus   string
+			wantDirty   []string
+			wantBgB     Color
+			wantBgC     Color
+		}{
+			{
+				name:        "crossTarget",
+				buildTarget: "root/boxes/b",
+				interPass:   func(cx *Cx) { cx.Focus("root/boxes/c") },
+				wantFocus:   "root/boxes/c",
+				wantDirty:   []string{"root/boxes/a", "root/boxes/c"},
+				wantBgB:     base,
+				wantBgC:     foc,
+			},
+			{
+				name:        "sameTargetNonKeyboardEarlyReturn",
+				buildTarget: "root/boxes/b",
+				interPass:   func(cx *Cx) { cx.w.setFocus("root/boxes/b", false) },
+				wantFocus:   "root/boxes/b",
+				wantDirty:   []string{"root/boxes/a", "root/boxes/b"},
+				wantBgB:     foc,
+				wantBgC:     base,
+			},
+			{
+				name:        "clearFocusSameEmptyTarget",
+				buildTarget: "",
+				interPass:   func(cx *Cx) { cx.Focus("") },
+				wantFocus:   "",
+				wantDirty:   []string{"root/boxes/a"},
+				wantBgB:     base,
+				wantBgC:     base,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, mode := range truthIsolationVerifyModes {
+					t.Run(mode.name, func(t *testing.T) {
+						verify := mode.verify
+						if !verify {
+							t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+						}
+						var sizerW float32 = 40
+						moveInPass0 := false
+						failPass1 := false
+						interPassRan := false
+
+						boxesView := newView(func(cx *Cx) Element {
+							if moveInPass0 {
+								moveInPass0 = false
+								cx.w.setFocusCore(tc.buildTarget, false, true)
+							}
+							return Div().ID("boxes").Column().Child(
+								Div().ID("a").Size(30).Focusable().Background(base).
+									FocusStyle(func(s *Style) { s.Background(foc) }),
+								Div().ID("b").Size(30).Focusable().Background(base).
+									FocusStyle(func(s *Style) { s.Background(foc) }),
+								Div().ID("c").Size(30).Focusable().Background(base).
+									FocusStyle(func(s *Style) { s.Background(foc) }),
+							)
+						})
+						faultView := newView(func(cx *Cx) Element {
+							if failPass1 && interPassRan {
+								failPass1 = false
+								panic("fail pass 1 after inter-pass handoff")
+							}
+							return Div().ID("fault").Size(10)
+						})
+						sizerView := newView(func(cx *Cx) Element {
+							return Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+								if sz.Width == 80 && !interPassRan {
+									interPassRan = true
+									tc.interPass(cx)
+									cx.w.invalidate(faultView)
+								}
+							})
+						})
+						root := newView(func(cx *Cx) Element {
+							return Div().ID("root").Column().Size(240).Child(
+								Embed(sizerView),
+								Embed(boxesView),
+								Embed(faultView),
+							)
+						})
+						h := NewHeadless(root, HeadlessOptions{Width: 240, Height: 240, verifyIncremental: verify})
+						defer h.Close()
+						noErrors(t, h)
+
+						h.Focus("root/boxes/a")
+						noErrors(t, h)
+						expectBg(t, h, "root/boxes/a", foc)
+
+						var (
+							buildErr       error
+							focusAfterFail string
+							needsAfterFail bool
+							missingDirty   []string
+							repainted      bool
+						)
+						h.do(func() {
+							sizerW = 80
+							moveInPass0 = true
+							failPass1 = true
+							h.w.invalidate(sizerView)
+							h.w.invalidate(boxesView)
+							h.w.needsFrame = false
+							_, buildErr = h.w.buildFrame()
+							focusAfterFail = h.w.focus
+							needsAfterFail = h.w.needsFrame
+							for _, id := range tc.wantDirty {
+								if h.w.styleDirty[id] == 0 {
+									missingDirty = append(missingDirty, id)
+								}
+							}
+							if !verify {
+								h.w.views[sizerView].dirty = false
+								h.w.views[boxesView].dirty = false
+								h.w.views[faultView].dirty = false
+								h.w.repaintBlocked = false
+								h.w.focusAsked = ""
+								h.w.revealFocus = false
+								h.w.scrollCommands = nil
+								h.w.needsFrame = false
+								h.w.markPaintState("")
+								h.w.produceFrame(true)
+								repainted = h.w.presented != nil && h.w.presented.repainted
+							}
+						})
+						if !interPassRan {
+							t.Fatal("inter-pass focus handoff did not run")
+						}
+						if buildErr == nil || !strings.Contains(buildErr.Error(), "fail pass 1") {
+							t.Fatalf("expected pass 1 failure error, got %v", buildErr)
+						}
+						if focusAfterFail != tc.wantFocus {
+							t.Fatalf("focus after pass 1 failure = %q, want %q", focusAfterFail, tc.wantFocus)
+						}
+						if len(missingDirty) != 0 {
+							t.Fatalf("inter-pass focus handoff missed committed styleDirty for %v", missingDirty)
+						}
+						if !needsAfterFail {
+							t.Fatal("inter-pass focus handoff dropped needsFrame on pass 1 failure")
+						}
+						if !verify && !repainted {
+							t.Fatal("expected tryPaintFrame to repaint focus styles after failure")
+						}
+						expectBg(t, h, "root/boxes/a", base)
+						expectBg(t, h, "root/boxes/b", tc.wantBgB)
+						expectBg(t, h, "root/boxes/c", tc.wantBgC)
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("BuildTimeDismissIsolatedFromInterPassDismissAndDedupedOnCommit", func(t *testing.T) {
+		for _, failPass1 := range []bool{true, false} {
+			name := "pass1CommitDedupesSingleDismiss"
+			if failPass1 {
+				name = "pass1FailurePreservesInterPassDismiss"
+			}
+			t.Run(name, func(t *testing.T) {
+				for _, mode := range truthIsolationVerifyModes {
+					t.Run(mode.name, func(t *testing.T) {
+						verify := mode.verify
+						if !verify {
+							t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+						}
+						var out1Ref Ref
+						var sizerW float32 = 40
+						popupOpen := true
+						dismissCount := 0
+						interPassRan := false
+						triggerFail := false
+
+						faultView := newView(func(cx *Cx) Element {
+							if triggerFail && interPassRan {
+								triggerFail = false
+								panic("fail pass 1 after inter-pass dismiss")
+							}
+							return Div().ID("fault").Size(10)
+						})
+						sizerView := newView(func(cx *Cx) Element {
+							return Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+								if sz.Width == 80 && !interPassRan {
+									interPassRan = true
+									cx.Focus("root/out2")
+									if triggerFail {
+										cx.w.invalidate(faultView)
+									}
+								}
+							})
+						})
+						root := newView(func(cx *Cx) Element {
+							d := Div().ID("root").Column().Size(260).Child(
+								Embed(sizerView),
+								Div().ID("out1").Size(30).Focusable().Ref(&out1Ref),
+								Div().ID("out2").Size(30).Focusable(),
+								Embed(faultView),
+							)
+							if popupOpen {
+								pop := Anchored(
+									Div().ID("popup-body").Size(80).Child(
+										Div().ID("pbtn").Size(30).Focusable(),
+									),
+								).OnDismiss(func(cx *Cx) {
+									dismissCount++
+									popupOpen = false
+									cx.Notify()
+								})
+								d.Child(Div().ID("anchor").Size(20).Child(pop))
+							}
+							return d
+						})
+						h := NewHeadless(root, HeadlessOptions{Width: 260, Height: 240, verifyIncremental: verify})
+						defer h.Close()
+						noErrors(t, h)
+
+						h.Focus("root/anchor/popup-body/pbtn")
+						noErrors(t, h)
+
+						h.do(func() {
+							sizerW = 80
+							triggerFail = failPass1
+							h.w.invalidate(root)
+							h.w.invalidate(sizerView)
+							out1Ref.Focus(&Cx{w: h.w, view: root})
+						})
+						h.Settle()
+
+						if !interPassRan {
+							t.Fatal("inter-pass OnSizeChange did not run")
+						}
+						if failPass1 {
+							if len(h.Errors()) == 0 {
+								t.Fatal("expected pass 1 failure error")
+							}
+						} else {
+							noErrors(t, h)
+						}
+						if dismissCount != 1 {
+							t.Fatalf("popup OnDismiss count = %d, want 1", dismissCount)
+						}
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("ModalBlockedFocusWantRolledBackOnBuildFailure", func(t *testing.T) {
+		for _, mode := range truthIsolationVerifyModes {
+			t.Run(mode.name, func(t *testing.T) {
+				verify := mode.verify
+				if !verify {
+					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+				}
+				var behindRef Ref
+				attachBehindRef := false
+				failBuild := false
+				sawWantDuringBuild := false
+				var h *Headless
+				root := newView(func(cx *Cx) Element {
+					behind := Div().ID("behind").Size(40).Focusable()
+					if attachBehindRef {
+						behind.Ref(&behindRef)
+					}
+					d := Div().ID("root").Column().Size(320).Child(
+						behind,
+						Dialog("dlg").Title("Modal").Cancel("Close", nil),
+					)
+					if failBuild {
+						d.Child(Canvas(func(*Painter) {
+							if h.w.focusWant == "root/behind" {
+								sawWantDuringBuild = true
+							}
+							panic("fail after modal-blocked focusWant")
+						}).ID("fault").Size(10))
+					}
+					return d
+				})
+				h = NewHeadless(root, HeadlessOptions{Width: 320, Height: 240, verifyIncremental: verify})
+				defer h.Close()
+				noErrors(t, h)
+
+				var genAfterFailure uint64
+				h.do(func() {
+					// behindRef is not yet attached in Frame 0, so Focus queues
+					// refAsk.focus; attachRef will run during build while Frame 0's
+					// modal blocks root/behind and writes w.focusWant.
+					behindRef.Focus(&Cx{w: h.w, view: root})
+					attachBehindRef = true
+					failBuild = true
+					h.w.invalidate(root)
+				})
+				if len(h.Errors()) == 0 {
+					t.Fatal("expected build failure after modal-blocked Ref.Focus")
+				}
+				if !sawWantDuringBuild {
+					t.Fatal("build-time attachRef did not write modal-blocked w.focusWant")
+				}
+				h.do(func() {
+					genAfterFailure = h.w.gen
+					if h.w.focusWant != "" {
+						t.Errorf("failed build leaked modal-blocked focusWant=%q", h.w.focusWant)
+					}
+					if h.w.needsFrame {
+						t.Error("failed modal-blocked build-time focus left needsFrame=true")
+					}
+				})
+				h.Settle()
+				h.do(func() {
+					if h.w.gen != genAfterFailure {
+						t.Errorf("idle spin after failed modal-blocked focusWant: gen %d -> %d", genAfterFailure, h.w.gen)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("InterPassCanvasValueRepaintZeroExtraFrame", func(t *testing.T) {
+		for _, withColorTarget := range []bool{true, false} {
+			name := "canvasOnlyValue"
+			if withColorTarget {
+				name = "canvasWithColorTarget"
+			}
+			t.Run(name, func(t *testing.T) {
+				var col Value[Color]
+				col.Set(base)
+				var sizerW float32 = 40
+				updated := false
+				var painted Color
+
+				v := newView(func(cx *Cx) Element {
+					d := Div().ID("root").Column().Size(200).Child(
+						Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+							if sz.Width == 80 && !updated {
+								updated = true
+								col.Set(foc)
+							}
+						}),
+						Canvas(func(p *Painter) {
+							painted = col.Get(p)
+							p.FillRect(0, 0, 20, 20, painted)
+						}).ID("cv").Size(20),
+					)
+					if withColorTarget {
+						d.Child(Div().ID("bound").Size(20).BackgroundFrom(&col))
+					}
+					return d
+				})
+				h := NewHeadless(v, HeadlessOptions{Width: 200, Height: 180, verifyIncremental: true})
+				defer h.Close()
+				noErrors(t, h)
+
+				before := frames(h)
+				update(h, v, func() { sizerW = 80 })
+				noErrors(t, h)
+
+				if !updated {
+					t.Fatal("inter-pass OnSizeChange did not update canvas Value")
+				}
+				if got := frames(h) - before; got != 1 {
+					t.Fatalf("inter-pass canvas Value repaint built %d frames, want 1", got)
+				}
+				if painted != foc {
+					t.Fatalf("canvas painted color = %v, want %v", painted, foc)
+				}
+			})
+		}
 	})
 }

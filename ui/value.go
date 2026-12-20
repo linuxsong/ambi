@@ -818,10 +818,10 @@ func (w *windowRuntime) invalidateCanvasRepaint() {
 			w.values.repaint = true
 			return
 		}
-		w.markDirty()
+		w.markDirtyPaired()
 		return
 	}
-	w.markDirty()
+	w.markDirtyPaired()
 	if canRepaint && w.presented.repaintSafe() {
 		w.repaint, w.values.repaint = true, true
 	}

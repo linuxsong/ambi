@@ -82,7 +82,7 @@ func (b *builder) watchStyle(n *node, st *elemState, reads stateFields, noShrink
 		} else {
 			tx.setPendingStyleWatch(n.id, n.nodeBuild)
 		}
-	} else if !w.verifying() && !w.rechecking && !w.closed {
+	} else if w.styleWatchAllowed() {
 		if n.id == w.dropStyleWatch {
 			w.clearCommittedStyleWatch(n.id, st)
 		} else {
@@ -99,7 +99,7 @@ func (b *builder) watchStyle(n *node, st *elemState, reads stateFields, noShrink
 // unwatchStyle drops the style read registration of a state whose node was
 // built reading its states.
 func (b *builder) unwatchStyle(id string, st *elemState) {
-	if id == "" || b.w.verifying() || b.w.rechecking || b.w.closed {
+	if id == "" || !b.w.styleWatchAllowed() {
 		return
 	}
 	if tx := b.w.activeFrameTx(); tx != nil {
@@ -116,7 +116,7 @@ func (b *builder) unwatchStyle(id string, st *elemState) {
 // styleStateChanged marks id style-dirty. The caller requests the frame, as
 // for any state style change.
 func (w *windowRuntime) styleStateChanged(id string) {
-	if w.rechecking || w.verifying() || w.closed {
+	if !w.styleWatchAllowed() {
 		return
 	}
 	w.styleSeq++

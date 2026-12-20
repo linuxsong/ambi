@@ -182,7 +182,6 @@ var incrementalBuilderStateAccess = map[string]string{
 	"incremental_share.go:sameScroll:b.w.states[n.id]":      "Post-layout dry run of place reads scroll state without creating it; placeShared applies place's writes through builder.state.",
 	"incremental_memo.go:verifyMemoReads:b.w.states[r.id]":  "Verification only: a reused memo's states are the ones it read.",
 	"paint_binding.go:evalPaintBindings:b.w.states[n.id]":   "Paint evaluates transitions for paint-bound elements; build already created and registered elemState and commitBindingAnims commits anim transactionally.",
-	"state_style.go:detachNodeBuild:b.w.states[n.id]":       "Moves a style reader's registration to the copied construction data; reads no state field, so builder.state would wrongly subscribe the build (ADR-095).",
 	"incremental_share.go:keepChildren:b.w.states[n.id]":    "Post-layout place reads a scroll container's children summary cache (ADR-096) without creating state; construction does not read the cache.",
 }
 

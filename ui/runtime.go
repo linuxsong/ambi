@@ -1709,9 +1709,11 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	// Snapshot transient capture state before commitLiveness prunes unloaded
 	// nodes so a cancelled DragEnd still sees the last requested drag values.
 	var cancelState *elemState
-	if capID := w.captureID(); capID != "" && f.byID.get(capID) == nil {
+	capID := w.captureID()
+	if capID != "" && f.byID.get(capID) == nil {
 		cancelState = w.states[capID]
 	}
+	w.reconcileStyleWatches(f, capID, cancelState)
 	w.commitLiveness(f)
 	w.commitAreas(f)
 	w.commitDecos(f)

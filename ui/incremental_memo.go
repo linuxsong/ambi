@@ -232,6 +232,9 @@ func (b *builder) reuseMemo(d *DivElement, parent *node, owner View, scope strin
 	w.reusedElems++
 	// The reads' states are live: the memo is the presented frame's.
 	b.restoreMemoReads(m, b.viewBuilds[len(b.viewBuilds)-1])
+	if tx := w.activeFrameTx(); tx != nil && len(tx.pendingStyleWatch) != 0 {
+		clearMemoPendingStyleWatches(n, tx)
+	}
 	if len(b.memos) != 0 {
 		b.memoInner = append(b.memoInner, m)
 	}
@@ -256,17 +259,30 @@ func (b *builder) memoReadsCurrent(m *elemMemo) bool {
 }
 
 func (b *builder) restoreMemoReads(m *elemMemo, c *viewBuildCache) {
+	tx := b.w.activeFrameTx()
 	for _, r := range m.reads {
 		b.w.seeState(r.id, r.st)
 		// Memoized elements never use watchStyle (len(b.memos) != 0); drop any
-		// watch left by an earlier pass in this buildFrame.
-		if r.st.styleWatch != nil {
-			b.unwatchStyle(r.st)
+		// watch left by an earlier pass in this buildFrame or a prior frame.
+		if r.st.styleWatch != nil || (tx != nil && tx.pendingStyleWatch[r.id] != nil) {
+			b.unwatchStyle(r.id, r.st)
 		}
 		b.addRead(c, r)
 	}
 	for _, inner := range m.inner {
 		b.restoreMemoReads(inner, c)
+	}
+}
+
+func clearMemoPendingStyleWatches(n *node, tx *frameTx) {
+	if n == nil {
+		return
+	}
+	if n.id != "" && tx.pendingStyleWatch[n.id] != nil {
+		tx.setPendingStyleWatch(n.id, nil)
+	}
+	for _, c := range n.children {
+		clearMemoPendingStyleWatches(c, tx)
 	}
 }
 

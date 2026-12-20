@@ -83,22 +83,16 @@ func (st *elemState) changed(field stateFields) {
 	}
 	st.lastField = index
 	if field&stateStyleFields != 0 && st.styleWatch != nil {
-		// A style reader's build does not consume these fields (ADR-095).
-		// Gate by committed styleReads; union active candidate styleReads before
-		// commit/failure so multi-pass FocusStyle additions are not masked.
+		// A style reader's build does not consume these fields. Build-time
+		// mutations record into candidateStyleDirty so a failed build cannot
+		// pollute committed styleDirty.
 		sw := st.styleWatch
-		var reads stateFields
-		p := sw.w.presented
-		if p != nil {
-			if pn := p.byID.get(sw.id); pn != nil {
-				reads = stateFields(pn.styleReads) & stateStyleFields
+		if sw.nb != nil && stateFields(sw.nb.styleReads)&field != 0 {
+			if tx := sw.w.activeFrameTx(); tx != nil && sw.w.building {
+				tx.noteCandidateStyleDirty(sw.id)
+			} else {
+				sw.w.styleStateChanged(sw.id)
 			}
-		}
-		if sw.nb != nil && (p == nil || (p.pass != sw.w.passSeq && !sw.w.layoutStale)) {
-			reads |= stateFields(sw.nb.styleReads) & stateStyleFields
-		}
-		if reads&field != 0 {
-			sw.w.styleStateChanged(sw.id)
 		}
 	}
 	if !st.consumes(field) {

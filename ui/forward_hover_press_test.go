@@ -989,9 +989,13 @@ func TestForwardHoverMultiPassStyleWatchReuse(t *testing.T) {
 				sizer := Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
 					if addHoverThenDrop && sz.Width == 80 {
 						sawOnSizeChanged = true
-						if st := cx.w.states["root/box"]; st != nil && st.styleWatch != nil &&
-							st.styleWatch.nb != nil && st.styleWatch.nb.styleReads == uint8(stateHover) {
-							sawPass1Watch = true
+						if tx := cx.w.frameTx; tx != nil {
+							if nb := tx.pendingStyleWatch["root/box"]; nb != nil && nb.styleReads == uint8(stateHover) {
+								sawPass1Watch = true
+							}
+						}
+						if st := cx.w.states["root/box"]; st != nil && st.styleWatch != nil {
+							t.Errorf("uncommitted pass 1 watch mutated committed st.styleWatch: %+v", st.styleWatch)
 						}
 						addHoverThenDrop = false
 						cx.Notify()

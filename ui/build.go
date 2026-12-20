@@ -922,7 +922,13 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 	var pendingMotion *motionStage
 	var buildPostCommit []postCommitEvent
 	var ip *interPassRecord
+	tx := w.acquireFrameTx()
+	w.frameTx = tx
 	defer func() {
+		w.frameTx = nil
+		if !tx.styleCommitPending {
+			tx.reset()
+		}
 		w.interPass = nil
 		if ip != nil {
 			ip.reset()
@@ -1032,7 +1038,7 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 		pendingMotion.apply(w)
 		pendingMotion.reset(false, false)
 	}
-	w.pruneStyleDirty(w.styleFrameSeq)
+	tx.styleCommitPending = true
 	w.finishSuccessInterPass(ip)
 	if w.verifyIncremental {
 		w.warnAnonymousChanges(f)
@@ -1915,6 +1921,7 @@ func (b *builder) register(n *node, scope, id string) bool {
 		return false
 	}
 	b.ids[n.id] = n
+	b.w.markStyleWatchPendingClear(n.id)
 	return true
 }
 

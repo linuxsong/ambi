@@ -476,6 +476,7 @@ func (w *windowRuntime) dispatchPostCommitHideIMECommit(ev postCommitEvent) {
 	if s == "" && !ed.hasSelection() {
 		return
 	}
+	w.bumpKillSeq()
 	ed.record(editTyping)
 	ed.insert(s)
 	w.fieldChanged(n, ed)

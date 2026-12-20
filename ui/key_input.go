@@ -319,6 +319,14 @@ func (w *windowRuntime) keyBody(pe platform.KeyEvent) bool {
 		return false
 	}
 	e := toKeyEvent(pe)
+	if !isModifierKey(e.Key) {
+		seq := w.killSeq
+		defer func() {
+			if w.killSeq == seq {
+				w.bumpKillSeq()
+			}
+		}()
+	}
 	if e.Key == KeyEscape && e.Mods == 0 {
 		w.cancelTextClick()
 	}
@@ -392,10 +400,10 @@ func (w *windowRuntime) keyBody(pe platform.KeyEvent) bool {
 			// While composing, keys the input method let through (macOS
 			// command chords, Edit menu actions) must not edit the text
 			// under the composition.
-			if !w.composing && w.editorKey(fn, e) {
+			if !w.composing && w.editorKey(fn, e, pe.Command) {
 				return true
 			}
-		} else if w.editKey(fn, e) {
+		} else if !w.composing && w.editKey(fn, e, pe.Command) {
 			return true
 		}
 	}
@@ -447,13 +455,14 @@ func (w *windowRuntime) keyBody(pe platform.KeyEvent) bool {
 		}
 	}
 	switch {
-	case e.Key == "tab" && e.Mods == 0:
+	case e.Key == KeyTab && e.Mods&^ModShift == 0,
+		e.Key == KeyTab && e.Mods&^ModShift == ModCtrl:
 		w.leaveMenuBar()
-		w.moveFocus(1)
-		return true
-	case e.Key == "tab" && e.Mods == ModShift:
-		w.leaveMenuBar()
-		w.moveFocus(-1)
+		delta := 1
+		if e.Mods&ModShift != 0 {
+			delta = -1
+		}
+		w.moveFocus(delta)
 		return true
 	case e.Key == KeyF10 && e.Mods == 0:
 		return !e.Repeat && w.toggleMenuBarFromKey(true)

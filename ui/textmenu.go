@@ -3,6 +3,8 @@ package ui
 import (
 	"slices"
 	"strings"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // The built-in context menu of text fields (ADR-022 4.4): every field the
@@ -61,6 +63,7 @@ func (w *windowRuntime) fieldMenuCommand(id string, key KeyName) {
 		return
 	}
 	if n := w.focusedTextNode(); n != nil && n.kind == kindTextField {
+		w.bumpKillSeq()
 		w.editMenuKey(n, KeyEvent{Key: key, Mods: modKey()})
 	}
 }
@@ -68,7 +71,7 @@ func (w *windowRuntime) fieldMenuCommand(id string, key KeyName) {
 // Menu commands bypass the editor's application key handler but share the
 // same completion cleanup as default shortcut handling.
 func (w *windowRuntime) editMenuKey(n *node, e KeyEvent) {
-	w.editKey(n, e)
+	w.editKey(n, e, platform.EditCommandNone)
 }
 
 func (w *windowRuntime) focusedTextNode() *node {
@@ -116,6 +119,7 @@ func (w *windowRuntime) runEditMenuRole(role MenuItemRole) bool {
 	if w.closed || w.isModalBlocked() {
 		return false
 	}
+	w.bumpKillSeq()
 	ev, ok := editRoleKey(role)
 	if !ok {
 		return false
@@ -125,7 +129,7 @@ func (w *windowRuntime) runEditMenuRole(role MenuItemRole) bool {
 		return false
 	}
 	if n.kind == kindTextField {
-		return w.editKey(n, ev)
+		return w.editKey(n, ev, platform.EditCommandNone)
 	}
 	return w.selectableTextKey(n, ev)
 }

@@ -92,6 +92,7 @@ func (w *windowRuntime) textInputBody(s string) {
 		w.enqueueHideIMECommit(fn, s)
 		return
 	}
+	w.bumpKillSeq()
 	if a := fn.attrs; a != nil && a.dateSegment != nil {
 		a.dateSegment.text(w.nodeContext(fn), s)
 		w.afterHandler(fn.owner, causeEvent, fn.id)
@@ -141,6 +142,9 @@ func (w *windowRuntime) preeditInputBody(s string, caret int) {
 			w.cancelComposition()
 		}
 		return
+	}
+	if s != "" || w.composing {
+		w.bumpKillSeq()
 	}
 	wasComposing := w.composing
 	if s == "" && w.composing && w.menuAfterIME != "" {

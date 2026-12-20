@@ -1358,6 +1358,14 @@ func (w *windowRuntime) retireWindowScopeInternal(reason retireReason, delivery 
 	deliver := delivery == interruptDeliver
 	w.interact.normalUp = normalUpState{}
 	w.cancelTextClickInternal()
+	switch reason {
+	case retireClose:
+		w.bumpKillSeq()
+		w.app.releaseKillWindow(w)
+	case retireDeactivate, retireModalBlock, retireHide, retireTrayFreeze:
+		w.bumpKillSeq()
+	default:
+	}
 
 	switch reason {
 	case retireCompletionReplace:

@@ -1081,6 +1081,28 @@ const (
 	ScrollMomentumEnd                    // inertial scrolling stopped
 )
 
+// EditCommand identifies a platform text-editing command delivered alongside
+// a key event (for example Cocoa doCommandBySelector: Emacs bindings) without
+// overloading physical shortcut chords.
+type EditCommand uint8
+
+const (
+	EditCommandNone EditCommand = iota
+	EditCommandParagraphStart
+	EditCommandParagraphStartSelect
+	EditCommandParagraphEnd
+	EditCommandParagraphEndSelect
+	EditCommandKillToParagraphEnd
+	EditCommandYank
+	EditCommandTranspose
+	EditCommandOpenLine
+	EditCommandCenterSelection
+	EditCommandPageUpMove
+	EditCommandPageUpSelect
+	EditCommandPageDownMove
+	EditCommandPageDownSelect
+)
+
 // KeyEvent uses normalized key names: "a".."z", "0".."9", punctuation as the
 // unshifted character, and "enter", "escape", "tab", "backspace", "delete",
 // "insert", "space", "left", "right", "up", "down", "home", "end", "pageup",
@@ -1099,6 +1121,7 @@ type KeyEvent struct {
 	Repeat             bool
 	TextInputCandidate bool
 	Time               time.Time // native event time; zero when unknown (see MeasureInputTime)
+	Command            EditCommand
 }
 
 // TextInputFocusHandler checks the live IME target between frames. Focus can

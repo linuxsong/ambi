@@ -252,6 +252,7 @@ type App struct {
 	clipMem  *memClipboard
 	clipLast DataPackage
 	clipWork atomic.Int32
+	kill     killBuffer // app-wide Emacs kill buffer, separate from the clipboard
 
 	imagePaths imagePathBases
 	imageHTTP  ImageHTTPOptions
@@ -717,6 +718,7 @@ func (w *windowRuntime) logWindowSize() {
 }
 
 func (a *App) windowClosed(w *windowRuntime) {
+	a.releaseKillWindow(w)
 	w.clearToasts()
 	a.removeWindowActions(w)
 	if w.trayPanel != nil {

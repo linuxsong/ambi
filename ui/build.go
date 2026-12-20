@@ -3131,17 +3131,17 @@ type fieldLeaf struct {
 // ancestor's hidden layout runs. Gate both the leaf and its signature.
 func (n *node) needsEditorRowMeasurement() bool {
 	tf := n.tf
-	return !n.hidden && tf.multiline && tf.editor != nil && tf.editor.maxRows > max(1, tf.rows)
+	return !n.hidden && tf.multiline && tf.maxRows > max(1, tf.rows) && n.style.height.kind != lenPx
 }
 
 func (b *builder) fieldLeaf(n *node) layout.Leaf {
 	l := &fieldLeaf{fonts: b.fonts, ts: n.ts, multiline: n.tf.multiline, rows: n.tf.rows, scale: b.scale, textScale: b.effectiveTextScale()}
 	if n.needsEditorRowMeasurement() {
-		ed := &editorRowMeasurement{value: b.w.resolvedFieldText(n), maxRows: n.tf.editor.maxRows}
+		ed := &editorRowMeasurement{value: b.w.resolvedFieldText(n), maxRows: n.tf.maxRows}
 		if ed.value != "" {
 			ed.cache, ed.edit = b.areaLayoutCache(n), b.areaEdit(n)
-			if fn := n.tf.editor.decorations; fn != nil {
-				w, id := b.w, n.id
+			if n.tf.editor != nil && n.tf.editor.decorations != nil {
+				w, id, fn := b.w, n.id, n.tf.editor.decorations
 				ed.decorations = func(value string) []Decoration {
 					return w.decorationsFor(id, value, fn)
 				}
@@ -3193,7 +3193,7 @@ func (l *fieldLeaf) Measure(known layout.Size[float32], avail layout.Size[layout
 		_, lh := effectiveLineHeight(l.fonts, st, opt.LineHeight)
 		w = 240
 		rows := max(1, l.rows)
-		if l.editor != nil {
+		if l.editor != nil && nan(known.Height) {
 			rows = l.editorRows(rows, known, avail, w)
 		}
 		h = float32(rows) * lh / l.scale

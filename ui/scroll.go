@@ -31,6 +31,7 @@ type scrollCommand struct {
 	index       int
 	rowKey      string // known before OnSelect, resolved against the accepting list
 	keyboard    bool
+	center      bool        // center the caret line in the viewport instead of minimal reveal
 	interrupted []*nodeSlot // receiving containers, checked against the accepting frame
 	caretSlot   *nodeSlot   // a caret request belongs to this field instance and its edited text
 	caretValue  string
@@ -64,6 +65,17 @@ func (w *windowRuntime) requestAreaCaret(n *node, ed *editState, pageDelta float
 	}
 	w.scrollCommands = append(w.scrollCommands, scrollCommand{id: n.id, kind: scrollCommandCaret,
 		caretSlot: n.slot, caretValue: ed.text, keyboard: pageDelta != 0, y: target})
+	w.markDirty()
+}
+
+// requestAreaCaretCenter asks the next frame to center the insertion point
+// of multi-line field n vertically in its viewport.
+func (w *windowRuntime) requestAreaCaretCenter(n *node, ed *editState) {
+	if !n.multilineField() || n.disabled || w.focus != n.id || ed == nil {
+		return
+	}
+	w.scrollCommands = append(w.scrollCommands, scrollCommand{id: n.id, kind: scrollCommandCaret,
+		caretSlot: n.slot, caretValue: ed.text, center: true})
 	w.markDirty()
 }
 

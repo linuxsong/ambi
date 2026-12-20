@@ -586,10 +586,12 @@ type textFieldSpec struct {
 	onChange     func(cx *Cx, value string)
 	onPaste      func(cx *Cx, formats DataFormat) bool
 	multiline    bool
+	acceptsTab   bool // multi-line Tab indents and Shift-Tab unindents when editable
+	secure       bool // password field (single-line only)
+	readOnly     bool // selectable and copyable, not editable (drawn everywhere)
+	dynamicValue bool // true for framework-internal dynamic drafts and List rows
 	rows         int
-	secure       bool        // password field (single-line only)
-	readOnly     bool        // selectable and copyable, not editable (drawn everywhere)
-	dynamicValue bool        // true for framework-internal dynamic drafts and List rows
+	maxRows      int
 	editor       *editorSpec // Editor: self-drawn everywhere, decorations, completion
 	number       *numberSpec // NumberField: self-drawn everywhere
 	// onKey sees keys before the editing keys (a searchable Select's

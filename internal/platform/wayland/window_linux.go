@@ -1442,10 +1442,16 @@ func (w *window) finishDestroy() {
 	if w.destroyed || !w.destroyPending || w.destroyHolds.Load() != 0 {
 		return
 	}
+	if !w.p.renderAbandoned.Load() && w.p.shuttingDown && w.p.activeDestroyHolds.Load() > 0 {
+		// Keep w queued in pendingDestroys while sibling holds are still active
+		// so shutdown's final FlushPendingDestroys can still destroy its native
+		// surface and wrapper once activeDestroyHolds reaches zero.
+		return
+	}
 	w.destroyed = true
 	w.p.untrackPendingDestroy(w)
 	delete(w.p.windows, w.surface)
-	if w.p.skipNativeCleanup() {
+	if w.p.renderAbandoned.Load() {
 		return
 	}
 	w.destroyObjects()

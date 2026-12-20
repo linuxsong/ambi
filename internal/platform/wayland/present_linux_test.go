@@ -1215,6 +1215,12 @@ func TestWaylandShutdownCoordinatorOrderAndListenersCleanup(t *testing.T) {
 		if _, ok := listeners.Load(fbID); ok {
 			t.Fatal("package listeners map leaked feedback listener when native cleanup skipped")
 		}
+		if p.display == 0 {
+			t.Fatal("expected display handle to remain non-zero when native cleanup is skipped")
+		}
+		if err := p.Run(nil); err == nil {
+			t.Fatal("Run succeeded on dead Platform whose display handle remained non-zero")
+		}
 	})
 
 	t.Run("fallbackShutdownClosesChildrenBeforeParents", func(t *testing.T) {
@@ -1308,8 +1314,55 @@ func TestWaylandShutdownCoordinatorOrderAndListenersCleanup(t *testing.T) {
 		if p.shutdownHook != nil {
 			t.Fatal("shutdown did not clear shutdownHook")
 		}
-		if err := p.Run(nil); err == nil {
-			t.Fatal("Run succeeded on dead Platform after shutdown")
+	})
+
+	t.Run("preClosedWindowRetainedDuringSiblingHoldThenDestroyed", func(t *testing.T) {
+		mc, p, winA, _, _, _ := setupPlatform(t)
+		wrapA := winA.surfaceWrapper
+
+		hB := &testPresentHandler{}
+		winB := &window{
+			p:        p,
+			surface:  31,
+			handler:  hB,
+			feedback: make(map[uintptr]bool),
+		}
+		winB.surfaceWrapper = p.newWrapper(winB.surface)
+		wrapB := winB.surfaceWrapper
+		p.windows[winB.surface] = winB
+
+		relA := winA.HoldDestroy()
+		relB := winB.HoldDestroy()
+		if relA == nil || relB == nil {
+			t.Fatal("HoldDestroy returned nil before shutdown")
+		}
+		winA.Close()
+
+		// During shutdown's fallback Close of winB, winA's hold releases while
+		// winB still keeps activeDestroyHolds > 0. The first FlushPendingDestroys
+		// must leave winA in pendingDestroys rather than marking it destroyed
+		// without freeing wrapA.
+		hB.onClosed = func() {
+			relA()
+		}
+		// Release winB's hold during finishClipboard so the final
+		// FlushPendingDestroys runs with activeDestroyHolds == 0.
+		p.readCancel = relB
+
+		p.shutdown()
+
+		mc.mu.Lock()
+		destWrapA := mc.destroyed[wrapA]
+		destWrapB := mc.destroyed[wrapB]
+		disc := mc.disconnectCalls
+		mc.mu.Unlock()
+		if !winA.destroyed || winA.surfaceWrapper != 0 || winA.surface != 0 || destWrapA == 0 {
+			t.Fatalf("winA native resources leaked after sibling hold cleared: destroyed=%v wrap=%d surf=%d destWrapA=%d",
+				winA.destroyed, winA.surfaceWrapper, winA.surface, destWrapA)
+		}
+		if !winB.destroyed || winB.surfaceWrapper != 0 || winB.surface != 0 || destWrapB == 0 || disc != 1 {
+			t.Fatalf("winB or disconnect incomplete: destroyed=%v wrap=%d surf=%d destWrapB=%d disc=%d",
+				winB.destroyed, winB.surfaceWrapper, winB.surface, destWrapB, disc)
 		}
 	})
 }

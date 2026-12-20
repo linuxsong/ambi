@@ -109,6 +109,12 @@ func (s *inputSeat) matchesTextField(w *window, field string, allowHidden bool) 
 	if field == "" || w == nil || w.closed || (!allowHidden && w.hidden) || w.handler == nil {
 		return false
 	}
+	if allowHidden {
+		// hideSurface marks w.hidden = true before clearing the final preedit,
+		// so production TextInputFocusHandler.TextInputFocused returns false.
+		// Verify against the window's active text-input binding instead.
+		return w.textInput != nil && w.textInput.ID == field
+	}
 	if focus, ok := w.handler.(platform.TextInputFocusHandler); ok {
 		return focus.TextInputFocused(field)
 	}

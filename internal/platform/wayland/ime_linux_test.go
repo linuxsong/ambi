@@ -633,11 +633,26 @@ func TestIMEApplyTextInputReentrancyGuards(t *testing.T) {
 	})
 }
 
+type hideFocusIMEHandler struct {
+	*reentrantIMEHandler
+	w *window
+}
+
+// TextInputFocused mirrors ui.platformHandler.TextInputFocused, which returns
+// false whenever the window is closed or hidden.
+func (h *hideFocusIMEHandler) TextInputFocused(id string) bool {
+	if h.w == nil || h.w.closed || h.w.hidden {
+		return false
+	}
+	return h.id == id
+}
+
 func TestIMEHideSurfaceReentrancy(t *testing.T) {
 	newHideFixture := func(t *testing.T) (*window, *inputSeat, *reentrantIMEHandler, *[][2]uintptr) {
 		t.Helper()
 		var calls [][2]uintptr
-		h := newReentrantIMEHandler("hi", 2)
+		base := newReentrantIMEHandler("hi", 2)
+		h := &hideFocusIMEHandler{reentrantIMEHandler: base}
 		p := &Platform{
 			windows:        make(map[uintptr]*window),
 			proxies:        make(map[uintptr]struct{}),
@@ -663,6 +678,7 @@ func TestIMEHideSurfaceReentrancy(t *testing.T) {
 			scale:       1,
 			feedback:    make(map[uintptr]bool),
 		}
+		h.w = w
 		p.windows[w.surface] = w
 		s := &inputSeat{input: p.input}
 		s.textInputProxy = 9
@@ -670,8 +686,8 @@ func TestIMEHideSurfaceReentrancy(t *testing.T) {
 		p.input.seats[1] = s
 		w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
 		calls = nil
-		h.events = nil
-		return w, s, h, &calls
+		base.events = nil
+		return w, s, base, &calls
 	}
 
 	t.Run("preeditReentrantSetTextInputDoesNotReenable", func(t *testing.T) {

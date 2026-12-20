@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,12 +9,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-const defaultLockPollInterval = 5 * time.Second
+const (
+	defaultLockPollInterval = 5 * time.Second
+	// exclusiveOwnerPIDEnv carries the PID of an ancestor runner holding LOCK_EX
+	// for a single exclusive step's child processes (profile-overhead, loads) so
+	// read-only lock probes in that step's own process tree do not self-block.
+	exclusiveOwnerPIDEnv = "_AMBI_TEST_EXCLUSIVE_OWNER_PID"
+)
 
 // LockMeta describes the active holder of the host-wide exclusive test lock
 // and is stored in the companion `<lockPath>.meta.json` file.
@@ -80,6 +88,33 @@ func ResolveLockWait(cfg *Config, fallback time.Duration) (time.Duration, error)
 		return fallback, nil
 	}
 	return parseWaitDuration(raw)
+}
+
+// resolveRunnerLockWait resolves AMBI_TEST_LOCK_WAIT, falling back to
+// AMBI_TEST_BENCH_WAIT (or DefaultBenchWait when cfg is nil).
+func resolveRunnerLockWait(cfg *Config) (time.Duration, error) {
+	if cfg == nil {
+		d, _ := parseWaitDuration(DefaultBenchWait)
+		return d, nil
+	}
+	rawBench := cfg.Get("AMBI_TEST_BENCH_WAIT")
+	benchWait, err := parseWaitDuration(rawBench)
+	if err != nil {
+		return 0, fmt.Errorf("AMBI_TEST_BENCH_WAIT=%q: %w", rawBench, err)
+	}
+	lockWait, err := ResolveLockWait(cfg, benchWait)
+	if err != nil {
+		return 0, fmt.Errorf("AMBI_TEST_LOCK_WAIT=%q: %w", cfg.Get("AMBI_TEST_LOCK_WAIT"), err)
+	}
+	return lockWait, nil
+}
+
+func parseExclusiveOwnerPID(raw string) int {
+	pid, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
 }
 
 func parseWaitDuration(raw string) (time.Duration, error) {
@@ -319,6 +354,69 @@ func waitForLockProbeWith(
 		if step < sleepFor {
 			step = sleepFor
 		}
+		waited += step
+	}
+}
+
+// waitUntilExclusiveLockFreeWith polls ProbeExclusiveLock without creating path
+// or holding LOCK_SH until no active LOCK_EX blocks it, ctx is cancelled, or
+// wait expires. A holder is exempted only when ownerPID > 0 matches meta.PID.
+func waitUntilExclusiveLockFreeWith(
+	ctx context.Context,
+	path string,
+	ownerPID int,
+	wait time.Duration,
+	pollInterval time.Duration,
+	out io.Writer,
+	now func() time.Time,
+	sleepFn func(context.Context, time.Duration) error,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if pollInterval <= 0 {
+		pollInterval = defaultLockPollInterval
+	}
+	if now == nil {
+		now = time.Now
+	}
+	if sleepFn == nil {
+		sleepFn = func(ctx context.Context, d time.Duration) error {
+			if !sleepWithContext(ctx, d) {
+				return ctx.Err()
+			}
+			return nil
+		}
+	}
+	var waited time.Duration
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		held, meta, err := ProbeExclusiveLock(path)
+		if err != nil {
+			return fmt.Errorf("probe lock %s: %w", path, err)
+		}
+		if !held || (ownerPID > 0 && ownerPID == meta.PID) {
+			return nil
+		}
+		holder := formatLockMeta(meta, now())
+		if wait <= 0 {
+			return fmt.Errorf("exclusive lock %s is held (%s); wait or set AMBI_TEST_LOCK_WAIT (e.g. 15m)", path, holder)
+		}
+		remaining := wait - waited
+		if remaining <= 0 {
+			return fmt.Errorf("timed out after %s waiting for exclusive lock %s (%s)", waited.Round(time.Second), path, holder)
+		}
+		if out != nil {
+			fmt.Fprintf(out, "lock: waiting for active lock %s (%s, remaining %s)\n", path, holder, remaining.Round(time.Second))
+		}
+		sleepFor := min(pollInterval, remaining)
+		before := now()
+		if err := sleepFn(ctx, sleepFor); err != nil {
+			return err
+		}
+		step := max(now().Sub(before), sleepFor)
 		waited += step
 	}
 }

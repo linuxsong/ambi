@@ -248,6 +248,24 @@ func runGoTestCommand(args, rawEnv []string, repoDir string, cfg *Config, stdout
 		}
 	}()
 
+	lockWait, err := resolveRunnerLockWait(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "gotest: %v\n", err)
+		return 1
+	}
+	lockPath := ResolveExclusiveLockPath(cfg)
+	ownerPID := parseExclusiveOwnerPID(parseEnvSlice(rawEnv)[exclusiveOwnerPIDEnv])
+	if err := waitUntilExclusiveLockFreeWith(ctx, lockPath, ownerPID, lockWait, defaultLockPollInterval, stderr, time.Now, nil); err != nil {
+		sigMu.Lock()
+		interrupted := sig
+		sigMu.Unlock()
+		if interrupted != nil {
+			return signalExitCode(interrupted)
+		}
+		fmt.Fprintf(stderr, "gotest: %v\n", err)
+		return 1
+	}
+
 	rc := g.run(ctx)
 	sigMu.Lock()
 	defer sigMu.Unlock()

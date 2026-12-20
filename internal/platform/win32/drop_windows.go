@@ -58,7 +58,7 @@ type stgMedium struct {
 // stays pinned off the Go heap.
 type dropTargetCOM struct {
 	vtable uintptr
-	refs   uint32
+	refs   comRefCount
 	slot   int
 }
 
@@ -71,10 +71,7 @@ type dropTargetState struct {
 	formats platform.ClipboardFormat
 }
 
-var (
-	dropTargetSlots []*dropTargetState
-	dropTargetFree  []int
-)
+var dropTargetPool comSlotPool[*dropTargetState]
 
 // NewCallback trampolines cannot be freed; allocate IDropTarget's 7-entry
 // vtable once per process on the COM heap.
@@ -109,16 +106,12 @@ func newDropTarget(w *window) (*dropTargetState, error) {
 		return nil, hresultError("allocate IDropTarget", hrOutOfMemory)
 	}
 	st := &dropTargetState{w: w, obj: comObject(this)}
-	slot := len(dropTargetSlots)
-	if n := len(dropTargetFree); n > 0 {
-		slot = dropTargetFree[n-1]
-		dropTargetFree = dropTargetFree[:n-1]
-		dropTargetSlots[slot] = st
-	} else {
-		dropTargetSlots = append(dropTargetSlots, st)
-	}
+	slot := dropTargetPool.alloc(st)
 	st.slot = slot
-	*(*dropTargetCOM)(addrPointer(this)) = dropTargetCOM{vtable: vtable, refs: 1, slot: slot}
+	own := (*dropTargetCOM)(addrPointer(this))
+	own.vtable = vtable
+	own.refs.init()
+	own.slot = slot
 
 	// Best-effort shell drag image preview helper; failure leaves drag-drop intact.
 	if procCoCreateInstance.Find() == nil {
@@ -136,11 +129,7 @@ func dropTargetAt(this uintptr) *dropTargetState {
 	if this == 0 {
 		return nil
 	}
-	slot := (*dropTargetCOM)(addrPointer(this)).slot
-	if slot < 0 || slot >= len(dropTargetSlots) {
-		return nil
-	}
-	return dropTargetSlots[slot]
+	return dropTargetPool.get((*dropTargetCOM)(addrPointer(this)).slot)
 }
 
 func dropTargetQueryInterface(this, riid, out uintptr) uintptr {
@@ -149,45 +138,44 @@ func dropTargetQueryInterface(this, riid, out uintptr) uintptr {
 	}
 	result := (*uintptr)(addrPointer(out))
 	*result = 0
-	if riid == 0 {
+	if riid == 0 || this == 0 {
 		return hrPointer
 	}
 	if iid := *(*windows.GUID)(addrPointer(riid)); iid != iidIUnknown && iid != iidDropTarget {
 		return hrNoInterface
 	}
 	own := (*dropTargetCOM)(addrPointer(this))
-	own.refs++
+	if own.refs.addRef() == 0 {
+		return hrNoInterface
+	}
 	*result = this
 	return 0
 }
 
 func dropTargetAddRef(this uintptr) uintptr {
+	if this == 0 {
+		return 0
+	}
 	own := (*dropTargetCOM)(addrPointer(this))
-	own.refs++
-	return uintptr(own.refs)
+	return uintptr(own.refs.addRef())
 }
 
 func dropTargetRelease(this uintptr) uintptr {
-	own := (*dropTargetCOM)(addrPointer(this))
-	if own.refs == 0 {
+	if this == 0 {
 		return 0
 	}
-	own.refs--
-	if own.refs != 0 {
-		return uintptr(own.refs)
+	own := (*dropTargetCOM)(addrPointer(this))
+	rem, freed := own.refs.release()
+	if !freed {
+		return uintptr(rem)
 	}
-	slot := own.slot
-	if slot >= 0 && slot < len(dropTargetSlots) {
-		if st := dropTargetSlots[slot]; st != nil {
-			if st.helper != 0 {
-				st.helper.release()
-				st.helper = 0
-			}
-			st.w = nil
-			st.obj = 0
+	if st, ok := dropTargetPool.takeAndFree(own.slot); ok && st != nil {
+		if st.helper != 0 {
+			st.helper.release()
+			st.helper = 0
 		}
-		dropTargetSlots[slot] = nil
-		dropTargetFree = append(dropTargetFree, slot)
+		st.w = nil
+		st.obj = 0
 	}
 	call(procCoTaskMemFree, this)
 	return 0

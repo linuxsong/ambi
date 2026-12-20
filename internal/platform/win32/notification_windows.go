@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -136,15 +135,13 @@ func ensureWinRTProcs() error {
 
 type winrtHandler struct {
 	vtable uintptr
-	refs   uint32
+	refs   comRefCount
 	iid    windows.GUID
-	slot   uint32
+	slot   int
 }
 
 var (
-	winrtHandlerMu    sync.Mutex
-	winrtHandlerSlots []func(sender, args uintptr)
-	winrtHandlerFree  []uint32
+	winrtHandlerPool comSlotPool[func(sender, args uintptr)]
 
 	winrtHandlerMethods = [...]uintptr{
 		syscall.NewCallback(winrtHandlerQueryInterface),
@@ -171,24 +168,12 @@ func newWinRTHandler(iid windows.GUID, fn func(sender, args uintptr)) (uintptr, 
 	if this == 0 {
 		return 0, hresultError("allocate WinRT handler", hrOutOfMemory)
 	}
-	winrtHandlerMu.Lock()
-	var slot uint32
-	if n := len(winrtHandlerFree); n > 0 {
-		slot = winrtHandlerFree[n-1]
-		winrtHandlerFree = winrtHandlerFree[:n-1]
-		winrtHandlerSlots[slot] = fn
-	} else {
-		slot = uint32(len(winrtHandlerSlots))
-		winrtHandlerSlots = append(winrtHandlerSlots, fn)
-	}
-	winrtHandlerMu.Unlock()
-
-	*(*winrtHandler)(addrPointer(this)) = winrtHandler{
-		vtable: vtable,
-		refs:   1,
-		iid:    iid,
-		slot:   slot,
-	}
+	slot := winrtHandlerPool.alloc(fn)
+	own := (*winrtHandler)(addrPointer(this))
+	own.vtable = vtable
+	own.refs.init()
+	own.iid = iid
+	own.slot = slot
 	return this, nil
 }
 
@@ -197,11 +182,7 @@ func disconnectWinRTHandler(this uintptr) {
 		return
 	}
 	own := (*winrtHandler)(addrPointer(this))
-	winrtHandlerMu.Lock()
-	if int(own.slot) < len(winrtHandlerSlots) {
-		winrtHandlerSlots[own.slot] = nil
-	}
-	winrtHandlerMu.Unlock()
+	winrtHandlerPool.clear(own.slot)
 }
 
 func winrtHandlerQueryInterface(this, riid, out uintptr) uintptr {
@@ -210,7 +191,7 @@ func winrtHandlerQueryInterface(this, riid, out uintptr) uintptr {
 	}
 	result := (*uintptr)(addrPointer(out))
 	*result = 0
-	if riid == 0 {
+	if riid == 0 || this == 0 {
 		return hrPointer
 	}
 	own := (*winrtHandler)(addrPointer(this))
@@ -218,42 +199,41 @@ func winrtHandlerQueryInterface(this, riid, out uintptr) uintptr {
 	if iid != iidIUnknown && iid != iidIAgileObject && iid != own.iid {
 		return hrNoInterface
 	}
-	atomic.AddUint32(&own.refs, 1)
+	if own.refs.addRef() == 0 {
+		return hrNoInterface
+	}
 	*result = this
 	return 0
 }
 
 func winrtHandlerAddRef(this uintptr) uintptr {
+	if this == 0 {
+		return 0
+	}
 	own := (*winrtHandler)(addrPointer(this))
-	return uintptr(atomic.AddUint32(&own.refs, 1))
+	return uintptr(own.refs.addRef())
 }
 
 func winrtHandlerRelease(this uintptr) uintptr {
+	if this == 0 {
+		return 0
+	}
 	own := (*winrtHandler)(addrPointer(this))
-	n := atomic.AddUint32(&own.refs, ^uint32(0))
-	if n != 0 {
-		return uintptr(n)
+	rem, freed := own.refs.release()
+	if !freed {
+		return uintptr(rem)
 	}
-	slot := own.slot
-	winrtHandlerMu.Lock()
-	if int(slot) < len(winrtHandlerSlots) {
-		winrtHandlerSlots[slot] = nil
-		winrtHandlerFree = append(winrtHandlerFree, slot)
-	}
-	winrtHandlerMu.Unlock()
+	_, _ = winrtHandlerPool.takeAndFree(own.slot)
 	call(procCoTaskMemFree, this)
 	return 0
 }
 
 func winrtHandlerInvoke(this, sender, args uintptr) uintptr {
-	own := (*winrtHandler)(addrPointer(this))
-	winrtHandlerMu.Lock()
-	var fn func(sender, args uintptr)
-	if int(own.slot) < len(winrtHandlerSlots) {
-		fn = winrtHandlerSlots[own.slot]
+	if this == 0 {
+		return 0
 	}
-	winrtHandlerMu.Unlock()
-	if fn != nil {
+	own := (*winrtHandler)(addrPointer(this))
+	if fn := winrtHandlerPool.get(own.slot); fn != nil {
 		fn(sender, args)
 	}
 	return 0

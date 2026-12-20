@@ -144,8 +144,8 @@ const maxComponentDepth = 64
 type builtComponent struct {
 	componentMetrics
 	build         *viewBuildCache
-	parentOutput  uint64 // output that supplied this component's properties
-	output        uint64 // identifies its own Build output to nested components
+	parentOutput  uint64        // output that supplied this component's properties
+	output        uint64        // identifies its own Build output to nested components
 	dirty         bool          // a Value read by Build has changed
 	readFlags     viewReadFlags // dependency flags recorded during Build
 	el            Element

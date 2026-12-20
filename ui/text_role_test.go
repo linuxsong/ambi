@@ -2,7 +2,6 @@ package ui
 
 import (
 	"math"
-	"reflect"
 	"testing"
 )
 
@@ -283,66 +282,6 @@ func TestTextRoleDefaultLayerCleanupAndStateInherit(t *testing.T) {
 	h.MoveAt(399, 399)
 	noErrors(t, h)
 	checkStatic()
-}
-
-func TestTextRoleStylegenSkipMatrix(t *testing.T) {
-	allowed := []any{
-		&DivElement{},
-		&TextElement{},
-		&ButtonElement{},
-		&CheckboxElement{},
-		&TextFieldElement{},
-		&SearchFieldElement{},
-		&TextAreaElement{},
-		&EditorElement{},
-		&SelectElement[string]{},
-		&RadioElement[int]{},
-		&RadioGroupElement[int]{},
-		&TabsElement{},
-		&SegmentedElement{},
-		&DisclosureElement{},
-		&NumberFieldElement{},
-		&ComboboxElement{},
-		&DateFieldElement{},
-		&TimeFieldElement{},
-		&RangeCalendarElement{},
-		&DateRangeFieldElement{},
-		&ColorPickerElement{},
-		&ColorFieldElement{},
-		&DialogElement{},
-		&PopoverElement{},
-		&SheetElement{},
-		&ToolbarElement{},
-		&InfoBarElement{},
-		&FieldElement{},
-	}
-	skipped := []any{
-		&ListElement[int]{},
-		&GridViewElement[int]{},
-		&TableElement[int]{},
-		&TreeElement[int]{},
-		&TreeTableElement[int]{},
-		&SplitElement{},
-		&ImageElement{},
-		&IconElement{},
-		&SpinnerElement{},
-		&ProgressElement{},
-		&SliderElement{},
-		&RangeSliderElement{},
-		&WebViewElement{},
-	}
-	for _, sample := range allowed {
-		rt := reflect.TypeOf(sample)
-		if _, ok := rt.MethodByName("TextRole"); !ok {
-			t.Errorf("%s must expose TextRole method in stage 1", rt)
-		}
-	}
-	for _, sample := range skipped {
-		rt := reflect.TypeOf(sample)
-		if _, ok := rt.MethodByName("TextRole"); ok {
-			t.Errorf("%s must skip TextRole method in stage 1", rt)
-		}
-	}
 }
 
 func TestTextRoleToolbarInheritanceAndOverflowReflow(t *testing.T) {

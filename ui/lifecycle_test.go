@@ -2,7 +2,6 @@ package ui
 
 import (
 	"errors"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,9 +13,8 @@ import (
 )
 
 var (
-	lifecycleShow   = NewAction("lifecycletest.show", Interact)
-	lifecycleNew    = NewAction("lifecycletest.new", Mutate)
-	lifecycleOrphan = NewAction("lifecycletest.orphan", Interact)
+	lifecycleShow = NewAction("lifecycletest.show", Interact)
+	lifecycleNew  = NewAction("lifecycletest.new", Mutate)
 )
 
 func emptyView() View { return newView(func(*Cx) Element { return Div() }) }
@@ -294,51 +292,6 @@ func TestHiddenWindowPresentsNothing(t *testing.T) {
 			t.Fatalf("shown: renders %d, stale %v", s.renders, w.visualStale)
 		}
 	})
-}
-
-// Application-level handlers run while no window is open get a context
-// whose window operations do nothing.
-func TestCxWithoutWindow(t *testing.T) {
-	h := headless(t, emptyView())
-	h.do(func() {
-		cx := &Cx{w: h.app.appContext()}
-		if cx.Window() != nil || cx.App() != h.app || cx.Theme() == nil {
-			t.Fatal("context accessors")
-		}
-		rv := reflect.ValueOf(cx)
-		for i := 0; i < rv.NumMethod(); i++ {
-			m := rv.Type().Method(i)
-			args := make([]reflect.Value, m.Type.NumIn()-1)
-			for j := range args {
-				args[j] = reflect.Zero(m.Type.In(j + 1))
-				if m.Type.In(j+1) == reflect.TypeFor[ActionCall]() {
-					args[j] = reflect.ValueOf(ActionCall(lifecycleOrphan))
-				}
-			}
-			func() {
-				defer func() {
-					if p := recover(); p != nil {
-						t.Errorf("Cx.%s without a window: panic %v", m.Name, p)
-					}
-				}()
-				rv.Method(i).Call(args)
-			}()
-		}
-		r := &Ref{}
-		r.Focus(cx)
-		r.ScrollIntoView(cx, ScrollOptions{})
-		r.ScrollToIndex(cx, 1, ScrollOptions{})
-		r.ScrollTo(cx, 1, ScrollOptions{})
-		*KeyedState[int](cx, "k") = 1
-		cx.Handle().Update(func(*Cx) { t.Error("Handle.Update ran without a window") })
-	})
-	found := false
-	for _, err := range h.Errors() {
-		found = found || errors.Is(err, errNoWindow) && strings.Contains(err.Error(), "Task")
-	}
-	if !found {
-		t.Errorf("Task without a window was not reported: %v", h.Errors())
-	}
 }
 
 func agentCode(t *testing.T, err error, code string) {

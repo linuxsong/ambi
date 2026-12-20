@@ -660,6 +660,10 @@ const maxFallbackMisses = 1024
 // the chain's Han convention, others for the language itself; chains
 // without one let CoreText apply the system's preferred languages.
 func (fs *FontSystem) fallbackFace(ch *chain, g []rune) *faceRec {
+	if fs.directWrite {
+		_, allowEmoji := classifyEmoji(g)
+		return fs.fallbackFaceDW(ch, g, allowEmoji)
+	}
 	if !fs.coreText || ch.misses[string(g)] {
 		return nil
 	}

@@ -8,9 +8,7 @@ import (
 	"image"
 	"math"
 	"math/bits"
-	"os"
 	"runtime"
-	"strings"
 	"sync/atomic"
 	"unsafe"
 
@@ -28,7 +26,7 @@ import (
 // HarfBuzz. Set AMBI_TEXT_ENGINE=gotext to fall back to the pure-Go path.
 
 const (
-	dwTextEngineEnv = "AMBI_TEXT_ENGINE"
+	dwTextEngineEnv = textEngineEnv
 
 	dwRenderingModeNaturalSymmetric = 5
 	dwMeasuringModeNatural          = 0
@@ -114,12 +112,8 @@ type dwFontAxisValue struct {
 	value   float32
 }
 
-func dwriteDisabledByEnv() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv(dwTextEngineEnv)), "gotext")
-}
-
 func dwriteAvailable() bool {
-	if dwriteDisabledByEnv() {
+	if textEngineDisabledByEnv() {
 		return false
 	}
 	f, f2, err := getDWriteFactory()

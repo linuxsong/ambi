@@ -1,5 +1,7 @@
 package ui
 
+import "fmt"
+
 // candidateFocusSnapshot captures the window's pre-candidate focus state and
 // deduplicates build-time layer dismissals so a failed full build can restore
 // focus cleanly without mutating committed dismissal state.
@@ -34,16 +36,28 @@ func (s *candidateFocusSnapshot) reset() {
 	s.clearAddedDismiss()
 }
 
+type pendingStyleWatchOp struct {
+	st *elemState
+	nb *nodeBuild // nil sentinel clears the watch
+}
+
+const pendingStyleIdxShrinkThreshold = 256
+
 // frameTx holds uncommitted per-build-attempt candidate state that must stay
 // isolated from committed window state until Boundary 1 reconciliation.
 type frameTx struct {
-	// pendingStyleWatch tracks element IDs whose style-read watch registration
-	// was added, updated, or explicitly cleared (nil sentinel) during this
-	// build attempt. It survives relayout passes and is reconciled sparsely at
-	// commit Boundary 1 or discarded on build failure.
-	pendingStyleWatch map[string]*nodeBuild
+	// pendingStyleOps records style-watch updates appended during this build
+	// attempt. Steady single-pass builds append directly without hashing;
+	// pendingStyleIdx indexes ops lazily by ID only on multi-pass, clear,
+	// detach, or build-time state-change lookups.
+	pendingStyleOps      []pendingStyleWatchOp
+	pendingStyleIdx      map[string]int
+	pendingStyleIndexed  int
+	pendingStyleSlowPath bool
+	passCount            int
+	commitGen            uint64
 	// candidateStyleDirty records element IDs whose state style fields changed
-	// during the build attempt while matched by pendingStyleWatch or by a
+	// during the build attempt while matched by pendingStyleOps or by a
 	// build-time focus change. Consumed by classifyRestyle on the next pass,
 	// or promoted to committed styleDirty on commit if no subsequent pass ran.
 	candidateStyleDirty map[string]struct{}
@@ -60,29 +74,84 @@ func (tx *frameTx) reset() {
 	if tx == nil {
 		return
 	}
-	clear(tx.pendingStyleWatch)
+	if len(tx.pendingStyleOps) != 0 {
+		clear(tx.pendingStyleOps)
+		tx.pendingStyleOps = tx.pendingStyleOps[:0]
+	}
+	if tx.pendingStyleIdx != nil {
+		if tx.pendingStyleIndexed > pendingStyleIdxShrinkThreshold || len(tx.pendingStyleIdx) > pendingStyleIdxShrinkThreshold {
+			tx.pendingStyleIdx = nil
+		} else {
+			clear(tx.pendingStyleIdx)
+		}
+	}
+	tx.pendingStyleIndexed = 0
+	tx.pendingStyleSlowPath = false
+	tx.passCount = 0
+	tx.commitGen = 0
 	clear(tx.candidateStyleDirty)
 	tx.styleCommitPending = false
 	tx.focusNeedsFrame = false
 	tx.focus.reset()
 }
 
-func (tx *frameTx) setPendingStyleWatch(id string, nb *nodeBuild) {
+func (tx *frameTx) appendPendingStyleWatch(st *elemState, nb *nodeBuild) {
+	tx.pendingStyleOps = append(tx.pendingStyleOps, pendingStyleWatchOp{st: st, nb: nb})
+}
+
+func (tx *frameTx) syncPendingStyleIdx() {
+	if tx.pendingStyleIndexed >= len(tx.pendingStyleOps) {
+		return
+	}
+	if tx.pendingStyleIdx == nil {
+		tx.pendingStyleIdx = make(map[string]int, len(tx.pendingStyleOps))
+	}
+	for i := tx.pendingStyleIndexed; i < len(tx.pendingStyleOps); i++ {
+		if nb := tx.pendingStyleOps[i].nb; nb != nil && nb.id != "" {
+			tx.pendingStyleIdx[nb.id] = i
+		}
+	}
+	tx.pendingStyleIndexed = len(tx.pendingStyleOps)
+}
+
+func (tx *frameTx) setPendingStyleWatch(id string, st *elemState, nb *nodeBuild) {
 	if id == "" {
 		return
 	}
-	if tx.pendingStyleWatch == nil {
-		tx.pendingStyleWatch = make(map[string]*nodeBuild)
+	tx.pendingStyleSlowPath = true
+	tx.syncPendingStyleIdx()
+	if tx.pendingStyleIdx == nil {
+		tx.pendingStyleIdx = make(map[string]int)
 	}
-	tx.pendingStyleWatch[id] = nb
+	if idx, ok := tx.pendingStyleIdx[id]; ok {
+		tx.pendingStyleOps[idx] = pendingStyleWatchOp{st: st, nb: nb}
+		return
+	}
+	idx := len(tx.pendingStyleOps)
+	tx.pendingStyleOps = append(tx.pendingStyleOps, pendingStyleWatchOp{st: st, nb: nb})
+	tx.pendingStyleIdx[id] = idx
+	tx.pendingStyleIndexed = len(tx.pendingStyleOps)
+}
+
+func (tx *frameTx) pendingStyleWatchOf(id string) (*nodeBuild, bool) {
+	if tx == nil || id == "" || len(tx.pendingStyleOps) == 0 {
+		return nil, false
+	}
+	tx.syncPendingStyleIdx()
+	idx, ok := tx.pendingStyleIdx[id]
+	if !ok {
+		return nil, false
+	}
+	return tx.pendingStyleOps[idx].nb, true
 }
 
 func (tx *frameTx) hasPendingStyleWatch(id string) bool {
-	if tx == nil || len(tx.pendingStyleWatch) == 0 {
-		return false
-	}
-	_, ok := tx.pendingStyleWatch[id]
+	_, ok := tx.pendingStyleWatchOf(id)
 	return ok
+}
+
+func (tx *frameTx) canFastCommit(w *windowRuntime, gen uint64) bool {
+	return tx.passCount == 1 && !tx.pendingStyleSlowPath && w.dropStyleWatch == "" && gen != 0
 }
 
 func (tx *frameTx) noteCandidateStyleDirty(id string) {
@@ -128,11 +197,11 @@ func (w *windowRuntime) noteCandidateStyleState(id string, field stateFields) {
 		return
 	}
 	tx := w.activeFrameTx()
-	if tx == nil || len(tx.pendingStyleWatch) == 0 {
+	if tx == nil || len(tx.pendingStyleOps) == 0 {
 		return
 	}
-	nb := tx.pendingStyleWatch[id]
-	if nb == nil || stateFields(nb.styleReads)&field == 0 {
+	nb, ok := tx.pendingStyleWatchOf(id)
+	if !ok || nb == nil || stateFields(nb.styleReads)&field == 0 {
 		return
 	}
 	tx.noteCandidateStyleDirty(id)
@@ -164,39 +233,106 @@ func (w *windowRuntime) setStateDragOver(id string, st *elemState, v bool) {
 	}
 }
 
-func (w *windowRuntime) setCommittedStyleWatch(id string, st *elemState, nb *nodeBuild) {
-	if st == nil || id == "" {
+// setCommittedStyleWatch installs or updates st's committed styleWatch and
+// intrusive activeStyleWatches membership. It returns true only when st is
+// newly added or its generation advances from != gen to == gen (gen != 0).
+func (w *windowRuntime) setCommittedStyleWatch(st *elemState, nb *nodeBuild, gen uint64) bool {
+	if st == nil || nb == nil || nb.id == "" {
+		return false
+	}
+	sw := st.styleWatch
+	if sw == nil {
+		sw = &styleWatch{w: w, activeIdx: -1}
+		st.styleWatch = sw
+	}
+	sw.nb = nb
+	advanced := gen != 0 && sw.gen != gen
+	if gen != 0 {
+		sw.gen = gen
+	}
+	if sw.activeIdx < 0 {
+		sw.activeIdx = int32(len(w.activeStyleWatches))
+		w.activeStyleWatches = append(w.activeStyleWatches, st)
+		return true
+	}
+	return advanced
+}
+
+func (w *windowRuntime) removeActiveStyleWatchAt(idx int) {
+	last := len(w.activeStyleWatches) - 1
+	if idx != last {
+		moved := w.activeStyleWatches[last]
+		w.activeStyleWatches[idx] = moved
+		if moved != nil && moved.styleWatch != nil {
+			moved.styleWatch.activeIdx = int32(idx)
+		}
+	}
+	w.activeStyleWatches[last] = nil
+	w.activeStyleWatches = w.activeStyleWatches[:last]
+}
+
+// clearCommittedStyleWatch detaches st's committed styleWatch and swap-removes
+// it from w.activeStyleWatches in O(1). It returns true if the removed watch
+// had already been marked with generation gen (gen != 0).
+func (w *windowRuntime) clearCommittedStyleWatch(st *elemState, gen uint64) bool {
+	if st == nil || st.styleWatch == nil {
+		return false
+	}
+	sw := st.styleWatch
+	wasCurrentGen := gen != 0 && sw.gen == gen
+	idx := int(sw.activeIdx)
+	if idx >= 0 && idx < len(w.activeStyleWatches) && w.activeStyleWatches[idx] == st {
+		w.removeActiveStyleWatchAt(idx)
+	}
+	sw.activeIdx = -1
+	st.styleWatch = nil
+	return wasCurrentGen
+}
+
+// unwatchStyle records a clear sentinel for id during a candidate build or
+// clears the committed watch directly outside a build transaction. Single-pass
+// builds with no existing watch perform zero index lookups.
+func (w *windowRuntime) unwatchStyle(id string, st *elemState) {
+	if id == "" || !w.styleWatchAllowed() {
 		return
 	}
-	if st.styleWatch == nil {
-		st.styleWatch = &styleWatch{w: w, id: id}
+	if st == nil && len(w.activeStyleWatches) != 0 {
+		st = w.states[id]
 	}
-	st.styleWatch.nb = nb
-	if w.activeStyleWatches == nil {
-		w.activeStyleWatches = make(map[string]*elemState)
+	tx := w.activeFrameTx()
+	if tx == nil {
+		if st != nil && st.styleWatch != nil {
+			w.clearCommittedStyleWatch(st, 0)
+		}
+		return
 	}
-	w.activeStyleWatches[id] = st
+	if st != nil && st.styleWatch != nil {
+		tx.setPendingStyleWatch(id, st, nil)
+		return
+	}
+	if tx.passCount > 1 && tx.hasPendingStyleWatch(id) {
+		tx.setPendingStyleWatch(id, st, nil)
+	}
 }
 
-func (w *windowRuntime) clearCommittedStyleWatch(id string, st *elemState) {
-	if st != nil {
-		st.styleWatch = nil
-	}
-	if id != "" && len(w.activeStyleWatches) != 0 {
-		delete(w.activeStyleWatches, id)
-	}
-}
-
-// markStyleWatchPendingClear records a nil sentinel in pendingStyleWatch when
-// id currently holds a committed or candidate watch. The zero-watch fast path
-// performs no map lookups.
+// markStyleWatchPendingClear records a nil sentinel when an element that does
+// not run registerStyleRead takes over an ID holding a committed or earlier-pass
+// candidate watch.
 func (w *windowRuntime) markStyleWatchPendingClear(id string) {
 	tx := w.activeFrameTx()
-	if tx == nil || (len(w.activeStyleWatches) == 0 && len(tx.pendingStyleWatch) == 0) {
+	if tx == nil {
 		return
 	}
-	if w.activeStyleWatches[id] != nil || tx.pendingStyleWatch[id] != nil {
-		tx.setPendingStyleWatch(id, nil)
+	if len(w.activeStyleWatches) != 0 {
+		if st := w.states[id]; st != nil && st.styleWatch != nil {
+			tx.setPendingStyleWatch(id, st, nil)
+			return
+		}
+	}
+	if tx.passCount > 1 && len(tx.pendingStyleOps) != 0 {
+		if nb, ok := tx.pendingStyleWatchOf(id); ok && nb != nil {
+			tx.setPendingStyleWatch(id, nil, nil)
+		}
 	}
 }
 
@@ -217,15 +353,15 @@ func (w *windowRuntime) consumeCandidateStyleDirty() {
 
 func (w *windowRuntime) styleWatchSupersededInTx(id string, committed *nodeBuild) bool {
 	tx := w.activeFrameTx()
-	if tx == nil || len(tx.pendingStyleWatch) == 0 {
+	if tx == nil || len(tx.pendingStyleOps) == 0 {
 		return false
 	}
-	nb, ok := tx.pendingStyleWatch[id]
+	nb, ok := tx.pendingStyleWatchOf(id)
 	return ok && nb != committed
 }
 
 func (w *windowRuntime) activeStyleWatchMatching(id string, nb *nodeBuild) *elemState {
-	st := w.activeStyleWatches[id]
+	st := w.states[id]
 	if st != nil && st.styleWatch != nil && st.styleWatch.nb == nb {
 		return st
 	}
@@ -240,16 +376,16 @@ func (w *windowRuntime) migrateStyleWatchOnDetach(id string, old, cloned *nodeBu
 		return
 	}
 	if tx := w.activeFrameTx(); tx != nil {
-		// Across relayout passes pendingStyleWatch preserves the same styleReads
+		// Across relayout passes pendingStyleOps preserves the same styleReads
 		// provenance, and Boundary 1 reconciles solely against winning f.byID.get(id).
-		if pending, ok := tx.pendingStyleWatch[id]; ok {
+		if pending, ok := tx.pendingStyleWatchOf(id); ok {
 			if pending == old {
-				tx.setPendingStyleWatch(id, cloned)
+				tx.setPendingStyleWatch(id, w.states[id], cloned)
 			}
 			return
 		}
-		if w.activeStyleWatchMatching(id, old) != nil {
-			tx.setPendingStyleWatch(id, cloned)
+		if st := w.activeStyleWatchMatching(id, old); st != nil {
+			tx.setPendingStyleWatch(id, st, cloned)
 		}
 		return
 	}
@@ -258,33 +394,79 @@ func (w *windowRuntime) migrateStyleWatchOnDetach(id string, old, cloned *nodeBu
 	}
 }
 
-// reconcileStyleWatchID synchronizes id's committed styleWatch and sparse
+func (w *windowRuntime) verifyFastStyleWatchOp(f *frame, op pendingStyleWatchOp) {
+	if op.nb == nil || op.st == nil {
+		panic("ui: fast styleWatch commit encountered nil op")
+	}
+	fn := f.byID.get(op.nb.id)
+	if fn == nil || fn.nodeBuild != op.nb || w.states[op.nb.id] != op.st {
+		panic(fmt.Sprintf("ui: fast styleWatch identity mismatch for %q", op.nb.id))
+	}
+}
+
+// reconcileStyleWatchID synchronizes id's committed styleWatch and intrusive
 // activeStyleWatches entry against the winning frame f as the single source of
 // truth.
-func (w *windowRuntime) reconcileStyleWatchID(f *frame, id string) {
+func (w *windowRuntime) reconcileStyleWatchID(f *frame, id string, gen uint64, refreshed *int) {
 	if id == "" {
 		return
 	}
 	fn := f.byID.get(id)
 	st := w.states[id]
 	if fn != nil && fn.styleReads != 0 && id != w.dropStyleWatch && st != nil {
-		w.setCommittedStyleWatch(id, st, fn.nodeBuild)
+		if w.setCommittedStyleWatch(st, fn.nodeBuild, gen) {
+			*refreshed++
+		}
 		return
 	}
-	if st != nil {
-		w.clearCommittedStyleWatch(id, st)
-	} else if active := w.activeStyleWatches[id]; active != nil {
-		w.clearCommittedStyleWatch(id, active)
+	if st != nil && w.clearCommittedStyleWatch(st, gen) {
+		*refreshed--
+	}
+}
+
+func (w *windowRuntime) reconcilePendingStyleWatches(f *frame, tx *frameTx, refreshed *int) {
+	if len(tx.pendingStyleOps) == 0 {
+		return
+	}
+	if tx.canFastCommit(w, f.gen) {
+		for _, op := range tx.pendingStyleOps {
+			if w.verifyIncremental {
+				w.verifyFastStyleWatchOp(f, op)
+			}
+			if w.setCommittedStyleWatch(op.st, op.nb, f.gen) {
+				*refreshed++
+			}
+		}
+		return
+	}
+	tx.syncPendingStyleIdx()
+	for id := range tx.pendingStyleIdx {
+		w.reconcileStyleWatchID(f, id, f.gen, refreshed)
 	}
 }
 
 func (w *windowRuntime) reconcileNonInheritedStyleWatches(f *frame) {
-	for id, st := range w.activeStyleWatches {
+	for i := len(w.activeStyleWatches) - 1; i >= 0; i-- { //nolint:modernize // in-place swap-remove shrinks w.activeStyleWatches
+		st := w.activeStyleWatches[i]
+		if st == nil || st.styleWatch == nil {
+			w.removeActiveStyleWatchAt(i)
+			continue
+		}
+		sw := st.styleWatch
+		if f.gen != 0 && sw.gen == f.gen {
+			continue
+		}
+		id := ""
+		if sw.nb != nil {
+			id = sw.nb.id
+		}
 		fn := f.byID.get(id)
 		if fn == nil || fn.styleReads == 0 || id == w.dropStyleWatch || w.states[id] != st {
-			w.clearCommittedStyleWatch(id, st)
-		} else if st.styleWatch == nil || st.styleWatch.nb != fn.nodeBuild {
-			w.setCommittedStyleWatch(id, st, fn.nodeBuild)
+			w.clearCommittedStyleWatch(st, 0)
+			continue
+		}
+		if sw.nb != fn.nodeBuild || (f.gen != 0 && sw.gen != f.gen) {
+			w.setCommittedStyleWatch(st, fn.nodeBuild, f.gen)
 		}
 	}
 }
@@ -292,30 +474,29 @@ func (w *windowRuntime) reconcileNonInheritedStyleWatches(f *frame) {
 // reconcileStyleWatches commits sparse candidate styleWatch updates and clears
 // watches on removed or replaced nodes against the winning frame f before
 // commitLiveness, focus reconciliation, and capture cancellation run.
-func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelID string, cancelState *elemState) {
+func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelState *elemState) {
 	if cancelState != nil {
-		w.clearCommittedStyleWatch(cancelID, cancelState)
+		w.clearCommittedStyleWatch(cancelState, 0)
 	}
 	tx := w.frameTxScratch
-	hasTx := tx != nil && tx.styleCommitPending
+	hasTx := tx != nil && tx.styleCommitPending && tx.commitGen == f.gen
 	if !hasTx && len(w.styleDirty) == 0 && len(w.activeStyleWatches) == 0 && len(w.dropBuf) == 0 {
 		return
 	}
+	refreshed := 0
 	if hasTx {
-		for id := range tx.pendingStyleWatch {
-			w.reconcileStyleWatchID(f, id)
-		}
+		w.reconcilePendingStyleWatches(f, tx, &refreshed)
 	}
 	for id := range w.styleDirty {
-		w.reconcileStyleWatchID(f, id)
+		w.reconcileStyleWatchID(f, id, f.gen, &refreshed)
 	}
 	if f.inherited {
 		for _, o := range w.dropBuf {
 			if o != nil && o.id != "" && o.styleReads != 0 {
-				w.reconcileStyleWatchID(f, o.id)
+				w.reconcileStyleWatchID(f, o.id, f.gen, &refreshed)
 			}
 		}
-	} else if len(w.activeStyleWatches) != 0 {
+	} else if len(w.activeStyleWatches) != 0 && !(hasTx && f.gen != 0 && refreshed == len(w.activeStyleWatches)) {
 		w.reconcileNonInheritedStyleWatches(f)
 	}
 	w.pruneStyleDirty(w.styleFrameSeq)
@@ -323,7 +504,7 @@ func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelID string, cancelS
 		return
 	}
 	for id := range tx.candidateStyleDirty {
-		if st := w.activeStyleWatches[id]; st != nil && st.styleWatch != nil {
+		if st := w.states[id]; st != nil && st.styleWatch != nil {
 			w.styleStateChanged(id)
 		}
 	}
@@ -339,7 +520,7 @@ func (w *windowRuntime) reconcileStyleWatches(f *frame, cancelID string, cancelS
 // focus baseline to the winning frame's focus.
 func (w *windowRuntime) reconcileCandidateFocusSideEffects(prev, f *frame) {
 	tx := w.frameTxScratch
-	if tx == nil || !tx.styleCommitPending || !tx.focus.saved {
+	if tx == nil || !tx.styleCommitPending || tx.commitGen != f.gen || !tx.focus.saved {
 		return
 	}
 	oldFocus, oldVisible := tx.focus.focus, tx.focus.focusVisible

@@ -990,7 +990,7 @@ func TestForwardHoverMultiPassStyleWatchReuse(t *testing.T) {
 					if addHoverThenDrop && sz.Width == 80 {
 						sawOnSizeChanged = true
 						if tx := cx.w.frameTx; tx != nil {
-							if nb := tx.pendingStyleWatch["root/box"]; nb != nil && stateFields(nb.styleReads) == stateHover {
+							if nb, ok := tx.pendingStyleWatchOf("root/box"); ok && nb != nil && stateFields(nb.styleReads) == stateHover {
 								sawPass1Watch = true
 							}
 						}

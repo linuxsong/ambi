@@ -89,9 +89,9 @@ func (st *elemState) changed(field stateFields) {
 		sw := st.styleWatch
 		if sw.nb != nil && stateFields(sw.nb.styleReads)&field != 0 {
 			if tx := sw.w.activeFrameTx(); tx != nil && sw.w.building {
-				tx.noteCandidateStyleDirty(sw.id)
+				tx.noteCandidateStyleDirty(sw.nb.id)
 			} else {
-				sw.w.styleStateChanged(sw.id)
+				sw.w.styleStateChanged(sw.nb.id)
 			}
 		}
 	}

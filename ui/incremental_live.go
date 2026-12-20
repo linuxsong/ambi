@@ -204,7 +204,7 @@ func (w *windowRuntime) considerState(id string, st *elemState, gen uint64) {
 	}
 	if st.seen != gen && w.states[id] == st && !st.hasReader() {
 		if st.styleWatch != nil {
-			w.clearCommittedStyleWatch(id, st)
+			w.clearCommittedStyleWatch(st, 0)
 		}
 		delete(w.states, id)
 	}
@@ -277,7 +277,7 @@ func (w *windowRuntime) scanLiveness(gen uint64) {
 			l.prevStates = append(l.prevStates, seenState{id, st})
 		case !st.hasReader():
 			if st.styleWatch != nil {
-				w.clearCommittedStyleWatch(id, st)
+				w.clearCommittedStyleWatch(st, 0)
 			}
 			delete(w.states, id)
 		}

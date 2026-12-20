@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -28,8 +29,39 @@ func testStaticRGBImage() *ImageData {
 	return NewImage(img)
 }
 
+func assertActiveStyleWatchInvariants(t *testing.T, w *windowRuntime) {
+	t.Helper()
+	for i, st := range w.activeStyleWatches {
+		if st == nil || st.styleWatch == nil || st.styleWatch.nb == nil {
+			t.Errorf("activeStyleWatches[%d] has invalid watch: %+v", i, st)
+			continue
+		}
+		if st.styleWatch.activeIdx != int32(i) {
+			t.Errorf("activeStyleWatches[%d] (%q) activeIdx = %d, want %d",
+				i, st.styleWatch.nb.id, st.styleWatch.activeIdx, i)
+		}
+		if w.states[st.styleWatch.nb.id] != st {
+			t.Errorf("activeStyleWatches[%d] (%q) detached from w.states", i, st.styleWatch.nb.id)
+		}
+	}
+}
+
+func hasActiveStyleWatch(w *windowRuntime, id string) bool {
+	for i, st := range w.activeStyleWatches {
+		if st != nil && st.styleWatch != nil && st.styleWatch.nb != nil &&
+			st.styleWatch.activeIdx == int32(i) && st.styleWatch.nb.id == id && w.states[id] == st {
+			return true
+		}
+	}
+	return false
+}
+
 func TestTruthIsolationSparseStyleWatch(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(styleWatch{}) > 32 {
+		t.Fatalf("unsafe.Sizeof(styleWatch{}) = %d, want <= 32", unsafe.Sizeof(styleWatch{}))
+	}
 	base, hov, foc, act := RGB(0x202020), RGB(0x336699), RGB(0x228844), RGB(0x993355)
+	staticImg := testStaticRGBImage()
 
 	t.Run("FailedCandidateAddedFocusStyleNoDirtyLeak", func(t *testing.T) {
 		kinds := []struct {
@@ -38,7 +70,7 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 			build      func() Element
 		}{
 			{"staticDiv", true, func() Element { return Div().ID("target").Size(40).Focusable().Background(base) }},
-			{"staticImage", true, func() Element { return Image(testStaticRGBImage()).ID("target").Width(40).Height(40) }},
+			{"staticImage", true, func() Element { return Image(staticImg).ID("target").Width(40).Height(40) }},
 			{"staticIcon", true, func() Element { return Icon(IconCheck).ID("target").FontSize(16) }},
 			{"staticWebView", false, func() Element { return WebView("target").Width(40).Height(40).Background(base) }},
 		}
@@ -117,7 +149,7 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 							if st := h.w.states["root/target"]; st != nil && st.styleWatch != nil {
 								watchNonNil = true
 							}
-							activeNonNil = h.w.activeStyleWatches["root/target"] != nil
+							activeNonNil = hasActiveStyleWatch(h.w, "root/target")
 							// Cancel the inter-pass retry and pending focus reveal so we can
 							// isolate the styleDirty invariant on tryPaintFrame directly against
 							// the preserved Frame 0 presented tree.
@@ -192,7 +224,7 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 			build func() Element
 		}{
 			{"WebView", func() Element { return WebView("target").Width(60).Height(30).Background(base) }},
-			{"Image", func() Element { return Image(testStaticRGBImage()).ID("target").Width(60).Height(30) }},
+			{"Image", func() Element { return Image(staticImg).ID("target").Width(60).Height(30) }},
 			{"Icon", func() Element { return Icon(IconCheck).ID("target").FontSize(16) }},
 			{"StaticDiv", func() Element { return Div().ID("target").Width(60).Height(30).Background(base) }},
 			{"StaticNonSelectableText", func() Element { return Text("plain").ID("target").Width(60).Height(30) }},
@@ -221,8 +253,9 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 						noErrors(t, h)
 
 						h.do(func() {
+							assertActiveStyleWatchInvariants(t, h.w)
 							st := h.w.states["root/target"]
-							if st == nil || st.styleWatch == nil || h.w.activeStyleWatches["root/target"] != st {
+							if st == nil || st.styleWatch == nil || !hasActiveStyleWatch(h.w, "root/target") {
 								t.Errorf("expected committed styleWatch before replacement: st=%+v active=%v", st, h.w.activeStyleWatches)
 							}
 						})
@@ -232,11 +265,12 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 
 						var genBefore uint64
 						h.do(func() {
+							assertActiveStyleWatchInvariants(t, h.w)
 							genBefore = h.w.gen
 							if st := h.w.states["root/target"]; st != nil && st.styleWatch != nil {
 								t.Errorf("replacement %s kept stale styleWatch: %+v", tc.name, st.styleWatch)
 							}
-							if h.w.activeStyleWatches["root/target"] != nil {
+							if hasActiveStyleWatch(h.w, "root/target") {
 								t.Errorf("replacement %s kept activeStyleWatches entry", tc.name)
 							}
 						})
@@ -269,8 +303,10 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 				root := newView(func(cx *Cx) Element {
 					sizer := Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
 						if sz.Width == 80 && addHover {
-							if tx := cx.w.frameTx; tx != nil && tx.pendingStyleWatch["root/memo"] != nil {
-								sawPass0Watch = true
+							if tx := cx.w.frameTx; tx != nil {
+								if nb, ok := tx.pendingStyleWatchOf("root/memo"); ok && nb != nil {
+									sawPass0Watch = true
+								}
 							}
 							addHover = false
 							cx.Notify()
@@ -307,7 +343,7 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 					if st := h.w.states["root/memo"]; st != nil && st.styleWatch != nil {
 						t.Errorf("reused static memo retained styleWatch: %+v", st.styleWatch)
 					}
-					if h.w.activeStyleWatches["root/memo"] != nil {
+					if hasActiveStyleWatch(h.w, "root/memo") {
 						t.Error("reused static memo retained activeStyleWatches entry")
 					}
 				})
@@ -346,7 +382,7 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 					sizer := Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
 						if sz.Width == 80 && !hasHover {
 							if tx := cx.w.frameTx; tx != nil {
-								nb, ok := tx.pendingStyleWatch["root/box"]
+								nb, ok := tx.pendingStyleWatchOf("root/box")
 								if ok && nb == nil {
 									sawNilSentinel = true
 								}
@@ -377,9 +413,10 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 					if n == nil || st == nil || st.styleWatch == nil || st.styleWatch.nb != n.nodeBuild {
 						t.Errorf("winning watch not reconciled to winning nodeBuild: n=%+v st=%+v", n, st)
 					}
-					if h.w.activeStyleWatches["root/box"] != st {
+					if !hasActiveStyleWatch(h.w, "root/box") {
 						t.Error("activeStyleWatches missing restored watch")
 					}
+					assertActiveStyleWatchInvariants(t, h.w)
 				})
 				if err := h.Hover("root/box"); err != nil {
 					t.Fatal(err)
@@ -640,9 +677,9 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 						return
 					}
 					h.w.commit(f2)
-					if h.w.frameTxScratch.styleCommitPending || len(h.w.frameTxScratch.pendingStyleWatch) != 0 {
-						t.Errorf("frameTxScratch not reset after commit: pending=%v watches=%v",
-							h.w.frameTxScratch.styleCommitPending, h.w.frameTxScratch.pendingStyleWatch)
+					if h.w.frameTxScratch.styleCommitPending || len(h.w.frameTxScratch.pendingStyleOps) != 0 {
+						t.Errorf("frameTxScratch not reset after commit: pending=%v ops=%d",
+							h.w.frameTxScratch.styleCommitPending, len(h.w.frameTxScratch.pendingStyleOps))
 					}
 					if st := h.w.states["root/box"]; st != nil && st.styleWatch != nil {
 						t.Errorf("static commit retained styleWatch from dropped buildFrame: %+v", st.styleWatch)
@@ -782,7 +819,7 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 			build func() Element
 		}{
 			{"WebView", func() Element { return WebView("target").Width(60).Height(30).Background(base) }},
-			{"Image", func() Element { return Image(testStaticRGBImage()).ID("target").Width(60).Height(30) }},
+			{"Image", func() Element { return Image(staticImg).ID("target").Width(60).Height(30) }},
 			{"StaticDiv", func() Element { return Div().ID("target").Width(60).Height(30).Background(base) }},
 		}
 		for _, tc := range replacements {
@@ -836,9 +873,10 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 							if st := h.w.states["root/target"]; st != nil && st.styleWatch != nil {
 								t.Errorf("inherited replacement %s kept stale styleWatch: %+v", tc.name, st.styleWatch)
 							}
-							if h.w.activeStyleWatches["root/target"] != nil {
+							if hasActiveStyleWatch(h.w, "root/target") {
 								t.Errorf("inherited replacement %s kept activeStyleWatches entry", tc.name)
 							}
+							assertActiveStyleWatchInvariants(t, h.w)
 						})
 						if buildErr != nil {
 							t.Fatalf("inherited child rebuild failed: %v", buildErr)
@@ -858,6 +896,204 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 						})
 					})
 				}
+			})
+		}
+	})
+
+	t.Run("NonInheritedShareViewPreservesStyleWatch", func(t *testing.T) {
+		for _, mode := range truthIsolationVerifyModes {
+			t.Run(mode.name, func(t *testing.T) {
+				verify := mode.verify
+				if !verify {
+					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+				}
+				var sizerW float32 = 40
+				showGone := true
+				childRenders := 0
+				sizedPass := false
+				sharedChild := newView(func(cx *Cx) Element {
+					childRenders++
+					return Div().ID("shared").Size(40).Background(base).
+						HoverStyle(func(s *Style) { s.Background(hov) })
+				})
+				root := newView(func(cx *Cx) Element {
+					// OnSizeChange triggers a second pass (w.passSeq == committedPass+2),
+					// where canKeepView returns false while sharedChild's viewInput is
+					// unchanged, forcing reuseView onto shareView with f.inherited == false.
+					d := Div().ID("root").Column().Size(200).Child(
+						Div().ID("sizer").Width(sizerW).Height(20).OnSizeChange(func(cx *Cx, sz Size) {
+							if sz.Width == 80 && !sizedPass {
+								sizedPass = true
+								showGone = false
+								cx.Notify()
+							}
+						}),
+						Div().ID("outer").Size(40).Background(base).
+							HoverStyle(func(s *Style) { s.Background(hov) }),
+						Embed(sharedChild),
+					)
+					if showGone {
+						d.Child(Div().ID("gone").Size(40).Background(base).
+							HoverStyle(func(s *Style) { s.Background(hov) }))
+					}
+					return d
+				})
+				h := NewHeadless(root, HeadlessOptions{Width: 200, Height: 200, verifyIncremental: verify})
+				defer h.Close()
+				noErrors(t, h)
+
+				var (
+					buildErr     error
+					wasInherited bool
+					childBefore  int
+					childAfter   int
+					reusedBefore int
+					reusedAfter  int
+					sharedKept   bool
+					outerKept    bool
+					goneCleared  bool
+					activeCount  int
+				)
+				h.do(func() {
+					childBefore = childRenders
+					reusedBefore = h.w.reusedViews
+					sizerW = 80
+					h.w.invalidate(root)
+					h.w.needsFrame = false
+					f, err := h.w.buildFrame()
+					buildErr = err
+					if err != nil || f == nil {
+						return
+					}
+					wasInherited = f.inherited
+					childAfter = childRenders
+					reusedAfter = h.w.reusedViews
+					h.w.commit(f)
+					assertActiveStyleWatchInvariants(t, h.w)
+					sharedKept = hasActiveStyleWatch(h.w, "root/shared")
+					outerKept = hasActiveStyleWatch(h.w, "root/outer")
+					goneCleared = !hasActiveStyleWatch(h.w, "root/gone")
+					activeCount = len(h.w.activeStyleWatches)
+				})
+				if buildErr != nil {
+					t.Fatalf("non-inherited shareView buildFrame failed: %v", buildErr)
+				}
+				if !sizedPass {
+					t.Fatal("OnSizeChange did not trigger second pass")
+				}
+				if wasInherited {
+					t.Fatal("expected non-inherited frame on second pass with shareView child")
+				}
+				if !verify && (childAfter != childBefore || reusedAfter <= reusedBefore) {
+					t.Fatalf("sharedChild did not take shareView path: renders %d->%d reused %d->%d",
+						childBefore, childAfter, reusedBefore, reusedAfter)
+				}
+				if !sharedKept || !outerKept || !goneCleared || activeCount != 2 {
+					t.Fatalf("non-inherited shareView watch reconciliation mismatch: shared=%v outer=%v goneCleared=%v active=%d",
+						sharedKept, outerKept, goneCleared, activeCount)
+				}
+				noErrors(t, h)
+				if err := h.Hover("root/shared"); err != nil {
+					t.Fatal(err)
+				}
+				expectBg(t, h, "root/shared", hov)
+				noErrors(t, h)
+			})
+		}
+	})
+
+	t.Run("SinglePassStaticSiblingsKeepLazyIndexNilAndSwapRemoveIdx", func(t *testing.T) {
+		for _, mode := range truthIsolationVerifyModes {
+			t.Run(mode.name, func(t *testing.T) {
+				verify := mode.verify
+				if !verify {
+					t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+				}
+				tick := 0
+				showW1 := true
+				v := newView(func(cx *Cx) Element {
+					d := Div().ID("root").Column().Size(240).Child(
+						Div().ID("sdiv").Size(20).Background(base),
+						Text("t:"+string(rune('0'+tick))).ID("stext"),
+						Icon(IconCheck).ID("sicon").FontSize(14),
+						Image(staticImg).ID("simg").Width(20).Height(20),
+						Div().ID("w0").Size(30).Background(base).
+							HoverStyle(func(s *Style) { s.Background(hov) }),
+					)
+					if showW1 {
+						d.Child(Div().ID("w1").Size(30).Background(base).
+							HoverStyle(func(s *Style) { s.Background(hov) }))
+					}
+					d.Child(Div().ID("w2").Size(30).Background(base).
+						HoverStyle(func(s *Style) { s.Background(hov) }))
+					return d
+				})
+				h := NewHeadless(v, HeadlessOptions{Width: 240, Height: 240, verifyIncremental: verify})
+				defer h.Close()
+				noErrors(t, h)
+
+				// Steady single-pass rebuild with mixed static siblings must keep
+				// pendingStyleIdx nil and take the fast commit path.
+				var (
+					buildErr   error
+					idxNil     bool
+					fastCommit bool
+					opsLen     int
+					passCount  int
+				)
+				h.do(func() {
+					tick++
+					h.w.invalidate(v)
+					h.w.needsFrame = false
+					f, err := h.w.buildFrame()
+					buildErr = err
+					if err != nil || f == nil {
+						return
+					}
+					tx := h.w.frameTxScratch
+					idxNil = tx.pendingStyleIdx == nil
+					fastCommit = tx.canFastCommit(h.w, f.gen)
+					opsLen = len(tx.pendingStyleOps)
+					passCount = tx.passCount
+					h.w.commit(f)
+					assertActiveStyleWatchInvariants(t, h.w)
+				})
+				if buildErr != nil {
+					t.Fatalf("steady single-pass buildFrame failed: %v", buildErr)
+				}
+				if !idxNil || !fastCommit || opsLen != 3 || passCount != 1 {
+					t.Fatalf("single-pass fast path broken: idxNil=%v fastCommit=%v ops=%d passCount=%d",
+						idxNil, fastCommit, opsLen, passCount)
+				}
+				noErrors(t, h)
+
+				// Removing middle watch w1 exercises swap-remove of w2 into w1's slot
+				// while preserving activeIdx invariants on both surviving watches.
+				update(h, v, func() {
+					showW1 = false
+				})
+				noErrors(t, h)
+				h.do(func() {
+					assertActiveStyleWatchInvariants(t, h.w)
+					if len(h.w.activeStyleWatches) != 2 {
+						t.Errorf("activeStyleWatches len = %d, want 2", len(h.w.activeStyleWatches))
+					}
+					if hasActiveStyleWatch(h.w, "root/w1") {
+						t.Error("removed middle watch root/w1 still active")
+					}
+					if !hasActiveStyleWatch(h.w, "root/w0") || !hasActiveStyleWatch(h.w, "root/w2") {
+						t.Error("surviving watches root/w0 and root/w2 missing after swap-remove")
+					}
+				})
+				if err := h.Hover("root/w0"); err != nil {
+					t.Fatal(err)
+				}
+				expectBg(t, h, "root/w0", hov)
+				if err := h.Hover("root/w2"); err != nil {
+					t.Fatal(err)
+				}
+				expectBg(t, h, "root/w2", hov)
+				noErrors(t, h)
 			})
 		}
 	})

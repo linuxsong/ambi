@@ -154,7 +154,7 @@ type windowRuntime struct {
 	compTxScratch                             *compCommitState
 	frameTx                                   *frameTx
 	frameTxScratch                            *frameTx
-	activeStyleWatches                        map[string]*elemState
+	activeStyleWatches                        []*elemState
 	motionStageScratch                        *motionStage
 	paintIDs                                  map[string]bool
 	paintStyles                               map[string]preparedPaintStyle // callback results retained through a fallback
@@ -1749,7 +1749,7 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	if capID != "" && f.byID.get(capID) == nil {
 		cancelState = w.states[capID]
 	}
-	w.reconcileStyleWatches(f, capID, cancelState)
+	w.reconcileStyleWatches(f, cancelState)
 	w.snapshotNavStacksBeforeLiveness(prev, f, startFocus)
 	w.commitLiveness(f)
 	w.commitAreas(f)

@@ -25,6 +25,17 @@ type tileTraceEvent struct {
 	fixed int
 }
 
+// tileTraceMatch compares two callback snapshots. While todo > 0, pooled
+// unionGrid backing capacities may vary across GC cycles, so compare exact
+// pixel bytes (bytes - fixed) during in-flight callbacks and exact fixed/bytes
+// once todo == 0 releases the grid.
+func tileTraceMatch(a, b tileTraceEvent) bool {
+	if a.i != b.i || a.at != b.at || a.todo != b.todo || a.bytes-a.fixed != b.bytes-b.fixed || !bytes.Equal(a.pix, b.pix) {
+		return false
+	}
+	return a.todo != 0 || (a.fixed == b.fixed && a.bytes == b.bytes)
+}
+
 func makeDenseGridTestShape(nWave int, x0, y0, width, height float64) *Shape {
 	p := new(Path)
 	for i := range nWave {
@@ -65,7 +76,9 @@ func makeExactEdgeGridShape(targetEdges int) (*Shape, image.Rectangle) {
 		pairCount--
 	}
 	for k := range pairCount {
-		x := 8.0 + 230.0*float64(k)/float64(max(1, pairCount))
+		// Descending X order prevents X-monotone fast-path classification so
+		// this helper always builds a unionGrid with exact targetEdges.
+		x := 238.0 - 230.0*float64(k)/float64(max(1, pairCount))
 		s.add(Pt{x, 10}, Pt{x + 0.4, 10}, Pt{x + 0.2, 246})
 	}
 	if targetEdges%2 == 1 {
@@ -119,7 +132,7 @@ func TestTilesParallelMatchesSerialTrace(t *testing.T) {
 		}
 		for k := range serialTrace {
 			a, b := serialTrace[k], parTrace[k]
-			if a.i != b.i || a.at != b.at || a.todo != b.todo || a.bytes != b.bytes || a.fixed != b.fixed || !bytes.Equal(a.pix, b.pix) {
+			if !tileTraceMatch(a, b) {
 				t.Fatalf("procs=%d callback %d mismatch: serial=(i=%d at=%v todo=%d bytes=%d fixed=%d) par=(i=%d at=%v todo=%d bytes=%d fixed=%d)",
 					procs, k, a.i, a.at, a.todo, a.bytes, a.fixed, b.i, b.at, b.todo, b.bytes, b.fixed)
 			}
@@ -147,8 +160,7 @@ func TestTilesParallelMatchesSerialTrace(t *testing.T) {
 		t.Fatalf("expected at least one blank touched tile (callbacks=%d < rasterized=%d)", len(ptB), pnB)
 	}
 	for k := range stB {
-		if stB[k].i != ptB[k].i || stB[k].at != ptB[k].at || stB[k].todo != ptB[k].todo ||
-			stB[k].bytes != ptB[k].bytes || !bytes.Equal(stB[k].pix, ptB[k].pix) {
+		if !tileTraceMatch(stB[k], ptB[k]) {
 			t.Fatalf("blank-tile cb %d mismatch", k)
 		}
 	}
@@ -233,8 +245,7 @@ func TestTilesParallelBatchBoundary(t *testing.T) {
 					coldTarget, interleaved, sn, pn, sb, pb, len(st), len(pt))
 			}
 			for k := range st {
-				if st[k].i != pt[k].i || st[k].at != pt[k].at || st[k].todo != pt[k].todo ||
-					st[k].bytes != pt[k].bytes || !bytes.Equal(st[k].pix, pt[k].pix) {
+				if !tileTraceMatch(st[k], pt[k]) {
 					t.Fatalf("target=%d interleaved=%v cb %d mismatch", coldTarget, interleaved, k)
 				}
 			}
@@ -261,8 +272,7 @@ func TestTilesParallelBatchBoundary(t *testing.T) {
 				t.Fatalf("tail-hot batch mismatch: n=%d/%d b=%d/%d len=%d/%d", n1, n8, b1, b8, len(tr1), len(tr8))
 			}
 			for k := range tr1 {
-				if tr1[k].i != tr8[k].i || tr1[k].at != tr8[k].at || tr1[k].todo != tr8[k].todo ||
-					tr1[k].bytes != tr8[k].bytes || !bytes.Equal(tr1[k].pix, tr8[k].pix) {
+				if !tileTraceMatch(tr1[k], tr8[k]) {
 					t.Fatalf("tail-hot cb %d mismatch", k)
 				}
 			}
@@ -636,8 +646,7 @@ func TestTilesParallelClipped(t *testing.T) {
 				procs, pn, sn, pb, sb, len(pt), len(st))
 		}
 		for k := range st {
-			if st[k].i != pt[k].i || st[k].at != pt[k].at || st[k].todo != pt[k].todo ||
-				st[k].bytes != pt[k].bytes || !bytes.Equal(st[k].pix, pt[k].pix) {
+			if !tileTraceMatch(st[k], pt[k]) {
 				t.Fatalf("clipped procs=%d cb %d mismatch", procs, k)
 			}
 		}
@@ -2851,8 +2860,7 @@ func FuzzTilesDrawOrder(f *testing.F) {
 				t.Fatalf("step %d len mismatch: %d vs %d", step, len(pTraces[step]), len(sTraces[step]))
 			}
 			for k := range sTraces[step] {
-				a, b := sTraces[step][k], pTraces[step][k]
-				if a.i != b.i || a.at != b.at || a.todo != b.todo || a.bytes != b.bytes || !bytes.Equal(a.pix, b.pix) {
+				if !tileTraceMatch(sTraces[step][k], pTraces[step][k]) {
 					t.Fatalf("step %d cb %d mismatch", step, k)
 				}
 			}

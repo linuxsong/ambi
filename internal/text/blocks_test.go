@@ -1296,3 +1296,50 @@ func TestBlocksVerticalAtSoftWrapStaysOnTargetLine(t *testing.T) {
 		})
 	}
 }
+
+func TestParagraphAroundBoundsAndUTF8(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		s         string
+		i         int
+		wantStart int
+		wantEnd   int
+	}{
+		{"empty-zero", "", 0, 0, 0},
+		{"empty-neg", "", -5, 0, 0},
+		{"empty-over", "", 5, 0, 0},
+		{"neg-index", "ab\ncd", -3, 0, 3},
+		{"over-index", "ab\ncd", 99, 3, 5},
+		{"after-trailing-lf", "ab\n", 3, 3, 3},
+		{"after-trailing-lf-over", "ab\n", 10, 3, 3},
+		{"crlf-on-cr", "ab\r\ncd", 2, 0, 4},
+		{"crlf-on-lf", "ab\r\ncd", 3, 0, 4},
+		{"nel-start", "a\u0085b", 1, 0, 3},
+		{"nel-mid", "a\u0085b", 2, 0, 3},
+		{"nel-after", "a\u0085b", 3, 3, 4},
+		{"ps-start", "a\u2029b", 1, 0, 4},
+		{"ps-mid1", "a\u2029b", 2, 0, 4},
+		{"ps-mid2", "a\u2029b", 3, 0, 4},
+		{"ps-after", "a\u2029b", 4, 4, 5},
+		{"cjk-mid-bytes", "中文\u2029测试", 4, 0, 9},
+		{"invalid-cont-leading", "\x80\x80\nxy", 2, 0, 3},
+		{"invalid-cont-after-lf", "\n\x80\x80", 2, 1, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotStart, gotEnd := ParagraphAround(tc.s, tc.i)
+			if gotStart != tc.wantStart || gotEnd != tc.wantEnd {
+				t.Fatalf("ParagraphAround(%q, %d) = (%d, %d), want (%d, %d)",
+					tc.s, tc.i, gotStart, gotEnd, tc.wantStart, tc.wantEnd)
+			}
+		})
+	}
+	if end := paragraphEnd("a\u2029b", 2); end != 4 {
+		t.Fatalf("paragraphEnd mid-separator = %d, want 4", end)
+	}
+	if end := paragraphEnd("a\nb", -10); end != 2 {
+		t.Fatalf("paragraphEnd negative index = %d, want 2", end)
+	}
+	if end := paragraphEnd("a\nb", 99); end != 3 {
+		t.Fatalf("paragraphEnd over index = %d, want 3", end)
+	}
+}

@@ -392,6 +392,9 @@ func (fs *FontSystem) openFTFace(path string, index int, variable bool, wght, op
 // load parses the face on first use. It returns nil when the face cannot be
 // loaded; such faces are skipped by the fallback chain.
 func (fs *FontSystem) load(r *faceRec) *font.Face {
+	if fs.closed || r == nil {
+		return nil
+	}
 	if r.loaded {
 		return r.face
 	}
@@ -402,6 +405,9 @@ func (fs *FontSystem) load(r *faceRec) *font.Face {
 		cached := fs.fonts[key]
 		useCT := fs.coreText && r.color != ColorLayers
 		raw, parsed, digest, err := fs.readSourceLocked(r.source, r.index, r.color, useCT, cached != nil)
+		if fs.closed {
+			return nil
+		}
 		if digest != nil && r.source.digest == nil {
 			r.source.digest = digest
 		}
@@ -447,14 +453,7 @@ func (fs *FontSystem) load(r *faceRec) *font.Face {
 	}
 	ft, err := fs.parse(r, data)
 	if err != nil {
-		if r.dw != nil {
-			r.dw.close()
-			r.dw = nil
-		}
-		if r.ft != nil {
-			r.ft.close()
-			r.ft = nil
-		}
+		closeFaceRec(r)
 		r.err = err
 		return nil
 	}
@@ -589,8 +588,8 @@ func (r *faceRec) opszValue() float32 {
 // The LRU is per base face. The registry owns each published ID and CTFont
 // so cycling through more than maxInstances sizes never republishes a face.
 func (fs *FontSystem) instance(r *faceRec, logical float64) *faceRec {
-	if r == nil {
-		return nil
+	if fs.closed || r == nil {
+		return r
 	}
 	if r.origin != nil {
 		r = r.origin
@@ -902,8 +901,11 @@ func (fs *FontSystem) chainFor(w Weight, fam string, italic bool, lang string) *
 // after 0.5 pt quantization (ADR-008, ADR-059 §4.7). Sizes above maxQuerySize
 // share one chain.
 func (fs *FontSystem) chainForSize(w Weight, fam string, italic bool, lang string, logical float64) *chain {
+	if fs.closed {
+		return &chain{}
+	}
 	base := fs.chainFor(w, fam, italic, lang)
-	if !fs.coreText || !(logical > textOpticalSize) {
+	if fs.closed || !fs.coreText || !(logical > textOpticalSize) {
 		return base
 	}
 	q := min(quantizeHalfPt(logical), maxQuerySize)
@@ -918,6 +920,9 @@ func (fs *FontSystem) chainForSize(w Weight, fam string, italic bool, lang strin
 	k := base.key
 	k.query = q
 	c := fs.chain(k)
+	if fs.closed {
+		return c
+	}
 	if base.sized == nil {
 		base.sized = &fixedLRU[float32, *chain]{cap: maxInstances}
 	}
@@ -1041,6 +1046,9 @@ func (fs *FontSystem) familyFaces(up, it family) []*faceRec {
 
 func (fs *FontSystem) chain(k chainKey) *chain {
 	k.family = canonFamily(k.family)
+	if fs.closed {
+		return &chain{key: k}
+	}
 	if c, ok := fs.chains[k]; ok {
 		return c
 	}
@@ -1051,12 +1059,15 @@ func (fs *FontSystem) chain(k chainKey) *chain {
 	c := &chain{key: k}
 	var firstLoaded *faceRec
 	appendFace := func(r *faceRec) {
-		if r == nil || containsFace(c.faces, r) {
+		if fs.closed || r == nil || containsFace(c.faces, r) {
 			return
 		}
 		c.faces = append(c.faces, r)
 		if c.primary == nil && r.color == NoColor && fs.hasRune(r, ' ') {
 			c.primary = r
+		}
+		if fs.closed {
+			return
 		}
 		if firstLoaded == nil && r.color == NoColor && r.loaded && r.face != nil {
 			firstLoaded = r
@@ -1152,6 +1163,9 @@ func (fs *FontSystem) chain(k chainKey) *chain {
 			c.primary = firstLoaded
 		} else {
 			for _, r := range c.faces {
+				if fs.closed {
+					return &chain{key: k}
+				}
 				if r.color == NoColor && fs.load(r) != nil {
 					c.primary = r
 					break
@@ -1159,8 +1173,11 @@ func (fs *FontSystem) chain(k chainKey) *chain {
 			}
 		}
 	}
-	// Loading an application file can reenter the registry. Do not
+	// Loading an application file can reenter the registry or close fs. Do not
 	// publish an obsolete chain or overwrite one built in the meantime.
+	if fs.closed {
+		return &chain{key: k}
+	}
 	if gen != fs.gen {
 		return fs.chain(k)
 	}
@@ -1245,6 +1262,9 @@ func (fs *FontSystem) italicOr(italic, upright family) family {
 func (fs *FontSystem) describeChain(w Weight, fam string, italic bool) []string {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.closed {
+		return nil
+	}
 	var out []string
 	for _, r := range fs.chainFor(w, fam, italic, "").faces {
 		s := fmt.Sprintf("#%d %q w%d %s[%d]", r.id, r.family, r.weight, r.path, r.index)

@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/go-text/typesetting/font"
 	"golang.org/x/image/font/gofont/goregular"
 )
 
@@ -176,4 +177,48 @@ func TestColorEmoji(t *testing.T) {
 		t.Fatal("outline glyph reported as color")
 	}
 	t.Logf("emoji %+v image %v", cg, cg.Image.Bounds())
+}
+
+func TestColorGlyphNonFiniteAndBounds(t *testing.T) {
+	fs := newGoFS(t)
+	defer fs.Close()
+	for _, bad := range []float32{
+		0, -1, float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1)), maxFontSize + 1,
+	} {
+		if _, ok := fs.ColorGlyph(1, 1, bad); ok {
+			t.Fatalf("ColorGlyph accepted invalid size %v", bad)
+		}
+	}
+
+	validExt := font.GlyphExtents{XBearing: 0, YBearing: 800, Width: 800, Height: -800}
+	if _, _, _, w, h, ok := ctColorGlyphBounds(validExt, 1000, 64); !ok || w <= 0 || h <= 0 {
+		t.Fatalf("valid bounds rejected: w=%d h=%d ok=%v", w, h, ok)
+	}
+	nan := float32(math.NaN())
+	inf := float32(math.Inf(1))
+	for _, tc := range []struct {
+		name string
+		ext  font.GlyphExtents
+		upem float64
+		ppem uint16
+	}{
+		{"zero-ppem", validExt, 1000, 0},
+		{"zero-upem", validExt, 0, 64},
+		{"nan-upem", validExt, math.NaN(), 64},
+		{"inf-upem", validExt, math.Inf(1), 64},
+		{"nan-xbearing", font.GlyphExtents{XBearing: nan, YBearing: 800, Width: 800, Height: -800}, 1000, 64},
+		{"inf-width", font.GlyphExtents{XBearing: 0, YBearing: 800, Width: inf, Height: -800}, 1000, 64},
+		{"zero-width", font.GlyphExtents{XBearing: 0, YBearing: 800, Width: 0, Height: -800}, 1000, 64},
+		{"negative-width", font.GlyphExtents{XBearing: 0, YBearing: 800, Width: -800, Height: -800}, 1000, 64},
+		{"positive-height", font.GlyphExtents{XBearing: 0, YBearing: 800, Width: 800, Height: 800}, 1000, 64},
+		{"huge-coord-overflow", font.GlyphExtents{XBearing: 1e30, YBearing: 800, Width: 800, Height: -800}, 1000, 64},
+		{"exceeds-max-mask", font.GlyphExtents{XBearing: 0, YBearing: 5000, Width: 5000, Height: -5000}, 1000, 1000},
+		{"exceeds-pixel-budget", font.GlyphExtents{XBearing: 0, YBearing: 2100, Width: 2100, Height: -2100}, 1000, 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, _, _, _, ok := ctColorGlyphBounds(tc.ext, tc.upem, tc.ppem); ok {
+				t.Fatalf("ctColorGlyphBounds accepted invalid case %+v", tc)
+			}
+		})
+	}
 }

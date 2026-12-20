@@ -106,6 +106,9 @@ func (fs *FontSystem) shapeCached(s string, st Style) *shaped {
 }
 
 func (fs *FontSystem) shapeRunsCached(s string, runs []Run, enc string, st Style) *shaped {
+	if fs.closed {
+		return nil
+	}
 	k := shapeKey{s, st.Size, st.Scale, st.Weight, st.Mono, st.Italic, st.BoldText, st.FallbackRightToLeft, st.Lang, st.Family, enc}
 	if sh, ok := fs.shapes.get(k); ok {
 		return sh
@@ -115,6 +118,9 @@ func (fs *FontSystem) shapeRunsCached(s string, runs []Run, enc string, st Style
 	k.s = strings.Clone(s)
 	gen := fs.gen
 	sh := fs.shape(k.s, runs, st)
+	if fs.closed || sh == nil {
+		return nil
+	}
 	if gen == fs.gen {
 		fs.shapes.putSized(k, sh, sh.approxBytes()+len(enc))
 	}
@@ -143,11 +149,17 @@ func (sh *shaped) approxBytes() int {
 // shape itemizes s into runs by style, face coverage and script, shapes
 // each run with HarfBuzz and records geometry and break opportunities.
 func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
+	if fs.closed {
+		return nil
+	}
 	fs.shapeCalls++
 	// Size-dependent font features follow the logical size (ADR-008).
 	scale := float64(st.Scale)
 	baseLogical := float64(st.Size) / scale
 	ch := fs.chainForSize(effectiveWeight(st.Weight, st.BoldText), effectiveFamily(st), st.Italic, st.Lang, baseLogical)
+	if fs.closed {
+		return nil
+	}
 	sh := &shaped{src: s, primary: fs.instance(ch.primary, baseLogical), size: float64(normSize(st.Size)), base: uint32(len(styles))}
 	sh.runes = make([]rune, 0, len(s))
 	sh.byteOff = make([]int, 0, len(s)+1)
@@ -225,7 +237,13 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 			fam = FontMonospace
 		}
 		chains[i] = fs.chainForSize(effectiveWeight(w, st.BoldText), fam, r.Italic || st.Italic, lang, logical[i])
+		if fs.closed {
+			return nil
+		}
 		sh.styles[i] = styleInfo{size, fs.instance(chains[i].primary, logical[i]), lang}
+		if fs.closed {
+			return nil
+		}
 	}
 	chains[len(styles)] = ch
 	logical[len(styles)] = baseLogical
@@ -238,8 +256,15 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 	}
 
 	var pen int64
-	for _, r := range fs.itemize(text, graph, styleOf, chains, logical, sh.levels) {
+	items := fs.itemize(text, graph, styleOf, chains, logical, sh.levels)
+	if fs.closed {
+		return nil
+	}
+	for _, r := range items {
 		rec := r.face
+		if fs.closed || rec == nil {
+			return nil
+		}
 		info, gpos := fs.shapeRun(text, r, sh.styles[r.style].lang)
 		size := sh.styles[r.style].size
 		k := size / rec.upem // pixels per font unit
@@ -577,6 +602,9 @@ func (fs *FontSystem) itemize(text []rune, graph []bool, styleOf []uint32, chain
 			level = levels[a]
 		}
 		face := fs.instance(fs.faceFor(chains[style], text[a:b]), logical[style])
+		if fs.closed {
+			return nil
+		}
 		sc := graphemeScript(text[a:b])
 		if k := len(runs) - 1; k >= first && runs[k].face == face && runs[k].style == style && runs[k].level == level &&
 			(!strong(sc) || !strong(runs[k].script) || runs[k].script == sc) {
@@ -608,12 +636,18 @@ func (fs *FontSystem) itemize(text []rune, graph []bool, styleOf []uint32, chain
 // neither trigger color emoji cmap reads/loading nor accidentally match
 // keycap base code points (ADR-053 stage 1, D2161).
 func (fs *FontSystem) faceFor(ch *chain, g []rune) *faceRec {
+	if fs.closed {
+		return nil
+	}
 	preferEmoji, allowEmoji := classifyEmoji(g)
 	var triedEmoji *faceRec
 	if preferEmoji {
 		if emoji := fs.emoji.pick(WeightRegular); emoji != nil {
 			if fs.coversAll(emoji, g) {
 				return emoji
+			}
+			if fs.closed {
+				return nil
 			}
 			triedEmoji = emoji
 		}
@@ -625,9 +659,15 @@ func (fs *FontSystem) faceFor(ch *chain, g []rune) *faceRec {
 		if fs.coversAll(f, g) {
 			return f
 		}
+		if fs.closed {
+			return nil
+		}
 	}
 	if f := fs.fallbackFace(ch, g); f != nil {
 		return f
+	}
+	if fs.closed {
+		return nil
 	}
 	for _, r := range g {
 		if ignorable(r) {
@@ -639,6 +679,9 @@ func (fs *FontSystem) faceFor(ch *chain, g []rune) *faceRec {
 			}
 			if fs.hasRune(f, r) {
 				return f
+			}
+			if fs.closed {
+				return nil
 			}
 		}
 		break
@@ -689,6 +732,9 @@ func (fs *FontSystem) fallbackFace(ch *chain, g []rune) *faceRec {
 		if containsFace(ch.faces, r) || !fs.coversAll(r, g) {
 			r = nil
 		}
+		if fs.closed {
+			return nil
+		}
 	}
 	if r == nil {
 		if ch.misses == nil || len(ch.misses) >= maxFallbackMisses {
@@ -703,12 +749,18 @@ func (fs *FontSystem) fallbackFace(ch *chain, g []rune) *faceRec {
 }
 
 func (fs *FontSystem) coversAll(f *faceRec, g []rune) bool {
+	if fs.closed || f == nil {
+		return false
+	}
 	for _, r := range g {
 		if !ignorable(r) && !fs.mapsRune(f, r) {
 			return false
 		}
+		if fs.closed {
+			return false
+		}
 	}
-	return fs.load(f) != nil
+	return !fs.closed && fs.load(f) != nil
 }
 
 // nonASCIIBMPEmoji lists all non-ASCII BMP Unicode Emoji code points

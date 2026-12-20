@@ -9,8 +9,14 @@ import (
 	"github.com/go-text/typesetting/font"
 )
 
-// ctFace is the CoreText face of ADR-005; other platforms have none.
+// ctFace is the CoreText face; other platforms have none.
 type ctFace struct{}
+
+type ctReleaseRefs struct {
+	upem float64
+}
+
+type ctRasterRefs struct{}
 
 var errNoCoreText = errors.New("text: CoreText is not available")
 
@@ -31,6 +37,24 @@ func newCTFaceFromDataPS([]byte, int, string, bool, float32, float32, bool) (*ct
 }
 
 func (*ctFace) close() {}
+
+func (*ctFace) tryRetain() *ctReleaseRefs { return nil }
+
+func (*ctReleaseRefs) release() {}
+
+func (*ctReleaseRefs) extents(font.GID) (font.GlyphExtents, bool) { return font.GlyphExtents{}, false }
+
+func (*ctReleaseRefs) rasterize(font.GID, float64, float64, float64, int, int, bool) *image.Alpha {
+	return nil
+}
+
+func (*ctReleaseRefs) rasterizeColor(font.GID, float64, float64, float64, int, int) *image.RGBA {
+	return nil
+}
+
+func (*ctRasterRefs) add(*ctReleaseRefs) bool { return false }
+
+func (*ctRasterRefs) releaseAll() {}
 
 // ctQuery is the CoreText fallback query font; other platforms have none.
 type ctQuery struct{}

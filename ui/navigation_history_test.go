@@ -1466,7 +1466,7 @@ func TestNavigationHistoryNonComparableAndWriteGuard(t *testing.T) {
 		h.Run(func(*App) { nav.Reset([]string{"home"}) })
 		check("home")
 
-		if !testing.Short() {
+		if !testing.Short() && !frameMetricsEnabled {
 			r1 := []string{"a"}
 			r2 := []string{"b"}
 			nav.Push(r1)

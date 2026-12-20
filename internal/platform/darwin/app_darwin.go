@@ -116,6 +116,7 @@ var _ platform.ShareTarget = (*app)(nil)
 var _ platform.ProcessNamePlatform = (*app)(nil)
 var _ platform.ApplicationMenuHost = (*app)(nil)
 var _ platform.ShutdownSafety = (*app)(nil)
+var _ platform.ShutdownCoordinator = (*app)(nil)
 var _ platform.SingleItemPostQueue = (*app)(nil)
 
 // SingleItemPostQueue implements platform.SingleItemPostQueue.

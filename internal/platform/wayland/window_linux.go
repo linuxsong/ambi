@@ -1361,6 +1361,7 @@ func (w *window) Close() {
 	w.p.input.windowClosed(w)
 	w.handler.Closed()
 	w.destroyPending = true
+	w.p.trackPendingDestroy(w)
 	w.finishDestroy()
 }
 
@@ -1388,6 +1389,7 @@ func (w *window) finishDestroy() {
 		return
 	}
 	w.destroyed = true
+	w.p.untrackPendingDestroy(w)
 	delete(w.p.windows, w.surface)
 	if w.p.skipNativeCleanup() {
 		return

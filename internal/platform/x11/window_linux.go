@@ -1463,6 +1463,7 @@ func (w *window) Close() {
 	}
 	w.h.Closed()
 	w.destroyPending = true
+	p.trackPendingDestroy(w)
 	w.finishDestroy()
 }
 
@@ -1491,6 +1492,7 @@ func (w *window) finishDestroy() {
 	}
 	w.destroyed = true
 	p := w.p
+	p.untrackPendingDestroy(w)
 	if !w.closed {
 		w.retire()
 	} else {
@@ -1686,6 +1688,7 @@ func (w *window) handle(ev *xEvent) {
 		// retires the window first.
 		if eventAs[xDestroyWindowEvent](ev).Window == w.id {
 			w.destroyed = true
+			p.untrackPendingDestroy(w)
 			w.retire()
 			w.h.Closed()
 		}

@@ -863,3 +863,181 @@ func TestX11WindowOcclusionEventsAndWake(t *testing.T) {
 			p.composited, p.cmOwner, w.occlusion.composited, w.Occluded(), w2.occlusion.composited, w2.Occluded())
 	}
 }
+
+func TestX11ShutdownCoordinatorOrderAndPackageMapCleanup(t *testing.T) {
+	newTestPlat := func(t *testing.T, log *[]string) *plat {
+		t.Helper()
+		var fds [2]int
+		if err := unix.Pipe(fds[:]); err != nil {
+			t.Fatal(err)
+		}
+		api := &xlibAPI{
+			unmapWindow: func(uintptr, uint64) int32 { return 0 },
+			flush:       func(uintptr) int32 { return 0 },
+			destroyWindow: func(_ uintptr, id uint64) int32 {
+				*log = append(*log, fmt.Sprintf("destroy:%d", id))
+				return 0
+			},
+			closeDisplay: func(uintptr) int32 {
+				*log = append(*log, "closeDisplay")
+				return 0
+			},
+		}
+		dpy := uintptr(0x51100)
+		p := &plat{
+			x:        api,
+			dpy:      dpy,
+			pipeR:    fds[0],
+			pipeW:    fds[1],
+			windows:  make(map[uint64]*window),
+			Services: &linuxdesktop.Services{},
+		}
+		imPlatsMu.Lock()
+		imPlats[dpy] = p
+		imPlatsMu.Unlock()
+		t.Cleanup(func() {
+			imPlatsMu.Lock()
+			if imPlats[dpy] == p {
+				delete(imPlats, dpy)
+			}
+			imPlatsMu.Unlock()
+		})
+		return p
+	}
+
+	t.Run("withoutHoldDestroy", func(t *testing.T) {
+		var log []string
+		p := newTestPlat(t, &log)
+		var coord platform.ShutdownCoordinator = p
+
+		parent := &window{p: p, id: 10, h: &shutdownCloseHandler{onClosed: func() { log = append(log, "closed:parent") }}}
+		child := &window{p: p, id: 11, h: &shutdownCloseHandler{onClosed: func() { log = append(log, "closed:child") }}}
+		child.attachToParentModel(parent)
+		p.windows[parent.id] = parent
+		p.windows[child.id] = child
+		p.order = []*window{parent, child}
+
+		var hookSawShuttingDown, hookSawRunning bool
+		coord.SetShutdownHook(func() {
+			hookSawShuttingDown = p.shuttingDown
+			hookSawRunning = p.running
+			log = append(log, "hook")
+			child.Close()
+			parent.Close()
+			coord.FlushPendingDestroys()
+		})
+
+		if err := p.Run(func() { p.Quit() }); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if hookSawShuttingDown || hookSawRunning {
+			t.Fatalf("shutdownHook saw shuttingDown=%v running=%v, want false/false", hookSawShuttingDown, hookSawRunning)
+		}
+		want := []string{"hook", "closed:child", "destroy:11", "closed:parent", "destroy:10", "closeDisplay"}
+		if !slices.Equal(log, want) {
+			t.Fatalf("shutdown order = %v, want %v", log, want)
+		}
+		imPlatsMu.Lock()
+		_, leaked := imPlats[p.dpy]
+		imPlatsMu.Unlock()
+		if leaked {
+			t.Fatal("imPlats retained platform entry after shutdown without HoldDestroy")
+		}
+	})
+
+	t.Run("withHoldDestroyReleasedInHook", func(t *testing.T) {
+		var log []string
+		p := newTestPlat(t, &log)
+		var coord platform.ShutdownCoordinator = p
+
+		var rel func()
+		var w *window
+		w = &window{p: p, id: 20, h: &shutdownCloseHandler{onClosed: func() {
+			log = append(log, "closed:20")
+			rel = w.HoldDestroy()
+		}}}
+		p.windows[w.id] = w
+		p.order = []*window{w}
+
+		coord.SetShutdownHook(func() {
+			log = append(log, "hook")
+			w.Close()
+			if rel == nil {
+				t.Error("HoldDestroy returned nil inside shutdownHook")
+				return
+			}
+			if w.destroyed {
+				t.Error("window destroyed before HoldDestroy release")
+			}
+			rel()
+			log = append(log, "flush")
+			coord.FlushPendingDestroys()
+			if !w.destroyed {
+				t.Error("FlushPendingDestroys did not finalize released window")
+			}
+		})
+
+		if err := p.Run(func() { p.Quit() }); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		want := []string{"hook", "closed:20", "flush", "destroy:20", "closeDisplay"}
+		if !slices.Equal(log, want) {
+			t.Fatalf("held shutdown order = %v, want %v", log, want)
+		}
+		imPlatsMu.Lock()
+		_, leaked := imPlats[p.dpy]
+		imPlatsMu.Unlock()
+		if leaked {
+			t.Fatal("imPlats retained platform entry after held shutdown")
+		}
+	})
+
+	t.Run("activeHoldSkipsNativeCleanupAndClearsIMPlats", func(t *testing.T) {
+		var log []string
+		p := newTestPlat(t, &log)
+		w := &window{p: p, id: 30, h: &recorder{}}
+		p.windows[w.id] = w
+		p.order = []*window{w}
+
+		rel := w.HoldDestroy()
+		if rel == nil {
+			t.Fatal("HoldDestroy returned nil before shutdown")
+		}
+		defer rel()
+		w.Close()
+		p.shutdown()
+
+		if len(log) != 0 {
+			t.Fatalf("native cleanup ran while HoldDestroy remained active: %v", log)
+		}
+		imPlatsMu.Lock()
+		_, leaked := imPlats[p.dpy]
+		imPlatsMu.Unlock()
+		if leaked {
+			t.Fatal("imPlats leaked platform entry when native cleanup was skipped")
+		}
+	})
+
+	t.Run("fallbackShutdownClosesChildrenBeforeParents", func(t *testing.T) {
+		var log []string
+		p := newTestPlat(t, &log)
+		root := &window{p: p, id: 40, h: &shutdownCloseHandler{onClosed: func() { log = append(log, "closed:root") }}}
+		mid := &window{p: p, id: 41, h: &shutdownCloseHandler{onClosed: func() { log = append(log, "closed:mid") }}}
+		leaf := &window{p: p, id: 42, h: &shutdownCloseHandler{onClosed: func() { log = append(log, "closed:leaf") }}}
+		mid.attachToParentModel(root)
+		leaf.attachToParentModel(mid)
+		p.windows[root.id] = root
+		p.windows[mid.id] = mid
+		p.windows[leaf.id] = leaf
+		p.order = []*window{root, mid, leaf}
+
+		p.shutdown()
+
+		idxLeaf := slices.Index(log, "closed:leaf")
+		idxMid := slices.Index(log, "closed:mid")
+		idxRoot := slices.Index(log, "closed:root")
+		if idxLeaf < 0 || idxMid < 0 || idxRoot < 0 || !(idxLeaf < idxMid && idxMid < idxRoot) {
+			t.Fatalf("fallback shutdown did not close children before parents: %v", log)
+		}
+	})
+}

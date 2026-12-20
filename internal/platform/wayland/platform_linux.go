@@ -3,11 +3,13 @@
 package wayland
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -77,15 +79,55 @@ type Platform struct {
 	quit               atomic.Bool
 	renderAbandoned    atomic.Bool
 	activeDestroyHolds atomic.Int32
+	shutdownHook       func()
+	pendingDestroys    []*window
 }
 
 var _ platform.ShutdownSafety = (*Platform)(nil)
+var _ platform.ShutdownCoordinator = (*Platform)(nil)
 var _ platform.FatalMessageBox = (*Platform)(nil)
 var _ platform.DisplayManager = (*Platform)(nil)
 
 // MarkRenderThreadAbandoned implements platform.ShutdownSafety.
 func (p *Platform) MarkRenderThreadAbandoned() {
 	p.renderAbandoned.Store(true)
+}
+
+// SetShutdownHook implements platform.ShutdownCoordinator.
+func (p *Platform) SetShutdownHook(fn func()) {
+	p.shutdownHook = fn
+}
+
+func (p *Platform) isDead() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.dead
+}
+
+// FlushPendingDestroys implements platform.ShutdownCoordinator.
+func (p *Platform) FlushPendingDestroys() {
+	if p == nil || p.isDead() {
+		return
+	}
+	for _, w := range slices.Clone(p.pendingDestroys) {
+		if w != nil {
+			w.finishDestroy()
+		}
+	}
+}
+
+func (p *Platform) trackPendingDestroy(w *window) {
+	if p == nil || w == nil || w.destroyed || slices.Contains(p.pendingDestroys, w) {
+		return
+	}
+	p.pendingDestroys = append(p.pendingDestroys, w)
+}
+
+func (p *Platform) untrackPendingDestroy(w *window) {
+	if p == nil || w == nil || len(p.pendingDestroys) == 0 {
+		return
+	}
+	p.pendingDestroys = slices.DeleteFunc(p.pendingDestroys, func(o *window) bool { return o == w })
 }
 
 // New probes the registry and Vulkan WSI on the connection that Run will
@@ -350,6 +392,11 @@ func (p *Platform) Run(ready func()) error {
 	for !p.quit.Load() && p.err == nil {
 		p.iterate()
 	}
+	p.running = false
+	if hook := p.shutdownHook; hook != nil {
+		p.shutdownHook = nil
+		hook()
+	}
 	return p.err
 }
 
@@ -575,19 +622,108 @@ func (p *Platform) skipNativeCleanup() bool {
 	return p != nil && (p.renderAbandoned.Load() || (p.shuttingDown && p.activeDestroyHolds.Load() > 0))
 }
 
+// postOrderWaylandWindows orders windows with children before parents so
+// shutdown closes descendants before their owners in deterministic order.
+func postOrderWaylandWindows(windows map[uintptr]*window) []*window {
+	if len(windows) == 0 {
+		return nil
+	}
+	roots := make([]*window, 0, len(windows))
+	for _, w := range windows {
+		if w != nil {
+			roots = append(roots, w)
+		}
+	}
+	slices.SortFunc(roots, func(a, b *window) int {
+		return cmp.Compare(a.surface, b.surface)
+	})
+	out := make([]*window, 0, len(roots))
+	visited := make(map[*window]uint8, len(roots))
+	var visit func(w *window, depth int)
+	visit = func(w *window, depth int) {
+		if w == nil || depth >= 1024 || visited[w] != 0 {
+			return
+		}
+		visited[w] = 1
+		for _, c := range w.children {
+			visit(c, depth+1)
+		}
+		visited[w] = 2
+		out = append(out, w)
+	}
+	for _, w := range roots {
+		visit(w, 0)
+	}
+	return out
+}
+
+func (p *Platform) forgetListenersLocal() {
+	p.feedbackMu.Lock()
+	for proxy, id := range p.feedbackTokens {
+		if id != 0 {
+			listeners.Delete(id)
+		}
+		delete(p.feedbackTokens, proxy)
+	}
+	p.feedbackMu.Unlock()
+	for proxy, id := range p.tokens {
+		if id != 0 {
+			listeners.Delete(id)
+		}
+		delete(p.tokens, proxy)
+	}
+}
+
+func (p *Platform) releaseNativeResources(windows []*window) {
+	p.closeCursorThemes()
+	for _, w := range windows {
+		p.destroyWrapper(w.surfaceWrapper)
+		w.surfaceWrapper = 0
+	}
+	p.feedbackMu.Lock()
+	for proxy := range p.feedbackTokens {
+		p.destroyFeedbackLocked(proxy)
+	}
+	p.feedbackMu.Unlock()
+	p.destroyWrapper(p.presentationWrapper)
+	p.presentationWrapper = 0
+	// wl_display_disconnect only destroys libwayland's own display and queue.
+	for proxy := range p.proxies {
+		p.destroy(proxy)
+	}
+	p.forgetListenersLocal()
+	if p.feedbackQueue != 0 && p.client.destroyQueue != nil {
+		p.client.destroyQueue(p.feedbackQueue)
+		p.feedbackQueue = 0
+	}
+	if p.display != 0 {
+		p.client.disconnect(p.display)
+		p.display = 0
+	}
+}
+
 func (p *Platform) shutdown() {
+	p.running = false
 	p.shuttingDown = true
 	p.WatchDisplays(nil)
 	if p.Services != nil {
 		p.Services.Close()
 	}
-	windows := make([]*window, 0, len(p.windows))
-	for _, w := range p.windows {
-		windows = append(windows, w)
+	var closedWindows []*window
+	for len(p.windows) > 0 {
+		progressed := false
+		for _, w := range postOrderWaylandWindows(p.windows) {
+			if w != nil && !w.closed {
+				progressed = true
+				closedWindows = append(closedWindows, w)
+				w.Close()
+			}
+		}
+		if !progressed {
+			break
+		}
 	}
-	for _, w := range windows {
-		w.Close()
-	}
+	p.FlushPendingDestroys()
 	p.cancelPendingExternalActivations()
 	p.cancelPendingExports()
 	p.releaseAllActiveExports()
@@ -606,31 +742,11 @@ func (p *Platform) shutdown() {
 		p.input.close(skipNativeCleanup)
 	}
 	if !skipNativeCleanup {
-		p.closeCursorThemes()
-		for _, w := range windows {
-			p.destroyWrapper(w.surfaceWrapper)
-			w.surfaceWrapper = 0
-		}
-		p.feedbackMu.Lock()
-		for proxy := range p.feedbackTokens {
-			p.destroyFeedbackLocked(proxy)
-		}
-		p.feedbackMu.Unlock()
-		p.destroyWrapper(p.presentationWrapper)
-		p.presentationWrapper = 0
-		// wl_display_disconnect only destroys libwayland's own display and queue.
-		for proxy := range p.proxies {
-			p.destroy(proxy)
-		}
-		if p.feedbackQueue != 0 && p.client.destroyQueue != nil {
-			p.client.destroyQueue(p.feedbackQueue)
-			p.feedbackQueue = 0
-		}
-		if p.display != 0 {
-			p.client.disconnect(p.display)
-			p.display = 0
-		}
+		p.releaseNativeResources(closedWindows)
+	} else {
+		p.forgetListenersLocal()
 	}
+	p.pendingDestroys = nil
 	p.mu.Lock()
 	p.dead = true
 	p.posted = nil

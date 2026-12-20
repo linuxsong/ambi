@@ -171,8 +171,8 @@ func (a *App) flushPlatformDestroys() {
 	if a == nil || a.plat == nil {
 		return
 	}
-	if flusher, ok := a.plat.(interface{ FlushPendingDestroys() }); ok {
-		flusher.FlushPendingDestroys()
+	if coord, ok := a.plat.(platform.ShutdownCoordinator); ok {
+		coord.FlushPendingDestroys()
 	}
 }
 

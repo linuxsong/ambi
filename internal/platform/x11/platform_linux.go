@@ -120,10 +120,12 @@ type plat struct {
 	renderAbandoned    atomic.Bool
 	activeDestroyHolds atomic.Int32
 
-	running      bool
-	pipeReadable bool
-	guardUntil   time.Time
-	iterations   uint64 // loop iterations, observed by tests
+	running         bool
+	pipeReadable    bool
+	guardUntil      time.Time
+	iterations      uint64 // loop iterations, observed by tests
+	shutdownHook    func()
+	pendingDestroys []*window
 
 	// Pointer events (xinput_linux.go); nil on the core protocol.
 	xi *xInput
@@ -147,12 +149,44 @@ type plat struct {
 }
 
 var _ platform.ShutdownSafety = (*plat)(nil)
+var _ platform.ShutdownCoordinator = (*plat)(nil)
 var _ platform.FatalMessageBox = (*plat)(nil)
 var _ platform.DisplayManager = (*plat)(nil)
 
 // MarkRenderThreadAbandoned implements platform.ShutdownSafety.
 func (p *plat) MarkRenderThreadAbandoned() {
 	p.renderAbandoned.Store(true)
+}
+
+// SetShutdownHook implements platform.ShutdownCoordinator.
+func (p *plat) SetShutdownHook(fn func()) {
+	p.shutdownHook = fn
+}
+
+// FlushPendingDestroys implements platform.ShutdownCoordinator.
+func (p *plat) FlushPendingDestroys() {
+	if p == nil || p.isDead() {
+		return
+	}
+	for _, w := range slices.Clone(p.pendingDestroys) {
+		if w != nil {
+			w.finishDestroy()
+		}
+	}
+}
+
+func (p *plat) trackPendingDestroy(w *window) {
+	if p == nil || w == nil || w.destroyed || slices.Contains(p.pendingDestroys, w) {
+		return
+	}
+	p.pendingDestroys = append(p.pendingDestroys, w)
+}
+
+func (p *plat) untrackPendingDestroy(w *window) {
+	if p == nil || w == nil || len(p.pendingDestroys) == 0 {
+		return
+	}
+	p.pendingDestroys = slices.DeleteFunc(p.pendingDestroys, func(o *window) bool { return o == w })
 }
 
 // New opens the X display named by $DISPLAY. The returned platform must be
@@ -307,6 +341,11 @@ func (p *plat) Run(ready func()) error {
 	}
 	for !p.quit.Load() {
 		p.iterate()
+	}
+	p.running = false
+	if hook := p.shutdownHook; hook != nil {
+		p.shutdownHook = nil
+		hook()
 	}
 	return nil
 }
@@ -721,17 +760,78 @@ func (p *plat) skipNativeCleanup() bool {
 	return p != nil && (p.renderAbandoned.Load() || (p.shuttingDown && p.activeDestroyHolds.Load() > 0))
 }
 
+// postOrderX11Windows orders windows with children before parents so shutdown
+// tears down descendants before their owners.
+func postOrderX11Windows(order []*window) []*window {
+	if len(order) <= 1 {
+		return slices.Clone(order)
+	}
+	out := make([]*window, 0, len(order))
+	visited := make(map[*window]uint8, len(order))
+	var visit func(w *window, depth int)
+	visit = func(w *window, depth int) {
+		if w == nil || depth >= 1024 || visited[w] != 0 {
+			return
+		}
+		visited[w] = 1
+		for _, c := range w.children {
+			visit(c, depth+1)
+		}
+		visited[w] = 2
+		out = append(out, w)
+	}
+	for _, w := range order {
+		visit(w, 0)
+	}
+	return out
+}
+
+func (p *plat) releaseNativeResources() {
+	x := p.x
+	for _, c := range p.cursors {
+		if c != 0 {
+			x.freeCursor(p.dpy, c)
+		}
+	}
+	for _, c := range p.resizeCursors {
+		if c != 0 {
+			x.freeCursor(p.dpy, c)
+		}
+	}
+	if p.helper != 0 {
+		x.destroyWindow(p.dpy, p.helper)
+	}
+	p.stopIM()
+	if p.dpy != 0 {
+		x.closeDisplay(p.dpy)
+	}
+}
+
 // shutdown kills open file choosers, removes the status items, closes the
-// remaining windows (each calls Handler.Closed before its X window is
-// destroyed), finishes clipboard transfers, then closes the input method
-// and the display.
+// remaining windows in child-before-parent order (each calls Handler.Closed
+// before its X window is destroyed), flushes released deferred destroys,
+// finishes clipboard transfers, then releases native resources and package-level
+// callback registrations.
 func (p *plat) shutdown() {
+	p.running = false
 	p.shuttingDown = true
 	p.WatchDisplays(nil)
-	p.Services.Close()
-	for _, w := range slices.Clone(p.order) {
-		w.Close()
+	if p.Services != nil {
+		p.Services.Close()
 	}
+	for len(p.order) > 0 {
+		progressed := false
+		for _, w := range postOrderX11Windows(p.order) {
+			if w != nil && !w.closed {
+				progressed = true
+				w.Close()
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	p.FlushPendingDestroys()
 	if p.wpe != nil {
 		p.wpe.Close()
 		p.wpe = nil
@@ -743,29 +843,13 @@ func (p *plat) shutdown() {
 		p.xi.devices = nil
 		p.xi = nil
 	}
-	x := p.x
+	p.scrollbarPreferenceChanged = nil
 	if !p.skipNativeCleanup() {
-		for _, c := range p.cursors {
-			if c != 0 {
-				x.freeCursor(p.dpy, c)
-			}
-		}
-		for _, c := range p.resizeCursors {
-			if c != 0 {
-				x.freeCursor(p.dpy, c)
-			}
-		}
-		if p.helper != 0 {
-			x.destroyWindow(p.dpy, p.helper)
-		}
-		p.stopIM()
-		p.scrollbarPreferenceChanged = nil
-		if p.dpy != 0 {
-			x.closeDisplay(p.dpy)
-		}
+		p.releaseNativeResources()
 	} else {
-		p.scrollbarPreferenceChanged = nil
+		p.forgetIMPlatform()
 	}
+	p.pendingDestroys = nil
 	p.mu.Lock()
 	p.dead, p.queue = true, nil
 	syscall.Close(p.pipeR)

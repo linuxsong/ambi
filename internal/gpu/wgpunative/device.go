@@ -429,7 +429,7 @@ func probeSurfaceCompatibility(fn *procs, surface, adapter uintptr) (webgpu.Text
 	}
 	defer fn.surfaceCapsFreeMembers(caps)
 	var chosen webgpu.TextureFormat
-	formats := unsafe.Slice(caps.formats, caps.formatCount)
+	formats := nativeU32Slice(caps.formats, caps.formatCount)
 	for _, want := range []struct {
 		raw uint32
 		fmt webgpu.TextureFormat
@@ -447,7 +447,7 @@ func probeSurfaceCompatibility(fn *procs, surface, adapter uintptr) (webgpu.Text
 		return 0, 0, fmt.Errorf("surface offers no BGRA8Unorm/RGBA8Unorm format (count %d)", caps.formatCount)
 	}
 	alpha := webgpu.AlphaModeAuto
-	for _, m := range unsafe.Slice(caps.alphaModes, caps.alphaModeCount) {
+	for _, m := range nativeU32Slice(caps.alphaModes, caps.alphaModeCount) {
 		if m == alphaModeOpaque {
 			alpha = webgpu.AlphaModeOpaque
 		}

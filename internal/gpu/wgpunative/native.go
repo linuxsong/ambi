@@ -179,16 +179,19 @@ type surfaceSourceWindowsHWND struct {
 }
 
 // surfaceCapabilities is WGPUSurfaceCapabilities. Its arrays are owned by
-// wgpu and released with wgpuSurfaceCapabilitiesFreeMembers.
+// wgpu and released with wgpuSurfaceCapabilitiesFreeMembers. Output pointers
+// use uintptr because Rust represents empty slices with non-nil dangling
+// addresses (such as 0x4 for uint32), which crash the Go runtime if stored
+// in a pointer field scanned by the GC.
 type surfaceCapabilities struct {
 	nextInChain      unsafe.Pointer
 	usages           uint64
 	formatCount      uintptr
-	formats          *uint32
+	formats          uintptr
 	presentModeCount uintptr
-	presentModes     *uint32
+	presentModes     uintptr
 	alphaModeCount   uintptr
-	alphaModes       *uint32
+	alphaModes       uintptr
 }
 
 // surfaceConfiguration is WGPUSurfaceConfiguration.

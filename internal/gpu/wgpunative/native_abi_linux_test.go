@@ -90,9 +90,9 @@ func TestNativeByValueABI(t *testing.T) {
 		purego.RegisterLibFunc(&copyCaps, library, "ambi_abi_copy_surface_caps")
 		want := surfaceCapabilities{
 			nextInChain: unsafe.Pointer(&markers[0]), usages: 0x13579abcdef02468,
-			formatCount: 5, formats: &markers[1],
-			presentModeCount: 7, presentModes: &markers[2],
-			alphaModeCount: 9, alphaModes: &markers[3],
+			formatCount: 5, formats: uintptr(unsafe.Pointer(&markers[1])),
+			presentModeCount: 7, presentModes: uintptr(unsafe.Pointer(&markers[2])),
+			alphaModeCount: 9, alphaModes: uintptr(unsafe.Pointer(&markers[3])),
 		}
 		var got surfaceCapabilities
 		copyCaps(want, &got)

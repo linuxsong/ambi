@@ -76,14 +76,21 @@ func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 	case 0: // enter
 		prev := s.textWindow
 		s.textWindow = nil
-		s.resetTextInputForWindow(prev, false)
-		s.textWindow = s.p.windows[a[0]]
+		s.resetTextInputForWindow(prev, false, false)
+		if s.textInputProxy == 0 {
+			return
+		}
+		next := s.p.windows[a[0]]
+		if next == nil || next.closed {
+			return
+		}
+		s.textWindow = next
 		s.syncTextInput()
 	case 1: // leave
 		if s.textWindow != nil && a[0] != 0 && s.textWindow.surface == a[0] {
 			prev := s.textWindow
 			s.textWindow = nil
-			s.resetTextInputForWindow(prev, false)
+			s.resetTextInputForWindow(prev, false, false)
 		}
 	case 2: // preedit_string
 		s.batch.preedit, s.batch.caret = nativeString(a[0]), int32(a[1])
@@ -98,8 +105,8 @@ func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 
 // The runtime's text queries see its current focus before the next
 // SetTextInput call. The existing text provider can verify that identity.
-func (s *inputSeat) matchesTextField(w *window, field string) bool {
-	if field == "" || w == nil || w.closed || w.hidden || w.handler == nil {
+func (s *inputSeat) matchesTextField(w *window, field string, allowHidden bool) bool {
+	if field == "" || w == nil || w.closed || (!allowHidden && w.hidden) || w.handler == nil {
 		return false
 	}
 	if focus, ok := w.handler.(platform.TextInputFocusHandler); ok {
@@ -116,14 +123,21 @@ func (s *inputSeat) matchesTextField(w *window, field string) bool {
 }
 
 func (s *inputSeat) currentTextField() bool {
-	return s.matchesTextField(s.textWindow, s.field)
+	return s.matchesTextField(s.textWindow, s.field, false)
 }
 
 func (s *inputSeat) resetTextInput(disable bool) {
-	s.resetTextInputForWindow(s.textWindow, disable)
+	s.resetTextInputForWindow(s.textWindow, disable, false)
 }
 
-func (s *inputSeat) resetTextInputForWindow(w *window, disable bool) {
+// resetTextInputOnHide disables active text input when a window is hiding:
+// w.hidden is already true so reentrant SetTextInput cannot re-enable it, while
+// one final Preedit("", 0) is still dispatched to clear any active composition.
+func (s *inputSeat) resetTextInputOnHide() {
+	s.resetTextInputForWindow(s.textWindow, true, true)
+}
+
+func (s *inputSeat) resetTextInputForWindow(w *window, disable, allowHidden bool) {
 	prevField := s.field
 	// Clear internal state before protocol disable and synchronous Preedit
 	// dispatch so reentrant SetTextInput/Close never observes stale state or
@@ -138,7 +152,7 @@ func (s *inputSeat) resetTextInputForWindow(w *window, disable bool) {
 		s.p.send(s.textInputProxy, 2)
 		s.commitTextInput("disable")
 	}
-	if s.matchesTextField(w, prevField) {
+	if s.matchesTextField(w, prevField, allowHidden) {
 		w.handler.Preedit("", 0)
 	}
 }
@@ -313,6 +327,9 @@ func (s *inputSeat) applyTextInput(serial uint32) {
 	if (batch.before != 0 || batch.after != 0) && s.sent.surround.valid {
 		if doc, ok := h.TextState(); ok {
 			cursor, anchor := selectionOffsets(h, s.field, doc)
+			if !current() {
+				return
+			}
 			start, end := min(cursor, anchor), max(cursor, anchor)
 			left := textRuneFloor(doc.Text, start-int(batch.before))
 			right := textRuneCeil(doc.Text, end+int(batch.after))
@@ -338,8 +355,9 @@ func (s *inputSeat) applyTextInput(serial uint32) {
 		}
 	}
 	// Compute surrounding text before inserting the replacement preedit.
+	commitsBefore := s.commits
 	next := textSnapshot(w, w.textInput)
-	if !current() {
+	if !current() || s.commits != commitsBefore {
 		return
 	}
 	if (deleted || batch.commit != "") && next.surround != s.sent.surround {
@@ -355,7 +373,7 @@ func (s *inputSeat) applyTextInput(serial uint32) {
 			return
 		}
 	}
-	if !s.waitForDone {
+	if !s.waitForDone && s.commits == commitsBefore && s.textInputProxy != 0 {
 		s.sendTextInput(next, false, s.cause)
 	}
 }

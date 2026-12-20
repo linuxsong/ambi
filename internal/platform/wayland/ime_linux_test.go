@@ -238,7 +238,10 @@ type reentrantIMEHandler struct {
 	imeRecorder
 	onPreedit   func()
 	onTextState func()
+	onTextLines func()
 	onTextRect  func()
+	closedCalls int
+	visChanges  []bool
 }
 
 func (h *reentrantIMEHandler) Preedit(text string, caret int) {
@@ -255,11 +258,24 @@ func (h *reentrantIMEHandler) TextState() (platform.TextState, bool) {
 	return h.imeRecorder.TextState()
 }
 
+func (h *reentrantIMEHandler) TextLines(id string) (platform.AccessibleText, bool) {
+	if h.onTextLines != nil {
+		h.onTextLines()
+	}
+	return h.imeRecorder.TextLines(id)
+}
+
 func (h *reentrantIMEHandler) TextRect(start, end int) (float32, float32, float32, float32, bool) {
 	if h.onTextRect != nil {
 		h.onTextRect()
 	}
 	return 0, 0, 1, 16, true
+}
+
+func (h *reentrantIMEHandler) Closed() { h.closedCalls++ }
+
+func (h *reentrantIMEHandler) VisibilityChanged(visible bool) {
+	h.visChanges = append(h.visChanges, visible)
 }
 
 func newReentrantIMEHandler(text string, sel int) *reentrantIMEHandler {
@@ -452,4 +468,269 @@ func TestIMELeaveMatchesSurfaceWithoutPlatformWindowLookup(t *testing.T) {
 	if s.textWindow != nil || s.field != "" || len(*ops) != 0 {
 		t.Fatalf("leave left stale state or emitted ops: win=%v field=%q ops=%v", s.textWindow, s.field, *ops)
 	}
+}
+
+func TestIMEEnterIgnoresClosedTargets(t *testing.T) {
+	t.Run("targetAlreadyClosed", func(t *testing.T) {
+		h := newReentrantIMEHandler("hi", 0)
+		p, w, s, ops := newTestIMESeat(h)
+		s.textWindow = nil
+		w.closed = true
+		w.textInput = &platform.TextInput{ID: "a", CaretH: 16}
+		p.windows[w.surface] = w
+
+		s.textInputEvent(0, []uintptr{w.surface})
+
+		if s.textWindow != nil || s.field != "" || len(*ops) != 0 {
+			t.Fatalf("enter bound closed window: win=%v field=%q ops=%v", s.textWindow, s.field, *ops)
+		}
+	})
+
+	t.Run("targetClosedDuringPrevPreedit", func(t *testing.T) {
+		prevH := newReentrantIMEHandler("hi", 0)
+		p, prevW, s, ops := newTestIMESeat(prevH)
+		prevW.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
+		*ops = nil
+
+		nextH := newReentrantIMEHandler("next", 0)
+		nextW := &window{
+			p:         p,
+			surface:   99,
+			handler:   nextH,
+			scale:     1,
+			textInput: &platform.TextInput{ID: "a", CaretH: 16},
+		}
+		p.windows[nextW.surface] = nextW
+
+		prevH.onPreedit = func() {
+			nextW.closed = true
+		}
+
+		s.textInputEvent(0, []uintptr{nextW.surface})
+
+		if s.textWindow != nil || s.field != "" || len(*ops) != 0 {
+			t.Fatalf("enter bound window closed during prev Preedit: win=%v field=%q ops=%v", s.textWindow, s.field, *ops)
+		}
+	})
+
+	t.Run("zeroProxySkipsBinding", func(t *testing.T) {
+		h := newReentrantIMEHandler("hi", 0)
+		_, w, s, ops := newTestIMESeat(h)
+		w.textInput = &platform.TextInput{ID: "a", CaretH: 16}
+		s.textInputProxy = 0
+
+		s.textInputEvent(0, []uintptr{w.surface})
+
+		if s.textWindow != nil || len(*ops) != 0 {
+			t.Fatalf("enter with zero proxy bound window: win=%v ops=%v", s.textWindow, *ops)
+		}
+	})
+}
+
+func TestIMEApplyTextInputReentrancyGuards(t *testing.T) {
+	t.Run("focusLostInTextStateSkipsReplaceText", func(t *testing.T) {
+		h := newReentrantIMEHandler("abc", 1)
+		h.doc.SelStart, h.doc.SelEnd = 1, 2
+		_, w, s, ops := newTestIMESeat(h)
+		w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
+		*ops = nil
+		h.events = nil
+
+		h.onTextState = func() { h.id = "other" }
+		s.batch = textInputBatch{before: 1, after: 1, commit: "X"}
+		s.applyTextInput(s.commits)
+
+		if !slices.Equal(h.events, []string{`preedit "" 0`}) || len(*ops) != 0 {
+			t.Fatalf("stale TextState still edited text or synced: events=%v ops=%v", h.events, *ops)
+		}
+	})
+
+	t.Run("focusLostInTextLinesSkipsReplaceText", func(t *testing.T) {
+		h := newReentrantIMEHandler("abc", 1)
+		h.doc.SelStart, h.doc.SelEnd = 1, 2
+		_, w, s, ops := newTestIMESeat(h)
+		w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
+		*ops = nil
+		h.events = nil
+
+		textLinesCalls := 0
+		h.onTextLines = func() {
+			textLinesCalls++
+			// Call 1/2 are from initial current() and post-Preedit current();
+			// call 3 is inside selectionOffsets before ReplaceText.
+			if textLinesCalls == 3 {
+				w.closed = true
+			}
+		}
+		s.batch = textInputBatch{before: 1, after: 1, commit: "X"}
+		s.applyTextInput(s.commits)
+
+		if !slices.Equal(h.events, []string{`preedit "" 0`}) || len(*ops) != 0 {
+			t.Fatalf("stale selectionOffsets still edited text or synced: events=%v ops=%v", h.events, *ops)
+		}
+	})
+
+	t.Run("reentrantSameFieldSetTextInputInPreeditNotClobberedByOldSnapshot", func(t *testing.T) {
+		h := newReentrantIMEHandler("abc", 3)
+		_, w, s, ops := newTestIMESeat(h)
+		w.SetTextInput(&platform.TextInput{ID: "a", CaretX: 10, CaretY: 20, CaretH: 16})
+		*ops = nil
+		commitsBeforeBatch := s.commits
+
+		reentered := false
+		h.onPreedit = func() {
+			// Fire only on the replacement preedit ("拼"), not the initial clear ("").
+			if reentered || len(h.events) < 2 {
+				return
+			}
+			reentered = true
+			w.SetTextInput(&platform.TextInput{ID: "a", CaretX: 80, CaretY: 90, CaretH: 16})
+		}
+
+		s.batch = textInputBatch{preedit: "拼", caret: 3}
+		s.applyTextInput(commitsBeforeBatch)
+
+		if !reentered {
+			t.Fatal("test did not trigger reentrant SetTextInput inside replacement Preedit")
+		}
+		// Only the reentrant SetTextInput commit should have occurred; the stale
+		// snapshot from before Preedit must not overwrite s.sent.rect.
+		if s.commits != commitsBeforeBatch+1 {
+			t.Fatalf("commits = %d, want %d (stale snapshot sent extra commit, ops=%v)", s.commits, commitsBeforeBatch+1, *ops)
+		}
+		wantRect := [4]int32{80, 90, 1, 16}
+		if s.sent.rect != wantRect {
+			t.Fatalf("sent.rect = %v, want %v", s.sent.rect, wantRect)
+		}
+	})
+
+	t.Run("reentrantSameFieldSetTextInputInTextSnapshotSkipsStaleSend", func(t *testing.T) {
+		h := newReentrantIMEHandler("abc", 3)
+		_, w, s, ops := newTestIMESeat(h)
+		w.SetTextInput(&platform.TextInput{ID: "a", CaretX: 10, CaretY: 20, CaretH: 16})
+		*ops = nil
+		commitsBeforeBatch := s.commits
+
+		reentered := false
+		h.onTextState = func() {
+			if reentered {
+				return
+			}
+			reentered = true
+			w.SetTextInput(&platform.TextInput{ID: "a", CaretX: 60, CaretY: 70, CaretH: 16})
+		}
+
+		s.batch = textInputBatch{commit: "X"}
+		s.applyTextInput(commitsBeforeBatch)
+
+		if s.commits != commitsBeforeBatch+1 {
+			t.Fatalf("commits = %d, want %d (ops=%v)", s.commits, commitsBeforeBatch+1, *ops)
+		}
+		wantRect := [4]int32{60, 70, 1, 16}
+		if s.sent.rect != wantRect {
+			t.Fatalf("sent.rect = %v, want %v", s.sent.rect, wantRect)
+		}
+	})
+}
+
+func TestIMEHideSurfaceReentrancy(t *testing.T) {
+	newHideFixture := func(t *testing.T) (*window, *inputSeat, *reentrantIMEHandler, *[][2]uintptr) {
+		t.Helper()
+		var calls [][2]uintptr
+		h := newReentrantIMEHandler("hi", 2)
+		p := &Platform{
+			windows:        make(map[uintptr]*window),
+			proxies:        make(map[uintptr]struct{}),
+			tokens:         make(map[uintptr]uintptr),
+			feedbackTokens: make(map[uintptr]uintptr),
+			client: &client{
+				version: func(uintptr) uint32 { return 1 },
+				marshal: func(proxy uintptr, op uint32, _ *wlInterface, _, _ uint32, _ *uintptr) uintptr {
+					calls = append(calls, [2]uintptr{proxy, uintptr(op)})
+					return 0
+				},
+			},
+		}
+		p.input = &input{p: p, seats: make(map[uint32]*inputSeat)}
+		w := &window{
+			p:           p,
+			surface:     42,
+			xdg:         43,
+			top:         44,
+			hasBuffer:   true,
+			initialSent: true,
+			handler:     h,
+			scale:       1,
+			feedback:    make(map[uintptr]bool),
+		}
+		p.windows[w.surface] = w
+		s := &inputSeat{input: p.input}
+		s.textInputProxy = 9
+		s.textWindow = w
+		p.input.seats[1] = s
+		w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
+		calls = nil
+		h.events = nil
+		return w, s, h, &calls
+	}
+
+	t.Run("preeditReentrantSetTextInputDoesNotReenable", func(t *testing.T) {
+		w, s, h, calls := newHideFixture(t)
+		var sawHiddenInPreedit bool
+		h.onPreedit = func() {
+			sawHiddenInPreedit = w.hidden
+			w.SetTextInput(&platform.TextInput{ID: "reenter", CaretH: 16})
+		}
+
+		w.hideSurface()
+
+		if !sawHiddenInPreedit {
+			t.Fatal("w.hidden was false during hideSurface Preedit callback")
+		}
+		if !slices.Equal(h.events, []string{`preedit "" 0`}) {
+			t.Fatalf("events = %v, want single final preedit clear", h.events)
+		}
+		// Seat keeps textWindow bound in case unmapDeferred is later canceled,
+		// while field is cleared and no enable (op 1) was sent on textInputProxy.
+		if s.textWindow != w || s.field != "" {
+			t.Fatalf("post-hide seat state: textWindow=%v field=%q", s.textWindow, s.field)
+		}
+		for _, c := range *calls {
+			if c[0] == s.textInputProxy && c[1] == 1 {
+				t.Fatalf("hideSurface re-enabled text-input after Preedit reentrancy: calls=%v", *calls)
+			}
+		}
+		if !slices.Equal(h.visChanges, []bool{false}) {
+			t.Fatalf("VisibilityChanged = %v, want [false]", h.visChanges)
+		}
+	})
+
+	t.Run("preeditReentrantCloseStopsUnmapAndVisibilityCallback", func(t *testing.T) {
+		w, _, h, calls := newHideFixture(t)
+		// HoldDestroy keeps w.surface non-zero across Close() so performUnmap
+		// would emit wl_surface.attach(0)/commit if hideSurface failed to recheck w.closed.
+		rel := w.HoldDestroy()
+		if rel == nil {
+			t.Fatal("HoldDestroy returned nil")
+		}
+		defer rel()
+
+		h.onPreedit = func() {
+			w.Close()
+		}
+
+		w.hideSurface()
+
+		if !w.closed || h.closedCalls != 1 {
+			t.Fatalf("reentrant Close did not run: closed=%v closedCalls=%d", w.closed, h.closedCalls)
+		}
+		if len(h.visChanges) != 0 {
+			t.Fatalf("hideSurface delivered VisibilityChanged after Close: %v", h.visChanges)
+		}
+		for _, c := range *calls {
+			if c[0] == w.surface {
+				t.Fatalf("hideSurface issued surface unmap call after Close: calls=%v", *calls)
+			}
+		}
+	})
 }

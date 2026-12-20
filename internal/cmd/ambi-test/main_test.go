@@ -65,7 +65,7 @@ AMBI_WGPU_LIB=/opt/libwgpu.dylib
 	if got := cfg.Get("AMBI_TEST_DAILY_MAX_AGE"); got != "24" {
 		t.Fatalf("AMBI_TEST_DAILY_MAX_AGE = %q, want 24 (env overrides local config)", got)
 	}
-	if got := cfg.Get("AMBI_TEST_STEPS_STAGE"); got != "daily-status race metrics layoutcheck notify fuzz-explore bench gui" {
+	if got := cfg.Get("AMBI_TEST_STEPS_STAGE"); got != "daily-status bench race metrics layoutcheck notify fuzz-explore gui" {
 		t.Fatalf("AMBI_TEST_STEPS_STAGE = %q, want full policy steps", got)
 	}
 	if got := cfg.Get("AMBI_TEST_GUI_LINUX"); got != "scripts/linux/custom.sh" {
@@ -818,6 +818,7 @@ func TestRunnerStageRaceScopeAndMetricsDiscovery(t *testing.T) {
 			"HOME=" + stateDir,
 			"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(stateDir, "none"),
 			"AMBI_TEST_STATE_DIR=" + stateDir,
+			"AMBI_TEST_LOCK_FILE=" + filepath.Join(stateDir, "exclusive.lock"),
 			"AMBI_TEST_BASE=HEAD~1",
 		}, extraEnv...)
 		cfg, err := LoadConfig(DefaultManifest(), env)
@@ -936,6 +937,7 @@ func TestRunnerStageRaceScopeAndMetricsDiscovery(t *testing.T) {
 		"HOME=" + stateDir,
 		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(stateDir, "none"),
 		"AMBI_TEST_STATE_DIR=" + stateDir,
+		"AMBI_TEST_LOCK_FILE=" + filepath.Join(stateDir, "exclusive.lock"),
 		"AMBI_TEST_STEPS=metrics",
 	})
 	if err != nil {
@@ -973,6 +975,7 @@ func TestRunnerStageRaceScopeAndMetricsDiscovery(t *testing.T) {
 		"HOME=" + stateDir,
 		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(stateDir, "none"),
 		"AMBI_TEST_STATE_DIR=" + stateDir,
+		"AMBI_TEST_LOCK_FILE=" + filepath.Join(stateDir, "exclusive.lock"),
 		"AMBI_TEST_STEPS=metrics",
 	})
 	if err != nil {
@@ -1982,7 +1985,7 @@ func TestResolveStepsForcesBenchBeforeGUI(t *testing.T) {
 	if got := resolve("stage", "gui profile-overhead"); !slices.Equal(got, []string{"profile-overhead", "gui"}) {
 		t.Fatalf("gui before exclusive profile-overhead = %v", got)
 	}
-	if got := resolve("stage", ""); !slices.Equal(got, []string{"daily-status", "race-if-touched", "metrics", "layoutcheck-if-touched", "notify", "fuzz", "bench", "gui-if-touched"}) {
+	if got := resolve("stage", ""); !slices.Equal(got, []string{"daily-status", "bench", "race-if-touched", "metrics", "layoutcheck-if-touched", "notify", "fuzz", "gui-if-touched"}) {
 		t.Fatalf("default stage order disturbed: %v", got)
 	}
 }
@@ -4976,6 +4979,7 @@ func TestRunnerLayoutCheckSteps(t *testing.T) {
 			"HOME=" + stateDir,
 			"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(stateDir, "none"),
 			"AMBI_TEST_STATE_DIR=" + stateDir,
+			"AMBI_TEST_LOCK_FILE=" + filepath.Join(stateDir, "exclusive.lock"),
 			"AMBI_TEST_BASE=base",
 			"AMBI_TEST_STEPS=" + step,
 		})
@@ -5063,6 +5067,7 @@ func TestRunnerMetricsRunsOneGoTestCallWhenTheTreeHasIt(t *testing.T) {
 		"HOME=" + stateDir,
 		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(stateDir, "none"),
 		"AMBI_TEST_STATE_DIR=" + stateDir,
+		"AMBI_TEST_LOCK_FILE=" + filepath.Join(stateDir, "exclusive.lock"),
 		"AMBI_TEST_BASE=HEAD~1",
 		"AMBI_TEST_STEPS=race-if-touched metrics",
 	})
@@ -5106,5 +5111,123 @@ func TestRunnerMetricsRunsOneGoTestCallWhenTheTreeHasIt(t *testing.T) {
 	}
 	if _, err := parseGoTestPasses(recs[1][2:], nil); err != nil {
 		t.Errorf("gotest cannot parse the metrics call: %v", err)
+	}
+}
+
+func TestLockStatusSubcommandAndOwnerExemption(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("requires file flock")
+	}
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "exclusive.lock")
+	baseEnv := []string{
+		"HOME=" + dir,
+		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(dir, "none"),
+		"AMBI_TEST_LOCK_FILE=" + lockPath,
+	}
+
+	// 1. Free lock: stdout "lock: free", exit 0.
+	var stdout, stderr bytes.Buffer
+	if rc := runCLI([]string{"lock-status"}, baseEnv, dir, &stdout, &stderr); rc != 0 || strings.TrimSpace(stdout.String()) != "lock: free" || stderr.Len() != 0 {
+		t.Fatalf("free lock-status = (rc=%d, out=%q, err=%q), want (0, lock: free, empty)", rc, stdout.String(), stderr.String())
+	}
+
+	// 2. Unknown flag: exit 1 on stderr.
+	stdout.Reset()
+	stderr.Reset()
+	if rc := runCLI([]string{"lock-status", "-bogus"}, baseEnv, dir, &stdout, &stderr); rc != 1 || stderr.Len() == 0 {
+		t.Fatalf("unknown flag = (rc=%d, out=%q, err=%q), want exit 1 with stderr", rc, stdout.String(), stderr.String())
+	}
+
+	// 3. Held LOCK_EX: immediate query exits 2 with holder metadata on stdout.
+	exLock, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "bench"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exLock.Release()
+	stdout.Reset()
+	stderr.Reset()
+	if rc := runCLI([]string{"lock-status"}, baseEnv, dir, &stdout, &stderr); rc != 2 || !strings.Contains(stdout.String(), "lock: held (") || !strings.Contains(stdout.String(), "pid="+strconv.Itoa(os.Getpid())) {
+		t.Fatalf("held lock-status = (rc=%d, out=%q, err=%q), want rc=2 with holder meta", rc, stdout.String(), stderr.String())
+	}
+
+	// 4. -wait with AMBI_TEST_LOCK_WAIT=0 exits 1 on stderr.
+	stdout.Reset()
+	stderr.Reset()
+	waitZeroEnv := append(slices.Clone(baseEnv), "AMBI_TEST_LOCK_WAIT=0")
+	if rc := runCLI([]string{"lock-status", "-wait"}, waitZeroEnv, dir, &stdout, &stderr); rc != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "exclusive lock") {
+		t.Fatalf("wait=0 held lock-status = (rc=%d, out=%q, err=%q), want rc=1 on stderr", rc, stdout.String(), stderr.String())
+	}
+
+	// 5. --wait with matching _AMBI_TEST_EXCLUSIVE_OWNER_PID exempts holder and prints lock: free.
+	stdout.Reset()
+	stderr.Reset()
+	ownerEnv := append(slices.Clone(waitZeroEnv), exclusiveOwnerPIDEnv+"="+strconv.Itoa(os.Getpid()))
+	if rc := runCLI([]string{"lock-status", "--wait"}, ownerEnv, dir, &stdout, &stderr); rc != 0 || strings.TrimSpace(stdout.String()) != "lock: free" {
+		t.Fatalf("owner-exempt lock-status --wait = (rc=%d, out=%q, err=%q), want (0, lock: free)", rc, stdout.String(), stderr.String())
+	}
+
+	// 6. Release during wait: waits on stderr and prints lock: free on stdout with exit 0.
+	exLock.Release()
+	relLockPath := filepath.Join(dir, "release.lock")
+	startLockHelperProcess(t, relLockPath, "bench", 150*time.Millisecond)
+	stdout.Reset()
+	stderr.Reset()
+	waitEnv := []string{
+		"HOME=" + dir,
+		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(dir, "none"),
+		"AMBI_TEST_LOCK_FILE=" + relLockPath,
+		"AMBI_TEST_LOCK_WAIT=15s",
+	}
+	if rc := runCLI([]string{"lock-status", "-wait"}, waitEnv, dir, &stdout, &stderr); rc != 0 || strings.TrimSpace(stdout.String()) != "lock: free" || !strings.Contains(stderr.String(), "lock: waiting for active lock") {
+		t.Fatalf("wait-for-release lock-status = (rc=%d, out=%q, err=%q), want rc=0 with wait log on stderr", rc, stdout.String(), stderr.String())
+	}
+}
+
+func TestHoldExclusiveLockInjectsOwnerPIDIntoChildProcess(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("requires unix shell script")
+	}
+	repo := initTestGitRepo(t)
+	stateDir := filepath.Join(t.TempDir(), "state")
+	lockPath := filepath.Join(stateDir, "exclusive.lock")
+	outFile := filepath.Join(stateDir, "owner-pid.txt")
+	scriptsDir := filepath.Join(repo, "scripts")
+	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nprintf '%s' \"${_AMBI_TEST_EXCLUSIVE_OWNER_PID:-}\" >" + outFile + "\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(scriptsDir, "profile-selfcheck.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(DefaultManifest(), []string{
+		"HOME=" + stateDir,
+		"PATH=" + os.Getenv("PATH"),
+		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(stateDir, "none"),
+		"AMBI_TEST_STATE_DIR=" + stateDir,
+		"AMBI_TEST_LOCK_FILE=" + lockPath,
+		"AMBI_TEST_LOCK_WAIT=0",
+		"AMBI_TEST_STEPS=profile-overhead",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(cfg.CleanEnv, func(kv string) bool { return strings.HasPrefix(kv, exclusiveOwnerPIDEnv+"=") }) {
+		t.Fatalf("Config.CleanEnv must not contain %s", exclusiveOwnerPIDEnv)
+	}
+	var out bytes.Buffer
+	r, err := NewRunner(DefaultManifest(), cfg, repo, &out, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc := r.RunTier("stage"); rc != 0 {
+		t.Fatalf("profile-overhead rc=%d\n%s", rc, out.String())
+	}
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != strconv.Itoa(os.Getpid()) {
+		t.Fatalf("child %s = %q, want %d", exclusiveOwnerPIDEnv, string(got), os.Getpid())
 	}
 }

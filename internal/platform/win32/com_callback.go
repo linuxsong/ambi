@@ -81,10 +81,14 @@ func (p *comSlotPool[T]) alloc(v T) int {
 	return slot
 }
 
+func (p *comSlotPool[T]) validLocked(slot int) bool {
+	return slot >= 0 && slot < len(p.slots) && p.used[slot]
+}
+
 func (p *comSlotPool[T]) get(slot int) T {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if slot < 0 || slot >= len(p.slots) || !p.used[slot] {
+	if !p.validLocked(slot) {
 		var zero T
 		return zero
 	}
@@ -94,7 +98,7 @@ func (p *comSlotPool[T]) get(slot int) T {
 func (p *comSlotPool[T]) clear(slot int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if slot < 0 || slot >= len(p.slots) || !p.used[slot] {
+	if !p.validLocked(slot) {
 		return
 	}
 	var zero T
@@ -106,7 +110,7 @@ func (p *comSlotPool[T]) clear(slot int) {
 func (p *comSlotPool[T]) takeAndFree(slot int) (T, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if slot < 0 || slot >= len(p.slots) || !p.used[slot] {
+	if !p.validLocked(slot) {
 		var zero T
 		return zero, false
 	}

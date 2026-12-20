@@ -46,14 +46,12 @@ func TestCOMRefCountConcurrentReleaseFreesExactlyOnce(t *testing.T) {
 		start.Add(1)
 		var wg sync.WaitGroup
 		for range workers + 4 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				start.Wait()
 				if _, freed := rc.release(); freed {
 					freedCount.Add(1)
 				}
-			}()
+			})
 		}
 		start.Done()
 		wg.Wait()
@@ -129,26 +127,24 @@ func TestCOMSlotPoolConcurrentRace(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for id := range workers {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range iters {
-				want := workerID*1000 + i
+				want := id*1000 + i
 				obj := &fakeCOMObject{
 					slot: pool.alloc(func() int { return want }),
 				}
 				obj.refs.init()
 				if got := obj.refs.addRef(); got != 2 {
-					t.Errorf("worker %d iter %d: addRef = %d, want 2", workerID, i, got)
+					t.Errorf("worker %d iter %d: addRef = %d, want 2", id, i, got)
 				}
 				fn := pool.get(obj.slot)
 				if fn == nil || fn() != want {
-					t.Errorf("worker %d iter %d: unexpected callback from slot %d", workerID, i, obj.slot)
+					t.Errorf("worker %d iter %d: unexpected callback from slot %d", id, i, obj.slot)
 				}
 				if i%3 == 0 {
 					pool.clear(obj.slot)
 					if pool.get(obj.slot) != nil {
-						t.Errorf("worker %d iter %d: slot %d not cleared", workerID, i, obj.slot)
+						t.Errorf("worker %d iter %d: slot %d not cleared", id, i, obj.slot)
 					}
 				}
 				// Race three goroutines releasing a refcount=2 object (including one
@@ -156,20 +152,18 @@ func TestCOMSlotPoolConcurrentRace(t *testing.T) {
 				var freed atomic.Int32
 				var rwg sync.WaitGroup
 				for range 3 {
-					rwg.Add(1)
-					go func() {
-						defer rwg.Done()
+					rwg.Go(func() {
 						if releaseObj(obj) {
 							freed.Add(1)
 						}
-					}()
+					})
 				}
 				rwg.Wait()
 				if got := freed.Load(); got != 1 {
-					t.Errorf("worker %d iter %d: freed = %d, want 1", workerID, i, got)
+					t.Errorf("worker %d iter %d: freed = %d, want 1", id, i, got)
 				}
 			}
-		}(id)
+		})
 	}
 	wg.Wait()
 	if got := pool.activeCount(); got != 0 {

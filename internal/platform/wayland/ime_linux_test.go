@@ -262,6 +262,13 @@ func (h *reentrantIMEHandler) TextRect(start, end int) (float32, float32, float3
 	return 0, 0, 1, 16, true
 }
 
+func newReentrantIMEHandler(text string, sel int) *reentrantIMEHandler {
+	h := &reentrantIMEHandler{}
+	h.id = "a"
+	h.doc = platform.TextState{Text: text, SelStart: sel, SelEnd: sel, MarkStart: -1, MarkEnd: -1}
+	return h
+}
+
 func newTestIMESeat(h platform.Handler) (*Platform, *window, *inputSeat, *[]uint32) {
 	var ops []uint32
 	p := &Platform{
@@ -286,9 +293,7 @@ func newTestIMESeat(h platform.Handler) (*Platform, *window, *inputSeat, *[]uint
 
 func TestIMEResetClearsStateBeforePreeditCallback(t *testing.T) {
 	t.Run("reentrantSetTextInputPreserved", func(t *testing.T) {
-		h := &reentrantIMEHandler{
-			imeRecorder: imeRecorder{id: "a", doc: platform.TextState{Text: "hi", SelStart: 2, SelEnd: 2, MarkStart: -1, MarkEnd: -1}},
-		}
+		h := newReentrantIMEHandler("hi", 2)
 		_, w, s, ops := newTestIMESeat(h)
 		w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
 		*ops = nil
@@ -321,9 +326,7 @@ func TestIMEResetClearsStateBeforePreeditCallback(t *testing.T) {
 	})
 
 	t.Run("reentrantResetDoesNotDoubleDisableOrRecurse", func(t *testing.T) {
-		h := &reentrantIMEHandler{
-			imeRecorder: imeRecorder{id: "a", doc: platform.TextState{Text: "hi", MarkStart: -1, MarkEnd: -1}},
-		}
+		h := newReentrantIMEHandler("hi", 0)
 		_, w, s, ops := newTestIMESeat(h)
 		w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
 		*ops = nil
@@ -361,9 +364,7 @@ func TestIMESyncTextInputRevalidatesAfterCallbacks(t *testing.T) {
 	for _, point := range []string{"afterResetPreedit", "afterTextState", "afterTextRect"} {
 		for _, m := range mutations {
 			t.Run(point+"/"+m.name, func(t *testing.T) {
-				h := &reentrantIMEHandler{
-					imeRecorder: imeRecorder{id: "a", doc: platform.TextState{Text: "hello", MarkStart: -1, MarkEnd: -1}},
-				}
+				h := newReentrantIMEHandler("hello", 0)
 				_, w, s, ops := newTestIMESeat(h)
 				if point == "afterResetPreedit" {
 					w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
@@ -394,9 +395,7 @@ func TestIMESyncTextInputRevalidatesAfterCallbacks(t *testing.T) {
 	}
 
 	t.Run("afterResetPreedit/reentrantSetTextInputWins", func(t *testing.T) {
-		h := &reentrantIMEHandler{
-			imeRecorder: imeRecorder{id: "a", doc: platform.TextState{Text: "hello", MarkStart: -1, MarkEnd: -1}},
-		}
+		h := newReentrantIMEHandler("hello", 0)
 		_, w, s, ops := newTestIMESeat(h)
 		w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
 		*ops = nil
@@ -424,9 +423,7 @@ func TestIMESyncTextInputRevalidatesAfterCallbacks(t *testing.T) {
 }
 
 func TestIMELeaveMatchesSurfaceWithoutPlatformWindowLookup(t *testing.T) {
-	h := &reentrantIMEHandler{
-		imeRecorder: imeRecorder{id: "a", doc: platform.TextState{Text: "hi", MarkStart: -1, MarkEnd: -1}},
-	}
+	h := newReentrantIMEHandler("hi", 0)
 	p, w, s, ops := newTestIMESeat(h)
 	w.SetTextInput(&platform.TextInput{ID: "a", CaretH: 16})
 	*ops = nil

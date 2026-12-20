@@ -368,7 +368,14 @@ func TestGradMaskRenderWGPU(t *testing.T) {
 			unbatched := renderWithBatchMode(t, c, tc.sc, true)
 			assertImagesByteEqual(t, fmt.Sprintf("wgpu %s batched vs unbatched", tc.name), batched, unbatched)
 			if tc.ref != nil {
-				assertGradMaskChannelMaxDiff(t, fmt.Sprintf("wgpu %s vs cpu", tc.name), batched, tc.ref, 1)
+				// Software rasterizers pre-quantize two-pass RGBA8Unorm offscreen
+				// layer compositing to UNORM8 and blend in 8-bit fixed point, which
+				// can accumulate up to 2 LSB relative to the CPU reference.
+				tol := 1
+				if c.Adapter().Software && tc.name == "rounded_clip_and_layer" {
+					tol = 2
+				}
+				assertGradMaskChannelMaxDiff(t, fmt.Sprintf("wgpu %s vs cpu", tc.name), batched, tc.ref, tol)
 			}
 			if tc.name == "rounded_clip_and_layer" {
 				// Confirm rounded clip truly removed the corner pixel and left a blended edge pixel.

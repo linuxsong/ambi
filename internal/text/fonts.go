@@ -160,7 +160,8 @@ type faceRec struct {
 	colr   *colrTable      // COLRv0 data, loaded with the face
 	ct     *ctFace         // CoreText face of a macOS font; nil for Go fonts and other platforms
 	dw     *dwFace         // DirectWrite face of a Windows system disk font; nil elsewhere
-	ink    inkCache        // ink extents from ct or dw (see extents; under fs.mu)
+	ft     *ftFace         // FreeType face of a Linux system disk font; nil elsewhere
+	ink    inkCache        // ink extents from ct, dw, or ft (see extents; under fs.mu)
 	hb     *harfbuzz.Font  // created on first use (see shapeRun)
 	upem   float64
 	// asc, desc, gap are font units; desc is positive.
@@ -364,9 +365,28 @@ func (fs *FontSystem) registerGoFonts() error {
 	return nil
 }
 
-func (fs *FontSystem) canUseDirectWrite(r *faceRec) bool {
-	return fs.directWrite && r.data == nil && r.source == nil &&
+func isSystemDiskMonoFace(r *faceRec) bool {
+	return r.data == nil && r.source == nil &&
 		r.path != "" && !strings.HasPrefix(r.path, "go:") && r.color == NoColor
+}
+
+func (fs *FontSystem) canUseDirectWrite(r *faceRec) bool {
+	return fs.directWrite && isSystemDiskMonoFace(r)
+}
+
+func (fs *FontSystem) canUseFreeType(r *faceRec) bool {
+	return fs.freeType && isSystemDiskMonoFace(r)
+}
+
+func (fs *FontSystem) openFTFace(path string, index int, variable bool, wght, opsz float32) (*ftFace, error) {
+	if fs.ftLib == nil {
+		lib, err := newFTLibrary()
+		if err != nil {
+			return nil, err
+		}
+		fs.ftLib = lib
+	}
+	return fs.ftLib.openFontFace(path, index, variable, wght, opsz)
 }
 
 // load parses the face on first use. It returns nil when the face cannot be
@@ -420,11 +440,20 @@ func (fs *FontSystem) load(r *faceRec) *font.Face {
 			r.dw = dw
 		}
 	}
+	if fs.canUseFreeType(r) {
+		if ftFace, err := fs.openFTFace(r.path, r.index, r.variable, r.wght, r.opszValue()); err == nil {
+			r.ft = ftFace
+		}
+	}
 	ft, err := fs.parse(r, data)
 	if err != nil {
 		if r.dw != nil {
 			r.dw.close()
 			r.dw = nil
+		}
+		if r.ft != nil {
+			r.ft.close()
+			r.ft = nil
 		}
 		r.err = err
 		return nil
@@ -452,10 +481,15 @@ func (fs *FontSystem) load(r *faceRec) *font.Face {
 		r.asc, r.desc = 0.8*r.upem, 0.2*r.upem
 	}
 	r.face = face
+	var ftSpec *ftFaceSpec
+	if r.ft != nil {
+		ftSpec = r.ft.spec
+	}
 	spec := &rasterFaceSpec{
 		ft:            face.Font,
 		ct:            r.ct,
 		dw:            r.dw,
+		ftSpec:        ftSpec,
 		colr:          r.colr,
 		upem:          r.upem,
 		wght:          r.wght,
@@ -606,7 +640,7 @@ func (fs *FontSystem) parse(r *faceRec, tempData []byte) (*font.Font, error) {
 	}
 	k := fontKey{r.path, r.index}
 	p := fs.fonts[k]
-	if r.ct != nil || r.dw != nil {
+	if r.ct != nil || r.dw != nil || r.ft != nil {
 		if p != nil && (p.shapingFt != nil || p.shapingErr != nil) {
 			return p.shapingFt, p.shapingErr
 		}
@@ -660,6 +694,9 @@ func parseFontWithTemp(r *faceRec, tempData []byte) (*font.Font, error) {
 	}
 	if r.dw != nil {
 		return r.dw.shapingFont()
+	}
+	if r.ft != nil {
+		return r.ft.shapingFont()
 	}
 	data := r.data
 	if tempData != nil {

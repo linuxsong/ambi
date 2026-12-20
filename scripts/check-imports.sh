@@ -69,7 +69,7 @@ for goos in darwin linux windows js android ios; do
   check './ui/... ./agent/... ./chart/...' 'github.com/linuxsong/ambi/internal/platform/accesskit' 'only platform backends use AccessKit'
   check ./internal/gpu 'github.com/linuxsong/ambi/(ui|agent|internal/(layout|platform/(darwin|x11|win32)))' 'gpu renders scenes only'
   gpu=github.com/linuxsong/ambi/internal/gpu
-  check './internal/gpu ./internal/gpu/webgpu' "github.com/ebitengine/purego|syscall/js|$gpu/(wgpunative|browser|webgputest)" 'renderer and interface are backend-independent'
+  check './internal/gpu ./internal/gpu/webgpu' "github.com/ebitengine/purego|syscall/js|$gpu/(wgpunative|browser|webgputest|metalnative)" 'renderer and interface are backend-independent'
   only ./internal/gpu/webgpu 'github.com/linuxsong/ambi/internal/platform' 'webgpu shares only the surface target'
   only ./internal/gpu/webgputest "$gpu/webgpu|github.com/linuxsong/ambi/internal/platform" 'recording device uses only the device contract and surface target'
   check ./internal/gpu/webgputest 'syscall/js' 'recording device is portable'

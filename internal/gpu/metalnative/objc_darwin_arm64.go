@@ -167,9 +167,9 @@ type mtlRuntime struct {
 	clsCAMetalLayer, clsCATransaction                                      uintptr
 
 	selAlloc, selInit, selRetain, selRelease, selRespondsToSelector, selIsKindOfClass uintptr
-	selCount, selObjectAtIndex, selObjectAtSubscript                         uintptr
-	selInitWithBytesLenEnc, selLengthOfBytesUsingEnc, selGetCStringMaxLenEnc uintptr
-	selLocalizedDescription, selCode                                         uintptr
+	selCount, selObjectAtIndex, selObjectAtSubscript                                  uintptr
+	selInitWithBytesLenEnc, selLengthOfBytesUsingEnc, selGetCStringMaxLenEnc          uintptr
+	selLocalizedDescription, selCode                                                  uintptr
 
 	selName, selRegistryID, selHasUnifiedMemory, selIsHeadless, selSupportsFamily, selMaxBufferLength uintptr
 	selNewCommandQueue, selNewBufferWithLengthOptions, selNewTextureWithDescriptor                    uintptr
@@ -202,12 +202,12 @@ type mtlRuntime struct {
 	selSetVertexSamplerAt, selSetFragmentSamplerAt                                       uintptr
 	selDrawPrimitivesInstanced, selCopyFromTexToTex, selCopyFromTexToBuf, selEndEncoding uintptr
 
-	selBegin, selCurrentState, selSetDisableActions, selFlush                     uintptr
-	selSetDevice, selSetDrawableSize, selSetMaximumDrawableCount                  uintptr
-	selSetDisplaySyncEnabled, selSetFramebufferOnly, selSetOpaque                 uintptr
-	selPresentsWithTransaction, selDelegate, selWindow, selOcclusionState         uintptr
-	selNextDrawable, selTexture, selWidth, selHeight                              uintptr
-	selPresentDrawable, selWaitUntilScheduled, selPresent                         uintptr
+	selBegin, selCurrentState, selSetDisableActions, selFlush             uintptr
+	selSetDevice, selSetDrawableSize, selSetMaximumDrawableCount          uintptr
+	selSetDisplaySyncEnabled, selSetFramebufferOnly, selSetOpaque         uintptr
+	selPresentsWithTransaction, selDelegate, selWindow, selOcclusionState uintptr
+	selNextDrawable, selTexture, selWidth, selHeight                      uintptr
+	selPresentDrawable, selWaitUntilScheduled, selPresent                 uintptr
 }
 
 var (
@@ -310,12 +310,12 @@ func initMetalRuntime() {
 		mtlErr = err
 		return
 	}
-	if addr, derr := purego.Dlsym(libSystem, "pthread_main_np"); derr != nil {
+	addr, derr := purego.Dlsym(libSystem, "pthread_main_np")
+	if derr != nil {
 		mtlErr = fmt.Errorf("gpu: lookup pthread_main_np: %w", derr)
 		return
-	} else {
-		purego.RegisterFunc(&mtlRT.pthreadMainNP, addr)
 	}
+	purego.RegisterFunc(&mtlRT.pthreadMainNP, addr)
 
 	purego.RegisterFunc(&mtlRT.msgVoidClearColor, msgSendSym)
 	purego.RegisterFunc(&mtlRT.msgVoidCGSize, msgSendSym)

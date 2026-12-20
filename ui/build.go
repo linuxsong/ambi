@@ -2215,7 +2215,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 	n.sel, n.tooltip, n.onContextMenu = d.sel, d.tooltip, d.onContext
 	n.onDoubleClick, n.expanded, n.selectRow = d.onDoubleClick, d.expanded, d.selectRow
 	n.focusesRow = d.focusesRow
-	n.onScroll, n.onSizeChange, n.stickBottom = d.onScroll, d.onSizeChange, d.stickBottom
+	n.onScroll, n.observer, n.stickBottom = d.onScroll, d.observer, d.stickBottom
 	n.onMiddle, n.fillChild = d.onMiddle, d.fillChild
 	n.canvas, n.onPointerMove, n.onPointerLeave, n.onWheel = d.canvas, d.onPointerMove, d.onPointerLeave, d.onWheel
 	n.ind = d.ind
@@ -2271,9 +2271,15 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 		}
 	}
 	if (n.activatable() || n.onDrag != nil || n.onDrop != nil || n.draggable || n.extDnd != nil || n.onDoubleClick != nil || d.tf != nil ||
-		n.onPointerMove != nil || n.onPointerLeave != nil || n.onWheel != nil || n.onSizeChange != nil) && n.id == "" {
+		n.onPointerMove != nil || n.onPointerLeave != nil || n.onWheel != nil || n.observer.active()) && n.id == "" {
 		b.errorf("interactive element %s needs an ID (use .ID(...))", where(scope, d))
 		return nil
+	}
+	if n.observer.hasVis() {
+		if err := n.observer.vis.opts.validate(); err != nil {
+			b.errorf("%s has invalid OnVisibilityChange options: %s", where(scope, d), err)
+			return nil
+		}
 	}
 	if !n.hidden {
 		for _, h := range d.handlers {
@@ -3353,7 +3359,7 @@ func (b *builder) placeNodeWithPin(n *node, origin Point, zoom float32, clip Rec
 			st.setViewport(n.viewport(b.scale))
 		}
 	}
-	if !collapsed && n.onSizeChange != nil {
+	if !collapsed && n.observer.hasSize() {
 		b.f.sizeWatch = append(b.f.sizeWatch, n)
 	}
 	if n.kind == kindText {

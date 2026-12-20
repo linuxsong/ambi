@@ -144,6 +144,8 @@ type windowRuntime struct {
 	keyedUses                                 map[keyedOwner]map[keyedKey]struct{}
 	retiredKeys                               []keyedKey
 	sizeReports                               []*node // OnSizeChange elements of a pass ended to report their sizes (buildFrame)
+	visStates                                 map[string]*visState
+	visGen                                    uint64
 	areaIDs                                   []string
 	decoIDs                                   []string
 	presented                                 *frame // latest logical commit
@@ -1413,6 +1415,7 @@ func (a *App) shutdown() {
 			w.cancelTasks(nil)
 			w.cancelContext()
 			w.closed = true
+			w.visStates = nil
 			w.resetPathDerivedCache()
 			w.discardPaths()
 			w.clearFrameCallbacks()
@@ -1783,6 +1786,7 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	w.notifyScroll(prev, f)
 	// Sizes the last build pass could not report before painting.
 	w.reportSizesTo(f.sizeWatch, true)
+	w.reconcileVisibility(f)
 	return st
 }
 
@@ -2658,6 +2662,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.cancelTasks(nil)
 	w.cancelContext()
 	w.closed = true
+	w.visStates = nil
 	w.resetPathDerivedCache()
 	w.discardPaths()
 	w.clearFrameCallbacks()

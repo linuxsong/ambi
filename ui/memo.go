@@ -260,7 +260,7 @@ func (b *builder) snapshotSkipEnv(deps skipDepFlags, dir LayoutDirection) skipEn
 		env.windowSize = b.w.windowLogicalSize()
 	}
 	if deps&skipDepWindowScale != 0 {
-		env.windowScale = b.scale
+		env.windowScale = windowScaleValue(b.scale)
 	}
 	if deps&skipDepTitleBarArea != 0 {
 		env.titleBarArea = b.w.titleBar.area()
@@ -288,7 +288,7 @@ func (b *builder) skipEnvMatches(env *skipEnvSnapshot, dir LayoutDirection) bool
 	if env.deps&skipDepWindowSize != 0 && env.windowSize != w.windowLogicalSize() {
 		return false
 	}
-	if env.deps&skipDepWindowScale != 0 && env.windowScale != b.scale {
+	if env.deps&skipDepWindowScale != 0 && env.windowScale != windowScaleValue(b.scale) {
 		return false
 	}
 	if env.deps&skipDepTitleBarArea != 0 && env.titleBarArea != w.titleBar.area() {

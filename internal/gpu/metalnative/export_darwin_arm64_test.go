@@ -4,7 +4,9 @@ package metalnative
 
 import (
 	"crypto/sha256"
+	"reflect"
 	"runtime"
+	"structs"
 	"testing"
 	"unsafe"
 
@@ -111,6 +113,37 @@ func TestMetalABISizesAndConversions(t *testing.T) {
 	}
 	if got := unsafe.Sizeof(mtlClearColor{}); got != 32 {
 		t.Fatalf("sizeof(mtlClearColor) = %d, want 32", got)
+	}
+	if off := unsafe.Offsetof(mtlRegion{}.Size); off != 24 {
+		t.Fatalf("offsetof(mtlRegion.Size) = %d, want 24", off)
+	}
+	if off := unsafe.Offsetof(mtlScissorRect{}.Height); off != 24 {
+		t.Fatalf("offsetof(mtlScissorRect.Height) = %d, want 24", off)
+	}
+	if off := unsafe.Offsetof(mtlClearColor{}.Alpha); off != 24 {
+		t.Fatalf("offsetof(mtlClearColor.Alpha) = %d, want 24", off)
+	}
+
+	hostLayoutType := reflect.TypeFor[structs.HostLayout]()
+	for _, ty := range []reflect.Type{
+		reflect.TypeFor[completionBlockDescriptor](),
+		reflect.TypeFor[completionBlockLiteral](),
+		reflect.TypeFor[mtlOrigin](),
+		reflect.TypeFor[mtlSize](),
+		reflect.TypeFor[mtlRegion](),
+		reflect.TypeFor[mtlScissorRect](),
+		reflect.TypeFor[mtlClearColor](),
+	} {
+		hasHostLayout := false
+		for f := range ty.Fields() {
+			if f.Type == hostLayoutType {
+				hasHostLayout = true
+				break
+			}
+		}
+		if !hasHostLayout {
+			t.Fatalf("C ABI struct %s is missing structs.HostLayout", ty.Name())
+		}
 	}
 
 	// Verify channel write mask bit transposition between WebGPU and Metal.
@@ -274,5 +307,93 @@ func TestEncoderTouchInlineCapAndSlowPath(t *testing.T) {
 	enc.touch(&seqs[inlineCap+1])
 	if len(enc.touched) != inlineCap+2 || len(enc.touchedSet) != inlineCap+2 {
 		t.Fatalf("after slow-path dedup+append: len=%d setLen=%d, want %d", len(enc.touched), len(enc.touchedSet), inlineCap+2)
+	}
+}
+
+func TestSlotCompletionFaultDeviceLostMapping(t *testing.T) {
+	cases := []struct {
+		name      string
+		slot      inFlightSlot
+		wantFail  bool
+		wantStage webgpu.Stage
+	}{
+		{
+			name:     "CompletedHealthy",
+			slot:     inFlightSlot{status: mtlCommandBufferStatusCompleted},
+			wantFail: false,
+		},
+		{
+			name:      "AccessRevokedNative",
+			slot:      inFlightSlot{status: mtlCommandBufferStatusError, errCode: int64(mtlCommandBufferErrorAccessRevoked), errDesc: "access revoked"},
+			wantFail:  true,
+			wantStage: webgpu.StageDeviceLost,
+		},
+		{
+			name:      "AccessRevokedInjected",
+			slot:      inFlightSlot{status: mtlCommandBufferStatusCompleted, hasTestErr: true, errCode: int64(mtlCommandBufferErrorAccessRevoked)},
+			wantFail:  true,
+			wantStage: webgpu.StageDeviceLost,
+		},
+		{
+			name:      "DeviceRemovedNative",
+			slot:      inFlightSlot{status: mtlCommandBufferStatusError, errCode: int64(mtlCommandBufferErrorDeviceRemoved), errDesc: "device removed"},
+			wantFail:  true,
+			wantStage: webgpu.StageDeviceLost,
+		},
+		{
+			name:      "DeviceRemovedInjected",
+			slot:      inFlightSlot{status: mtlCommandBufferStatusCompleted, hasTestErr: true, errCode: int64(mtlCommandBufferErrorDeviceRemoved)},
+			wantFail:  true,
+			wantStage: webgpu.StageDeviceLost,
+		},
+		{
+			name:      "InternalNativeEmptyDescFallback",
+			slot:      inFlightSlot{status: mtlCommandBufferStatusError, errCode: 1},
+			wantFail:  true,
+			wantStage: webgpu.StageDevice,
+		},
+		{
+			name:      "TimeoutNative",
+			slot:      inFlightSlot{status: mtlCommandBufferStatusError, errCode: 2, errDesc: "timeout"},
+			wantFail:  true,
+			wantStage: webgpu.StageDevice,
+		},
+		{
+			name:      "PageFaultNative",
+			slot:      inFlightSlot{status: mtlCommandBufferStatusError, errCode: 3, errDesc: "page fault"},
+			wantFail:  true,
+			wantStage: webgpu.StageDevice,
+		},
+		{
+			name:      "NotPermittedNative",
+			slot:      inFlightSlot{status: mtlCommandBufferStatusError, errCode: 7, errDesc: "not permitted"},
+			wantFail:  true,
+			wantStage: webgpu.StageDevice,
+		},
+		{
+			name:      "OutOfMemoryInjected",
+			slot:      inFlightSlot{status: mtlCommandBufferStatusCompleted, hasTestErr: true, errCode: 8},
+			wantFail:  true,
+			wantStage: webgpu.StageDevice,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := tc.slot
+			cf, failed := slotCompletionFault(&s)
+			if failed != tc.wantFail {
+				t.Fatalf("slotCompletionFault(%+v) failed=%v, want %v", tc.slot, failed, tc.wantFail)
+			}
+			if !tc.wantFail {
+				return
+			}
+			if cf.stage != tc.wantStage {
+				t.Fatalf("slotCompletionFault(%+v) stage=%v, want %v", tc.slot, cf.stage, tc.wantStage)
+			}
+			if cf.errCode != tc.slot.errCode || cf.errDesc == "" {
+				t.Fatalf("slotCompletionFault(%+v) = %+v, want code=%d non-empty desc", tc.slot, cf, tc.slot.errCode)
+			}
+		})
 	}
 }

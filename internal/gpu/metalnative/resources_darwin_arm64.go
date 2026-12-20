@@ -51,14 +51,14 @@ func (d *Device) CreateBuffer(desc webgpu.BufferDescriptor) webgpu.Buffer {
 	if desc.Usage&(webgpu.BufferUsageMapRead|webgpu.BufferUsageCopyDestination) != 0 {
 		opts = mtlResourceStorageModeShared
 	}
-	mtlBuf := d.rt.msgID2U64(d.device, d.rt.selNewBufferWithLengthOptions, allocSize, opts)
+	mtlBuf := d.rt.newBufferWithLength(d.device, allocSize, opts)
 	if mtlBuf == 0 {
 		d.recordFault(webgpu.StageDevice, fmt.Errorf("metal: newBufferWithLength(%d) returned nil", allocSize))
 		return 0
 	}
 	b := &bufferRes{mtlBuf: mtlBuf, size: desc.Size, usage: desc.Usage}
 	if opts == mtlResourceStorageModeShared {
-		b.contents = d.rt.msgPtr(mtlBuf, d.rt.selContents)
+		b.contents = d.rt.bufferContents(mtlBuf)
 		if b.contents == nil {
 			d.rt.release(mtlBuf)
 			d.recordFault(webgpu.StageDevice, fmt.Errorf("metal: shared buffer contents() returned nil (size=%d)", allocSize))
@@ -106,8 +106,7 @@ func (d *Device) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
 
 	var mtlTex uintptr
 	d.rt.withAutoreleasePool(func() {
-		td := d.rt.msgIDTexDesc2D(d.rt.clsMTLTextureDescriptor, d.rt.selTex2DDescWithFmtWHMip,
-			mtlFmt, uint64(desc.Size.Width), uint64(desc.Size.Height), false)
+		td := d.rt.newTexture2DDescriptor(mtlFmt, uint64(desc.Size.Width), uint64(desc.Size.Height))
 		if td == 0 {
 			return
 		}
@@ -191,7 +190,7 @@ func (d *Device) CreateShaderModule(desc webgpu.ShaderModuleDescriptor) webgpu.S
 		}
 		defer d.rt.release(nsSrc)
 		var nsErr uintptr
-		mtlLib = d.rt.msgID2PtrOutErr(d.device, d.rt.selNewLibraryWithSourceOptErr, nsSrc, 0, &nsErr)
+		mtlLib = d.rt.newLibraryWithSource(d.device, nsSrc, &nsErr)
 		if mtlLib == 0 && nsErr != 0 {
 			compileErr = d.rt.nsErrorString(nsErr)
 		}
@@ -488,7 +487,7 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 		ca0 := d.rt.msgIDU64(d.rt.msgID(rpd, d.rt.selColorAttachments), d.rt.selObjectAtSubscript, 0)
 		d.rt.msgVoidU64(ca0, d.rt.selSetPixelFormat, mtlFmt)
 		d.rt.msgVoidU64(ca0, d.rt.selSetWriteMask, toMetalColorWriteMask(desc.WriteMask))
-		d.rt.msgVoidBool(ca0, d.rt.selSetBlendingEnabled, true)
+		d.rt.enableBlending(ca0)
 		d.rt.msgVoidU64(ca0, d.rt.selSetRgbBlendOperation, mtlBlendOperationAdd)
 		d.rt.msgVoidU64(ca0, d.rt.selSetAlphaBlendOperation, mtlBlendOperationAdd)
 		d.rt.msgVoidU64(ca0, d.rt.selSetSourceRGBBlendFactor, srcRGB)
@@ -497,7 +496,7 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 		d.rt.msgVoidU64(ca0, d.rt.selSetDestinationAlphaBlendFactor, mtlBlendFactorOneMinusSourceAlpha)
 
 		var nsErr uintptr
-		mtlPipe = d.rt.msgIDPtrOutErr(d.device, d.rt.selNewRenderPipelineWithDescEr, rpd, &nsErr)
+		mtlPipe = d.rt.newRenderPipelineState(d.device, rpd, &nsErr)
 		if mtlPipe == 0 && nsErr != 0 {
 			pipeErr = d.rt.nsErrorString(nsErr)
 		}

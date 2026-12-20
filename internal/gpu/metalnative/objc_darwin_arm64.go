@@ -58,6 +58,7 @@ const (
 
 	mtlCommandBufferStatusCompleted    uint64 = 4
 	mtlCommandBufferStatusError        uint64 = 5
+	mtlCommandBufferErrorAccessRevoked uint64 = 4
 	mtlCommandBufferErrorDeviceRemoved uint64 = 11
 
 	mtlGPUFamilyApple3 uint64 = 1003
@@ -88,60 +89,50 @@ type completionBlockLiteral struct {
 }
 
 type (
-	mtlOrigin struct{ X, Y, Z uint64 }
-	mtlSize   struct{ Width, Height, Depth uint64 }
+	mtlOrigin struct {
+		_       structs.HostLayout
+		X, Y, Z uint64
+	}
+	mtlSize struct {
+		_                    structs.HostLayout
+		Width, Height, Depth uint64
+	}
 	mtlRegion struct {
+		_      structs.HostLayout
 		Origin mtlOrigin
 		Size   mtlSize
 	}
-	mtlScissorRect struct{ X, Y, Width, Height uint64 }
-	mtlClearColor  struct{ Red, Green, Blue, Alpha float64 }
+	mtlScissorRect struct {
+		_                   structs.HostLayout
+		X, Y, Width, Height uint64
+	}
+	mtlClearColor struct {
+		_                       structs.HostLayout
+		Red, Green, Blue, Alpha float64
+	}
 )
 
 type mtlRuntime struct {
-	selRegisterName         func(name string) uintptr
-	objcGetClass            func(name string) uintptr
-	objcAutoreleasePoolPush func() uintptr
-	objcAutoreleasePoolPop  func(pool uintptr)
-	mtlCopyAllDevices       func() uintptr
-	blockCopy               func(unsafe.Pointer) uintptr
-	blockRelease            func(uintptr)
-	cMalloc                 func(uintptr) unsafe.Pointer
-	blockStackISA           uintptr
-	completionInvoke        uintptr
-	completionDescPtr       uintptr
+	selRegisterName func(name string) uintptr
+	objcGetClass    func(name string) uintptr
 
-	// Typed zero-boxing objc_msgSend wrappers. Composite arguments >16 bytes
-	// (mtlOrigin, mtlSize, mtlRegion, mtlScissorRect) are passed by read-only
-	// pointer per the Darwin arm64 ABI to avoid stack-bundling misalignment.
-	msgID                func(obj, sel uintptr) uintptr
-	msgIDU64             func(obj, sel uintptr, a uint64) uintptr
-	msgIDPtr             func(obj, sel uintptr, a uintptr) uintptr
-	msgIDPtrOutErr       func(obj, sel uintptr, a uintptr, outErr *uintptr) uintptr
-	msgID2PtrOutErr      func(obj, sel uintptr, a, b uintptr, outErr *uintptr) uintptr
-	msgID2U64            func(obj, sel uintptr, a, b uint64) uintptr
-	msgIDBytesLenEnc     func(obj, sel uintptr, b unsafe.Pointer, n, enc uint64) uintptr
-	msgIDTexDesc2D       func(cls, sel uintptr, fmt, w, h uint64, mip bool) uintptr
-	msgVoid              func(obj, sel uintptr)
-	msgVoidU64           func(obj, sel uintptr, a uint64)
-	msgVoidBool          func(obj, sel uintptr, a bool)
-	msgVoidPtr           func(obj, sel uintptr, a uintptr)
-	msgVoidPtrU64        func(obj, sel uintptr, a uintptr, b uint64)
-	msgVoidPtrU64U64     func(obj, sel uintptr, a uintptr, b, c uint64)
-	msgVoidClearColor    func(obj, sel uintptr, c mtlClearColor)
-	msgVoidScissor       func(obj, sel uintptr, r *mtlScissorRect)
-	msgVoidReplaceRegion func(obj, sel uintptr, r *mtlRegion, level uint64, bytes unsafe.Pointer, bpr uint64)
-	msgVoidDrawInstanced func(obj, sel uintptr, prim, vStart, vCount, instCount, baseInst uint64)
-	msgVoidCopyTexToTex  func(obj, sel uintptr, src uintptr, sSlice, sLvl uint64, sOrig *mtlOrigin, sSize *mtlSize, dst uintptr, dSlice, dLvl uint64, dOrig *mtlOrigin)
-	msgVoidCopyTexToBuf  func(obj, sel uintptr, src uintptr, sSlice, sLvl uint64, sOrig *mtlOrigin, sSize *mtlSize, dst uintptr, dOff, dBPR, dBPI uint64)
-	msgU64               func(obj, sel uintptr) uint64
-	msgU64U64            func(obj, sel uintptr, a uint64) uint64
-	msgI64               func(obj, sel uintptr) int64
-	msgBool              func(obj, sel uintptr) bool
-	msgBoolPtr           func(obj, sel uintptr, a uintptr) bool
-	msgBoolU64           func(obj, sel uintptr, a uint64) bool
-	msgBoolBytesLenEnc   func(obj, sel uintptr, b unsafe.Pointer, n, enc uint64) bool
-	msgPtr               func(obj, sel uintptr) unsafe.Pointer
+	msgSend                uintptr
+	symAutoreleasePoolPush uintptr
+	symAutoreleasePoolPop  uintptr
+	symMTLCopyAllDevices   uintptr
+	symBlockCopy           uintptr
+	symBlockRelease        uintptr
+	symMalloc              uintptr
+	blockStackISA          uintptr
+	completionInvoke       uintptr
+	completionDescPtr      uintptr
+
+	// Floating-point HFA arguments (MTLClearColor = 4x float64) require
+	// RegisterFunc because purego.SyscallN cannot split integer and float regs.
+	msgVoidClearColor func(obj, sel uintptr, c mtlClearColor)
+
+	// Optional white-box test hook invoked on render encoder state bindings.
+	traceMsgSend func(sel uintptr)
 
 	clsNSString, clsMTLTextureDescriptor, clsMTLSamplerDescriptor          uintptr
 	clsMTLVertexDescriptor, clsMTLRenderPipelineDesc, clsMTLRenderPassDesc uintptr
@@ -223,6 +214,7 @@ func initMetalRuntime() {
 		mtlErr = fmt.Errorf("gpu: lookup objc_msgSend: %w", err)
 		return
 	}
+	mtlRT.msgSend = msgSendSym
 
 	for _, s := range []struct {
 		lib uintptr
@@ -231,12 +223,6 @@ func initMetalRuntime() {
 	}{
 		{libObjc, &mtlRT.selRegisterName, "sel_registerName"},
 		{libObjc, &mtlRT.objcGetClass, "objc_getClass"},
-		{libObjc, &mtlRT.objcAutoreleasePoolPush, "objc_autoreleasePoolPush"},
-		{libObjc, &mtlRT.objcAutoreleasePoolPop, "objc_autoreleasePoolPop"},
-		{libSystem, &mtlRT.blockCopy, "_Block_copy"},
-		{libSystem, &mtlRT.blockRelease, "_Block_release"},
-		{libSystem, &mtlRT.cMalloc, "malloc"},
-		{libMetal, &mtlRT.mtlCopyAllDevices, "MTLCopyAllDevices"},
 	} {
 		addr, derr := purego.Dlsym(s.lib, s.nm)
 		if derr != nil {
@@ -244,6 +230,26 @@ func initMetalRuntime() {
 			return
 		}
 		purego.RegisterFunc(s.fn, addr)
+	}
+
+	for _, s := range []struct {
+		lib uintptr
+		dst *uintptr
+		nm  string
+	}{
+		{libObjc, &mtlRT.symAutoreleasePoolPush, "objc_autoreleasePoolPush"},
+		{libObjc, &mtlRT.symAutoreleasePoolPop, "objc_autoreleasePoolPop"},
+		{libSystem, &mtlRT.symBlockCopy, "_Block_copy"},
+		{libSystem, &mtlRT.symBlockRelease, "_Block_release"},
+		{libSystem, &mtlRT.symMalloc, "malloc"},
+		{libMetal, &mtlRT.symMTLCopyAllDevices, "MTLCopyAllDevices"},
+	} {
+		addr, derr := purego.Dlsym(s.lib, s.nm)
+		if derr != nil {
+			mtlErr = fmt.Errorf("gpu: lookup %s: %w", s.nm, derr)
+			return
+		}
+		*s.dst = addr
 	}
 	sym, serr := purego.Dlsym(libSystem, "_NSConcreteStackBlock")
 	if serr != nil {
@@ -256,19 +262,7 @@ func initMetalRuntime() {
 		return
 	}
 
-	for _, fn := range []any{
-		&mtlRT.msgID, &mtlRT.msgIDU64, &mtlRT.msgIDPtr, &mtlRT.msgIDPtrOutErr, &mtlRT.msgID2PtrOutErr,
-		&mtlRT.msgID2U64, &mtlRT.msgIDBytesLenEnc, &mtlRT.msgIDTexDesc2D,
-		&mtlRT.msgVoid, &mtlRT.msgVoidU64, &mtlRT.msgVoidBool, &mtlRT.msgVoidPtr,
-		&mtlRT.msgVoidPtrU64, &mtlRT.msgVoidPtrU64U64, &mtlRT.msgVoidClearColor,
-		&mtlRT.msgVoidScissor, &mtlRT.msgVoidReplaceRegion, &mtlRT.msgVoidDrawInstanced,
-		&mtlRT.msgVoidCopyTexToTex, &mtlRT.msgVoidCopyTexToBuf,
-		&mtlRT.msgU64, &mtlRT.msgU64U64, &mtlRT.msgI64,
-		&mtlRT.msgBool, &mtlRT.msgBoolPtr, &mtlRT.msgBoolU64, &mtlRT.msgBoolBytesLenEnc,
-		&mtlRT.msgPtr,
-	} {
-		purego.RegisterFunc(fn, msgSendSym)
-	}
+	purego.RegisterFunc(&mtlRT.msgVoidClearColor, msgSendSym)
 
 	for _, c := range []struct {
 		dst *uintptr
@@ -378,31 +372,343 @@ func initMetalRuntime() {
 	}
 }
 
-func (rt *mtlRuntime) withAutoreleasePool(fn func()) {
+// objcCaller holds a reusable argument buffer for purego.SyscallN calls.
+// Because purego.SyscallN carries //go:uintptrescapes, passing inline variadic
+// arguments escapes the implicit backing array on every call; slicing a
+// heap-resident objcCaller avoids that per-call allocation.
+type objcCaller struct {
+	args [11]uintptr
+}
+
+var freeObjcCallers = sync.Pool{
+	New: func() any { return new(objcCaller) },
+}
+
+func acquireObjcCaller() *objcCaller {
+	if c, ok := freeObjcCallers.Get().(*objcCaller); ok && c != nil {
+		return c
+	}
+	return new(objcCaller)
+}
+
+func releaseObjcCaller(c *objcCaller) {
+	freeObjcCallers.Put(c)
+}
+
+func (c *objcCaller) call1(fn, a0 uintptr) uintptr {
+	c.args[0] = a0
+	r1, _, _ := purego.SyscallN(fn, c.args[:1]...)
+	return r1
+}
+
+func (c *objcCaller) call2(fn, a0, a1 uintptr) uintptr {
+	c.args[0], c.args[1] = a0, a1
+	r1, _, _ := purego.SyscallN(fn, c.args[:2]...)
+	return r1
+}
+
+func (c *objcCaller) call3(fn, a0, a1, a2 uintptr) uintptr {
+	c.args[0], c.args[1], c.args[2] = a0, a1, a2
+	r1, _, _ := purego.SyscallN(fn, c.args[:3]...)
+	return r1
+}
+
+func (c *objcCaller) call4(fn, a0, a1, a2, a3 uintptr) uintptr {
+	c.args[0], c.args[1], c.args[2], c.args[3] = a0, a1, a2, a3
+	r1, _, _ := purego.SyscallN(fn, c.args[:4]...)
+	return r1
+}
+
+func (c *objcCaller) call5(fn, a0, a1, a2, a3, a4 uintptr) uintptr {
+	c.args[0], c.args[1], c.args[2], c.args[3], c.args[4] = a0, a1, a2, a3, a4
+	r1, _, _ := purego.SyscallN(fn, c.args[:5]...)
+	return r1
+}
+
+func (c *objcCaller) call7(fn, a0, a1, a2, a3, a4, a5, a6 uintptr) uintptr {
+	c.args[0], c.args[1], c.args[2], c.args[3] = a0, a1, a2, a3
+	c.args[4], c.args[5], c.args[6] = a4, a5, a6
+	r1, _, _ := purego.SyscallN(fn, c.args[:7]...)
+	return r1
+}
+
+func (c *objcCaller) call11(fn, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10 uintptr) uintptr {
+	c.args[0], c.args[1], c.args[2], c.args[3] = a0, a1, a2, a3
+	c.args[4], c.args[5], c.args[6], c.args[7] = a4, a5, a6, a7
+	c.args[8], c.args[9], c.args[10] = a8, a9, a10
+	r1, _, _ := purego.SyscallN(fn, c.args[:11]...)
+	return r1
+}
+
+func (rt *mtlRuntime) pushAutoreleasePool() uintptr {
 	runtime.LockOSThread()
-	pool := rt.objcAutoreleasePoolPush()
-	defer func() {
-		rt.objcAutoreleasePoolPop(pool)
-		runtime.UnlockOSThread()
-	}()
+	pool, _, _ := purego.SyscallN(rt.symAutoreleasePoolPush)
+	return pool
+}
+
+func (rt *mtlRuntime) popAutoreleasePoolWith(c *objcCaller, pool uintptr) {
+	c.call1(rt.symAutoreleasePoolPop, pool)
+	runtime.UnlockOSThread()
+}
+
+func (rt *mtlRuntime) popAutoreleasePool(pool uintptr) {
+	c := acquireObjcCaller()
+	rt.popAutoreleasePoolWith(c, pool)
+	releaseObjcCaller(c)
+}
+
+func (rt *mtlRuntime) withAutoreleasePool(fn func()) {
+	pool := rt.pushAutoreleasePool()
+	defer rt.popAutoreleasePool(pool)
 	fn()
 }
 
+func (rt *mtlRuntime) copyAllDevices() uintptr {
+	if rt.symMTLCopyAllDevices == 0 {
+		return 0
+	}
+	r1, _, _ := purego.SyscallN(rt.symMTLCopyAllDevices)
+	return r1
+}
+
+func (rt *mtlRuntime) cMalloc(size uintptr) unsafe.Pointer {
+	c := acquireObjcCaller()
+	r1 := c.call1(rt.symMalloc, size)
+	releaseObjcCaller(c)
+	return *(*unsafe.Pointer)(unsafe.Pointer(&r1))
+}
+
+func (rt *mtlRuntime) msgIDWith(c *objcCaller, obj, sel uintptr) uintptr {
+	return c.call2(rt.msgSend, obj, sel)
+}
+
+func (rt *mtlRuntime) msgID(obj, sel uintptr) uintptr {
+	c := acquireObjcCaller()
+	r1 := c.call2(rt.msgSend, obj, sel)
+	releaseObjcCaller(c)
+	return r1
+}
+
+func (rt *mtlRuntime) msgIDU64With(c *objcCaller, obj, sel uintptr, a uint64) uintptr {
+	return c.call3(rt.msgSend, obj, sel, uintptr(a))
+}
+
+func (rt *mtlRuntime) msgIDU64(obj, sel uintptr, a uint64) uintptr {
+	c := acquireObjcCaller()
+	r1 := c.call3(rt.msgSend, obj, sel, uintptr(a))
+	releaseObjcCaller(c)
+	return r1
+}
+
+func (rt *mtlRuntime) msgIDPtrWith(c *objcCaller, obj, sel, a uintptr) uintptr {
+	return c.call3(rt.msgSend, obj, sel, a)
+}
+
+func (rt *mtlRuntime) msgIDPtr(obj, sel, a uintptr) uintptr {
+	c := acquireObjcCaller()
+	r1 := c.call3(rt.msgSend, obj, sel, a)
+	releaseObjcCaller(c)
+	return r1
+}
+
+func (rt *mtlRuntime) newBufferWithLength(dev uintptr, length, opts uint64) uintptr {
+	c := acquireObjcCaller()
+	r1 := c.call4(rt.msgSend, dev, rt.selNewBufferWithLengthOptions, uintptr(length), uintptr(opts))
+	releaseObjcCaller(c)
+	return r1
+}
+
+func (rt *mtlRuntime) bufferContents(buf uintptr) unsafe.Pointer {
+	c := acquireObjcCaller()
+	r1 := c.call2(rt.msgSend, buf, rt.selContents)
+	releaseObjcCaller(c)
+	return *(*unsafe.Pointer)(unsafe.Pointer(&r1))
+}
+
+func (rt *mtlRuntime) newTexture2DDescriptor(pixelFmt, w, h uint64) uintptr {
+	r1, _, _ := purego.SyscallN(rt.msgSend, rt.clsMTLTextureDescriptor, rt.selTex2DDescWithFmtWHMip,
+		uintptr(pixelFmt), uintptr(w), uintptr(h), 0)
+	return r1
+}
+
+func (rt *mtlRuntime) newLibraryWithSource(dev, nsSrc uintptr, outErr *uintptr) uintptr {
+	r1, _, _ := purego.SyscallN(rt.msgSend, dev, rt.selNewLibraryWithSourceOptErr, nsSrc, 0, uintptr(unsafe.Pointer(outErr)))
+	return r1
+}
+
+func (rt *mtlRuntime) newRenderPipelineState(dev, rpd uintptr, outErr *uintptr) uintptr {
+	r1, _, _ := purego.SyscallN(rt.msgSend, dev, rt.selNewRenderPipelineWithDescEr, rpd, uintptr(unsafe.Pointer(outErr)))
+	return r1
+}
+
+func (rt *mtlRuntime) msgVoidWith(c *objcCaller, obj, sel uintptr) {
+	c.call2(rt.msgSend, obj, sel)
+}
+
+func (rt *mtlRuntime) msgVoidU64With(c *objcCaller, obj, sel uintptr, a uint64) {
+	c.call3(rt.msgSend, obj, sel, uintptr(a))
+}
+
+func (rt *mtlRuntime) msgVoidU64(obj, sel uintptr, a uint64) {
+	c := acquireObjcCaller()
+	c.call3(rt.msgSend, obj, sel, uintptr(a))
+	releaseObjcCaller(c)
+}
+
+func (rt *mtlRuntime) enableBlending(colorAttachment uintptr) {
+	c := acquireObjcCaller()
+	c.call3(rt.msgSend, colorAttachment, rt.selSetBlendingEnabled, 1)
+	releaseObjcCaller(c)
+}
+
+func (rt *mtlRuntime) msgVoidPtrWith(c *objcCaller, obj, sel, a uintptr) {
+	c.call3(rt.msgSend, obj, sel, a)
+}
+
+func (rt *mtlRuntime) msgVoidPtr(obj, sel, a uintptr) {
+	c := acquireObjcCaller()
+	c.call3(rt.msgSend, obj, sel, a)
+	releaseObjcCaller(c)
+}
+
+func (rt *mtlRuntime) msgVoidPtrU64With(c *objcCaller, obj, sel, a uintptr, b uint64) {
+	if rt.traceMsgSend != nil {
+		rt.traceMsgSend(sel)
+	}
+	c.call4(rt.msgSend, obj, sel, a, uintptr(b))
+}
+
+func (rt *mtlRuntime) msgVoidPtrU64U64With(c *objcCaller, obj, sel, a uintptr, b, cVal uint64) {
+	if rt.traceMsgSend != nil {
+		rt.traceMsgSend(sel)
+	}
+	c.call5(rt.msgSend, obj, sel, a, uintptr(b), uintptr(cVal))
+}
+
+// Darwin arm64 passes composite structs >16 bytes (MTLScissorRect, MTLRegion,
+// MTLOrigin, MTLSize) indirectly via a read-only pointer in the argument slot.
+// Callers passing heap-resident scratch pointers must keep the owning object alive.
+func (rt *mtlRuntime) setScissorRectWith(c *objcCaller, enc uintptr, r *mtlScissorRect) {
+	if rt.traceMsgSend != nil {
+		rt.traceMsgSend(rt.selSetScissorRect)
+	}
+	c.call3(rt.msgSend, enc, rt.selSetScissorRect, uintptr(unsafe.Pointer(r)))
+	runtime.KeepAlive(r)
+}
+
+func (rt *mtlRuntime) replaceTextureRegion(tex uintptr, r *mtlRegion, bytes unsafe.Pointer, bpr uint64) {
+	_, _, _ = purego.SyscallN(rt.msgSend, tex, rt.selReplaceRegionMipBytesBPR,
+		uintptr(unsafe.Pointer(r)), 0, uintptr(bytes), uintptr(bpr))
+}
+
+func (rt *mtlRuntime) drawPrimitivesInstancedWith(c *objcCaller, enc uintptr, vStart, vCount, instCount, baseInst uint64) {
+	c.call7(rt.msgSend, enc, rt.selDrawPrimitivesInstanced,
+		uintptr(mtlPrimitiveTypeTriangle), uintptr(vStart), uintptr(vCount), uintptr(instCount), uintptr(baseInst))
+}
+
+func (rt *mtlRuntime) copyTextureToTextureWith(c *objcCaller, blit, src uintptr, sOrig *mtlOrigin, sSize *mtlSize, dst uintptr, dOrig *mtlOrigin) {
+	c.call11(rt.msgSend, blit, rt.selCopyFromTexToTex,
+		src, 0, 0, uintptr(unsafe.Pointer(sOrig)), uintptr(unsafe.Pointer(sSize)),
+		dst, 0, 0, uintptr(unsafe.Pointer(dOrig)))
+	runtime.KeepAlive(sOrig)
+	runtime.KeepAlive(sSize)
+	runtime.KeepAlive(dOrig)
+}
+
+func (rt *mtlRuntime) copyTextureToBufferWith(c *objcCaller, blit, src uintptr, sOrig *mtlOrigin, sSize *mtlSize, dst uintptr, dOff, dBPR uint64) {
+	c.call11(rt.msgSend, blit, rt.selCopyFromTexToBuf,
+		src, 0, 0, uintptr(unsafe.Pointer(sOrig)), uintptr(unsafe.Pointer(sSize)),
+		dst, uintptr(dOff), uintptr(dBPR), 0)
+	runtime.KeepAlive(sOrig)
+	runtime.KeepAlive(sSize)
+}
+
+func (rt *mtlRuntime) msgU64(obj, sel uintptr) uint64 {
+	c := acquireObjcCaller()
+	r1 := c.call2(rt.msgSend, obj, sel)
+	releaseObjcCaller(c)
+	return uint64(r1)
+}
+
+func (rt *mtlRuntime) errorCode(nsErr uintptr) int64 {
+	c := acquireObjcCaller()
+	r1 := c.call2(rt.msgSend, nsErr, rt.selCode)
+	releaseObjcCaller(c)
+	return int64(r1)
+}
+
+// ObjC BOOL on darwin/arm64 is an 8-bit value returned in the low byte of x0.
+func (rt *mtlRuntime) msgBool(obj, sel uintptr) bool {
+	c := acquireObjcCaller()
+	r1 := c.call2(rt.msgSend, obj, sel)
+	releaseObjcCaller(c)
+	return byte(r1) != 0
+}
+
+func (rt *mtlRuntime) msgBoolPtr(obj, sel, a uintptr) bool {
+	c := acquireObjcCaller()
+	r1 := c.call3(rt.msgSend, obj, sel, a)
+	releaseObjcCaller(c)
+	return byte(r1) != 0
+}
+
+func (rt *mtlRuntime) msgBoolU64(obj, sel uintptr, a uint64) bool {
+	c := acquireObjcCaller()
+	r1 := c.call3(rt.msgSend, obj, sel, uintptr(a))
+	releaseObjcCaller(c)
+	return byte(r1) != 0
+}
+
 func (rt *mtlRuntime) allocInit(cls uintptr) uintptr {
-	return rt.msgID(rt.msgID(cls, rt.selAlloc), rt.selInit)
+	c := acquireObjcCaller()
+	r1 := c.call2(rt.msgSend, c.call2(rt.msgSend, cls, rt.selAlloc), rt.selInit)
+	releaseObjcCaller(c)
+	return r1
+}
+
+func (rt *mtlRuntime) retainWith(c *objcCaller, obj uintptr) uintptr {
+	if obj == 0 {
+		return 0
+	}
+	return c.call2(rt.msgSend, obj, rt.selRetain)
 }
 
 func (rt *mtlRuntime) retain(obj uintptr) uintptr {
 	if obj == 0 {
 		return 0
 	}
-	return rt.msgID(obj, rt.selRetain)
+	c := acquireObjcCaller()
+	r1 := c.call2(rt.msgSend, obj, rt.selRetain)
+	releaseObjcCaller(c)
+	return r1
+}
+
+func (rt *mtlRuntime) releaseWith(c *objcCaller, obj uintptr) {
+	if obj != 0 {
+		c.call2(rt.msgSend, obj, rt.selRelease)
+	}
 }
 
 func (rt *mtlRuntime) release(obj uintptr) {
-	if obj != 0 {
-		rt.msgVoid(obj, rt.selRelease)
+	if obj == 0 {
+		return
 	}
+	c := acquireObjcCaller()
+	c.call2(rt.msgSend, obj, rt.selRelease)
+	releaseObjcCaller(c)
+}
+
+func (rt *mtlRuntime) releaseBatch(objs []uintptr) {
+	if len(objs) == 0 {
+		return
+	}
+	c := acquireObjcCaller()
+	for _, obj := range objs {
+		if obj != 0 {
+			c.call2(rt.msgSend, obj, rt.selRelease)
+		}
+	}
+	releaseObjcCaller(c)
 }
 
 func (rt *mtlRuntime) newNSString(s string) uintptr {
@@ -410,7 +716,8 @@ func (rt *mtlRuntime) newNSString(s string) uintptr {
 	if len(s) == 0 {
 		return rt.msgID(alloc, rt.selInit)
 	}
-	ns := rt.msgIDBytesLenEnc(alloc, rt.selInitWithBytesLenEnc, unsafe.Pointer(unsafe.StringData(s)), uint64(len(s)), nsUTF8StringEncoding)
+	ns, _, _ := purego.SyscallN(rt.msgSend, alloc, rt.selInitWithBytesLenEnc,
+		uintptr(unsafe.Pointer(unsafe.StringData(s))), uintptr(len(s)), uintptr(nsUTF8StringEncoding))
 	runtime.KeepAlive(s)
 	return ns
 }
@@ -419,14 +726,15 @@ func (rt *mtlRuntime) nsStringToGo(ns uintptr) string {
 	if ns == 0 {
 		return ""
 	}
-	n := rt.msgU64U64(ns, rt.selLengthOfBytesUsingEnc, nsUTF8StringEncoding)
+	n, _, _ := purego.SyscallN(rt.msgSend, ns, rt.selLengthOfBytesUsingEnc, uintptr(nsUTF8StringEncoding))
 	if n == 0 {
 		return ""
 	}
 	buf := make([]byte, n+1)
-	ok := rt.msgBoolBytesLenEnc(ns, rt.selGetCStringMaxLenEnc, unsafe.Pointer(unsafe.SliceData(buf)), n+1, nsUTF8StringEncoding)
+	ok, _, _ := purego.SyscallN(rt.msgSend, ns, rt.selGetCStringMaxLenEnc,
+		uintptr(unsafe.Pointer(unsafe.SliceData(buf))), n+1, uintptr(nsUTF8StringEncoding))
 	runtime.KeepAlive(buf)
-	if !ok {
+	if byte(ok) == 0 {
 		return ""
 	}
 	return string(buf[:n])
@@ -458,11 +766,11 @@ func initCompletionBlockTemplate(rt *mtlRuntime) error {
 	return nil
 }
 
-func (rt *mtlRuntime) attachCompletionHandler(cb uintptr, devID, epoch, seq uint64) bool {
-	if cb == 0 || rt.blockCopy == nil || rt.selAddCompletedHandler == 0 {
+func (rt *mtlRuntime) attachCompletionHandlerWith(c *objcCaller, cb uintptr, lit *completionBlockLiteral, devID, epoch, seq uint64) bool {
+	if cb == 0 || lit == nil || rt.symBlockCopy == 0 || rt.symBlockRelease == 0 || rt.selAddCompletedHandler == 0 {
 		return false
 	}
-	lit := completionBlockLiteral{
+	*lit = completionBlockLiteral{
 		isa:        rt.blockStackISA,
 		flags:      objcBlockHasSignature | objcBlockHasExtendedLayout,
 		invoke:     rt.completionInvoke,
@@ -471,23 +779,23 @@ func (rt *mtlRuntime) attachCompletionHandler(cb uintptr, devID, epoch, seq uint
 		epoch:      epoch,
 		seq:        seq,
 	}
-	copied := rt.blockCopy(unsafe.Pointer(&lit))
-	runtime.KeepAlive(&lit)
+	copied := c.call1(rt.symBlockCopy, uintptr(unsafe.Pointer(lit)))
+	runtime.KeepAlive(lit)
 	if copied == 0 {
 		return false
 	}
-	rt.msgVoidPtr(cb, rt.selAddCompletedHandler, copied)
-	rt.blockRelease(copied)
+	c.call3(rt.msgSend, cb, rt.selAddCompletedHandler, copied)
+	c.call1(rt.symBlockRelease, copied)
 	return true
 }
 
 func (rt *mtlRuntime) extractCmdBufferError(cb uintptr) (errCode int64, errDesc string) {
-	rt.withAutoreleasePool(func() {
-		if nsErr := rt.msgID(cb, rt.selError); nsErr != 0 {
-			errCode = rt.msgI64(nsErr, rt.selCode)
-			errDesc = rt.nsErrorString(nsErr)
-		}
-	})
+	pool := rt.pushAutoreleasePool()
+	defer rt.popAutoreleasePool(pool)
+	if nsErr := rt.msgID(cb, rt.selError); nsErr != 0 {
+		errCode = rt.errorCode(nsErr)
+		errDesc = rt.nsErrorString(nsErr)
+	}
 	return errCode, errDesc
 }
 

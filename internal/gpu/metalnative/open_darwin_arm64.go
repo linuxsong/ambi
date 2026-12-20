@@ -23,7 +23,7 @@ func Available() bool {
 	}
 	var count uint64
 	rt.withAutoreleasePool(func() {
-		if devs := rt.mtlCopyAllDevices(); devs != 0 {
+		if devs := rt.copyAllDevices(); devs != 0 {
 			count = rt.msgU64(devs, rt.selCount)
 			rt.release(devs)
 		}
@@ -76,7 +76,7 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 	}
 	var candidates []candidate
 	rt.withAutoreleasePool(func() {
-		devs := rt.mtlCopyAllDevices()
+		devs := rt.copyAllDevices()
 		if devs == 0 {
 			return
 		}

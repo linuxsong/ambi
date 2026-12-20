@@ -83,20 +83,44 @@ func (d *Device) validateTexLayoutLocked(op string, bpp uint64, size webgpu.Exte
 	return bpr, true
 }
 
-func (d *Device) runBlitLocked(enc *encoderRes, fn func(blit uintptr)) {
-	var failed bool
-	d.rt.withAutoreleasePool(func() {
-		blit := d.rt.msgID(enc.mtlCmdBuf, d.rt.selBlitCommandEncoder)
-		if blit == 0 {
-			failed = true
-			return
-		}
-		fn(blit)
-		d.rt.msgVoid(blit, d.rt.selEndEncoding)
-	})
-	if failed {
+func (d *Device) beginBlitLocked(enc *encoderRes) (blit, pool uintptr, ok bool) {
+	c := &d.abiScratch.caller
+	pool = d.rt.pushAutoreleasePool()
+	blit = d.rt.msgIDWith(c, enc.mtlCmdBuf, d.rt.selBlitCommandEncoder)
+	if blit == 0 {
+		d.rt.popAutoreleasePoolWith(c, pool)
 		d.recordFault(webgpu.StageDevice, errors.New("metal: blitCommandEncoder returned nil"))
+		return 0, 0, false
 	}
+	return blit, pool, true
+}
+
+func (d *Device) endBlitLocked(blit, pool uintptr) {
+	c := &d.abiScratch.caller
+	d.rt.msgVoidWith(c, blit, d.rt.selEndEncoding)
+	d.rt.popAutoreleasePoolWith(c, pool)
+}
+
+func (d *Device) createRenderCommandEncoderLocked(cmdBuf, colorTex uintptr, clearColor webgpu.Color) uintptr {
+	c := &d.abiScratch.caller
+	pool := d.rt.pushAutoreleasePool()
+	defer d.rt.popAutoreleasePoolWith(c, pool)
+	rpd := d.rt.msgIDWith(c, d.rt.clsMTLRenderPassDesc, d.rt.selRenderPassDescriptor)
+	if rpd == 0 {
+		return 0
+	}
+	ca0 := d.rt.msgIDU64With(c, d.rt.msgIDWith(c, rpd, d.rt.selColorAttachments), d.rt.selObjectAtSubscript, 0)
+	d.rt.msgVoidPtrWith(c, ca0, d.rt.selSetTexture, colorTex)
+	d.rt.msgVoidU64With(c, ca0, d.rt.selSetLoadAction, mtlLoadActionClear)
+	d.rt.msgVoidU64With(c, ca0, d.rt.selSetStoreAction, mtlStoreActionStore)
+	d.rt.msgVoidClearColor(ca0, d.rt.selSetClearColor, mtlClearColor{
+		Red: clearColor.Red, Green: clearColor.Green, Blue: clearColor.Blue, Alpha: clearColor.Alpha,
+	})
+	mtlEnc := d.rt.msgIDPtrWith(c, cmdBuf, d.rt.selRenderCommandEncoderWithDesc, rpd)
+	if mtlEnc != 0 {
+		d.rt.retainWith(c, mtlEnc)
+	}
+	return mtlEnc
 }
 
 // waitSeqHealthyLocked enforces acquire-ordered validation after ensuring seq
@@ -204,25 +228,23 @@ func (d *Device) WriteTexture(destination webgpu.TextureCopy, data []byte, layou
 	}
 	rowBytes := uint64(size.Width) * tex.bpp
 	if size.Height == 1 || bpr%tex.bpp != 0 {
-		region := mtlRegion{
+		d.abiScratch.region = mtlRegion{
 			Origin: mtlOrigin{X: uint64(destination.Origin.X)},
 			Size:   mtlSize{Width: uint64(size.Width), Height: 1, Depth: 1},
 		}
 		for y := uint64(0); y < uint64(size.Height); y++ {
-			region.Origin.Y = uint64(destination.Origin.Y) + y
+			d.abiScratch.region.Origin.Y = uint64(destination.Origin.Y) + y
 			rowStart := layout.Offset + y*bpr
-			d.rt.msgVoidReplaceRegion(tex.mtlTex, d.rt.selReplaceRegionMipBytesBPR, &region, 0, unsafe.Pointer(unsafe.SliceData(data[rowStart:])), rowBytes)
+			d.rt.replaceTextureRegion(tex.mtlTex, &d.abiScratch.region, unsafe.Pointer(unsafe.SliceData(data[rowStart:])), rowBytes)
 		}
-		runtime.KeepAlive(&region)
 		runtime.KeepAlive(data)
 		return
 	}
-	region := mtlRegion{
+	d.abiScratch.region = mtlRegion{
 		Origin: mtlOrigin{X: uint64(destination.Origin.X), Y: uint64(destination.Origin.Y)},
 		Size:   mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1},
 	}
-	d.rt.msgVoidReplaceRegion(tex.mtlTex, d.rt.selReplaceRegionMipBytesBPR, &region, 0, unsafe.Pointer(unsafe.SliceData(data[layout.Offset:])), bpr)
-	runtime.KeepAlive(&region)
+	d.rt.replaceTextureRegion(tex.mtlTex, &d.abiScratch.region, unsafe.Pointer(unsafe.SliceData(data[layout.Offset:])), bpr)
 	runtime.KeepAlive(data)
 }
 
@@ -232,15 +254,16 @@ func (d *Device) CreateCommandEncoder() webgpu.CommandEncoder {
 	if d.unusableLocked() {
 		return 0
 	}
-	var cb uintptr
-	d.rt.withAutoreleasePool(func() {
-		// Shutdown cleanup drops Go-side deferred handles immediately on Close;
-		// GPU safety relies on default retained-references commandBuffer (never
-		// switch to commandBufferWithUnretainedReferences).
-		if cb = d.rt.msgID(d.queue, d.rt.selCommandBuffer); cb != 0 {
-			d.rt.retain(cb)
-		}
-	})
+	c := &d.abiScratch.caller
+	pool := d.rt.pushAutoreleasePool()
+	// Shutdown cleanup drops Go-side deferred handles immediately on Close;
+	// GPU safety relies on default retained-references commandBuffer (never
+	// switch to commandBufferWithUnretainedReferences).
+	cb := d.rt.msgIDWith(c, d.queue, d.rt.selCommandBuffer)
+	if cb != 0 {
+		d.rt.retainWith(c, cb)
+	}
+	d.rt.popAutoreleasePoolWith(c, pool)
 	if cb == 0 {
 		d.recordFault(webgpu.StageDevice, errors.New("metal: queue.commandBuffer returned nil"))
 		return 0
@@ -296,16 +319,15 @@ func (d *Device) CopyTextureToTexture(encoder webgpu.CommandEncoder, source, des
 
 	enc.touch(&srcTex.lastSubmitSeq)
 	enc.touch(&dstTex.lastSubmitSeq)
-	d.runBlitLocked(enc, func(blit uintptr) {
-		sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y)}
-		sSize := mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1}
-		dOrig := mtlOrigin{X: uint64(destination.Origin.X), Y: uint64(destination.Origin.Y)}
-		d.rt.msgVoidCopyTexToTex(blit, d.rt.selCopyFromTexToTex,
-			srcTex.mtlTex, 0, 0, &sOrig, &sSize, dstTex.mtlTex, 0, 0, &dOrig)
-		runtime.KeepAlive(&sOrig)
-		runtime.KeepAlive(&sSize)
-		runtime.KeepAlive(&dOrig)
-	})
+	blit, pool, ok := d.beginBlitLocked(enc)
+	if !ok {
+		return
+	}
+	d.abiScratch.srcOrig = mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y)}
+	d.abiScratch.srcSize = mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1}
+	d.abiScratch.dstOrig = mtlOrigin{X: uint64(destination.Origin.X), Y: uint64(destination.Origin.Y)}
+	d.rt.copyTextureToTextureWith(&d.abiScratch.caller, blit, srcTex.mtlTex, &d.abiScratch.srcOrig, &d.abiScratch.srcSize, dstTex.mtlTex, &d.abiScratch.dstOrig)
+	d.endBlitLocked(blit, pool)
 }
 
 func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgpu.TextureCopy, destination webgpu.BufferCopy, size webgpu.Extent3D) {
@@ -362,26 +384,25 @@ func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgp
 	const metalMaxBlitBytesPerRowPixels = 32768
 	rowBytes := uint64(size.Width) * srcTex.bpp
 	maxBlitBPR := metalMaxBlitBytesPerRowPixels * srcTex.bpp
-	d.runBlitLocked(enc, func(blit uintptr) {
-		if size.Height == 1 || bpr > maxBlitBPR {
-			sOrig := mtlOrigin{X: uint64(source.Origin.X)}
-			sSize := mtlSize{Width: uint64(size.Width), Height: 1, Depth: 1}
-			for y := uint64(0); y < uint64(size.Height); y++ {
-				sOrig.Y = uint64(source.Origin.Y) + y
-				d.rt.msgVoidCopyTexToBuf(blit, d.rt.selCopyFromTexToBuf,
-					srcTex.mtlTex, 0, 0, &sOrig, &sSize, dstBuf.mtlBuf, destination.Layout.Offset+y*bpr, rowBytes, 0)
-			}
-			runtime.KeepAlive(&sOrig)
-			runtime.KeepAlive(&sSize)
-			return
+	blit, pool, ok := d.beginBlitLocked(enc)
+	if !ok {
+		return
+	}
+	defer d.endBlitLocked(blit, pool)
+	if size.Height == 1 || bpr > maxBlitBPR {
+		d.abiScratch.srcOrig = mtlOrigin{X: uint64(source.Origin.X)}
+		d.abiScratch.srcSize = mtlSize{Width: uint64(size.Width), Height: 1, Depth: 1}
+		for y := uint64(0); y < uint64(size.Height); y++ {
+			d.abiScratch.srcOrig.Y = uint64(source.Origin.Y) + y
+			d.rt.copyTextureToBufferWith(&d.abiScratch.caller, blit, srcTex.mtlTex, &d.abiScratch.srcOrig, &d.abiScratch.srcSize,
+				dstBuf.mtlBuf, destination.Layout.Offset+y*bpr, rowBytes)
 		}
-		sOrig := mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y)}
-		sSize := mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1}
-		d.rt.msgVoidCopyTexToBuf(blit, d.rt.selCopyFromTexToBuf,
-			srcTex.mtlTex, 0, 0, &sOrig, &sSize, dstBuf.mtlBuf, destination.Layout.Offset, bpr, 0)
-		runtime.KeepAlive(&sOrig)
-		runtime.KeepAlive(&sSize)
-	})
+		return
+	}
+	d.abiScratch.srcOrig = mtlOrigin{X: uint64(source.Origin.X), Y: uint64(source.Origin.Y)}
+	d.abiScratch.srcSize = mtlSize{Width: uint64(size.Width), Height: uint64(size.Height), Depth: 1}
+	d.rt.copyTextureToBufferWith(&d.abiScratch.caller, blit, srcTex.mtlTex, &d.abiScratch.srcOrig, &d.abiScratch.srcSize,
+		dstBuf.mtlBuf, destination.Layout.Offset, bpr)
 }
 
 func (d *Device) BeginRenderPass(encoder webgpu.CommandEncoder, pass webgpu.RenderPassDescriptor) webgpu.RenderPassEncoder {
@@ -407,22 +428,7 @@ func (d *Device) BeginRenderPass(encoder webgpu.CommandEncoder, pass webgpu.Rend
 		return 0
 	}
 
-	var mtlEnc uintptr
-	d.rt.withAutoreleasePool(func() {
-		rpd := d.rt.msgID(d.rt.clsMTLRenderPassDesc, d.rt.selRenderPassDescriptor)
-		if rpd == 0 {
-			return
-		}
-		ca0 := d.rt.msgIDU64(d.rt.msgID(rpd, d.rt.selColorAttachments), d.rt.selObjectAtSubscript, 0)
-		d.rt.msgVoidPtr(ca0, d.rt.selSetTexture, tv.mtlTex)
-		d.rt.msgVoidU64(ca0, d.rt.selSetLoadAction, mtlLoadActionClear)
-		d.rt.msgVoidU64(ca0, d.rt.selSetStoreAction, mtlStoreActionStore)
-		cv := pass.ColorAttachment.ClearValue
-		d.rt.msgVoidClearColor(ca0, d.rt.selSetClearColor, mtlClearColor{cv.Red, cv.Green, cv.Blue, cv.Alpha})
-		if mtlEnc = d.rt.msgIDPtr(enc.mtlCmdBuf, d.rt.selRenderCommandEncoderWithDesc, rpd); mtlEnc != 0 {
-			d.rt.retain(mtlEnc)
-		}
-	})
+	mtlEnc := d.createRenderCommandEncoderLocked(enc.mtlCmdBuf, tv.mtlTex, pass.ColorAttachment.ClearValue)
 	if mtlEnc == 0 {
 		d.recordFault(webgpu.StageDevice, errors.New("metal: renderCommandEncoderWithDescriptor returned nil"))
 		return 0
@@ -456,7 +462,7 @@ func (d *Device) SetPipeline(pass webgpu.RenderPassEncoder, pipeline webgpu.Rend
 		d.failValidation("SetPipeline format %d does not match render target format %d", p.colorFormat, rp.rtFormat)
 		return
 	}
-	rp.setPipelineLocked(d.rt, p)
+	rp.setPipelineLocked(d.rt, &d.abiScratch.caller, p)
 	rp.enc.touch(&p.lastSubmitSeq)
 }
 
@@ -478,7 +484,7 @@ func (d *Device) SetBindGroup(pass webgpu.RenderPassEncoder, index uint32, group
 		d.failValidation("SetBindGroup index %d out of range", index)
 		return
 	}
-	rp.setBindGroupLocked(d.rt, index, bg)
+	rp.setBindGroupLocked(d.rt, &d.abiScratch.caller, index, bg)
 	rp.enc.touch(&bg.lastSubmitSeq)
 	for i := range bg.entries {
 		rp.enc.touch(bg.entries[i].seqPtr)
@@ -519,7 +525,7 @@ func (d *Device) SetVertexBuffer(pass webgpu.RenderPassEncoder, slot uint32, buf
 	if !ok {
 		return
 	}
-	rp.setVertexBufferLocked(d.rt, buf, offset, boundSize)
+	rp.setVertexBufferLocked(d.rt, &d.abiScratch.caller, buf, offset, boundSize)
 	rp.enc.touch(&buf.lastSubmitSeq)
 }
 
@@ -602,10 +608,11 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 		return
 	}
 
+	c := &d.abiScratch.caller
 	prevPipe := rp.appliedPipe
 	pipeChanged := prevPipe != p
 	if pipeChanged {
-		d.rt.msgVoidPtr(rp.mtlEnc, d.rt.selSetRenderPipelineState, rp.boundPipeObj)
+		d.rt.msgVoidPtrWith(c, rp.mtlEnc, d.rt.selSetRenderPipelineState, rp.boundPipeObj)
 		rp.appliedPipe = p
 	}
 	for g := 0; g < groupCount; g++ {
@@ -622,16 +629,14 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 	}
 	if rp.hasPendingScissor {
 		if !rp.appliedSlots.hasScissor || rp.appliedSlots.scissor != rp.pendingScissor {
-			scissor := rp.pendingScissor
-			d.rt.msgVoidScissor(rp.mtlEnc, d.rt.selSetScissorRect, &scissor)
-			runtime.KeepAlive(&scissor)
-			rp.appliedSlots.scissor = scissor
+			d.abiScratch.scissor = rp.pendingScissor
+			d.rt.setScissorRectWith(c, rp.mtlEnc, &d.abiScratch.scissor)
+			rp.appliedSlots.scissor = d.abiScratch.scissor
 			rp.appliedSlots.hasScissor = true
 		}
 		rp.hasPendingScissor = false
 	}
-	d.rt.msgVoidDrawInstanced(rp.mtlEnc, d.rt.selDrawPrimitivesInstanced,
-		mtlPrimitiveTypeTriangle, uint64(firstVertex), uint64(vertexCount), uint64(instanceCount), uint64(firstInstance))
+	d.rt.drawPrimitivesInstancedWith(c, rp.mtlEnc, uint64(firstVertex), uint64(vertexCount), uint64(instanceCount), uint64(firstInstance))
 }
 
 func (d *Device) bindVertexBufferSlotLocked(rp *renderPassRes, prevPipe, p *pipelineRes) {
@@ -646,7 +651,7 @@ func (d *Device) bindVertexBufferSlotLocked(rp *renderPassRes, prevPipe, p *pipe
 		}
 		rp.appliedSlots.vsBuf[idx] = desired
 	}
-	d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetVertexBufferOffAt, desired.obj, desired.off, idx)
+	d.rt.msgVoidPtrU64U64With(&d.abiScratch.caller, rp.mtlEnc, d.rt.selSetVertexBufferOffAt, desired.obj, desired.off, idx)
 }
 
 func (d *Device) validateDrawBindingSizesLocked(rp *renderPassRes, p *pipelineRes) bool {
@@ -695,15 +700,16 @@ func (d *Device) applyBindGroupLocked(rp *renderPassRes, p *pipelineRes, group u
 }
 
 func (d *Device) applyBufferSlotLocked(rp *renderPassRes, idx uint64, obj uintptr, off uint64, vs, fs bool) {
+	c := &d.abiScratch.caller
 	desired := appliedBufferSlot{obj: obj, off: off}
 	if vs && (idx >= uint64(len(rp.appliedSlots.vsBuf)) || rp.appliedSlots.vsBuf[idx] != desired) {
-		d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetVertexBufferOffAt, obj, off, idx)
+		d.rt.msgVoidPtrU64U64With(c, rp.mtlEnc, d.rt.selSetVertexBufferOffAt, obj, off, idx)
 		if idx < uint64(len(rp.appliedSlots.vsBuf)) {
 			rp.appliedSlots.vsBuf[idx] = desired
 		}
 	}
 	if fs && (idx >= uint64(len(rp.appliedSlots.fsBuf)) || rp.appliedSlots.fsBuf[idx] != desired) {
-		d.rt.msgVoidPtrU64U64(rp.mtlEnc, d.rt.selSetFragmentBufferOffAt, obj, off, idx)
+		d.rt.msgVoidPtrU64U64With(c, rp.mtlEnc, d.rt.selSetFragmentBufferOffAt, obj, off, idx)
 		if idx < uint64(len(rp.appliedSlots.fsBuf)) {
 			rp.appliedSlots.fsBuf[idx] = desired
 		}
@@ -711,14 +717,15 @@ func (d *Device) applyBufferSlotLocked(rp *renderPassRes, idx uint64, obj uintpt
 }
 
 func (d *Device) applyObjectSlotLocked(rp *renderPassRes, vsArr, fsArr *[32]uintptr, idx uint64, obj uintptr, vs, fs bool, vsSel, fsSel uintptr) {
+	c := &d.abiScratch.caller
 	if vs && (idx >= uint64(len(*vsArr)) || vsArr[idx] != obj) {
-		d.rt.msgVoidPtrU64(rp.mtlEnc, vsSel, obj, idx)
+		d.rt.msgVoidPtrU64With(c, rp.mtlEnc, vsSel, obj, idx)
 		if idx < uint64(len(*vsArr)) {
 			vsArr[idx] = obj
 		}
 	}
 	if fs && (idx >= uint64(len(*fsArr)) || fsArr[idx] != obj) {
-		d.rt.msgVoidPtrU64(rp.mtlEnc, fsSel, obj, idx)
+		d.rt.msgVoidPtrU64With(c, rp.mtlEnc, fsSel, obj, idx)
 		if idx < uint64(len(*fsArr)) {
 			fsArr[idx] = obj
 		}
@@ -726,14 +733,15 @@ func (d *Device) applyObjectSlotLocked(rp *renderPassRes, vsArr, fsArr *[32]uint
 }
 
 func (d *Device) applySamplerSlotLocked(rp *renderPassRes, idx uint64, obj uintptr, vs, fs bool) {
+	c := &d.abiScratch.caller
 	if vs && (idx >= uint64(len(rp.appliedSlots.vsSamp)) || rp.appliedSlots.vsSamp[idx] != obj) {
-		d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetVertexSamplerAt, obj, idx)
+		d.rt.msgVoidPtrU64With(c, rp.mtlEnc, d.rt.selSetVertexSamplerAt, obj, idx)
 		if idx < uint64(len(rp.appliedSlots.vsSamp)) {
 			rp.appliedSlots.vsSamp[idx] = obj
 		}
 	}
 	if fs && (idx >= uint64(len(rp.appliedSlots.fsSamp)) || rp.appliedSlots.fsSamp[idx] != obj) {
-		d.rt.msgVoidPtrU64(rp.mtlEnc, d.rt.selSetFragmentSamplerAt, obj, idx)
+		d.rt.msgVoidPtrU64With(c, rp.mtlEnc, d.rt.selSetFragmentSamplerAt, obj, idx)
 		if idx < uint64(len(rp.appliedSlots.fsSamp)) {
 			rp.appliedSlots.fsSamp[idx] = obj
 		}
@@ -908,8 +916,9 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 		}
 	}
 
+	c := &d.abiScratch.caller
 	seq := d.nextSeq
-	cb := d.rt.retain(cmd.mtlCmdBuf)
+	cb := d.rt.retainWith(c, cmd.mtlCmdBuf)
 	slot := inFlightSlot{
 		seq:        seq,
 		cb:         cb,
@@ -917,8 +926,8 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 		hasTestErr: d.testCmdErrCode != 0,
 		dropped:    d.testDropNextCompletion,
 	}
-	if !slot.dropped && !d.rt.attachCompletionHandler(cb, d.id, d.epoch, seq) {
-		d.rt.release(cb)
+	if !slot.dropped && !d.rt.attachCompletionHandlerWith(c, cb, &d.abiScratch.completionBlock, d.id, d.epoch, seq) {
+		d.rt.releaseWith(c, cb)
 		d.failValidation("Submit command buffer %d failed to attach completion handler", command)
 		return
 	}
@@ -926,7 +935,7 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 	d.inFlight.mu.Lock()
 	if d.inFlight.closed || d.isFaulted() {
 		d.inFlight.mu.Unlock()
-		d.rt.release(cb)
+		d.rt.releaseWith(c, cb)
 		return
 	}
 	d.nextSeq++
@@ -944,10 +953,10 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 	d.lastSubSeq.Store(seq)
 	d.inFlight.mu.Unlock()
 
-	// Lock invariant: keep d.mu held through msgVoid(selCommit) so concurrent
+	// Lock invariant: keep d.mu held through msgVoidWith(selCommit) so concurrent
 	// Close/ReleaseCommandBuffer cannot release cb mid-commit, while releasing
 	// inFlight.mu before selCommit to avoid synchronous-callback deadlocks.
-	d.rt.msgVoid(cb, d.rt.selCommit)
+	d.rt.msgVoidWith(c, cb, d.rt.selCommit)
 }
 
 func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]byte, error)) {

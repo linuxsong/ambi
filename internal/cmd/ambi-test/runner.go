@@ -185,6 +185,29 @@ func (r *Runner) ResolveSteps(explicitTier string) (tier Tier, steps []string, r
 	return tier, steps, runName, fullDaily, nil
 }
 
+// remotePrestartAfterIndex returns the index of the last local Exclusive step
+// preceding the first gui or gui-if-touched step, or -1 if remote Linux
+// pre-start should run before the step loop (or is not needed).
+func remotePrestartAfterIndex(m Manifest, steps []string) int {
+	firstGUI := -1
+	for i, name := range steps {
+		if name == "gui" || name == "gui-if-touched" {
+			firstGUI = i
+			break
+		}
+	}
+	if firstGUI <= 0 {
+		return -1
+	}
+	lastExcl := -1
+	for i, name := range steps[:firstGUI] {
+		if spec, ok := findStep(m, name); ok && spec.Exclusive && spec.Host == HostLocal {
+			lastExcl = i
+		}
+	}
+	return lastExcl
+}
+
 // RunTier executes commit, stage, or daily (or a custom AMBI_TEST_STEPS run).
 func (r *Runner) RunTier(explicitTier string) int {
 	tier, steps, runName, fullDaily, err := r.ResolveSteps(explicitTier)
@@ -342,7 +365,10 @@ func (r *Runner) RunTier(explicitTier string) int {
 		headRev:   headRev,
 		cleanups:  &cleanups,
 	}
-	r.maybeStartRemoteLinuxPrestart(rootCtx, stepTimeout, steps, ctx)
+	prestartAfter := remotePrestartAfterIndex(r.Manifest, steps)
+	if prestartAfter < 0 {
+		r.maybeStartRemoteLinuxPrestart(rootCtx, stepTimeout, steps, ctx)
+	}
 	defer func() {
 		if rem := ctx.consumeRemote(); rem != nil {
 			rem.stopAndWait()
@@ -351,7 +377,7 @@ func (r *Runner) RunTier(explicitTier string) int {
 
 	var results []StepResult
 	var summaryBuf bytes.Buffer
-	for _, stepName := range steps {
+	for i, stepName := range steps {
 		fmt.Fprintf(r.Stdout, "=== %s\n", stepName)
 		start := r.Now()
 		rawRC, note := r.runStepWithLog(rootCtx, stepTimeout, stepName, ctx, logDir, &cleanups)
@@ -374,6 +400,10 @@ func (r *Runner) RunTier(explicitTier string) int {
 		}
 		if code == 1 && !keepGoing {
 			break
+		}
+		if i == prestartAfter {
+			// Pass rootCtx so the pre-started task outlives the finished step.
+			r.maybeStartRemoteLinuxPrestart(rootCtx, stepTimeout, steps, ctx)
 		}
 	}
 
@@ -471,6 +501,10 @@ type stepContext struct {
 	notes []string
 	// remote holds an optional pre-started remote Linux GUI task for this tier.
 	remote *remoteTask
+	// exclusiveOwnerPID is set only while holdExclusiveLock owns LOCK_EX for
+	// the running step and propagated to its child processes so read-only lock
+	// probes inside that step's process tree do not self-block.
+	exclusiveOwnerPID int
 }
 
 func (c *stepContext) consumeRemote() *remoteTask {
@@ -621,7 +655,39 @@ func raceScopeForTier(tier Tier) string {
 	return "full"
 }
 
+func (r *Runner) shouldWaitExclusiveLockFree(name string) bool {
+	spec, ok := findStep(r.Manifest, name)
+	if !ok || spec.Exclusive {
+		return false
+	}
+	switch name {
+	case "daily-status", "gui", "gui-if-touched":
+		return false
+	default:
+		return true
+	}
+}
+
+func (r *Runner) waitExclusiveLockFree(ctx *stepContext, out io.Writer) error {
+	lockWait, err := resolveRunnerLockWait(r.Config)
+	if err != nil {
+		return err
+	}
+	lockPath := ResolveExclusiveLockPath(r.Config)
+	var ownerPID int
+	if r.Config != nil {
+		ownerPID = parseExclusiveOwnerPID(parseEnvSlice(r.Config.CleanEnv)[exclusiveOwnerPIDEnv])
+	}
+	return waitUntilExclusiveLockFreeWith(ctx.ctx, lockPath, ownerPID, lockWait, r.lockPollInterval, out, r.Now, nil)
+}
+
 func (r *Runner) runStep(name string, ctx *stepContext, out io.Writer) int {
+	if r.shouldWaitExclusiveLockFree(name) {
+		if err := r.waitExclusiveLockFree(ctx, out); err != nil {
+			fmt.Fprintf(out, "%s: %v\n", name, err)
+			return 1
+		}
+	}
 	switch name {
 	case "check":
 		return r.execStepCmd(ctx, []string{"AMBI_REQUIRE_SOCKETS=1"}, out, []string{"scripts/check.sh"})
@@ -769,14 +835,9 @@ func (r *Runner) runStep(name string, ctx *stepContext, out io.Writer) int {
 // noise-sensitive step. The returned release is idempotent with the cleanup
 // that a shutdown runs.
 func (r *Runner) holdExclusiveLock(ctx *stepContext, step string, out io.Writer) (release func(), ok bool) {
-	benchWait, err := parseBenchWait(r.Config.Get("AMBI_TEST_BENCH_WAIT"))
+	lockWait, err := resolveRunnerLockWait(r.Config)
 	if err != nil {
-		fmt.Fprintf(out, "%s: AMBI_TEST_BENCH_WAIT=%q: %v\n", step, r.Config.Get("AMBI_TEST_BENCH_WAIT"), err)
-		return nil, false
-	}
-	lockWait, err := ResolveLockWait(r.Config, benchWait)
-	if err != nil {
-		fmt.Fprintf(out, "%s: AMBI_TEST_LOCK_WAIT=%q: %v\n", step, r.Config.Get("AMBI_TEST_LOCK_WAIT"), err)
+		fmt.Fprintf(out, "%s: %v\n", step, err)
 		return nil, false
 	}
 	lockPath := ResolveExclusiveLockPath(r.Config)
@@ -786,8 +847,10 @@ func (r *Runner) holdExclusiveLock(ctx *stepContext, step string, out io.Writer)
 		fmt.Fprintf(out, "%s: %v\n", step, err)
 		return nil, false
 	}
+	ctx.exclusiveOwnerPID = os.Getpid()
 	unregLock := ctx.cleanups.push(func() { lock.Release() })
 	return func() {
+		ctx.exclusiveOwnerPID = 0
 		lock.Release()
 		unregLock()
 	}, true
@@ -1150,14 +1213,9 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 				}
 			}()
 		}
-		benchWait, waitErr := parseBenchWait(r.Config.Get("AMBI_TEST_BENCH_WAIT"))
+		lockWait, waitErr := resolveRunnerLockWait(r.Config)
 		if waitErr != nil {
-			fmt.Fprintf(out, "gui: AMBI_TEST_BENCH_WAIT=%q: %v\n", r.Config.Get("AMBI_TEST_BENCH_WAIT"), waitErr)
-			return 1
-		}
-		lockWait, waitErr := ResolveLockWait(r.Config, benchWait)
-		if waitErr != nil {
-			fmt.Fprintf(out, "gui: AMBI_TEST_LOCK_WAIT=%q: %v\n", r.Config.Get("AMBI_TEST_LOCK_WAIT"), waitErr)
+			fmt.Fprintf(out, "gui: %v\n", waitErr)
 			return 1
 		}
 		if ctx.ctx != nil {
@@ -1750,9 +1808,22 @@ func (w *errTrackingWriter) firstErr() error {
 }
 
 func (r *Runner) execStepCmd(ctx *stepContext, extraEnv []string, out io.Writer, argv []string) int {
-	if r.ExecStep == nil && ctx.logDir != "" && ctx.step != "" {
-		// gotest keeps its shard logs with the step's log (D3403).
-		extraEnv = append(slices.Clone(extraEnv), gotestLogDirEnv+"="+filepath.Join(ctx.logDir, ctx.step+"-gotest"))
+	if r.ExecStep == nil {
+		cloned := false
+		appendEnv := func(kv string) {
+			if !cloned {
+				extraEnv = slices.Clone(extraEnv)
+				cloned = true
+			}
+			extraEnv = append(extraEnv, kv)
+		}
+		if ctx.logDir != "" && ctx.step != "" {
+			// gotest keeps its shard logs with the step's log (D3403).
+			appendEnv(gotestLogDirEnv + "=" + filepath.Join(ctx.logDir, ctx.step+"-gotest"))
+		}
+		if ctx.exclusiveOwnerPID > 0 {
+			appendEnv(exclusiveOwnerPIDEnv + "=" + strconv.Itoa(ctx.exclusiveOwnerPID))
+		}
 	}
 	return r.execCmdContext(ctx.ctx, ctx.cleanups, ctx.session, ctx.workDir, extraEnv, out, argv)
 }

@@ -8,6 +8,9 @@ if [[ -n ${AMBI_CHECK_SKIP_MATRIX:-} && -n ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 	echo "check.sh: AMBI_CHECK_SKIP_MATRIX and AMBI_CHECK_ONLY_MATRIX are mutually exclusive" >&2
 	exit 1
 fi
+if [[ -z ${AMBI_CHECK_DRYRUN:-} && ${_AMBI_TEST_ENV_READY:-} != 1 ]]; then
+	scripts/test.sh lock-status -wait
+fi
 if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 	# Tracked and untracked (not ignored) Go files: new files are checked
 	# before they are added.

@@ -1057,18 +1057,21 @@ func (r *Runner) runBench(ctx context.Context, workDir, baseSpec string, groups 
 		activeLock = l
 		cleanupMu.Unlock()
 	}
-	releaseLock := func() {
+	releaseLock := func(announce bool) {
 		cleanupMu.Lock()
 		defer cleanupMu.Unlock()
 		l := activeLock
 		activeLock = nil
 		if l != nil {
 			l.Release()
+			if announce && l.exclusive {
+				fmt.Fprintln(out, "bench: exclusive lock released")
+			}
 		}
 	}
-	unregLock := cleanups.push(releaseLock)
+	unregLock := cleanups.push(func() { releaseLock(false) })
 	defer func() {
-		releaseLock()
+		releaseLock(true)
 		unregLock()
 	}()
 
@@ -1077,7 +1080,7 @@ func (r *Runner) runBench(ctx context.Context, workDir, baseSpec string, groups 
 		probe = cmds.defaultBenchHostProbe(r.OS, r.linuxDockerEnv())
 	}
 	swapToSharedLock := func() error {
-		releaseLock()
+		releaseLock(true)
 		sh, err := acquireLockWith(lockPath, false, lockMeta, 0, r.lockPollInterval, out, r.Now, probe.Sleep)
 		if err != nil {
 			return err

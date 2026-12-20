@@ -868,7 +868,7 @@ func TestX11ShutdownCoordinatorOrderAndPackageMapCleanup(t *testing.T) {
 	newTestPlat := func(t *testing.T, log *[]string) *plat {
 		t.Helper()
 		var fds [2]int
-		if err := unix.Pipe(fds[:]); err != nil {
+		if err := unix.Pipe2(fds[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
 			t.Fatal(err)
 		}
 		api := &xlibAPI{

@@ -3324,3 +3324,9 @@ func TestImageRectAndAffineSafeBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestGlyphKeySize(t *testing.T) {
+	if got := unsafe.Sizeof(GlyphKey{}); got != 16 {
+		t.Fatalf("sizeof(GlyphKey) = %d, want 16", got)
+	}
+}

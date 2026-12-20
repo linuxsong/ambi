@@ -434,9 +434,25 @@ type observableListModel interface {
 	modelNotifier() *ModelNotifier
 }
 
-type keyedVersionModel interface {
+type keyedIndexModel interface {
 	indexByRowKey(key string, hint int) int
+}
+
+type keyedVersionModel interface {
+	keyedIndexModel
 	rowVersionAt(index int) uint64
+}
+
+type immutableRowSnapshot interface {
+	rowSnapshotID() any
+}
+
+type precomputedSectionModel interface {
+	sectionCounts() (itemCount int, prefix []int32)
+}
+
+type liveRowResolver interface {
+	liveResolveRow(i int) bool
 }
 
 func (n *ModelNotifier) modelNotifier() *ModelNotifier { return n }

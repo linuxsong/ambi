@@ -158,6 +158,8 @@ type IdleProbeAppState struct {
 	AnyHidden         bool              `json:"any_hidden"`
 	WindowCount       int               `json:"window_count"`
 	ExecutorMode      string            `json:"executor_mode"`
+	UIThreadID        uint64            `json:"ui_thread_id,omitempty"`
+	RenderThreadID    uint64            `json:"render_thread_id,omitempty"`
 	LastError         string            `json:"last_error,omitempty"`
 	Snapshot          IdleProbeSnapshot `json:"snapshot"`
 }

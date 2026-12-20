@@ -264,6 +264,7 @@ const (
 	divPresetDivider
 	divPresetSectionHeader
 	divPresetListSectionHeader
+	divPresetMenuSectionHeader
 	divPresetOverlay
 )
 
@@ -276,6 +277,7 @@ const (
 	divSingleLineTextControl
 	divSingleLineInnerBorder
 	divLocalChildren
+	divDragIgnore
 )
 
 // DivElement is the general-purpose container element. Create it with Div().

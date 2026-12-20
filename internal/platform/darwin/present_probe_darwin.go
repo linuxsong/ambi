@@ -82,6 +82,27 @@ func initPresentProbe() {
 	}
 }
 
+func probeActive() bool { return presentProbe != nil }
+
+func probeAcquireStart() time.Time {
+	if presentProbe == nil {
+		return time.Time{}
+	}
+	return time.Now()
+}
+
+func probeAcquired(frameID uint64, drawable objc.ID, start time.Time) {
+	if presentProbe != nil && drawable != 0 {
+		presentProbe.acquired(frameID, drawable, start, time.Now())
+	}
+}
+
+func probeFeedback(fb platform.PresentationFeedback) {
+	if presentProbe != nil {
+		presentProbe.feedback(fb)
+	}
+}
+
 func newPresentProbe(path string) *presentProbeState {
 	p := &presentProbeState{
 		path:       path,

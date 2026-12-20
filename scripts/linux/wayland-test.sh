@@ -21,7 +21,7 @@ trap cleanup EXIT
 export XDG_RUNTIME_DIR="$work/runtime" WAYLAND_DISPLAY=ambi-ci
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 unset DISPLAY WAYLAND_SOCKET
-export AMBI_WINDOW_BACKEND=wayland AMBI_GUI_TESTS=1 AMBI_WAYLAND_TESTS=1 AMBI_GPU_ERROR_DIALOG="${AMBI_GPU_ERROR_DIALOG:-0}"
+export AMBI_WINDOW_BACKEND=wayland AMBI_GUI_TESTS=1 AMBI_WAYLAND_TESTS=1 AMBI_E2E_STRICT_IDLE=1 AMBI_GPU_ERROR_DIALOG="${AMBI_GPU_ERROR_DIALOG:-0}"
 icds=(/usr/share/vulkan/icd.d/lvp*json)
 [[ -f ${icds[0]} ]]
 export VK_DRIVER_FILES=${icds[0]}
@@ -89,9 +89,12 @@ echo 'lavapipe/Wayland WSI: FIFO (VK_PRESENT_MODE_FIFO_KHR), set_barrier and wai
 strict_test ./internal/platform/wayland/ ./internal/platform/linuxdesktop/ ./internal/platform/sni/
 strict_test -run '^Test(MatchVulkanDriver|Wayland|VulkanDriverPropertiesABI)' ./internal/gpu/wgpunative/
 strict_test -run '^Test(FrameClockResetPrediction|PresentationPermissionAgentFrame|MissingWaylandCallbackProgress|WaylandScaleReconfiguresAndPaintsExactBuffer|LinuxBackendSelection|RejectedWaylandDriverRoutesByBackend)$' ./ui/
-strict_test -timeout 8m -tags ambi_wayland_test -run '^Test(Wayland(Backpressure|DesktopServices|TrayPanelReopen|OnNextFrameInWindow)|OnNextFrameInWindow|TodoInWindow|Gallery(InWindow|SectionHeadersRTLInWindow|DisclosureRTLInWindow|PopoverRTLInWindow)|ToolbarInWindow|Screenshots|Lifecycle(InWindow|ZeroWindows|SIGTERM)|PackagedApp|GUIWebViewLinuxFallback)$' ./e2e/
-for req_test in TestWaylandOnNextFrameInWindow TestOnNextFrameInWindow; do
+strict_test -timeout 10m -tags ambi_wayland_test -run '^Test(Wayland(Backpressure|DesktopServices|TrayPanelReopen|OnNextFrameInWindow)|OnNextFrameInWindow|IdleWindowZeroFrameAndZeroAlloc|TodoInWindow|Gallery(InWindow|SectionHeadersRTLInWindow|DisclosureRTLInWindow|PopoverRTLInWindow)|ToolbarInWindow|Screenshots|Lifecycle(InWindow|ZeroWindows|SIGTERM)|PackagedApp|GUIWebViewLinuxFallback)$' ./e2e/
+for req_test in TestWaylandOnNextFrameInWindow TestOnNextFrameInWindow TestIdleWindowZeroFrameAndZeroAlloc; do
   grep -qE "^--- PASS: $req_test \\(" "$work/test.log" || { echo "Missing PASS for $req_test" >&2; exit 1; }
+done
+for req_sub in inline threaded inline-redraw-control inline-alloc-control; do
+  grep -qE "^    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub \\(" "$work/test.log" || { echo "Missing PASS for TestIdleWindowZeroFrameAndZeroAlloc/$req_sub" >&2; exit 1; }
 done
 
 # Use one binary, one Mesa driver and one output scale for both measurements.

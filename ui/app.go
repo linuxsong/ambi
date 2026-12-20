@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/singleinstance"
@@ -106,16 +107,21 @@ type App struct {
 
 	// windowAppearance is the value passed to SetWindowAppearance (see
 	// window_appearance.go).
-	windowAppearance WindowAppearance
-	customTheme      bool
-	sysPrefsWatched  bool
-	startupTextScale float32
-	hcColors         platform.SystemHighContrastColors
-	sysPrefs         SystemPreferences
-	prefValues       *appPrefValues
-	onSysPrefs       func(SystemPreferences)
-	textScaleMin     float32
-	textScaleMax     float32
+	windowAppearance      WindowAppearance
+	customTheme           bool
+	sysPrefsWatched       bool
+	startupTextScale      float32
+	hcColors              platform.SystemHighContrastColors
+	sysPrefs              SystemPreferences
+	prefValues            *appPrefValues
+	onSysPrefs            func(SystemPreferences)
+	textScaleMin          float32
+	textScaleMax          float32
+	displaysWatched       bool
+	displayRefreshPending bool
+	displayRefreshQueued  bool
+	displays              []DisplayInfo
+	onDisplaysChange      func([]DisplayInfo)
 
 	fonts             *text.FontSystem
 	gpu               gpuBackend
@@ -246,6 +252,7 @@ type App struct {
 	clipMem  *memClipboard
 	clipLast DataPackage
 	clipWork atomic.Int32
+	kill     killBuffer // app-wide Emacs kill buffer, separate from the clipboard
 
 	imagePaths imagePathBases
 	imageHTTP  ImageHTTPOptions
@@ -257,12 +264,13 @@ func newApp(plat platform.Platform, fonts *text.FontSystem) *App {
 	p := defaultSystemPreferences()
 	a := &App{
 		autoDirection: LayoutDirectionLeftToRight, plat: plat, theme: normalizeTheme(ThemeForPreferences(p)),
-		values: new(valueDomain), startupTextScale: readStartupTextScaleFactor(plat),
+		values: &valueDomain{}, startupTextScale: readStartupTextScaleFactor(plat),
 		hcColors: readPlatformHighContrastPalette(plat), sysPrefs: p, fonts: fonts, executor: inlineRenderExecutor{},
 		handlers: map[string]ActionHandler{}, agentMax: Mutate, agentHiddenMax: defaultAgentHiddenCapability,
 		name: appName(), wake: make(chan struct{}, 1), quitOnLast: true, deviceEpoch: 1,
 		imagePaths: startupImagePaths(),
 	}
+	a.values.app = weak.Make(a)
 	a.prefValues = newAppPrefValues(a)
 	a.drainOneSettledFn = a.runNextSettled
 	return a
@@ -435,6 +443,7 @@ func runWithPlatformStartup(
 		app.watchSystemPreferences()
 		app.watchScrollbarPreference()
 		app.watchLocale()
+		app.watchDisplays()
 		if err := app.startAgent(os.Getenv("AMBI_AGENT")); err != nil {
 			app.reportError(err)
 		}
@@ -532,6 +541,7 @@ func (a *App) OpenWindow(opts WindowOptions, root View) *Window {
 			w.normalWidth, w.normalHeight = w.width, w.height
 			w.placement = ""
 		}
+		w.initDisplayFromPlatform()
 		if titleBar, ok := pw.(platform.TitleBarWindow); ok {
 			if _, standard := titleBar.(platform.StandardTitleBarWindow); standard || opts.TitleBar == TitleBarOverlay {
 				w.setTitleBar(titleBar)
@@ -674,13 +684,12 @@ func (w *windowRuntime) configureSurface() {
 	}
 	if err := w.applySurfaceSize(w.surfaceSize()); err != nil {
 		receipt := renderReceipt{
-			window:            w,
-			surfaceGen:        w.surfaceGen,
-			deviceEpoch:       w.app.deviceEpoch,
-			outcome:           renderFailed,
-			deviceFailed:      w.app.gpu != nil && w.app.gpu.failed(),
-			abandonedOverflow: w.app.backendAbandonedOverflow(),
-			err:               wrapGPUError(GPUStageSurface, err),
+			window:      w,
+			surfaceGen:  w.surfaceGen,
+			deviceEpoch: w.app.deviceEpoch,
+			outcome:     renderFailed,
+			flags:       failureReceiptFlags(w.app.gpu != nil && w.app.gpu.failed(), w.app.backendAbandonedOverflow()),
+			err:         wrapGPUError(GPUStageSurface, err),
 		}
 		if w.app != nil && (computingDerived(w.app.values) || (w.app.values != nil && w.app.values.phase != valueAppIdle)) {
 			if w.app.executor != nil {
@@ -709,6 +718,7 @@ func (w *windowRuntime) logWindowSize() {
 }
 
 func (a *App) windowClosed(w *windowRuntime) {
+	a.releaseKillWindow(w)
 	w.clearToasts()
 	a.removeWindowActions(w)
 	if w.trayPanel != nil {
@@ -1608,29 +1618,34 @@ const (
 // MenuItem is an entry of the menu bar (SetMenus), of a popup menu
 // (DivElement.ContextMenu, ButtonElement.Menu, TextElement.Menu) or of a
 // tray menu (TrayOptions.Menu).
-// Use MenuCheckboxItem for a checkable item and MenuRadioGroup for a
-// mutually exclusive group of choices.
+// Use MenuCheckboxItem for a checkable item, MenuRadioGroup for a mutually
+// exclusive group of choices, MenuSection for a non-interactive section
+// heading, and MenuSubmenu to construct a submenu concisely.
 // Choosing an item of the native menu bar dispatches Action from the
 // focused element of the active window. MenuBar dispatches it from the
 // focused element of its own window. Shortcuts also work in windows
 // without a menu bar. Use MenuSeparator for a separator.
 type MenuItem struct {
-	Title     string
-	Keys      string       // shortcut, e.g. "mod-n"; display only in popup menus; hint and native menu shortcut only in tray menus (not a global/window key binding)
-	Action    ActionCall   // dispatched when chosen (from the opener in popup menus)
-	Role      MenuItemRole // standard role in the native menu bar and MenuBar
-	Separator bool         // a separator line instead of an item
+	Title       string
+	Subtitle    string       // secondary description line (self-drawn menus; exposed as semantic description)
+	Keys        string       // shortcut, e.g. "mod-n"; display only in popup menus; hint and native menu shortcut only in tray menus (not a global/window key binding)
+	Icon        IconSource   // optional leading icon (self-drawn menus; IconName implements IconSource directly)
+	Action      ActionCall   // dispatched when chosen (from the opener in popup menus)
+	Role        MenuItemRole // standard role in the native menu bar and MenuBar
+	Separator   bool         // a separator line instead of an item
+	Destructive bool         // danger emphasis (self-drawn menus)
 
 	OnSelect func(cx *Cx) // popup menus only (Agents need Mutate, like OnClick)
 	Disabled bool         // shown dimmed; cannot be chosen
-	Items    []MenuItem   // a submenu instead of an action (one level in menu bars and popup menus)
+	Items    []MenuItem   // a submenu instead of an action (nested up to 8 levels)
 	ID       string       // drawn menu element ID (default "item<N>", N the list index)
 
-	// Unexported state for projected items and radio groups.
+	// Unexported state for projected items, section headers and radio groups.
 	kind         menuItemKind
 	checked      bool
 	busy         bool
 	private      bool
+	section      bool
 	buildErr     string
 	group        *menuRadioGroup // unexpanded MenuRadioGroup entry
 	radioGroup   *menuRadioGroup // expanded radio item's owning group identity
@@ -1673,7 +1688,7 @@ var MenuSeparator = MenuItem{Separator: true}
 // Use MenuCheckboxItem for checkable items and MenuRadioGroup with Action for
 // mutually exclusive choices; a radio group using OnSelect in SetMenus is
 // reported as an error and its callbacks are dropped.
-// Invalid Keys, roles, submenu nesting beyond one level and invalid checkbox
+// Invalid Keys, roles, submenu nesting beyond 8 levels and invalid checkbox
 // or radio group items are returned as errors and reported to OnError. Invalid
 // bindings, roles, deeper Items and invalid group fields are ignored. An item
 // with an invalid role keeps its original placement.
@@ -1712,7 +1727,7 @@ func (a *App) SetMenus(menus ...Menu) error {
 			}
 		}
 		menuTitle := menuTitleText(m.Title, m.Role, str)
-		items := menuBarItems(m.Items, menuTitle, false, seenItemRoles, report)
+		items := menuBarItems(m.Items, menuTitle, 0, seenItemRoles, report)
 		a.validateMenuActions(items, seenMenuActions, report)
 		m.Items = items
 		native := a.prepareMenuItems(items, menuTitle, fmt.Sprintf("m%d", i), false, str, appName, isMacHost, calls, editRoles, report)
@@ -1759,7 +1774,7 @@ func (a *App) SetMenus(menus ...Menu) error {
 func (a *App) validateMenuActions(items []MenuItem, seen map[string]*actionMeta, report func(error)) {
 	for i := range items {
 		it := &items[i]
-		if it.Separator {
+		if it.Separator || it.section {
 			continue
 		}
 		if it.group != nil {
@@ -1807,9 +1822,9 @@ func (a *App) prepareMenuItems(items []MenuItem, path, prefix string, disabled b
 		if isMacHost && it.Role != MenuItemRoleNone && it.Action == nil {
 			entryID = ""
 		}
-		entry := platform.MenuItem{ID: entryID, Title: itemTitle, Kind: it.platformKind(), Separator: it.Separator, Disabled: disabled || it.Disabled, Checked: it.checked, Role: it.Role.platformRole()}
+		entry := platform.MenuItem{ID: entryID, Title: itemTitle, Kind: it.platformKind(), Separator: it.Separator, Disabled: disabled || it.Disabled || it.section, Checked: it.checked, Role: it.Role.platformRole()}
 		switch {
-		case it.Separator:
+		case it.Separator || it.section:
 		case it.Items != nil:
 			entry.Items = a.prepareMenuItems(it.Items, itemPath, id, entry.Disabled, str, appName, isMacHost, calls, editRoles, report)
 		default:

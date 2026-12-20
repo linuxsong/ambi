@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"image"
+	"math"
 	"slices"
 	"time"
 
@@ -11,19 +12,64 @@ import (
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
+type submitFlags uint8
+
+const (
+	submitSyncResize submitFlags = 1 << iota
+	submitHasExitGhosts
+	submitOwnFrame
+	submitTrackFeedback
+)
+
+// renderSubmission packs boolean flags, quantized acquire stall threshold, and
+// the global uint32 submitSeq into one 8-byte slot so !ambi_metrics builds stay
+// at 136 bytes.
 type renderSubmission struct {
-	window        *windowRuntime
-	generation    uint64
-	metrics       renderMetricsSubmit
-	scene         *scene.Scene
-	hosts         []platform.HostSpec
-	width, height int
-	target        time.Time
-	syncResize    bool
-	hasExitGhosts bool
-	ownFrame      bool
-	signal        time.Time
-	presentFrame  platform.PresentationFrame
+	window            *windowRuntime
+	generation        uint64
+	metrics           renderMetricsSubmit
+	scene             *scene.Scene
+	hosts             []platform.HostSpec
+	width, height     int
+	target            time.Time
+	flags             submitFlags
+	_                 uint8
+	acquireStall100us uint16
+	submitSeq         uint32
+	signal            time.Time
+	presentFrame      platform.PresentationFrame
+}
+
+func (s renderSubmission) has(f submitFlags) bool { return s.flags&f != 0 }
+func (s renderSubmission) syncResize() bool       { return s.has(submitSyncResize) }
+func (s renderSubmission) hasExitGhosts() bool    { return s.has(submitHasExitGhosts) }
+func (s renderSubmission) ownFrame() bool         { return s.has(submitOwnFrame) }
+func (s renderSubmission) trackFeedback() bool    { return s.has(submitTrackFeedback) }
+func (s *renderSubmission) setFlag(f submitFlags, on bool) {
+	if on {
+		s.flags |= f
+	} else {
+		s.flags &^= f
+	}
+}
+
+func encodeAcquireStall100us(d time.Duration) uint16 {
+	if d <= 0 {
+		return 0
+	}
+	const step = 100 * time.Microsecond
+	units := (d + step - 1) / step
+	if units < 1 {
+		return 1
+	}
+	if units > math.MaxUint16 {
+		return math.MaxUint16
+	}
+	return uint16(units)
+}
+
+func decodeAcquireStall100us(v uint16) time.Duration {
+	return time.Duration(v) * 100 * time.Microsecond
 }
 
 type renderOutcome uint8
@@ -37,27 +83,66 @@ const (
 	renderFailed
 )
 
+type receiptFlags uint16
+
+const (
+	receiptSurfaceReady receiptFlags = 1 << iota
+	receiptOwnFrame
+	receiptSlotFreed
+	receiptDeviceFailed
+	receiptAbandonedOverflow
+	receiptAlreadyReported
+	receiptWindowClosed
+	receiptAcquireStalled
+)
+
+// renderReceipt packs outcome, all boolean receipt flags, and submitSeq into
+// one 8-byte slot so !ambi_metrics builds stay at 120 bytes.
 type renderReceipt struct {
-	window            *windowRuntime
-	generation        uint64
-	metrics           renderMetricsReceipt
-	surfaceGen        uint64
-	deviceEpoch       uint64
-	outcome           renderOutcome
-	surfaceReady      bool
-	ownFrame          bool
-	slotFreed         bool
-	deviceFailed      bool
-	abandonedOverflow bool
-	alreadyReported   bool
-	windowClosed      bool
-	err               error
-	presentFrame      platform.PresentationFrame
-	releaseDestroy    func()
-	onShutdownDone    func()
-	onShotDone        func(*image.RGBA, error)
-	shotImage         *image.RGBA
-	shotErr           error
+	window         *windowRuntime
+	generation     uint64
+	metrics        renderMetricsReceipt
+	surfaceGen     uint64
+	deviceEpoch    uint64
+	outcome        renderOutcome
+	_              uint8
+	flags          receiptFlags
+	submitSeq      uint32
+	err            error
+	presentFrame   platform.PresentationFrame
+	releaseDestroy func()
+	onShutdownDone func()
+	onShotDone     func(*image.RGBA, error)
+	shotImage      *image.RGBA
+	shotErr        error
+}
+
+func (r renderReceipt) has(f receiptFlags) bool { return r.flags&f != 0 }
+func (r renderReceipt) surfaceReady() bool      { return r.has(receiptSurfaceReady) }
+func (r renderReceipt) ownFrame() bool          { return r.has(receiptOwnFrame) }
+func (r renderReceipt) slotFreed() bool         { return r.has(receiptSlotFreed) }
+func (r renderReceipt) deviceFailed() bool      { return r.has(receiptDeviceFailed) }
+func (r renderReceipt) abandonedOverflow() bool { return r.has(receiptAbandonedOverflow) }
+func (r renderReceipt) alreadyReported() bool   { return r.has(receiptAlreadyReported) }
+func (r renderReceipt) windowClosed() bool      { return r.has(receiptWindowClosed) }
+func (r renderReceipt) acquireStalled() bool    { return r.has(receiptAcquireStalled) }
+func (r *renderReceipt) setFlag(f receiptFlags, on bool) {
+	if on {
+		r.flags |= f
+	} else {
+		r.flags &^= f
+	}
+}
+
+func failureReceiptFlags(deviceFailed, abandonedOverflow bool) receiptFlags {
+	var f receiptFlags
+	if deviceFailed {
+		f |= receiptDeviceFailed
+	}
+	if abandonedOverflow {
+		f |= receiptAbandonedOverflow
+	}
+	return f
 }
 
 type windowTargetSnapshot struct {
@@ -101,6 +186,79 @@ type imageReleaser interface {
 	releaseImages([]uint64)
 }
 
+type frameIDSurface interface {
+	SetNextFrame(uint64)
+}
+
+type acquireStallSurface interface {
+	SetAcquireStallThreshold(time.Duration)
+	AcquireStalled() bool
+}
+
+func (s renderSubmission) surfaceFrameID() uint64 {
+	if !s.trackFeedback() {
+		return 0
+	}
+	return uint64(s.submitSeq)
+}
+
+func beginSurfaceFrameID(surf any, submitID uint64) frameIDSurface {
+	if submitID == 0 {
+		return nil
+	}
+	fs, ok := surf.(frameIDSurface)
+	if !ok {
+		return nil
+	}
+	fs.SetNextFrame(submitID)
+	return fs
+}
+
+func endSurfaceFrameID(fs frameIDSurface) {
+	if fs != nil {
+		fs.SetNextFrame(0)
+	}
+}
+
+func beginSurfaceAcquireTrack(surf any, threshold time.Duration) acquireStallSurface {
+	if threshold <= 0 {
+		return nil
+	}
+	as, ok := surf.(acquireStallSurface)
+	if !ok {
+		return nil
+	}
+	as.SetAcquireStallThreshold(threshold)
+	return as
+}
+
+func finishSurfaceAcquireTrack(as acquireStallSurface) bool {
+	if as == nil {
+		return false
+	}
+	stalled := as.AcquireStalled()
+	as.SetAcquireStallThreshold(0)
+	return stalled
+}
+
+func (w *windowRuntime) expectsPresentationFeedback() bool {
+	return w != nil && w.trayPanel == nil && w.plat != nil && w.plat.Target().Binder != nil
+}
+
+func (w *windowRuntime) nextSubmitSeq() uint32 {
+	if w == nil || w.trayPanel != nil {
+		return 0
+	}
+	return nextNonZeroSubmitSeq()
+}
+
+func (w *windowRuntime) acquireStallThreshold() time.Duration {
+	if w == nil || w.trayPanel != nil || w.plat == nil || w.display.Interval <= 0 || w.expectsPresentationFeedback() {
+		return 0
+	}
+	return w.display.Interval / 2
+}
+
 var errRevoked = errors.New("ui: presentation revoked")
 
 func surfaceRenderError(err error) error {
@@ -119,18 +277,32 @@ type inlineRenderExecutor struct{}
 
 func (w *windowRuntime) submission(f *frame) renderSubmission {
 	width, height := w.surfaceSize()
-	target := w.frameTime
-	if !w.display.Target.IsZero() {
-		target = w.display.Target
+	target := w.frameSched.freshTarget
+	trackFeedback := w.expectsPresentationFeedback()
+	submitSeq := w.nextSubmitSeq()
+	acquireThreshold := w.acquireStallThreshold()
+	var flags submitFlags
+	if w.syncResizePending {
+		flags |= submitSyncResize
+	}
+	if len(f.exitGhosts()) != 0 {
+		flags |= submitHasExitGhosts
+	}
+	if trackFeedback && submitSeq != 0 {
+		flags |= submitTrackFeedback
 	}
 	var metrics renderMetricsSubmit
 	if frameMetricsEnabled {
-		metrics = w.metricSubmissionInit()
+		if trackFeedback && submitSeq != 0 {
+			metrics = w.metricSubmissionWithID(uint64(submitSeq))
+		} else {
+			metrics = w.metricSubmissionInit()
+		}
 	}
 	return renderSubmission{
 		window: w, generation: f.gen, metrics: metrics, scene: f.scene, hosts: f.hostSpecs,
-		width: width, height: height, target: target, syncResize: w.syncResizePending,
-		hasExitGhosts: len(f.exitGhosts()) != 0,
+		width: width, height: height, target: target,
+		flags: flags, acquireStall100us: encodeAcquireStall100us(acquireThreshold), submitSeq: submitSeq,
 	}
 }
 
@@ -142,14 +314,18 @@ func (inlineRenderExecutor) render(s renderSubmission, timing *gpu.RenderTiming)
 	if w.app != nil {
 		epoch = w.app.deviceEpoch
 	}
-	receipt := renderReceipt{window: w, generation: s.generation, metrics: s.metrics.revokeReceipt(), surfaceGen: w.surfaceGen, deviceEpoch: epoch, ownFrame: s.ownFrame}
+	var rflags receiptFlags
+	if s.ownFrame() {
+		rflags |= receiptOwnFrame
+	}
+	receipt := renderReceipt{window: w, generation: s.generation, metrics: s.metrics.revokeReceipt(), surfaceGen: w.surfaceGen, deviceEpoch: epoch, flags: rflags, submitSeq: s.submitSeq}
 	if w.surfaceConfigPending {
 		if err := w.applySurfaceSize(s.width, s.height); err != nil {
 			receipt.err = err
 			receipt.outcome = outcomeForError(err)
 			if receipt.outcome == renderFailed && w.app != nil && w.app.gpu != nil {
-				receipt.deviceFailed = w.app.gpu.failed()
-				receipt.abandonedOverflow = w.app.backendAbandonedOverflow()
+				receipt.setFlag(receiptDeviceFailed, w.app.gpu.failed())
+				receipt.setFlag(receiptAbandonedOverflow, w.app.backendAbandonedOverflow())
 			}
 			return receipt
 		}
@@ -171,21 +347,18 @@ func (inlineRenderExecutor) render(s renderSubmission, timing *gpu.RenderTiming)
 			endHosts = syncer.BeginHostFrame(w.hostSpecsForFrame(s.hosts))
 		}
 	}
-	var fs frameIDSurface
-	if frameMetricsEnabled {
-		fs = metricBeginSurfaceFrame(w.surface, s.metrics)
-	}
+	fs := beginSurfaceFrameID(w.surface, s.surfaceFrameID())
+	as := beginSurfaceAcquireTrack(w.surface, decodeAcquireStall100us(s.acquireStall100us))
 	receipt.err = w.renderHostScene(s, timing)
-	if frameMetricsEnabled {
-		metricEndSurfaceFrame(fs)
-	}
+	receipt.setFlag(receiptAcquireStalled, finishSurfaceAcquireTrack(as))
+	endSurfaceFrameID(fs)
 	receipt.outcome = outcomeForError(receipt.err)
 	if idleProbeEnabled && receipt.outcome == renderPresented {
 		idleProbeRecordWSIPresent()
 	}
 	if receipt.outcome == renderFailed && w.app != nil && w.app.gpu != nil {
-		receipt.deviceFailed = w.app.gpu.failed()
-		receipt.abandonedOverflow = w.app.backendAbandonedOverflow()
+		receipt.setFlag(receiptDeviceFailed, w.app.gpu.failed())
+		receipt.setFlag(receiptAbandonedOverflow, w.app.backendAbandonedOverflow())
 	}
 	if endHosts != nil {
 		endHosts(receipt.err == nil)
@@ -224,7 +397,7 @@ func (e inlineRenderExecutor) submit(s renderSubmission, timing *gpu.RenderTimin
 		s.window.metricSurfaceEnd(timing, s.metrics.submitIDValue(), s.signal, receipt.err)
 		receipt.metrics = s.window.metricInlineReceipt(timing, s.metrics, receipt.outcome)
 	}
-	s.window.applyRenderReceipt(receipt, s.ownFrame)
+	s.window.applyRenderReceipt(receipt, s.ownFrame())
 	return !rejected
 }
 
@@ -404,14 +577,15 @@ func (w *windowRuntime) applyRenderReceipt(receipt renderReceipt, ownFrame bool)
 	}
 	var presentedMetrics firstFrameStartupMetrics
 	if frameMetricsEnabled {
-		if receipt.generation != 0 || receipt.metrics.submitIDValue() != 0 {
-			presentedMetrics = w.metricFrameReceipt(receipt.generation, receipt.metrics.submitIDValue(), receipt.outcome, receipt.metrics)
+		metricSubmitID := receipt.metrics.submitIDValue()
+		if receipt.generation != 0 || metricSubmitID != 0 {
+			presentedMetrics = w.metricFrameReceipt(receipt.generation, metricSubmitID, receipt.outcome, receipt.metrics)
 		}
-		if receipt.releaseDestroy != nil || receipt.windowClosed {
+		if receipt.releaseDestroy != nil || receipt.windowClosed() {
 			w.metricCloseWindow()
 		}
 	}
-	if receipt.slotFreed && w.animBackpressured && !w.closed {
+	if receipt.slotFreed() && w.animBackpressured && !w.closed {
 		w.animBackpressured = false
 		if w.plat != nil {
 			w.requestPlatformFrame()
@@ -420,13 +594,16 @@ func (w *windowRuntime) applyRenderReceipt(receipt renderReceipt, ownFrame bool)
 		}
 	}
 	if receipt.deviceEpoch != 0 && w.app != nil && receipt.deviceEpoch != w.app.deviceEpoch {
+		if w.trayPanel == nil && receipt.submitSeq != 0 {
+			w.frameSched.cancelSubmit(receipt.submitSeq)
+		}
 		w.discardHostFrame(receipt.generation)
 		return
 	}
 	if w.closed {
 		w.clearHostFrames()
 		// A late Present can still fail the device shared by surviving windows.
-		if receipt.outcome == renderFailed && receipt.deviceEpoch != 0 && (receipt.deviceFailed || receipt.abandonedOverflow) {
+		if receipt.outcome == renderFailed && receipt.deviceEpoch != 0 && (receipt.deviceFailed() || receipt.abandonedOverflow()) {
 			w.app.handleDeviceRecoveryFailure(receipt)
 		}
 		return
@@ -437,9 +614,12 @@ func (w *windowRuntime) applyRenderReceipt(receipt renderReceipt, ownFrame bool)
 	if receipt.generation != 0 {
 		w.completeHostFrame(receipt.generation, receipt.outcome)
 	}
-	if receipt.generation == 0 && receipt.surfaceReady {
+	if receipt.generation == 0 && receipt.surfaceReady() {
 		w.app.handleSurfaceReady(w, receipt.surfaceGen, receipt.deviceEpoch)
 		return
+	}
+	if receipt.outcome != renderPresented && w.trayPanel == nil && receipt.submitSeq != 0 {
+		w.frameSched.cancelSubmit(receipt.submitSeq)
 	}
 	if receipt.outcome == renderFailed {
 		if isHealthySceneContentReceipt(w.app, receipt) {
@@ -456,14 +636,20 @@ func (w *windowRuntime) applyRenderReceipt(receipt renderReceipt, ownFrame bool)
 	// Confirm healthy surface recovery as soon as a real frame presents on the
 	// current (deviceEpoch, surfaceGen) target, even if a newer logical frame
 	// has already superseded f.gen; visual presentation still tracks f.gen.
-	if receipt.generation != 0 && !receipt.surfaceReady &&
-		receipt.outcome == renderPresented && receipt.err == nil &&
-		(receipt.surfaceGen == 0 || w.surfaceGen == 0 || receipt.surfaceGen == w.surfaceGen) {
-		if w.surfaceState != surfaceRecovering && w.surfaceState != surfaceFailed {
-			w.noteSurfacePresented()
-		}
-		if frameMetricsEnabled {
-			w.profileFirstSubmit(receipt.generation, presentedMetrics, receipt.metrics.presentTime())
+	if receipt.generation != 0 && !receipt.surfaceReady() && receipt.outcome == renderPresented {
+		sameSurface := receipt.surfaceGen == 0 || w.surfaceGen == 0 || receipt.surfaceGen == w.surfaceGen
+		if receipt.err == nil && sameSurface {
+			if w.trayPanel == nil {
+				w.frameSched.notePresentedReceipt(receipt.submitSeq, receipt.acquireStalled(), w.expectsPresentationFeedback(), w.wallNow())
+			}
+			if w.surfaceState != surfaceRecovering && w.surfaceState != surfaceFailed {
+				w.noteSurfacePresented()
+			}
+			if frameMetricsEnabled {
+				w.profileFirstSubmit(receipt.generation, presentedMetrics, receipt.metrics.presentTime())
+			}
+		} else if w.trayPanel == nil && receipt.submitSeq != 0 {
+			w.frameSched.cancelSubmit(receipt.submitSeq)
 		}
 	}
 	f := w.presented
@@ -489,7 +675,7 @@ func (w *windowRuntime) applyRenderReceipt(receipt renderReceipt, ownFrame bool)
 	case renderRevoked:
 		w.visualStale = true
 	case renderOccluded:
-		w.noteOccluded(ownFrame || receipt.ownFrame)
+		w.noteOccluded(ownFrame || receipt.ownFrame())
 	case renderSkipped:
 		w.visualStale = true
 		if w.plat != nil && !w.platHidden {
@@ -525,7 +711,7 @@ func (w *windowRuntime) applySurfaceSize(width, height int) error {
 // after the native mode or registry has changed.
 func (w *windowRuntime) renderHostScene(s renderSubmission, timing *gpu.RenderTiming) error {
 	sc := s.scene
-	if len(w.hostImages) == 0 && (len(sc.Images) == 0 || len(w.hosts) == 0 && !s.hasExitGhosts) {
+	if len(w.hostImages) == 0 && (len(sc.Images) == 0 || len(w.hosts) == 0 && !s.hasExitGhosts()) {
 		return w.renderSurface(sc, timing)
 	}
 	next := w.nextHostImages[:0]

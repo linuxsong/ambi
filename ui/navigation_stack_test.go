@@ -1553,7 +1553,7 @@ func TestNavigationStackHiddenAncestorPopupsDoNotEscape(t *testing.T) {
 			nav := NewNavigationHistory("home")
 			var trig Ref
 			comboVal := ""
-			selIdx := 0
+			selKey := "Alpha"
 			dismisses := 0
 			nextClicks := 0
 			v := &navStackObservedView{
@@ -1595,8 +1595,9 @@ func TestNavigationStackHiddenAncestorPopupsDoNotEscape(t *testing.T) {
 						}
 					case "Select":
 						return NavigationPage{
-							Content: Select("sel", []string{"Alpha", "Beta"}, selIdx).
-								OnChange(func(_ *Cx, i int) { selIdx = i }).Width(160),
+							Content: SelectStrings("sel", []string{"Alpha", "Beta"}).
+								SelectedKey(selKey).
+								OnSelect(func(_ *Cx, key string, _ string) { selKey = key }).Width(160),
 						}
 					case "Combobox":
 						return NavigationPage{
@@ -1707,7 +1708,7 @@ func TestNavigationStackPopupShortcutMatrix(t *testing.T) {
 
 	t.Run("Select open blocks shortcuts", func(t *testing.T) {
 		nav := makeHistoryAtMiddle()
-		sel := 0
+		sel := "One"
 		v := &navStackObservedView{
 			nav:        nav,
 			headerMode: NavigationHeaderNever,
@@ -1715,8 +1716,9 @@ func TestNavigationStackPopupShortcutMatrix(t *testing.T) {
 			renderPage: func(_ *Cx, route string) NavigationPage {
 				if route == "page1" {
 					return NavigationPage{
-						Content: Select("sel", []string{"One", "Two"}, sel).
-							OnChange(func(_ *Cx, i int) { sel = i }).Width(160),
+						Content: SelectStrings("sel", []string{"One", "Two"}).
+							SelectedKey(sel).
+							OnSelect(func(_ *Cx, key string, _ string) { sel = key }).Width(160),
 					}
 				}
 				return NavigationPage{Content: Button("btn", route)}

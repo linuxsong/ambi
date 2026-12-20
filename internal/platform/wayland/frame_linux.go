@@ -3,7 +3,9 @@
 package wayland
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -135,6 +137,13 @@ func (f *framePacing) deliver(now time.Time) bool {
 type output struct {
 	id, version                            uint32
 	scale, refresh, nextScale, nextRefresh int32
+	xdgOutput                              uintptr
+	entry                                  wlOutputEntry
+}
+
+func (p *Platform) nextOutputGen() uint64 {
+	p.outputGenSeq++
+	return p.outputGenSeq
 }
 
 func (p *Platform) addOutput(id, version uint32) {
@@ -142,29 +151,171 @@ func (p *Platform) addOutput(id, version uint32) {
 	if proxy == 0 {
 		return
 	}
-	o := &output{id: id, version: p.client.version(proxy), scale: 1, nextScale: 1}
+	ver := p.client.version(proxy)
+	o := &output{
+		id:        id,
+		version:   ver,
+		scale:     1,
+		nextScale: 1,
+		entry:     newWLOutputEntry(id, ver, p.nextOutputGen()),
+	}
 	p.outputs[proxy] = o
 	p.listen(proxy, func(op uint32, a []uintptr) {
-		switch op {
-		case 1:
-			if uint32(a[0])&1 != 0 {
-				o.nextRefresh = int32(a[3])
-			}
-		case 3:
-			o.nextScale = max(1, int32(a[0]))
-		}
-		if op != 2 && o.version >= 2 {
-			return
-		}
-		if o.scale != o.nextScale || o.refresh != o.nextRefresh {
-			o.scale, o.refresh = o.nextScale, o.nextRefresh
-			for _, w := range p.windows {
-				if w.outputs[proxy] {
-					w.outputChanged()
-				}
-			}
-		}
+		p.handleWLOutputEvent(proxy, o, op, a)
 	})
+	p.bindXDGOutput(proxy, o)
+}
+
+func (p *Platform) handleWLOutputEvent(proxy uintptr, o *output, op uint32, a []uintptr) {
+	if p.outputs[proxy] != o {
+		return
+	}
+	wlChanged := false
+	switch op {
+	case 0:
+		wlChanged = o.entry.applyGeometry(nativeString(a[5]), nativeString(a[6]), int32(a[7]))
+	case 1:
+		flags := uint32(a[0])
+		wlChanged = o.entry.applyMode(flags, int32(a[1]), int32(a[2]), int32(a[3]))
+		if flags&1 != 0 {
+			o.nextRefresh = int32(a[3])
+		}
+	case 2:
+		p.commitWLOutput(proxy, o)
+		return
+	case 3:
+		factor := max(1, int32(a[0]))
+		o.nextScale = factor
+		wlChanged = o.entry.applyScale(factor)
+	case 4:
+		o.entry.applyName(nativeString(a[0]))
+	case 5:
+		o.entry.applyDescription(nativeString(a[0]))
+	}
+	if o.version <= 1 && wlChanged {
+		p.commitWLOutput(proxy, o)
+	}
+}
+
+func (p *Platform) bindXDGOutput(proxy uintptr, o *output) {
+	if p.outputManager == 0 || o == nil || o.xdgOutput != 0 {
+		return
+	}
+	gen := o.entry.gen
+	xo := p.create(p.outputManager, 1, "zxdg_output_v1", 0, proxy)
+	if xo == 0 {
+		return
+	}
+	o.xdgOutput = xo
+	if p.client != nil && p.client.version != nil {
+		if ver := p.client.version(xo); ver > 0 {
+			o.entry.xdgVersion = ver
+		}
+	}
+	p.listen(xo, func(op uint32, a []uintptr) {
+		p.handleXDGOutputEvent(proxy, o, gen, op, a)
+	})
+}
+
+func (p *Platform) handleXDGOutputEvent(proxy uintptr, o *output, gen uint64, op uint32, a []uintptr) {
+	cur := p.outputs[proxy]
+	if cur != o || cur.entry.gen != gen {
+		return
+	}
+	xdgChanged := false
+	switch op {
+	case 1:
+		xdgChanged = o.entry.applyXDGLogicalSize(int32(a[0]), int32(a[1]))
+	case 2:
+		// Always commit only XDG state on xdg_output.done so both strict v3
+		// compositors and transitional v3 compositors that still send done stay idempotent.
+		p.commitXDGOutput(o)
+		return
+	case 3:
+		xdgChanged = o.entry.applyXDGName(nativeString(a[0]))
+	case 4:
+		xdgChanged = o.entry.applyXDGDescription(nativeString(a[0]))
+	}
+	if o.version <= 1 && o.entry.xdgVersion >= 3 && xdgChanged {
+		p.commitXDGOutput(o)
+	}
+}
+
+func (p *Platform) commitWLOutput(proxy uintptr, o *output) {
+	clockChanged := o.scale != o.nextScale || o.refresh != o.nextRefresh
+	metaChanged := o.entry.commitWL()
+	if o.entry.xdgVersion >= 3 {
+		metaChanged = o.entry.commitXDG() || metaChanged
+	}
+	if clockChanged {
+		o.scale, o.refresh = o.nextScale, o.nextRefresh
+	}
+	if metaChanged {
+		p.displayDirty = true
+		platform.NoteExternalEvent(platform.ExternalEventSystemPref)
+	}
+	if !clockChanged {
+		return
+	}
+	for _, w := range p.windows {
+		if w.outputs[proxy] {
+			w.outputClockChanged()
+		}
+	}
+}
+
+func (p *Platform) commitXDGOutput(o *output) {
+	if !o.entry.commitXDG() {
+		return
+	}
+	p.displayDirty = true
+	platform.NoteExternalEvent(platform.ExternalEventSystemPref)
+}
+
+// Displays implements platform.DisplayManager with logical sizes from
+// zxdg_output_v1 when available and transform-aware wl_output fallback otherwise.
+func (p *Platform) Displays() []platform.DisplayInfo {
+	if p == nil || len(p.outputs) == 0 {
+		return nil
+	}
+	entries := make([]wlOutputEntry, 0, len(p.outputs))
+	for _, o := range p.outputs {
+		entries = append(entries, o.entry)
+	}
+	return wlNormalizeOutputDisplays(entries)
+}
+
+// WatchDisplays implements platform.DisplayManager. Passing nil stops notifying
+// and is idempotent.
+func (p *Platform) WatchDisplays(changed func()) {
+	if p == nil {
+		return
+	}
+	p.watchDisplays = changed
+	if changed == nil {
+		p.displayDirty = false
+	}
+}
+
+func (p *Platform) flushDisplayChanges() {
+	if p == nil || !p.displayDirty || p.shuttingDown {
+		return
+	}
+	p.displayDirty = false
+	wins := make([]*window, 0, len(p.windows))
+	for _, w := range p.windows {
+		wins = append(wins, w)
+	}
+	slices.SortFunc(wins, func(a, b *window) int {
+		return cmp.Compare(a.surface, b.surface)
+	})
+	hasWatcher := p.watchDisplays != nil
+	for _, w := range wins {
+		w.refreshDisplayOwnership(!hasWatcher)
+	}
+	if hasWatcher {
+		p.watchDisplays()
+	}
 }
 
 type outputClock struct {
@@ -366,7 +517,7 @@ type waylandPresentFrame struct {
 	limits          wlSizeLimits
 
 	callbackProxy atomic.Uintptr
-	framePresentationMetrics
+	framePresentationFeedback
 	ran atomic.Bool
 }
 
@@ -421,7 +572,7 @@ func (w *window) PreparePresent() platform.PresentationFrame {
 func (f *waylandPresentFrame) BeforePresent() {
 	w := f.w
 	p := w.p
-	f.prepareBeforePresentMetrics(w)
+	f.prepareBeforePresentFeedback(w)
 	if f.xdg != 0 {
 		if f.ackPending {
 			p.feedbackMu.Lock()
@@ -472,8 +623,8 @@ func (f *waylandPresentFrame) BeforePresent() {
 }
 
 // registerPresentationFeedbackLocked registers wp_presentation_feedback under
-// p.feedbackMu to update outputClock timing and, under ambi_metrics, forward
-// per-frame presentation metrics.
+// p.feedbackMu to update outputClock timing and forward per-frame presentation
+// feedback.
 func (f *waylandPresentFrame) registerPresentationFeedbackLocked(w *window, p *Platform) {
 	if f.presentation == 0 {
 		return
@@ -504,29 +655,25 @@ func (f *waylandPresentFrame) registerPresentationFeedbackLocked(w *window, p *P
 					phase = time.Time{}
 				}
 				w.clock.presentedAt(syncOutput, uint32(a[3]), phase, w.outputs)
-				f.deliverPresentedMetrics(w, at, refresh, ok)
+				f.deliverPresentedFeedback(w, at, refresh, ok)
 			}
 		case 2:
 			if !w.closed {
 				w.clock.discarded()
-				f.deliverDiscardedMetrics(w)
+				f.deliverDiscardedFeedback(w)
 			}
 		}
-		f.clearFeedbackProxyMetrics(fb)
+		f.clearFeedbackProxy(fb)
 		p.feedbackMu.Lock()
 		delete(w.feedback, fb)
 		p.destroyFeedbackLocked(fb)
 		p.feedbackMu.Unlock()
 	}) {
-		f.trackFeedbackProxyMetrics(fb)
+		f.trackFeedbackProxy(fb)
 		w.feedback[fb] = true
 	} else {
 		p.client.destroyProxy(fb)
 	}
-}
-
-func (w *window) abortPresentationFeedback(f *waylandPresentFrame) {
-	w.abortPresentationMetrics(f)
 }
 
 // CompletePresent implements platform.PresentationController on the UI thread.

@@ -1864,7 +1864,7 @@ func TestWebViewCompositedContextMenuDuringIMEPreedit(t *testing.T) {
 	h.nextFrame()
 	h.do(func() {
 		st := h.w.hosts["root/wv"]
-		if st == nil || st.ctxMenu == nil || st.ctxMenu.ms == nil || st.ctxMenu.ms.active != 0 {
+		if st == nil || st.ctxMenu == nil || st.ctxMenu.ms == nil || st.ctxMenu.ms.rootActive() != 0 {
 			t.Fatalf("arrow down did not highlight first context item: %+v", st)
 		}
 	})

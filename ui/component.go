@@ -80,6 +80,9 @@ func (s *componentSite) Build(cx *Cx) Element { return s.componentElement.(compo
 
 func (b *builder) componentIdentity(e *viewEntry, c componentElement, parent *node, scope string, direction LayoutDirection) componentElement {
 	r, found := e.comps[c]
+	if found && b.w.isRetiredNonManagedComp(e, c, r) {
+		r, found = builtComponent{}, false
+	}
 	if !found && len(b.w.componentSites) == 0 {
 		return c
 	}
@@ -117,6 +120,9 @@ func (b *builder) componentIdentity(e *viewEntry, c componentElement, parent *no
 				alias := new(componentSite)
 				*alias = site
 				b.w.componentSites[site] = alias
+				if tx := b.w.activeFrameTx(); tx != nil {
+					tx.noteAddedSite(site, alias)
+				}
 				return alias
 			}
 		}
@@ -142,9 +148,6 @@ type builtComponent struct {
 	output        uint64 // identifies its own Build output to nested components
 	dirty         bool          // a Value read by Build has changed
 	readFlags     viewReadFlags // dependency flags recorded during Build
-	overwritten   bool   // overwrote or replaced a previously committed output
-	committed     bool   // cached output was committed as part of a presented frame
-	tracked       bool   // candidate tracked for release or boundary inspection
 	el            Element
 	scope         string
 	readDirection LayoutDirection
@@ -241,6 +244,13 @@ func (b *builder) buildComponentWithCache(c componentElement, prevRowCache *view
 	return root
 }
 
+func (b *builder) curViewBuild() *viewBuildCache {
+	if n := len(b.viewBuilds); n != 0 {
+		return b.viewBuilds[n-1]
+	}
+	return nil
+}
+
 // componentOutput resolves the cached application callback independently of
 // the node build. Element-state writes may rebuild nodes using the same
 // output; Value writes and new properties must call Build again.
@@ -259,10 +269,6 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 		r, found = e.comps[c]
 		w.componentCacheVisits++
 		isDynamic = b.trackDynamicComponent(e, c)
-		if isDynamic && ordinaryComponent && found && !r.tracked {
-			r.tracked = true
-			e.comps[c] = r
-		}
 		if r.dirty && !w.verifying() {
 			if path {
 				w.componentPaths++
@@ -279,21 +285,8 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 			}
 			r.seen, r.seenPass = w.gen, w.passSeq
 			e.comps[c] = r
-			if ordinaryComponent && !w.verifying() {
-				var curBuild *viewBuildCache
-				if n := len(b.viewBuilds); n != 0 {
-					curBuild = b.viewBuilds[n-1]
-				}
-				switch {
-				case !r.committed || r.overwritten:
-					if r.overwritten {
-						w.recordCompOverwritten(e, c, compTxEntry{outer: curBuild, output: r.output})
-					} else {
-						w.recordCompPending(e, c, compTxEntry{outer: curBuild, output: r.output})
-					}
-				case r.tracked && r.build == nil:
-					w.recordCompTrackedOuter(e, c, compTxEntry{outer: curBuild, output: r.output})
-				}
+			if ordinaryComponent && !w.verifying() && r.build == nil {
+				w.recordNoBuildOuter(e, c, b.curViewBuild(), r.output, isDynamic, false)
 			}
 			return r.el, r.output, r.build
 		}
@@ -387,29 +380,23 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 			if w.layerComponents == nil {
 				w.layerComponents = make(map[componentUse]struct{})
 			}
-			w.layerComponents[componentUse{e, c}] = struct{}{}
+			use := componentUse{e, c}
+			if _, exists := w.layerComponents[use]; !exists {
+				w.layerComponents[use] = struct{}{}
+				if tx := w.activeFrameTx(); tx != nil {
+					tx.noteAddedLayerComp(use)
+				}
+			}
 		}
-		ordinary := !isSpecialCompSlot(c)
-		wasHistorical := !w.verifying() && ordinary &&
-			((found && (r.committed || r.overwritten)) || w.isCompCleared(e, c))
+		w.recordCompWrite(e, c, r, found)
 		w.staleView(r.build)
 		w.outputs++
-		tracked := !w.verifying() && ordinary && (w.isManagedComponent(e, c) || isDynamic)
 		r = builtComponent{el: el, scope: scope, readDirection: readDirection, direction: direction,
-			readFlags: readFlags, theme: b.th, overwritten: wasHistorical, tracked: tracked,
+			readFlags: readFlags, theme: b.th,
 			build: r.build, parentOutput: parentOutput, output: w.outputs, seen: w.gen, seenPass: w.passSeq}
 		e.comps[c] = r
-		if ordinary && !w.verifying() {
-			var curBuild *viewBuildCache
-			if n := len(b.viewBuilds); n != 0 {
-				curBuild = b.viewBuilds[n-1]
-			}
-			entry := compTxEntry{outer: curBuild, output: r.output}
-			if wasHistorical {
-				w.recordCompOverwritten(e, c, entry)
-			} else {
-				w.recordCompPending(e, c, entry)
-			}
+		if !isSpecialCompSlot(c) && !w.verifying() {
+			w.recordNoBuildOuter(e, c, b.curViewBuild(), r.output, isDynamic, true)
 		}
 		if slot, isSkip := c.(*skipSlot); isSkip && (w.twins || w.verifyIncremental) {
 			var failed string
@@ -430,6 +417,9 @@ func (b *builder) componentOutput(c componentElement, bc componentBuilder, e *vi
 func (w *windowRuntime) markComponentDirty(owner View, component Element, id string, cause renderCause, recordInterPass bool) {
 	if e := w.views[owner]; e != nil {
 		if r, ok := e.comps[component]; ok {
+			if tx := w.activeFrameTx(); tx != nil && w.interPass == nil {
+				tx.saveComp(e, component, r, true)
+			}
 			r.dirty = true
 			if frameMetricsEnabled {
 				r.metricValueSet(id, cause)
@@ -445,29 +435,6 @@ func (w *windowRuntime) markComponentDirty(owner View, component Element, id str
 
 func (w *windowRuntime) dirtyComponentSource(owner View, component Element, id string, cause renderCause) {
 	w.markComponentDirty(owner, component, id, cause, true)
-}
-
-// A first Value read can finish allocating its boundary before a later
-// element or paint callback fails the frame. Only a committed read promotes
-// the component: discard the attempted build while keeping the dirty output.
-func (w *windowRuntime) abandonComponentPromotion(v View, c Element) {
-	e := w.views[v]
-	if e == nil {
-		return
-	}
-	if r, ok := e.comps[c]; ok && r.build != nil {
-		w.replaceBuild(r.build)
-		r.build = nil
-		e.comps[c] = r
-	}
-	_, isSkip := c.(*skipSlot)
-	_, isForEach := c.(*forEachSlot)
-	_, isForEachRow := c.(*forEachRowComp)
-	_, alias := c.(*componentSite)
-	_, layer := w.layerComponents[componentUse{e, c}]
-	if !isSkip && !isForEach && !isForEachRow && !alias && !layer && len(w.keyedUses[keyedOwner{v, c}]) == 0 {
-		w.unmanageComponent(e, c)
-	}
 }
 
 func atScope(scope string) string {
@@ -575,6 +542,10 @@ func (w *windowRuntime) resetComponentOutput(e *viewEntry) {
 	if w.verifying() {
 		return
 	}
+	if tx := w.activeFrameTx(); tx != nil {
+		tx.noteRetiredViewOutput(e, e.output)
+		return
+	}
 	old := e.comps
 	e.comps = nil
 	delete(w.componentChildren, e)
@@ -585,16 +556,6 @@ func (w *windowRuntime) resetComponentOutput(e *viewEntry) {
 		}
 		e.comps[c] = old[c]
 		w.newComponents = append(w.newComponents, componentUse{e, c})
-	}
-	if e.committed && len(old) != 0 {
-		for c, or := range old {
-			if managed[c] || isSpecialCompSlot(c) || or.output == 0 {
-				continue
-			}
-			if or.committed || or.overwritten {
-				w.recordCompCleared(e, c)
-			}
-		}
 	}
 }
 
@@ -614,11 +575,8 @@ func (w *windowRuntime) manageComponent(e *viewEntry, c Element) {
 	if !entries[c] {
 		entries[c] = true
 		w.newComponents = append(w.newComponents, componentUse{e, c})
-	}
-	if !isSpecialCompSlot(c) {
-		if r, ok := e.comps[c]; ok && !r.tracked {
-			r.tracked = true
-			e.comps[c] = r
+		if tx := w.activeFrameTx(); tx != nil {
+			tx.noteAddedManaged(e, c)
 		}
 	}
 }
@@ -631,7 +589,7 @@ type componentChildren struct {
 	children map[Element]struct{}
 }
 
-func (w *windowRuntime) rememberComponentChild(e *viewEntry, output uint64, child Element) {
+func (w *windowRuntime) addComponentChildEdge(e *viewEntry, output uint64, child Element) {
 	if w.componentChildren == nil {
 		w.componentChildren = make(map[*viewEntry]map[uint64]map[Element]struct{})
 	}
@@ -648,11 +606,27 @@ func (w *windowRuntime) rememberComponentChild(e *viewEntry, output uint64, chil
 	children[child] = struct{}{}
 }
 
-func (w *windowRuntime) retireComponentChildren(e *viewEntry, output uint64) {
+func (w *windowRuntime) rememberComponentChild(e *viewEntry, output uint64, child Element) {
+	if tx := w.activeFrameTx(); tx != nil {
+		tx.notePendingChild(e, output, child)
+		return
+	}
+	w.addComponentChildEdge(e, output, child)
+}
+
+func (w *windowRuntime) retireComponentChildrenImmediate(e *viewEntry, output uint64) {
 	if group := w.componentChildren[e][output]; len(group) != 0 {
 		w.retiredChildren = append(w.retiredChildren, componentChildren{e, output, group})
 		delete(w.componentChildren[e], output)
 	}
+}
+
+func (w *windowRuntime) retireComponentChildren(e *viewEntry, output uint64) {
+	if tx := w.activeFrameTx(); tx != nil {
+		tx.noteRetiredOutput(e, output)
+		return
+	}
+	w.retireComponentChildrenImmediate(e, output)
 }
 
 func (w *windowRuntime) forgetComponentChild(e *viewEntry, output uint64, child Element) {
@@ -665,104 +639,6 @@ func (w *windowRuntime) forgetComponentChild(e *viewEntry, output uint64, child 
 			if len(siblings) == 0 {
 				delete(groups, output)
 			}
-		}
-	}
-}
-
-type retiredChildGroupKey struct {
-	owner  *viewEntry
-	output uint64
-}
-
-func (w *windowRuntime) undoRetiredComponentGroups(targets map[retiredChildGroupKey]struct{}) {
-	if len(targets) == 0 || len(w.retiredChildren) == 0 {
-		return
-	}
-	kept := w.retiredChildren[:0]
-	for _, g := range w.retiredChildren {
-		if _, ok := targets[retiredChildGroupKey{g.owner, g.output}]; ok {
-			for child := range g.children {
-				w.rememberComponentChild(g.owner, g.output, child)
-			}
-			continue
-		}
-		kept = append(kept, g)
-	}
-	clear(w.retiredChildren[len(kept):])
-	w.retiredChildren = kept
-}
-
-func (w *windowRuntime) liveRestoreOutputs(e *viewEntry, cache *map[*viewEntry]map[uint64]bool) map[uint64]bool {
-	if *cache != nil {
-		if live := (*cache)[e]; live != nil {
-			return live
-		}
-	} else {
-		*cache = make(map[*viewEntry]map[uint64]bool, 4)
-	}
-	live := make(map[uint64]bool, len(e.comps)+1)
-	if e.output != 0 {
-		live[e.output] = true
-	}
-	for _, r := range e.comps {
-		if r.output != 0 {
-			live[r.output] = true
-		}
-	}
-	for _, s := range w.stagedSkips {
-		if s.slotKey.owner == e && s.committedComp.output != 0 {
-			live[s.committedComp.output] = true
-		}
-	}
-	for _, s := range w.stagedForEaches {
-		if s.slotKey.owner != e {
-			continue
-		}
-		if s.hasSavedBuilt && s.savedBuilt.output != 0 {
-			live[s.savedBuilt.output] = true
-		} else if s.committedBuilt.output != 0 {
-			live[s.committedBuilt.output] = true
-		}
-		for _, row := range s.committedRows {
-			if row.committedBuilt.output != 0 {
-				live[row.committedBuilt.output] = true
-			}
-		}
-	}
-	(*cache)[e] = live
-	return live
-}
-
-func (w *windowRuntime) shouldRememberRestoredParent(e *viewEntry, prevParentOutput uint64, undo map[retiredChildGroupKey]struct{}, liveCache *map[*viewEntry]map[uint64]bool) bool {
-	if prevParentOutput == 0 {
-		return false
-	}
-	if prevParentOutput == e.output {
-		return true
-	}
-	if _, ok := undo[retiredChildGroupKey{e, prevParentOutput}]; ok {
-		return true
-	}
-	return w.liveRestoreOutputs(e, liveCache)[prevParentOutput]
-}
-
-func (w *windowRuntime) restoreComponentOwnership(e *viewEntry, child Element, prevParentOutput, targetOutput uint64, undo map[retiredChildGroupKey]struct{}, liveCache *map[*viewEntry]map[uint64]bool) {
-	if cur, ok := e.comps[child]; ok {
-		if cur.parentOutput != prevParentOutput {
-			w.forgetComponentChild(e, cur.parentOutput, child)
-			if w.shouldRememberRestoredParent(e, prevParentOutput, undo, liveCache) {
-				w.rememberComponentChild(e, prevParentOutput, child)
-			}
-		}
-		if cur.output != 0 && cur.output != targetOutput {
-			w.retireComponentChildren(e, cur.output)
-		}
-	}
-	if targetOutput != 0 {
-		if undo != nil {
-			undo[retiredChildGroupKey{e, targetOutput}] = struct{}{}
-		} else {
-			w.undoRetiredComponentGroups(map[retiredChildGroupKey]struct{}{{e, targetOutput}: {}})
 		}
 	}
 }
@@ -847,7 +723,6 @@ func (w *windowRuntime) commitComponents(gen uint64) {
 	for use := range w.layerComponents {
 		w.considerComponent(use, gen)
 	}
-	w.evictExitedOverwrittenStaticComps()
 	for len(w.retiredChildren) != 0 {
 		i := len(w.retiredChildren) - 1
 		g := w.retiredChildren[i]
@@ -866,30 +741,6 @@ func (w *windowRuntime) commitComponents(gen uint64) {
 	w.newComponents = w.newComponents[:0]
 }
 
-func (w *windowRuntime) evictExitedOverwrittenStaticComps() {
-	tx := w.compTx
-	if tx == nil || len(tx.overwritten) == 0 {
-		return
-	}
-	pass := w.passSeq
-	for use, entry := range tx.overwritten {
-		e, c := use.owner, use.component
-		if e == nil || !e.committed || w.views[e.view] != e {
-			continue
-		}
-		r, ok := e.comps[c]
-		if !ok || r.output != entry.output {
-			continue
-		}
-		if w.compTxReachedFinal(r, entry, pass) || w.isManagedComponent(e, c) {
-			continue
-		}
-		delete(e.comps, c)
-		w.forgetComponentChild(e, r.parentOutput, c)
-		w.retireComponentChildren(e, r.output)
-	}
-}
-
 func (w *windowRuntime) considerComponent(use componentUse, gen uint64) {
 	w.componentLifeVisits++
 	if frameMetricsEnabled {
@@ -902,7 +753,7 @@ func (w *windowRuntime) considerComponent(use componentUse, gen uint64) {
 	if !ok {
 		return
 	}
-	if r.seenPass == w.passSeq || w.held(r.build, gen) || (r.build == nil && w.compTxKeptInFinalPass(use, r.output)) {
+	if r.seenPass == w.passSeq || w.held(r.build, gen) || (r.build == nil && w.frameTxNoBuildKept(use, r.output, gen, w.passSeq)) {
 		return
 	}
 	w.releaseComponent(use, r)
@@ -934,7 +785,9 @@ func (w *windowRuntime) releaseComponent(use componentUse, r builtComponent) {
 	w.retireComponentChildren(use.owner, r.output)
 	switch s := use.component.(type) {
 	case *componentSite:
-		delete(w.componentSites, *s)
+		if w.componentSites[*s] == s {
+			delete(w.componentSites, *s)
+		}
 	case *skipSlot:
 		delete(w.skipSlots, s.slotKey)
 	case *forEachSlot:

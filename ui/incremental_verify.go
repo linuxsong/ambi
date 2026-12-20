@@ -350,7 +350,7 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 	}
 	c.handle = &Window{rt: c}
 	c.states = cloneVerifyStates(w.states)
-	c.views = cloneVerifyViews(w.views)
+	c.views = cloneVerifyViews(w.views, w.managedComponents, w.frameTx)
 	c.componentSites = maps.Clone(w.componentSites)
 	c.skipSlots = cloneVerifySkipSlots(w.skipSlots, c.views, false)
 	c.forEaches = cloneVerifyForEaches(w.forEaches, c.views, false)
@@ -444,7 +444,7 @@ func (w *windowRuntime) verificationRepaintClone() (*windowRuntime, error) {
 	if base == nil || base.views == nil {
 		return c, nil
 	}
-	c.views = cloneVerifyViews(base.views)
+	c.views = cloneVerifyViews(base.views, nil, nil)
 	for view, cur := range w.views {
 		if cur == nil {
 			continue
@@ -698,11 +698,22 @@ func snapshotVerifyViews(src map[View]*viewEntry) map[View]*viewEntry {
 	return out
 }
 
-func cloneVerifyViews(src map[View]*viewEntry) map[View]*viewEntry {
+func cloneVerifyViews(src map[View]*viewEntry, managed map[*viewEntry]map[Element]bool, tx *frameTx) map[View]*viewEntry {
 	out := make(map[View]*viewEntry, len(src))
 	for k, v := range src {
 		x := *v
-		x.comps = maps.Clone(v.comps)
+		if tx != nil && v.comps != nil && (len(tx.retiredViewOutputs[v]) != 0 || len(tx.retiredOutputs) != 0) {
+			x.comps = make(map[Element]builtComponent, len(v.comps))
+			mg := managed[v]
+			for ck, r := range v.comps {
+				if !mg[ck] && tx.isRetiredOutput(v, r.parentOutput) {
+					continue
+				}
+				x.comps[ck] = r
+			}
+		} else {
+			x.comps = maps.Clone(v.comps)
+		}
 		out[k] = &x
 	}
 	return out

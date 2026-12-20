@@ -277,9 +277,6 @@ type forEachSlot struct {
 	stagedDirtyRows   []*forEachRowEntry
 	stagedBuiltNodes  []*node
 	stagedCachedViews []*viewBuildCache
-	hasSavedBuilt     bool
-	savedBuilt        builtComponent
-	savedLocalGen     uint64
 }
 
 func (*forEachSlot) isElement() {}
@@ -570,87 +567,51 @@ func (base forEachReplayBase) selectRow(i int, k string, p forEachReplayPlan, ou
 	return base.byKey[k], false
 }
 
+func (w *windowRuntime) rollbackFreshForEachSlot(s *forEachSlot, e *viewEntry) {
+	delete(w.forEaches, s.slotKey)
+	if e != nil && w.views[e.view] == e {
+		w.forgetKeyedUses(e.view, s)
+		w.dropComponentValues(e.view, s)
+	}
+	for _, row := range s.stagedAdded {
+		if e != nil && w.views[e.view] == e {
+			w.forgetKeyedUses(e.view, row.comp)
+			w.dropComponentValues(e.view, row.comp)
+		}
+		row.clearStaged()
+	}
+}
+
+func (w *windowRuntime) rollbackCommittedForEachSlot(s *forEachSlot, e *viewEntry) {
+	for _, row := range s.stagedAdded {
+		if s.committedByKey[row.key] == row {
+			continue
+		}
+		if e != nil && w.views[e.view] == e {
+			w.forgetKeyedUses(e.view, row.comp)
+			w.dropComponentValues(e.view, row.comp)
+		}
+		row.clearStaged()
+	}
+	for _, row := range s.committedRows {
+		row.clearStaged()
+	}
+}
+
 func (w *windowRuntime) rollbackForEaches() {
 	if len(w.stagedForEaches) == 0 {
 		return
 	}
-	var undo map[retiredChildGroupKey]struct{}
-	var liveParents map[*viewEntry]map[uint64]bool
 	for i := len(w.stagedForEaches) - 1; i >= 0; i-- {
 		s := w.stagedForEaches[i]
 		e := s.slotKey.owner
 		if !s.committedValid || s.stagedFresh {
-			delete(w.forEaches, s.slotKey)
-			if e != nil && w.views[e.view] == e {
-				if r, ok := e.comps[s]; ok {
-					w.releaseComponent(componentUse{e, s}, r)
-				} else {
-					w.unmanageComponent(e, s)
-					w.forgetKeyedUses(e.view, s)
-					w.dropComponentValues(e.view, s)
-				}
-			}
-			for _, row := range s.stagedAdded {
-				if e != nil && w.views[e.view] == e {
-					if r, ok := e.comps[row.comp]; ok {
-						w.releaseComponent(componentUse{e, row.comp}, r)
-					} else {
-						w.unmanageComponent(e, row.comp)
-						w.forgetKeyedUses(e.view, row.comp)
-						w.dropComponentValues(e.view, row.comp)
-					}
-				}
-				row.clearStaged()
-			}
+			w.rollbackFreshForEachSlot(s, e)
 		} else {
-			for _, row := range s.stagedAdded {
-				if s.committedByKey[row.key] == row {
-					continue
-				}
-				if e != nil && w.views[e.view] == e {
-					if r, ok := e.comps[row.comp]; ok {
-						w.releaseComponent(componentUse{e, row.comp}, r)
-					} else {
-						w.unmanageComponent(e, row.comp)
-						w.forgetKeyedUses(e.view, row.comp)
-						w.dropComponentValues(e.view, row.comp)
-					}
-				}
-				row.clearStaged()
-			}
-			if undo == nil && (len(s.committedRows) != 0 || s.hasSavedBuilt || s.committedBuilt.output != 0) {
-				undo = make(map[retiredChildGroupKey]struct{}, len(s.committedRows)+1)
-			}
-			for _, row := range s.committedRows {
-				if e != nil && w.views[e.view] == e && row.committedBuilt.output != 0 {
-					w.restoreComponentOwnership(e, row.comp, row.committedBuilt.parentOutput, row.committedBuilt.output, undo, &liveParents)
-					restored := row.committedBuilt
-					cur, ok := e.comps[row.comp]
-					restored.dirty = restored.dirty || !ok || cur.dirty || cur.output != restored.output
-					e.comps[row.comp] = restored
-					w.staleView(row.committedBuilt.build)
-				}
-				row.clearStaged()
-			}
-			if e != nil && w.views[e.view] == e {
-				if s.hasSavedBuilt {
-					w.restoreComponentOwnership(e, s, s.savedBuilt.parentOutput, s.savedBuilt.output, undo, &liveParents)
-					restored := s.savedBuilt
-					restored.dirty = true
-					e.comps[s] = restored
-					s.committedLocalGen = s.savedLocalGen
-				} else if s.committedBuilt.output != 0 {
-					w.restoreComponentOwnership(e, s, s.committedBuilt.parentOutput, s.committedBuilt.output, undo, &liveParents)
-					restored := s.committedBuilt
-					restored.dirty = true
-					e.comps[s] = restored
-				}
-				w.staleView(e.comps[s].build)
-			}
+			w.rollbackCommittedForEachSlot(s, e)
 		}
 		s.clearStaged()
 	}
-	w.undoRetiredComponentGroups(undo)
 	clear(w.stagedForEaches)
 	w.stagedForEaches = w.stagedForEaches[:0]
 }
@@ -676,9 +637,6 @@ func (s *forEachSlot) clearStaged() {
 	clear(s.stagedBuiltNodes)
 	s.stagedBuiltNodes = s.stagedBuiltNodes[:0]
 	s.stagedCachedViews = nil
-	s.hasSavedBuilt = false
-	s.savedBuilt = builtComponent{}
-	s.savedLocalGen = 0
 }
 
 type forEachEvalStamp struct {
@@ -799,11 +757,6 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 	ownerOutput := b.parentOutput(owner, e)
 	r, found := e.comps[s]
 	rememberChild := b.componentOwner == e.view && (!found || r.parentOutput != ownerOutput)
-	if found && !s.hasSavedBuilt {
-		s.hasSavedBuilt = true
-		s.savedBuilt = r
-		s.savedLocalGen = s.committedLocalGen
-	}
 	activeLocalGen := s.activeLocalGen()
 	outerChanged := !found || r.output == 0 || r.parentOutput != ownerOutput || r.scope != feScope ||
 		activeLocalGen != b.localCallbackGen ||
@@ -871,6 +824,7 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 		feCache.valueBoundaries = 1
 	}
 
+	prevR := r
 	prevBuild := r.build
 	r = builtComponent{
 		scope:         feScope,
@@ -886,6 +840,7 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 	if e.comps == nil {
 		e.comps = map[Element]builtComponent{}
 	}
+	w.recordCompWrite(e, s, prevR, found)
 	e.comps[s] = r
 	w.componentCacheVisits++
 	if rememberChild {
@@ -948,6 +903,7 @@ func (b *builder) buildForEachChild(fe forEachElement, parent *node, owner View,
 			s.stagedAdded = append(s.stagedAdded, entry)
 		} else if rr, ok := e.comps[entry.comp]; ok {
 			if plan.rebuildAllRows || forceRowDirty || (km != nil && curVer != prevVer) {
+				w.recordCompWrite(e, entry.comp, rr, true)
 				rr.dirty = true
 				e.comps[entry.comp] = rr
 				w.staleView(rr.build)
@@ -1336,10 +1292,8 @@ func (b *builder) forEachPathStep(c *viewBuildCache, s *forEachSlot, d *viewBuil
 	}
 	w.stageForEachSlot(s)
 	r, hasR := e.comps[s]
-	if hasR && !s.hasSavedBuilt {
-		s.hasSavedBuilt = true
-		s.savedBuilt = r
-		s.savedLocalGen = s.committedLocalGen
+	if r.dirty || !hasR {
+		w.recordCompWrite(e, s, r, hasR)
 	}
 	r.seen, r.seenPass, r.dirty = w.gen, w.passSeq, false
 	e.comps[s] = r
@@ -1832,17 +1786,13 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 
 	// Re-subscribe struct source cleanly while keeping the slot's parentOutput ID
 	// shared by kept and newly added row entries.
-	r := e.comps[s]
-	if !s.hasSavedBuilt {
-		s.hasSavedBuilt = true
-		s.savedBuilt = r
-		s.savedLocalGen = s.committedLocalGen
-	}
+	r, hasR := e.comps[s]
 	s.stagedLocalGen = s.activeLocalGen()
 	feOutput := r.output
 	if feOutput == 0 {
 		w.outputs++
 		feOutput = w.outputs
+		w.recordCompWrite(e, s, r, hasR)
 		r.output = feOutput
 		e.comps[s] = r
 	}
@@ -2046,6 +1996,7 @@ func (b *builder) forEachSplicePath(c *viewBuildCache, s *forEachSlot, d *viewBu
 		entry.stagedVer = curVer
 		if rr, ok := e.comps[entry.comp]; ok {
 			if !sameNotifier || curVer != prevVer || (!usedDeltas && km == nil) {
+				w.recordCompWrite(e, entry.comp, rr, true)
 				rr.dirty = true
 				e.comps[entry.comp] = rr
 				w.staleView(rr.build)

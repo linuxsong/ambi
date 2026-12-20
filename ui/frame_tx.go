@@ -1,6 +1,9 @@
 package ui
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // candidateFocusSnapshot captures the window's pre-candidate focus state and
 // deduplicates build-time layer dismissals so a failed full build can restore
@@ -70,6 +73,32 @@ type savedTwinEntry struct {
 	prev    notifyTwin
 }
 
+type savedCompEntry struct {
+	existed bool
+	prev    builtComponent
+}
+
+type pendingComponentChild struct {
+	owner  *viewEntry
+	output uint64
+	child  Element
+}
+
+type retiredOutputKey struct {
+	owner  *viewEntry
+	output uint64
+}
+
+type noBuildOuterEntry struct {
+	outer  *viewBuildCache
+	output uint64
+}
+
+type componentSiteBackup struct {
+	site  componentSite
+	alias *componentSite
+}
+
 // frameTx holds uncommitted per-build-attempt candidate state that must stay
 // isolated from committed window state until Boundary 1 reconciliation.
 type frameTx struct {
@@ -103,6 +132,17 @@ type frameTx struct {
 	areaIDsMark   int
 	decoIDsMark   int
 	savedTwins    map[any]savedTwinEntry
+
+	savedComps         map[componentUse]savedCompEntry
+	noBuildOuter       map[componentUse]noBuildOuterEntry
+	pendingChildren    []pendingComponentChild
+	retiredOutputs     map[retiredOutputKey]struct{}
+	retiredViewOutputs map[*viewEntry]map[uint64]struct{}
+	addedSites         []componentSiteBackup
+	addedManaged       []componentUse
+	addedLayerComps    []componentUse
+	existingNewComps   map[componentUse]struct{}
+	newCompMark        int
 }
 
 func resetFrameTxSlice[T any](s []T) []T {
@@ -113,6 +153,14 @@ func resetFrameTxSlice[T any](s []T) []T {
 		return nil
 	}
 	return s[:0]
+}
+
+func resetFrameTxMap[K comparable, V any](m map[K]V) map[K]V {
+	if len(m) > pendingStyleIdxShrinkThreshold {
+		return nil
+	}
+	clear(m)
+	return m
 }
 
 func (tx *frameTx) reset() {
@@ -139,25 +187,24 @@ func (tx *frameTx) reset() {
 	tx.focusNeedsFrame = false
 	tx.focus.reset()
 
-	if len(tx.addedViews) > pendingStyleIdxShrinkThreshold {
-		tx.addedViews = nil
-	} else {
-		clear(tx.addedViews)
-	}
-	if len(tx.savedViews) > pendingStyleIdxShrinkThreshold {
-		tx.savedViews = nil
-	} else {
-		clear(tx.savedViews)
-	}
+	tx.addedViews = resetFrameTxMap(tx.addedViews)
+	tx.savedViews = resetFrameTxMap(tx.savedViews)
 	tx.freshStates = resetFrameTxSlice(tx.freshStates)
 	tx.animViewsMark = 0
 	tx.areaIDsMark = 0
 	tx.decoIDsMark = 0
-	if len(tx.savedTwins) > pendingStyleIdxShrinkThreshold {
-		tx.savedTwins = nil
-	} else {
-		clear(tx.savedTwins)
-	}
+	tx.savedTwins = resetFrameTxMap(tx.savedTwins)
+
+	tx.savedComps = resetFrameTxMap(tx.savedComps)
+	tx.noBuildOuter = resetFrameTxMap(tx.noBuildOuter)
+	tx.pendingChildren = resetFrameTxSlice(tx.pendingChildren)
+	tx.retiredOutputs = resetFrameTxMap(tx.retiredOutputs)
+	tx.retiredViewOutputs = resetFrameTxMap(tx.retiredViewOutputs)
+	tx.addedSites = resetFrameTxSlice(tx.addedSites)
+	tx.addedManaged = resetFrameTxSlice(tx.addedManaged)
+	tx.addedLayerComps = resetFrameTxSlice(tx.addedLayerComps)
+	tx.existingNewComps = resetFrameTxMap(tx.existingNewComps)
+	tx.newCompMark = 0
 }
 
 func (tx *frameTx) noteAddedView(v View, e *viewEntry) {
@@ -218,6 +265,149 @@ func (w *windowRuntime) saveViewWindowDep(e *viewEntry, flag viewWindowDeps) {
 		tx.saveView(e)
 	}
 	e.windowDeps |= flag
+}
+
+func (tx *frameTx) saveComp(e *viewEntry, c Element, prev builtComponent, existed bool) {
+	if tx == nil || e == nil || c == nil {
+		return
+	}
+	use := componentUse{owner: e, component: c}
+	if _, ok := tx.savedComps[use]; ok {
+		return
+	}
+	if tx.savedComps == nil {
+		tx.savedComps = make(map[componentUse]savedCompEntry)
+	}
+	prev.build = nil
+	tx.savedComps[use] = savedCompEntry{existed: existed, prev: prev}
+}
+
+func (w *windowRuntime) recordCompWrite(e *viewEntry, c Element, prev builtComponent, existed bool) {
+	if tx := w.activeFrameTx(); tx != nil {
+		tx.saveComp(e, c, prev, existed)
+	}
+}
+
+func (tx *frameTx) isSavedComp(use componentUse) bool {
+	_, ok := tx.savedComps[use]
+	return ok
+}
+
+func (tx *frameTx) setNoBuildOuter(use componentUse, outer *viewBuildCache, output uint64) {
+	if tx.noBuildOuter == nil {
+		tx.noBuildOuter = make(map[componentUse]noBuildOuterEntry)
+	}
+	tx.noBuildOuter[use] = noBuildOuterEntry{outer: outer, output: output}
+}
+
+func (tx *frameTx) noBuildOuterKept(use componentUse, output, pass uint64) bool {
+	entry, ok := tx.noBuildOuter[use]
+	return ok && entry.output == output && entry.outer != nil && entry.outer.used == pass
+}
+
+func (tx *frameTx) noteExistingNewComps(uses []componentUse) {
+	if tx.existingNewComps == nil {
+		tx.existingNewComps = make(map[componentUse]struct{}, len(uses))
+	}
+	for _, use := range uses {
+		tx.existingNewComps[use] = struct{}{}
+	}
+}
+
+func (tx *frameTx) isExistingNewComp(use componentUse) bool {
+	if len(tx.existingNewComps) == 0 {
+		return false
+	}
+	_, ok := tx.existingNewComps[use]
+	return ok
+}
+
+func (w *windowRuntime) recordNoBuildOuter(e *viewEntry, c Element, outer *viewBuildCache, output uint64, isDynamic, always bool) {
+	tx := w.activeFrameTx()
+	if tx == nil {
+		return
+	}
+	use := componentUse{owner: e, component: c}
+	if !always && !isDynamic && !w.isManagedComponent(e, c) && !tx.isSavedComp(use) && !tx.isExistingNewComp(use) {
+		return
+	}
+	tx.setNoBuildOuter(use, outer, output)
+}
+
+func (w *windowRuntime) frameTxNoBuildKept(use componentUse, output, gen, pass uint64) bool {
+	tx := w.frameTxScratch
+	if tx == nil || !tx.commitPending || tx.commitGen != gen {
+		return false
+	}
+	return tx.noBuildOuterKept(use, output, pass)
+}
+
+func (tx *frameTx) notePendingChild(e *viewEntry, output uint64, child Element) {
+	if e == nil || output == 0 || child == nil {
+		return
+	}
+	tx.pendingChildren = append(tx.pendingChildren, pendingComponentChild{owner: e, output: output, child: child})
+}
+
+func (tx *frameTx) noteRetiredOutput(e *viewEntry, output uint64) {
+	if e == nil || output == 0 {
+		return
+	}
+	if tx.retiredOutputs == nil {
+		tx.retiredOutputs = make(map[retiredOutputKey]struct{})
+	}
+	tx.retiredOutputs[retiredOutputKey{owner: e, output: output}] = struct{}{}
+}
+
+func (tx *frameTx) noteRetiredViewOutput(e *viewEntry, output uint64) {
+	if e == nil || output == 0 {
+		return
+	}
+	if tx.retiredViewOutputs == nil {
+		tx.retiredViewOutputs = make(map[*viewEntry]map[uint64]struct{})
+	}
+	outs := tx.retiredViewOutputs[e]
+	if outs == nil {
+		outs = make(map[uint64]struct{})
+		tx.retiredViewOutputs[e] = outs
+	}
+	outs[output] = struct{}{}
+}
+
+func (tx *frameTx) isRetiredOutput(e *viewEntry, output uint64) bool {
+	if tx == nil || e == nil || output == 0 {
+		return false
+	}
+	if oldOuts := tx.retiredViewOutputs[e]; len(oldOuts) != 0 {
+		if _, ok := oldOuts[output]; ok {
+			return true
+		}
+	}
+	if len(tx.retiredOutputs) != 0 {
+		_, ok := tx.retiredOutputs[retiredOutputKey{owner: e, output: output}]
+		return ok
+	}
+	return false
+}
+
+func (w *windowRuntime) isRetiredNonManagedComp(e *viewEntry, c Element, r builtComponent) bool {
+	tx := w.activeFrameTx()
+	if tx == nil || r.seenPass == w.passSeq || w.isManagedComponent(e, c) {
+		return false
+	}
+	return tx.isRetiredOutput(e, r.parentOutput)
+}
+
+func (tx *frameTx) noteAddedSite(site componentSite, alias *componentSite) {
+	tx.addedSites = append(tx.addedSites, componentSiteBackup{site: site, alias: alias})
+}
+
+func (tx *frameTx) noteAddedManaged(e *viewEntry, c Element) {
+	tx.addedManaged = append(tx.addedManaged, componentUse{owner: e, component: c})
+}
+
+func (tx *frameTx) noteAddedLayerComp(use componentUse) {
+	tx.addedLayerComps = append(tx.addedLayerComps, use)
 }
 
 func (tx *frameTx) appendPendingStyleWatch(st *elemState, nb *nodeBuild) {
@@ -314,6 +504,10 @@ func (w *windowRuntime) acquireFrameTx() *frameTx {
 	tx.animViewsMark = len(w.animViews)
 	tx.areaIDsMark = len(w.areaIDs)
 	tx.decoIDsMark = len(w.decoIDs)
+	tx.newCompMark = len(w.newComponents)
+	if len(w.newComponents) != 0 {
+		tx.noteExistingNewComps(w.newComponents)
+	}
 	return tx
 }
 
@@ -836,11 +1030,123 @@ func (w *windowRuntime) restoreCandidateTwins(tx *frameTx) {
 	clear(w.compOrders)
 }
 
+func (w *windowRuntime) publishPendingComponentChildren(tx *frameTx) {
+	for _, ch := range tx.pendingChildren {
+		e := ch.owner
+		if e == nil || w.views[e.view] != e {
+			continue
+		}
+		if r, ok := e.comps[ch.child]; ok && r.parentOutput == ch.output {
+			w.addComponentChildEdge(e, ch.output, ch.child)
+		}
+	}
+}
+
+func (w *windowRuntime) retireSupersededViewOutputs(tx *frameTx) {
+	for e, oldOutputs := range tx.retiredViewOutputs {
+		if e == nil || w.views[e.view] != e {
+			continue
+		}
+		managed := w.managedComponents[e]
+		for c, r := range e.comps {
+			if _, retired := oldOutputs[r.parentOutput]; !retired {
+				continue
+			}
+			if managed[c] {
+				w.newComponents = append(w.newComponents, componentUse{owner: e, component: c})
+				continue
+			}
+			delete(e.comps, c)
+			w.forgetComponentChild(e, r.parentOutput, c)
+			w.retireComponentChildrenImmediate(e, r.output)
+		}
+	}
+}
+
+func (w *windowRuntime) evictExitedCandidateStaticComps(f *frame, tx *frameTx) {
+	pass := f.pass
+	for use := range tx.savedComps {
+		e, c := use.owner, use.component
+		if e == nil || w.views[e.view] != e || isSpecialCompSlot(c) || w.isManagedComponent(e, c) {
+			continue
+		}
+		r, ok := e.comps[c]
+		if !ok || r.seenPass == pass || w.held(r.build, f.gen) || tx.noBuildOuterKept(use, r.output, pass) {
+			continue
+		}
+		delete(e.comps, c)
+		w.forgetComponentChild(e, r.parentOutput, c)
+		w.retireComponentChildrenImmediate(e, r.output)
+	}
+}
+
+// reconcileDeferredComponentRetirements applies deferred build-time component
+// edges and output retirements once at Boundary 1 against the winning frame f,
+// before commitForEaches and commitLiveness run.
+func (w *windowRuntime) reconcileDeferredComponentRetirements(f *frame) {
+	tx := w.frameTxScratch
+	if tx == nil || !tx.commitPending || tx.commitGen != f.gen {
+		return
+	}
+	// Step A: publish edges belonging to winning parent outputs first so later
+	// retirements cascade across multi-pass replacements.
+	w.publishPendingComponentChildren(tx)
+	// Step B: retire only direct children still bound to superseded view outputs.
+	w.retireSupersededViewOutputs(tx)
+	// Step C: retire outputs superseded by component rebuilds.
+	for key := range tx.retiredOutputs {
+		if key.owner != nil && w.views[key.owner.view] == key.owner {
+			w.retireComponentChildrenImmediate(key.owner, key.output)
+		}
+	}
+	// Step D: evict non-managed static components touched in losing passes.
+	w.evictExitedCandidateStaticComps(f, tx)
+}
+
+func (w *windowRuntime) restoreCandidateComps(tx *frameTx) {
+	for use, entry := range tx.savedComps {
+		e, c := use.owner, use.component
+		if e == nil {
+			continue
+		}
+		if cur, ok := e.comps[c]; ok && cur.build != nil {
+			w.staleView(cur.build)
+		}
+		if entry.existed {
+			if e.comps == nil {
+				e.comps = make(map[Element]builtComponent)
+			}
+			prev := entry.prev
+			prev.build = nil
+			e.comps[c] = prev
+		} else {
+			delete(e.comps, c)
+			w.forgetKeyedUses(e.view, c)
+		}
+	}
+	for _, b := range slices.Backward(tx.addedSites) {
+		if w.componentSites[b.site] == b.alias {
+			delete(w.componentSites, b.site)
+		}
+	}
+	for _, use := range slices.Backward(tx.addedManaged) {
+		w.unmanageComponent(use.owner, use.component)
+	}
+	for _, use := range slices.Backward(tx.addedLayerComps) {
+		delete(w.layerComponents, use)
+	}
+	if tx.newCompMark < len(w.newComponents) {
+		clear(w.newComponents[tx.newCompMark:])
+		w.newComponents = w.newComponents[:tx.newCompMark]
+	}
+}
+
 func (w *windowRuntime) rollbackCandidateTruth(tx *frameTx, ip *interPassRecord) {
 	if tx == nil || w.closed {
 		return
 	}
 	w.restoreCandidateFocus(tx)
+	w.restoreCandidateComps(tx)
 	w.restoreCandidateViews(tx)
 	w.restoreCandidateFreshStates(tx, ip)
 	w.restoreCandidateMarkers(tx)

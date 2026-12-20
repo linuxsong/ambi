@@ -1356,44 +1356,19 @@ func TestFailedCandidateEditorDecorationIsolated(t *testing.T) {
 		if ac := h.w.states[edID].area; len(ac.runs) != 0 {
 			t.Fatalf("expected regular plain runs after focused TextLines, got %v", ac.runs)
 		}
+		if !h.w.views[root].dirty || !h.w.repaintBlocked {
+			t.Fatalf("expected dirty root and repaintBlocked after failed frame: dirty=%v blocked=%v", h.w.views[root].dirty, h.w.repaintBlocked)
+		}
+		if gotFaces := editorGlyphFaces(); !slices.Equal(gotFaces, regularFaces) {
+			t.Fatalf("failed frame leaked bold glyphs into presented frame: got faces %v, want %v", gotFaces, regularFaces)
+		}
 	})
 
-	// 2. Hover state repaint (tryPaintFrame) must keep regular-weight glyphs.
+	// 2. Recovery via hover without panicking Canvas commits the bold decoration legitimately.
+	h.do(func() { addPanicCanvas = false })
 	if err := h.Hover("root/hover"); err != nil {
 		t.Fatal(err)
 	}
-	assertStateRepaint(t, h, true)
-	h.do(func() {
-		gotFaces := editorGlyphFaces()
-		if !slices.Equal(gotFaces, regularFaces) {
-			t.Fatalf("hover tryPaintFrame leaked bold glyphs: got faces %v, want %v", gotFaces, regularFaces)
-		}
-		if ac := h.w.states[edID].area; len(ac.runs) != 0 || ac.blocks.LineCount() != regularLines {
-			t.Fatalf("hover tryPaintFrame runs=%v lines=%d, want plain & %d", ac.runs, ac.blocks.LineCount(), regularLines)
-		}
-	})
-
-	// 3. Spinner indicator animation repaint (repaintFrame) must also keep regular-weight glyphs & TextLines.
-	var beforeGen uint64
-	h.do(func() { beforeGen = h.w.presented.gen })
-	h.Advance(100 * time.Millisecond)
-	assertStateRepaint(t, h, true)
-	h.do(func() {
-		if h.w.presented.gen <= beforeGen {
-			t.Fatalf("expected Spinner repaintFrame to commit a new frame: presented.gen=%d, want > %d", h.w.presented.gen, beforeGen)
-		}
-		gotFaces := editorGlyphFaces()
-		if !slices.Equal(gotFaces, regularFaces) {
-			t.Fatalf("Spinner repaintFrame leaked bold glyphs: got faces %v, want %v", gotFaces, regularFaces)
-		}
-		snap, ok := (*platformHandler)(h.w).TextLines(edID)
-		if !ok || snap.LineCount() != regularLines {
-			t.Fatalf("focused TextLines after repaintFrame: ok=%v lines=%d, want %d", ok, snap.LineCount(), regularLines)
-		}
-	})
-
-	// 4. Recovery without panicking Canvas now commits the bold decoration legitimately.
-	update(h, root, func() { addPanicCanvas = false })
 	noErrors(t, h)
 	h.do(func() {
 		snap, ok := (*platformHandler)(h.w).TextLines(edID)

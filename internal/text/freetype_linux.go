@@ -9,6 +9,7 @@ import (
 	"math"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -29,7 +30,9 @@ import (
 const (
 	ftLibName = "libfreetype.so.6"
 
-	ftFaceFlagTricky = 1 << 13
+	ftFaceFlagScalable = 1 << 0
+	ftFaceFlagSFNT     = 1 << 3
+	ftFaceFlagTricky   = 1 << 13
 
 	ftLoadNoScale         = 1 << 0
 	ftLoadRender          = 1 << 2
@@ -193,12 +196,18 @@ func probeFreeTypeABI(fns *ftLibFuncs) error {
 	ttf := goregular.TTF
 	var face uintptr
 	rc := fns.newMemoryFace(lib, &ttf[0], int64(len(ttf)), 0, &face)
-	runtime.KeepAlive(ttf)
 	if rc != 0 || face == 0 {
+		runtime.KeepAlive(ttf)
 		return fmt.Errorf("text: FreeType ABI probe FT_New_Memory_Face failed: %d", rc)
 	}
+	// LIFO defers: release face before allowing ttf backing bytes to be collected.
+	defer runtime.KeepAlive(ttf)
 	defer fns.doneFace(face)
 
+	flags := ftReadI64(face, ftFaceOffFlags)
+	if flags&ftFaceFlagTricky != 0 || flags&(ftFaceFlagScalable|ftFaceFlagSFNT) != (ftFaceFlagScalable|ftFaceFlagSFNT) {
+		return fmt.Errorf("text: FreeType ABI probe unexpected face_flags=0x%x", flags)
+	}
 	if upem := ftReadU16(face, ftFaceOffUnitsPerEM); upem != 2048 {
 		return fmt.Errorf("text: FreeType ABI probe units_per_EM=%d, want 2048", upem)
 	}
@@ -281,7 +290,8 @@ func verifyFTProbeBitmap(slot uintptr) error {
 type ftLibHandle struct {
 	lib    uintptr
 	faces  map[uintptr]struct{}
-	closed bool
+	closed atomic.Bool
+	done   atomic.Bool
 }
 
 func newFTLibHandle() (*ftLibHandle, error) {
@@ -299,7 +309,7 @@ func newFTLibHandle() (*ftLibHandle, error) {
 }
 
 func (h *ftLibHandle) openFace(spec *ftFaceSpec) (*ftFace, error) {
-	if h == nil || h.closed || h.lib == 0 {
+	if h == nil || h.closed.Load() || h.lib == 0 {
 		return nil, errNoFreeType
 	}
 	if spec == nil || spec.path == "" || !validFTFaceIndex(spec.index) {
@@ -338,7 +348,7 @@ func (h *ftLibHandle) openFace(spec *ftFaceSpec) (*ftFace, error) {
 }
 
 func (h *ftLibHandle) closeFacePtr(ptr uintptr) {
-	if h == nil || h.closed || ptr == 0 {
+	if h == nil || h.closed.Load() || ptr == 0 {
 		return
 	}
 	if _, ok := h.faces[ptr]; ok {
@@ -348,10 +358,9 @@ func (h *ftLibHandle) closeFacePtr(ptr uintptr) {
 }
 
 func (h *ftLibHandle) close() {
-	if h == nil || h.closed {
+	if h == nil || !h.closed.CompareAndSwap(false, true) {
 		return
 	}
-	h.closed = true
 	for ptr := range h.faces {
 		delete(h.faces, ptr)
 		ftDoneFace(ptr)
@@ -361,10 +370,11 @@ func (h *ftLibHandle) close() {
 		ftDoneFreeType(h.lib)
 		h.lib = 0
 	}
+	h.done.Store(true)
 }
 
 func (h *ftLibHandle) released() bool {
-	return h == nil || h.closed
+	return h == nil || h.done.Load()
 }
 
 // ftLibrary is FontSystem's private FreeType library, guarded by FontSystem.mu
@@ -389,29 +399,34 @@ func (l *ftLibrary) openFontFace(path string, index int, variable bool, wght, op
 	if l == nil || l.handle == nil {
 		return nil, errNoFreeType
 	}
+	defer runtime.KeepAlive(l)
 	baseSpec := newFTFaceSpec(path, index, nil)
 	face, err := l.handle.openFace(baseSpec)
 	if err != nil {
 		return nil, err
 	}
-	if variable && (isPositiveFinite(wght) || isPositiveFinite(opsz)) {
-		if fvarRaw := face.table(tagFvar); len(fvarRaw) > 0 {
-			coords, apply, err := varCoordsFromFvar(fvarRaw, wght, opsz)
-			if err != nil {
-				face.close()
-				return nil, err
-			}
-			if apply && len(coords) > 0 {
-				rc := ftSetVarDesignCoordinates(face.ptr, uint32(len(coords)), &coords[0])
-				runtime.KeepAlive(coords)
-				if rc != 0 {
-					face.close()
-					return nil, fmt.Errorf("text: FreeType FT_Set_Var_Design_Coordinates(%s[%d]): %d", path, index, rc)
-				}
-				face.spec = newFTFaceSpec(path, index, coords)
-			}
-		}
+	if !variable || (!isPositiveFinite(wght) && !isPositiveFinite(opsz)) {
+		return face, nil
 	}
+	fvarRaw := face.table(tagFvar)
+	if len(fvarRaw) == 0 {
+		return face, nil
+	}
+	coords, apply, err := varCoordsFromFvar(fvarRaw, wght, opsz)
+	if err != nil {
+		face.close()
+		return nil, err
+	}
+	if !apply || len(coords) == 0 {
+		return face, nil
+	}
+	rc := ftSetVarDesignCoordinates(face.ptr, uint32(len(coords)), &coords[0])
+	runtime.KeepAlive(coords)
+	if rc != 0 {
+		face.close()
+		return nil, fmt.Errorf("text: FreeType FT_Set_Var_Design_Coordinates(%s[%d]): %d", path, index, rc)
+	}
+	face.spec = newFTFaceSpec(path, index, coords)
 	return face, nil
 }
 
@@ -419,6 +434,7 @@ func (l *ftLibrary) rasterizeSpecTemp(spec *ftFaceSpec, oblique, bold bool, key 
 	if l == nil || l.handle == nil || spec == nil {
 		return nil, 0, 0, false
 	}
+	defer runtime.KeepAlive(l)
 	face, err := l.handle.openFace(spec)
 	if err != nil {
 		return nil, 0, 0, false
@@ -434,13 +450,6 @@ func (l *ftLibrary) close() {
 	l.cleanup.Stop()
 	l.handle.close()
 	l.scratch = nil
-}
-
-type sceneGlyphArgs struct {
-	gid    font.GID
-	emSize float32
-	shift  float32
-	tone   uint8
 }
 
 // ftFace wraps one FT_Face owned by an ftLibHandle.
@@ -554,7 +563,7 @@ func newFTRasterizer() (*ftRasterizer, error) {
 }
 
 func (fr *ftRasterizer) getOrOpen(spec *ftFaceSpec) (*ftFace, error) {
-	if fr == nil || fr.handle == nil || fr.handle.closed {
+	if fr == nil || fr.handle == nil || fr.handle.closed.Load() {
 		return nil, errNoFreeType
 	}
 	if f, ok := fr.cache.get(spec); ok && f != nil && !f.closed {
@@ -597,6 +606,7 @@ func rasterizeFTFace(f *ftFace, gid font.GID, emSize, shift float32, oblique, bo
 	}
 	if f.lastSize26_6 != charSize {
 		if ftSetCharSize(f.ptr, 0, charSize, 72, 72) != 0 {
+			f.lastSize26_6 = 0
 			return nil, 0, 0, false
 		}
 		f.lastSize26_6 = charSize

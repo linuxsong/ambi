@@ -25,14 +25,16 @@ func buildTestFvarTable(axes []struct {
 	be.PutUint16(buf[6:8], 2)          // countSizePairs
 	be.PutUint16(buf[8:10], uint16(len(axes)))
 	be.PutUint16(buf[10:12], axisSize)
-	be.PutUint16(buf[12:14], 0) // instanceCount
-	be.PutUint16(buf[14:16], 0) // instanceSize
+	be.PutUint16(buf[12:14], 0)                     // instanceCount
+	be.PutUint16(buf[14:16], uint16(len(axes)*4+4)) // instanceSize (OpenType 1.8)
 	for i, a := range axes {
 		off := headerSize + i*axisSize
 		be.PutUint32(buf[off:off+4], uint32(a.tag))
 		be.PutUint32(buf[off+4:off+8], uint32(int32(math.Round(float64(a.min)*65536))))
 		be.PutUint32(buf[off+8:off+12], uint32(int32(math.Round(float64(a.def)*65536))))
 		be.PutUint32(buf[off+12:off+16], uint32(int32(math.Round(float64(a.maxVal)*65536))))
+		be.PutUint16(buf[off+16:off+18], 0)   // flags
+		be.PutUint16(buf[off+18:off+20], 256) // axisNameID
 	}
 	return buf
 }
@@ -153,11 +155,21 @@ func TestFreeTypeFaceCacheLRUEviction(t *testing.T) {
 		t.Fatalf("cache.get(0) = (%v, %v), want slot 0", got, ok)
 	}
 
-	// Update existing slot 2: must not evict.
+	// Update existing slot 2 with a distinct handle: old handle must be closed once,
+	// without evicting any other slot or growing cache capacity.
+	old2 := handles[2]
 	updated2 := &fakeHandle{id: 2}
 	cache.put(makeSpec(2), updated2)
-	if len(closedOrder) != 0 || cache.len() != ftFaceCacheCap {
-		t.Fatalf("updating existing entry evicted or grew cache: len=%d closed=%v", cache.len(), closedOrder)
+	if cache.len() != ftFaceCacheCap {
+		t.Fatalf("updating existing entry changed cache len: %d", cache.len())
+	}
+	if old2.closed != 1 || updated2.closed != 0 || len(closedOrder) != 1 || closedOrder[0] != 2 {
+		t.Fatalf("replacing slot 2: old.closed=%d new.closed=%d closed=%v", old2.closed, updated2.closed, closedOrder)
+	}
+	// Replacing with the identical handle pointer must not close it.
+	cache.put(makeSpec(2), updated2)
+	if updated2.closed != 0 || len(closedOrder) != 1 {
+		t.Fatalf("re-putting identical handle closed it: new.closed=%d closed=%v", updated2.closed, closedOrder)
 	}
 
 	// Insert 65th entry: slot 1 must be evicted and closed.
@@ -167,8 +179,8 @@ func TestFreeTypeFaceCacheLRUEviction(t *testing.T) {
 	if cache.len() != ftFaceCacheCap {
 		t.Fatalf("cache len after 65th insert = %d, want %d", cache.len(), ftFaceCacheCap)
 	}
-	if len(closedOrder) != 1 || closedOrder[0] != 1 || handles[1].closed != 1 {
-		t.Fatalf("evicted = %v, slot1.closed=%d, want [1]", closedOrder, handles[1].closed)
+	if len(closedOrder) != 2 || closedOrder[1] != 1 || handles[1].closed != 1 {
+		t.Fatalf("evicted = %v, slot1.closed=%d, want [2, 1]", closedOrder, handles[1].closed)
 	}
 	if _, ok := cache.get(makeSpec(1)); ok {
 		t.Fatal("evicted slot 1 remained in cache")
@@ -181,17 +193,26 @@ func TestFreeTypeFaceCacheLRUEviction(t *testing.T) {
 	h65 := &fakeHandle{id: 65}
 	handles[65] = h65
 	cache.put(makeSpec(65), h65)
-	if len(closedOrder) != 2 || closedOrder[1] != 3 {
-		t.Fatalf("second eviction = %v, want [1, 3]", closedOrder)
+	if len(closedOrder) != 3 || closedOrder[2] != 3 {
+		t.Fatalf("second eviction = %v, want [2, 1, 3]", closedOrder)
 	}
 
-	// closeAll releases all 64 remaining entries and is idempotent.
+	// closeAll releases all 64 remaining entries and is idempotent:
+	// all 67 distinct handles (0..65 plus replacement for slot 2) close exactly once.
 	cache.closeAll()
-	if cache.len() != 0 || len(closedOrder) != 66 {
-		t.Fatalf("after closeAll: len=%d closed=%d, want 0 and 66", cache.len(), len(closedOrder))
+	if cache.len() != 0 || len(closedOrder) != 67 {
+		t.Fatalf("after closeAll: len=%d closed=%d, want 0 and 67", cache.len(), len(closedOrder))
+	}
+	for i, h := range handles {
+		if h.closed != 1 {
+			t.Fatalf("handles[%d].closed = %d, want 1", i, h.closed)
+		}
+	}
+	if updated2.closed != 1 {
+		t.Fatalf("updated2.closed = %d, want 1", updated2.closed)
 	}
 	cache.closeAll()
-	if len(closedOrder) != 66 {
+	if len(closedOrder) != 67 {
 		t.Fatalf("second closeAll closed entries again: %d", len(closedOrder))
 	}
 }

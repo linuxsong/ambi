@@ -365,14 +365,17 @@ func (fs *FontSystem) registerGoFonts() error {
 	return nil
 }
 
-func (fs *FontSystem) canUseDirectWrite(r *faceRec) bool {
-	return fs.directWrite && r.data == nil && r.source == nil &&
+func isSystemDiskMonoFace(r *faceRec) bool {
+	return r.data == nil && r.source == nil &&
 		r.path != "" && !strings.HasPrefix(r.path, "go:") && r.color == NoColor
 }
 
+func (fs *FontSystem) canUseDirectWrite(r *faceRec) bool {
+	return fs.directWrite && isSystemDiskMonoFace(r)
+}
+
 func (fs *FontSystem) canUseFreeType(r *faceRec) bool {
-	return fs.freeType && r.data == nil && r.source == nil &&
-		r.path != "" && !strings.HasPrefix(r.path, "go:") && r.color == NoColor
+	return fs.freeType && isSystemDiskMonoFace(r)
 }
 
 func (fs *FontSystem) openFTFace(path string, index int, variable bool, wght, opsz float32) (*ftFace, error) {

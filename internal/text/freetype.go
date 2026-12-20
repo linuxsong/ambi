@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/go-text/typesetting/font"
 	"github.com/go-text/typesetting/font/opentype/tables"
 )
 
@@ -29,6 +30,13 @@ type ftMatrix struct {
 	xx, xy, yx, yy int64
 }
 
+type sceneGlyphArgs struct {
+	gid    font.GID
+	emSize float32
+	shift  float32
+	tone   uint8
+}
+
 // ftFaceSpec is the immutable, pointer-free descriptor published to
 // rasterFaceSpec so a lock-free GlyphRasterizer can open and cache private
 // FT_Face handles in its own FT_Library without referencing FontSystem state.
@@ -36,6 +44,7 @@ type ftFaceSpec struct {
 	path      string
 	index     int
 	varCoords []int64
+	key       ftFaceCacheKey
 }
 
 func newFTFaceSpec(path string, index int, varCoords []int64) *ftFaceSpec {
@@ -43,11 +52,13 @@ func newFTFaceSpec(path string, index int, varCoords []int64) *ftFaceSpec {
 	if len(varCoords) > 0 {
 		coords = slices.Clone(varCoords)
 	}
-	return &ftFaceSpec{
+	spec := &ftFaceSpec{
 		path:      path,
 		index:     index,
 		varCoords: coords,
 	}
+	spec.key = computeFTFaceCacheKey(path, index, coords)
+	return spec
 }
 
 type ftFaceCacheKey struct {
@@ -56,28 +67,32 @@ type ftFaceCacheKey struct {
 	coords string
 }
 
-func (s *ftFaceSpec) cacheKey() ftFaceCacheKey {
-	if s == nil {
-		return ftFaceCacheKey{}
-	}
+func computeFTFaceCacheKey(path string, index int, varCoords []int64) ftFaceCacheKey {
 	var coords string
-	if len(s.varCoords) > 0 {
-		buf := make([]byte, 0, len(s.varCoords)*8)
-		for _, c := range s.varCoords {
+	if len(varCoords) > 0 {
+		buf := make([]byte, 0, len(varCoords)*8)
+		for _, c := range varCoords {
 			buf = binary.LittleEndian.AppendUint64(buf, uint64(c))
 		}
 		coords = string(buf)
 	}
 	return ftFaceCacheKey{
-		path:   s.path,
-		index:  s.index,
+		path:   path,
+		index:  index,
 		coords: coords,
 	}
 }
 
+func (s *ftFaceSpec) cacheKey() ftFaceCacheKey {
+	if s == nil {
+		return ftFaceCacheKey{}
+	}
+	return s.key
+}
+
 // ftFaceCache wraps fixedLRU with a fixed capacity of ftFaceCacheCap and invokes
-// closeFn whenever an entry is evicted or closed.
-type ftFaceCache[V any] struct {
+// closeFn whenever an entry is replaced, evicted, or closed.
+type ftFaceCache[V comparable] struct {
 	lru     fixedLRU[ftFaceCacheKey, V]
 	closeFn func(V)
 }
@@ -99,7 +114,15 @@ func (c *ftFaceCache[V]) put(spec *ftFaceSpec, v V) {
 	if c.lru.cap <= 0 {
 		c.lru.cap = ftFaceCacheCap
 	}
-	_, evicted, ok := c.lru.put(spec.cacheKey(), v)
+	key := spec.cacheKey()
+	if old, exists := c.lru.get(key); exists {
+		_, _, _ = c.lru.put(key, v)
+		if old != v && c.closeFn != nil {
+			c.closeFn(old)
+		}
+		return
+	}
+	_, evicted, ok := c.lru.put(key, v)
 	if ok && c.closeFn != nil {
 		c.closeFn(evicted)
 	}

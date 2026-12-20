@@ -22,13 +22,6 @@ type ftFace struct {
 // ftRasterizer is the per-GlyphRasterizer FreeType cache on LP64 Linux; other platforms have none.
 type ftRasterizer struct{}
 
-type sceneGlyphArgs struct {
-	gid    font.GID
-	emSize float32
-	shift  float32
-	tone   uint8
-}
-
 var errNoFreeType = errors.New("text: FreeType is not available")
 
 func freeTypeAvailable() bool { return false }

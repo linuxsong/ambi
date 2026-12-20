@@ -252,6 +252,8 @@ func (r *GlyphRasterizer) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha,
 }
 
 func (r *GlyphRasterizer) rasterizeFTState(st *rasterFaceState, key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool) {
+	// Keep r alive across bitmap reading so AddCleanup cannot finalize ftRaster mid-copy.
+	defer runtime.KeepAlive(r)
 	if r.ftRaster == nil {
 		fr, err := newFTRasterizer()
 		if err != nil {

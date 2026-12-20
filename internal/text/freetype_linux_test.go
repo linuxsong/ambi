@@ -10,12 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ebitengine/purego"
 	"github.com/go-text/typesetting/font"
+	ot "github.com/go-text/typesetting/font/opentype"
 	"github.com/go-text/typesetting/harfbuzz"
 	"github.com/go-text/typesetting/language"
 	"golang.org/x/image/font/gofont/gobold"
@@ -100,6 +103,11 @@ func TestFreeTypeABISentinelAndFallback(t *testing.T) {
 	// Missing library path fails cleanly without panicking or mutating globals.
 	if _, _, err := loadFreeTypeFrom("/nonexistent/libfreetype.so.999"); err == nil {
 		t.Fatal("expected loadFreeTypeFrom to fail on nonexistent library path")
+	}
+
+	// Real shared library without FreeType symbols exercises Dlsym failure -> Dlclose.
+	if _, _, err := loadFreeTypeFrom("libc.so.6"); err == nil || !strings.Contains(err.Error(), "FT_Init_FreeType") {
+		t.Fatalf("loadFreeTypeFrom(libc.so.6) = %v, want missing FT_Init_FreeType symbol error", err)
 	}
 
 	// Re-run ABI sentinel probe directly against the loaded library.
@@ -337,9 +345,55 @@ func TestFreeTypeRasterizeSubpixelAndBounds(t *testing.T) {
 		}
 	}
 
-	// 5. Light-hinted masks stay within Line.Ink (inkPad = 96 = 1.5 px).
+	// 5. Light-hinted masks stay within Line.Ink (inkPad = 96 = 1.5 px),
+	// space glyphs return empty, bold+tone applies LUT after dilation, and
+	// FontSystem.RasterizeGlyph handles evicted face entries via rasterizeSpecTemp.
 	rast := fs.NewGlyphRasterizer()
 	defer rast.Close()
+
+	spaceLine := fs.Layout(" ", Style{Size: 16, Family: FormatFamilies("FTProbe")}, LayoutOptions{}).Lines[0]
+	if len(spaceLine.Glyphs) == 1 {
+		sk := scene.GlyphKey{Face: spaceLine.Glyphs[0].Face, Glyph: spaceLine.Glyphs[0].ID, Size: 16}
+		if m, ox, oy, ok := rast.RasterizeGlyph(sk); ok || m != nil || ox != 0 || oy != 0 {
+			t.Fatalf("rasterizer space glyph returned (%v, %d, %d, %v), want nil/0/0/false", m, ox, oy, ok)
+		}
+		if m, ox, oy, ok := fs.RasterizeGlyph(sk); ok || m != nil || ox != 0 || oy != 0 {
+			t.Fatalf("FontSystem space glyph returned (%v, %d, %d, %v), want nil/0/0/false", m, ox, oy, ok)
+		}
+	} else {
+		t.Fatalf("expected 1 space glyph, got %+v", spaceLine.Glyphs)
+	}
+
+	bt0, box0, boy0, bok0 := rasterizeFTFace(ftFace, gidH, 24, 0, false, true, 0, &scratch)
+	bt3, box3, boy3, bok3 := rasterizeFTFace(ftFace, gidH, 24, 0, false, true, 3, &scratch)
+	if !bok0 || !bok3 || bt0 == nil || bt3 == nil || box0 != box3 || boy0 != boy3 || bt0.Bounds() != bt3.Bounds() {
+		t.Fatalf("bold+tone geometry mismatch: ok=(%v,%v) off=(%d,%d vs %d,%d)", bok0, bok3, box0, boy0, box3, boy3)
+	}
+	boldLifted := 0
+	for i, a0 := range bt0.Pix {
+		if want := glyphToneLUTs[3][a0]; bt3.Pix[i] != want {
+			t.Fatalf("bold+tone pixel %d: got %d, want %d", i, bt3.Pix[i], want)
+		}
+		if a0 > 0 && a0 < 255 && bt3.Pix[i] > a0 {
+			boldLifted++
+		}
+	}
+	if boldLifted == 0 {
+		t.Fatal("bold+tone 3 did not lift any antialiased pixel")
+	}
+
+	hk := scene.GlyphKey{Face: rec.id, Glyph: uint32(gidH), Size: 20}
+	wantM, wantOX, wantOY, wantOK := fs.RasterizeGlyph(hk)
+	fs.mu.Lock()
+	savedRec := fs.faces[rec.id-1]
+	fs.faces[rec.id-1] = nil
+	fs.mu.Unlock()
+	tmpM, tmpOX, tmpOY, tmpOK := fs.RasterizeGlyph(hk)
+	fs.mu.Lock()
+	fs.faces[rec.id-1] = savedRec
+	fs.mu.Unlock()
+	assertRasterMatch(t, "ft-spec-temp", hk, tmpM, wantM, tmpOX, tmpOY, wantOX, wantOY, tmpOK, wantOK)
+
 	origins := []float32{0, 0.1, 0.3, 0.55, 0.8, 0.95}
 	for _, size := range []float32{12, 13.5, 16, 20, 28} {
 		line := fs.Layout("Hello WAV fjord 1/7", Style{Size: size, Family: FormatFamilies("FTProbe")}, LayoutOptions{}).Lines[0]
@@ -501,13 +555,26 @@ func TestFreeTypeColorAndSpecialSkip(t *testing.T) {
 
 	fs.mu.Lock()
 	colrRec := fs.register(&faceRec{path: colrPath, color: ColorLayers})
-	_ = fs.load(colrRec)
+	colrLoaded := fs.load(colrRec)
 	bmpRec := fs.register(&faceRec{path: bitmapPath, color: ColorBitmap})
-	_ = fs.load(bmpRec)
+	bmpLoaded := fs.load(bmpRec)
 	memRec := fs.register(&faceRec{family: "MemOnly", path: "app:99", data: goregular.TTF})
-	_ = fs.load(memRec)
+	memLoaded := fs.load(memRec)
 	goRec := fs.goSans[0]
 	fs.mu.Unlock()
+
+	if colrLoaded == nil || colrRec.err != nil {
+		t.Fatalf("failed to load COLRv0 fixture: %v", colrRec.err)
+	}
+	if bmpLoaded == nil || bmpRec.err != nil {
+		t.Fatalf("failed to load ColorBitmap fixture: %v", bmpRec.err)
+	}
+	if memLoaded == nil || memRec.err != nil {
+		t.Fatalf("failed to load memory fixture: %v", memRec.err)
+	}
+	if !goRec.loaded || goRec.face == nil || goRec.err != nil {
+		t.Fatalf("bundled Go face not loaded cleanly: loaded=%v err=%v", goRec.loaded, goRec.err)
+	}
 
 	for name, r := range map[string]*faceRec{
 		"color_layers": colrRec,
@@ -561,6 +628,53 @@ func TestFreeTypeColorAndSpecialSkip(t *testing.T) {
 		if m, _, _, ok := rasterizeFTFace(ftFace, tc.gid, tc.size, tc.shift, false, false, 0, nil); ok || m != nil {
 			t.Fatalf("%s: expected failure, got ok=%v mask=%v", tc.name, ok, m != nil)
 		}
+	}
+}
+
+func TestFreeTypeVariableDesignCoords(t *testing.T) {
+	requireFreeTypeEnabled(t)
+
+	tabs := goRegularTablesMap(t)
+	tabs["fvar"] = buildTestFvarTable([]struct {
+		tag              ot.Tag
+		min, def, maxVal float32
+	}{
+		{tag: tagWght, min: 100, def: 400, maxVal: 900},
+	})
+	varPath := writeTempFontFile(t, "var_wght.ttf", buildTestSFNT(tabs))
+
+	lib, err := newFTLibrary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lib.close()
+
+	ftFace, err := lib.openFontFace(varPath, 0, true, 700, 0)
+	if err != nil {
+		t.Fatalf("openFontFace variable wght=700 failed: %v", err)
+	}
+	defer ftFace.close()
+	if len(ftFace.spec.varCoords) != 1 || ftFace.spec.varCoords[0] != 700<<16 {
+		t.Fatalf("varCoords = %v, want [%d]", ftFace.spec.varCoords, 700<<16)
+	}
+	ftParsed, err := ftFace.shapingFont()
+	if err != nil {
+		t.Fatalf("variable shapingFont failed: %v", err)
+	}
+	gidH, ok := ftParsed.NominalGlyph('H')
+	if !ok || gidH == 0 {
+		t.Fatal("variable font missing glyph 'H'")
+	}
+
+	// Pass the immutable ftFaceSpec with non-zero varCoords to a separate
+	// GlyphRasterizer FT_Library so FT_Set_Var_Design_Coordinates runs there too.
+	var specs rasterSpecTable
+	specs.publish(1, &rasterFaceSpec{ft: ftParsed, ftSpec: ftFace.spec, upem: float64(ftParsed.Upem()), variable: true, wght: 700})
+	rast := &GlyphRasterizer{specs: &specs, toneBuckets: true}
+	defer rast.Close()
+	m, _, _, ok := rast.RasterizeGlyph(scene.GlyphKey{Face: 1, Glyph: uint32(gidH), Size: 20})
+	if !ok || m == nil {
+		t.Fatal("GlyphRasterizer failed to rasterize variable font spec")
 	}
 }
 
@@ -769,6 +883,7 @@ func TestFreeTypeLifecycleAndConcurrentClose(t *testing.T) {
 						}
 					}
 					start := make(chan struct{})
+					var sawRetainedFailure atomic.Bool
 					var wg sync.WaitGroup
 					wg.Add(2)
 					go func() {
@@ -780,13 +895,19 @@ func TestFreeTypeLifecycleAndConcurrentClose(t *testing.T) {
 						defer wg.Done()
 						<-start
 						for range 16 {
-							_, _, _, _ = rast.RasterizeGlyph(key)
-							_ = rast.GlyphToneBuckets(key.Face)
+							_, _, _, ok := rast.RasterizeGlyph(key)
+							toned := rast.GlyphToneBuckets(key.Face)
+							if retainFirst && (!ok || !toned) {
+								sawRetainedFailure.Store(true)
+							}
 						}
 					}()
 					close(start)
 					wg.Wait()
 					rast.Close()
+					if sawRetainedFailure.Load() {
+						t.Fatal("retained FreeType face failed RasterizeGlyph or GlyphToneBuckets during concurrent FontSystem.Close")
+					}
 				}
 			})
 		}

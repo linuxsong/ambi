@@ -165,7 +165,7 @@ type mtlRuntime struct {
 	selAddCompletedHandler                                                   uintptr
 	selCommit, selWaitUntilCompleted, selStatus, selError                    uintptr
 
-	selRenderPassDescriptor, selSetTexture, selSetLoadAction, selSetStoreAction, selSetClearColor uintptr
+	selSetTexture, selSetLoadAction, selSetStoreAction, selSetClearColor uintptr
 
 	selSetRenderPipelineState, selSetScissorRect                                         uintptr
 	selSetVertexBufferOffAt, selSetFragmentBufferOffAt                                   uintptr
@@ -350,7 +350,6 @@ func initMetalRuntime() {
 		{&mtlRT.selWaitUntilCompleted, "waitUntilCompleted"},
 		{&mtlRT.selStatus, "status"},
 		{&mtlRT.selError, "error"},
-		{&mtlRT.selRenderPassDescriptor, "renderPassDescriptor"},
 		{&mtlRT.selSetTexture, "setTexture:"},
 		{&mtlRT.selSetLoadAction, "setLoadAction:"},
 		{&mtlRT.selSetStoreAction, "setStoreAction:"},

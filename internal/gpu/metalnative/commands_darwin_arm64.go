@@ -101,22 +101,46 @@ func (d *Device) endBlitLocked(blit, pool uintptr) {
 	d.rt.popAutoreleasePoolWith(c, pool)
 }
 
+func (d *Device) ensurePassDescLocked(c *objcCaller) (rpd, ca0 uintptr) {
+	if d.pool.passDesc.rpd != 0 {
+		return d.pool.passDesc.rpd, d.pool.passDesc.colorAtt0
+	}
+	rpd = d.rt.msgIDWith(c, d.rt.msgIDWith(c, d.rt.clsMTLRenderPassDesc, d.rt.selAlloc), d.rt.selInit)
+	if rpd == 0 {
+		return 0, 0
+	}
+	ca0 = d.rt.msgIDU64With(c, d.rt.msgIDWith(c, rpd, d.rt.selColorAttachments), d.rt.selObjectAtSubscript, 0)
+	if ca0 == 0 {
+		d.rt.releaseWith(c, rpd)
+		return 0, 0
+	}
+	d.rt.msgVoidU64With(c, ca0, d.rt.selSetLoadAction, mtlLoadActionClear)
+	d.rt.msgVoidU64With(c, ca0, d.rt.selSetStoreAction, mtlStoreActionStore)
+	d.pool.passDesc.rpd = rpd
+	d.pool.passDesc.colorAtt0 = ca0
+	return rpd, ca0
+}
+
 func (d *Device) createRenderCommandEncoderLocked(cmdBuf, colorTex uintptr, clearColor webgpu.Color) uintptr {
 	c := &d.abiScratch.caller
 	pool := d.rt.pushAutoreleasePool()
 	defer d.rt.popAutoreleasePoolWith(c, pool)
-	rpd := d.rt.msgIDWith(c, d.rt.clsMTLRenderPassDesc, d.rt.selRenderPassDescriptor)
+	rpd, ca0 := d.ensurePassDescLocked(c)
 	if rpd == 0 {
 		return 0
 	}
-	ca0 := d.rt.msgIDU64With(c, d.rt.msgIDWith(c, rpd, d.rt.selColorAttachments), d.rt.selObjectAtSubscript, 0)
 	d.rt.msgVoidPtrWith(c, ca0, d.rt.selSetTexture, colorTex)
-	d.rt.msgVoidU64With(c, ca0, d.rt.selSetLoadAction, mtlLoadActionClear)
-	d.rt.msgVoidU64With(c, ca0, d.rt.selSetStoreAction, mtlStoreActionStore)
-	d.rt.msgVoidClearColor(ca0, d.rt.selSetClearColor, mtlClearColor{
-		Red: clearColor.Red, Green: clearColor.Green, Blue: clearColor.Blue, Alpha: clearColor.Alpha,
-	})
+	if !d.pool.passDesc.hasClearColor || d.pool.passDesc.clearColor != clearColor {
+		d.rt.msgVoidClearColor(ca0, d.rt.selSetClearColor, mtlClearColor{
+			Red: clearColor.Red, Green: clearColor.Green, Blue: clearColor.Blue, Alpha: clearColor.Alpha,
+		})
+		d.pool.passDesc.clearColor = clearColor
+		d.pool.passDesc.hasClearColor = true
+	}
 	mtlEnc := d.rt.msgIDPtrWith(c, cmdBuf, d.rt.selRenderCommandEncoderWithDesc, rpd)
+	// Detach the target texture immediately so the cached descriptor never
+	// retains a render target beyond this pass creation.
+	d.rt.msgVoidPtrWith(c, ca0, d.rt.selSetTexture, 0)
 	if mtlEnc != 0 {
 		d.rt.retainWith(c, mtlEnc)
 	}
@@ -268,8 +292,7 @@ func (d *Device) CreateCommandEncoder() webgpu.CommandEncoder {
 		d.recordFault(webgpu.StageDevice, errors.New("metal: queue.commandBuffer returned nil"))
 		return 0
 	}
-	enc := &encoderRes{mtlCmdBuf: cb}
-	enc.touched = enc.inlineTouched[:0]
+	enc := d.acquireEncoderLocked(cb)
 	return webgpu.CommandEncoder(d.registerLocked(enc))
 }
 
@@ -435,10 +458,7 @@ func (d *Device) BeginRenderPass(encoder webgpu.CommandEncoder, pass webgpu.Rend
 	}
 
 	enc.touch(&tv.tex.lastSubmitSeq)
-	rp := &renderPassRes{
-		enc: enc, mtlEnc: mtlEnc,
-		rtWidth: tv.tex.width, rtHeight: tv.tex.height, rtFormat: tv.tex.format,
-	}
+	rp := d.acquireRenderPassLocked(enc, mtlEnc, tv)
 	rp.id = d.registerLocked(rp)
 	enc.activePass = rp
 	return webgpu.RenderPassEncoder(rp.id)
@@ -837,8 +857,11 @@ func (d *Device) Finish(encoder webgpu.CommandEncoder) webgpu.CommandBuffer {
 	if enc.activePass != nil {
 		enc.closeActivePassLocked(d)
 		enc.finished = true
-		d.rt.release(enc.mtlCmdBuf)
+		d.rt.releaseWith(&d.abiScratch.caller, enc.mtlCmdBuf)
 		enc.mtlCmdBuf = 0
+		clear(enc.touched)
+		clear(enc.inlineTouched[:])
+		enc.touched, enc.touchedSet = enc.inlineTouched[:0], nil
 		if !d.unusableLocked() {
 			d.failValidation("Finish encoder %d while render pass still open", encoder)
 		}
@@ -846,19 +869,18 @@ func (d *Device) Finish(encoder webgpu.CommandEncoder) webgpu.CommandBuffer {
 	}
 	enc.finished = true
 	if d.unusableLocked() {
-		d.rt.release(enc.mtlCmdBuf)
+		d.rt.releaseWith(&d.abiScratch.caller, enc.mtlCmdBuf)
 		enc.mtlCmdBuf = 0
+		clear(enc.touched)
+		clear(enc.inlineTouched[:])
+		enc.touched, enc.touchedSet = enc.inlineTouched[:0], nil
 		return 0
 	}
 
 	cb := enc.mtlCmdBuf
 	enc.mtlCmdBuf = 0
-	var touched []*uint64
-	if len(enc.touched) > 0 {
-		touched = append([]*uint64(nil), enc.touched...)
-	}
-	enc.touched, enc.touchedSet = enc.inlineTouched[:0], nil
-	return webgpu.CommandBuffer(d.registerLocked(&cmdBufRes{mtlCmdBuf: cb, touched: touched}))
+	cmd := d.acquireCmdBufLocked(cb, enc)
+	return webgpu.CommandBuffer(d.registerLocked(cmd))
 }
 
 func (d *Device) cmdReferencesMappedBufferLocked(cmd *cmdBufRes) bool {
@@ -946,6 +968,7 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 			*p = seq
 		}
 	}
+	clear(cmd.touched)
 	cmd.touched = nil
 	d.testCmdErrCode = 0
 	d.testDropNextCompletion = false

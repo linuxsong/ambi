@@ -368,97 +368,95 @@ func (w *windowRuntime) stageForEachSlot(s *forEachSlot) {
 	}
 }
 
+func (w *windowRuntime) commitForEachRow(e *viewEntry, owner *viewEntry, row *forEachRowEntry, updateVersion bool) {
+	if updateVersion {
+		row.committedVer = row.stagedVer
+		row.committedCache = row.stagedCache
+		row.committedNode = row.currentNode()
+	}
+	if e == owner {
+		if rr, ok := e.comps[row.comp]; ok {
+			row.committedBuilt = rr
+		}
+	}
+	row.stagedValid = false
+	row.stagedPos = 0
+	row.stagedVer = 0
+	row.stagedNode = nil
+	row.stagedCache = nil
+}
+
+func (w *windowRuntime) releaseForEachRow(e *viewEntry, owner *viewEntry, rem *forEachRowEntry) {
+	if rem == nil {
+		return
+	}
+	if e == owner {
+		if r, ok := e.comps[rem.comp]; ok {
+			w.releaseComponent(componentUse{e, rem.comp}, r)
+			w.replaceBuild(r.build)
+		} else {
+			w.unmanageComponent(e, rem.comp)
+			w.forgetKeyedUses(e.view, rem.comp)
+			w.dropComponentValues(e.view, rem.comp)
+		}
+	}
+	rem.stagedValid = false
+	rem.committedCache = nil
+	rem.committedNode = nil
+	rem.stagedCache = nil
+	rem.stagedNode = nil
+}
+
+func (w *windowRuntime) commitForEachSlot(s *forEachSlot) {
+	owner := s.slotKey.owner
+	e := w.views[owner.view]
+	if e == owner {
+		if r, ok := e.comps[s]; ok {
+			s.committedBuilt = r
+		}
+	}
+	var prevRows []*forEachRowEntry
+	if s.stagedRebuilt {
+		prevRows = s.committedRows
+		s.committedValid = true
+		s.committedAdapter = s.stagedAdapter
+		s.committedNotifier = s.stagedNotifier
+		s.committedSeq = s.stagedSeq
+		s.committedLocalGen = s.stagedLocalGen
+		s.committedRows = s.stagedRows
+		s.committedByKey = s.stagedByKey
+		for i, row := range s.committedRows {
+			row.committedPos = i
+			w.commitForEachRow(e, owner, row, row.stagedValid)
+		}
+	} else {
+		for _, row := range s.stagedDirtyRows {
+			w.commitForEachRow(e, owner, row, true)
+		}
+	}
+	if s.stagedHasRange {
+		s.committedStart = s.stagedStart
+		s.committedEnd = s.stagedEnd
+	}
+	for _, rem := range prevRows {
+		if s.committedByKey[rem.key] != rem {
+			w.releaseForEachRow(e, owner, rem)
+		}
+	}
+	for _, added := range s.stagedAdded {
+		if s.committedByKey[added.key] != added {
+			w.releaseForEachRow(e, owner, added)
+		}
+	}
+	s.clearStaged()
+}
+
 func (w *windowRuntime) commitForEaches() {
 	if len(w.stagedForEaches) == 0 {
 		return
 	}
 	for _, s := range w.stagedForEaches {
-		e := w.views[s.slotKey.owner.view]
-		if e == s.slotKey.owner {
-			if r, ok := e.comps[s]; ok {
-				s.committedBuilt = r
-			}
-		}
-		var prevRows []*forEachRowEntry
-		if s.stagedRebuilt {
-			prevRows = s.committedRows
-			s.committedValid = true
-			s.committedAdapter = s.stagedAdapter
-			s.committedNotifier = s.stagedNotifier
-			s.committedSeq = s.stagedSeq
-			s.committedLocalGen = s.stagedLocalGen
-			s.committedRows = s.stagedRows
-			s.committedByKey = s.stagedByKey
-			for i, row := range s.committedRows {
-				row.committedPos = i
-				if row.stagedValid {
-					row.committedVer = row.stagedVer
-					row.committedCache = row.stagedCache
-					row.committedNode = row.currentNode()
-				}
-				if e == s.slotKey.owner {
-					if rr, ok := e.comps[row.comp]; ok {
-						row.committedBuilt = rr
-					}
-				}
-				row.stagedValid = false
-				row.stagedPos = 0
-				row.stagedVer = 0
-				row.stagedNode = nil
-				row.stagedCache = nil
-			}
-		} else if len(s.stagedDirtyRows) != 0 {
-			for _, row := range s.stagedDirtyRows {
-				row.committedVer = row.stagedVer
-				row.committedCache = row.stagedCache
-				row.committedNode = row.currentNode()
-				if e == s.slotKey.owner {
-					if rr, ok := e.comps[row.comp]; ok {
-						row.committedBuilt = rr
-					}
-				}
-				row.stagedValid = false
-				row.stagedPos = 0
-				row.stagedVer = 0
-				row.stagedNode = nil
-				row.stagedCache = nil
-			}
-		}
-		if s.stagedHasRange {
-			s.committedStart = s.stagedStart
-			s.committedEnd = s.stagedEnd
-		}
-		releaseRow := func(rem *forEachRowEntry) {
-			if rem == nil {
-				return
-			}
-			if e == s.slotKey.owner {
-				if r, ok := e.comps[rem.comp]; ok {
-					w.releaseComponent(componentUse{e, rem.comp}, r)
-					w.replaceBuild(r.build)
-				} else {
-					w.unmanageComponent(e, rem.comp)
-					w.forgetKeyedUses(e.view, rem.comp)
-					w.dropComponentValues(e.view, rem.comp)
-				}
-			}
-			rem.stagedValid = false
-			rem.committedCache = nil
-			rem.committedNode = nil
-			rem.stagedCache = nil
-			rem.stagedNode = nil
-		}
-		for _, rem := range prevRows {
-			if s.committedByKey[rem.key] != rem {
-				releaseRow(rem)
-			}
-		}
-		for _, added := range s.stagedAdded {
-			if s.committedByKey[added.key] != added {
-				releaseRow(added)
-			}
-		}
-		s.clearStaged()
+		w.commitForEachSlot(s)
 	}
 	clear(w.stagedForEaches)
 	w.stagedForEaches = w.stagedForEaches[:0]

@@ -392,6 +392,46 @@ func (s *skipSlot) clearStaged() {
 	s.stagedTwin = nil
 }
 
+func (w *windowRuntime) rollbackFreshSkipSlot(s *skipSlot, e *viewEntry) {
+	delete(w.skipSlots, s.slotKey)
+	delete(w.notifyTwins, s)
+	if e == nil || w.views[e.view] != e {
+		return
+	}
+	if r, ok := e.comps[s]; ok {
+		w.releaseComponent(componentUse{e, s}, r)
+		return
+	}
+	w.unmanageComponent(e, s)
+	w.forgetKeyedUses(e.view, s)
+	w.dropComponentValues(e.view, s)
+}
+
+func (w *windowRuntime) rollbackCommittedSkipSlot(s *skipSlot, e *viewEntry, undo map[retiredChildGroupKey]struct{}, liveParents *map[*viewEntry]map[uint64]bool) {
+	s.active = s.committedEl
+	if e == nil || w.views[e.view] != e {
+		return
+	}
+	if s.stagedRebuilt {
+		w.forgetKeyedUses(e.view, s)
+		if s.committedKeys != nil {
+			w.keyedUses[keyedOwner{e.view, s}] = s.committedKeys
+			for k := range s.committedKeys {
+				w.keyed[k].uses++
+			}
+		}
+		if w.verifyNotify {
+			w.setTwin(s, notifyTwin{el: s.committedTwin, owner: e, gen: s.committedComp.seen})
+		}
+	}
+	w.restoreComponentOwnership(e, s, s.committedComp.parentOutput, s.committedComp.output, undo, liveParents)
+	restored := s.committedComp
+	cur, ok := e.comps[s]
+	restored.dirty = restored.dirty || !ok || cur.dirty || s.stagedRebuilt
+	e.comps[s] = restored
+	w.staleView(s.committedComp.build)
+}
+
 func (w *windowRuntime) rollbackSkipSlots() {
 	if len(w.stagedSkips) == 0 {
 		return
@@ -401,42 +441,12 @@ func (w *windowRuntime) rollbackSkipSlots() {
 	for _, s := range w.stagedSkips {
 		e := s.slotKey.owner
 		if !s.committedValid || s.stagedFresh {
-			delete(w.skipSlots, s.slotKey)
-			delete(w.notifyTwins, s)
-			if e != nil && w.views[e.view] == e {
-				if r, ok := e.comps[s]; ok {
-					w.releaseComponent(componentUse{e, s}, r)
-				} else {
-					w.unmanageComponent(e, s)
-					w.forgetKeyedUses(e.view, s)
-					w.dropComponentValues(e.view, s)
-				}
-			}
+			w.rollbackFreshSkipSlot(s, e)
 		} else {
-			s.active = s.committedEl
-			if e != nil && w.views[e.view] == e {
-				if s.stagedRebuilt {
-					w.forgetKeyedUses(e.view, s)
-					if s.committedKeys != nil {
-						w.keyedUses[keyedOwner{e.view, s}] = s.committedKeys
-						for k := range s.committedKeys {
-							w.keyed[k].uses++
-						}
-					}
-					if w.verifyNotify {
-						w.setTwin(s, notifyTwin{el: s.committedTwin, owner: e, gen: s.committedComp.seen})
-					}
-				}
-				if undo == nil && s.committedComp.output != 0 {
-					undo = make(map[retiredChildGroupKey]struct{}, len(w.stagedSkips))
-				}
-				w.restoreComponentOwnership(e, s, s.committedComp.parentOutput, s.committedComp.output, undo, &liveParents)
-				restored := s.committedComp
-				cur, ok := e.comps[s]
-				restored.dirty = restored.dirty || !ok || cur.dirty || s.stagedRebuilt
-				e.comps[s] = restored
-				w.staleView(s.committedComp.build)
+			if undo == nil && s.committedComp.output != 0 {
+				undo = make(map[retiredChildGroupKey]struct{}, len(w.stagedSkips))
 			}
+			w.rollbackCommittedSkipSlot(s, e, undo, &liveParents)
 		}
 		s.clearStaged()
 	}

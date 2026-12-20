@@ -497,6 +497,9 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			t.Run("scroll-content", func(t *testing.T) {
 				runIncrementalScrollContent(t, seed, steps)
 			})
+			t.Run("navigation-stack", func(t *testing.T) {
+				runIncrementalNavigationStack(t, seed, steps)
+			})
 		})
 	}
 	t.Run("threaded", func(t *testing.T) {
@@ -8443,6 +8446,231 @@ func testIncrementalRandomDocumentSemanticsWithSteps(t *testing.T, seed int64, s
 		t.Fatalf("doc semantics seed %d incomplete coverage: flips=%d head=%d list=%d sep=%d span=%d live=%d ann=%d kept=%d paths=%d memos=%d",
 			seed, roleFlips, headingMut, listMut, sepMut, spanMut, liveMut, announceCalls, kept, paths, memos)
 	}
+}
+
+func runIncrementalNavigationStack(t *testing.T, seed int64, steps int) {
+	t.Helper()
+	rng := rand.New(rand.NewSource(seed ^ 0x4e617653))
+	nav := NewNavigationHistory("r0")
+	retention := NavigationRetentionKeepStack
+	maxCached := 4
+	headerMode := NavigationHeaderAuto
+	animate := true
+	popOnEscape := false
+	interceptBack := false
+	rtl := false
+	tick := 0
+	nextRoute := 1
+	motionModes := [...]platform.MotionMode{platform.MotionFull, platform.MotionWithoutMovement, platform.MotionInstant}
+	motionIdx := 0
+
+	var pushes, pops, backFwds, replaces, resets, modeFlips, navCallbacks int
+	childViews := map[string]*viewFunc{}
+	childViewFor := func(route string) View {
+		if v := childViews[route]; v != nil {
+			return v
+		}
+		v := newView(func(*Cx) Element {
+			return Text("sub " + route).ID("sub")
+		})
+		childViews[route] = v
+		return v
+	}
+
+	root := newView(func(*Cx) Element {
+		st := NavigationStack("nav", nav, func(_ *Cx, route string) NavigationPage {
+			sc := Div().ID("sc").Height(60).Width(180).OverflowYScroll().Column().Child(
+				Button("b0", route+" A").Height(22).OnClick(func(*Cx) { tick++ }),
+				Button("b1", route+" B").Height(22).OnClick(func(*Cx) { nav.Push(fmt.Sprintf("r%d", nextRoute)); nextRoute++ }),
+				Div().Height(140).Shrink(0).Child(Embed(childViewFor(route))),
+			)
+			page := NavigationPage{
+				Content: sc,
+			}
+			if len(route) > 0 && route[len(route)-1]%2 == 0 {
+				page.Title = "Title " + route
+			}
+			if len(route) > 0 && route[len(route)-1]%3 == 0 {
+				page.HeaderActions = Button("act", "Act").OnClick(func(*Cx) { tick++ })
+			}
+			if len(route) > 0 && route[len(route)-1]%5 == 0 {
+				page.KeepAlive = new(false)
+			}
+			if len(route) > 0 && route[len(route)-1]%7 == 0 {
+				page.CanPop = new(false)
+			}
+			return page
+		}).
+			Retention(retention).
+			MaxCachedPages(maxCached).
+			HeaderMode(headerMode).
+			AnimateTransitions(animate).
+			PopOnEscape(popOnEscape).
+			OnNavigate(func(*Cx, string) { navCallbacks++ }).
+			OnSystemBack(func(*Cx) bool { return interceptBack }).
+			Grow(1)
+		if rtl {
+			st.LayoutDirection(LayoutDirectionRightToLeft)
+		} else {
+			st.LayoutDirection(LayoutDirectionLeftToRight)
+		}
+		return Div().ID("root").Column().SizeFull().Child(
+			TextFrom(nav.CurrentSource()).ID("cur"),
+			st,
+		)
+	})
+
+	h := NewHeadless(root, HeadlessOptions{Width: 360, Height: 240, ManualClock: true, verifyIncremental: true})
+	defer h.Close()
+
+	baseStates := len(h.w.states)
+	baseViews := len(h.w.views)
+
+	for step := range steps {
+		switch rng.Intn(14) {
+		case 0, 1, 2:
+			route := fmt.Sprintf("r%d", nextRoute)
+			if rng.Intn(4) == 0 {
+				route = nav.Current() // duplicate value push
+			} else {
+				nextRoute++
+			}
+			h.Run(func(*App) { nav.Push(route) })
+			pushes++
+		case 3, 4:
+			h.Run(func(*App) {
+				if nav.Pop() {
+					pops++
+				}
+			})
+		case 5:
+			h.Run(func(*App) {
+				if nav.Index() > 0 && nav.PopTo(rng.Intn(nav.Index())) {
+					pops++
+				}
+			})
+		case 6:
+			h.Run(func(*App) {
+				if rng.Intn(2) == 0 {
+					if nav.Back() {
+						backFwds++
+					}
+				} else if nav.Forward() {
+					backFwds++
+				}
+			})
+		case 7:
+			route := fmt.Sprintf("r%d", nextRoute)
+			nextRoute++
+			h.Run(func(*App) { nav.Replace(route) })
+			replaces++
+		case 8:
+			if step%25 == 0 {
+				route := fmt.Sprintf("r%d", nextRoute)
+				nextRoute++
+				h.Run(func(*App) { nav.Reset(route) })
+				resets++
+			} else {
+				h.Run(func(*App) {
+					if nav.Len() > 1 {
+						nav.RemoveAt(rng.Intn(nav.Len()))
+					}
+				})
+			}
+		case 9:
+			h.do(func() {
+				switch rng.Intn(5) {
+				case 0:
+					if retention == NavigationRetentionKeepStack {
+						retention = NavigationRetentionUnmount
+					} else {
+						retention = NavigationRetentionKeepStack
+					}
+				case 1:
+					caps := [...]int{0, 2, 4, 16}
+					maxCached = caps[rng.Intn(len(caps))]
+				case 2:
+					headerMode = NavigationHeaderMode(rng.Intn(3))
+				case 3:
+					animate = !animate
+				case 4:
+					rtl = !rtl
+					popOnEscape = !popOnEscape
+					interceptBack = rng.Intn(4) == 0
+				}
+				modeFlips++
+				h.w.invalidate(root)
+			})
+		case 10:
+			// Scroll active page container and focus one of its buttons.
+			activePrefix := fmt.Sprintf("root/nav/p%d", nav.CurrentID())
+			h.do(func() {
+				if st := h.w.states[activePrefix+"/sc"]; st != nil {
+					st.setScroll(Point{Y: float32(rng.Intn(80))})
+					h.w.markDirty()
+				}
+			})
+			target := activePrefix + "/sc/b0"
+			if rng.Intn(2) == 1 {
+				target = activePrefix + "/sc/b1"
+			}
+			if h.Find(target) != nil {
+				h.Focus(target)
+			}
+		case 11:
+			// Advance clock (including mid-flight animation ticks and full settle).
+			if rng.Intn(2) == 0 {
+				h.Advance(50 * time.Millisecond)
+			} else {
+				h.Advance(350 * time.Millisecond)
+			}
+		case 12:
+			motionIdx = (motionIdx + 1) % len(motionModes)
+			setTestMotionMode(h, motionModes[motionIdx])
+		case 13:
+			if h.Find("root/nav/header/back") != nil {
+				_ = h.Click("root/nav/header/back")
+			} else if popOnEscape {
+				_ = h.Press("escape")
+			}
+		}
+
+		// Active page semantic label must match Current().
+		if got := h.Find("root/cur").Label; got != nav.Current() {
+			t.Fatalf("nav stack seed %d step %d: cur text = %q, want %q", seed, step, got, nav.Current())
+		}
+		var slotErr error
+		h.do(func() { slotErr = checkSlots(h.w) })
+		if slotErr != nil {
+			t.Fatalf("nav stack seed %d step %d: %v", seed, step, slotErr)
+		}
+		noErrors(t, h)
+	}
+
+	// Settle back to a single root page and verify zero state/view/snapshot leak.
+	h.do(func() {
+		animate = false
+		headerMode = NavigationHeaderAuto
+		retention = NavigationRetentionKeepStack
+		nav.Reset("r0")
+		h.w.invalidate(root)
+	})
+	h.Advance(400 * time.Millisecond)
+	ns := h.w.states["root/nav"].comp.(*navStackState)
+	if len(ns.pages) != 1 {
+		t.Fatalf("nav stack seed %d: leaked snapshots after Reset: len(ns.pages)=%d, want 1", seed, len(ns.pages))
+	}
+	if len(h.w.views) != baseViews {
+		t.Fatalf("nav stack seed %d: leaked views after Reset: len(views)=%d, want %d", seed, len(h.w.views), baseViews)
+	}
+	if len(h.w.states) > baseStates+1 {
+		t.Fatalf("nav stack seed %d: leaked states after Reset: len(states)=%d, baseline=%d", seed, len(h.w.states), baseStates)
+	}
+	if pushes == 0 || pops == 0 || backFwds == 0 || replaces == 0 || resets == 0 || modeFlips == 0 || navCallbacks == 0 {
+		t.Fatalf("nav stack seed %d incomplete coverage: pushes=%d pops=%d backFwds=%d replaces=%d resets=%d modeFlips=%d navCallbacks=%d",
+			seed, pushes, pops, backFwds, replaces, resets, modeFlips, navCallbacks)
+	}
+	noErrors(t, h)
 }
 
 func testIncrementalTabsWithSteps(t *testing.T, seed int64, steps int) {

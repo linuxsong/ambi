@@ -1750,6 +1750,7 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 		cancelState = w.states[capID]
 	}
 	w.reconcileStyleWatches(f, capID, cancelState)
+	w.snapshotNavStacksBeforeLiveness(prev, f, startFocus)
 	w.commitLiveness(f)
 	w.commitAreas(f)
 	w.commitDecos(f)
@@ -1867,6 +1868,7 @@ func (w *windowRuntime) reconcileCommitFocusAndModal(prev, f *frame, startFocus 
 		w.tabClose = tabCloseRecord{}
 		w.commitTabClose(prev, f, r)
 	}
+	w.commitNavStackFocus(f, startFocus)
 	w.reconcileFocusedNode(prev, f)
 	w.closeGoneToolbarOverflowMenus(f)
 	if w.menuAfterIME != "" {

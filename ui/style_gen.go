@@ -32166,6 +32166,984 @@ func (e *SheetElement) Ref(r *Ref) *SheetElement {
 }
 
 // Hidden removes the element from layout and painting (display: none).
+func (e *NavigationStackElement[T]) Hidden(hidden bool) *NavigationStackElement[T] {
+	e.styleRef().Hidden(hidden)
+	return e
+}
+
+// Row lays children out horizontally (flex-direction: row, the default).
+func (e *NavigationStackElement[T]) Row() *NavigationStackElement[T] {
+	e.styleRef().Row()
+	return e
+}
+
+// Column lays children out vertically (flex-direction: column).
+func (e *NavigationStackElement[T]) Column() *NavigationStackElement[T] {
+	e.styleRef().Column()
+	return e
+}
+
+// RowReverse is flex-direction: row-reverse.
+func (e *NavigationStackElement[T]) RowReverse() *NavigationStackElement[T] {
+	e.styleRef().RowReverse()
+	return e
+}
+
+// ColumnReverse is flex-direction: column-reverse.
+func (e *NavigationStackElement[T]) ColumnReverse() *NavigationStackElement[T] {
+	e.styleRef().ColumnReverse()
+	return e
+}
+
+// GridColumn places the element at 0-based column index from the start edge of
+// its grid container (ignored outside a grid). Negative or out-of-range indexes
+// report a frame build error; use GridColumnAuto to restore automatic placement.
+func (e *NavigationStackElement[T]) GridColumn(index int) *NavigationStackElement[T] {
+	e.styleRef().GridColumn(index)
+	return e
+}
+
+// GridRow places the element at 0-based row index from the top edge of its grid
+// container (ignored outside a grid). Negative or out-of-range indexes report a
+// frame build error; use GridRowAuto to restore automatic placement.
+func (e *NavigationStackElement[T]) GridRow(index int) *NavigationStackElement[T] {
+	e.styleRef().GridRow(index)
+	return e
+}
+
+// GridColumnAuto restores automatic column placement for the element, overriding
+// any earlier GridColumn declaration.
+func (e *NavigationStackElement[T]) GridColumnAuto() *NavigationStackElement[T] {
+	e.styleRef().GridColumnAuto()
+	return e
+}
+
+// GridRowAuto restores automatic row placement for the element, overriding any
+// earlier GridRow declaration.
+func (e *NavigationStackElement[T]) GridRowAuto() *NavigationStackElement[T] {
+	e.styleRef().GridRowAuto()
+	return e
+}
+
+// GridColumnSpan makes the element span n columns in its grid container
+// (ignored outside a grid). n <= 0 or n > 10000 reports a frame build error.
+func (e *NavigationStackElement[T]) GridColumnSpan(n int) *NavigationStackElement[T] {
+	e.styleRef().GridColumnSpan(n)
+	return e
+}
+
+// GridRowSpan makes the element span n rows in its grid container (ignored
+// outside a grid). n <= 0 or n > 10000 reports a frame build error.
+func (e *NavigationStackElement[T]) GridRowSpan(n int) *NavigationStackElement[T] {
+	e.styleRef().GridRowSpan(n)
+	return e
+}
+
+// JustifySelf overrides the grid container's JustifyItems for this element on
+// the inline axis (ignored outside a grid). Baseline behaves as Start.
+func (e *NavigationStackElement[T]) JustifySelf(a Align) *NavigationStackElement[T] {
+	e.styleRef().JustifySelf(a)
+	return e
+}
+
+// LayoutDirection sets the writing direction of this box and its children.
+// LayoutDirectionAutomatic restores the direction inherited from its parent.
+func (e *NavigationStackElement[T]) LayoutDirection(d LayoutDirection) *NavigationStackElement[T] {
+	e.styleRef().LayoutDirection(d)
+	return e
+}
+
+// FlexWrap lets children wrap onto multiple lines (flex-wrap: wrap).
+func (e *NavigationStackElement[T]) FlexWrap() *NavigationStackElement[T] {
+	e.styleRef().FlexWrap()
+	return e
+}
+
+// Gap sets the space between children in both directions.
+func (e *NavigationStackElement[T]) Gap(v float32) *NavigationStackElement[T] {
+	e.styleRef().Gap(v)
+	return e
+}
+
+// GapX sets the horizontal space between children (column-gap).
+func (e *NavigationStackElement[T]) GapX(v float32) *NavigationStackElement[T] {
+	e.styleRef().GapX(v)
+	return e
+}
+
+// GapY sets the vertical space between children (row-gap).
+func (e *NavigationStackElement[T]) GapY(v float32) *NavigationStackElement[T] {
+	e.styleRef().GapY(v)
+	return e
+}
+
+// Padding sets padding on all sides.
+func (e *NavigationStackElement[T]) Padding(v float32) *NavigationStackElement[T] {
+	e.styleRef().Padding(v)
+	return e
+}
+
+// PaddingX sets left and right padding.
+func (e *NavigationStackElement[T]) PaddingX(v float32) *NavigationStackElement[T] {
+	e.styleRef().PaddingX(v)
+	return e
+}
+
+// PaddingY sets top and bottom padding.
+func (e *NavigationStackElement[T]) PaddingY(v float32) *NavigationStackElement[T] {
+	e.styleRef().PaddingY(v)
+	return e
+}
+
+// PaddingTop sets top padding.
+func (e *NavigationStackElement[T]) PaddingTop(v float32) *NavigationStackElement[T] {
+	e.styleRef().PaddingTop(v)
+	return e
+}
+
+// PaddingRight sets right padding.
+func (e *NavigationStackElement[T]) PaddingRight(v float32) *NavigationStackElement[T] {
+	e.styleRef().PaddingRight(v)
+	return e
+}
+
+// PaddingBottom sets bottom padding.
+func (e *NavigationStackElement[T]) PaddingBottom(v float32) *NavigationStackElement[T] {
+	e.styleRef().PaddingBottom(v)
+	return e
+}
+
+// PaddingLeft sets left padding.
+func (e *NavigationStackElement[T]) PaddingLeft(v float32) *NavigationStackElement[T] {
+	e.styleRef().PaddingLeft(v)
+	return e
+}
+
+// PaddingStart sets the padding on the logical start side of this box.
+func (e *NavigationStackElement[T]) PaddingStart(v float32) *NavigationStackElement[T] {
+	e.styleRef().PaddingStart(v)
+	return e
+}
+
+// PaddingEnd sets the padding on the logical end side of this box.
+func (e *NavigationStackElement[T]) PaddingEnd(v float32) *NavigationStackElement[T] {
+	e.styleRef().PaddingEnd(v)
+	return e
+}
+
+// Margin sets margin on all sides.
+func (e *NavigationStackElement[T]) Margin(v float32) *NavigationStackElement[T] {
+	e.styleRef().Margin(v)
+	return e
+}
+
+// MarginX sets left and right margin.
+func (e *NavigationStackElement[T]) MarginX(v float32) *NavigationStackElement[T] {
+	e.styleRef().MarginX(v)
+	return e
+}
+
+// MarginY sets top and bottom margin.
+func (e *NavigationStackElement[T]) MarginY(v float32) *NavigationStackElement[T] {
+	e.styleRef().MarginY(v)
+	return e
+}
+
+// MarginTop sets top margin.
+func (e *NavigationStackElement[T]) MarginTop(v float32) *NavigationStackElement[T] {
+	e.styleRef().MarginTop(v)
+	return e
+}
+
+// MarginRight sets right margin.
+func (e *NavigationStackElement[T]) MarginRight(v float32) *NavigationStackElement[T] {
+	e.styleRef().MarginRight(v)
+	return e
+}
+
+// MarginBottom sets bottom margin.
+func (e *NavigationStackElement[T]) MarginBottom(v float32) *NavigationStackElement[T] {
+	e.styleRef().MarginBottom(v)
+	return e
+}
+
+// MarginLeft sets left margin.
+func (e *NavigationStackElement[T]) MarginLeft(v float32) *NavigationStackElement[T] {
+	e.styleRef().MarginLeft(v)
+	return e
+}
+
+// MarginStart sets the margin on the logical start side of this box.
+func (e *NavigationStackElement[T]) MarginStart(v float32) *NavigationStackElement[T] {
+	e.styleRef().MarginStart(v)
+	return e
+}
+
+// MarginEnd sets the margin on the logical end side of this box.
+func (e *NavigationStackElement[T]) MarginEnd(v float32) *NavigationStackElement[T] {
+	e.styleRef().MarginEnd(v)
+	return e
+}
+
+// Width sets a fixed width.
+func (e *NavigationStackElement[T]) Width(v float32) *NavigationStackElement[T] {
+	e.styleRef().Width(v)
+	return e
+}
+
+// Height sets a fixed height.
+func (e *NavigationStackElement[T]) Height(v float32) *NavigationStackElement[T] {
+	e.styleRef().Height(v)
+	return e
+}
+
+// WidthAuto restores automatic width sizing (CSS width: auto), overriding any
+// earlier fixed or percentage width declaration.
+func (e *NavigationStackElement[T]) WidthAuto() *NavigationStackElement[T] {
+	e.styleRef().WidthAuto()
+	return e
+}
+
+// HeightAuto restores automatic height sizing (CSS height: auto), overriding
+// any earlier fixed or percentage height declaration.
+func (e *NavigationStackElement[T]) HeightAuto() *NavigationStackElement[T] {
+	e.styleRef().HeightAuto()
+	return e
+}
+
+// Size sets a fixed width and height.
+func (e *NavigationStackElement[T]) Size(v float32) *NavigationStackElement[T] {
+	e.styleRef().Size(v)
+	return e
+}
+
+// WidthPercent sets the width as a percentage (0-100) of the parent.
+func (e *NavigationStackElement[T]) WidthPercent(p float32) *NavigationStackElement[T] {
+	e.styleRef().WidthPercent(p)
+	return e
+}
+
+// HeightPercent sets the height as a percentage (0-100) of the parent.
+func (e *NavigationStackElement[T]) HeightPercent(p float32) *NavigationStackElement[T] {
+	e.styleRef().HeightPercent(p)
+	return e
+}
+
+// WidthFull makes the element as wide as its parent's content box.
+func (e *NavigationStackElement[T]) WidthFull() *NavigationStackElement[T] {
+	e.styleRef().WidthFull()
+	return e
+}
+
+// HeightFull makes the element as tall as its parent's content box.
+func (e *NavigationStackElement[T]) HeightFull() *NavigationStackElement[T] {
+	e.styleRef().HeightFull()
+	return e
+}
+
+// SizeFull fills the parent's content box.
+func (e *NavigationStackElement[T]) SizeFull() *NavigationStackElement[T] {
+	e.styleRef().SizeFull()
+	return e
+}
+
+// MinWidth sets the minimum width.
+func (e *NavigationStackElement[T]) MinWidth(v float32) *NavigationStackElement[T] {
+	e.styleRef().MinWidth(v)
+	return e
+}
+
+// MinHeight sets the minimum height.
+func (e *NavigationStackElement[T]) MinHeight(v float32) *NavigationStackElement[T] {
+	e.styleRef().MinHeight(v)
+	return e
+}
+
+// MaxWidth sets the maximum width.
+func (e *NavigationStackElement[T]) MaxWidth(v float32) *NavigationStackElement[T] {
+	e.styleRef().MaxWidth(v)
+	return e
+}
+
+// MaxHeight sets the maximum height.
+func (e *NavigationStackElement[T]) MaxHeight(v float32) *NavigationStackElement[T] {
+	e.styleRef().MaxHeight(v)
+	return e
+}
+
+// MaxWidthNone removes any maximum width limit (CSS max-width: none),
+// overriding earlier MaxWidth declarations such as control defaults.
+func (e *NavigationStackElement[T]) MaxWidthNone() *NavigationStackElement[T] {
+	e.styleRef().MaxWidthNone()
+	return e
+}
+
+// MaxHeightNone removes any maximum height limit (CSS max-height: none),
+// overriding earlier MaxHeight declarations such as control defaults.
+func (e *NavigationStackElement[T]) MaxHeightNone() *NavigationStackElement[T] {
+	e.styleRef().MaxHeightNone()
+	return e
+}
+
+// Grow sets flex-grow.
+func (e *NavigationStackElement[T]) Grow(v float32) *NavigationStackElement[T] {
+	e.styleRef().Grow(v)
+	return e
+}
+
+// Shrink sets flex-shrink (default 1).
+func (e *NavigationStackElement[T]) Shrink(v float32) *NavigationStackElement[T] {
+	e.styleRef().Shrink(v)
+	return e
+}
+
+// Basis sets flex-basis.
+func (e *NavigationStackElement[T]) Basis(v float32) *NavigationStackElement[T] {
+	e.styleRef().Basis(v)
+	return e
+}
+
+// Flex1 is flex: 1 1 0 — share the remaining space equally.
+func (e *NavigationStackElement[T]) Flex1() *NavigationStackElement[T] {
+	e.styleRef().Flex1()
+	return e
+}
+
+// AlignItems sets how children are aligned on the cross axis.
+func (e *NavigationStackElement[T]) AlignItems(a Align) *NavigationStackElement[T] {
+	e.styleRef().AlignItems(a)
+	return e
+}
+
+// AlignSelf overrides the parent's AlignItems for this element.
+func (e *NavigationStackElement[T]) AlignSelf(a Align) *NavigationStackElement[T] {
+	e.styleRef().AlignSelf(a)
+	return e
+}
+
+// AlignContent sets how wrapped lines are distributed on the cross axis.
+func (e *NavigationStackElement[T]) AlignContent(a Align) *NavigationStackElement[T] {
+	e.styleRef().AlignContent(a)
+	return e
+}
+
+// JustifyContent sets how children are distributed on the main axis.
+func (e *NavigationStackElement[T]) JustifyContent(a Align) *NavigationStackElement[T] {
+	e.styleRef().JustifyContent(a)
+	return e
+}
+
+// Absolute takes the element out of flow; position it with Inset/Top/...
+// relative to the parent's padding box.
+func (e *NavigationStackElement[T]) Absolute() *NavigationStackElement[T] {
+	e.styleRef().Absolute()
+	return e
+}
+
+// Inset sets top, right, bottom and left offsets.
+func (e *NavigationStackElement[T]) Inset(v float32) *NavigationStackElement[T] {
+	e.styleRef().Inset(v)
+	return e
+}
+
+// Top sets the top offset of an absolutely positioned element.
+func (e *NavigationStackElement[T]) Top(v float32) *NavigationStackElement[T] {
+	e.styleRef().Top(v)
+	return e
+}
+
+// Right sets the right offset of an absolutely positioned element.
+func (e *NavigationStackElement[T]) Right(v float32) *NavigationStackElement[T] {
+	e.styleRef().Right(v)
+	return e
+}
+
+// Bottom sets the bottom offset of an absolutely positioned element.
+func (e *NavigationStackElement[T]) Bottom(v float32) *NavigationStackElement[T] {
+	e.styleRef().Bottom(v)
+	return e
+}
+
+// Left sets the left offset of an absolutely positioned element.
+func (e *NavigationStackElement[T]) Left(v float32) *NavigationStackElement[T] {
+	e.styleRef().Left(v)
+	return e
+}
+
+// TopPercent sets the top offset of an absolutely positioned element as
+// a percentage (0-100) of the height of the parent's padding box.
+func (e *NavigationStackElement[T]) TopPercent(p float32) *NavigationStackElement[T] {
+	e.styleRef().TopPercent(p)
+	return e
+}
+
+// RightPercent sets the right offset of an absolutely positioned element as
+// a percentage (0-100) of the width of the parent's padding box.
+func (e *NavigationStackElement[T]) RightPercent(p float32) *NavigationStackElement[T] {
+	e.styleRef().RightPercent(p)
+	return e
+}
+
+// BottomPercent sets the bottom offset of an absolutely positioned element as
+// a percentage (0-100) of the height of the parent's padding box.
+func (e *NavigationStackElement[T]) BottomPercent(p float32) *NavigationStackElement[T] {
+	e.styleRef().BottomPercent(p)
+	return e
+}
+
+// LeftPercent sets the left offset of an absolutely positioned element as
+// a percentage (0-100) of the width of the parent's padding box.
+func (e *NavigationStackElement[T]) LeftPercent(p float32) *NavigationStackElement[T] {
+	e.styleRef().LeftPercent(p)
+	return e
+}
+
+// InsetStart sets the offset from the start side of the containing block.
+func (e *NavigationStackElement[T]) InsetStart(v float32) *NavigationStackElement[T] {
+	e.styleRef().InsetStart(v)
+	return e
+}
+
+// InsetStartPercent sets the offset from the start side of the containing block as a percentage (0-100) of its width.
+func (e *NavigationStackElement[T]) InsetStartPercent(v float32) *NavigationStackElement[T] {
+	e.styleRef().InsetStartPercent(v)
+	return e
+}
+
+// InsetEnd sets the offset from the end side of the containing block.
+func (e *NavigationStackElement[T]) InsetEnd(v float32) *NavigationStackElement[T] {
+	e.styleRef().InsetEnd(v)
+	return e
+}
+
+// InsetEndPercent sets the offset from the end side of the containing block as a percentage (0-100) of its width.
+func (e *NavigationStackElement[T]) InsetEndPercent(v float32) *NavigationStackElement[T] {
+	e.styleRef().InsetEndPercent(v)
+	return e
+}
+
+// OverflowHidden clips children, and overflowing Text/Rich content, to the padding box.
+func (e *NavigationStackElement[T]) OverflowHidden() *NavigationStackElement[T] {
+	e.styleRef().OverflowHidden()
+	return e
+}
+
+// OverflowYScroll clips children and scrolls vertically.
+func (e *NavigationStackElement[T]) OverflowYScroll() *NavigationStackElement[T] {
+	e.styleRef().OverflowYScroll()
+	return e
+}
+
+// OverflowXScroll clips children and scrolls horizontally.
+func (e *NavigationStackElement[T]) OverflowXScroll() *NavigationStackElement[T] {
+	e.styleRef().OverflowXScroll()
+	return e
+}
+
+// OverflowScroll clips children and scrolls in both directions.
+func (e *NavigationStackElement[T]) OverflowScroll() *NavigationStackElement[T] {
+	e.styleRef().OverflowScroll()
+	return e
+}
+
+// ScrollbarVisibility sets the scrollbar visibility on both axes.
+func (e *NavigationStackElement[T]) ScrollbarVisibility(v ScrollbarVisibility) *NavigationStackElement[T] {
+	e.styleRef().ScrollbarVisibility(v)
+	return e
+}
+
+// ScrollbarVisibilityX sets the horizontal scrollbar visibility.
+func (e *NavigationStackElement[T]) ScrollbarVisibilityX(v ScrollbarVisibility) *NavigationStackElement[T] {
+	e.styleRef().ScrollbarVisibilityX(v)
+	return e
+}
+
+// ScrollbarVisibilityY sets the vertical scrollbar visibility.
+func (e *NavigationStackElement[T]) ScrollbarVisibilityY(v ScrollbarVisibility) *NavigationStackElement[T] {
+	e.styleRef().ScrollbarVisibilityY(v)
+	return e
+}
+
+// Background sets the background color.
+func (e *NavigationStackElement[T]) Background(c Color) *NavigationStackElement[T] {
+	e.styleRef().Background(c)
+	return e
+}
+
+// Border sets a uniform inside border.
+func (e *NavigationStackElement[T]) Border(width float32, c Color) *NavigationStackElement[T] {
+	e.styleRef().Border(width, c)
+	return e
+}
+
+// BorderColor sets only the border color.
+func (e *NavigationStackElement[T]) BorderColor(c Color) *NavigationStackElement[T] {
+	e.styleRef().BorderColor(c)
+	return e
+}
+
+// BorderWidth sets only the border width.
+func (e *NavigationStackElement[T]) BorderWidth(w float32) *NavigationStackElement[T] {
+	e.styleRef().BorderWidth(w)
+	return e
+}
+
+// BorderTopWidth sets the top border width.
+func (e *NavigationStackElement[T]) BorderTopWidth(v float32) *NavigationStackElement[T] {
+	e.styleRef().BorderTopWidth(v)
+	return e
+}
+
+// BorderRightWidth sets the right border width.
+func (e *NavigationStackElement[T]) BorderRightWidth(v float32) *NavigationStackElement[T] {
+	e.styleRef().BorderRightWidth(v)
+	return e
+}
+
+// BorderBottomWidth sets the bottom border width.
+func (e *NavigationStackElement[T]) BorderBottomWidth(v float32) *NavigationStackElement[T] {
+	e.styleRef().BorderBottomWidth(v)
+	return e
+}
+
+// BorderLeftWidth sets the left border width.
+func (e *NavigationStackElement[T]) BorderLeftWidth(v float32) *NavigationStackElement[T] {
+	e.styleRef().BorderLeftWidth(v)
+	return e
+}
+
+// BorderStartWidth sets the logical start border width.
+func (e *NavigationStackElement[T]) BorderStartWidth(v float32) *NavigationStackElement[T] {
+	e.styleRef().BorderStartWidth(v)
+	return e
+}
+
+// BorderEndWidth sets the logical end border width.
+func (e *NavigationStackElement[T]) BorderEndWidth(v float32) *NavigationStackElement[T] {
+	e.styleRef().BorderEndWidth(v)
+	return e
+}
+
+// Radius sets a uniform corner radius on all four physical corners.
+// Negative and NaN values are treated as 0; +Inf yields a pill or circle.
+func (e *NavigationStackElement[T]) Radius(r float32) *NavigationStackElement[T] {
+	e.styleRef().Radius(r)
+	return e
+}
+
+// RadiusTopLeft sets the top-left corner radius in logical pixels.
+func (e *NavigationStackElement[T]) RadiusTopLeft(r float32) *NavigationStackElement[T] {
+	e.styleRef().RadiusTopLeft(r)
+	return e
+}
+
+// RadiusTopRight sets the top-right corner radius in logical pixels.
+func (e *NavigationStackElement[T]) RadiusTopRight(r float32) *NavigationStackElement[T] {
+	e.styleRef().RadiusTopRight(r)
+	return e
+}
+
+// RadiusBottomRight sets the bottom-right corner radius in logical pixels.
+func (e *NavigationStackElement[T]) RadiusBottomRight(r float32) *NavigationStackElement[T] {
+	e.styleRef().RadiusBottomRight(r)
+	return e
+}
+
+// RadiusBottomLeft sets the bottom-left corner radius in logical pixels.
+func (e *NavigationStackElement[T]) RadiusBottomLeft(r float32) *NavigationStackElement[T] {
+	e.styleRef().RadiusBottomLeft(r)
+	return e
+}
+
+// RadiusTopStart sets the top-start corner radius, resolved against the box's
+// own layout direction (top-left in LTR, top-right in RTL).
+func (e *NavigationStackElement[T]) RadiusTopStart(r float32) *NavigationStackElement[T] {
+	e.styleRef().RadiusTopStart(r)
+	return e
+}
+
+// RadiusTopEnd sets the top-end corner radius, resolved against the box's own
+// layout direction (top-right in LTR, top-left in RTL).
+func (e *NavigationStackElement[T]) RadiusTopEnd(r float32) *NavigationStackElement[T] {
+	e.styleRef().RadiusTopEnd(r)
+	return e
+}
+
+// RadiusBottomEnd sets the bottom-end corner radius, resolved against the box's
+// own layout direction (bottom-right in LTR, bottom-left in RTL).
+func (e *NavigationStackElement[T]) RadiusBottomEnd(r float32) *NavigationStackElement[T] {
+	e.styleRef().RadiusBottomEnd(r)
+	return e
+}
+
+// RadiusBottomStart sets the bottom-start corner radius, resolved against the
+// box's own layout direction (bottom-left in LTR, bottom-right in RTL).
+func (e *NavigationStackElement[T]) RadiusBottomStart(r float32) *NavigationStackElement[T] {
+	e.styleRef().RadiusBottomStart(r)
+	return e
+}
+
+// Opacity fades the element and its descendants as one composited group (CSS
+// opacity). Single-primitive and narrow disjoint subtrees avoid an offscreen
+// render target automatically in Scene.PopLayer.
+func (e *NavigationStackElement[T]) Opacity(a float32) *NavigationStackElement[T] {
+	e.styleRef().Opacity(a)
+	return e
+}
+
+// ScaleEffect draws the element and its descendants scaled by scale about
+// the EffectOrigin: 1 is unscaled, and 0 or less draws nothing; NaN and
+// infinite values are taken as 1. It changes painting only: layout, hit
+// testing, focus and semantics keep the unscaled box (ContentTransform
+// scales those too). It applies after the ContentTransforms of ancestors.
+// The value animates with Transition, for example ScaleEffect(0.97) in an
+// ActiveStyle. A WebView or a text field other than an Editor cannot be
+// drawn scaled: one inside an element with a ScaleEffect other than 1 is a
+// build error, though not while the scale animates.
+func (e *NavigationStackElement[T]) ScaleEffect(scale float32) *NavigationStackElement[T] {
+	e.styleRef().ScaleEffect(scale)
+	return e
+}
+
+// RotationEffect draws the element and its descendants turned clockwise by
+// radians about the EffectOrigin (y points down, as for Canvas Arc); values
+// that are not finite are taken as 0. Like ScaleEffect it changes painting
+// only, animates with Transition (numerically: from 0 to 2π is a full
+// turn) and cannot turn a WebView or a text field other than an Editor.
+// The element is drawn offscreen and then composited, which costs a
+// texture while it is turned.
+func (e *NavigationStackElement[T]) RotationEffect(radians float32) *NavigationStackElement[T] {
+	e.styleRef().RotationEffect(radians)
+	return e
+}
+
+// EffectOrigin sets the point that ScaleEffect, RotationEffect and
+// Motion.Scale scale and turn about, as fractions of the element's border
+// box: (0, 0) is the top left corner, (1, 1) the bottom right, and values
+// may lie outside. The default is the center, (0.5, 0.5); NaN and infinite
+// values are taken as 0.5.
+func (e *NavigationStackElement[T]) EffectOrigin(x float32, y float32) *NavigationStackElement[T] {
+	e.styleRef().EffectOrigin(x, y)
+	return e
+}
+
+// TextColor sets the text color (inherited by descendants).
+func (e *NavigationStackElement[T]) TextColor(c Color) *NavigationStackElement[T] {
+	e.styleRef().TextColor(c)
+	return e
+}
+
+// FontSize sets the font size in logical pixels (inherited).
+func (e *NavigationStackElement[T]) FontSize(v float32) *NavigationStackElement[T] {
+	e.styleRef().FontSize(v)
+	return e
+}
+
+// FontWeight sets the font weight (inherited).
+func (e *NavigationStackElement[T]) FontWeight(w Weight) *NavigationStackElement[T] {
+	e.styleRef().FontWeight(w)
+	return e
+}
+
+// Bold is FontWeight(Bold).
+func (e *NavigationStackElement[T]) Bold() *NavigationStackElement[T] {
+	e.styleRef().Bold()
+	return e
+}
+
+// FontFamily sets the ordered list of font families to try before system
+// fallback (inherited). Passing the zero FontFamily inherits (and clears an
+// earlier FontFamily or Mono on this Style); use FontFamilies(FontSansSerif)
+// to reset to the default proportional family. Mono is equivalent to
+// FontFamily(FontFamilies(FontMonospace)); the later call wins.
+func (e *NavigationStackElement[T]) FontFamily(f FontFamily) *NavigationStackElement[T] {
+	e.styleRef().FontFamily(f)
+	return e
+}
+
+// Mono selects the monospace font family (inherited), equivalent to
+// FontFamily(FontFamilies(FontMonospace)); the later call wins.
+func (e *NavigationStackElement[T]) Mono() *NavigationStackElement[T] {
+	e.styleRef().Mono()
+	return e
+}
+
+// OverflowWrap sets whether an unbreakable word wraps when it overflows the
+// line width (inherited).
+func (e *NavigationStackElement[T]) OverflowWrap(w OverflowWrap) *NavigationStackElement[T] {
+	e.styleRef().OverflowWrap(w)
+	return e
+}
+
+// TextScaleFixed controls whether text within this subtree ignores (true) or
+// follows (false) system TextScale (inherited). Passing false re-enables
+// system text scaling inside a fixed ancestor.
+func (e *NavigationStackElement[T]) TextScaleFixed(fixed bool) *NavigationStackElement[T] {
+	e.styleRef().TextScaleFixed(fixed)
+	return e
+}
+
+// TextRole sets the semantic typographic role resolved from Theme (inherited).
+// Explicit FontSize, FontWeight/Bold, and LineHeight on the same element
+// override the corresponding role fields regardless of call order.
+// Passing TextRoleInherit clears any lower-layer TextRole declaration so the
+// element inherits typography from its parent (or falls back to the control's
+// own default typography layer when one exists).
+func (e *NavigationStackElement[T]) TextRole(r TextRole) *NavigationStackElement[T] {
+	e.styleRef().TextRole(r)
+	return e
+}
+
+// TextAlign aligns lines of text: Start, Center or End (inherited).
+func (e *NavigationStackElement[T]) TextAlign(a Align) *NavigationStackElement[T] {
+	e.styleRef().TextAlign(a)
+	return e
+}
+
+// LineHeight sets the line height as a multiple of the font size (inherited).
+func (e *NavigationStackElement[T]) LineHeight(multiple float32) *NavigationStackElement[T] {
+	e.styleRef().LineHeight(multiple)
+	return e
+}
+
+// MaxLines limits wrapped text to n lines, ending with an ellipsis (inherited).
+func (e *NavigationStackElement[T]) MaxLines(n int) *NavigationStackElement[T] {
+	e.styleRef().MaxLines(n)
+	return e
+}
+
+// Truncate keeps text on one line and ends it with an ellipsis when it does
+// not fit (inherited). The full text stays available to Agents and AX.
+func (e *NavigationStackElement[T]) Truncate() *NavigationStackElement[T] {
+	e.styleRef().Truncate()
+	return e
+}
+
+// Lang sets the language of the element's text as a BCP 47 tag such as
+// "ja", "ko", "zh-Hans", "zh-Hant", "zh-HK" or "en" (inherited). Han
+// characters shared by Chinese, Japanese and Korean are drawn in the
+// convention of the language, and fonts and glyph variants follow it.
+// Text without a language uses App.SetLang, else the system's
+// preferred languages, so set Lang only where content is in another
+// language than the app, such as a Japanese name in a Chinese UI; "" goes
+// back to the system's preferred languages. Use TextSpan.Lang for part of a
+// rich text.
+func (e *NavigationStackElement[T]) Lang(tag string) *NavigationStackElement[T] {
+	e.styleRef().Lang(tag)
+	return e
+}
+
+// Cursor sets the pointer shape shown while hovering.
+func (e *NavigationStackElement[T]) Cursor(c Cursor) *NavigationStackElement[T] {
+	e.styleRef().Cursor(c)
+	return e
+}
+
+// Transition animates changes of background, border and text color,
+// opacity, ScaleEffect and RotationEffect over d. It also sets the duration
+// of AnimateLayout, Enter and Exit (which default to Theme.DurationMedium,
+// 200 ms, when Transition is omitted) and the response of a Spring.
+//
+// Passing 0 or a negative duration (normalized to 0) explicitly disables
+// transitions for this element so property changes snap immediately with zero
+// timers—unlike [Timing], where a zero Duration falls back to
+// Theme.DurationMedium (see [Timing] and docs/GUIDE.md).
+//
+// With reduced motion, macOS and iOS keep color and opacity transitions and
+// the fades of Enter and Exit. On other platforms animations complete
+// immediately.
+func (e *NavigationStackElement[T]) Transition(d time.Duration) *NavigationStackElement[T] {
+	e.styleRef().Transition(d)
+	return e
+}
+
+// Delay postpones the start of the element's animations by d (CSS
+// transition-delay): its Transition, the glide of AnimateLayout, Enter and
+// Exit. Meanwhile the value stays where it was, and a target that changes
+// again starts a new delay from there; a Spring starts at rest. Instant
+// changes skip the delay, including those made instant by reduced motion.
+// A dragged element's return also skips the delay. Like Transition, a Delay
+// in a state style applies to animations into that state. For a staggered
+// list, delay row i by time.Duration(i) * step. Negative durations are
+// normalized to 0.
+func (e *NavigationStackElement[T]) Delay(d time.Duration) *NavigationStackElement[T] {
+	e.styleRef().Delay(d)
+	return e
+}
+
+// Ease selects the curve of the element's animations: EaseOut (the
+// default), EaseIn, EaseInOut, Linear, Spring, or a CubicBezier or
+// SpringBounce curve.
+func (e *NavigationStackElement[T]) Ease(curve Easing) *NavigationStackElement[T] {
+	e.styleRef().Ease(curve)
+	return e
+}
+
+// EnterTiming sets the complete timing of Enter, instead of Transition,
+// Delay and Ease: fields left zero take Timing's defaults rather than the
+// element's.
+func (e *NavigationStackElement[T]) EnterTiming(t Timing) *NavigationStackElement[T] {
+	e.styleRef().EnterTiming(t)
+	return e
+}
+
+// ExitTiming sets the complete timing of Exit, instead of Transition,
+// Delay and Ease: fields left zero take Timing's defaults rather than the
+// element's.
+func (e *NavigationStackElement[T]) ExitTiming(t Timing) *NavigationStackElement[T] {
+	e.styleRef().ExitTiming(t)
+	return e
+}
+
+// AnimateLayout makes the element (it needs an ID) glide to a new layout
+// position and size instead of jumping there: after reordering, insertion
+// or removal of siblings, or a size change. Only painting moves; layout,
+// hit testing and semantics use the final position at once.
+func (e *NavigationStackElement[T]) AnimateLayout() *NavigationStackElement[T] {
+	e.styleRef().AnimateLayout()
+	return e
+}
+
+// AnimateLayoutAs is AnimateLayout following key, unique in the window,
+// instead of the element ID: when the element moves to another parent (a
+// card moved to another column), it glides from where the element with
+// the same key was, above everything else, instead of exiting there and
+// entering here.
+func (e *NavigationStackElement[T]) AnimateLayoutAs(key string) *NavigationStackElement[T] {
+	e.styleRef().AnimateLayoutAs(key)
+	return e
+}
+
+// Enter animates the element (it needs an ID) in when it appears inside an
+// element that was already shown: from m (Fade, or an offset such as
+// Motion{Y: 8}) to its normal look. Elements present in the first frame
+// do not animate in.
+func (e *NavigationStackElement[T]) Enter(m Motion) *NavigationStackElement[T] {
+	e.styleRef().Enter(m)
+	return e
+}
+
+// Exit animates the element (it needs an ID) out when it is removed or
+// hidden: a painted copy of its last frame moves to m and fades away. The
+// copy is inert: it does not take input or focus and is not in the
+// semantic tree.
+func (e *NavigationStackElement[T]) Exit(m Motion) *NavigationStackElement[T] {
+	e.styleRef().Exit(m)
+	return e
+}
+
+// Shadow draws a box shadow with the given parameters (CSS box-shadow).
+// Passing BoxShadow{} explicitly clears any inherited or previously set shadow
+// (equivalent to CSS box-shadow: none) while keeping the declaration bit set.
+func (e *NavigationStackElement[T]) Shadow(sh BoxShadow) *NavigationStackElement[T] {
+	e.styleRef().Shadow(sh)
+	return e
+}
+
+// Elevation sets the semantic visual depth of a surface above its backdrop,
+// coordinating shadow, dark-mode tonal surface brightening, and 1 px
+// visual-only inner highlight or high-contrast outline according to Theme
+// without altering layout box dimensions.
+//
+// Passing ElevationNone explicitly clears any inherited or default elevation
+// (equivalent to flat, falling back to any built-in surface color) while
+// keeping the declaration bit set. Explicit Background/BackgroundFrom overrides the surface fill
+// color, explicit Shadow (including Shadow(BoxShadow{})) overrides the shadow,
+// and any active border suppresses the elevation inner highlight.
+func (e *NavigationStackElement[T]) Elevation(level Elevation) *NavigationStackElement[T] {
+	e.styleRef().Elevation(level)
+	return e
+}
+
+// HoverStyle refines the style while the pointer is over the element.
+func (e *NavigationStackElement[T]) HoverStyle(fn func(s *Style)) *NavigationStackElement[T] {
+	e.states().hover = append(e.states().hover, fn)
+	return e
+}
+
+// ActiveStyle refines the style while the element is pressed.
+func (e *NavigationStackElement[T]) ActiveStyle(fn func(s *Style)) *NavigationStackElement[T] {
+	e.states().active = append(e.states().active, fn)
+	return e
+}
+
+// FocusStyle refines the style while the element has keyboard focus.
+func (e *NavigationStackElement[T]) FocusStyle(fn func(s *Style)) *NavigationStackElement[T] {
+	e.states().focus = append(e.states().focus, fn)
+	return e
+}
+
+// DisabledStyle refines the style while the element is disabled.
+func (e *NavigationStackElement[T]) DisabledStyle(fn func(s *Style)) *NavigationStackElement[T] {
+	e.states().disabled = append(e.states().disabled, fn)
+	return e
+}
+
+// BackgroundFrom binds the element's background color to src, evaluated when painted without rebuilding the tree.
+func (e *NavigationStackElement[T]) BackgroundFrom(src Source[Color]) *NavigationStackElement[T] {
+	e.baseRef().bindBg(src)
+	return e
+}
+
+// BorderColorFrom binds the element's border color to src, evaluated when painted without rebuilding the tree.
+func (e *NavigationStackElement[T]) BorderColorFrom(src Source[Color]) *NavigationStackElement[T] {
+	e.baseRef().bindBorderColor(src)
+	return e
+}
+
+// TextColorFrom binds the element's text color to src, evaluated when painted without rebuilding the tree.
+func (e *NavigationStackElement[T]) TextColorFrom(src Source[Color]) *NavigationStackElement[T] {
+	e.baseRef().bindTextColor(src)
+	return e
+}
+
+// OpacityFrom binds the element's opacity to src, evaluated when painted without rebuilding the tree.
+func (e *NavigationStackElement[T]) OpacityFrom(src Source[float32]) *NavigationStackElement[T] {
+	e.baseRef().bindOpacity(src)
+	return e
+}
+
+// ScaleEffectFrom binds the element's scale transform to src, evaluated when painted without rebuilding the tree.
+func (e *NavigationStackElement[T]) ScaleEffectFrom(src Source[float32]) *NavigationStackElement[T] {
+	e.baseRef().bindScaleEffect(src)
+	return e
+}
+
+// RotationEffectFrom binds the element's rotation transform in radians to src, evaluated when painted without rebuilding the tree.
+func (e *NavigationStackElement[T]) RotationEffectFrom(src Source[float32]) *NavigationStackElement[T] {
+	e.baseRef().bindRotationEffect(src)
+	return e
+}
+
+// PaintStyle refines paint-only style properties (Background, BorderColor, TextColor,
+// Opacity, ScaleEffect, RotationEffect, Underline) when the element is painted,
+// without rebuilding or laying out the tree. Setting any other style property
+// fails the frame.
+func (e *NavigationStackElement[T]) PaintStyle(fn func(at FrameClock, s *Style)) *NavigationStackElement[T] {
+	e.baseRef().addPaintStyle(fn)
+	return e
+}
+
+// Private marks the element's content as private to the user: Agent
+// sessions without the Sensitive capability observe it and its subtree
+// (including anchored layers) without labels and values, keeping roles,
+// IDs, bounds and actions, and their screenshots show its bounds as an
+// opaque block. The window, accessibility and headless tests are unaffected.
+func (e *NavigationStackElement[T]) Private() *NavigationStackElement[T] {
+	e.markPrivate()
+	return e
+}
+
+// Ref attaches r to the element, so handlers can focus or scroll it with
+// r.Focus(cx), r.ScrollIntoView(cx, ScrollOptions{}) and so on, and tests can read its full
+// ID with r.ID(), without building the full ID from every ancestor. The
+// element needs an ID; a Ref names one element per frame (see Ref).
+func (e *NavigationStackElement[T]) Ref(r *Ref) *NavigationStackElement[T] {
+	e.setRef(r)
+	return e
+}
+
+// Hidden removes the element from layout and painting (display: none).
 func (e *ToolbarElement) Hidden(hidden bool) *ToolbarElement {
 	e.styleRef().Hidden(hidden)
 	return e

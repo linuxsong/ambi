@@ -127,6 +127,7 @@ type frame struct {
 	verifyBuild     *verifyBuildTape
 	verifyStyles    map[string][]verifyCall
 	buildPostCommit []postCommitEvent
+	navStacks       *navStackFrame
 }
 
 // buildContext holds low-frequency, inherited build-pass context using
@@ -1505,7 +1506,7 @@ func (w *windowRuntime) repaintFrame(fallback *repaintFallback) (f *frame, accep
 	}()
 	p := w.presented
 	rf := *p
-	rf.repainted, rf.exits, rf.exiting = true, nil, nil
+	rf.repainted, rf.exits, rf.exiting, rf.navStacks = true, nil, nil, nil
 	rf.indNodes, rf.indParts = nil, nil // painted again
 	rf.delayWakeAt = time.Time{}
 	rf.hasBuildStyleAnim = false
@@ -1675,13 +1676,13 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		return b.buildThemeScope(e, parent, owner, scope, ts, disabled)
 	case *AnchoredElement:
 		b.noViewReuse()
-		if parent != nil {
+		if parent != nil && !parent.isHidden() {
 			b.deferLayer(deferredLayer{el: e, anchor: parent, owner: owner, scope: scope, ts: ts, disabled: disabled})
 		}
 		return nil
 	case *DialogElement:
 		b.noViewReuse()
-		if parent != nil && !(e.style.set[0]&sDisplay != 0 && e.style.hidden) { // a hidden dialog is closed
+		if canDeferLayer(parent, &e.style) { // a hidden dialog or hidden ancestor keeps it closed
 			// Not disabled with the element it is declared in: it is
 			// not part of it, and a disabled modal would trap the user.
 			prevFixedTS := b.fixedTextScale
@@ -1697,7 +1698,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		return nil
 	case *PopoverElement:
 		b.noViewReuse()
-		if parent != nil && !(e.style.set[0]&sDisplay != 0 && e.style.hidden) { // a hidden popover is closed
+		if canDeferLayer(parent, &e.style) { // a hidden popover or hidden ancestor keeps it closed
 			prevFixedTS := b.fixedTextScale
 			b.fixedTextScale = ts.fixedTextScale
 			layerEl := e.layer(b, parent)
@@ -1707,7 +1708,7 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		return nil
 	case *SheetElement:
 		b.noViewReuse()
-		if parent != nil && e.open && !(e.style.set[0]&sDisplay != 0 && e.style.hidden) {
+		if e.open && canDeferLayer(parent, &e.style) {
 			prevFixedTS := b.fixedTextScale
 			b.fixedTextScale = ts.fixedTextScale
 			layerEl := e.layer(b, parent, ts)
@@ -1791,6 +1792,8 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 		return b.buildWebView(e, parent, owner, scope, ts, disabled)
 	case contextLowerable:
 		return b.buildContextLowerable(e, parent, owner, scope, ts, disabled)
+	case navStackLowerable:
+		return e.buildNavigationStack(b, parent, owner, scope, ts, disabled)
 	case frameLowerable:
 		return b.buildFrameLowerable(e, parent, owner, scope, ts, disabled)
 	case *ToolbarElement:
@@ -1863,6 +1866,10 @@ func (b *builder) build(el Element, parent *node, owner View, scope string, ts t
 	}
 	b.errorf("unknown element type %T", el)
 	return nil
+}
+
+func canDeferLayer(parent *node, s *Style) bool {
+	return parent != nil && !parent.isHidden() && !(s.set[0]&sDisplay != 0 && s.hidden)
 }
 
 func (b *builder) buildSelect(e selectLowerable, parent *node, owner View, scope string, ts textStyle, disabled bool) *node {
@@ -2387,7 +2394,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 			b.mountActionCall(n.action)
 		}
 	}
-	if n.id != "" && n.tooltip != "" && b.w.tooltip == n.id {
+	if !n.isHidden() && n.id != "" && n.tooltip != "" && b.w.tooltip == n.id {
 		b.noViewReuse()
 		th := b.th
 		body := Div().PaddingX(8).PaddingY(4).Radius(th.RadiusSmall).Background(th.Text).MaxWidth(320).
@@ -3297,7 +3304,16 @@ func (b *builder) placeNodeWithPin(n *node, origin Point, zoom float32, clip Rec
 		st := b.state(n.id)
 		b.saveOwnedScroll(n.id, st)
 		built := st.scroll.Y
-		g := b.scrollGeometry(n, l, st.scroll, st.lastMaxY)
+		scrollIn, lastMaxY := st.scroll, st.lastMaxY
+		navRestore := false
+		if want, ok := b.f.navScrollRestore(n.id); ok && !b.ownsScroll(n.id) {
+			scrollIn, lastMaxY = want.scroll, want.lastMaxY
+			navRestore = true
+		}
+		g := b.scrollGeometry(n, l, scrollIn, lastMaxY)
+		if navRestore {
+			b.w.saveScroll(n.id, st)
+		}
 		n.contentSize, n.scrollMax, n.scrollMin = g.content, g.max, g.min
 		if st.scroll.X != 0 && b.resetHorizontalScroll(n) {
 			b.w.saveScroll(n.id, st)

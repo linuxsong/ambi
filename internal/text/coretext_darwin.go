@@ -1299,13 +1299,7 @@ func ctPreferredLanguages() []string {
 	return out
 }
 
-// ctRegionalFormat returns the user's region setting as a locale
-// identifier ("en_GB", "zh-Hans_CN@calendar=chinese"); "" without
-// CoreFoundation. It reads the AppleLocale preference rather than
-// CFLocaleCopyCurrent, whose language follows the localizations of the
-// main bundle (an English-only bundle gives "en_CN" to a Chinese user),
-// so packaged and unpackaged apps agree; CFLocaleCopyCurrent is the
-// fallback when the preference is not set.
+// cfPrefString reads a string preference value for the current application.
 func cfPrefString(keyName string) string {
 	key := cfStringFrom(keyName)
 	if key == 0 {
@@ -1323,6 +1317,13 @@ func cfPrefString(keyName string) string {
 	return cfStringBorrowed(v)
 }
 
+// ctRegionalFormat returns the user's region setting as a locale
+// identifier ("en_GB", "zh-Hans_CN@calendar=chinese"); "" without
+// CoreFoundation. It reads the AppleLocale preference rather than
+// CFLocaleCopyCurrent, whose language follows the localizations of the
+// main bundle (an English-only bundle gives "en_CN" to a Chinese user),
+// so packaged and unpackaged apps agree; CFLocaleCopyCurrent is the
+// fallback when the preference is not set.
 func ctRegionalFormat() string {
 	if !coreTextAvailable() {
 		return ""

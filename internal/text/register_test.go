@@ -312,4 +312,39 @@ func TestFontSystemCloseDuringUnlockedIO(t *testing.T) {
 			t.Fatal("RasterizeGlyph succeeded after Close")
 		}
 	})
+
+	// Case 5: Direct defense-in-depth checks on internal helpers after Close.
+	t.Run("closedDefenseInDepth", func(t *testing.T) {
+		fs, err := NewFontSystem(Options{System: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs.Close()
+		probe := &faceRec{family: "P", path: "p.ttf"}
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		fs.ensureSerif()
+		if got := fs.resolveSystemFamily("Missing"); got != nil {
+			t.Fatalf("resolveSystemFamily after Close = %v, want nil", got)
+		}
+		if fs.mapsRune(probe, 'a') {
+			t.Fatal("mapsRune after Close returned true")
+		}
+		if cm := fs.coverage(probe); cm != nil {
+			t.Fatalf("coverage after Close = %v, want nil", cm)
+		}
+		if got := fs.register(probe); got != probe || probe.id != 0 {
+			t.Fatalf("register after Close mutated probe: got=%p id=%d", got, probe.id)
+		}
+		if got := fs.obliqueTwin(probe); got != probe || probe.obliqueTwin != nil {
+			t.Fatalf("obliqueTwin after Close mutated probe")
+		}
+		if got := fs.boldTwin(probe); got != probe || probe.boldTwin != nil {
+			t.Fatalf("boldTwin after Close mutated probe")
+		}
+		if fs.recs != nil || fs.sysFamilies != nil || fs.cmaps != nil || fs.colorTable.pages.Load() != nil {
+			t.Fatalf("closed helpers resurrected state: recs=%v sysFamilies=%v cmaps=%v colorTable=%v",
+				fs.recs != nil, fs.sysFamilies != nil, fs.cmaps != nil, fs.colorTable.pages.Load() != nil)
+		}
+	})
 }

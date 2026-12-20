@@ -992,85 +992,138 @@ func (w *window) Hide() {
 	w.hideSurface()
 }
 
-func (w *window) hideSurface() {
-	if w.hidden || w.closed {
-		return
+func (w *window) stillHiding() bool {
+	return !w.closed && w.hidden
+}
+
+func (w *window) teardownInputForHide() bool {
+	if w.p == nil || w.p.input == nil {
+		return w.stillHiding()
 	}
 	w.p.input.windowLeftDrag(w)
+	if !w.stillHiding() {
+		return false
+	}
 	for _, seat := range w.p.input.seats {
 		if seat.pinchWindow == w {
 			seat.endPinch()
+			if !w.stillHiding() {
+				return false
+			}
 		}
 		if seat.directGrab != nil && seat.directGrab.window == w {
 			d := seat.directGrab
 			seat.directUp(d, true)
+			if !w.stillHiding() {
+				return false
+			}
 			seat.directLeave(d)
+			if !w.stillHiding() {
+				return false
+			}
 		}
 		if seat.textWindow == w {
-			seat.resetTextInput(true)
-		}
-	}
-	if w.panel == nil {
-		if w.current.fullscreen || w.fs.phase == wlFSEnterSent || w.fs.phase == wlFSReenterQueued {
-			wasMax := w.current.maximized || w.maxIntent == wlMaxSentEnter || w.maxIntent == wlMaxQueuedExit
-			alreadySentExit := w.fs.phase == wlFSExitSent
-			oldState := w.State()
-			oldBar := int32(w.StandardTitleBarHeight())
-			w.current.fullscreen = false
-			w.current.maximized = false
-			w.fs = wlFSState{}
-			w.maxIntent = wlMaxNone
-			if w.inFlightPresents > 0 {
-				w.fs.phase = wlFSExitQueued
-				if alreadySentExit {
-					w.fs.phase = wlFSExitSent
-				}
-				if wasMax {
-					w.maxIntent = wlMaxQueuedExit
-				}
-			} else if w.top != 0 {
-				if !alreadySentExit {
-					w.p.send(w.top, 12) // unset_fullscreen
-				}
-				if wasMax {
-					w.p.send(w.top, 10) // unset_maximized
-				}
-				w.reconcileSizeLimits(false)
-			}
-			newBar := int32(w.StandardTitleBarHeight())
-			if w.normalWidth > 0 && w.normalHeight > 0 {
-				w.width = w.normalWidth
-				w.height = w.normalHeight + newBar
-			} else {
-				w.height += newBar - oldBar
-			}
-			if oldBar != newBar {
-				w.handler.TitleBarChanged()
-			}
-			if w.State() != oldState {
-				w.handler.StateChanged()
-			}
-			w.updateSize()
-		} else if w.fs.phase == wlFSEnterQueued {
-			w.fs = wlFSState{}
-			if w.inFlightPresents == 0 && w.top != 0 {
-				w.reconcileSizeLimits(false)
+			seat.resetTextInputOnHide()
+			if !w.stillHiding() {
+				return false
 			}
 		}
 	}
+	return w.stillHiding()
+}
+
+func (w *window) exitFullscreenForHide() bool {
+	if w.panel != nil {
+		return w.stillHiding()
+	}
+	if w.fs.phase == wlFSEnterQueued {
+		w.fs = wlFSState{}
+		if w.inFlightPresents == 0 && w.top != 0 {
+			w.reconcileSizeLimits(false)
+		}
+		return w.stillHiding()
+	}
+	if !(w.current.fullscreen || w.fs.phase == wlFSEnterSent || w.fs.phase == wlFSReenterQueued) {
+		return w.stillHiding()
+	}
+	wasMax := w.current.maximized || w.maxIntent == wlMaxSentEnter || w.maxIntent == wlMaxQueuedExit
+	alreadySentExit := w.fs.phase == wlFSExitSent
+	oldState := w.State()
+	oldBar := int32(w.StandardTitleBarHeight())
+	w.current.fullscreen = false
+	w.current.maximized = false
+	w.fs = wlFSState{}
+	w.maxIntent = wlMaxNone
+	if w.inFlightPresents > 0 {
+		w.fs.phase = wlFSExitQueued
+		if alreadySentExit {
+			w.fs.phase = wlFSExitSent
+		}
+		if wasMax {
+			w.maxIntent = wlMaxQueuedExit
+		}
+	} else if w.top != 0 {
+		if !alreadySentExit {
+			w.p.send(w.top, 12) // unset_fullscreen
+		}
+		if wasMax {
+			w.p.send(w.top, 10) // unset_maximized
+		}
+		w.reconcileSizeLimits(false)
+	}
+	newBar := int32(w.StandardTitleBarHeight())
+	if w.normalWidth > 0 && w.normalHeight > 0 {
+		w.width = w.normalWidth
+		w.height = w.normalHeight + newBar
+	} else {
+		w.height += newBar - oldBar
+	}
+	if oldBar != newBar {
+		w.handler.TitleBarChanged()
+		if !w.stillHiding() {
+			return false
+		}
+	}
+	if w.State() != oldState {
+		w.handler.StateChanged()
+		if !w.stillHiding() {
+			return false
+		}
+	}
+	w.updateSize()
+	return w.stillHiding()
+}
+
+func (w *window) hideSurface() {
+	if w.hidden || w.closed {
+		return
+	}
+	// Mark hidden up front so synchronous teardown callbacks (such as IME Preedit)
+	// cannot re-enter hideSurface or re-enable text input on the hiding surface.
 	w.hidden = true
+	if !w.teardownInputForHide() || !w.exitFullscreenForHide() {
+		return
+	}
 	if w.accessibility != nil {
 		w.accessibility.adapter.ClearAnnouncements()
 	}
 	w.syncAccessibilityFocus()
 	w.cancelActivation()
+	if !w.stillHiding() {
+		return
+	}
 	if w.inFlightPresents > 0 {
 		w.unmapDeferred = true
 	} else {
 		w.performUnmap()
 	}
+	if !w.stillHiding() {
+		return
+	}
 	w.clock.resetPrediction()
-	w.handler.VisibilityChanged(false)
+	if w.handler != nil {
+		w.handler.VisibilityChanged(false)
+	}
 }
 
 func (w *window) performUnmap() {
@@ -1361,6 +1414,7 @@ func (w *window) Close() {
 	w.p.input.windowClosed(w)
 	w.handler.Closed()
 	w.destroyPending = true
+	w.p.trackPendingDestroy(w)
 	w.finishDestroy()
 }
 
@@ -1375,8 +1429,9 @@ func (w *window) HoldDestroy() func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			zero := w.destroyHolds.Add(-1) == 0
 			w.p.activeDestroyHolds.Add(-1)
-			if w.destroyHolds.Add(-1) == 0 {
+			if zero {
 				w.p.Post(w.finishDestroy)
 			}
 		})
@@ -1387,9 +1442,16 @@ func (w *window) finishDestroy() {
 	if w.destroyed || !w.destroyPending || w.destroyHolds.Load() != 0 {
 		return
 	}
+	if !w.p.renderAbandoned.Load() && w.p.shuttingDown && w.p.activeDestroyHolds.Load() > 0 {
+		// Keep w queued in pendingDestroys while sibling holds are still active
+		// so shutdown's final FlushPendingDestroys can still destroy its native
+		// surface and wrapper once activeDestroyHolds reaches zero.
+		return
+	}
 	w.destroyed = true
+	w.p.untrackPendingDestroy(w)
 	delete(w.p.windows, w.surface)
-	if w.p.skipNativeCleanup() {
+	if w.p.renderAbandoned.Load() {
 		return
 	}
 	w.destroyObjects()

@@ -64,17 +64,13 @@ type dmTarget interface {
 type dmCOMHandler struct {
 	vtblViewport    uintptr
 	vtblInteraction uintptr
-	refs            uint32
+	refs            comRefCount
 	slot            int
 }
 
 const dmInteractionOffset = unsafe.Offsetof(dmCOMHandler{}.vtblInteraction)
 
-// Access is confined to the UI thread.
-var (
-	dmHandlerSlots []dmTarget
-	dmHandlerFree  []int
-)
+var dmHandlerPool comSlotPool[dmTarget]
 
 // NewCallback trampolines cannot be freed; allocate exactly ten per process.
 var dmViewportMethods = [...]uintptr{
@@ -119,20 +115,12 @@ func newDMHandler(target dmTarget) (comObject, error) {
 	if this == 0 {
 		return 0, hresultError("allocate DirectManipulation handler", hrOutOfMemory)
 	}
-	slot := len(dmHandlerSlots)
-	if n := len(dmHandlerFree); n > 0 {
-		slot = dmHandlerFree[n-1]
-		dmHandlerFree = dmHandlerFree[:n-1]
-		dmHandlerSlots[slot] = target
-	} else {
-		dmHandlerSlots = append(dmHandlerSlots, target)
-	}
-	*(*dmCOMHandler)(addrPointer(this)) = dmCOMHandler{
-		vtblViewport:    vpVtbl,
-		vtblInteraction: intVtbl,
-		refs:            1,
-		slot:            slot,
-	}
+	slot := dmHandlerPool.alloc(target)
+	own := (*dmCOMHandler)(addrPointer(this))
+	own.vtblViewport = vpVtbl
+	own.vtblInteraction = intVtbl
+	own.refs.init()
+	own.slot = slot
 	return comObject(this), nil
 }
 
@@ -143,7 +131,7 @@ func dmDisconnectHandler(handler comObject) {
 		return
 	}
 	slot := (*dmCOMHandler)(addrPointer(uintptr(handler))).slot
-	dmHandlerSlots[slot] = nil
+	dmHandlerPool.clear(slot)
 }
 
 func dmHandlerFromInteraction(this uintptr) *dmCOMHandler {
@@ -156,16 +144,20 @@ func dmQueryInterface(own *dmCOMHandler, riid, out uintptr) uintptr {
 	}
 	result := (*uintptr)(addrPointer(out))
 	*result = 0
-	if riid == 0 {
+	if riid == 0 || own == nil {
 		return hrPointer
 	}
 	switch *(*windows.GUID)(addrPointer(riid)) {
 	case iidIUnknown, iidDirectManipulationViewportEventHandler:
-		own.refs++
+		if own.refs.addRef() == 0 {
+			return hrNoInterface
+		}
 		*result = uintptr(unsafe.Pointer(own))
 		return 0
 	case iidDirectManipulationInteractionEventHandler:
-		own.refs++
+		if own.refs.addRef() == 0 {
+			return hrNoInterface
+		}
 		*result = uintptr(unsafe.Pointer(&own.vtblInteraction))
 		return 0
 	default:
@@ -174,36 +166,51 @@ func dmQueryInterface(own *dmCOMHandler, riid, out uintptr) uintptr {
 }
 
 func dmAddRef(own *dmCOMHandler) uintptr {
-	own.refs++
-	return uintptr(own.refs)
+	if own == nil {
+		return 0
+	}
+	return uintptr(own.refs.addRef())
 }
 
 func dmRelease(own *dmCOMHandler) uintptr {
-	own.refs--
-	if own.refs != 0 {
-		return uintptr(own.refs)
+	if own == nil {
+		return 0
 	}
-	slot := own.slot
-	dmHandlerSlots[slot] = nil
-	dmHandlerFree = append(dmHandlerFree, slot)
+	rem, freed := own.refs.release()
+	if !freed {
+		return uintptr(rem)
+	}
+	_, _ = dmHandlerPool.takeAndFree(own.slot)
 	call(procCoTaskMemFree, uintptr(unsafe.Pointer(own)))
 	return 0
 }
 
 func dmVPQueryInterface(this, riid, out uintptr) uintptr {
+	if this == 0 {
+		return dmQueryInterface(nil, riid, out)
+	}
 	return dmQueryInterface((*dmCOMHandler)(addrPointer(this)), riid, out)
 }
 
 func dmVPAddRef(this uintptr) uintptr {
+	if this == 0 {
+		return 0
+	}
 	return dmAddRef((*dmCOMHandler)(addrPointer(this)))
 }
 
 func dmVPRelease(this uintptr) uintptr {
+	if this == 0 {
+		return 0
+	}
 	return dmRelease((*dmCOMHandler)(addrPointer(this)))
 }
 
 func dmVPOnStatusChanged(this, viewport, current, previous uintptr) uintptr {
-	if target := dmHandlerSlots[(*dmCOMHandler)(addrPointer(this)).slot]; target != nil {
+	if this == 0 {
+		return 0
+	}
+	if target := dmHandlerPool.get((*dmCOMHandler)(addrPointer(this)).slot); target != nil {
 		target.dmStatusChanged(comObject(viewport), uint32(current), uint32(previous))
 	}
 	return 0
@@ -212,26 +219,41 @@ func dmVPOnStatusChanged(this, viewport, current, previous uintptr) uintptr {
 func dmVPOnViewportUpdated(_, _ uintptr) uintptr { return 0 }
 
 func dmVPOnContentUpdated(this, viewport, content uintptr) uintptr {
-	if target := dmHandlerSlots[(*dmCOMHandler)(addrPointer(this)).slot]; target != nil {
+	if this == 0 {
+		return 0
+	}
+	if target := dmHandlerPool.get((*dmCOMHandler)(addrPointer(this)).slot); target != nil {
 		target.dmContentUpdated(comObject(viewport), comObject(content))
 	}
 	return 0
 }
 
 func dmIntQueryInterface(this, riid, out uintptr) uintptr {
+	if this == 0 {
+		return dmQueryInterface(nil, riid, out)
+	}
 	return dmQueryInterface(dmHandlerFromInteraction(this), riid, out)
 }
 
 func dmIntAddRef(this uintptr) uintptr {
+	if this == 0 {
+		return 0
+	}
 	return dmAddRef(dmHandlerFromInteraction(this))
 }
 
 func dmIntRelease(this uintptr) uintptr {
+	if this == 0 {
+		return 0
+	}
 	return dmRelease(dmHandlerFromInteraction(this))
 }
 
 func dmIntOnInteraction(this, _, interaction uintptr) uintptr {
-	if target := dmHandlerSlots[dmHandlerFromInteraction(this).slot]; target != nil {
+	if this == 0 {
+		return 0
+	}
+	if target := dmHandlerPool.get(dmHandlerFromInteraction(this).slot); target != nil {
 		target.dmInteraction(uint32(interaction))
 	}
 	return 0

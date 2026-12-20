@@ -11,7 +11,6 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -136,15 +135,11 @@ func webDecideResponse(self objc.ID, _ objc.SEL, _ objc.ID, response objc.ID, de
 }
 
 func webDecision(block objc.Block, allow bool) {
-	// A foreign block is absent from purego's Go callback cache. Its invoke
-	// pointer follows isa, flags and reserved in the arm64 Apple block ABI.
-	var invoke uintptr
-	memcpyFn(unsafe.Pointer(&invoke), uintptr(block)+16, unsafe.Sizeof(invoke))
 	var policy uintptr
 	if allow {
 		policy = 1
 	}
-	purego.SyscallN(invoke, uintptr(block), policy)
+	invokeForeignBlock(uintptr(block), policy)
 }
 
 func (h *webHost) allows(address objc.ID) bool {
@@ -163,6 +158,10 @@ func webLoadFailed(self objc.ID, _ objc.SEL, _, _ objc.ID, err objc.ID) {
 }
 
 func webProvisionalFailed(self objc.ID, _ objc.SEL, _, navigation objc.ID, err objc.ID) {
+	if a := webHostApp(self); a != nil {
+		a.enterCallback()
+		defer a.leaveCallback()
+	}
 	// A load cancelled by a newer Navigate fails here too; keep the newer one.
 	if h := webDelegates[self]; h != nil {
 		h.settleNavigation(navigation)
@@ -284,17 +283,29 @@ func (h *webHost) installDelegate(content objc.ID) {
 }
 
 func (h *webHost) removeDelegate() {
-	delete(webDelegates, h.delegate)
-	h.removeFocusScript()
-	for _, key := range []string{"URL", "title"} {
-		send(h.view, "removeObserver:forKeyPath:", h.delegate, nsString(key))
+	if h.delegate != 0 {
+		delete(webDelegates, h.delegate)
 	}
-	send(h.view, "setNavigationDelegate:", objc.ID(0))
-	send(h.view, "setUIDelegate:", objc.ID(0))
-	send(h.content, "removeScriptMessageHandlerForName:", nsString("ambi"))
-	send(h.content, "removeAllUserScripts")
-	send(h.delegate, "release")
-	send(h.content, "release")
+	if h.content != 0 {
+		h.removeFocusScript()
+	}
+	if h.view != 0 {
+		if h.delegate != 0 {
+			for _, key := range []string{"URL", "title"} {
+				send(h.view, "removeObserver:forKeyPath:", h.delegate, nsString(key))
+			}
+		}
+		send(h.view, "setNavigationDelegate:", objc.ID(0))
+		send(h.view, "setUIDelegate:", objc.ID(0))
+	}
+	if h.content != 0 {
+		send(h.content, "removeScriptMessageHandlerForName:", nsString("ambi"))
+		send(h.content, "removeAllUserScripts")
+		send(h.content, "release")
+	}
+	if h.delegate != 0 {
+		send(h.delegate, "release")
+	}
 	h.delegate, h.content = 0, 0
 }
 
@@ -317,7 +328,7 @@ func (h *webHost) postEvent(event platform.WebViewEvent) {
 				return
 			}
 		}
-		if h.view != 0 && h.w.live() {
+		if h.view != 0 && h.w.live() && h.w.webActive() {
 			h.w.h.HostEvent(h.spec.ID, event)
 		}
 	})

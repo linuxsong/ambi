@@ -432,8 +432,8 @@ func runWithPlatformStartup(
 		}
 		app.shutdown()
 	}
-	if hookPlat, ok := plat.(interface{ SetShutdownHook(func()) }); ok {
-		hookPlat.SetShutdownHook(finalizeAfterLoop)
+	if coord, ok := plat.(platform.ShutdownCoordinator); ok {
+		coord.SetShutdownHook(finalizeAfterLoop)
 	}
 	err := plat.Run(func() {
 		defer app.leaveUIThread(app.enterUIThread())

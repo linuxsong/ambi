@@ -87,9 +87,9 @@ type boundGroupSnapshot struct {
 	count   uint8
 }
 
-func (s *boundGroupSnapshot) release(rt *mtlRuntime) {
+func (s *boundGroupSnapshot) releaseWith(rt *mtlRuntime, c *objcCaller) {
 	for i := 0; i < int(s.count); i++ {
-		rt.release(s.entries[i].mtlObj)
+		rt.releaseWith(c, s.entries[i].mtlObj)
 	}
 	*s = boundGroupSnapshot{}
 }
@@ -107,15 +107,21 @@ type pipelineRes struct {
 	arrayStride       uint64
 	needsVertexBuffer bool
 	vertexBufferIndex uint32
+	maxVertexEnd      uint32
 	colorFormat       webgpu.TextureFormat
 	lastSubmitSeq     uint64
 }
+
+const (
+	inlineTouchedCap      = 64
+	maxPooledEncodingObjs = 8
+)
 
 type encoderRes struct {
 	mtlCmdBuf     uintptr
 	finished      bool
 	activePass    *renderPassRes
-	inlineTouched [64]*uint64
+	inlineTouched [inlineTouchedCap]*uint64
 	touched       []*uint64
 	touchedSet    map[*uint64]struct{}
 }
@@ -152,19 +158,36 @@ func (e *encoderRes) closeActivePassLocked(d *Device) {
 	}
 	e.activePass = nil
 	delete(d.handles, rp.id)
+	c := &d.ffi.caller
 	if rp.mtlEnc != 0 {
-		d.rt.msgVoid(rp.mtlEnc, d.rt.selEndEncoding)
-		d.rt.release(rp.mtlEnc)
+		d.rt.msgVoidWith(c, rp.mtlEnc, d.rt.selEndEncoding)
+		d.rt.releaseWith(c, rp.mtlEnc)
 		rp.mtlEnc = 0
 	}
-	rp.releaseBoundRefsLocked(d.rt)
+	rp.releaseBoundRefsLocked(d.rt, c)
+	d.recycleRenderPassLocked(rp)
 }
 
 type cmdBufRes struct {
 	mtlCmdBuf     uintptr
 	submitted     bool
+	inlineTouched [inlineTouchedCap]*uint64
 	touched       []*uint64
 	lastSubmitSeq uint64
+}
+
+type passDescCache struct {
+	rpd           uintptr // retained MTLRenderPassDescriptor
+	colorAtt0     uintptr // borrowed colorAttachments[0] owned by rpd
+	clearColor    webgpu.Color
+	hasClearColor bool
+}
+
+type encodingPool struct {
+	encoders []*encoderRes
+	passes   []*renderPassRes
+	cmdBufs  []*cmdBufRes
+	passDesc passDescCache
 }
 
 type appliedBufferSlot struct {
@@ -206,23 +229,23 @@ type renderPassRes struct {
 	vbufDirty         bool
 }
 
-func (rp *renderPassRes) setPipelineLocked(rt *mtlRuntime, p *pipelineRes) {
-	nextObj := rt.retain(p.mtlPipe)
-	rt.release(rp.boundPipeObj)
+func (rp *renderPassRes) setPipelineLocked(rt *mtlRuntime, c *objcCaller, p *pipelineRes) {
+	nextObj := rt.retainWith(c, p.mtlPipe)
+	rt.releaseWith(c, rp.boundPipeObj)
 	rp.boundPipe = p
 	rp.boundPipeObj = nextObj
 }
 
-func (rp *renderPassRes) setVertexBufferLocked(rt *mtlRuntime, buf *bufferRes, offset, boundSize uint64) {
-	nextObj := rt.retain(buf.mtlBuf)
-	rt.release(rp.boundVBufObj)
+func (rp *renderPassRes) setVertexBufferLocked(rt *mtlRuntime, c *objcCaller, buf *bufferRes, offset, boundSize uint64) {
+	nextObj := rt.retainWith(c, buf.mtlBuf)
+	rt.releaseWith(c, rp.boundVBufObj)
 	rp.boundVBuf = buf
 	rp.boundVBufObj = nextObj
 	rp.vbufOffset = offset
 	rp.vbufBoundSize = boundSize
 }
 
-func (rp *renderPassRes) setBindGroupLocked(rt *mtlRuntime, index uint32, bg *bindGroupRes) {
+func (rp *renderPassRes) setBindGroupLocked(rt *mtlRuntime, c *objcCaller, index uint32, bg *bindGroupRes) {
 	next := boundGroupSnapshot{
 		group:  bg,
 		layout: bg.layout,
@@ -230,18 +253,18 @@ func (rp *renderPassRes) setBindGroupLocked(rt *mtlRuntime, index uint32, bg *bi
 	}
 	for i := range bg.entries {
 		next.entries[i] = bg.entries[i]
-		rt.retain(next.entries[i].mtlObj)
+		rt.retainWith(c, next.entries[i].mtlObj)
 	}
-	rp.boundGroups[index].release(rt)
+	rp.boundGroups[index].releaseWith(rt, c)
 	rp.boundGroups[index] = next
 	rp.appliedGroups[index] = nil
 }
 
-func (rp *renderPassRes) releaseBoundRefsLocked(rt *mtlRuntime) {
-	rt.release(rp.boundPipeObj)
-	rt.release(rp.boundVBufObj)
+func (rp *renderPassRes) releaseBoundRefsLocked(rt *mtlRuntime, c *objcCaller) {
+	rt.releaseWith(c, rp.boundPipeObj)
+	rt.releaseWith(c, rp.boundVBufObj)
 	for i := range rp.boundGroups {
-		rp.boundGroups[i].release(rt)
+		rp.boundGroups[i].releaseWith(rt, c)
 	}
 	rp.boundPipe, rp.boundPipeObj = nil, 0
 	rp.boundVBuf, rp.boundVBufObj = nil, 0
@@ -318,10 +341,10 @@ func (r *inFlightRing) findLocked(seq uint64) *inFlightSlot {
 	return nil
 }
 
-func (r *inFlightRing) popHeadSlotLocked(toRelease *[]uintptr) {
+func (r *inFlightRing) popHeadSlotLocked(toRelease []uintptr) []uintptr {
 	s := &r.slots[r.head]
 	if s.cb != 0 {
-		*toRelease = append(*toRelease, s.cb)
+		toRelease = append(toRelease, s.cb)
 	}
 	if s.seq > r.completedSeq {
 		r.completedSeq = s.seq
@@ -330,25 +353,28 @@ func (r *inFlightRing) popHeadSlotLocked(toRelease *[]uintptr) {
 	r.slots[r.head] = inFlightSlot{}
 	r.head = (r.head + 1) % r.cap
 	r.count--
+	return toRelease
 }
 
-func (r *inFlightRing) flushDeferredLocked(toRelease *[]uintptr) {
+func (r *inFlightRing) flushDeferredLocked(toRelease []uintptr) []uintptr {
 	kept := r.deferred[:0]
 	for _, item := range r.deferred {
 		if item.seq <= r.completedSeq {
-			*toRelease = append(*toRelease, item.obj)
+			toRelease = append(toRelease, item.obj)
 		} else {
 			kept = append(kept, item)
 		}
 	}
 	r.deferred = kept
+	return toRelease
 }
 
-func (r *inFlightRing) flushAllDeferredLocked(toRelease *[]uintptr) {
+func (r *inFlightRing) flushAllDeferredLocked(toRelease []uintptr) []uintptr {
 	for _, item := range r.deferred {
-		*toRelease = append(*toRelease, item.obj)
+		toRelease = append(toRelease, item.obj)
 	}
 	r.deferred = nil
+	return toRelease
 }
 
 type deviceCloseState uint32
@@ -409,9 +435,18 @@ type Device struct {
 	leakedOnClose          int
 	testCmdErrCode         int64
 	testDropNextCompletion bool
+
+	// Reusable encoding objects and cached render pass descriptor guarded by d.mu.
+	pool encodingPool
+
+	// Reusable FFI call argument buffer and C-heap ABI scratch guarded by d.mu.
+	ffi struct {
+		caller  objcCaller
+		scratch abiScratchBlock
+	}
 }
 
-func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, info webgpu.AdapterInfo, maxBuf uint64, maxInFlight int, rep *OpenReport) *Device {
+func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, scratch abiScratchBlock, info webgpu.AdapterInfo, maxBuf uint64, maxInFlight int, rep *OpenReport) *Device {
 	id := deviceRegistry.nextID.Add(1)
 	d := &Device{
 		rt:         rt,
@@ -427,6 +462,7 @@ func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, info webgpu.AdapterIn
 		nextSeq:    1,
 		closeCh:    make(chan struct{}),
 	}
+	d.ffi.scratch = scratch
 	d.inFlight.init(maxInFlight)
 	deviceRegistry.mu.Lock()
 	deviceRegistry.devices[id] = d
@@ -622,7 +658,7 @@ func (d *Device) deferReleaseLocked(obj uintptr, seq uint64) {
 		return
 	}
 	d.inFlight.mu.Unlock()
-	d.rt.release(obj)
+	d.rt.releaseWith(&d.ffi.caller, obj)
 }
 
 func (d *Device) flushDeferred(force bool) {
@@ -630,14 +666,12 @@ func (d *Device) flushDeferred(force bool) {
 	toRelease := stackRel[:0]
 	d.inFlight.mu.Lock()
 	if force {
-		d.inFlight.flushAllDeferredLocked(&toRelease)
+		toRelease = d.inFlight.flushAllDeferredLocked(toRelease)
 	} else {
-		d.inFlight.flushDeferredLocked(&toRelease)
+		toRelease = d.inFlight.flushDeferredLocked(toRelease)
 	}
 	d.inFlight.mu.Unlock()
-	for _, obj := range toRelease {
-		d.rt.release(obj)
-	}
+	d.rt.releaseBatch(toRelease)
 }
 
 func (d *Device) releaseResourceLocked(v any) {
@@ -678,11 +712,11 @@ func (d *Device) releaseResourceLocked(v any) {
 		r.mtlPipe = 0
 	case *encoderRes:
 		r.closeActivePassLocked(d)
-		d.rt.release(r.mtlCmdBuf)
-		r.mtlCmdBuf = 0
+		d.rt.releaseWith(&d.ffi.caller, r.mtlCmdBuf)
+		d.recycleEncoderLocked(r)
 	case *cmdBufRes:
 		d.deferReleaseLocked(r.mtlCmdBuf, r.lastSubmitSeq)
-		r.mtlCmdBuf = 0
+		d.recycleCmdBufLocked(r)
 	case *renderPassRes:
 		if r.enc != nil {
 			r.enc.closeActivePassLocked(d)
@@ -755,10 +789,15 @@ func onCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
 	d.handleCompletion(epoch, seq, status, errCode, errDesc)
 }
 
+func isDeviceLostCmdError(errCode int64) bool {
+	return errCode == int64(mtlCommandBufferErrorAccessRevoked) ||
+		errCode == int64(mtlCommandBufferErrorDeviceRemoved)
+}
+
 func slotCompletionFault(s *inFlightSlot) (completionFault, bool) {
 	if s.hasTestErr {
 		stage := webgpu.StageDevice
-		if s.errCode == int64(mtlCommandBufferErrorDeviceRemoved) {
+		if isDeviceLostCmdError(s.errCode) {
 			stage = webgpu.StageDeviceLost
 		}
 		return completionFault{
@@ -771,7 +810,7 @@ func slotCompletionFault(s *inFlightSlot) (completionFault, bool) {
 		return completionFault{}, false
 	}
 	stage := webgpu.StageDevice
-	if s.errCode == int64(mtlCommandBufferErrorDeviceRemoved) {
+	if isDeviceLostCmdError(s.errCode) {
 		stage = webgpu.StageDeviceLost
 	}
 	desc := s.errDesc
@@ -838,10 +877,12 @@ func (d *Device) drainCompletedSlots() {
 			d.inFlight.mu.Unlock()
 			break
 		}
-		fault, hasFault, popped := d.popReadySlotsLocked(&toRelease)
+		var fault completionFault
+		var hasFault, popped bool
+		toRelease, fault, hasFault, popped = d.popReadySlotsLocked(toRelease)
 		if popped {
 			advanced = true
-			d.inFlight.flushDeferredLocked(&toRelease)
+			toRelease = d.inFlight.flushDeferredLocked(toRelease)
 		}
 		if !hasFault {
 			if advanced {
@@ -855,51 +896,50 @@ func (d *Device) drainCompletedSlots() {
 		d.recordCompletionFault(fault)
 
 		d.inFlight.mu.Lock()
-		if d.consumeFaultedHeadLocked(&toRelease) {
+		var consumed bool
+		toRelease, consumed = d.consumeFaultedHeadLocked(toRelease)
+		if consumed {
 			advanced = true
-			d.inFlight.flushDeferredLocked(&toRelease)
+			toRelease = d.inFlight.flushDeferredLocked(toRelease)
 		}
 		d.inFlight.mu.Unlock()
 	}
 
-	for _, obj := range toRelease {
-		d.rt.release(obj)
-	}
+	d.rt.releaseBatch(toRelease)
 	if advanced {
 		d.signalWakeup()
 	}
 }
 
-func (d *Device) popReadySlotsLocked(toRelease *[]uintptr) (fault completionFault, hasFault, popped bool) {
+func (d *Device) popReadySlotsLocked(toRelease []uintptr) (out []uintptr, fault completionFault, hasFault, popped bool) {
 	r := &d.inFlight
 	for r.count > 0 {
 		s := &r.slots[r.head]
 		if !s.done || s.faultRecording {
-			return completionFault{}, false, popped
+			return toRelease, completionFault{}, false, popped
 		}
 		if !s.faultReported {
 			if cf, failed := slotCompletionFault(s); failed {
 				s.faultRecording = true
-				return cf, true, popped
+				return toRelease, cf, true, popped
 			}
 		}
-		r.popHeadSlotLocked(toRelease)
+		toRelease = r.popHeadSlotLocked(toRelease)
 		popped = true
 	}
-	return completionFault{}, false, popped
+	return toRelease, completionFault{}, false, popped
 }
 
-func (d *Device) consumeFaultedHeadLocked(toRelease *[]uintptr) bool {
+func (d *Device) consumeFaultedHeadLocked(toRelease []uintptr) ([]uintptr, bool) {
 	r := &d.inFlight
 	if r.count == 0 {
-		return false
+		return toRelease, false
 	}
 	s := &r.slots[r.head]
 	if !s.done || !s.faultRecording {
-		return false
+		return toRelease, false
 	}
-	r.popHeadSlotLocked(toRelease)
-	return true
+	return r.popHeadSlotLocked(toRelease), true
 }
 
 func (d *Device) waitForRingSlot() bool {
@@ -945,19 +985,17 @@ func (d *Device) drainInFlight(closing bool) {
 			d.inFlight.head = (d.inFlight.head + 1) % d.inFlight.cap
 			d.inFlight.count--
 		}
-		d.inFlight.flushAllDeferredLocked(&toRelease)
+		toRelease = d.inFlight.flushAllDeferredLocked(toRelease)
 	} else {
 		// On WaitIdle abort (device lost or dropped head completion), preserve
 		// incomplete in-flight slots so earlier healthy GPU submissions can still
 		// retire normally and flush their deferred releases.
-		d.inFlight.flushDeferredLocked(&toRelease)
+		toRelease = d.inFlight.flushDeferredLocked(toRelease)
 	}
 	d.inFlight.cond.Broadcast()
 	d.inFlight.mu.Unlock()
 
-	for _, obj := range toRelease {
-		d.rt.release(obj)
-	}
+	d.rt.releaseBatch(toRelease)
 	d.signalWakeup()
 }
 
@@ -1017,8 +1055,94 @@ func (d *Device) finishCloseLocked() {
 		d.releaseResourceLocked(v)
 	}
 	d.flushDeferred(true)
-	d.rt.release(d.queue)
-	d.rt.release(d.device)
+	d.rt.releaseWith(&d.ffi.caller, d.pool.passDesc.rpd)
+	d.pool = encodingPool{}
+	d.rt.releaseWith(&d.ffi.caller, d.queue)
+	d.rt.releaseWith(&d.ffi.caller, d.device)
 	d.queue, d.device = 0, 0
+	d.rt.freeABIScratch(&d.ffi.scratch)
 	d.closeState.Store(uint32(deviceClosed))
+}
+
+func (d *Device) acquireEncoderLocked(cb uintptr) *encoderRes {
+	var enc *encoderRes
+	if n := len(d.pool.encoders); n > 0 {
+		enc = d.pool.encoders[n-1]
+		d.pool.encoders[n-1] = nil
+		d.pool.encoders = d.pool.encoders[:n-1]
+	} else {
+		enc = new(encoderRes)
+	}
+	enc.mtlCmdBuf = cb
+	enc.touched = enc.inlineTouched[:0]
+	return enc
+}
+
+func (d *Device) recycleEncoderLocked(enc *encoderRes) {
+	clear(enc.touched)
+	clear(enc.inlineTouched[:])
+	*enc = encoderRes{}
+	if d.closeStateValue() != deviceOpen || len(d.pool.encoders) >= maxPooledEncodingObjs {
+		return
+	}
+	d.pool.encoders = append(d.pool.encoders, enc)
+}
+
+func (d *Device) acquireRenderPassLocked(enc *encoderRes, mtlEnc uintptr, tv *textureViewRes) *renderPassRes {
+	var rp *renderPassRes
+	if n := len(d.pool.passes); n > 0 {
+		rp = d.pool.passes[n-1]
+		d.pool.passes[n-1] = nil
+		d.pool.passes = d.pool.passes[:n-1]
+	} else {
+		rp = new(renderPassRes)
+	}
+	rp.enc = enc
+	rp.mtlEnc = mtlEnc
+	rp.rtWidth = tv.tex.width
+	rp.rtHeight = tv.tex.height
+	rp.rtFormat = tv.tex.format
+	return rp
+}
+
+func (d *Device) recycleRenderPassLocked(rp *renderPassRes) {
+	*rp = renderPassRes{}
+	if d.closeStateValue() != deviceOpen || len(d.pool.passes) >= maxPooledEncodingObjs {
+		return
+	}
+	d.pool.passes = append(d.pool.passes, rp)
+}
+
+func (d *Device) acquireCmdBufLocked(cb uintptr, enc *encoderRes) *cmdBufRes {
+	var cmd *cmdBufRes
+	if n := len(d.pool.cmdBufs); n > 0 {
+		cmd = d.pool.cmdBufs[n-1]
+		d.pool.cmdBufs[n-1] = nil
+		d.pool.cmdBufs = d.pool.cmdBufs[:n-1]
+	} else {
+		cmd = new(cmdBufRes)
+	}
+	cmd.mtlCmdBuf = cb
+	if len(enc.touched) > 0 {
+		if len(enc.touched) <= len(cmd.inlineTouched) {
+			cmd.touched = append(cmd.inlineTouched[:0], enc.touched...)
+			clear(enc.touched)
+		} else {
+			cmd.touched = enc.touched
+			clear(enc.inlineTouched[:])
+		}
+	}
+	enc.touched = enc.inlineTouched[:0]
+	enc.touchedSet = nil
+	return cmd
+}
+
+func (d *Device) recycleCmdBufLocked(cmd *cmdBufRes) {
+	clear(cmd.touched)
+	clear(cmd.inlineTouched[:])
+	*cmd = cmdBufRes{}
+	if d.closeStateValue() != deviceOpen || len(d.pool.cmdBufs) >= maxPooledEncodingObjs {
+		return
+	}
+	d.pool.cmdBufs = append(d.pool.cmdBufs, cmd)
 }

@@ -242,22 +242,19 @@ func roGetActivationFactory(className string, iid *windows.GUID) (comObject, err
 	return factory, nil
 }
 
-// comHandler is the native representation of an STA COM object exposing
+// comHandler is the native representation of a COM callback object exposing
 // IUnknown and an interface with a single Invoke(this, a, b) method.
 // Neither the object nor its vtable, both allocated by COM, holds a Go pointer.
 type comHandler struct {
 	vtable uintptr
-	refs   uint32
+	refs   comRefCount
 	iid    windows.GUID
 	slot   int
 }
 
 type comInvoke func(a, b uintptr) uint32
 
-// Access is confined to the UI thread. Go closures live here for as long
-// as native callers own references, and released slots can be reused.
-var comHandlerSlots []comInvoke
-var comHandlerFree []int
+var comHandlerPool comSlotPool[comInvoke]
 
 // NewCallback trampolines cannot be freed. Create exactly four per process.
 var comHandlerMethods = [...]uintptr{
@@ -284,15 +281,12 @@ func newCOMHandler(iid windows.GUID, invoke comInvoke) (comObject, error) {
 	if this == 0 {
 		return 0, hresultError("allocate COM handler", hrOutOfMemory)
 	}
-	slot := len(comHandlerSlots)
-	if n := len(comHandlerFree); n > 0 {
-		slot = comHandlerFree[n-1]
-		comHandlerFree = comHandlerFree[:n-1]
-		comHandlerSlots[slot] = invoke
-	} else {
-		comHandlerSlots = append(comHandlerSlots, invoke)
-	}
-	*(*comHandler)(addrPointer(this)) = comHandler{vtable: vtable, refs: 1, iid: iid, slot: slot}
+	slot := comHandlerPool.alloc(invoke)
+	own := (*comHandler)(addrPointer(this))
+	own.vtable = vtable
+	own.refs.init()
+	own.iid = iid
+	own.slot = slot
 	return comObject(this), nil
 }
 
@@ -302,39 +296,47 @@ func comHandlerQueryInterface(this, riid, out uintptr) uintptr {
 	}
 	result := (*uintptr)(addrPointer(out))
 	*result = 0
-	if riid == 0 {
+	if riid == 0 || this == 0 {
 		return hrPointer
 	}
 	own := (*comHandler)(addrPointer(this))
 	if iid := *(*windows.GUID)(addrPointer(riid)); iid != iidIUnknown && iid != own.iid {
 		return hrNoInterface
 	}
-	own.refs++
+	if own.refs.addRef() == 0 {
+		return hrNoInterface
+	}
 	*result = this
 	return 0
 }
 
 func comHandlerAddRef(this uintptr) uintptr {
+	if this == 0 {
+		return 0
+	}
 	own := (*comHandler)(addrPointer(this))
-	own.refs++
-	return uintptr(own.refs)
+	return uintptr(own.refs.addRef())
 }
 
 func comHandlerRelease(this uintptr) uintptr {
-	own := (*comHandler)(addrPointer(this))
-	own.refs--
-	if own.refs != 0 {
-		return uintptr(own.refs)
+	if this == 0 {
+		return 0
 	}
-	slot := own.slot
-	comHandlerSlots[slot] = nil
-	comHandlerFree = append(comHandlerFree, slot)
+	own := (*comHandler)(addrPointer(this))
+	rem, freed := own.refs.release()
+	if !freed {
+		return uintptr(rem)
+	}
+	_, _ = comHandlerPool.takeAndFree(own.slot)
 	call(procCoTaskMemFree, this)
 	return 0
 }
 
 func comHandlerInvoke(this, a, b uintptr) uintptr {
-	if invoke := comHandlerSlots[(*comHandler)(addrPointer(this)).slot]; invoke != nil {
+	if this == 0 {
+		return 0
+	}
+	if invoke := comHandlerPool.get((*comHandler)(addrPointer(this)).slot); invoke != nil {
 		return uintptr(invoke(a, b))
 	}
 	return 0
@@ -343,8 +345,11 @@ func comHandlerInvoke(this, a, b uintptr) uintptr {
 // disconnectCOMHandler drops its Go closure while the native caller still
 // owns the object. The caller must hold a reference when disconnecting.
 func disconnectCOMHandler(handler comObject) {
+	if handler == 0 {
+		return
+	}
 	slot := (*comHandler)(addrPointer(uintptr(handler))).slot
-	comHandlerSlots[slot] = nil
+	comHandlerPool.clear(slot)
 }
 
 func (o comObject) query(iid *windows.GUID) comObject {

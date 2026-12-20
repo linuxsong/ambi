@@ -101,6 +101,8 @@ type hardenedPlatform struct {
 	logMu            sync.Mutex
 }
 
+var _ platform.ShutdownCoordinator = (*hardenedPlatform)(nil)
+
 func (p *hardenedPlatform) SetShutdownHook(fn func()) {
 	p.mu.Lock()
 	p.shutdownHook = fn

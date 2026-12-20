@@ -788,57 +788,63 @@ func TestCommandBufferErrorsDeviceLossAndConcurrentQueries(t *testing.T) {
 		}
 	})
 
-	t.Run("DeviceRemovedMarksDeviceLostAndConcurrentPollSafe", func(t *testing.T) {
-		dev := openRequiredDevice(t)
-		defer dev.Close()
+	for _, tc := range []struct {
+		name string
+		code int64
+	}{
+		{name: "AccessRevokedMarksDeviceLostAndConcurrentPollSafe", code: int64(mtlCommandBufferErrorAccessRevoked)},
+		{name: "DeviceRemovedMarksDeviceLostAndConcurrentPollSafe", code: int64(mtlCommandBufferErrorDeviceRemoved)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := openRequiredDevice(t)
+			defer dev.Close()
 
-		var wg sync.WaitGroup
-		var lostBeforeFault atomic.Bool
-		stop := make(chan struct{})
-		for i := 0; i < 4; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-						if dev.DeviceLost() && dev.Fault() == nil {
-							lostBeforeFault.Store(true)
+			var wg sync.WaitGroup
+			var lostBeforeFault atomic.Bool
+			stop := make(chan struct{})
+			for range 4 {
+				wg.Go(func() {
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+							if dev.DeviceLost() && dev.Fault() == nil {
+								lostBeforeFault.Store(true)
+							}
+							_ = dev.Fault()
 						}
-						_ = dev.Fault()
 					}
-				}
-			}()
-		}
+				})
+			}
 
-		dev.injectNextCmdBufferError(int64(mtlCommandBufferErrorDeviceRemoved))
-		enc := dev.CreateCommandEncoder()
-		cb := dev.Finish(enc)
-		dev.ReleaseCommandEncoder(enc)
-		dev.Submit(cb)
-		dev.ReleaseCommandBuffer(cb)
-		dev.WaitIdle()
-		close(stop)
-		wg.Wait()
+			dev.injectNextCmdBufferError(tc.code)
+			enc := dev.CreateCommandEncoder()
+			cb := dev.Finish(enc)
+			dev.ReleaseCommandEncoder(enc)
+			dev.Submit(cb)
+			dev.ReleaseCommandBuffer(cb)
+			dev.WaitIdle()
+			close(stop)
+			wg.Wait()
 
-		if lostBeforeFault.Load() {
-			t.Fatal("observed DeviceLost()==true while Fault()==nil")
-		}
+			if lostBeforeFault.Load() {
+				t.Fatal("observed DeviceLost()==true while Fault()==nil")
+			}
 
-		if !dev.DeviceLost() {
-			t.Fatal("expected DeviceLost after DeviceRemoved error")
-		}
-		if st, ok := webgpu.StageOf(dev.Fault()); !ok || st != webgpu.StageDeviceLost {
-			t.Fatalf("stage = (%v, %v), want StageDeviceLost", st, ok)
-		}
-		// New resource allocation must return 0 once lost.
-		if b := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform, Size: 16}); b != 0 {
-			dev.ReleaseBuffer(b)
-			t.Fatal("CreateBuffer succeeded after device loss")
-		}
-	})
+			if !dev.DeviceLost() {
+				t.Fatalf("expected DeviceLost after error code %d", tc.code)
+			}
+			if st, ok := webgpu.StageOf(dev.Fault()); !ok || st != webgpu.StageDeviceLost {
+				t.Fatalf("stage = (%v, %v), want StageDeviceLost", st, ok)
+			}
+			// New resource allocation must return 0 once lost.
+			if b := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform, Size: 16}); b != 0 {
+				dev.ReleaseBuffer(b)
+				t.Fatal("CreateBuffer succeeded after device loss")
+			}
+		})
+	}
 
 	t.Run("ResourceCreateReleaseChurn200", func(t *testing.T) {
 		dev := openRequiredDevice(t)

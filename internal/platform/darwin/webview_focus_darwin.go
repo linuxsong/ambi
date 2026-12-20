@@ -62,7 +62,7 @@ func (w *window) watchWebFocus(watch bool) {
 
 func (w *window) webResponder() *webHost {
 	first := send(w.nsWindow, "firstResponder")
-	if first == w.view || !sendBool(first, "isKindOfClass:", class("NSView")) {
+	if first == 0 || first == w.view || !sendBool(first, "isKindOfClass:", class("NSView")) {
 		return nil
 	}
 	for _, h := range w.webHosts {
@@ -73,9 +73,30 @@ func (w *window) webResponder() *webHost {
 	return nil
 }
 
+// isFirstResponder reports whether h's WKWebView (or one of its subviews) is
+// currently the window's first responder without relying on w.webHosts, so
+// destroy can still restore focus after the caller has detached h from w.webHosts.
+func (h *webHost) isFirstResponder() bool {
+	if h == nil || h.w == nil || h.w.nsWindow == 0 || h.view == 0 {
+		return false
+	}
+	first := send(h.w.nsWindow, "firstResponder")
+	if first == 0 || first == h.w.view || !sendBool(first, "isKindOfClass:", class("NSView")) {
+		return false
+	}
+	return first == h.view || sendBool(first, "isDescendantOf:", h.view)
+}
+
 func observeWebFocus(self objc.ID, _ objc.SEL, key, _, _ objc.ID, _ uintptr) {
 	w := delegateWindow(self)
-	if w == nil || !w.live() || goString(key) != "firstResponder" {
+	if w == nil {
+		return
+	}
+	if w.app != nil {
+		w.app.enterCallback()
+		defer w.app.leaveCallback()
+	}
+	if !w.live() || !w.webActive() || goString(key) != "firstResponder" {
 		return
 	}
 	before, after := w.observedWebFocus, w.webResponder()
@@ -129,7 +150,7 @@ func (h *webHost) leaveWebFocus(delta int) {
 }
 
 func (w *window) webKeyEquivalent(event objc.ID) bool {
-	if len(w.webHosts) == 0 || send(event, "type") != eventTypeKeyDown {
+	if !w.live() || !w.webActive() || len(w.webHosts) == 0 || send(event, "type") != eventTypeKeyDown {
 		return false
 	}
 	h := w.webResponder()

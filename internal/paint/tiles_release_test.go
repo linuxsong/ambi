@@ -44,11 +44,12 @@ func TestTilesReleaseAndRebuildGeometry(t *testing.T) {
 	clips := [][]Pt{{{X: 8, Y: 8}, {X: 312, Y: 8}, {X: 312, Y: 248}, {X: 8, Y: 248}}}
 
 	cases := []struct {
-		name     string
-		shape    *Shape
-		region   image.Rectangle
-		clips    [][]Pt
-		wantGrid bool
+		name         string
+		shape        *Shape
+		region       image.Rectangle
+		clips        [][]Pt
+		wantGrid     bool
+		wantMonotone bool
 	}{
 		{
 			name:     "union_grid_stroke",
@@ -62,6 +63,21 @@ func TestTilesReleaseAndRebuildGeometry(t *testing.T) {
 			region:   image.Rect(0, 0, 320, 256),
 			clips:    clips,
 			wantGrid: true,
+		},
+		{
+			name:         "monotone_direct",
+			shape:        makeMonotoneTileWaveShape(1200, 320, 256, false),
+			region:       image.Rect(0, 0, 320, 256),
+			wantGrid:     false,
+			wantMonotone: true,
+		},
+		{
+			name:         "monotone_direct_clipped",
+			shape:        makeMonotoneTileWaveShape(1200, 320, 256, false),
+			region:       image.Rect(0, 0, 320, 256),
+			clips:        clips,
+			wantGrid:     false,
+			wantMonotone: true,
 		},
 		{
 			name:     "shape_boxes_small",
@@ -87,8 +103,9 @@ func TestTilesReleaseAndRebuildGeometry(t *testing.T) {
 			defer ref.Discard()
 			defer tl.Discard()
 
-			if !tl.HasGeometry() || (tl.grid != nil) != tc.wantGrid {
-				t.Fatalf("initial HasGeometry=%v grid=%v, wantGrid=%v", tl.HasGeometry(), tl.grid != nil, tc.wantGrid)
+			if !tl.HasGeometry() || (tl.grid != nil) != tc.wantGrid || (tl.monotone != nil) != tc.wantMonotone {
+				t.Fatalf("initial HasGeometry=%v grid=%v(want %v) monotone=%v(want %v)",
+					tl.HasGeometry(), tl.grid != nil, tc.wantGrid, tl.monotone != nil, tc.wantMonotone)
 			}
 			if tl.PixelBytes()+tl.GeometryBytes() != tl.Bytes() || tl.GeometryBytes() <= 0 {
 				t.Fatalf("byte split mismatch: pixel=%d geom=%d total=%d", tl.PixelBytes(), tl.GeometryBytes(), tl.Bytes())
@@ -176,8 +193,10 @@ func TestTilesReleaseAndRebuildGeometry(t *testing.T) {
 					t.Fatalf("empty shape rebuild should preserve existing geometry: hasGeom=%v geomBytes=%d want=%d",
 						ref.HasGeometry(), ref.GeometryBytes(), prevGeom)
 				}
-				if !ref.rebuildGeometry(tc.shape, tc.clips) || !ref.HasGeometry() || ref.GeometryBytes() <= 0 {
-					t.Fatalf("replace-in-place rebuildGeometry broken: hasGeom=%v geomBytes=%d", ref.HasGeometry(), ref.GeometryBytes())
+				if !ref.rebuildGeometry(tc.shape, tc.clips) || !ref.HasGeometry() || ref.GeometryBytes() <= 0 ||
+					(ref.grid != nil) != tc.wantGrid || (ref.monotone != nil) != tc.wantMonotone {
+					t.Fatalf("replace-in-place rebuildGeometry broken: hasGeom=%v geomBytes=%d grid=%v(want %v) monotone=%v(want %v)",
+						ref.HasGeometry(), ref.GeometryBytes(), ref.grid != nil, tc.wantGrid, ref.monotone != nil, tc.wantMonotone)
 				}
 			}
 

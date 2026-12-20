@@ -51,7 +51,7 @@ func (s *inputSeat) endPinchAt(at time.Time) {
 }
 
 func (s *inputSeat) dispatchPinch(w *window, phase platform.ScrollPhase, magnify float32, at time.Time) {
-	if w == nil || w.closed || w.hidden || w.handler == nil {
+	if w == nil || w.closed || (w.hidden && phase != platform.ScrollEnd) || w.handler == nil {
 		return
 	}
 	w.resumeInput()

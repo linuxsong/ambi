@@ -34,8 +34,12 @@ type metalBindingTarget struct {
 type shaderModuleSpec struct {
 	msl               string
 	vertexBufferIndex uint32
-	bindings          []metalBindingTarget
-	resolveBindings   func(vertexEntry, fragmentEntry string) ([]metalBindingTarget, bool)
+	// maxVertexEnd bounds firstVertex + vertexCount when non-zero (e.g., 6 for
+	// embedded shaders whose corner() lookup indexes a 6-element table without
+	// explicit MSL bounds clamping).
+	maxVertexEnd    uint32
+	bindings        []metalBindingTarget
+	resolveBindings func(vertexEntry, fragmentEntry string) ([]metalBindingTarget, bool)
 }
 
 func (s *shaderModuleSpec) activeBindings(vertexEntry, fragmentEntry string) ([]metalBindingTarget, bool) {
@@ -62,6 +66,7 @@ func initAmbiSpec() {
 	ambiSpecVal = shaderModuleSpec{
 		msl:               ambiMSLSource,
 		vertexBufferIndex: 1,
+		maxVertexEnd:      6,
 		resolveBindings:   resolveAmbiBindings,
 	}
 }

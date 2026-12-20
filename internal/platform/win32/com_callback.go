@@ -1,6 +1,7 @@
 package win32
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 )
@@ -21,19 +22,17 @@ func (r *comRefCount) load() int32 {
 }
 
 // addRef increments a positive reference count and returns the updated count.
-// Once the count reaches zero, addRef never resurrects the object and returns 0.
+// Once the count reaches zero or math.MaxInt32 (cannot be incremented without
+// overflow), addRef leaves the count unchanged and returns 0 so callers such as
+// QueryInterface fail instead of returning S_OK without adding a reference.
 func (r *comRefCount) addRef() uint32 {
 	for {
 		cur := r.refs.Load()
-		if cur <= 0 {
+		if cur <= 0 || cur == math.MaxInt32 {
 			return 0
 		}
-		next := cur + 1
-		if next <= 0 {
-			return uint32(cur)
-		}
-		if r.refs.CompareAndSwap(cur, next) {
-			return uint32(next)
+		if r.refs.CompareAndSwap(cur, cur+1) {
+			return uint32(cur + 1)
 		}
 	}
 }

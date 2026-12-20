@@ -1,6 +1,7 @@
 package win32
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,7 +22,9 @@ func TestCOMRefCountPreventsUnderflowAndResurrection(t *testing.T) {
 	if rem, freed := rc.release(); rem != 0 || !freed {
 		t.Fatalf("final release = (%d, %v), want (0, true)", rem, freed)
 	}
-	// Repeated releases must never underflow or report freed a second time.
+	// This exercises the in-memory zero-underflow guard on comRefCount itself
+	// (not post-CoTaskMemFree use-after-free): repeated releases at zero must
+	// never wrap around or report freed a second time.
 	for i := range 5 {
 		if rem, freed := rc.release(); rem != 0 || freed || rc.load() != 0 {
 			t.Fatalf("extra release #%d = (%d, %v) load=%d, want (0, false, 0)", i, rem, freed, rc.load())
@@ -29,6 +32,13 @@ func TestCOMRefCountPreventsUnderflowAndResurrection(t *testing.T) {
 	}
 	if got := rc.addRef(); got != 0 || rc.load() != 0 {
 		t.Fatalf("addRef after zero = %d load=%d, want 0", got, rc.load())
+	}
+
+	// Saturation at math.MaxInt32 must fail addRef with 0 without incrementing
+	// so QueryInterface does not return S_OK without taking a reference.
+	rc.refs.Store(math.MaxInt32)
+	if got := rc.addRef(); got != 0 || rc.load() != math.MaxInt32 {
+		t.Fatalf("addRef at MaxInt32 = %d load=%d, want 0/%d", got, rc.load(), math.MaxInt32)
 	}
 }
 

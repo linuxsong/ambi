@@ -517,7 +517,9 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 	return webgpu.RenderPipeline(d.registerLocked(&pipelineRes{
 		mtlPipe: mtlPipe, layout: layout, bindings: activeBindings,
 		arrayStride: desc.ArrayStride, needsVertexBuffer: needsVBuf,
-		vertexBufferIndex: shader.spec.vertexBufferIndex, colorFormat: desc.Format,
+		vertexBufferIndex: shader.spec.vertexBufferIndex,
+		maxVertexEnd:      shader.spec.maxVertexEnd,
+		colorFormat:       desc.Format,
 	}))
 }
 

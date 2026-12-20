@@ -107,6 +107,7 @@ type pipelineRes struct {
 	arrayStride       uint64
 	needsVertexBuffer bool
 	vertexBufferIndex uint32
+	maxVertexEnd      uint32
 	colorFormat       webgpu.TextureFormat
 	lastSubmitSeq     uint64
 }

@@ -604,6 +604,10 @@ func (d *Device) Draw(pass webgpu.RenderPassEncoder, vertexCount, instanceCount,
 		d.failValidation("Draw vertex range (%d+%d) exceeds uint32 limit", firstVertex, vertexCount)
 		return
 	}
+	if p.maxVertexEnd > 0 && vertexCount > 0 && uint64(firstVertex)+uint64(vertexCount) > uint64(p.maxVertexEnd) {
+		d.failValidation("Draw vertex range (%d+%d) exceeds shader vertex index limit %d", firstVertex, vertexCount, p.maxVertexEnd)
+		return
+	}
 	if instanceCount > 0 && uint64(firstInstance)+uint64(instanceCount) > math.MaxUint32 {
 		d.failValidation("Draw instance range (%d+%d) exceeds uint32 limit", firstInstance, instanceCount)
 		return

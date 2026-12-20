@@ -116,16 +116,17 @@ type mtlRuntime struct {
 	selRegisterName func(name string) uintptr
 	objcGetClass    func(name string) uintptr
 
-	msgSend                uintptr
-	symAutoreleasePoolPush uintptr
-	symAutoreleasePoolPop  uintptr
-	symMTLCopyAllDevices   uintptr
-	symBlockCopy           uintptr
-	symBlockRelease        uintptr
-	symMalloc              uintptr
-	blockStackISA          uintptr
-	completionInvoke       uintptr
-	completionDescPtr      uintptr
+	msgSend                         uintptr
+	symAutoreleasePoolPush          uintptr
+	symAutoreleasePoolPop           uintptr
+	symMTLCopyAllDevices            uintptr
+	symMTLCreateSystemDefaultDevice uintptr
+	symBlockCopy                    uintptr
+	symBlockRelease                 uintptr
+	symMalloc                       uintptr
+	blockStackISA                   uintptr
+	completionInvoke                uintptr
+	completionDescPtr               uintptr
 
 	// Floating-point HFA arguments (MTLClearColor = 4x float64) require
 	// RegisterFunc because purego.SyscallN cannot split integer and float regs.
@@ -142,10 +143,10 @@ type mtlRuntime struct {
 	selInitWithBytesLenEnc, selLengthOfBytesUsingEnc, selGetCStringMaxLenEnc uintptr
 	selLocalizedDescription, selCode                                         uintptr
 
-	selName, selHasUnifiedMemory, selIsHeadless, selSupportsFamily, selMaxBufferLength uintptr
-	selNewCommandQueue, selNewBufferWithLengthOptions, selNewTextureWithDescriptor     uintptr
-	selNewSamplerStateWithDesc, selNewLibraryWithSourceOptErr, selNewFunctionWithName  uintptr
-	selNewRenderPipelineWithDescEr                                                     uintptr
+	selName, selRegistryID, selHasUnifiedMemory, selIsHeadless, selSupportsFamily, selMaxBufferLength uintptr
+	selNewCommandQueue, selNewBufferWithLengthOptions, selNewTextureWithDescriptor                    uintptr
+	selNewSamplerStateWithDesc, selNewLibraryWithSourceOptErr, selNewFunctionWithName                 uintptr
+	selNewRenderPipelineWithDescEr                                                                    uintptr
 
 	selContents, selReplaceRegionMipBytesBPR, selTex2DDescWithFmtWHMip uintptr
 	selSetUsage, selSetStorageMode                                     uintptr
@@ -242,7 +243,6 @@ func initMetalRuntime() {
 		{libSystem, &mtlRT.symBlockCopy, "_Block_copy"},
 		{libSystem, &mtlRT.symBlockRelease, "_Block_release"},
 		{libSystem, &mtlRT.symMalloc, "malloc"},
-		{libMetal, &mtlRT.symMTLCopyAllDevices, "MTLCopyAllDevices"},
 	} {
 		addr, derr := purego.Dlsym(s.lib, s.nm)
 		if derr != nil {
@@ -250,6 +250,15 @@ func initMetalRuntime() {
 			return
 		}
 		*s.dst = addr
+	}
+	// Allow either MTLCopyAllDevices or MTLCreateSystemDefaultDevice to be
+	// absent individually; only fail if neither device discovery entry exists.
+	var copyErr, defErr error
+	mtlRT.symMTLCopyAllDevices, copyErr = purego.Dlsym(libMetal, "MTLCopyAllDevices")
+	mtlRT.symMTLCreateSystemDefaultDevice, defErr = purego.Dlsym(libMetal, "MTLCreateSystemDefaultDevice")
+	if mtlRT.symMTLCopyAllDevices == 0 && mtlRT.symMTLCreateSystemDefaultDevice == 0 {
+		mtlErr = fmt.Errorf("gpu: lookup Metal device entry points failed (MTLCopyAllDevices: %w; MTLCreateSystemDefaultDevice: %w)", copyErr, defErr)
+		return
 	}
 	sym, serr := purego.Dlsym(libSystem, "_NSConcreteStackBlock")
 	if serr != nil {
@@ -299,6 +308,7 @@ func initMetalRuntime() {
 		{&mtlRT.selLocalizedDescription, "localizedDescription"},
 		{&mtlRT.selCode, "code"},
 		{&mtlRT.selName, "name"},
+		{&mtlRT.selRegistryID, "registryID"},
 		{&mtlRT.selHasUnifiedMemory, "hasUnifiedMemory"},
 		{&mtlRT.selIsHeadless, "isHeadless"},
 		{&mtlRT.selSupportsFamily, "supportsFamily:"},
@@ -467,6 +477,16 @@ func (rt *mtlRuntime) copyAllDevices() uintptr {
 		return 0
 	}
 	r1, _, _ := purego.SyscallN(rt.symMTLCopyAllDevices)
+	return r1
+}
+
+// createSystemDefaultDevice invokes MTLCreateSystemDefaultDevice(), returning an
+// owned (+1) id<MTLDevice> reference per the Metal Create Rule.
+func (rt *mtlRuntime) createSystemDefaultDevice() uintptr {
+	if rt.symMTLCreateSystemDefaultDevice == 0 {
+		return 0
+	}
+	r1, _, _ := purego.SyscallN(rt.symMTLCreateSystemDefaultDevice)
 	return r1
 }
 

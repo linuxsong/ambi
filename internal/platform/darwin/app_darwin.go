@@ -53,6 +53,9 @@ type app struct {
 	// filePanels tracks the currently open NSOpenPanel / NSSavePanel keyed
 	// by owning NSWindow ID (0 for application-wide unowned panels).
 	filePanels map[objc.ID]*filePanelSlot
+	// webDataClears tracks in-flight ClearWebsiteData requests so every
+	// non-nil done callback settles exactly once, including across shutdown.
+	webDataClears map[*webDataClearRequest]struct{}
 
 	// appearanceChanged is the WatchAppearance function.
 	appearanceChanged   func()
@@ -116,6 +119,7 @@ var _ platform.ShareTarget = (*app)(nil)
 var _ platform.ProcessNamePlatform = (*app)(nil)
 var _ platform.ApplicationMenuHost = (*app)(nil)
 var _ platform.ShutdownSafety = (*app)(nil)
+var _ platform.ShutdownCoordinator = (*app)(nil)
 var _ platform.SingleItemPostQueue = (*app)(nil)
 
 // SingleItemPostQueue implements platform.SingleItemPostQueue.
@@ -371,6 +375,7 @@ func (a *app) FlushPendingDestroys() {
 func (a *app) shutdown() {
 	a.shuttingDown = true
 	a.cancelAllFilePanels()
+	a.cancelAllWebDataClears()
 	for _, t := range slices.Clone(a.trays) {
 		if t != nil {
 			t.Close()

@@ -175,6 +175,18 @@ func (p *plat) startIM() {
 	p.imWatch = p.x.registerIMWatch(p.dpy, 0, 0, 0, imInstantiateCB, 0) != 0
 }
 
+// forgetIMPlatform removes p from the process-wide IM callback dispatch table.
+func (p *plat) forgetIMPlatform() {
+	if p == nil || p.dpy == 0 {
+		return
+	}
+	imPlatsMu.Lock()
+	if imPlats[p.dpy] == p {
+		delete(imPlats, p.dpy)
+	}
+	imPlatsMu.Unlock()
+}
+
 // stopIM closes the input method; windows have released their contexts.
 func (p *plat) stopIM() {
 	if p.imWatch {
@@ -187,9 +199,7 @@ func (p *plat) stopIM() {
 		p.im = 0
 	}
 	p.closeIMWaker()
-	imPlatsMu.Lock()
-	delete(imPlats, p.dpy)
-	imPlatsMu.Unlock()
+	p.forgetIMPlatform()
 	if p.spot != nil {
 		p.x.cfree(p.spot)
 		p.spot = nil

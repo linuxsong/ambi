@@ -329,26 +329,17 @@ fragment float4 fs_overwrite1(VOut in [[stage_in]], texture2d<float> m [[texture
 	origRT := dev.rt
 	rtCopy := *origRT
 	var scissorCalls, vsBufCalls, fsTexCalls, fsSampCalls int
-	rtCopy.msgVoidScissor = func(obj, sel uintptr, r *mtlScissorRect) {
-		if sel == origRT.selSetScissorRect {
-			scissorCalls++
-		}
-		origRT.msgVoidScissor(obj, sel, r)
-	}
-	rtCopy.msgVoidPtrU64U64 = func(obj, sel, a uintptr, b, c uint64) {
-		if sel == origRT.selSetVertexBufferOffAt {
-			vsBufCalls++
-		}
-		origRT.msgVoidPtrU64U64(obj, sel, a, b, c)
-	}
-	rtCopy.msgVoidPtrU64 = func(obj, sel, a uintptr, b uint64) {
+	rtCopy.traceMsgSend = func(sel uintptr) {
 		switch sel {
+		case origRT.selSetScissorRect:
+			scissorCalls++
+		case origRT.selSetVertexBufferOffAt:
+			vsBufCalls++
 		case origRT.selSetFragmentTextureAt:
 			fsTexCalls++
 		case origRT.selSetFragmentSamplerAt:
 			fsSampCalls++
 		}
-		origRT.msgVoidPtrU64(obj, sel, a, b)
 	}
 	dev.rt = &rtCopy
 	t.Cleanup(func() { dev.rt = origRT })
@@ -990,93 +981,102 @@ func TestReverseCompletionIdempotencyAndStaleEpoch(t *testing.T) {
 }
 
 func TestMultiSlotFaultsAndDroppedCompletion(t *testing.T) {
-	t.Run("DeviceRemovedPromotionPreservesIncompleteSlots", func(t *testing.T) {
-		dev := openDeviceWithInFlight(t, 3)
-		defer dev.Close()
+	for _, tc := range []struct {
+		name string
+		code int64
+		desc string
+	}{
+		{name: "AccessRevokedPromotionPreservesIncompleteSlots", code: int64(mtlCommandBufferErrorAccessRevoked), desc: "gpu access revoked"},
+		{name: "DeviceRemovedPromotionPreservesIncompleteSlots", code: int64(mtlCommandBufferErrorDeviceRemoved), desc: "gpu removed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := openDeviceWithInFlight(t, 3)
+			defer dev.Close()
 
-		gate1 := make(chan struct{})
-		gateRest := make(chan struct{})
-		arrived1 := make(chan struct{}, 1)
-		setSplitSeqGateForTest(t, dev, gate1, arrived1, gateRest)
+			gate1 := make(chan struct{})
+			gateRest := make(chan struct{})
+			arrived1 := make(chan struct{}, 1)
+			setSplitSeqGateForTest(t, dev, gate1, arrived1, gateRest)
 
-		tex := dev.CreateTexture(webgpu.TextureDescriptor{
-			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
-			Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
-		})
-		view := dev.CreateTextureView(tex)
-		buf := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination, Size: 4 * 256})
+			tex := dev.CreateTexture(webgpu.TextureDescriptor{
+				Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+				Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+			})
+			view := dev.CreateTextureView(tex)
+			buf := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination, Size: 4 * 256})
 
-		submitClearAndCopyToBuffer(t, dev, tex, view, buf, 4, 4, 256, webgpu.Color{Red: 1, Alpha: 1})
-		submitClearAndCopyToBuffer(t, dev, tex, view, buf, 4, 4, 256, webgpu.Color{Green: 1, Alpha: 1})
-		dev.ReleaseBuffer(buf)
-		dev.ReleaseTextureView(view)
-		dev.ReleaseTexture(tex)
+			submitClearAndCopyToBuffer(t, dev, tex, view, buf, 4, 4, 256, webgpu.Color{Red: 1, Alpha: 1})
+			submitClearAndCopyToBuffer(t, dev, tex, view, buf, 4, 4, 256, webgpu.Color{Green: 1, Alpha: 1})
+			dev.ReleaseBuffer(buf)
+			dev.ReleaseTextureView(view)
+			dev.ReleaseTexture(tex)
 
-		<-arrived1
+			<-arrived1
 
-		var lostWithoutFault atomic.Bool
-		stopPoll := make(chan struct{})
-		var pollWG sync.WaitGroup
-		pollWG.Go(func() {
-			for {
-				select {
-				case <-stopPoll:
-					return
-				default:
-					if dev.DeviceLost() && dev.Fault() == nil {
-						lostWithoutFault.Store(true)
+			var lostWithoutFault atomic.Bool
+			stopPoll := make(chan struct{})
+			var pollWG sync.WaitGroup
+			pollWG.Go(func() {
+				for {
+					select {
+					case <-stopPoll:
+						return
+					default:
+						if dev.DeviceLost() && dev.Fault() == nil {
+							lostWithoutFault.Store(true)
+						}
+						runtime.Gosched()
 					}
-					runtime.Gosched()
 				}
+			})
+
+			// Slot 2 fails with a permanent device-loss code while real Metal callbacks for slot 1 (gate1) and slot 2 (gateRest) remain blocked.
+			dev.handleCompletion(dev.Epoch(), 2, mtlCommandBufferStatusError, tc.code, tc.desc)
+			waitUntilDoneOrFatal(t, "immediate StageDeviceLost promotion", func() bool {
+				return dev.DeviceLost() && dev.Fault() != nil
+			})
+			close(stopPoll)
+			pollWG.Wait()
+
+			if lostWithoutFault.Load() {
+				close(gate1)
+				close(gateRest)
+				t.Fatal("observed DeviceLost()==true while Fault()==nil")
 			}
+			if st, ok := webgpu.StageOf(dev.Fault()); !ok || st != webgpu.StageDeviceLost {
+				close(gate1)
+				close(gateRest)
+				t.Fatalf("fault stage = (%v, %v), want StageDeviceLost (err=%v)", st, ok, dev.Fault())
+			}
+
+			// WaitIdle (drainInFlight(false)) must return promptly without discarding incomplete slot 1.
+			waitDone := make(chan struct{})
+			go func() {
+				dev.WaitIdle()
+				close(waitDone)
+			}()
+			select {
+			case <-waitDone:
+			case <-time.After(2 * time.Second):
+				close(gate1)
+				close(gateRest)
+				t.Fatalf("WaitIdle hung after error code %d while slot 1 blocked", tc.code)
+			}
+			if snapMid := dev.snapshot(); snapMid.inFlight == 0 {
+				close(gate1)
+				close(gateRest)
+				t.Fatalf("drainInFlight(false) dropped incomplete in-flight slots: %+v", snapMid)
+			}
+
+			// Now unblock slot 1 and slot 2 gates: slot 1 + already-reported slot 2 both retire cleanly and drain deferred releases.
+			close(gate1)
+			close(gateRest)
+			waitUntilDoneOrFatal(t, "deferred release after slot 1 finishes", func() bool {
+				s := dev.snapshot()
+				return s.inFlight == 0 && s.deferred == 0 && dev.CompletedSeq() == 2
+			})
 		})
-
-		// Slot 2 fails with DeviceRemoved while real Metal callbacks for slot 1 (gate1) and slot 2 (gateRest) remain blocked.
-		dev.handleCompletion(dev.Epoch(), 2, mtlCommandBufferStatusError, int64(mtlCommandBufferErrorDeviceRemoved), "gpu removed")
-		waitUntilDoneOrFatal(t, "immediate StageDeviceLost promotion", func() bool {
-			return dev.DeviceLost() && dev.Fault() != nil
-		})
-		close(stopPoll)
-		pollWG.Wait()
-
-		if lostWithoutFault.Load() {
-			close(gate1)
-			close(gateRest)
-			t.Fatal("observed DeviceLost()==true while Fault()==nil")
-		}
-		if st, ok := webgpu.StageOf(dev.Fault()); !ok || st != webgpu.StageDeviceLost {
-			close(gate1)
-			close(gateRest)
-			t.Fatalf("fault stage = (%v, %v), want StageDeviceLost (err=%v)", st, ok, dev.Fault())
-		}
-
-		// WaitIdle (drainInFlight(false)) must return promptly without discarding incomplete slot 1.
-		waitDone := make(chan struct{})
-		go func() {
-			dev.WaitIdle()
-			close(waitDone)
-		}()
-		select {
-		case <-waitDone:
-		case <-time.After(2 * time.Second):
-			close(gate1)
-			close(gateRest)
-			t.Fatal("WaitIdle hung after DeviceRemoved while slot 1 blocked")
-		}
-		if snapMid := dev.snapshot(); snapMid.inFlight == 0 {
-			close(gate1)
-			close(gateRest)
-			t.Fatalf("drainInFlight(false) dropped incomplete in-flight slots: %+v", snapMid)
-		}
-
-		// Now unblock slot 1 and slot 2 gates: slot 1 + already-reported slot 2 both retire cleanly and drain deferred releases.
-		close(gate1)
-		close(gateRest)
-		waitUntilDoneOrFatal(t, "deferred release after slot 1 finishes", func() bool {
-			s := dev.snapshot()
-			return s.inFlight == 0 && s.deferred == 0 && dev.CompletedSeq() == 2
-		})
-	})
+	}
 
 	t.Run("DeviceRemovedCloseWithUnfinishedSlotClearsAll", func(t *testing.T) {
 		dev := openDeviceWithInFlight(t, 3)

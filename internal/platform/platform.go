@@ -832,6 +832,21 @@ type ShutdownSafety interface {
 	MarkRenderThreadAbandoned()
 }
 
+// ShutdownCoordinator is an optional Platform capability that coordinates
+// application shutdown with native teardown.
+//
+// SetShutdownHook registers a callback run once on the UI thread after the
+// native event loop stops and before platform teardown discards the Post queue
+// or releases native connections.
+//
+// FlushPendingDestroys synchronously finalizes closed windows whose
+// DeferredDestroy holds have already been released, or schedules reclamation
+// when called inside an active native event-loop callback.
+type ShutdownCoordinator interface {
+	SetShutdownHook(fn func())
+	FlushPendingDestroys()
+}
+
 // FatalMessageBox is optionally implemented by a Platform that can show a
 // blocking native error dialog without using the GPU (for example when GPU
 // initialization fails or the graphics device is unrecoverably lost).

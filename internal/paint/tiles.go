@@ -37,17 +37,18 @@ func TileRegion(lo, hi Pt) (r image.Rectangle, ok bool) {
 // drawn, so a long path rasterizes only the parts that become visible.
 // Tiles at the right and bottom edges of the region are cut to it.
 type Tiles struct {
-	region image.Rectangle
-	shape  *Shape     // nil once every touched tile is rasterized
-	grid   *unionGrid // pre-bucketed cells for FillNonZero when grid <= unionMaxGridTiles
-	clips  [][]Pt     // optional convex clip polygons in physical pixels
-	boxes  []box      // of each polygon of shape
-	rows   []int32
-	spans  []tileSpan // of row i: spans[rows[i]:rows[i+1]], by column
-	tiles  []tile     // of every span's columns, in order
-	todo   int        // touched tiles not rasterized yet
-	fixed  int        // bytes of the tiling and the shape
-	pixels int        // bytes of rasterized coverage
+	region   image.Rectangle
+	shape    *Shape         // nil once every touched tile is rasterized
+	grid     *unionGrid     // pre-bucketed cells for FillNonZero when grid <= unionMaxGridTiles
+	monotone *monotoneTiles // read-only X-monotone contour index for O(E) direct tile fills
+	clips    [][]Pt         // optional convex clip polygons in physical pixels
+	boxes    []box          // of each polygon of shape
+	rows     []int32
+	spans    []tileSpan // of row i: spans[rows[i]:rows[i+1]], by column
+	tiles    []tile     // of every span's columns, in order
+	todo     int        // touched tiles not rasterized yet
+	fixed    int        // bytes of the tiling and the shape
+	pixels   int        // bytes of rasterized coverage
 }
 
 // tileSpan is a run of touched columns c0..c1 of a row; column c is
@@ -68,6 +69,108 @@ func NewTiles(s *Shape, r image.Rectangle) *Tiles {
 	return NewTilesClipped(s, r, nil)
 }
 
+// inlineTileRows is the stack capacity for per-row polygon extents when
+// building a tile grid before spilling to heap slices.
+const inlineTileRows = 16
+
+type tileExtent struct {
+	row    int32
+	c0, c1 int32
+}
+
+func appendPolyRowExtents(
+	ext []tileExtent, poly []Pt, b box,
+	ox, oy, maxX, maxY float64, cols, rows int,
+	loBuf, hiBuf []float64,
+) ([]tileExtent, []float64, []float64) {
+	if len(poly) < 3 || b.x1 < ox || b.y1 < oy || b.x0 > maxX || b.y0 > maxY {
+		return ext, loBuf, hiBuf
+	}
+	col := func(x float64) int32 { return int32(clampInt(math.Floor((x-ox)/TileSize), 0, cols-1)) }
+	row := func(y float64) int { return clampInt(math.Floor((y-oy)/TileSize), 0, rows-1) }
+	r0, r1 := row(b.y0-tileEdge), row(b.y1+tileEdge)
+	if r0 == r1 {
+		return append(ext, tileExtent{int32(r0), col(b.x0 - tileEdge), col(b.x1 + tileEdge)}), loBuf, hiBuf
+	}
+	// The polygon's extent within a row is that of its edges' parts in
+	// the row: the polygon is bounded, so its boundary crosses every
+	// row it meets.
+	n := r1 - r0 + 1
+	if cap(loBuf) < n {
+		loBuf = make([]float64, n)
+		hiBuf = make([]float64, n)
+	}
+	lo, hi := loBuf[:n], hiBuf[:n]
+	for k := range n {
+		lo[k], hi[k] = math.Inf(1), math.Inf(-1)
+	}
+	for j, a := range poly {
+		c := poly[(j+1)%len(poly)]
+		if a.Y > c.Y {
+			a, c = c, a
+		}
+		k0 := max(r0, row(a.Y-tileEdge))
+		k1 := min(r1, row(c.Y+tileEdge))
+		for k := k0; k <= k1; k++ {
+			band0, band1 := oy+float64(k)*TileSize, oy+float64(k+1)*TileSize
+			x0, x1 := a.X, c.X
+			if c.Y > a.Y {
+				x0 = interpClamped(a.Y, a.X, c.Y, c.X, band0)
+				x1 = interpClamped(a.Y, a.X, c.Y, c.X, band1)
+			}
+			lo[k-r0] = min(lo[k-r0], x0, x1)
+			hi[k-r0] = max(hi[k-r0], x0, x1)
+		}
+	}
+	for k := range n {
+		if lo[k] <= hi[k] {
+			ext = append(ext, tileExtent{int32(r0 + k), col(lo[k] - tileEdge), col(hi[k] + tileEdge)})
+		}
+	}
+	return ext, loBuf, hiBuf
+}
+
+func (t *Tiles) commitTileExtents(ext []tileExtent, rows int) int32 {
+	slices.SortFunc(ext, func(a, b tileExtent) int {
+		if a.row != b.row {
+			return int(a.row - b.row)
+		}
+		return int(a.c0 - b.c0)
+	})
+	nSpans := 0
+	for k, i := int32(0), 0; k < int32(rows); k++ {
+		for i < len(ext) && ext[i].row == k {
+			c1 := ext[i].c1
+			for i++; i < len(ext) && ext[i].row == k && ext[i].c0 <= c1+1; i++ {
+				c1 = max(c1, ext[i].c1)
+			}
+			nSpans++
+		}
+	}
+	t.rows = make([]int32, rows+1)
+	if nSpans > 0 {
+		t.spans = make([]tileSpan, 0, nSpans)
+	}
+	var n int32
+	for k, i := int32(0), 0; k < int32(rows); k++ {
+		t.rows[k] = int32(len(t.spans))
+		for i < len(ext) && ext[i].row == k {
+			sp := tileSpan{ext[i].c0, ext[i].c1, n}
+			for i++; i < len(ext) && ext[i].row == k && ext[i].c0 <= sp.c1+1; i++ {
+				sp.c1 = max(sp.c1, ext[i].c1)
+			}
+			t.spans = append(t.spans, sp)
+			n += sp.c1 - sp.c0 + 1
+		}
+	}
+	t.rows[rows] = int32(len(t.spans))
+	if n > 0 {
+		t.tiles = make([]tile, n)
+	}
+	t.todo = int(n)
+	return n
+}
+
 // NewTilesClipped is like NewTiles, further intersecting rasterized tile
 // coverage with clipPolys (in physical pixels). The outer and inner slices of
 // clipPolys must remain unmodified for the lifetime of the returned Tiles.
@@ -77,6 +180,31 @@ func NewTilesClipped(s *Shape, r image.Rectangle, clipPolys [][]Pt) *Tiles {
 	if s == nil || cols == 0 || rows == 0 {
 		t.release()
 		return t
+	}
+	if cols*rows > 1 {
+		if mt := buildMonotoneTiles(s); mt != nil {
+			var extInline [inlineTileRows]tileExtent
+			var loInline, hiInline [inlineTileRows]float64
+			ext := extInline[:0]
+			loBuf, hiBuf := loInline[:0], hiInline[:0]
+			ox, oy := float64(r.Min.X), float64(r.Min.Y)
+			maxX, maxY := float64(r.Max.X), float64(r.Max.Y)
+			for i := range mt.polys {
+				mp := &mt.polys[i]
+				b := box{mp.xMin, mp.yMin, mp.xMax, mp.yMax}
+				ext, loBuf, hiBuf = appendPolyRowExtents(ext, mp.pts, b, ox, oy, maxX, maxY, cols, rows, loBuf, hiBuf)
+			}
+			n := t.commitTileExtents(ext, rows)
+			if n == 0 {
+				releaseMonotoneTiles(mt)
+				t.release()
+				return t
+			}
+			t.monotone = mt
+			t.shape = nil
+			t.fixed = mt.bytes() + t.skeletonBytes()
+			return t
+		}
 	}
 	if tilesUseUnionGrid(s, cols, rows) {
 		g := unionGrids.Get().(*unionGrid)
@@ -117,80 +245,23 @@ func NewTilesClipped(s *Shape, r image.Rectangle, clipPolys [][]Pt) *Tiles {
 		t.fixed = g.bytes() + t.skeletonBytes()
 		return t
 	}
+	var extInline [inlineTileRows]tileExtent
+	var loInline, hiInline [inlineTileRows]float64
+	ext := extInline[:0]
+	loBuf, hiBuf := loInline[:0], hiInline[:0]
 	ox, oy := float64(r.Min.X), float64(r.Min.Y)
-	col := func(x float64) int32 { return int32(clampInt(math.Floor((x-ox)/TileSize), 0, cols-1)) }
-	row := func(y float64) int { return clampInt(math.Floor((y-oy)/TileSize), 0, rows-1) }
-	type extent struct {
-		row    int32
-		c0, c1 int32
-	}
-	var ext []extent
-	var lo, hi []float64 // x extent of a polygon within each of its rows
+	maxX, maxY := float64(r.Max.X), float64(r.Max.Y)
 	t.boxes = make([]box, s.Polygons())
 	for i := range t.boxes {
 		poly := s.Polygon(i)
 		b := polyBox(poly)
 		t.boxes[i] = b
-		if len(poly) < 3 || !polyFinite(poly) || b.x1 < ox || b.y1 < oy || b.x0 > float64(r.Max.X) || b.y0 > float64(r.Max.Y) {
+		if !polyFinite(poly) {
 			continue
 		}
-		r0, r1 := row(b.y0-tileEdge), row(b.y1+tileEdge)
-		if r0 == r1 {
-			ext = append(ext, extent{int32(r0), col(b.x0 - tileEdge), col(b.x1 + tileEdge)})
-			continue
-		}
-		// The polygon's extent within a row is that of its edges' parts in
-		// the row: the polygon is bounded, so its boundary crosses every
-		// row it meets.
-		n := r1 - r0 + 1
-		lo, hi = lo[:0], hi[:0]
-		for range n {
-			lo, hi = append(lo, math.Inf(1)), append(hi, math.Inf(-1))
-		}
-		for j, a := range poly {
-			c := poly[(j+1)%len(poly)]
-			if a.Y > c.Y {
-				a, c = c, a
-			}
-			for k := max(r0, row(a.Y-tileEdge)); k <= min(r1, row(c.Y+tileEdge)); k++ {
-				band0, band1 := oy+float64(k)*TileSize, oy+float64(k+1)*TileSize
-				x0, x1 := a.X, c.X
-				if c.Y > a.Y {
-					x0 = interpClamped(a.Y, a.X, c.Y, c.X, band0)
-					x1 = interpClamped(a.Y, a.X, c.Y, c.X, band1)
-				}
-				lo[k-r0] = min(lo[k-r0], x0, x1)
-				hi[k-r0] = max(hi[k-r0], x0, x1)
-			}
-		}
-		for k := range n {
-			if lo[k] <= hi[k] {
-				ext = append(ext, extent{int32(r0 + k), col(lo[k] - tileEdge), col(hi[k] + tileEdge)})
-			}
-		}
+		ext, loBuf, hiBuf = appendPolyRowExtents(ext, poly, b, ox, oy, maxX, maxY, cols, rows, loBuf, hiBuf)
 	}
-	slices.SortFunc(ext, func(a, b extent) int {
-		if a.row != b.row {
-			return int(a.row - b.row)
-		}
-		return int(a.c0 - b.c0)
-	})
-	t.rows = make([]int32, rows+1)
-	var n int32
-	for k, i := int32(0), 0; k < int32(rows); k++ {
-		t.rows[k] = int32(len(t.spans))
-		for i < len(ext) && ext[i].row == k {
-			sp := tileSpan{ext[i].c0, ext[i].c1, n}
-			for i++; i < len(ext) && ext[i].row == k && ext[i].c0 <= sp.c1+1; i++ {
-				sp.c1 = max(sp.c1, ext[i].c1)
-			}
-			t.spans = append(t.spans, sp)
-			n += sp.c1 - sp.c0 + 1
-		}
-	}
-	t.rows[rows] = int32(len(t.spans))
-	t.tiles = make([]tile, n)
-	t.todo = int(n)
+	n := t.commitTileExtents(ext, rows)
 	t.fixed = cap(s.Pts)*16 + cap(s.Ends)*8 + len(t.boxes)*32 + t.skeletonBytes()
 	if n == 0 {
 		t.release()
@@ -216,10 +287,16 @@ func (t *Tiles) skeletonBytes() int {
 }
 
 // HasGeometry reports whether t currently retains regenerable rasterization
-// geometry (unionGrid or flattened Shape/boxes). Finished tile masks remain
-// usable even when HasGeometry is false.
+// geometry (unionGrid, monotoneTiles, or flattened Shape/boxes). Finished tile
+// masks remain usable even when HasGeometry is false.
 func (t *Tiles) HasGeometry() bool {
-	return t != nil && (t.grid != nil || t.shape != nil)
+	return t != nil && (t.grid != nil || t.monotone != nil || t.shape != nil)
+}
+
+// UsesMonotoneFill reports whether t currently retains an X-monotone direct
+// fill index (without a unionGrid).
+func (t *Tiles) UsesMonotoneFill() bool {
+	return t != nil && t.monotone != nil
 }
 
 // PixelBytes returns the memory held by the tile skeleton and finished coverage
@@ -232,7 +309,7 @@ func (t *Tiles) PixelBytes() int {
 }
 
 // GeometryBytes returns the bytes currently occupied by regenerable geometry
-// indices (unionGrid or Shape/boxes).
+// indices (unionGrid, monotoneTiles, or Shape/boxes).
 func (t *Tiles) GeometryBytes() int {
 	if !t.HasGeometry() {
 		return 0
@@ -241,8 +318,8 @@ func (t *Tiles) GeometryBytes() int {
 }
 
 // ReleaseGeometry drops regenerable geometry indices (returning any pooled
-// unionGrid) while keeping all finished tile masks and todo state intact.
-// It returns true if geometry was released.
+// unionGrid or monotoneTiles) while keeping all finished tile masks and todo
+// state intact. It returns true if geometry was released.
 func (t *Tiles) ReleaseGeometry() bool {
 	if !t.HasGeometry() {
 		return false
@@ -400,6 +477,17 @@ func (t *Tiles) rebuildGeometry(s *Shape, clipPolys [][]Pt) bool {
 	if t.HasGeometry() {
 		t.release()
 	}
+	if cols*rows > 1 {
+		if mt := buildMonotoneTiles(s); mt != nil {
+			t.grid = nil
+			t.monotone = mt
+			t.shape = nil
+			t.boxes = nil
+			t.clips = clipPolys
+			t.fixed = mt.bytes() + t.skeletonBytes()
+			return true
+		}
+	}
 	if tilesUseUnionGrid(s, cols, rows) {
 		g, ok := unionGrids.Get().(*unionGrid)
 		if !ok {
@@ -407,6 +495,7 @@ func (t *Tiles) rebuildGeometry(s *Shape, clipPolys [][]Pt) bool {
 		}
 		g.build(s, t.region.Min.X, t.region.Min.Y, t.region.Dx(), t.region.Dy())
 		t.grid = g
+		t.monotone = nil
 		t.shape = nil
 		t.boxes = nil
 		t.clips = clipPolys
@@ -418,6 +507,7 @@ func (t *Tiles) rebuildGeometry(s *Shape, clipPolys [][]Pt) bool {
 		boxes[i] = polyBox(s.Polygon(i))
 	}
 	t.grid = nil
+	t.monotone = nil
 	t.shape = s
 	t.boxes = boxes
 	t.clips = clipPolys
@@ -440,6 +530,13 @@ func (p parWorkspacePlan) totalBytes() int {
 func planParallelWorkspace(maxCellEdges, maxCellEvs, clipVerts int) parWorkspacePlan {
 	return parWorkspacePlan{
 		main: planRowsWorkspace(maxCellEdges, maxCellEvs, false),
+		clip: planRowsWorkspace(clipVerts, clipVerts, true),
+	}
+}
+
+func planMonotoneParallelWorkspace(maxCellEdges, clipVerts int) parWorkspacePlan {
+	return parWorkspacePlan{
+		main: planMonotoneRowsWorkspace(maxCellEdges),
 		clip: planRowsWorkspace(clipVerts, clipVerts, true),
 	}
 }
@@ -477,11 +574,41 @@ func allowedParallelWorkers(procs int, plan parWorkspacePlan) int {
 	return max(1, min(procs, maxParWorkspaceBytes/est))
 }
 
+func (t *Tiles) tileBounds(k int, c int32) (tx, ty, tw, th int) {
+	x0, y0 := int(c)*TileSize, k*TileSize
+	return t.region.Min.X + x0, t.region.Min.Y + y0, min(TileSize, t.region.Dx()-x0), min(TileSize, t.region.Dy()-y0)
+}
+
+func (t *Tiles) batchMonotoneWorkerLimit(jobs []tileJob, procs, clipVerts int) (int, parWorkspacePlan) {
+	if planMonotoneParallelWorkspace(0, clipVerts).totalBytes() > maxParWorkspaceBytes/2 {
+		return 1, parWorkspacePlan{}
+	}
+	const stopEdges = maxParWorkspaceBytes/128 + 1
+	maxCellEdges := 0
+	for _, job := range jobs {
+		tx, ty, tw, th := t.tileBounds(job.k, job.c)
+		ce := countMonotoneCellEdges(t.monotone, tx, ty, tw, th, stopEdges)
+		maxCellEdges = max(maxCellEdges, ce)
+		if allowedParallelWorkers(procs, planMonotoneParallelWorkspace(maxCellEdges, clipVerts)) <= 1 {
+			return 1, parWorkspacePlan{}
+		}
+	}
+	plan := planMonotoneParallelWorkspace(maxCellEdges, clipVerts)
+	workers := allowedParallelWorkers(procs, plan)
+	if workers <= 1 {
+		return 1, parWorkspacePlan{}
+	}
+	return workers, plan
+}
+
 func (t *Tiles) batchWorkerLimit(jobs []tileJob) (int, parWorkspacePlan) {
 	clipVerts := t.clipVerts()
 	procs := min(len(jobs), runtime.GOMAXPROCS(0))
-	if t.grid == nil || procs <= 1 {
+	if procs <= 1 || (t.grid == nil && t.monotone == nil) {
 		return 1, parWorkspacePlan{}
+	}
+	if t.monotone != nil {
+		return t.batchMonotoneWorkerLimit(jobs, procs, clipVerts)
 	}
 	if planParallelWorkspace(0, 0, clipVerts).totalBytes() > maxParWorkspaceBytes/2 {
 		return 1, parWorkspacePlan{}
@@ -507,13 +634,59 @@ func (t *Tiles) batchWorkerLimit(jobs []tileJob) (int, parWorkspacePlan) {
 	return workers, plan
 }
 
+func (t *Tiles) shouldParallelMonotoneDraw(k0, k1 int, c0, c1 int32, procs int) bool {
+	if len(t.monotone.shape.Pts) < minParallelEdges {
+		return false
+	}
+	clipVerts := t.clipVerts()
+	if planMonotoneParallelWorkspace(0, clipVerts).totalBytes() > maxParWorkspaceBytes/2 {
+		return false
+	}
+	fastGlobal := planMonotoneParallelWorkspace(len(t.monotone.shape.Pts), clipVerts).totalBytes() <= maxParWorkspaceBytes/procs
+	const stopEdges = maxParWorkspaceBytes/128 + 1
+	cold := 0
+	maxCellEdges := 0
+	cur := newTileCursor(k0, k1, c0, c1)
+	for {
+		i, k, c, ok := cur.next(t)
+		if !ok {
+			break
+		}
+		if t.tiles[i].done {
+			continue
+		}
+		cold++
+		if fastGlobal {
+			if cold >= 2 {
+				return true
+			}
+			continue
+		}
+		if cold > maxParTileBatch {
+			return true
+		}
+		tx, ty, tw, th := t.tileBounds(k, c)
+		ce := countMonotoneCellEdges(t.monotone, tx, ty, tw, th, stopEdges)
+		maxCellEdges = max(maxCellEdges, ce)
+		if allowedParallelWorkers(procs, planMonotoneParallelWorkspace(maxCellEdges, clipVerts)) <= 1 {
+			return false
+		}
+	}
+	return cold >= 2 && (fastGlobal || allowedParallelWorkers(procs, planMonotoneParallelWorkspace(maxCellEdges, clipVerts)) > 1)
+}
+
 func (t *Tiles) shouldParallelDraw(k0, k1 int, c0, c1 int32) bool {
-	if t.grid == nil || t.todo < 2 || runtime.GOOS == "js" ||
-		len(t.grid.edges) < minParallelEdges {
+	if t.todo < 2 || runtime.GOOS == "js" {
 		return false
 	}
 	procs := runtime.GOMAXPROCS(0)
 	if procs <= 1 {
+		return false
+	}
+	if t.monotone != nil {
+		return t.shouldParallelMonotoneDraw(k0, k1, c0, c1, procs)
+	}
+	if t.grid == nil || len(t.grid.edges) < minParallelEdges {
 		return false
 	}
 	clipVerts := t.clipVerts()
@@ -755,26 +928,29 @@ func (t *Tiles) rasterizeTileMask(sc, sc2 *scratch, i int32, k int, c int32) *im
 	if clipMode == clipInvalid {
 		return nil
 	}
-	x0, y0 := int(c)*TileSize, k*TileSize
-	w, h := min(TileSize, t.region.Dx()-x0), min(TileSize, t.region.Dy()-y0)
+	tx, ty, w, h := t.tileBounds(k, c)
 	var mask *image.Alpha
-	if t.grid != nil {
+	if t.grid != nil || t.monotone != nil {
 		mask = &sc.mask
 		n := w * h
 		if cap(mask.Pix) < n {
 			mask.Pix = make([]byte, n)
 		}
 		mask.Pix, mask.Stride, mask.Rect = mask.Pix[:n], w, image.Rect(0, 0, w, h)
-		sc.rasterUnionGridCell(t.grid, int(c), k, w, h, mask.Pix, w)
+		if t.grid != nil {
+			sc.rasterUnionGridCell(t.grid, int(c), k, w, h, mask.Pix, w)
+		} else {
+			sc.rasterMonotoneTile(t.monotone, tx, ty, w, h, mask.Pix, w)
+		}
 	} else {
-		mask = sc.coverage(t.shape, t.boxes, t.region.Min.X+x0, t.region.Min.Y+y0, w, h)
+		mask = sc.coverage(t.shape, t.boxes, tx, ty, w, h)
 	}
 	if clipMode == clipValid {
 		if sc2 != nil {
 			if testParScratchHook != nil {
 				testParScratchHook(parStageBeforeTile, sc2, true, i)
 			}
-			applyClipPolysWithScratch(sc2, mask, t.clips, t.region.Min.X+x0, t.region.Min.Y+y0, w, h)
+			applyClipPolysWithScratch(sc2, mask, t.clips, tx, ty, w, h)
 			if testParScratchHook != nil {
 				testParScratchHook(parStageAfterTile, sc2, true, i)
 			}
@@ -782,7 +958,7 @@ func (t *Tiles) rasterizeTileMask(sc, sc2 *scratch, i int32, k int, c int32) *im
 				testTilesScratchHook(i, sc2, true)
 			}
 		} else {
-			applyClipPolys(mask, t.clips, t.region.Min.X+x0, t.region.Min.Y+y0, w, h)
+			applyClipPolys(mask, t.clips, tx, ty, w, h)
 		}
 	}
 	if blank(mask.Pix) {
@@ -819,6 +995,10 @@ func (t *Tiles) release() {
 	if g := t.grid; g != nil {
 		t.grid = nil
 		releaseUnionGrid(g)
+	}
+	if mt := t.monotone; mt != nil {
+		t.monotone = nil
+		releaseMonotoneTiles(mt)
 	}
 	t.shape, t.boxes, t.clips = nil, nil, nil
 	t.fixed = t.skeletonBytes()

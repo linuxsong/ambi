@@ -337,6 +337,45 @@ func loadPointer(lib uintptr, name string) (uintptr, error) {
 	return v, nil
 }
 
+// objcBlockInvokeOffset is the byte offset of the invoke function pointer in
+// Apple's Block_literal_1 ABI on 64-bit Darwin (isa, flags, reserved, invoke).
+const objcBlockInvokeOffset = 2 * unsafe.Sizeof(uintptr(0))
+
+// foreignBlockInvoke reads the invoke function pointer from an Objective-C
+// block created outside Go (such as a WebKit or UserNotifications completion
+// handler). It returns 0 when the block is nil, memcpy is unavailable, or the
+// block carries a nil invoke pointer.
+func foreignBlockInvoke(block uintptr) uintptr {
+	if block == 0 || memcpyFn == nil {
+		return 0
+	}
+	var invoke uintptr
+	memcpyFn(unsafe.Pointer(&invoke), block+objcBlockInvokeOffset, unsafe.Sizeof(invoke))
+	return invoke
+}
+
+// invokeForeignBlock calls a foreign Objective-C block with zero or more
+// pointer-sized arguments. It returns false without calling into native code if
+// the block or its invoke pointer is nil.
+func invokeForeignBlock(block uintptr, args ...uintptr) bool {
+	invoke := foreignBlockInvoke(block)
+	if invoke == 0 {
+		return false
+	}
+	switch len(args) {
+	case 0:
+		_, _, _ = purego.SyscallN(invoke, block)
+	case 1:
+		_, _, _ = purego.SyscallN(invoke, block, args[0])
+	default:
+		callArgs := make([]uintptr, 1+len(args))
+		callArgs[0] = block
+		copy(callArgs[1:], args)
+		_, _, _ = purego.SyscallN(invoke, callArgs...)
+	}
+	return true
+}
+
 // isMainThread reports whether the caller runs on the process main thread.
 func isMainThread() bool {
 	main, _, _ := purego.SyscallN(pthreadMainNP)

@@ -56,8 +56,8 @@ func TestCOMHandler(t *testing.T) {
 	if n := obj.call(unknownRelease); n != 1 {
 		t.Fatalf("Release: count %d, want 1", n)
 	}
-	if n := obj.call(unknownRelease); n != 0 || comHandlerSlots[slot] != nil {
-		t.Fatalf("final Release: count %d, slot %d is still set: %t", n, slot, comHandlerSlots[slot] != nil)
+	if n := obj.call(unknownRelease); n != 0 || comHandlerPool.get(slot) != nil {
+		t.Fatalf("final Release: count %d, slot %d is still set: %t", n, slot, comHandlerPool.get(slot) != nil)
 	}
 	replacement, err := newCOMHandler(other, func(a, b uintptr) uint32 { return uint32(a + b) })
 	if err != nil {
@@ -154,7 +154,13 @@ func TestDMCOMHandler(t *testing.T) {
 	if n := out.call(unknownRelease); n != 1 {
 		t.Fatalf("release sub-interface: count %d, want 1", n)
 	}
-	if n := obj.call(unknownRelease); n != 0 || dmHandlerSlots[slot] != nil {
-		t.Fatalf("final release: count %d, slot set: %t", n, dmHandlerSlots[slot] != nil)
+	if n := obj.call(unknownRelease); n != 0 || dmHandlerPool.get(slot) != nil {
+		t.Fatalf("final release: count %d, slot set: %t", n, dmHandlerPool.get(slot) != nil)
+	}
+
+	// Zero-count Release on any COM callback wrapper must never underflow.
+	var zeroDM dmCOMHandler
+	if got := dmRelease(&zeroDM); got != 0 || zeroDM.refs.load() != 0 {
+		t.Fatalf("zero-count dmRelease = %d refs=%d, want 0/0", got, zeroDM.refs.load())
 	}
 }

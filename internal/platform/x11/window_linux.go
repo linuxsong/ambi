@@ -1463,6 +1463,7 @@ func (w *window) Close() {
 	}
 	w.h.Closed()
 	w.destroyPending = true
+	p.trackPendingDestroy(w)
 	w.finishDestroy()
 }
 
@@ -1477,8 +1478,9 @@ func (w *window) HoldDestroy() func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			zero := w.destroyHolds.Add(-1) == 0
 			w.p.activeDestroyHolds.Add(-1)
-			if w.destroyHolds.Add(-1) == 0 {
+			if zero {
 				w.p.Post(w.finishDestroy)
 			}
 		})
@@ -1489,15 +1491,21 @@ func (w *window) finishDestroy() {
 	if w.destroyed || !w.destroyPending || w.destroyHolds.Load() != 0 {
 		return
 	}
-	w.destroyed = true
 	p := w.p
+	if !p.renderAbandoned.Load() && p.shuttingDown && p.activeDestroyHolds.Load() > 0 {
+		// Keep w queued in pendingDestroys while sibling holds are still active
+		// so shutdown's final FlushPendingDestroys can destroy it once all holds clear.
+		return
+	}
+	w.destroyed = true
+	p.untrackPendingDestroy(w)
 	if !w.closed {
 		w.retire()
 	} else {
 		delete(p.windows, w.id)
 		p.order = slices.DeleteFunc(p.order, func(o *window) bool { return o == w })
 	}
-	if p.skipNativeCleanup() {
+	if p.renderAbandoned.Load() {
 		return
 	}
 	p.x.destroyWindow(p.dpy, w.id)
@@ -1686,6 +1694,7 @@ func (w *window) handle(ev *xEvent) {
 		// retires the window first.
 		if eventAs[xDestroyWindowEvent](ev).Window == w.id {
 			w.destroyed = true
+			p.untrackPendingDestroy(w)
 			w.retire()
 			w.h.Closed()
 		}

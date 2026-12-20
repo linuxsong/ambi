@@ -1926,7 +1926,8 @@ func TestClipMemoSharedFlagAndMaxMemoBytesBoundaries(t *testing.T) {
 	}
 	dstMany := image.NewAlpha(full20)
 	clipCtxMany := newClipRasterCtx(defaultMaxClipRasterSteps)
-	renderGroupTemplate(dstMany, &vManyVP.root, identityMatrix(), 1.0, &clipCtxMany)
+	tcMany := templateRenderCtx{clipCtx: clipCtxMany}
+	renderGroupTemplate(dstMany, &vManyVP.root, identityMatrix(), 1.0, &tcMany)
 	if len(clipCtxMany.memo) != 0 || clipCtxMany.memoBytes != 0 || dstMany.AlphaAt(10, 5).A != 255 {
 		t.Fatalf("many nested <svg> leaked into memo or failed render: entries=%d bytes=%d px=%d",
 			len(clipCtxMany.memo), clipCtxMany.memoBytes, dstMany.AlphaAt(10, 5).A)
@@ -1990,10 +1991,12 @@ func TestClipMemoSharedFlagAndMaxMemoBytesBoundaries(t *testing.T) {
 		t.Fatalf("over-cap memo grew on repeat: bytes=%d entries=%d", rcOver.memoBytes, len(rcOver.memo))
 	}
 
-	// 2c. Single mask larger than maxMemoBytes (budget = 99 < 100): skips memo cleanly and renders full scene.
-	rcSmall := newClipRasterCtxWithLimits(defaultMaxClipRasterSteps, singleMaskBytes-1)
+	// 2c. Single tight-bounded mask (6x10 = 60 B with 1px AA pad) larger than
+	//     maxMemoBytes (budget = 59 < 60): skips memo cleanly and renders full scene.
+	rcSmall := newClipRasterCtxWithLimits(defaultMaxClipRasterSteps, 6*10-1)
 	dstSmall := image.NewAlpha(rect10)
-	renderGroupTemplate(dstSmall, &vTwo.root, identityMatrix(), 1.0, &rcSmall)
+	tcSmall := templateRenderCtx{clipCtx: rcSmall}
+	renderGroupTemplate(dstSmall, &vTwo.root, identityMatrix(), 1.0, &tcSmall)
 	if rcSmall.memoBytes != 0 || len(rcSmall.memo) != 0 {
 		t.Fatalf("single-mask over-cap entered memo: bytes=%d entries=%d", rcSmall.memoBytes, len(rcSmall.memo))
 	}

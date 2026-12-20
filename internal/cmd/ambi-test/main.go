@@ -12,16 +12,21 @@
 //	scripts/test.sh accept-bench [REV]
 //	scripts/test.sh list [-json]
 //	scripts/test.sh env [-sh]
+//	scripts/test.sh lock-status [-wait|--wait]
 //	scripts/test.sh gotest PASS [--- PASS]...
 //	scripts/test.sh -h
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"sync"
+	"time"
 )
 
 const usageHeader = `Test tiers (D2082, D2092, D2094, D2095). Every parameter is an environment variable;
@@ -38,6 +43,10 @@ the manifest, defaults and policies live in internal/cmd/ambi-test.
                                          revision) the daily benchmark baseline
   scripts/test.sh list [-json]           print the declarative manifest
   scripts/test.sh env [-sh]              print resolved, sanitized environment
+  scripts/test.sh lock-status [-wait|--wait]
+                                         report whether the exclusive lock is
+                                         free (exit 0) or held (exit 2); -wait
+                                         waits without holding LOCK_SH
   scripts/test.sh gotest PASS [--- PASS]...
       PASS: [NAME=VALUE]... [-race] [-timeout D] [-tags T] [-run R] [packages]
                                          go test passes run together, ./ui of
@@ -85,6 +94,9 @@ func runCLI(args []string, rawEnv []string, repoDir string, stdout, stderr io.Wr
 
 	case "env":
 		return runEnv(stdout, stderr, cfg, args[1:])
+
+	case "lock-status":
+		return runLockStatus(rawEnv, cfg, stdout, stderr, args[1:])
 
 	case "gotest":
 		return runGoTestCommand(args[1:], rawEnv, repoDir, cfg, stdout, stderr)
@@ -244,5 +256,71 @@ func runEnv(stdout, stderr io.Writer, cfg *Config, args []string) int {
 	for _, line := range cfg.SortedSettings() {
 		fmt.Fprintln(stdout, line)
 	}
+	return 0
+}
+
+func runLockStatus(rawEnv []string, cfg *Config, stdout, stderr io.Writer, args []string) int {
+	wait := false
+	for _, a := range args {
+		switch a {
+		case "-wait", "--wait":
+			wait = true
+		default:
+			fmt.Fprintf(stderr, "ambi-test lock-status: unknown flag %q\n", a)
+			return 1
+		}
+	}
+	lockPath := ResolveExclusiveLockPath(cfg)
+	if !wait {
+		held, meta, err := ProbeExclusiveLock(lockPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "ambi-test lock-status: %v\n", err)
+			return 1
+		}
+		if held {
+			fmt.Fprintf(stdout, "lock: held (%s)\n", formatLockMeta(meta, time.Now()))
+			return 2
+		}
+		fmt.Fprintln(stdout, "lock: free")
+		return 0
+	}
+
+	lockWait, err := resolveRunnerLockWait(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "ambi-test lock-status: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, shutdownSignals()...)
+	defer signal.Stop(sigCh)
+	var (
+		sigMu sync.Mutex
+		sig   os.Signal
+	)
+	go func() {
+		select {
+		case s := <-sigCh:
+			sigMu.Lock()
+			sig = s
+			sigMu.Unlock()
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	ownerPID := parseExclusiveOwnerPID(parseEnvSlice(rawEnv)[exclusiveOwnerPIDEnv])
+	if err := waitUntilExclusiveLockFreeWith(ctx, lockPath, ownerPID, lockWait, defaultLockPollInterval, stderr, time.Now, nil); err != nil {
+		sigMu.Lock()
+		interrupted := sig
+		sigMu.Unlock()
+		if interrupted != nil {
+			return signalExitCode(interrupted)
+		}
+		fmt.Fprintf(stderr, "ambi-test lock-status: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, "lock: free")
 	return 0
 }

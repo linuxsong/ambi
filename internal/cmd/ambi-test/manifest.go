@@ -449,7 +449,7 @@ var (
 			Description: "Temporary process before the first public release (D2082): runs conditional checks on stage and full regression on daily.",
 			Steps: map[Tier][]string{
 				TierCommit: {"check"},
-				TierStage:  {"daily-status", "race-if-touched", "metrics", "layoutcheck-if-touched", "notify", "fuzz", "bench", "gui-if-touched"},
+				TierStage:  {"daily-status", "bench", "race-if-touched", "metrics", "layoutcheck-if-touched", "notify", "fuzz", "gui-if-touched"},
 				TierDaily:  {"race", "metrics", "layoutcheck", "notify", "fuzz-explore", "bench"},
 			},
 			BenchHosts: []string{"darwin/arm64"},
@@ -459,7 +459,7 @@ var (
 			Description: "Full-strength process starting point after public release (D2082): always runs race, fuzz-explore, gui, and daily profile-overhead.",
 			Steps: map[Tier][]string{
 				TierCommit: {"check"},
-				TierStage:  {"daily-status", "race", "metrics", "layoutcheck", "notify", "fuzz-explore", "bench", "gui"},
+				TierStage:  {"daily-status", "bench", "race", "metrics", "layoutcheck", "notify", "fuzz-explore", "gui"},
 				TierDaily:  {"race", "metrics", "layoutcheck", "notify", "fuzz-explore", "bench", "profile-overhead"},
 			},
 			BenchHosts: []string{"darwin/arm64", "linux/amd64", "linux/arm64"},

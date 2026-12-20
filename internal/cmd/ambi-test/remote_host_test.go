@@ -3108,17 +3108,25 @@ func TestRemoteR4PrestartEarlyExitAndReplacementUniqueSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	lockPath := filepath.Join(envKeep.stateDir, "gui.lock")
-	heldLock, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), StartedAt: "now"}, 0, io.Discard)
-	if err != nil {
-		t.Fatal(err)
+	var heldLock *ExclusiveLock
+	releaseHeldLock := func() {
+		if heldLock != nil {
+			heldLock.Release()
+			heldLock = nil
+		}
 	}
-	defer heldLock.Release()
+	defer releaseHeldLock()
 
 	rKeep, outKeep := envKeep.newRunner(
 		"AMBI_TEST_STEPS=notify gui-if-touched race",
 		"AMBI_TEST_KEEP_GOING=1",
 		"AMBI_TEST_LOCK_WAIT=0",
 	)
+	rKeep.Stdout = &lockFailReleaseWriter{
+		base:    outKeep,
+		match:   "gui: exclusive lock ",
+		onMatch: releaseHeldLock,
+	}
 	rKeep.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
 	sawStoppedMidTier := false
 	rKeep.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
@@ -3127,6 +3135,11 @@ func TestRemoteR4PrestartEarlyExitAndReplacementUniqueSession(t *testing.T) {
 			deadline := time.Now().Add(20 * time.Second)
 			for time.Now().Before(deadline) {
 				if data, err := os.ReadFile(envKeep.startedLog); err == nil && strings.Contains(string(data), "-linux-gui-amd64.service") {
+					var err error
+					heldLock, err = AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), StartedAt: "now"}, 0, io.Discard)
+					if err != nil {
+						t.Fatalf("acquire lock after prestart launch: %v", err)
+					}
 					return 0
 				}
 				time.Sleep(15 * time.Millisecond)
@@ -3312,3 +3325,181 @@ exec %q "$@" < "$stdin_tmp"
 }
 
 var _ = errors.Is
+
+type lockFailReleaseWriter struct {
+	base    io.Writer
+	match   string
+	onMatch func()
+	fired   bool
+}
+
+func (w *lockFailReleaseWriter) Write(p []byte) (int, error) {
+	if !w.fired && strings.Contains(string(p), w.match) {
+		w.fired = true
+		if w.onMatch != nil {
+			w.onMatch()
+		}
+	}
+	return w.base.Write(p)
+}
+
+func waitForStartedUnit(t *testing.T, startedLog string, timeout time.Duration) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(startedLog); err == nil && strings.Contains(string(data), "-linux-gui-amd64.service") {
+			return true
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return false
+}
+
+func TestRemotePrestartAfterIndex(t *testing.T) {
+	m := DefaultManifest()
+	cases := []struct {
+		name  string
+		steps []string
+		want  int
+	}{
+		{"bench_before_gui", []string{"daily-status", "bench", "race-if-touched", "gui-if-touched"}, 1},
+		{"no_local_excl_before_gui", []string{"notify", "gui-if-touched"}, -1},
+		{"gui_first", []string{"gui-if-touched", "bench"}, -1},
+		{"multiple_local_excl_before_gui", []string{"bench", "profile-overhead", "race-if-touched", "gui-if-touched"}, 1},
+		{"no_gui", []string{"daily-status", "bench", "race-if-touched"}, -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := remotePrestartAfterIndex(m, tc.steps); got != tc.want {
+				t.Fatalf("remotePrestartAfterIndex(%v) = %d, want %d", tc.steps, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRemotePrestartDelayedAfterLocalExclusiveSteps(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("requires unix mock ssh")
+	}
+
+	assertNotStartedYet := func(t *testing.T, startedLog, label string) {
+		t.Helper()
+		time.Sleep(80 * time.Millisecond)
+		if data, err := os.ReadFile(startedLog); err == nil && strings.Contains(string(data), "-linux-gui-amd64.service") {
+			t.Fatalf("remote prestart launched prematurely during %s:\n%s", label, data)
+		}
+	}
+
+	// 1. [daily-status, bench, race-if-touched, gui-if-touched]: prestart waits
+	// until bench returns, then launches before race-if-touched runs.
+	t.Run("after_bench_before_race", func(t *testing.T) {
+		env := newFakeRemoteEnv(t)
+		env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+		r, out := env.newRunner("AMBI_TEST_STEPS=daily-status bench race-if-touched gui-if-touched")
+		r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+		var events []string
+		r.RunBenchFunc = func(_, _ string, _ []string, _ string, _ io.Writer) int {
+			assertNotStartedYet(t, env.startedLog, "bench")
+			events = append(events, "bench")
+			return 0
+		}
+		r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+			if filepath.Base(argv[0]) == "check.sh" {
+				if !waitForStartedUnit(t, env.startedLog, 15*time.Second) {
+					t.Fatalf("remote prestart did not launch before race-if-touched")
+				}
+				events = append(events, "race-if-touched")
+			}
+			return 0
+		}
+		if rc := r.RunTier("stage"); rc != 2 {
+			// daily-status reports attention (2) with no prior daily record.
+			t.Fatalf("rc=%d, want 2\n%s", rc, out.String())
+		}
+		if !slices.Equal(events, []string{"bench", "race-if-touched"}) {
+			t.Fatalf("events = %v, want [bench race-if-touched]", events)
+		}
+		envData, err := os.ReadFile(filepath.Join(latestLogDir(t, env.stateDir), "env.txt"))
+		if err != nil || !strings.Contains(string(envData), "remote_linux_class=pass") {
+			t.Fatalf("expected prestart started with rootCtx to finish pass, err=%v\n%s", err, envData)
+		}
+	})
+
+	// 2. [notify, gui-if-touched]: without a preceding local Exclusive step,
+	// prestart still launches before the loop starts.
+	t.Run("no_preceding_local_exclusive", func(t *testing.T) {
+		env := newFakeRemoteEnv(t)
+		env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+		r, out := env.newRunner("AMBI_TEST_STEPS=notify gui-if-touched")
+		r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+		sawPrestart := false
+		r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+			if filepath.Base(argv[0]) == "verify-notify.sh" {
+				if !waitForStartedUnit(t, env.startedLog, 15*time.Second) {
+					t.Fatalf("remote prestart did not launch before notify")
+				}
+				sawPrestart = true
+			}
+			return 0
+		}
+		if rc := r.RunTier("stage"); rc != 0 {
+			t.Fatalf("rc=%d, want 0\n%s", rc, out.String())
+		}
+		if !sawPrestart {
+			t.Fatalf("notify hook did not run")
+		}
+	})
+
+	// 3. KEEP_GOING=0 and bench returns 1: prestart never triggers.
+	t.Run("keep_going_0_bench_fail_skips_prestart", func(t *testing.T) {
+		env := newFakeRemoteEnv(t)
+		env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+		r, out := env.newRunner("AMBI_TEST_STEPS=daily-status bench race-if-touched gui-if-touched", "AMBI_TEST_KEEP_GOING=0")
+		r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+		r.RunBenchFunc = func(_, _ string, _ []string, _ string, _ io.Writer) int {
+			return 1
+		}
+		r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+			t.Fatalf("unexpected step execution after bench failed with KEEP_GOING=0: %v", argv)
+			return 1
+		}
+		if rc := r.RunTier("stage"); rc != 1 {
+			t.Fatalf("rc=%d, want 1\n%s", rc, out.String())
+		}
+		assertNotStartedYet(t, env.startedLog, "after failed bench")
+	})
+
+	// 4. [bench, profile-overhead, race-if-touched, gui-if-touched]: prestart waits
+	// until the last preceding local Exclusive step (profile-overhead) returns.
+	t.Run("after_last_local_exclusive", func(t *testing.T) {
+		env := newFakeRemoteEnv(t)
+		env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+		r, out := env.newRunner("AMBI_TEST_STEPS=bench profile-overhead race-if-touched gui-if-touched")
+		r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+		var events []string
+		r.RunBenchFunc = func(_, _ string, _ []string, _ string, _ io.Writer) int {
+			assertNotStartedYet(t, env.startedLog, "bench")
+			events = append(events, "bench")
+			return 0
+		}
+		r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+			switch filepath.Base(argv[0]) {
+			case "profile-selfcheck.sh":
+				assertNotStartedYet(t, env.startedLog, "profile-overhead")
+				events = append(events, "profile-overhead")
+			case "check.sh":
+				if !waitForStartedUnit(t, env.startedLog, 15*time.Second) {
+					t.Fatalf("remote prestart did not launch after profile-overhead")
+				}
+				events = append(events, "race-if-touched")
+			}
+			return 0
+		}
+		if rc := r.RunTier("stage"); rc != 0 {
+			t.Fatalf("rc=%d, want 0\n%s", rc, out.String())
+		}
+		if !slices.Equal(events, []string{"bench", "profile-overhead", "race-if-touched"}) {
+			t.Fatalf("events = %v, want [bench profile-overhead race-if-touched]", events)
+		}
+	})
+}

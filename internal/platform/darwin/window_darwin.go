@@ -970,8 +970,8 @@ func (w *window) teardown() {
 	w.stopFrames()
 	w.watchWebFocus(false)
 	for id, h := range w.webHosts {
-		h.destroy()
 		delete(w.webHosts, id)
+		h.destroy()
 	}
 	w.webOrder, w.failedHosts = nil, nil
 	if w.accessKit != nil {

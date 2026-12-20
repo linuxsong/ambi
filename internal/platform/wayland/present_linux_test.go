@@ -1068,3 +1068,301 @@ func TestWaylandUnmapFeedbackDelaysRemapUntilNullAttachApplied(t *testing.T) {
 		t.Fatalf("Close did not destroy pending unmapFeedback proxy %d", pendingFB)
 	}
 }
+
+func TestWaylandShutdownCoordinatorOrderAndListenersCleanup(t *testing.T) {
+	setupPlatform := func(t *testing.T) (*mockWaylandClient, *Platform, *window, *testPresentHandler, uintptr, uintptr) {
+		t.Helper()
+		mc := newMockWaylandClient()
+		p, w, h := newTestWaylandWindow(mc)
+		p.presentation, p.presentationWrapper = 0, 0
+		w.xdg, w.viewport = 0, 0
+
+		// Register both main-queue and feedback-queue listeners in the package map.
+		const extraProxy uintptr = 7001
+		const fbProxy uintptr = 7002
+		p.listen(extraProxy, func(uint32, []uintptr) {})
+		p.feedbackMu.Lock()
+		p.listenFeedbackLocked(fbProxy, func(uint32, []uintptr) {})
+		p.feedbackMu.Unlock()
+		mainID := p.tokens[extraProxy]
+		p.feedbackMu.Lock()
+		fbID := p.feedbackTokens[fbProxy]
+		p.feedbackMu.Unlock()
+		if mainID == 0 || fbID == 0 {
+			t.Fatalf("failed to register test listeners: main=%d fb=%d", mainID, fbID)
+		}
+		t.Cleanup(func() {
+			listeners.Delete(mainID)
+			listeners.Delete(fbID)
+		})
+		return mc, p, w, h, mainID, fbID
+	}
+
+	t.Run("withoutHoldDestroy", func(t *testing.T) {
+		mc, p, w, h, mainID, fbID := setupPlatform(t)
+		var coord platform.ShutdownCoordinator = p
+
+		var log []string
+		h.onClosed = func() { log = append(log, "closed:win") }
+		var hookSawShuttingDown, hookSawRunning bool
+		var disconnectBeforeHook int
+		coord.SetShutdownHook(func() {
+			hookSawShuttingDown = p.shuttingDown
+			hookSawRunning = p.running
+			mc.mu.Lock()
+			disconnectBeforeHook = mc.disconnectCalls
+			mc.mu.Unlock()
+			log = append(log, "hook")
+			w.Close()
+			coord.FlushPendingDestroys()
+		})
+
+		if err := p.Run(func() { p.Quit() }); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if hookSawShuttingDown || hookSawRunning || disconnectBeforeHook != 0 {
+			t.Fatalf("shutdownHook state invalid: shuttingDown=%v running=%v disconnect=%d",
+				hookSawShuttingDown, hookSawRunning, disconnectBeforeHook)
+		}
+		if !slices.Equal(log, []string{"hook", "closed:win"}) {
+			t.Fatalf("log = %v, want [hook closed:win]", log)
+		}
+		mc.mu.Lock()
+		disc := mc.disconnectCalls
+		mc.mu.Unlock()
+		if disc != 1 || !w.destroyed {
+			t.Fatalf("post-shutdown state: disconnect=%d destroyed=%v", disc, w.destroyed)
+		}
+		if _, ok := listeners.Load(mainID); ok {
+			t.Fatal("package listeners map leaked main listener after shutdown")
+		}
+		if _, ok := listeners.Load(fbID); ok {
+			t.Fatal("package listeners map leaked feedback listener after shutdown")
+		}
+	})
+
+	t.Run("withHoldDestroyReleasedInHook", func(t *testing.T) {
+		mc, p, w, h, mainID, fbID := setupPlatform(t)
+		var coord platform.ShutdownCoordinator = p
+
+		surf := w.surface
+		wrap := w.surfaceWrapper
+		var rel func()
+		h.onClosed = func() {
+			rel = w.HoldDestroy()
+		}
+
+		var destroyedBeforeFlush, destroyedAfterFlush, discBeforeShutdown int
+		coord.SetShutdownHook(func() {
+			w.Close()
+			if rel == nil {
+				t.Error("HoldDestroy returned nil inside shutdownHook")
+				return
+			}
+			mc.mu.Lock()
+			destroyedBeforeFlush = mc.destroyed[wrap]
+			mc.mu.Unlock()
+			rel()
+			coord.FlushPendingDestroys()
+			mc.mu.Lock()
+			destroyedAfterFlush = mc.destroyed[wrap]
+			discBeforeShutdown = mc.disconnectCalls
+			mc.mu.Unlock()
+		})
+
+		if err := p.Run(func() { p.Quit() }); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if destroyedBeforeFlush != 0 || destroyedAfterFlush == 0 || discBeforeShutdown != 0 {
+			t.Fatalf("FlushPendingDestroys sequencing failed: beforeFlush=%d afterFlush=%d discBeforeShutdown=%d",
+				destroyedBeforeFlush, destroyedAfterFlush, discBeforeShutdown)
+		}
+		mc.mu.Lock()
+		disc := mc.disconnectCalls
+		mc.mu.Unlock()
+		if disc != 1 || !w.destroyed || w.surface != 0 || surf == 0 {
+			t.Fatalf("held shutdown did not complete cleanly: disconnect=%d destroyed=%v surface=%d",
+				disc, w.destroyed, w.surface)
+		}
+		if _, ok := listeners.Load(mainID); ok {
+			t.Fatal("package listeners map leaked main listener after held shutdown")
+		}
+		if _, ok := listeners.Load(fbID); ok {
+			t.Fatal("package listeners map leaked feedback listener after held shutdown")
+		}
+	})
+
+	t.Run("activeHoldSkipsNativeCleanupAndClearsListeners", func(t *testing.T) {
+		mc, p, w, _, mainID, fbID := setupPlatform(t)
+		rel := w.HoldDestroy()
+		if rel == nil {
+			t.Fatal("HoldDestroy returned nil before shutdown")
+		}
+		defer rel()
+		w.Close()
+
+		p.shutdown()
+
+		mc.mu.Lock()
+		disc := mc.disconnectCalls
+		mc.mu.Unlock()
+		if disc != 0 {
+			t.Fatalf("disconnect called %d times while HoldDestroy active, want 0", disc)
+		}
+		if _, ok := listeners.Load(mainID); ok {
+			t.Fatal("package listeners map leaked main listener when native cleanup skipped")
+		}
+		if _, ok := listeners.Load(fbID); ok {
+			t.Fatal("package listeners map leaked feedback listener when native cleanup skipped")
+		}
+		if p.display == 0 {
+			t.Fatal("expected display handle to remain non-zero when native cleanup is skipped")
+		}
+		if err := p.Run(nil); err == nil {
+			t.Fatal("Run succeeded on dead Platform whose display handle remained non-zero")
+		}
+	})
+
+	t.Run("fallbackShutdownClosesChildrenBeforeParents", func(t *testing.T) {
+		mc, p, root, rootH, _, _ := setupPlatform(t)
+		_ = mc
+		var order []string
+		rootH.onClosed = func() { order = append(order, "root") }
+		midH := &testPresentHandler{onClosed: func() { order = append(order, "mid") }}
+		leafH := &testPresentHandler{onClosed: func() { order = append(order, "leaf") }}
+		mid := &window{p: p, surface: 31, handler: midH, feedback: make(map[uintptr]bool)}
+		leaf := &window{p: p, surface: 32, handler: leafH, feedback: make(map[uintptr]bool)}
+		mid.attachToParentModel(root)
+		leaf.attachToParentModel(mid)
+		p.windows[mid.surface] = mid
+		p.windows[leaf.surface] = leaf
+
+		p.shutdown()
+
+		if !slices.Equal(order, []string{"leaf", "mid", "root"}) {
+			t.Fatalf("fallback shutdown close order = %v, want [leaf mid root]", order)
+		}
+	})
+
+	t.Run("flushPendingDestroysDefersWhileRunning", func(t *testing.T) {
+		mc, p, w, _, _, _ := setupPlatform(t)
+		var coord platform.ShutdownCoordinator = p
+		wrap := w.surfaceWrapper
+
+		rel := w.HoldDestroy()
+		if rel == nil {
+			t.Fatal("HoldDestroy returned nil")
+		}
+		w.Close()
+		rel()
+		// Clear the Post queued by rel() so FlushPendingDestroys is verified on its own.
+		p.mu.Lock()
+		p.posted = nil
+		p.mu.Unlock()
+
+		p.running = true
+		coord.FlushPendingDestroys()
+		mc.mu.Lock()
+		destroyedWhileRunning := mc.destroyed[wrap]
+		mc.mu.Unlock()
+		if w.destroyed || destroyedWhileRunning != 0 {
+			t.Fatalf("FlushPendingDestroys destroyed synchronously while running: destroyed=%v wrap=%d", w.destroyed, destroyedWhileRunning)
+		}
+		p.mu.Lock()
+		queued := len(p.posted)
+		p.mu.Unlock()
+		if queued != 1 {
+			t.Fatalf("FlushPendingDestroys while running queued %d callbacks, want 1", queued)
+		}
+		drainPosted(p)
+		mc.mu.Lock()
+		destroyedAfterDrain := mc.destroyed[wrap]
+		mc.mu.Unlock()
+		if !w.destroyed || destroyedAfterDrain == 0 {
+			t.Fatalf("posted flush did not finalize window: destroyed=%v wrap=%d", w.destroyed, destroyedAfterDrain)
+		}
+	})
+
+	t.Run("preClosedHoldReleasedAfterFirstFlushDestroysWrapperAndResources", func(t *testing.T) {
+		mc, p, preClosed, _, _, _ := setupPlatform(t)
+		p.shutdownHook = func() {}
+		wrap := preClosed.surfaceWrapper
+		surf := preClosed.surface
+
+		rel := preClosed.HoldDestroy()
+		if rel == nil {
+			t.Fatal("HoldDestroy returned nil")
+		}
+		preClosed.Close()
+		// Release the hold during finishClipboard (after shutdown's first FlushPendingDestroys
+		// and before skipNativeCleanup is evaluated).
+		p.readCancel = rel
+
+		p.shutdown()
+
+		mc.mu.Lock()
+		wrapDest := mc.destroyed[wrap]
+		disc := mc.disconnectCalls
+		mc.mu.Unlock()
+		if !preClosed.destroyed || preClosed.surfaceWrapper != 0 || preClosed.surface != 0 || surf == 0 {
+			t.Fatalf("pre-closed window not finalized cleanly: destroyed=%v wrapper=%d surface=%d",
+				preClosed.destroyed, preClosed.surfaceWrapper, preClosed.surface)
+		}
+		if wrapDest == 0 || disc != 1 {
+			t.Fatalf("native teardown missed pre-closed window: wrapDestroyed=%d disconnect=%d", wrapDest, disc)
+		}
+		if p.shutdownHook != nil {
+			t.Fatal("shutdown did not clear shutdownHook")
+		}
+	})
+
+	t.Run("preClosedWindowRetainedDuringSiblingHoldThenDestroyed", func(t *testing.T) {
+		mc, p, winA, _, _, _ := setupPlatform(t)
+		wrapA := winA.surfaceWrapper
+
+		hB := &testPresentHandler{}
+		winB := &window{
+			p:        p,
+			surface:  31,
+			handler:  hB,
+			feedback: make(map[uintptr]bool),
+		}
+		winB.surfaceWrapper = p.newWrapper(winB.surface)
+		wrapB := winB.surfaceWrapper
+		p.windows[winB.surface] = winB
+
+		relA := winA.HoldDestroy()
+		relB := winB.HoldDestroy()
+		if relA == nil || relB == nil {
+			t.Fatal("HoldDestroy returned nil before shutdown")
+		}
+		winA.Close()
+
+		// During shutdown's fallback Close of winB, winA's hold releases while
+		// winB still keeps activeDestroyHolds > 0. The first FlushPendingDestroys
+		// must leave winA in pendingDestroys rather than marking it destroyed
+		// without freeing wrapA.
+		hB.onClosed = func() {
+			relA()
+		}
+		// Release winB's hold during finishClipboard so the final
+		// FlushPendingDestroys runs with activeDestroyHolds == 0.
+		p.readCancel = relB
+
+		p.shutdown()
+
+		mc.mu.Lock()
+		destWrapA := mc.destroyed[wrapA]
+		destWrapB := mc.destroyed[wrapB]
+		disc := mc.disconnectCalls
+		mc.mu.Unlock()
+		if !winA.destroyed || winA.surfaceWrapper != 0 || winA.surface != 0 || destWrapA == 0 {
+			t.Fatalf("winA native resources leaked after sibling hold cleared: destroyed=%v wrap=%d surf=%d destWrapA=%d",
+				winA.destroyed, winA.surfaceWrapper, winA.surface, destWrapA)
+		}
+		if !winB.destroyed || winB.surfaceWrapper != 0 || winB.surface != 0 || destWrapB == 0 || disc != 1 {
+			t.Fatalf("winB or disconnect incomplete: destroyed=%v wrap=%d surf=%d destWrapB=%d disc=%d",
+				winB.destroyed, winB.surfaceWrapper, winB.surface, destWrapB, disc)
+		}
+	})
+}

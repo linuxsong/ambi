@@ -251,6 +251,7 @@ func (p *plat) Run(ready func()) error {
 }
 
 var _ platform.ShutdownSafety = (*plat)(nil)
+var _ platform.ShutdownCoordinator = (*plat)(nil)
 
 // MarkRenderThreadAbandoned implements platform.ShutdownSafety.
 func (p *plat) MarkRenderThreadAbandoned() {

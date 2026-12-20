@@ -14,7 +14,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"unsafe"
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
@@ -424,7 +423,7 @@ func registerUNDelegateClass() {
 							opts = presentationOptions(platform.NotificationPresentationDefault, !hasSound)
 						}
 					}
-					invokeObjCBlockUint64(handler, opts)
+					invokeForeignBlock(uintptr(handler), uintptr(opts))
 				})
 			},
 		},
@@ -462,32 +461,11 @@ func registerUNDelegateClass() {
 							}
 						})
 					}
-					invokeObjCBlockVoid(handler)
+					invokeForeignBlock(uintptr(handler))
 				})
 			},
 		},
 	})
-}
-
-func objcBlockInvokePtr(block objc.ID) uintptr {
-	if block == 0 || memcpyFn == nil {
-		return 0
-	}
-	var invoke uintptr
-	memcpyFn(unsafe.Pointer(&invoke), uintptr(block)+2*unsafe.Sizeof(uintptr(0)), unsafe.Sizeof(invoke))
-	return invoke
-}
-
-func invokeObjCBlockVoid(block objc.ID) {
-	if invoke := objcBlockInvokePtr(block); invoke != 0 {
-		_, _, _ = purego.SyscallN(invoke, uintptr(block))
-	}
-}
-
-func invokeObjCBlockUint64(block objc.ID, arg uint64) {
-	if invoke := objcBlockInvokePtr(block); invoke != 0 {
-		_, _, _ = purego.SyscallN(invoke, uintptr(block), uintptr(arg))
-	}
 }
 
 func mapUNAuthStatus(raw int64) platform.PermissionStatus {

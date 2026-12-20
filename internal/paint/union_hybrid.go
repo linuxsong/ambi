@@ -31,10 +31,14 @@ const (
 
 var unionGrids = sync.Pool{New: func() any { return new(unionGrid) }}
 
-func releaseUnionGrid(g *unionGrid) {
-	if g != nil && cap(g.edges) <= maxPooledGridEdges &&
+func canPoolUnionGrid(g *unionGrid) bool {
+	return g != nil && cap(g.edges) <= maxPooledGridEdges &&
 		cap(g.gridEdge) <= maxPooledGridLinks && cap(g.gridNext) <= maxPooledGridLinks &&
-		cap(g.colEvs) <= maxPooledGridLinks && cap(g.colNext) <= maxPooledGridLinks {
+		cap(g.colEvs) <= maxPooledGridLinks && cap(g.colNext) <= maxPooledGridLinks
+}
+
+func releaseUnionGrid(g *unionGrid) {
+	if canPoolUnionGrid(g) {
 		unionGrids.Put(g)
 	}
 }
@@ -168,9 +172,27 @@ type unionGrid struct {
 }
 
 func (g *unionGrid) bytes() int {
-	return len(g.edges)*48 +
-		(len(g.gridHeads)+len(g.gridNext)+len(g.gridEdge)+len(g.colHeads)+len(g.colNext)+len(g.tileBase))*4 +
-		len(g.colEvs)*16
+	return cap(g.edges)*48 +
+		(cap(g.gridHeads)+cap(g.gridNext)+cap(g.gridEdge)+cap(g.colHeads)+cap(g.colNext)+cap(g.tileBase))*4 +
+		cap(g.colEvs)*16
+}
+
+// clipEdgeXToYBand returns the horizontal span [segMinX, segMaxX] of upward
+// edge a->b (a.Y <= b.Y) clipped to the vertical band [oy, rMaxY].
+func clipEdgeXToYBand(a, b Pt, oy, rMaxY float64) (float64, float64) {
+	x0, x1 := a.X, b.X
+	if a.Y < b.Y {
+		if a.Y < oy {
+			x0 = interpClamped(a.Y, a.X, b.Y, b.X, oy)
+		}
+		if b.Y > rMaxY {
+			x1 = interpClamped(a.Y, a.X, b.Y, b.X, rMaxY)
+		}
+	}
+	if x0 > x1 {
+		return x1, x0
+	}
+	return x0, x1
 }
 
 func reserveGridSlice[T any](s *[]T, need, poolCap int) {
@@ -197,15 +219,15 @@ func estimateGridPolyCounts(poly []Pt, ox, oy, rMaxX, rMaxY float64, cols, rows 
 		if a.Y > b.Y {
 			a, b = b, a
 		}
-		minX, maxX := a.X, b.X
-		if minX > maxX {
-			minX, maxX = maxX, minX
-		}
-		if b.Y <= oy || a.Y >= rMaxY || minX >= rMaxX || maxX <= ox {
+		if b.Y <= oy || a.Y >= rMaxY {
 			continue
 		}
-		tc0 := clampInt(math.Ceil((minX-ox)/TileSize), 0, cols)
-		tc1 := clampInt(math.Floor((maxX-ox)/TileSize), -1, cols-1)
+		segMinX, segMaxX := clipEdgeXToYBand(a, b, oy, rMaxY)
+		if segMinX >= rMaxX || segMaxX <= ox {
+			continue
+		}
+		tc0 := clampInt(math.Ceil((segMinX-ox)/TileSize), 0, cols)
+		tc1 := clampInt(math.Floor((segMaxX-ox)/TileSize), -1, cols-1)
 		if tc1 >= tc0 {
 			nColEvs = min(maxPreallocGridLinks, nColEvs+(tc1-tc0+1))
 		}
@@ -213,10 +235,10 @@ func estimateGridPolyCounts(poly []Pt, ox, oy, rMaxX, rMaxY float64, cols, rows 
 			continue
 		}
 		nEdges++
-		tr0 := clampInt(math.Floor((a.Y-oy)/TileSize), 0, rows-1)
-		tr1 := clampInt(math.Ceil((b.Y-oy)/TileSize)-1, 0, rows-1)
-		lc0 := clampInt(math.Floor((minX-ox)/TileSize), 0, cols-1)
-		lc1 := clampInt(math.Ceil((maxX-ox)/TileSize)-1, 0, cols-1)
+		tr0 := clampInt(math.Floor((max(a.Y, oy)-oy)/TileSize), 0, rows-1)
+		tr1 := clampInt(math.Ceil((min(b.Y, rMaxY)-oy)/TileSize)-1, 0, rows-1)
+		lc0 := clampInt(math.Floor((segMinX-ox)/TileSize), 0, cols-1)
+		lc1 := clampInt(math.Ceil((segMaxX-ox)/TileSize)-1, 0, cols-1)
 		span := max(0, tr1-tr0) + max(0, lc1-lc0) + 1
 		nLinks = min(maxPreallocGridLinks, nLinks+span)
 	}
@@ -318,6 +340,10 @@ func (g *unionGrid) addPolygon(poly []Pt, ox, oy, rMaxX, rMaxY float64) {
 			g.addEdgeSeamCrossings(a, b, origFromX, minX, maxX, ox, oy, rMaxY)
 		}
 		if a.Y == b.Y || b.Y <= oy || a.Y >= rMaxY || minX >= rMaxX || maxX <= ox {
+			continue
+		}
+		segMinX, segMaxX := clipEdgeXToYBand(a, b, oy, rMaxY)
+		if segMinX >= rMaxX || segMaxX <= ox {
 			continue
 		}
 		dxdy := (b.X - a.X) / (b.Y - a.Y)
@@ -558,8 +584,6 @@ type monotoneTiles struct {
 	sign       int8
 }
 
-const maxPooledMonotonePolys = 256
-
 var monotoneTilePool = sync.Pool{New: func() any { return new(monotoneTiles) }}
 
 func releaseMonotoneTiles(mt *monotoneTiles) {
@@ -569,12 +593,8 @@ func releaseMonotoneTiles(mt *monotoneTiles) {
 	mt.shape = nil
 	mt.sign = 0
 	clear(mt.polys)
+	mt.polys = nil
 	mt.inlinePoly[0] = monotonePoly{}
-	if cap(mt.polys) > maxPooledMonotonePolys {
-		mt.polys = nil
-	} else {
-		mt.polys = mt.polys[:0]
-	}
 	monotoneTilePool.Put(mt)
 }
 
@@ -589,62 +609,24 @@ func (mt *monotoneTiles) bytes() int {
 	return b
 }
 
-// classifyMonotoneSimpleFill reports whether s is a non-zero fill made solely of
-// one or more strictly X-disjoint, Y-separated X-monotone simple contours
-// sharing one winding sign (+1 CCW, -1 CW), inspected purely on the unclipped
-// shape.
-func classifyMonotoneSimpleFill(s *Shape) (int8, bool) {
-	if s == nil || s.FillRule != FillNonZero || s.Polygons() == 0 || len(s.Pts) < minSimpleFillPts {
-		return 0, false
+func eligibleMonotoneSimpleFill(s *Shape) bool {
+	return s != nil && s.FillRule == FillNonZero && s.Polygons() > 0 && len(s.Pts) >= minSimpleFillPts
+}
+
+// scanMonotoneSimpleFill is the single-source classifier shared by
+// classifyMonotoneSimpleFill and buildMonotoneTiles. When collect is false it
+// never allocates; when collect is true, rejected single-contour or
+// early-overlapping shapes still allocate 0 bytes.
+func scanMonotoneSimpleFill(s *Shape, collect bool) (globalSign int8, first monotonePoly, extra []monotonePoly, nonDeg int, ok bool) {
+	if !eligibleMonotoneSimpleFill(s) {
+		return 0, monotonePoly{}, nil, 0, false
 	}
-	var globalSign int8
 	var prevMaxX float64
 	hasPrev := false
 	for i := range s.Polygons() {
-		polySign, mp, ok := classifyPolygonMonotone(s.Polygon(i))
-		if !ok {
-			return 0, false
-		}
-		if hasPrev && mp.xMin <= prevMaxX {
-			return 0, false
-		}
-		prevMaxX = mp.xMax
-		hasPrev = true
-		if polySign != 0 {
-			if globalSign != 0 && globalSign != polySign {
-				return 0, false
-			}
-			globalSign = polySign
-		}
-	}
-	if globalSign == 0 {
-		return 0, false
-	}
-	return globalSign, true
-}
-
-// buildMonotoneTiles builds a monotoneTiles index when s satisfies the exact
-// same preconditions as classifyMonotoneSimpleFill, returning nil with zero
-// heap allocations for rejected single-contour or early-overlapping shapes.
-func buildMonotoneTiles(s *Shape) *monotoneTiles {
-	if s == nil || s.FillRule != FillNonZero || s.Polygons() == 0 || len(s.Pts) < minSimpleFillPts {
-		return nil
-	}
-	var (
-		globalSign int8
-		prevMaxX   float64
-		hasPrev    bool
-		first      monotonePoly
-		nonDeg     int
-		extra      []monotonePoly
-	)
-	for i := range s.Polygons() {
-		polySign, mp, ok := classifyPolygonMonotone(s.Polygon(i))
-		if !ok {
-			return nil
-		}
-		if hasPrev && mp.xMin <= prevMaxX {
-			return nil
+		polySign, mp, polyOK := classifyPolygonMonotone(s.Polygon(i))
+		if !polyOK || (hasPrev && mp.xMin <= prevMaxX) {
+			return 0, monotonePoly{}, nil, 0, false
 		}
 		prevMaxX = mp.xMax
 		hasPrev = true
@@ -652,21 +634,46 @@ func buildMonotoneTiles(s *Shape) *monotoneTiles {
 			continue
 		}
 		if globalSign != 0 && globalSign != polySign {
-			return nil
+			return 0, monotonePoly{}, nil, 0, false
 		}
 		globalSign = polySign
+		if !collect {
+			nonDeg++
+			continue
+		}
 		if nonDeg == 0 {
 			first = mp
-		} else {
-			if extra == nil {
-				extra = make([]monotonePoly, 0, s.Polygons())
-				extra = append(extra, first)
-			}
-			extra = append(extra, mp)
+			nonDeg = 1
+			continue
 		}
+		if extra == nil {
+			extra = make([]monotonePoly, 0, s.Polygons())
+			extra = append(extra, first)
+		}
+		extra = append(extra, mp)
 		nonDeg++
 	}
 	if globalSign == 0 || nonDeg == 0 {
+		return 0, monotonePoly{}, nil, 0, false
+	}
+	return globalSign, first, extra, nonDeg, true
+}
+
+// classifyMonotoneSimpleFill reports whether s is a non-zero fill made solely of
+// one or more strictly X-disjoint, Y-separated X-monotone simple contours
+// sharing one winding sign (+1 CCW, -1 CW), inspected purely on the unclipped
+// shape.
+func classifyMonotoneSimpleFill(s *Shape) (int8, bool) {
+	sign, _, _, _, ok := scanMonotoneSimpleFill(s, false)
+	return sign, ok
+}
+
+// buildMonotoneTiles builds a monotoneTiles index when s satisfies the exact
+// same preconditions as classifyMonotoneSimpleFill, returning nil with zero
+// heap allocations for rejected single-contour or early-overlapping shapes.
+func buildMonotoneTiles(s *Shape) *monotoneTiles {
+	sign, first, extra, nonDeg, ok := scanMonotoneSimpleFill(s, true)
+	if !ok {
 		return nil
 	}
 	mt, ok := monotoneTilePool.Get().(*monotoneTiles)
@@ -674,7 +681,7 @@ func buildMonotoneTiles(s *Shape) *monotoneTiles {
 		mt = &monotoneTiles{}
 	}
 	mt.shape = s
-	mt.sign = globalSign
+	mt.sign = sign
 	if nonDeg == 1 {
 		mt.inlinePoly[0] = first
 		mt.polys = mt.inlinePoly[:1]

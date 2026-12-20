@@ -1005,8 +1005,14 @@ func TestFillUnionHybridBoundaries(t *testing.T) {
 		t.Fatalf("grid reuse slice len mismatch: heads=%d colHeads=%d tileBase=%d want 4",
 			len(reuseGrid.gridHeads), len(reuseGrid.colHeads), len(reuseGrid.tileBase))
 	}
-	if reuseGrid.bytes() >= largeBytes {
-		t.Fatalf("grid reuse bytes did not shrink: small=%d large=%d", reuseGrid.bytes(), largeBytes)
+	// bytes() accounts by backing capacity so retained pooled buffers cannot hide memory from cache budgets.
+	if reuseGrid.bytes() != largeBytes {
+		t.Fatalf("grid reuse bytes should reflect retained capacity: got=%d want=%d", reuseGrid.bytes(), largeBytes)
+	}
+	freshSmallGrid := &unionGrid{}
+	freshSmallGrid.build(gridPoly, 0, 0, 128, 128)
+	if freshSmallGrid.bytes() >= largeBytes {
+		t.Fatalf("fresh small grid bytes should be smaller than large grid: small=%d large=%d", freshSmallGrid.bytes(), largeBytes)
 	}
 	zeroLenGrid := &unionGrid{
 		gridHeads: make([]int32, 0, 16),
@@ -1589,21 +1595,83 @@ func TestUnionGridPreallocAndReuseBoundaries(t *testing.T) {
 		t.Fatalf("expected linksClamped == maxPreallocGridLinks (%d), got %d", maxPreallocGridLinks, linksClamped)
 	}
 
-	// 5. Empty/nil shape resets existing slices without retaining old lengths.
+	// 5. Adversarial slanted edges outside the clipped vertical band [0, 1] x [0, 8192]:
+	// (-1000, -100) -> (10000, 1) sits at x in [9891, 10000] > 8192 inside y in [0, 1],
+	// so clipped estimation must yield 0 edges, 0 links, 0 colEvs and tiny bounded allocation.
+	advShape := &Shape{}
+	for range 4096 {
+		advShape.add(Pt{-1000, -100}, Pt{10000, 1}, Pt{10000, 2})
+	}
+	const advW, advH = 8192, 1
+	advCols, advRows := ceilDiv(advW), ceilDiv(advH)
+	if ae, al, ac := estimateGridCounts(advShape, 0, 0, advW, advH, advCols, advRows); ae != 0 || al != 0 || ac != 0 {
+		t.Fatalf("adversarial out-of-band slanted triangles overestimated: edges=%d links=%d colEvs=%d, want (0,0,0)", ae, al, ac)
+	}
+	var advGrid unionGrid
+	advAllocs := testing.AllocsPerRun(1, func() {
+		advGrid = unionGrid{}
+		advGrid.build(advShape, 0, 0, advW, advH)
+	})
+	wantAdvHeaderBytes := advCols * advRows * 3 * 4
+	if cap(advGrid.edges) != 0 || cap(advGrid.gridEdge) != 0 || cap(advGrid.gridNext) != 0 ||
+		cap(advGrid.colEvs) != 0 || cap(advGrid.colNext) != 0 {
+		t.Fatalf("adversarial build allocated data buffers: edges=%d links=%d colEvs=%d",
+			cap(advGrid.edges), cap(advGrid.gridEdge), cap(advGrid.colEvs))
+	}
+	if advGrid.bytes() != wantAdvHeaderBytes || advAllocs > 4 {
+		t.Fatalf("adversarial build exceeded header-only budget: bytes=%d(want %d) allocs=%.0f",
+			advGrid.bytes(), wantAdvHeaderBytes, advAllocs)
+	}
+	// Verify Coverage on adversarial triangles matches exact empty mask (all 0).
+	advCov := Coverage(advShape, image.Rect(0, 0, advW, advH))
+	if !blank(advCov.Pix) {
+		t.Fatal("adversarial out-of-band triangles produced non-zero coverage")
+	}
+
+	// 6. Empty/nil shape resets existing lengths while bytes() still reports retained capacity.
 	g.build(nil, 0, 0, 128, 128)
 	if len(g.edges) != 0 || len(g.gridEdge) != 0 || len(g.gridNext) != 0 || len(g.colEvs) != 0 || len(g.colNext) != 0 {
 		t.Fatalf("nil build did not reset lengths: edges=%d links=%d colEvs=%d", len(g.edges), len(g.gridEdge), len(g.colEvs))
+	}
+	wantRetainedBytes := cap(g.edges)*48 +
+		(cap(g.gridHeads)+cap(g.gridNext)+cap(g.gridEdge)+cap(g.colHeads)+cap(g.colNext)+cap(g.tileBase))*4 +
+		cap(g.colEvs)*16
+	if g.bytes() != wantRetainedBytes || g.bytes() <= 0 {
+		t.Fatalf("bytes() should account by cap even when len==0: got=%d want=%d", g.bytes(), wantRetainedBytes)
 	}
 	g.build(bad, 0, 0, 256, 128)
 	if len(g.edges) != 0 || len(g.colEvs) == 0 {
 		t.Fatalf("non-finite/horizontal build unexpected: edges=%d colEvs=%d", len(g.edges), len(g.colEvs))
 	}
 
-	// 6. releaseUnionGrid guards every paired slice (including gridNext and colNext).
-	for _, over := range []*unionGrid{
-		{gridNext: make([]int32, 0, maxPooledGridLinks+1)},
-		{colNext: make([]int32, 0, maxPooledGridLinks+1)},
-	} {
-		releaseUnionGrid(over)
+	// 7. canPoolUnionGrid explicitly verifies cap and cap+1 on every paired slice.
+	poolCases := []struct {
+		name string
+		g    *unionGrid
+		want bool
+	}{
+		{name: "nil", g: nil, want: false},
+		{
+			name: "all_at_cap",
+			g: &unionGrid{
+				edges:    make([]unionHybridEdge, 0, maxPooledGridEdges),
+				gridEdge: make([]int32, 0, maxPooledGridLinks),
+				gridNext: make([]int32, 0, maxPooledGridLinks),
+				colEvs:   make([]unionLeftEvent, 0, maxPooledGridLinks),
+				colNext:  make([]int32, 0, maxPooledGridLinks),
+			},
+			want: true,
+		},
+		{name: "edges_over", g: &unionGrid{edges: make([]unionHybridEdge, 0, maxPooledGridEdges+1)}, want: false},
+		{name: "gridEdge_over", g: &unionGrid{gridEdge: make([]int32, 0, maxPooledGridLinks+1)}, want: false},
+		{name: "gridNext_over", g: &unionGrid{gridNext: make([]int32, 0, maxPooledGridLinks+1)}, want: false},
+		{name: "colEvs_over", g: &unionGrid{colEvs: make([]unionLeftEvent, 0, maxPooledGridLinks+1)}, want: false},
+		{name: "colNext_over", g: &unionGrid{colNext: make([]int32, 0, maxPooledGridLinks+1)}, want: false},
+	}
+	for _, tc := range poolCases {
+		if got := canPoolUnionGrid(tc.g); got != tc.want {
+			t.Fatalf("canPoolUnionGrid(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+		releaseUnionGrid(tc.g)
 	}
 }

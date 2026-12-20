@@ -293,6 +293,12 @@ func (t *Tiles) HasGeometry() bool {
 	return t != nil && (t.grid != nil || t.monotone != nil || t.shape != nil)
 }
 
+// UsesMonotoneFill reports whether t currently retains an X-monotone direct
+// fill index (without a unionGrid).
+func (t *Tiles) UsesMonotoneFill() bool {
+	return t != nil && t.monotone != nil
+}
+
 // PixelBytes returns the memory held by the tile skeleton and finished coverage
 // masks, excluding regenerable geometry indices.
 func (t *Tiles) PixelBytes() int {
@@ -303,7 +309,7 @@ func (t *Tiles) PixelBytes() int {
 }
 
 // GeometryBytes returns the bytes currently occupied by regenerable geometry
-// indices (unionGrid or Shape/boxes).
+// indices (unionGrid, monotoneTiles, or Shape/boxes).
 func (t *Tiles) GeometryBytes() int {
 	if !t.HasGeometry() {
 		return 0
@@ -312,8 +318,8 @@ func (t *Tiles) GeometryBytes() int {
 }
 
 // ReleaseGeometry drops regenerable geometry indices (returning any pooled
-// unionGrid) while keeping all finished tile masks and todo state intact.
-// It returns true if geometry was released.
+// unionGrid or monotoneTiles) while keeping all finished tile masks and todo
+// state intact. It returns true if geometry was released.
 func (t *Tiles) ReleaseGeometry() bool {
 	if !t.HasGeometry() {
 		return false

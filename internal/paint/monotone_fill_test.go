@@ -486,17 +486,17 @@ func TestTilesMonotoneDirectPathParityAndZeroUnionGrid(t *testing.T) {
 	ccwLarge := makeShapeFromPolys(FillNonZero, buildMonotoneAreaPoly(1400, -25.125, 0.25, 175.625, true, 1.25))
 
 	// 3. Slanted single-segment bottom baseline spanning 6 tile columns (clips both left & right seams).
-	slantedTop := make([]Pt, 0, 128)
+	slantedPoly := make([]Pt, 0, 128)
 	for i := range 126 {
 		x := 10.25 + float64(i)*3.0
 		y := 30.0 + 18.0*math.Sin(float64(i)*0.27)
-		slantedTop = append(slantedTop, Pt{X: x, Y: y})
+		slantedPoly = append(slantedPoly, Pt{X: x, Y: y})
 	}
-	slantedBot := append(slantedTop,
-		Pt{X: slantedTop[len(slantedTop)-1].X, Y: 185.75},
-		Pt{X: slantedTop[0].X, Y: 112.25},
+	slantedPoly = append(slantedPoly,
+		Pt{X: slantedPoly[len(slantedPoly)-1].X, Y: 185.75},
+		Pt{X: slantedPoly[0].X, Y: 112.25},
 	)
-	slantedShape := makeShapeFromPolys(FillNonZero, slantedBot)
+	slantedShape := makeShapeFromPolys(FillNonZero, slantedPoly)
 
 	// 4. Step-area with vertical risers landing directly on tile seams x=64, x=128, x=192
 	// on BOTH forward and backward chains.
@@ -850,7 +850,7 @@ func TestTilesMonotoneParallelZeroGrowthAndBudgetGuards(t *testing.T) {
 	}
 	tlDenseCol.Discard()
 
-	// 6. releaseMonotoneTiles pool retention boundary: cap (256) vs cap+1 (257) and nil safety.
+	// 6. releaseMonotoneTiles nil safety and state clearing for both inline and heap contours.
 	releaseMonotoneTiles(nil)
 	makeMulti := func(nPolys int) *Shape {
 		shM := &Shape{FillRule: FillNonZero}
@@ -860,18 +860,19 @@ func TestTilesMonotoneParallelZeroGrowthAndBudgetGuards(t *testing.T) {
 		}
 		return shM
 	}
-	for _, nPolys := range []int{maxPooledMonotonePolys, maxPooledMonotonePolys + 1} {
+	for _, nPolys := range []int{1, 20} {
 		shM := makeMulti(nPolys)
+		if len(shM.Pts) < minSimpleFillPts {
+			shM = makeShapeFromPolys(FillNonZero, buildMonotoneAreaPoly(80, 10, 2.0, 90.0, false, 1.0))
+		}
 		mt := buildMonotoneTiles(shM)
-		if mt == nil || len(mt.polys) != nPolys || mt.bytes() <= 0 {
+		if mt == nil || mt.bytes() <= 0 {
 			t.Fatalf("nPolys=%d unexpected monotoneTiles: mt=%v", nPolys, mt)
 		}
 		releaseMonotoneTiles(mt)
-		if mt.shape != nil || len(mt.polys) != 0 {
-			t.Fatalf("nPolys=%d releaseMonotoneTiles left retained state", nPolys)
-		}
-		if nPolys > maxPooledMonotonePolys && cap(mt.polys) != 0 {
-			t.Fatalf("nPolys=%d (> cap %d) should drop oversized polys slice", nPolys, maxPooledMonotonePolys)
+		if mt.shape != nil || mt.polys != nil || mt.sign != 0 {
+			t.Fatalf("nPolys=%d releaseMonotoneTiles left retained state: shape=%v polys=%v sign=%d",
+				nPolys, mt.shape != nil, mt.polys != nil, mt.sign)
 		}
 	}
 	var nilMT *monotoneTiles

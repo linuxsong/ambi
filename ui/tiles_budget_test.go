@@ -115,22 +115,25 @@ func TestPathCacheGridBudgetCapAndOverBudgetEviction(t *testing.T) {
 		}
 	}()
 
-	probe := paint.NewTiles(s, r)
-	oneGridBytes := probe.GeometryBytes()
-	probe.Discard()
-	if oneGridBytes <= 0 {
-		t.Fatal("invalid probe GeometryBytes")
-	}
-	capEntries := pathCacheGridBudget / oneGridBytes
-	if capEntries < 2 {
-		t.Fatalf("expected at least 2 entries to fit in grid budget (%d / %d)", pathCacheGridBudget, oneGridBytes)
-	}
-
-	for i := range capEntries {
+	var tlExtra *paint.Tiles
+	for {
 		tl := paint.NewTiles(s, r)
+		gb := tl.GeometryBytes()
+		if gb <= 0 {
+			tl.Discard()
+			t.Fatal("invalid Tiles GeometryBytes")
+		}
 		kept = append(kept, tl)
-		c.put(&pathEntry{key: uint64(i + 1), tiles: tl})
+		if c.gridBytes+gb > pathCacheGridBudget {
+			tlExtra = tl
+			break
+		}
+		c.put(&pathEntry{key: uint64(len(kept)), tiles: tl})
 		c.endFrame()
+	}
+	capEntries := len(kept) - 1
+	if capEntries < 2 {
+		t.Fatalf("expected at least 2 entries to fit in grid budget, got %d", capEntries)
 	}
 	if c.gridBytes > pathCacheGridBudget || c.gridReleases != 0 {
 		t.Fatalf("within cap (%d entries, %d/%d bytes): unexpected releases=%d",
@@ -141,8 +144,6 @@ func TestPathCacheGridBudgetCapAndOverBudgetEviction(t *testing.T) {
 	// Current-frame entries (used == c.frame), including hot-touched entry #1,
 	// stay protected against active-frame thrashing; the oldest off-screen cold
 	// entry (#2, used != c.frame) must be released at endFrame.
-	tlExtra := paint.NewTiles(s, r)
-	kept = append(kept, tlExtra)
 	c.put(&pathEntry{key: uint64(capEntries + 1), tiles: tlExtra})
 	if c.get(1) == nil {
 		t.Fatal("expected entry #1 present")
@@ -526,11 +527,41 @@ func TestPathCacheGridActiveScrollNoThrashAndColdEviction(t *testing.T) {
 	}
 
 	// Step 3: Take the first half off-screen while total GridBytes > 32 MiB.
-	// Off-screen cold entries must be evicted immediately down to <= 32 MiB.
+	// Off-screen cold entries must be evicted immediately down to <= 32 MiB while
+	// every active on-screen entry keeps its geometry intact.
 	update(h, v, func() { showFirstHalf = false })
 	stEvict := uibridge.WindowPathCacheStats(h)
 	if stEvict.GridReleases == 0 || stEvict.GridBytes > pathCacheGridBudget {
 		t.Fatalf("off-screen cold entries should be reclaimed to <= %d: %+v", pathCacheGridBudget, stEvict)
+	}
+	var activeCount, activeAlive, offscreenCount, offscreenReleased int
+	h.do(func() {
+		pc := h.w.paths
+		lastFrame := pc.frame - 1
+		for _, e := range pc.entries {
+			if e.tiles == nil {
+				continue
+			}
+			if e.used == lastFrame {
+				activeCount++
+				if e.tiles.HasGeometry() {
+					activeAlive++
+				}
+			} else {
+				offscreenCount++
+				if !e.tiles.HasGeometry() {
+					offscreenReleased++
+				}
+			}
+		}
+	})
+	if activeCount != nPaths/2 || activeAlive != activeCount {
+		t.Fatalf("active on-screen geometries must all survive mixed eviction: active=%d alive=%d",
+			activeCount, activeAlive)
+	}
+	if offscreenCount != nPaths/2 || offscreenReleased == 0 {
+		t.Fatalf("off-screen cold geometries must be evicted over budget: offscreen=%d released=%d",
+			offscreenCount, offscreenReleased)
 	}
 
 	// Step 4: Stop scrolling and redraw on-screen entries for pathCacheGridMaxIdle frames.
@@ -586,11 +617,27 @@ func TestPathCacheMonotoneAreaNoUnionGridBudget(t *testing.T) {
 	if st0.TileRasters == 0 || st0.GradientRasters != 0 {
 		t.Fatalf("expected 2-stop gradient area to use tiled masks: %+v", st0)
 	}
-	// Monotone direct index holds only the flattened Shape (~160 KiB), never a multi-MiB unionGrid.
+	// Directly inspect cached *paint.Tiles in h.w.paths to verify the entry actually
+	// uses the monotone direct index (never a unionGrid) alongside compact GridBytes.
 	const maxMonotoneGeomBytes = 512 << 10
 	if st0.GridBytes == 0 || st0.GridBytes > maxMonotoneGeomBytes {
 		t.Fatalf("expected compact monotone GridBytes in (0, %d], got %d (%+v)",
 			maxMonotoneGeomBytes, st0.GridBytes, st0)
+	}
+	var tileEntries, monotoneEntries int
+	h.do(func() {
+		for _, e := range h.w.paths.entries {
+			if e.tiles != nil {
+				tileEntries++
+				if e.tiles.UsesMonotoneFill() {
+					monotoneEntries++
+				}
+			}
+		}
+	})
+	if tileEntries != 1 || monotoneEntries != 1 {
+		t.Fatalf("expected 1 cached monotone Tiles entry, got tileEntries=%d monotoneEntries=%d",
+			tileEntries, monotoneEntries)
 	}
 
 	// Scroll across several steps and verify 0 unexpected releases/rebuilds.

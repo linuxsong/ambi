@@ -306,6 +306,9 @@ func (f family) add(r *faceRec) family {
 // path is non-empty. Anonymous memory faces (path == "") stay isolated so
 // distinct test/in-memory buffers never collide.
 func (fs *FontSystem) register(r *faceRec) *faceRec {
+	if fs.closed || r == nil {
+		return r
+	}
 	// Dynamic CoreText fallbacks arrive without an OpenType descriptor
 	// (no width class). Their weight is the query, not the selected face.
 	var requested Weight
@@ -802,6 +805,9 @@ func (fs *FontSystem) hasRune(rec *faceRec, r rune) bool {
 // character map cannot be read alone. Loaded faces answer through
 // NominalGlyph, which caches lookups.
 func (fs *FontSystem) mapsRune(rec *faceRec, r rune) bool {
+	if fs.closed || rec == nil {
+		return false
+	}
 	if !rec.loaded {
 		if cm := fs.coverage(rec); cm != nil {
 			_, ok := cm.Lookup(r)
@@ -822,6 +828,9 @@ func (fs *FontSystem) mapsRune(rec *faceRec, r rune) bool {
 // fs.mu; anonymous in-memory faces (path == "") stay per-faceRec. Nil means
 // the map could not be read alone and the face must be loaded instead.
 func (fs *FontSystem) coverage(rec *faceRec) font.Cmap {
+	if fs.closed || rec == nil {
+		return nil
+	}
 	if rec.cmap != nil {
 		return rec.cmap.cm
 	}
@@ -1086,6 +1095,9 @@ func (fs *FontSystem) chain(k chainKey) *chain {
 	hasGeneric := false
 	firstGeneric := ""
 	for _, name := range names {
+		if fs.closed {
+			return &chain{key: k}
+		}
 		switch name {
 		case FontSansSerif, FontSystemUI:
 			hasGeneric = true
@@ -1099,6 +1111,9 @@ func (fs *FontSystem) chain(k chainKey) *chain {
 				firstGeneric = name
 			}
 			fs.ensureSerif()
+			if fs.closed {
+				return &chain{key: k}
+			}
 			appendFace(fs.matchFamilyFaces(fs.familyFaces(fs.serif, fs.serifI), w, italic))
 		case FontMonospace:
 			hasGeneric = true
@@ -1113,13 +1128,22 @@ func (fs *FontSystem) chain(k chainKey) *chain {
 				continue
 			}
 			if faces := fs.resolveSystemFamily(name); len(faces) > 0 {
+				if fs.closed {
+					return &chain{key: k}
+				}
 				appendFace(fs.matchFamilyFaces(faces, w, italic))
 			}
 		}
 	}
+	if fs.closed {
+		return &chain{key: k}
+	}
 	// Only explicitly requested application families shadow system
 	// fallbacks. Never remove faces from the shared family slices.
 	appendFallback := func(f family, wantItalic bool) {
+		if fs.closed {
+			return
+		}
 		if len(shadowed) > 0 {
 			f = slices.DeleteFunc(slices.Clone(f), func(r *faceRec) bool {
 				return slices.Contains(shadowed, familyKey(r.family))
@@ -1135,12 +1159,18 @@ func (fs *FontSystem) chain(k chainKey) *chain {
 		appendFallback(fs.cjkI[han], true)
 		appendFallback(fs.koreanI, true)
 		for _, f := range fs.scriptsI {
+			if fs.closed {
+				return &chain{key: k}
+			}
 			appendFallback(f, true)
 		}
 	} else {
 		appendFallback(fs.cjk[han], false)
 		appendFallback(fs.korean, false)
 		for _, f := range fs.scripts {
+			if fs.closed {
+				return &chain{key: k}
+			}
 			appendFallback(f, false)
 		}
 	}
@@ -1150,12 +1180,18 @@ func (fs *FontSystem) chain(k chainKey) *chain {
 	} else {
 		appendFallback(fs.symbols, false)
 	}
+	if fs.closed {
+		return &chain{key: k}
+	}
 
 	c.fallbackAt = len(c.faces)
 	if firstGeneric == FontMonospace {
 		appendFace(fs.matchFamilyFaces(fs.familyFaces(fs.goMono, fs.goMonoI), w, italic))
 	} else {
 		appendFace(fs.matchFamilyFaces(fs.familyFaces(fs.goSans, fs.goSansI), w, italic))
+	}
+	if fs.closed {
+		return &chain{key: k}
 	}
 
 	if c.primary == nil {
@@ -1198,7 +1234,7 @@ func containsFace(fs []*faceRec, r *faceRec) bool {
 }
 
 func (fs *FontSystem) obliqueTwin(r *faceRec) *faceRec {
-	if r == nil || r.oblique || r.italic || r.color != NoColor {
+	if fs.closed || r == nil || r.oblique || r.italic || r.color != NoColor {
 		return r
 	}
 	if r.obliqueTwin != nil {
@@ -1219,7 +1255,7 @@ func (fs *FontSystem) obliqueTwin(r *faceRec) *faceRec {
 }
 
 func (fs *FontSystem) boldTwin(r *faceRec) *faceRec {
-	if r == nil || r.syntheticBold || r.color != NoColor {
+	if fs.closed || r == nil || r.syntheticBold || r.color != NoColor {
 		return r
 	}
 	if r.boldTwin != nil {

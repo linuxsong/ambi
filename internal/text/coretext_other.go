@@ -48,10 +48,6 @@ func (*ctReleaseRefs) rasterize(font.GID, float64, float64, float64, int, int, b
 	return nil
 }
 
-func (*ctReleaseRefs) rasterizeColor(font.GID, float64, float64, float64, int, int) *image.RGBA {
-	return nil
-}
-
 func (*ctRasterRefs) add(*ctReleaseRefs) bool { return false }
 
 func (*ctRasterRefs) releaseAll() {}

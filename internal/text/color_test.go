@@ -61,12 +61,10 @@ func TestDecodePNGFailures(t *testing.T) {
 	}
 }
 
-func TestSBIXShapeAndColorGlyphUseSameStrike(t *testing.T) {
-	// Place the same 24px bitmap at x=-4 in two strikes. Its ink spans
-	// twice as many ems in the smaller strike.
+func buildTestSBIXFont(t *testing.T) ([]byte, uint32, string) {
+	t.Helper()
 	const gid = 36
 	const sun = '☀' // Color faces are skipped for non-emoji text.
-	const sample = string(sun)
 	tabs := unpackSFNTTables(t, goregular.TTF)
 	tabs["name"] = buildNameTable("BitmapTest", "BitmapTest", "Regular")
 	tabs["cmap"] = buildFormat4CmapNoSpace(sun, gid)
@@ -95,9 +93,16 @@ func TestSBIXShapeAndColorGlyphUseSameStrike(t *testing.T) {
 		sbix = append(sbix, strike...)
 	}
 	tabs["sbix"] = sbix
+	return buildTestSFNT(tabs), gid, string(sun)
+}
+
+func TestSBIXShapeAndColorGlyphUseSameStrike(t *testing.T) {
+	// Place the same 24px bitmap at x=-4 in two strikes. Its ink spans
+	// twice as many ems in the smaller strike.
+	fontBytes, gid, sample := buildTestSBIXFont(t)
 	fs := newGoFS(t)
 	defer fs.Close()
-	if _, err := fs.RegisterFont(buildTestSFNT(tabs)); err != nil {
+	if _, err := fs.RegisterFont(fontBytes); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ size, strike float32 }{{16, 16}, {16.25, 32}, {12.5, 16}} {
@@ -180,12 +185,25 @@ func TestColorEmoji(t *testing.T) {
 }
 
 func TestColorGlyphNonFiniteAndBounds(t *testing.T) {
+	fontBytes, gid, sample := buildTestSBIXFont(t)
 	fs := newGoFS(t)
 	defer fs.Close()
+	if _, err := fs.RegisterFont(fontBytes); err != nil {
+		t.Fatal(err)
+	}
+	p := fs.LayoutRuns(sample, []Run{{End: len(sample), Size: 16}}, Style{Family: "BitmapTest", Size: 16}, LayoutOptions{})
+	face := p.Lines[0].Glyphs[0].Face
+	if fs.ColorFormat(face) != ColorBitmap || p.Lines[0].Glyphs[0].ID != gid {
+		t.Fatalf("expected ColorBitmap face for glyph %d, got face=%d format=%v id=%d",
+			gid, face, fs.ColorFormat(face), p.Lines[0].Glyphs[0].ID)
+	}
+	if cg, ok := fs.ColorGlyph(face, gid, 16); !ok || cg.Image == nil {
+		t.Fatalf("ColorGlyph failed for valid ColorBitmap size 16: ok=%v img=%v", ok, cg.Image)
+	}
 	for _, bad := range []float32{
 		0, -1, float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1)), maxFontSize + 1,
 	} {
-		if _, ok := fs.ColorGlyph(1, 1, bad); ok {
+		if _, ok := fs.ColorGlyph(face, gid, bad); ok {
 			t.Fatalf("ColorGlyph accepted invalid size %v", bad)
 		}
 	}

@@ -1306,21 +1306,29 @@ func ctPreferredLanguages() []string {
 // main bundle (an English-only bundle gives "en_CN" to a Chinese user),
 // so packaged and unpackaged apps agree; CFLocaleCopyCurrent is the
 // fallback when the preference is not set.
+func cfPrefString(keyName string) string {
+	key := cfStringFrom(keyName)
+	if key == 0 {
+		return ""
+	}
+	defer releaseCF(key)
+	v := cfPreferencesCopyAppValue(key, cfPreferencesCurrentApplication)
+	if v == 0 {
+		return ""
+	}
+	defer releaseCF(v)
+	if cfGetTypeID(v) != cfStringGetTypeID() {
+		return ""
+	}
+	return cfStringBorrowed(v)
+}
+
 func ctRegionalFormat() string {
 	if !coreTextAvailable() {
 		return ""
 	}
-	key := cfStringFrom("AppleLocale")
-	if key != 0 {
-		defer releaseCF(key)
-		if v := cfPreferencesCopyAppValue(key, cfPreferencesCurrentApplication); v != 0 {
-			defer releaseCF(v)
-			if cfGetTypeID(v) == cfStringGetTypeID() {
-				if s := cfStringBorrowed(v); s != "" {
-					return s
-				}
-			}
-		}
+	if s := cfPrefString("AppleLocale"); s != "" {
+		return s
 	}
 	l := cfLocaleCopyCurrent()
 	if l == 0 {

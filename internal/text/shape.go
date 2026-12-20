@@ -160,7 +160,11 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 	if fs.closed {
 		return nil
 	}
-	sh := &shaped{src: s, primary: fs.instance(ch.primary, baseLogical), size: float64(normSize(st.Size)), base: uint32(len(styles))}
+	primary := fs.instance(ch.primary, baseLogical)
+	if fs.closed {
+		return nil
+	}
+	sh := &shaped{src: s, primary: primary, size: float64(normSize(st.Size)), base: uint32(len(styles))}
 	sh.runes = make([]rune, 0, len(s))
 	sh.byteOff = make([]int, 0, len(s)+1)
 	for i, r := range s {

@@ -1827,6 +1827,9 @@ func TestCoreTextZeroHandleSafetyAndParseFailureClose(t *testing.T) {
 	// A font accepted by CoreText with a corrupt glyf/hmtx or unreadable path
 	// after creating r.ct must close r.ct on fs.parse failure.
 	fs := newCTFS(t)
+	defer fs.Close()
+	// CoreText faces load lazily; shape a run so at least one file-backed face is attached.
+	_ = fs.Layout("Hello", Style{Size: 16}, LayoutOptions{})
 	var sample *faceRec
 	for _, r := range fs.faces {
 		if r.ct != nil && r.path != "" && !strings.HasPrefix(r.path, "go:") {
@@ -1835,7 +1838,7 @@ func TestCoreTextZeroHandleSafetyAndParseFailureClose(t *testing.T) {
 		}
 	}
 	if sample == nil {
-		t.Skip("no CoreText file-backed face found")
+		t.Fatal("no CoreText file-backed face found")
 	}
 	// Inject a failing cached parse entry for a cloned recKey so load opens r.ct
 	// then immediately fails in fs.parse.

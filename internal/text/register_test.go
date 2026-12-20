@@ -163,6 +163,66 @@ func TestFontSystemCloseDuringUnlockedIO(t *testing.T) {
 		}
 	})
 
+	// Case 1b: Close while chain() is unlocked inside readSourceLocked across
+	// FontSerif, system family resolution, and bold fallback paths.
+	for _, tc := range []struct {
+		name   string
+		family string
+		weight Weight
+	}{
+		{"chainSerif", FormatFamilies(name, FontSerif), WeightRegular},
+		{"chainSystemFamily", FormatFamilies(name, "ProbeMissingSysFamily"), WeightRegular},
+		{"chainBoldFallback", FormatFamilies(name, FontSansSerif), WeightBold},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bfs := &barrierFS{
+				base:    fstest.MapFS{"chain.ttf": &fstest.MapFile{Data: data, ModTime: time.Unix(10, 0)}},
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			fs, err := NewFontSystem(Options{System: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var lookupCalls atomic.Int32
+			fs.mu.Lock()
+			fs.lookupSysFamily = func(string) ([]sysFontCandidate, bool) {
+				lookupCalls.Add(1)
+				return nil, true
+			}
+			serifBefore := fs.serifDiscovered
+			fs.mu.Unlock()
+			if _, err := fs.RegisterFontFS(bfs, "chain.ttf"); err != nil {
+				t.Fatal(err)
+			}
+			bfs.armed.Store(true)
+			done := make(chan *Paragraph, 1)
+			go func() {
+				done <- fs.Layout("Hello", Style{Size: 16, Family: tc.family, Weight: tc.weight}, LayoutOptions{})
+			}()
+			<-bfs.entered
+			fs.Close()
+			close(bfs.release)
+			if p := <-done; p == nil {
+				t.Fatal("Layout returned nil after concurrent Close")
+			}
+			fs.mu.Lock()
+			if fs.recs != nil || fs.chains != nil || fs.sysFamilies != nil || fs.colorTable.pages.Load() != nil {
+				fs.mu.Unlock()
+				t.Fatalf("closed FontSystem mutated or resurrected maps/tables: recs=%v chains=%v sysFamilies=%v colorTable=%v",
+					fs.recs != nil, fs.chains != nil, fs.sysFamilies != nil, fs.colorTable.pages.Load() != nil)
+			}
+			if fs.serifDiscovered != serifBefore {
+				fs.mu.Unlock()
+				t.Fatalf("ensureSerif ran after concurrent Close: before=%v after=%v", serifBefore, fs.serifDiscovered)
+			}
+			fs.mu.Unlock()
+			if n := lookupCalls.Load(); n != 0 {
+				t.Fatalf("lookupSysFamily called %d times after concurrent Close, want 0", n)
+			}
+		})
+	}
+
 	// Case 2: Close while registerAppFont is unlocked inside sameBlobLocked.
 	t.Run("sameBlobLocked", func(t *testing.T) {
 		fs := newGoFS(t)

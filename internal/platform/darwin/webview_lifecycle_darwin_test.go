@@ -4,6 +4,7 @@ package darwin
 
 import (
 	"errors"
+	"image"
 	"runtime"
 	"testing"
 	"unsafe"
@@ -47,31 +48,75 @@ func TestWebViewDestroyDetachesDelegateBeforeCancelRequests(t *testing.T) {
 	}
 	onAnyMain(t, func() {
 		a := &app{}
-		w := &window{app: a, ready: true}
+		rec := &webTestHandler{}
+		w := &window{app: a, ready: true, scale: 2, h: rec, webHosts: map[string]*webHost{}}
 		del := send(class("NSObject"), "new")
-		h := &webHost{w: w, delegate: del}
+		h := &webHost{
+			w:        w,
+			view:     1,
+			delegate: del,
+			spec:     platform.HostSpec{ID: "web", Mode: platform.HostSnapshot, Occlude: platform.Rect{W: 20, H: 10}},
+		}
+		w.webHosts["web"] = h
 		webDelegates[del] = h
 		defer delete(webDelegates, del)
 
 		var callbackCalls int
-		var delegateWasZero, routeWasRemoved bool
+		var delegateWasZero, routeWasRemoved, hostWasRemoved, serialAdvanced bool
+		var reentrantCloseErr error
+		var snapDone func()
+		var serialBefore uint64
+
 		blk := objc.NewBlock(func(objc.Block) {
 			callbackCalls++
 			delegateWasZero = h.delegate == 0
 			_, stillRouted := webDelegates[del]
 			routeWasRemoved = !stillRouted
+			_, stillInMap := w.webHosts["web"]
+			hostWasRemoved = !stillInMap
+			serialAdvanced = h.serial > serialBefore
+
+			// Even if an in-flight snapshot callback fires synchronously inside
+			// cancelRequests (including with a non-zero view check bypassed),
+			// serial invalidation must drop it without delivering HostEvent.
+			h.view = 1
+			snapDone()
+			h.view = 0
+
+			// Reentrant Close inside cancelRequests must see the host already
+			// detached and never destroy a second time.
+			reentrantCloseErr = w.HostCommand("web", platform.WebViewCommand{Kind: platform.WebViewCmdClose})
 		})
 		h.addRequest(webRequestAlert, blk)
 		blk.Release()
 
-		h.destroy()
+		// Queue an in-flight snapshot completion (dialogOpen forces async Post without WebKit).
+		h.refreshSnapshot()
+		if len(a.queue) != 1 {
+			t.Fatalf("queued snapshot callbacks = %d, want 1", len(a.queue))
+		}
+		snapDone = a.queue[0]
+		a.queue = nil
+		serialBefore = h.serial
+		// Zero synthetic non-ObjC view handle so destroy does not send stopLoading to ID 1.
+		h.view = 0
+
+		if err := w.HostCommand("web", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); err != nil {
+			t.Fatalf("HostCommand(Close) = %v", err)
+		}
 
 		if callbackCalls != 1 {
 			t.Fatalf("cancelRequests invoked completion %d times, want 1", callbackCalls)
 		}
-		if !delegateWasZero || !routeWasRemoved {
-			t.Fatalf("delegate was still attached during cancelRequests: delegateZero=%v routeRemoved=%v",
-				delegateWasZero, routeWasRemoved)
+		if !delegateWasZero || !routeWasRemoved || !hostWasRemoved || !serialAdvanced {
+			t.Fatalf("destroy ordering invariant failed: delegateZero=%v routeRemoved=%v hostRemoved=%v serialAdvanced=%v",
+				delegateWasZero, routeWasRemoved, hostWasRemoved, serialAdvanced)
+		}
+		if !errors.Is(reentrantCloseErr, platform.ErrUnsupported) {
+			t.Fatalf("reentrant Close err = %v, want ErrUnsupported", reentrantCloseErr)
+		}
+		if len(rec.events) != 0 || h.ready {
+			t.Fatalf("in-flight snapshot escaped during destroy: events=%+v ready=%v", rec.events, h.ready)
 		}
 		if len(h.requests) != 0 {
 			t.Fatalf("pending requests left after destroy: %d", len(h.requests))
@@ -164,56 +209,114 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 		}
 
 		// Capture finish closure while live (with a zero-view host so BeginHostFrame touches no ObjC),
-		// then close window before calling finish(true) and finish(false).
+		// then close window before calling finish(true) and finish(false). Both HostLive (with non-nil
+		// snapshot pixels) and HostSnapshot (ready && !composited) would emit snapshotEvent if the
+		// !w.webActive() barrier were absent.
 		a2 := &app{}
-		w2 := &window{app: a2, ready: true, webHosts: map[string]*webHost{}}
-		h2 := &webHost{
-			w:        w2,
-			view:     0,
-			spec:     platform.HostSpec{ID: "web", Mode: platform.HostLive},
-			snapshot: platform.HostImage{Region: platform.Rect{W: 10, H: 10}},
+		w2 := &window{app: a2, ready: true, scale: 2, webHosts: map[string]*webHost{}}
+		liveSpec := platform.HostSpec{ID: "live", Mode: platform.HostLive}
+		snapSpec := platform.HostSpec{ID: "snap", Mode: platform.HostSnapshot, Occlude: platform.Rect{W: 10, H: 10}}
+		hLive := &webHost{
+			w:    w2,
+			view: 0,
+			spec: liveSpec,
+			snapshot: platform.HostImage{
+				Pixels: image.NewRGBA(image.Rect(0, 0, 1, 1)),
+				Region: platform.Rect{W: 10, H: 10},
+			},
 		}
-		w2.webHosts["web"] = h2
-		finish := w2.BeginHostFrame([]platform.HostSpec{{ID: "web", Mode: platform.HostLive}})
+		hSnap := &webHost{
+			w:     w2,
+			view:  0,
+			spec:  snapSpec,
+			ready: true,
+			snapshot: platform.HostImage{
+				Pixels: image.NewRGBA(image.Rect(0, 0, 1, 1)),
+				Region: platform.Rect{W: 10, H: 10},
+			},
+		}
+		hSnap.capture = hSnap.captureRect(snapSpec)
+		w2.webHosts["live"] = hLive
+		w2.webHosts["snap"] = hSnap
+		finish := w2.BeginHostFrame([]platform.HostSpec{liveSpec, snapSpec})
 		if finish == nil {
-			t.Fatal("BeginHostFrame returned nil on live window with host")
+			t.Fatal("BeginHostFrame returned nil on live window with hosts")
 		}
-		h2.view = 1
+		hLive.view = 1
+		hSnap.view = 1
 		w2.closed = true
 		finish(true)
 		finish(false)
-		if len(a2.queue) != 0 {
-			t.Fatalf("BeginHostFrame finish posted %d callbacks after window close, want 0", len(a2.queue))
+		if len(a2.queue) != 0 || hLive.snapshot.Pixels == nil || hSnap.composited {
+			t.Fatalf("BeginHostFrame finish ran after window close: queued=%d livePixels=%v snapComposited=%v",
+				len(a2.queue), hLive.snapshot.Pixels != nil, hSnap.composited)
 		}
 
-		// 3. ClearWebsiteData entry and completion barriers + callbackDepth tracking.
+		// 2b. SyncHosts and CaptureHost liveness barriers.
+		aSync := &app{shuttingDown: true}
+		wSync := &window{app: aSync, ready: true, webHosts: map[string]*webHost{"keep": {}}}
+		wSync.SyncHosts(nil)
+		if _, ok := wSync.webHosts["keep"]; !ok {
+			t.Fatal("SyncHosts mutated webHosts while app was shutting down")
+		}
+
+		aCap := &app{shuttingDown: true}
+		wCap := &window{app: aCap, ready: true, scale: 2, webHosts: map[string]*webHost{}}
+		wCap.webHosts["web"] = &webHost{
+			w:        wCap,
+			view:     1,
+			spec:     platform.HostSpec{ID: "web", Clip: platform.Rect{W: 20, H: 20}, Rect: platform.Rect{W: 20, H: 20}},
+			requests: map[uint64]webRequest{1: {kind: webRequestAlert}},
+		}
+		var capCalls int
+		wCap.CaptureHost("web", func(img platform.HostImage) {
+			capCalls++
+			if img.Pixels != nil {
+				t.Errorf("CaptureHost returned pixels while shutting down")
+			}
+		})
+		if capCalls != 1 || len(aCap.queue) != 0 {
+			t.Fatalf("CaptureHost did not short-circuit on inactive app: calls=%d queued=%d", capCalls, len(aCap.queue))
+		}
+
+		// 3. ClearWebsiteData settles exactly once across shutdown, dead entry, and late WebKit completion.
 		a3 := &app{shuttingDown: true}
-		var called int
-		a3.ClearWebsiteData(func(error) { called++ })
-		a3.finishClearWebsiteData(func(error) { called++ })
-		if called != 0 || len(a3.queue) != 0 {
-			t.Fatalf("ClearWebsiteData ran while shuttingDown: called=%d queued=%d", called, len(a3.queue))
+		var errCalls []error
+		a3.ClearWebsiteData(func(err error) { errCalls = append(errCalls, err) })
+		if len(errCalls) != 1 || !errors.Is(errCalls[0], errWebHostClosed) || len(a3.queue) != 0 {
+			t.Fatalf("ClearWebsiteData while shuttingDown: calls=%v queued=%d", errCalls, len(a3.queue))
 		}
 		a3.shuttingDown = false
 		a3.dead.Store(true)
-		a3.ClearWebsiteData(func(error) { called++ })
-		a3.finishClearWebsiteData(func(error) { called++ })
-		if called != 0 || len(a3.queue) != 0 {
-			t.Fatalf("ClearWebsiteData ran while dead: called=%d queued=%d", called, len(a3.queue))
+		a3.ClearWebsiteData(func(err error) { errCalls = append(errCalls, err) })
+		if len(errCalls) != 2 || !errors.Is(errCalls[1], errWebHostClosed) || len(a3.queue) != 0 {
+			t.Fatalf("ClearWebsiteData while dead: calls=%v queued=%d", errCalls, len(a3.queue))
+		}
+
+		// In-flight ClearWebsiteData settled by shutdown must not fire a second time when WebKit finishes late.
+		aInFlight := &app{}
+		var inFlightErrs []error
+		reqInFlight := aInFlight.startWebDataClear(func(err error) { inFlightErrs = append(inFlightErrs, err) })
+		aInFlight.shutdown()
+		aInFlight.finishClearWebsiteData(reqInFlight)
+		if len(inFlightErrs) != 1 || !errors.Is(inFlightErrs[0], errWebHostClosed) || len(aInFlight.webDataClears) != 0 {
+			t.Fatalf("in-flight ClearWebsiteData across shutdown: errs=%v remaining=%d", inFlightErrs, len(aInFlight.webDataClears))
 		}
 
 		a4 := &app{}
-		var depthInside int
-		a4.finishClearWebsiteData(func(err error) {
+		var called, depthInside int
+		reqLive := a4.startWebDataClear(func(err error) {
 			if err != nil {
 				t.Errorf("unexpected err: %v", err)
 			}
 			called++
 			depthInside = a4.callbackDepth
 		})
-		if called != 1 || depthInside != 1 || a4.callbackDepth != 0 {
-			t.Fatalf("ClearWebsiteData callback tracking: called=%d depthInside=%d depthAfter=%d",
-				called, depthInside, a4.callbackDepth)
+		a4.finishClearWebsiteData(reqLive)
+		a4.cancelAllWebDataClears()
+		if called != 1 || depthInside != 1 || a4.callbackDepth != 0 || len(a4.webDataClears) != 0 {
+			t.Fatalf("ClearWebsiteData callback tracking: called=%d depthInside=%d depthAfter=%d remaining=%d",
+				called, depthInside, a4.callbackDepth, len(a4.webDataClears))
 		}
 
 		// 4. newBlock wraps WebKit completion callbacks with enterCallback/leaveCallback.
@@ -256,6 +359,9 @@ func TestInvokeForeignBlockNilAndZeroInvokeSafety(t *testing.T) {
 			invoke   uintptr
 		}
 		zeroInvoke := fakeBlockLiteral{isa: 0xdeadbeef, invoke: 0}
+		var pin runtime.Pinner
+		pin.Pin(&zeroInvoke)
+		defer pin.Unpin()
 		ptr := uintptr(unsafe.Pointer(&zeroInvoke))
 		if foreignBlockInvoke(ptr) != 0 {
 			t.Fatal("foreignBlockInvoke returned non-zero for nil invoke pointer")
@@ -266,7 +372,6 @@ func TestInvokeForeignBlockNilAndZeroInvokeSafety(t *testing.T) {
 		webDecision(objc.Block(ptr), true)
 		webCallHandler(webRequestAlert, objc.Block(ptr), true, "", nil)
 		webCallHandler(webRequestConfirm, objc.Block(ptr), true, "", nil)
-		runtime.KeepAlive(&zeroInvoke)
 
 		// Real Objective-C blocks with 0 and 1 arguments invoke through the shared helper.
 		var voidCalls int

@@ -169,7 +169,7 @@ func (g *unionGrid) bytes() int {
 		len(g.colEvs)*16
 }
 
-func (g *unionGrid) build(s *Shape, iox, ioy, w, h int) {
+func (g *unionGrid) resetHeaders(iox, ioy, w, h int) {
 	cols := (w + TileSize - 1) / TileSize
 	rows := (h + TileSize - 1) / TileSize
 	nTiles := cols * rows
@@ -180,126 +180,138 @@ func (g *unionGrid) build(s *Shape, iox, ioy, w, h int) {
 		g.gridHeads = make([]int32, nTiles)
 	}
 	g.gridHeads = g.gridHeads[:nTiles]
-	gridHeads := g.gridHeads
-	for i := range gridHeads {
-		gridHeads[i] = -1
+	for i := range g.gridHeads {
+		g.gridHeads[i] = -1
 	}
 	if cap(g.colHeads) < nTiles {
 		g.colHeads = make([]int32, nTiles)
 	}
 	g.colHeads = g.colHeads[:nTiles]
-	colHeads := g.colHeads
-	for i := range colHeads {
-		colHeads[i] = -1
+	for i := range g.colHeads {
+		g.colHeads[i] = -1
 	}
 	if cap(g.tileBase) < nTiles {
 		g.tileBase = make([]int32, nTiles)
 	}
 	g.tileBase = g.tileBase[:nTiles]
-	tileBase := g.tileBase
-	clear(tileBase)
+	clear(g.tileBase)
+}
 
-	edges := g.edges[:0]
-	gridNext := g.gridNext[:0]
-	gridEdge := g.gridEdge[:0]
-	colEvs := g.colEvs[:0]
-	colNext := g.colNext[:0]
-
+func (g *unionGrid) build(s *Shape, iox, ioy, w, h int) {
+	g.resetHeaders(iox, ioy, w, h)
+	g.edges = g.edges[:0]
+	g.gridNext = g.gridNext[:0]
+	g.gridEdge = g.gridEdge[:0]
+	g.colEvs = g.colEvs[:0]
+	g.colNext = g.colNext[:0]
+	if s == nil {
+		return
+	}
 	ox, oy := float64(iox), float64(ioy)
-	rMinY, rMaxY := oy, oy+float64(h)
-	rMaxX := ox + float64(w)
+	rMaxX, rMaxY := ox+float64(w), oy+float64(h)
+	for i := range s.Polygons() {
+		poly := s.Polygon(i)
+		if len(poly) < 3 || !polyFinite(poly) {
+			continue
+		}
+		g.addPolygon(poly, ox, oy, rMaxX, rMaxY)
+	}
+}
 
-	if s != nil {
-		for i := range s.Polygons() {
-			poly := s.Polygon(i)
-			if len(poly) < 3 || !polyFinite(poly) {
-				continue
+func (g *unionGrid) addPolygon(poly []Pt, ox, oy, rMaxX, rMaxY float64) {
+	prev := poly[len(poly)-1]
+	for _, cur := range poly {
+		a, b := prev, cur
+		origFromX := prev.X
+		prev = cur
+		// Orient upward edges cleanly before computing x-seam crossings so
+		// colEvs and cell-local edge clipping evaluate the exact same division.
+		dir := int8(1)
+		if a.Y > b.Y {
+			a, b, dir = b, a, -1
+		}
+		minX, maxX := a.X, b.X
+		if minX > maxX {
+			minX, maxX = maxX, minX
+		}
+		if maxX > ox && minX < rMaxX {
+			g.addEdgeSeamCrossings(a, b, origFromX, minX, maxX, ox, oy, rMaxY)
+		}
+		if a.Y == b.Y || b.Y <= oy || a.Y >= rMaxY || minX >= rMaxX || maxX <= ox {
+			continue
+		}
+		dxdy := (b.X - a.X) / (b.Y - a.Y)
+		badSlope := !finite(dxdy) || !finite(b.Y-a.Y)
+		eIdx := int32(len(g.edges))
+		g.edges = append(g.edges, unionHybridEdge{x0: a.X, y0: a.Y, x1: b.X, y1: b.Y, dxdy: dxdy, dir: dir, badSlope: badSlope})
+		g.bucketEdge(eIdx, ox, oy, rMaxX)
+	}
+}
+
+func (g *unionGrid) addEdgeSeamCrossings(a, b Pt, origFromX, minX, maxX, ox, oy, rMaxY float64) {
+	cols, rows := g.cols, g.rows
+	tc0 := clampInt(math.Ceil((minX-ox)/TileSize), 0, cols)
+	tc1 := clampInt(math.Floor((maxX-ox)/TileSize), -1, cols-1)
+	colHeads := g.colHeads
+	tileBase := g.tileBase
+	for tc := tc0; tc <= tc1; tc++ {
+		tx := float64(g.iox + tc*TileSize)
+		if (a.X <= tx) == (b.X <= tx) {
+			continue
+		}
+		delta := int32(1)
+		if origFromX <= tx {
+			delta = -1
+		}
+		yCross := interpClamped(a.X, a.Y, b.X, b.Y, tx)
+		if yCross <= oy {
+			for tr := range rows {
+				tileBase[tr*cols+tc] += delta
 			}
-			prev := poly[len(poly)-1]
-			for _, cur := range poly {
-				a, b := prev, cur
-				origFromX := prev.X
-				prev = cur
-				// Orient upward edges cleanly before computing x-seam crossings so
-				// colEvs and cell-local edge clipping evaluate the exact same division.
-				dir := int8(1)
-				if a.Y > b.Y {
-					a, b, dir = b, a, -1
-				}
-				minX, maxX := a.X, b.X
-				if minX > maxX {
-					minX, maxX = maxX, minX
-				}
-				if maxX > ox && minX < rMaxX {
-					tc0 := clampInt(math.Ceil((minX-ox)/TileSize), 0, cols)
-					tc1 := clampInt(math.Floor((maxX-ox)/TileSize), -1, cols-1)
-					for tc := tc0; tc <= tc1; tc++ {
-						tx := float64(iox + tc*TileSize)
-						if (a.X <= tx) == (b.X <= tx) {
-							continue
-						}
-						delta := int32(1)
-						if origFromX <= tx {
-							delta = -1
-						}
-						yCross := interpClamped(a.X, a.Y, b.X, b.Y, tx)
-						if yCross <= rMinY {
-							for tr := range rows {
-								tileBase[tr*cols+tc] += delta
-							}
-						} else if yCross < rMaxY {
-							tr := clampInt(math.Floor((yCross-oy)/TileSize), 0, rows-1)
-							tidx := tr*cols + tc
-							evIdx := int32(len(colEvs))
-							colEvs = append(colEvs, unionLeftEvent{y: yCross, delta: int(delta)})
-							colNext = append(colNext, colHeads[tidx])
-							colHeads[tidx] = evIdx
-							for tr2 := tr + 1; tr2 < rows; tr2++ {
-								tileBase[tr2*cols+tc] += delta
-							}
-						}
-					}
-				}
-				if a.Y == b.Y || b.Y <= rMinY || a.Y >= rMaxY || minX >= rMaxX || maxX <= ox {
-					continue
-				}
-				dxdy := (b.X - a.X) / (b.Y - a.Y)
-				badSlope := !finite(dxdy) || !finite(b.Y-a.Y)
-				eIdx := int32(len(edges))
-				edges = append(edges, unionHybridEdge{x0: a.X, y0: a.Y, x1: b.X, y1: b.Y, dxdy: dxdy, dir: dir, badSlope: badSlope})
-
-				tr0 := clampInt(math.Floor((a.Y-oy)/TileSize), 0, rows-1)
-				tr1 := clampInt(math.Ceil((b.Y-oy)/TileSize)-1, 0, rows-1)
-				for tr := tr0; tr <= tr1; tr++ {
-					band0 := float64(ioy + tr*TileSize)
-					band1 := float64(ioy + min(h, (tr+1)*TileSize))
-					x0 := edges[eIdx].xAt(max(a.Y, band0))
-					x1 := edges[eIdx].xAt(min(b.Y, band1))
-					if x0 > x1 {
-						x0, x1 = x1, x0
-					}
-					if x1 <= ox || x0 >= rMaxX {
-						continue
-					}
-					tc0 := clampInt(math.Floor((x0-ox)/TileSize), 0, cols)
-					tc1 := clampInt(math.Ceil((x1-ox)/TileSize)-1, -1, cols-1)
-					if tc1 < tc0 && tc0 < cols && max(edges[eIdx].x0, edges[eIdx].x1) > ox+float64(tc0*TileSize) {
-						tc1 = tc0
-					}
-					for tc := tc0; tc <= tc1; tc++ {
-						tidx := tr*cols + tc
-						gIdx := int32(len(gridEdge))
-						gridEdge = append(gridEdge, eIdx)
-						gridNext = append(gridNext, gridHeads[tidx])
-						gridHeads[tidx] = gIdx
-					}
-				}
+		} else if yCross < rMaxY {
+			tr := clampInt(math.Floor((yCross-oy)/TileSize), 0, rows-1)
+			tidx := tr*cols + tc
+			evIdx := int32(len(g.colEvs))
+			g.colEvs = append(g.colEvs, unionLeftEvent{y: yCross, delta: int(delta)})
+			g.colNext = append(g.colNext, colHeads[tidx])
+			colHeads[tidx] = evIdx
+			for tr2 := tr + 1; tr2 < rows; tr2++ {
+				tileBase[tr2*cols+tc] += delta
 			}
 		}
 	}
-	g.edges = edges
-	g.gridNext, g.gridEdge = gridNext, gridEdge
-	g.colEvs, g.colNext = colEvs, colNext
+}
+
+func (g *unionGrid) bucketEdge(eIdx int32, ox, oy, rMaxX float64) {
+	e := &g.edges[eIdx]
+	cols, rows := g.cols, g.rows
+	gridHeads := g.gridHeads
+	tr0 := clampInt(math.Floor((e.y0-oy)/TileSize), 0, rows-1)
+	tr1 := clampInt(math.Ceil((e.y1-oy)/TileSize)-1, 0, rows-1)
+	for tr := tr0; tr <= tr1; tr++ {
+		band0 := float64(g.ioy + tr*TileSize)
+		band1 := float64(g.ioy + min(g.h, (tr+1)*TileSize))
+		x0 := e.xAt(max(e.y0, band0))
+		x1 := e.xAt(min(e.y1, band1))
+		if x0 > x1 {
+			x0, x1 = x1, x0
+		}
+		if x1 <= ox || x0 >= rMaxX {
+			continue
+		}
+		tc0 := clampInt(math.Floor((x0-ox)/TileSize), 0, cols)
+		tc1 := clampInt(math.Ceil((x1-ox)/TileSize)-1, -1, cols-1)
+		if tc1 < tc0 && tc0 < cols && max(e.x0, e.x1) > ox+float64(tc0*TileSize) {
+			tc1 = tc0
+		}
+		for tc := tc0; tc <= tc1; tc++ {
+			tidx := tr*cols + tc
+			gIdx := int32(len(g.gridEdge))
+			g.gridEdge = append(g.gridEdge, eIdx)
+			g.gridNext = append(g.gridNext, gridHeads[tidx])
+			gridHeads[tidx] = gIdx
+		}
+	}
 }
 
 func sortUnionActive(a []unionActive) {

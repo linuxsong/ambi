@@ -1730,3 +1730,70 @@ func TestTruthIsolationCopyManagedSubtreeBoundariesAndDoubleResetBuild(t *testin
 		})
 	})
 }
+
+func TestTruthIsolationRetiredPendingChildCursorDecoupled(t *testing.T) {
+	cases := []struct {
+		name               string
+		addUnrelatedRetire bool
+	}{
+		{"noExtraRetire", false},
+		{"withUnrelatedRetire", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+			owner := newView(func(*Cx) Element { return Div() })
+			h := NewHeadless(owner, HeadlessOptions{Width: 120, Height: 80})
+			defer h.Close()
+
+			h.do(func() {
+				w := h.w
+				e := w.views[owner]
+				e.committed = true
+				tx := w.acquireFrameTx()
+				w.frameTx = tx
+				defer func() {
+					w.frameTx = nil
+					tx.reset()
+				}()
+
+				mgRoot := &txTestComp{label: "mgRoot"}
+				mid := &txTestComp{label: "mid"}
+				leaf := &txTestComp{label: "leaf"}
+				e.comps = map[Element]builtComponent{
+					mgRoot: {output: 50},
+					mid:    {parentOutput: 10, output: 20},
+					leaf:   {parentOutput: 20, output: 30},
+				}
+				w.manageComponent(e, mgRoot)
+				w.addComponentChildEdge(e, 10, mid)
+
+				// Expand initial retirement (10 -> 20).
+				tx.noteRetiredOutput(e, 10)
+				if !tx.isRetiredOutput(w, e, 20) {
+					t.Fatal("expected initial transitive retirement for output 20")
+				}
+
+				// Append a late pending child under already-expanded output 20, then
+				// run copyManagedSubtree so pendingChildIdx advances without checking retirements.
+				tx.notePendingChild(e, 20, leaf)
+				next, _ := w.copyManagedSubtree(tx, e, e.comps, w.componentChildren[e], true)
+				w.recycleComps(next)
+				if tc.addUnrelatedRetire {
+					tx.noteRetiredOutput(e, 999)
+				}
+
+				if !tx.isRetiredOutput(w, e, 30) {
+					t.Fatal("late pendingChild output 30 missed retirement propagation after copyManagedSubtree")
+				}
+				if tx.retiredPendingChildIdx != len(tx.pendingChildren) {
+					t.Fatalf("retiredPendingChildIdx = %d, want %d", tx.retiredPendingChildIdx, len(tx.pendingChildren))
+				}
+				w.unmanageComponent(e, mgRoot)
+				w.newComponents = w.newComponents[:0]
+				e.comps = nil
+				delete(w.componentChildren, e)
+			})
+		})
+	}
+}

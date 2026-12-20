@@ -602,7 +602,7 @@ func (w *windowRuntime) copyManagedSubtree(tx *frameTx, e *viewEntry, src map[El
 		return next, nil
 	}
 	if hasPending {
-		tx.syncPendingChildrenByOut(nil)
+		tx.syncPendingChildrenByOut()
 	}
 	var nextChildren map[uint64]map[Element]struct{}
 	for head := 0; head < len(queue); head++ {

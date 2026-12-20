@@ -154,30 +154,31 @@ type frameTx struct {
 	decoIDsMark   int
 	savedTwins    map[any]savedTwinEntry
 
-	savedViewComps       []savedViewCompsEntry
-	resetViewIdx         map[*viewEntry]int
-	resetViewIndexed     bool
-	lastResetView        *viewEntry
-	lastResetIdx         int
-	compWriteOps         []compWriteOp
-	savedCompPrevs       []builtComponent
-	compWriteSet         map[componentUse]struct{}
-	compWriteIndexed     int
-	noBuildOuterOps      []noBuildOuterOp
-	noBuildKept          map[noBuildKeptKey]struct{}
-	noBuildKeptPass      uint64
-	pendingChildren      []pendingComponentChild
-	pendingChildrenByOut map[retiredOutputKey][]Element
-	pendingChildIdx      int
-	retiredOutputs       []retiredOutputKey
-	retiredOutputSet     map[retiredOutputKey]struct{}
-	retiredExpandedIdx   int
-	retiredQueue         []retiredOutputKey
-	addedSites           []componentSiteBackup
-	addedManaged         []componentUse
-	addedLayerComps      []componentUse
-	existingNewComps     map[componentUse]struct{}
-	newCompMark          int
+	savedViewComps         []savedViewCompsEntry
+	resetViewIdx           map[*viewEntry]int
+	resetViewIndexed       bool
+	lastResetView          *viewEntry
+	lastResetIdx           int
+	compWriteOps           []compWriteOp
+	savedCompPrevs         []builtComponent
+	compWriteSet           map[componentUse]struct{}
+	compWriteIndexed       int
+	noBuildOuterOps        []noBuildOuterOp
+	noBuildKept            map[noBuildKeptKey]struct{}
+	noBuildKeptPass        uint64
+	pendingChildren        []pendingComponentChild
+	pendingChildrenByOut   map[retiredOutputKey][]Element
+	pendingChildIdx        int
+	retiredPendingChildIdx int
+	retiredOutputs         []retiredOutputKey
+	retiredOutputSet       map[retiredOutputKey]struct{}
+	retiredExpandedIdx     int
+	retiredQueue           []retiredOutputKey
+	addedSites             []componentSiteBackup
+	addedManaged           []componentUse
+	addedLayerComps        []componentUse
+	existingNewComps       map[componentUse]struct{}
+	newCompMark            int
 }
 
 func resetFrameTxSlice[T any](s []T) []T {
@@ -246,6 +247,7 @@ func (tx *frameTx) reset() {
 	tx.pendingChildren = resetFrameTxSlice(tx.pendingChildren)
 	tx.pendingChildrenByOut = resetFrameTxMap(tx.pendingChildrenByOut)
 	tx.pendingChildIdx = 0
+	tx.retiredPendingChildIdx = 0
 	tx.retiredOutputs = resetFrameTxSlice(tx.retiredOutputs)
 	tx.retiredOutputSet = resetFrameTxMap(tx.retiredOutputSet)
 	tx.retiredExpandedIdx = 0
@@ -511,7 +513,7 @@ func (tx *frameTx) enqueueRetiredChildOutputs(w *windowRuntime, key retiredOutpu
 	tx.retiredQueue = append(tx.retiredQueue, ck)
 }
 
-func (tx *frameTx) syncPendingChildrenByOut(onAdded func(retiredOutputKey, Element)) {
+func (tx *frameTx) syncPendingChildrenByOut() {
 	if tx.pendingChildIdx >= len(tx.pendingChildren) {
 		return
 	}
@@ -522,15 +524,12 @@ func (tx *frameTx) syncPendingChildrenByOut(onAdded func(retiredOutputKey, Eleme
 		ch := tx.pendingChildren[i]
 		pk := retiredOutputKey{owner: ch.owner, output: ch.output}
 		tx.pendingChildrenByOut[pk] = append(tx.pendingChildrenByOut[pk], ch.child)
-		if onAdded != nil {
-			onAdded(pk, ch.child)
-		}
 	}
 	tx.pendingChildIdx = len(tx.pendingChildren)
 }
 
 func (tx *frameTx) syncRetiredOutputSet(w *windowRuntime) {
-	if tx.retiredExpandedIdx == len(tx.retiredOutputs) && tx.pendingChildIdx == len(tx.pendingChildren) {
+	if tx.retiredExpandedIdx == len(tx.retiredOutputs) && tx.retiredPendingChildIdx == len(tx.pendingChildren) {
 		return
 	}
 	if tx.retiredOutputSet == nil {
@@ -545,11 +544,15 @@ func (tx *frameTx) syncRetiredOutputSet(w *windowRuntime) {
 		}
 	}
 	tx.retiredExpandedIdx = len(tx.retiredOutputs)
-	tx.syncPendingChildrenByOut(func(pk retiredOutputKey, child Element) {
+	tx.syncPendingChildrenByOut()
+	for i := tx.retiredPendingChildIdx; i < len(tx.pendingChildren); i++ {
+		ch := tx.pendingChildren[i]
+		pk := retiredOutputKey{owner: ch.owner, output: ch.output}
 		if _, retired := tx.retiredOutputSet[pk]; retired {
-			tx.enqueueRetiredChildOutputs(w, pk, child)
+			tx.enqueueRetiredChildOutputs(w, pk, ch.child)
 		}
-	})
+	}
+	tx.retiredPendingChildIdx = len(tx.pendingChildren)
 	for head := 0; head < len(tx.retiredQueue); head++ {
 		key := tx.retiredQueue[head]
 		if key.owner == nil || key.owner.comps == nil {

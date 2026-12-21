@@ -1390,41 +1390,72 @@ func TestPieSafetyAndTouchSelection(t *testing.T) {
 	})
 }
 
+func expectedFirstSliceTooltipRel(m *pieModel, plotW, plotH float32) (relX, relY float32) {
+	cx0, cy0, inner, outer := m.radii(plotW, plotH)
+	sl := m.layout[0]
+	mid := (sl.StartAngle + sl.EndAngle) / 2
+	r := float64(inner+outer) / 2
+	ax := cx0 + float32(r*math.Sin(mid))
+	ay := cy0 - float32(r*math.Cos(mid))
+	// tooltipAt places a 0x0 anchor at (ax, ay+tipGap), and Beside().Gap(tipGap)
+	// positions the tooltip card tipGap right of it and tipGap above its top.
+	return ax + tipGap, ay
+}
+
+func assertTipRelNear(t *testing.T, label string, tip, plot [4]float32, wantX, wantY, winW, winH float32) {
+	t.Helper()
+	if tip[0]+tip[2] >= winW || tip[1]+tip[3] >= winH {
+		t.Fatalf("%s tooltip was clamped against window %vx%v: tip=%v", label, winW, winH, tip)
+	}
+	gotX, gotY := tip[0]-plot[0], tip[1]-plot[1]
+	if math.Abs(float64(gotX-wantX)) > 1.5 || math.Abs(float64(gotY-wantY)) > 1.5 {
+		t.Fatalf("%s tooltip rel = (%.2f, %.2f), want (%.2f, %.2f) (plot=%v tip=%v)",
+			label, gotX, gotY, wantX, wantY, plot, tip)
+	}
+}
+
 func TestPieKeyboardHighlightResize(t *testing.T) {
+	const winW1, winW2, winH = 420, 640, 360
 	var c *PieChart
 	w, _ := headless(t, func() ui.Element {
-		c = Pie("resize-pie", Slice("A", 50), Slice("B", 50)).Height(200)
+		// Long legend labels force plot width compression at 420px while leaving
+		// enough room on the right and bottom so the tooltip never flips or clamps.
+		c = Pie("resize-pie", Slice("Alpha-series-label", 25), Slice("Beta-series-label", 75)).Height(280)
 		return c
-	}, 400, 220)
+	}, winW1, winH)
 	w.Focus("root/resize-pie")
 	w.Press("right")
 	plot1 := w.Find("root/resize-pie/plot").Bounds
 	tip1 := w.Find("root/resize-pie/plot/tip")
-	if tip1 == nil || !strings.Contains(tipText(tip1), "A") {
+	if tip1 == nil || !strings.Contains(tipText(tip1), "Alpha") {
 		t.Fatalf("initial keyboard tooltip missing: %v", tip1)
 	}
-	b1 := tip1.Bounds
-	w.Resize(160, 220, 1)
+	oldRelX, oldRelY := expectedFirstSliceTooltipRel(c.view.m, plot1[2], plot1[3])
+	assertTipRelNear(t, "initial", tip1.Bounds, plot1, oldRelX, oldRelY, winW1, winH)
+
+	w.Resize(winW2, winH, 1)
 	if errs := w.Errors(); len(errs) != 0 {
 		t.Fatalf("resize errors: %v", errs)
 	}
 	plot2 := w.Find("root/resize-pie/plot").Bounds
 	tip2 := w.Find("root/resize-pie/plot/tip")
-	if tip2 == nil || !strings.Contains(tipText(tip2), "A") {
+	if tip2 == nil || !strings.Contains(tipText(tip2), "Alpha") {
 		t.Fatalf("resized keyboard tooltip missing: %v", tip2)
 	}
-	if plot2 == plot1 {
-		t.Fatalf("plot bounds did not change after resize: %v", plot2)
+	if plot2[2] == plot1[2] && plot2[3] == plot1[3] {
+		t.Fatalf("plot size did not change after resize: before=%v after=%v", plot1, plot2)
 	}
-	rel1X, rel1Y := b1[0]-plot1[0], b1[1]-plot1[1]
-	rel2X, rel2Y := tip2.Bounds[0]-plot2[0], tip2.Bounds[1]-plot2[1]
-	if tip2.Bounds == b1 || (rel2X == rel1X && rel2Y == rel1Y) {
-		t.Fatalf("keyboard tooltip did not follow resized plot geometry: before=(%v rel %v,%v) after=(%v rel %v,%v)",
-			b1, rel1X, rel1Y, tip2.Bounds, rel2X, rel2Y)
+	newRelX, newRelY := expectedFirstSliceTooltipRel(c.view.m, plot2[2], plot2[3])
+	if math.Abs(float64(newRelX-oldRelX)) < 10 || math.Abs(float64(newRelY-oldRelY)) < 10 {
+		t.Fatalf("expected >=10px shift on both axes: old=(%.2f, %.2f) new=(%.2f, %.2f)",
+			oldRelX, oldRelY, newRelX, newRelY)
 	}
+	assertTipRelNear(t, "resized", tip2.Bounds, plot2, newRelX, newRelY, winW2, winH)
 	if c.view.geom == nil {
 		t.Fatal("expected measured geometry after resize")
 	}
+	t.Logf("plot1=%v tip1=%v wantRel1=(%.2f, %.2f); plot2=%v tip2=%v wantRel2=(%.2f, %.2f)",
+		plot1, tip1.Bounds, oldRelX, oldRelY, plot2, tip2.Bounds, newRelX, newRelY)
 }
 
 type pieObservedParent struct {
@@ -1493,6 +1524,7 @@ func TestPieKeyboardHighlightRebuildHeightTitle(t *testing.T) {
 }
 
 func TestPiePass0SizeChangeRollbackRecover(t *testing.T) {
+	const winW, winH = 560, 600
 	var tripped ui.Value[bool]
 	failArmed := false
 	height := float32(200)
@@ -1500,8 +1532,8 @@ func TestPiePass0SizeChangeRollbackRecover(t *testing.T) {
 	pass1FailBuilds := 0
 	var c *PieChart
 	w, _ := headless(t, func() ui.Element {
-		c = Pie("rb-pie", Slice("A", 40), Slice("B", 60)).Height(height)
-		root := ui.Div().ID("wrap").Column().WidthFull().Height(320).Child(c)
+		c = Pie("rb-pie", Slice("A", 25), Slice("B", 75)).Height(height)
+		root := ui.Div().ID("wrap").Column().WidthFull().Child(c)
 		root.Child(ui.Div().ID("probe").Height(height).OnSizeChange(func(_ *ui.Cx, _ ui.Size) {
 			if failArmed {
 				pass0ProbeCalls++
@@ -1516,14 +1548,16 @@ func TestPiePass0SizeChangeRollbackRecover(t *testing.T) {
 			return ui.Div()
 		}))
 		return root
-	}, 400, 320)
+	}, winW, winH)
 	w.Focus("root/wrap/rb-pie")
 	w.Press("right")
+	plot1 := w.Find("root/wrap/rb-pie/plot").Bounds
 	tip1 := w.Find("root/wrap/rb-pie/plot/tip")
 	if tip1 == nil {
 		t.Fatal("expected initial keyboard tooltip")
 	}
-	b1 := tip1.Bounds
+	oldRelX, oldRelY := expectedFirstSliceTooltipRel(c.view.m, plot1[2], plot1[3])
+	assertTipRelNear(t, "initial", tip1.Bounds, plot1, oldRelX, oldRelY, winW, winH)
 
 	// Height changes so Pass 0 completes layout and fires OnSizeChange for both
 	// rb-pie/plot (updating plotSize) and probe; Pass 1 then injects sibling failure.
@@ -1549,6 +1583,7 @@ func TestPiePass0SizeChangeRollbackRecover(t *testing.T) {
 	if got := w.Errors(); len(got) != errsBefore {
 		t.Fatalf("recovery errors: %v", got[errsBefore:])
 	}
+	plot2 := w.Find("root/wrap/rb-pie/plot").Bounds
 	tip2 := w.Find("root/wrap/rb-pie/plot/tip")
 	if tip2 == nil || !strings.Contains(tipText(tip2), "A") {
 		t.Fatalf("tooltip missing after rollback recovery: %v", tip2)
@@ -1556,13 +1591,18 @@ func TestPiePass0SizeChangeRollbackRecover(t *testing.T) {
 	if c.view.geom == nil || c.view.geom.h != 260 {
 		t.Fatalf("recovered geom = %+v, want height 260", c.view.geom)
 	}
-	if tip2.Bounds == b1 {
-		t.Fatalf("recovered tooltip did not reflect height 260 without Resize: before=%v after=%v", b1, tip2.Bounds)
+	newRelX, newRelY := expectedFirstSliceTooltipRel(c.view.m, plot2[2], plot2[3])
+	if math.Abs(float64(newRelX-oldRelX)) < 10 || math.Abs(float64(newRelY-oldRelY)) < 10 {
+		t.Fatalf("expected >=10px shift on both axes: old=(%.2f, %.2f) new=(%.2f, %.2f)",
+			oldRelX, oldRelY, newRelX, newRelY)
 	}
+	assertTipRelNear(t, "recovered", tip2.Bounds, plot2, newRelX, newRelY, winW, winH)
+	t.Logf("plot1=%v tip1=%v wantRel1=(%.2f, %.2f); plot2=%v tip2=%v wantRel2=(%.2f, %.2f)",
+		plot1, tip1.Bounds, oldRelX, oldRelY, plot2, tip2.Bounds, newRelX, newRelY)
 
 	// Subsequent Resize must keep tracking cleanly.
-	plotBefore := w.Find("root/wrap/rb-pie/plot").Bounds
-	w.Resize(200, 320, 1)
+	plotBefore := plot2
+	w.Resize(200, winH, 1)
 	if got := w.Errors(); len(got) != errsBefore {
 		t.Fatalf("post-recovery resize errors: %v", got[errsBefore:])
 	}

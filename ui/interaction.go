@@ -1347,9 +1347,7 @@ func (w *windowRuntime) retirePrimaryButtonScope(plan *teardownPlan) {
 			plan.needDirty = true
 		}
 	}
-	if w.interact.primary.gesture.id != "" {
-		w.retirePrimaryGestureInternal(plan, false, false, true)
-	}
+	w.retirePrimaryGestureInternal(plan, false, false, true)
 	w.cancelTextClickInternal()
 }
 

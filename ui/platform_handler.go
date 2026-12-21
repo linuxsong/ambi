@@ -341,12 +341,15 @@ func (h *platformHandler) Pointer(e platform.PointerEvent) {
 	if a, prev := h.enterPlatformUI(); a != nil {
 		defer a.leaveUIThread(prev)
 	}
-	if idleProbeEnabled {
-		idleProbeRecordExternal(idleExtPointer)
-	}
 	w := h.rt()
 	if w.isClosingOrClosed() {
 		return
+	}
+	if (e.Phase == platform.PointerDown || e.Phase == platform.PointerUp) && !isLegacyPointerButton(e.Button) {
+		return
+	}
+	if idleProbeEnabled {
+		idleProbeRecordExternal(idleExtPointer)
 	}
 	if !w.canAcceptSyncInput() {
 		if e.Phase == platform.PointerCancel {

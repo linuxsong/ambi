@@ -719,7 +719,7 @@ func TestDragDesktopCancelPathsDoNotDrop(t *testing.T) {
 		{"button_canceled", func(h *Headless) {
 			h.do(func() {
 				prev := h.w.activeCancelMask
-				h.w.activeCancelMask |= buttonBitMask(platform.PointerButtonPrimary)
+				h.w.activeCancelMask |= platform.PointerButtonsPrimary
 				defer func() { h.w.activeCancelMask = prev }()
 				h.w.dragRelease(h.w.interact.pointerPos)
 			})

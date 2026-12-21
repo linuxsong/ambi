@@ -76,9 +76,52 @@ func TestLegacyWholeStreamCancelAndSideButtons(t *testing.T) {
 		h.w.interact.primary.downButtons.set(platform.PointerButtonPrimary)
 		h.w.activeCancelMask = 0
 		h.w.pointerCancelBusy(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonNone})
-		if h.w.activeCancelMask != 0xff || h.w.interact.primary.downButtons != 0 {
-			t.Fatalf("busy whole-stream cancel mask=%#x down=%#x, want 0xff / 0",
-				h.w.activeCancelMask, h.w.interact.primary.downButtons)
+		if h.w.activeCancelMask != allPointerButtonsMask || h.w.interact.primary.downButtons != 0 {
+			t.Fatalf("busy whole-stream cancel mask=%#x down=%#x, want %#x / 0",
+				h.w.activeCancelMask, h.w.interact.primary.downButtons, allPointerButtonsMask)
+		}
+	})
+}
+
+func TestWholeStreamCancelClearsSuppressPress(t *testing.T) {
+	cw := newHeadlessCompositedWindow()
+	h := NewHeadless(newView(func(*Cx) Element {
+		return Div().Column().
+			Child(WebView("web").Size(100))
+	}), HeadlessOptions{Width: 300, Height: 300, compositedHost: cw})
+	defer h.Close()
+
+	b := mustBounds(t, h, "web")
+	h.do(func() {
+		handler := (*platformHandler)(h.w)
+		// Simulate a dangling layer-dismiss suppressPress/linkPressID with no captured gesture ID.
+		h.w.interact.primary.gesture.suppressPress = true
+		h.w.interact.primary.gesture.linkPressID = "link"
+		handler.Pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonNone})
+		if h.w.interact.primary.gesture.suppressPress || h.w.interact.primary.gesture.linkPressID != "" {
+			t.Fatalf("whole-stream cancel retained gesture state: suppress=%v link=%q",
+				h.w.interact.primary.gesture.suppressPress, h.w.interact.primary.gesture.linkPressID)
+		}
+		// Subsequent middle press on the composited WebView must forward cleanly.
+		beforeFwd := len(cw.pointers)
+		handler.Pointer(platform.PointerEvent{
+			Phase:  platform.PointerDown,
+			Button: platform.PointerButtonMiddle,
+			X:      b.X + b.Width/2,
+			Y:      b.Y + b.Height/2,
+			Clicks: 1,
+		})
+		if len(cw.pointers) != beforeFwd+1 || cw.pointers[len(cw.pointers)-1].ev.Button != platform.PointerButtonMiddle {
+			t.Fatalf("middle press after whole-stream cancel did not forward to composited WebView: %+v", cw.pointers[beforeFwd:])
+		}
+		// Unhandled side-button down/up must not enter pending queue when busy.
+		h.w.building = true
+		before := len(h.w.pendingInputs)
+		handler.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonBack, X: 10, Y: 10})
+		handler.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonForward, X: 10, Y: 10})
+		h.w.building = false
+		if len(h.w.pendingInputs) != before {
+			t.Fatalf("unhandled side button queued %d pending input(s)", len(h.w.pendingInputs)-before)
 		}
 	})
 }

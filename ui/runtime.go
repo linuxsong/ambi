@@ -324,25 +324,25 @@ type windowRuntime struct {
 	awaitingRecoveryPresent    bool
 	lastSurfaceErr             *GPUError
 	syncResizePending          bool
-	framePhase                 frameExecPhase // frame execution phase owned by produceFrame
-	reentrantFrameAsked        bool           // platform Frame arrived while produceFrame was running
-	inputDispatchDepth         int            // nesting depth of synchronous raw input execution on this window
-	inputHitLocked             bool           // true after pre-hit discrete flush until outermost input completes
-	deferredInputFrame         bool           // platform RequestFrame or Frame arrived during input dispatch; flush at safe exit
-	pendingModalDismiss        bool           // modal block multi-layer dismiss deferred until safe exit / next frame
-	inputExitPhase             inputExitPhase // safe-exit convergence and FIFO replay state
-	hideGeneration             uint64         // increments whenever Hide or trayPanel.close commits hidden = true
-	pendingInputs              []pendingInput // cold FIFO of re-entrant raw inputs deferred while busy
-	pendingInputContinueQueued bool           // App.post continuation already armed for remaining FIFO items
-	committingCompositionDepth int            // nesting depth of Hide/IME synchronous CommitComposition
-	nativeEditDepth            int            // nesting depth of Preedit/ReplaceText/SelectText native edit batches
-	imeCommitPending           bool           // true between composition-clearing Preedit("", 0) and synchronous commit
-	activeCancelMask           uint8          // bitmask of pointer buttons synchronously canceled mid-dispatch
-	activeDispatchAborted      bool           // true when Hide or modal block invalidated active input dispatch
-	retryPending               bool           // legacy retry for platforms without Occlusion
-	ownFrameAsked              bool           // a visual check is coalesced into the next Frame
-	discreteInputPending       bool           // discrete input completed without a commit yet
-	fullDirtySeq               uint64         // monotonic count of non-paintOnly/non-animOnly dirty requests
+	framePhase                 frameExecPhase          // frame execution phase owned by produceFrame
+	reentrantFrameAsked        bool                    // platform Frame arrived while produceFrame was running
+	inputDispatchDepth         int                     // nesting depth of synchronous raw input execution on this window
+	inputHitLocked             bool                    // true after pre-hit discrete flush until outermost input completes
+	deferredInputFrame         bool                    // platform RequestFrame or Frame arrived during input dispatch; flush at safe exit
+	pendingModalDismiss        bool                    // modal block multi-layer dismiss deferred until safe exit / next frame
+	inputExitPhase             inputExitPhase          // safe-exit convergence and FIFO replay state
+	hideGeneration             uint64                  // increments whenever Hide or trayPanel.close commits hidden = true
+	pendingInputs              []pendingInput          // cold FIFO of re-entrant raw inputs deferred while busy
+	pendingInputContinueQueued bool                    // App.post continuation already armed for remaining FIFO items
+	committingCompositionDepth int                     // nesting depth of Hide/IME synchronous CommitComposition
+	nativeEditDepth            int                     // nesting depth of Preedit/ReplaceText/SelectText native edit batches
+	imeCommitPending           bool                    // true between composition-clearing Preedit("", 0) and synchronous commit
+	activeCancelMask           platform.PointerButtons // bitmask of pointer buttons synchronously canceled mid-dispatch
+	activeDispatchAborted      bool                    // true when Hide or modal block invalidated active input dispatch
+	retryPending               bool                    // legacy retry for platforms without Occlusion
+	ownFrameAsked              bool                    // a visual check is coalesced into the next Frame
+	discreteInputPending       bool                    // discrete input completed without a commit yet
+	fullDirtySeq               uint64                  // monotonic count of non-paintOnly/non-animOnly dirty requests
 	cancelOcclusionRetry       func()
 
 	// hidden is Window.Hide (or WindowOptions.Hidden) until Activate;

@@ -85,6 +85,9 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	if w.isClosingOrClosed() {
 		return
 	}
+	if (e.Phase == platform.PointerDown || e.Phase == platform.PointerUp) && !isLegacyPointerButton(e.Button) {
+		return
+	}
 	if !w.canAcceptSyncInput() {
 		if e.Phase == platform.PointerCancel {
 			w.pointerCancelBusy(e)

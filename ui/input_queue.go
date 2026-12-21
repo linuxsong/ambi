@@ -64,12 +64,7 @@ type nativeEditScope struct {
 	armed      bool
 }
 
-func buttonBitMask(btn platform.PointerButton) uint8 {
-	if btn < 7 {
-		return 1 << uint8(btn)
-	}
-	return 1 << 7
-}
+const allPointerButtonsMask = ^platform.PointerButtons(0)
 
 func (w *windowRuntime) canAcceptSyncInput() bool {
 	return w != nil &&
@@ -179,7 +174,7 @@ func (w *windowRuntime) inputRevoked() bool {
 }
 
 func (w *windowRuntime) buttonCanceled(btn platform.PointerButton) bool {
-	return w != nil && (w.activeCancelMask&buttonBitMask(btn) != 0)
+	return w != nil && w.activeCancelMask.Has(btn)
 }
 
 func (w *windowRuntime) waiterGated() bool {
@@ -428,7 +423,7 @@ func (w *windowRuntime) abortActiveInputForOverflow() {
 		return
 	}
 	w.activeDispatchAborted = true
-	w.activeCancelMask = 0xff
+	w.activeCancelMask = allPointerButtonsMask
 	w.imeCommitPending = false
 	w.clearTitleBarGesture()
 	w.interact.clearAllHostSessions()
@@ -450,10 +445,12 @@ func (w *windowRuntime) cancelPointerButton(btn platform.PointerButton) {
 		return
 	}
 	if btn == platform.PointerButtonNone {
-		w.activeCancelMask = 0xff
+		w.activeCancelMask = allPointerButtonsMask
 		w.interact.primary.downButtons = 0
 	} else {
-		w.activeCancelMask |= buttonBitMask(btn)
+		if bit, ok := btn.Mask(); ok {
+			w.activeCancelMask |= bit
+		}
 		w.interact.primary.downButtons.clear(btn)
 	}
 	plan := w.retireButtonCaptureInternal(btn)

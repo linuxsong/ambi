@@ -757,13 +757,15 @@ type Scene struct {
 	// rewrite the clip entry the last one ends on, and pops of stack entries
 	// the last mark saw are logged in clipUndo and layerUndo for Rewind.
 	// Without marks nothing is logged.
-	mark        markState
-	clipUndo    []clipUndoEntry
-	layerUndo   []layerUndoEntry
-	copyMaskMap []copyMaskSlot
-	copyEpoch   uint32
-	hasRedact   bool // at least one retained quad is a redaction placeholder
-	posCount    uint64
+	mark         markState
+	markSeq      uint64
+	activeMarkID uint64
+	clipUndo     []clipUndoEntry
+	layerUndo    []layerUndoEntry
+	copyMaskMap  []copyMaskSlot
+	copyEpoch    uint32
+	hasRedact    bool // at least one retained quad is a redaction placeholder
+	posCount     uint64
 	// xf maps primitives, clips and layers as they are added (see
 	// SetTransform); a zero Scale stands for the identity, so that the zero
 	// Scene is untransformed.
@@ -844,6 +846,8 @@ func (s *Scene) Reset(width, height int, clearColor Color) {
 	s.layerRanges = s.layerRanges[:0]
 	s.clipStack, s.layerStack, s.clipUndo, s.layerUndo = s.clipStack[:0], s.layerStack[:0], s.clipUndo[:0], s.layerUndo[:0]
 	s.mark = markState{}
+	s.markSeq = 0
+	s.activeMarkID = 0
 	s.copyMaskMap = s.copyMaskMap[:0]
 	s.copyEpoch = 0
 	s.hasRedact = false
@@ -1347,11 +1351,12 @@ func (s *Scene) collectElidePrimitives(o openLayer, bounds Rect, prims *[maxElid
 		nPrims++
 		return true
 	}
-	activeClip := s.Clips[o.mark.pos.clips].Rect.Intersect(bounds)
+	openStart := s.Cmds[o.mark.pos.cmds+1].Start
+	activeClip := s.Clips[openStart].Rect.Intersect(bounds)
 	for _, c := range s.Cmds[o.mark.pos.cmds+2:] {
 		switch c.Kind {
 		case CmdClip:
-			if c.End != c.Start+1 || c.Start < o.mark.pos.clips || c.Start >= len(s.Clips) {
+			if c.End != c.Start+1 || c.Start < openStart || c.Start >= len(s.Clips) {
 				return 0, false
 			}
 			cl := s.Clips[c.Start]
@@ -1422,10 +1427,11 @@ func (s *Scene) tryElideLayer(o openLayer) bool {
 		return false
 	}
 	openCmd := s.Cmds[cmdAt+1]
-	if s.Cmds[cmdAt].Kind != CmdLayer || openCmd.Kind != CmdClip || openCmd.Start != o.mark.pos.clips || openCmd.End != o.mark.pos.clips+1 {
+	openStart := openCmd.Start
+	if s.Cmds[cmdAt].Kind != CmdLayer || openCmd.Kind != CmdClip || openStart < o.mark.pos.clips || openStart >= len(s.Clips) || openCmd.End != openStart+1 {
 		return false
 	}
-	if s.Clips[o.mark.pos.clips].MaskIndex != -1 {
+	if s.Clips[openStart].MaskIndex != -1 {
 		return false
 	}
 	// Guard 2: up to maxElidePrimitives non-overlapping primitives, no Redact/nonuniform borders/shadows/inner rounded masks.
@@ -1467,6 +1473,17 @@ func (s *Scene) tryElideLayer(o openLayer) bool {
 		}
 		s.Cmds = s.Cmds[:len(s.Cmds)-1]
 		s.Clips = s.Clips[:len(s.Clips)-1]
+	}
+	// Drop dead clip slots left behind when a released Mark pinned openCmd before a clip push.
+	if deadClips := openStart - o.mark.pos.clips; deadClips > 0 {
+		copy(s.Clips[o.mark.pos.clips:], s.Clips[openStart:])
+		s.Clips = s.Clips[:len(s.Clips)-deadClips]
+		for ci := cmdAt + 1; ci < len(s.Cmds); ci++ {
+			if s.Cmds[ci].Kind == CmdClip {
+				s.Cmds[ci].Start -= deadClips
+				s.Cmds[ci].End -= deadClips
+			}
+		}
 	}
 	if len(s.Clips) == o.mark.pos.clips+1 && s.Clips[o.mark.pos.clips].Rect == outer.Rect {
 		copy(s.Cmds[cmdAt:], s.Cmds[cmdAt+2:])
@@ -1606,6 +1623,8 @@ type Mark struct {
 	// a copied layer finds its transform by TransformPlusOne.
 	layerTransforms int
 	posCount        uint64
+	id, prevID      uint64
+	xf              Transform
 	hasRedact       bool
 	prev            markState // Scene.mark before this one
 }
@@ -1631,13 +1650,67 @@ func (s *Scene) Pos() Pos {
 }
 
 // Mark returns the current end of the display list. From then on the scene
-// logs what Rewind needs to return to it, until Rewind ends it.
+// logs what Rewind needs to return to it, until Rewind or ReleaseMark ends it.
 func (s *Scene) Mark() Mark {
 	m := s.position()
+	s.markSeq++
+	m.id = s.markSeq
+	s.activeMarkID = m.id
 	s.posCount++
 	s.mark.clipDepth, s.mark.layerDepth = m.clipDepth, m.layerDepth
 	s.keepTailClip()
 	return m
+}
+
+// ReleaseMark ends mark m without rewinding, restoring undo truncation and
+// layer elision when no Pos or inner Mark remains active. Marks must be
+// released in LIFO order; zero, repeated, rewound, or out-of-order marks
+// are ignored.
+func (s *Scene) ReleaseMark(m Mark) {
+	if m.id == 0 || s.activeMarkID != m.id {
+		return
+	}
+	s.activeMarkID = m.prevID
+	s.mark.clipDepth = min(s.mark.clipDepth, m.prev.clipDepth)
+	s.mark.layerDepth = min(s.mark.layerDepth, m.prev.layerDepth)
+	s.clipUndo = compactClipUndo(s.clipUndo, m.clipUndo, m.prev.clipDepth)
+	s.layerUndo = compactLayerUndo(s.layerUndo, m.layerUndo, m.prev.layerDepth)
+	if s.posCount == m.posCount+1 {
+		s.posCount = m.posCount
+		s.mark.clip = m.prev.clip
+	}
+}
+
+func compactClipUndo(entries []clipUndoEntry, from, maxDepth int) []clipUndoEntry {
+	if from > len(entries) {
+		return entries
+	}
+	if maxDepth == 0 {
+		return entries[:from]
+	}
+	out := entries[:from]
+	for _, e := range entries[from:] {
+		if e.at < maxDepth {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func compactLayerUndo(entries []layerUndoEntry, from, maxDepth int) []layerUndoEntry {
+	if from > len(entries) {
+		return entries
+	}
+	if maxDepth == 0 {
+		return entries[:from]
+	}
+	out := entries[:from]
+	for i := from; i < len(entries); i++ {
+		if entries[i].at < maxDepth {
+			out = append(out, entries[i])
+		}
+	}
+	return out
 }
 
 // Pos returns where m is in the display list.
@@ -1671,6 +1744,8 @@ func (s *Scene) position() Mark {
 		clipDepth: len(s.clipStack), layerDepth: len(s.layerStack),
 		layerTransforms: len(s.LayerTransforms),
 		posCount:        s.posCount,
+		prevID:          s.activeMarkID,
+		xf:              s.xf,
 		hasRedact:       s.hasRedact,
 		prev:            s.mark,
 	}
@@ -1683,16 +1758,18 @@ func (s *Scene) Drawn(p Pos) bool {
 }
 
 // Rewind drops what was added since mark m and restores the display list,
-// active clip stack, and layer stack (including any bounds shrunk by PopLayer)
-// to their state at m. It ends m and the marks taken after it: to return to
-// the same position again, take a new Mark.
+// transform, active clip stack, and layer stack (including any bounds shrunk
+// by PopLayer) to their state at m. It ends m and the marks taken after it:
+// to return to the same position again, take a new Mark.
 func (s *Scene) Rewind(m Mark) {
 	s.rewind(m)
 	s.mark = m.prev
+	s.xf = m.xf
 }
 
 func (s *Scene) rewind(m Mark) {
 	s.posCount = m.posCount
+	s.activeMarkID = m.prevID
 	s.hasRedact = m.hasRedact
 	p := m.pos
 	for n := len(s.borderEdges); n > 0 && s.borderEdges[n-1].quad >= p.quads; n-- {
@@ -1777,16 +1854,103 @@ func (s *Scene) CopyTranslated(from, to Pos, dx, dy, alpha float32) {
 // MaxClipMaskDepth on top of the current one, the rest of the copy goes into
 // a segment layer bounded by the current clip. Exit animations repaint
 // removed elements from the previous frame with it.
+type copyOptions struct {
+	outerMaskDepth int
+	extract        bool
+	hasStartClip   bool
+	startClip      Clip
+}
+
+func validPos(p Pos, s *Scene) bool {
+	return p.cmds >= 0 && p.cmds <= len(s.Cmds) &&
+		p.quads >= 0 && p.quads <= len(s.Quads) &&
+		p.glyphs >= 0 && p.glyphs <= len(s.Glyphs) &&
+		p.shadows >= 0 && p.shadows <= len(s.Shadows) &&
+		p.images >= 0 && p.images <= len(s.Images) &&
+		p.masks >= 0 && p.masks <= len(s.Masks) &&
+		p.gradMasks >= 0 && p.gradMasks <= len(s.GradMasks) &&
+		p.clips >= 0 && p.clips <= len(s.Clips) &&
+		p.clipMasks >= 0 && p.clipMasks <= len(s.ClipMasks) &&
+		p.layers >= 0 && p.layers <= len(s.Layers)
+}
+
+func posOrdered(from, to Pos) bool {
+	return to.cmds >= from.cmds &&
+		to.quads >= from.quads &&
+		to.glyphs >= from.glyphs &&
+		to.shadows >= from.shadows &&
+		to.images >= from.images &&
+		to.masks >= from.masks &&
+		to.gradMasks >= from.gradMasks &&
+		to.clips >= from.clips &&
+		to.clipMasks >= from.clipMasks &&
+		to.layers >= from.layers
+}
+
+func (s *Scene) extractStartClip(from Pos) (Clip, bool) {
+	full := Clip{Rect: Rect{W: float32(s.Width), H: float32(s.Height)}, MaskIndex: -1}
+	if from.cmds == 0 {
+		return full, true
+	}
+	if last := s.Cmds[from.cmds-1]; last.Kind == CmdClip && last.Start >= from.clips {
+		if from.clips <= 0 || from.clips > len(s.Clips) {
+			return Clip{}, false
+		}
+		return s.Clips[from.clips-1], true
+	}
+	for i := from.cmds - 1; i >= 0; i-- {
+		c := s.Cmds[i]
+		if c.Kind == CmdClip {
+			if c.Start < 0 || c.Start >= len(s.Clips) {
+				return Clip{}, false
+			}
+			return s.Clips[c.Start], true
+		}
+	}
+	return full, true
+}
+
+// ExtractRange copies [from, to] into a standalone Scene that inherits Width,
+// Height, and the active clip at from without retaining s's slice backing
+// arrays or out-of-range pixel references. It returns an empty Scene when s is
+// nil, the range is empty or invalid, or nothing is drawn in the range.
+func (s *Scene) ExtractRange(from, to Pos) *Scene {
+	if s == nil {
+		return &Scene{}
+	}
+	dst := &Scene{Width: s.Width, Height: s.Height}
+	if !validPos(from, s) || !validPos(to, s) || !posOrdered(from, to) {
+		return dst
+	}
+	startClip, ok := s.extractStartClip(from)
+	if !ok || int(startClip.MaskIndex) >= to.clipMasks {
+		return dst
+	}
+	full := Clip{Rect: Rect{W: float32(s.Width), H: float32(s.Height)}, MaskIndex: -1}
+	dst.copyFrom(s, from, to, 0, 0, 1, copyOptions{
+		extract:      true,
+		hasStartClip: startClip != full,
+		startClip:    startClip,
+	})
+	dst.copyMaskMap = nil
+	dst.copyEpoch = 0
+	if !dst.Drawn(Pos{}) {
+		return &Scene{Width: s.Width, Height: s.Height}
+	}
+	return dst
+}
+
 func (s *Scene) CopyFrom(src *Scene, from, to Pos, dx, dy, alpha float32) {
-	s.copyFrom(src, from, to, dx, dy, alpha, 0)
+	s.copyFrom(src, from, to, dx, dy, alpha, copyOptions{})
 }
 
 // CopyInOuterClip copies [from, to], skipping outerMaskDepth active outer masks.
 func (s *Scene) CopyInOuterClip(src *Scene, from, to Pos, dx, dy, alpha float32, outerMaskDepth int) {
-	s.copyFrom(src, from, to, dx, dy, alpha, outerMaskDepth)
+	s.copyFrom(src, from, to, dx, dy, alpha, copyOptions{outerMaskDepth: outerMaskDepth})
 }
 
-func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, outerMaskDepth int) {
+func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, opts copyOptions) {
+	outerMaskDepth := opts.outerMaskDepth
 	if to.cmds < from.cmds {
 		return
 	}
@@ -1834,6 +1998,9 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, outerM
 	for i, c := range cmds {
 		if c.Kind == CmdClip {
 			if first+i == to.cmds-1 && c.Start >= to.clips {
+				if to.clips <= 0 || to.clips > len(src.Clips) {
+					return
+				}
 				clips[i] = src.Clips[to.clips-1]
 			} else {
 				clips[i] = src.Clips[c.Start]
@@ -1893,8 +2060,8 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, outerM
 		s.copyMaskMap[srcIdx] = copyMaskSlot{epoch: copyEpoch, dstIdx: dstIdx, base: curBase}
 		return dstIdx
 	}
-	var hasPendingClip bool
-	var pendingClip Clip
+	hasPendingClip := opts.hasStartClip
+	pendingClip := opts.startClip
 	flushClip := func() {
 		if !hasPendingClip {
 			return
@@ -1996,8 +2163,10 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, outerM
 		case CmdClip:
 			if first+i < from.cmds && c.Start < from.clips {
 				// Selected before from and not overwritten by a clip in
-				// the range: not part of the copy.
-				hasPendingClip = false
+				// the range: not part of the copy. Keep startClip when extracting.
+				if !opts.extract {
+					hasPendingClip = false
+				}
 				continue
 			}
 			pendingClip = clips[i]
@@ -2060,7 +2229,9 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, outerM
 	if wrapped {
 		s.popOneLayer(true)
 	}
-	s.setClip(base)
+	if !opts.extract {
+		s.setClip(base)
+	}
 }
 
 // popCopiedLayer ends the innermost layer CopyFrom opened and reports whether

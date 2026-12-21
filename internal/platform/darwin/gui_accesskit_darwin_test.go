@@ -82,24 +82,35 @@ func TestGUIAccessKitFallback(t *testing.T) {
 	t.Setenv("AMBI_ACCESSKIT_LIB", filepath.Join(t.TempDir(), "missing.dylib"))
 	w := openWindow(t, platform.WindowOptions{Title: "AccessKit missing", Hidden: true}, &recorder{})
 	onMain(t, func() {
-		if !w.PublishesAccessibility() {
-			t.Errorf("built-in accessibility fallback did not report PublishesAccessibility() == true")
+		if w.PublishesAccessibility() {
+			t.Errorf("built-in accessibility fallback reported PublishesAccessibility() == true before first query")
 		}
 		w.SetAccessibility(&platform.AXNode{Role: "window", Children: []*platform.AXNode{
 			{ID: "button", Role: "button", Checked: -1, Actions: []string{"press"}},
 		}})
+		if w.PublishesAccessibility() {
+			t.Errorf("built-in accessibility fallback activated on SetAccessibility before any query")
+		}
 		kids := axArray(send(w.view, "accessibilityChildren"))
-		if w.accessKit != nil || w.view.Class() != clsView || len(kids) != 1 || kids[0].Class() != clsAXElement {
-			t.Errorf("missing library did not use the built-in accessibility tree")
+		if w.accessKit != nil || w.view.Class() != clsView || !w.PublishesAccessibility() || len(kids) != 1 || kids[0].Class() != clsAXElement {
+			t.Errorf("missing library did not lazily activate the built-in accessibility tree")
 		}
 	})
 
 	t.Setenv("AMBI_ACCESSKIT", "0")
 	wDisabled := openWindow(t, platform.WindowOptions{Title: "AccessKit disabled", Hidden: true}, &recorder{})
 	onMain(t, func() {
-		if wDisabled.accessKit != nil || !wDisabled.PublishesAccessibility() {
-			t.Errorf("AMBI_ACCESSKIT=0 accessKit=%v publishes=%v, want nil/true",
+		if wDisabled.accessKit != nil || wDisabled.PublishesAccessibility() {
+			t.Errorf("AMBI_ACCESSKIT=0 accessKit=%v publishes=%v, want nil/false before first query",
 				wDisabled.accessKit, wDisabled.PublishesAccessibility())
+		}
+		wDisabled.SetAccessibility(&platform.AXNode{Role: "window", Children: []*platform.AXNode{
+			{ID: "button", Role: "button", Checked: -1, Actions: []string{"press"}},
+		}})
+		kids := axArray(send(wDisabled.view, "accessibilityChildren"))
+		if !wDisabled.PublishesAccessibility() || len(kids) != 1 || kids[0].Class() != clsAXElement {
+			t.Errorf("AMBI_ACCESSKIT=0 did not lazily activate on first query: publishes=%v kids=%v",
+				wDisabled.PublishesAccessibility(), kids)
 		}
 	})
 }

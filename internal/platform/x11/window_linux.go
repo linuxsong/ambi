@@ -168,8 +168,9 @@ type window struct {
 	rateStale            bool          // interval must be queried again (moved, resized, CRTCs changed)
 	cursor               platform.Cursor
 	clicks               clickCounter
-	downClicks           [3]int // click count of the press, repeated on release
-	motionTime           uint64 // server time of the earliest MotionNotify coalesced into the next one; 0 when none
+	buttons              platform.PointerButtons
+	downClicks           [platform.PointerButtonCount]int // click count of the press, repeated on release
+	motionTime           uint64                           // server time of the earliest MotionNotify coalesced into the next one; 0 when none
 
 	textActive bool
 	textID     string // ID of the active text field
@@ -1366,6 +1367,7 @@ func (w *window) Hide() {
 	w.pendingResize = x11PendingResize{}
 	w.normalCandidate = x11NormalCandidate{}
 	w.leaveExternalDrag()
+	w.resetPointerButtons()
 	if p.xi != nil {
 		p.xi.endWindowGestures(w)
 	}
@@ -1546,6 +1548,19 @@ func (w *window) fitOversizedNormalToFrame() {
 	w.h.Resized(lw, lh, s)
 }
 
+// resetPointerButtons clears the held button mask, click tracking, and primary
+// decoration drag flag, returning the mask that was held before the reset.
+func (w *window) resetPointerButtons() platform.PointerButtons {
+	held := w.buttons
+	w.buttons = 0
+	w.downClicks = [platform.PointerButtonCount]int{}
+	w.clicks.reset()
+	if d := w.decoration; d != nil {
+		d.primaryHeld = false
+	}
+	return held
+}
+
 func (w *window) handle(ev *xEvent) {
 	p := w.p
 	switch ev.any().Type {
@@ -1580,7 +1595,35 @@ func (w *window) handle(ev *xEvent) {
 		e := eventAs[xCrossingEvent](ev)
 		if e.Detail != notifyInferior {
 			w.setResizeCursor(0)
-			w.h.Pointer(platform.PointerEvent{Kind: platform.PointerLeave, X: w.logical(e.X), Y: w.logical(e.Y), Mods: modifiersFromState(e.State), Time: inputTime(e.Time)})
+			x, y := w.logical(e.X), w.logical(e.Y)
+			mods := modifiersFromState(e.State)
+			at := inputTime(e.Time)
+			if e.Mode == notifyGrab && w.resetPointerButtons() != 0 {
+				w.h.Pointer(platform.PointerEvent{
+					Phase:   platform.PointerCancel,
+					Type:    platform.PointerMouse,
+					Primary: true,
+					X:       x,
+					Y:       y,
+					Button:  platform.PointerButtonNone,
+					Buttons: 0,
+					Mods:    mods,
+					Time:    at,
+				})
+				if w.closed {
+					return
+				}
+			}
+			w.h.Pointer(platform.PointerEvent{
+				Phase:   platform.PointerLeave,
+				Type:    platform.PointerMouse,
+				Primary: true,
+				X:       x,
+				Y:       y,
+				Buttons: w.buttons,
+				Mods:    mods,
+				Time:    at,
+			})
 		}
 	case evFocusIn, evFocusOut:
 		w.focusChange(eventAs[xFocusChangeEvent](ev))
@@ -1648,8 +1691,8 @@ func (w *window) handle(ev *xEvent) {
 			p.xi.endWindowGestures(w)
 		}
 		w.syncAccessibilityFocus()
+		w.resetPointerButtons()
 		if d := w.decoration; d != nil {
-			d.primaryHeld = false
 			d.moveResize = false
 		}
 		w.setResizeCursor(0)
@@ -1747,12 +1790,30 @@ func (w *window) button(e *xButtonEvent) {
 		if w.decoration != nil && w.decorationButton(e, x, y) {
 			return
 		}
-		pe := platform.PointerEvent{Kind: platform.PointerUp, X: x, Y: y, Button: b, Mods: mods, Time: inputTime(e.Time)}
-		if down {
-			pe.Kind = platform.PointerDown
-			w.downClicks[b] = w.clicks.press(b, uint32(e.Time), x, y, w.p.DoubleClickInterval())
+		bit, okMask := b.Mask()
+		idx, okIdx := b.Index()
+		if !okMask || !okIdx {
+			return
 		}
-		pe.Clicks = max(w.downClicks[b], 1)
+		pe := platform.PointerEvent{
+			Phase:   platform.PointerUp,
+			Type:    platform.PointerMouse,
+			Primary: true,
+			X:       x,
+			Y:       y,
+			Button:  b,
+			Mods:    mods,
+			Time:    inputTime(e.Time),
+		}
+		if down {
+			pe.Phase = platform.PointerDown
+			w.buttons |= bit
+			w.downClicks[idx] = w.clicks.press(b, uint32(e.Time), x, y, w.p.DoubleClickInterval())
+		} else {
+			w.buttons &^= bit
+		}
+		pe.Buttons = w.buttons
+		pe.Clicks = max(w.downClicks[idx], 1)
 		w.h.Pointer(pe)
 		return
 	}

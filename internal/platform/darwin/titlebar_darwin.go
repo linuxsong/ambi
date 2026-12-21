@@ -321,6 +321,7 @@ func (w *window) BeginMove() {
 	}
 	event := bar.mouseDown
 	bar.mouseDown = 0
+	w.buttons &^= platform.PointerButtonsPrimary
 	defer send(event, "release")
 	send(w.nsWindow, "performWindowDragWithEvent:", event)
 }

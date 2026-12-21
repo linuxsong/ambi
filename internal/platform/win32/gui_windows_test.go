@@ -131,7 +131,7 @@ func (r *recorder) WindowRegionAt(x, y float32) platform.WindowRegion {
 }
 
 func (r *recorder) Pointer(e platform.PointerEvent) {
-	if e.Kind == platform.PointerDown {
+	if e.Phase == platform.PointerDown {
 		r.log = append(r.log, "down")
 	}
 	r.pointers = append(r.pointers, e)
@@ -214,15 +214,17 @@ func keyLog(keys []platform.KeyEvent) []string {
 	return out
 }
 
-// buttonLog writes presses and releases as "down0x2" (button 0, 2 clicks).
+// buttonLog writes presses, releases, and cancels as "down1x2" / "cancel0x0".
 func buttonLog(events []platform.PointerEvent) []string {
 	var out []string
 	for _, e := range events {
-		switch e.Kind {
+		switch e.Phase {
 		case platform.PointerDown:
 			out = append(out, fmt.Sprintf("down%dx%d", e.Button, e.Clicks))
 		case platform.PointerUp:
 			out = append(out, fmt.Sprintf("up%dx%d", e.Button, e.Clicks))
+		case platform.PointerCancel:
+			out = append(out, fmt.Sprintf("cancel%dx%d", e.Button, e.Clicks))
 		}
 	}
 	return out
@@ -604,21 +606,36 @@ func (h *harness) moveTo(pt point) {
 	}
 }
 
-func (h *harness) button(b platform.MouseButton, down bool) {
+func (h *harness) button(b platform.PointerButton, down bool) {
 	h.t.Helper()
-	flags := [...][2]uint32{
-		platform.ButtonLeft:   {mouseLeftDown, mouseLeftUp},
-		platform.ButtonRight:  {mouseRightDown, mouseRightUp},
-		platform.ButtonMiddle: {mouseMiddleDown, mouseMiddleUp},
-	}[b]
-	if down {
-		h.send(mouseRecord(flags[0], 0))
-	} else {
-		h.send(mouseRecord(flags[1], 0))
+	var flag uint32
+	switch b {
+	case platform.PointerButtonPrimary:
+		if down {
+			flag = mouseLeftDown
+		} else {
+			flag = mouseLeftUp
+		}
+	case platform.PointerButtonSecondary:
+		if down {
+			flag = mouseRightDown
+		} else {
+			flag = mouseRightUp
+		}
+	case platform.PointerButtonMiddle:
+		if down {
+			flag = mouseMiddleDown
+		} else {
+			flag = mouseMiddleUp
+		}
+	default:
+		h.fatalf("unsupported simulated button %v", b)
+		return
 	}
+	h.send(mouseRecord(flag, 0))
 }
 
-func (h *harness) click(b platform.MouseButton) {
+func (h *harness) click(b platform.PointerButton) {
 	h.t.Helper()
 	h.button(b, true)
 	h.button(b, false)
@@ -953,7 +970,7 @@ func TestWin32Input(t *testing.T) {
 		h.moveTo(h.screen(w, 50, 40))
 		h.waitFor("Move", func() bool {
 			e := lastPointer(r)
-			return e.Kind == platform.PointerMove && near(e.X, 50) && near(e.Y, 40)
+			return e.Phase == platform.PointerMove && near(e.X, 50) && near(e.Y, 40)
 		}, pointerDump)
 		h.do(func() { w.SetCursor(platform.CursorText) })
 		h.moveTo(h.screen(w, 52, 40)) // WM_SETCURSOR sets it again
@@ -968,23 +985,23 @@ func TestWin32Input(t *testing.T) {
 		// Clicks in a row count up; after the double-click time they start
 		// again, and other buttons count on their own.
 		reset()
-		h.click(platform.ButtonLeft)
-		h.click(platform.ButtonLeft)
-		h.click(platform.ButtonLeft)
+		h.click(platform.PointerButtonPrimary)
+		h.click(platform.PointerButtonPrimary)
+		h.click(platform.PointerButtonPrimary)
 		h.waitFor("3 clicks", func() bool { return len(buttonLog(r.pointers)) == 6 }, pointerDump)
 		time.Sleep(time.Duration(call(procGetDoubleClickTime)+100) * time.Millisecond)
-		h.click(platform.ButtonLeft)
-		h.click(platform.ButtonRight)
-		h.click(platform.ButtonMiddle)
+		h.click(platform.PointerButtonPrimary)
+		h.click(platform.PointerButtonSecondary)
+		h.click(platform.PointerButtonMiddle)
 		h.waitFor("more clicks", func() bool { return len(buttonLog(r.pointers)) == 12 }, pointerDump)
 		h.do(func() {
-			want := []string{"down0x1", "up0x1", "down0x2", "up0x2", "down0x3", "up0x3",
-				"down0x1", "up0x1", "down1x1", "up1x1", "down2x1", "up2x1"}
+			want := []string{"down1x1", "up1x1", "down1x2", "up1x2", "down1x3", "up1x3",
+				"down1x1", "up1x1", "down2x1", "up2x1", "down3x1", "up3x1"}
 			if got := buttonLog(r.pointers); !reflect.DeepEqual(got, want) {
 				t.Errorf("buttons %v, want %v", got, want)
 			}
 			for _, e := range r.pointers {
-				if e.Kind == platform.PointerDown && (!near(e.X, 52) || !near(e.Y, 40)) {
+				if e.Phase == platform.PointerDown && (!near(e.X, 52) || !near(e.Y, 40)) {
 					t.Errorf("press at %v, %v", e.X, e.Y)
 				}
 			}
@@ -993,17 +1010,17 @@ func TestWin32Input(t *testing.T) {
 		// A drag keeps reporting outside the window; the release there
 		// reports Up and then Leave.
 		reset()
-		h.button(platform.ButtonLeft, true)
+		h.button(platform.PointerButtonPrimary, true)
 		h.moveTo(outside)
-		h.waitFor("captured move", func() bool { e := lastPointer(r); return e.Kind == platform.PointerMove && e.X < 0 }, pointerDump)
-		h.button(platform.ButtonLeft, false)
-		h.waitFor("Leave", func() bool { return lastPointer(r).Kind == platform.PointerLeave }, pointerDump)
+		h.waitFor("captured move", func() bool { e := lastPointer(r); return e.Phase == platform.PointerMove && e.X < 0 }, pointerDump)
+		h.button(platform.PointerButtonPrimary, false)
+		h.waitFor("Leave", func() bool { return lastPointer(r).Phase == platform.PointerLeave }, pointerDump)
 		h.do(func() {
-			if got := buttonLog(r.pointers); !reflect.DeepEqual(got, []string{"down0x1", "up0x1"}) {
+			if got := buttonLog(r.pointers); !reflect.DeepEqual(got, []string{"down1x1", "up1x1"}) {
 				t.Errorf("drag buttons %v", got)
 			}
 			for _, e := range r.pointers {
-				if e.Kind == platform.PointerUp && (e.X >= 0 || e.Y >= 0) {
+				if e.Phase == platform.PointerUp && (e.X >= 0 || e.Y >= 0) {
 					t.Errorf("release outside %+v", e)
 				}
 			}
@@ -1012,20 +1029,20 @@ func TestWin32Input(t *testing.T) {
 		// Losing capture cancels the held button outside the window;
 		// the real release then reports nothing.
 		h.moveTo(h.screen(w, 60, 50))
-		h.waitFor("Move", func() bool { e := lastPointer(r); return e.Kind == platform.PointerMove && near(e.X, 60) }, pointerDump)
+		h.waitFor("Move", func() bool { e := lastPointer(r); return e.Phase == platform.PointerMove && near(e.X, 60) }, pointerDump)
 		reset()
-		h.button(platform.ButtonLeft, true)
+		h.button(platform.PointerButtonPrimary, true)
 		h.waitFor("Down", func() bool { return len(buttonLog(r.pointers)) == 1 }, pointerDump)
 		h.do(func() { call(procReleaseCapture) })
-		h.button(platform.ButtonLeft, false)
+		h.button(platform.PointerButtonPrimary, false)
 		h.moveTo(h.screen(w, 61, 50))
 		h.waitFor("Move", func() bool { return near(lastPointer(r).X, 61) }, pointerDump)
 		h.do(func() {
-			if got := buttonLog(r.pointers); !reflect.DeepEqual(got, []string{"down0x1", "up0x0"}) {
+			if got := buttonLog(r.pointers); !reflect.DeepEqual(got, []string{"down1x1", "cancel0x0"}) {
 				t.Errorf("capture lost: buttons %v", got)
 			}
 			for _, e := range r.pointers {
-				if e.Kind == platform.PointerUp && (e.X >= 0 || e.Y >= 0) {
+				if e.Phase == platform.PointerCancel && (e.X >= 0 || e.Y >= 0) {
 					t.Errorf("capture lost inside window: %+v", e)
 				}
 			}
@@ -1251,11 +1268,11 @@ func TestWin32ModalResize(t *testing.T) {
 		}
 		held := true
 		note("== press on the right edge")
-		h.button(platform.ButtonLeft, true)
+		h.button(platform.PointerButtonPrimary, true)
 		// A failed wait must release capture before the harness can quit.
 		defer func() {
 			if held {
-				h.button(platform.ButtonLeft, false)
+				h.button(platform.PointerButtonPrimary, false)
 			}
 		}()
 		if !h.poll(2*time.Second, func() bool { return w.inSizeMove }) {
@@ -1265,11 +1282,11 @@ func TestWin32ModalResize(t *testing.T) {
 			// keep the trace to see where the first press went.
 			t.Logf("no resize loop 2s after the press (%s); pressing again", state())
 			keepTrace()
-			h.button(platform.ButtonLeft, false)
+			h.button(platform.PointerButtonPrimary, false)
 			h.activate(w)
 			h.moveTo(edge)
 			note("== press on the right edge again")
-			h.button(platform.ButtonLeft, true)
+			h.button(platform.PointerButtonPrimary, true)
 		}
 		h.waitFor("the resize loop", func() bool { return w.inSizeMove }, state)
 
@@ -1289,7 +1306,7 @@ func TestWin32ModalResize(t *testing.T) {
 			h.waitFor("Resized", func() bool { return w.width >= physical(300, s)+20*i-1 },
 				func() string { return fmt.Sprintf("width %d, resized %v", w.width, r.resized) })
 		}
-		h.button(platform.ButtonLeft, false)
+		h.button(platform.PointerButtonPrimary, false)
 		held = false
 		h.waitFor("the end of the resize loop", func() bool { return !w.inSizeMove })
 		h.do(func() {

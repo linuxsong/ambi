@@ -167,7 +167,7 @@ func measureATSPIX11Frames(b *testing.B, p platform.Platform, w *windowRuntime, 
 		}
 		draw()
 	case "Hover":
-		w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 40, Y: 25})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 40, Y: 25})
 		draw()
 	}
 	apply := func(i int) {
@@ -179,7 +179,7 @@ func measureATSPIX11Frames(b *testing.B, p platform.Platform, w *windowRuntime, 
 				w.key(platform.KeyEvent{Down: true, Key: "backspace"})
 			}
 		case "Hover":
-			w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: float32(160 - (i%2)*120), Y: 25})
+			w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: float32(160 - (i%2)*120), Y: 25})
 		case "Scroll":
 			w.scrollEvent(platform.ScrollEvent{X: 90, Y: 90, DY: float32(36 - (i%2)*72), Precise: true})
 		case "Rebuild":

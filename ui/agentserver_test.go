@@ -1405,8 +1405,8 @@ func TestAgentHiddenWindowAndFrozenTrayPanelFlush(t *testing.T) {
 	b := mustBounds(t, pw, "panelRoot/ps")
 	pw.do(func() {
 		x := b.X + sliderKnob/2 + 0.7*(b.Width-sliderKnob)
-		pw.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x, Y: b.Y + b.Height/2, Button: platform.ButtonLeft, Clicks: 1})
-		pw.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: x, Y: b.Y + b.Height/2, Button: platform.ButtonLeft})
+		pw.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: x, Y: b.Y + b.Height/2, Button: platform.PointerButtonPrimary, Clicks: 1})
+		pw.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: x, Y: b.Y + b.Height/2, Button: platform.PointerButtonPrimary})
 	})
 	ht.Run(func(*App) { tr.ClosePanel() })
 	pw.do(func() {

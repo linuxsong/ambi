@@ -119,7 +119,7 @@ func TestPointerSeatSerialAndFrames(t *testing.T) {
 	if w.pressSeat != s.proxy || w.pressSerial != 14 {
 		t.Fatalf("caption press = seat %d, serial %d", w.pressSeat, w.pressSerial)
 	}
-	if len(h.pointers) != 4 || h.pointers[0].Kind != platform.PointerMove || h.pointers[0].X != 32 || h.pointers[0].Y != 8 || h.pointers[3].Clicks != 2 {
+	if len(h.pointers) != 4 || h.pointers[0].Phase != platform.PointerMove || h.pointers[0].Button != platform.PointerButtonNone || h.pointers[0].X != 32 || h.pointers[0].Y != 8 || h.pointers[3].Clicks != 2 {
 		t.Fatalf("pointers = %+v", h.pointers)
 	}
 	other := inputSeat{input: s.input, version: 9, proxy: 8}
@@ -136,7 +136,7 @@ func TestPointerSeatSerialAndFrames(t *testing.T) {
 		t.Fatalf("scrolls = %+v", h.scrolls)
 	}
 	s.pointerEvent(1, []uintptr{15, 5})
-	if w.pressSeat != 0 || h.pointers[4].Kind != platform.PointerCancel || h.pointers[5].Kind != platform.PointerLeave || h.scrolls[1].Phase != platform.ScrollEnd {
+	if w.pressSeat != 0 || h.pointers[4].Phase != platform.PointerCancel || h.pointers[4].Button != platform.PointerButtonNone || h.pointers[5].Phase != platform.PointerLeave || h.scrolls[1].Phase != platform.ScrollEnd {
 		t.Fatal("lost pointer did not end the caption grab and gesture")
 	}
 }
@@ -198,13 +198,13 @@ func TestPointerCapabilityRevocationCancelsPressedButtons(t *testing.T) {
 	s.pointerEvent(3, []uintptr{4, 4, 0x112, 1})
 	s.capabilities(0)
 	s.capabilities(0)
-	if s.mouseDown || s.pressedButtons != 0 || s.pointed != nil || s.pointer != 0 {
+	if s.pressedButtons != 0 || s.pointed != nil || s.pointer != 0 {
 		t.Fatal("lost pointer retained press or focus")
 	}
 	got := h.pointers[4:]
-	if len(got) != 3 || got[0].Kind != platform.PointerCancel || got[0].Button != platform.ButtonLeft ||
-		got[1].Kind != platform.PointerCancel || got[1].Button != platform.ButtonMiddle || got[2].Kind != platform.PointerLeave {
-		t.Fatalf("capability loss delivered %+v", got)
+	if len(got) != 2 || got[0].Phase != platform.PointerCancel || got[0].Button != platform.PointerButtonNone ||
+		got[0].Buttons != 0 || !got[0].Primary || got[1].Phase != platform.PointerLeave {
+		t.Fatalf("capability loss delivered %+v, want 1 whole-stream PointerCancel + PointerLeave", got)
 	}
 }
 
@@ -350,9 +350,12 @@ func TestWaylandDynamicDoubleClickIntervalPointerAndDirectDevice(t *testing.T) {
 	if len(h.pointers) < 3 || h.pointers[2].Clicks != 1 {
 		t.Fatalf("200ms dynamic pointer interval clicks = %+v, want 1", h.pointers)
 	}
+	s.pointerEvent(3, []uintptr{8, 2305, 0x110, 0})
+	if s.pressedButtons != 0 {
+		t.Fatalf("primary release left pressedButtons=%v, want 0", s.pressedButtons)
+	}
 
 	dp := &directPointer{window: w, x: 20, y: 20}
-	s.mouseDown = false
 	s.directGrab = nil
 	s.directDown(dp, 10, 3000)
 	s.directGrab = nil
@@ -364,5 +367,116 @@ func TestWaylandDynamicDoubleClickIntervalPointerAndDirectDevice(t *testing.T) {
 	s.directDown(dp, 12, 3450) // > 200ms -> resets to 1
 	if dp.clicks != 1 {
 		t.Fatalf("direct device slow interval clicks = %d, want 1", dp.clicks)
+	}
+}
+
+func TestWaylandButtonMappingAndChordButtonsMask(t *testing.T) {
+	cases := []struct {
+		code uint32
+		want platform.PointerButton
+		ok   bool
+	}{
+		{0x110, platform.PointerButtonPrimary, true},
+		{0x111, platform.PointerButtonSecondary, true},
+		{0x112, platform.PointerButtonMiddle, true},
+		{0x113, platform.PointerButtonBack, true},
+		{0x114, platform.PointerButtonForward, true},
+		{0x10f, platform.PointerButtonNone, false},
+		{0x115, platform.PointerButtonNone, false},
+	}
+	for _, tc := range cases {
+		got, ok := waylandPointerButton(tc.code)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("waylandPointerButton(%#x) = (%v, %v), want (%v, %v)", tc.code, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	h := &inputRecorder{}
+	w := &window{handler: h}
+	p := &Platform{windows: map[uintptr]*window{5: w}}
+	s := &inputSeat{input: &input{p: p}, pointer: 1, pointed: w}
+
+	s.pointerEvent(3, []uintptr{1, 10, 0x110, 1}) // primary down
+	s.pointerEvent(3, []uintptr{2, 20, 0x113, 1}) // back down (chord)
+	s.motion(30*256, 40*256, time.Time{})
+	s.pointerEvent(3, []uintptr{3, 30, 0x113, 0}) // back up
+	s.pointerEvent(3, []uintptr{4, 40, 0x110, 0}) // primary up
+
+	if len(h.pointers) != 5 {
+		t.Fatalf("events = %+v, want 5", h.pointers)
+	}
+	want := []struct {
+		phase   platform.PointerPhase
+		button  platform.PointerButton
+		buttons platform.PointerButtons
+	}{
+		{platform.PointerDown, platform.PointerButtonPrimary, platform.PointerButtonsPrimary},
+		{platform.PointerDown, platform.PointerButtonBack, platform.PointerButtonsPrimary | platform.PointerButtonsBack},
+		{platform.PointerMove, platform.PointerButtonNone, platform.PointerButtonsPrimary | platform.PointerButtonsBack},
+		{platform.PointerUp, platform.PointerButtonBack, platform.PointerButtonsPrimary},
+		{platform.PointerUp, platform.PointerButtonPrimary, 0},
+	}
+	for i, w := range want {
+		g := h.pointers[i]
+		if g.Phase != w.phase || g.Button != w.button || g.Buttons != w.buttons || !g.Primary || g.PointerID != 0 {
+			t.Errorf("event[%d] = %+v, want phase=%v btn=%v held=%#x", i, g, w.phase, w.button, w.buttons)
+		}
+	}
+}
+
+func TestWaylandSharedPointerIDPerButtonClicksAndCaptionGrabCleanup(t *testing.T) {
+	h := &inputRecorder{}
+	w := &window{handler: h}
+	in := &input{p: &Platform{windows: map[uintptr]*window{5: w}}}
+	s1 := &inputSeat{input: in, proxy: 1, pointer: 1, pointed: w}
+	s2 := &inputSeat{input: in, proxy: 2, pointer: 2, pointed: w}
+
+	// Pointer IDs must be unique across seats sharing one connection.
+	id1 := s1.allocPointerID()
+	id2 := s2.allocPointerID()
+	if id1 == id2 || id1 <= 0 || id2 <= 0 {
+		t.Fatalf("seat pointer IDs collided or non-positive: id1=%d id2=%d", id1, id2)
+	}
+
+	// Chorded side button must not overwrite primary's click count on release.
+	s1.pointerEvent(3, []uintptr{1, 10, 0x110, 1})  // primary down (1)
+	s1.pointerEvent(3, []uintptr{2, 20, 0x110, 0})  // primary up (1)
+	s1.pointerEvent(3, []uintptr{3, 100, 0x110, 1}) // primary down (2)
+	s1.pointerEvent(3, []uintptr{4, 120, 0x113, 1}) // back down (1)
+	s1.pointerEvent(3, []uintptr{5, 130, 0x113, 0}) // back up (1)
+	s1.pointerEvent(3, []uintptr{6, 140, 0x110, 0}) // primary up (must still be 2)
+	if len(h.pointers) != 6 || h.pointers[5].Button != platform.PointerButtonPrimary || h.pointers[5].Clicks != 2 {
+		t.Fatalf("chorded primary up clicks = %+v, want Clicks=2", h.pointers)
+	}
+
+	// Concurrent directGrab: releasing primary clears captionGrabs[w] and calls pointerChrome.
+	h.pointers = nil
+	w.current.csd = true
+	s1.pointerEvent(3, []uintptr{10, 200, 0x110, 1})
+	if s1.pressedButtons != platform.PointerButtonsPrimary || len(h.pointers) != 1 || h.pointers[0].Phase != platform.PointerDown {
+		t.Fatalf("primary down not delivered: pressed=%#x ptrs=%+v", s1.pressedButtons, h.pointers)
+	}
+	s1.captionGrabs = map[*window]*inputSeat{w: s1}
+	w.pressSeat = s1.proxy
+	s1.directGrab = &s1.touchPoint
+	s1.pointerEvent(3, []uintptr{11, 210, 0x110, 0})
+	if s1.captionGrabs[w] != nil || w.pressSeat != 0 || s1.pressedButtons != 0 ||
+		len(h.pointers) != 2 || h.pointers[1].Phase != platform.PointerUp ||
+		h.pointers[1].Button != platform.PointerButtonPrimary || h.pointers[1].Buttons != 0 {
+		t.Fatalf("directGrab primary release grab=%v pressSeat=%d pressed=%#x ptrs=%+v",
+			s1.captionGrabs[w], w.pressSeat, s1.pressedButtons, h.pointers)
+	}
+	s1.directGrab = nil
+
+	// Concurrent directGrab on pointerLeave clears captionGrabs[w] and pressSeat before emitting cancel.
+	s1.pointerEvent(3, []uintptr{20, 300, 0x110, 1})
+	s1.captionGrabs[w] = s1
+	w.pressSeat = s1.proxy
+	s1.directGrab = &s1.touchPoint
+	h.pointers = nil
+	s1.pointerLeave()
+	if s1.captionGrabs[w] != nil || w.pressSeat != 0 || len(h.pointers) != 1 ||
+		h.pointers[0].Phase != platform.PointerCancel || h.pointers[0].Button != platform.PointerButtonNone {
+		t.Fatalf("directGrab pointerLeave grab=%v pressSeat=%d ptrs=%+v", s1.captionGrabs[w], w.pressSeat, h.pointers)
 	}
 }

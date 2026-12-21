@@ -92,9 +92,9 @@ func (f *inputLatencyFixture) center(t *testing.T, id string) Point {
 	return p
 }
 
-func (f *inputLatencyFixture) pointer(kind platform.PointerKind, p Point, at time.Time) {
+func (f *inputLatencyFixture) pointer(kind platform.PointerPhase, p Point, at time.Time) {
 	f.h.do(func() {
-		f.handler.Pointer(platform.PointerEvent{Kind: kind, X: p.X, Y: p.Y, Clicks: 1, Time: at})
+		f.handler.Pointer(platform.PointerEvent{Phase: kind, Button: pointerButtonForPhase(kind, platform.PointerButtonPrimary), X: p.X, Y: p.Y, Clicks: 1, Time: at})
 	})
 }
 
@@ -130,8 +130,8 @@ func TestInputLatencyPointer(t *testing.T) {
 	// Two moves before a frame are one sample from the earlier event.
 	f.h.do(func() {
 		now := time.Now()
-		f.handler.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: button.X, Y: button.Y, Time: now.Add(-20 * time.Millisecond)})
-		f.handler.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: hover.X, Y: hover.Y, Time: now.Add(-age)})
+		f.handler.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: button.X, Y: button.Y, Time: now.Add(-20 * time.Millisecond)})
+		f.handler.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: hover.X, Y: hover.Y, Time: now.Add(-age)})
 	})
 	in = f.one(t)
 	wantLatency(t, "merged moves", in.Continuous, in.HasContinuous, 20*time.Millisecond)
@@ -144,8 +144,8 @@ func TestInputLatencyPointer(t *testing.T) {
 	// in the same frame keeps its own continuous sample.
 	f.h.do(func() {
 		now := time.Now()
-		f.handler.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: button.X, Y: button.Y, Time: now.Add(-age)})
-		f.handler.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: button.X, Y: button.Y, Clicks: 1, Time: now.Add(-2 * age)})
+		f.handler.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: button.X, Y: button.Y, Time: now.Add(-age)})
+		f.handler.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: button.X, Y: button.Y, Clicks: 1, Time: now.Add(-2 * age)})
 	})
 	in = f.one(t)
 	wantLatency(t, "move before press", in.Continuous, in.HasContinuous, age)
@@ -405,7 +405,7 @@ func TestInputLatencyPresentation(t *testing.T) {
 	staticRec := staticW.metricsState.recorder
 	staticGen := staticW.gen
 	staticAt := time.Now().Add(-5 * time.Millisecond)
-	staticHandler.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: inside.X, Y: inside.Y, Time: staticAt})
+	staticHandler.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: inside.X, Y: inside.Y, Time: staticAt})
 	if staticW.needsFrame || len(staticW.styleDirty) != 0 {
 		t.Fatalf("hovering static root unexpectedly dirtied window: needsFrame=%v styleDirty=%v", staticW.needsFrame, staticW.styleDirty)
 	}
@@ -424,7 +424,7 @@ func TestInputLatencyPresentation(t *testing.T) {
 	rec := w.metricsState.recorder
 
 	at := time.Now().Add(-5 * time.Millisecond)
-	handler.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: inside.X, Y: inside.Y, Time: at})
+	handler.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: inside.X, Y: inside.Y, Time: at})
 	handler.Frame(platform.FrameInfo{Signal: time.Now()})
 	handler.Presented(platform.PresentationFeedback{FrameID: dev.lastAcquiredID(), PresentedAt: at.Add(30 * time.Millisecond)})
 	rows := rec.Drain()

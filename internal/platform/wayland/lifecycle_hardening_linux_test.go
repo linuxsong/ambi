@@ -175,27 +175,27 @@ func TestWaylandWindowClosedClearsMouseDownAndUnblocksTouch(t *testing.T) {
 
 	// Hold primary mouse button down on w1, then close w1 before button release arrives.
 	seat.pointerEvent(3, []uintptr{101, 10, 0x110, 1})
-	if !seat.mouseDown {
-		t.Fatal("pointerEvent button down did not set seat.mouseDown=true")
+	if seat.pressedButtons != platform.PointerButtonsPrimary {
+		t.Fatalf("pointerEvent button down pressedButtons=%v, want Primary", seat.pressedButtons)
 	}
 	w1.Close()
-	if seat.pointed != nil || seat.mouseDown {
-		t.Fatalf("windowClosed left stale pointer state: pointed=%v mouseDown=%v", seat.pointed, seat.mouseDown)
+	if seat.pointed != nil || seat.pressedButtons != 0 {
+		t.Fatalf("windowClosed left stale pointer state: pointed=%v pressedButtons=%v", seat.pointed, seat.pressedButtons)
 	}
 
 	// Late pointer enter and button press targeting a closed window still in p.windows
-	// must neither re-attach s.pointed nor set s.mouseDown=true.
+	// must neither re-attach s.pointed nor set s.pressedButtons.
 	beforeLatePointers := len(h1.pointers)
 	seat.pointerEvent(0, []uintptr{201, w1.surface, 2560, 2560})
 	seat.pointerEvent(3, []uintptr{202, 12, 0x110, 1})
-	if seat.pointed != nil || seat.mouseDown || len(h1.pointers) != beforeLatePointers {
-		t.Fatalf("late pointer events targeted closed window w1: pointed=%v mouseDown=%v pointers=%d (want %d)",
-			seat.pointed, seat.mouseDown, len(h1.pointers), beforeLatePointers)
+	if seat.pointed != nil || seat.pressedButtons != 0 || len(h1.pointers) != beforeLatePointers {
+		t.Fatalf("late pointer events targeted closed window w1: pointed=%v pressedButtons=%v pointers=%d (want %d)",
+			seat.pointed, seat.pressedButtons, len(h1.pointers), beforeLatePointers)
 	}
 
-	// Touch press on remaining window w2 must succeed instead of staying blocked by stale mouseDown.
+	// Touch press on remaining window w2 must succeed instead of staying blocked by stale pressedButtons.
 	seat.touchEvent(0, []uintptr{200, 11, w2.surface, 0, 5120, 5120})
-	if seat.directGrab == nil || seat.directGrab.window != w2 || len(h2.pointers) == 0 || h2.pointers[0].Kind != platform.PointerDown {
+	if seat.directGrab == nil || seat.directGrab.window != w2 || len(h2.pointers) == 0 || h2.pointers[0].Phase != platform.PointerDown {
 		t.Fatalf("touch press remained blocked after pointed window closed: directGrab=%v pointers=%+v", seat.directGrab, h2.pointers)
 	}
 }

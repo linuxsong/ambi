@@ -441,8 +441,8 @@ func TestRefFocusYieldsToEarlierClick(t *testing.T) {
 	must(t, err)
 	h.do(func() {
 		for _, p := range []Point{open, at} {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
 		}
 	})
 	h.Settle()

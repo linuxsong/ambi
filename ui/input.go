@@ -77,19 +77,26 @@ func targetUntil(f *frame, hit *node, ok, stop func(*node) bool) *node {
 	return nil
 }
 
+func isLegacyPointerButton(b platform.PointerButton) bool {
+	return b == platform.PointerButtonPrimary || b == platform.PointerButtonSecondary || b == platform.PointerButtonMiddle
+}
+
 func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	if w.isClosingOrClosed() {
 		return
 	}
+	if (e.Phase == platform.PointerDown || e.Phase == platform.PointerUp) && !isLegacyPointerButton(e.Button) {
+		return
+	}
 	if !w.canAcceptSyncInput() {
-		if e.Kind == platform.PointerCancel {
+		if e.Phase == platform.PointerCancel {
 			w.pointerCancelBusy(e)
 		} else {
 			w.enqueuePendingPointer(e)
 		}
 		return
 	}
-	if e.Kind == platform.PointerCancel {
+	if e.Phase == platform.PointerCancel {
 		scope := w.enterInputDispatch(false)
 		defer w.abortInputDispatch(scope)
 		w.pointerCancelBody(e)
@@ -99,7 +106,7 @@ func (w *windowRuntime) pointer(e platform.PointerEvent) {
 	if w.presented == nil {
 		return
 	}
-	scope := w.enterInputDispatch(e.Kind == platform.PointerDown || e.Kind == platform.PointerUp)
+	scope := w.enterInputDispatch(e.Phase == platform.PointerDown || e.Phase == platform.PointerUp)
 	defer w.abortInputDispatch(scope)
 	w.pointerBody(e, false, w.hideGeneration)
 	w.finishInputDispatch(scope)
@@ -109,14 +116,17 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	if w.presented == nil || w.isClosingOrClosed() {
 		return
 	}
+	if (e.Phase == platform.PointerDown || e.Phase == platform.PointerUp) && !isLegacyPointerButton(e.Button) {
+		return
+	}
 	w.interact.recordPointerEdge(e)
 	prevCtx := w.interact.pushDiscreteInputCtx(e)
 	defer w.interact.popDiscreteInputCtx(prevCtx)
-	if e.Kind == platform.PointerDown || e.Kind == platform.PointerUp {
+	if e.Phase == platform.PointerDown || e.Phase == platform.PointerUp {
 		marks, flushScope, ok := w.preparePointerDiscreteInput()
 		w.lockInputAfterFlush()
 		if !ok {
-			if e.Kind == platform.PointerUp && !w.closed {
+			if e.Phase == platform.PointerUp && !w.closed {
 				w.flushAbortReleaseUp(flushScope, e)
 			}
 			return
@@ -128,7 +138,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			if fromQueue {
 				return
 			}
-			if e.Kind == platform.PointerDown && e.Button == platform.ButtonLeft {
+			if e.Phase == platform.PointerDown && e.Button == platform.PointerButtonPrimary {
 				blocker, byFP := w.modalBlock()
 				w.bounceModalBlock(blocker, byFP)
 			}
@@ -138,7 +148,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	}
 	f := w.presented
 	if blocker, byFP := w.modalBlock(); blocker != nil || byFP {
-		if e.Kind == platform.PointerDown && e.Button == platform.ButtonLeft {
+		if e.Phase == platform.PointerDown && e.Button == platform.PointerButtonPrimary {
 			w.bounceModalBlock(blocker, byFP)
 		}
 		return
@@ -147,7 +157,7 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 	w.interact.pointerMods = Modifiers(e.Mods)
 	defer func() { w.interact.pointerMods = 0 }()
 	var downPlan pointerDownPlan
-	if e.Kind == platform.PointerDown {
+	if e.Phase == platform.PointerDown {
 		w.bumpKillSeq()
 		downPlan = w.planPointerDown(f, p, e)
 		if downPlan.hostConflict {
@@ -155,22 +165,25 @@ func (w *windowRuntime) pointerBody(e platform.PointerEvent, fromQueue bool, exp
 			return
 		}
 	}
-	if e.Kind == platform.PointerMove && (w.hidden || w.frozenTrayPanel()) {
+	if e.Phase == platform.PointerMove && (w.hidden || w.frozenTrayPanel()) {
 		return
 	}
 	prevP, hadPrev := w.interact.pointerPos, w.interact.pointerIn
 	keyAtWasSet := false
-	if e.Kind == platform.PointerMove {
+	if e.Phase == platform.PointerMove {
 		if ms := w.activePopupMenu(f); ms != nil && ms.keyAt != nil {
 			keyAtWasSet = true
 		}
 	}
-	w.interact.pointerPos, w.interact.pointerIn = p, e.Kind != platform.PointerLeave
+	w.interact.pointerPos, w.interact.pointerIn = p, e.Phase != platform.PointerLeave
 	w.clearMovedMenuKeyAt(f, p, !w.interact.pointerIn)
 	if w.app.scrollbarPolicyKnown || f.autoHideScrollbars() {
 		defer w.scrollbarPointerChanged(f)
 	}
-	switch e.Kind {
+	switch e.Phase {
+	case platform.PointerCancel:
+		// PointerCancel is handled by pointerCancelBody before pointerBody runs.
+		return
 	case platform.PointerMove:
 		if c := &w.interact.textClick; c.id != "" && c.stop == nil && w.beyondDragThreshold(Point{c.event.X, c.event.Y}, p) {
 			w.cancelTextClick()
@@ -281,14 +294,14 @@ func (w *windowRuntime) pointerUpBody(f *frame, p Point, e platform.PointerEvent
 		}
 		return
 	}
-	if e.Button == platform.ButtonRight {
+	if e.Button == platform.PointerButtonSecondary {
 		return // Right presses open menus on down and do not own left capture.
 	}
-	if deliver && e.Button == platform.ButtonLeft && w.titleBar != nil && w.titleBar.moveArmed {
+	if deliver && e.Button == platform.PointerButtonPrimary && w.titleBar != nil && w.titleBar.moveArmed {
 		w.titleBar.moveArmed = false
 		return
 	}
-	if e.Button == platform.ButtonMiddle {
+	if e.Button == platform.PointerButtonMiddle {
 		id := w.interact.middlePress
 		w.interact.middlePress = ""
 		if deliver {
@@ -299,6 +312,9 @@ func (w *windowRuntime) pointerUpBody(f *frame, p Point, e platform.PointerEvent
 				}
 			}
 		}
+		return
+	}
+	if e.Button != platform.PointerButtonPrimary {
 		return
 	}
 	suppressed := w.interact.primary.gesture.suppressPress
@@ -697,7 +713,7 @@ type pointerDownPlan struct {
 	hostConflict       bool
 }
 
-func (w *windowRuntime) pointerDownAborted(f *frame, btn platform.MouseButton) bool {
+func (w *windowRuntime) pointerDownAborted(f *frame, btn platform.PointerButton) bool {
 	return w.inputRevoked() || w.buttonCanceled(btn) || w.presented != f
 }
 
@@ -715,7 +731,7 @@ func (w *windowRuntime) planPointerDown(f *frame, p Point, e platform.PointerEve
 		plan.kind = downWindowControl
 		return plan
 	}
-	if e.Button == platform.ButtonRight {
+	if e.Button == platform.PointerButtonSecondary {
 		return w.planRightPointerDown(f, plan)
 	}
 	if region == windowDrag {
@@ -725,9 +741,9 @@ func (w *windowRuntime) planPointerDown(f *frame, p Point, e platform.PointerEve
 		return plan
 	}
 	switch e.Button {
-	case platform.ButtonMiddle:
+	case platform.PointerButtonMiddle:
 		return w.planMiddlePointerDown(f, plan)
-	case platform.ButtonLeft:
+	case platform.PointerButtonPrimary:
 		return w.planLeftPointerDown(f, p, e.Clicks, plan)
 	default:
 		return plan
@@ -840,7 +856,7 @@ func (w *windowRuntime) planLeftPointerDown(f *frame, p Point, clicks int, plan 
 // dispatch from a precomputed non-conflicting pointerDownPlan.
 func (w *windowRuntime) executePointerDown(f *frame, p Point, e platform.PointerEvent, plan pointerDownPlan) {
 	w.cancelTextClick()
-	primary := e.Button == platform.ButtonLeft
+	primary := e.Button == platform.PointerButtonPrimary
 	if primary {
 		w.interact.primary.gesture.suppressPress = false
 		w.interact.primary.gesture.linkPressID = ""
@@ -871,7 +887,7 @@ func (w *windowRuntime) executePointerDown(f *frame, p Point, e platform.Pointer
 		w.titleBarPress(e, p)
 		return
 	}
-	if e.Button == platform.ButtonMiddle {
+	if e.Button == platform.PointerButtonMiddle {
 		w.interact.middlePress = ""
 	}
 	switch plan.kind {
@@ -904,7 +920,7 @@ func (w *windowRuntime) resetTitleBarPressState(region windowRegion, primary boo
 	}
 }
 
-func (w *windowRuntime) executeWindowControlPointerDown(f *frame, btn platform.MouseButton, regionNode *node, primary bool) {
+func (w *windowRuntime) executeWindowControlPointerDown(f *frame, btn platform.PointerButton, regionNode *node, primary bool) {
 	if !primary {
 		return
 	}
@@ -982,7 +998,7 @@ func (w *windowRuntime) startScrollbarDrag(f *frame, p Point, n *node, axis scro
 	w.dragScrollbar(f, n, p)
 }
 
-func (w *windowRuntime) commitLeftPointerFocus(f *frame, btn platform.MouseButton, plan pointerDownPlan) bool {
+func (w *windowRuntime) commitLeftPointerFocus(f *frame, btn platform.PointerButton, plan pointerDownPlan) bool {
 	wasFocused := w.focus
 	var focusID string
 	var moveFocus bool

@@ -601,7 +601,7 @@ func TestXInputHierarchyAndMultiDevice(t *testing.T) {
 	cookie.EventType = xiPinchEnd
 	cookie.Data = unsafe.Pointer(&pinchData)
 	p.dispatchXInput(&rawEv)
-	if len(r.pointers) != 2 || r.pointers[0].Kind != platform.PointerDown || r.pointers[1].Kind != platform.PointerUp {
+	if len(r.pointers) != 2 || r.pointers[0].Phase != platform.PointerDown || r.pointers[1].Phase != platform.PointerUp {
 		t.Fatalf("dispatched button events = %+v", r.pointers)
 	}
 	if len(r.scrolls) != 5 || r.scrolls[3].Phase != platform.ScrollBegin || r.scrolls[4].Phase != platform.ScrollEnd {

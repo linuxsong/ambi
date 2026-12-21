@@ -422,9 +422,9 @@ func TestGridViewLiveModelEvents(t *testing.T) {
 				}
 			}
 			p := oldB
-			e := platform.PointerEvent{Kind: platform.PointerDown, X: p.X + p.Width/2, Y: p.Y + p.Height/2, Button: platform.ButtonLeft, Clicks: 2}
+			e := platform.PointerEvent{Phase: platform.PointerDown, X: p.X + p.Width/2, Y: p.Y + p.Height/2, Button: platform.PointerButtonPrimary, Clicks: 2}
 			w.pointer(e)
-			e.Kind = platform.PointerUp
+			e.Phase = platform.PointerUp
 			w.pointer(e)
 			if !selection.Has("c") || !slices.Equal(opened, []int{0, 1}) {
 				t.Fatalf("double-click reordered cell: selection %v, opened %v", selection.Keys(), opened)
@@ -484,9 +484,9 @@ func TestGridViewLiveModelEvents(t *testing.T) {
 		hRev.do(func() {
 			p := hRev.w.presented.byID.get("grid/a").bounds
 			innerRev.Swap(0, 1) // inner: [b, a, c, d] -> wrapper: [d, c, a, b] ("a" at wrapped 2 != old hint 3 != inner 1)
-			e := platform.PointerEvent{Kind: platform.PointerDown, X: p.X + p.Width/2, Y: p.Y + p.Height/2, Button: platform.ButtonLeft, Clicks: 2}
+			e := platform.PointerEvent{Phase: platform.PointerDown, X: p.X + p.Width/2, Y: p.Y + p.Height/2, Button: platform.PointerButtonPrimary, Clicks: 2}
 			hRev.w.pointer(e)
-			e.Kind = platform.PointerUp
+			e.Phase = platform.PointerUp
 			hRev.w.pointer(e)
 		})
 		if !slices.Equal(revOpened, []int{2}) {

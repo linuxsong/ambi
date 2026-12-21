@@ -220,15 +220,15 @@ func TestWindowModalityPhaseDecouple_PhaseAAllowlistNeverCallsProhibitedOutbound
 	// Arm focus (TextInput + KeyCapture), active host capture/hover/popup, and slider drag.
 	tfPt := stage1ElementCenter(t, win.rt, "root/rec/tf")
 	ph := (*platformHandler)(win.rt)
-	ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: tfPt.X, Y: tfPt.Y})
-	ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: tfPt.X, Y: tfPt.Y, Clicks: 1})
-	ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: tfPt.X, Y: tfPt.Y, Clicks: 1})
+	ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: tfPt.X, Y: tfPt.Y})
+	ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: tfPt.X, Y: tfPt.Y, Clicks: 1})
+	ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: tfPt.X, Y: tfPt.Y, Clicks: 1})
 	win.rt.produceFrame(true)
 
 	slPt := stage1ElementCenter(t, win.rt, "root/sl")
-	ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X, Y: slPt.Y})
-	ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: slPt.X, Y: slPt.Y, Clicks: 1})
-	ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X + 20, Y: slPt.Y})
+	ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: slPt.X, Y: slPt.Y})
+	ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: slPt.X, Y: slPt.Y, Clicks: 1})
+	ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: slPt.X + 20, Y: slPt.Y})
 
 	wvSt := win.rt.hosts["root/wv"]
 	if wvSt != nil {
@@ -237,7 +237,7 @@ func TestWindowModalityPhaseDecouple_PhaseAAllowlistNeverCallsProhibitedOutbound
 		win.rt.interact.host.hoverSt = wvSt
 		win.rt.interact.host.captureID = "root/wv"
 		win.rt.interact.host.captureSt = wvSt
-		win.rt.interact.host.captureBtn = platform.ButtonRight
+		win.rt.interact.host.captureBtn = platform.PointerButtonSecondary
 		win.rt.interact.host.buttons = buttonRightMask
 	}
 
@@ -347,12 +347,12 @@ func TestWindowModalityPhaseDecouple_CrossWindowNestedCallbacks_1A_1C(t *testing
 		// Arm drag on W1 and hover on W2.
 		dPt := stage1ElementCenter(t, win1.rt, "root/drag")
 		ph1 := (*platformHandler)(win1.rt)
-		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dPt.X, Y: dPt.Y})
-		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: dPt.X, Y: dPt.Y, Clicks: 1})
-		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dPt.X + 18, Y: dPt.Y})
+		ph1.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dPt.X, Y: dPt.Y})
+		ph1.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: dPt.X, Y: dPt.Y, Clicks: 1})
+		ph1.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dPt.X + 18, Y: dPt.Y})
 
 		hPt := stage1ElementCenter(t, win2.rt, "root/hov")
-		(*platformHandler)(win2.rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: hPt.X, Y: hPt.Y})
+		(*platformHandler)(win2.rt).Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: hPt.X, Y: hPt.Y})
 
 		m1 = app.OpenWindow(WindowOptions{Title: "M1", Modal: WindowModalityApplication, Hidden: true, Width: 180, Height: 120}, emptyView())
 		spy1.blockedCalls, spy2.blockedCalls = nil, nil
@@ -494,9 +494,9 @@ func TestWindowModalityPhaseDecouple_FIFOOrderNoLIFOInversionAndEpochABA(t *test
 		armSlider := func(rt *windowRuntime, id string) {
 			pt := stage1ElementCenter(t, rt, id)
 			ph := (*platformHandler)(rt)
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
 		}
 		armSlider(win1.rt, "root/sl1")
 		armSlider(win2.rt, "root/sl2")
@@ -570,9 +570,9 @@ func TestWindowModalityPhaseDecouple_FIFOOrderNoLIFOInversionAndEpochABA(t *test
 		}{{win1.rt, "root/sl1"}, {win2.rt, "root/sl2"}} {
 			pt := stage1ElementCenter(t, item.rt, item.id)
 			ph := (*platformHandler)(item.rt)
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
 		}
 
 		w2PopOpen = true
@@ -795,9 +795,9 @@ func TestWindowModalityPhaseDecouple_ZeroLayerPendingDirtyConverges(t *testing.T
 
 			btnPt := stage1ElementCenter(t, win.rt, "root/go")
 			ph := (*platformHandler)(win.rt)
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: btnPt.X, Y: btnPt.Y})
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: btnPt.X, Y: btnPt.Y})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
 
 			if !sawPendingMid || midRequests != 0 {
 				t.Fatalf("zero-layer pending dirty did not arm pendingModalDismiss cleanly: pendingMid=%v midReq=%d (totalReq=%d)",
@@ -1044,7 +1044,7 @@ func TestWindowModalityPhaseDecouple_PreRetiredStackCapAndSlowPathSpill(t *testi
 				}))
 				wins[i].rt.produceFrame(true)
 				pt := stage1ElementCenter(t, wins[i].rt, "root/hov")
-				(*platformHandler)(wins[i].rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+				(*platformHandler)(wins[i].rt).Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
 			}
 
 			m := app.OpenWindow(WindowOptions{Title: "M", Modal: WindowModalityApplication, Width: 160, Height: 100}, emptyView())
@@ -1129,9 +1129,9 @@ func TestWindowModalityPhaseDecouple_PanicRecoveryMatrix(t *testing.T) {
 		win.rt.produceFrame(true)
 		pt := stage1ElementCenter(t, win.rt, "root/sl")
 		ph := (*platformHandler)(win.rt)
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
 
 		p.posts = nil
 		var caught any
@@ -1950,12 +1950,12 @@ func TestWindowModalityPhaseDecouple_PanicRetainsLiveWindowQueuesAndPendingClose
 
 		slPt := stage1ElementCenter(t, win1.rt, "root/sl1")
 		ph1 := (*platformHandler)(win1.rt)
-		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X, Y: slPt.Y})
-		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: slPt.X, Y: slPt.Y, Clicks: 1})
-		ph1.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X + 20, Y: slPt.Y})
+		ph1.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: slPt.X, Y: slPt.Y})
+		ph1.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: slPt.X, Y: slPt.Y, Clicks: 1})
+		ph1.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: slPt.X + 20, Y: slPt.Y})
 
 		hovPt := stage1ElementCenter(t, win2.rt, "root/hov")
-		(*platformHandler)(win2.rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: hovPt.X, Y: hovPt.Y})
+		(*platformHandler)(win2.rt).Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: hovPt.X, Y: hovPt.Y})
 
 		spy2.frameRequests = 0
 		p.posts = nil
@@ -2414,9 +2414,9 @@ func TestWindowModalityPhaseDecouple_TruncatedPropagationAcrossSafeExitFrameBody
 		// Arm drag capture on win first, then mount the popover so PointerDown does not light-dismiss it.
 		pt := stage1ElementCenter(t, win.rt, "root/sl")
 		ph := (*platformHandler)(win.rt)
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
 		popOpen = true
 		win.rt.invalidate(v)
 		win.rt.produceFrame(true)
@@ -2738,9 +2738,9 @@ func TestWindowModalityPhaseDecouple_PostCommitStepDrainsWindowFIFOWithoutInterl
 	// Arm drag capture on W1, then mount popover on W1 so modal open queues [Retire, Suppress] on W1.
 	pt := stage1ElementCenter(t, win1.rt, "root/sl1")
 	ph1 := (*platformHandler)(win1.rt)
-	ph1.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-	ph1.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
-	ph1.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
+	ph1.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+	ph1.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
+	ph1.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
 	w1PopOpen = true
 	win1.rt.invalidate(v1)
 	win1.rt.produceFrame(true)
@@ -2861,9 +2861,9 @@ func TestWindowModalityPhaseDecouple_PhaseB0HideReentryAndPhaseBPanicRecovery(t 
 
 	pt := stage1ElementCenter(t, winDrag.rt, "root/sl")
 	ph := (*platformHandler)(winDrag.rt)
-	ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-	ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
-	ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
+	ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+	ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
+	ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X + 20, Y: pt.Y})
 
 	// Hide winHide inside Phase B-0 SetModalBlocked; because Phase A already ended,
 	// winHide.Hide() completes its own platform Hide cleanly without deferring into a hidden queue.
@@ -3140,9 +3140,9 @@ func TestWindowModalityPhaseDecouple_LatchWindowPreservesUnrelatedWindowProgress
 
 	// 3) Pending inputs replay and synchronous Key dispatch must continue working on W2 during latch.
 	btnPt := stage1ElementCenter(t, w2.rt, "root/rec/btn")
-	w2.rt.enqueuePendingPointer(platform.PointerEvent{Kind: platform.PointerMove, X: btnPt.X, Y: btnPt.Y})
-	w2.rt.enqueuePendingPointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
-	w2.rt.enqueuePendingPointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+	w2.rt.enqueuePendingPointer(platform.PointerEvent{Phase: platform.PointerMove, X: btnPt.X, Y: btnPt.Y})
+	w2.rt.enqueuePendingPointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+	w2.rt.enqueuePendingPointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
 	w2.rt.runInputSafeExit()
 	if w2Clicks != 1 || len(w2.rt.pendingInputs) != 0 {
 		t.Fatalf("unrelated W2 pendingInputs starved during latch: clicks=%d pending=%d", w2Clicks, len(w2.rt.pendingInputs))

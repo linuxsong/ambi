@@ -63,8 +63,8 @@ func TestScrollInputInterruptsFromPresentedOffset(t *testing.T) {
 			case "scrollbar":
 				h.do(func() {
 					p := h.w.presented.windowThumb(h.w.presented.byID.get("scroll")).Center()
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft})
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary})
 				})
 			case "keyboard":
 				must(t, h.Press("pagedown"))

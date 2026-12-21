@@ -690,7 +690,7 @@ func TestDisclosureRenderedPixels(t *testing.T) {
 			}
 
 			// Keyboard focus draws the focus ring along the outside edge of the title box.
-			h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 1, Y: 1}) })
+			h.do(func() { h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 1, Y: 1}) })
 			h.Focus("root/ltr-closed/title")
 			h.Advance(time.Second)
 			_, atPhysFocus, atLogFocus := snap()

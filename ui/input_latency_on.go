@@ -293,7 +293,7 @@ func (s *metricsState) foldInput(m *frameMetrics) {
 }
 
 func pointerInputDiscrete(e platform.PointerEvent) bool {
-	return e.Kind == platform.PointerDown || e.Kind == platform.PointerUp
+	return e.Phase == platform.PointerDown || e.Phase == platform.PointerUp
 }
 
 // keyInputDiscrete classifies a key by how the user perceives it (D1168):

@@ -203,8 +203,8 @@ func (w *window) SetModalBlocked(blocked bool) {
 	}
 	w.modalBlocked = blocked
 	if blocked {
+		w.resetPointerButtons()
 		if d := w.decoration; d != nil {
-			d.primaryHeld = false
 			if d.moveResize {
 				d.moveResize = false
 				w.sendWindowManagerMessage(w.p.atoms.netWMMoveResize, [5]int64{

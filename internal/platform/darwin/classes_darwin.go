@@ -150,19 +150,19 @@ func mainApp() *app {
 
 type eventIMP = func(self objc.ID, _ objc.SEL, event objc.ID)
 
-func pointerIMP(kind platform.PointerKind, button platform.MouseButton) eventIMP {
+func pointerIMP(phase platform.PointerPhase, button platform.PointerButton) eventIMP {
 	return func(self objc.ID, _ objc.SEL, event objc.ID) {
 		if w := viewWindow(self); w != nil {
 			if a := w.app; a != nil {
 				a.enterCallback()
 				defer a.leaveCallback()
 			}
-			w.pointer(event, kind, button)
+			w.pointer(event, phase, button)
 		}
 	}
 }
 
-func otherPointerIMP(kind platform.PointerKind) eventIMP {
+func otherPointerIMP(phase platform.PointerPhase) eventIMP {
 	return func(self objc.ID, _ objc.SEL, event objc.ID) {
 		if w := viewWindow(self); w != nil {
 			if a := w.app; a != nil {
@@ -170,7 +170,7 @@ func otherPointerIMP(kind platform.PointerKind) eventIMP {
 				defer a.leaveCallback()
 			}
 			if b, ok := w.otherButton(event); ok {
-				w.pointer(event, kind, b)
+				w.pointer(event, phase, b)
 			}
 		}
 	}
@@ -236,10 +236,10 @@ func viewMethods() []objc.MethodDef {
 		{Cmd: sel("makeBackingLayer"), Fn: func(objc.ID, objc.SEL) objc.ID {
 			return send(class("CALayer"), "layer")
 		}},
-		{Cmd: sel("mouseDown:"), Fn: pointerIMP(platform.PointerDown, platform.ButtonLeft)},
-		{Cmd: sel("mouseUp:"), Fn: pointerIMP(platform.PointerUp, platform.ButtonLeft)},
-		{Cmd: sel("mouseDragged:"), Fn: pointerIMP(platform.PointerMove, platform.ButtonLeft)},
-		{Cmd: sel("mouseMoved:"), Fn: pointerIMP(platform.PointerMove, platform.ButtonLeft)},
+		{Cmd: sel("mouseDown:"), Fn: pointerIMP(platform.PointerDown, platform.PointerButtonPrimary)},
+		{Cmd: sel("mouseUp:"), Fn: pointerIMP(platform.PointerUp, platform.PointerButtonPrimary)},
+		{Cmd: sel("mouseDragged:"), Fn: pointerIMP(platform.PointerMove, platform.PointerButtonPrimary)},
+		{Cmd: sel("mouseMoved:"), Fn: pointerIMP(platform.PointerMove, platform.PointerButtonNone)},
 		{Cmd: sel("mouseEntered:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) {
 			if w := viewWindow(self); w != nil {
 				if a := w.app; a != nil {
@@ -249,10 +249,10 @@ func viewMethods() []objc.MethodDef {
 				w.pointerInside = true
 			}
 		}},
-		{Cmd: sel("mouseExited:"), Fn: pointerIMP(platform.PointerLeave, platform.ButtonLeft)},
-		{Cmd: sel("rightMouseDown:"), Fn: pointerIMP(platform.PointerDown, platform.ButtonRight)},
-		{Cmd: sel("rightMouseUp:"), Fn: pointerIMP(platform.PointerUp, platform.ButtonRight)},
-		{Cmd: sel("rightMouseDragged:"), Fn: pointerIMP(platform.PointerMove, platform.ButtonRight)},
+		{Cmd: sel("mouseExited:"), Fn: pointerIMP(platform.PointerLeave, platform.PointerButtonNone)},
+		{Cmd: sel("rightMouseDown:"), Fn: pointerIMP(platform.PointerDown, platform.PointerButtonSecondary)},
+		{Cmd: sel("rightMouseUp:"), Fn: pointerIMP(platform.PointerUp, platform.PointerButtonSecondary)},
+		{Cmd: sel("rightMouseDragged:"), Fn: pointerIMP(platform.PointerMove, platform.PointerButtonSecondary)},
 		{Cmd: sel("otherMouseDown:"), Fn: otherPointerIMP(platform.PointerDown)},
 		{Cmd: sel("otherMouseUp:"), Fn: otherPointerIMP(platform.PointerUp)},
 		{Cmd: sel("otherMouseDragged:"), Fn: otherPointerIMP(platform.PointerMove)},
@@ -563,6 +563,13 @@ func appDelegateMethods() []objc.MethodDef {
 				defer a.leaveCallback()
 				a.wakeOccludedWindows()
 				a.checkSystemPreferencesChanged()
+			}
+		}},
+		{Cmd: sel("applicationWillResignActive:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
+			if a := mainApp(); a != nil {
+				a.enterCallback()
+				defer a.leaveCallback()
+				a.cancelPointerStreams()
 			}
 		}},
 		{Cmd: sel("activeSpaceDidChange:"), Fn: func(objc.ID, objc.SEL, objc.ID) {

@@ -97,7 +97,7 @@ func TestManagerUnavailableFallback(t *testing.T) {
 	if snap := wh.HostSnapshot("web"); snap.Pixels != nil {
 		t.Fatalf("HostSnapshot fallback = %+v, want zero", snap)
 	}
-	if wh.HostPointer("web", platform.PointerEvent{Kind: platform.PointerMove}) {
+	if wh.HostPointer("web", platform.PointerEvent{Phase: platform.PointerMove}) {
 		t.Fatal("HostPointer returned true when unavailable")
 	}
 	if wh.HostScroll("web", platform.ScrollEvent{DY: 10}) {
@@ -622,9 +622,9 @@ func TestWPEDialogsFileChooserNewWindow(t *testing.T) {
 		answerDlg(d, true, "bob", "prompt:bob")
 
 		clickAt := func(x, y float32) {
-			th.wh.HostPointer("web", platform.PointerEvent{Kind: platform.PointerMove, X: x, Y: y})
-			th.wh.HostPointer("web", platform.PointerEvent{Kind: platform.PointerDown, X: x, Y: y, Button: platform.ButtonLeft, Clicks: 1})
-			th.wh.HostPointer("web", platform.PointerEvent{Kind: platform.PointerUp, X: x, Y: y, Button: platform.ButtonLeft})
+			th.wh.HostPointer("web", platform.PointerEvent{Phase: platform.PointerMove, X: x, Y: y})
+			th.wh.HostPointer("web", platform.PointerEvent{Phase: platform.PointerDown, X: x, Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+			th.wh.HostPointer("web", platform.PointerEvent{Phase: platform.PointerUp, X: x, Y: y, Button: platform.PointerButtonPrimary})
 		}
 
 		mark := len(th.h.events)
@@ -682,25 +682,25 @@ func TestWPEInputScrollCursorAndKeepAlive(t *testing.T) {
 		th.pumpFor(150 * time.Millisecond)
 
 		mark := len(th.h.events)
-		th.wh.HostPointer("web", platform.PointerEvent{Kind: platform.PointerMove, X: 60, Y: 30})
+		th.wh.HostPointer("web", platform.PointerEvent{Phase: platform.PointerMove, X: 60, Y: 30})
 		th.await(mark, "CursorPointer", func(e platform.WebViewEvent) bool {
 			return e.Kind == platform.WebViewEventCursor && e.Cursor == platform.CursorPointer
 		})
 
 		mark = len(th.h.events)
-		th.wh.HostPointer("web", platform.PointerEvent{Kind: platform.PointerDown, X: 60, Y: 30, Button: platform.ButtonLeft, Clicks: 1})
-		th.wh.HostPointer("web", platform.PointerEvent{Kind: platform.PointerUp, X: 60, Y: 30, Button: platform.ButtonLeft})
+		th.wh.HostPointer("web", platform.PointerEvent{Phase: platform.PointerDown, X: 60, Y: 30, Button: platform.PointerButtonPrimary, Clicks: 1})
+		th.wh.HostPointer("web", platform.PointerEvent{Phase: platform.PointerUp, X: 60, Y: 30, Button: platform.PointerButtonPrimary})
 		th.await(mark, "button click", func(e platform.WebViewEvent) bool {
 			return e.Kind == platform.WebViewEventMessage && e.Data == "clicked"
 		})
 
 		mark = len(th.h.events)
-		th.wh.HostPointer("web", platform.PointerEvent{Kind: platform.PointerMove, X: 60, Y: 78})
+		th.wh.HostPointer("web", platform.PointerEvent{Phase: platform.PointerMove, X: 60, Y: 78})
 		th.await(mark, "CursorText", func(e platform.WebViewEvent) bool {
 			return e.Kind == platform.WebViewEventCursor && e.Cursor == platform.CursorText
 		})
-		th.wh.HostPointer("web", platform.PointerEvent{Kind: platform.PointerDown, X: 60, Y: 78, Button: platform.ButtonLeft, Clicks: 1})
-		th.wh.HostPointer("web", platform.PointerEvent{Kind: platform.PointerUp, X: 60, Y: 78, Button: platform.ButtonLeft})
+		th.wh.HostPointer("web", platform.PointerEvent{Phase: platform.PointerDown, X: 60, Y: 78, Button: platform.PointerButtonPrimary, Clicks: 1})
+		th.wh.HostPointer("web", platform.PointerEvent{Phase: platform.PointerUp, X: 60, Y: 78, Button: platform.PointerButtonPrimary})
 		th.pumpFor(100 * time.Millisecond)
 
 		typeKey := func(key, text string, mods platform.Modifiers) {
@@ -722,7 +722,7 @@ func TestWPEInputScrollCursorAndKeepAlive(t *testing.T) {
 			return e.Kind == platform.WebViewEventFocusOut && e.Delta == 1
 		})
 
-		th.wh.HostPointer("web", platform.PointerEvent{Kind: platform.PointerMove, X: 280, Y: 100})
+		th.wh.HostPointer("web", platform.PointerEvent{Phase: platform.PointerMove, X: 280, Y: 100})
 		th.pumpFor(50 * time.Millisecond)
 		th.wh.HostScroll("web", platform.ScrollEvent{X: 280, Y: 100, DY: 120, Phase: platform.ScrollUpdate})
 		th.pumpFor(150 * time.Millisecond)
@@ -1068,9 +1068,9 @@ func TestWPEChineseIMEAndCaretRect(t *testing.T) {
 		}
 
 		// 1. Click text input at (60, 48): must report Active=true, Secure=false, caret inside [20..260, 30..66].
-		th.wh.HostPointer("ime-wv", platform.PointerEvent{Kind: platform.PointerMove, X: 60, Y: 48})
-		th.wh.HostPointer("ime-wv", platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, Clicks: 1, X: 60, Y: 48})
-		th.wh.HostPointer("ime-wv", platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, Clicks: 1, X: 60, Y: 48})
+		th.wh.HostPointer("ime-wv", platform.PointerEvent{Phase: platform.PointerMove, X: 60, Y: 48})
+		th.wh.HostPointer("ime-wv", platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Clicks: 1, X: 60, Y: 48})
+		th.wh.HostPointer("ime-wv", platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Clicks: 1, X: 60, Y: 48})
 		if !th.pumpUntil(3*time.Second, func() bool {
 			ti, ok := lastTextInput()
 			return ok && ti.Active && ti.Caret.H > 0
@@ -1114,9 +1114,9 @@ func TestWPEChineseIMEAndCaretRect(t *testing.T) {
 		}
 
 		// 3. Click password input at (60, 108): must report Active=true, Secure=true.
-		th.wh.HostPointer("ime-wv", platform.PointerEvent{Kind: platform.PointerMove, X: 60, Y: 108})
-		th.wh.HostPointer("ime-wv", platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, Clicks: 1, X: 60, Y: 108})
-		th.wh.HostPointer("ime-wv", platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, Clicks: 1, X: 60, Y: 108})
+		th.wh.HostPointer("ime-wv", platform.PointerEvent{Phase: platform.PointerMove, X: 60, Y: 108})
+		th.wh.HostPointer("ime-wv", platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Clicks: 1, X: 60, Y: 108})
+		th.wh.HostPointer("ime-wv", platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Clicks: 1, X: 60, Y: 108})
 		if !th.pumpUntil(3*time.Second, func() bool {
 			ti, ok := lastTextInput()
 			return ok && ti.Active && ti.Secure
@@ -1126,9 +1126,9 @@ func TestWPEChineseIMEAndCaretRect(t *testing.T) {
 		}
 
 		// 4. Blur by clicking non-editable div at (340, 240): must report Active=false.
-		th.wh.HostPointer("ime-wv", platform.PointerEvent{Kind: platform.PointerMove, X: 340, Y: 240})
-		th.wh.HostPointer("ime-wv", platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, Clicks: 1, X: 340, Y: 240})
-		th.wh.HostPointer("ime-wv", platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, Clicks: 1, X: 340, Y: 240})
+		th.wh.HostPointer("ime-wv", platform.PointerEvent{Phase: platform.PointerMove, X: 340, Y: 240})
+		th.wh.HostPointer("ime-wv", platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Clicks: 1, X: 340, Y: 240})
+		th.wh.HostPointer("ime-wv", platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Clicks: 1, X: 340, Y: 240})
 		if !th.pumpUntil(3*time.Second, func() bool {
 			ti, ok := lastTextInput()
 			return ok && !ti.Active
@@ -1165,9 +1165,9 @@ func TestWPEClipboardBidirectional(t *testing.T) {
 		th.await(0, "page load", func(e platform.WebViewEvent) bool { return e.Kind == platform.WebViewEventLoad && e.Err == nil })
 
 		// 1. Copy from WPE page (#src) via Ctrl+A, Ctrl+C -> must invoke WriteText("copied-from-wpe").
-		th.wh.HostPointer("clip-wv", platform.PointerEvent{Kind: platform.PointerMove, X: 60, Y: 38})
-		th.wh.HostPointer("clip-wv", platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, Clicks: 1, X: 60, Y: 38})
-		th.wh.HostPointer("clip-wv", platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, Clicks: 1, X: 60, Y: 38})
+		th.wh.HostPointer("clip-wv", platform.PointerEvent{Phase: platform.PointerMove, X: 60, Y: 38})
+		th.wh.HostPointer("clip-wv", platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Clicks: 1, X: 60, Y: 38})
+		th.wh.HostPointer("clip-wv", platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Clicks: 1, X: 60, Y: 38})
 		th.pumpFor(100 * time.Millisecond)
 
 		th.wh.HostKey("clip-wv", platform.KeyEvent{Down: true, Key: "a", Mods: platform.ModCtrl})
@@ -1182,9 +1182,9 @@ func TestWPEClipboardBidirectional(t *testing.T) {
 		// 2. Paste from external host clipboard into #dst via Ctrl+V (without echoing back to WriteText).
 		hostClip = "pasted-from-linux-host-你好"
 		writesBefore := len(writes)
-		th.wh.HostPointer("clip-wv", platform.PointerEvent{Kind: platform.PointerMove, X: 60, Y: 98})
-		th.wh.HostPointer("clip-wv", platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, Clicks: 1, X: 60, Y: 98})
-		th.wh.HostPointer("clip-wv", platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, Clicks: 1, X: 60, Y: 98})
+		th.wh.HostPointer("clip-wv", platform.PointerEvent{Phase: platform.PointerMove, X: 60, Y: 98})
+		th.wh.HostPointer("clip-wv", platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Clicks: 1, X: 60, Y: 98})
+		th.wh.HostPointer("clip-wv", platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Clicks: 1, X: 60, Y: 98})
 		th.pumpFor(100 * time.Millisecond)
 
 		th.wh.HostKey("clip-wv", platform.KeyEvent{Down: true, Key: "v", Mods: platform.ModCtrl})
@@ -1234,9 +1234,9 @@ func TestWPEOptionMenuAndContextMenu(t *testing.T) {
 
 		// 1. Click <select id="fruit"> at (90, 38) -> must emit WebViewEventOptionMenu with 3 items and anchor near (20,20,180,36).
 		optIdxStart := len(th.h.events)
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerMove, X: 90, Y: 38})
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, Clicks: 1, X: 90, Y: 38})
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, Clicks: 1, X: 90, Y: 38})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerMove, X: 90, Y: 38})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Clicks: 1, X: 90, Y: 38})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Clicks: 1, X: 90, Y: 38})
 
 		optEv := th.await(optIdxStart, "show-option-menu", func(e platform.WebViewEvent) bool {
 			return e.Kind == platform.WebViewEventOptionMenu && e.OptionMenu != nil
@@ -1269,8 +1269,8 @@ func TestWPEOptionMenuAndContextMenu(t *testing.T) {
 
 		// Open <select> again and dismiss with OK=false -> value must stay "cherry".
 		optIdxStart = len(th.h.events)
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, Clicks: 1, X: 90, Y: 38})
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, Clicks: 1, X: 90, Y: 38})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Clicks: 1, X: 90, Y: 38})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Clicks: 1, X: 90, Y: 38})
 		optEv2 := th.await(optIdxStart, "second show-option-menu", func(e platform.WebViewEvent) bool {
 			return e.Kind == platform.WebViewEventOptionMenu && e.OptionMenu != nil
 		})
@@ -1288,9 +1288,9 @@ func TestWPEOptionMenuAndContextMenu(t *testing.T) {
 
 		// 2. Right-click link #lnk at (60, 105) -> must emit WebViewEventContextMenu with non-empty items (mnemonics stripped).
 		ctxIdxStart := len(th.h.events)
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerMove, X: 60, Y: 105})
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, Clicks: 1, X: 60, Y: 105})
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonRight, Clicks: 1, X: 60, Y: 105})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerMove, X: 60, Y: 105})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonSecondary, Clicks: 1, X: 60, Y: 105})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonSecondary, Clicks: 1, X: 60, Y: 105})
 
 		ctxEv := th.await(ctxIdxStart, "context-menu on link", func(e platform.WebViewEvent) bool {
 			return e.Kind == platform.WebViewEventContextMenu && e.ContextMenu != nil
@@ -1327,17 +1327,17 @@ func TestWPEOptionMenuAndContextMenu(t *testing.T) {
 
 		// 3. Right-click editable input #box and trigger Paste from external clipboard!
 		hostClip = "from-context-paste"
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerMove, X: 80, Y: 168})
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, Clicks: 1, X: 80, Y: 168})
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, Clicks: 1, X: 80, Y: 168})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerMove, X: 80, Y: 168})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Clicks: 1, X: 80, Y: 168})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Clicks: 1, X: 80, Y: 168})
 		th.pumpFor(80 * time.Millisecond)
 		th.wh.HostKey("pop-wv", platform.KeyEvent{Down: true, Key: "a", Mods: platform.ModCtrl})
 		th.wh.HostKey("pop-wv", platform.KeyEvent{Down: false, Key: "a", Mods: platform.ModCtrl})
 		th.pumpFor(60 * time.Millisecond)
 
 		ctxIdxStart = len(th.h.events)
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, Clicks: 1, X: 80, Y: 168})
-		th.wh.HostPointer("pop-wv", platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonRight, Clicks: 1, X: 80, Y: 168})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonSecondary, Clicks: 1, X: 80, Y: 168})
+		th.wh.HostPointer("pop-wv", platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonSecondary, Clicks: 1, X: 80, Y: 168})
 		ctxEv2 := th.await(ctxIdxStart, "context-menu on input", func(e platform.WebViewEvent) bool {
 			return e.Kind == platform.WebViewEventContextMenu && e.ContextMenu != nil
 		})

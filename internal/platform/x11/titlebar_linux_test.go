@@ -342,7 +342,7 @@ func (h *harness) testTitleBarResize(w *window, r *chromeRecorder) {
 	h.do(func() { presses = r.primaryPresses })
 	tx.button(primaryXButton, true)
 	defer h.releaseWMGrab()
-	h.waitFor("resize press is handed to window manager", func() bool { return w.decoration.moveResize && w.decoration.primaryHeld })
+	h.waitFor("resize press is handed to window manager", func() bool { return w.decoration.moveResize })
 	tries := int32(0)
 	h.waitFor("window manager resizes the window", func() bool {
 		tries++
@@ -394,7 +394,7 @@ func (h *harness) pointAt(w *window, r *chromeRecorder, x, y int32) {
 			return false
 		}
 		e := r.pointers[len(r.pointers)-1]
-		return e.Kind == platform.PointerMove && e.X == w.logical(x) && e.Y == w.logical(y)
+		return e.Phase == platform.PointerMove && e.X == w.logical(x) && e.Y == w.logical(y)
 	})
 }
 
@@ -426,18 +426,18 @@ func (r *chromeRecorder) WindowRegionAt(_ float32, y float32) platform.WindowReg
 
 func (r *chromeRecorder) Pointer(e platform.PointerEvent) {
 	r.recorder.Pointer(e)
-	switch e.Kind {
+	switch e.Phase {
 	case platform.PointerDown:
-		if e.Button == platform.ButtonLeft {
+		if e.Button == platform.PointerButtonPrimary {
 			r.primaryPresses++
 		}
 		if r.WindowRegionAt(e.X, e.Y) != platform.WindowRegionMove {
 			return
 		}
 		switch e.Button {
-		case platform.ButtonRight:
+		case platform.PointerButtonSecondary:
 			r.w.TitleBarGesture(platform.TitleBarSecondaryClick, e.X, e.Y)
-		case platform.ButtonLeft:
+		case platform.PointerButtonPrimary:
 			if e.Clicks == 2 {
 				r.moveArmed = false
 				r.doubleClicks++
@@ -454,7 +454,7 @@ func (r *chromeRecorder) Pointer(e platform.PointerEvent) {
 			r.w.BeginMove()
 		}
 	case platform.PointerUp:
-		if e.Button == platform.ButtonLeft {
+		if e.Button == platform.PointerButtonPrimary {
 			r.moveArmed = false
 		}
 	}
@@ -498,4 +498,110 @@ func (tx *testX) titleBarSettings(p *plat, layout, doubleClick string) (uint64, 
 	tx.x.sendEvent(tx.dpy, tx.root, 0, maskStructure, &ev)
 	tx.sync()
 	return owner, write
+}
+
+func TestBeginMoveClearsPrimaryButtonMask(t *testing.T) {
+	h := &recorder{}
+	ungrabbed := 0
+	sent := 0
+	p := &plat{
+		dpy:  1,
+		root: 2,
+		x: &xlibAPI{
+			ungrabPointer: func(uintptr, uint64) int32 { ungrabbed++; return 1 },
+			sendEvent:     func(uintptr, uint64, int32, int64, *xEvent) int32 { sent++; return 1 },
+			flush:         func(uintptr) int32 { return 1 },
+		},
+	}
+	w := &window{
+		p:          p,
+		h:          h,
+		id:         10,
+		buttons:    platform.PointerButtonsPrimary | platform.PointerButtonsSecondary,
+		decoration: &windowDecoration{primaryHeld: true},
+	}
+	w.BeginMove()
+	if ungrabbed != 1 || sent != 1 || !w.decoration.moveResize {
+		t.Fatalf("BeginMove state: ungrab=%d sent=%d moveResize=%v", ungrabbed, sent, w.decoration.moveResize)
+	}
+	if w.buttons != platform.PointerButtonsSecondary {
+		t.Fatalf("w.buttons after BeginMove = %v, want only Secondary", w.buttons)
+	}
+	w.pointerMove(30, 40, 0, time.Unix(1, 0))
+	if len(h.pointers) != 1 || h.pointers[0].Buttons != platform.PointerButtonsSecondary {
+		t.Fatalf("post-BeginMove motion carried stale primary mask: %+v", h.pointers)
+	}
+}
+
+func TestX11ResetPointerButtonsAndGrabLeaveCancel(t *testing.T) {
+	h := &recorder{}
+	p := &plat{
+		dpy:   1,
+		root:  2,
+		scale: 1,
+		x: &xlibAPI{
+			ungrabPointer:        func(uintptr, uint64) int32 { return 1 },
+			translateCoordinates: func(uintptr, uint64, uint64, int32, int32, *int32, *int32, *uint64) int32 { return 1 },
+			sendEvent:            func(uintptr, uint64, int32, int64, *xEvent) int32 { return 1 },
+			flush:                func(uintptr) int32 { return 1 },
+		},
+	}
+	w := &window{
+		p:          p,
+		h:          h,
+		id:         10,
+		buttons:    platform.PointerButtonsPrimary | platform.PointerButtonsBack,
+		decoration: &windowDecoration{primaryHeld: true, windowMenu: true},
+	}
+
+	// Normal LeaveNotify while dragging out of the window must preserve held mask and skip Cancel.
+	var normalLeave xEvent
+	nl := eventAs[xCrossingEvent](&normalLeave)
+	nl.Type, nl.Window, nl.Detail, nl.Mode = evLeaveNotify, w.id, notifyNormal, notifyNormal
+	w.handle(&normalLeave)
+	if w.buttons != (platform.PointerButtonsPrimary|platform.PointerButtonsBack) || len(h.pointers) != 1 || h.pointers[0].Phase != platform.PointerLeave {
+		t.Fatalf("normal leave mutated buttons=%#x ptrs=%+v", w.buttons, h.pointers)
+	}
+
+	// Grab LeaveNotify clears buttons and emits whole-stream PointerCancel followed by PointerLeave(Buttons: 0).
+	h.pointers = nil
+	var grabLeave xEvent
+	gl := eventAs[xCrossingEvent](&grabLeave)
+	gl.Type, gl.Window, gl.Detail, gl.Mode = evLeaveNotify, w.id, notifyNormal, notifyGrab
+	w.handle(&grabLeave)
+	if w.buttons != 0 || w.decoration.primaryHeld || len(h.pointers) != 2 ||
+		h.pointers[0].Phase != platform.PointerCancel || h.pointers[0].Button != platform.PointerButtonNone || h.pointers[0].Buttons != 0 ||
+		h.pointers[1].Phase != platform.PointerLeave || h.pointers[1].Buttons != 0 {
+		t.Fatalf("grab leave buttons=%#x primaryHeld=%v ptrs=%+v", w.buttons, w.decoration.primaryHeld, h.pointers)
+	}
+
+	// SetModalBlocked(true) and showWindowMenu both clear held buttons and primaryHeld.
+	w.buttons = platform.PointerButtonsSecondary
+	w.decoration.primaryHeld = true
+	w.SetModalBlocked(true)
+	if w.buttons != 0 || w.decoration.primaryHeld {
+		t.Fatalf("SetModalBlocked(true) retained buttons=%#x primaryHeld=%v", w.buttons, w.decoration.primaryHeld)
+	}
+	w.SetModalBlocked(false)
+	w.buttons = platform.PointerButtonsPrimary
+	w.decoration.primaryHeld = true
+	w.showWindowMenu(10, 10)
+	if w.buttons != 0 || w.decoration.primaryHeld {
+		t.Fatalf("showWindowMenu retained buttons=%#x primaryHeld=%v", w.buttons, w.decoration.primaryHeld)
+	}
+
+	// Hide synchronously clears held buttons, primaryHeld, and click tracking before withdrawing.
+	p.x.defaultScreen = func(uintptr) int32 { return 0 }
+	p.x.withdrawWindow = func(uintptr, uint64, int32) int32 { return 1 }
+	p.x.setWMNormalHints = func(uintptr, uint64, *xSizeHints) {}
+	p.x.changeProperty = func(uintptr, uint64, uint64, uint64, int32, int32, *byte, int32) int32 { return 1 }
+	w.buttons = platform.PointerButtonsPrimary | platform.PointerButtonsBack
+	w.downClicks[0] = 2
+	w.clicks.valid = true
+	w.decoration.primaryHeld = true
+	w.Hide()
+	if w.buttons != 0 || w.decoration.primaryHeld || w.downClicks != ([platform.PointerButtonCount]int{}) || w.clicks.valid {
+		t.Fatalf("Hide retained pointer state: buttons=%#x primaryHeld=%v downClicks=%v clicksValid=%v",
+			w.buttons, w.decoration.primaryHeld, w.downClicks, w.clicks.valid)
+	}
 }

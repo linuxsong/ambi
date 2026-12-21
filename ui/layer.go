@@ -523,13 +523,13 @@ func layerHorizontalEdge(ltr, rtl, width, left, right float32, rightToLeft, pref
 	return first, false
 }
 
-func (w *windowRuntime) canContinueLayerDismiss(f *frame, btn platform.MouseButton) bool {
+func (w *windowRuntime) canContinueLayerDismiss(f *frame, btn platform.PointerButton) bool {
 	return f != nil && w.presented == f && !w.inputRevoked() && !w.buttonCanceled(btn)
 }
 
 // dismissLayers handles a pointer press and reports whether it dismissed
 // a layer whose trigger contains hit, or a dialog backdrop scrim.
-func (w *windowRuntime) dismissLayers(hit *node, p Point, btn platform.MouseButton) (suppress bool) {
+func (w *windowRuntime) dismissLayers(hit *node, p Point, btn platform.PointerButton) (suppress bool) {
 	f := w.presented
 	if !w.canContinueLayerDismiss(f, btn) {
 		return false
@@ -549,12 +549,12 @@ func (w *windowRuntime) dismissLayers(hit *node, p Point, btn platform.MouseButt
 	return suppress
 }
 
-func (w *windowRuntime) dismissLayer(f *frame, l, hit *node, p Point, btn platform.MouseButton, dismissedAny bool) (dismissed, suppress bool) {
+func (w *windowRuntime) dismissLayer(f *frame, l, hit *node, p Point, btn platform.PointerButton, dismissedAny bool) (dismissed, suppress bool) {
 	if l.isHidden() {
 		return false, false
 	}
 	if l.layer != nil && l.layer.scrim {
-		if btn == platform.ButtonLeft && !dismissedAny && f.scrimPress(l, hit, p) && w.runDismiss(l) {
+		if btn == platform.PointerButtonPrimary && !dismissedAny && f.scrimPress(l, hit, p) && w.runDismiss(l) {
 			return true, true
 		}
 		return false, false

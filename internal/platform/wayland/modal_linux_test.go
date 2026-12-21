@@ -476,7 +476,7 @@ func TestWaylandModalValidationAndSetParentProtocol(t *testing.T) {
 	}
 	parent.current.fullscreen = false
 	parent.current.csd = true
-	if parent.pointerChrome(6, 55, platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 1, Y: 1}, platform.WindowRegionMove) {
+	if parent.pointerChrome(6, 55, platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 1, Y: 1}, platform.WindowRegionMove) {
 		t.Fatal("pointerChrome consumed event while modalBlocked")
 	}
 	parent.ModalAttention()

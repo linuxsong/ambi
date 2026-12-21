@@ -436,8 +436,8 @@ func (w *window) imeFlagsChanged(event objc.ID) {
 // field is composing and reports whether the input method took them. A
 // press it does not take commits the composition before the ui sees it.
 // Once it takes a press, it gets the drags and the release too.
-func (w *window) imeMouse(event objc.ID, kind platform.PointerKind) bool {
-	switch kind {
+func (w *window) imeMouse(event objc.ID, phase platform.PointerPhase) bool {
+	switch phase {
 	case platform.PointerDown:
 		w.ime.mouse = false
 		st, ok := w.textState()
@@ -454,11 +454,12 @@ func (w *window) imeMouse(event objc.ID, kind platform.PointerKind) bool {
 		if !w.ime.mouse {
 			return false
 		}
-		w.ime.mouse = kind != platform.PointerUp
+		w.ime.mouse = phase != platform.PointerUp
 		if ic := send(w.view, "inputContext"); ic != 0 {
 			sendBool(ic, "handleEvent:", event)
 		}
 		return true
+	case platform.PointerLeave, platform.PointerCancel:
 	}
 	return false
 }

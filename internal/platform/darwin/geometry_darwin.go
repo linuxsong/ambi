@@ -785,6 +785,7 @@ func (w *window) shouldZoom(newFrame nsRect) bool {
 }
 
 func (w *window) didMiniaturize() {
+	w.resetPointerState()
 	w.detachChildAttachmentsForHideOrTransition()
 	w.syncOcclusion()
 	w.updateTitleBar()

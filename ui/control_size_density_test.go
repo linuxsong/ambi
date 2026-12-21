@@ -732,8 +732,8 @@ func TestControlSizeSliderAndRangeSliderGeometryAndDrag(t *testing.T) {
 				x := r.X + tc.knob/2 + frac*200
 				y := r.Y + r.Height/2
 				h.do(func() {
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: x, Y: y, Button: platform.ButtonLeft, Clicks: 1})
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: x, Y: y, Button: platform.ButtonLeft, Clicks: 1})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: x, Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: x, Y: y, Button: platform.PointerButtonPrimary, Clicks: 1})
 				})
 			}
 			for _, want := range []float32{0, 50, 100} {
@@ -819,8 +819,8 @@ func TestControlSizePopupsTextScaleFixedAndTextRoleIsolation(t *testing.T) {
 	var selCenter Point
 	h.do(func() {
 		selCenter = h.w.presented.byID.get("root/txt-sel").bounds.Center()
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: selCenter.X, Y: selCenter.Y, Button: platform.ButtonRight, Clicks: 1})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: selCenter.X, Y: selCenter.Y, Button: platform.ButtonRight, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: selCenter.X, Y: selCenter.Y, Button: platform.PointerButtonSecondary, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: selCenter.X, Y: selCenter.Y, Button: platform.PointerButtonSecondary, Clicks: 1})
 	})
 	noErrors(t, h)
 	h.do(func() {

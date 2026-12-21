@@ -287,6 +287,7 @@ const (
 	wmMButtonUp                   = 0x0208
 	wmMouseWheel                  = 0x020a
 	wmXButtonDown                 = 0x020b
+	wmXButtonUp                   = 0x020c
 	wmMouseHWheel                 = 0x020e
 	wmEnterMenuLoop               = 0x0211
 	wmExitMenuLoop                = 0x0212
@@ -329,6 +330,8 @@ const (
 	htClient                      = 1
 	htCaption                     = 2
 	htMinButton                   = 8
+	xbutton1                      = 1
+	xbutton2                      = 2
 	htMaxButton                   = 9
 	htLeft                        = 10
 	htRight                       = 11

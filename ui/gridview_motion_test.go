@@ -97,8 +97,8 @@ func TestGridViewAutoHideScrollbarHit(t *testing.T) {
 			h.do(func() {
 				// A click before proximity has produced a frame still sees
 				// the hidden scrollbar of the last presentation.
-				for _, kind := range []platform.PointerKind{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
-					w.pointer(platform.PointerEvent{Kind: kind, X: p.X, Y: p.Y, Clicks: 1})
+				for _, kind := range []platform.PointerPhase{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
+					w.pointer(platform.PointerEvent{Phase: kind, Button: pointerButtonForPhase(kind, platform.PointerButtonPrimary), X: p.X, Y: p.Y, Clicks: 1})
 				}
 			})
 			if selected != hit.attrs.index {
@@ -110,11 +110,11 @@ func TestGridViewAutoHideScrollbarHit(t *testing.T) {
 				t.Fatalf("proximity revealed the wrong axes: horizontal %g, vertical %g", bars.horizontal.opacity, bars.vertical.opacity)
 			}
 			h.do(func() {
-				w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Clicks: 1})
+				w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
 				if w.interact.scroll.id != "grid" || w.interact.scroll.horizontal != (tc.pressedAxis == scrollbarHorizontal) {
 					t.Error("visible scrollbar did not capture on its own axis")
 				}
-				w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Clicks: 1})
+				w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
 			})
 			noErrors(t, h)
 		})

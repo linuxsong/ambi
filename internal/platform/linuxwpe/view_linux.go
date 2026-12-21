@@ -103,7 +103,7 @@ type webViewHost struct {
 	// Pointer state for WPE enter/leave, delta, and modifier masks.
 	pointerInside bool
 	lastX, lastY  float64
-	buttonBits    uint32
+	heldButtons   platform.PointerButtons
 
 	destroyed bool
 }
@@ -1219,12 +1219,12 @@ func (h *webViewHost) pointer(ev platform.PointerEvent) bool {
 		}
 	}
 
-	switch ev.Kind {
+	switch ev.Phase {
 	case platform.PointerMove:
 		if rt.wpeEventPointerMoveNew == nil {
 			return false
 		}
-		mods := MapModifiers(ev.Mods, h.buttonBits)
+		mods := MapModifiers(ev.Mods, ButtonModifierMask(h.heldButtons))
 		ensureEnter(mods)
 		dx, dy := x-h.lastX, y-h.lastY
 		h.lastX, h.lastY = x, y
@@ -1232,26 +1232,46 @@ func (h *webViewHost) pointer(ev platform.PointerEvent) bool {
 		return true
 
 	case platform.PointerDown:
-		if rt.wpeEventPointerButtonNew == nil {
+		btn := MapButton(ev.Button)
+		bit, ok := ev.Button.Mask()
+		if btn == 0 || !ok || rt.wpeEventPointerButtonNew == nil {
 			return false
 		}
-		ensureEnter(MapModifiers(ev.Mods, h.buttonBits))
+		ensureEnter(MapModifiers(ev.Mods, ButtonModifierMask(h.heldButtons)))
 		h.lastX, h.lastY = x, y
-		h.buttonBits |= ButtonModifierBit(ev.Button)
+		h.heldButtons |= bit
 		pressCount := uint32(max(1, ev.Clicks))
-		mods := MapModifiers(ev.Mods, h.buttonBits)
-		h.dispatchWPEEvent(rt.wpeEventPointerButtonNew(wpeEventPointerDown, h.wpeView, wpeInputSourceMouse, ts, mods, MapButton(ev.Button), x, y, pressCount))
+		mods := MapModifiers(ev.Mods, ButtonModifierMask(h.heldButtons))
+		h.dispatchWPEEvent(rt.wpeEventPointerButtonNew(wpeEventPointerDown, h.wpeView, wpeInputSourceMouse, ts, mods, btn, x, y, pressCount))
 		return true
 
 	case platform.PointerUp:
-		if rt.wpeEventPointerButtonNew == nil {
+		btn := MapButton(ev.Button)
+		bit, ok := ev.Button.Mask()
+		if btn == 0 || !ok || rt.wpeEventPointerButtonNew == nil {
 			return false
 		}
 		h.lastX, h.lastY = x, y
-		h.buttonBits &^= ButtonModifierBit(ev.Button)
-		mods := MapModifiers(ev.Mods, h.buttonBits)
+		h.heldButtons &^= bit
+		mods := MapModifiers(ev.Mods, ButtonModifierMask(h.heldButtons))
 		// WPEPlatform requires press_count=0 on WPE_EVENT_POINTER_UP.
-		h.dispatchWPEEvent(rt.wpeEventPointerButtonNew(wpeEventPointerUp, h.wpeView, wpeInputSourceMouse, ts, mods, MapButton(ev.Button), x, y, 0))
+		h.dispatchWPEEvent(rt.wpeEventPointerButtonNew(wpeEventPointerUp, h.wpeView, wpeInputSourceMouse, ts, mods, btn, x, y, 0))
+		return true
+
+	case platform.PointerCancel:
+		wasHeld := h.heldButtons != 0
+		if ev.Button == platform.PointerButtonNone {
+			h.heldButtons = 0
+		} else if bit, ok := ev.Button.Mask(); ok {
+			h.heldButtons &^= bit
+		}
+		if h.pointerInside && (ev.Button == platform.PointerButtonNone || (wasHeld && h.heldButtons == 0)) {
+			h.pointerInside = false
+			if rt.wpeEventPointerMoveNew != nil {
+				mods := MapModifiers(ev.Mods, ButtonModifierMask(h.heldButtons))
+				h.dispatchWPEEvent(rt.wpeEventPointerMoveNew(wpeEventPointerLeave, h.wpeView, wpeInputSourceMouse, ts, mods, x, y, 0, 0))
+			}
+		}
 		return true
 
 	case platform.PointerLeave:
@@ -1259,7 +1279,7 @@ func (h *webViewHost) pointer(ev platform.PointerEvent) bool {
 			return false
 		}
 		h.pointerInside = false
-		h.buttonBits = 0
+		h.heldButtons = 0
 		mods := MapModifiers(ev.Mods, 0)
 		h.dispatchWPEEvent(rt.wpeEventPointerMoveNew(wpeEventPointerLeave, h.wpeView, wpeInputSourceMouse, ts, mods, x, y, 0, 0))
 		return true
@@ -1276,7 +1296,7 @@ func (h *webViewHost) scroll(ev platform.ScrollEvent) bool {
 	if ev.Precise {
 		src = wpeInputSourceTouchpad
 	}
-	mods := MapModifiers(ev.Mods, h.buttonBits)
+	mods := MapModifiers(ev.Mods, ButtonModifierMask(h.heldButtons))
 	se := h.rt.wpeEventScrollNew(h.wpeView, src, wpeTimestamp(), mods, dx, dy, boolToInt32(precise), boolToInt32(isStop), float64(ev.X), float64(ev.Y))
 	if se == 0 {
 		return false
@@ -1300,7 +1320,7 @@ func (h *webViewHost) key(ev platform.KeyEvent) bool {
 	if ev.Down {
 		evType = wpeEventKeyboardKeyDown
 	}
-	mods := MapModifiers(ev.Mods, h.buttonBits)
+	mods := MapModifiers(ev.Mods, ButtonModifierMask(h.heldButtons))
 	ke := h.rt.wpeEventKeyboardNew(evType, h.wpeView, wpeInputSourceKeyboard, wpeTimestamp(), mods, keycode, keyval)
 	if ke == 0 {
 		return false

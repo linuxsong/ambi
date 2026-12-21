@@ -745,7 +745,7 @@ func TestRangeCalendarEdgeInteractionsAndEndpointHoverActive(t *testing.T) {
 		h.do(func() {
 			n := h.w.presented.byID.get("rc/grid/2026-05-12")
 			c := n.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: c.X, Y: c.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: c.X, Y: c.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		})
 		h.Settle()
 		if !cellHasBgQuad("rc/grid/2026-05-12", activeSC) {
@@ -754,7 +754,7 @@ func TestRangeCalendarEdgeInteractionsAndEndpointHoverActive(t *testing.T) {
 		h.do(func() {
 			n := h.w.presented.byID.get("rc/grid/2026-05-12")
 			c := n.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: c.X, Y: c.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: c.X, Y: c.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		})
 		h.Settle()
 
@@ -1351,14 +1351,14 @@ func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
 		h.do(func() {
 			n := h.w.presented.byID.get("root/rc/grid/2026-01-15")
 			c := n.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: c.X, Y: c.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: c.X, Y: c.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		})
 		h.Settle()
 		if !states[d15].RangeEnd || !states[d12].RangeStart {
 			t.Fatalf("PointerDown on hovered cell dropped preview: d12=%+v d15=%+v", states[d12], states[d15])
 		}
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 0, Y: 0, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: 0, Y: 0, Button: platform.PointerButtonPrimary, Clicks: 1})
 		})
 		h.Settle()
 
@@ -1371,10 +1371,10 @@ func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
 		h.do(func() {
 			ext := h.w.presented.byID.get("root/ext")
 			ec := ext.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ec.X, Y: ec.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: ec.X, Y: ec.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			day := h.w.presented.byID.get("root/rc/grid/2026-01-15")
 			dc := day.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dc.X, Y: dc.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dc.X, Y: dc.Y})
 			dragHovered = hoveredRangeCalendarDay(h.w, "root/rc", 2)
 		})
 		h.Settle()
@@ -1385,7 +1385,7 @@ func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
 		h.do(func() {
 			day := h.w.presented.byID.get("root/rc/grid/2026-01-15")
 			dc := day.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: dc.X, Y: dc.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: dc.X, Y: dc.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		})
 		h.Settle()
 		if !states[d15].RangeEnd || !states[d12].RangeStart {
@@ -1398,10 +1398,10 @@ func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
 		h.do(func() {
 			n15 := h.w.presented.byID.get("root/rc/grid/2026-01-15")
 			c15 := n15.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: c15.X, Y: c15.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: c15.X, Y: c15.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			n16 := h.w.presented.byID.get("root/rc/grid/2026-01-16")
 			c16 := n16.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: c16.X, Y: c16.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: c16.X, Y: c16.Y})
 		})
 		h.Settle()
 		if states[d16].InRange || states[d15].InRange {
@@ -1410,7 +1410,7 @@ func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
 		h.do(func() {
 			n16 := h.w.presented.byID.get("root/rc/grid/2026-01-16")
 			c16 := n16.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: c16.X, Y: c16.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: c16.X, Y: c16.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		})
 		h.Settle()
 		if !states[d16].RangeEnd || !states[d12].RangeStart {
@@ -1421,17 +1421,17 @@ func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
 		h.do(func() {
 			n15 := h.w.presented.byID.get("root/rc/grid/2026-01-15")
 			c15 := n15.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: c15.X, Y: c15.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: c15.X, Y: c15.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			n16 := h.w.presented.byID.get("root/rc/grid/2026-01-16")
 			c16 := n16.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: c16.X, Y: c16.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: c16.X, Y: c16.Y})
 		})
 		h.Settle()
 		if states[d16].InRange {
 			t.Fatalf("cross-cell drag before cancel did not collapse preview: d16=%+v", states[d16])
 		}
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonPrimary})
 		})
 		h.Settle()
 		if !states[d16].RangeEnd || !states[d12].RangeStart {
@@ -1447,10 +1447,10 @@ func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
 		h.do(func() {
 			ext := h.w.presented.byID.get("root/ext")
 			ec := ext.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ec.X, Y: ec.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: ec.X, Y: ec.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			day := h.w.presented.byID.get("root/rc/grid/2026-01-15")
 			dc := day.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dc.X, Y: dc.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dc.X, Y: dc.Y})
 		})
 		h.Settle()
 		if states[d15].InRange {
@@ -1518,7 +1518,7 @@ func TestRangeCalendarKeyboardSuppressHoverAndWakeup(t *testing.T) {
 		h.do(func() {
 			n := h.w.presented.byID.get("root/rc/grid/2026-01-14")
 			c := n.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: c.X + 1, Y: c.Y})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: c.X + 1, Y: c.Y})
 		})
 		h.Settle()
 		if !states[d5].RangeEnd || !states[d1].RangeStart {
@@ -1571,8 +1571,8 @@ func TestRangeCalendarKeyboardSuppressHoverAndWakeup(t *testing.T) {
 		h.do(func() {
 			next := h.w.presented.byID.get("root/rc/next")
 			nc := next.bounds.Center()
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: nc.X, Y: nc.Y, Button: platform.ButtonLeft, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: nc.X, Y: nc.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: nc.X, Y: nc.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: nc.X, Y: nc.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		})
 		h.Settle()
 		checkSuppressed("pointer next without move", false)

@@ -30,7 +30,7 @@ const (
 // clickCounter assigns click counts to presses of one window.
 type clickCounter struct {
 	valid  bool
-	button platform.MouseButton
+	button platform.PointerButton
 	time   uint32 // X server milliseconds (wraps)
 	x, y   float32
 	count  int
@@ -39,7 +39,7 @@ type clickCounter struct {
 // press records a button press and returns its click count: 1 for a new
 // sequence, n+1 when the same button is pressed again within interval and
 // doubleClickSlop of the previous press (defaulting to DefaultDoubleClickInterval).
-func (c *clickCounter) press(b platform.MouseButton, t uint32, x, y float32, interval time.Duration) int {
+func (c *clickCounter) press(b platform.PointerButton, t uint32, x, y float32, interval time.Duration) int {
 	limitMs := uint32(platform.ClampDoubleClickInterval(interval) / time.Millisecond)
 	dx, dy := x-c.x, y-c.y
 	if c.valid && c.button == b && t-c.time <= limitMs &&
@@ -54,17 +54,22 @@ func (c *clickCounter) press(b platform.MouseButton, t uint32, x, y float32, int
 
 func (c *clickCounter) reset() { c.valid = false }
 
-// pointerButton maps X buttons 1-3 to platform buttons.
-func pointerButton(button uint32) (platform.MouseButton, bool) {
+// pointerButton maps X buttons 1-3 and 8-9 to platform buttons. Buttons 4-7
+// are wheel events handled by scrollDelta.
+func pointerButton(button uint32) (platform.PointerButton, bool) {
 	switch button {
 	case 1:
-		return platform.ButtonLeft, true
+		return platform.PointerButtonPrimary, true
 	case 2:
-		return platform.ButtonMiddle, true
+		return platform.PointerButtonMiddle, true
 	case 3:
-		return platform.ButtonRight, true
+		return platform.PointerButtonSecondary, true
+	case 8:
+		return platform.PointerButtonBack, true
+	case 9:
+		return platform.PointerButtonForward, true
 	}
-	return 0, false
+	return platform.PointerButtonNone, false
 }
 
 // scrollDelta maps wheel buttons 4-7 to logical deltas. Positive DY reveals

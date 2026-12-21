@@ -461,6 +461,9 @@ func (w *window) SetModalBlocked(blocked bool) {
 		return
 	}
 	w.modalBlocked = blocked
+	if blocked {
+		w.resetPointerState()
+	}
 	if w.nsWindow == 0 || w.isDialogOrUtility() {
 		return
 	}

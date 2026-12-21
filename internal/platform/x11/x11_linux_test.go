@@ -670,7 +670,7 @@ func TestX11Input(t *testing.T) {
 		tx.motion(ox+px, oy+py)
 		h.waitFor("PointerMove", func() bool {
 			n := len(r.pointers)
-			return n > 0 && r.pointers[n-1] == platform.PointerEvent{Kind: platform.PointerMove, X: 60, Y: 40}
+			return n > 0 && r.pointers[n-1] == platform.PointerEvent{Phase: platform.PointerMove, Primary: true, X: 60, Y: 40}
 		})
 		h.do(func() { r.pointers = nil })
 		tx.click(1)
@@ -679,14 +679,18 @@ func TestX11Input(t *testing.T) {
 		tx.click(2)
 		h.waitFor("8 button events", func() bool { return len(r.pointers) >= 8 })
 		h.do(func() {
-			ev := func(k platform.PointerKind, b platform.MouseButton, clicks int) platform.PointerEvent {
-				return platform.PointerEvent{Kind: k, X: 60, Y: 40, Button: b, Clicks: clicks}
+			ev := func(p platform.PointerPhase, b platform.PointerButton, held platform.PointerButtons, clicks int) platform.PointerEvent {
+				return platform.PointerEvent{Phase: p, Primary: true, X: 60, Y: 40, Button: b, Buttons: held, Clicks: clicks}
 			}
 			want := []platform.PointerEvent{
-				ev(platform.PointerDown, platform.ButtonLeft, 1), ev(platform.PointerUp, platform.ButtonLeft, 1),
-				ev(platform.PointerDown, platform.ButtonLeft, 2), ev(platform.PointerUp, platform.ButtonLeft, 2),
-				ev(platform.PointerDown, platform.ButtonRight, 1), ev(platform.PointerUp, platform.ButtonRight, 1),
-				ev(platform.PointerDown, platform.ButtonMiddle, 1), ev(platform.PointerUp, platform.ButtonMiddle, 1),
+				ev(platform.PointerDown, platform.PointerButtonPrimary, platform.PointerButtonsPrimary, 1),
+				ev(platform.PointerUp, platform.PointerButtonPrimary, 0, 1),
+				ev(platform.PointerDown, platform.PointerButtonPrimary, platform.PointerButtonsPrimary, 2),
+				ev(platform.PointerUp, platform.PointerButtonPrimary, 0, 2),
+				ev(platform.PointerDown, platform.PointerButtonSecondary, platform.PointerButtonsSecondary, 1),
+				ev(platform.PointerUp, platform.PointerButtonSecondary, 0, 1),
+				ev(platform.PointerDown, platform.PointerButtonMiddle, platform.PointerButtonsMiddle, 1),
+				ev(platform.PointerUp, platform.PointerButtonMiddle, 0, 1),
 			}
 			if !reflect.DeepEqual(r.pointers, want) {
 				t.Errorf("buttons:\n got %+v\nwant %+v", r.pointers, want)
@@ -808,7 +812,7 @@ func TestX11Input(t *testing.T) {
 		// Leaving the window and losing focus.
 		tx.motion(ox+int32(physical(350, s)), oy+int32(physical(250, s)))
 		h.waitFor("PointerLeave", func() bool {
-			return slices.ContainsFunc(r.pointers, func(e platform.PointerEvent) bool { return e.Kind == platform.PointerLeave })
+			return slices.ContainsFunc(r.pointers, func(e platform.PointerEvent) bool { return e.Phase == platform.PointerLeave })
 		})
 		tx.setFocus(tx.dpy, 0 /* None */, 0, 0)
 		tx.sync()
@@ -918,15 +922,15 @@ func TestX11ScaledWindow(t *testing.T) {
 		tx.motion(ox+100, oy+60)
 		tx.click(1)
 		h.waitFor("PointerUp", func() bool {
-			return slices.ContainsFunc(r.pointers, func(e platform.PointerEvent) bool { return e.Kind == platform.PointerUp })
+			return slices.ContainsFunc(r.pointers, func(e platform.PointerEvent) bool { return e.Phase == platform.PointerUp })
 		})
 		h.do(func() {
 			// An EnterNotify at the pointer's previous position may precede
 			// the motion; the motion and the click must be at 50,30.
 			var moved bool
 			for _, e := range r.pointers {
-				moved = moved || e == platform.PointerEvent{Kind: platform.PointerMove, X: 50, Y: 30}
-				if e.Kind != platform.PointerMove && (e.X != 50 || e.Y != 30) {
+				moved = moved || e == platform.PointerEvent{Phase: platform.PointerMove, Primary: true, X: 50, Y: 30}
+				if e.Phase != platform.PointerMove && (e.X != 50 || e.Y != 30) {
 					t.Errorf("%+v, want 50,30 logical", e)
 				}
 			}

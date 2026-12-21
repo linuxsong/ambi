@@ -487,7 +487,7 @@ func TestPaintBindingPrecedenceObservedMemoTransitionAndCoalesce(t *testing.T) {
 			t.Fatalf("Hover priority lost after binding change: %v", got)
 		}
 		// Leaving hover immediately shows updated PaintStyle value 0xabcdef.
-		h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 180, Y: 180}) })
+		h.do(func() { h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 180, Y: 180}) })
 		paintBindingAssertRepaint(t, h, true, layouts0)
 		if got := firstFill(); got != toSceneColor(RGB(0xabcdef), 1) {
 			t.Fatalf("Unhover did not reveal updated PaintStyle: %v", got)
@@ -930,7 +930,7 @@ func TestPaintBindingRandomFuzz(t *testing.T) {
 			})
 		case 5:
 			y := float32(rng.Intn(190))
-			h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 50, Y: y}) })
+			h.do(func() { h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 50, Y: y}) })
 		}
 		noErrors(t, h)
 	}

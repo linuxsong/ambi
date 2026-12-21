@@ -125,10 +125,10 @@ func TestInputQueueCausalityAndPreHitOrder(t *testing.T) {
 					if armedOuter {
 						armedOuter = false
 						ph := (*platformHandler)(winRT)
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: cPt.X, Y: cPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: cPt.X, Y: cPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: cPt.X, Y: cPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: cPt.X, Y: cPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 						if len(winRT.pendingInputs) != 4 {
 							t.Fatalf("expected 4 queued pointer inputs mid-callback, got %d", len(winRT.pendingInputs))
 						}
@@ -143,8 +143,8 @@ func TestInputQueueCausalityAndPreHitOrder(t *testing.T) {
 						bQueuedD = true
 						tray.OpenPanel()
 						ph := (*platformHandler)(winRT)
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: dPt.X, Y: dPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: dPt.X, Y: dPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: dPt.X, Y: dPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: dPt.X, Y: dPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 					}
 				}),
 				Div().ID("c").Width(100).Height(40).OnClick(func(*Cx) {
@@ -165,9 +165,9 @@ func TestInputQueueCausalityAndPreHitOrder(t *testing.T) {
 		dPt = stage1ElementCenter(t, winRT, "root/d")
 
 		ph := (*platformHandler)(winRT)
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		armedOuter = true
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 
 		want := []string{
 			"Outer:A",
@@ -200,8 +200,8 @@ func TestInputQueueCausalityAndPreHitOrder(t *testing.T) {
 				Div().ID("a").Width(100).Height(40).OnClick(func(*Cx) {
 					trace = append(trace, fmt.Sprintf("ClickA(v=%d)", v))
 					ph := (*platformHandler)(winRT)
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 					if len(trace) != 1 {
 						t.Fatalf("B executed out-of-order inside A click: trace=%v", trace)
 					}
@@ -219,12 +219,12 @@ func TestInputQueueCausalityAndPreHitOrder(t *testing.T) {
 		bPt = stage1ElementCenter(t, winRT, "root/b")
 
 		ph := (*platformHandler)(winRT)
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		dirty.Set(1)
 		winRT.discreteInputPending = true
 		p.spyWins[0].frameRequests = 0
 
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 
 		want := []string{"ClickA(v=1)", "ClickB(v=1)"}
 		if !slices.Equal(trace, want) {
@@ -246,12 +246,12 @@ func TestInputQueueCausalityAndPreHitOrder(t *testing.T) {
 		rt.produceFrame(true)
 
 		ph := (*platformHandler)(rt)
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 20, Y: 20})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 20})
 		step := 0
 		allocs := testing.AllocsPerRun(50, func() {
 			x := float32(20 + (step & 1))
 			step++
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: x, Y: 20})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: x, Y: 20})
 		})
 		if allocs != 0 {
 			t.Fatalf("idle PointerMove allocated %.1f times/op, want 0", allocs)
@@ -275,7 +275,7 @@ func TestInputQueueCausalityAndPreHitOrder(t *testing.T) {
 		// While busy, enqueue does NOT trigger RequestFrame or occlusion wake retries.
 		rt2.inputDispatchDepth = 1
 		rt2.inputHitLocked = true
-		(*platformHandler)(rt2).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 10, Y: 10})
+		(*platformHandler)(rt2).Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 10, Y: 10})
 		if p2.spy.frameRequests != 0 || rt2.cancelOcclusionRetry != nil || len(rt2.pendingInputs) != 1 {
 			t.Fatalf("busy enqueue triggered side effects: reqs=%d retry=%v len=%d",
 				p2.spy.frameRequests, rt2.cancelOcclusionRetry != nil, len(rt2.pendingInputs))
@@ -301,16 +301,16 @@ func TestInputQueueHideGenerationAndFlushAbortABA(t *testing.T) {
 				Div().ID("a").Width(100).Height(40).OnClick(func(*Cx) {
 					trace = append(trace, "Outer:A")
 					ph := (*platformHandler)(winRT)
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 					ph.Scroll(platform.ScrollEvent{X: bPt.X, Y: bPt.Y, DY: 24, Precise: true})
 					ph.Text("stale")
 
 					winRT.handle.Hide()
 					winRT.handle.Activate()
 
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: cPt.X, Y: cPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: cPt.X, Y: cPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: cPt.X, Y: cPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: cPt.X, Y: cPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 				}),
 				Div().ID("b").Width(100).Height(40).OnClick(func(*Cx) {
 					trace = append(trace, "Stale:B")
@@ -329,8 +329,8 @@ func TestInputQueueHideGenerationAndFlushAbortABA(t *testing.T) {
 		cPt = stage1ElementCenter(t, winRT, "root/c")
 
 		ph := (*platformHandler)(winRT)
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 
 		want := []string{"Outer:A", "Fresh:C"}
 		if !slices.Equal(trace, want) {
@@ -370,18 +370,18 @@ func TestInputQueueHideGenerationAndFlushAbortABA(t *testing.T) {
 				step = 0
 				h.Window().Hide()
 				h.Window().Activate()
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: s2Pt.X, Y: s2Pt.Y, Button: platform.ButtonLeft, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: s2Pt.X, Y: s2Pt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			})
 
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: s1Pt.X, Y: s1Pt.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: s1Pt.X, Y: s1Pt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			sendDiscreteKey(h.w, "f5", 0, false)
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: s1Pt.X, Y: s1Pt.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: s1Pt.X, Y: s1Pt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 
 			if errs != 1 || s1Clicks != 0 || h.w.hidden || h.w.captureID() != "root/s2" {
 				t.Fatalf("flush Hide -> Activate damaged new S2 gesture: errs=%d s1=%d hidden=%v capture=%q",
 					errs, s1Clicks, h.w.hidden, h.w.captureID())
 			}
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: s2Pt.X, Y: s2Pt.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: s2Pt.X, Y: s2Pt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			if s2Clicks != 1 || h.w.captureID() != "" {
 				t.Fatalf("S2 click failed after preserving post-Activate gesture: s2=%d capture=%q", s2Clicks, h.w.captureID())
 			}
@@ -405,8 +405,8 @@ func TestInputQueueHideGenerationAndFlushAbortABA(t *testing.T) {
 		rt.unblockingForClose = true
 		ph := (*platformHandler)(rt)
 
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		if ph.Key(platform.KeyEvent{Down: true, Key: "enter"}) {
 			t.Fatal("closing window must reject KeyDown with false")
 		}
@@ -440,7 +440,7 @@ func TestInputQueuePointerCancelSemantics(t *testing.T) {
 							leaves++
 							if armHoverCancel {
 								armHoverCancel = false
-								(*platformHandler)(h.w).Pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+								(*platformHandler)(h.w).Pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonPrimary})
 							}
 						}).
 						Child(Div().ID("header").Height(40).MovesWindow()),
@@ -448,7 +448,7 @@ func TestInputQueuePointerCancelSemantics(t *testing.T) {
 						OnExternalDragOver(func(_ *Cx, e ExternalDropEvent) DropOperation {
 							if e.Leave && armDndCancel {
 								armDndCancel = false
-								(*platformHandler)(h.w).Pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+								(*platformHandler)(h.w).Pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonPrimary})
 								return DropNone
 							}
 							return DropCopy
@@ -465,7 +465,7 @@ func TestInputQueuePointerCancelSemantics(t *testing.T) {
 				h.DragExternalAt(dp.X, dp.Y, DataFormatText, DropCopy)
 				h.do(func() {
 					armDndCancel = true
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 260, Y: 10, Clicks: 2, Time: h.w.now().Add(10 * time.Millisecond)})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 260, Y: 10, Clicks: 2, Time: h.w.now().Add(10 * time.Millisecond)})
 				})
 				if len(h.w.headlessTitleBar().gestures) != 0 || h.w.headlessTitleBar().moves != 0 {
 					t.Fatalf("double-click gesture fired after callback PointerCancel: %+v", h.w.headlessTitleBar().gestures)
@@ -505,10 +505,10 @@ func TestInputQueuePointerCancelSemantics(t *testing.T) {
 					armed = false
 					ph := (*platformHandler)(winRT)
 					// First press A is in queue BEFORE Cancel; B arrives AFTER Cancel.
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonPrimary})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 				}),
 				Div().ID("a").Width(100).Height(40).OnClick(func(*Cx) {
 					trace = append(trace, "ClickA")
@@ -527,11 +527,11 @@ func TestInputQueuePointerCancelSemantics(t *testing.T) {
 		bPt = stage1ElementCenter(t, winRT, "root/b")
 
 		ph := (*platformHandler)(winRT)
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: oPt.X, Y: oPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: oPt.X, Y: oPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		armed = true
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: oPt.X, Y: oPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: oPt.X, Y: oPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		// A later standalone Up on A must not trigger ClickA because the queued Down(A) was canceled in order.
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 
 		want := []string{"Outer", "ClickB"}
 		if !slices.Equal(trace, want) {
@@ -557,7 +557,7 @@ func TestInputQueueModalBatchRevocationBeforeOutbound(t *testing.T) {
 				sawBRevokedInAOutbound = winB.rt.activeDispatchAborted
 				sawBQueuePurgedInAOutbound = len(winB.rt.pendingInputs) == 0
 				// Attempt unsafe re-entrant input into B while syncModalState is still notifying A.
-				(*platformHandler)(winB.rt).Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: 20, Y: 20, Button: platform.ButtonLeft, Clicks: 1})
+				(*platformHandler)(winB.rt).Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 20, Y: 20, Button: platform.PointerButtonPrimary, Clicks: 1})
 			}
 		}
 	}
@@ -937,16 +937,16 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 			if queueOnBuild {
 				queueOnBuild = false
 				ph := (*platformHandler)(winRT)
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 			}
 			return Div().ID("root").Width(300).Height(200).Column().Child(
 				withTextBlur(TextField("f1", ""), func(*Cx) bool {
 					if queueOnBlur {
 						queueOnBlur = false
 						ph := (*platformHandler)(winRT)
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 					}
 					return false
 				}),
@@ -978,8 +978,8 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 			kind: postCommitFocusBlur,
 			onBlur: func(*Cx) bool {
 				ph := (*platformHandler)(winRT)
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 				return false
 			},
 		})
@@ -1022,10 +1022,10 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 					return Div().ID("root").Width(300).Height(220).Column().Child(
 						Div().ID("a").Width(100).Height(40).OnClick(func(*Cx) {
 							ph := (*platformHandler)(rt)
-							ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-							ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-							ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: cPt.X, Y: cPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-							ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: cPt.X, Y: cPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+							ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: bPt.X, Y: bPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+							ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: bPt.X, Y: bPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+							ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: cPt.X, Y: cPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+							ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: cPt.X, Y: cPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 							if doPanicOuter {
 								// Arm active drag inside the same tray panel runtime before ClosePanel() so
 								// pendingClose holds a real frozen DragEnd callback that panic must abort.
@@ -1087,11 +1087,11 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 
 		// 1. Panic in outer dispatch on tray runtime must NOT drain queued B/C or run pendingClose frozen callbacks.
 		doPanicOuter = true
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		var recoveredOuter any
 		func() {
 			defer func() { recoveredOuter = recover() }()
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		}()
 		doPanicOuter = false
 		if !sawOuterFrozenEnd || recoveredOuter != "outer boom" || bClicks != 0 || cClicks != 0 || dragEnds != 0 ||
@@ -1107,11 +1107,11 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		tray.OpenPanel()
 		rt.produceFrame(true)
 		doPanicReplay = true
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		var recoveredReplay any
 		func() {
 			defer func() { recoveredReplay = recover() }()
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: aPt.X, Y: aPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		}()
 		doPanicReplay = false
 		if !sawReplayFrozenEnd || recoveredReplay != "replay boom" || bClicks != 0 || cClicks != 0 || dragEnds != 0 ||
@@ -1152,8 +1152,8 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 						if i%3 == 0 {
 							pt = b0Pt
 						}
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Button: platform.ButtonLeft, Clicks: 1})
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Button: platform.ButtonLeft, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: pt.X, Y: pt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: pt.X, Y: pt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 					}
 				}),
 				Div().ID("b0").Width(100).Height(40).OnClick(func(*Cx) {
@@ -1177,9 +1177,9 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		tailPt = stage1ElementCenter(t, winRT, "root/tail")
 
 		ph := (*platformHandler)(winRT)
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: startPt.X, Y: startPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: startPt.X, Y: startPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		armed = true
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: startPt.X, Y: startPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: startPt.X, Y: startPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 
 		// First turn must replay at most 64 items (32 pairs = 64 events) and schedule continuation.
 		if len(seen) != 32 || !winRT.pendingInputContinueQueued || len(winRT.pendingInputs) != 6 || len(p.posted) != 1 {
@@ -1188,8 +1188,8 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		}
 
 		// A fresh distinct input arriving while continuation is armed MUST queue behind existing tail.
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: tailPt.X, Y: tailPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: tailPt.X, Y: tailPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: tailPt.X, Y: tailPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: tailPt.X, Y: tailPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		if len(seen) != 32 || len(winRT.pendingInputs) != 8 {
 			t.Fatalf("new input jumped ahead of pending continuation queue: seen=%d remaining=%d",
 				len(seen), len(winRT.pendingInputs))
@@ -1234,18 +1234,18 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		btnPt := stage1ElementCenter(t, rt, "root/btn")
 		ph := (*platformHandler)(rt)
 		// Hold active press capture while busy so overflow must revoke active capture & queue cleanly.
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		rt.inputDispatchDepth = 1
 		rt.inputHitLocked = true
 		for range maxPendingInputsCap {
-			ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: btnPt.X + 1, Y: btnPt.Y})
+			ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: btnPt.X + 1, Y: btnPt.Y})
 		}
 		if len(errs) != 0 || len(rt.pendingInputs) != maxPendingInputsCap || rt.captureID() != "root/btn" {
 			t.Fatalf("unexpected pre-overflow state: errs=%v pending=%d capture=%q", errs, len(rt.pendingInputs), rt.captureID())
 		}
 
 		// Exceeding cap triggers explicit fault path, clears capture/queue, and reports error.
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		rt.inputDispatchDepth = 0
 		rt.inputHitLocked = false
 
@@ -1342,7 +1342,7 @@ func TestInputQueueSafeExitsPanicBudgetOverflowAndWaiters(t *testing.T) {
 		rt.inputDispatchDepth = 1
 		rt.inputHitLocked = true
 		rt.deferredInputFrame = true
-		rt.pendingInputs = []pendingInput{{kind: pendingInputPointer, hideGen: rt.hideGeneration, pointer: platform.PointerEvent{Kind: platform.PointerMove, X: 10, Y: 10}}}
+		rt.pendingInputs = []pendingInput{{kind: pendingInputPointer, hideGen: rt.hideGeneration, pointer: platform.PointerEvent{Phase: platform.PointerMove, X: 10, Y: 10}}}
 		defer func() {
 			rt.inputDispatchDepth = 0
 			rt.inputHitLocked = false

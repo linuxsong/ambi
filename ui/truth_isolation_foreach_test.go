@@ -229,7 +229,7 @@ func TestForEachTruthConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 
 		// With repaintBlocked restored, natural pointer move out of hover must degrade to full build
 		// rather than repainting a stale structural splice.
-		h.sendPointer(platform.PointerEvent{Kind: platform.PointerMove, X: hoverOff.X, Y: hoverOff.Y})
+		h.sendPointer(platform.PointerEvent{Phase: platform.PointerMove, X: hoverOff.X, Y: hoverOff.Y})
 		h.Settle()
 		if len(h.Errors()) == 0 {
 			t.Fatal("expected blocked unhover full build to encounter faultView failure")
@@ -390,7 +390,7 @@ func TestForEachTruthConsecutiveFailuresRepaintAndFullRecovery(t *testing.T) {
 			includeDyn = false
 			h.w.invalidate(dynHostView)
 			if !h.w.hidden {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: hoverOff.X, Y: hoverOff.Y})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: hoverOff.X, Y: hoverOff.Y})
 			}
 		})
 		h.Settle()

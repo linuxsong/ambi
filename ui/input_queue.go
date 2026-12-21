@@ -64,12 +64,7 @@ type nativeEditScope struct {
 	armed      bool
 }
 
-func buttonBitMask(btn platform.MouseButton) uint8 {
-	if btn < 7 {
-		return 1 << uint8(btn)
-	}
-	return 1 << 7
-}
+const allPointerButtonsMask = ^platform.PointerButtons(0)
 
 func (w *windowRuntime) canAcceptSyncInput() bool {
 	return w != nil &&
@@ -178,8 +173,8 @@ func (w *windowRuntime) inputRevoked() bool {
 	return w == nil || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || w.activeDispatchAborted || w.isModalBlocked()
 }
 
-func (w *windowRuntime) buttonCanceled(btn platform.MouseButton) bool {
-	return w != nil && (w.activeCancelMask&buttonBitMask(btn) != 0)
+func (w *windowRuntime) buttonCanceled(btn platform.PointerButton) bool {
+	return w != nil && w.activeCancelMask.Has(btn)
 }
 
 func (w *windowRuntime) waiterGated() bool {
@@ -428,7 +423,7 @@ func (w *windowRuntime) abortActiveInputForOverflow() {
 		return
 	}
 	w.activeDispatchAborted = true
-	w.activeCancelMask = 0xff
+	w.activeCancelMask = allPointerButtonsMask
 	w.imeCommitPending = false
 	w.clearTitleBarGesture()
 	w.interact.clearAllHostSessions()
@@ -445,12 +440,19 @@ func (w *windowRuntime) abortActiveInputForOverflow() {
 	}
 }
 
-func (w *windowRuntime) cancelPointerButton(btn platform.MouseButton) {
+func (w *windowRuntime) cancelPointerButton(btn platform.PointerButton) {
 	if w == nil || w.isClosingOrClosed() {
 		return
 	}
-	w.activeCancelMask |= buttonBitMask(btn)
-	w.interact.primary.downButtons.clear(btn)
+	if btn == platform.PointerButtonNone {
+		w.activeCancelMask = allPointerButtonsMask
+		w.interact.primary.downButtons = 0
+	} else {
+		if bit, ok := btn.Mask(); ok {
+			w.activeCancelMask |= bit
+		}
+		w.interact.primary.downButtons.clear(btn)
+	}
 	plan := w.retireButtonCaptureInternal(btn)
 	w.applyTeardownPaintOnly(&plan)
 }
@@ -476,8 +478,16 @@ func (w *windowRuntime) pointerCancelBody(e platform.PointerEvent) {
 	w.interact.recordPointerEdge(e)
 	prevCtx := w.interact.pushDiscreteInputCtx(e)
 	defer w.interact.popDiscreteInputCtx(prevCtx)
-	if e.Button == platform.ButtonLeft && w.titleBar != nil {
+	if (e.Button == platform.PointerButtonPrimary || e.Button == platform.PointerButtonNone) && w.titleBar != nil {
 		w.titleBar.firstPress = time.Time{}
+	}
+	if e.Button == platform.PointerButtonNone {
+		if w.interact.dnd != nil && !w.interact.dnd.external {
+			w.endDrag(false)
+		}
+		plan := w.retireButtonCaptureInternal(platform.PointerButtonNone)
+		w.applyTeardownPaintOnly(&plan)
+		return
 	}
 	w.pointerUp(nil, Point{}, e, false)
 }
@@ -515,7 +525,7 @@ func (w *windowRuntime) flushAbortReleaseUp(scope discreteFlushScope, e platform
 		return
 	}
 	sameHideGen := w.hideGeneration == scope.hideGen
-	if scope.dnd != nil && !scope.dnd.external && w.interact.dnd == scope.dnd && e.Button == platform.ButtonLeft {
+	if scope.dnd != nil && !scope.dnd.external && w.interact.dnd == scope.dnd && e.Button == platform.PointerButtonPrimary {
 		w.endDrag(false)
 	}
 	if !sameHideGen && !w.hidden {
@@ -525,19 +535,22 @@ func (w *windowRuntime) flushAbortReleaseUp(scope discreteFlushScope, e platform
 	if _, _, _, matched := w.interact.matchHostUp(e.Button); matched {
 		return
 	}
-	if e.Button == platform.ButtonRight {
+	if e.Button == platform.PointerButtonSecondary {
 		return
 	}
-	if e.Button == platform.ButtonLeft && w.titleBar != nil && w.titleBar.moveArmed {
+	if e.Button == platform.PointerButtonPrimary && w.titleBar != nil && w.titleBar.moveArmed {
 		if sameHideGen || w.hidden {
 			w.titleBar.moveArmed = false
 		}
 		return
 	}
-	if e.Button == platform.ButtonMiddle {
+	if e.Button == platform.PointerButtonMiddle {
 		if sameHideGen || (w.hidden && w.interact.middlePress == scope.middlePress) {
 			w.interact.middlePress = ""
 		}
+		return
+	}
+	if e.Button != platform.PointerButtonPrimary {
 		return
 	}
 	w.interact.primary.gesture.suppressPress = false
@@ -738,7 +751,7 @@ func (w *windowRuntime) replayPendingInput(item pendingInput) bool {
 			return false
 		}
 		in := w.metricInputBegin(pointerInputDiscrete(item.pointer), item.pointer.Time)
-		scope := w.enterInputDispatch(item.pointer.Kind == platform.PointerDown || item.pointer.Kind == platform.PointerUp)
+		scope := w.enterInputDispatch(item.pointer.Phase == platform.PointerDown || item.pointer.Phase == platform.PointerUp)
 		defer w.abortInputDispatch(scope)
 		w.wakeVisual()
 		w.pointerBody(item.pointer, true, item.hideGen)

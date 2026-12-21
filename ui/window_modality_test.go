@@ -798,7 +798,7 @@ func TestWindowModalPlatformModalWindowOrdering(t *testing.T) {
 
 	// Primary press on blocked parent triggers ModalAttention and activates modal.
 	parent.rt.produceFrame(true)
-	(*platformHandler)(parent.rt).Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 10, Y: 10})
+	(*platformHandler)(parent.rt).Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 10, Y: 10})
 	if pWin.attentions != 1 || mWin.activates != 1 {
 		t.Fatalf("attention=%d modalActivates=%d, want 1/1", pWin.attentions, mWin.activates)
 	}
@@ -1090,9 +1090,9 @@ func TestWindowModalInterruptAndWebViewEscape(t *testing.T) {
 	h.do(func() {
 		h.w.focus = "root/tf"
 		h.w.preeditInput("nihao", 5)
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 20, Y: 10})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 20, Y: 10, Clicks: 1})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 60, Y: 10}) // activates drag
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 10})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 20, Y: 10, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 60, Y: 10}) // activates drag
 		if h.w.interact.dnd == nil {
 			t.Errorf("expected active Draggable drag before modal")
 		}
@@ -1118,8 +1118,8 @@ func TestWindowModalInterruptAndWebViewEscape(t *testing.T) {
 		h.w.produceFrame(true)
 		h.w.setFocus("root/tf", false)
 		h.w.preeditInput("kanji", 5)
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 20, Y: 10})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 20, Y: 10, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 10})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 20, Y: 10, Clicks: 1})
 		h.w.setFocus("root/wv-live", false)
 		h.w.produceFrame(true)
 		beforeSyncs = h.w.syncCalls
@@ -1191,7 +1191,7 @@ func TestWindowModalInterruptAndWebViewEscape(t *testing.T) {
 		}, emptyView())
 	})
 	// interruptForModalBlock sends a single PointerLeave to clear composited host hover.
-	if len(comp.pointers) != beforePtr+1 || comp.pointers[len(comp.pointers)-1].ev.Kind != platform.PointerLeave {
+	if len(comp.pointers) != beforePtr+1 || comp.pointers[len(comp.pointers)-1].ev.Phase != platform.PointerLeave {
 		t.Fatalf("interruptForModalBlock did not emit PointerLeave to composited WebView: ptrs=%+v", comp.pointers)
 	}
 	afterBlockPtr := len(comp.pointers)
@@ -2397,8 +2397,8 @@ func TestWindowModalInterruptDragHostCaptureAndScrollDrag(t *testing.T) {
 
 	var modal *Window
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 20, Y: 20, Clicks: 1})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 40, Y: 20})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 20, Y: 20, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 40, Y: 20})
 		h.w.interact.scroll = scrollbarDragState{id: "fake-scroll", horizontal: true}
 		modal = h.app.OpenWindow(WindowOptions{
 			Title: "Modal", Parent: h.Window(), Kind: WindowKindDialog, Modal: WindowModalityWindow,
@@ -2425,9 +2425,9 @@ func TestWindowModalInterruptDragHostCaptureAndScrollDrag(t *testing.T) {
 
 	var cModal *Window
 	hc.do(func() {
-		hc.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 45, Y: 35})
-		hc.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, X: 45, Y: 35, Clicks: 1})
-		if hc.w.interact.host.captureID != "cwv" || hc.w.interact.host.captureBtn != platform.ButtonRight {
+		hc.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 45, Y: 35})
+		hc.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonSecondary, X: 45, Y: 35, Clicks: 1})
+		if hc.w.interact.host.captureID != "cwv" || hc.w.interact.host.captureBtn != platform.PointerButtonSecondary {
 			t.Fatalf("composited WebView did not capture right button: capture=%q btn=%v", hc.w.interact.host.captureID, hc.w.interact.host.captureBtn)
 		}
 	})
@@ -2439,9 +2439,9 @@ func TestWindowModalInterruptDragHostCaptureAndScrollDrag(t *testing.T) {
 	})
 	got := comp.pointers[beforePtr:]
 	if len(got) != 2 ||
-		got[0].ev.Kind != platform.PointerUp || got[0].ev.Button != platform.ButtonRight ||
+		got[0].ev.Phase != platform.PointerUp || got[0].ev.Button != platform.PointerButtonSecondary ||
 		got[0].ev.X != 45 || got[0].ev.Y != 35 ||
-		got[1].ev.Kind != platform.PointerLeave {
+		got[1].ev.Phase != platform.PointerLeave {
 		t.Fatalf("interruptForModalBlock composited events = %+v, want [PointerUp(Right,45,35), PointerLeave]", got)
 	}
 	hc.Run(func(*App) { cModal.Close() })
@@ -2592,9 +2592,9 @@ func TestWindowModalInterruptReentrantCloseGuards(t *testing.T) {
 		docPlat := doc.rt.plat.(*modalTestWindow)
 
 		// Arm hover chain + OnDrag capture on doc, then show Popover so it is live when modal opens.
-		doc.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 20, Y: 20})
-		doc.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 20, Y: 20, Clicks: 1})
-		doc.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 35, Y: 20})
+		doc.rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 20})
+		doc.rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 20, Y: 20, Clicks: 1})
+		doc.rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 35, Y: 20})
 		popOpen = true
 		doc.rt.invalidate(docView)
 		doc.rt.produceFrame(true)
@@ -2652,7 +2652,7 @@ func TestWindowModalInterruptReentrantCloseGuards(t *testing.T) {
 			}))
 			doc.rt.produceFrame(true)
 			// Hover inner (hoverChain = ["outer/inner", "outer"] or ["outer", "outer/inner"]).
-			doc.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 20, Y: 20})
+			doc.rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 20})
 			// Force deterministic child-first order in hoverChain so inner runs before outer.
 			doc.rt.interact.hover.chain = []string{"outer/inner", "outer"}
 
@@ -3271,7 +3271,7 @@ func runHideStep1OnLeaveReentrancy(t *testing.T, mode hideReenterMode) {
 		})
 	}))
 	modal.rt.produceFrame(true)
-	(*platformHandler)(modal.rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 20, Y: 20})
+	(*platformHandler)(modal.rt).Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 20})
 	if !modal.rt.isHovered("hov") {
 		t.Fatal("failed to arm hover target before Hide")
 	}

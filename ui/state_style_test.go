@@ -288,7 +288,7 @@ func TestStateStyleOverlayClearedOnRebuild(t *testing.T) {
 			t.Errorf("rebuilt hovered row has %v", built.bg)
 		}
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerLeave})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerLeave})
 			h.w.invalidate(r.rows)
 		})
 		noErrors(t, h)

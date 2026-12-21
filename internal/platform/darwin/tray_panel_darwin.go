@@ -200,7 +200,7 @@ func (p *trayPanel) HidePanel() {
 		send(p.timer, "release")
 		p.timer = 0
 	}
-	p.saveTitleBarMouseDown(0)
+	p.resetPointerState()
 	p.endComposition()
 	p.updateSecureInput(false)
 	withPool(func() { send(p.nsWindow, "orderOut:", objc.ID(0)) })

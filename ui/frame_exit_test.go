@@ -70,7 +70,7 @@ func TestFrameExitFailedBuildAfterInterPassHide(t *testing.T) {
 	})
 
 	pt := stage1ElementCenter(t, rt, "root/drop")
-	rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+	rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
 	rt.interact.dnd = &dndState{
 		active:     true,
 		external:   true,
@@ -134,7 +134,7 @@ func TestFrameExitInterPassHideThenPanicAndClose(t *testing.T) {
 		rt.produceFrame(true)
 
 		pt := stage1ElementCenter(t, rt, "root/item")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
 
 		trigger = true
 		rt.invalidate(rt.root)
@@ -459,7 +459,7 @@ func TestFrameExitRepaintLeaveReentrancyAndUnchangedCheckpoint(t *testing.T) {
 
 	box := rt.presentedNode("root/box")
 	pt := box.bounds.Center()
-	rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+	rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
 
 	// Unchanged repaint exit checkpoint wakes waiting observer.
 	var unchangedWoke bool
@@ -489,7 +489,7 @@ func TestFrameExitRepaintLeaveReentrancyAndUnchangedCheckpoint(t *testing.T) {
 	// Activate and verify repaint hover leave re-entering Close wakes close waiter cleanly.
 	win.Activate()
 	rt.produceFrame(true)
-	rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+	rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
 	leaveAction = "close"
 	events = nil
 	var closeWoke bool
@@ -546,7 +546,7 @@ func TestFrameExitInterPassHideActivateABAAndHiddenPresent(t *testing.T) {
 	rt.produceFrame(true)
 
 	pt := stage1ElementCenter(t, rt, "root/item")
-	rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+	rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
 	rt.interact.dnd = &dndState{
 		active:     true,
 		external:   true,
@@ -576,7 +576,7 @@ func TestFrameExitInterPassHideActivateABAAndHiddenPresent(t *testing.T) {
 	rt.produceFrame(true)
 	plat.windows[0].hidden = false
 	hoverLeaves = 0
-	rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+	rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
 	rt.pendingInputs = nil
 	oldPass := pass
 	pass = 1
@@ -669,7 +669,7 @@ func TestFrameExitHostCommitPlanOrderAndCloseInSetAX(t *testing.T) {
 		}
 	}
 	plat.onHostPointer = func(id string, e platform.PointerEvent) {
-		ops = append(ops, fmt.Sprintf("ptr:%s:%d", id, e.Kind))
+		ops = append(ops, fmt.Sprintf("ptr:%s:%d", id, e.Phase))
 	}
 	plat.onHostIME = func(id string, e platform.HostIMEEvent) {
 		ops = append(ops, fmt.Sprintf("ime:%s:%d", id, e.Kind))
@@ -1161,7 +1161,7 @@ func TestFrameExitWaiterCallbacksDoNotStrandPostCommit(t *testing.T) {
 			rt.produceFrame(true)
 
 			pt := stage1ElementCenter(t, rt, "root/hover")
-			rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
+			rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
 			rt.setFocus("root/a", false)
 			rt.produceFrame(true)
 

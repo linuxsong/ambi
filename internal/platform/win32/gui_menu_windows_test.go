@@ -418,7 +418,7 @@ func TestWin32MenuBarTracking(t *testing.T) {
 					h.fatalf("menu point %v is over %s; want %s", pt, describe(under), describe(owner))
 				}
 			}
-			h.click(platform.ButtonLeft)
+			h.click(platform.PointerButtonPrimary)
 		}
 		clickFirstItem(w.hwnd, call(testGetMenu, w.hwnd))
 		popup := h.findWindow(classMenu, 0, 5*time.Second)

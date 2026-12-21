@@ -252,7 +252,7 @@ func TestToolbarGPUPixels(t *testing.T) {
 			if !closeRGB(hoverGot, hoverWant, 4) {
 				t.Errorf("hovered toolbar button interior = %v, want blended SurfaceHover %v", hoverGot, hoverWant)
 			}
-			h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 1, Y: 1}) })
+			h.do(func() { h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 1, Y: 1}) })
 			h.Focus("root/tb-ltr/new")
 			h.Advance(time.Second)
 			atPhysFocus, atLogFocus := snap()

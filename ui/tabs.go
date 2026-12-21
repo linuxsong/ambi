@@ -1047,7 +1047,7 @@ func (w *windowRuntime) updateTabDragIndicator(d *dndState, drag tabDragData, hi
 }
 
 func (w *windowRuntime) finishTabDragRelease(d *dndState, drag tabDragData, p Point) bool {
-	if !w.dragStillActive(d) || w.buttonCanceled(platform.ButtonLeft) || w.presented == nil {
+	if !w.dragStillActive(d) || w.buttonCanceled(platform.PointerButtonPrimary) || w.presented == nil {
 		if w.interact.dnd == d {
 			w.cancelDrag()
 		}
@@ -1056,7 +1056,7 @@ func (w *windowRuntime) finishTabDragRelease(d *dndState, drag tabDragData, p Po
 	f := w.presented
 	spec, fromIdx, toIdx, _, status := w.resolveTabReorder(f, drag, f.hitTest(p), p)
 	w.cancelDrag()
-	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) || status != tabReorderValid || toIdx == fromIdx {
+	if w.inputRevoked() || w.buttonCanceled(platform.PointerButtonPrimary) || status != tabReorderValid || toIdx == fromIdx {
 		return true
 	}
 	bar := f.byID.get(drag.tabsID)

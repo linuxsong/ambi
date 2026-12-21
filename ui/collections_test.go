@@ -975,8 +975,8 @@ func TestWrappedModelIndexOfVerification(t *testing.T) {
 			}
 			h.do(func() {
 				inner.Swap(0, 1) // inner: [beta, alpha, charlie, delta] -> wrapper: [delta, charlie, alpha, beta] ("alpha" at 2)
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
 			})
 			if !slices.Equal(activated, []int{2}) {
 				t.Fatalf("reversed double-click activated %v, want [2]", activated)
@@ -1017,8 +1017,8 @@ func TestWrappedModelIndexOfVerification(t *testing.T) {
 			}
 			h.do(func() {
 				inner.Remove(0, 1) // "p:beta" moves 1 -> 0
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
 			})
 			if !slices.Equal(activated, []int{0}) {
 				t.Fatalf("prefixed double-click activated %v, want [0]", activated)
@@ -1050,8 +1050,8 @@ func TestWrappedModelIndexOfVerification(t *testing.T) {
 			h.do(func() {
 				model.items[0], model.items[1] = model.items[1], model.items[0] // [beta, alpha, charlie]
 				model.NotifyMoved(0, 1)
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
 			})
 			if !slices.Equal(activated, []int{1}) || model.indexOfCalls != 0 {
 				t.Fatalf("double-click activated=%v indexOfCalls=%d, want [1] 0", activated, model.indexOfCalls)
@@ -1108,8 +1108,8 @@ func testListDoubleClickAndBlurLiveModelRelocation(t *testing.T, headless func(*
 				t.Fatal(err)
 			}
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
 			})
 		}
 

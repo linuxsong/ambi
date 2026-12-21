@@ -60,7 +60,7 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 	first := t.firstPress
 	t.firstPress = time.Time{}
 	switch e.Button {
-	case platform.ButtonLeft:
+	case platform.PointerButtonPrimary:
 		// Native click counts span the entire window. Only pair presses
 		// delivered to the drag region, excluding layer dismissals.
 		at := e.Time
@@ -87,9 +87,9 @@ func (w *windowRuntime) titleBarPress(e platform.PointerEvent, p Point) {
 				t.firstPress = at
 			}
 		}
-	case platform.ButtonRight:
+	case platform.PointerButtonSecondary:
 		t.window.TitleBarGesture(platform.TitleBarSecondaryClick, p.X, p.Y)
-	case platform.ButtonMiddle:
+	case platform.PointerButtonMiddle:
 		w.interact.middlePress = ""
 		t.window.TitleBarGesture(platform.TitleBarMiddleClick, p.X, p.Y)
 	}
@@ -109,14 +109,14 @@ func (w *windowRuntime) moveFromTitleBar(p Point) bool {
 	hideGen := w.hideGeneration
 	wasActive := w.winActive.value
 	w.updateHover(f, p)
-	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) ||
+	if w.inputRevoked() || w.buttonCanceled(platform.PointerButtonPrimary) ||
 		w.titleBar != t || !t.moveArmed || w.presented != f ||
 		w.hideGeneration != hideGen || (wasActive && !w.winActive.value) {
 		w.clearTitleBarGesture()
 		return true
 	}
 	w.cancelTitleBarPress()
-	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) ||
+	if w.inputRevoked() || w.buttonCanceled(platform.PointerButtonPrimary) ||
 		w.titleBar != t || t.moveArmed ||
 		w.captureID() != "" || w.interact.dnd != nil || w.interact.scroll.id != "" ||
 		w.presented != f || w.hideGeneration != hideGen || (wasActive && !w.winActive.value) {
@@ -124,7 +124,7 @@ func (w *windowRuntime) moveFromTitleBar(p Point) bool {
 		return true
 	}
 	w.hideTooltip()
-	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) ||
+	if w.inputRevoked() || w.buttonCanceled(platform.PointerButtonPrimary) ||
 		w.titleBar != t || t.moveArmed {
 		w.clearTitleBarGesture()
 		return true

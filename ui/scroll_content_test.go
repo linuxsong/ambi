@@ -610,7 +610,7 @@ func runIncrementalScrollContent(t *testing.T, seed int64, steps int) {
 			p := Point{float32(rng.Intn(int(sizes[wi][0]))) + 0.5, float32(rng.Intn(int(sizes[wi][1]))) + 0.5}
 			pointers[wi] = p
 			both(func(s *side) {
-				s.h[wi].do(func() { s.h[wi].w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y}) })
+				s.h[wi].do(func() { s.h[wi].w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y}) })
 			})
 		case 6:
 			// Insert or remove rows, move the anchored layer or change
@@ -683,7 +683,7 @@ func runIncrementalScrollContent(t *testing.T, seed int64, steps int) {
 			t.Fatal(err)
 		}
 		both(func(s *side) {
-			s.h[wi].do(func() { s.h[wi].w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y}) })
+			s.h[wi].do(func() { s.h[wi].w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y}) })
 		})
 		compare(steps)
 		dy := float32(40)

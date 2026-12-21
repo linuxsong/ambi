@@ -93,12 +93,12 @@ func observableClickSteps(tb testing.TB, h *Headless, scenario string) (platform
 		return p
 	}
 	move := func(p Point) platform.PointerEvent {
-		return platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y}
+		return platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y}
 	}
 	button := center(observableButtonID)
 	onButton := move(button)
-	down := platform.PointerEvent{Kind: platform.PointerDown, X: button.X, Y: button.Y, Clicks: 1}
-	up := platform.PointerEvent{Kind: platform.PointerUp, X: button.X, Y: button.Y, Clicks: 1}
+	down := platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: button.X, Y: button.Y, Clicks: 1}
+	up := platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: button.X, Y: button.Y, Clicks: 1}
 	var steps []observableClickStep
 	var returnStep string
 	switch scenario {
@@ -188,14 +188,14 @@ func benchmarkObservableClicks(b *testing.B, h *Headless, value func() int) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y}) })
+	h.do(func() { h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y}) })
 	b.ReportAllocs()
 	runtime.GC()
 	b.ResetTimer()
 	for range b.N {
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
 			h.w.produceFrame(true)
 		})
 	}
@@ -247,7 +247,7 @@ func BenchmarkLargeTreeComponents(b *testing.B) {
 						h.w.invalidate(owner)
 					} else {
 						p := points[i%len(points)]
-						h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+						h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
 					}
 					h.w.produceFrame(true)
 				})

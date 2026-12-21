@@ -202,14 +202,14 @@ func TestTextClickPressDismissingLayer(t *testing.T) {
 			case "double click":
 				h.do(func() {
 					h.w.pointer(platform.PointerEvent{
-						Kind: platform.PointerDown, X: line.X, Y: line.Y, Button: platform.ButtonLeft, Clicks: 1,
+						Phase: platform.PointerDown, X: line.X, Y: line.Y, Button: platform.PointerButtonPrimary, Clicks: 1,
 					})
 				})
 				h.ReleaseAt(line.X, line.Y)
 				h.do(func() {
-					e := platform.PointerEvent{Kind: platform.PointerDown, X: line.X, Y: line.Y, Button: platform.ButtonLeft, Clicks: 2}
+					e := platform.PointerEvent{Phase: platform.PointerDown, X: line.X, Y: line.Y, Button: platform.PointerButtonPrimary, Clicks: 2}
 					h.w.pointer(e)
-					e.Kind = platform.PointerUp
+					e.Phase = platform.PointerUp
 					h.w.pointer(e)
 				})
 				must(t, h.Press("mod-c"))

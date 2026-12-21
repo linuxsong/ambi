@@ -827,9 +827,11 @@ func TestFieldClickSelection(t *testing.T) {
 	b := h.Find("f").Bounds
 	x, y := b[0]+1, b[1]+b[3]/2
 	h.ClickAt(x, y)
-	press := func(kind platform.PointerKind, clicks, start, end int, selecting bool) {
+	press := func(kind platform.PointerPhase, clicks, start, end int, selecting bool) {
 		t.Helper()
-		h.do(func() { h.w.pointer(platform.PointerEvent{Kind: kind, X: x, Y: y, Clicks: clicks}) })
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Phase: kind, Button: pointerButtonForPhase(kind, platform.PointerButtonPrimary), X: x, Y: y, Clicks: clicks})
+		})
 		var ti *platform.TextInput
 		h.do(func() { ti = fw.last() })
 		if ti == nil || ti.SelStart != start || ti.SelEnd != end || ti.Selecting != selecting {
@@ -930,9 +932,11 @@ func TestFieldSelectByUnit(t *testing.T) {
 	x, y := b[0]+1, b[1]+b[3]/2
 	h.ClickAt(x, y)
 	right := b[0] + b[2] - 1
-	pointer := func(kind platform.PointerKind, x float32, clicks, start, end int, selecting bool) {
+	pointer := func(kind platform.PointerPhase, x float32, clicks, start, end int, selecting bool) {
 		t.Helper()
-		h.do(func() { h.w.pointer(platform.PointerEvent{Kind: kind, X: x, Y: y, Clicks: clicks}) })
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Phase: kind, Button: pointerButtonForPhase(kind, platform.PointerButtonPrimary), X: x, Y: y, Clicks: clicks})
+		})
 		var ti *platform.TextInput
 		h.do(func() { ti = fw.last() })
 		if ti == nil || ti.SelStart != start || ti.SelEnd != end || ti.Selecting != selecting {

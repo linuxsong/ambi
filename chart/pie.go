@@ -128,14 +128,14 @@ func (c *PieChart) Build(cx *ui.Cx) ui.Element {
 		}
 		m.slices = append(m.slices, rseries{name: s.label, values: []float64{s.value}, color: col})
 		values = append(values, s.value)
-		if s.value > 0 && !math.IsInf(s.value, 1) {
+		if isPositiveFinite(s.value) {
 			m.total += s.value
 		}
 	}
 	if math.IsInf(m.total, 1) {
 		// Keep percentages independent of the padding between slices.
 		for _, v := range values {
-			if v > 0 && !math.IsInf(v, 1) {
+			if isPositiveFinite(v) {
 				m.scaledTotal += v / 1e308
 			}
 		}
@@ -143,7 +143,7 @@ func (c *PieChart) Build(cx *ui.Cx) ui.Element {
 	m.layout = shape.Pie(values, 0, 2*math.Pi, float64(m.pad), shape.Unsorted)
 	m.summary = m.describe()
 	m.owner = cx.Handle()
-	child := ui.KeyedState[chartView[*pieView]](cx, c.id)
+	child := ui.KeyedState[pieChartView](cx, c.id)
 	return child.bind(func(shown *pieView) *pieView {
 		v := new(pieView)
 		if shown != nil {
@@ -152,6 +152,56 @@ func (c *PieChart) Build(cx *ui.Cx) ui.Element {
 		v.set(m)
 		c.view = v
 		return v
+	})
+}
+
+type pieMeasuredSize struct {
+	w, h  float32
+	valid bool
+}
+
+// pieChartView keeps a stable Observed child view for pie-only redraws and
+// stores the measured plot canvas size shared between OnSizeChange and Build.
+type pieChartView struct {
+	ui.Observed
+	shown, attempt *chartFrame[*pieView]
+	plotSize       ui.Value[pieMeasuredSize]
+}
+
+func (v *pieChartView) bind(snapshot func(*pieView) *pieView) ui.Element {
+	var child ui.Element
+	return ui.Observe(func(cx *ui.Cx) ui.Element {
+		if child == nil {
+			if f := v.attempt; f != nil && f.canvas != nil && f.canvas.ID() != "" {
+				v.shown = f
+			}
+			var shown *pieView
+			if v.shown != nil {
+				shown = v.shown.view
+			}
+			v.attempt = &chartFrame[*pieView]{view: snapshot(shown)}
+			child = ui.Embed(v)
+			cx.NotifyView(v)
+		}
+		return child
+	})
+}
+
+func (v *pieChartView) Render(*ui.Cx) ui.Element {
+	// Bind each built output to one frame, including its Ref. Unused
+	// Render results never attach a canvas. A later child-only redraw
+	// falls back to the shown frame if the attempted canvas never appeared.
+	var frame *chartFrame[*pieView]
+	return ui.Observe(func(cx *ui.Cx) ui.Element {
+		if frame == nil {
+			frame = v.attempt
+			if frame.canvas == nil {
+				frame.canvas = new(ui.Ref)
+			} else if frame.canvas.ID() == "" && v.shown != nil {
+				frame = v.shown
+			}
+		}
+		return frame.view.render(cx, frame.canvas, &v.plotSize)
 	})
 }
 
@@ -188,10 +238,12 @@ func (m *pieModel) missing() string {
 
 func (m *pieModel) value(i int) float64 { return m.slices[i].values[0] }
 
+func isPositiveFinite(v float64) bool { return v > 0 && finite64(v) }
+
 // share returns slice i's percentage of the total.
 func (m *pieModel) share(i int) string {
 	v := m.value(i)
-	if !(v > 0) || math.IsInf(v, 1) || m.total == 0 {
+	if !isPositiveFinite(v) || m.total == 0 {
 		return "0%"
 	}
 	ratio := v / m.total
@@ -240,10 +292,14 @@ type pieGeom struct {
 	paths                      []*vpath
 }
 
+func (m *pieModel) radii(w, h float32) (cx, cy, inner, outer float32) {
+	outer = max(0, min(w, h)/2-2)
+	return w / 2, h / 2, outer * m.donut, outer
+}
+
 func (m *pieModel) geometry(w, h float32) *pieGeom {
-	g := &pieGeom{w: w, h: h, cx: w / 2, cy: h / 2}
-	g.outer = max(0, min(w, h)/2-2)
-	g.inner = g.outer * m.donut
+	cx, cy, inner, outer := m.radii(w, h)
+	g := &pieGeom{w: w, h: h, cx: cx, cy: cy, inner: inner, outer: outer}
 	for _, sl := range m.layout {
 		g.paths = append(g.paths, &vpath{cmds: shape.Sector(float64(g.cx), float64(g.cy), float64(g.inner),
 			float64(g.outer), sl.StartAngle, sl.EndAngle, sl.PadAngle)})
@@ -257,7 +313,7 @@ func (m *pieModel) draw(s surface, g *pieGeom) {
 		return
 	}
 	for i, p := range g.paths {
-		if m.value(i) > 0 {
+		if isPositiveFinite(m.value(i)) {
 			s.fill(p, m.slices[i].color)
 		}
 	}
@@ -275,7 +331,7 @@ func (m *pieModel) index(g *pieGeom, x, y float32) (int, bool) {
 		a += 2 * math.Pi
 	}
 	for i, sl := range m.layout {
-		if m.value(i) > 0 && a >= sl.StartAngle && a < sl.EndAngle {
+		if isPositiveFinite(m.value(i)) && a >= sl.StartAngle && a < sl.EndAngle {
 			return i, true
 		}
 	}
@@ -316,27 +372,41 @@ func (v *pieView) current() int {
 	return -1
 }
 
-func (v *pieView) geomFor(w, h float32) *pieGeom {
-	if v.geom == nil || v.geom.w != w || v.geom.h != h || v.geomGen != v.gen {
-		v.geom, v.geomGen = v.m.geometry(w, h), v.gen
-	}
-	return v.geom
-}
-
-func (v *pieView) render(cx *ui.Cx, ref *ui.Ref) ui.Element {
+func (v *pieView) render(cx *ui.Cx, ref *ui.Ref, plotSize *ui.Value[pieMeasuredSize]) ui.Element {
 	if cur := stringsFor(cx.App()); v.m.strings != cur {
 		v.m.strings = cur
 		v.m.summary = v.m.describe()
 	}
-	m, th := v.m, cx.Theme()
+	m, gen, th := v.m, v.gen, cx.Theme()
+	// Measured geometry is owned by paint and pointer hit-testing closures;
+	// element tree construction never reads v.geom directly.
+	var measured *pieGeom
+	if v.geomGen == gen && v.geom != nil {
+		measured = v.geom
+	}
 	value := m.summary
 	if v.keyed {
 		value = m.pointValue(v.keyIdx)
 	}
 	root := ui.Div().ID(m.id).Column().Gap(6).WidthFull().MinWidth(0).Height(m.height).Shrink(0).
 		Role(RoleChart).Label(m.label).Value(value).Focusable().
-		OnKeyDown(func(cx *ui.Cx, e ui.KeyEvent) bool { return v.key(e) }).
-		On(pointAction.Handle(func(cx *ui.Cx, i int) error { return v.point(i) }))
+		OnKeyDown(func(cx *ui.Cx, e ui.KeyEvent) bool {
+			handled, changed := v.key(e)
+			if changed {
+				cx.Notify()
+			}
+			return handled
+		}).
+		On(pointAction.Handle(func(cx *ui.Cx, i int) error {
+			changed, err := v.point(i)
+			if err != nil {
+				return err
+			}
+			if changed {
+				cx.Notify()
+			}
+			return nil
+		}))
 	if m.onClick != nil {
 		root.OnClick(func(cx *ui.Cx) {
 			if i := v.current(); i >= 0 {
@@ -356,28 +426,52 @@ func (v *pieView) render(cx *ui.Cx, ref *ui.Ref) ui.Element {
 	if m.title != "" {
 		side -= 24
 	}
+	side = max(0, side)
 	canvas := ui.Canvas(func(p *ui.Painter) {
 		w, h := p.Size()
-		m.draw(painterSurface{p}, v.geomFor(w, h))
+		g := measured
+		if g == nil || g.w != w || g.h != h {
+			g = m.geometry(w, h)
+		}
+		m.draw(painterSurface{p}, g)
+		if g != measured {
+			measured = g
+			if gen == v.gen {
+				v.geom, v.geomGen = g, gen
+			}
+		}
 	}).ID("plot").Ref(ref).Width(side).Shrink(1).MinWidth(0).MinHeight(0).
-		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) { v.pointer(e.LocalX, e.LocalY) }).
-		OnPointerLeave(func(cx *ui.Cx) { v.hovering = false })
-	if m.onClick != nil {
-		canvas.OnClick(func(cx *ui.Cx) {
-			if v.hovering && ref.ID() != "" {
-				emit(m.owner, cx, func(cx *ui.Cx) { m.onClick(cx, m.hover(v.hoverIdx)) })
+		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) {
+			if v.pointer(measured, e.LocalX, e.LocalY) {
+				cx.Notify()
+			}
+		}).
+		OnPointerLeave(func(cx *ui.Cx) {
+			if v.hovering {
+				v.hovering = false
+				cx.Notify()
 			}
 		})
+	if m.onClick != nil {
+		canvas.OnDrag(func(cx *ui.Cx, e ui.DragEvent) { v.drag(cx, m, ref, measured, e) })
 	}
-	if i := v.current(); i >= 0 && v.geom != nil {
-		ax, ay := v.ax, v.ay
-		if !v.hovering {
-			sl, g := m.layout[i], v.geom
-			mid := (sl.StartAngle + sl.EndAngle) / 2
-			r := float64(g.inner+g.outer) / 2
-			ax, ay = g.cx+float32(r*math.Sin(mid)), g.cy-float32(r*math.Cos(mid))
+	if i := v.current(); i >= 0 {
+		if v.hovering {
+			canvas.Child(tooltipAt(cx, v.ax, v.ay, m.hover(i), m.tooltip))
+		} else {
+			canvas.OnSizeChange(func(_ *ui.Cx, s ui.Size) {
+				plotSize.Set(pieMeasuredSize{w: s.Width, h: s.Height, valid: true})
+			})
+			if sz := plotSize.Get(cx); sz.valid {
+				cx0, cy0, inner, outer := m.radii(sz.w, sz.h)
+				sl := m.layout[i]
+				mid := (sl.StartAngle + sl.EndAngle) / 2
+				r := float64(inner+outer) / 2
+				ax := cx0 + float32(r*math.Sin(mid))
+				ay := cy0 - float32(r*math.Cos(mid))
+				canvas.Child(tooltipAt(cx, ax, ay, m.hover(i), m.tooltip))
+			}
 		}
-		canvas.Child(tooltipAt(cx, ax, ay, m.hover(i), m.tooltip))
 	}
 	var items []legendItem
 	for i, s := range m.slices {
@@ -397,31 +491,61 @@ func (v *pieView) render(cx *ui.Cx, ref *ui.Ref) ui.Element {
 	return root
 }
 
-func (v *pieView) pointer(x, y float32) {
-	v.ax, v.ay = x, y
-	if v.geom == nil {
-		return
+func (v *pieView) pointer(g *pieGeom, x, y float32) bool {
+	if g == nil {
+		if !v.hovering {
+			return false
+		}
+		v.hovering = false
+		return true
 	}
-	v.hoverIdx, v.hovering = v.m.index(v.geom, x, y)
+	wasHovering, wasHoverIdx := v.hovering, v.hoverIdx
+	wasKeyed := v.keyed
+	wasAX, wasAY := v.ax, v.ay
+	v.ax, v.ay = x, y
+	v.hoverIdx, v.hovering = v.m.index(g, x, y)
 	if v.hovering {
 		v.keyed = false
 	}
+	return v.hovering != wasHovering ||
+		v.keyed != wasKeyed ||
+		(v.hovering && (v.hoverIdx != wasHoverIdx || v.ax != wasAX || v.ay != wasAY))
 }
 
-func (v *pieView) key(e ui.KeyEvent) bool {
+func (v *pieView) drag(cx *ui.Cx, m *pieModel, ref *ui.Ref, g *pieGeom, e ui.DragEvent) {
+	switch e.Phase {
+	case ui.DragStart:
+		if v.pointer(g, e.LocalX, e.LocalY) {
+			cx.Notify()
+		}
+	case ui.DragMove:
+	case ui.DragEnd:
+		if ref.ID() == "" {
+			return
+		}
+		if v.pointer(g, e.LocalX, e.LocalY) {
+			cx.Notify()
+		}
+		if v.hovering && math.Hypot(float64(e.DX), float64(e.DY)) < clickSlop {
+			emit(m.owner, cx, func(cx *ui.Cx) { m.onClick(cx, m.hover(v.hoverIdx)) })
+		}
+	}
+}
+
+func (v *pieView) key(e ui.KeyEvent) (handled, changed bool) {
 	n := len(v.m.slices)
 	if e.Mods != 0 || n == 0 {
-		return false
+		return false, false
 	}
 	cur := v.current()
 	i := 0
 	switch e.Key {
 	case "escape":
 		if !v.keyed && !v.hovering {
-			return false
+			return false, false
 		}
 		v.keyed, v.hovering = false, false
-		return true
+		return true, true
 	case "left":
 		i = n - 1
 		if cur >= 0 {
@@ -435,16 +559,20 @@ func (v *pieView) key(e ui.KeyEvent) bool {
 	case "end":
 		i = n - 1
 	default:
-		return false
+		return false, false
 	}
+	changed = !v.keyed || v.keyIdx != i || v.hovering
 	v.keyIdx, v.keyed, v.hovering = i, true, false
-	return true
+	return true, changed
 }
 
-func (v *pieView) point(i int) error {
+func (v *pieView) point(i int) (bool, error) {
 	if i < 0 || i >= len(v.m.slices) {
-		return fmt.Errorf("%w: chart %q has slices 0 to %d, not %d", ui.ErrInvalidInput, v.m.id, len(v.m.slices)-1, i)
+		return false, fmt.Errorf("%w: chart %q has slices 0 to %d, not %d", ui.ErrInvalidInput, v.m.id, len(v.m.slices)-1, i)
+	}
+	if v.keyed && v.keyIdx == i && !v.hovering {
+		return false, nil
 	}
 	v.keyIdx, v.keyed, v.hovering = i, true, false
-	return nil
+	return true, nil
 }

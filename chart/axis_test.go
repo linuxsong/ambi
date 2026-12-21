@@ -80,3 +80,36 @@ func TestExplicitAndSmallTicks(t *testing.T) {
 		t.Fatalf("small tick count: %q", p.xLabels)
 	}
 }
+
+func TestTruncateLabelEmptyAndNarrow(t *testing.T) {
+	measure := func(s string) float32 { return 6 * float32(len(s)) }
+	if got := truncateLabel("", -10, measure); got != "" {
+		t.Fatalf("truncateLabel empty = %q, want empty", got)
+	}
+	c := XY("empty-cat").XCategories([]string{"", "a", ""}).Layers(AxisBottom(), Bars(S("v", []float64{1, 2, 3})))
+	_, p, _ := render(t, c, 0, 100, drawState{index: -1})
+	if len(p.xLabels) != 3 {
+		t.Fatalf("narrow empty category labels = %q", p.xLabels)
+	}
+}
+
+func TestYAxisReversedAndDescendingTicks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		d0, d1 float64
+		ticks  []float64
+		want   []string
+	}{
+		{"reversed-domain", 100, 0, []float64{0, 50, 100}, []string{"0", "50", "100"}},
+		{"descending-ticks", 0, 100, []float64{100, 50, 0}, []string{"100", "50", "0"}},
+		{"dense-reversed-thinning", 100, 0, []float64{0, 1, 50, 99, 100}, []string{"0", "", "50", "99", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := XY("rev").YDomain(tc.d0, tc.d1).Layers(AxisLeft().TickValues(tc.ticks...), Lines(S("v", []float64{10, 90})))
+			_, p, _ := render(t, c, 300, 200, drawState{index: -1})
+			if !slices.Equal(p.yLabels, tc.want) {
+				t.Fatalf("yLabels = %q, want %q", p.yLabels, tc.want)
+			}
+		})
+	}
+}

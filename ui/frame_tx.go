@@ -1159,6 +1159,7 @@ func (w *windowRuntime) releaseCandidateAddedView(e *viewEntry) {
 	w.forgetKeyedUses(v, nil)
 	delete(w.componentChildren, e)
 	w.dropViewValues(v)
+	w.dropSizeOwner(v)
 	w.cancelTasks(v)
 	w.dropViewFrameCallbacks(v)
 	if w.views[v] == e {
@@ -1196,6 +1197,7 @@ func (w *windowRuntime) restoreCandidateFreshStates(tx *frameTx, ip *interPassRe
 		}
 		if w.states[rec.id] == rec.st {
 			delete(w.states, rec.id)
+			delete(w.sizeOwners, rec.id)
 		}
 	}
 }

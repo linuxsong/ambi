@@ -475,6 +475,7 @@ func (w *windowRuntime) withTempCancelState(id string, st *elemState, fn func())
 			if !adopted {
 				w.clearCommittedStyleWatch(st, 0)
 				delete(w.states, id)
+				delete(w.sizeOwners, id)
 			}
 		}
 	}()

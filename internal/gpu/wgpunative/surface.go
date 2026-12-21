@@ -15,19 +15,37 @@ var surfaceFormats = [...]webgpu.TextureFormat{
 }
 var alphaModes = [...]uint32{webgpu.AlphaModeAuto: alphaModeAuto, webgpu.AlphaModeOpaque: alphaModeOpaque}
 
+const maxNativeU32SliceLen = 1 << 16
+
+// nativeU32Slice returns a borrowed slice over count uint32 values at ptr.
+// Empty or oversized counts are never converted to a Go pointer so dangling
+// sentinel addresses (such as 0x4 for an empty Rust Vec) and bogus counts are
+// never dereferenced or observed by the garbage collector.
+func nativeU32Slice(ptr, count uintptr) []uint32 {
+	if ptr == 0 || count == 0 || count > maxNativeU32SliceLen {
+		return nil
+	}
+	base := *(*unsafe.Pointer)(unsafe.Pointer(&ptr))
+	return unsafe.Slice((*uint32)(base), count)
+}
+
 func (d *Device) SurfaceCapabilities(surface webgpu.Surface) webgpu.SurfaceCapabilities {
 	var caps surfaceCapabilities
 	if d.fn.surfaceGetCapabilities(uintptr(surface), d.adapter, &caps) != statusSuccess {
 		return webgpu.SurfaceCapabilities{}
 	}
 	defer d.fn.surfaceCapsFreeMembers(caps)
-	result := webgpu.SurfaceCapabilities{Formats: make([]webgpu.TextureFormat, caps.formatCount)}
-	for i, f := range unsafe.Slice(caps.formats, caps.formatCount) {
-		if f < uint32(len(surfaceFormats)) {
-			result.Formats[i] = surfaceFormats[f]
+	formats := nativeU32Slice(caps.formats, caps.formatCount)
+	var result webgpu.SurfaceCapabilities
+	if len(formats) > 0 {
+		result.Formats = make([]webgpu.TextureFormat, len(formats))
+		for i, f := range formats {
+			if f < uint32(len(surfaceFormats)) {
+				result.Formats[i] = surfaceFormats[f]
+			}
 		}
 	}
-	for _, mode := range unsafe.Slice(caps.alphaModes, caps.alphaModeCount) {
+	for _, mode := range nativeU32Slice(caps.alphaModes, caps.alphaModeCount) {
 		switch mode {
 		case alphaModeAuto:
 			result.AlphaModes = append(result.AlphaModes, webgpu.AlphaModeAuto)

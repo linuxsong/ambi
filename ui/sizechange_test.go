@@ -175,3 +175,174 @@ func TestSizeChangeNeedsID(t *testing.T) {
 		t.Fatalf("errors %v", errs)
 	}
 }
+
+func TestSizeChangeCrossViewSameIDSameSize(t *testing.T) {
+	var fitA, fitB Size
+	var callsA, callsB int
+	viewA := newView(func(cx *Cx) Element {
+		return Div().ID("shared").Width(200).Height(120).
+			OnSizeChange(func(_ *Cx, s Size) { callsA++; fitA = s }).
+			Child(Div().ID("inner").Width(fitA.Width / 2).Height(10))
+	})
+	viewB := newView(func(cx *Cx) Element {
+		return Div().ID("shared").Width(200).Height(120).
+			OnSizeChange(func(_ *Cx, s Size) { callsB++; fitB = s }).
+			Child(Div().ID("inner").Width(fitB.Width / 4).Height(10))
+	})
+	showB := false
+	root := newView(func(cx *Cx) Element {
+		if showB {
+			return Div().ID("root").Child(Embed(viewB))
+		}
+		return Div().ID("root").Child(Embed(viewA))
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: true})
+	t.Cleanup(h.Close)
+	noErrors(t, h)
+	if callsA != 1 || callsB != 0 || fitA != (Size{200, 120}) {
+		t.Fatalf("initial: callsA=%d callsB=%d fitA=%+v", callsA, callsB, fitA)
+	}
+	if b, _ := h.bounds("root/shared/inner"); b.Width != 100 {
+		t.Fatalf("initial inner width = %v, want 100", b.Width)
+	}
+
+	// Replace viewA with viewB using the same element ID and size without an empty gap frame.
+	update(h, root, func() { showB = true })
+	noErrors(t, h)
+	if callsB != 1 || fitB != (Size{200, 120}) {
+		t.Fatalf("after swap: callsB=%d fitB=%+v, want 1 report with 200x120", callsB, fitB)
+	}
+	if b, _ := h.bounds("root/shared/inner"); b.Width != 50 {
+		t.Fatalf("after swap inner width = %v, want 50 on same frame", b.Width)
+	}
+	// Closing clears sizeOwners so retained references cannot leak.
+	h.do(func() { h.w.closeRuntime() })
+	h.do(func() {
+		if h.w.sizeOwners != nil {
+			t.Fatalf("closeRuntime left sizeOwners non-nil: %v", h.w.sizeOwners)
+		}
+	})
+}
+
+func TestSizeChangeOwnerDroppedOnReleaseAndRemount(t *testing.T) {
+	callsA := 0
+	viewA := newView(func(cx *Cx) Element {
+		return Div().ID("shared").Width(200).Height(120).
+			OnSizeChange(func(_ *Cx, _ Size) { callsA++ })
+	})
+	// viewB keeps w.states["root/shared"] alive via its ID without OnSizeChange.
+	viewB := newView(func(cx *Cx) Element {
+		return Div().ID("shared").Width(200).Height(120)
+	})
+	showB := false
+	root := newView(func(cx *Cx) Element {
+		if showB {
+			return Div().ID("root").Child(Embed(viewB))
+		}
+		return Div().ID("root").Child(Embed(viewA))
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: true})
+	t.Cleanup(h.Close)
+	noErrors(t, h)
+	if callsA != 1 {
+		t.Fatalf("initial callsA = %d, want 1", callsA)
+	}
+
+	update(h, root, func() { showB = true })
+	noErrors(t, h)
+	h.do(func() {
+		if h.w.states["root/shared"] == nil {
+			t.Fatal("expected viewB to keep w.states[root/shared] alive")
+		}
+		if len(h.w.sizeOwners) != 0 {
+			t.Fatalf("released viewA lingered in sizeOwners: %v", h.w.sizeOwners)
+		}
+	})
+
+	// Remounting the exact same viewA pointer at the same size must report again.
+	update(h, root, func() { showB = false })
+	noErrors(t, h)
+	if callsA != 2 {
+		t.Fatalf("remounted callsA = %d, want 2", callsA)
+	}
+	h.do(func() {
+		if h.w.sizeOwners["root/shared"] != viewA {
+			t.Fatalf("sizeOwners[root/shared] = %v, want viewA", h.w.sizeOwners["root/shared"])
+		}
+	})
+}
+
+func TestSizeChangeRollbackDropsAddedViewOwner(t *testing.T) {
+	var triggered Value[bool]
+	pass0Calls := 0
+	viewA := newView(func(cx *Cx) Element {
+		return Div().ID("shared").Width(200).Height(120)
+	})
+	viewB := newView(func(cx *Cx) Element {
+		return Div().ID("shared").Width(200).Height(120).
+			OnSizeChange(func(_ *Cx, _ Size) {
+				pass0Calls++
+				triggered.Set(true)
+			})
+	})
+	showB := false
+	failArmed := false
+	root := newView(func(cx *Cx) Element {
+		el := Div().ID("root")
+		if showB {
+			el.Child(Embed(viewB))
+		} else {
+			el.Child(Embed(viewA))
+		}
+		if failArmed && triggered.Get(cx) {
+			el.Child(Fail(errTestRollback))
+		}
+		return el
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: true})
+	t.Cleanup(h.Close)
+	noErrors(t, h)
+
+	// Pass 0 mounts viewB and runs OnSizeChange (recording viewB as sizeOwner on the
+	// existing state entry); Pass 1 fails and rolls back, releasing viewB.
+	update(h, root, func() {
+		showB = true
+		failArmed = true
+	})
+	if pass0Calls != 1 {
+		t.Fatalf("pass0Calls = %d, want 1", pass0Calls)
+	}
+	errs := h.Errors()
+	if len(errs) == 0 {
+		t.Fatal("expected Pass 1 rollback error")
+	}
+	errsBefore := len(errs)
+	h.do(func() {
+		if h.w.views[viewB] != nil {
+			t.Fatal("rolled-back viewB remained in w.views")
+		}
+		if h.w.sizeOwners["root/shared"] == viewB || len(h.w.sizeOwners) != 0 {
+			t.Fatalf("rolled-back viewB lingered in sizeOwners: %v", h.w.sizeOwners)
+		}
+	})
+
+	// Recover cleanly without leaving stale owner entries or introducing new errors.
+	update(h, root, func() { failArmed = false })
+	if got := h.Errors(); len(got) != errsBefore {
+		t.Fatalf("recovery introduced errors: %v", got[errsBefore:])
+	}
+	if pass0Calls < 2 {
+		t.Fatalf("expected recovery OnSizeChange, got pass0Calls=%d", pass0Calls)
+	}
+	h.do(func() {
+		if h.w.sizeOwners["root/shared"] != viewB {
+			t.Fatalf("after recovery sizeOwners[root/shared] = %v, want viewB", h.w.sizeOwners["root/shared"])
+		}
+	})
+}
+
+var errTestRollback = errRollbackSentinel{}
+
+type errRollbackSentinel struct{}
+
+func (errRollbackSentinel) Error() string { return "pass1 rollback sentinel" }

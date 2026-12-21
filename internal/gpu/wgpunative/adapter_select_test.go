@@ -232,6 +232,7 @@ func TestOpenAdapterProbeStages(t *testing.T) {
 		{"partly compatible", "auto", device, []webgpu.Stage{surface, surface, device}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			formats := [2]uint32{formatR8Unorm, formatBGRA8Unorm}
 			lib := &Library{fn: procs{
 				createInstance:        func(unsafe.Pointer) uintptr { return 1 },
 				instanceCreateSurface: func(uintptr, *surfaceDescriptor) uintptr { return 1 },
@@ -253,11 +254,11 @@ func TestOpenAdapterProbeStages(t *testing.T) {
 					if h == 1 {
 						return 0
 					}
-					format := uint32(formatR8Unorm)
+					idx := 0
 					if h == 3 {
-						format = formatBGRA8Unorm
+						idx = 1
 					}
-					caps.formats, caps.formatCount = &format, 1
+					caps.formats, caps.formatCount = uintptr(unsafe.Pointer(&formats[idx])), 1
 					return statusSuccess
 				},
 				surfaceCapsFreeMembers: func(surfaceCapabilities) {},
@@ -268,6 +269,7 @@ func TestOpenAdapterProbeStages(t *testing.T) {
 			}}
 			target := platform.SurfaceTarget{Kind: platform.SurfaceMetalLayer, MetalLayer: 1}
 			_, report, err := OpenWithOptions(lib, &target, OpenOptions{AdapterOverride: tc.filter})
+			runtime.KeepAlive(&formats)
 			if stage, ok := webgpu.StageOf(err); !ok || stage != tc.want || report.ErrorStage != tc.want ||
 				errors.Is(err, webgpu.ErrNoAdapter) != (tc.want == adapter) || len(report.Candidates) != len(tc.stages) {
 				t.Fatalf("OpenWithOptions: err=%v report=%+v, want %v", err, report, tc.want)

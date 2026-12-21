@@ -246,3 +246,126 @@ func TestGridSteadyStateAllocs(t *testing.T) {
 		t.Fatalf("steady-state grid allocs grew with row count: 100 rows=%.1f, 500 rows=%.1f", allocs100, allocs500)
 	}
 }
+
+func TestGridComputeSizeMatchesPerformLayout(t *testing.T) {
+	t.Run("cross-axis-col-rerun", func(t *testing.T) {
+		tree := NewTree()
+		rootStyle := DefaultStyle()
+		rootStyle.Display = DisplayGrid
+		rootStyle.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+		rootStyle.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+
+		child := tree.NewLeaf(DefaultStyle(), MeasureFunc(func(known Size[float32], avail Size[AvailableSpace]) Size[float32] {
+			if avail.Height.Kind == AvailableDefinite && avail.Height.Value >= 200 {
+				return Size[float32]{Width: 210, Height: 210}
+			}
+			return Size[float32]{Width: 10, Height: 210}
+		}))
+		root := tree.NewNode(rootStyle, child)
+
+		base := layoutInput{
+			sizingMode:      sizingModeInherentSize,
+			knownDimensions: sizeNone,
+			parentSize:      sizeNone,
+			availableSpace:  maxContentSize,
+		}
+		perfIn := base
+		perfIn.runMode = runModePerformLayout
+		perfIn.axis = requestedAxisBoth
+		want := tree.computeGridLayout(root, perfIn).size
+		if want.Width != 210 || want.Height != 210 {
+			t.Fatalf("PerformLayout size = %+v, want 210x210", want)
+		}
+
+		for _, tc := range []struct {
+			name string
+			axis requestedAxis
+		}{
+			{"horizontal", requestedAxisHorizontal},
+			{"vertical", requestedAxisVertical},
+			{"both", requestedAxisBoth},
+		} {
+			in := base
+			in.runMode = runModeComputeSize
+			in.axis = tc.axis
+			got := tree.computeGridLayout(root, in).size
+			if (tc.axis == requestedAxisHorizontal || tc.axis == requestedAxisBoth) && got.Width != want.Width {
+				t.Errorf("%s width = %v, want %v", tc.name, got.Width, want.Width)
+			}
+			if (tc.axis == requestedAxisVertical || tc.axis == requestedAxisBoth) && got.Height != want.Height {
+				t.Errorf("%s height = %v, want %v", tc.name, got.Height, want.Height)
+			}
+		}
+	})
+
+	t.Run("percentage-col-with-intrinsic-row", func(t *testing.T) {
+		tree := NewTree()
+		rootStyle := DefaultStyle()
+		rootStyle.Display = DisplayGrid
+		rootStyle.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackPercent(0.5)))
+		rootStyle.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+
+		child := tree.NewLeaf(DefaultStyle(), MeasureFunc(func(known Size[float32], avail Size[AvailableSpace]) Size[float32] {
+			if avail.Width.Kind == AvailableDefinite && avail.Width.Value <= 60 {
+				return Size[float32]{Width: 50, Height: 120}
+			}
+			return Size[float32]{Width: 100, Height: 40}
+		}))
+		root := tree.NewNode(rootStyle, child)
+
+		base := layoutInput{
+			sizingMode:      sizingModeInherentSize,
+			knownDimensions: sizeNone,
+			parentSize:      sizeNone,
+			availableSpace:  maxContentSize,
+		}
+		perfIn := base
+		perfIn.runMode = runModePerformLayout
+		perfIn.axis = requestedAxisBoth
+		want := tree.computeGridLayout(root, perfIn).size
+		if want.Width != 100 || want.Height != 120 {
+			t.Fatalf("PerformLayout size = %+v, want 100x120", want)
+		}
+
+		for _, axis := range []requestedAxis{requestedAxisHorizontal, requestedAxisVertical, requestedAxisBoth} {
+			in := base
+			in.runMode = runModeComputeSize
+			in.axis = axis
+			got := tree.computeGridLayout(root, in).size
+			if (axis == requestedAxisHorizontal || axis == requestedAxisBoth) && got.Width != want.Width {
+				t.Errorf("axis %d width = %v, want %v", axis, got.Width, want.Width)
+			}
+			if (axis == requestedAxisVertical || axis == requestedAxisBoth) && got.Height != want.Height {
+				t.Errorf("axis %d height = %v, want %v", axis, got.Height, want.Height)
+			}
+		}
+	})
+
+	t.Run("early-return-predicate", func(t *testing.T) {
+		inH := layoutInput{runMode: runModeComputeSize, axis: requestedAxisHorizontal}
+		inV := layoutInput{runMode: runModeComputeSize, axis: requestedAxisVertical}
+		inB := layoutInput{runMode: runModeComputeSize, axis: requestedAxisBoth}
+		fixed := gridPassFlags{}
+		if !canEarlyReturnGridComputeSize(inH, sizeNone, fixed, false, false) ||
+			!canEarlyReturnGridComputeSize(inB, sizeNone, fixed, false, true) {
+			t.Fatal("fixed grid should allow ComputeSize early return")
+		}
+		crossCol := gridPassFlags{hasCrossesIntrinsicCol: true}
+		if canEarlyReturnGridComputeSize(inH, sizeNone, crossCol, false, false) ||
+			canEarlyReturnGridComputeSize(inH, sizeNone, crossCol, false, true) ||
+			canEarlyReturnGridComputeSize(inB, sizeNone, crossCol, false, true) {
+			t.Fatal("intrinsic-col grid with indefinite width must not early-return width")
+		}
+		if !canEarlyReturnGridComputeSize(inV, sizeNone, crossCol, false, true) {
+			t.Fatal("grid without intrinsic row should allow vertical early return")
+		}
+		pctColRow := gridPassFlags{hasPercentageCol: true, hasCrossesIntrinsicRow: true}
+		if canEarlyReturnGridComputeSize(inV, sizeNone, pctColRow, false, true) ||
+			canEarlyReturnGridComputeSize(inB, sizeNone, pctColRow, false, true) {
+			t.Fatal("percentage-col grid with intrinsic row must not early-return height")
+		}
+		if !canEarlyReturnGridComputeSize(inH, sizeNone, pctColRow, false, false) {
+			t.Fatal("percentage-col grid width is unaffected by second pass")
+		}
+	})
+}

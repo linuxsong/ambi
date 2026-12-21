@@ -164,7 +164,8 @@ func sizeMaybeClampF(a Size[float32], lo, hi Size[optF32]) Size[float32] {
 }
 
 // maybeApplyAspectRatio fills in a missing axis from the other axis and the
-// aspect ratio (width / height).
+// aspect ratio (width / height). Non-finite results are discarded so extreme
+// ratios cannot poison optF32 values or layout outputs.
 func maybeApplyAspectRatio(s Size[optF32], aspectRatio optF32) Size[optF32] {
 	if aspectRatio.isNone() {
 		return s
@@ -172,9 +173,17 @@ func maybeApplyAspectRatio(s Size[optF32], aspectRatio optF32) Size[optF32] {
 	ratio := float32(aspectRatio)
 	switch {
 	case s.Width.isSome() && s.Height.isNone():
-		return Size[optF32]{Width: s.Width, Height: some(float32(s.Width) / ratio)}
+		h := float32(s.Width) / ratio
+		if !isFinite(h) {
+			return s
+		}
+		return Size[optF32]{Width: s.Width, Height: some(h)}
 	case s.Width.isNone() && s.Height.isSome():
-		return Size[optF32]{Width: some(float32(s.Height) * ratio), Height: s.Height}
+		w := float32(s.Height) * ratio
+		if !isFinite(w) {
+			return s
+		}
+		return Size[optF32]{Width: some(w), Height: s.Height}
 	}
 	return s
 }

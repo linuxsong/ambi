@@ -9,7 +9,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
@@ -81,7 +80,7 @@ func checkWaylandDriverForAdapter(fn *procs, adapter, surface uintptr, snap adap
 		return WaylandDriverInfo{}, errors.New("cannot read surface present modes")
 	}
 	defer fn.surfaceCapsFreeMembers(caps)
-	modes := unsafe.Slice(caps.presentModes, caps.presentModeCount)
+	modes := nativeU32Slice(caps.presentModes, caps.presentModeCount)
 	override := os.Getenv("MESA_VK_WSI_PRESENT_MODE")
 	mode := driver.presentMode(override, modes)
 	headlessOption := os.Getenv("MESA_VK_WSI_HEADLESS_SWAPCHAIN")

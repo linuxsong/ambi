@@ -1,6 +1,7 @@
 package chart
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -163,5 +164,41 @@ func TestBarsPointerEnd(t *testing.T) {
 	assertHoverEndExact(t, "long-only click", click.End, long)
 	if tip.Label != click.Label || !strings.HasSuffix(tip.Label, "09:08") {
 		t.Fatalf("tooltip %q, click %q", tip.Label, click.Label)
+	}
+}
+
+func TestBarExtremeCoordinatesFinite(t *testing.T) {
+	c := XY("extreme-bars").
+		XCategories([]string{"a", "b"}).
+		YDomain(0, 10).
+		Layers(Bars(S("v", []float64{1e300, -1e300})).Radius(4))
+	r, p, m := render(t, c, 200, 100, drawState{index: -1})
+	bars := r.of("rect")
+	if len(bars) != 2 {
+		t.Fatalf("drew %d bars, want 2", len(bars))
+	}
+	for i, b := range bars {
+		if !finite64(float64(b.x)) || !finite64(float64(b.y)) || !finite64(float64(b.w)) || !finite64(float64(b.h)) {
+			t.Fatalf("bar %d has non-finite rect: %+v", i, b)
+		}
+	}
+	if _, _, _, _, ok := m.layers[0].barRect(p, 0, math.Inf(1)); ok {
+		t.Fatal("barRect accepted +Inf value")
+	}
+
+	starts := []time.Time{t0, t0.Add(time.Minute)}
+	ends := []time.Time{t0.Add(10 * time.Minute), t0.Add(2 * time.Minute)}
+	tc := XY("zoom-bars").
+		XTime(starts).
+		XTimeDomain(t0.Add(3*time.Minute), t0.Add(4*time.Minute)).
+		Layers(Bars(S("n", []float64{1, 2})).Until(ends))
+	_, tp, tm := render(t, tc, 200, 100, drawState{index: -1})
+	x0, x1, ok := tp.bandX(0, tm.layers[0].ends)
+	if !ok || !finite64(float64(x0)) || !finite64(float64(x1)) || x1 <= x0 {
+		t.Fatalf("spanning bucket bandX = (%v, %v, %v)", x0, x1, ok)
+	}
+	tp.px[0] = float32(math.NaN())
+	if _, _, ok := tp.bandX(0, tm.layers[0].ends); ok {
+		t.Fatal("bandX accepted NaN start coordinate")
 	}
 }

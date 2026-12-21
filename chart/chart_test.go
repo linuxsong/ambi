@@ -1225,3 +1225,432 @@ func TestHoverEnd(t *testing.T) {
 		}
 	})
 }
+
+func TestPieSafetyAndTouchSelection(t *testing.T) {
+	t.Run("pos-inf-ignored-consistently", func(t *testing.T) {
+		var c *PieChart
+		headless(t, func() ui.Element {
+			c = Pie("inf-pie", Slice("valid", 10), Slice("inf", math.Inf(1))).PadAngle(0.4).Legend(NoLegend)
+			return c
+		}, 300, 200)
+		g := c.view.geom
+		r := &recorder{}
+		c.view.m.draw(r, g)
+		if fills := r.of("fill"); len(fills) != 1 {
+			t.Fatalf("drew %d slices, want 1 finite slice", len(fills))
+		}
+		if c.view.m.share(1) != "0%" {
+			t.Fatalf("inf slice share = %q, want 0%%", c.view.m.share(1))
+		}
+		sl := c.view.m.layout[1]
+		mid := (sl.StartAngle + sl.EndAngle) / 2
+		rad := float64(g.inner+g.outer) / 2
+		hx := g.cx + float32(rad*math.Sin(mid))
+		hy := g.cy - float32(rad*math.Cos(mid))
+		if idx, ok := c.view.m.index(g, hx, hy); ok {
+			t.Fatalf("index hit +Inf slice %d", idx)
+		}
+	})
+
+	t.Run("short-height-clamps-canvas-side", func(t *testing.T) {
+		w, _ := headless(t, func() ui.Element {
+			return Pie("short", Slice("A", 1)).Title("T").Height(20)
+		}, 300, 100)
+		if errs := w.Errors(); len(errs) != 0 {
+			t.Fatalf("unexpected build/layout errors for Height(20)+Title: %v", errs)
+		}
+		plot := w.Find("root/short/plot")
+		if plot == nil || plot.Bounds[2] < 0 || plot.Bounds[3] < 0 {
+			t.Fatalf("invalid short pie plot bounds: %+v", plot)
+		}
+	})
+
+	t.Run("first-keyboard-or-agent-tooltip-without-geom", func(t *testing.T) {
+		var c *PieChart
+		w, _ := headless(t, func() ui.Element {
+			c = Pie("first-key", Slice("A", 30), Slice("B", 70))
+			return c
+		}, 400, 240)
+		// Clear cached geometry to simulate keyboard/Agent selection before the first canvas paint.
+		c.view.geom = nil
+		ac := w.Agent()
+		if _, err := ac.Hello(agent.HelloParams{Client: "test", Capabilities: []string{agent.CapInteract}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ac.Invoke(agent.InvokeParams{Action: "chart.point", Target: "root/first-key", Arg: json.RawMessage(`0`)}); err != nil {
+			t.Fatal(err)
+		}
+		if tip := w.Find("root/first-key/plot/tip"); tip == nil || !strings.Contains(tipText(tip), "A") {
+			t.Fatalf("tooltip missing after first Agent selection without geom: %v", tip)
+		}
+	})
+
+	t.Run("readonly-pie-does-not-hijack-ancestor", func(t *testing.T) {
+		cardClicks := 0
+		var c *PieChart
+		w, _ := headless(t, func() ui.Element {
+			c = Pie("ro", Slice("A", 50), Slice("B", 50)).Donut(0.4)
+			return ui.Div().ID("card").Width(400).Height(240).
+				OnClick(func(*ui.Cx) { cardClicks++ }).
+				Draggable("pie-card").
+				Child(c)
+		}, 400, 240)
+		plot := w.Find("root/card/ro/plot")
+		g := c.view.geom
+		ax := plot.Bounds[0] + g.cx + (g.inner+g.outer)/2
+		ay := plot.Bounds[1] + g.cy
+		w.ClickAt(ax, ay)
+		if cardClicks != 1 {
+			t.Fatalf("ancestor card clicks = %d, want 1", cardClicks)
+		}
+		if err := w.StartDrag("root/card/ro/plot"); err != nil {
+			t.Fatalf("readonly pie blocked ancestor Draggable: %v", err)
+		}
+		w.Press("escape")
+	})
+
+	t.Run("drag-release-and-touch-direct-click", func(t *testing.T) {
+		var clicked []string
+		var c *PieChart
+		ref := new(ui.Ref)
+		var probeErr string
+		var probeRan bool
+		w, _ := headless(t, func() ui.Element {
+			c = Pie("touch", Slice("A", 50), Slice("B", 50)).Donut(0.4).
+				OnClick(func(_ *ui.Cx, h Hover) { clicked = append(clicked, h.Label) })
+			return ui.Div().Column().Width(400).Height(280).
+				Child(c).
+				Child(ui.Canvas(func(*ui.Painter) {}).ID("probe").Size(16).Ref(ref).
+					OnClick(func(cx *ui.Cx) {
+						probeRan = true
+						g := c.view.geom
+						lx := g.cx + (g.inner+g.outer)/2
+						ly := g.cy
+						// White-box nil-geometry guard must not mutate ax/ay.
+						c.view.ax, c.view.ay = 7, 9
+						if c.view.pointer(nil, 42, 43) || c.view.ax != 7 || c.view.ay != 9 {
+							probeErr = "pointer(nil) mutated state when not hovering"
+							return
+						}
+						// White-box touch path with no prior PointerMove.
+						c.view.hovering, c.view.hoverIdx = false, -1
+						c.view.drag(cx, c.view.m, ref, c.view.geom, ui.DragEvent{Phase: ui.DragStart, LocalX: lx, LocalY: ly})
+						if !c.view.hovering || c.view.hoverIdx != 0 {
+							probeErr = "DragStart did not select slice A"
+							return
+						}
+						c.view.drag(cx, c.view.m, ref, c.view.geom, ui.DragEvent{Phase: ui.DragEnd, LocalX: lx, LocalY: ly})
+						// Touch inside the donut hole must clear hover without firing OnClick.
+						c.view.drag(cx, c.view.m, ref, c.view.geom, ui.DragEvent{Phase: ui.DragStart, LocalX: g.cx, LocalY: g.cy})
+						c.view.drag(cx, c.view.m, ref, c.view.geom, ui.DragEvent{Phase: ui.DragEnd, LocalX: g.cx, LocalY: g.cy})
+						if c.view.hovering {
+							probeErr = "hole DragStart/DragEnd left hovering true"
+						}
+					}))
+		}, 400, 280)
+
+		plot := w.Find("root/touch/plot")
+		g := c.view.geom
+		ax := plot.Bounds[0] + g.cx + (g.inner+g.outer)/2
+		ay := plot.Bounds[1] + g.cy
+		bx := plot.Bounds[0] + g.cx - (g.inner+g.outer)/2
+		by := plot.Bounds[1] + g.cy
+		hx := plot.Bounds[0] + g.cx
+		hy := plot.Bounds[1] + g.cy
+
+		// Press on slice A, release inside the hole: no OnClick and tooltip cleared.
+		w.PressAt(ax, ay)
+		w.ReleaseAt(hx, hy)
+		if len(clicked) != 0 || c.view.hovering || w.Find("root/touch/plot/tip") != nil {
+			t.Fatalf("press-slice release-hole: clicked=%v hovering=%v tip=%v", clicked, c.view.hovering, w.Find("root/touch/plot/tip"))
+		}
+
+		// Long drag from slice A to slice B: no OnClick.
+		w.Drag(ax, ay, bx, by)
+		if len(clicked) != 0 {
+			t.Fatalf("long drag fired OnClick: %v", clicked)
+		}
+
+		// Desktop hover + click fires OnClick exactly once.
+		w.HoverAt(ax, ay)
+		w.ClickAt(ax, ay)
+		if strings.Join(clicked, ",") != "A" {
+			t.Fatalf("hover+click clicked = %v, want [A]", clicked)
+		}
+
+		// White-box direct touch DragStart+DragEnd without prior PointerMove.
+		clicked = nil
+		w.Click("root/probe")
+		if !probeRan || probeErr != "" {
+			t.Fatalf("white-box touch probe failed: ran=%v err=%q", probeRan, probeErr)
+		}
+		if strings.Join(clicked, ",") != "A" {
+			t.Fatalf("white-box touch clicked = %v, want [A]", clicked)
+		}
+	})
+}
+
+func expectedFirstSliceTooltipRel(m *pieModel, plotW, plotH float32) (relX, relY float32) {
+	cx0, cy0, inner, outer := m.radii(plotW, plotH)
+	sl := m.layout[0]
+	mid := (sl.StartAngle + sl.EndAngle) / 2
+	r := float64(inner+outer) / 2
+	ax := cx0 + float32(r*math.Sin(mid))
+	ay := cy0 - float32(r*math.Cos(mid))
+	// tooltipAt places a 0x0 anchor at (ax, ay+tipGap), and Beside().Gap(tipGap)
+	// positions the tooltip card tipGap right of it and tipGap above its top.
+	return ax + tipGap, ay
+}
+
+func assertTipRelNear(t *testing.T, label string, tip, plot [4]float32, wantX, wantY, winW, winH float32) {
+	t.Helper()
+	if tip[0]+tip[2] >= winW || tip[1]+tip[3] >= winH {
+		t.Fatalf("%s tooltip was clamped against window %vx%v: tip=%v", label, winW, winH, tip)
+	}
+	gotX, gotY := tip[0]-plot[0], tip[1]-plot[1]
+	if math.Abs(float64(gotX-wantX)) > 1.5 || math.Abs(float64(gotY-wantY)) > 1.5 {
+		t.Fatalf("%s tooltip rel = (%.2f, %.2f), want (%.2f, %.2f) (plot=%v tip=%v)",
+			label, gotX, gotY, wantX, wantY, plot, tip)
+	}
+}
+
+func TestPieKeyboardHighlightResize(t *testing.T) {
+	const winW1, winW2, winH = 420, 640, 360
+	var c *PieChart
+	w, _ := headless(t, func() ui.Element {
+		// Long legend labels force plot width compression at 420px while leaving
+		// enough room on the right and bottom so the tooltip never flips or clamps.
+		c = Pie("resize-pie", Slice("Alpha-series-label", 25), Slice("Beta-series-label", 75)).Height(280)
+		return c
+	}, winW1, winH)
+	w.Focus("root/resize-pie")
+	w.Press("right")
+	plot1 := w.Find("root/resize-pie/plot").Bounds
+	tip1 := w.Find("root/resize-pie/plot/tip")
+	if tip1 == nil || !strings.Contains(tipText(tip1), "Alpha") {
+		t.Fatalf("initial keyboard tooltip missing: %v", tip1)
+	}
+	oldRelX, oldRelY := expectedFirstSliceTooltipRel(c.view.m, plot1[2], plot1[3])
+	assertTipRelNear(t, "initial", tip1.Bounds, plot1, oldRelX, oldRelY, winW1, winH)
+
+	w.Resize(winW2, winH, 1)
+	if errs := w.Errors(); len(errs) != 0 {
+		t.Fatalf("resize errors: %v", errs)
+	}
+	plot2 := w.Find("root/resize-pie/plot").Bounds
+	tip2 := w.Find("root/resize-pie/plot/tip")
+	if tip2 == nil || !strings.Contains(tipText(tip2), "Alpha") {
+		t.Fatalf("resized keyboard tooltip missing: %v", tip2)
+	}
+	if plot2[2] == plot1[2] && plot2[3] == plot1[3] {
+		t.Fatalf("plot size did not change after resize: before=%v after=%v", plot1, plot2)
+	}
+	newRelX, newRelY := expectedFirstSliceTooltipRel(c.view.m, plot2[2], plot2[3])
+	if math.Abs(float64(newRelX-oldRelX)) < 10 || math.Abs(float64(newRelY-oldRelY)) < 10 {
+		t.Fatalf("expected >=10px shift on both axes: old=(%.2f, %.2f) new=(%.2f, %.2f)",
+			oldRelX, oldRelY, newRelX, newRelY)
+	}
+	assertTipRelNear(t, "resized", tip2.Bounds, plot2, newRelX, newRelY, winW2, winH)
+	if c.view.geom == nil {
+		t.Fatal("expected measured geometry after resize")
+	}
+	t.Logf("plot1=%v tip1=%v wantRel1=(%.2f, %.2f); plot2=%v tip2=%v wantRel2=(%.2f, %.2f)",
+		plot1, tip1.Bounds, oldRelX, oldRelY, plot2, tip2.Bounds, newRelX, newRelY)
+}
+
+type pieObservedParent struct {
+	ui.Observed
+	height float32
+	title  string
+	sliceA float64
+	chart  *PieChart
+}
+
+func (p *pieObservedParent) Render(*ui.Cx) ui.Element {
+	// Save the chart pointer only when the output reaches Build, so diagnostic
+	// Notify reruns never replace it with an unbuilt twin.
+	var chart *PieChart
+	height, title, sliceA := p.height, p.title, p.sliceA
+	return ui.Div().Column().Width(400).Height(360).
+		Child(ui.Div().ID("apply").Size(16).OnClick(func(cx *ui.Cx) {
+			p.height = 280
+			p.title = "Updated"
+			p.sliceA = 80
+			cx.Notify()
+		})).
+		Child(ui.Observe(func(*ui.Cx) ui.Element {
+			if chart == nil {
+				chart = Pie("rebuild-pie", Slice("A", sliceA), Slice("B", 70)).Height(height).Title(title)
+				p.chart = chart
+			}
+			return chart
+		}))
+}
+
+func TestPieKeyboardHighlightRebuildHeightTitle(t *testing.T) {
+	parent := &pieObservedParent{height: 180, title: "Initial", sliceA: 30}
+	w, _ := headless(t, func() ui.Element { return ui.Embed(parent) }, 400, 360)
+	w.Focus("root/rebuild-pie")
+	w.Press("right")
+	tip1 := w.Find("root/rebuild-pie/plot/tip")
+	if tip1 == nil || !strings.Contains(tipText(tip1), "30%") {
+		t.Fatalf("initial tooltip = %v, want 30%%", tip1)
+	}
+	if parent.chart.view.geom == nil {
+		t.Fatal("expected initial measured geometry")
+	}
+	oldH := parent.chart.view.geom.h
+	b1 := tip1.Bounds
+
+	// Update via the Observed parent's own cx.Notify so Pass 1 reuses pieChartView
+	// without falling back to the previous shown frame.
+	w.Click("root/apply")
+	if errs := w.Errors(); len(errs) != 0 {
+		t.Fatalf("rebuild errors: %v", errs)
+	}
+	if got := w.Find("root/rebuild-pie").Label; got != "Updated" {
+		t.Fatalf("label = %q, want Updated (must not fall back to stale shown frame)", got)
+	}
+	tip2 := w.Find("root/rebuild-pie/plot/tip")
+	if tip2 == nil || !strings.Contains(tipText(tip2), "80") {
+		t.Fatalf("updated tooltip = %v, want new slice data", tip2)
+	}
+	if tip2.Bounds == b1 {
+		t.Fatalf("tooltip did not update for new Height: before=%v after=%v", b1, tip2.Bounds)
+	}
+	if parent.chart.view.geom == nil || parent.chart.view.geom.h <= oldH {
+		t.Fatalf("measured geom height did not grow: before=%v after=%+v", oldH, parent.chart.view.geom)
+	}
+}
+
+func TestPiePass0SizeChangeRollbackRecover(t *testing.T) {
+	const winW, winH = 560, 600
+	var tripped ui.Value[bool]
+	failArmed := false
+	height := float32(200)
+	pass0ProbeCalls := 0
+	pass1FailBuilds := 0
+	var c *PieChart
+	w, _ := headless(t, func() ui.Element {
+		c = Pie("rb-pie", Slice("A", 25), Slice("B", 75)).Height(height)
+		root := ui.Div().ID("wrap").Column().WidthFull().Child(c)
+		root.Child(ui.Div().ID("probe").Height(height).OnSizeChange(func(_ *ui.Cx, _ ui.Size) {
+			if failArmed {
+				pass0ProbeCalls++
+				tripped.Set(true)
+			}
+		}))
+		root.Child(ui.Observe(func(cx *ui.Cx) ui.Element {
+			if failArmed && tripped.Get(cx) {
+				pass1FailBuilds++
+				return ui.Fail(errors.New("pass1 sibling failure"))
+			}
+			return ui.Div()
+		}))
+		return root
+	}, winW, winH)
+	w.Focus("root/wrap/rb-pie")
+	w.Press("right")
+	plot1 := w.Find("root/wrap/rb-pie/plot").Bounds
+	tip1 := w.Find("root/wrap/rb-pie/plot/tip")
+	if tip1 == nil {
+		t.Fatal("expected initial keyboard tooltip")
+	}
+	oldRelX, oldRelY := expectedFirstSliceTooltipRel(c.view.m, plot1[2], plot1[3])
+	assertTipRelNear(t, "initial", tip1.Bounds, plot1, oldRelX, oldRelY, winW, winH)
+
+	// Height changes so Pass 0 completes layout and fires OnSizeChange for both
+	// rb-pie/plot (updating plotSize) and probe; Pass 1 then injects sibling failure.
+	w.Run(func(app *ui.App) {
+		height = 260
+		failArmed = true
+		app.SetTheme(ui.LightTheme())
+	})
+	if pass0ProbeCalls != 1 || pass1FailBuilds < 1 {
+		t.Fatalf("expected Pass 0 OnSizeChange before Pass 1 failure: probeCalls=%d failBuilds=%d", pass0ProbeCalls, pass1FailBuilds)
+	}
+	errs := w.Errors()
+	if len(errs) == 0 {
+		t.Fatal("expected Pass 1 sibling build failure")
+	}
+	errsBefore := len(errs)
+
+	// Recover without calling Resize; plotSize and tooltip must match the 260px pie.
+	w.Run(func(app *ui.App) {
+		failArmed = false
+		app.SetTheme(ui.LightTheme())
+	})
+	if got := w.Errors(); len(got) != errsBefore {
+		t.Fatalf("recovery errors: %v", got[errsBefore:])
+	}
+	plot2 := w.Find("root/wrap/rb-pie/plot").Bounds
+	tip2 := w.Find("root/wrap/rb-pie/plot/tip")
+	if tip2 == nil || !strings.Contains(tipText(tip2), "A") {
+		t.Fatalf("tooltip missing after rollback recovery: %v", tip2)
+	}
+	if c.view.geom == nil || c.view.geom.h != 260 {
+		t.Fatalf("recovered geom = %+v, want height 260", c.view.geom)
+	}
+	newRelX, newRelY := expectedFirstSliceTooltipRel(c.view.m, plot2[2], plot2[3])
+	if math.Abs(float64(newRelX-oldRelX)) < 10 || math.Abs(float64(newRelY-oldRelY)) < 10 {
+		t.Fatalf("expected >=10px shift on both axes: old=(%.2f, %.2f) new=(%.2f, %.2f)",
+			oldRelX, oldRelY, newRelX, newRelY)
+	}
+	assertTipRelNear(t, "recovered", tip2.Bounds, plot2, newRelX, newRelY, winW, winH)
+	t.Logf("plot1=%v tip1=%v wantRel1=(%.2f, %.2f); plot2=%v tip2=%v wantRel2=(%.2f, %.2f)",
+		plot1, tip1.Bounds, oldRelX, oldRelY, plot2, tip2.Bounds, newRelX, newRelY)
+
+	// Subsequent Resize must keep tracking cleanly.
+	plotBefore := plot2
+	w.Resize(200, winH, 1)
+	if got := w.Errors(); len(got) != errsBefore {
+		t.Fatalf("post-recovery resize errors: %v", got[errsBefore:])
+	}
+	if plotAfter := w.Find("root/wrap/rb-pie/plot").Bounds; plotAfter == plotBefore {
+		t.Fatalf("plot bounds unchanged on post-recovery resize: %v", plotAfter)
+	}
+	if tip3 := w.Find("root/wrap/rb-pie/plot/tip"); tip3 == nil || !strings.Contains(tipText(tip3), "A") {
+		t.Fatalf("tooltip missing after post-recovery resize: %v", tip3)
+	}
+}
+
+type pieTabView struct {
+	id     string
+	slices []*PieSlice
+	chart  *PieChart
+}
+
+func (v *pieTabView) Render(*ui.Cx) ui.Element {
+	v.chart = Pie(v.id, v.slices...).Height(200)
+	return v.chart
+}
+
+func TestPieCrossViewSameIDSameSizeReplace(t *testing.T) {
+	tabA := &pieTabView{id: "shared-pie", slices: []*PieSlice{Slice("Alpha", 50), Slice("Beta", 50)}}
+	tabB := &pieTabView{id: "shared-pie", slices: []*PieSlice{Slice("Gamma", 60), Slice("Delta", 40)}}
+	showB := false
+	w, _ := headless(t, func() ui.Element {
+		if showB {
+			return ui.Embed(tabB)
+		}
+		return ui.Embed(tabA)
+	}, 400, 240)
+	w.Focus("root/shared-pie")
+	w.Press("right")
+	if tip := w.Find("root/shared-pie/plot/tip"); tip == nil || !strings.Contains(tipText(tip), "Alpha") {
+		t.Fatalf("tabA tooltip = %v, want Alpha", tip)
+	}
+	// Swap to tabB with identical chart ID and dimensions without an empty gap frame.
+	w.Run(func(app *ui.App) {
+		showB = true
+		app.SetTheme(ui.LightTheme())
+	})
+	if errs := w.Errors(); len(errs) != 0 {
+		t.Fatalf("tab swap errors: %v", errs)
+	}
+	w.Focus("root/shared-pie")
+	w.Press("right")
+	if tip := w.Find("root/shared-pie/plot/tip"); tip == nil || !strings.Contains(tipText(tip), "Gamma") {
+		t.Fatalf("tabB tooltip missing or stale after cross-view same-ID swap: %v", tip)
+	}
+}

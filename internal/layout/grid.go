@@ -187,6 +187,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	// 6. Track Sizing.
 	resolveItemTrackIndexes(items, finalColCounts, finalRowCounts)
 	determineIfItemCrossesFlexibleOrIntrinsicTracks(items, columns, rows)
+	flags := inspectGridPassFlags(columns, rows, items)
 
 	definiteHeight := c.innerNodeSize.Height.isSome() && (inputs.knownDimensions.Height.isNone() || inputs.knownDimensionsAreDefinite.Height)
 	needsBaselineContributions := false
@@ -225,7 +226,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		return f32Max(maybeClampF(resolvedStyleSize.Width.unwrapOr(sum+horizontalAxisSum(c.contentBoxInset)), c.minSize.Width, c.maxSize.Width), c.paddingBorderSize.Width)
 	}
 	width := borderWidth(initialColumnSum)
-	if inputs.runMode == runModeComputeSize && inputs.axis == requestedAxisHorizontal {
+	if canEarlyReturnGridComputeSize(inputs, c.outerNodeSize, flags, needsBaselineContributions, false) {
 		return outputFromOuterSize(Size[float32]{Width: width})
 	}
 
@@ -269,7 +270,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		Height: f32Max(0, containerBorderBox.Height-verticalAxisSum(c.contentBoxInset)),
 	}
 
-	if inputs.runMode == runModeComputeSize && !needsBaselineContributions {
+	if canEarlyReturnGridComputeSize(inputs, c.outerNodeSize, flags, needsBaselineContributions, true) {
 		return outputFromOuterSize(containerBorderBox)
 	}
 
@@ -281,22 +282,8 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		}
 	}
 
-	hasPercentageCol := false
-	for i := range columns {
-		if columns[i].usesPercentage() {
-			hasPercentageCol = true
-			break
-		}
-	}
-	hasPercentageRow := false
-	for i := range rows {
-		if rows[i].usesPercentage() {
-			hasPercentageRow = true
-			break
-		}
-	}
 	parentWidthIndefinite := c.outerNodeSize.Width.isNone()
-	rerunColSizing := parentWidthIndefinite && hasPercentageCol
+	rerunColSizing := parentWidthIndefinite && flags.hasPercentageCol
 	intrinsicColChanged := false
 
 	if !rerunColSizing {
@@ -316,7 +303,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	}
 
 	parentHeightIndefinite := c.outerNodeSize.Height.isNone()
-	rerunRowSizing := parentHeightIndefinite && hasPercentageRow
+	rerunRowSizing := parentHeightIndefinite && flags.hasPercentageRow
 	intrinsicRowChanged := false
 
 	if rerunColSizing {
@@ -339,7 +326,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		)
 		// Account for the new distributed gutter as well as the column
 		// widths before asking for intrinsic baseline contributions again.
-		if intrinsicColChanged && !hasPercentageCol {
+		if intrinsicColChanged && !flags.hasPercentageCol {
 			var finalColSum float32
 			for i := range columns {
 				finalColSum += columns[i].baseSize
@@ -390,7 +377,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		)
 	}
 
-	if intrinsicRowChanged && !hasPercentageRow {
+	if intrinsicRowChanged && !flags.hasPercentageRow {
 		var finalRowSum float32
 		for i := range rows {
 			finalRowSum += rows[i].baseSize
@@ -570,6 +557,73 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	out.hasOOFPositioningArea = true
 	out.gridInfo = gridInfo
 	return out
+}
+
+type gridPassFlags struct {
+	hasPercentageCol       bool
+	hasPercentageRow       bool
+	hasCrossesIntrinsicCol bool
+	hasCrossesIntrinsicRow bool
+}
+
+func inspectGridPassFlags(columns, rows []gridTrack, items []gridItem) gridPassFlags {
+	var f gridPassFlags
+	for i := range columns {
+		if columns[i].usesPercentage() {
+			f.hasPercentageCol = true
+			break
+		}
+	}
+	for i := range rows {
+		if rows[i].usesPercentage() {
+			f.hasPercentageRow = true
+			break
+		}
+	}
+	for i := range items {
+		if items[i].crossesIntrinsicColumn {
+			f.hasCrossesIntrinsicCol = true
+		}
+		if items[i].crossesIntrinsicRow {
+			f.hasCrossesIntrinsicRow = true
+		}
+		if f.hasCrossesIntrinsicCol && f.hasCrossesIntrinsicRow {
+			break
+		}
+	}
+	return f
+}
+
+// canEarlyReturnGridComputeSize reports whether ComputeSize can return before
+// finishing the second column/row sizing pass without diverging from
+// PerformLayout on the requested axis.
+func canEarlyReturnGridComputeSize(
+	inputs layoutInput,
+	outerNodeSize Size[optF32],
+	flags gridPassFlags,
+	needsBaselineContributions bool,
+	afterRows bool,
+) bool {
+	if inputs.runMode != runModeComputeSize {
+		return false
+	}
+	widthMayChange := outerNodeSize.Width.isNone() && !flags.hasPercentageCol && flags.hasCrossesIntrinsicCol
+	if !afterRows {
+		return inputs.axis == requestedAxisHorizontal && !widthMayChange
+	}
+	if needsBaselineContributions {
+		return false
+	}
+	mayRerunCol := (outerNodeSize.Width.isNone() && flags.hasPercentageCol) || flags.hasCrossesIntrinsicCol
+	heightMayChange := outerNodeSize.Height.isNone() && !flags.hasPercentageRow && mayRerunCol && flags.hasCrossesIntrinsicRow
+	switch inputs.axis {
+	case requestedAxisHorizontal:
+		return !widthMayChange
+	case requestedAxisVertical:
+		return !heightMayChange
+	default:
+		return !widthMayChange && !heightMayChange
+	}
 }
 
 func gridBaselineItem(items []gridItem) *gridItem {

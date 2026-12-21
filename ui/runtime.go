@@ -153,6 +153,7 @@ type windowRuntime struct {
 	keyedUses                                 map[keyedOwner]map[keyedKey]struct{}
 	retiredKeys                               []keyedKey
 	sizeReports                               []*node // OnSizeChange elements of a pass ended to report their sizes (buildFrame)
+	sizeOwners                                map[string]View
 	visStates                                 map[string]*visState
 	visGen                                    uint64
 	areaIDs                                   []string
@@ -2735,6 +2736,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.cancelContext()
 	w.closed = true
 	w.visStates = nil
+	w.sizeOwners = nil
 	w.resetPathDerivedCache()
 	w.discardPaths()
 	w.clearFrameCallbacks()

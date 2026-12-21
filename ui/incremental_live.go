@@ -193,6 +193,7 @@ func (w *windowRuntime) releaseView(e *viewEntry) {
 	}
 	e.comps = nil
 	w.dropViewValues(e.view)
+	w.dropSizeOwner(e.view)
 	delete(w.views, e.view)
 	w.cancelTasks(e.view) // the view left the window
 	w.dropViewFrameCallbacks(e.view)
@@ -207,6 +208,7 @@ func (w *windowRuntime) considerState(id string, st *elemState, gen uint64) {
 			w.clearCommittedStyleWatch(st, 0)
 		}
 		delete(w.states, id)
+		delete(w.sizeOwners, id)
 	}
 }
 
@@ -280,6 +282,7 @@ func (w *windowRuntime) scanLiveness(gen uint64) {
 				w.clearCommittedStyleWatch(st, 0)
 			}
 			delete(w.states, id)
+			delete(w.sizeOwners, id)
 		}
 	}
 }
@@ -380,6 +383,16 @@ func (w *windowRuntime) verifyLiveness(r liveReach) {
 				fail("state %q has a reader that is no view's build", id)
 				return
 			}
+		}
+	}
+	for id, owner := range w.sizeOwners {
+		if w.states[id] == nil {
+			fail("size owner %q has no live state", id)
+			return
+		}
+		if owner == nil || w.views[owner] == nil {
+			fail("size owner %q references released view %T", id, owner)
+			return
 		}
 	}
 }

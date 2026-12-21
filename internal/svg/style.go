@@ -4,12 +4,14 @@ import (
 	"cmp"
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 )
 
 const (
 	maxCSSRules        = 2048 // Count each selector in a group across all style blocks.
 	maxCSSDeclarations = 256
+	numCSSProps        = 18
 )
 
 type cssSpec struct {
@@ -46,18 +48,92 @@ type cssRule struct {
 	decls []cssDecl
 }
 
+// cssPropIDOf maps supported static presentation and clipping properties to a
+// dense slot index in [0, numCSSProps).
+func cssPropIDOf(prop string) (int, bool) {
+	switch prop {
+	case "fill":
+		return 0, true
+	case "stroke":
+		return 1, true
+	case "stroke-width":
+		return 2, true
+	case "stroke-linecap":
+		return 3, true
+	case "stroke-linejoin":
+		return 4, true
+	case "stroke-miterlimit":
+		return 5, true
+	case "stroke-dasharray":
+		return 6, true
+	case "stroke-dashoffset":
+		return 7, true
+	case "fill-rule":
+		return 8, true
+	case "fill-opacity":
+		return 9, true
+	case "stroke-opacity":
+		return 10, true
+	case "opacity":
+		return 11, true
+	case "display":
+		return 12, true
+	case "visibility":
+		return 13, true
+	case "color":
+		return 14, true
+	case "clip-path":
+		return 15, true
+	case "clip-rule":
+		return 16, true
+	case "overflow":
+		return 17, true
+	default:
+		return -1, false
+	}
+}
+
 // isSupportedCSSProp restricts <style> declarations to static presentation and
 // clipping properties covered by the safe SVG subset.
 func isSupportedCSSProp(prop string) bool {
-	switch prop {
-	case "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
-		"stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset",
-		"fill-rule", "fill-opacity", "stroke-opacity", "opacity",
-		"display", "visibility", "color", "clip-path", "clip-rule", "overflow":
-		return true
-	default:
-		return false
+	_, ok := cssPropIDOf(prop)
+	return ok
+}
+
+// parseCSSDeclarations parses a comment-stripped declaration list and collapses
+// duplicate properties immediately so each block retains at most numCSSProps
+// declarations. When limit > 0, exceeding limit non-empty entries returns
+// ErrInvalidSVG.
+func parseCSSDeclarations(rawDecls string, limit int, filterExternalURL bool) ([]cssDecl, error) {
+	var decls []cssDecl
+	var slot [numCSSProps]int
+	for i := range slot {
+		slot[i] = -1
 	}
+	declCount := 0
+	for raw := range splitCSSList(rawDecls, ';') {
+		declCount++
+		if limit > 0 && declCount > limit {
+			return nil, fmt.Errorf("%w: CSS rule exceeds %d declarations", ErrInvalidSVG, limit)
+		}
+		d, ok := parseCSSDecl(raw)
+		if !ok || (filterExternalURL && hasExternalCSSURL(d.val)) {
+			continue
+		}
+		pid, ok := cssPropIDOf(d.prop)
+		if !ok {
+			continue
+		}
+		if idx := slot[pid]; idx >= 0 {
+			if d.important || !decls[idx].important {
+				decls[idx] = d
+			}
+			continue
+		}
+		slot[pid] = len(decls)
+		decls = append(decls, d)
+	}
+	return decls, nil
 }
 
 // parseStyleSheet parses a static CSS text block into ordered rules for simple
@@ -138,16 +214,9 @@ func parseStyleSheet(cssText string, count int) ([]cssRule, int, error) {
 			break
 		}
 
-		var decls []cssDecl
-		declCount := 0
-		for raw := range splitCSSList(cleaned[declStart:declEnd], ';') {
-			declCount++
-			if declCount > maxCSSDeclarations {
-				return nil, 0, fmt.Errorf("%w: CSS rule exceeds %d declarations", ErrInvalidSVG, maxCSSDeclarations)
-			}
-			if d, ok := parseCSSDecl(raw); ok && !hasExternalCSSURL(d.val) {
-				decls = append(decls, d)
-			}
+		decls, err := parseCSSDeclarations(cleaned[declStart:declEnd], maxCSSDeclarations, true)
+		if err != nil {
+			return nil, 0, err
 		}
 		for raw := range splitCSSList(selText, ',') {
 			count++
@@ -486,51 +555,241 @@ func parseLocalHashRef(raw string) (string, bool, error) {
 	return id, true, nil
 }
 
-func (sel cssSelector) matches(tag, id string, classes []string) bool {
+func (sel cssSelector) matches(tag, id string, classes []string, classSet map[string]struct{}) bool {
 	if sel.tag != "" && sel.tag != tag {
 		return false
 	}
 	if sel.id != "" && sel.id != id {
 		return false
 	}
-	for _, want := range sel.classes {
-		found := false
-		for _, got := range classes {
-			if got == want {
-				found = true
-				break
+	if classSet != nil {
+		for _, want := range sel.classes {
+			if _, ok := classSet[want]; !ok {
+				return false
 			}
 		}
-		if !found {
+		return true
+	}
+	for _, want := range sel.classes {
+		if !slices.Contains(classes, want) {
 			return false
 		}
 	}
 	return true
 }
 
-func applyMatchedRules(attrs map[string]string, rules []cssRule, tag, id, classAttr string) map[string]bool {
+type cssSelectorKey struct {
+	tag     string
+	id      string
+	classes string
+	spec    cssSpec
+}
+
+type cssDeclVer struct {
+	val       string
+	order     int
+	important bool
+	set       bool
+}
+
+type mergedCSSRule struct {
+	sel   cssSelector
+	props [numCSSProps]cssDeclVer
+}
+
+// cssIndex merges rules with identical normalized selectors so repeated
+// selector/declaration pairs collapse to at most numCSSProps slots per unique
+// selector, while preserving exact CSS cascade order via (spec, order).
+type cssIndex struct {
+	rules   []mergedCSSRule
+	byID    map[string][]int
+	byClass map[string][]int
+	byTag   map[string][]int
+}
+
+func selectorKey(sel cssSelector) (cssSelectorKey, []string) {
+	var canon []string
+	var joined string
+	switch len(sel.classes) {
+	case 0:
+	case 1:
+		canon = sel.classes
+		joined = sel.classes[0]
+	default:
+		canon = slices.Clone(sel.classes)
+		slices.Sort(canon)
+		canon = slices.Compact(canon)
+		joined = strings.Join(canon, "\x00")
+	}
+	return cssSelectorKey{tag: sel.tag, id: sel.id, classes: joined, spec: sel.spec}, canon
+}
+
+func buildCSSIndex(rules []cssRule) *cssIndex {
 	if len(rules) == 0 {
 		return nil
 	}
-	var classes []string
-	if classAttr != "" {
-		classes = strings.Fields(classAttr)
-	}
-	var impSet map[string]bool
-	for _, r := range rules {
-		if !r.sel.matches(tag, id, classes) {
+	idx := &cssIndex{}
+	seen := make(map[cssSelectorKey]int, min(len(rules), 64))
+	for order, r := range rules {
+		if len(r.decls) == 0 {
 			continue
 		}
+		key, canon := selectorKey(r.sel)
+		ruleIdx, exists := seen[key]
+		if !exists {
+			sel := r.sel
+			sel.classes = canon
+			ruleIdx = len(idx.rules)
+			idx.rules = append(idx.rules, mergedCSSRule{sel: sel})
+			seen[key] = ruleIdx
+			idx.bucketRule(ruleIdx, sel)
+		}
+		mr := &idx.rules[ruleIdx]
 		for _, d := range r.decls {
-			if d.important {
-				if impSet == nil {
-					impSet = make(map[string]bool)
-				}
-				impSet[d.prop] = true
-				attrs[d.prop] = d.val
-			} else if !impSet[d.prop] {
-				attrs[d.prop] = d.val
+			pid, ok := cssPropIDOf(d.prop)
+			if !ok {
+				continue
 			}
+			cur := mr.props[pid]
+			if !cur.set || d.important || !cur.important {
+				mr.props[pid] = cssDeclVer{val: d.val, order: order, important: d.important, set: true}
+			}
+		}
+	}
+	if len(idx.rules) == 0 {
+		return nil
+	}
+	return idx
+}
+
+func (idx *cssIndex) bucketRule(ruleIdx int, sel cssSelector) {
+	switch {
+	case sel.id != "":
+		if idx.byID == nil {
+			idx.byID = make(map[string][]int)
+		}
+		idx.byID[sel.id] = append(idx.byID[sel.id], ruleIdx)
+	case len(sel.classes) > 0:
+		if idx.byClass == nil {
+			idx.byClass = make(map[string][]int)
+		}
+		idx.byClass[sel.classes[0]] = append(idx.byClass[sel.classes[0]], ruleIdx)
+	default:
+		if idx.byTag == nil {
+			idx.byTag = make(map[string][]int)
+		}
+		idx.byTag[sel.tag] = append(idx.byTag[sel.tag], ruleIdx)
+	}
+}
+
+type cssResolvedProp struct {
+	normalVal   string
+	normalSpec  cssSpec
+	normalOrder int
+	hasNormal   bool
+	impVal      string
+	impSpec     cssSpec
+	impOrder    int
+	hasImp      bool
+}
+
+func beatsCSSDecl(candSpec cssSpec, candOrder int, curSpec cssSpec, curOrder int) bool {
+	if c := candSpec.compare(curSpec); c != 0 {
+		return c > 0
+	}
+	return candOrder > curOrder
+}
+
+var cssPropNames = [numCSSProps]string{
+	"fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
+	"stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset",
+	"fill-rule", "fill-opacity", "stroke-opacity", "opacity",
+	"display", "visibility", "color", "clip-path", "clip-rule", "overflow",
+}
+
+func (idx *cssIndex) visitBucket(
+	bucket []int, tag, id string, classes []string, classSet map[string]struct{},
+	resolved *[numCSSProps]cssResolvedProp,
+) bool {
+	matched := false
+	for _, ruleIdx := range bucket {
+		mr := &idx.rules[ruleIdx]
+		if !mr.sel.matches(tag, id, classes, classSet) {
+			continue
+		}
+		matched = true
+		for pid := range numCSSProps {
+			dv := mr.props[pid]
+			if !dv.set {
+				continue
+			}
+			rp := &resolved[pid]
+			if dv.important {
+				if !rp.hasImp || beatsCSSDecl(mr.sel.spec, dv.order, rp.impSpec, rp.impOrder) {
+					rp.impVal, rp.impSpec, rp.impOrder, rp.hasImp = dv.val, mr.sel.spec, dv.order, true
+				}
+				continue
+			}
+			if !rp.hasNormal || beatsCSSDecl(mr.sel.spec, dv.order, rp.normalSpec, rp.normalOrder) {
+				rp.normalVal, rp.normalSpec, rp.normalOrder, rp.hasNormal = dv.val, mr.sel.spec, dv.order, true
+			}
+		}
+	}
+	return matched
+}
+
+func (idx *cssIndex) apply(attrs map[string]string, tag, id, classAttr string) map[string]bool {
+	if idx == nil {
+		return nil
+	}
+	var classes []string
+	var classSet map[string]struct{}
+	if classAttr != "" {
+		classes = strings.Fields(classAttr)
+		if len(classes) > 16 {
+			classSet = make(map[string]struct{}, len(classes))
+			for _, cls := range classes {
+				classSet[cls] = struct{}{}
+			}
+		}
+	}
+	var resolved [numCSSProps]cssResolvedProp
+	anyMatched := false
+	if tag != "" {
+		anyMatched = idx.visitBucket(idx.byTag[tag], tag, id, classes, classSet, &resolved) || anyMatched
+	}
+	if id != "" {
+		anyMatched = idx.visitBucket(idx.byID[id], tag, id, classes, classSet, &resolved) || anyMatched
+	}
+	if len(classes) > 0 && len(idx.byClass) > 0 {
+		if classSet != nil {
+			for cls := range classSet {
+				anyMatched = idx.visitBucket(idx.byClass[cls], tag, id, classes, classSet, &resolved) || anyMatched
+			}
+		} else {
+			for i, cls := range classes {
+				if slices.Contains(classes[:i], cls) {
+					continue
+				}
+				anyMatched = idx.visitBucket(idx.byClass[cls], tag, id, classes, nil, &resolved) || anyMatched
+			}
+		}
+	}
+	if !anyMatched {
+		return nil
+	}
+	var impSet map[string]bool
+	for pid := range numCSSProps {
+		rp := &resolved[pid]
+		name := cssPropNames[pid]
+		if rp.hasImp {
+			if impSet == nil {
+				impSet = make(map[string]bool)
+			}
+			impSet[name] = true
+			attrs[name] = rp.impVal
+		} else if rp.hasNormal {
+			attrs[name] = rp.normalVal
 		}
 	}
 	return impSet

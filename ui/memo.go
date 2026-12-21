@@ -260,7 +260,7 @@ func (b *builder) snapshotSkipEnv(deps skipDepFlags, dir LayoutDirection) skipEn
 		env.windowSize = b.w.windowLogicalSize()
 	}
 	if deps&skipDepWindowScale != 0 {
-		env.windowScale = b.scale
+		env.windowScale = windowScaleValue(b.scale)
 	}
 	if deps&skipDepTitleBarArea != 0 {
 		env.titleBarArea = b.w.titleBar.area()
@@ -288,7 +288,7 @@ func (b *builder) skipEnvMatches(env *skipEnvSnapshot, dir LayoutDirection) bool
 	if env.deps&skipDepWindowSize != 0 && env.windowSize != w.windowLogicalSize() {
 		return false
 	}
-	if env.deps&skipDepWindowScale != 0 && env.windowScale != b.scale {
+	if env.deps&skipDepWindowScale != 0 && env.windowScale != windowScaleValue(b.scale) {
 		return false
 	}
 	if env.deps&skipDepTitleBarArea != 0 && env.titleBarArea != w.titleBar.area() {
@@ -311,17 +311,21 @@ func (w *windowRuntime) replaySkipDeps(e *viewEntry, deps skipDepFlags, parentDe
 		return
 	}
 	if e != nil {
+		var mask viewWindowDeps
 		if deps&skipDepWindowSize != 0 {
-			e.windowDeps |= viewDepWindowSize
+			mask |= viewDepWindowSize
 		}
 		if deps&skipDepWindowScale != 0 {
-			e.windowDeps |= viewDepWindowScale
+			mask |= viewDepWindowScale
 		}
 		if deps&skipDepTitleBarArea != 0 {
-			e.windowDeps |= viewDepTitleBarArea
+			mask |= viewDepTitleBarArea
 		}
 		if deps&skipDepMenuBar != 0 {
-			e.windowDeps |= viewDepMenuBar
+			mask |= viewDepMenuBar
+		}
+		if mask != 0 {
+			w.saveViewWindowDep(e, mask)
 		}
 	}
 	if parentDeps != nil {
@@ -392,55 +396,49 @@ func (s *skipSlot) clearStaged() {
 	s.stagedTwin = nil
 }
 
+func (w *windowRuntime) rollbackFreshSkipSlot(s *skipSlot, e *viewEntry) {
+	delete(w.skipSlots, s.slotKey)
+	delete(w.notifyTwins, s)
+	if e == nil || w.views[e.view] != e {
+		return
+	}
+	w.forgetKeyedUses(e.view, s)
+	w.dropComponentValues(e.view, s)
+}
+
+func (w *windowRuntime) rollbackCommittedSkipSlot(s *skipSlot, e *viewEntry) {
+	s.active = s.committedEl
+	if e == nil || w.views[e.view] != e || !s.stagedRebuilt {
+		return
+	}
+	w.forgetKeyedUses(e.view, s)
+	if s.committedKeys != nil {
+		if w.keyedUses == nil {
+			w.keyedUses = make(map[keyedOwner]map[keyedKey]struct{})
+		}
+		w.keyedUses[keyedOwner{e.view, s}] = s.committedKeys
+		for k := range s.committedKeys {
+			w.keyed[k].uses++
+		}
+	}
+	if w.verifyNotify && w.activeFrameTx() == nil {
+		w.setTwin(s, notifyTwin{el: s.committedTwin, owner: e, gen: s.committedComp.seen})
+	}
+}
+
 func (w *windowRuntime) rollbackSkipSlots() {
 	if len(w.stagedSkips) == 0 {
 		return
 	}
-	var undo map[retiredChildGroupKey]struct{}
-	var liveParents map[*viewEntry]map[uint64]bool
 	for _, s := range w.stagedSkips {
 		e := s.slotKey.owner
 		if !s.committedValid || s.stagedFresh {
-			delete(w.skipSlots, s.slotKey)
-			delete(w.notifyTwins, s)
-			if e != nil && w.views[e.view] == e {
-				if r, ok := e.comps[s]; ok {
-					w.releaseComponent(componentUse{e, s}, r)
-				} else {
-					w.unmanageComponent(e, s)
-					w.forgetKeyedUses(e.view, s)
-					w.dropComponentValues(e.view, s)
-				}
-			}
+			w.rollbackFreshSkipSlot(s, e)
 		} else {
-			s.active = s.committedEl
-			if e != nil && w.views[e.view] == e {
-				if s.stagedRebuilt {
-					w.forgetKeyedUses(e.view, s)
-					if s.committedKeys != nil {
-						w.keyedUses[keyedOwner{e.view, s}] = s.committedKeys
-						for k := range s.committedKeys {
-							w.keyed[k].uses++
-						}
-					}
-					if w.verifyNotify {
-						w.setTwin(s, notifyTwin{el: s.committedTwin, owner: e, gen: s.committedComp.seen})
-					}
-				}
-				if undo == nil && s.committedComp.output != 0 {
-					undo = make(map[retiredChildGroupKey]struct{}, len(w.stagedSkips))
-				}
-				w.restoreComponentOwnership(e, s, s.committedComp.parentOutput, s.committedComp.output, undo, &liveParents)
-				restored := s.committedComp
-				cur, ok := e.comps[s]
-				restored.dirty = restored.dirty || !ok || cur.dirty || s.stagedRebuilt
-				e.comps[s] = restored
-				w.staleView(s.committedComp.build)
-			}
+			w.rollbackCommittedSkipSlot(s, e)
 		}
 		s.clearStaged()
 	}
-	w.undoRetiredComponentGroups(undo)
 	clear(w.stagedSkips)
 	w.stagedSkips = w.stagedSkips[:0]
 }
@@ -541,7 +539,7 @@ func skipEvalVerifyKey(key skipSlotKey) string {
 func (b *builder) skipBaseValid(r builtComponent, found bool, scope string, dir LayoutDirection) bool {
 	return found && !r.dirty && r.scope == scope &&
 		(r.readDirection == LayoutDirectionAutomatic || r.readDirection == dir) &&
-		(!r.readTheme || themesEqual(r.theme, b.th))
+		(r.readFlags&viewReadTheme == 0 || themesEqual(r.theme, b.th))
 }
 
 func (b *builder) skipCanSkip(slot *skipSlot, r builtComponent, found bool, el Element, plan *observedPropPlan, scope string, dir LayoutDirection) bool {
@@ -609,8 +607,11 @@ func (b *builder) runSkipSlot(slot *skipSlot, key skipSlotKey, el Element, plan 
 		if b.componentOwner == e.view && r.parentOutput != parentOutput {
 			w.rememberComponentChild(e, parentOutput, slot)
 		}
-		r.parentOutput = parentOutput
-		e.comps[slot] = r
+		if r.parentOutput != parentOutput {
+			w.recordCompWrite(e, slot, r, found)
+			r.parentOutput = parentOutput
+			e.comps[slot] = r
+		}
 		return b.buildComponent(slot, parent, owner, scope, ts, disabled)
 	}
 
@@ -637,6 +638,7 @@ func (b *builder) runSkipSlot(slot *skipSlot, key skipSlotKey, el Element, plan 
 	slot.stagedTwin = nil
 	w.stageSkipSlot(slot)
 	if found && !r.dirty {
+		w.recordCompWrite(e, slot, r, true)
 		r.dirty = true
 		e.comps[slot] = r
 	}

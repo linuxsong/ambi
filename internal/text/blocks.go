@@ -86,8 +86,20 @@ func blocksOptions(opt LayoutOptions) LayoutOptions {
 	return opt
 }
 
+// resetEmptyLocked leaves b in a valid empty state with one empty paragraph.
+func (b *Blocks) resetEmptyLocked() {
+	b.s, b.runs = "", nil
+	clear(b.paras)
+	b.paras = append(b.paras[:0], block{p: &Paragraph{Lines: []Line{{}}}})
+	b.width, b.height, b.lines = 0, 0, 1
+}
+
 // rebuildLocked splits s into paragraphs and lays out all of them.
 func (b *Blocks) rebuildLocked(s string, runs []Run) {
+	if b.fs.closed {
+		b.resetEmptyLocked()
+		return
+	}
 	b.s, b.runs, b.gen = s, runs, b.fs.gen
 	// Old paragraphs left beyond the new ones would keep their texts alive.
 	clear(b.paras)
@@ -98,7 +110,10 @@ func (b *Blocks) rebuildLocked(s string, runs []Run) {
 		blk := block{start: start}
 		blk.run, blk.nRuns = clipRuns(runs, ri, start, end)
 		ri = blk.run
-		b.shapeLocked(&blk, s[start:end])
+		if !b.shapeLocked(&blk, s[start:end]) {
+			b.resetEmptyLocked()
+			return
+		}
 		b.paras = append(b.paras, blk)
 		if end == len(s) {
 			break
@@ -108,9 +123,32 @@ func (b *Blocks) rebuildLocked(s string, runs []Run) {
 	b.aggregate(0)
 }
 
+func alignRuneStart(s string, i int) int {
+	i = min(max(i, 0), len(s))
+	if i == 0 || i == len(s) || utf8.RuneStart(s[i]) {
+		return i
+	}
+	// Walk back at most 3 bytes to locate a valid multi-byte rune containing i;
+	// leave isolated continuation bytes in place so alignment never crosses an
+	// ASCII byte or paragraph separator.
+	for back := 1; back < utf8.UTFMax && i-back >= 0; back++ {
+		j := i - back
+		if utf8.RuneStart(s[j]) {
+			if _, size := utf8.DecodeRuneInString(s[j:]); size > back {
+				return j
+			}
+			break
+		}
+	}
+	return i
+}
+
 // ParagraphAround returns the byte range of the paragraph at caret i,
 // including its separator. A caret after a final separator selects nothing.
+// Out-of-range offsets are clamped to [0, len(s)] and aligned to UTF-8 rune
+// starts.
 func ParagraphAround(s string, i int) (int, int) {
+	i = alignRuneStart(s, i)
 	if i > 0 && i < len(s) && s[i-1] == '\r' && s[i] == '\n' {
 		i--
 	}
@@ -128,6 +166,7 @@ func ParagraphAround(s string, i int) (int, int) {
 // paragraphEnd returns the end of the paragraph starting at byte offset i
 // of s: just after its paragraph separator, or len(s).
 func paragraphEnd(s string, i int) int {
+	i = alignRuneStart(s, i)
 	for ; i < len(s); i++ {
 		switch s[i] {
 		case '\n', 0x1C, 0x1D, 0x1E:
@@ -217,15 +256,26 @@ func (b *Blocks) localRuns(blk *block, end int) []Run {
 }
 
 // shapeLocked shapes and lays out paragraph blk, whose text is src.
-func (b *Blocks) shapeLocked(blk *block, src string) {
-	blk.sh = b.fs.shape(src, b.localRuns(blk, blk.start+len(src)), b.st)
+func (b *Blocks) shapeLocked(blk *block, src string) bool {
+	sh := b.fs.shape(src, b.localRuns(blk, blk.start+len(src)), b.st)
+	if b.fs.closed || sh == nil {
+		return false
+	}
+	blk.sh = sh
 	b.reshaped++
-	b.breakLocked(blk)
+	return b.breakLocked(blk)
 }
 
 // breakLocked breaks the shaped paragraph blk into lines.
-func (b *Blocks) breakLocked(blk *block) {
-	blk.p = b.fs.layoutShaped(blk.sh, b.st, b.opt)
+func (b *Blocks) breakLocked(blk *block) bool {
+	if b.fs.closed || blk.sh == nil {
+		return false
+	}
+	p := b.fs.layoutShaped(blk.sh, b.st, b.opt)
+	if b.fs.closed {
+		return false
+	}
+	blk.p = p
 	b.rebroken++
 	b.remapRuns(blk, 0, blk.nRuns)
 	// The sum layoutShaped ended with: the last top plus its height.
@@ -234,6 +284,7 @@ func (b *Blocks) breakLocked(blk *block) {
 		last := &blk.p.Lines[n-1]
 		blk.height = last.top + float64(last.Height)
 	}
+	return true
 }
 
 // needsRunRemap checks only the indexes actually used by this block.
@@ -296,6 +347,10 @@ func remapRuns(p *Paragraph, from, fromBase, to, toBase int) (visited int) {
 // heights (D3483), so they do not depend on which paragraphs an update
 // changed, and round to the tops Layout gives the whole text.
 func (b *Blocks) aggregate(k int) {
+	if b.fs.closed {
+		b.resetEmptyLocked()
+		return
+	}
 	// A file callback may have registered fonts between paragraphs.
 	if b.gen != b.fs.gen {
 		b.rebuildLocked(b.s, b.runs)

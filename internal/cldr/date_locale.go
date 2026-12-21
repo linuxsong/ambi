@@ -70,10 +70,22 @@ type localeProfile struct {
 // DateData is the Gregorian date resource set selected for a locale.
 type DateData uint16
 
+// normalizeTag canonicalizes a locale identifier for table lookups: it trims
+// surrounding whitespace, strips optional "@..." keywords and ".charset"
+// suffixes, replaces underscores with hyphens, and lowercases ASCII letters.
+func normalizeTag(regionalFormat string) string {
+	tag := strings.TrimSpace(regionalFormat)
+	if i := strings.IndexAny(tag, "@."); i >= 0 {
+		tag = tag[:i]
+	}
+	tag = strings.ReplaceAll(tag, "_", "-")
+	return strings.ToLower(tag)
+}
+
 // DateLocale finds a locale's resolved Gregorian data. Missing tags fall
 // back through parent tags, then to English.
 func DateLocale(regionalFormat string) DateData {
-	tag := strings.ToLower(regionalFormat)
+	tag := normalizeTag(regionalFormat)
 	for tag != "" {
 		index, ok := slices.BinarySearchFunc(dateLocales[:], tag, func(entry localeProfile, key string) int {
 			return strings.Compare(entry.tag, key)
@@ -91,15 +103,35 @@ func DateLocale(regionalFormat string) DateData {
 }
 
 func (d DateData) resource(offset int) string {
-	index := dateProfiles[d][offset]
-	return dateStrings[dateStringOffsets[index]:dateStringOffsets[int(index)+1]]
+	if int(d) >= len(dateProfiles) || offset < 0 || offset >= len(dateProfiles[d]) {
+		return ""
+	}
+	index := int(dateProfiles[d][offset])
+	if index < 0 || index+1 >= len(dateStringOffsets) {
+		return ""
+	}
+	start, end := int(dateStringOffsets[index]), int(dateStringOffsets[index+1])
+	if start < 0 || end < start || end > len(dateStrings) {
+		return ""
+	}
+	return dateStrings[start:end]
 }
 
 // Pattern returns a CLDR date or time pattern.
-func (d DateData) Pattern(kind DatePattern) string { return d.resource(int(kind)) }
+func (d DateData) Pattern(kind DatePattern) string {
+	if kind >= datePatternCount {
+		return ""
+	}
+	return d.resource(int(kind))
+}
 
 // FieldName returns the localized name of a field.
-func (d DateData) FieldName(field DateField) string { return d.resource(fieldOffset + int(field)) }
+func (d DateData) FieldName(field DateField) string {
+	if field >= dateFieldCount {
+		return ""
+	}
+	return d.resource(fieldOffset + int(field))
+}
 
 // DayPeriod returns the localized AM or PM marker.
 func (d DateData) DayPeriod(pm bool) string {
@@ -123,19 +155,31 @@ func (d DateData) EraName(width NameWidth) string {
 	if width == Short {
 		width = Abbreviated
 	}
+	if width > Narrow {
+		return ""
+	}
 	return d.resource(eraOffset + int(width))
 }
 
 // MonthName returns the name of a month. CLDR months use Abbreviated for Short.
 func (d DateData) MonthName(month time.Month, width NameWidth, standAlone bool) string {
+	if month < time.January || month > time.December {
+		return ""
+	}
 	if width == Short {
 		width = Abbreviated
+	}
+	if width > Narrow {
+		return ""
 	}
 	return d.resource(nameContext(standAlone) + int(width)*12 + int(month) - 1)
 }
 
 // WeekdayName returns the name of a weekday.
 func (d DateData) WeekdayName(day time.Weekday, width NameWidth, standAlone bool) string {
+	if day < time.Sunday || day > time.Saturday || width > Short {
+		return ""
+	}
 	return d.resource(nameContext(standAlone) + monthNames + int(width)*7 + int(day))
 }
 

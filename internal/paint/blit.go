@@ -211,8 +211,8 @@ func sampleRGBABilinearClamped(pix []byte, stride, bw, bh int, m *spriteMap, fx,
 }
 
 func sampleRGBANearestClamped(pix []byte, stride, bw, bh int, m *spriteMap, fx, fy float64) (r, g, b, a float64) {
-	minIX := max(0, min(bw-1, int(math.Floor(m.sx0))))
-	minIY := max(0, min(bh-1, int(math.Floor(m.sy0))))
+	minIX := clampInt(math.Floor(m.sx0), 0, bw-1)
+	minIY := clampInt(math.Floor(m.sy0), 0, bh-1)
 	maxLimX := m.sx1
 	if maxLimX > m.sx0 && maxLimX == math.Trunc(maxLimX) {
 		maxLimX = max(m.sx0, maxLimX-min(1e-3, (m.sx1-m.sx0)*0.25))
@@ -221,10 +221,10 @@ func sampleRGBANearestClamped(pix []byte, stride, bw, bh int, m *spriteMap, fx, 
 	if maxLimY > m.sy0 && maxLimY == math.Trunc(maxLimY) {
 		maxLimY = max(m.sy0, maxLimY-min(1e-3, (m.sy1-m.sy0)*0.25))
 	}
-	maxIX := max(minIX, min(bw-1, int(math.Floor(maxLimX))))
-	maxIY := max(minIY, min(bh-1, int(math.Floor(maxLimY))))
-	ix := min(max(int(math.Floor(fx)), minIX), maxIX)
-	iy := min(max(int(math.Floor(fy)), minIY), maxIY)
+	maxIX := clampInt(math.Floor(maxLimX), minIX, bw-1)
+	maxIY := clampInt(math.Floor(maxLimY), minIY, bh-1)
+	ix := clampInt(math.Floor(fx), minIX, maxIX)
+	iy := clampInt(math.Floor(fy), minIY, maxIY)
 	return sampleRGBAAt(pix, stride, bw, bh, ix, iy)
 }
 

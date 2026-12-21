@@ -974,14 +974,14 @@ func TestInterPassReportSizesSevenMutationsWaiterCloseAndRecover(t *testing.T) {
 				col := Div().ID("root").Column()
 				if armed {
 					obs2 := Div().ID("obs2").Size(25)
-					obs2.onSizeChange = &sizeObserver{
+					obs2.setSizeObserver(&sizeObserver{
 						differs: func(sz Size) bool { return sz.Width == 25 },
 						report: func(cx *Cx, _ Size) {
 							events = append(events, "obs2-differs")
 							interPassDuringClose = h.w.interPass != nil
 							h.Window().Close()
 						},
-					}
+					})
 					col.Child(
 						Embed(obsChild),
 						obs2,

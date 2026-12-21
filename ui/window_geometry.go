@@ -159,6 +159,13 @@ func isFinitePos32(v float32) bool {
 	return isNonNegFinite32(v) && v > 0
 }
 
+func windowScaleValue(v float32) float32 {
+	if isFinitePos32(v) {
+		return v
+	}
+	return 1
+}
+
 func parseNonNegFinite32(s string) (float32, error) {
 	f, err := strconv.ParseFloat(s, 32)
 	if err != nil {
@@ -207,6 +214,16 @@ func (a *App) ActiveWindow() *Window {
 // it returns the size from before minimization. It matches Cx.WindowSize without
 // registering a view dependency.
 func (w *Window) Size() Size { return w.rt.windowLogicalSize() }
+
+// Scale returns the window's current physical-to-logical scale factor (always
+// finite and > 0 on a live window; returns 1 when unavailable, detached, or
+// closed). It matches Cx.WindowScale without registering a view dependency.
+func (w *Window) Scale() float32 {
+	if w == nil || w.rt == nil || w.rt.detached || w.rt.closed {
+		return 1
+	}
+	return windowScaleValue(w.rt.scale)
+}
 
 // SetSize requests a new logical content size while the window is in
 // WindowStateNormal, keeping the top-left corner fixed and clamping to

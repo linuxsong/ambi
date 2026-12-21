@@ -61,6 +61,18 @@ func (b *builder) calendarToday(owner View) Date {
 	return r.day
 }
 
+func (w *windowRuntime) discardCalendarReads() {
+	c := w.calendar
+	if c == nil {
+		return
+	}
+	c.next.finish()
+	c.next.reset()
+	if len(c.live.views) == 0 {
+		w.calendar = nil
+	}
+}
+
 func (w *windowRuntime) commitCalendarReads(pass uint64) {
 	c := w.calendar
 	if c == nil {

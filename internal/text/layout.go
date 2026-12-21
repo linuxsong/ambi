@@ -10,6 +10,9 @@ type span struct{ a, b, w int }
 
 // layoutShaped breaks sh into lines and applies MaxLines/ellipsis.
 func (fs *FontSystem) layoutShaped(sh *shaped, st Style, opt LayoutOptions) *Paragraph {
+	if fs.closed || sh == nil || sh.primary == nil {
+		return &Paragraph{}
+	}
 	spans, more := sh.breakLines(opt.MaxWidth, opt.Wrap, opt.BreakWords, opt.MaxLines)
 	p := &Paragraph{Lines: make([]Line, 0, len(spans)), Truncated: more, EmptyRightToLeft: st.FallbackRightToLeft}
 	var ell *shaped
@@ -31,6 +34,9 @@ func (fs *FontSystem) layoutShaped(sh *shaped, st Style, opt LayoutOptions) *Par
 		if cut {
 			if ell == nil {
 				ell = fs.shapeCached(ellipsisText, st)
+				if fs.closed || ell == nil {
+					return &Paragraph{}
+				}
 			}
 			if q, ok := sh.ellipsisCut(sp.a, sp.b, ell, opt.MaxWidth); ok {
 				l = sh.line(sp.a, q, q, ell)

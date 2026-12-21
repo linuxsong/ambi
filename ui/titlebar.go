@@ -46,9 +46,7 @@ type TitleBarArea struct {
 func (cx *Cx) TitleBarArea() TitleBarArea {
 	w := cx.w
 	if cx.trackDeps {
-		if e := w.views[cx.view]; e != nil {
-			e.windowDeps |= viewDepTitleBarArea
-		}
+		w.saveViewWindowDep(w.views[cx.view], viewDepTitleBarArea)
 	}
 	cx.recordSkipDep(skipDepTitleBarArea)
 	return w.titleBar.area()

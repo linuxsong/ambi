@@ -79,6 +79,7 @@ const (
 	postCommitDragLeave
 	postCommitScroll
 	postCommitSizeChange
+	postCommitVisibility
 	postCommitImageCallback
 	postCommitVectorIconCallback
 	postCommitWebViewLoad
@@ -121,6 +122,7 @@ type postCommitEvent struct {
 	onDrag        func(*Cx, DragEvent)
 	onScroll      func(*Cx, ScrollInfo)
 	onSize        func(*Cx, Size)
+	onVisibility  func(*Cx, VisibilityInfo)
 	onImageLoad   func(*Cx, ImageLoad)
 	onErr         func(*Cx, error)
 	onWebLoad     func(*Context, WebLoad)
@@ -128,6 +130,7 @@ type postCommitEvent struct {
 	drag          DragEvent
 	scroll        ScrollInfo
 	size          Size
+	visibility    VisibilityInfo
 	imageLoad     ImageLoad
 	webLoad       WebLoad
 	editEpoch     uint64
@@ -395,6 +398,14 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		if ev.onSize != nil {
 			ev.onSize(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.size)
 			w.afterHandler(ev.owner, causeEvent, ev.id)
+		}
+
+	case postCommitVisibility:
+		if ev.onVisibility != nil {
+			ev.onVisibility(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.visibility)
+			if !w.closed {
+				w.afterHandler(ev.owner, causeEvent, ev.id)
+			}
 		}
 
 	case postCommitImageCallback:

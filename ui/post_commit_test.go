@@ -318,6 +318,12 @@ func TestPostCommitRepaintDoesNotPublishSlotsAndDrains(t *testing.T) {
 					}
 				}),
 			Embed(sub),
+			Canvas(func(*Painter) {
+				if failBuild {
+					failHit = true
+					panic("injected build error after prefix slots")
+				}
+			}).ID("fail-cv").Size(10),
 		)
 	})
 	valueReadDuringRepaint.Set(White)
@@ -342,8 +348,8 @@ func TestPostCommitRepaintDoesNotPublishSlotsAndDrains(t *testing.T) {
 	// Simulate a failed full build that advances prefix slot.seen without overwriting
 	// valid rendered trees on v/sub, then IMMEDIATELY run a repaint frame (no recovery build).
 	failBuild = true
-	win.rt.invalidate(v)
-	win.rt.invalidate(sub)
+	win.rt.dropViewBuild(win.rt.views[v])
+	win.rt.markDirty()
 	win.rt.produceFrame(true)
 	if !failHit || len(appErrs) != 1 {
 		t.Fatalf("expected single injected build panic: failHit=%v errs=%v", failHit, appErrs)

@@ -655,8 +655,8 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 					if h.w.frameTx != nil {
 						t.Error("w.frameTx remained non-nil after buildFrame returned")
 					}
-					if h.w.frameTxScratch == nil || !h.w.frameTxScratch.styleCommitPending {
-						t.Error("expected styleCommitPending=true on frameTxScratch after successful buildFrame")
+					if h.w.frameTxScratch == nil || !h.w.frameTxScratch.commitPending {
+						t.Error("expected commitPending=true on frameTxScratch after successful buildFrame")
 					}
 					if st := h.w.states["root/box"]; st != nil && st.styleWatch != nil {
 						t.Errorf("uncommitted buildFrame mutated committed st.styleWatch: %+v", st.styleWatch)
@@ -677,9 +677,9 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 						return
 					}
 					h.w.commit(f2)
-					if h.w.frameTxScratch.styleCommitPending || len(h.w.frameTxScratch.pendingStyleOps) != 0 {
+					if h.w.frameTxScratch.commitPending || len(h.w.frameTxScratch.pendingStyleOps) != 0 {
 						t.Errorf("frameTxScratch not reset after commit: pending=%v ops=%d",
-							h.w.frameTxScratch.styleCommitPending, len(h.w.frameTxScratch.pendingStyleOps))
+							h.w.frameTxScratch.commitPending, len(h.w.frameTxScratch.pendingStyleOps))
 					}
 					if st := h.w.states["root/box"]; st != nil && st.styleWatch != nil {
 						t.Errorf("static commit retained styleWatch from dropped buildFrame: %+v", st.styleWatch)

@@ -338,6 +338,9 @@ func flatten(p *Path, t Transform, tol, hw float64) (cs []Contour, ok bool) {
 					return nil, false
 				}
 				s := Pt{c.X + pr*math.Cos(a0), c.Y + pr*math.Sin(a0)}
+				if bad(s) {
+					return nil, false
+				}
 				begin(s)
 				cur = append(cur, s)
 				cur = arc(cur, c, pr, a0, a1, tol, hw)
@@ -476,17 +479,25 @@ func arcSteps(r, sweep, tol, hw float64) int {
 
 // arc appends the points of an arc after its start point.
 func arc(out []Pt, c Pt, r, a0, a1, tol, hw float64) []Pt {
+	if !finite(c.X) || !finite(c.Y) || !finite(r) || !(r > 0) || !finite(a0) || !finite(a1) {
+		return out
+	}
 	sweep := max(-2*math.Pi, min(2*math.Pi, a1-a0))
-	if sweep == 0 || r == 0 {
+	if !finite(sweep) || sweep == 0 {
 		return out
 	}
 	n := arcSteps(r, sweep, tol, hw)
+	start := len(out)
 	for i := 1; i <= n; i++ {
 		a := a0 + sweep*float64(i)/float64(n)
-		out = append(out, Pt{c.X + r*math.Cos(a), c.Y + r*math.Sin(a)})
+		pt := Pt{c.X + r*math.Cos(a), c.Y + r*math.Sin(a)}
+		if !finite(pt.X) || !finite(pt.Y) {
+			return out[:start]
+		}
+		out = append(out, pt)
 	}
-	if math.Abs(sweep) == 2*math.Pi {
-		out[len(out)-1] = out[len(out)-1-n]
+	if math.Abs(sweep) == 2*math.Pi && start > 0 {
+		out[len(out)-1] = out[start-1]
 	}
 	return out
 }
@@ -494,18 +505,27 @@ func arc(out []Pt, c Pt, r, a0, a1, tol, hw float64) []Pt {
 // affineArc appends the points of an affine-transformed arc (elliptical arc)
 // after its start point.
 func affineArc(out []Pt, c Pt, ux, uy, vx, vy, rEff, a0, a1, tol, hw float64) []Pt {
+	if !finite(c.X) || !finite(c.Y) || !finite(ux) || !finite(uy) || !finite(vx) || !finite(vy) ||
+		!finite(rEff) || !(rEff > 0) || !finite(a0) || !finite(a1) {
+		return out
+	}
 	sweep := max(-2*math.Pi, min(2*math.Pi, a1-a0))
-	if sweep == 0 || rEff == 0 {
+	if !finite(sweep) || sweep == 0 {
 		return out
 	}
 	n := arcSteps(rEff, sweep, tol, hw)
+	start := len(out)
 	for i := 1; i <= n; i++ {
 		a := a0 + sweep*float64(i)/float64(n)
 		cs, sn := math.Cos(a), math.Sin(a)
-		out = append(out, Pt{c.X + ux*cs + vx*sn, c.Y + uy*cs + vy*sn})
+		pt := Pt{c.X + ux*cs + vx*sn, c.Y + uy*cs + vy*sn}
+		if !finite(pt.X) || !finite(pt.Y) {
+			return out[:start]
+		}
+		out = append(out, pt)
 	}
-	if math.Abs(sweep) == 2*math.Pi {
-		out[len(out)-1] = out[len(out)-1-n]
+	if math.Abs(sweep) == 2*math.Pi && start > 0 {
+		out[len(out)-1] = out[start-1]
 	}
 	return out
 }

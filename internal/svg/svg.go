@@ -437,7 +437,7 @@ type clipCompileRecorder struct {
 type compileCtx struct {
 	opts          Options
 	ast           *svgAST
-	rules         []cssRule
+	css           *cssIndex
 	vec           *Vector
 	viewportW     float64
 	viewportH     float64
@@ -535,22 +535,11 @@ func (c *compileCtx) resolveElemAttrs(el *xmlElem) map[string]string {
 		return el.attrs
 	}
 	attrs := el.attrs
-	impSet := applyMatchedRules(attrs, c.rules, el.tag, el.id, el.classAttr)
+	impSet := c.css.apply(attrs, el.tag, el.id, el.classAttr)
 	if el.inlineCSS != "" {
-		var inlineImp map[string]bool
-		cleaned := stripCSSComments(el.inlineCSS)
-		for raw := range splitCSSList(cleaned, ';') {
-			d, ok := parseCSSDecl(raw)
-			if !ok {
-				continue
-			}
-			if d.important {
-				if inlineImp == nil {
-					inlineImp = make(map[string]bool)
-				}
-				inlineImp[d.prop] = true
-				attrs[d.prop] = d.val
-			} else if !inlineImp[d.prop] && !impSet[d.prop] {
+		decls, _ := parseCSSDeclarations(stripCSSComments(el.inlineCSS), 0, false)
+		for _, d := range decls {
+			if d.important || !impSet[d.prop] {
 				attrs[d.prop] = d.val
 			}
 		}
@@ -570,15 +559,11 @@ func compileAST(ast *svgAST, opts Options) (*Vector, error) {
 		rules = append(rules, parsed...)
 		count = nextCount
 	}
-	// Preserve source order for equal specificity and sort only once per document.
-	slices.SortStableFunc(rules, func(a, b cssRule) int {
-		return a.sel.spec.compare(b.sel.spec)
-	})
 
 	ctx := &compileCtx{
 		opts:         opts,
 		ast:          ast,
-		rules:        rules,
+		css:          buildCSSIndex(rules),
 		elementCount: ast.rawElementCount,
 	}
 
@@ -2131,49 +2116,109 @@ func (v *Vector) RasterizeTemplate(physW, physH int, mirrored bool) *image.Alpha
 	return v.RasterizeTemplateRegion(physW, physH, mirrored, image.Rect(0, 0, physW, physH))
 }
 
+type templateRenderCtx struct {
+	clipCtx *clipRasterCtx
+	budget  offscreenBudget
+}
+
+func (tc *templateRenderCtx) allocOffscreen(sub image.Rectangle) (*image.Alpha, int, bool) {
+	if sub.Empty() {
+		return nil, 0, false
+	}
+	need, ok := tc.budget.reserve(sub.Dx(), sub.Dy(), 1)
+	if !ok {
+		return nil, 0, false
+	}
+	return image.NewAlpha(sub), need, true
+}
+
+func (tc *templateRenderCtx) freeOffscreen(bytes int) {
+	tc.budget.release(bytes)
+}
+
 // RasterizeTemplateRegion rasterizes only the sub-rectangle region of a
 // physW×physH monochrome template layout into a mask of size
 // (region.Dx(), region.Dy()) with bounds (0, 0)-(region.Dx(), region.Dy()).
 func (v *Vector) RasterizeTemplateRegion(physW, physH int, mirrored bool, region image.Rectangle) *image.Alpha {
-	if v == nil || physW <= 0 || physH <= 0 || physW > paint.MaxSize || physH > paint.MaxSize {
-		return nil
-	}
-	region = region.Intersect(image.Rect(0, 0, physW, physH))
-	if region.Empty() || region.Dx() > paint.MaxSize || region.Dy() > paint.MaxSize {
-		return nil
-	}
-	vpMat, ok := v.ViewBoxTransform(0, 0, float64(physW), float64(physH), mirrored)
-	if !ok {
-		return image.NewAlpha(image.Rect(0, 0, region.Dx(), region.Dy()))
-	}
-	// Keep geometry in full-image coordinates. Only the returned mask's
-	// pixel indices are relative to the requested region.
-	dst := image.NewAlpha(region)
-	var clipCtx *clipRasterCtx
-	renderGroupTemplate(dst, &v.root, vpMat, 1.0, &clipCtx)
-	dst.Rect = region.Sub(region.Min)
+	dst, _ := v.rasterizeTemplateRegionWithStats(physW, physH, mirrored, region, defaultMaxOffscreenBytes)
 	return dst
 }
 
-func renderGroupTemplate(dst *image.Alpha, n *renderNode, viewMat matrix, opacity float64, clipCtx **clipRasterCtx) {
+func (v *Vector) rasterizeTemplateRegionWithStats(physW, physH int, mirrored bool, region image.Rectangle, maxOffscreenBytes int) (*image.Alpha, offscreenRasterStats) {
+	var stats offscreenRasterStats
+	if v == nil || physW <= 0 || physH <= 0 || physW > paint.MaxSize || physH > paint.MaxSize {
+		return nil, stats
+	}
+	region = region.Intersect(image.Rect(0, 0, physW, physH))
+	if region.Empty() || region.Dx() > paint.MaxSize || region.Dy() > paint.MaxSize {
+		return nil, stats
+	}
+	vpMat, ok := v.ViewBoxTransform(0, 0, float64(physW), float64(physH), mirrored)
+	if !ok {
+		return image.NewAlpha(image.Rect(0, 0, region.Dx(), region.Dy())), stats
+	}
+	// Keep geometry in full-image coordinates. Only the returned mask's
+	// pixel indices are relative to the requested region.
+	w, h := region.Dx(), region.Dy()
+	dst := image.NewAlpha(region)
+
+	estBpp := estOffscreenBytesPerPixel(&v.root, 1.0, 1, nil)
+	if shouldTileOffscreenBytes(estBpp, w, h, maxOffscreenBytes) {
+		stats.tiled = true
+		for ty := 0; ty < h; ty += offscreenTileSize {
+			ty1 := min(h, ty+offscreenTileSize)
+			for tx := 0; tx < w; tx += offscreenTileSize {
+				tx1 := min(w, tx+offscreenTileSize)
+				tile := subAlpha(dst, image.Rect(tx, ty, tx1, ty1).Add(region.Min))
+				tc := templateRenderCtx{budget: offscreenBudget{limit: maxOffscreenBytes}}
+				renderGroupTemplate(tile, &v.root, vpMat, 1.0, &tc)
+				tc.clipCtx.releaseAllMemo()
+				if tc.budget.peak > stats.peakOffscreen {
+					stats.peakOffscreen = tc.budget.peak
+				}
+				if tc.budget.exceeded {
+					stats.budgetExceeded = true
+				}
+			}
+		}
+		dst.Rect = region.Sub(region.Min)
+		return dst, stats
+	}
+
+	tc := templateRenderCtx{budget: offscreenBudget{limit: maxOffscreenBytes}}
+	renderGroupTemplate(dst, &v.root, vpMat, 1.0, &tc)
+	tc.clipCtx.releaseAllMemo()
+	stats.peakOffscreen = tc.budget.peak
+	stats.budgetExceeded = tc.budget.exceeded
+	dst.Rect = region.Sub(region.Min)
+	return dst, stats
+}
+
+func renderGroupTemplate(dst *image.Alpha, n *renderNode, viewMat matrix, opacity float64, tc *templateRenderCtx) {
 	effOpacity := opacity * n.opacity
-	if effOpacity <= 0 {
+	if effOpacity <= 0 || dst.Rect.Empty() {
 		return
 	}
 	if n.leaf != nil {
 		if n.clip != nil {
-			renderClippedNode(dst, n, viewMat, effOpacity, clipCtx)
+			renderClippedNode(dst, n, viewMat, effOpacity, tc)
 			return
 		}
 		// Like RGBA, compose the two paints before applying element or
 		// inherited group opacity. Clipped leaves are already isolated.
 		if effOpacity < 1 && n.leaf.hasFill && n.leaf.hasStroke {
 			sub := leafTransformedBounds(n.leaf, viewMat, dst.Rect)
-			if !sub.Empty() {
-				tmp := image.NewAlpha(sub)
-				renderLeafTemplate(tmp, n.leaf, viewMat, 1)
-				blendAlphaMask(dst.SubImage(sub).(*image.Alpha), tmp, effOpacity)
+			if sub.Empty() {
+				return
 			}
+			tmp, bytes, ok := tc.allocOffscreen(sub)
+			if !ok {
+				renderLeafTemplate(dst, n.leaf, viewMat, effOpacity)
+				return
+			}
+			renderLeafTemplate(tmp, n.leaf, viewMat, 1)
+			blendAlphaMask(subAlpha(dst, sub), tmp, effOpacity)
+			tc.freeOffscreen(bytes)
 			return
 		}
 		renderLeafTemplate(dst, n.leaf, viewMat, effOpacity)
@@ -2183,20 +2228,31 @@ func renderGroupTemplate(dst *image.Alpha, n *renderNode, viewMat matrix, opacit
 		return
 	}
 	if n.clip != nil {
-		renderClippedNode(dst, n, viewMat, effOpacity, clipCtx)
+		renderClippedNode(dst, n, viewMat, effOpacity, tc)
 		return
 	}
 	// Isolate group opacity when multiple sibling/descendant leaves may overlap.
 	if n.opacity < 1 && hasMultipleDrawables(n) {
-		tmp := image.NewAlpha(dst.Rect)
-		for _, c := range n.children {
-			renderGroupTemplate(tmp, c, viewMat, 1.0, clipCtx)
+		sub := nodeTransformedBounds(n, viewMat, dst.Rect)
+		if sub.Empty() {
+			return
 		}
-		blendAlphaMask(dst, tmp, effOpacity)
+		tmp, bytes, ok := tc.allocOffscreen(sub)
+		if !ok {
+			for _, c := range n.children {
+				renderGroupTemplate(dst, c, viewMat, effOpacity, tc)
+			}
+			return
+		}
+		for _, c := range n.children {
+			renderGroupTemplate(tmp, c, viewMat, 1.0, tc)
+		}
+		blendAlphaMask(subAlpha(dst, sub), tmp, effOpacity)
+		tc.freeOffscreen(bytes)
 		return
 	}
 	for _, c := range n.children {
-		renderGroupTemplate(dst, c, viewMat, effOpacity, clipCtx)
+		renderGroupTemplate(dst, c, viewMat, effOpacity, tc)
 	}
 }
 
@@ -2228,7 +2284,8 @@ type clipMaskCacheKey struct {
 }
 
 type clipMaskMemoEntry struct {
-	mask *image.Alpha
+	mask  *image.Alpha
+	bytes int // non-zero only when charged to rc.budget and owned by memo
 }
 
 type clipRasterCtx struct {
@@ -2237,42 +2294,80 @@ type clipRasterCtx struct {
 	maxMemoBytes    int
 	steps           int
 	maxSteps        int
+	budget          *offscreenBudget
 	budgetExhausted bool
 }
 
 func newClipRasterCtx(maxSteps int) *clipRasterCtx {
-	return newClipRasterCtxWithLimits(maxSteps, defaultMaxClipMemoBytes)
+	return newClipRasterCtxWithBudget(maxSteps, defaultMaxClipMemoBytes, nil)
 }
 
 func newClipRasterCtxWithLimits(maxSteps, maxMemoBytes int) *clipRasterCtx {
+	return newClipRasterCtxWithBudget(maxSteps, maxMemoBytes, nil)
+}
+
+func newClipRasterCtxWithBudget(maxSteps, maxMemoBytes int, budget *offscreenBudget) *clipRasterCtx {
 	if maxSteps <= 0 {
 		maxSteps = defaultMaxClipRasterSteps
 	}
 	if maxMemoBytes <= 0 {
 		maxMemoBytes = defaultMaxClipMemoBytes
 	}
+	if budget != nil && budget.limit > 0 && budget.limit < maxMemoBytes {
+		maxMemoBytes = budget.limit
+	}
 	return &clipRasterCtx{
 		memo:         make(map[clipMaskCacheKey]clipMaskMemoEntry),
 		maxMemoBytes: maxMemoBytes,
 		maxSteps:     maxSteps,
+		budget:       budget,
 	}
 }
 
-func (rc *clipRasterCtx) storeMemo(key clipMaskCacheKey, mask *image.Alpha) {
-	if rc.memo == nil {
+func (rc *clipRasterCtx) reserveMask(rect image.Rectangle) (int, bool) {
+	if rc.budget == nil {
+		return 0, true
+	}
+	return rc.budget.reserve(rect.Dx(), rect.Dy(), 1)
+}
+
+func (rc *clipRasterCtx) releaseMask(bytes int) {
+	if rc.budget != nil && bytes > 0 {
+		rc.budget.release(bytes)
+	}
+}
+
+func (rc *clipRasterCtx) releaseAllMemo() {
+	if rc == nil || len(rc.memo) == 0 {
 		return
 	}
+	for k, entry := range rc.memo {
+		rc.releaseMask(entry.bytes)
+		delete(rc.memo, k)
+	}
+	rc.memoBytes = 0
+}
+
+func (rc *clipRasterCtx) storeMemo(key clipMaskCacheKey, mask *image.Alpha) {
+	rc.storeMemoOwned(key, mask, 0)
+}
+
+func (rc *clipRasterCtx) storeMemoOwned(key clipMaskCacheKey, mask *image.Alpha, ownedBytes int) bool {
+	if rc.memo == nil {
+		return false
+	}
 	if _, exists := rc.memo[key]; exists {
-		return
+		return false
 	}
 	if mask != nil {
 		maskBytes := len(mask.Pix)
 		if rc.maxMemoBytes <= 0 || maskBytes > rc.maxMemoBytes-rc.memoBytes {
-			return
+			return false
 		}
 		rc.memoBytes += maskBytes
 	}
-	rc.memo[key] = clipMaskMemoEntry{mask: mask}
+	rc.memo[key] = clipMaskMemoEntry{mask: mask, bytes: ownedBytes}
+	return true
 }
 
 func (rc *clipRasterCtx) consumeStep() bool {
@@ -2314,54 +2409,49 @@ func cloneAlphaMask(src *image.Alpha) *image.Alpha {
 	return dst
 }
 
-func renderClippedNode(dst *image.Alpha, n *renderNode, viewMat matrix, effOpacity float64, clipCtx **clipRasterCtx) {
-	if *clipCtx == nil {
-		*clipCtx = newClipRasterCtx(defaultMaxClipRasterSteps)
-	}
-	clipMask := (*clipCtx).renderClipMask(n.clip, viewMat, dst.Rect)
-	if clipMask == nil {
+func renderClippedNode(dst *image.Alpha, n *renderNode, viewMat matrix, effOpacity float64, tc *templateRenderCtx) {
+	sub := nodeTransformedBounds(n, viewMat, dst.Rect)
+	if sub.Empty() {
 		return
 	}
-	tmp := image.NewAlpha(dst.Rect)
+	tmp, bytes, ok := tc.allocOffscreen(sub)
+	if !ok {
+		return
+	}
+	if tc.clipCtx == nil {
+		tc.clipCtx = newClipRasterCtxWithBudget(defaultMaxClipRasterSteps, defaultMaxClipMemoBytes, &tc.budget)
+	}
+	clipMask, clipOwned, _ := tc.clipCtx.renderClipMaskOwned(n.clip, viewMat, sub)
+	if clipMask == nil {
+		tc.freeOffscreen(bytes)
+		return
+	}
 	if n.leaf != nil {
 		renderLeafTemplate(tmp, n.leaf, viewMat, 1.0)
 	} else {
 		for _, c := range n.children {
-			renderGroupTemplate(tmp, c, viewMat, 1.0, clipCtx)
+			renderGroupTemplate(tmp, c, viewMat, 1.0, tc)
 		}
 	}
 	intersectAlphaMasks(tmp, clipMask)
-	blendAlphaMask(dst, tmp, effOpacity)
+	tc.clipCtx.releaseMask(clipOwned)
+	blendAlphaMask(subAlpha(dst, sub), tmp, effOpacity)
+	tc.freeOffscreen(bytes)
 }
 
 // renderClipMask evaluates clip into an immutable coverage mask over rect under
 // viewMat, memoizing shared compiledClip DAG nodes and enforcing rc.maxSteps.
 // Callers must treat the returned *image.Alpha as read-only.
 func (rc *clipRasterCtx) renderClipMask(clip *compiledClip, viewMat matrix, rect image.Rectangle) *image.Alpha {
-	if clip.isEmpty() || rc.budgetExhausted || !matrixFinite(viewMat) {
-		return nil
-	}
-	if !rc.consumeStep() {
-		return nil
-	}
-	var key clipMaskCacheKey
-	if clip.shared {
-		key = clipMaskCacheKey{
-			clip:    clip,
-			viewMat: canonicalMatrix(viewMat),
-			rect:    rect,
-		}
-		if cached, ok := rc.memo[key]; ok {
-			return cached.mask
-		}
-	}
+	mask, _, _ := rc.renderClipMaskOwned(clip, viewMat, rect)
+	return mask
+}
 
-	var mask *image.Alpha
-	var singleReadOnly *image.Alpha
-
+func (rc *clipRasterCtx) renderClipShapes(clip *compiledClip, viewMat matrix, rect image.Rectangle) (mask *image.Alpha, ownedBytes int, stopped bool) {
 	for i := range clip.shapes {
 		if !rc.consumeStep() {
-			return nil
+			rc.releaseMask(ownedBytes)
+			return nil, 0, true
 		}
 		cs := &clip.shapes[i]
 		m := viewMat.mul(cs.mat)
@@ -2378,66 +2468,137 @@ func (rc *clipRasterCtx) renderClipMask(clip *compiledClip, viewMat matrix, rect
 			continue
 		}
 		if mask == nil {
+			b, ok := rc.reserveMask(rect)
+			if !ok {
+				return nil, 0, true
+			}
 			mask = paint.Coverage(sh, rect)
-		} else {
-			paint.BlendCoverage(mask, sh, rect, 1.0)
+			if mask == nil {
+				rc.releaseMask(b)
+				continue
+			}
+			ownedBytes = b
+			continue
 		}
+		paint.BlendCoverage(mask, sh, rect, 1.0)
 	}
+	return mask, ownedBytes, false
+}
 
+func (rc *clipRasterCtx) renderClipGroups(
+	clip *compiledClip, viewMat matrix, rect image.Rectangle,
+	mask *image.Alpha, ownedBytes int,
+) (outMask *image.Alpha, outOwned int, singleRO *image.Alpha, singleOwned int, stopped bool) {
 	for _, grp := range clip.groups {
-		subMask := rc.renderClipMask(grp, viewMat, rect)
-		if rc.budgetExhausted {
-			return nil
+		subMask, subOwned, subStopped := rc.renderClipMaskOwned(grp, viewMat, rect)
+		if subStopped {
+			rc.releaseMask(subOwned)
+			rc.releaseMask(singleOwned)
+			rc.releaseMask(ownedBytes)
+			return nil, 0, nil, 0, true
 		}
 		if subMask == nil {
 			continue
 		}
-		if mask == nil && singleReadOnly == nil {
-			singleReadOnly = subMask
+		if mask == nil && singleRO == nil {
+			singleRO, singleOwned = subMask, subOwned
 			continue
 		}
 		if mask == nil {
-			mask = cloneAlphaMask(singleReadOnly)
-			singleReadOnly = nil
+			b, ok := rc.reserveMask(rect)
+			if !ok {
+				rc.releaseMask(subOwned)
+				rc.releaseMask(singleOwned)
+				return nil, 0, nil, 0, true
+			}
+			mask = cloneAlphaMask(singleRO)
+			ownedBytes = b
+			rc.releaseMask(singleOwned)
+			singleRO, singleOwned = nil, 0
 		}
 		blendAlphaMask(mask, subMask, 1.0)
+		rc.releaseMask(subOwned)
+	}
+	return mask, ownedBytes, singleRO, singleOwned, false
+}
+
+// renderClipMaskOwned evaluates clip while accounting transient and memoized
+// masks against rc.budget. ownedBytes is non-zero when the caller must release
+// the returned mask back to rc.budget after use.
+func (rc *clipRasterCtx) renderClipMaskOwned(clip *compiledClip, viewMat matrix, rect image.Rectangle) (*image.Alpha, int, bool) {
+	if clip.isEmpty() || rc.budgetExhausted || !matrixFinite(viewMat) {
+		return nil, 0, rc.budgetExhausted
+	}
+	if !rc.consumeStep() {
+		return nil, 0, true
+	}
+	var key clipMaskCacheKey
+	if clip.shared {
+		key = clipMaskCacheKey{
+			clip:    clip,
+			viewMat: canonicalMatrix(viewMat),
+			rect:    rect,
+		}
+		if cached, ok := rc.memo[key]; ok {
+			return cached.mask, 0, false
+		}
+	}
+
+	mask, maskBytes, stopped := rc.renderClipShapes(clip, viewMat, rect)
+	if stopped {
+		return nil, 0, true
+	}
+	mask, maskBytes, singleRO, singleOwned, stopped := rc.renderClipGroups(clip, viewMat, rect, mask, maskBytes)
+	if stopped {
+		return nil, 0, true
 	}
 
 	var result *image.Alpha
-	if mask != nil {
-		result = mask
-	} else if singleReadOnly != nil {
-		if clip.parent != nil {
-			mask = cloneAlphaMask(singleReadOnly)
-			result = mask
+	var resultOwned int
+	switch {
+	case mask != nil:
+		result, resultOwned = mask, maskBytes
+	case singleRO != nil && clip.parent != nil:
+		if singleOwned > 0 {
+			result, resultOwned = singleRO, singleOwned
 		} else {
-			result = singleReadOnly
+			b, ok := rc.reserveMask(rect)
+			if !ok {
+				return nil, 0, true
+			}
+			result, resultOwned = cloneAlphaMask(singleRO), b
 		}
-	} else {
+	case singleRO != nil:
+		result, resultOwned = singleRO, singleOwned
+	default:
 		if clip.shared {
-			rc.storeMemo(key, nil)
+			rc.storeMemoOwned(key, nil, 0)
 		}
-		return nil
+		return nil, 0, false
 	}
 
 	if clip.parent != nil {
-		parentMask := rc.renderClipMask(clip.parent, viewMat, rect)
-		if rc.budgetExhausted {
-			return nil
+		parentMask, parentOwned, parentStopped := rc.renderClipMaskOwned(clip.parent, viewMat, rect)
+		if parentStopped {
+			rc.releaseMask(parentOwned)
+			rc.releaseMask(resultOwned)
+			return nil, 0, true
 		}
 		if parentMask == nil {
+			rc.releaseMask(resultOwned)
 			if clip.shared {
-				rc.storeMemo(key, nil)
+				rc.storeMemoOwned(key, nil, 0)
 			}
-			return nil
+			return nil, 0, false
 		}
 		intersectAlphaMasks(result, parentMask)
+		rc.releaseMask(parentOwned)
 	}
 
-	if clip.shared {
-		rc.storeMemo(key, result)
+	if clip.shared && rc.storeMemoOwned(key, result, resultOwned) {
+		return result, 0, false
 	}
-	return result
+	return result, resultOwned, false
 }
 
 func intersectAlphaMasks(dst, clip *image.Alpha) {

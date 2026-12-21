@@ -32,9 +32,7 @@ type menuBarFocus struct {
 
 func (b *builder) buildMenuBar(parent *node, owner View, ts textStyle, disabled bool) *node {
 	w := b.w
-	if e := w.views[owner]; e != nil {
-		e.windowDeps |= viewDepMenuBar
-	}
+	w.saveViewWindowDep(w.views[owner], viewDepMenuBar)
 	if b.skipDeps != nil {
 		*b.skipDeps |= skipDepMenuBar
 	}

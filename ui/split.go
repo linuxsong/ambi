@@ -412,14 +412,14 @@ func (p *splitPane) layoutStyle(s *Style, vertical bool, growScale float64) {
 // rejected an adjustment and its actual geometry stayed the same.
 func (p *splitPane) observeSize(d *DivElement, st *splitState, vertical bool) {
 	id, published := p.id, p.last.pixels
-	d.onSizeChange = &sizeObserver{
+	d.setSizeObserver(&sizeObserver{
 		differs: func(size Size) bool { return splitAxis(size, vertical) != published },
 		report: func(_ *Cx, size Size) {
 			m := st.panes[id]
 			m.size = size
 			st.panes[id] = m
 		},
-	}
+	})
 }
 
 type splitHandle struct {

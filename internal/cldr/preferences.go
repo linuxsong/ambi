@@ -53,7 +53,7 @@ func findTerritory(tag string) (territoryPreference, bool) {
 }
 
 func formatTerritory(regionalFormat string) (language, region string) {
-	language, suffix, _ := strings.Cut(strings.ToLower(regionalFormat), "-")
+	language, suffix, _ := strings.Cut(normalizeTag(regionalFormat), "-")
 	part, suffix, _ := strings.Cut(suffix, "-")
 	likely := language
 	if len(part) == 4 && between(part, 'a', 'z') {

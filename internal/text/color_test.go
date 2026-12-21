@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/go-text/typesetting/font"
 	"golang.org/x/image/font/gofont/goregular"
 )
 
@@ -60,12 +61,10 @@ func TestDecodePNGFailures(t *testing.T) {
 	}
 }
 
-func TestSBIXShapeAndColorGlyphUseSameStrike(t *testing.T) {
-	// Place the same 24px bitmap at x=-4 in two strikes. Its ink spans
-	// twice as many ems in the smaller strike.
+func buildTestSBIXFont(t *testing.T) ([]byte, uint32, string) {
+	t.Helper()
 	const gid = 36
 	const sun = '☀' // Color faces are skipped for non-emoji text.
-	const sample = string(sun)
 	tabs := unpackSFNTTables(t, goregular.TTF)
 	tabs["name"] = buildNameTable("BitmapTest", "BitmapTest", "Regular")
 	tabs["cmap"] = buildFormat4CmapNoSpace(sun, gid)
@@ -94,9 +93,16 @@ func TestSBIXShapeAndColorGlyphUseSameStrike(t *testing.T) {
 		sbix = append(sbix, strike...)
 	}
 	tabs["sbix"] = sbix
+	return buildTestSFNT(tabs), gid, string(sun)
+}
+
+func TestSBIXShapeAndColorGlyphUseSameStrike(t *testing.T) {
+	// Place the same 24px bitmap at x=-4 in two strikes. Its ink spans
+	// twice as many ems in the smaller strike.
+	fontBytes, gid, sample := buildTestSBIXFont(t)
 	fs := newGoFS(t)
 	defer fs.Close()
-	if _, err := fs.RegisterFont(buildTestSFNT(tabs)); err != nil {
+	if _, err := fs.RegisterFont(fontBytes); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ size, strike float32 }{{16, 16}, {16.25, 32}, {12.5, 16}} {
@@ -176,4 +182,61 @@ func TestColorEmoji(t *testing.T) {
 		t.Fatal("outline glyph reported as color")
 	}
 	t.Logf("emoji %+v image %v", cg, cg.Image.Bounds())
+}
+
+func TestColorGlyphNonFiniteAndBounds(t *testing.T) {
+	fontBytes, gid, sample := buildTestSBIXFont(t)
+	fs := newGoFS(t)
+	defer fs.Close()
+	if _, err := fs.RegisterFont(fontBytes); err != nil {
+		t.Fatal(err)
+	}
+	p := fs.LayoutRuns(sample, []Run{{End: len(sample), Size: 16}}, Style{Family: "BitmapTest", Size: 16}, LayoutOptions{})
+	face := p.Lines[0].Glyphs[0].Face
+	if fs.ColorFormat(face) != ColorBitmap || p.Lines[0].Glyphs[0].ID != gid {
+		t.Fatalf("expected ColorBitmap face for glyph %d, got face=%d format=%v id=%d",
+			gid, face, fs.ColorFormat(face), p.Lines[0].Glyphs[0].ID)
+	}
+	if cg, ok := fs.ColorGlyph(face, gid, 16); !ok || cg.Image == nil {
+		t.Fatalf("ColorGlyph failed for valid ColorBitmap size 16: ok=%v img=%v", ok, cg.Image)
+	}
+	for _, bad := range []float32{
+		0, -1, float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1)), maxFontSize + 1,
+	} {
+		if _, ok := fs.ColorGlyph(face, gid, bad); ok {
+			t.Fatalf("ColorGlyph accepted invalid size %v", bad)
+		}
+	}
+
+	validExt := font.GlyphExtents{XBearing: 0, YBearing: 800, Width: 800, Height: -800}
+	if _, _, _, w, h, ok := ctColorGlyphBounds(validExt, 1000, 64); !ok || w <= 0 || h <= 0 {
+		t.Fatalf("valid bounds rejected: w=%d h=%d ok=%v", w, h, ok)
+	}
+	nan := float32(math.NaN())
+	inf := float32(math.Inf(1))
+	for _, tc := range []struct {
+		name string
+		ext  font.GlyphExtents
+		upem float64
+		ppem uint16
+	}{
+		{"zero-ppem", validExt, 1000, 0},
+		{"zero-upem", validExt, 0, 64},
+		{"nan-upem", validExt, math.NaN(), 64},
+		{"inf-upem", validExt, math.Inf(1), 64},
+		{"nan-xbearing", font.GlyphExtents{XBearing: nan, YBearing: 800, Width: 800, Height: -800}, 1000, 64},
+		{"inf-width", font.GlyphExtents{XBearing: 0, YBearing: 800, Width: inf, Height: -800}, 1000, 64},
+		{"zero-width", font.GlyphExtents{XBearing: 0, YBearing: 800, Width: 0, Height: -800}, 1000, 64},
+		{"negative-width", font.GlyphExtents{XBearing: 0, YBearing: 800, Width: -800, Height: -800}, 1000, 64},
+		{"positive-height", font.GlyphExtents{XBearing: 0, YBearing: 800, Width: 800, Height: 800}, 1000, 64},
+		{"huge-coord-overflow", font.GlyphExtents{XBearing: 1e30, YBearing: 800, Width: 800, Height: -800}, 1000, 64},
+		{"exceeds-max-mask", font.GlyphExtents{XBearing: 0, YBearing: 5000, Width: 5000, Height: -5000}, 1000, 1000},
+		{"exceeds-pixel-budget", font.GlyphExtents{XBearing: 0, YBearing: 2100, Width: 2100, Height: -2100}, 1000, 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, _, _, _, ok := ctColorGlyphBounds(tc.ext, tc.upem, tc.ppem); ok {
+				t.Fatalf("ctColorGlyphBounds accepted invalid case %+v", tc)
+			}
+		})
+	}
 }

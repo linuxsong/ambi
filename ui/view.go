@@ -12,7 +12,8 @@ import (
 // element tree; Render is called again only after the view is invalidated
 // (an event handler ran, Notify / Handle.Update was called, the
 // window size or title bar area changed after its output read Cx.WindowSize
-// or Cx.TitleBarArea, or the window scale changed after it read Cx.MeasureText).
+// or Cx.TitleBarArea, or the window scale changed after it read Cx.WindowScale
+// or Cx.MeasureText).
 // Embedding Observed opts out of automatic invalidation after handlers.
 type View interface {
 	// Render returns a fresh element tree describing the view's current
@@ -37,12 +38,12 @@ type Cx struct {
 	// context (scoped is set then); see ID.
 	scope  string
 	scoped bool
-	// trackDeps makes WindowSize and MeasureText dependencies of the view's
+	// trackDeps makes WindowSize, WindowScale, and MeasureText dependencies of the view's
 	// output (set for Render and component Build).
 	trackDeps      bool
 	direction      LayoutDirection
 	readDirection  bool
-	readTheme      bool
+	readFlags      viewReadFlags
 	th             *Theme
 	valuePhase     valueReadPhase
 	valueComponent Element // the pointer component whose Build owns the reads
@@ -84,7 +85,7 @@ func (cx *Cx) Theme() *Theme {
 		return nil
 	}
 	if cx.trackDeps {
-		cx.readTheme = true
+		cx.readFlags |= viewReadTheme
 	}
 	if !cx.w.rechecking {
 		if b := cx.w.activeBuilder; b != nil && b.f != nil && b.f.work && b.skipThemeDeps != nil {
@@ -128,12 +129,28 @@ func (cx *Cx) WindowSize() Size {
 		return Size{}
 	}
 	if cx.trackDeps {
-		if e := w.views[cx.view]; e != nil {
-			e.windowDeps |= viewDepWindowSize
-		}
+		w.saveViewWindowDep(w.views[cx.view], viewDepWindowSize)
 	}
 	cx.recordSkipDep(skipDepWindowSize)
 	return w.windowLogicalSize()
+}
+
+// WindowScale returns the enclosing window's current physical-to-logical scale
+// factor and records a window-scale dependency so the reading View, Component,
+// Memo, or Observed recomputes when the window's scale changes (for example
+// when moving across monitors). Handlers and other callbacks read the current
+// scale without subscribing. Returns 1 when unavailable, closed, or on an
+// application-level context without a window.
+func (cx *Cx) WindowScale() float32 {
+	if cx == nil || cx.w == nil || cx.w.detached || cx.w.closed {
+		return 1
+	}
+	w := cx.w
+	if cx.trackDeps {
+		w.saveViewWindowDep(w.views[cx.view], viewDepWindowScale)
+	}
+	cx.recordSkipDep(skipDepWindowScale)
+	return windowScaleValue(w.scale)
 }
 
 // MeasureText returns the size a Text element styled by st needs to show s
@@ -149,16 +166,7 @@ func (cx *Cx) WindowSize() Size {
 // context without a window measures at scale 1.
 func (cx *Cx) MeasureText(s string, st TextStyle) Size {
 	w := cx.w
-	scale := float32(1)
-	if !w.detached && w.scale > 0 {
-		scale = w.scale
-		if cx.trackDeps {
-			if e := w.views[cx.view]; e != nil {
-				e.windowDeps |= viewDepWindowScale
-			}
-		}
-		cx.recordSkipDep(skipDepWindowScale)
-	}
+	scale := cx.WindowScale()
 	th := cx.Theme()
 	var fallback familyID
 	if th != nil {
@@ -208,6 +216,9 @@ func (cx *Cx) Focus(id string) {
 func (cx *Cx) ID(id string) string {
 	if cx.scoped {
 		return joinID(cx.scope, id)
+	}
+	if cx.trackDeps {
+		cx.readFlags |= viewReadScope
 	}
 	if e := cx.w.views[cx.view]; e != nil {
 		return joinID(e.scope, id)

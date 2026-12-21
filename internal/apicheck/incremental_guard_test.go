@@ -49,6 +49,7 @@ var incrementalNotifyWrites = map[string]struct {
 	"incremental_notify.go:setTooltip:windowRuntime.tooltip":         {1, "Setter: notifies the old and new tooltip owner."},
 	"incremental_notify.go:markStale:viewBuildCache.stale":           {1, "The notification itself."},
 	"incremental_notify.go:dirtyView:viewEntry.dirty":                {1, "Setter: marks the view's build stale."},
+	"frame_tx.go:restoreCandidateViews:viewEntry.dirty":              {1, "Restores pre-candidate view truth after a failed full build without notifying."},
 	"incremental_notify.go:dropViewBuild:viewEntry.build":            {1, "Marks the dropped build stale first."},
 	"incremental_notify.go:clearViewBuild:viewEntry.build":           {1, "Clears regenerable build cache references after a failed frame without marking the view dirty."},
 	"incremental_notify.go:addInner:viewBuildCache.inner":            {1, "The notification itself: a build within is not current."},

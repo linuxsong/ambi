@@ -219,9 +219,8 @@ type App struct {
 	modalWindows           int  // open, visible, non-closing modal windows (O(1) fast path)
 	ownedModalFilePanels   int  // active native file panels bound to a Parent window
 	unownedModalFilePanels int  // active native file panels without a Parent window
-	syncingModal           bool // reentrancy guard for syncModalState
-	syncModalAgain         bool
-	pendingPlatformHides   []pendingHideWindow
+	syncingModal           bool // pure-memory Phase A guard for syncModalState
+	modalSync              appModalSyncState
 	closingUtilities       bool // reentrancy guard for closeRemainingUtilityWindows
 	onTrayAvailable        func(bool)
 	trayUnavailable        bool
@@ -575,7 +574,7 @@ func (a *App) OpenWindow(opts WindowOptions, root View) *Window {
 		if active := a.activeRuntime(); w.modality == WindowModalityWindow && active != nil && active.trayPanel != nil {
 			return w.handle
 		}
-		a.activateRuntime(w)
+		a.activateHeadlessRuntime(w)
 	}
 	return w.handle
 }
@@ -1116,8 +1115,12 @@ func (a *App) reportError(err error) {
 func (a *App) Post(fn func()) { a.post(fn) }
 
 func (a *App) post(fn func()) {
+	a.tryPost(fn)
+}
+
+func (a *App) tryPost(fn func()) bool {
 	if fn == nil {
-		return
+		return false
 	}
 	if idleProbeEnabled {
 		idleProbeRecordPostWakeup()
@@ -1127,16 +1130,17 @@ func (a *App) post(fn func()) {
 			defer a.leaveUIThread(a.enterUIThread())
 			fn()
 		})
-		return
+		return true
 	}
 	a.mu.Lock()
 	if a.pumpClosed {
 		a.mu.Unlock()
-		return
+		return false
 	}
 	a.queue = append(a.queue, fn)
 	a.mu.Unlock()
 	a.wakePump()
+	return true
 }
 
 func (a *App) wakePump() {

@@ -20,6 +20,7 @@ package text
 import (
 	"encoding/binary"
 	"math"
+	"os"
 	"strings"
 	"sync"
 	"unicode"
@@ -248,8 +249,8 @@ type Line struct {
 	// not counted (CSS behavior); without Wrap every character counts.
 	Width float32
 	// InkLeft/InkRight bound the glyph masks horizontally relative to the
-	// line origin, padded by 0.5px on each side (1.5px for DirectWrite
-	// grid-fitted faces on Windows) to allow the renderer to move glyph
+	// line origin, padded by 0.5px on each side (1.5px for DirectWrite or
+	// FreeType grid-fitted faces) to allow the renderer to move glyph
 	// origins: masks drawn at whole-pixel origins stay inside, and with
 	// quarter-pixel phases (scene.SnapGlyphX) every mask pixel center stays
 	// at least 1/8 px inside. Both are 0 for lines without ink.
@@ -388,7 +389,14 @@ const (
 	shapeCacheMaxEntry   = 32 << 20 // skip global cache for giant inputs
 	cacheKeepFrames      = 4
 	maxFontSize          = 4096 // px; larger sizes are clamped
+	textEngineEnv        = "AMBI_TEXT_ENGINE"
 )
+
+// textEngineDisabledByEnv reports whether AMBI_TEXT_ENGINE forces the pure-Go
+// text engine fallback across macOS, Linux, and Windows.
+func textEngineDisabledByEnv() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv(textEngineEnv)), "gotext")
+}
 
 // FontSystem owns the font faces and the shaping/layout caches. It is safe
 // for concurrent use; shaping and layout are serialized by one mutex because
@@ -451,6 +459,10 @@ type FontSystem struct {
 	directWrite bool
 	// dwFallback lazily caches DirectWrite per-character fallback state (under mu).
 	dwFallback *dwFallbackState
+	// freeType loads system disk font faces through libfreetype.so.6 on LP64 Linux.
+	freeType bool
+	// ftLib lazily owns FontSystem's private FreeType library (under mu).
+	ftLib *ftLibrary
 
 	shapes  *lru[shapeKey, *shaped]
 	layouts *lru[layoutKey, *Paragraph]
@@ -486,6 +498,7 @@ func NewFontSystem(opts Options) (*FontSystem, error) {
 		}
 		fs.coreText = coreTextAvailable()
 		fs.directWrite = dwriteAvailable()
+		fs.freeType = freeTypeAvailable()
 		fs.discoverSystem()
 	}
 	fs.sansI = fs.italicOr(fs.sansI, fs.sans)
@@ -523,11 +536,16 @@ func closeFaceRec(r *faceRec) {
 		r.dw.close()
 		r.dw = nil
 	}
+	if r.ft != nil {
+		r.ft.close()
+		r.ft = nil
+	}
 }
 
 // Close releases system resources owned by fs (such as CoreText font
-// handles on macOS and DirectWrite font faces on Windows). Calling Close more
-// than once is safe; fs must not be used after Close.
+// handles on macOS, DirectWrite font faces on Windows, and the private
+// FreeType library on Linux). Calling Close more than once is safe; fs must
+// not be used after Close.
 func (fs *FontSystem) Close() {
 	if fs == nil {
 		return
@@ -561,6 +579,10 @@ func (fs *FontSystem) Close() {
 	if fs.dwFallback != nil {
 		fs.dwFallback.close()
 		fs.dwFallback = nil
+	}
+	if fs.ftLib != nil {
+		fs.ftLib.close()
+		fs.ftLib = nil
 	}
 	fs.faces = nil
 	fs.recs = nil

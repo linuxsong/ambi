@@ -270,8 +270,10 @@ func (w *windowRuntime) keyRecorder() *node {
 // it also delivers keys it would otherwise handle itself (macOS menu
 // shortcuts).
 func (w *windowRuntime) syncKeyCapture() {
-	if on := !w.isModalBlocked() && w.keyRecorder() != nil; on != w.keyCapture {
+	on := !w.isModalBlocked() && w.keyRecorder() != nil
+	if on != w.keyCapture || (!on && w.modalGates&modalGateClearKeyCap != 0) {
 		w.keyCapture = on
+		w.modalGates &^= modalGateClearKeyCap
 		w.plat.SetKeyCapture(on)
 	}
 }

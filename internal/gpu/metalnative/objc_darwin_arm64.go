@@ -110,6 +110,10 @@ type (
 		_                       structs.HostLayout
 		Red, Green, Blue, Alpha float64
 	}
+	cgSize struct {
+		_             structs.HostLayout
+		Width, Height float64
+	}
 	// metalABIScratch groups pure-value C ABI structs allocated once on the C
 	// heap per Device so FFI calls pass C-heap uintptr offsets without ever
 	// converting Go-managed pointers into uintptr across purego.SyscallN.
@@ -142,24 +146,30 @@ type mtlRuntime struct {
 	symBlockRelease                 uintptr
 	symMalloc                       uintptr
 	symFree                         uintptr
+	pthreadMainNP                   func() int32
 	blockStackISA                   uintptr
 	completionInvoke                uintptr
+	presentCompletionInvoke         uintptr
 	completionDescPtr               uintptr
 
-	// Floating-point HFA arguments (MTLClearColor = 4x float64) require
-	// RegisterFunc because purego.SyscallN cannot split integer and float regs.
+	// Floating-point HFA arguments/returns (MTLClearColor = 4x float64,
+	// CGSize = 2x float64) require RegisterFunc because purego.SyscallN cannot
+	// split integer and float registers.
 	msgVoidClearColor func(obj, sel uintptr, c mtlClearColor)
+	msgVoidCGSize     func(obj, sel uintptr, size cgSize)
+	msgCGSize         func(obj, sel uintptr) cgSize
 
 	// Optional white-box test hook invoked on render encoder state bindings.
 	traceMsgSend func(sel uintptr)
 
 	clsNSString, clsMTLTextureDescriptor, clsMTLSamplerDescriptor          uintptr
 	clsMTLVertexDescriptor, clsMTLRenderPipelineDesc, clsMTLRenderPassDesc uintptr
+	clsCAMetalLayer, clsCATransaction                                      uintptr
 
-	selAlloc, selInit, selRetain, selRelease, selRespondsToSelector          uintptr
-	selCount, selObjectAtIndex, selObjectAtSubscript                         uintptr
-	selInitWithBytesLenEnc, selLengthOfBytesUsingEnc, selGetCStringMaxLenEnc uintptr
-	selLocalizedDescription, selCode                                         uintptr
+	selAlloc, selInit, selRetain, selRelease, selRespondsToSelector, selIsKindOfClass uintptr
+	selCount, selObjectAtIndex, selObjectAtSubscript                                  uintptr
+	selInitWithBytesLenEnc, selLengthOfBytesUsingEnc, selGetCStringMaxLenEnc          uintptr
+	selLocalizedDescription, selCode                                                  uintptr
 
 	selName, selRegistryID, selHasUnifiedMemory, selIsHeadless, selSupportsFamily, selMaxBufferLength uintptr
 	selNewCommandQueue, selNewBufferWithLengthOptions, selNewTextureWithDescriptor                    uintptr
@@ -191,6 +201,14 @@ type mtlRuntime struct {
 	selSetVertexTextureAt, selSetFragmentTextureAt                                       uintptr
 	selSetVertexSamplerAt, selSetFragmentSamplerAt                                       uintptr
 	selDrawPrimitivesInstanced, selCopyFromTexToTex, selCopyFromTexToBuf, selEndEncoding uintptr
+
+	selBegin, selCurrentState, selSetDisableActions, selFlush             uintptr
+	selSetDevice, selSetDrawableSize, selSetMaximumDrawableCount          uintptr
+	selSetDisplaySyncEnabled, selSetFramebufferOnly, selSetOpaque         uintptr
+	selPresentsWithTransaction, selDelegate, selWindow, selOcclusionState uintptr
+	selNextDrawable, selTexture, selWidth, selHeight, selPixelFormat      uintptr
+	selPresentDrawable, selWaitUntilScheduled, selPresent                 uintptr
+	hasCurrentState                                                       bool
 }
 
 var (
@@ -221,6 +239,10 @@ func initMetalRuntime() {
 	libMetal, err := purego.Dlopen("/System/Library/Frameworks/Metal.framework/Metal", flags)
 	if err != nil {
 		mtlErr = fmt.Errorf("gpu: load Metal framework: %w", err)
+		return
+	}
+	if _, err := purego.Dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", flags); err != nil {
+		mtlErr = fmt.Errorf("gpu: load QuartzCore framework: %w", err)
 		return
 	}
 	libSystem, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", flags)
@@ -289,8 +311,16 @@ func initMetalRuntime() {
 		mtlErr = err
 		return
 	}
+	addr, derr := purego.Dlsym(libSystem, "pthread_main_np")
+	if derr != nil {
+		mtlErr = fmt.Errorf("gpu: lookup pthread_main_np: %w", derr)
+		return
+	}
+	purego.RegisterFunc(&mtlRT.pthreadMainNP, addr)
 
 	purego.RegisterFunc(&mtlRT.msgVoidClearColor, msgSendSym)
+	purego.RegisterFunc(&mtlRT.msgVoidCGSize, msgSendSym)
+	purego.RegisterFunc(&mtlRT.msgCGSize, msgSendSym)
 
 	for _, c := range []struct {
 		dst *uintptr
@@ -302,6 +332,8 @@ func initMetalRuntime() {
 		{&mtlRT.clsMTLVertexDescriptor, "MTLVertexDescriptor"},
 		{&mtlRT.clsMTLRenderPipelineDesc, "MTLRenderPipelineDescriptor"},
 		{&mtlRT.clsMTLRenderPassDesc, "MTLRenderPassDescriptor"},
+		{&mtlRT.clsCAMetalLayer, "CAMetalLayer"},
+		{&mtlRT.clsCATransaction, "CATransaction"},
 	} {
 		if *c.dst = mtlRT.objcGetClass(c.nm); *c.dst == 0 {
 			mtlErr = fmt.Errorf("gpu: ObjC class %s not found", c.nm)
@@ -318,6 +350,7 @@ func initMetalRuntime() {
 		{&mtlRT.selRetain, "retain"},
 		{&mtlRT.selRelease, "release"},
 		{&mtlRT.selRespondsToSelector, "respondsToSelector:"},
+		{&mtlRT.selIsKindOfClass, "isKindOfClass:"},
 		{&mtlRT.selCount, "count"},
 		{&mtlRT.selObjectAtIndex, "objectAtIndex:"},
 		{&mtlRT.selObjectAtSubscript, "objectAtIndexedSubscript:"},
@@ -395,9 +428,32 @@ func initMetalRuntime() {
 		{&mtlRT.selCopyFromTexToTex, "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"},
 		{&mtlRT.selCopyFromTexToBuf, "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"},
 		{&mtlRT.selEndEncoding, "endEncoding"},
+		{&mtlRT.selBegin, "begin"},
+		{&mtlRT.selCurrentState, "currentState"},
+		{&mtlRT.selSetDisableActions, "setDisableActions:"},
+		{&mtlRT.selFlush, "flush"},
+		{&mtlRT.selSetDevice, "setDevice:"},
+		{&mtlRT.selSetDrawableSize, "setDrawableSize:"},
+		{&mtlRT.selSetMaximumDrawableCount, "setMaximumDrawableCount:"},
+		{&mtlRT.selSetDisplaySyncEnabled, "setDisplaySyncEnabled:"},
+		{&mtlRT.selSetFramebufferOnly, "setFramebufferOnly:"},
+		{&mtlRT.selSetOpaque, "setOpaque:"},
+		{&mtlRT.selPresentsWithTransaction, "presentsWithTransaction"},
+		{&mtlRT.selDelegate, "delegate"},
+		{&mtlRT.selWindow, "window"},
+		{&mtlRT.selOcclusionState, "occlusionState"},
+		{&mtlRT.selNextDrawable, "nextDrawable"},
+		{&mtlRT.selTexture, "texture"},
+		{&mtlRT.selWidth, "width"},
+		{&mtlRT.selHeight, "height"},
+		{&mtlRT.selPixelFormat, "pixelFormat"},
+		{&mtlRT.selPresentDrawable, "presentDrawable:"},
+		{&mtlRT.selWaitUntilScheduled, "waitUntilScheduled"},
+		{&mtlRT.selPresent, "present"},
 	} {
 		*s.dst = mtlRT.selRegisterName(s.nm)
 	}
+	mtlRT.hasCurrentState = mtlRT.msgBoolPtr(mtlRT.clsCATransaction, mtlRT.selRespondsToSelector, mtlRT.selCurrentState)
 }
 
 // objcCaller holds a reusable argument buffer for purego.SyscallN calls.
@@ -610,6 +666,26 @@ func (rt *mtlRuntime) newRenderPipelineState(dev, rpd uintptr, outErr *uintptr) 
 
 func (rt *mtlRuntime) msgVoidWith(c *objcCaller, obj, sel uintptr) {
 	c.call2(rt.msgSend, obj, sel)
+}
+
+func (rt *mtlRuntime) msgVoid(obj, sel uintptr) {
+	c := acquireObjcCaller()
+	c.call2(rt.msgSend, obj, sel)
+	releaseObjcCaller(c)
+}
+
+func (rt *mtlRuntime) msgVoidBool(obj, sel uintptr, v bool) {
+	var b uintptr
+	if v {
+		b = 1
+	}
+	c := acquireObjcCaller()
+	c.call3(rt.msgSend, obj, sel, b)
+	releaseObjcCaller(c)
+}
+
+func (rt *mtlRuntime) isMainThread() bool {
+	return rt.pthreadMainNP != nil && rt.pthreadMainNP() != 0
 }
 
 func (rt *mtlRuntime) msgVoidU64With(c *objcCaller, obj, sel uintptr, a uint64) {
@@ -834,17 +910,18 @@ func initCompletionBlockTemplate(rt *mtlRuntime) error {
 	}
 	rt.completionDescPtr = uintptr(descMem)
 	rt.completionInvoke = purego.NewCallback(onCmdBufCompleted)
+	rt.presentCompletionInvoke = purego.NewCallback(onPresentCmdBufCompleted)
 	return nil
 }
 
-func (rt *mtlRuntime) attachCompletionHandlerWith(c *objcCaller, cb uintptr, s *abiScratchBlock, devID, epoch, seq uint64) bool {
-	if cb == 0 || s == nil || s.addr == 0 || rt.symBlockCopy == 0 || rt.symBlockRelease == 0 || rt.selAddCompletedHandler == 0 {
+func (rt *mtlRuntime) attachBlockHandlerWith(c *objcCaller, cb uintptr, s *abiScratchBlock, invoke uintptr, devID, epoch, seq uint64) bool {
+	if cb == 0 || s == nil || s.addr == 0 || invoke == 0 || rt.symBlockCopy == 0 || rt.symBlockRelease == 0 || rt.selAddCompletedHandler == 0 {
 		return false
 	}
 	s.ptr.completionBlock = completionBlockLiteral{
 		isa:        rt.blockStackISA,
 		flags:      objcBlockHasSignature | objcBlockHasExtendedLayout,
-		invoke:     rt.completionInvoke,
+		invoke:     invoke,
 		descriptor: rt.completionDescPtr,
 		devID:      devID,
 		epoch:      epoch,
@@ -857,6 +934,14 @@ func (rt *mtlRuntime) attachCompletionHandlerWith(c *objcCaller, cb uintptr, s *
 	c.call3(rt.msgSend, cb, rt.selAddCompletedHandler, copied)
 	c.call1(rt.symBlockRelease, copied)
 	return true
+}
+
+func (rt *mtlRuntime) attachCompletionHandlerWith(c *objcCaller, cb uintptr, s *abiScratchBlock, devID, epoch, seq uint64) bool {
+	return rt.attachBlockHandlerWith(c, cb, s, rt.completionInvoke, devID, epoch, seq)
+}
+
+func (rt *mtlRuntime) attachPresentHandlerWith(c *objcCaller, cb uintptr, s *abiScratchBlock, devID, epoch, seq uint64) bool {
+	return rt.attachBlockHandlerWith(c, cb, s, rt.presentCompletionInvoke, devID, epoch, seq)
 }
 
 func (rt *mtlRuntime) extractCmdBufferError(cb uintptr) (errCode int64, errDesc string) {

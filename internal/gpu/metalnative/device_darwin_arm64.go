@@ -14,7 +14,9 @@ import (
 )
 
 var (
+	_ webgpu.Device              = (*Device)(nil)
 	_ webgpu.RenderDevice        = (*Device)(nil)
+	_ webgpu.SurfaceDevice       = (*Device)(nil)
 	_ webgpu.SubmissionTracker   = (*Device)(nil)
 	_ webgpu.DeviceEpochProvider = (*Device)(nil)
 )
@@ -36,6 +38,8 @@ type bufferRes struct {
 
 type textureRes struct {
 	mtlTex        uintptr
+	drawable      uintptr     // retained CAMetalDrawable for acquired surface textures
+	surface       *surfaceRes // owning surface while drawable != 0
 	width, height uint32
 	format        webgpu.TextureFormat
 	bpp           uint64
@@ -402,8 +406,8 @@ var deviceRegistry = struct {
 	devices: make(map[uint64]*Device),
 }
 
-// Device implements webgpu.RenderDevice over Apple Metal using a configurable
-// bounded in-flight command submission ring without CGO.
+// Device implements webgpu.Device (RenderDevice and SurfaceDevice) over Apple
+// Metal using a bounded in-flight command submission ring without CGO.
 type Device struct {
 	mu     sync.Mutex
 	rt     *mtlRuntime
@@ -427,6 +431,7 @@ type Device struct {
 	nextSeq        uint64
 	lastSubSeq     atomic.Uint64
 	inFlight       inFlightRing
+	present        presentTracker
 	reading        *mappedReadNode
 	activeHandlers sync.WaitGroup
 	closeOnce      sync.Once
@@ -464,6 +469,7 @@ func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, scratch abiScratchBlo
 	}
 	d.ffi.scratch = scratch
 	d.inFlight.init(maxInFlight)
+	d.present.init(maxInFlight)
 	deviceRegistry.mu.Lock()
 	deviceRegistry.devices[id] = d
 	deviceRegistry.mu.Unlock()
@@ -610,6 +616,9 @@ func (d *Device) recordFault(stage webgpu.Stage, err error) {
 	d.inFlight.mu.Lock()
 	d.inFlight.cond.Broadcast()
 	d.inFlight.mu.Unlock()
+	d.present.mu.Lock()
+	d.present.cond.Broadcast()
+	d.present.mu.Unlock()
 	d.signalWakeup()
 }
 
@@ -647,18 +656,24 @@ func lookup[T any](d *Device, id uint64, op string) (T, bool) {
 	return res, true
 }
 
-func (d *Device) deferReleaseLocked(obj uintptr, seq uint64) {
+func (d *Device) deferOrTakeReleaseLocked(obj uintptr, seq uint64) uintptr {
 	if obj == 0 {
-		return
+		return 0
 	}
 	d.inFlight.mu.Lock()
 	if seq > d.inFlight.completedSeq && !d.inFlight.closed {
 		d.inFlight.deferred = append(d.inFlight.deferred, deferredObj{seq: seq, obj: obj})
 		d.inFlight.mu.Unlock()
-		return
+		return 0
 	}
 	d.inFlight.mu.Unlock()
-	d.rt.releaseWith(&d.ffi.caller, obj)
+	return obj
+}
+
+func (d *Device) deferReleaseLocked(obj uintptr, seq uint64) {
+	if imm := d.deferOrTakeReleaseLocked(obj, seq); imm != 0 {
+		d.rt.releaseWith(&d.ffi.caller, imm)
+	}
 }
 
 func (d *Device) flushDeferred(force bool) {
@@ -683,8 +698,16 @@ func (d *Device) releaseResourceLocked(v any) {
 			r.mtlBuf, r.contents = 0, nil
 		}
 	case *textureRes:
+		if r.surface != nil && r.surface.currentTex == r {
+			r.surface.currentTex = nil
+		}
 		d.deferReleaseLocked(r.mtlTex, r.lastSubmitSeq)
-		r.mtlTex = 0
+		d.deferReleaseLocked(r.drawable, r.lastSubmitSeq)
+		r.mtlTex, r.drawable, r.surface = 0, 0, nil
+	case *surfaceRes:
+		r.detachCurrentDrawableLocked(d).releaseWith(d.rt, &d.ffi.caller)
+		d.rt.releaseWith(&d.ffi.caller, r.layer)
+		r.layer = 0
 	case *textureViewRes:
 		var seq uint64
 		if r.tex != nil {
@@ -1010,6 +1033,7 @@ func (d *Device) WaitIdle() {
 		return
 	}
 	d.drainInFlight(false)
+	d.drainPresent(false)
 }
 
 func (d *Device) Close() {
@@ -1027,6 +1051,7 @@ func (d *Device) Close() {
 	d.closeOnce.Do(func() { close(d.closeCh) })
 	d.signalWakeup()
 	d.drainInFlight(true)
+	d.drainPresent(true)
 	unregisterDevice(d.id)
 	d.activeHandlers.Wait()
 

@@ -292,8 +292,8 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 			if b, ok := glyphInkBox(rec, g.Glyph, size); ok {
 				x := x0 + int64(sg.xoff)
 				inkPad := int64(32)
-				if rec.dw != nil {
-					// DirectWrite grid fitting can expand masks up to 1 px past
+				if rec.dw != nil || rec.ft != nil {
+					// Grid-fitted native rasterizers can expand masks up to 1 px past
 					// unhinted design bounds in addition to subpixel phase shift.
 					inkPad = 96
 				}

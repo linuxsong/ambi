@@ -222,10 +222,6 @@ func (d *Device) CreatePipelineLayout(l webgpu.PipelineLayoutDescriptor) webgpu.
 	return webgpu.PipelineLayout(handle)
 }
 
-func (d *Device) BindGroupLayout(p webgpu.RenderPipeline, index uint32) webgpu.BindGroupLayout {
-	return webgpu.BindGroupLayout(d.fn.pipelineGetBindGroupLay(uintptr(p), index))
-}
-
 func (d *Device) CreateBindGroup(g webgpu.BindGroupDescriptor) webgpu.BindGroup {
 	if g.EntryCount > uint32(len(g.Entries)) {
 		return 0

@@ -1,11 +1,11 @@
 package ui
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"testing"
 	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -20,6 +20,14 @@ const (
 // policy branch while keeping all other go test invocations non-blocking.
 var allowFatalDialogInTests bool
 
+// runningUnderGoTest reports whether the process is a go test binary without
+// importing testing in production code. Go's generated testmain registers
+// test.v via testing.Init before TestMain runs, including for external packages
+// and custom binary names built with go test -c.
+func runningUnderGoTest() bool {
+	return flag.CommandLine != nil && flag.Lookup("test.v") != nil
+}
+
 func fatalDialogBlockedByEnvOrTest() bool {
 	if os.Getenv(gpuErrorDialogEnv) == "0" {
 		return true
@@ -27,7 +35,7 @@ func fatalDialogBlockedByEnvOrTest() bool {
 	if os.Getenv("AMBI_AGENT") != "" {
 		return true
 	}
-	if testing.Testing() && !allowFatalDialogInTests {
+	if runningUnderGoTest() && !allowFatalDialogInTests {
 		return true
 	}
 	return false

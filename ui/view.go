@@ -12,7 +12,8 @@ import (
 // element tree; Render is called again only after the view is invalidated
 // (an event handler ran, Notify / Handle.Update was called, the
 // window size or title bar area changed after its output read Cx.WindowSize
-// or Cx.TitleBarArea, or the window scale changed after it read Cx.MeasureText).
+// or Cx.TitleBarArea, or the window scale changed after it read Cx.WindowScale
+// or Cx.MeasureText).
 // Embedding Observed opts out of automatic invalidation after handlers.
 type View interface {
 	// Render returns a fresh element tree describing the view's current
@@ -37,7 +38,7 @@ type Cx struct {
 	// context (scoped is set then); see ID.
 	scope  string
 	scoped bool
-	// trackDeps makes WindowSize and MeasureText dependencies of the view's
+	// trackDeps makes WindowSize, WindowScale, and MeasureText dependencies of the view's
 	// output (set for Render and component Build).
 	trackDeps      bool
 	direction      LayoutDirection
@@ -134,6 +135,24 @@ func (cx *Cx) WindowSize() Size {
 	return w.windowLogicalSize()
 }
 
+// WindowScale returns the enclosing window's current physical-to-logical scale
+// factor and records a window-scale dependency so the reading View, Component,
+// Memo, or Observed recomputes when the window's scale changes (for example
+// when moving across monitors). Handlers and other callbacks read the current
+// scale without subscribing. Returns 1 when unavailable, closed, or on an
+// application-level context without a window.
+func (cx *Cx) WindowScale() float32 {
+	if cx == nil || cx.w == nil || cx.w.detached || cx.w.closed {
+		return 1
+	}
+	w := cx.w
+	if cx.trackDeps {
+		w.saveViewWindowDep(w.views[cx.view], viewDepWindowScale)
+	}
+	cx.recordSkipDep(skipDepWindowScale)
+	return windowScaleValue(w.scale)
+}
+
 // MeasureText returns the size a Text element styled by st needs to show s
 // without wrapping, in logical pixels: a Div of that size holding Text(s)
 // with the same font fits it on the same lines ("\n" starts another line).
@@ -147,14 +166,7 @@ func (cx *Cx) WindowSize() Size {
 // context without a window measures at scale 1.
 func (cx *Cx) MeasureText(s string, st TextStyle) Size {
 	w := cx.w
-	scale := float32(1)
-	if !w.detached && w.scale > 0 {
-		scale = w.scale
-		if cx.trackDeps {
-			w.saveViewWindowDep(w.views[cx.view], viewDepWindowScale)
-		}
-		cx.recordSkipDep(skipDepWindowScale)
-	}
+	scale := cx.WindowScale()
 	th := cx.Theme()
 	var fallback familyID
 	if th != nil {

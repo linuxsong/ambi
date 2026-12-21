@@ -381,7 +381,7 @@ func (w *window) axTextSelected(id string) {
 	if !w.ax.active {
 		return
 	}
-	if info := w.ax.nodes[axKey{id: id}]; info != nil && info.text {
+	if info := w.ax.nodes[axKey{id: id}]; info != nil && info.classKind.hasText() {
 		nsAccessibilityPostNotification(info.el, nsString("AXSelectedTextChanged"))
 	}
 }

@@ -12,11 +12,28 @@ package ui
 // Building again is bounded: if sizes keep changing, the frame is shown and
 // fn is called after it, so the change shows in the next frame.
 func (d *DivElement) OnSizeChange(fn func(cx *Cx, size Size)) *DivElement {
-	d.onSizeChange = nil
-	if fn != nil {
-		d.onSizeChange = &sizeObserver{report: fn}
+	if fn == nil {
+		d.setSizeObserver(nil)
+		return d
 	}
+	d.setSizeObserver(&sizeObserver{report: fn})
 	return d
+}
+
+func (d *DivElement) setSizeObserver(o *sizeObserver) {
+	if o == nil {
+		if d.observer != nil {
+			d.observer.size = nil
+			if d.observer.vis == nil {
+				d.observer = nil
+			}
+		}
+		return
+	}
+	if d.observer == nil {
+		d.observer = &geometryObserver{}
+	}
+	d.observer.size = o
 }
 
 type sizeObserver struct {
@@ -40,7 +57,7 @@ func (o *sizeObserver) changed(last *elemState, size Size) bool {
 // build calls it after layout.
 func (w *windowRuntime) sizeChanged(watchers []*node) bool {
 	for _, n := range watchers {
-		if n.onSizeChange.changed(w.states[n.id], n.localSize(w.scale)) {
+		if n.observer.size.changed(w.states[n.id], n.localSize(w.scale)) {
 			return true
 		}
 	}
@@ -98,7 +115,7 @@ func (w *windowRuntime) reportSizesTo(watchers []*node, deferNotify bool) {
 			return
 		}
 		size := n.localSize(scale)
-		o := n.onSizeChange
+		o := n.observer.size
 		if o.differs != nil {
 			if o.differs(size) {
 				o.report(w.nodeContext(n), size)

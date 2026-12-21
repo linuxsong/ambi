@@ -481,12 +481,17 @@ func TestGUIAccessibilityToolbar(t *testing.T) {
 			return
 		}
 
-		// Frozen darwin bridge falls back RoleToolbar to AXGroup per ADR-065 §4.5 and D1416.
-		if got := goString(send(tbH, "accessibilityRole")); got != "AXGroup" {
-			t.Errorf("native bridge horizontal toolbar role = %q, want AXGroup", got)
+		if got := goString(send(tbH, "accessibilityRole")); got != "AXToolbar" {
+			t.Errorf("native bridge horizontal toolbar role = %q, want AXToolbar", got)
 		}
-		if got := goString(send(tbV, "accessibilityRole")); got != "AXGroup" {
-			t.Errorf("native bridge vertical toolbar role = %q, want AXGroup", got)
+		if got := goString(send(tbV, "accessibilityRole")); got != "AXToolbar" {
+			t.Errorf("native bridge vertical toolbar role = %q, want AXToolbar", got)
+		}
+		if got := int64(send(tbH, "accessibilityOrientation")); got != 2 {
+			t.Errorf("native bridge horizontal toolbar orientation = %d, want 2", got)
+		}
+		if got := int64(send(tbV, "accessibilityOrientation")); got != 1 {
+			t.Errorf("native bridge vertical toolbar orientation = %d, want 1", got)
 		}
 		if got := goString(send(tbH, "accessibilityLabel")); got != "Formatting" {
 			t.Errorf("tbH label = %q, want Formatting", got)

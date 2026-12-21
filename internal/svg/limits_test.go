@@ -113,7 +113,7 @@ func TestResolvedStyleReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := compileCtx{rules: rules}
+	c := compileCtx{css: buildCSSIndex(rules)}
 	el := buildXMLElem("path", nil)
 	el.classAttr, el.inlineCSS = "icon", "fill: blue"
 	if got := c.resolveElemAttrs(el)["fill"]; got != "red" {

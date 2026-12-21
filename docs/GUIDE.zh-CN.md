@@ -104,7 +104,7 @@ grep -E 'wp_fifo_manager_v1|wp_fractional_scale_manager_v1|wp_viewporter|zxdg_de
 AMBI_WINDOW_BACKEND=wayland WAYLAND_DEBUG=client "$bin/gallery" 2>"$log/gallery.trace" &
 ```
 
-1. 在 **Display & input** 核对 `Window backend: wayland`，分别把显示器设成 125% 和 150%，
+1. 在启动日志中确认当前后端（例如 `Wayland Vulkan adapter`），打开 **Display & input**，分别把显示器设成 125% 和 150%，
    等待比例显示 1.25×、1.5×。将窗口拖过两台不同缩放和刷新率的显示器，停在每一侧，改变窗口大小并检查文字和点击命中。
    鼠标和触控板在滚动区分别应显示 `Precise = false` 和 `true`。在 **Forms & inputs** 试 Tab、
    普通文字、组合死键以及按住按键重复输入。对照下列跟踪中的 preferred_scale（单位 1/120）、
@@ -250,7 +250,7 @@ func main() {
 - 事件之外改了状态：`cx.Notify()`；后台 goroutine：先在 Render 或处理器里拿 `h := cx.Handle()`，
   之后 `h.Update(func(cx *ui.Cx){ ... })`（任意 goroutine 安全）。
 - 在 `Render` 或组件 `Build` 里读取 `cx.WindowSize()` 后，窗口宽高变化时这个视图自动重新渲染；只改缩放比例不会。读取 `cx.WindowState()` / `cx.WindowActive()` 或订阅 `w.WindowStateSource()` / `w.WindowActiveSource()` 后，窗口展示状态或活跃态变化时仅对应的视图、组件或绘制期绑定自动刷新。
-  调用 `cx.MeasureText` 后，缩放比例变化时重新渲染。
+  调用 `cx.WindowScale()` 或 `cx.MeasureText` 后，缩放比例变化时重新渲染（`w.Scale()` 读取当前缩放倍率但不建立依赖）。
 - 子视图：`ui.Embed(child)`；子视图只在自己失效时重新渲染。
 
 `AMBI_VERIFY_NOTIFY=1` 检查遗漏的 `Notify`，所有构建都可用：每次 `Render`、`Build` 之后立即再调用一次，输出不同就报告不幂等；
@@ -428,7 +428,7 @@ func (v *listView) Render(cx *ui.Cx) ui.Element {
 
 规则：
 
-- `key` 必须包含 `build` 闭包含有的除可观察状态与环境接口（`WindowSize`、`MeasureText`、`TitleBarArea`、`LayoutDirection`、`Theme`、`WindowState`、`WindowActive`）外的全部可变输入；同一位置相同键必须返回等效子树，幂等要求与 `Render`/`Build` 相同。
+- `key` 必须包含 `build` 闭包含有的除可观察状态与环境接口（`WindowSize`、`WindowScale`、`MeasureText`、`TitleBarArea`、`LayoutDirection`、`Theme`、`WindowState`、`WindowActive`）外的全部可变输入；同一位置相同键必须返回等效子树，幂等要求与 `Render`/`Build` 相同。
 - 键必须动态可比较且自反；传入 `nil` 回调、切片等不可比较接口动态值或 `NaN`（含复合键字段中的不可比较值与 `NaN`）会在登记前立即 panic，走帧错误回滚保留上一帧。
 - 位置键由所在父节点与声明子索引决定；增删兄弟节点导致后续元素移动索引时会触发对应槽位按新键安全重建并在提交时清理旧槽位与订阅，不会泄漏。
 
@@ -455,7 +455,7 @@ func (r *orderRow) Build(cx *ui.Cx) ui.Element {
 
 规则：
 
-- `Observed` 与 `Memo` 不同：不要求字段实现静态 `comparable`，由框架按组件字段语义对比；同一位置、同一组件指针类型的纯值字段（含嵌套结构体、定长数组与浮点数，其中 `NaN` 恒视作变化）以及 `*ui.Value[T]`、`*ui.Derived[T]`、`*ui.KeySelector[K]`（按指针身份相等）未变且环境读取（`WindowSize`、`MeasureText`、`TitleBarArea`、`LayoutDirection`、`Theme`、`MenuBar`、`WindowState`、`WindowActive`）一致时直接跳过 `Build`。
+- `Observed` 与 `Memo` 不同：不要求字段实现静态 `comparable`，由框架按组件字段语义对比；同一位置、同一组件指针类型的纯值字段（含嵌套结构体、定长数组与浮点数，其中 `NaN` 恒视作变化）以及 `*ui.Value[T]`、`*ui.Derived[T]`、`*ui.KeySelector[K]`（按指针身份相等）未变且环境读取（`WindowSize`、`WindowScale`、`MeasureText`、`TitleBarArea`、`LayoutDirection`、`Theme`、`MenuBar`、`WindowState`、`WindowActive`）一致时直接跳过 `Build`。
 - 为避免错误跳过可变状态与闭包捕获，只要组件含普通指针、切片、`map`、`interface`（含 `ui.Element`、`ui.Source[T]`、`any`）、通道、`unsafe.Pointer`，或首次传入了非 `nil` `func` 字段，组件都不会建立跳过槽位，而保持普通增量规则；若已建立槽位后传入非 `nil` `func`，当帧会强制重建。需要跳过携带回调闭包或切片的组件时，请改用 `ui.Memo(key, build)` 显式提供可比较键。
 - 组件及其非边界子组件若读取或保存非可观察类型的 `ui.KeyedState[T]`（如普通可变结构体），当帧之后会保守退回每次重建，待不再使用普通 `KeyedState` 后自动恢复跳过；`ui.KeyedState[*ui.Value[T]]`、`ui.KeyedState[*ui.Derived[T]]`、`ui.KeyedState[*ui.KeySelector[K]]`、`ui.Animated` 及仅含它们的定长数组/结构体允许跳过。嵌入的子视图（`ui.Embed`）及其内层 `ui.Memo` 的状态独立隔离，不影响外层组件跳过判断。
 
@@ -705,6 +705,7 @@ func (v *Shell) Render(cx *ui.Cx) ui.Element {
 - 事件处理器、`Handle.Update` 和 `List` 行函数中也能读当前尺寸，但不会建立依赖。
 - 在外层布局视图里读取，正文等内容放进 `ui.Embed`。拖动窗口时外层布局重新渲染，未失效的子视图不调用 `Render`。
 - 读取 `WindowSize` 只跟随窗口尺寸；分栏或面板自己的尺寸用 `OnSizeChange`（见下节）。
+- 若需读取当前窗口的物理到逻辑缩放倍率（例如选择高清资源或显示诊断信息），可在 `Render` 或组件 `Build` 中调用 `cx.WindowScale()`（仅在窗口缩放变化时重新渲染读取方），或在非响应式上下文中调用 `w.Scale()`（不建立依赖）。不可用、无窗或已关闭时二者均返回 `1`（无窗应用级上下文调用 `cx.WindowScale()` 也返回 `1`）。
 
 ### 跟随元素尺寸
 
@@ -723,6 +724,29 @@ ui.Div().ID("graph").Grow(1).OnSizeChange(func(cx *ui.Cx, s ui.Size) {
 - 回调改了状态时，这一帧会在显示前重新构建，所以第一帧已经是适配后的样子，不会闪。回调所在视图自动重新渲染，不用调 `cx.Notify()`。
 - 重新构建的次数有上限。尺寸一直在变时（例如回调又改变了元素自己的尺寸），这一帧照常显示，回调在显示后调用，变化出现在下一帧。
 - 一帧里有多个元素尺寸变化时，按文档顺序调用。
+
+### 观察视口可见性
+
+`.OnVisibilityChange(opts ui.VisibilityOptions, fn func(cx *ui.Cx, info ui.VisibilityInfo))` 在帧提交后异步调用 `fn`：元素首次观察时调用一次，之后每当 `Visible` 布尔值翻转时再调用，并在曾为可见的元素卸载或移除观察器时补发一次 `Visible: false, Ratio: 0`（关闭窗口期间静默）。元素必须设置 `.ID()`。
+
+```go
+ui.Div().ID("chart").Height(240).OnVisibilityChange(
+	ui.VisibilityOptions{
+		Threshold: 0.25,
+		Margin:    ui.EdgeMargins{Bottom: 400}, // 视口下方提前 400 px 预加载
+	},
+	func(cx *ui.Cx, info ui.VisibilityInfo) {
+		v.active = info.Visible
+	},
+)
+```
+
+- `EdgeMargins` 为四边独立的逻辑像素有符号边距，仅作用于视口裁剪（窗口及滚动容器）：正值向外扩展（对齐 Web `IntersectionObserver` 的 `rootMargin`），负值向内收缩（内缩到空矩形时视为不可见）。非滚动 `OverflowHidden` 裁剪不会被 `Margin` 放大或缩小，因此被非滚动容器裁死的内容不会被正边距误复活，也不会因负边距误杀。可用 `ui.UniformMargins(v)` 同时设置四边。
+- `VisibilityOptions.Threshold` 必须在 `[0, 1]` 内；为 0 时只要出现任意正面积交集（或 `Height(0)` 等零面积哨兵触碰扩边视口边界）即报告 `Visible: true`（零面积哨兵返回 `Ratio: 1`）。`Margin` 四边必须有限。
+- `VisibilityInfo.Ratio`（范围 `[0, 1]`）是通知发生时刻的快照，不会在每帧滚动时连续推送。稳态滚屏未翻转 `Visible` 时零回调、零堆分配（最多 8 层嵌套滚区）。
+- 同帧内多个观察者通知或卸载时按文档序回调；若元素保持相同 ID 但更换了所属视图或节点槽位，旧观察者会先收到 `Visible: false, Ratio: 0` 清理回调，新观察者再收到首次报告。
+- 可见性真值由布局边界、滚动偏移、祖先及窗口裁剪（含表格固定列裁剪）、`ContentTransform` 和 `Hidden`/折叠态计算；`Opacity(0)` 与纯重画帧不计为不可见。
+- 传入 `nil` 仅清除可见性观察器，不影响同一元素上的 `OnSizeChange`；两者可同时挂载在同一 `Div` 上互不干扰。
 
 ### 构建前测量文字
 
@@ -2594,7 +2618,7 @@ set_value / toggle / scroll_to / context_menu / select / deselect / expand / col
 
 | 现象 | 原因 / 做法 |
 | --- | --- |
-| `interactive element needs an ID` | 给有 OnClick/Action/OnDrag/OnPointerMove/OnWheel/OnSizeChange 等处理器的 Div 加 `.ID()` |
+| `interactive element needs an ID` | 给有 OnClick/Action/OnDrag/OnPointerMove/OnWheel/OnSizeChange/OnVisibilityChange 等处理器的 Div 加 `.ID()` |
 | `scroll container needs an ID` | 滚动容器要 ID（保存滚动位置） |
 | `duplicate element ID` | 同一作用域下 ID 重复；列表里用行 key 作用域，不要拼全局 ID |
 | 列表把下面的元素挤没了 | 给列表 `.Grow(1)`（自动 basis 0），或固定 `.Height()` |
@@ -2810,7 +2834,7 @@ macOS 全屏时同样报告零区域。Overlay 生效时，`cx.WindowSize().Heig
 
 ### 窗口几何、状态与活跃态
 
-- **尺寸上下限**：`WindowOptions` 除 `MinWidth` / `MinHeight` 外，还支持单轴或双轴的 `MaxWidth` / `MaxHeight`（`<= 0` 表示不限制；同轴出现 `Max < Min` 时有效上限自动抬高至 `Min`）。运行中可通过 `w.Size()` 读取当前逻辑尺寸，在 `ui.WindowStateNormal` 状态下调用 `w.SetSize(ui.Size{...})` 会按 `[Min, Max]` 夹取后调整窗口大小；最大化、全屏或最小化状态下忽略 `SetSize`。
+- **尺寸上下限**：`WindowOptions` 除 `MinWidth` / `MinHeight` 外，还支持单轴或双轴的 `MaxWidth` / `MaxHeight`（`<= 0` 表示不限制；同轴出现 `Max < Min` 时有效上限自动抬高至 `Min`）。运行中可通过 `w.Size()` 读取当前逻辑尺寸，在 `ui.WindowStateNormal` 状态下调用 `w.SetSize(ui.Size{...})` 会按 `[Min, Max]` 夹取后调整窗口大小；最大化、全屏或最小化状态下忽略 `SetSize`。当前物理到逻辑缩放倍率可通过 `w.Scale()`（无依赖；不可用、无窗或已关闭时返回 `1`）或 `cx.WindowScale()`（为 `View`、`Component`、`Memo` 和 `Observed` 登记缩放依赖）查询。
 - **互斥四态与切换**：`w.State()` 返回 `ui.WindowStateNormal`、`ui.WindowStateMaximized`、`ui.WindowStateFullScreen` 或 `ui.WindowStateMinimized`。可通过 `w.SetMaximized(bool)`、`w.SetFullScreen(bool)`、`w.Minimize()`、`w.ToggleMaximize()` 请求状态变化，`w.Activate()` 用于显示并从最小化恢复；在 `Render` 或组件 `Build` 中调用 `cx.WindowState()` 会自动登记细粒度状态依赖，亦可通过 `w.WindowStateSource()` 返回只读 `ui.ReadSource[ui.WindowState]`（内嵌 `ui.Source[ui.WindowState]`）接入 `ui.Derive` 或绘制期属性绑定，仅在状态变化时精确失效订阅者。
 - **窗口活跃态**：`w.Active()` 与 `cx.WindowActive()` 返回窗口是否处于前台活跃态（在 `Render`/`Build` 中读取 `cx.WindowActive()` 会自动登记依赖；`w.WindowActiveSource()` 返回只读 `ui.ReadSource[bool]`（内嵌 `ui.Source[bool]`），接入 `ui.Derive` 与 `BackgroundFrom`/`TextColorFrom` 时仅外观配色变更可走 0 构建、0 布局只重画路径，静态窗口收到无消费者订阅的焦点事件时也不触发全窗重建）；`app.ActiveWindow()` 返回当前活跃的普通 `*ui.Window`，无活跃普通窗口或仅托盘面板获焦时返回 `nil`（`Window.Active()`、`Cx.WindowActive()` 与 `WindowActiveSource()` 均由运行时及四端 `FocusChanged` 回调提供支持）。`WindowOptions.OnActiveChange` 仅在活跃态实际变更时触发，并在回调后刷新受影响的视图。
 - **几何快照与变化回调**：`w.Geometry()` 返回可比较、可序列化的 `ui.WindowGeometry`（实现 `encoding.TextMarshaler` / `encoding.TextUnmarshaler`，编码为单行 `v1 ...` 文本并自动剥离不持久化的 `WindowStateMinimized`），且窗口关闭后仍可读最后有效快照；重新开窗时传给 `WindowOptions.Geometry` 即可按最近可用尺寸与状态恢复。`WindowOptions.OnGeometryChange` 对同帧多次尺寸/状态/位置变更合并为一次回调，且纯移动窗口不失效普通视图。

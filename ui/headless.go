@@ -387,6 +387,7 @@ func (h *Headless) pump() {
 			w.cancelTasks(nil)
 			w.cancelContext()
 			w.closed = true
+			w.visStates = nil
 			w.resetPathDerivedCache()
 			w.discardPaths()
 			w.clearFrameCallbacks()

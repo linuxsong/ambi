@@ -395,7 +395,7 @@ func memoDiv(d *DivElement) bool {
 	}
 	return memoBase(&d.base) && d.onClick == nil && d.action == nil && len(d.handlers) == 0 &&
 		d.onKeyDown == nil && d.recordKeys == nil && d.onDrag == nil && d.onDrop == nil &&
-		d.onDragOver == nil && d.onDoubleClick == nil && d.onScroll == nil && d.onSizeChange == nil && d.slider == nil &&
+		d.onDragOver == nil && d.onDoubleClick == nil && d.onScroll == nil && d.observer == nil && d.slider == nil &&
 		d.dragData == nil && d.extDnd == nil && d.defaults == nil && noStateStyles(&d.defStates) && d.toggle == nil &&
 		d.tf == nil && d.list == nil && d.sel == nil && d.onContext == nil && d.menu == nil &&
 		d.onMiddle == nil && d.canvas == nil && d.onPointerMove == nil && d.onPointerLeave == nil && d.onWheel == nil &&

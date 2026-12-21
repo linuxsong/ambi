@@ -16,6 +16,9 @@ import (
 func (b *Blocks) Update(s string, runs []Run, start, oldEnd, newEnd int) {
 	b.fs.mu.Lock()
 	defer b.fs.mu.Unlock()
+	if b.fs.closed {
+		return
+	}
 	old := b.s
 	if b.gen != b.fs.gen || start < 0 || start > oldEnd || oldEnd > len(old) || start > newEnd || newEnd > len(s) ||
 		len(old)-oldEnd != len(s)-newEnd || old == "" || s == "" {
@@ -78,7 +81,10 @@ func (b *Blocks) Update(s string, runs []Run, start, oldEnd, newEnd int) {
 			end := b.end(i)
 			blk.run, blk.nRuns = clipRuns(runs, ri, blk.start, end)
 			ri = blk.run
-			b.reshapeLocked(blk, end)
+			if !b.reshapeLocked(blk, end) {
+				b.resetEmptyLocked()
+				return
+			}
 			continue
 		}
 		if plain {
@@ -93,7 +99,10 @@ func (b *Blocks) Update(s string, runs []Run, start, oldEnd, newEnd int) {
 			from -= delta
 		}
 		if !sameClippedRuns(old, oldRuns, oldRun, oldN, from, s, runs, blk.run, blk.nRuns, blk.start, end-blk.start) {
-			b.reshapeLocked(blk, end)
+			if !b.reshapeLocked(blk, end) {
+				b.resetEmptyLocked()
+				return
+			}
 			first = min(first, i)
 		} else {
 			b.remapRuns(blk, oldRun, len(oldRuns))
@@ -107,8 +116,8 @@ func (b *Blocks) Update(s string, runs []Run, start, oldEnd, newEnd int) {
 // shaped from: as substrings of each new text, the paragraphs an update
 // keeps would keep every edited text alive; as copies, only the text of
 // the last full build stays alive with them.
-func (b *Blocks) reshapeLocked(blk *block, end int) {
-	b.shapeLocked(blk, strings.Clone(b.s[blk.start:end]))
+func (b *Blocks) reshapeLocked(blk *block, end int) bool {
+	return b.shapeLocked(blk, strings.Clone(b.s[blk.start:end]))
 }
 
 // endsWithSeparator reports whether s ends with a paragraph separator.
@@ -155,6 +164,9 @@ func (b *Blocks) SetOptions(opt LayoutOptions) {
 	opt = blocksOptions(opt)
 	b.fs.mu.Lock()
 	defer b.fs.mu.Unlock()
+	if b.fs.closed {
+		return
+	}
 	if b.gen != b.fs.gen {
 		b.opt = opt
 		b.rebuildLocked(b.s, b.runs)
@@ -165,7 +177,10 @@ func (b *Blocks) SetOptions(opt LayoutOptions) {
 	}
 	b.opt = opt
 	for i := range b.paras {
-		b.breakLocked(&b.paras[i])
+		if !b.breakLocked(&b.paras[i]) {
+			b.resetEmptyLocked()
+			return
+		}
 	}
 	b.aggregate(0)
 }
@@ -176,6 +191,9 @@ func (b *Blocks) SetStyle(st Style) {
 	st = st.normalize()
 	b.fs.mu.Lock()
 	defer b.fs.mu.Unlock()
+	if b.fs.closed {
+		return
+	}
 	if st == b.st && b.gen == b.fs.gen {
 		return
 	}
@@ -190,6 +208,9 @@ func (b *Blocks) Reset(s string, runs []Run, st Style, opt LayoutOptions) {
 	opt = blocksOptions(opt)
 	b.fs.mu.Lock()
 	defer b.fs.mu.Unlock()
+	if b.fs.closed {
+		return
+	}
 	b.st = st
 	b.opt = opt
 	b.rebuildLocked(s, runs)
@@ -231,7 +252,7 @@ func (b *Blocks) editParagraphRange(start, oldEnd int, joinPrevCR bool) (i0, i1,
 func (b *Blocks) ExtractEditSpan(start, oldEnd int) (span *Blocks, headParas, tailParas int, ok bool) {
 	b.fs.mu.Lock()
 	defer b.fs.mu.Unlock()
-	if b.gen != b.fs.gen || start < 0 || start > oldEnd || oldEnd > len(b.s) {
+	if b.fs.closed || b.gen != b.fs.gen || start < 0 || start > oldEnd || oldEnd > len(b.s) {
 		return nil, 0, 0, false
 	}
 	if b.s == "" {

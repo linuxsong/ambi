@@ -19,14 +19,17 @@ type Rect struct{ X, Y, W, H float32 }
 func (r Rect) Intersect(o Rect) Rect {
 	x0, y0 := max(r.X, o.X), max(r.Y, o.Y)
 	x1, y1 := min(r.X+r.W, o.X+o.W), min(r.Y+r.H, o.Y+o.H)
-	if x1 <= x0 || y1 <= y0 {
+	if !(x1 > x0 && y1 > y0) {
+		if !finite32(x0) || !finite32(y0) {
+			return Rect{}
+		}
 		return Rect{X: x0, Y: y0}
 	}
 	return Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 }
 
 // Empty reports whether r has no area.
-func (r Rect) Empty() bool { return r.W <= 0 || r.H <= 0 }
+func (r Rect) Empty() bool { return !(r.W > 0 && r.H > 0) }
 
 // Inset returns r shrunk by d on every side (grown when d is negative).
 func (r Rect) Inset(d float32) Rect {
@@ -560,13 +563,20 @@ func (l Layer) visible(lt *LayerTransform, r Rect) Rect {
 	x1, y1 := float32(math.Inf(-1)), float32(math.Inf(-1))
 	for _, c := range [4]Point{{r.X, r.Y}, {r.X + r.W, r.Y}, {r.X, r.Y + r.H}, {r.X + r.W, r.Y + r.H}} {
 		p := inv.Map(c)
+		if !finite32(p.X) || !finite32(p.Y) {
+			return Rect{}
+		}
 		x0, y0, x1, y1 = min(x0, p.X), min(y0, p.Y), max(x1, p.X), max(y1, p.Y)
 	}
 	// Linear filtering needs the neighboring texels drawn in full. Grow
 	// in source units and round out before pushLayer intersects Bounds.
 	x0, y0 = float32(math.Floor(float64(x0)-1)), float32(math.Floor(float64(y0)-1))
 	x1, y1 = float32(math.Ceil(float64(x1)+1)), float32(math.Ceil(float64(y1)+1))
-	return Rect{x0, y0, x1 - x0, y1 - y0}
+	w, h := x1-x0, y1-y0
+	if !finite32(x0) || !finite32(y0) || !finite32(w) || !finite32(h) {
+		return Rect{}
+	}
+	return Rect{x0, y0, w, h}
 }
 
 // invertible reports whether l's Scale is positive and finite and its
@@ -589,17 +599,30 @@ func (l Layer) composited(lt *LayerTransform) Rect {
 		}
 		return lt.ProjectRect(l.Origin, l.Bounds.Inset(-1))
 	}
-	if !l.Transformed() {
-		return l.Bounds
-	}
 	b := l.Bounds
+	if b.Empty() {
+		return Rect{}
+	}
+	if !l.Transformed() {
+		if !rectFinite(b) {
+			return Rect{}
+		}
+		return b
+	}
 	x0, y0 := float32(math.Inf(1)), float32(math.Inf(1))
 	x1, y1 := float32(math.Inf(-1)), float32(math.Inf(-1))
 	for _, c := range [4]Point{{b.X, b.Y}, {b.X + b.W, b.Y}, {b.X, b.Y + b.H}, {b.X + b.W, b.Y + b.H}} {
 		p := l.Map(c)
+		if !finite32(p.X) || !finite32(p.Y) {
+			return Rect{}
+		}
 		x0, y0, x1, y1 = min(x0, p.X), min(y0, p.Y), max(x1, p.X), max(y1, p.Y)
 	}
-	return Rect{x0, y0, x1 - x0, y1 - y0}
+	w, h := x1-x0, y1-y0
+	if !finite32(w) || !finite32(h) {
+		return Rect{}
+	}
+	return Rect{x0, y0, w, h}
 }
 
 // drawnExtent bounds what the commands from index i on draw: each
@@ -1007,7 +1030,7 @@ func (s *Scene) AddImage(img Image) {
 	if t := s.xf; t.Scale != 0 {
 		img.Bounds, img.Radii = t.Rect(img.Bounds), ScaleRadii(img.Radii, t.Scale)
 	}
-	if img.Opacity <= 0 || img.Extent().Intersect(s.current().Rect).Empty() {
+	if !(img.Opacity > 0) || img.Extent().Intersect(s.current().Rect).Empty() {
 		return
 	}
 	s.Images = append(s.Images, img)
@@ -1283,8 +1306,7 @@ func (s *Scene) popOneLayer(elide bool) {
 }
 
 func rectFinite(r Rect) bool {
-	return !math.IsNaN(float64(r.X)) && !math.IsNaN(float64(r.Y)) &&
-		!math.IsNaN(float64(r.W)) && !math.IsNaN(float64(r.H))
+	return finite32(r.X) && finite32(r.Y) && finite32(r.W) && finite32(r.H)
 }
 
 // pixelFootprint expands a finite, non-empty rect to the whole-pixel span
@@ -1314,9 +1336,9 @@ func (s *Scene) collectElidePrimitives(o openLayer, bounds Rect, prims *[maxElid
 		if !rectFinite(box) || nPrims >= maxElidePrimitives {
 			return false
 		}
-		if box.W > 0 && box.H > 0 {
+		if !box.Empty() {
 			for i := range nPrims {
-				if p := prims[i].box; p.W > 0 && p.H > 0 && !box.Intersect(p).Empty() {
+				if p := prims[i].box; !p.Empty() && !box.Intersect(p).Empty() {
 					return false
 				}
 			}
@@ -1340,43 +1362,31 @@ func (s *Scene) collectElidePrimitives(o openLayer, bounds Rect, prims *[maxElid
 		case CmdQuads:
 			for qi := c.Start; qi < c.End; qi++ {
 				q := s.Quads[qi]
-				if q.Redact {
-					return 0, false
-				}
-				if _, nonuniform := s.BorderWidths(qi); nonuniform {
-					return 0, false
-				}
-				if !addPrim(elideQuad, qi, pixelFootprint(q.Bounds.Intersect(activeClip))) {
+				_, nonuniform := s.BorderWidths(qi)
+				if q.Redact || nonuniform || !addPrim(elideQuad, qi, pixelFootprint(q.Bounds.Intersect(activeClip))) {
 					return 0, false
 				}
 			}
 		case CmdImages:
 			for ii := c.Start; ii < c.End; ii++ {
 				img := s.Images[ii]
-				if img.HasAffine || !(img.Opacity >= 0 && img.Opacity <= 1) {
-					return 0, false
-				}
-				if !addPrim(elideImage, ii, pixelFootprint(img.Bounds.Intersect(activeClip))) {
+				if img.HasAffine || !(img.Opacity >= 0 && img.Opacity <= 1) ||
+					!addPrim(elideImage, ii, pixelFootprint(img.Bounds.Intersect(activeClip))) {
 					return 0, false
 				}
 			}
 		case CmdMasks:
 			for mi := c.Start; mi < c.End; mi++ {
 				m := s.Masks[mi]
-				if m.Src == nil {
-					return 0, false
-				}
-				if !addPrim(elideMask, mi, snappedMaskBox(m.X, m.Y, m.Src, activeClip)) {
+				if m.Src == nil || !addPrim(elideMask, mi, snappedMaskBox(m.X, m.Y, m.Src, activeClip)) {
 					return 0, false
 				}
 			}
 		case CmdGradMasks:
 			for mi := c.Start; mi < c.End; mi++ {
 				m := s.GradMasks[mi]
-				if m.Src == nil || !(m.Opacity >= 0 && m.Opacity <= 1) {
-					return 0, false
-				}
-				if !addPrim(elideGradMask, mi, snappedMaskBox(m.X, m.Y, m.Src, activeClip)) {
+				if m.Src == nil || !(m.Opacity >= 0 && m.Opacity <= 1) ||
+					!addPrim(elideGradMask, mi, snappedMaskBox(m.X, m.Y, m.Src, activeClip)) {
 					return 0, false
 				}
 			}

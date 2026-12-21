@@ -21,6 +21,9 @@ const maxTileSpan = 1024
 // false when it spans more than maxTileSpan tiles on a side.
 func TileRegion(lo, hi Pt) (r image.Rectangle, ok bool) {
 	const limit = maxTileSpan * TileSize
+	if !finite(lo.X) || !finite(lo.Y) || !finite(hi.X) || !finite(hi.Y) || hi.X < lo.X || hi.Y < lo.Y {
+		return image.Rectangle{}, false
+	}
 	if !(hi.X-lo.X <= limit && hi.Y-lo.Y <= limit) || !(math.Abs(lo.X) < 1<<40 && math.Abs(lo.Y) < 1<<40) {
 		return image.Rectangle{}, false
 	}

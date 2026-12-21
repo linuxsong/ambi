@@ -562,7 +562,7 @@ func TestBatchBarrierAndLinearExtraSlackNotCulledByClipFor(t *testing.T) {
 		t.Fatalf("P1-A large quad lost clip mask chain: clipIndex=%v", c.quadData[0].params[1])
 	}
 
-	// 2. P1-A all 5 non-layer primitive kinds hit clipForBatch barrier branch cleanly,
+	// 2. All 6 non-layer primitive kinds hit clipForBatch barrier branch cleanly,
 	// exercising both masked (repeat lastKeep cache hit) and unmasked (t.clip.n == 0) paths,
 	// plus empty scissor culling under barrier.
 	var barriers scene.Scene
@@ -573,6 +573,7 @@ func TestBatchBarrierAndLinearExtraSlackNotCulledByClipFor(t *testing.T) {
 	barriers.AddShadow(scene.Shadow{Bounds: scene.Rect{X: 24, Y: 4, W: 16, H: 16}, Blur: 1 << 24, Color: black})
 	barriers.AddImage(scene.Image{Bounds: scene.Rect{X: 24, Y: 0, W: 1 << 30, H: 16}, Src: img, Key: 1, Opacity: 1})
 	barriers.AddMask(scene.Mask{X: 1<<20 + 16, Y: 4, Src: mask, Key: 2, Color: white})
+	barriers.AddGradMask(scene.GradMask{X: 1<<20 + 24, Y: 4, Src: mask, Key: 2, T0: 0, GX: 0.25, Opacity: 1, C0: white, C1: red})
 	barriers.AddGlyph(scene.Glyph{Key: key('A'), X: 1 << 24, Y: 16, Color: white})
 	barriers.PushClip(scene.Rect{X: 100, Y: 0, W: 10, H: 10}) // empty physical scissor on 23x32
 	barriers.AddQuad(scene.Quad{Bounds: scene.Rect{X: 24, Y: 0, W: 1 << 30, H: 32}, Fill: green})
@@ -583,9 +584,9 @@ func TestBatchBarrierAndLinearExtraSlackNotCulledByClipFor(t *testing.T) {
 	if err := c.prepare(&barriers, f, 23, 32, webgpu.TextureFormatRGBA8Unorm); err != nil {
 		t.Fatal(err)
 	}
-	if len(c.quadData) != 3 || len(c.shadowData) != 1 || len(c.imageData) != 1 || len(c.maskData) != 1 || len(c.glyphData) != 1 {
-		t.Fatalf("unexpected barrier retention counts: q=%d s=%d i=%d m=%d g=%d",
-			len(c.quadData), len(c.shadowData), len(c.imageData), len(c.maskData), len(c.glyphData))
+	if len(c.quadData) != 3 || len(c.shadowData) != 1 || len(c.imageData) != 1 || len(c.maskData) != 1 || len(c.gradMaskData) != 1 || len(c.glyphData) != 1 {
+		t.Fatalf("unexpected barrier retention counts: q=%d s=%d i=%d m=%d gm=%d g=%d",
+			len(c.quadData), len(c.shadowData), len(c.imageData), len(c.maskData), len(c.gradMaskData), len(c.glyphData))
 	}
 
 	// 3. P1-B regression: linear layer with !barrier and high extraSlack near cs.scissor.x1.
@@ -650,6 +651,7 @@ func TestBatchEncodeZeroWritesAndZeroResourceCreationsAfterAcquire(t *testing.T)
 	sc.AddGlyph(scene.Glyph{Key: key('A'), X: 64, Y: 36, Color: white})
 	sc.AddImage(scene.Image{Bounds: scene.Rect{X: 90, Y: 16, W: 16, H: 16}, Src: img, Key: 1, Opacity: 1})
 	sc.AddMask(scene.Mask{X: 120, Y: 16, Src: mask, Key: 2, Color: blue})
+	sc.AddGradMask(scene.GradMask{X: 140, Y: 16, Src: mask, Key: 2, T0: 0, GX: 0.25, Opacity: 1, C0: white, C1: blue})
 	sc.PushLayer(plainLayer(scene.Rect{X: 16, Y: 64, W: 80, H: 64}, 0.8))
 	sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 20, Y: 68, W: 30, H: 30}, Fill: green})
 	sc.AddImage(scene.Image{Bounds: scene.Rect{X: 54, Y: 68, W: 16, H: 16}, Key: 1, Opacity: 1})
@@ -885,6 +887,7 @@ func TestBatchPrepareZeroAllocsSteadyState(t *testing.T) {
 	mixed.Reset(256, 256, black)
 	mixed.AddImage(scene.Image{Bounds: scene.Rect{X: 10, Y: 10, W: 16, H: 16}, Src: img, Key: 1, Opacity: 1})
 	mixed.AddMask(scene.Mask{X: 40, Y: 10, Src: mask, Key: 2, Color: white})
+	mixed.AddGradMask(scene.GradMask{X: 100, Y: 10, Src: mask, Key: 2, T0: 0, GX: 0.25, Opacity: 1, C0: white, C1: red})
 	mixed.AddQuad(scene.Quad{Bounds: scene.Rect{X: 70, Y: 10, W: 16, H: 16}, Fill: white})
 	assertZeroFullFrame("mixed-materials", &mixed, nil)
 }

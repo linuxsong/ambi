@@ -56,7 +56,7 @@ func StrokeOutline(dst *Shape, cs []Contour, st StrokeStyle, tol float64) {
 }
 
 func strokeOutline(dst *Shape, cs []Contour, st StrokeStyle, tol, eps float64) {
-	if !(st.Width > 0) || math.IsInf(st.Width, 0) {
+	if !(st.Width > 0) || !finite(st.Width) {
 		return
 	}
 	o := outliners.Get().(*outliner)
@@ -102,11 +102,16 @@ func (o *outliner) init(dst *Shape, st StrokeStyle, tol, eps float64) {
 	cc := float64(c * c)
 	o.cosA = float64(2*cc) - 1
 	o.sinA = float64(2*c) * math.Sqrt(1-cc)
-	// A remaining turn within rounding of α takes no extra step.
-	o.arcLim = float64(float64(o.hw*o.hw) * (o.cosA - 1e-9))
+	// A remaining turn within rounding of α takes no extra step. Leave arcLim
+	// NaN when hw² overflows so arc compares normalized unit vectors instead.
+	if hw2 := float64(o.hw * o.hw); finite(hw2) {
+		o.arcLim = float64(hw2 * (o.cosA - 1e-9))
+	} else {
+		o.arcLim = math.NaN()
+	}
 }
 
-// dedup copies pts without repeated points (and, for closed contours, a
+// dedup copies finite pts without repeated points (and, for closed contours, a
 // last point equal to the first) into o.pts.
 func (o *outliner) dedup(pts []Pt, closed bool) []Pt {
 	if cap(o.pts) < len(pts) {
@@ -114,6 +119,9 @@ func (o *outliner) dedup(pts []Pt, closed bool) []Pt {
 	}
 	out := o.pts[:0]
 	for _, p := range pts {
+		if !finite(p.X) || !finite(p.Y) {
+			continue
+		}
 		if n := len(out); n > 0 && o.near(out[n-1], p) {
 			continue
 		}
@@ -278,11 +286,15 @@ func (o *outliner) joinAt(p, d0, d1 Pt) {
 		// The miter reaches hw/cos(turn/2) from p; cos²(turn/2) = (1+dot)/2.
 		// Allow a few ULPs for normalization at the inclusive SVG limit.
 		dot := float64(d0.X*d1.X) + float64(d0.Y*d1.Y)
-		if float64((1+dot)*o.miter2) >= 2-0x1p-48 {
+		within := (!math.IsInf(o.miter2, 0) && float64((1+dot)*o.miter2) >= 2-0x1p-48) ||
+			(math.IsInf(o.miter2, 0) && 1+dot > 0)
+		if within {
 			f := 1 / (1 + dot)
 			m := Pt{p.X + float64((n0.X+n1.X)*f), p.Y + float64((n0.Y+n1.Y)*f)}
-			o.s.Pts = append(o.s.Pts, o0, m, o1)
-			return
+			if finite(m.X) && finite(m.Y) {
+				o.s.Pts = append(o.s.Pts, o0, m, o1)
+				return
+			}
 		}
 	}
 	o.s.Pts = append(o.s.Pts, o0, o1)
@@ -292,8 +304,14 @@ func (o *outliner) joinAt(p, d0, d1 Pt) {
 // hw around p, turning clockwise on screen by at most half a turn, spaced by
 // the step angle α (the last step is shorter).
 func (o *outliner) arc(p, v, v1 Pt) {
+	scaled := math.IsNaN(o.arcLim)
+	cosLim := o.cosA - 1e-9
 	for range maxArcSteps {
-		if !(float64(v.X*v1.X)+float64(v.Y*v1.Y) < o.arcLim) {
+		if scaled {
+			if !(float64((v.X/o.hw)*(v1.X/o.hw))+float64((v.Y/o.hw)*(v1.Y/o.hw)) < cosLim) {
+				return
+			}
+		} else if !(float64(v.X*v1.X)+float64(v.Y*v1.Y) < o.arcLim) {
 			return
 		}
 		v = Pt{

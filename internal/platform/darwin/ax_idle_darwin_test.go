@@ -158,8 +158,8 @@ func TestGUIAXOnDemandActivation(t *testing.T) {
 				t.Errorf("first accessibilityChildren query returned no AXButton")
 				return
 			}
-			if got := goString(send(btn, "accessibilityLabel")); got != "OnDemand" {
-				t.Errorf("button label = %q, want OnDemand", got)
+			if got := goString(send(btn, "accessibilityTitle")); got != "OnDemand" {
+				t.Errorf("button title = %q, want OnDemand", got)
 			}
 			if !w.PublishesAccessibility() || h.pubChanged != 1 || h.treesBuilt != 1 {
 				t.Errorf("after first query: publishes=%v pubChanged=%d treesBuilt=%d, want true/1/1",
@@ -192,8 +192,8 @@ func TestGUIAXOnDemandActivation(t *testing.T) {
 			vp := msgConvRect(w.view, sel("convertRect:toView:"), nsRect{Origin: nsPoint{X: 40, Y: 36}, Size: nsSize{W: 1, H: 1}}, 0)
 			sp := msgPointToPt(w.nsWindow, sel("convertPointToScreen:"), vp.Origin)
 			hit := send(w.view, "accessibilityHitTest:", sp)
-			if hit == 0 || goString(send(hit, "accessibilityLabel")) != "HitMe" {
-				t.Errorf("first HitTest = %#x label=%q, want HitMe", hit, goString(send(hit, "accessibilityLabel")))
+			if hit == 0 || goString(send(hit, "accessibilityTitle")) != "HitMe" {
+				t.Errorf("first HitTest = %#x title=%q, want HitMe", hit, goString(send(hit, "accessibilityTitle")))
 				return
 			}
 			if !w.PublishesAccessibility() || h.pubChanged != 1 || h.treesBuilt != 1 || w.timer != 0 || queueLen(w) != 0 {
@@ -212,9 +212,9 @@ func TestGUIAXOnDemandActivation(t *testing.T) {
 				return
 			}
 			focused := send(w.view, "accessibilityFocusedUIElement")
-			if focused == 0 || goString(send(focused, "accessibilityLabel")) != "FocusMe" {
-				t.Errorf("first accessibilityFocusedUIElement = %#x label=%q, want FocusMe",
-					focused, goString(send(focused, "accessibilityLabel")))
+			if focused == 0 || goString(send(focused, "accessibilityTitle")) != "FocusMe" {
+				t.Errorf("first accessibilityFocusedUIElement = %#x title=%q, want FocusMe",
+					focused, goString(send(focused, "accessibilityTitle")))
 				return
 			}
 			if !w.PublishesAccessibility() || h.pubChanged != 1 || h.treesBuilt != 1 || w.timer != 0 || queueLen(w) != 0 {
@@ -367,8 +367,8 @@ func TestGUIAXWebViewClipAndClose(t *testing.T) {
 		// Native bridge keeps the WKWebView in its semantic sibling slot.
 		w.SetAccessibility(tree)
 		kids := axArray(send(w.view, "accessibilityChildren"))
-		if len(kids) != 3 || goString(send(kids[0], "accessibilityLabel")) != "BtnA" ||
-			kids[1] != h.view || goString(send(kids[2], "accessibilityLabel")) != "BtnB" {
+		if len(kids) != 3 || goString(send(kids[0], "accessibilityTitle")) != "BtnA" ||
+			kids[1] != h.view || goString(send(kids[2], "accessibilityTitle")) != "BtnB" {
 			t.Errorf("native sibling order mismatch: kids=%v web=%#x", kids, h.view)
 		}
 	})
@@ -397,8 +397,8 @@ func TestGUIAXWebViewClipAndClose(t *testing.T) {
 		if slices.Contains(kids, h.view) {
 			t.Errorf("clipped WebView remained in native accessibility children")
 		}
-		if got := send(w.view, "accessibilityFocusedUIElement"); goString(send(got, "accessibilityLabel")) != "BtnA" {
-			t.Errorf("focused element after clipping WebView = %#x (%q), want BtnA", got, goString(send(got, "accessibilityLabel")))
+		if got := send(w.view, "accessibilityFocusedUIElement"); goString(send(got, "accessibilityTitle")) != "BtnA" {
+			t.Errorf("focused element after clipping WebView = %#x (%q), want BtnA", got, goString(send(got, "accessibilityTitle")))
 		}
 
 		// Restoring visibility then closing via HostCommand must also refresh

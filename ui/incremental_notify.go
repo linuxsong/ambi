@@ -13,7 +13,7 @@ import (
 // a flag and a list instead of comparing its dependencies and visiting its
 // descendants. Element memos compare the versions of the states they read
 // (incremental_memo.go). An AST test forbids other writes
-// (TestIncrementalNotifyWriteGuard in incremental_notify_test.go).
+// (TestIncrementalNotifyWriteGuard in internal/apicheck/incremental_guard_test.go).
 
 // stateRead is an element state read while building a view or memo, with
 // its version at the read. A build whose state changed after it read it is

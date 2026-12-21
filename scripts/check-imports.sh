@@ -31,6 +31,16 @@ check_test_imports() { # package-pattern forbidden-import-regex allowed-import-r
   done)
   if [[ -n $out ]]; then echo "import rule violated ($msg):"; echo "$out"; fail=1; fi
 }
+check_no_dep() { # package-pattern exact-dep-regex message
+  local pkgs=$1 bad=$2 msg=$3
+  local out
+  out=$(go list $list_flag -f '{{.ImportPath}}:{{range .Imports}} {{.}}{{end}}{{range .Deps}} {{.}}{{end}}' $pkgs 2>/dev/null | while read -r pkg deps; do
+    for dep in $deps; do
+      if [[ $dep =~ $bad ]]; then echo "$pkg $dep"; fi
+    done
+  done)
+  if [[ -n $out ]]; then echo "import rule violated ($msg):"; echo "$out"; fail=1; fi
+}
 for goos in darwin linux windows js android ios; do
   export GOOS=$goos
   case $goos in darwin|android|ios) arch=arm64 ;; js) arch=wasm ;; *) arch=amd64 ;; esac
@@ -50,6 +60,8 @@ for goos in darwin linux windows js android ios; do
   check ./examples/... 'github.com/linuxsong/ambi/internal' 'examples use public packages only'
   check_test_imports ./examples/... '^github.com/linuxsong/ambi/internal(/|$)' '^github.com/linuxsong/ambi/internal/testexcl$' 'examples tests use public packages and internal/testexcl only (D3410)'
   only ./internal/testexcl 'stdlib-only' 'testexcl uses the standard library only (D3410)'
+  outside_testexcl=$(go list $list_flag ./... | grep -vx 'github.com/linuxsong/ambi/internal/testexcl')
+  check_no_dep "$outside_testexcl" '^testing$' 'non-test packages must not depend on testing'
   check ./internal/loads/... 'github.com/linuxsong/ambi/internal' 'loads use public packages only'
   only ./internal/cmd/load 'github.com/linuxsong/ambi/(ui|agent|chart|internal/loads)(/.*)?' 'the load runner uses public packages and loads only'
   only ./internal/cmd/inputprobe 'github.com/linuxsong/ambi/(ui|agent)(/.*)?' 'the input probe uses public packages only'

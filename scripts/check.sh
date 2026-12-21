@@ -298,8 +298,16 @@ run_target() {
 	fi
 	compile_test_batches "$p" "$twork/t-base" "$twork/base.test_pkgs" || return $?
 
+	local target_tags=("${special_test_tags[@]}")
+	if [[ $goos == darwin && $goarch == arm64 ]]; then
+		target_tags+=(
+			"ambi_metal_native"
+			"ambi_metal_native,ambi_gpufault"
+			"ambi_metrics,ambi_metal_native"
+		)
+	fi
 	local tag
-	for tag in "${special_test_tags[@]}"; do
+	for tag in "${target_tags[@]}"; do
 		go list -tags "$tag" -f '{{.ImportPath}}	{{join .GoFiles ","}}|{{join .TestGoFiles ","}}|{{join .XTestGoFiles ","}}' ./... >"$twork/tag.$tag.list" || return $?
 		: >"$twork/diff.$tag.test_pkgs" || return $?
 		: >"$twork/diff.$tag.build_pkgs" || return $?

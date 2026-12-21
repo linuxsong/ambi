@@ -214,18 +214,18 @@ var (
 		`ui/agentlisten(|_other|_unix)\.go$`,
 		`ui/webview(|_dialog|_popup|_screenshot)\.go$`,
 		`ui/tray(|_panel)\.go$`,
-		`ui/gpu_(backend|dialog(|_other)|error|lifecycle|none|profile_wgpu|wgpu(|_metrics|_present))\.go$`,
+		`ui/gpu_(backend|context(|_metrics|_present)|dialog(|_other)|error|lifecycle|metal_unsupported|none|profile_context|wgpu)\.go$`,
 		`ui/render_(executor|scope_other|threaded|watchdog)\.go$`,
-		`ui/screenshot_wgpu\.go$`,
+		`ui/screenshot_(context|none)\.go$`,
 		`ui/(notification|clipboard|dialog|shell|system_integration|appearance|locale|preferences|displays)\.go$`,
 		`scripts/lib/`,
 		`scripts/fetch-`,
-		`ui/gpu_wgpu_metrics_on\.go$`,
 	}
 
 	DefaultGUIPathsDarwin = []string{
 		`internal/inputinject/darwin\.go$`,
 		`internal/platform/darwin/`,
+		`ui/gpu_metal_darwin\.go$`,
 		`ui/platform_darwin\.go$`,
 		`ui/render_scope_darwin\.go$`,
 		`scripts/mac-`,

@@ -16,8 +16,12 @@ import (
 )
 
 func init() {
-	metalNativeChildRunners["fault_present_1"] = func() error { return runMetalNativeFaultRecoverChild("present:1", false) }
-	metalNativeChildRunners["fault_lost_1"] = func() error { return runMetalNativeFaultRecoverChild("lost:1", true) }
+	metalNativeChildRunners["fault_present_1"] = func() error {
+		return runMetalNativeFaultRecoverChild("present:1", GPUStageSurface, false)
+	}
+	metalNativeChildRunners["fault_lost_1"] = func() error {
+		return runMetalNativeFaultRecoverChild("lost:1", GPUStageDeviceLost, true)
+	}
 	metalNativeChildRunners["fault_lost_4"] = runMetalNativeFaultLost4Child
 }
 
@@ -32,7 +36,7 @@ func TestMetalNativeGUIFaultRecovery(t *testing.T) {
 	}
 }
 
-func runMetalNativeFaultRecoverChild(faultSpec string, expectEpochBump bool) error {
+func runMetalNativeFaultRecoverChild(faultSpec string, wantStage GPUStage, expectEpochBump bool) error {
 	defer webgpu.SetFaultForTest("")
 	plat, err := newPlatform()
 	if err != nil {
@@ -99,11 +103,11 @@ func runMetalNativeFaultRecoverChild(faultSpec string, expectEpochBump bool) err
 				phaseErr <- err
 				return
 			}
-			var epoch0 uint64
-			var gen0 uint64
+			var epoch0, surfGen0, gen0 uint64
 			injectDone := make(chan struct{}, 1)
 			plat.Post(func() {
 				epoch0 = app.deviceEpoch
+				surfGen0 = win.rt.surfaceGen
 				gen0 = win.rt.visualGen
 				webgpu.SetFaultForTest(faultSpec)
 				win.rt.invalidate(view)
@@ -111,18 +115,29 @@ func runMetalNativeFaultRecoverChild(faultSpec string, expectEpochBump bool) err
 			})
 			<-injectDone
 
-			if err := waitUI("fault observed", 6*time.Second, func() bool {
+			if err := waitUI("fault observed with expected stage", 6*time.Second, func() bool {
 				errMu.Lock()
-				hasErr := len(appErrs) > 0
-				errMu.Unlock()
-				return hasErr
+				defer errMu.Unlock()
+				for _, e := range appErrs {
+					var ge *GPUError
+					if errors.As(e, &ge) && ge.Stage == wantStage {
+						return true
+					}
+				}
+				return false
 			}); err != nil {
-				phaseErr <- err
+				errMu.Lock()
+				gotErrs := append([]error(nil), appErrs...)
+				errMu.Unlock()
+				phaseErr <- fmt.Errorf("%w (want stage %s, got %v)", err, wantStage, gotErrs)
 				return
 			}
 			if err := waitUI("recovery frame presented after "+faultSpec, 10*time.Second, func() bool {
-				epochOK := !expectEpochBump || app.deviceEpoch > epoch0
-				return epochOK && win.rt.visualGen > gen0+1 && !win.rt.visualStale && win.rt.surfaceState == surfaceReady
+				epochOK := app.deviceEpoch == epoch0
+				if expectEpochBump {
+					epochOK = app.deviceEpoch > epoch0
+				}
+				return epochOK && win.rt.surfaceGen > surfGen0 && win.rt.visualGen > gen0+1 && !win.rt.visualStale && win.rt.surfaceState == surfaceReady
 			}); err != nil {
 				phaseErr <- err
 				return
@@ -201,25 +216,42 @@ func runMetalNativeFaultLost4Child() error {
 	app.OnError(func(error) {})
 
 	webgpu.SetFaultForTest("lost:4")
-	var win *Window
+	var (
+		win     *Window
+		wg      sync.WaitGroup
+		runDone = make(chan struct{})
+	)
 	view := newView(func(*Cx) Element { return Div().Size(120).Background(RGB(0xef4444)) })
 	_ = plat.Run(func() {
 		win = app.OpenWindow(WindowOptions{Title: "Metal Lost4", Width: 240, Height: 180}, view)
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			deadline := time.Now().Add(15 * time.Second)
 			for time.Now().Before(deadline) {
 				doneCh := make(chan bool, 1)
 				plat.Post(func() {
 					doneCh <- app.gpuState == gpuStateFatal || app.quitting
 				})
-				if <-doneCh {
+				select {
+				case finished := <-doneCh:
+					if finished {
+						return
+					}
+				case <-runDone:
 					return
 				}
-				time.Sleep(25 * time.Millisecond)
+				select {
+				case <-time.After(25 * time.Millisecond):
+				case <-runDone:
+					return
+				}
 			}
 			plat.Post(app.Quit)
 		}()
 	})
+	close(runDone)
+	wg.Wait()
 	app.beginQuit()
 	app.shutdown()
 

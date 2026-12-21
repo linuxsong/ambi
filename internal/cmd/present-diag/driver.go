@@ -298,8 +298,8 @@ func checkNoWGPUImage(path string) error {
 			continue
 		}
 		count++
-		lower := strings.ToLower(img)
-		if strings.Contains(lower, "wgpu_native") || strings.Contains(lower, "libwgpu") {
+		base := filepath.Base(strings.ToLower(img))
+		if strings.Contains(base, "wgpu_native") || strings.Contains(base, "libwgpu") {
 			return fmt.Errorf("unexpected wgpu image loaded: %s", img)
 		}
 		if strings.Contains(img, "/Metal.framework/") {

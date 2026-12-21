@@ -126,6 +126,16 @@ func TestScriptPropagatesExitAndStopsOnSIGTERM(t *testing.T) {
 	if out, err := badBackendCmd.CombinedOutput(); exitCode(err) != 2 {
 		t.Fatalf("invalid backend: exit %d, want 2\n%s", exitCode(err), out)
 	}
+	helpCmd := exec.Command(script, "-h")
+	helpCmd.Env = metalEnv
+	if out, err := helpCmd.CombinedOutput(); exitCode(err) != 0 {
+		t.Fatalf("help flag without wgpu: exit %d, want 0\n%s", exitCode(err), out)
+	}
+	outFlagCmd := exec.Command(script, "-out", "-backend", "-rounds", "0")
+	outFlagCmd.Env = env
+	if out, err := outFlagCmd.CombinedOutput(); exitCode(err) != 2 || strings.Contains(string(out), "unsupported backend") {
+		t.Fatalf("-out -backend should be consumed as -out value: exit %d, out=%s", exitCode(err), out)
+	}
 
 	// SIGTERM to the script's PID while the driver builds the workload stops
 	// the driver with 143 and kills the build's process group.

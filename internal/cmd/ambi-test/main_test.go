@@ -1450,9 +1450,13 @@ func TestDefaultGUIPathsWhitelistAndRepoSelfCheck(t *testing.T) {
 		{"ui/webview.go", true, ""},
 		{"ui/webview_dialog.go", true, ""},
 		{"ui/tray_panel.go", true, ""},
+		{"ui/gpu_context.go", true, ""},
+		{"ui/gpu_metal_darwin.go", false, "darwin"},
+		{"ui/gpu_metal_unsupported.go", true, ""},
 		{"ui/gpu_wgpu.go", true, ""},
 		{"ui/render_threaded.go", true, ""},
-		{"ui/screenshot_wgpu.go", true, ""},
+		{"ui/screenshot_context.go", true, ""},
+		{"ui/screenshot_none.go", true, ""},
 		{"ui/notification.go", true, ""},
 		// Negatives (*_test.go, headless shims, pure Go UI files)
 		{"ui/webview_headless.go", false, ""},
@@ -1550,6 +1554,7 @@ func TestDefaultGUIPathsWhitelistAndRepoSelfCheck(t *testing.T) {
 				strings.HasPrefix(e.Name(), "window_") ||
 				strings.HasPrefix(e.Name(), "gpu_") ||
 				strings.HasPrefix(e.Name(), "render_") ||
+				strings.HasPrefix(e.Name(), "screenshot_") ||
 				strings.HasPrefix(e.Name(), "agentlisten") ||
 				strings.HasSuffix(e.Name(), "_windows.go")
 			if mustMatch && !matched {

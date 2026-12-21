@@ -82,26 +82,29 @@ func runMetalNativeGUISubprocess(t *testing.T, mode string, extraEnv ...string) 
 	}
 }
 
+const maxCStringLen = 64 << 10
+
 var (
 	dyldOnce         sync.Once
 	dyldErr          error
 	dyldImageCount   func() uint32
-	dyldGetImageName func(uint32) uintptr
+	dyldGetImageName func(uint32) *byte
+	objcUTF8String   func(objc.ID, objc.SEL) *byte
 )
 
-func cStringAt(ptr uintptr) string {
-	if ptr == 0 {
+func cStringAt(ptr *byte) string {
+	if ptr == nil {
 		return ""
 	}
-	base := *(*unsafe.Pointer)(unsafe.Pointer(&ptr))
+	base := unsafe.Pointer(ptr)
 	var n int
-	for *(*byte)(unsafe.Add(base, n)) != 0 {
+	for n < maxCStringLen && *(*byte)(unsafe.Add(base, n)) != 0 {
 		n++
 	}
-	return string(unsafe.Slice((*byte)(base), n))
+	return string(unsafe.Slice(ptr, n))
 }
 
-func darwinLoadedImages() ([]string, error) {
+func initDarwinRuntimeSymbols() error {
 	dyldOnce.Do(func() {
 		lib, err := purego.Dlopen("/usr/lib/libSystem.B.dylib", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
 		if err != nil {
@@ -118,11 +121,26 @@ func darwinLoadedImages() ([]string, error) {
 			dyldErr = fmt.Errorf("dlsym _dyld_get_image_name: %w", err)
 			return
 		}
+		libObjC, err := purego.Dlopen("/usr/lib/libobjc.A.dylib", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+		if err != nil {
+			dyldErr = fmt.Errorf("dlopen libobjc: %w", err)
+			return
+		}
+		msgSendSym, err := purego.Dlsym(libObjC, "objc_msgSend")
+		if err != nil {
+			dyldErr = fmt.Errorf("dlsym objc_msgSend: %w", err)
+			return
+		}
 		purego.RegisterFunc(&dyldImageCount, countSym)
 		purego.RegisterFunc(&dyldGetImageName, nameSym)
+		purego.RegisterFunc(&objcUTF8String, msgSendSym)
 	})
-	if dyldErr != nil {
-		return nil, dyldErr
+	return dyldErr
+}
+
+func darwinLoadedImages() ([]string, error) {
+	if err := initDarwinRuntimeSymbols(); err != nil {
+		return nil, err
 	}
 	count := dyldImageCount()
 	images := make([]string, 0, count)
@@ -137,8 +155,8 @@ func darwinLoadedImages() ([]string, error) {
 func assertNoWGPULoaded(images []string) error {
 	var sawMetal bool
 	for _, img := range images {
-		lower := strings.ToLower(img)
-		if strings.Contains(lower, "wgpu_native") || strings.Contains(lower, "libwgpu") {
+		base := filepath.Base(strings.ToLower(img))
+		if strings.Contains(base, "wgpu_native") || strings.Contains(base, "libwgpu") {
 			return fmt.Errorf("unexpected wgpu image loaded: %s", img)
 		}
 		if strings.Contains(img, "/Metal.framework/") {
@@ -171,6 +189,9 @@ func verifyNoWGPUError() error {
 }
 
 func findDarwinWindowByTitle(want string) objc.ID {
+	if err := initDarwinRuntimeSymbols(); err != nil {
+		return 0
+	}
 	nsApp := objc.ID(objc.GetClass("NSApplication")).Send(objc.RegisterName("sharedApplication"))
 	if nsApp == 0 {
 		return 0
@@ -192,7 +213,7 @@ func findDarwinWindowByTitle(want string) objc.ID {
 		if titleObj == 0 {
 			continue
 		}
-		if cStringAt(uintptr(titleObj.Send(selUTF8))) == want {
+		if cStringAt(objcUTF8String(titleObj, selUTF8)) == want {
 			return nw
 		}
 	}
@@ -378,6 +399,93 @@ func TestMetalNativeScreenshotReusesSharedBackendAndNeverLoadsWGPU(t *testing.T)
 			t.Fatal("expected offscreen context to be cached on app")
 		}
 	})
+	verifyNoWGPUInProcess(t)
+}
+
+func TestMetalNativeOffscreenReusesActiveWindowContext(t *testing.T) {
+	t.Setenv("AMBI_WGPU_LIB", filepath.Join(t.TempDir(), "nonexistent_wgpu.dylib"))
+	if err := initDarwinRuntimeSymbols(); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger QuartzCore load before querying CAMetalLayer.
+	if _, err := purego.Dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", purego.RTLD_LAZY|purego.RTLD_GLOBAL); err != nil {
+		t.Fatal(err)
+	}
+	layerCls := objc.GetClass("CAMetalLayer")
+	if layerCls == 0 {
+		t.Fatal("CAMetalLayer class not found")
+	}
+	layer := objc.ID(layerCls).Send(objc.RegisterName("alloc")).Send(objc.RegisterName("init"))
+	if layer == 0 {
+		t.Fatal("failed to allocate CAMetalLayer")
+	}
+	defer layer.Send(objc.RegisterName("release"))
+
+	backend := newGPUBackend().(*contextGPUBackend)
+	defer backend.reset()
+	surf, err := backend.newSurface(platform.SurfaceTarget{
+		Kind:       platform.SurfaceMetalLayer,
+		MetalLayer: uintptr(layer),
+	})
+	if err != nil {
+		t.Fatalf("newSurface on bare CAMetalLayer failed: %v", err)
+	}
+	defer surf.Close()
+
+	h := NewHeadless(newView(func(*Cx) Element {
+		return Div().Size(32).Background(RGB(0x0088ff))
+	}), HeadlessOptions{Width: 32, Height: 32, Scale: 1, ManualClock: true})
+	defer h.Close()
+
+	hostImg := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for y := range 4 {
+		for x := range 4 {
+			hostImg.SetRGBA(x, y, color.RGBA{R: 255, G: 128, A: 255})
+		}
+	}
+	var sc scene.Scene
+	sc.Reset(32, 32, scene.Color{R: 1, G: 1, B: 1, A: 1})
+	sc.AddImage(scene.Image{
+		Key:     9001,
+		Bounds:  scene.Rect{X: 0, Y: 0, W: 16, H: 16},
+		Src:     hostImg,
+		Opacity: 1,
+		Host:    true,
+	})
+
+	var (
+		framesBefore uint64
+		cachedAfter  int
+		cachedAfterR int
+		img          *image.RGBA
+		renderErr    error
+	)
+	h.do(func() {
+		h.app.gpu = backend
+		framesBefore = backend.ctx.Stats().Frames
+		img, renderErr = renderOffscreenScene(h.app, &sc)
+		if renderErr != nil {
+			return
+		}
+		cachedAfter = backend.ctx.Stats().ImagesCached
+		h.w.releaseShotTextures(&sc)
+		cachedAfterR = backend.ctx.Stats().ImagesCached
+		if h.app.offscreen != nil || backend.offscreen != nil {
+			renderErr = errors.New("expected active window context reuse with nil app.offscreen and backend.offscreen")
+		}
+	})
+	if renderErr != nil {
+		t.Fatalf("inline offscreen reuse failed: %v", renderErr)
+	}
+	if backend.ctx.Stats().Frames != framesBefore+1 {
+		t.Fatalf("shared context Frames = %d, want %d", backend.ctx.Stats().Frames, framesBefore+1)
+	}
+	if cachedAfter < 1 || cachedAfterR != 0 {
+		t.Fatalf("host image cache count before/after releaseShotTextures = %d/%d, want >=1 and 0", cachedAfter, cachedAfterR)
+	}
+	if px := img.RGBAAt(8, 8); px.A < 250 || px.R < 245 || px.G < 115 || px.G > 140 {
+		t.Fatalf("host image pixel = %+v, want orange", px)
+	}
 	verifyNoWGPUInProcess(t)
 }
 
@@ -680,7 +788,7 @@ func verifyMetalMatrixPhases(
 		return err
 	}
 
-	// Phase 6: async screenshot reuses the shared native Metal context (app.offscreen stays nil).
+	// Phase 6: async screenshot reuses the shared native Metal context (both offscreen fields stay nil).
 	type shotOut struct {
 		img *image.RGBA
 		err error
@@ -689,26 +797,36 @@ func verifyMetalMatrixPhases(
 	var (
 		surfW, surfH int
 		winScale     float32
-		hasSeparate  bool
 	)
 	plat.Post(func() {
 		winScale = winA.rt.scale
 		surfW, surfH = winA.rt.surfaceSize()
-		hasSeparate = app.offscreen != nil
 		exec.renderScreenshot(winA.rt, winA.rt.presented.scene, func(img *image.RGBA, err error) {
 			shotCh <- shotOut{img: img, err: err}
 		})
 	})
 	select {
 	case out := <-shotCh:
-		if hasSeparate {
-			return errors.New("screenshot opened a separate app.offscreen context while window context was active")
-		}
 		if out.err != nil {
 			return fmt.Errorf("async screenshot failed: %w", out.err)
 		}
 		if out.img.Bounds().Dx() != surfW || out.img.Bounds().Dy() != surfH {
 			return fmt.Errorf("screenshot bounds %v, want %dx%d", out.img.Bounds(), surfW, surfH)
+		}
+		postCheck := make(chan error, 1)
+		plat.Post(func() {
+			if backend.ctx == nil {
+				postCheck <- errors.New("expected active backend.ctx after async screenshot")
+				return
+			}
+			if app.offscreen != nil || backend.offscreen != nil {
+				postCheck <- fmt.Errorf("unexpected separate offscreen context after async screenshot: app=%v backend=%v", app.offscreen != nil, backend.offscreen != nil)
+				return
+			}
+			postCheck <- nil
+		})
+		if err := <-postCheck; err != nil {
+			return err
 		}
 		sc := float64(winScale)
 		if sc <= 0 {

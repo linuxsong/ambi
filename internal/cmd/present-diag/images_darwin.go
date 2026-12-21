@@ -11,16 +11,18 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-func cStringAt(ptr uintptr) string {
-	if ptr == 0 {
+const maxCStringLen = 64 << 10
+
+func cStringAt(ptr *byte) string {
+	if ptr == nil {
 		return ""
 	}
-	base := *(*unsafe.Pointer)(unsafe.Pointer(&ptr))
+	base := unsafe.Pointer(ptr)
 	var n int
-	for *(*byte)(unsafe.Add(base, n)) != 0 {
+	for n < maxCStringLen && *(*byte)(unsafe.Add(base, n)) != 0 {
 		n++
 	}
-	return string(unsafe.Slice((*byte)(base), n))
+	return string(unsafe.Slice(ptr, n))
 }
 
 func loadedImages() ([]string, error) {
@@ -37,7 +39,7 @@ func loadedImages() ([]string, error) {
 		return nil, fmt.Errorf("dlsym _dyld_get_image_name: %w", err)
 	}
 	var imageCount func() uint32
-	var imageName func(uint32) uintptr
+	var imageName func(uint32) *byte
 	purego.RegisterFunc(&imageCount, countSym)
 	purego.RegisterFunc(&imageName, nameSym)
 

@@ -120,6 +120,7 @@ func TestCheckNoWGPUImage(t *testing.T) {
 		{"empty", "\n", false},
 		{"missing metal", "/usr/lib/libSystem.B.dylib\n", false},
 		{"has wgpu", "/System/Library/Frameworks/Metal.framework/Metal\n/tmp/libwgpu_native.dylib\n", false},
+		{"wgpu dir name ignored", "/tmp/libwgpu_dir/app\n/System/Library/Frameworks/Metal.framework/Metal\n", true},
 		{"clean metal", "/System/Library/Frameworks/Metal.framework/Metal\n/usr/lib/libobjc.A.dylib\n", true},
 	} {
 		path := filepath.Join(dir, tc.name+".txt")

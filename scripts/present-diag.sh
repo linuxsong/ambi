@@ -15,32 +15,41 @@ trap 'exit 143' TERM
 cd "$(dirname "$0")/.."
 
 backend="wgpu"
+skip_wgpu=0
 prev=""
 for arg in "$@"; do
   if [[ -n $prev ]]; then
-    backend=$arg
+    if [[ $prev == "backend" ]]; then
+      backend=$arg
+    fi
     prev=""
     continue
   fi
   case $arg in
     --) break ;;
+    -h | -help | --help) skip_wgpu=1 ;;
     -backend | --backend) prev="backend" ;;
     -backend=* | --backend=*) backend=${arg#*=} ;;
+    -rounds | --rounds | -frames | --frames | -conditions | --conditions | -seed | --seed | -screen | --screen | -timeout | --timeout | -out | --out)
+      prev="value"
+      ;;
   esac
 done
-if [[ -n $prev ]]; then
-  echo "present-diag: -backend requires an argument (wgpu or metal)" >&2
-  exit 2
-fi
-case $backend in
-  wgpu | metal) ;;
-  *)
-    echo "present-diag: unsupported backend '$backend' (expected wgpu or metal)" >&2
+if [[ $skip_wgpu -eq 0 ]]; then
+  if [[ $prev == "backend" ]]; then
+    echo "present-diag: -backend requires an argument (wgpu or metal)" >&2
     exit 2
-    ;;
-esac
+  fi
+  case $backend in
+    wgpu | metal) ;;
+    *)
+      echo "present-diag: unsupported backend '$backend' (expected wgpu or metal)" >&2
+      exit 2
+      ;;
+  esac
+fi
 
-if [[ $backend == "wgpu" ]]; then
+if [[ $skip_wgpu -eq 0 && $backend == "wgpu" ]]; then
   if [[ -z ${AMBI_WGPU_LIB:-} ]]; then
     target="" lib=""
     case "$(uname -s)-$(uname -m)" in

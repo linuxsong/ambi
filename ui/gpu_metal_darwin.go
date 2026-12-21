@@ -82,22 +82,24 @@ func wrapMetalOpenError(err error) error {
 	if err == nil {
 		return nil
 	}
-	wrapped := fmt.Errorf("native metal backend open failed (no wgpu fallback; rebuild without ambi_metal_native to use wgpu): %w", err)
-	if st, ok := webgpu.StageOf(err); ok {
-		return webgpu.WrapStage(st, wrapped)
-	}
-	return wrapped
+	return fmt.Errorf("native metal backend open failed (no wgpu fallback; rebuild without ambi_metal_native to use wgpu): %w", err)
 }
 
-func openMetalGPUContextWithQuota(target *platform.SurfaceTarget, opts gpuOpenOptions, quota *gpu.AbandonedQuota) (*gpu.Context, *metalnative.OpenReport, error) {
-	if err := checkAbandonedQuota(quota); err != nil {
+func openMetalGPUContextWithQuota(target *platform.SurfaceTarget, opts gpuOpenOptions, quota *gpu.AbandonedQuota) (ctx *gpu.Context, report *metalnative.OpenReport, err error) {
+	defer func() {
+		if target == nil && report != nil {
+			printMetalGPUInfoReportIfEnabled(report, "offscreen")
+		}
+	}()
+	if err = checkAbandonedQuota(quota); err != nil {
 		return nil, newMetalErrorOpenReport(webgpu.StageDeviceLost, err), err
 	}
-	device, report, err := metalnative.OpenWithOptions(metalnative.OpenOptions{
+	var device *metalnative.Device
+	device, report, err = metalnative.OpenWithOptions(metalnative.OpenOptions{
 		ExcludeSoftware:         opts.ExcludeSoftware,
 		ForceSoftware:           opts.ForceSoftware,
 		MaxInFlight:             metalNativeMaxInFlight,
-		SuppressDiagnosticPrint: target != nil,
+		SuppressDiagnosticPrint: true,
 	})
 	if err != nil {
 		wrapped := wrapMetalOpenError(err)
@@ -106,17 +108,18 @@ func openMetalGPUContextWithQuota(target *platform.SurfaceTarget, opts gpuOpenOp
 		}
 		return nil, report, wrapped
 	}
-	ctx, err := gpu.NewContextWithQuota(device, quota)
+	ctx, err = gpu.NewContextWithQuota(device, quota)
 	if err != nil {
+		wrapped := wrapMetalOpenError(err)
 		if report != nil {
 			st, ok := webgpu.StageOf(err)
 			if !ok {
 				st = webgpu.StageDevice
 			}
 			report.ErrorStage = st
-			report.Error = err.Error()
+			report.Error = wrapped.Error()
 		}
-		return nil, report, err
+		return nil, report, wrapped
 	}
 	return ctx, report, nil
 }

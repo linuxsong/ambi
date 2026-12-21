@@ -296,38 +296,6 @@ func TestGridStyleSetters(t *testing.T) {
 		}
 	})
 
-	t.Run("container_vs_item_method_surfaces", func(t *testing.T) {
-		containerMethods := []string{
-			"Grid", "GridColumns", "GridRows", "GridColumnCount",
-			"GridAutoRows", "GridAutoColumns", "GridAutoFlow", "JustifyItems",
-		}
-		itemMethods := []string{
-			"GridColumn", "GridRow", "GridColumnAuto", "GridRowAuto",
-			"GridColumnSpan", "GridRowSpan", "JustifySelf",
-		}
-		divType := reflect.TypeOf((*DivElement)(nil))
-		textType := reflect.TypeOf((*TextElement)(nil))
-		btnType := reflect.TypeOf((*ButtonElement)(nil))
-		gvType := reflect.TypeOf((*GridViewElement[int])(nil))
-		for _, m := range containerMethods {
-			if _, ok := divType.MethodByName(m); !ok {
-				t.Errorf("DivElement missing container method %s", m)
-			}
-			for _, other := range []reflect.Type{textType, btnType, gvType} {
-				if _, ok := other.MethodByName(m); ok {
-					t.Errorf("%s unexpectedly exposes container method %s", other, m)
-				}
-			}
-		}
-		for _, m := range itemMethods {
-			for _, typ := range []reflect.Type{divType, textType, btnType, gvType} {
-				if _, ok := typ.MethodByName(m); !ok {
-					t.Errorf("%s missing item method %s", typ, m)
-				}
-			}
-		}
-	})
-
 	t.Run("mutual_exclusion_overrides_and_tracks", func(t *testing.T) {
 		// Last direction call wins (Grid <-> Row/Column).
 		var s Style

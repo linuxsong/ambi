@@ -464,7 +464,7 @@ func TestGUIAccessibilityToolbar(t *testing.T) {
 			t.Error("expected built-in frozen darwin AX bridge, got active AccessKit")
 			return
 		}
-		w.SetAccessibility(makeToolbarTestTree(false))
+		publishAXNow(w, makeToolbarTestTree(false))
 
 		tbHInfo := w.ax.nodes[axKey{id: "tb-h"}]
 		tbVInfo := w.ax.nodes[axKey{id: "tb-v"}]
@@ -523,7 +523,7 @@ func TestGUIAccessibilityToolbar(t *testing.T) {
 	})
 
 	onMain(t, func() {
-		w.SetAccessibility(makeToolbarTestTree(true))
+		publishAXNow(w, makeToolbarTestTree(true))
 		moreInfo := w.ax.nodes[axKey{id: "tb-h/overflow"}]
 		if moreInfo == nil || moreInfo.el == 0 {
 			t.Error("overflow button missing after expand in native AX bridge")
@@ -567,7 +567,7 @@ func TestGUIAccessibilityToolbar(t *testing.T) {
 	})
 
 	onMain(t, func() {
-		w.SetAccessibility(makeToolbarTestTree(false))
+		publishAXNow(w, makeToolbarTestTree(false))
 		moreInfo := w.ax.nodes[axKey{id: "tb-h/overflow"}]
 		if moreInfo == nil || moreInfo.el == 0 {
 			t.Errorf("overflow button missing after recollapse in native AX bridge: %v", moreInfo)

@@ -114,6 +114,9 @@ func TestMetalABISizesAndConversions(t *testing.T) {
 	if got := unsafe.Sizeof(mtlClearColor{}); got != 32 {
 		t.Fatalf("sizeof(mtlClearColor) = %d, want 32", got)
 	}
+	if got := unsafe.Sizeof(cgSize{}); got != 16 {
+		t.Fatalf("sizeof(cgSize) = %d, want 16", got)
+	}
 	if off := unsafe.Offsetof(mtlRegion{}.Size); off != 24 {
 		t.Fatalf("offsetof(mtlRegion.Size) = %d, want 24", off)
 	}
@@ -122,6 +125,12 @@ func TestMetalABISizesAndConversions(t *testing.T) {
 	}
 	if off := unsafe.Offsetof(mtlClearColor{}.Alpha); off != 24 {
 		t.Fatalf("offsetof(mtlClearColor.Alpha) = %d, want 24", off)
+	}
+	if off := unsafe.Offsetof(cgSize{}.Width); off != 0 {
+		t.Fatalf("offsetof(cgSize.Width) = %d, want 0", off)
+	}
+	if off := unsafe.Offsetof(cgSize{}.Height); off != 8 {
+		t.Fatalf("offsetof(cgSize.Height) = %d, want 8", off)
 	}
 
 	hostLayoutType := reflect.TypeFor[structs.HostLayout]()
@@ -133,6 +142,7 @@ func TestMetalABISizesAndConversions(t *testing.T) {
 		reflect.TypeFor[mtlRegion](),
 		reflect.TypeFor[mtlScissorRect](),
 		reflect.TypeFor[mtlClearColor](),
+		reflect.TypeFor[cgSize](),
 		reflect.TypeFor[metalABIScratch](),
 	} {
 		hasHostLayout := false

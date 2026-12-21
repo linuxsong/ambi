@@ -3,6 +3,7 @@
 package win32
 
 import (
+	"runtime"
 	"testing"
 	"time"
 
@@ -47,6 +48,8 @@ func TestNativeSignalLifecycle(t *testing.T) {
 }
 
 func TestWin32ShutdownHoldDestroyNilAndAbandonedFlag(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	p := &plat{windows: make(map[uintptr]*window)}
 	p.setThread(windows.GetCurrentThreadId())
 	w := &window{p: p}

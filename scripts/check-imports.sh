@@ -31,6 +31,16 @@ check_test_imports() { # package-pattern forbidden-import-regex allowed-import-r
   done)
   if [[ -n $out ]]; then echo "import rule violated ($msg):"; echo "$out"; fail=1; fi
 }
+check_no_dep() { # package-pattern exact-dep-regex message
+  local pkgs=$1 bad=$2 msg=$3
+  local out
+  out=$(go list $list_flag -f '{{.ImportPath}}:{{range .Imports}} {{.}}{{end}}{{range .Deps}} {{.}}{{end}}' $pkgs 2>/dev/null | while read -r pkg deps; do
+    for dep in $deps; do
+      if [[ $dep =~ $bad ]]; then echo "$pkg $dep"; fi
+    done
+  done)
+  if [[ -n $out ]]; then echo "import rule violated ($msg):"; echo "$out"; fail=1; fi
+}
 for goos in darwin linux windows js android ios; do
   export GOOS=$goos
   case $goos in darwin|android|ios) arch=arm64 ;; js) arch=wasm ;; *) arch=amd64 ;; esac
@@ -50,6 +60,8 @@ for goos in darwin linux windows js android ios; do
   check ./examples/... 'github.com/linuxsong/ambi/internal' 'examples use public packages only'
   check_test_imports ./examples/... '^github.com/linuxsong/ambi/internal(/|$)' '^github.com/linuxsong/ambi/internal/testexcl$' 'examples tests use public packages and internal/testexcl only (D3410)'
   only ./internal/testexcl 'stdlib-only' 'testexcl uses the standard library only (D3410)'
+  outside_testexcl=$(go list $list_flag ./... | grep -vx 'github.com/linuxsong/ambi/internal/testexcl')
+  check_no_dep "$outside_testexcl" '^testing$' 'non-test packages must not depend on testing'
   check ./internal/loads/... 'github.com/linuxsong/ambi/internal' 'loads use public packages only'
   only ./internal/cmd/load 'github.com/linuxsong/ambi/(ui|agent|chart|internal/loads)(/.*)?' 'the load runner uses public packages and loads only'
   only ./internal/cmd/inputprobe 'github.com/linuxsong/ambi/(ui|agent)(/.*)?' 'the input probe uses public packages only'
@@ -69,13 +81,18 @@ for goos in darwin linux windows js android ios; do
   check './ui/... ./agent/... ./chart/...' 'github.com/linuxsong/ambi/internal/platform/accesskit' 'only platform backends use AccessKit'
   check ./internal/gpu 'github.com/linuxsong/ambi/(ui|agent|internal/(layout|platform/(darwin|x11|win32)))' 'gpu renders scenes only'
   gpu=github.com/linuxsong/ambi/internal/gpu
-  check './internal/gpu ./internal/gpu/webgpu' "github.com/ebitengine/purego|syscall/js|$gpu/(wgpunative|browser|webgputest)" 'renderer and interface are backend-independent'
+  check './internal/gpu ./internal/gpu/webgpu' "github.com/ebitengine/purego|syscall/js|$gpu/(wgpunative|browser|webgputest|metalnative)" 'renderer and interface are backend-independent'
   only ./internal/gpu/webgpu 'github.com/linuxsong/ambi/internal/platform' 'webgpu shares only the surface target'
   only ./internal/gpu/webgputest "$gpu/webgpu|github.com/linuxsong/ambi/internal/platform" 'recording device uses only the device contract and surface target'
   check ./internal/gpu/webgputest 'syscall/js' 'recording device is portable'
   if [[ $goos != js && $goos != android && $goos != ios ]]; then
     only ./internal/gpu/wgpunative "$gpu/webgpu|github.com/linuxsong/ambi/internal/platform|github.com/ebitengine/purego|golang.org/x/sys/windows" 'native binding depends on the device contract'
     only ./internal/cmd/gpu-device-cost "$gpu|$gpu/wgpunative|github.com/linuxsong/ambi/internal/scene|github.com/ebitengine/purego|golang.org/x/sys/windows" 'device cost tool uses GPU, scene and system memory APIs'
+  fi
+  if [[ $goos == darwin && $arch == arm64 ]]; then
+    only ./internal/gpu/metalnative "$gpu/webgpu|github.com/linuxsong/ambi/internal/platform|github.com/ebitengine/purego(/.*)?" 'native Metal backend depends on the device contract, surface target and purego only'
+  else
+    only ./internal/gpu/metalnative "$gpu/webgpu" 'non-darwin/arm64 Metal stub depends on webgpu only'
   fi
   outside_native_users=$(go list $list_flag ./... | grep -vxE 'github.com/linuxsong/ambi/(ui|internal/cmd/gpu-device-cost)')
   check "$outside_native_users" "$gpu/wgpunative" 'only desktop ui, the device cost tool and tests assemble the native backend'

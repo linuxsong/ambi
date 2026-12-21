@@ -4,6 +4,7 @@ package win32
 
 import (
 	"context"
+	"runtime"
 	"slices"
 	"testing"
 	"unsafe"
@@ -31,6 +32,8 @@ func TestWin32FlashWInfoLayoutAndRequiredProcs(t *testing.T) {
 }
 
 func TestWin32WindowCreationAndDialogParentValidation(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	p := &plat{running: true, windows: make(map[uintptr]*window)}
 	p.setThread(windows.GetCurrentThreadId())
 
@@ -59,11 +62,15 @@ func TestWin32WindowCreationAndDialogParentValidation(t *testing.T) {
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			p.setThread(windows.GetCurrentThreadId())
 			if _, err := p.NewWindow(tc.opts, validHandler); err == nil {
 				t.Fatalf("NewWindow(%+v) succeeded, want validation error", tc.opts)
 			}
 		})
 	}
+	p.setThread(windows.GetCurrentThreadId())
 
 	gotParent, err := validateWindowCreationOptions(p, platform.WindowOptions{
 		Parent: validParent,
@@ -97,6 +104,8 @@ func TestWin32WindowCreationAndDialogParentValidation(t *testing.T) {
 }
 
 func TestWin32PostOrderShutdownAndChildDeferredDestroy(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	p := &plat{running: true, windows: make(map[uintptr]*window)}
 	p.setThread(windows.GetCurrentThreadId())
 
@@ -126,6 +135,9 @@ func TestWin32PostOrderShutdownAndChildDeferredDestroy(t *testing.T) {
 	}
 
 	t.Run("parent pending destroy waits for held closing child then flushes bottom-up", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		p.setThread(windows.GetCurrentThreadId())
 		destroyed := withStubDestroyWindow(t)
 		relLeaf := leaf.HoldDestroy()
 		if relLeaf == nil {
@@ -158,6 +170,9 @@ func TestWin32PostOrderShutdownAndChildDeferredDestroy(t *testing.T) {
 	})
 
 	t.Run("failed child DestroyWindow retries only once per flush without draining retry budget", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		p.setThread(windows.GetCurrentThreadId())
 		var attempts []uintptr
 		failOnce := true
 		prev := destroyWindowFn
@@ -262,6 +277,8 @@ func TestWin32ModalBounceTargetResolution(t *testing.T) {
 }
 
 func TestWin32ModalPredicatesDialogOwnershipAndEmptyFlush(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	p := &plat{running: true, windows: make(map[uintptr]*window)}
 	p.setThread(windows.GetCurrentThreadId())
 

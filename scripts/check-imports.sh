@@ -247,8 +247,8 @@ for goos in darwin linux windows js android ios; do
   check_test_imports_tagged ambi_dev "$outside_corebridge_dev" '^github\.com/linuxsong/ambi/internal/corebridge(/|$)' '^$' 'only core, dev, desktop and internal/agentserver tests may import internal/corebridge under ambi_dev'
 
   # internal/agentserver: no core/dev imports; only dev (default) and core (-tags ambi_dev) may import it (ADR-128 §3.2).
-  only ./internal/agentserver/... 'github\.com/linuxsong/ambi/(agent|internal/corebridge)(/.*)?|golang\.org/x/sys/windows' 'agentserver uses stdlib, agent, corebridge and golang.org/x/sys/windows only'
-  only_tagged ambi_dev ./internal/agentserver/... 'github\.com/linuxsong/ambi/(agent|internal/corebridge)(/.*)?|golang\.org/x/sys/windows' 'agentserver (-tags ambi_dev) uses stdlib, agent, corebridge and golang.org/x/sys/windows only'
+  only ./internal/agentserver/... 'github\.com/linuxsong/ambi/(agent|internal/corebridge)(/.*)?|golang\.org/x/sys/(unix|windows)' 'agentserver uses stdlib, agent, corebridge and golang.org/x/sys/(unix|windows) only'
+  only_tagged ambi_dev ./internal/agentserver/... 'github\.com/linuxsong/ambi/(agent|internal/corebridge)(/.*)?|golang\.org/x/sys/(unix|windows)' 'agentserver (-tags ambi_dev) uses stdlib, agent, corebridge and golang.org/x/sys/(unix|windows) only'
   outside_agentserver_default=$(list_pkgs_excluding -xE 'github\.com/linuxsong/ambi/(dev|internal/agentserver)')
   check_exact "$outside_agentserver_default" '^github\.com/linuxsong/ambi/internal/agentserver(/|$)' 'default builds outside dev must not import internal/agentserver'
   check_test_imports "$outside_agentserver_default" '^github\.com/linuxsong/ambi/internal/agentserver(/|$)' '^$' 'default builds outside dev must not import internal/agentserver from tests'
